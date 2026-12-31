@@ -1,0 +1,665 @@
+{
+  "frozen": {
+    "attempts": {
+      "current": {
+        "exit": 1,
+        "firstFailure": 12,
+        "rawLog": "72928d449eff4e037cd2f11e7ebf5a2e4b3938415789794f684316351956ec2d",
+        "sha256": "f658e29a7dd8b4ccd934eed0a6dd42e78ba7de8f114905461a50882b5b012cc4",
+        "steps": 61,
+        "transcript": "overlap trace=<trace> step=12 field=run.abstract_native_correspondence expected=Reserve actual=Stale\ndeskproof overlap: failed trace 0 at <trace>\n"
+      },
+      "minimum": {
+        "exit": 1,
+        "firstFailure": 3,
+        "rawLog": "46e163954d98db7235def6f5d7425f909cf934de6d8465c88df067030e81d759",
+        "sha256": "3da7aa1ed85ce5add0c9998de51842c185148feaf1048956383aa2f3a7f559cf",
+        "steps": 4,
+        "transcript": "overlap trace=<trace> step=3 field=run.abstract_native_correspondence expected=Reserve actual=Stale\ndeskproof overlap: failed trace 0 at <trace>\n"
+      },
+      "minimum-pre": {
+        "exit": 0,
+        "firstFailure": null,
+        "rawLog": "9f7d135e3f696501ee32378bc445632532f7f619f3c216d4b8e3636d26d36d80",
+        "sha256": "f5ee4eb9b59e5d1f758a05fc79902c7761e68dcdcd2b85c6ee98042a2b78a0ea",
+        "steps": 3,
+        "transcript": "deskproof overlap: 1 traces passed\n"
+      },
+      "original": {
+        "exit": 1,
+        "firstFailure": 12,
+        "rawLog": "d06f31c1d220572001444ce8a2e96f8c8e898f20f1c48bde000b1b771d04d9af",
+        "sha256": "07a98633198cea665b4b8ed4602012f7db933e438e250db689217b45382d5e7a",
+        "steps": 61,
+        "transcript": "overlap trace=<trace> step=12 field=run.abstract_native_correspondence expected=Reserve actual=Stale\ndeskproof overlap: failed trace 0 at <trace>\n"
+      },
+      "prefix": {
+        "exit": 1,
+        "firstFailure": 12,
+        "rawLog": "9762f6bd55f9c28dc707991e8e87101fc6846957b13294e54b7e382f9174f449",
+        "sha256": "66ec38f2b82f161ea9c78a83fe6362a82b9d6bfd72b3f43a5ba3d4b132b3f95e",
+        "steps": 13,
+        "transcript": "overlap trace=<trace> step=12 field=run.abstract_native_correspondence expected=Reserve actual=Stale\ndeskproof overlap: failed trace 0 at <trace>\n"
+      },
+      "prefix-pre": {
+        "exit": 0,
+        "firstFailure": null,
+        "rawLog": "9f7d135e3f696501ee32378bc445632532f7f619f3c216d4b8e3636d26d36d80",
+        "sha256": "65d43904d3f35557bb8bb03124f54fb271f463390e1d6b7ac45e96f809615cf1",
+        "steps": 12,
+        "transcript": "deskproof overlap: 1 traces passed\n"
+      }
+    },
+    "commit": "ac57a619d77f463fa32f714a8b6b34d7024d1c36",
+    "evidence": {
+      "length": 34309,
+      "sha256": "c543fccf2256024a2b4a2415abbcf5af7e43e5664f9fd27da195a171ed90c0c0"
+    },
+    "executable": {
+      "length": 17848664,
+      "sha256": "227044b3e366fae19463309f7ab22dc80209c130f7610baa408730f309b485b4"
+    }
+  },
+  "historicalOrigin": {
+    "argv": [
+      "quint",
+      "test",
+      "tests/deskproof/overlap.qnt",
+      "--match",
+      "^(historical_109_min|historical_109_prefix)$",
+      "--backend",
+      "rust",
+      "--seed=12345",
+      "--out-itf",
+      "{traces}/{test}.itf.json"
+    ],
+    "input": {
+      "tests/deskproof/approval.qnt": {
+        "resolved": "tests/deskproof/approval.qnt",
+        "sha256": "0c97c0d97cf72d18bc6ea7f001205b3b587691c37b2196169ff74d32ab83e32b"
+      },
+      "tests/deskproof/custody.qnt": {
+        "resolved": "tests/deskproof/custody.qnt",
+        "sha256": "0c70c94320c3e8476c83f456a2b9c34710f4d046c1ce5dbc13e28eb599c3bd85"
+      },
+      "tests/deskproof/handoff.qnt": {
+        "resolved": "tests/deskproof/handoff.qnt",
+        "sha256": "07e0c0182b568cbb38bb85ec84c89028c91bec250709002443e9cb2a195924c3"
+      },
+      "tests/deskproof/install.qnt": {
+        "resolved": "tests/deskproof/install.qnt",
+        "sha256": "52795ac69e09f0a34fcda7f104bd37d46659a76e53d81e9dfa353081aa6e9d91"
+      },
+      "tests/deskproof/overlap.qnt": {
+        "resolved": "tests/deskproof/overlap.qnt",
+        "sha256": "c756819cf9af2b5590d5ed03a7e55cfca3a817853d8d25056cb74aa760487808"
+      },
+      "tests/deskproof/owner.qnt": {
+        "resolved": "tests/deskproof/owner.qnt",
+        "sha256": "fdd7fea847b081a7a26ea53a6b60f4c4553afe693453421958c660a236dcb59a"
+      }
+    },
+    "key": "f37aa53f48650f66559c43aaa62a280dd52d4e882dd2fc361e880ba198cdc5b8",
+    "raven": "9fb5bc05a5e8e5299daec843e15e59b1f72c0258",
+    "receipt": {
+      "length": 5996,
+      "sha256": "34710161231fd4fa58069fe06de2ba4851caf5d34070a5f0e194e0fa96149b12"
+    }
+  },
+  "indices": [
+    0,
+    3,
+    7,
+    12
+  ],
+  "obligation": "Historical durable correspondence remains open. Expected failures remain failures and unexecuted suffixes have no verdict.",
+  "origin109": {
+    "argv": [
+      "quint",
+      "run",
+      "tests/deskproof/overlap.qnt",
+      "--backend",
+      "rust",
+      "--invariant",
+      "safe",
+      "--max-samples",
+      "1000",
+      "--n-traces",
+      "1000",
+      "--max-steps",
+      "60",
+      "--seed",
+      "12345",
+      "--out-itf",
+      "{traces}/{seq}.itf.json"
+    ],
+    "input": {
+      "tests/deskproof/approval.qnt": {
+        "resolved": "tests/deskproof/approval.qnt",
+        "sha256": "0c97c0d97cf72d18bc6ea7f001205b3b587691c37b2196169ff74d32ab83e32b"
+      },
+      "tests/deskproof/custody.qnt": {
+        "resolved": "tests/deskproof/custody.qnt",
+        "sha256": "0c70c94320c3e8476c83f456a2b9c34710f4d046c1ce5dbc13e28eb599c3bd85"
+      },
+      "tests/deskproof/handoff.qnt": {
+        "resolved": "tests/deskproof/handoff.qnt",
+        "sha256": "ed27bf72e85afb9c59b46d8d9ff7d5b3aff03425ee8deb30b6b611aab0cb3324"
+      },
+      "tests/deskproof/install.qnt": {
+        "resolved": "tests/deskproof/install.qnt",
+        "sha256": "52795ac69e09f0a34fcda7f104bd37d46659a76e53d81e9dfa353081aa6e9d91"
+      },
+      "tests/deskproof/overlap.qnt": {
+        "resolved": "tests/deskproof/overlap.qnt",
+        "sha256": "9d4c39914c138b0d56c9413c3728ef5c58fb5013be70a1166caab4d657b3e990"
+      },
+      "tests/deskproof/owner.qnt": {
+        "resolved": "tests/deskproof/owner.qnt",
+        "sha256": "cdb239128c0cc55afd87ed35aa463503e559151e19629108222ef1f1b8f86361"
+      }
+    },
+    "key": "c2afbf2912542a52fe06f86c61a11b90dc30341e4954f7145a64f0d381c388e3",
+    "raven": "9fb5bc05a5e8e5299daec843e15e59b1f72c0258",
+    "receipt": {
+      "length": 229512,
+      "sha256": "561dd7ced2f049e87ece8ba9769dc5dbdc02ba430267351549160d366787c73a"
+    }
+  },
+  "pairing": {
+    "alwaysChanged": [
+      "lockedWriter",
+      false,
+      true
+    ],
+    "base": {
+      "length": 22912,
+      "sha256": "c756819cf9af2b5590d5ed03a7e55cfca3a817853d8d25056cb74aa760487808"
+    },
+    "changedIndices": [
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22,
+      23,
+      24,
+      25,
+      26,
+      27,
+      28,
+      29,
+      30,
+      31,
+      32,
+      33,
+      34,
+      35,
+      36,
+      37,
+      38,
+      39,
+      40,
+      41,
+      42,
+      43,
+      44,
+      45,
+      46,
+      47,
+      48,
+      49,
+      50,
+      51,
+      52,
+      53,
+      54,
+      55,
+      56,
+      57,
+      58,
+      59,
+      60
+    ],
+    "deltaEvidence": {
+      "length": 51421,
+      "sha256": "e5953ac8a8ab94c4e4287d65c3ef7ca593be6521d0955aad393c8d5aa2ac021a"
+    },
+    "driver": {
+      "length": 2639,
+      "sha256": "c0db68d24b432fb7ee8f5ac8cf2f3e5968c388be071dee680476bcf93190e32b"
+    },
+    "exit": 0,
+    "extension": {
+      "length": 28235,
+      "sha256": "9f97f64cad44bdce732d3a9abcef26eeb2019ca182094d3917e713ad6a0a7025"
+    },
+    "fieldChanges": 372,
+    "log": {
+      "length": 181,
+      "sha256": "d9941a5ea292086038fbd33a555d15d8eefc16a5afa7d08903abec796eb6af9e"
+    },
+    "native": {
+      "length": 35,
+      "sha256": "9ba6f13a1324704a4301e678ebba9653b349aea091bfc57507e98740f7e59128"
+    },
+    "sameOperands": 61
+  },
+  "positive": {
+    "pairing109_drop_freeze_enabled_prefix.itf.json": {
+      "rows": 2,
+      "trace": {
+        "length": 2144,
+        "sha256": "fb245410c289f5fe91a50a699377ffa5cd6f90541d926fc8e040858b710ab10f"
+      }
+    },
+    "pairing109_drop_reload.itf.json": {
+      "rows": 3,
+      "trace": {
+        "length": 3224,
+        "sha256": "5e98279cb542fb3615b119933cfba80b030c2ecdc3a774904744562c0ca7bd1c"
+      }
+    },
+    "pairing109_live.itf.json": {
+      "rows": 61,
+      "trace": {
+        "length": 99033,
+        "sha256": "9450c5b3f31cd70cdfe6a7c8bd12d6306f498e2459632e63c539e92bb403b987"
+      }
+    }
+  },
+  "raven": "9fb5bc05a5e8e5299daec843e15e59b1f72c0258",
+  "sha256": "c756819cf9af2b5590d5ed03a7e55cfca3a817853d8d25056cb74aa760487808",
+  "source": "tests/deskproof/overlap.qnt",
+  "strict": {
+    "attempts": {
+      "current": {
+        "exit": 1,
+        "firstFailure": 12,
+        "rawLog": "185f096060b9e412acd27d4aa96e43271cac44d71ae3ed6cc0a967ee3c821048",
+        "sha256": "f658e29a7dd8b4ccd934eed0a6dd42e78ba7de8f114905461a50882b5b012cc4",
+        "steps": 61,
+        "transcript": "overlap trace=<trace> step=12 field=run.abstract_native_correspondence expected=Reserve actual=Stale\ndeskproof overlap: failed trace 0 at <trace>\n"
+      },
+      "minimum": {
+        "exit": 1,
+        "firstFailure": 3,
+        "rawLog": "80e6cb64bc65404c779804acc38b0609cd2d87ed7a058e4fcd007a706ce8919a",
+        "sha256": "3da7aa1ed85ce5add0c9998de51842c185148feaf1048956383aa2f3a7f559cf",
+        "steps": 4,
+        "transcript": "overlap trace=<trace> step=3 field=run.abstract_native_correspondence expected=Reserve actual=Stale\ndeskproof overlap: failed trace 0 at <trace>\n"
+      },
+      "minimum-pre": {
+        "exit": 0,
+        "firstFailure": null,
+        "rawLog": "9f7d135e3f696501ee32378bc445632532f7f619f3c216d4b8e3636d26d36d80",
+        "sha256": "f5ee4eb9b59e5d1f758a05fc79902c7761e68dcdcd2b85c6ee98042a2b78a0ea",
+        "steps": 3,
+        "transcript": "deskproof overlap: 1 traces passed\n"
+      },
+      "original": {
+        "exit": 1,
+        "firstFailure": 12,
+        "rawLog": "d63b97f6c95543fb351daf59393b09d59eb988ca2afdb169cb41d156bf244968",
+        "sha256": "07a98633198cea665b4b8ed4602012f7db933e438e250db689217b45382d5e7a",
+        "steps": 61,
+        "transcript": "overlap trace=<trace> step=12 field=run.abstract_native_correspondence expected=Reserve actual=Stale\ndeskproof overlap: failed trace 0 at <trace>\n"
+      },
+      "prefix": {
+        "exit": 1,
+        "firstFailure": 12,
+        "rawLog": "1a9c9ef6df02aa82e7ecc9c11a71a6bd94a324c3c017424eef35d33ea822eea5",
+        "sha256": "66ec38f2b82f161ea9c78a83fe6362a82b9d6bfd72b3f43a5ba3d4b132b3f95e",
+        "steps": 13,
+        "transcript": "overlap trace=<trace> step=12 field=run.abstract_native_correspondence expected=Reserve actual=Stale\ndeskproof overlap: failed trace 0 at <trace>\n"
+      },
+      "prefix-pre": {
+        "exit": 0,
+        "firstFailure": null,
+        "rawLog": "9f7d135e3f696501ee32378bc445632532f7f619f3c216d4b8e3636d26d36d80",
+        "sha256": "65d43904d3f35557bb8bb03124f54fb271f463390e1d6b7ac45e96f809615cf1",
+        "steps": 12,
+        "transcript": "deskproof overlap: 1 traces passed\n"
+      }
+    },
+    "commit": "a7ab03c33e0ec1c22c7aed742a4c824db419fdfa",
+    "evidence": {
+      "length": 34222,
+      "sha256": "61b6e284f56affe84cebf6c9ced8eac3e5230f3afbe0c56b771c6e703ca16926"
+    },
+    "executable": {
+      "length": 18311528,
+      "sha256": "fbaa8b0390b40e452655da321fbfc5203d4c4db1c1931ca994a609f237369b27"
+    }
+  },
+  "summaries": {
+    "physicalInit": {
+      "counts": {
+        "completeRows": 61000,
+        "passed": 1000
+      },
+      "firstUnfilteredExit": null,
+      "log": {
+        "length": 203890,
+        "sha256": "9bb94893d7bd4386b340183007daa8e03e7d332cfd64d63b72708cc08f7e0aa1"
+      },
+      "negative": [],
+      "plan": {
+        "length": 5762845,
+        "sha256": "14bcdf491ae8350a4c82ed2d7b87048ce1515775b06023421c00a1cf6eb18911"
+      },
+      "producer": "1fce8c3d12089193011e35e4d71a805b1467edbed214a0a6fb290575ec62fe16"
+    },
+    "sim": {
+      "counts": {
+        "completeRows": 58013,
+        "failures": 56,
+        "passed": 944,
+        "suffix": 2931
+      },
+      "firstUnfilteredExit": 1,
+      "log": {
+        "length": 221762,
+        "sha256": "77fd8704428f4db3fee0fdb0441c495756c8c72b062ac2eda3d2091fb2adacab"
+      },
+      "negative": [
+        [
+          33,
+          11,
+          "31b8c6e2edf7767792cb79b88880ec7cff391cb44af6f1100dd59771d36cf7d3"
+        ],
+        [
+          43,
+          10,
+          "9ea003e8341294e332e211546cbe625dad34eadb0d65ae694a426b12c5f99e0e"
+        ],
+        [
+          47,
+          4,
+          "a6a6c4ca3a4ca7115b39e0590f830c73a923c0e68aa501cc0bb246c5a4ca9163"
+        ],
+        [
+          56,
+          5,
+          "4cdbf4ed53e8cc1df662aaa3325e9026bcdeb20fa8157ff4d6c9e840a9915a4b"
+        ],
+        [
+          63,
+          12,
+          "32def79b9a199624375b24355299e6173d4609b0ea732dd0cd0aa50b844de70a"
+        ],
+        [
+          109,
+          12,
+          "f658e29a7dd8b4ccd934eed0a6dd42e78ba7de8f114905461a50882b5b012cc4"
+        ],
+        [
+          119,
+          11,
+          "8b965d89512ce498f080d094ba8197fe99b930c0db550a19420e967b0642706e"
+        ],
+        [
+          141,
+          7,
+          "6cb08c365396d6a474eaa2df7610cbb762665d6132431405464576cb213103cf"
+        ],
+        [
+          153,
+          14,
+          "151bf590437056e6a7f548a109fd0ea59c2b92dbbd807878ba3509eb66befec7"
+        ],
+        [
+          160,
+          8,
+          "560f7be0a82754f52baf8e53db895dda4117f558f5e4c2613e364fa24c6fcd43"
+        ],
+        [
+          179,
+          3,
+          "f2ee3946fd02f19bf5330e5a787c46603fcd318ac4af7b60f4cc859c6d25e4a1"
+        ],
+        [
+          180,
+          7,
+          "4c046ca1d8ad24660215e149effb5ad3c330b1ce7ac407ec11f6e7582e74deb4"
+        ],
+        [
+          183,
+          7,
+          "2892ae2123262737f02fb0087db7c7fb0d053826cd02e8c336bfa97ecc767c8e"
+        ],
+        [
+          185,
+          3,
+          "00212a68bc8afee2ea5b1a0191f42b18987a91c1d3d805a44bc4f068f46cf2b3"
+        ],
+        [
+          213,
+          11,
+          "67bde654571e98f5dbdec9af8b27c8ab1b7e55defbfd65da60db5c32ba3aadae"
+        ],
+        [
+          214,
+          11,
+          "6792bc3bd4e44af1b23041cd87a25f2e8111b37ecdf8ec89cec796e5881cf25d"
+        ],
+        [
+          233,
+          14,
+          "ff546ce4ac14745afbf90d8875f24b0797f7d4a1b4a40f2a44924c1af2a8cde5"
+        ],
+        [
+          255,
+          4,
+          "2d6aa569e1e73a0e9e9b7d3888a2f82677421814aad33db84938b35416cc2bdd"
+        ],
+        [
+          269,
+          3,
+          "f6af6644aee77c2d853cf1a9ac3c719e411e6130f35d3ed35e264ce252b6ba73"
+        ],
+        [
+          294,
+          4,
+          "c7db4aacd6f69330ec6be47b37bbe8b707f6ed378cf597bad04f15a5c793f54f"
+        ],
+        [
+          322,
+          5,
+          "5d833944cdddd507de0bdf1234c4aae43deeca7edbdc0c9f8b27a9e0ba8dffb1"
+        ],
+        [
+          344,
+          3,
+          "d7f23740d8c115704f5520fda2396a116e46929fcdc453f113e51a6271a95abc"
+        ],
+        [
+          347,
+          4,
+          "b948c525fa7e8d3363332cc1e8dd07e7a482ac97e3deb2ff73f2f49d42f60d78"
+        ],
+        [
+          441,
+          9,
+          "bd8889e43ba2ad62a292ec95f78141861f3339e01d218619eaa3532d93c6a495"
+        ],
+        [
+          451,
+          4,
+          "e882d5c0cee0934ca30c7c952dd4e9708a486019e8eba20b963d5d7b13272729"
+        ],
+        [
+          460,
+          7,
+          "6cfe1a5db64c9daad3e2e771937f46ce2e5b14ab88aa8e0c4f38ae8c532cc674"
+        ],
+        [
+          473,
+          4,
+          "938b48ee20354eb240c4d58536b38440dfb3522294f610b42e55f51e55e17d43"
+        ],
+        [
+          493,
+          8,
+          "21a15e301824cdac23068336c4646731f51ade4f46f665565a1832e554c9b6dc"
+        ],
+        [
+          512,
+          7,
+          "1ea0a7315ece5964fa6640601ee0234139c01020aba46e169913d85230a0dc02"
+        ],
+        [
+          513,
+          11,
+          "2b972c25a567596ed6a9450000513d1dfab8e371028ceec4898c514dd670c349"
+        ],
+        [
+          531,
+          23,
+          "cda758223ed92dc5a94a1411fe1af0ad922c0e6be35dba35803fa0586c9cf600"
+        ],
+        [
+          569,
+          12,
+          "5ce2599e8dae97e2772da6945e19975daa65852259c5039dd72a124781b04f65"
+        ],
+        [
+          587,
+          6,
+          "fcc969c3e89ecf6c7a5ce4c7bec7de749a0896ed9e8846351f478b9f5d89bdee"
+        ],
+        [
+          618,
+          7,
+          "aae3e4de6eb8738927b6a3d80df37837588f008f7b5b8b0c86480dab0ea84bc9"
+        ],
+        [
+          661,
+          5,
+          "9c79de96143140d789f0cc4c7e2a4a31e21f4508797d36bc031fd02c771db5b4"
+        ],
+        [
+          663,
+          8,
+          "b0d89a4dd666381bfe9e189fca1fcbda36ab1d7743bfd1c70d74c7ad8b5985e7"
+        ],
+        [
+          669,
+          4,
+          "d6da8bd94d60029d1e9c0786c1b689a5353979d8605952381fdc7820c7686fbe"
+        ],
+        [
+          677,
+          4,
+          "6c505834fc45b7a6860a581a57ca9654a157f904428023c0ee68be81dac878b5"
+        ],
+        [
+          704,
+          3,
+          "24189bddaea94c47472025d228d3327b4c21d7bac073477ef9d6f4996d654272"
+        ],
+        [
+          705,
+          8,
+          "1b4f3dd71029a1d1e5bc677f1a3ce8596c4c5c089d7fcff0f1ffef28e1b812ae"
+        ],
+        [
+          738,
+          7,
+          "7fa8bffb100d1418f10d0df51d315b9b9e4421cac007a029d4f162e66984beae"
+        ],
+        [
+          741,
+          10,
+          "080a772bbe209e2835ad0f2244a94fc25c0e9db6d037ad55f4019046cc4bc286"
+        ],
+        [
+          776,
+          10,
+          "c34d3ba37af90e7d3c2f2b9ff3be5811020b28f9ad6153797a5880e6baa10ba6"
+        ],
+        [
+          804,
+          9,
+          "5cac9aefd7e3b4029aaa461b009993c8ac57b15d5dd8d1ea44ad9fe5b7fb5210"
+        ],
+        [
+          881,
+          7,
+          "a40c47aa882c8c5d581b3608fbf80f69daa0322e17629df064309f2024390de1"
+        ],
+        [
+          885,
+          5,
+          "e3b726a6c7e673245739a7522319ccead0048905d4b5f41f5bfacb9d3051de62"
+        ],
+        [
+          893,
+          5,
+          "95efcd35580bbea7454e8ca981feb13205b3703dec88fd201e07219f430a7ba4"
+        ],
+        [
+          896,
+          15,
+          "bde59a94225ed179c43a429abd0036a23a602c04e7a956fd1fea09fdd36c6383"
+        ],
+        [
+          903,
+          8,
+          "bc131ab895f7058e567b3c2f795399d31a1242f1dc565e587743eaf461a2a852"
+        ],
+        [
+          905,
+          5,
+          "60883bcb540e36592b7010a83fc928917104d2a1b8fc8029db5a301dc464d8f5"
+        ],
+        [
+          906,
+          11,
+          "7e65389e499d1f8a954832d4c43737ae0f4c4cf3b55a373872d8af7b639e3f93"
+        ],
+        [
+          907,
+          4,
+          "df81a278be0e37f230da0707f13d6d6a5b941b104d4b644a80baaef6d176d9eb"
+        ],
+        [
+          931,
+          3,
+          "5fea2f7d54d6a3477aa70843870194e0be999bee0ca8caa238425f8d9551fcb9"
+        ],
+        [
+          940,
+          10,
+          "e3c903ef50d06e34be31e8627702e4788b322fc38a2688912e2c7f0ec315de22"
+        ],
+        [
+          943,
+          11,
+          "3ef21a1645787752e63091f08d17d2118dd9e7e2358395a427d44751da11bb6a"
+        ],
+        [
+          970,
+          6,
+          "ce84a9d17b47dfb3d26a2f390d0a0ed3b3b85ab9d4e45779864eeb38f8d56748"
+        ]
+      ],
+      "plan": {
+        "length": 5734029,
+        "sha256": "157fcb609e47c23f7441f233044ceae09108bf0fe4a247ab80c0684fc60d94c2"
+      },
+      "producer": "3b31a9c5d9e02dcb91996a84a5661b99f19a37be0847ccf7a7360dc8b0659e16"
+    }
+  },
+  "trace109": {
+    "length": 100153,
+    "sha256": "07a98633198cea665b4b8ed4602012f7db933e438e250db689217b45382d5e7a"
+  },
+  "version": 1
+}
