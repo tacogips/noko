@@ -185,8 +185,10 @@ module delivery {
     val t = s.slots[idx]
     val epoch = s.head.rev + 1
     val i = { ...bound("Dispatch", s, t, at), grant: grant }
+    // A refusal selects no clock sample or Claim. Clear the preceding
+    // action's observations while keeping the current clock projection.
     val x = if (grant != s.grant or t.owner != s.owner or not(s.cursor))
-      noAuthority(s, "Grant")
+      noAuthority(sample(s, s.now), "Grant")
       else arbitrate(s, i, at,
         putSlot(record(sample(s, at), { ...dispatchRow(t.key, at, epoch), engineId: t.lineRev + 1 }),
           { ...t, phase: "dispatched", epoch: epoch, dispatchEpoch: epoch, claim: at,
@@ -809,6 +811,8 @@ module delivery {
     s.remainingRun == left(s.now, s.runEnd), s.remainingStep == left(s.now, s.stepEnd),
     s.slots[0].start > 0 implies s.nextTick >= s.slots[0].start,
     terminalSafe(s), prioritySafe(s, inp),
+    (inp.op == "Dispatch" and s.reason == "Grant") implies
+      s.status == "Refused" and s.arbitration == noArbitration and s.effect == "None",
     Set(2, 3, 4).forall(serial => revisionsSafe(s.head, serial)),
     s.slots.foldl(true, (ok, t) => ok and (t.key == noKey or and {
       t.lineRev == accountedRevision(s, t.key),
@@ -1057,6 +1061,21 @@ module delivery {
     .then(launch(0, 5, "lost_owner")).expect(safe and s.launches.size() == 0)
     .then(launch(0, 5, "receipt")).expect(safe and s.effect == "Launch")
     .then(launch(0, 5, "late")).expect(safe and s.reason == "Spent" and s.launches.size() == 1)
+
+  action epochGrantRefusal(at: int): bool = dispatch(0, at, 1)
+    .expect(safe and s.status == "Refused" and s.reason == "Grant" and s.arbitration == noArbitration and
+      inp.now == at and inp.grant == 1 and s.grant == 2 and s.now == 4 and lastSelected(s.head) == 4 and
+      s.head.rev == 5 and s.head.rows[4] == row("Recover", workerKey(0, 2), 4) and
+      s.head.i == 2 and s.head.n == 0 and s.head.r == 0 and
+      s.slots[0].key == workerKey(0, 2) and s.slots[0].phase == "reserved" and
+      s.slots[0].reservationRev == 5 and s.slots[0].dispatchEpoch == 0 and
+      s.slots[0].lineRev == 1 and s.slots[0].eventSeq == 0 and s.launchCount == 0 and s.receipt == 0)
+  run Epoch_dispatch_refusal_projection_run = begin("Epoch", true).then(aReserved).then(rotate(0, 4))
+    .expect(safe and s.arbitration.winner == "Proceed" and s.arbitration.raw == 4)
+    .then(epochGrantRefusal(5)).then(epochGrantRefusal(6))
+    .then(dispatch(0, 6, 2)).expect(safe and s.arbitration.winner == "Proceed" and
+      s.arbitration.raw == 6 and s.arbitration.previousRev == 5 and s.head.rev == 6 and
+      s.slots[0].dispatchEpoch == 6 and s.slots[0].lineRev == 2 and s.launchCount == 0)
 
   action nudge = poll(2006, "Nudge", false, false).expect(safe and s.head.n == 1 and s.effect == "Send_Nudge")
   action publishNudge = publish(2006, "owner").expect(safe and s.mailbox == "Published")
