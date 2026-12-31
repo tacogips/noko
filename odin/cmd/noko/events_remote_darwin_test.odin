@@ -86,7 +86,7 @@ source_box_open :: proc(t: ^testing.T, box: ^Source_Box) -> bool {
 	}
 	if !testing.expect_value(t, workflow_register_main({"workflow.json"}), 0) do return false
 	digest := evs.digest_text(evs.digest_bytes(transmute([]u8)string(SOURCE_CONFIG)))
-	raw := fmt.tprintf(`{"version":2,"grants":[{"source_id":"inbox","adapter":"telegram","config_sha256":"%s","account":"synthetic-bot","endpoint":"https://events.invalid","operation":"getUpdates","channels":["42"]}]}`,
+	raw := fmt.tprintf(`{{"version":2,"grants":[{{"source_id":"inbox","adapter":"telegram","config_sha256":"%s","account":"synthetic-bot","endpoint":"https://events.invalid","operation":"getUpdates","channels":["42"]}}]}}`,
 		string(digest[:]))
 	return testing.expect(t, os.write_entire_file(ees_join({box.events, "/source-grants.json"}, a), raw, perm) == nil)
 }
