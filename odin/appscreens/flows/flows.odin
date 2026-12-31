@@ -8,6 +8,7 @@ import "core:mem"
 
 import appmodel "../../appmodel"
 import appshell "../../appshell"
+import ph "../../planhost"
 import pkgcli "../../pkgcli"
 import flowcanvas "canvas"
 
@@ -128,6 +129,7 @@ Note :: struct {
 
 Data :: struct {
 	author:        Author_View,
+	desktop:       Catalog_Desktop_View,
 	notes:         [Part]Note,
 	workflows:     []Workflow, // by id
 	packages:      []Package, // by name
@@ -159,6 +161,7 @@ SCREEN :: appshell.Screen {
 		open       = source_open,
 		read       = source_read,
 		act        = source_act,
+		desktop_act = source_desktop_act,
 		close      = source_close,
 		visible_ms = 1000,
 		hidden_ms  = 30000,
@@ -208,6 +211,7 @@ Store :: struct {
 	stamp:      proc(user: rawptr, part: Part) -> Stamp,
 	workflows:  proc(user: rawptr, a: mem.Allocator) -> ([]Found, string),
 	definition: proc(user: rawptr, id: string, a: mem.Allocator) -> (Definition, string),
+	definition_inputs: proc(user: rawptr, id: string, sequence: i64, inputs: ph.Inputs, a: mem.Allocator) -> (Definition, string),
 	// Whether one workflow is switched on now.
 	activation: proc(user: rawptr, id: string, a: mem.Allocator) -> (now: Activation, problem: string),
 	// True while a catalog that refused to close waits to be closed again. The

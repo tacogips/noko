@@ -15,6 +15,7 @@ import "core:strings"
 
 import appmodel "../../appmodel"
 import appservice "../../appservice"
+import ph "../../planhost"
 import pkgcli "../../pkgcli"
 import flowcanvas "canvas"
 
@@ -62,6 +63,8 @@ Reader :: struct {
 	merged:      ^Bundle, // packages of both listings
 	graph:       ^Bundle,
 	wanted:      u64, // the workflow to draw; 0 none
+	desktop_inputs: ^ph.Input_Set, // lifetime: Source owns while desktop_target is set
+	desktop_target, desktop_sequence: u64,
 	wanted_at:   int, // its row in the workflow bundle
 	visits:      int, // workflow rows looked at, counted in tests
 	graph_stale: bool,
@@ -451,7 +454,18 @@ read_graph :: proc(r: ^Reader) -> bool {
 	}
 	scratch := virtual.arena_allocator(&r.scratch)
 	// row.id lives in the workflow bundle, which this call does not replace.
-	def, problem := r.store.definition(r.store.user, row.id, scratch)
+	def: Definition
+	problem: string
+	inputs: ph.Inputs
+	if r.desktop_inputs != nil && r.desktop_target == row.key && r.desktop_sequence == u64(row.sequence) && r.store.definition_inputs != nil {
+		inputs = ph.input_view(r.desktop_inputs)
+		def, problem = r.store.definition_inputs(r.store.user, row.id, row.sequence, inputs, scratch)
+	} else {
+		def, problem = r.store.definition(r.store.user, row.id, scratch)
+	}
+
+	defer if r.desktop_inputs != nil && r.desktop_target == row.key &&
+		r.desktop_sequence == u64(row.sequence) && r.store.definition_inputs != nil {mem.zero_slice(def.bytes)}
 	// A catalog that refused to close is closed by the next call that opens it,
 	// so a read is due even though this one is answered.
 	held := r.store.held(r.store.user)
@@ -479,7 +493,7 @@ read_graph :: proc(r: ^Reader) -> bool {
 		r.parts[.Workflows].retry_in = RETRY_READS
 	} else {
 		g.sequence, g.active = def.sequence, def.active
-		if !graph_build(g, def.bytes, a, scratch) {g.problem = STEPS_UNREADABLE}
+		if !graph_build(g, def.bytes, a, scratch, inputs) {g.problem = STEPS_UNREADABLE}
 	}
 	if held {r.graph_stale, r.graph_retry = true, RETRY_READS}
 	if r.graph != nil && same_graph(&r.graph.graph, g) {

@@ -15,6 +15,7 @@ import appmodel "../../appmodel"
 import appservice "../../appservice"
 import approot "../../approot"
 import catalog "../../catalog"
+import ph "../../planhost"
 import pkgcli "../../pkgcli"
 import store "../../pkgstore"
 import pkglocal "../../pkgstore/local"
@@ -39,7 +40,7 @@ PAGE :: 100 // the largest page of catalog.read
 Catalog :: struct {
 	config, store: i32, // descriptors, -1 when closed
 	owner:         catalog.Owner,
-	open:          bool,
+	open, initialized: bool,
 }
 
 // What became of a catalog whose owner refused to close.
@@ -56,6 +57,7 @@ Held_Read :: enum u8 {
 	None,
 	List,
 	Definition,
+	Desktop,
 	Activation,
 }
 
@@ -235,8 +237,8 @@ refusal_text :: proc(why: approot.Refusal, a: mem.Allocator) -> string {
 // Opens one of the two default folders for reading. absent is true when it is
 // not there.
 @(private = "file")
-area_open :: proc(home: string, area: approot.Area, a: mem.Allocator) -> (fd: i32, absent: bool, problem: string) {
-	raw, status, why := approot.open_explained(home, area, false)
+catalog_area_open :: proc(home: string, area: approot.Area, a: mem.Allocator, create: bool) -> (fd: i32, absent: bool, problem: string) {
+	raw, status, why := approot.open_explained(home, area, create)
 	switch status {
 	case .Ready: return raw, false, ""
 	case .Absent: return -1, true, ""
@@ -291,8 +293,8 @@ blocked :: proc(r: ^Refusal, read: Held_Read, id, closing: string, a: mem.Alloca
 
 // Reading creates nothing. exists is false when there is no catalog, which is no
 // problem. Never waits for a busy catalog. read and id name the caller.
-@(private = "file")
-catalog_open :: proc(n: ^Native, c: ^Catalog, read: Held_Read, id: string, a: mem.Allocator) -> (exists: bool, problem: string) {
+@(private)
+catalog_open :: proc(n: ^Native, c: ^Catalog, read: Held_Read, id: string, a: mem.Allocator, initialize := false, pinned: Catalog_Location = {}) -> (exists: bool, problem: string) {
 	c^ = {config = -1, store = -1}
 	if kept := release_kept(n); kept != "" {
 		// Still refused. A closed or terminal owner has its own thing to say.
@@ -301,9 +303,9 @@ catalog_open :: proc(n: ^Native, c: ^Catalog, read: Held_Read, id: string, a: me
 	}
 	home := n.home
 	absent: bool
-	c.config, absent, problem = area_open(home, .Catalog_Config, a)
+	c.config, absent, problem = catalog_area_open(home, .Catalog_Config, a, initialize)
 	if problem != "" || absent {return false, problem}
-	c.store, absent, problem = area_open(home, .Catalog_Store, a)
+	c.store, absent, problem = catalog_area_open(home, .Catalog_Store, a, initialize)
 	if problem != "" || absent {
 		return false, diagnosis(problem, close_folders(n, c), a)
 	}
@@ -314,7 +316,14 @@ catalog_open :: proc(n: ^Native, c: ^Catalog, read: Held_Read, id: string, a: me
 	if (authority != .NONE && authority != .ENOENT) || (database != .NONE && database != .ENOENT) {
 		return false, diagnosis("The workflow catalog cannot be read.", close_folders(n, c), a)
 	}
-	if authority == .ENOENT && database == .ENOENT {return false, close_folders(n, c)}
+	mode := catalog.Open_Mode.Existing
+	if initialize && (authority != .ENOENT || database != .ENOENT) {
+		return false, diagnosis("The default catalog appeared after preview.", close_folders(n, c), a)
+	}
+	if authority == .ENOENT && database == .ENOENT {
+		if !initialize {return false, close_folders(n, c)}
+		mode = .Init
+	}
 	cs, ds: posix.stat_t
 	if posix.fstat(posix.FD(c.config), &cs) != .OK || posix.fstat(posix.FD(c.store), &ds) != .OK {
 		return false, diagnosis("The workflow catalog cannot be read.", close_folders(n, c), a)
@@ -323,11 +332,18 @@ catalog_open :: proc(n: ^Native, c: ^Catalog, read: Held_Read, id: string, a: me
 		store_fd = c.store, config_fd = c.config, device = u64(ds.st_dev), inode = u64(ds.st_ino),
 		config_device = u64(cs.st_dev), config_inode = u64(cs.st_ino),
 	}
-	owner, err := catalog.open(root, .Existing, a)
+	if initialize &&
+	   (pinned.store != {} && pinned.store != (appmodel.Desktop_Pin{root.device, root.inode}) ||
+	    pinned.config != {} && pinned.config != (appmodel.Desktop_Pin{root.config_device, root.config_inode})) {
+		return false, diagnosis(CHANGED_UNDER, close_folders(n, c), a)
+	}
+	owner: catalog.Owner
+	err: catalog.Error
+	if mode == .Init {owner, err = catalog.init_user(root)} else {owner, err = catalog.open(root, .Existing, a)}
 	if err != .None {
 		return false, diagnosis(open_text(err), close_folders(n, c), a)
 	}
-	c.owner, c.open = owner, true
+	c.owner, c.open, c.initialized = owner, true, mode == .Init
 	n.opens += 1
 	return true, ""
 }
@@ -372,7 +388,7 @@ BOTH_UNCLOSED :: "A workflow catalog file and folder could not be closed."
 // and moves into n. Only Busy, which leaves the connection open, is tried again;
 // after any other refusal nothing is closed a second time. A consumed owner is
 // gone also when one of its own descriptors failed to close.
-@(private = "file")
+@(private)
 catalog_close :: proc(n: ^Native, c: ^Catalog) -> (problem: string) {
 	if !c.open {return close_folders(n, c)}
 	state, err := n.close_owner(&c.owner)
@@ -387,7 +403,7 @@ catalog_close :: proc(n: ^Native, c: ^Catalog) -> (problem: string) {
 
 // Closes after a read. failure is "" when the read succeeded. What both said is
 // remembered when the owner is then held and can be tried again.
-@(private = "file")
+@(private)
 close_after :: proc(n: ^Native, c: ^Catalog, read: Held_Read, id, failure: string, a: mem.Allocator) -> string {
 	said := diagnosis(failure, catalog_close(n, c), a)
 	if failure != "" && n.held == .Refused {remember(&n.refused, read, id, said)}
@@ -479,6 +495,31 @@ definition :: proc(user: rawptr, id: string, a: mem.Allocator) -> (Definition, s
 	if quarantined && failure == "" {failure = "The steps of this workflow cannot be read."}
 	if said := close_after(n, &c, .Definition, id, failure, a); said != "" {return {}, said}
 	return Definition{bytes = detail.bytes, sequence = detail.sequence, active = detail.active}, ""
+}
+
+// The caller holds the opened catalog while checking the exact projected
+// revision and using the source. The owning detail must be released once.
+@(private)
+catalog_detail_inputs :: proc(c: ^Catalog, key: catalog.Snapshot, inputs: ph.Inputs, a: mem.Allocator) -> (catalog.Detail, catalog.Error) {
+	return catalog.detail_inputs(&c.owner, {principal = "local", read = true, source = true}, key.id, key, true, inputs, a)
+}
+
+@(private)
+definition_inputs :: proc(user: rawptr, id: string, sequence: i64, inputs: ph.Inputs, a: mem.Allocator) -> (Definition, string) {
+	n := (^Native)(user)
+	c: Catalog
+	exists, problem := catalog_open(n, &c, .Desktop, id, a)
+	if problem != "" {return {}, problem}
+	if !exists {return {}, "This workflow is no longer registered."}
+	key := catalog.Snapshot{authority = c.owner.root.authority, id = id, sequence = sequence}
+	detail, e := catalog_detail_inputs(&c, key, inputs, a)
+	defer catalog.release_detail(&detail)
+	failed := e != .None || c.owner.quarantined || !detail.current
+	failure := "The exact stored revision needs its original inputs and dependency permissions." if failed else ""
+	if said := close_after(n, &c, .Desktop, id, failure, a); said != "" {return {}, said}
+	def := Definition{bytes = detail.bytes, sequence = detail.sequence, active = detail.active}
+	detail.bytes = nil
+	return def, ""
 }
 
 // The head alone: no source is read and no plan compiled. Only a workflow of the
@@ -755,7 +796,7 @@ installed_of :: proc(result: ^pkglocal.Outcome, a: mem.Allocator) -> (out, warni
 }
 
 native_store :: proc(n: ^Native) -> Store {
-	return Store{user = n, stamp = stamp, workflows = workflows, definition = definition, activation = activation, held = owner_waits, packages = packages, offered = offered_rows, install = install_package}
+	return Store{user = n, stamp = stamp, workflows = workflows, definition = definition, definition_inputs = definition_inputs, activation = activation, held = owner_waits, packages = packages, offered = offered_rows, install = install_package}
 }
 
 // ---- the source --------------------------------------------------------------
@@ -765,6 +806,8 @@ Source_State :: struct {
 	native:    Native,
 	reader:    ^Reader,
 	author:    Author,
+	desktop:   Catalog_Desktop,
+	env:       appmodel.Env,
 	allocator: mem.Allocator,
 }
 
@@ -772,7 +815,7 @@ Source_State :: struct {
 source_open :: proc(env: appmodel.Env, a: mem.Allocator) -> (rawptr, bool) {
 	s, err := new(Source_State, a)
 	if err != nil {return nil, false}
-	s.allocator = a
+	s.allocator, s.env = a, env
 	if !native_open(&s.native, env.home, a) {
 		free(s, a)
 		return nil, false
@@ -791,6 +834,7 @@ source_open :: proc(env: appmodel.Env, a: mem.Allocator) -> (rawptr, bool) {
 @(private)
 source_read :: proc(state: rawptr, full: bool, stop: ^appservice.Signal, draft: ^appmodel.Draft, problem: ^appmodel.Problem) -> appmodel.Read_Status {
 	s := (^Source_State)(state)
+	desktop_read(s)
 	if author_tick(&s.author) {s.reader.dirty = true}
 	result := reader_read(s.reader, full, stop, draft, problem)
 	if result == .Published || result == .More {
@@ -802,6 +846,13 @@ source_read :: proc(state: rawptr, full: bool, stop: ^appservice.Signal, draft: 
 			return .Failed
 		}
 		data.author = v
+		desktop, cloned := catalog_desktop_snapshot(s, draft.allocator)
+		if !cloned {
+			s.reader.dirty = true
+			set_problem(problem, NO_MEMORY)
+			return .Failed
+		}
+		data.desktop = desktop
 	}
 	return result
 }
@@ -821,6 +872,7 @@ source_act :: proc(state: rawptr, action: appmodel.Action, stop: ^appservice.Sig
 source_close :: proc(state: rawptr) {
 	s := (^Source_State)(state)
 	author_reset(&s.author)
+	desktop_destroy(s)
 	reader_close(s.reader)
 	native_close(&s.native)
 	free(s, s.allocator)

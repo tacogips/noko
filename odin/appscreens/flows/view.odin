@@ -73,6 +73,7 @@ Install :: struct {
 Screen_State :: struct {
 	tab:        Tab,
 	authoring: bool,
+	catalog:   Catalog_Controls,
 	author_modal: bool,
 	author_pending: u64,
 	lists:      [Tab]appshell.List,
@@ -93,12 +94,15 @@ screen_create :: proc(a: mem.Allocator) -> (rawptr, bool) {
 	s, err := new(Screen_State, a)
 	if err != nil {return nil, false}
 	s.view = {zoom = 100}
+	s.catalog.allocator = a
 	return s, true
 }
 
 @(private)
 screen_destroy :: proc(state: rawptr, a: mem.Allocator) {
-	free((^Screen_State)(state), a)
+	s := (^Screen_State)(state)
+	clear_catalog_editor(&s.catalog)
+	free(s, a)
 }
 
 @(private)
@@ -578,9 +582,17 @@ screen_build :: proc(state: rawptr, v: ^appshell.View, f: ^appshell.Frame) {
 	detail_x := a.detail.left + 16
 	if ok {draw_list(s, v, f, data, a.list)}
 	text := empty_text(s, v, data, ok)
-	if text != "" {appshell.frame_label(f, text, .Body, detail_x, a.detail.top + 27, a.detail.width - 32, theme.ink_secondary)}
+	if text != "" && !(s.tab == .Workflows && s.catalog.open && catalog_runtime_available(v)) {appshell.frame_label(f, text, .Body, detail_x, a.detail.top + 27, a.detail.width - 32, theme.ink_secondary)}
 	if !ok {return}
 	if s.tab == .Workflows {
+		if catalog_runtime_available(v) {
+			if s.catalog.open {
+				desktop_controls_build(s, v, f, data, a)
+				return
+			}
+			button(f, {a.detail.left + max(a.detail.width - 150, 0), a.detail.top + 8, 134, 28}, {KIND_DESKTOP, u64(Desktop_Control.Open)},
+				"Catalog actions", theme.subtle, theme.ink)
+		}
 		if text == "" {draw_workflow(s, v, f, data, a)}
 		return
 	}
@@ -626,9 +638,11 @@ clicked :: proc(s: ^Screen_State, v: ^appshell.View, e: appshell.Event) -> bool 
 	case KIND_WORKFLOW:
 		// A row stays in the scene until the next build: after a change of tab it
 		// is not on screen any more. Its own tab keeps clicks between builds.
-		if s.tab != .Workflows {return false}
+		if s.tab != .Workflows || s.catalog.ticket != 0 {return false}
 		data, ok := data_of(v)
-		return ok && select_workflow(s, v, t.key, clicked_index(s, v, data, .Workflows, t.key))
+		if !ok || !select_workflow(s, v, t.key, clicked_index(s, v, data, .Workflows, t.key)) {return false}
+		if s.catalog.open {desktop_sync_view(s, v)}
+		return true
 	case KIND_PACKAGE:
 		if s.tab != .Packages {return false}
 		data, ok := data_of(v)
@@ -712,16 +726,20 @@ screen_event :: proc(state: rawptr, v: ^appshell.View, e: appshell.Event) -> boo
 	s := (^Screen_State)(state)
 	switch e.kind {
 	case .Click:
-		if s.author_modal {return false}
+		if s.author_modal || s.catalog.modal {return false}
+		if e.target.kind == KIND_DESKTOP {return !s.authoring && catalog_click(s, v, e)}
 		if s.authoring && e.target.kind != KIND_TAB {return author_click(s, v, e)}
 		return clicked(s, v, e)
 	case .Scroll:
 		if s.authoring {return false}
 		return scrolled(s, v, e)
 	case .Key:
-		if s.authoring {return false}
-		return key_down(s, v, e)
+		if s.authoring || s.catalog.ticket != 0 || s.catalog.modal {return false}
+		changed := key_down(s, v, e)
+		if changed && s.catalog.open {desktop_sync_view(s, v)}
+		return changed
 	case .Data:
+		if s.catalog.open {desktop_sync_view(s, v)}
 		if data, ok := data_of(v); ok {reindex(s, data)}
 		retire_show(s, v)
 		want_graph(s, v)
@@ -730,6 +748,13 @@ screen_event :: proc(state: rawptr, v: ^appshell.View, e: appshell.Event) -> boo
 		return true
 	case .Outcome:
 		ticket := e.outcome.ticket
+		if ticket != 0 && ticket == s.catalog.ticket {
+			s.catalog.ticket = 0
+			if e.outcome.desktop.state == .Stale {
+				s.catalog.key = {}
+				s.catalog.local_message = "The catalog selection changed. Review it again."
+			}
+		}
 		if ticket == s.author_pending {s.author_pending = 0}
 		// An answered show clears only the ticket, so that a failing workflow is
 		// not asked for in a loop.

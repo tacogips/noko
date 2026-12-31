@@ -47,8 +47,8 @@ step_part :: proc(role: fp.Step_Role) -> Step_Part {
 // Fills entry, world, steps and edges of graph from the source. Names are cloned
 // into a, because the plan's are released here. False: nothing usable.
 @(private)
-graph_build :: proc(graph: ^Graph, source: []u8, a, scratch: mem.Allocator) -> bool {
-	plan, diagnostic := host.open_inputs(source, {}, host.definition_caps(), scratch)
+graph_build :: proc(graph: ^Graph, source: []u8, a, scratch: mem.Allocator, inputs: host.Inputs = {}) -> bool {
+	plan, diagnostic := host.open_inputs(source, inputs, host.definition_caps(), scratch)
 	if diagnostic.code != .None {return false}
 	defer fp.release(&plan)
 	view, verr := new(host.View, scratch)
