@@ -384,8 +384,16 @@ def lit(value):
     return f"({value})" if value < 0 else str(value)
 
 
-def declaration_args(parameters):
-    return "".join(f" ({name} : {TYPES[ty]})" for name, ty in parameters)
+def referenced_names(value):
+    # Skip string literals, record field assignments and projections.
+    tokens = re.finditer(rf'{STRING}|(?<!\.)\b({ID})\b(?!\s*:=)', value)
+    return {token[1] for token in tokens if token[1] is not None}
+
+
+def declaration_args(parameters, body=None):
+    used = referenced_names(body) if body is not None else {name for name, _ in parameters}
+    return "".join(f" ({name if name in used else '_' + name} : {TYPES[ty]})"
+                   for name, ty in parameters)
 
 
 class Translation:
@@ -535,25 +543,29 @@ class Translation:
         if is_init:
             require(not guards, "action:init", "unexpected init guard")
             return f"def initial : PairState :=\n  {{ s := {assigned['s']}, inp := {assigned['inp']} }}\n"
-        parameters = declaration_args(declaration.parameters)
-        operands = "".join(" " + key for key, _ in declaration.parameters)
+        parameters = (("s", "State"), ("inp", "Input"), *declaration.parameters)
+        operands = "".join(" " + key for key, _ in parameters)
         guard = " ∧\n  ".join(f"({clause})" for clause in guards) or "True"
+        input_body = assigned["inp"]
+        action_body = f"{{ s := ({assigned['s']}), inp := input_{name}{operands} }}"
         return (
-            f"def guard_{name} (s : State) (inp : Input){parameters} : Prop :=\n  {guard}\n\n"
-            f"def input_{name} (s : State) (inp : Input){parameters} : Input :=\n"
-            f"  {assigned['inp']}\n\n"
-            f"def action_{name} (s : State) (inp : Input){parameters} : PairState :=\n"
-            f"  {{ s := ({assigned['s']}), inp := input_{name} s inp{operands} }}\n"
+            f"def guard_{name}{declaration_args(parameters, guard)} : Prop :=\n  {guard}\n\n"
+            f"def input_{name}{declaration_args(parameters, input_body)} : Input :=\n  {input_body}\n\n"
+            f"def action_{name}{declaration_args(parameters, action_body)} : PairState :=\n  {action_body}\n"
         )
 
     @staticmethod
     def with_lets(bindings, value):
+        used = referenced_names(value)
         clauses = []
-        for name, term, ty in bindings:
-            clauses.append(f"let {name} := {term}; ")
+        for name, term, ty in reversed(bindings):
             if ty == "prop":
                 clauses.append(f"letI : Decidable {name} := inferInstanceAs (Decidable {term}); ")
-        return "".join([*clauses, value])
+                used.add(name)
+            binder = name if name in used else "_" + name
+            clauses.append(f"let {binder} := {term}; ")
+            used.update(referenced_names(term))
+        return "".join([*reversed(clauses), value])
 
     def run_chain(self, name, node):
         kind = node[0]

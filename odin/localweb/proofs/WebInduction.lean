@@ -62,109 +62,109 @@ def expected (state : State) (input : Input) : Reply :=
 def initial : PairState :=
   { s := { phase := "stopped", requested := 0, port := 0, generation := 1, record := 0, inventory := "empty", profile := "default", status := 0, code := "" }, inp := noInput }
 
-def guard_bind (s : State) (inp : Input) (wanted : Int) (assigned : Int) (ok : Bool) : Prop :=
+def guard_bind (s : State) (_inp : Input) (_wanted : Int) (_assigned : Int) (_ok : Bool) : Prop :=
   ((s.phase = "stopped"))
 
-def input_bind (s : State) (inp : Input) (wanted : Int) (assigned : Int) (ok : Bool) : Input :=
+def input_bind (_s : State) (_inp : Input) (wanted : Int) (assigned : Int) (ok : Bool) : Input :=
   { { { { noInput with op := "bind" } with requested := wanted } with assigned := assigned } with ok := ok }
 
 def action_bind (s : State) (inp : Input) (wanted : Int) (assigned : Int) (ok : Bool) : PairState :=
   { s := ({ { { { { s with phase := (if (ok = true) then "bound" else "stopped") } with requested := wanted } with port := (if (¬ (ok = true)) then 0 else (if (wanted = 0) then assigned else wanted)) } with status := 0 } with code := (if (ok = true) then "" else "bind_failed") }), inp := input_bind s inp wanted assigned ok }
 
-def guard_publish (s : State) (inp : Input) (ok : Bool) : Prop :=
+def guard_publish (s : State) (_inp : Input) (_ok : Bool) : Prop :=
   ((s.phase = "bound"))
 
-def input_publish (s : State) (inp : Input) (ok : Bool) : Input :=
+def input_publish (_s : State) (_inp : Input) (ok : Bool) : Input :=
   { { noInput with op := "publish" } with ok := ok }
 
 def action_publish (s : State) (inp : Input) (ok : Bool) : PairState :=
   { s := ({ { { { { s with phase := (if (ok = true) then "published" else "stopped") } with port := (if (ok = true) then s.port else 0) } with record := (if (ok = true) then s.generation else s.record) } with status := 0 } with code := (if (ok = true) then "" else "publish_failed") }), inp := input_publish s inp ok }
 
-def guard_send (s : State) (inp : Input) (method : String) (path : String) (hostPort : Int) (token : Int) (announced : Int) : Prop :=
+def guard_send (s : State) (_inp : Input) (_method : String) (_path : String) (_hostPort : Int) (_token : Int) (_announced : Int) : Prop :=
   (((s.phase = "published") ∨ (s.phase = "replaced")))
 
-def input_send (s : State) (inp : Input) (method : String) (path : String) (hostPort : Int) (token : Int) (announced : Int) : Input :=
-  let input := { { { { { { noInput with op := "request" } with method := method } with path := path } with hostPort := hostPort } with token := token } with announced := announced }; let reply := (expected s input); input
+def input_send (s : State) (_inp : Input) (method : String) (path : String) (hostPort : Int) (token : Int) (announced : Int) : Input :=
+  let input := { { { { { { noInput with op := "request" } with method := method } with path := path } with hostPort := hostPort } with token := token } with announced := announced }; let _reply := (expected s input); input
 
 def action_send (s : State) (inp : Input) (method : String) (path : String) (hostPort : Int) (token : Int) (announced : Int) : PairState :=
   { s := (let input := { { { { { { noInput with op := "request" } with method := method } with path := path } with hostPort := hostPort } with token := token } with announced := announced }; let reply := (expected s input); { { s with status := reply.status } with code := reply.code }), inp := input_send s inp method path hostPort token announced }
 
-def guard_stream (s : State) (inp : Input) (path : String) (accumulated : Int) (incoming : Int) : Prop :=
+def guard_stream (s : State) (_inp : Input) (_path : String) (_accumulated : Int) (_incoming : Int) : Prop :=
   ((s.phase = "published"))
 
-def input_stream (s : State) (inp : Input) (path : String) (accumulated : Int) (incoming : Int) : Input :=
+def input_stream (_s : State) (_inp : Input) (path : String) (accumulated : Int) (incoming : Int) : Input :=
   { { { { noInput with op := "stream" } with path := path } with accumulated := accumulated } with announced := incoming }
 
 def action_stream (s : State) (inp : Input) (path : String) (accumulated : Int) (incoming : Int) : PairState :=
   { s := ({ { s with status := (if ((accumulated + incoming) ≤ (capOf path)) then 0 else 413) } with code := (if ((accumulated + incoming) ≤ (capOf path)) then "" else "body_too_large") }), inp := input_stream s inp path accumulated incoming }
 
-def guard_send_root (s : State) (inp : Input) (method : String) (path : String) (hostPort : Int) (announced : Int) (mounted : Bool) (navigation : Bool) : Prop :=
+def guard_send_root (s : State) (_inp : Input) (_method : String) (_path : String) (_hostPort : Int) (_announced : Int) (_mounted : Bool) (_navigation : Bool) : Prop :=
   (((s.phase = "published") ∨ (s.phase = "replaced")))
 
-def input_send_root (s : State) (inp : Input) (method : String) (path : String) (hostPort : Int) (announced : Int) (mounted : Bool) (navigation : Bool) : Input :=
-  let input := { { { { { { { noInput with op := "request" } with method := method } with path := path } with hostPort := hostPort } with announced := announced } with mounted := mounted } with navigation := navigation }; let reply := (expected s input); input
+def input_send_root (s : State) (_inp : Input) (method : String) (path : String) (hostPort : Int) (announced : Int) (mounted : Bool) (navigation : Bool) : Input :=
+  let input := { { { { { { { noInput with op := "request" } with method := method } with path := path } with hostPort := hostPort } with announced := announced } with mounted := mounted } with navigation := navigation }; let _reply := (expected s input); input
 
 def action_send_root (s : State) (inp : Input) (method : String) (path : String) (hostPort : Int) (announced : Int) (mounted : Bool) (navigation : Bool) : PairState :=
   { s := (let input := { { { { { { { noInput with op := "request" } with method := method } with path := path } with hostPort := hostPort } with announced := announced } with mounted := mounted } with navigation := navigation }; let reply := (expected s input); { { s with status := reply.status } with code := reply.code }), inp := input_send_root s inp method path hostPort announced mounted navigation }
 
-def guard_stream_root (s : State) (inp : Input) (incoming : Int) : Prop :=
+def guard_stream_root (s : State) (_inp : Input) (_incoming : Int) : Prop :=
   ((s.phase = "published"))
 
-def input_stream_root (s : State) (inp : Input) (incoming : Int) : Input :=
+def input_stream_root (s : State) (_inp : Input) (incoming : Int) : Input :=
   let fits := (incoming ≤ (capOf "/")); letI : Decidable fits := inferInstanceAs (Decidable (incoming ≤ (capOf "/"))); { { { { { noInput with op := "stream" } with method := "GET" } with path := "/" } with hostPort := s.port } with announced := incoming }
 
 def action_stream_root (s : State) (inp : Input) (incoming : Int) : PairState :=
   { s := (let fits := (incoming ≤ (capOf "/")); letI : Decidable fits := inferInstanceAs (Decidable (incoming ≤ (capOf "/"))); { { s with status := (if fits then 0 else 413) } with code := (if fits then "" else "body_too_large") }), inp := input_stream_root s inp incoming }
 
-def guard_expire (s : State) (inp : Input) (elapsed : Int) : Prop :=
+def guard_expire (s : State) (_inp : Input) (_elapsed : Int) : Prop :=
   ((s.phase = "published"))
 
-def input_expire (s : State) (inp : Input) (elapsed : Int) : Input :=
+def input_expire (_s : State) (_inp : Input) (elapsed : Int) : Input :=
   { { noInput with op := "expire" } with elapsed := elapsed }
 
 def action_expire (s : State) (inp : Input) (elapsed : Int) : PairState :=
   { s := ({ { s with status := (if (elapsed ≥ 15000) then 408 else 0) } with code := (if (elapsed ≥ 15000) then "read_timeout" else "") }), inp := input_expire s inp elapsed }
 
-def guard_change (s : State) (inp : Input) (found : String) : Prop :=
+def guard_change (_s : State) (_inp : Input) (_found : String) : Prop :=
   True
 
-def input_change (s : State) (inp : Input) (found : String) : Input :=
+def input_change (_s : State) (_inp : Input) (found : String) : Input :=
   { { noInput with op := "inventory" } with inventory := found }
 
 def action_change (s : State) (inp : Input) (found : String) : PairState :=
   { s := ({ { { s with inventory := found } with status := 0 } with code := "" }), inp := input_change s inp found }
 
-def guard_probe (s : State) (inp : Input) : Prop :=
+def guard_probe (_s : State) (_inp : Input) : Prop :=
   True
 
-def input_probe (s : State) (inp : Input) : Input :=
+def input_probe (_s : State) (_inp : Input) : Input :=
   { noInput with op := "probe" }
 
 def action_probe (s : State) (inp : Input) : PairState :=
   { s := ((if (s.record = 0) then { { s with status := 0 } with code := "no_state" } else (if ((s.phase = "published") ∧ (s.record = s.generation)) then { { s with status := 200 } with code := "health" } else { { s with status := 0 } with code := "refused" }))), inp := input_probe s inp }
 
-def guard_replace (s : State) (inp : Input) : Prop :=
+def guard_replace (s : State) (_inp : Input) : Prop :=
   ((s.phase = "published"))
 
-def input_replace (s : State) (inp : Input) : Input :=
+def input_replace (_s : State) (_inp : Input) : Input :=
   { noInput with op := "replace" }
 
 def action_replace (s : State) (inp : Input) : PairState :=
   { s := ({ { { { s with phase := "replaced" } with record := successor } with status := 0 } with code := "" }), inp := input_replace s inp }
 
-def guard_stop (s : State) (inp : Input) : Prop :=
+def guard_stop (s : State) (_inp : Input) : Prop :=
   (((s.phase = "published") ∨ (s.phase = "replaced")))
 
-def input_stop (s : State) (inp : Input) : Input :=
+def input_stop (_s : State) (_inp : Input) : Input :=
   { noInput with op := "stop" }
 
 def action_stop (s : State) (inp : Input) : PairState :=
   { s := ({ { { { s with phase := "stopping" } with record := (if (s.record = s.generation) then 0 else s.record) } with status := 0 } with code := "" }), inp := input_stop s inp }
 
-def guard_exit_host (s : State) (inp : Input) : Prop :=
+def guard_exit_host (s : State) (_inp : Input) : Prop :=
   ((s.phase = "stopping"))
 
-def input_exit_host (s : State) (inp : Input) : Input :=
+def input_exit_host (_s : State) (_inp : Input) : Input :=
   { noInput with op := "exit" }
 
 def action_exit_host (s : State) (inp : Input) : PairState :=
@@ -378,7 +378,7 @@ theorem ordinary_exact (x : PairState) (method path : String) (offset token anno
   rcases domain with ⟨methods, paths, _, _, _⟩
   rcases methods with rfl | rfl <;>
     rcases paths with rfl | rfl | rfl | rfl | rfl <;>
-    simp [expected, input_send, noInput, ordinaryReply, ordinaryCap, capOf, rootRequestPath, host, and_assoc]
+    simp [expected, input_send, noInput, ordinaryReply, ordinaryCap, capOf, rootRequestPath, host]
 
 theorem root_exact (x : PairState) (method path : String) (offset announced : Int)
     (mounted navigation : Bool) (domain : Choices (.send_root method path offset announced mounted navigation)) :
@@ -388,20 +388,32 @@ theorem root_exact (x : PairState) (method path : String) (offset announced : In
   rcases domain with ⟨methods, paths, _, _, _, _⟩
   rcases methods with rfl | rfl | rfl <;>
     rcases paths with rfl | rfl | rfl <;>
-    simp [expected, input_send_root, noInput, capOf, rootRequestPath, rootReply, host, and_assoc]
+    simp [expected, input_send_root, noInput, capOf, rootRequestPath, rootReply, host]
+
+private theorem empty_if (guard : Prop) [Decidable guard] (yes no : Reply) (inventory : String)
+    (onTrue : guard → EmptyReply yes.status yes.code inventory)
+    (onFalse : ¬guard → EmptyReply no.status no.code inventory) :
+    EmptyReply (if guard then yes else no).status (if guard then yes else no).code inventory := by
+  by_cases holds : guard
+  · rw [if_pos holds]
+    exact onTrue holds
+  · rw [if_neg holds]
+    exact onFalse holds
 
 private theorem ordinary_empty (g : Int) (inventory method path : String) (offset token announced : Int) :
     EmptyReply (ordinaryReply g inventory method path offset token announced).status
       (ordinaryReply g inventory method path offset token announced).code inventory := by
-  unfold ordinaryReply EmptyReply
-  repeat' split <;> simp_all
+  unfold ordinaryReply
+  repeat' (apply empty_if <;> intro)
+  all_goals first | exact Or.inr (by assumption) | simp [EmptyReply]
 
 private theorem root_never_empty (method path : String) (offset announced : Int)
     (mounted navigation : Bool) (inventory : String) :
     EmptyReply (rootReply method path offset announced mounted navigation).status
       (rootReply method path offset announced mounted navigation).code inventory := by
-  unfold rootReply EmptyReply
-  repeat' split <;> simp_all
+  unfold rootReply
+  repeat' (apply empty_if <;> intro)
+  all_goals simp [EmptyReply]
 
 private theorem root_selects (x : PairState) (method path : String) (offset announced : Int)
     (mounted navigation : Bool) (domain : Choices (.send_root method path offset announced mounted navigation)) :
@@ -412,7 +424,7 @@ private theorem root_selects (x : PairState) (method path : String) (offset anno
   rcases domain with ⟨methods, _, offsets, sizes, _, _⟩
   rcases methods with rfl | rfl | rfl <;> rcases offsets with rfl | rfl <;> rcases sizes with rfl | rfl <;>
     simp [rootReply, ConsoleReply, ConsoleInput, input_send_root, noInput, host, and_assoc] <;>
-    split <;> simp_all [and_assoc]
+    split <;> simp_all
 
 theorem root_necessity (x : PairState) (method path : String) (offset announced : Int)
     (mounted navigation : Bool) (domain : Choices (.send_root method path offset announced mounted navigation)) :
@@ -549,7 +561,8 @@ private theorem change_inv (x : PairState) (found : String)
     (shape : Shape x.s) (domain : Choices (.change found)) :
     Inv (advance x (.change found)) := by
   obtain ⟨gen, _, ports, phase⟩ := shape
-  apply quiet _ ⟨gen, domain, ports, phase⟩
+  apply quiet
+  · exact ⟨gen, domain, ports, phase⟩
   · left
     change (0 : Int) ≠ 200
     decide
@@ -565,8 +578,9 @@ private theorem probe_inv (x : PairState) (shape : Shape x.s) : Inv (advance x .
       decide
   · by_cases live : x.s.phase = "published" ∧ x.s.record = x.s.generation
     · apply quiet
-      · simpa [advance, action_probe, absent, live, Shape] using shape
-      · simp [advance, action_probe, absent, live]
+      · simpa only [advance, action_probe, if_neg absent, if_pos live] using shape
+      · have reply : (200 : Int) ≠ 200 ∨ "health" ≠ "empty" := Or.inr (by decide)
+        simpa only [advance, action_probe, if_neg absent, if_pos live] using reply
       · change "probe" ≠ "request"
         decide
     · apply quiet
@@ -596,9 +610,17 @@ private theorem stop_inv (x : PairState) (shape : Shape x.s) (serving : enabled 
     · have replacement : x.s.record = 99 := by simpa [PhaseRecord, replaced] using record
       by_cases same : x.s.record = x.s.generation
       · simp [same]
-      · simp [same, replacement]
-  apply quiet <;>
-    simp [advance, action_stop, input_stop, Shape, Ports, PhaseRecord, gen, inventory, live, clearsOrRetains]
+      · rw [if_neg same, replacement]
+        exact Or.inr rfl
+  apply quiet
+  · refine ⟨gen, inventory, ?_, Or.inr (Or.inr ⟨Or.inr (Or.inr rfl), clearsOrRetains⟩)⟩
+    change Ports "stopping" x.s.port
+    simpa [Ports] using live
+  · left
+    change (0 : Int) ≠ 200
+    decide
+  · change "stop" ≠ "request"
+    decide
 
 private theorem exit_inv (x : PairState) (shape : Shape x.s) (stopping : enabled x .exit_host) :
     Inv (advance x .exit_host) := by
@@ -686,7 +708,7 @@ theorem collision_99 :
   have rr := replacement_reachable reached stopped
   have rp := extend rr .probe trivial trivial
   have rs := extend rp .stop trivial (Or.inr (by
-    simp [enabled, guard_stop, advance, action_probe, replacement, action_replace, successor]))
+    simp [advance, action_probe, replacement, action_replace, successor]))
   have re := extend rs .exit_host trivial rfl
   refine ⟨x, reached, g, stopped, rr, rp, rs, re, rfl, ?_⟩
   simp [replacement, up, advance, action_bind, action_publish, action_replace, action_probe,
@@ -721,7 +743,7 @@ theorem survives_98_and_100 :
   have rnext := replacement_reachable rn stoppedNext
   have rt := extend rnext .stop trivial (Or.inr rfl)
   refine ⟨x, reached, g, stopped, rr, rs, re, rp, rn, rnext, rt, ?_⟩
-  simp [cycle, replacement, up, advance, action_bind, action_publish, action_replace, action_stop,
+  simp [replacement, up, advance, action_bind, action_publish, action_replace, action_stop,
     action_exit_host, action_probe, successor, g]
 
 theorem successorPreservation_witness :
