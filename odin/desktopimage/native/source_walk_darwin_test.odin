@@ -133,6 +133,7 @@ Walk_Fixture :: struct {
 	evidence: Walk_Fixture_Wire,
 	projection: Approval_Projection,
 	expected: local.Release_Source_Expected,
+	baseline: local.Release_Baseline,
 	input: Engine_Input,
 	request_wire: [8192]u8,
 	clock: u64,
@@ -444,6 +445,10 @@ walk_fixture_make :: proc(t: ^testing.T, f: ^Walk_Fixture) -> bool {
 	}
 	if f.input.allocator.procedure == nil do f.input.allocator = context.allocator
 	f.clock = 1
+	baseline, inspected := source_fixture_inspect_baseline(t, walk_fixture_fd(f, .Workspace), walk_fixture_fd(f, .Run),
+	                                                       &f.expected)
+	if !inspected do return false
+	f.baseline = baseline
 	return true
 }
 
@@ -480,7 +485,7 @@ walk_fixture_fd :: proc(f: ^Walk_Fixture, root: Walk_Fixture_Root) -> posix.FD {
 walk_fixture_open :: proc(f: ^Walk_Fixture) -> Engine_Outcome {
 	// lifetime: the fixture, its host callbacks and every input view stay live through close.
 	return source_walk_open(&f.owner, walk_fixture_fd(f, .Workspace), walk_fixture_fd(f, .Run),
-	                        walk_fixture_fd(f, .Parent), &f.projection, &f.input, f,
+	                        walk_fixture_fd(f, .Parent), &f.projection, &f.baseline, &f.input, f,
 	                        walk_fixture_current, walk_fixture_permission)
 }
 

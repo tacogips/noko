@@ -133,6 +133,7 @@ Source_Fixture :: struct {
 	evidence: Source_Fixture_Wire,
 	projection: Approval_Projection,
 	expected: local.Release_Source_Expected,
+	baseline: local.Release_Baseline,
 	input: Engine_Input,
 	request_wire: [8192]u8,
 	clock: u64,
@@ -393,6 +394,37 @@ source_fixture_stage :: proc(t: ^testing.T, f: ^Source_Fixture, r: ^Approval_Req
 	       source_fixture_evidence(t, f, r, SOURCE_EVIDENCE_LEAF)
 }
 
+// Independently inventory the published fixture before any consumed read.
+@(private)
+source_fixture_inspect_baseline :: proc(t: ^testing.T, ws_fd, run_fd: posix.FD,
+                                        expected: ^local.Release_Source_Expected) -> (local.Release_Baseline, bool) {
+	ws, ws_err := local.workspace_open(ws_fd, expected.workspace.id)
+	if !testing.expect_value(t, ws_err, dd.Error.None) do return {}, false
+	run, run_err := local.workspace_open(run_fd, expected.metadata_owner.id)
+	baseline: local.Release_Baseline
+	ok := testing.expect_value(t, run_err, dd.Error.None)
+	if ok {
+		ok = testing.expect_value(t, local.workspace_bind_stage_metadata(&ws, &run), dd.Error.None)
+		if ok {
+			allowed := dd.Outcome{decision = .Allow, publication = .Unchanged}
+			build, observed := local.inspect_build_baseline(&ws, expected.build, context.allocator)
+			ok = testing.expect_value(t, observed, allowed)
+			if ok {
+				roots := local.Release_Baseline_Roots{expected.workspace, expected.metadata_owner, expected.source,
+				                                    expected.toolchain}
+				baseline, observed = local.inspect_release_baseline(&ws, roots, &build, expected.bundle, context.allocator)
+				ok = testing.expect_value(t, observed, allowed)
+			}
+		}
+	}
+	ws_closed := local.workspace_close(&ws)
+	run_closed := local.workspace_close(&run)
+	ws_ok := testing.expect_value(t, ws_closed, dd.Error.None)
+	run_ok := testing.expect_value(t, run_closed, dd.Error.None)
+	if !ok || !ws_ok || !run_ok do return {}, false
+	return baseline, true
+}
+
 @(private = "file")
 source_fixture_make :: proc(t: ^testing.T, f: ^Source_Fixture) -> bool {
 	f.build, f.stage, f.app = -1, -1, -1
@@ -425,6 +457,10 @@ source_fixture_make :: proc(t: ^testing.T, f: ^Source_Fixture) -> bool {
 		},
 	}
 	f.clock = 1
+	ws, run := posix.FD(os.fd(f.roots[.Workspace])), posix.FD(os.fd(f.roots[.Run]))
+	baseline, inspected := source_fixture_inspect_baseline(t, ws, run, &f.expected)
+	if !inspected do return false
+	f.baseline = baseline
 	return true
 }
 
@@ -448,7 +484,7 @@ source_fixture_current :: proc(data: rawptr, boundary: Engine_Boundary) -> (Engi
 source_fixture_open :: proc(f: ^Source_Fixture, owner: ^Source_Read_Owner) -> Engine_Outcome {
 	// lifetime: the fixture and its allocator stay live through owner close.
 	return source_read_open(owner, posix.FD(os.fd(f.roots[.Workspace])), posix.FD(os.fd(f.roots[.Run])),
-	                        &f.projection, &f.input, f, source_fixture_current)
+	                        &f.projection, &f.baseline, &f.input, f, source_fixture_current)
 }
 
 @(private = "file")
@@ -485,6 +521,14 @@ source_fixture_replace_evidence :: proc(t: ^testing.T, f: ^Source_Fixture, resea
 	return testing.expect_value(t, posix.renameat(run, "replacement", run, SOURCE_EVIDENCE_LEAF), .OK)
 }
 
+@(private = "file")
+source_fixture_replace_staged_cli :: proc(t: ^testing.T, f: ^Source_Fixture) -> bool {
+	bytes := mem.slice_to_bytes(f.images[.CLI][:])
+	return source_fixture_write(t, f.stage, "replacement", 0o755, bytes) &&
+	       testing.expect_value(t, posix.renameat(f.stage, "replacement", f.app, "Contents/MacOS/noko"), .OK) &&
+	       source_fixture_replace_evidence(t, f, true)
+}
+
 @(test)
 source_read_retains_two_real_snapshots_and_compares_the_original :: proc(t: ^testing.T) {
 	f: Source_Fixture
@@ -497,22 +541,23 @@ source_read_retains_two_real_snapshots_and_compares_the_original :: proc(t: ^tes
 	second, recheck := source_fixture_read(&f, &owner, .Source_Recheck)
 	if !testing.expect(t, build == engine_ok() && recheck == engine_ok()) do return
 	source_fixture_equal(t, first, second)
+	testing.expect(t, local.baseline_matches(&f.baseline, first) && local.baseline_matches(&f.baseline, second))
 	copy_boundary := Engine_Boundary{f.input.grant, .Private_Copy}
 	testing.expect_value(t, source_read_copy_gate(&owner, copy_boundary, second), engine_ok())
 	testing.expect_value(t, source_read_final(&owner, copy_boundary, second), engine_ok())
 	source_fixture_equal(t, first, second)
 
 	// Replace a staged executable with exactly the same bytes and regenerate
-	// valid evidence for its new inode. A fresh standalone read still admits it.
-	bytes := mem.slice_to_bytes(f.images[.CLI][:])
-	if !source_fixture_write(t, f.stage, "replacement", 0o755, bytes) ||
-	   !testing.expect_value(t, posix.renameat(f.stage, "replacement", f.app, "Contents/MacOS/noko"), .OK) ||
-	   !source_fixture_replace_evidence(t, &f, true) {
-		return
-	}
+	// valid evidence for its new inode. Independently pin the replacement for
+	// a separate owner to demonstrate it can still pass the locked read.
+	if !source_fixture_replace_staged_cli(t, &f) do return
+	ws, run := posix.FD(os.fd(f.roots[.Workspace])), posix.FD(os.fd(f.roots[.Run]))
+	replacement, inspected := source_fixture_inspect_baseline(t, ws, run, &f.expected)
+	if !inspected do return
 	fresh: Source_Read_Owner
 	defer testing.expect_value(t, source_read_close(&fresh), engine_ok())
-	if !testing.expect_value(t, source_fixture_open(&f, &fresh), engine_ok()) do return
+	opened := source_read_open(&fresh, ws, run, &f.projection, &replacement, &f.input, &f, source_fixture_current)
+	if !testing.expect_value(t, opened, engine_ok()) do return
 	replaced, admitted := source_fixture_read(&f, &fresh, .Build_Argv)
 	if !testing.expect(t, admitted == engine_ok() && replaced != nil) do return
 	testing.expect(t, replaced.description == first.description && slice.equal(replaced.files[3], first.files[3]))
@@ -544,6 +589,91 @@ source_read_refuses_equal_evidence_replacement_and_first_pointer :: proc(t: ^tes
 			boundary := Engine_Boundary{f.input.grant, .Private_Copy}
 			testing.expect_value(t, source_read_copy_gate(&owner, boundary, first), engine_refuse(.Authority))
 			testing.expect_value(t, source_read_final(&owner, boundary, second), engine_refuse(.Authority))
+		}
+	}
+}
+
+@(test)
+source_read_requires_valid_independent_baseline :: proc(t: ^testing.T) {
+	f: Source_Fixture
+	defer source_fixture_close(t, &f)
+	if !source_fixture_make(t, &f) do return
+	ws, run := posix.FD(os.fd(f.roots[.Workspace])), posix.FD(os.fd(f.roots[.Run]))
+	owner: Source_Read_Owner
+	defer testing.expect_value(t, source_read_close(&owner), engine_ok())
+	empty: local.Release_Baseline
+	for baseline, i in ([?]^local.Release_Baseline{nil, &empty}) {
+		err := dd.Error.Authority if i == 0 else dd.Error.Identity
+		out := source_read_open(&owner, ws, run, &f.projection, baseline, &f.input, &f, source_fixture_current)
+		testing.expect_value(t, out, engine_refuse(err))
+		got, read := source_fixture_read(&f, &owner, .Build_Argv)
+		testing.expect(t, got == nil && read == engine_refuse(.Authority) && f.seen == 0)
+	}
+	if !testing.expect_value(t, source_fixture_open(&f, &owner), engine_ok()) do return
+	got, read := source_fixture_read(&f, &owner, .Build_Argv)
+	testing.expect(t, read == engine_ok() && local.baseline_matches(&f.baseline, got))
+}
+
+@(private = "file")
+source_fixture_change_build_mtime :: proc(t: ^testing.T, f: ^Source_Fixture) -> bool {
+	fd := posix.openat(f.build, "noko", {.NOFOLLOW, .CLOEXEC})
+	if !testing.expect(t, fd >= 0) do return false
+	defer testing.expect_value(t, posix.close(fd), .OK)
+	before, after: posix.stat_t
+	if !testing.expect_value(t, posix.fstat(fd, &before), .OK) do return false
+	times := [2]posix.timespec{{0, posix.UTIME_OMIT}, {1, 0}}
+	if before.st_mtim.tv_sec == 1 do times[1].tv_sec = 2
+	return testing.expect_value(t, posix.futimens(fd, &times), .OK) &&
+	       testing.expect_value(t, posix.fstat(fd, &after), .OK) &&
+	       testing.expect(t, source_fixture_id(before) == source_fixture_id(after) &&
+	                         before.st_mtim.tv_sec != after.st_mtim.tv_sec)
+}
+
+@(test)
+source_read_refuses_baseline_drift_at_each_read :: proc(t: ^testing.T) {
+	Drift :: enum { Evidence_Replacement, Build_Mtime, Resealed_Staged_Identity }
+	for step in ([?]di.Effect{.Build_Argv, .Source_Recheck, .Private_Copy}) {
+		for drift in Drift {
+			f: Source_Fixture
+			defer source_fixture_close(t, &f)
+			if !source_fixture_make(t, &f) do return
+			owner: Source_Read_Owner
+			defer testing.expect_value(t, source_read_close(&owner), engine_ok())
+			if !testing.expect_value(t, source_fixture_open(&f, &owner), engine_ok()) do return
+
+			first, second: ^local.Release_Source
+			if step != .Build_Argv {
+				built: Engine_Outcome
+				first, built = source_fixture_read(&f, &owner, .Build_Argv)
+				if !testing.expect(t, first != nil && built == engine_ok()) do return
+			}
+			boundary := Engine_Boundary{f.input.grant, step}
+			if step == .Private_Copy {
+				rechecked: Engine_Outcome
+				second, rechecked = source_fixture_read(&f, &owner, .Source_Recheck)
+				if !testing.expect(t, second != nil && rechecked == engine_ok()) do return
+				if !testing.expect_value(t, source_read_copy_gate(&owner, boundary, second), engine_ok()) do return
+			}
+			switch drift {
+			case .Evidence_Replacement: if !source_fixture_replace_evidence(t, &f, false) do return
+			case .Build_Mtime: if !source_fixture_change_build_mtime(t, &f) do return
+			case .Resealed_Staged_Identity: if !source_fixture_replace_staged_cli(t, &f) do return
+			}
+
+			if step == .Private_Copy {
+				testing.expect_value(t, source_read_final(&owner, boundary, second), engine_refuse(.Identity))
+			} else {
+				got, out := source_fixture_read(&f, &owner, step)
+				testing.expect(t, got == nil && out == engine_refuse(.Identity))
+			}
+			// A failed read must leave the already accepted snapshots intact and fence all further work.
+			testing.expect(t, (owner._first.allocator.procedure != nil) == (first != nil) &&
+			                  (owner._second.allocator.procedure != nil) == (second != nil))
+			if first != nil do testing.expect(t, local.baseline_matches(&f.baseline, first))
+			if second != nil do source_fixture_equal(t, first, second)
+			seen := f.seen
+			got, again := source_fixture_read(&f, &owner, step)
+			testing.expect(t, got == nil && again == engine_refuse(.Identity) && f.seen == seen)
 		}
 	}
 }
@@ -649,7 +779,8 @@ source_read_checks_authority_clock_cleanup_and_lock_release :: proc(t: ^testing.
 	owner: Source_Read_Owner
 	defer testing.expect_value(t, source_read_close(&owner), engine_ok())
 
-	if !testing.expect_value(t, source_read_open(&owner, ws, ws, &f.projection, &f.input, &f, source_fixture_current),
+	if !testing.expect_value(t, source_read_open(&owner, ws, ws, &f.projection, &f.baseline, &f.input,
+	                                             &f, source_fixture_current),
 	                         engine_refuse(.Identity)) {
 		return
 	}

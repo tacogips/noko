@@ -13,6 +13,7 @@ import "core:sys/posix"
 Source_Read_Owner :: struct {
 	_address: ^Source_Read_Owner,
 	_workspace, _store: local.Workspace,
+	_baseline: ^local.Release_Baseline,
 	_expected_arg: ^local.Release_Source_Expected,
 	_expected: local.Release_Source_Expected,
 	_stage: dd.Bundle,
@@ -52,16 +53,17 @@ source_read_failure :: proc(primary, cleanup: dd.Error) -> Engine_Outcome {
 
 // The inherited descriptors stay with the host, which already verified their
 // ancestry and the release parent. The projection must come from approval_project
-// with independently pinned R, policy and stage. Input, projection, their
-// backing storage, callback data and allocator must stay live and immutable
-// through close (callback state itself may change).
+// with independently pinned R, policy and stage. The caller supplies the
+// independently inspected, authenticated baseline. The baseline, input,
+// projection and their backing storage must stay live and immutable through
+// close. The callback data and allocator must also stay live through close.
 //
 // current is the host's synchronous check of the already consumed boundary.
 // It authenticates the peer, lease and retained originals, polls cancellation,
 // and samples a bracketed monotonic clock under both deadlines. The owner
 // checks its returned grant and time again; it never consumes an authorization.
 source_read_open :: proc(owner: ^Source_Read_Owner, workspace_fd, store_fd: posix.FD,
-                         projection: ^Approval_Projection, input: ^Engine_Input,
+                         projection: ^Approval_Projection, baseline: ^local.Release_Baseline, input: ^Engine_Input,
                          data: rawptr, current: proc(rawptr, Engine_Boundary) -> (Engine_Grant, u64, Engine_Outcome)) -> Engine_Outcome {
 	if owner == nil || owner._address != nil || projection == nil || input == nil ||
 	   input.source == nil || input.stage == nil || input.authority == nil || input.policy == nil ||
@@ -86,6 +88,8 @@ source_read_open :: proc(owner: ^Source_Read_Owner, workspace_fd, store_fd: posi
 	   !source_read_expected_equal(&expected, input.source) {
 		return engine_refuse(.Pin)
 	}
+	if baseline == nil do return engine_refuse(.Authority)
+	if !local.baseline_equal(baseline, baseline) do return engine_refuse(.Identity)
 
 	owner._address = owner
 	owner._workspace, err = local.workspace_open(workspace_fd, expected.workspace.id)
@@ -95,6 +99,8 @@ source_read_open :: proc(owner: ^Source_Read_Owner, workspace_fd, store_fd: posi
 		closed := source_read_close(owner)
 		return source_read_failure(err, closed.cleanup)
 	}
+	// lifetime: the caller retains the immutable baseline until close.
+	owner._baseline = baseline
 	owner._expected_arg, owner._expected, owner._stage = input.source, expected, input.stage^
 	owner._grant, owner._deadline, owner._allocator = input.grant, r.overall_deadline, input.allocator
 	owner._current, owner._data = current, data
@@ -167,6 +173,10 @@ source_read_locked :: proc(owner: ^Source_Read_Owner) -> (local.Release_Source, 
 	if source_read_live(owner) != .None {
 		local.release_source_destroy(&next)
 		return {}, owner._failure
+	}
+	if !local.baseline_matches(owner._baseline, &next) {
+		local.release_source_destroy(&next)
+		return {}, engine_refuse(.Identity)
 	}
 	return next, engine_ok()
 }

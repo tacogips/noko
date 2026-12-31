@@ -60,9 +60,10 @@ source_walk_paths :: proc(parent: string, input: ^Engine_Input) -> bool {
 }
 
 // Admission creates no scratch and does not consume authority. The host
-// verifies the roots and binds its other effects independently.
+// verifies the roots, retains the authenticated baseline through close and
+// binds its other effects independently.
 source_walk_open :: proc(o: ^Source_Walk_Owner, workspace, store, parent: posix.FD,
-                         projection: ^Approval_Projection, input: ^Engine_Input, data: rawptr,
+                         projection: ^Approval_Projection, baseline: ^local.Release_Baseline, input: ^Engine_Input, data: rawptr,
                          current: proc(rawptr, Engine_Boundary) -> (Engine_Grant, u64, Engine_Outcome),
                          containment: proc(rawptr, Engine_Boundary) -> Engine_Outcome) -> Engine_Outcome {
 	if o == nil || o._self != nil || input == nil || projection == nil ||
@@ -78,7 +79,7 @@ source_walk_open :: proc(o: ^Source_Walk_Owner, workspace, store, parent: posix.
 		return engine_refuse(.Identity)
 	}
 	o._self = o
-	if out := source_read_open(&o._read, workspace, store, projection, input, data, current); engine_bad(out) {
+	if out := source_read_open(&o._read, workspace, store, projection, baseline, input, data, current); engine_bad(out) {
 		o._failure, o._closed = out, out
 		return out
 	}
