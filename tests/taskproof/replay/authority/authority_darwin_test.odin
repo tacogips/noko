@@ -43,6 +43,9 @@ authority_stale_human_decision_after_foreground_rerun :: proc(t: ^testing.T) {
 	counters, read := read_sql(&s, "SELECT state || ':' || version || ':' || fence FROM work_tasks WHERE id='task'")
 	testing.expect(t, read)
 	testing.expect_value(t, counters, "needsDecision:6:4")
+	duplicate, checked := foreground(&host, &s)
+	testing.expect(t, checked && !duplicate.confirmed)
+	testing.expect_value(t, counts.entries, 1)
 	decisions, counted := read_sql(&s, "SELECT group_concat(kind,',') FROM (SELECT json_extract(payload_json,'$.kind.kind') AS kind FROM work_decisions ORDER BY rowid)")
 	testing.expect(t, counted)
 	testing.expect_value(t, decisions, "start,rerun")
@@ -117,6 +120,10 @@ authority_real_successor_dispatch_and_observation :: proc(t: ^testing.T) {
 	receipt, state, failure := local.run_report_suspended(s.path, PREDECESSOR, clock, s.allocator)
 	if !testing.expect(t, failure == "" && state == .Published && receipt.handover == HANDOVER) {return}
 	if !testing.expect_value(t, answer(&s), "") {return}
+	// Applying the answer moves the task to scheduled. The pending report
+	// API no longer recognizes that row as the waiting report receipt.
+	_, after_answer, refused := local.run_report_suspended(s.path, PREDECESSOR, clock, s.allocator)
+	testing.expect(t, after_answer == .Refused && refused == "task suspended report could not be verified")
 
 	host: work.Task_Run_Host
 	counts: Native_Observations
