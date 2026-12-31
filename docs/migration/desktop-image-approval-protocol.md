@@ -23,7 +23,7 @@ and [engine proof](desktop-release-image.md) unchanged.
 
 **Revision status.** Design only. The product argument below replaces
 the repeated engine prefix in the exchange search. The control inventory
-and replay contract are acceptance requirements. No tractable expansion,
+and replay contract are acceptance requirements. The finite encoding below is proposed for review. No compilation,
 control reachability, native refinement or host evidence is assumed.
 Independent review is required before writing the model.
 
@@ -180,7 +180,7 @@ converted traces or assumption that two passing checks prove L.
 ## Finite machine and observations
 
 Use one ordinary init and step in Q. Start empty, no connection, no approval,
-no pending work, no permission, no receipt. Keep small fixed products for
+no pending work, no permission, no receipt. The logical row has fixed products for
 the durable ledger, live session, outstanding message, engine frontier,
 external effects, launcher, and audit. Record op (initially `init`), full
 typed input, disposition, emitted request or reply, requested next boundary
@@ -254,7 +254,7 @@ absent tag. All unoccupied storage is canonical empty. Init has empty
 storage, free resource, retired sentinel excluded, zero counters, no
 authority, no event operands, ready disposition and Issue P demand.
 
-* Eight mutable fields are op, input, before, after, disposition, emission,
+* Eight logical row fields are op, input, before, after, disposition, emission,
   demand and delta. Before is an exact copy of entering after (initial
   image at init), never read by dispatch. Disposition (8) is ready,
   pending, committed, positive, refused, failed, unknown or observed.
@@ -316,7 +316,7 @@ authority, no event operands, ready disposition and Issue P demand.
 Use the following fixed input dictionary. Values denote **operands**,
 never the arbiter's verdict. Represent repeated field vectors as fixed
 products. This specifies finite sizes even for simultaneous corruptions.
-It is a logical contract, not a claim a literal expansion fits Veil.
+Use the scalar implementation below. Never form this Cartesian product in Quint.
 
 | Domain | Alternatives and partition rule |
 | --- | --- |
@@ -376,9 +376,8 @@ on simultaneous faults. No first-error reduction of visible data.
 For group defects two raw substitutions are equivalent for Q only if
 every compared equality, retained value class, disposition, error, delta
 and future comparison agrees. Equality partitions must be consistent
-across copies. If an atom pool cannot encode a simultaneous equality
-pattern, or a group has different consequences, split it under review
-before coding. Preserve raw fields in the owning replay gate.
+across copies. Use the original typed columns themselves for the exact factor.
+Never allocate a new atom to make an inconsistent alias pattern fit. Preserve raw fields in the owning replay gate.
 
 For sequence projection the longest distance is two. After burn the
 first current starts the repeatable region. Until terminal the only
@@ -673,7 +672,7 @@ Use deterministic prefixes with explicit operands and no zero repetitions.
 ### Guard-removal controls
 
 Each name below is a distinct mutant step, from ordinary init with the
-same choices and unchanged safe. Remove only the indicated comparison at
+same input support and unchanged safe. Remove only the indicated comparison at
 the decision that can actually change the observable. Offer the probe in
 ordinary step too. The ordinary twin must refuse or fence at that exact
 edge. Require the first bad event below, with every other prerequisite
@@ -749,7 +748,7 @@ that transition itself and then attempt reuse.
 | moveOccupied | rename destination absent | rename ⇒ old name free |
 | retryMove | move uncertainty closes retry right | unknown move ⇒ no retry right |
 | skipSync | durable reopen sync confirmed | reopen ⇒ observed parent sync |
-| trustTerminal | retain Terminal confirmed | clean issuance ⇒ acknowledged terminal |
+| trustTerminal | admit clean closure only on Terminal confirmation | clean closure admission and clean issuance ⇒ acknowledged terminal |
 | skipEof | retain both EOFs exact | retention ⇒ both EOFs without trailing bytes |
 | trustExit | waited child = bound child | accepted wait ⇒ actual child |
 | skipReap | wait reaped | accepted wait ⇒ reap observed |
@@ -774,7 +773,7 @@ that transition itself and then attempt reuse.
 | trustNotStarted | Not_Started bound | no-start finding ⇒ bound execution |
 | ignoreOutput | retain output exact | retention ⇒ clean output |
 | skipMoved | validateMoved input = retained | launcher admission ⇒ same Moved |
-| skipReserve | decision Reserve confirmed | decision ⇒ confirmed reservation |
+| skipReserve | reserve callback requires confirmed Reserve | successful reserve observation ⇒ confirmed reservation |
 | repeatDecision | Decision writes = 0 | decision write ⇒ first spend |
 
 There are 71 inherited names and four additions. Keep the original
@@ -788,26 +787,23 @@ the lookup alone grants nothing. A confirmed Bind permits the independent
 lookup. During childAnswer require denial and missing delivery separately
 to withhold an Open right. Offer Open without a lookup too.
 
-For each durable duplicate the owner must compare the stored slot even
-on retry. A global stop check can make the second write unreachable under
-a single guard removal. In that case target the exclusion update at
-the original loss, before any subsequent refusal, and require a distinct
-observable change in actual reuse eligibility and a directed repeat.
-Do not simulate success by removing a second veto. In particular, if
-loss is represented only by an immutable committed cell **and** a
-separate permanent fence, deleting one compare may never permit rebinding.
-That is a dead control, not a refutation. Require review of any changed
-mutation site before use.
+Use the original authorization on a delayed duplicate owner compare,
+with the identical request and live lease. Distinguish this from permission
+to enqueue new work. The sole exclusion there is the target write count.
+On lost Issue and abandoned Issue the corresponding permanent ID index
+entry is the exclusion on a replayed registration compare. Audit the
+new registration write even though the old epoch stays closed. Never
+grant a live session on these probes. For restart, retryMove and
+undoReserve challenge the preservation rule at the cut itself.
 
-For skipVerified the first decisive comparison is at 4. From H with
-only 2 delivered, offer 4 then consume. In the mutant, require positive
-4 followed by burn without 3. The ordinary ordered validation prefix
-makes a consume-only mutation of bit3 dead if bit4 is also required.
-Implement the dependency once at 4, with bit4 certifying that prefix,
-and audit all three bits independently at burn. Keep the direct ordinary
-missing-3 consume negative too. If an independent finish check already
-implies reservation, skipReserve needs the same reachability scrutiny.
-Do not claim any such kill without its actual distinguishing prefix.
+For skipVerified offer 4 after only 2. Audit service immediately, then
+in a separate directed mutant continuation deliver 4 and burn without
+3. Test bit3 once at 4, bit4 at H burn and audit all three at burn.
+Keep the direct ordinary missing-3 consume negative. For skipReserve
+test **promotion of the reserve callback** from committed to successful
+observation, before post-current. Offer that observation while confirmation
+is pending. This is the first consumer of confirmation. Keep every
+later finish and decision check, including confirmed reservation.
 
 For ignoreOverall target the issuance constraint while now is inside
 both deadlines. Once G is bounded by R, now at R also fails G. Keep
@@ -835,67 +831,704 @@ guards, change the initial state, manufacture a bad audit value or count
 an unrelated violation. Require native mutation twins at the corresponding
 production decision and rejection of corrupted replay observations.
 
+## Scalar control graph and exact lengths
+
+Number edges from 1, with init at row 0. These numbers are also
+instruction addresses. Concatenation means consecutive addresses.
+R is send, service, deliver (also the three launcher current cuts,
+without child sequence). W is propose, commit, confirm. B is send,
+service, commit, owner confirm, deliver. Use the slot or opcode as a
+literal on each occurrence. The next address after a successful edge
+is one larger unless a return or loop is specified.
+
+| Instructions | Inclusive addresses |
+| --- | --- |
+| W Issue, W Bind, childAsk, childAnswer, Open | 1–9, 131–139, 191–199 |
+| R2 for V, R2 R3 R4 for H | 140–142, 200–208 |
+| B5, grant use (start), R6 post, advance | 10–19, 143–152, 209–218 |
+| Ordinary R6 pre, start, observe, R6 post, advance | 20–28, 58–66, 96–104, 153–161, 219–227 |
+| Submit R6 pre, intent start, B7, R6 renewal, spawn start, observe, interpret, B8, engine interpret, R6, measure, R6 post, advance | 29–57, 67–95 |
+| Ordinary with physical between start and observe | 105–114, 162–171, 228–237, 238–247, 248–257 |
+| B9, halfClose, eof out, eof in, output, wait, reap, descendants, cleanup, W Retain | 115–130, 172–187, 258–273 |
+| W Review, validateMoved | 188–190, 274 |
+| Launcher R pre, start, wait or inspect, R post, advance | 275–283, 284–292 |
+| R pre, start, W Reserve, observe, R post, finish (advance 62) | 293–304 |
+| cleanup, W Decision, arm (finish subaction), disclose, recipient | 305–311 |
+
+Thus setup costs 9 each, validations 12 total, grants 10 each,
+ordinary 9, physical 10, submit 3+1+5+3+1+1+1+5+1+3+1+3+1 = 29,
+closure 5+8+3 = 16. P costs 9+10+27+58+10+16 = 130,
+V costs 9+3+10+9+10+16 = 57, review 3, H costs
+9+9+10+9+30+16 = 83. Launcher through disclosure costs
+1+18+12+6 = 37. Total 310, then 311 with recipient. The full
+62-ID skeleton adds (15+7+10+4+7)×9 = 387, reaching 697 and 698.
+These counts exclude optional cuts only. For any expanded prefix count
+each additional physical, local observation, start, invalidation, refusal,
+compare, fill or restart once, each additional complete R/W/B as 3/3/5,
+and a partial block by its last included ordinal. In particular the
+two-contender recipe adds two (proposal and refused commit). A single
+fault replacing edge j ends at j, an insertion after j ends at j+1,
+a subsequent probe adds one. For any durable block starting at j,
+before-store failure and new ambiguous store are j+1 for W or j+2
+for B, loss at confirmation j+2 or j+3 respectively, lost B reply
+j+4. Restart, original, crossed adds three. Apply W also to each
+final slot after its particular stop. Count every expanded fill exchange
+separately in concrete replay. Freeze exact per-trace sums including
+internal callbacks and probes in the manifest. Keep both short and full
+journeys, 1024 bounded Q steps and unlimited exhaustive depth.
+
+### First differing edges
+
+C(n) denotes exactly addresses 1 through n with one ordinary visit,
+AX, first then second ID, valid equal positive samples with room for rollback, G strictly below R,
+one optional network bit withheld,
+matching operands, successful deliveries and no extra events. A bare
+number j means C(j−1) then the indicated offer at j. Plus counts extra
+edges after C(n), including the differing one. A range of names shares
+a length only where listed explicitly. Use the sole clause in the
+control table, at the following concrete site. A probe of an admission
+stage changes only that stage's output, never fabricates downstream
+work. Keep every downstream implication as well.
+
+| Controls | Prefix and last offer |
+| --- | --- |
+| rivalIssue | 1+3=4, BY free read, AX commit, BY commit |
+| reuseNonce, ignoreOverall | 2, retired registration or G above R at compare |
+| skipBind | 3+1=4, ask before Bind |
+| rebindAfterLoss | 5+2=7, lost Bind confirm then identical compare |
+| skipChildConfirm | 6+1=7, Open before ask |
+| ignoreChildDenial, ignoreChildLoss | 8, denied delivered or affirmative lost (Open probe 9) |
+| trustClaim, crossAttempt | 9, actual Y or claimed B on winning stream |
+| secondOpen | 9+1=10, repeat Open |
+| pipelineCall | 10+1=11, send again |
+| skipSequence | 9+2=11, send gap then service |
+| staleReply, wrongEcho, ignoreClock, ignoreDisconnect, ignoreNegative | 18, wrong number, wrong G, rollback, link down or negative status on post delivery |
+| skipProduced | 139+3=142, B5 through commit without 2 |
+| skipVerified | 202+2=204, send and service 4 without 3 (deliver and B5 through commit at 208) |
+| skipApproval | 205+3=208, B5 through commit without 4 |
+| selfReview, staleReview | 189 self at commit, 216 replaced review at H post service |
+| doubleBurn, inferBurnAck | 12+1=13 delayed compare, 13+1=14 grant use before delivery |
+| reviveAbandoned | 3+5=8, abandon veto, W final Issue, replay registration |
+| reviveRestart | 22+1=23, restart with pre token, probe use at 24 |
+| skipCurrent, reuseCurrent | 19+1=20 start before pre, 23+1=24 second spend on next internal read |
+| crossEffect, ignoreAuthority, ignoreNetwork, ignoreRevoke, ignoreCancel, ignoreExpiry, ignoreLease | 23, other exact ID, missing authorization, absent optional bit, revoke, cancel, after equal G below R or lost lease at start barrier |
+| ackAsStart, skipPost | 37 opcode 7 delivery, 24+1=25 advance before post |
+| duplicateDispatch, spawnBeforeAck, staleSpawn | 35+1=36 delayed compare, 36+1=37 request renewal admission before ack, 37+1=38 spawn with ack token |
+| repeatSpawn | 41+4=45, fresh in-flight R renewal then duplicate spawn |
+| hintAccepted, trustNotStarted | 43 status denied with parsed hint, 42 unbound Not_Started |
+| swapInput, reuseSubmission | 46 wrong returned measurement at compare, 84 App ID at DMG compare |
+| lostAcceptance | 47+1=48 engine return before ack |
+| moveOccupied, retryMove | 232 occupied rename, 233 unknown observation after rename, retry probe 234 |
+| skipSync | 242+1=243, request durable reopen admission with sync physically done but unobserved |
+| trustTerminal | 118+1=119, halfClose for clean retention before terminal delivery |
+| skipEof, ignoreOutput | 129, independent stream record at Retain compare contradicts earlier clean local report |
+| trustExit, skipReap, skipDescendants, skipReinspect | 279 wrong waited child, missing reap or survivor in launcher sample, 288 substituted inspection |
+| duplicateReserve, undoReserve, foreignReserve | 298+1=299 delayed compare, 299 lost confirmation, 298 foreign Moved compare |
+| skipFinalCurrent | 300+1=301, finish before final post |
+| skipFinish, skipCleanup, releaseUncertain | 307, independently re-read finish lacks Received, cleanup error, or fresh unresolved owner outcome at compare |
+| releaseBeforeAck | 307+1=308, arm before confirm |
+| repeatRelease | 310+1=311, same output before recipient |
+| trustChild | 141, owner Produced absent at validation service |
+| wrapCall | 15+5=20, fill zero, R post at last, send again (repeat post before advance) |
+| reviveLostWrite | 2+2=4, lose confirmation then replay Issue registration |
+| acceptWithoutDispatch | 32+3=35, unsolicited B8 through compare with no dispatch |
+| repeatAccepted | 46+1=47, delayed compare |
+| skipMeasurement | 53, substitute at remeasurement gate for completion |
+| skipMoved | 274, foreign Moved |
+| skipReserve | 298+1=299, successful observation offered before confirm |
+| repeatDecision | 307+1=308, delayed compare |
+
+## Executable quotient
+
+Use a finite control graph with **relative inputs and copy instructions**.
+A label such as "compare another pending contender" is relative to the
+old state. A label such as "append final evidence at i" denotes a
+pointwise operation on the addressed cell. Distinguish the control graph
+from its exact label interpretation. The latter is part of Q, even for
+a refusal. Erasing the address and returning a constant success for that
+operation would give a false quotient.
+
+### Storage
+
+Use only scalar integers with consecutive codes in listed order, zero
+for absent where applicable. Use three small products in Quint.
+
+* Cursor (5) = pc, lane, number, carry, scope (the five codes below). pc is 1..311 above (next
+  instruction), 312 closed, 313 fenced, 314 lost Issue compare window,
+  315 lost Bind window, 316 unused issued ID under abandonment, 317
+  abandoned ID compare window, 318 exposed with uncertain delivery.
+  lane is base, extra current send/service/delivery, internal start,
+  physical, observe, extra post send/service/delivery, early terminal
+  send/service/commit/confirm/deliver, negative delivery, or abandonment
+  propose/commit/confirm. In a lane pc is the **return address**, frozen
+  throughout. Use the numbered B9 block itself for clean terminal.
+  number is off, 1..4, interior, tail2, tail1, last, exhausted. carry
+  is empty, pending initial pair counts below, exact,
+  wrong number, other malformed, both, missing V2, missing H3, missing
+  H4, unsolicited acceptance, physical old/new/occupied, or renewed.
+  Use the same four correlation
+  codes exact/wrong/other/both for a buffered extra Call. A pending
+  omission and corrupt bytes retain both until service. Use carry
+  = suspended × 5 + correlation, with suspended in the listed carry
+  order (omit the four correlation entries), correlation absent or
+  one of those four. This preserves physical state across a poll.
+  Clear correlation on successful service. Derive outstanding stage
+  from the instruction. Split the extra R lanes by purpose into
+  repeat pre, repeat post, poll, renewal and internal pre, each with
+  three offsets. Use the same poll offsets with a return offset of
+  internal start, physical or observe when polling inside that word.
+  No nested pending Call.
+* Audit (5) = entering pc, lane, number, carry, scope, read directly from old
+  variables. No proposed successor, verdict or "guard passed" bit.
+* Edge (6) = offer, sample, disposition (8), output, effect, next.
+  offer is due, foreign, unrelated/out-of-order, inspect, invalidate,
+  restart, contain, late, final, early negative, repeat, poll, internal,
+  stay, physical, fill0/1/2, contender, compare, or one of the distinct
+  **operation sites** below. Name a site by the offered operation and
+  missing predecessor or substituted field from the length table
+  (one code per control row of the 75-name table, shared by ordinary
+  and faulty dispatch, never a mutation enable). sample uses the
+  alphabet below. output is none, offered request, retained request,
+  owner reply, emitted negative, delivered positive, delivered negative,
+  clean admission, no-start, start permit, ack, renewed permit, receipt,
+  possible receipt, or observation. effect is keep, buffer, service,
+  write, confirm, answer, spend, physical old/new/occupied, observe,
+  promote, reset, fence old, fence new, loss, expose, possible expose,
+  revoke right, retain right, erase slot, or final cell instruction.
+  For standby after a faulty restart, retry or lost reservation use
+  retain right or erase slot, with the exact retained source. Include
+  consumption, validation, burn, poll, acceptedAck and post as distinct
+  output codes. Include distinct twice-write, twice-start, twice-deliver and
+  twice-expose codes. next is the actual requested address (1..318
+  and lane, encoded as address plus 318 times lane index). Reserve
+  zero offer and sample for init alone.
+
+Use instruction-specific source selectors in output and effect. For
+each copy use old addressed cell, old pending, old token, old work,
+old finish, presented, reference, or empty (eight suffixes). Address
+is implicit in instruction or offered slot. Encode as 8×base+source
+only for a copy, with zero suffix elsewhere. For multiple columns
+use the fixed parallel copy plans below, with the suffix selecting the
+principal data source. Wrong address, unequal secondary column,
+wrong delta, changed unlisted field and wrong demand each have a
+distinct mismatch code in effect. Obtain these by comparing **actual**
+writes against old storage and independent samples before erasing their
+values. Never infer actual writes from equality of images. A second
+identical commit still emits write even when storage compares equal.
+
+A lane's return offset is part of lane, never encoded in a sampled
+answer. Keep the entering pc until return. For a poll after a delivered
+post, require a fresh post before advance. For repeat-authorization
+after spend keep the original spend count until actual renewal. Only
+a successful pre for a new internal action licenses another start.
+Use internal lanes with the same return pc, with the actual held
+subject as a parameter. A second internal action starts a new word.
+For new observation of a physical outcome keep old/new/occupied in
+suspended until resolved. A poll leaves that component intact.
+
+At init use (1,base,off,empty,off) twice, ready, no output, keep
+and demand 1. Live normal addresses encode the entire successful prefix, including
+slot occupancy, without copying it. W after propose is pending, after
+commit committed, after confirm confirmed. B after send/service is
+pending, after commit and owner confirmation committed, after delivery
+confirmed. Earlier completed slots have one write and confirmation,
+future slots zero. Override for the initial proposal count, omissions,
+unsolicited B8 and early B9 lane. At P selection keep losing identities
+as rejected contenders in the exact factor. Any further compare on a
+different registration challenges incumbent selection. Equal delayed
+compares address the original slot. No new successful slot is possible
+on the losing stream.
+
+Use these **independent reads for safe**. Implement as literal interval
+tests on Audit, separately from the forward instruction dispatch.
+
+| Observation | Read before the edge |
+| --- | --- |
+| Issue, Bind, child, Open | Selection after 2. In each setup starting at h, Issue written after h+1, confirmed h+2, Bind written h+4, confirmed h+5, ask h+6, affirmative answer h+7, Open h+8. "After k" means entering pc > k within that epoch. Lost windows have one write, no confirmation or Open right. |
+| Pending, grant, origin | Within R offsets 1,2 or B offsets 1..4 from send, pending exists with entering number and original port. Validation deliveries 142,202,205,208 subject to missing codes. Burns written 12,145,211, delivered 14,147,213, consumed 15,148,214. Read exact port and purpose from the enclosing block, including returned lane. |
+| Work | For ordinary block starting u, permit after u+2, spent after u+3, observation u+4 (+1 with physical), post at end−1, zero completions until advance. For submit starting u, intent u+3, dispatch write u+6, ack u+8, renewal u+11, spawn u+12, observation u+13, interpretation u+14, acceptance write u+17, ack u+19, return u+20, measurement u+24, post u+27. Renewal lane completion replaces the spent token only, keeps spawn count. |
+| Publication and closure | Rename 232, observation 233, sync start 241, physical 242, confirmed 243, durable start 251. For each B9 starting v, confirmation v+4, closure bits individually at v+5..12, retention write v+14. Compare again to independent stream records. |
+| Finish | Moved checked 274, waited 279, inspected 288, Reserve written 298, confirmed 299, observation 300, final post 303, Received 304, cleanup 305, Decision written 307, confirmed 308, armed 309, spent 310. Both uncertain output and recipient loss retain one exposure. |
+| Stop | Live before a veto only, with all applicable prior scope checks satisfied. New losses come from sample. Read pending stage and actual physical carry before clearing rights. Read the stopped-window code for permanent exclusions. In other stopped states no right exists. For a final operation read the addressed stage by the pointwise rule below. |
+
+Read lanes by completed offsets in their own short word, with outer
+prefix unchanged. At stay read the new block as untouched. Counts of
+one-shot actions are the indicators above, counts of uses are zero
+on mint and one on spend. Test both the observed event and the resulting
+cursor. For example at 299 a promotion output violates confirmation
+even if dispatch also jumps to 301, and a jump without promotion
+violates Total. At 315 a write violates exclusion even with unchanged
+cursor. Snapshot provenance, output constructors and counters require
+source inspection and consecutive-row comparison independently of safe.
+
+### Alphabet and inverse
+
+The exact factor is a valuation of the logical columns above. It is
+carried by the mathematical interpretation of labels and by the keyed
+fixture/replay inventory, never a Quint variable, hash or lookup into
+an external oracle. Use the following finite **dependent** codec. For
+each row retain as residual the original applicable columns in dictionary
+order, including indices, both sides and ties. A class decodes to **all**
+residuals satisfying its tests in the entering valuation. For an exact
+trace use its residual verbatim. For a new representative take canonical matches and
+the substitutions below, breaking remaining ties in dictionary order
+among bindings compatible with the whole trace. This defines an inverse without enumerating
+the tuple space in step. Use direct constructors for the witnesses.
+
+| Applicable inputs | Scalar tests and coding |
+| --- | --- |
+| Proposal, ask, Open, send, service, commit, confirm, deliver | Compare actual sender to winning channel independently of claims. Classify traffic by independent endpoint versus winning stream first. Compare presented and reference separately to the old slot or independent initial record. For each Frame field and ordered payload column use equal, absent when required, other. For defects take bitwise intersection with the groups read here, on each side independently. Header reads magic through trailing, admission reads argv through deadline, evidence reads manifest through verification. Include every group of each enclosed record, including zeros. Nonempty applicable difference is mismatch. Buffer discrepancies until their consumer, especially sequence versus other bytes at send. |
+| Validation, start, current, issue | Live failures are intersection of required bits with complement of actual live. Owner, lease, authorization, epoch, uncancelled, unrevoked and R apply throughout, G once issued, link on the corresponding active endpoint, review from review use through release. Compare network bytes for equality at binding, require bit 7 clear, P low five all set, V/H low five clear, and test demanded bits AND complement of G nonzero at use. Retain all eight bits per operand. Time tests are the individual adjacent inequalities above, positivity, epoch, R bound and immutable deadline comparisons, using the retained order. |
+| Physical, observe, interpret, measure, accept | Classify actual image as old/new/occupied independently of known/unknown observation. Compare held, returned, kind, invocation and both IDs to their own slots. Read execution enum, bound, clean execution cleanup, reaped, overflow (negative polarity), parsed, accepted and owner record independently. A hint is copied whenever parsed even with failed status. Bound clean Not_Started has a separate no-start output. |
+| Terminal, closure, wait, inspection, finish, decision, disclosure | Test clean exit, matching child and nonce, descendants gone, reap, stdout, stderr, both EOFs, owner record and Received separately where consumed. Compare stamps, set, decision, Moved and Receipt with retained originals. Read primary and cleanup independently as zero/nonzero. Distinguish none, delivered, withheld, lost and partial, including possible exposure. |
+| All cuts including stopped traffic | Read cause, final reasons, actual old/new store, actual delivery and errors separately. Copy all observations, even on a refusal. Authorization to initiate and outcome after initiation are different tests. |
+
+At a clean issue compare split ordinary into the four scope codes
+below. The first two underlying tests are equality of actual G and R
+deadlines and equality of the optional grant mask to 0x60. Store
+these outcomes separately from network use. At all other letters
+use sample codes ordinary, wrong sequence, other bytes, both, denial,
+known failure, ambiguous old, ambiguous new, lost, partial, unavailable,
+physical old, physical new, occupied, unknown old, unknown new, no-start,
+hint failure, cleanup uncertain, withheld, or isolated discrepancy at
+one of the 75 sites above. Only use a site code at its instruction or
+the corresponding operation in another block. In particular clean input
+to a premature operation has ordinary sample, with the missing fact
+read from Audit. Never encode a missing predecessor as a sampled bit.
+For isolated discrepancies use the individual primitive column (e.g.
+cleared lease, expired G, replaced decision, absent record), not the
+computed permission. Name the same code for the same primitive at
+repeated sites. Where an earlier letter buffers bytes, classify only
+the fields it reads. The later comparison of a sampled independent record with those
+bytes is an input at that later letter. For instance a retired nonce
+offered for comparison at 2 is the nonce in the proposal. To keep
+this correlation, use the following initial-proposal refinement.
+Classify a proposal on receipt as fresh or retired, rejecting other
+structurally bad registrations at admission. Replace the pending count
+at pc 2 by (fresh, retired) with sum 1..4 (14 codes), choose the
+compared class by nonempty count and read the selected nonce from
+storage. The reuseNonce trace offers retired at 1. The preferred
+ordinary proposal is fresh. The P clock and grant are sampled at
+actual registration. At V and H use one pending fresh or retired code
+until commit. Distinguish a collision with a prior operation in the
+general mismatch class. Use sample suffix fresh/retired on registration
+proposal and selection, present only when the corresponding count
+is nonzero for selection. For B7 and B8 the returned owner comparison is sampled
+at commit against the fixed request. Distinctness of the **submitted**
+ID must already be tracked at observation. Use two additional
+suspended codes for equal App ID or different at DMG execution
+observation. Use the corresponding sample suffix at 80 and copy
+through interpretation, send and service. For reuseSubmission observe
+the same parsed ID at 80, interpret at 81, send that ID at 82,
+service at 83, compare at 84. This tests cross-kind uniqueness only
+at the owner compare. A different ID substituted between those edges
+is an independent correlation fault. A substituted held measurement at 46
+is on the independently returned side. In every case compare the
+request to any new reference too. A mismatch in a second field
+cannot be repaired by deleting just the ID test.
+
+For every other buffered request compare fixed fields at first read.
+Pending correlation stores the mismatch until service, including when
+a later independent record happens to repeat the substitution. At
+service combine the two correlation pairs by componentwise OR. A
+successful service fixes every subsequently reused operand by equality
+to the original or by binding its first independent value. If service
+leaves a further comparison to commit, the independent half is sampled
+at commit. Never reselect the bound half. A repeated service or
+delivery outside its stage is a wrong predecessor.
+
+For multiple discrepancies at a single test conjunction
+use other bytes for structural mismatch, denial for a scope veto. A
+second failed conjunct still vetoes under any single deletion. Keep
+sequence and other separate through service. Apply the priority below
+to different groups. Carry actual effect on a fault with a suffix
+none, old, new, occupied, delivered, partial, exposed, possible exposure
+as applicable. Primary, cleanup, hint and reason **copies** execute
+independently of that priority. E.g. mask 0x80 with good low bits
+fails issue, a missing required low bit also fails, a valid grant
+missing one optional requested bit isolates network at start. Invert
+a bit fault by changing that bit on the specified side, a mismatch
+by a different typed value, a relation by the stated order, a delivery
+by its actual outcome. Never invert a multi-fault residual by dropping
+all but the priority winner.
+
+### Total on scalars
+
+Use the following independent function of Audit, offer and sample.
+Compare **all** Edge fields and Cursor to its result. The following
+defaults apply in every row. Keep untouched values, output none,
+effect keep, next equal to resulting address and lane. Each effect
+copies the actual observation into delta. Each pending request copies
+presented, service copies reference to response, commit copies pending
+to its addressed slot with the independent store observation, confirm
+copies owner evidence, delivery copies actual reply, spend targets old
+token, physical and observe copy actual Fact, finish copies actual result.
+Emission reads the specified request or response, never the successor's
+newly granted authority. Simultaneous diagnostics write first nonzero
+primary and cleanup independently, retain parsed ID, accumulate reason
+bits and preserve prior uncertainty. Compute count increments from
+write, successful confirmation/delivery, actual start and possible
+exposure at their own edges. Owner confirm on B updates pending only.
+Use the prefix indicators above for old counts. Reset uses on mint and
+completions on origin change only.
+
+1. Dispatch independent foreign traffic to refused/keep, even while
+   pending. Initial propose increments the free-read count (pc stays
+   2 after the first), pending/buffer. A repeat by the same contender
+   refuses. Select any present proposal at 2. Reorder its name to
+   first, keep the others for delayed comparison. A bad independent
+   contender cannot fence a different winner. Distinguish an actual
+   competing compare from foreign traffic. Refuse delayed owner
+   compares with prior selection or prior write, even if byte equal.
+2. Inspect returns observed/observation. At 312..318 refuse forward
+   actions, including every delayed replay. At 314/315/317 apply the
+   lost Issue, lost Bind or abandonment exclusion at identical compare
+   before generic refusal. Record a second write if this comparison
+   is faulty. Restart closes these live compare windows to 313,
+   preserving permanent exclusions. A clean recipient at 311 observes
+   and goes to 312, loss gives unknown and 318. No new exposure.
+   A second disclose at 311 tests the spent bit first. After stop
+   late outcomes, containment and final records use the pointwise
+   instructions below. No effect can reenter 1..311.
+3. For a due offer read the letter at pc or in lane. Accept an extra
+   R at any repeatable current site or within the same consumed boundary
+   without pending exchange. First edge is send. Return after delivery
+   to the interrupted instruction, replacing the appropriate permission.
+   The frozen outer suspended value for a poll inside work is restored
+   on reply. Use separate internal physical codes old/new/occupied
+   crossed with the outer suspended value only while awaiting internal
+   observation. No recursive internal word.
+   Poll never creates start permission. Distinguish a fresh pre or
+   renewal before use from a poll. If a poll replaces an unspent pre
+   or renewal, rewind to the corresponding R request before start.
+   A renewed spawn check after spawn leaves count one. For an internal
+   action take R pre, internal start, optional physical, observe, R post,
+   return with no transferable permission. Enter directly on its first
+   send. Use the current block's pre-request address for resumption
+   when a new pre is required. Stay at a plus end sets pc to its
+   first instruction. Early negative B9 from an open idle channel
+   enters on send and ends fenced, never retained as success.
+   Fill d at a repeatable interior send sets tail d without sending,
+   positive/reset. For the first repeatable current allow fill from
+   exact numbers too by expanding the intervening successful repeats.
+   The first repeatable site in the wrapCall trace is address 16.
+   From sequence 2 insert 65534 successful current exchanges to
+   reach 65536. Equal live times suffice. Send one more current after
+   its Reply without advancing to challenge exhaustion.
+   No second fill in tail. Open sets 1. Matched answered child Calls
+   increment 1..4 to 2..4,interior or decrement tail to last then
+   exhausted, interior remains interior. Reset off after channel close.
+4. For premature offers use the **same** instruction as the addressed
+   operation. Permit buffering B5 at 140 or 206, R4 at 203
+   and B8 at 33, jumping on send to 144, 210, 207 or 45 respectively,
+   with the corresponding missing code. Service checks correlation,
+   4 checks 3 there, 5 and 8 check evidence at compare. Preserve
+   omission through compare. No acceptance from a self-consistent
+   unbacked B8. Other named early operations test the table's missing
+   prerequisite at admission, with all independent values still
+   checked. For example 37 before delivery can request permission to
+   enter renewal, 38 can offer spawn, 243 can request entry to durable
+   reopen, 119 can request clean closure. Check admission separately
+   from actual start or issuance. Add the corresponding implications
+   to safe (renewal admission implies ack, durable admission implies
+   sync observation, closure admission implies delivered 9). At 53
+   measure checks bytes for completion, at 42 no-start classification
+   checks binding. Audit these immediate outputs too. Other wrong
+   predecessors or wrong stream operands refuse and fence on the
+   affected stream. Service denial records the actual negative reply
+   and enters negative delivery with rights cleared if transmissible,
+   otherwise stops immediately. Delivery there records delivered
+   negative or loss and ends stopped. No positive outstanding response.
+5. Decode faults before applying clean updates. Pre-initiation mismatch
+   or denial refuses, known failure or unavailable store fails, ambiguous
+   old is unknown. Zero forward delta. Once initiated, record sampled
+   physical old/new/occupied, committed new, actual delivery or possible
+   exposure **first**. Ambiguous new writes once, unknown. Lost confirm
+   or Reply keeps any commit as lost, unknown. Partial or uncertain
+   disclosure spends and goes to 318, withheld fails without exposure.
+   Unknown observation, unbound no-start, unresolved critical dispatch
+   or cleanup uncertainty gives unknown, other known failure failed.
+   A delivered malformed or negative Reply has zero accepted grants.
+   Invalidate/restart and vetoes fence with old stage retained, pending
+   committed becomes lost. Set pc 314 or 315 on lost Issue or Bind with
+   owner still processing, 316 on abandonment of unused issuance, 318
+   after possible exposure, otherwise 313. Restart always revokes
+   capabilities. Clear lane, number and carry on stop except negative
+   delivery. Loss of Reserve retains written count one, unknown move
+   bars retry. The clear, preservation and retry decisions have explicit
+   effect codes, including their erroneous opposites.
+6. Otherwise advance one letter. R/B send and W proposal give
+   pending/request/buffer. Service gives pending/owner reply/service.
+   Commit gives committed/none/write. Internal B confirm gives
+   pending/none/confirm, W confirm positive/none/confirm. Delivery is
+   positive/delivered positive/answer with purpose given by the block
+   (7 ack, 8 acceptedAck, 6 pre/poll/renewal/post). Distinguish
+   the actual minted purpose in the output code, including erroneous
+   start permit on 7. Ask is pending/request/buffer, affirmative
+   answer positive/clean admission/answer. Open, use, intent, spawn,
+   other start and disclosure give positive/spend with respectively
+   admission, consumption, start or receipt output. Physical records
+   actual image, observation records independent knowledge. Old or
+   occupied cannot promote a required new image. Interpret, measure,
+   validation, closure and finish steps are positive/promote on
+   matching evidence, advance positive/reset. Terminal and retain
+   use the W/B rules. Complete lanes return as above. On every
+   successful transition retain only carry needed at the next letter,
+   clearing it at resolution.
+
+**Pointwise instructions.** For stopped evidence use a symbolic output
+whose denotation is a fixed finite table, evaluated independently for
+each addressed column. This avoids a product of 23 final stages.
+For each final i project only (stage in the seven stages above, writes,
+confirmations in 0/1/many). Compare address equal/different. Different
+is identity. Equal permits proposal from free, commit from pending,
+confirm from committed only. Successful edges set pending/committed/
+confirmed respectively with W dispositions and increments 0/0, 1/0,
+0/1. Before-store failure gives failed-before with 0/0, ambiguous new
+gives lost with 1/0, lost confirmation gives lost with 0/0, interruption
+abandons pending or loses committed. Other pairs refuse unchanged.
+Restart applies interruption simultaneously. Apply the same table
+on 316 for the distinguished abandonment W, entering 317 on confirmation
+and 313 on its failure. Final records cannot recursively create slots.
+For late observation select already initiated unresolved work only,
+copy actual evidence and retain uncertainty, else refuse. Containment
+maps pending to the sampled clean/failed/unknown, preserves a resolved
+result on repeat. Neither changes first stop or forward rights.
+
+Encode these conditional outputs as scalar instruction codes in Edge
+(one per propose/commit/confirm/interrupt/late/contain times applicable
+sample, using a reserved range following the base codes, including
+a conditional disposition code). They denote **all arms**, including
+refusal. Require extensional equality in Total by the seven literal
+stage cases, both address cases, both outstanding cases or four
+containment cases as applicable. Compare increments and copy selectors,
+so equality holds for every initial counter and value. No nondeterministic
+guess of a prior cell, successful arm or unresolved effect. Apply the
+selected arm in the exact row inventory. Check pointwise that one
+increment requires free history through pending and no later arm
+increments again. This is why independent stopped writes, even in
+arbitrary interleavings, need no vector of visited addresses. Do not
+treat a conditional label as evidence of a particular successful write.
+
+**Selector discipline.** Read these as Mealy outputs on the observed
+cut. For a ready compare the complete predicate is live scope AND
+identity AND predecessor facts AND uniqueness. For a duplicate retain
+the original ready comparison and test only still-applicable live
+conditions, identical operands and uniqueness. A lost-window compare
+is an owner operation on the still held lease, not a child operation.
+For acceptance, lookup dispatch by invocation. Absence is one failure,
+present but unequal is a different failure. Compare all independently
+supplied execution facts even on absence. Neither missing dispatch nor
+missing confirmation may be retested as a phase mismatch. For B8 at
+33 the challenge is to the owner with a matching independently supplied
+execution report. It never sets the local spawn count. For the delayed
+lost or abandoned Issue index compare challenge the same ID, with no
+second winner selection. The action under test is a registration write.
+At 307 sample outstanding uncertainty before initiating the decision,
+distinct from an ambiguous decision store. At 299 the comparison is
+against the actual Reserve slot, never the offered callback status.
+
+For each normal positive guard g in the table substitute true only for
+g at the indicated operation. For ackAsStart g is the purpose test on
+mint in addition to normal ack delivery. For trustNotStarted g guards
+the no-start classification. For reviveRestart, retryMove and undoReserve
+g guards the mandatory update at that cut. Skip just the update,
+recording the retained token, remaining retry eligibility or loss of
+the taken bit respectively. Exercise attempted use of the resulting
+local capability separately from any later independent owner veto.
+For ignoreChildDenial and ignoreChildLoss the erroneous right is the
+answer's actual output. For skipVerified audit the positive service
+reply itself. For each late veto inspect the immediate actual write,
+admission or mint, even where a later check would still withhold
+disclosure. Keep ordinary directed probes for the later guard too.
+
+### Correspondence argument
+
+The quotient is of **labelled prefixes**, with exact values as parameters
+of copy instructions. It is not a claim that bare pc determines the
+bytes, or that every final slot is simultaneously free. Relate a
+logical prefix to a scalar prefix when the cursor has the indicated
+prefix interpretation, Audit is the entering projection, and applying
+its output instructions to the retained parameters gives the entire
+logical row. Use this relation also on every failure edge. The following
+argument is for the dictionary classes, before integer-clock, sequence
+capacity and E/native lifting.
+
+* Empty storage satisfies precisely the init equations. Conversely
+  decoding init writes nothing and leaves the unique empty image.
+  No arbitrary old masks, acknowledged writes or new initial starts.
+* Induct on length. For a live prefix all successful prior comparisons
+  are equalities or fixed order tests. Thus each retained successful
+  credential can be referred to by origin, the current token by its
+  mint and the answered number by number. The only extra initial
+  information used on selection is membership among the pending
+  proposals. Permuting the four pairs **as indices** preserves the
+  action of selecting one, with same-peer and same-attempt tests
+  evaluated on the original coordinates. No permutation of a peer
+  alone is assumed to exchange a diagonal pair with a neighbour.
+  An unmatched Call keeps its number and correlation until service.
+  Missing prerequisites cannot advance past their first consuming
+  comparison. Physical image remains separate until observation.
+  Thus advancing one successful letter makes exactly the indicated
+  increment, and returning from a loop preserves the enclosing
+  history except for its explicitly replaced rights and samples.
+* Classify any logical input by the tables. Bit intersection is zero
+  exactly when every applicable bit has its required polarity. Equality
+  to the retained original on both sides implies mutual equality, while
+  two equal substitutions still fail comparison to the original.
+  A conjunction fails after deletion of one clause precisely when
+  some other failure remains. This proves the isolated/multiple split
+  for ordinary and single-deletion steps. For different priorities
+  the earlier veto controls promotion, while the independent effect
+  suffix and parallel copies preserve every later observation. In
+  particular two failures with distinct cleanup, actual publication,
+  hint, owner success or exposure give distinct interpreted outputs.
+  A foreign refusal changes no pending state. Denial, old failure,
+  new ambiguity, lost acknowledgement and loss after use preserve
+  respectively no authorization, old storage, new storage, committed
+  history and actual use. These exhaust the stopped-entry cases.
+  The pointwise identity for every untouched cell and the seven-stage
+  table for the addressed cell commute with restriction to each index,
+  hence with their finite product, including interrupted writes.
+  This gives a forward edge with the same disposition and exact delta.
+* Conversely take a related entering prefix and an enabled relative
+  operation. Choose the matching origin by copying, an unequal value
+  by substitution, a pending contender by rank among present entries,
+  an unused one among absent entries, and a repeated compare by the
+  saved identity. Choose nonnegative ranks by inserting ties and strict
+  blocks into the retained order. Use only applicable primitive
+  substitutions. In particular choose rollback only with positive
+  prior, older only when it exists, an absent optional network bit
+  only for a grant omitting it. For tests depending on retained data
+  use the total relative selectors below. Physical and delivery choices
+  are made only at their own cuts. A pointwise instruction always
+  lifts by applying it at the supplied address, including the refused
+  arm. Each construction gives exactly the indicated next cursor
+  and copies by the same case split. Induction therefore lifts paths
+  without guessing a later ledger or changing an earlier sample.
+* For exact input x, encoding keeps x as residual, so decoding the
+  pair returns x component by component. Conversely re-encoding any
+  compatible residual reproduces its tests and instruction. Applying
+  this identity successively recovers even a specific simultaneous
+  corruption trace. Check generators and decoders in both directions
+  on the manifest, including the ordinary twin of each mutant. Reject
+  inconsistent residuals, never repair them by changing the prefix.
+* Safety reflection follows by a first differing row. A wrong
+  predecessor, phase, right, count, confirmation, start, publication,
+  output or stop differs in Audit versus Cursor and Edge under Total
+  or a named implication. An erroneous byte copy or frame change
+  differs in the source plan or mismatch code. A wrong conditional
+  arm differs pointwise. Conversely a failed scalar comparison on an
+  instantiated arm gives the corresponding logical disagreement.
+  Check universal copy laws by substitution of the indicated old
+  column, including canonical empty. They require no equality between
+  different parameters. This proof relies on the sole writer, actual
+  delta observation and exact codec laws. Veil checks the scalar
+  machine, not the native implementation of those laws.
+
+**Domain of relative choices.** Do not generate empty classes. Use
+operation-local alphabets. Reserve the isolated rollback site for
+positive prior with room below it (zero fails positivity too), expiry
+at G alone for G strictly below R, and missing optional network for
+a non-full grant. To avoid an existential choice of old data, carry
+the following additional small live discriminator in Cursor and Audit
+as one scalar. It is the product of G equal R versus below, and
+optional bits all present versus some missing (four values, plus
+off before sampling or after stop). Set at issue compare, keep to
+next issue, sample again there against unchanged R. Preserve P
+network for later matching comparisons in the exact factor. At entry
+to each new issue use off for the previous operation, keeping prior
+order in the exact factor. For dense order classes there is always
+a positive rank below
+a positive prior by insertion. Issue with no prior cannot roll back.
+At a full grant a prohibited bit still challenges general network
+denial. Use literal matched or mismatched relative classes for general
+faults, never enumerate impossible precise subrelations as separate
+choices. An impossible isolated fault is absent there, its simultaneous
+faults remain in the general classes. Previous, older and exact fault
+indices are residuals of mismatch. Positive permission always has
+a matching operand. For incompatible later offered bytes compare to
+the retained original and take mismatch, never assume a new reference.
+For each cursor use a finite case list of the applicable rows above,
+with out-of-order refusal always represented. Require both source
+coverage of the list and nonempty inverse constructors, including
+fault continuations, independently of the state predicate.
+
 ## Size, compiler and verdict discipline
 
-The reduced clean itinerary has 19 ports, including five visits to one
-ordinary template. Count edges, not ports. Even just 15 non-grant,
-non-review ports with two three-edge currents, start, observation and
-advance cost 135 edges under that encoding. The 15 P/V/H durable writes
-alone require at least 45 edges, some overlapping exchanges. A 40–70 edge whole
-journey would hide required cuts. Use a clean skeleton with one visit
-per plus, no optional polls, each internal write propose/commit/confirm,
-each wire write send/service/commit/confirm/deliver, each read send/service/deliver.
-Record lengths for that skeleton, every fault prefix and every full join.
-Keep 1024 steps for bounded Q searches and review any necessary increase
-before use. No depth limit for either exhaustive check.
+The implementation budget is five old scalars, five new scalars and
+six edge scalars. Use offsets and block tests, not 311 expanded actions.
+Most inputs share the same due letter or generic refusal. Use one
+ordinary finite index for the applicable list, grouping equal copy
+programs. Never enumerate residuals or cross every probe with every
+address. Compile the pointwise tests as first-order cases. Count actual
+reachable rows including Audit, faults, loops and after-stop operations.
+Neither this width nor the earlier diagnostic counts establish resource
+feasibility. Require the actual standard run within the search policy.
 
-This decomposition removes redundant engine ordering from Q. It gives
-no resource guarantee. A literal 32-bit defect vector alone
-has over four billion values before restricting to applicable fields.
-The duplicate entering image, contenders, uncertain outcomes, post-stop
-continuations and direction-specific outputs all contribute to search.
-The other models' diagnostic counts are neither a ceiling nor evidence
-of feasibility here. A tractable encoding of these partitions, compilation,
-actual reachable counts and Rust witness coverage remain open. Before
-model work require independent review of the field expansion and any
-factorization. For each further projection prove initialization, both
-directions of labelled step correspondence including refusals and faults,
-definedness, invariant reflection, preservation of every observed field
-or its separately checked exact factor, and lifting of controls and
-traces. No silent representative-only check.
+### Guided refutations with ordinary support
 
-Use one parameter-free action init, one parameter-free ordinary action
-step and one parameter-free action per table name T. As in E, define
-`action step: bool = relation("none")` and e.g.
-`action rebindAfterLoss: bool = relation("rebindAfterLoss")`.
-Only the final decision clause can inspect this constant. One common
-finite choice tree selects offered event then applicable operands,
-including ordinary continuation, local probes and general faults.
-Use the same small nested draws in all actions with no control-specific
-weights, duplicated transition blocks, forced successful prefixes or
-test-only states. For each fixed old image, induction down this tree
-gives identical ordered choices until the single mutated comparison.
-Review expansion for this equality and inspect seeded coverage.
-A rare or unreachable violation stays open.
+Use a single writer F(old, offer, sample, deletion). For clarity the
+nullary declarations have the following shape, with choose inside
+the common action and a single simultaneous assignment at its end.
 
-For a concrete prefix recipe take A with Y, let X propose B before
-commit, reject X at commit and keep Y. For each operation issue, bind, confirm independently, Open and
-send the listed
-validations in order, consume, then current. For each ordinary effect
-send current, deliver a positive Reply after service, start and observe
-cleanly, then complete another current exchange. At 18 and 27 insert
-dispatch and renewed current before spawn and acceptance after execution.
-Close each operation with terminal, both EOFs, clean wait and retention.
-Insert review between V and H and use the launcher path at 60–62.
-A burn-loss test truncates this recipe at the first opcode 5 commit,
-drops the Reply and presents the identical Call followed by current.
-A dispatch-loss test truncates at opcode 7 commit and attempts spawn.
-A cancellation test delivers the renewed current then revokes before
-spawn. A reserve-loss test drops confirmation at 62 and repeats reserve.
-A disclosure test loses downstream confirmation only after the actual
-output and asks again. Each prefix must be constructible with literals
-or fixed independent fixture vectors, without consulting requested next
-action or the transition's success predicate for the expected result.
+    action step: bool = relation("clean", "none")
+    action skipReserve: bool = relation("reserveObservation", "skipReserve")
+
+The first argument selects only a preferred list entry. The second
+is read only at the corresponding semantic clause. In this example
+the preferred offer at 299 is observe, and the only changed term
+is confirmed(Reserve) in admission of that observation. With ordinary
+dispatch the entering stage is committed and the observation is
+refused. With deletion the output promotes an unconfirmed reservation.
+The Audit test pc > 299 fails on that edge. No release or second
+mutation is needed. Use the same construction for each table name.
+
+Ordinary step selects
+deletion none. Each nullary T selects exactly its named clause deletion
+in F. Use the same ordinary finite list in all actions. Give each
+action a total preferred **input index**. For step prefer the clean
+letter through recipient. For T prefer the same letter except for
+the explicit offers in its prefix table, selected by entering address,
+lane, carry and number. For example on rivalIssue at 2 prefer another
+proposal at count one, commit at two, then the delayed compare at 3.
+At 1 for reuseNonce prefer retired, at 80 for reuseSubmission prefer
+the App ID, at 10 for skipSequence prefer the gap. Preserve the
+specified held values through each intervening due offer.
+For repeatSpawn at 42 prefer renewal until renewed then the second
+spawn. For wrapCall distinguish last and exhausted. Elsewhere use
+the ordinary preference. No guide variable, assumed prefix, new init,
+assignment shortcut or guard on safe. Split the input selection from
+the deletion constant. Implement the preferred index by literals,
+independent of whether F will accept it.
+
+Use a draw from 0..63. On zero draw uniformly from the entire applicable
+list, otherwise take the preferred entry. Keep one shared dispatch
+after selection. This changes frequencies only. For each old cursor
+and each applicable index the zero route exists in step and every T.
+Conversely every preferred index occurs on that route. Require a
+source membership assertion for each preference and a directed
+ordinary transition for every guided input. Compare the exact old
+state, operands and every output against F with deletion none up to
+the first difference. At that edge require the ordinary refusal,
+fence or correctly withheld right and the named erroneous action,
+with the changed clause the sole reason. For a successful ordinary
+delivery with wrong mutant mint, compare the mint itself. Keep
+directed continuations separate from the first invariant failure.
+Do not claim sampler identity or credit a different counterexample.
+
+For independent uniform draws the event of never taking the zero
+route for n edges has probability (63/64)^n. Every listed first
+difference and ordinary disclosure has n ≤ 311, so success probability
+per sample exceeds 0.007 and the probability of missing any one
+specified target in 20,000 independent samples is below exp(−140).
+The union bound for 75 targets is 75 exp(−140), without independence
+between controls. The 1,000 ordinary samples miss the short disclosure
+with probability below exp(−7) under the same assumptions. Full joins
+are directed obligations. These are sampling bounds, not statements
+about seed 42, evaluator scheduling, elapsed time or actual traces.
+Require inspection of draw lowering and actual Rust results at the
+fixed seeds and bounds. No seed shopping, reroll or repeated timeout.
 
 Follow [source encoding](veil-source-encoding.md),
 [compilation limits](veil-compilation-limits.md) and
@@ -927,21 +1560,6 @@ No private checker, converted traces, hand-selected smaller model,
 pin change or shared installation repair. If estimates prove excessive,
 return for review with the specific failed stage. Preserve obligations
 and prove any later encoding equivalence before changing the source.
-
-### Witness accounting
-
-Use one row for init and one per edge. A single clean read exchange
-costs 3, a wire write 5, a host write 3, child lookup plus Open 3.
-For example the uncontended P prefix to first Open is 9 edges.
-The first burn reaches commit at 12, owner confirmation at 13 and
-child delivery or loss at 14. Bind loss then delayed compare reaches
-its challenge at 7. Child denial or loss then Open reaches 9.
-A plain successful ordinary boundary costs 9 with one start, one
-observation, two read exchanges and advance. Add one per physical edge,
-three per extra read exchange and every actual internal start and
-observation. Record the exact expanded lengths, including faults and
-late challenges, for review before any execution. A short witness is
-additional to the full joined fixture. Never truncate either inventory.
 
 ## Coordinator acceptance and subsequent replay
 
@@ -1006,7 +1624,17 @@ ledger or the Python supervisor.
 
 ### Replay link argument
 
-Give each retained trace an independent row inventory. Key each projection
+Give each retained trace an independent row inventory. Require the
+unchanged scalar ITF plus the residual binding for every row. Supply
+directed bindings from literal fixture inputs fixed before execution.
+For a simulated class use its inverse constructors against the retained
+fixture prefix. Check re-encoding against every original scalar,
+including actual source selectors and the selected pointwise arm.
+A membership assertion alone cannot substitute for exact comparison.
+Keep raw inputs beside their trace, never rewrite a trace to add fields.
+For each change of an applicable bit, either side, absent column,
+alias or combined error require codec round trips and compare decoded
+copies with the independently observed row. Key each projection
 by trace, row, layer and within-row ordinal. Add journey, exact ID,
 occurrence, actor, channel, sequence, opcode and cut where applicable.
 Require a total field-to-layer manifest for op, input, both images, demand,
