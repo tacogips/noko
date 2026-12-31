@@ -484,9 +484,14 @@ def supervise(argv, cwd, env, end, out, evidence, records=None, *, abort_end=Non
     def reap(deadline, contain=False):
         while not (info := observe()) or not info.si_pid:
             time.sleep(min(0.005, remaining(deadline)))
-        others = _other_group_members(proc.pid)
+        try:
+            others = _other_group_members(proc.pid)
+        except (OSError, Rejected) as error:
+            if not contain:
+                raise
+            cleanup.append(f"forced runner group check: {error}")
+            others = True
         require(contain or not others, "runner group still has members")
-        remaining(deadline)
         try:
             pid, status = os.waitpid(proc.pid, os.WNOHANG)
         except OSError:
@@ -528,6 +533,8 @@ def supervise(argv, cwd, env, end, out, evidence, records=None, *, abort_end=Non
                             os.killpg(proc.pid, signal.SIGKILL)
                         else:
                             cleanup.append("runner process group lost")
+                            evidence["forced"] = True
+                            os.kill(proc.pid, signal.SIGKILL)
                     except (OSError, Rejected) as error:
                         cleanup.append(f"runner containment: {error}")
                     if not evidence["uncertain"]:
@@ -540,6 +547,8 @@ def supervise(argv, cwd, env, end, out, evidence, records=None, *, abort_end=Non
                             reap(abort_end, contain=True)
                         except (OSError, Rejected) as error:
                             cleanup.append(f"forced runner wait: {error}")
+                            if not evidence["reaped"]:
+                                evidence["uncertain"] = True
                 if proc is not None:
                     for stream in (proc.stdout, proc.stderr):
                         try:
