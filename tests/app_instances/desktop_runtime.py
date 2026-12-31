@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import secrets
 import selectors
+import shlex
 import signal
 import struct
 import sys
@@ -89,9 +90,14 @@ class Native(Case):
             time.sleep(0.01)
 ''' + point, 1)
         interpreter = sys.executable
-        header = (f"#!{interpreter}\n" if len(interpreter) < 100 and " " not in interpreter else
-                  f'#!/bin/sh\nexec "{interpreter}" "$0" "$@"\n')
-        private_file(fixture / "claude", header + script, 0o700)
+        if len(os.fsencode(interpreter)) < 100 and not any(ch.isspace() for ch in interpreter):
+            launcher = f"#!{interpreter}\n" + script
+        else:
+            # Python must read Python source, and the protocol fixture must
+            # still observe the approved executable name in argv[0].
+            private_file(fixture / "claude.py", "import sys\nsys.argv[0] = sys.argv.pop(1)\n" + script)
+            launcher = f'#!/bin/sh\nexec {shlex.quote(interpreter)} "$0.py" "$0" "$@"\n'
+        private_file(fixture / "claude", launcher, 0o700)
         private_file(fixture / "claude.cfg", json.dumps({"scenario": "hold"}))
 
     def journal(self, session):

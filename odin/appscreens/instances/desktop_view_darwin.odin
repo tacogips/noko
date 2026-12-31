@@ -34,7 +34,7 @@ Desktop_View :: struct {
 	key: app.Desktop_Key,
 	stamp: app.Desktop_Stamp,
 	selected: u64, // session number only within the current binding
-		access_at: int,
+	access_at: int,
 }
 
 // Called after shell_create and before the shell is presented. Only this
@@ -407,7 +407,7 @@ desktop_outcome :: proc(s: ^Screen_State, v: ^shell.View, outcome: app.Outcome) 
 review_instance_offer :: proc(state: rawptr, v: ^shell.View, key: app.Desktop_Key) -> bool {
 	s := (^Screen_State)(state)
 	data, ok := data_of(v)
-	if !ok || !desktop_current(s, v, key, key.target) || key.verb != DESKTOP_AUTHORIZE ||
+	if !ok || s.desktop.ticket != 0 || !desktop_current(s, v, key, key.target) || key.verb != DESKTOP_AUTHORIZE ||
 	   data.desktop.binding.revision != key.expected_revision {return false}
 	if confirm_desktop_launch(v, &data.desktop) && desktop_current(s, v, key, key.target) {return true}
 	rt := app.hub_env(v.shell.model.hub).desktop
@@ -415,6 +415,13 @@ review_instance_offer :: proc(state: rawptr, v: ^shell.View, key: app.Desktop_Ke
 		j := (^jobs.Jobs)(rt.jobs)
 		offer := jobs.offer_snapshot(j, key.stamp)
 		if offer.source == ID && offer.key == key {jobs.offer_invalidate(j, offer.serial, key)}
+	}
+	// The direct click posts its own dismissal. Settings supplies the same
+	// review but otherwise has no way to retire the originating preview.
+	if v.section != v.shell.active && s.desktop.ticket == 0 && desktop_current(s, v, key, key.target) {
+		dismiss := key
+		dismiss.verb = DESKTOP_DISMISS
+		_ = desktop_post(s, v, dismiss)
 	}
 	return false
 }

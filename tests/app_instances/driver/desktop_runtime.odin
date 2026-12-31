@@ -11,6 +11,7 @@ import app "../../../odin/appmodel"
 import instances_screen "../../../odin/appscreens/instances"
 import flows "../../../odin/appscreens/flows"
 import profiles "../../../odin/appscreens/profiles"
+import runs "../../../odin/appscreens/runs"
 import settings "../../../odin/appscreens/settings"
 import timeline "../../../odin/appscreens/timeline"
 import approot "../../../odin/approot"
@@ -23,6 +24,11 @@ import pv "../../../odin/providers"
 import provider_store "../../../odin/providers/store"
 import wh "../../../odin/workerhost"
 import kit "../../app_shell/kit"
+import paint "../../../vendor/emaki/odin/gekko/scene_paint"
+import ui "../../../vendor/emaki/odin/gekko/ui"
+
+FIXTURE_PROVIDER :: "offline-fixture"
+INSTANCE_SOURCE :: instances_screen.SCREEN.source.id
 
 Prompt_Kind :: enum {Panel, Definition, Executable, Folder}
 
@@ -58,7 +64,7 @@ desktop_configure_fixture :: proc(home, model: string) -> int {
 	snapshot, allocated := new(pv.Snapshot)
 	if allocated != nil {return 1}
 	defer free(snapshot)
-	id, _ := pv.text_make("offline-fixture")
+	id, _ := pv.text_make(FIXTURE_PROVIDER)
 	m, _ := pv.text_make(model)
 	change := pv.Command{op = .Add, grant = {.Add}, id = id, driver = .Claude_Code,
 		has_custom = true, custom = {count = 1, items = {0 = m}}}
@@ -75,11 +81,28 @@ desktop_prompt :: proc(f: ^Desktop_Fixture, kind: Prompt_Kind, title, text: stri
 		return "", false
 	}
 	if kind == .Panel && f.next == f.refuse_panel {return "", false}
+	if kind == .Panel && title == "Configured agents and models" {
+		return desktop_model_answer(f, p.answer, text, a)
+	}
 	answer, err := strings.clone(p.answer, a)
 	return answer, err == nil
 }
 
-desktop_screens :: proc() -> [4]shell.Screen {
+desktop_model_answer :: proc(f: ^Desktop_Fixture, prefix, text: string, a: mem.Allocator) -> (string, bool) {
+	lines := text
+	row := fmt.tprintf("  %s / %s · %s", FIXTURE_PROVIDER, pv.driver_id(.Claude_Code), f.model)
+	ordinal := ""
+	for line in strings.split_iterator(&lines, "\n") {
+		if !strings.has_suffix(line, row) {continue}
+		if ordinal != "" {f.bad = true; return "", false}
+		ordinal = line[:len(line)-len(row)]
+	}
+	if ordinal == "" {f.bad = true; return "", false}
+	answer, err := strings.concatenate({prefix, ordinal}, a)
+	return answer, err == nil
+}
+
+desktop_screens :: proc() -> [5]shell.Screen {
 	s := instances_screen.SCREEN
 	s.event = proc(state: rawptr, v: ^shell.View, event: shell.Event) -> bool {
 		if event.kind == .Outcome && event.outcome.desktop.key != {} {
@@ -94,7 +117,7 @@ desktop_screens :: proc() -> [4]shell.Screen {
 		}
 		return flows.SCREEN.event(state, v, event)
 	}
-	return {s, settings.SCREEN, timeline.SCREEN, workflows}
+	return {s, runs.SCREEN, timeline.SCREEN, settings.SCREEN, workflows}
 }
 
 desktop_case :: proc(home, scratch, mode, option: string) -> int {
@@ -111,8 +134,10 @@ desktop_case :: proc(home, scratch, mode, option: string) -> int {
 desktop_body :: proc(s: ^kit.Session, d: ^kit.Desktop_Session) -> int {
 	f := (^Desktop_Fixture)(d.user)
 	screens := desktop_screens()
+	config := shell.native_desk().config
+	config.activate = false
 	desk := shell.Desk{
-		user = f, pump = proc(_: rawptr, _: int) -> bool {return true},
+		user = f, config = config, pump = proc(_: rawptr, _: int) -> bool {return true},
 		author_panel = proc(user: rawptr, p: shell.Author_Panel, a: mem.Allocator) -> (string, bool) {
 			return desktop_prompt((^Desktop_Fixture)(user), .Panel, p.title, p.text, a)
 		},
@@ -124,8 +149,9 @@ desktop_body :: proc(s: ^kit.Session, d: ^kit.Desktop_Session) -> int {
 		},
 	}
 	sh, created := shell.shell_create(screens[:], s.hub, desk, context.allocator)
-	if !created {return 1}
+	if !created {return fail("desktop runtime shell unavailable")}
 	defer shell.shell_destroy(sh)
+	if !desktopapp.bind(sh) {return fail("desktop instance adapters unavailable")}
 	if f.case_name == "desktop-recover" {
 		stamp := app.desktop_observe(&d.runtime)
 		start := time.tick_now()
@@ -148,19 +174,21 @@ desktop_body :: proc(s: ^kit.Session, d: ^kit.Desktop_Session) -> int {
 		desktop_agent_review(f, "a", "Run", true)
 		if !desktop_action(sh, f, "Run with agent", .Committed) ||
 		   !desktop_action(sh, f, "Authorize launch once", .Pending) {return fail("running cut admission")}
-		row, started := desktop_fixture_start(d, 0, 1, "a")
+		ticket := f.outcome.ticket
+		row, started := desktop_fixture_start(d, f.outcome.desktop.key, 1, "a")
 		if !started || f.bad || f.next != f.count {return fail("running cut did not dispatch")}
+		if row.ticket != ticket {return fail("running cut dispatched a different ticket")}
 		fmt.printf("dispatch %d\n", row.pid)
 		start := time.tick_now()
 		for time.tick_since(start) < 15*time.Second {
-			if completed, ended := desktop_job_wait(d, 0, 1, nil, true); ended {
+			if completed, ended := desktop_reaped(d, ticket, .Instance_Run); ended {
 				return 0 if completed.outcome.state == .Completed else 1
 			}
 		}
 		return fail("running cut timed out")
 	case "desktop-reopen":
 		if !desktop_click(sh, "Older") || !desktop_click(sh, "Older") ||
-		   !desktop_click(sh, "Open Timeline") || !desktop_timeline(sh, 1, .Cancelled) {
+		   !desktop_action(sh, f, "Open Timeline", .Committed) || !desktop_timeline(sh, f.outcome.desktop.run, 1, .Cancelled) {
 			return fail("restart lost the oldest exact Timeline")
 		}
 		return 0
@@ -169,7 +197,7 @@ desktop_body :: proc(s: ^kit.Session, d: ^kit.Desktop_Session) -> int {
 		   !desktop_action(sh, f, "Authorize launch once", .Pending) {return fail("cut fixture was not admitted")}
 		// The controller owns the fault. Success requires observed reaping if
 		// the child alone is killed and the elected owner remains alive.
-		row, settled := desktop_job_wait(d, 0, 1, nil, true)
+		row, settled := desktop_reaped(d, f.outcome.ticket, .Instance_Run)
 		if !settled {return fail("cut did not reach a bounded disposition")}
 		return 0 if emit(struct {wait_status: i32, reaped, blocked: bool}{row.wait_status, row.reaped, row.blocked}) else 1
 	}
@@ -180,16 +208,39 @@ desktop_click :: proc(sh: ^shell.Shell, label: string) -> bool {
 	start := time.tick_now()
 	for time.tick_since(start) < 8*time.Second {
 		_ = shell.shell_turn({phase = .Live}, sh)
-		if profile_click(sh, label) {return true}
+		if desktop_hit(sh, label) {return true}
 		time.sleep(10*time.Millisecond)
 	}
 	fmt.eprintfln("missing presented target %s", label)
 	return false
 }
 
+desktop_hit :: proc(sh: ^shell.Shell, title: string) -> bool {
+	pixels, err := shell.shell_capture(sh, sh.desk.config.width, sh.desk.config.height, 1)
+	if err != .None {return false}
+	paint.release(&pixels)
+	for label in sh.frame.labels[:sh.frame.label_count] {
+		if label.text != title {continue}
+		for command in ui.window_commands(&sh.scene) {
+			r := command.rect
+			if command.kind != .Target || !ui.rect_contains(r, {f32(label.baseline.x), f32(label.baseline.y)}) {continue}
+			point := ui.Point{r.left + r.width/2, r.top + r.height/2}
+			if ui.window_pick(&sh.scene, point).id != command.id {continue}
+			shell.shell_pointer(sh, {kind = .Down, x = f64(point.x), y = f64(point.y)})
+			shell.shell_pointer(sh, {kind = .Up, x = f64(point.x), y = f64(point.y)})
+			return true
+		}
+	}
+	return false
+}
+
 desktop_action :: proc(sh: ^shell.Shell, f: ^Desktop_Fixture, label: string, want: app.Desktop_State) -> bool {
 	ticket := f.outcome.ticket
 	if !desktop_click(sh, label) {return false}
+	return desktop_wait_action(sh, f, ticket, label, want)
+}
+
+desktop_wait_action :: proc(sh: ^shell.Shell, f: ^Desktop_Fixture, ticket: u64, label: string, want: app.Desktop_State) -> bool {
 	start := time.tick_now()
 	for time.tick_since(start) < 8*time.Second {
 		_ = shell.shell_turn({phase = .Live}, sh)
@@ -203,20 +254,13 @@ desktop_action :: proc(sh: ^shell.Shell, f: ^Desktop_Fixture, label: string, wan
 	return false
 }
 
-desktop_job_wait :: proc(d: ^kit.Desktop_Session, after: u64, number: u64, launch_log: cstring, reaped: bool) -> (jobs.Observation, bool) {
+desktop_reaped :: proc(d: ^kit.Desktop_Session, ticket: u64, mode: app.Desktop_Mode,
+	timeout: time.Duration = 10*time.Second) -> (jobs.Observation, bool) {
 	stamp := app.desktop_observe(&d.runtime)
 	start := time.tick_now()
-	for time.tick_since(start) < 10*time.Second {
+	for time.tick_since(start) < timeout {
 		for row in jobs.snapshot(d.table, stamp) {
-			if row.ticket <= after || row.mode == .Instance_Reload {continue}
-			if reaped && row.reaped && !row.busy {
-				if ref, ok := row.outcome.run.(app.Instance_Run); ok && ref.session != number {continue}
-				return row, true
-			}
-			if !reaped {
-				if ref, ok := row.outcome.run.(app.Instance_Run); ok && ref.session == number && row.busy &&
-				   (launch_log == nil || posix.access(launch_log, {}) == .OK) {return row, true}
-			}
+			if row.ticket == ticket && row.mode == mode && row.reaped && !row.busy {return row, true}
 		}
 		time.sleep(10*time.Millisecond)
 	}
@@ -230,7 +274,7 @@ desktop_add :: proc(f: ^Desktop_Fixture, p: Desktop_Prompt) {
 
 desktop_agent_review :: proc(f: ^Desktop_Fixture, suffix, title: string, legacy: bool) {
 	root := desktop_path(f, suffix, "")
-	choice := "legacy 1" if legacy else "1"
+	choice := "legacy " if legacy else ""
 	desktop_add(f, {.Panel, "Configured agents and models", f.model, choice})
 	desktop_add(f, {.Panel, "Agent workspace", "", ""})
 	desktop_add(f, {.Folder, "", "", root})
@@ -242,79 +286,137 @@ desktop_agent_review :: proc(f: ^Desktop_Fixture, suffix, title: string, legacy:
 
 desktop_overlap :: proc(sh: ^shell.Shell, d: ^kit.Desktop_Session, f: ^Desktop_Fixture) -> int {
 	desktop_agent_review(f, "a", "Run", true)
+	f.refuse_panel = f.count
+	desktop_agent_review(f, "a", "Run", true)
 	desktop_agent_review(f, "b", "Run concurrently", false)
 	desktop_add(f, {.Definition, "", "", desktop_path(f, "reload.json", "")})
 	desktop_agent_review(f, "c", "Run concurrently", false)
 	desktop_add(f, {.Panel, "Stop this session", "", ""})
-	if !desktop_action(sh, f, "Run with agent", .Committed) || !desktop_click(sh, "Settings") ||
+	if !desktop_withhold(sh, d, f) {return fail("Settings did not retire the declined instance offer")}
+	if !desktop_action(sh, f, "Run with agent", .Committed) {return fail("legacy instance preview refused")}
+	legacy := jobs.offer_snapshot(d.table, app.desktop_observe(&d.runtime))
+	if legacy.serial == 0 || legacy.source != INSTANCE_SOURCE || legacy.mode != .Instance_Run ||
+	   !desktop_click(sh, "Settings") ||
 	   !desktop_click(sh, "Start local workflow") {return fail("Settings did not consume the reviewed legacy launch")}
-	a, first := desktop_fixture_start(d, 0, 1, "a")
+	a, first := desktop_fixture_start(d, legacy.key, 1, "a")
 	if !first {return fail("session A never dispatched")}
 	if !desktop_click(sh, "Instances") ||
 	   !desktop_action(sh, f, "Run", .Busy) ||
 	   !desktop_action(sh, f, "Run concurrently with agent", .Committed) ||
 	   !desktop_action(sh, f, "Authorize launch once", .Pending) {return fail("ordinary Busy or concurrent B")}
-	b, second := desktop_fixture_start(d, a.ticket, 2, "b")
-	if !second {return fail("session B never dispatched")}
-	if !desktop_action(sh, f, "Reload for future runs", .Committed) ||
-	   !desktop_action(sh, f, "Apply for future runs", .Pending) {return fail("future reload refused")}
-	start := time.tick_now()
-	reloaded := false
-	for time.tick_since(start) < 8*time.Second {
-		for row in jobs.snapshot(d.table, app.desktop_observe(&d.runtime)) {
-			if row.mode == .Instance_Reload && row.reaped && row.outcome.state == .Completed && row.wait_status == 0 {reloaded = true}
-		}
-		if reloaded {break}
-		time.sleep(10*time.Millisecond)
+	b, second := desktop_fixture_start(d, f.outcome.desktop.key, 2, "b")
+	if !second || b.ticket != f.outcome.ticket {return fail("session B never dispatched")}
+	if !desktop_action(sh, f, "Reload for future runs", .Committed) {return fail("future reload preview refused")}
+	replacement, reviewed := desktop_reload_preview(sh)
+	if !reviewed || !desktop_action(sh, f, "Apply for future runs", .Pending) {return fail("future reload refused")}
+	reload, reloaded := desktop_reaped(d, f.outcome.ticket, .Instance_Reload, 8*time.Second)
+	if !reloaded || reload.outcome.state != .Completed || reload.wait_status != 0 ||
+	   !desktop_history(sh, 2, replacement) {
+		return fail("reviewed replacement did not publish while A and B were held")
 	}
-	if !reloaded || !desktop_action(sh, f, "Run concurrently with agent", .Committed) ||
+	if !desktop_action(sh, f, "Run concurrently with agent", .Committed) ||
 	   !desktop_action(sh, f, "Authorize launch once", .Pending) {return fail("replacement was not used by C")}
-	c, third := desktop_fixture_start(d, b.ticket, 3, "c")
-	if !third {return fail("session C never dispatched")}
+	c, third := desktop_fixture_start(d, f.outcome.desktop.key, 3, "c")
+	if !third || c.ticket != f.outcome.ticket {return fail("session C never dispatched")}
 	ar, _ := a.outcome.run.(app.Instance_Run)
 	br, _ := b.outcome.run.(app.Instance_Run)
 	cr, _ := c.outcome.run.(app.Instance_Run)
-	if ar.binding.digests != br.binding.digests || ar.binding.digests == cr.binding.digests {return fail("session digest drift")}
-	// Wait for the history publication that contains all three exact sessions.
-	begin := time.tick_now()
-	for time.tick_since(begin) < 8*time.Second {
-		_ = shell.shell_turn({phase = .Live}, sh)
-		if data, ok := app.model_data(&sh.model, instances_screen.SCREEN.source.id, instances_screen.Data); ok &&
-		   data.desktop.count == 3 && data.desktop.history[0].session == 3 {break}
-		time.sleep(10*time.Millisecond)
+	if ar.binding.digests != br.binding.digests || ar.binding.digests == cr.binding.digests ||
+	   cr.binding.digests != replacement || ar.binding.revision != cr.binding.revision {
+		return fail("session digest drift")
 	}
-	if !desktop_click(sh, "Older") || !desktop_click(sh, "Older") ||
-	   !desktop_action(sh, f, "Stop this session", .Requested) {return fail("exact older session stop refused")}
+	if !desktop_history(sh, 3, replacement) || !desktop_click(sh, "Older") || !desktop_click(sh, "Older") ||
+	   !desktop_action(sh, f, "Stop this session", .Requested) || f.outcome.desktop.run != a.outcome.run {
+		return fail("exact older session stop refused")
+	}
 	for work in ([2]string{"b", "c"}) {
 		if os.write_entire_file(fmt.tprintf("%s/%s/release", f.scratch, work), {1}) != nil {return 1}
 	}
 	for row, i in ([3]jobs.Observation{a, b, c}) {
-		settled, ended := desktop_job_wait(d, row.ticket-1, u64(i+1), nil, true)
+		settled, ended := desktop_reaped(d, row.ticket, row.mode)
 		expected := app.Desktop_State.Cancelled if i == 0 else .Completed
-		if !ended || settled.ticket != row.ticket || settled.outcome.state != expected ||
+		if !ended || settled.outcome.run != row.outcome.run || settled.outcome.state != expected ||
 		   (i > 0 && settled.wait_status != 0) {return fail("wrong durable winner or missing exact reap")}
 		if !emit(struct {session: int, ticket: u64, wait_status: i32, state: app.Desktop_State}{
 			i+1, row.ticket, settled.wait_status, expected}) {return 1}
 	}
-	if f.bad || f.count != f.next || !desktop_click(sh, "Open Timeline") ||
-	   !desktop_timeline(sh, 1, .Cancelled) {return fail("oldest cancelled session did not open in Timeline")}
+	if f.bad || f.count != f.next || !desktop_action(sh, f, "Open Timeline", .Committed) ||
+	   f.outcome.desktop.run != a.outcome.run || !desktop_timeline(sh, a.outcome.run, 1, .Cancelled) {
+		return fail("oldest cancelled session did not open in Timeline")
+	}
 	return 0
 }
 
-desktop_fixture_start :: proc(d: ^kit.Desktop_Session, ticket, number: u64, name: string) -> (jobs.Observation, bool) {
+desktop_withhold :: proc(sh: ^shell.Shell, d: ^kit.Desktop_Session, f: ^Desktop_Fixture) -> bool {
+	if !desktop_action(sh, f, "Run with agent", .Committed) || !desktop_click(sh, "Settings") {return false}
+	stamp := app.desktop_observe(&d.runtime)
+	offer := jobs.offer_snapshot(d.table, stamp)
+	if offer.serial == 0 || offer.source != INSTANCE_SOURCE || offer.mode != .Instance_Run {return false}
+	before := f.outcome.ticket
+	if !desktop_click(sh, "Start local workflow") ||
+	   !desktop_wait_action(sh, f, before, "decline instance offer in Settings", .Completed) {return false}
+	dismissed := offer.key
+	dismissed.verb = instances_screen.DESKTOP_DISMISS
+	if f.next != f.refuse_panel || f.outcome.desktop.key != dismissed ||
+	   jobs.offer_snapshot(d.table, stamp).serial != 0 {return false}
+	for row in jobs.snapshot(d.table, stamp) {
+		if row.ticket != 0 {return false}
+	}
+	return desktop_click(sh, "Instances")
+}
+
+desktop_reload_preview :: proc(sh: ^shell.Shell) -> (app.Desktop_Digests, bool) {
+	start := time.tick_now()
+	for time.tick_since(start) < 8*time.Second {
+		_ = shell.shell_turn({phase = .Live}, sh)
+		if data, ok := app.model_data(&sh.model, INSTANCE_SOURCE, instances_screen.Data); ok &&
+		   data.desktop.preview_id != 0 && data.desktop.review.choice.mode == .Instance_Reload {
+			pick := data.desktop.review.selected
+			return {pick.revision, pick.instance}, true
+		}
+		time.sleep(10*time.Millisecond)
+	}
+	return {}, false
+}
+
+desktop_history :: proc(sh: ^shell.Shell, count: int, digests: app.Desktop_Digests) -> bool {
+	start := time.tick_now()
+	for time.tick_since(start) < 8*time.Second {
+		_ = shell.shell_turn({phase = .Live}, sh)
+		if data, ok := app.model_data(&sh.model, INSTANCE_SOURCE, instances_screen.Data); ok &&
+		   data.desktop.binding.digests == digests && data.desktop.count == count &&
+		   data.desktop.history[0].session == u64(count) {return true}
+		time.sleep(10*time.Millisecond)
+	}
+	return false
+}
+
+desktop_fixture_start :: proc(d: ^kit.Desktop_Session, key: app.Desktop_Key, number: u64, name: string) -> (jobs.Observation, bool) {
 	f := (^Desktop_Fixture)(d.user)
 	path, err := strings.clone_to_cstring(fmt.tprintf("%s/%s/claude.obs", f.scratch, name))
 	if err != nil {return {}, false}
 	defer delete(path)
-	return desktop_job_wait(d, ticket, number, path, false)
+	stamp := app.desktop_observe(&d.runtime)
+	start := time.tick_now()
+	for time.tick_since(start) < 10*time.Second {
+		for row in jobs.snapshot(d.table, stamp) {
+			if row.outcome.key != key || !row.busy || row.pid <= 1 || row.outcome.state != .Committed {continue}
+			if ref, ok := row.outcome.run.(app.Instance_Run); ok && ref.session == number &&
+			   posix.access(path, {}) == .OK {return row, true}
+		}
+		time.sleep(10*time.Millisecond)
+	}
+	return {}, false
 }
 
-desktop_timeline :: proc(sh: ^shell.Shell, session: u64, expected: rs.Cause) -> bool {
+desktop_timeline :: proc(sh: ^shell.Shell, run: app.Run_Reference, session: u64, expected: rs.Cause) -> bool {
+	ref, exact := run.(app.Instance_Run)
+	if !exact || ref.session != session {return false}
 	start := time.tick_now()
 	for time.tick_since(start) < 8*time.Second {
 		_ = shell.shell_turn({phase = .Live}, sh)
 		if data, ok := app.model_data(&sh.model, timeline.ID, timeline.Data); ok &&
-		   data.instance.session == session && data.run == session && data.recorded && data.ending == expected {
+		   data.instance == ref && data.run == session && data.recorded && data.ending == expected {
 			return true
 		}
 		time.sleep(10*time.Millisecond)
