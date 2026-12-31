@@ -104,6 +104,8 @@ def main(args):
     manifest = json.loads((HERE / "cases.json").read_bytes())
     sources = production(ROOT / "odin")
     fixtures = {str(p.relative_to(ROOT)): digest(p) for p in sorted(HERE.rglob("*.odin"))}
+    plist = Path("packaging/desktop/stage-info.plist.in")
+    fixtures[str(plist)] = digest(ROOT / plist)
     (out / "inputs.json").write_text(json.dumps({"production": sources, "fixtures": fixtures,
                                                  "cases": manifest}, sort_keys=True))
     failures = []
@@ -114,6 +116,8 @@ def main(args):
             ".raven", "*.bin", "proofs", "*_test.odin", "*.pyc", "__pycache__"))
         for shared in ("vendor", "examples", "tests"):
             (work / shared).symlink_to(ROOT / shared)
+        (work / plist).parent.mkdir(parents=True)
+        shutil.copyfile(ROOT / plist, work / plist)
         if production(tree) != sources:
             raise RuntimeError("staged sources differ")
         for mode in check_modes.select(("none", "speed")):
@@ -126,7 +130,7 @@ def main(args):
                     print(owner, mode, str(error)[:240], file=sys.stderr, flush=True)
         if (tree / "deskproof_child").exists():
             shutil.rmtree(tree / "deskproof_child")
-        if production(tree) != sources or production(ROOT / "odin") != sources or any(
+        if digest(work / plist) != fixtures[str(plist)] or production(tree) != sources or production(ROOT / "odin") != sources or any(
                 digest(ROOT / key) != value for key, value in fixtures.items()):
             raise RuntimeError("production or fixture source drift")
     return int(bool(failures))
