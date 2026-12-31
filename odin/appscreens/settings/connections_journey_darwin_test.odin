@@ -446,6 +446,11 @@ when CONNECTION_TEST_NOKO != "" {
 
 		// Hold A's managed reply while B changes the shared index. The old
 		// Direct result must be retired when the held peer releases it.
+		// The rival's previous form belongs to the old selection generation.
+		// Even switching back to the same profile requires a new selection.
+		connection_test_frame(t, &rival)
+		if !testing.expect(t, !connection_test_state(&rival).connections.opened) {return}
+		connection_test_fields(t, &rival)
 		reads_a := intrinsics.atomic_load(&a.reads)
 		intrinsics.atomic_store(&a.hold, true)
 		defer intrinsics.atomic_store(&a.hold, false)
