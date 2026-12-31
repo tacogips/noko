@@ -333,6 +333,7 @@ def observation_only(root, cli, runner, pki):
     }
 
 def main():
+    os.umask(0o077)
     cli, runner, work = (Path(arg).resolve() for arg in sys.argv[1:])
     work.mkdir(mode=0o700)
     pki = Pki.generate(work, domain=HOST)
