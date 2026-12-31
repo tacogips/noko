@@ -70,3 +70,23 @@ account_replay_refuses_unknown_operands_without_applying_them :: proc(t: ^testin
 		testing.expectf(t, !known && g == before, "applied malformed input %v", input)
 	}
 }
+
+@(test)
+account_replay_head_errors_remain_distinct_on_both_host_spellings :: proc(t: ^testing.T) {
+	Case :: struct { arg: string, result: lw.Account_Result }
+	cases := [?]Case{
+		{"invalid_head", .invalid_head}, {"too_many_headers", .too_many_headers},
+		{"invalid_host", .invalid_host}, {"invalid_path", .invalid_path},
+		{"invalid_origin", .invalid_origin}, {"invalid_csrf", .invalid_csrf},
+		{"invalid_profile", .invalid_profile}, {"invalid_bearer", .invalid_bearer},
+		{"media_type", .media_type}, {"body_too_large", .body_too_large},
+		{"method_not_allowed", .method_not_allowed},
+	}
+	g := live_guard(t)
+	for host in ([?]string{"numeric", "localhost"}) {
+		for test_case in cases {
+			drive(t, &g, {"route", test_case.arg, host}, test_case.result)
+			testing.expect(t, g.phase == .live && g.slot == .empty && g.effect == .none)
+		}
+	}
+}
