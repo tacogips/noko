@@ -50,23 +50,23 @@ private theorem insert_refusal {p : State} {i : Input} {result : String}
     (noLoss : ¬ (observesOwner i ∧ p.owner ≠ "exact"))
     (eligible : result ≠ "successor_eligible") (abort : result ≠ "aborted_clean") :
     Good (post p i (refuseWork p result)) := by
+  have noReservation : ("none" : String) ≠ "slot_reserved" := by simp
   refine good_of_events (clear_I hp) ?_
-  refine insert_events _ op (Or.inl rfl) eligible abort run run ?_ ?_ ?_ ?_
+  refine insert_events _ op (Or.inl rfl) eligible abort run run ?_
+    (Or.inl noReservation) (Or.inl noReservation) ?_
   · by_cases seen : observesOwner i
-    · have exactOwner : p.owner = "exact" := by
-        by_contra h
-        exact noLoss ⟨seen, h⟩
+    · have exactOwner : p.owner = "exact" :=
+        Classical.byContradiction (fun otherOwner => noLoss ⟨seen, otherOwner⟩)
       have ordinary : i.op ≠ "observeOwner" := by
         rcases op with h | h <;> simp [h]
-      rw [post_owner_ordinary seen ordinary, exactOwner]
+      rw [post_owner_ordinary (c := refuseWork p result) seen ordinary, exactOwner]
       simp [setOfList]
-    · rw [post_owner_unobserved seen]
+    · rw [post_owner_unobserved (c := refuseWork p result) seen]
       change ¬ setOfList ["replaced", "missing", "uncertain"] "none"
       simp [setOfList]
-  · exact Or.inl (by change "none" ≠ "slot_reserved"; simp)
-  · exact Or.inl (by change "none" ≠ "slot_reserved"; simp)
-  · change setOfList ["row_inserted", "insertion_debt"] "none" → _
-    simp [setOfList]
+  · intro write
+    change setOfList ["row_inserted", "insertion_debt"] "none" at write
+    simp [setOfList] at write
 
 private theorem insert_committed_work {p : State} (wi : workInvariant p)
     (phase : p.work.phase = "committed" ∨ p.work.phase = "reserved") :
