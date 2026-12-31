@@ -2,7 +2,7 @@ package soc_effects
 
 import "core:fmt"
 import "core:mem"
-import "core:sys/posix"
+import store "../intentstore"
 import "core:time"
 import transport "../transport"
 
@@ -15,11 +15,15 @@ Progress :: struct {
 
 status :: proc(ctx: ^Context, access: Access, id: Intent_ID,
                out: []u8, allocator: mem.Allocator) -> (int, Outcome) {
+	when store.RACE_AUDIT {
+		scope := store.race_begin(.Effects_Status)
+		defer store.race_end(scope, 0)
+	}
 	_ = allocator
 	auth := Authorization{point = .Status, access = access, intent = id}
 	if id == {} || !allowed(ctx, auth) {return show(out, {category = .Denied})}
 	preview, valid := record_read(ctx, record_leaf(id, .Preview), .Preview)
-	if valid != .Verified || preview.id != id || !belongs(&preview, access) {return show(out, {category = .Denied})}
+	if valid != .Verified || !race_predicate(11, preview.id == id) || !race_predicate(12, belongs(&preview, access)) {return show(out, {category = .Denied})}
 	progress := reopen(ctx, &preview)
 	if !allowed(ctx, auth) {return show(out, {category = .Denied})}
 	return show(out, progress.out)
@@ -27,6 +31,11 @@ status :: proc(ctx: ^Context, access: Access, id: Intent_ID,
 
 @(private)
 reopen :: proc(ctx: ^Context, preview: ^Record) -> Progress {
+	when store.RACE_AUDIT {
+		scope := store.race_begin(.Reopen)
+		defer store.race_end(scope, 0)
+		store.race_value(.Tag, preview.tag[:])
+	}
 	id := preview.id
 	progress := Progress{out = {category = .Unknown, intent = id}}
 	consumed, consumption := record_read(ctx, record_leaf(id, .Consumed), .Consumed)
@@ -37,11 +46,11 @@ reopen :: proc(ctx: ^Context, preview: ^Record) -> Progress {
 		}
 		return progress
 	}
-	if consumption != .Verified || !related(preview, &consumed) || consumed.parent != preview.tag ||
+	if consumption != .Verified || !race_predicate(13, related(preview, &consumed)) || !race_predicate(14, consumed.parent == preview.tag) ||
 	   !anchor(ctx, .Recover, &consumed) {return progress}
 	action, action_state := record_read(ctx, action_leaf(&consumed), .Action)
-	if action_state != .Verified || !related(&consumed, &action) || action.parent != consumed.tag ||
-	   action.launch != consumed.launch || preview.phases == 0 || preview.phases > MAX_PHASES {return progress}
+	if action_state != .Verified || !race_predicate(15, related(&consumed, &action)) || !race_predicate(16, action.parent == consumed.tag) ||
+	   !race_predicate(17, action.launch == consumed.launch) || !race_predicate(18, preview.phases != 0 && preview.phases <= MAX_PHASES) {return progress}
 
 	progress.consumed = consumed
 	parent := consumed.tag
@@ -60,15 +69,16 @@ reopen :: proc(ctx: ^Context, preview: ^Record) -> Progress {
 			if ordinal > 1 {progress.out.category = .Partial}
 			return progress
 		}
-		if claim_state != .Verified || !related(&consumed, &claim) || claim.launch != consumed.launch ||
-		   claim.ordinal != u32le(ordinal) || claim.parent != parent || claim.wire == {} {return progress}
+		if claim_state != .Verified || !race_predicate(19, related(&consumed, &claim), ordinal) || !race_predicate(20, claim.launch == consumed.launch, ordinal) ||
+		   !race_predicate(21, claim.ordinal == u32le(ordinal), ordinal) || !race_predicate(22, claim.parent == parent, ordinal) ||
+		   !race_predicate(23, claim.wire != {}, ordinal) {return progress}
 		progress.claim = claim
 		progress.out.correlation, progress.out.correlation_len = claim.correlation, u16(claim.correlation_len)
 
 		receipt, receipt_state := record_read(ctx, record_leaf(id, .Receipt, ordinal), .Receipt)
 		if receipt_state == .Invalid {return progress}
 		if receipt_state == .Verified {
-			if !matches_child(&claim, &receipt, claim.tag) ||
+			if !race_predicate(24, matches_child(&claim, &receipt, claim.tag), ordinal) ||
 			   (processing_chain(&claim) &&
 			    (receipt.category == .Pending && (!x_media_id(correlation(&receipt)) ||
 			     u64(receipt.acknowledged) != progress.out.acknowledged) ||
@@ -140,7 +150,7 @@ reconcile :: proc(ctx: ^Context, access: Access, id: Intent_ID, wire: ^Wire,
 	lock := submission_lock(ctx, id)
 	if lock < 0 {return show(out, {category = .Unknown, intent = id})}
 	result := reconcile_locked(ctx, auth, &preview, wire, match, allocator)
-	if posix.close(lock) != .OK {return show(out, {category = .Unknown, intent = id})}
+	if race_close(lock) != .OK {return show(out, {category = .Unknown, intent = id})}
 	return show(out, result)
 }
 
@@ -184,6 +194,12 @@ reconcile_locked :: proc(ctx: ^Context, auth: Authorization, preview: ^Record, w
 
 @(private)
 show :: proc(out: []u8, result: Outcome) -> (int, Outcome) {
+	when store.RACE_AUDIT {
+		store.race_point(.Show, i64(result.category), {
+			0 = i64(result.phase), 1 = i64(result.confirmed),
+			2 = i64(result.acknowledged), 3 = i64(result.durable),
+		})
+	}
 	code := 1
 	#partial switch result.category {
 	case .Complete: code = 0

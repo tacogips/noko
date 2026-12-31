@@ -4,7 +4,8 @@ The Darwin arm64 journey binary compiles with `-define:NOKO_X_RACE_AUDIT=true`.
 Ordinary builds omit the mappings and taps. Integers are little endian.
 Offsets below are in bytes. The parent makes two distinct, zero-filled
 regular event files of 327872 bytes and a separate zero-filled eight-byte
-shared ticket file. The driver maps its event file and the ticket file
+shared ticket file. The parent fills the immutable header fields before launch.
+The driver maps its event file and the ticket file
 read/write shared before the invocation. The parent retains independent
 copies of the expected header bindings and validates them after reap.
 Only the ticket is shared between writers.
@@ -25,13 +26,15 @@ Only the ticket is shared between writers.
 | 152 | 40 bytes | Zero |
 | 192 | 2048 slots | 160 bytes each |
 
-Each one-phase process has at most six journal reads and four creates,
-two held journal locks, one clock read, and one exchange. Allow up to 48
-slots per file operation, 512 further slots for authorization, account
-access, transport callbacks and dispatch, and reserve the balance for
+The one-phase paths have at most eight journal reads per process
+(including the two apply reads before status delegation), four journal
+creates, two held journal locks, one clock read, and one exchange.
+Budget 64 slots for each of the 15 file operations and 512 further slots
+for authorization, account access, transport callbacks and dispatch. Reserve the balance for
 short I/O and interrupts. Retries of read/write after EINTR are unbounded
 by the product. Exhaustion invalidates the evidence and leaves execution
-alone. Only the first 2048 reservation attempts can publish slots.
+alone. Only the first 2048 reservation attempts can publish slots. A full
+area is invalid even if there is no further reservation.
 
 | Slot offset | Type | Meaning |
 | --- | --- | --- |
@@ -105,6 +108,15 @@ the end or point. File operands are never exported as text.
 | 34 | Driver dialed | endpoint port; point before connect |
 | 35 | Driver first write admitted | point after admission |
 | 36 | Account revalidation | role 1 main / 2 actor; raw auth status |
+| 37 | Record fields | authenticated or just sealed record kind, ordinal, phase count, issued, expires, acknowledged; raw stored category |
+| 38 | Apply coordinates | issued, expires; followed by intent, confirmation, plan and launch commitments in that order under scope 40 |
+| 39 | X plan preparation | raw category |
+| 40 | Shared apply scope | no arguments, result zero |
+| 41 | Shared status scope | no arguments, result zero |
+| 42 | Shared reopen scope | no arguments, result zero; contains the preview tag commitment |
+| 43 | Journal readiness scope | no arguments; boolean result |
+| 44 | Create check | step 1 chmod, 2 write, 3 validation, 4 payload full sync, 5 close, 6 directory sync; boolean result or −1 skipped |
+| 45 | Account lease | phase ordinal; raw auth status |
 
 Lock classes are 0 other, 1 submission, 2 resource, 3 account. The
 account backend lies outside this instrumentation slice. A class-3 lock
@@ -125,15 +137,85 @@ parent, 17 action launch, 18 phase count, 19 claim relation, 20 claim
 launch, 21 claim ordinal, 22 claim parent, 23 claim wire nonzero, 24
 receipt matches claim, 25 response match validity, 26 files ready,
 27 first write wire match, 28 X clock shape, 29 X projection eligibility,
-30 X plan preparation, 31 current main grant, 32 send gate entry.
+30 and 31 reserved, 32 send gate entry, 33 external authorization,
+34 wire digest validity, 35 exact recipe wire equality. Predicate 1 at
+root is X's launch parity check, and its occurrence in scope 40 is the
+shared launch parity check.
 
 A commitment is HMAC-SHA256 keyed by the fixture nonce over one domain
 byte followed by the exact input bytes. Domain IDs are 1 leaf (without
 NUL), 2 intent (16 bytes), 3 plan, 4 tag, 5 parent tag, 6 generation, 7
-wire, 8 evidence, 9 launch, 10 owner, 11 rights, 12 previous intent.
+wire, 8 evidence, 9 launch, 10 owner, 11 rights, 12 previous intent, 13
+correlation (exact validated length), 14 host preview (32 bytes).
 Domains 3 through 11 use 32 bytes and 12 uses 16. Domain 4 covers both
 confirmation and stored tag for independent equality. Leaf commitments
 are on the begin slot of codes 1–5 and 8, with the scope defining the
 role of the leaf. All other commitments use code 21 within the operation
 scope. No key, raw tag, confirmation, credential, path, payload or
 response buffer enters the stream. The fixture must use synthetic inputs.
+
+## Additional numeric bindings
+
+* Verbs are Invalid=0, Read=1, Plan=2, Apply=3, Status=4.
+  Family X=1, create_post=18, X origin=1, Bearer=1, HTTP POST=3.
+  Shared categories in numeric order from 0 are Invalid, Denied, Unsent,
+  Rejected, Pending, Complete, Partial, Unknown. Record kinds in numeric
+  order from 0 are Invalid, Preview, Consumed, Action, Claim, Receipt,
+  Resolution, Submission_Lock, Processing_Poll. The packed record is 951
+  bytes and the X clock is 16 bytes.
+* Authorization points from 0 are Invalid, Preview, Apply, Read, Reconcile,
+  Before_Send, Publish, Status. Anchor points from 0 are Claim, Recover,
+  Receipt, Reconcile. Cut points from 0 are Before_Consume, After_Consume,
+  After_Action_Claim, After_Phase_Claim, Before_Wire, After_Wire,
+  Before_Receipt, After_Receipt, Before_Resolution, After_Resolution.
+* Auth statuses from 0 are Ok, Unsupported, Invalid, Absent, Revoked,
+  Login_Required, Busy, Cancelled, Refresh_Failed, Remote_Revoke_Failed,
+  Conflict, Unsafe, Corrupt, Too_New, Too_Large, IO, Ambiguous, Memory.
+  A bind Conflict alone cannot prove missing grant. Use the independent
+  account fixture and the operation coordinates.
+* Transport codes from 0 are None, Unsupported, Invalid_Request,
+  Host_Refused, Address_Refused, Resolution, Connect, Tls_Validation,
+  Tls_Protocol, Timeout, Cancelled, Io, Protocol, Too_Large, Redirect_Refused,
+  Redirect_Limit, Encoding, Rate_Limited, Stopped, File, Memory.
+* Darwin syscall failure is −1. Darwin ENOENT=2, EINTR=4, EEXIST=17,
+  EWOULDBLOCK=35, ELOOP=62. Lock acquisition runs flock op 6. The openat
+  masks are clock read 0x01000104, journal read 0x01000106, exclusive
+  create 0x01000b01, and private lock 0x01000306. Creation mode is
+  0600 octal. Full sync is fcntl command 51. ACL lookup type is 256.
+  Close, fstat, chmod, ACL free, and directory sync include immediate
+  errno on failure.
+* Codes 1 and 2 include their leaf commitment on begin. Their
+  authenticated record commitments and scalar fields occur inside the
+  scope. Code 21 grouping comes from the enclosing scope. Scope 1 emits
+  shape and MAC checks in order 8, 1 through 7, 9, 10, 11 after a
+  successful open. A failed read or shape check marks unevaluated shape
+  checks skipped. A failed open leaves these checks absent. Scope 4
+  explicitly marks downstream skipped create checks. Check events after
+  the relevant syscall return accompany the raw syscall evidence.
+* The reader binds resource and submission locks from classes 2 and 1,
+  their open commitment and lifetime IDs. A release carries the original
+  open ID even when the release occurs after the private lock scope ends.
+  Directory validation supplies dev/inode for the inherited directory fd.
+  Record stat events bind the exclusive-created inode to that lifetime.
+  Distinct raw fd values are unnecessary across processes.
+
+## Driver lifecycle
+
+Call `race_map` on the invocation thread with the two borrowed descriptors
+and the pinned intent directory descriptor. Install `race_dialed` and
+`race_first_write` on the existing transport fixture, passing the live
+`Race_Mapping` as callback user data. Forward any pre-existing callbacks
+with their original context. The current ordinary writer setup has no
+dial or first-write callback and its resolver ignores the user argument.
+Keep the mapping live through transport cleanup and callback join. Check
+all descriptor closes, then call `race_unmap` on the invocation thread
+and check its result. Physical process exit and parent validation are
+still required. Scope IDs and descriptor lifetimes are local to a
+process. For the foreground invocation, each scope is confined to the
+invocation thread. A transport callback on a different thread publishes
+a point with parent zero through the same atomic reservation mechanism.
+
+The slots carry observations only. Scheduled holds after a Missing
+read, an exclusive open, or a completed write require separate
+fixture control. The parent must collect and check the barrier
+acknowledgements independently of this stream.

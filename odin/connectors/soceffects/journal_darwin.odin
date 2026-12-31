@@ -24,6 +24,8 @@ Record :: struct #packed {
 	tag: Digest,
 }
 
+when store.RACE_AUDIT {#assert(size_of(Record) == 951)}
+
 @(private)
 Kind :: enum u8 {Invalid, Preview, Consumed, Action, Claim, Receipt, Resolution, Submission_Lock, Processing_Poll}
 
@@ -94,34 +96,59 @@ equal_digest :: proc(a, b: Digest) -> bool {
 }
 
 @(private)
-record_create :: proc(ctx: ^Context, leaf: Leaf, record: ^Record) -> store.Publication {
+record_create :: proc(ctx: ^Context, leaf: Leaf, record: ^Record) -> (publication: store.Publication) {
+	name := leaf
+	when store.RACE_AUDIT {
+		scope := store.race_begin(.Journal_Create,
+			{0 = i64(record.kind), 1 = i64(record.ordinal), 2 = size_of(Record)}, commitment = store.race_leaf(cstring(&name[0])))
+		defer store.race_end(scope, i64(publication))
+	}
 	if !journal_ready(ctx) {return .Uncertain}
 	authenticate(ctx, record)
-	name := leaf
+	when store.RACE_AUDIT {race_record(record)}
 	return store.create_once(ctx.dir, cstring(&name[0]), (cast(^[size_of(Record)]u8)record)[:])
 }
 
 @(private)
-record_read :: proc(ctx: ^Context, leaf: Leaf, kind: Kind) -> (Record, Read_Record) {
-	if !journal_ready(ctx) {return {}, .Invalid}
+record_read :: proc(ctx: ^Context, leaf: Leaf, kind: Kind) -> (loaded: Record, state: Read_Record) {
 	name := leaf
-	fd := posix.openat(ctx.dir, cstring(&name[0]), {.RDWR, .NOFOLLOW, .NONBLOCK, .CLOEXEC})
+	when store.RACE_AUDIT {
+		scope := store.race_begin(.Journal_Read,
+			{0 = i64(kind), 1 = size_of(Record)}, commitment = store.race_leaf(cstring(&name[0])))
+		defer store.race_end(scope, i64(state))
+	}
+	if !journal_ready(ctx) {return {}, .Invalid}
+	fd := race_openat(ctx.dir, cstring(&name[0]), {.RDWR, .NOFOLLOW, .NONBLOCK, .CLOEXEC})
 	if fd < 0 {return {}, (.Missing if posix.errno() == .ENOENT else .Invalid)}
 	record: Record
-	read := store.read_open(fd, (cast(^[size_of(Record)]u8)&record)[:])
-	verified := read && (record.magic == journal_magic(VERSION) ||
+	read := race_record_check(8, kind, store.read_open(fd, (cast(^[size_of(Record)]u8)&record)[:]))
+	verified := read && race_record_check(1, kind, record.magic == journal_magic(VERSION) ||
 		(record.family == .X && processing_chain(&record))) &&
-		record.kind == kind && record.id != {} && record.plan != {} &&
-		record.correlation_len <= MAX_ID && safe_id(correlation(&record)) &&
-		equal_digest(record.tag, mac(&record, ctx.key))
-	synced := verified && store.sync_payload(fd)
-	closed := posix.close(fd) == .OK
-	if !synced || !closed || posix.fsync(ctx.dir) != .OK {return {}, .Invalid}
+		race_record_check(2, kind, record.kind == kind) &&
+		race_record_check(3, kind, record.id != {}) &&
+		race_record_check(4, kind, record.plan != {}) &&
+		race_record_check(5, kind, record.correlation_len <= MAX_ID) &&
+		race_record_check(6, kind, safe_id(correlation(&record))) &&
+		race_record_check(7, kind, equal_digest(record.tag, mac(&record, ctx.key)))
+	synced := verified && race_record_check(9, kind, store.sync_payload(fd))
+	when store.RACE_AUDIT {
+		if !verified {store.race_point(.Record_Check, -1, {0 = 9, 1 = i64(kind)})}
+	}
+	closed := race_record_check(10, kind, race_close(fd) == .OK)
+	when store.RACE_AUDIT {
+		if !synced || !closed {store.race_point(.Record_Check, -1, {0 = 11, 1 = i64(kind)})}
+	}
+	if !synced || !closed || !race_record_check(11, kind, race_fsync(ctx.dir) == .OK) {return {}, .Invalid}
+	when store.RACE_AUDIT {race_record(&record)}
 	return record, .Verified
 }
 
 @(private)
-journal_ready :: proc(ctx: ^Context) -> bool {
+journal_ready :: proc(ctx: ^Context) -> (ready: bool) {
+	when store.RACE_AUDIT {
+		scope := store.race_begin(.Journal_Ready)
+		defer store.race_end(scope, i64(ready))
+	}
 	return ctx != nil && ctx.key != nil && ctx.key^ != {} && store.private_directory(ctx.dir)
 }
 
