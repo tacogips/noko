@@ -687,12 +687,17 @@ delivery_grant :: proc(t: ^testing.T, root: string, malformed: bool) -> (fr.Gran
 	if !testing.expect(t, len(quoted) != 0) {return {}, false}
 	model := fmt.tprintf("fixture-%d", posix.getpid())
 	mode := "malformed" if malformed else "valid"
+	// Shell parameter expansion contains braces and a percent sign, which
+	// fmt would parse as directives inside the format string.
+	marker :: "${0%/*}/Wrapper"
 	wrapper := fmt.tprintf(`#!/bin/sh
 umask 077
 set -C
-: > "${0%%/*}/Wrapper" || exit 80
+: > "%s" || exit 80
 exec '%s' -IB "$0.py" %s %s "$@"
-`, quoted, model, mode)
+`, marker, quoted, model, mode)
+	if !testing.expect(t, strings.contains(wrapper, marker) && strings.contains(wrapper, quoted) &&
+	                   strings.contains(wrapper, model), "preserve peer launch arguments") {return {}, false}
 	source := fmt.tprintf("%s.py", exe)
 	if !delivery_private_dir(t, work) || !delivery_private_dir(t, home) ||
 	   !testing.expect(t, os.write_entire_file_from_string(exe, wrapper, {.Read_User, .Write_User, .Execute_User}) == nil) ||
