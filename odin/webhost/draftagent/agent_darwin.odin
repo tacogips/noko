@@ -249,31 +249,31 @@ draft_agent_close :: proc(drafter: ^webhost.Drafter) {
 
 // The caller supplies an explicit route, access and model.
 open :: proc(agent: delegate.Agent, route: mc.Route, level: agentaccess.Level,
- executable, process_home, agent_home, model: string, deadline_ms: u64, allocator: mem.Allocator,
- quiet := false, identity := Executable_Identity{}) -> (webhost.Drafter, string, int) {
- if !mc.model_ok(route, model) {return {}, mc.model_rule_text(route), 2}
- d, err := new(Draft_Agent, allocator)
- if err != nil {return {}, "", 1}
- drafter := webhost.Drafter{user = d, start = draft_agent_start, poll = draft_agent_poll, cancel = draft_agent_cancel, stop = draft_agent_stop}
- keep := false
- defer if !keep {draft_agent_close(&drafter)}
- d.allocator, d.agent, d.route, d.level, d.deadline_ms = allocator, agent, route, level, deadline_ms
- d.quiet, d.identity = quiet, identity
- d.create, d.remove = flowrun.create_child, flowrun.remove_child
- e1, e2, e3: mem.Allocator_Error
- d.model, e1 = strings.clone(model, allocator)
- d.executable, e2 = strings.clone(executable, allocator)
- d.home, e3 = strings.clone(agent_home if agent == .Claude_Code else "", allocator)
- if e1 != nil || e2 != nil || e3 != nil {return {}, "", 1}
- based: bool
- d.base, based = draft_base(process_home, allocator)
- if !based {return {}, DRAFT_UNAVAILABLE, 1}
- token, minted := webhost.draft_token()
- if !minted {return {}, DRAFT_UNAVAILABLE, 1}
- message, code := draft_probe(d, string(token[:]))
- if code != 0 {return {}, message, code}
- keep = true
- return drafter, "", 0
+	executable, process_home, agent_home, model: string, deadline_ms: u64, allocator: mem.Allocator,
+	quiet := false, identity := Executable_Identity{}) -> (webhost.Drafter, string, int) {
+	if !mc.model_ok(route, model) {return {}, mc.model_rule_text(route), 2}
+	d, err := new(Draft_Agent, allocator)
+	if err != nil {return {}, "", 1}
+	drafter := webhost.Drafter{user = d, start = draft_agent_start, poll = draft_agent_poll, cancel = draft_agent_cancel, stop = draft_agent_stop}
+	keep := false
+	defer if !keep {draft_agent_close(&drafter)}
+	d.allocator, d.agent, d.route, d.level, d.deadline_ms = allocator, agent, route, level, deadline_ms
+	d.quiet, d.identity = quiet, identity
+	d.create, d.remove = flowrun.create_child, flowrun.remove_child
+	e1, e2, e3: mem.Allocator_Error
+	d.model, e1 = strings.clone(model, allocator)
+	d.executable, e2 = strings.clone(executable, allocator)
+	d.home, e3 = strings.clone(agent_home if agent == .Claude_Code else "", allocator)
+	if e1 != nil || e2 != nil || e3 != nil {return {}, "", 1}
+	based: bool
+	d.base, based = draft_base(process_home, allocator)
+	if !based {return {}, DRAFT_UNAVAILABLE, 1}
+	token, minted := webhost.draft_token()
+	if !minted {return {}, DRAFT_UNAVAILABLE, 1}
+	message, code := draft_probe(d, string(token[:]))
+	if code != 0 {return {}, message, code}
+	keep = true
+	return drafter, "", 0
 }
 
 // Tries the launch rules once on folders like those of a turn, then removes

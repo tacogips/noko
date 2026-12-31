@@ -44,28 +44,28 @@ draft_agent_open :: proc(config: webcli.Draft_Config, allocator: mem.Allocator) 
 		draft_say("--editor-agent-home is only used by claude-code")
 		return {}, 2
 	}
- if config.model == "" {
-  model, code := configured_model(route, allocator)
-  if code != 0 {return {}, code}
-  config_model := config
-  config_model.model = model
-  defer delete(model, allocator)
-  return draft_agent_ready(config_model, agent, route, access.level, allocator)
- }
- return draft_agent_ready(config, agent, route, access.level, allocator)
+	if config.model == "" {
+		model, code := configured_model(route, allocator)
+		if code != 0 {return {}, code}
+		config_model := config
+		config_model.model = model
+		defer delete(model, allocator)
+		return draft_agent_ready(config_model, agent, route, access.level, allocator)
+	}
+	return draft_agent_ready(config, agent, route, access.level, allocator)
 }
 
 @(private = "file")
 draft_agent_ready :: proc(config: webcli.Draft_Config, agent: delegate.Agent, route: mc.Route, level: agentaccess.Level, allocator: mem.Allocator) -> (webhost.Drafter, int) {
- if !mc.model_ok(route, config.model) {
-  draft_say("invalid model for ", config.agent, ": ", mc.model_rule_text(route))
-  return {}, 2
- }
- home := process_home()
- agent_home := config.home if config.home != "" else home
- drafter, message, code := draftagent.open(agent, route, level, config.executable, home, agent_home, config.model, config.deadline_ms, allocator)
- if message != "" {draft_say(message)}
- return drafter, code
+	if !mc.model_ok(route, config.model) {
+		draft_say("invalid model for ", config.agent, ": ", mc.model_rule_text(route))
+		return {}, 2
+	}
+	home := process_home()
+	agent_home := config.home if config.home != "" else home
+	drafter, message, code := draftagent.open(agent, route, level, config.executable, home, agent_home, config.model, config.deadline_ms, allocator)
+	if message != "" {draft_say(message)}
+	return drafter, code
 }
 
 // Installed before main, so main.odin needs no change.

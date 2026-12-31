@@ -86,7 +86,7 @@ author_build :: proc(v: ^appshell.View, f: ^appshell.Frame, d: ^Author_View) {
 		d.source.n > 0 && d.description != "" && d.proposal.state == .None && (!d.revise || d.loaded))
 	if d.copy_uncertain {
 		author_button(f, v, d, 24, 536, 176, "Inspect publication", .Inspect)
-		if d.inspected {author_label(f, v, 601, "The copy reopened at the expected initial revision.")}
+		if d.inspected {author_label(f, v, 601, "The copy reopened at the expected initial revision. Durability is unknown.")}
 		return
 	}
 	p := &d.proposal
@@ -108,8 +108,10 @@ author_build :: proc(v: ^appshell.View, f: ^appshell.Frame, d: ^Author_View) {
 	}
 	if p.state == .Saved {
 		author_button(f, v, d, 24, 536, 176, "Inspect publication", .Inspect)
-		author_button(f, v, d, 208, 536, 180, "Create editable copy", .Copy, enabled = can_change && !d.revise && d.inspected)
-		if d.inspected {author_label(f, v, 601, "The document reopened with the expected identity and exact bytes.")}
+		author_button(f, v, d, 208, 536, 180, "Create editable copy", .Copy, enabled = can_change && !d.revise && d.inspected && p.editable)
+		if d.inspected {
+			author_label(f, v, 601, "The exact document reopened. Durability is unknown." if p.uncertain else "The document reopened with the expected identity and exact bytes.")
+		}
 	}
 	if p.document != "" {
 		button(f, {v.area.left + 24, v.area.top + 616, 168, 30}, {KIND_AUTHOR_VIEW, d.stamp}, "View document", v.theme.subtle, v.theme.ink)
@@ -140,7 +142,9 @@ author_dialog :: proc(v: ^appshell.View, d: ^Author_View, op: Author_Op) -> (str
 		if message == "" {return "", false}
 		return appshell.view_author_panel(v, {title = "Approve local executable", message = message, accept = "Approve"}, a)
 	case .Generate:
-		message := author_selection_text(d, a)
+		selection := author_selection_text(d, a)
+		if selection == "" {return "", false}
+		message := fmt.aprintf("%s\nSource: %s\nProfile: %s", selection, we.text(&d.source), we.text(&d.profile.name), allocator = a)
 		if message == "" {return "", false}
 		if d.revise {
 			message = fmt.aprintf("%s\nPermitted choices: %s or %s", message, we.text(&d.head.choices[0]), we.text(&d.head.choices[1]), allocator = a)
