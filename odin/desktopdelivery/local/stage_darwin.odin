@@ -255,14 +255,38 @@ inspect_staged :: proc(workspace: ^Workspace, pin: dd.Bundle_Pin, allocator: mem
 }
 
 @(private)
-copy_member :: proc(source, target: posix.FD, m: dd.Member, dest: cstring, device: u64, tree: ^Bundle_Files, index: int) -> dd.Error {
+// The caller owns the returned allocation on success.
+read_build_image :: proc(source: posix.FD, m: dd.Member, allocator: mem.Allocator) -> ([]u8, dd.Error) {
 	buffer: [256]u8
 	leaf := leaf_c(m.name, &buffer)
-	bytes, err := read_leaf(source, leaf, 0o755, dd.MAX_IMAGE_BYTES, context.allocator)
+	bytes, err := read_leaf(source, leaf, 0o755, dd.MAX_IMAGE_BYTES, allocator)
+	if err != .None do return nil, err
+	keep := false
+	defer if !keep do delete(bytes, allocator)
+	if u64(len(bytes)) != m.length || hash_bytes(bytes) != m.digest do return nil, .Pin
+	if !valid_image(bytes) do return nil, .Image
+	keep = true
+	return bytes, .None
+}
+
+@(private)
+preflight_build_images :: proc(workspace: ^Workspace, source: posix.FD, build: ^dd.Build, allocator: mem.Allocator) -> dd.Error {
+	for m in BUNDLE_LAYOUT {
+		if m.kind != .Executable do continue
+		if cancelled(workspace) do return .Cancelled
+		bytes, err := read_build_image(source, build.members[m.role], allocator)
+		if err != .None do return err
+		delete(bytes, allocator)
+	}
+	return .None
+}
+
+@(private)
+copy_member :: proc(source, target: posix.FD, m: dd.Member, dest: cstring, device: u64, tree: ^Bundle_Files, index: int) -> dd.Error {
+	allocator := context.allocator
+	bytes, err := read_build_image(source, m, allocator)
 	if err != .None do return err
-	defer delete(bytes)
-	if u64(len(bytes)) != m.length || hash_bytes(bytes) != m.digest do return .Pin
-	if !valid_image(bytes) do return .Image
+	defer delete(bytes, allocator)
 	return stage_write_member(target, dest, device, 0o755, bytes, &tree.creation, index+1, &tree.cleanup)
 }
 
@@ -362,6 +386,16 @@ operation_outcome :: proc(id: dd.ID, primary, cleanup: dd.Error, moved: bool) ->
 	return outcome
 }
 
+@(private)
+stage_outcome :: proc(id: dd.ID, err, cleanup: dd.Error, moved, evidence_attempted: bool) -> dd.Outcome {
+	outcome := operation_outcome(id, err, cleanup, moved)
+	if err == .Identity || (!moved && evidence_attempted) {
+		outcome.decision, outcome.publication, outcome.transaction = .Recovery_Required, .Recovery_Required, id
+		outcome.remaining = {.Candidate}
+	}
+	return outcome
+}
+
 // Publish one verified private app generation and return the external pin.
 // The caller must pass the independently supplied build pin and icon digest.
 stage :: proc(workspace: ^Workspace, build_pin: dd.Build_Pin, metadata: dd.Metadata) -> (dd.Bundle_Pin, dd.Outcome) {
@@ -406,6 +440,10 @@ stage_from_build :: proc(workspace: ^Workspace, parent: posix.FD, source: Node, 
 	if err := consume_workspace(workspace, {verb = .Stage, build = build_pin}); err != .None do return {}, refusal(err)
 	id := fresh_id()
 	if id == {} do return {}, refusal(.IO)
+	err := preflight_build_images(workspace, source.fd, &build, context.allocator)
+	if err == .None && cancelled(workspace) do err = .Cancelled
+	if err == .None && !node_still_named(parent, source_leaf, source, true) do err = .Stale
+	if err != .None do return {}, stage_outcome(id, err, .None, false, false)
 	pending_name, final_name: [64]u8
 	pending := pin_name(".stage-", id, &pending_name)
 	final := pin_name("stage-", id, &final_name)
@@ -414,7 +452,7 @@ stage_from_build :: proc(workspace: ^Workspace, parent: posix.FD, source: Node, 
 	if created != .None do return {}, operation_outcome(id, created, .None, false)
 	tree: Bundle_Files
 	bundle := dd.Bundle{build_digest = build_pin.digest, version = build.version, build_number = build.build_number}
-	err := populate_stage(workspace, box, source, &build, icon, &bundle, &tree)
+	err = populate_stage(workspace, box, source, &build, icon, &bundle, &tree)
 	if err == .None && !node_still_named(parent, source_leaf, source, true) do err = .Stale
 	closed := close_bundle_dirs(&tree, box.fd, dd.BUNDLE_NAME, false)
 	cleanup := tree.cleanup
@@ -459,11 +497,7 @@ stage_from_build :: proc(workspace: ^Workspace, parent: posix.FD, source: Node, 
 	if can_clean && cleanup == .None {
 		cleanup = remove_known(parent, pending, DIR_MODE, box_id)
 	}
-	outcome := operation_outcome(id, err, cleanup, moved)
-	if err == .Identity || (!moved && evidence_attempted) {
-		outcome.decision, outcome.publication, outcome.transaction = .Recovery_Required, .Recovery_Required, id
-		outcome.remaining = {.Candidate}
-	}
+	outcome := stage_outcome(id, err, cleanup, moved, evidence_attempted)
 	if outcome.publication != .Committed do return {}, outcome
 	return pin, outcome
 }
