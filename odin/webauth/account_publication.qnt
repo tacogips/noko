@@ -449,7 +449,7 @@ module account_publication {
       val depth = old.locks.length()
       if (old.phase == "acquire" and depth < resources.length())
         all { resources.nth(depth) == resourceName, acquireLock("ok") }
-      else false
+      else all { false, s' = s, inp' = inp, result' = result, effect' = effect }
     }
 
   action retrySend: bool =
