@@ -55,8 +55,9 @@ class FormalCases(unittest.TestCase):
         self.binary.write_bytes(b"fake Raven")
         self.quint.write_bytes(b"fake Quint")
         self.quint.chmod(0o700)
-        self.source = self.copy_model("odin/retrieval/model.qnt")
-        self.index_source = self.copy_model("odin/searchindex/model.qnt")
+        # Keep reviewed origins in the checkout and all staged inputs in private work.
+        self.source = formal.ROOT / "odin/retrieval/model.qnt"
+        self.index_source = formal.ROOT / "odin/searchindex/model.qnt"
         private = {
             "HOME": str(self.root), "PATH": str(self.root), "RAVEN_RUN_DIR": str(self.root),
             "NOKO_FORMAL_CACHE": str(self.root / "authority"), "NOKO_CHECK_SLOTS": str(self.slots),
@@ -71,12 +72,6 @@ class FormalCases(unittest.TestCase):
         self.ready = True
         self.response = (0, False, "holds safe: veil, 2 states\n", VERIFY_DISPATCH)
         self.search = None
-
-    def copy_model(self, logical):
-        path = self.root / logical
-        path.parent.mkdir(parents=True)
-        shutil.copyfile(formal.ROOT / logical, path)
-        return path
 
     def runner(self, argv, cwd, stdout, stderr, seconds, env):
         self.calls.append((list(argv), cwd, seconds))
@@ -100,7 +95,7 @@ class FormalCases(unittest.TestCase):
                     cancelled=None, cleanup="complete", pgid=123, started=10, ended=11,
                     stdout=str(stdout), stderr=str(stderr))
 
-    def case(self, *, step="obligation", instant=False, purpose="suite", reservation=None,
+    def case(self, *, step=None, instant=False, purpose="suite", reservation=None,
              control=False, reachable=False, depth=0):
         self.count += 1
         work = self.root / f"work-{self.count}"
@@ -117,8 +112,10 @@ class FormalCases(unittest.TestCase):
             source.write_bytes(original.read_bytes().replace(native.WEAK_FACT.encode(), b""))
             invariant, depth, init, expect, suite = "inductive", 1, "anywhere", "reachable", "search-index"
             artifact = output / "induction-control.itf.json"
-        logical = original.relative_to(self.root).with_name(source.name).as_posix()
-        staged = native.stage(source, original, work / "stage", self.root, "model", init, "step", depth)
+        if step is None:
+            step = "quint-induction-control" if control else "obligation"
+        logical = original.relative_to(formal.ROOT).with_name(source.name).as_posix()
+        staged = native.stage(source, original, work / "stage", formal.ROOT, "model", init, "step", depth)
         variables = native.original_variables(staged.source, "model")
         binary = str(self.binary)
         common = ("--main", "bounded", "--init", "bounded_init", "--step", "bounded_step")
@@ -231,7 +228,7 @@ class FormalCases(unittest.TestCase):
         original = deepcopy(first)
         for field in ("attempt", "publishedLog", "attemptReference"):
             original.pop(field)
-        original["preflight"][1]["argv"][2] = str(self.source)
+        original["preflight"][1]["argv"][3] = str(self.source)
         self.rewrite_origin(original, refs[0])
         current, _, _ = self.execute(self.case())
         self.assertFalse(current["reuse"])
@@ -405,7 +402,8 @@ class FormalCases(unittest.TestCase):
         auth_path.write_text(json.dumps({case.suite: {case.step: auth}}))
         os.environ.update(NOKO_FALLBACK_AUTHORIZATION=str(auth_path), NOKO_APALACHE_DIST=str(dist),
                           NOKO_FALLBACK_JDK=str(jdk))
-        args = local_quint.build_argv(self.source, case.invariant, case.depth, port)
+        source = next(iter(case.staged.originals))
+        args = local_quint.build_argv(source, case.invariant, case.depth, port)
         child = native.fallback_case(
             case, argv=(str(self.quint), *args[1:]), reason=reason, endpoint=f"127.0.0.1:{port}",
             parent_attempt={"key": native_row["key"], "logHash": native_row["logHash"]},
@@ -489,6 +487,7 @@ class FormalCases(unittest.TestCase):
         parent, _, _ = self.execute(cold)
         self.assertFalse(parent["accepted"])
         self.assertEqual(parent["result"], "failed")
+        self.assertIn("timeout without complete Veil dispatch evidence", parent["verdict"])
         warm = self.case(reachable=True, depth=1, instant=True)
         child, _, _ = self.execute(self.fallback_fixture(warm, parent, 4321))
         self.assertFalse(child["searchStarted"])
@@ -499,6 +498,7 @@ class FormalCases(unittest.TestCase):
         cold = self.case(instant=True)
         parent, _, _ = self.execute(cold)
         self.assertFalse(parent["accepted"])
+        self.assertEqual(parent["result"], "no verdict", parent["verdict"])
         self.assertEqual(parent["exit"], 3)
         self.assertFalse(parent["timeout"])
         cached, _, _ = self.execute(self.case(instant=True))
@@ -506,6 +506,7 @@ class FormalCases(unittest.TestCase):
         self.assertFalse(cached["reuse"])
         child, _, _ = self.execute(self.fallback_fixture(self.case(instant=True), parent, 4321))
         self.assertFalse(child["searchStarted"])
+        self.assertIn("requires a confirmed native search timeout", child["verdict"])
         self.assertEqual(len(self.calls), 1)
 
     def test_java_rejects_corrupted_original_native_records_before_dispatch(self):
@@ -523,7 +524,7 @@ class FormalCases(unittest.TestCase):
 
         for fault in ("missing argv", "empty argv", "executable", "harness suffix", "harness dot segment",
                       "harness directory", "child argv", "normalized argv", "execution tail",
-                      "seconds", "preflight argv", "missing preflight", "missing receipt",
+                      "seconds", "preflight verb", "preflight source", "missing preflight", "missing receipt",
                       "other manifest", "key", "intent", "parent log", "diagnostics"):
             with self.subTest(fault=fault):
                 row = deepcopy(original)
@@ -549,8 +550,10 @@ class FormalCases(unittest.TestCase):
                     row["inputs"]["execution"]["argv"] += ["--backend", "veil"]
                 elif fault == "seconds":
                     row["seconds"] = 179
-                elif fault == "preflight argv":
+                elif fault == "preflight verb":
                     row["preflight"][1]["argv"][2] = str(launch[0].staged.source)
+                elif fault == "preflight source":
+                    row["preflight"][1]["argv"][3] = str(launch[0].staged.source)
                 elif fault == "missing preflight":
                     row["preflight"].pop()
                 elif fault == "key":
@@ -594,6 +597,8 @@ class FormalCases(unittest.TestCase):
                     self.assertFalse(failed["searchStarted"])
                     if rekeyed:
                         self.assertIn("recorded native request", failed["verdict"])
+                    elif fault in {"preflight verb", "preflight source", "missing preflight"}:
+                        self.assertIn("recorded native preflight differs", failed["verdict"])
                     elif fault == "diagnostics":
                         self.assertIn("transcript failed rejudgement", failed["verdict"])
                     self.assertEqual(len(self.calls), 4)
@@ -614,8 +619,7 @@ class FormalCases(unittest.TestCase):
             return local_quint.verify(self.source, "safe", 0, "safe", work, output,
                                       "obligation", suite="retrieval")
 
-        with mock.patch.object(local_quint, "CHECKOUT", self.root), \
-             mock.patch.object(native, "supervise", self.runner), \
+        with mock.patch.object(native, "supervise", self.runner), \
              mock.patch.object(fallback, "supervise", self.runner), \
              mock.patch.object(local_quint, "allocate_endpoint", side_effect=[4321, 4322, 4323]) as allocate:
             with self.assertRaisesRegex(local_quint.LocalQuintError, "no verdict") as failed:
@@ -651,6 +655,33 @@ class FormalCases(unittest.TestCase):
             self.assertEqual(reused["endpoint"], "127.0.0.1:4322")
             self.assertEqual(allocate.call_count, 3)
             self.assertEqual(len(self.calls), 6)
+
+    def test_public_verify_rejects_a_copy_with_an_unreviewed_origin(self):
+        copied = self.root / self.source.relative_to(formal.ROOT)
+        copied.parent.mkdir(parents=True)
+        shutil.copyfile(self.source, copied)
+
+        def verify(model):
+            _, work, output = self.case()
+            return local_quint.verify(model, "safe", 0, "safe", work, output, "obligation")
+
+        with mock.patch.object(native, "supervise", self.runner):
+            with mock.patch.object(local_quint, "CHECKOUT", self.root):
+                with self.assertRaisesRegex(local_quint.LocalQuintError, "unrecognized origin") as failed:
+                    verify(copied)
+            rejected, = failed.exception.records
+            self.assertTrue(rejected["searchStarted"])
+            self.assertTrue(rejected["logComplete"])
+            self.assertEqual(rejected["exit"], 0)
+            self.assertFalse(rejected["accepted"])
+
+            historical, accepted = verify(self.source)
+            self.assertFalse(historical["accepted"])
+            self.assertEqual(historical["attemptReference"], rejected["attemptReference"])
+            self.assertTrue(accepted["accepted"], accepted["verdict"])
+            self.assertFalse(accepted["reuse"])
+            self.assertEqual(accepted["key"], rejected["key"])
+            self.assertEqual(len(self.calls), 8)
 
     def test_illegal_fallback_with_forged_parent_never_dispatches(self):
         fixture = self.case(instant=True)
