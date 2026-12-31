@@ -16,6 +16,11 @@ Approval :: struct {
 }
 
 @(private)
+WRITER_SOURCE_UNVERIFIED :: "task successor source could not be verified"
+@(private)
+WRITER_GRANT_UNVERIFIED :: "task successor grant could not be verified"
+
+@(private)
 wipe :: proc(slot: ^Approval) {
 	mem.zero_explicit(&slot.token, size_of(slot.token))
 	slot^ = {}
@@ -35,28 +40,38 @@ approval_time :: proc(i: Input) -> bool {
 }
 
 @(private)
-prompt :: proc(run: ^Replay, i: Input) -> Reply {
+prompt :: proc(run: ^Replay, i: Input) -> (Reply, string) {
 	slot := &run.slots[i.actor]
-	frozen, verified := make_proposal(&run.store, i.actor, DEFAULT_TTL, i.expiry)
-	if !verified || !i.signature || !tc.custody_can_commit(&run.custody, run.tickets[i.actor]) || !tc.successor_may_reissue(false, run.uncertain) ||
+	s := &run.store
+	signature := ""
+	if !i.signature {
+		read: bool
+		signature, read = read_report_signature(s)
+		if !read || len(signature) != 128 || !corrupt_report_signature(s) {return {}, "present invalid proposal signature"}
+	}
+	frozen, failure := make_proposal(s, i.actor, DEFAULT_TTL, i.expiry)
+	if signature != "" && !set_report_signature(s, signature) {return {}, "restore proposal signature"}
+	if failure != "" && failure != WRITER_SOURCE_UNVERIFIED {return {}, failure}
+	if !i.signature && failure == "" {return {}, "proposal reader accepted invalid signature"}
+	if failure != "" || !tc.custody_can_commit(&run.custody, run.tickets[i.actor]) || !tc.successor_may_reissue(false, run.uncertain) ||
 	   !approval_time(i) || !tc.successor_explicit_approval(i.approved, i.binding == "current") {
-		return refusal("Approval")
+		return refusal("Approval"), ""
 	}
 	// A fixture capability belongs to this gate and is never used by the host.
 	// The real host's separate native tests exercise issuance and wiping.
 	frozen_hash := local.run_successor_commitment(&frozen)
 	token: [32]u8
 	crypto.rand_bytes(token[:])
-	if token == {} {return refusal("Approval")}
+	if token == {} {return {}, "generate synthetic approval token"}
 	slot^ = {frozen, frozen_hash, token, i.ttl, i.expiry}
-	return result("Approved")
+	return result("Approved"), ""
 }
 
 @(private)
 Writer_Gate :: struct {
 	run: ^Replay,
 	input: Input,
-	called, consumed, allowed, final_called: bool,
+	called, consumed, allowed, final_called, cut_reached: bool,
 	presented: [32]u8,
 }
 
@@ -79,7 +94,11 @@ live_writer :: proc(data: rawptr) -> bool {
 	gate := cast(^Writer_Gate)data
 	gate.final_called = true
 	wall = at(gate.input.final_wall)
-	return gate.allowed && gate.input.cut != "rollback" && gate.input.cut != "unknown_empty"
+	i := gate.input
+	// Let the native writer reject regressing and expired final clocks.
+	live := i.wall <= i.final_wall && i.final_wall < i.expiry
+	gate.cut_reached = live && (i.cut == "rollback" || i.cut == "unknown_empty")
+	return gate.allowed && !gate.cut_reached
 }
 
 @(private)
@@ -91,16 +110,16 @@ transfer :: proc(run: ^Replay, i: Input) -> (Reply, string) {
 	slot := &run.slots[actor]
 	p := slot.frozen
 	if p.ticket == 0 {
-		found: bool
-		p, found = make_proposal(s, actor, DEFAULT_TTL, i.expiry)
-		if !found && run.active != 0 {
+		failure: string
+		p, failure = make_proposal(s, actor, DEFAULT_TTL, i.expiry)
+		if failure == WRITER_SOURCE_UNVERIFIED && run.active != 0 {
 			// Reuse the actual verified predecessor of the committed transfer.
 			p = run.owners[run.active].successor^
 			p.destination, p.attempt, p.claim = SESSIONS[actor], ATTEMPTS[actor], CLAIMS[actor]
 			p.ticket, p.slot, p.nonce = u64(actor), actor-1, SESSIONS[actor]
 			p.lease_digest = local.run_successor_lease_digest(transmute([]u8)LEASES[actor])
-		} else if !found {
-			return {}, "read predecessor for writer"
+		} else if failure != "" {
+			return {}, failure
 		}
 	}
 	p.expires = at(i.expiry)
@@ -127,10 +146,13 @@ transfer :: proc(run: ^Replay, i: Input) -> (Reply, string) {
 	case "instance": p.instance = "substitute"
 	case "ticket": p.ticket, request.ticket = 3, 3
 	case "slot":
-		// Present an unrelated slot commitment to the gate. The writer's
-		// independently checked request slot stays syntactically in bounds.
-		presentation.slot = 2
-	case "generation": presentation.source.version += 1
+		// Use the other physical slot for the model's distinct slot identity.
+		p.slot = run.tickets[3 - actor].slot
+		request.slot = p.slot
+	case "generation":
+		// Native admission derives the generation. The gate can present a
+		// different source revision, and delivery checks generation itself.
+		presentation.source.version += 1
 	case "commitment": presentation.claim = "different commitment"
 	case "nonce": p.nonce = "substitute"
 	case "lease": request.credential = LEASES[(actor+1)%len(LEASES)]
@@ -144,36 +166,46 @@ transfer :: proc(run: ^Replay, i: Input) -> (Reply, string) {
 	// capability. The gate must decide whether the slot owns it.
 	grant := slot.token
 	if grant == {} {grant[0] = 1}
-	if !i.signature {p.source.report_signature = "unverified"}
-	if i.wall < ISSUED || i.wall >= i.expiry {
-		_, message, disposition := local.run_admit_successor(s.path, request, &p, grant,
-			{&gate, enter_writer, live_writer}, s.allocator)
-		if disposition != .Rolled_Back || gate.called || message == "" {return {}, "writer accepted invalid issue or expiry"}
-		return refusal("Writer_Deadline"), ""
-	}
-
 	// The published owner borrows a stable proposal through settlement.
 	proposal, allocation := new(local.Run_Successor_Proposal, s.allocator)
 	if allocation != nil {return {}, "allocate stable writer proposal"}
 	proposal^ = p
+	if !i.signature && !corrupt_report_signature(s) {return {}, "present invalid writer signature"}
 	owner, message, disposition := local.run_admit_successor(s.path, request, proposal, grant,
 		{&gate, enter_writer, live_writer}, s.allocator)
+	if !i.signature && !set_report_signature(s, p.source.report_signature) {return {}, "restore writer signature"}
+	if i.wall < ISSUED || i.wall >= i.expiry {
+		if disposition != .Rolled_Back || gate.called || message != WRITER_GRANT_UNVERIFIED {
+			return {}, "writer did not refuse invalid issue or expiry before the gate"
+		}
+		return refusal("Writer_Deadline"), ""
+	}
 	if disposition == .Committed {
 		run.owners[actor], run.active = owner, actor
 	}
 	if !gate.called {
-		if message == "" {return {}, "writer bypassed independent commit gate"}
-		spent, ok := read_sql(s, SOURCE_SPENT)
-		if !ok {return {}, "read independent source spend"}
-		if spent == "1" {return refusal("Writer_Spent"), ""}
+		if disposition != .Rolled_Back || (message != WRITER_SOURCE_UNVERIFIED && message != WRITER_GRANT_UNVERIFIED) {
+			return {}, fmt.tprintf("writer pre-gate %v %s", disposition, message)
+		}
+		if message == WRITER_SOURCE_UNVERIFIED && i.signature && i.binding == "current" {
+			spent, ok := read_sql(s, SOURCE_SPENT)
+			if !ok {return {}, "read independent source spend"}
+			if spent == "1" {return refusal("Writer_Spent"), ""}
+		}
 		return refusal("Writer_Unverified"), ""
 	}
 	if !gate.allowed {
-		if disposition != .Rolled_Back {return {}, "refused gate did not roll back"}
+		if disposition != .Rolled_Back || message != WRITER_GRANT_UNVERIFIED {
+			return {}, fmt.tprintf("writer gate %v %s", disposition, message)
+		}
 		return {disposition = "Refused", refusal = "Commit_Gate", consumed = gate.consumed}, ""
 	}
 	if !gate.final_called {return {}, message if message != "" else "writer skipped final gate"}
-	if i.cut == "unknown" || i.cut == "unknown_empty" {
+	if disposition == .Rolled_Back && message != WRITER_GRANT_UNVERIFIED {
+		return {}, fmt.tprintf("writer final gate: %s", message)
+	}
+	if (i.cut == "unknown" && disposition == .Committed) ||
+	   (i.cut == "unknown_empty" && gate.cut_reached && disposition == .Rolled_Back) {
 		// A caller who loses the writer reply keeps neither a live grant nor
 		// execution authority. The durable outcome is read separately.
 		if !tc.custody_finish_admission(&run.custody, run.tickets[actor], .Unknown) {
@@ -184,7 +216,7 @@ transfer :: proc(run: ^Replay, i: Input) -> (Reply, string) {
 		return {disposition = "Unknown", decision = "None", consumed = gate.consumed}, ""
 	}
 	if disposition == .Rolled_Back {
-		if i.cut == "rollback" {
+		if i.cut == "rollback" && gate.cut_reached {
 			return {disposition = "Rolled_Back", decision = "None", consumed = gate.consumed}, ""
 		}
 		return {disposition = "Refused", refusal = "Final_Deadline", decision = "None", consumed = gate.consumed}, ""

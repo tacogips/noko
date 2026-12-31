@@ -47,7 +47,7 @@ Input :: struct {
 
 @(private)
 decode_input :: proc(loc: Location, r: q.Record) -> (input: Input, ok: bool) {
-	if len(r) != 17 {return {}, difference(loc, "input.fields", 17, len(r))}
+	if len(r) != 18 {return {}, difference(loc, "input.fields", 18, len(r))}
 	i: Input
 	i.op = get(loc, r, "op", string) or_return
 	i.mode = get(loc, r, "mode", string) or_return
@@ -166,10 +166,16 @@ check_row :: proc(run: ^Replay, loc: Location, value: q.Value) -> bool {
 		return difference(loc, "input.op", "init at first row only", i.op)
 	}
 	before: string
-	if read_only_operation(i) {
+	before_publication: string
+	if i.op != "init" {
 		fingerprint, read := durable_rows(&run.store)
 		if !read {return difference(loc, "db.before", "durable rows", "read failed")}
 		before = fingerprint
+	}
+	if i.op == "save" && i.cut == "failed_report" {
+		fingerprint, read := durable_rows(&run.store, omit_publication_marker = true)
+		if !read {return difference(loc, "db.before", "durable rows at publication cut", "read failed")}
+		before_publication = fingerprint
 	}
 	actual, failure := apply(run, i)
 	if failure != "" {return difference(loc, fmt.tprintf("operation.%s", i.op), "successful fixture operation", failure)}
@@ -180,8 +186,10 @@ check_row :: proc(run: ^Replay, loc: Location, value: q.Value) -> bool {
 	durable, read := durable_json(run)
 	if !read {return difference(loc, "db", "durable projection", "read failed")}
 	if !compare_json(loc, "db", db, durable, a) {return false}
-	if before != "" {
-		after, read_after := durable_rows(&run.store)
+	if before != "" && read_only_operation(i, actual) {
+		publication_cut := before_publication != "" && actual.disposition == "Rolled_Back"
+		if publication_cut {before = before_publication}
+		after, read_after := durable_rows(&run.store, omit_publication_marker = publication_cut)
 		if !read_after {return difference(loc, "db.after", "durable rows", "read failed")}
 		if before != after {return difference(loc, "db.durableRows", before, after)}
 	}

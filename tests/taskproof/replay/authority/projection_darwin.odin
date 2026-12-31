@@ -9,7 +9,9 @@ ACTIVE_CLAIM :: `SELECT EXISTS(SELECT 1 FROM workflow_session_claims c JOIN work
 	WHERE c.phase='active' AND a.generation=2 AND json_extract(a.payload_json,'$.entry.kind')='localSuccessor')`
 
 @(private)
-SOURCE_SPENT :: `SELECT EXISTS(SELECT 1 FROM work_evidence WHERE json_extract(payload_json,'$.kind')='successorSpend')`
+SOURCE_SPENT :: `SELECT EXISTS(SELECT 1 FROM work_evidence WHERE task_id='task' AND session_id='source'
+	AND json_extract(payload_json,'$.kind')='successorSpend'
+	AND json_extract(payload_json,'$.handoverId')='handover-source')`
 
 @(private)
 durable_json :: proc(run: ^Replay) -> (string, bool) {
@@ -18,6 +20,7 @@ durable_json :: proc(run: ^Replay) -> (string, bool) {
 		destination AS (
 			SELECT d.session_id, json_extract(payload_json,'$.registration') AS registration,
 				json_extract(s.header_json,'$.currentStepId') AS step,
+				json_extract(s.header_json,'$._rielaExecutionCount') AS ordinal,
 				json_type(payload_json,'$.receipt') IS 'object' AS receipt
 			FROM work_evidence d JOIN workflow_runtime_snapshots s USING(session_id)
 			WHERE json_extract(payload_json,'$.custody.entry.kind')='localSuccessor'
@@ -40,19 +43,24 @@ durable_json :: proc(run: ^Replay) -> (string, bool) {
 			'release',json(CASE WHEN (SELECT phase FROM source)='released'
 				AND EXISTS(SELECT 1 FROM work_leases WHERE session_id='source' AND state='released' AND credential_digest IS NULL)
 				AND (SELECT n FROM report)=1 THEN 'true' ELSE 'false' END),
-			'reservation',json(CASE WHEN EXISTS(SELECT 1 FROM work_pending_reservations WHERE consumed=0) THEN 'true' ELSE 'false' END),
-			'sourceSpent',json(CASE WHEN EXISTS(SELECT 1 FROM work_evidence WHERE json_extract(payload_json,'$.kind')='successorSpend')
-				THEN 'true' ELSE 'false' END),
-			'nonceSpent',json(CASE WHEN EXISTS(SELECT 1 FROM work_evidence WHERE json_extract(payload_json,'$.kind')='successorNonceSpend')
-				THEN 'true' ELSE 'false' END),
+			'reservation',json((SELECT CASE count(*) WHEN 0 THEN 'false' WHEN 1 THEN 'true' ELSE 'null' END
+				FROM work_pending_reservations WHERE task_id='task' AND consumed=0)),
+			'sourceSpent',json((SELECT CASE count(*) WHEN 0 THEN 'false' WHEN 1 THEN 'true' ELSE 'null' END
+				FROM work_evidence WHERE json_extract(payload_json,'$.kind')='successorSpend')),
+			'nonceSpent',json((SELECT CASE count(*) WHEN 0 THEN 'false' WHEN 1 THEN 'true' ELSE 'null' END
+				FROM work_evidence WHERE json_extract(payload_json,'$.kind')='successorNonceSpend')),
 			'claim',json(CASE WHEN (%s) THEN 'true' ELSE 'false' END),
 			'registration',COALESCE((SELECT CASE WHEN registration IN ('delivered','stopped','publishing')
 				AND EXISTS(SELECT 1 FROM executions) THEN 'publishing' ELSE registration END FROM destination),''),
-			'winner',COALESCE((SELECT CASE session_id WHEN 'destination-a' THEN 1 WHEN 'destination-b' THEN 2 ELSE -1 END FROM destination),0),
+			'winner',(SELECT CASE count(*) WHEN 0 THEN 0 WHEN 1 THEN
+				CASE max(session_id) WHEN 'destination-a' THEN 1 WHEN 'destination-b' THEN 2 ELSE -1 END
+				ELSE -1 END FROM destination),
 			'cursor',CASE WHEN EXISTS(SELECT 1 FROM destination) THEN
 				(SELECT count(*) FROM workflow_runtime_executions WHERE session_id='source') +
-				(SELECT CASE step WHEN 'next' THEN 0 WHEN 'last' THEN 1 ELSE
-					CASE WHEN step IS NULL AND receipt=1 THEN (SELECT count(*) FROM executions) ELSE -100 END END
+				(SELECT CASE WHEN ordinal IS NOT (SELECT count(*) FROM executions) THEN -100
+					WHEN step='next' AND ordinal=0 THEN ordinal
+					WHEN step='last' AND ordinal=1 THEN ordinal
+					WHEN step IS NULL AND receipt=1 THEN ordinal ELSE -100 END
 				 FROM destination) ELSE 0 END,
 			'durableStatus',CASE WHEN '%s'='human' AND COALESCE((SELECT generation FROM latest),1)=1 THEN ''
 				WHEN state='running' THEN 'Running' WHEN (SELECT status FROM snapshot)='completed' THEN 'Completed'
@@ -86,13 +94,8 @@ slot_json :: proc(run: ^Replay, actor: int) -> string {
 @(private)
 host_json :: proc(run: ^Replay) -> (projection: string, ok: bool) {
 	s := &run.store
-	pending := "0"
-	if run.report_witness {
-		read: bool
-		pending, read = read_sql(s, `SELECT EXISTS(SELECT 1 FROM work_evidence WHERE session_id='source'
-			AND json_extract(payload_json,'$.registration')='pending_report')`)
-		if !read {return "", false}
-	}
+	pending := read_sql(s, `SELECT EXISTS(SELECT 1 FROM work_evidence WHERE session_id='source'
+		AND json_extract(payload_json,'$.registration')='pending_report')`) or_return
 	authority := "0"
 	if run.mode == "human" {
 		read: bool
@@ -109,10 +112,10 @@ host_json :: proc(run: ^Replay) -> (projection: string, ok: bool) {
 		member := tc.json_get(variables, "restored") or_return
 		restored = tc.counter_of(member) or_return
 		read: bool
-		effect, read = read_sql(s, fmt.tprintf(`SELECT COALESCE((SELECT json_extract(CAST(p.payload AS TEXT),'$.acceptedOutput.effect')
+		effect, read = read_sql(s, fmt.tprintf(`SELECT COALESCE((SELECT CAST(p.payload AS TEXT) -> '$.acceptedOutput.effect'
 			FROM workflow_runtime_executions e JOIN workflow_runtime_payloads p
 				ON p.root_session_id=e.root_session_id AND p.sha256=e.payload_sha256
-			WHERE e.session_id='%s' ORDER BY e.ordinal DESC LIMIT 1),0)`, owner.session))
+			WHERE e.session_id='%s' ORDER BY e.ordinal DESC LIMIT 1),'0')`, owner.session))
 		if !read {return "", false}
 	}
 	return fmt.tprintf(`{{"mode":"%s","closed":%v,"uncertain":%v,"expired":%v,"signed":%v,
@@ -124,13 +127,16 @@ host_json :: proc(run: ^Replay) -> (projection: string, ok: bool) {
 }
 
 @(private)
-read_only_operation :: proc(i: Input) -> bool {
+read_only_operation :: proc(i: Input, reply: Reply) -> bool {
 	switch i.op {
 	case "prompt", "close", "expire", "reopen", "observe", "ordinary_start",
 	     "decide_successor", "authority_decision", "validate_plan", "successor_with_human":
 		return true
-	case "transfer":
-		return i.cut == "rollback" || i.cut == "unknown_empty"
+	case "transfer", "deliver", "enter", "recover", "human_decision", "human_start":
+		return reply.disposition == "Refused" || reply.disposition == "Observed" ||
+			reply.disposition == "Rolled_Back" || i.cut == "unknown_empty"
+	case "save":
+		return reply.disposition == "Refused" || reply.disposition == "Rolled_Back"
 	}
 	return false
 }
@@ -138,19 +144,31 @@ read_only_operation :: proc(i: Input) -> bool {
 // Include both the typed columns and raw JSON so unexpected writes outside the
 // smaller ITF projection still fail the read-only and transfer rollback cuts.
 @(private)
-durable_rows :: proc(s: ^Store) -> (string, bool) {
-	return read_sql(s, `SELECT json_array(
+durable_rows :: proc(s: ^Store, omit_publication_marker := false) -> (string, bool) {
+	evidence := "payload_json"
+	if omit_publication_marker {
+		// Settlement records its publication intent in a separate transaction.
+		// The save driver checks that exact marker before comparing the rest.
+		evidence = `CASE WHEN json_extract(payload_json,'$.custody.entry.kind')='localSuccessor'
+			AND json_extract(payload_json,'$.kind')='workflow'
+			THEN json_remove(payload_json,'$.registration') ELSE payload_json END`
+	}
+	return read_sql(s, fmt.tprintf(`SELECT json_array(
+		(SELECT json_group_array(encoded) FROM (SELECT json_array(id,payload_json) AS encoded FROM work_intents ORDER BY id)),
+		(SELECT json_group_array(encoded) FROM (SELECT json_array(id,definition_json,payloads_json,digest,source_kind,source_scope,active,revision) AS encoded FROM workflows ORDER BY id)),
 		(SELECT json_group_array(encoded) FROM (SELECT json_array(id,intent_id,state,version,fence,payload_json) AS encoded FROM work_tasks ORDER BY id)),
 		(SELECT json_group_array(encoded) FROM (SELECT json_array(session_id,attempt_id,task_id,state,generation,launch_phase,superseded_by_fence,payload_json) AS encoded FROM work_attempts ORDER BY session_id)),
-		(SELECT json_group_array(encoded) FROM (SELECT json_array(session_id,fence,state,credential_digest IS NULL,expires_at) AS encoded FROM work_leases ORDER BY session_id)),
+		(SELECT json_group_array(encoded) FROM (SELECT json_array(session_id,fence,state,credential_digest,expires_at) AS encoded FROM work_leases ORDER BY session_id)),
 		(SELECT json_group_array(encoded) FROM (SELECT json_array(session_id,generation,owner,phase,execution_id) AS encoded FROM workflow_session_claims ORDER BY session_id,generation)),
-		(SELECT json_group_array(encoded) FROM (SELECT json_array(id,task_id,session_id,payload_json) AS encoded FROM work_evidence ORDER BY id)),
+		(SELECT json_group_array(encoded) FROM (SELECT json_array(id,task_id,session_id,%s) AS encoded FROM work_evidence ORDER BY id)),
 		(SELECT json_group_array(encoded) FROM (SELECT json_array(id,task_id,session_id,status,digest,payload_json) AS encoded FROM work_handovers ORDER BY id)),
 		(SELECT json_group_array(encoded) FROM (SELECT json_array(id,task_id,consumed,payload_json) AS encoded FROM work_pending_reservations ORDER BY id)),
 		(SELECT json_group_array(encoded) FROM (SELECT json_array(id,task_id,session_id,payload_json) AS encoded FROM work_decisions ORDER BY id)),
 		(SELECT json_group_array(encoded) FROM (SELECT json_array(decision_id,payload_json) AS encoded FROM work_decision_applications ORDER BY decision_id)),
+		(SELECT json_group_array(encoded) FROM (SELECT json_array(id,task_id,session_id,payload_json) AS encoded FROM work_findings ORDER BY id)),
+		(SELECT json_group_array(encoded) FROM (SELECT json_array(session_id,pending,pending_handover,cancellation_kind) AS encoded FROM work_cancellations ORDER BY session_id)),
 		(SELECT json_group_array(encoded) FROM (SELECT json_array(session_id,root_session_id,parent_session_id,header_json) AS encoded FROM workflow_runtime_snapshots ORDER BY session_id)),
 		(SELECT json_group_array(encoded) FROM (SELECT json_array(session_id,ordinal,root_session_id,payload_sha256) AS encoded FROM workflow_runtime_executions ORDER BY session_id,ordinal)),
 		(SELECT json_group_array(encoded) FROM (SELECT json_array(root_session_id,sha256,hex(payload)) AS encoded FROM workflow_runtime_payloads ORDER BY root_session_id,sha256))
-	)`)
+	)`, evidence))
 }

@@ -11,6 +11,7 @@ import local "../../../../odin/taskreconcile/local"
 owned_step :: proc(run: ^Replay, i: Input) -> local.Run_Owner {
 	wall = at(max(run.expired_at, i.wall))
 	if run.uncertain {return {}}
+	if i.actor == 0 {return run.predecessor}
 	return run.owners[i.actor]
 }
 
@@ -32,7 +33,9 @@ compose_output :: proc(run: ^Replay, owner: local.Run_Owner, step: string) -> (e
 	restored := tc.json_parse(owner.successor.source.variables, a) or_return
 	vars := tc.run_initial_variables({}, {}, "task", a) or_return
 	if restored.kind != .Object || !tc.run_merge_variables(&vars, restored) {return "", false}
-	flow := tc.workflow_parse("w", workflow_text(run.mode), "{}", a) or_return
+	pin, found, failure := local.run_workflow_pin(run.store.path, owner.successor.source.workflow, .Any, a)
+	if !found || failure != "" {return "", false}
+	flow := tc.workflow_parse(owner.successor.source.workflow, pin.definition, pin.payloads, a) or_return
 	index := tc.step_index(flow, step)
 	if index == tc.NO_STEP || flow.steps[index].node.kind != .Compose {return "", false}
 	value := tc.compose(flow.steps[index].node.payload, &vars, a) or_return
@@ -56,8 +59,10 @@ execute_step :: proc(run: ^Replay, i: Input) -> (Reply, string) {
 	case "enter":
 		if owner.successor == nil || run.entries != 0 {return refusal("Entry"), ""}
 		if !tc.successor_entry_allowed(owner.successor.source.resume, i.step, i.compose) {return refusal("Entry"), ""}
-		if failure := local.run_record(db, owner, {session = owner.session, status = .Running}, wall, a); failure != "" {
-			return refusal("Entry"), ""
+		failure, rolled_back := local.run_record_checked(db, owner, {session = owner.session, status = .Running}, wall, a)
+		if failure != "" {
+			if rolled_back && cursor_refusal(failure) {return refusal("Entry"), ""}
+			return {}, failure
 		}
 		if _, composed := compose_output(run, owner, i.step); !composed {return {}, "execute restored Compose"}
 		run.entries += 1
@@ -66,6 +71,11 @@ execute_step :: proc(run: ^Replay, i: Input) -> (Reply, string) {
 		return save(run, owner, i)
 	}
 	return {}, "unknown execution operation"
+}
+
+@(private)
+cursor_refusal :: proc(failure: string) -> bool {
+	return failure == tc.run_refusal_message(.Lease_Lost) || failure == "task run custody could not be verified"
 }
 
 @(private)
@@ -86,15 +96,17 @@ save :: proc(run: ^Replay, owner: local.Run_Owner, i: Input) -> (Reply, string) 
 		// refusals. A caller-supplied ordinal is not part of Run_Record.
 		if next == i.step && ordinal != i.ordinal {return refusal("Cursor"), ""}
 		message, rolled_back := local.run_record_checked(db, owner, record, wall, a)
-		if message != "" && rolled_back {return refusal("Cursor"), ""}
+		if rolled_back && cursor_refusal(message) {return refusal("Cursor"), ""}
 		if message != "" {return {}, message}
 		return result("Saved_Running"), ""
 	}
-	phase, ok := read_sql(s, fmt.tprintf(`SELECT json_extract(payload_json,'$.registration') FROM work_evidence
-		WHERE session_id='%s' AND json_extract(payload_json,'$.kind')='workflow'`, owner.session))
+	phase, ok := read_registration(s, owner.session)
 	if !ok {return {}, "read final registration"}
 	if phase == "delivered" {
-		if failure := local.run_mark_stopped(db, owner, wall, a); failure != "" {return refusal("Cursor"), ""}
+		if failure := local.run_mark_stopped(db, owner, wall, a); failure != "" {
+			if cursor_refusal(failure) {return refusal("Cursor"), ""}
+			return {}, failure
+		}
 	} else if phase != "publishing" {
 		return refusal("Cursor"), ""
 	}
@@ -107,14 +119,24 @@ save :: proc(run: ^Replay, owner: local.Run_Owner, i: Input) -> (Reply, string) 
 	receipt, failure, _ := local.run_settle(db, owner, wall, a, final_record = &record)
 	if fail_receipt && !write_sql(s, "DROP TRIGGER refuse_receipt") {return {}, "remove receipt cut"}
 	if failure != "" {
-		if fail_receipt && failure == "work store error: fixture receipt rollback" {return result("Rolled_Back"), ""}
-		if failure == tc.run_refusal_message(.Lease_Lost) {return refusal("Cursor"), ""}
+		if fail_receipt && failure == "work store error: fixture receipt rollback" {
+			registration, checked := read_registration(s, owner.session)
+			if !checked || registration != "publishing" {return {}, "read durable successor publication marker after failed receipt"}
+			return result("Rolled_Back"), ""
+		}
+		if cursor_refusal(failure) {return refusal("Cursor"), ""}
 		return {}, failure
 	}
 	if receipt.status != .Completed || receipt.session != owner.session {return {}, "unexpected final receipt"}
 	if i.cut == "lost_reply" {return result("Unknown"), ""}
 	run.sinks += 1
 	return result("Committed"), ""
+}
+
+@(private)
+read_registration :: proc(s: ^Store, session: string) -> (string, bool) {
+	return read_sql(s, fmt.tprintf(`SELECT json_extract(payload_json,'$.registration') FROM work_evidence
+		WHERE session_id='%s' AND json_extract(payload_json,'$.kind')='workflow'`, session))
 }
 
 @(private)

@@ -29,7 +29,7 @@ Replay :: struct {
 	uncertain: bool,
 	expired_at: i64,
 	pending_signature: string,
-	report_witness, valid_pending, signed: bool,
+	valid_pending, signed: bool,
 	entries, sinks: int,
 	human_entry: bool,
 }
@@ -101,7 +101,7 @@ apply :: proc(run: ^Replay, i: Input) -> (Reply, string) {
 		}
 		return {}, fmt.tprintf("Start %v %s", disposition, message)
 	case "prompt":
-		return prompt(run, i), ""
+		return prompt(run, i)
 	case "close":
 		tc.custody_close(&run.custody)
 		clear_approvals(run)
@@ -204,15 +204,13 @@ report_step :: proc(run: ^Replay, i: Input) -> (Reply, string) {
 	wall = at(ISSUED if i.op == "suspend" else i.wall)
 	if i.op == "suspend" {
 		if !make_pending(s, run.predecessor, &run.signing) {return {}, "create signed pending report"}
-		signature, read := read_sql(s, `SELECT json_extract(payload_json,'$.report.signature') FROM work_evidence
-			WHERE session_id='source' AND json_extract(payload_json,'$.kind')='workflow'`)
+		signature, read := read_report_signature(s)
 		if !read || len(signature) != 128 {return {}, "read signed pending report"}
 		run.pending_signature = signature
-		if !i.signature && !set_report_signature(s, "invalid") {return {}, "invalidate pending report"}
-		run.report_witness = true
+		if !i.signature && !corrupt_report_signature(s) {return {}, "invalidate pending report"}
 	}
 	swapped := i.op == "recover" && !i.signature && run.valid_pending
-	if swapped && !set_report_signature(s, "invalid") {return {}, "invalidate presented report"}
+	if swapped && !corrupt_report_signature(s) {return {}, "invalidate presented report"}
 	gate := local.Run_Commit_Gate{}
 	called := false
 	if i.op == "suspend" && i.cut == "rollback" {gate = {&called, deny_publication}}
@@ -245,7 +243,26 @@ report_step :: proc(run: ^Replay, i: Input) -> (Reply, string) {
 }
 
 @(private)
+read_report_signature :: proc(s: ^Store) -> (string, bool) {
+	return read_sql(s, `SELECT json_extract(payload_json,'$.report.signature') FROM work_evidence
+		WHERE session_id='source' AND json_extract(payload_json,'$.kind')='workflow'`)
+}
+
+@(private)
+corrupt_report_signature :: proc(s: ^Store) -> bool {
+	// Keep the synthetic signature well-formed so the real verifier checks it.
+	return write_sql(s, `UPDATE work_evidence SET payload_json=json_set(payload_json,'$.report.signature',
+		CASE substr(json_extract(payload_json,'$.report.signature'),1,1) WHEN '0' THEN '1' ELSE '0' END
+		|| substr(json_extract(payload_json,'$.report.signature'),2))
+		WHERE session_id='source' AND json_extract(payload_json,'$.kind')='workflow'`)
+}
+
+@(private)
 set_report_signature :: proc(s: ^Store, value: string) -> bool {
+	if len(value) != 2 * ed25519.SIGNATURE_SIZE {return false}
+	for digit in value {
+		if !(digit >= '0' && digit <= '9') && !(digit >= 'a' && digit <= 'f') {return false}
+	}
 	return write_sql(s, fmt.tprintf(`UPDATE work_evidence SET payload_json=json_set(payload_json,'$.report.signature','%s')
 		WHERE session_id='source' AND json_extract(payload_json,'$.kind')='workflow'`, value))
 }

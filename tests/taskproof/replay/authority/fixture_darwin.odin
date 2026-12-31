@@ -132,23 +132,27 @@ execution :: proc(session, step, output: string, status: tc.Session_Status) -> s
 @(private)
 make_pending :: proc(s: ^Store, owner: local.Run_Owner, signing: ^ed25519.Private_Key) -> bool {
 	a, db := s.allocator, s.path
-	for step, i in ([?]string{"prefix0", "prefix1"}) {
-		output := `{"restored":3}` if i == 0 else `{"effect":7}`
-		record := local.Run_Record{session = owner.session, status = .Running, payload = execution(owner.session, step, output, .Completed)}
-		if local.run_record(db, owner, record, wall, a) != "" {return false}
-	}
-	flow, parsed := tc.workflow_parse("w", workflow_text("transfer"), "{}", a)
-	request, requested := make_request(s, 0)
-	if !parsed || !requested {return false}
+	request := make_request(s, 0) or_return
+	pin, pinned := request.workflows[request.workflow]
+	if !pinned {return false}
+	flow := tc.workflow_parse(request.workflow, pin.definition, pin.payloads, a) or_return
 	plan := tc.json_get(request.prepared_task, "plan") or_return
 	workflow := tc.json_get(plan, "workflow") or_return
 	variables := tc.run_initial_variables(request.prepared_task, workflow, "task", a) or_return
-	for output in ([?]string{`{"restored":3}`, `{"effect":7}`}) {
-		value := tc.json_parse(output, a) or_return
-		if !tc.run_merge_variables(&variables, value) {return false}
+	handover := tc.step_index(flow, "handover")
+	path, prefix, _ := tc.local_continuation_path(flow, handover, a)
+	if path != .Supported {return false}
+	for step in prefix {
+		index := tc.step_index(flow, step)
+		if index == tc.NO_STEP {return false}
+		value := tc.compose(flow.steps[index].node.payload, &variables, a) or_return
+		output := tc.json_text(value, true, a)
+		if output == "" || !tc.run_merge_variables(&variables, value) {return false}
+		record := local.Run_Record{session = owner.session, status = .Running, payload = execution(owner.session, step, output, .Completed)}
+		if local.run_record(db, owner, record, wall, a) != "" {return false}
 	}
 	encoded := tc.json_text(tc.variables_object(&variables), true, a)
-	ask := tc.json_text(flow.steps[2].node.payload, true, a)
+	ask := tc.json_text(flow.steps[handover].node.payload, true, a)
 	record := local.Run_Record{session = owner.session, status = .Suspended, handover = ask,
 		payload = execution(owner.session, "handover", "null", .Suspended)}
 	return encoded != "" && ask != "" && local.run_suspend_signed(db, owner, record, encoded, signing, wall, a) == ""
@@ -170,12 +174,12 @@ complete_human :: proc(s: ^Store, owner: local.Run_Owner) -> (local.Run_Receipt,
 }
 
 @(private)
-make_proposal :: proc(s: ^Store, actor: int, ttl, expiry: i64) -> (p: local.Run_Successor_Proposal, ok: bool) {
-	source, failure := local.run_successor_source(s.path, "task", PREDECESSOR, HANDOVER, s.allocator)
-	if failure != "" {return {}, false}
+make_proposal :: proc(s: ^Store, actor: int, ttl, expiry: i64) -> (p: local.Run_Successor_Proposal, failure: string) {
+	source, message := local.run_successor_source(s.path, "task", PREDECESSOR, HANDOVER, s.allocator)
+	if message != "" {return {}, message}
 	return {source = source, destination = SESSIONS[actor], attempt = ATTEMPTS[actor], claim = CLAIMS[actor],
 		issuer = "fixture-issuer", instance = "fixture-instance", nonce = SESSIONS[actor],
 		pid = i64(posix.getpid()), ttl_nanos = ttl, heartbeat_nanos = tc.DEFAULT_HEARTBEAT_MS * tc.NANOS_PER_MILLI,
 		ticket = u64(actor), slot = actor - 1, issued = at(ISSUED), expires = at(expiry),
-		lease_digest = local.run_successor_lease_digest(transmute([]u8)LEASES[actor])}, true
+		lease_digest = local.run_successor_lease_digest(transmute([]u8)LEASES[actor])}, ""
 }
