@@ -16,6 +16,7 @@ import appshell "../../appshell"
 import barcheck "../../appshell/barcheck"
 import decide "../../appshell/decide"
 import execution "../../instanceexecution"
+import local "../../instanceexecution/local"
 import instances "../../instances"
 import lc "../../localconfig"
 import screenfence "../fence"
@@ -2725,4 +2726,136 @@ arrow_at_an_end_redraws :: proc(t: ^testing.T) {
 		appshell.shell_key(r.sh, {kind = .Down, key_code = code})
 		testing.expect(t, !r.sh.dirty)
 	}
+}
+
+@(private = "file")
+Desktop_Desk_Probe :: struct {
+	stamp: appmodel.Desktop_Stamp,
+	home, path: string,
+	choose: bool,
+	picks, launches: int,
+}
+
+@(private = "file")
+desktop_source_work :: proc(r: ^Rig) {
+	for {
+		action, queued := appmodel.hub_begin_action(r.hub)
+		if !queued {break}
+		if action.desktop == {} {
+			appmodel.hub_finish_action(r.hub, action, SCREEN.source.act(r.reader, action, nil))
+		} else {
+			out := SCREEN.source.desktop_act(r.reader, action, nil)
+			appmodel.hub_finish_action(r.hub, action, appmodel.CODE_UNSUPPORTED, out)
+		}
+	}
+}
+
+@(private = "file")
+desktop_source_case :: proc(user: rawptr, home: string) {
+	t := (^testing.T)(user)
+	files := native_files()
+	target, definition, made := private_store(&files, home, {"/.noko", "/.noko/nokoapp", FOLDER})
+	if !testing.expect(t, made) {return}
+	probe := Desktop_Desk_Probe{home = home, path = definition,
+		stamp = {selection_generation = 1, member_generation = 1, profile_n = 7}}
+	copy(probe.stamp.profile[:], "default")
+	probe.stamp.owner[0] = 1
+	app_dir := strings.clone_to_cstring(fmt.tprintf("%s/.noko/nokoapp", home), context.temp_allocator)
+	facts: posix.stat_t
+	if !testing.expect(t, posix.lstat(app_dir, &facts) == .OK) {return}
+	probe.stamp.root = {u64(u32(facts.st_dev)), u64(facts.st_ino)}
+	// lifetime: the local owner and fake desk outlive the test's synchronous
+	// shell turns and source operations.
+	runtime := appmodel.Desktop_Runtime{
+		owner = &probe, jobs = &probe,
+		observe = proc(user: rawptr) -> appmodel.Desktop_Stamp {return (^Desktop_Desk_Probe)(user).stamp},
+		selection = proc(user: rawptr, stamp: appmodel.Desktop_Stamp, ctx: rawptr, commit: appmodel.Desktop_Commit) -> bool {
+			return (^Desktop_Desk_Probe)(user).stamp == stamp && commit(ctx)
+		},
+		launch = proc(user: rawptr, admission: appmodel.Desktop_Admission, stop: ^appservice.Signal) -> appmodel.Desktop_Outcome {
+			p := (^Desktop_Desk_Probe)(user)
+			p.launches += 1
+			if len(admission.args) != 14 || admission.args[1] != "reload" || admission.args[13] != p.path {
+				return {state = .Refused}
+			}
+			choice := admission.choice
+			to := local.Target{root = admission.args[3], binding = choice.instance, home = p.home}
+			alive :: proc(user: rawptr) -> bool {return (^Desktop_Desk_Probe)(user).stamp.selection_generation == 1}
+			why := local.reload_desktop(to, admission.args, p.path, &choice, p, alive)
+			return {state = .Completed if why == "" else .Refused}
+		},
+	}
+	hub, made_hub := appmodel.hub_create({home = home, desktop = &runtime}, {SCREEN.source}, context.allocator)
+	if !testing.expect(t, made_hub) {return}
+	defer appmodel.hub_destroy(hub)
+	reader, opened_source := SCREEN.source.open(hub.env, context.allocator)
+	if !testing.expect(t, opened_source) {return}
+	defer SCREEN.source.close(reader)
+	desk := appshell.Desk{user = &probe, config = {title = "Noko", width = 1380, height = 840},
+		pump = proc(user: rawptr, wait_ms: int) -> bool {return true}}
+	sh, made_shell := appshell.shell_create({SCREEN}, hub, desk, context.allocator)
+	if !testing.expect(t, made_shell) {return}
+	defer appshell.shell_destroy(sh)
+	r := Rig{hub = hub, reader = (^Reader)(reader), sh = sh}
+	if !testing.expect(t, bind_desktop(sh, {
+		user = desk.user,
+		choose_definition = proc(user: rawptr, view: ^appshell.View, allocator: mem.Allocator) -> (string, bool) {
+			p := (^Desktop_Desk_Probe)(user)
+			p.picks += 1
+			if !p.choose {return "", false}
+			path, err := strings.clone(p.path, allocator)
+			return path, err == nil
+		},
+	})) {return}
+	if !rows_fed(t, &r, 1) {return}
+	draw(t, &r)
+	press(&r, 400, 86)
+	desktop_source_work(&r)
+	if !fed(t, &r, .Published) {return}
+	draw(t, &r)
+	data := model_data_of(&r)
+	if !testing.expect(t, data.desktop.generation != 0 && drawn(&r, "Reload for future runs")) {return}
+
+	click :: proc(r: ^Rig, target: appshell.Target) {
+		view := appshell.View{shell = r.sh, section = 0, area = {200, 0, 1180, 840}, theme = &r.sh.theme}
+		_ = SCREEN.event(r.sh.states[0], &view, {kind = .Click, target = target})
+	}
+	click(&r, {DESK_RELOAD, data.desktop.generation})
+	testing.expect(t, probe.picks == 1 && hub.queued == 0 && probe.launches == 0)
+	probe.choose = true
+	click(&r, {DESK_RELOAD, data.desktop.generation})
+	desktop_source_work(&r)
+	if !fed(t, &r, .Published) {return}
+	draw(t, &r)
+	data = model_data_of(&r)
+	testing.expect(t, data.desktop.preview_id != 0 && probe.launches == 0)
+	testing.expect(t, drawn(&r, "Apply for future runs"))
+
+	spelled := strings.clone_to_cstring(definition, context.temp_allocator)
+	existing := strings.clone_to_cstring(fmt.tprintf("%s.keep", definition), context.temp_allocator)
+	if !testing.expect(t, posix.rename(spelled, existing) == 0 && put_file(&files, definition, PLAN)) {return}
+	click(&r, {DESK_AUTHORIZE, data.desktop.preview_id})
+	desktop_source_work(&r)
+	if !fed(t, &r, .Published) {return}
+	draw(t, &r)
+	data = model_data_of(&r)
+	testing.expect(t, probe.launches == 0 && data.desktop.preview_id == 0 && !data.desktop.binding.selected)
+
+	click(&r, {DESK_RELOAD, data.desktop.generation})
+	desktop_source_work(&r)
+	if !fed(t, &r, .Published) {return}
+	draw(t, &r)
+	data = model_data_of(&r)
+	click(&r, {DESK_AUTHORIZE, data.desktop.preview_id})
+	desktop_source_work(&r)
+	if !fed(t, &r, .Published) {return}
+	data = model_data_of(&r)
+	testing.expect_value(t, probe.launches, 1)
+	testing.expect(t, data.desktop.binding.selected && data.desktop.binding.selection_revision == 1)
+	testing.expect_value(t, target.root, fmt.tprintf("%s%s", home, FOLDER))
+}
+
+@(test)
+desktop_source_picker_preview_and_single_consent :: proc(t: ^testing.T) {
+	testing.expect(t, with_home(context.temp_allocator, t, desktop_source_case))
 }

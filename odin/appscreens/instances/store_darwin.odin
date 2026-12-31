@@ -16,11 +16,11 @@ import instances "../../instances"
 import runhost "../../runhost"
 import screenprofiles "../profiles"
 
-@(private = "file")
+@(private)
 PATH_MAX :: approot.MAX_PATH + 64
 
 // home + FOLDER + suffix, NUL terminated in buf.
-@(private = "file")
+@(private)
 folder_path :: proc(buf: []u8, home, suffix: string) -> (string, bool) {
 	n := len(home) + len(FOLDER) + len(suffix)
 	if n + 1 > len(buf) {return "", false}
@@ -122,7 +122,7 @@ remove :: proc(user: rawptr, home: string, who: Who, revision: u64, a: mem.Alloc
 	held := who.root
 	result := instances.execute(
 		{root = root, profile = who.profile, scope = who.scope},
-		{verb = .Remove, identity = who.identity, expected = revision, pin = &held},
+		{verb = .Remove, identity = who.identity, expected = revision, pin = &held, remove_if_idle = true},
 		a,
 	)
 	defer release(&result)
@@ -140,11 +140,12 @@ Runs_Call :: struct {
 visit_runs :: proc(ctx: rawptr, p: ^instances.Key_View) -> instances.Change {
 	call := (^Runs_Call)(ctx)
 	call.live = p.live
-	call.detail.run_count, call.detail.total = 0, 0
+	call.detail.run_count, call.detail.total, call.detail.has_active = 0, 0, false
 	if !p.live {return {}}
 	#reverse for &item in p.history {
 		if item.retired {continue}
 		call.detail.total += 1
+		call.detail.has_active = call.detail.has_active || execution.active(item.record.phase)
 		if call.detail.run_count == MAX_RUNS {continue}
 		call.detail.runs[call.detail.run_count] = {
 			session  = item.record.session,
@@ -290,6 +291,7 @@ native_store :: proc() -> Store {
 @(private)
 source_open :: proc(env: appmodel.Env, a: mem.Allocator) -> (rawptr, bool) {
 	r, ok := reader_open(native_store(), env.home, a)
+	if ok {r.desktop.runtime, r.desktop.hub = env.desktop, env.desktop_hub}
 	return r, ok
 }
 

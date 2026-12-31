@@ -53,6 +53,7 @@ Detail :: struct {
 	runs:        [MAX_RUNS]Run, // newest first, without retired ones
 	run_count:   int,
 	total:       int, // all runs that are not retired
+	has_active:  bool, // from the complete store history
 }
 
 Folder :: enum u8 {
@@ -69,6 +70,7 @@ Data :: struct {
 	// The one key that stops the newest run of detail, 0 when none is offered.
 	// No key is issued twice.
 	stop:    u64,
+	desktop: Desktop_Data,
 }
 
 VERB_SHOW :: u8(1) // key: screenfence key of a row
@@ -132,6 +134,7 @@ SCREEN :: appshell.Screen {
 		open       = source_open,
 		read       = source_read,
 		act        = source_act,
+		desktop_act = source_desktop_act,
 		close      = source_close,
 		visible_ms = 2000,
 		hidden_ms  = 3_600_000,

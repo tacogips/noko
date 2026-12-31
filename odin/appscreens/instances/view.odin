@@ -7,6 +7,7 @@ import "core:fmt"
 import "core:mem"
 
 import appshell "../../appshell"
+import appmodel "../../appmodel"
 import decide "../../appshell/decide"
 import execution "../../instanceexecution"
 import instances "../../instances"
@@ -59,6 +60,7 @@ Screen_State :: struct {
 	session:      u64, // of the confirmed stop
 	note:         [256]u8,
 	note_n:       int,
+	desktop:      Desktop_View,
 }
 
 @(private)
@@ -221,7 +223,7 @@ panel_area :: proc(v: ^appshell.View) -> ui.Rect {
 draw_panel :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, data: ^Data) {
 	panel := panel_area(v)
 	if panel.height <= 0 || !appshell.frame_push_clip(f, panel) {return}
-	draw_detail(s, v, f, data, panel)
+	if desktop_visible(s, data) {draw_desktop_detail(s, v, f, data, panel)} else {draw_detail(s, v, f, data, panel)}
 	appshell.frame_pop_clip(f)
 }
 
@@ -301,6 +303,9 @@ draw_bar :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame) {
 	}
 	data, ok := data_of(v)
 	line := string(s.note[:s.note_n])
+	if ok && desktop_visible(s, data) && data.desktop.problem.n != 0 && s.desktop.ticket == 0 {
+		line = appmodel.problem_text(&data.desktop.problem)
+	}
 	if s.note_n == 0 && s.confirm.phase == .Sent {
 		line = "Working…"
 	}
@@ -308,7 +313,8 @@ draw_bar :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame) {
 	if !ok || s.confirm.phase == .Sent || !detailed(s, data) {return}
 	index, found := selected_index(s, data)
 	if !found {return}
-	if newest_active(&data.detail) {
+	if desktop_visible(s, data) && data.desktop.active {return}
+	if !desktop_visible(s, data) && newest_active(&data.detail) {
 		if data.stop != 0 {
 			_ = appshell.frame_button(f, right, {KIND_STOP, data.stop}, "Stop run", 16, theme.pill, theme.ink_inverse)
 		}
@@ -378,6 +384,7 @@ select_row :: proc(s: ^Screen_State, data: ^Data, index: int) -> bool {
 	}
 	s.has, s.scope, s.identity, s.index, s.indexed = true, row.scope, row.identity, index, data.stamp
 	s.note_n = 0
+	s.desktop.selected, s.desktop.access_at = 0, 0
 	if armed(s) {step(s, {kind = .Back})}
 	return true
 }
@@ -421,6 +428,7 @@ confirm_yes :: proc(s: ^Screen_State, v: ^appshell.View) -> bool {
 clicked :: proc(s: ^Screen_State, v: ^appshell.View, t: appshell.Target) -> bool {
 	data, ok := data_of(v)
 	if !ok {return false}
+	if t.kind >= DESK_RUN && t.kind <= DESK_NEXT_ACCESS {return desktop_click(s, v, data, t)}
 	switch t.kind {
 	case KIND_ROW:
 		index, opened := screenfence.key_open(t.key, data.stamp, len(data.rows))
@@ -519,6 +527,7 @@ screen_event :: proc(state: rawptr, v: ^appshell.View, e: appshell.Event) -> boo
 		need(s, v)
 		return true
 	case .Outcome:
+		if desktop_outcome(s, v, e.outcome) {return true}
 		if s.ask.ticket != 0 && e.outcome.ticket == s.ask.ticket {
 			// A stale request is asked again by the next need.
 			s.ask, _ = screenfence.ask_step(s.ask, {kind = .Outcome, ticket = e.outcome.ticket, done = e.outcome.code == u8(Code.Done)})

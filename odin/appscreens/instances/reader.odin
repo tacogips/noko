@@ -70,6 +70,7 @@ Reader :: struct {
 	stop_of:     Stop_Of, // of the last publication, zero when it offers no stop
 	stop:        u64, // its key, 0 none
 	stops:       u64, // the last key issued
+	desktop:     Desktop_Reader,
 	scratch:     virtual.Arena, // for the stop path, reset after each stop
 }
 
@@ -90,6 +91,7 @@ reader_open :: proc(store: Store, home: string, a: mem.Allocator) -> (^Reader, b
 
 reader_close :: proc(r: ^Reader) {
 	if r == nil {return}
+	desktop_review_clear(&r.desktop, r.allocator)
 	virtual.arena_destroy(&r.scratch)
 	free(r.observed, r.allocator)
 	delete(r.rows)
@@ -278,6 +280,7 @@ reader_read :: proc(r: ^Reader, full: bool, stop: ^appservice.Signal, draft: ^ap
 		profile = text
 	}
 	// Before any read, so that a change during it is seen next time.
+	desktop_reconcile(r, stop)
 	place, image, root := r.store.place(r.store.user, r.home, problem)
 	if place == .Refused {
 		r.valid = false
@@ -288,7 +291,7 @@ reader_read :: proc(r: ^Reader, full: bool, stop: ^appservice.Signal, draft: ^ap
 	when MUTANT == "read_always" {
 		stale = true
 	}
-	if !stale && r.detail_done {return .Unchanged}
+	if !stale && r.detail_done && !desktop_changed(r) {return .Unchanged}
 	// Stays false unless this read completes.
 	r.valid = false
 
@@ -318,6 +321,11 @@ reader_read :: proc(r: ^Reader, full: bool, stop: ^appservice.Signal, draft: ^ap
 	}
 	detail: Detail
 	if view.found {detail_of(&view, &want, &detail)}
+	desktop, desktop_ok := make_desktop_data(r, &view, root, &profile, &want)
+	if !desktop_ok {
+		appmodel.problem_set(problem, "The instance selection changed. Refresh to continue.")
+		return .Failed
+	}
 	// Nothing is kept when the image or the folder moved while the store was read.
 	// r.valid stays false, so the next poll reads again.
 	if stale || folder == .Ready {
@@ -329,7 +337,7 @@ reader_read :: proc(r: ^Reader, full: bool, stop: ^appservice.Signal, draft: ^ap
 		}
 	}
 
-	if r.published && !changed && folder == r.folder && detail == r.detail {
+	if r.published && !changed && folder == r.folder && detail == r.detail && desktop == r.desktop.published {
 		r.image = image
 		r.want.index, r.want.stamp = wanted, r.stamp
 		r.valid, r.detail_done = true, true
@@ -362,9 +370,10 @@ reader_read :: proc(r: ^Reader, full: bool, stop: ^appservice.Signal, draft: ^ap
 		}
 	}
 	r.folder, r.image, r.detail = folder, image, detail
+	r.desktop.published = desktop
 	r.want.index, r.want.stamp = wanted, r.stamp
 	r.published, r.valid, r.detail_done = true, true, true
-	data^ = {stamp = r.stamp, profile = r.profile, folder = folder, rows = copied, detail = detail, stop = r.stop}
+	data^ = {stamp = r.stamp, profile = r.profile, folder = folder, rows = copied, detail = detail, stop = r.stop, desktop = desktop}
 	return .Published
 }
 
@@ -396,7 +405,10 @@ remove_instance :: proc(r: ^Reader, key: u64) -> Code {
 	case .Not_Found: return .Stale
 	case: return .Failed
 	}
-	if history.run_count > 0 && execution.active(history.runs[0].phase) {return .Running}
+	for run in history.runs[:history.run_count] {
+		if execution.active(run.phase) {return .Running}
+	}
+	if history.has_active {return .Running}
 	#partial switch r.store.remove(r.store.user, r.home, who, row.revision, r.allocator) {
 	case .None: return .Done
 	case .Stale, .Not_Found: return .Stale
@@ -431,12 +443,16 @@ reader_act :: proc(r: ^Reader, action: appmodel.Action) -> u8 {
 		index, ok := screenfence.key_open(action.key, r.stamp, len(r.rows))
 		if !ok {return u8(Code.Stale)}
 		row := &r.rows[index]
+		if !r.want.set || r.want.scope != row.scope || r.want.identity != row.identity {
+			desktop_review_clear(&r.desktop, r.allocator)
+		}
 		r.want = {set = true, scope = row.scope, identity = row.identity, index = index, stamp = r.stamp}
 		r.detail_done = false
 		return u8(Code.Done)
 	case VERB_REMOVE:
 		return u8(remove_instance(r, action.key))
 	case VERB_STOP:
+		if r.desktop.published.generation != 0 {return u8(Code.Stale)}
 		return u8(stop_run(r, action.key))
 	}
 	return appmodel.CODE_UNSUPPORTED
