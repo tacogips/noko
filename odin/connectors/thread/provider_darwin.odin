@@ -19,6 +19,7 @@ Provider_Context :: struct {
 	hook_body: []u8,
 	hook_signature: string,
 	test: ^transport.Test_Setup,
+	verified_expiry: i64,
 }
 
 @(private)
@@ -99,7 +100,7 @@ provider_verify :: proc(user: rawptr, expected: accounts.Identity, kind: account
 	seconds, exact := spec.decimal(expiry.text, u64(max(i64)))
 	scopes, have_scopes := effects.json_member(info, "scopes")
 	if provider_id(subject) != expected.subject || expiry.kind != .Number || !exact ||
-		i64(seconds) != expires_at || !have_scopes || scopes.kind != .Array {return false}
+		(expires_at >= 0 && i64(seconds) != expires_at) || !have_scopes || scopes.kind != .Array {return false}
 	rest := expected.scopes
 	count := 0
 	for rest != "" {
@@ -112,7 +113,18 @@ provider_verify :: proc(user: rawptr, expected: accounts.Identity, kind: account
 		rest = tail
 		count += 1
 	}
-	return len(scopes.items) == count && provider_active(p)
+	if len(scopes.items) != count || !provider_active(p) {return false}
+	p.verified_expiry = i64(seconds)
+	return true
+}
+
+// Used by the private token sink before saving an exchanged credential, whose
+// response may omit expiry. The proof comes from the pinned debug endpoint.
+verified_expiry :: proc(p: ^Provider_Context, identity: accounts.Identity, value: secret.Secret) -> (i64, bool) {
+	if p == nil {return 0, false}
+	p.verified_expiry = 0
+	if !provider_verify(p, identity, .Bearer, value, -1) {return 0, false}
+	return p.verified_expiry, p.verified_expiry > time.time_to_unix(time.now())
 }
 
 provider_refresh :: proc(user: rawptr, grant: ^auth.Grant, result: ^auth.Refreshed) -> auth.Refresh_Result {

@@ -86,9 +86,9 @@ parse :: proc(args: []string) -> (Invocation, bool) {
 	if reader != .Invalid {
 		if !alias(out.reader_account) || out.reader_grant != row(reader).name {return {}, false}
 	} else if out.reader_account != "" || out.reader_grant != "" {return {}, false}
-	if extra_publish(id, out.operands) {
+	if other, _ := related_need(id, out.operands); other != .Invalid {
 		op, account, found := split_once(out.related, "@")
-		if !found || op != "publish" || account != out.account {return {}, false}
+		if !found || op != row(other).name || account != out.account {return {}, false}
 	} else if out.related != "" {return {}, false}
 	if entry.mode == .File {
 		if out.file_grant == "" || out.file_grant != out.operands.values[.Input] {return {}, false}

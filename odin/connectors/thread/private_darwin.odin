@@ -3,6 +3,7 @@ package connector_thread
 import "core:crypto/hash"
 import "core:encoding/base64"
 import "core:mem"
+import "core:strings"
 import "core:time"
 import accounts "../socialauth"
 import effects "../soceffects"
@@ -14,7 +15,7 @@ import transport "../transport"
 // ambient credentials, or a saved definition.
 Private_Input :: struct {
 	redirect, role: string,
-	verifier, code, client_secret, input_token, app_token, presented: secret.Secret,
+	verifier, code, client_secret, input_token, presented: secret.Secret,
 }
 
 Token_Result :: struct {
@@ -38,7 +39,7 @@ verifier_valid :: proc(s: string) -> bool {
 authorization_url :: proc(operands: spec.Operands, input: Private_Input, out: []u8) -> (int, bool) {
 	v := operands.values
 	verifier := secret.expose(input.verifier)
-	if !spec.valid(.Auth_Url, operands) || input.redirect == "" || v[.Redirect_Uri] != input.redirect ||
+	if !spec.valid(.Auth_Url, operands) || !redirect_valid(input.redirect) || v[.Redirect_Uri] != input.redirect ||
 		!verifier_valid(verifier) {return 0, false}
 	scopes := ""
 	switch input.role {
@@ -112,10 +113,17 @@ credentials :: proc(host: ^Host, call: spec.Invocation, input: Private_Input, si
 		n, ok := authorization_url(call.operands, input, out)
 		return n, .Complete if ok else .Invalid
 	}
-	if call.id != .Token_Debug && sink == nil {return 0, .Denied}
+	if call.id != .Token_Debug && call.id != .Token_Refresh && sink == nil {return 0, .Denied}
 	w: Work
 	defer destroy(&w)
 	if !prepare(&w, host, call, allocator) {return 0, .Denied}
+	if call.id == .Token_Refresh {
+		// This path owns rotation under the shared bound-account lock.
+		if !work_live(&w) || !work_authorize(&w, {point = .Read, access = w.access}) {return 0, .Denied}
+		result := accounts.refresh(host.accounts, .Threads_Writer, call.account, accounts.binding_snapshot(&w.bindings[0]))
+		if result == .Ok {return 0, .Complete}
+		return 0, .Unknown if result == .Refresh_Failed || result == .Ambiguous || result == .Conflict else .Denied
+	}
 	identity := accounts.binding_identity(&w.bindings[0])
 	v := call.operands.values
 	if v[.Client_Id] != "" && v[.Client_Id] != identity.client {return 0, .Denied}
@@ -126,7 +134,7 @@ credentials :: proc(host: ^Host, call: spec.Invocation, input: Private_Input, si
 	next := u8('?')
 	lease: accounts.Lease
 	defer accounts.lease_destroy(&lease)
-	if call.id == .Token_Debug || call.id == .Token_Refresh {
+	if call.id == .Token_Debug {
 		got, status := accounts.lease(host.accounts, &w.bindings[0])
 		if status != .Ok {return 0, .Denied}
 		lease = got
@@ -135,7 +143,7 @@ credentials :: proc(host: ^Host, call: spec.Invocation, input: Private_Input, si
 	#partial switch call.id {
 	case .Oauth_Exchange:
 		client_secret, code, verifier := secret.expose(input.client_secret), secret.expose(input.code), secret.expose(input.verifier)
-		if input.redirect == "" || input.redirect != v[.Redirect_Uri] || client_secret == "" ||
+		if !redirect_valid(input.redirect) || input.redirect != v[.Redirect_Uri] || client_secret == "" ||
 		   code == "" || !verifier_valid(verifier) {return 0, .Invalid}
 		next = 0
 		pair(&b, &next, "client_id", identity.client)
@@ -150,9 +158,6 @@ credentials :: proc(host: ^Host, call: spec.Invocation, input: Private_Input, si
 		pair(&b, &next, "grant_type", "th_exchange_token")
 		pair(&b, &next, "client_secret", secret.expose(input.client_secret))
 		pair(&b, &next, "access_token", secret.expose(input.input_token))
-	case .Token_Refresh:
-		pair(&b, &next, "grant_type", "th_refresh_token")
-		pair(&b, &next, "access_token", secret.expose(accounts.lease_secret(&lease)))
 	case .App_Token:
 		if input.client_secret == nil {return 0, .Invalid}
 		pair(&b, &next, "grant_type", "client_credentials")
@@ -181,10 +186,13 @@ credentials :: proc(host: ^Host, call: spec.Invocation, input: Private_Input, si
 	if failure.code != .None || reply.status != 200 {
 		return 0, .Unsent if failure.delivery == .Not_Sent else .Unknown
 	}
-	arena: mem.Dynamic_Arena
-	mem.dynamic_arena_init(&arena, allocator, allocator)
-	defer mem.dynamic_arena_destroy(&arena)
-	root, parsed := decode_object(&reply, mem.dynamic_arena_allocator(&arena))
+	scratch, err := make([]u8, 512*1024, allocator)
+	if err != nil {return 0, .Unknown}
+	defer delete(scratch, allocator)
+	defer mem.zero_explicit(raw_data(scratch), len(scratch))
+	arena: mem.Arena
+	mem.arena_init(&arena, scratch)
+	root, parsed := decode_object(&reply, mem.arena_allocator(&arena))
 	if !parsed || !work_authorize(&w, {point = .Publish, access = w.access}) {return 0, .Unknown}
 	if call.id == .Token_Debug {
 		data, ok := effects.json_member(root, "data")
@@ -245,3 +253,20 @@ webhook :: proc(call: spec.Invocation, body: []u8, key, presented: secret.Secret
 
 @(private, rodata)
 private_hosts := [1]string{spec.HOST}
+
+redirect_valid :: proc(uri: string) -> bool {
+	if len(uri) > 4096 || strings.contains(uri, "#") || strings.contains(uri, "\\") {return false}
+	origin := ""
+	if strings.has_prefix(uri, "https://") {
+		origin = "https://"
+	} else if strings.has_prefix(uri, "http://127.0.0.1:") || strings.has_prefix(uri, "http://[::1]:") {
+		origin = "http://"
+	} else {return false}
+	authority, suffix, found := spec.split_once(uri[len(origin):], "/")
+	if !found || authority == "" || suffix == "" || strings.contains(authority, "@") ||
+		strings.contains(authority, "?") {return false}
+	for byte in transmute([]u8)uri {
+		if byte <= 32 || byte >= 127 {return false}
+	}
+	return true
+}

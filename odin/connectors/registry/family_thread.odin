@@ -156,7 +156,7 @@ thread_social_ops := [?]Social_Operation{
  {
   id = "noko.connector.thread.location-search", name = "location-search",
   syntax = "noko connector thread location-search --account ALIAS --grant location-search [--query VALUE] [--latitude VALUE] [--longitude VALUE] [--fields VALUE] [--before VALUE] [--after VALUE] [--limit VALUE]",
-  example = "noko connector thread location-search --account tr --grant location-search",
+  example = "noko connector thread location-search --account tr --grant location-search --query Tokyo",
   effects = {.Reads_Profile, .Network}, effect = "Reads one authorized provider result.",
   rights = "Exact grant location-search on the selected alias. Approved Threads reader role.", limits = "Provider IDs up to 512 bytes. JSON up to 16 MiB and depth 32. One page with at most 100 items and 4096 bytes per cursor.", result = .Json,
  },
@@ -225,10 +225,10 @@ thread_social_ops := [?]Social_Operation{
  },
  {
   id = "noko.connector.thread.publish", name = "publish",
-  syntax = "noko connector thread publish --account ALIAS --grant publish --user-id VALUE --creation-id VALUE --reader-account ALIAS --reader-grant container-status (--plan | --apply ID --confirm DIGEST --confirm-id ID | --status ID)",
+  syntax = "noko connector thread publish --account ALIAS --grant publish --user-id VALUE --creation-id VALUE [--creation-receipt ID --related-grant create@ALIAS] --reader-account ALIAS --reader-grant container-status (--plan | --apply ID --confirm DIGEST --confirm-id ID | --status ID)",
   example = "noko connector thread publish --account tr --grant publish --user-id 123 --creation-id 123 --reader-account tr-read --reader-grant container-status --plan",
   effects = {.Reads_Profile, .Reads_Store, .Writes_Store, .Network}, effect = "Previews a durable effect, applies one approved attempt or reads its receipt.",
-  rights = "Exact grant publish on the selected alias. Approved Threads writer role. Exact container-status grant on the same provider subject.", limits = "Provider IDs up to 512 bytes. JSON up to 16 MiB and depth 32.", result = .Report,
+  rights = "Exact grant publish on the selected alias. Approved Threads writer role. Exact container-status grant on the same provider subject. An optional creation receipt requires create@ALIAS.", limits = "Provider IDs up to 512 bytes. JSON up to 16 MiB and depth 32.", result = .Report,
  },
  {
   id = "noko.connector.thread.publishing-limit", name = "publishing-limit",

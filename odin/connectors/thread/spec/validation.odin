@@ -57,9 +57,9 @@ identifier :: proc "contextless" (s: string) -> bool {
 
 alias :: proc "contextless" (s: string) -> bool {
 	if len(s) == 0 || len(s) > 64 {return false}
-	for b in transmute([]u8)s {
+	for b, i in transmute([]u8)s {
 		if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') ||
-			(b >= 'A' && b <= 'Z') || b == '-' || b == '_') {return false}
+			i > 0 && (b == '-' || b == '_')) {return false}
 	}
 	return true
 }
@@ -201,6 +201,7 @@ value_valid :: proc(key: Key, value: string) -> bool {
 		_, ok := decimal(value, u64(max(i64)))
 		return ok
 	case .Reply_Control: return contains(REPLY_CONTROLS, value)
+	case .Creation_Receipt: return hex(value, 32)
 	case .Mode: return value == "subscribe"
 	case .Input:
 		return file_path(value)
@@ -270,4 +271,10 @@ split_once :: proc(s, separator: string) -> (string, string, bool) {
  at := strings.index(s, separator)
  if at < 0 {return s, "", false}
  return s[:at], s[at+len(separator):], true
+}
+
+related_need :: proc "contextless" (id: ID, operands: Operands) -> (ID, string) {
+	if extra_publish(id, operands) {return .Publish, operands.values[.User_Id]}
+	if id == .Publish && operands.values[.Creation_Receipt] != "" {return .Create, operands.values[.User_Id]}
+	return .Invalid, ""
 }

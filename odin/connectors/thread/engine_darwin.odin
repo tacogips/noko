@@ -1,6 +1,7 @@
 package connector_thread
 
 import "core:crypto/hash"
+import "core:fmt"
 import "core:mem"
 import "core:strings"
 import store "../intentstore"
@@ -29,7 +30,7 @@ profile :: proc "contextless" (role: spec.Role) -> accounts.Profile {
 
 catalog :: proc(p: accounts.Profile, origin: accounts.Origin, right: accounts.Right) -> bool {
 	entry := spec.row(spec.ID(right.id))
-	return origin == .Threads && entry.id != .Invalid && profile(entry.role) == p && entry.name == right.name
+	return p != .Invalid && origin == .Threads && entry.id != .Invalid && profile(entry.role) == p && entry.name == right.name
 }
 
 @(private)
@@ -109,6 +110,7 @@ Work :: struct {
 	credential: secret.Secret,
 	output: []u8,
 	written: int,
+	created_here: bool,
 }
 
 @(private)
@@ -143,10 +145,10 @@ prepare :: proc(w: ^Work, host: ^Host, call: spec.Invocation, allocator: mem.All
 		other := accounts.binding_identity(&w.bindings[1])
 		if identity.issuer != other.issuer || identity.subject != other.subject {return false}
 	} else if call.reader_account != "" || call.reader_grant != "" {return false}
-	if spec.extra_publish(call.id, call.operands) {
+	if other, related_target := spec.related_need(call.id, call.operands); other != .Invalid {
 		op, alias, split := spec.split_once(call.related, "@")
-		if !split || op != "publish" || alias != call.account ||
-			!bind_one(w, need(.Publish, alias, target), allocator) {return false}
+		if !split || op != spec.row(other).name || alias != call.account ||
+			!bind_one(w, need(other, alias, related_target), allocator) {return false}
 	} else if call.related != "" {return false}
 	// Alias and role are sealed in rights and the policy generation. The owner
 	// key is provider identity so a second alias cannot repeat a publication.
@@ -287,7 +289,7 @@ setup_plan :: proc(w: ^Work, preview: effects.Digest, phase: ^effects.Phase,
 	}
 	operands := operand_seal(w.call)
 	action := seal("noko.thread.effect.v1", {name})
-	if w.call.id == .Create {action = seal("noko.thread.create.v1", {string(operands[:])})}
+	if w.call.id == .Create {action = seal("noko.thread.create.v1", {string(digest[:])})}
 	phase^ = {.Exact, false, digest, seal("noko.thread.reply.v1", {name, target})}
 	plan^ = {
 		access = w.access, resource = seal("noko.thread.resource.v1", {target}),
@@ -322,11 +324,18 @@ bind_approval :: proc(host: ^Host, call: spec.Invocation, preview, launch: effec
 	confirmed, ok = approval(&w.ctx, call)
 	if !ok {return {}, false}
 	launch := launch
-	if !fresh && launch == {} {
+	if fresh {return effects.check_approval(&w.ctx, &plan, confirmed, launch, true)}
+	// The worker liveness check also uses non-fresh bind before consumption.
+	// Admit an unused, unexpired approval there without issuing or consuming it.
+	if launch == {} {
 		launch, ok = launch_evidence(&w.ctx, confirmed.id, {}, false)
-		if !ok {return {}, false}
 	}
-	return effects.check_approval(&w.ctx, &plan, confirmed, launch, fresh)
+	if ok && launch != {} {
+		if digest, consumed := effects.check_approval(&w.ctx, &plan, confirmed, launch, false); consumed {
+			return digest, true
+		}
+	}
+	return effects.check_approval(&w.ctx, &plan, confirmed, {}, true)
 }
 
 invoke :: proc(host: ^Host, call: spec.Invocation, preview, launch: effects.Digest,
@@ -343,6 +352,7 @@ invoke :: proc(host: ^Host, call: spec.Invocation, preview, launch: effects.Dige
 	mem.dynamic_arena_init(&arena, allocator, allocator)
 	defer mem.dynamic_arena_destroy(&arena)
 	scratch := mem.dynamic_arena_allocator(&arena)
+	if _, fits := build_wire(call.id, call.operands, nil, scratch); !fits {return 0, {category = .Invalid}}
 	w: Work
 	defer destroy(&w)
 	if !prepare(&w, host, call, allocator) {return 0, {category = .Denied}}
@@ -359,12 +369,16 @@ invoke :: proc(host: ^Host, call: spec.Invocation, preview, launch: effects.Dige
 	plan: effects.Plan
 	if !setup_plan(&w, preview, &phase, &plan, scratch) {return 0, {category = .Invalid}}
 	if call.mode == .Preview {
-		if len(out) < 256 {return 0, {category = .Unsent}}
+		if len(out) < 1024 {return 0, {category = .Unsent}}
 		approved, category := effects.issue(&w.ctx, &plan)
 		if category != .Complete {return 0, {category = category}}
 		if !save_coordinates(&w.ctx, approved) {return 0, {category = .Unsent}}
-		n, rendered := effects.render_approval(out, approved)
-		return n, {category = .Complete if rendered else .Unsent, intent = approved.id, written = n}
+		base: [256]u8
+		n, rendered := effects.render_approval(base[:], approved)
+		if !rendered || n < 2 {return 0, {category = .Unsent}}
+		preview := fmt.bprintf(out, `%s,"operation":"%s","form_bytes":%d,"fingerprint":"%x","phases":["owner-check","submit"]}`+"\n",
+			string(base[:n-2]), entry.name, len(w.primary_wire.body), plan.operands)
+		return len(preview), {category = .Complete, intent = approved.id, written = len(preview)}
 	}
 	if call.mode != .Apply || call.assertion != spec.target(call.id, call.operands) {
 		return 0, {category = .Invalid}
@@ -382,7 +396,9 @@ invoke :: proc(host: ^Host, call: spec.Invocation, preview, launch: effects.Dige
 	if launch != {} {
 		if _, saved := launch_evidence(&w.ctx, confirmed.id, launch, true); !saved {return 0, {category = .Denied}}
 	}
-	return effects.execute(&w.ctx, &plan, confirmed, launch, out, allocator)
+	staged: [512]u8
+	_, result := effects.execute(&w.ctx, &plan, confirmed, launch, staged[:], allocator)
+	return render_outcome(call, staged[:result.written], result, out)
 }
 
 // A read commitment binds the selected literal, account metadata and catalog

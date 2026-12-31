@@ -37,19 +37,15 @@ thread_workflow_call :: proc(view: fp.Thread_View, grant: ^rh.Thread_Grant, prev
 	call := spec.Invocation{id = view.operation, mode = mode, account = view.account, operands = view.operands,
 		reader_account = grant.rights.reader_account, reader_grant = grant.rights.reader_grant,
 		apply = grant.approval.apply, confirm = grant.approval.confirm, assertion = grant.approval.assertions.id}
-	if grant.rights.related_count != 0 {
-		// Rights checking proves this exact selector; construction needs no
-		// argument or credential allocation from a worker.
-		related := grant.rights.related[0]
-		if related.operation != "publish" || related.account != view.account {return {}, false}
-	}
 	return call, true
 }
 
 @(private)
 thread_workflow_related :: proc(call: ^spec.Invocation, storage: []u8) {
-	if spec.extra_publish(call.id, call.operands) {
-		n := copy(storage, "publish@")
+	if other, _ := spec.related_need(call.id, call.operands); other != .Invalid {
+		n := copy(storage, spec.row(other).name)
+		storage[n] = '@'
+		n += 1
 		n += copy(storage[n:], call.account)
 		call.related = string(storage[:n])
 	}

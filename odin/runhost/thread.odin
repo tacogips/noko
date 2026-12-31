@@ -15,8 +15,8 @@ thread_workflow_rights :: proc(view: fp.Thread_View, grant: ^Thread_Grant, previ
 		want.reader_account = grant.rights.reader_account
 		want.reader_grant = spec.row(reader).name
 	}
-	if spec.extra_publish(view.operation, view.operands) {
-		want.related[0] = {"publish", view.account}
+	if other, _ := spec.related_need(view.operation, view.operands); other != .Invalid {
+		want.related[0] = {spec.row(other).name, view.account}
 		want.related_count = 1
 	}
 	if want != grant.rights {return false}

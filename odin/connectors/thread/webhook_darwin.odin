@@ -1,5 +1,6 @@
 package connector_thread
 
+import "core:crypto/hash"
 import "core:mem"
 import "core:sys/posix"
 import accounts "../socialauth"
@@ -35,13 +36,18 @@ verify_file :: proc(host: ^Host, call: spec.Invocation, root: posix.FD, root_pat
 	w.ctx.user, w.ctx.live, w.ctx.authorize = &w, work_live, work_authorize
 	ref, seen := effects.file_preview(&w.ctx, w.access, root, call.file_grant, spec.WEBHOOK_BYTES, allocator)
 	if seen != .Complete {return 0, false}
-	checked: effects.Checked_File
-	if effects.file_pin(&w.ctx, w.access, root, ref, spec.WEBHOOK_BYTES, &checked, allocator) != .Complete {return 0, false}
-	defer if checked.open {_ = effects.file_close(&checked)}
 	body, err := make([]u8, int(ref.length), allocator)
 	if err != nil {return 0, false}
 	defer delete(body, allocator)
-	if !read_exact(checked.fd, body) || !effects.file_close(&checked) {return 0, false}
+	fd := open_signed_input(root, ref.path)
+	if fd < 0 {return 0, false}
+	read := read_exact(fd, body)
+	closed := posix.close(fd) == .OK
+	digest: effects.Digest
+	hash.hash_bytes_to_buffer(.SHA256, body, digest[:])
+	if !read || !closed || digest != ref.digest {return 0, false}
+	current, current_status := effects.file_preview(&w.ctx, w.access, root, call.file_grant, spec.WEBHOOK_BYTES, allocator)
+	if current_status != .Complete || current != ref {return 0, false}
 	lease, status := accounts.lease(host.accounts, &w.bindings[0])
 	defer accounts.lease_destroy(&lease)
 	if status != .Ok || !work_live(&w) || !work_authorize(&w, {point = .Publish, access = w.access}) {return 0, false}
@@ -59,4 +65,27 @@ read_exact :: proc(fd: posix.FD, out: []u8) -> bool {
 		at += int(n)
 	}
 	return true
+}
+
+// Open each component relative to the preceding descriptor. The first
+// descriptor belongs to the host and is borrowed for the entire traversal.
+@(private)
+open_signed_input :: proc(root: posix.FD, path: string) -> posix.FD {
+	if root < 0 || !spec.file_path(path) {return -1}
+	parent := root
+	rest := path
+	for {
+		part, tail, more := spec.split_once(rest, "/")
+		name: [1024]u8
+		copy(name[:], part)
+		flags := posix.O_Flags{.NOFOLLOW, .CLOEXEC, .NONBLOCK}
+		if more {flags += {.DIRECTORY}}
+		next := posix.openat(parent, cstring(&name[0]), flags)
+		if parent != root && posix.close(parent) != .OK {
+			if next >= 0 {_ = posix.close(next)}
+			return -1
+		}
+		if !more || next < 0 {return next}
+		parent, rest = next, tail
+	}
 }

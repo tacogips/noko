@@ -27,7 +27,7 @@ thread_private_read :: proc(deadline: time.Tick, raw, decoded: []u8) -> (effects
 		fd := posix.pollfd{fd = 0, events = {.IN}}
 		polled := posix.poll(&fd, 1, i32(min(i64(left/time.Millisecond + 1), 1000)))
 		if polled == 0 || polled < 0 && posix.errno() == .EINTR {continue}
-		if polled != 1 {return {}, false}
+		if polled != 1 || (.IN not_in fd.revents && .HUP not_in fd.revents) {return {}, false}
 		rest := raw[n:]
 		got := posix.read(0, raw_data(rest), uint(len(rest)))
 		if got < 0 && posix.errno() == .EINTR {continue}
@@ -166,6 +166,7 @@ thread_login :: proc(ctx: rawptr, p: accounts.Profile, alias: string) -> auth.St
 Thread_Token_Sink :: struct {
 	state: ^Thread_Host,
 	policy: ^accounts.Policy,
+	provider: ^threads.Provider_Context,
 	observed: auth.Observed,
 }
 
@@ -174,10 +175,11 @@ thread_store_token :: proc(ctx: rawptr, token: threads.Token_Result) -> bool {
 	save := (^Thread_Token_Sink)(ctx)
 	policy := save.policy
 	expiry: i64
-	if token.expires_in > 0 {
-		now := thread_now(nil)
-		if now <= 0 || token.expires_in > u64(max(i64)-now) {return false}
-		expiry = now + i64(token.expires_in)
+	if policy.credential == .Bearer {
+		proven: bool
+		expiry, proven = threads.verified_expiry(save.provider,
+			{policy.issuer, policy.subject, policy.client, policy.scopes}, token.access)
+		if !proven {return false}
 	}
 	_, status := accounts.login(&save.state.env, policy^, {subject = policy.subject, scopes = policy.scopes,
 		client_id = policy.client, access = token.access, expires_at = expiry}, save.observed)
@@ -207,17 +209,23 @@ thread_private_command :: proc(state: ^Thread_Host, call: spec.Invocation, out: 
 	if !valid {return 0, .Invalid}
 	fields: string
 	#partial switch call.id {
-	case .Auth_Url: fields = "pinned-redirect,role,code-verifier"
+	case .Auth_Url: fields = "role,code-verifier"
 	case .Webhook_Verify: fields = "verify-token"
 	case .Token_Debug: fields = "input-token"
-	case .Oauth_Exchange: fields = "pinned-redirect,code-verifier,code,client-secret,app-account"
+	case .Oauth_Exchange: fields = "code-verifier,code,client-secret,app-account"
 	case .Token_Long_Lived: fields = "short-lived-token,client-secret,app-account"
 	case .Token_Refresh: fields = "app-account"
 	case .App_Token: fields = "client-secret"
 	case: return 0, .Invalid
 	}
 	if !thread_shape(packet, fields) {return 0, .Invalid}
-	input := threads.Private_Input{redirect = thread_private_text(packet, "pinned-redirect"), role = thread_private_text(packet, "role")}
+	input := threads.Private_Input{role = thread_private_text(packet, "role")}
+	pin: [4096]u8
+	if call.id == .Auth_Url || call.id == .Oauth_Exchange {
+		pinned, read := thread_redirect_pin(state.root, call.account, call.operands.values[.Client_Id], pin[:])
+		if !read {return 0, .Denied}
+		input.redirect = pinned
+	}
 	defer secret.destroy(&input.code)
 	defer secret.destroy(&input.verifier)
 	defer secret.destroy(&input.client_secret)
@@ -256,9 +264,9 @@ thread_private_command :: proc(state: ^Thread_Host, call: spec.Invocation, out: 
 		provider.app, provider.client = accounts.lease_secret(&app_lease), accounts.binding_identity(&app).client
 		if provider.client != policy.client {return 0, .Denied}
 	}
-	state.env.provider = {&provider, threads.provider_verify, nil}
+	state.env.provider = {&provider, threads.provider_verify, threads.provider_refresh}
 	defer state.env.provider = {}
-	sink := Thread_Token_Sink{state, &policy, {summary.state, summary.generation, summary.login}}
+	sink := Thread_Token_Sink{state, &policy, &provider, {summary.state, summary.generation, summary.login}}
 	n, category := threads.credentials(&state.host, call, input, thread_store_token, &sink, out, a)
 	if category == .Complete {return copy(out, "Threads credential stored privately\n"), category}
 	return n, category
@@ -311,4 +319,34 @@ thread_inspect_at :: proc(parent: posix.FD, input: string) -> int {
 	n, ok := threads.webhook({id = .Webhook_Parse}, bytes, nil, nil, true, out[:], context.allocator)
 	if !ok {return 2}
 	return help_write(string(out[:n]))
+}
+
+// Pin files are provisioned independently of the credential request. Their
+// exact contents are two lines: the application client and redirect URI.
+@(private)
+thread_redirect_pin :: proc(root: posix.FD, alias, wanted_client: string, out: []u8) -> (string, bool) {
+	if !spec.alias(alias) {return "", false}
+	dir := thread_private_dir(root, "thread-input", false)
+	if dir < 0 {return "", false}
+	leaf: [80]u8
+	n := copy(leaf[:], alias)
+	copy(leaf[n:], ".redirect")
+	fd := posix.openat(dir, cstring(&leaf[0]), {.NOFOLLOW, .CLOEXEC, .NONBLOCK})
+	if fd < 0 {_ = posix.close(dir); return "", false}
+	info: posix.stat_t
+	size: int
+	read := false
+	if journal.private_input_stat(fd, &info) && info.st_size > 0 && info.st_size <= i64(len(out)) {
+		size = int(info.st_size)
+		read = journal.read_open(fd, out[:size])
+	}
+	closed := posix.close(fd) == .OK
+	parent_closed := posix.close(dir) == .OK
+	if !read || !closed || !parent_closed {return "", false}
+	client, rest, found := spec.split_once(string(out[:size]), "\n")
+	redirect, tail, ended := spec.split_once(rest, "\n")
+	if !found || !ended || tail != "" || client != wanted_client || !threads.redirect_valid(redirect) {
+		return "", false
+	}
+	return redirect, true
 }

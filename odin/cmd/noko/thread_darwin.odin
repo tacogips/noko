@@ -25,8 +25,6 @@ thread_cli_register :: proc "contextless" () {
 }
 
 @(private)
-
-@(private)
 thread_family_help :: proc(args: []string) -> (int, bool) {
 	if len(args) != 3 || args[0] != spec.FAMILY {return 0, false}
 	switch args[1] {
@@ -203,6 +201,13 @@ thread_local :: proc(command: string) -> int {
 thread_standalone :: proc(call: spec.Invocation) -> int {
 	a := context.allocator
 	entry := spec.row(call.id)
+	if entry.mode == .Object || entry.mode == .Collection || entry.mode == .Effect {
+		arena: mem.Dynamic_Arena
+		mem.dynamic_arena_init(&arena, a, a)
+		_, fits := threads.build_wire(call.id, call.operands, nil, mem.dynamic_arena_allocator(&arena))
+		mem.dynamic_arena_destroy(&arena)
+		if !fits {return service_error("noko: Threads request exceeds its wire bounds\n", 2)}
+	}
 	buffer_size := spec.RESPONSE_BYTES + 1 if entry.mode == .Object || entry.mode == .Collection else spec.WIRE_BYTES + 256
 	if entry.mode == .File {buffer_size = spec.WEBHOOK_BYTES * 2}
 	output, err := make([]u8, buffer_size, a)
@@ -217,7 +222,12 @@ thread_standalone :: proc(call: spec.Invocation) -> int {
 	n: int
 	outcome: effects.Outcome
 	if call.id == .Auth_Url {
-		n, outcome.category = thread_private_command(nil, call, output, a)
+		root, status := approot.open(os.get_env("HOME", context.temp_allocator), .App, false)
+		if status != .Ready {return 3}
+		state.root = posix.FD(root)
+		state.effect.deadline = time.tick_add(time.tick_now(), 120*time.Second)
+		n, outcome.category = thread_private_command(&state, call, output, a)
+		if posix.close(state.root) != .OK {return 1}
 	} else {
 		open_journal := entry.mode == .Effect || entry.mode == .File
 		if !thread_open(&state, false, open_journal, call.mode == .Preview || entry.mode == .File, nil, a) {
