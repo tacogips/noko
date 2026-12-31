@@ -296,6 +296,27 @@ render_view_json :: proc(b: ^Builder, v: View) {
 		calls := v.calls // a parameter is not addressable
 		bput(b, string(calls[:v.calls_n]))
 	}
+	if v.watch_on {
+		bput(b, ",\"watch\":{\"nudges\":\"")
+		bput_u64(b, u64(v.watch_nudges))
+		bput(b, "\",\"restarts\":\"")
+		bput_u64(b, u64(v.watch_restarts))
+		bput(b, "\",\"usage\":{\"launched\":\"")
+		bput_u64(b, u64(v.watch_usage.launched))
+		bput(b, "\",\"pending\":\"")
+		bput_u64(b, u64(v.watch_usage.pending))
+		bput(b, "\",\"reported\":\"")
+		bput_u64(b, u64(v.watch_usage.reported))
+		bput(b, "\",\"unreported\":\"")
+		bput_u64(b, u64(v.watch_usage.unreported))
+		bput(b, "\",\"zero\":\"")
+		bput_u64(b, u64(v.watch_usage.zero))
+		bput(b, "\",\"unitsNano\":\"")
+		bput_u64(b, v.watch_usage.units_nano)
+		bput(b, "\",\"complete\":")
+		bput(b, "true" if v.watch_usage.complete else "false")
+		bput(b, "}}")
+	}
 	bput(b, "}\n")
 }
 

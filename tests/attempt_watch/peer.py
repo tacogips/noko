@@ -43,7 +43,10 @@ def main():
     thread = receive("thread/start")
     assert thread["params"]["model"] == case["model"]
     assert thread["params"]["ephemeral"]
-    result(thread, {"thread": {"id": thread_id}})
+    assert thread["params"]["sandbox"] == "read-only"
+    assert thread["params"]["approvalPolicy"] == "never"
+    result(thread, {"thread": {"id": thread_id}, "sandbox": "read-only",
+                    "approvalPolicy": "never"})
     turn = receive("turn/start")
     assert turn["params"]["threadId"] == thread_id
     text = turn["params"]["input"][0]["text"]

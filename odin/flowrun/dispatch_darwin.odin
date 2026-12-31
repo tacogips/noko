@@ -169,7 +169,17 @@ steer_job :: proc(ctx: rawptr) -> ^Job {
 @(private)
 steer_observed :: proc(ctx: rawptr, binding: adapter.Codex_Steer_Binding) {
 	job := steer_job(ctx)
-	if job != nil && job.steer.observe != nil {job.steer.observe(job.steer.ctx, binding)}
+	if job == nil || job.steer.observe == nil {return}
+	// A live binding is published only after the peer has acknowledged both
+	// thread/start and turn/start. A quiet turn may never send a text event.
+	// Share the same once-only start latch with the first event callback.
+	if binding != 0 {
+		switch job_start_accept(job, (^Start_Bind)(ctx).token) {
+		case .Emitted, .Repeated:
+		case .Stale, .Not_Armed: return
+		}
+	}
+	job.steer.observe(job.steer.ctx, binding)
 }
 
 @(private)

@@ -46,7 +46,7 @@ def exited(pid):
 
 def make_plan(items, window):
     nodes = [{"id": "seed", "kind": "literal", "text": "begin"},
-             {"id": "work", "kind": "agent"}]
+             {"id": "work", "kind": "agent", "agentSandbox": "read-only"}]
     steps = [{"id": "start", "nodeId": "seed"},
              {"id": "each", "nodeId": "work"}]
     target = {"kind": "local", "toStepId": "each"}
@@ -159,9 +159,11 @@ class Case:
         for attempt in range(2):
             rc, status = self.run(binary, "status", f"status-{attempt}")
             require(rc == 0 and status["digest"] == view["digest"], "reopen changed the head")
+            require(status["watch"] == view["watch"], "reopen changed watch accounting")
         rc, resumed = self.run(binary, "resume", grant=True)
         require((rc == 0) == (view["terminal"]["cause"] == "succeeded") and
                 resumed["digest"] == view["digest"], "terminal resume changed the head")
+        require(resumed["watch"] == view["watch"], "terminal resume changed watch accounting")
         for path in self.store.rglob("*"):
             if path.is_file() and path.name != "watch-prompt":
                 require(self.prompt.encode() not in path.read_bytes(), "private nudge text in the store")
