@@ -90,7 +90,7 @@ class Fixture:
                 {"id": "reply", "nodeId": "reply"},
             ],
         })
-        self.call("workflow", "register", str(self.workflow))
+        self.call("workflow", "register", self.workflow.name)
         shown = json.loads(self.call("workflow", "catalog", "show", "reply-fixture"))
         origin, _, sequence = shown["snapshot"].rpartition("/")
         source = {"id": "src", "kind": platform, "base_url": f"https://{HOST}",
@@ -314,7 +314,7 @@ def observation_only(root, cli, runner, pki):
     put(workflow, {"format": "noko-local-v1", "id": "observe", "entryStepId": "s",
                    "nodes": [{"id": "literal", "kind": "literal", "text": "Observed"}],
                    "steps": [{"id": "s", "nodeId": "literal"}], "transitions": []})
-    f.call("workflow", "register", str(workflow))
+    f.call("workflow", "register", workflow.name)
     config = f.events / "events.json"
     definition = json.loads(config.read_bytes())
     definition["rules"].append({"id": "observe", "source": "src", "workflow": "observe", "input_template": {}})

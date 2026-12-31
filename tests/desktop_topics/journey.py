@@ -176,7 +176,7 @@ def set_up(world):
                    "--generation", str(world.generation), "--job-rights", "history,fire", "<fixture launch grant>"])
     with serve(world, look_boundary - 9, rights="history,fire", kind="look-around") as server:
         wait_until("settled look-around", lambda: any(row["stage"] == "Finished" and row["occurrence"] == look
-                   for row in world.jobs("history", kind="look-around", limit=100)["items"]), seconds=20)
+                   for row in world.jobs("history", "--limit", 100, kind="look-around")["items"]), seconds=20)
         require(server.process.poll() is None, "the look-around clock ended before shutdown")
     evidence(world.box.logs.parent, "look-around-clock", exit=server.process.returncode, log=str(server.log.resolve()),
              argv=[str(world.driver), "events", "serve", *map(str, world.scope(service=True, kind="look-around")),
@@ -184,7 +184,7 @@ def set_up(world):
     for i, occurrence in enumerate(upkeep, start=21):
         world.jobs("feedback", "--occurrence", occurrence, "--rating", "too-frequent", request=i)
     world.jobs("feedback", "--occurrence", look, "--rating", "too-frequent", kind="look-around", request=31)
-    first = world.jobs("history", limit=1)
+    first = world.jobs("history", "--limit", 1)
     require(first["cursor"], "the CLI fixture has no cursor")
     world.jobs("history", "--cursor", first["cursor"], kind="look-around", status=(1, 2))
     world.jobs("suggestions", "--cursor", first["cursor"], status=(1, 2))
@@ -330,7 +330,7 @@ def history_rows(session, world, kind, tab):
     session.choose(tab, key(SIDE))
     cursor, pages = None, 0
     while True:
-        page = world.jobs("history", *("--cursor", cursor) if cursor else (), kind=kind, limit=PAGE)
+        page = world.jobs("history", "--limit", PAGE, *("--cursor", cursor) if cursor else (), kind=kind)
         rows = page["items"]
         require(rows, "history fixture has an empty page", kind)
         first = f"Sequence {rows[0]['sequence']}, occurrence {rows[0]['occurrence']}"
@@ -367,7 +367,7 @@ def history_rows(session, world, kind, tab):
 
 def suggestions(session, world, kind, tab):
     session.choose(tab, key(SIDE))
-    rows = world.jobs("suggestions", kind=kind, limit=PAGE)["items"]
+    rows = world.jobs("suggestions", "--limit", PAGE, kind=kind)["items"]
     require(rows, "test fixture has no pending suggestions", kind)
     expected_heads = {f"Suggestion {row['suggestion']}, feedback {row['feedback']}, occurrence {row['occurrence']}"
                       for row in rows}

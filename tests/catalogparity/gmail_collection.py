@@ -22,7 +22,7 @@ for folder in ("scripts", "odin/catalog", "tests/connector_base",
                "tests/provider_transport/loopback_tls", "tests/gmail_read"):
     sys.path.insert(0, str(ROOT / folder))
 
-from check_modes import tool
+import check_modes
 from fixture_fds import fd_env, fixture_fds
 from check import (GMAIL, GOOGLE, GMAIL_SCOPE, PROFILE_TARGET, attachment_target,
                    detail_target, json_reply, list_target, bearer)
@@ -398,7 +398,7 @@ def compile_fixture(stage_dir, binary, log, env, mutant=False):
     cmd = stage(stage_dir, mutant)
     with log.open("wb") as trace:
         try:
-            result = subprocess.run(["odin", "build", cmd, *VET, tool(), "-define:RUNHOST_DRIVER=true",
+            result = subprocess.run(["odin", "build", cmd, *VET, check_modes.tool(), "-define:RUNHOST_DRIVER=true",
                                      f"-out:{binary}"], cwd=ROOT, env=env, stdout=trace,
                                     stderr=subprocess.STDOUT, timeout=180)
         except subprocess.TimeoutExpired:
