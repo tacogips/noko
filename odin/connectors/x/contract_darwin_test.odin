@@ -3,12 +3,14 @@ package x
 import "base:runtime"
 import "core:mem"
 import "core:testing"
+import "core:time"
+import journal "../intentstore"
 import sa "../socialauth"
 import soc "../soceffects"
 import "spec"
 
 @(test)
-x_input_parse_legacy_and_refuse_unwired_rules :: proc(t: ^testing.T) {
+x_input_parse_legacy_and_gate_rule_validation :: proc(t: ^testing.T) {
 	scratch: mem.Dynamic_Arena
 	mem.dynamic_arena_init(&scratch, context.allocator, context.allocator)
 	defer mem.dynamic_arena_destroy(&scratch)
@@ -24,10 +26,34 @@ x_input_parse_legacy_and_refuse_unwired_rules :: proc(t: ^testing.T) {
 	_, live_grant := parse(legacy, a)
 	legacy[4] = "rules.validate"
 	_, validate_grant := parse(legacy, a)
-	_, validate_read := parse(legacy[:9], a)
-	testing.expect(t, !live_grant && !validate_grant && !validate_read)
+	testing.expect(t, !live_grant && !validate_grant)
+	validation, validate_read := parse(legacy[:9], a)
+	if !testing.expect(t, validate_read) {return}
+	testing.expect_value(t, validation.id, spec.ID.update_stream_rules)
+	testing.expect_value(t, validation.verb, Verb.Read)
+	testing.expect_value(t, validation.primary, spec.Right{76, "rules.validate"})
+	testing.expect_value(t, validation.approval, soc.Approval{})
+	wire, built := operation_wire(&validation, spec.ORIGIN, "", a)
+	testing.expect(t, built && wire.method == .POST)
+	testing.expect_value(t, wire.target, "/2/tweets/search/stream/rules?dry_run=true")
+	testing.expect_value(t, string(wire.body), `{"add":[{"value":"fixture"}]}`)
+
+	account: sa.Env
+	env := Environment{account = &account, origin = validation.origin, credential = validation.credential}
+	out: [512]u8
+	code, denied := execute(&env, validation, out[:], a)
+	testing.expect(t, code == 2 && denied.category == .Denied && denied.written == 0)
+	forged := validation
+	forged.primary = spec.Right{41, "update_stream_rules"}
+	invalid_code, invalid := execute(&env, forged, out[:], a)
+	testing.expect(t, invalid_code == 2 && invalid.category == .Invalid && invalid.written == 0)
+
+	legacy[6] = `{"addJSON":"[{\"value\":\"fixture\"}]","dryRun":false}`
+	_, wrong_live_plan := parse(legacy, a)
+	testing.expect(t, !wrong_live_plan)
 	legacy[0] = "rules.validate"
-	_, right_as_op := parse(legacy, a)
+	legacy[6] = `{"addJSON":"[{\"value\":\"fixture\"}]","dryRun":true}`
+	_, right_as_op := parse(legacy[:9], a)
 	testing.expect(t, !right_as_op)
 }
 
@@ -100,14 +126,55 @@ x_input_parses_local_bytes_and_pins_the_digest_discriminator :: proc(t: ^testing
 	_, competing := decode_local_arguments(.digest, `{"input":{"operation":"no-digest-output"}}`, transmute([]u8)raw, a)
 	testing.expect(t, !swapped && !wrong_alias && !activated && !competing)
 
-	account: sa.Env
-	env := Environment{account = &account, origin = .X, credential = .Bearer}
-	cmd.origin, cmd.credential = env.origin, env.credential
+	testing.expect(t, cmd.origin == .Invalid && cmd.credential == .Invalid)
+	env := Environment{}
 	out: [512]u8
 	code, denied := execute(&env, cmd, out[:], a)
 	testing.expect_value(t, code, 2)
-	testing.expect_value(t, denied.category, soc.Category.Invalid)
+	testing.expect_value(t, denied.category, soc.Category.Denied)
 	testing.expect_value(t, denied.written, 0)
+}
+
+@(test)
+x_input_digest_execute_requires_exact_local_grant_and_valid_payload :: proc(t: ^testing.T) {
+	scratch: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&scratch, context.allocator, context.allocator)
+	defer mem.dynamic_arena_destroy(&scratch)
+	digest_test_dir(t, mem.dynamic_arena_allocator(&scratch), proc(t: ^testing.T, a: mem.Allocator, root: File_Root) {
+		env := Environment{effects = {dir = root.root, deadline = time.tick_add(time.tick_now(), 30*time.Second),
+			live = proc(_: rawptr) -> bool {return true}, wall_seconds = proc(_: rawptr) -> i64 {return 1000}}}
+		argv := []string{"digest", "--account", "reader", "--grant", "digest", "--related-grant",
+			"digest.no-digest-output@reader", "--select", "payload"}
+		raw :: `{"operation":"no-digest-output","upstream":[{"output":{"payload":{"persisted":true,"maxFetchedPostId":"42"}}}]}`
+		cmd, parsed := parse_input(argv, transmute([]u8)string(raw), a)
+		if !testing.expect(t, parsed) {return}
+		out: [4096]u8
+		code, result := execute(&env, cmd, out[:], a)
+		testing.expect(t, code == 2 && result.category == .Denied && result.written == 0)
+
+		policy :: `{"version":"1","rights":["digest","digest.no-digest-output"],"inputBytes":4096,"outputBytes":4096,"seconds":30}`
+		saved := journal.create_once(root.root, "x-local-reader.json", transmute([]u8)string(policy))
+		if !testing.expect_value(t, saved, journal.Publication.Durable) {return}
+		code, result = execute(&env, cmd, out[:], a)
+		if !testing.expect(t, code == 0 && result.category == .Complete && result.written > 0) {return}
+		doc, decoded := decode_input_json(string(out[:result.written]), a)
+		if !testing.expect(t, decoded) {return}
+		testing.expect_value(t, collect_str(doc, "status"), "no_digest")
+		testing.expect_value(t, collect_str(doc, "maxFetchedPostId"), "42")
+		persisted, has_persisted := member_kind(doc, "persisted", .Bool)
+		send, has_send := member_kind(doc, "shouldSendTelegram", .Bool)
+		testing.expect(t, has_persisted && persisted.flag && has_send && !send.flag)
+
+		invalid_raw :: `{"operation":"no-digest-output","nowIso":"bad-date"}`
+		invalid, accepted := parse_input(argv, transmute([]u8)string(invalid_raw), a)
+		if !testing.expect(t, accepted) {return}
+		code, result = execute(&env, invalid, out[:], a)
+		testing.expect(t, code == 2 && result.category == .Invalid && result.written == 0)
+
+		cmd.origin, cmd.credential = .X, .Bearer
+		code, result = execute(&env, cmd, out[:], a)
+		testing.expect(t, code == 2 && result.category == .Denied && result.written == 0)
+	})
 }
 
 @(test)

@@ -2,7 +2,13 @@ package x
 
 import "core:mem"
 import "core:slice"
+import "core:strings"
+import "core:sys/posix"
 import "core:testing"
+import "core:time"
+import auth "../auth"
+import sa "../socialauth"
+import "../secret"
 import soc "../soceffects"
 import "spec"
 import tr "../../taskreconcile"
@@ -457,11 +463,19 @@ x_collect_cache_masks_failed_pages_and_reports_uncertain_sync :: proc(t: ^testin
 		ids = {"42"}, cache_status = .Persisted}
 	cache_args := []string{"--related-grant", "cache.author.read@xr", "--related-grant", "cache.author.write@xr",
 		"--related-grant", "cache.usage.read@xr", "--related-grant", "cache.usage.write@xr"}
+	path_args := []string{"--read-grant", "/fixture/author.json", "--read-grant", "/fixture/usage.json",
+		"--create-grant", "/fixture/author.json", "--create-grant", "/fixture/usage.json"}
 	base: [dynamic]string
 	base.allocator = a
 	if _, e := append(&base, ..COLLECT_LOOKUP_ARGS); e != nil {testing.fail(t); return}
 	if _, e := append(&base, ..cache_args); e != nil {testing.fail(t); return}
 	raw :: `{"userCache":true,"usageCache":true,"usageScope":"offline","options":{"mode":"lookup","expectedHandle":"owner","expectedAccount":"9","ids":["42"]}}`
+	missing_paths := slice.concatenate([][]string{base[:], {"--plan"}}, a)
+	_, accepted := parse_input(missing_paths, transmute([]u8)string(raw), a)
+	testing.expect(t, !accepted)
+	// This adapter simulates storage after admission. The native plan below
+	// exercises custody separately with a real private cache directory.
+	if _, e := append(&base, ..path_args); e != nil {testing.fail(t); return}
 	plan_args := slice.concatenate([][]string{base[:], {"--plan"}}, a)
 	_, planned := collect_fixture_run(&f, raw, plan_args, a)
 	testing.expect_value(t, planned.category, soc.Category.Complete)
@@ -487,6 +501,104 @@ x_collect_cache_masks_failed_pages_and_reports_uncertain_sync :: proc(t: ^testin
 	testing.expect_value(t, f.commits, 1)
 	cache, _ = soc.json_member(body, "cacheStatus")
 	testing.expect_value(t, collect_str(cache, "author"), "uncertain")
+}
+
+@(test)
+x_collect_author_cache_plan_requires_exact_private_binding :: proc(t: ^testing.T) {
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena, context.allocator, context.allocator)
+	defer mem.dynamic_arena_destroy(&arena)
+	digest_test_dir(t, mem.dynamic_arena_allocator(&arena), proc(t: ^testing.T, a: mem.Allocator, root: File_Root) {
+		name, allocated := strings.clone_to_cstring(root.path, a)
+		if !testing.expect(t, allocated == nil) {return}
+		resolved: [posix.PATH_MAX]u8
+		canonical := posix.realpath(name, raw_data(resolved[:]))
+		if !testing.expect(t, canonical != nil) {return}
+		private_mode := posix.mode_t{.IRUSR, .IWUSR, .IXUSR}
+		if !testing.expect(t, posix.mkdirat(root.root, "cache", private_mode) == .OK) {return}
+		dir := posix.openat(root.root, "cache", {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
+		if !testing.expect(t, dir >= 0) {return}
+		defer testing.expect(t, posix.close(dir) == .OK)
+		if !testing.expect(t, posix.fchmod(dir, private_mode) == .OK) {return}
+		cache_root, cache_err := strings.concatenate({string(canonical), "/cache"}, a)
+		path, path_err := strings.concatenate({cache_root, "/author.json"}, a)
+		other_path, other_err := strings.concatenate({cache_root, "/other.json"}, a)
+		store_path, store_err := strings.concatenate({string(canonical), "/credentials"}, a)
+		if !testing.expect(t, cache_err == nil && path_err == nil && other_err == nil && store_err == nil) {return}
+
+		raw :: `{"userCache":true,"options":{"mode":"lookup","expectedHandle":"owner","expectedAccount":"9","ids":["42"]}}`
+		argv := []string{"collect", "--account", "xr", "--grant", "collect", "--select", "payload",
+			"--related-grant", "account_me@xr", "--related-grant", "posts@xr", "--related-grant", "cache.author.read@xr",
+			"--related-grant", "cache.author.write@xr", "--plan", "--read-grant", path, "--create-grant", path}
+		cmd, parsed := parse_input(argv, transmute([]u8)string(raw), a)
+		if !testing.expect(t, parsed) {return}
+		argv[len(argv)-1] = other_path
+		_, mismatched := parse_input(argv, transmute([]u8)string(raw), a)
+		testing.expect(t, !mismatched)
+		argv[len(argv)-3] = other_path
+		unbound, parsed_unbound := parse_input(argv, transmute([]u8)string(raw), a)
+		if !testing.expect(t, parsed_unbound) {return}
+
+		store, opened := auth.open(store_path, true)
+		if !testing.expect(t, opened == .Ok) {return}
+		defer auth.close(&store)
+		live :: proc(_: rawptr) -> bool {return true}
+		now :: proc(_: rawptr) -> i64 {return 1000}
+		deadline := time.tick_add(time.tick_now(), 30*time.Second)
+		calls := 0
+		accounts := sa.Env{store = &store, owner = "local", catalog = catalog, scopes_allow = scopes_allow,
+			now = now, gate = {live = live, active = live, deadline = deadline},
+			provider = {ctx = &calls, verify = proc(ctx: rawptr, identity: sa.Identity, kind: sa.Credential_Kind,
+			                          access: secret.Secret, expires: i64) -> bool {
+				(cast(^int)ctx)^ += 1
+				return identity.issuer == "https://api.x.com" && identity.subject == "9" &&
+				       identity.client == "fixture" && kind == .Bearer &&
+				       secret.expose(access) == "synthetic-x-cache-fixture" && expires == 2000
+			}}}
+		token, made := secret.make_secret("synthetic-x-cache-fixture")
+		if !testing.expect(t, made) {return}
+		defer secret.destroy(&token)
+		collect_target, collect_ok := collection_policy_target({"42"}, nil, a)
+		posts := collection_read_command(cmd, {kind = .posts, ids = {"42"}})
+		post_target, posts_ok := target_selector(posts, a)
+		cache_target, cache_ok := collection_cache_target(path, "author", a)
+		if !testing.expect(t, collect_ok && posts_ok && cache_ok) {return}
+		targets := []string{"", collect_target, post_target, cache_target}
+		slice.sort(targets)
+		scopes :: "tweet.read users.read"
+		policy := sa.Policy{version = 1, profile = .X_Reader, origin = .X, credential = .Bearer,
+			account = "xr", owner = "local", issuer = "https://api.x.com", subject = "9", client = "fixture",
+			scopes = scopes, rights = {right_of(.account_me), {79, "cache.author.read"}, {80, "cache.author.write"},
+				right_of(.collect), right_of(.posts)}, targets = targets, roots = {"", cache_root},
+			limits = {request_bytes = COLLECT_AUTHOR_CACHE_BYTES, response_bytes = spec.MAX_JSON_BYTES,
+				file_bytes = COLLECT_AUTHOR_CACHE_BYTES, requests = 2, seconds = 30}}
+		_, logged := sa.login(&accounts, policy, {subject = "9", scopes = scopes, client_id = "fixture",
+			access = token, expires_at = 2000}, {})
+		if !testing.expect(t, logged == .Ok && calls == 1) {return}
+
+		key := soc.Digest{0 = 1}
+		env := Environment{account = &accounts, origin = .X, credential = .Bearer,
+			effects = {dir = root.root, key = &key, deadline = deadline, live = live, wall_seconds = now}}
+		out: [4096]u8
+		wrong_credential := cmd
+		wrong_credential.credential = .OAuth1
+		for refused in ([2]Command{unbound, wrong_credential}) {
+			code, result := execute(&env, refused, out[:], a)
+			testing.expect(t, code == 2 && result.category == .Denied && result.written == 0 && result.intent == {})
+		}
+		if !testing.expect(t, posix.fchmod(dir, private_mode + {.IROTH}) == .OK) {return}
+		code, denied := execute(&env, cmd, out[:], a)
+		testing.expect(t, code == 2 && denied.category == .Denied && denied.written == 0 && denied.intent == {})
+		if !testing.expect(t, posix.fchmod(dir, private_mode) == .OK) {return}
+		plan_code, plan := execute(&env, cmd, out[:], a)
+		testing.expect(t, plan_code == 0 && plan.category == .Complete && plan.durable && plan.intent != {} && plan.written > 0)
+		info: posix.stat_t
+		testing.expect(t, posix.fstatat(dir, "author.json", &info, {.SYMLINK_NOFOLLOW}) != .OK && posix.errno() == .ENOENT)
+		env.effects.deadline = time.tick_now()
+		expired_code, expired := execute(&env, cmd, out[:], a)
+		testing.expect(t, expired_code == 2 && expired.category == .Denied && expired.written == 0 && expired.intent == {})
+		testing.expect_value(t, calls, 1)
+	})
 }
 
 @(test)
