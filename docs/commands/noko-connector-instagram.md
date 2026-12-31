@@ -1,47 +1,68 @@
 # Instagram native connector
 
-Use `noko connector instagram --help --operations` for the canonical
-operation names, exact grants and bounds. Use
-`noko connector instagram OP --help --operation` for one operation.
-Word selectors such as `media list` still require the canonical
-`--grant media.list`.
+Use `noko connector instagram --help --operations` for canonical operation
+names, grants and bounds, or `noko connector instagram OP --help --operation`
+for one operation. Word selectors such as `media list` require the same
+canonical `--grant media.list`.
 
 ## Accounts and rights
 
-Choose an explicit `--account` alias and `--login facebook` or
-`--login instagram`. The hosts are `graph.facebook.com` and
-`graph.instagram.com` respectively, both on Graph API v26.0.
-`--target-account` identifies the provider account independently of the
-local alias. The account, login, operation, target and file root must be
-allowed by the installed policy. Resource-specific requests also check the
-owner's exact policy target.
+Choose a local `--account` alias and `--login facebook` or
+`--login instagram`. Each pins its corresponding Graph host
+(`graph.facebook.com` or `graph.instagram.com`) at API v26.0.
+`--api-version` accepts `26.0` and `v26.0`. Use one of
+`--target-account` and `--account-id` for the provider account. The
+installed policy must allow the operation, target, resource and file root.
+The account alias and provider account have separate meanings.
 
-The shared account commands accept `--role facebook:reader`,
-`facebook:writer`, `reader`, `writer`, `oembed` or `webhook`.
-Account provisioning requires an installed private login channel that
-verifies the provider identity, client and scopes. The local host can open
-existing bound credentials. Refresh requires an installed provider refresh
-callback. Use `config validate` and `doctor --offline` to check local
-operation configuration. These checks perform no remote authorization.
+Select `facebook:reader`, `facebook:writer`, `reader`, `writer`,
+`oembed` or `webhook` with `auth login --account ALIAS --role ROLE`.
+Use `auth status` and `auth logout` with the same account and role.
+Rotation requires another explicit, independently verified import.
+
+Under the private application directory `~/.noko/nokoapp/instagram`,
+provision `imports/ALIAS/policy`, `access`, `expires-at` and
+`attestation`. The files must be single-link 0600 files in current-owner
+0700 directories. Use canonical socialauth policy bytes, the exact access
+bytes and a decimal Unix expiration. The credential authority must
+explicitly attest any nonexpiring import, encoded as expiry zero.
+Import checks the selected role, audience, subject, client, rights and
+scopes. Actual credential use also verifies the signed attestation and
+current account generation. Preview and saved binding use policy metadata.
+
+The deployment owner provisions three independent raw 32-byte Ed25519
+public keys under `/Library/Application Support/Noko/instagram`
+as `credential.pub`, `features.pub` and `progress.pub`. The directory
+chain and pins must be root-owned and closed to non-root writers. The
+independent credential inspector verifies provider account records or
+the authorized application secret registry before signing. Signing keys
+stay with the authorities. See the private record formats in the
+[migration design](../migration/metacompletion.md#private-instagram-host).
+
+`config validate` checks the operation catalog. With
+`--account ALIAS --role ROLE` it inspects the corresponding local account
+status. `doctor --offline` checks the private host and the deployment pins.
 
 ```sh
 noko connector instagram media.list --account ir --grant media.list \
   --login instagram --target-account 123 --limit 2
 ```
 
-Pass the returned `paging.cursors.after` with `--after` or `--cursor`
-to request another page. Message paging is nested inside the conversation
-projection. Mention media accepts `--comments-after` and
-`--comments-limit` for embedded comments. oEmbed requires its feature and an
-independent application login with `--related-grant oembed.get@APP`.
+Request a further page with `paging.cursors.after` via `--after` or
+`--cursor`. Message paging uses the inner message projection. Mention
+media accepts `--comments-after` and `--comments-limit` for embedded
+comments. oEmbed requires a signed feature for the current reader binding
+and a distinct linked application credential with
+`--related-grant oembed.get@APP`. Messaging with `HUMAN_AGENT` or owned
+media also requires the matching signed feature. Store feature records at
+`features/K` using the lowercase hexadecimal binding digest. Re-login
+changes that binding.
 
 ## Writes and recovery
 
-Put private input files under the Instagram input root, normally
-`~/.noko/nokoapp/instagram/inputs`. Supply the exact relative path with
-both `--input` and `--read-grant`. The host checks a file's identity and
-digest before approval and again before a send. Use the preview to inspect
-the target, recipient, wire digest, file digest and expiration.
+Put input files under `~/.noko/nokoapp/instagram/inputs` and give their
+exact relative path to `--input` and `--read-grant`. The host checks file
+identity and digest before approval and before submission.
 
 ```sh
 noko connector instagram moderate.reply --account iw --grant moderate.reply \
@@ -50,45 +71,69 @@ noko connector instagram moderate.reply --account iw --grant moderate.reply \
 ```
 
 Repeat the operands and rights with `--apply ID --confirm DIGEST --yes`
-within five minutes. The optional `--issued` and `--expires` pair must
-match the reported timestamps if supplied. A receipt reports the confirmed
-phase and delivery category. Use the same alias, login and target with
-`--status ID` to reopen durable evidence. An unknown delivery does not
-authorize another submission.
+within five minutes. If supplied, `--issued` and `--expires` must both
+match the preview. Inspect a receipt with the original operation,
+`--account`, `--grant`, `--login`, target account and `--status ID`.
 
 Container creation, upload and publication require distinct approvals.
-`publish.create` accepts a Graph creation document. For a resumable Reel,
-use `{"media_type":"REELS","upload_type":"resumable"}` and retain the
-returned container ID and upload URI. Upload uses `--creation-id`, the
-exact `--uri`, `--offset`, `--predecessor` with the creation intent ID
-and an independent `--upload-account` with matching provider identity.
-The URI authority is `rupload.facebook.com`. The local predecessor reader
-accepts zero offset from authenticated creation evidence. Nonzero offset
-requires a host-provided, authenticated progress proof for the same file
-and session.
+For a resumable Reel, give `publish.create` an input such as
+`{"media_type":"REELS","upload_type":"resumable"}` and retain its returned
+container ID and upload URI. For `upload`, use that exact URI and
+`--creation-id`, the original video and `--offset 0`. Supply the create
+intent with `--predecessor`, the original writer alias with
+`--reader-account`, and `--reader-grant publish.create`. Supply a separate
+`--upload-account` with a rupload credential for the same Graph login,
+issuer, subject and client.
 
-Publish uses `--input` with `{"creation_id":"…"}` plus the same ID in
-`--creation-id`. Use `--predecessor` with the completed upload intent, or
-the completed creation intent for a nonresumable container. Supply the
-exact `--reader-account` and `--reader-grant` for the preceding operation.
-For local journal status, use the original writer alias and either
-`publish.create` or `upload` as appropriate.
+After interrupted upload, check status. A new tail requires an independent
+auditor to correlate `upload-v1-ID` and `upload-claim-v1-ID` with the
+provider's authenticated delivery evidence and confirm the attempt has
+settled with exclusive custody of the session. The auditor places its
+signed record at `progress/D`, where `D` is the lowercase hexadecimal
+claim digest. Use the interrupted upload intent as `--predecessor`,
+`--reader-grant upload` and the auditor's exact acknowledged offset with
+the same file, container, URI and aliases. Preview and apply this tail
+with a fresh approval while the proof is valid. Each claim can authorize
+one tail. If that tail is interrupted, its own claim needs a new proof.
+At end of file use status. A settled prefix leaves the original delivery
+outcome unknown.
+
+Publish with a matching `{"creation_id":"…"}` input and `--creation-id`.
+Supply a completed upload intent with `--reader-grant upload`, or a
+completed nonresumable create intent with `--reader-grant publish.create`.
+In both cases use the original writer alias for `--reader-account`.
 
 ## Webhooks and saved steps
 
-`webhooks.decode` checks `--signature` against the untouched raw file,
-using the separate webhook credential. Match `--input` with
-`--body-grant` and keep input within 1 MiB. Story insights and unknown
-changes retain their additional fields. Challenge verification accepts
-`--mode subscribe` and obtains the challenge and presented token through
-the private host callback. `webhooks.subscriptions` lists subscriptions.
-Writer operations `subscriptions.subscribe` and `subscriptions.delete`
-have separate approval and grants. Subscribe takes repeated `--field`
-with comments, mentions, messages, messaging_postbacks or story_insights.
+Provision separate single-purpose webhook aliases for challenge verification
+and body signatures. `webhooks.challenge --mode subscribe` reads a private
+anonymous pipe presented on FD 3. Its writer sends one UTF-8 JSON object
+with exactly these string fields and closes the pipe.
 
-The saved adapter uses the exact family operation and an object of literal
-operands. Use CLI operand spellings as keys and set `login`. An input
-reference is an object with `path`, `length` and `sha256`. Preview the
-ordinary saved node with its snapshot and step plus exact rights. Run with
-the connector-prefixed grants, approval and yes assertion. A family
-receipt remains distinct from the saved workflow's committed result.
+| Field | Value |
+| --- | --- |
+| `account`, `login`, `targetAccount` | The invoked alias, Graph login and provider account |
+| `mode` | `subscribe` |
+| `challenge` | The presented challenge, up to 4096 bytes |
+| `presentedToken` | The presented token, up to 16384 visible ASCII bytes |
+
+Keep the entire object within 131072 bytes. Supply its contents from the
+caller that received the challenge. The command compares the presented
+token with the currently leased expected token and emits the challenge
+alone on success.
+
+`webhooks.decode` authenticates the raw input, up to 1 MiB, before reading
+its JSON. Use `--signature sha256=…` and pass the same exact path to
+`--input` and `--body-grant`. Story insights and unknown event fields
+retain their additional data. `webhooks.subscriptions` lists subscriptions.
+The separately approved writer operations are `subscriptions.subscribe`
+and `subscriptions.delete`. Subscribe takes repeated `--field` with
+`comments`, `mentions`, `messages`, `messaging_postbacks` or
+`story_insights`.
+
+The saved adapter uses exact operation names and literal operands. Match
+CLI operand spellings and set `login`. An input reference contains
+`path`, `length` and `sha256`. Preview the saved node with the snapshot,
+step and exact rights. Run with connector-prefixed grants, approval and
+yes assertion. The saved workflow commits its own result alongside the
+family receipt.
