@@ -204,12 +204,12 @@ module launch {
 
   pure def sentState(q: State, outcome: str): State = {
     val sent = q.with("transfers", q.transfers + 1)
-    val next = if (q.route == "storagePut")
+    val afterCommit = if (q.route == "storagePut")
       sent.with("commits", q.commits + 1).with("result", "unknown")
           .with("effects", if (outcome == "partialEffect") 1 else 0)
       else sent
-    if (outcome != "sent") stop(next)
-    else next.with("phase", if (q.route == "dismiss") "prepare" else "reply")
+    if (outcome != "sent") stop(afterCommit)
+    else afterCommit.with("phase", if (q.route == "dismiss") "prepare" else "reply")
   }
 
   action request(check: str, outcome: str): bool = all {
@@ -226,9 +226,9 @@ module launch {
   }
 
   pure def committed(q: State, outcome: str): State = {
-    val next = q.with("commits", q.commits + 1).with("result", "unknown")
+    val afterCommit = q.with("commits", q.commits + 1).with("result", "unknown")
                 .with("effects", if (outcome == "partialEffect") 1 else q.effects)
-    if (outcome == "sent") next.with("phase", "reply") else stop(next)
+    if (outcome == "sent") afterCommit.with("phase", "reply") else stop(afterCommit)
   }
 
   action commit(check: str, outcome: str): bool = all {
