@@ -83,10 +83,10 @@ module x_digest_local {
   }
 
   action apply(i: Input, stale: bool): bool = {
-    val next = advance(s, i, stale)
+    val updatedState = advance(s, i, stale)
     all {
-      input' = i, s' = next,
-      noStale' = (next.swaps > s.swaps implies
+      input' = i, s' = updatedState,
+      noStale' = (updatedState.swaps > s.swaps implies
         (intent(s, i.writer).prior == s.version and intent(s, i.writer).generation == s.generation))
     }
   }

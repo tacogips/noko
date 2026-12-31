@@ -88,14 +88,14 @@ module x_collect_author {
     } else x
 
   action apply(i: Input, premature: bool): bool = {
-    val next = advance(s, i, premature)
+    val updatedState = advance(s, i, premature)
     all {
-      input' = i, s' = next,
-      noPremature' = (next.identity == s.identity and next.sinceId != s.sinceId
+      input' = i, s' = updatedState,
+      noPremature' = (updatedState.identity == s.identity and updatedState.sinceId != s.sinceId
         implies sealed(s, i)),
-      atomicPage' = (i.op != "open" and not(regular(s, i)) implies history(s) == history(next))
-        and (i.op == "page" and next.attempted > s.attempted and not(regular(s, i))
-          implies next.posts == s.posts and next.authorDeltas == s.authorDeltas)
+      atomicPage' = (i.op != "open" and not(regular(s, i)) implies history(s) == history(updatedState))
+        and (i.op == "page" and updatedState.attempted > s.attempted and not(regular(s, i))
+          implies updatedState.posts == s.posts and updatedState.authorDeltas == s.authorDeltas)
     }
   }
 

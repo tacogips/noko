@@ -21,6 +21,7 @@ theorem lookup_reserves (context metadata body : Nat) (nonempty : Bool)
   unfold lookupBody at h
   split at h
   · rename_i fits
+    dsimp only at h
     split at h
     · contradiction
     · rename_i room
@@ -278,7 +279,7 @@ theorem chosen_has_fetched_rank (ceiling : Nat) (rows : List Row) :
       simpa using (Nat.max_eq_left pick.2).symm
     · rename_i skip
       have le : digestRank ceiling r ≤ fetchedRank ceiling rest := by omega
-      exact (Nat.max_eq_right le).symm
+      exact ih.trans (Nat.max_eq_right le).symm
 
 def inWindow (start finish : Int) (created : Option Int) : Bool :=
   match created with
