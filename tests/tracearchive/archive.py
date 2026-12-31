@@ -83,7 +83,8 @@ RECORDINGS = {
     "kv_keep_expired": Recording("kv_keep_expired_mutant", "c2cff70d8d7f3296d810cf2b2f890700619c3034", 3,
                                  "kv_lease", route="examples/kv_lease"),
 }
-SKIPS = {r.path: f"{target} {r.reason}" for target, r in RECORDINGS.items() if r.reason}
+SKIPS = {r.path: f"verify:trace-archive requires {target} {r.reason}."
+         for target, r in RECORDINGS.items() if r.reason}
 ROUTES = {r.path: r.route for r in RECORDINGS.values() if r.route}
 VARS = {
     "gate_controller_spec": "st last result prev_mode prev_faults faulted steps".split(),

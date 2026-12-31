@@ -61,7 +61,7 @@ def codegen(run, label, cwd, package):
 def gate_build(run, label, cwd):
     binary = cwd / "out/replay"
     binary.parent.mkdir()
-    run.command(f"{label}-check", [run.odin, "check", GATE_REPLAY, *VET, ATTR, plain_mode()], cwd)
+    run.command(f"{label}-check", [run.odin, "check", GATE_REPLAY, *VET, ATTR], cwd)
     run.command(f"{label}-build", [run.odin, "build", GATE_REPLAY, f"-out:{binary}", plain_mode(), ATTR], cwd)
     require(binary.is_file() and os.access(binary, os.X_OK), f"{label}: missing native runner")
     return binary
