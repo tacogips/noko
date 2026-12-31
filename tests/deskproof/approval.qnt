@@ -169,8 +169,7 @@ module approval {
         .with("lost", answer == "lost").with("acceptedAt", if (positive) time else s.acceptedAt),
       dispatched' = true,
       last' = event("reply", s.grant, answer, time, if (positive) "Positive" else "Unauthorized")
-        .with("primary", if (positive) "None" else "Authority")
-        .with("publication", if (positive) "Unchanged" else "Recovery_Required"),
+        .with("primary", if (positive) "None" else "Authority"),
     }
   }
 

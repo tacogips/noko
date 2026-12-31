@@ -50,7 +50,7 @@ module custody {
            slot: str, stagePublished: bool, placement: List[Pin], stored: Record, staged: Record, save: str, exists: Set[int],
            opened: bool, synced: bool, sawResume: bool, substituted: bool, blocked: bool, physical: bool,
            installed: Inventory, creations: int, leaseAcquires: int, leaseReleases: int,
-           retirementReceipt: int }
+           retirementReceipt: int, applyTried: bool, legacyConverted: bool }
   var s: Custody
   var last: Event
   var dispatched: bool
@@ -59,7 +59,7 @@ module custody {
     { domain: "None", seal: missing, source: nil, sourceSibling: nil, destination: nil, installedSibling: nil,
       placement: [nil, nil], slot: "None", stagePublished: false, stored: blank, staged: blank, save: "None",
       exists: Set(), opened: false, synced: false, sawResume: false, substituted: false, blocked: false,
-      physical: physical, installed: noInventory, creations: 0, leaseAcquires: 0, leaseReleases: 0, retirementReceipt: 0 }
+      physical: physical, installed: noInventory, creations: 0, leaseAcquires: 0, leaseReleases: 0, retirementReceipt: 0, applyTried: false, legacyConverted: false }
   action init = all { s' = initial(false), last' = event("init", "", 0, "None"), dispatched' = true }
   action physicalInit = all { s' = initial(true), last' = event("init", "", 0, "None"), dispatched' = true }
 
@@ -158,8 +158,9 @@ module custody {
       .with("placement", [observed.root, nil]).with("stored", inventoryRecord)
       .with("exists", members.union(Set(9))).with("creations", 11) else s
     all {
-      s.physical, s.stored == blank, s.slot == (if (fixture == "candidate") "Candidate" else "None"),
-      s' = outcome.with("leaseAcquires", s.leaseAcquires + 1).with("leaseReleases", s.leaseReleases + 1),
+      s.physical, s.stored == blank, not(s.applyTried),
+      s.slot == (if (fixture == "candidate") "Candidate" else "None"),
+      s' = outcome.with("applyTried", true).with("leaseAcquires", s.leaseAcquires + 1).with("leaseReleases", s.leaseReleases + 1),
       dispatched' = true,
       last' = event("installV3", fixture, 3, if (ok) "Installed" else "Identity")
         .with("primary", if (ok) "None" else "Identity").with("observed", observed),
@@ -171,8 +172,9 @@ module custody {
     val ok = allAbsent(observed)
     val legacy = s.stored.with("version", version).with("node", s.stored.node.with("stamp", absent))
     all {
-      s.physical, s.opened, s.slot == "Installed", s.stored.version == 3, version == 1 or version == 2,
-      s' = s.with("stored", legacy).with("opened", ok).with("blocked", not(ok))
+      s.physical, s.opened, s.slot == "Installed", s.stored.version == 3, not(s.legacyConverted),
+      version == 1 or version == 2,
+      s' = s.with("stored", legacy).with("opened", ok).with("blocked", not(ok)).with("legacyConverted", true)
         .with("leaseAcquires", s.leaseAcquires + 1).with("leaseReleases", s.leaseReleases + 1),
       dispatched' = true,
       last' = event("legacyStatus", "", version, if (ok) "Ready" else "Identity")

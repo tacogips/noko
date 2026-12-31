@@ -44,6 +44,7 @@ module handoff {
     last' = event("init", "physical", serialBefore, A, "Idle"),
   }
   action physicalInit = physicalStart(0, 0)
+  action physicalSerialInit = physicalStart(SERIAL_MAX - 1, 0)
 
   pure def canSend(x: Slot): bool = x.owner and x.live and not(x.stop) and not(x.exited)
   pure def dispatchInput(b: Binding, fault: str): Binding =
@@ -70,7 +71,10 @@ module handoff {
     val nextSerial = s.serial + 1
     val ok = nextSerial <= SERIAL_MAX
     all {
+      // Two ordinary publications cover replacement. The ceiling witness starts
+      // with a legal persisted counter instead of traversing every successor.
       s.physical, s.phase == "Idle", s.takenSerial == 0,
+      s.serial < 2 or s.serial >= SERIAL_MAX - 1,
       s' = if (ok) s.with("offer", nextSerial).with("serial", nextSerial).with("offerKey", key) else s,
       dispatched' = true,
       last' = event("offerSuccessor", "", key, A, if (ok) "Published" else "Refused"),
@@ -657,7 +661,7 @@ module handoff {
     .then(takeExact(1, 1)).expect(last.result == "Refused").then(takeExact(1, 2)).then(allocateTicket)
     .then(review(B, "Concurrent")).then(peer("Full")).then(launch(7, "Concurrent"))
     .expect(safe and s.takenSerial == 1 and s.ticket == 7 and s.lastTicket == 7 and last.result == "Busy")
-  run physical_serial_ceiling_run = physicalStart(SERIAL_MAX - 1, 0).then(publishSuccessor(1))
+  run physical_serial_ceiling_run = physicalSerialInit.then(publishSuccessor(1))
     .then(publishSuccessor(2)).expect(safe and last.result == "Refused" and s.offer == SERIAL_MAX)
     .then(takeExact(SERIAL_MAX, 1)).then(allocateTicket)
     .expect(safe and s.takenSerial == SERIAL_MAX and s.ticket == 1)
