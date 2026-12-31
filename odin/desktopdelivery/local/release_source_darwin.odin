@@ -404,56 +404,113 @@ release_hold_evidence :: proc(r: ^Release_Source_Read, store: ^Directory, name: 
 release_read_locked :: proc(workspace: ^Workspace, store: ^Directory, e: ^Release_Source_Expected,
                              lease: Release_Source_Lease, r: ^Release_Source_Read, out: ^Release_Source,
                              build_name, stage_name, evidence_name: cstring) -> dd.Error {
-	if err := lease.current(lease.data); err != .None do return err
-	if err := release_custody(workspace, store, e, &r.cleanup); err != .None || r.cleanup != .None do return err
+	return release_read_locked_impl(workspace, store, e, lease, r, out, build_name, stage_name, evidence_name, nil, false)
+}
+
+@(private = "file")
+release_read_locked_impl :: proc(workspace: ^Workspace, store: ^Directory, e: ^Release_Source_Expected,
+                                  lease: Release_Source_Lease, r: ^Release_Source_Read, out: ^Release_Source,
+                                  build_name, stage_name, evidence_name: cstring,
+                                  io: ^Read_IO_Check, $checked: bool) -> dd.Error {
+	read_io_cleanup(io, checked, r.cleanup)
+	if !read_io_ready(io, checked) do return read_io_primary(io, checked)
+	if err := read_io_primary(io, checked, lease.current(lease.data)); err != .None do return err
+	err: dd.Error
+	when checked {
+		failure: Read_IO_Failure
+	}
+	when checked do err = release_custody_checked(workspace, store, e, io).primary
+	else do err = release_custody(workspace, store, e, &r.cleanup)
+	if err != .None || r.cleanup != .None || !read_io_ready(io, checked) do return err
+
 	device, parent := e.workspace.id.device, workspace.directory.fd
-	build_bytes, err := release_hold_build_record(r, parent, build_name, device, out.allocator)
-	if err != .None || r.cleanup != .None do return err
-	defer delete(build_bytes, out.allocator)
+	build_bytes: []u8
+	when checked {
+		build_bytes, failure = release_hold_build_record_checked(r, parent, build_name, device, out.allocator, io)
+		err = failure.primary
+	} else {
+		build_bytes, err = release_hold_build_record(r, parent, build_name, device, out.allocator)
+	}
+	if err != .None || r.cleanup != .None || !read_io_ready(io, checked) do return err
+	defer release_locked_free(build_bytes, out.allocator, io, checked)
+	if !read_io_tick(io, checked, 1) do return read_io_primary(io, checked)
 	actual, decoded := decode_release_build(build_bytes, e.build)
-	if decoded != .None do return decoded
-	if err = release_match_build(&actual, e); err != .None do return err
+	if decoded != .None do return read_io_primary(io, checked, decoded)
+	if !read_io_tick(io, checked, 0) || !read_io_tick(io, checked, 1) do return read_io_primary(io, checked)
+	if err = release_match_build(&actual, e); err != .None do return read_io_primary(io, checked, err)
+	if !read_io_tick(io, checked, 0) do return read_io_primary(io, checked)
 	for part, i in install_layout {
 		if part.kind != .Executable do continue
 		image := &r.images[part.role]
-		if err = release_open_node(image, r.build_box.fd, part.name, FILE_MODE | 0o755, device, &r.cleanup); err != .None do return err
-		bytes, read := release_read(image, dd.MAX_IMAGE_BYTES, out.allocator)
-		if read != .None do return read
-		out.files[i] = bytes
-		member := actual.build.members[part.role]
-		if u64(len(bytes)) != member.length || hash_bytes(bytes) != member.digest do return .Pin
-		if !valid_image(bytes) do return .Image
+		err = release_locked_open(image, r.build_box.fd, part.name, FILE_MODE | 0o755, device, &r.cleanup, io, checked)
+		if err != .None || !read_io_ready(io, checked) do return err
+		if err = release_locked_image(image, &out.files[i], actual.build.members[part.role], out.allocator, io, checked);
+		   err != .None || !read_io_ready(io, checked) {return err}
 	}
 
 	evidence: [STAGE_METADATA_SIZE]u8
-	creation, parsed := release_hold_evidence(r, store, evidence_name, e.workspace.id, e.bundle, &evidence)
-	if parsed != .None do return parsed
+	creation: Stage_Creation
+	when checked {
+		creation, failure = release_hold_evidence_checked(r, store, evidence_name, e.workspace.id, e.bundle, &evidence, io)
+		err = failure.primary
+	} else {
+		creation, err = release_hold_evidence(r, store, evidence_name, e.workspace.id, e.bundle, &evidence)
+	}
+	if err != .None || !read_io_ready(io, checked) do return err
 
-	if err = release_open_node(&r.stage_box, parent, stage_name, DIR_MODE | 0o700, device, &r.cleanup); err != .None do return err
+	err = release_locked_open(&r.stage_box, parent, stage_name, DIR_MODE | 0o700, device, &r.cleanup, io, checked)
+	if err != .None || !read_io_ready(io, checked) do return err
 	stage_names := RELEASE_STAGE_NAMES
-	if err = release_exact_names(r.stage_box.fd, stage_names[:], &r.cleanup); err != .None || r.cleanup != .None do return err
-	if err = release_open_node(&r.bundle_record, r.stage_box.fd, BUNDLE_RECORD, FILE_MODE | 0o600, device, &r.cleanup); err != .None do return err
-	manifest, opened := release_open_stage(workspace, e, r, &creation, out.allocator)
-	if opened != .None || r.cleanup != .None do return opened
-	defer delete(manifest, out.allocator)
+	when checked do err = release_exact_names_checked(r.stage_box.fd, stage_names[:], io).primary
+	else do err = release_exact_names(r.stage_box.fd, stage_names[:], &r.cleanup)
+	if err != .None || r.cleanup != .None || !read_io_ready(io, checked) do return err
+	err = release_locked_open(&r.bundle_record, r.stage_box.fd, BUNDLE_RECORD, FILE_MODE | 0o600, device, &r.cleanup, io, checked)
+	if err != .None || !read_io_ready(io, checked) do return err
+	manifest: []u8
+	when checked {
+		manifest, failure = release_open_stage_checked(workspace, e, r, &creation, out.allocator, io)
+		err = failure.primary
+	} else {
+		manifest, err = release_open_stage(workspace, e, r, &creation, out.allocator)
+	}
+	if err != .None || r.cleanup != .None || !read_io_ready(io, checked) do return err
+	defer release_locked_free(manifest, out.allocator, io, checked)
+	// Like the independent parse inside open_staged, this exact record and
+	// the fixed tree encoding fit within a bounded memory unit.
+	if !read_io_tick(io, checked, 1) do return read_io_primary(io, checked)
 	bundle, parsed_bundle := parse_bundle_record(manifest, e.bundle)
-	if parsed_bundle != .None do return parsed_bundle
+	if parsed_bundle != .None do return read_io_primary(io, checked, parsed_bundle)
 	if bundle.build_digest != e.build.digest || bundle.version != actual.build.version ||
-	   bundle.build_number != actual.build.build_number {return .Pin}
-	if err = release_observe_app(r, &creation, &bundle, e, out); err != .None do return err
+	   bundle.build_number != actual.build.build_number {return read_io_primary(io, checked, .Pin)}
+	if !read_io_tick(io, checked, 0) do return read_io_primary(io, checked)
+	when checked do err = release_observe_app_checked(r, &creation, &bundle, e, out, io).primary
+	else do err = release_observe_app(r, &creation, &bundle, e, out)
+	if err != .None || !read_io_ready(io, checked) do return err
 
-	// Finish acquiring owned memory before the last read so no allocation is
-	// needed between revalidation and publishing the snapshot.
-	out.description.version, err = clone_inspected_version(bundle.version, out.allocator)
-	if err != .None do return err
+	// Finish acquiring owned memory before the last read. Keep the entire
+	// snapshot private until revalidation, continuity and teardown succeed.
+	if !read_io_tick(io, checked, 1) do return read_io_primary(io, checked)
+	when checked {
+		out.description.version, err = release_locked_clone_version(bundle.version, out.allocator, io)
+	} else {
+		out.description.version, err = clone_inspected_version(bundle.version, out.allocator)
+	}
+	if err != .None do return read_io_primary(io, checked, err)
 	out.description.build_digest = bundle.build_digest
 	out.description.build_number = bundle.build_number
 	copy(out.revision[:], actual.build.revision)
-	if err = lease.current(lease.data); err != .None do return err
-	if err = release_revalidate(r, e, &creation, build_bytes, manifest, evidence[:], out, lease);
-	   err != .None || r.cleanup != .None {return err}
-	if err = release_custody(workspace, store, e, &r.cleanup); err != .None || r.cleanup != .None do return err
+	if !read_io_tick(io, checked, 0) do return read_io_primary(io, checked)
+	if err = read_io_primary(io, checked, lease.current(lease.data)); err != .None do return err
+	when checked do err = release_revalidate_checked(r, e, &creation, build_bytes, manifest, evidence[:], out, lease, io).primary
+	else do err = release_revalidate(r, e, &creation, build_bytes, manifest, evidence[:], out, lease)
+	if err != .None || r.cleanup != .None || !read_io_ready(io, checked) do return err
+	when checked do err = release_custody_checked(workspace, store, e, io).primary
+	else do err = release_custody(workspace, store, e, &r.cleanup)
+	if err != .None || r.cleanup != .None || !read_io_ready(io, checked) do return err
 	roots := Release_Baseline_Roots{e.workspace, e.metadata_owner, e.source, e.toolchain}
+	when checked {
+		return release_capture_continuity_checked(&out._continuity, r, roots, e.build, e.bundle, &creation, &evidence, io).primary
+	}
 	release_capture_continuity(&out._continuity, r, roots, e.build, e.bundle, &creation, &evidence)
 	return .None
 }
@@ -465,12 +522,29 @@ release_read_locked :: proc(workspace: ^Workspace, store: ^Directory, e: ^Releas
 // A snapshot is returned only if both outcome errors are .None.
 read_release_source :: proc(workspace: ^Workspace, expected: Release_Source_Expected,
                             lease: Release_Source_Lease, allocator: mem.Allocator) -> (Release_Source, dd.Outcome) {
-	if workspace == nil || workspace.metadata_store == nil || lease.current == nil do return {}, refusal(.Authority)
-	if allocator.procedure == nil do return {}, refusal(.Allocation)
+	return read_release_source_impl(workspace, expected, lease, allocator, nil, false)
+}
+
+@(private)
+read_release_source_impl :: proc(workspace: ^Workspace, expected: Release_Source_Expected,
+                                 lease: Release_Source_Lease, allocator: mem.Allocator,
+                                 io: ^Read_IO_Check, $checked: bool) -> (Release_Source, dd.Outcome) {
+	if workspace == nil || workspace.metadata_store == nil || lease.current == nil {
+		return {}, release_locked_outcome(.Authority, io, checked)
+	}
+	if allocator.procedure == nil do return {}, release_locked_outcome(.Allocation, io, checked)
 	request := expected
-	if err := release_expected_valid(&request); err != .None do return {}, refusal(err)
-	lock, locked := work_lock(workspace)
-	if locked != .None do return {}, refusal(locked)
+	if err := release_expected_valid(&request); err != .None do return {}, release_locked_outcome(err, io, checked)
+	lock: posix.FD
+	err: dd.Error
+	when checked {
+		failure: Read_IO_Failure
+		lock, failure = work_lock_checked(workspace, io)
+		err = failure.primary
+	} else {
+		lock, err = work_lock(workspace)
+	}
+	if err != .None || !read_io_ready(io, checked) do return {}, release_locked_outcome(err, io, checked)
 
 	context.allocator = allocator
 	store := workspace.metadata_store
@@ -481,10 +555,21 @@ read_release_source :: proc(workspace: ^Workspace, expected: Release_Source_Expe
 	build_name := pin_name("build-", request.build.generation, &build_buf)
 	stage_name := pin_name("stage-", request.bundle.generation, &stage_buf)
 	evidence_name := pin_name("stage-metadata-", request.bundle.generation, &evidence_buf)
-	err := release_read_locked(workspace, store, &request, lease, &r, &out, build_name, stage_name, evidence_name)
-	result := release_finish_read(&r, lock, err)
-	if err != .None || r.cleanup != .None {
-		release_source_destroy(&out)
+	result: dd.Outcome
+	when checked {
+		err = release_read_locked_impl(workspace, store, &request, lease, &r, &out, build_name, stage_name, evidence_name, io, true)
+		result = release_finish_read_impl(&r, lock, err, io, true)
+	} else {
+		err = release_read_locked(workspace, store, &request, lease, &r, &out, build_name, stage_name, evidence_name)
+		result = release_finish_read(&r, lock, err)
+	}
+	if result.primary != .None || result.cleanup != .None {
+		when checked {
+			release_locked_discard(&out, io)
+			result = release_locked_outcome(err, io, true)
+		} else {
+			release_source_destroy(&out)
+		}
 		return {}, result
 	}
 	out.build, out.bundle, out.target = request.build, request.bundle, RELEASE_SOURCE_TARGET
@@ -541,6 +626,18 @@ baseline_build_current :: proc(r: ^Release_Source_Read, bytes: []u8) -> dd.Error
 
 @(private = "file")
 release_finish_read :: proc(r: ^Release_Source_Read, lock: posix.FD, err: dd.Error) -> dd.Outcome {
+	return release_finish_read_impl(r, lock, err, nil, false)
+}
+
+@(private = "file")
+release_finish_read_impl :: proc(r: ^Release_Source_Read, lock: posix.FD, err: dd.Error,
+                                 io: ^Read_IO_Check, $checked: bool) -> dd.Outcome {
+	when checked {
+		read_io_primary(io, checked, err)
+		release_close_read_checked(r, io)
+		read_io_cleanup(io, checked, custody_probe_close(lock))
+		return release_locked_outcome(err, io, checked)
+	}
 	release_close_read(r)
 	if posix.close(lock) != .OK do r.cleanup = .IO
 	result := refusal(err)
