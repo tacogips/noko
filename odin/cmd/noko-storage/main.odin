@@ -41,6 +41,9 @@ verify_dir :: proc(c: ^Ctx) -> bool {
 }
 
 worker_run :: proc() -> int {
+	when S3_TEST_OBSERVE {
+		if !s3_observe_start() {return 1}
+	}
 	ignore := posix.SIG_IGN
 	posix.signal(.SIGPIPE, cast(proc "c" (posix.Signal))ignore)
 

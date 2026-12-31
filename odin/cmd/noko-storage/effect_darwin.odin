@@ -161,6 +161,13 @@ finish :: proc(c: ^Ctx, rep: storage.Reply) -> int {
 // A writable store may create its tree and is reserved for authorized puts. Reads open
 // read only and report an absent store as not found without creating it.
 open_store :: proc(c: ^Ctx, read_only: bool) -> (store: ^objectfs.Store, err: objectfs.Error) {
+	when S3_TEST_OBSERVE {
+		if !read_only && c.frame.req.verb == .Put {
+			if phase := s3_observe_phase(); phase != .None {
+				return s3_observe_open(c, phase)
+			}
+		}
+	}
 	return objectfs.store_open(c.dir, STORE_CHILD, c.grant.bucket, read_only)
 }
 
