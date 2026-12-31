@@ -1,0 +1,2 @@
+owner trace=aba_run.itf.json step=8 field=s.wire expected=Request{stamp = Stamp{owner = 1, epoch = 1, lock = 1, generation = 1, profile = 1, challenge = 1}, nonce = 1, chain = true, materialized = true, live = true} actual=Request{stamp = Stamp{owner = 0, epoch = 0, lock = 0, generation = 0, profile = 0, challenge = 0}, nonce = 0, chain = false, materialized = false, live = false}
+deskproof owner: failed trace 0 at aba_run.itf.json
