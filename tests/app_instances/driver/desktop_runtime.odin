@@ -289,7 +289,9 @@ desktop_overlap :: proc(sh: ^shell.Shell, d: ^kit.Desktop_Session, f: ^Desktop_F
 	f.refuse_panel = f.count
 	desktop_agent_review(f, "a", "Run", true)
 	desktop_agent_review(f, "b", "Run concurrently", false)
-	desktop_add(f, {.Definition, "", "", desktop_path(f, "reload.json", "")})
+	definition := desktop_path(f, "reload.json", "")
+	desktop_add(f, {.Definition, "", "", definition})
+	desktop_add(f, {.Definition, "", "", definition})
 	desktop_agent_review(f, "c", "Run concurrently", false)
 	desktop_add(f, {.Panel, "Stop this session", "", ""})
 	if !desktop_withhold(sh, d, f) {return fail("Settings did not retire the declined instance offer")}
@@ -300,32 +302,56 @@ desktop_overlap :: proc(sh: ^shell.Shell, d: ^kit.Desktop_Session, f: ^Desktop_F
 	   !desktop_click(sh, "Start local workflow") {return fail("Settings did not consume the reviewed legacy launch")}
 	a, first := desktop_fixture_start(d, legacy.key, 1, "a")
 	if !first {return fail("session A never dispatched")}
-	if !desktop_click(sh, "Instances") ||
-	   !desktop_action(sh, f, "Run", .Busy) ||
+	ar, _ := a.outcome.run.(app.Instance_Run)
+	if !desktop_click(sh, "Instances") || !desktop_history(sh, 1, ar.binding.digests, running = true) {
+		return fail("Instances did not publish running session A")
+	}
+	if !desktop_action(sh, f, "Run", .Busy) ||
 	   !desktop_action(sh, f, "Run concurrently with agent", .Committed) ||
 	   !desktop_action(sh, f, "Authorize launch once", .Pending) {return fail("ordinary Busy or concurrent B")}
 	b, second := desktop_fixture_start(d, f.outcome.desktop.key, 2, "b")
 	if !second || b.ticket != f.outcome.ticket {return fail("session B never dispatched")}
+	br, _ := b.outcome.run.(app.Instance_Run)
+	// Dispatch is a child observation. Wait for the Instances feed to publish
+	// both Running rows before clicking a control stamped with its generation.
+	if !desktop_history(sh, 2, ar.binding.digests, running = true) {
+		return fail("Instances did not publish both running sessions before reload")
+	}
 	if !desktop_action(sh, f, "Reload for future runs", .Committed) {return fail("future reload preview refused")}
-	replacement, reviewed := desktop_reload_preview(sh)
-	if !reviewed || !desktop_action(sh, f, "Apply for future runs", .Pending) {return fail("future reload refused")}
+	declined, reviewed := desktop_reload_preview(sh, f.outcome.desktop.key)
+	if !reviewed {return fail("future reload review for the running cohort was not published")}
+	dismiss := declined.key
+	dismiss.verb = instances_screen.DESKTOP_DISMISS
+	if !desktop_action(sh, f, "Back", .Completed) || f.outcome.desktop.key != dismiss ||
+	   !desktop_history(sh, 2, ar.binding.digests, running = true) {
+		return fail("discarding the reload review changed the selection or running sessions")
+	}
+	for row in jobs.snapshot(d.table, app.desktop_observe(&d.runtime)) {
+		if row.ticket != 0 && row.mode == .Instance_Reload {return fail("discarded reload dispatched a child")}
+	}
+	if !desktop_action(sh, f, "Reload for future runs", .Committed) {return fail("future reload preview refused")}
+	replacement, fresh := desktop_reload_preview(sh, f.outcome.desktop.key)
+	if !fresh || replacement.key.target <= declined.key.target || replacement.digests != declined.digests {
+		return fail("fresh reload review did not publish the same candidate for the running cohort")
+	}
+	if !desktop_action(sh, f, "Apply for future runs", .Pending) || f.outcome.desktop.key != replacement.key {
+		return fail("future reload confirmation did not admit the reviewed candidate")
+	}
 	reload, reloaded := desktop_reaped(d, f.outcome.ticket, .Instance_Reload, 8*time.Second)
 	if !reloaded || reload.outcome.state != .Completed || reload.wait_status != 0 ||
-	   !desktop_history(sh, 2, replacement) {
+	   !desktop_history(sh, 2, replacement.digests) {
 		return fail("reviewed replacement did not publish while A and B were held")
 	}
 	if !desktop_action(sh, f, "Run concurrently with agent", .Committed) ||
 	   !desktop_action(sh, f, "Authorize launch once", .Pending) {return fail("replacement was not used by C")}
 	c, third := desktop_fixture_start(d, f.outcome.desktop.key, 3, "c")
 	if !third || c.ticket != f.outcome.ticket {return fail("session C never dispatched")}
-	ar, _ := a.outcome.run.(app.Instance_Run)
-	br, _ := b.outcome.run.(app.Instance_Run)
 	cr, _ := c.outcome.run.(app.Instance_Run)
 	if ar.binding.digests != br.binding.digests || ar.binding.digests == cr.binding.digests ||
-	   cr.binding.digests != replacement || ar.binding.revision != cr.binding.revision {
+	   cr.binding.digests != replacement.digests || ar.binding.revision != cr.binding.revision {
 		return fail("session digest drift")
 	}
-	if !desktop_history(sh, 3, replacement) || !desktop_click(sh, "Older") || !desktop_click(sh, "Older") ||
+	if !desktop_history(sh, 3, replacement.digests) || !desktop_click(sh, "Older") || !desktop_click(sh, "Older") ||
 	   !desktop_action(sh, f, "Stop this session", .Requested) || f.outcome.desktop.run != a.outcome.run {
 		return fail("exact older session stop refused")
 	}
@@ -365,27 +391,47 @@ desktop_withhold :: proc(sh: ^shell.Shell, d: ^kit.Desktop_Session, f: ^Desktop_
 	return desktop_click(sh, "Instances")
 }
 
-desktop_reload_preview :: proc(sh: ^shell.Shell) -> (app.Desktop_Digests, bool) {
+Reload_Preview :: struct {
+	key: app.Desktop_Key,
+	digests: app.Desktop_Digests,
+}
+
+desktop_reload_preview :: proc(sh: ^shell.Shell, key: app.Desktop_Key) -> (Reload_Preview, bool) {
 	start := time.tick_now()
 	for time.tick_since(start) < 8*time.Second {
 		_ = shell.shell_turn({phase = .Live}, sh)
 		if data, ok := app.model_data(&sh.model, INSTANCE_SOURCE, instances_screen.Data); ok &&
-		   data.desktop.preview_id != 0 && data.desktop.review.choice.mode == .Instance_Reload {
+		   data.desktop.preview_id != 0 && data.desktop.stamp == key.stamp &&
+		   data.desktop.generation == key.section_generation && data.desktop.binding.revision == key.expected_revision {
+			choice := &data.desktop.review.choice
+			if choice.mode != .Instance_Reload || choice.active_count != 2 ||
+			   choice.active_sessions != ([3]u64{1, 2, 0}) {return {}, false}
 			pick := data.desktop.review.selected
-			return {pick.revision, pick.instance}, true
+			digests := app.Desktop_Digests{pick.revision, pick.instance}
+			confirm := key
+			confirm.verb, confirm.target = instances_screen.DESKTOP_AUTHORIZE, data.desktop.preview_id
+			return {confirm, digests}, digests != data.desktop.binding.digests
 		}
 		time.sleep(10*time.Millisecond)
 	}
 	return {}, false
 }
 
-desktop_history :: proc(sh: ^shell.Shell, count: int, digests: app.Desktop_Digests) -> bool {
+desktop_history :: proc(sh: ^shell.Shell, count: int, digests: app.Desktop_Digests, running := false) -> bool {
 	start := time.tick_now()
 	for time.tick_since(start) < 8*time.Second {
 		_ = shell.shell_turn({phase = .Live}, sh)
 		if data, ok := app.model_data(&sh.model, INSTANCE_SOURCE, instances_screen.Data); ok &&
 		   data.desktop.binding.digests == digests && data.desktop.count == count &&
-		   data.desktop.history[0].session == u64(count) {return true}
+		   data.desktop.history[0].session == u64(count) {
+			if !running {return true}
+			exact := data.desktop.preview_id == 0
+			for row, i in data.desktop.history[:count] {
+				exact = exact && row.session == u64(count-i) && row.phase == .Running &&
+					row.selected.revision == digests.revision && row.selected.instance == digests.instance
+			}
+			if exact {return true}
+		}
 		time.sleep(10*time.Millisecond)
 	}
 	return false
