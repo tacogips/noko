@@ -9,7 +9,7 @@ import dd "../../desktopdelivery"
 when #config(NOKO_MANAGED_LAUNCH_TESTS, false) {
 	@(test)
 	managed_launch_decodes_exact_current_and_previous_frames :: proc(t: ^testing.T) {
-		for previous in [?]bool{false, true} {
+		for previous in ([?]bool{false, true}) {
 			record, ok := managed_launch_test_record(previous)
 			if !testing.expect(t, ok) do return
 			wire, decoded := generation_decode_launch(&record)
@@ -25,7 +25,7 @@ when #config(NOKO_MANAGED_LAUNCH_TESTS, false) {
 
 			// Parent PID above INT32_MAX, invalid device extension, noncanonical
 			// state length and trailing bytes must never publish a handoff.
-			for at in [?]int{GENERATION_HEADER+132, GENERATION_HEADER+64, GENERATION_HEADER+164} {
+			for at in ([?]int{GENERATION_HEADER+132, GENERATION_HEADER+64, GENERATION_HEADER+164}) {
 				bad := record
 				bad.bytes[at] = 0xff
 				_, accepted := generation_decode_launch(&bad)
@@ -75,7 +75,7 @@ when #config(NOKO_MANAGED_LAUNCH_TESTS, false) {
 
 	@(test)
 	managed_launch_stop_revokes_at_partial_and_rejects_replay :: proc(t: ^testing.T) {
-		for bad_token in [?]bool{false, true} {
+		for bad_token in ([?]bool{false, true}) {
 			pair: [2]px.FD
 			if !testing.expect(t, px.socketpair(.UNIX, .STREAM, px.Protocol(0), &pair) == .OK) do return
 			defer testing.expect(t, px.close(pair[0]) == .OK)
@@ -104,7 +104,7 @@ when #config(NOKO_MANAGED_LAUNCH_TESTS, false) {
 
 	@(test)
 	managed_launch_bundle_shapes_are_checked_independently_of_environment :: proc(t: ^testing.T) {
-		for name in [?]string{
+		for name in ([?]string{
 			"/work/Noko.app/Contents/MacOS/noko-app",
 			"/work/Renamed/Contents/MacOS/noko-app",
 			"/work/Renamed/MacOS/noko-app",
@@ -112,7 +112,7 @@ when #config(NOKO_MANAGED_LAUNCH_TESTS, false) {
 			"/work/.delivery-previous/noko-app",
 			"/work/run.ABCD/install/partial/noko-app",
 			"/work/run.ABCD/workspace/stage-a/noko-app",
-		} {
+		}) {
 			testing.expect(t, generation_managed_path(name), name)
 		}
 		testing.expect(t, !generation_managed_path("/work/local/noko-app"))
@@ -139,23 +139,23 @@ when #config(NOKO_MANAGED_LAUNCH_TESTS, false) {
 		out := storage[:446+len(state_bytes)]
 		out[0], out[16], out[32], out[48] = 1, 2, 3, 4
 		at := 64
-		for inode in [?]u64{10, 11, 12, 13} {
+		for inode in ([?]u64{10, 11, 12, 13}) {
 			managed_launch_test_number(out, &at, 1, 8)
 			managed_launch_test_number(out, &at, inode, 8)
 		}
-		for value in [?]u64{501, 100, 101} {managed_launch_test_number(out, &at, value, 4)}
-		for value in [?]u64{3_000_001, 4_000_002, 7_000_003} {managed_launch_test_number(out, &at, value, 8)}
+		for value in ([?]u64{501, 100, 101}) {managed_launch_test_number(out, &at, value, 4)}
+		for value in ([?]u64{3_000_001, 4_000_002, 7_000_003}) {managed_launch_test_number(out, &at, value, 8)}
 		managed_launch_test_number(out, &at, u64(len(state_bytes)), 2)
 		copy(out[at:], state_bytes)
 		at += len(state_bytes)
-		for inode in [?]u64{15, 16, 17} {
+		for inode in ([?]u64{15, 16, 17}) {
 			managed_launch_test_number(out, &at, 1, 8)
 			managed_launch_test_number(out, &at, inode, 8)
 		}
-		for inode in [?]u64{18, 19} {
-			for value in [?]u64{1, inode, 7} {managed_launch_test_number(out, &at, value, 8)}
-			for value in [?]u64{0o100755, 501, 20, 1, 0, 9} {managed_launch_test_number(out, &at, value, 4)}
-			for value in [?]u64{max(u64), 0, 1} {
+		for inode in ([?]u64{18, 19}) {
+			for value in ([?]u64{1, inode, 7}) {managed_launch_test_number(out, &at, value, 8)}
+			for value in ([?]u64{0o100755, 501, 20, 1, 0, 9}) {managed_launch_test_number(out, &at, value, 4)}
+			for value in ([?]u64{max(u64), 0, 1}) {
 				managed_launch_test_number(out, &at, value, 8)
 				managed_launch_test_number(out, &at, 99, 4)
 			}
