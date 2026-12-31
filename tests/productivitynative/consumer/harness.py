@@ -57,9 +57,12 @@ def native(op, account, **operands):
 
 
 def definition(name, operation):
-    return {"format": "noko-plan-2", "id": name, "entryStepId": "use",
-            "nodes": [{"id": "target", "kind": "native", "native": operation}],
-            "steps": [{"id": "use", "nodeId": "target"}], "transitions": []}
+    # The native step takes literal operands and follows an ordinary literal entry.
+    return {"format": "noko-plan-2", "id": name, "entryStepId": "start",
+            "nodes": [{"id": "seed", "kind": "literal", "text": "start"},
+                      {"id": "target", "kind": "native", "native": operation}],
+            "steps": [{"id": "start", "nodeId": "seed"}, {"id": "use", "nodeId": "target"}],
+            "transitions": [{"fromStepId": "start", "target": {"kind": "local", "toStepId": "use"}}]}
 
 
 def generate_pki(root):
@@ -100,7 +103,7 @@ class Journey:
     def __exit__(self, *details):
         self.stack.__exit__(*details)
 
-    def cli(self, *args, catalog=False, data=None, status=0, extra_env=None):
+    def cli(self, *args, catalog=False, data=None, status=0, extra_env=None, stderr=None):
         with self.log_lock:
             self.sequence += 1
             prefix = self.logs / f"{self.sequence:03d}"
@@ -127,6 +130,8 @@ class Journey:
         else:
             assert (run.returncode != 0 if status is None else run.returncode == status), (args[:3], prefix)
         assert CANARY not in run.stdout + run.stderr, prefix
+        if stderr is not None:
+            assert run.stderr == stderr, prefix
         if status == 0:
             assert not run.stderr, prefix
         return run.stdout
@@ -134,21 +139,27 @@ class Journey:
     def seed(self, account, scopes, expiry=FRESH_EXPIRY):
         self.cli("productivity-fixture-seed", account, scopes, expiry)
 
-    def register(self, name, operation, *, encode=compact, status=0):
+    def register(self, name, operation, *, encode=compact, status=0, stderr=None):
         source = encode(definition(name, operation)) + b"\n"
         path = self.home / "project" / (name + ".json")
         write_private(path, source)
-        out = self.cli("workflow", "register", path.name, "--output", "json", catalog=True, status=status)
+        out = self.cli("workflow", "register", path.name, "--output", "json",
+                       catalog=True, status=status, stderr=stderr)
         if status != 0:
-            self.cli("workflow", "catalog", "show", name, catalog=True, status=None)
+            assert out == b""
+            assert self.cli("workflow", "catalog", "show", name, catalog=True,
+                            status=1, stderr=b"Missing\n") == b""
             return None
         registered = json.loads(out)
         digest = hashlib.sha256(source).hexdigest()
         shown = json.loads(self.cli("workflow", "catalog", "show", name, catalog=True))
-        assert registered["id"] == shown["id"] == name
+        assert registered["id"] == registered["workflow_id"] == shown["id"] == name
         assert registered["digest"] == shown["revision"] == digest
         token = shown["snapshot"]
-        assert re.fullmatch(rf"[0-9a-f]{{32}}/{re.escape(name)}/[1-9][0-9]*", token)
+        assert re.fullmatch(rf"[0-9a-f]{{32}}/{re.escape(name)}/1", token)
+        assert registered["revision"] == 1
+        assert shown["graph"] == {"entry": 0, "max_issues": 256, "node_steps": [1, 1],
+                                 "step_node": [0, 1], "edges": [[0, 1]]}
         assert self.cli("workflow", "catalog", "export", name, token, catalog=True) == source
         return token
 
@@ -196,10 +207,12 @@ class Journey:
         result = next(iter(before.values()))
         expected = {"size": str(len(result)), "hash": hashlib.sha256(result).hexdigest()}
         checked = self.status(rid)
+        assert checked["terminal"]["sink"] == expected
         assert any(row.get("output") == expected for row in checked["receipts"])
         self.run(rid, grant, *rights)
         restored = self.status(rid)
         assert restored["terminal"]["cause"] == "succeeded"
+        assert restored["terminal"]["sink"] == expected
         assert restored["receipts"][:len(checked["receipts"])] == checked["receipts"]
         assert self.results(rid) == before
         self.no_traffic_since(traffic)

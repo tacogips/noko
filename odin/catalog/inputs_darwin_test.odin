@@ -44,6 +44,49 @@ reopen_input_fixture :: proc(t: ^testing.T, f: ^Input_Fixture) -> bool {
  return err == .None
 }
 
+@(test)
+productivity_registration_requires_literal_entry :: proc(t: ^testing.T) {
+ native_entry :: `{"format":"noko-plan-2","id":"read-doc","entryStepId":"use","nodes":[{"id":"target","kind":"native","native":{"op":"docs.document_get","version":1,"account":"dr","operands":{"document-id":"D1"}}}],"steps":[{"id":"use","nodeId":"target"}],"transitions":[]}`
+ source :: `{"format":"noko-plan-2","id":"read-doc","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"start"},{"id":"target","kind":"native","native":{"op":"docs.document_get","version":1,"account":"dr","operands":{"document-id":"D1"}}}],"steps":[{"id":"start","nodeId":"seed"},{"id":"use","nodeId":"target"}],"transitions":[{"fromStepId":"start","target":{"kind":"local","toStepId":"use"}}]}`
+ f: Input_Fixture
+ if !open_input_fixture(t, &f) { return }
+ defer _ = test_close(f.fd)
+ defer _ = close(&f.owner)
+ a := context.allocator
+ caller := Caller{principal = "local", author = true, read = true, source = true}
+ key := Request_ID{0 = 1}
+ items := [1]Change_Item{{id = "read-doc", bytes = transmute([]u8)string(native_entry)}}
+ change := Change{intent = .Import, items = items[:], reason = "workflow register"}
+
+ _, diagnostic, preview_error := preview_registration(items[0], a)
+ testing.expect_value(t, preview_error, Error.Invalid_Input)
+ testing.expect_value(t, diagnostic.code, fp.Code.Invalid_Entry)
+ rejected, rejection := apply(&f.owner, caller, key, change, a)
+ defer release_receipt(&rejected)
+ testing.expect_value(t, rejection, Error.Invalid_Input)
+ absent, absent_error := detail(&f.owner, caller, "read-doc", {}, false, a)
+ defer release_detail(&absent)
+ testing.expect_value(t, absent_error, Error.Missing)
+
+ // Reuse the same request key after rejection. Preview must leave it free too.
+ items[0].bytes = transmute([]u8)string(source)
+ preview, _, err := preview_registration(items[0], a)
+ if !testing.expect_value(t, err, Error.None) { return }
+ want := bundle_hash(items[0].bytes)
+ testing.expect(t, preview.natives == 1 && preview.content == .Plan && preview.digests.revision == want)
+ receipt, published := apply(&f.owner, caller, key, change, a)
+ defer release_receipt(&receipt)
+ if !testing.expect(t, published == .None && receipt.commit == 1 && len(receipt.items) == 1) { return }
+ if !reopen_input_fixture(t, &f) { return }
+ snap := receipt.items[0].key
+ testing.expect(t, snap.id == "read-doc" && snap.sequence == 1)
+ stored, read_error := detail(&f.owner, caller, snap.id, snap, true, a)
+ defer release_detail(&stored)
+ testing.expect_value(t, read_error, Error.None)
+ testing.expect(t, stored.current && stored.active && stored.revision == want && string(stored.bytes) == source)
+ testing.expect_value(t, stored.view, preview.view)
+}
+
 @(private="file")
 expected_instance :: proc(t: ^testing.T, bindings: []fp.Binding) -> (fp.Summary, bool) {
  plan, d := fp.compile(transmute([]u8)string(INPUT_SOURCE), bindings, context.allocator)

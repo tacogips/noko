@@ -21,7 +21,17 @@ SENDER = " ".join(SCOPES + x for x in ("gmail.readonly", "gmail.compose", "gmail
 
 def docs(j):
     j.seed("dr", SCOPES + "documents.readonly")
-    token = j.register("read-doc", native("docs.document_get", "dr", **{"document-id": "D1"}))
+    operation = native("docs.document_get", "dr", **{"document-id": "D1"})
+    traffic = j.traffic()
+
+    def native_entry(plan):
+        # Reproduce the source that reached the catalog and failed graph admission.
+        return compact(plan | {"entryStepId": "use", "nodes": plan["nodes"][1:],
+                               "steps": plan["steps"][1:], "transitions": []})
+
+    j.register("native-entry", operation, encode=native_entry, status=1, stderr=b"Invalid_Input\n")
+    token = j.register("read-doc", operation)
+    j.no_traffic_since(traffic)
     body = b'{\n "documentId": "D1", "title": "Fixture"\n}'
     j.peers[DOCS].script = [reply(body=body + b"\n\n")]
     traffic = j.traffic()
@@ -34,7 +44,6 @@ def docs(j):
         ("historical-alias", native("google-docs-gateway-read.document_get", "dr", **{"document-id": "D1"})),
     ):
         j.register(name, arm, status=1)
-    operation = native("docs.document_get", "dr", **{"document-id": "D1"})
     j.register("decoded-duplicate", operation, status=1,
                encode=lambda plan: compact(plan).replace(b'"document-id":"D1"',
                    b'"document-id":"D1","document-\\u0069d":"D1"'))
@@ -71,6 +80,7 @@ def sheets(j):
     traffic = j.traffic()
     op = "sheets.values_update"
     j.review(op, "sw", token, step="target", status=None)
+    j.review(op, "sw", token, step="start", status=3)
     j.review(op, "wrong-product", foreign, status=None)
     stale = j.review(op, "sw", token)
     j.seed("sw", SCOPES + "spreadsheets")  # same alias and scopes, new login
@@ -370,7 +380,9 @@ def sheet_publication_cuts(j):
     j.wire(SHEETS, traffic, [wire])
 
     settled = j.review(op, "sw", token)
-    j.run(2, op + "@sw", *settled, token=token, status=42, extra_env={"RH_CRASH_POINT": "after_receipt_commit:1"})
+    # The native result is the second completed receipt, after the literal entry.
+    j.run(2, op + "@sw", *settled, token=token, status=42, extra_env={"RH_CRASH_POINT": "after_receipt_commit:2"})
+    assert j.status(2)["terminal"]["cause"] == "succeeded"
     assert j.reopen(2, op + "@sw", *settled) == compact(answer) + b"\n"
     j.wire(SHEETS, traffic, [wire, wire])
 

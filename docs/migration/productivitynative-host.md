@@ -1,12 +1,12 @@
 # Run and reopen a saved Google productivity step
 
-Use a private project and a registered `noko-plan-2` definition with one
-native node used by one ordinary step. The native object pins the operation,
+Use a private project and a registered `noko-plan-2` definition with a literal
+entry leading to one ordinary native step. The native object pins the operation,
 version, explicit account and literal operands. For example, save this as
 `read-doc.json` in the project.
 
 ```json
-{"format":"noko-plan-2","id":"read-doc","entryStepId":"use","nodes":[{"id":"doc","kind":"native","native":{"op":"docs.document_get","version":1,"account":"dr","operands":{"document-id":"D1"}}}],"steps":[{"id":"use","nodeId":"doc"}],"transitions":[]}
+{"format":"noko-plan-2","id":"read-doc","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"start"},{"id":"doc","kind":"native","native":{"op":"docs.document_get","version":1,"account":"dr","operands":{"document-id":"D1"}}}],"steps":[{"id":"start","nodeId":"seed"},{"id":"use","nodeId":"doc"}],"transitions":[{"fromStepId":"start","target":{"kind":"local","toStepId":"use"}}]}
 ```
 
 ```sh
