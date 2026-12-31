@@ -39,6 +39,16 @@ def renderPort (port : Nat) : List UInt8 :=
 termination_by port
 decreasing_by omega
 
+private theorem render_short {port : Nat} (small : port < 10) :
+    renderPort port = [digitByte port] := by
+  rw [renderPort]
+  split <;> first | rfl | contradiction
+
+private theorem render_long {port : Nat} (long : ¬ port < 10) :
+    renderPort port = renderPort (port / 10) ++ [digitByte (port % 10)] := by
+  rw [renderPort]
+  split <;> first | rfl | contradiction
+
 theorem checked_step_some_iff (acc : Nat) (byte : UInt8) (next : Nat) :
     checkedStep acc byte = some next ↔
       48 ≤ byte.toNat ∧ byte.toNat ≤ 57 ∧
@@ -47,9 +57,11 @@ theorem checked_step_some_iff (acc : Nat) (byte : UInt8) (next : Nat) :
   by_cases ascii : 48 ≤ byte.toNat ∧ byte.toNat ≤ 57
   · have room : acc ≤ (65535 - (byte.toNat - 48)) / 10 ↔
         acc * 10 + (byte.toNat - 48) ≤ 65535 := by omega
-    simp only [checkedStep, if_pos ascii, room]
+    simp only [checkedStep, ite_eq_left ascii, room]
     by_cases fits : acc * 10 + (byte.toNat - 48) ≤ 65535
-    · simp [fits, ascii.1, ascii.2, eq_comm]
+    · rw [ite_eq_left fits]
+      exact ⟨fun accepted => ⟨ascii.1, ascii.2, fits, (Option.some.inj accepted).symm⟩,
+        fun accepted => congrArg some accepted.2.2.2.symm⟩
     · simp [fits]
   · constructor
     · simp [checkedStep, ascii]
@@ -83,7 +95,7 @@ private theorem render_extend (acc digit : Nat) (positive : 0 < acc) (small : di
   have long : ¬ acc * 10 + digit < 10 := by omega
   have quotient : (acc * 10 + digit) / 10 = acc := by omega
   have remainder : (acc * 10 + digit) % 10 = digit := by omega
-  rw [renderPort, diteF long, quotient, remainder]
+  rw [render_long long, quotient, remainder]
 
 private theorem scan_append (acc : Nat) (left right : List UInt8) :
     scan acc (left ++ right) = (scan acc left).bind (fun next => scan next right) := by
@@ -116,17 +128,17 @@ private theorem scan_render_sound (bytes : List UInt8) (acc port : Nat)
           calc
             renderPort port = renderPort next ++ rest := ih next nextPositive tail
             _ = renderPort acc ++ (byte :: rest) := by
-              rw [extended, List.append_assoc]
+              simp only [extended, List.append_assoc, List.cons_append, List.nil_append]
 
 private theorem scan_render (port : Nat) (within : port ≤ 65535) :
     scan 0 (renderPort port) = some port := by
   by_cases small : port < 10
-  · rw [renderPort, diteT small]
+  · rw [render_short small]
     simp [scan, checked_digit 0 port small (by omega)]
   · have prefixParsed := scan_render (port / 10) (by omega)
     have decimal : port / 10 * 10 + port % 10 = port := by omega
     have last := checked_digit (port / 10) (port % 10) (by omega) (by omega)
-    rw [renderPort, diteF small, scan_append, prefixParsed]
+    rw [render_long small, scan_append, prefixParsed]
     change scan (port / 10) [digitByte (port % 10)] = some port
     simp [scan, last, decimal]
 termination_by port
@@ -136,12 +148,12 @@ private theorem render_head (port : Nat) (positive : 0 < port) :
     ∃ byte rest, renderPort port = byte :: rest ∧ byte.toNat ≠ 48 := by
   by_cases small : port < 10
   · refine ⟨digitByte port, [], ?_, ?_⟩
-    · rw [renderPort, diteT small]
+    · exact render_short small
     · rw [digit_byte_value small]
       omega
   · obtain ⟨byte, rest, head, nonzero⟩ := render_head (port / 10) (by omega)
     refine ⟨byte, rest ++ [digitByte (port % 10)], ?_, nonzero⟩
-    rw [renderPort, diteF small, head]
+    rw [render_long small, head, List.cons_append]
 termination_by port
 decreasing_by omega
 
@@ -150,20 +162,20 @@ private theorem parse_cons_iff (byte : UInt8) (rest : List UInt8) (port : Nat) :
       byte.toNat ≠ 48 ∧ scan 0 (byte :: rest) = some port ∧ Allowed port := by
   by_cases zero : byte.toNat = 48
   · simp [parsePort, zero]
-  · simp only [parsePort, if_neg zero]
+  · simp only [parsePort, ite_eq_right zero]
     cases scanned : scan 0 (byte :: rest) with
     | none => simp
     | some value =>
         change (if Allowed value then some value else none) = some port ↔
           byte.toNat ≠ 48 ∧ some value = some port ∧ Allowed port
         by_cases valid : Allowed value
-        · rw [if_pos valid]
+        · rw [ite_eq_left valid]
           constructor
           · intro same
             have equal := Option.some.inj same
             exact ⟨zero, same, equal ▸ valid⟩
           · exact fun accepted => accepted.2.1
-        · rw [if_neg valid]
+        · rw [ite_eq_right valid]
           constructor
           · intro impossible
             cases impossible
@@ -193,7 +205,8 @@ theorem parse_port_some_iff (bytes : List UInt8) (port : Nat) :
               rw [digit_byte_value small]
               omega
             refine ⟨allowed, ?_⟩
-            rw [scan_render_sound rest first port positive tail, renderPort, diteT small, sameByte]
+            rw [scan_render_sound rest first port positive tail, render_short small, sameByte,
+              List.cons_append, List.nil_append]
   · rintro ⟨allowed, rfl⟩
     obtain ⟨byte, rest, head, nonzero⟩ := render_head port (by exact allowed.1)
     rw [head]
