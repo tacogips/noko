@@ -139,6 +139,7 @@ parse :: proc(args: []string) -> (Command, bool) {
 		case .Local_Plan: cmd.mode = .Offline_Plan
 		}
 	}
+	if row.effect == .Local_Plan && cmd.mode == .Preview {cmd.mode = .Offline_Plan}
 	if cmd.snapshot != "" || cmd.step != "" {
 		if cmd.mode != .Preview {return {}, false}
 		cmd.mode = .Saved_Preview
