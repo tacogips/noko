@@ -1,3 +1,4 @@
+#+test
 package desktopimage
 
 import "core:testing"

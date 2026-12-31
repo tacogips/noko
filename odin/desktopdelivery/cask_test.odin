@@ -1,3 +1,4 @@
+#+test
 package desktopdelivery
 
 import "core:mem"
