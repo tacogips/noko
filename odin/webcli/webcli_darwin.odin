@@ -567,6 +567,14 @@ device_config :: proc() -> (root: string, ok: bool) {
 	return root, ins.path_ok(root)
 }
 
+// All three strings borrow immutable compiled bytes for the serving lifetime.
+@(private)
+browser_document :: proc() -> webhost.Browser_Document {
+	body :: #load("browser.html", string)
+	#assert(len(body) > 0 && len(body) <= 15_360)
+	return {body = body, script_csp = browser_script_csp, style_csp = browser_style_csp}
+}
+
 @(private)
 run_host :: proc(home: string, request: Request) -> int {
 	if request.quota_fd != 0 {return run_quota(home, request)}
@@ -647,6 +655,7 @@ run_host :: proc(home: string, request: Request) -> int {
 		settings,
 		device_root,
 		drafter,
+		browser = browser_document(),
 	))
 }
 

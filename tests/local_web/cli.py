@@ -980,6 +980,9 @@ def mounts(work, binary):
         routed("launch", server.get(launch, headers(server, token), method="POST", body=body))
         server.stop()
 
+    from browser_wire import journey
+    journey(sys.modules[__name__], work, binary)
+
 
 def main(argv):
     if len(argv) < 3:

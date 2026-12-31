@@ -42,13 +42,19 @@ Serve_Error :: enum u8 {
 // Receives the readiness line once, after publication.
 Announce_Proc :: #type proc(line: string) -> bool
 
+// An optional static document and its SHA-256 CSP tokens. The strings
+// are borrowed for the duration of serve. The zero value leaves it unmounted.
+Browser_Document :: struct {
+	body, script_csp, style_csp: string,
+}
+
 @(private)
 MAX_CONNECTIONS :: 128
 @(private)
 BACKOFF :: 50 * time.Millisecond
-// A staged editor reply has this long to drain, counted from staging.
+// A staged editor or browser reply has this long to drain.
 @(private)
-EDITOR_SEND_LIMIT :: 5 * time.Second
+STAGED_SEND_LIMIT :: 5 * time.Second
 // Room for the status line and headers around a staged editor body.
 @(private)
 RESPONSE_HEAD_MAX :: 512
@@ -98,6 +104,7 @@ Connection :: struct {
 	used:      int,
 	head_only: bool,
 	action:    lw.Action,
+	document:  bool,
 	cap:       u64,
 	chunked:   bool,
 	chunk:     Chunked,
@@ -130,7 +137,7 @@ Connection :: struct {
 	graphql_attempt: lw.Graphql_Attempt,
 	// The retained body of a selected write, editor, worker, settings, GraphQL or device request.
 	body: [dynamic]u8,
-	// An owned staged response of a console or editor request.
+	// An owned staged response.
 	out:     []u8,
 	out_len: int,
 	sent:    int,
@@ -159,6 +166,7 @@ Host :: struct {
 	profile_read:  Profile_Read,
 	auth:          ^wl.Service, // nil without the explicit opt-in
 	device:        ^Device_Host, // nil without a mount
+	browser:       Browser_Document,
 }
 
 // 32 bytes of OS randomness as lowercase hex. A short read fails closed.
@@ -214,14 +222,15 @@ finish_send :: proc(socket: net.TCP_Socket) {
 @(private)
 flush_reply :: proc(c: ^Connection) -> bool {
 	for c.sent < c.out_len {
-		left: int = c.out_len - c.sent
-		sent := posix.send(posix.FD(c.socket), raw_data(c.out[c.sent:]), uint(left), {.NOSIGNAL})
+		if c.document && (serve_stopping() || connection_expired(c)) {return true}
+		sent := send_reply_bytes(c.socket, c.out[c.sent:c.out_len])
 		if sent < 0 {
-			if posix.errno() == .EINTR {continue}
-			return posix.errno() != .EAGAIN
+			err := posix.errno()
+			if err == .EINTR {continue}
+			return err != .EAGAIN
 		}
 		if sent == 0 {return true}
-		c.sent += int(sent)
+		c.sent += sent
 	}
 	finish_send(c.socket)
 	return true
@@ -243,11 +252,18 @@ stage_reply :: proc(
 		respond(c, gate_reply(503, unavailable))
 		return true
 	}
+	length := len(render_response(out, reply, false, set_cookie))
+	return publish_reply(c, out, length, time.tick_now())
+}
+
+// Transfer ownership of a complete frame to the connection before sending.
+@(private)
+publish_reply :: proc(c: ^Connection, out: []u8, length: int, staged: time.Tick) -> bool {
 	c.out = out
-	c.out_len = len(render_response(out, reply, false, set_cookie))
+	c.out_len = length
 	c.sent = 0
 	c.phase = .Reply
-	c.staged = time.tick_now()
+	c.staged = staged
 	return flush_reply(c)
 }
 
@@ -322,6 +338,7 @@ dispatch :: proc(host: ^Host, c: ^Connection) -> bool {
 		respond(c, workers_reply(&host.workers, c.worker_route, c.body[:], snapshot[:]))
 		return true
 	}
+	if c.document {return browser_reply(host, c)}
 	inventory := lw.Inventory.Unreadable
 	if c.action == .Overview {
 		inventory = read_inventory(host.home, host.profile)
@@ -350,12 +367,13 @@ refuse_body :: proc(c: ^Connection) {
 
 // Consume body bytes. True when the connection is finished. Only a selected
 // write, editor, worker, settings, GraphQL, account or device request retains
-// them, within the admitted cap. Only the editor, GraphQL, account and device
-// routes refuse bytes beyond the frame, the others never read them.
+// them, within the admitted cap. Document navigation also refuses bytes
+// beyond the frame, without retaining a body.
 @(private)
 consume_body :: proc(host: ^Host, c: ^Connection, data: []u8) -> bool {
-	strict := c.editor_route.op != .None || c.graphql || c.auth_route != .None || c.device != .None
-	retain := c.write || strict || c.worker_route != .None || c.settings_route != .None
+	retain_strict := c.editor_route.op != .None || c.graphql || c.auth_route != .None || c.device != .None
+	strict := retain_strict || c.document
+	retain := c.write || retain_strict || c.worker_route != .None || c.settings_route != .None
 	if c.chunked {
 		sink: []u8
 		if retain {
@@ -557,6 +575,7 @@ admit_head :: proc(host: ^Host, c: ^Connection, end: int) -> bool {
 	   select_graphql(host, c, &head, scratch[:]) {return true}
 	if admitted.action == .Unknown_Api && select_operation(host, c, &head, gate, scratch[:]) {return true}
 	if admitted.action == .Auth_Unavailable && host.device != nil && device_gate(host, c, &head, gate) {return true}
+	c.document = lw.select_document(gate, admitted, head.method, head.target, head.headers[:head.count], host.browser.body != "")
 	if !send_continue(c, &head, end) {return true}
 	// Bytes after the declared body are never dispatched.
 	return consume_body(host, c, c.buf[end:c.used])
@@ -615,12 +634,19 @@ advance :: proc(host: ^Host, c: ^Connection) -> bool {
 	return false
 }
 
-// A staged editor reply has its own send deadline. Everything else, console
-// replies included, keeps the request deadline.
 when ODIN_TEST {
 	// A deadline test supplies the time on its own thread. No product build has this.
 	@(private, thread_local)
 	test_clock: proc() -> time.Tick
+	// Inject a syscall error that cannot be scheduled reliably on a nonblocking socket.
+	@(private, thread_local)
+	test_reply_send: proc(net.TCP_Socket, []u8) -> int
+}
+
+@(private)
+send_reply_bytes :: proc(socket: net.TCP_Socket, bytes: []u8) -> int {
+	when ODIN_TEST {if test_reply_send != nil {return test_reply_send(socket, bytes)}}
+	return int(posix.send(posix.FD(socket), raw_data(bytes), uint(len(bytes)), {.NOSIGNAL}))
 }
 
 // The clock of every request and control deadline.
@@ -632,7 +658,9 @@ deadline_now :: proc() -> time.Tick {
 
 @(private)
 connection_expired :: proc(c: ^Connection) -> bool {
-	if c.phase == .Reply && c.editor_route.op != .None {return time.tick_diff(c.staged, deadline_now()) >= EDITOR_SEND_LIMIT}
+	if c.phase == .Reply && (c.document || c.editor_route.op != .None) {
+		return time.tick_diff(c.staged, deadline_now()) >= STAGED_SEND_LIMIT
+	}
 	return lw.read_expired(i64(time.tick_diff(c.started, deadline_now()) / time.Millisecond))
 }
 
@@ -787,6 +815,7 @@ serve :: proc(
 	settings := Settings{},
 	device_root := "", // borrowed for the whole call, empty without a mount
 	drafter := Drafter{}, // borrowed for the whole call, zero without an agent
+	browser := Browser_Document{},
 ) -> (result: Serve_Error) {
 	// serve owns an opened GraphQL context from here on, on every return.
 	mounted_graphql := graphql
@@ -799,7 +828,7 @@ serve :: proc(
 		   graphql.open != nil || graphql.config != (Graphql_Config{profile = profile}) ||
 		   profile_dir != "" || device_root != "" || store != {} || console != {} ||
 		   writes != {} || editor != {} || workers != {} || auth != {} || settings != {} ||
-		   drafter != {} || serve_stopping() {return .State}
+		   drafter != {} || browser != {} || serve_stopping() {return .State}
 	} else {
 		_ = serve_stop_arm()
 	}
@@ -842,6 +871,7 @@ serve :: proc(
 	defer close_fd(state)
 
 	host := Host{home = home, profile = profile, requested = requested, port = u16(port), store = store, grant = grant, allocator = allocator, writes = writes, state = state, configuration = configuration, graphql = graphql, auth = accounts}
+	host.browser = browser
 	probe_token: [lw.TOKEN_BYTES]u8
 	record_buf: [lw.RECORD_BUF]u8
 	defer {
