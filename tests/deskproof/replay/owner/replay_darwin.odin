@@ -521,6 +521,7 @@ bound_rows :: proc(path: string, rows: []State, client: ^link.Client, root: ^lin
 	pin: link.Pin, id: link.Identity, cut: ^link.First_Cut) -> link.Error {
 	actual: Projection
 	lock_pin: link.Pin
+	history := Native_History{lock = 1}
 	for row, i in rows {
 		cut^ = {row = u32(i), occurrence = 1, field = "reply.frame"}
 		s := Site{path, i}
@@ -548,20 +549,39 @@ bound_rows :: proc(path: string, rows: []State, client: ^link.Client, root: ^lin
 		if cur.bad {return .Frame}
 		actual = get_projection(&cur)
 		cut.field = "owner.projection"
-		if cur.bad || !compare(s, row, event, actual, &cut.field) {return .State}
-		if !safe_owner_observation(s, row.input, event, actual, &cut.field) {return .State}
-		if row.input.op != .init && row.input.op != .probeLock {return .Frame}
-		cut.field = "init.state"
-		if actual != (Projection{stamp = {lock = 1}, accepting = true, physical = id.start == .Physical}) ||
-		   event != (Effect{result = .None if i == 0 else .Acquired}) {return .State}
+		if cur.bad {return .Frame}
 		run, opened := initial_run(root, pin)
-		if !opened {cut.field = "init.run.custody"; return .Path}
-		field, measured := verify_init_cuts(&cur, run, &lock_pin)
-		closed := posix.close(run) == .OK
-		if !measured || !closed {
-			cut.field = field if !measured else "init.run.close"
-			return .State if !measured else .Close
+		if !opened {cut.field = "owner.run.custody"; return .Path}
+		field: string
+		legacy := row.input.op == .init || (row.input.op == .probeLock && history.epoch == 0)
+		if legacy {
+			measured: bool
+			field, measured = verify_init_cuts(&cur, run, &lock_pin)
+			if !measured {cut.field = field}
+			if measured {
+				history.lock_pins[0] = {lock_pin.device, lock_pin.inode}
+				for &file in history.files {file.status = .Missing}
+				if actual != (Projection{stamp = {lock = 1}, accepting = true, physical = id.start == .Physical}) ||
+				   event != (Effect{result = .None if i == 0 else .Acquired}) {cut.field = "init.state"}
+				else {cut.field = ""}
+			}
+		} else {
+			native: Native_Row
+			field = native_row(&cur, &native)
+			input := row.input
+			if field == "" {field = verify_stop_files(&native, run)}
+			if field == "" {field = verify_election_wire(&native, &history, input, event.result, id.start == .Physical)}
+			if field == "" {field = verify_poll_wire(&native, &history, input, event)}
+			cut.field = field
+			if field == "" && !verify_native_projection(s, &native, &history, input, event, id.start == .Physical, actual, &cut.field) {
+				if cut.field == "" {cut.field = "owner.native.projection"}
+			}
 		}
+		closed := posix.close(run) == .OK
+		if cut.field != "" {return .State}
+		if !closed {cut.field = "owner.run.close"; return .Close}
+		if !compare(s, row, event, actual, &cut.field) ||
+		   !safe_owner_observation(s, row.input, event, actual, &cut.field) {return .State}
 		if err = link.checkpoint(client); err != .None {return err}
 	}
 	cut.field = "close"

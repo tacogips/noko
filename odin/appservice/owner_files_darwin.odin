@@ -197,7 +197,7 @@ retire_record :: proc(dir: posix.FD, name: cstring) -> bool {
 
 // Calls in this package pass static names or the terminated stack temp name.
 @(private)
-owner_name_bytes :: proc(name: cstring) -> (bytes: [41]u8) {
+owner_name_bytes :: proc(name: cstring) -> (bytes: [42]u8) {
 	if name == nil {return}
 	for i in 0 ..< len(bytes) {
 		bytes[i] = ([^]u8)(rawptr(name))[i]

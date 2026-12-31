@@ -283,3 +283,458 @@ select_profile :: proc(s: Site, f: ^Fixture, arg: int) -> (result: Result, succe
 
 @(private)
 selection_callback :: proc(_: rawptr) -> bool {return true}
+
+@(private)
+Native_History :: struct {
+	files: [4]Snapshot,
+	service: Native_Service,
+	selected: app.Desktop_Stamp,
+	frozen, submission, submitted: Native_Record,
+	frozen_stamp, named_stamp: Stamp,
+	lock_pins: [2]app.Desktop_Pin,
+	identities: [2]Identity,
+	epoch, who, lock, challenge, submitted_at: u64,
+	deadline: i64,
+	expired, retired, exited, fault, logical_read: bool,
+}
+
+@(private)
+wire_pin :: proc(st: ^posix.stat_t) -> app.Desktop_Pin {
+	return {u64(st.st_dev), u64(st.st_ino)}
+}
+
+@(private)
+verify_stop_files :: proc(n: ^Native_Row, run: posix.FD) -> string {
+	st: posix.stat_t
+	if posix.fstat(run, &st) != .OK || wire_pin(&st) != n.run {return "owner.run.pin"}
+	parent := posix.openat(run, "..", {.CLOEXEC, .NOFOLLOW, .DIRECTORY})
+	if parent < 0 {return "owner.root.open"}
+	pinned := posix.fstat(parent, &st) == .OK && wire_pin(&st) == n.root
+	closed := posix.close(parent) == .OK
+	if !pinned || !closed {return "owner.root.pin"}
+	kinds := [4]u8{1, 2, 3, 2}
+	for name, i in ([4]cstring{"app.ready", "app.processing", "app.reply", "app.open"}) {
+		if read_snapshot(run, name) != n.files[i] {return string(name)}
+		if n.files[i].status == .Present && !valid_record(n.files[i].image, kinds[i]) {
+			return string(name)
+		}
+	}
+	if !verify_lock_witness(run, "app.lock", n.lock, n.lock_result) {return "owner.app.lock.custody"}
+	if !verify_lock_witness(run, "open.lock", n.serial, n.serial_result) {return "owner.open.lock.custody"}
+	if n.witness_fd < 0 || n.witness_fd > i64(max(i32)) || n.service_fd < -1 || n.service_fd > i64(max(i32)) ||
+	   n.client_fd < -1 || n.client_fd > i64(max(i32)) || n.witness_fd == n.service_fd ||
+	   n.witness_fd == n.client_fd || (n.client_fd >= 0 && n.client_fd == n.service_fd) ||
+	   (n.service_fd >= 0) != (n.lock_result == .Contended) {return "owner.run.descriptions"}
+	return ""
+}
+
+@(private)
+verify_lock_witness :: proc(run: posix.FD, name: cstring, pin: app.Desktop_Pin, result: Result) -> bool {
+	fd := posix.openat(run, name, {.RDWR, .CLOEXEC, .NOFOLLOW, .NONBLOCK})
+	if fd < 0 {return posix.errno() == .ENOENT && pin == {} && result == .None && name == "open.lock"}
+	actual, pinned := lock_stat(run, name)
+	st: posix.stat_t
+	pinned = pinned && posix.fstat(fd, &st) == .OK && private_record_meta(&st) && wire_pin(&st) == actual && actual == pin
+	got: i32 = -1
+	busy := false
+	if pinned {
+		got = fixture_flock(i32(fd), 2 | 4)
+		busy = got != 0 && (posix.errno() == .EAGAIN || posix.errno() == .EWOULDBLOCK)
+	}
+	closed := posix.close(fd) == .OK
+	return closed && pinned && (got == 0 || busy) && result == (.Contended if busy else .Acquired)
+}
+
+@(private)
+removal_effect :: proc(r: Native_Removal, before, after: Snapshot, dir: i64) -> bool {
+	if r.site == {} {return before == after}
+	if r.arg.dir != dir {return false}
+	switch before.status {
+	case .Missing: return r.found.number == 1 && r.result && before == after
+	case .Present, .Short, .Oversized:
+		return r.found.number == 2 && r.pin == before.pin &&
+			(after.status == .Missing if r.unlink.flag else after == before)
+	case .Unsafe: return r.found.number == 0 && !r.result && before == after
+	case .Changed, .IO: return false
+	}
+	return false
+}
+
+@(private)
+wire_read_call :: proc(call: Native_Call, read: Native_Read, dir: i64) -> bool {
+	if call.site == {} {return read.site == {}}
+	return read.site != {} && read.arg.dir == dir && native_within(call.site, read.site) &&
+		call.status == read.result && call.record == read.value
+}
+
+@(private)
+wire_write_call :: proc(call: Native_Call, write: Native_Write, dir: i64) -> bool {
+	if call.site == {} {return write.site == {}}
+	return write.site != {} && write.arg.dir == dir && native_within(call.site, write.site) && call.flag == write.result
+}
+
+@(private)
+wire_remove_call :: proc(call: Native_Call, retire: Native_Removal, dir: i64) -> bool {
+	if call.site == {} {return retire.site == {}}
+	return retire.site != {} && retire.arg.dir == dir && native_within(call.site, retire.site) && call.flag == retire.result
+}
+
+@(private)
+verify_election_wire :: proc(n: ^Native_Row, h: ^Native_History, input: Input, result: Result, physical: bool) -> string {
+	a := &n.election
+	free := h.who == 0 && h.epoch < 2
+	if input.op != .lock || !free {
+		if n.election_order.limit != 0 {return "owner.election.unreached"}
+		if input.op == .lock {
+			want := Result.Held if h.who != 0 || !physical else .HistoryLimit
+			if result != want || h.files != n.files {return "owner.election.probe_only"}
+		}
+		return ""
+	}
+	if a[.Allocation].site.entry != 1 || !a[.Allocation].flag || a[.App_Open].number != 0 ||
+	   !a[.App_Meta].flag || a[.Run_Open].number < 0 || !a[.Run_Meta].flag ||
+	   a[.Lock_Open].number < 0 || !a[.Lock_Meta].flag || !a[.First_Chain].flag ||
+	   a[.Flock].number != 0 || a[.Flock].operand != a[.Lock_Open].number || n.busy ||
+	   !a[.Second_Chain].flag || n.files[3] != h.files[3] {
+		return "owner.election.exclusive_prefix"
+	}
+	prefix := [?]Election_Site{.Allocation, .App_Open, .App_Meta, .Run_Open, .Run_Meta, .Lock_Open,
+		.Lock_Meta, .First_Chain, .Flock, .Second_Chain, .Prior}
+	previous: u32
+	for site in prefix {
+		if a[site].site.entry <= previous {return "owner.election.prefix_order"}
+		previous = a[site].site.done
+	}
+	dir := a[.Run_Open].number
+	if !wire_read_call(a[.Prior], n.prior, dir) {return "owner.election.prior_read"}
+	old := h.files[0]
+	if old.status == .Present && (n.prior.raw != .Private || n.prior.pin != old.pin ||
+	   n.prior.image != old.image || n.prior.total != len(Image)) ||
+	   old.status == .Missing && n.prior.result != .Missing {return "owner.election.prior_bytes"}
+	private := n.prior.result == .Private
+	root_matches := n.prior.value.stamp.root == n.root
+	lock_matches := n.prior.value.lock == n.lock
+	if (a[.Root_Match].site != {}) != private ||
+	   (a[.Lock_Match].site != {}) != (private && root_matches) ||
+	   (private && (a[.Root_Match].site.entry <= previous || a[.Root_Match].flag != root_matches ||
+	    n.root_pins != ([2]app.Desktop_Pin{n.prior.value.stamp.root, n.root}))) ||
+	   (private && root_matches && (a[.Lock_Match].site.entry <= a[.Root_Match].site.done ||
+	    a[.Lock_Match].flag != lock_matches || n.lock_pins != ([2]app.Desktop_Pin{n.prior.value.lock, n.lock}))) {
+		return "owner.election.prior_pins"
+	}
+	if a[.Lock_Match].site != {} {previous = a[.Lock_Match].site.done}
+	next := !private || root_matches && lock_matches
+	for retirement, i in n.retirements {
+		if (retirement.site != {}) != next ||
+		   (next && retirement.site.entry <= previous) ||
+		   !removal_effect(retirement, h.files[i], n.files[i], dir) {return "owner.election.retirement_attempts"}
+		next = next && retirement.result
+		if retirement.site != {} {previous = retirement.site.done}
+	}
+	if (n.open_check[0].site != {}) != next {return "owner.election.open_check"}
+	for call, i in n.open_check {
+		if (call.site != {}) != next {return "owner.election.open_check"}
+		if !next {continue}
+		state := n.files[3].status if i == 0 else (.Missing if n.serial == {} else .Present)
+		want := i64(1) if state == .Missing else i64(2) if state == .Present else i64(0)
+		if call.site.entry <= previous || call.number != want {return "owner.election.open_check"}
+		next = call.number != 0
+		previous = call.site.done
+	}
+	if (n.draw_owner != 0) != next || (n.draw_incarnation != 0) != next ||
+	   (next && !(previous < n.draw_owner && n.draw_owner < n.draw_incarnation)) {return "owner.election.draw"}
+	selected := next && n.drawn_owner != {} && n.drawn_incarnation != {}
+	if (a[.Selection].site != {}) != selected ||
+	   (selected && a[.Selection].site.entry <= n.draw_incarnation) {return "owner.election.selection"}
+	elected := selected && a[.Selection].flag
+	if elected {
+		if result != .Elected || n.lock_result != .Contended || n.service_fd != dir ||
+		   n.generation != 1 || n.selected.owner != n.drawn_owner || n.incarnation != n.drawn_incarnation ||
+		   n.selected.root != n.root || n.selected != n.service.stamp || n.service.cache != {} ||
+		   n.transferred <= a[.Selection].site.done || n.election_close.site != {} {
+			return "owner.election.transfer"
+		}
+	} else {
+		close := n.election_close
+		if result != .Refused || n.lock_result != .Acquired || n.transferred != 0 ||
+		   !close.freed || !close.result ||
+		   close.fds[0].operand != dir || close.fds[1].operand != a[.App_Open].operand ||
+		   close.fds[2].operand != a[.Lock_Open].number {
+			return "owner.election.cleanup"
+		}
+	}
+	return ""
+}
+
+@(private)
+verify_poll_wire :: proc(n: ^Native_Row, h: ^Native_History, input: Input, effect: Effect) -> string {
+	p := &n.poll
+	dir := n.service_fd
+	if !wire_read_call(p[.Ready_Reread], n.ready_read, dir) ||
+	   !wire_read_call(p[.Process_Read], n.process_read, dir) ||
+	   !wire_write_call(p[.Ready_Publish], n.ready_write, dir) ||
+	   !wire_write_call(p[.Rotation_Publish], n.rotation_write, dir) ||
+	   !wire_write_call(p[.Ack_Publish], n.ack_write, dir) ||
+	   !wire_remove_call(p[.Ready_Retire], n.ready_remove, dir) ||
+	   !wire_remove_call(p[.Process_Pre_Retire], n.process_pre_remove, dir) ||
+	   !wire_remove_call(p[.Process_Retire], n.process_remove, dir) {return "owner.poll.record_binding"}
+	if n.ready_read.site != {} && n.ready_read.result == .Private && n.rotation_write.site == {} &&
+	   (n.ready_read.pin != n.files[0].pin || n.ready_read.image != n.files[0].image ||
+	    n.ready_read.value != n.service.cache) {return "ready.reread"}
+	if n.ready_write.moved.flag && n.rotation_write.site == {} && n.ready_write.image != n.files[0].image ||
+	   n.rotation_write.moved.flag && n.rotation_write.image != n.files[0].image ||
+	   n.ack_write.moved.flag && n.ack_write.image != n.files[2].image {return "owner.poll.published_bytes"}
+	if p[.Process_Rename].site != {} {
+		if !operand_named(n.from, "app.open") || !operand_named(n.to, "app.processing") ||
+		   n.from.dir != dir || n.to.dir != dir ||
+		   (p[.Process_Sync].site != {}) != (p[.Process_Rename].number == 0) ||
+		   (n.rename_sync.site != {} && n.rename_sync.operand != dir) ||
+		   !native_within(p[.Process_Sync].site, n.rename_sync.site) ||
+		   n.rename_sync.flag != p[.Process_Sync].flag {
+			return "claim.rename"
+		}
+	} else if p[.Process_Sync].site != {} || n.rename_sync.site != {} || n.rename_attempts != 0 {
+		return "claim.rename.skipped"
+	}
+	if n.rename_sync.site != {} && (n.rename_attempts == 0 || n.rename_attempts > 32) {return "claim.sync"}
+	if p[.Chain].site != {} {
+		if (p[.Stopping].site != {}) != p[.Chain].flag ||
+		   (p[.Selection].site != {}) != (p[.Chain].flag && !p[.Stopping].flag) ||
+		   (p[.Stopping].site != {} && p[.Stopping].site.entry <= p[.Chain].site.done) ||
+		   (p[.Selection].site != {} && p[.Selection].site.entry <= p[.Stopping].site.done) {
+			return "owner.poll.prefix"
+		}
+	}
+	if n.poll_failed {
+		bad := !n.failure_after.fault || n.failure_after.stamp != {} ||
+			n.failure_after.stopping != n.failure_before.stopping ||
+			n.failure_after.cache != n.failure_before.cache || !n.signal_after || !n.stopped
+		if bad || n.failure_after != n.service || p[.Exit_Chain].site != {} {return "owner.poll.failure"}
+	} else if n.failure_after != {} || n.signal_after || n.signal_before {
+		return "owner.poll.failure.skipped"
+	}
+	#partial switch input.op {
+	case .ready:
+		for i in 1 ..< len(n.files) {
+			if n.files[i] != h.files[i] {return "ready.neighbors"}
+		}
+		if !removal_effect(n.ready_remove, h.files[0], n.files[0], dir) && !n.ready_write.moved.flag {
+			return "ready.retirement"
+		}
+		active := h.who != 0 && h.who == u64(abs(input.arg)) && !h.service.stopping && !h.service.fault
+		if (p[.Chain].site != {}) != active {return "ready.admission"}
+		if !active {
+			if effect.result != .Refused || n.ready_write.site != {} || n.ready_read.site != {} ||
+			   n.ready_remove.site != {} || n.service != h.service {return "ready.admission.skipped"}
+		} else if p[.Selection].site != {} {
+			if n.ready_before != h.service.cache ||
+			   n.captured_stamp != (n.failure_before.stamp if n.poll_failed else n.service.stamp if n.captured_attached else {}) ||
+			   n.captured_attached != n.service.attached ||
+			   (n.ready_remove.site != {}) != (n.captured_stamp == {} && n.ready_before.stamp != {}) ||
+			   (n.ready_write.site != {} && (input.arg < 0 || n.ready_drawn != n.ready_write.value ||
+			    n.captured_stamp == {} || n.ready_before.stamp == n.captured_stamp)) ||
+			   effect.result != (.Ready if n.ready_read.result == .Private && n.ready_read.site != {} && !n.poll_failed else .Refused) {
+				return "ready.refresh"
+			}
+		}
+	case .shutdown:
+		if input.arg != 1 || h.exited || !n.exited || !n.stopped || n.exit_before != h.service ||
+		   p[.Exit_Chain].site == {} || n.exit_after != n.service || n.exit_after.stamp != {} ||
+		   n.exit_fault_before != n.exit_before.fault || n.exit_fault_after != n.service.fault ||
+		   n.exit_fault_after != (n.exit_fault_before || !n.exit_retired) ||
+		   n.exit_retired != (p[.Exit_Chain].flag && n.exit_remove.result) ||
+		   (n.exit_remove.site != {}) != p[.Exit_Chain].flag ||
+		   (n.exit_remove.site != {} && n.exit_remove.site.entry <= p[.Exit_Chain].site.done) ||
+		   !removal_effect(n.exit_remove, h.files[0], n.files[0], dir) ||
+		   n.files[1] != h.files[1] || n.files[2] != h.files[2] || n.files[3] != h.files[3] ||
+		   effect.result != (.Retired if n.exit_retired else .Fault) {return "shutdown.retirement"}
+	case:
+		if p[.Exit_Chain].site != {} || n.exit_remove.site != {} || n.exit_before != {} || n.exit_after != {} {
+			return "shutdown.skipped"
+		}
+	}
+	return ""
+}
+
+@(private)
+wire_request :: proc(h: ^Native_History, r: Native_Record) -> (Request, bool) {
+	if r == {} {return {}, true}
+	frozen := h.frozen
+	if frozen == {} || r.stamp != frozen.stamp || r.incarnation != frozen.incarnation ||
+	   r.challenge != frozen.challenge || r.nonce == {} || r.nonce != h.submission.nonce ||
+	   (r.expiry != 1 && r.expiry != h.deadline) {return {}, false}
+	return {h.frozen_stamp, 1, r.lock == frozen.lock,
+		r.profiles == frozen.profiles && r.materialized == frozen.materialized,
+		r.expiry != 1 && r.expiry == h.deadline}, true
+}
+
+@(private)
+wire_stamp :: proc(h: ^Native_History, r: Native_Record) -> (Stamp, bool) {
+	lock: u64
+	for known, i in h.lock_pins {
+		if known != {} && known == r.lock {lock = u64(i+1)}
+	}
+	profile := profile_id(r.stamp)
+	for identity, i in h.identities {
+		if identity.who != 0 && lock != 0 && profile != 0 && identity.owner == r.stamp.owner &&
+		   identity.incarnation == r.incarnation && identity.root == r.stamp.root {
+			return {identity.who, u64(i+1), lock, r.stamp.selection_generation, profile, h.challenge}, true
+		}
+	}
+	return {}, false
+}
+
+@(private)
+verify_native_projection :: proc(s: Site, n: ^Native_Row, h: ^Native_History, op: Input, effect: Effect, physical: bool,
+	projected: Projection, first: ^string) -> bool {
+	saved_files := h.files
+	if op.op == .replaceLock {
+		if h.lock != 1 || n.lock == h.lock_pins[0] || n.lock_result != .Acquired || !n.drop.freed {
+			first^ = "owner.lock.replacement"
+			return false
+		}
+		h.lock, h.lock_pins[1] = 2, n.lock
+	}
+	if n.lock != h.lock_pins[h.lock-1] {first^ = "owner.lock.pin"; return false}
+	if op.op == .lock && effect.result == .Elected {
+		if h.epoch >= len(h.identities) || (h.epoch > 0 &&
+		   (n.drawn_owner == h.identities[h.epoch-1].owner || n.drawn_incarnation == h.identities[h.epoch-1].incarnation)) {
+			first^ = "owner.election.identity"
+			return false
+		}
+		h.identities[h.epoch] = {n.drawn_owner, n.drawn_incarnation, n.root, u64(op.arg)}
+		h.epoch += 1
+		h.who, h.challenge = u64(op.arg), 1
+		h.retired, h.exited, h.fault, h.logical_read = false, false, false, false
+	} else if op.op == .crash || op.op == .replaceLock {
+		if !n.drop.freed || n.drop.site == {} || n.drop.fault != h.service.fault ||
+		   n.service != {} || n.lock_result != .Acquired || saved_files != n.files {
+			first^ = "owner.drop.custody"
+			return false
+		}
+		for fd in n.drop.fds {
+			if fd.site == {} || !fd.flag {first^ = "owner.drop.close"; return false}
+		}
+		h.who, h.fault = 0, n.drop.fault
+	} else if n.drop.site != {} {
+		first^ = "owner.drop.skipped"
+		return false
+	}
+	if n.rotation_write.result {h.challenge = 2}
+	if n.files[0].status == .Present && n.files[0] != saved_files[0] {
+		new_image := n.files[0].image
+		if !(n.ready_write.moved.flag && n.ready_write.image == new_image ||
+		     n.rotation_write.moved.flag && n.rotation_write.image == new_image) {
+			first^ = "ready.publication.identity"
+			return false
+		}
+		stamp, bound := wire_stamp(h, packet_record(new_image))
+		if !bound {first^ = "ready.identity"; return false}
+		h.named_stamp = stamp
+	}
+	if n.files[0].status == .Missing {h.named_stamp = {}}
+	if op.op == .freeze {
+		if h.frozen != {} || n.frozen == {} || n.files[0].status != .Present ||
+		   n.frozen != packet_record(n.files[0].image) || n.serial_result != .Contended {
+			first^ = "owner.freeze.image"
+			return false
+		}
+		h.frozen, h.frozen_stamp = n.frozen, h.named_stamp
+	}
+	if h.frozen != n.frozen {first^ = "owner.freeze.continuity"; return false}
+	if op.op == .submit {
+		w := n.fixture_submit
+		if !w.result || w.arg.dir != n.witness_fd || w.image != n.files[3].image ||
+		   saved_files[3].status != .Missing || n.submission.expiry != n.deadline || n.deadline <= 0 ||
+		   n.submission.stamp != n.frozen.stamp || n.submission.incarnation != n.frozen.incarnation ||
+		   n.submission.challenge != n.frozen.challenge || n.submission.lock != n.frozen.lock ||
+		   n.submission.profiles != n.frozen.profiles || n.submission.materialized != n.frozen.materialized {
+			first^ = "owner.submit.image"
+			return false
+		}
+		expected := n.submission
+		if op.arg == 1 {expected.lock.device ~= 1}
+		if op.arg == 2 {expected.materialized = !expected.materialized}
+		if op.arg == 3 {expected.expiry = 1}
+		if n.submitted != expected || w.value != expected || n.submitted_at != h.epoch {
+			first^ = "owner.submit.fault_operand"
+			return false
+		}
+		h.submission, h.submitted, h.submitted_at = n.submission, n.submitted, h.epoch
+	} else if n.fixture_submit.site != {} || h.submission != n.submission || h.submitted != n.submitted {
+		first^ = "owner.submit.continuity"
+		return false
+	}
+	if h.deadline != 0 && h.deadline != n.deadline ||
+	   (h.deadline == 0 && n.deadline != 0 && op.op != .expire && op.op != .submit) ||
+	   n.expired != (h.expired || op.op == .expire) || n.submitted_at != h.submitted_at {
+		first^ = "owner.deadline.continuity"
+		return false
+	}
+	h.deadline, h.expired = n.deadline, n.expired
+	if op.op == .shutdown {
+		h.retired, h.exited = n.exit_retired, true
+	}
+	if n.retired != h.retired || n.exited != h.exited || n.last_fault != h.fault {
+		first^ = "owner.lifetime.continuity"
+		return false
+	}
+	if n.service_fd >= 0 {
+		if h.epoch == 0 || h.who == 0 {first^ = "owner.selection.custody"; return false}
+		identity := h.identities[h.epoch-1]
+		if n.incarnation != identity.incarnation || n.selected.owner != identity.owner ||
+		   n.selected.root != identity.root || (n.service.stamp != {} &&
+		    (n.service.stamp != n.selected || n.generation != n.selected.selection_generation)) ||
+		   (n.service.fault || n.service.stopping) != n.stopped {
+			first^ = "owner.selection.identity"
+			return false
+		}
+	} else if n.selected != h.selected || n.service != {} || n.incarnation != {} || n.stopped {
+		first^ = "owner.selection.retained"
+		return false
+	}
+	if op.op == .read && !physical {h.logical_read = true}
+	p := Projection{
+		stamp = {h.who, h.epoch, h.lock, n.selected.selection_generation, profile_id(n.selected), h.challenge},
+		accepting = h.epoch == 0 || h.who != 0 && !n.stopped, physical = physical,
+		host_attached = n.service.attached, submitted_at = h.submitted_at, expired = h.expired,
+		fault = n.service.fault if h.who != 0 else h.fault, retired = h.retired,
+		ready_bytes = h.named_stamp if physical else {}, decoded = n.stage == 5 && n.decode == .Private,
+	}
+	if n.stage < 1 || n.stage > 6 {first^ = "owner.poll.stage"; return false}
+	if n.frozen != {} {p.frozen = {h.frozen_stamp, 1, true, n.frozen.materialized, true}}
+	if n.files[0].status == .Present && p.accepting && n.service.stamp != {} &&
+	   n.service.cache == packet_record(n.files[0].image) && n.service.cache.stamp == n.service.stamp {
+		p.ready = h.named_stamp
+	}
+	if n.files[3].status == .Present {
+		if packet_record(n.files[3].image) != h.submitted {first^ = "wire.exact_bytes"; return false}
+		if saved_files[3].status == .Present && saved_files[3] != n.files[3] {first^ = "wire.pin"; return false}
+	}
+	if n.files[1].status == .Present && saved_files[3].status == .Present && saved_files[3] != n.files[1] {
+		first^ = "process.rename.pin"
+		return false
+	}
+	for file, i in n.files {
+		if file.status != .Present || i == 0 {continue}
+		r := packet_record(file.image)
+		if i == 2 && r != h.submission {first^ = "reply.exact_bytes"; return false}
+		request, valid := wire_request(h, r)
+		if !valid {first^ = "owner.named_request.identity"; return false}
+		switch i {
+		case 1: p.process_bytes = request
+		case 2: if !h.logical_read {p.reply = request}
+		case 3: p.wire = request
+		}
+	}
+	local := [?]Native_Record{n.claim, n.service.pending, n.service.accepted, n.ack}
+	output := [?]^Request{&p.claimed, &p.pending, &p.accepted, &p.ack}
+	for r, i in local {
+		request, valid := wire_request(h, r)
+		if !valid {first^ = "owner.mailbox.identity"; return false}
+		output[i]^ = request
+	}
+	h.files, h.service, h.selected = n.files, n.service, n.selected
+	return compare_projection(s, first, "s.native", p, projected)
+}
+
