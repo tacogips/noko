@@ -641,7 +641,8 @@ module desktopimage {
 
   // Directed fixtures use the same operations as the step relations.
   action prefix(attempt: int, id: int, end: int): bool =
-    init.then(begin(attempt))
+    if (end == 0) init.then(begin(attempt))
+    else init.then(begin(attempt))
       .then(end.reps(i => complete(matchingInput(i + 1, attempt, id), "none")))
 
   val noReceipt = publicationRecord.receiptAttempt == absent and safe
