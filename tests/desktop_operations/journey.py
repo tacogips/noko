@@ -298,6 +298,25 @@ def operation_once(h):
     f.record(damaged_before=damaged, damaged_after=tree(f.store))
 
 
+def dismiss_unconfirmed(h):
+    for mode in ("dismiss_on_close", "dismiss_on_hide"):
+        f = Fixture(h, mode).prepared()
+        before = tree(f.store)
+        drawn = frames(f.drive(mode))
+        require(set(drawn) == {"preview", "dismissed", "escaped"}, f"{mode}: mounted confirmation frames")
+        require("Confirm Run" in drawn["preview"], f"{mode}: initial confirmation control")
+        for frame in ("dismissed", "escaped"):
+            labels = drawn[frame]
+            require("Run selected local instance" in labels and "Confirm Run" not in labels
+                    and not any(label.startswith("Run 1 ·") for label in labels),
+                    f"{mode}: {frame} carried prior confirmation or receipt")
+        require(f.history() == [] and f.history("neighbor", "project") == [],
+                f"{mode}: dismissal admitted a run")
+        after = tree(f.store)
+        require(after == before, f"{mode}: dismissal changed durable state")
+        f.record(before=before, after=after, dispatches=0, frames=list(drawn))
+
+
 def duplicate_and_quit(h):
     for mode in ("duplicate", "quit_owned", "quit_held", "quit_before_reserve", "quit_after_start",
                  "completion_first", "manual_stop", "manual_quit", "quit_replaced_root"):
@@ -448,6 +467,7 @@ def main():
     h = Harness(run, noko, driver)
     try:
         operation_once(h)
+        dismiss_unconfirmed(h)
         duplicate_and_quit(h)
         refusals_and_cuts(h)
     finally:

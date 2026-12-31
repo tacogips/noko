@@ -41,7 +41,7 @@ run :: proc(args: []string) -> int {
 	home := string(posix.getenv("HOME"))
 	if !strings.has_suffix(home, "/home") || kit.check_home(home, args[1], context.temp_allocator) != .None {return fail("private HOME refused")}
 	switch args[0] {
-	case "before_reload", "operation_once", "reopen", "damaged":
+	case "before_reload", "operation_once", "reopen", "damaged", "dismiss_on_close", "dismiss_on_hide":
 		return screen_run(args[0], home, args[1])
 	case:
 		return probe_run(args[0], home)
@@ -106,7 +106,6 @@ screen_run :: proc(mode, home, scratch: string) -> int {
 		pump = nap, detach = desk_detach, run = desk_run, config = {title = "Noko", width = WIDTH, height = HEIGHT}}
 	shell, created := appshell.shell_create(SCREENS[:], hub, desk, a)
 	if created {
-		appmodel.hub_set_visible(hub, true)
 		if appservice.spawn(sup, appmodel.hub_service(hub)) == .None {
 			result := appshell.shell_run(shell)
 			fixture.ok = fixture.ok && result.failure == .None
@@ -123,9 +122,12 @@ screen_run :: proc(mode, home, scratch: string) -> int {
 
 capture :: proc(sh: ^appshell.Shell) -> bool {
 	pixels, why := appshell.shell_capture(sh, WIDTH, HEIGHT, 1)
-	if why != .None {return false}
+	if why != .None {
+		fmt.eprintfln("desktop operations driver: capture failed: %v", why)
+		return false
+	}
 	defer paint.release(&pixels)
-	return len(pixels.data) > 0 && sh.content_valid
+	return len(pixels.data) > 0 && sh.frame.label_count > 0
 }
 
 label :: proc(sh: ^appshell.Shell, text: string) -> bool {
@@ -140,24 +142,30 @@ wait_label :: proc(sh: ^appshell.Shell, text: string) -> bool {
 	for time.tick_since(start) < WAIT {
 		_ = appshell.shell_turn({phase = .Live}, sh)
 		if sh.dirty && !capture(sh) {return false}
-		if !sh.dirty && label(sh, text) {return true}
+		if !sh.dirty && sh.content_valid && label(sh, text) {return true}
 		time.sleep(15 * time.Millisecond)
 	}
 	fmt.eprintfln("missing frame label %q", text)
 	return false
 }
 
-click :: proc(sh: ^appshell.Shell, text: string) -> bool {
+control_point :: proc(sh: ^appshell.Shell, text: string) -> (f64, f64, bool) {
 	for line in sh.frame.labels[:sh.frame.label_count] {
 		if !strings.has_prefix(line.text, text) {continue}
 		x, y := line.baseline.x + 4, line.baseline.y - 6
 		if ui.window_pick(&sh.scene, {f32(x), f32(y)}).id == ui.NO_ID {continue}
-		appshell.shell_pointer(sh, {kind = .Down, x = x, y = y})
-		appshell.shell_pointer(sh, {kind = .Up, x = x, y = y})
-		return true
+		return x, y, true
 	}
 	fmt.eprintfln("missing frame control %q", text)
-	return false
+	return 0, 0, false
+}
+
+click :: proc(sh: ^appshell.Shell, text: string) -> bool {
+	x, y, ok := control_point(sh, text)
+	if !ok {return false}
+	appshell.shell_pointer(sh, {kind = .Down, x = x, y = y})
+	appshell.shell_pointer(sh, {kind = .Up, x = x, y = y})
+	return true
 }
 
 Frame_Line :: struct {
@@ -175,7 +183,8 @@ write_frame :: proc(sh: ^appshell.Shell, name: string) -> bool {
 }
 
 present :: proc(sh: ^appshell.Shell, pick: string) -> bool {
-	if !click(sh, "Operations") || !capture(sh) || !click(sh, "Local operations") {return false}
+	// Wait for the Operations source to open before posting its first action.
+	if !click(sh, "Operations") || !wait_label(sh, "Service log") || !click(sh, "Local operations") {return false}
 	return wait_label(sh, pick) && click(sh, pick)
 }
 
@@ -199,7 +208,42 @@ checkpoint :: proc(f: ^Desk_Fixture) -> bool {
 	return false
 }
 
-screen_journey :: proc(f: ^Desk_Fixture, sh: ^appshell.Shell, hooks: window.Resident_Request,
+open_offscreen :: proc(f: ^Desk_Fixture, mounted: ^window.Resident_Request,
+	turn: proc(window.Resident_Event, rawptr) -> window.Resident_Request, data: rawptr,
+) -> bool {
+	f.queued = f.menu_open
+	mounted^ = turn({phase = .Idle}, data)
+	if mounted.action != .Open || mounted.user == nil {return false}
+	// Invoke the shell side of init, since the paint adapter needs a native
+	// window and renderer. This also restores the visible feed cadence.
+	host := (^paint.Host)(mounted.user)
+	return host.on_init != nil && host.on_init(host, nil)
+}
+
+close_offscreen :: proc(mounted: ^window.Resident_Request,
+	turn: proc(window.Resident_Event, rawptr) -> window.Resident_Request, data: rawptr,
+) -> bool {
+	host := (^paint.Host)(mounted.user)
+	if mounted.action != .Open || host == nil || host.on_close == nil {return false}
+	host.on_close(host, nil, .Native_Closed)
+	mounted^ = {}
+	return turn({phase = .Ended}, data).action == .Wait
+}
+
+reconnect_frame :: proc(sh: ^appshell.Shell) -> bool {
+	// Painting the waiting view sends Shown. Operations posts its reconnect
+	// action from that callback and invalidates input until the action is read.
+	return sh.dirty && !sh.content_valid && capture(sh) &&
+		label(sh, "Waiting for a fresh local view") && !label(sh, "After ") &&
+		!label(sh, "Confirm Run") && sh.dirty && !sh.content_valid
+}
+
+preview :: proc(sh: ^appshell.Shell) -> bool {
+	return wait_label(sh, "Run selected local instance") && click(sh, "Run selected local instance") &&
+		wait_label(sh, "Confirm local run") && label(sh, "Instance revision 1 · proposed session 1")
+}
+
+screen_journey :: proc(f: ^Desk_Fixture, sh: ^appshell.Shell, mounted: ^window.Resident_Request,
 	turn: proc(window.Resident_Event, rawptr) -> window.Resident_Request, data: rawptr,
 ) -> bool {
 	if !present(sh, "user / nightly") {return false}
@@ -207,6 +251,28 @@ screen_journey :: proc(f: ^Desk_Fixture, sh: ^appshell.Shell, hooks: window.Resi
 	case "before_reload":
 		return wait_label(sh, "Reload this instance") && !label(sh, "Run selected local instance") &&
 			write_frame(sh, "before_reload")
+	case "dismiss_on_close", "dismiss_on_hide":
+		if !preview(sh) || !write_frame(sh, "preview") {return false}
+		x, y, found := control_point(sh, "Confirm Run")
+		if !found {return false}
+		mounted.hooks.pointer(nil, mounted.user, {kind = .Down, x = x, y = y})
+		if sh.pressed == ui.NO_ID {return false}
+		if f.mode == "dismiss_on_close" {
+			if !close_offscreen(mounted, turn, data) || !open_offscreen(f, mounted, turn, data) {return false}
+		} else {
+			mounted.hooks.visibility(nil, mounted.user, .Hidden)
+			mounted.hooks.visibility(nil, mounted.user, .Visible)
+		}
+		if !reconnect_frame(sh) {return false}
+		// An old Confirm press cannot be completed on the new presentation.
+		mounted.hooks.pointer(nil, mounted.user, {kind = .Up, x = x, y = y})
+		if !wait_label(sh, "Run selected local instance") ||
+		   label(sh, "Confirm Run") || label(sh, "Run 1 ·") || !write_frame(sh, "dismissed") {return false}
+		// Reconnecting requires a fresh preview. Escape follows the same safe
+		// dismissal contract as Return, leaving the session available.
+		return preview(sh) && appshell.shell_key(sh, {kind = .Down, key_code = window.KEY_ESCAPE}) &&
+			wait_label(sh, "Run selected local instance") && !label(sh, "Confirm Run") &&
+			!label(sh, "Run 1 ·") && write_frame(sh, "escaped")
 	case "reopen", "damaged":
 		if !wait_label(sh, "Run 1 · completed") || !click(sh, "Run 1 · completed") {return false}
 		if f.mode == "damaged" {
@@ -216,33 +282,30 @@ screen_journey :: proc(f: ^Desk_Fixture, sh: ^appshell.Shell, hooks: window.Resi
 			click(sh, "Choose page") && wait_label(sh, "Page 2 · after 33") &&
 			click(sh, "Page 2 · after 33") && wait_label(sh, "After 33") && write_frame(sh, "reopen_seek")
 	}
-	if !wait_label(sh, "Run selected local instance") || !click(sh, "Run selected local instance") ||
-	   !wait_label(sh, "Confirm local run") || !label(sh, "Instance revision 1 · proposed session 1") ||
+	if !preview(sh) ||
 	   !label(sh, "Quitting the app requests cancellation") || !write_frame(sh, "confirmation") {return false}
 	if !appshell.shell_key(sh, {kind = .Down, key_code = window.KEY_RETURN}) ||
-	   !wait_label(sh, "Run selected local instance") || label(sh, "Run 1 ·") ||
-	   !click(sh, "Run selected local instance") || !wait_label(sh, "Confirm local run") ||
-	   !click(sh, "Confirm Run") {return false}
+	   !wait_label(sh, "Run selected local instance") || label(sh, "Run 1 ·") {
+		fmt.eprintln("desktop operations driver: Return did not cancel the confirmation")
+		return false
+	}
+	if !preview(sh) || !click(sh, "Confirm Run") || sh.content_valid || !sh.dirty {return false}
 	// Closing the presentation immediately after confirmation must keep the
 	// queued request and its owner alive.
-	host := (^paint.Host)(hooks.user)
-	host.on_close(host, nil, .Native_Closed)
-	_ = turn({phase = .Ended}, data)
-	f.queued = f.menu_open
-	first_open := turn({phase = .Idle}, data)
-	if first_open.action != .Open || !capture(sh) || !wait_label(sh, "After 0") || !write_frame(sh, "page_0") {return false}
+	if !close_offscreen(mounted, turn, data) || !open_offscreen(f, mounted, turn, data) ||
+	   !reconnect_frame(sh) {
+		fmt.eprintln("desktop operations driver: first presentation did not reconnect after confirmation")
+		return false
+	}
+	if !wait_label(sh, "After 0") || !label(sh, "Run 1 · completed") || !write_frame(sh, "page_0") {return false}
 	if !checkpoint(f) || !wait_label(sh, "After 0") || !click(sh, "Next") || !wait_label(sh, "After 33") || !write_frame(sh, "page_33") {return false}
 
 	// Use the shell's visibility and close callbacks supplied to the Desk.
 	// The offscreen capture and model are the same live shell, with no window.
-	first_open.hooks.visibility(nil, first_open.user, .Hidden)
-	if !capture(sh) || label(sh, "After 33") {return false}
-	host = (^paint.Host)(first_open.user)
-	host.on_close(host, nil, .Native_Closed)
-	_ = turn({phase = .Ended}, data)
-	f.queued = f.menu_open
-	opened := turn({phase = .Idle}, data)
-	if opened.action != .Open || !capture(sh) || !wait_label(sh, "After 33") || !write_frame(sh, "reconnected") {return false}
+	mounted.hooks.visibility(nil, mounted.user, .Hidden)
+	if !reconnect_frame(sh) || !close_offscreen(mounted, turn, data) ||
+	   !open_offscreen(f, mounted, turn, data) || !reconnect_frame(sh) ||
+	   !wait_label(sh, "After 33") || !write_frame(sh, "reconnected") {return false}
 	if !click(sh, "Next") || !wait_label(sh, "After 65") || !write_frame(sh, "page_65") {return false}
 	if !click(sh, "Next") || !wait_label(sh, "End of run events.") || !write_frame(sh, "empty") {return false}
 	return click(sh, "First") && wait_label(sh, "After 0") && write_frame(sh, "first_again")
@@ -252,9 +315,12 @@ desk_run :: proc(user: rawptr, turn: proc(window.Resident_Event, rawptr) -> wind
 	f := (^Desk_Fixture)(user)
 	sh := (^appshell.Shell)(data)
 	if f.menu_open == 0 || f.menu_quit == 0 {return {}}
-	f.queued = f.menu_open
-	opened := turn({phase = .Idle}, data)
-	f.ok = opened.action == .Open && capture(sh) && screen_journey(f, sh, opened, turn, data)
+	mounted: window.Resident_Request
+	f.ok = open_offscreen(f, &mounted, turn, data) && capture(sh) && sh.content_valid &&
+		screen_journey(f, sh, &mounted, turn, data)
+	if mounted.action == .Open {
+		f.ok = close_offscreen(&mounted, turn, data) && f.ok
+	}
 	f.queued = f.menu_quit
 	f.ok = turn({phase = .Idle}, data).action == .Quit && f.ok
 	return {}
