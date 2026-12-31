@@ -22,6 +22,8 @@ MAX_PERIOD_MS :: 3_600_000
 Env :: struct {
 	home: string,
 	local_work: rawptr, // optional, owned by the native executable through source shutdown
+	workflow_authoring: bool, // the native app opts in
+	authoring_hub: ^Hub, // set by hub_create, borrowed by the source
 }
 
 Problem :: struct {

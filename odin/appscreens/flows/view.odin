@@ -72,6 +72,9 @@ Install :: struct {
 @(private)
 Screen_State :: struct {
 	tab:        Tab,
+	authoring: bool,
+	author_modal: bool,
+	author_pending: u64,
 	lists:      [Tab]appshell.List,
 	selected:   [Tab]u64, // keys, so that new rows do not move it; 0 none
 	at:         [Tab]int, // where selected was; true only while its row is there
@@ -555,6 +558,15 @@ screen_build :: proc(state: rawptr, v: ^appshell.View, f: ^appshell.Frame) {
 		r := a.tabs[tab]
 		button(f, r, {KIND_TAB, u64(tab)}, "Workflows" if tab == .Workflows else "Packages", theme.subtle if s.tab == tab else theme.surface, theme.ink)
 	}
+	if appshell.view_authoring_enabled(v) {
+		button(f, {a.tabs[.Workflows].left - 100, area.top + 16, 92, 32}, {KIND_TAB, 2},
+			"Author", theme.subtle if s.authoring else theme.surface, theme.ink)
+	}
+	if s.authoring {
+		if ok {author_build(v, f, &data.author)}
+		if s.full {author_label(f, v, 762, "The action queue is busy.")}
+		return
+	}
 	if problem := problem_line(s, v); problem != "" {
 		appshell.frame_label(f, problem, .Body, x, a.problem.top + 21, a.problem.width - 32, theme.coral)
 	}
@@ -622,8 +634,13 @@ clicked :: proc(s: ^Screen_State, v: ^appshell.View, e: appshell.Event) -> bool 
 		s.full = false
 		return changed
 	case KIND_TAB:
+		if t.key == 2 && appshell.view_authoring_enabled(v) {
+			s.authoring = true
+			return true
+		}
 		if t.key > u64(Tab.Packages) {return false}
-		changed := s.tab != Tab(t.key)
+		changed := s.authoring || s.tab != Tab(t.key)
+		s.authoring = false
 		s.tab = Tab(t.key)
 		return changed
 	case KIND_CONTROL:
@@ -691,10 +708,14 @@ screen_event :: proc(state: rawptr, v: ^appshell.View, e: appshell.Event) -> boo
 	s := (^Screen_State)(state)
 	switch e.kind {
 	case .Click:
+		if s.author_modal {return false}
+		if s.authoring && e.target.kind != KIND_TAB {return author_click(s, v, e)}
 		return clicked(s, v, e)
 	case .Scroll:
+		if s.authoring {return false}
 		return scrolled(s, v, e)
 	case .Key:
+		if s.authoring {return false}
 		return key_down(s, v, e)
 	case .Data:
 		if data, ok := data_of(v); ok {reindex(s, data)}
@@ -705,6 +726,7 @@ screen_event :: proc(state: rawptr, v: ^appshell.View, e: appshell.Event) -> boo
 		return true
 	case .Outcome:
 		ticket := e.outcome.ticket
+		if ticket == s.author_pending {s.author_pending = 0}
 		// An answered show clears only the ticket, so that a failing workflow is
 		// not asked for in a loop.
 		if ticket != 0 && ticket == s.show.ticket {s.show.ticket = 0}

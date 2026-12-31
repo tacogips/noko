@@ -34,6 +34,8 @@ Desk :: struct {
 	run:    proc(user: rawptr, turn: proc(window.Resident_Event, rawptr) -> window.Resident_Request, data: rawptr) -> window.Result,
 	// Why the last pump that returned false did so. May be nil.
 	pump_error: proc(user: rawptr) -> status_item.Result,
+	author_folder: proc(user: rawptr, a: mem.Allocator) -> (string, bool),
+	author_panel: proc(user: rawptr, request: Author_Panel, a: mem.Allocator) -> (string, bool),
 	config: window.Config, // title, size and activation; copied for each open
 }
 

@@ -127,6 +127,7 @@ Note :: struct {
 }
 
 Data :: struct {
+	author:        Author_View,
 	notes:         [Part]Note,
 	workflows:     []Workflow, // by id
 	packages:      []Package, // by name

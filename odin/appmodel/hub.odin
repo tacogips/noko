@@ -16,6 +16,7 @@ Hub :: struct {
 	count:        int,
 
 	mutex:        sync.Mutex,
+	author_input: Author_Input,
 	// Everything below is guarded by mutex.
 	pending:      [MAX_SECTIONS]^Snapshot,
 	health:       [MAX_SECTIONS]Health,
@@ -63,6 +64,7 @@ hub_create :: proc(env: Env, sources: []Source, a: mem.Allocator) -> (^Hub, bool
 	copy(copied, sources)
 	h.allocator = a
 	h.env = env
+	h.env.authoring_hub = h if env.workflow_authoring else nil
 	h.sources = copied
 	h.count = len(copied)
 	h.room = MAX_ACTIONS
@@ -76,6 +78,7 @@ hub_destroy :: proc(h: ^Hub) {
 		snapshot_free(h.pending[i], h.allocator)
 		h.pending[i] = nil
 	}
+	author_input_clear(h)
 	a := h.allocator
 	delete(h.sources, a)
 	free(h, a)
@@ -141,6 +144,7 @@ hub_stop :: proc(h: ^Hub) -> (abandoned: int) {
 	sync.mutex_lock(&h.mutex)
 	if !h.stopped {
 		h.stopped = true
+		author_input_clear(h)
 		// hub_post keeps room for the outcome of every accepted action.
 		for h.queued > 0 && h.outcome_count < MAX_ACTIONS {
 			action := h.queue[h.queue_first]

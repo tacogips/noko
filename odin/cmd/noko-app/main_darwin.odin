@@ -60,7 +60,7 @@ run :: proc(args: []string) -> int {
 	listed, fits := appshell.screen_sources(SCREENS[:], &sources)
 	hub: ^appmodel.Hub
 	made := false
-	if fits {hub, made = appmodel.hub_create({home = home, local_work = work}, listed, context.allocator)}
+	if fits {hub, made = appmodel.hub_create({home = home, local_work = work, workflow_authoring = true}, listed, context.allocator)}
 	if !made {
 		return undo(supervisor, nil, nil, home, "the screens could not be registered")
 	}

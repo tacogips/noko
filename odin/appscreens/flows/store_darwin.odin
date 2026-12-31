@@ -764,6 +764,7 @@ native_store :: proc(n: ^Native) -> Store {
 Source_State :: struct {
 	native:    Native,
 	reader:    ^Reader,
+	author:    Author,
 	allocator: mem.Allocator,
 }
 
@@ -783,22 +784,43 @@ source_open :: proc(env: appmodel.Env, a: mem.Allocator) -> (rawptr, bool) {
 		return nil, false
 	}
 	s.reader = reader
+	s.author = {hub = env.authoring_hub, home = env.home, a = a, view = {stamp = 1, model = -1}}
 	return s, true
 }
 
 @(private)
 source_read :: proc(state: rawptr, full: bool, stop: ^appservice.Signal, draft: ^appmodel.Draft, problem: ^appmodel.Problem) -> appmodel.Read_Status {
-	return reader_read((^Source_State)(state).reader, full, stop, draft, problem)
+	s := (^Source_State)(state)
+	if author_tick(&s.author) {s.reader.dirty = true}
+	result := reader_read(s.reader, full, stop, draft, problem)
+	if result == .Published || result == .More {
+		data := (^Data)(draft.data)
+		v, ok := author_snapshot(&s.author, draft.allocator)
+		if !ok {
+			s.reader.dirty = true
+			set_problem(problem, NO_MEMORY)
+			return .Failed
+		}
+		data.author = v
+	}
+	return result
 }
 
 @(private)
 source_act :: proc(state: rawptr, action: appmodel.Action, stop: ^appservice.Signal) -> u8 {
-	return reader_act((^Source_State)(state).reader, action)
+	s := (^Source_State)(state)
+	if action.verb == VERB_AUTHOR {
+		code := author_act(&s.author, action)
+		s.reader.dirty = true
+		return code
+	}
+	return reader_act(s.reader, action)
 }
 
 @(private)
 source_close :: proc(state: rawptr) {
 	s := (^Source_State)(state)
+	author_reset(&s.author)
 	reader_close(s.reader)
 	native_close(&s.native)
 	free(s, s.allocator)
