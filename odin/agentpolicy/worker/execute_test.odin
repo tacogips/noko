@@ -3,6 +3,7 @@
 package worker
 
 import "core:strings"
+import "core:sync"
 import "core:testing"
 import "core:mem"
 import "core:time"
@@ -686,10 +687,16 @@ reentry_clock_read :: proc(ctx: rawptr) -> u64 {
  c := (^Reentry_Clock)(ctx)
  c.calls += 1
  before_grant := c.grant^
- before_control := c.control^
+ before_ticket := c.control.ticket
+ before_started := c.control.started
+ before_revoked := sync.atomic_load(&c.control.revoked)
+ before_cancelled := sync.atomic_load(&c.control.cancelled)
  nested := execute(c.request, c.authority, c.launcher, c.workspace, c.limits, c.grant, c.control, {}, context.allocator)
  c.admission = nested.admission
- c.unchanged = c.grant.state == before_grant.state && c.grant.serial == before_grant.serial && c.control.ticket == before_control.ticket && c.control.started == before_control.started && c.control.revoked == before_control.revoked && c.control.cancelled == before_control.cancelled
+ c.unchanged = c.grant.state == before_grant.state && c.grant.serial == before_grant.serial &&
+     c.control.ticket == before_ticket && c.control.started == before_started &&
+     sync.atomic_load(&c.control.revoked) == before_revoked &&
+     sync.atomic_load(&c.control.cancelled) == before_cancelled
  c.empty_receipt = nested.receipt.ticket == (policy.Ticket{}) && nested.receipt.lifecycle.owner_grant == nil && nested.text == "" && !nested.receipt.output_valid && !nested.receipt.usage_valid
  release(&nested, context.allocator)
  policy.control_revoke(c.control)
