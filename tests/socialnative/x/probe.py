@@ -136,7 +136,8 @@ def isolated_run(binary, args, root, port, *, data=None, flags=None, fds=()):
                           capture_output=True, timeout=20, check=False)
 
 
-def driver_call(driver, session, cert, peer, *args, data=None, now=None, fault=None, digest_variant=None, closed=False):
+def driver_call(driver, session, cert, peer, *args, data=None, now=None, fault=None,
+                digest_variant=None, closed=False, raw=False):
     flags = {}
     if data is not None:
         flags["NOKO_X_DRIVER_STDIN"] = "1"
@@ -155,7 +156,7 @@ def driver_call(driver, session, cert, peer, *args, data=None, now=None, fault=N
     assert not any(secret in got.stdout for secret in
                    (b"synthetic-x", b"synthetic-consumer-secret", b"synthetic-user-token",
                     b"synthetic-user-secret")), ("credential echo", args[0])
-    return got.stdout.decode().splitlines()
+    return got.stdout if raw else got.stdout.decode().splitlines()
 
 
 def exercise(driver, session, cert, peer):

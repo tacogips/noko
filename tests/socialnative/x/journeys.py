@@ -27,10 +27,10 @@ class Journey:
         self.driver, self.session, self.cert = driver, session, cert
         self.peer, self.call, self.clock = peer, call, clock
 
-    def invoke(self, *args, data=None, cut=None, digest_variant=None, closed=False):
+    def invoke(self, *args, data=None, cut=None, digest_variant=None, closed=False, raw=False):
         return self.call(self.driver, self.session, self.cert, self.peer, *args,
                          data=None if data is None else compact(data).encode(),
-                         now=self.clock, fault=cut, digest_variant=digest_variant, closed=closed)
+                         now=self.clock, fault=cut, digest_variant=digest_variant, closed=closed, raw=raw)
 
     def provision(self, account, role, rights, targets=("",), roots=("",)):
         got = self.invoke("provision", account, role, ",".join(sorted(set(targets))),
@@ -1078,6 +1078,16 @@ def saved_oauth_and_stream(j, reply, oauth_nonces):
         assert (request[0], urlsplit(request[1]).path, request[2]) == (
             "GET", "/2/tweets/sample/stream", b"")
 
+    def stream_summary(raw, expected, count):
+        assert len(raw) == len(expected), raw
+        assert raw == expected
+        status, body = raw.decode().splitlines()
+        assert status == "saved Ok"
+        result = json.loads(body, object_pairs_hook=unique_object)
+        assert set(result) == {"count", "stop"}
+        assert type(result["count"]) is int and result["count"] == count
+        assert type(result["stop"]) is str and result["stop"] == "Exhausted"
+
     def private_file(path, expected):
         info = path.lstat()
         assert stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600
@@ -1190,8 +1200,8 @@ def saved_oauth_and_stream(j, reply, oauth_nonces):
     assert fences() == reader_fence and not os.path.lexists(output)
 
     j.script(frame)
-    assert call_stream("fresh", positive, output, dials=1) == [
-        "saved Ok", '{"count":1,"stop":"Exhausted"}']
+    stream_summary(call_stream("fresh", positive, output, dials=1, raw=True),
+                   b'saved Ok\n{"count":1,"stop":"Exhausted"}\n', 1)
     sample_get()
     output_id = private_file(output, selected)
     native_fences = fences()
@@ -1228,7 +1238,10 @@ def saved_oauth_and_stream(j, reply, oauth_nonces):
         boundary_args = native(f"frame-stream-{extra}", 26 + extra, boundary)
         frame_bytes = head + b"a" * (1024 * 1024 + extra - len(head) - len(tail)) + tail
         j.script(reply(200, frame_bytes + b"\n"))
-        assert call_stream("fresh", boundary_args, boundary, dials=1) == expected
+        raw = call_stream("fresh", boundary_args, boundary, dials=1, raw=True)
+        if not extra:
+            stream_summary(raw, b'saved Ok\n{"count":1,"stop":"Exhausted"}\n', 1)
+        assert raw.decode().splitlines() == expected
         sample_get()
         if extra:
             assert not os.path.lexists(boundary)
@@ -1241,6 +1254,18 @@ def saved_oauth_and_stream(j, reply, oauth_nonces):
     assert call_stream("fresh", closed_args, closed_output, dials=1, closed=True) == ["saved Lost"]
     sample_get()
     private_file(closed_output, selected)
+
+    paired_output = sink / "paired.ndjson"
+    paired_args = native("paired-stream", 29, paired_output, events=2)
+    before = fences()
+    j.script(frame + b'{"data":{"id":"43"}}\n')
+    stream_summary(call_stream("fresh", paired_args, paired_output, dials=1, raw=True),
+                   b'saved Ok\n{"count":2,"stop":"Exhausted"}\n', 2)
+    sample_get()
+    private_file(paired_output, selected + b'{"id":"43"}\n')
+    after = fences()
+    assert len(after.keys() - before.keys()) == 1
+    assert all(after[key] == value for key, value in before.items())
 
 
 COLLECTION_JOURNEYS = {

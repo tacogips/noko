@@ -141,7 +141,7 @@ x_workflow_dispatch :: proc(env: ^x.Environment, dispatch: ^Native_Dispatch, out
 	if spec.get(cmd.id).effect == .Stream {
 		stream, valid := x.stream_saved_file(&active, cmd, launch, allocator)
 		if !valid {return 0, .Lost}
-		summary := fmt.bprintf(out, "{\"count\":%d,\"stop\":\"%v\"}\n", stream.count, stream.reason)
+		summary := fmt.bprintf(out, "{{\"count\":%d,\"stop\":\"%v\"}}\n", stream.count, stream.reason)
 		if len(summary) == len(out) || !dispatch.live(dispatch.live_ctx) {return 0, .Lost}
 		return len(summary), .Ok
 	}
