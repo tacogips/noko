@@ -8,6 +8,39 @@ import fp "../../odin/flowplan"
 import rh "../../odin/runhost"
 
 @(test)
+saved_documentocr_batch_grant_matches_compiled_account_roles :: proc(t: ^testing.T) {
+	source :: OCR_SOURCE_BEGIN +
+		`"op":"google-document-ocr.projects.locations.processors.batchProcess","account":"writer","version":"v1","project":"demo","location":"us","processor":"scanner","allowPaid":true,"gcsInput":"gs://input-bucket/report.pdf","gcsOutput":"gs://output-bucket/result/","inputGeneration":"19","storageAccount":"storage","readerAccount":"reader"` +
+		OCR_SOURCE_END
+	plan, diagnostic := fp.compile(transmute([]u8)string(source), nil, context.allocator)
+	defer fp.release(&plan)
+	if !testing.expect_value(t, diagnostic.code, fp.Code.None) {return}
+	op, view, found := fp.native(&plan, 0)
+	if !testing.expect(t, found && op == .DocumentOCR) {return}
+
+	exact := rh.DocumentOCR_Grant{
+		operation = .Batch, version = .V1, account = "writer", paid = true,
+		apply = "0123456789abcdef0123456789abcdef",
+		confirmation = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		reader_account = "reader", reader_grant = spec.OPERATION_GET, storage_account = "storage",
+		storage_grants = {"buckets.get", "objects.get", "objects.list"},
+	}
+	grant: rh.Service_Grant = exact
+	testing.expect(t, rh.native_service_grant_matches(&grant, op, view))
+	for substitution in ([?]struct{writer, reader, storage: string}{
+		{"other", "reader", "storage"},
+		{"writer", "other", "storage"},
+		{"writer", "reader", "other"},
+		{"writer", "storage", "reader"},
+	}) {
+		swapped := exact
+		swapped.account, swapped.reader_account, swapped.storage_account = substitution.writer, substitution.reader, substitution.storage
+		grant = swapped
+		testing.expect(t, !rh.native_service_grant_matches(&grant, op, view))
+	}
+}
+
+@(test)
 saved_documentocr_dataset_grant_requires_the_canonical_beta_operation :: proc(t: ^testing.T) {
 	canonical :: "google-document-ocr.projects.locations.processors.dataset.listDocuments@reader"
 	for row in ([?]struct{selector, version: string, expected: rh.Parse_Kind}{

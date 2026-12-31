@@ -157,7 +157,10 @@ in a string, with each document ID pinned to its exact revision.
 On batch preview, run and resume, pass `--ocr-reader READER --reader-grant
 projects.locations.operations.get` and `--storage-account STORAGE` with
 one `--storage-grant` each for `buckets.get`, `objects.get` and
-`objects.list`. The aliases must match the node and current owner policies.
+`objects.list` in any order. The aliases must match the node and current owner
+policies. Batch preflight reads bucket retention, the pinned object generation,
+the object bytes and the output prefix in that order. Apply checks the empty
+prefix again before submitting.
 A delete node with `readerAccount` takes the same OCR reader pair on
 preview, run and resume.
 

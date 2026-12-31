@@ -4,6 +4,7 @@ import "core:crypto/sha2"
 import "core:mem"
 import "core:os"
 import "core:strings"
+import "core:sync"
 import "core:sys/posix"
 import "core:time"
 import "../../approot"
@@ -135,7 +136,10 @@ ocr_snapshot_visit :: proc(ctx: rawptr, pinned: rh.Native_Connector_Preview, op:
 	home := os.get_env("HOME", context.temp_allocator)
 	owner, bound := ocr_preview_owner(home)
 	if !bound {return ocr_error("account_unavailable", 3)}
-	live := OCR_Preview_Live{pinned.snapshot, time.tick_add(time.tick_now(), 30*time.Second), home, owner}
+	live := OCR_Preview_Live{coord = pinned.snapshot, deadline = time.tick_add(time.tick_now(), 30*time.Second),
+	                        home = home, owner = owner}
+	// lifetime: the synchronous connector joins its HTTP guards before this
+	// preview state and the borrowed catalog coordinate go out of scope.
 	return ocr_workflow_plan(view, pinned, {&live, ocr_preview_live})
 }
 
@@ -145,6 +149,7 @@ OCR_Preview_Live :: struct {
 	deadline: time.Tick,
 	home: string,
 	owner: policy.Owner,
+	head_lock: sync.Mutex,
 }
 
 @(private)
@@ -159,6 +164,12 @@ ocr_preview_owner :: proc(home: string) -> (policy.Owner, bool) {
 @(private)
 ocr_preview_live :: proc(ctx: rawptr) -> bool {
 	live := (^OCR_Preview_Live)(ctx)
+	if transport.cancelled(&service_cancel) || time.tick_diff(time.tick_now(), live.deadline) <= 0 {return false}
+	// The deadline guard and the request thread can both enter here.
+	// Catalog open takes nonblocking exclusive locks on separate descriptors.
+	// Serialize this preview's reads so they cannot refuse each other.
+	sync.mutex_lock(&live.head_lock)
+	defer sync.mutex_unlock(&live.head_lock)
 	if transport.cancelled(&service_cancel) || time.tick_diff(time.tick_now(), live.deadline) <= 0 {return false}
 	owner_now, owned := ocr_preview_owner(live.home)
 	if !owned || owner_now != live.owner {return false}

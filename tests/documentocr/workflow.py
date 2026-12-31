@@ -466,10 +466,13 @@ def batch(f, saved):
         extra = {"processorVersion": "stable"} if rid == 41 else {}
         native = node(op, "batch-writer", processor="scanner", allowPaid=True, gcsInput=src,
                       gcsOutput=dest, inputGeneration="19", storageAccount="storage", readerAccount="reader", **extra)
-        f.login("storage", "reader", {"buckets.get": limit(), "objects.get": limit(), "objects.list": limit(1000, 100)},
-                {"input": src, "output": dest, "generation": "19", "mimeType": "application/pdf",
-                 "writerAccount": "batch-writer", "readerAccount": "reader", "protectionSeconds": 600,
-                 "inputImmutable": True, "exclusiveOutput": True}, "google-storage")
+        storage_limits = {"buckets.get": limit(), "objects.get": limit(), "objects.list": limit(1000, 100)}
+        storage_targets = {
+            "input": src, "output": dest, "generation": "19", "mimeType": "application/pdf",
+            "writerAccount": "batch-writer", "readerAccount": "reader", "protectionSeconds": 600,
+            "inputImmutable": True, "exclusiveOutput": True,
+        }
+        f.login("storage", "reader", storage_limits, storage_targets, "google-storage")
         f.login("reader", "reader", {GET_OPERATION: limit()}, target())
         f.login("batch-writer", "writer", {op: limit()}, target(processor="scanner", input=src, output=dest,
                 generation="19", storageAccount="storage", readerAccount="reader", **extra))
@@ -485,33 +488,106 @@ def batch(f, saved):
             obj + "&alt=media": reply(200, raw),
             listing: answer({}),
         }
-        f.storage_action = lambda req: protected[req["path"]]
+        def storage_response(req):
+            headers = {key.lower(): val for key, val in req["headers"]}
+            assert headers["host"] == STORAGE and headers["authorization"] == f"Bearer {f.token('storage')}"
+            return protected[req["path"]]
+
+        f.storage_action = storage_response
         f.api_action = lambda req: answer({"name": OPERATION})
-        snapshot = saved.register(f"batch-{rid}", native)
-        head, storage_head = len(f.api.requests), len(f.storage.requests)
+        head = len(f.api.requests)
         full = ("--allow-paid", *READ_RIGHT, *STORAGE_RIGHT)
+        # The direct batch contract accepts the same unordered grant set and
+        # preflights in protocol order. Its approval cannot launch a saved step.
+        direct = argv("--processor", "scanner", "--gcs-input", src, "--gcs-output", dest, "--input-generation", "19",
+                      *(("--processor-version", "stable") if extra else ()), *full)
+        before_direct = len(f.storage.requests)
+        standalone = f.command(op, "batch-writer", *direct, "--plan")
+        assert standalone["byteCount"] == len(raw) and standalone["protectionDeadline"] == NOW + 600
+        assert [r["path"] for r in f.storage.requests[before_direct:]] == list(protected)
+        snapshot = saved.register(f"batch-{rid}", native)
+        storage_head, oauth_head = len(f.storage.requests), len(f.oauth.requests)
         saved.preview(op, "batch-writer", snapshot, *full[:-2], expected=3)
         saved.preview(op, "batch-writer", snapshot, *full, "--storage-grant", "buckets.get", expected=2)
-        assert len(f.api.requests) == head and len(f.storage.requests) == storage_head
+        saved.preview(op, "batch-writer", snapshot, *full[:-1], "objects.delete", expected=2)
+        saved.preview(op, "batch-writer", snapshot, "--allow-paid", *READ_RIGHT,
+                      "--storage-account", "reader", *STORAGE_RIGHT[2:], expected=3)
+        saved.workflow("run", rid, *grant(native, standalone, *full), snapshot=snapshot, expected=1)
+        assert (len(f.api.requests), len(f.storage.requests), len(f.oauth.requests)) == (head, storage_head, oauth_head)
         plan = saved.preview(op, "batch-writer", snapshot, *full)
         assert plan["destination"] == dest and plan["protectionDeadline"] == NOW + 600
+        assert plan["byteCount"] == standalone["byteCount"] and plan["contentDigest"] == standalone["contentDigest"]
         assert [r["path"] for r in f.storage.requests[storage_head:]] == list(protected)
         denied_count = len(f.storage.requests)
         saved.workflow("run", rid, *grant(native, plan, *full[:-2]), snapshot=snapshot, expected=(1, 2))
-        assert len(f.api.requests) == head and len(f.storage.requests) == denied_count
+        other = saved.register(f"batch-other-{rid}", native, step="other")
+        saved.workflow("run", rid, *grant(native, plan, *full), snapshot=other, expected=1)
+        saved.workflow("run", rid, *grant(native, plan | {"confirm": standalone["confirm"]}, *full),
+                       snapshot=snapshot, expected=1)
+        f.command(op, "batch-writer", *direct, *confirmation(plan), expected=(3,))
+        assert (len(f.api.requests), len(f.storage.requests), len(f.oauth.requests)) == (head, denied_count, oauth_head)
+        assert not saved.record(plan, ".consumed").exists()
+
+        # An identical Storage policy under a new login cannot apply the old
+        # preview. Re-preview with the replacement and retain the same request.
+        f.login("storage", "reader", storage_limits, storage_targets, "google-storage")
+        oauth_head = len(f.oauth.requests)
+        saved.workflow("run", rid, *grant(native, plan, *full), snapshot=snapshot, expected=1)
+        assert (len(f.api.requests), len(f.storage.requests), len(f.oauth.requests)) == (head, denied_count, oauth_head)
+        assert not saved.record(plan, ".consumed").exists()
+        plan = saved.preview(op, "batch-writer", snapshot, *full)
+        assert [r["path"] for r in f.storage.requests[denied_count:]] == list(protected)
+        denied_count = len(f.storage.requests)
         rights = grant(native, plan, *full)
         saved.workflow("run", rid, *rights, snapshot=snapshot, expected=1)
         assert [r["path"] for r in f.storage.requests[denied_count:]] == [*protected, listing]
         assert all(r["method"] == "GET" and not r["body"] for r in f.storage.requests[storage_head:])
         sent = f.api.requests[head:]
         assert len(sent) == 1 and (sent[0]["method"], sent[0]["path"]) == ("POST", f"/v1/{PROCESSOR}{suffix}")
+        headers = {key.lower(): val for key, val in sent[0]["headers"]}
+        assert headers["host"] == API and headers["authorization"] == f"Bearer {f.token('batch-writer')}"
         assert json.loads(sent[0]["body"]) == {
             "inputDocuments": {"gcsDocuments": {"documents": [{"gcsUri": src, "mimeType": "application/pdf"}]}},
             "documentOutputConfig": {"gcsOutputConfig": {"gcsUri": dest}},
         }
         assert saved.record(plan, ".pending").exists()
+        assert saved.workflow("status", rid)["terminal"]["cause"] == "ambiguous"
         saved.workflow("resume", rid, *rights, expected=1)
+        reordered = ("--allow-paid", *READ_RIGHT, *STORAGE_RIGHT[:2], *STORAGE_RIGHT[4:], *STORAGE_RIGHT[2:4])
+        saved.workflow("resume", rid, *grant(native, plan, *reordered), expected=1)
         assert len(f.api.requests) == head + 1 and len(f.storage.requests) == denied_count + 5
+        assert not saved.results(rid)
+
+    # Replace the Storage login while the first exact storage read is held.
+    # The old preview must stop before the second read and publish no plan.
+    entered, release = Event(), Event()
+
+    def held_bucket(req):
+        assert req["path"] == bucket
+        entered.set()
+        release.wait(20)
+        return storage_response(req)
+
+    f.storage_action = held_bucket
+    start = len(f.storage.requests)
+    head = len(f.api.requests)
+    plans = set((f.app / "document-ocr-intents").glob("*.plan"))
+    args = ("connector", FAMILY, op, "--account", "batch-writer", "--grant", op, "--plan",
+            "--snapshot", snapshot, "--step", "effect", *full)
+    with saved.spawn(*args, catalog=True) as child:
+        try:
+            assert entered.wait(8), "saved batch preflight did not reach the bucket"
+            f.login("storage", "reader", storage_limits, storage_targets, "google-storage")
+            release.set()
+            assert saved.output(child, 1) is None
+        finally:
+            release.set()
+            if child.poll() is None:
+                child.kill()
+                child.communicate()
+    assert [r["path"] for r in f.storage.requests[start:]] == [bucket]
+    assert len(f.api.requests) == head
+    assert set((f.app / "document-ocr-intents").glob("*.plan")) == plans
 
 
 def test(f):
