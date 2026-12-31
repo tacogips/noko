@@ -164,7 +164,6 @@ reason_of :: proc(body: []u8) -> Reason {
 }
 
 // The zero value is a failure, so an outcome that nobody set is never a success.
-@(private)
 Status :: enum u8 {
 	Unset,
 	Ok,
@@ -233,7 +232,6 @@ EXITS := [Status]Exit {
 	.Command_Unavailable  = {"COMMAND_UNAVAILABLE", 5},
 }
 
-@(private)
 Outcome :: struct {
 	status:  Status,
 	http:    int,
