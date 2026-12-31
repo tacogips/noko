@@ -12,6 +12,7 @@ import json
 import os
 import stat
 import unittest
+from unittest.mock import patch
 
 import census
 
@@ -106,6 +107,32 @@ class Boundary(Control):
         self.assertEqual(census.inspect(blobs), census.Invalid("missingBlob", position=0))
         blobs[census._PLAN] = b""
         self.assertEqual(census.inspect(blobs), census.Invalid("blobMembership"))
+
+    def test_public_inspect_rejects_malformed_blob_pin_identifiers(self):
+        version = census.Version("synthetic", "a" * 40)
+        digest = "b" * 64
+        for field, valid in (("revision", version.revision), ("sha256", digest)):
+            for malformed in (valid[:-1], valid[:-2], valid + "0", valid[:-1] + "g",
+                              valid[:-1] + "０", valid.upper(), valid + "\n", None):
+                with self.subTest(field=field, value=malformed):
+                    if field == "revision":
+                        pin = (census.Version(version.path, malformed), 0, digest)
+                    else:
+                        pin = (version, 0, malformed)
+                    with patch.object(census, "_PINS", ((version, 0, digest), pin)):
+                        self.assertEqual(census.inspect({}), census.Invalid(
+                            "pinFormat", position=1, field=field))
+
+    def test_public_inspect_rejects_malformed_section_and_design_identifiers(self):
+        section = ("synthetic", 0, "a" * 40, "b" * 64, "c" * 64)
+        for index, field in ((2, "revision"), (3, "sectionSha256"), (4, "orderedIdsSha256")):
+            with self.subTest(field=field):
+                malformed = (*section[:index], section[index][:-1], *section[index + 1:])
+                with patch.object(census, "_FAMILIES", (malformed,)):
+                    self.assertEqual(census.inspect({}), census.Invalid(
+                        "pinFormat", family="synthetic", field=field))
+        with patch.object(census, "_CENSUS_PLAN", census.Version("synthetic", "g" * 40)):
+            self.assertEqual(census.inspect({}), census.Invalid("pinFormat", field="censusPlanRevision"))
 
 
 class PinnedControls(Control):
@@ -428,6 +455,10 @@ if __name__ == "__main__":
     mode.add_argument("--list-pins", action="store_true", help="describe the input manifest")
     args, options = parser.parse_known_args()
     if args.list_pins:
+        try:
+            census._validate_pin_format()
+        except census._Mismatch as failure:
+            parser.error(str(failure.diagnostic))
         print(json.dumps([
             {"file": f"{i:02}.blob", "path": version.path, "revision": version.revision,
              "size": size, "sha256": digest}

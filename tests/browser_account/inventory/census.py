@@ -214,7 +214,7 @@ _SOURCE_PINS = (
     (Version("docs/migration/noko-legacy-web-auth-accounts.md", _MODEL_CONTRACT), 23071, "57224e067388fe51e9066f41d6bbd283d221b555a5ea2c648492231bbbf95e84"),
     (Version(_M, "134dd9db8a4475312fec6e4c3741eff6343e95bf"), 53827, _M_HASH),
     (Version(_R, "89e3cfd090c715e60a495d0e67a61cd11593f548"), 16231, _R_HASH),
-    (Version(_SSN, "d0667b12f6e8c1de6444e03f3dbf3f9fbb42b5"), 54568, _SSN_HASH),
+    (Version(_SSN, "d0667b12f6e8c1de6444e03f3dbf3f9f9fbb42b5"), 54568, _SSN_HASH),
     (Version(_M, _EXTERNAL), 53827, _M_HASH),
     (Version(_R, _EXTERNAL), 16231, _R_HASH),
     (Version(_SSN, _EXTERNAL), 54568, _SSN_HASH),
@@ -229,7 +229,7 @@ _SOURCE_PINS = (
     (Version("odin/localweb/account_predicates.qnt", _MODELS), 919, "8c1a2f894dc0a32a9a78c837d702b9060af1fec292398e6e6b76f3d12c33f6fa"),
     (Version("odin/localweb/account_view.qnt", _MODELS), 32121, "e4240a53e26c8d516836bfb44d4955f010dd9564888673a37594dea6ac503809"),
     (Version("odin/webauth/account_binding.qnt", _MODELS), 69356, "6cb7a4d89a15a09b356968b693e62fc6e24b0e3999e49d83f5497206d51ebba9"),
-    (Version("odin/webauth/account_handoff.qnt", _MODELS), 34528, "54b49834601884d388c5662c7d697e8d6e5151b342c7fb40f638f841677378"),
+    (Version("odin/webauth/account_handoff.qnt", _MODELS), 34528, "54b49834601884d388c5662c7d697e8d6d8e5151b342c7fb40f638f841677378"),
     (Version("odin/webauth/account_publication.qnt", _MODELS), 47760, "dcd7071918bbb04eb4ef79cbbb087bf20ffcc662d88aae16caeb1479ba4538bc"),
 )
 _PINS = _SOURCE_PINS + (
@@ -263,10 +263,28 @@ _ENCODER = json.JSONEncoder(ensure_ascii=True, sort_keys=True, separators=(",", 
                             allow_nan=False)
 _ATOM = re.compile(r"[A-Za-z0-9_]+")
 _INDEX = re.compile(r"0|[1-9][0-9]{0,9}")
+_REVISION = re.compile(r"[0-9a-f]{40}")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+
+
+def _validate_pin_format():
+    for position, (version, _, digest) in enumerate(_PINS):
+        _need(type(version.revision) is str and _REVISION.fullmatch(version.revision),
+              "pinFormat", position=position, field="revision")
+        _need(type(digest) is str and _SHA256.fullmatch(digest),
+              "pinFormat", position=position, field="sha256")
+    for family, _, revision, section_digest, ids_digest in _FAMILIES:
+        _need(type(revision) is str and _REVISION.fullmatch(revision),
+              "pinFormat", family, field="revision")
+        for field, digest in (("sectionSha256", section_digest), ("orderedIdsSha256", ids_digest)):
+            _need(type(digest) is str and _SHA256.fullmatch(digest), "pinFormat", family, field=field)
+    _need(type(_CENSUS_PLAN.revision) is str and _REVISION.fullmatch(_CENSUS_PLAN.revision),
+          "pinFormat", field="censusPlanRevision")
 
 
 def _read_pins(blobs):
     _need(isinstance(blobs, Mapping), "blobMap")
+    _validate_pin_format()
     _need(len(blobs) == len(_PINS), "blobMembership")
     raw = {}
     digests = {}
