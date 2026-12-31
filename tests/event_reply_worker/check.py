@@ -5,6 +5,7 @@ EES_REPLY_TEST_CUTS and only events_reply_process_fixture selected, and
 a new private work directory. No database rows are seeded.
 """
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ import selectors
 import subprocess
 import sys
 import time
+from contextlib import closing
 from urllib.parse import parse_qs, urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -26,6 +28,9 @@ HOST = "api.fixture.test"
 TOKEN = "fixture-token"
 BOT = "123:reply_fixture"
 NOW = int(time.time()) - 5
+READY = b'{"ready":true,'
+STOPPED = b'{"stopped":true}'
+REFUSED = b"noko: error: events serve: remote source admission refused"
 
 
 def encode(value):
@@ -121,6 +126,8 @@ class Fixture:
                       "account": "fixture-account", "channel": self.channel, "rule_id": "reply-rule",
                       "catalog_origin": origin, "workflow_id": "reply-fixture", "sequence": int(sequence),
                       "workflow_sha256": digest(self.workflow), "capability": f"{platform}.src", "operation": self.write}
+        self.event_id = f"src:{self.target}"
+        self.receipt_id = "evt-" + identity("src", self.event_id, "reply-rule")[:32]
         self.set_grant()
 
     def set_grant(self, rows=None):
@@ -132,47 +139,76 @@ class Fixture:
         assert result.returncode == status, (args, result.returncode, result.stdout, result.stderr)
         return result.stdout
 
-    def serve(self, server, ca, *, cut="", mode="serve", status=0):
+    def serve(self, server, ca, *, cut="", mode="serve", status=0, frame=None):
         old = len(server.requests)
         env = self.env | {
             "NOKO_REPLY_TEST_MODE": mode, "NOKO_REPLY_TEST_CUT": cut,
             "NOKO_REPLY_TEST_PORT": str(server.port), "NOKO_REPLY_TEST_CA": str(ca),
         }
         if mode == "preview":
-            self.preview(env)
+            self.preview(env, frame)
         else:
+            if frame is None:
+                frame = encode({"generation": 7, "values": {"REPLY_TOKEN": self.token}}) + b"\n"
             result = subprocess.run(
-                [self.fixture], cwd=self.project, env=env,
-                input=encode({"generation": 7, "values": {"REPLY_TOKEN": self.token}}) + b"\n",
-                capture_output=True, timeout=30,
+                [self.fixture], cwd=self.project, env=env, input=frame, capture_output=True, timeout=30,
             )
-            assert result.returncode == status, (self.platform, cut, result.returncode, result.stdout, result.stderr)
             assert self.token.encode() not in result.stdout + result.stderr
+            diagnostic = (self.platform, mode, cut, result.returncode, result.stdout, result.stderr)
+            assert result.returncode == status, diagnostic
+            ready = any(line.startswith(READY) for line in result.stderr.splitlines())
+            stopped = STOPPED in result.stdout.splitlines()
+            if mode in ("refused", "preview-refused"):
+                assert REFUSED in result.stderr.splitlines() and not ready and not stopped, diagnostic
+            else:
+                assert ready and stopped == (cut == ""), diagnostic
         return server.requests[old:]
 
-    def preview(self, env):
-        with subprocess.Popen([self.fixture], cwd=self.project, env=env, stdin=subprocess.DEVNULL,
+    def preview(self, env, frame):
+        stdin = subprocess.DEVNULL if frame is None else subprocess.PIPE
+        with subprocess.Popen([self.fixture], cwd=self.project, env=env, stdin=stdin,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
             observed = b""
             try:
+                if frame is not None:
+                    child.stdin.write(frame)
+                    child.stdin.close()
+                    child.stdin = None
+                # The serve protocol reports the listener on stderr and shutdown on stdout.
                 with selectors.DefaultSelector() as selector:
-                    selector.register(child.stdout, selectors.EVENT_READ)
+                    selector.register(child.stderr, selectors.EVENT_READ)
                     end = time.monotonic() + 15
-                    while b'"ready":true' not in observed and time.monotonic() < end:
+                    ready = None
+                    while ready is None and time.monotonic() < end:
                         if not selector.select(max(0, end - time.monotonic())):
                             break
-                        data = os.read(child.stdout.fileno(), 4096)
+                        data = os.read(child.stderr.fileno(), 4096)
                         if not data:
                             break
                         observed += data
-                assert b'"ready":true' in observed, observed
+                        ready = next((json.loads(line) for line in observed.split(b"\n")[:-1]
+                                      if line.startswith(READY)), None)
+                assert self.token.encode() not in observed
+                assert ready is not None, (child.poll(), observed)
+                assert ready["ready"] is True and ready["host"] == "127.0.0.1", ready
+                port = ready["port"]
+                assert type(port) is int and 0 < port <= 65535, ready
+                connection = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+                try:
+                    connection.request("GET", "/healthz")
+                    response = connection.getresponse()
+                    assert response.status == 200 and json.loads(response.read()) == {"ok": True}
+                finally:
+                    connection.close()
                 child.terminate()
-                _, errors = child.communicate(timeout=10)
-                assert child.returncode == 0, (child.returncode, observed, errors)
+                output, errors = child.communicate(timeout=10)
+                assert self.token.encode() not in observed + output + errors
+                assert child.returncode == 0 and STOPPED in output.splitlines(), (
+                    child.returncode, output, observed + errors)
             finally:
                 if child.poll() is None:
                     child.kill()
-                    child.communicate()
+                    child.communicate(timeout=10)
 
     def peer(self, pki, response):
         def exchange(request):
@@ -208,6 +244,23 @@ class Fixture:
         assert hashlib.sha256(wire).hexdigest().encode() == checksum
         return json.loads(wire)
 
+    def check_pending_session(self, ident, cut):
+        with closing(sqlite3.connect(f"{self.db.as_uri()}?mode=ro", uri=True)) as db:
+            key = (self.grant["catalog_origin"], "reply-fixture", self.receipt_id)
+            assert db.execute("SELECT origin,workflow,receipt FROM workflow_inbound_receipts").fetchall() == [key]
+            state = db.execute("SELECT origin,workflow,receipt,session_id FROM workflow_inbound_receipt_state")
+            assert state.fetchall() == [(*key, ident)]
+            issued = cut in ("fenced", "response")
+            phase = "reserved" if cut in ("admitted", "projected") else "active"
+            execution = ident + ":reply.1" if issued else None
+            assert db.execute("SELECT session_id,generation,owner,phase,execution_id FROM workflow_session_claims"
+                              ).fetchall() == [(ident, "1", "local:owner", phase, execution)]
+            attempts = [(ident, ident, "1", 1, "reply", "reply", "uncertain")] if issued else []
+            assert db.execute("SELECT session_id,attempt,generation,ordinal,step,node,result "
+                              "FROM workflow_inbound_attempts").fetchall() == attempts
+            assert db.execute("SELECT session_id,attempt_id,owner,settled FROM workflow_attempt_proofs"
+                              ).fetchall() == ([(ident, ident, "local:owner", 0)] if issued else [])
+
     def check_post(self, request):
         text = "Reply: synthetic"
         if self.platform == "telegram":
@@ -221,21 +274,33 @@ class Fixture:
             body = {"channel": self.channel, "thread_ts": self.target, "text": text}
         assert request["path"] == path and json.loads(request["body"]) == body, request
 
-    def check_public(self, outcome, expected_steps):
+    def check_public(self, outcome, expected_steps, pending_session=None):
         ident, actual, delivered, terminal = self.claim()
         assert ident.startswith("session-") and actual == outcome and terminal is not None
+        if pending_session is not None:
+            assert ident == pending_session
         assert (delivered is not None) == (outcome == "delivered")
         rows = [json.loads(line) for line in self.log.read_bytes().splitlines()]
         assert len(rows) == 1, rows
         row = rows[0]
         assert row["outcome"] == {"kind": "dispatched", "session_id": ident}
-        assert row["receipt_id"] == "evt-" + identity("src", row["event_id"], "reply-rule")[:32]
+        assert row["rule_id"] == "reply-rule" and row["event_id"] == self.event_id
+        assert row["envelope"]["source_id"] == "src" and row["envelope"]["event_id"] == self.event_id
+        assert row["receipt_id"] == self.receipt_id
         checkpoint = self.checkpoint()
         assert not checkpoint["armed"] and checkpoint["batch"] == "" and checkpoint["position"]["batch"] == 2
         listing = self.call("events", "list", "--local-root", str(self.base), "--output", "json")
         replies = self.call("events", "replies", "--local-root", str(self.base), "--output", "json")
-        state = {"no_effect": b"rejected", "uncertain": b"dispatch_started"}.get(outcome, outcome.encode())
-        assert ident.encode() in listing and ident.encode() in replies and state in replies, (listing, replies)
+        public_rows = json.loads(listing)["events"]
+        assert len(public_rows) == 1 and public_rows[0]["receipt_id"] == self.receipt_id, listing
+        assert public_rows[0]["outcome"] == row["outcome"], listing
+        summaries = json.loads(replies)["replies"]
+        assert len(summaries) == 1, replies
+        summary = summaries[0]
+        state = {"no_effect": "rejected", "uncertain": "dispatch_started"}.get(outcome, outcome)
+        assert (summary["receipt"], summary["session_id"], summary["state"],
+                summary["delivered_at"], summary["terminal_at"]) == (
+                    self.receipt_id, ident, state, delivered, terminal), replies
         with sqlite3.connect(f"{self.db.as_uri()}?mode=ro", uri=True) as db:
             payloads = [json.loads(row[0]) for row in db.execute(
                 "SELECT p.payload FROM workflow_runtime_executions e JOIN workflow_runtime_payloads p "
@@ -262,10 +327,16 @@ def case(root, cli, runner, pki, platform, *, cut="", outcome="delivered", custo
     else:
         response = reply(204) if platform == "discord" else json_reply({"ok": True})
     with f.peer(pki, response) as peer:
+        initial = None
         before = f.serve(peer, pki.ca_pem, cut=cut, status=86 if cut else 0)
         if cut:
+            assert len(posts(before)) == (1 if cut == "response" else 0), cut
             pending = f.checkpoint()
             assert pending["armed"] and pending["position"]["batch"] == 1
+            assert pending["candidate"]["batch"] == 2 and pending["head"] == 0
+            [head] = pending["events"]
+            assert (head["channel"], head["message"]) == (f.channel, f.target)
+            assert json.loads(head["envelope"])["event_id"] == f.event_id
             initial = f.claim()
             if cut == "witnessed":
                 assert initial is None and not f.log.read_bytes()
@@ -273,6 +344,7 @@ def case(root, cli, runner, pki, platform, *, cut="", outcome="delivered", custo
                 assert initial[1] == ("uncertain" if cut in ("fenced", "response") else "pending")
                 assert initial[3] is None
                 assert bool(f.log.read_bytes()) == (cut != "admitted")
+                f.check_pending_session(initial[0], cut)
             if cut == "admitted":
                 f.set_grant([f.grant | {"operation": "getUpdates"}])
                 assert not f.serve(peer, pki.ca_pem, mode="refused")
@@ -288,15 +360,29 @@ def case(root, cli, runner, pki, platform, *, cut="", outcome="delivered", custo
         for request in sent:
             f.check_post(request)
         steps = [] if outcome == "no_effect" else ["data", "reply"]
-        f.check_public(outcome, steps)
+        f.check_public(outcome, steps, pending_session=initial[0] if initial else None)
 
 
 def denied(root, cli, runner, pki):
     f = Fixture(root, cli, runner, "telegram")
     with f.peer(pki, json_reply({"ok": True})) as peer:
+        before = {p.relative_to(f.events): p.read_bytes() for p in f.events.iterdir()}
+        # EOF and malformed input must both be ignored by a valid dry-run.
         assert not f.serve(peer, pki.ca_pem, mode="preview")
+        assert not f.serve(peer, pki.ca_pem, mode="preview", frame=b"not a control frame\n")
+        assert {p.relative_to(f.events): p.read_bytes() for p in f.events.iterdir()} == before
+        assert not f.db.exists() and not f.log.exists()
+        assert peer.connections == 0
+        # Live mode needs a complete frame supplying the granted name before EOF.
+        for frame in (b"", b'{"generation":7,"values":{"UNRELATED":"fixture"}}\n'):
+            assert not f.serve(peer, pki.ca_pem, mode="refused", frame=frame)
+        assert {p.relative_to(f.events): p.read_bytes() for p in f.events.iterdir()} == before
         assert not f.db.exists() and not f.log.exists()
         original = f.grant.copy()
+        # Suppression still validates the reply grant before announcing readiness.
+        f.set_grant([original | {"operation": "getUpdates"}])
+        assert not f.serve(peer, pki.ca_pem, mode="preview-refused", frame=b"")
+        assert not f.db.exists() and not f.log.exists()
         changes = {"owner": "other", "source_id": "other", "source_grants_sha256": "0" * 64,
                    "account": "other", "channel": "41", "rule_id": "other",
                    "catalog_origin": "0" * 32 + "/reply-fixture", "workflow_id": "other",

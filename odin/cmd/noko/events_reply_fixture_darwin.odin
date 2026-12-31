@@ -93,15 +93,17 @@ when EES_REPLY_TEST_CUTS {
 	events_reply_process_fixture :: proc(t: ^testing.T) {
 		mode := ees_env("NOKO_REPLY_TEST_MODE")
 		if mode == "" do return
+		preview := mode == "preview" || mode == "preview-refused"
+		refused := mode == "refused" || mode == "preview-refused"
+		if !testing.expect(t, mode == "serve" || preview || refused) do return
 		drivers: Ees_Remote_Drivers
 		driver := Ees_Remote_Driver{open = reply_test_reader_open, close = reply_test_reader_close, exchange = reply_test_reader_exchange}
 		drivers[.Telegram_Updates] = driver
 		drivers[.Discord_Messages] = driver
 		drivers[.Slack_History] = driver
-		expect := 0
 		argv := [?]string{"serve", "--source-grants", "--remote-sources", "--chat-replies", "--runtime-environment-channel", "stdin", "--limit", "1", "--dry-run"}
-		args := argv[:] if mode == "preview" else argv[:len(argv)-1]
-		if mode == "refused" do expect = 1
+		args := argv[:] if preview else argv[:len(argv)-1]
+		expect := 1 if refused else 0
 		testing.expect_value(t, ees_command(args, drivers), expect)
 	}
 }
