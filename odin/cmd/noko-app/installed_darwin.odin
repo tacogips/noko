@@ -172,7 +172,7 @@ installed_read_manifest :: proc(box: px.FD, device: u64, a: mem.Allocator) -> ([
 	read := dd.Error.Bounds
 	if before.metadata.size > 0 && before.metadata.size <= dd.MAX_RECORD_BYTES {
 		memory, allocated := make([]u8, int(before.metadata.size), a)
-		if allocated == nil {
+		if allocated == nil && raw_data(memory) != nil && i64(len(memory)) == before.metadata.size {
 			bytes = memory
 			read = .IO
 			if generation_read_at(fd, bytes, 0) && generation_file_eof(fd, before.metadata.size) {
@@ -180,6 +180,7 @@ installed_read_manifest :: proc(box: px.FD, device: u64, a: mem.Allocator) -> ([
 				read = .None if current && held == before else .Identity
 			}
 		} else {
+			if allocated == nil && raw_data(memory) != nil {delete(memory, a)}
 			read = .Allocation
 		}
 	}
