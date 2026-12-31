@@ -154,7 +154,7 @@ M 82–84, 130, 210 and Ssn 54–60, 158–185, 235–286, 573–579,
   below, exact and one over for 32 KiB head, 100 fields, 64 KiB auth input,
   smaller route caps, 15 s read and 60 starts per minute (both options,
   including window edges). Separate framing success from schema admission.
-* Closed routes include both account POSTs (Ssn 421–426), other account,
+* Closed routes include both account POSTs (Ssn 421–427), other account,
   overview, bootstrap, anonymous console reads, original writes, GraphQL,
   settings, workers, editor, reserved and unknown. Neither Host falls
   through. Record zero domain dispatch even with verified login.
