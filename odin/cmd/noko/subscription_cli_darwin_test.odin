@@ -165,10 +165,13 @@ subscription_cli_polls_only_its_authorized_binding :: proc(t: ^testing.T) {
 	assert(testing.expect_value(t, os.make_directory(home, {.Read_User, .Write_User, .Execute_User}), nil))
 
 	catalog: lc.Catalog
-	locator, opened := lc.catalog_locator(root, "default")
-	assert(testing.expect_value(t, opened, lc.Catalog_Reason.None))
+	// The default member has no persistent store until it is initialized.
+	locator, resolved := lc.resolve(root, "default")
+	assert(testing.expect_value(t, resolved, lc.Reason.None))
 	_, initialized := lc.init(&locator)
 	assert(testing.expect_value(t, initialized, lc.Reason.None))
+	_, opened := lc.catalog_locator(root, "default")
+	assert(testing.expect_value(t, opened, lc.Catalog_Reason.None))
 	assert(testing.expect_value(t,
 		lc.catalog_change(root, {op = .Create, expected_profile = "default", name = "blue"}, &catalog),
 		lc.Catalog_Reason.None))
