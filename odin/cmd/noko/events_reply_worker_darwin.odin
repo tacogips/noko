@@ -199,7 +199,7 @@ ees_reply_exchange :: proc(job: ^Ees_Reply_Run, ticket: rh.Inbound_Ticket, token
 	out := rh.Inbound_Completion{ticket.session, ticket.attempt, ticket.generation, .Unknown}
 	origin := job.head.origin
 	client: chat.Client
-	if !chat.open(&client, origin.descriptor, origin.ticket.binding, token, context.allocator, setup) do return out
+	if !ees_chat_open(&client, origin.descriptor, origin.ticket.binding, token, context.allocator, setup) do return out
 	defer chat.close(&client)
 	offer := job.head.run.source_offer
 	check := Ees_Reply_Send_Check{job, offer.host.input != nil && offer.host.input.active}

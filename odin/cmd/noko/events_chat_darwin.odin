@@ -5,6 +5,7 @@ import "base:runtime"
 import "core:mem"
 import chat "../../connectors/eventchat"
 import mx "../../connectors/matrix"
+import transport "../../connectors/transport"
 import evs "../../eventsserve"
 
 EES_CHAT_HELP :: chat.HELP
@@ -24,9 +25,18 @@ ees_chat_register :: proc "contextless" () {
 }
 
 when ODIN_TEST {
-	// A native test may substitute a loopback TLS opener at this boundary.
+	// Native read and reply paths share the loopback TLS opener.
 	// No shipped command or control frame can select it.
 	ees_chat_test_open: proc(^chat.Client, evs.Remote_Descriptor, evs.Digest, string, mem.Allocator) -> bool
+}
+
+@(private)
+ees_chat_open :: proc(client: ^chat.Client, desc: evs.Remote_Descriptor, binding: evs.Digest,
+                      token: string, a: mem.Allocator, setup: ^transport.Test_Setup = nil) -> bool {
+	when ODIN_TEST {
+		if setup == nil && ees_chat_test_open != nil do return ees_chat_test_open(client, desc, binding, token, a)
+	}
+	return chat.open(client, desc, binding, token, a, setup)
 }
 
 @(private = "file")
@@ -35,13 +45,7 @@ ees_chat_client_open :: proc(desc: evs.Remote_Descriptor, binding: evs.Digest, v
 	if len(desc.names) != 1 || len(values) != 1 || values[0].name != desc.names[0] do return nil, false
 	client, err := new(chat.Client, a)
 	if err != nil do return nil, false
-	open := proc(c: ^chat.Client, d: evs.Remote_Descriptor, b: evs.Digest, token: string, allocator: mem.Allocator) -> bool {
-		return chat.open(c, d, b, token, allocator)
-	}
-	when ODIN_TEST {
-		if ees_chat_test_open != nil do open = ees_chat_test_open
-	}
-	if !open(client, desc, binding, values[0].value, a) {
+	if !ees_chat_open(client, desc, binding, values[0].value, a) {
 		free(client, a)
 		return nil, false
 	}

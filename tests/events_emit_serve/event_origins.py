@@ -188,7 +188,7 @@ class Box:
     def receipts(self):
         return [json.loads(line) for line in self.log.read_bytes().splitlines()]
 
-    def verify_reply(self, uncertain=False):
+    def verify_reply(self, expected="delivered"):
         original, = self.receipts()
         event = f"{self.provider}:{SEND[self.provider][1]}"
         key = "evt-" + fields(self.provider, event, "reply")[:32]
@@ -200,15 +200,37 @@ class Box:
         assert stored["outcome"] == outcome and stored["envelope"] == original["envelope"], stored
         summary, = json.loads(self.history("replies").stdout)["replies"]
         assert (summary["receipt"], summary["session_id"]) == (key, session), summary
-        assert summary["state"] == ("dispatch_started" if uncertain else "delivered"), summary
-        assert (summary["delivered_at"] is None) == uncertain, summary
+        assert summary["state"] == expected, summary
+        assert (summary["delivered_at"] is not None) == (expected == "delivered"), summary
+        assert summary["terminal_at"] is not None, summary
+        if expected == "delivered":
+            assert summary["delivered_at"] == summary["terminal_at"], summary
+        attempt_result = "uncertain" if expected == "dispatch_started" else expected
+        text = "Reply: synthetic"
         with self.database() as db:
             assert db.execute("PRAGMA journal_mode").fetchone() == ("delete",)
             assert db.execute("SELECT session_id FROM workflow_runtime_snapshots").fetchall() == [(session,)]
-            assert db.execute("SELECT session_id FROM workflow_inbound_attempts").fetchall() == [(session,)]
+            assert db.execute("SELECT session_id,attempt,generation,step,node,text,result "
+                              "FROM workflow_inbound_attempts").fetchall() == [
+                (session, session, "1", "reply", "reply", text, attempt_result)
+            ]
+            assert db.execute("SELECT session_id,attempt_id,owner,settled FROM workflow_attempt_proofs").fetchall() == [
+                (session, session, "local:owner", int(expected != "dispatch_started"))
+            ]
             assert db.execute("SELECT origin,count FROM workflow_inbound_receipt_counts").fetchall() == [
                 (self.grant["catalog_origin"], 1)
             ]
+            (payload,), = db.execute(
+                "SELECT p.payload FROM workflow_runtime_executions e JOIN workflow_runtime_payloads p "
+                "USING(root_session_id) WHERE e.root_session_id=? AND e.payload_sha256=p.sha256", (session,),
+            ).fetchall()
+            payload = json.loads(payload)
+            assert payload["stepId"] == "reply" and payload["inputSnapshot"] == {"replyText": text}, payload
+            assert payload["acceptedOutput"] == ({
+                "when": {"always": True},
+                "payload": {"status": "ok", "addon": "noko/chat-reply-worker",
+                            "text": text, "replyText": text, "always": True},
+            } if expected == "delivered" else None), payload
         return self.log.read_bytes()
 
     @contextmanager
@@ -239,6 +261,7 @@ def health(info):
 
 class ChatPeer:
     def __init__(self, provider):
+        self.provider = provider
         self.auth, sequence = scripts()[provider]
         self.responses = dict(sequence)
         self.baseline, self.fresh, self.idle = [path for path, _ in sequence]
@@ -247,7 +270,7 @@ class ChatPeer:
             "discord": "/channels/5/messages",
             "slack": "/chat.postMessage",
         }.get(provider)
-        self.active = threading.Event()
+        self.fresh_seen = threading.Event()
         self.release = threading.Event()
         self.release.set()
         self.uncertain = False
@@ -255,10 +278,13 @@ class ChatPeer:
 
     def answer(self, request):
         if request["method"] == "POST":
-            self.active.set()
-            return reply(close=True, delay=15) if self.uncertain else response({"ok": not self.reject})
+            if self.uncertain:
+                return reply(close=True, delay=15)
+            if self.provider == "discord":
+                return reply(403 if self.reject else 204)
+            return response({"ok": not self.reject})
         if request["path"] == self.fresh:
-            self.active.set()
+            self.fresh_seen.set()
             self.release.wait(15)
         if request["path"] in self.responses:
             return response(self.responses[request["path"]])
@@ -299,15 +325,17 @@ def reply_journey(box, pki, *, uncertain=False):
         assert peer.connections == 0 and not box.log.exists() and not box.db.exists()
         assert not (box.events / "sources.v1").exists()
 
-        fixture.active.clear()
-        if not uncertain:
-            fixture.release.clear()
+        fixture.release.clear()
         try:
             with box.serve(box.native(peer, pki.ca_pem, limit=1), box.credential) as (child, output):
                 info = wait_for("readiness", lambda: ready(output), child)
-                wait_for("fresh request or POST", fixture.active.is_set, child)
+                wait_for("fresh request", fixture.fresh_seen.is_set, child)
+                # Polling runs on a reader thread; the reply holds the serve
+                # owner until the POST returns. Probe before releasing the page.
                 health(info)
                 if uncertain:
+                    fixture.release.set()
+
                     def post_seen():
                         with peer.lock:
                             return any(r["method"] == "POST" for r in peer.requests)
@@ -335,12 +363,13 @@ def reply_journey(box, pki, *, uncertain=False):
         if uncertain:
             # Recovery retires the armed head before asking for later updates.
             restart(box, peer, pki, fixture)
-        before = box.verify_reply(uncertain=uncertain)
+        expected = "dispatch_started" if uncertain else "delivered"
+        before = box.verify_reply(expected)
         position = state(box.events, box.provider)["position"]
         assert position["batch"] == 2, position
         for _ in range(3 if uncertain else 2):
             restart(box, peer, pki, fixture)
-            assert box.verify_reply(uncertain=uncertain) == before
+            assert box.verify_reply(expected) == before
             assert state(box.events, box.provider)["position"] == position
 
         path = box.root / "spoof.json"
@@ -634,12 +663,15 @@ def rejected_send(box, pki):
     fixture.reject = True
     with Server(*pki.leaves["good"], script=fixture.answer) as peer:
         box.native_exit(peer, pki.ca_pem, limit=1)
+        before = box.verify_reply("rejected")
+        position = state(box.events, box.provider)["position"]
+        assert position["batch"] == 2, position
         restart(box, peer, pki, fixture)
-        fixture.check(peer, SEND[box.provider][2])
-    (record,) = box.receipts()
-    pending, = json.loads(box.history("replies").stdout)["replies"]
-    assert pending["state"] == "rejected" and pending["delivered_at"] is None and pending["terminal_at"] is not None
-    assert pending["receipt"] == record["receipt_id"] and pending["session_id"] == record["outcome"]["session_id"]
+        assert box.verify_reply("rejected") == before
+        assert state(box.events, box.provider)["position"] == position
+        gets = fixture.check(peer, SEND[box.provider][2])
+        assert gets[:2] == [fixture.baseline, fixture.fresh]
+        assert gets[2:] and all(path == fixture.idle for path in gets[2:])
 
 
 def main():
@@ -671,7 +703,8 @@ def main():
             for provider in SEND:
                 reply_journey(Box(root / f"{provider}-reply", noko, test, provider, custom=provider == "slack"), pki)
             reply_journey(Box(root / "lost-reply", noko, test, "telegram"), pki, uncertain=True)
-            rejected_send(Box(root / "rejected-reply", noko, test, "telegram"), pki)
+            for provider in SEND:
+                rejected_send(Box(root / f"{provider}-rejected-reply", noko, test, provider), pki)
     print(f"Native event origin checks passed for {args.lane}")
 
 
