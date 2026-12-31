@@ -2,8 +2,8 @@ package main
 
 // `noko provider`: local provider metadata only. The command never starts a
 // provider, contacts a network or reads a credential. Parsing is structural
-// and rejected input is never echoed. The checked operation below is the one
-// the loopback GraphQL host also calls.
+// and rejected input is never echoed. The loopback GraphQL host shares the
+// ordinary operations. Whole-row replacement belongs to the local CLI.
 
 import "core:strings"
 import "core:time"
@@ -18,6 +18,7 @@ PROVIDER_HELP :: `usage: noko provider VERB [--profile-dir ROOT --profile NAME] 
   show ID [--output text|json]
   add --id ID --driver DRIVER [--custom-model MODEL]... [--api-key-env NAME] --expected-revision N
   update ID [--driver DRIVER] [--custom-model MODEL]... [--api-key-env NAME] --expected-revision N
+  replace ID --driver DRIVER --expected-revision N [--custom-model MODEL]... [--api-key-env NAME]
   refresh [ID] --expected-revision N [--output text|json]
   remove ID --expected-revision N [--output text|json]
   serve --once --operation list|show|refresh|add|update|remove [--expected-revision N]
@@ -27,8 +28,12 @@ The profile pair is optional except for serve. Without it ROOT is
 HOME/.noko/nokoapp/profiles and NAME is default, created by the first change,
 which uses revision 0.
 ACTOR selects a private namespace and defaults to local. Listing a model grants
-nothing. NAME of --api-key-env is stored and never read. refresh records only
-what ROOT/NAME/provider-observations declares, one "ACTOR ID DRIVER STATE"
+nothing. NAME of --api-key-env is stored and never read.
+replace rewrites an existing private registration and clears omitted fields,
+including custom models, the environment reference and the label. If a write
+reports uncertain_durability, reopen with list or show before deciding whether
+to write again.
+refresh records only what ROOT/NAME/provider-observations declares, one "ACTOR ID DRIVER STATE"
 line each, where STATE is configured, unavailable or failed. An undeclared
 entry is unknown.
 
@@ -43,6 +48,7 @@ Provider_Verb :: enum u8 {
 	Show,
 	Add,
 	Update,
+	Replace,
 	Refresh,
 	Remove,
 	Serve,
@@ -99,6 +105,7 @@ provider_parse :: proc(args: []string) -> (a: Provider_Args, ok: bool) {
 	case "show": a.verb = .Show
 	case "add": a.verb = .Add
 	case "update": a.verb = .Update
+	case "replace": a.verb = .Replace
 	case "refresh": a.verb = .Refresh
 	case "remove": a.verb = .Remove
 	case "serve": a.verb = .Serve
@@ -125,7 +132,7 @@ provider_parse :: proc(args: []string) -> (a: Provider_Args, ok: bool) {
 			a.seen += {.Once}
 			continue
 		case "--custom-model":
-			if (a.verb != .Add && a.verb != .Update) || i + 1 >= len(args) {return}
+			if (a.verb != .Add && a.verb != .Update && a.verb != .Replace) || i + 1 >= len(args) {return}
 			i += 1
 			known := false
 			for m in a.models[:a.model_count] {
@@ -140,7 +147,7 @@ provider_parse :: proc(args: []string) -> (a: Provider_Args, ok: bool) {
 		case:
 			if len(t) == 0 || t[0] == '-' || positional {return}
 			#partial switch a.verb {
-			case .Show, .Update, .Refresh, .Remove:
+			case .Show, .Update, .Replace, .Refresh, .Remove:
 				a.id, positional = t, true
 				continue
 			}
@@ -155,7 +162,7 @@ provider_parse :: proc(args: []string) -> (a: Provider_Args, ok: bool) {
 		case .Name: a.name = value
 		case .Actor: a.actor = value
 		case .Output:
-			if a.verb == .Serve || (value != "text" && value != "json") {return}
+			if a.verb == .Serve || a.verb == .Replace || (value != "text" && value != "json") {return}
 			a.json = value == "json"
 		case .Expected:
 			if a.verb == .List || a.verb == .Show {return}
@@ -164,10 +171,10 @@ provider_parse :: proc(args: []string) -> (a: Provider_Args, ok: bool) {
 			if a.verb != .Add {return}
 			a.id = value
 		case .Driver:
-			if a.verb != .Add && a.verb != .Update {return}
+			if a.verb != .Add && a.verb != .Update && a.verb != .Replace {return}
 			a.driver = value
 		case .Env:
-			if a.verb != .Add && a.verb != .Update {return}
+			if a.verb != .Add && a.verb != .Update && a.verb != .Replace {return}
 			a.env = value
 		case .Operation:
 			if a.verb != .Serve {return}
@@ -183,6 +190,8 @@ provider_parse :: proc(args: []string) -> (a: Provider_Args, ok: bool) {
 	case .List, .Refresh:
 	case .Show, .Update, .Remove:
 		if !positional {return}
+	case .Replace:
+		if !positional || .Driver not_in a.seen {return}
 	case .Add:
 		if .Id not_in a.seen || .Driver not_in a.seen {return}
 	case .Serve:
@@ -401,6 +410,7 @@ provider_main :: proc(args: []string) -> int {
 		if !ok {return provider_fail(.Bad_Revision)}
 	}
 	if a.verb == .Serve {return provider_serve_main(loc, a.actor, a.operation, expected)}
+	if a.verb == .Replace {return provider_replace(&loc, &a, expected, choice == .Default)}
 
 	op: pv.Op
 	#partial switch a.verb {
@@ -441,5 +451,36 @@ provider_main :: proc(args: []string) -> int {
 		_ = pdfcli.write_all(.Err, "noko: error: writing the result failed\n")
 		return 1
 	}
+	return 0
+}
+
+@(private = "file")
+provider_replace :: proc(loc: ^lc.Locator, args: ^Provider_Args, expected: u64, default_profile: bool) -> int {
+	driver, ok := pv.driver_parse(args.driver)
+	if !ok || !pv.valid_id(args.id) {return provider_fail(.Bad_Value)}
+	if .Env in args.seen && !pv.valid_env(args.env) {return provider_fail(.Bad_Value)}
+	for model in args.models[:args.model_count] {
+		if !pv.valid_model(model) {return provider_fail(.Bad_Value)}
+	}
+	request := pv.Replacement{
+		grant = {namespace = args.actor, id = args.id, rights = {.Add, .Remove}},
+		expected = expected,
+		id = args.id,
+		driver = driver,
+		env = args.env,
+		custom = args.models[:args.model_count],
+	}
+	snap, err := new(pv.Snapshot)
+	if err != nil {return provider_fail(.IO)}
+	defer free(snap)
+	if default_profile {
+		fresh, reason := default_provider_fresh(process_home(), loc)
+		if reason != .None {return provider_fail(reason)}
+		if fresh {
+			_, reason = pv.replacement_target(snap, args.actor, &request)
+			return provider_fail(reason)
+		}
+	}
+	if reason := ps.replace(loc, args.actor, &request, snap); reason != .None {return provider_fail(reason)}
 	return 0
 }

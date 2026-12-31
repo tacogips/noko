@@ -7,6 +7,7 @@ package providerstore
 // builds a complete private database and renames it into place, so a rejected
 // command leaves no file behind. No credential is ever read or stored.
 
+import "core:mem"
 import "core:sys/posix"
 import pv ".."
 import lc "../../localconfig"
@@ -464,14 +465,30 @@ sample :: proc(cur: ^pv.Snapshot, cmd: ^pv.Command, namespace: string, source: S
 	return .None
 }
 
+@(private)
+Write_Request :: union {^pv.Command, ^pv.Replacement}
+
 // Guards, sampling and the production decision over the locked head.
 @(private)
-evaluate :: proc(cur: ^pv.Snapshot, cmd: ^pv.Command, namespace: string, source: Source, reports: ^[pv.MAX_VIEW]pv.Observation, next: ^pv.Snapshot) -> pv.Reason {
-	if r := pv.precheck(cur, cmd); r != .None {return r}
-	if cmd.op == .Refresh {
-		if r := sample(cur, cmd, namespace, source, reports); r != .None {return r}
+evaluate :: proc(cur: ^pv.Snapshot, request: Write_Request, namespace: string, source: Source, reports: ^[pv.MAX_VIEW]pv.Observation, labeled: bool, next: ^pv.Snapshot) -> pv.Reason {
+	switch cmd in request {
+	case ^pv.Replacement:
+		return pv.decide_replacement(cur, namespace, cmd, next)
+	case ^pv.Command:
+		if r := pv.precheck(cur, cmd); r != .None {return r}
+		effective := cmd
+		refresh: pv.Command
+		if cmd.op == .Refresh {
+			refresh = cmd^
+			if r := sample(cur, &refresh, namespace, source, reports); r != .None {return r}
+			effective = &refresh
+		}
+		if r := pv.decide(cur, effective, next); r != .None {return r}
+		// An unlabeled store cannot keep the label, so nothing is written.
+		if cmd.has_label && !labeled {return .Unsupported}
+		return .None
 	}
-	return pv.decide(cur, cmd, next)
+	return .Bad_Value
 }
 
 @(private)
@@ -525,11 +542,25 @@ populate :: proc(db: rawptr, namespace: string, cur, next: ^pv.Snapshot) -> pv.R
 
 // Apply one write. out receives the committed snapshot on success and is
 // empty otherwise. A stale command is never retried against a newer head.
-mutate :: proc(loc: ^lc.Locator, namespace: string, cmd: ^pv.Command, source: Source, out: ^pv.Snapshot, allocator := context.allocator) -> (result: pv.Reason) {
+mutate :: proc(loc: ^lc.Locator, namespace: string, cmd: ^pv.Command, source: Source, out: ^pv.Snapshot, allocator := context.allocator) -> pv.Reason {
 	out^ = {}
-	defer if result != .None {out^ = {}}
 	if !lc.valid_name(namespace) || !pv.is_write(cmd.op) {return .Bad_Value}
 	if cmd.op not_in cmd.grant {return .Forbidden}
+	return write(loc, namespace, cmd, source, out, allocator)
+}
+
+// Replace an existing registration through the same guarded writer.
+// On uncertainty reopen with load before deciding on any further write.
+replace :: proc(loc: ^lc.Locator, namespace: string, request: ^pv.Replacement, out: ^pv.Snapshot, allocator := context.allocator) -> pv.Reason {
+	out^ = {}
+	if !lc.valid_name(namespace) {return .Bad_Value}
+	if !pv.replacement_authorized(namespace, request) {return .Forbidden}
+	return write(loc, namespace, request, {}, out, allocator)
+}
+
+@(private)
+write :: proc(loc: ^lc.Locator, namespace: string, request: Write_Request, source: Source, out: ^pv.Snapshot, allocator: mem.Allocator) -> (result: pv.Reason) {
+	defer if result != .None {out^ = {}}
 	cur, err := new(pv.Snapshot, allocator)
 	if err != nil {return .IO}
 	defer free(cur, allocator)
@@ -539,9 +570,9 @@ mutate :: proc(loc: ^lc.Locator, namespace: string, cmd: ^pv.Command, source: So
 	found, r := admit_database(&d)
 	if r != .None {return r}
 	reports: [pv.MAX_VIEW]pv.Observation
-	defer cmd.reports = nil
+	defer if cmd, ok := request.(^pv.Command); ok {cmd.reports = nil}
 	if !found.found {
-		if r = evaluate(cur, cmd, namespace, source, &reports, out); r != .None {return r}
+		if r = evaluate(cur, request, namespace, source, &reports, true, out); r != .None {return r}
 		return create_database(&d, namespace, cur, out)
 	}
 	db: rawptr
@@ -554,9 +585,7 @@ mutate :: proc(loc: ^lc.Locator, namespace: string, cmd: ^pv.Command, source: So
 	defer if !committed {_ = exec(db, "ROLLBACK")}
 	labeled: bool
 	if r = read_snapshot(db, namespace, cur, &labeled); r != .None {return r}
-	if r = evaluate(cur, cmd, namespace, source, &reports, out); r != .None {return r}
-	// An unlabeled store cannot keep the label, so nothing is written.
-	if cmd.has_label && !labeled {return .Unsupported}
+	if r = evaluate(cur, request, namespace, source, &reports, labeled, out); r != .None {return r}
 	if r = write_snapshot(db, namespace, cur, out, labeled); r != .None {return r}
 	if !same_entry(&d, DB_NAME, found) {return .Unsafe}
 	r = commit(db)

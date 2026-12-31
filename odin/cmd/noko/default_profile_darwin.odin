@@ -48,15 +48,21 @@ init_reason :: proc(r: lc.Reason) -> pv.Reason {
 	return .IO
 }
 
+default_provider_fresh :: proc(home: string, loc: ^lc.Locator) -> (bool, pv.Reason) {
+	status := approot.admit(home, .Profiles, false)
+	if r := admission_reason(status); r != .None {return false, r}
+	buf: [approot.MAX_PATH]u8
+	root, located := approot.locate(home, .Profiles, buf[:])
+	if !located {return false, .Unsafe}
+	fresh := status == .Absent || (!lc.root_adopted(root) && lc.diagnose(loc).status[.Profile] == .Missing)
+	return fresh, .None
+}
+
 // provider_apply for the default profile, including the fresh state.
 default_provider_apply :: proc(home: string, scope: ^Provider_Scope, cmd: ^pv.Command, out: ^pv.Snapshot) -> pv.Reason {
 	out^ = {}
-	status := approot.admit(home, .Profiles, false)
-	if r := admission_reason(status); r != .None {return r}
-	buf: [approot.MAX_PATH]u8
-	root, located := approot.locate(home, .Profiles, buf[:])
-	if !located {return .Unsafe}
-	fresh := status == .Absent || (!lc.root_adopted(root) && lc.diagnose(&scope.loc).status[.Profile] == .Missing)
+	fresh, reason := default_provider_fresh(home, &scope.loc)
+	if reason != .None {return reason}
 	writes := pv.is_write(cmd.op)
 	if !fresh && !writes {return provider_apply(scope, cmd, out)}
 	if fresh {

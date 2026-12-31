@@ -28,25 +28,45 @@ parse_revision :: proc "contextless" (s: string) -> (u64, bool) {
 	return v, true
 }
 
+@(private)
+check_write_revision :: proc(cur: ^Snapshot, expected: u64) -> Reason {
+	if expected != cur.revision {return .Stale}
+	if cur.revision >= MAX_REVISION {return .Exhausted}
+	return .None
+}
+
+@(private)
+check_registration_id :: proc(id: string) -> Reason {
+	if !valid_id(id) {return .Bad_Value}
+	if reserved_id(id) {return .Reserved}
+	return .None
+}
+
+@(private)
+check_registration_env :: proc(driver: Driver, env: string) -> Reason {
+	if !accepts_env(driver) || !valid_env(env) {return .Bad_Value}
+	return .None
+}
+
 // Every guard that does not need new observations, in a fixed order:
 // authority, revision, exhaustion, then the target.
 precheck :: proc(cur: ^Snapshot, cmd: ^Command) -> Reason {
 	if cmd.op not_in cmd.grant {return .Forbidden}
 	id := text_of(&cmd.id)
 	if is_write(cmd.op) {
-		if cmd.expected != cur.revision {return .Stale}
-		if cur.revision >= MAX_REVISION {return .Exhausted}
+		if r := check_write_revision(cur, cmd.expected); r != .None {return r}
 	}
 	switch cmd.op {
 	case .List:
 	case .Show:
 		if _, ok := find_view(cur, id); !ok {return .Missing}
 	case .Add:
-		if !valid_id(id) {return .Bad_Value}
-		if reserved_id(id) {return .Reserved}
+		if r := check_registration_id(id); r != .None {return r}
 		if _, ok := descriptor(cmd.driver); !ok {return .Bad_Value}
 		if find_registration(cur, id) >= 0 {return .Exists}
-		if cmd.has_env && (!accepts_env(cmd.driver) || !valid_env(text_of(&cmd.env))) {return .Bad_Value}
+		if cmd.has_env {
+			if r := check_registration_env(cmd.driver, text_of(&cmd.env)); r != .None {return r}
+		}
 		if cmd.has_label && !valid_label(text_of(&cmd.label)) {return .Bad_Value}
 		if cur.reg_count >= MAX_REGISTRATIONS {return .Full}
 	case .Update:
