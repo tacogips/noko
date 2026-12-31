@@ -17,18 +17,17 @@ import proof_dispatch as dispatch
 from odin_paths import build_dir
 
 import inventory as ledger
+import history
 
 
 ITF_ENV = "NOKO_INBOXPROOF_ITF"
 MUTANT_ENV = "NOKO_INBOXPROOF_MUTANT"
+HISTORY_ENV = "NOKO_INBOXPROOF_HISTORY"
+PREFIX_ENV = "NOKO_INBOXPROOF_PREFIXES"
 FIXTURE_FAILURE = r".*(?:inboxproof relay fixture:|relay fixture:|inboxproof control survived).*"
 CORPUS_LINE = r"inboxproof (?:inventory|replay)\b.*"
 VERDICT_LINE = r"inboxproof checked mutant .*"
 ODIN_ROOT = ROOT / "odin/cmd/noko"
-HISTORY_BLOCKERS = (
-    "iprun1: original prune_run and both original streams, archived probe and full comparison log",
-    "iprun3: original reply/sim/0 and log, archived probe, and current production replay of the paired 61-row input stream",
-)
 
 
 def require(condition, message):
@@ -58,7 +57,7 @@ def check_declarations(root):
     roster = {}
     for _, source, _, names in ledger.NATIVE:
         roster.setdefault(source, []).extend(names)
-    roster["events_inboxproof_darwin"].extend((ledger.REPLAY, ledger.INVENTORY))
+    roster["events_inboxproof_darwin"].extend((ledger.REPLAY, ledger.INVENTORY, ledger.HISTORY))
     roster["gmail_draft_workflow_darwin"].insert(0, "gmail_draft_loopback_workflow")
     for source, expected in roster.items():
         path = root / f"odin/cmd/noko/{source}_test.odin"
@@ -97,12 +96,16 @@ def formal_transcript(producer, raw):
         f"{model.stem}-named": tuple(name for name, _ in model.named),
         f"{model.stem}-directed": model.directed,
         "reply-retention": (ledger.RETENTION,),
+        ledger.HISTORY_ORIGIN: (ledger.HISTORY_RUN,),
     }[producer.label]
     passed = re.findall(r"^ +ok (\w+) passed [1-9][0-9]* test\(s\) *$", output, re.M)
     totals = re.findall(r"^ *(\d+) passing(?: \(.+\))? *$", output, re.M)
     require(sorted(passed) == sorted(expected) and totals == [str(len(expected))]
             and not re.search(r"^ *\d+ (?:failed|failing)\b|^ *\d+\) \w+ failed\b", output, re.M),
             f"missing, repeated or failed Rust directed case: {producer.label}")
+    if producer.label == ledger.HISTORY_ORIGIN:
+        require(re.findall(r"^ +ok \w+ passed (\d+) test\(s\) *$", output, re.M) == ["1"],
+                "Inbox history origin did not report one passing test")
 
 
 def negative_log(selector, status, output):
@@ -147,7 +150,9 @@ def native_environment(work):
 
 
 def native_plan(directory, scratch, modes, odin, build_env):
-    products = directory / "products"
+    products = directory / "products/T"
+    alternate = directory / "products/history"
+    prefixes = directory.parent / "prefixes"
     uses = tuple(dispatch.Use(f"{model.stem}-{kind}", root=products)
                  for model in ledger.MODELS for kind in ("named", "sim"))
     commands, mutations = [], []
@@ -167,7 +172,7 @@ def native_plan(directory, scratch, modes, odin, build_env):
         commands.append(dispatch.Command(f"{mode}-build", build, ROOT, tuple(build_env.items()), (),
                                          1800, outputs=(binary, graph), mode=mode))
 
-        def command(label, names, peer="", *, kind="", mutant=""):
+        def command(label, names, peer="", *, kind="", mutant="", archive=False):
             work = scratch / mode / label
             env = native_environment(work)
             tests = tuple(f"main.{name}" for name in names)
@@ -188,16 +193,25 @@ def native_plan(directory, scratch, modes, odin, build_env):
             # Dispatch requires a nonempty selection of expected lines. Plain
             # runs are already covered by the exact native transcript oracle.
             inputs = (binary, graph, seal)
+            products_used = uses if kind else ()
             if kind:
                 inputs += (directory.parent / "corpus.json",)
+            if archive:
+                env.update({HISTORY_ENV: str(alternate), PREFIX_ENV: str(prefixes)})
+                select = history.HISTORY_SELECT
+                lines = history.completions("history", ledger.HISTORY_FILES, total=True)
+                inputs += (directory.parent / "alignment.json",
+                           *(prefixes / name for name, _ in ledger.HISTORY_FILES[1:]))
+                products_used = (dispatch.Use(ledger.HISTORY_ORIGIN, root=alternate),)
             return dispatch.Command(f"{mode}-{label}", child, work, tuple(env.items()),
-                                    inputs, 300, products=uses if kind else (),
+                                    inputs, 300, products=products_used,
                                     mode=mode, exit=int(bool(mutant)), tests=tests,
                                     select=select if lines else "", lines=lines)
 
         for label, _, peer, names in ledger.NATIVE:
             commands.append(command(label, names, peer))
         commands.append(command("inventory", (ledger.INVENTORY,), kind="inventory"))
+        commands.append(command("history", (ledger.HISTORY,), archive=True))
         baseline = command("baseline", (ledger.REPLAY,), "replay", kind="replay")
         negative = tuple(command(selector, (ledger.REPLAY,), "replay", kind="replay", mutant=selector)
                          for selector, _, _ in ledger.MUTANTS)
@@ -233,9 +247,11 @@ def build_closure(output):
 class InboxDispatch(dispatch.Dispatch):
     """Add Odin's concrete dependency closure to the command evidence."""
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, bundle, **kwargs):
+        self.bundle = bundle
         self.closures = {}
         self.corpus = None
+        self.alignment = None
         super().__init__(*args, **kwargs)
 
     def produce(self, label):
@@ -249,19 +265,69 @@ class InboxDispatch(dispatch.Dispatch):
             except ValueError as error:
                 raise dispatch.Rejected(f"{error}; complete Rust log: {log['path']}") from error
 
-    def freeze_corpus(self):
+    def corpus_body(self):
         sources, rows = [], []
-        for producer in self._done["producers"].values():
-            if not producer["products"]:
+        root = self.directory / "products"
+        dispatch._directory(root, ("T", "history"))
+        dispatch._directory(root / "T", ("reply", "relay"))
+        product_labels = {label for label, record in self._done["producers"].items() if record["products"]}
+        expected = {f"{model.stem}-{kind}" for model in ledger.MODELS for kind in ("named", "sim")}
+        require(product_labels == expected | {ledger.HISTORY_ORIGIN}, "unaccounted Inbox product lanes")
+        for label, producer in self._done["producers"].items():
+            if label not in expected:
                 continue
             sources.append({key: producer[key] for key in ("label", "origin", "tracePlan", "inputs")})
             for item in producer["products"]:
-                relative = Path(item["file"]["path"]).relative_to(self.directory / "products")
+                relative = Path(item["file"]["path"]).relative_to(root / "T")
                 rows.append((relative.as_posix(), item["rows"], item["file"]))
         require(tuple((name, count) for name, count, _ in rows) == ledger.trace_rows(),
                 "restored Inbox corpus disagrees with the frozen row ledger")
+        return {"sources": sources, "products": rows}
+
+    def freeze_corpus(self):
         self.corpus = dispatch._write(self.directory.parent / "corpus.json",
-                                      dispatch._json({"sources": sources, "products": rows}))
+                                      dispatch._json(self.corpus_body()))
+
+    def history_body(self, *, create=False):
+        self.bundle.revalidate()
+        corpus = self.corpus_body()
+        require(dispatch._intact(self.corpus, private=True, data=True) == dispatch._json(corpus),
+                "stale Inbox corpus evidence")
+        producer = self._done["producers"][ledger.HISTORY_ORIGIN]
+        alternate, = producer["products"]
+        alternate_name, alternate_rows = ledger.HISTORY_FILES[0]
+        root = self.directory / "products/history"
+        dispatch._directory(root, (alternate_name,))
+        require((alternate["name"], alternate["run"], alternate["rows"], alternate["file"]["path"])
+                == (alternate_name, ledger.HISTORY_RUN, alternate_rows, str(root / alternate_name)),
+                "wrong managed Inbox alternate product")
+        named = {name: entry for name, _, entry in corpus["products"] if name.startswith("reply/named/")}
+        compared, derived = self.bundle.align(named, alternate["file"])
+        prefixes = self.directory.parent / "prefixes"
+        if create:
+            dispatch._mkdir(prefixes)
+        products = []
+        for name, (rows, raw) in derived.items():
+            path = prefixes / name
+            if create:
+                descriptor = dispatch._write(path, raw)
+            else:
+                descriptor, content = dispatch._read(path, data=True, limit=ledger.MAX_TRACE_BYTES, private=True)
+                require(content == raw, f"stale or forged Inbox prefix: {name}")
+            products.append({"name": name, "rows": rows, "source": history.PREFIX_SOURCES[name], "file": descriptor})
+        history.closed_tree(prefixes, derived, private=True)
+        self.bundle.revalidate()
+        return {"comparisons": compared, "prefixes": products, "origin": producer,
+                "manifest": self.bundle.copies["manifest.json"], "audit": self.bundle.copies["audit.json"]}
+
+    def freeze_history(self):
+        self.alignment = dispatch._write(self.directory.parent / "alignment.json",
+                                         dispatch._json(self.history_body(create=True)))
+
+    def check_history(self):
+        body = self.history_body()
+        require(dispatch._intact(self.alignment, private=True, data=True) == dispatch._json(body),
+                "stale Inbox alignment evidence")
 
     def invoke(self, label):
         mode, action = label.split("-", 1)
@@ -274,16 +340,22 @@ class InboxDispatch(dispatch.Dispatch):
             traces = self._commands[label].products
             if traces:
                 dispatch._intact(self.corpus, private=True)
+            if action == "history":
+                self.check_history()
             self.check_closure(mode)
             super().invoke(label)
             self.check_closure(mode)
+            if action == "history":
+                self.check_history()
+                result = self._done["commands"][label]
+                history.history_log(dispatch._intact(result["log"], private=True, data=True), result["exit"])
             if traces:
                 dispatch._intact(self.corpus, private=True)
 
     def check_closure(self, mode):
-        inputs = dispatch._decode(dispatch._intact(self.closures[mode], private=True, data=True))
-        for entry in inputs:
-            dispatch._check_input(entry)
+        require(dispatch._intact(self.closures[mode], private=True, data=True)
+                == dispatch._json(build_closure(self.directory.parent / mode)),
+                f"stale Inbox compiler dependency closure: {mode}")
 
 
 def output_root(raven):
@@ -299,11 +371,110 @@ def veil_ready(raven, evidence, env):
     dispatch._mkdir(path)
     command = dispatch.Command("veil-ready", (str(raven), "veil", "install", "--check"), ROOT,
                                tuple(env.items()), (raven,), 180)
+    tool = dispatch._resolved(raven)
     result = dispatch._foreground(command, path)
+    return {"result": result, "outcome": dispatch._describe(path / "outcome.json", private=True),
+            "argv": command.argv, "tool": tool,
+            "environment": {key: dispatch._digest(value.encode()) for key, value in env.items()}}
+
+
+def check_readiness(readiness, raven, evidence, env):
+    require(readiness is not None, "missing Veil readiness")
+    result = readiness["result"]
+    require(readiness["argv"] == (str(raven), "veil", "install", "--check")
+            and readiness["tool"] == dispatch._resolved(raven)
+            and readiness["environment"] == {key: dispatch._digest(value.encode()) for key, value in env.items()}
+            and result["log"]["path"] == str(evidence / "readiness/child.log")
+            and readiness["outcome"]["path"] == str(evidence / "readiness/outcome.json")
+            and dispatch._intact(readiness["outcome"], private=True, data=True) == dispatch._json(result),
+            "wrong Veil readiness invocation or outcome")
     log = dispatch._intact(result["log"], private=True, data=True)
-    require(result["exit"] == 0 and log.endswith(b"\n") and re.search(rb"^ready\b", log, re.M),
+    require(result["state"] == "exited" and type(result["exit"]) is int and result["exit"] == 0
+            and log.endswith(b"\n") and re.search(rb"^ready\b", log, re.M),
             f"Veil readiness failed ({result['exit']}): {result['log']['path']}")
-    return result
+
+
+def aggregate(run, completion, readiness, raven, ready_env, policy, revision):
+    require(dispatch._policy() == policy, "Inbox policy changed during dispatch")
+    current = dispatch.revalidate(completion, checkout=ROOT, owner=run.owner, revision=revision)
+    check_readiness(readiness, raven, run.directory.parent, ready_env)
+    run.check_history()
+    required = {phase: list(planned) for phase, planned in (
+        ("producers", run._producers), ("commands", run._commands), ("mutations", run._mutations))}
+    require(current["plan"] == required and current["policy"] == policy, "wrong Inbox aggregate plan")
+    for phase, labels in required.items():
+        require(dispatch._json(current[phase]) == dispatch._json([run._done[phase][label] for label in labels]),
+                f"stale Inbox {phase} evidence")
+    for producer in current["producers"]:
+        if run._producers[producer["label"]].argv[0] == "quint":
+            raw = dispatch._intact(producer["origin"]["streams"]["stdout"], data=True)
+            formal_transcript(run._producers[producer["label"]], raw)
+
+    records = {entry["label"]: entry for entry in current["commands"]}
+    witnesses = {}
+    for mode in policy["modes"]:
+        run.check_closure(mode)
+        witnesses[mode] = {}
+    for label, command in run._commands.items():
+        outcome = records[label]
+        if command.tests:
+            raw = dispatch._intact(outcome["log"], private=True, data=True)
+            require(raw.endswith(b"\n"), f"incomplete native transcript: {label}")
+            dispatch._check_output(command, outcome["exit"], raw.decode(errors="replace"))
+        action = label.split("-", 1)[1]
+        if action == "history":
+            history.history_log(raw, outcome["exit"])
+            witnesses[command.mode][action] = outcome["log"]
+        if action in {selector for selector, _, _ in ledger.MUTANTS}:
+            receipt = f"inboxproof checked mutant {action}\n".encode()
+            require(raw.endswith(receipt), f"incomplete Inbox mutant receipt: {label}")
+            negative_log(action, outcome["exit"], raw[:-len(receipt)].decode())
+        if action in ("baseline", "restored"):
+            named = [line for line in raw.decode(errors="replace").splitlines() if line.startswith("inboxproof replay reply/named/")]
+            require(tuple(named) == history.completions("replay", history.REPLY_NAMED),
+                    f"missing current named Inbox history completions: {label}")
+            witnesses[command.mode][action] = {"log": outcome["log"], "completions": named}
+    for witness in witnesses.values():
+        require(witness.keys() == {"history", "baseline", "restored"}, "incomplete Inbox history execution")
+    return {"version": 1, "status": "complete", "revision": revision, "policy": policy,
+            "current": completion, "readiness": readiness, "closures": run.closures,
+            "corpus": run.corpus, "alignment": run.alignment, "history": witnesses,
+            "manifest": run.bundle.copies["manifest.json"], "audit": run.bundle.copies["audit.json"],
+            "required": required, "blocked": []}
+
+
+def publish(evidence, body, recheck):
+    """Publish a synced complete file exclusively, then verify its visible bytes."""
+    path = evidence / "stage.json"
+    pending = evidence / ".stage.pending"
+    raw = history.canonical(body)
+    stream = dispatch._open_new(pending)
+    linked = False
+    try:
+        with stream:
+            stream.write(raw)
+            dispatch._sync(stream)
+        fd = os.open(evidence, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            recheck()
+            os.link(pending, path)
+            linked = True
+            pending.unlink()
+            os.fsync(fd)
+            _, reread = dispatch._read(path, data=True, private=True, limit=len(raw))
+            require(reread == raw, f"invalid published Inbox aggregate: {path}")
+            published = history.canonical_document(reread)
+            require(published["version"] == 1 and published["status"] == "complete" and published["blocked"] == [],
+                    f"incomplete published Inbox aggregate: {path}")
+        except BaseException:
+            if linked:
+                path.unlink()
+                os.fsync(fd)
+            raise
+        finally:
+            os.close(fd)
+    finally:
+        pending.unlink(missing_ok=True)
 
 
 def stage():
@@ -312,6 +483,7 @@ def stage():
     require(not git("status", "--porcelain", "--untracked-files=all"), "Inbox dispatch requires a clean candidate")
     revision = git("rev-parse", "HEAD")
     check_declarations(ROOT)
+    require(history.hex_id(ledger.AUDIT_SHA256), "independent Inbox history audit is not pinned")
     formal = dispatch._origin().formal
     raven, owner = formal.selected_raven()
     require(formal.selected_revision(owner) == ledger.RAVEN_PIN, "Inbox requires the reviewed Raven revision")
@@ -321,8 +493,10 @@ def stage():
     require(openssl is not None, "system OpenSSL is unavailable for loopback TLS")
     evidence = Path(tempfile.mkdtemp(prefix="inboxproof-", dir=output_root(raven)))
     print(f"Inbox proof evidence: {evidence}", flush=True)
-    modes = dispatch._policy()["modes"]
+    policy = dispatch._policy()
+    modes = policy["modes"]
     producers = ledger.formal_plan()
+    bundle = history.Bundle(HERE / "regressions/v1", evidence / "archive")
     with tempfile.TemporaryDirectory(prefix="run.", dir=build_dir(ROOT)) as raw:
         scratch = Path(raw)
         build_env = native_environment(scratch / "compiler")
@@ -334,19 +508,24 @@ def stage():
         directory = evidence / "current"
         commands, mutations = native_plan(directory, scratch, modes, Path(odin).absolute(), build_env)
         inputs = (
-            HERE / "inventory.py", HERE / "check.py", HERE / "loopback.py",
+            HERE / "inventory.py", HERE / "check.py", HERE / "history.py", HERE / "loopback.py",
+            ROOT / "docs/migration/inboxproof-history.md", ROOT / "docs/migration/proof-dispatch-integration.md",
             ROOT / "tests/eventrelay/loopback.py", Path(sys.executable).absolute(),
-            Path(openssl), raven,
+            Path(openssl), raven, *bundle.inputs(),
         )
         run = InboxDispatch(directory, checkout=ROOT, owner="inboxproof-current", revision=revision,
-                            inputs=inputs, producers=producers, commands=commands, mutations=mutations)
+                            inputs=inputs, producers=producers, commands=commands, mutations=mutations,
+                            bundle=bundle)
+        ready_env = dict(os.environ, TMPDIR=raw, TMP=raw, TEMP=raw)
         readiness = None
         for producer in producers:
             if readiness is None and producer.argv[:3] == ("raven", "quint", "verify"):
-                readiness = veil_ready(raven, evidence, dict(os.environ, TMPDIR=raw, TMP=raw, TEMP=raw))
+                readiness = veil_ready(raven, evidence, ready_env)
+                check_readiness(readiness, raven, evidence, ready_env)
             print(f"Inbox formal {producer.label}", flush=True)
             run.produce(producer.label)
         run.freeze_corpus()
+        run.freeze_history()
         for mode in modes:
             mutation = next(item for item in mutations if item.label == f"{mode}-comparators")
             for command in commands:
@@ -355,23 +534,17 @@ def stage():
                     run.invoke(command.label)
             print(f"Inbox native {mutation.label}", flush=True)
             run.mutate(mutation.label)
-        require(git("rev-parse", "HEAD") == revision and not git("status", "--porcelain", "--untracked-files=all"),
-                "Inbox candidate changed during dispatch")
         completion = run.finish()
-        dispatch.revalidate(completion, checkout=ROOT, owner="inboxproof-current", revision=revision)
-        for mode in modes:
-            run.check_closure(mode)
 
-        # The reviewed historical probes and original bytes are in external
-        # coordinator custody. Current products cannot stand in for either.
-        dispatch._write(evidence / "stage.json", dispatch._json({
-            "status": "incomplete", "revision": revision, "current": completion,
-            "readiness": readiness, "closures": run.closures, "corpus": run.corpus, "blocked": HISTORY_BLOCKERS,
-            "archivePins": {"iprun3.log": ledger.HISTORICAL_LOG, "reply/sim/0.itf.json": ledger.HISTORICAL_SIM_ZERO},
-        }))
-    print(f"Inbox gate incomplete; current evidence and archive prerequisites: {evidence / 'stage.json'}",
-          file=sys.stderr)
-    return 1
+    def recheck():
+        require(dispatch._policy() == policy and git("rev-parse", "HEAD") == revision
+                and not git("status", "--porcelain", "--untracked-files=all"),
+                "Inbox candidate or policy changed during dispatch")
+
+    body = aggregate(run, completion, readiness, raven, ready_env, policy, revision)
+    publish(evidence, body, recheck)
+    print(f"Inbox gate complete: {evidence / 'stage.json'}", flush=True)
+    return 0
 
 
 def main(argv):
@@ -380,7 +553,8 @@ def main(argv):
             return mutant_child(argv[1], argv[2:])
         require(not argv, "usage: python3 -B tests/inboxproof/check.py")
         return stage()
-    except (OSError, ValueError, TypeError, KeyError, native_tests.Rejected, subprocess.SubprocessError) as error:
+    except (OSError, ValueError, TypeError, KeyError, RecursionError, native_tests.Rejected,
+            subprocess.SubprocessError) as error:
         print(f"Inbox proof: {error}", file=sys.stderr)
         return 2
 

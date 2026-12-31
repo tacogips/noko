@@ -16,6 +16,68 @@ RETENTION = "no_effect_retention_test"
 # Historical descriptors are not acceptance hashes for regenerated ITF.
 HISTORICAL_LOG = "3d9c2269ba75dd5fa7c34893277f934babda65719ab728df2c57e6f8cca6043f"
 HISTORICAL_SIM_ZERO = "68fb9af999eb6241d8234c88d93741e4c276501433d43504fd0f4adb32c7e0eb"
+MANIFEST_SHA256 = "9a559bf847dff19e7c9b385aed5a993bb416299ea64bb0eb97579e1157263eac"
+AUDIT_SHA256 = "a41cc7da5b340efc053983b6e5eb0c8a2c2116348468f992af1a92408b1f930f"
+AUDIT_OBLIGATIONS = ("origin-joins", "historical-logs", "typed-deltas", "native-prefixes", "portable-projection")
+
+HISTORY = "inboxproof_history"
+HISTORY_RUN = "torn_archived_inputs_test"
+HISTORY_ORIGIN = "reply-history"
+PRUNE = "reply/named/prune_run.itf.json"
+TORN = "reply/sim/0.itf.json"
+HISTORY_FILES = (
+    (f"{HISTORY_RUN}.itf.json", 61),
+    ("prune-12.itf.json", 12), ("prune-11.itf.json", 11),
+    ("torn-21.itf.json", 21), ("torn-20.itf.json", 20),
+)
+HISTORY_DELTAS = {
+    PRUNE: tuple((i, "s", "journalSettled", False, True) for i in range(11, 15)),
+    TORN: ((20, "row", "result", "Uncertain", "Torn"),),
+}
+
+
+@dataclass(frozen=True)
+class Archive:
+    target: str
+    prefix: int
+    manifest: str
+    original: str
+    reproduction: str
+    full: str
+    minimum: str
+    seed: int
+    generator: str
+    failure: str
+    later_failure: str
+
+
+TORN_FAILURE = f'{TORN} row 20 project field result expected "Uncertain" actual "Torn"'
+ARCHIVES = {
+    "iprun1": Archive(
+        PRUNE, 12,
+        "6bfd9e9635639788f9ea28f9f052a5d3cc77efb448b06dd916ffb1e9d8e52339",
+        "b302dcf4d6d60f9aff2bfbe8a3d056452cf71476bf51e224bab2b12b5ef953e8",
+        "598f24ccef9020003c7ba534b9343863c61d8fecb6acb7b99800d07fb47a2c7f",
+        "3651f2002425d99c727f25593575090341e94cbc14fa08ef8a76cd3013791d6a",
+        "10bc88660206b4ff927d38247f7daea556790c097d0b9ef7e23c1e50477e5305",
+        432658166542500, "b5e2619b6c27fd9940c29aac76ff57180b660544",
+        f"{PRUNE} row 11 prune field journalSettled expected false actual true", TORN_FAILURE,
+    ),
+    "iprun3": Archive(
+        TORN, 21,
+        "0ec4946e42f81c339fa2019f55107359e51d603f489c2b27bdad06d60f6c8e61",
+        HISTORICAL_LOG,
+        "8102c9d0593042ee51b679827aadcdf65636635caf287a9816634534f9f9c0d0",
+        HISTORICAL_SIM_ZERO,
+        "4a9854d581ebc105d018b4ff44f888cfe4d86cd632181220a2ce7fa83d72ddbb",
+        435443253262750, "ddde9024fa56b8ab38eff71f045708bee55f2c6a",
+        TORN_FAILURE, 'reply/sim/3.itf.json row 54 project field result expected "Uncertain" actual "Torn"',
+    ),
+}
+OLD_PROBE_COMMIT = "9043ef83aec12cb9a7ae9745dfc86fcfaa6955b5"
+OLD_PROBE_SHA256 = "15998cc163922082ba2948df8e6e06fc95463a4ea71ac924642c78e8443a5e9a"
+PAIRED_SHA256 = "b62261d852ccc3eb3d77183e7ec0299986574de09e75f9db96ef76607b782ac9"
+ALTERNATE_SHA256 = "5ef3cdb136dc86a5b245e96411aacd29bd835d3cb446173338eb8aea46111de4"
 
 
 @dataclass(frozen=True)
@@ -156,7 +218,7 @@ def formal_plan():
             Producer(f"{stem}-named",
                      ("quint", "test", path, "--match", "_run$", "--backend", "rust",
                       "--seed=12345", "--out-itf", "{output}/{test}.itf.json"),
-                     TraceSet(("row", "s"), model.named, 12345, MAX_TRACE_BYTES), destination=f"{stem}/named"),
+                     TraceSet(("row", "s"), model.named, 12345, MAX_TRACE_BYTES), destination=f"T/{stem}/named"),
         ))
         if stem == "reply":
             plan.append(Producer("reply-retention", ("quint", "test", path, "--match",
@@ -170,7 +232,7 @@ def formal_plan():
                       "--max-samples", "1000", "--n-traces", "100", "--max-steps", "60",
                       "--seed", "12345", "--out-itf", "{output}/{seq}.itf.json"),
                      TraceSet(("row", "s"), ((None, SIM_ROWS),) * SIM_COUNT, 12345, MAX_TRACE_BYTES),
-                     destination=f"{stem}/sim"),
+                     destination=f"T/{stem}/sim"),
         ))
     for model in MODELS:
         plan.append(Producer(f"{model.stem}-safe", ("raven", "quint", "verify", model.path, "--invariant", "safe")))
@@ -178,6 +240,11 @@ def formal_plan():
             plan.append(Producer(f"{model.stem}-{predicate}",
                                  ("raven", "quint", "refute", model.path, predicate,
                                   "--seed", "42", "--sim-samples", "20000", "--sim-steps", "60")))
+    plan.append(Producer(HISTORY_ORIGIN,
+                         ("quint", "test", MODELS[0].path, "--match", f"^{HISTORY_RUN}$",
+                          "--backend", "rust", "--seed=12345", "--out-itf", "{output}/{test}.itf.json"),
+                         TraceSet(("row", "s"), ((HISTORY_RUN, 61),), 12345, MAX_TRACE_BYTES),
+                         destination="history"))
     return tuple(plan)
 
 
@@ -188,3 +255,8 @@ def trace_rows():
         for kind, cases in (("named", model.named), ("sim", tuple((i, SIM_ROWS) for i in range(SIM_COUNT))))
         for stem, count in cases
     )
+
+
+def archived_rows():
+    return tuple((path, 21 if path == "relay/named/fragment_run.itf.json" else count)
+                 for path, count in trace_rows())
