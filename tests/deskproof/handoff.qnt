@@ -26,6 +26,34 @@ module handoff {
   var s: Slot
   var last: Event
   var dispatched: bool
+  type History = { prevFailure: str, prevResult: str, exchange: str, expected: str }
+  var history: History
+  pure val initialHistory: History = { prevFailure: "None", prevResult: "None", exchange: "None", expected: "None" }
+
+  pure def snapshot(prior: History, failure: str, result: str): History =
+    prior.with("prevFailure", failure).with("prevResult", result)
+
+  // Classify from the event prefix. Child outputs are used only for snapshots.
+  pure def followEvent(prior: History, e: Event): History = {
+    val exchange =
+      if (e.op == "frame" and e.arg == "Prepare" and e.result == "Prepared") "Prepare"
+      else if (e.op == "frame" and e.arg == "Reserved" and e.result == "Confirmed") "Reserved"
+      else if (e.op == "receive" and e.result == "Received" and
+        ((e.arg == "PreparedFlushed" and prior.exchange == "Prepare") or
+         (e.arg == "StartFlushed" and prior.exchange == "Reserved"))) "None"
+      else prior.exchange
+    val producesFailure = e.op == "loss" or e.op == "queueFailed" or (e.op == "persist" and e.arg == "broken")
+    val expected = if (prior.expected == "None" and producesFailure)
+      (if (prior.exchange == "Prepare") "AdmissionInterrupted" else "Indeterminate")
+      else prior.expected
+    prior.with("exchange", exchange).with("expected", expected)
+  }
+
+  action recordEvent(e: Event): bool = all {
+    last' = e,
+    dispatched' = true,
+    history' = if (s.physical) snapshot(followEvent(history, e), s.childFailure, s.childResult) else initialHistory,
+  }
   pure val initial: Slot = {
     phase: "Idle", child: "None", disk: "Idle", durable: "Idle", pending: "None",
     ack: "None", visible: false, premature: false, committed: false, offer: 0, serial: 0, ticket: 0,
@@ -37,9 +65,12 @@ module handoff {
     takenSerial: 0, takenKey: 0, offerKey: 0, hubCounter: 0, keyHeld: false, sendCut: "None", fileSynced: false,
     childFailure: "None", childResult: "None", pid: 0, birth: 0, waited: "None", elapsed: 0, termSent: false, killSent: false,
   }
-  action init = all { s' = initial, dispatched' = true, last' = event("init", "", 0, A, "Idle") }
+  action init = all {
+    s' = initial, dispatched' = true, last' = event("init", "", 0, A, "Idle"), history' = initialHistory,
+  }
   action physicalStart(serialBefore: int, hubBefore: int): bool = all {
     s' = initial.with("physical", true).with("serial", serialBefore).with("hubCounter", hubBefore),
+    history' = initialHistory,
     dispatched' = true,
     last' = event("init", "physical", serialBefore, A, "Idle"),
   }
@@ -62,8 +93,7 @@ module handoff {
     all {
       not(s.physical), s.phase == "Idle", s.ticket == 0,
       s' = if (ok) s.with("offer", key).with("serial", key) else s,
-      dispatched' = true,
-      last' = event("offerPublish", "", key, A, if (ok) "Published" else "Refused"),
+      recordEvent(event("offerPublish", "", key, A, if (ok) "Published" else "Refused")),
     }
   }
 
@@ -76,8 +106,7 @@ module handoff {
       s.physical, s.phase == "Idle", s.takenSerial == 0,
       s.serial < 2 or s.serial >= SERIAL_MAX - 1,
       s' = if (ok) s.with("offer", nextSerial).with("serial", nextSerial).with("offerKey", key) else s,
-      dispatched' = true,
-      last' = event("offerSuccessor", "", key, A, if (ok) "Published" else "Refused"),
+      recordEvent(event("offerSuccessor", "", key, A, if (ok) "Published" else "Refused")),
     }
   }
 
@@ -86,23 +115,20 @@ module handoff {
     all {
       s.physical, s.phase == "Idle", s.serial != 0,
       s' = if (ok) s.with("offer", 0).with("offerKey", 0).with("takenSerial", serial).with("takenKey", key) else s,
-      dispatched' = true,
-      last' = event("offerTakeExact", "", serial, A.with("stamp", key), if (ok) "Taken" else "Refused"),
+      recordEvent(event("offerTakeExact", "", serial, A.with("stamp", key), if (ok) "Taken" else "Refused")),
     }
   }
 
   action allocateTicket: bool = all {
     s.physical, s.takenSerial != 0, s.ticket == 0, s.hubCounter < MAX,
     s' = s.with("ticket", s.hubCounter + 1).with("hubCounter", s.hubCounter + 1),
-    dispatched' = true,
-    last' = event("allocateTicket", "", s.takenKey, A, "Allocated"),
+    recordEvent(event("allocateTicket", "", s.takenKey, A, "Allocated")),
   }
 
   action invalidate(key: int): bool = all {
     not(s.physical), key != 0, s.ticket == 0,
     s' = if (key == s.offer) s.with("offer", 0) else s,
-    dispatched' = true,
-    last' = event("offerInvalidate", "", key, A, if (key == s.offer) "Invalidated" else "Stale"),
+    recordEvent(event("offerInvalidate", "", key, A, if (key == s.offer) "Invalidated" else "Stale")),
   }
 
   action invalidateExact(serial: int, key: int): bool = {
@@ -110,8 +136,7 @@ module handoff {
     all {
       s.physical, serial != 0,
       s' = if (ok) s.with("offer", 0).with("offerKey", 0) else s,
-      dispatched' = true,
-      last' = event("offerInvalidateExact", "", serial, A.with("stamp", key), if (ok) "Invalidated" else "Stale"),
+      recordEvent(event("offerInvalidateExact", "", serial, A.with("stamp", key), if (ok) "Invalidated" else "Stale")),
     }
   }
 
@@ -120,24 +145,21 @@ module handoff {
     all {
       not(s.physical), s.serial != 0, s.phase == "Idle",
       s' = if (ok) s.with("offer", 0).with("ticket", key) else s,
-      dispatched' = true,
-      last' = event("offerTake", "", key, A, if (ok) "Taken" else "Refused"),
+      recordEvent(event("offerTake", "", key, A, if (ok) "Taken" else "Refused")),
     }
   }
 
   action review(input: Binding, mode: str): bool = all {
     s.phase == "Idle", s.status == "Idle", s.ticket != 0, not(s.reviewed),
     s' = s.with("frozen", input).with("actual", input).with("mode", mode).with("reviewed", input.consent),
-    dispatched' = true,
-    last' = event("review", mode, s.ticket, input, if (input.consent) "Affirmative" else "Refused"),
+    recordEvent(event("review", mode, s.ticket, input, if (input.consent) "Affirmative" else "Refused")),
   }
 
   action peer(state: str): bool = all {
     (s.phase == "Idle" and s.status == "Idle" and s.peer == "None")
       or (s.phase == "Exited" and s.peer == "Confirmed" and state == "Settled"),
     s' = s.with("peer", state),
-    dispatched' = true,
-    last' = event("peer", state, 2, B, state),
+    recordEvent(event("peer", state, 2, B, state)),
   }
 
   // One reviewed admission in a ready service. The peer tags distinguish
@@ -151,16 +173,14 @@ module handoff {
     all {
       s.phase == "Idle", s.status == "Idle",
       s' = if (result == "Pending") nextState.with("phase", "Enqueued").with("status", "Pending") else nextState,
-      dispatched' = true,
-      last' = event("launch", mode, key, s.frozen, result),
+      recordEvent(event("launch", mode, key, s.frozen, result)),
     }
   }
 
   action boundary: bool = all {
     s.phase == "Idle", s.generation == 0,
     s' = s.with("generation", MAX),
-    dispatched' = true,
-    last' = event("generationBoundary", "", 0, A, "Max"),
+    recordEvent(event("generationBoundary", "", 0, A, "Max")),
   }
 
   pure def compatiblePeer(x: Slot): bool =
@@ -178,8 +198,7 @@ module handoff {
         else s.with("phase", "Active").with("child", "Intent").with("disk", "Intent")
           .with("durable", "Intent").with("generation", s.generation + 1)
           .with("pid", if (s.physical) 1 else 0).with("birth", if (s.physical) 1 else 0),
-      dispatched' = true,
-      last' = event("spawn", s.mode, s.ticket, s.frozen, result),
+      recordEvent(event("spawn", s.mode, s.ticket, s.frozen, result)),
     }
   }
 
@@ -198,18 +217,26 @@ module handoff {
       s.phase == "Active", s.pending == "None", not(s.exited),
       (prep and s.child == "Intent") or (isReserved and s.child == "Reserved") or (kind == "Admitted" and not(instanceMode)),
       s' = if (result == "Refused") s else s.with("pending", result).with("visible", false).with("fileSynced", false),
-      dispatched' = true,
-      last' = event("frame", kind, key, s.actual, result),
+      recordEvent(event("frame", kind, key, s.actual, result)),
     }
   }
 
-  action write(cut: str): bool = {
+  pure def latchFailure(x: Slot, candidate: str): str =
+    if (not(x.physical)) "None"
+    else if (x.childFailure != "None") x.childFailure else candidate
+
+  action writeWithSettlement(cut: str, mutation: str): bool = {
     val p = s.pending
     val before = if (p == "Confirmed") "Prepared" else "Intent"
     val failure = if (p == "Prepared") "AdmissionInterrupted" else "Indeterminate"
     val parentFailure = if (s.physical) "Requested" else failure
+    val mutate = mutation != "None"
+    val different = if (s.childFailure == "AdmissionInterrupted") "Indeterminate" else "AdmissionInterrupted"
+    val failed = s.with("pending", "None").with("stop", true).with("blocked", p != "Prepared" or s.visible)
+      .with("status", parentFailure).with("childFailure", if (mutate) different else latchFailure(s, failure))
     all {
       s.phase == "Active", p != "None", s.durable == before, not(s.exited),
+      mutate implies (cut == "broken" and s.physical and s.childResult != "None"),
       if (cut == "fileSync") s.physical and not(s.fileSynced) and not(s.visible)
       else if (cut == "rename") not(s.visible) and (not(s.physical) or s.fileSynced)
       else if (cut == "directorySync") s.visible else true,
@@ -217,12 +244,12 @@ module handoff {
         else if (cut == "rename") s.with("disk", p).with("visible", true)
         else if (cut == "directorySync") s.with("durable", p).with("pending", "None").with("visible", false)
           .with("committed", p == "Acknowledged").with("status", if (p == "Acknowledged") "Committed" else s.status)
-        else s.with("pending", "None").with("stop", true).with("blocked", p != "Prepared" or s.visible)
-          .with("status", parentFailure).with("childFailure", if (s.physical) failure else "None"),
-      dispatched' = true,
-      last' = event("persist", cut, s.ticket, s.actual, if (cut == "broken") parentFailure else p),
+        else if (mutation == "Pair") failed.with("childResult", different) else failed,
+      recordEvent(event("persist", cut, s.ticket, s.actual, if (cut == "broken") parentFailure else p)),
     }
   }
+
+  action write(cut: str): bool = writeWithSettlement(cut, "None")
 
   // The ack hook sees the durable predecessor before queueing changes the channel.
   action beforeQueue(kind: str): bool = {
@@ -233,8 +260,7 @@ module handoff {
       s.physical, s.phase == "Active", canSend(s), s.ack == "None", s.sendCut == "None",
       s.disk == predecessor, s.durable == predecessor, s.child == childPhase,
       s' = s.with("sendCut", kind),
-      dispatched' = true,
-      last' = event("beforeQueue", kind, s.ticket, s.actual, "Observed"),
+      recordEvent(event("beforeQueue", kind, s.ticket, s.actual, "Observed")),
     }
   }
 
@@ -244,8 +270,7 @@ module handoff {
       s.physical, s.phase == "Active", instanceMode, s.child == "Intent",
       canSend(s), not(s.keyHeld), s.pending == "None", s.durable == "Intent",
       s' = if (exact) s.with("keyHeld", true) else s.with("stop", true).with("status", "Stale"),
-      dispatched' = true,
-      last' = event("enterKey", "", s.ticket, s.frozen, if (exact) "Locked" else "Stale"),
+      recordEvent(event("enterKey", "", s.ticket, s.frozen, if (exact) "Locked" else "Stale")),
     }
   }
 
@@ -259,17 +284,15 @@ module handoff {
       exact or (bypass and s.pending == (if (first) "Prepared" else "Confirmed")),
       s' = s.with("ack", if (first) "PreparedQueued" else "StartQueued").with("premature", s.premature or not(exact))
         .with("sendCut", "None"),
-      dispatched' = true,
-      last' = event("queue", kind, s.ticket, s.actual, "Queued"),
+      recordEvent(event("queue", kind, s.ticket, s.actual, "Queued")),
     }
   }
 
   action queueFailed: bool = all {
     s.physical, s.phase == "Active", s.sendCut != "None", s.ack == "None", canSend(s),
     s' = s.with("sendCut", "None").with("stop", true).with("status", "Requested")
-      .with("childFailure", if (s.sendCut == "Prepared_Ack") "AdmissionInterrupted" else "Indeterminate"),
-    dispatched' = true,
-    last' = event("queueFailed", s.sendCut, s.ticket, s.actual, "Requested"),
+      .with("childFailure", latchFailure(s, if (s.sendCut == "Prepared_Ack") "AdmissionInterrupted" else "Indeterminate")),
+    recordEvent(event("queueFailed", s.sendCut, s.ticket, s.actual, "Requested")),
   }
 
   action flush: bool = {
@@ -278,8 +301,7 @@ module handoff {
       s.phase == "Active", canSend(s), first or s.ack == "StartQueued",
       s' = s.with("ack", if (first) "PreparedFlushed" else "StartFlushed")
         .with("committed", not(first)).with("status", if (first) s.status else "Committed"),
-      dispatched' = true,
-      last' = event("flush", s.ack, s.ticket, s.actual, "Flushed"),
+      recordEvent(event("flush", s.ack, s.ticket, s.actual, "Flushed")),
     }
   }
 
@@ -290,8 +312,7 @@ module handoff {
       s.phase == "Active", first or s.ack == "StartFlushed",
       s' = s.with("ack", "None").with("child", if (ok) (if (first) "PreparedReceived" else "StartReceived") else s.child)
         .with("stop", not(ok) or s.stop),
-      dispatched' = true,
-      last' = event("receive", s.ack, key, s.actual, if (ok) "Received" else "Refused"),
+      recordEvent(event("receive", s.ack, key, s.actual, if (ok) "Received" else "Refused")),
     }
   }
 
@@ -302,8 +323,7 @@ module handoff {
       not(s.physical) or s.keyHeld,
       s' = if (exact) s.with("child", "Reserved").with("reserved", true).with("nextSession", s.nextSession + 1).with("keyHeld", false)
         else s.with("stop", true).with("status", "Stale"),
-      dispatched' = true,
-      last' = event("reserve", "", s.ticket, s.frozen, if (exact) "Reserve" else "Stale"),
+      recordEvent(event("reserve", "", s.ticket, s.frozen, if (exact) "Reserve" else "Stale")),
     }
   }
 
@@ -313,16 +333,14 @@ module handoff {
     all {
       s.phase == "Active", s.peer == "Confirmed", s.mode == "Concurrent",
       s' = if (wins) s.with("nextSession", s.nextSession + 1).with("peer", "Won") else s,
-      dispatched' = true,
-      last' = event("competingReserve", "", peerKey, s.frozen, if (wins) "Reserve" else if (s.keyHeld) "Blocked" else "Stale"),
+      recordEvent(event("competingReserve", "", peerKey, s.frozen, if (wins) "Reserve" else if (s.keyHeld) "Blocked" else "Stale")),
     }
   }
 
   action rejectWrite: bool = all {
     s.phase == "Active", s.pending != "None",
     s' = s,
-    dispatched' = true,
-    last' = event("persist", "wrongPredecessor", s.ticket, s.actual, "Refused"),
+    recordEvent(event("persist", "wrongPredecessor", s.ticket, s.actual, "Refused")),
   }
 
   action start(op: str): bool = {
@@ -331,8 +349,7 @@ module handoff {
       s.phase == "Active", canSend(s), s.child == (if (mkdir) "StartReceived" else "Directory"),
       s' = s.with("child", if (mkdir) "Directory" else "Started")
         .with("mkdir", true).with("started", not(mkdir)),
-      dispatched' = true,
-      last' = event(op, "", s.ticket, s.frozen, if (mkdir) "Created" else "Start"),
+      recordEvent(event(op, "", s.ticket, s.frozen, if (mkdir) "Created" else "Start")),
     }
   }
 
@@ -344,8 +361,7 @@ module handoff {
       if (instanceMode) s.started else s.durable == "Acknowledged",
       s' = if (ok) s.with("issued", 1).with("actual", actual)
         else s.with("stop", true).with("status", "Refused"),
-      dispatched' = true,
-      last' = event("issue", fault, s.ticket, actual, if (ok) "Issued" else "Refused"),
+      recordEvent(event("issue", fault, s.ticket, actual, if (ok) "Issued" else "Refused")),
     }
   }
 
@@ -354,8 +370,7 @@ module handoff {
     all {
       s.issued == 1,
       s' = if (ok) s.with("winner", winner) else s,
-      dispatched' = true,
-      last' = event("finish", winner, key, s.actual, if (ok) winner else "Ignored"),
+      recordEvent(event("finish", winner, key, s.actual, if (ok) winner else "Ignored")),
     }
   }
 
@@ -366,15 +381,20 @@ module handoff {
     all {
       s.phase == "Active" or (s.physical and Set("Exited", "Reconciled", "Retired").contains(s.phase)),
       s' = if (liveMatch) s.with("stop", true).with("status", "Requested") else s,
-      dispatched' = true,
-      last' = event("stop", "", key, s.actual,
-        if (liveMatch) "Requested" else if (settledMatch) s.winner else "Stale"),
+      recordEvent(event("stop", "", key, s.actual,
+        if (liveMatch) "Requested" else if (settledMatch) s.winner else "Stale")),
     }
   }
 
-  action loss(kind: str): bool = {
+  val prepareOutstanding = s.physical and instanceMode and s.child == "Intent"
+    and (s.pending == "Prepared" or s.durable == "Prepared")
+
+  action lossWithPrediction(kind: str, generic: bool): bool = {
     val first = s.ack == "PreparedFlushed" or s.ack == "PreparedQueued"
+    val interrupted = (kind == "socket" and first)
+      or ((kind == "owner" or kind == "expiry") and prepareOutstanding and not(generic))
     all {
+      generic implies (kind == "expiry" and prepareOutstanding),
       s.phase == "Active", not(s.stop),
       kind != "socket" or (s.ack != "None"),
       s' = s.with("owner", s.owner and kind != "owner").with("live", s.live and kind != "expiry")
@@ -382,18 +402,17 @@ module handoff {
         .with("loss", if (kind == "socket") (if (first) "Prepared" else "Start") else kind)
         .with("status", if (s.physical) "Requested"
           else if (kind == "socket" and first) "AdmissionInterrupted" else "Indeterminate")
-        .with("childFailure", if (not(s.physical)) "None"
-          else if (kind == "socket" and first) "AdmissionInterrupted" else "Indeterminate"),
-      dispatched' = true,
-      last' = event("loss", kind, s.ticket, s.actual, if (first) "PreparedLost" else "Interrupted"),
+        .with("childFailure", latchFailure(s, if (interrupted) "AdmissionInterrupted" else "Indeterminate")),
+      recordEvent(event("loss", kind, s.ticket, s.actual, if (first) "PreparedLost" else "Interrupted")),
     }
   }
+
+  action loss(kind: str): bool = lossWithPrediction(kind, false)
 
   action observeChildFailure: bool = all {
     s.physical, s.phase == "Active", s.childFailure != "None", s.childResult == "None",
     s' = s.with("childResult", s.childFailure),
-    dispatched' = true,
-    last' = event("childFailure", "", s.ticket, s.actual, s.childFailure),
+    recordEvent(event("childFailure", "", s.ticket, s.actual, s.childFailure)),
   }
 
   action exit(proof: str): bool = {
@@ -406,8 +425,7 @@ module handoff {
         .with("keyHeld", false).with("sendCut", "None")
         .with("pid", if (exact) 0 else s.pid).with("waited", if (proof == "wait") "Exited"
           else if (proof == "uncertain") "Uncertain" else s.waited),
-      dispatched' = true,
-      last' = event("exit", proof, s.ticket, s.actual, if (exact) "Exited" else "Indeterminate"),
+      recordEvent(event("exit", proof, s.ticket, s.actual, if (exact) "Exited" else "Indeterminate")),
     }
   }
 
@@ -425,16 +443,14 @@ module handoff {
       s' = s.with("phase", if (ok) "Reconciled" else "Exited").with("locked", pinned and s.exited)
         .with("abandoned", ok and absence and s.reserved).with("blocked", not(ok))
         .with("retryable", recoverable and evidence == "busy").with("status", result),
-      dispatched' = true,
-      last' = event("reconcile", evidence, s.ticket, s.actual, result),
+      recordEvent(event("reconcile", evidence, s.ticket, s.actual, result)),
     }
   }
 
   action retire: bool = all {
     s.phase == "Reconciled", s.locked, s.exited,
     s' = s.with("phase", "Retired").with("disk", "Idle").with("durable", "Idle").with("ack", "None"),
-    dispatched' = true,
-    last' = event("retire", "", s.ticket, s.frozen, "Idle"),
+    recordEvent(event("retire", "", s.ticket, s.frozen, "Idle")),
   }
 
   action signal: bool = {
@@ -442,8 +458,7 @@ module handoff {
     all {
       s.stop,
       s' = s,
-      dispatched' = true,
-      last' = event("signal", "", s.ticket, s.actual, if (ok) "Signalled" else "Suppressed"),
+      recordEvent(event("signal", "", s.ticket, s.actual, if (ok) "Signalled" else "Suppressed")),
     }
   }
 
@@ -455,14 +470,14 @@ module handoff {
       s.physical, s.phase == "Active", s.pid != 0, s.stop, not(s.uncertain), elapsed >= s.elapsed,
       s' = s.with("elapsed", elapsed).with("waited", "Running")
         .with("killSent", s.killSent or kill).with("termSent", s.termSent or term),
-      dispatched' = true,
-      last' = event("sampleRunningWait", "", elapsed, s.actual, observedSignal),
+      recordEvent(event("sampleRunningWait", "", elapsed, s.actual, observedSignal)),
     }
   }
 
   action stutter: bool = all {
     Set("Retired", "Blocked", "Rejected").contains(s.phase),
     s' = s, last' = last, dispatched' = false,
+    history' = if (s.physical) snapshot(history, s.childFailure, s.childResult) else initialHistory,
   }
 
   action step = any {
@@ -504,6 +519,16 @@ module handoff {
   action skipConfirmed = any { step, queue("Start_Ack", true) }
   action replaceRoute = any { step, issue("route", true) }
   action replaceLevel = any { step, issue("level", true) }
+
+  action changeTagAfterObservation = any { step, writeWithSettlement("broken", "Tag") }
+  action changePairAfterObservation = any { step, writeWithSettlement("broken", "Pair") }
+  action genericExpiry = any { step, lossWithPrediction("expiry", true) }
+
+  val tagStable = history.prevFailure != "None" implies s.childFailure == history.prevFailure
+  val pairStable = history.prevResult != "None" implies
+    (s.childFailure == history.prevFailure and s.childResult == history.prevResult)
+  val callbackClass = s.childFailure == history.expected and
+    (s.childResult != "None" implies s.childResult == history.expected)
 
   val safe = and {
     not(s.premature),
@@ -698,5 +723,132 @@ module handoff {
     .then(invalidateExact(1, 1)).expect(safe and last.result == "Stale" and s.offer == 2)
     .then(takeExact(2, 2)).expect(safe and last.result == "Taken").then(allocateTicket)
     .expect(safe and s.takenSerial == 2 and s.ticket == 1)
+
+  val settlementSafe = safe and tagStable and pairStable and callbackClass
+  val prepareInterrupted = settlementSafe and s.childFailure == "AdmissionInterrupted"
+    and s.status == "Requested" and s.stop and s.ack == "None"
+    and not(s.reserved) and not(s.mkdir) and not(s.started) and s.issued == 0
+  val prepareObserved = prepareInterrupted and s.childResult == "AdmissionInterrupted"
+  val prepareBroken = prepareObserved and last.op == "persist" and last.arg == "broken"
+    and last.result == "Requested" and s.pending == "None" and s.durable == "Intent"
+
+  action concurrentPrepare = review(B, "Concurrent").then(launch(1, "Concurrent"))
+    .then(spawn).then(enterKey).then(frame("Prepare", 1))
+  action expiryObservation = loss("expiry").expect(prepareInterrupted and not(s.live)
+      and s.pending == "Prepared" and s.childResult == "None")
+    .then(observeChildFailure).expect(prepareObserved and last.op == "childFailure"
+      and last.result == "AdmissionInterrupted" and s.pending == "Prepared")
+  action preSyncBroken = write("broken").expect(prepareBroken and s.disk == "Intent"
+    and not(s.fileSynced) and not(s.visible) and not(s.blocked))
+
+  // Both frozen schedules run without a peer or a sync edge.
+  run physical_expiry_pre_sync_regression_run = exactTake.then(concurrentPrepare)
+    .then(expiryObservation).then(preSyncBroken)
+  run physical_serial_expiry_pre_sync_regression_run = physicalSerialInit.then(publishSuccessor(1))
+    .then(takeExact(SERIAL_MAX, 1)).then(allocateTicket).then(concurrentPrepare)
+    .then(expiryObservation).then(preSyncBroken)
+  run physical_owner_pre_sync_run = exactTake.then(concurrentPrepare).then(loss("owner"))
+    .expect(prepareInterrupted and not(s.owner) and s.live and s.childResult == "None")
+    .then(observeChildFailure).expect(prepareObserved).then(preSyncBroken)
+  run physical_concurrent_broken_after_file_sync_run = exactTake.then(concurrentPrepare)
+    .then(write("fileSync")).then(loss("owner")).then(observeChildFailure).expect(prepareObserved)
+    .then(write("broken")).expect(prepareBroken and s.disk == "Intent" and s.fileSynced
+      and not(s.visible) and not(s.blocked))
+  run physical_concurrent_broken_after_rename_run = exactTake.then(concurrentPrepare)
+    .then(write("fileSync")).then(write("rename")).then(expiryObservation)
+    .then(write("broken")).expect(prepareBroken and s.disk == "Prepared" and s.fileSynced
+      and s.visible and s.blocked)
+
+  action instancePrepare = exactSpawn.then(frame("Prepare", 1))
+  run physical_instance_broken_before_file_sync_run = instancePrepare.then(loss("owner"))
+    .then(observeChildFailure).expect(prepareObserved).then(preSyncBroken)
+  run physical_instance_broken_before_observation_run = instancePrepare.then(write("fileSync"))
+    .then(loss("expiry")).expect(prepareInterrupted and s.childResult == "None")
+    .then(write("broken")).expect(prepareInterrupted and last.result == "Requested" and s.childResult == "None"
+      and s.pending == "None" and s.disk == "Intent" and s.durable == "Intent"
+      and s.fileSynced and not(s.visible) and not(s.blocked))
+    .then(observeChildFailure).expect(prepareObserved and last.result == "AdmissionInterrupted")
+  run physical_instance_broken_after_rename_run = instancePrepare.then(write("fileSync")).then(write("rename"))
+    .then(loss("owner")).then(observeChildFailure).expect(prepareObserved)
+    .then(write("broken")).expect(prepareBroken and s.disk == "Prepared" and s.fileSynced
+      and s.visible and s.blocked)
+  run physical_prepare_synced_after_observation_run = instancePrepare.then(expiryObservation)
+    .then(write("fileSync")).then(write("rename")).then(write("directorySync"))
+    .expect(prepareObserved and s.disk == "Prepared" and s.durable == "Prepared" and s.pending == "None"
+      and not(s.committed) and not(s.visible) and last.result == "Prepared")
+
+  action prepareSynced = instancePrepare.then(write("fileSync")).then(write("rename")).then(write("directorySync"))
+  action prepareAtQueue = prepareSynced.then(beforeQueue("Prepared_Ack"))
+  action prepareQueued = prepareAtQueue.then(queue("Prepared_Ack", false))
+  action prepareFlushed = prepareQueued.then(flush)
+  run physical_prepare_loss_after_directory_sync_run = prepareSynced.then(loss("expiry"))
+    .then(observeChildFailure).expect(prepareObserved and s.durable == "Prepared" and s.sendCut == "None")
+  run physical_prepare_loss_before_queue_run = prepareAtQueue.then(loss("owner"))
+    .then(observeChildFailure).expect(prepareObserved and s.sendCut == "Prepared_Ack")
+  run physical_prepare_loss_queued_run = prepareQueued.then(loss("expiry"))
+    .then(observeChildFailure).expect(prepareObserved and s.loss == "expiry")
+  run physical_prepare_loss_flushed_run = prepareFlushed.then(loss("owner"))
+    .then(observeChildFailure).expect(prepareObserved and s.loss == "owner")
+  run physical_prepare_socket_loss_run = prepareFlushed.then(loss("socket"))
+    .then(observeChildFailure).expect(prepareObserved and s.loss == "Prepared")
+  run physical_prepare_refused_receipt_run = prepareFlushed.then(receive(0))
+    .expect(settlementSafe and last.result == "Refused" and s.stop and s.child == "Intent"
+      and history.exchange == "Prepare" and s.childFailure == "None" and s.childResult == "None")
+  run physical_loss_after_prepare_receipt_run = prepareFlushed.then(receive(1))
+    .expect(settlementSafe and s.child == "PreparedReceived" and history.exchange == "None")
+    .then(loss("expiry")).then(observeChildFailure)
+    .expect(settlementSafe and s.childResult == "Indeterminate" and not(s.reserved) and s.issued == 0)
+
+  action physicallyReserved = prepareFlushed.then(receive(1)).then(reserve)
+  action confirmedAtQueue = physicallyReserved.then(frame("Reserved", 1)).then(write("fileSync"))
+    .then(write("rename")).then(write("directorySync")).then(beforeQueue("Start_Ack"))
+  val reservedInterrupted = settlementSafe and s.childFailure == "Indeterminate"
+    and s.status == "Requested" and s.stop and s.ack == "None"
+    and s.reserved and s.nextSession == 2 and not(s.mkdir) and not(s.started) and s.issued == 0
+  run physical_stopped_buffered_reserved_run = physicallyReserved.then(stop(1))
+    .expect(settlementSafe and s.childFailure == "None" and s.childResult == "None")
+    .then(frame("Reserved", 1)).then(write("fileSync")).then(write("rename")).then(write("directorySync"))
+    .expect(settlementSafe and s.durable == "Confirmed" and s.ack == "None" and s.status == "Requested"
+      and s.reserved and s.issued == 0 and history.exchange == "Reserved" and s.childFailure == "None")
+    .then(exit("wait")).then(reconcile("absent")).then(retire)
+    .expect(settlementSafe and s.abandoned and s.reaped)
+  run physical_failed_confirmed_run = physicallyReserved.then(frame("Reserved", 1))
+    .then(write("fileSync")).then(write("rename")).then(write("broken"))
+    .expect(reservedInterrupted and s.blocked and s.disk == "Confirmed" and s.durable == "Prepared"
+      and s.childResult == "None")
+    .then(observeChildFailure).expect(reservedInterrupted and last.result == "Indeterminate")
+    .then(frame("Reserved", 1)).then(write("broken"))
+    .expect(reservedInterrupted and s.childResult == "Indeterminate" and s.pending == "None")
+  run physical_start_queue_failure_run = confirmedAtQueue.then(queueFailed).then(observeChildFailure)
+    .expect(reservedInterrupted and s.childResult == "Indeterminate" and s.durable == "Confirmed")
+  run physical_start_socket_loss_run = confirmedAtQueue.then(queue("Start_Ack", false)).then(flush)
+    .then(loss("socket")).then(observeChildFailure)
+    .expect(reservedInterrupted and s.childResult == "Indeterminate" and s.loss == "Start" and s.committed)
+  run physical_start_receipt_run = confirmedAtQueue.then(queue("Start_Ack", false)).then(flush)
+    .expect(settlementSafe and history.exchange == "Reserved")
+    .then(receive(1)).expect(settlementSafe and history.exchange == "None" and s.child == "StartReceived"
+      and s.childFailure == "None" and s.childResult == "None")
+
+  action physicalNotice = exactTake.then(review(A, "Catalog")).then(launch(1, "Catalog"))
+    .then(spawn).then(frame("Admitted", 1))
+  run physical_notice_broken_run = physicalNotice.then(write("broken"))
+    .expect(settlementSafe and s.childFailure == "Indeterminate" and s.childResult == "None"
+      and s.status == "Requested" and s.durable == "Intent" and s.blocked and history.exchange == "None")
+    .then(observeChildFailure).expect(settlementSafe and s.childResult == "Indeterminate"
+      and s.ack == "None" and s.issued == 0 and not(s.reserved))
+  run physical_notice_synced_after_observation_run = physicalNotice.then(loss("expiry"))
+    .then(observeChildFailure)
+    .expect(settlementSafe and s.childResult == "Indeterminate" and s.status == "Requested")
+    .then(write("fileSync")).then(write("rename")).then(write("directorySync"))
+    .expect(settlementSafe and s.childResult == "Indeterminate" and s.status == "Committed"
+      and s.durable == "Acknowledged" and s.committed and s.ack == "None" and s.issued == 0
+      and history.exchange == "None")
+
+  run physical_settlement_retirement_run = exactTake.then(concurrentPrepare)
+    .then(expiryObservation).then(preSyncBroken).then(exit("wait")).then(reconcile("exact")).then(retire)
+    .then(stop(0)).expect(settlementSafe and dispatched and last.result == "Stale"
+      and s.childResult == "AdmissionInterrupted")
+    .then(stutter).expect(settlementSafe and not(dispatched) and last.result == "Stale"
+      and history.prevFailure == "AdmissionInterrupted" and history.prevResult == "AdmissionInterrupted")
 
 }
