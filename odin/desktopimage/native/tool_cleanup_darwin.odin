@@ -167,10 +167,13 @@ tool_cleanup_move_known :: proc(r: Engine_Cleanup_Request, f: ^Tool_Cleanup_Fact
 @(private)
 tool_cleanup_permission :: proc(r: Engine_Cleanup_Request, b: Tool_Cleanup_Binding,
 	p: Tool_Cleanup_Permission,
-) -> bool {
-	return p.boundary == r.boundary && p.launch == b.launch && p.call != {} &&
-		p.call != r.attach_invocation && p.call != r.submission_dispatches[0].invocation &&
-		p.call != r.submission_dispatches[1].invocation && p.now != 0 && p.now < p.deadline
+) -> dd.Error {
+	if p.boundary != r.boundary || p.launch != b.launch || p.call == {} ||
+	   p.call == r.attach_invocation || p.call == r.submission_dispatches[0].invocation ||
+	   p.call == r.submission_dispatches[1].invocation || p.now == 0 || p.deadline == 0 {
+		return .Authority
+	}
+	return .Timeout if p.now >= p.deadline else .None
 }
 
 // An engine claim is optional after a started attach whose evidence could not
@@ -230,9 +233,10 @@ tool_cleanup_mount_plan :: proc(r: Engine_Cleanup_Request, b: Tool_Cleanup_Bindi
 	// The reviewed containment obligation is for an owned residual before
 	// verification. Any recorded forward detach also fences a second call.
 	if m.verified != {} do return tool_cleanup_fence()
-	if !p.detach || !tool_cleanup_permission(r, b, p) || p.call == m.attach.call || !m.offline || !m.readers_closed {
+	if !p.detach || p.call == m.attach.call || !m.offline || !m.readers_closed {
 		return tool_cleanup_fence(.Authority)
 	}
+	if err := tool_cleanup_permission(r, b, p); err != .None do return tool_cleanup_fence(err)
 	if !named_pin_valid(m.hdiutil) || m.hdiutil.path != APPLE_PATH[.Hdiutil] || m.observed_tool != m.hdiutil {
 		return tool_cleanup_fence(.Identity)
 	}
@@ -342,9 +346,11 @@ tool_cleanup_scratch_plan :: proc(r: Engine_Cleanup_Request, b: Tool_Cleanup_Bin
 		candidate.scratch[candidate.count] = {slot, pin}
 		candidate.count += 1
 	}
-	if candidate.count > 0 && (!p.scratch || !tool_cleanup_permission(r, b, p) ||
-	   p.call == f.mount.attach.call || p.call == f.mount.forward_detach.call) {
-		return tool_cleanup_fence(.Authority)
+	if candidate.count > 0 {
+		if !p.scratch || p.call == f.mount.attach.call || p.call == f.mount.forward_detach.call {
+			return tool_cleanup_fence(.Authority)
+		}
+		if err := tool_cleanup_permission(r, b, p); err != .None do return tool_cleanup_fence(err)
 	}
 	plan.scratch, plan.count = candidate.scratch, candidate.count
 	return engine_ok()
@@ -401,8 +407,12 @@ tool_cleanup_evaluate :: proc(r: Engine_Cleanup_Request, b: Tool_Cleanup_Binding
 	for obs, i in scratch {
 		if i >= e.plan.count || obs.target != e.plan.scratch[i] || obs.before != obs.target.pin ||
 		   obs.launch != b.launch || obs.call != p.call || obs.parent != obs.before.binding.parent ||
-		   obs.before_now < last || obs.before_now >= p.deadline {
+		   obs.before_now < last {
 			e.outcome = tool_cleanup_fence(.Identity)
+			return
+		}
+		if obs.before_now >= p.deadline {
+			e.outcome = tool_cleanup_fence(.Timeout)
 			return
 		}
 		last = obs.before_now

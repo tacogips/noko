@@ -149,7 +149,9 @@ native_cleanup_scratch_identity_and_order :: proc(t: ^testing.T) {
 		case .Target: bad[1].target.slot = .Work
 		case .Before: bad[1].before.identity.generation += 1
 		case .Launch: bad[1].launch[0] += 1
-		case .Clock: bad[1].before_now = p.deadline
+		case .Clock:
+			bad[1].before_now = p.deadline
+			expected = tool_cleanup_fence(.Timeout)
 		case .Nonempty: bad[3].empty_before = false
 		case .Not_Absent: bad[0].absent = false
 		case .Unsynced: bad[2].synced = false
@@ -281,6 +283,7 @@ native_cleanup_owned_detach_and_verified_residual :: proc(t: ^testing.T) {
 			testing.expect_value(t, got.detach_error, Tool_Error.Failed)
 			testing.expect_value(t, got.disappearance, e.disappearance)
 		}
+		if fault == .Expired do testing.expect_value(t, got.outcome, tool_cleanup_fence(.Timeout))
 		if fault == .Unreaped do testing.expect_value(t, got.outcome, Engine_Outcome{.Unknown, .Recovery_Required, .Recovery_Required})
 		if fault == .Teardown do testing.expect_value(t, got.outcome, done.outcome)
 	}
