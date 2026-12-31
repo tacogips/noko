@@ -9,6 +9,8 @@ import "core:mem/virtual"
 import "core:os"
 import "core:reflect"
 import "core:strconv"
+import "core:sys/posix"
+import link "../../transport/link"
 
 @(private)
 Site :: struct {path: string, step: int}
@@ -96,14 +98,37 @@ decode_root :: proc(s: Site, data: []byte, allocator: mem.Allocator) -> (root: j
 		if !same(s, fmt.tprintf("vars[%d] %s occurrences", i, name), 1, count) {return nil, nil, false}
 	}
 	states := field(s, o, "states", json.Array) or_return
-	if len(states) == 0 {return nil, nil, fail(s, "states.length", "at least init", 0)}
+	if len(states) == 0 || u64(len(states)) > u64(max(u32)) {
+		return nil, nil, fail(s, "states.length", "1..uint32 max", len(states))
+	}
 	owned = true
 	return v, states, true
 }
 
-// Replay one complete owner ITF. The coordinator owns argument routing.
+@(private)
+BOUND :: #config(DESKPROOF_BOUND, false)
+
+// Replay one complete owner ITF. The sealed launch chooses the bound route.
 check_trace :: proc(path: string, allocator: mem.Allocator) -> bool {
 	context.allocator = allocator
+	if !BOUND {return check_owner_trace(path, allocator, {}, nil)}
+	projection_owned := false
+	id, launch_error := link.launch_identity()
+	ok := false
+	if launch_error != .None || id.lane != .Owner || id.schema != .Current ||
+	   (id.start != .Init && id.start != .Physical) {
+		_ = fail(Site{path, 0}, "launch.identity", "current owner identity", launch_error)
+	} else {
+		ok = check_owner_trace(path, allocator, id, &projection_owned)
+	}
+	projection_closed := !projection_owned || posix.close(link.PROJECTION_FD) == .OK
+	record_closed := posix.close(link.RECORD_FD) == .OK
+	return ok && projection_closed && record_closed
+}
+
+@(private)
+check_owner_trace :: proc(path: string, allocator: mem.Allocator, admitted: link.Identity,
+	projection_owned: ^bool) -> bool {
 	s := Site{path, 0}
 	scratch: virtual.Arena
 	if err := virtual.arena_init_growing(&scratch); err != nil {
@@ -118,6 +143,21 @@ check_trace :: proc(path: string, allocator: mem.Allocator) -> bool {
 	if !read_ok {return false}
 	defer delete(data, allocator)
 	if closed != nil {return fail(s, "trace.close", "closed ITF", closed)}
+	plan: link.Plan
+	root_path: link.Path
+	root_pin: link.Pin
+	bound_private := false
+	if BOUND {
+		bind_error: link.Error
+		plan, bind_error = link.bind(path, data, .Owner, .Current, admitted.start, admitted.rows)
+		if bind_error != .None {return fail(s, "launch.bind", link.Error.None, bind_error)}
+		id, private_route, path_root, pin_root, info_error := link.launch_info(&plan)
+		if info_error != .None || id != admitted {
+			return fail(s, "launch.route", "same sealed identity", info_error)
+		}
+		bound_private, root_path, root_pin = private_route, path_root, pin_root
+		projection_owned^ = private_route
+	}
 	root, items := decode_root(s, data, allocator) or_return
 	defer json.destroy_value(root, allocator)
 
@@ -126,7 +166,16 @@ check_trace :: proc(path: string, allocator: mem.Allocator) -> bool {
 	if states == nil {return fail(s, "trace.states", "allocated states", "allocation failed")}
 	defer delete(states, allocator)
 	physical := decode_rows(s, items, states) or_return
-	return replay(path, states, physical, allocator)
+	if !BOUND {return replay(path, states, physical, allocator)}
+	start := link.Start.Physical if physical else link.Start.Init
+	if start != admitted.start || u32(len(states)) != admitted.rows {
+		return fail(s, "launch.trace", "sealed initial action and row count", "mismatch")
+	}
+	if bound_private {
+		return replay_private(path, states, &plan, admitted, &root_path, root_pin, allocator, projection_owned)
+	}
+	scratch_path := fmt.tprintf("%s/scratch", string(cstring(raw_data(root_path[:]))))
+	return replay(path, states, physical, allocator, scratch_path)
 }
 
 
@@ -310,29 +359,63 @@ decode_state :: proc(s: Site, v: json.Value) -> (decoded: State, ok: bool) {
 }
 
 @(private)
-compare :: proc(s: Site, row: State, effect: Effect, p: Projection) -> bool {
-	e, w := row.effect, row.post
-	return same(s, "last.result", e.result, effect.result) &&
-	       same(s, "last.input", e.input, effect.input) &&
-	       same(s, "last.echoed", e.echoed, effect.echoed) &&
-	       same(s, "last.called", e.called, effect.called) &&
-	       same(s, "s.stamp", w.stamp, p.stamp) &&
-	       same(s, "s.ready", w.ready, p.ready) &&
-	       same(s, "s.frozen", w.frozen, p.frozen) &&
-	       same(s, "s.wire", w.wire, p.wire) &&
-	       same(s, "s.claimed", w.claimed, p.claimed) &&
-	       same(s, "s.pending", w.pending, p.pending) &&
-	       same(s, "s.accepted", w.accepted, p.accepted) &&
-	       same(s, "s.reply", w.reply, p.reply) &&
-	       same(s, "s.hostAttached", w.host_attached, p.host_attached) &&
-	       same(s, "s.submittedAt", w.submitted_at, p.submitted_at) &&
-	       same(s, "s.expired", w.expired, p.expired) &&
-	       same(s, "s.accepting", w.accepting, p.accepting) &&
-	       same(s, "s.physical", w.physical, p.physical) &&
-	       same(s, "s.readyBytes", w.ready_bytes, p.ready_bytes) &&
-	       same(s, "s.ack", w.ack, p.ack) &&
-	       same(s, "s.fault", w.fault, p.fault) &&
-	       same(s, "s.retired", w.retired, p.retired) &&
-	       same(s, "s.processBytes", w.process_bytes, p.process_bytes) &&
-	       same(s, "s.decoded", w.decoded, p.decoded)
+measure :: proc(s: Site, first: ^string, path: string, expected, actual: $T) -> bool {
+	if same(s, path, expected, actual) {return true}
+	if first != nil {first^ = path}
+	return false
+}
+
+@(private)
+compare_stamp :: proc(s: Site, first: ^string, path: string, want, got: Stamp) -> bool {
+	if want == got {return true}
+	return measure(s, first, fmt.tprintf("%s.owner", path), want.owner, got.owner) &&
+	       measure(s, first, fmt.tprintf("%s.epoch", path), want.epoch, got.epoch) &&
+	       measure(s, first, fmt.tprintf("%s.lock", path), want.lock, got.lock) &&
+	       measure(s, first, fmt.tprintf("%s.generation", path), want.generation, got.generation) &&
+	       measure(s, first, fmt.tprintf("%s.profile", path), want.profile, got.profile) &&
+	       measure(s, first, fmt.tprintf("%s.challenge", path), want.challenge, got.challenge)
+}
+
+@(private)
+compare_request :: proc(s: Site, first: ^string, path: string, want, got: Request) -> bool {
+	if want == got {return true}
+	return compare_stamp(s, first, fmt.tprintf("%s.stamp", path), want.stamp, got.stamp) &&
+	       measure(s, first, fmt.tprintf("%s.nonce", path), want.nonce, got.nonce) &&
+	       measure(s, first, fmt.tprintf("%s.chain", path), want.chain, got.chain) &&
+	       measure(s, first, fmt.tprintf("%s.materialized", path), want.materialized, got.materialized) &&
+	       measure(s, first, fmt.tprintf("%s.live", path), want.live, got.live)
+}
+
+@(private)
+compare_projection :: proc(s: Site, first: ^string, path: string, w, p: Projection) -> bool {
+	if w == p {return true}
+	return compare_stamp(s, first, fmt.tprintf("%s.stamp", path), w.stamp, p.stamp) &&
+	       compare_stamp(s, first, fmt.tprintf("%s.ready", path), w.ready, p.ready) &&
+	       compare_request(s, first, fmt.tprintf("%s.frozen", path), w.frozen, p.frozen) &&
+	       compare_request(s, first, fmt.tprintf("%s.wire", path), w.wire, p.wire) &&
+	       compare_request(s, first, fmt.tprintf("%s.claimed", path), w.claimed, p.claimed) &&
+	       compare_request(s, first, fmt.tprintf("%s.pending", path), w.pending, p.pending) &&
+	       compare_request(s, first, fmt.tprintf("%s.accepted", path), w.accepted, p.accepted) &&
+	       compare_request(s, first, fmt.tprintf("%s.reply", path), w.reply, p.reply) &&
+	       measure(s, first, fmt.tprintf("%s.hostAttached", path), w.host_attached, p.host_attached) &&
+	       measure(s, first, fmt.tprintf("%s.submittedAt", path), w.submitted_at, p.submitted_at) &&
+	       measure(s, first, fmt.tprintf("%s.expired", path), w.expired, p.expired) &&
+	       measure(s, first, fmt.tprintf("%s.accepting", path), w.accepting, p.accepting) &&
+	       measure(s, first, fmt.tprintf("%s.physical", path), w.physical, p.physical) &&
+	       compare_stamp(s, first, fmt.tprintf("%s.readyBytes", path), w.ready_bytes, p.ready_bytes) &&
+	       compare_request(s, first, fmt.tprintf("%s.ack", path), w.ack, p.ack) &&
+	       measure(s, first, fmt.tprintf("%s.fault", path), w.fault, p.fault) &&
+	       measure(s, first, fmt.tprintf("%s.retired", path), w.retired, p.retired) &&
+	       compare_request(s, first, fmt.tprintf("%s.processBytes", path), w.process_bytes, p.process_bytes) &&
+	       measure(s, first, fmt.tprintf("%s.decoded", path), w.decoded, p.decoded)
+}
+
+@(private)
+compare :: proc(s: Site, row: State, effect: Effect, p: Projection, first: ^string = nil) -> bool {
+	e := row.effect
+	return compare_request(s, first, "last.input", e.input, effect.input) &&
+	       measure(s, first, "last.result", e.result, effect.result) &&
+	       compare_request(s, first, "last.echoed", e.echoed, effect.echoed) &&
+	       measure(s, first, "last.called", e.called, effect.called) &&
+	       compare_projection(s, first, "s", row.post, p)
 }

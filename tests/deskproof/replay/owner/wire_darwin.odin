@@ -22,7 +22,7 @@ read_image :: proc(dir: posix.FD, name: cstring) -> (Image, File_Status) {
 
 @(private)
 read_snapshot :: proc(dir: posix.FD, name: cstring) -> Snapshot {
-	if dir < 0 {return {status = .Missing}}
+	if dir < 0 {return {status = .IO}}
 	fd := posix.openat(dir, name, {.CLOEXEC, .NONBLOCK, .NOFOLLOW})
 	if fd < 0 {
 		if posix.errno() == .ENOENT {return {status = .Missing}}
@@ -55,6 +55,7 @@ read_snapshot :: proc(dir: posix.FD, name: cstring) -> Snapshot {
 			status = .IO
 		} else if posix.fstatat(dir, name, &named, {.SYMLINK_NOFOLLOW}) != .OK ||
 		   !private_record_meta(&after) || !private_record_meta(&named) ||
+		   st.st_dev != after.st_dev || st.st_ino != after.st_ino ||
 		   st.st_dev != named.st_dev || st.st_ino != named.st_ino ||
 		   st.st_size != after.st_size || st.st_ctim != after.st_ctim || st.st_mtim != after.st_mtim ||
 		   after.st_size != named.st_size || after.st_ctim != named.st_ctim || after.st_mtim != named.st_mtim {

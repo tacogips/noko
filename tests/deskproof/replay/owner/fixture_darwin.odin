@@ -12,7 +12,6 @@ foreign import libc "system:c"
 @(private)
 foreign libc {
 	@(link_name = "flock") fixture_flock :: proc "c" (fd, operation: i32) -> i32 ---
-	@(link_name = "fchflags") fixture_fchflags :: proc "c" (fd: i32, flags: u32) -> i32 ---
 }
 
 @(private)
@@ -40,8 +39,14 @@ Identity :: struct {
 }
 
 @(private)
-private_home :: proc(s: Site, buf: ^[posix.PATH_MAX]u8) -> (string, bool) {
+private_home :: proc(s: Site, buf: ^[posix.PATH_MAX]u8, scratch := "") -> (string, bool) {
+	explicit: [posix.PATH_MAX]u8
 	base := posix.getenv("TMPDIR")
+	if scratch != "" {
+		if len(scratch) >= len(explicit) {return "", fail(s, "fixture.path", "bounded scratch", len(scratch))}
+		copy(explicit[:], scratch)
+		base = cstring(raw_data(explicit[:]))
+	}
 	if base == nil || len(string(base)) == 0 || string(base)[0] != '/' {
 		return "", fail(s, "fixture.TMPDIR", "absolute scratch directory", base)
 	}

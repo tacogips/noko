@@ -215,14 +215,33 @@ deskproof_owner_stop_and_retirement :: proc(t: ^testing.T) {
 		app.desktop_owner_stop(f.owner)
 		before_shutdown := read_snapshot(f.run, "app.ready")
 		testing.expect(t, before_shutdown.status == .Present && before_shutdown.image == ready)
-		result, checked := shutdown(s, &f, allow)
-		if !testing.expect(t, checked) {return}
-		testing.expect_value(t, result, Result.Retired if allow else Result.Fault)
-		after := read_snapshot(f.run, "app.ready")
 		if allow {
-			testing.expect_value(t, after.status, File_Status.Missing)
+			result, checked := shutdown(s, &f, true)
+			if !testing.expect(t, checked && result == .Retired) {return}
+			testing.expect_value(t, read_snapshot(f.run, "app.ready").status, File_Status.Missing)
 		} else {
-			testing.expect(t, after == before_shutdown)
+			// A separate native unsafe-name control. This guard cannot certify
+			// failure against an intact private READY in an ITF history.
+			if !testing.expect(t, posix.renameat(f.run, "app.ready", f.run, "fixture.saved-ready") == .OK) {return}
+			mode := transmute(posix.mode_t)u16(0o700)
+			unsafe_made := posix.mkdirat(f.run, "app.ready", mode) == .OK
+			if !unsafe_made {
+				testing.expect_value(t, posix.renameat(f.run, "fixture.saved-ready", f.run, "app.ready"), posix.result.OK)
+				testing.expect(t, unsafe_made)
+				return
+			}
+			error_name := run_owner_exit(f.owner)
+			unsafe := read_snapshot(f.run, "app.ready").status
+			removed := posix.unlinkat(f.run, "app.ready", {.REMOVEDIR})
+			restored := posix.renameat(f.run, "fixture.saved-ready", f.run, "app.ready")
+			testing.expect_value(t, removed, posix.result.OK)
+			testing.expect_value(t, restored, posix.result.OK)
+			testing.expect(t, sync_file(f.run))
+			testing.expect_value(t, error_name, "desktop-owner")
+			testing.expect_value(t, unsafe, File_Status.Unsafe)
+			testing.expect(t, read_snapshot(f.run, "app.ready") == before_shutdown)
+			held, probed := contender_held(s, &f)
+			testing.expect(t, probed && held)
 		}
 		hit, probed := advance(s, &f, {.generationBoundary, 0}, Projection{})
 		testing.expect(t, probed && hit.result == .Refused)
@@ -449,5 +468,122 @@ deskproof_owner_public_client_refusals :: proc(t: ^testing.T) {
 		testing.expect(t, read_snapshot(f.run, "app.open") == request)
 		retained := read_snapshot(f.run, "app.reply")
 		testing.expect(t, retained.status == .Present && retained.image == reply)
+	}
+}
+
+@(test)
+deskproof_owner_public_client_takeover_boundary :: proc(t: ^testing.T) {
+	for submit in ([2]bool{false, true}) {
+		s := Site{"deskproof_owner_public_client_takeover_boundary", int(submit)}
+		home_buf: [posix.PATH_MAX]u8
+		home, made := private_home(s, &home_buf)
+		if !testing.expect(t, made) {return}
+		f := Fixture{home = home, allocator = context.allocator, run = -1, lock = 1}
+		defer testing.expect(t, cleanup(s, &f))
+		path: [approot.MAX_PATH]u8
+		if !testing.expect(t, setup_profiles(s, &f, &path)) {return}
+		first, elected := elect(s, &f, 1)
+		if !testing.expect(t, elected && first == .Elected) {return}
+		// The service is deliberately absent. A real public client can
+		// submit only when an eligible persisted READY is available.
+		if submit && !testing.expect(t, write_image(f.run, "app.ready", prior_ready_image(f.owner))) {return}
+		client := Test_Client{home = home}
+		// lifetime: this test owns both client and home until the caller joins.
+		caller := thread.create_and_start_with_poly_data(&client, run_test_client)
+		if !testing.expect(t, caller != nil) {return}
+		defer if caller != nil {thread.destroy(caller)}
+
+		limit := time.tick_add(time.tick_now(), 2 * time.Second)
+		observation := false
+		wire: Snapshot
+		for time.tick_now()._nsec < limit._nsec {
+			wire = read_snapshot(f.run, "app.open")
+			if submit {
+				observation = wire.status == .Present && valid_record(wire.image, 2)
+			} else {
+				// A separate description proves the client owns open.lock
+				// even though there is no submitted request.
+				fd := posix.openat(f.run, "open.lock", {.RDWR, .CLOEXEC, .NOFOLLOW, .NONBLOCK})
+				if fd >= 0 {
+					pin, pinned := lock_stat(f.run, "open.lock")
+					meta: posix.stat_t
+					pinned = pinned && posix.fstat(fd, &meta) == .OK &&
+						private_record_meta(&meta) && pin == (app.Desktop_Pin{u64(meta.st_dev), u64(meta.st_ino)})
+					got := fixture_flock(i32(fd), 2 | 4)
+					busy := got != 0 && (posix.errno() == .EAGAIN || posix.errno() == .EWOULDBLOCK)
+					if !testing.expect_value(t, posix.close(fd), posix.result.OK) {return}
+					observation = pinned && busy && wire.status == .Missing
+				}
+			}
+			if observation {break}
+			time.sleep(time.Millisecond)
+		}
+		if !testing.expect(t, observation && close_owner(s, &f)) {return}
+		thread.destroy(caller)
+		caller = nil
+		testing.expect_value(t, client.result, app.Desktop_Election.Refused if submit else .Elected)
+		testing.expect(t, client.closed && client.transferred_owner == !submit)
+		testing.expect(t, read_snapshot(f.run, "app.open") == wire)
+		held, probed := contender_held(s, &f)
+		testing.expect(t, probed && !held)
+	}
+}
+
+@(test)
+deskproof_owner_public_failed_poll_cleanup :: proc(t: ^testing.T) {
+	s := Site{"deskproof_owner_public_failed_poll_cleanup", 0}
+	home_buf: [posix.PATH_MAX]u8
+	home, made := private_home(s, &home_buf)
+	if !testing.expect(t, made) {return}
+	f := Fixture{home = home, allocator = context.allocator, run = -1, lock = 1}
+	defer testing.expect(t, cleanup(s, &f))
+	path: [approot.MAX_PATH]u8
+	if !testing.expect(t, setup_profiles(s, &f, &path)) {return}
+	first, elected := elect(s, &f, 1)
+	if !testing.expect(t, elected && first == .Elected) {return}
+	o := f.owner
+	app.desktop_owner_attached(o, true)
+	mode := transmute(posix.mode_t)u16(0o700)
+	if !testing.expect_value(t, posix.mkdirat(f.run, "app.open", mode), posix.result.OK) {return}
+	// The first service turn publishes READY before encountering unsafe
+	// OPEN. Its real failure path stops this very signal and retires READY.
+	stop: app.Signal
+	service := app.desktop_owner_service(o)
+	testing.expect_value(t, service.run(service.data, &stop), "desktop-owner")
+	testing.expect(t, app.signal_stopped(&stop) && app.desktop_owner_observe(o) == {})
+	testing.expect_value(t, read_snapshot(f.run, "app.ready").status, File_Status.Missing)
+	testing.expect_value(t, read_snapshot(f.run, "app.open").status, File_Status.Unsafe)
+	testing.expect_value(t, read_snapshot(f.run, "app.processing").status, File_Status.Missing)
+	held, probed := contender_held(s, &f)
+	testing.expect(t, probed && held)
+}
+
+@(test)
+deskproof_owner_wire_codes_and_cut_fields :: proc(t: ^testing.T) {
+	testing.expect(t, control_owner_wire())
+}
+
+@(test)
+deskproof_owner_independent_read_table :: proc(t: ^testing.T) {
+	selected := Stamp{owner = 1, epoch = 1, lock = 1, profile = 1, generation = 1, challenge = 1}
+	request := Request{stamp = selected, nonce = 1, chain = true, materialized = true, live = true}
+	image := Projection{stamp = selected, ready_bytes = selected, frozen = request, reply = request, physical = true}
+	for nonce in 1 ..= 2 {
+		for scenario in 0 ..< 6 {
+			state := image
+			want := Result.Attached if nonce == 1 else .Waiting
+			switch scenario {
+			case 0: state.ready_bytes.challenge = 2
+			case 1: state.ready_bytes = {}; want = .Waiting
+			case 2: state.ready_bytes.generation = 3; want = .Refused
+			case 3: state.stamp.owner = 0; want = .Refused
+			case 4: state.stamp.lock = 2; want = .Refused
+			case 5: state.expired = true; want = .Refused
+			}
+			for result in ([3]Result{.Attached, .Waiting, .Refused}) {
+				e := Effect{result = result, input = request}
+				testing.expect_value(t, safe_physical_read({.read, nonce}, e, state), result == want)
+			}
+		}
 	}
 }

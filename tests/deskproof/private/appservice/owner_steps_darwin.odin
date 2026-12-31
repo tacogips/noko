@@ -1,0 +1,989 @@
+#+build darwin
+package appservice
+
+import "core:os"
+import "core:sync"
+import "core:sys/posix"
+import "core:testing"
+import "core:time"
+import approot "../approot"
+import lc "../localconfig"
+import link "../../tests/deskproof/transport/link"
+
+@(private)
+Owner_Call :: struct($T: typeid) {
+	entry, completed: u32,
+	value: T,
+	status: File_State,
+	operand: i64,
+}
+
+@(private)
+Owner_Cut :: struct {
+	order: u32,
+	duplicate: bool,
+	client_deadline, client_chain, client_pin, client_submit,
+	client_echo_live, client_confirm_chain, client_confirm_live: Owner_Call(bool),
+	client_app_lock, client_serial_lock: Owner_Call(i32),
+	client_ready, client_reply, client_confirm_ready: Owner_Call(Rendezvous),
+	app_contended, serial_contended: bool,
+	submission, submitted_wire: Rendezvous,
+
+	poll_chain, poll_stopping, poll_selection, ready_retire, ready_publish,
+	ack_live, ack_stopping, ack_publish, process_pre_retire, process_sync,
+	process_retire, claim_live, rotation_publish, rotation_live: Owner_Call(bool),
+	ready_reread, process_read: Owner_Call(Rendezvous),
+	open_stat: Owner_Call(File_State),
+	process_rename: Owner_Call(i32),
+	attached, rotation_attached, rotation_stopping: bool,
+	captured_stamp, rotation_stamp: Desktop_Stamp,
+	accepted_before, captured_ack, accepted_after, ready_before, ready_drawn, draining,
+	rotation_before, rotation_drawn, pending_before, pending_after: Rendezvous,
+}
+
+@(private)
+Owner_Stage :: enum {Idle, Taken, Drained, Renamed, Read, Claimed}
+
+@(private)
+Owner_Op :: enum u16 {
+	Init = 0, Lock = 2, Probe_Lock = 3, Host_Attach = 4, Ready = 5, Freeze = 6,
+	Submit = 7, Rename_Open = 8, Read_Process = 9, Consume = 10, Rotate = 11,
+	Deliver = 12, Take_Ack = 13, Publish_Ack = 14, Reply = 15, Read = 16,
+	Select = 17, Generation_Boundary = 18, Expire = 19, Stop = 20, Crash = 21,
+	Replace_Lock = 22, Shutdown = 23,
+}
+
+@(private)
+Owner_Result :: enum u16 {
+	None = 1, Elected = 2, Held = 3, Host_Attached = 4, Detached = 5, Ready = 6,
+	Refused = 7, Frozen = 8, Submitted = 9, Claimed = 10, Pending = 11,
+	Delivered = 12, Replied = 13, Attached = 14, Invalidated = 15, Selected = 16,
+	Max = 17, Cut = 18, History_Limit = 19, Acquired = 20, Contended = 21,
+	Renamed = 22, Read = 23, In_Flight = 24, Fault = 25, Waiting = 26, Retired = 27,
+}
+
+@(private)
+Owner_Status :: enum u8 {Observed = 1, Unavailable = 2, Failed = 3}
+@(private)
+Owner_Field :: enum u16 {
+	None, Schedule, Chain, Election_Retirements, Setup, Ready, Claim, Rotation, Ack, Client, Shutdown, Cleanup,
+}
+
+@(private)
+Owner_Step :: struct {
+	status: Owner_Status,
+	field: Owner_Field,
+	result: Owner_Result,
+	arg: i64,
+	input, echoed: Rendezvous,
+	called: bool,
+}
+
+@(private)
+Owner_History :: struct {
+	home, profiles: string,
+	profile_path: [approot.MAX_PATH]u8,
+	app, dir, serial: posix.FD,
+	o: ^Desktop_Owner,
+	// Independent descriptions retained across death and replacement.
+	client: Desktop_Owner,
+	stage: Owner_Stage,
+	physical, expired, logical_read: bool,
+	who, epoch, lock_epoch, submitted_at: u64,
+	selected: Desktop_Stamp,
+	last_owner, last_incarnation: [32]u8,
+	submission, submitted_wire: Rendezvous,
+	frozen, claim, ack, decoded: Rendezvous,
+	decoded_as: File_State,
+	captured: Desktop_Stamp,
+	probe: Owner_Cut,
+}
+
+@(private)
+owner_history :: proc(home: string, physical: bool) -> Owner_History {
+	return {
+		home = home, app = -1, dir = -1, serial = -1,
+		physical = physical, lock_epoch = 1,
+		client = {app = -1, dir = -1, lock = -1},
+	}
+}
+
+@(private)
+owner_prepare :: proc(h: ^Owner_History) -> bool {
+	fd, status := approot.open(h.home, .Profiles, true)
+	if status != .Ready || posix.close(posix.FD(fd)) != .OK {return false}
+	path, located := approot.locate(h.home, .Profiles, h.profile_path[:])
+	if !located {return false}
+	h.profiles = path
+	locator, why := lc.resolve(path, "default")
+	if why != .None {return false}
+	if _, reason := lc.init(&locator); reason != .None {return false}
+	catalog: lc.Catalog
+	if lc.catalog_change(path, {op = .Create, expected_revision = 0, expected_profile = "default", name = "other"}, &catalog) != .None {
+		return false
+	}
+	app_fd, app_status := approot.open(h.home, .App, false)
+	if app_status != .Ready {return false}
+	h.app = posix.FD(app_fd)
+	h.dir = open_run(h.app)
+	st: posix.stat_t
+	if h.dir < 0 || !dir_meta(h.dir, &st) {return false}
+	lock := open_lock(h.dir, APP_LOCK)
+	return lock >= 0 && posix.close(lock) == .OK
+}
+
+@(private)
+owner_release_poll :: proc(h: ^Owner_History) {
+	if h.stage != .Idle {
+		sync.mutex_unlock(&h.o.selection)
+		h.stage = .Idle
+	}
+	h.ack, h.claim, h.decoded = {}, {}, {}
+	h.captured, h.decoded_as = {}, .Unsafe
+}
+
+@(private)
+owner_drop :: proc(h: ^Owner_History) -> bool {
+	owner_release_poll(h)
+	if h.o == nil {return true}
+	o := h.o
+	h.o = nil
+	return desktop_owner_close(o)
+}
+
+@(private)
+owner_cleanup :: proc(h: ^Owner_History) -> (errors, live: u32) {
+	if !owner_drop(h) {errors += 1}
+	for fd in ([?]^posix.FD{&h.serial, &h.client.lock, &h.client.dir, &h.client.app, &h.dir, &h.app}) {
+		if fd^ < 0 {continue}
+		if posix.close(fd^) != .OK {errors += 1; live += 1}
+		fd^ = -1
+	}
+	return
+}
+
+@(private)
+owner_probe_lock :: proc(h: ^Owner_History) -> (Owner_Result, bool) {
+	fd := posix.openat(h.dir, APP_LOCK, {.RDWR, .CLOEXEC, .NOFOLLOW, .NONBLOCK})
+	if fd < 0 {return .None, false}
+	st: posix.stat_t
+	pinned := checked_file(h.dir, APP_LOCK, fd, &st)
+	got: i32 = -1
+	busy := false
+	if pinned {
+		got = log_flock(i32(fd), 2 | 4)
+		busy = got != 0 && contended()
+	}
+	closed := posix.close(fd) == .OK
+	return .Contended if busy else .Acquired, closed && pinned && (got == 0 || busy)
+}
+
+@(private)
+Owner_Name :: struct {
+	state: File_State,
+	image: [RECORD_SIZE]u8,
+	pin: Desktop_Pin,
+}
+
+@(private)
+owner_names :: proc(h: ^Owner_History) -> (named: [4]Owner_Name, ok: bool) {
+	for name, i in ([4]cstring{READY_FILE, PROCESS_FILE, REPLY_FILE, OPEN_FILE}) {
+		st: posix.stat_t
+		named[i].state = file_at(h.dir, name, &st)
+		switch named[i].state {
+		case .Missing:
+		case .Unsafe: return {}, false
+		case .Private:
+			if read_record(h.dir, name, named[i].image[:]) != .Private {return {}, false}
+			named[i].pin = pin_of(&st)
+		}
+	}
+	return named, true
+}
+
+@(private)
+owner_lock :: proc(h: ^Owner_History, who: u64) -> Owner_Step {
+	probe, probed := owner_probe_lock(h)
+	if !probed {return {status = .Failed, field = .Chain, result = .None, arg = i64(who)}}
+	if h.o != nil {
+		if probe != .Contended {return {status = .Failed, field = .Chain, result = .None, arg = i64(who)}}
+		return {status = .Observed, field = .None, result = .Held, arg = i64(who)}
+	}
+	if probe != .Acquired {return {status = .Failed, field = .Chain, result = .None, arg = i64(who)}}
+	if h.epoch == 2 {
+		return {status = .Observed, field = .None, result = .History_Limit if h.physical else .Held, arg = i64(who)}
+	}
+	before, read_before := owner_names(h)
+	if !read_before {return {status = .Failed, field = .Chain}}
+	o, elected := desktop_owner_open(h.home, context.allocator)
+	h.o = o
+	after, read_after := owner_names(h)
+	if !read_after {return {status = .Failed, field = .Chain}}
+	result := Owner_Result.Refused
+	if elected == .Elected && o != nil {
+		selected := desktop_owner_observe(o)
+		custody, checked := owner_probe_lock(h)
+		if !checked || custody != .Contended || !desktop_stamp_valid(selected) ||
+		   selected.selection_generation != 1 || o.ready != {} ||
+		   o.owner_id == h.last_owner || o.incarnation == h.last_incarnation ||
+		   after[0].state != .Missing || after[1].state != .Missing || after[2].state != .Missing ||
+		   after[3] != before[3] {return {status = .Failed, field = .Chain}}
+		h.last_owner, h.last_incarnation = o.owner_id, o.incarnation
+		h.who, h.selected = who, selected
+		h.epoch += 1
+		h.logical_read = false
+		result = .Elected
+	} else if o != nil || elected != .Refused {
+		return {status = .Failed, field = .Chain, result = .None, arg = i64(who)}
+	} else {
+		custody, checked := owner_probe_lock(h)
+		if !checked || custody != .Acquired || before != after {return {status = .Failed, field = .Chain}}
+	}
+	return {status = .Observed, field = .None, result = result, arg = i64(who)}
+}
+
+@(private)
+owner_prepare_client :: proc(h: ^Owner_History) -> bool {
+	o := h.o
+	if o == nil || h.serial >= 0 {return false}
+	client := &h.client
+	client.home, client.pin, client.lock_pin = h.home, o.pin, o.lock_pin
+	client.app = posix.openat(o.app, ".", {.CLOEXEC, .DIRECTORY, .NOFOLLOW})
+	if client.app < 0 {return false}
+	client.dir = posix.openat(client.app, "run", {.CLOEXEC, .DIRECTORY, .NOFOLLOW})
+	if client.dir < 0 {return false}
+	client.lock = posix.openat(client.dir, APP_LOCK, {.RDWR, .CLOEXEC, .NOFOLLOW, .NONBLOCK})
+	if client.lock < 0 || !owner_chain(client) {return false}
+	h.serial = open_lock(client.dir, OPEN_LOCK)
+	return h.serial >= 0 && log_flock(i32(h.serial), 2 | 4) == 0
+}
+
+@(private)
+owner_ready_step :: proc(h: ^Owner_History, target: i64) -> Owner_Step {
+	if h.stage != .Idle {return {status = .Unavailable, field = .Schedule}}
+	o := h.o
+	if o == nil {return {status = .Observed, field = .None, result = .Refused, arg = target}}
+	if u64(abs(target)) != h.who {
+		lock, ok := owner_probe_lock(h)
+		if !ok || lock != .Contended {return {status = .Failed, field = .Chain}}
+		return {status = .Observed, field = .None, result = .Refused, arg = target}
+	}
+	sync.mutex_lock(&o.selection)
+	defer sync.mutex_unlock(&o.selection)
+	if o.fault || owner_stopping(o) {return {status = .Observed, field = .None, result = .Refused, arg = target}}
+	if !owner_chain(o) {return {status = .Failed, field = .Chain}}
+	_ = update_selection(o)
+	stamp: Desktop_Stamp
+	{
+		sync.mutex_lock(&o.state)
+		defer sync.mutex_unlock(&o.state)
+		if o.attached {stamp = o.stamp}
+	}
+	if target < 0 && stamp != {} && stamp != o.ready.stamp {
+		return {status = .Unavailable, field = .Ready}
+	}
+	more, ok := poll_ready(o, stamp, &h.probe)
+	if !ok {return {status = .Failed, field = .Ready}}
+	return {status = .Observed, field = .None, result = .Ready if more else .Refused, arg = target}
+}
+
+@(private)
+owner_begin_poll :: proc(h: ^Owner_History) -> bool {
+	if h.o == nil || h.stage != .Idle {return false}
+	sync.mutex_lock(&h.o.selection)
+	h.stage = .Taken
+	more, ok := poll_take(h.o, &h.captured, &h.ack, &h.probe)
+	return more && ok
+}
+
+@(private)
+owner_drain :: proc(h: ^Owner_History, allow: bool) -> Owner_Step {
+	if h.stage != .Taken {return {status = .Unavailable, field = .Schedule}}
+	ack := h.ack
+	more, ok := poll_ready(h.o, h.captured, &h.probe)
+	if !ok {return {status = .Failed, field = .Ready}}
+	if !more {
+		owner_release_poll(h)
+		return {status = .Observed, field = .None, result = .Refused, input = ack}
+	}
+	if poll_ack_eligible(h.o, h.captured, ack, &h.probe) {
+		// An eligible ack needs a real failure against an intact private target.
+		if !allow {return {status = .Unavailable, field = .Ack}}
+		if !poll_ack_publish(h.o, ack, &h.probe) {return {status = .Failed, field = .Ack}}
+	}
+	h.ack = {}
+	h.stage = .Drained
+	if h.probe.ack_publish.entry != 0 {return {status = .Observed, field = .None, result = .Replied, input = ack, echoed = ack}}
+	return {status = .Observed, field = .None, result = .Refused, input = ack}
+}
+
+@(private)
+owner_rename_step :: proc(h: ^Owner_History) -> Owner_Step {
+	if h.stage == .Idle {
+		o := h.o
+		if o == nil {return {status = .Unavailable, field = .Schedule}}
+		sync.mutex_lock(&o.state)
+		outstanding := o.accepted != {}
+		sync.mutex_unlock(&o.state)
+		// A whole poll would drain this mailbox before claiming. In the
+		// historical isolated claim that effect is forbidden.
+		if outstanding {return {status = .Unavailable, field = .Ack}}
+		if !owner_begin_poll(h) {return {status = .Failed, field = .Claim}}
+		drain := owner_drain(h, true)
+		if drain.status != .Observed {return drain}
+	}
+	if h.stage != .Drained {return {status = .Unavailable, field = .Schedule}}
+	more, ok := poll_rename(h.o, &h.probe)
+	if !more || !ok {return {status = .Failed, field = .Claim}}
+	h.stage = .Renamed
+	return {status = .Observed, field = .None, result = .Renamed, arg = i64(h.submitted_at), input = h.submitted_wire}
+}
+
+@(private)
+owner_read_process :: proc(h: ^Owner_History) -> Owner_Step {
+	if h.stage != .Renamed {return {status = .Unavailable, field = .Schedule}}
+	h.decoded, h.decoded_as = poll_read(h.o, &h.probe)
+	h.stage = .Read
+	if h.decoded_as != .Private {return {status = .Failed, field = .Claim}}
+	return {status = .Observed, field = .None, result = .Read, arg = i64(h.submitted_at), input = h.decoded}
+}
+
+@(private)
+owner_consume :: proc(h: ^Owner_History) -> Owner_Step {
+	if !h.physical {
+		rename := owner_rename_step(h)
+		if rename.status != .Observed {return rename}
+		// Even a bad decode still reaches PROCESS retirement.
+		_ = owner_read_process(h)
+	}
+	if h.stage != .Read {return {status = .Unavailable, field = .Schedule}}
+	request := h.decoded
+	valid, ok := poll_consume(h.o, h.captured, request, h.decoded_as, &h.probe)
+	h.decoded, h.decoded_as = {}, .Unsafe
+	if !ok {return {status = .Failed, field = .Claim}}
+	if !valid {
+		owner_release_poll(h)
+		return {status = .Observed, field = .None, result = .Refused, arg = i64(h.submitted_at), input = request}
+	}
+	h.stage, h.claim = .Claimed, request
+	return {status = .Observed, field = .None, result = .Claimed, arg = i64(h.submitted_at), input = request}
+}
+
+@(private)
+owner_rotate_step :: proc(h: ^Owner_History, allow: bool) -> Owner_Step {
+	if h.stage != .Claimed {return {status = .Unavailable, field = .Schedule}}
+	if !allow {return {status = .Unavailable, field = .Rotation}}
+	request := h.claim
+	if !poll_rotate(h.o, request, &h.probe) {return {status = .Failed, field = .Rotation}}
+	owner_release_poll(h)
+	return {status = .Observed, field = .None, result = .Pending if h.probe.pending_after == request else .Refused, arg = 1, input = request}
+}
+
+@(private)
+Owner_Callback :: struct {
+	calls: u32,
+	accept: bool,
+	path, profile: string,
+}
+
+@(private)
+owner_accept :: proc(user: rawptr) -> bool {
+	call := (^Owner_Callback)(user)
+	call.calls += 1
+	return call.accept
+}
+
+@(private)
+owner_select_catalog :: proc(user: rawptr) -> bool {
+	call := (^Owner_Callback)(user)
+	call.calls += 1
+	catalog: lc.Catalog
+	if lc.catalog_observe(call.path, &catalog) != .None {return false}
+	current := lc.name_string(&catalog.active)
+	if current == call.profile {return true}
+	return lc.catalog_change(call.path, {
+		op = .Switch, expected_revision = catalog.revision, expected_profile = current, name = call.profile,
+	}, &catalog) == .None
+}
+
+@(private)
+owner_select_step :: proc(h: ^Owner_History, profile: i64) -> Owner_Step {
+	if h.stage != .Idle {return {status = .Unavailable, field = .Schedule}}
+	o := h.o
+	if o == nil {return {status = .Failed, field = .Chain}}
+	stamp := desktop_owner_observe(o)
+	check := Owner_Callback{accept = true}
+	if !desktop_owner_select(o, stamp, &check, owner_accept) || check.calls != 1 {return {status = .Failed, field = .Chain}}
+	change := Owner_Callback{path = h.profiles, profile = "default" if profile == 1 else "other"}
+	if !desktop_owner_change(o, &change, owner_select_catalog) || change.calls != 1 {return {status = .Failed, field = .Chain}}
+	h.selected = desktop_owner_observe(o)
+	return {status = .Observed, field = .None, result = .Invalidated if h.selected == {} else .Selected, arg = profile}
+}
+
+@(private)
+owner_submit_step :: proc(h: ^Owner_History, fault: i64) -> Owner_Step {
+	if h.frozen == {} || h.stage != .Idle {return {status = .Unavailable, field = .Schedule}}
+	if h.submission.nonce == {} {
+		h.submission = h.frozen
+		h.submission.nonce[0] = 1
+		now := time.tick_now()
+		h.submission.expiry = now._nsec if h.expired else time.tick_add(now, OPEN_LIMIT)._nsec
+	}
+	request := h.submission
+	// The serialized deadline and the fault on this submission are separate.
+	request.lock.device ~= u64(fault == 1)
+	if fault == 2 {request.materialized = !request.materialized}
+	if fault == 3 {request.expiry = 1}
+	st: posix.stat_t
+	if file_at(h.dir, OPEN_FILE, &st) != .Missing || !publish_rendezvous(h.dir, OPEN_FILE, 2, request) {
+		return {status = .Failed, field = .Claim}
+	}
+	h.submitted_at, h.submitted_wire = h.epoch, request
+	return {status = .Observed, field = .None, result = .Submitted, arg = fault, input = request}
+}
+
+@(private)
+owner_probe_client :: proc(h: ^Owner_History, deadline: time.Tick,
+	request: ^Rendezvous, cut: ^Owner_Cut) -> (result: Owner_Result, closed: bool) {
+	held := true
+	done, election, echo := attach_attempt(&h.client, h.serial, deadline, &held, request, cut)
+	if cut.client_app_lock.entry != 0 && cut.client_app_lock.value == 0 &&
+	   log_flock(i32(h.client.lock), 8) != 0 {return .None, false}
+	if echo.nonce != {} {election = attach_confirm(&h.client, request^, echo, cut)}
+	if !done {return .Waiting, true}
+	return .Attached if election == .Attached else .Refused, true
+}
+
+@(private)
+owner_client_step :: proc(h: ^Owner_History, nonce: i64) -> Owner_Step {
+	if h.serial < 0 || h.submission == {} {return {status = .Failed, field = .Client}}
+	reply, state := read_rendezvous(h.dir, REPLY_FILE, 3)
+	if state != .Private {return {status = .Failed, field = .Client}}
+	request := h.submission
+	request.nonce[0] = u8(nonce)
+	deadline := time.Tick{_nsec = h.submission.expiry}
+	result, ok := owner_probe_client(h, deadline, &request, &h.probe)
+	// Keep the first Waiting; each subsequent call gets new slots. A
+	// physical probe ends before sleeping, a logical caller must terminate.
+	for ok && !h.physical && result == .Waiting {
+		time.sleep(15 * time.Millisecond)
+		retry: Owner_Cut
+		result, ok = owner_probe_client(h, deadline, &request, &retry)
+	}
+	if !ok {return {status = .Failed, field = .Cleanup}}
+	h.logical_read = !h.physical
+	return {status = .Observed, field = .None, result = result, arg = nonce, input = reply}
+}
+
+@(private)
+owner_dispatch :: proc(h: ^Owner_History, op: Owner_Op, arg: i64) -> Owner_Step {
+	h.probe = {}
+	o := h.o
+	switch op {
+	case .Init:
+		return {status = .Observed, field = .None, result = .None}
+	case .Lock:
+		if h.stage != .Idle {return {status = .Unavailable, field = .Schedule}}
+		return owner_lock(h, u64(arg))
+	case .Probe_Lock:
+		result, ok := owner_probe_lock(h)
+		return {status = .Observed if ok else .Failed, field = .Chain, result = result, arg = arg}
+	case .Host_Attach:
+		if o == nil {return {status = .Failed, field = .Chain}}
+		desktop_owner_attached(o, arg == 1)
+		return {status = .Observed, field = .None, result = .Host_Attached if arg == 1 else .Detached, arg = arg}
+	case .Ready:
+		return owner_ready_step(h, arg)
+	case .Freeze:
+		if o == nil || h.frozen != {} || h.stage != .Idle {return {status = .Unavailable, field = .Schedule}}
+		r, found := read_rendezvous(h.dir, READY_FILE, 1)
+		stamp := desktop_owner_observe(o)
+		if found != .Private || r != o.ready || r.stamp != stamp {return {status = .Failed, field = .Ready}}
+		if _, ok := desktop_owner_launch(o, stamp); !ok || !owner_prepare_client(h) {return {status = .Failed, field = .Client}}
+		h.frozen = r
+		return {status = .Observed, field = .None, result = .Frozen}
+	case .Submit:
+		return owner_submit_step(h, arg)
+	case .Rename_Open:
+		return owner_rename_step(h)
+	case .Read_Process:
+		return owner_read_process(h)
+	case .Consume:
+		return owner_consume(h)
+	case .Rotate:
+		return owner_rotate_step(h, arg == 1)
+	case .Deliver:
+		if o == nil {return {status = .Failed, field = .Chain}}
+		sync.mutex_lock(&o.state)
+		pending := o.pending
+		sync.mutex_unlock(&o.state)
+		call := Owner_Callback{accept = arg == 1}
+		desktop_owner_deliver(o, &call, owner_accept)
+		if call.calls > 1 {return {status = .Failed, field = .Claim}}
+		return {status = .Observed, field = .None, result = .Delivered if call.calls == 1 && call.accept else .Refused,
+			arg = arg, input = pending, called = call.calls == 1}
+	case .Take_Ack:
+		if h.stage != .Idle {return {status = .Unavailable, field = .Schedule}}
+		if !owner_begin_poll(h) || h.ack == {} {return {status = .Failed, field = .Ack}}
+		return {status = .Observed, field = .None, result = .In_Flight, input = h.ack}
+	case .Publish_Ack:
+		step := owner_drain(h, arg == 1)
+		step.arg = arg
+		return step
+	case .Reply:
+		if h.stage != .Idle {return {status = .Unavailable, field = .Schedule}}
+		if !owner_begin_poll(h) {return {status = .Failed, field = .Ack}}
+		step := owner_drain(h, true)
+		if step.status == .Observed {owner_release_poll(h)}
+		return step
+	case .Read:
+		return owner_client_step(h, arg)
+	case .Select:
+		return owner_select_step(h, arg)
+	case .Generation_Boundary:
+		if o == nil || h.stage != .Idle {return {status = .Unavailable, field = .Schedule}}
+		if o.fault || owner_stopping(o) {
+			call: Owner_Callback
+			ok := desktop_owner_change(o, &call, owner_accept)
+			return {status = .Observed if !ok && call.calls == 0 else .Failed, field = .Chain, result = .Refused}
+		}
+		sync.mutex_lock(&o.selection)
+		defer sync.mutex_unlock(&o.selection)
+		sync.mutex_lock(&o.state)
+		defer sync.mutex_unlock(&o.state)
+		if o.generation != 1 || o.stamp.selection_generation != 1 || h.frozen != {} {return {status = .Unavailable, field = .Schedule}}
+		o.generation, o.stamp.selection_generation = max(u64), max(u64)
+		h.selected = o.stamp
+		return {status = .Observed, field = .None, result = .Max}
+	case .Expire:
+		for time.tick_now()._nsec < h.submission.expiry {time.sleep(time.Millisecond)}
+		h.expired = true
+		return {status = .Observed, field = .None, result = .Cut}
+	case .Stop:
+		if o == nil {return {status = .Failed, field = .Chain}}
+		desktop_owner_stop(o)
+		return {status = .Observed, field = .None, result = .Cut}
+	case .Crash:
+		if !owner_drop(h) {return {status = .Failed, field = .Cleanup}}
+		return {status = .Observed, field = .None, result = .Cut}
+	case .Replace_Lock:
+		if h.lock_epoch != 1 || !owner_drop(h) {return {status = .Failed, field = .Cleanup}}
+		if log_renameat(i32(h.dir), APP_LOCK, i32(h.dir), "deskproof-old.lock") != 0 {return {status = .Failed, field = .Chain}}
+		fd := open_lock(h.dir, APP_LOCK)
+		if fd < 0 || posix.close(fd) != .OK || !sync_record(h.dir) {return {status = .Failed, field = .Chain}}
+		h.lock_epoch = 2
+		return {status = .Observed, field = .None, result = .Cut}
+	case .Shutdown:
+		// A combined fault cannot supply the separate retirement attempt
+		// and result. Never run exit to stand in for the preceding fault cut.
+		return {status = .Unavailable, field = .Shutdown}
+	}
+	return {status = .Failed, field = .Schedule}
+}
+
+@(private)
+owner_request :: proc(request: link.Request) -> (Owner_Op, i64, bool) {
+	cur := link.Cursor{data = request.frame.body}
+	action := link.get_be(&cur, u8)
+	code := link.get_be(&cur, u16)
+	if request.index == 0 {
+		return .Init, 0, action == 1 && code == 0 && link.exact(&cur)
+	}
+	if action != 2 || code < 2 || code > 23 {return .Init, 0, false}
+	op := Owner_Op(code)
+	arg: i64
+	valid := true
+	switch op {
+	case .Init: valid = false
+	case .Lock, .Probe_Lock, .Read, .Select:
+		arg = i64(link.get_be(&cur, u16))
+		valid = arg == 1 || arg == 2
+	case .Ready:
+		arg = link.get_i64(&cur)
+		valid = arg >= -2 && arg <= 2 && arg != 0
+	case .Host_Attach, .Rotate, .Deliver, .Publish_Ack, .Shutdown:
+		arg = i64(link.get_bool(&cur))
+	case .Submit:
+		arg = i64(link.get_be(&cur, u16)) - 1
+		valid = arg >= 0 && arg <= 3
+	case .Freeze, .Rename_Open, .Read_Process, .Consume, .Take_Ack, .Reply,
+	     .Generation_Boundary, .Expire, .Stop, .Crash, .Replace_Lock:
+	}
+	return op, arg, valid && link.exact(&cur)
+}
+
+@(private)
+owner_initial_projection :: proc(h: ^Owner_History, cur: ^link.Cursor) {
+	empty_stamp: [6*8]u8
+	// The lock symbol is allocated only after creating and checking the
+	// descriptor and proving actual free custody.
+	for value in ([6]u64{0, 0, h.lock_epoch, 0, 0, 0}) {link.put_be(cur, value)}
+	link.put_bytes(cur, empty_stamp[:])
+	absent: [6*8+8+3]u8
+	for _ in 0 ..< 6 {link.put_bytes(cur, absent[:])}
+	link.put_bool(cur, false)
+	link.put_be(cur, h.submitted_at)
+	link.put_bool(cur, h.expired)
+	link.put_bool(cur, true)
+	link.put_bool(cur, h.physical)
+	link.put_bytes(cur, empty_stamp[:])
+	link.put_bytes(cur, absent[:])
+	link.put_bool(cur, false)
+	link.put_bool(cur, false)
+	link.put_bytes(cur, absent[:])
+	link.put_bool(cur, false)
+}
+
+@(private)
+owner_init_witness :: proc(h: ^Owner_History, cur: ^link.Cursor, result: Owner_Result) -> bool {
+	st: posix.stat_t
+	lock := result
+	if result == .None {
+		probed: bool
+		lock, probed = owner_probe_lock(h)
+		if !probed {return false}
+	}
+	if lock != .Acquired || file_at(h.dir, APP_LOCK, &st) != .Private {return false}
+	lock_pin := link.Pin{u64(st.st_dev), u64(st.st_ino), u32(st.st_uid), u32(transmute(posix._mode_t)st.st_mode)}
+	link.put_be(cur, u32(5))
+	link.put_be(cur, u16(1))
+	link.put_be(cur, u32(1))
+	link.put_be(cur, u32(1))
+	link.put_be(cur, u32(1))
+	link.put_i64(cur, 0)
+	link.put_be(cur, u16(lock))
+	link.put_be(cur, lock_pin.device)
+	link.put_be(cur, lock_pin.inode)
+	link.put_be(cur, lock_pin.uid)
+	link.put_be(cur, lock_pin.mode)
+	for name, index in ([4]cstring{READY_FILE, PROCESS_FILE, REPLY_FILE, OPEN_FILE}) {
+		status := file_at(h.dir, name, &st)
+		if status != .Missing {return false}
+		link.put_be(cur, u16(index + 2))
+		link.put_be(cur, u32(1))
+		link.put_be(cur, u32(1))
+		link.put_be(cur, u32(1))
+		link.put_i64(cur, 0)
+		link.put_be(cur, u16(1)) // Missing, under the proven run parent.
+		link.put_be(cur, u32(0))
+	}
+	link.put_be(cur, u32(0))
+	return !cur.bad
+}
+
+@(private)
+owner_send_failure :: proc(server: ^link.Server, req: link.Request,
+	status: Owner_Status, field: Owner_Field, cleanup: u32) {
+	req := req
+	reply: [50]u8
+	cur := link.Cursor{data = reply[:]}
+	link.put_bytes(&cur, req.frame.hash[:])
+	link.put_bytes(&cur, req.frame.body[:3])
+	link.put_be(&cur, u8(status))
+	link.put_be(&cur, u16(field))
+	link.put_i64(&cur, 0) // These cuts do not expose a native errno.
+	link.put_be(&cur, cleanup)
+	if link.exact(&cur) {_ = link.reply(server, reply[:])}
+}
+
+@(private)
+owner_path_text :: proc(path: ^link.Path) -> string {
+	return string(cstring(raw_data(path[:])))
+}
+
+@(private)
+owner_child_path :: proc(root, leaf: string) -> (path: link.Path) {
+	if len(root) < 2 || len(root) >= len(path) || len(leaf) >= len(path)-len(root)-1 {return {}}
+	n := copy(path[:], root)
+	path[n] = '/'
+	copy(path[n+1:], leaf)
+	return
+}
+
+@(private)
+owner_home :: proc(server: ^link.Server, path: ^link.Path) -> bool {
+	root := owner_path_text(&server.p.root.path)
+	path^ = owner_child_path(root, "home")
+	home := posix.getenv("HOME")
+	return path^ != {} && home != nil && string(home) == owner_path_text(path)
+}
+
+// Called only by the staged appservice entry. All mutable state belongs to
+// this invocation, including selection across split poll regions.
+deskproof_serve :: proc(allocator := context.allocator) -> int {
+	context.allocator = allocator
+	server: link.Server
+	defer link.abort_server(&server)
+	if link.accept(&server, .Owner, allocator) != .None {return 1}
+	id := link.server_identity(&server)
+	if id.schema != .Current || (id.start != .Init && id.start != .Physical) ||
+	   server.p.wait_budget != 0 || server.p.worker != {} {return 1}
+	home: link.Path
+	if !owner_home(&server, &home) {return 1}
+	h := owner_history(owner_path_text(&home), id.start == .Physical)
+	cleaned := false
+	defer if !cleaned {_, _ = owner_cleanup(&h)}
+	for {
+		req, err := link.next(&server)
+		if err != .None {return 1}
+		if req.closing {
+			errors, live := owner_cleanup(&h)
+			cleaned = true
+			if link.closed(&server, errors, live) != .None {return 1}
+			return 0
+		}
+		op, arg, valid := owner_request(req)
+		if !valid ||
+		   (!h.physical && (op == .Probe_Lock || op == .Rename_Open || op == .Read_Process ||
+		                    op == .Take_Ack || op == .Publish_Ack || op == .Shutdown)) ||
+		   (h.physical && op == .Reply) {return 1}
+		step := Owner_Step{}
+		if op == .Init && !owner_prepare(&h) {
+			step = {status = .Failed, field = .Setup}
+		} else {
+			step = owner_dispatch(&h, op, arg)
+		}
+		if step.status == .Observed && (op == .Init || (op == .Probe_Lock && h.epoch == 0)) {
+			reply: [2048]u8
+			cur := link.Cursor{data = reply[:]}
+			link.put_bytes(&cur, req.frame.hash[:])
+			link.put_bytes(&cur, req.frame.body[:3])
+			link.put_be(&cur, u8(Owner_Status.Observed))
+			link.put_bool(&cur, op != .Init)
+			if op != .Init {owner_initial_projection(&h, &cur)}
+			link.put_be(&cur, u16(1) if op == .Init else u16(op))
+			link.put_i64(&cur, arg)
+			absent: [6*8+8+3]u8
+			link.put_bytes(&cur, absent[:])
+			link.put_be(&cur, u16(step.result))
+			link.put_bytes(&cur, absent[:])
+			link.put_bool(&cur, false)
+			owner_initial_projection(&h, &cur)
+			if owner_init_witness(&h, &cur, step.result) {
+				if link.reply(&server, reply[:cur.offset]) != .None {return 1}
+				continue
+			}
+			step = {status = .Failed, field = .Setup}
+		}
+		if step.status == .Observed {
+			// A successful public election cannot establish attempts on
+			// absent names. Approval for that body is a separate gate.
+			step = {status = .Unavailable, field = .Election_Retirements}
+		}
+		errors, _ := owner_cleanup(&h)
+		cleaned = true
+		owner_send_failure(&server, req, step.status, step.field, errors)
+		return 1
+	}
+}
+
+@(private)
+owner_test_home :: proc(buffer: ^link.Path) -> bool {
+	base := posix.getenv("TMPDIR")
+	if base == nil {return false}
+	resolved: link.Path
+	if posix.realpath(base, raw_data(resolved[:])) == nil {return false}
+	buffer^ = owner_child_path(owner_path_text(&resolved), "deskproof-owner-cuts.XXXXXX")
+	return buffer^ != {} && posix.mkdtemp(raw_data(buffer[:])) != nil
+}
+
+@(private)
+owner_test_boot :: proc(t: ^testing.T, h: ^Owner_History) -> bool {
+	if !testing.expect(t, owner_prepare(h)) {return false}
+	step := owner_dispatch(h, .Lock, 1)
+	if !testing.expect(t, step.status == .Observed && step.result == .Elected) {return false}
+	_ = owner_dispatch(h, .Host_Attach, 1)
+	step = owner_dispatch(h, .Ready, 1)
+	if !testing.expect(t, step.status == .Observed && step.result == .Ready &&
+		h.probe.ready_publish.completed < h.probe.ready_reread.entry &&
+		h.probe.ready_publish.entry != 0 && h.probe.open_stat.entry == 0) {return false}
+	step = owner_dispatch(h, .Freeze, 0)
+	return testing.expect(t, step.status == .Observed && step.result == .Frozen)
+}
+
+@(test)
+deskproof_owner_split_drain_then_claim :: proc(t: ^testing.T) {
+	for split in ([2]bool{true, false}) {
+		path: link.Path
+		if !testing.expect(t, owner_test_home(&path)) {return}
+		h := owner_history(owner_path_text(&path), true)
+		defer {
+			errors, live := owner_cleanup(&h)
+			testing.expect(t, errors == 0 && live == 0)
+			testing.expect(t, os.remove_all(h.home) == nil)
+		}
+		if !owner_test_boot(t, &h) {return}
+		step := owner_dispatch(&h, .Submit, 0)
+		if !testing.expect(t, step.result == .Submitted) {return}
+		step = owner_dispatch(&h, .Rename_Open, 0)
+		if !testing.expect(t, step.result == .Renamed &&
+			h.probe.process_rename.completed < h.probe.process_sync.entry &&
+			h.probe.process_rename.entry != 0) {return}
+		step = owner_dispatch(&h, .Read_Process, 0)
+		if !testing.expect(t, step.result == .Read && step.input == h.submitted_wire) {return}
+		step = owner_dispatch(&h, .Consume, 0)
+		if !testing.expect(t, step.result == .Claimed && step.arg == 1) {return}
+		step = owner_dispatch(&h, .Rotate, 1)
+		if !testing.expect(t, step.result == .Pending && h.probe.rotation_publish.completed < h.probe.rotation_live.entry) {return}
+		step = owner_dispatch(&h, .Deliver, 1)
+		if !testing.expect(t, step.result == .Delivered && step.called) {return}
+		step = owner_dispatch(&h, .Submit, 0)
+		if !testing.expect(t, step.result == .Submitted) {return}
+		wire, wire_state := read_rendezvous(h.dir, OPEN_FILE, 2)
+		if !testing.expect(t, wire_state == .Private && wire == h.submitted_wire) {return}
+		if split {
+			step = owner_dispatch(&h, .Take_Ack, 0)
+			if !testing.expect(t, step.result == .In_Flight && h.probe.accepted_before == wire &&
+				h.probe.accepted_after == {} && h.probe.captured_ack == wire && h.probe.ready_reread.entry == 0) {return}
+			step = owner_dispatch(&h, .Publish_Ack, 1)
+			queued, queued_state := read_rendezvous(h.dir, OPEN_FILE, 2)
+			if !testing.expect(t, step.result == .Replied && step.echoed == wire &&
+				h.probe.ready_reread.completed < h.probe.ack_publish.entry &&
+				h.probe.open_stat.entry == 0 && queued_state == .Private && queued == wire) {return}
+			step = owner_dispatch(&h, .Rename_Open, 0)
+			if !testing.expect(t, step.result == .Renamed && h.probe.poll_chain.entry == 0) {return}
+			step = owner_dispatch(&h, .Read_Process, 0)
+			if !testing.expect(t, step.result == .Read) {return}
+			step = owner_dispatch(&h, .Consume, 0)
+			if !testing.expect(t, step.result == .Refused && h.probe.process_retire.value && h.probe.claim_live.entry == 0) {return}
+		} else {
+			sync.mutex_lock(&h.o.selection)
+			ok := poll_owner(h.o)
+			sync.mutex_unlock(&h.o.selection)
+			if !testing.expect(t, ok) {return}
+		}
+		current, current_state := read_rendezvous(h.dir, READY_FILE, 1)
+		echo, echo_state := read_rendezvous(h.dir, REPLY_FILE, 3)
+		_, queued := read_rendezvous(h.dir, OPEN_FILE, 2)
+		_, process := read_rendezvous(h.dir, PROCESS_FILE, 2)
+		if !testing.expect(t, current_state == .Private && current.stamp == wire.stamp &&
+			current.challenge != wire.challenge && echo_state == .Private && echo == wire &&
+			queued == .Missing && process == .Missing && h.o.pending == {} && h.o.accepted == {}) {return}
+		step = owner_dispatch(&h, .Read, 2)
+		if !testing.expect(t, step.result == .Waiting && h.probe.client_reply.entry != 0 &&
+			h.probe.client_echo_live.entry == 0 && h.probe.client_confirm_ready.entry == 0) {return}
+		step = owner_dispatch(&h, .Read, 1)
+		testing.expect(t, step.result == .Attached && h.probe.client_reply.value == wire &&
+			h.probe.client_echo_live.completed < h.probe.client_confirm_ready.entry &&
+			h.probe.client_confirm_ready.completed < h.probe.client_confirm_chain.entry &&
+			h.probe.client_confirm_chain.completed < h.probe.client_confirm_live.entry &&
+			h.probe.client_confirm_live.value && !h.probe.duplicate)
+	}
+}
+
+@(test)
+deskproof_owner_confirmation_tail :: proc(t: ^testing.T) {
+	for drift in 0 ..< 6 {
+		path: link.Path
+		if !testing.expect(t, owner_test_home(&path)) {return}
+		h := owner_history(owner_path_text(&path), true)
+		defer {
+			errors, live := owner_cleanup(&h)
+			testing.expect(t, errors == 0 && live == 0)
+			testing.expect(t, os.remove_all(h.home) == nil)
+		}
+		if !owner_test_boot(t, &h) {return}
+		for op in ([?]Owner_Op{.Submit, .Rename_Open, .Read_Process, .Consume, .Rotate, .Deliver, .Take_Ack, .Publish_Ack}) {
+			arg := i64(1) if op == .Rotate || op == .Deliver || op == .Publish_Ack else 0
+			step := owner_dispatch(&h, op, arg)
+			if !testing.expect(t, step.status == .Observed) {return}
+		}
+		owner_release_poll(&h)
+		request := h.submission
+		held := true
+		head: Owner_Cut
+		done, _, echo := attach_attempt(&h.client, h.serial, time.Tick{_nsec = request.expiry}, &held, &request, &head)
+		if !testing.expect(t, done && echo == request && head.client_reply.value == echo &&
+			head.client_echo_live.value && head.client_confirm_ready.entry == 0) {return}
+		ready, ready_state := read_rendezvous(h.dir, READY_FILE, 1)
+		if !testing.expect(t, ready_state == .Private) {return}
+		switch drift {
+		case 0: // Match unchanged real READY.
+		case 1:
+			ready.stamp.selection_generation += 1
+		case 2:
+			ready.incarnation[0] ~= 1
+			if ready.incarnation == {} {ready.incarnation[1] = 1}
+		case 3:
+			// A different named APP_LOCK breaks the frozen client chain.
+			if !testing.expect(t, owner_dispatch(&h, .Replace_Lock, 0).status == .Observed) {return}
+		case 4:
+			// Wait on the exact deadline from the submitted Open.
+			if !testing.expect(t, owner_dispatch(&h, .Expire, 0).status == .Observed) {return}
+		case 5:
+			ready.challenge[0] ~= 2
+			if ready.challenge == {} {ready.challenge[1] = 1}
+			ready.lock.device ~= 1
+		}
+		if (drift == 1 || drift == 2 || drift == 5) &&
+		   !testing.expect(t, publish_rendezvous(h.dir, READY_FILE, 1, ready)) {return}
+		tail: Owner_Cut
+		result := attach_confirm(&h.client, request, echo, &tail)
+		testing.expect_value(t, result, Desktop_Election.Attached if drift == 0 || drift == 5 else .Refused)
+		testing.expect(t, tail.client_confirm_ready.entry == 1 && tail.client_confirm_ready.value == ready)
+		testing.expect(t, (tail.client_confirm_chain.entry != 0) == (drift != 1 && drift != 2))
+		testing.expect(t, (tail.client_confirm_live.entry != 0) == (drift == 0 || drift == 4 || drift == 5))
+		if drift == 4 {testing.expect(t, !tail.client_confirm_live.value && tail.client_confirm_live.operand == request.expiry)}
+	}
+}
+
+@(test)
+deskproof_owner_bad_decode_still_retires :: proc(t: ^testing.T) {
+	path: link.Path
+	if !testing.expect(t, owner_test_home(&path)) {return}
+	h := owner_history(owner_path_text(&path), true)
+	defer {
+		errors, live := owner_cleanup(&h)
+		testing.expect(t, errors == 0 && live == 0)
+		testing.expect(t, os.remove_all(h.home) == nil)
+	}
+	if !owner_test_boot(t, &h) {return}
+	// A stable private OPEN whose framing cannot be decoded.
+	bad: [RECORD_SIZE]u8
+	if !testing.expect(t, publish_record(h.dir, OPEN_FILE, bad[:])) {return}
+	if !testing.expect(t, owner_begin_poll(&h)) {return}
+	if !testing.expect(t, owner_drain(&h, true).status == .Observed) {return}
+	if !testing.expect(t, owner_rename_step(&h).result == .Renamed) {return}
+	cut: Owner_Cut
+	request, status := poll_read(h.o, &cut)
+	claimed, ok := poll_consume(h.o, h.captured, request, status, &cut)
+	testing.expect(t, status == .Unsafe && !claimed && ok &&
+		cut.process_read.completed < cut.process_retire.entry && cut.process_retire.value &&
+		cut.claim_live.entry == 0 && cut.rotation_publish.entry == 0)
+	st: posix.stat_t
+	testing.expect_value(t, file_at(h.dir, PROCESS_FILE, &st), File_State.Missing)
+}
+
+@(test)
+deskproof_owner_split_stale_open_preserves_wire :: proc(t: ^testing.T) {
+	path: link.Path
+	if !testing.expect(t, owner_test_home(&path)) {return}
+	h := owner_history(owner_path_text(&path), true)
+	defer {
+		errors, live := owner_cleanup(&h)
+		testing.expect(t, errors == 0 && live == 0)
+		testing.expect(t, os.remove_all(h.home) == nil)
+	}
+	if !owner_test_boot(t, &h) {return}
+	if !testing.expect(t, owner_dispatch(&h, .Submit, 0).result == .Submitted) {return}
+	before, stable := owner_names(&h)
+	if !testing.expect(t, stable && before[3].state == .Private) {return}
+	for profile in ([2]i64{2, 1}) {
+		if !testing.expect(t, owner_dispatch(&h, .Select, profile).result == .Selected) {return}
+	}
+	ready := owner_dispatch(&h, .Ready, 1)
+	after, seen := owner_names(&h)
+	if !testing.expect(t, ready.result == .Ready && seen && after[3] == before[3] &&
+	   after[1].state == .Missing && after[2].state == .Missing && h.probe.open_stat.entry == 0 &&
+	   h.o.ready.stamp.selection_generation == 3 && h.frozen.stamp.selection_generation == 1) {return}
+	if !testing.expect(t, owner_dispatch(&h, .Rename_Open, 0).result == .Renamed) {return}
+	moved, measured := owner_names(&h)
+	if !testing.expect(t, measured && moved[1] == before[3] && moved[3].state == .Missing) {return}
+	step := owner_dispatch(&h, .Read_Process, 0)
+	if !testing.expect(t, step.result == .Read && step.input == h.submitted_wire) {return}
+	step = owner_dispatch(&h, .Consume, 0)
+	if !testing.expect(t, step.result == .Refused && step.arg == 1 &&
+		h.probe.process_retire.value && h.probe.claim_live.entry == 0) {return}
+	step = owner_dispatch(&h, .Deliver, 1)
+	testing.expect(t, step.result == .Refused && !step.called && h.o.pending == {} && h.o.accepted == {})
+}
