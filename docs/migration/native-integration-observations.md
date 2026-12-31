@@ -123,3 +123,55 @@ All remaining model, replay and final integration obligations stay open.
 The integrated Odin safety scan covered 3,720 files with zero findings.
 All seven safety controls passed. Check-mode validation covered 1,087
 files and 1,587 compiler commands, with 16 contract cases and 32 controls.
+
+## Native X and affected CLI tests on 2027-01-01
+
+The integrated source through `50c5bd8ee` retains separate results for
+the ordinary journey, the isolated primitive and the model. A result in
+one column cannot grant acceptance in another.
+
+| Observation | Pinned work | Outcome |
+| --- | --- | --- |
+| Candidate journey | `b3152c8b`, `xgate3.log` | All ten selected X cases completed, including unrestricted contention, attached calls, framing, descriptor, oracle and audit checks. The earlier `xgate2` failure remains on record. |
+| Darwin primitive | `e084071e`, `xphys3.log` | All 28 candidate pairs passed, including both orientations of the reversed holder and both removals before lookup. One of 24 original pairs failed. The aggregate process correctly exited 1. |
+| Trace reader | `bb8bf397`, `xitf-native1.log` | The reader accepted 33 directed and 1,000 seeded traces, 12,981 post-states in all. Nine reader controls passed. Native replay against each corresponding observation is still required. |
+
+In original pair 013, role 1 reported errno 2 from the original creation
+operation. A failed open cannot establish Busy. The retained comparison
+has result digest
+`fe09abb14f09e469a195885fe36adcfbd5d18854d9b5dc32d18242bf3b72d491`.
+The previous `xphys2` run also exposed a parent checkpoint comparison
+between tuples of different lengths. The corrected parent checks all
+three trailing zeros. Eight reader controls passed. The new comparison used the original four
+helper images. Earlier artifacts remain unchanged. The independent
+reviews accepted these scoped observations. Both original full searches
+for X submission safety reached the time limit. They have no verdict.
+
+The 15 failures in the earlier command run were checked at the applicable
+boundaries. The event relay, input readers, origins and output sink
+completed with their designated local harnesses in `gmpp-relay1.log`,
+`gmpp-chat1.log`, `gmpp-origin1.log` and `gmpp-send1.log`.
+The social CLI case passed in `gmp-gate2.log`. The private child now
+has explicit tests for exact dispatch, refusal as a service name and
+absence from public guides. The saved Instagram plan and subscription
+fixtures now satisfy the same validation as their production inputs.
+`cmd-cuts1.log` records all eight targeted tests at umask 022 and both
+fixture tests again at umask 077 on one unchanged binary. The guide
+source, CLI and mutation checks passed 3, 343 and 18 cases respectively.
+The original aggregate failure remains recorded.
+
+The owner experiments on the original `46f01677` generation retained
+the first failing prefix and the last preimage independently. Case 31
+failed at client.native_cut on row 18 and closed cleanly on the 17-row
+preimage. Case 12 failed at rotation.publication on row 8 and closed on
+the seven-row preimage. The two retained capture digests are
+`3508d062a9d8170a55402265f8a28c69512fb9b9bdd0cceafe84bb0a31406dc5`
+and
+`e73f3f692b1c798b3d5852325c4cae88670de8a1bb9929264e266918b2e312a9`.
+They document the original divergence. Neither grants authority for the
+separate private failure experiments.
+
+Safety checked 3,738 Odin files, found zero issues and passed seven
+controls. Check-mode validation covered 1,111 files and 1,587 compiler
+commands. Integrated verification, fresh native replay and the final
+suite are still pending.
