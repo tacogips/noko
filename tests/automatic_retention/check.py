@@ -349,7 +349,7 @@ def ownership_and_protections(root, binary):
 def routes(root, binary):
     c = Case(root / "routes", binary)
     c.arm()
-    for args in (("workflow", "validate", c.file), ("workflow", "run", "--help"), ("run", "--help"),
+    for args in (("workflow", "validate", "--file", c.file), ("workflow", "run", "--help"), ("run", "--help"),
                  ("workflow", "run", "--http", "--help")):
         assert b"automatic retention" not in c.invoke(*args).stderr
     c.store.expect(deleted=False)
