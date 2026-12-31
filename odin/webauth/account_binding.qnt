@@ -194,10 +194,10 @@ module account_binding {
     noInput.with("op", "options").with("ceremonyId", id).with("kind", kind)
       .with("challenge", challengeFor(id)).with("route", optionsRoute(kind)).with("lease", carried)
       .with("inviteTime", if (kind == "register") deadline else "none")
-      .with("storeLock", if (kind == "register") locked else "none")
+      .with("storeLock", if (kind == "register") locked else "none").with("hostLock", "acquired")
 
   pure def optionsDecision(p: State, i: Input): Change =
-    if (not(ownerCurrent(p) and requestCurrent(p, i.lease))) unchanged(p, "authority_lost")
+    if (p.stopped or not(requestCurrent(p, i.lease))) unchanged(p, "authority_lost")
     else if (p.started.contains(identityOf(p, i.ceremonyId))) unchanged(p, "identity_used")
     else if (i.kind == "register" and i.storeLock != "acquired") unchanged(p, "store_unavailable")
     else if (i.kind == "register" and i.inviteTime == "clock_failure") unchanged(p, "clock_failure")
@@ -212,6 +212,7 @@ module account_binding {
   pure def takeInput(id: str, kind: str, carried: Lease, deadline: str): Input =
     noInput.with("op", "take").with("ceremonyId", id).with("kind", kind)
       .with("route", finishRoute(kind)).with("lease", carried).with("ceremonyTime", deadline)
+      .with("hostLock", "acquired")
 
   pure def takeDecision(p: State, i: Input): Change =
     val c = pending(p, i.ceremonyId)
@@ -234,7 +235,7 @@ module account_binding {
     noInput.with("op", "verify").with("ceremonyId", work.ceremonyId).with("kind", work.ceremony.kind)
       .with("route", finishRoute(work.ceremony.kind)).with("lease", work.ceremony.lease)
       .with("challenge", challengeArg).with("rawClass", raw)
-      .with("counter", if (work.ceremony.kind == "login") assertedArg else -1)
+      .with("counter", if (work.ceremony.kind == "login") assertedArg else -1).with("hostLock", "acquired")
 
   pure def verificationDecision(p: State, i: Input): Change =
     if (not(ownerCurrent(p))) refuseWork(p, "authority_lost")
@@ -262,8 +263,8 @@ module account_binding {
     if (already != 0 and mutation != "repeatCeremony") unchanged(p, "already_committed")
     else if (not(Set("checked", "committed").contains(work.phase))) unchanged(p, "unverified")
     else if (i.storeLock != "acquired") refuseWork(p, "store_unavailable")
-    else if (i.hostLock != "acquired" or not(ownerCurrent(p) and requestCurrent(p, i.lease)))
-      refuseWork(p, "authority_lost")
+    else if (i.hostLock != "acquired") refuseWork(p, "host_unavailable")
+    else if (not(ownerCurrent(p) and requestCurrent(p, i.lease))) refuseWork(p, "authority_lost")
     else if (i.ceremonyTime == "clock_failure" or i.inviteTime == "clock_failure") refuseWork(p, "clock_failure")
     else if (i.ceremonyTime != "before" and not(i.ceremonyTime == "equal" and mutation == "equalDeadline"))
       refuseWork(p, "expired_ceremony")
@@ -295,6 +296,7 @@ module account_binding {
   pure def reserveInput(work: Work, hash: str): Input =
     noInput.with("op", "reserve").with("ceremonyId", work.ceremonyId).with("kind", work.ceremony.kind)
       .with("route", finishRoute(work.ceremony.kind)).with("lease", work.ceremony.lease).with("hash", hash)
+      .with("hostLock", "acquired")
 
   pure def reserveDecision(p: State, i: Input, mutation: str): Change =
     if (not(ownerCurrent(p))) refuseWork(p, "authority_lost")
@@ -313,16 +315,18 @@ module account_binding {
       emit(cleared.with("highWater", identity).with("work", work), "reserved", "slot_reserved", slotFacts(p, i.hash))
     }
 
-  pure def insertInput(work: Work, population: str, clock: str, locked: str, fence: str, fault: str): Input =
+  pure def insertInput(work: Work, population: str, clock: str, store: str, database: str, fence: str, fault: str): Input =
     noInput.with("op", "insert").with("ceremonyId", work.ceremonyId).with("kind", work.ceremony.kind)
       .with("route", finishRoute(work.ceremony.kind)).with("lease", work.ceremony.lease)
       .with("hash", work.hash).with("population", population).with("sessionTime", clock)
-      .with("storeLock", "acquired").with("dbLock", locked).with("hostLock", fence).with("fault", fault)
+      .with("storeLock", store).with("dbLock", database).with("hostLock", fence).with("fault", fault)
 
   pure def insertDecision(p: State, i: Input): Change =
     if (i.sessionTime != "before") refuseWork(p, i.sessionTime)
+    else if (i.storeLock != "acquired") refuseWork(p, "store_unavailable")
     else if (i.dbLock != "acquired") refuseWork(p, "database_unavailable")
-    else if (i.hostLock != "acquired" or not(ownerCurrent(p))) refuseWork(p, "authority_lost")
+    else if (i.hostLock != "acquired") refuseWork(p, "host_unavailable")
+    else if (not(ownerCurrent(p))) refuseWork(p, "authority_lost")
     else if (not(sameKey(p.work.snapshot, p.subject))) refuseWork(p, "subject_changed")
     else if (i.population == "full") refuseWork(p, "database_full")
     else if (rowAt(p, i.hash) != "absent") refuseWork(p, "hash_conflict")
@@ -332,8 +336,9 @@ module account_binding {
       val binding = { phase: if (uncertain) "retired" else "provisional",
         hash: i.hash, kind: i.kind, lease: i.lease, subject: p.work.snapshot }
       val afterState = putRow(p, i.hash, "owned").with("slot", binding).with("work", noWork)
+      val facts = slotFacts(p, i.hash).with("verified", p.work.snapshot)
       emit(afterState, if (uncertain) "insert_uncertain" else "inserted",
-        if (uncertain) "insertion_debt" else "row_inserted", slotFacts(p, i.hash))
+        if (uncertain) "insertion_debt" else "row_inserted", facts)
     }
 
   pure def leaseVariant(carried: Lease, difference: str): Lease =
@@ -358,8 +363,9 @@ module account_binding {
     val facts = slotFacts(p, i.hash)
     if (p.slot.phase != "provisional" or p.slot.lease != i.lease) unchanged(p, "stale_delivery")
     else if (i.fault == "abort_clean") emit(eraseOwned(p), "aborted_clean", "row_deleted", facts)
+    else if (i.hostLock != "acquired") unchanged(p, "host_unavailable")
     else if (i.fault == "abort_busy" or i.fault == "release_failed" or i.sessionTime != "before" or
-        i.hostLock != "acquired" or not(ownerCurrent(p)) or not(sameKey(p.slot.subject, p.subject)))
+        not(ownerCurrent(p)) or not(sameKey(p.slot.subject, p.subject)))
       emit(retire(p), "cleanup_pending", "retired", facts)
     else if (i.fault == "pending") unchanged(p, "delivery_pending")
     else {
@@ -438,13 +444,16 @@ module account_binding {
   pure def cancelWork(p: State): State =
     p.with("ceremonyA", noCeremony).with("ceremonyB", noCeremony).with("work", noWork)
 
+  pure def latchOwnerLoss(p: State): Change =
+    val draining = cancelWork(p).with("stopped", true)
+    val projected = Set("live", "provisional").contains(p.slot.phase)
+    emit(if (projected) retire(draining) else draining, "authority_lost",
+      if (projected) "retired" else "none", slotFacts(p, p.slot.hash))
+
   pure def pinDecision(p: State, i: Input): Change =
     val sampled = p.with("owner", i.rawClass)
-    if (i.op == "observeOwner" and i.rawClass != "exact") {
-      val stopped = cancelWork(sampled).with("stopped", true)
-      val afterState = if (Set("live", "provisional").contains(p.slot.phase)) retire(stopped) else stopped
-      emit(afterState, "authority_lost", if (afterState.slot != p.slot) "retired" else "none", slotFacts(p, p.slot.hash))
-    } else unchanged(sampled, "owner_observed")
+    if (i.op == "observeOwner" and i.rawClass != "exact") latchOwnerLoss(sampled)
+    else unchanged(sampled, "owner_observed")
 
   pure def restartDecision(p: State): Change =
     val unmapped = if (p.slot.phase == "empty") p else putRow(p, p.slot.hash, "stranded")
@@ -470,8 +479,22 @@ module account_binding {
     if (not(samplesInvitation(p, i)) or i.inviteTime == "clock_failure") p
     else p.with("inviteAge", i.inviteTime)
 
+  // Options, take, verification and reservation include a checked authority
+  // observation. At the other cuts, earlier lock failures can prevent it.
+  pure def observesOwner(i: Input): bool =
+    i.hostLock == "acquired" and (
+      Set("take", "verify", "reserve", "deliver", "logout", "observeOwner").contains(i.op) or
+      (i.op == "options" and i.kind == "login") or
+      (i.storeLock == "acquired" and (
+        Set("options", "commit", "status", "eligibility").contains(i.op) or
+        (i.op == "insert" and i.dbLock == "acquired" and i.sessionTime == "before")
+      ))
+    )
+
   pure def decide(p: State, i: Input, mutation: str): Change =
-    if (i.op == "options") optionsDecision(sampleInvitationTime(p, i), i)
+    if (i.op == "replaceOwner" or i.op == "observeOwner") pinDecision(p, i)
+    else if (observesOwner(i) and p.owner != "exact") latchOwnerLoss(p)
+    else if (i.op == "options") optionsDecision(sampleInvitationTime(p, i), i)
     else if (i.op == "take") takeDecision(p, i)
     else if (i.op == "verify") verificationDecision(p, i)
     else if (i.op == "commit") commitDecision(sampleInvitationTime(p, i), i, mutation)
@@ -488,7 +511,6 @@ module account_binding {
       emit(p.with("registered", false).with("stored", subjectU).with("subject", subjectU),
         "enrolled_key_revoked", "external_revocation", noEvidence)
     else if (i.op == "inviteChanged") unchanged(p.with("invite", i.rawClass), "invite_observed")
-    else if (i.op == "replaceOwner" or i.op == "observeOwner") pinDecision(p, i)
     else if (i.op == "priorRow") emit(putRow(p, i.hash, i.rawClass), "prior_row", "external_row", noEvidence)
     else if (i.op == "restart") restartDecision(p)
     else unchanged(p, "idle")
@@ -502,7 +524,10 @@ module account_binding {
     val afterState = change.after
     val outcome = change.result
     val emitted = change.effect
-    val facts = change.observed
+    val facts = change.observed.with("stopped", p.stopped).with("owner",
+      if (not(observesOwner(cut))) change.observed.owner
+      else if (cut.op == "observeOwner") cut.rawClass
+      else p.owner)
     all {
       not(samplesInvitation(p, cut)) or invitationTimeAtLeast(p.inviteAge, cut.inviteTime),
       s' = afterState,
@@ -533,9 +558,9 @@ module account_binding {
     applyInput(reserveInput(s.work, hash), mutation),
   }
 
-  action insertRow(population: str, clock: str, locked: str, fence: str, fault: str): bool = all {
+  action insertRow(population: str, clock: str, store: str, database: str, fence: str, fault: str): bool = all {
     s.work.phase == "reserved",
-    applyInput(insertInput(s.work, population, clock, locked, fence, fault), "none"),
+    applyInput(insertInput(s.work, population, clock, store, database, fence, fault), "none"),
   }
 
   action deliver(carried: Lease, delivery: str, clock: str, fence: str): bool = all {
@@ -567,7 +592,8 @@ module account_binding {
     applyInput(noInput.with("op", "inviteChanged").with("rawClass", field), "none")
 
   action sampleOwner(op: str, pins: str): bool =
-    applyInput(noInput.with("op", op).with("rawClass", pins), "none")
+    applyInput(noInput.with("op", op).with("rawClass", pins)
+      .with("hostLock", if (op == "observeOwner") "acquired" else "none"), "none")
 
   action observeExistingRow(rowKind: str): bool = all {
     s.started == Set(),
@@ -595,6 +621,8 @@ module account_binding {
       s.stopped,
       any {
         idleCut,
+        ownerStep,
+        optionsStep,
         deletionStep,
         crashRestart,
       },
@@ -674,25 +702,29 @@ module account_binding {
   action insertionStep: bool = any {
     {
       nondet population = populations.oneOf()
-      insertRow(population, "before", "acquired", "acquired", "confirmed")
+      insertRow(population, "before", "acquired", "acquired", "acquired", "confirmed")
     },
     {
       nondet clock = Set("clock_failure", "ttl_overflow").oneOf()
-      insertRow("room", clock, "acquired", "acquired", "confirmed")
+      insertRow("room", clock, "acquired", "acquired", "acquired", "confirmed")
     },
     {
-      nondet locked = Set("busy", "uncertain").oneOf()
-      insertRow("room", "before", locked, "acquired", "confirmed")
+      nondet store = Set("busy", "uncertain").oneOf()
+      insertRow("room", "before", store, "acquired", "acquired", "confirmed")
+    },
+    {
+      nondet database = Set("busy", "uncertain").oneOf()
+      insertRow("room", "before", "acquired", database, "acquired", "confirmed")
     },
     {
       nondet fence = Set("busy", "uncertain").oneOf()
-      insertRow("room", "before", "acquired", fence, "confirmed")
+      insertRow("room", "before", "acquired", "acquired", fence, "confirmed")
     },
     {
       nondet fault = Set("failed", "uncertain").oneOf()
-      insertRow("room", "before", "acquired", "acquired", fault)
+      insertRow("room", "before", "acquired", "acquired", "acquired", fault)
     },
-    insertRow("full", "ttl_overflow", "busy", "uncertain", "failed"),
+    insertRow("full", "ttl_overflow", "acquired", "busy", "uncertain", "failed"),
   }
 
   action deliveryStep: bool = any {
@@ -772,6 +804,12 @@ module account_binding {
     deleteRow(hash, deletion, "none")
   }
 
+  action ownerStep: bool = {
+    nondet op = Set("replaceOwner", "observeOwner").oneOf()
+    nondet pins = pinClasses.oneOf()
+    sampleOwner(op, pins)
+  }
+
   action externalStep: bool = any {
     {
       nondet field = subjectChanges.oneOf()
@@ -782,11 +820,7 @@ module account_binding {
       nondet field = inviteChanges.oneOf()
       sampleInvite(field)
     },
-    {
-      nondet op = Set("replaceOwner", "observeOwner").oneOf()
-      nondet pins = pinClasses.oneOf()
-      sampleOwner(op, pins)
-    },
+    ownerStep,
   }
 
   val didCommit = Set("enrolled", "counter_committed").contains(effect)
@@ -867,6 +901,10 @@ module account_binding {
     Set("row_inserted", "insertion_debt").contains(effect) implies and {
       observed.slot.phase == "empty",
       observed.row == "absent",
+      observed.owner == "exact",
+      not(observed.stopped),
+      inp.sessionTime == "before",
+      sameKey(observed.verified, observed.liveSubject),
       inp.lease.slotId > 0,
       s.committed.contains(identityOf(s, inp.ceremonyId)),
       inp.population != "full",
@@ -890,11 +928,19 @@ module account_binding {
     s.slot.phase == "live",
   }
 
+  val authorityLossSafe = and {
+    (observed.stopped and inp.op != "restart") implies s.stopped,
+    (not(observed.stopped) and s.stopped) implies inp.hostLock == "acquired",
+    (inp.hostLock == "acquired" and Set("replaced", "missing", "uncertain").contains(observed.owner)) implies
+      (s.stopped and result == "authority_lost"),
+    s.stopped implies (s.ceremonyA == noCeremony and s.ceremonyB == noCeremony and s.work == noWork),
+  }
+
   val safe = and {
     repeatCeremonySafe, doubleRedeemSafe, equalDeadlineSafe, equalInvitationSafe,
     changedSubjectSafe, staleCountSafe, cookieReentrySafe, registerLoginSafe,
     reuseSlotSafe, wrapSlotSafe, evictLiveSafe, reviveLogoutSafe,
-    committedAfterTake, ownedRows, deliveryBeforeActivation,
+    committedAfterTake, ownedRows, deliveryBeforeActivation, authorityLossSafe,
     s.highWater >= 0 and s.highWater <= 2,
     not(s.stopped) or not(Set("provisional", "live").contains(s.slot.phase)),
   }
@@ -909,7 +955,7 @@ module account_binding {
 
   action commitOK(mutation: str): bool = commitFinish("before", "before", "acquired", "acquired", mutation)
 
-  action insertOK: bool = insertRow("room", "before", "acquired", "acquired", "confirmed")
+  action insertOK: bool = insertRow("room", "before", "acquired", "acquired", "acquired", "confirmed")
   action deliverOK: bool = deliver(s.slot.lease, "complete", "before", "acquired")
   action abortClean: bool = deliver(s.slot.lease, "abort_clean", "before", "acquired")
   action probeOK(carried: Lease, mutation: str): bool = probeEligibility(carried, "before", "acquired", "acquired", mutation)
@@ -990,6 +1036,17 @@ module account_binding {
   run equalCommit_run = checkedAssertion
     .then(commitFinish("equal", "before", "acquired", "acquired", "none"))
     .expect(result == "expired_ceremony" and s.committed == Set() and safe)
+    .then(committedFinish("B", "login", 0))
+    .then(reserveSlot("hashA", "none")).expect(result == "reserved" and safe)
+    .then(insertRow("room", "ttl_overflow", "acquired", "acquired", "acquired", "confirmed"))
+    .expect(result == "ttl_overflow" and effect == "none" and s.rowA == "absent" and s.slot == noSlot and safe)
+    .then(crashRestart).expect(s.incarnation == 2 and safe)
+    .then(committedFinish("A", "login", 0))
+    .then(reserveSlot("hashA", "none")).expect(result == "reserved" and safe)
+    .then(sampleOwner("replaceOwner", "missing")).expect(not(s.stopped) and safe)
+    .then(insertOK)
+    .expect(result == "authority_lost" and observed.owner == "missing" and s.stopped and
+      effect == "none" and s.work == noWork and s.rowA == "absent" and s.slot == noSlot and safe)
 
   run expiredInvite_run = checkedRegistration
     .then(commitFinish("before", "after", "acquired", "acquired", "none"))
@@ -997,16 +1054,32 @@ module account_binding {
 
   run changedOwner_run = checkedAssertion
     .then(sampleOwner("replaceOwner", "replaced")).expect(s.owner == "replaced" and safe)
-    .then(commitOK("none")).expect(result == "authority_lost" and s.committed == Set() and safe)
-    .then(sampleOwner("replaceOwner", "exact")).expect(not(s.stopped) and safe)
-    .then(optionsOK("B", "login")).expect(result == "pending" and safe)
+    .then(commitOK("none"))
+    .expect(result == "authority_lost" and observed.owner == "replaced" and s.stopped and
+      s.work == noWork and s.committed == Set() and safe)
+    .then(sampleOwner("replaceOwner", "exact")).expect(s.owner == "exact" and s.stopped and safe)
+    .then(optionsOK("B", "login")).expect(result == "authority_lost" and effect == "none" and safe)
     .then(sampleOwner("observeOwner", "missing"))
     .expect(s.stopped and s.ceremonyB == noCeremony and effect == "none" and safe)
     .then(idleCut).expect(s.stopped and effect == "none" and safe)
+    .then(crashRestart).expect(s.incarnation == 2 and not(s.stopped) and safe)
+    .then(checkedFinish("A", "login", 0)).then(optionsOK("B", "login")).expect(result == "pending" and safe)
+    .then(sampleOwner("replaceOwner", "replaced")).expect(s.owner == "replaced" and safe)
+    .then(commitFinish("before", "before", "acquired", "busy", "none"))
+    .expect(result == "host_unavailable" and effect == "none" and observed.owner == "none" and
+      not(s.stopped) and s.work == noWork and s.ceremonyB.kind == "login" and safe)
+    .then(sampleOwner("replaceOwner", "exact"))
+    .expect(not(s.stopped) and s.ceremonyB.kind == "login" and safe)
+    .then(takeOK("B", "login")).expect(result == "taken" and safe)
 
   run changedKey_run = checkedAssertion.then(sampleSubject("key_bytes"))
     .expect(s.work.snapshot.keyBytes == "K" and s.subject.keyBytes == "L" and safe)
     .then(commitOK("none")).expect(result == "subject_changed" and s.committed == Set() and safe)
+    .then(committedFinish("B", "login", 0))
+    .then(reserveSlot("hashA", "none")).expect(result == "reserved" and safe)
+    .then(sampleSubject("exact")).expect(s.work.snapshot.keyBytes == "L" and s.subject.keyBytes == "K" and safe)
+    .then(insertOK)
+    .expect(result == "subject_changed" and effect == "none" and s.rowA == "absent" and s.slot == noSlot and safe)
 
   run zeroCounter_run = checkedAssertion.then(commitOK("none"))
     .expect(effect == "counter_committed" and observed.liveSubject.counter == 0 and s.subject.counter == 0 and safe)
@@ -1027,6 +1100,12 @@ module account_binding {
     .then(probeOK(s.slot.lease, "none")).expect(result == "successor_eligible" and safe)
     .then(committedFinish("B", "login", 0)).expect(s.slot.hash == "hashA" and safe)
     .then(reserveSlot("hashB", "none")).expect(result == "slot_full" and safe)
+    .then(sampleOwner("replaceOwner", "replaced")).expect(not(s.stopped) and s.slot.phase == "live" and safe)
+    .then(logout("hashA", "busy"))
+    .expect(result == "unavailable" and effect == "none" and not(s.stopped) and s.slot.phase == "live" and safe)
+    .then(statusOK("hashA", "none"))
+    .expect(result == "authority_lost" and effect == "retired" and observed.slot.phase == "live" and
+      s.stopped and s.slot.phase == "retired" and s.rowA == "owned" and safe)
 
   run registerOnly_run = registeredA.then(statusOK("hashA", "none"))
     .expect(result == "mapped" and safe)
@@ -1037,12 +1116,22 @@ module account_binding {
     .then(committedFinish("A", "login", 0))
     .then(reserveSlot("hashB", "none")).expect(result == "reserved" and safe)
     .then(insertOK).expect(result == "hash_conflict" and s.rowB == "prior" and safe)
+    .then(committedFinish("B", "login", 0))
+    .then(reserveSlot("hashA", "none")).expect(result == "reserved" and safe)
+    .then(insertRow("room", "before", "uncertain", "acquired", "acquired", "confirmed"))
+    .expect(result == "store_unavailable" and inp.storeLock == "uncertain" and observed.owner == "none" and
+      effect == "none" and not(s.stopped) and s.rowA == "absent" and s.rowB == "prior" and s.slot == noSlot and safe)
 
   run fullDatabase_run = init.then(loadPriorRow).expect(s.rowB == "prior")
     .then(committedFinish("A", "login", 0))
     .then(reserveSlot("hashA", "none")).expect(result == "reserved" and safe)
-    .then(insertRow("full", "before", "acquired", "acquired", "confirmed"))
+    .then(insertRow("full", "before", "acquired", "acquired", "acquired", "confirmed"))
     .expect(result == "database_full" and s.rowA == "absent" and s.rowB == "prior" and safe)
+    .then(committedFinish("B", "login", 0))
+    .then(reserveSlot("hashA", "none")).expect(result == "reserved" and safe)
+    .then(insertRow("room", "before", "busy", "acquired", "acquired", "confirmed"))
+    .expect(result == "store_unavailable" and inp.storeLock == "busy" and observed.owner == "none" and
+      effect == "none" and not(s.stopped) and s.rowA == "absent" and s.rowB == "prior" and s.slot == noSlot and safe)
 
   run exhaustedSlot_run = thirdCommit.then(reserveSlot("hashA", "none"))
     .expect(result == "slot_exhausted" and s.highWater == 2 and s.slot == noSlot and safe)
@@ -1055,6 +1144,10 @@ module account_binding {
   run deleteConfirmed_run = loginA.then(retireAndDelete)
     .expect(effect == "cookie_cleared" and s.rowA == "absent" and s.highWater == 1 and safe)
     .then(statusOK("hashA", "none")).expect(result == "signed_out" and safe)
+    .then(committedFinish("B", "login", 0)).then(insertedFinish("hashB"))
+    .then(deliver(s.slot.lease, "complete", "before", "busy"))
+    .expect(result == "host_unavailable" and effect == "none" and not(s.stopped) and s.slot.phase == "provisional" and safe)
+    .then(deliverOK).expect(effect == "activated" and safe)
 
   run deleteFailed_run = loginA.then(logoutOK).expect(s.slot.phase == "retired" and safe)
     .then(deleteRow("hashA", "failed", "none"))
@@ -1073,6 +1166,11 @@ module account_binding {
     .then(statusOK("hashA", "none")).expect(result == "signed_out" and safe)
     .then(deleteRow("hashA", "confirmed", "none"))
     .expect(result == "signed_out" and s.rowA == "absent" and s.rowB == "prior" and safe)
+    .then(committedFinish("A", "login", 0))
+    .then(reserveSlot("hashA", "none")).expect(result == "reserved" and safe)
+    .then(insertRow("room", "before", "acquired", "acquired", "acquired", "uncertain"))
+    .expect(result == "insert_uncertain" and effect == "insertion_debt" and
+      s.slot.phase == "retired" and s.rowA == "owned" and s.rowB == "prior" and safe)
 
   run issueBeforeCommit_disabled = checkedAssertion.then(reserveSlot("hashA", "none").fail())
   run promoteEmpty_disabled = init.then(deliverOK.fail())
