@@ -9,7 +9,13 @@ Remote_Operation :: enum u8 {
 }
 
 REMOTE_OPERATIONS := [Remote_Operation]string{
-	"", "getUpdates", "channel.messages", "conversations.history", "sync", "relay.stream", "relay.verify",
+	.None = "",
+	.Telegram_Updates = "getUpdates",
+	.Discord_Messages = "channel.messages",
+	.Slack_History = "conversations.history",
+	.Matrix_Sync = "sync",
+	.Relay_Stream = "relay.stream",
+	.Relay_Verify = "relay.verify",
 }
 
 Remote_Descriptor :: struct {
