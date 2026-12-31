@@ -503,3 +503,29 @@ The [stage copy design](desktop-image-copy.md) was added at `493feab0f`.
 Private copy, active authorization, supervised tools, launcher and all
 external release evidence remain separate. No credential, signing,
 publication or final suite operation was performed here.
+
+## Locked release source and private copy on 2027-01-01
+
+In the [copy design](desktop-image-copy.md), the first two increments
+retain the original source witness across locked reads, create private
+objects and contain only the objects with proven ownership. The original
+test sources failed to compile at `36e2ce532`. Revised tests at
+`750327bd3` passed all 30 local and 64 native tests (`imsrl2.log`,
+`imsrn2.log`). The first copy fixture truncated its Mach-O bytes. Keeping
+the full image in that fixture at `a0afa19a4` made all 67 native tests
+pass without changing the image predicate (`imscopy2.log`).
+
+Integration at `817560d4d` matched all eight independently reviewed
+source files byte for byte. The two dependency closures were unchanged
+(`imjoin67a.log`, `ideps67a.log`, `iloc67a.log`). All 72 combined native
+tests passed with memory tracking (`imsource67a.log`). Safety reported
+zero findings in 3,833 files and all seven controls passed. Check modes
+passed for 1,588 compiler commands in 1,140 files (`safety67a.log`,
+`modes67a.log`). The separate offline [final record reader](../../tests/desktop_image/offline_final_records.py)
+at `5d9b319ac` passed 11 tests (`imfinal1.log`) for synthetic approved
+inputs, complete manifest, checksum and cask bytes.
+
+The [approval protocol](desktop-image-approval-protocol.md) is a design
+for a separate model. This evidence gives no verdict on that protocol,
+independent readback, supervised tool execution, active authorization,
+binary-only installation, signing or the final integration suite.
