@@ -91,12 +91,44 @@ x_integration_local_dispatch_requires_owner_policy :: proc(t: ^testing.T) {
 		forged.related = []Related_Right{{spec.secondary_right(.Digest_Read_State), "offline"}}
 		code, result = execute(&env, forged, out[:], a)
 		testing.expect(t, code == 2 && result.written == 0)
-		input := `{"options":{"mode":"lookup","ids":[]},"context":{"tag":"offline"}}`
+		input := `{"options":{"mode":"lookup","expectedAccount":"9","expectedHandle":"owner","ids":[]},"context":{"tag":"offline"}}`
 		collection, checked := cli_parse({"collect", "--account", "offline", "--grant", "collect", "--select", "payload"},
 			transmute([]u8)input, a)
 		if !testing.expect(t, checked) {return}
 		code, result = execute(&env, collection.command, out[:], a)
 		testing.expect(t, code == 0 && result.category == .Complete && strings.contains(string(out[:result.written]), `"tag":"offline"`))
+	})
+}
+
+@(test)
+x_integration_digest_invalid_clock_cannot_plan_persistence :: proc(t: ^testing.T) {
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena, context.allocator, context.allocator)
+	defer mem.dynamic_arena_destroy(&arena)
+	digest_test_dir(t, mem.dynamic_arena_allocator(&arena), proc(t: ^testing.T, a: mem.Allocator, root: File_Root) {
+		path, joined := strings.concatenate({root.path, "/cursor.json"}, a)
+		if !testing.expect(t, joined == nil) {return}
+		policy, encoded := strings.concatenate({
+			`{"version":"1","rights":["digest","digest.persist-state"],"root":"`, root.path,
+			`","stateFile":"cursor.json","fileBytes":4096,"inputBytes":4096,"outputBytes":4096,"seconds":30}`}, a)
+		if !testing.expect(t, encoded == nil &&
+			journal.create_once(root.root, "x-local-offline.json", transmute([]u8)policy) == .Durable) {return}
+		key: soc.Digest
+		defer mem.zero_explicit(&key, size_of(key))
+		if !testing.expect(t, open_key(root.root, true, &key)) {return}
+		env := integration_test_env(root.root, &key)
+		cmd, parsed := digest_test_command(.Persist_State, `{"operation":"persist-state","nowIso":"bad-date"}`, path, a)
+		if !testing.expect(t, parsed) {return}
+		out: [2048]u8
+		code, result := execute(&env, cmd, out[:], a)
+		testing.expect(t, code == 2 && result.category == .Invalid && result.intent == {} &&
+			result.written == 0 && !result.durable)
+
+		cmd.origin, cmd.credential = .X, .Bearer
+		code, result = execute(&env, cmd, out[:], a)
+		testing.expect(t, code == 2 && result.category == .Denied && result.written == 0)
+		stat: posix.stat_t
+		testing.expect(t, posix.fstatat(root.root, "cursor.json", &stat, {.SYMLINK_NOFOLLOW}) != .OK && posix.errno() == .ENOENT)
 	})
 }
 
@@ -142,57 +174,103 @@ x_integration_rules_authorizes_only_validation_wire :: proc(t: ^testing.T) {
 	})
 }
 
+@(private)
+INTEGRATION_IMAGE :: [97]u8{0 = 137, 1 = 80, 2 = 78, 3 = 71}
+
+@(private)
+integration_test_multipart_plan :: proc(t: ^testing.T, a: mem.Allocator, root: File_Root,
+                                       check: proc(^testing.T, mem.Allocator, File_Root, ^Environment, Command)) {
+	doc, joined := strings.concatenate({root.path, "/credentials"}, a)
+	if !testing.expect(t, joined == nil) {return}
+	store, opened := auth.open(doc, true)
+	if !testing.expect(t, opened == .Ok) {return}
+	defer auth.close(&store)
+	path, err := strings.concatenate({root.path, "/synthetic.png"}, a)
+	if !testing.expect(t, err == nil) {return}
+	fixture := INTEGRATION_IMAGE
+	if !testing.expect(t, journal.create_once(root.root, "synthetic.png", fixture[:]) == .Durable) {return}
+	key: soc.Digest
+	defer mem.zero_explicit(&key, size_of(key))
+	if !testing.expect(t, open_key(root.root, true, &key)) {return}
+	env := integration_test_env(root.root, &key)
+	accounts: sa.Env
+	if !testing.expect(t, integration_test_login(&accounts, &store, &env, spec.operation_right(.upload_media),
+		{""}, {"", root.path}, {request_bytes = 8192, file_bytes = 4096, response_bytes = WRITER_REPLY_BYTES,
+			requests = 1, seconds = 30})) {return}
+	args, assembled := strings.concatenate({`{"filePath":"`, path, `","mediaCategory":"tweet_image","additionalOwners":[]}`}, a)
+	if !testing.expect(t, assembled == nil) {return}
+	cmd, parsed := parse({"upload_media", "--account", "writer", "--grant", "upload_media", "--arguments", args,
+		"--select", "ok,id", "--read-grant", path, "--plan"}, a)
+	if !testing.expect(t, parsed) {return}
+	approval, valid := integration_test_approval(t, &env, cmd, a)
+	if !valid {return}
+	cmd.verb, cmd.approval = .Apply, approval
+	check(t, a, root, &env, cmd)
+}
+
 @(test)
 x_integration_multipart_snapshot_and_claim_fence :: proc(t: ^testing.T) {
 	arena: mem.Dynamic_Arena
 	mem.dynamic_arena_init(&arena, context.allocator, context.allocator)
 	defer mem.dynamic_arena_destroy(&arena)
 	digest_test_dir(t, mem.dynamic_arena_allocator(&arena), proc(t: ^testing.T, a: mem.Allocator, root: File_Root) {
-		doc, joined := strings.concatenate({root.path, "/credentials"}, a)
-		if !testing.expect(t, joined == nil) {return}
-		store, opened := auth.open(doc, true)
-		if !testing.expect(t, opened == .Ok) {return}
-		defer auth.close(&store)
-		path, err := strings.concatenate({root.path, "/synthetic.png"}, a)
-		if !testing.expect(t, err == nil) {return}
-		fixture := [97]u8{0 = 137, 1 = 80, 2 = 78, 3 = 71}
-		if !testing.expect(t, journal.create_once(root.root, "synthetic.png", fixture[:]) == .Durable) {return}
-		key: soc.Digest
-		defer mem.zero_explicit(&key, size_of(key))
-		if !testing.expect(t, open_key(root.root, true, &key)) {return}
-		env := integration_test_env(root.root, &key)
-		accounts: sa.Env
-		if !testing.expect(t, integration_test_login(&accounts, &store, &env, spec.operation_right(.upload_media),
-			{""}, {"", root.path}, {request_bytes = 8192, file_bytes = 4096, response_bytes = WRITER_REPLY_BYTES,
-				requests = 1, seconds = 30})) {return}
-		args, assembled := strings.concatenate({`{"filePath":"`, path, `","mediaCategory":"tweet_image","additionalOwners":[]}`}, a)
-		if !testing.expect(t, assembled == nil) {return}
-		cmd, parsed := parse({"upload_media", "--account", "writer", "--grant", "upload_media", "--arguments", args,
-			"--select", "ok,id", "--read-grant", path, "--plan"}, a)
-		if !testing.expect(t, parsed) {return}
-		approval, valid := integration_test_approval(t, &env, cmd, a)
-		if !valid {return}
-		probe: Writer_Offline_Probe
-		env.effects.user = &probe
-		env.effects.authorize = proc(user: rawptr, req: soc.Authorization) -> bool {
-			if req.http_authority == "" {return true}
-			p := cast(^Writer_Offline_Probe)user
-			p.wire_checks += 1
-			p.exact = req.method == .POST && req.http_authority == "api.x.com" &&
-				req.http_target == "/2/media/upload" && req.file_path == "synthetic.png" && req.wire != {}
-			return p.exact
-		}
-		env.effects.fault = proc(user: rawptr, point: soc.Fault, ordinal: u32) -> bool {
-			if point != .Before_Wire {return true}
-			if ordinal == 1 {(cast(^Writer_Offline_Probe)user).stopped += 1}
-			return false
-		}
-		cmd.verb, cmd.approval = .Apply, approval
-		out: [2048]u8
-		code, outcome := execute(&env, cmd, out[:], a)
-		testing.expect(t, code == 1 && outcome.category == .Unknown && probe.exact && probe.stopped == 1)
-		code, outcome = execute(&env, cmd, out[:], a)
-		testing.expect(t, code == 1 && outcome.category == .Unknown && probe.wire_checks == 1 && probe.stopped == 1)
+		integration_test_multipart_plan(t, a, root, proc(t: ^testing.T, a: mem.Allocator, _: File_Root, env: ^Environment, cmd: Command) {
+			probe: Writer_Offline_Probe
+			env.effects.user = &probe
+			defer env.effects.user = nil
+			env.effects.authorize = proc(user: rawptr, req: soc.Authorization) -> bool {
+				if req.http_authority == "" {return true}
+				p := cast(^Writer_Offline_Probe)user
+				p.wire_checks += 1
+				p.exact = req.method == .POST && req.http_authority == "api.x.com" &&
+					req.http_target == "/2/media/upload" && req.file_path == "synthetic.png" && req.wire != {}
+				return p.exact
+			}
+			env.effects.fault = proc(user: rawptr, point: soc.Fault, ordinal: u32) -> bool {
+				if point != .Before_Wire {return true}
+				if ordinal == 1 {(cast(^Writer_Offline_Probe)user).stopped += 1}
+				return false
+			}
+			out: [2048]u8
+			code, outcome := execute(env, cmd, out[:], a)
+			testing.expect(t, code == 1 && outcome.category == .Unknown && probe.exact && probe.stopped == 1)
+			code, outcome = execute(env, cmd, out[:], a)
+			testing.expect(t, code == 1 && outcome.category == .Unknown && probe.wire_checks == 1 && probe.stopped == 1)
+		})
+	})
+}
+
+@(test)
+x_integration_multipart_rejects_same_bytes_at_replaced_file :: proc(t: ^testing.T) {
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena, context.allocator, context.allocator)
+	defer mem.dynamic_arena_destroy(&arena)
+	digest_test_dir(t, mem.dynamic_arena_allocator(&arena), proc(t: ^testing.T, a: mem.Allocator, root: File_Root) {
+		integration_test_multipart_plan(t, a, root, proc(t: ^testing.T, a: mem.Allocator, root: File_Root, env: ^Environment, cmd: Command) {
+			fixture := INTEGRATION_IMAGE
+			if !testing.expect(t, journal.create_once(root.root, "replacement.png", fixture[:]) == .Durable) {return}
+			if !testing.expect(t, posix.renameat(root.root, "replacement.png", root.root, "synthetic.png") == .OK) {return}
+			// Reach the approved file read, then fail the authenticated plan
+			// comparison before consuming approval or approaching the wire.
+			probe: struct {inspected, attempted: bool}
+			env.effects.user = &probe
+			defer env.effects.user = nil
+			env.effects.authorize = proc(user: rawptr, req: soc.Authorization) -> bool {
+				p := cast(^struct {inspected, attempted: bool})user
+				if req.point == .Read && req.file_path != "" && req.file_path[0] == '/' {
+					p.inspected = true
+				}
+				return req.http_authority == ""
+			}
+			env.effects.fault = proc(user: rawptr, point: soc.Fault, _: u32) -> bool {
+				if point == .Before_Consume {(cast(^struct {inspected, attempted: bool})user).attempted = true}
+				return false
+			}
+			out: [2048]u8
+			code, outcome := execute(env, cmd, out[:], a)
+			testing.expect(t, code == 2 && outcome.category == .Denied && !outcome.durable)
+			testing.expect(t, probe.inspected && !probe.attempted)
+		})
 	})
 }
 
@@ -236,7 +314,7 @@ x_integration_empty_collection_cache_approval_stays_local :: proc(t: ^testing.T)
 		if !testing.expect(t, open_key(root.root, true, &key)) {return}
 		env := integration_test_env(root.root, &key)
 		env.origin, env.credential = .X, .Bearer
-		source := `{"options":{"mode":"lookup","ids":[]},"userCache":true}`
+		source := `{"options":{"mode":"lookup","expectedAccount":"9","expectedHandle":"owner","ids":[]},"userCache":true}`
 		cmd, parsed := parse_input({"collect", "--account", "offline", "--grant", "collect", "--select", "payload",
 			"--related-grant", "cache.author.read@offline", "--related-grant", "cache.author.write@offline",
 			"--read-grant", path, "--create-grant", path, "--plan"}, transmute([]u8)source, a)
@@ -289,8 +367,8 @@ x_integration_attachment_recovery_reopens_after_file_disappears :: proc(t: ^test
 		reader_scopes :: "tweet.read users.read"
 		writer := sa.Policy{version = 1, profile = .X_Writer, origin = .X, credential = .Bearer,
 			account = "writer", owner = "local", issuer = "https://api.x.com", subject = "9", client = "x-attachment-fixture",
-			scopes = writer_scopes, rights = {{18, "create_post"}, {54, "finalize_media_upload"},
-				{72, "upload_media"}, {73, "append_media_upload"}, {77, "media.initialize"}},
+			scopes = writer_scopes, rights = {{73, "append_media_upload"}, {18, "create_post"},
+				{54, "finalize_media_upload"}, {77, "media.initialize"}, {72, "upload_media"}},
 			targets = {""}, roots = {"", root.path},
 			limits = {request_bytes = 16384, response_bytes = 8*WRITER_REPLY_BYTES, file_bytes = 4096,
 				requests = 8, seconds = 30}}

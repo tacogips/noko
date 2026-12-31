@@ -200,21 +200,22 @@ local_digest_authorize :: proc(user: rawptr, check: Digest_Check) -> bool {
 
 @(private)
 local_digest_prepare :: proc(t: ^Local_Digest, env: ^Environment, cmd: Command,
-                             preview, launch: soc.Digest, a: mem.Allocator) -> bool {
+                             preview, launch: soc.Digest, a: mem.Allocator) -> soc.Category {
 	t.ctx.root.root, t.pin.root.root = -1, -1
 	if !local_dispatch_live(env) || env.effects.wall_seconds == nil || len(cmd.related) != 1 ||
-	   cmd.primary != spec.operation_right(.digest) {return false}
+	   cmd.primary != spec.operation_right(.digest) {return .Denied}
 	action := spec.Digest_Action.Persist_State
 	if cmd.verb != .Status {
-		if chosen, ok := cmd.operands.local.mode.(spec.Digest_Action); ok {action = chosen} else {return false}
+		if chosen, ok := cmd.operands.local.mode.(spec.Digest_Action); ok {action = chosen} else {return .Denied}
 	}
-	if !digest_action_matches(cmd, action) || !preflight_local_semantics(cmd, a) {return false}
+	if !digest_action_matches(cmd, action) {return .Denied}
+	if !preflight_local_semantics(cmd, a) {return .Invalid}
 	policy, allowed := local_policy_read(env.effects.dir, cmd.account, a)
 	if !allowed || !local_policy_allows(&policy, cmd.primary) ||
 	   !local_policy_allows(&policy, cmd.related[0].right) ||
 	   !local_pin_prepare(&t.pin, env, &policy, cmd, a) ||
-	   u64(len(t.pin.raw)) > policy.limits.request_bytes {return false}
-	if cmd.verb != .Status && !local_input_matches(.digest, cmd.operands.local, t.pin.raw, a) {return false}
+	   u64(len(t.pin.raw)) > policy.limits.request_bytes {return .Denied}
+	if cmd.verb != .Status && !local_input_matches(.digest, cmd.operands.local, t.pin.raw, a) {return .Denied}
 	t.env, t.policy, t.command = env, policy, cmd
 	t.ctx = {user = t, authorize = local_digest_authorize, wall_seconds = local_digest_wall,
 		live = local_digest_live, deadline = env.effects.deadline, owner = policy.owner, generation = policy.generation,
@@ -223,20 +224,20 @@ local_digest_prepare :: proc(t: ^Local_Digest, env: ^Environment, cmd: Command,
 		fault = env.digest_fault, fault_user = env.effects.user}
 	max_deadline := time.tick_add(time.tick_now(), time.Duration(policy.limits.seconds)*time.Second)
 	if time.tick_diff(max_deadline, t.ctx.deadline) > 0 {t.ctx.deadline = max_deadline}
-	if action != .Read_State && action != .Persist_State {return true}
-	if policy.root == "" || policy.limits.file_bytes == 0 {return false}
+	if action != .Read_State && action != .Persist_State {return .Complete}
+	if policy.root == "" || policy.limits.file_bytes == 0 {return .Denied}
 	expected, resolved := digest_resolve_storage(t.ctx.root, {}, policy.settings, a)
-	if !resolved || !digest_grant(cmd.read_grants, expected.grant) {return false}
+	if !resolved || !digest_grant(cmd.read_grants, expected.grant) {return .Denied}
 	t.path = expected.grant
 	fd := open_file_root(policy.root)
-	if fd < 0 {return false}
+	if fd < 0 {return .Denied}
 	t.ctx.root.root = fd
 	identity, ok := digest_fd_identity(fd)
-	if !ok || !journal.private_directory(fd) {return false}
+	if !ok || !journal.private_directory(fd) {return .Denied}
 	t.root_identity = identity
 	t.ctx.capability = {right = cmd.related[0].right, account = cmd.account, root = policy.root,
 		target = expected.target, limits = policy.limits, max_files = 1+u8(t.pin.identity != {}), generation = policy.generation}
-	return true
+	return .Complete
 }
 
 @(private)
@@ -247,10 +248,12 @@ local_digest_execute :: proc(env: ^Environment, cmd: Command, out: []u8, preview
 	defer mem.dynamic_arena_destroy(&arena)
 	scratch := mem.dynamic_arena_allocator(&arena)
 	t: Local_Digest
-	if !local_digest_prepare(&t, env, cmd, preview, launch, scratch) {
-		_ = local_pin_close(&t.pin)
-		if t.ctx.root.root >= 0 && posix.close(t.ctx.root.root) != .OK {return 1, {category = .Unsent}}
-		return 2, {category = .Denied}
+	prepared := local_digest_prepare(&t, env, cmd, preview, launch, scratch)
+	if prepared != .Complete {
+		pin_closed := local_pin_close(&t.pin)
+		root_closed := t.ctx.root.root < 0 || posix.close(t.ctx.root.root) == .OK
+		if !pin_closed || !root_closed {return 1, {category = .Unsent}}
+		return exit_code(prepared), {category = prepared}
 	}
 	max_bytes := int(t.policy.limits.response_bytes)
 	result: soc.Outcome
@@ -280,7 +283,7 @@ local_digest_execute :: proc(env: ^Environment, cmd: Command, out: []u8, preview
 local_digest_binding :: proc(env: ^Environment, command: Command, preview, launch: soc.Digest,
                               fresh: bool, a: mem.Allocator) -> (soc.Digest, bool) {
 	t: Local_Digest
-	ready := local_digest_prepare(&t, env, command, preview, launch, a)
+	ready := local_digest_prepare(&t, env, command, preview, launch, a) == .Complete
 	pin := Digest_Pin{t.pin.root, t.pin.identity}
 	pin_path := t.policy.input if t.pin.identity != {} else ""
 	valid := ready && command.verb == .Read

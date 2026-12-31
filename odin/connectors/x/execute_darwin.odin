@@ -309,6 +309,10 @@ authorize :: proc(user: rawptr, request: soc.Authorization) -> bool {
 	op := cast(^Operation)user
 	actor := op.actor.valid && request.access == op.actor_access
 	point := request.purpose if request.purpose != .Invalid else request.point
+	// The shared file inspector labels its digest read Preview, even while
+	// rechecking the source on Apply. This grants only the exact file read.
+	if op.media != nil && request.point == .Read && point == .Preview &&
+	   request.file_path != "" && request.http_authority == "" {point = .Read}
 	if actor {
 		if point != .Read && point != .Publish && point != .Before_Send {return false}
 	} else {
