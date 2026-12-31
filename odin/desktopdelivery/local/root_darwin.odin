@@ -53,6 +53,7 @@ workspace_authorize :: proc(workspace: ^Workspace, authority: Workspace_Authorit
 }
 Root :: struct {
 	directory: Directory,
+	installer: Install_Adapter,
 }
 
 @(private)
@@ -222,7 +223,9 @@ root_open :: proc(fd: posix.FD, expected: dd.Root_ID, workspace: ^Workspace) -> 
 
 root_close :: proc(root: ^Root) -> dd.Error {
 	if root == nil do return .None
-	return directory_close(&root.directory)
+	err := directory_close(&root.directory)
+	root^ = {}
+	return err
 }
 
 // Descriptor and identity borrow the owner and are refreshed on every call.
