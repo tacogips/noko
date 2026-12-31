@@ -522,7 +522,7 @@ valid_value :: proc(s: string) -> bool {
 }
 
 @(private)
-run :: proc(c: ^Client, r: Request, file: i32) -> (Response, Failure) {
+run :: proc(c: ^Client, r: Request, file: i32, signed: secret.Secret = nil) -> (Response, Failure) {
 	if !c.ready {return {}, {code = .Invalid_Request}}
 	limits, lok := normalize(r.limits)
 	if !lok || r.method < .GET || r.method > .PATCH {return {}, {code = .Invalid_Request}}
@@ -604,10 +604,21 @@ run :: proc(c: ^Client, r: Request, file: i32) -> (Response, Failure) {
 			if live {append(&fields, http.Field{credential.header, credential_value})}
 			if r.gzip {append(&fields, http.Field{"Accept-Encoding", "gzip"})}
 
+			wire_uri := url
+			signed_copy: []u8
+			if signed != nil {
+				variant, err := make([]u8, len(url) - 1 + len(secret.expose(signed)), c.allocator)
+				if err != nil {return fail(failure, .Memory, sent)}
+				signed_copy = variant
+				base := copy(variant, url[:len(url)-1])
+				copy(variant[base:], secret.expose(signed))
+				wire_uri = string(variant)
+			}
+			defer delete(signed_copy, c.allocator)
 			left := time.Duration(ctx.total_end - now)
 			req := http.Request {
 				method      = method,
-				uri         = url,
+				uri         = wire_uri,
 				headers     = fields[:],
 				source      = body,
 				allow_plain = true,

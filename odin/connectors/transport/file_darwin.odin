@@ -66,7 +66,8 @@ leads_to :: proc(dir: i32, name: cstring, want: Identity) -> bool {
 }
 
 @(private)
-part_create :: proc(p: ^Part, path: string, replace := false, probe: Save_Probe = {}) -> bool {
+part_create :: proc(p: ^Part, path: string, replace := false, probe: Save_Probe = {}, admission: Save_Admission = {}) -> bool {
+	p^ = {dir = -1, stage = -1, fd = -1, replace = replace}
 	slash := -1
 	for i in 0 ..< len(path) {
 		if path[i] == 0 {return false}
@@ -80,12 +81,12 @@ part_create :: proc(p: ^Part, path: string, replace := false, probe: Save_Probe 
 	copy(parent_z[:], parent)
 	directory := i32(posix.open(cstring(&parent_z[0]), {.DIRECTORY, .CLOEXEC}))
 	if directory < 0 {return false}
-	return part_create_owned(p, directory, leaf, replace, probe)
+	return part_create_owned(p, directory, leaf, replace, probe, admission)
 }
 
 // Takes ownership of the opened parent descriptor, including on failure.
 @(private)
-part_create_owned :: proc(p: ^Part, directory: i32, leaf: string, replace: bool, probe: Save_Probe) -> bool {
+part_create_owned :: proc(p: ^Part, directory: i32, leaf: string, replace: bool, probe: Save_Probe, admission: Save_Admission = {}) -> bool {
 	p^ = {dir = directory, stage = -1, fd = -1, replace = replace}
 	if len(leaf) == 0 || len(leaf) > PART_NAME_MAX || leaf == "." || leaf == ".." {
 		part_abort(p)
@@ -101,6 +102,10 @@ part_create_owned :: proc(p: ^Part, directory: i32, leaf: string, replace: bool,
 		cut := PART_NAME_MAX - 23
 		for cut > 0 && leaf[cut] & 0xc0 == 0x80 {cut -= 1}
 		stem = leaf[:cut]
+	}
+	if admission.allowed != nil && !admission.allowed(admission.ctx, p.dir) {
+		part_abort(p)
+		return false
 	}
 	copy(p.leaf[:], leaf)
 	s: posix.stat_t
@@ -232,9 +237,9 @@ part_publish :: proc(p: ^Part) -> bool {
 // Seals the part, gives it its name and syncs the folder. The result says how
 // far it came: only .Unsynced and .Ok leave the new file at the target.
 @(private)
-part_commit :: proc(p: ^Part, probe: Save_Probe = {}) -> Save_Result {
+part_commit :: proc(p: ^Part, probe: Save_Probe = {}, admission: Save_Admission = {}) -> Save_Result {
 	if !probe_passes(probe, .Close) || !part_seal(p) {return .Failed}
-	if !probe_passes(probe, .Publish) {return .Failed}
+	if !probe_passes(probe, .Publish) || admission.allowed != nil && !admission.allowed(admission.ctx, p.dir) {return .Failed}
 	if !part_publish(p) {return .Exists if posix.errno() == .EEXIST else .Failed}
 	if !probe_passes(probe, .Sync_Dir) || posix.fsync(posix.FD(p.dir)) != .OK {return .Unsynced}
 	return .Ok
