@@ -59,7 +59,7 @@ when journal.RACE_AUDIT {
 		return posix.FD(fd), true
 	}
 
-	race_read_control :: proc(control: ^Race_Control, inspect: bool) -> bool {
+	race_read_control :: proc(control: ^Race_Control, pin_only: bool) -> bool {
 		names := RACE_FD_ENV
 		for key in Race_FD {
 			value := posix.getenv(names[key])
@@ -84,7 +84,7 @@ when journal.RACE_AUDIT {
 		}
 		ready, release := control.fds[.Ready] != 0, control.fds[.Release] != 0
 		event, ticket, dir := control.fds[.Event] != 0, control.fds[.Ticket] != 0, control.fds[.Directory] != 0
-		if inspect {return dir && !event && !ticket && !ready && !release && control.hold == .None}
+		if pin_only {return dir && !event && !ticket && !ready && !release && control.hold == .None}
 		return event == ticket && ticket == dir &&
 			ready == release && release == (control.hold != .None) && (!ready || event)
 	}

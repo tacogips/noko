@@ -43,7 +43,8 @@ when journal.RACE_AUDIT {
 		transport_setup: transport.Test_Setup,
 	}
 
-	race_test_fixture :: proc(t: ^testing.T, run: proc(t: ^testing.T, fixture: ^Race_Test_Fixture, a: mem.Allocator)) {
+	race_test_fixture :: proc(t: ^testing.T, run: proc(t: ^testing.T, fixture: ^Race_Test_Fixture, a: mem.Allocator),
+	                         right_control := false) {
 		arena: mem.Dynamic_Arena
 		mem.dynamic_arena_init(&arena, context.allocator, context.allocator)
 		defer mem.dynamic_arena_destroy(&arena)
@@ -69,12 +70,15 @@ when journal.RACE_AUDIT {
 		env := sa.Env{store = &accounts, owner = "local", catalog = x.account_catalog,
 			scopes_allow = x.account_scopes_allow, now = now, gate = {live = live, active = live, deadline = deadline},
 			provider = {verify = verify}}
+		rights := [1]sa.Right{{sa.Operation(spec.ID.create_post), "create_post"}}
+		targets, roots := [1]string{""}, [1]string{""}
 		policy := sa.Policy{version = 1, profile = .X_Writer, origin = .X, credential = .Bearer,
 			account = "xw", owner = "local", issuer = "https://api.x.com", subject = "9",
 			client = "fixture", scopes = "tweet.read tweet.write users.read",
-			rights = {{sa.Operation(spec.ID.create_post), "create_post"}}, targets = {""}, roots = {""},
+			rights = rights[:], targets = targets[:], roots = roots[:],
 			// Match the native create_post plan's default 30000 ms timeout.
 			limits = {request_bytes = spec.MAX_DOCUMENT, response_bytes = spec.MAX_JSON_BYTES, requests = 1, seconds = 30}}
+		if right_control {policy = race_create_post_policy(rights[:], targets[:], roots[:])}
 		if !testing.expect_value(t, login_fixture_account(&env, policy, false), "") {return}
 		key: soc.Digest
 		defer mem.zero_explicit(&key, size_of(key))
