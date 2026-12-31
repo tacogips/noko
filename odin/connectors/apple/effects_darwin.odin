@@ -108,11 +108,21 @@ native_effect :: proc(ctx: rawptr, request: Effect_Request, allocator: mem.Alloc
 	staging_closed := staging_close(&run.stage)
 	home_closed := effect_close(&run.home_fd)
 	policy_closed := effect_close(&run.policy_fd)
+	clean := reaped && streams_closed && signaled && staging_closed && home_closed && policy_closed
+	read_release := request.op == .Notifications_List || request.op == .Notifications_Settings
+	release_status := Status.Ok
+	// The response is still private. Keep signals blocked during the final policy read.
+	when MUTANT != "apple_skip_read_release" {
+		if read_release && f.status == .Ok && clean {
+			release_status = effect_authorization(&run)
+		}
+	}
 	interrupted := stop_pending()
 	signals := [2]px.Signal{.SIGINT, .SIGTERM}
 	for signal in signals {
 		pending: px.sigset_t
 		if px.sigpending(&pending) == .OK && px.sigismember(&pending, signal) == 1 {
+			if read_release {interrupted = true}
 			single: px.sigset_t
 			_ = px.sigemptyset(&single)
 			_ = px.sigaddset(&single, signal)
@@ -121,11 +131,17 @@ native_effect :: proc(ctx: rawptr, request: Effect_Request, allocator: mem.Alloc
 		}
 	}
 	restored := px.pthread_sigmask(.SETMASK, &before, nil) == .NONE
-	if f.status == .Ok && (!reaped || !streams_closed || !signaled ||
-	   !staging_closed || !home_closed || !policy_closed || !restored || interrupted) {
-		f = effect_failure(.Native)
+	if f.status == .Ok {
+		if !clean || !restored || interrupted || (read_release && stop_pending()) {
+			f = effect_failure(.Native)
+		} else if release_status != .Ok {
+			f = effect_failure(release_status)
+		} else if read_release && time.tick_since(run.child.started) >= LIST_TIMEOUT {
+			f = effect_failure(.Timeout)
+		}
 	}
 	if f.status != .Ok {
+		if read_release && len(data) > 0 {crypto.zero_explicit(raw_data(data), len(data))}
 		f.untouched = !run.committed && !run.published
 		f.unreaped = !reaped
 		return nil, f
