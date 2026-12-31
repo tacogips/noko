@@ -44,3 +44,33 @@ The [approval clock](deskproof-approval-clock.md) checks and the
 successful foreground replay. Verify actual command admission, all
 required histories and the independent receipt and mutation checks
 before using either as evidence of completion.
+
+## Desktop replay after reservation and owner read changes
+
+The following observations cover the changes through `0b72330e` on
+2027-01-01. They supplement the earlier results. All three test modes
+used the December 2026 nightly and the unoptimized check profile.
+
+| Scope | Ordinary | AddressSanitizer | ThreadSanitizer |
+| --- | ---: | ---: | ---: |
+| Darwin handoff replay and transport | 29 | 29 | 29 |
+| Staged appservice owner controls | 14 | 14 | 14 |
+
+The handoff companion now records reservation effects on both sides
+of each call. The public serial ceiling and independent ticket completed.
+In the new run both private expiry witnesses first disagreed on
+`keyHeld` at step 10. The native code had released the key. Keep the
+earlier step 9 failure as well. A 21-row diagnostic prefix ended cleanly
+before queueing. It gives no verdict on the remaining calls or the two
+expiry witnesses.
+
+The [owner read change](deskproof-owner-prior-observation.md) keeps the
+logical terminal latch separate from physical calls. All 19 owner replay
+tests passed. The earlier private rotation and prior-record histories
+remain separate evidence. Acceptance requires their original inputs,
+observed terminal streams and negative controls. A failed capture remains
+part of the record after a repair.
+
+The integrated safety scan found zero issues in 3,712 files and passed
+all seven controls. The check-mode gate covered 1,079 files and 1,587
+compile commands. Final integration and release checks remain open.
