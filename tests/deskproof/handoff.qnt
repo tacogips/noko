@@ -12,7 +12,7 @@ module handoff {
                 blocked: bool, retryable: bool, reaped: bool, orphan: bool, peer: str,
                 reserved: bool, abandoned: bool, mkdir: bool, started: bool,
                 issued: int, winner: str, loss: str, status: str, physical: bool,
-                takenSerial: int, takenKey: int, offerKey: int, hubCounter: int, keyHeld: bool, sendCut: str,
+                takenSerial: int, takenKey: int, offerKey: int, hubCounter: int, keyHeld: bool, sendCut: str, fileSynced: bool,
                 childFailure: str, childResult: str, pid: int, birth: int, waited: str, elapsed: int, termSent: bool, killSent: bool }
   pure val MAX = 18446744073709551615
   pure val SERIAL_MAX = 72057594037927935
@@ -34,7 +34,7 @@ module handoff {
     uncertain: false, blocked: false, retryable: false, reaped: false, orphan: false, peer: "None",
     reserved: false, abandoned: false, mkdir: false, started: false, issued: 0,
     winner: "None", loss: "None", status: "Idle", physical: false,
-    takenSerial: 0, takenKey: 0, offerKey: 0, hubCounter: 0, keyHeld: false, sendCut: "None",
+    takenSerial: 0, takenKey: 0, offerKey: 0, hubCounter: 0, keyHeld: false, sendCut: "None", fileSynced: false,
     childFailure: "None", childResult: "None", pid: 0, birth: 0, waited: "None", elapsed: 0, termSent: false, killSent: false,
   }
   action init = all { s' = initial, dispatched' = true, last' = event("init", "", 0, A, "Idle") }
@@ -197,7 +197,7 @@ module handoff {
     all {
       s.phase == "Active", s.pending == "None", not(s.exited),
       (prep and s.child == "Intent") or (isReserved and s.child == "Reserved") or (kind == "Admitted" and not(instanceMode)),
-      s' = if (result == "Refused") s else s.with("pending", result).with("visible", false),
+      s' = if (result == "Refused") s else s.with("pending", result).with("visible", false).with("fileSynced", false),
       dispatched' = true,
       last' = event("frame", kind, key, s.actual, result),
     }
@@ -210,8 +210,11 @@ module handoff {
     val parentFailure = if (s.physical) "Requested" else failure
     all {
       s.phase == "Active", p != "None", s.durable == before, not(s.exited),
-      if (cut == "rename") not(s.visible) else if (cut == "directorySync") s.visible else true,
-      s' = if (cut == "rename") s.with("disk", p).with("visible", true)
+      if (cut == "fileSync") s.physical and not(s.fileSynced) and not(s.visible)
+      else if (cut == "rename") not(s.visible) and (not(s.physical) or s.fileSynced)
+      else if (cut == "directorySync") s.visible else true,
+      s' = if (cut == "fileSync") s.with("fileSynced", true)
+        else if (cut == "rename") s.with("disk", p).with("visible", true)
         else if (cut == "directorySync") s.with("durable", p).with("pending", "None").with("visible", false)
           .with("committed", p == "Acknowledged").with("status", if (p == "Acknowledged") "Committed" else s.status)
         else s.with("pending", "None").with("stop", true).with("blocked", p != "Prepared" or s.visible)
@@ -479,7 +482,7 @@ module handoff {
     launch(s.ticket, s.mode), launch(0, s.mode), spawn,
     frame("Prepare", s.ticket), frame("Reserved", s.ticket), frame("Admitted", s.ticket),
     frame("Prepare", 0), frame("Reserved", 0),
-    write("rename"), write("directorySync"), write("broken"), rejectWrite,
+    write("fileSync"), write("rename"), write("directorySync"), write("broken"), rejectWrite,
     queue("Prepared_Ack", false), queue("Start_Ack", false), flush, receive(s.ticket), receive(0), receive(if (s.ticket == 1) 2 else 1), reserve, competingReserve,
     start("mkdir"), start("start"),
     {
@@ -507,6 +510,7 @@ module handoff {
     s.physical implies ((s.offer == 0) == (s.offerKey == 0)),
     s.physical and s.phase == "Active" implies (s.pid != 0 and s.birth != 0),
     s.physical and s.reaped implies (s.pid == 0 and s.waited == "Exited"),
+    s.physical and s.visible implies s.fileSynced,
     s.childResult != "None" implies (s.physical and s.childResult == s.childFailure),
     s.termSent implies s.elapsed >= 1000,
     s.killSent implies s.elapsed >= 1900,
@@ -652,14 +656,14 @@ module handoff {
   run physical_competitor_before_lock_run = concurrentSpawn.then(competingReserve)
     .expect(last.result == "Reserve").then(enterKey)
     .expect(safe and last.result == "Stale" and not(s.keyHeld) and s.durable == "Intent" and s.issued == 0)
-  action lockedPrepare = enterKey.then(frame("Prepare", 1)).then(write("rename")).then(write("directorySync"))
+  action lockedPrepare = enterKey.then(frame("Prepare", 1)).then(write("fileSync")).then(write("rename")).then(write("directorySync"))
     .then(beforeQueue("Prepared_Ack")).expect(safe and s.ack == "None")
     .then(queue("Prepared_Ack", false)).then(flush).then(receive(1))
   run physical_competitor_while_locked_run = concurrentSpawn.then(lockedPrepare).then(competingReserve)
     .expect(safe and last.result == "Blocked" and s.nextSession == 1)
     .then(reserve).then(competingReserve).expect(safe and last.result == "Stale" and s.nextSession == 2)
   run physical_finish_before_stop_run = concurrentSpawn.then(lockedPrepare).then(reserve)
-    .then(frame("Reserved", 1)).then(write("rename")).then(write("directorySync")).then(beforeQueue("Start_Ack"))
+    .then(frame("Reserved", 1)).then(write("fileSync")).then(write("rename")).then(write("directorySync")).then(beforeQueue("Start_Ack"))
     .then(queue("Start_Ack", false)).then(flush).expect(safe and s.committed and not(s.mkdir))
     .then(receive(1)).then(start("mkdir")).then(start("start")).then(issue("exact", false))
     .then(finish("Completed", 1)).then(stop(1)).expect(safe and last.result == "Requested" and s.winner == "Completed")
@@ -676,7 +680,7 @@ module handoff {
     .expect(safe and s.takenSerial == SERIAL_MAX and s.ticket == 1)
 
   run physical_ack_queue_failure_run = concurrentSpawn.then(enterKey)
-    .then(frame("Prepare", 1)).then(write("rename")).then(write("directorySync")).then(beforeQueue("Prepared_Ack"))
+    .then(frame("Prepare", 1)).then(write("fileSync")).then(write("rename")).then(write("directorySync")).then(beforeQueue("Prepared_Ack"))
     .then(queueFailed).expect(safe and s.ack == "None" and s.durable == "Prepared"
       and s.status == "Requested" and s.childResult == "None" and not(s.reserved))
     .then(observeChildFailure).expect(safe and s.childResult == "AdmissionInterrupted")

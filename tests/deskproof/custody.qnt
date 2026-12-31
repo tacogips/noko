@@ -153,9 +153,11 @@ module custody {
     val ok = observed.control != nil and valid(observed.root) and observed.root.stamp != unused
     val inventoryRecord = blank.with("version", 3).with("node", observed.root)
       .with("sibling", observed.sibling).with("ready", members)
-    val outcome = if (ok) s.with("domain", "Installed").with("slot", "Installed").with("opened", true)
-      .with("installed", observed).with("destination", observed.root).with("installedSibling", observed.sibling)
-      .with("placement", [observed.root, nil]).with("stored", inventoryRecord)
+    val placed = s.with("domain", "Installed").with("slot", "Installed").with("opened", true)
+      .with("placement", [observed.root, nil])
+    val pinned = placed.with("installed", observed).with("destination", observed.root)
+      .with("installedSibling", observed.sibling)
+    val outcome = if (ok) pinned.with("stored", inventoryRecord)
       .with("exists", members.union(Set(9))).with("creations", 11) else s
     all {
       s.physical, s.stored == blank, not(s.applyTried),
