@@ -23,7 +23,6 @@ if [ "${cli%/*}" != "${worker%/*}" ] || [ "${worker##*/}" != noko-storage ] || [
     exit 2
 fi
 
-. scripts/check-modes.sh
 support=tests/native_completion/social
 suite=tests/socialnative
 # Normalize shell whitespace once. An explicitly empty selection is a usage error.

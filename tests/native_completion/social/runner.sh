@@ -1,4 +1,5 @@
 # Sourced by social.sh. Commands run in the foreground and each writes its own receipt.
+. scripts/check-modes.sh
 sandbox_profile() {
     "$python" -I -B - <<'PY'
 import json
