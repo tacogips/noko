@@ -123,12 +123,13 @@ carry_bundle :: proc(o: ^Owner, expected: Snapshot, prepared: ^Prepared_Revision
 
 @(private)
 compile_prepared :: proc(id: string, inputs: host.Inputs, prepared: ^Prepared_Revision, a: mem.Allocator) -> Error {
- plan, diagnostic, err := compile_content(id,prepared.bytes,prepared.body,inputs,a)
+ scratch: mem.Dynamic_Arena
+ mem.dynamic_arena_init(&scratch,a,a)
+ defer mem.dynamic_arena_destroy(&scratch)
+ definition, diagnostic, err := compile_definition(id,prepared.bytes,prepared.body,inputs,a,mem.dynamic_arena_allocator(&scratch))
  if diagnostic.code == .Out_Of_Memory { return .Out_Of_Memory }
  if err != .None { return err }
- defer fp.release(&plan)
- summary, ok := fp.summary(&plan)
- if !ok { return .Invalid_Input }
- prepared.revision, prepared.instance = content_digests(summary,prepared.body)
+ if definition.plan != nil { fp.release(&definition.plan) }
+ prepared.revision, prepared.instance = definition.revision, definition.instance
  return .None
 }

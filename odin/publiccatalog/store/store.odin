@@ -87,16 +87,11 @@ rights :: proc(caller: catalog.Caller) -> pc.Rights {
 // AUTHORITY/ID, the origin spelling every catalog host already uses.
 @(private)
 origin_of :: proc(authority: [16]u8, id: string, arena: mem.Allocator) -> (string, bool) {
- digits := "0123456789abcdef"
- text, err := make([]u8, 32 + 1 + len(id), arena)
+ text, err := make([]u8, 33 + len(id), arena)
  if err != nil { return "", false }
- for b, i in authority {
-  text[2*i] = digits[int(b >> 4)]
-  text[2*i+1] = digits[int(b & 15)]
- }
- text[32] = '/'
- copy(text[33:], id)
- return string(text), true
+ origin, ok := catalog.catalog_origin(authority,id,text)
+ if !ok { delete(text,arena); return "", false }
+ return origin, true
 }
 
 // AUTHORITY/ID/N.

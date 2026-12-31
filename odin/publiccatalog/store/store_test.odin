@@ -1,6 +1,8 @@
 #+test
 package publicstore
 
+import "core:crypto/sha2"
+import "core:mem"
 import "core:strings"
 import "core:sys/posix"
 import "core:testing"
@@ -304,4 +306,55 @@ public_store_delete_consolidation_refuses_a_held_fence_and_recovers :: proc(t: ^
  entries, listed = list(&c, {}, arena)
  testing.expect_value(t, listed, pc.Code.None)
  testing.expect_value(t, len(entries), 1)
+}
+
+@(test)
+public_store_registers_and_reopens_inbound_workers :: proc(t: ^testing.T) {
+ f: Fixture
+ defer fixture_close(&f)
+ if !fixture_open(t,&f) { return }
+ storage: mem.Dynamic_Arena
+ mem.dynamic_arena_init(&storage)
+ defer mem.dynamic_arena_destroy(&storage)
+ arena := mem.dynamic_arena_allocator(&storage)
+ c := Catalog{user = &f.owner, caller = OPERATOR}
+ id :: "chat-test"
+ original :: `{"id":"chat-test","nodes":[{"id":"reply","kind":"plugin","pluginId":"noko/chat-reply-worker","version":"1","config":{"textTemplate":"Synthetic reply"}}],"steps":[{"id":"reply","nodeId":"reply"}]}`
+ updated :: `{"id":"chat-test","nodes":[{"id":"reply","kind":"plugin","pluginId":"noko/chat-reply-worker","config":{"textTemplate":"{{input.replyText}}"}},{"id":"prepare","kind":"plugin","pluginId":"noko/json-compose","version":"1","config":{"payload":{"replyText":"{{message}}"}}}],"steps":[{"id":"start","nodeId":"prepare"},{"id":"finish","nodeId":"reply"}],"transitions":[{"fromStepId":"start","toStepId":"finish"}]}`
+ invalid :: `{"id":"chat-test","nodes":[{"id":"reply","kind":"plugin","pluginId":"noko/chat-reply-worker","version":"2","config":{"textTemplate":"unavailable"}}],"steps":[{"id":"reply","nodeId":"reply"}]}`
+ first, overwrote, code := register(&c,id,transmute([]u8)string(original),true,true,false,arena)
+ if !testing.expect(t, code == .None && !overwrote && first.facts.active) { return }
+ _, _, code = register(&c,id,transmute([]u8)string(invalid),true,true,true,arena)
+ testing.expect_value(t,code,pc.Code.Invalid_Workflow)
+ before, read_code := detail(&c,user_target(id),true,arena)
+ testing.expect(t,read_code == .None && first.revision == before.revision && string(before.definition) == original)
+ second, changed, update_code := register(&c,id,transmute([]u8)string(updated),false,false,true,arena)
+ if !testing.expect(t,update_code == .None && changed && second.facts.active) { return }
+
+ root := f.owner.root
+ if !testing.expect_value(t,catalog.close(&f.owner),catalog.Error.None) { return }
+ reopened: catalog.Error
+ f.owner, reopened = catalog.open(root,.Existing,context.allocator)
+ if !testing.expect_value(t,reopened,catalog.Error.None) { return }
+ live, read_again := detail(&c,user_target(id),true,arena)
+ testing.expect(t,read_again == .None && string(live.definition) == updated && live.revision == second.revision)
+ stored, stored_error := catalog.registry_detail(&f.owner,OPERATOR,id,true,arena,require_complete_file = true)
+ testing.expect(t,stored_error == .None && stored.content_kind == .Inbound_Worker && stored.head.sequence == 2)
+ revision := public_test_hash(transmute([]u8)string(updated))
+ frame: [len("noko/inbound-chat-reply/v1")+1+32]u8
+ domain := copy(frame[:],"noko/inbound-chat-reply/v1")
+ copy(frame[domain+1:],revision[:])
+ testing.expect(t,stored.revision == revision && stored.instance == public_test_hash(frame[:]))
+ buffer: [33+len(id)]u8
+ formatted, valid := catalog.catalog_origin(root.authority,id,buffer[:])
+ testing.expect(t,valid && live.facts.origin_id == formatted && strings.has_suffix(live.revision,"/2"))
+}
+
+@(private = "file")
+public_test_hash :: proc(bytes: []u8) -> (digest: catalog.Digest) {
+ ctx: sha2.Context_256
+ sha2.init_256(&ctx)
+ sha2.update(&ctx,bytes)
+ sha2.final(&ctx,digest[:])
+ return
 }

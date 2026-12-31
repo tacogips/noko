@@ -10,6 +10,7 @@ Loaded_Snapshot :: struct {
  kind: Intent,
  parent, restore, commit: i64,
  tag: u8,
+ content_kind: Content_Kind,
  revision, instance: Digest,
  bytes, body: []u8,
  allocator: mem.Allocator,
@@ -32,7 +33,7 @@ same_content :: proc(left, right: Loaded_Snapshot) -> bool {
 // Check stored framing, content length and source hash. No parameter is bound
 // and no plan is compiled. The caller owns a transaction and the result.
 @(private)
-read_snapshot :: proc(o: ^Owner, key: Snapshot, a: mem.Allocator) -> (Loaded_Snapshot, Error) {
+read_snapshot_frame :: proc(o: ^Owner, key: Snapshot, a: mem.Allocator) -> (Loaded_Snapshot, Error) {
  if o == nil || o.db == nil || key.authority != o.root.authority || !valid_id(key.id) || key.sequence <= 0 { return {}, .Invalid_Input }
  if e := sql_check_authority(o.db, key.authority); e != .None { return {}, e }
  stmt, e := sql_prepare(o.db, "SELECT parent, kind, restore_seq, commit_id, tag, digest, size FROM history WHERE id=?1 AND seq=?2")
@@ -114,31 +115,67 @@ read_snapshot :: proc(o: ^Owner, key: Snapshot, a: mem.Allocator) -> (Loaded_Sna
  return result, .None
 }
 
-// The caller owns a read transaction and keeps the authority stable throughout.
+// Used by historical and registry source readers that do not bind ordinary
+// plans. Worker definitions have a fixed instance and always get full checks.
 @(private)
-load_snapshot :: proc(o: ^Owner, key: Snapshot, a: mem.Allocator, admitted: ^fp.Plan = nil, inputs: host.Inputs = {}) -> (Loaded_Snapshot, Error) {
- result, read_error := read_snapshot(o, key, a)
- if read_error != .None { return {}, read_error }
- if result.kind == .Delete { return result, .None }
+read_snapshot :: proc(o: ^Owner, key: Snapshot, a: mem.Allocator, validate_worker := true) -> (Loaded_Snapshot, Error) {
+ if !validate_worker { return read_snapshot_frame(o,key,a) }
+ scratch: mem.Dynamic_Arena
+ mem.dynamic_arena_init(&scratch,a,a)
+ defer mem.dynamic_arena_destroy(&scratch)
+ snapshot, _, err := load_definition(o,key,{},a,mem.dynamic_arena_allocator(&scratch),true)
+ return snapshot, err
+}
+
+// The caller owns serialization (or a read transaction). A worker graph
+// borrows the returned snapshot bytes and the caller's parse arena.
+@(private)
+load_definition :: proc(o: ^Owner, key: Snapshot, inputs: host.Inputs, a, arena: mem.Allocator, source_only := false) -> (Loaded_Snapshot, Compiled_Definition, Error) {
+ result, read_error := read_snapshot_frame(o,key,a)
+ if read_error != .None { return {}, {}, read_error }
+ if result.kind == .Delete { return result, {}, .None }
  success := false
  defer if !success { release_snapshot(&result) }
- plan, diagnostic, compile_err := compile_content(key.id,result.bytes,result.body,inputs,a)
+ definition, diagnostic, compile_err := compile_definition(key.id,result.bytes,result.body,inputs,a,arena,source_only)
  if compile_err != .None {
-  if compile_err == .Unsupported { return {}, .Unsupported }
-  if diagnostic.code == .Out_Of_Memory { return {}, .Out_Of_Memory }
-  if diagnostic.code == .Denied { return {}, .Unauthorized }
-  if host.caller_diagnostic(diagnostic) { return {}, .Invalid_Input }
-  return {}, .Damaged_Snapshot
+  if compile_err == .Unsupported { return {}, {}, .Unsupported }
+  if diagnostic.code == .Out_Of_Memory { return {}, {}, .Out_Of_Memory }
+  if diagnostic.code == .Denied { return {}, {}, .Unauthorized }
+  if host.caller_diagnostic(diagnostic) { return {}, {}, .Invalid_Input }
+  return {}, {}, .Damaged_Snapshot
  }
- defer if admitted == nil || !success { fp.release(&plan) }
- summary, ok := fp.summary(&plan)
- revision, instance := content_digests(summary,result.body)
- if !ok || revision != result.revision { return {}, .Damaged_Snapshot }
- // A different resolved instance is a conflict. It may be damage or other
- // inputs, so the load fails closed and no plan is returned either way.
- if instance != result.instance { return {}, .Conflict }
+ defer if !success && definition.plan != nil { fp.release(&definition.plan) }
+ if !source_only || definition.kind == .Inbound_Worker {
+  if definition.revision != result.revision { return {}, {}, .Damaged_Snapshot }
+  // A different resolved instance can be damage or different inputs.
+  if definition.instance != result.instance { return {}, {}, .Conflict }
+ }
+ result.content_kind = definition.kind
  success = true
- if admitted != nil { admitted^ = plan }
+ return result, definition, .None
+}
+
+// Only ordinary plans may leave through admitted. Worker graphs leave through
+// inbound selection, while inspect and detail can take their numeric view.
+@(private)
+load_snapshot :: proc(o: ^Owner, key: Snapshot, a: mem.Allocator, admitted: ^fp.Plan = nil, inputs: host.Inputs = {}, view: ^host.View = nil) -> (Loaded_Snapshot, Error) {
+ scratch: mem.Dynamic_Arena
+ mem.dynamic_arena_init(&scratch,a,a)
+ defer mem.dynamic_arena_destroy(&scratch)
+ result, definition, err := load_definition(o,key,inputs,a,mem.dynamic_arena_allocator(&scratch))
+ if err != .None { return {}, err }
+ success := false
+ defer if !success { release_snapshot(&result) }
+ defer if definition.plan != nil { fp.release(&definition.plan) }
+ if result.kind == .Delete && admitted != nil { return {}, .Damaged_Snapshot }
+ if result.kind != .Delete {
+  if admitted != nil && definition.kind != .Plan { return {}, .Unsupported }
+  if view != nil {
+   if e := project_definition(&definition,view); e != .None { return {}, e }
+  }
+  if admitted != nil { admitted^, definition.plan = definition.plan, nil }
+ }
+ success = true
  return result, .None
 }
 

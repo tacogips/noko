@@ -1,7 +1,6 @@
 package catalog
 
 import "core:mem"
-import fp "../flowplan"
 import host "../planhost"
 
 // Read authority is checked before consulting the catalog or snapshot bytes.
@@ -24,14 +23,10 @@ inspect_inputs :: proc(o: ^Owner, caller: Caller, id: string, key: Snapshot, inp
   selected = head.key
  }
  if selected.id != id { return {}, .Invalid_Input }
- plan: fp.Plan
- snapshot, e := load_snapshot(o, selected, a, &plan, inputs)
+ view: host.View
+ snapshot, e := load_snapshot(o,selected,a,nil,inputs,&view)
  if e != .None { return {}, e }
  defer release_snapshot(&snapshot)
  if snapshot.kind == .Delete { return {}, .Missing }
- defer fp.release(&plan)
- view: host.View
- if host.project(&plan, &view).code != .None { return {}, .Damaged_Snapshot }
- view.revision, view.instance = snapshot.revision, snapshot.instance
  return view, .None
 }

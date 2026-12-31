@@ -93,7 +93,7 @@ step_index :: proc(workflow: Workflow, id: string) -> int {
 	return NO_STEP
 }
 
-@(private = "file")
+@(private)
 members_within :: proc(value: Json, allowed: []string) -> bool {
 	if value.kind != .Object {return false}
 	for key in value.keys {
@@ -102,7 +102,7 @@ members_within :: proc(value: Json, allowed: []string) -> bool {
 	return true
 }
 
-@(private = "file")
+@(private)
 name_of :: proc(value: Json, key: string) -> (string, bool) {
 	text, ok := json_string(value, key)
 	return text, ok && text != ""
@@ -123,7 +123,7 @@ iteration_limit :: proc(value: Json) -> (int, bool) {
 	return n, true
 }
 
-@(private = "file")
+@(private)
 parse_node :: proc(body: Json, id, file: string, allocator: mem.Allocator) -> (result: Node, ok: bool) {
 	if !members_within(body, {"id", "kind", "pluginId", "version", "config", "role", "description"}) {return {}, false}
 	kind := name_of(body, "kind") or_return

@@ -18,6 +18,10 @@ import wc "../../workflowcopy"
 import reg "../../workflowregister"
 
 REGISTER_REASON :: "workflow register"
+REGISTER_HELP :: reg.REGISTER_USAGE +
+	"Read a complete JSON file from the project, or use - for standard input.\n" +
+	"Catalog definitions include flow plans and the single-file noko/chat-reply-worker workflow.\n" +
+	"Chat reply workers require an admitted live chat event and an exact reply grant to execute.\n"
 SELF_IMPROVE_PREVIEW_REASON :: "self-improve dry-run"
 SELF_IMPROVE_ACTOR :: "cli"
 SELF_IMPROVE_ACTOR_KIND :: "self-improve"
@@ -48,7 +52,9 @@ register_wipe :: proc(bytes: []u8) {
 @(private = "file")
 register_stdin :: proc() -> ([]u8, bool) {
 	limit := catalog.default_limits().max_item_bytes
-	buf := make([]u8, limit + 1)
+	a := context.allocator
+	buf, allocation := make([]u8, limit + 1, a)
+	if allocation != nil {return nil, false}
 	used := 0
 	for used < len(buf) {
 		n := posix.read(posix.FD(0), raw_data(buf[used:]), uint(int(len(buf)) - used))
@@ -64,7 +70,11 @@ register_stdin :: proc() -> ([]u8, bool) {
 		register_wipe(buf)
 		return nil, false
 	}
-	out := make([]u8, used)
+	out, out_err := make([]u8, used, a)
+	if out_err != nil {
+		register_wipe(buf)
+		return nil, false
+	}
 	copy(out, buf[:used])
 	register_wipe(buf)
 	return out, true
@@ -139,6 +149,9 @@ register_facts :: proc(owner: ^catalog.Owner, id: string, overwrite: bool) -> (f
 
 workflow_register_main :: proc(args: []string) -> int {
 	fr.native_ignore_sigpipe()
+	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
+		return 0 if pdfcli.write_all(.Out, REGISTER_HELP) else 1
+	}
 	parsed, perr := reg.parse_register(args)
 	if perr != .None {return register_usage(perr, reg.REGISTER_USAGE)}
 	source, code := register_source(parsed.source)

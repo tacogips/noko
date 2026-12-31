@@ -1,7 +1,6 @@
 package catalog
 
 import "core:mem"
-import fp "../flowplan"
 import host "../planhost"
 
 // Detail owns its ID and optional source independently of the database and plan.
@@ -58,19 +57,10 @@ detail_inputs_in_transaction :: proc(o: ^Owner, id: string, key: Snapshot, inclu
   selected = head.key
  }
  if selected.id != id { return {}, .Invalid_Input }
- plan: fp.Plan
- snapshot, e := load_snapshot(o, selected, a, &plan, inputs)
+ snapshot, e := load_snapshot(o,selected,a,nil,inputs,&result.view)
  if e != .None { return {}, e }
  defer release_snapshot(&snapshot)
- if snapshot.kind != .Delete {
-  defer fp.release(&plan)
-  if include_source && snapshot.tag == 2 { return {}, .Unsupported }
-  if diagnostic := host.project(&plan, &result.view); diagnostic.code != .None {
-   if diagnostic.code == .Out_Of_Memory { return {}, .Out_Of_Memory }
-   return {}, .Damaged_Snapshot
-  }
-  result.view.revision, result.view.instance = snapshot.revision, snapshot.instance
- }
+ if include_source && snapshot.tag == 2 { return {}, .Unsupported }
  head, exists, head_error := query_head(o, id)
  if head_error != .None { return {}, head_error }
  if exists && head.live && head.user_owned && head.key == selected {

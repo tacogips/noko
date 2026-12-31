@@ -12,8 +12,14 @@ REGISTRY_REASON :: "graphql workflow registry"
 // One live user workflow. id is owned by the allocator of the read.
 Registry_Head :: struct { id: string, sequence: i64, active, claimed: bool }
 
-// bytes is filled only when the caller asked for source and holds that right.
-Registry_Detail :: struct { head: Registry_Head, revision: Digest, bytes: []u8 }
+// Kind and digests are filled only after source or complete-file validation.
+// Source bytes are transferred only on request with source authority.
+Registry_Detail :: struct {
+ head: Registry_Head,
+ content_kind: Content_Kind,
+ revision, instance: Digest,
+ bytes: []u8,
+}
 
 // Strings and bytes are borrowed for the call. bytes is empty for a delete.
 // active applies to a register only.
@@ -137,10 +143,9 @@ registry_detail_in_transaction :: proc(o: ^Owner, id: string, with_source: bool,
   defer release_snapshot(&snapshot)
   if snapshot.kind == .Delete { return .Damaged_Snapshot }
   if require_complete_file && snapshot.tag == 2 { return .Unsupported }
-  if with_source {
-   out.revision = snapshot.revision
-   out.bytes, snapshot.bytes = snapshot.bytes, nil
-  }
+  out.content_kind = snapshot.content_kind
+  out.revision, out.instance = snapshot.revision, snapshot.instance
+  if with_source { out.bytes, snapshot.bytes = snapshot.bytes, nil }
  }
  return .None
 }
@@ -163,7 +168,7 @@ release_summary_members :: proc(items: []Registry_Summary, a: mem.Allocator) {
 }
 
 // All live user workflows in catalog order from one consistent read. Every
-// content is hash checked and nothing is compiled.
+// content is hash checked. Only worker source reads compile definitions.
 registry_summaries :: proc(o: ^Owner, caller: Caller, with_source: bool, a: mem.Allocator) -> (result: []Registry_Summary, err: Error) {
  if !caller.read || (with_source && !caller.source) || !valid_principal(caller.principal) { return nil, .Unauthorized }
  if o == nil || o.db == nil || o.quarantined { return nil, .Invalid_Input }
@@ -217,7 +222,7 @@ collect_registry_summaries :: proc(o: ^Owner, with_source: bool, items: ^[dynami
   head, exists, qe := query_head(o, string(buf[:n]))
   if qe != .None { return qe }
   if !exists || !head.live || !head.user_owned { return .Corrupt }
-  snapshot, re := read_snapshot(o, head.key, a)
+  snapshot, re := read_snapshot(o, head.key, a, validate_worker = with_source)
   if re == .Missing { return .Damaged_Snapshot }
   if re != .None { return re }
   defer release_snapshot(&snapshot)

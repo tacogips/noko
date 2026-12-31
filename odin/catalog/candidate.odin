@@ -1,8 +1,10 @@
 package catalog
 
+import "core:crypto/sha2"
 import "core:mem"
 import fp "../flowplan"
 import host "../planhost"
+import task "../taskcommand"
 
 // The returned plan owns its decoded data. The caller releases it with
 // flowplan.release; source and bindings remain borrowed only during this call.
@@ -73,4 +75,90 @@ content_digests :: proc(summary: fp.Summary, body: []u8) -> (revision, instance:
  if body == nil { return summary.revision, summary.instance }
  revision = bundle_hash(body)
  return revision, bundle_instance(revision,summary.instance)
+}
+
+// Kind describes catalog content. It is never an execution grant.
+Content_Kind :: enum u8 {Invalid, Plan, Inbound_Worker}
+
+@(private)
+Compiled_Definition :: struct {
+ kind: Content_Kind,
+ plan: fp.Plan,
+ worker: task.Inbound_Workflow,
+ revision, instance: Digest,
+}
+
+#assert(task.INBOUND_MAX_NODES <= host.MAX_NODES && task.INBOUND_MAX_STEPS <= host.MAX_STEPS)
+#assert(task.INBOUND_MAX_NODES <= task.MAX_WORKFLOW_STEPS && task.INBOUND_MAX_STEPS <= task.MAX_WORKFLOW_STEPS)
+#assert(task.INBOUND_MAX_SOURCE_BYTES == MAX_ITEM_BYTES && task.INBOUND_MAX_ID_BYTES == MAX_ID_BYTES)
+
+@(private)
+inbound_instance :: proc(revision: Digest) -> (digest: Digest) {
+ revision := revision
+ domain :: "noko/inbound-chat-reply/v1\x00"
+ ctx: sha2.Context_256
+ sha2.init_256(&ctx)
+ sha2.update(&ctx, transmute([]u8)string(domain))
+ sha2.update(&ctx, revision[:])
+ sha2.final(&ctx, digest[:])
+ return
+}
+
+// A bundle or a decoded format member stays on the ordinary compiler path.
+// Source-only reads leave ordinary plans unbound and verify workers in full.
+// The worker borrows source and arena, while a plan owns its decoded data.
+@(private)
+compile_definition :: proc(id: string, source, body: []u8, inputs: host.Inputs, a, arena: mem.Allocator, source_only := false) -> (Compiled_Definition, fp.Diagnostic, Error) {
+ if !valid_id(id) || len(source) > MAX_ITEM_BYTES { return {}, {}, .Invalid_Input }
+ if body == nil {
+  worker, parsed := task.inbound_parse(id,string(source),arena,a)
+  switch parsed {
+  case .Worker:
+   if !host.inputs_empty(inputs) { return {}, {code = .Unknown_Binding, phase = .Resolution, at = {root = .Bindings}}, .Invalid_Input }
+   revision := bundle_hash(source)
+   return {kind = .Inbound_Worker, worker = worker, revision = revision, instance = inbound_instance(revision)}, {}, .None
+  case .Out_Of_Memory:
+   return {}, {code = .Out_Of_Memory}, .Out_Of_Memory
+  case .Invalid:
+   return {}, {}, .Invalid_Input
+  case .Malformed:
+   // Keep the ordinary compiler's syntax diagnostics on a full load.
+   if source_only { return {}, {}, .Invalid_Input }
+  case .Ordinary:
+  }
+ }
+ if source_only { return {kind = .Plan}, {}, .None }
+ plan, diagnostic, err := compile_content(id,source,body,inputs,a)
+ if err != .None { return {}, diagnostic, err }
+ summary, ok := fp.summary(&plan)
+ if !ok { fp.release(&plan); return {}, {}, .Invalid_Input }
+ revision, instance := content_digests(summary,body)
+ return {kind = .Plan, plan = plan, revision = revision, instance = instance}, {}, .None
+}
+
+@(private)
+project_definition :: proc(definition: ^Compiled_Definition, view: ^host.View) -> Error {
+ if definition.kind == .Plan {
+  diagnostic := host.project(&definition.plan,view)
+  if diagnostic.code == .Out_Of_Memory { return .Out_Of_Memory }
+  if diagnostic.code != .None { return .Damaged_Snapshot }
+ } else if definition.kind == .Inbound_Worker {
+  graph := definition.worker
+  view^ = {
+   node_count = u32(len(graph.nodes)), step_count = u32(len(graph.steps)),
+   max_issues = u32(graph.reachable),
+  }
+  for step, index in graph.steps {
+   view.step_node[index] = u32(step.node)
+   view.node_steps[step.node] += 1
+   if step.next == task.NO_STEP { continue }
+   edge := view.edge_count
+   view.edge_from[edge], view.edge_to[edge] = u32(index), u32(step.next)
+   view.edge_count += 1
+  }
+ } else {
+  return .Damaged_Snapshot
+ }
+ view.revision, view.instance = definition.revision, definition.instance
+ return .None
 }
