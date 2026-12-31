@@ -1,8 +1,9 @@
 # Independent Darwin consumer through Private_Copy
 
 Design for [cut 4](../../docs/migration/desktop-image-copy.md) at
-`44c4817c6a2daaef440dab0a494e0fb1b2e2bcad`. Cut 3 is under review.
-Recheck these bindings against its reviewed revision before implementation.
+`44c4817c6a2daaef440dab0a494e0fb1b2e2bcad`. The incoming source
+composition review approved cut 3 at that revision only. Recheck bindings
+if those inputs change. Cut 4 requires its own independent review.
 
 **Invariant.** In one uninterrupted private run the five byte streams from
 each locked read, the independent unsigned walk and both named trees agree
@@ -28,12 +29,17 @@ Proposed files relative to this directory, all test-only.
   once per case with inherited fixture descriptors. Require one test and
   the complete case transcript. Missing input fails, never skips.
 * `private_copy_fixture.py` owns setup, foreground child, test expectations
-  and comparison. Expose an importable
-  `run_case(driver: Path, delivery: Path, base: Path, reviewed: check.ReviewedExport, icon: bytes, case: Case) -> None`
-  to `test_private_copy.py` and the coordinator. Case is a closed fixture
-  selection (synthetic/check/release, direct/engine, named fault and index).
-  Use unittest discovery for synthetic cases, explicit coordinator calls
-  for each real case. No fixture selector in production or new public CLI.
+  and comparison. Expose
+  `run_synthetic_case(driver: Path, base: Path, case: Case) -> CaseEvidence`
+  to unittest discovery in `test_private_copy.py` and
+  `run_real_case(driver: Path, delivery: Path, base: Path, reviewed: check.ReviewedExport, icon: bytes, case: Case) -> CaseEvidence`
+  to the coordinator. Case selects one frozen table row by ID, fixing
+  synthetic/check/release, direct/engine, PATH variant, fault owner,
+  operation, step, one-based occurrence, subject, delta and expected
+  evidence before launch. Reject unknown or cross-mode rows on both ends.
+  Real rows require all real inputs and allow only ordinary bindings,
+  denial, cancellation and the deliberate stop. No fixture selector in
+  production or new public CLI.
 * `private_copy_oracle.py` owns read-only observations with no driver,
   launcher or fixture-builder imports. Keep check.py and offline_reader_files.py
   byte-for-byte unchanged. Import those exact local modules unambiguously,
@@ -128,7 +134,7 @@ run owner to 6. Close unrelated copies, set CLOEXEC immediately in the
 child, never unlock shared descriptions. Parent retains original descriptors,
 including source and tools. No arbitrary inherited FD proves authority.
 
-Use a test-only outer framing distinct from approval traffic. For example
+Use a test-only outer framing distinct from approval traffic.
 `NOKOCPT1 | u32be payload_length | u32be sequence | u8 kind | body`
 with length including sequence and kind, 5..1048576, one synchronous
 request and matching response at a time, monotonically increasing from 1,
@@ -141,11 +147,24 @@ comparison and requests projected inputs only after agreement. Use the
 [approval widths](../../docs/migration/desktop-image-approval.md)
 for roots, pins, rows, G and times, fixed enum tags for cases, outcomes
 and effects, length-prefixed bounded blobs for Open and words. Include
-attempt and case from that first reply onward. Require exact lengths, counts, order
+attempt (16 bytes) and case (u32be) from that first reply onward.
+Require exact lengths, counts, order
 and EOF, no ancillary rights. Stream bytes by observation, member index,
 u64 offset and 1..262144 bytes per frame to exact declared length. No raw
 payloads in logs or filesystem mailboxes. Bound total bytes by the three
-observations and role caps. Handle EINTR and short IO, suppress SIGPIPE,
+observations and role caps. Use full chunks except each last chunk.
+At the caps this takes 3 × (1 + 64 + 3 × 2048) = 18627 data pairs,
+leaving 46909 for control including every current and final result.
+Count both budgets before each exchange. Never coalesce current samples.
+Use u32be blob lengths, cap R/Policy/Open at 524288/262144/1048576.
+Split projected input across repeated kind-3 exchanges with u32be total
+and contiguous offset, at most 262144 bytes per part. Encode exactly
+one framed Open, two raw digests and seven framed words (canonical
+lengths 7,7,97,8,97,9,64), hence at most 1048961 bytes for that
+canonical body. Exercise oversize inputs separately at the owning decoder
+when outer limits would intervene. Stream event evidence in order with
+the exchanges, leaving only bounded counters and outcomes for the final
+reply. Handle EINTR and short IO, suppress SIGPIPE,
 poll with finite deadlines and drain logs concurrently. Timeout, disconnect,
 extra data, missing final response, cleanup error or abnormal wait fails
 the case. Stop, contain and reap the owned child before releasing custody.
@@ -219,6 +238,9 @@ samples with local-before <= owner <= local-after < G <= R. Use
 offline_launcher.clock_ns() on the Python side. Refuse stale, missing or
 late replies. Keep containment permission independent for the original
 Private_Copy boundary. No recursive reader or new lock inside current.
+These are unconditional requirements for every accepted prefix and real
+journey. The synthetic rejection probes below separate the actual owner
+observation from the deliberately faulty test input to a single consumer.
 
 * Direct case follows the cut 3 prepared test. After consume, call read
   at Build_Argv and Source_Recheck with the same expected pointer and
@@ -336,19 +358,140 @@ history. Add these independent Python operations.
    owner capture tests and fault evidence separately. Missing Darwin stat
    precision, metadata access or a real variant leaves that coverage open.
 
-## Negative controls and evidence
+## Disposable inputs
 
 Keep disposable synthetic Darwin inputs separate from real builds. Use
 the independent construction precedent in test_offline_source_readers.py
 (host creation before writes, role-distinct Mach-O fixtures, template,
 synthetic icon, full records and resealed creation evidence), exclusive
-run lock and fresh parent. Never substitute SyntheticMetadata for actual
-Darwin observations. Keep Python-only malformed transcript and filesystem
-tests separate from native rejections. For native negatives vary one input
-at a named callback or sample ordinal on disposable trees, recompute
-dependent pins where necessary and retain the independent expectation.
-Record which guard was reached. A setup rejection cannot kill a deeper
-mutant. Test each bound and one beyond, including framing and metadata.
+run lock and fresh locked parent. Never substitute SyntheticMetadata for
+actual Darwin observations. Build the following locally without delivery.
+
+* In a new private base with spaces create sibling run owner, source
+  export, toolchain export and release parent, with literal workspace
+  under run owner. Use that fixture's SOURCE_FILES and TOOL_FILES bytes,
+  modes and independent snapshot and component encodings. Construct
+  ReviewedExport from those expectations, held root IDs, REVISION, SOKO,
+  version `2.4.7-rc.3+offline`, floor 90, number 93, darwin-arm64,
+  SHA-256 of icon() and the repository template. Run inspect_export.
+  Generate fresh nonzero caller/run IDs in place of OfflineRun's IDs.
+* Use its 16-byte BUILD_ID and STAGE_ID in isolated roots, LEAVES order,
+  fixture_vectors and Release mode 2. Use macho(1), macho(2), macho(3)
+  for app, CLI and storage respectively. For partial-write cases extend
+  the CLI to exactly 262145 bytes by inserting zero fill before its final
+  16 marker bytes and setting LC_CODE_SIGNATURE.dataoff to 262129
+  little endian. Require the same loader validation. This spans three
+  128 KiB writes with full progress and two transport chunks. Use the
+  template rendered with 2.4.7 and 93 and the ten PNG representations
+  from icon(), measuring exact lengths and hashes before any writes.
+* Encode build_wire, fixture_tree and stage_wire independently in the
+  Darwin format. For a path of p bytes each record/tree row costs
+  4+p+12+8+32 bytes, each R row 4+p+4+8+32. Bind three build rows,
+  eight STAGE_ROWS and nine creation slots. Seal exactly 558 bytes
+  (21 magic, 16 workspace, 48 bundle pin, 9 × 49, 32 checksum).
+  Retain the actual empty creation observations through finalization.
+  Use the same FD map, isolation, independent checks, inspected rows,
+  projection and owner lifetime as for real Release. Synthetic success
+  gives no real fixture credit.
+
+## Fault sites and attribution
+
+Keep Python-only malformed transcript and filesystem tests separate.
+For each negative freeze an independently expected clean prefix and
+first rejecting call, including nested current ordinals within that call,
+before injection. Use a matching clean control on fresh inputs. Record
+entry, actual injection and observed delta, owner verdict, tuple delivered
+to the caller, raw return before adapter normalization, engine projection
+and cleanup separately. Require exactly one scheduled injection (each
+named site once for paired failures). An absent site, earlier refusal,
+unexpected success, extra call or different first failure fails the test.
+If a guard accepts bad input, latch failure immediately on return or at
+the first unexpected callback, block further forward work and contain.
+No later refusal can rescue it. Keep traps and the signing stop armed.
+Require a discriminating skip mutant for internal attribution. When public
+observations cannot distinguish sites, leave that guard open for an owner
+test. Never infer a private branch from an error code alone.
+
+1. **Admission.** For already malformed stage, tree, role, mode, plist,
+   icon, loader, wire format or creation slots, first retain a valid
+   independent baseline. Inject before child inspection and recompute
+   dependent record hashes, supplied inspection pin and seal only as
+   required to isolate the fault. Record the independent rejection as a
+   separate observation. Send only the inspection inputs to the real
+   inspect_staged call and require its predicted refusal, empty bundle,
+   closes and terminal report without projected inputs. An unexpected
+   Allow terminates the probe. Credit inspection alone. Never synthesize
+   an inspected bundle. For parser, decode and projection probes first
+   pass unchanged inspection and row agreement, then vary only the named
+   input at the target call (e.g. external request pin at approval_project
+   gives Pin). Preserve the valid control values separately. Do not
+   pre-reject the planted difference in a duplicate adapter comparison.
+2. **After admission.** For native reads require the complete clean
+   independent preflight, inspection, R, Open, projection and owner open
+   first. Keep the initial pins, expectations, held descriptors, bytes
+   and stats frozen. Pause synchronously immediately before Build_Argv
+   read for pre-read drift (including each zero or stale creation row
+   with repaired checksum), after acknowledged first read before the
+   second, inside copy at the scheduled current with observed partial
+   CLI length, or after verified copy before walk. Never rerun admission
+   as a gate on the changed tree. Attribute a pin failure to the first
+   reader that sees it. A same-byte replacement before the first read
+   needs host custody since native has no earlier identity witness.
+3. **Original custody.** Run paired host and native cases. In the host
+   case current refuses on the first detected drift, including after
+   successful walk before the next boundary. No native final-read credit
+   after walk. In the native case retain and report the failed independent
+   comparison at every sample. Only for the declared synthetic delta
+   from its ordinal through the target return, separate that observation
+   from the test current reply. Require the exact changed names, old and
+   new node observations and prescribed link/stat consequences, including
+   affected parent times. Keep every unrelated comparison, original root
+   binding, both locks, consumed grant, cancellation and real clock checks
+   active. Any other difference aborts. Never refresh the baseline or
+   authorize a replacement. Compare intervening scratch to the frozen
+   source, recording live drift separately. Require Complete current
+   replies throughout this interval and no adapter veto.
+
+   In particular replace only the named 0400 evidence with a fresh inode
+   holding identical valid bytes. Separately replace a staged node with
+   identical bytes and valid fresh creation evidence. Between reads require
+   Source_Recheck nil/Refused/Identity/None with no copy. During copy or
+   before walk require successful copy, independent disk agreement, walk
+   sampling through the final locked reread, empty walk and
+   Refused/Identity/None from source_walk_stage_copy at source_read_final.
+   Pair with controls removing the respective continuity comparison.
+   Restore strict reporting at target return. On cleanup and delayed
+   reread require the planted difference alone, intact held bytes for
+   replacements and all unaffected originals unchanged. Such cases can
+   only demonstrate rejection. Real and clean cases require full equality.
+4. **Current.** Separate adapter tests for missing, stale, out-of-bracket
+   or late replies from native tests. For the latter first require the
+   genuine owner response and local bracket to pass. At exactly one
+   test callback return substitute a copy of the tuple with Complete/None/None
+   and one bad field. Leave the boundary and stored grant untouched.
+   Distinguish engine effects.current outside forwarding from the owner
+   callback nested inside read or walk. Target engine_current, source_read_live
+   and source_walk_custody separately (first walk slot for custody).
+   Require the respective caller to refuse before its next forward sample
+   or effect. Use one unequal grant field, zero time or previous accepted
+   time minus one (previous > 1 in that caller's clock history) for
+   Authority. Use now == G < R and now == G == R for Timeout, where
+   G and R denote deadlines. Equal deadlines exercise a shared boundary,
+   with no independent kill claim for a shadowed R comparison. G == R + 1
+   with checked arithmetic belongs at Open decode via approval_request_grant
+   before projection or current. Never relax G <= R to isolate a branch.
+
+5. **Returned data.** For engine member mismatch, first complete the
+   genuine walk and synchronous oracle comparison. Change one field of
+   the by-value result at the forwarding return only. Keep owned bytes
+   immutable. Require engine rejection before Sign_Storage. For scratch
+   drift pause after the clean disk observation before walk, then require
+   the native walk rejection before any successful walk observation.
+
+These substitutions exist only in private test code for fixed
+synthetic rejection rows. No caller-supplied override, altered production
+guard, real authority, general fault switch or accepted result is possible.
+Test each bound and one beyond, including framing and metadata.
 
 * Change each root, descriptor, lease, grant field, policy, target spelling,
   dependency/order/count, argv word, output parent, role, mode, tree,
@@ -378,6 +521,65 @@ mutant. Test each bound and one beyond, including framing and metadata.
   per guard. External callbacks cannot inject every internal syscall or
   see every private pin. Uncovered sites remain gaps pending separately
   reviewed test-only controls. No production switches or host interposition.
+
+## CaseEvidence
+
+Both entry points return a JSON object after close and reap. Use this
+closed schema, with every key required. Brackets mean ordered arrays,
+? permits JSON null only for a fact unavailable or inapplicable at the
+recorded prefix. S is a string, B a boolean, N a nonnegative integer,
+I a signed integer, H lowercase 64-hex SHA-256, U a canonical unsigned
+decimal u64 string. Use exact enum names, including None for no error.
+
+```text
+CaseEvidence = {
+  schema:1, id:S, mode:"synthetic"|"check"|"release", path:"empty"|"decoy",
+  route:"direct"|"engine", attempt:S, verdict:"matched"|"failed"|"open",
+  reason:S, expected:Trace, actual:Trace, faults:[Fault], samples:[Sample],
+  members:[Member], nodes:[Node], commands:[Command], decoyStarts:N,
+  handlesBefore:N?, handlesAfter:N?, leakedBytes:U?, badMemory:B?,
+  locksHeld:B, isolated:B, delayedComparison:S, mutants:[Mutant]
+}
+Trace = {prefix:[Event], guard:S?, stop:S?, last:S?, consumed:N,
+         outcome:Outcome?, containment:Outcome?, close:Outcome?,
+         traps:N, laterEvidenceEmpty:B?, remaining:[S], fenced:[S]}
+Event = {call:S, phase:S, step:S?, ordinal:N, result:Outcome?}
+Outcome = {status:S, primary:S, cleanup:S}
+Fault = {owner:S, call:S, step:S?, ordinal:N, subject:S, planned:S,
+         observed:S?, hits:N}
+Sample = {event:N, owner:S, custody:S, before:U?, now:U?, after:U?,
+          grant:H?, grantDeadline:U, requestDeadline:U, ownerResult:Outcome,
+          deliveredGrant:H?, deliveredNow:U?, deliveredResult:Outcome?}
+Member = {view:S, index:N, name:S, length:U, digest:H, bytesEqual:B}
+Node = {view:S, name:S, device:U, inode:U, stampTag:N?, stampHash:H?,
+        identityEqual:B?, stampEqual:B?, statEqual:B?, distinct:B?}
+Command = {argv:[S], exit:I?, stdout:S, stderr:S, complete:B}
+Mutant = {guard:S, revision:S, result:"killed"|"survived"|"open", log:S?}
+```
+
+Attempt is 32 lowercase hex. Generate it before setup. Record ordered
+entry/return events including repeated samples, cleanup and traps.
+Sample.event is the zero-based current entry index in actual.prefix.
+Hash canonical grant encodings. Preserve separate observed and delivered
+times. Use the actual decision/status for each API and retain primary
+and cleanup separately. Compare the complete engine row in process.
+Emit five Member rows per complete byte view keyed by zero-based stage
+index, including baseline, both reads, both scratch observations, walk
+and original rereads. Record actual measured counts and hashes on partial
+views, never fill missing rows from expectations. Node rows cover held
+and named identities at each comparison, including roots and evidence.
+Compare to the first baseline of that tree and record cross-tree
+distinctness separately. Keep missing names in the observed fault delta.
+
+Record each foreground command with absolute complete stdout and stderr
+paths, even for empty streams, and final exit (negative signal on abnormal
+wait). Bound private driver logs at 16 MiB per stream, drain overflow
+while containing and mark incomplete. Preserve delivery's tighter caps.
+Persist partial evidence on failure. Discovery asserts matched, and the
+coordinator serializes each result with its revision and environment
+evidence. A matched negative requires its exact refusal and all applicable
+observations. Null required evidence, truncated logs or missing prerequisites
+cannot match. A case match alone never closes the mutation or real gates.
 
 Coordinator evidence per exact revision includes reviewed input and tool
 pins, OS/arch, mode, isolation and lease observations, separate case IDs,
