@@ -19,7 +19,11 @@ required to be the durable result of that same frozen request. That is
 exactly the invalid coupling exposed by replay. There is no evidence here
 of a faulty production refusal or a faulty physical transition. Preserve
 the failure. No one-store implementation can satisfy both postconditions.
-This proposal grants no scope change or acceptance.
+**Proposed amendment · no verdict.** This proposal grants no scope change
+or acceptance. Both review findings concern replay accounting. Correct
+model semantics only for a proved contract error, with independent source
+evidence, a distinguishing word, owner adjudication, separate review and
+old/new verification under identical obligations. None is established here.
 
 ## Evidence at 710cbed67ab05985f2b86b41ac949b4079597e2f
 
@@ -160,8 +164,51 @@ approval and an independent native observation of every claimed field.
 It could never discharge the original same-history store gate. Do not
 switch modes on divergence, refresh a guard, insert a compensating Run,
 write synthetic rows, splice stores, accept a prefix, or skip suffixes.
-If identical durable correspondence for all init rows remains mandatory,
-leave that lane blocked pending owner adjudication.
+Identical durable correspondence for all init rows remains mandatory and
+blocked pending owner adjudication. Keep that failed obligation visible
+even if every diagnostic reproduces and every physical replay succeeds.
+
+### Typed cross-check at each Run
+
+Use the existing fields in overlap.qnt:4–11,62–116,232–245 and
+wire_darwin.odin:31–86. Bind the start from the external inventory before
+trusting State.locked_writer (replay_darwin.odin:33–40 takes it from row
+zero). Compare last.before against the actual locked Projection. Decode
+last.op as Op.Run, target and arg as u64, arg exactly 0 or 1. Require
+frozen (u64) and frozenAdmission (Frozen_Admission) to match the saved
+capture, including row, selected, selectedRev and nextId (u64), sessions
+in order (length equals count, zero-pad to [3]u64) and count (int).
+Use the base projection with nextId zero before capture.
+
+| Observation | Independent native source and required comparison |
+| --- | --- |
+| P, authoritative live policy | From the reread Context and full folded Cohort, call decide_overlap with Run, expected current row, Concurrent_Run (instanceexecution/overlap.odin:14–49 and replay/overlap/run_darwin.odin:28–37). Compare verdict(P) to last.policy (Quint str → Run_Observation.policy of type Verdict). For Reserve require exactly x.Decision{effect=.Reserve, record={session=current.next, revision=current.row, selected=current.selection.digests, phase=.Starting}}. Check both digests against source independently. |
+| H, historical query | Check last.reason (str → x.Reason), last.effect (str → x.Effect) and last.first (bool, false) against H. Require H=P as full decisions except when P reserves a session different from target, then H is exactly x.Decision{reason=.Stale}. Check against query on target independently. last.physical (str → app.Desktop_State) is None here, reserved for slot probes. |
+| W, locked writer | Submit the original host.Desktop_Run on arg 1 and the live admission on arg 0. Observe run_desktop ownership, failure, record and actual callbacks (run_darwin.odin:96–215). Compare verdict(W) to last.writer (str → Run_Observation.writer of type Verdict). Check last.fit, last.prepare, last.reserved and last.create as four bools against the mode-specific observations below. Never derive actual W from P, H or expected equality. |
+
+Independently predict W for this valid fixture by comparing the pinned
+key and guard under the writer lock (instancehost/desktop_darwin.odin:9–46,
+instancehost/run_darwin.odin:220–225). Require concurrent true, matching
+root, birth, row, selection.present, selection.revision and both selection
+digests, next, ordered sessions and count, with a consistent cohort and
+live authorization. For an invalidated frozen tuple require unowned
+"Stale", zero record and exactly x.Decision{reason=.Stale}. Otherwise
+require W=P, including the complete fit decision and committed record
+on owned success, or the exact mapped refusal on failure. Check zero
+unused fields including Decision.selection and first (instanceexecution/
+decision.odin:33–48,106–117). Digests.revision and .instance are each
+[32]u8. Session and revision are u64. A projected selected ID alone
+cannot establish equality.
+
+At 109/12 require H=P=Reserve with B's record, W=Stale, zero calls
+through Create, unchanged B at next 1 and frozen A. Check the abstract
+append separately. The new fresh B control must yield the identical P
+record through fit, prepare, reserved and reread (overlap_darwin_test.odin:
+331–390). At full capacity require H=P=Busy and W=Stale for the stale
+guard. After one winner with spare capacity require H=Stale, P=Reserve
+and W=Stale. Neither refusal advances either history in those last two
+cases. Reject swapped policy/writer and independent mutations of either
+verdict, the requested serial, the record or any callback.
 
 ## Regression and history accounting
 
@@ -177,8 +224,9 @@ leave that lane blocked pending owner adjudication.
    passing words. The same three edges under physicalInit already form
    `frozen_selection_writer_run`. Preserve the existing four-state native
    positive/negative pair at overlap_darwin_test.odin:298–328.
-2. Add an explicit historical minimum and paired exact 12-edge prefix
-   witnesses, keeping both equal reloads. Add controls replacing B by A
+2. Use the disjoint inventories below for the explicit historical minimum
+   and paired exact 12-edge prefix witnesses, keeping both equal reloads.
+   Add controls replacing B by A
    (equal, frozen A wins), repeating B before refusal, freezing after B,
    and a **new** arg 0 B request after refusal. Check exact B Starting
    record and next 2 only on that new success in the refusal history.
@@ -206,6 +254,43 @@ leave that lane blocked pending owner adjudication.
    outside positive discovery. Check in only reviewed replayed minimized
    regressions under tests with complete inputs and approved routing.
    A reproduced failure retains its failure status.
+
+### Directed discovery and historical diagnostics
+
+The anchored `_run$` export in deskproof.md:405–419 includes every
+matching name regardless of start. Preserve all 11 in overlap.qnt:265–311,
+including the eight init words and three physicalInit words. Only
+physicalInit pairs and non-divergent controls may be new positives.
+Keep the existing physical minimum. For a separately reviewed additive
+witness change, fix the following positive delta (rows include init).
+F means freeze, A/B mean reload(1/2), R means reserve(true) and N
+means reserve(false). All five start at physicalInit.
+
+| Added positive | Edges | Rows |
+| --- | --- | ---: |
+| physical_109_prefix_run | Exact inputs 1–12 above | 13 |
+| equal_a_run | F A R | 4 |
+| repeated_b_run | F B B R | 5 |
+| captured_b_run | B F R | 4 |
+| fresh_b_after_refusal_run | F B R N | 5 |
+
+Require 11 files / 103 rows before additions and 16 / 134 after,
+with unchanged names, words and assertions for the 11. Preserve the
+earlier seven / 61 separately (deskproof-repair.md:417–442). Each
+positive must reach its last state and exit 0. No result-based filtering.
+
+Keep the two init disagreement witnesses as separate archived
+`historical_109_min.baseline` and `historical_109_prefix.baseline`
+outside directed and random directories. Neither receives a `_run`
+name. Derive from the original under init, checking every transition
+and expected state, including abstract c. Run these only as strict
+negative reproductions alongside the original, per deskproof-repair.md:
+38–46. Require full 61, prefix 13 and minimum 4 states supplied, first
+failure respectively at 12, 12 and 3, exit 1, exact field
+`run.abstract_native_correspondence expected=Reserve actual=Stale`.
+Require the 12- and 3-state predecessors to finish with exit 0. Preserve
+the separate 101 receipt and current positive 101 pair above. No generic
+nonzero exit, earlier mismatch or cleanup failure qualifies.
 
 ## Observable and acceptance ledger
 
@@ -269,9 +354,36 @@ Coordinator only, after independent design review, following
    adapter scope is tests/deskproof/replay/overlap/ only. No production,
    routing, tooling or other lane changes authorized.
 4. Require scoped Odin check/vet, changed tests and importer tests as
-   applicable, safety, controls, full current directed and seeded native
-   replay for both starts, historical reruns and independent review.
-   Keep original 61-row named evidence and later 103-row inventory distinct.
+   applicable, safety and independent review. Follow the repair order
+   of failing prefix, controls, directed, then seeded histories. Require
+   every original directed and random replay and every addition against
+   the current strict consumer. Keep old and proposed inventories separate.
+
+   * **Positive durable replay** requires the entire positive directed
+     inventory above plus all 1000 physicalInit random files, 60 edges
+     each, seed 12345, 61,000 rows including initialization, exit 0 and
+     exact comparisons throughout. The supplied deskrun8.log:2–6 reports
+     these earlier counts and an init failure, without complete evidence.
+   * **Historical replay** retains the original unfiltered init invocation
+     and all 1000 init random inputs at the same depth and seed, 61,000
+     required rows. Record its real exit and first failure. Independently
+     inventory each word by frozen inputs and model preimages before
+     replay. Require full exit 0 on each word without successor divergence,
+     including Busy/Stale cases. For every word with H=Reserve and W=Stale
+     require the exact strict failure above at its first such Run, exit 1,
+     including original sim/109 at 12. Preserve each failure as a failure.
+   * **Diagnostic accounting** uses isolated full-file invocations so a
+     batch stop cannot hide later files. Account for all 1000 by digest
+     and index, including repeats. Report completed rows, failed edge and
+     unexecuted suffix separately. replay_darwin.odin:103–111,124–125,
+     151–175 checks image and event before failing ahead of compare_step.
+     At 109 this leaves 12 complete rows, row 12 without durable successor
+     comparison and 48 later rows outstanding. Check the entire historical
+     model word and the independent physical comparison in regression
+     item 3. Neither supplies missing native coverage. Stop acceptance on
+     divergence. Keep diagnostics separate from positive totals and the
+     init same-history durable gate open pending owner adjudication.
+
    No substitution across versions. Full project test once at final
    integration. Keep all other release and integration gates open.
 5. Record actual commit, imports, tools, pin, options, engine, bounds,
