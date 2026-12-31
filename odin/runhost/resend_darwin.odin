@@ -60,6 +60,7 @@ resend_preview_context :: proc(c: Native_Connector_Preview, buf: ^Resend_Preview
 // and its ordinary native step. Preview performs local validation only.
 resend_preview :: proc(env: ^resend.Environment, view: fpl.Resend_View, grant: Resend_Grant,
                        pinned: Native_Connector_Preview) -> resend.Reply {
+	if env == nil {return {status = .Denied}}
 	args, digests, selected := resend_selection(view, grant, preview = true)
 	text: Resend_Preview_Storage
 	preview, encoded := resend_preview_context(pinned, &text)
@@ -71,6 +72,7 @@ resend_preview :: proc(env: ^resend.Environment, view: fpl.Resend_View, grant: R
 // admission additionally requires a live, unused mutation approval.
 resend_identity :: proc(env: ^resend.Environment, view: fpl.Resend_View, grant: Resend_Grant,
                         pinned: Native_Connector_Preview, fresh: bool) -> ([32]u8, bool) {
+	if env == nil {return {}, false}
 	args, digests, selected := resend_selection(view, grant)
 	text: Resend_Preview_Storage
 	preview, encoded := resend_preview_context(pinned, &text)
@@ -84,14 +86,18 @@ Resend_Work :: struct {
 	deadline: time.Tick,
 	live_ctx: rawptr,
 	live: proc(rawptr) -> bool,
+	active: proc(rawptr) -> bool,
 }
 
 // The existing native worker owns the live callback and cancellation state.
 resend_work :: proc(env: ^resend.Environment, view: fpl.Resend_View, grant: Resend_Grant,
                     work: ^Resend_Work, out: []u8) -> (int, Native_Result) {
 	args, digests, selected := resend_selection(view, grant)
-	if !selected || work == nil || work.cancel == nil || work.deadline == {} ||
-				work.live == nil || !work.live(work.live_ctx) {return 0, .Refused}
+	if !selected || env == nil || work == nil || work.cancel == nil || work.deadline == {} ||
+				work.live == nil || work.active == nil || len(out) == 0 {return 0, .Refused}
+	if !work.active(work.live_ctx) || transport.cancelled((^transport.Cancel)(work.cancel)) ||
+				time.tick_diff(time.tick_now(), work.deadline) <= 0 {return 0, .Stopped}
+	if !work.live(work.live_ctx) {return 0, .Refused}
 	pinned := work.connector
 	ticket := pinned.ticket
 	if ticket.run_id == 0 || ticket.serial == 0 || ticket.item != 0 || ticket.wave != 0 ||
@@ -112,7 +118,7 @@ resend_work :: proc(env: ^resend.Environment, view: fpl.Resend_View, grant: Rese
 	active := env^
 	active.deadline, active.cancel = work.deadline, (^transport.Cancel)(work.cancel)
 	if env.deadline != {} && time.tick_diff(env.deadline, active.deadline) > 0 {active.deadline = env.deadline}
-	active.ctx, active.live, active.now = &binding, resend_work_live, resend_work_clock
+	active.ctx, active.live, active.now, active.active = &binding, resend_work_live, resend_work_clock, resend_work_active
 	result := resend.execute(&active, &args, dispatch = workflow, digests = digests)
 	defer resend.reply_destroy(&result)
 	#partial switch result.status {
@@ -138,8 +144,18 @@ Resend_Work_Environment :: struct {
 @(private)
 resend_work_live :: proc(ctx: rawptr) -> bool {
 	state := (^Resend_Work_Environment)(ctx)
-	return state.work.live(state.work.live_ctx) &&
+	return resend_work_active(ctx) && state.work.live(state.work.live_ctx) &&
 		(state.outer.live == nil || state.outer.live(state.outer.ctx))
+}
+
+@(private)
+resend_work_active :: proc(ctx: rawptr) -> bool {
+	state := (^Resend_Work_Environment)(ctx)
+	return !transport.cancelled((^transport.Cancel)(state.work.cancel)) &&
+		time.tick_diff(time.tick_now(), state.work.deadline) > 0 &&
+		(state.outer.deadline == {} || time.tick_diff(time.tick_now(), state.outer.deadline) > 0) &&
+		state.work.active(state.work.live_ctx) &&
+		(state.outer.active == nil || state.outer.active(state.outer.ctx))
 }
 
 @(private)

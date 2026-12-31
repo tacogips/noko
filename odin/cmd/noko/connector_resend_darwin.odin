@@ -21,6 +21,7 @@ register_resend_cli :: proc "contextless" () {
 @(private = "file")
 resend_family_help :: proc(args: []string) -> (int, bool) {
 	if len(args) == 0 || args[0] != spec.FAMILY {return 0, false}
+	if code, help := resend_operation_help(args[1:]); help {return code, true}
 	parsed, okay := spec.parse(args[1:])
 	if !okay || parsed.mode != .Help {return 0, false}
 	buffer: [8192]u8
@@ -41,6 +42,7 @@ resend_stop :: proc "c" (_: posix.Signal) {
 resend_family_run :: proc(args: []string) -> (int, bool) {
 	if len(args) == 0 || args[0] != spec.FAMILY {return 0, false}
 	if code, help := resend_family_help(args); help {return code, true}
+	if code, snapshot := resend_snapshot_command(args[1:]); snapshot {return code, true}
 	selection, valid := spec.parse(args[1:])
 	if !valid {return service_error("noko: resend: invalid arguments\n", 2), true}
 	flowrun.native_ignore_sigpipe()

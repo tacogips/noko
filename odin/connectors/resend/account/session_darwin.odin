@@ -14,6 +14,8 @@ Environment :: struct {
 	now: proc(rawptr) -> i64,
 	live: proc(rawptr) -> bool,
 	ctx: rawptr,
+	// Credential acquisition may call this while it owns the alias lock.
+	active: proc(rawptr) -> bool,
 }
 
 Session :: struct {
@@ -73,7 +75,11 @@ session_live :: proc(ctx: rawptr) -> bool {
 @(private)
 acquire_now :: proc(ctx: rawptr) -> i64 {return wall_now((^Session)(ctx).env)}
 @(private)
-acquire_cancelled :: proc(ctx: rawptr) -> bool {return !available((^Session)(ctx).env)}
+acquire_cancelled :: proc(ctx: rawptr) -> bool {
+	env := (^Session)(ctx).env
+	if env.active == nil {return !available(env)}
+	return transport.cancelled(env.cancel) || remaining(env) <= 0 || !env.active(env.ctx)
+}
 @(private)
 acquire_allows :: proc(ctx: rawptr, scopes: string) -> bool {return scopes == (^Session)(ctx).policy.role}
 

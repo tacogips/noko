@@ -36,7 +36,7 @@ apply :: proc(records: Records, session: ^account.Session, client: ^transport.Cl
 	defer mem.zero_explicit(&key, size_of(key))
 	plan, okay := load_plan(records, session, args, &key)
 	if !okay || plan.observation != observation.digest {return {}}
-	dispatch, agrees := confirmed(&plan, session, args, file, &url, workflow)
+	dispatch, agrees := confirmed(&plan, session, args, file, &url, workflow, observation.binding)
 	if !agrees || !input_live(args, file) {return {}}
 	job := Dispatch{records, session, &plan, observation}
 	if !dispatch_live(&job) {return {}}

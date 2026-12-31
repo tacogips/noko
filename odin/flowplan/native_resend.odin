@@ -38,11 +38,13 @@ resend_view_valid :: proc(view: Resend_View) -> bool {
 	}
 	if view.headers != "" || view.headers_sha256 != "" || view.body != "" || view.body_sha256 != "" ||
 				row.kind != .Download && view.output != "" {return false}
-	if view.before != "" && view.after != "" {return false}
+	if row.kind == .Download {
+		return spec.identifier(view.target) && spec.identifier(view.attachment) && spec.file_path(view.output) &&
+			view.limit == 0 && view.before == "" && view.after == ""
+	}
 	selection := spec.Selection{mode = .Execute, role = row.role, id = row.id, grant = row.name,
 		account = view.account, target = view.target, attachment = view.attachment,
-		output = view.output, create_grant = view.output, limit = view.limit, before = view.before, after = view.after,
-		read_grant = spec.get(spec.attachment_metadata(row.id)).name}
+		limit = view.limit, before = view.before, after = view.after}
 	return spec.operation_valid(&selection)
 }
 

@@ -36,16 +36,16 @@ native_identity :: proc(env: ^Environment, args: ^spec.Selection, digests: Input
 		records := storage.open_records(host.app)
 		if records < 0 {return {}, false}
 		defer posix.close(records)
-		identity, approved := writer.workflow_approval({host.app, records}, &session, args, &file, preview, require_unused)
-		if !approved {return {}, false}
-		effect = identity
+		preflight: account.Session
+		defer account.session_close(&preflight)
+		binding: storage.Digest
 		if args.id == .Emails_Update {
-			preflight: account.Session
-			defer account.session_close(&preflight)
 			if !update_reader(&host, &session, &preflight, args) {return {}, false}
-			binding := update_binding(&preflight)
-			effect = storage.frame_hash("resend/update-admission/v1", string(identity[:]), string(binding[:]))
+			binding = update_binding(&preflight)
 		}
+		identity, approved := writer.workflow_approval({host.app, records}, &session, args, &file, preview, require_unused, binding)
+		if !approved || args.id == .Emails_Update && !account.session_live(&preflight) {return {}, false}
+		effect = identity
 	} else if row.kind == .Verify {
 		if !verified_inputs(args, digests, session.policy.limits[.Verify].bytes) {return {}, false}
 		headers, body := digests.headers, digests.body

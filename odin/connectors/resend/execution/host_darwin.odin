@@ -26,6 +26,8 @@ Environment :: struct {
 	live: proc(rawptr) -> bool,
 	ctx: rawptr,
 	routing: ^transport.Test_Setup,
+	// Stop/time/token check only. Safe under a credential lease lock.
+	active: proc(rawptr) -> bool,
 }
 
 Status :: enum u8 {Invalid, Ok, Denied, Failed, Outcome_Unknown, Stopped}
@@ -70,6 +72,13 @@ host_open :: proc(host: ^Host, env: ^Environment) -> bool {
 host_live :: proc(ctx: rawptr) -> bool {
 	h := (^Host)(ctx)
 	if h.env.live != nil && !h.env.live(h.env.ctx) {return false}
+	return host_active(ctx)
+}
+
+@(private)
+host_active :: proc(ctx: rawptr) -> bool {
+	h := (^Host)(ctx)
+	if h.env.active != nil && !h.env.active(h.env.ctx) {return false}
 	if h.store.open {
 		checked, ok := storage.private_child(h.app, "credentials")
 		current, owned := storage.private_dir(posix.FD(h.store.dir))
@@ -100,7 +109,7 @@ host_store :: proc(h: ^Host, create: bool) -> bool {
 	h.store = store
 	deadline := time.tick_add(time.tick_now(), account.CLOCK_BUDGET)
 	if h.env.deadline != {} && time.tick_diff(h.env.deadline, deadline) > 0 {deadline = h.env.deadline}
-	h.account_env = {&h.store, h.owner, deadline, h.env.cancel, host_clock, host_live, h}
+	h.account_env = {&h.store, h.owner, deadline, h.env.cancel, host_clock, host_live, h, host_active}
 	return true
 }
 
@@ -118,7 +127,7 @@ api_open :: proc(client: ^transport.Client, env: ^Environment) -> bool {
 @(private)
 response :: proc(value: any, status := Status.Ok) -> Reply {
 	bytes, ok := model.marshal(value)
-	if !ok {return {status = .Failed}}
+	if !ok {return {status = .Outcome_Unknown if status == .Outcome_Unknown else .Failed}}
 	return {status, bytes}
 }
 
@@ -210,7 +219,10 @@ read_command :: proc(session: ^account.Session, env: ^Environment, args: ^spec.S
 		defer transport.client_close(&anonymous)
 		n, result := attachments.execute(session, &api, &anonymous, args)
 		#partial switch result {
-		case .Ok: return response(struct{bytes: u64}{n})
+		case .Ok:
+			reply := response(struct{bytes: u64}{n})
+			if env.active != nil && reply.status != .Ok {return {status = .Outcome_Unknown}}
+			return reply
 		case .Publication_Unknown: return response(struct{state: string}{"publication_unknown"}, .Outcome_Unknown)
 		case .Denied: return {status = .Denied}
 		case: return {status = .Failed}
@@ -253,7 +265,12 @@ write_command :: proc(host: ^Host, session: ^account.Session, args: ^spec.Select
 		if _, valid := writer.validate_payload(args, file.bytes, &session.policy, account.wall_now(session.env)); !valid {
 			return {status = .Denied}
 		}
-		if args.mode == .Apply && !writer.update_approval_ready(dir, session, args, &file, dispatch) {
+		binding: storage.Digest
+		if dispatch != {} {
+			if !update_reader(host, session, &state_reader, args) {return {status = .Denied}}
+			binding = update_binding(&state_reader)
+		}
+		if args.mode == .Apply && !writer.update_approval_ready(dir, session, args, &file, dispatch, binding) {
 			status_args := spec.Selection{id = args.id, mode = .Status, role = .Writer, account = args.account,
 				grant = args.grant, intent = args.intent}
 			historical := writer.status(dir, session, &status_args)
@@ -264,7 +281,11 @@ write_command :: proc(host: ^Host, session: ^account.Session, args: ^spec.Select
 			}
 			return {status = .Denied}
 		}
-		current, found := update_state(host, session, &state_reader, args)
+		if binding == {} {
+			if !update_reader(host, session, &state_reader, args) {return {status = .Denied}}
+			binding = update_binding(&state_reader)
+		}
+		current, found := update_state(host, session, &state_reader, args, binding)
 		if !found {return {status = .Denied}}
 		observation = current
 	}
@@ -286,7 +307,12 @@ write_command :: proc(host: ^Host, session: ^account.Session, args: ^spec.Select
 	defer transport.client_close(&api)
 	result := writer.apply(dir, session, &api, args, &file, dispatch, observation)
 	defer writer.result_destroy(&result)
-	return write_result(&result)
+	reply := write_result(&result)
+	if dispatch != {} && reply.status == .Failed &&
+				(result.state == .Accepted_Pending || result.state == .Confirmed) {
+		return {status = .Outcome_Unknown}
+	}
+	return reply
 }
 
 @(private)
@@ -418,7 +444,7 @@ verify_command :: proc(host: ^Host, session: ^account.Session, args: ^spec.Selec
 	#partial switch result {
 	case .Verified:
 		bytes, err := make([]u8, n)
-		if err != nil {return {status = .Failed}}
+		if err != nil {return {status = .Outcome_Unknown if host.env.active != nil else .Failed}}
 		copy(bytes, text[:n])
 		return {.Ok, bytes}
 	case .Replay: return response(struct{state: string}{"replay"}, .Denied)
@@ -447,8 +473,8 @@ update_binding :: proc(reader_session: ^account.Session) -> storage.Digest {
 }
 
 @(private)
-update_state :: proc(host: ^Host, session, current: ^account.Session, args: ^spec.Selection) -> (writer.Observation, bool) {
-	if !update_reader(host, session, current, args) {return {}, false}
+update_state :: proc(host: ^Host, session, current: ^account.Session, args: ^spec.Selection,
+                     reader_binding: storage.Digest) -> (writer.Observation, bool) {
 	api: transport.Client
 	if !api_open(&api, host.env) {return {}, false}
 	defer transport.client_close(&api)
@@ -466,7 +492,7 @@ update_state :: proc(host: ^Host, session, current: ^account.Session, args: ^spe
 	if !valid || !obj || model.text(object, "id") != args.target ||
 				model.text(object, "last_event") != "scheduled" || !parsed ||
 				unix <= account.wall_now(current.env) {return {}, false}
-	binding := update_binding(current)
+	binding := reader_binding
 	fingerprint := storage.frame_hash("resend/update-state/v1", args.target, scheduled, "scheduled", string(binding[:]))
-	return {fingerprint, current, account.session_live}, account.session_live(current) && account.session_live(session)
+	return {fingerprint, current, account.session_live, binding}, account.session_live(current) && account.session_live(session)
 }

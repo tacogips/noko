@@ -76,13 +76,20 @@ bound_of :: proc(session: ^account.Session) -> Digest {
 }
 
 @(private)
-request_of :: proc(args: ^spec.Selection, file: ^storage.File, url: ^model.URL) -> Digest {
+request_of :: proc(args: ^spec.Selection, file: ^storage.File, url: ^model.URL,
+                   preview, reader_binding: Digest) -> Digest {
 	numbers := [5]u64be{u64be(file.identity.device), u64be(file.identity.inode), u64be(file.parent.device),
                       u64be(file.parent.inode), u64be(len(file.bytes))}
 	method := "PATCH" if args.id == .Emails_Update else "POST"
-	return storage.frame_hash("resend/request/v1", method, string(url.buffer[:url.used]), spec.get(args.id).name,
+	request := storage.frame_hash("resend/request/v1", method, string(url.buffer[:url.used]), spec.get(args.id).name,
 		args.input, args.read_grant, args.state_account, args.state_grant, args.key, "paid" if args.paid else "unpaid",
 		string((cast(^[40]u8)&numbers)[:]), string(file.digest[:]))
+	if preview != {} && args.id == .Emails_Update {
+		if reader_binding == {} {return {}}
+		reader := reader_binding
+		return storage.frame_hash("resend/workflow-update-request/v1", string(request[:]), string(reader[:]))
+	}
+	return request
 }
 
 @(private)
@@ -123,11 +130,11 @@ preview :: proc(records: Records, session: ^account.Session, args: ^spec.Selecti
 	defer mem.zero_explicit(&key, size_of(key))
 	if !storage.signing_key(records.dir, true, &key) {return {}, false}
 	plan := Plan{version = spec.VERSION, op = args.id, issued = issued, expires = issued + TTL,
-		scope = scope_of(session), bound = bound_of(session), request = request_of(args, file, &url),
+		scope = scope_of(session), bound = bound_of(session), request = request_of(args, file, &url, frozen, observation.binding),
 		preview = frozen, observation = observation.digest, target_len = u16(len(args.target))}
 	copy(plan.target[:], args.target)
 	crypto.rand_bytes(plan.intent[:])
-	if plan.intent == {} || !records_ok(records, session) {return {}, false}
+	if plan.intent == {} || plan.request == {} || !records_ok(records, session) {return {}, false}
 	plan.tag = plan_tag(&plan, &key)
 	name: [96]u8
 	if storage.write_once(records.dir, storage.leaf(&name, "plan-", plan.intent[:]), plan_bytes(&plan)) != .Durable ||
@@ -163,10 +170,11 @@ within_time :: proc(plan: ^Plan, session: ^account.Session) -> bool {
 
 @(private)
 confirmed :: proc(plan: ^Plan, session: ^account.Session, args: ^spec.Selection, file: ^storage.File,
-                  url: ^model.URL, dispatch: Dispatch_Context) -> (Digest, bool) {
+                  url: ^model.URL, dispatch: Dispatch_Context, reader_binding: Digest) -> (Digest, bool) {
 	confirmation: Digest
+	request := request_of(args, file, url, plan.preview, reader_binding)
 	if !model.hex_read(confirmation[:], args.confirm) || !storage.equal(&confirmation, &plan.tag) ||
-				plan.bound != bound_of(session) || plan.request != request_of(args, file, url) ||
+				plan.bound != bound_of(session) || request == {} || plan.request != request ||
 				!within_time(plan, session) {return {}, false}
 	expected, good := preview_hash(dispatch.preview)
 	if !good || expected != plan.preview {return {}, false}
@@ -191,7 +199,8 @@ input_live :: proc(args: ^spec.Selection, file: ^storage.File) -> bool {
 // submitted run can reconstruct the same fingerprint after consumption or
 // expiry. Apply always repeats the strict fresh admission.
 workflow_approval :: proc(records: Records, session: ^account.Session, args: ^spec.Selection,
-                           file: ^storage.File, preview: Preview_Context, fresh: bool) -> (Digest, bool) {
+                           file: ^storage.File, preview: Preview_Context, fresh: bool,
+                           reader_binding: Digest) -> (Digest, bool) {
 	if !spec.operation_valid(args) || preview == {} || !records_ok(records, session) {return {}, false}
 	url: model.URL
 	if !model.api_url(&url, args.id, args.target, "") {return {}, false}
@@ -201,14 +210,16 @@ workflow_approval :: proc(records: Records, session: ^account.Session, args: ^sp
 	if !found {return {}, false}
 	expected, good := preview_hash(preview)
 	confirmation: Digest
+	request := request_of(args, file, &url, expected, reader_binding)
 	if !good || expected != plan.preview || !model.hex_read(confirmation[:], args.confirm) ||
 				!storage.equal(&confirmation, &plan.tag) || plan.bound != bound_of(session) ||
-				plan.request != request_of(args, file, &url) {return {}, false}
-	if fresh {
-		name: [96]u8
-		claim, consumed := storage.read_record(records.dir, storage.leaf(&name, "claim-", plan.intent[:]), size_of(Claim))
-		defer storage.file_destroy(&claim)
-		if consumed != .Absent || !within_time(&plan, session) {return {}, false}
+				request == {} || plan.request != request {return {}, false}
+	name: [96]u8
+	claim, consumed := storage.read_record(records.dir, storage.leaf(&name, "claim-", plan.intent[:]), size_of(Claim))
+	defer storage.file_destroy(&claim)
+	if fresh && (consumed != .Absent || !within_time(&plan, session)) {return {}, false}
+	if consumed != .Absent && (consumed != .Durable || !claim_valid(&key, &plan, claim.bytes)) {
+		return {}, false
 	}
 	return plan.tag, records_ok(records, session)
 }
@@ -220,6 +231,7 @@ Observation :: struct {
 	digest: Digest,
 	ctx: rawptr,
 	live: proc(rawptr) -> bool,
+	binding: Digest,
 }
 
 @(private)
@@ -230,7 +242,7 @@ observation_live :: proc(id: spec.ID, state: Observation) -> bool {
 
 // Check an update approval locally before opening its independent API read.
 update_approval_ready :: proc(records: Records, session: ^account.Session, args: ^spec.Selection,
-                               file: ^storage.File, dispatch: Dispatch_Context) -> bool {
+                               file: ^storage.File, dispatch: Dispatch_Context, reader_binding: Digest) -> bool {
 	if args.mode != .Apply || args.id != .Emails_Update || !records_ok(records, session) {return false}
 	url: model.URL
 	payload: Payload
@@ -239,7 +251,7 @@ update_approval_ready :: proc(records: Records, session: ^account.Session, args:
 	defer mem.zero_explicit(&key, size_of(key))
 	plan, found := load_plan(records, session, args, &key)
 	if !found || plan.observation == {} {return false}
-	_, allowed := confirmed(&plan, session, args, file, &url, dispatch)
+	_, allowed := confirmed(&plan, session, args, file, &url, dispatch, reader_binding)
 	if !allowed {return false}
 	name: [96]u8
 	claim, consumed := storage.read_record(records.dir, storage.leaf(&name, "claim-", plan.intent[:]), size_of(Claim))
