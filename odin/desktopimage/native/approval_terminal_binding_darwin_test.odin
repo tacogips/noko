@@ -262,6 +262,15 @@ terminal_binding_expect :: proc(t: ^testing.T, wire: []u8, o: ^Terminal_Binding_
 	testing.expect_value(t, compare_terminal2(wire, &e, &o.header, &o.evidence), want, loc = loc)
 }
 
+@(private = "file")
+terminal_binding_reject_malformed :: proc(t: ^testing.T, wire: []u8, o: ^Terminal_Binding_Original,
+                                          loc := #caller_location) {
+	terminal_binding_expect(t, wire, o, .Record, loc = loc)
+	decoded, err := decode_terminal2(wire)
+	testing.expect_value(t, err, dd.Error.Record, loc = loc)
+	testing.expect_value(t, decoded, Approval_Terminal2{}, loc = loc)
+}
+
 @(test)
 approval_terminal_binding_matches_frozen_arms :: proc(t: ^testing.T) {
 	for tag in 1..=3 {
@@ -294,6 +303,9 @@ approval_terminal_binding_incomplete_prefixes_and_exact_slots :: proc(t: ^testin
 			e := terminal_binding_expected(&other)
 			// Keep B9 equal to the presented B9 to exercise the separate slot
 			// operand. Reverse direction is checked against the next valid wire.
+			decoded, err := decode_terminal2(wire[:n])
+			testing.expect_value(t, err, dd.Error.None)
+			testing.expect(t, approval_terminal2_matches(&decoded, &e))
 			testing.expect_value(t, compare_terminal2(wire[:n], &e, &o.header, &o.evidence), dd.Error.Pin)
 			changed, size, _ := terminal2_vector(0, app_flags = next[0], dmg_flags = next[1])
 			terminal_binding_expect(t, changed[:size], &other, .None)
@@ -301,22 +313,6 @@ approval_terminal_binding_incomplete_prefixes_and_exact_slots :: proc(t: ^testin
 			testing.expect_value(t, compare_terminal2(changed[:size], &e, &other.header, &other.evidence), dd.Error.Pin)
 		}
 	}
-	wire, n, _ := terminal2_vector(0, app_flags = 2, dmg_flags = 2)
-	o := terminal_binding_original(0, app_flags = 2, dmg_flags = 2)
-	for slot, offset in ([2]int{12+69+58, 12+69+149+58}) {
-		no_hint := o
-		no_hint.slots[slot].diagnostic_id = {}
-		no_hint.header.result.submissions = no_hint.slots
-		hint := wire[offset]
-		wire[offset] = 0
-		terminal_binding_expect(t, wire[:n], &no_hint, .None)
-		e := terminal_binding_expected(&o)
-		testing.expect_value(t, compare_terminal2(wire[:n], &e, &no_hint.header, &no_hint.evidence), dd.Error.Pin)
-		wire[offset] = hint
-		e = terminal_binding_expected(&no_hint)
-		testing.expect_value(t, compare_terminal2(wire[:n], &e, &o.header, &o.evidence), dd.Error.Pin)
-	}
-
 	// A pre-run denial can carry an empty slot pair under any issued operation.
 	for operation in ([3]Engine_Operation{.Produce, .Verify, .Handoff}) {
 		empty_wire, size, _ := terminal2_vector(0)
@@ -324,6 +320,101 @@ approval_terminal_binding_incomplete_prefixes_and_exact_slots :: proc(t: ^testin
 		empty.grant = terminal_binding_grant(operation, "Approved")
 		empty.grant.nonce = empty.header.nonce
 		terminal_binding_expect(t, empty_wire[:size], &empty, .None)
+	}
+}
+
+@(test)
+approval_terminal_binding_incomplete_hint_matrix :: proc(t: ^testing.T) {
+	prefixes := [5][2]u8{{0, 0}, {1, 0}, {2, 0}, {2, 1}, {2, 2}}
+	slot_widths := [3]int{18, 75, 149}
+	kinds := [2]Submission_Kind{.App_Zip, .DMG}
+	for prefix in prefixes {
+		app_flags, dmg_flags := prefix[0], prefix[1]
+		present := u8(0)
+		for flags, i in prefix {
+			if flags != 0 do present |= u8(1) << u8(i)
+		}
+		hint_offsets := [2]int{12+69+58, 12+69+slot_widths[app_flags]+58}
+		for hints in u8(0)..=present {
+			wire, n, inner := terminal2_vector(0, app_flags = app_flags, dmg_flags = dmg_flags)
+			testing.expect_value(t, inner, 69+slot_widths[app_flags]+slot_widths[dmg_flags])
+			testing.expect_value(t, n, 12+inner)
+			o := terminal_binding_original(0, app_flags = app_flags, dmg_flags = dmg_flags)
+			engine := Engine_Result{outcome = o.header.result.outcome}
+			for kind, i in kinds {
+				bit := u8(1) << u8(i)
+				o.slots[i] = terminal_binding_slot(kind, prefix[i], (hints & bit) != 0)
+				slot := o.slots[i]
+				if (present & bit) != 0 && (hints & bit) == 0 do wire[hint_offsets[i]] = 0
+				engine.submission_dispatches[i], engine.notary_ids[i] = slot.dispatch, slot.diagnostic_id
+				if slot.accepted != {} {
+					d := slot.dispatch
+					engine.submissions[i] = {o.grant.attempt, d.invocation, o.grant.request,
+					                         kind, d.input.digest, {slot.accepted.submission_id, .Accepted}}
+				}
+			}
+			o.header.result.submissions = o.slots
+			projected, projection_err := approval_result_from_engine(&engine, o.grant, {}, {})
+			testing.expect_value(t, projection_err, dd.Error.None)
+			testing.expect_value(t, projected, o.header.result)
+			terminal_binding_expect(t, wire[:n], &o, .None)
+			inner_call, v1_err := approval_decode(Approval_Call, wire[12:n])
+			testing.expect_value(t, v1_err, dd.Error.None)
+			testing.expect_value(t, inner_call, o.header)
+			terminal_binding_reject_malformed(t, wire[12:n], &o)
+
+			for kind, i in kinds {
+				if prefix[i] == 0 do continue
+				bit := u8(1) << u8(i)
+				other := o
+				other.slots[i] = terminal_binding_slot(kind, prefix[i], (hints & bit) == 0)
+				other.header.result.submissions = other.slots
+				_, header_err := approval_encode(nil, other.header)
+				testing.expect_value(t, header_err, dd.Error.None)
+				e := terminal_binding_expected(&other)
+				if (hints & bit) == 0 {
+					// With today's one-way projection, the omitted hint would
+					// otherwise agree even with the matching, checked B9.
+					decoded, err := decode_terminal2(wire[:n])
+					testing.expect_value(t, err, dd.Error.None)
+					testing.expect(t, approval_terminal2_matches(&decoded, &e))
+				}
+				testing.expect_value(t, compare_terminal2(wire[:n], &e, &o.header, &o.evidence), dd.Error.Pin)
+			}
+		}
+	}
+}
+
+@(test)
+approval_terminal_binding_rejects_malformed_slots :: proc(t: ^testing.T) {
+	o := terminal_binding_original(0)
+	valid, size, _ := terminal2_vector(0)
+	terminal_binding_expect(t, valid[:size], &o, .None)
+	for prefix in ([4][2]u8{{0, 1}, {0, 2}, {1, 1}, {1, 2}}) {
+		wire, n, _ := terminal2_vector(0, app_flags = prefix[0], dmg_flags = prefix[1])
+		terminal_binding_reject_malformed(t, wire[:n], &o)
+	}
+	// An absent dispatch cannot have a diagnostic ID.
+	for offset in ([2]int{12+69+1, 12+69+18+1}) {
+		wire := valid
+		wire[offset] = 71
+		terminal_binding_reject_malformed(t, wire[:size], &o)
+	}
+
+	o = terminal_binding_original(0, app_flags = 2, dmg_flags = 2)
+	valid, size, _ = terminal2_vector(0, app_flags = 2, dmg_flags = 2)
+	terminal_binding_expect(t, valid[:size], &o, .None)
+	for slot_start, i in ([2]int{12+69, 12+69+149}) {
+		// Each mutation leaves the other slot and the checked call untouched.
+		for offset in ([5]int{0, 1+16, 58, 74, 75+16}) {
+			wire := valid
+			switch offset {
+			case 0, 74: wire[slot_start+offset] = 2 // invalid presence flag
+			case 1+16, 75+16: wire[slot_start+offset] = 2-u8(i) // wrong kind
+			case 58: wire[slot_start+offset] = 73 // hint differs from acceptance
+			}
+			terminal_binding_reject_malformed(t, wire[:size], &o)
+		}
 	}
 }
 
@@ -365,25 +456,77 @@ approval_terminal_binding_checks_header_and_codec_bounds :: proc(t: ^testing.T) 
 	terminal_binding_expect(t, wire[:n-1], &o, .Record)
 	terminal_binding_expect(t, wire[:n+1], &o, .Record)
 	terminal_binding_expect(t, wire[12:12+inner], &o, .Record)
+	for offset in ([3]int{12+9, 12+25, 12+41}) {
+		changed := wire
+		changed[offset] = 0
+		terminal_binding_reject_malformed(t, changed[:n], &o)
+	}
 
 	// Negative result fields are full comparisons, even at the same header.
-	for offset in ([5]int{62, 63, 64, 65, 67}) {
+	for offset in ([6]int{62, 63, 64, 65, 66, 67}) {
 		other := o
+		changed := wire
 		switch offset {
-		case 62: other.header.result.outcome.status = .Failed
-		case 63: other.header.result.outcome.primary = .Timeout
-		case 64: other.header.result.outcome.cleanup = .IO
-		case 65: other.header.result.tool = .Recovery_Required
-		case 67: other.header.result.publication = .Recovery_Required
+		case 62:
+			other.header.result.outcome.status = .Failed
+			changed[12+offset] = u8(Engine_Status.Failed)
+		case 63:
+			other.header.result.outcome.primary = .Timeout
+			changed[12+offset] = u8(dd.Error.Timeout)
+		case 64:
+			other.header.result.outcome.cleanup = .IO
+			changed[12+offset] = u8(dd.Error.IO)
+		case 65:
+			other.header.result.tool = .Recovery_Required
+			changed[12+offset] = u8(Tool_Error.Recovery_Required)
+		case 66:
+			other.header.result.phase = .Active
+			changed[12+offset] = u8(di.Phase.Active)
+		case 67:
+			other.header.result.publication = .Recovery_Required
+			changed[12+offset] = u8(Approval_Publication.Recovery_Required)
 		}
+		terminal_binding_expect(t, changed[:n], &other, .None)
+		terminal_binding_expect(t, changed[:n], &o, .Pin)
 		terminal_binding_expect(t, wire[:n], &other, .Pin)
 	}
 	other := o
-	other.header.result.phase = .Active
-	terminal_binding_expect(t, wire[:n], &other, .Pin)
-	other = o
 	other.header.grant = o.grant
 	terminal_binding_expect(t, wire[:n], &other, .Record)
+}
+
+@(test)
+approval_terminal_binding_checks_arm_after_scope :: proc(t: ^testing.T) {
+	wire, n, _ := terminal2_vector(1)
+	o := terminal_binding_original(1)
+	terminal_binding_expect(t, wire[:n], &o, .None)
+	e := terminal_binding_expected(&o)
+	incomplete := terminal_binding_original(0)
+	wrong_completion := incomplete.header
+	wrong_completion.nonce, wrong_completion.effect = o.header.nonce, o.header.effect
+	_, err := approval_encode(nil, wrong_completion)
+	testing.expect_value(t, err, dd.Error.None)
+	testing.expect_value(t, compare_terminal2(wire[:n], &e, &wrong_completion, &o.evidence), dd.Error.Authority)
+
+	wrong_opcode := o.header
+	wrong_opcode.opcode, wrong_opcode.result = .Current, {}
+	_, err = approval_encode(nil, wrong_opcode)
+	testing.expect_value(t, err, dd.Error.None)
+	testing.expect_value(t, compare_terminal2(wire[:n], &e, &wrong_opcode, &o.evidence), dd.Error.Authority)
+
+	e.issue_parent = nil
+	testing.expect_value(t, compare_terminal2(wire[:n], &e, &wrong_opcode, &incomplete.evidence), dd.Error.Authority)
+	testing.expect_value(t, compare_terminal2(wire[:n], &e, &o.header, &incomplete.evidence), dd.Error.Record)
+	testing.expect_value(t, compare_terminal2(wire[:n], &e, &o.header, &o.evidence), dd.Error.Invalid)
+	testing.expect_value(t, compare_terminal2(wire[:n-1], &e, &o.header, &o.evidence), dd.Error.Record)
+	e.submissions[0] = nil
+	testing.expect_value(t, compare_terminal2(wire[:n-1], &e, &o.header, &o.evidence), dd.Error.Invalid)
+
+	empty_wire, size, _ := terminal2_vector(0)
+	terminal_binding_expect(t, empty_wire[:size], &incomplete, .None)
+	e = terminal_binding_expected(&incomplete)
+	testing.expect_value(t, compare_terminal2(empty_wire[:size], &e, &incomplete.header, &o.evidence), dd.Error.Record)
+	testing.expect_value(t, compare_terminal2(empty_wire[:size], &e, &incomplete.header, &incomplete.evidence), dd.Error.None)
 }
 
 @(test)
