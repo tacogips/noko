@@ -3,15 +3,37 @@ package metamarketing
 import "core:strconv"
 import "core:strings"
 import auth "../auth"
+import effects "../soceffects"
 import spec "spec"
 
-Mode :: enum u8 {Invalid, Read, Preview, Apply, Status, Offline, Saved_Preview}
+Mode :: enum u8 {Invalid, Read, Preview, Apply, Status, Offline, Saved_Preview, Reconcile}
+
+// Parsed strings borrow argv for the synchronous family call. The family
+// revalidates this value before opening a plan or inspecting a claim.
+Plan_Review :: struct {
+    intent: effects.Intent_ID,
+    account, grant, related_grant: string,
+    target_account, api_version, input, read_grant: string,
+    reader_account, reader_grant: string,
+}
+
+valid_plan_review :: proc(review: Plan_Review) -> bool {
+    right, at, alias := strings.partition(review.related_grant, "@")
+    return review.intent != {} &&
+           auth.valid_name(review.account) && auth.valid_name(review.reader_account) &&
+           review.reader_account != review.account &&
+           review.grant == "plan.reconcile" && at == "@" && right == "plan.apply" &&
+           alias == review.account && review.reader_grant == "graph.get" &&
+           spec.account(review.target_account) && spec.api_version(review.api_version) &&
+           spec.relative_path(review.input) && review.read_grant == review.input
+}
 
 Command :: struct {
     id: spec.ID,
     account: string,
     mode: Mode,
     operands: spec.Operands,
+    review: Plan_Review,
     confirmation: Confirmation,
     apply, confirm, status, previous: string,
     input_grant, output_grant, snapshot, step: string,
@@ -22,6 +44,7 @@ Flag :: enum {
     Account, Grant, ID, Version, Path, Query, Pages, Items, Bytes, Target, Body,
     Input, Read_Grant, Plan_Out, Create_Grant, Plan, Apply, Confirm, Status,
     Confirm_ID, Confirm_Path, Confirm_Account, Confirm_Status, Previous, Snapshot, Step,
+    Intent, Related_Grant, Reader_Account, Reader_Grant,
 }
 
 @(private)
@@ -33,6 +56,8 @@ FLAGS :: [Flag]string{
     .Plan = "--plan", .Apply = "--apply", .Confirm = "--confirm", .Status = "--status",
     .Confirm_ID = "--confirm-id", .Confirm_Path = "--confirm-path", .Confirm_Account = "--confirm-account",
     .Confirm_Status = "--confirm-status", .Previous = "--previous", .Snapshot = "--snapshot", .Step = "--step",
+    .Intent = "--intent", .Related_Grant = "--related-grant",
+    .Reader_Account = "--reader-account", .Reader_Grant = "--reader-grant",
 }
 
 @(private)
@@ -88,10 +113,23 @@ parse :: proc(argv: []string) -> (Command, bool) {
     if !auth.valid_name(values[.Account]) || values[.Grant] != row.name {return {}, false}
     result := Command{id = id, account = values[.Account]}
     seen -= {.Account, .Grant}
+    if id == .Plan_Reconcile {
+        if seen != {.Intent, .Related_Grant, .Target, .Version, .Input, .Read_Grant,
+                    .Reader_Account, .Reader_Grant} {return {}, false}
+        review := Plan_Review{
+            account = result.account, grant = values[.Grant], related_grant = values[.Related_Grant],
+            target_account = values[.Target], api_version = values[.Version],
+            input = values[.Input], read_grant = values[.Read_Grant],
+            reader_account = values[.Reader_Account], reader_grant = values[.Reader_Grant],
+        }
+        if !unhex(values[.Intent], review.intent[:]) || !valid_plan_review(review) {return {}, false}
+        result.mode, result.review = .Reconcile, review
+        return result, true
+    }
     if .Snapshot in seen || .Step in seen {
         expected: bit_set[Flag] = {.Plan, .Snapshot, .Step}
         if id == .Plan_Apply {expected += {.Read_Grant}}
-        if row.effect == .Read || row.effect == .Local_Write || seen != expected ||
+        if (row.effect != .Submit && row.effect != .Delete) || seen != expected ||
            id == .Plan_Apply && !spec.relative_path(values[.Read_Grant]) {
             return {}, false
         }
@@ -113,7 +151,7 @@ parse :: proc(argv: []string) -> (Command, bool) {
         case .Object, .Edge, .Account: allowed = {.ID, .Query}
         case .Graph: allowed = {.Version, .Path, .Query}
         case .Collect: allowed = {.Version, .Path, .Query, .Pages, .Items, .Bytes}
-        case .Create, .Update, .Post, .Offline, .Plan_File: return {}, false
+        case .Create, .Update, .Post, .Offline, .Plan_File, .Plan_Review: return {}, false
         }
         if seen-allowed != {} {return {}, false}
         result.mode = .Read
@@ -185,7 +223,7 @@ parse :: proc(argv: []string) -> (Command, bool) {
             }
             result.operands = value
         }
-    case .Invalid: return {}, false
+    case .Invalid, .Reconcile: return {}, false
     }
     return result, spec.validate(result.id, result.operands) == .Valid
 }

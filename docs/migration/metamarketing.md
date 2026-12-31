@@ -97,22 +97,76 @@ Repeat the same operands with `--apply ID --confirm DIGEST` and
 when applied. The separate native approval expires after 300 seconds.
 For deletion, use a deleter role and its own operation. Typed deletes
 require `--confirm-id ID`. The generic delete requires
-`--confirm-path PATH`.
+`--confirm-path PATH`. The historical selectors below also accept
+`--help --operation`. Supply the grant from the last column with any
+selector. The catalog lists the canonical names.
+
+| Word selector | Dotted selector | Canonical operation and grant |
+| --- | --- | --- |
+| `ads campaigns delete` | `ads.campaigns.delete` | `ads.campaign.delete` |
+| `ads ad-sets delete` | `ads.ad-sets.delete` | `ads.adset.delete` |
+| `ads ads delete` | `ads.ads.delete` | `ads.ad.delete` |
+| `ads ad-creatives delete` | `ads.ad-creatives.delete` | `ads.adcreative.delete` |
+| `graph delete` | `graph.delete` | `generic.delete` |
 
 Inspect a receipt with the exact operation, account and grant followed by
-`--status ID`. A durable receipt survives loss of stdout. An interrupted
-effect may remain unknown. The reconciliation API requires an independently
-granted reader and a trusted proof adapter for the exact claimed attempt.
-An observed present or absent object alone is insufficient. Only verified
-no-effect permits a fresh preview that explicitly names the prior attempt
-with `--previous ID`. Remote media upload requires its separately reviewed
-session and range protocol. The checked media preview and reader expose no
-media dispatch.
+`--status ID`. A durable receipt survives loss of stdout.
+
+### Review an interrupted plan
+
+Use the original writer alias, input path, API version, intent and
+target account. Supply a separate reader alias and its exact grant.
+
+```sh
+noko connector meta-marketing plan.reconcile --account fw --grant plan.reconcile \
+  --related-grant plan.apply@fw --target-account act_123 --api-version v25.0 \
+  --input pause.json --read-grant pause.json --intent 12121212121212121212121212121212 \
+  --reader-account fr --reader-grant graph.get
+```
+
+Replace the example intent with the ID returned by the original preview.
+The inspection accepts the same authenticated historical plan after the
+dispatch age or approval window expires. Its writer policies authorize
+`plan.apply` and `plan.reconcile` on the full Graph path
+`act_123/campaigns` with the configured file root, and the original apply
+policy separately authorizes reading the file at the empty target. The
+reader's `graph.get` policy authorizes the same full path with an empty
+file root. The writer and reader must match issuer, subject and client.
+
+The review sends zero provider requests. The pinned local broker looks
+up independent evidence for the exact authenticated claim. An observed
+object or operator-supplied verdict cannot establish delivery. The
+broker owner installs an independently signed decision from private
+stdin, with an exact packet of at most 8192 bytes ending at EOF.
+
+```sh
+noko connector meta-marketing broker-install-decision --state-dir BROKER_STATE \
+  --writer-uid WRITER_UID < signed-decision
+```
+
+Provision the broker's private adjudicator pin and audit records through
+the broker owner. The decision must bind the original claim and audit,
+pass signature validation and remain within its validity window. A
+stale, unavailable or conflicting decision leaves an uncertain delivery
+unknown. A matching durable resolution is available after restart.
+
+An inspected result is one JSON line with `intent`, `phase`, `category`,
+`confirmed`, `durable` and `resolution`. The resolution is
+`verifiedEffect`, `verifiedNoEffect` or `none`. Both verified resolutions
+and a direct completed receipt exit 0. An unsent or rejected result
+with no resolution exits 1. Invalid arguments exit 2, policy denial
+exits 3 and an unknown or incomplete delivery exits 4. Only
+`verifiedNoEffect` permits a fresh approval naming the prior attempt
+with `--previous ID` and then one linked successor.
+
+The checked media preview and reader support pinned file inspection.
+Remote media upload requires its separately reviewed session and range
+protocol.
 
 ## Saved workflow
 
-The saved literal uses the same canonical operation and camel-case
-operands. For a campaign read, use `ads.campaigns.list` with
+Saved steps use canonical operation names and camel-case operands.
+`plan.reconcile` and broker maintenance are standalone commands. For a campaign read, use `ads.campaigns.list` with
 `{"id":"123"}`. For a paused create, use `ads.campaign.create` with
 `{"targetAccount":"act_123","body":{"status":"PAUSED"}}`. A stored file
 operand requires `path`, `length` and lowercase `sha256` under `input`.

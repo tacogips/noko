@@ -22,4 +22,10 @@ ALIASES :: [?]Alias{
     {{"ads", "ads", "delete"}, .Ad_Delete},
     {{"ads", "ad-creatives", "delete"}, .Creative_Delete},
     {{"graph", "delete"}, .Generic_Delete},
+    {{"ads.campaigns.delete"}, .Campaign_Delete},
+    {{"ads.ad-sets.delete"}, .Ad_Set_Delete},
+    {{"ads.ads.delete"}, .Ad_Delete},
+    {{"ads.ad-creatives.delete"}, .Creative_Delete},
+    {{"graph.delete"}, .Generic_Delete},
+    {{"plan", "reconcile"}, .Plan_Reconcile},
 }

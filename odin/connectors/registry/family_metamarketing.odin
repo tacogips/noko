@@ -12,6 +12,7 @@ metamarketing_syntax, metamarketing_examples: [len(meta.ROWS)][1024]u8
 metamarketing_local_commands := [?]Social_Command{
     {{"auth"}, ""},
     {{"broker"}, ""},
+    {{"broker-install-decision"}, ""},
     {{"catalog", "list"}, ""},
     {{"health"}, ""},
     {{"version"}, ""},
@@ -37,11 +38,16 @@ Preview other writes and deletions with --plan. Apply repeats those operands
 with --apply ID --confirm DIGEST. A POST requires --confirm-account,
 --confirm-path and --confirm-status PAUSED. A DELETE requires --confirm-id
 for typed IDs or --confirm-path for a Graph path.
-Inspect --status ID after interrupted delivery.
+Inspect --status ID after interrupted delivery. For an interrupted plan.apply,
+use plan.reconcile with the original plan, the related plan.apply@ALIAS
+grant and a separate graph.get reader. It inspects broker evidence without
+sending a provider request. An unavailable decision leaves delivery unknown.
 
 Run broker --state-dir DIR --socket PATH --writer-uid UID under the separate
 broker owner. Keep its state directory private and use a shared group for
 the private socket directory. The writer uses owner-provisioned broker config.
+The broker owner installs a signed decision from private stdin with
+broker-install-decision --state-dir DIR --writer-uid UID.
 `,
 }
 @(private = "file")
@@ -75,6 +81,10 @@ register_metamarketing :: proc "contextless" () {
             effect = .Write
             effects = {.Writes_Store}
             description = "Exclusive offline schema 5 plan publication"
+        case .Reconcile:
+            effect = .Write
+            effects = {.Reads_Local, .Reads_Store, .Writes_Store}
+            description = "Protected plan and journal inspection, pinned local broker lookup and resolution publication"
         case .Invalid: return
         }
         if row.shape == .Plan_File {effects += {.Reads_Local}}

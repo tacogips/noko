@@ -44,12 +44,13 @@ ID :: enum u16 {
     Ad_Delete,
     Creative_Delete,
     Generic_Delete,
+    Plan_Reconcile,
 }
 
 Role :: enum u8 {Invalid, Reader, Writer, Deleter}
-Effect :: enum u8 {Invalid, Read, Local_Write, Submit, Delete}
-Phase :: enum u8 {Invalid, Read, Publish_Plan, Post_Paused, Delete}
-Shape :: enum u8 {Account_List, Account, Edge, Object, Graph, Collect, Create, Update, Post, Offline, Plan_File}
+Effect :: enum u8 {Invalid, Read, Local_Write, Submit, Delete, Reconcile}
+Phase :: enum u8 {Invalid, Read, Publish_Plan, Post_Paused, Delete, Reconcile}
+Shape :: enum u8 {Account_List, Account, Edge, Object, Graph, Collect, Create, Update, Post, Offline, Plan_File, Plan_Review}
 Diagnostic :: enum u8 {Invalid, Valid}
 
 FileRef :: struct {path: string, length: u64, sha256: [32]u8}
@@ -110,6 +111,7 @@ ROWS :: [?]Row{
     {.Ad_Delete, "ads.ad.delete", "noko.connector.meta-marketing.ads.ad.delete", .Deleter, .Delete, .Delete, .Object, "", "--id ID --plan", "--id 123 --plan", "exact deleter operation and target", "one confirmed DELETE, 300 s approval"},
     {.Creative_Delete, "ads.adcreative.delete", "noko.connector.meta-marketing.ads.adcreative.delete", .Deleter, .Delete, .Delete, .Object, "", "--id ID --plan", "--id 123 --plan", "exact deleter operation and target", "one confirmed DELETE, 300 s approval"},
     {.Generic_Delete, "generic.delete", "noko.connector.meta-marketing.generic.delete", .Deleter, .Delete, .Delete, .Graph, "", "--api-version VERSION --path PATH --plan", "--api-version v25.0 --path act_123 --plan", "exact deleter operation and target", "one confirmed DELETE, 300 s approval"},
+    {.Plan_Reconcile, "plan.reconcile", "noko.connector.meta-marketing.plan.reconcile", .Writer, .Reconcile, .Reconcile, .Plan_Review, "", "--related-grant plan.apply@ALIAS --target-account ACCOUNT --api-version VERSION --input FILE --read-grant FILE --intent ID --reader-account READER --reader-grant graph.get", "--related-grant plan.apply@fw --target-account act_123 --api-version v25.0 --input pause.json --read-grant pause.json --intent 12121212121212121212121212121212 --reader-account fr --reader-grant graph.get", "exact writer and related apply rights, exact input path and distinct graph.get reader", "1 MiB plan, 120 s, pinned broker, zero provider requests"},
 }
 
 get :: proc(id: ID) -> Row {

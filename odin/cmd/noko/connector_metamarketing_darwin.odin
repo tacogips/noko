@@ -31,6 +31,9 @@ metamarketing_help :: proc(args: []string) -> (int, bool) {
     switch args[1] {
     case "auth": text = social.Auth_Help
     case "broker": text = "broker --state-dir DIR --socket PATH --writer-uid UID\n"
+    case "broker-install-decision":
+        text = "broker-install-decision --state-dir DIR --writer-uid UID\n" +
+               "Install a signed decision from private stdin as the broker owner.\n"
     case "catalog": text = "catalog list\n"
     case "health": text = "health\nReports local adapter availability.\n"
     case "version": text = "version\nReports the Meta Marketing schema version.\n"
@@ -40,12 +43,33 @@ metamarketing_help :: proc(args: []string) -> (int, bool) {
 }
 
 @(private)
+metamarketing_alias_help :: proc(tail: []string) -> (int, bool) {
+    // Exact alias selectors render the canonical operation block.
+    if len(tail) < 2 {return 0, false}
+    end := len(tail)-1
+    if len(tail) >= 3 && tail[end-1] == "--help" && tail[end] == "--operation" {end -= 1}
+    if tail[end] != "--help" && tail[end] != "-h" {return 0, false}
+    id, used := meta.select(tail[:end])
+    if id == .Invalid || used != end || spec.resolve(tail[0]) != .Invalid {return 0, false}
+    name := spec.get(id).name
+    family, _, found := connector_social_route(spec.FAMILY)
+    if !found {return connector_social_unavailable(), true}
+    for row, i in family.social.operations {
+        if row.name == name {
+            return connector_social_blocks(family.social.operations[i:i+1]), true
+        }
+    }
+    return connector_social_unavailable(), true
+}
+
+@(private)
 metamarketing_run :: proc(args: []string) -> (int, bool) {
     if len(args) < 2 || args[0] != spec.FAMILY {return 0, false}
     argv := args[1:]
     switch argv[0] {
     case "auth": return metamarketing_auth(argv[1:]), true
     case "broker": return metamarketing_broker(argv[1:]), true
+    case "broker-install-decision": return metamarketing_install_decision(argv[1:]), true
     case "catalog":
         if len(argv) != 2 || argv[1] != "list" {return 2, true}
         return metamarketing_catalog(), true
@@ -63,6 +87,7 @@ metamarketing_run :: proc(args: []string) -> (int, bool) {
         return metamarketing_snapshot(command), true
     }
     if command.mode == .Offline {return metamarketing_offline(command), true}
+    if command.mode == .Reconcile {return metamarketing_review(command.review), true}
     return metamarketing_invoke(command), true
 }
 
@@ -83,6 +108,7 @@ Meta_Marketing_Local :: struct {
     home: string,
     store: auth.Store,
     store_open: bool,
+    open_exit: int,
     account: social.Env,
     journal: meta.Journal,
     key: meta.Digest,
@@ -92,10 +118,13 @@ Meta_Marketing_Local :: struct {
 @(private)
 metamarketing_local_open :: proc(local: ^Meta_Marketing_Local, accounts, file_access, mutation: bool,
                                  a: mem.Allocator) -> bool {
-    local^ = {app = -1, base = -1, effects_dir = -1, anchor_dir = -1, files_dir = -1}
+    local^ = {app = -1, base = -1, effects_dir = -1, anchor_dir = -1, files_dir = -1, open_exit = 1}
     home := os.get_env("HOME", a)
     opened, status := approot.open(home, .App, false)
-    if status != .Ready {return false}
+    if status != .Ready {
+        if status != .IO {local.open_exit = 3}
+        return false
+    }
     local.app, local.home = posix.FD(opened), home
     info: posix.stat_t
     if !store.private_directory(local.app) || posix.fstat(local.app, &info) != .OK {return false}
@@ -115,7 +144,10 @@ metamarketing_local_open :: proc(local: ^Meta_Marketing_Local, accounts, file_ac
         path, err := strings.concatenate({root, "/credentials"}, a)
         if err != nil {return false}
         loaded, ready := auth.open(path, false)
-        if ready != .Ok {return false}
+        if ready != .Ok {
+            if ready != .IO && ready != .Memory {local.open_exit = 3}
+            return false
+        }
         local.store, local.store_open = loaded, true
         local.account.store = &local.store
     }
@@ -212,33 +244,59 @@ metamarketing_live :: proc(user: rawptr) -> bool {
 metamarketing_now :: proc(_: rawptr) -> i64 {return time.time_to_unix(time.now())}
 
 @(private = "file")
-metamarketing_broker :: proc(args: []string) -> int {
-    if len(args) != 6 {return 2}
+metamarketing_broker_config :: proc(args: []string, install: bool) -> (broker.Config, bool) {
+    if len(args) != (4 if install else 6) {return {}, false}
     config: broker.Config
     uid_given := false
     for i := 0; i < len(args); i += 2 {
         value := args[i+1]
-        if value == "" || strings.has_prefix(value, "--") {return 2}
+        if value == "" || strings.has_prefix(value, "--") {return {}, false}
         switch args[i] {
         case "--state-dir":
-            if config.state_dir != "" {return 2}
+            if config.state_dir != "" {return {}, false}
             config.state_dir = value
         case "--socket":
-            if config.socket != "" {return 2}
+            if install || config.socket != "" {return {}, false}
             config.socket = value
         case "--writer-uid":
             uid, ok := strconv.parse_u64(value, 10)
-            if uid_given || !ok || uid > u64(max(u32)) {return 2}
+            if uid_given || !ok || uid > u64(max(u32)) || (install && !spec.numeric(value)) {return {}, false}
             config.writer_uid, uid_given = u32(uid), true
-        case: return 2
+        case: return {}, false
         }
     }
-    if config.socket == "" || config.state_dir == "" || !uid_given {return 2}
+    config.active = metamarketing_active
+    return config, config.state_dir != "" && uid_given && (install || config.socket != "")
+}
+
+@(private = "file")
+metamarketing_install_decision :: proc(args: []string) -> int {
+    config, valid := metamarketing_broker_config(args, true)
+    if !valid {return 2}
+    // The extra byte distinguishes an exact 8192-byte packet at EOF
+    // from a truncated prefix of an oversized packet.
+    packet: [8193]u8
+    used := 0
+    for used < len(packet) {
+        n := posix.read(0, raw_data(packet[used:]), uint(len(packet)-used))
+        if n < 0 && posix.errno() == .EINTR {continue}
+        if n < 0 {return 1}
+        if n == 0 {break}
+        used += int(n)
+    }
+    if used == 0 || used == len(packet) {return 1}
+    if broker.install_decision(config, packet[:used]) {return 0}
+    return service_error("noko: Meta Marketing broker decision refused\n", 1)
+}
+
+@(private = "file")
+metamarketing_broker :: proc(args: []string) -> int {
+    config, valid := metamarketing_broker_config(args, false)
+    if !valid {return 2}
     old_int := posix.signal(.SIGINT, metamarketing_signal)
     old_term := posix.signal(.SIGTERM, metamarketing_signal)
     defer posix.signal(.SIGINT, old_int)
     defer posix.signal(.SIGTERM, old_term)
-    config.active = metamarketing_active
     if broker.serve(config) {return 0}
     return service_error("noko: Meta Marketing broker unavailable\n", 1)
 }
@@ -312,6 +370,51 @@ metamarketing_exit :: proc(category: effects.Category) -> int {
     case .Rejected, .Unsent: return service_error("noko: Meta Marketing operation failed\n", 1)
     }
     return 1
+}
+
+@(private)
+metamarketing_review_exit :: proc(result: effects.Review_Outcome) -> int {
+    switch result.resolution {
+    case .Verified_Effect:
+        if result.out.durable && result.out.category == .Complete &&
+           result.out.phase == 1 && result.out.confirmed == 1 {return 0}
+    case .Verified_No_Effect:
+        if result.out.durable && result.out.category == .Unsent &&
+           result.out.phase == 1 && result.out.confirmed == 0 {return 0}
+    case .None:
+        if result.out.category != .Complete ||
+           (result.out.durable && result.out.phase == 1 && result.out.confirmed == 1) {
+            return metamarketing_exit(result.out.category)
+        }
+    }
+    return metamarketing_exit(.Unknown)
+}
+
+@(private = "file")
+metamarketing_review :: proc(review: meta.Plan_Review) -> int {
+    arena: mem.Dynamic_Arena
+    mem.dynamic_arena_init(&arena, context.allocator, context.allocator)
+    defer mem.dynamic_arena_destroy(&arena)
+    a := mem.dynamic_arena_allocator(&arena)
+    local: Meta_Marketing_Local
+    opened := metamarketing_local_open(&local, true, true, true, a)
+    if !opened {
+        code := local.open_exit
+        if !metamarketing_close(&local) {return 1}
+        if code == 3 {return metamarketing_exit(.Denied)}
+        return 1
+    }
+    buffer: [256]u8
+    source := meta.broker_proof_source(&local.host)
+    count, result := meta.review_plan(&local.host, review, source, buffer[:], a)
+    if !metamarketing_close(&local) {return 1}
+    if result.out.category == .Invalid || result.out.category == .Denied {
+        return metamarketing_exit(result.out.category)
+    }
+    if count < 0 || count > len(buffer) {return 1}
+    if count == 0 && (result.resolution != .None || result.out.category == .Complete) {return 1}
+    if count > 0 && help_write(string(buffer[:count])) != 0 {return 1}
+    return metamarketing_review_exit(result)
 }
 
 @(private = "file")

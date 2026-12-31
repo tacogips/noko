@@ -80,6 +80,9 @@ connector_social_help :: proc(args: []string) -> (int, bool) {
 	list := len(tail) == 2 && tail[0] == "--help" && tail[1] == "--operations"
 	single := (len(tail) == 3 && tail[1] == "--help" && tail[2] == "--operation") ||
 	          (len(tail) == 2 && (tail[1] == "--help" || tail[1] == "-h"))
+	if args[0] == "meta-marketing" {
+		if code, handled := metamarketing_alias_help(tail); handled {return code, true}
+	}
 	if !list && !single &&
 	   (slice.contains(tail, "--operations") || slice.contains(tail, "--operation")) {
 		return connector_social_usage(), true
