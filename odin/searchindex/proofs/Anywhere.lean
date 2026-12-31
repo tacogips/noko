@@ -836,7 +836,7 @@ private theorem query_unblocked (s : Snapshot) (pinned : Bool) (scope : Key)
       let verdict := readVerdict h s.w (wantOf scope)
       if verdict ≠ .allow then keep s verdict
       else ⟨⟨s, hits s.w h scope⟩, .ok⟩ := by
-  simp only [doQuery, openRead, ite_false]
+  simp only [doQuery, openRead, Bool.false_eq_true, ite_false]
 
 private theorem query_book (s : Snapshot) (pinned : Bool) (scope : Key) :
     (doQuery s pinned scope).state.snap.book = s.book := by
