@@ -37,7 +37,7 @@ when store.RACE_AUDIT {
 		return mapping.started
 	}
 
-	evidence_file :: proc(fd: posix.FD, size: i64, info: ^posix.stat_t) -> bool {
+	evidence_file :: proc(fd: posix.FD, size: posix.off_t, info: ^posix.stat_t) -> bool {
 		return descriptor(fd, {.RDWR}, 0o100000, info) &&
 			u32(transmute(posix._mode_t)info.st_mode) == 0o100600 &&
 			info.st_nlink == 1 && info.st_size == size

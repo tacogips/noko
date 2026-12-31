@@ -69,7 +69,7 @@ expected :: proc(child: ^Child, stage: Stage) -> Frame {
 	return frame
 }
 
-send :: proc(child: ^Child, stage: Stage, result, error: i32 = 0, device, inode: u64 = 0) -> bool {
+send :: proc(child: ^Child, stage: Stage, result: i32 = 0, error: i32 = 0, device: u64 = 0, inode: u64 = 0) -> bool {
 	frame := expected(child, stage)
 	frame.result, frame.error, frame.device, frame.inode = result, error, device, inode
 	return transfer(child, &frame, true)

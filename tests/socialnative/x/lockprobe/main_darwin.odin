@@ -11,10 +11,10 @@ import store "../../../../odin/connectors/intentstore"
 
 CANDIDATE :: #config(X_LOCK_CANDIDATE, false)
 
-foreign import libc "system:c"
+foreign import libsystem "system:System"
 Checkpoint :: proc "c" (user: rawptr, stage, fd, error: c.int)
 Boundary :: proc "c" (callback: Checkpoint, user: rawptr, dir: posix.FD, leaf: cstring, stage: c.int)
-foreign libc {
+foreign libsystem {
 	sandbox_init_with_parameters :: proc "c" (profile: cstring, flags: u64, params: ^cstring, error: ^cstring) -> c.int ---
 	dlsym :: proc "c" (handle: rawptr, name: cstring) -> rawptr ---
 }
@@ -77,7 +77,7 @@ configure_and_call :: proc(child: ^Child, args: []string) -> int {
 	device, device_ok := strconv.parse_u64(args[8], 10)
 	inode, inode_ok := strconv.parse_u64(args[9], 10)
 	if !role_ok || role < 1 || role > 2 || !gap_ok || gap > 2 ||
-	   !device_ok || device > max(u32) || !inode_ok || inode == 0 {return 13}
+	   !device_ok || device > u64(max(u32)) || !inode_ok || inode == 0 {return 13}
 	child.gap = c.int(gap)
 	child.base = {magic = {'N','X','L','O','C','K','0','1'}, role = u8(role),
 		candidate = u8(CANDIDATE), audited = u8(store.RACE_AUDIT)}
@@ -123,7 +123,7 @@ configure_and_call :: proc(child: ^Child, args: []string) -> int {
 		if !CANDIDATE || !store.RACE_AUDIT {return 15}
 		symbol := dlsym(rawptr(uintptr(max(uintptr) - 1)), "x_lockprobe_boundary") // RTLD_DEFAULT
 		if symbol == nil {return 15}
-		boundary = transmute(Boundary)symbol
+		boundary = cast(Boundary)symbol
 	}
 
 	when store.RACE_AUDIT {
@@ -145,7 +145,8 @@ configure_and_call :: proc(child: ^Child, args: []string) -> int {
 	// Cleanup is acknowledged only after release, sealing, unmap and closing
 	// all capabilities except the outgoing pipe itself.
 	closed := true
-	for fd in [?]^posix.FD{&child.dir, &child.input, &child.event, &child.ticket} {
+	fds := [?]^posix.FD{&child.dir, &child.input, &child.event, &child.ticket}
+	for fd in fds {
 		if fd^ != 0 {
 			if posix.close(fd^) != .OK {closed = false}
 			fd^ = 0
@@ -175,8 +176,8 @@ decode_hex :: proc(value: string, buffer: []u8) -> bool {
 		for digit in value[2*i:2*i+2] {
 			byte <<= 4
 			switch digit {
-			case '0'..='9': byte |= digit - '0'
-			case 'a'..='f': byte |= digit - 'a' + 10
+			case '0'..='9': byte |= u8(digit - '0')
+			case 'a'..='f': byte |= u8(digit - 'a' + 10)
 			case: return false
 			}
 		}
