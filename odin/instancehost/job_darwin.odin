@@ -87,7 +87,7 @@ job_run :: proc(job: ^Job) {
 // refer to storage their caller keeps through the physical join.
 job_start :: proc(root: string, proposal: Proposal, guard: Guard, observer: Observer, a: mem.Allocator) -> (^Job, bool) {
 	job, err := new(Job, a)
-	if err != nil {return nil, false}
+	if err != nil || job == nil {return nil, false}
 	job.root, job.proposal, job.guard, job.observer, job.allocator = root, proposal, guard, observer, a
 	// lifetime: the hub worker owns the heap job and joins before freeing it.
 	handle := thread.create_and_start_with_poly_data(job, job_run)

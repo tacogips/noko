@@ -56,7 +56,7 @@ choices_read :: proc(home: string, stamp: as.Desktop_Stamp, a := context.allocat
 	defer virtual.arena_destroy(&arena)
 	scratch := virtual.arena_allocator(&arena)
 	snap, snap_err := new(pv.Snapshot, scratch)
-	if snap_err != nil || providerstore.load(&l, LOCAL_ACTOR, snap, read_only = true) != .None {return {}, false}
+	if snap_err != nil || snap == nil || providerstore.load(&l, LOCAL_ACTOR, snap, read_only = true) != .None {return {}, false}
 	cfg, status := modelstore.load(home, scratch)
 	if status != .Ready && status != .Absent {return {}, false}
 	for d in pv.Driver {
@@ -68,7 +68,7 @@ choices_read :: proc(home: string, stamp: as.Desktop_Stamp, a := context.allocat
 		if mc.model_ok(route, model) {snap.defaults[d], _ = pv.text_make(model)}
 	}
 	catalog, catalog_err := new(models.Runtime_Catalog, scratch)
-	if catalog_err != nil {return {}, false}
+	if catalog_err != nil || catalog == nil {return {}, false}
 	models.runtime_catalog(snap, VENDORS, catalog)
 	pairs := models.runtime_pair_count(catalog)
 	rows, rows_err := make([dynamic]Choice, 0, pairs, scratch)

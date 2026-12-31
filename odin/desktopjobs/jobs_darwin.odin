@@ -114,7 +114,7 @@ open :: proc(home: string, run_dir, owner_lock: i32, authority: Authority,
 	closed := posix.close(probe) == .OK
 	if !held || !closed || !wh.desktop_lock(owner_lock) {return nil, false}
 	j, err := new(Jobs, a)
-	if err != nil {return nil, false}
+	if err != nil || j == nil {return nil, false}
 	j.allocator, j.dir, j.owner = a, -1, -1
 	ok := false
 	defer if !ok {_ = destroy(j)}
