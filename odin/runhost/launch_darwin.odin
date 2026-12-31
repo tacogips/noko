@@ -28,6 +28,7 @@ import tr "../typedrun"
 
 Launch_Intent :: struct {
 	req:           Request, // strings borrow argv and stay valid for the launch
+	mixed:         Maybe(Mixed_Launch_Commitment),
 	device:        u64, // pinned store root
 	inode:         u64,
 	file_device:   u64, // pinned source file
@@ -278,12 +279,13 @@ prepare_launch :: proc(req: Request, a: mem.Allocator, values: ^Effective_Launch
 launch_file_unchanged :: proc(l: ^Launch_Run) -> bool {
 	in_ := l.intent
 	private_source := in_.bound_values == nil || in_.private_source
+	_, mixed := in_.mixed.?
 	dev, ino, links, size, uid, mode, ok := launch_file_meta(in_.req.file, !private_source)
 	if !ok || dev != in_.file_device || ino != in_.file_inode || size != in_.file_size ||
 	   (private_source && (links != 1 || mode != 0o100600 || uid != u32(posix.geteuid()) || !launch_file_private(in_.req.file))) {
 		return false
 	}
-	snap := fr.native_snapshot(in_.req.file, l.a) if in_.bound_values == nil else
+	snap := fr.native_snapshot(in_.req.file, l.a) if in_.bound_values == nil && !mixed else
 		effective_source_snapshot(in_.req.file, dev, ino, size, private_source, l.a)
 	defer launch_snapshot_free(snap, l.a)
 	if snap.status != .Ok || u64(len(snap.bytes)) != in_.file_size || sha256(snap.bytes) != in_.digest {return false}
@@ -303,7 +305,9 @@ launch_grant_unchanged :: proc(l: ^Launch_Run) -> bool {
 @(private)
 launch_snapshot :: proc(ctx: rawptr, path: string, a: mem.Allocator) -> fr.Snapshot {
 	l := (^Launch_Run)(ctx)
-	if l == nil || path != l.intent.req.file { return {status = .Io} }
+	if l == nil || l.intent == nil { return {status = .Io} }
+	if l.intent.mixed != nil { return launch_mixed_snapshot(l.intent, path, a) }
+	if path != l.intent.req.file { return {status = .Io} }
 	if values := l.intent.bound_values; values != nil {
 		bytes, err := make([]u8, len(values.source.bytes), a)
 		if err != nil {return {status = .Out_Of_Memory}}
@@ -322,11 +326,23 @@ launch_snapshot :: proc(ctx: rawptr, path: string, a: mem.Allocator) -> fr.Snaps
 @(private)
 launch_before_create :: proc(ctx: rawptr, device, inode: u64) -> bool {
 	l := (^Launch_Run)(ctx)
+	return launch_commit(l, device, inode, nil)
+}
+
+@(private)
+launch_commit :: proc(l: ^Launch_Run, device, inode: u64, s: ^Session) -> bool {
 	if l == nil { return false }
-	if l.gate == nil {return launch_revalidate(l, device, inode)}
+	intent_ok: bool
+	if l.intent.mixed != nil {
+		if l.gate == nil || s == nil {return false}
+		intent_ok = launch_mixed_revalidate(l, s)
+	} else {
+		intent_ok = launch_revalidate(l, device, inode)
+	}
+	if l.gate == nil {return intent_ok}
 	live := l.live == nil || l.live(l.live_ctx)
 	facts := lg.Facts {
-		intent = launch_revalidate(l, device, inode),
+		intent = intent_ok,
 		owner = true, // the call site holds the live ordinary runstore owner
 		unused = true, // the call site found both entries absent
 		live = live && !fr.native_signalled(),
@@ -370,12 +386,17 @@ launch_execute :: proc(
 ) -> (report: Launch_Report) {
 	run := Launch_Run{intent = intent, gate = gate, live = live, live_ctx = live_ctx, a = a}
 	out: Report
-	code := execute_with_host(intent.req, launch_platform(&run), nil, a, &out, nil, effective = intent.bound_values)
-	return launch_confirm(intent.req, gate, &out, code, effective = intent if intent.bound_values != nil else nil)
+	if intent.mixed != nil && (gate == nil || live == nil) {return {}}
+	mixed := &run if intent.mixed != nil else nil
+	code := execute_with_host(intent.req, launch_platform(&run), nil, a, &out, nil,
+		effective = intent.bound_values, mixed_launch = mixed)
+	return launch_confirm(intent.req, gate, &out, code,
+		effective = intent if intent.bound_values != nil else nil,
+		mixed = intent if mixed != nil else nil)
 }
 
 @(private)
-launch_confirm :: proc(req: Request, gate: ^lg.Gate, out: ^Report, exit_code: int, catalog: ^Catalog_Launch_Intent = nil, effective: ^Launch_Intent = nil) -> (report: Launch_Report) {
+launch_confirm :: proc(req: Request, gate: ^lg.Gate, out: ^Report, exit_code: int, catalog: ^Catalog_Launch_Intent = nil, effective: ^Launch_Intent = nil, mixed: ^Launch_Intent = nil) -> (report: Launch_Report) {
 	report.exit_code = exit_code
 	report.committed = gate.ever_committed
 	report.started = gate.starts == 1
@@ -398,6 +419,7 @@ launch_confirm :: proc(req: Request, gate: ^lg.Gate, out: ^Report, exit_code: in
 		   out.view.plan_instance != catalog.instance { return }
 	}
 	if effective != nil && !effective_confirm(effective, &out.view, &receipt) {return}
+	if mixed != nil && !launch_mixed_confirm(mixed, &out.view, &receipt) {return}
 	status := session_status(receipt)
 	if status.session_id != req.run_id || status.revision != out.view.revision { return }
 	waiting := out.view.has_pending

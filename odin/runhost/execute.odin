@@ -42,6 +42,7 @@ Session :: struct {
 	// borrows it in a root.
 	targets:     [dynamic][32]u8,
 	admitted:    Admitted,
+	mixed_launch: ^Launch_Run, // lifetime: the root launch_execute frame through cleanup
 	effective_values: ^Effective_Launch, // borrowed from launch or reopened_effective
 	reopened_effective: Effective_Launch,
 	effective_wait_probed: bool, // used only in the driver build
@@ -320,7 +321,7 @@ execute_catalog :: proc(req: Request, host: ^Catalog_Host, platform: Platform, a
 execute_with_host :: proc(
 	req: Request, platform: Platform, cat: ^Catalog_Host, a: mem.Allocator, out: ^Report,
 	guard: ^Control_Guard, observer := false, typed: ^Http_Input = nil, expected: Maybe(u64) = nil,
-	call: ^Call_Frame = nil, effective: ^Effective_Launch = nil,
+	call: ^Call_Frame = nil, effective: ^Effective_Launch = nil, mixed_launch: ^Launch_Run = nil,
 ) -> int {
 	out^ = {}
 	out.kind = .None
@@ -346,6 +347,7 @@ execute_with_host :: proc(
 	s.observer = observer
 	s.typed = typed
 	s.effective_values = effective
+	s.mixed_launch = mixed_launch
 	if call != nil {s.calls = {tree = call.tree, frame = call}}
 	s.expected = expected
 	s.root_fd = -1
@@ -573,7 +575,13 @@ reserve_create :: proc(s: ^Session, out: ^Report, now: u64) -> bool {
 		return false
 	}
 	// Launch only: the one final decision, under the owner, after both absences.
-	if s.platform.before_create != nil && !s.platform.before_create(s.platform.ctx, s.device, s.inode) {
+	allowed := true
+	if s.mixed_launch != nil {
+		allowed = launch_commit(s.mixed_launch, s.device, s.inode, s)
+	} else if s.platform.before_create != nil {
+		allowed = s.platform.before_create(s.platform.ctx, s.device, s.inode)
+	}
+	if !allowed {
 		report_error(out, "denied")
 		return false
 	}
@@ -706,14 +714,8 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 		report_error(out, "usage")
 		return
 	}
-	if !calls_open(s, out) {return}
-	// The one gate of every step authority: exactly what the tree needs.
-	need := tree_need(s)
-	given := request_given(&s.req, typed)
-	if verdict := sg.admit_run(need, given); verdict != .Granted {
-		report_error(out, verdict_code(verdict))
-		return
-	}
+	need, given, admitted := admit_step_tree(s, out, typed)
+	if !admitted {return}
 	if s.is_native && !native_admit(s) {report_error(out, "denied"); return}
 	s.native_live = s.is_native
 	s.media.selected = req.media_grant != ""
@@ -803,41 +805,8 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	if !typed && refuse_access(s, out, plan) {
 		return
 	}
-	// Every check of the machine for the root and all callees, before anything
-	// durable exists.
-	// Admission probes a container engine when anything in the tree starts a
-	// container. The signals are armed first, so that a stop reaches the probes.
-	if s.calls.frame == nil && .Container in tree_need(s) {
-		if !arm_signals(s, out) {return}
-		s.stops_probes = true
-	}
-	// The engine probes of the root and of every callee share one allowance.
-	allowance := crun.Allowance{now = s.platform.raw_now, ctx = s.platform.ctx}
-	s.probes = &allowance
-	checked := step_preflight(s, out, true) && calls_preflight(s, out)
-	s.probes = nil
-	if !checked {
-		return
-	}
-	// The grant is sealed here once, before the first directory, so no crash can
-	// leave a partial one.
-	if !step_targets(s, out) {
-		return
-	}
-	sealed: [32]u8
-	if own_seal(s) {
-		value, ok := session_seal(s, given)
-		if !ok {
-			report_error(out, "internal_validate")
-			return
-		}
-		sealed = value
-		if s.calls.frame == nil && plan.calls > 0 {
-			if !calls_seal(s, out, sealed) {return}
-			s.calls.tree.endpoint = s.container.endpoint
-			s.calls.tree.targets = s.targets[:]
-		}
-	}
+	sealed, preflight := seal_step_tree(s, out, given)
+	if !preflight {return}
 	// Every gate passed, so steps may start. A child was admitted by its root.
 	s.authority = need
 	s.calls.granted = plan.calls > 0

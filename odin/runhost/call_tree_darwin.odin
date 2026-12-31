@@ -50,6 +50,7 @@ Call_Tree :: struct {
 	// them, on worker threads. calls_release does not free them.
 	endpoint: string,
 	targets:  [][32]u8,
+	mixed_launch_plugin: Maybe(Mixed_Launch_Plugin),
 	// Test seam of the report's listing; nil is call_entries.
 	entries:  proc(calls_fd: i32, ctx: rawptr, visit: proc(ctx: rawptr, leaf: string)) -> bool,
 }
@@ -121,6 +122,17 @@ call_callee_id :: proc(scan: ^Call_Scan, i: int) -> string {
 	return string(scan.ids[i][:scan.id_n[i]])
 }
 
+// Borrows the caller buffer. The workflow directory and id already passed
+// the request and callee bounds.
+@(private)
+call_source_path :: proc(dir, id: string, path: ^[1280]u8) -> string {
+	n := copy(path[:], dir)
+	if dir != "/" {n += copy(path[n:], "/")}
+	n += copy(path[n:], id)
+	n += copy(path[n:], ".json")
+	return string(path[:n])
+}
+
 // Returns the index of the definition of id, reading DIR/id.json once.
 @(private)
 call_load :: proc(s: ^Session, out: ^Report, scan: ^Call_Scan, id: string) -> (int, bool) {
@@ -129,12 +141,7 @@ call_load :: proc(s: ^Session, out: ^Report, scan: ^Call_Scan, id: string) -> (i
 	}
 	if scan.n == wc.MAX_CALLEES {return 0, call_refuse(out, "call_limit", id)}
 	path: [1280]u8
-	dir := s.req.workflow_dir
-	n := copy(path[:], dir)
-	if dir != "/" {n += copy(path[n:], "/")}
-	n += copy(path[n:], id)
-	n += copy(path[n:], ".json")
-	snap := s.platform.snapshot(s.platform.ctx, string(path[:n]), s.a)
+	snap := s.platform.snapshot(s.platform.ctx, call_source_path(s.req.workflow_dir, id, &path), s.a)
 	switch snap.status {
 	case .Ok:
 	case .Io: return 0, call_refuse(out, "call_missing", id)
@@ -606,6 +613,11 @@ calls_preflight :: proc(s: ^Session, out: ^Report) -> bool {
 		if refuse_access(probe, out, probe.plan) || !step_preflight(probe, out, true) || !add_own_targets(s, out, probe) {
 			call_name_callee(out, row.id)
 			return false
+		}
+		if s.mixed_launch != nil {
+			plugin, known := launch_mixed_target(probe)
+			if !known {return call_refuse(out, "denied", row.id)}
+			tree.mixed_launch_plugin = plugin
 		}
 	}
 	return true

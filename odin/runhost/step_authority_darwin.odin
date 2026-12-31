@@ -6,6 +6,7 @@ package runhost
 // (docs/migration/noko-step-union.md sections 5.1 and 7).
 
 import "core:slice"
+import crun "../containerrun"
 import fpl "../flowplan"
 import fr "../flowrun"
 import sg "../stepgrant"
@@ -113,4 +114,59 @@ step_authority :: proc(s: ^Session, kind: fr.Node_Kind, step: u32, agent_ok: boo
 	case .Workflow: return s.calls.granted
 	}
 	return false
+}
+
+// Tree selection and exact grant admission precede all host work.
+@(private)
+admit_step_tree :: proc(s: ^Session, out: ^Report, typed: bool) -> (need, given: sg.Needs, ok: bool) {
+	if !calls_open(s, out) {return {}, {}, false}
+	need = tree_need(s)
+	given = request_given(&s.req, typed)
+	if verdict := sg.admit_run(need, given); verdict != .Granted {
+		report_error(out, verdict_code(verdict))
+		return {}, {}, false
+	}
+	return need, given, true
+}
+
+// The mixed service checks its shape and authority first, so the shared
+// preflight only reads command and plugin resources for that route.
+@(private)
+seal_step_tree :: proc(s: ^Session, out: ^Report, given: sg.Needs) -> ([32]u8, bool) {
+	// Every check of the machine for the root and all callees, before anything
+	// durable exists.
+	// Admission probes a container engine when anything in the tree starts a
+	// container. The signals are armed first, so that a stop reaches the probes.
+	if s.calls.frame == nil && .Container in tree_need(s) {
+		if !arm_signals(s, out) {return {}, false}
+		s.stops_probes = true
+	}
+	// The engine probes of the root and of every callee share one allowance.
+	allowance := crun.Allowance{now = s.platform.raw_now, ctx = s.platform.ctx}
+	s.probes = &allowance
+	checked := step_preflight(s, out, true) && calls_preflight(s, out)
+	s.probes = nil
+	if !checked {
+		return {}, false
+	}
+	// The grant is sealed here once, before the first directory, so no crash can
+	// leave a partial one.
+	if !step_targets(s, out) {
+		return {}, false
+	}
+	sealed: [32]u8
+	if own_seal(s) {
+		value, ok := session_seal(s, given)
+		if !ok {
+			report_error(out, "internal_validate")
+			return {}, false
+		}
+		sealed = value
+		if s.calls.frame == nil && s.plan.calls > 0 {
+			if !calls_seal(s, out, sealed) {return {}, false}
+			s.calls.tree.endpoint = s.container.endpoint
+			s.calls.tree.targets = s.targets[:]
+		}
+	}
+	return sealed, true
 }

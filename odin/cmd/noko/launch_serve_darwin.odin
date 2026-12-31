@@ -55,29 +55,54 @@ noko session status --output json.
 
 Launch_Options :: struct {
 	req: runhost.Request,
-	catalog_mode, read, source: bool,
+	catalog_mode, read, source, mixed_gather: bool,
 }
 
 // FILE-only compatibility boundary for executeWorkflow.
 launch_serve_parse :: proc(tail: []string) -> (req: runhost.Request, help: bool, ok: bool) {
 	options, show_help, parsed := launch_options_parse(tail)
-	if !parsed || options.catalog_mode || options.req.has_snapshot || options.read || options.source { return {}, false, false }
+	if !parsed || options.catalog_mode || options.mixed_gather || options.req.has_snapshot || options.read || options.source { return {}, false, false }
 	if show_help { return {}, true, true }
 	if options.req.file == "" { return {}, false, false }
 	return options.req, false, true
 }
 
+LAUNCH_MIXED_HELP :: `usage: noko workflow serve --launch N --store ROOT --once --mixed-gather --commands WORK --plugins WORK --workflows DEFS --authorize-launch FILE
+Launch one pinned mixed Batch and Gather on loopback with a repeatable local
+command and a pinned workflow containing a nonrepeatable JSON plugin. FILE
+is private and WORK is an owned mode-0700 directory. Supply both grants and
+the definitions directory before binding.
+Use the bearer and launchWorkflow mutation from workflow serve --launch --help.
+After a lost reply, inspect the run first. The local owner can resume with
+noko workflow resume --store ROOT --run-id N --commands WORK --plugins WORK --authorize-launch
+Resume uses the saved child definition and cannot launch a replacement child.
+`
+
+@(private = "file")
+launch_mixed_help :: proc(tail: []string) -> bool {
+	return len(tail) == 3 && tail[0] == "--launch" && tail[1] == "--mixed-gather" && tail[2] == "--help"
+}
+
 launch_options_parse :: proc(tail: []string) -> (options: Launch_Options, help: bool, ok: bool) {
 	if len(tail) == 2 && tail[0] == "--launch" && tail[1] == "--help" { return {}, true, true }
+	if launch_mixed_help(tail) { return {mixed_gather = true}, true, true }
 	if len(tail) < 6 || tail[0] != "--launch" || tail[2] != "--store" || tail[4] != "--once" { return {}, false, false }
 	rest := tail[5:]
 	if len(rest) > 32 { return {}, false, false }
+	mixed := rest[0] == "--mixed-gather"
+	if mixed {
+		if len(rest) != 9 || rest[1] != "--commands" || rest[3] != "--plugins" ||
+		   rest[5] != "--workflows" || rest[7] != "--authorize-launch" || rest[2] != rest[4] {
+			return {}, false, false
+		}
+		rest = rest[1:]
+	}
 	catalog_mode := len(rest) >= 4 && rest[0] == "--read" && rest[1] == "--source" && rest[2] == "--catalog-snapshot"
 	if catalog_mode { rest = rest[2:] }
 	argv: [36]string
 	argv[0], argv[1], argv[2], argv[3] = "--store", tail[3], "--run-id", tail[1]
 	for tok, i in rest {
-		if tok == "--help" || tok == "--allow-model" || tok == "--once" || tok == "--launch" || tok == "--store" || tok == "--run-id" {
+		if tok == "--mixed-gather" || tok == "--help" || tok == "--allow-model" || tok == "--once" || tok == "--launch" || tok == "--store" || tok == "--run-id" {
 			return {}, false, false
 		}
 		argv[4 + i] = tok
@@ -90,7 +115,7 @@ launch_options_parse :: proc(tail: []string) -> (options: Launch_Options, help: 
 	} else if parsed.file == "" {
 		return {}, false, false
 	}
-	return {req = parsed, catalog_mode = catalog_mode, read = catalog_mode && tail[5] == "--read", source = catalog_mode && tail[6] == "--source"}, false, true
+	return {req = parsed, catalog_mode = catalog_mode, mixed_gather = mixed, read = catalog_mode && tail[5] == "--read", source = catalog_mode && tail[6] == "--source"}, false, true
 }
 
 Launch_Schema :: struct {
@@ -296,7 +321,10 @@ launch_serve_main :: proc(tail: []string) -> int {
 		_ = pdfcli.write_all(.Err, LAUNCH_SERVE_USAGE)
 		return 2
 	}
-	if help { return 0 if pdfcli.write_all(.Out, LAUNCH_SERVE_HELP) else 1 }
+	if help {
+		guide := LAUNCH_MIXED_HELP if options.mixed_gather else LAUNCH_SERVE_HELP
+		return 0 if pdfcli.write_all(.Out, guide) else 1
+	}
 	start := time.tick_now()
 	if !catalog_serve_signals() { return catalog_serve_fail("signal", 1) }
 	catalog_serve_arm_backstop()
@@ -318,6 +346,10 @@ launch_serve_run :: proc(options: Launch_Options, start: time.Tick) -> int {
 	prepared := false
 	if options.catalog_mode {
 		prepared = launch_catalog_prepare(&serve.server, options)
+	} else if options.mixed_gather {
+		intent, code := runhost.launch_mixed_prepare(options.req, context.allocator)
+		serve.server.intent = intent
+		prepared = code == ""
 	} else {
 		intent, code := runhost.launch_prepare(options.req, context.allocator)
 		serve.server.intent = intent

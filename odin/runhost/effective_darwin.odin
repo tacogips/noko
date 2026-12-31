@@ -285,14 +285,14 @@ launch_issue_limit :: proc "contextless" (requested, admitted: u32, legacy, boun
 // resolution; the service has already established private source authority.
 @(private)
 effective_source_snapshot :: proc(
-	path: string, device, inode, size: u64, private_source: bool, a: mem.Allocator,
+	path: string, device, inode, size: u64, private_source: bool, a: mem.Allocator, no_follow := false,
 ) -> fr.Snapshot {
 	if size > fr.MAX_INPUT_BYTES {return {status = .Limit}}
 	raw: [4096]u8
 	if len(path) == 0 || len(path) >= len(raw) || !no_nul(path) {return {status = .Io}}
 	copy(raw[:], path)
 	flags: posix.O_Flags = {.CLOEXEC, .NONBLOCK}
-	if private_source {flags += {.NOFOLLOW}}
+	if private_source || no_follow {flags += {.NOFOLLOW}}
 	fd: i32 = -1
 	for _ in 0..=16 {
 		fd = i32(posix.open(cstring(raw_data(raw[:])), flags))

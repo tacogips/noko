@@ -46,6 +46,7 @@ Plugin_Slot :: struct {
 	limit:   int,
 	policy:  ^Standalone_Plugin_Policy, // lifetime: the invocation, through worker join
 	binding: [32]u8,
+	mixed_launch: Maybe(Mixed_Launch_Plugin),
 	seam:    Plugin_Worker_Seam, // zero in production
 	out:     [fr.MAX_RESULT_BYTES]u8,
 }
@@ -130,6 +131,15 @@ plugin_resolve :: proc(s: ^Session, out: ^Report) -> bool {
 			return plugin_refuse(out, px.step_refusal_code(refusal), node.id, view.id)
 		}
 		s.plugin.targets[i] = target
+		if frame := s.calls.frame; frame != nil {
+			if frozen, pinned := frame.tree.mixed_launch_plugin.?; pinned {
+				identity, ready := launch_mixed_plugin_identity(target)
+				if !ready || identity != frozen {
+					node, _ := fpl.node(handle, index)
+					return plugin_refuse(out, "denied", node.id, view.id)
+				}
+			}
+		}
 	}
 	return true
 }
@@ -174,6 +184,9 @@ plugin_prepare :: proc(s: ^Session, slot_idx: int, ticket: fr.Ticket) -> bool {
 	slot.limit = fr.result_limit(.Plugin, ticket.wave)
 	slot.policy = s.plugin.policy
 	slot.binding = s.binding_fp
+	if frame := s.calls.frame; frame != nil {
+		slot.mixed_launch = frame.tree.mixed_launch_plugin
+	}
 	return true
 }
 
@@ -243,6 +256,13 @@ plugin_work :: proc(ctx: rawptr, job: ^fr.Job) {
 	if refusal != .None {
 		plugin_fail(job, p, .Changed)
 		return
+	}
+	if frozen, pinned := p.mixed_launch.?; pinned {
+		identity, ready := launch_mixed_plugin_identity(&fresh)
+		if !ready || identity != frozen {
+			plugin_fail(job, p, .Changed)
+			return
+		}
 	}
 	if fresh.digest != p.target.digest {
 		plugin_fail(job, p, .Changed)

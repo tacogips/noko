@@ -69,7 +69,7 @@ codex_workdir_ok :: proc(path: string) -> bool {
 // SHA-256 of the executable bytes, read through one NOFOLLOW descriptor that
 // is verified as a regular owner-executable file.
 @(private)
-hash_executable :: proc(path: string) -> (digest: [32]u8, ok: bool) {
+hash_executable :: proc(path: string, expected_device: u64 = 0, expected_inode: u64 = 0) -> (digest: [32]u8, ok: bool) {
 	if !canonical_path_ok(path) {
 		return {}, false
 	}
@@ -80,9 +80,13 @@ hash_executable :: proc(path: string) -> (digest: [32]u8, ok: bool) {
 	if fd < 0 {
 		return {}, false
 	}
-	defer posix.close(fd)
+	open := true
+	defer if open {close_fd(i32(fd))}
 	st: posix.stat_t
 	if posix.fstat(fd, &st) != .OK {
+		return {}, false
+	}
+	if expected_inode != 0 && (u64(u32(st.st_dev)) != expected_device || u64(st.st_ino) != expected_inode) {
 		return {}, false
 	}
 	mode := transmute(posix._mode_t)st.st_mode
@@ -99,6 +103,7 @@ hash_executable :: proc(path: string) -> (digest: [32]u8, ok: bool) {
 	for {
 		n := posix.read(fd, raw_data(chunk[:]), len(chunk))
 		if n < 0 {
+			if rh_errno()^ == EINTR {continue}
 			return {}, false
 		}
 		if n == 0 {
@@ -110,10 +115,18 @@ hash_executable :: proc(path: string) -> (digest: [32]u8, ok: bool) {
 		}
 		sha2.update(&ctx, chunk[:n])
 	}
-	if total != int(st.st_size) {
-		return {}, false
+	if total != int(st.st_size) {return {}, false}
+	if expected_inode != 0 {
+		after: posix.stat_t
+		if posix.fstat(fd, &after) != .OK || after.st_size != st.st_size || after.st_mode != st.st_mode ||
+		   after.st_mtim != st.st_mtim || after.st_ctim != st.st_ctim || !getpath_equals(i32(fd), path) {
+			return {}, false
+		}
 	}
 	sha2.final(&ctx, digest[:])
+	closed := posix.close(fd) == .OK
+	open = false
+	if !closed {return {}, false}
 	return digest, true
 }
 

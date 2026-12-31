@@ -38,6 +38,7 @@ Command_Slot :: struct {
 	capture:  cr.Capture,
 	change:   ^Change_Slot,
 	tracked:  bool,
+	mixed_launch: Maybe(Mixed_Launch_Command),
 }
 
 @(private)
@@ -176,6 +177,18 @@ command_secrets :: proc(s: ^Session, out: ^Report) -> bool {
 	return true
 }
 
+@(private)
+command_cwd :: proc(dir, relative: string, buf: []u8) -> (string, bool) {
+	if len(dir) > len(buf) {return "", false}
+	n := copy(buf, dir)
+	if relative != "" {
+		if n + 1 + len(relative) > len(buf) {return "", false}
+		if dir != "/" {n += copy(buf[n:], "/")}
+		n += copy(buf[n:], relative)
+	}
+	return string(buf[:n]), true
+}
+
 // Fills the stable request of one dispatched command step. The input is the
 // pool's own stable copy, taken as stdin by the worker.
 @(private)
@@ -218,14 +231,17 @@ command_prepare :: proc(s: ^Session, slot_idx: int, step: u32) -> bool {
 		}
 		slot.env[k] = {entry.name, value}
 	}
-	dir := s.req.command_dir
-	n := copy(slot.cwd[:], dir)
-	if view.cwd != "" {
-		if n + 1 + len(view.cwd) > len(slot.cwd) {return false}
-		if dir != "/" {n += copy(slot.cwd[n:], "/")}
-		n += copy(slot.cwd[n:], view.cwd)
+	cwd, ready := command_cwd(s.req.command_dir, view.cwd, slot.cwd[:])
+	if !ready {return false}
+	slot.request = {argv = slot.argv[:view.args], cwd = cwd, env = slot.env[:view.env]}
+	if s.mixed_launch != nil {
+		frozen, known := s.mixed_launch.intent.mixed.?
+		if !known {return false}
+		pin, ok := launch_mixed_command(s)
+		if !ok || pin != frozen.command {return false}
+		slot.request.pin = {s.req.command_dir, pin.root, pin.cwd}
+		slot.mixed_launch = pin
 	}
-	slot.request = {argv = slot.argv[:view.args], cwd = string(slot.cwd[:n]), env = slot.env[:view.env]}
 	slot.limits = {timeout_ms = u64(view.timeout_ms), grace_ms = cr.DEFAULT_GRACE_MS, hello_ms = cr.DEFAULT_HELLO_MS}
 	switch view.output {
 	case .Stdout: slot.form = .Stdout
@@ -258,6 +274,13 @@ command_work :: proc(ctx: rawptr, job: ^fr.Job) {
 		return
 	}
 	request := slot.request
+	if pin, pinned := slot.mixed_launch.?; pinned {
+		file, digest, ready := launch_mixed_executable(request.argv[0])
+		if !ready || file != pin.file || digest != pin.digest {
+			fr.job_command_lost(job, true)
+			return
+		}
+	}
 	request.stdin = transmute([]u8)job.eff.input
 	end, status := cr.run(string(slot.guard[:slot.guard_n]), request, slot.limits, fr.job_cancelled, job, &slot.capture, slot.a)
 	defer mem.zero_explicit(&slot.capture, size_of(cr.Capture))
