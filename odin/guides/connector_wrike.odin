@@ -23,6 +23,9 @@ For download, supply the approved destination and --sink-grant with that exact p
 Preview one write with --plan. Repeat its operands with --apply ID --confirm DIGEST.
 Use --status ID with only the account and grant to inspect a saved attempt.
 A separately approved reader can reconcile a correlated write with --reader-account and --reader-grant.
+For enrolled specialist events, give --tracker-event ID and --tracker-policy FILE
+with tasks.create or tasks.update. Apply records approval. Specialist serve delivers it.
+See docs/connectors/wrike-tracker.md for enrollment and recovery.
 See docs/connectors/wrike.md for policy and workflow setup.
 
 `
@@ -41,6 +44,12 @@ wrike_help :: proc(output: []u8, selected := spec.ID.Invalid) -> (string, bool) 
 		for text in ([?]string{"  noko connector wrike ", row.name, " --account NAME --grant ", row.name,
 		                       spec.syntax(row.id), "\n"}) {
 			if !add(output, &used, text) {return "", false}
+		}
+		if row.id == .Tasks_Create || row.id == .Tasks_Update {
+			for text in ([?]string{"  noko connector wrike ", row.name, " --account WRITER --grant ", row.name,
+			                       " --tracker-event ID --tracker-policy FILE (--plan | --apply ID --confirm DIGEST)\n"}) {
+				if !add(output, &used, text) {return "", false}
+			}
 		}
 	}
 	return string(output[:used]), used > 0

@@ -15,6 +15,8 @@ noko specialist reconcile --event-id ID --expected-generation N --remote-receipt
 noko specialist reconcile --task-id T --request-id R --expected-version V --outcome O --evidence E
 noko specialist execute ID [OPTIONS]
 noko specialist serve [OPTIONS]
+noko specialist tracker enroll --task ID --expected-version V --tracker-policy FILE [--state-root DIR]
+noko specialist tracker status --task ID --tracker-policy FILE [--state-root DIR]
 noko specialist catalog [--working-dir PATH] [--state-root PATH]
 noko specialist catalog-refresh [--working-dir PATH] [--state-root PATH]
 ```
@@ -91,3 +93,10 @@ Cancel the task and submit a fresh Matrix event to request another attempt.
 A committed selection can resume under a matching classifier policy, catalog
 revision and launch grant. Running dispatches and delivery receipts use the
 existing reconciliation commands.
+
+## Enroll Wrike deliveries
+
+For enrolled Wrike deliveries, pass `--transport-config FILE --tracker-policy FILE`
+to `specialist serve`. Find the unresolved event in `specialist tracker status`,
+then preview and approve it with the Wrike connector. See
+[Wrike tracker](../../../docs/connectors/wrike-tracker.md) for setup and recovery.
