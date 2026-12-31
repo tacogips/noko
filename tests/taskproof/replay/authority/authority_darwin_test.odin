@@ -61,11 +61,112 @@ foreground :: proc(host: ^work.Task_Run_Host, s: ^Store) -> (observed: work.Task
 	defer work.task_run_job_destroy(job, s.allocator)
 	out := work.task_run_job_wait(host, job)
 	// Only copy the fields the regression uses before freeing the job.
-	session, read := read_sql(s, "SELECT session_id FROM work_attempts ORDER BY generation DESC LIMIT 1")
-	if !read {return {}, false}
+	session, session_allocation := strings.clone(out.receipt.session, s.allocator)
+	if session_allocation != nil {return {}, false}
 	state, state_allocation := strings.clone(out.receipt.task_state, s.allocator)
 	if state_allocation != nil {return {}, false}
 	return {confirmed = out.confirmed, receipt = {session = session, task_state = state, status = out.receipt.status}}, true
+}
+
+@(test)
+authority_signed_transfer_refusals_preserve_custody :: proc(t: ^testing.T) {
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena, context.allocator, context.allocator)
+	defer mem.dynamic_arena_destroy(&arena)
+	context.temp_allocator = mem.dynamic_arena_allocator(&arena)
+	run: Replay
+	defer clear_approvals(&run)
+	opened := store_open(&run.store, context.temp_allocator)
+	defer testing.expect(t, store_close(&run.store), "remove private store")
+	if !testing.expect(t, opened) || !testing.expect_value(t, configure(&run, "transfer"), "") {return}
+
+	i := Input{op = "prompt", actor = 2, approved = true, binding = "current",
+		wall = ISSUED, ttl = DEFAULT_TTL, expiry = APPROVAL_END}
+	before, read := durable_rows(&run.store)
+	if !testing.expect(t, read) {return}
+	if !expect_action(t, &run, i, refusal("Approval")) {return}
+	testing.expect(t, run.slots[2].token == {})
+
+	i.signature = true
+	if !expect_action(t, &run, i, result("Approved")) {return}
+	i.op, i.cut, i.signature = "transfer", "commit", false
+	i.wall, i.final_wall = ISSUED + 1, ISSUED + 1
+	if !expect_action(t, &run, i, refusal("Writer_Unverified")) {return}
+	testing.expect(t, run.slots[2].token == {})
+
+	i.signature, i.final_wall = true, APPROVAL_END
+	if !expect_action(t, &run, i, refusal("Commit_Gate")) {return}
+	i.op = "prompt"
+	if !expect_action(t, &run, i, result("Approved")) {return}
+	i.op = "transfer"
+	if !expect_action(t, &run, i, {disposition = "Refused", refusal = "Final_Deadline", decision = "None", consumed = true}) {return}
+	after, checked := durable_rows(&run.store)
+	if !testing.expect(t, checked) || !testing.expect_value(t, after, before) {return}
+
+	i.op, i.final_wall = "prompt", i.wall
+	if !expect_action(t, &run, i, result("Approved")) {return}
+	i.op = "transfer"
+	if !expect_action(t, &run, i, {disposition = "Committed", decision = "None", consumed = true}) {return}
+	owner := run.owners[2]
+	owner.generation += 1
+	testing.expect_value(t, local.run_deliver_successor(run.store.path, owner, run.store.allocator),
+		"task run custody could not be verified")
+	i.op = "deliver"
+	testing.expect(t, expect_action(t, &run, i, result("Delivered")))
+}
+
+@(test)
+authority_final_receipt_cut_preserves_ordered_prefix :: proc(t: ^testing.T) {
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena, context.allocator, context.allocator)
+	defer mem.dynamic_arena_destroy(&arena)
+	context.temp_allocator = mem.dynamic_arena_allocator(&arena)
+	run: Replay
+	defer clear_approvals(&run)
+	opened := store_open(&run.store, context.temp_allocator)
+	defer testing.expect(t, store_close(&run.store), "remove private store")
+	if !testing.expect(t, opened) || !testing.expect_value(t, configure(&run, "transfer"), "") {return}
+	i := Input{op = "prompt", actor = 1, signature = true, approved = true, binding = "current",
+		wall = ISSUED, ttl = DEFAULT_TTL, expiry = APPROVAL_END}
+	if !expect_action(t, &run, i, result("Approved")) {return}
+	i.op, i.cut = "transfer", "commit"
+	i.wall, i.final_wall = ISSUED + 1, ISSUED + 1
+	if !expect_action(t, &run, i, {disposition = "Committed", decision = "None", consumed = true}) {return}
+	i.op = "deliver"
+	if !expect_action(t, &run, i, result("Delivered")) {return}
+	i.op, i.compose, i.step = "enter", true, "next"
+	if !expect_action(t, &run, i, result("Entered")) {return}
+	i.op = "save"
+	if !expect_action(t, &run, i, result("Saved_Running")) {return}
+	before, read := durable_rows(&run.store, omit_publication_marker = true)
+	if !testing.expect(t, read) {return}
+	i.ordinal, i.step, i.cut = 1, "last", "failed_report"
+	if !expect_action(t, &run, i, result("Rolled_Back")) {return}
+	after, checked := durable_rows(&run.store, omit_publication_marker = true)
+	if !testing.expect(t, checked) || !testing.expect_value(t, after, before) {return}
+	_, visible := local.run_observe_successor(run.store.path, "task", PREDECESSOR, HANDOVER, run.store.allocator)
+	testing.expect(t, !visible)
+
+	i.cut = "lost_reply"
+	if !expect_action(t, &run, i, result("Unknown")) {return}
+	for _ in 0..<2 {
+		if !expect_action(t, &run, {op = "observe"}, result("Observed")) {return}
+	}
+	testing.expect_value(t, run.sinks, 0)
+	saved, saved_ok := read_sql(&run.store, `SELECT json_group_array(step) FROM (
+		SELECT json_extract(CAST(p.payload AS TEXT),'$.stepId') AS step
+		FROM workflow_runtime_executions e JOIN workflow_runtime_payloads p
+		ON p.root_session_id=e.root_session_id AND p.sha256=e.payload_sha256
+		WHERE e.session_id='destination-a' ORDER BY e.ordinal)`)
+	testing.expect(t, saved_ok)
+	testing.expect_value(t, saved, `["next","last"]`)
+}
+
+@(private)
+expect_action :: proc(t: ^testing.T, run: ^Replay, i: Input, expected: Reply) -> bool {
+	actual, failure := apply(run, i)
+	return testing.expectf(t, failure == "" && actual == expected,
+		"%s actor %d: expected %v, got %v (%s)", i.op, i.actor, expected, actual, failure)
 }
 
 @(private)
