@@ -42,14 +42,16 @@ GMAIL_READY = "ready"
 
 def source(name, digest=MAIL_HASH, end=END):
     return json.dumps({
-        "format": "noko-plan-2", "id": name, "entryStepId": "draft",
+        "format": "noko-plan-2", "id": name, "entryStepId": "seed",
         "nodes": [
+            {"id": "seed", "kind": "literal", "text": "ready"},
             {"id": "draft", "kind": "native",
              "native": {"op": "gmail.draft_create", "account": ACCOUNT, "mailSha256": digest}},
             {"id": "end", "kind": "literal", "text": end},
         ],
-        "steps": [{"id": "draft", "nodeId": "draft"}, {"id": "end", "nodeId": "end"}],
-        "transitions": [{"fromStepId": "draft", "target": {"kind": "local", "toStepId": "end"}}],
+        "steps": [{"id": "seed", "nodeId": "seed"}, {"id": "draft", "nodeId": "draft"}, {"id": "end", "nodeId": "end"}],
+        "transitions": [{"fromStepId": "seed", "target": {"kind": "local", "toStepId": "draft"}},
+                        {"fromStepId": "draft", "target": {"kind": "local", "toStepId": "end"}}],
     }, separators=(",", ":")).encode()
 
 
@@ -274,7 +276,8 @@ def cut_and_recover(c):
     c.status(approval, GMAIL_READY)
     updated = c.job.update("review", source("review", end="different head"), token, params=(), deps=())
     require(updated != token, "head advanced after pinning")
-    c.workflow(c.run_args(11, approval), crash="after_receipt_commit:1")
+    # The entry literal is receipt one. Interrupt after the draft receipt.
+    c.workflow(c.run_args(11, approval), crash="after_receipt_commit:2")
     c.status(approval, "created")
     c.assert_only_draft(frozen)
     require(not c.body(approval).exists(), "consumption removed frozen mail")
