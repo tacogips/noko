@@ -178,7 +178,7 @@ Child_Wait_Facts :: struct {
 }
 
 @(private = "file")
-read_capture :: proc(fd: ^posix.FD, output: []u8, stream: ^Child_Stream_Facts, image: bool, discard := false) -> (dd.Error, dd.Error) {
+read_capture :: proc(fd: ^posix.FD, output: []u8, count: ^int, stream: ^Child_Stream_Facts, image: bool, discard := false) -> (dd.Error, dd.Error) {
 	if fd^ < 0 do return .None, .None
 	buf: [4096]u8
 	limit := len(buf)
@@ -213,18 +213,18 @@ read_capture :: proc(fd: ^posix.FD, output: []u8, stream: ^Child_Stream_Facts, i
 		}
 		return .None, .None
 	}
-	room := len(output) - stream.count
+	room := len(output) - count^
 	if n > room {
 		stream.overflow = true
 		if image {
-			copy(output[stream.count:], buf[:room])
-			stream.count += room
+			copy(output[count^:], buf[:room])
+			count^ += room
 			stream.discarded = n - room
 		}
 		return .Bounds, .None
 	}
-	copy(output[stream.count:], buf[:n])
-	stream.count += n
+	copy(output[count^:], buf[:n])
+	count^ += n
 	return .None, .None
 }
 
@@ -330,7 +330,7 @@ verify_group_absent :: proc(pid: posix.pid_t, last_error: ^posix.Errno) -> dd.Er
 }
 
 @(private = "file")
-finish_child :: proc(pid: posix.pid_t, aborting: bool, facts: ^Child_Wait_Facts) -> dd.Error {
+finish_child :: proc(pid: posix.pid_t, aborting: bool, facts: ^Child_Wait_Facts, code: ^i32) -> dd.Error {
 	if pid <= 0 do return .Recovery_Required
 	cleanup: dd.Error
 	owned := !facts.lost_custody && pid > 1
@@ -358,7 +358,7 @@ finish_child :: proc(pid: posix.pid_t, aborting: bool, facts: ^Child_Wait_Facts)
 			return .Recovery_Required
 		}
 		facts.reaped = true
-		if posix.WIFEXITED(status) do facts.code = posix.WEXITSTATUS(status)
+		if posix.WIFEXITED(status) do code^ = posix.WEXITSTATUS(status)
 		break
 	}
 	if !owned do return cleanup
@@ -403,7 +403,7 @@ poll_child :: proc(descriptors: ^[2]posix.FD, delay: i32, image: bool) -> dd.Err
 drain_child_core :: proc(workspace: ^Workspace, pid: posix.pid_t, timeout: time.Duration,
                          descriptors: ^[2]posix.FD, buffers: [2][]u8, streams: ^[2]Child_Stream_Facts,
                          facts: ^Child_Wait_Facts, first: dd.Error, stop: Child_Stop = nil,
-                         data: rawptr = nil) -> (dd.Error, dd.Error) {
+                         data: rawptr = nil, capture: ^Child_Streams = nil) -> (dd.Error, dd.Error) {
 	err := first
 	image := stop != nil
 	if pid <= 0 {
@@ -412,6 +412,13 @@ drain_child_core :: proc(workspace: ^Workspace, pid: posix.pid_t, timeout: time.
 		return first_error(err, .Recovery_Required), .Recovery_Required
 	}
 	start := time.tick_now()
+	counts := [2]^int{&streams[0].count, &streams[1].count}
+	code := &facts.code
+	if capture != nil {
+		// Legacy callbacks borrow the capture throughout reads and cleanup.
+		counts = {&capture.nout, &capture.nerr}
+		code = &capture.code
+	}
 	cleanup: dd.Error
 	if image && err != .None {
 		// Setup and writer-close failures still need an exact ownership
@@ -421,7 +428,7 @@ drain_child_core :: proc(workspace: ^Workspace, pid: posix.pid_t, timeout: time.
 	if image && pid <= 1 do err = first_error(err, .Recovery_Required)
 	for err == .None {
 		for &fd, i in descriptors^ {
-			read_error, closed := read_capture(&fd, buffers[i], &streams[i], image)
+			read_error, closed := read_capture(&fd, buffers[i], counts[i], &streams[i], image)
 			err = first_error(err, read_error)
 			cleanup = first_error(cleanup, closed)
 		}
@@ -441,13 +448,13 @@ drain_child_core :: proc(workspace: ^Workspace, pid: posix.pid_t, timeout: time.
 		if err != .None || done do break
 		err = poll_child(descriptors, delay, image)
 	}
-	cleanup = first_error(cleanup, finish_child(pid, err != .None, facts))
+	cleanup = first_error(cleanup, finish_child(pid, err != .None, facts, code))
 	if err != .None {
 		rounds := len(buffers[0]) / 4096
 		for _ in 0..<rounds {
 			if descriptors[0] < 0 && descriptors[1] < 0 do break
 			for &fd, i in descriptors^ {
-				read_error, closed := read_capture(&fd, buffers[i], &streams[i], image, true)
+				read_error, closed := read_capture(&fd, buffers[i], counts[i], &streams[i], image, true)
 				cleanup = first_error(cleanup, first_error(read_error, closed))
 			}
 		}
@@ -460,11 +467,9 @@ drain_child_core :: proc(workspace: ^Workspace, pid: posix.pid_t, timeout: time.
 
 @(private)
 drain_child :: proc(workspace: ^Workspace, pid: posix.pid_t, timeout: time.Duration, descriptors: ^[2]posix.FD, capture: ^Child_Streams, first: dd.Error) -> (dd.Error, dd.Error) {
-	streams := [2]Child_Stream_Facts{{count = capture.nout}, {count = capture.nerr}}
-	facts := Child_Wait_Facts{code = capture.code}
-	primary, cleanup := drain_child_core(workspace, pid, timeout, descriptors, {capture.out[:], capture.err[:]}, &streams, &facts, first)
-	capture.nout, capture.nerr, capture.code = streams[0].count, streams[1].count, facts.code
-	return primary, cleanup
+	streams: [2]Child_Stream_Facts
+	facts: Child_Wait_Facts
+	return drain_child_core(workspace, pid, timeout, descriptors, {capture.out[:], capture.err[:]}, &streams, &facts, first, nil, nil, capture)
 }
 
 @(private)
