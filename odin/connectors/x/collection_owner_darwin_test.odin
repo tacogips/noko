@@ -309,6 +309,57 @@ collection_owner_revoke :: proc(f: ^Execution_Test) -> bool {
 		sa.logout(&f.accounts, .X_Reader, "xr", binding) == .Ok
 }
 
+@(test)
+x_collection_owner_decode_distinguishes_missing_copy_from_empty_body :: proc(t: ^testing.T) {
+	operands := spec.Operands{id = .account_me}
+	report, status := reader_decode_report(&operands, "9", `{"data":{"id":"9","username":"Owner"}}`,
+		mem.nil_allocator(), purpose = .Collection_Owner)
+	testing.expect_value(t, status, soc.Category.Unsent)
+	testing.expect(t, report.data.kind == .Null && report.usage == {} && !report.partial && !report.provider_failure)
+
+	report, status = reader_decode_report(&operands, "9", "", mem.nil_allocator(), purpose = .Collection_Owner)
+	testing.expect_value(t, status, soc.Category.Partial)
+	testing.expect(t, report.data.kind == .Null && report.usage == {} && !report.partial && !report.provider_failure)
+}
+
+@(private)
+Owner_Copy_Fault :: struct {
+	backing: mem.Allocator,
+	body_bytes, refusals: int,
+}
+
+@(private)
+owner_copy_fault_allocate :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int,
+                                  old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]u8, mem.Allocator_Error) {
+	fault := (^Owner_Copy_Fault)(data)
+	// Match the byte-aligned response copy. Arena backing allocations use a higher alignment.
+	if mode == .Alloc && size == fault.body_bytes && alignment == align_of(u8) {
+		fault.refusals += 1
+		return nil, .Out_Of_Memory
+	}
+	return fault.backing.procedure(fault.backing.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+@(private)
+collection_owner_copy_refusal_tls :: proc(t: ^testing.T, f: ^Execution_Test, command: Command,
+                                         body_bytes: int, a: mem.Allocator) {
+	fault := Owner_Copy_Fault{backing = a, body_bytes = body_bytes}
+	f.env.effects.authorize = proc(user: rawptr, requirement: soc.Authorization) -> bool {
+		if requirement.point == .Publish {(^Execution_Test)(user).status_checks += 1}
+		return true
+	}
+	f.status_checks = 0
+	before := f.writes
+	budget := Reader_Budget{2, spec.MAX_JSON_BYTES}
+	report, status := reader_read(&f.env, command, &budget, {owner_copy_fault_allocate, &fault})
+	testing.expect_value(t, fault.refusals, 1)
+	testing.expect_value(t, status, soc.Category.Unsent)
+	testing.expect_value(t, f.writes, before + 1)
+	testing.expect_value(t, f.status_checks, 0)
+	collection_owner_usage_only(t, report, u64(body_bytes))
+	testing.expect_value(t, budget, Reader_Budget{1, u64(spec.MAX_JSON_BYTES - body_bytes)})
+}
+
 @(private)
 collection_owner_subject_tls :: proc(t: ^testing.T, f: ^Execution_Test, _: File_Root, a: mem.Allocator) {
 	f.now = COLLECTION_TEST_NOW
@@ -444,10 +495,13 @@ collection_owner_subject_tls :: proc(t: ^testing.T, f: ^Execution_Test, _: File_
 		f.status_checks = 0
 		budget := Reader_Budget{2, spec.MAX_JSON_BYTES}
 		report, status := read_one_for(&op, &budget, mem.nil_allocator(), "", spec.MAX_CURSOR_BYTES, .Collection_Owner)
-		testing.expect(t, status == .Unsent && f.writes == before + 1 && f.status_checks == 0)
+		testing.expect_value(t, status, soc.Category.Unsent)
+		testing.expect_value(t, f.writes, before + 1)
+		testing.expect_value(t, f.status_checks, 0)
 		collection_owner_usage_only(t, report, len(live_owner))
 		testing.expect_value(t, budget, Reader_Budget{1, spec.MAX_JSON_BYTES - len(live_owner)})
 	}
+	collection_owner_copy_refusal_tls(t, f, sdk.command, len(live_owner), a)
 
 	// Revoke the fixture principal during Publish, after the transport and valid
 	// decode. Allow the callback itself so production revalidation decides.

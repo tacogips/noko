@@ -107,7 +107,8 @@ def collection_owner_subject():
         if page:
             yield collection_get(COLLECTION_AUTHOR, AUTHOR_PAGE)
 
-    yield collection_get(COLLECTION_OWNER, OWNER)  # refuse response allocation
+    yield collection_get(COLLECTION_OWNER, OWNER)  # owner copy receives no storage
+    yield collection_get(SDK_OWNER, OWNER)  # public Reader copy receives an allocation error
     yield collection_get(SDK_OWNER, OWNER)  # revoke at ordinary Publish
     for _ in range(2):
         yield collection_get(COLLECTION_OWNER, OWNER)  # revoke at owner Publish

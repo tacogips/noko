@@ -91,7 +91,8 @@ reader_decode_report :: proc(o: ^spec.Operands, expected_actor, body: string,
                               a: mem.Allocator, cursor_limit: int = spec.MAX_CURSOR_BYTES, history: string = "",
                               purpose: Reader_Purpose = .Ordinary) -> (Read_Report, soc.Category) {
 	copy_body, err := make([]u8, len(body), a)
-	if err != nil {return {}, .Unsent}
+	// The allocator can return no storage without an error for a nonempty body.
+	if err != nil || len(copy_body) != len(body) {return {}, .Unsent}
 	copy(copy_body, body)
 	root, parsed := soc.decode_json(string(copy_body), soc.json_bounds(spec.MAX_JSON_BYTES), a)
 	if parsed != .Valid || root.kind != .Object {return {}, .Partial}
