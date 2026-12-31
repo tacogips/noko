@@ -354,6 +354,48 @@ theorem history_exact (gate : Nat) (rows : List Judgment) (initial : Rounds) :
     · simpa [ledgerFold, projection, h] using ih (recordRound initial j)
     · simpa [ledgerFold, projection, h] using ih initial
 
+private theorem recordRound_visits (s : Rounds) (j : Judgment) :
+    (recordRound s j).visits = cap (s.visits + 1) := by
+  unfold recordRound
+  split
+  · rfl
+  · split
+    · split <;> rfl
+    · rfl
+
+private theorem fold_visits (rows : List Judgment) (initial : Rounds)
+    (bounded : initial.visits ≤ U) :
+    (rows.foldl recordRound initial).visits = cap (rows.length + initial.visits) := by
+  induction rows generalizing initial with
+  | nil => simp [cap, Nat.min_eq_right bounded]
+  | cons j js ih =>
+    change (js.foldl recordRound (recordRound initial j)).visits =
+      cap ((j :: js).length + initial.visits)
+    have stepBound : (recordRound initial j).visits ≤ U := by
+      rw [recordRound_visits]
+      exact Nat.min_le_left _ _
+    rw [ih (recordRound initial j) stepBound, recordRound_visits, cap_add]
+    exact congrArg cap (by
+      simp only [List.length_cons]
+      omega)
+
+theorem ledger_visits (gate : Nat) (rows : List Judgment) :
+    (ledgerFold gate rows).visits = cap (projection gate rows).length := by
+  rw [history_exact]
+  simpa [emptyRounds] using fold_visits (projection gate rows) emptyRounds (by decide)
+
+theorem ledger_visits_positive (gate : Nat) (rows : List Judgment) :
+    0 < (ledgerFold gate rows).visits ↔ projection gate rows ≠ [] := by
+  rw [ledger_visits]
+  cases projection gate rows with
+  | nil => simp [cap]
+  | cons j js =>
+    have positive : 0 < cap (js.length + 1) := by
+      have ceilingPositive : 0 < U := by decide
+      unfold cap
+      omega
+    simp [positive]
+
 theorem accepted_resets (s : Rounds) (j : Judgment) (accepted : j.verdict = 0) :
     recordRound s j = ⟨cap (s.visits + 1), 0, 0, false⟩ := by
   simp [recordRound, accepted]
@@ -386,9 +428,46 @@ def convergence (phase : Phase) (priorCount : Nat) (sound : Bool) (prior current
   if convergenceMissing phase priorCount sound rows then (false, false, true)
   else
     let s := ledgerFold gate rows
+    -- A zero round count meets a zero limit only after a gate visit.
     ((visits.map (fun n => decide (s.visits > n))).getD false,
-     (rounds.map (fun n => (!s.incomplete || s.last != 0) && decide (s.rounds ≥ n))).getD false,
+     (rounds.map (fun n => decide (s.visits > 0) && (!s.incomplete || s.last != 0) &&
+       decide (s.rounds ≥ n))).getD false,
      rounds.isSome && s.incomplete)
+
+theorem convergence_unvisited (phase : Phase) (priorCount : Nat) (prior current : List Judgment)
+    (gate : Nat) (visits rounds : Option Nat)
+    (available : convergenceMissing phase priorCount true (convergenceRows phase prior current) = false)
+    (empty : projection gate (convergenceRows phase prior current) = []) :
+    convergence phase priorCount true prior current gate visits rounds = (false, false, false) := by
+  have emptyLedger : ledgerFold gate (convergenceRows phase prior current) = emptyRounds := by
+    simp [history_exact, empty]
+  cases visits <;> cases rounds <;> simp [convergence, available, emptyLedger, emptyRounds]
+
+theorem convergence_round_violation (phase : Phase) (priorCount : Nat) (sound : Bool)
+    (prior current : List Judgment) (gate : Nat) (visits rounds : Option Nat)
+    (available : convergenceMissing phase priorCount sound (convergenceRows phase prior current) = false) :
+    let s := ledgerFold gate (convergenceRows phase prior current)
+    (convergence phase priorCount sound prior current gate visits rounds).2.1 = true ↔
+      ∃ limit, rounds = some limit ∧ 0 < s.visits ∧
+        (s.incomplete = false ∨ s.last ≠ 0) ∧ limit ≤ s.rounds := by
+  cases rounds <;>
+    simp [convergence, available, Bool.and_eq_true, Bool.or_eq_true, bne_iff_ne, and_assoc]
+
+theorem convergence_visit_violation (phase : Phase) (priorCount : Nat) (sound : Bool)
+    (prior current : List Judgment) (gate : Nat) (visits rounds : Option Nat)
+    (available : convergenceMissing phase priorCount sound (convergenceRows phase prior current) = false) :
+    let s := ledgerFold gate (convergenceRows phase prior current)
+    (convergence phase priorCount sound prior current gate visits rounds).1 = true ↔
+      ∃ limit, visits = some limit ∧ limit < s.visits := by
+  cases visits <;> simp [convergence, available]
+
+theorem convergence_missing (phase : Phase) (priorCount : Nat) (sound : Bool)
+    (prior current : List Judgment) (gate : Nat) (visits rounds : Option Nat) :
+    let rows := convergenceRows phase prior current
+    (convergence phase priorCount sound prior current gate visits rounds).2.2 =
+      (convergenceMissing phase priorCount sound rows || (rounds.isSome && (ledgerFold gate rows).incomplete)) := by
+  cases h : convergenceMissing phase priorCount sound (convergenceRows phase prior current) <;>
+    simp [convergence, h]
 
 def withBudget (budget : Option Nat) (count : Count) (history : Bool × Bool × Bool) :=
   ((budget.map (fun n => tripped true n count)).getD false, history)
@@ -796,3 +875,13 @@ theorem vector_projection_rollback : observe [5, 1, 1, 0, 1, 1, 0, 0, 3, 1, 1, 1
 theorem vector_projection_denied : observe [5, 0, 1, 0, 1, 1, 0, 0, 3, 1, 1, 1, 1, 1, 2, 1, 1, 0, 0, 1, 1, 1, 0, 0, 3, 3, 1, 0, 0, 3, 1, 3, 6, 1, 6] = some [0, 0, 0, 0, 0] := by decide
 theorem vector_proposals_bound_partition : observe [6, 2, 0, 2, 2, 1, 0] = some [1, 2] := by decide
 theorem vector_proposals_unbound_lower_bound : observe [6, 2, 0, 3, 2, 0, 2] = some [0, 2] := by decide
+theorem vector_history_first_candidate_round_zero : observe [3, 0, 0, 1, 1, 0, 0, 1, 0, 0, 0] = some [0, 0, 0, 0, 0, 0, 0, 0] := by decide
+theorem vector_history_other_gate_accepted_round_zero : observe [3, 0, 1, 1, 1, 0, 0, 1, 0, 1, 2, 1, 1, 0, 0, 0] = some [0, 0, 0, 0, 0, 0, 0, 1, 2, 1, 1, 0, 0] := by decide
+theorem vector_history_accepted_round_zero : observe [3, 0, 1, 1, 1, 0, 0, 1, 0, 1, 1, 1, 1, 0, 0, 0] = some [1, 0, 0, 0, 0, 1, 0, 1, 1, 1, 1, 0, 0] := by decide
+theorem vector_history_unknown_round_zero : observe [3, 0, 1, 1, 1, 0, 0, 1, 0, 1, 1, 1, 1, 1, 0, 0] = some [1, 0, 0, 1, 0, 0, 1, 1, 1, 1, 1, 1, 0] := by decide
+theorem vector_history_other_gate_unknown_round_zero : observe [3, 0, 1, 1, 1, 0, 0, 1, 0, 1, 2, 1, 1, 1, 0, 0] = some [0, 0, 0, 0, 0, 0, 0, 1, 2, 1, 1, 1, 0] := by decide
+theorem vector_history_unknown_then_exact_rounds : observe [3, 1, 1, 1, 1, 0, 0, 1, 2, 1, 1, 1, 1, 1, 0, 2, 1, 1, 1, 1, 1, 1, 1, 1, 2, 1] = some [3, 2, 1, 1, 0, 1, 1, 3, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 1] := by decide
+theorem vector_history_accept_clears_incomplete : observe [3, 2, 1, 1, 1, 0, 0, 1, 1, 2, 1, 1, 1, 1, 0, 1, 1, 1, 2, 1, 1, 1, 1, 1, 0, 0] = some [3, 0, 0, 0, 0, 0, 0, 3, 1, 1, 1, 1, 0, 1, 1, 1, 2, 1, 1, 1, 1, 0, 0] := by decide
+theorem vector_history_empty_rerun_round_zero : observe [3, 0, 1, 1, 1, 0, 0, 1, 0, 0, 0] = some [0, 0, 0, 0, 0, 0, 1, 0] := by decide
+theorem vector_history_empty_report_round_zero : observe [3, 1, 0, 1, 1, 0, 0, 1, 0, 0, 0] = some [0, 0, 0, 0, 0, 0, 1, 0] := by decide
+theorem vector_history_empty_human_round_zero : observe [3, 2, 0, 1, 1, 0, 0, 1, 0, 0, 0] = some [0, 0, 0, 0, 0, 0, 1, 0] := by decide

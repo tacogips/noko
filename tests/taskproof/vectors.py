@@ -62,6 +62,16 @@ CASE_IDS = (
     "projection_denied",
     "proposals_bound_partition",
     "proposals_unbound_lower_bound",
+    "history_first_candidate_round_zero",
+    "history_other_gate_accepted_round_zero",
+    "history_accepted_round_zero",
+    "history_unknown_round_zero",
+    "history_other_gate_unknown_round_zero",
+    "history_unknown_then_exact_rounds",
+    "history_accept_clears_incomplete",
+    "history_empty_rerun_round_zero",
+    "history_empty_report_round_zero",
+    "history_empty_human_round_zero",
 )
 MARKER = b"-- taskproof vectors\n"
 NAT = rb"(?:0|[1-9][0-9]*)"
