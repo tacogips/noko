@@ -75,6 +75,7 @@ origin_text :: proc "contextless" (origin: Origin) -> string {
 	case .Analytics_Admin: return "https://analyticsadmin.googleapis.com"
 	case .Tag_Manager: return "https://tagmanager.googleapis.com"
 	case .Instagram_Upload: return "https://rupload.facebook.com"
+	case .X_Legacy_Upload: return "https://upload.twitter.com"
 	}
 	return ""
 }
@@ -92,6 +93,7 @@ profile_audience :: proc "contextless" (profile: Profile, origin: Origin, kind: 
 	case .Analytics_Reader, .Analytics_Writer, .Analytics_Admin:
 		return (origin == .Analytics_Data || origin == .Analytics_Admin || origin == .Tag_Manager) && kind == .Bearer
 	case .X_Reader, .X_Writer:
+		if origin == .X_Legacy_Upload {return kind == .OAuth1}
 		return (origin == .X || origin == .Twitter) && (kind == .Bearer || kind == .OAuth1 || kind == .Signing_Secret)
 	case .X_App:
 		return (origin == .X || origin == .Twitter) && (kind == .Application || kind == .App_Secret || kind == .Signing_Secret)

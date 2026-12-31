@@ -65,23 +65,43 @@ fixed_scratch :: proc(capacity: int, a: mem.Allocator) -> Buffer {
 	return b
 }
 
-// Sign the exact decoded query/form pairs, including duplicates. The bundle
-// is a protected OAuth1 lease containing four nonblank colon-delimited fields
-// in consumer key, consumer secret, token, token secret order. Colons in a
-// component are refused by the private importer.
+// OAuth1 access bundles borrow the protected lease until scratch signing ends.
+@(private)
+oauth1_parts :: proc(bundle: secret.Secret) -> ([4]string, bool) {
+	material := secret.expose(bundle)
+	if len(material) > 8192 || !secret.visible(material) {return {}, false}
+	parts: [4]string
+	remaining := material
+	for _, i in parts {
+		part, sep, next := strings.partition(remaining, ":")
+		if part == "" || len(part) > 1024 || (sep == "") != (i == len(parts)-1) {return {}, false}
+		parts[i], remaining = part, next
+	}
+	return parts, true
+}
+
+// Sign decoded query/form pairs, preserving duplicates and the actual escaped
+// path. The returned secret owns its storage. Multipart and JSON are excluded.
 sign_oauth1 :: proc(wire: ^soc.Wire, bundle: secret.Secret, now: i64,
                     allocator: mem.Allocator) -> (secret.Secret, bool) {
-	if wire == nil || bundle == nil || now <= 0 || !soc.host_allowed(.X, wire.authority) ||
-	   wire.sealed_target != nil {return nil, false}
-	material := secret.expose(bundle)
-	if len(material) > 8192 || !secret.visible(material) {return nil, false}
-	scratch_key: [4]string
-	remaining := material
-	for _, i in scratch_key {
-		part, sep, next := strings.partition(remaining, ":")
-		if part == "" || len(part) > 1024 || (sep == "") != (i == len(scratch_key)-1) {return nil, false}
-		scratch_key[i], remaining = part, next
+	if wire == nil || now <= 0 || wire.sealed_target != nil ||
+	   (wire.x_upload == .Invalid && !soc.host_allowed(.X, wire.authority)) ||
+	   (wire.x_upload != .Invalid && !soc.x_legacy_upload_shape(wire)) {return nil, false}
+	random: [16]u8
+	crypto.rand_bytes(random[:])
+	if random == {} {return nil, false}
+	nonce: [32]u8
+	for value, i in random {
+		nonce[2*i], nonce[2*i+1] = HEX[value >> 4], HEX[value & 15]
 	}
+	return oauth1_signed_header(wire, bundle, now, string(nonce[:]), allocator)
+}
+
+@(private)
+oauth1_signed_header :: proc(wire: ^soc.Wire, bundle: secret.Secret, now: i64, nonce: string,
+                             allocator: mem.Allocator) -> (secret.Secret, bool) {
+	scratch_key, valid_bundle := oauth1_parts(bundle)
+	if !valid_bundle {return nil, false}
 	path, _, query := strings.partition(wire.target, "?")
 	if len(query) > soc.MAX_TARGET || len(path) < 1 {return nil, false}
 	form: string
@@ -91,18 +111,11 @@ sign_oauth1 :: proc(wire: ^soc.Wire, bundle: secret.Secret, now: i64,
 		}
 	}
 	if len(form) > soc.MAX_TARGET {return nil, false}
-	random: [16]u8
-	crypto.rand_bytes(random[:])
-	if random == {} {return nil, false}
-	nonce: [32]u8
-	for value, i in random {
-		nonce[2*i], nonce[2*i+1] = HEX[value >> 4], HEX[value & 15]
-	}
 	time_buf: [20]u8
 	stamp, valid_time := strconv.write_int(time_buf[:], now, 10)
 	if !valid_time {return nil, false}
 	oauth := [?]Pair{
-		{"oauth_consumer_key", scratch_key[0]}, {"oauth_nonce", string(nonce[:])},
+		{"oauth_consumer_key", scratch_key[0]}, {"oauth_nonce", nonce},
 		{"oauth_signature_method", "HMAC-SHA1"}, {"oauth_timestamp", stamp},
 		{"oauth_token", scratch_key[2]}, {"oauth_version", "1.0"},
 	}
@@ -120,6 +133,7 @@ sign_oauth1 :: proc(wire: ^soc.Wire, bundle: secret.Secret, now: i64,
 			at := strings.builder_len(decoded.builder)
 			if !url_decode(&decoded, name) {return nil, false}
 			pairs[n].name = strings.to_string(decoded.builder)[at:]
+			if strings.has_prefix(pairs[n].name, "oauth_") {return nil, false}
 			at = strings.builder_len(decoded.builder)
 			if !url_decode(&decoded, value) {return nil, false}
 			pairs[n].value = strings.to_string(decoded.builder)[at:]

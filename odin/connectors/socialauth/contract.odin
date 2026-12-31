@@ -28,7 +28,7 @@ Profile :: enum u8 {
 
 Origin :: enum u8 {
 	Invalid, X, Twitter, YouTube, Threads, Instagram, Facebook, TikTok,
-	Google_Ads, AdSense, AdMob, Analytics_Data, Search_Console, Analytics_Admin, Tag_Manager, Instagram_Upload,
+	Google_Ads, AdSense, AdMob, Analytics_Data, Search_Console, Analytics_Admin, Tag_Manager, Instagram_Upload, X_Legacy_Upload,
 }
 
 // The only slot exposed to an executor is the credential for its approved
