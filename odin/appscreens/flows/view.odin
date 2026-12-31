@@ -641,7 +641,7 @@ clicked :: proc(s: ^Screen_State, v: ^appshell.View, e: appshell.Event) -> bool 
 		if s.tab != .Workflows || s.catalog.ticket != 0 {return false}
 		data, ok := data_of(v)
 		if !ok || !select_workflow(s, v, t.key, clicked_index(s, v, data, .Workflows, t.key)) {return false}
-		if s.catalog.open {desktop_sync_view(s, v)}
+		if s.catalog.stamp != {} {desktop_sync_view(s, v)}
 		return true
 	case KIND_PACKAGE:
 		if s.tab != .Packages {return false}
@@ -736,11 +736,11 @@ screen_event :: proc(state: rawptr, v: ^appshell.View, e: appshell.Event) -> boo
 	case .Key:
 		if s.authoring || s.catalog.ticket != 0 || s.catalog.modal {return false}
 		changed := key_down(s, v, e)
-		if changed && s.catalog.open {desktop_sync_view(s, v)}
+		if changed && s.catalog.stamp != {} {desktop_sync_view(s, v)}
 		return changed
 	case .Data:
-		if s.catalog.open {desktop_sync_view(s, v)}
 		if data, ok := data_of(v); ok {reindex(s, data)}
+		if s.catalog.stamp != {} {desktop_sync_view(s, v)}
 		retire_show(s, v)
 		want_graph(s, v)
 		follow_graph(s, v)

@@ -58,8 +58,10 @@ Catalog_Controls :: struct {
 	open, edit, modal: bool,
 	stamp: appmodel.Desktop_Stamp,
 	generation, ticket: u64,
+	input_ack: u64,
 	key: appmodel.Desktop_Key,
 	selected: u64,
+	selected_revision: i64,
 	inputs: Input_Editor,
 	input_dirty: bool,
 	agents: [3]Chosen_Agent,
@@ -106,25 +108,32 @@ desktop_sync_view :: proc(s: ^Screen_State, v: ^appshell.View) {
 		clear_catalog_editor(c)
 		c.key, c.stamp, c.ticket, c.input_dirty = {}, stamp, 0, false
 		c.local_message = ""
-		c.generation = 0
+		c.generation, c.input_ack = 0, 0
 	}
 	data, present := data_of(v)
 	if present && c.key == data.desktop.key && c.key.verb == u8(Desktop_Verb.Load_Inputs) &&
-	   data.desktop.inputs_saved {
+	   data.desktop.inputs_saved && c.input_ack != c.key.section_generation {
+		// A saved draft can be reopened while the same snapshot is still shown.
+		c.input_ack = c.key.section_generation
 		c.edit, c.input_dirty = false, false
 	}
-	if present && c.key == data.desktop.key && data.desktop.selected != 0 && data.desktop.selected != c.selected {
+	if present && c.key == data.desktop.key && data.desktop.selected != 0 &&
+	   (data.desktop.selected != c.selected || data.desktop.sequence != c.selected_revision) {
 		if index := clicked_index(s, v, data, .Workflows, data.desktop.selected); index >= 0 {
 			key := data.desktop.selected
-			c.selected = key
-			_ = select_workflow(s, v, key, index)
+			sequence := data.workflows[index].sequence
+			if sequence == data.desktop.sequence {
+				c.selected, c.selected_revision = key, sequence
+				_ = select_workflow(s, v, key, index)
+			}
 		}
 	}
-	now := s.selected[.Workflows]
-	if c.selected != now {
+	row: Workflow
+	if present {row, _ = desktop_selected(s, data)}
+	if c.selected != row.key || c.selected_revision != row.sequence {
 		if present {invalidate_catalog_offer(v, &data.desktop)}
 		clear_catalog_editor(c)
-		c.selected, c.key, c.input_dirty = now, {}, false
+		c.selected, c.selected_revision, c.key, c.input_dirty = row.key, row.sequence, {}, false
 		c.local_message = ""
 	}
 }
@@ -483,6 +492,9 @@ catalog_edit_input :: proc(c: ^Catalog_Controls, v: ^appshell.View, op: Desktop_
 		return false
 	}
 	c.input_dirty = true
+	// An edit accepted after the outcome can precede its snapshot. Keep that
+	// earlier load from settling this newer draft.
+	if c.key.verb == u8(Desktop_Verb.Load_Inputs) {c.input_ack = c.key.section_generation}
 	return true
 }
 

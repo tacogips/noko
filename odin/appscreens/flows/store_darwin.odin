@@ -865,7 +865,15 @@ source_act :: proc(state: rawptr, action: appmodel.Action, stop: ^appservice.Sig
 		s.reader.dirty = true
 		return code
 	}
-	return reader_act(s.reader, action)
+	code := reader_act(s.reader, action)
+	if action.verb == VERB_SHOW && code == u8(Act_Code.Done) && !s.desktop.unresolved &&
+	   s.reader.desktop_inputs != nil && s.reader.desktop_target != 0 {
+		row := wanted_row(s.reader)
+		if row != nil && (row.key != s.reader.desktop_target || u64(row.sequence) != s.reader.desktop_sequence) {
+			desktop_forget_inputs(s)
+		}
+	}
+	return code
 }
 
 @(private)

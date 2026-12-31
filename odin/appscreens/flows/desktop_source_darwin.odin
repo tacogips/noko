@@ -154,8 +154,17 @@ desktop_refresh :: proc(r: ^Reader) {
 }
 
 @(private)
+desktop_forget_inputs :: proc(s: ^Source_State) {
+	inputs_clear(&s.desktop.inputs, s.allocator)
+	s.desktop.view.full_input_detail = false
+	s.reader.desktop_inputs = nil
+	s.reader.desktop_target, s.reader.desktop_sequence = 0, 0
+	s.reader.graph_stale, s.reader.graph_retry = true, 0
+	s.reader.dirty = true
+}
+
+@(private)
 desktop_inputs_loaded :: proc(s: ^Source_State, key: appmodel.Desktop_Key, data: []u8, a: mem.Allocator) -> appmodel.Desktop_Outcome {
-	s.desktop.view.inputs_saved = false
 	editor, valid := decode_inputs(data, s.allocator)
 	if !valid {return desktop_result(s, .Refused, "These inputs exceed a limit or repeat a name.")}
 	d := &s.desktop
@@ -167,6 +176,7 @@ desktop_inputs_loaded :: proc(s: ^Source_State, key: appmodel.Desktop_Key, data:
 	s.reader.graph_stale, s.reader.graph_retry = true, 0
 	d.view.full_input_detail = false
 	if row, ok := desktop_row(s.reader, key); ok {
+		s.reader.wanted, s.reader.wanted_at = row.key, index_of(s.reader, row.key)
 		def, problem := s.reader.store.definition_inputs(s.reader.store.user, row.id, row.sequence, ph.input_view(&d.inputs.set), a)
 		if def.bytes != nil {
 			mem.zero_slice(def.bytes)
@@ -375,13 +385,14 @@ source_desktop_act :: proc(state: rawptr, action: appmodel.Action, stop: ^appser
 	context.allocator = a
 	if !guarded && verb != .Recheck {
 		desktop_discard(s)
-		if key.target != s.reader.desktop_target || key.expected_revision != s.reader.desktop_sequence {
-			inputs_clear(&d.inputs, s.allocator)
-			s.reader.desktop_inputs = nil
+		if s.reader.desktop_inputs != nil &&
+		   (key.target != s.reader.desktop_target || key.expected_revision != s.reader.desktop_sequence) {
+			desktop_forget_inputs(s)
 		}
 	}
 	d.view.selected = 0
 	d.view.key = key
+	d.view.inputs_saved = false
 	row, current := desktop_row(s.reader, key)
 	switch verb {
 	case .Load_Inputs:
@@ -435,9 +446,7 @@ reset_desktop_stamp :: proc(s: ^Source_State, stamp: appmodel.Desktop_Stamp) {
 		d.view.message = "Check the catalog receipt for the unresolved edit."
 	}
 	if !d.unresolved {
-		inputs_clear(&d.inputs, s.allocator)
-		s.reader.desktop_inputs = nil
-		s.reader.graph_stale, s.reader.graph_retry = true, 0
+		desktop_forget_inputs(s)
 	}
 	s.reader.dirty = true
 }
@@ -501,6 +510,10 @@ catalog_agent_choices :: proc(s: ^Source_State, key: appmodel.Desktop_Key) -> ap
 @(private)
 catalog_desktop_snapshot :: proc(s: ^Source_State, a: mem.Allocator) -> (Catalog_Desktop_View, bool) {
 	v := s.desktop.view
+	if v.full_input_detail {
+		row := wanted_row(s.reader)
+		v.full_input_detail = row != nil && row.key == s.reader.desktop_target && u64(row.sequence) == s.reader.desktop_sequence
+	}
 	rows := s.desktop.agents
 	if len(rows) == 0 {return v, true}
 	copy_rows, err := make([]Catalog_Agent, len(rows), a)
