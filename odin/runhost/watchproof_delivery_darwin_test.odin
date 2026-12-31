@@ -580,6 +580,10 @@ def main():
     interrupt = receive("turn/interrupt")
     assert interrupt["params"] == {"threadId": thread_id, "turnId": turn_id}
     mark("Interrupt")
+    # Miko closes stdin then immediately requests termination. During this
+    # last exchange finish reading the actual EOF before exiting. The alarm
+    # still bounds the wait and a missing EOF leaves the test incomplete.
+    signal.signal(signal.SIGTERM, lambda *_: None)
     result(interrupt, {})
     mark("Ack")
     send({"method": "turn/completed", "params": {"threadId": thread_id,
