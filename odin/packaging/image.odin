@@ -58,9 +58,110 @@ system_library :: proc(path: string) -> bool {
 	return true
 }
 
+// Completed includes ordinary image refusals. Invalid_Argument and Vetoed
+// both carry a zero version and Image_Format.
+Inspection_State :: enum {
+	Invalid_Argument,
+	Vetoed,
+	Completed,
+}
+
+@(private = "file")
+Inspection :: struct {
+	data: rawptr,
+	proceed: proc(rawptr, u64, bool) -> bool,
+	stopped: bool,
+}
+
+@(private = "file")
+inspection_tick :: proc(check: ^Inspection, units: u64, force := false) -> bool {
+	check.stopped = !check.proceed(check.data, units, force)
+	return !check.stopped
+}
+
+@(private = "file")
+SCAN_BYTES :: 1024 * 1024
+@(private = "file")
+SCAN_COMPONENTS :: 256
+@(private = "file")
+POLL_BYTES :: 16 * SCAN_BYTES
+
+@(private = "file")
+checked_name_end :: proc(name: string, check: ^Inspection) -> int {
+	until_poll := POLL_BYTES
+	at := 0
+	for at < len(name) {
+		if !inspection_tick(check, 1) do return -1
+		span := min(len(name) - at, SCAN_BYTES, until_poll)
+		end := strings.index_byte(name[at:at + span], 0)
+		until_poll -= end < 0 ? span : end + 1
+		if !inspection_tick(check, 0, until_poll == 0) do return -1
+		if end >= 0 do return at + end
+		if until_poll == 0 do until_poll = POLL_BYTES
+		at += span
+	}
+	return -1
+}
+
+@(private = "file")
+checked_system_library :: proc(path: string, check: ^Inspection) -> bool {
+	if !strings.has_prefix(path, "/usr/lib/") && !strings.has_prefix(path, "/System/Library/") {
+		return false
+	}
+	until_poll := POLL_BYTES
+	begin, at := 0, 0
+	for at < len(path) {
+		if !inspection_tick(check, 1) do return false
+		end := at + min(len(path) - at, SCAN_BYTES, until_poll)
+		start := at
+		components := 0
+		parent := false
+		for at < end && components < SCAN_COMPONENTS {
+			if path[at] == '/' {
+				parent = path[begin:at] == ".."
+				begin = at + 1
+				components += 1
+			}
+			at += 1
+			if parent do break
+		}
+		// The final component has no delimiter and may span several blocks.
+		if at == len(path) && begin < at {
+			parent = parent || path[begin:at] == ".."
+		}
+		until_poll -= at - start
+		if !inspection_tick(check, 0, until_poll == 0) || parent do return false
+		if until_poll == 0 do until_poll = POLL_BYTES
+	}
+	return true
+}
+
 // Accepts a thin 64-bit Mach-O executable for `t` that carries a code signature
 // and loads system libraries only. Returns the oldest macOS it runs on.
 inspect_image :: proc(image: []u8, t: Target) -> (min_os: Os_Version, err: Error) {
+	return inspect_image_impl(image, t, nil, false)
+}
+
+// Inspects bytes borrowed for this call. The callback and its data are borrowed
+// synchronously. Keep the input stable through the final callback. Each work
+// block charges one unit on entry and zero on return. Force marks each 16 MiB
+// boundary within a byte pass. A false callback stops the inspection.
+inspect_image_checked :: proc(bytes: []u8, t: Target, data: rawptr,
+	proceed: proc(rawptr, u64, bool) -> bool) -> (Os_Version, Error, Inspection_State) {
+	if data == nil || proceed == nil {
+		return {}, .Image_Format, .Invalid_Argument
+	}
+	check := Inspection{data = data, proceed = proceed}
+	if !inspection_tick(&check, 1) do return {}, .Image_Format, .Vetoed
+	version, err := inspect_image_impl(bytes, t, &check, true)
+	if check.stopped || !inspection_tick(&check, 0) {
+		return {}, .Image_Format, .Vetoed
+	}
+	return version, err, .Completed
+}
+
+@(private = "file")
+inspect_image_impl :: proc(image: []u8, t: Target, check: ^Inspection, $checked: bool) -> (min_os: Os_Version, err: Error) {
 	if len(image) > MAX_IMAGE_BYTES {
 		return {}, .Too_Large
 	}
@@ -81,9 +182,15 @@ inspect_image :: proc(image: []u8, t: Target) -> (min_os: Os_Version, err: Error
 	if kind != FILE_EXECUTE || count < 1 || count > MAX_COMMANDS || int(total) > len(image) - HEADER_BYTES {
 		return {}, .Image_Format
 	}
+	when checked {
+		if !inspection_tick(check, 0) do return {}, .Image_Format
+	}
 	rest := image[HEADER_BYTES:][:int(total)]
 	builds, signatures := 0, 0
 	for _ in 0 ..< count {
+		when checked {
+			if !inspection_tick(check, 1) do return {}, .Image_Format
+		}
 		command, has_command := u32_at(rest, 0)
 		size, has_size := u32_at(rest, 4)
 		if !has_command || !has_size || size < 8 || size % 8 != 0 || int(size) > len(rest) {
@@ -98,12 +205,20 @@ inspect_image :: proc(image: []u8, t: Target) -> (min_os: Os_Version, err: Error
 				return {}, .Image_Format
 			}
 			name := string(body[int(offset):])
-			end := strings.index_byte(name, 0)
-			if end < 0 {
-				return {}, .Image_Format
-			}
-			if !system_library(name[:end]) {
-				return {}, .Image_Library
+			// Bytes after the first NUL and unknown command payloads
+			// are opaque to this parser, even in the checked path.
+			when checked {
+				end := checked_name_end(name, check)
+				if end < 0 do return {}, .Image_Format
+				if !checked_system_library(name[:end], check) do return {}, .Image_Library
+			} else {
+				end := strings.index_byte(name, 0)
+				if end < 0 {
+					return {}, .Image_Format
+				}
+				if !system_library(name[:end]) {
+					return {}, .Image_Library
+				}
 			}
 		case LC_BUILD_VERSION:
 			platform, has_platform := u32_at(body, 8)
@@ -127,6 +242,9 @@ inspect_image :: proc(image: []u8, t: Target) -> (min_os: Os_Version, err: Error
 				return {}, .Image_Unsigned
 			}
 			signatures += 1
+		}
+		when checked {
+			if !inspection_tick(check, 0) do return {}, .Image_Format
 		}
 	}
 	if len(rest) != 0 {

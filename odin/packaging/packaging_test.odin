@@ -1,4 +1,5 @@
 #+test
+
 package packaging
 
 import "core:archive"
@@ -108,8 +109,8 @@ build_image :: proc(s: Spec, allocator: mem.Allocator) -> []u8 {
 }
 
 @(private = "file")
-inspect_of :: proc(s: Spec, allocator: mem.Allocator) -> Error {
-	_, err := inspect_image(build_image(s, allocator), .Darwin_Arm64)
+inspect_of :: proc(t: ^testing.T, s: Spec, allocator: mem.Allocator) -> Error {
+	_, err := inspect_image_differential(t, build_image(s, allocator), .Darwin_Arm64)
 	return err
 }
 
@@ -299,12 +300,12 @@ image_accepts :: proc(t: ^testing.T) {
 	arena: virtual.Arena
 	defer virtual.arena_destroy(&arena)
 	a := virtual.arena_allocator(&arena)
-	arm, arm_err := inspect_image(build_image(good_spec(), a), .Darwin_Arm64)
+	arm, arm_err := inspect_image_differential(t, build_image(good_spec(), a), .Darwin_Arm64)
 	testing.expect_value(t, arm_err, Error.None)
 	testing.expect_value(t, arm, Os_Version{11, 0})
 	x := good_spec(0x0100_0007)
 	x.minos = 0x000e_0200
-	intel, intel_err := inspect_image(build_image(x, a), .Darwin_X64)
+	intel, intel_err := inspect_image_differential(t, build_image(x, a), .Darwin_X64)
 	testing.expect_value(t, intel_err, Error.None)
 	testing.expect_value(t, intel, Os_Version{14, 2})
 }
@@ -336,17 +337,17 @@ image_refuses :: proc(t: ^testing.T) {
 	}) {
 		data := build_image(good_spec(), a)
 		put_u32(data, p.at, p.value)
-		_, err := inspect_image(data, .Darwin_Arm64)
+		_, err := inspect_image_differential(t, data, .Darwin_Arm64)
 		testing.expectf(t, err == p.want, "offset %d value %x: got %v, want %v", p.at, p.value, err, p.want)
 	}
-	_, short_err := inspect_image(build_image(good_spec(), a)[:31], .Darwin_Arm64)
+	_, short_err := inspect_image_differential(t, build_image(good_spec(), a)[:31], .Darwin_Arm64)
 	testing.expect_value(t, short_err, Error.Image_Format)
 
 	// The commands must add up to the total: one command fewer than counted
 	// leaves bytes over, and a larger total than the commands does too.
 	over := build_image(good_spec(), a)
 	put_u32(over, 16, 3) // there are four commands
-	_, over_err := inspect_image(over, .Darwin_Arm64)
+	_, over_err := inspect_image_differential(t, over, .Darwin_Arm64)
 	testing.expect_value(t, over_err, Error.Image_Format)
 
 	for library in ([]string{
@@ -360,7 +361,7 @@ image_refuses :: proc(t: ^testing.T) {
 			s := good_spec()
 			s.libraries = {library}
 			s.library_command = command
-			testing.expectf(t, inspect_of(s, a) == .Image_Library, "%q with command %x", library, command)
+			testing.expectf(t, inspect_of(t, s, a) == .Image_Library, "%q with command %x", library, command)
 		}
 	}
 
@@ -375,12 +376,12 @@ image_refuses :: proc(t: ^testing.T) {
 			no_nul[i] = 'x'
 		}
 	}
-	_, nul_err := inspect_image(no_nul, .Darwin_Arm64)
+	_, nul_err := inspect_image_differential(t, no_nul, .Darwin_Arm64)
 	testing.expect_value(t, nul_err, Error.Image_Format)
 	for offset in ([]u32{8, 23, SIZE, 0xffff_ffff}) {
 		data := build_image(s, a)
 		put_u32(data, LIBRARY + 8, offset)
-		_, err := inspect_image(data, .Darwin_Arm64)
+		_, err := inspect_image_differential(t, data, .Darwin_Arm64)
 		testing.expectf(t, err == .Image_Format, "name offset %d: got %v", offset, err)
 	}
 	// A load command of 16 bytes has no room for its fields.
@@ -388,29 +389,29 @@ image_refuses :: proc(t: ^testing.T) {
 	tiny.libraries = {}
 	data := build_image(tiny, a)
 	put_u32(data, 56, 0xc) // the signature command becomes a library command
-	_, tiny_err := inspect_image(data, .Darwin_Arm64)
+	_, tiny_err := inspect_image_differential(t, data, .Darwin_Arm64)
 	testing.expect_value(t, tiny_err, Error.Image_Format)
 
 	none := good_spec()
 	none.builds = 0
-	testing.expect_value(t, inspect_of(none, a), Error.Image_System)
+	testing.expect_value(t, inspect_of(t, none, a), Error.Image_System)
 	twice := good_spec()
 	twice.builds = 2
-	testing.expect_value(t, inspect_of(twice, a), Error.Image_System)
+	testing.expect_value(t, inspect_of(t, twice, a), Error.Image_System)
 	other := good_spec()
 	other.platform = 2
-	testing.expect_value(t, inspect_of(other, a), Error.Image_System)
+	testing.expect_value(t, inspect_of(t, other, a), Error.Image_System)
 	unsigned := good_spec()
 	unsigned.signatures = 0
-	testing.expect_value(t, inspect_of(unsigned, a), Error.Image_Unsigned)
+	testing.expect_value(t, inspect_of(t, unsigned, a), Error.Image_Unsigned)
 	double := good_spec()
 	double.signatures = 2
-	testing.expect_value(t, inspect_of(double, a), Error.Image_Unsigned)
+	testing.expect_value(t, inspect_of(t, double, a), Error.Image_Unsigned)
 	empty := good_spec()
 	empty.signature_bytes = 0
-	testing.expect_value(t, inspect_of(empty, a), Error.Image_Unsigned)
+	testing.expect_value(t, inspect_of(t, empty, a), Error.Image_Unsigned)
 	outside := build_image(good_spec(), a)
-	_, outside_err := inspect_image(outside[:len(outside) - 1], .Darwin_Arm64)
+	_, outside_err := inspect_image_differential(t, outside[:len(outside) - 1], .Darwin_Arm64)
 	testing.expect_value(t, outside_err, Error.Image_Unsigned)
 }
 
@@ -423,7 +424,7 @@ image_every_prefix :: proc(t: ^testing.T) {
 	// The signature data is the last 16 bytes, the commands end before it.
 	end := len(data) - 16
 	for n in 0 ..= end {
-		_, err := inspect_image(data[:n], .Darwin_Arm64)
+		_, err := inspect_image_differential(t, data[:n], .Darwin_Arm64)
 		testing.expectf(t, err != .None, "a prefix of %d bytes is accepted", n)
 	}
 }
@@ -751,4 +752,232 @@ formula_escapes :: proc(t: ^testing.T) {
 	testing.expect_value(t, err, Error.None)
 	testing.expectf(t, strings.contains(text, "  desc \"a\\\"b\\#{c}\\\\d\"\n"), "description: %q", text)
 	testing.expectf(t, strings.contains(text, "    assert_equal \"n\\\"\\#x #{version}\\n\", "), "test line: %q", text)
+}
+
+@(private = "file")
+Image_Cut :: enum {Before, After, Force, Unexpected}
+
+@(private = "file")
+Image_Trace :: struct {
+	cuts: [96]Image_Cut,
+	calls, deny: int,
+	unexpected: bool,
+}
+
+@(private = "file")
+trace_image :: proc(data: rawptr, units: u64, force: bool) -> bool {
+	trace := cast(^Image_Trace)data
+	cut: Image_Cut = .Unexpected
+	if units == 1 && !force do cut = .Before
+	if units == 0 do cut = force ? .Force : .After
+	if trace.calls < len(trace.cuts) do trace.cuts[trace.calls] = cut
+	trace.unexpected ||= cut == .Unexpected
+	trace.calls += 1
+	return trace.calls != trace.deny
+}
+
+@(private = "file")
+inspect_image_differential :: proc(t: ^testing.T, bytes: []u8, target: Target,
+	trace: ^Image_Trace = nil) -> (Os_Version, Error) {
+	local: Image_Trace
+	record := trace == nil ? &local : trace
+	want_version, want_err := inspect_image(bytes, target)
+	version, err, state := inspect_image_checked(bytes, target, record, trace_image)
+	testing.expect_value(t, state, Inspection_State.Completed)
+	testing.expect_value(t, version, want_version)
+	testing.expect_value(t, err, want_err)
+	testing.expect(t, !record.unexpected)
+	return version, err
+}
+
+@(private = "file")
+expect_image_veto :: proc(t: ^testing.T, bytes: []u8, deny: int) {
+	trace := Image_Trace{deny = deny}
+	version, err, state := inspect_image_checked(bytes, .Darwin_Arm64, &trace, trace_image)
+	testing.expect_value(t, state, Inspection_State.Vetoed)
+	testing.expect_value(t, version, Os_Version{})
+	testing.expect_value(t, err, Error.Image_Format)
+	testing.expect_value(t, trace.calls, deny)
+}
+
+@(test)
+checked_image_arguments_and_veto :: proc(t: ^testing.T) {
+	arena: virtual.Arena
+	defer virtual.arena_destroy(&arena)
+	bytes := build_image(good_spec(), virtual.arena_allocator(&arena))
+	trace: Image_Trace
+	for args in ([3]struct{data: rawptr, proceed: proc(rawptr, u64, bool) -> bool}{
+		{nil, nil}, {nil, trace_image}, {&trace, nil},
+	}) {
+		version, err, state := inspect_image_checked(bytes, .Darwin_Arm64, args.data, args.proceed)
+		testing.expect_value(t, state, Inspection_State.Invalid_Argument)
+		testing.expect_value(t, version, Os_Version{})
+		testing.expect_value(t, err, Error.Image_Format)
+	}
+	testing.expect_value(t, trace.calls, 0)
+
+	// Exercise every callback on a successful scan and on late refusals
+	// after a version has already been decoded.
+	for sample in ([][]u8{bytes, bytes[:len(bytes) - 1], bytes[:31]}) {
+		trace = {}
+		inspect_image_differential(t, sample, .Darwin_Arm64, &trace)
+		for deny in 1 ..= trace.calls {
+			expect_image_veto(t, sample, deny)
+		}
+	}
+}
+
+@(test)
+checked_image_command_and_size_limits :: proc(t: ^testing.T) {
+	// Only the first page is needed. The oversized variant must refuse
+	// before parsing, and the others read only the small command region.
+	bytes, reserve_err := virtual.reserve(512 * 1024 * 1024 + 1)
+	if !testing.expect_value(t, reserve_err, mem.Allocator_Error.None) do return
+	defer virtual.release(raw_data(bytes), uint(len(bytes)))
+	// Commit enough for the largest command list below.
+	if !testing.expect_value(t, virtual.commit(raw_data(bytes), 64 * 1024), mem.Allocator_Error.None) do return
+
+	put_u32(bytes, 0, 0xfeed_facf)
+	put_u32(bytes, 4, 0x0100_000c)
+	put_u32(bytes, 12, 2)
+	put_u32(bytes, 32, 0x32)
+	put_u32(bytes, 36, 24)
+	put_u32(bytes, 40, 1)
+	put_u32(bytes, 44, 0x000e_0200)
+	for count in ([3]int{4097, 4095, 4096}) {
+		at := 56
+		for _ in 0 ..< count - 2 {
+			put_u32(bytes, at, 0x19)
+			put_u32(bytes, at + 4, 8)
+			at += 8
+		}
+		put_u32(bytes, at, 0x1d)
+		put_u32(bytes, at + 4, 16)
+		put_u32(bytes, at + 8, u32(at + 16))
+		put_u32(bytes, at + 12, 1)
+		put_u32(bytes, 16, u32(count))
+		put_u32(bytes, 20, u32(at + 16 - 32))
+		trace: Image_Trace
+		version, err := inspect_image_differential(t, bytes[:at + 17], .Darwin_Arm64, &trace)
+		if count <= 4096 {
+			testing.expect_value(t, version, Os_Version{14, 2})
+			testing.expect_value(t, err, Error.None)
+			testing.expect_value(t, trace.calls, 2 * count + 3)
+			for deny in ([4]int{3, 4097, 2 * count + 1, 2 * count + 3}) {
+				expect_image_veto(t, bytes[:at + 17], deny)
+			}
+		} else {
+			testing.expect_value(t, err, Error.Image_Format)
+			testing.expect_value(t, trace.calls, 2)
+		}
+	}
+	for delta in -1 ..= 1 {
+		_, err := inspect_image_differential(t, bytes[:512 * 1024 * 1024 + delta], .Darwin_Arm64)
+		testing.expect_value(t, err, delta <= 0 ? Error.None : Error.Too_Large)
+	}
+}
+
+@(private = "file")
+expect_library_trace :: proc(t: ^testing.T, bytes: []u8, want: Error, nul_blocks, component_blocks: int,
+	nul_force := 0, component_force := 0) {
+	trace: Image_Trace
+	_, err := inspect_image_differential(t, bytes, .Darwin_Arm64, &trace)
+	testing.expect_value(t, err, want)
+	// Header, build command, then the beginning of the library command.
+	for cut, i in ([5]Image_Cut{.Before, .After, .Before, .After, .Before}) {
+		testing.expect_value(t, trace.cuts[i], cut)
+	}
+	cursor := 5
+	for pass in ([2]struct{blocks, force: int}{{nul_blocks, nul_force}, {component_blocks, component_force}}) {
+		for block in 1 ..= pass.blocks {
+			testing.expect_value(t, trace.cuts[cursor], Image_Cut.Before)
+			testing.expect_value(t, trace.cuts[cursor + 1], block == pass.force ? Image_Cut.Force : Image_Cut.After)
+			if block == 1 || block == pass.blocks / 2 || block == pass.blocks || block == pass.force {
+				expect_image_veto(t, bytes, cursor + 1)
+				expect_image_veto(t, bytes, cursor + 2)
+			}
+			cursor += 2
+		}
+	}
+	if want == .None {
+		for cut, i in ([4]Image_Cut{.After, .Before, .After, .After}) {
+			testing.expect_value(t, trace.cuts[cursor + i], cut)
+		}
+		cursor += 4
+	} else {
+		testing.expect_value(t, trace.cuts[cursor], Image_Cut.After)
+		cursor += 1
+	}
+	testing.expect_value(t, trace.calls, cursor)
+}
+
+@(test)
+checked_image_large_library_and_padding :: proc(t: ^testing.T) {
+	MIB :: 1024 * 1024
+	NAME :: 56 + 24
+	BODY_END :: NAME + 16 * MIB + 8
+	arena: virtual.Arena
+	defer virtual.arena_destroy(&arena)
+	a := virtual.arena_allocator(&arena)
+	bytes, alloc_err := make([]u8, BODY_END + 32, a)
+	if !testing.expect_value(t, alloc_err, mem.Allocator_Error.None) do return
+	spec := good_spec()
+	spec.libraries = {}
+	small := build_image(spec, a)
+	copy(bytes[:56], small[:56])
+	copy(bytes[BODY_END:], small[56:])
+	put_u32(bytes, 16, 3)
+	put_u32(bytes, 20, BODY_END + 16 - 32)
+	put_u32(bytes, BODY_END + 8, BODY_END + 16)
+	put_u32(bytes, 56, 0xc)
+	put_u32(bytes, 60, BODY_END - 56)
+	put_u32(bytes, 64, 24)
+
+	name := bytes[NAME:BODY_END]
+	for i in 0 ..< len(name) do name[i] = 'a'
+	copy(name, "/usr/lib/")
+	expect_library_trace(t, bytes, .Image_Format, 17, 0, 16)
+	for boundary in ([2]int{MIB, 16 * MIB}) {
+		for delta in -1 ..= 1 {
+			length := boundary + delta
+			name[length] = 0
+			nul_force := length + 1 >= 16 * MIB ? 16 : 0
+			component_force := length >= 16 * MIB ? 16 : 0
+			expect_library_trace(t, bytes, .None, length / MIB + 1, (length + MIB - 1) / MIB,
+				nul_force, component_force)
+			name[length] = 'a'
+		}
+	}
+	// Recognize a parent component split across two byte blocks.
+	copy(name[MIB - 2:], "/..\x00")
+	expect_library_trace(t, bytes, .Image_Library, 2, 2)
+	// A short name ignores arbitrary padding, even in a large command.
+	copy(name, "/usr/lib/\xff//./x\\\x00")
+	expect_library_trace(t, bytes, .None, 1, 1)
+	// An unknown command skips the entire payload.
+	put_u32(bytes, 56, 0x19)
+	trace: Image_Trace
+	_, err := inspect_image_differential(t, bytes, .Darwin_Arm64, &trace)
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, trace.calls, 9)
+}
+
+@(test)
+checked_image_component_limit :: proc(t: ^testing.T) {
+	arena: virtual.Arena
+	defer virtual.arena_destroy(&arena)
+	a := virtual.arena_allocator(&arena)
+	for count in 255 ..= 257 {
+		name: [262]u8
+		copy(name[:], "/usr/lib/")
+		for i in 9 ..< count + 5 do name[i] = '/'
+		// There are count-1 delimiters and one final component.
+		copy(name[count + 5:], "..")
+		spec := good_spec()
+		spec.libraries = {string(name[:count + 7])}
+		blocks := count <= 256 ? 1 : 2
+		expect_library_trace(t, build_image(spec, a), .Image_Library, 1, blocks)
+		name[count + 6] = 'x'
+		expect_library_trace(t, build_image(spec, a), .None, 1, blocks)
+	}
 }
