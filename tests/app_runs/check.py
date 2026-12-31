@@ -3,11 +3,13 @@
 usage: check.py model <follow-replay> <dir>
        check.py source
        check.py run <driver> <noko> <dir>
+       check.py instance <driver> <noko> <dir>
 
 Expected values are written by hand from the design. Every HOME is new and lies
 below <dir>. No window is shown, the only agent is the offline fixture, so no
 login or network is used.
 """
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -417,6 +419,146 @@ def service_log(driver, directory):
     equal(got, {"entries": [], "skipped": 0, "absent": True}, "an absent log")
 
 
+
+def instance(driver, noko, directory):
+    """Read CLI-created runs through the live Timeline Source and offscreen shell."""
+    driver, noko, directory = Path(driver).resolve(), Path(noko).resolve(), Path(directory).resolve()
+    directory.mkdir(parents=True, mode=0o700)
+    box = shell.Box(directory, "instance-timeline")
+    app = private(private(box.home / ".noko") / "nokoapp")
+    store = private(app / "instances")
+    definition = box.base / "observation-plan.json"
+
+    def plan(step, kind):
+        node = {"id": "n", "kind": kind}
+        if kind == "literal":
+            node["text"] = "local fixture"
+        source = json.dumps({
+            "format": "noko-local-v1", "id": "report", "entryStepId": step, "nodes": [node],
+            "steps": [{"id": step, "nodeId": "n"}], "transitions": [],
+        }).encode()
+        definition.write_bytes(source)
+        definition.chmod(0o600)
+        return list(hashlib.sha256(source).digest())
+
+    def instance_args(verb, *tail):
+        return ["instance", verb, "--store", str(store), "--profile", "default",
+                "--scope", "user", "--identity", "nightly", *tail]
+
+    def instance_cli(verb, *tail, code=0):
+        reply = box.run(noko, *instance_args(verb, *tail), code=code)
+        require(not reply.stderr, f"{verb}: {reply.stderr!r}")
+        return json.loads(reply.stdout)
+
+    plan("default_step", "literal")
+    box.run(noko, "workflow", "register", str(definition))
+    box.run(noko, "run", "report")
+    box.run(noko, "session", "show", "1")
+    old_definition = plan("older_step", "literal")
+    create = ("--workflow", "report", "--definition", str(definition), "--display-name", "Nightly")
+    instance_cli("create", *create, "--if-revision", "0")
+    birth = instance_cli("show")
+    equal(old_definition, list(bytes.fromhex(birth["workflowRevision"])), "birth digest")
+    revision = ("--if-revision", "1")
+    reload = (*revision, "--definition", str(definition))
+    instance_cli("reload", *reload)
+    old_run = instance_cli("run", *revision, "--wait")
+    new_definition = plan("newer_step", "fail")
+    instance_cli("reload", *reload)
+    new_run = instance_cli("run", *revision, "--wait", code=1)
+    equal([(r["sessionId"], r["status"]) for r in instance_cli("executions")],
+          [(new_run["sessionId"], "failed"), (old_run["sessionId"], "completed")], "reopened history")
+    equal(int(old_run["sessionId"]), 1, "collides with the default run number")
+
+    def ref(run, digest, step, cause):
+        return {
+            "session": int(run["sessionId"]), "revision": int(run["revision"]), "profile": "default",
+            "scope": "user", "identity": "nightly", "birth": old_definition,
+            "birth_instance": list(bytes.fromhex(birth["planInstance"])), "definition": digest,
+            "plan_instance": list(bytes.fromhex(run["planInstance"])), "step": step, "cause": cause,
+        }
+
+    def probe(cases):
+        manifest = box.base / "observation.json"
+        manifest.write_text(json.dumps(cases))
+        manifest.chmod(0o600)
+        before = harness.content(app)
+        equal(box.driver(driver, "instance"), [{"cases": len(cases)}], "Timeline observations")
+        equal(harness.content(app), before, "Timeline keeps all store bytes and modes")
+
+    old = ref(old_run, old_definition, "older_step", "Succeeded")
+    new = ref(new_run, new_definition, "newer_step", "Failed")
+    unavailable = "Instance session 1 cannot be read."
+    probe([new, old, dict(new, stale=True), dict(old, profile="foreign"),
+           {"session": 1, "step": "default_step", "cause": "Succeeded"},
+           dict(old, scope="project", problem=unavailable),
+           dict(old, revision=2, problem=unavailable),
+           dict(old, root_mismatch=True, problem=unavailable),
+           dict(old, definition=new_definition, problem=unavailable),
+           old])
+
+    receipt = store / "run-1" / "h-0000000000000001" / "receipt"
+    original = receipt.read_bytes()
+    damaged = bytearray(original)
+    damaged[-1] ^= 1
+    receipt.write_bytes(damaged)
+    probe([new, dict(old, problem="The journal or receipt of instance session 1 is damaged.")])
+    receipt.write_bytes(original)
+
+    original_folder = store / "saved-session"
+    session_folder = store / "run-1"
+    session_folder.rename(original_folder)
+    session_folder.symlink_to(original_folder, target_is_directory=True)
+    probe([new, dict(old, problem=unavailable)])
+    session_folder.unlink()
+    original_folder.rename(session_folder)
+
+    grant = shell.offline_agent(box)
+    agent_bytes = json.dumps(dict(shell.AGENT, id="report")).encode()
+    definition.write_bytes(agent_bytes)
+    agent_definition = list(hashlib.sha256(agent_bytes).digest())
+    instance_cli("reload", *reload)
+    agent_run = instance_cli("run", *revision, "--wait", *grant)
+    agent = dict(ref(agent_run, agent_definition, "q", "Succeeded"), output="Shown", lines=["answer"])
+
+    ledger = box.base / "record" / "ledger"
+    before = finished_launch(ledger)
+    (ledger.parent / "mode").write_text("hold")
+    held_id = str(int(agent_run["sessionId"]) + 1)
+    args = instance_args("run", *revision, "--wait", *grant)
+    with open(box.base / "held-instance.stdout", "w+b") as out, open(box.base / "held-instance.stderr", "w+b") as err:
+        held = subprocess.Popen([str(noko), *args], env=box.env(), cwd=box.base,
+                                stdin=subprocess.DEVNULL, stdout=out, stderr=err)
+        with held_run(ledger, held, before) as run:
+            deadline = time.monotonic() + 20
+            while not (ledger.exists() and len(ledger.read_bytes().splitlines()) > before):
+                require(held.poll() is None and time.monotonic() < deadline, "instance agent did not start")
+                time.sleep(0.05)
+            run.ready = True
+            stopped = instance_cli("cancel", *revision, "--session", held_id, "--reason", "observation fixture")
+            equal(stopped["cancellationRequested"], True, "exact held instance stop")
+            held.wait(REAP_LIMIT)
+        out.seek(0)
+        err.seek(0)
+        equal((held.returncode, err.read()), (1, b""), "held instance exit")
+        cancelled_run = json.load(out)
+
+    equal((cancelled_run["sessionId"], cancelled_run["status"]), (held_id, "cancelled"), "held instance session")
+    cancelled = ref(cancelled_run, agent_definition, "a", "Cancelled")
+    probe([cancelled, agent, old])
+
+    n = int(agent_run["sessionId"])
+    outputs = list((store / f"run-{n}" / f"h-{n:016x}").glob("r-*"))
+    equal(len(outputs), 1, "stored instance agent output")
+    output = bytearray(outputs[0].read_bytes())
+    output[0] ^= 1
+    outputs[0].write_bytes(output)
+    probe([dict(agent, output="Damaged", lines=[]), cancelled])
+
+    instance_cli("remove", *revision)
+    probe([dict(old, problem=unavailable), {"session": 1, "step": "default_step", "cause": "Succeeded"}])
+
+
 def run(driver, noko, directory):
     driver, noko = Path(driver).resolve(), Path(noko).resolve()
     directory = Path(directory).resolve()
@@ -424,6 +566,7 @@ def run(driver, noko, directory):
     parts = {
         "pixels": lambda: pixels(driver, directory),
         "runs": lambda: runs(driver, noko, directory),
+        "instance": lambda: instance(driver, noko, directory),
         "log": lambda: service_log(driver, directory),
         "session": lambda: harness.require_sessions(
             harness.require_contained(driver, "runs", directory), [(10_000, False)]),
@@ -434,7 +577,7 @@ def run(driver, noko, directory):
 
 def main():
     mode, *args = sys.argv[1:]
-    {"model": model, "source": source, "run": run}[mode](*args)
+    {"model": model, "source": source, "run": run, "instance": instance}[mode](*args)
 
 
 if __name__ == "__main__":

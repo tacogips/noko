@@ -3,7 +3,7 @@
 // and judges nothing: the expected values are in check.py. No window is ever
 // shown and HOME must be a private folder directly in the given scratch folder.
 //
-// usage: driver pixels|runs|damaged|log|records|session SCRATCH
+// usage: driver pixels|runs|damaged|log|records|session|instance SCRATCH
 package main
 
 import "core:fmt"
@@ -40,7 +40,7 @@ fail :: proc(why: string) -> int {
 }
 
 run :: proc(args: []string) -> int {
-	if len(args) != 2 {return fail("usage: driver pixels|runs|damaged|log|records|session SCRATCH")}
+	if len(args) != 2 {return fail("usage: driver pixels|runs|damaged|log|records|session|instance SCRATCH")}
 	home := string(posix.getenv("HOME"))
 	if why := kit.check_home(home, args[1], context.temp_allocator); why != .None {
 		fmt.eprintfln("driver: HOME refused: %v", why)
@@ -49,6 +49,7 @@ run :: proc(args: []string) -> int {
 	switch args[0] {
 	case "pixels": return pixels()
 	case "runs": return runs(home)
+	case "instance": return instance_timeline(home, args[1])
 	case "damaged": return damaged(home)
 	case "log": return service_log(home)
 	case "records": return records()
