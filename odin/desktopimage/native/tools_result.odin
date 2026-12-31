@@ -78,7 +78,15 @@ check_tool_execution :: proc(invocation: ^Tool_Invocation, execution: Tool_Execu
 	switch execution.state {
 	case .Timed_Out:    return .Timeout
 	case .Cancelled:   return .Cancelled
-	case .Signalled, .Not_Started: return .Failed
+	case .Signalled:
+		if execution.stdout_overflow || execution.stderr_overflow ||
+		   len(execution.stdout) > MAX_TOOL_STREAM || len(execution.stderr) > MAX_TOOL_STREAM {
+			return .Bounds
+		}
+		if !execution.authority_current || !execution.exact_launch do return .Authority
+		if !execution.operands_held do return .Identity
+		return .Failed
+	case .Not_Started: return .Failed
 	case .Exited:       // Check the rest of the invocation evidence below.
 	case .Unknown:     return .Recovery_Required
 	case .Invalid:     return .Invalid

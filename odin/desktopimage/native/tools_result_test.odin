@@ -1,4 +1,5 @@
 #+test
+
 package imagenative
 
 import dd "../../desktopdelivery"
@@ -261,4 +262,125 @@ native_notary_binds_bytes_child_and_both_submissions :: proc(t: ^testing.T) {
 	reply, at_cap := parse_notary_reply(large[:MAX_TOOL_STREAM])
 	testing.expect_value(t, at_cap, Tool_Error.None)
 	testing.expect_value(t, reply, Notary_Reply{FAKE_DMG_UUID, .Accepted})
+}
+
+@(test)
+native_tool_signal_and_racing_exit_precedence :: proc(t: ^testing.T) {
+	f := fixture()
+	inv, err := build_tool(&f.policy, f.authority, f.paths, {.Submit, .App, false},
+		fixture_preflight(&f, .Notarytool, 1, f.zip))
+	if !testing.expect_value(t, err, Tool_Error.None) do return
+	observed := Tool_Observation{submission = {before = f.zip, after = f.zip}}
+
+	allocator := context.allocator
+	stream, alloc_err := make([]u8, MAX_TOOL_STREAM + 1, allocator)
+	if !testing.expect(t, alloc_err == nil) do return
+	defer delete(stream, allocator)
+	for _, i in stream do stream[i] = ' '
+	copy(stream, FAKE_APP_JSON)
+
+	Evidence :: enum {
+		Clean, At_Cap, Stdout_Flag, Stderr_Flag, Stdout_Over, Stderr_Over,
+		Grant_Lost, Launch_Mismatch, Operands_Lost, Permission_And_Operands_Lost,
+		Overflow_And_Permission_And_Operands_Lost, Overflow_At_Deadline,
+	}
+	expected_errors := [Evidence]struct { signalled, exited: Tool_Error }{
+		.Clean = {.Failed, .None},
+		.At_Cap = {.Failed, .None},
+		.Stdout_Flag = {.Bounds, .Bounds},
+		.Stderr_Flag = {.Bounds, .Bounds},
+		.Stdout_Over = {.Bounds, .Bounds},
+		.Stderr_Over = {.Bounds, .Bounds},
+		.Grant_Lost = {.Authority, .Authority},
+		.Launch_Mismatch = {.Authority, .Authority},
+		.Operands_Lost = {.Identity, .Identity},
+		.Permission_And_Operands_Lost = {.Authority, .Authority},
+		.Overflow_And_Permission_And_Operands_Lost = {.Bounds, .Authority},
+		.Overflow_At_Deadline = {.Bounds, .Timeout},
+	}
+	for evidence in Evidence {
+		exec := fixture_exec(&f, &inv, FAKE_APP_JSON)
+		switch evidence {
+		case .Clean:
+		case .At_Cap:      exec.stdout, exec.stderr = stream[:MAX_TOOL_STREAM], stream[:MAX_TOOL_STREAM]
+		case .Stdout_Flag: exec.stdout, exec.stdout_overflow = stream[:MAX_TOOL_STREAM], true
+		case .Stderr_Flag: exec.stderr, exec.stderr_overflow = stream[:MAX_TOOL_STREAM], true
+		case .Stdout_Over: exec.stdout = stream
+		case .Stderr_Over: exec.stderr = stream
+		case .Grant_Lost:  exec.authority_current = false
+		case .Launch_Mismatch: exec.exact_launch = false
+		case .Operands_Lost:   exec.operands_held = false
+		case .Permission_And_Operands_Lost:
+			exec.authority_current, exec.exact_launch, exec.operands_held = false, false, false
+		case .Overflow_And_Permission_And_Operands_Lost:
+			exec.stdout_overflow, exec.stderr_overflow = true, true
+			exec.authority_current, exec.exact_launch, exec.operands_held = false, false, false
+		case .Overflow_At_Deadline:
+			exec.stdout_overflow = true
+			exec.finished = inv.deadline
+		}
+
+		receipt, result := interpret_tool_result(&inv, exec, observed)
+		wanted := expected_errors[evidence].exited
+		testing.expectf(t, result == wanted, "Exited %v: got %v, wanted %v", evidence, result, wanted)
+		if wanted == .None {
+			testing.expect_value(t, receipt.invocation, inv.id)
+			testing.expect_value(t, receipt.submission.reply, Notary_Reply{FAKE_APP_UUID, .Accepted})
+		} else {
+			testing.expect_value(t, receipt, Tool_Receipt{})
+		}
+
+		exec.state, exec.exit_code = .Signalled, -1
+		receipt, result = interpret_tool_result(&inv, exec, observed)
+		wanted = expected_errors[evidence].signalled
+		testing.expectf(t, result == wanted, "Signalled %v: got %v, wanted %v", evidence, result, wanted)
+		testing.expect_value(t, receipt, Tool_Receipt{})
+	}
+}
+
+@(test)
+native_tool_signal_binding_cleanup_and_stop_precedence :: proc(t: ^testing.T) {
+	f := fixture()
+	inv, err := build_tool(&f.policy, f.authority, f.paths, {.Submit, .App, false},
+		fixture_preflight(&f, .Notarytool, 1, f.zip))
+	if !testing.expect_value(t, err, Tool_Error.None) do return
+	observed := Tool_Observation{submission = {before = f.zip, after = f.zip}}
+	Control :: enum {
+		Nil_Invocation, Empty_Vector, Empty_Invocation_ID, Wrong_Attempt, Wrong_Invocation, Wrong_Request,
+		Wrong_Scope, Wrong_Intent, Unclean, Unreaped, Unknown, Cancelled, Timed_Out, Not_Started,
+	}
+	for control in Control {
+		checked := inv
+		bound := &checked
+		exec := fixture_exec(&f, &inv, FAKE_APP_JSON)
+		exec.state, exec.exit_code = .Signalled, -1
+		exec.stdout_overflow, exec.stderr_overflow = true, true
+		exec.authority_current, exec.exact_launch, exec.operands_held = false, false, false
+		wanted := Tool_Error.Identity
+		// Wrong bindings must win even when cleanup and reap are unproved.
+		exec.cleanup_clean, exec.reaped = false, false
+		switch control {
+		case .Nil_Invocation:       bound, wanted = nil, .Invalid
+		case .Empty_Vector:         checked.word_count, wanted = 0, .Invalid
+		case .Empty_Invocation_ID:  checked.id, wanted = {}, .Invalid
+		case .Wrong_Attempt:        exec.attempt[0] += 1
+		case .Wrong_Invocation:     exec.invocation[0] += 1
+		case .Wrong_Request:        exec.request_digest[0] += 1
+		case .Wrong_Scope:          exec.scope = .Copy
+		case .Wrong_Intent:         exec.intent.target = .DMG
+		case .Unclean:              exec.reaped, wanted = true, .Recovery_Required
+		case .Unreaped:             exec.cleanup_clean, wanted = true, .Recovery_Required
+		case .Unknown:
+			exec.state, exec.cleanup_clean, exec.reaped, wanted = .Unknown, true, true, .Recovery_Required
+		case .Cancelled:
+			exec.state, exec.cleanup_clean, exec.reaped, wanted = .Cancelled, true, true, .Cancelled
+		case .Timed_Out:
+			exec.state, exec.cleanup_clean, exec.reaped, wanted = .Timed_Out, true, true, .Timeout
+		case .Not_Started:
+			exec.state, exec.cleanup_clean, wanted = .Not_Started, true, .Failed
+		}
+		receipt, result := interpret_tool_result(bound, exec, observed)
+		testing.expectf(t, result == wanted, "%v: got %v, wanted %v", control, result, wanted)
+		testing.expect_value(t, receipt, Tool_Receipt{})
+	}
 }
