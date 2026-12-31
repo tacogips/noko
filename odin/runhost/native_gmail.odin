@@ -7,7 +7,7 @@ import fpl "../flowplan"
 // A checked refresh may change token generation without changing this value.
 Native_Gmail_Binding :: struct {
 	login: [16]u8,
-	app_device, app_inode, credential_device, credential_inode: u64,
+	app_device, app_inode, credential_device, credential_inode, google_device, google_inode: u64,
 }
 
 // Dispatch borrows all strings, cancellation and authority from the physical
@@ -45,7 +45,29 @@ Native_Gmail_Adapter :: struct {
 	accepts: proc(rawptr, fpl.Native_Op, fpl.Gmail_View) -> bool,
 	binding: proc(rawptr, fpl.Native_Op, fpl.Gmail_View) -> (Native_Gmail_Binding, bool),
 	collect: proc(rawptr, ^Native_Gmail_Work) -> (Native_Gmail_Collection, Native_Result),
-	approval: proc(rawptr, fpl.Gmail_View, Native_Gmail_Binding, Native_Connector_Preview,
+	approval: proc(ctx: rawptr, view: fpl.Gmail_View, binding: Native_Gmail_Binding, preview: Native_Connector_Preview,
 	               apply, confirm: string, fresh: bool) -> ([32]u8, bool),
 	draft: proc(rawptr, ^Native_Gmail_Work) -> (Native_Gmail_Draft, Native_Result),
+}
+
+GMAIL_READER_SCOPE :: "https://www.googleapis.com/auth/gmail.readonly"
+GMAIL_COMPOSE_SCOPE :: "https://www.googleapis.com/auth/gmail.compose"
+GMAIL_INVOCATION_LIMIT :: 10 * time.Minute
+GMAIL_READ_LIMIT :: 30 * time.Second
+
+@(private)
+Native_Gmail_Config :: struct {
+	binding: Native_Gmail_Binding,
+	preview: Native_Connector_Preview,
+	approval, identity: [32]u8,
+}
+
+@(private)
+native_gmail_grant :: proc(grant: ^Native_Grant, op: fpl.Native_Op, view: fpl.Gmail_View) -> bool {
+	if grant == nil || !fpl.gmail_view_valid(op, view) || grant.gmail != op || grant.account != view.account ||
+	   grant.connector != .Invalid || grant.home != {} || grant.providers != {} || grant.host_count != 0 {
+		return false
+	}
+	if op == .Gmail_Draft_Create {return connector_hex(grant.apply, 32) && connector_hex(grant.confirm, 64)}
+	return grant.apply == "" && grant.confirm == ""
 }

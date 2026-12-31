@@ -54,9 +54,10 @@ native_blocked :: proc(host: string, blocks: []string) -> bool {
 }
 
 @(private)
-native_config :: proc(s: ^Session, grant: ^Native_Grant, fresh := false) -> (identity: [32]u8, ok: bool) {
+native_config :: proc(s: ^Session, grant: ^Native_Grant, fresh := false, gmail: ^Native_Gmail_Config = nil) -> (identity: [32]u8, ok: bool) {
 	adapter := s.platform.public_native
-	if adapter.version != fpl.PUBLIC_NATIVE_VERSION || adapter.identity == nil || adapter.run == nil || adapter.cancel == nil {
+	if adapter.version != fpl.PUBLIC_NATIVE_VERSION || adapter.cancel == nil ||
+	   grant.gmail == .Invalid && (adapter.identity == nil || adapter.run == nil) {
 		return {}, false
 	}
 	plan := &s.admitted.handle
@@ -64,7 +65,8 @@ native_config :: proc(s: ^Session, grant: ^Native_Grant, fresh := false) -> (ide
 	if !known || sum.natives == 0 || sum.natives != s.admitted.natives || s.plan == nil ||
 	   s.plan.versioned != int(sum.natives) || s.plan.plugins != 0 {return {}, false}
 	providers: bit_set[fpl.Public_Provider; u8]
-	pages, home := false, false
+	pages, home, google, gmail_used: bool
+	mail: Native_Gmail_Config
 	count: u32
 	hash: sha2.Context_256
 	sha2.init_256(&hash)
@@ -85,21 +87,32 @@ native_config :: proc(s: ^Session, grant: ^Native_Grant, fresh := false) -> (ide
 		approved := false
 		switch scoped in view {
 		case fpl.Google_Service_View:
-			if op != .Google_Service || count != 0 || grant.home != {} || scoped.version != spec.VERSION ||
+			if op != .Google_Service || count != 0 || grant.gmail != .Invalid || grant.home != {} ||
+			   grant.providers != {} || grant.host_count != 0 || scoped.version != spec.VERSION ||
 			   scoped.operation != grant.connector || scoped.account != grant.account {return {}, false}
 			row := spec.get(scoped.operation)
 			if row.id == .Invalid {return {}, false}
+			google = true
 			if row.mutation {
+				if !connector_hex(grant.apply, 32) || !connector_hex(grant.confirm, 64) {return {}, false}
 				preview, pinned := native_connector_preview_at(s, fpl.Step_Index(i))
 				if !pinned || adapter.connector_approval == nil {return {}, false}
 				id, identity_ok = adapter.connector_approval(scoped, grant, preview, fresh)
 				approved = true
-			}
+			} else if grant.apply != "" || grant.confirm != "" {return {}, false}
+		case fpl.Gmail_View:
+			if count != 0 || !native_gmail_grant(grant, op, scoped) {return {}, false}
+			coord, decoded := catalog_snapshot_decode(s.cat_snap[:s.cat_snap_n])
+			if !decoded {return {}, false}
+			preview, pinned, preview_ok := native_gmail_preview(plan, coord, fpl.Step_Index(i))
+			if !preview_ok || pinned != scoped {return {}, false}
+			mail, identity_ok = native_gmail_config(adapter.gmail, scoped, grant, preview, fresh)
+			id, approved, gmail_used = mail.identity, true, true
 		case fpl.Public_Search_View:
-			if grant.home != {} || grant.connector != .Invalid {return {}, false}
+			if grant.home != {} || grant.connector != .Invalid || grant.gmail != .Invalid {return {}, false}
 			for provider_index in 0..<scoped.provider_count {providers += {scoped.providers[provider_index]}}
 		case fpl.Public_Page_View:
-			if grant.home != {} || grant.connector != .Invalid {return {}, false}
+			if grant.home != {} || grant.connector != .Invalid || grant.gmail != .Invalid {return {}, false}
 			pages = true
 			page := scoped
 			host, valid := fpl.public_page_authority(page.url)
@@ -107,7 +120,8 @@ native_config :: proc(s: ^Session, grant: ^Native_Grant, fresh := false) -> (ide
 				return {}, false
 			}
 		case fpl.Home_View:
-			if grant.home == {} || grant.connector != .Invalid || grant.providers != {} || grant.host_count != 0 ||
+			if grant.home == {} || grant.connector != .Invalid || grant.gmail != .Invalid ||
+			   grant.providers != {} || grant.host_count != 0 ||
 			   !fpl.native_home_matches(op, scoped.operation) {return {}, false}
 			when ODIN_OS == .Darwin {
 				bound, valid := native_bind_home(s, scoped, grant.home)
@@ -122,9 +136,12 @@ native_config :: proc(s: ^Session, grant: ^Native_Grant, fresh := false) -> (ide
 		sha2.update(&hash, id[:])
 		count += 1
 	}
-	if count != sum.natives || providers != grant.providers || pages != (grant.host_count != 0) || home != (grant.home != {}) {
+	if count != sum.natives || providers != grant.providers || pages != (grant.host_count != 0) || home != (grant.home != {}) ||
+	   google != (grant.connector != .Invalid) || gmail_used != (grant.gmail != .Invalid) ||
+	   (!google && !gmail_used && (grant.account != "" || grant.apply != "" || grant.confirm != "")) {
 		return {}, false
 	}
+	if gmail != nil {gmail^ = mail}
 	sha2.final(&hash, identity[:])
 	return identity, true
 }
@@ -144,6 +161,15 @@ native_admit :: proc(s: ^Session) -> bool {
 native_seal :: proc(s: ^Session, legacy: [32]u8) -> [32]u8 {
 	hash: sha2.Context_256
 	sha2.init_256(&hash)
+	if s.native_grant.gmail != .Invalid {
+		catalog_launch_hash_text(&hash, "noko-native-gmail-grant-1")
+		prior := legacy
+		catalog_launch_hash_text(&hash, transmute(string)prior[:])
+		catalog_launch_hash_text(&hash, transmute(string)s.native_identity[:])
+		out: [32]u8
+		sha2.final(&hash, out[:])
+		return out
+	}
 	if s.native_grant.connector != .Invalid {
 		catalog_launch_hash_text(&hash, "noko-native-connector-grant-1")
 		catalog_launch_hash_text(&hash, spec.get(s.native_grant.connector).qualified)

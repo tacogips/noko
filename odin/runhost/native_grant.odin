@@ -19,6 +19,7 @@ Native_Grant :: struct {
 	host_count: int,
 	home: [32]u8,
 	connector: spec.ID,
+	gmail: fpl.Native_Op,
 	account, apply, confirm: string,
 }
 
@@ -50,17 +51,27 @@ native_selectors :: proc(sel: Native_Selectors) -> (g: Native_Grant, ok: bool) {
 	}
 	if sel.connector != "" {
 		if sel.search != "" || sel.page != "" {return {}, false}
-		prefix :: "google-service."
-		if !strings.has_prefix(sel.connector, prefix) {return {}, false}
 		separator := strings.index_byte(sel.connector, '@')
-		if separator <= len(prefix) {return {}, false}
-		operation := spec.select(spec.VERSION, sel.connector[len(prefix):separator])
-		account := sel.connector[separator + 1:]
-		if operation.id == .Invalid || !spec.account_name(account) {return {}, false}
-		if operation.mutation {
+		if separator <= 0 {return {}, false}
+		name, account := sel.connector[:separator], sel.connector[separator+1:]
+		if !spec.account_name(account) {return {}, false}
+		g = {account = account, apply = sel.apply, confirm = sel.confirm}
+		mutation: bool
+		switch name {
+		case "gmail.collect": g.gmail = .Gmail_Collect
+		case "gmail.resume": g.gmail = .Gmail_Resume
+		case "gmail.draft_create": g.gmail, mutation = .Gmail_Draft_Create, true
+		case:
+			prefix :: "google-service."
+			if !strings.has_prefix(name, prefix) {return {}, false}
+			operation := spec.select(spec.VERSION, name[len(prefix):])
+			if operation.id == .Invalid {return {}, false}
+			g.connector, mutation = operation.id, operation.mutation
+		}
+		if mutation {
 			if !connector_hex(sel.apply, 32) || !connector_hex(sel.confirm, 64) {return {}, false}
 		} else if sel.apply != "" || sel.confirm != "" {return {}, false}
-		return {connector = operation.id, account = account, apply = sel.apply, confirm = sel.confirm}, true
+		return g, true
 	}
 	if sel.apply != "" || sel.confirm != "" || (sel.search == "" && sel.page == "") {return {}, false}
 	if sel.search != "" {

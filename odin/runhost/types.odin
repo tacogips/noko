@@ -70,10 +70,14 @@ HELP_MODEL_SET :: "usage: noko workflow model set --store ROOT --run-id ID --if-
 	"limits:  at most 3 profiles, 64 successful requests and 128 step indices per run; a request applies only to dispatches\n" +
 	"         committed after its anchor, never to work already dispatched.\n"
 
-HELP_RUN    :: "usage: noko workflow run --store ROOT --run-id ID [--pause-uncertain] [--max-steps N] [--deadline-ms N] [GRANT] FILE\n"
+HELP_GMAIL_GRANT :: "GMAIL_GRANT: --authorize-launch --connector-grant gmail.collect@ACCOUNT or gmail.resume@ACCOUNT\n" +
+	"Draft: --authorize-launch --connector-grant gmail.draft_create@ACCOUNT --connector-apply ID --connector-confirm DIGEST\n"
+HELP_RUN    :: "usage: noko workflow run --store ROOT --run-id ID [--pause-uncertain] [--max-steps N] [--deadline-ms N] [GRANT] FILE\n" +
+	"       noko workflow run --store ROOT --run-id ID --catalog-snapshot TOKEN [--max-steps N] [--deadline-ms N] GMAIL_GRANT\n" + HELP_GMAIL_GRANT
 HELP_STATUS :: "usage: noko workflow status --store ROOT --run-id ID\n"
 HELP_CANCEL :: "usage: noko workflow cancel --store ROOT --run-id ID\n"
-HELP_RESUME :: "usage: noko workflow resume --store ROOT --run-id ID [GRANT]\n"
+HELP_RESUME :: "usage: noko workflow resume --store ROOT --run-id ID [GRANT]\n" +
+	"For stored Gmail workflows, use the original GMAIL_GRANT. Resume uses the saved snapshot.\n" + HELP_GMAIL_GRANT
 HELP_CONTINUE :: "usage: noko workflow continue --store ROOT --run-id ID --question-id Q --if-revision N --answer true|false GRANT\n" +
 	"Answers the pending boolean question of a durable run exactly once, then resumes the run.\n" +
 	"Q and N come from the pending_question object of the run, status or resume view.\n" +

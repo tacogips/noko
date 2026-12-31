@@ -21,6 +21,7 @@ Native_Slot :: struct {
 	identity: [32]u8,
 	deadline: time.Tick,
 	connector: Native_Connector_Dispatch,
+	gmail: Native_Gmail_Config,
 	job: ^fr.Job, // worker only; borrowed through join
 	token: u64, // worker only
 }
@@ -45,16 +46,17 @@ native_view_at :: proc(s: ^Session, step: u32) -> (fpl.Native_Op, fpl.Native_Vie
 // preparation requires an unused approval. Publication checks the same seal
 // and live binding after the intent has been consumed.
 @(private)
-native_dispatch_allowed :: proc(s: ^Session, step: u32, fresh := false) -> bool {
+native_dispatch_allowed :: proc(s: ^Session, step: u32, fresh := false, gmail: ^Native_Gmail_Config = nil) -> bool {
 	if !s.native_live {return false}
 	if _, _, ok := native_view_at(s, step); !ok {return false}
-	id, valid := native_config(s, &s.native_grant, fresh)
+	id, valid := native_config(s, &s.native_grant, fresh, gmail)
 	return valid && id == s.native_identity
 }
 
 @(private)
 native_prepare :: proc(s: ^Session, index: int, ticket: fr.Ticket) -> (fr.Command_Worker, bool) {
-	if ticket.wave != 0 || !native_dispatch_allowed(s, ticket.step, fresh = true) {return {}, false}
+	mail: Native_Gmail_Config
+	if ticket.wave != 0 || !native_dispatch_allowed(s, ticket.step, fresh = true, gmail = &mail) {return {}, false}
 	op, view, known := native_view_at(s, ticket.step)
 	if !known {return {}, false}
 	// Anchor before sampling the integer clock. Converting its remaining
@@ -64,13 +66,21 @@ native_prepare :: proc(s: ^Session, index: int, ticket: fr.Ticket) -> (fr.Comman
 	left, ok := fr.remaining_ms(s.header.start_ms, sample.now_ms, s.header.deadline_ms)
 	if lost || sample.cancel || !ok || left <= 1 {return {}, false}
 	adapter := s.platform.public_native
-	id, live := adapter.identity(adapter.ctx, op, view)
-	if !live || id == {} || s.native_grant.home != {} && id != s.native_grant.home {return {}, false}
+	id := mail.identity
+	is_gmail := fpl.gmail_operation(op)
+	if !is_gmail {
+		live: bool
+		id, live = adapter.identity(adapter.ctx, op, view)
+		if !live || id == {} || s.native_grant.home != {} && id != s.native_grant.home {return {}, false}
+	}
 	connector: Native_Connector_Dispatch
-	if view, is_connector := view.(fpl.Google_Service_View); is_connector && spec.get(view.operation).mutation {
-		preview, found := native_connector_preview_at(s, fpl.Step_Index(ticket.step))
+	preview, pinned := mail.preview, is_gmail
+	google_view, is_google := view.(fpl.Google_Service_View)
+	google_write := is_google && spec.get(google_view.operation).mutation
+	if google_write {preview, pinned = native_connector_preview_at(s, fpl.Step_Index(ticket.step))}
+	if is_gmail || google_write {
 		info: posix.stat_t
-		if !found || ticket.run_id != s.identity.run_id || ticket.serial == 0 ||
+		if !pinned || ticket.run_id != s.identity.run_id || ticket.serial == 0 || ticket.item != 0 ||
 		   s.host_fd < 0 || posix.fstat(posix.FD(s.host_fd), &info) != .OK {return {}, false}
 		connector = {preview = preview, policy = s.identity.policy, device = u64(info.st_dev),
 		             inode = u64(info.st_ino), ticket = ticket}
@@ -82,9 +92,11 @@ native_prepare :: proc(s: ^Session, index: int, ticket: fr.Ticket) -> (fr.Comman
 	} else {
 		grant.providers = {}
 	}
+	budget := time.Duration(left-1) * time.Millisecond
+	if is_gmail {budget = min(budget, GMAIL_INVOCATION_LIMIT)}
 	slot := &s.steps.native[index]
 	slot^ = {adapter = adapter, grant = grant, op = op, view = view, identity = id,
-		deadline = time.tick_add(anchor, time.Duration(left-1) * time.Millisecond), connector = connector}
+		deadline = time.tick_add(anchor, budget), connector = connector, gmail = mail}
 	return {ctx = slot, run = native_work, stop = native_stop}, true
 }
 
@@ -98,17 +110,35 @@ native_stop :: proc(ctx: rawptr) {
 }
 
 @(private)
+native_slot_active :: proc(slot: ^Native_Slot) -> bool {
+	return !slot.revoked && slot.token != 0 && fr.job_token(slot.job) == slot.token &&
+	       !fr.job_cancelled(slot.job) && time.tick_diff(time.tick_now(), slot.deadline) > 0
+}
+
+@(private)
+native_job_active :: proc(ctx: rawptr) -> bool {
+	slot := (^Native_Slot)(ctx)
+	sync.mutex_lock(&slot.gate)
+	defer sync.mutex_unlock(&slot.gate)
+	return native_slot_active(slot)
+}
+
+@(private)
 native_job_live :: proc(ctx: rawptr) -> bool {
 	slot := (^Native_Slot)(ctx)
 	sync.mutex_lock(&slot.gate)
 	defer sync.mutex_unlock(&slot.gate)
-	if slot.revoked {return false}
-	if slot.token == 0 || fr.job_token(slot.job) != slot.token || fr.job_cancelled(slot.job) ||
-	   time.tick_diff(time.tick_now(), slot.deadline) <= 0 {return false}
-	id, valid := slot.adapter.identity(slot.adapter.ctx, slot.op, slot.view)
-	allowed := valid && id == slot.identity
+	if !native_slot_active(slot) {return false}
+	allowed: bool
+	if view, gmail := slot.view.(fpl.Gmail_View); gmail {
+		binding, valid := native_gmail_binding(slot.adapter.gmail, slot.op, view)
+		allowed = valid && binding == slot.gmail.binding
+	} else {
+		id, valid := slot.adapter.identity(slot.adapter.ctx, slot.op, slot.view)
+		allowed = valid && id == slot.identity
+	}
 	if !allowed {slot.revoked = true}
-	return allowed
+	return allowed && native_slot_active(slot)
 }
 
 @(private)
@@ -119,11 +149,17 @@ native_work :: proc(ctx: rawptr, job: ^fr.Job) {
 	if !native_job_live(slot) {fr.job_command_stopped(job); return}
 	dst: [fr.MAX_RESULT_BYTES]u8
 	defer mem.zero_explicit(&dst, size_of(dst))
-	dispatch := Native_Dispatch{
-		op = slot.op, view = slot.view, grant = &slot.grant, started = started, deadline = slot.deadline,
-		live_ctx = slot, live = native_job_live, cancel = &slot.cancel, connector = slot.connector,
+	n: int
+	result: Native_Result
+	if view, gmail := slot.view.(fpl.Gmail_View); gmail {
+		n, result = native_gmail_work(slot, view, started, dst[:])
+	} else {
+		dispatch := Native_Dispatch{
+			op = slot.op, view = slot.view, grant = &slot.grant, started = started, deadline = slot.deadline,
+			live_ctx = slot, live = native_job_live, cancel = &slot.cancel, connector = slot.connector,
+		}
+		n, result = slot.adapter.run(slot.adapter.ctx, &dispatch, dst[:], context.allocator)
 	}
-	n, result := slot.adapter.run(slot.adapter.ctx, &dispatch, dst[:], context.allocator)
 	if result == .Lost {
 		fr.job_command_lost(job, false)
 		return
@@ -140,6 +176,7 @@ native_work :: proc(ctx: rawptr, job: ^fr.Job) {
 		return
 	}
 	message := `{"reason":"public_workflow_failed"}`
+	if fpl.gmail_operation(slot.op) {message = `{"reason":"gmail_workflow_failed"}`}
 	if slot.op == .Google_Service {message = `{"reason":"google_service_failed"}`}
 	if slot.grant.home != {} {message = `{"reason":"home_assistant_failed"}`}
 	fr.job_command_done(job, transmute([]u8)message, true)

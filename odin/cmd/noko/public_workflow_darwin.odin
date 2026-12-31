@@ -43,7 +43,7 @@ public_workflow_adapter :: proc(cfg: ^Public_Workflow_Config) -> rh.Native_Adapt
 	connector, ready := rh.google_service_adapter(&cfg.connector_boundary)
 	if ready {cfg.connector = connector}
 	return {
-		version = fp.PUBLIC_NATIVE_VERSION, ctx = cfg, identity = public_workflow_identity,
+		version = fp.PUBLIC_NATIVE_VERSION, gmail = gmail_workflow_adapter(gmail_workflow_effects()), ctx = cfg, identity = public_workflow_identity,
 		run = public_workflow_run, cancel = public_workflow_cancel, connector_approval = connector_native_approval,
 	}
 }
@@ -62,6 +62,7 @@ public_workflow_config_release :: proc(cfg: ^Public_Workflow_Config) {
 public_workflow_identity :: proc(ctx: rawptr, op: fp.Native_Op, view: fp.Native_View) -> (id: [32]u8, ok: bool) {
 	cfg := (^Public_Workflow_Config)(ctx)
 	if cfg == nil {return {}, false}
+	if fp.gmail_operation(op) {return {}, false}
 	if _, typed := view.(fp.Google_Service_View); typed {
 		if op != .Google_Service || cfg.connector.identity == nil {return {}, false}
 		return cfg.connector.identity(cfg.connector.ctx, op, view)
@@ -135,6 +136,8 @@ public_workflow_run :: proc(ctx: rawptr, job: ^rh.Native_Dispatch, out: []u8, a:
 	n: int
 	code: public.Result
 	switch view in job.view {
+	case fp.Gmail_View:
+		return 0, .Refused
 	case fp.Google_Service_View:
 		if cfg == nil || cfg.connector.run == nil {return 0, .Refused}
 		return cfg.connector.run(cfg.connector.ctx, job, out, a)
