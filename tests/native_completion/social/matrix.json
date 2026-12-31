@@ -411,9 +411,9 @@
     }
   },
   "sha256": {
-    "tests/socialnative/x/probe.py": "02cfb40d34d7913562a447f8a57e6cadafaeb5a47749056eb028ebbed76c50f8",
+    "tests/socialnative/x/probe.py": "cd9965f5d7c6c61f271643258b9f2c6d1e9d68831d31f24f612ca80a60087a54",
     "tests/socialnative/x/attached_cases.py": "886141bf9f8c6c08c34a6cb9f93ca84d085273328cdee6f01bf3a1e6beac82d6",
-    "tests/socialnative/x/probe_framing_test.py": "5a704b68cf98fd24ec3c2d93c953769436f81c4c526431166afd3f67d533db0e",
+    "tests/socialnative/x/probe_framing_test.py": "052fe2c4c54ccb048d96ebb96a7bbda71cfa38741281011303202b63a78490fc",
     "tests/socialnative/x/writer_workspace_test.py": "729a9f0e1ad3c88ec54128d7214df000c5cb202370225de25c129c43590c4614",
     "tests/socialnative/x/race_oracle_test.py": "ed3026feaa4acafaa0a21be612e34a22ab8375067c4f07afbfd2676a3b07244f",
     "tests/socialnative/x/driver_directory_descriptor_test.py": "b8a05a7e12fb6956b70b65e3e0c727e3ed12b349a885b01192c68f693bce204e",
