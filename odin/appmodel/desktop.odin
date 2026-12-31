@@ -99,6 +99,7 @@ Desktop_Admission :: struct {
 	choice: Desktop_Choice,
 	args: []string,
 	catalog_config_fd, catalog_store_fd: i32,
+	default_root: Desktop_Pin, // reserved default run directory, Catalog_Run only
 }
 
 // The caller already owns and consumes the single affirmative confirmation.

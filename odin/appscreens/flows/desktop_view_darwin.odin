@@ -11,6 +11,7 @@ import appmodel "../../appmodel"
 import appservice "../../appservice"
 import appshell "../../appshell"
 import rh "../../runhost"
+import jobs "../../desktopjobs"
 import reg "../../workflowregister"
 import ui "../../../vendor/emaki/odin/gekko/ui"
 
@@ -121,6 +122,7 @@ desktop_sync_view :: proc(s: ^Screen_State, v: ^appshell.View) {
 	}
 	now := s.selected[.Workflows]
 	if c.selected != now {
+		if present {invalidate_catalog_offer(v, &data.desktop)}
 		clear_catalog_editor(c)
 		c.selected, c.key, c.input_dirty = now, {}, false
 		c.local_message = ""
@@ -333,10 +335,18 @@ catalog_review_panel :: proc(c: ^Catalog_Controls, v: ^appshell.View, d: ^Catalo
 	}
 	if !catalog_review_text(c, d, &builder) {return false}
 	text := strings.to_string(builder)
-	_, accepted := appshell.view_author_panel(v, {
-		title = title, message = "Parameter values are public process arguments. Use nonsecret values only.",
-		accept = accept, text = text, limit = max(1, len(text)),
+	message := "Parameter values are public process arguments. Use nonsecret values only."
+	if d != nil && d.kind == .Run {
+		for row in d.access[:d.access_n] {
+			if row.level != .Danger_Full_Access {continue}
+			message = "At least one agent can act with the permissions of your account. Use nonsecret parameter values."
+			break
+		}
+	}
+	answer, accepted := appshell.view_author_panel(v, {
+		title = title, message = message, accept = accept, text = text, limit = max(1, len(text)),
 	}, a)
+	delete(answer, a)
 	return accepted
 }
 
@@ -543,8 +553,8 @@ catalog_click :: proc(s: ^Screen_State, v: ^appshell.View, e: appshell.Event) ->
 	if d.unresolved && op != .Back && op != .Recheck {return false}
 	switch op {
 	case .Open: c.open = true; return true
-	case .Back: c.open, c.edit = false, false; return true
-	case .Inputs: c.edit = true; return true
+	case .Back: invalidate_catalog_offer(v, d); c.open, c.edit = false, false; return true
+	case .Inputs: invalidate_catalog_offer(v, d); c.edit = true; return true
 	case .Add_Parameter, .Set_Empty, .Add_Dependency, .Remove_Parameter, .Remove_Dependency:
 		if !c.edit {return false}
 		return catalog_edit_input(c, v, op, a)
@@ -575,6 +585,7 @@ catalog_click :: proc(s: ^Screen_State, v: ^appshell.View, e: appshell.Event) ->
 	case .Add_Agent:
 		return current && catalog_agent_pick(s, v, d, a)
 	case .Clear_Agents:
+		invalidate_catalog_offer(v, d)
 		clear_agents(c)
 		return true
 	case .Publish, .Activate, .Authorize:
@@ -590,7 +601,12 @@ catalog_click :: proc(s: ^Screen_State, v: ^appshell.View, e: appshell.Event) ->
 			if !accepted {return false}
 			verb = .Activate
 		case .Authorize:
-			if d.kind != .Run || !catalog_review_panel(c, v, d, "Review local workflow launch", "Authorize launch once", a) {return false}
+			if d.kind != .Run {return false}
+			if !review_catalog_offer(s, v, {d.key.stamp, d.key.section_generation, u8(Desktop_Verb.Authorize), d.key.target, d.key.expected_revision}) {
+				verb = .Discard
+				guarded = false
+				break
+			}
 			verb = .Authorize
 		case:
 		}
@@ -612,4 +628,25 @@ catalog_click :: proc(s: ^Screen_State, v: ^appshell.View, e: appshell.Event) ->
 	}
 	if revision != appshell.view_revision(v, ID) || catalog_view_stamp(v) != c.stamp || !appshell.view_presented(v) {return false}
 	return catalog_post(s, v, row, verb, bytes, guarded)
+}
+
+@(private)
+invalidate_catalog_offer :: proc(v: ^appshell.View, d: ^Catalog_Desktop_View) {
+	runtime := appmodel.hub_env(v.shell.model.hub).desktop
+	if runtime == nil {return}
+	j := (^jobs.Jobs)(runtime.jobs)
+	offer := jobs.offer_snapshot(j, d.key.stamp)
+	if offer.source == ID && same_desktop_selection(d.key, offer.key) {jobs.offer_invalidate(j, offer.serial, offer.key)}
+}
+
+@(private)
+review_catalog_offer :: proc(state: rawptr, v: ^appshell.View, key: appmodel.Desktop_Key) -> bool {
+	s := (^Screen_State)(state)
+	data, ready := data_of(v)
+	if !ready || !s.catalog.open || s.catalog.input_dirty || s.catalog.key != data.desktop.key ||
+	   data.desktop.kind != .Run || !same_desktop_selection(key, data.desktop.key) {return false}
+	accepted := catalog_review_panel(&s.catalog, v, &data.desktop, "Review local workflow launch",
+		"Authorize launch once", v.shell.allocator)
+	if !accepted {invalidate_catalog_offer(v, &data.desktop)}
+	return accepted
 }

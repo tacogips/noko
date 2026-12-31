@@ -108,6 +108,15 @@ visit_session :: proc(ctx: rawptr, p: ^ins.Key_View) -> ins.Change {
 	c, retired := host.decision_context(p, call.run.session)
 	record := c.target
 	if !matches_run(call, p, record, retired) {
+		// The child may have already abandoned its confirmed reservation.
+		// Only this exact exited owner can account for a missing advanced row.
+		pin := locked_binding(call.run.binding)
+		if call.op == .Recover && record.session == 0 && host.desktop_birth_matches(pin, p) &&
+		   (p.next == 0 || p.next > call.run.session) && call.exited(call.user, call.run) &&
+		   recovery_absent(call, p) {
+			call.state = .Settled
+			return {}
+		}
 		call.state = .Stale
 		return {}
 	}
@@ -128,9 +137,8 @@ visit_session :: proc(ctx: rawptr, p: ^ins.Key_View) -> ins.Change {
 	before := rh.pinned_terminal(call.path, record.session, record.selected.revision, record.selected.instance)
 	if call.op == .Recover && before.end == .Unstarted && record.phase != .Cancelling &&
 	   call.exited != nil && call.exited(call.user, call.run) &&
-	   rh.pinned_observe(call.path, record.session, record.selected.revision, record.selected.instance) == .Unstarted &&
-	   ins.root_is(call.root, pin) {
-		call.state = .Settled
+	   recovery_absent(call, p) {
+		call.record, call.state = {}, .Settled
 		return {effect = .Release, record = record}
 	}
 	if call.op == .Stop {
@@ -220,6 +228,28 @@ reconcile_session :: proc(root: string, run: app.Instance_Run, allocator := cont
 	return call.record if state == .Settled else {}, state
 }
 
+
+@(private)
+recovery_absent :: proc(call: ^Session_Call, p: ^ins.Key_View) -> bool {
+	b := call.run.binding
+	id := call.run.session
+	pin := locked_binding(b).root
+	fd, why := ins.open_execution_dir(p, id)
+	if why != .None && why != .Not_Found {return false}
+	same := ins.root_is(call.root, pin) &&
+		rh.pinned_terminal(call.path, id, b.digests.revision, b.digests.instance).end == .Unstarted &&
+		ins.root_is(call.root, pin)
+	if why == .Not_Found {
+		again, next := ins.open_execution_dir(p, id)
+		if again >= 0 {_ = posix.close(posix.FD(again))}
+		return same && next == .Not_Found
+	}
+	// Require the session directory to stay at the pinned instance root
+	// throughout the definitive no-journal read.
+	same = same && session_same(p, id, fd)
+	return posix.close(posix.FD(fd)) == .OK && same
+}
+
 // Process supplies this only while holding the exact exited incarnation's
 // lifetime lock and with a durable Confirmed record. A Prepared cut is never
 // eligible. The proof is checked while the execution image writer is held.
@@ -227,7 +257,15 @@ Exited_Owner :: #type proc(user: rawptr, run: app.Instance_Run) -> bool
 
 recover_session :: proc(root: string, run: app.Instance_Run, proof: Exited_Owner, user: rawptr,
 	allocator := context.allocator) -> Session_State {
-	if proof == nil {return .Indeterminate}
+	_, state := recover_session_record(root, run, proof, user, allocator)
+	return state
+}
+
+// A settled zero record represents definitive unjournaled abandonment.
+recover_session_record :: proc(root: string, run: app.Instance_Run, proof: Exited_Owner, user: rawptr,
+	allocator := context.allocator) -> (x.Record, Session_State) {
+	if proof == nil {return {}, .Indeterminate}
 	call := Session_Call{run = run, root = root, op = .Recover, exited = proof, user = user}
-	return run_session_call(&call, allocator)
+	state := run_session_call(&call, allocator)
+	return call.record if state == .Settled else {}, state
 }

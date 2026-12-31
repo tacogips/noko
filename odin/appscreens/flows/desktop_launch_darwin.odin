@@ -3,7 +3,6 @@ package flows_screen
 
 import "core:fmt"
 import "core:mem"
-import "core:strings"
 import "core:sys/posix"
 
 import access "../../agentaccess"
@@ -23,7 +22,9 @@ import sv "../../sessionview"
 import st "../../runstore"
 import sg "../../stepgrant"
 import reg "../../workflowregister"
-import reglocal "../../workflowregister/local"
+import dl "../../desktoplaunch"
+import jobs "../../desktopjobs"
+import wh "../../workerhost"
 
 CATALOG_GRANT_MAX :: 27
 @(private)
@@ -36,15 +37,6 @@ Catalog_Desktop_Adapters :: struct {
 	// Reads metadata under this local profile. Index and revision identities
 	// must be stable for the exact choice. Empty/failure disables agent launch.
 	agents: proc(home: string, stamp: appmodel.Desktop_Stamp, a: mem.Allocator) -> ([]Catalog_Agent, bool),
-	// The Process owner's extracted read-only checks. req contains the real
-	// prospective public vector, with a syntactic root and run number.
-	preflight: proc(req: rh.Request, selected: rh.Catalog_Selected, a: mem.Allocator) -> (Catalog_Grant_Review, bool),
-}
-
-Catalog_Grant_Review :: struct {
-	commitment: [32]u8,
-	paths: [32]u8, // stable executable, working directory and private home identities
-	executables: [3][32]u8, // in supplied profile order
 }
 
 Catalog_Agent :: struct {
@@ -104,20 +96,6 @@ catalog_launch_args :: proc(dst: ^Launch_Args, c: ^appmodel.Desktop_Catalog, roo
 		dst.n += 2
 	}
 	dst.n += copy(dst.args[dst.n:], grant)
-	return true
-}
-
-@(private)
-catalog_args_fit :: proc(args: []string) -> bool {
-	limit := posix.sysconf(._ARG_MAX)
-	// Process accounts for the exact environment it will spawn with. Keep
-	// space for the executable, internal verb, descriptors and path strings.
-	if limit <= 8192 {return false}
-	room := int(limit) - 8192
-	for arg in args {
-		if strings.index_byte(arg, 0) >= 0 || len(arg) > room - size_of(cstring) - 1 {return false}
-		room -= len(arg) + size_of(cstring) + 1
-	}
 	return true
 }
 
@@ -244,26 +222,17 @@ catalog_launch_prepare :: proc(s: ^Source_State, key: appmodel.Desktop_Key, c: ^
 	// The parser borrows this path only inside prepare. The final argv is
 	// rebuilt with the real reservation into caller-owned storage.
 	g, decoded := decode_grant(grant)
-	if !decoded || !catalog_launch_args(args, &choice.catalog, root, number, inputs, g.tokens[:g.n]) ||
-	   !catalog_args_fit(args.args[:args.n]) {return {}, {}, false}
+	if !decoded || !catalog_launch_args(args, &choice.catalog, root, number, inputs, g.tokens[:g.n]) {return {}, {}, false}
 	req, parsed := rh.parse_request("run", args.args[2:args.n])
 	if parsed != .Ok || !grant_choices_current(s.native.home, key.stamp, req, &g, a) {return {}, {}, false}
 	selected := rh.Catalog_Selected{coord = req.snapshot, source = loaded.bytes, revision = loaded.revision, instance = loaded.instance}
 	review, fits := catalog_plan_review(req, selected, a)
 	if !fits || appmodel.desktop_observe(s.env.desktop) != key.stamp {return {}, {}, false}
-	choice.grant = rh.grant_fingerprint(false, {})
-	paths: [32]u8
-	if catalog_adapters.preflight != nil {
-		commit, checked := catalog_adapters.preflight(req, selected, a)
-		if !checked || commit.commitment == {} || (g.members != 0 && commit.paths == {}) {return {}, {}, false}
-		for hash in commit.executables[:g.members] {if hash == {} {return {}, {}, false}}
-		choice.grant, review.executables, paths = commit.commitment, commit.executables, commit.paths
-	} else if g.n != 0 {
-		return {}, {}, false
-	}
-	// Retain only the digest, never put parameters in a snapshot or slot.
-	choice.preview = reglocal.catalog_preview_digest({loaded.revision, loaded.instance},
-		reglocal.catalog_operation_digest(args.args[:args.n]), paths, g.bindings[:g.members])
+	preflight, checked := rh.catalog_launch_preflight(req, selected, a)
+	commit, granted := dl.catalog_grant(s.native.home, key.stamp, req, a)
+	if !checked || !granted {return {}, {}, false}
+	choice.grant, review.executables = commit.digest, commit.executables
+	choice.preview = rh.desktop_catalog_preview(req, &preflight)
 	review.target = id
 	review.sequence = target.sequence
 	review.pair = choice.catalog.digests
@@ -312,17 +281,24 @@ catalog_launch_borrowed :: proc(s: ^Source_State, action: appmodel.Action, c: ^C
 		free(args, a)
 	}
 	root, root_ok := runhome.root(s.native.home, number, args.root[:])
-	if !decoded || !root_ok || !catalog_launch_args(args, &choice.catalog, root, number, ph.input_view(&s.desktop.inputs.set), g.tokens[:g.n]) ||
-	   !catalog_args_fit(args.args[:args.n]) {return {state = .Refused}, 0}
-	choice.operation = reglocal.catalog_operation_digest(args.args[:args.n])
+	if !decoded || !root_ok || !catalog_launch_args(args, &choice.catalog, root, number, ph.input_view(&s.desktop.inputs.set), g.tokens[:g.n]) {return {state = .Refused}, 0}
+	operation, digested := jobs.desktop_operation(args.args[:args.n])
+	if !digested {return {state = .Refused}, 0}
+	choice.operation = operation
+	fd := wh.open_root(root)
+	if fd < 0 {return {state = .Refused}, 0}
+	pin, pinned := fd_pin(fd)
+	closed := posix.close(posix.FD(fd)) == .OK
+	if !pinned || !closed {return {state = .Refused}, 0}
+	s.desktop.run_root = pin
 	admission := appmodel.Desktop_Admission{ticket = action.ticket, key = action.desktop, choice = choice, args = args.args[:args.n],
-		catalog_config_fd = i32(config_copy), catalog_store_fd = i32(store_copy)}
+		catalog_config_fd = i32(config_copy), catalog_store_fd = i32(store_copy), default_root = pin}
 	return runtime.launch(runtime.jobs, admission, stop), number
 }
 
 // Confirm the journal against the exact durable binding. This works for
 // input-bound runs without persisting or reconstructing any parameter values.
-catalog_run_observe :: proc(home: string, number: u64, choice: ^appmodel.Desktop_Catalog, a: mem.Allocator) -> appmodel.Desktop_State {
+catalog_run_observe :: proc(home: string, number: u64, choice: ^appmodel.Desktop_Catalog, a: mem.Allocator, expected_root: appmodel.Desktop_Pin = {}) -> appmodel.Desktop_State {
 	runs, status, _ := approot.open_explained(home, .Runs, false)
 	if status != .Ready {return .None}
 	num: [runhome.MAX_NAME+1]u8
@@ -333,8 +309,11 @@ catalog_run_observe :: proc(home: string, number: u64, choice: ^appmodel.Desktop
 		_ = posix.close(posix.FD(runs))
 		return .None
 	}
-	state := catalog_open_journal(home, number, i32(fd), choice, a)
 	pin, pinned := fd_pin(i32(fd))
+	state := appmodel.Desktop_State.None
+	if pinned && (expected_root == {} || pin == expected_root) {
+		state = catalog_open_journal(home, number, i32(fd), choice, a)
+	}
 	closed := posix.close(fd) == .OK
 	reopened := posix.openat(posix.FD(runs), cstring(raw_data(num[:])), {.NOFOLLOW, .DIRECTORY, .CLOEXEC})
 	runs_closed := posix.close(posix.FD(runs)) == .OK

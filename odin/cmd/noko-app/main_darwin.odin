@@ -1,6 +1,5 @@
 #+build darwin
-// noko-app: a window and a status item over the runs of the default run store.
-// Composition only: HOME, the log folder and the exit status.
+// Native window, local profile owner and foreground desktop workflow custody.
 package main
 
 import "core:fmt"
@@ -11,6 +10,8 @@ import "core:sys/posix"
 import appmodel "../../appmodel"
 import appservice "../../appservice"
 import appshell "../../appshell"
+import desktopapp "../../desktopapp"
+import jobs "../../desktopjobs"
 import topics_screen "../../appscreens/topics"
 import settings_screen "../../appscreens/settings"
 
@@ -86,6 +87,7 @@ run :: proc(args: []string) -> int {
 	work := topics_screen.local_work_open(string(posix.getenv("XDG_CONFIG_HOME")), context.allocator)
 	retain_work := false
 	defer {if !retain_work {topics_screen.local_work_free(work)}}
+	desktopapp.configure()
 	sources: [appshell.MAX_SCREENS]appmodel.Source
 	listed, fits := appshell.screen_sources(SCREENS[:], &sources)
 	// lifetime: retain the Topics owner if the feed did not join.
@@ -112,13 +114,16 @@ run :: proc(args: []string) -> int {
 	if !created {
 		return undo(supervisor, nil, hub, home, "the window could not be prepared", connections)
 	}
+	if !desktopapp.bind(shell) {return undo(supervisor, shell, hub, home, "the desktop screen adapters could not be attached", connections)}
 	appshell.shell_bind_owner(shell, owner)
 	if appservice.spawn(supervisor, appservice.desktop_owner_service(owner)) != .None {
 		return undo(supervisor, shell, hub, home, "desktop activation could not start", connections)
 	}
+	table, available := desktop_jobs_start(supervisor, runtime, owner, context.allocator)
+	if !available {fmt.eprintln("noko-app: local launches are unavailable. Install a matching noko beside noko-app.")}
 	if appservice.spawn(supervisor, appmodel.hub_service(hub)) != .None {
 		appservice.desktop_owner_stop(owner)
-		exit, said := leave(supervisor, shell, hub, home, 1, STOP_MS, connections)
+		exit, said := leave(supervisor, shell, hub, home, 1, STOP_MS, connections, table)
 		retain_owner, retain_work = said == NOT_STOPPED, said == NOT_STOPPED
 		fmt.eprintln("noko-app: the reader could not start")
 		return exit
@@ -135,7 +140,7 @@ run :: proc(args: []string) -> int {
 		if result.diag_len > 0 {fmt.eprintfln("noko-app: %s", string(result.diag[:result.diag_len]))}
 	}
 	status := 1 if result.failure != .None || abandoned > 0 else 0
-	exit, said := leave(supervisor, shell, hub, home, status, STOP_MS, connections)
+	exit, said := leave(supervisor, shell, hub, home, status, STOP_MS, connections, table)
 	retain_owner, retain_work = said == NOT_STOPPED, said == NOT_STOPPED
 	if !retain_owner {
 		retain_owner = true
@@ -159,7 +164,9 @@ undo :: proc(supervisor: ^appservice.Supervisor, shell: ^appshell.Shell, hub: ^a
 // home, which the caller must not use after a status that is not from
 // NOT_STOPPED. said is the cleanup failure that was printed, "" for none; it
 // makes the exit fail and is not the answer of the join.
-leave :: proc(supervisor: ^appservice.Supervisor, shell: ^appshell.Shell, hub: ^appmodel.Hub, home: string, status, grace_ms: int, connections: ^settings_screen.Connections = nil) -> (exit: int, said: string) {
+leave :: proc(supervisor: ^appservice.Supervisor, shell: ^appshell.Shell, hub: ^appmodel.Hub, home: string, status, grace_ms: int, connections: ^settings_screen.Connections = nil, table: ^jobs.Jobs = nil) -> (exit: int, said: string) {
+	status := status
+	jobs.drain(table)
 	joined, released := appservice.shutdown_reported(supervisor, grace_ms)
 	if !joined {
 		// The worker may still use the hub and HOME: free nothing.
@@ -169,7 +176,12 @@ leave :: proc(supervisor: ^appservice.Supervisor, shell: ^appshell.Shell, hub: ^
 	settings_screen.connections_close(connections)
 	appshell.shell_destroy(shell)
 	appmodel.hub_destroy(hub)
+	jobs_released := jobs.destroy(table)
 	delete(home)
+	if !jobs_released {
+		fmt.eprintln("noko-app: local job resources could not be released cleanly")
+		status = 1
+	}
 	if !released {
 		fmt.eprintfln("noko-app: %s", LOG_UNCLOSED)
 		return 1, LOG_UNCLOSED

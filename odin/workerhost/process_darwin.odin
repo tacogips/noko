@@ -125,6 +125,16 @@ desktop_lock_held :: proc(fd: i32) -> bool {
 desktop_spawn :: proc(img: ^Image, argv, env: []cstring, descriptors: []i32) -> (i32, bool) {
 	if len(descriptors) != 2 && len(descriptors) != 4 {return 0, false}
 	if len(argv) < 4 || argv[len(argv)-1] != nil || len(env) == 0 || env[len(env)-1] != nil {return 0, false}
+	room := posix.sysconf(._ARG_MAX)
+	if room < 1 {return 0, false}
+	// Darwin accounts for strings, terminators and both pointer vectors.
+	for words in ([2][]cstring{argv, env}) {
+		for word in words {
+			size := len(string(word)) + 1 + size_of(cstring) if word != nil else size_of(cstring)
+			if i64(size) > room {return 0, false}
+			room -= i64(size)
+		}
+	}
 	actions, attr: rawptr
 	if c_actions_init(&actions) != 0 {return 0, false}
 	defer _ = c_actions_destroy(&actions)

@@ -181,3 +181,30 @@ catalog_reopen_matches :: proc(s: ^Session) -> bool {
 	return admitted_id_is(&s.admitted, c.id) && s.admitted.revision == s.identity.definition &&
 		s.has_pin && s.admitted.instance == s.pin
 }
+
+// Use the same runstore owner, verified journal and durable cancellation
+// marker as public Cancel, with the additional desktop origin fence.
+desktop_catalog_cancel :: proc(root: string, number: u64, pin: Desktop_Catalog_Pin, a: mem.Allocator) -> Pinned_Cancel {
+	pin := pin
+	if _, verified := desktop_catalog_receipt(root, number, pin); !verified {return .Unavailable}
+	req := Request{op = .Cancel, verb = operation_name(.Cancel), root = root, run_id = number, selected = pin.plan}
+	out: Report
+	_ = execute_with_host(req, native_platform(), nil, a, &out, nil, desktop_cancel = &pin)
+	#partial switch out.kind {
+	case .Pending_Cancel: return .Requested
+	case .View_Report: return .Settled if out.view.has_terminal else .Failed
+	}
+	return .Failed
+}
+
+@(private)
+desktop_cancel_binding :: proc(s: ^Session, host_fd: i32, binding: []u8) -> bool {
+	pin := s.desktop_cancel
+	if pin == nil {return true}
+	snap: [CATALOG_SNAPSHOT_MAX]u8
+	info, instance, n, why := read_catalog_binding(host_fd, s.device, binding, &snap)
+	if why != .None || instance != pin.plan.instance || info.header.identity.definition != pin.plan.revision ||
+	   info.header.identity.run_id != s.req.run_id {return false}
+	key, ok := catalog_snapshot_decode(snap[:n])
+	return ok && key == pin.key
+}

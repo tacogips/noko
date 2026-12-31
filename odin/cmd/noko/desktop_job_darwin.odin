@@ -6,17 +6,12 @@ import app "../../appmodel"
 import ar "../../approot"
 import cat "../../catalog"
 import desk "../../desktopjobs"
+import dl "../../desktoplaunch"
 import lg "../../launchgate"
 import ph "../../planhost"
 import rh "../../runhost"
 import runhome "../../runhome"
 import wh "../../workerhost"
-
-// The instance owner's adapter consumes the parsed public command and supplies
-// the guarded store visitor with desk.child_prepare and desk.child_start.
-// It must not route this call into the ordinary unguarded instance command.
-Desktop_Instance_Entry :: #type proc(child: ^desk.Child, cmd: Instance_Command) -> int
-desktop_instance_entry: Desktop_Instance_Entry
 
 desktop_job_main :: proc(args: []string) -> int {
 	if len(args) < 2 {return 2}
@@ -40,8 +35,8 @@ desktop_job_main :: proc(args: []string) -> int {
 	code := 1
 	if catalog_run && child.record.binding.mode == u8(app.Desktop_Mode.Catalog_Run) {
 		code = desktop_catalog_run(&child, req)
-	} else if instance_run && desktop_instance_bound(&child, &cmd) && desktop_instance_entry != nil {
-		code = desktop_instance_entry(&child, cmd)
+	} else if instance_run && desktop_instance_bound(&child, &cmd) {
+		code = desktop_instance_entry(&child, cmd, args)
 	} else {
 		_ = desk.child_notice(&child, .Refused)
 	}
@@ -77,7 +72,7 @@ Desktop_Catalog_Call :: struct {
 	req: rh.Request,
 	selection: rh.Catalog_Selected,
 	intent: rh.Catalog_Launch_Intent,
-	admitted_notice: bool,
+	admitted_notice, create_allowed: bool,
 }
 
 @(private)
@@ -101,7 +96,8 @@ desktop_opened_catalog :: proc(child: ^desk.Child) -> (cat.Verified_Root, bool) 
 
 @(private)
 desktop_catalog_live :: proc(user: rawptr) -> bool {
-	return desk.child_live((^Desktop_Catalog_Call)(user).child)
+	call := (^Desktop_Catalog_Call)(user)
+	return desk.child_live(call.child) if call.admitted_notice else desk.child_admission_live(call.child)
 }
 
 @(private)
@@ -118,15 +114,16 @@ desktop_catalog_facts :: proc(user: rawptr) -> lg.Catalog_Facts {
 	if !desktop_catalog_live(call) {return {}}
 	status := catalog_run_validate_held(&call.state, context.allocator)
 	b := &call.child.record.binding
-	grant, granted := rh.desktop_grant_commit(call.req)
-	return {
+	grant, granted := dl.catalog_grant(call.child.home, desk.child_stamp(call.child), call.req, context.temp_allocator)
+	facts := lg.Catalog_Facts{
 		read = call.state.caller.read, source = call.state.caller.source, launch = granted,
 		owner_pair = call.state.root.device == b.catalog_store.device && call.state.root.inode == b.catalog_store.inode &&
 			call.state.root.config_device == b.config.device && call.state.root.config_inode == b.config.inode,
 		current_key = status == .Ok, active = status == .Ok,
 		revision = call.selection.revision == b.plan_revision, instance = call.selection.instance == b.plan_instance,
-		request = granted && grant == call.child.record.grant && desktop_catalog_live(call),
+		request = granted && grant.digest == call.child.record.grant && desktop_catalog_live(call),
 	}
+	return facts
 }
 
 @(private)
@@ -170,7 +167,7 @@ desktop_catalog_run :: proc(child: ^desk.Child, req: rh.Request) -> int {
 	if call.state.retained {released = catalog_run_close_owner(&call.state) && released}
 	if !call.state.retained {released = catalog_close_root_checked(root) && released}
 	if !released || call.state.retained || call.state.cleanup_failed {return 1}
-	if !report.committed {_ = desk.child_notice(child, .Refused)}
+	if !report.committed && !call.create_allowed {_ = desk.child_notice(child, .Refused)}
 	if !report.ok || !report.terminal {return 1}
 	if call.admitted_notice {_ = desk.child_notice(child, .Finished)}
 	return report.exit_code
@@ -200,5 +197,13 @@ desktop_catalog_execute :: proc(call: ^Desktop_Catalog_Call) -> rh.Launch_Report
 	   !lg.lg_identify(&gate, true) || !lg.lg_admit(&gate, true) {return {}}
 	host := rh.Catalog_Host{ctx = call, begin = desktop_catalog_start, revalidate = desktop_catalog_revalidate, release = desktop_catalog_release}
 	return rh.catalog_launch_execute(&call.intent, &host, &gate, desktop_catalog_live, call,
-		desktop_catalog_facts, call, context.allocator, desktop_catalog_journal, call)
+		desktop_catalog_before_create, call, context.allocator, desktop_catalog_journal, call)
+}
+
+@(private)
+desktop_catalog_before_create :: proc(user: rawptr) -> lg.Catalog_Facts {
+	call := (^Desktop_Catalog_Call)(user)
+	facts := desktop_catalog_facts(call)
+	call.create_allowed = true
+	return facts
 }

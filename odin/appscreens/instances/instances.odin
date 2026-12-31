@@ -8,6 +8,7 @@ import "core:mem"
 
 import appmodel "../../appmodel"
 import appshell "../../appshell"
+import dl "../../desktoplaunch"
 import instances "../../instances"
 import execution "../../instanceexecution"
 import screenprofiles "../profiles"
@@ -71,6 +72,7 @@ Data :: struct {
 	// No key is issued twice.
 	stop:    u64,
 	desktop: Desktop_Data,
+	models: []dl.Choice, // public metadata borrowed from this draft
 }
 
 VERB_SHOW :: u8(1) // key: screenfence key of a row
@@ -142,5 +144,6 @@ SCREEN :: appshell.Screen {
 	create = screen_create,
 	destroy = screen_destroy,
 	build = screen_build,
+	review_offer = review_instance_offer,
 	event = screen_event,
 }

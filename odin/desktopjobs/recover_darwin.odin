@@ -2,9 +2,9 @@
 package desktopjobs
 
 import "core:fmt"
+import local "../instanceexecution/local"
 import "core:sys/posix"
 import app "../appmodel"
-import x "../instanceexecution"
 import ins "../instances"
 import rh "../runhost"
 import runhome "../runhome"
@@ -47,29 +47,29 @@ recover_record :: proc(home: string, record: ^wh.Desktop_Slot_Record, refused: b
 		buf: [4096]u8
 		path, found := runhome.root(home, b.number, buf[:])
 		if !found {return {}, false}
-		receipt, exact := rh.desktop_catalog_receipt(path, b.number, {
-			b.store.device, b.store.inode,
-			{b.authority, wire_text(b.id[:]), i64(b.revision)}, {b.plan_revision, b.plan_instance},
-		})
+		receipt, exact := rh.desktop_catalog_receipt(path, b.number, catalog_pin(b))
 		state := terminal_state(receipt.end)
 		if !exact || state == .Indeterminate {return {}, false}
 		return {state = state, run = app.Default_Run{number = b.number}}, true
 	case .Instance_Run, .Instance_Concurrent:
 		if record.phase == .Intent {return {state = .Refused}, true}
 		if record.phase != .Confirmed {return {}, false}
-		ref := instance_reference(b)
-		if ref == {} {return {}, false}
+		ref, bound := instance_reference(b).(app.Instance_Run)
+		if !bound {return {}, false}
 		dir: [4096]u8
 		root := instance_root(home, dir[:])
-		run_buf: [4096]u8
-		if root == "" || len(root) > len(run_buf) - 26 {return {}, false}
-		run_root := fmt.bprintf(run_buf[:], "%s/run-%d", root, b.number)
-		target := ins.Target{root, wire_text(b.profile[:]), ins.Scope(b.scope)}
-		pin := ins.Root_Pin{b.store.device, b.store.inode}
-		call := Reconcile{binding = b, root = run_root}
-		err := ins.execution_transact(target, wire_text(b.id[:]), true, &pin, &call, visit_reconcile)
-		if err != .None || !call.proven {return {}, false}
-		return {state = call.state, run = ref if call.state != .Refused else {}}, true
+		if root == "" {return {}, false}
+		// slot_recover owns the lifetime flock and established exact exit
+		// before reaching this visitor. Preserve this binding at readback.
+		row, settled := local.recover_session_record(root, ref, exited_confirmed, record)
+		if settled != .Settled {return {}, false}
+		if row.session == 0 {return {state = .Refused}, true}
+		switch row.phase {
+		case .Completed: return {state = .Completed, run = ref}, true
+		case .Cancelled: return {state = .Cancelled, run = ref}, true
+		case .Failed: return {state = .Failed, run = ref}, true
+		case .Starting, .Running, .Cancelling: return {}, false
+		}
 	case .Instance_Reload:
 		if record.phase != .Acknowledged {return {}, false}
 		dir: [4096]u8
@@ -88,49 +88,14 @@ recover_record :: proc(home: string, record: ^wh.Desktop_Slot_Record, refused: b
 @(private)
 Reconcile :: struct {
 	binding: ^wh.Desktop_Binding,
-	root: string,
-	state: app.Desktop_State,
 	proven: bool,
 }
 
 @(private)
-visit_reconcile :: proc(user: rawptr, view: ^ins.Key_View) -> ins.Change {
-	c := (^Reconcile)(user)
-	b := c.binding
-	if !view.live || view.row.scope != ins.Scope(b.scope) ||
-	   ins.text_string(&view.row.identity) != wire_text(b.id[:]) ||
-	   ins.text_string(&view.row.profile) != wire_text(b.profile[:]) ||
-	   view.row.binding.revision != b.birth_revision || view.row.binding.instance != b.birth_instance {
-		return {}
-	}
-	for &entry in view.history {
-		r := entry.record
-		if r.session != b.number {continue}
-		if entry.retired || r.revision != b.revision || r.selected.revision != b.plan_revision ||
-		   r.selected.instance != b.plan_instance {return {}}
-		terminal := rh.pinned_terminal(c.root, r.session, r.selected.revision, r.selected.instance)
-		if terminal.end == .Unstarted {
-			if !x.active(r.phase) {return {}}
-			d := x.decide({authorized = true, target = r}, {op = .Abandon, session = r.session})
-			c.proven, c.state = d.effect == .Release, .Refused
-			return {effect = d.effect, record = d.record}
-		}
-		state := terminal_state(terminal.end)
-		if state == .Indeterminate {return {}}
-		phase := x.Phase.Failed
-		if state == .Completed {phase = .Completed}
-		if state == .Cancelled {phase = .Cancelled}
-		d := x.decide({authorized = true, target = r}, {op = .Settle, session = r.session, outcome = phase})
-		c.proven, c.state = d.reason == .None, state
-		return {effect = d.effect, record = d.record}
-	}
-	// With durable Confirmed, an advanced counter and definite journal
-	// absence can also verify that this exact reservation was abandoned.
-	if view.next == 0 || view.next > b.number {
-		terminal := rh.pinned_terminal(c.root, b.number, b.plan_revision, b.plan_instance)
-		c.proven, c.state = terminal.end == .Unstarted, .Refused
-	}
-	return {}
+exited_confirmed :: proc(user: rawptr, run: app.Instance_Run) -> bool {
+	record := (^wh.Desktop_Slot_Record)(user)
+	return record.phase == .Confirmed && instance_reference(&record.binding) == app.Run_Reference(run) &&
+		wh.desktop_gone(record.child, record.child_birth)
 }
 
 @(private)
@@ -152,10 +117,7 @@ observe_run :: proc(home: string, saved: ^wh.Desktop_Slot_Record) -> app.Run_Ref
 		buf: [4096]u8
 		path, found := runhome.root(home, b.number, buf[:])
 		if !found {return {}}
-		_, verified := rh.desktop_catalog_receipt(path, b.number, {
-			b.store.device, b.store.inode,
-			{b.authority, wire_text(b.id[:]), i64(b.revision)}, {b.plan_revision, b.plan_instance},
-		})
+		_, verified := rh.desktop_catalog_receipt(path, b.number, catalog_pin(b))
 		if verified {return app.Default_Run{b.number}}
 	}
 	if saved.phase == .Confirmed {
@@ -172,4 +134,10 @@ observe_run :: proc(home: string, saved: ^wh.Desktop_Slot_Record) -> app.Run_Ref
 		if verified {return instance_reference(b)}
 	}
 	return {}
+}
+
+@(private)
+catalog_pin :: proc(b: ^wh.Desktop_Binding) -> rh.Desktop_Catalog_Pin {
+	return {b.store.device, b.store.inode,
+		{b.authority, wire_text(b.id[:]), i64(b.revision)}, {b.plan_revision, b.plan_instance}}
 }

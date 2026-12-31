@@ -18,6 +18,7 @@ import "core:slice"
 import appmodel "../../appmodel"
 import appservice "../../appservice"
 import appshell "../../appshell"
+import dl "../../desktoplaunch"
 import execution "../../instanceexecution"
 import instances "../../instances"
 import screenfence "../fence"
@@ -337,7 +338,14 @@ reader_read :: proc(r: ^Reader, full: bool, stop: ^appservice.Signal, draft: ^ap
 		}
 	}
 
-	if r.published && !changed && folder == r.folder && detail == r.detail && desktop == r.desktop.published {
+	models: dl.Choices
+	if desktop.binding.selected && r.desktop.runtime != nil && r.desktop.runtime.jobs != nil {
+		models, _ = dl.choices_read(r.home, desktop.stamp, draft.allocator)
+	}
+	defer dl.choices_release(&models)
+	models_key := dl.choices_key(&models)
+	if r.published && !changed && folder == r.folder && detail == r.detail && desktop == r.desktop.published &&
+	   models_key == r.desktop.models {
 		r.image = image
 		r.want.index, r.want.stamp = wanted, r.stamp
 		r.valid, r.detail_done = true, true
@@ -370,10 +378,11 @@ reader_read :: proc(r: ^Reader, full: bool, stop: ^appservice.Signal, draft: ^ap
 		}
 	}
 	r.folder, r.image, r.detail = folder, image, detail
-	r.desktop.published = desktop
+	r.desktop.published, r.desktop.models = desktop, models_key
 	r.want.index, r.want.stamp = wanted, r.stamp
 	r.published, r.valid, r.detail_done = true, true, true
-	data^ = {stamp = r.stamp, profile = r.profile, folder = folder, rows = copied, detail = detail, stop = r.stop, desktop = desktop}
+	data^ = {stamp = r.stamp, profile = r.profile, folder = folder, rows = copied, detail = detail, stop = r.stop, desktop = desktop, models = models.rows}
+	models.rows = nil // lifetime: the draft now owns the published metadata
 	return .Published
 }
 

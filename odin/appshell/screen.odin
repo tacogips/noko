@@ -36,6 +36,8 @@ Screen :: struct {
 	// The id of another source whose data or health build reads, "" for none. A
 	// change of it rebuilds this screen while it is active.
 	uses:    string,
+	// Present this Source's exact review when Settings invokes it.
+	review_offer: proc(state: rawptr, view: ^View, key: appmodel.Desktop_Key) -> bool,
 }
 
 // Valid for one call.

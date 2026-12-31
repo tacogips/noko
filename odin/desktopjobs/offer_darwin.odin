@@ -11,6 +11,7 @@ Offer_View :: struct {
 	serial: u64,
 	key: app.Desktop_Key,
 	mode: app.Desktop_Mode,
+	source: string, // static name of the Source owning the exact review
 	target: app.Desktop_Text,
 	max_steps: u32,
 	deadline_ms: u64,

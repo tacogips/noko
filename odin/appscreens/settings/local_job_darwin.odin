@@ -22,7 +22,7 @@ Local_Settings :: struct {
 
 @(private)
 Local_View :: struct {
-	enabled: bool,
+	enabled, available: bool,
 	offer: jobs.Offer_View,
 	observed: [wh.DESKTOP_SLOTS]jobs.Observation,
 }
@@ -34,10 +34,11 @@ reader_attach_local :: proc(r: ^Reader, wiring: Local_Settings) {
 @(private)
 read_local :: proc(r: ^Reader) -> Local_View {
 	runtime := r.local.runtime
-	if runtime == nil || runtime.jobs == nil {return {}}
+	if runtime == nil {return {}}
+	if runtime.jobs == nil {return {enabled = true}}
 	j := (^jobs.Jobs)(runtime.jobs)
 	stamp := app.desktop_observe(runtime)
-	return {true, jobs.offer_snapshot(j, stamp), jobs.snapshot(j, stamp)}
+	return {true, jobs.ready(j), jobs.offer_snapshot(j, stamp), jobs.snapshot(j, stamp)}
 }
 
 reader_local_act :: proc(r: ^Reader, action: app.Action, stop: ^service.Signal) -> (result: u8, handled: bool) {
@@ -47,6 +48,7 @@ reader_local_act :: proc(r: ^Reader, action: app.Action, stop: ^service.Signal) 
 	j := (^jobs.Jobs)(runtime.jobs)
 	stamp := app.desktop_observe(runtime)
 	result = u8(Code.Stale)
+	if action.selection != stamp {return result, true}
 	if action.verb == LOCAL_START {
 		seen := r.local_last.offer
 		if seen.serial == 0 || action.key != seen.serial || seen.key.stamp != stamp {return result, true}
@@ -55,7 +57,7 @@ reader_local_act :: proc(r: ^Reader, action: app.Action, stop: ^service.Signal) 
 		return u8(local_code(offer.start(offer.user, action.ticket, seen.key, stop).state)), true
 	}
 	for &row in r.local_last.observed {
-		if row.ticket == 0 || row.ticket != action.key || row.outcome.key.stamp != stamp {continue}
+		if local_job_key(&row) != action.key || row.outcome.key.stamp != stamp {continue}
 		if action.verb == LOCAL_STOP && row.busy && runtime.stop != nil {
 			return u8(local_code(runtime.stop(runtime.jobs, row.ticket, row.outcome.key).state)), true
 		}
@@ -98,6 +100,7 @@ local_state :: proc(state: app.Desktop_State) -> string {
 local_height :: proc(data: ^Data, ready: bool) -> f32 {
 	if !ready || !data.local.enabled {return 0}
 	h := f32(26)
+	if !data.local.available {return h + 26}
 	if data.local.offer.serial != 0 {h += 70}
 	for row in data.local.observed {
 		if row.outcome.state != .None {h += 38}
@@ -112,6 +115,10 @@ draw_local :: proc(s: ^Screen_State, v: ^shell.View, f: ^shell.Frame, data: ^Dat
 	theme := v.theme
 	shell.frame_label(f, "Local workflow", .Strong, x, top + 20, w, theme.ink)
 	y := top + 26
+	if !data.local.available {
+		shell.frame_label(f, "Local launches are unavailable. Check the companion installation.", .Small, x, y + 18, w, theme.ink_secondary)
+		return
+	}
 	offer := &data.local.offer
 	if offer.serial != 0 {
 		target := app.desktop_string(&offer.target)
@@ -133,14 +140,15 @@ draw_local :: proc(s: ^Screen_State, v: ^shell.View, f: ^shell.Frame, data: ^Dat
 		buf: [200]u8
 		label := fmt.bprintf(buf[:], "%s  %s", app.desktop_string(&row.target), local_state(row.outcome.state))
 		available := w
-		if row.ticket != 0 && row.ticket < u64(1)<<56 && s.local_ticket == 0 {
+		key := local_job_key(&row)
+		if key != 0 && s.local_ticket == 0 {
 			if row.busy {
-				shell.frame_button(f, ui.Rect{x+w-72, y, 72, 32}, {KIND_LOCAL_STOP, row.ticket},
+				shell.frame_button(f, ui.Rect{x+w-72, y, 72, 32}, {KIND_LOCAL_STOP, key},
 					"Stop", BUTTON_PAD, theme.subtle, theme.ink)
 				available -= 80
 			}
 			if app.run_reference_valid(row.outcome.run) {
-				shell.frame_button(f, ui.Rect{x+available-132, y, 132, 32}, {KIND_LOCAL_OPEN, row.ticket},
+				shell.frame_button(f, ui.Rect{x+available-132, y, 132, 32}, {KIND_LOCAL_OPEN, key},
 					"Open Timeline", BUTTON_PAD, theme.subtle, theme.ink)
 				available -= 140
 			}
@@ -158,11 +166,18 @@ local_click :: proc(s: ^Screen_State, v: ^shell.View, t: shell.Target) -> bool {
 	verb: u8
 	switch t.kind {
 	case KIND_LOCAL_START:
-		if data.local.offer.serial == 0 || t.key != data.local.offer.serial {return false}
+		offer := data.local.offer
+		if offer.serial == 0 || t.key != offer.serial {return false}
+		if !shell.view_review_offer(v, offer.source, offer.key) {
+			runtime := app.hub_env(v.shell.model.hub).desktop
+			if runtime != nil {jobs.offer_invalidate((^jobs.Jobs)(runtime.jobs), offer.serial, offer.key)}
+			app.hub_refresh(v.shell.model.hub)
+			return true
+		}
 		verb = LOCAL_START
 	case KIND_LOCAL_STOP, KIND_LOCAL_OPEN:
 		for &row in data.local.observed {
-			if row.ticket == 0 || row.ticket != t.key {continue}
+			if local_job_key(&row) != t.key {continue}
 			if t.kind == KIND_LOCAL_STOP && row.busy {verb = LOCAL_STOP}
 			if t.kind == KIND_LOCAL_OPEN && app.run_reference_valid(row.outcome.run) {
 				verb = LOCAL_OPEN
@@ -184,9 +199,8 @@ Local_Open :: struct {
 	run: app.Run_Reference,
 }
 
-screen_take_local_open :: proc(state: rawptr) -> Local_Open {
-	s := (^Screen_State)(state)
-	ref := s.local_open
-	s.local_open = {}
-	return ref
+@(private)
+local_job_key :: proc(row: ^jobs.Observation) -> u64 {
+	if row.ticket < u64(1)<<55 && row.ticket != 0 {return row.ticket}
+	return row.recovered_key
 }

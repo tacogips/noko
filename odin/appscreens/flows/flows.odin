@@ -169,6 +169,7 @@ SCREEN :: appshell.Screen {
 	create = screen_create,
 	destroy = screen_destroy,
 	build = screen_build,
+	review_offer = review_catalog_offer,
 	event = screen_event,
 }
 

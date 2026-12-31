@@ -178,6 +178,7 @@ desktop_settings_open :: proc(env: appmodel.Env, a: mem.Allocator) -> (rawptr, b
 		return nil, false
 	}
 	settings^ = {(^Reader)(r), env.desktop}
+	reader_attach_local(settings.reader, {env.desktop})
 	return settings, true
 }
 
@@ -198,7 +199,7 @@ desktop_settings_close :: proc(state: rawptr) {
 desktop_settings_act :: proc(state: rawptr, action: appmodel.Action, stop: ^appservice.Signal) -> u8 {
 	settings := (^Desktop_Settings)(state)
 	r, runtime := settings.reader, settings.runtime
-	if runtime == nil || runtime.change == nil {return reader_act(r, action)}
+	if runtime == nil || runtime.change == nil {return reader_act(r, action, stop)}
 	switch action.verb {
 	case VERB_USE, VERB_REMOVE, VERB_CREATE:
 		call := Profile_Action{reader = r, runtime = runtime, action = action, code = u8(Code.Stale)}
@@ -206,7 +207,7 @@ desktop_settings_act :: proc(state: rawptr, action: appmodel.Action, stop: ^apps
 		if appmodel.desktop_observe(runtime) != action.selection {native_selection_changed(settings)}
 		return call.code
 	case:
-		return reader_act(r, action)
+		return reader_act(r, action, stop)
 	}
 }
 

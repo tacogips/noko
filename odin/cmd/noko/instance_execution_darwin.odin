@@ -171,6 +171,7 @@ Call :: struct {
 	source:    []u8, // borrowed candidate (Reload)
 	applied:   []u8, // Reload: the patched source, freed by reload_instance
 	desktop: ^Instance_Desktop_Run, // lifetime: borrowed by the foreground command
+	desktop_hooks: Instance_Hooks,
 	desktop_run_root: string, // lifetime: borrowed only while drive_agent is on stack
 	desktop_session: u64,
 	desktop_created: bool,
@@ -527,6 +528,7 @@ Instance_Desktop_Run :: struct {
 	home: string, // the invocation HOME, pinned by the authenticated owner
 	user: rawptr,
 	alive: proc(user: rawptr) -> bool,
+	cooperative: proc(user: rawptr) -> bool,
 	prepare, reserved: proc(user: rawptr, record: x.Record) -> bool,
 	// Revalidates the configured routes and models against the admitted choice.
 	models_current: proc(user: rawptr, launch: ^rh.Request) -> bool,
@@ -536,7 +538,9 @@ Instance_Desktop_Run :: struct {
 desktop_create_live :: proc(ctx: rawptr) -> bool {
 	call := (^Call)(ctx)
 	d := call.desktop
-	if d == nil || !d.alive(d.user) {return false}
+	if d == nil {return false}
+	if call.desktop_created && d.cooperative != nil {return d.cooperative(d.user)}
+	if !d.alive(d.user) {return false}
 	// The runhost calls this hook from its cooperative polling loop as
 	// well as the create guard. After creation, its dispatch guard owns
 	// executable and route pin checks.
@@ -606,7 +610,7 @@ instance_desktop_execute :: proc(target: ins.Target, args: []string, desktop: ^I
 	call, err := new(Call)
 	if err != nil {return {failure = "Resource"}}
 	defer free(call)
-	call.target, call.req, call.desktop = target, req, desktop
+	call.target, call.req, call.desktop, call.desktop_hooks = target, req, desktop, hooks
 	call.req.launch.root = target.root
 	defer delete(call.launch_model)
 	guard := host.Desktop_Run{
@@ -615,6 +619,26 @@ instance_desktop_execute :: proc(target: ins.Target, args: []string, desktop: ^I
 		concurrent = choice.mode == .Instance_Concurrent,
 		user = desktop.user, alive = desktop.alive, prepare = desktop.prepare, reserved = desktop.reserved,
 	}
-	agent: host.Drive_Agent = drive_agent if req.has_launch else nil
+	agent: host.Drive_Agent = drive_agent if req.has_launch else drive_desktop_compute
 	return host.run_desktop(target, req.identity, &guard, call, fit_run, agent, {ctx = hooks.ctx, journaled = hooks.journaled})
+}
+
+@(private = "file")
+drive_desktop_compute :: proc(ctx: rawptr, store, root: string, record: x.Record, source: []u8) -> (rh.Pinned_End, string) {
+	call := (^Call)(ctx)
+	call.desktop_run_root, call.desktop_session = root, record.session
+	defer call.desktop_run_root = ""
+	end := rh.pinned_execute({
+		root = root, run_id = record.session, source = source,
+		revision = record.selected.revision, instance = record.selected.instance,
+		live = desktop_create_live, ctx = call, journaled = desktop_compute_journaled,
+	}, context.allocator)
+	return end, "IO"
+}
+
+@(private = "file")
+desktop_compute_journaled :: proc(user: rawptr) {
+	call := (^Call)(user)
+	h := call.desktop_hooks
+	if h.journaled != nil {h.journaled(h.ctx)}
 }

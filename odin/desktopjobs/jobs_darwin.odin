@@ -23,7 +23,7 @@ Authority :: struct {
 	verify: proc(user: rawptr, admission: app.Desktop_Admission) -> (Reviewed, bool),
 	// The Source's exact durable cancellation path, after confirmed journal
 	// presence. The socket independently requests cooperative stop.
-	cancel: proc(user: rawptr, key: app.Desktop_Key, run: app.Run_Reference),
+	cancel: proc(user: rawptr, key: app.Desktop_Key, run: app.Run_Reference, binding: wh.Desktop_Binding),
 	incarnation: [32]u8,
 }
 
@@ -37,6 +37,7 @@ Reviewed :: struct {
 Observation :: struct {
 	outcome: app.Desktop_Outcome,
 	ticket: u64,
+	recovered_key, member_generation: u64,
 	mode: app.Desktop_Mode,
 	target, profile: app.Desktop_Text,
 	pid: i32,
@@ -66,6 +67,7 @@ Jobs :: struct {
 	offer: Offer,
 	pending: [wh.DESKTOP_SLOTS]Pending,
 	visible: [wh.DESKTOP_SLOTS]Observation,
+	visible_binding: [wh.DESKTOP_SLOTS]wh.Desktop_Binding,
 	slots: [wh.DESKTOP_SLOTS]Slot,
 }
 
@@ -212,6 +214,7 @@ launch :: proc(data: rawptr, ad: app.Desktop_Admission, signal: ^as.Signal) -> a
 		if !copied {return out}
 		p = copy
 		copy = {}
+		j.visible_binding[i] = {}
 		target := ad.choice.instance.identity if ad.choice.mode != .Catalog_Run else ad.choice.catalog.id
 		out.state = .Pending
 		stamp := ad.key.stamp
@@ -228,26 +231,26 @@ stop :: proc(data: rawptr, ticket: u64, key: app.Desktop_Key) -> app.Desktop_Out
 	j := (^Jobs)(data)
 	if j == nil || ticket == 0 {return {key = key, state = .Stale}}
 	if j.authority.observe(j.authority.user) != key.stamp {return {key = key, state = .Stale}}
-	result, exact := stop_request(j, ticket, key)
-	if exact && j.authority.cancel != nil {j.authority.cancel(j.authority.user, key, result.run)}
+	result, binding, exact := stop_request(j, ticket, key)
+	if exact && j.authority.cancel != nil {j.authority.cancel(j.authority.user, key, result.run, binding)}
 	return result
 }
 
 @(private)
-stop_request :: proc(j: ^Jobs, ticket: u64, key: app.Desktop_Key) -> (app.Desktop_Outcome, bool) {
+stop_request :: proc(j: ^Jobs, ticket: u64, key: app.Desktop_Key) -> (app.Desktop_Outcome, wh.Desktop_Binding, bool) {
 	sync.mutex_lock(&j.mutex)
 	defer sync.mutex_unlock(&j.mutex)
 	for v, i in j.visible {
 		if v.ticket != ticket || v.outcome.key != key {continue}
-		if !v.busy {return v.outcome, false}
+		if !v.busy {return v.outcome, {}, false}
 		exact := !j.pending[i].stop && app.run_reference_valid(v.outcome.run)
 		j.pending[i].stop = true
 		result := v.outcome
 		result.state = .Requested
 		as.signal_notify(&j.pulse)
-		return result, exact
+		return result, j.visible_binding[i], exact
 	}
-	return {key = key, state = .Stale}, false
+	return {key = key, state = .Stale}, {}, false
 }
 
 snapshot :: proc(j: ^Jobs, stamp: app.Desktop_Stamp) -> (out: [wh.DESKTOP_SLOTS]Observation) {
@@ -256,10 +259,14 @@ snapshot :: proc(j: ^Jobs, stamp: app.Desktop_Stamp) -> (out: [wh.DESKTOP_SLOTS]
 	sync.mutex_lock(&j.mutex)
 	defer sync.mutex_unlock(&j.mutex)
 	for &v, i in j.visible {
-		if v.outcome.key.stamp == stamp {out[i] = v}
-		if v.blocked && v.outcome.key.stamp == {} {
-			if app.desktop_string(&v.profile) == string(stamp.profile[:stamp.profile_n]) {out[i] = v}
-			else {out[i] = {outcome = {state = .Indeterminate}, blocked = true}}
+		if v.outcome.key.stamp == stamp {out[i] = v; continue}
+		if v.outcome.key.stamp != {} || (!v.blocked && !v.orphan_exited) {continue}
+		if v.member_generation == stamp.member_generation &&
+		   app.desktop_string(&v.profile) == string(stamp.profile[:stamp.profile_n]) {
+			out[i] = v
+			out[i].outcome.key.stamp = stamp
+		} else if v.blocked {
+			out[i] = {outcome = {state = .Indeterminate}, blocked = true}
 		}
 	}
 	return
@@ -314,9 +321,9 @@ jobs_run :: proc(data: rawptr, signal: ^as.Signal) -> string {
 }
 
 @(private)
-publish_visible :: proc(j: ^Jobs, i: int, value: Observation) {
+publish_visible :: proc(j: ^Jobs, i: int, value: Observation, binding: wh.Desktop_Binding) {
 	sync.mutex_lock(&j.mutex)
-	if !j.pending[i].present || j.pending[i].admission.ticket == value.ticket {j.visible[i] = value}
+	if !j.pending[i].present || j.pending[i].admission.ticket == value.ticket {j.visible[i] = value; j.visible_binding[i] = binding}
 	sync.mutex_unlock(&j.mutex)
 }
 

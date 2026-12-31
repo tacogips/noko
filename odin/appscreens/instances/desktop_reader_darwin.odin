@@ -10,6 +10,7 @@ import app "../../appmodel"
 import service "../../appservice"
 import execution "../../instanceexecution"
 import local "../../instanceexecution/local"
+import jobs "../../desktopjobs"
 import instances "../../instances"
 
 DESKTOP_HISTORY_LIMIT :: 100 + execution.MAX_CONCURRENT
@@ -31,6 +32,9 @@ Desktop_Reader :: struct {
 	hub: ^app.Hub,                // lifetime: borrowed from the enclosing service
 	published: Desktop_Data,
 	preview_id, sequence: u64,
+	offer: u64,
+	offer_key: app.Desktop_Key,
+	models: [32]u8,
 	review: local.Review,
 	problem: app.Problem,
 	payload: []u8, // private owned input, wiped after confirmation or invalidation
@@ -46,6 +50,8 @@ DESKTOP_DISMISS :: u8(26)
 
 @(private)
 desktop_review_clear :: proc(d: ^Desktop_Reader, allocator: mem.Allocator) {
+	if d.runtime != nil {jobs.offer_invalidate((^jobs.Jobs)(d.runtime.jobs), d.offer, d.offer_key)}
+	d.offer, d.offer_key = 0, {}
 	if len(d.payload) > 0 {
 		mem.zero_explicit(raw_data(d.payload), len(d.payload))
 		delete(d.payload, allocator)
@@ -207,6 +213,12 @@ source_desktop_act :: proc(state: rawptr, action: app.Action, stopped: ^service.
 		return desktop_preview(r, target, mode, input)
 	case DESKTOP_AUTHORIZE:
 		if key.target == 0 || key.target != d.preview_id || key.target != shot.preview_id {return {state = .Stale}}
+		if d.runtime.jobs != nil && d.offer != 0 {
+			if _, taken := jobs.offer_take((^jobs.Jobs)(d.runtime.jobs), d.offer, d.offer_key); !taken {
+				desktop_review_clear(d, r.allocator)
+				return {state = .Stale}
+			}
+		}
 		return desktop_authorize(r, target, action, stopped)
 	case DESKTOP_DISMISS:
 		if key.target != d.preview_id {return {state = .Stale}}
@@ -238,6 +250,7 @@ desktop_preview :: proc(r: ^Reader, target: local.Target, mode: app.Desktop_Mode
 	copy(kept, input)
 	d.sequence += 1
 	d.preview_id, d.review, d.payload = d.sequence, review, kept
+	instance_offer(r, target.binding.identity)
 	return {state = .Committed}
 }
 
@@ -343,4 +356,27 @@ Stop_Guard :: struct {
 stop_stamp_current :: proc(user: rawptr) -> bool {
 	guard := (^Stop_Guard)(user)
 	return app.desktop_observe(guard.runtime) == guard.stamp
+}
+
+@(private)
+instance_offer :: proc(r: ^Reader, identity: app.Desktop_Text) {
+	d := &r.desktop
+	if d.runtime == nil || d.runtime.jobs == nil || d.review.choice.mode == .Instance_Reload {return}
+	full := false
+	for &row in d.review.access[:d.review.count] {full = full || row.access.level == .Danger_Full_Access}
+	key := desktop_key(&d.published, DESKTOP_AUTHORIZE, d.preview_id, d.published.binding.revision)
+	d.offer_key = key
+	d.offer, _ = jobs.offer_publish((^jobs.Jobs)(d.runtime.jobs), {
+		view = {key = key, mode = d.review.choice.mode, source = ID, target = identity,
+			max_steps = d.review.steps, deadline_ms = d.review.deadline_ms, full_access = full},
+		user = r, start = start_instance_offer,
+	})
+}
+
+@(private)
+start_instance_offer :: proc(user: rawptr, ticket: u64, key: app.Desktop_Key, stop: ^service.Signal) -> app.Desktop_Outcome {
+	r := (^Reader)(user)
+	if r.desktop.offer_key != key || r.desktop.offer == 0 {return {state = .Stale}}
+	r.desktop.offer = 0
+	return source_desktop_act(r, {ticket = ticket, desktop = key, selection = key.stamp}, stop)
 }

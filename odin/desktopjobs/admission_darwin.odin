@@ -7,6 +7,7 @@ import "core:strings"
 import "core:sys/posix"
 import app "../appmodel"
 import rh "../runhost"
+import dl "../desktoplaunch"
 import fr "../flowrun"
 import runhome "../runhome"
 import wh "../workerhost"
@@ -30,8 +31,8 @@ binding_of :: proc(ad: ^app.Desktop_Admission, home: string, reviewed: Reviewed)
 		req, kind := rh.parse_request("run", ad.args[2:])
 		if kind != .Ok || !rh.catalog_launch_request_valid(req) || req.snapshot.authority != c.catalog.authority ||
 		   req.snapshot.sequence != c.catalog.sequence || req.snapshot.id != app.desktop_string(&c.catalog.id) {return {}, 0, false}
-		grant, grant_ok := rh.desktop_grant_commit(req)
-		if !grant_ok || grant != c.grant {return {}, 0, false}
+		grant, grant_ok := dl.catalog_grant(home, ad.key.stamp, req, context.temp_allocator)
+		if !grant_ok || grant.digest != c.grant {return {}, 0, false}
 		store, online := wh.desktop_dir_pin(ad.catalog_store_fd)
 		cfg, configured := wh.desktop_dir_pin(ad.catalog_config_fd)
 		if !online || store.device != c.catalog.root.device || store.inode != c.catalog.root.inode ||
@@ -43,7 +44,7 @@ binding_of :: proc(ad: ^app.Desktop_Admission, home: string, reviewed: Reviewed)
 		if fd < 0 {return {}, 0, false}
 		run_pin, pinned := wh.desktop_dir_pin(fd)
 		closed := posix.close(posix.FD(fd)) == .OK
-		if !pinned || !closed || c.catalog.digests.revision == {} || c.catalog.digests.instance == {} {return {}, 0, false}
+		if !pinned || !closed || ad.default_root != (app.Desktop_Pin{run_pin.device, run_pin.inode}) || c.catalog.digests.revision == {} || c.catalog.digests.instance == {} {return {}, 0, false}
 		b.store, b.config, b.catalog_store, b.number = run_pin, cfg, store, req.run_id
 		b.authority, b.revision = c.catalog.authority, u64(c.catalog.sequence)
 		b.plan_revision, b.plan_instance = c.catalog.digests.revision, c.catalog.digests.instance

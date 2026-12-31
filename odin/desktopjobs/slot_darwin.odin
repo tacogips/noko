@@ -8,7 +8,7 @@ import wh "../workerhost"
 @(private)
 show :: proc(j: ^Jobs, i: int) {
 	s := &j.slots[i]
-	publish_visible(j, i, s.last)
+	publish_visible(j, i, s.last, s.saved.binding)
 }
 
 @(private)
@@ -58,6 +58,11 @@ slot_recover :: proc(j: ^Jobs, i: int, initial: bool) {
 			s.last.mode = app.Desktop_Mode(saved.binding.mode)
 			s.last.target, _ = app.desktop_text(wire_text(saved.binding.id[:]))
 			s.last.profile, _ = app.desktop_text(wire_text(saved.binding.profile[:]))
+			s.last.member_generation = saved.binding.member_generation
+			// The high display range is disjoint from live job action keys.
+			if saved.generation < u64(1)<<53 {
+				s.last.recovered_key = (u64(1)<<55) | (saved.generation<<2) | u64(i)
+			}
 		}
 	} else if !created || status != .Missing {
 		s.failed = true
@@ -186,10 +191,10 @@ slot_spawn :: proc(j: ^Jobs, i: int, p: ^Pending, stamp: app.Desktop_Stamp) -> a
 	s.pid, s.channel, s.last.pid = pid, ch, pid
 	ch.fd = -1
 	r := wh.Desktop_Record{
-		magic = wh.DESKTOP_MAGIC, version = wh.DESKTOP_VERSION, slot = u8(i), parent = parent, child = pid,
+		magic = wh.DESKTOP_MAGIC, version = wh.DESKTOP_WIRE_VERSION, slot = u8(i), parent = parent, child = pid,
 		parent_birth = birth, child_birth = wh.desktop_birth(pid),
 		generation = s.saved.generation + 1, ticket = ad.ticket, deadline = now + duration + 2000,
-		incarnation = j.authority.incarnation, image = j.image.sha, preview = ad.choice.preview,
+		incarnation = j.authority.incarnation, owner = stamp.owner, image = j.image.sha, preview = ad.choice.preview,
 		grant = ad.choice.grant, binding = b,
 	}
 	wh.random_bytes(r.nonce[:])

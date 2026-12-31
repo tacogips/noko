@@ -8,7 +8,8 @@ import "core:sys/posix"
 
 DESKTOP_VERB :: "__desktop-job"
 DESKTOP_SLOTS :: 3
-DESKTOP_VERSION :: 1
+DESKTOP_VERSION :: 1 // durable slot image
+DESKTOP_WIRE_VERSION :: 2
 
 Desktop_Phase :: enum u8 {
 	Empty, Intent, Prepare, Prepared_Ack, Reserved, Start_Ack, Admitted, Finished, Refused,
@@ -36,7 +37,7 @@ Desktop_Record :: struct #packed {
 	version, slot: u8,
 	parent, child: i32,
 	parent_birth, child_birth, generation, ticket, deadline: u64,
-	incarnation, nonce, image, preview, grant: [32]u8,
+	incarnation, nonce, image, preview, grant, owner: [32]u8,
 	binding: Desktop_Binding,
 }
 

@@ -1,0 +1,119 @@
+#+build darwin
+package desktopjobs
+
+import "core:mem"
+import app "../appmodel"
+import as "../appservice"
+import cat "../catalog"
+import local "../instanceexecution/local"
+import ph "../planhost"
+import runhome "../runhome"
+import rh "../runhost"
+import wh "../workerhost"
+
+// Start recovery under the elected owner before any Source can post a job.
+// The owner and runtime both live through the physical supervisor join.
+open_elected :: proc(owner: ^as.Desktop_Owner, runtime: ^app.Desktop_Runtime,
+	supervisor: ^as.Supervisor, a: mem.Allocator, hooks: Hooks = {}) -> (^Jobs, bool) {
+	resources, ok := as.desktop_owner_resources(owner)
+	if !ok || runtime == nil || supervisor == nil {return nil, false}
+	j, opened := open(owner.home, resources.run_fd, resources.lock_fd, {
+		user = owner, observe = as.desktop_owner_observe, verify = verify_elected,
+		incarnation = resources.incarnation, cancel = cancel_elected,
+	}, a, hooks)
+	if !opened {return nil, false}
+	if as.spawn(supervisor, service(j)) != .None {
+		_ = destroy(j)
+		return nil, false
+	}
+	bind(j, runtime)
+	return j, true
+}
+
+@(private)
+verify_elected :: proc(user: rawptr, ad: app.Desktop_Admission) -> (Reviewed, bool) {
+	owner := (^as.Desktop_Owner)(user)
+	if _, current := as.desktop_owner_launch(owner, ad.key.stamp); !current {return {}, false}
+	if ad.choice.mode == .Catalog_Run {
+		return {}, verify_catalog(ad)
+	}
+	args := ad.args
+	if len(args) < 13 {return {}, false}
+	root_buf: [4096]u8
+	root := instance_root(owner.home, root_buf[:])
+	if root == "" || args[3] != root {return {}, false}
+	operands: []string
+	switch ad.choice.mode {
+	case .Instance_Reload:
+		if len(args) != 14 || args[12] != "--definition" {return {}, false}
+		operands = args[13:]
+	case .Instance_Run, .Instance_Concurrent:
+		if args[12] != "--wait" {return {}, false}
+		operands = args[13:]
+	case .None, .Catalog_Run: return {}, false
+	}
+	review: local.Review
+	if local.preview({root, ad.choice.instance, owner.home}, ad.choice.mode, operands, args, &review) != "" ||
+	   review.choice != ad.choice {return {}, false}
+	deadline := review.deadline_ms
+	return {deadline, {review.selected.revision, review.selected.instance}}, true
+}
+
+@(private)
+cancel_elected :: proc(user: rawptr, key: app.Desktop_Key, run: app.Run_Reference, saved: wh.Desktop_Binding) {
+	owner := (^as.Desktop_Owner)(user)
+	binding := saved
+	if _, current := as.desktop_owner_launch(owner, key.stamp); !current {return}
+	buf: [4096]u8
+	switch r in run {
+	case app.Default_Run:
+		root, found := runhome.root(owner.home, r.number, buf[:])
+		if found && r.number == saved.number {
+			_ = rh.desktop_catalog_cancel(root, r.number, catalog_pin(&binding), context.allocator)
+		}
+	case app.Instance_Run:
+		root := instance_root(owner.home, buf[:])
+		if root != "" {
+			guard := Cancel_Guard{owner, key.stamp}
+			_ = local.stop_session(root, r, context.allocator, {user = &guard, current = cancel_current})
+		}
+	}
+}
+
+@(private)
+Cancel_Guard :: struct {owner: ^as.Desktop_Owner, stamp: app.Desktop_Stamp}
+
+@(private)
+cancel_current :: proc(user: rawptr) -> bool {
+	g := (^Cancel_Guard)(user)
+	_, current := as.desktop_owner_launch(g.owner, g.stamp)
+	return current
+}
+
+@(private)
+verify_catalog :: proc(ad: app.Desktop_Admission) -> bool {
+	if len(ad.args) < 2 || ad.args[0] != "workflow" || ad.args[1] != "run" {return false}
+	req, parsed := rh.parse_request("run", ad.args[2:])
+	if parsed != .Ok || !rh.catalog_launch_request_valid(req) {return false}
+	c := ad.choice.catalog
+	id := app.desktop_string(&c.id)
+	if req.snapshot != (rh.Catalog_Coord{c.authority, id, c.sequence}) {return false}
+	held, opened := cat.open({
+		config_fd = ad.catalog_config_fd, store_fd = ad.catalog_store_fd,
+		device = c.root.device, inode = c.root.inode,
+		config_device = c.config.device, config_inode = c.config.inode, authority = c.authority,
+	}, .Existing, context.allocator)
+	if opened != .None {return false}
+	inputs := ph.input_view(&req.inputs)
+	selected, read := cat.select_durable(&held, {principal = rh.NATIVE_CATALOG_OWNER, read = true, source = true},
+		{c.authority, id, c.sequence}, cat.Digest_Pair{c.digests.revision, c.digests.instance}, inputs, context.allocator)
+	ok := false
+	if read == .None {
+		review, valid := rh.catalog_launch_preflight(req, {req.snapshot, selected.bytes, selected.revision, selected.instance}, context.allocator)
+		ok = valid && rh.desktop_catalog_preview(req, &review) == ad.choice.preview
+		_, why := cat.durable_release_checked(&selected)
+		ok = why == .None && ok
+	}
+	_, why := cat.close_checked(&held)
+	return why == .None && ok
+}

@@ -432,7 +432,7 @@ desktop_owner_change_raw :: proc(owner, user: rawptr, change: Desktop_Commit) ->
 // Only the foreground process owner needs these private launch facts. run_fd
 // remains owned by Desktop_Owner. Never give it to the child.
 Desktop_Launch_Owner :: struct {
-	run_fd: i32,
+	run_fd, lock_fd: i32,
 	incarnation: [32]u8,
 }
 
@@ -443,7 +443,13 @@ desktop_owner_launch :: proc(o: ^Desktop_Owner, stamp: Desktop_Stamp) -> (Deskto
 	ready, state := read_rendezvous(o.dir, READY_FILE, 1)
 	if state != .Private || ready.stamp != stamp || ready.incarnation != o.incarnation ||
 	   desktop_owner_observe(o) != stamp || !owner_chain(o) {return {}, false}
-	return {i32(o.dir), o.incarnation}, true
+	return {i32(o.dir), i32(o.lock), o.incarnation}, true
+}
+
+// The composition opens the recovery service before publishing readiness.
+desktop_owner_resources :: proc(o: ^Desktop_Owner) -> (Desktop_Launch_Owner, bool) {
+	if o == nil || owner_stopping(o) || !owner_chain(o) {return {}, false}
+	return {i32(o.dir), i32(o.lock), o.incarnation}, true
 }
 
 // Child calls this at each checked admission boundary. The private incarnation

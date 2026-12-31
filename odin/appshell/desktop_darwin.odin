@@ -82,13 +82,25 @@ view_choose_file :: proc(v: ^View, purpose: File_Purpose, a: mem.Allocator) -> (
 // separate field, so it cannot become a default run of the same number.
 view_open_run :: proc(v: ^View, stamp: appmodel.Desktop_Stamp, run: appmodel.Run_Reference) -> bool {
 	sh := v.shell
-	if !view_presented(v) || stamp == {} || stamp != sh.selection || !appmodel.run_reference_valid(run) {return false}
+	if v.section != sh.active || !view_current(v) || stamp == {} || stamp != sh.selection || !appmodel.run_reference_valid(run) {return false}
 	for screen, i in sh.screens[:sh.count] {
 		if screen.source.id != "timeline" {continue}
 		set_active(sh, i)
-		send_event(sh, i, {kind = .Open_Key, run = run})
+		send_event(sh, i, {kind = .Open_Key, run = run, outcome = {desktop = {key = {stamp = stamp}, run = run}}})
 		sh.dirty, sh.intents.open = true, true
 		return true
+	}
+	return false
+}
+
+// The originating screen supplies the same panel used for its own Run action.
+view_review_offer :: proc(v: ^View, source: string, key: appmodel.Desktop_Key) -> bool {
+	sh := v.shell
+	if sh.active != v.section || !view_presented(v) || key.stamp != sh.selection {return false}
+	for &screen, i in sh.screens[:sh.count] {
+		if screen.source.id != source || screen.review_offer == nil {continue}
+		origin := view_of(sh, i)
+		return screen.review_offer(sh.states[i], &origin, key) && view_presented(v)
 	}
 	return false
 }

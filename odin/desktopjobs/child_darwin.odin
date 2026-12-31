@@ -4,6 +4,7 @@ package desktopjobs
 import "core:os"
 import "core:sys/posix"
 import app "../appmodel"
+import as "../appservice"
 import root "../approot"
 import wh "../workerhost"
 
@@ -44,7 +45,7 @@ child_open :: proc(args: []string, child: ^Child) -> bool {
 		if status == .Ready {
 			r := frame.record
 			now := wh.now_ms()
-			if frame.phase != .Intent || r.magic != wh.DESKTOP_MAGIC || r.version != wh.DESKTOP_VERSION ||
+			if frame.phase != .Intent || r.magic != wh.DESKTOP_MAGIC || r.version != wh.DESKTOP_WIRE_VERSION ||
 			   r.slot >= wh.DESKTOP_SLOTS || r.incarnation == {} || r.nonce == {} || r.ticket == 0 ||
 			   r.generation == 0 || r.child != wh.desktop_pid() || r.parent != parent ||
 			   r.child_birth == 0 || r.child_birth != wh.desktop_birth(r.child) ||
@@ -87,7 +88,7 @@ child_open :: proc(args: []string, child: ^Child) -> bool {
 	   !wh.desktop_lock(4) || posix.fcntl(4, .SETFD, i32(1)) != 0 {return false}
 	// The lifetime descriptor remains open through process exit, including
 	// adapter cleanup and any late result frame.
-	safe = child_live(child)
+	safe = child_admission_live(child)
 	return safe
 }
 
@@ -116,8 +117,26 @@ child_live :: proc(data: rawptr) -> bool {
 	return true
 }
 
+child_stamp :: proc(child: ^Child) -> app.Desktop_Stamp {
+	b := &child.record.binding
+	stamp := app.Desktop_Stamp{
+		owner = child.record.owner, root = {b.app.device, b.app.inode},
+		selection_generation = b.selection_generation, catalog_revision = b.catalog_revision,
+		member_generation = b.member_generation,
+	}
+	profile := wire_text(b.profile[:])
+	if len(profile) > len(stamp.profile) {return {}}
+	stamp.profile_n = u8(copy(stamp.profile[:], profile))
+	return stamp
+}
+
+child_admission_live :: proc(data: rawptr) -> bool {
+	child := (^Child)(data)
+	return child_live(child) && as.desktop_child_owner_live(child.home, child_stamp(child), child.record.incarnation)
+}
+
 child_barrier :: proc(child: ^Child, send, expect: wh.Desktop_Phase) -> bool {
-	if !child_live(child) {return false}
+	if !child_admission_live(child) {return false}
 	#partial switch send {
 	case .Prepare:
 		if child.phase != .Intent || expect != .Prepared_Ack {return false}
@@ -136,7 +155,7 @@ child_barrier :: proc(child: ^Child, send, expect: wh.Desktop_Phase) -> bool {
 			if got == .Ready {
 				if frame.phase != expect || frame.record != child.record {break}
 				child.phase = expect
-				return child_live(child)
+				return child_admission_live(child)
 			}
 		}
 		wh.desktop_sleep()

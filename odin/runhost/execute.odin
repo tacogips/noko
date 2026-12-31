@@ -25,6 +25,7 @@ Session :: struct {
 	watch_totals: rc.Totals,
 	media:       Media_Session,
 	req:         Request,
+	desktop_cancel: ^Desktop_Catalog_Pin,
 	out:         ^Report,
 	plan:        ^fr.Plan,
 	// Borrowed window owner view, used only to report access when plan is nil.
@@ -326,6 +327,7 @@ execute_with_host :: proc(
 	guard: ^Control_Guard, observer := false, typed: ^Http_Input = nil, expected: Maybe(u64) = nil,
 	call: ^Call_Frame = nil, effective: ^Effective_Launch = nil, mixed_launch: ^Launch_Run = nil,
 	instance_parent: Instance_Root_Pin = {},
+	desktop_cancel: ^Desktop_Catalog_Pin = nil,
 ) -> int {
 	out^ = {}
 	out.kind = .None
@@ -345,6 +347,7 @@ execute_with_host :: proc(
 	s.a = a
 	s.platform = platform
 	s.req = req
+	s.desktop_cancel = desktop_cancel
 	s.cat = cat
 	s.out = out
 	s.guard = guard
@@ -1177,6 +1180,10 @@ execute_reopen :: proc(s: ^Session, out: ^Report, existing_only := false) {
 	s.root_fd = root_fd
 	s.device = device
 	s.inode = inode
+	if s.desktop_cancel != nil && (s.desktop_cancel.device != device || s.desktop_cancel.inode != inode) {
+		set_store_error(out, .Identity_Mismatch, .Validate)
+		return
+	}
 	if s.guard != nil && !control_lock_exists(s) {
 		set_store_error(out, .Missing, .Acquire)
 		return
@@ -1245,7 +1252,7 @@ execute_reopen :: proc(s: ^Session, out: ^Report, existing_only := false) {
 	}
 	// Under the owner, before any binding route and before any write. A busy
 	// cancel reads the binding again here, under the owner it then holds.
-	if !selected_binding_ok(req, binding_buf[:]) {
+	if !selected_binding_ok(req, binding_buf[:]) || !desktop_cancel_binding(s, host_fd, binding_buf[:]) {
 		set_store_error(out, .Identity_Mismatch, .Validate)
 		return
 	}
@@ -1943,7 +1950,7 @@ cancel_busy :: proc(s: ^Session, out: ^Report) -> bool {
 		return false
 	}
 	// Before the marker, which goes into the directory these bytes came from.
-	if !selected_binding_ok(req, binding_buf[:]) {
+	if !selected_binding_ok(req, binding_buf[:]) || !desktop_cancel_binding(s, host_fd, binding_buf[:]) {
 		set_store_error(out, .Identity_Mismatch, .Validate)
 		return false
 	}

@@ -8,6 +8,7 @@ import "core:strconv"
 
 import appmodel "../../appmodel"
 import appservice "../../appservice"
+import jobs "../../desktopjobs"
 import catalog "../../catalog"
 import fp "../../flowplan"
 import ph "../../planhost"
@@ -61,6 +62,10 @@ Catalog_Desktop_View :: struct {
 Catalog_Desktop :: struct {
 	view: Catalog_Desktop_View,
 	clock: u64,
+	offer: u64,
+	offer_key: appmodel.Desktop_Key,
+	run_ticket: u64,
+	run_root: appmodel.Desktop_Pin,
 	stamp: appmodel.Desktop_Stamp,
 	inputs: Input_Editor,
 	register: Registration,
@@ -87,6 +92,10 @@ desktop_destroy :: proc(s: ^Source_State) {
 @(private)
 desktop_discard :: proc(s: ^Source_State) {
 	d := &s.desktop
+	if s.env.desktop != nil {
+		jobs.offer_invalidate((^jobs.Jobs)(s.env.desktop.jobs), d.offer, d.offer_key)
+	}
+	d.offer, d.offer_key = 0, {}
 	if len(d.grant) > 0 {
 		mem.zero_explicit(raw_data(d.grant), len(d.grant))
 		delete(d.grant, s.allocator)
@@ -310,6 +319,7 @@ catalog_run_action :: proc(s: ^Source_State, row: ^Workflow, action: appmodel.Ac
 		review.key, review.kind = action.desktop, .Run
 		review.timeline, review.launch, review.run_stamp = d.view.timeline, d.view.launch, d.view.run_stamp
 		d.view = review
+		catalog_offer(s)
 		return desktop_result(s, .Pending, "Review the exact target, inputs and access, then authorize launch once.")
 	}
 	x := Desktop_Commit_State{source = s, c = &c, key = action.desktop, stop = stop, a = a}
@@ -323,7 +333,7 @@ catalog_run_action :: proc(s: ^Source_State, row: ^Workflow, action: appmodel.Ac
 	if c.open && catalog_close(&s.native, &c) != "" {out.state = .Indeterminate}
 	desktop_discard(s)
 	if number == 0 {return desktop_result(s, out.state, "Launch was not admitted.")}
-	d.run, d.run_choice, d.run_stamp = number, choice.catalog, action.desktop.stamp
+	d.run, d.run_choice, d.run_stamp, d.run_ticket = number, choice.catalog, action.desktop.stamp, action.ticket
 	d.view.run_stamp = d.run_stamp
 	d.view.launch, d.view.timeline = out.state, nil
 	#partial switch out.state {
@@ -396,6 +406,7 @@ source_desktop_act :: proc(state: rawptr, action: appmodel.Action, stop: ^appser
 		return catalog_activation(s, row, key, stop, verb == .Activate, a)
 	case .Preview_Run, .Authorize:
 		if !current || (verb == .Authorize && d.view.kind != .Run) {return desktop_refused(s, .Conflict)}
+		if verb == .Authorize && !catalog_take_offer(s) {desktop_discard(s); return {state = .Stale}}
 		return catalog_run_action(s, row, action, input, stop, verb == .Authorize, a)
 	case .Discard:
 		return desktop_result(s, .Completed, "Preview discarded.")
@@ -444,7 +455,22 @@ desktop_read :: proc(s: ^Source_State) {
 	defer virtual.arena_destroy(&scratch)
 	a := virtual.arena_allocator(&scratch)
 	context.allocator = a
-	observed := catalog_run_observe(s.native.home, d.run, &d.run_choice, a)
+	observed := catalog_run_observe(s.native.home, d.run, &d.run_choice, a, d.run_root)
+	if observed == .None {
+		for job in jobs.snapshot((^jobs.Jobs)(s.env.desktop.jobs), stamp) {
+			if job.ticket != d.run_ticket {continue}
+			state := job.outcome.state
+			if state == .None || state == d.view.launch {break}
+			if state == .Refused || state == .Stale || state == .Busy || state == .Failed ||
+			   state == .Requested || state == .Indeterminate {
+				d.view.launch = state
+				d.view.message = "Read the local job in Settings for its current disposition."
+				s.reader.dirty = true
+			}
+			break
+		}
+		return
+	}
 	if observed != .None && observed != d.view.launch {
 		d.view.launch = observed
 		d.view.timeline = appmodel.Default_Run{d.run}
@@ -492,4 +518,39 @@ catalog_desktop_snapshot :: proc(s: ^Source_State, a: mem.Allocator) -> (Catalog
 	}
 	v.agents = copy_rows
 	return v, true
+}
+
+@(private)
+catalog_offer :: proc(s: ^Source_State) {
+	d := &s.desktop
+	if s.env.desktop.jobs == nil {return}
+	full := false
+	for &row in d.view.access[:d.view.access_n] {full = full || row.level == .Danger_Full_Access}
+	key := d.view.key
+	key.verb = u8(Desktop_Verb.Authorize)
+	d.offer_key = key
+	d.offer, _ = jobs.offer_publish((^jobs.Jobs)(s.env.desktop.jobs), {
+		view = {key = key, mode = .Catalog_Run, source = ID, target = d.view.target,
+			max_steps = d.view.max_issues, deadline_ms = d.view.deadline_ms, full_access = full},
+		user = s, start = start_catalog_offer,
+	})
+}
+
+@(private)
+catalog_take_offer :: proc(s: ^Source_State) -> bool {
+	d := &s.desktop
+	if s.env.desktop.jobs == nil {return true}
+	// Keep the normal Run approval available if slots were still scanning
+	// when the review was made. A published offer must be consumed exactly once.
+	if d.offer == 0 {return true}
+	_, taken := jobs.offer_take((^jobs.Jobs)(s.env.desktop.jobs), d.offer, d.offer_key)
+	return taken
+}
+
+@(private)
+start_catalog_offer :: proc(user: rawptr, ticket: u64, key: appmodel.Desktop_Key, stop: ^appservice.Signal) -> appmodel.Desktop_Outcome {
+	s := (^Source_State)(user)
+	if s.desktop.offer_key != key || s.desktop.offer == 0 {return {state = .Stale}}
+	s.desktop.offer = 0 // Settings already took the exact offer under the job mutex.
+	return source_desktop_act(s, {ticket = ticket, desktop = key, selection = key.stamp}, stop)
 }

@@ -545,6 +545,11 @@ screen_event :: proc(state: rawptr, v: ^appshell.View, e: appshell.Event) -> boo
 		if s.ask_refused {need(s, v)}
 		return false
 	case .Hidden:
+		if s.desktop.stamp != (appmodel.Desktop_Stamp{}) &&
+		   s.desktop.stamp != appshell.view_desktop_stamp(v) {
+			s.desktop.ticket, s.desktop.key, s.desktop.selected, s.desktop.access_at = 0, {}, 0, 0
+			s.desktop.stamp, s.note_n = {}, 0
+		}
 		changed, _ := step(s, {kind = .Back})
 		return changed
 	case .Open_Key:

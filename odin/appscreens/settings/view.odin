@@ -98,7 +98,7 @@ Screen_State :: struct {
 	workers_answered: bool, // it came back Done or Uncertain
 	local_ticket: u64,
 	local_verb: u8,
-	local_ref, local_open: Local_Open,
+	local_ref: Local_Open,
 	note:           [160]u8,
 	note_n:         int,
 }
@@ -772,7 +772,7 @@ screen_event :: proc(state: rawptr, v: ^appshell.View, e: appshell.Event) -> boo
 		if s.local_ticket != 0 && ticket == s.local_ticket {
 			if e.outcome.section != v.section {return false}
 			if code == u8(Code.Done) && s.local_verb == LOCAL_OPEN {
-				s.local_open = s.local_ref
+				_ = appshell.view_open_run(v, s.local_ref.stamp, s.local_ref.run)
 			} else if code != u8(Code.Done) {
 				outcome_note(s, s.local_verb, code, &s.write_name)
 			}

@@ -17,6 +17,7 @@ import host "../../instancehost"
 import ins "../../instances"
 import ms "../../modelswitch"
 import rh "../../runhost"
+import wh "../../workerhost"
 
 MAX_ACCESS :: fr.MAX_NODES
 
@@ -77,17 +78,9 @@ hash_text :: proc(h: ^sha2.Context_256, text: string) {
 	sha2.update(h, end[:])
 }
 
-// Length of each token is bounded by the CLI. NUL is reserved as the
-// delimiter so differences in operand boundaries affect the commitment.
-argv_digest :: proc(args: []string) -> (out: [32]u8) {
-	h: sha2.Context_256
-	sha2.init_256(&h)
-	for arg in args {
-		for byte in transmute([]u8)arg {if byte == 0 {return {}}}
-		hash_text(&h, arg)
-	}
-	sha2.final(&h, out[:])
-	return
+argv_digest :: proc(args: []string) -> [32]u8 {
+	digest, ok := wh.desktop_arg_digest(args)
+	return digest if ok else {}
 }
 
 @(private)

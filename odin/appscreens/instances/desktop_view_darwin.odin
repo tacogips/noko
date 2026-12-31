@@ -11,6 +11,8 @@ import ms "../../modelswitch"
 import app "../../appmodel"
 import shell "../../appshell"
 import x "../../instanceexecution"
+import jobs "../../desktopjobs"
+import dl "../../desktoplaunch"
 import ins "../../instances"
 import ui "../../../vendor/emaki/odin/gekko/ui"
 
@@ -30,6 +32,7 @@ Desktop_View :: struct {
 	ui: Desktop_UI, // lifetime: borrowed through shell destroy
 	ticket: u64,
 	key: app.Desktop_Key,
+	stamp: app.Desktop_Stamp,
 	selected: u64, // session number only within the current binding
 		access_at: int,
 }
@@ -96,6 +99,7 @@ draw_desktop_button :: proc(f: ^shell.Frame, v: ^shell.View, x, y, width: f32, k
 @(private)
 draw_desktop_detail :: proc(s: ^Screen_State, v: ^shell.View, f: ^shell.Frame, data: ^Data, panel: ui.Rect) {
 	d := &data.desktop
+	s.desktop.stamp = d.stamp
 	index, ok := selected_index(s, data)
 	if !ok {return}
 	row := &data.rows[index]
@@ -113,7 +117,8 @@ draw_desktop_detail :: proc(s: ^Screen_State, v: ^shell.View, f: ^shell.Frame, d
 		version = fmt.bprintf(text[:], "Selected %x / %x", d.binding.digests.revision, d.binding.digests.instance)
 	}
 	shell.frame_label(f, version, .Small, x0, panel.top + 35, width, v.theme.ink_secondary)
-	if s.desktop.ticket == 0 {
+	rt := app.hub_env(v.shell.model.hub).desktop
+	if s.desktop.ticket == 0 && rt != nil && rt.launch != nil {
 		if d.binding.selected {
 			draw_desktop_button(f, v, x0, panel.top + 42, 78, DESK_RUN, d.generation, "Run")
 			draw_desktop_button(f, v, x0+84, panel.top + 42, 146, DESK_CONCURRENT, d.generation, "Run concurrently")
@@ -121,7 +126,7 @@ draw_desktop_detail :: proc(s: ^Screen_State, v: ^shell.View, f: ^shell.Frame, d
 		if s.desktop.ui.choose_definition != nil {
 			draw_desktop_button(f, v, x0+236, panel.top + 42, 174, DESK_RELOAD, d.generation, "Reload for future runs")
 		}
-		if s.desktop.ui.choose_grant != nil && d.binding.selected {
+		if s.desktop.ui.choose_grant != nil && d.binding.selected && len(data.models) != 0 {
 			draw_desktop_button(f, v, x0, panel.top + 70, 146, DESK_AGENT_RUN, d.generation, "Run with agent")
 			draw_desktop_button(f, v, x0+152, panel.top + 70, 221, DESK_AGENT_CONCURRENT, d.generation, "Run concurrently with agent")
 		}
@@ -285,7 +290,9 @@ desktop_click :: proc(s: ^Screen_State, v: ^shell.View, data: ^Data, t: shell.Ta
 		verb := DESKTOP_AUTHORIZE if t.kind == DESK_AUTHORIZE else DESKTOP_DISMISS
 		key := desktop_key(d, verb, t.key, d.binding.revision)
 		if verb == DESKTOP_AUTHORIZE && (d.review.profiles > 0 || d.review.choice.mode == .Instance_Concurrent) {
-			if !confirm_desktop_launch(v, d) || !desktop_current(s, v, key, t.key) {return false}
+			if !review_instance_offer(s, v, key) {
+				return desktop_post(s, v, desktop_key(d, DESKTOP_DISMISS, t.key, d.binding.revision))
+			}
 		}
 		return desktop_post(s, v, key)
 	case DESK_RUN, DESK_CONCURRENT, DESK_RELOAD, DESK_AGENT_RUN, DESK_AGENT_CONCURRENT:
@@ -394,4 +401,27 @@ desktop_outcome :: proc(s: ^Screen_State, v: ^shell.View, outcome: app.Outcome) 
 	}
 	s.note_n = copy(s.note[:], note)
 	return true
+}
+
+@(private)
+review_instance_offer :: proc(state: rawptr, v: ^shell.View, key: app.Desktop_Key) -> bool {
+	s := (^Screen_State)(state)
+	data, ok := data_of(v)
+	if !ok || !desktop_current(s, v, key, key.target) || key.verb != DESKTOP_AUTHORIZE ||
+	   data.desktop.binding.revision != key.expected_revision {return false}
+	if confirm_desktop_launch(v, &data.desktop) && desktop_current(s, v, key, key.target) {return true}
+	rt := app.hub_env(v.shell.model.hub).desktop
+	if rt != nil {
+		j := (^jobs.Jobs)(rt.jobs)
+		offer := jobs.offer_snapshot(j, key.stamp)
+		if offer.source == ID && offer.key == key {jobs.offer_invalidate(j, offer.serial, key)}
+	}
+	return false
+}
+
+// Choice rows borrow the current immutable Source publication.
+view_models :: proc(v: ^shell.View, stamp: app.Desktop_Stamp) -> []dl.Choice {
+	data, ok := data_of(v)
+	if !ok || data.desktop.stamp != stamp {return nil}
+	return data.models
 }

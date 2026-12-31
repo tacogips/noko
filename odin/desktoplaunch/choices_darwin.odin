@@ -1,6 +1,7 @@
 #+build darwin
 package desktoplaunch
 
+import "core:crypto/sha2"
 import "core:mem"
 import "core:mem/virtual"
 
@@ -104,4 +105,16 @@ choices_read :: proc(home: string, stamp: as.Desktop_Stamp, a := context.allocat
 	if out_err != nil {return {}, false}
 	copy(out, rows[:])
 	return {stamp, snap.revision, cfg.revision, status == .Ready, out, a}, true
+}
+
+choices_key :: proc(configured: ^Choices) -> (digest: [32]u8) {
+	if len(configured.rows) == 0 {return {}}
+	h: sha2.Context_256
+	sha2.init_256(&h)
+	for &row in configured.rows {
+		binding := choice_binding(configured, &row, .Profile_Set)
+		sha2.update(&h, binding[:])
+	}
+	sha2.final(&h, digest[:])
+	return
 }
