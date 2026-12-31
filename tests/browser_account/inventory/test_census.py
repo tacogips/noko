@@ -8,6 +8,7 @@ The harness never locates or exports Git objects.
 
 from collections import Counter
 import argparse
+from dataclasses import FrozenInstanceError
 import hashlib
 import json
 import os
@@ -334,6 +335,162 @@ class PinnedControls(Control):
                     report = self.rejects(rule, census._segment, altered, *args,
                                           use=expected_use, census_index=n, field=field)
                     self.assertEqual(report.family, census._CEREMONY)
+
+    def test_offer_obligations_cover_each_position_and_inherited_use(self):
+        total = 0
+        related = set()
+        for world in self.worlds:
+            for segment in world.segments:
+                positional = tuple(gap for gap in segment.gaps if gap.position is not None)
+                self.assertEqual(positional, tuple(gap for step in segment.steps for gap in step.obligations))
+                segment_sites = {gap.at for gap in segment.gaps if gap.position is None}
+                self.assertTrue(segment_sites.issuperset((
+                    *segment.setup, segment.before, segment.after, *segment.cleanup, *segment.followup,
+                )))
+                for i, step in enumerate(segment.steps):
+                    self.assertEqual(step.local.position, i)
+                    self.assertIs(step.use, segment.use)
+                    self.assertIs(type(step.obligations), tuple)
+                    for gap in step.obligations:
+                        self.assertIs(gap.use, step.use)
+                        self.assertEqual(gap.position, i)
+                        self.assertIs(type(gap.related), tuple)
+                        related.update(gap.related)
+                    self.assertEqual(step.obligations[0], census.GapAt(
+                        segment.use, step.fault, i, "MissingHook", "productionBarrierAndFaultOccurrence",
+                        census.Span(census.Version(census._SSN, census._MODEL_CONTRACT), 760, 769),
+                        (step.cut_ref,),
+                    ))
+                    total += 1
+        self.assertEqual(total, 6764)
+        for site in sorted(related, key=lambda site: (site.version.path, site.path)):
+            tree = {census._CASES: self.cases, census._ADVERSARIAL: self.directed}[site.version]
+            with self.subTest(site=site.path):
+                census._pointer(tree, site.path)
+
+        local = self.worlds[1188 - 1130].segments[0].steps[4]
+        parent = self.worlds[1196 - 1130].segments[0].steps[4]
+        grandparent = self.worlds[1206 - 1130].segments[0].steps[4]
+        self.assertEqual(local.local, parent.local)
+        self.assertEqual(local.local, grandparent.local)
+        self.assertEqual([len(step.use.path) for step in (local, parent, grandparent)], [1, 2, 3])
+        self.assertEqual(len({step.obligations[0] for step in (local, parent, grandparent)}), 3)
+        self.assertIsNot(local.obligations, parent.obligations)
+        self.assertIsNot(parent.obligations, grandparent.obligations)
+        with self.assertRaises(FrozenInstanceError):
+            grandparent.obligations = ()
+        with self.assertRaises(FrozenInstanceError):
+            grandparent.obligations[0].position = 0
+
+    def test_offer_obligations_identify_early_producers_and_parent_receipts(self):
+        options, finish, status = self.worlds[1206 - 1130].segments
+        expected = {
+            0: "emptyLaunchReadyAndAnnouncement",
+            1: "validatedOptionsPromptCallbackAndNewFinishRequest",
+            2: "exactOriginMetadataAndCookieAdmission",
+            3: "exactBodyAndFrameBoundary",
+            4: "parkSubmitTakeAndRealLease",
+            5: "uniqueLoanConsumption",
+            6: "singleTakeBeforeVerification",
+            7: "originalCredentialBytesAndExactSubject",
+            8: "separateCredentialCommitProposal",
+            9: "freshUnderLockCredentialRecheckAndCommit",
+            10: "actualCredentialCommitResultOnce",
+            11: "matchingSlotReservationAndCleanupCredit",
+            12: "separateExactHashInsertProposal",
+            13: "confirmedInsertionOfSameHash",
+            14: "actualExactHashInsertResultOnce",
+            15: "checkedStagingOfImmutableOwnedFrame",
+        }
+        for position, name in expected.items():
+            with self.subTest(position=position, obligation=name):
+                self.assertIn(name, {gap.obligation for gap in finish.steps[position].obligations})
+        for child, parent, name, position in (
+            (finish, options, "validatedOptionsPromptCallbackAndNewFinishRequest", 13),
+            (status, finish, "validatedFinishCookieTransportAndDistinctLaterIntent", 21),
+        ):
+            gap = next(g for g in child.steps[1].obligations if g.obligation == name)
+            self.assertEqual(gap.kind, "Unresolved")
+            self.assertEqual(gap.related[1], parent.steps[position].cut_ref)
+            self.assertEqual(gap.at, child.steps[1].local.pointer)
+            self.assertEqual(gap.use, child.use)
+
+        for root, suffix in (
+            (1130, "cookie/registerOptions/localhost/absent"), (1188, "loginSchema/emptyObject"),
+            (1138, "cookie/registerFinish/localhost/absent"), (1196, "cookie/loginFinish/localhost/absent"),
+            (1148, "cookie/status/absent/canonicalAlone"), (1156, "cookie/status/absent/validUnmapped"),
+            (1222, "cookie/status/absent/absent"), (1172, "cookie/logout/localhost/canonicalAlone"),
+            (1180, "cookie/logout/localhost/absent"),
+        ):
+            with self.subTest(root=root):
+                step = self.worlds[root - 1130].segments[-1].steps[2]
+                gap = next(g for g in step.obligations if g.obligation == "exactOriginMetadataAndCookieAdmission")
+                head_step = gap.related[0].path
+                self.assertTrue(head_step.endswith("/6/0"))
+                self.assertEqual(census._pointer(self.cases, head_step[:-4] + "/0"), "head_matrix/" + suffix)
+
+    def test_offer_obligations_distinguish_retry_release_and_receipt_positions(self):
+        for first in (1146, 1204, 1262, 1320):
+            for root, delta in ((first, 0), (first + 1, 4)):
+                segment = self.worlds[root - 1130].segments[-1]
+                with self.subTest(root=root):
+                    for position, name in (
+                        (16 + delta, "winningLossAndUnwind"),
+                        (19 + delta, "busyDeleteZeroRemovalsAtPinnedDb"),
+                        (20 + delta, "retainOnlyExactHashDebtAfterBusy"),
+                        (21 + delta, "blockIssuanceUntilDebtClears"),
+                        (22 + delta, "custodyReturnsAndCollectsBeforeRetryWithDifferentHash"),
+                        (22 + delta, "installedHandbackAndReceiptBeforeRetirement"),
+                        (23 + delta, "consumeRetryResultOnceAndConfirmDebtEmpty"),
+                        (24 + delta, "distinctFinalSettlementAfterCollection"),
+                    ):
+                        self.assertIn(name, {gap.obligation for gap in segment.steps[position].obligations})
+        resumed = self.worlds[1205 - 1130].segments[-1]
+        for position, name in (
+            (16, "actualHeaderByteAtZeroToOne"), (17, "successfulUnlockBeforePending"),
+            (18, "pendingResultConsumptionBeforeHandback"), (19, "pollUnlockedThenFreshSubmitAndTake"),
+        ):
+            self.assertIn(name, {gap.obligation for gap in resumed.steps[position].obligations})
+        owner_loss = next(g for g in resumed.steps[20].obligations
+                          if g.obligation == "ownerLossPublicationSides")
+        self.assertEqual(owner_loss.related, tuple(census.Site(
+            census._CASES, f"/publication_matrix/tables/steps/{i}") for i in (7190, 7177)))
+
+        for root, position, name in (
+            (1199, 18, "serverPromotionSeparateFromClientAcceptance"),
+            (1201, 21, "delayedReceiptHasNoFinalVerdict"),
+            (1202, 21, "invalidateCurrentIntentBeforeCancelledReceipt"),
+            (1202, 22, "cancelledReceiptMatchesPriorInvalidationOfSameIntent"),
+            (1203, 17, "failedReleaseReferenceHasNoClientReceipt"),
+            (1203, 18, "actualPublicationResultConsumedOnce"),
+            (1203, 23, "validatedReceiptIndependentOfServerAbort"),
+            (1203, 24, "independentRefusalProducer"),
+            (1203, 24, "clearUnusableStateOnIndependentRefusal"),
+        ):
+            with self.subTest(root=root, position=position):
+                step = self.worlds[root - 1130].segments[-1].steps[position]
+                self.assertIn(name, {gap.obligation for gap in step.obligations})
+
+    def test_offer_obligations_keep_each_counter_conflict_at_the_child_boundary(self):
+        affected = {base + delta for base in (1206, 1230, 1322, 1346) for delta in range(8)}
+        for world in self.worlds:
+            child = world.segments[-1]
+            gaps = [gap for segment in world.segments for gap in segment.gaps if gap.kind == "Chronology"]
+            with self.subTest(root=child.case.census):
+                if child.case.census not in affected:
+                    self.assertEqual(gaps, [])
+                    continue
+                [gap] = gaps
+                previous = world.segments[-2]
+                field = "/tracked/counterK"
+                self.assertEqual(gap, census.GapAt(
+                    child.use, census.Site(census._CASES, child.before.path + field), None,
+                    "Chronology", "counterKConflict", census.Span(census._CENSUS_PLAN, 249, 254),
+                    (census.Site(census._CASES, previous.after.path + field),
+                     census.Site(census._CASES, child.after.path + field)),
+                ))
+                self.assertEqual([census._pointer(self.cases, site.path)
+                                  for site in (gap.related[0], gap.at, gap.related[1])], [8, 7, 7])
 
     def test_every_occurrence_rejects_step_edits_in_its_own_use(self):
         step_rows = self.section["tables"]["stepRows"]

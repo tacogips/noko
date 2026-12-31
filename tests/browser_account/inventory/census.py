@@ -7,7 +7,7 @@ The incomplete independent comparison cannot publish an Open result.
 
 from collections import Counter
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import json
 import re
@@ -102,6 +102,17 @@ class Local:
 
 
 @dataclass(frozen=True, slots=True)
+class GapAt:
+    use: Use
+    at: Site
+    position: int | None
+    kind: str
+    obligation: str
+    clause: Span
+    related: tuple[Site, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class Offer:
     use: Use
     local: Local
@@ -113,17 +124,7 @@ class Offer:
     offered: str
     expectation: Site
     tuple_site: Site
-
-
-@dataclass(frozen=True, slots=True)
-class GapAt:
-    use: Use
-    at: Site
-    position: int | None
-    kind: str
-    obligation: str
-    clause: Span
-    related: tuple[Site, ...] = ()
+    obligations: tuple[GapAt, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -935,53 +936,369 @@ def _check_offers(c, steps, refs, use, step_index, input_site, expectation_site)
             use, local, _case_site(f"/joins/{case.join.replace('/', '~1')}/cutRefs/{i}"),
             i, i, input_site, _case_site(step + "/6"), offered,
             expectation_site if type(expectation) is int else _case_site(step + "/8"),
-            Site(input_site.version, input_site.path + "/variant"),
+            Site(input_site.version, input_site.path + "/variant"), (),
         ))
         counts[actor, cut] += 1
     _need(len(steps) == len(refs) == len(expected), "extraOffer", _CEREMONY,
           n, use=use, position=len(expected))
+    return _offer_obligations(c, materialized)
+
+
+# Candidate locations from join-plan 318–332. Head entries are step zero
+# of the named cases, and vector entries use the nominal run's own ordinal.
+_HEAD_PARTNER = {
+    ("registerOptions", "new"): 2362,
+    ("loginOptions", "new"): 2322,
+    ("enrollFinish", "new"): 2398,
+    ("loginFinish", "new"): 2416,
+    ("mappedStatus", "mapped"): 2328,
+    ("signedOut", "unmapped"): 2330,
+    ("signedOut", "absent"): 2326,
+    ("logoutAck", "mapped"): 2436,
+    ("logoutAck", "absent"): 2434,
+}
+
+_ROUTE_ANCHORS = {
+    "registerOptions": (326, "registerOptions", 8, "inviteRegister", 1, 6),
+    "loginOptions": (327, "loginOptions", 7, "verifiedLogin", 1, 6),
+    "enrollFinish": (328, "enrollDelivery", 22, "inviteRegister", 7, 9),
+    "loginFinish": (329, "loginDelivery", 22, "verifiedLogin", 7, 9),
+    "mappedStatus": (330, "mappedStatus", 9, "advisoryStatus", 4, 6),
+    "signedOut": (331, "signedOut", 8, "advisoryStatus", 8, 9),
+    "logoutAck": (332, "logoutAck", 14, "verifiedLogin", 10, 12),
+}
+
+
+def _directed_sites(model, run, first, last):
+    return tuple(Site(_ADVERSARIAL, f"/{model}/vectors/{run}_run/{row - 1}")
+                 for row in range(first, last + 1))
+
+
+def _subsite(site, member):
+    return Site(site.version, f"{site.path}/{member}")
+
+
+def _anchor_gap(use, site, kind, name, lines, *, position=None, related=(), version=_PLAN):
+    return GapAt(use, site, position, kind, name, Span(version, *lines), related)
+
+
+# These requirements apply at the identified cut regardless of the offered
+# outcome. Release and consumption are separate even when a model combines them.
+_CUT_GAPS = {
+    ("S", "launch"): ("MissingHook", "emptyLaunchReadyAndAnnouncement", (205, 205)),
+    ("V", "request"): ("MissingHook", "documentDeliveryAndScrub", (205, 206)),
+    ("H", "loan"): ("MissingHook", "parkSubmitTakeAndRealLease", (298, 304)),
+    ("B", "consumeLoan"): ("MissingExample", "uniqueLoanConsumption", (298, 304)),
+    ("B", "take"): ("Unresolved", "singleTakeBeforeVerification", (334, 336)),
+    ("B", "verify"): ("Unspecified", "originalCredentialBytesAndExactSubject", (334, 342)),
+    ("B", "proposeCommit"): ("MissingExample", "separateCredentialCommitProposal", (334, 339)),
+    ("P", "credentialCommit"): ("MissingHook", "freshUnderLockCredentialRecheckAndCommit", (334, 341)),
+    ("B", "consumeCommitResult"): ("MissingExample", "actualCredentialCommitResultOnce", (334, 339)),
+    ("B", "reserve"): ("Unresolved", "matchingSlotReservationAndCleanupCredit", (306, 311)),
+    ("B", "proposeInsert"): ("MissingExample", "separateExactHashInsertProposal", (334, 339)),
+    ("P", "insert"): ("MissingHook", "confirmedInsertionOfSameHash", (334, 341)),
+    ("B", "consumeInsertResult"): ("MissingExample", "actualExactHashInsertResultOnce", (334, 339)),
+    ("B", "retire"): ("Unresolved", "exactRetirementAndCancellation", (359, 364)),
+    ("P", "delete"): ("MissingHook", "separateDeleteProposal", (298, 304)),
+    ("B", "consumeDeleteResult"): ("Unresolved", "actualConfirmedDeleteOrAbsenceConsumedOnce", (298, 312)),
+    ("P", "stage"): ("MissingHook", "checkedStagingOfImmutableOwnedFrame", (305, 310)),
+    ("P", "firstRelease"): ("MissingHook", "successfulUnlockBeforePending", (344, 350)),
+    ("H", "handbackPending"): ("MissingHook", "pendingResultConsumptionBeforeHandback", (344, 350)),
+    ("P", "release"): ("MissingHook", "exactReverseReleaseResult", (306, 311)),
+    ("B", "settlePublish"): ("Unresolved", "actualPublicationResultConsumedOnce", (185, 190)),
+    ("B", "cancelOptions"): ("MissingExample", "cancelPendingOptionsAfterAbort", (394, 395)),
+    ("B", "queueDeletion"): ("Unresolved", "retainOnlyExactHashDebtAfterBusy", (359, 364)),
+    ("B", "refuseFurtherIssue"): ("Unresolved", "blockIssuanceUntilDebtClears", (359, 364)),
+    ("B", "consumeCleanupResult"): ("Unresolved", "consumeRetryResultOnceAndConfirmDebtEmpty", (359, 377)),
+    ("H", "handback"): ("MissingHook", "matchingCollectionAndCreditRelease", (306, 316)),
+    ("B", "cleanup"): ("MissingHook", "wipeAndReleaseOnceWithOriginalAllocator", (309, 312)),
+    ("V", "invalidate"): ("MissingHook", "invalidateCurrentIntentBeforeCancelledReceipt", (379, 388)),
+    ("V", "receipt"): ("MissingHook", "independentReceiptAndCurrentCallback", (379, 396)),
+    ("V", "subsequentRefusal"): ("MissingHook", "independentRefusalProducer", (379, 396)),
+}
+
+_WORKER_EFFECTS = frozenset(("credentialCommit", "insert", "delete", "cleanupRetry", "first", "resumed"))
+_SELECTOR = Version("odin/localweb/account_selector.qnt", _MODELS)
+_BINDING = Version("odin/webauth/account_binding.qnt", _MODELS)
+_CEREMONY_CONTRACT = Version(_M, _MODEL_CONTRACT)
+_PUBLICATION_LOSS_PAIRS = {
+    # Step table entries for the clean and owner-loss cases, before and after.
+    "enrollFinish": ((391, 357), (3102, 3089)),
+    "loginFinish": ((4398, 4364), (7190, 7177)),
+}
+
+
+def _route_offer_gaps(c, offer, add):
+    actor, cut = offer.local.actor, offer.local.cut
+    line, pub_run, pub_last, view_run, view_first, view_last = _ROUTE_ANCHORS[c.route]
+    route_clause = (line, line)
+    if (actor, cut) == ("S", "head"):
+        head = _HEAD_PARTNER[c.route, c.variant]
+        add("Unspecified", "exactOriginMetadataAndCookieAdmission", (318, 322),
+            related=(Site(_CASES, f"/{_HEAD}/cases/rows/{head}/6/0"), offer.input))
+        if c.route != "signedOut" and c.route != "mappedStatus":
+            add("MissingExample", "postRouteSourcePossibility", (226, 247), version=_SELECTOR)
+    elif (actor, cut) == ("S", "frame"):
+        add("Unspecified", "exactBodyAndFrameBoundary", (318, 322),
+            related=(_subsite(offer.tuple_site, "frameID"),))
+        add("MissingExample", "frameDecisionSourcePossibility", (385, 403), version=_SELECTOR)
+        if c.route not in ("signedOut", "mappedStatus"):
+            add("Unresolved", "preFrameCustodySeparateFromAdmittedConsumption", (298, 304))
+        if c.route == "loginOptions":
+            add("Incompatible", "devicePresentOrNullCannotSupplyEmptyObject", route_clause,
+                related=_directed_sites("S", "loginDevice", 10, 13))
+    elif cut == "options":
+        if c.route == "registerOptions":
+            add("Unresolved", "unusedInvitationEnabledSubjectAndMatchingPendingDeadline", route_clause,
+                related=_directed_sites("B", "enrollOnce", 1, 1))
+        else:
+            add("Unresolved", "subjectlessPendingLoginAndReceiptCancelBridge", route_clause,
+                related=_directed_sites("B", "issueLogin", 1, 1))
+    elif cut == "verify":
+        if c.route == "enrollFinish":
+            add("Incompatible", "registrationCapAndRenderedSubjectNeedRefinement", route_clause,
+                related=_directed_sites("S", "statusBody", 15, 17))
+            add("Unresolved", "singleRedemptionAndEnrollmentWithFreshTime", route_clause,
+                related=_directed_sites("B", "enrollOnce", 2, 7))
+        else:
+            add("Incompatible", "zeroCounterExampleCannotSupplySevenToEight", route_clause,
+                related=_directed_sites("B", "issueLogin", 2, 10))
+            add("Unresolved", "originalAssertionHandleAndExactKeyRecheck", route_clause,
+                related=_directed_sites("S", "closedReads", 9, 11))
+    elif cut == "status":
+        if c.variant == "mapped":
+            add("Unresolved", "priorPromotionAndAdvisoryNameWithoutNext", route_clause,
+                related=_directed_sites("B", "registerOnly", 8, 8))
+        else:
+            add("Unresolved", "priorPopulationWithoutLiveMappingOrAdoption", route_clause)
+            if c.variant == "unmapped":
+                add("Unspecified", "hashOldProvenance", route_clause,
+                    site=_subsite(offer.tuple_site, "hash"),
+                    related=_directed_sites("B", "oldRow", 1, 2))
+            else:
+                add("MissingExample", "sourceOnlyAbsentStatusDecision", (382, 396), version=_BINDING)
+                add("MissingExample", "sourceOnlyCookieOperands", (750, 755), version=_BINDING)
+    elif cut == "retire" and c.route == "logoutAck":
+        add("Unresolved", "synchronousLogoutInvalidationAndPriority", route_clause,
+            related=_directed_sites("V", "verifiedLogin", 10, 12))
+    elif cut == "delete" and c.route == "logoutAck":
+        if c.variant == "absent":
+            add("Unspecified", "confirmAbsenceAndApplicableLocksBeforeClear", route_clause)
+        else:
+            add("Incompatible", "failedDeletionAndLateDeliveryCannotSupplyCleanLogout", route_clause,
+                related=_directed_sites("B", "deleteFailed", 8, 11))
+    elif cut == "stage":
+        kind = "Incompatible" if (c.route, c.variant) == ("signedOut", "absent") else "Unresolved"
+        add(kind, "routeSelectionAndReachableStaging", route_clause,
+            related=_directed_sites("P", pub_run, 1, 1))
+        if c.finish:
+            add("Unresolved", "stageOnlyAfterConfirmedInsertAndRelease", (334, 342),
+                related=_directed_sites("P", pub_run, 15, 15))
+    elif cut in ("credentialCommit", "insert") and c.finish:
+        first, last = (6, 7) if cut == "credentialCommit" else (13, 14)
+        add("OutsideProjection", "partitionEffectReleaseAndBindingConsumption", (334, 342),
+            related=_directed_sites("P", pub_run, first, last))
+    elif cut == "receipt":
+        kind = "Incompatible" if c.route == "signedOut" or c.route == "enrollFinish" else "Unresolved"
+        add(kind, "routeSpecificBrowserCallbackAndValidation", route_clause,
+            related=_directed_sites("V", view_run, view_first, view_last))
+        add("Unspecified", "exactHeadersChunksSchemaAndDom", (379, 396))
+        add("Unresolved", "promptAdvisoryDetailNextAndUsabilityObservedSeparately", (379, 383))
+        if c.options:
+            add("Unresolved", "validateOptionsBeforePrompt", route_clause)
+    elif cut == "release" and not c.release_failed:
+        kind = "Incompatible" if (c.route, c.variant) == ("signedOut", "absent") else "Unresolved"
+        add(kind, "routePublicationResultAndRelease", route_clause,
+            related=_directed_sites("P", pub_run, pub_last - 1, pub_last))
+
+
+def _delivery_offer_gaps(c, offer, add):
+    cut, value = offer.local.cut, offer.offered
+    offset = _subsite(offer.tuple_site, "offset")
+    if cut in ("first", "resumed"):
+        add("MissingHook", "perAttemptPublicationProposal", (298, 304))
+        add("MissingHook", "actualDecisionVersusOfferedSend", (305, 310))
+        add("Unspecified", "wireIntervalAndAcceptedPrefixAtAttempt", (344, 356), related=(offset,))
+    if value == "partialHeaderOffset1":
+        add("Unresolved", "actualHeaderByteAtZeroToOne", (344, 350), related=(offset,))
+    elif cut == "firstRelease":
+        add("Unresolved", "pendingPreservesFrameAndOffsetAfterUnlock", (344, 350), related=(offset,))
+    elif cut == "handbackPending":
+        add("MissingHook", "pendingLoanReturnedAndCollectedBeforeWritablePoll", (344, 350))
+    elif cut == "continuationLoan":
+        add("OutsideProjection", "freshLoanTicketWithUnchangedRequestAndFiveSecondOrigin", (281, 296),
+            related=_directed_sites("H", "writableReturn", 5, 10))
+        add("MissingHook", "pollUnlockedThenFreshSubmitAndTake", (344, 350))
+        add("MissingHook", "pendingConsumptionCollectionPollAndFreshLoan", (344, 356))
+    elif value == "refuseAfterLoss":
+        run_sites = (_directed_sites("P", "lossFirst", 3, 4) if c.first_loss
+                     else _directed_sites("P", "revokeResume", 23, 30))
+        add("Unresolved" if c.first_loss and c.route == "registerOptions" else "Incompatible",
+            "lossReferenceRequiresSameRouteAndWinningEvent", (344, 356), related=run_sites)
+        add("Unresolved", "cleanTargetReachabilityAndPairedFenceOrder", (344, 357))
+        add("Unresolved", "independentShortInterruptedBusyFatalDeadlineAndRaceControls", (353, 357))
+        if c.resumed_loss and c.finish:
+            clean, loss = _PUBLICATION_LOSS_PAIRS[c.route]
+            for name, pair in (("cleanPublicationSides", clean), ("ownerLossPublicationSides", loss)):
+                add("Unresolved", name, (353, 356),
+                    related=tuple(Site(_CASES, f"/{_PUBLICATION}/tables/steps/{i}") for i in pair))
+        add("MissingHook", "winningLossAndUnwind", (344, 356), related=(offset,))
+    elif cut == "settlePublish":
+        add("Unresolved", "noSecondEffectAndNoPromotionOnAbortOrPending", (302, 312))
+        if c.finish and not c.aborted:
+            name = ("lifecycleOnlyPromotionWithoutNext" if c.kind == "register"
+                    else "activateNextOnlyAfterSuccessfulFullDelivery")
+            add("Unresolved", name, (108, 124), version=_CEREMONY_CONTRACT)
+        branch = "first_loss" if c.first_loss else "resumed_loss" if c.resumed_loss else "nominal"
+        head_join = Site(_CASES, f"/{_HEAD}/joins/{c.route}")
+        add("Unresolved", "localResultOrderVersusHeadDeliveryBranch", (255, 258),
+            related=(_subsite(head_join, "cut_order"),
+                     _subsite(head_join, "delivery_branches/" + branch)),
+            version=_CENSUS_PLAN)
+        if c.finish and c.suffix in _RECEIPTS:
+            add("Unresolved", "serverPromotionSeparateFromClientAcceptance", (379, 387))
+    elif cut == "release" and c.release_failed:
+        add("Incompatible", "failedReleaseReferenceHasNoClientReceipt", (389, 395),
+            related=_directed_sites("P", "releaseFailure", 21, 22))
+    elif cut == "handback":
+        add("Incompatible", "handbackReferenceFollowsInterveningProbes", (216, 216),
+            related=_directed_sites("H", "parkReturn", 8, 9))
+        add("Unresolved", "distinctFinalSettlementAfterCollection", (185, 190))
+    elif cut == "receipt":
+        if value in ("lost", "truncated", "delayed", "cancelled"):
+            add("Unresolved", "noRenderOrAcceptanceAtIncompleteReceipt", (379, 388))
+            if value == "delayed":
+                add("Unspecified", "delayedReceiptHasNoFinalVerdict", (384, 387))
+            if c.route == "logoutAck":
+                add("Unresolved", "unconfirmedLogoutAfterReceiptLoss", (379, 388),
+                    related=_directed_sites("V", "logoutLost", 10, 12))
+            if c.route == "enrollFinish":
+                add("Unresolved", "uncertainEnrollmentAfterDeliveryLoss", (379, 388))
+        elif c.release_failed:
+            add("Unresolved", "validatedReceiptIndependentOfServerAbort", (389, 395))
+            if c.route == "logoutAck":
+                add("Unresolved", "failedReleaseDoesNotReverseConfirmedLogout", (389, 395))
+        if value == "truncated":
+            add("Unresolved", "truncationReference", (379, 388),
+                related=_directed_sites("V", "partialBody", 9, 11))
+        if value in ("delayed", "cancelled"):
+            add("Unresolved", "lateCallbackReference", (379, 388),
+                related=_directed_sites("V", "lateFinish", 9, 12))
+    elif cut == "subsequentRefusal":
+        add("Unresolved", "clearUnusableStateOnIndependentRefusal", (389, 396))
+
+
+def _retry_offer_gaps(offer, add):
+    cut, value = offer.local.cut, offer.offered
+    if cut == "delete" and value == "busy":
+        add("Unresolved", "busyDeleteZeroRemovalsAtPinnedDb", (359, 364))
+    elif cut == "cleanupRetry":
+        custody = (
+            *(Site(_CASES, f"/{_CUSTODY}/inputs/sequences/3838/{i}") for i in range(5)),
+            *(Site(_CASES, f"/{_CUSTODY}/inputs/sequences/3801/{i}") for i in range(3)),
+        )
+        installed = f"/{_INSTALLED}/joins/installed_matrix~1joined~1loginFinish~1ES256~1cleanupRetry/cuts"
+        add("MissingHook", "separateRetryProposalBeforeFencedRemoval", (298, 304))
+        add("MissingHook", "actualRetryResultFromCurrentPinnedDb", (359, 377))
+        add("Incompatible", "custodyReturnsAndCollectsBeforeRetryWithDifferentHash", (369, 371),
+            related=custody)
+        add("Incompatible", "installedHandbackAndReceiptBeforeRetirement", (372, 375),
+            related=tuple(Site(_CASES, f"{installed}/{i}") for i in (22, 23, 24)))
+        add("Incompatible", "formattingFailureAndCollapsedBindingDeleteAreDifferent", (366, 368),
+            related=_directed_sites("P", "cleanupRetry", 15, 15)
+            + _directed_sites("P", "cleanupRetry", 17, 22))
+        add("Unresolved", "publicationCleanupAndRetryRequireFreshCustody", (371, 375))
+        add("Unresolved", "oneExactRemovalBystanderUnchangedNoCredentialRollback", (359, 377))
+        add("Incompatible", "retryOwnerAndDifferentPartnerOrder", (359, 377))
+    elif cut == "consumeCleanupResult":
+        add("Unresolved", "separateUncertainSubstitutedAbsentAndCrashOutcomes", (375, 377))
+
+
+def _offer_obligations(c, offers):
+    materialized = []
+    for offer in offers:
+        local = offer.local
+        gaps = []
+
+        def add(kind, name, lines, *, site=local.pointer, related=(), version=_PLAN):
+            gaps.append(_anchor_gap(offer.use, site, kind, name, lines, position=local.position,
+                                    related=related, version=version))
+
+        add("MissingHook", "productionBarrierAndFaultOccurrence", (760, 769),
+            site=offer.fault, related=(offer.cut_ref,), version=Version(_SSN, _MODEL_CONTRACT))
+        add("OutsideProjection", "perOccurrenceIdentityRefinement", (281, 296),
+            site=offer.cut_ref, related=(offer.tuple_site,))
+        add("Unresolved", "exactObservationAtItsOwnOccurrence", (305, 312), site=offer.expectation)
+        spec = _CUT_GAPS.get((local.actor, local.cut))
+        if spec is not None:
+            add(*spec)
+        if local.cut == "launch":
+            add("OutsideProjection", "selectorSerialAndTwoAllocationLimit", (281, 296))
+        elif local.cut == "request":
+            add("OutsideProjection", "independentDocumentLaunchAndSend", (281, 296))
+            add("Unresolved", "currentIntentAndCallbackTicketAfterScrub", (128, 132),
+                version=_CEREMONY_CONTRACT)
+        elif local.cut == "loan":
+            add("Incompatible", "modeledHandoffSubjectTicketAndPhysicalIndexNeedRefinement", (281, 296),
+                related=_directed_sites("H", "writableReturn", 1, 4))
+        elif local.cut == "consumeLoan":
+            add("Unresolved", "matchHeadFrameAndLoanBeforeUniqueConsumption", (298, 304),
+                related=tuple(earlier.local.pointer for earlier in offers[2:5]))
+        elif local.cut == "stage":
+            add("OutsideProjection", "publicationSingleSelectionAndImportedState", (281, 296))
+        elif local.cut == "delete":
+            add("MissingHook", "actualDeleteResultAndUniqueBindingConsumption", (298, 312))
+        elif local.cut == "cleanup":
+            add("MissingHook", "drainAndJoinBeforeFreeOnStop", (88, 94), version=_CEREMONY_CONTRACT)
+        elif local.cut == "receipt":
+            add("OutsideProjection", "viewIntentBoundAndMissingReceiptOrdinal", (281, 296),
+                related=(_subsite(offer.tuple_site, "receiptOrdinal"),))
+            if c.suffix == "receiptCancelled":
+                add("Unresolved", "cancelledReceiptMatchesPriorInvalidationOfSameIntent", (379, 388),
+                    related=(offers[local.position - 1].local.pointer,))
+        if local.cut in _WORKER_EFFECTS:
+            add("MissingHook", "matchingCustodyAndCurrentFenceAtEffect", (298, 308))
+            add("Unresolved", "exactLocksImageClockAndReverseUnwindAtEffect", (120, 124),
+                version=_CEREMONY_CONTRACT)
+            add("Unresolved", "winningLossLatchAndLogoutPriority", (94, 94), version=_CEREMONY_CONTRACT)
+        _route_offer_gaps(c, offer, add)
+        _delivery_offer_gaps(c, offer, add)
+        if c.retry:
+            _retry_offer_gaps(offer, add)
+        if local.cut == "launch" and c.parent is not None:
+            add("Unresolved", "predecessorOverlapAndNewRequest", (137, 152),
+                related=(_case_site(f"/cases/{c.parent}"),))
+        if local.cut == "request" and c.parent is not None:
+            name = ("validatedOptionsPromptCallbackAndNewFinishRequest" if c.finish
+                    else "validatedFinishCookieTransportAndDistinctLaterIntent")
+            # A checked complete options parent ends at 13, a complete finish at 21.
+            parent_route = c.kind + "Options" if c.finish else (
+                "enrollFinish" if c.kind == "register" else "loginFinish")
+            parent_join = ("join", _CEREMONY, parent_route, c.algorithm, c.kind, "new", "complete")
+            parent_ref = "/joins/" + "~1".join(parent_join) + "/cutRefs/"
+            receipt = 13 if c.finish else 21
+            add("Unresolved", name, (143, 152),
+                related=(_case_site(f"/cases/{c.parent}"), _case_site(f"{parent_ref}{receipt}")))
+        materialized.append(replace(offer, obligations=tuple(gaps)))
     return tuple(materialized)
 
 
-def _local_gaps(c, use, offers, setup_sites, before, after, followup_sites):
-    """Place named obligations beside local offers that omit required events."""
-    gaps = []
-
-    def add(kind, name, site, span, position=None, related=()):
-        gaps.append(GapAt(use, site, position, kind, name, Span(_PLAN, *span), related))
-
-    add("Unresolved", "reachablePreparation", setup_sites[0], (143, 152),
-        related=(before,))
-    add("MissingHook", "documentDeliveryAndScrub", offers[1].local.pointer, (205, 206), 1)
-    for offer in offers:
-        actor, cut, value = offer.local.actor, offer.local.cut, offer.offered
-        site = offer.local.pointer
-        position = offer.local.position
-        if (actor, cut) == ("H", "loan"):
-            add("MissingHook", "parkSubmitTakeAndRealLease", site, (298, 304), position)
-        elif (actor, cut) == ("B", "consumeLoan"):
-            add("MissingExample", "uniqueLoanConsumption", site, (298, 304), position)
-        elif value == "refuseAfterLoss":
-            add("MissingHook", "winningLossAndUnwind", site, (344, 356), position)
-        elif (actor, cut) == ("H", "continuationLoan"):
-            add("MissingHook", "pendingConsumptionCollectionPollAndFreshLoan", site,
-                (344, 356), position)
-        elif (actor, cut) == ("H", "handback"):
-            add("MissingHook", "matchingCollectionAndCreditRelease", site, (306, 316), position)
-            add("Unresolved", "distinctFinalSettlementAfterCollection", site, (186, 191), position)
-        elif (actor, cut) == ("P", "cleanupRetry"):
-            add("Incompatible", "retryOwnerAndDifferentPartnerOrder", site, (359, 377), position)
-        elif (actor, cut) == ("V", "receipt"):
-            add("MissingHook", "independentReceiptAndCurrentCallback", site, (379, 396), position)
-        elif (actor, cut) == ("V", "subsequentRefusal"):
-            add("MissingHook", "independentRefusalProducer", site, (379, 396), position)
-    if c.variant == "unmapped":
-        add("Unspecified", "hashOldProvenance", offers[6].tuple_site, (325, 331), 6)
-    if c.parent is not None:
-        add("Unresolved", "predecessorOverlapAndNewRequest", offers[0].local.pointer,
-            (137, 150), 0, (before,))
-    add("Unresolved", "healthyControlAfterCleanup", followup_sites[0], (306, 316), related=(after,))
-    return tuple(gaps)
+def _local_gaps(use, offers, setup_sites, before, after, cleanup_sites, followup_sites):
+    setup = tuple(_anchor_gap(use, site, "Unresolved", "reachablePreparation", (143, 152),
+                              related=(before,)) for site in setup_sites)
+    external = Version(_INVENTORY + "external-cases.md", _EXTERNAL)
+    before_gap = _anchor_gap(use, before, "Unresolved", "fullBeforeSnapshot", (59, 84), version=external)
+    after_gap = _anchor_gap(use, after, "Unresolved", "fullAfterSnapshot", (59, 84), version=external)
+    cleanup = tuple(_anchor_gap(use, site, "MissingHook", "exactCleanupOccurrence", (306, 316),
+                                related=(after,)) for site in cleanup_sites)
+    followup = (_anchor_gap(use, followup_sites[0], "Unresolved", "healthyControlAfterCleanup",
+                            (306, 316), related=(after,)),)
+    followup += tuple(_anchor_gap(use, site, "Unresolved", "healthyControlOccurrence",
+                                  (306, 316), related=(after,)) for site in followup_sites[1:-1])
+    followup += (_anchor_gap(use, followup_sites[-1], "Unresolved", "healthyControlFinalState",
+                             (306, 316), related=(followup_sites[0],)),)
+    positions = tuple(gap for offer in offers for gap in offer.obligations)
+    return (*setup, before_gap, *positions, after_gap, *cleanup, *followup)
 
 
 _OPTIONS_SETUP = (
@@ -1277,7 +1594,7 @@ def _segment(section, c, parent, use):
     _check_route_dispatch(c, observation, dispatch, use)
     step_index, steps = _entry(section, tables["stepRows"], "stepRows", 1476, row[6], n, use=use)
     offers = _check_offers(c, steps, join["cutRefs"], use, step_index, input_site, expectation_site)
-    gaps = _local_gaps(c, use, offers, setup_sites, before, after, followup_sites)
+    gaps = _local_gaps(use, offers, setup_sites, before, after, cleanup_sites, followup_sites)
     return Segment(use, case, parent, setup_sites, before, offers, after,
                    cleanup_sites, followup_sites, deficit_sites, gaps)
 
@@ -1377,10 +1694,15 @@ def _worlds(section):
             parent = joins[depth + 1] if c.parent is not None else None
             segments.append(_segment(section, c, parent, Use(joins[0], joins[:depth + 1])))
         world = World(root.case, tuple(segments))
-        worlds.append(world)
         conflict = _chronology(section, world, root)
         if conflict is not None:
             conflicts.append(conflict)
+            child = world.segments[-1]
+            gap = GapAt(conflict.use, conflict.next_before, None, "Chronology", "counterKConflict",
+                        conflict.authority, (conflict.previous_after, conflict.next_after))
+            child = replace(child, gaps=(*child.gaps, gap))
+            world = replace(world, segments=(*world.segments[:-1], child))
+        worlds.append(world)
     occurrences = Counter(len(world.segments) for world in worlds)
     local = [offer for world in worlds for offer in world.segments[-1].steps]
     inherited = Counter(len(segment.steps) for world in worlds for segment in world.segments[:-1])
