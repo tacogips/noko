@@ -173,13 +173,13 @@ def plan(name, text):
 def register(f, name, value):
     path = f.cwd / "definition.json"
     put(path, json.dumps(plan(name, value)))
-    f.call("workflow", "register", path)
+    f.call("workflow", "register", path.name)
 
 
 def update(f, name, value):
     path = f.cwd / "definition.json"
     put(path, json.dumps(plan(name, value)))
-    f.call("workflow", "update", name, path)
+    f.call("workflow", "update", name, path.name)
 
 
 def workflow_cases(f, other):
