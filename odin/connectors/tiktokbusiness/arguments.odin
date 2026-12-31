@@ -16,6 +16,7 @@ Command :: struct {
 	id: spec.ID,
 	mode: Mode,
 	account, app_account, input, file_grant: string,
+	grant, app_grant: string,
 	operands: spec.Operands,
 	approval: fx.Approval,
 	snapshot, step, confirm_status: string,
@@ -113,12 +114,12 @@ parse :: proc(args: []string, scratch: mem.Allocator) -> (Command, bool) {
 	if !spec.alias_valid(v[.Account]) || v[.Grant] != row.name ||
 	   (.API_Version in seen && v[.API_Version] != spec.API_VERSION) {return {}, false}
 	seen -= {.Account, .Grant, .API_Version}
-	cmd := Command{id = id, account = v[.Account]}
+	cmd := Command{id = id, account = v[.Account], grant = v[.Grant]}
 	if .Related in seen {
 		name, separator, account := strings.partition(v[.Related], "@")
 		if id != .Advertisers_List || name != row.name || separator == "" ||
 		   !spec.alias_valid(account) || account == cmd.account {return {}, false}
-		cmd.app_account = account
+		cmd.app_account, cmd.app_grant = account, name
 		seen -= {.Related}
 	}
 	if id == .Advertisers_List && cmd.app_account == "" {return {}, false}

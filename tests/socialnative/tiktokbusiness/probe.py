@@ -129,6 +129,10 @@ def run_probe(driver, root, ca, server, noko=None):
         assert json.loads(query.pop("fields")[0]) == expected_fields
         assert json.loads(query.pop("filtering")[0]) == {field: ["456"]}
         assert query == {"advertiser_id": ["123"], "page": ["1"], "page_size": ["1"]}
+    assert invoke("standalone", "ads.list", "--account", "br", "--grant", "campaigns.list",
+                  "--advertiser-id", "123")[0] == "Invalid 0 false"
+    assert invoke("standalone", "ads.list", "--account", "bw", "--grant", "ads.list",
+                  "--advertiser-id", "123")[0] == "Denied 0 false"
     assert read("ads.list", "--advertiser-id", "123", "--ids", "456,456")[0] == "Invalid 0 false"
     assert read("ads.list", "--request", '{"advertiser_id":"123","advertiser_id":"999"}')[0] == "Invalid 0 false"
     assert read("ads.list", "--request", '{"advertiser_id":"123"}', "--advertiser-id", "123")[0] == "Invalid 0 false"
@@ -211,9 +215,16 @@ def run_probe(driver, root, ca, server, noko=None):
         reopened = invoke("standalone", operation, "--account", "bw", "--grant", operation,
                           "--status", details["intent"])
         assert reopened[0].startswith("Unknown 0 "), reopened
+        blocked = invoke("standalone", *args, "--plan", "--after-receipt", details["intent"])
+        assert blocked[0] == "Invalid 0 false", blocked
         new_args, new_details = approved(operation, resource, status="ENABLE")
         assert apply(new_args, new_details, assertion="ENABLE")[0].startswith("Unknown 0 ")
         assert not seen()
+
+    expired, expired_review = approved(operation, "461")
+    assert apply(expired, expired_review, now=NOW+300)[0] == "Unsent 0 false"
+    assert apply(expired, expired_review, now=NOW-1)[0] == "Unsent 0 false"
+    assert not seen()
 
     # A read transient is retryable. Mutation loss above never reissues the POST.
     reply({"list": [], "page_info": {"page": 1, "page_size": 100, "total_page": 0, "total_number": 0}})

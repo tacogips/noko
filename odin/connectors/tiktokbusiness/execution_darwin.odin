@@ -107,7 +107,8 @@ need :: proc(command: Command, advertiser, root: string, kind: sa.Credential_Kin
 	row := spec.get(command.id)
 	right := sa.Right{sa.Operation(row.id), row.name}
 	account := command.account if kind == .Bearer else command.app_account
-	return {profile(row.role), .TikTok, kind, account, right, right, advertiser, root,
+	granted := sa.Right{sa.Operation(row.id), command.grant if kind == .Bearer else command.app_grant}
+	return {profile(row.role), .TikTok, kind, account, right, granted, advertiser, root,
 		{spec.INPUT_LIMIT, spec.BODY_LIMIT, spec.INPUT_LIMIT if root != "" else 0, spec.ATTEMPTS, 120}}
 }
 
@@ -173,6 +174,11 @@ prepare :: proc(c: ^Call, host: ^Host, request: Request, target: string, allocat
                 metadata_only := false) -> bool {
 	if host == nil || host.auth == nil || host.auth.now == nil {return false}
 	c.command, c.host, c.metadata_only, c.launch = request.command, host, metadata_only, request.launch
+	if c.command.grant != spec.get(c.command.id).name ||
+	   (c.command.id == .Advertisers_List && c.command.app_grant != c.command.grant) ||
+	   (c.command.id != .Advertisers_List && (c.command.app_account != "" || c.command.app_grant != "")) {
+		return false
+	}
 	c.advertiser, c.page = target_page(c.command.operands)
 	if target != "" {c.advertiser = target}
 	root := ""
@@ -372,7 +378,7 @@ patterns :: proc(c: ^Call, scratch: []u8) -> bool {
 run :: proc(host: ^Host, request: Request, out: []u8, allocator: mem.Allocator) -> (int, fx.Outcome) {
 	command := request.command
 	row := spec.get(command.id)
-	if len(out) < 512 || row.id == .Invalid || !spec.alias_valid(command.account) ||
+	if len(out) < 512 || row.id == .Invalid || command.grant != row.name || !spec.alias_valid(command.account) ||
 	   command.mode == .Apply && (command.confirm_status == "" || command.confirm_status != update_value(command.operands).status) ||
 	   command.mode != .Apply && command.confirm_status != "" || command.input != command.file_grant ||
 	   (command.input != "" && (command.id != .Reports_Integrated || command.mode != .Read)) ||
@@ -480,6 +486,7 @@ render_receipt :: proc(out: []u8, receipt: fx.Outcome) -> int {
 load_report :: proc(c: ^Call, a: mem.Allocator) -> bool {
 	view, typed := c.command.operands.(spec.Report_File)
 	if !typed || view.file.path != c.command.input || !spec.decimal_id(view.advertiser) ||
+	   (view.file.length == 0) != (view.file.sha256 == {}) || view.file.length > spec.INPUT_LIMIT ||
 	   !authorize(c, {point = .Read, access = c.access, file_path = c.command.input}) {return false}
 	bytes, ok := read_private(c.host.input_root, c.command.input, a)
 	if !ok {return false}
@@ -506,7 +513,8 @@ load_report :: proc(c: ^Call, a: mem.Allocator) -> bool {
 // a workflow result.
 bind_saved :: proc(host: ^Host, request: Request, fresh: bool, a: mem.Allocator) -> (fx.Digest, bool) {
 	command := request.command
-	if request.preview == {} || spec.validate(command.id, command.operands) != .Ok ||
+	if request.preview == {} || command.grant != spec.get(command.id).name ||
+	   spec.validate(command.id, command.operands) != .Ok ||
 	   command.input != command.file_grant {return {}, false}
 	c: Call
 	defer close_call(&c)

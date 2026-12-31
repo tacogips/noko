@@ -49,8 +49,10 @@ tiktokbusiness_preview_digest :: proc(input: rh.Native_Connector_Preview) -> ([3
 tiktokbusiness_view_command :: proc(view: fp.TikTok_Business_View, grant: ^rh.TikTok_Business_Grant, preview: bool) -> (tt.Command, bool) {
 	if !rh.tiktokbusiness_workflow_rights(view, grant, preview) {return {}, false}
 	row := spec.get(view.operation)
-	cmd := tt.Command{id = view.operation, account = view.account, operands = view.operands, mode = .Read}
-	if grant.rights.related_count == 1 {cmd.app_account = grant.rights.related[0].account}
+	cmd := tt.Command{id = view.operation, account = view.account, grant = row.name, operands = view.operands, mode = .Read}
+	if grant.rights.related_count == 1 {
+		cmd.app_account, cmd.app_grant = grant.rights.related[0].account, grant.rights.related[0].operation
+	}
 	if grant.rights.read.count == 1 {cmd.input, cmd.file_grant = grant.rights.read.paths[0], grant.rights.read.paths[0]}
 	if row.role == .Writer {
 		cmd.mode = .Preview if preview else .Apply
