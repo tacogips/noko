@@ -529,3 +529,37 @@ The [approval protocol](desktop-image-approval-protocol.md) is a design
 for a separate model. This evidence gives no verdict on that protocol,
 independent readback, supervised tool execution, active authorization,
 binary-only installation, signing or the final integration suite.
+
+## External manifest reader and private stage observation on 2027-01-01
+
+The [standalone byte decoder](companion-manifest-decoder.md) and its
+external importer at `d3d995945` passed seven test procedures, including
+three frozen manifests, all truncations, refusal classes, live borrowed
+spans and calls with both allocators set to panic (`kitdecoder3.log`).
+The Apple rows are a proper prefix of the Both rows. Relabelling Apple
+as Both reaches EOF before libexec. The test now requires Missing there
+and Path for the other two selection mismatches. All three still refuse.
+The original expectation and failure remain in `kitdecoder2.log`.
+The ten frozen oracle tests at `62a0a892c` were reused by exact blob
+identity (`hfixture-t3.log`, `kitprivate3.log`). External access to
+valid_hex failed as required. Only the importer and companion package
+appear in the dependency inventory (`kitdeps3.log`). All seven source
+files matched review (`kitjoin68a.log`). The publication counterexample,
+trust decisions, matching, installation and launch gates remain open.
+
+The supervised Darwin child initially lost live byte counts in a legacy
+cancellation callback. The unchanged test observed Timeout in place of
+Cancelled at `4abbf811e` (`imchild1.log`). Publishing counts during
+capture restored that observation. All 37 local tests passed at
+`4c0cd762c` and 38 after integration at `b613fc04b` (`imchild2.log`,
+`ilocal68a.log`, `icustjoin68a.log`).
+
+The independent unsigned readback and callback composition at `44c4817c6`
+passed all 80 native tests, including the deliberate stop after private
+copy. Integration at `b1a897009` matched both files, kept the dependency
+closure and passed all 80 with the updated delivery code (`imwalk67a.log`,
+`imwalk68.log`, `imjoin68.log`). Safety reported zero findings in 3,844
+files and seven passing controls. Check modes passed for 1,588 commands
+in 1,140 files (`safety68b.log`, `modes68b.log`). The [creation evidence
+design](desktop-image-creation-evidence.md) records the missing continuity
+guarantees across processes. No real image production or signing ran.
