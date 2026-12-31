@@ -425,10 +425,11 @@ check modes, migration ledger, default and release web gates and independent
 reviews. Full suite once at final integration. Dependent work stays blocked.
 No checks run for this design.
 
-## Addendum for the two pinned inputs
+## Addendum for historical timing and ceremony dispatch
 
-**Invariant.** Every noninteger numeric token has exactly one approved
-historical site and spelling. No such token can enter a semantic value.
+**Invariant.** For each pinned JSON version, the noninteger numeric
+tokens match its approved historical sites and spellings one for one.
+No such token can enter a semantic value.
 Every dispatch field has exactly the reviewed value at its own observation,
 including an explicit unresolved value where required. Neither preservation
 check can discharge an obligation.
@@ -456,39 +457,71 @@ and comparisons, with brackets denoting ordered tuples.
 TimingToken = (ascii: bytes)                       # nominal, no numeric interface
 Timing = (site: Site, token: TimingToken)
 Directed = (tree: DirectedObject, history: [Timing])
+Layout = (tree: LayoutObject, history: [Timing])
 Count = (value: u32)
 BaselineOpen = ()                                 # distinct nominal tag
 Dispatch = [(column: DispatchColumn, value: Count | BaselineOpen)]
 _decode_directed(raw: bytes) -> Directed
+_decode_layout(raw: bytes) -> Layout
 _check_dispatch(entry: Index, at: Site, actual: object,
                 coordinate: _Coordinate | None, use: Use | None) -> Dispatch
 ```
 
-Both callers use the same helpers after _read_pins. Fail by _Mismatch
-with the existing Invalid boundary. The call owns the decoded tree,
+After _read_pins, both _compare_pinned and PinnedControls.setUpClass use
+_decode_directed for raw[_ADVERSARIAL] and _decode_layout for
+raw[_MODEL_LAYOUT]. Each helper fixes its own Version and site table.
+Pass the validated trees in that order to _first_ledger. Keep the histories
+private and separate. Fail by _Mismatch with the existing Invalid
+boundary. The call owns the decoded trees,
 tokens, tuples and indexes, borrowed by comparisons only. Tests may
 retain their own validated snapshot through the control suite and use
 private overlays. No mutable shared edits, published tokens or raw
-diagnostics. DirectedObject is the original object tree with opaque
-leaves only at the following sites. Only strictly typed semantic subtrees
+diagnostics. DirectedObject and LayoutObject retain their original trees
+with opaque leaves only at the following sites. Only strictly typed semantic subtrees
 feed witness comparisons. No token in Value, Fact, pointer arithmetic,
 counts, bounds, verdicts, evidence keys, gap resolution or output.
 
 ### Historical token transcription
 
-Only `tests/browser_account/inventory/adversarial.json` at
-`1ec4e094a202a0b5905b5387f5df1088056732b1`, 863,949 bytes, SHA-256
-`077845d3cf7d7b6182115d3f67b7957b4c9d99947131b7250973c15da405a0b2`.
-Keep _decode unchanged for ordinary inputs. In the directed decoder
-use the same strict UTF-8, object, duplicate, integer and constant rules.
+The independent census in `bcall75.log` covers all four signed-off JSON
+artifacts. It records 77 tokens in adversarial.json, one in models.json
+and zero each in cases.json and joins.json. Keep _decode unchanged for
+cases.json, joins.json and all ordinary inputs, including rejection of
+every noninteger token. Retain both canonical comparisons. Never read
+the log as checker input or derive expected sites from supplied bytes.
+
+Only the directed and layout decoders capture timing tokens. Both retain
+the same strict UTF-8, object, duplicate, integer and constant rules.
 Use the JSON parse_float callback solely to capture the original ASCII
 token as TimingToken before conversion. Never parse to float, Decimal,
 a scaled integer or a semantic string. Never normalize or reserialize.
-Walk the entire tree including arrays, unused branches and assetControls
-with exact typed path components and RFC6901 escaping. Require a bijection
-with the following 77 versioned object paths and exact bytes, including
-repeated spellings at distinct paths. Reject missing, duplicate, extra,
-moved or retyped leaves. An array cannot stand in for an object.
+Walk each entire tree including arrays, unused branches and assetControls
+with exact typed path components and RFC6901 escaping. Reject missing,
+duplicate, extra, moved or retyped leaves. Objects and arrays cannot
+substitute for each other. Match each version separately even when the
+same spelling occurs in both.
+
+#### Model layout
+
+`tests/browser_account/inventory/models.json` at
+`754fd57cd8c028a9769308f3c1349f7dd767082f`, 230,146 bytes, SHA-256
+`8c314c0c385a1b0d509c0b98573f8e8dc61be13cf4fbcc3f5d75585ffa386f89`.
+Require exactly one TimingToken with ASCII bytes `180.885` at
+`/models/2/historicalReferences/verificationElapsedSeconds`.
+The root member `models` is an array. Its zero-based element 2 must be
+the object with key field `B`, and `historicalReferences` must be an
+object. Reject every other noninteger token anywhere in this version.
+Keep the timeout's recorded state count null, exit 1 and verdict
+`no verdict`. Its elapsed time cannot resolve the timeout or supply
+a model input, comparison leaf or verification result.
+
+#### Adversarial observations
+
+`tests/browser_account/inventory/adversarial.json` at
+`1ec4e094a202a0b5905b5387f5df1088056732b1`, 863,949 bytes, SHA-256
+`077845d3cf7d7b6182115d3f67b7957b4c9d99947131b7250973c15da405a0b2`.
+Require a bijection with the following 77 versioned object paths and
+exact bytes, including repeated spellings at distinct paths.
 
 Substitute each literal name for N in its group's path. Each adjacent
 number is the required token spelling.
@@ -534,6 +567,8 @@ V  1.355  2.086   1.485    1.667  -      4.545   34.623
 H  1.52   2.042   1.313    1.485  1.528  6.236   38.483
 P  1.574  2.692   1.571    1.872  -      4.894   111.673
 ```
+
+#### Shared numeric restrictions
 
 Reject unexpected numbers anywhere. No suffix match, generic metadata
 exemption or check-step exemption. Reject exponents, nonfinite constants,
@@ -645,12 +680,22 @@ an open dispatch field. Other families retain their own schemas.
 ### Additional controls and remaining refusal
 
 Coordinator retains the outer size and digest negatives. Inside the same
-private comparisons after pin validation, check all 77 pairs and perturb
+private comparisons after pin validation, check all 77 adversarial pairs and perturb
 each spelling separately. Include 3.360, exponent, quoted and integer
 substitutions, swapped sites, omission, duplicate key, extra token under
 an unused array, and a token in a semantic input. Require number for
 token mismatch, duplicateKey for duplicates and existing syntax and
 leaf failures at their own boundaries. Retain ordinary decoder negatives.
+
+Independently assert the singleton layout history with its exact Site and
+bytes. In separate private layout controls change `180.885` to `180.886`,
+`180.8850` or `180885e-3`, omit the member, substitute integer `180` or
+string `"180.885"`, move it to another model, or leave it intact and
+add a second token under another model or in a semantic leaf. Reject an
+object keyed by `"2"` in place of the array and a duplicate timing key.
+Apply the same diagnostic rules above. Keep the adversarial history
+unchanged throughout. Require `number` for the bare token `180.885` in
+either cases.json or joins.json.
 
 Require dispatchColumns on column reorder, dispatchIndex on a valid but
 wrong selection (including 87 versus 98), dispatch on shape or value
