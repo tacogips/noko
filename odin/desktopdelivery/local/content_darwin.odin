@@ -208,21 +208,47 @@ load_components :: proc(path: string, check: ^Read_Progress_Check, $checked: boo
 	}
 	rest := path[1:]
 	if rest[len(rest)-1] == '/' do return content_reject(check, checked, .Image)
+	// The byte distance belongs to this pass. A unit block can end
+	// without resetting it, and a byte cut can end inside a leaf.
+	until_poll := CONTENT_POLL_BYTES
+	scanned := 0
 	for len(rest) != 0 {
 		if !content_tick(check, checked, 1) do return false
 		for _ in 0..<CONTENT_BLOCK_COMPONENTS {
 			// valid_leaf rejects lengths above 255. Search just far enough
 			// to accept a delimiter immediately after a maximum-size leaf.
-			end := strings.index_byte(rest[:min(len(rest), 256)], '/')
+			span := min(len(rest), 256)
+			when checked do span = min(span, scanned + until_poll)
+			end := strings.index_byte(rest[scanned:span], '/')
 			if end < 0 {
-				if !valid_leaf(rest) do return content_reject(check, checked, .Image)
-				rest = ""
-				break
+				when checked {
+					if span < len(rest) && span < 256 {
+						// The cut fell inside this leaf. Keep its start for
+						// validation and resume the delimiter search at the cut.
+						scanned = span
+						until_poll = 0
+						break
+					}
+				}
+				end = len(rest)
+			} else {
+				end += scanned
 			}
 			if !valid_leaf(rest[:end]) do return content_reject(check, checked, .Image)
-			rest = rest[end+1:]
+			consumed := end
+			if end < len(rest) do consumed += 1 // Include the separator.
+			rest = rest[consumed:]
+			when checked {
+				until_poll -= consumed - scanned
+				scanned = 0
+				if until_poll == 0 do break
+			}
+			if len(rest) == 0 do break
 		}
-		if !content_tick(check, checked, 0) do return false
+		if !content_tick(check, checked, 0, until_poll == 0) do return false
+		when checked {
+			if until_poll == 0 do until_poll = CONTENT_POLL_BYTES
+		}
 	}
 	return true
 }

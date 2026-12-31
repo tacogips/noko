@@ -17,7 +17,7 @@ Progress_Event :: struct {
 
 @(private = "file")
 Progress_Trace :: struct {
-	events: [512]Progress_Event,
+	events: [2304]Progress_Event,
 	count, deny_at: int,
 	deny: dd.Error,
 }
@@ -248,6 +248,102 @@ read_progress_image_component_cut_and_path_parity :: proc(t: ^testing.T) {
 		testing.expect_value(t, ok, test.valid)
 		testing.expect_value(t, ok, release_valid_image(bytes))
 		testing.expect_value(t, err, ok ? dd.Error.None : dd.Error.Image)
+	}
+}
+
+@(test)
+read_progress_image_component_byte_cuts :: proc(t: ^testing.T) {
+	CUT :: 16*1024*1024
+	NAME_OFFSET :: 112
+	Byte_Case :: struct {
+		path_bytes, ticks, component_entry: int,
+		forced: []int,
+	}
+	// Forced ticks are ordered by pass: packaging name, packaging library,
+	// delivery path, and delivery components. Each entry is one-based.
+	for test in ([?]Byte_Case{
+		{CUT+1, 1121, 605, {39, 555, 602, 1118}},
+		{2*CUT+3, 2215, 1183, {39, 71, 587, 1101, 1148, 1180, 1696, 2210}},
+	}) {
+		command_size := (24 + test.path_bytes + 1 + 7) / 8 * 8
+		out, allocated := make([]u8, 108+command_size)
+		if !testing.expect(t, allocated == nil) do return
+		defer delete(out)
+		bytes := progress_test_library_image(t, out, "", command_size)
+		if !testing.expect_value(t, len(bytes), 108+command_size) do return
+		path := bytes[NAME_OFFSET:][:test.path_bytes]
+		for &c in path do c = 'a'
+		copy(path, "/usr/lib/")
+		// The component pass starts after the leading slash. Account for
+		// 8 prefix bytes, 248 bytes in one leaf with its slash, then 256
+		// bytes per leaf with its slash. The first cut occurs after 65538
+		// leaves, inside a 256-leaf work block.
+		for at := 256; at < len(path); at += 256 do path[at] = '/'
+		if len(path) == CUT+1 {
+			// Finish on the cut with a valid one-byte final leaf.
+			path[CUT-1], path[CUT] = '/', 'a'
+		} else {
+			// Keep the first cut on its slash. The second cut lands one
+			// byte into the last leaf, which continues after the callback.
+			path[2*CUT-1], path[2*CUT] = '/', 'a'
+		}
+		testing.expect_value(t, bytes[NAME_OFFSET+len(path)], u8(0))
+
+		// A frozen clock never triggers a time poll. Count every entry
+		// across all nested passes to rule out reaching the unit limit.
+		trace: Progress_Trace
+		ok, err := release_valid_image_checked(bytes, progress_test_binding(&trace))
+		if !testing.expect(t, ok && err == .None && release_valid_image(bytes)) do return
+		if !testing.expect_value(t, trace.count, test.ticks) do return
+		units: u64
+		forced := 0
+		for event, i in trace.events[:trace.count] {
+			units += event.units
+			if event.force {
+				if !testing.expect(t, forced < len(test.forced)) do return
+				testing.expect_value(t, i+1, test.forced[forced])
+				testing.expect_value(t, event.units, u64(0))
+				forced += 1
+			}
+		}
+		if !testing.expect_value(t, forced, len(test.forced)) do return
+		testing.expect(t, units < 4096)
+		first_cut := test.component_entry + 2*257 - 1
+		last_cut := test.forced[len(test.forced)-1]
+		testing.expect_value(t, trace.events[test.component_entry-1], Progress_Event{1, false})
+		testing.expect_value(t, trace.events[first_cut-1], Progress_Event{0, true})
+		testing.expect_value(t, trace.events[last_cut], Progress_Event{len(path) > CUT+1 ? u64(1) : u64(0), false})
+
+		trace = {deny_at = last_cut, deny = .Authority}
+		ok, err = release_valid_image_checked(bytes, progress_test_binding(&trace))
+		testing.expect(t, !ok && err == .Authority)
+		testing.expect_value(t, trace.count, last_cut)
+
+		// A dot leaf ending on the first cut must suppress the forced
+		// return tick. Packaging accepts dot and the path pass accepts its bytes.
+		if len(path) == CUT+1 {
+			path[CUT] = '.'
+		} else {
+			path[CUT-2], path[CUT-1] = '/', '.'
+		}
+		trace = {deny_at = first_cut, deny = .Timeout}
+		ok, err = release_valid_image_checked(bytes, progress_test_binding(&trace))
+		testing.expect(t, !ok && err == .Image && !release_valid_image(bytes))
+		testing.expect_value(t, trace.count, first_cut-1)
+
+		if len(path) > CUT+1 {
+			path[CUT-2], path[CUT-1] = 'a', 'a'
+			path[CUT+1], path[CUT+2] = '.', '/'
+			trace = {deny_at = first_cut+2, deny = .Timeout}
+			ok, err = release_valid_image_checked(bytes, progress_test_binding(&trace))
+			testing.expect(t, !ok && err == .Image && !release_valid_image(bytes))
+			testing.expect_value(t, trace.count, first_cut+1)
+			testing.expect_value(t, trace.events[first_cut-1], Progress_Event{0, true})
+			trace = {deny_at = first_cut, deny = .Cancelled}
+			ok, err = release_valid_image_checked(bytes, progress_test_binding(&trace))
+			testing.expect(t, !ok && err == .Cancelled)
+			testing.expect_value(t, trace.count, first_cut)
+		}
 	}
 }
 
