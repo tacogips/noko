@@ -11,6 +11,8 @@ import local "../../../../odin/desktopdelivery/local"
 foreign import fixture_libc "system:c"
 @(default_calling_convention = "c")
 foreign fixture_libc {
+	@(private, link_name = "flistxattr")
+	list_xattr :: proc(fd: i32, list: rawptr, size: uint, flags: i32) -> int ---
 	@(private, link_name = "fgetxattr")
 	get_xattr :: proc(fd: i32, name: cstring, value: rawptr, size: uint, position: u32, flags: i32) -> int ---
 	@(private, link_name = "fsetxattr")
@@ -51,9 +53,13 @@ Fixture :: struct {
 	root: local.Root,
 	root_id: dd.Root_ID,
 	creation: local.Stage_Creation,
+	install_review: dd.Digest,
 	leased: bool,
+	control_created, pending_created, candidate_created: dd.Root_ID,
+	members_created: [dd.BUNDLE_MEMBER_COUNT]dd.Root_ID,
 	acquires, releases, consumes, inspected, controls, pendings, candidates, members: int,
 	stop, seen_stop: dd.Slot,
+	stop_receipt, seen_receipt: dd.ID,
 	used_nonces: [256]bool,
 	problem: dd.Error,
 }
@@ -229,18 +235,39 @@ inspect :: proc(root: ^local.Root, slot: dd.Slot, pin: dd.Bundle_Pin, _: mem.All
 @(private)
 created :: proc(user: rawptr, kind: local.Install_Creation, fd: posix.FD) {
 	f := (^Fixture)(user)
-	if !f.leased || fd_identity(fd) == {} do f.problem = .Identity
+	id := fd_identity(fd)
+	if !f.leased || id == {} do f.problem = .Identity
 	switch kind {
-	case .Control: f.controls += 1
-	case .Pending: f.pendings += 1
-	case .Candidate: f.candidates += 1
-	case .Member: f.members += 1
+	case .Control:
+		f.controls += 1
+		f.control_created = id
+	case .Pending:
+		f.pendings += 1
+		f.pending_created = id
+	case .Candidate:
+		f.candidates += 1
+		f.candidate_created = id
+	case .Member:
+		if f.members < len(f.members_created) do f.members_created[f.members] = id
+		f.members += 1
 	}
 }
 
 @(private)
 cancelled :: proc(user: rawptr) -> bool {
 	f := (^Fixture)(user)
+	if f.stop_receipt != {} {
+		state: Record_Bytes
+		if !read_record(f, &state) {
+			f.problem = .IO
+			return true
+		}
+		receipt := string(state.data[RECORD_RECEIPT:RECORD_RECEIPT + len(dd.ID{})])
+		if receipt == string(f.stop_receipt[:]) {
+			f.seen_receipt = f.stop_receipt
+			return true
+		}
+	}
 	if f.stop == .None do return false
 	inode, err := named_inode(f.install_fd, local.slot_leaf(f.stop))
 	if err != .None do f.problem = err
