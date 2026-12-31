@@ -352,3 +352,23 @@ rows of the 141-row histories at the same index. Each short history had
 seven dispatched cuts. The longer histories had twelve. This census
 establishes neither their correspondence to the logical words nor native
 replay. No model was rerun. Both exhaustive searches still have no verdict.
+
+## Seeded expiry histories on 2027-01-01
+
+The independent diagnostic at `29fbaf4357254b30b81d8cd10bc64de5e0f2a57b`
+passed fourteen controls (`hseed1.log`). It matched all four separate
+inventories to the two historical words, with 1,000 occurrences per lane
+and exactly one reverse match per sample. It compared each short recording
+through its seven actual cuts and each long recording through all twelve.
+There was no inferred suffix, missing occurrence or observed difference.
+
+The complete local row index (`htag2.ndjson`, SHA-256
+`626d784a79b230b08c2c3b43cddd7bd36493acccbc4a964ba25ca0059b1184be`)
+records the original paths and hashes. The reader exited zero
+(`hseed2.log`). An independent comparison with the original file census
+confirmed 404,000 rows, 38,000 dispatched cuts, 366,000 hidden transitions,
+and 122,000 overlapping rows across 2,000 positional pairs
+(`hpre1.log`, `hseed3.log`). The reviewed reader and test are unchanged
+at `7934181c1`. No new Lean or Quint check ran. The original exhaustive
+checks still have no verdict. Current native observation, cross-wire
+acceptance and final integration stay open.
