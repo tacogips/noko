@@ -78,11 +78,7 @@ watch_suffix_prepare :: proc(s: ^Session, row: Watch_Settlement) -> ^Watch_Linea
 	key := row.key
 	line := watch_line(f, key.ticket)
 	if line == nil || line.key != key || line.suffix_settled {return nil}
-	found := false
-	for i in 0 ..< s.head.terminal.uncertain_count {
-		if s.head.terminal.uncertain[i] == key {found = true; break}
-	}
-	if !found {return nil}
+	if !watch_frozen_outstanding(s, key) {return nil}
 	result := rc.replay_watch_input(&line.engine, &f.next, s.head, {
 		request = {id = line.engine.revision + 1, op = .Usage, key = key, cost = row.cost},
 		sample = {now_ms = line.engine.last_ms}, route = f.route,
@@ -156,27 +152,33 @@ watch_terminal_drain :: proc(s: ^Session) -> bool {
 	fr.effect_pool_request_stop(s.pool)
 	for slot, i in s.slots {
 		if !slot.in_use {continue}
-		job, env := slot.job, slot.env
+		job := slot.job
+		joined := watch_join_stamp(s, i)
 		live := &s.watch.live[i]
-		bound := job != nil && fr.job_token(job) == live.token && env.owner_token == s.token &&
-		         env.slot_generation == env.dispatch_revision
 		fr.effect_pool_join(s.pool, job)
 		s.slots[i] = {}
-		if bound && !watch_frozen_account(s, job, env.key, live) {return false}
+		if !watch_frozen_account(s, job, joined, live) {return false}
 	}
 	return true
 }
 
 @(private)
-watch_frozen_account :: proc(s: ^Session, job: ^fr.Job, key: rs.Key, live: ^Watch_Live) -> bool {
-	if !live.started || live.nudge != 0 || !is_terminal(s) {return true}
-	if line := watch_line(s.watch.current, key.ticket); line == nil || line.key != key || line.suffix_settled {return true}
+watch_frozen_account :: proc(s: ^Session, job: ^fr.Job, joined: Watch_Joined, live: ^Watch_Live) -> bool {
+	key := joined.env.key
+	if job == nil || !watch_join_bound(s, joined, live) || !live.started || live.nudge != 0 ||
+	   !watch_frozen_outstanding(s, key) {return true}
+	line := watch_line(s.watch.current, key.ticket)
+	if line == nil || line.key != key || line.epoch != joined.env.dispatch_revision || line.suffix_settled {return true}
+	a := mon_attempt(&line.engine, key)
+	if a < 0 || line.engine.attempts[a].usage != .Pending {return true}
 	mapped := rp.map_job(job.scalars)
+	evidence := rp.job_scalars(job.scalars)
+	watch_project_interruption(s, job, joined, live, true, &evidence, &mapped)
 	if mapped.effects != .None_Outstanding {return true}
 	cost, verdict := watch_joined_cost(s, job, key, mapped, false)
 	if verdict == .Bad_Cost {set_store_error(s.out, .Corrupt, .Validate); return false}
 	if verdict != .Settle {return true}
-	row := Watch_Settlement{key = key, cost = cost, evidence = rp.job_scalars(job.scalars)}
+	row := Watch_Settlement{key = key, cost = cost, evidence = evidence}
 	if reason := watch_suffix_select(s, row); reason != .None {
 		set_store_error(s.out, reason, .Acknowledge)
 		return false

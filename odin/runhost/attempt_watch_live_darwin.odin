@@ -30,7 +30,7 @@ Watch_Live :: struct {
 	mail: Watch_Mailbox,
 	token, producer_seq, pending_progress, next_tick, due_ms, expiry: u64,
 	nudge: u32,
-	started, fenced: bool,
+	started, fenced, stop_requested, delivery_unknown: bool,
 }
 
 @(private)
@@ -149,7 +149,8 @@ watch_fence_slot :: proc(s: ^Session, i: int) {
 	sync.mutex_lock(&live.mail.mutex)
 	live.mail.revoked = true
 	sync.mutex_unlock(&live.mail.mutex)
-	_ = fr.effect_pool_stop_job(s.pool, s.slots[i].job, live.token, min(s.watch.input.policy.check_ms, PROGRESS_DRAIN_CAP_MS))
+	live.stop_requested = fr.effect_pool_stop_job(s.pool, s.slots[i].job, live.token,
+	                                             min(s.watch.input.policy.check_ms, PROGRESS_DRAIN_CAP_MS)) == .Applied
 }
 
 @(private)
@@ -157,7 +158,9 @@ watch_slot_matches :: proc(s: ^Session, i: int) -> bool {
 	slot := &s.slots[i]
 	live := &s.watch.live[i]
 	if !slot.in_use || slot.job == nil || live.token == 0 ||
-	   fr.job_token(slot.job) != live.token || slot.env.owner_token != s.token {return false}
+	   fr.job_token(slot.job) != live.token || slot.env.owner_token != s.token ||
+	   slot.env.slot_generation != slot.env.dispatch_revision || slot.right.slot_generation != slot.env.slot_generation ||
+	   slot.right.owner_token != slot.env.owner_token {return false}
 	view := Slot{
 		generation = slot.env.slot_generation, owner_token = s.token,
 		right = slot.right, reply_outstanding = true, in_use = true,

@@ -206,7 +206,8 @@ watch_fold_keyed :: proc(f: ^Watch_Fold, before: ^rs.Workspace, r: rs.Record, c:
 		assembly := input.assembly
 		parent := line.assembly if line.engine.next == .Handover else st.Digest{}
 		if input.parent_input != parent || (line.engine.next == .Handover && parent == {}) {return false}
-		if assembly.hash == {} || req.input_rev != receipt_get_le(assembly.hash[:8]) | 1 ||
+		if assembly.hash == {} || req.final_bytes != u64(assembly.size) ||
+		   req.input_rev != receipt_get_le(assembly.hash[:8]) | 1 ||
 		   req.auth != watch_auth(f.route, before.revision, before.header.limit, req, c.key, req.input_rev) {return false}
 	} else if req.op == .Tick && input.session.state == .Live_Conversational {
 		a := mon_attempt(&line.engine, c.key)
@@ -235,6 +236,7 @@ watch_fold_keyed :: proc(f: ^Watch_Fold, before: ^rs.Workspace, r: rs.Record, c:
 		if var_status != .Applied {return false}
 	}
 	engine := &f.next
+	if r.event.op == .Replace_Reserve && c.accounting == {} {return false}
 	if c.accounting != {} {
 		if input.request.op != .Complete && input.request.op != .Stop_Confirmed {return false}
 		usage, decoded := watch_replay_scalar(f, c.accounting, r)
@@ -311,6 +313,16 @@ watch_fold_record :: proc(ctx: rawptr, before, after: ^rs.Workspace, predecessor
 		key := r.issued[i]
 		if r.event.op == .Recover || r.event.op == .Replace_Reserve {
 			if line := watch_line(f, key.ticket); line != nil {
+				old, existed := watch_active(before, line.key)
+				fresh, reserved := watch_active(after, key)
+				if !existed || !reserved || fresh.phase != .Reserved || key.attempt <= line.key.attempt ||
+				   line.pending != 0 || line.engine.cause != .None {return false}
+				if r.event.op == .Recover && old.phase != .Reserved {return false}
+				if line.engine.attempt_n != 0 {
+					last := line.engine.attempts[line.engine.attempt_n - 1]
+					if last.phase != .Fenced || last.usage == .Pending ||
+					   (line.engine.next != .Handover && line.engine.next != .Rerun) {return false}
+				}
 				line.key, line.epoch, line.sequence = key, r.revision, 0
 				line.session = .Absent
 			}

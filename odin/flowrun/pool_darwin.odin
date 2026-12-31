@@ -215,6 +215,7 @@ effect_pool_begin_evidence :: proc(
 		job.n = 0
 		job.status = .Internal
 		job.verified = false
+		job.nonlaunch = false
 		job.usage, job.watch_usage = {}, {}
 		job.recovery = false
 		job.eff = eff2
@@ -228,6 +229,7 @@ effect_pool_begin_evidence :: proc(
 		}
 		if !host_start(&pool.rc, job) {
 			job_retire_monitor(job)
+			job.interruption, job.watch_epoch = {}, 0
 			job.used = false
 			job.verified = false
 			job.grant = nil
@@ -303,6 +305,7 @@ effect_pool_drain :: proc(pool: ^Effect_Pool) {
 			job_retire_monitor(j)
 			j.used = false
 		}
+		j.interruption, j.watch_epoch = {}, 0
 		j.usage, j.watch_usage = {}, {}
 	}
 }

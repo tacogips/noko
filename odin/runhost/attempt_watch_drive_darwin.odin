@@ -143,8 +143,14 @@ watch_dispatch :: proc(s: ^Session, key: rs.Key) -> bool {
 		step_id = fr.plan_step_id(s.binding.plan, key.ticket.step), node_id = fr.plan_node_id(s.binding.plan, key.ticket.step),
 	}
 	when RUNHOST_DRIVER {cut_point("cut_before_start", "-", key.attempt, s.head.revision)}
+	if !watch_owner_ok(s) {set_store_error(s.out, .Ownership_Lost, .Validate); return false}
+	if !watch_grant_matches(s) {report_error(s.out, "denied"); return false}
 	sample, lost = current_sample(s)
 	if stop_wins(s, sample, lost) {return watch_ok(watch_advance(s, sample, {event = {op = .Poll}}, lost))}
+	if sample.now_ms >= live.expiry {
+		return watch_ok(watch_advance(s, sample, {event = {op = .Complete, key = key, outcome = .Internal}}, false))
+	}
+	remaining = live.expiry - sample.now_ms
 	// lifetime: the session owns the watch runtime and joins before releasing
 	// either sink. The effect pool copies input and keeps the grant borrowed.
 	job, begun := fr.effect_pool_begin_evidence(s.pool, eff, &s.grant, {&live.ring, watch_start_sink},
@@ -248,6 +254,7 @@ watch_poll_slot :: proc(s: ^Session, i: int) -> bool {
 	if req.op == .Heartbeat {live.session = in_.session.state}
 	if req.op == .Progress {live.pending_progress = 0}
 	if req.op == .Nudge_Result {
+		if req.nudge == .Unknown {live.delivery_unknown = true}
 		watch_delivery_clear(&live.mail)
 		live.nudge, live.due_ms = 0, 0
 	}

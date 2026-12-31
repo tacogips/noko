@@ -27,6 +27,22 @@ Diag :: struct {
 	retryable: bool,
 }
 
+// A copied observation, separate from the success-only outcome evidence.
+Watch_Interruption :: enum u8 {Unavailable, Interrupted_No_Tools}
+
+@(private)
+Interruption_Hook :: struct {
+	driver: agent.Driver,
+	observe: proc(rawptr) -> Watch_Interruption,
+}
+
+@(private)
+interruption_driver_matches :: proc(hook: Interruption_Hook, driver: agent.Driver) -> bool {
+	return hook.observe != nil && hook.driver.open != nil && hook.driver.prompt != nil &&
+	       hook.driver.close != nil && hook.driver.open == driver.open && hook.driver.prompt == driver.prompt &&
+	       hook.driver.close == driver.close && hook.driver.ctx == driver.ctx
+}
+
 @(private)
 Run :: struct {
 	m:            Machine,
@@ -37,6 +53,10 @@ Run :: struct {
 	inner_handle: rawptr,
 	inner_open_ran: bool,
 	inner_close_ran: bool,
+	normal_close: bool,
+	interruption_hook: Interruption_Hook,
+	interruption_armed: bool,
+	interruption: Watch_Interruption,
 	core_sink:    agent.Event_Sink, // Miko's sink, valid during the wrapped prompt
 	host_sink:    agent.Event_Sink,
 	host_cancel:  agent.Cancel,
@@ -117,6 +137,7 @@ wrap_open :: proc(
 		return nil, plain_error(inner_err)
 	}
 	r.inner_handle = inner_handle
+	r.interruption_armed = interruption_driver_matches(r.interruption_hook, r.inner)
 	return rawptr(r), {}
 }
 
@@ -139,6 +160,10 @@ wrap_prompt :: proc(
 	r.core_sink = sink
 	inner_sink := agent.Event_Sink{ctx = r, emit = wrap_inner_emit, protect = wrap_inner_protect}
 	inner_result, inner_err := r.inner.prompt(r.inner_handle, input, attempt, inner_sink, cancel, scratch)
+	if r.interruption_armed && attempt == 1 && inner_err.kind == .Cancelled &&
+	   !inner_err.unknown_outcome && !inner_err.retryable {
+		r.interruption = r.interruption_hook.observe(r.inner_handle)
+	}
 	// A prompt that succeeded is never failed by a deadline that passed later.
 	expired := false
 	if inner_err.kind != .None && !machine_stopping(&r.m) {
@@ -180,6 +205,7 @@ wrap_close :: proc(handle: rawptr, scratch: mem.Allocator) -> agent.Agent_Error 
 	if !machine_close_start(&r.m) {
 		return agent.Agent_Error{kind = .Internal}
 	}
+	r.normal_close = true
 	return inner_close(r, scratch)
 }
 
@@ -315,7 +341,10 @@ run_step_core :: proc(
 	configure_ctx: rawptr = nil,
 	entry := Entry.Plain,
 	vendor_event: ^Call_Vendor_Event = nil,
+	interruption_hook: Interruption_Hook = {},
+	interruption: ^Watch_Interruption = nil,
 ) -> Step_Outcome {
+	if interruption != nil {interruption^ = .Unavailable}
 	r: Run
 	r.inner = driver
 	r.route = step.route
@@ -325,6 +354,9 @@ run_step_core :: proc(
 	r.host_cancel = cancel
 	r.on_start = launch.on_start
 	r.clock = clock
+	if interruption != nil && step.route == .Codex && core == agent.run_turn {
+		r.interruption_hook = interruption_hook
+	}
 	if clock.now_ms == nil {
 		r.origin = time.tick_now()
 	}
@@ -441,7 +473,22 @@ run_step_core :: proc(
 		o.miko.published = o.miko.captured
 	}
 	agent.free_outcome(&out, a)
+	if interruption != nil && interruption_checked(&r, &o) {
+		interruption^ = r.interruption
+	}
 	return o
+}
+
+@(private)
+interruption_checked :: proc(r: ^Run, o: ^Step_Outcome) -> bool {
+	return r.interruption == .Interrupted_No_Tools && r.normal_close && r.inner_close_ran &&
+	       r.inner_open_ran && o.counts.opens == 1 && o.counts.prompts == 1 && o.counts.closes == 1 &&
+	       .No_Violation in o.evidence && o.miko.captured && o.miko.attempts == 1 && o.miko.cause == .Host_Cancel &&
+	       o.miko.primary == .Cancelled && o.turn_kind == .Cancelled && o.reason == .Cancelled &&
+	       o.turn_ran && !o.turn_completed && !o.miko.published && !o.tools_ran &&
+	       !o.unknown_outcome && !o.retry_safe && !r.prompt_diag.retryable && !o.cleanup_failed &&
+	       o.miko.close == .None && o.cleanup_kind == .None && o.cleanup == .Succeeded &&
+	       !o.miko.primary_unknown && !o.miko.close_unknown && !r.close_diag.unknown && !r.close_diag.retryable
 }
 
 // The plan handed to Miko. An HTTP session also carries the granted provider and

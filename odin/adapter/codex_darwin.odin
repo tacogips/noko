@@ -26,6 +26,32 @@ run_codex_step :: proc(
  step: Step, auth: ^Authorization, launch: Launch, limits: Limits,
  sink: agent.Event_Sink, cancel: agent.Cancel, a: mem.Allocator, steer: Codex_Steer = {},
 ) -> Step_Outcome {
+ return run_codex(step, auth, launch, limits, sink, cancel, a, steer, nil)
+}
+
+// The watched worker gets a copied class alongside the owned outcome. Only
+// this route can arm the observer on the private driver constructed here.
+run_codex_watched_step :: proc(
+ step: Step, auth: ^Authorization, launch: Launch, limits: Limits,
+ sink: agent.Event_Sink, cancel: agent.Cancel, a: mem.Allocator, steer: Codex_Steer,
+) -> (Step_Outcome, Watch_Interruption) {
+ receipt: Watch_Interruption
+ out := run_codex(step, auth, launch, limits, sink, cancel, a, steer, &receipt)
+ return out, receipt
+}
+
+@(private = "file")
+observe_codex_interruption :: proc(handle: rawptr) -> Watch_Interruption {
+ if codex.observe_interruption(handle) == .Interrupted_No_Tools {return .Interrupted_No_Tools}
+ return .Unavailable
+}
+
+@(private = "file")
+run_codex :: proc(
+ step: Step, auth: ^Authorization, launch: Launch, limits: Limits,
+ sink: agent.Event_Sink, cancel: agent.Cancel, a: mem.Allocator, steer: Codex_Steer,
+ receipt: ^Watch_Interruption,
+) -> Step_Outcome {
  // The restricted profile asserts an executable that cannot run tools, so it
  // is offered to Miko only for a locked turn. Admission still requires the
  // host attestation at every level.
@@ -35,5 +61,10 @@ run_codex_step :: proc(
  }
  driver := codex.driver(&opts)
  if step.route != .Codex { driver = {} }
- return run_step_core(agent.run_turn, driver, step, auth, launch, limits, limits.clock, sink, cancel, a, configure_codex_backstop, &opts)
+ hook: Interruption_Hook
+ if receipt != nil && step.route == .Codex {
+  hook = {driver, observe_codex_interruption}
+ }
+ return run_step_core(agent.run_turn, driver, step, auth, launch, limits, limits.clock, sink, cancel, a,
+                      configure_codex_backstop, &opts, interruption_hook = hook, interruption = receipt)
 }

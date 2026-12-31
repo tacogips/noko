@@ -86,6 +86,8 @@ Watch_Arbitration :: struct {
 	s: ^Session,
 	sample: rs.Sample,
 	lost, stopped: bool,
+	expiry: u64,
+	expired: bool,
 	call_context: runtime.Context,
 }
 
@@ -96,8 +98,9 @@ watch_before_select :: proc "contextless" (ctx: rawptr) -> bool {
 	if !a.stopped {
 		a.sample, a.lost = current_sample(a.s)
 		a.stopped = stop_wins(a.s, a.sample, a.lost)
+		a.expired = a.expired || (a.expiry != 0 && a.sample.now_ms >= a.expiry)
 	}
-	return a.stopped
+	return a.stopped || a.expired
 }
 
 @(private)
@@ -117,6 +120,7 @@ watch_append :: proc(s: ^Session, sample: rs.Sample, command: rs.Command, decisi
 	result: st.Commit_Result
 	stamp: st.Stamp
 	arbitration := Watch_Arbitration{s = s, call_context = context}
+	if decision.record.event.op == .Replace_Reserve {arbitration.expiry = proposal.replacement_expiry}
 	// A stop record already represents an arbitration outcome. Effect
 	// bearing and normal completion records are checked until selection.
 	if !recovery && decision.record.event.op != .Stop && decision.record.event.op != .Poll {
@@ -139,6 +143,14 @@ watch_append :: proc(s: ^Session, sample: rs.Sample, command: rs.Command, decisi
 	}
 	if result.status.reason == .Cancelled && arbitration.stopped {
 		return watch_advance(s, arbitration.sample, {event = {op = .Poll}}, arbitration.lost)
+	}
+	if result.status.reason == .Cancelled && arbitration.expired {
+		// The old worker has already joined. Keep its stop and usage paired
+		// while withdrawing the replacement before the head is selected.
+		p := proposal
+		p.input.sample = arbitration.sample
+		if p.usage != {} {p.usage.sample = arbitration.sample}
+		return watch_advance(s, arbitration.sample, {event = {op = .Watch_Meta, key = command.event.key}}, false, p)
 	}
 	if result.status.reason != .None {
 		set_store_error(s.out, result.status.reason, result.status.phase)

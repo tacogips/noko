@@ -73,16 +73,23 @@ create_child :: proc(path: string) -> bool {
 }
 
 @(private)
-remove_tree_at :: proc(parent: posix.FD, name: cstring, depth: int) -> bool {
+remove_tree_at :: proc(parent: posix.FD, name: cstring, depth: int, expected: ^posix.stat_t = nil) -> bool {
 	if depth > MAX_REMOVE_DEPTH {
 		return false
 	}
-	if posix.unlinkat(parent, name, {}) == .OK {
+	if expected == nil && posix.unlinkat(parent, name, {}) == .OK {
 		return true
 	}
 	fd := posix.openat(parent, name, {.DIRECTORY, .CLOEXEC, .NOFOLLOW})
 	if fd < 0 {
 		return false
+	}
+	if expected != nil {
+		held: posix.stat_t
+		if posix.fstat(fd, &held) != .OK || held.st_dev != expected.st_dev || held.st_ino != expected.st_ino {
+			posix.close(fd)
+			return false
+		}
 	}
 	dir := posix.fdopendir(fd)
 	if dir == nil {
@@ -94,6 +101,7 @@ remove_tree_at :: proc(parent: posix.FD, name: cstring, depth: int) -> bool {
 		posix.set_errno(.NONE)
 		entry := posix.readdir(dir)
 		if entry == nil {
+			if posix.get_errno() != .NONE {ok = false}
 			break
 		}
 		entry_name := cstring(raw_data(entry.d_name[:]))
@@ -105,7 +113,12 @@ remove_tree_at :: proc(parent: posix.FD, name: cstring, depth: int) -> bool {
 			ok = false
 		}
 	}
-	posix.closedir(dir)
+	if posix.closedir(dir) != .OK {ok = false}
+	if expected != nil {
+		named: posix.stat_t
+		if posix.fstatat(parent, name, &named, {.SYMLINK_NOFOLLOW}) != .OK ||
+		   named.st_dev != expected.st_dev || named.st_ino != expected.st_ino {return false}
+	}
 	if posix.unlinkat(parent, name, {.REMOVEDIR}) != .OK {
 		ok = false
 	}
@@ -114,6 +127,11 @@ remove_tree_at :: proc(parent: posix.FD, name: cstring, depth: int) -> bool {
 
 // Teardown of exactly the child this turn created.
 remove_child :: proc(path: string) -> bool {
+	return remove_dispatch_home(path, nil)
+}
+
+@(private)
+remove_dispatch_home :: proc(path: string, expected: ^posix.stat_t) -> bool {
 	nbuf: [posix.PATH_MAX]u8
 	if len(path) == 0 || len(path) >= len(nbuf) {
 		return false
@@ -134,10 +152,11 @@ remove_child :: proc(path: string) -> bool {
 	if parent < 0 {
 		return false
 	}
-	defer posix.close(parent)
 	mem.zero(raw_data(nbuf[:]), len(nbuf))
 	copy(nbuf[:], path[slash + 1:])
-	return remove_tree_at(parent, cstring(raw_data(nbuf[:])), 0)
+	removed := remove_tree_at(parent, cstring(raw_data(nbuf[:])), 0, expected)
+	closed := posix.close(parent)
+	return removed && closed == .OK
 }
 
 // Authenticates one adapter callback. The bind lives on the worker stack and
@@ -162,7 +181,7 @@ start_accepted :: proc(ctx: rawptr) {
 @(private)
 steer_job :: proc(ctx: rawptr) -> ^Job {
 	bind := (^Start_Bind)(ctx)
-	if bind == nil || bind.token == 0 || job_token(bind.job) != bind.token {return nil}
+	if bind == nil || bind.job == nil || bind.token == 0 || job_token(bind.job) != bind.token {return nil}
 	return bind.job
 }
 
@@ -273,6 +292,7 @@ run_grant_step :: proc(
 	// The protocol model is the operator's exact grant: the standalone model
 	// when bound, otherwise the durable profile model. Never both, never authored.
 	proto_model := g.standalone.model if g.standalone.active else g.model
+	// lifetime: the driver borrows the worker's bind only through synchronous close.
 	// Legacy jobs have no sink and keep a nil callback.
 	bind := Start_Bind{job = job, token = job_token(job)}
 	start: adapter.Start_Sink
@@ -357,13 +377,36 @@ run_grant_step :: proc(
 		if job.steer.observe != nil {
 			control = {&bind, steer_observed, steer_command, steer_result}
 		}
-		out := adapter.run_codex_step(step, &auth, launch, limits, events, cancel, a, control)
+		epoch := job.watch_epoch
+		watched := call == nil && job.grant == g && g.effort_medium && !g.standalone.active &&
+		           eff.kind == .Agent && eff.ticket == job.eff.ticket &&
+		           epoch != 0 && created && job.steer.observe != nil && job.steer.poll != nil && job.steer.result != nil &&
+		           start.started != nil && events.emit != nil && steer_job(&bind) == job
+		original_home: posix.stat_t
+		home_identity: ^posix.stat_t
+		if watched {
+			// child_path left a zero after the path in cbuf. Remember what
+			// was created so removing a substituted name proves nothing.
+			if posix.lstat(cstring(raw_data(cbuf[:])), &original_home) != .OK {return {}, false}
+			home_identity = &original_home
+		}
+		out: adapter.Step_Outcome
+		receipt: adapter.Watch_Interruption
+		if watched {
+			out, receipt = adapter.run_codex_watched_step(step, &auth, launch, limits, events, cancel, a, control)
+		} else {
+			out = adapter.run_codex_step(step, &auth, launch, limits, events, cancel, a, control)
+		}
 		if job.watch_epoch != 0 && created {
-			if !remove_child(home) {
+			if !remove_dispatch_home(home, home_identity) {
 				out.cleanup = .Failed
 				out.unknown_outcome = true
+				receipt = .Unavailable
 			}
 			created = false
+		}
+		if watched && receipt == .Interrupted_No_Tools && job.watch_epoch == epoch && steer_job(&bind) == job {
+			job.interruption = {receipt, bind.token, epoch, eff.ticket, .Codex}
 		}
 		return out, true
 	case .Antigravity:

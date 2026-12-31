@@ -9,6 +9,7 @@ import st "../runstore"
 Watch_Proposal :: struct {
 	input, usage: rc.Watch_Replay_Input,
 	sequence: u64,
+	replacement_expiry: u64, // live arbitration only
 }
 
 @(private)

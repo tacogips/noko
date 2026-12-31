@@ -116,6 +116,7 @@ Job :: struct {
 	usage:  Usage_Snapshot, // written by the worker before job_complete, read after join
 	watch_usage: Usage_Snapshot,
 	watch_epoch: u64, // selected dispatch epoch or zero for legacy calls
+	interruption: Watched_Interruption, // worker-owned until join
 	nonlaunch: bool, // set only when no child was created; a proven nonlaunch is never a loss
 	recovery: bool, // set only by a successful recovery substitution
 	out:    [MAX_RESULT_BYTES]u8,
@@ -135,6 +136,31 @@ Job :: struct {
 	scalars:     Job_Scalars, // written by the worker before job_complete
 	step_timeout_ms: u64, // per-effect cap independent of the stream policy
 	turn_ms:     u64, // per-attempt deadline below the run budget, zero means none
+}
+
+@(private)
+Watched_Interruption :: struct {
+	class: adapter.Watch_Interruption,
+	token, epoch: u64,
+	ticket: Ticket,
+	route: Grant_Route,
+}
+
+// Checked copy for the watch coordinator. The expected identity must come
+// from the live dispatch envelope saved before joining this slot.
+joined_watch_interruption :: proc(job: ^Job, token, epoch: u64, ticket: Ticket, route: Grant_Route) -> bool {
+	if job == nil || job.used || job.handle != nil || token == 0 || epoch == 0 || route != .Codex ||
+	   job_token(job) != 0 || intrinsics.atomic_load_explicit(&job.done, .Acquire) != 1 {
+		return false
+	}
+	want := Watched_Interruption{.Interrupted_No_Tools, token, epoch, ticket, route}
+	if job.interruption != want || job.eff.ticket != ticket || job.watch_epoch != epoch ||
+	   job.grant == nil || job.grant.route != route || job.status != .Cancelled || job.n != 0 || job.verified {
+		return false
+	}
+	facts := job.scalars
+	return facts.valid && facts.reason == .Cancelled && facts.cleanup == .Succeeded && facts.turn_ran &&
+	       !facts.turn_completed && !facts.refused && !facts.unknown_outcome && !facts.tools_ran && facts.stop == .Absent
 }
 
 // Per-job stop. Draining lets the turn run until stop_until, then the cancel
@@ -241,6 +267,7 @@ job_reset_monitor :: proc(job: ^Job, token: u64, sink: Start_Sink) {
 	intrinsics.atomic_store_explicit(&job.stop_state, u32(Job_Stop.None), .Release)
 	job.stop_until = 0
 	job.scalars = {}
+	job.interruption, job.watch_epoch = {}, 0
 	job.start_sink = sink
 	job.evidence = {}
 	job.steer = {}
