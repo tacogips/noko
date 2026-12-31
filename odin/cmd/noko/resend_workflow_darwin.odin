@@ -1,6 +1,5 @@
 package main
 
-import "core:crypto/cert_store"
 import "core:mem"
 import "core:os"
 import "core:sys/posix"
@@ -74,7 +73,7 @@ resend_snapshot_preview :: proc(ctx: rawptr, preview: rh.Native_Connector_Previe
 	posix.signal(.SIGINT, resend_stop)
 	posix.signal(.SIGTERM, resend_stop)
 	env.cancel = &resend_cancel
-	defer when RESEND_FIXTURE {cert_store.destroy(&fixture.roots)}
+	defer resend_destroy_fixture(&fixture)
 	if !resend_setup_fixture(&fixture, &env) {return resend_exit(.Denied)}
 	reply := rh.resend_preview(&env, view, grant, preview)
 	defer exec.reply_destroy(&reply)
@@ -100,7 +99,7 @@ resend_workflow_bind :: proc(view: fp.Resend_View, grant: ^rh.Resend_Grant, prev
 	context.temp_allocator = mem.dynamic_arena_allocator(&scratch)
 	fixture: Resend_Fixture
 	env := resend_workflow_environment()
-	defer when RESEND_FIXTURE {cert_store.destroy(&fixture.roots)}
+	defer resend_destroy_fixture(&fixture)
 	if !resend_setup_fixture(&fixture, &env) {return {}, false}
 	identity, checked := rh.resend_identity(&env, view, grant^, preview, fresh)
 	if !checked || identity == {} {return {}, false}
@@ -120,7 +119,7 @@ resend_workflow_run :: proc(dispatch: ^rh.Native_Dispatch, out: []u8, allocator:
 	context.allocator = allocator
 	fixture: Resend_Fixture
 	env := resend_workflow_environment()
-	defer when RESEND_FIXTURE {cert_store.destroy(&fixture.roots)}
+	defer resend_destroy_fixture(&fixture)
 	if !resend_setup_fixture(&fixture, &env) {return 0, .Refused}
 	work := rh.Resend_Work{connector = dispatch.connector, cancel = dispatch.cancel, deadline = dispatch.deadline,
 		live_ctx = dispatch.live_ctx, live = dispatch.live, active = dispatch.active}

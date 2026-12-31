@@ -112,7 +112,7 @@ resend_main :: proc(selection: ^spec.Selection) -> int {
 	home := os.get_env("HOME", context.temp_allocator)
 	env := exec.Environment{home = home, cancel = &resend_cancel, deadline = time.tick_add(time.tick_now(), 30 * time.Second)}
 	fixture: Resend_Fixture
-	defer when RESEND_FIXTURE {cert_store.destroy(&fixture.roots)}
+	defer resend_destroy_fixture(&fixture)
 	if !resend_setup_fixture(&fixture, &env) {return service_error("noko: resend: fixture refused\n", 3)}
 	result: exec.Reply
 	if selection.mode == .Login || selection.mode == .Account_Status || selection.mode == .Logout {
@@ -154,4 +154,9 @@ resend_fixture_ca :: proc(roots: ^cert_store.Store, path, home: string) -> bool 
 	ca, read := storage.read_file(path, 64*1024, within = home)
 	defer storage.file_destroy(&ca)
 	return read && cert_store.append_pem(roots, ca.bytes) == nil
+}
+
+@(private)
+resend_destroy_fixture :: proc(fixture: ^Resend_Fixture) {
+	when RESEND_FIXTURE {cert_store.destroy(&fixture.roots)}
 }
