@@ -59,10 +59,14 @@ run :: proc(args: []string) -> int {
 	defer {if !retain_work {topics_screen.local_work_free(work)}}
 	sources: [appshell.MAX_SCREENS]appmodel.Source
 	listed, fits := appshell.screen_sources(SCREENS[:], &sources)
+	// lifetime: retain the Topics owner if the feed did not join.
+	topic_detail, detail_err := new(topics_screen.Detail_Host, context.allocator)
+	if detail_err != nil {return undo(supervisor, nil, nil, home, "not enough memory for Topics")}
+	defer {if !retain_work {free(topic_detail, context.allocator)}}
 	hub: ^appmodel.Hub
 	made := false
 	connections := settings_screen.connections_open(home, context.allocator)
-	if fits {hub, made = appmodel.hub_create({home = home, local_work = work, workflow_authoring = true, connections = connections}, listed, context.allocator)}
+	if fits {hub, made = appmodel.hub_create({home = home, local_work = work, workflow_authoring = true, connections = connections, topic_disclosure = topic_detail}, listed, context.allocator)}
 	settings_screen.connections_bind(connections, hub)
 	if !made {
 		return undo(supervisor, nil, nil, home, "the screens could not be registered", connections)

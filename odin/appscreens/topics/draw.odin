@@ -242,7 +242,7 @@ draw_detail :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, dat
 	room := head.width - 24 - 16 - BUTTON - 8
 	appshell.frame_label(f, row.title, .Strong, head.left + 24, head.top + 24, room, theme.ink)
 	text: [200]u8
-	older := ", older agent tasks are not shown" if data.more_agents else ""
+	older := ", older agent tasks are not shown" if data.more_agents && s.disclosed.want.ticket == 0 else ""
 	state := life_name(row.life)
 	if !row.listed {
 		state = "not in the topic store" if .Topics in data.known else "topic store not read"
@@ -271,7 +271,8 @@ draw_detail :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, dat
 			appshell.frame_pop_clip(f)
 		}
 	}
-	list := lines_area(v)
+	list := topic_lines_area(s, v, data, row)
+	if draw_disclosure(s, v, f, data, row, list) {return}
 	if len(row.lines) == 0 {
 		// Lines come from the board and the agent tasks. Unless both were read
 		// and are current there is nothing to claim; a problem has its line.
@@ -339,7 +340,9 @@ draw_bar :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame) {
 		} else if found && line.kind == .Agent {
 			agent := &data.agents[line.value]
 			last := agent.reason if agent.reason != "" else agent.working_dir
-			shown = fmt.bprintf(text[:], "%s, %s, %s", agent.id, state_text(agent), last)
+			if s.disclosed.want.ticket == 0 {
+				shown = fmt.bprintf(text[:], "%s, %s, %s", agent.id, state_text(agent), last)
+			}
 		}
 	}
 	appshell.frame_label(f, shown, .Body, x, baseline, right.left - x - 16, theme.ink)

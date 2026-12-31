@@ -210,8 +210,27 @@ ensure_schema :: proc(s: ^Store, dir_fd: i32, host: ^Lock) -> Status {
 }
 
 close :: proc(s: ^Store) {
-	if s.db != nil {_ = sqlite3_close(s.db)}
+	_ = close_checked(s)
+}
+
+// A scoped reader checks close before publishing results.
+close_checked :: proc(s: ^Store) -> bool {
+	if s.db != nil && sqlite3_close(s.db) != SQLITE_OK {
+		// Release the connection even if SQLite must wait for an outstanding
+		// statement. Report the failed synchronous close to the caller.
+		_ = sqlite3_close_v2(s.db)
+		s^ = {}
+		return false
+	}
 	s^ = {}
+	return true
+}
+
+// SQLite compares the opened VFS file with the directory entry it opened.
+named_database :: proc(s: ^Store) -> bool {
+	SQLITE_FCNTL_HAS_MOVED :: i32(20)
+	moved: i32
+	return s.db != nil && sqlite3_file_control(s.db, "main", SQLITE_FCNTL_HAS_MOVED, &moved) == SQLITE_OK && moved == 0
 }
 
 // r is complete only when status is Ok.
@@ -244,12 +263,11 @@ get :: proc(s: ^Store, id: string) -> (Record, Status) {
 @(private)
 get_record :: proc(s: ^Store, id: string, allocation: ^bool) -> (r: Record, status: Status) {
 	stmt := prepare(s.db, "SELECT " + COLUMNS + " FROM drones WHERE id=?", {id}) or_return
-	defer _ = sqlite3_finalize(stmt)
 	status = next_row(stmt)
-	if status == .Ok {
-		r, status = read_record(stmt, allocation)
-		if status != .Ok {r = {}}
-	}
+	if status == .Ok {r, status = read_record(stmt, allocation)}
+	finalized := sqlite3_finalize(stmt)
+	if status == .Ok && finalized != SQLITE_OK {status = .Io}
+	if status != .Ok {r = {}}
 	return
 }
 

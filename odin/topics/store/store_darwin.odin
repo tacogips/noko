@@ -407,7 +407,7 @@ scoped_policy :: proc(dir_fd: i32, bot: tp.MainBot_ID, id: tp.Topic_ID, ctx: raw
 	why := read_scoped_policy(&sess, bot, id, ctx, use, local, allocator)
 	unlocked := sys_flock(sess.dir, LOCK_UN) == 0
 	closed := posix.close(posix.FD(sess.dir)) == .OK
-	if local && (!unlocked || !closed) {return .IO}
+	if (local || why == .None) && (!unlocked || !closed) {return .IO}
 	return why
 }
 

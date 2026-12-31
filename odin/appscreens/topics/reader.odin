@@ -11,6 +11,9 @@ import "core:mem"
 import "core:mem/virtual"
 import "core:strings"
 
+import "./disclosure"
+import profiles "../profiles"
+import jobs "../../topicjobs"
 import appmodel "../../appmodel"
 import appservice "../../appservice"
 
@@ -60,6 +63,11 @@ Kept :: struct {
 // Allocated with new and never copied: an arena must not move.
 Reader :: struct {
 	store:     Store,
+	detail_host: ^Detail_Host, // lifetime: the host outlives the hub
+	detail_profile_scratch: profiles.Observed,
+	detail_profile: disclosure.Profile,
+	detail_request, detail_page: disclosure.Request,
+	detail_next: jobs.Cursor,
 	work:      ^Work_State,
 	home:      string, // lifetime: borrowed from Env, which outlives the hub
 	allocator: mem.Allocator,
@@ -95,6 +103,7 @@ reader_open :: proc(store: Store, home: string, a: mem.Allocator) -> (^Reader, b
 // Also accepts nil and a half-started Reader.
 reader_close :: proc(r: ^Reader) {
 	if r == nil {return}
+	if host := r.detail_host; host != nil {detail_revoke(host, detail_request(host))}
 	work_close(r.work)
 	for &part in r.parts {
 		for &arena in part.arenas {
@@ -180,7 +189,7 @@ problem_prefix :: proc "contextless" (part: Part) -> string {
 }
 
 @(private)
-publish :: proc(r: ^Reader, draft: ^appmodel.Draft) -> bool {
+publish :: proc(r: ^Reader, draft: ^appmodel.Draft, stop: ^appservice.Signal) -> bool {
 	data, ok := appmodel.draft_new(draft, Data)
 	if !ok {return false}
 	scratch := virtual.arena_allocator(&r.scratch)
@@ -195,6 +204,10 @@ publish :: proc(r: ^Reader, draft: ^appmodel.Draft) -> bool {
 		text, err := strings.concatenate({problem_prefix(part), appmodel.problem_text(&k.problem)}, draft.allocator)
 		if err != nil {return false}
 		data.problems[part] = text
+	}
+	if r.detail_host != nil {
+		data.profile = r.detail_profile
+		detail_read(r, data, draft.allocator, stop)
 	}
 	return true
 }
@@ -233,8 +246,21 @@ reader_read :: proc(
 	}
 	if !probe_owners(r, stop) {return .Unchanged}
 	if work_read(r.work) {r.dirty = true}
+	if r.detail_host != nil {
+		profile := detail_profile(r.home, &r.detail_profile_scratch)
+		if profile != r.detail_profile {
+			r.detail_profile = profile
+			r.dirty = true
+		}
+		// Detail never comes from the last-good arenas or the quiet pass.
+		if r.detail_request.ticket != 0 {r.dirty = true}
+	}
 	if !r.dirty {return .Unchanged}
-	if !publish(r, draft) {
+	if !publish(r, draft, stop) {
+		if r.detail_request.ticket != 0 {
+			detail_revoke(r.detail_host, r.detail_request)
+			r.detail_request, r.detail_page, r.detail_next = {}, {}, {}
+		}
 		appmodel.problem_set(problem, "Not enough memory.")
 		return .Failed
 	}
@@ -268,6 +294,9 @@ find_topic :: proc(r: ^Reader, key: u64) -> (id: string, ok: bool) {
 }
 
 reader_act :: proc(r: ^Reader, action: appmodel.Action) -> u8 {
+	if action.verb >= u8(Detail_Verb.Receipt) && action.verb <= u8(Detail_Verb.Back) {
+		return detail_action(r, action)
+	}
 	if action.verb >= u8(Work_Verb.Open) && action.verb <= u8(Work_Verb.Cancel) {return u8(work_action(r.work, action))}
 	switch action.verb {
 	case VERB_CANCEL, VERB_PAUSE, VERB_RESUME:

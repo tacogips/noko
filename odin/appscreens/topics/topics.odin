@@ -6,6 +6,7 @@ package topics_screen
 
 import "core:hash"
 
+import "./disclosure"
 import appshell "../../appshell"
 import delegate "../../delegate"
 import tp "../../topics"
@@ -72,6 +73,9 @@ Topic_Row :: struct {
 	title:   string,
 	key:     u64, // 0: cannot be selected
 	listed:  bool, // in the topic store, so it can be paused
+	revision: tp.Revision,
+	directory: disclosure.Identity,
+	policy: disclosure.File,
 	life:    tp.Lifecycle, // only when listed
 	pinned:  bool,
 	open:    int, // board tasks of kind Task not Done or Cancelled
@@ -89,6 +93,7 @@ Task_Row :: struct {
 }
 
 Agent_Row :: struct {
+	drone: disclosure.Drone,
 	id:          string,
 	key:         u64, // 0: cannot be selected
 	topic:       i32,
@@ -109,6 +114,8 @@ Part :: enum u8 {
 
 // Everything in a Data lives in the arena of its snapshot.
 Data :: struct {
+	profile: disclosure.Profile,
+	detail: Detail,
 	work:         Work_View,
 	topics:       []Topic_Row,
 	total_topics: int, // before the cap
@@ -142,6 +149,7 @@ SCREEN :: appshell.Screen {
 	destroy = screen_destroy,
 	build = screen_build,
 	event = screen_event,
+	refresh = detail_refresh,
 	menu = screen_menu,
 }
 

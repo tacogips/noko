@@ -131,6 +131,8 @@ set_health :: proc(h: ^Hub, section: int, health: Health) {
 	// One worker runs actions and reads in turn, so what has finished by now
 	// finished before this read began.
 	health.acted = h.finished[section]
+	health.failures = h.health[section].failures
+	if health.failed && !h.health[section].failed && health.failures < max(u64) {health.failures += 1}
 	if h.health[section] == health {return}
 	h.health[section] = health
 	h.health_dirty += {section}
@@ -180,7 +182,7 @@ hub_post :: proc(h: ^Hub, section: int, verb: u8, key: u64) -> (ticket: u64, ok:
 	{
 		sync.mutex_lock(&h.mutex)
 		defer sync.mutex_unlock(&h.mutex)
-		if h.stopped {return 0, false}
+		if h.stopped || h.next_ticket == max(u64) {return 0, false}
 		used := h.queued + h.running + h.outcome_count
 		when MUTANT == "queue_room" {
 			used = h.queued

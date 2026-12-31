@@ -42,6 +42,7 @@ Picked :: struct {
 
 @(private)
 Screen_State :: struct {
+	disclosed: Detail_State,
 	topics, lines, work_list: appshell.List,
 	work_stamp, work_row, work_prompt, work_drawn, work_shown, work_ticket: u64,
 	focus:         Focus,
@@ -299,6 +300,7 @@ edit :: proc(s: ^Screen_State, v: ^appshell.View, key: u64, verb: u8) -> bool {
 	if !ok || key == 0 || key != s.topic || s.edit_ticket != 0 || !appshell.view_presented(v) {return false}
 	row, selected := selected_row(s, data)
 	if !selected || row.key != key || edit_verb(row) != verb {return false}
+	detail_clear(s, v)
 	ticket, posted := appshell.view_post(v, verb, key)
 	if !posted {
 		say(s, REFUSED_POST)
@@ -316,14 +318,19 @@ clicked :: proc(s: ^Screen_State, v: ^appshell.View, t: appshell.Target) -> bool
 	case KIND_TOPIC:
 		if !ok {return false}
 		s.focus = .Topics
-		if i, found := topic_by_key(data, t.key); found {select_topic(s, data, i)}
+		if i, found := topic_by_key(data, t.key); found {
+			if select_topic(s, data, i) {detail_clear(s, v)}
+		}
 		return true
 	case KIND_TASK, KIND_AGENT:
 		// A line of a frame that is to be drawn again may be of another topic.
 		if !ok || !appshell.view_presented(v) {return false}
 		s.focus = .Lines
 		kind: Line_Kind = .Task if t.kind == KIND_TASK else .Agent
-		select_line(s, data, {kind, t.key})
+		changed := select_line(s, data, {kind, t.key})
+		if kind == .Agent {
+			detail_open_agent(s, v, data)
+		} else if changed {detail_clear(s, v)}
 		return true
 	case KIND_PAUSE:
 		return edit(s, v, t.key, VERB_PAUSE)
@@ -345,7 +352,7 @@ clicked :: proc(s: ^Screen_State, v: ^appshell.View, t: appshell.Target) -> bool
 reveal_line :: proc(s: ^Screen_State, v: ^appshell.View, data: ^Data) -> bool {
 	row, ok := selected_row(s, data)
 	if !ok || s.picked_line < 0 {return false}
-	return appshell.list_reveal(&s.lines, lines_area(v), len(row.lines), LINE_ROW, s.picked_line)
+	return appshell.list_reveal(&s.lines, topic_lines_area(s, v, data, row), len(row.lines), LINE_ROW, s.picked_line)
 }
 
 // Up and Down in the focused list. Headers and rows without a key are passed
@@ -377,11 +384,15 @@ move :: proc(s: ^Screen_State, v: ^appshell.View, key: u16, modified: bool) -> b
 	}
 	if topics {
 		changed := select_topic(s, data, next)
+		if changed {detail_clear(s, v)}
 		revealed := appshell.list_reveal(&s.topics, topic_area(v), len(data.topics), TOPIC_ROW, next)
 		return changed || revealed
 	}
 	line := row.lines[next]
 	changed := select_line(s, data, {line.kind, line_key(data, line)}, next)
+	if changed {
+		if line.kind == .Agent {detail_open_agent(s, v, data)} else {detail_clear(s, v)}
+	}
 	when MUTANT == "rescan" {find_picked(s, data)}
 	revealed := reveal_line(s, v, data)
 	return changed || revealed
@@ -398,6 +409,7 @@ key_down :: proc(s: ^Screen_State, v: ^appshell.View, e: appshell.Event) -> bool
 		s.focus = .Lines if s.focus == .Topics else .Topics
 		return true
 	case window.KEY_ESCAPE:
+		if !armed(s) && detail_back(s, v) {return true}
 		changed, _ := step(s, {kind = .Back})
 		return changed
 	case window.KEY_RETURN, window.KEY_KEYPAD_ENTER:
@@ -450,34 +462,49 @@ open_agent :: proc(s: ^Screen_State, v: ^appshell.View, key: u64) -> bool {
 	if !found {return false}
 	topic := int(data.agents[i].topic)
 	if topic < 0 || data.topics[topic].key == 0 {return false}
-	select_topic(s, data, topic)
+	if select_topic(s, data, topic) {detail_clear(s, v)}
 	s.focus = .Lines
 	select_line(s, data, {.Agent, key})
 	appshell.list_reveal(&s.topics, topic_area(v), len(data.topics), TOPIC_ROW, topic)
 	reveal_line(s, v, data)
+	detail_open_agent(s, v, data)
 	return true
 }
 
 @(private)
 screen_event :: proc(state: rawptr, v: ^appshell.View, e: appshell.Event) -> bool {
 	s := (^Screen_State)(state)
-	if handled, redraw := work_event(s, v, e); handled {return redraw}
+	cleared := false
+	if e.kind == .Click && e.target.kind == u8(Work_Target.Open) {
+		cleared = detail_clear(s, v)
+	}
+	if handled, redraw := work_event(s, v, e); handled {return redraw || cleared}
 	switch e.kind {
 	case .Click:
+		if handled, redraw := detail_click(s, v, e.target); handled {return redraw}
 		return clicked(s, v, e.target)
 	case .Scroll:
 		data, ok := data_of(v)
 		if !ok {return false}
 		if appshell.list_scroll(&s.topics, topic_area(v), len(data.topics), TOPIC_ROW, e) {return true}
 		row, selected := selected_row(s, data)
-		return selected && appshell.list_scroll(&s.lines, lines_area(v), len(row.lines), LINE_ROW, e)
+		if !selected {return false}
+		list := topic_lines_area(s, v, data, row)
+		if s.disclosed.want.ticket != 0 {
+			if detail := visible_detail(s, v, data); detail != nil {
+				return appshell.list_scroll(&s.disclosed.list, list, len(detail.rows), LINE_ROW, e)
+			}
+			return false
+		}
+		return appshell.list_scroll(&s.lines, list, len(row.lines), LINE_ROW, e)
 	case .Key:
 		return key_down(s, v, e)
 	case .Data:
-		if data, ok := data_of(v); ok {resolve(s, data)}
+		if data, ok := data_of(v); ok {resolve(s, data); detail_update(s, v, data)}
 		if armed(s) && !still_asked(s, v) {step(s, {kind = .Data})}
 		return true
 	case .Outcome:
+		if detail_outcome(s, v, e.outcome) {return true}
 		if s.edit_ticket != 0 && e.outcome.ticket == s.edit_ticket {
 			s.edit_ticket = 0
 			// A result describes only the topic it was asked about.
@@ -493,8 +520,9 @@ screen_event :: proc(state: rawptr, v: ^appshell.View, e: appshell.Event) -> boo
 		if s.prompt_drawn != 0 {step(s, {kind = .Shown, run = s.prompt_drawn})}
 		return false
 	case .Hidden:
+		hidden := detail_clear(s, v)
 		changed, _ := step(s, {kind = .Back})
-		return changed
+		return changed || hidden
 	case .Open_Key:
 		return open_agent(s, v, e.open)
 	}

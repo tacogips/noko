@@ -19,7 +19,7 @@ import ts "../../topics/store"
 import wb "../../workboard"
 import wblocal "../../workboard/localdb"
 
-@(private = "file")
+@(private)
 BOT :: tp.MainBot_ID(1)
 
 @(private = "file")
@@ -44,7 +44,7 @@ Folders :: struct {
 }
 
 // One release of an owned folder. A failed one is never repeated.
-@(private = "file")
+@(private)
 folder_close :: proc(user: rawptr, fd: i32) -> bool {
 	if user == nil {return posix.close(posix.FD(fd)) == .OK}
 	folders := (^Folders)(user)
@@ -60,7 +60,7 @@ close_read :: proc(user: rawptr, fd: i32, result: Part_Result, why: ^appmodel.Pr
 	return .Failed
 }
 
-@(private = "file")
+@(private)
 Part_Open :: enum u8 {
 	Ready,
 	Absent,
@@ -70,7 +70,7 @@ Part_Open :: enum u8 {
 // Opens HOME/.noko/nokoapp/<name> without following a link and never creates.
 // fd is owned by the caller and valid only on Ready. The application root is
 // released before the folder is handed over.
-@(private = "file")
+@(private)
 open_part :: proc(user: rawptr, home: string, name: cstring, why: ^appmodel.Problem) -> (fd: i32, result: Part_Open) {
 	root, status, refusal := approot.open_explained(home, .App, false)
 	switch status {
@@ -130,7 +130,7 @@ open_child :: proc(user: rawptr, root: posix.FD, name: cstring, why: ^appmodel.P
 }
 
 // HOME/.noko/nokoapp/<leaf> in buffer, NUL-terminated.
-@(private = "file")
+@(private)
 app_path :: proc(home, leaf: string, buffer: ^[approot.MAX_PATH + 64]u8) -> (string, bool) {
 	root: [approot.MAX_PATH]u8
 	base, ok := approot.locate(home, .App, root[:])
@@ -184,6 +184,7 @@ list_topics :: proc(fd: i32, a: mem.Allocator, out: ^[]Topic_In, why: ^appmodel.
 		appmodel.problem_set(why, NO_MEMORY)
 		return .Failed
 	}
+	directory, policy := disclosure_pin(fd, ts.IMAGE_NAME)
 	n, reason := ts.list(fd, BOT, views, a)
 	switch reason {
 	case .None:
@@ -209,6 +210,8 @@ list_topics :: proc(fd: i32, a: mem.Allocator, out: ^[]Topic_In, why: ^appmodel.
 		appmodel.problem_set(why, UNREADABLE)
 		return .Failed
 	}
+	after_dir, after_policy := disclosure_pin(fd, ts.IMAGE_NAME)
+	if after_dir != directory || after_policy != policy {directory, policy = {}, {}}
 	list, lerr := make([]Topic_In, n, a)
 	if lerr != nil {
 		appmodel.problem_set(why, NO_MEMORY)
@@ -221,7 +224,8 @@ list_topics :: proc(fd: i32, a: mem.Allocator, out: ^[]Topic_In, why: ^appmodel.
 			appmodel.problem_set(why, NO_MEMORY)
 			return .Failed
 		}
-		list[i] = {id = id, title = title, life = view.life, pinned = view.pinned}
+		list[i] = {id = id, title = title, life = view.life, pinned = view.pinned,
+		           revision = view.revision, directory = directory, policy = policy}
 	}
 	out^ = list
 	return .Read
@@ -322,7 +326,7 @@ read_board :: proc(user: rawptr, home: string, a: mem.Allocator, out: ^[]Task_In
 
 // Opens the agent database of an opened drones folder. .Ok gives a store that
 // the caller closes.
-@(private = "file")
+@(private)
 open_agents :: proc(fd: i32, home: string, access: delegatestore.Access) -> (delegatestore.Store, delegatestore.Status) {
 	buffer: [approot.MAX_PATH + 64]u8
 	path, ok := app_path(home, "drones", &buffer)
@@ -361,11 +365,19 @@ read_agents :: proc(user: rawptr, home: string, a: mem.Allocator, out: ^[]Agent_
 // The store is closed on return, before the caller releases its folder.
 @(private = "file")
 list_agents :: proc(fd: i32, home: string, a: mem.Allocator, out: ^[]Agent_In, more: ^bool, why: ^appmodel.Problem) -> Part_Result {
+	directory, database := disclosure_pin(fd, delegatestore.DATABASE)
 	store, status := open_agents(fd, home, .Read)
 	if status != .Ok {return store_problem(status, why)}
-	defer delegatestore.close(&store)
 	records, older, read := delegatestore.recent(&store, MAX_AGENTS)
+	current := delegatestore.named_database(&store)
+	closed := delegatestore.close_checked(&store)
 	if read != .Ok {return store_problem(read, why)}
+	if !closed {
+		appmodel.problem_set(why, UNCLOSED)
+		return .Failed
+	}
+	after_dir, after_db := disclosure_pin(fd, delegatestore.DATABASE)
+	if !current || after_dir != directory || after_db.id != database.id {directory, database = {}, {}}
 	list, lerr := make([]Agent_In, len(records), a)
 	if lerr != nil {
 		appmodel.problem_set(why, NO_MEMORY)
@@ -384,6 +396,7 @@ list_agents :: proc(fd: i32, home: string, a: mem.Allocator, out: ^[]Agent_In, m
 		}
 		// The message, answer and detail are not read into the snapshot (T10).
 		list[i] = {
+			drone       = pinned_drone(id, directory, database.id),
 			id          = id,
 			topic       = topic,
 			reason      = reason,
@@ -517,7 +530,10 @@ production_store :: proc() -> Store {
 @(private)
 source_open :: proc(env: appmodel.Env, a: mem.Allocator) -> (rawptr, bool) {
 	r, ok := reader_open(production_store(), env.home, a)
-	if ok {r.work = work_open((^Local_Work)(env.local_work), env.home, a)}
+	if ok {
+		r.work = work_open((^Local_Work)(env.local_work), env.home, a)
+		r.detail_host = (^Detail_Host)(env.topic_disclosure)
+	}
 	return r, ok
 }
 

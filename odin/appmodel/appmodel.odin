@@ -24,6 +24,7 @@ Env :: struct {
 	local_work: rawptr, // optional, owned by the native executable through source shutdown
 	workflow_authoring: bool, // the native app opts in
 	authoring_hub: ^Hub, // set by hub_create, borrowed by the source
+	topic_disclosure: rawptr, // optional Topics owner, valid through source shutdown
 	connections: rawptr, // optional local Settings controller, outlives the hub
 }
 
@@ -125,6 +126,8 @@ Health :: struct {
 	// The newest action of this section that had finished when this read did: the
 	// read ran after it and after every earlier one. 0: none yet.
 	acted:   u64,
+	// Survives coalescing a failed read with a later successful read.
+	failures: u64,
 }
 
 Sections :: bit_set[0 ..< MAX_SECTIONS; u16]

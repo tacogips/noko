@@ -8,11 +8,15 @@ import "core:mem"
 import "core:strings"
 import "core:unicode/utf8"
 
+import "./disclosure"
 import delegate "../../delegate"
 import tp "../../topics"
 import wb "../../workboard"
 
 Topic_In :: struct {
+	revision: tp.Revision,
+	directory: disclosure.Identity,
+	policy: disclosure.File,
 	id, title: string,
 	life:      tp.Lifecycle,
 	pinned:    bool,
@@ -26,6 +30,7 @@ Task_In :: struct {
 }
 
 Agent_In :: struct {
+	drone: disclosure.Drone,
 	id, topic, reason, working_dir: string,
 	agent:                          delegate.Agent,
 	state:                          delegate.State,
@@ -68,6 +73,9 @@ group_of_status :: proc "contextless" (s: wb.Status) -> Group {
 
 @(private = "file")
 Entry :: struct {
+	revision: tp.Revision,
+	directory: disclosure.Identity,
+	policy: disclosure.File,
 	id, title: string, // borrowed from the inputs
 	life:      tp.Lifecycle,
 	listed:    bool,
@@ -95,14 +103,14 @@ topic_of :: proc(x: ^Index, entry: Entry) -> (at: int, ok: bool) {
 	return at, true
 }
 
-// The key of text, or 0 when an earlier entry of the same set had it.
+// Preserve the list's collision behavior and report the earlier row so
+// neither side of a collision can carry a disclosure capability.
 @(private = "file")
-unique_key :: proc(used: ^map[u64]bool, text: string) -> (key: u64, ok: bool) {
+unique_key :: proc(used: ^map[u64]int, text: string, row: int) -> (key: u64, collision: int, ok: bool) {
 	key = key_of(text)
-	if key in used^ {return 0, true}
-	used^[key] = true
-	if key not_in used^ {return 0, false}
-	return key, true
+	if earlier, found := used^[key]; found {return 0, earlier, true}
+	used^[key] = row
+	return key, -1, key in used^
 }
 
 // Inputs are borrowed; every string in data is copied into a. False when memory
@@ -132,7 +140,8 @@ assemble :: proc(
 
 	// Store order, then topics only on the board, then only in agent tasks.
 	for s in stored {
-		if _, ok := topic_of(&index, {id = s.id, title = s.title, life = s.life, listed = true, pinned = s.pinned}); !ok {
+		if _, ok := topic_of(&index, {id = s.id, title = s.title, life = s.life, listed = true, pinned = s.pinned,
+		                             revision = s.revision, directory = s.directory, policy = s.policy}); !ok {
 			return false
 		}
 	}
@@ -151,7 +160,7 @@ assemble :: proc(
 	shown := min(len(index.entries), MAX_TOPIC_ROWS)
 	rows, rerr := make([]Topic_Row, shown, a)
 	if rerr != nil {return false}
-	used_topics := make(map[u64]bool, allocator = scratch)
+	used_topics := make(map[u64]int, allocator = scratch)
 	for i in 0 ..< shown {
 		e := index.entries[i]
 		id, ierr := strings.clone(e.id, a)
@@ -164,9 +173,11 @@ assemble :: proc(
 		} else {
 			title = id[len(wb.TOPIC_PREFIX):]
 		}
-		key, ok := unique_key(&used_topics, e.id)
+		key, collision, ok := unique_key(&used_topics, e.id, i)
 		if !ok {return false}
-		rows[i] = {id = id, title = title, key = key, listed = e.listed, life = e.life, pinned = e.pinned}
+		if collision >= 0 {rows[collision].policy = {}}
+		rows[i] = {id = id, title = title, key = key, listed = e.listed, life = e.life, pinned = e.pinned,
+		           revision = e.revision, directory = e.directory, policy = e.policy}
 	}
 	data.topics = rows
 
@@ -196,18 +207,20 @@ assemble :: proc(
 
 	agent_rows, gerr := make([]Agent_Row, len(agents), a)
 	if gerr != nil {return false}
-	used_agents := make(map[u64]bool, allocator = scratch)
+	used_agents := make(map[u64]int, allocator = scratch)
 	busy := 0
 	for g, i in agents {
 		id, ierr := strings.clone(g.id, a)
 		reason, rrerr := strings.clone(g.reason, a)
 		dir, derr := strings.clone(g.working_dir, a)
 		if ierr != nil || rrerr != nil || derr != nil {return false}
-		key, ok := unique_key(&used_agents, g.id)
+		key, collision, ok := unique_key(&used_agents, g.id, i)
 		if !ok {return false}
+		if collision >= 0 {agent_rows[collision].drone = {}}
 		at := agent_topic[i]
 		if at >= shown {at = -1}
 		agent_rows[i] = {
+			drone       = g.drone,
 			id          = id,
 			key         = key,
 			topic       = i32(at),

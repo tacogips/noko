@@ -10,7 +10,11 @@ foreign sqlite {
 	@(private)
 	sqlite3_open_v2 :: proc "c" (name: cstring, db: ^rawptr, flags: i32, vfs: cstring) -> i32 ---
 	@(private)
+	sqlite3_file_control :: proc "c" (db: rawptr, name: cstring, op: i32, argument: rawptr) -> i32 ---
+	@(private)
 	sqlite3_close :: proc "c" (db: rawptr) -> i32 ---
+	@(private)
+	sqlite3_close_v2 :: proc "c" (db: rawptr) -> i32 ---
 	@(private)
 	sqlite3_busy_timeout :: proc "c" (db: rawptr, ms: i32) -> i32 ---
 	@(private)
