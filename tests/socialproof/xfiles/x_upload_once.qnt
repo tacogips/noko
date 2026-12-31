@@ -98,7 +98,7 @@ module x_upload_once {
   action init = record(initial, "init", 0, -1, "")
   action preview(fixture: str): bool = all {
     state.fixture == "",
-    record({ ...state, fixture: fixture, rows: phases(fixture).map(_ => emptyRow) },
+    record({ ...state, fixture: fixture, rows: phases(fixture).foldl(List(), (rows, _) => rows.append(emptyRow)) },
       "preview", 0, -1, fixture),
   }
   action refuseFile(actor: int, fault: str): bool = all {
