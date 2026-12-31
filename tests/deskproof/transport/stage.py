@@ -27,12 +27,15 @@ import time
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+import check_modes
+
 PRIVATE = HERE.parent / "private"
 spec = importlib.util.spec_from_file_location("deskproof_private_check", PRIVATE / "check.py")
 private = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(private)
 production, digest, VET = private.production, private.digest, private.VET
-check_modes, native_tests = private.check_modes, private.native_tests
+native_tests = private.native_tests
 
 PLIST = Path("packaging/desktop/stage-info.plist.in")
 SHARED = ("examples", "tests", "vendor")

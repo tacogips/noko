@@ -8,6 +8,7 @@ import shlex
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import stage
 
@@ -110,6 +111,49 @@ class StageTest(unittest.TestCase):
         self.assertEqual(receipt["result"], "failed")
         self.assertIn("staged sources", receipt["failure"])
         self.assertEqual(set(item.name for item in output.iterdir()), {"build.json"})
+
+    def test_build_and_runner_require_selected_full_mode(self):
+        baseline, plist, _ = self.fixture()
+        compiler = self.file("compiler", b"must never be invoked", 0o500)
+        executable = self.file("runner", b"must never be invoked", 0o500)
+        sources = {}
+        for relative in ("private/appservice/owner_steps_darwin.odin", "transport/owner/main_darwin.odin"):
+            source = self.checkout / "tests/deskproof" / relative
+            source.parent.mkdir(parents=True, exist_ok=True)
+            source.write_bytes(b"staged source")
+            sources[source] = stage.inspect_file(source)
+        plan = stage.BuildPlan("owner", "1" * 40, "", compiler, baseline, plist, sources,
+                               {}, (), {"appservice": self.file("predecessor.json")}, ())
+        with patch.dict(os.environ, {"ODIN_CHECK_RELEASE": "1"}):
+            release_mode = stage.check_modes.tool()
+        self.assertNotEqual(release_mode, "-o:none")
+
+        for setting, selected, other in (("", "-o:none", release_mode), ("1", release_mode, "-o:none")):
+            cases = {"selected": [selected], "other": [other],
+                     "label": [selected.removeprefix("-o:")], "duplicate": [selected, selected]}
+            with patch.dict(os.environ, {"ODIN_CHECK_RELEASE": setting}):
+                for name, modes in cases.items():
+                    with self.subTest(release=setting, case=name):
+                        receipt = self.file(f"runner-{setting}-{name}.json", stage.canonical({
+                            "exitStatus": 0, "executable": executable.record(), "argv": [
+                                str(compiler.path), "build", "replay", "-define:DESKPROOF_BOUND=true", *modes],
+                        }))
+                        runner = stage.Runner(executable, receipt, bound=True)
+                        if name == "selected":
+                            runner.check()
+                        else:
+                            with self.assertRaisesRegex(stage.Rejected, "runner build mode differs"):
+                                runner.check()
+
+                for name, failure in (("selected", "incomplete dependency plan"),
+                                      ("other", "build mode differs"), ("label", "build mode differs")):
+                    with self.subTest(release=setting, build_case=name):
+                        mode = cases[name][0]
+                        output = self.output / f"build-{setting}-{name}"
+                        with self.assertRaisesRegex(stage.Rejected, failure):
+                            stage.build_lane(replace(plan, mode=mode), build_root=self.root,
+                                             output=output, checkout=self.checkout)
+                        self.assertEqual({item.name for item in output.iterdir()}, {"build.json"})
 
     def history(self, **options):
         history = stage.History("case-a", "owner", 3, 1, (), self.file("owner.qnt"), "1" * 40, (),
