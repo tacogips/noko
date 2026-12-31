@@ -164,6 +164,8 @@ EXTENSIONS := [?]Extension {
 	{"specialist_tasks_state", "index", "CREATE INDEX specialist_tasks_state ON specialist_tasks(state,task_id)"},
 	{"specialist_continuations_task", "index", "CREATE INDEX specialist_continuations_task ON specialist_continuations(task_id,id)"},
 	{"specialist_dispatches_task", "index", "CREATE INDEX specialist_dispatches_task ON specialist_dispatches(task_id,state)"},
+	TRACKER_ENROLLMENTS, TRACKER_EVENTS, TRACKER_APPROVALS, TRACKER_MAPPINGS,
+	TRACKER_CAPTURE, TRACKER_KEEP_EVENT, TRACKER_KEEP_SOURCE,
 }
 
 @(private)
@@ -195,7 +197,7 @@ extensions_missing :: proc(db: rawptr) -> (missing: Missing, status: Status) {
 			continue
 		}
 		if row.integers[0] != 1 || row.texts[1] != extension.kind {return {}, .Foreign_Store}
-		if (extension.kind != "table" || extension.name == CLASSIFIER_TABLE) && row.texts[2] != string(extension.ddl) {return {}, .Foreign_Store}
+		if (extension.kind != "table" || extension.name == CLASSIFIER_TABLE || strings.has_prefix(extension.name, "specialist_tracker_")) && row.texts[2] != string(extension.ddl) {return {}, .Foreign_Store}
 	}
 	return missing, .Ok
 }
