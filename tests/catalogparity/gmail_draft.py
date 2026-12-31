@@ -437,14 +437,21 @@ def main():
         "lost_reply": lambda c: response_case(c, gmail.reply(close=True), "outcome_unknown"),
         "truncated": lambda c: response_case(c, gmail.json_reply({"id": "draft-123"}, cut_after=1), "outcome_unknown"),
     }
+    failures = []
     for name, check in cases.items():
         case = Scenario(peers, binary, tester, name)
         try:
             case.prepare()
             check(case)
             print(f"passed {name}", flush=True)
+        except Exception as error:
+            error.add_note(f"Gmail draft case {name}")
+            failures.append(error)
+            print(f"failed {name}", flush=True)
         finally:
             case.close()
+    if failures:
+        raise ExceptionGroup("Gmail draft scenarios", failures)
 
 
 if __name__ == "__main__":
