@@ -13,6 +13,8 @@ import importlib.util
 import json
 from pathlib import Path
 import re
+import shutil
+import struct
 import subprocess
 import sys
 import threading
@@ -200,6 +202,21 @@ class Scenario(gmail.Case):
     def no_effects(self):
         require(not self.gmail.requests and not self.google.requests, "denial/preview had provider effects")
 
+    def result(self, rid, expected, approval, store=None):
+        # Each read is a fresh real CLI process without catalog descriptors,
+        # using an empty home with no credential or intent files.
+        root = store if store is not None else self.job.runs
+        p = subprocess.run([self.job.binary, "session", "result", str(rid), "--store", str(root)],
+                           stdin=subprocess.DEVNULL, capture_output=True, cwd=self.job.dir / "cwd",
+                           env=dict(self.job.bare_env, HOME=str(self.job.dir / "result-home")), timeout=30)
+        scrubbed(p.stdout + p.stderr)
+        for private in (b"draft-123", b"Draft review", MAIL, approval["id"].encode(),
+                        approval["confirmation"].encode()):
+            require(private not in p.stdout + p.stderr, "result streams exposed draft material")
+        want = (1, b"", b"noko session: error: result unavailable\n") if expected is None else (0, expected, b"")
+        require((p.returncode, p.stdout, p.stderr) == want, "result exit and streams must match exactly")
+        return p.stdout
+
     def assert_only_draft(self, frozen=None):
         requests = self.gmail.requests
         require([(r["method"], r["path"]) for r in requests] == [("POST", DRAFT_PATH)],
@@ -267,8 +284,79 @@ def local_denials(c):
     c.no_effects()
 
 
-def cut_and_recover(c):
-    token = c.register()
+def confirmed_literal(c, token, plan, result):
+    binding = (c.job.host(11) / "binding").read_bytes()
+    receipt = (c.job.host(11) / "receipt").read_bytes()
+    journal = (c.job.journal(11) / "journal").read_bytes()
+    definition = hashlib.sha256(plan).hexdigest()
+    instance = catalog.instance_of(plan, ())
+    require(binding[:8] == catalog.MAGIC_NATIVE and binding[catalog.DEF_AT].hex() == definition,
+            "native binding names the original definition")
+    require((c.job.host(11) / "snapshot").read_bytes() == catalog.snapshot_bytes(token) and
+            (c.job.host(11) / "source").read_bytes() == plan and
+            (c.job.host(11) / "instance").read_bytes() == instance,
+            "saved token, source and instance match revision one")
+
+    view = json.loads(c.cli(c.job.status_args(11)))
+    require(view["id"] == "11" and view["snapshot"] == token and
+            view["definition"] == view["planRevision"] == definition and view["planInstance"] == instance.hex(),
+            "verified status identifies the original selection")
+    rows = view["receipts"]
+    require(len(rows) == 3 and [row["key"][:4] for row in rows] ==
+            [["1", "0", "0", "0"], ["2", "1", "0", "0"], ["3", "2", "0", "0"]] and
+            all(row["disposition"] == "success" for row in rows),
+            "the literal, draft and final literal closed in order")
+    revisions = [int(row["revision"]) for row in rows]
+    require(0 < revisions[0] < revisions[1] < revisions[2] == int(view["revision"]),
+            "last successful closure determines the final revision")
+    terminal = view["terminal"]
+    ref = {"size": str(len(result)), "hash": hashlib.sha256(result).hexdigest()}
+    require(terminal["cause"] == "succeeded" and terminal["decisive"] == rows[2]["key"] and
+            terminal["uncertain"] == [] and terminal["sink"] == rows[2]["output"] == ref,
+            "the decisive closure and sink commit to exactly stdout")
+
+    # Independently join the host receipt to the command-header V1 image
+    # and recompute its chain using every selected frame.
+    require(receipt[:8] == b"NKORCP01" and receipt[8:240] == binding and
+            receipt[733:] == catalog.sha(receipt[:733]), "canonical host receipt envelope")
+    bound_header = binding[catalog.HDR]
+    require(journal[:8] == bound_header[:8] == b"NOKORUN1" and journal[8:10] == b"\x04\x00" and
+            bound_header[8:10] == b"\x01\x00" and journal[10:112] == bound_header[10:112] and
+            bound_header[112:] == catalog.sha(bound_header[:112]) and
+            binding[200:] == catalog.sha(binding[:200]), "journal belongs to the original native binding")
+    frame_size, = struct.unpack_from("<H", journal, 10)
+    require(frame_size == 1088 and len(journal) == 144 + (revisions[2] - 1) * frame_size + 80,
+            "selected journal has exactly the committed revision count")
+    chain = catalog.sha(journal[:112])
+    require(chain == journal[112:144], "journal header checksum")
+    for off in range(144, len(journal) - 80, frame_size):
+        frame = journal[off:off + frame_size]
+        chain = catalog.sha(chain + frame[:-32])
+        require(frame[:8] == b"NOKOREC1" and frame[-32:] == chain, "selected frame checksum")
+    seal = journal[-80:]
+    require(seal[:8] == b"NOKOEND1" and seal[48:] == catalog.sha(seal[:48]) and
+            seal[8:16] == receipt[240:248] == struct.pack("<Q", revisions[2]) and
+            seal[16:48] == receipt[248:280] == chain and view["digest"] == chain.hex(),
+            "receipt and journal seal identify the same committed revision and chain")
+    require(receipt[280:288] == struct.pack("<Q", 11) and
+            receipt[485:521] == struct.pack("<I", len(result)) + catalog.sha(result),
+            "host receipt names the run and exact sink reference")
+    middle = rows[1]["output"]
+    serial, step, wave, item, attempt = map(int, rows[1]["key"])
+    preimage = (binding[20:92] + struct.pack("<QIIIIQI", 11, serial, step, wave, item, attempt, int(middle["size"])) +
+                bytes.fromhex(middle["hash"]))
+    intermediate = "r-" + catalog.sha(preimage).hex()
+    blob = (c.job.host(11) / intermediate).read_bytes()
+    require(b"draft-123" in blob and {"size": str(len(blob)), "hash": catalog.sha(blob).hex()} == middle,
+            "the journal commits a distinct intermediate draft result")
+    return intermediate
+
+
+def cut_and_recover(c, end=END, hide_catalog=False):
+    result_home = c.job.dir / "result-home"
+    result_home.mkdir(mode=0o700)
+    plan = source("review", end=end)
+    token = c.register(plan=plan)
     approval = c.preview(token)
     frozen = c.body(approval).read_bytes()
     c.workflow(c.run_args(11, approval, token), crash="catalog_after_create")
@@ -281,10 +369,47 @@ def cut_and_recover(c):
     c.status(approval, "created")
     c.assert_only_draft(frozen)
     require(not c.body(approval).exists(), "consumption removed frozen mail")
+    prefix_receipt = (c.job.host(11) / "receipt").read_bytes()
+    prefix_journal = (c.job.journal(11) / "journal").read_bytes()
+    at_cut = catalog.full_inventory(c.job.runs)
+    c.result(11, None, approval)
+    require(catalog.full_inventory(c.job.runs) == at_cut, "result at the cut left the store intact")
     code, out = c.workflow(c.run_args(11, approval))
     require(code == 0 and b"different head" not in out, "resume used saved snapshot")
-    result = c.cli(["session", "result", "11", "--store", str(c.job.runs)])
-    require(END.encode() in result, "following literal ran once after receipt recovery")
+    want = end.encode("utf-8")
+    if hide_catalog:
+        c.job.hide_catalog()
+    original = catalog.full_inventory(c.job.runs)
+    private = catalog.full_inventory(c.home)
+    requests = (list(c.gmail.requests), list(c.google.requests))
+    emitted = c.result(11, want, approval)
+    c.result(11, want, approval)
+    intermediate = confirmed_literal(c, token, plan, emitted)
+    require(catalog.full_inventory(c.job.runs) == original and catalog.full_inventory(c.home) == private,
+            "fresh exports left the runstore, credentials and intents intact")
+    if hide_catalog:
+        require(not c.job.config.exists() and not c.job.store.exists(), "catalog stayed inaccessible")
+    else:
+        damaged = c.job.dir / "result-copy"
+        shutil.copytree(c.job.runs, damaged)
+        for label, rid, mutate in catalog.native_result_mutations(damaged, 11, intermediate, prefix_receipt, prefix_journal):
+            try:
+                mutate()
+                mutated = catalog.full_inventory(damaged)
+                require(mutated != original, "the damage changed the copy")
+                c.result(rid, None, approval, store=damaged)
+                require(catalog.full_inventory(damaged) == mutated, "the refusal left the damage intact")
+                catalog.restore_tree(damaged, c.job.runs)
+                require(catalog.full_inventory(damaged) == original, "the copy was restored exactly")
+                c.result(11, want, approval, store=damaged)
+            except AssertionError as error:
+                error.add_note(label)
+                raise
+        require(catalog.full_inventory(c.job.runs) == original and catalog.full_inventory(damaged) == original and
+                catalog.full_inventory(c.home) == private, "damaged and restored exports left both stores intact")
+    require((c.gmail.requests, c.google.requests) == requests and not c.google.requests,
+            "result reads made no Gmail or OAuth request")
+    require(not list(result_home.iterdir()), "result reads left the empty home intact")
     c.assert_only_draft(frozen)
 
 
@@ -428,6 +553,7 @@ def main():
     peers = gmail.Run(seeder, binary, root)
     cases = {
         "local_denials": local_denials, "cuts": cut_and_recover, "race": race,
+        "cuts_catalog_inaccessible": lambda c: cut_and_recover(c, "雪の確認 café \t\n ", hide_catalog=True),
         "refresh": failed_refresh, "before_post": before_post, "after_post": interrupted_after_post,
         "lost_stdout": lost_stdout, "receipt_fault": lambda c: lost_receipt_or_drift(c, False),
         "login_changed_after_post": lambda c: lost_receipt_or_drift(c, True),

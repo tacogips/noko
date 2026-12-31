@@ -96,6 +96,7 @@ CRASH_POINT = "after_receipt_commit:1"
 CRASH_EXIT = 42
 RUN = 1
 MAGIC_ORDINARY, MAGIC_MODEL, MAGIC_PROFILE = b"NOKOCAT1", b"NOKOCAT2", b"NOKOCAT3"
+MAGIC_NATIVE = b"NOKONAT1"
 MAGIC_PLAN, MAGIC_LEGACY, MAGIC_UNKNOWN = b"NOKOPLN1", b"NOKOHST1", b"NOKOCAT9"
 POLICY_TAG = b"noko-catalog-durable-1"
 POLICY_PREFIX = b"noko-local-v1/runhost-2/node-access/stated-or-default"
@@ -684,6 +685,10 @@ def scenario_happy(run, label, binary, driver):
         for name, argv in job.readers().items():
             rr = job.noko(argv)
             ok = rr.returncode == 0
+            if name == "session result":
+                check((rr.returncode, rr.stdout, rr.stderr) ==
+                      (1, "", "noko session: error: result unavailable\n"),
+                      f"{label}/happy: ordinary catalog binding refuses root result")
             check(ok or (rr.stdout == "" and re.fullmatch(r"noko( workflow [a-z]+:|: workflow [a-z]+:| session: error:)[ a-z_0-9]*\n", rr.stderr) is not None),
                   f"{label}/happy: reader {name} succeeds or refuses explicitly: rc={rr.returncode} {rr.stderr[:80]!r}")
             check(full_inventory(job.runs) == inv and job.prompts() == [DEFAULT_LEAD + TOPIC], f"{label}/happy: reader {name} changes and starts nothing")
@@ -934,6 +939,86 @@ def scenario_tamper(run, label, binary, driver):
         check(len(job.launches()) == 1, f"{label}/tamper: one start after every cut")
     finally:
         job.close()
+
+
+def native_result_mutations(store, rid, intermediate, prefix_receipt, prefix_journal):
+    """Independent mutations of a successful native copy. The caller restores per case.
+
+    The sealed alternatives deliberately remain well formed at their own layer.
+    They must lose to exact agreement with the other persisted evidence.
+    """
+    host, run = store / f"h-{rid:016x}", store / f"{rid:016x}"
+    token, source, pin = (host / name for name in ("snapshot", "source", "instance"))
+    binding, receipt, journal, blob = host / "binding", host / "receipt", run / "journal", host / intermediate
+    b, r, snap, image = (p.read_bytes() for p in (binding, receipt, token, journal))
+
+    def patch(data, offset, value):
+        return data[:offset] + value + data[offset + len(value):]
+
+    def sealed_receipt(changed):
+        return changed[:733] + sha(changed[:733])
+
+    def binding_and_receipt(changed):
+        # Change the receipt's binding too, so pair inequality is no shortcut.
+        binding.write_bytes(changed)
+        receipt.write_bytes(sealed_receipt(patch(r, 8, changed)))
+
+    def stale_pair():
+        receipt.write_bytes(prefix_receipt)
+        journal.write_bytes(prefix_journal)
+
+    def foreign_run():
+        host.rename(store / f"h-{rid + 1:016x}")
+        run.rename(store / f"{rid + 1:016x}")
+
+    def false_sink():
+        # The last frame, its seal and the receipt agree on a false digest.
+        # Only replay against the original plan can rule out that closure.
+        frame_size, = struct.unpack_from("<H", image, 10)
+        start = len(image) - 80 - frame_size
+        frame = image[start:-80]
+        terminal_hash = 14 + 597 + 201
+        closure_hash = 14 + 415 + 45
+        forged = flip(frame[terminal_hash:terminal_hash + 32])
+        frame = patch(patch(frame, terminal_hash, forged), closure_hash, forged)
+        chain = sha(image[start - 32:start] + frame[:-32])
+        seal = image[-80:-48] + chain
+        journal.write_bytes(image[:start] + frame[:-32] + chain + seal + sha(seal))
+        receipt.write_bytes(sealed_receipt(patch(patch(r, 288 + 201, forged), 248, chain)))
+
+    # NKORCP01 offsets are the fixed binding/chain/terminal wire layout.
+    decisive = 288 + 81
+    for description, offset in (("decisive identity run", decisive),
+                                ("decisive ticket run", decisive + 72),
+                                ("decisive serial", decisive + 80),
+                                ("decisive index", decisive + 84),
+                                ("decisive wave", decisive + 88),
+                                ("decisive attempt", decisive + 96),
+                                ("sink length", 288 + 197), ("sink digest", 288 + 201),
+                                ("chain", 248)):
+        yield description + " with valid receipt checksum", rid, (
+            lambda offset=offset: receipt.write_bytes(sealed_receipt(flip(r, offset)))
+        )
+    for magic in (MAGIC_ORDINARY, MAGIC_MODEL, MAGIC_PROFILE, MAGIC_UNKNOWN):
+        yield f"crossed magic {magic!r}", rid, lambda magic=magic: binding_and_receipt(reseal(magic + b[8:]))
+    yield "foreign binding policy with valid checksums", rid, lambda: binding_and_receipt(reseal(flip(b, POL_AT.start), header=True))
+    yield "receipt binding differs", rid, lambda: receipt.write_bytes(
+        sealed_receipt(patch(r, 8, reseal(flip(b, FP_AT.start)))))
+    yield "receipt checksum", rid, lambda: receipt.write_bytes(flip(r, len(r) - 1))
+    yield "snapshot authority", rid, lambda: token.write_bytes(flip(snap, 0))
+    yield "snapshot ID, same length", rid, lambda: token.write_bytes(flip(snap, 17))
+    yield "snapshot sequence", rid, lambda: token.write_bytes(patch(snap, len(snap) - 8, struct.pack(">q", 2)))
+    yield "instance pin, same length", rid, lambda: pin.write_bytes(flip(pin.read_bytes()))
+    yield "frozen source, same length", rid, lambda: source.write_bytes(source.read_bytes().replace(b'"ready"', b'"other"'))
+    yield "intermediate result, same length", rid, lambda: blob.write_bytes(flip(blob.read_bytes()))
+    yield "journal frame, same length", rid, lambda: journal.write_bytes(flip(image, 144 + 14))
+    yield "journal closure and terminal with matching resealed false sink", rid, false_sink
+    yield "journal prefix with valid seal", rid, lambda: journal.write_bytes(prefix_journal)
+    yield "stale receipt with valid checksum", rid, lambda: receipt.write_bytes(prefix_receipt)
+    yield "stale confirmed pair", rid, stale_pair
+    yield "copied evidence under another run", rid + 1, foreign_run
+    for path in (token, source, pin, binding, receipt, journal, blob):
+        yield f"missing {path.name}", rid, path.unlink
 
 
 def damage_database(job, data, needle):
@@ -1214,6 +1299,15 @@ def scenario_fingerprint(run, label, binary, driver):
         log = rec / "launches.log"
         check(log.exists() and len([l for l in log.read_text().splitlines() if l.strip()]) == 1,
               f"{label}/fingerprint: the profile fake started exactly once")
+        before_reads = job.effects()
+        profile_log = log.read_bytes()
+        for rid in (1, 2, 3, 4, 5):
+            read = job.noko(job.readers(rid)["session result"], catalog=False)
+            check((read.returncode, read.stdout, read.stderr) ==
+                  (1, "", "noko session: error: result unavailable\n"),
+                  f"{label}/fingerprint: catalog result remains refused for run {rid}")
+        job.unchanged(before_reads, f"{label}/fingerprint: unsupported result readers")
+        check(log.read_bytes() == profile_log, f"{label}/fingerprint: no additional profile launch")
         # The routes are pairwise distinct and none is the absent fingerprint.
         bindings = {"ordinary": b1, "explicit": b2, "model": b3, "none": b4, "profile": b5}
         if all(bindings.values()):

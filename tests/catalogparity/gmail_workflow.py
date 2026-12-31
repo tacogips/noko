@@ -11,6 +11,8 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "odin/catalog"))
 from fixture_fds import fd_env, fixture_fds
+sys.path.insert(0, str(ROOT / "tests/catalog_durable"))
+from process_check import full_inventory
 
 COLLECT = ("--authorize-launch", "--connector-grant", "gmail.collect@reader")
 CONTINUE = ("--authorize-launch", "--connector-grant", "gmail.resume@reader")
@@ -105,6 +107,13 @@ class Fixture:
 
     def status(self, run_id):
         return json.loads(self.workflow("status", "--store", self.runs, "--run-id", run_id))
+
+    def refused_result(self, run_id):
+        before = full_inventory(self.runs)
+        out, err = self.call(self.noko, "session", "result", run_id, "--store", self.runs, expected=1)
+        require((out, err) == (b"", b"noko session: error: result unavailable\n"),
+                "session result must refuse with empty stdout")
+        require(full_inventory(self.runs) == before, "refused result changed the runstore")
 
 
 def require_effects(stderr, *want):
@@ -206,6 +215,7 @@ def recover(f, original):
     terminal = f.status(3)["terminal"]
     require(terminal["cause"] == "ambiguous" and len(terminal["uncertain"]) == 1,
             "a started read without a receipt did not stay uncertain")
+    f.refused_result(3)
 
     continuation = f.register("continuation", definition("continuation", read_op("gmail.resume")))
     _, err = f.start(4, continuation, CONTINUE)
@@ -233,6 +243,53 @@ def draft_admission(f):
     require_effects(err)
     require(f.status(11)["terminal"]["cause"] == "ambiguous", "lost draft reply did not stay uncertain")
     require(not any(b"d-fixture" in data for data in f.results(11).values()), "lost reply fabricated a draft receipt")
+    f.refused_result(11)
+
+
+def refused_catalog_sinks(f):
+    help_text, err = f.call(f.noko, "help", "session")
+    require(not err and b"session result N --store ROOT" in help_text and b"native catalog run" in help_text,
+            "session help describes verified native literal output")
+    native = json.loads(definition("native-sink", read_op()))
+    native["nodes"].pop()
+    native["steps"].pop()
+    native["transitions"].pop()
+    pinned = f.register("native-sink", json.dumps(native).encode())
+    _, err = f.start(20, pinned, COLLECT)
+    require_effects(err, "collect")
+    view = f.status(20)
+    blobs = list(f.results(20).values())
+    require(len(blobs) == 1 and json.loads(blobs[0]) == READ_RESULT and
+            view["terminal"]["cause"] == "succeeded" and view["terminal"]["decisive"][1] == "1",
+            "native sink completed with the connector result")
+    f.refused_result(20)
+
+    passed = json.loads(definition("pass-sink", read_op()))
+    # A literal with exactly the same bytes is reachable in the graph but
+    # never executed on this route. The actual sink is a pass.
+    passed["nodes"][-1]["text"] = blobs[0].decode("utf-8")
+    passed["nodes"].append({"id": "copy", "kind": "pass"})
+    passed["steps"].append({"id": "copy", "nodeId": "copy"})
+    passed["transitions"][-1]["target"]["equals"] = "other reply"
+    passed["transitions"].append({"fromStepId": "mail",
+                                  "target": {"kind": "local", "toStepId": "copy", "otherwise": True}})
+    pinned = f.register("pass-sink", json.dumps(passed).encode())
+    _, err = f.start(21, pinned, COLLECT)
+    require_effects(err, "collect")
+    view = f.status(21)
+    require(view["terminal"]["cause"] == "succeeded" and view["terminal"]["sink"] ==
+            {"size": str(len(blobs[0])), "hash": hashlib.sha256(blobs[0]).hexdigest()} and
+            [row["key"][1] for row in view["receipts"]] == ["0", "1", "3"],
+            "pass forwarded the identical bytes and skipped the matching literal")
+    f.refused_result(21)
+
+    failed = json.loads(definition("failed-sink", read_op()))
+    failed["nodes"][-1] = {"id": "finish", "kind": "fail"}
+    pinned = f.register("failed-sink", json.dumps(failed).encode())
+    _, err = f.start(22, pinned, COLLECT, expected=1)
+    require_effects(err, "collect")
+    require(f.status(22)["terminal"]["cause"] == "failed", "failure reached a confirmed terminal")
+    f.refused_result(22)
 
 
 if __name__ == "__main__":
@@ -243,4 +300,5 @@ if __name__ == "__main__":
     fixture = Fixture(parser.parse_args())
     recover(fixture, schemas_and_grants(fixture))
     draft_admission(fixture)
+    refused_catalog_sinks(fixture)
     print(f"stored Gmail workflow checks passed ({fixture.count} subprocess logs in {fixture.root / 'logs'})")
