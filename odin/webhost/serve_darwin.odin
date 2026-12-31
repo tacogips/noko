@@ -816,7 +816,25 @@ serve :: proc(
 	device_root := "", // borrowed for the whole call, empty without a mount
 	drafter := Drafter{}, // borrowed for the whole call, zero without an agent
 	browser := Browser_Document{},
+	account := Account_Mount{},
 ) -> (result: Serve_Error) {
+	if account.enabled {
+		conflicts: lw.Account_Mounts
+		if store != {} {conflicts += {.store}}
+		if console != {} {conflicts += {.grant, .ordinary_console}}
+		if writes != {} {conflicts += {.writer}}
+		if editor != {} || drafter != {} {conflicts += {.editor}}
+		if workers != {} {conflicts += {.workers}}
+		if profile_dir != "" {conflicts += {.configuration}}
+		if graphql != {} {conflicts += {.graphql}}
+		if graphql.process_read {conflicts += {.process_read}}
+		if auth != {} {conflicts += {.ordinary_auth}}
+		if settings != {} {conflicts += {.settings}}
+		if device_root != "" {conflicts += {.device}}
+		if browser != {} {conflicts += {.ordinary_console}}
+		return serve_account(home, profile, requested, announce, allocator, account, conflicts)
+	}
+	if account != {} {return .State}
 	// serve owns an opened GraphQL context from here on, on every return.
 	mounted_graphql := graphql
 	defer _ = graphql_close(&mounted_graphql, allocator)

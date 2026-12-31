@@ -221,9 +221,9 @@ read_private :: proc(dir: i32, name: cstring, buf: []u8) -> (n: int, state: File
 	return total, .Safe
 }
 
-// The exclusive publication lock. Closing the descriptor releases it.
+// Open the private lock file. Lock ownership is acquired separately.
 @(private)
-lock_state :: proc(dir: i32) -> i32 {
+open_state_lock :: proc(dir: i32) -> i32 {
 	name := cstring(LOCK_NAME)
 	fd := i32(posix.openat(posix.FD(dir), name, {.RDWR, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC, .NONBLOCK}, transmute(posix.mode_t)u16(0o600)))
 	if fd >= 0 {
@@ -240,6 +240,14 @@ lock_state :: proc(dir: i32) -> i32 {
 		close_fd(fd)
 		return -1
 	}
+	return fd
+}
+
+// The exclusive publication lock. Closing the descriptor releases it.
+@(private)
+lock_state :: proc(dir: i32) -> i32 {
+	fd := open_state_lock(dir)
+	if fd < 0 {return -1}
 	for _ in 0 ..< 1000 {
 		if wh_flock(fd, 2 | 4) == 0 {return fd} // LOCK_EX | LOCK_NB
 		time.sleep(5 * time.Millisecond)

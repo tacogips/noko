@@ -55,17 +55,19 @@ control_reset :: proc(control: ^Control) {
 // Own the profile directory, then bind. Any preexisting socket entry is
 // ambiguous and refused. state is ~/.noko opened privately.
 @(private)
-control_open :: proc(control: ^Control, state: i32, profile: string) -> (ok: bool) {
+control_open :: proc(control: ^Control, state: i32, profile: string, isolated := false) -> (ok: bool) {
 	defer if !ok {control_close(control)}
 	parent := open_dir(state, CONTROL_PARENT, true)
 	if parent < 0 {return false}
 	defer close_fd(parent)
+	if isolated && !account_no_acl(parent) {return false}
 	control.dir = open_dir(parent, profile, true)
-	if control.dir < 0 {return false}
+	if control.dir < 0 || (isolated && !account_no_acl(control.dir)) {return false}
 
 	control.lock = i32(posix.openat(posix.FD(control.dir), CONTROL_LOCK, {.RDWR, .CREAT, .NOFOLLOW, .CLOEXEC, .NONBLOCK}, transmute(posix.mode_t)u16(0o600)))
 	if control.lock < 0 {return false}
 	if _, safe := entry_ok(control.lock, MODE_FILE_PRIVATE); !safe {return false}
+	if isolated && !account_entry_matches(control.dir, CONTROL_LOCK, control.lock, MODE_FILE_PRIVATE) {return false}
 	if wh_flock(control.lock, 2 | 4) != 0 {return false} // LOCK_EX | LOCK_NB
 
 	if _, found, missing := socket_entry(control.dir); found || !missing {return false}
@@ -75,8 +77,10 @@ control_open :: proc(control: ^Control, state: i32, profile: string) -> (ok: boo
 	if !found {return false}
 	control.identity, control.bound = identity, true
 	if !restrict_in(control.dir) {return false}
-	control.identity, found, _ = socket_entry(control.dir)
-	if !found || control.identity.inode != identity.inode || !private_socket(control.identity) {return false}
+	restricted, still_named, _ := socket_entry(control.dir)
+	if !still_named || restricted.device != identity.device || restricted.inode != identity.inode ||
+	   !private_socket(restricted) {return false}
+	control.identity = restricted
 	return posix.listen(posix.FD(control.listener), CONTROL_SLOTS) == .OK && set_nonblocking(control.listener)
 }
 
@@ -285,4 +289,24 @@ control_service :: proc(control: ^Control, polled: []posix.pollfd) {
 	}
 	// Accept last, so a reused descriptor number cannot take an old event.
 	if accepting {control_accept(control)}
+}
+
+// Account drain suppresses every queued control reply, even on normal stop.
+@(private)
+account_control_close :: proc(control: ^Control) -> bool {
+	ok := true
+	for &slot in control.slots {
+		if slot.fd < 0 {continue}
+		ok = account_close_fd(slot.fd) && ok
+		mem.zero_explicit(raw_data(slot.buf[:]), len(slot.buf))
+		slot.fd, slot.used = -1, 0
+	}
+	ok = account_close_fd(control.listener) && ok
+	if socket_is_ours(control) {
+		ok = (posix.unlinkat(posix.FD(control.dir), CONTROL_SOCKET, {}) == .OK) && ok
+	}
+	ok = account_close_fd(control.lock) && ok
+	ok = account_close_fd(control.dir) && ok
+	control.listener, control.lock, control.dir, control.bound = -1, -1, -1, false
+	return ok
 }
