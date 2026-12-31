@@ -52,20 +52,20 @@ run_saved :: proc(host: ^x.Environment, argv: []string, a: mem.Allocator) {
 	} else if end != 6 {saved_refuse(); return}
 	previewing := mode == "preview"
 	if !previewing && mode != "fresh" && mode != "resume" {fail("fixture saved mode")}
-	cmd, admitted := rh.x_workflow_command(view, &explicit, previewing)
+	cmd, admitted := rh.x_workflow_command(view, &explicit, previewing, a)
 	if !admitted {saved_refuse(); return}
 	host.origin, host.credential = cmd.origin, cmd.credential
 	if cmd.verb != .Read && !x.open_key(host.effects.dir, previewing, host.effects.key) {
 		fail("fixture saved key")
 	}
-	preview, sealed := rh.x_preview_commitment(pinned)
-	if !sealed {saved_refuse(); return}
 	out: [32768]u8
 	if previewing {
 		if cmd.verb != .Plan {saved_refuse(); return}
+		preview, sealed := rh.x_saved_preview_commitment(pinned, view, &explicit)
+		if !sealed {saved_refuse(); return}
 		code, result := x.execute(host, cmd, out[:], a, preview)
 		fmt.println(code, result.category, result.confirmed, result.durable)
-		if result.written > 0 {fmt.print(string(out[:result.written]))}
+		if !fixture_write_output(posix.STDOUT_FILENO, out[:result.written]) {fail("fixture saved preview output")}
 		return
 	}
 	st: posix.stat_t
@@ -78,8 +78,8 @@ run_saved :: proc(host: ^x.Environment, argv: []string, a: mem.Allocator) {
 		connector = {preview = pinned, policy = {0 = 1}, device = u64(st.st_dev), inode = u64(st.st_ino),
 			ticket = {run_id = run, step = pinned.step_index, serial = 1}},
 	}
-	launch, launch_ok := rh.x_launch_commitment(work.connector)
-	if !launch_ok {saved_refuse(); return}
+	preview, launch, sealed := rh.x_saved_commitments(work.connector, view, &explicit)
+	if !sealed {saved_refuse(); return}
 	if cmd.verb == .Read && spec.get(cmd.id).effect == .Stream {
 		// In the external saved fixture the coordinator's sealed ticket
 		// serves as the exact launch and the fixture owns its private sink.
@@ -99,11 +99,10 @@ run_saved :: proc(host: ^x.Environment, argv: []string, a: mem.Allocator) {
 		fmt.println(code, result.count, result.reason)
 		return
 	}
-	if cmd.verb != .Apply {launch = {}}
 	binding, bound := x.bind_workflow(host, cmd, preview, launch, mode == "fresh", a)
 	if !bound {saved_refuse(); return}
 	work.binding, work.service_binding = binding, binding
 	n, result := rh.x_workflow_dispatch(host, &work, out[:], a)
 	fmt.println("saved", result)
-	if n > 0 {fmt.println(string(out[:n]))}
+	if !fixture_write_output(posix.STDOUT_FILENO, out[:n]) {fail("fixture saved result output")}
 }

@@ -118,9 +118,8 @@ x_workflow_dispatch :: proc(env: ^x.Environment, dispatch: ^Native_Dispatch, out
 	if !dispatch.active(dispatch.live_ctx) || transport.cancelled((^transport.Cancel)(dispatch.cancel)) ||
 	   time.tick_diff(time.tick_now(), dispatch.deadline) <= 0 {return 0, .Stopped}
 	if !dispatch.live(dispatch.live_ctx) {return 0, .Refused}
-	preview, pinned := x_saved_preview_commitment(dispatch.connector.preview, view, &grant)
-	launch, bound := x_saved_launch_commitment(dispatch.connector, preview, view, &grant)
-	if !pinned || !bound {return 0, .Refused}
+	preview, launch, sealed := x_saved_commitments(dispatch.connector, view, &grant)
+	if !sealed {return 0, .Refused}
 
 	active := env^
 	auth_env: sa.Env
@@ -196,6 +195,19 @@ x_saved_preview_commitment :: proc(p: Native_Connector_Preview, v: fp.X_View,
 	out: soc.Digest
 	hash.final(&h, out[:])
 	return out, out != {}
+}
+
+// Derive the paired digests from a catalog-bound preview and its matching
+// view and supplied grant. This performs no account, approval or dispatch I/O.
+x_saved_commitments :: proc(p: Native_Connector_Dispatch, v: fp.X_View,
+                            g: ^X_Grant) -> (soc.Digest, soc.Digest, bool) {
+	if p.preview.operands == {} || p.device == 0 || p.ticket.step != p.preview.step_index ||
+	   !x_workflow_rights(v, g, false) {return {}, {}, false}
+	preview, pinned := x_saved_preview_commitment(p.preview, v, g)
+	if !pinned {return {}, {}, false}
+	launch, bound := x_saved_launch_commitment(p, preview, v, g)
+	if !bound {return {}, {}, false}
+	return preview, launch, true
 }
 
 @(private)
