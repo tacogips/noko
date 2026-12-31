@@ -22,7 +22,7 @@ QUOTA_VALUE_BYTES :: 8192
 
 // Only the quota adapter has this context. The profile borrows the CLI request
 // for the entire serve call. The catalog and table storage are owned here.
-@(private = "file")
+@(private)
 Web_Quota :: struct {
 	table: local.Table,
 	profile: string,
@@ -195,7 +195,7 @@ web_quota_answer :: proc(request: ^webhost.Graphql_Request, allocator: mem.Alloc
 	return web_quota_execute(request, instance_limits(), allocator)
 }
 
-@(private = "file")
+@(private)
 web_quota_execute :: proc(request: ^webhost.Graphql_Request, limits: gql.Limits, allocator: mem.Allocator) -> ([]u8, bool) {
 	if request == nil || request.ctx == nil || !request.process_read || request.attempt == nil ||
 	   request.attempt.phase != .Dispatched || request.attempt.reads != 0 ||
