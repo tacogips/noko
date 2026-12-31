@@ -111,7 +111,7 @@ module meta_reconcile {
   // Variants isolate one changed byte field or validation fact from the exact
   // frame; the audit and attempt IDs are opaque nonzero digest representatives.
   pure val badClaim = Set("domain", "family", "operation", "owner", "generation", "intent",
-    "ordinal", "launch", "plan", "wire", "tag", "endian", "sourceBytes", "echo")
+    "ordinal", "launch", "plan", "wire", "tag", "endian", "length", "echo")
   pure val badPeer = Set("writerUid", "brokerUid")
   pure val badInstall = Set("key", "writerInstall", "signature", "auditSwap", "trailing")
   pure val badReply = Set("falseOk", "extra", "duplicate", "trailing", "auditZero",
@@ -415,7 +415,7 @@ module meta_reconcile {
     .then(act(fault("review", "wire"), none)).expect(cur.decisionStatus == "invalid")
     .then(act(fault("review", "tag"), none)).expect(cur.decisionStatus == "invalid")
     .then(act(fault("review", "endian"), none)).expect(cur.decisionStatus == "invalid")
-    .then(act(fault("review", "sourceBytes"), none)).expect(safe and cur.decisionStatus == "invalid")
+    .then(act(fault("review", "length"), none)).expect(safe and cur.decisionStatus == "invalid")
   run checked_target_run = signed
     .then(act(fault("review", "accountOnly"), none)).expect(cur.lookups == 0)
     .then(act(fault("review", "accountPrefix"), none)).expect(cur.lookups == 0)
@@ -449,7 +449,7 @@ module meta_reconcile {
     .then(act(fault("review", "wire"), none)).expect(safe and cur.decisionStatus == "invalid")
     .then(act(fault("review", "tag"), none)).expect(safe and cur.decisionStatus == "invalid")
     .then(act(fault("review", "endian"), none)).expect(safe and cur.decisionStatus == "invalid")
-    .then(act(fault("review", "sourceBytes"), none)).expect(safe and cur.decisionStatus == "invalid")
+    .then(act(fault("review", "length"), none)).expect(safe and cur.decisionStatus == "invalid")
     .then(act(fault("review", "echo"), none)).expect(safe and cur.decisionStatus == "invalid")
 
   run all_required_bindings_run = signed
