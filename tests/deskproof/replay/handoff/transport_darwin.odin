@@ -2,8 +2,55 @@
 package handoff
 
 import "core:reflect"
+import "core:sys/posix"
 import link "../../transport/link"
 import wh "../../../../odin/workerhost"
+
+// The bound entry has a closed launch ABI. Capture custody before any
+// operation can open a file and reuse an absent slot.
+@(private)
+Launch_Custody :: struct {record, projection: bool}
+
+@(private)
+inherit_launch :: proc(s: Site) -> (Launch_Custody, bool) {
+	record, record_err := inherited_slot(link.RECORD_FD)
+	projection, projection_err := inherited_slot(link.PROJECTION_FD)
+	record_known := same(s, "launch.record.stat", posix.Errno(0), record_err)
+	projection_known := same(s, "launch.projection.stat", posix.Errno(0), projection_err)
+	return {record, projection}, record_known && projection_known
+}
+
+@(private = "file")
+inherited_slot :: proc(fd: posix.FD) -> (bool, posix.Errno) {
+	st: posix.stat_t
+	if posix.fstat(fd, &st) == .OK {return true, {}}
+	err := posix.errno()
+	if err == .EBADF {return false, {}}
+	return false, err
+}
+
+// Release both independently in this order, even when the first close
+// fails. Clear custody before close because Darwin consumes it on EINTR.
+@(private)
+close_launch :: proc(s: Site, custody: ^Launch_Custody, errors: ^[2]link.Error) -> int {
+	count := 0
+	if !close_launch_slot(s, "launch.projection.close", link.PROJECTION_FD, &custody.projection) {
+		errors[count] = .Close
+		count += 1
+	}
+	if !close_launch_slot(s, "launch.record.close", link.RECORD_FD, &custody.record) {
+		errors[count] = .Close
+		count += 1
+	}
+	return count
+}
+
+@(private = "file")
+close_launch_slot :: proc(s: Site, field: string, fd: posix.FD, owned: ^bool) -> bool {
+	if !owned^ {return true}
+	owned^ = false
+	return same(s, field, posix.result.OK, posix.close(fd))
+}
 
 // The staged peer has a matching standalone codec and no checkout imports.
 

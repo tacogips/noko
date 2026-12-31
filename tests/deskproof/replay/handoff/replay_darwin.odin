@@ -15,26 +15,54 @@ import x "../../../../odin/instanceexecution"
 import store "../../../../odin/instances"
 import wh "../../../../odin/workerhost"
 
+@(private)
+BOUND :: #config(DESKPROOF_BOUND, false)
+
 check_trace :: proc(path: string, allocator: mem.Allocator) -> bool {
-	context.allocator = allocator
+	when BOUND {
+		return check_bound_trace(path, os.args, allocator)
+	} else {
+		return check_handoff_trace(Site{path, 0}, allocator)
+	}
+}
+
+@(private)
+check_bound_trace :: proc(path: string, args: []string, allocator: mem.Allocator) -> bool {
 	s := Site{path, 0}
+	custody, recorded := inherit_launch(s)
+	checked := false
+	if recorded {
+		if len(args) != 3 || args[0] == "" || args[1] != "handoff" || args[2] != path {
+			_ = fail(s, "launch.arguments", "[runner, handoff, path]", args)
+		} else if !custody.record {
+			_ = fail(s, "launch.record", "inherited launch record", posix.Errno.EBADF)
+		} else {
+			checked = check_handoff_trace(s, allocator, &custody)
+		}
+	}
+	cleanup: [2]link.Error
+	closed := close_launch(s, &custody, &cleanup) == 0
+	return checked && closed
+}
+
+@(private)
+check_handoff_trace :: proc(s: Site, allocator: mem.Allocator, custody: ^Launch_Custody = nil) -> bool {
+	context.allocator = allocator
 	scratch: virtual.Arena
 	if err := virtual.arena_init_growing(&scratch); err != nil {
 		return fail(s, "trace.workspace", "arena", err)
 	}
 	defer virtual.arena_destroy(&scratch)
 	context.temp_allocator = virtual.arena_allocator(&scratch)
-	// Direct controls use no launch descriptor. A present malformed
-	// descriptor must fail closed rather than select the standalone path.
-	bound := posix.fcntl(link.RECORD_FD, .GETFD) >= 0
-	if !bound && posix.errno() != .EBADF {return fail(s, "launch.descriptor", "absent or sealed", posix.errno())}
-	if bound {
-		data, read_ok := read_bound_trace(s, allocator)
+	if custody != nil {
+		id, err := link.launch_identity()
+		if err != .None {return fail(s, "launch.identity", link.Error.None, err)}
+		if !same(s, "launch.lane", link.Lane.Handoff, id.lane) {return false}
+		data := read_bound_trace(s, allocator) or_return
 		defer delete(data, allocator)
-		checked := read_ok && replay_bound(s, data, allocator)
-		closed := same(s, "launch.record.close", posix.result.OK, posix.close(link.RECORD_FD))
-		return checked && closed
+		return replay_bound(s, data, allocator, id, custody)
 	}
+	path := s.path
 	file, err := os.open(path)
 	if err != nil {return fail(s, "trace.open", "readable ITF", err)}
 	data, read_ok := read_trace(s, file, allocator)
@@ -225,50 +253,83 @@ observed_binding :: proc(s: Site, f: ^Fixture, stored: Store_View, stamp: app.De
 }
 
 @(private)
-replay_bound :: proc(s: Site, data: []u8, allocator: mem.Allocator) -> bool {
-	id, err := link.launch_identity()
-	if err != .None || id.lane != .Handoff {return fail(s, "launch.identity", link.Lane.Handoff, err)}
-	if id.schema == .Frozen_Handoff {
-		_, bind_err := link.bind(s.path, data, .Handoff, id.schema, id.start, id.rows, validate_frozen_bound)
-		if bind_err != .None {return fail(s, "launch.frozen", link.Error.None, bind_err)}
-		return true
-	}
+replay_bound :: proc(s: Site, data: []u8, allocator: mem.Allocator, id: link.Identity,
+                     custody: ^Launch_Custody) -> bool {
 	start: Start
-	rows := decode_trace(s, data, allocator, start_out = &start, bound = id.start, bound_schema = id.schema) or_return
+	rows: []Row
+	validator: link.Frozen_Validator
 	defer delete(rows, allocator)
-	if !same(s, "launch.rows", u64(id.rows), u64(len(rows))) {return false}
-	plan, bind_err := link.bind(s.path, data, .Handoff, id.schema, id.start, id.rows)
+	if id.schema == .Frozen_Handoff {
+		// The historical validator compares the complete 12-row word.
+		if !same(s, "launch.rows", u32(12), id.rows) {return false}
+		validator = validate_frozen_bound
+	} else {
+		rows = decode_trace(s, data, allocator, start_out = &start, bound = id.start, bound_schema = id.schema) or_return
+		if !same(s, "launch.rows", u64(id.rows), u64(len(rows))) {return false}
+	}
+	plan, bind_err := link.bind(s.path, data, .Handoff, id.schema, id.start, id.rows, validator)
 	if bind_err != .None {return fail(s, "launch.bind", link.Error.None, bind_err)}
-	_, private_route, _, _, route_err := link.launch_info(&plan)
+	bound_id, private_route, _, _, route_err := link.launch_info(&plan)
 	if route_err != .None {return fail(s, "launch.route", link.Error.None, route_err)}
+	if !same(s, "launch.bound_identity", id, bound_id) ||
+	   !same(s, "launch.projection.present", private_route, custody.projection) {return false}
+	if id.schema == .Frozen_Handoff {return true}
 	if !private_route {return replay(s.path, rows, allocator, start)}
-	return replay_companion(s, &plan, id, rows, allocator)
+	return replay_companion(s, &plan, id, rows, allocator, custody)
 }
 
 @(private)
-replay_companion :: proc(s: Site, plan: ^link.Plan, id: link.Identity, rows: []Row, allocator: mem.Allocator) -> bool {
+replay_companion :: proc(s: Site, plan: ^link.Plan, id: link.Identity, rows: []Row, allocator: mem.Allocator,
+                         custody: ^Launch_Custody) -> bool {
 	slash := strings.last_index_byte(s.path, '/')
 	if slash <= 0 {return fail(s, "launch.output", "absolute trace directory", s.path)}
 	output := s.path[:slash]
 	now, clock_error := link.now_ms()
 	if clock_error != .None {return fail(s, "launch.clock", link.Error.None, clock_error)}
-	end, deadline_error := link.ordinary_end(now, max(u64))
+	limit := plan.projection.end - link.STEP_MS
+	end, deadline_error := link.ordinary_end(now, limit)
 	if deadline_error != .None {return fail(s, "launch.deadline", link.Error.None, deadline_error)}
 	logs: link.Diagnostic_Logs
 	fds, err := link.create_diagnostics(&logs, output, end)
+	cut := link.First_Cut{field = "diagnostics"}
 	client: link.Client
-	if err == .None {err = link.open(&client, plan, fds, allocator)}
-	cut: link.First_Cut
-	if err == .None {err = exchange_rows(s, &client, id.schema, rows, &cut)}
-	// The same absolute deadline covers close and final log collection.
+	if err == .None {
+		cut.field = "launch.open"
+		err = link.open(&client, plan, fds, allocator)
+		if client.projection_consumed {custody.projection = false}
+		if err == .None && !client.projection_consumed {err = .State}
+	}
+	if err == .None {
+		cut = {}
+		err = exchange_rows(s, &client, id.schema, rows, &cut)
+	}
+	// Close and diagnostics share an absolute deadline. Only the abort
+	// path can use the final reserved part of the sealed budget.
 	now, clock_error = link.now_ms()
-	if clock_error == .None {end, clock_error = link.ordinary_end(now, max(u64))}
+	if clock_error == .None {
+		if err == .None {
+			close_end, end_error := link.ordinary_end(now, limit)
+			clock_error = end_error
+			if end_error == .None {end = close_end}
+		} else if abort_end, abort_error := link.ordinary_end(now, plan.projection.end); abort_error == .None {
+			end = abort_end
+		}
+	}
 	if err == .None {err = clock_error}
 	if err == .None {err = link.finish(&client)}
-	if err != .None {_ = link.abort(&client)}
-	report := link.finish_diagnostics(&logs, &client, id, output, end, err,
-		&cut if cut.field != "" else nil)
+	report := finish_companion(s, &logs, &client, id, output, end, err, &cut, custody)
 	return same(s, "transport.complete", link.Error.None, report)
+}
+
+@(private)
+finish_companion :: proc(s: Site, logs: ^link.Diagnostic_Logs, client: ^link.Client, id: link.Identity,
+                         output: string, end: u64, first: link.Error, cut: ^link.First_Cut,
+                         custody: ^Launch_Custody) -> link.Error {
+	if first != .None {_ = link.abort(client)}
+	cleanup: [2]link.Error
+	count := close_launch(s, custody, &cleanup)
+	return link.finish_diagnostics(logs, client, id, output, end, first,
+		cut if cut.field != "" else nil, cleanup[:count])
 }
 
 @(private)
