@@ -20,7 +20,9 @@ witnesses, independent checks and non-goals of that contract.
   pending and the actual successor. Cleanup requires proven promotion and
   retains replay. Strengthen with indexed implies exact leaf and receipt,
   successor implies indexed and drained, and no authorization while reopen
-  is required. A raw recovery hint conveys no authority.
+  is required. A raw recovery hint conveys no authority. A draft belongs
+  to its exchange predecessor until consumed or dropped. It can outlive
+  promotion but can authorize prepare only at that same owner position.
 
 No arithmetic change. Any change to an exact algorithm needs a separate
 reviewed Lean statement first, then proof and independent review before Odin.
@@ -96,7 +98,12 @@ operands and witness paths. No verdict alone justifies a change.
   gives Conflict, otherwise committed fence or Unknown mapped to Uncertain.
   Keep Commit-only refusals atomic. Do not change ees_reply_status, where
   Conflict maps to Log_Failed. Test composite reconciliation separately.
-* Keep denial of live abandon after fence and all existing prune semantics.
+* Keep reply.qnt abandon and all existing prune semantics. A live refusal
+  returns Inbound_Status.Denied, including inside the transaction after a
+  fence with exact projection. The unchanged ees_reply_status yields
+  Stopped for Denied, Log_Failed for Conflict. Keep the abandon domain
+  `Stopped|Ok|Uncertain` (Denied, No_Effect, storage Unknown respectively).
+  Preserve the original session ID and entire state on clean refusal.
   Add non-exported directed cases for each precedence pair, both Torn
   paths, failed commit images and abandon at every parked phase.
 
@@ -129,6 +136,34 @@ operands and witness paths. No verdict alone justifies a change.
   promotion cannot authorize a new handoff. Exercise refusal at the owner
   boundary and independently check the raw pending comparison with its
   original request. Never substitute the new predecessor in a stale request.
+* Freeze this contract with Lane C before editing either model. Extend
+  relay.qnt State by exactly `draftPrior: str` after draft and
+  `indexed: bool` after seen. In safe require draftPrior in {"", "Prior",
+  "Successor"}, empty iff draft is empty, with stamp zero iff empty.
+  A nonempty draft requires Open and positive stamp. Successor draftPrior
+  implies Successor cursor. Permit Prior at Successor. Initialize draftPrior
+  empty. On valid exchange Page capture s.cursor with the frame and stamp.
+  Every drop clears all three. Clear them together on prepare consume
+  (confirmed Publish or Duplicate only). Preserve them on Hold, Denied,
+  Unknown and all other non-dropping steps including promotion and cleanup.
+  Unknown still blocks use until recovery.
+* In prepare build the observed page and checksum from draftPrior, never
+  rebase on s.cursor. With the existing action guards, first deny bad
+  evidence or draftPrior != s.cursor, before pending comparison, freshness,
+  expiry deletion, retained lookup or quota. Keep the Commit-only refusal
+  executable with state unchanged. Matching pending still bypasses skew.
+  A new exchange even between promotion and cleanup captures Successor,
+  so its page cannot equal pending Prior. Retain all insertion guards.
+* Require a non-exported directed test and matching native regression.
+  From init connect, exchange Original/Base, prepare Exact/Base/Commit,
+  exchange Original/Base again, then saveCandidate, receipt, seen and
+  promote (each Exact/Commit). Require Prior draft at Successor. Settle
+  via settled(Successor, Exact, Commit), then prepare Exact/AtExpiry/Commit
+  must give Denied with draft intact, pending absent, replay unchanged,
+  one acceptance and one promotion. Also probe refusal before cleanup
+  on a separate path at AfterExpiry. After cleanup disconnect, connect,
+  exchange Original/AtExpiry anew and require Successor draft and Duplicate
+  at equality with complete consumption. Keep collision_run unchanged.
 * CanonicalConflict as a genuine wire with identical signed input and a
   different canonical value is irreconcilable under fixed registration
   and deterministic parsing (hookintake/intake.odin 283–287,
@@ -197,13 +232,24 @@ and observation settlement in inbound_finalize and inbound_finalize_db.
 The shared recovery boolean currently lets a live owner release fenced
 work as Uncertain while a callback can resume. Under the same current lock
 and immediate transaction require exact pending, no attempt or proof,
-matching binding, phase and history for live No_Effect. Deny fenced live
-abandon without mutation. Preserve terminal recognition for orphan recovery,
+matching binding, phase and history for live No_Effect. In live abandon
+mode only, inbound_finalize_db returns .Denied on a failed permission
+check, including an existing uncertain attempt, before terminal recognition
+or any writes. Call inbound_end with ok=false and failure=.Denied
+and return .Denied from inbound_finalize and inbound_abandon after
+confirmed rollback and close. Preserve .Unknown on rollback or close
+failure and existing storage errors. Keep .Conflict for conflicting orphan
+recovery or settlement checks. Preserve terminal recognition for orphan recovery,
 real settlement ticket checks and all rollback errors. Test Fenced, Entered,
 Silent and Posted, then release the barrier to one original settlement.
 Test bad projection, pre-fence No_Effect, interrupted uncertain with bit
 zero and failed settlement followed by custody close and actual recovery.
-Keep the original caller's failure visible until reconciled.
+From init, arm, witness Exact, reserve A/Exact/Commit, project Sync,
+activate Exact/Commit and fence Valid/Commit. At each parked phase require
+abandon Exact/Commit to yield raw .Denied and mapped .Stopped. Check
+unchanged SQL, unsettled proof, custody, phase and effect counts before
+resuming. Separately require ees_reply_reconcile_live to return the
+original failure when abandonment is refused. Only a mapped Ok replaces it.
 
 Provide store-local ODIN_TEST one-shot faults scoped by target transaction
 and key. Old forces COMMIT refusal with verified rollback, New loses the
@@ -259,8 +305,13 @@ runtime production switch.
 Own events_inboxproof_darwin_test.odin only. Admit Torn result exclusively
 for project(Torn). Require ChangedToken with ChangedWire only for successful
 BodyConflict exchange, Token with Wire for other Page outputs, empty pair
-otherwise. Keep original pending grammar. Require the new indexed boolean
-in current relay images. Reject crossed pairs, extra or missing fields,
+otherwise. Keep original pending grammar. In INBOXPROOF_RELAY_FIELDS retain
+all 19 fields and domains and insert `{"draftPrior", "|Prior|Successor"}`
+after draft and `{"indexed", Inboxproof_Field_Kind.Boolean}` after seen.
+Require exactly 21 State fields on init and every row via inboxproof_itf_fields.
+Reject missing, mistyped or out-of-domain additions and inconsistent
+draft/empty predecessor pairs. Accept stale Prior at Successor. Keep row,
+Pending and Replay field sets unchanged. Reject crossed pairs, extra or missing fields,
 unknown statuses, bad argument shapes, malformed inventory and all prior
 negative cases. Keep init and every intermediate comparison, first mismatch
 diagnostic, opt-in registration and exact completion record. Historical
@@ -332,6 +383,21 @@ freshness recheck on the existing pending branch. Preserve monotonic deadlines.
   100000, Hold at equality then same Room observation at +601, strict
   expiry, rollback, zero and overflowing clocks, expired pending and Room
   retry. Retain checked i64 now+600 and both SQLite prepare/delete cuts.
+* Compare draftPrior and indexed on every row from native evidence. Use
+  actual draft key presence, the saved exchange ticket batch and digest
+  checked against the owned original predecessor token, page token and
+  envelope (events_relay_darwin.odin 327–334,864–871). The native ticket
+  blanks the token. Ignore residual ticket scalars when the key is absent.
+  Read indexed from the durable drained index separately from leaf presence.
+  Apply Lane B's shared owner check against the independently read current
+  checkpoint (events_remote_darwin.odin 885–889). On stale predecessor
+  require owner Denied with zero raw prepare calls or prepare clock reads.
+  Raw prepare authenticates the supplied ticket against the draft, without
+  loading the current cursor. In isolated controls an unchanged Prior
+  request can still match pending (Publish), or retained replay after
+  cleanup (Duplicate at equality). A substituted Successor ticket on both
+  request and observation must fail draft validation. Never use these raw
+  probes to advance the owner or consume the regression's draft.
 * With pending, raw Prior gives Page, Successor Idle with immediate hint,
   Wrong Invalid. Without pending expect Idle unflagged. Compare raw ticket,
   bytes and latch separately. Mismatch against actual owner with pending
@@ -358,6 +424,13 @@ freshness recheck on the existing pending branch. Preserve monotonic deadlines.
   combined ees_source_advance separately.
 
 ## Coordinator gates in order
+
+Every authoritative check in inboxproof.md and below must run to completion
+with its specified verdict, witnesses, counts and bounds. Require evidence
+for each directed case in both phases where specified, even if absent from
+random products. Run additional tests separately from the fixed inventories.
+Only intact evidence for identical inputs can satisfy a gate by reuse.
+Skipped cases, partial output and missing exits leave the gate open.
 
 1. Archive and review the design. Amend models first. Use the exact
    individual formal.py commands and directory layout in inboxproof.md
