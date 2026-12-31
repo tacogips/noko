@@ -9,6 +9,7 @@ import "core:mem/virtual"
 import "core:os"
 import "core:reflect"
 import "core:strconv"
+import "core:strings"
 import app "../../../../odin/appmodel"
 import x "../../../../odin/instanceexecution"
 
@@ -222,11 +223,10 @@ valid_input :: proc(s: Site, input: Input) -> bool {
 }
 
 @(private)
-decode_state :: proc(s: Site, value: json.Value) -> (state: State, success: bool) {
+decode_state :: proc(s: Site, value: json.Value, wire: json.Parser) -> (state: State, success: bool) {
 	o := object(s, "state", value, 8) or_return
-	meta := object(s, "state.#meta", o["#meta"], 1) or_return
-	index := field(s, meta, "index", json.Integer) or_return
-	if !same(s, "state.#meta.index", i128(s.step), i128(index)) {return {}, false}
+	_ = object(s, "state.#meta", o["#meta"], 1) or_return
+	if !check_index(s, wire) {return {}, false}
 	v := object(s, "last", o["last"], 14) or_return
 	input := Input{
 		op = enum_field(s, v, "op", Op) or_return,
@@ -262,6 +262,57 @@ decode_state :: proc(s: Site, value: json.Value) -> (state: State, success: bool
 		full_seen = bool(field(s, o, "fullSeen", json.Boolean) or_return),
 		race_seen = bool(field(s, o, "raceSeen", json.Boolean) or_return),
 	}, true
+}
+
+// Use a cursor over the validated JSON to recover the original index token.
+// Skipping a value only advances tokens, without converting any numbers.
+@(private = "file")
+skip_wire_value :: proc(wire: ^json.Parser) -> bool {
+	depth := 0
+	for {
+		if wire.curr_token_err != nil {return false}
+		#partial switch wire.curr_token.kind {
+		case .Open_Brace, .Open_Bracket: depth += 1
+		case .Close_Brace, .Close_Bracket: depth -= 1
+		}
+		json.advance_token(wire)
+		if depth <= 0 {return depth == 0}
+	}
+}
+
+// On success the cursor points at the direct member's value.
+@(private = "file")
+wire_member :: proc(wire: ^json.Parser, name: string) -> bool {
+	if !json.allow_token(wire, .Open_Brace) {return false}
+	for wire.curr_token.kind == .String {
+		key := wire.curr_token
+		json.advance_token(wire)
+		if !json.allow_token(wire, .Colon) {return false}
+		text := key.text[1:len(key.text)-1]
+		if strings.index_byte(text, '\\') >= 0 {
+			decoded, err := json.unquote_string(key, .JSON, context.temp_allocator)
+			if err != nil {return false}
+			text = decoded
+		}
+		if text == name {return true}
+		if !skip_wire_value(wire) || !json.allow_token(wire, .Comma) {return false}
+	}
+	return false
+}
+
+@(private = "file")
+check_index :: proc(s: Site, row: json.Parser) -> bool {
+	wire := row
+	buf: [24]byte
+	expected := fmt.bprintf(buf[:], "%d", s.step)
+	if !wire_member(&wire, "#meta") || !wire_member(&wire, "index") {
+		return fail(s, "state.#meta.index", expected, "missing")
+	}
+	// Only the exact decimal spelling can equal the row number. The DOM's
+	// json.Integer narrows to i64 and can turn an oversized token into that number.
+	index := wire.curr_token
+	return (index.kind == .Integer && index.text == expected) ||
+		fail(s, "state.#meta.index", expected, index.text)
 }
 
 @(private)
@@ -345,13 +396,21 @@ check_file :: proc(path: string, allocator: mem.Allocator, mode: Start_Mode, fai
 	root, items := decode_root(s, data, allocator) or_return
 	defer json.destroy_value(root, allocator)
 
+	wire := json.make_parser(data, .JSON, true, allocator)
+	if !wire_member(&wire, "states") || !json.allow_token(&wire, .Open_Bracket) {
+		return fail(s, "states", "array in trace JSON", wire.curr_token.text)
+	}
 	// Validate every row before opening a store or dispatching an operation.
 	states := make([]State, len(items), allocator) or_else nil
 	if states == nil {return fail(s, "trace.states", "allocated states", "allocation failed")}
 	defer delete(states, allocator)
 	for item, i in items {
 		s.step = i
-		states[i] = decode_state(s, item) or_return
+		states[i] = decode_state(s, item, wire) or_return
+		if !skip_wire_value(&wire) ||
+		   !json.allow_token(&wire, .Close_Bracket if i == len(items) - 1 else .Comma) {
+			return fail(s, "states", "next state or array end", wire.curr_token.text)
+		}
 	}
 	physical := mode == .Physical || (mode == .Declared && states[0].locked_writer)
 	return replay(path, states, physical, failure)

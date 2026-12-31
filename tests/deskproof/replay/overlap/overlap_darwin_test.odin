@@ -444,3 +444,41 @@ overlap_strict_wire_rejects_noncanonical_fields_and_binds_init_mode :: proc(t: ^
 	testing.expect_value(t, failure.step, 0)
 	testing.expect_value(t, string(failure.field[:failure.length]), "lockedWriter")
 }
+
+@(test)
+overlap_strict_wire_checks_raw_index_in_its_state_metadata :: proc(t: ^testing.T) {
+	s := Site{path = "raw overlap state index"}
+	buf: [4096]byte
+	dir, ok := open_fixture(s, &buf)
+	if !testing.expect(t, ok) {return}
+	defer testing.expect(t, close_fixture(s, dir))
+	path := fmt.tprintf("%s/full_run.itf.json", dir)
+
+	// Member order, whitespace, and escaped names still resolve to the same path.
+	prefix :: `,{"c":` + BASE + `,"\u0023meta" : {"\u0069ndex" : `
+	suffix :: `}` + SLOT_HISTORY + SLOT_PREFIX +
+		`Busy","reason":"None","target":{"#bigint":"3"}` + ZERO_RUN + `}}` + TWO_SLOTS + `]}`
+	header, replaced := strings.replace(ITF_HEADER, `"states"`, `"\u0073tates"`, 1)
+	if !testing.expect(t, replaced) {return}
+	defer delete(header)
+
+	tokens := [?]string{
+		"1",
+		"18446744073709551617",  // 2^64 + 1
+		"-18446744073709551615", // 1 - 2^64
+		"1.00000000000000001",   // rounds to 1 at binary64 precision
+		"1e0",
+		`"1"`,
+	}
+	for token in tokens {
+		text := fmt.tprintf("%s%s%s%s%s", header, INIT, prefix, token, suffix)
+		if !testing.expect(t, os.write_entire_file(path, text, {.Read_User, .Write_User}) == nil) {return}
+		testing.expect_value(t, check_trace(path, context.allocator), token == "1")
+		failure: Failure
+		testing.expect_value(t, check_file(path, context.allocator, .Historical, &failure), token == "1")
+		if token != "1" {
+			testing.expect_value(t, failure.step, 1)
+			testing.expect_value(t, string(failure.field[:failure.length]), "state.#meta.index")
+		}
+	}
+}
