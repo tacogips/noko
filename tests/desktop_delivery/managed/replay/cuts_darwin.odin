@@ -40,6 +40,7 @@ valid_cut :: proc(r: ^Replay, event: Event, row: int, view: jobs.Generation_View
 	   !valid_event(event) {return false}
 	phase := project_phase(view, request)
 	active := view.life == .Held || view.life == .Stopping
+	phase_ops := PHASE_OPS
 	switch event.op {
 	case .Install, .Input_Write: return int(event.arg) == r.installed
 	case .Approve_Unreviewed: return view.life == .Available && int(event.input) == r.installed
@@ -53,8 +54,10 @@ valid_cut :: proc(r: ^Replay, event: Event, row: int, view: jobs.Generation_View
 	case .Reconcile: return event.arg == 0 || event.input == 1 || view.attached
 	case .Observe_Start: return active && phase >= 10 && phase <= 19 && !request.started
 	case .Init, .Approve, .Untrusted_Entry: return true
-	case:
-		return active && phase >= 1 && phase < 19 && event.op == PHASE_OPS[phase] &&
+	case .Exec, .Challenge, .Elect, .First_Sibling, .Before_Selection, .Catalog_Before_Reserve,
+	     .Enqueue, .Before_Slot, .Before_Spawn, .Queue_Intent, .Flush_Intent, .Queue_Prepared_Ack,
+	     .Flush_Prepared_Ack, .Queue_Start_Ack, .Flush_Start_Ack:
+		return active && phase >= 1 && phase < 19 && event.op == phase_ops[phase] &&
 		       (phase != 6 || request.route == .Catalog) &&
 		       (event.input == 0 || (view.life == .Held && r.drift == 0 && direct_fault(phase, event.input)))
 	}
@@ -65,6 +68,7 @@ pending_bytes :: proc(effects: Effects, next: jobs.Generation_Cut) -> bool {
 	case .Flush_Intent: return .Intent_Bytes in effects && .Intent_Sent not_in effects
 	case .Flush_Prepared_Ack: return .Prepared_Bytes in effects && .Prepared_Sent not_in effects
 	case .Flush_Start_Ack: return .Start_Bytes in effects && .Start_Sent not_in effects
-	case: return false
+	case .None, .Catalog_Before_Reserve, .Enqueue, .Before_Slot, .Before_Spawn,
+	     .Queue_Intent, .Queue_Prepared_Ack, .Queue_Start_Ack, .Observe_Start: return false
 	}
 }
