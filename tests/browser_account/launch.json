@@ -339,8 +339,8 @@
     },
     {
       "path": "tests/browser_account/test_gate.py",
-      "length": 6968,
-      "sha256": "1c09223f0fbf7eaa0a1e6f57d01032fe36f7efddbf0b9bf266bd81061174d53c"
+      "length": 7175,
+      "sha256": "19cf567d4f6ae6770e1ec807fa50f1d7b9936f48741a22eda9ad7d77cba6d1ca"
     },
     {
       "path": "tests/device_approve/journey.py",

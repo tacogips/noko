@@ -105,8 +105,12 @@ class GateControls(unittest.TestCase):
         gate.installed_identity(build, installed, "none")
         with self.assertRaisesRegex(gate.GateError, "mode"):
             gate.installed_identity(build, installed, "speed")
-        installed.write_bytes(b"subbed")
-        with self.assertRaisesRegex(gate.GateError, "bytes"):
+        installed.unlink()
+        with installed.open("xb") as replacement:
+            replacement.write(b"subbed")
+        installed.chmod(0o500)
+        self.assertEqual(installed.stat().st_size, build["binary"]["length"])
+        with self.assertRaisesRegex(gate.GateError, "installed executable bytes"):
             gate.installed_identity(build, installed, "none")
         installed.unlink()
         os.link(binary, installed)
