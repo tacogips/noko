@@ -51,57 +51,9 @@ member_limit :: proc(i: int) -> u64 {
 }
 
 @(private)
-named_install :: proc(dir: posix.FD, name: cstring) -> (posix.stat_t, bool, dd.Error) {
-	st: posix.stat_t
-	if posix.fstatat(dir, name, &st, {.SYMLINK_NOFOLLOW}) == .OK do return st, true, .None
-	if posix.errno() == .ENOENT do return {}, false, .None
-	return {}, false, .IO
-}
-
-@(private)
 install_missing :: proc(dir: posix.FD, name: cstring) -> bool {
 	_, found, err := named_install(dir, name)
 	return err == .None && !found
-}
-
-@(private)
-private_install_stat :: proc(st: posix.stat_t, mode: u16, device: u64) -> bool {
-	return identity(st).device == device && st.st_uid == posix.geteuid() && mode_of(st) == mode &&
-		st.st_flags == 0 && (mode & TYPE_MASK == DIR_MODE || (st.st_nlink == 1 && st.st_size >= 0))
-}
-
-@(private)
-verify_install_node :: proc(parent: posix.FD, name: cstring, fd: posix.FD, mode: u16, device: u64) -> (Install_Node, bool) {
-	held, last: posix.stat_t
-	named, found, err := named_install(parent, name)
-	if err != .None || !found || posix.fstat(fd, &held) != .OK ||
-	   !stable(held, named) || !private_install_stat(held, mode, device) {
-		return {}, false
-	}
-	stamp := observe_metadata(fd)
-	if stamp == {} || posix.fstat(fd, &last) != .OK || !stable(held, last) do return {}, false
-	after, still_named, checked := named_install(parent, name)
-	if checked != .None || !still_named || !stable(last, after) {
-		return {}, false
-	}
-	return {held, stamp}, true
-}
-
-@(private)
-open_install_node :: proc(parent: posix.FD, name: cstring, mode: u16, device: u64, cleanup: ^dd.Error) -> (posix.FD, Install_Node, dd.Error) {
-	before, found, err := named_install(parent, name)
-	if err != .None do return -1, {}, err
-	if !found || !private_install_stat(before, mode, device) do return -1, {}, .Identity
-	flags := posix.O_Flags{.NOFOLLOW, .CLOEXEC, .NONBLOCK}
-	if mode & TYPE_MASK == DIR_MODE do flags += {.DIRECTORY}
-	fd := posix.openat(parent, name, flags)
-	if fd < 0 do return -1, {}, .Identity
-	node, ok := verify_install_node(parent, name, fd, mode, device)
-	if !ok || !stable(node.stat, before) {
-		if posix.close(fd) != .OK do cleanup^ = .IO
-		return -1, {}, .Identity
-	}
-	return fd, node, .None
 }
 
 @(private)
@@ -174,22 +126,6 @@ install_sync :: proc(fd: posix.FD) -> bool {
 }
 
 @(private)
-read_install :: proc(fd: posix.FD, bytes: []u8, offset: u64) -> bool {
-	done, interrupts := 0, 0
-	for done < len(bytes) {
-		n := posix.pread(fd, raw_data(bytes[done:]), c.size_t(len(bytes)) - c.size_t(done), posix.off_t(offset + u64(done)))
-		if n > 0 {
-			done += int(n)
-			interrupts = 0
-		} else {
-			if n == 0 || posix.errno() != .EINTR || interrupts == 15 do return false
-			interrupts += 1
-		}
-	}
-	return true
-}
-
-@(private)
 write_install :: proc(fd: posix.FD, bytes: []u8) -> bool {
 	done, interrupts := 0, 0
 	for done < len(bytes) {
@@ -203,48 +139,6 @@ write_install :: proc(fd: posix.FD, bytes: []u8) -> bool {
 		}
 	}
 	return true
-}
-
-// Names borrow only during this call. A new open description gives each
-// enumeration an independent directory offset.
-@(private)
-list_install :: proc(fd: posix.FD, permitted: []cstring, cleanup: ^dd.Error) -> (u16, dd.Error) {
-	list_fd := posix.openat(fd, ".", {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK})
-	if list_fd < 0 do return 0, .IO
-	handle := posix.fdopendir(list_fd)
-	if handle == nil {
-		if posix.close(list_fd) != .OK do cleanup^ = .IO
-		return 0, .IO
-	}
-	mask: u16
-	err: dd.Error
-	for {
-		install_errno()^ = 0
-		entry := posix.readdir(handle)
-		if entry == nil {
-			if install_errno()^ != 0 do err = .IO
-			break
-		}
-		name := cstring(rawptr(&entry.d_name[0]))
-		if string(name) == "." || string(name) == ".." do continue
-		i := -1
-		for want, j in permitted {
-			if want != nil && string(want) == string(name) {
-				i = j
-				break
-			}
-		}
-		if i < 0 || (mask & member_bit(i)) != 0 {
-			err = .Membership
-			break
-		}
-		mask |= member_bit(i)
-	}
-	if posix.closedir(handle) != .OK {
-		cleanup^ = .IO
-		if err == .None do err = .IO
-	}
-	return mask, err
 }
 
 @(private)
