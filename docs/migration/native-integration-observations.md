@@ -255,3 +255,45 @@ At `d33a56f13` the scanner found zero issues across 3,752 files and all
 seven safety tests passed. The check-mode gate covered 1,587 compile
 commands (`safety59b.log`, `modes59b.log`). The remaining package
 journeys, full integration and distribution gates are still open.
+
+## X acquisition, generation replay and Apple effects on 2027-01-01
+
+At `8a6de0bba` the X [acquisition fragment](../../tests/socialproof/xlock/positive/README.md)
+matched all 43,628 source bytes. The certificate contains 215,938 bytes.
+The 180-second attempt was interrupted during the audit and has no
+verdict. The isolated 360-second run completed in 241.985 seconds.
+`xcert-lean5.log` records 1,455 declarations, 381 theorems and only
+propext, Classical.choice and Quot.sound. The seven single-edit controls
+in the fragment README each failed at the expected obligation. The
+coordinator retained their nonzero exits, source and log hashes in
+`xcert-checked.json` with `xc-<control>.log`. The proof covers selected
+spans and acquisition obligations. Whole-module semantics, reachability,
+the other safety clauses and native correspondence are open. The earlier
+whole-model timeouts still have no verdict.
+
+At `877d1a013` the managed generation model produced 19 directed and
+1,000 simulated traces (`generation3a.log`). Veil reported safe over
+2,751,136 states in `gpositive1.log`. The 61 fault controls and seven
+reachability witnesses were observed in `gmut1.log`, `gmut2.log` and
+`greach1.log`. At `6b0f533fc` the launcher passed 23 synthetic cases
+and 30 bundle-record refusal controls, and the app adapter passed 12
+tests (`gen-launch2.log`, `genapp-test5.log`).
+
+The first native replay matched just 118 traces. The guard now requires
+the independent idle inventory and the adapter carries it through
+delivery and recovery. At `7b63af4c7` all 61 controls and all 61,216
+rows in 1,019 traces matched, with no unsupported rows. See
+`genrep2.log`, including nine consumer unit tests. The separate Python
+driver passed eight tests in `genrep-py1.log`. After adding the managed
+job binding, 26 package tests passed at `b897efef6` (`gj-unit1.log`).
+The [native export procedure](managed-native-export.md) is still a plan.
+Application wiring, paired physical builds and the independent offline
+acceptance are separate gates.
+
+At `a2328f55b` the remaining Apple effects groups passed in
+`haprun3.log`, including plain, address and thread sanitizer units,
+policy, attachments, notifications, revocation, consent, phone, loss and
+dispatch barriers. These use a private fixture helper. At `6c5308457`
+the safety check reported zero findings in 3,770 files, all seven
+controls passed and the check-mode gate covered 1,587 compile commands
+(`safety60.log`, `modes60.log`).
