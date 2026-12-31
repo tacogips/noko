@@ -1,15 +1,18 @@
 """Exercise formal.py group with native Raven inventories and verdict rows."""
-from contextlib import nullcontext
+from contextlib import chdir, nullcontext, redirect_stderr, redirect_stdout
+import io
 import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 import formal
 import formal_evidence
 import formal_group
+import formal_origin
 
 
 class NativeOriginTests(unittest.TestCase):
@@ -250,6 +253,378 @@ class NativeOriginTests(unittest.TestCase):
         self.assertEqual(before[self.model], after[self.model])
         for label in (labels[0], *labels[2:]):
             self.assertNotEqual(before[label][0], after[label][0])
+
+
+class DirectOriginTests(unittest.TestCase):
+    check = ["raven", "quint", "check", "models/M.qnt"]
+    verify = ["raven", "quint", "verify", "models/M.qnt", "--invariant", "safe"]
+    combined = ["raven", "quint", "verify", "models/M.qnt", "--invariants", "safe", "defined"]
+
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        self.store = self.root / "store"
+        self.slots = self.root / "slots"
+        self.home = self.root / "home"
+        self.raven = self.root / "raven"
+        self.home.mkdir()
+        (self.root / "models").mkdir()
+        (self.root / "models/M.qnt").write_text('module M { import D.* from "D" }')
+        self.dependency = self.root / "models/D.qnt"
+        self.dependency.write_text("module D {}")
+        for tool in (self.raven, self.root / "quint", self.root / "lean"):
+            tool.write_bytes(tool.name.encode())
+            tool.chmod(0o700)
+        self.enterContext(chdir(self.root))
+        self.enterContext(patch.dict(os.environ, {
+            "HOME": str(self.home), "PATH": str(self.root), "NOKO_FORMAL_CACHE": str(self.store),
+            "NOKO_CHECK_SLOTS": str(self.slots),
+        }, clear=True))
+        self.enterContext(patch.object(formal, "ROOT", self.root))
+        self.enterContext(patch.object(formal, "selected_raven", return_value=(self.raven, self.root)))
+        self.enterContext(patch.object(formal, "selected_revision", return_value="fixture-pin"))
+        self.enterContext(patch.object(formal, "budget", side_effect=self.budget))
+        self.enterContext(patch.object(formal, "ensure_ready"))
+        self.enterContext(patch.object(formal, "run", side_effect=self.solver))
+        self.enterContext(patch.object(formal_origin, "subprocess",
+                                      SimpleNamespace(run=self.wrapper, SubprocessError=RuntimeError)))
+        self.children = []
+        self.solves = []
+        self.statuses = []
+        self.budgets = []
+        self.before_child = lambda: None
+        self.after_child = lambda: None
+        self.extra_stderr = b""
+        self.stdout = b"fixture output\x00\xff\n"
+        self.stderr = b"separate fixture stderr\x00\xff\n"
+
+    def budget(self, retry):
+        self.budgets.append(retry)
+        return nullcontext()
+
+    def solver(self, argv, limit, output, *, cwd, separate=False):
+        self.assertEqual(cwd, self.root)
+        self.solves.append((argv, limit, separate))
+        status = self.statuses.pop(0)
+        output.write_bytes(self.stdout)
+        if separate:
+            output.with_name("stderr.log").write_bytes(self.stderr)
+        if status == 0 and "--out-itf" in argv:
+            template = argv[argv.index("--out-itf") + 1]
+            Path(template.replace("{seq}", "0").replace("{test}", "case_run")).write_bytes(b'{"fixture": true}')
+        return status
+
+    def wrapper(self, argv, *, stdin, stdout, stderr, cwd, env, check):
+        self.assertEqual(argv[:3], [formal_origin.sys.executable, "-B", str(Path(formal.__file__).resolve())])
+        self.assertEqual(cwd, self.root)
+        self.assertEqual(env, dict(os.environ))
+        self.assertFalse(check)
+        self.children.append(argv)
+        self.before_child()
+        out, err = io.TextIOWrapper(stdout, write_through=True), io.TextIOWrapper(stderr, write_through=True)
+        try:
+            with redirect_stdout(out), redirect_stderr(err):
+                err.buffer.write(self.extra_stderr)
+                try:
+                    status = formal.main(argv[3:])
+                except (ValueError, OSError) as error:
+                    print(f"formal: {error}", file=err)
+                    status = 1
+        finally:
+            out.detach()
+            err.detach()
+        self.after_child()
+        return SimpleNamespace(returncode=128 - status if status < 0 else status)
+
+    def cached(self, argv):
+        req = formal_origin.request(argv, None, None)
+        key, inputs = formal_origin.fingerprint(req)
+        return req, key, inputs
+
+    def journal(self):
+        return next((self.store / "direct-receipts").glob("invocation.*"))
+
+    def seeded(self, argv, *, old=False, killed=False, reviewed=False, retry=False):
+        req, key, inputs = self.cached(argv)
+        if old:
+            inputs = formal.transcripts.prior_inputs(inputs)
+            key = formal_evidence.key(inputs)
+        self.store.mkdir(mode=0o700, exist_ok=True)
+        attempt = self.store / (key[:12] + ".seeded")
+        attempt.mkdir(mode=0o700)
+        log = attempt / "output.log"
+        log.write_bytes(self.stdout)
+        streams = {"stdout": formal_evidence.describe(log)}
+        status = -9 if killed else 0
+        manifest = attempt / "result.json"
+        formal_evidence.write(manifest, dict(
+            key=key, inputs=inputs, result="killed" if killed else "unexpected verdict" if reviewed else "passed",
+            exit=1 if reviewed else status, processExit=status, cleanup="complete", streams=streams,
+            products=[], reason="", retry=retry, argv=req.argv, started=1, finished=2))
+        if req.search:
+            folder = self.slots / "formal-search"
+            folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+            formal_evidence.write(folder / f"search-{req.search}.json", dict(
+                state="complete", retry=retry, retryUsed=retry, log=str(log), exit=status,
+                streams=streams, started=1, finished=2))
+        if not (killed or reviewed):
+            formal_evidence.write(self.store / (key + ".json"), {"manifest": formal_evidence.describe(manifest)})
+        return manifest
+
+    def test_cold_and_warm_forward_bytes_and_keep_reason_out_of_key(self):
+        self.statuses = [0]
+        argv = ["--reason", "reviewed explanation", "--stdout", *self.check]
+        cold = formal_origin.run(argv, reason="scope")
+        warm = formal_origin.run(argv, reason="second scope")
+        self.assertEqual([cold["mode"], warm["mode"]], ["executed", "indexed"])
+        self.assertEqual(cold["requestedKey"], warm["requestedKey"])
+        self.assertEqual(cold["manifest"], warm["manifest"])
+        self.assertEqual(len(self.solves), 1)
+        self.assertEqual(len(self.children), 2)
+        self.assertEqual(self.children[0][-len(self.check):], self.check)
+        self.assertIn("reviewed explanation\nscope\nformal-origin:", cold["invocation"]["reason"])
+        self.assertEqual(Path(warm["invocation"]["stderr"]["path"]).read_bytes(), self.stderr)
+        self.assertIsNone(formal_origin.revalidate(json.loads(json.dumps(warm))))
+
+    def test_concurrent_first_publication_is_a_verified_hit(self):
+        self.statuses = [0]
+        self.before_child = lambda: self.seeded(self.check)
+        receipt = formal_origin.run(self.check)
+        self.assertEqual(receipt["mode"], "indexed")
+        self.assertEqual(self.statuses, [0])
+        self.assertEqual(len(self.children), 1)
+
+    def test_same_bytes_index_replacement_is_rejected(self):
+        self.statuses = [0]
+        receipt = formal_origin.run(self.check)
+        index = self.store / (receipt["requestedKey"] + ".json")
+        self.after_child = lambda: formal_evidence.write(index, formal_evidence.read(index), replace=True)
+        with self.assertRaisesRegex(ValueError, "index was replaced"):
+            formal_origin.run(self.check)
+        self.assertEqual(len(self.solves), 1)
+
+    def test_new_release_and_ci_attempts_are_unindexed_and_ignore_same_prefix_decoy(self):
+        self.statuses = [0, 0, 0]
+        warm = formal_origin.run(self.check)
+        key = warm["requestedKey"]
+        index = self.store / (key + ".json")
+        original_index = index.read_bytes()
+        decoy = self.store / (key[:12] + ".decoy")
+        decoy.mkdir(mode=0o700)
+        def plant_decoy():
+            row = formal_evidence.read(Path(warm["manifest"]["path"]))
+            row["key"] = key[:12] + "f" * 52
+            row["reason"] = self.children[-1][-len(self.check) - 1]
+            path = decoy / "result.json"
+            formal_evidence.write(path, row, replace=path.exists())
+        self.before_child = plant_decoy
+        for flag in ("ODIN_CHECK_RELEASE", "CI"):
+            with self.subTest(flag=flag), patch.dict(os.environ, {flag: "1"}):
+                fresh = formal_origin.run(self.check)
+                self.assertEqual(fresh["mode"], "executed")
+                self.assertNotEqual(fresh["manifest"], warm["manifest"])
+                self.assertEqual(index.read_bytes(), original_index)
+                self.assertIsNone(formal_origin.revalidate(fresh))
+        self.assertEqual(len(self.solves), 3)
+
+    def test_prior_parser_accepts_only_its_diagnostic_and_leaves_old_bytes(self):
+        manifest = self.seeded(self.check, old=True)
+        old_bytes = manifest.read_bytes()
+        receipt = formal_origin.run(self.check)
+        self.assertEqual(receipt["mode"], "previous_pass")
+        self.assertNotEqual(receipt["requestedKey"], receipt["originKey"])
+        self.assertEqual(manifest.read_bytes(), old_bytes)
+        self.assertFalse((self.store / (receipt["requestedKey"] + ".json")).exists())
+        self.assertEqual(self.solves, [])
+        self.assertIsNone(formal_origin.revalidate(receipt))
+        self.extra_stderr = b"unexpected diagnostic\n"
+        with self.assertRaisesRegex(ValueError, "wrapper stderr does not match"):
+            formal_origin.run(self.check)
+        self.assertEqual(self.solves, [])
+
+    def test_combined_review_preserves_process_and_parser_status(self):
+        self.stdout = b"holds safe, defined: Veil complete\n"
+        manifest = self.seeded(self.combined, old=True, reviewed=True)
+        old_bytes = manifest.read_bytes()
+        receipt = formal_origin.run(self.combined)
+        self.assertEqual(receipt["mode"], "review_combined")
+        self.assertEqual(receipt["attempts"][0]["processExit"], 0)
+        self.assertEqual(receipt["attempts"][0]["exit"], 1)
+        self.assertEqual(receipt["invocation"]["exit"], 0)
+        self.assertEqual(self.solves, [])
+        self.assertEqual(manifest.read_bytes(), old_bytes)
+        self.assertIsNone(formal_origin.revalidate(receipt))
+        Path(receipt["review"]["path"]).write_text("{}")
+        with self.assertRaisesRegex(ValueError, "review record differs"):
+            formal_origin.revalidate(receipt)
+
+    def test_products_preserve_exact_quint_args_and_are_checked_on_consumption(self):
+        self.statuses = [0]
+        one, two = self.root / "one", self.root / "two"
+        one.mkdir()
+        two.mkdir()
+        command = ["quint", "run", "models/M.qnt", "--backend", "rust", "--seed=12345", "--n-traces", "1"]
+        for path in (one, two):
+            argv = [*command, "--out-itf", str(path / "{seq}.itf.json")]
+            receipt = formal_origin.run(argv, outputs=path)
+            self.assertEqual(receipt["inputs"]["argv"], [*command, "--out-itf", "{traces}/{seq}.itf.json"])
+            self.assertEqual(receipt["inputs"]["executable"]["invocation"], str(self.root / "quint"))
+            self.assertEqual(len(self.solves), 1)
+            self.assertIsNone(formal_origin.revalidate(receipt))
+        (two / "0.itf.json").write_bytes(b"corrupted")
+        with self.assertRaisesRegex(ValueError, "restored formal products differ"):
+            formal_origin.revalidate(receipt)
+        with self.assertRaisesRegex(ValueError, "destination is not empty"):
+            formal_origin.run(argv, outputs=two)
+
+    def test_tool_override_cannot_fingerprint_a_different_raw_quint(self):
+        with patch.dict(os.environ, RAVEN_TOOL_QUINT=str(self.raven)):
+            with self.assertRaisesRegex(ValueError, "PATH executable"):
+                formal_origin.run(["quint", "test", "models/M.qnt", "--backend", "rust"])
+        self.assertEqual(self.children, [])
+
+    def test_lean_proof_and_refutation_keep_exact_solver_commands(self):
+        (self.root / "Example.lean").write_text("theorem example : True := trivial\n")
+        self.stdout = b"violated noLoss: Rust, seed 42\n"
+        self.statuses = [0, 0]
+        for argv in (["raven", "lean", "prove", "Example.lean"],
+                     ["raven", "quint", "refute", "models/M.qnt", "noLoss", "--seed=42",
+                      "--sim-samples", "20000", "--sim-steps", "60"]):
+            with self.subTest(argv=argv):
+                receipt = formal_origin.run(argv)
+                self.assertEqual(formal_evidence.read(Path(receipt["manifest"]["path"]))["argv"],
+                                 [str(self.raven), *argv[1:]])
+                self.assertIsNone(formal_origin.revalidate(receipt))
+
+    def test_origin_argv_must_match_even_with_matching_key_and_transcript(self):
+        manifest = self.seeded(self.check)
+        row = formal_evidence.read(manifest)
+        row["argv"] += ["--main", "Other"]
+        formal_evidence.write(manifest, row, replace=True)
+        formal_evidence.write(self.store / (row["key"] + ".json"),
+                              {"manifest": formal_evidence.describe(manifest)}, replace=True)
+        with self.assertRaisesRegex(ValueError, "required verdict for these inputs"):
+            formal_origin.run(self.check)
+        self.assertEqual(self.solves, [])
+
+    def test_scope_and_limit_are_checked_before_invocation(self):
+        for argv in (["group", "test"], ["raven", "quint", "test", "models/M.qnt"],
+                     ["--always-run", *self.check], ["--seconds", "181", *self.check]):
+            with self.subTest(argv=argv), self.assertRaises(ValueError):
+                formal_origin.run(argv)
+        self.assertEqual(self.children, [])
+        self.statuses = [0]
+        formal_origin.run(["--seconds", "181", *self.check], reason="documented long search")
+        self.assertEqual(self.solves[0][1], 181)
+
+    def test_dependency_drift_rejected_before_and_after_acceptance(self):
+        self.statuses = [0]
+        self.after_child = lambda: self.dependency.write_text("module D { val new = 1 }")
+        with self.assertRaisesRegex(ValueError, "inputs changed"):
+            formal_origin.run(self.check)
+        self.assertFalse((self.journal() / "receipt.json").exists())
+        self.after_child = lambda: None
+        self.statuses = [0]
+        receipt = formal_origin.run(self.check)
+        self.dependency.write_text("module D {}")
+        with self.assertRaisesRegex(ValueError, "receipt inputs changed"):
+            formal_origin.revalidate(receipt)
+
+    def test_consumption_rejects_changed_stream_manifest_and_invocation_log(self):
+        self.statuses = [0]
+        receipt = formal_origin.run(self.check)
+        files = [receipt["manifest"], receipt["streams"]["stdout"], receipt["invocation"]["stdout"]]
+        for file in files:
+            path = Path(file["path"])
+            original = path.read_bytes()
+            with self.subTest(file=path):
+                path.write_bytes(original + b"corrupt")
+                with self.assertRaises(ValueError):
+                    formal_origin.revalidate(receipt)
+                path.write_bytes(original)
+        self.assertIsNone(formal_origin.revalidate(receipt))
+        ref = receipt["inputs"]["tools"]["evaluator"]["sha256"]
+        distribution = self.store / "installed-tools-v1" / f"manifest-{ref}.json"
+        distribution.write_text("{}")
+        with self.assertRaisesRegex(ValueError, "damaged installed-tool manifest"):
+            formal_origin.revalidate(receipt)
+
+    def test_same_invocation_retry_and_later_reuse_keep_original_pair(self):
+        self.stdout = b"holds safe: Veil complete\n"
+        self.statuses = [-9, 0]
+        receipt = formal_origin.run(self.verify)
+        self.assertEqual(self.budgets, [False, True])
+        self.assertEqual(len(self.children), 1)
+        self.assertEqual([row["processExit"] for row in receipt["attempts"]], [-9, 0])
+        self.assertEqual([row["retry"] for row in receipt["attempts"]], [False, True])
+        # Recover after the adapter backlink is lost and independent fresh
+        # history replaces the wrapper's latest record.
+        for path in (self.store / "direct-receipts").glob("retry-*.json"):
+            path.unlink()
+        self.statuses = [0]
+        with patch.dict(os.environ, RAVEN_VERIFY_FRESH="1"):
+            formal_origin.run(self.verify)
+        warm = formal_origin.run(self.verify)
+        self.assertEqual(warm["attempts"], receipt["attempts"])
+        self.assertIsNone(formal_origin.revalidate(warm))
+        Path(warm["attempts"][0]["streams"]["stdout"]["path"]).unlink()
+        with self.assertRaises(ValueError):
+            formal_origin.run(self.verify)
+        self.assertEqual(len(self.solves), 3)
+
+    def test_resumed_retry_links_cross_key_first_attempt_without_a_token(self):
+        self.stdout = b"holds safe: Veil complete\n"
+        manifest = self.seeded(self.verify, old=True, killed=True)
+        self.statuses = [0]
+        resumed = formal_origin.run(self.verify)
+        self.assertEqual(len(self.solves), 1)
+        self.assertEqual(self.budgets, [False, True])
+        self.assertEqual(resumed["attempts"][0]["manifest"]["path"], str(manifest))
+        self.assertEqual(resumed["attempts"][0]["processExit"], -9)
+        self.assertIsNotNone(resumed["retry"]["prior"])
+        self.assertEqual(formal_origin.run(self.verify)["attempts"], resumed["attempts"])
+        self.assertIsNone(formal_origin.revalidate(resumed))
+
+    def test_legacy_retry_without_independent_first_attempt_is_rejected(self):
+        self.stdout = b"holds safe: Veil complete\n"
+        self.seeded(self.verify, old=True, retry=True)
+        with self.assertRaisesRegex(ValueError, "independently retained prior history"):
+            formal_origin.run(self.verify)
+        self.assertEqual(self.solves, [])
+
+    def test_timeout_does_not_retry_and_preserves_wrapper_status(self):
+        self.statuses = [124]
+        for _ in range(2):
+            with self.assertRaisesRegex(ValueError, "wrapper exited 124"):
+                formal_origin.run(self.verify)
+        self.assertEqual(len(self.solves), 1)
+        for journal in (self.store / "direct-receipts").glob("invocation.*"):
+            result = formal_evidence.read(journal / "invocation.json")
+            self.assertEqual(result["exit"], 124)
+            self.assertTrue(Path(result["stdout"]["path"]).exists())
+            self.assertFalse((journal / "receipt.json").exists())
+
+    def test_second_kill_is_terminal_even_under_mandatory_fresh(self):
+        self.statuses = [-9, 137]
+        with self.assertRaisesRegex(ValueError, "wrapper exited 137"):
+            formal_origin.run(self.verify)
+        with patch.dict(os.environ, CI="true"), self.assertRaisesRegex(ValueError, "wrapper exited 137"):
+            formal_origin.run(self.verify)
+        self.assertEqual(len(self.solves), 2)
+
+    def test_interrupted_history_remains_open(self):
+        req, _, _ = self.cached(self.verify)
+        folder = self.slots / "formal-search"
+        folder.mkdir(mode=0o700, parents=True)
+        formal_evidence.write(folder / f"search-{req.search}.json",
+                              dict(state="running", retry=False, retryUsed=False,
+                                   log=str(self.store / "unpublished/output.log"), started=1))
+        with self.assertRaisesRegex(ValueError, "wrapper exited 1"):
+            formal_origin.run(self.verify)
+        invocation = formal_evidence.read(self.journal() / "invocation.json")
+        self.assertIn(b"interrupted with unknown outcome", Path(invocation["stderr"]["path"]).read_bytes())
+        self.assertEqual(self.solves, [])
 
 
 if __name__ == "__main__":
