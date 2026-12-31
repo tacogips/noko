@@ -1,0 +1,175 @@
+"""Focused tests for the offline delivery exporter."""
+
+import hashlib
+import os
+from pathlib import Path
+import struct
+import sys
+import tempfile
+import unittest
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import export
+
+
+class ExportTests(unittest.TestCase):
+    def setUp(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.root = Path(directory).resolve()
+
+    def write(self, relative, data):
+        path = self.root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return path
+
+    def test_odinpins_and_literals(self):
+        data = b"""
+// import "wrong/line"
+/* comment /* import "wrong/nested" */ import "wrong/block" */
+package test
+import tcp "core:net"
+import "base:runtime"
+foreign import frameworks {"system:AppKit.framework", "system:c"}
+foreign import archive "../../../vendor/hako/.raven/libhako_sqlite.a"
+text :: `import "wrong/raw"`
+escaped :: "import \\"wrong/interpreted\\""
+asset :: #load("assets/hello world.txt", string)
+"""
+        self.assertEqual(list(export.references(data)), [
+            ("package", "core:net"),
+            ("package", "base:runtime"),
+            ("foreign", "system:AppKit.framework"),
+            ("foreign", "system:c"),
+            ("foreign", "../../../vendor/hako/.raven/libhako_sqlite.a"),
+            ("file", "assets/hello world.txt"),
+        ])
+        with self.assertRaisesRegex(export.ExportError, "literal"):
+            list(export.references(b"data :: #load(UNREVIEWED_PATH)"))
+
+    def test_darwin_arm64_file_selection(self):
+        self.assertTrue(export.platform_file("start_darwin_arm64.odin", b"#+build darwin, linux arm64\n"))
+        self.assertTrue(export.platform_file("start.odin", b"#+build darwin:default\n#+build !amd64\n"))
+        for name in ("start_darwin_amd64.odin", "start_linux.odin", "start_test.odin"):
+            with self.subTest(name=name):
+                self.assertFalse(export.platform_file(name, b""))
+        self.assertFalse(export.platform_file("start.odin", b"#+build !darwin\n"))
+
+    def test_copy_verifies_blob_and_materializes_regular_file(self):
+        data = b"prepared"
+        origin = self.write("origin", data)
+        output = self.root / "export" / "copy"
+        blob = hashlib.sha1(b"blob 8\0" + data).hexdigest()
+        export.copy_file(origin, output, expected=blob, git_blob=True)
+        self.assertEqual(output.read_bytes(), data)
+        self.assertNotEqual(output.stat().st_ino, origin.stat().st_ino)
+        self.assertEqual(output.stat().st_mode & 0o777, 0o600)
+        alias = self.root / "alias"
+        alias.symlink_to(origin)
+        with self.assertRaisesRegex(export.ExportError, "alias"):
+            export.copy_file(alias, self.root / "other")
+        with self.assertRaisesRegex(export.ExportError, "pin mismatch"):
+            export.copy_file(origin, self.root / "bad", expected="a" * 64)
+
+    def test_sdk_aliases_and_transitive_install_names(self):
+        sdk = self.root / "SDK"
+        lib = self.write("SDK/usr/lib/libMain.A.tbd", rb"""
+install-name: /usr/lib/libMain.A.dylib
+reexported-libraries: ['\/System\/Library\/Frameworks\/Example.framework\/Versions\/A\/Example']
+""")
+        (lib.parent / "libMain.tbd").symlink_to(lib.name)
+        framework = self.write("SDK/System/Library/Frameworks/Example.framework/Versions/A/Example.tbd",
+                               b"install-name: /usr/lib/libSystem.B.dylib")
+        system = self.write("SDK/usr/lib/libSystem.B.tbd", b"system")
+        self.write("SDK/usr/lib/libUnused.tbd", b"unused")
+        self.assertEqual(dict(export.sdk_members(sdk, {"Main"})), {
+            "usr/lib/libMain.tbd": lib,
+            "usr/lib/libMain.A.tbd": lib,
+            "System/Library/Frameworks/Example.framework/Versions/A/Example.tbd": framework,
+            "usr/lib/libSystem.B.tbd": system,
+        })
+        outside = self.write("outside.tbd", b"not an SDK member")
+        (sdk / "usr/lib/libEscape.tbd").symlink_to(outside)
+        with self.assertRaisesRegex(export.ExportError, "escapes"):
+            list(export.sdk_members(sdk, {"Escape"}))
+
+    def test_wrong_head_and_soko_gitlink_close_preflight(self):
+        head = "1" * 40
+        with patch.object(export.TrackedSource, "git", return_value=b"/different\n"):
+            with self.assertRaisesRegex(export.ExportError, "expected a checkout"):
+                export.TrackedSource(self.root, head, {})
+        with patch.object(export.TrackedSource, "git",
+                          side_effect=[os.fsencode(self.root) + b"\n", b"2" * 40 + b"\n"]):
+            with self.assertRaisesRegex(export.ExportError, "must be at"):
+                export.TrackedSource(self.root, head, {})
+        listing = b"160000 commit " + b"3" * 40 + b"\tvendor/soko\0"
+        with patch.object(export.TrackedSource, "git",
+                          side_effect=[os.fsencode(self.root) + b"\n", head.encode() + b"\n", b"", listing]):
+            with self.assertRaisesRegex(export.ExportError, "vendor/soko gitlink"):
+                export.TrackedSource(self.root, head, {})
+
+    def test_child_requires_reviewed_pins_and_absolute_argv(self):
+        base = ["--revision", "1" * 40, "--odin-root", "/compiler", "--sdk", "/sdk",
+                "--stage-driver", "/driver", "--stage-driver-digest", "a" * 64]
+        with self.assertRaisesRegex(export.ExportError, "both reviewed"):
+            export.parse_args([*base, "--", "/usr/bin/true"])
+        pins = ["--source-digest", "b" * 64, "--toolchain-digest", "c" * 64]
+        args = export.parse_args([*base, *pins, "--", "/path with spaces/python", "-IB", "something"])
+        self.assertEqual(args.child, ["/path with spaces/python", "-IB", "something"])
+        with self.assertRaisesRegex(export.ExportError, "absolute path"):
+            export.parse_args([*base, *pins, "--", "python", "something"])
+        with self.assertRaisesRegex(export.ExportError, "no child"):
+            export.parse_args([*base, "--observe", "--", "/usr/bin/true"])
+
+    def test_child_sandbox_and_existing_delivery_gate(self):
+        env = {"HOME": "/private/synthetic"}
+        child = MagicMock()
+        child.__enter__.return_value = child
+        child.wait.return_value = 17
+        driver = self.root / "driver"
+        with patch.object(export.subprocess, "Popen", return_value=child) as launch:
+            self.assertEqual(export.run_child(["/usr/bin/true"], env, self.root, driver), 17)
+            self.assertEqual(launch.call_args.args[0], [*export.SANDBOX, "/usr/bin/true"])
+            delivery = [sys.executable, "-IB", str(export.DELIVERY), "work", "cmd", "sibling", str(driver)]
+            self.assertEqual(export.run_child(delivery, env, self.root, driver), 17)
+            self.assertEqual(launch.call_args.args[0], delivery)
+            delivery[6] = str(self.root / "other")
+            launch.reset_mock()
+            with self.assertRaisesRegex(export.ExportError, "supplied stage driver"):
+                export.run_child(delivery, env, self.root, driver)
+            launch.assert_not_called()
+
+    def test_handoff_fails_before_launch_when_snapshot_pin_differs(self):
+        arm = b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01" + bytes(24)
+        driver = self.write("coordinator-driver", arm)
+        args = SimpleNamespace(stage_driver=driver, stage_driver_digest=hashlib.sha256(arm).hexdigest(),
+                               revision="1" * 40, odin_root=self.root, hako=driver, tls=self.root,
+                               sdk=self.root, observe=False, source_digest="a" * 64,
+                               toolchain_digest="b" * 64, child=["/usr/bin/true"])
+        for tree, mismatch in (("source", ("c" * 64, "b" * 64)),
+                               ("toolchain", ("a" * 64, "c" * 64))):
+            with self.subTest(tree=tree):
+                run = self.root / tree
+                run.mkdir()
+                with (patch.object(export, "TrackedSource"), patch.object(export, "CompilerInputs"),
+                      patch.object(export, "stage_compiler"), patch.object(export, "stage_sdk"),
+                      patch.object(export, "snapshot", side_effect=mismatch),
+                      patch.object(export, "run_probe") as probe, patch.object(export, "run_child") as child):
+                    with self.assertRaisesRegex(export.ExportError, f"{tree} snapshot differs"):
+                        export.handoff(args, run, self.root)
+                    probe.assert_not_called()
+                    child.assert_not_called()
+
+    def test_arm64_probe_refuses_wrong_slice(self):
+        arm = b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01" + bytes(24)
+        intel = b"\xcf\xfa\xed\xfe\x07\x00\x00\x01" + bytes(24)
+        self.assertTrue(export.arm64_image(self.write("arm64", arm)))
+        self.assertFalse(export.arm64_image(self.write("intel", intel)))
+        fat = struct.pack(">7I", 0xCAFEBABE, 1, 0x0100000C, 0, 28, len(arm), 0)
+        self.assertTrue(export.arm64_image(self.write("universal", fat + arm)))
+        self.assertFalse(export.arm64_image(self.write("mislabelled", fat + intel)))
+
+
+if __name__ == "__main__":
+    unittest.main()
