@@ -716,6 +716,18 @@ class Replay:
         self.raw["cut"] = dict(option=point, value=value, exit=code)
         return barrier
 
+    def require_race_loser(self, contender, view, receipt):
+        # The report renders the absent failure cause as the literal name "none".
+        require(self.family in (WRIKE, BATCH), "unexpected family in publication race")
+        expected = ("internal", "failure") if self.family == WRIKE else ("ambiguous", "uncertain")
+        journal = self.journals[contender]
+        require((journal["cause"], journal["disposition"]) == expected and not view["active"]
+                and receipt["failure"] == ("internal" if self.family == WRIKE else "none")
+                and receipt["output"] is None
+                and (self.family == WRIKE or journal["uncertainKey"] == journal["receiptKey"])
+                and not journal["sink"] and not journal["staged"],
+                f"journal{contender}.race loser did not settle without output")
+
     def invoke(self, inp, race=False):
         owner = inp["contender"]
         prior = self.journals[owner]
@@ -755,14 +767,7 @@ class Replay:
                         int(receipts[0]["revision"]) > dispatch["revision"],
                         f"journal{contender}.race disposition is not for the stopped dispatch")
                 if contender in losers:
-                    expected = ("internal", "failure") if self.family == WRIKE else ("ambiguous", "uncertain")
-                    journal = self.journals[contender]
-                    require((journal["cause"], journal["disposition"]) == expected and not view["active"]
-                            and receipts[0]["failure"] == ("internal" if self.family == WRIKE else "")
-                            and receipts[0]["output"] is None
-                            and (self.family == WRIKE or journal["uncertainKey"] == journal["receiptKey"])
-                            and not journal["sink"] and not journal["staged"],
-                            f"journal{contender}.race loser did not settle without output")
+                    self.require_race_loser(contender, view, receipts[0])
         if self.family == DRAFT:
             claimed = os.path.lexists(self.f.claim)
             self.check_draft_material(not claimed)

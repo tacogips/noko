@@ -157,7 +157,7 @@ check_draft_fixture :: proc(t: ^testing.T, app: string, plan: ^intent.Plan, phys
 		  "workflowArgs":["run","--store",%q,"--run-id",%q,"--catalog-snapshot",%q,
 		   "--authorize-launch","--connector-grant","gmail.draft_create@draft-review",
 		   "--connector-apply",%q,"--connector-confirm",%q],
-		  "clock":{"GMAIL_DRAFT_WORKFLOW_NOW":%q},"cut":%s,"passFds":[],"driver":{}}},
+		  "clock":{"GMAIL_DRAFT_WORKFLOW_NOW":%q},"cut":%s,"passFds":[],"driver":{ }}},
 		  "invocation":{%q:{"exit":%d,"stdout":"","stderr":""}}}`,
 		owner, store, fmt.aprintf("%d", u64(physical.run), allocator = a), snapshot,
 		id, confirmation, fmt.aprintf("%d", now, allocator = a), cut, owner, code, allocator = a), a)

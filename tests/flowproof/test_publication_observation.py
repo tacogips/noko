@@ -430,6 +430,23 @@ class PublicationObservationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "exited before"):
             gate.ready(987)
 
+    def test_losing_receipt_requires_the_exact_wire_failure_and_no_output(self):
+        for family, cause, disposition, failure in ((BATCH, "ambiguous", "uncertain", "none"),
+                                                     (WRIKE, "internal", "failure", "internal")):
+            self.replay.family = family
+            self.replay.journals["B"].update(cause=cause, disposition=disposition, uncertainKey=self.key,
+                                             receiptKey=self.key, staged=False, sink=False)
+            check = self.replay.require_race_loser
+            receipt = dict(failure=failure, output=None)
+            check("B", dict(active=[]), receipt)
+            for wrong in ("", None, "internal" if family == BATCH else "none"):
+                with self.subTest(family=family, wrong=wrong), self.assertRaisesRegex(ValueError, "race loser"):
+                    check("B", dict(active=[]), dict(receipt, failure=wrong))
+            with self.assertRaisesRegex(ValueError, "race loser"):
+                check("B", dict(active=[]), dict(receipt, output={"size": "5"}))
+            with self.assertRaisesRegex(ValueError, "race loser"):
+                check("B", dict(active=[self.key]), receipt)
+
     def test_race_requires_a_real_stop_and_tracks_exit_one(self):
         child = SimpleNamespace(pid=202, returncode=None)
         with patch("publication.os.waitpid", return_value=(202, 1 << 8)):
