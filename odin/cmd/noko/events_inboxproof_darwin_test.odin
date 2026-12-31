@@ -48,8 +48,8 @@ when NOKO_INBOXPROOF {
 		}
 		dir, open_error := os.open(path)
 		if !testing.expectf(t, open_error == nil, "open inboxproof directory %s", path) do return false
-		defer testing.expect(t, os.close(dir) == nil)
 		items, list_error := os.read_directory(dir, len(entries) + 1, a)
+		if !testing.expectf(t, os.close(dir) == nil, "close inboxproof directory %s", path) do return false
 		if !testing.expectf(t, list_error == nil && len(items) == len(entries), "wrong inboxproof inventory in %s", path) do return false
 		matched: [100]bool
 		for item in items {
@@ -127,7 +127,7 @@ when NOKO_INBOXPROOF {
 		{"witness", "Ok|Uncertain", {"Exact|Conflict"}},
 		{"reserve", "Stopped|Unrecorded|Duplicate|Conflict|Full|Busy|Uncertain|Committed", {"A|B", "Exact|Conflict|Stale", "Commit|Old|New|Quota|Busy"}},
 		{"lookup", "Duplicate|Unrecorded|No_Effect", {"Exact|Conflict"}},
-		{"project", "Log_Failed|Uncertain|Ok", {"Append|Torn|Sync|SyncUnknown|Reuse"}},
+		{"project", "Log_Failed|Uncertain|Ok|Torn", {"Append|Torn|Sync|SyncUnknown|Reuse"}},
 		{"activate", "Stopped|Uncertain|Committed", {"Exact|Conflict|Stale", "Commit|Old|New"}},
 		{"fence", "Conflict|Stopped|Uncertain|Committed", {"Valid|StepsOver|ValueOver|TextOver|DiscordOver|Stale", "Commit|Old|New"}},
 		{"issue", "Entered|Cancelled", {"Current|Cancelled"}},
@@ -183,9 +183,11 @@ when NOKO_INBOXPROOF {
 	INBOXPROOF_RELAY_FIELDS := [?]Inboxproof_Field{
 		{"link", "Closed|Open|Header|Length|Payload"},
 		{"draft", "|Original|Room|Early|BodyConflict|SignedConflict|CanonicalConflict"},
+		{"draftPrior", "|Prior|Successor"},
 		{"stamp", i64(2_000_000_600)}, {"needsReopen", Inboxproof_Field_Kind.Boolean}, {"page", Inboxproof_Field_Kind.Boolean}, {"flagged", Inboxproof_Field_Kind.Boolean},
 		{"pending", Inboxproof_Field_Kind.Record}, {"replay", Inboxproof_Field_Kind.Record}, {"quotaRows", i64(100_000)}, {"held", Inboxproof_Field_Kind.Boolean},
 		{"candidate", Inboxproof_Field_Kind.Boolean}, {"batchChecked", Inboxproof_Field_Kind.Boolean}, {"receipt", Inboxproof_Field_Kind.Boolean}, {"seen", Inboxproof_Field_Kind.Boolean},
+		{"indexed", Inboxproof_Field_Kind.Boolean},
 		{"cursor", "Prior|Successor"}, {"cleaned", Inboxproof_Field_Kind.Boolean}, {"accepts", i64(2)}, {"promotions", i64(2)}, {"promotionProven", Inboxproof_Field_Kind.Boolean},
 	}
 
@@ -235,6 +237,7 @@ when NOKO_INBOXPROOF {
 			for argument, i in args {
 				text := q.expect_string(argument) or_return
 				if !inboxproof_itf_alternative(shape.args[i], text) do return inboxproof_itf_fault("args")
+				if op == "project" && (text == "Torn") != (result == "Torn") do return inboxproof_itf_fault("result")
 			}
 			return nil
 		}
@@ -254,12 +257,26 @@ when NOKO_INBOXPROOF {
 			inboxproof_itf_action(row, INBOXPROOF_REPLY_ACTIONS[:], index) or_return
 			return inboxproof_itf_fields(image, INBOXPROOF_REPLY_FIELDS[:])
 		}
+		if model != "relay" do return inboxproof_itf_fault("model")
 		q.require_exact_fields(row, {"op", "args", "result", "token", "wire"}) or_return
+		inboxproof_itf_action(row, INBOXPROOF_RELAY_ACTIONS[:], index) or_return
 		token := q.expect_string(q.field_value(row, "token")) or_return
 		wire := q.expect_string(q.field_value(row, "wire")) or_return
-		if !inboxproof_itf_alternative("|Token", token) || !inboxproof_itf_alternative("|Wire|ChangedWire", wire) do return inboxproof_itf_fault("token or wire")
-		inboxproof_itf_action(row, INBOXPROOF_RELAY_ACTIONS[:], index) or_return
+		result := q.field_value(row, "result").(string)
+		want_token, want_wire := "", ""
+		if result == "Page" {
+			want_token, want_wire = "Token", "Wire"
+			if q.field_value(row, "op").(string) == "exchange" {
+				args := q.field_value(row, "args").(q.List)
+				if args[0].(string) == "BodyConflict" do want_token, want_wire = "ChangedToken", "ChangedWire"
+			}
+		}
+		if token != want_token do return inboxproof_itf_fault("token")
+		if wire != want_wire do return inboxproof_itf_fault("wire")
 		inboxproof_itf_fields(image, INBOXPROOF_RELAY_FIELDS[:]) or_return
+		draft := q.field_value(image, "draft").(string)
+		draft_prior := q.field_value(image, "draftPrior").(string)
+		if (draft == "") != (draft_prior == "") do return inboxproof_itf_fault("draftPrior")
 		pending := q.expect_record(q.field_value(image, "pending")) or_return
 		inboxproof_itf_fields(pending, INBOXPROOF_PENDING_FIELDS[:]) or_return
 		replay := q.expect_record(q.field_value(image, "replay")) or_return
@@ -271,6 +288,12 @@ when NOKO_INBOXPROOF {
 		for check in ([?]struct{ op, result: string, args: []q.Value, index: int, valid: bool }{
 			{"init", "", nil, 0, true},
 			{"init", "", nil, 1, false},
+			{"project", "Torn", {q.Value(string("Torn"))}, 20, true},
+			{"project", "Uncertain", {q.Value(string("Torn"))}, 20, false},
+			{"project", "Torn", {q.Value(string("Append"))}, 20, false},
+			{"project", "Torn", {q.Value(string("Reuse"))}, 20, false},
+			{"project", "Log_Failed", {q.Value(string("Reuse"))}, 20, true},
+			{"recover", "Torn", {q.Value(string("Exact")), q.Value(string("Commit"))}, 21, false},
 			{"settle", "Uncertain", {q.Value(string("Lost")), q.Value(string("Exact")), q.Value(string("Old"))}, 9, true},
 			{"settle", "Uncertain", {q.Value(string("Lost")), q.Value(string("Exact"))}, 9, false},
 			{"settle", "Uncertain", {q.Value(string("Lost")), q.Value(false), q.Value(string("Old"))}, 9, false},
@@ -284,30 +307,134 @@ when NOKO_INBOXPROOF {
 		}
 	}
 
+	@(test)
+	inboxproof_itf_relay_schema :: proc(t: ^testing.T) {
+		// Spell out the frozen image independently of the decoder's field table.
+		empty := string("")
+		pending := [?]q.Record_Field{{"key", empty}, {"binding", empty}, {"prior", empty}, {"token", empty}, {"wire", empty}, {"checksum", empty}}
+		replay := [?]q.Record_Field{{"key", empty}, {"signed", empty}, {"canonical", empty}, {"expires", q.Big_Int("0")}}
+		image := [?]q.Record_Field{
+			{"link", string("Closed")}, {"draft", empty}, {"draftPrior", empty}, {"stamp", q.Big_Int("0")},
+			{"needsReopen", false}, {"page", false}, {"flagged", false}, {"pending", q.Record(pending[:])},
+			{"replay", q.Record(replay[:])}, {"quotaRows", q.Big_Int("0")}, {"held", false},
+			{"candidate", false}, {"batchChecked", false}, {"receipt", false}, {"seen", false}, {"indexed", false},
+			{"cursor", string("Prior")}, {"cleaned", false}, {"accepts", q.Big_Int("0")}, {"promotions", q.Big_Int("0")}, {"promotionProven", false},
+		}
+		row := [?]q.Record_Field{{"op", string("init")}, {"args", q.List(nil)}, {"result", empty}, {"token", empty}, {"wire", empty}}
+		state := [?]q.Record_Field{{"row", q.Record(row[:])}, {"s", q.Record(image[:])}}
+		if !testing.expect(t, inboxproof_itf_row(q.Record(state[:]), "relay", 0) == nil) do return
+
+		for check in ([?]struct {field: string, value: q.Value}{
+			{"draftPrior", true}, {"draftPrior", string("Wrong")}, {"draftPrior", string("Prior")},
+			{"draft", string("Original")}, {"indexed", string("false")}, {"indexed", q.Big_Int("0")},
+		}) {
+			for &field in image {
+				if field.name != check.field do continue
+				prior := field.value
+				field.value = check.value
+				testing.expectf(t, inboxproof_itf_row(q.Record(state[:]), "relay", 0) != nil, "accepted %s = %v", check.field, check.value)
+				field.value = prior
+				break
+			}
+		}
+		for name in ([2]string{"draftPrior", "indexed"}) {
+			short: [20]q.Record_Field
+			n := 0
+			for field in image {
+				if field.name == name do continue
+				short[n] = field
+				n += 1
+			}
+			state[1].value = q.Record(short[:])
+			testing.expectf(t, inboxproof_itf_row(q.Record(state[:]), "relay", 0) != nil, "accepted missing %s", name)
+			state[1].value = q.Record(image[:])
+		}
+		extra: [22]q.Record_Field
+		copy(extra[:], image[:])
+		extra[21] = {"additional", false}
+		state[1].value = q.Record(extra[:])
+		testing.expect(t, inboxproof_itf_row(q.Record(state[:]), "relay", 0) != nil, "accepted 22-field image")
+		state[1].value = q.Record(image[:])
+
+		// A Prior draft may survive a promotion to the Successor cursor.
+		image[0].value, image[1].value, image[2].value, image[3].value = string("Open"), string("Original"), string("Prior"), q.Big_Int("2000000300")
+		image[13].value, image[14].value, image[15].value, image[16].value = true, true, true, string("Successor")
+		image[18].value, image[19].value, image[20].value = q.Big_Int("1"), q.Big_Int("1"), true
+		args := [?]q.Value{string("Exact"), string("AtExpiry"), string("Commit")}
+		row[0].value, row[1].value, row[2].value = string("prepare"), q.List(args[:]), string("Denied")
+		testing.expect(t, inboxproof_itf_row(q.Record(state[:]), "relay", 7) == nil, "rejected stale Prior at Successor")
+		image[2].value = empty
+		testing.expect(t, inboxproof_itf_row(q.Record(state[:]), "relay", 7) != nil, "accepted nonempty draft without predecessor")
+		image[2].value = string("Prior")
+		image[15] = {"unexpected", true}
+		testing.expect(t, inboxproof_itf_row(q.Record(state[:]), "relay", 7) != nil, "accepted replacement for indexed")
+		image[15] = {"indexed", true}
+		saved := pending[3].value
+		pending[3].value = string("ChangedToken")
+		testing.expect(t, inboxproof_itf_row(q.Record(state[:]), "relay", 7) != nil, "accepted ChangedToken in pending")
+		pending[3].value = saved
+
+		for check in ([?]struct {op, arg, result, token, wire: string, valid: bool}{
+			{"exchange", "BodyConflict", "Page", "ChangedToken", "ChangedWire", true},
+			{"exchange", "BodyConflict", "Page", "Token", "Wire", false},
+			{"exchange", "BodyConflict", "Page", "ChangedToken", "Wire", false},
+			{"exchange", "BodyConflict", "Page", "Token", "ChangedWire", false},
+			{"exchange", "BodyConflict", "Page", "", "", false},
+			{"exchange", "Original", "Page", "Token", "Wire", true},
+			{"exchange", "SignedConflict", "Page", "ChangedToken", "ChangedWire", false},
+			{"exchange", "CanonicalConflict", "Page", "Token", "Wire", true},
+			{"exchange", "IncompleteFrame", "Invalid", "", "", true},
+			{"exchange", "IncompleteFrame", "Invalid", "", "Wire", false},
+			{"reopen", "Prior", "Page", "Token", "Wire", true},
+			{"reopen", "Prior", "Page", "ChangedToken", "ChangedWire", false},
+			{"reopen", "Successor", "Idle", "Token", "", false},
+			{"reopen", "Successor", "Idle", "", "", true},
+		}) {
+			args[0], args[1] = check.arg, string("Base")
+			row[0].value, row[1].value, row[2].value = check.op, q.List(args[:2]), check.result
+			row[3].value, row[4].value = check.token, check.wire
+			decoded := inboxproof_itf_row(q.Record(state[:]), "relay", 7)
+			testing.expectf(t, (decoded == nil) == check.valid, "%s(%s) %s (%s, %s): %v",
+				check.op, check.arg, check.result, check.token, check.wire, decoded)
+		}
+	}
+
+	// Returned bytes belong to the caller's scratch arena.
 	@(private = "file")
-	inboxproof_load_itf :: proc(t: ^testing.T, root: string, spec: Inboxproof_Trace, a: mem.Allocator, replay := false) -> (int, bool) {
+	inboxproof_read_itf :: proc(t: ^testing.T, root: string, spec: Inboxproof_Trace, a: mem.Allocator) -> ([]u8, bool) {
 		path, err := strings.concatenate({root, "/", spec.relative}, a)
-		if !testing.expect(t, err == nil) do return 0, false
+		if !testing.expect(t, err == nil) do return nil, false
 		name, valid := inboxproof_path(path, a)
-		if !testing.expectf(t, valid, "unsafe inboxproof trace %s", spec.relative) do return 0, false
+		if !testing.expectf(t, valid, "unsafe inboxproof trace %s", spec.relative) do return nil, false
 		fd := posix.open(name, {.NOFOLLOW, .NONBLOCK, .CLOEXEC})
-		if !testing.expectf(t, fd >= 0, "cannot open inboxproof trace %s", spec.relative) do return 0, false
-		defer testing.expect(t, posix.close(fd) == .OK)
+		if !testing.expectf(t, fd >= 0, "cannot open inboxproof trace %s", spec.relative) do return nil, false
+		closed := false
+		defer if !closed do testing.expectf(t, posix.close(fd) == .OK, "close inboxproof trace %s", spec.relative)
 		st: posix.stat_t
 		if !testing.expectf(t, posix.fstat(fd, &st) == .OK && st.st_nlink == 1 &&
 			u32(transmute(posix._mode_t)st.st_mode) & 0o170000 == 0o100000 && st.st_size > 0 &&
 			st.st_size <= 1024*1024, "invalid inboxproof product %s", spec.relative) {
-			return 0, false
+			return nil, false
 		}
 		bytes, alloc_error := make([]u8, int(st.st_size), a)
-		if !testing.expect(t, alloc_error == nil) do return 0, false
+		if !testing.expect(t, alloc_error == nil) do return nil, false
 		for got := 0; got < len(bytes); {
 			n := posix.read(fd, raw_data(bytes[got:]), c.size_t(int(len(bytes))-got))
 			if n < 0 && posix.errno() == .EINTR do continue
-			if !testing.expectf(t, n > 0, "incomplete inboxproof product %s", spec.relative) do return 0, false
+			if !testing.expectf(t, n > 0, "incomplete inboxproof product %s", spec.relative) do return nil, false
 			got += int(n)
 		}
-		if !testing.expectf(t, ees_file_eof(i32(fd)), "changed inboxproof product %s", spec.relative) do return 0, false
+		if !testing.expectf(t, ees_file_eof(i32(fd)), "changed inboxproof product %s", spec.relative) do return nil, false
+		close_result := posix.close(fd)
+		closed = true
+		if !testing.expectf(t, close_result == .OK, "close inboxproof trace %s", spec.relative) do return nil, false
+		return bytes, true
+	}
+
+	@(private = "file")
+	inboxproof_load_itf :: proc(t: ^testing.T, root: string, spec: Inboxproof_Trace, a: mem.Allocator, replay := false) -> (int, bool) {
+		bytes, ok := inboxproof_read_itf(t, root, spec, a)
+		if !ok do return 0, false
 		trace: q.Trace
 		if decode := q.parse_trace(&trace, bytes, a); !testing.expectf(t, decode == nil, "%s: %v", spec.relative, decode) do return 0, false
 		defer q.destroy_trace(&trace)
