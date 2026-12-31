@@ -9,7 +9,8 @@ build_x_driver() {
 
 run_x_probe() {
     report="$evidence/x-race.jsonl"
-    clean_env "$python" -B "$suite/x/probe.py" --driver "$built" \
+    clean_env /usr/bin/env "NOKO_X_DRIVER_BUILD_PLAN=$evidence/build-plan.json" \
+        "$python" -B "$suite/x/probe.py" --driver "$built" \
         --work-root "$work/tmp" --race-report "$report" || return
     clean_env "$python" -IB "$support/x_race_report.py" "$built" "$report"
 }
@@ -21,7 +22,8 @@ run_case x-probe x_probe
 
 x_driver_control() {
     build_x_driver &&
-        logged "$case_name" clean_env "$python" -B "$suite/x/$1" --driver "$built" \
+        logged "$case_name" clean_env /usr/bin/env "NOKO_X_DRIVER_BUILD_PLAN=$evidence/build-plan.json" \
+            "$python" -B "$suite/x/$1" --driver "$built" \
             --openssl /usr/bin/openssl --work-root "$work/tmp"
 }
 run_case x-attached x_driver_control attached_cases.py

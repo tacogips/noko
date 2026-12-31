@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Exercise native X request selection and durable delivery with a TLS peer."""
 import argparse
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
@@ -233,9 +233,9 @@ def driver_call(driver, session, cert, peer, *args, data=None, now=None, fault=N
     return got.stdout if raw else got.stdout.decode().splitlines()
 
 
-def exercise(driver, session, cert, peer):
+def exercise(driver, session, cert, peer, call):
     def invoke(*args):
-        return driver_call(driver, session, cert, peer, *args)
+        return call(driver, session, cert, peer, *args)
 
     def wire():
         with peer.lock:
@@ -356,7 +356,8 @@ def main():
     if not __debug__:
         raise RuntimeError("X acceptance requires enabled assertions")
     cli = argparse.ArgumentParser()
-    cli.add_argument("--driver", required=True, type=lambda path: str(Path(path).resolve()))
+    cli.add_argument("--driver", required=True, type=os.path.abspath)
+    cli.add_argument("--driver-sha256", help="candidate journey digest from the coordinator's build record")
     cli.add_argument("--noko", type=lambda path: str(Path(path).resolve()))
     cli.add_argument("--work-root", type=Path)
     cli.add_argument("--race-report", type=Path,
@@ -392,21 +393,36 @@ def main():
                     COLLECTION_JOURNEYS[name](Journey(args.driver, root / name, cert, peer, driver_call))
                     print(f"X {name} assertions complete")
                     return
-                # Establish the confined driver first. A rejected setup must not
-                # start contenders or create an apparent race evidence file.
-                exercise(args.driver, session, cert, peer)
                 from race_harness import RaceCoordinator
-                report = nullcontext(sys.stdout) if args.race_report is None else private_race_report(args.race_report)
-                with report as evidence:
-                    race = RaceCoordinator(evidence)
+                from race_harness_io import JourneyImage
+                with ExitStack() as stack:
+                    build_plan = os.environ.get("NOKO_X_DRIVER_BUILD_PLAN")
+                    if args.driver_sha256 is None and (build_plan is None or not Path(build_plan).is_file()):
+                        # The confinement preflight also exercises setup with a standalone
+                        # executable. It provides no journey selection or evidence.
+                        driver_call(args.driver, session, cert, peer, "setup")
+                    image = JourneyImage(stack, args.driver, args.driver_sha256)
+
+                    def checked_call(driver, *operands, **options):
+                        image.check(driver)
+                        try:
+                            return driver_call(driver, *operands, **options)
+                        finally:
+                            image.check(driver)
+
+                    exercise(args.driver, session, cert, peer, checked_call)
+                    report = (nullcontext(sys.stdout) if args.race_report is None
+                              else private_race_report(args.race_report))
+                    evidence = stack.enter_context(report)
+                    race = RaceCoordinator(evidence, image)
                     try:
-                        exercise_full(args.driver, root, cert, peer, driver_call, Reply, race)
+                        exercise_full(args.driver, root, cert, peer, checked_call, Reply, race)
                         if args.noko:
                             from cli_probe import exercise_cli
                             exercise_cli(args.noko, root, isolated_run, driver=args.driver, openssl=args.openssl)
                     finally:
                         race.reset_peer(peer)
-                        race.controls(args.driver, root / "race-controls", cert, peer, driver_call)
+                        race.controls(args.driver, root / "race-controls", cert, peer, checked_call)
                     if race.failed:
                         raise RuntimeError(f"X race acceptance failed in {len(race.failed)} checks")
                 print("X offline driver and TLS assertions complete")

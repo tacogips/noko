@@ -2,15 +2,16 @@
 from dataclasses import replace
 
 import race_oracle
-from race_harness_io import require
+from race_harness_io import RaceError, SAFE4_DRIVER, require
 from race_oracle_events import HEADER, SLOT, decode_events
 from race_oracle_files import PREVIEW, RECEIPT, RESOLUTION
 
 
-def rejected(operation):
+def rejected(operation, *, error=race_oracle.AuditError, detail=None):
     try:
         operation()
-    except race_oracle.AuditError:
+    except error as failure:
+        require(detail is None or detail in str(failure), "native input rejected at the wrong boundary")
         return True
     require(False, "oracle accepted an altered native input")
 
@@ -25,14 +26,52 @@ def mutate(raw, slot, field, value):
     return bytes(changed)
 
 
-def pair_mutations(run, *, event_files, bindings, fixture, peer, prediction, held_post_ack=None):
+def binding_variants(binding):
+    return (
+        ("downgraded-grammar", replace(binding, lock_grammar=1)),
+        ("missing-grammar", replace(binding, lock_grammar=None)),
+        ("noninteger-grammar", replace(binding, lock_grammar=2.0)),
+        ("historical-producer", replace(binding, binary_sha256=bytes.fromhex(SAFE4_DRIVER))),
+        ("wrong-role", replace(binding, role=3 - binding.role)),
+        ("wrong-invocation", replace(binding, invocation=flipped(binding.invocation))),
+        ("wrong-nonce", replace(binding, nonce=flipped(binding.nonce))),
+        ("wrong-directory-pin", replace(binding, inode=binding.inode + 1)),
+    )
+
+
+def flipped(value):
+    return bytes((value[0] ^ 1,)) + value[1:]
+
+
+def header_mutations(run, *, binding, raw, audit):
+    header = HEADER.unpack_from(raw)
+    for label, field, value, detail in (
+        ("wrong-magic", 0, b"NXRAUD02", "event ABI"),
+        ("wrong-version", 1, 2, "event ABI"),
+        ("wrong-header-digest", 5, flipped(binding.binary_sha256), "foreign event binding"),
+        ("wrong-header-root", 6, binding.device ^ 1, "foreign event binding"),
+    ):
+        fields = list(header)
+        fields[field] = value
+        changed = HEADER.pack(*fields) + raw[HEADER.size:]
+        run(label, lambda: rejected(lambda: audit(changed), detail=detail))
+
+
+def singleton_mutations(run, *, binding, raw, audit):
+    for label, changed in binding_variants(binding):
+        run(label, lambda: rejected(lambda: audit(changed, raw), error=RaceError,
+                                    detail="parent-issued journey binding"))
+    header_mutations(run, binding=binding, raw=raw, audit=lambda changed: audit(binding, changed))
+
+
+def pair_mutations(run, *, audit, event_files, bindings, fixture, peer, prediction, held_post_ack=None):
     winner = prediction.winner - 1
     observer = 1 - winner
     streams = tuple(decode_events(raw, binding) for raw, binding in zip(event_files, bindings, strict=True))
     sender, reader = streams[winner], streams[observer]
 
-    def predict(*, files=event_files, inputs=fixture, provider=peer):
-        return race_oracle.audit_pair(event_files=files, bindings=bindings, fixture=inputs, peer=provider)
+    def predict(*, files=event_files, inputs=fixture, provider=peer, actors=bindings):
+        return audit(event_files=files, bindings=actors, fixture=inputs, peer=provider)
 
     def change(label, actor, slot, field, value):
         altered = list(event_files)
@@ -40,6 +79,26 @@ def pair_mutations(run, *, event_files, bindings, fixture, peer, prediction, hel
         run(label, lambda: rejected(lambda: predict(files=tuple(altered))))
 
     run("swapped-roles", lambda: rejected(lambda: predict(files=event_files[::-1])))
+    run("swapped-bindings", lambda: rejected(
+        lambda: predict(files=event_files[::-1], actors=bindings[::-1]),
+        error=RaceError, detail="parent-issued journey binding"))
+    for label, changed in binding_variants(bindings[observer]):
+        actors = tuple(changed if index == observer else original for index, original in enumerate(bindings))
+        run(label, lambda: rejected(lambda: predict(actors=actors), error=RaceError,
+                                    detail="parent-issued journey binding"))
+    run("joint-downgrade", lambda: rejected(
+        lambda: predict(actors=tuple(replace(binding, lock_grammar=1) for binding in bindings)),
+        error=RaceError, detail="parent-issued journey binding"))
+    run("missing-binding", lambda: rejected(lambda: predict(actors=bindings[:1]),
+                                            error=RaceError, detail="missing journey bindings"))
+    fds = list(fixture.directory_fd)
+    fds[observer] = 3 if fds[observer] != 3 else 4
+    run("wrong-directory-fd", lambda: rejected(lambda: predict(
+        inputs=replace(fixture, directory_fd=tuple(fds))),
+        detail="different directory descriptor than its inherited pin"))
+    header_mutations(run, binding=bindings[observer], raw=event_files[observer],
+                     audit=lambda raw: predict(files=tuple(
+                         raw if index == observer else original for index, original in enumerate(event_files))))
     change("missing-event", winner, sender.slots[0], 0, 0)
     inspected = next(event for event in sender.all(9) if event.result == 0)
     change("wrong-inode", winner, inspected.end, 10, 0)

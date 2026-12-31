@@ -2,8 +2,10 @@
 from contextlib import contextmanager
 import ctypes
 import hashlib
+import json
 import mmap
 import os
+from pathlib import Path
 import secrets
 import select
 import stat
@@ -20,6 +22,8 @@ MAX_PEER_EVENTS = 16
 FORBIDDEN = (b"synthetic-x", b"synthetic-consumer-secret", b"synthetic-user-token",
              b"synthetic-user-secret", b"provider-only-canary", b"fixture.invalid")
 OPEN_FLAGS = os.O_NOFOLLOW | os.O_CLOEXEC
+SAFE4_DRIVER = "f711cc553a7101ec4dc7d1301bfa0e791c6fe97169eb99e7dda81332fd7bd9c2"
+ATTACH1_DRIVER = "354d042bfe80d83e262da4cbfb545c50c3a9bdf3c3e3d7f58285a4cce5dde876"
 
 
 class RaceError(RuntimeError):
@@ -36,6 +40,81 @@ def private_directory(fd):
     require(info.st_mode == stat.S_IFDIR | 0o700 and info.st_uid == os.geteuid(),
             "invalid private effects directory")
     return info.st_dev & 0xffffffff, info.st_ino
+
+
+def journey_build(driver, supplied):
+    """Select the trusted candidate build record, outside child fixture storage."""
+    receipt = os.environ.get("NOKO_X_DRIVER_BUILD_PLAN")
+    require((receipt is None) != (supplied is None), "need exactly one candidate journey build digest source")
+    identity = None
+    if receipt is not None:
+        try:
+            plan_path = Path(receipt)
+            plan = json.loads(plan_path.read_text())
+            build = plan["builds"][plan["labels"]["x-driver"]]
+            recipe = build["recipe"]
+            *identity, supplied = build["output"]
+            require("inputs" in plan and "invalid" not in plan and build["status"] == 0
+                    and build["producer"] == "x-driver"
+                    and len(identity) == 6 and all(type(value) is int for value in identity)
+                    and Path(driver).absolute() == plan_path.absolute().parent / "bin" / "x-driver"
+                    and recipe[:2] == ["build", "tests/socialnative/x/driver"]
+                    and [arg for arg in recipe if arg.startswith("-define:")] ==
+                    ["-define:NOKO_X_RACE_AUDIT=true", "-define:NOKO_X_ATTACHED_JOURNAL_FIXTURE=true"]
+                    and sum(other.get("output", [None])[-1] == supplied
+                            for other in plan["builds"].values()) == 1,
+                    "invalid or ambiguous candidate journey build record")
+        except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError):
+            raise RaceError("invalid candidate journey build record") from None
+    require(type(supplied) is str and len(supplied) == 64
+            and all(digit in "0123456789abcdef" for digit in supplied)
+            and supplied not in (SAFE4_DRIVER, ATTACH1_DRIVER, "0" * 64),
+            "unknown or historical candidate journey digest")
+    return bytes.fromhex(supplied), None if identity is None else tuple(identity)
+
+
+class JourneyImage:
+    """The current audited journey entry always uses acquisition grammar 2."""
+
+    lock_grammar = 2
+
+    def __init__(self, stack, driver, supplied=None):
+        self.digest, expected = journey_build(driver, supplied)
+        self.path = os.path.abspath(driver)
+        self.fd = os.open(self.path, os.O_RDONLY | os.O_NONBLOCK | OPEN_FLAGS)
+        stack.callback(os.close, self.fd)
+        info = os.fstat(self.fd)
+        require(stat.S_ISREG(info.st_mode), "driver is not a regular file")
+        self.identity = self.file_identity(info)
+        require(expected is None or self.identity == expected, "driver differs from candidate journey build identity")
+        self.check(driver)
+
+    @staticmethod
+    def file_identity(info):
+        return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+    def check(self, driver):
+        def current():
+            return self.file_identity(os.fstat(self.fd)) == self.file_identity(
+                os.stat(driver, follow_symlinks=False)) == self.identity
+
+        require(os.path.abspath(driver) == self.path and current(), "executed driver path changed")
+        # Each exec and reap can be checked independently by concurrent actors.
+        digest = hashlib.sha256()
+        offset = 0
+        while offset < self.identity[3]:
+            chunk = os.pread(self.fd, min(1 << 20, self.identity[3] - offset), offset)
+            require(chunk, "short read of pinned driver")
+            digest.update(chunk)
+            offset += len(chunk)
+        require(current() and digest.digest() == self.digest, "driver differs from candidate journey build digest")
+
+
+def check_binding(binding, expected):
+    require(type(binding) is Binding and type(binding.lock_grammar) is int
+            and type(binding.role) is int and type(binding.device) is int and type(binding.inode) is int
+            and all(type(value) is bytes for value in (binding.nonce, binding.invocation, binding.binary_sha256))
+            and binding == expected, "event binding differs from the parent-issued journey binding")
 
 
 class Hold:
@@ -91,33 +170,30 @@ class Hold:
 
 
 class RaceFiles:
-    def __init__(self, stack, work, session, driver, count=2, *, parent=None):
+    def __init__(self, stack, work, session, image, count=2, *, parent=None):
         work.mkdir(mode=0o700)
         self.path = session
-        self.directory = os.open(session, os.O_RDONLY | os.O_DIRECTORY | OPEN_FLAGS)
-        stack.callback(os.close, self.directory)
-        self.identity = private_directory(self.directory)
         require(count in (1, 2), "unsupported native actor count")
-        self.driver = driver
+        self.image = image
         if parent is None:
-            self.image = os.open(driver, os.O_RDONLY | OPEN_FLAGS)
-            stack.callback(os.close, self.image)
-            info = os.fstat(self.image)
-            require(stat.S_ISREG(info.st_mode), "driver is not a regular file")
-            self.binary = self.binary_identity(info)
-            with os.fdopen(os.dup(self.image), "rb") as source:
-                digest = hashlib.file_digest(source, "sha256").digest()
+            self.directory = os.open(session, os.O_RDONLY | os.O_DIRECTORY | OPEN_FLAGS)
+            stack.callback(os.close, self.directory)
+            self.identity = private_directory(self.directory)
             nonce = secrets.token_bytes(32)
+            previous = set()
         else:
-            require(self.identity == parent.identity and driver == parent.driver, "reader uses a different pin")
-            self.image, self.binary = parent.image, parent.binary
-            digest, nonce = parent.bindings[0].binary_sha256, parent.bindings[0].nonce
-        self.check_driver()
+            require(count == 1 and session == parent.path and image is parent.image, "reader uses a different pin")
+            parent.pin()
+            self.directory, self.identity = parent.directory, parent.identity
+            nonce = parent.bindings[0].nonce
+            previous = {binding.invocation for binding in parent.bindings}
+        image.check(image.path)
         invocation_ids = [secrets.token_bytes(32) for _ in range(count)]
-        require(len(set(invocation_ids)) == count and all(any(value) for value in (*invocation_ids, nonce)),
+        require(len(set(invocation_ids)) == count and not previous.intersection(invocation_ids)
+                and all(any(value) for value in (*invocation_ids, nonce)),
                 "invalid invocation bindings")
-        self.bindings = tuple(Binding(role, nonce, invocation_ids[role - 1], digest, *self.identity)
-                              for role in range(1, count + 1))
+        self._bindings = tuple(Binding(role, nonce, invocation_ids[role - 1], image.digest, *self.identity,
+                                       lock_grammar=image.lock_grammar) for role in range(1, count + 1))
         self.ticket = self.new_file(stack, work / "ticket", 8)
         self.counter = mmap.mmap(self.ticket, 8, access=mmap.ACCESS_WRITE)
         stack.callback(self.counter.close)
@@ -128,18 +204,28 @@ class RaceFiles:
         self.events = tuple(self.new_file(stack, work / f"event-{binding.role}", FILE_SIZE)
                             for binding in self.bindings)
         for fd, binding in zip(self.events, self.bindings, strict=True):
-            header = HEADER.pack(b"NXRAUD01", 1, binding.role, binding.nonce, binding.invocation,
-                                 binding.binary_sha256, binding.device, binding.inode, 0, 0, 0, bytes(40))
+            header = self.initial_header(binding)
             require(os.pwrite(fd, header, 0) == len(header), "short race header initialization")
 
     @staticmethod
-    def binary_identity(info):
-        return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+    def initial_header(binding):
+        return HEADER.pack(b"NXRAUD01", 1, binding.role, binding.nonce, binding.invocation,
+                           binding.binary_sha256, binding.device, binding.inode, 0, 0, 0, bytes(40))
 
-    def check_driver(self):
-        require(self.binary_identity(os.fstat(self.image)) ==
-                self.binary_identity(os.stat(self.driver, follow_symlinks=False)) == self.binary,
-                "executed driver path changed")
+    @property
+    def bindings(self):
+        return self._bindings
+
+    @property
+    def directory_fds(self):
+        return (self.directory,) * len(self._bindings)
+
+    def check_bindings(self, bindings):
+        require(type(bindings) is tuple and len(bindings) == len(self._bindings), "missing journey bindings")
+        for binding, expected in zip(bindings, self._bindings, strict=True):
+            require(expected.binary_sha256 == self.image.digest and expected.lock_grammar == self.image.lock_grammar
+                    and (expected.device, expected.inode) == self.identity, "journey pin selection changed")
+            check_binding(binding, expected)
 
     def next_ticket(self):
         word = ctypes.c_int64.from_buffer(self.counter)
@@ -172,8 +258,14 @@ class RaceFiles:
         return {"NOKO_X_RACE_DIR_FD": str(self.directory)}, (self.directory,)
 
     def capability(self, role, hold=None):
+        require(type(role) is int and 1 <= role <= len(self._bindings), "invalid journey dispatch role")
+        self.check_bindings(self.bindings)
         env, fds = self.pin()
         event = self.events[role - 1]
+        self.check_file(event, FILE_SIZE)
+        self.check_file(self.ticket, 8)
+        require(self.read_exact(event, HEADER.size) == self.initial_header(self._bindings[role - 1]),
+                "event header differs from the parent-issued journey binding at dispatch")
         env.update(NOKO_X_RACE_EVENT_FD=str(event), NOKO_X_RACE_TICKET_FD=str(self.ticket))
         fds += (event, self.ticket)
         if hold is not None:
@@ -195,7 +287,8 @@ class RaceFiles:
 
     def read(self):
         self.pin()
-        self.check_driver()
+        self.image.check(self.image.path)
+        self.check_bindings(self.bindings)
         self.check_file(self.ticket, 8)
         for fd in self.events:
             self.check_file(fd, FILE_SIZE)

@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass, replace
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -12,12 +13,13 @@ from time import monotonic_ns
 
 import race_oracle
 from race_bridge_admission import DELETE_POST, verify_right_removed, writer_account
-from race_bridge_controls import pair_mutations, terminal_mutations
+from race_bridge_controls import pair_mutations, rejected, singleton_mutations, terminal_mutations
 from race_bridge_inspection import (RECORDS, KINDS, RECORD_BYTES, Inventory, Recipe,
                                     inspect_snapshot, oracle_inventory, unique_json)
 from race_oracle_events import decode_events
-from race_harness_io import (FORBIDDEN, OPEN_FLAGS, WAIT_SECONDS, Hold, RaceError,
-                             RaceFiles, observe_peer, oracle_peer, private_directory, quiet_interval, require)
+from race_harness_io import (ATTACH1_DRIVER, FORBIDDEN, OPEN_FLAGS, SAFE4_DRIVER, WAIT_SECONDS,
+                             Hold, RaceError, RaceFiles, check_binding, observe_peer, oracle_peer,
+                             private_directory, quiet_interval, require)
 
 
 COMPLETE = "0 Complete 1 true"
@@ -29,8 +31,6 @@ OVERLAP_ROWS = {
     "busy", "stale-missing", "short-consumed", "missing-action", "short-action",
     "missing-claim", "short-claim", "outstanding", "short-receipt",
 }
-SAFE4_DRIVER = "f711cc553a7101ec4dc7d1301bfa0e791c6fe97169eb99e7dda81332fd7bd9c2"
-ATTACH1_DRIVER = "354d042bfe80d83e262da4cbfb545c50c3a9bdf3c3e3d7f58285a4cce5dde876"
 
 
 def historical(results):
@@ -142,6 +142,7 @@ class Fixture:
         self.pair = pair
         self.work = work
         self.files = files
+        self.reader_bindings = {}
         self.intent, self.confirm = pair[1], pair[3]
         self.status = (*case.argv()[:5], "--status", self.intent)
         self.recipe = Recipe(case, self.intent, self.confirm, journey.clock, self.files.bindings[0].nonce)
@@ -161,10 +162,14 @@ class Fixture:
                 "unexpected initial persistent lock inventory")
 
     def invoke(self, args, *, now=None, capability=None, fault=None):
-        self.files.check_driver()
-        return capture(lambda: self.j.call(self.j.driver, self.j.session, self.j.cert, self.j.peer,
-                                          *args, now=self.recipe.issued if now is None else now,
-                                          capability=capability, fault=fault, terminal=True))
+        self.files.check_bindings(self.files.bindings)
+        self.files.image.check(self.j.driver)
+        try:
+            return capture(lambda: self.j.call(self.j.driver, self.j.session, self.j.cert, self.j.peer,
+                                              *args, now=self.recipe.issued if now is None else now,
+                                              capability=capability, fault=fault, terminal=True))
+        finally:
+            self.files.image.check(self.j.driver)
 
     def operands(self, wrong):
         alternate = "11" * 32 if self.confirm != "11" * 32 else "22" * 32
@@ -200,12 +205,12 @@ class Fixture:
 
     def audit_input(self, files, initial, final, records, now, confirms, tickets, *, barriers=(), fault=False):
         recipe = self.recipe
-        require(files.identity == self.files.identity and files.bindings[0].nonce == recipe.nonce
-                and files.bindings[0].binary_sha256 == self.files.bindings[0].binary_sha256,
-                "reader and writer bindings differ")
+        require(files is self.files and files.bindings[0].nonce == recipe.nonce,
+                "fixture uses a different journey binding")
+        files.check_bindings(files.bindings)
         leaves = recipe.leaves
         return race_oracle.Fixture(
-            uid=os.geteuid(), directory_fd=(files.directory,) * len(files.bindings),
+            uid=os.geteuid(), directory_fd=files.directory_fds,
             issued=recipe.issued, expires=recipe.expires, now=now,
             issued_tick=self.preview.issued_tick, records=records,
             initial=oracle_inventory(recipe, initial.inventory), final=oracle_inventory(recipe, final.inventory),
@@ -221,23 +226,26 @@ class Fixture:
 
     def reader(self, name, now, *, status):
         with ExitStack() as stack:
-            files = RaceFiles(stack, self.work / name, self.j.session, self.j.driver, 1, parent=self.files)
+            files = RaceFiles(stack, self.work / name, self.j.session, self.files.image, 1, parent=self.files)
+            binding, = files.bindings
+            require(name not in self.reader_bindings and binding.invocation not in
+                    {prior.invocation for prior in self.reader_bindings.values()},
+                    "reader reused a parent-issued invocation")
+            self.reader_bindings[name] = binding
             args = self.status if status else (*self.args, *self.pair)
-            # Use the original effects pin. The reader owns only a different
-            # event area and ticket counter for its independent invocation.
-            env, _ = files.capability(1)
-            pin, (directory,) = self.files.pin()
-            env.update(pin)
-            fds = (directory, files.events[0], files.ticket)
-            require(len(set(fds)) == len(fds) and all(fd >= 3 for fd in fds),
-                    "invalid inherited reader descriptors")
-            terminal = self.invoke(args, now=now, capability=(env, fds))
+            # The reader inherits the original effects fd and owns its event area and counter.
+            terminal = self.invoke(args, now=now, capability=files.capability(1))
             try:
                 evidence = files.read()
             except (RaceError, OSError):
                 evidence = None
             self.files.pin()
-            return ReaderCapture(terminal, evidence, files.bindings[0])
+            return ReaderCapture(terminal, evidence, binding)
+
+    def check_reader(self, name, capture):
+        require(capture is not None and capture.evidence is not None, "missing sealed reader evidence")
+        check_binding(capture.binding, self.reader_bindings.get(name))
+        self.files.check_bindings(self.files.bindings)
 
     def check_settlement(self, initial, final, terminals, peers, now):
         require(final is not None and all(snapshot == final for snapshot in initial),
@@ -319,8 +327,9 @@ class ReaderCapture:
 
 
 class RaceCoordinator:
-    def __init__(self, report, *, diagnostics=None):
+    def __init__(self, report, image, *, diagnostics=None):
         self.report = report
+        self.image = image
         self.diagnostics = sys.stderr if diagnostics is None else diagnostics
         self.failed = []
         self.unrestricted_started = False
@@ -362,12 +371,16 @@ class RaceCoordinator:
     def prepare(self, stack, work, journey, case, *, count=2, integrated=False):
         from journeys import approval
         args = (*case.argv(), "--correlation", "concurrent")
-        files = RaceFiles(stack, work, journey.session, journey.driver, count)
+        files = RaceFiles(stack, work, journey.session, self.image, count)
         source = Inventory(files.directory)
         prior = source.snapshot()
         account = writer_account(source, files.identity, journey.clock)
         with observe_peer(journey.peer) as no_traffic:
-            raw = journey.invoke(*args, "--plan", raw=True)
+            self.image.check(journey.driver)
+            try:
+                raw = journey.invoke(*args, "--plan", raw=True)
+            finally:
+                self.image.check(journey.driver)
             header, approval_frame, metadata, eof = raw.split(b"\n")
             require(header == b"0 Complete 0 true" and eof == b"", "malformed race preview terminal")
             coordinates = unique_json(approval_frame)
@@ -377,7 +390,6 @@ class RaceCoordinator:
                     "race preview coordinates disagree with fixture")
             projection = unique_json(metadata)
             pair = approval(raw.decode("utf-8").splitlines())
-            files.check_driver()
             fixture = Fixture(work, journey, case, args, pair, files=files, prior=prior, account=account,
                               integrated=integrated)
             require(projection == {"operation": "create_post", "phases": 1,
@@ -550,7 +562,7 @@ class RaceCoordinator:
                     self.attempt(sample, "unrelated-inventory", lambda: check_inventory(
                         fixture.preview.inventory, final.inventory, new))
                     if self.attempt(sample, "account-inventory", lambda: fixture.check_account(fixture.account)):
-                        prediction = self.attempt(sample, "audit", lambda: race_oracle.audit_pair(
+                        prediction = self.attempt(sample, "audit", lambda: self.audit_pair(fixture.files,
                             event_files=event_files, bindings=fixture.files.bindings, fixture=oracle_fixture,
                             peer=oracle_peer(peer)))
             if prediction is None:
@@ -558,11 +570,14 @@ class RaceCoordinator:
             else:
                 self.record(sample, "prediction", value=dict(winner=prediction.winner, bounds=prediction.bounds,
                                                             roles=[asdict(row) for row in prediction.roles]))
+                self.record(sample, "submission-creation", diagnostic=True,
+                            role=prediction.submission_creator)
                 if name != "unrestricted":
                     self.attempt(sample, "control-prediction", lambda: self.check_control(
                         name, owner, prediction, oracle_fixture, fixture, schedule))
                 self.attempt(sample, "native-evidence-sensitivity", lambda: pair_mutations(
                     lambda label, operation: self.mutation(sample, label, operation),
+                    audit=partial(self.audit_pair, fixture.files),
                     event_files=event_files, bindings=fixture.files.bindings, fixture=oracle_fixture,
                     peer=oracle_peer(peer), prediction=prediction,
                     held_post_ack=schedule.get("peer_ack_ticket")))
@@ -606,43 +621,61 @@ class RaceCoordinator:
                              lambda: self.check_scheduled(name, owner, terminals, schedule, peer, held_prediction))
 
     @staticmethod
-    def audit_reader(fixture, capture, base, snapshot, peer, *, now, reapply=False):
-        require(capture is not None and capture.evidence is not None, "missing sealed reader evidence")
+    def audit_pair(files, *, event_files, bindings, fixture, peer):
+        files.check_bindings(bindings)
+        return race_oracle.audit_pair(event_files=event_files, bindings=bindings, fixture=fixture, peer=peer)
+
+    @staticmethod
+    def audit_fault(files, *, event_file, binding, fixture, peer, fault):
+        files.check_bindings((binding,))
+        return race_oracle.audit_fault(event_file=event_file, binding=binding, fixture=fixture, peer=peer, fault=fault)
+
+    @staticmethod
+    def audit_reader(fixture, name, capture, base, snapshot, peer, *, now, reapply=False):
+        fixture.check_reader(name, capture)
         binding = capture.binding
-        original = fixture.files.bindings[0]
-        require((binding.role, binding.nonce, binding.binary_sha256, binding.device, binding.inode) ==
-                (1, original.nonce, original.binary_sha256, *fixture.files.identity)
-                and all(binding.invocation != writer.invocation for writer in fixture.files.bindings),
-                "reader binding differs from the original effects pin or reuses a writer invocation")
         (raw,), tickets = capture.evidence
         observed = oracle_inventory(fixture.recipe, snapshot.inventory)
         require(all(base.records.get(kind) == record for kind, record in snapshot.records.items()),
                 "reader snapshot differs from the authenticated record chain")
-        inputs = replace(base, directory_fd=(fixture.files.directory,), now=(now,),
+        inputs = replace(base, directory_fd=fixture.files.directory_fds[:1], now=(now,),
                          initial=observed, final=observed,
                          confirmation=(fixture.recipe.commit(4, fixture.recipe.confirm),),
                          ticket_count=tickets, barrier_tickets=())
         return race_oracle.audit_status(event_file=raw, binding=binding, fixture=inputs, peer=peer, reapply=reapply)
 
     def verify_reader(self, sample, label, fixture, capture, base, snapshot, peer, now, *, reapply=False):
-        row = self.attempt(sample, label + "-audit", lambda: self.audit_reader(
-            fixture, capture, base, snapshot, peer, now=now, reapply=reapply))
+        name = label.replace("settlement-", "settled-", 1)
+
+        def audit(evidence):
+            return self.audit_reader(fixture, name, evidence, base, snapshot, peer, now=now, reapply=reapply)
+
+        row = self.attempt(sample, label + "-audit", lambda: audit(capture))
         if row is not None:
             self.record(sample, label + "-prediction", diagnostic=True, **asdict(row))
+
+            def audit_changed(binding, raw):
+                return audit(replace(capture, binding=binding, evidence=((raw,), capture.evidence[1])))
+
+            singleton_mutations(
+                lambda mutation, operation: self.mutation(sample, label + "-" + mutation, operation),
+                binding=capture.binding, raw=capture.evidence[0][0], audit=audit_changed)
             self.attempt(sample, label + "-comparison", lambda: race_oracle.verify_terminal(
                 row=row, terminal=oracle_terminal(capture.terminal), forbidden=FORBIDDEN))
         return row
 
     @staticmethod
-    def check_reapply_evidence(capture, peer):
-        require(capture is not None and capture.evidence is not None, "missing sealed reapply evidence")
+    def check_reapply_evidence(fixture, capture, peer):
+        fixture.check_reader("settled-apply", capture)
         (raw,), tickets = capture.evidence
         stream = decode_events(raw, capture.binding)
+        require(stream.directory_fd == fixture.files.directory_fds[0], "reapply used a foreign directory descriptor")
         require({slot.ticket for slot in stream.slots} == set(range(1, tickets + 1)),
                 "reapply has missing, duplicate or foreign tickets")
         require(not any(stream.all(code) for code in (2, 5, 32, 34, 35)),
                 "settled reapply attempted publication, locking or sending")
         check_zero_peer(peer)
+        return True
 
     def settle(self, sample, fixture, final):
         now = fixture.recipe.issued + 301
@@ -672,7 +705,18 @@ class RaceCoordinator:
             check_zero_peer(peer)
         base = fixture.audit_input(fixture.files, final, final, final.records, (now, now),
                                    (fixture.confirm, fixture.confirm), 0)
-        self.attempt(sample, "settlement-apply-evidence", lambda: self.check_reapply_evidence(captures[1], peers[1]))
+        clean_reapply = self.attempt(sample, "settlement-apply-evidence", lambda: self.check_reapply_evidence(
+            fixture, captures[1], peers[1]))
+        if clean_reapply and captures[0].evidence is not None:
+            reapply = captures[1]
+            for label, changed in (
+                ("swapped-reader", replace(captures[0], evidence=reapply.evidence)),
+                ("downgraded-grammar", replace(reapply, binding=replace(reapply.binding, lock_grammar=1))),
+                ("missing-grammar", replace(reapply, binding=replace(reapply.binding, lock_grammar=None))),
+            ):
+                self.mutation(sample, "reapply-evidence-" + label, lambda: rejected(
+                    lambda: self.check_reapply_evidence(fixture, changed, peers[1]),
+                    error=RaceError, detail="parent-issued journey binding"))
         predictions = tuple(self.verify_reader(
             sample, "settlement-" + name, fixture, capture, base, final, oracle_peer(peer), now,
             reapply=name == "apply")
@@ -855,10 +899,16 @@ class RaceCoordinator:
                         fixture.files, initial, final, initial.records, (now,), (fixture.confirm,),
                         tickets, fault=True))
                     if inputs is not None:
-                        prediction = self.attempt(name, "audit", lambda: race_oracle.audit_fault(
-                            event_file=event_file, binding=fixture.files.bindings[0],
-                            fixture=replace(inputs, grant_absent=grant_absent),
-                            peer=oracle_peer(peer), fault=cause))
+                        def audit(binding, raw):
+                            return self.audit_fault(
+                                fixture.files, event_file=raw, binding=binding,
+                                fixture=replace(inputs, grant_absent=grant_absent), peer=oracle_peer(peer), fault=cause)
+
+                        binding, = fixture.files.bindings
+                        prediction = self.attempt(name, "audit", lambda: audit(binding, event_file))
+                        if prediction is not None:
+                            singleton_mutations(lambda label, operation: self.mutation(name, label, operation),
+                                                binding=binding, raw=event_file, audit=audit)
                 if prediction is None:
                     self.failure(name, "prediction", "insufficient fault evidence")
                 else:

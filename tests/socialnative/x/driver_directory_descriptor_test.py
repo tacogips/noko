@@ -8,11 +8,11 @@ import tempfile
 
 from journeys import approval, outcome
 from probe import isolated_run
-from race_harness_io import OPEN_FLAGS, RaceFiles
+from race_harness_io import OPEN_FLAGS, JourneyImage, RaceFiles
 from race_oracle_events import decode_events
 
 
-def run(driver, openssl, root):
+def run(image, openssl, root):
     session = root / "private"
     session.mkdir(mode=0o700)
     ca = root / "ca.pem"
@@ -25,7 +25,11 @@ def run(driver, openssl, root):
     assert generated.returncode == 0, "fixture TLS certificate generation failed"
 
     def invoke(args, flags=None, fds=()):
-        return isolated_run(driver, (session, ca, 1, *args), session, None, flags=flags, fds=fds)
+        image.check(image.path)
+        try:
+            return isolated_run(image.path, (session, ca, 1, *args), session, None, flags=flags, fds=fds)
+        finally:
+            image.check(image.path)
 
     def output(result):
         assert (result.returncode, result.stderr) == (0, b""), (result.returncode, result.stderr)
@@ -44,7 +48,7 @@ def run(driver, openssl, root):
         wrong = os.open(other, os.O_RDONLY | os.O_DIRECTORY | OPEN_FLAGS)
         stack.callback(os.close, wrong)
         for name, args in (("apply", apply), ("status", status)):
-            files = RaceFiles(stack, root / name, session, driver, count=1)
+            files = RaceFiles(stack, root / name, session, image, count=1)
             # A high inherited number leaves lower slots for the driver's independent
             # path open. The live inherited pin cannot be allocated by that open.
             pin = fcntl.fcntl(files.directory, fcntl.F_DUPFD_CLOEXEC, 32)
@@ -81,11 +85,14 @@ def main():
         raise RuntimeError("X directory descriptor regression requires enabled assertions")
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--driver", required=True, type=Path)
+    cli.add_argument("--driver-sha256", help="candidate journey digest from the coordinator's build record")
     cli.add_argument("--openssl", default=Path("/usr/bin/openssl"), type=Path)
     cli.add_argument("--work-root", required=True, type=Path)
     args = cli.parse_args()
-    with tempfile.TemporaryDirectory(prefix="noko-x-actor-fd-", dir=args.work_root) as temp:
-        run(args.driver.resolve(strict=True), args.openssl.resolve(strict=True), Path(temp).resolve())
+    with ExitStack() as stack:
+        image = JourneyImage(stack, args.driver, args.driver_sha256)
+        temp = stack.enter_context(tempfile.TemporaryDirectory(prefix="noko-x-actor-fd-", dir=args.work_root))
+        run(image, args.openssl.resolve(strict=True), Path(temp).resolve())
     print("X driver inherited directory descriptor assertions complete")
 
 
