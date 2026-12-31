@@ -204,3 +204,35 @@ Keep both generations in each journey, relocation, real CLI and worker,
 installer recovery, package, importer, sanitizer where applicable, safety,
 formal and final integration gates. Record complete log paths and terminal
 exit statuses. This design records no new execution verdict.
+
+## Offline rehearsal on Darwin
+
+The arm64 rehearsal at `dc4f9f02bf4a98711e289eddafeaae5c9560d870`
+passed with `dev-2026-12-nightly:709b1cf`. The private run built
+1.0.0 (1) and 1.1.0 (2) from the pinned source, recovered the
+interrupted first copy from its journal, installed the first app,
+updated to the second and rolled back to the first. The command checked
+the app members and rejected reuse of the stale authorization.
+
+Two regressions are worth keeping separate. A writerless FIFO used to
+leave a partial private stage. The [preflight controls](../../tests/desktop_delivery/build_stage/stage_preflight_controls.py)
+now check rejection before creation. Inspection also used to report
+success with an empty version when the supplied allocator returned
+neither storage nor an error. The [inspection tests](../../odin/desktopdelivery/local/child_recovery_darwin_test.odin)
+exercise silent refusal, explicit failure and successful ownership.
+All 21 local tests and the six build vectors passed. A direct check
+on the previously failing bundle returned `Allocation` under denial
+and `1.0.0 1` with a working allocator.
+
+These SHA-256 values identify one independently reviewed input set and its
+local logs. The [offline harness](../../tests/native_completion/services/delivery.py)
+requires a fresh review for a new revision. These observations grant no
+release or signing authority.
+
+| Input or log | SHA-256 |
+| --- | --- |
+| Source export | `51a4461ce4675ef8c646e4b9a51cd6bbc7c9e3d8af7f5e0cb7e2f9a0b469a60c` |
+| Toolchain export | `5bf59d0eb038e92041b3fd9f2706f7787b19c20ff13d302b7450ab4eb09890f0` |
+| Stage driver | `1eef13da73276ddadafb888d38649f318e213a4c001708e71bce86f1944edf61` |
+| `delivery-loader5.log` | `7cbf40d78fd70bc06dfc5b1a820433d28a3c092da3f48b4b05b672741c3f0c84` |
+| `delivery-use12.log` | `ef9a510decd696524e17553f685f985b1a2ffe976f07b8ccf30329827542f0de` |
