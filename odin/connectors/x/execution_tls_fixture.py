@@ -56,6 +56,7 @@ ITEM = {"id": "42", "text": "unselected"}
 
 
 COLLECTION_OWNER = "/2/users/me?user.fields=id%2Cname%2Cusername"
+SDK_OWNER = "/2/users/me?user.fields=id%2Cusername%2Cname"
 COLLECTION_SUFFIX = LOOKUP[len("/2/tweets?ids=42,43"):]
 COLLECTION_LOOKUP = "/2/tweets?ids=42" + COLLECTION_SUFFIX
 COLLECTION_AUTHOR = ("/2/tweets/search/recent?query=from%3Aa&max_results=25"
@@ -63,10 +64,55 @@ COLLECTION_AUTHOR = ("/2/tweets/search/recent?query=from%3Aa&max_results=25"
                      + COLLECTION_SUFFIX)
 OWNER = {"data": {"id": "9", "username": "Owner"}}
 COLLECTION_ROW = {"id": "42", "text": "Hi", "created_at": "2026-01-02T12:00:00Z"}
+AUTHOR_PAGE = {"data": [COLLECTION_ROW | {"author_id": "7"}],
+               "meta": {"result_count": 1},
+               "includes": {"users": [{"id": "7", "username": "a"}]}}
 
 
 def collection_get(target, reply):
     return ("GET", target, b"", reply, "reader")
+
+
+def collection_owner_subject():
+    # Ordered to match collection_owner_subject_tls. Every entrance receives
+    # identical response bytes, including the extra SDK exchange on refusals.
+    for reply, sdk_refusal, page in (
+        (OWNER, False, True),
+        ({"data": {"id": "8", "username": "Owner"}}, True, False),
+        ({"data": {"id": "9", "username": "other"}}, False, False),
+        (b'{"data":', True, False),
+        (b'{"data":{"id":"8","id":"9","username":"Owner"}}', True, False),
+        ({"data": {"username": "Owner"}}, True, False),
+        ({"data": {"id": 8, "username": "Owner"}}, True, False),
+        ({"data": {"id": "8"}}, True, False),
+        ({"data": {"id": "8", "username": ""}}, True, False),
+        ({"data": {"id": "8", "username": 8}}, True, False),
+        ({"data": {"id": "12345678901234567890", "username": "Owner"}}, True, False),
+        ({"data": {"id": "8x", "username": "Owner"}}, True, False),
+        ({"data": {"id": "8", "username": "Ow.ner"}}, True, False),
+        ({"data": {"id": "8", "username": "Owner"}, "errors": [{"title": "partial"}]}, True, False),
+        ({"errors": [{"title": "private-provider-detail"}]}, False, False),
+        (OWNER, True, False),  # Publish refusal
+        (302, True, False),
+        (None, True, False),
+    ):
+        yield collection_get(SDK_OWNER, reply)
+        if sdk_refusal:
+            yield collection_get(SDK_OWNER, reply)
+        yield collection_get(COLLECTION_OWNER, reply)
+        yield collection_get(COLLECTION_OWNER, reply)
+        if page:
+            yield collection_get(COLLECTION_LOOKUP, {"data": [COLLECTION_ROW]})
+        yield collection_get(COLLECTION_OWNER, reply)
+        if page:
+            yield collection_get(COLLECTION_AUTHOR, AUTHOR_PAGE)
+
+    yield collection_get(COLLECTION_OWNER, OWNER)  # refuse response allocation
+    yield collection_get(SDK_OWNER, OWNER)  # revoke at ordinary Publish
+    for _ in range(2):
+        yield collection_get(COLLECTION_OWNER, OWNER)  # revoke at owner Publish
+        yield collection_get(COLLECTION_OWNER, OWNER)  # stop the collection turn
+
 
 def summary(**counters):
     return {"meta": {"summary": counters}}
@@ -95,9 +141,7 @@ CASES = {
         collection_get(COLLECTION_OWNER, OWNER),
         collection_get(COLLECTION_LOOKUP, {"data": [COLLECTION_ROW]}),
         collection_get(COLLECTION_OWNER, OWNER),
-        collection_get(COLLECTION_AUTHOR, {"data": [COLLECTION_ROW | {"author_id": "7"}],
-                                          "meta": {"result_count": 1},
-                                          "includes": {"users": [{"id": "7", "username": "a"}]}}),
+        collection_get(COLLECTION_AUTHOR, AUTHOR_PAGE),
         collection_get(COLLECTION_OWNER, {"data": {"id": "9", "username": "other"}}),
         collection_get(COLLECTION_OWNER, b'{"data":'),
         collection_get(COLLECTION_OWNER, {"errors": [{"title": "partial"}]}),
@@ -105,6 +149,7 @@ CASES = {
         collection_get(COLLECTION_OWNER, OWNER),
         collection_get(COLLECTION_OWNER, OWNER | {"includes": {"users": [{"id": "7", "username": "a"}]}}),
     ],
+    "collection-owner-subject": list(collection_owner_subject()),
     "posts": [
         ("GET", LOOKUP, b"", {"data": [ITEM, {"id": "43", "text": "hidden"}],
                              "meta": {"result_count": 2}}, "reader"),
@@ -198,5 +243,5 @@ def main(case, command):
 
 if __name__ == "__main__":
     if len(sys.argv) < 3 or sys.argv[1] not in CASES:
-        raise SystemExit("usage: execution_tls_fixture.py {repost,durability,validation,posts,collection-owner} test-command...")
+        raise SystemExit("usage: execution_tls_fixture.py {" + ",".join(CASES) + "} test-command...")
     main(sys.argv[1], sys.argv[2:])

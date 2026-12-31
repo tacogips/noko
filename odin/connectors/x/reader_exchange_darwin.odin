@@ -33,6 +33,7 @@ Reader_Budget :: struct {
 @(private)
 Reader_Exchange :: struct {
 	op: ^Operation,
+	purpose: Reader_Purpose,
 	a: mem.Allocator,
 	report: Read_Report,
 	category: soc.Category,
@@ -87,7 +88,8 @@ reader_page_meta :: proc(meta: soc.JSON_Node, count, cursor_limit: int) -> bool 
 
 @(private)
 reader_decode_report :: proc(o: ^spec.Operands, expected_actor, body: string,
-                              a: mem.Allocator, cursor_limit: int = spec.MAX_CURSOR_BYTES, history: string = "") -> (Read_Report, soc.Category) {
+                              a: mem.Allocator, cursor_limit: int = spec.MAX_CURSOR_BYTES, history: string = "",
+                              purpose: Reader_Purpose = .Ordinary) -> (Read_Report, soc.Category) {
 	copy_body, err := make([]u8, len(body), a)
 	if err != nil {return {}, .Unsent}
 	copy(copy_body, body)
@@ -112,7 +114,14 @@ reader_decode_report :: proc(o: ^spec.Operands, expected_actor, body: string,
 			r.provider_failure = true
 			return r, .Partial
 		}
-		if !id_ok || id.text != expected_actor || !owner_ok || owner.text == "" || r.partial {
+		if !id_ok || !owner_ok || owner.text == "" || r.partial {
+			return {}, .Partial
+		}
+		if id.text != expected_actor {
+			if purpose == .Collection_Owner && spec.digits(id.text, 19) &&
+			   spec.digits(expected_actor, 19) && collect_handle(owner.text) {
+				return {}, .Denied
+			}
 			return {}, .Partial
 		}
 		return r, .Complete
@@ -157,7 +166,8 @@ reader_decode_report :: proc(o: ^spec.Operands, expected_actor, body: string,
 reader_exchange_decode :: proc(user: rawptr, response: ^soc.Response, _: mem.Allocator) -> (soc.Page, bool) {
 	state := cast(^Reader_Exchange)user
 	state.received_bytes = u64(len(response.body))
-	r, category := reader_decode_report(&state.op.command.operands, state.op.expected_actor, string(response.body), state.a, state.cursor_limit, state.history)
+	r, category := reader_decode_report(&state.op.command.operands, state.op.expected_actor,
+		string(response.body), state.a, state.cursor_limit, state.history, state.purpose)
 	if value, count := transport.header_counted(response, "Retry-After"); count == 1 {
 		if seconds, checked := reader_decimal(value, 0, u64(max(u32))); checked {r.retry_after_seconds = seconds}
 	}
@@ -229,7 +239,7 @@ read_one_for :: proc(op: ^Operation, budget: ^Reader_Budget, a: mem.Allocator, h
 	   !authorize(op, {point = .Read, access = op.main_access}) || !reader_take_lease(op) {return {}, .Denied}
 	if category := reader_prepare_wire(op, budget, history, purpose); category != .Complete {return {}, category}
 	limits := op.wire.limits
-	state := Reader_Exchange{op = op, a = a, cursor_limit = cursor_limit, history = history}
+	state := Reader_Exchange{op = op, purpose = purpose, a = a, cursor_limit = cursor_limit, history = history}
 	ctx.user, ctx.live, ctx.authorize = &state, reader_exchange_live, reader_exchange_authorize
 	ctx.wall_seconds, ctx.fault = reader_exchange_wall, reader_exchange_fault
 	budget.requests -= 1
@@ -247,6 +257,11 @@ read_one_for :: proc(op: ^Operation, budget: ^Reader_Budget, a: mem.Allocator, h
 	}
 	usage := Reader_Usage{1, state.received_bytes}
 	if outcome.confirmed != 1 {
+		// Preserve the validated owner refusal through the pager's failed decode.
+		if purpose == .Collection_Owner && op.command.id == .account_me &&
+		   state.category == .Denied && outcome.confirmed == 0 && outcome.category == .Partial {
+			return {usage = usage}, .Denied
+		}
 		// A response rejected at publication cannot leak even a previously decoded row.
 		category := outcome.category if state.category != .Unsent else .Unsent
 		return {usage = usage}, category

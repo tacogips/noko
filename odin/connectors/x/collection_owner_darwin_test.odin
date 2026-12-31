@@ -2,6 +2,7 @@ package x
 
 import "core:mem"
 import "core:slice"
+import "core:strconv"
 import "core:testing"
 import "core:time"
 import auth "../auth"
@@ -43,8 +44,11 @@ collection_test_login :: proc(f: ^Execution_Test, a: mem.Allocator) -> bool {
 		client = "execution-fixture", scopes = "tweet.read users.read",
 		rights = {right_of(.account_me), right_of(.collect), right_of(.posts), right_of(.search_posts)},
 		targets = targets, roots = {""}, limits = {response_bytes = spec.MAX_JSON_BYTES, requests = 2, seconds = 30}}
+	prior, observed := sa.observe(&f.accounts, .X_Reader, policy.account)
+	defer auth.summary_destroy(&prior)
+	if observed != .Ok && observed != .Absent {return false}
 	_, status := sa.login(&f.accounts, policy, {subject = policy.subject, client_id = policy.client,
-		scopes = policy.scopes, access = token, expires_at = 4000}, {})
+		scopes = policy.scopes, access = token, expires_at = 4000}, {prior.state, prior.generation, prior.login})
 	return status == .Ok
 }
 
@@ -222,12 +226,11 @@ collection_owner_tls :: proc(t: ^testing.T, f: ^Execution_Test, _: File_Root, a:
 
 	// Match the exact received byte count even when decoding or publication fails.
 	// Real collection admission and reader effects are used throughout.
-	for fixture in ([?]struct {body: string, category: Maybe(soc.Category), revoke: bool}{
+	for fixture in ([?]struct {body: string, category: soc.Category, revoke: bool}{
 		{`{"data":{"id":"9","username":"other"}}`, .Denied, false},
 		{`{"data":`, .Partial, false},
 		{`{"errors":[{"title":"partial"}]}`, .Partial, false},
-		// The independent subject journey owns the Denied/2 assertion.
-		{`{"data":{"id":"8","username":"Owner"}}`, nil, false},
+		{`{"data":{"id":"8","username":"Owner"}}`, .Denied, false},
 		{`{"data":{"id":"9","username":"Owner"}}`, .Denied, true},
 	}) {
 		turn: Collect_Invocation
@@ -248,9 +251,7 @@ collection_owner_tls :: proc(t: ^testing.T, f: ^Execution_Test, _: File_Root, a:
 		code, result := collect_run(command, turn.raw, &adapter, out[:], a)
 		f.env.effects.authorize = nil
 		testing.expect(t, code != 0 && result.category != .Complete && !result.durable && f.writes == before + 1)
-		if expected, pinned := fixture.category.?; pinned {
-			testing.expect(t, code == exit_code(expected) && result.category == expected)
-		}
+		testing.expect(t, code == exit_code(fixture.category) && result.category == fixture.category)
 		testing.expect(t, turn.budget.requests == 1 &&
 			turn.budget.bytes == u64(spec.MAX_JSON_BYTES - len(fixture.body)))
 		if !testing.expect(t, result.written > 0) {return}
@@ -279,4 +280,229 @@ collection_owner_tls :: proc(t: ^testing.T, f: ^Execution_Test, _: File_Root, a:
 when #config(NOKO_X_EXECUTION_TLS_TEST, false) {
 	@(test)
 	x_collection_owner_tls_real_turns :: proc(t: ^testing.T) {execution_tls(t, collection_owner_tls)}
+}
+
+@(private)
+collection_owner_usage_only :: proc(t: ^testing.T, report: Read_Report, body_bytes: u64) {
+	testing.expect_value(t, report.usage, Reader_Usage{1, body_bytes})
+	testing.expect(t, report.data.kind == .Null && report.meta.kind == .Null && report.includes.kind == .Null &&
+		len(report.rows) == 0 && len(report.errors) == 0 && len(report.author_delta) == 0 &&
+		report.next == "" && !report.partial && !report.provider_failure && report.retry_after_seconds == nil)
+}
+
+@(private)
+collection_owner_failure_output :: proc(t: ^testing.T, result: soc.Outcome, out: []u8, a: mem.Allocator) {
+	if !testing.expect(t, result.written > 0 && result.written <= len(out)) {return}
+	doc, valid := decode_input_json(string(out[:result.written]), a)
+	flag, has_flag := member_kind(doc, "ok", .Bool)
+	body, has_body := member_kind(doc, "data", .Object)
+	testing.expect(t, valid && has_flag && !flag.flag && has_body &&
+		len(body.keys) == 1 && body.keys[0] == "cacheStatus")
+}
+
+@(private)
+collection_owner_revoke :: proc(f: ^Execution_Test) -> bool {
+	current, status := sa.observe(&f.accounts, .X_Reader, "xr")
+	defer auth.summary_destroy(&current)
+	binding := auth.Policy_Binding{current.subject, current.policy, current.login, current.generation}
+	return status == .Ok && current.state == .Active &&
+		sa.logout(&f.accounts, .X_Reader, "xr", binding) == .Ok
+}
+
+@(private)
+collection_owner_subject_tls :: proc(t: ^testing.T, f: ^Execution_Test, _: File_Root, a: mem.Allocator) {
+	f.now = COLLECTION_TEST_NOW
+	if !testing.expect(t, collection_test_login(f, a)) {return}
+	sdk, sdk_ok := reader_parse({"sdk-query", "--account", "xr", "--grant", "account_me"},
+		transmute([]u8)string(`{"version":"1","operation":"accountMe","selection":["id"],"providerFailure":"output"}`), a)
+	lookup, lookup_ok := parse_input(COLLECT_LOOKUP_ARGS, transmute([]u8)string(COLLECTION_TEST_LOOKUP), a)
+	author, author_ok := parse_input(COLLECT_AUTHOR_ARGS, transmute([]u8)string(COLLECTION_TEST_AUTHOR), a)
+	if !testing.expect(t, sdk_ok && lookup_ok && author_ok) {return}
+
+	live_owner :: `{"data":{"id":"9","username":"Owner"}}`
+	out: [8192]u8
+	for fixture in ([?]struct {
+		body: string,
+		reader, owner, collection: soc.Category,
+		publish, refuse_publish, provider_error: bool,
+	}{
+		{live_owner, .Complete, .Complete, .Complete, true, false, false},
+		{`{"data":{"id":"8","username":"Owner"}}`, .Partial, .Denied, .Denied, false, false, false},
+		{`{"data":{"id":"9","username":"other"}}`, .Complete, .Complete, .Denied, true, false, false},
+		{`{"data":`, .Partial, .Partial, .Partial, false, false, false},
+		{`{"data":{"id":"8","id":"9","username":"Owner"}}`, .Partial, .Partial, .Partial, false, false, false},
+		{`{"data":{"username":"Owner"}}`, .Partial, .Partial, .Partial, false, false, false},
+		{`{"data":{"id":8,"username":"Owner"}}`, .Partial, .Partial, .Partial, false, false, false},
+		{`{"data":{"id":"8"}}`, .Partial, .Partial, .Partial, false, false, false},
+		{`{"data":{"id":"8","username":""}}`, .Partial, .Partial, .Partial, false, false, false},
+		{`{"data":{"id":"8","username":8}}`, .Partial, .Partial, .Partial, false, false, false},
+		{`{"data":{"id":"12345678901234567890","username":"Owner"}}`, .Partial, .Partial, .Partial, false, false, false},
+		{`{"data":{"id":"8x","username":"Owner"}}`, .Partial, .Partial, .Partial, false, false, false},
+		{`{"data":{"id":"8","username":"Ow.ner"}}`, .Partial, .Partial, .Partial, false, false, false},
+		{`{"data":{"id":"8","username":"Owner"},"errors":[{"title":"partial"}]}`, .Partial, .Partial, .Partial, false, false, false},
+		{`{"errors":[{"title":"private-provider-detail"}]}`, .Partial, .Partial, .Partial, true, false, true},
+		{live_owner, .Denied, .Denied, .Denied, true, true, false},
+		{"", .Partial, .Partial, .Partial, false, false, false}, // non-2xx
+		{"", .Partial, .Partial, .Partial, false, false, false}, // sent, then disconnected
+	}) {
+		f.env.effects.authorize = proc(user: rawptr, requirement: soc.Authorization) -> bool {
+			if requirement.point == .Publish { (^Execution_Test)(user).status_checks += 1 }
+			return true
+		}
+		if fixture.refuse_publish {
+			f.env.effects.authorize = proc(user: rawptr, requirement: soc.Authorization) -> bool {
+				if requirement.point != .Publish {return true}
+				(^Execution_Test)(user).status_checks += 1
+				return false
+			}
+		}
+
+		before := f.writes
+		f.status_checks = 0
+		code, result := reader_execute_invocation(&f.env, sdk, out[:], a)
+		expected := soc.Category.Complete if fixture.provider_error else fixture.reader
+		expected_code := 0 if expected == .Complete else (2 if expected == .Denied else 1)
+		testing.expectf(t, result.category == expected && code == expected_code &&
+			f.writes == before + 1 && result.phase == 0 && result.confirmed == 0 && !result.durable,
+			"SDK response %q: %v/%v", fixture.body, result.category, code)
+		expected_publications := 2 if expected == .Complete else int(fixture.publish)
+		testing.expect_value(t, f.status_checks, expected_publications)
+		if fixture.provider_error {
+			doc, valid := decode_input_json(string(out[:result.written]), a)
+			failure, _ := member_kind(doc, "providerFailure", .Object)
+			usage, _ := member_kind(doc, "usage", .Object)
+			attempts, _ := member_kind(usage, "requests", .Number)
+			bytes, _ := member_kind(usage, "responseBytes", .Number)
+			count, numeric := strconv.parse_u64(bytes.text, 10)
+			testing.expect(t, valid && collect_str(failure, "kind") == "provider_error" &&
+				attempts.text == "1" && numeric && count == u64(len(fixture.body)))
+		} else if expected == .Complete {
+			testing.expect_value(t, string(out[:result.written]), `{"data":{"accountMe":{"id":"9"}}}`)
+		} else {
+			testing.expect_value(t, result.written, 0)
+		}
+
+		body_bytes := u64(len(fixture.body))
+		remaining := u64(spec.MAX_JSON_BYTES) - body_bytes if body_bytes > 0 else 0
+		if fixture.reader != .Complete && !fixture.provider_error {
+			before = f.writes
+			f.status_checks = 0
+			budget := Reader_Budget{2, spec.MAX_JSON_BYTES}
+			report, status := reader_read(&f.env, sdk.command, &budget, a)
+			testing.expect(t, status == fixture.reader && f.writes == before + 1 &&
+				f.status_checks == int(fixture.publish))
+			collection_owner_usage_only(t, report, body_bytes)
+			testing.expect_value(t, budget, Reader_Budget{1, remaining})
+		}
+
+		before = f.writes
+		f.status_checks = 0
+		budget := Reader_Budget{2, spec.MAX_JSON_BYTES}
+		report, status := reader_collection_owner(&f.env, collection_read_command(lookup, {kind = .account_me}), &budget, a)
+		testing.expectf(t, status == fixture.owner && f.writes == before + 1 &&
+			f.status_checks == int(fixture.publish), "owner exchange response %q: %v", fixture.body, status)
+		testing.expect_value(t, report.usage, Reader_Usage{1, body_bytes})
+		testing.expect_value(t, budget, Reader_Budget{1, remaining})
+		if fixture.owner != .Complete && !fixture.provider_error {
+			collection_owner_usage_only(t, report, body_bytes)
+			observed, adapted := collection_read_report(.account_me, &report, status, a, {true, true})
+			observed_bytes, numeric := strconv.parse_u64(observed.usage_observation, 10)
+			testing.expect(t, adapted == fixture.owner && observed.attempts == 1 && observed.author_delta == "" &&
+				observed.account_id == "" && observed.handle == "" && len(observed.posts) == 0 &&
+				numeric && observed_bytes == body_bytes)
+		}
+
+		for command in ([2]Command{lookup, author}) {
+			before = f.writes
+			f.status_checks = 0
+			code, result = execute(&f.env, command, out[:], a)
+			page := fixture.collection == .Complete
+			expected_collection_code := 0 if page else (2 if fixture.collection == .Denied else 1)
+			testing.expectf(t, result.category == fixture.collection && code == expected_collection_code &&
+				f.writes == before + 1 + int(page) && result.phase == 0 && result.confirmed == 0 && !result.durable,
+				"collection response %q: %v/%v", fixture.body, result.category, code)
+			testing.expect_value(t, f.status_checks, int(fixture.publish) + int(page))
+			if page {
+				doc, valid := decode_input_json(string(out[:result.written]), a)
+				payload, found := member_kind(doc, "data", .Object)
+				testing.expect(t, valid && found)
+				collect_fixture_id(t, payload, "posts", 0, "42")
+			} else {
+				collection_owner_failure_output(t, result, out[:], a)
+			}
+		}
+	}
+
+	{
+		// Refuse the response copy after the real exchange. Local Unsent
+		// remains distinct from a malformed body or a foreign subject.
+		op: Operation
+		defer operation_close(&op)
+		command := collection_read_command(lookup, {kind = .account_me})
+		if !testing.expect_value(t, reader_init(&op, &f.env, command, a), soc.Category.Complete) {return}
+		before := f.writes
+		f.status_checks = 0
+		budget := Reader_Budget{2, spec.MAX_JSON_BYTES}
+		report, status := read_one_for(&op, &budget, mem.nil_allocator(), "", spec.MAX_CURSOR_BYTES, .Collection_Owner)
+		testing.expect(t, status == .Unsent && f.writes == before + 1 && f.status_checks == 0)
+		collection_owner_usage_only(t, report, len(live_owner))
+		testing.expect_value(t, budget, Reader_Budget{1, spec.MAX_JSON_BYTES - len(live_owner)})
+	}
+
+	// Revoke the fixture principal during Publish, after the transport and valid
+	// decode. Allow the callback itself so production revalidation decides.
+	f.env.effects.authorize = proc(user: rawptr, requirement: soc.Authorization) -> bool {
+		if requirement.point == .Publish {
+			state := (^Execution_Test)(user)
+			if collection_owner_revoke(state) {state.status_checks += 1}
+		}
+		return true
+	}
+	f.status_checks = 0
+	before := f.writes
+	budget := Reader_Budget{2, spec.MAX_JSON_BYTES}
+	report, status := reader_read(&f.env, sdk.command, &budget, a)
+	testing.expect(t, status == .Denied && f.status_checks == 1 && f.writes == before + 1)
+	collection_owner_usage_only(t, report, len(live_owner))
+	testing.expect_value(t, budget, Reader_Budget{1, spec.MAX_JSON_BYTES - len(live_owner)})
+
+	for is_author in ([?]bool{false, true}) {
+		command := author if is_author else lookup
+		if !testing.expect(t, collection_test_login(f, a)) {return}
+		turn: Collect_Invocation
+		defer sa.binding_destroy(&turn.owner)
+		defer sa.binding_destroy(&turn.primary)
+		binding, admitted := collection_test_admit(t, &turn, f, is_author, a)
+		if !admitted {return}
+		f.status_checks = 0
+		before = f.writes
+		self := Collect_Read_Request{kind = .account_me}
+		observed, denied := collection_read(&turn, binding, self, a)
+		testing.expect(t, denied == .Denied && observed.attempts == 1 &&
+			observed.account_id == "" && observed.handle == "" && observed.author_delta == "" &&
+			f.status_checks == 1 && f.writes == before + 1 && collection_stop(&turn))
+		testing.expect_value(t, turn.budget, Reader_Budget{1, spec.MAX_JSON_BYTES - len(live_owner)})
+		stale, stale_status := collection_read(&turn, binding, self, a)
+		testing.expect(t, stale_status == .Denied && stale.attempts == 0 && f.writes == before + 1)
+
+		if !testing.expect(t, collection_test_login(f, a)) {return}
+		f.status_checks = 0
+		before = f.writes
+		code, stopped := execute(&f.env, command, out[:], a)
+		testing.expect(t, code == 1 && stopped.category == .Unsent && stopped.phase == 0 &&
+			stopped.written == 0 && !stopped.durable && f.status_checks == 1 && f.writes == before + 1)
+
+		// The same revoked principal now fails initial binding in both entry points.
+		before = f.writes
+		blocked: soc.Outcome
+		code, blocked = reader_execute_invocation(&f.env, sdk, out[:], a)
+		testing.expect(t, code == 2 && blocked.category == .Denied && blocked.written == 0)
+		code, blocked = execute(&f.env, command, out[:], a)
+		testing.expect(t, code == 2 && blocked.category == .Denied && blocked.written == 0 && f.writes == before)
+	}
+}
+
+when #config(NOKO_X_EXECUTION_TLS_TEST, false) {
+	@(test)
+	x_collection_owner_tls_subject_refusal :: proc(t: ^testing.T) {execution_tls(t, collection_owner_subject_tls)}
 }
