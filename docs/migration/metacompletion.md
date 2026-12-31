@@ -206,16 +206,31 @@ a made-up Graph response field proves this attempt.
    lowering, runhost rights and forged dispatch. Preserve old IDs and seals.
 2. Route through metamarketing_run and the existing private local open/close
    with files, account and journal enabled. Add family `review_plan(^Host,
-   Plan_Review, Proof_Source, []u8, mem.Allocator) -> (int, effects.Outcome)`.
-   Require current `plan.reconcile` and separate `plan.apply@fw` rights
-   on the same writer, exact authorized inspection root and target,
-   matching read-grant, and independently bound `graph.get@fr` on the
-   target with same issuer, subject and client. Use need/bind_account,
-   check credentials, generation, app identity, deadline and revocation
-   at inspection and publication. Do not lease a writer token. Preserve
-   the independent reader requirement for remote verification. Any
-   provider read uses only its reader lease, one pinned bounded GET under
-   its own exact target policy. The local adjudication path needs no GET.
+   Plan_Review, Proof_Source, []u8, mem.Allocator) -> (int, effects.Review_Outcome)`
+   (byte count first). Require literal `--related-grant plan.apply@ALIAS`
+   for the same writer as `--account`, plus a distinct reader alias with
+   `--reader-grant graph.get`. Use policy_darwin.need and bind_account.
+   Follow host_darwin.checked_plan with a Plan_Apply view of the exact
+   input and matching read grant. Before opening it bind target `""`,
+   root `h.file_root`, MAX_PLAN_BYTES, one request, 120 s. Retain that
+   snapshot. Decode before selecting the three path bindings.
+
+   `--target-account` must equal decoded.ad_account and the entire first
+   segment of decoded.operation. Validate write_path and require byte
+   equality of decoded.operation and the authenticated Status_Coordinate.target.
+   For the example **all three** targets are `act_123/campaigns`. Never
+   shorten to `act_123`, prepend the version or accept a prefix match.
+   Bind plan.reconcile and plan.apply with h.file_root on the writer,
+   graph.get with literal empty root on the reader. Use one request,
+   120 s, MAX_PAGE_BYTES response for each, MAX_PLAN_BYTES file ceiling
+   for both writer checks and the exact POST body budget for apply.
+   Require identical writer snapshots including the file check, and
+   matching issuer, subject and client across roles. Extend call_authorize
+   to rebind all three at inspection before lookup and again before and
+   after publication, comparing snapshots, expiry, revocation, app and
+   file identity, broker pin and deadline. Recheck file authority too.
+   Reject HTTP in this path. No writer lease or GET. Keep existing
+   remote verification separately bound to its exact reader GET and lease.
 3. Reopen authenticated status coordinate for **Plan_Apply**, owner, intent,
    target and file. Reuse checked_plan pinning and decode_offline, check
    schema/digest, exact account/version/path/PAUSED, future time and file
@@ -229,51 +244,181 @@ a made-up Graph response field proves this attempt.
    the original file and sealed coordinates or leave unknown. Never
    backfill authority from the current file or use belongs alone, which
    compares only family, operation and owner.
-4. Use explicit independent operator adjudication allowed by socialnative:42.
-   Proposed production source for review is a read-only lookup by claim
-   digest through the distinct-owner trusted-head broker. No changes to
-   existing head or CAS messages. Define a separate bounded lookup request
-   and response under the same peer checks. Only the independent adjudicator
-   may provision an immutable decision in the broker's private state,
-   outside the head namespace, based on an authenticated delivery audit
-   tying the physical attempt to a provider receipt or definitive non-delivery.
-   Require an explicit owner-installed adjudicator identity and operation
-   policy, private evidence reference and audit digest. Reject writer-owned
-   files, free-form verdicts, missing provenance, conflicts or stale audit.
-   No writer socket operation can install or amend decisions. Document and
-   test provisioning and lookup end to end before advertising this row.
-   If the independent authority or exact audit is unavailable, retain unknown.
-   This is a proposed trust extension needing review, not an existing Graph
-   feature. Do not use fixture_proof in production.
-5. In soceffects keep Record private. Add a synchronous read-only
-   `Proof_Source.lookup(ctx, Attempt) -> Decision` callback contract.
-   Attempt is a value copied under submission_lock from verified records,
-   with family, operation, owner, original generation, intent, phase,
-   launch, native plan, wire and claim tag. Bind the Meta association and
-   broker namespace to that entire tuple with versioned length framing.
-   Decision has zero Invalid, Pending, Unavailable, Effect or No_Effect,
-   matching attempt digest and nonzero authenticated evidence digest for
-   either final result. Use a dedicated locked adjudication entry for
-   Meta Plan_Apply phase 1 only. Preserve the GET matcher's correlation
-   requirement unchanged. Empty resource correlation is admissible here
-   only with the complete independent claim proof. Reuse reopen, current
-   authorization, parent/launch/wire checks, anchor and exclusive durable
-   Resolution publication. No callback receives a mutable record, send
-   capability or writer credential.
-6. Under the lock recover broker pending state first. Require a verified
-   consumed action and claim, unresolved Unknown and intact evidence.
-   Reopen terminal resolution idempotently. Unclaimed Unsent is never
-   verifiedNoEffect. Pending/unavailable or mismatched proof cannot resolve.
-   Return a bounded result with original intent, phase, category, confirmed
-   count, durability and resolution kind. Exit 0 for durable verifiedEffect
-   (Complete) or verifiedNoEffect (resolved Unsent), 4 for uncertainty,
-   3 for denial, 2 for grammar, 1 for local/output failure. Distinguish
-   resolved Unsent explicitly before mapping, since metamarketing_exit
-   normally returns 1 for Unsent. Preserve ordinary status semantics.
-   Reconciliation sends zero POST/DELETE and never auto-retries. Only
-   verified no-effect with zero confirmed prefix permits one new matching
-   action using `--previous ID`, fresh valid plan, rights and approval.
-   Preserve approval_darwin's unique successor slot across competing previews.
+4. Use socialnative rule on explicit independent operator adjudication
+   (line 42). The only production Proof_Source is the pinned trusted-head
+   broker lookup specified below. This proposed trust extension requires
+   independent review. Neither Graph nor the current broker supplies it.
+   Leave unknown without exact independent evidence. Never install
+   fixture_proof in production.
+5. Keep Record private. In soceffects add a synchronous
+   `Proof_Source.lookup(ctx, Attempt) -> Decision` and a dedicated locked
+   adjudication entry returning Review_Outcome for Meta Plan_Apply phase 1
+   only. Copy Attempt from authenticated records under submission_lock.
+   No callback gets a mutable record, writer token or send capability.
+   Keep the existing GET correlation requirement unchanged. Only this
+   adjudication path accepts an empty resource correlation with complete
+   claim proof. Preserve a nonempty claim correlation exactly.
+6. Recover broker pending state under the journal lock inside the submission
+   lock. Reopen preview, consumption, action, claim and children with
+   status_darwin's related, parent, launch, ordinal and wire checks. Require
+   one phase. Check actual read states too. Missing claim, invalid child,
+   broken anchor or conflicting terminal records cannot be treated as a
+   lost reply. Check the claim event against the recovered chain by walking
+   previous hashes to genesis under the journal lock, matching point,
+   intent, phase, plan and record tag. Check receipt and resolution events
+   likewise. Fail closed on gaps, cycles, deadline or unmatched events for
+   this attempt except the exact interrupted Resolution case below.
+   Release the journal lock before calling reopen or anchor, which take
+   it internally. Keep submission_lock across all of these operations.
+   Only verified consumption, action and claim with absent receipt or
+   valid Unknown receipt and absent Resolution can enter lookup. Recheck
+   authority and recovered chain before exclusive synced publication.
+   Use child of claim, parent claim.tag, same launch/wire, authenticated
+   evidence below and .Reconcile anchor before record_create. If interrupted
+   after anchoring, only finish the byte-identical proposal reconstructed
+   from the same verified proof and matching anchor. Never append a second
+   decision. Reopen durably before success. Send zero POST/DELETE.
+
+### Attempt and decision bytes
+
+Use soceffects/wire.odin framing for all new tuples here and below.
+`F(x) = u64le(byte length) || x`. Concatenate F of **each** listed field,
+including the literal UTF-8 domain without terminator. Integers are eight
+little-endian unsigned bytes before framing, text is exact UTF-8, IDs are
+16 raw bytes and digests 32 raw bytes. No structure padding or hex inside
+tuples. H is SHA-256 of this concatenation. Use one shared effects encoder.
+
+```
+A = ("noko.social.attempt.v1", family, operation, owner, generation,
+     intent, ordinal, launch, plan, wire, claim.tag)
+claimDigest = attemptDigest = H(A)
+```
+
+Use the claim's original fields including zero standalone launch, Meta
+family 8, operation 24, ordinal 1. Plan is approval_darwin.plan_digest,
+never the schema-5 hash. Add a checked projection of that digest for
+family use. Under effects dir create_once `meta-plan-v1-<intentHex>` at
+preview, containing framed ("noko.meta.plan-link.v1", intent, owner,
+generation, plan, workflow preview digest, previous ID, account alias,
+ad account, version, operation path, schema-5 digest decoded to bytes,
+file.path, file.length, file.digest,
+file.identity, broker socket, broker UID, anchor device, anchor inode)
+then raw HMAC-SHA256 over those bytes with effect-key. Cap at 16 KiB.
+Compare the common fields to A and recomputed plan and wire at review.
+The seal on plan includes broker-bound rights.
+Use lowercase hex for all digest and intent filenames. Claim tag, launch and wire
+come from the later claim, never from preview guesses. Rebuild via
+project and prepare at creation time, using the original authenticated
+access (including rights and generation), preview and previous for digest
+comparison only. Check owner against current Plan_Apply access and broker
+coordinates against original rights. New current rights cannot change the
+old commitment. Add a private claim export for the independent auditor
+under the effects directory at phase claim after anchoring and before
+wire entry. Write framed A once as `meta-attempt-v1-<intentHex>`. An
+authorized operator can transfer this non-authoritative correlation input
+privately. Never expose it in CLI output. Missing export forbids new send.
+
+### Broker custody and protocol
+
+Preserve broker.json exactly. broker_darwin.handle_locked today accepts
+only readHead and compareAndSetHead. Add one read-only branch under
+.head.lock, using the existing bidirectional peer checks, writer_uid,
+five-second deadline and one u32 big-endian length plus 1–8192 UTF-8
+JSON bytes each way. Exact objects, no duplicates, extra keys or trailing
+data. D, E and U stand for lowercase 64-hex nonzero digests.
+
+```json
+{"schema":1,"operation":"lookupDecision","claimDigest":"D"}
+{"ok":true,"status":"effect","attemptDigest":"D","evidenceDigest":"E","auditDigest":"U"}
+```
+
+Final status is exactly `effect` or `noEffect`. For `pending` (configured,
+absent decision) or `unavailable` (no usable authority or evidence) use
+the same fields with both evidence and audit null, echo D. Reject malformed
+requests without service. Peer, IO, malformed response, wrong echo, false
+ok or digest mismatch gives zero Invalid. Decision enum then has Pending,
+Unavailable, Effect, No_Effect. Carry the enum and raw attempt, evidence
+and audit digests by value, with null decoded to zero. Only the last two with both digests verified
+can change state. No lookup writes heads, evidence or decisions.
+
+Proposed owner setup under broker state_dir, descriptor-relative, private
+0700 directories and single-link regular 0600 files, no-follow and recheck
+owner/inode throughout. Owner installs `adjudicator.v1` as framed
+("noko.meta.adjudicator.v1", broker UID, writer UID, "plan.apply",
+adjudicator public key). Pin distinct local UIDs to listener configuration.
+Pass the validated UID pair from accept_foreground to the lookup handler.
+The 32-byte Ed25519 public key identifies an independent audit operator.
+Keep its private key off both writer and broker. B = SHA-256 of that file.
+Use core:crypto/ed25519 as in odin/webauth/verify.odin. No writer request
+or writer-owned file can provision trust.
+
+The audit operator independently correlates A with a settled delivery
+audit, including the actual wire, provider receipt for effect or affirmative
+proof that delivery never occurred and can no longer occur for noEffect.
+A private copy of A from the locked claim projection may identify the
+candidate only. No decision from silence, local counters or a writer
+assertion. Operator signs the exact framed tuple T below. Broker owner
+stages the authenticated audit bytes (1–1048576) as `audits/<U>` using
+create_once, U = SHA-256 of those exact bytes. This is the private evidence
+reference. No paths from the writer. Times are Unix seconds.
+
+```
+T = ("noko.meta.decision.v1", B, encoded A, status, U, issued, expires)
+E = H("noko.meta.evidence.v1", D, status, U)
+```
+
+Here encoded A is the whole framed byte sequence as one field. Owner runs
+a separate foreground maintenance entry `noko connector meta-marketing
+broker-install-decision --state-dir DIR --writer-uid UID` under the broker UID, outside family operations and
+saved steps. Read exactly T plus raw 64-byte signature from private stdin
+(≤8192 bytes, require EOF). Under .head.lock validate owner policy, A,
+D, signature, audit hash and `0 < issued <= now < expires` with lifetime
+≤300 s. Publish these exact input bytes once at `decisions/<D>` with
+intentstore.create_once and synced parent. Identical repeat is read-only.
+Refuse replacement. Quarantine a second valid conflicting submission with
+a durable `conflicts/<D>` marker under the same lock and block lookup.
+Revalidate all checks and absence of conflict on lookup, including expiry.
+A stale or damaged decision stays unavailable. Never renew by overwriting.
+Client recomputes D and E, stores E in Resolution.evidence. Authenticity
+of U comes from the pinned broker verifying T. A published resolution
+survives later expiry. This assumes an independent audit authority with
+actual delivery visibility. Without it no final proof can be produced.
+
+### Review result
+
+Return `Review_Outcome {out: Outcome, resolution: Resolution_Kind}` through
+both layers. Zero kind None, then Verified_Effect and Verified_No_Effect.
+Set only from a verified matching durable Resolution on reopen, never
+from category, evidence presence or a callback alone. Render one complete
+UTF-8 JSON line ≤256 bytes with exactly these keys in this order.
+
+```json
+{"intent":"12121212121212121212121212121212","phase":1,"category":"Unsent","confirmed":0,"durable":true,"resolution":"verifiedNoEffect"}
+```
+
+Intent is lowercase 32-hex. Phase and confirmed are integers 0 or 1.
+Use reopened phase (0 before phase entry), confirmed 1 only for Complete,
+durable true only for a verified durable result record. The following
+table fixes precedence after integrity and authorization checks.
+
+| Source | Category | resolution | Exit |
+|---|---|---|---|
+| Resolution | Complete | verifiedEffect | 0 |
+| Resolution | Unsent | verifiedNoEffect | 0 |
+| Direct Receipt | Complete | none | 0 |
+| Direct Receipt | Unsent or Rejected | none | 1 |
+| Unclaimed preview without consumption | Unsent | none | 1 |
+| Pending or Partial without resolution | Pending or Partial | none | 4 |
+| Unresolved, unavailable proof or uncertain integrity | Unknown | none | 4 |
+
+No lookup or Resolution write for terminal records or unclaimed previews.
+A pre-send failure can be durable Unsent at phase 1 (execute_darwin).
+Only verifiedNoEffect with zero confirmed allows a matching fresh approval
+and `--previous ID` through approval_darwin.action_claim's unique successor
+slot. Preserve ordinary status and metamarketing_exit. Map review before
+generic exit handling. Grammar 2, denial 3 and local/output failure 1
+emit no success, with no result on denied inspection. Failed publication
+or uncertain lock close stays unknown. Stdout loss cannot roll back evidence.
 
 Keep foreground broker `--state-dir DIR --socket PATH --writer-uid UID`,
 owner-provisioned broker.json, distinct pinned kernel UIDs both ways,
@@ -369,31 +514,196 @@ and I/webhook/src/{lib,subscription}. Use the independent inventory for names.
   mentions, messages, messaging_postbacks, story_insights. Delete accepts
   none. Keep confirmation distinct from signature authority.
 
-**Actual gaps.** cmd/noko/instagram_local_darwin.odin:66–89 supplies store,
-effects and read_file. It leaves host.Environment.private_login, features,
-challenge and prior unset. Existing credentials and host/predecessor_darwin's
-local reopen_prior are usable substrates. The latter requires the original
-writer alias, handles offset zero from create and complete predecessors for
-publish. The peer's offset-proof bypasses that missing production progress
-source. An injected callback, valid catalog or success on an already seeded
-store cannot close provisioning, challenge, feature or resume outcomes.
+### Private Instagram host
 
-Compose the existing synchronous Environment interfaces in the private host.
-Use socialauth.Private_Login with role-specific, explicitly provisioned
-private material, verified audience, identity, scopes, expiry and policy
-before installation. Bind features to the current binding snapshot and
-invalidate them on refresh or revoke. Obtain challenge and presented token
-from a separate bounded private request channel tied to that account and
-invocation. Never reuse the expected secret as the presented value. Keep
-challenge outside saved steps. For Prior preserve local reopening and add
-authenticated progress inspection for an exact prior upload under current
-status rights. Return writer.Predecessor only for a confirmed prefix bound
-to the same immutable file reference, session, container, owner, generation,
-intent and phase. Refuse an ambiguous tail without proof of where delivery
-stopped. Require fresh approval for the remaining range. No invented offset
-from local reads, file length or a caller's assertion. Provisioning, progress
-and feature trust sources require independent review and positive production
-composition tests. Until supplied, those journeys remain open.
+cmd/noko/instagram_local_darwin.odin opens the store without checking its
+status and leaves provider, private_login, features, challenge and prior
+unset. Check auth.open and allow credentials directory creation only for
+explicit parsed login. Install a stable host-owned provider context and
+synchronous private_login, features, challenge and progress callbacks.
+Keep ordinary predecessor reopening in host where Request is available.
+Pass the parsed login mode to a dedicated local auth opener so the
+existing generic host opener never creates credentials. Follow connector_instagram_darwin's
+run_auth path. socialauth/account.login requires provider.verify.
+lease.acquire uses it for refresh eligibility and rotation verification.
+Ordinary lease uses acquire_with_summary and locked snapshot equality,
+so installing a verifier alone cannot validate a preseeded store. Keep
+refresh nil for this import flow. Require verified setup before use.
+
+**Independent authority.** These are proposed private signed records,
+with no new provider endpoint. The deployment owner provisions separate
+Ed25519 public keys for credential inspection, features and upload audit
+as `credential.pub`, `features.pub`, `progress.pub` under a fixed
+`/Library/Application Support/Noko/instagram` trust directory. Require
+root-owned, non-writer-writable directory chain and single-link regular
+32-byte public keys, no symlinks or writable ACLs. No runtime override.
+Independent operators hold the private keys outside Noko. A signed record
+is the framed tuple above with the indicated domain and fields in order,
+followed by a raw 64-byte Ed25519 signature over the entire tuple. Verify
+the dedicated pin on every read. Reject malformed lengths, extra bytes,
+zero digests, wrong key or domain, and changed directories or pins.
+Private paths below are relative to the pinned app's `instagram` directory
+under `~/.noko/nokoapp`. Use 0700/0600 current-owner descriptor custody
+as for broker data, bounded reads with pre/post identity checks and
+synced exclusive publication. No secret in policy, environment or logs.
+
+**Login.** Mirror metamarketing_private_login and import_account for
+`imports/<alias>/{policy,access,expires-at}`. Validate auth.valid_name
+before traversal. Read canonical socialauth policy bytes ≤POLICY_BYTES,
+raw nonempty visible access ≤secret.MAX_BYTES without trimming, and ≤32
+bytes of decimal nonnegative i64 Unix expiry after trimming whitespace.
+Require zero only for explicitly attested nonexpiring material, otherwise
+strictly future. Decode with env.owner and ig.catalog, re-encode identically,
+match selected profile and alias, check profile_audience, every right via
+ig.scopes_allow including auxiliary kinds, and exact roles below.
+
+| Profile and kind | Required inspection by credential authority |
+|---|---|
+| facebook:reader or facebook:writer, Bearer | Facebook Graph login, provider-verified active token, exact client, authorized target subject, actual canonical scopes and expiry |
+| reader or writer, Bearer | Same checks for Instagram Graph login |
+| Either writer with Instagram_Upload, Bearer | Only upload right, independently verified rupload audience and publish scopes, same underlying Graph login identity as primary |
+| oembed, Application | Facebook audience, oembed.get only, verified app control and linkage to primary subject and client, empty scopes |
+| webhook, Webhook_Secret | Selected Graph origin, verified app and subscription owner, empty scopes, separately provision challenge verification token and decode signing secret under distinct single-purpose aliases |
+
+The inspector verifies those facts from authenticated provider account
+records or the corresponding independent application secret registry.
+Use HTTPS Graph login origin as issuer, including for upload. For oEmbed
+use the linked reader issuer while keeping the application audience
+Facebook. Require exact primary issuer, subject and client matches per
+identity.odin and separate aliases. Retain oEmbed token inequality.
+No credential probe to an unrelated audience. The inspector supplies
+`imports/<alias>/attestation` (≤1024 bytes), signing
+("noko.instagram.credential.v1", SHA-256(policy bytes), SHA-256(raw access),
+expiry, issued, validUntil). Require positive issued ≤ now < validUntil
+and validUntil no later than any finite credential expiry. The policy hash
+binds origin, kind, identity, scopes, owner and limits. A signature over
+unverified operator assertions is insufficient.
+
+Scope provider.ctx to that decoded policy and signed input during login,
+since Verify itself receives only Identity, kind, secret and expiry.
+Check active gate, exact callback arguments, signature and constant-time
+token digest equality. Fail outside this scope. Observe current state
+(Ok or Absent), pass observed state/generation/login and exact Grant to
+sa.login, destroy secrets and wipe scratch on every path. Keep the signed
+attestation in a private create_once cache `verified/<policyHashHex>-<accessHashHex>`
+before installation. Permit identical durable reuse only. An orphan grants
+nothing. After every actual lease
+recompute both hashes and verify that attestation and expiry against the
+leased bytes and current binding before use. No token read at bind or
+preview. Keep revocation, generation and dispatch fences. Require fresh
+verified import on rotation. No implicit credential replacement.
+
+**Features.** Let K be H("noko.instagram.binding.v1", login bytes,
+generation, subject, policy bytes) using auth.Policy_Binding in
+identity.frame_binding order. The independent capability owner verifies
+the feature against provider configuration for that policy and issues
+`features/<Khex>` (≤512 bytes), signing ("noko.instagram.features.v1",
+K, oembed, human_agent, owned_messaging_media, issued, expires). Each
+flag is integer 0 or 1. Only grant on current primary snapshot with
+positive issued ≤ now < expires and applicable role/right. Missing or
+invalid gives all false. Copy the required signed feature digest into
+the request and compare at authorization before send and publication.
+For feature-dependent approvals commit the digest in a versioned operand
+extension. Revocation, changed snapshot or missing feature denies use.
+
+**Challenge.** Only standalone webhooks.challenge with subscribe may
+read a caller-supplied private anonymous pipe on FD 3. Require pipe type,
+read end, close-on-exec, deadline/cancellation-aware bounded read to EOF,
+one strict JSON object ≤131072 bytes, no duplicate or extra members.
+Exact string keys are `account`, `login`, `targetAccount`, `mode`,
+`challenge`, `presentedToken`. Match alias, Graph login, target and
+subscribe to the current binding and invocation. Accept nonempty UTF-8
+challenge ≤4096 bytes and visible presented token 1–16384 bytes. The
+pipe conveys untrusted presented input once per invocation. Only the
+current webhook lease supplies expected bytes. Return owned Secret and
+host-backed challenge through verify, close pipe, wipe decoded input and
+destroy Secret. Require webhook_challenge constant-time match and current
+publication authorization before emitting only the challenge. Never use
+the decode secret, argv, saved input or stored expected value as input
+to the presented side.
+
+### Upload continuation
+
+host.prepare pins before lease. host.reopen_prior verifies complete create
+at offset zero or complete predecessor for publish. Keep those paths and
+their exact original alias/status grants. The peer's offset-proof bypass
+is fixture-only. soceffects.Record stores neither session nor File_Ref,
+and writer.match only acknowledges the full end on success. Preserve
+both formats. Add the following private local evidence path.
+
+1. For each upload, after issue before returning approval, persist
+   `upload-v1-<intentHex>` with create_once in the effects directory.
+   M is the framed tuple ("noko.instagram.upload.v1", intent, plan digest,
+   phase wire digest, owner, primary generation digest, combined generation
+   digest, primary K, auxiliary K, writer alias, upload alias, login text,
+   target, container, exact validated session URI, predecessor intent,
+   start offset, file.path, file.length, file.digest, file.identity).
+   Append raw HMAC-SHA256 over M using signing-v1.key. Cap at 32 KiB.
+   Compare to pinned file and rebuilt plan on apply before consumption.
+   Under submission_lock after durable claim before wire entry, require
+   the same metadata and create_once `upload-claim-v1-<intentHex>` with
+   framed ("noko.instagram.upload-claim.v1", SHA-256(M), encoded A) and
+   the same MAC convention. Use family 4, operation 41 and ordinal 1.
+   Implement this and Meta export via a narrow synchronous post-claim
+   hook receiving immutable Attempt, no transport or secret. Fail closed
+   on incomplete publication. No metadata reconstruction from argv after
+   loss. Old completed receipts remain readable.
+2. The independent upload auditor privately receives the claim projection
+   and M for correlation. Require authenticated service delivery evidence
+   of the exact contiguous prefix, final cessation of that attempt with
+   no outstanding tail, and exclusive session custody through expiry.
+   Sign once per claim only after verifying the original wire and file
+   against that audit. Publish `progress/<D>` (≤1024 bytes) containing
+   signed ("noko.instagram.progress.v1", D, SHA-256(M), acknowledged,
+   "settledPrefix", auditDigest, issued, expires). D = H(A), auditDigest
+   is SHA-256 of the independent private delivery record retained by the
+   auditor. Require positive issued ≤ now < expires and lifetime ≤300 s
+   for new action. Never infer prefix from read count, local length,
+   requested offset or HTTP loss. Missing independent inspection means
+   no continuation. This defines a local proof input, no Graph extension.
+3. Keep the existing Prior signature for the separate injected peer.
+   Production leaves that override nil and uses reopen_prior for complete
+   predecessors. Add a production `Environment.progress`
+   callback for Upload after Upload, receiving immutable command, pinned
+   File_Ref, primary and auxiliary K, access, primary generation, verified
+   Attempt, claim correlation and caller arena, returning
+   (writer.Predecessor, proof digest, SHA-256(M), ok). Route this case explicitly in prepare before ordinary Prior when
+   composed locally. Never fall through on failure. Factor reopen_prior's
+   exact reader-account, prior grant `upload`, root, target, snapshot and
+   identity checks into both branches. Rebind both current accounts.
+   Add a shared locked inspection entry for Instagram Upload that verifies
+   preview, consumption, action, phase claim, parent, launch and wire and
+   permits only absent or valid Unknown receipt and absent Resolution.
+   Reject tampering even if reopen reports Unknown. Compare both MACs,
+   all M coordinates including original combined generation, correlation
+   and signed proof. Use the caller arena for returned session and path borrows
+   through execute. This path needs neither transport nor a lease.
+4. Require old start < acknowledged = requested offset < pinned length.
+   Return prior intent, owner, primary generation, .Upload, container,
+   session, full File_Ref, acknowledged and resumable=true, complete=true
+   **only for the settled prefix** to writer.predecessor_valid. Never
+   expose it to Publish or turn the lost receipt into Complete. Require
+   durable full upload receipt for publish after upload. At EOF use
+   status only. Preserve Unknown if full delivery lacks such evidence.
+5. For this branch commit SHA-256(signed proof including signature) and
+   SHA-256(M) with the old operand digest under H domain
+   `noko.instagram.tail-operands.v1` (old digest first, then proof digest, metadata digest).
+   Keep the same resource. Offset zero retains its original action.
+   For a proven tail only, set action to H("noko.instagram.tail.v1",
+   original action, prior intent). Leave plan.previous zero. Thus all
+   competing tails of one attempt share one exclusive action_leaf,
+   independent of offset or new approval. Preserve action_claim and
+   Meta's verified-no-effect rule. Retain the first verified signed proof
+   with create_once at `settled/<D>` during apply before consumption,
+   accepting only byte-identical reuse. Under the prior submission lock
+   recheck proof and chain before admitting the tail, release before
+   acquiring the new submission lock. Recheck immutable evidence and
+   current authority at claim, before send and publication. A successor
+   can itself advance only with its own settled proof and fresh approval.
+   On consumed identity-only workflow recovery use the sealed proof and
+   original metadata for comparison only, never dispatch on expired proof.
+   No alternate upload alias, fresh zero-offset preview or conflicting
+   progress may reopen the first action.
 
 ## Work boundaries and ownership
 
@@ -492,6 +802,60 @@ noko connector instagram upload --account iw --grant upload --login facebook --t
    Check bounded output, unchanged denied state, preserved confirmed prefix,
    zero late publication, no leaked handles and no second uncertain send.
 
+### Additional private controls for the four review findings
+
+Use a fresh coordinator-owned private run directory, resolve the build
+root before changing HOME and point temporary variables there. Use only
+synthetic keys and data. Keep signing fixtures separate from the consumer.
+For ordinary single-UID package checks, pass already-open test descriptors
+to the same record codecs and policy validators. In a test-only composition
+supply a private trust directory with a synthetic expected owner, fixed
+clock and pinned loopback transport. Exercise production local callbacks
+through the parser. No test switch, key override or synthetic Prior in the
+shipping CLI. Keep a separate actual UID and deployment-pin integration
+gate on an isolated provisioned host. Missing identities leave it open.
+
+* Independently frame A from fixture claim bytes, including zero launch
+  and a saved nonzero launch. Compare D at export, installer and lookup.
+  Change each field, endian order and length separately. With distinct
+  broker and writer fixture users exercise the foreground listener and
+  owner installer. Verify pending before install, unavailable with bad
+  audit, expired decision or conflict, and both final statuses on separate
+  claims. Reject wrong UID, wrong key, writer install, corrupt signature,
+  swapped audit, wrong echo, extra members and 0/8193-byte frames.
+  Inspect .head before and after pure lookup. Kill at each publication
+  cut and require exact recovery or uncertainty.
+* Use tests/socialnative/metamarketing/driver/main.odin's target set including literal empty and
+  act_123/campaigns. Remove each required binding separately, substitute
+  only act_123, act_1234/campaigns, a sibling edge or a changed coordinate,
+  then revoke each account between lookup and publication. Count zero
+  sends. Force exchange refusal before transport entry to obtain durable
+  Receipt Unsent. Compare all six result fields and exits against a
+  never-consumed preview, direct success, rejection, lost reply and both
+  matching Resolutions. Reopen twice and count decision lookups, anchors,
+  resolution files and successor sends. Require zero new decisions for
+  direct terminal records and no retry from either ordinary Unsent.
+* Exercise `auth login --role writer --account iw` and corresponding
+  imports for each table row from an empty credentials directory.
+  Tamper policy, token, expiry, inspector key, audience, role and scope
+  one at a time. Verify no install on failure and no use of unattested
+  leased bytes. Swap feature K across re-login and revoke during dispatch.
+  Feed FD 3 from a bounded fixture writer, close and join it on every path.
+  Cover mismatched account, wrong token, duplicate fields, size limits,
+  truncated input, absent pipe and timeout. Check stdout and diagnostics
+  for synthetic secret sentinels.
+* Keep the existing offset-proof control. Add an independent interrupted
+  upload where the peer durably retains abc, closes without a response and
+  freezes that session. Have the audit fixture sign from its observed
+  prefix and the exported claim. Restart before preview and apply with
+  the interrupted upload intent and reader grant upload. Require zero
+  lease and HTTP calls during preview. Remove or alter each sidecar,
+  break its MAC or signature, vary generation, offset, audit lifetime and
+  auxiliary K, and race two approved tails. Only one defgh may enter
+  transport. Interrupt that tail again and require a new proof before
+  advancing. A prefix alone never permits publish. Check old status,
+  full receipt and consumed saved recovery after proof expiry.
+
 ## Proof scope and evidence
 
 R formal/NokoSpec/Plugins/Social/MetaJournal.lean:99–161 states terminal
@@ -509,7 +873,13 @@ CAS, crash/reopen, contradictory proof and retry. Require one send per
 claim, terminal success, unchanged unknown without exact proof, zero sends
 during resolution and one successor only after verified no-effect. Model
 progress similarly with immutable session/file and monotone confirmed
-prefix. For new range calculations prove offset ≤ length and checked
+prefix. Include the durable sidecars, post-claim hook, evidence expiry,
+independent signing authority and action slot in the transition model.
+Require resolution implies matching settled audit or the existing verified
+GET proof, direct receipts never mint adjudication, and continuation
+implies one settled predecessor with no outstanding tail. Model distinct
+approvals racing for that same predecessor. For new range calculations
+prove offset ≤ length and checked
 remaining + offset = length, and preserve existing bounds. Require negative
 controls removing claim match, peer check or predecessor binding and
 production replay at the same crash cuts. Preserve all existing models,
