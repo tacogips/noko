@@ -12,7 +12,9 @@ OUTPUT_BUNDLE :: "cd000000000000000000000000000004:45000000000000000000000000000
 @(private = "file")
 OUTPUT_REQUEST :: "7800000000000000000000000000000000000000000000000000000000000009"
 @(private = "file")
-OUTPUT_MANIFEST :: "9a000000000000000000000000000000000000000000000000000000000000000b"
+OUTPUT_MANIFEST :: "9a000000000000000000000000000000" + "0000000000000000000000000000000b"
+
+#assert(len(OUTPUT_MANIFEST) == 64)
 
 @(private = "file")
 output_command :: proc(verb: string) -> (Image_Command, bool) {
@@ -40,7 +42,7 @@ output_observations :: proc() -> Image_Command_Observations {
 OUTPUT_GOLDEN_PINS :: "\"request\":\"7800000000000000000000000000000000000000000000000000000000000009\"," +
 	"\"build\":\"ab000000000000000000000000000001:1200000000000000000000000000000000000000000000000000000000000003\"," +
 	"\"bundle\":\"cd000000000000000000000000000004:4500000000000000000000000000000000000000000000000000000000000006\"," +
-	"\"manifest\":\"9a000000000000000000000000000000000000000000000000000000000000000b\"," +
+	"\"manifest\":\"9a0000000000000000000000000000000000000000000000000000000000000b\"," +
 	"\"image\":\"fe00000000000000000000000000000000000000000000000000000000000001\"}\n"
 
 @(test)
@@ -64,7 +66,7 @@ image_command_output_complete_goldens :: proc(t: ^testing.T) {
 	}
 	for item in cases {
 		command, ok := output_command(item.verb)
-		testing.expect(t, ok)
+		if !testing.expectf(t, ok, "valid %s fixture must parse", item.verb) do continue
 		decision := decide_image_command(command, false)
 		out, err := project_image_command_output(command, decision, {
 			status = .Complete, phase = .Active, last = item.last, publication = item.publication,
@@ -93,7 +95,7 @@ image_command_output_denial_help_and_presence :: proc(t: ^testing.T) {
 	settings := [?]Maybe(string){nil, "", "0", "1", "arbitrary"}
 	for verb in verbs {
 		command, ok := output_command(verb)
-		testing.expect(t, ok)
+		if !testing.expectf(t, ok, "valid %s fixture must parse", verb) do continue
 		for setting in settings {
 			_, present := setting.?
 			decision := decide_image_command(command, present)
@@ -125,7 +127,7 @@ image_command_output_denial_help_and_presence :: proc(t: ^testing.T) {
 @(test)
 image_command_output_preserves_partial_recovery_and_missing_evidence :: proc(t: ^testing.T) {
 	command, ok := output_command("handoff")
-	testing.expect(t, ok)
+	if !testing.expect(t, ok) do return
 	decision := decide_image_command(command, false)
 	partial := Image_Command_Outcome{
 		status = .Unknown, phase = .Recovery, last = .Move, primary = .Timeout, cleanup = .IO,
@@ -168,7 +170,7 @@ image_command_output_preserves_partial_recovery_and_missing_evidence :: proc(t: 
 @(test)
 image_command_output_rejects_malformed_projections :: proc(t: ^testing.T) {
 	command, ok := output_command("produce")
-	testing.expect(t, ok)
+	if !testing.expect(t, ok) do return
 	decision := decide_image_command(command, false)
 	Fault :: enum {
 		Status, Phase, Effect, Publication, Primary, Cleanup,
@@ -216,7 +218,7 @@ image_command_output_rejects_malformed_projections :: proc(t: ^testing.T) {
 	}
 
 	handoff, valid := output_command("handoff")
-	testing.expect(t, valid)
+	if !testing.expect(t, valid) do return
 	out, err := project_image_command_output(handoff, decide_image_command(handoff, false), {
 		status = .Failed, primary = .IO, observations = {manifest = {0 = 1}},
 	})
@@ -232,7 +234,7 @@ image_command_output_completion_and_exit_precedence :: proc(t: ^testing.T) {
 	publications := [?]Image_Command_Publication{.Candidate, .None, .Moved_Pending}
 	for verb, i in verbs {
 		command, ok := output_command(verb)
-		testing.expect(t, ok)
+		if !testing.expectf(t, ok, "valid %s fixture must parse", verb) do continue
 		actual := decide_image_command(command, false)
 		for decision in Image_Command_Decision {
 			for completion in Image_Command_Completion {
@@ -275,5 +277,30 @@ image_command_output_completion_and_exit_precedence :: proc(t: ^testing.T) {
 		out, err := project_image_command_output(command, decision, {status = Image_Command_Status(255)})
 		testing.expect(t, err == .None && out == (Image_Command_Output{}))
 		testing.expect_value(t, int(image_command_exit_status(command, decision, .Candidate_Closed, .Pin, .IO, .IO)), 2)
+	}
+}
+
+@(test)
+image_command_output_bad_manifest_width_takes_usage_precedence :: proc(t: ^testing.T) {
+	verbs := [?]string{"verify", "handoff"}
+	manifests := [?]string{OUTPUT_MANIFEST[2:], "00" + OUTPUT_MANIFEST}
+	dry_run_settings := [?]bool{false, true}
+	for verb in verbs {
+		for manifest in manifests {
+			command, ok := parse_image_command({verb, "--manifest", manifest, "--request", OUTPUT_REQUEST})
+			testing.expectf(t, !ok, "%s accepted a %d-character manifest digest", verb, len(manifest))
+			for dry_run_present in dry_run_settings {
+				decision := decide_image_command(command, dry_run_present)
+				testing.expect_value(t, decision, Image_Command_Decision.Usage)
+				out, err := project_image_command_output(command, decision, {
+					status = .Unknown, phase = .Recovery, last = .Move,
+					primary = .Timeout, cleanup = .IO, publication = .Recovery_Required,
+				})
+				testing.expect_value(t, err, dd.Error.None)
+				testing.expect_value(t, out, Image_Command_Output{})
+				exit := image_command_exit_status(command, decision, out.completion, .Timeout, .IO, .IO)
+				testing.expect_value(t, exit, Image_Command_Exit.Usage)
+			}
+		}
 	}
 }
