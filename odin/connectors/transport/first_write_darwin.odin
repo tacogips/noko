@@ -23,6 +23,8 @@ gate_first_write :: proc(ctx: ^Hop_Ctx, connection: http.Conn) -> http.Conn {
 					return 0, .Error
 				}
 				hop.send_started = true
+				test := hop.client.options.test
+				if test != nil && test.first_write_admitted != nil {test.first_write_admitted(test.ctx)}
 			} else if !admission_live(hop.admission) {
 				// A later write belongs to the same launched effect. Its
 				// authority must still be live, independent of plan expiry.

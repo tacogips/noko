@@ -57,15 +57,15 @@ drive_loopback_workflow :: proc(t: ^testing.T) {
 		defer delete(pem)
 		if !testing.expect(t, cert_store.append_pem(&peers.roots, pem) == nil) {return}
 	}
-	cut := os.get_env("DRIVE_CUT_AT_DIAL", context.allocator)
+	cut := os.get_env("DRIVE_CUT_AFTER_CLAIM", context.allocator)
 	defer delete(cut)
 	peers.cut = cut == "1"
 	peers.setup = {
 		ctx = &peers, grants = peers.grants[:], roots = &peers.roots,
 		resolve = proc(_: rawptr, _: string, _: []transport.Address) -> int {return 0},
-		dialed = proc(ctx: rawptr, _: transport.Address, port: u16) {
+		first_write_admitted = proc(ctx: rawptr) {
 			p := (^Drive_Peers)(ctx)
-			if p.cut && port == p.grants[1].port {posix._exit(42)}
+			if p.cut {posix._exit(42)}
 		},
 	}
 

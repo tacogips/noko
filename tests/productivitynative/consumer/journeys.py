@@ -87,6 +87,51 @@ def sheets(j):
     assert grid == {"Tab!A1": 7, "Tab!A2": 2, "Other!A1": 3}
 
 
+def sheet_file_reopen(j):
+    op, account = "sheets.values_batch_update", "sw"
+    j.seed(account, SCOPES + "spreadsheets")
+    j.seed("other", SCOPES + "spreadsheets")
+    source = j.home / "values.json"
+    body = b'{"valueInputOption":"RAW","data":[{"range":"A1","values":[[8]]}]}'
+    write_private(source, body)
+    token = j.register("file-sheet", native(op, account, **{
+        "spreadsheet-id": "S", "input-file": str(source), "inputSha256": hashlib.sha256(body).hexdigest(),
+    }))
+    right = ("--connector-read-grant", source)
+    approval = j.review(op, account, token, *right)
+
+    def status(owner, expected=0):
+        return j.cli("connector", "sheets", "values_batch_update", "--account", owner,
+                     "--grant", "values_batch_update", "--status", approval[1], status=expected)
+
+    traffic = j.traffic()
+    assert json.loads(status(account))["state"] == "ready"
+    status("other", expected=3)
+    # Preserve bytes and substitute the identity. The prior review cannot launch.
+    original = source.with_name("original.json")
+    source.rename(original)
+    write_private(source, body)
+    j.run(91, op + "@" + account, *right, *approval, token=token, status=None)
+    assert json.loads(status(account))["state"] == "ready"
+    j.no_traffic_since(traffic)
+    original.replace(source)
+
+    answer = {"spreadsheetId": "S", "totalUpdatedCells": 1}
+    j.peers[SHEETS].script = [response(answer)]
+    j.run(1, op + "@" + account, *right, *approval, token=token)
+    receipt = json.loads(status(account))
+    assert receipt["state"] == "applied" and receipt["resource"] == "S" and receipt["count"] == 1
+    source.unlink()
+    expected = compact(answer) + b"\n"
+    assert j.reopen(1, op + "@" + account, *right, *approval) == expected
+    j.run(92, op + "@" + account, *right, *approval, token=token, status=None)
+    j.seed(account, SCOPES + "spreadsheets")
+    status(account, expected=3)
+    j.run(1, op + "@" + account, *right, *approval, status=None)
+    assert list(j.results(1).values()) == [expected]
+    j.wire(SHEETS, traffic, [("POST", "/v4/spreadsheets/S/values:batchUpdate", body)])
+
+
 def drive(j):
     j.seed("vr", SCOPES + "drive.readonly")
     output = j.home / "out.pdf"
@@ -115,6 +160,9 @@ def drive(j):
     assert output.read_bytes() == data
     assert output.stat().st_mode & 0o777 == 0o600
     assert j.reopen(13, grant, *right) == direct
+    output.unlink()
+    assert j.reopen(13, grant, *right) == direct
+    assert not output.exists()
     j.wire(DRIVE, traffic, wire)
 
 
@@ -267,8 +315,17 @@ def sheet_claim_race(j):
     completed = [rid for rid in (1, 2) if committed in j.results(rid).values()]
     winner, = completed
     assert j.reopen(winner, op + "@sw", *approval) == committed
-    j.wire(SHEETS, traffic, [("PUT", "/v4/spreadsheets/S/values/A1?valueInputOption=RAW",
-                              b'{"majorDimension":"ROWS","values":[[7]]}')])
+    # Both contenders may complete TLS before the foreground claim. Only the
+    # winner may write an authenticated HTTP request.
+    peer = j.peers[SHEETS]
+    after = j.traffic()
+    assert all(after[host] == before for host, before in traffic.items() if host != SHEETS)
+    assert 1 <= peer.connections - traffic[SHEETS][0] <= 2
+    requests = peer.requests[traffic[SHEETS][1]:]
+    assert [(r["method"], r["path"], r["body"]) for r in requests] == [
+        ("PUT", "/v4/spreadsheets/S/values/A1?valueInputOption=RAW", b'{"majorDimension":"ROWS","values":[[7]]}'),
+    ]
+
 
 
 def lost_calendar_reply(j):
@@ -348,7 +405,7 @@ def main():
     from mailbox_journeys import cases as mailbox_cases
 
     cases = [(case.__name__, case) for case in (
-        docs, sheets, drive, calendar, collect_digest, send, sheet_claim_race,
+        docs, sheets, sheet_file_reopen, drive, calendar, collect_digest, send, sheet_claim_race,
         lost_calendar_reply, sheet_publication_cuts, gmail_projection,
     )]
     cases.extend(mailbox_cases())

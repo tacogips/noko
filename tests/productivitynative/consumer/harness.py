@@ -159,10 +159,18 @@ class Journey:
                        data=data, catalog=True, status=status)
         if status != 0:
             return None
-        preview = json.loads(raw)
-        assert re.fullmatch("[0-9a-f]{32}", preview["id"]), preview.keys()
-        assert re.fullmatch("[0-9a-f]{64}", preview["confirmation"]), preview.keys()
-        return "--connector-apply", preview["id"], "--connector-confirm", preview["confirmation"]
+        if family == "calendar":
+            response = raw.decode()
+            ids = re.findall(r"^ID: ([0-9a-f]{32})$", response, re.MULTILINE)
+            confirmations = re.findall(r"^Confirmation: ([0-9a-f]{64})$", response, re.MULTILINE)
+            assert len(ids) == len(confirmations) == 1, (family, suffix)
+            review_id, confirmation = ids[0], confirmations[0]
+        else:
+            preview = json.loads(raw)
+            review_id, confirmation = preview["id"], preview["confirmation"]
+        assert re.fullmatch("[0-9a-f]{32}", review_id)
+        assert re.fullmatch("[0-9a-f]{64}", confirmation)
+        return "--connector-apply", review_id, "--connector-confirm", confirmation
 
     def run(self, rid, grant, *rights, token=None, status=0, extra_env=None):
         args = ["workflow", "run" if token else "resume", "--store", self.runs, "--run-id", rid]

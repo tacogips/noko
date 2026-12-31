@@ -138,7 +138,7 @@ class Journey(direct.Case):
     def host(self, args, *, cut=False):
         env = dict(self.job.env, DRIVE_WORKFLOW_ARGS="\n".join(args), OTEL_SDK_DISABLED="true", NO_COLOR="1")
         if cut:
-            env["DRIVE_CUT_AT_DIAL"] = "1"
+            env["DRIVE_CUT_AFTER_CLAIM"] = "1"
         for i, host in enumerate(HOSTS):
             env[f"DRIVE_PEER_{i}_PORT"] = str(self.servers[host].port)
             env[f"DRIVE_PEER_{i}_CA"] = str(self.run.pki[host].ca_pem)
@@ -147,7 +147,7 @@ class Journey(direct.Case):
                                 capture_output=True, timeout=35)
         require(direct.CANARY not in result.stdout + result.stderr, "no credentials in worker output")
         if cut:
-            require(result.returncode == 42, "the worker reached the postclaim TLS dial cut")
+            require(result.returncode == 42, "the worker reached the postclaim, pre-write cut")
             return 42, {}
         code = re.search(rb"DRIVE_WORKFLOW_EXIT=(\d+)", result.stderr)
         require(result.returncode == 0 and code is not None, f"native harness exit {result.returncode}")

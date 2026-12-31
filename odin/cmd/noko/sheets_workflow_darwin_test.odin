@@ -16,8 +16,7 @@ import rh "../../runhost"
 @(private)
 Sheets_Test_Peer :: struct {
 	setup: transport.Test_Setup,
-	port: u16,
-	crash_at_dial: bool,
+	cut_after_claim: bool,
 }
 
 @(private)
@@ -59,17 +58,17 @@ sheets_saved_loopback_workflow :: proc(t: ^testing.T) {
 		defer delete(pem)
 		if !testing.expect(t, cert_store.append_pem(&roots, pem) == nil) {return}
 	}
-	cut := os.get_env("SHEETS_TEST_CUT_AT_DIAL", context.allocator)
+	cut := os.get_env("SHEETS_TEST_CUT_AFTER_CLAIM", context.allocator)
 	defer delete(cut)
-	peer := Sheets_Test_Peer{port = grants[0].port, crash_at_dial = cut == "1"}
+	peer := Sheets_Test_Peer{cut_after_claim = cut == "1"}
 	// lifetime: grants, cert store, peer, adapter and its config stay alive
 	// until the runhost has joined all physical workers.
 	peer.setup = {
 		grants = grants[:], roots = &roots, ctx = &peer,
 		resolve = proc(_: rawptr, _: string, _: []transport.Address) -> int {return 0},
-		dialed = proc(ctx: rawptr, _: transport.Address, port: u16) {
+		first_write_admitted = proc(ctx: rawptr) {
 			p := (^Sheets_Test_Peer)(ctx)
-			if p.crash_at_dial && port == p.port {posix._exit(42)}
+			if p.cut_after_claim {posix._exit(42)}
 		},
 	}
 	config: Public_Workflow_Config

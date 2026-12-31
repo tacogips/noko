@@ -194,22 +194,22 @@ class Scenario(direct.Case):
             argv += ["--connector-apply", approval["id"], "--connector-confirm", approval["confirmation"]]
         return argv
 
-    def workflow(self, argv, *, crash=False, cut_at_dial=False):
+    def workflow(self, argv, *, crash=False, cut_after_claim=False):
         env = dict(self.job.env if argv[0] == "run" else self.job.bare_env, NO_COLOR="1", OTEL_SDK_DISABLED="true",
                    SHEETS_TEST_WORKFLOW="\n".join(argv),
                    SHEETS_TEST_API_PORT=str(self.servers[direct.SHEETS].port),
                    SHEETS_TEST_TOKEN_PORT=str(self.servers[direct.OAUTH].port),
                    SHEETS_TEST_API_CA=str(self.run.pki[direct.SHEETS].ca_pem),
                    SHEETS_TEST_TOKEN_CA=str(self.run.pki[direct.OAUTH].ca_pem))
-        if cut_at_dial:
-            env["SHEETS_TEST_CUT_AT_DIAL"] = "1"
+        if cut_after_claim:
+            env["SHEETS_TEST_CUT_AFTER_CLAIM"] = "1"
         if crash:
             env["RH_CRASH_POINT"] = "after_receipt_commit:1"
         p = subprocess.run([str(self.tester), "-tests:main.sheets_saved_loopback_workflow"], capture_output=True,
                            stdin=subprocess.DEVNULL, env=env, timeout=45, cwd=self.job.dir / "cwd",
                            pass_fds=self.job.fds if argv[0] == "run" else ())
         require(b"canary-" not in p.stdout + p.stderr, "credential reached workflow streams")
-        if crash or cut_at_dial:
+        if crash or cut_after_claim:
             require(p.returncode == 42, "requested crash cut was exercised")
             return 42
         require(p.returncode == 0, f"native test harness exited {p.returncode}")
@@ -469,7 +469,7 @@ def cuts(c, row, mode):
         response = direct.reply(body=b'{"reply":"' + b"x" * 65536 + b'"}')
     wire = Wire(row, response)
     c.api = wire.answer
-    code = c.workflow(c.args(row, token, approval), crash=mode == "journal", cut_at_dial=mode == "claim")
+    code = c.workflow(c.args(row, token, approval), crash=mode == "journal", cut_after_claim=mode == "claim")
     require(code != 0, "cut or invalid output reported success")
     count = int(mode != "claim")
     require(len(c.api_requests) == count, "wrong amount of effect traffic before the cut")

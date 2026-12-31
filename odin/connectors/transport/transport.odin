@@ -49,6 +49,7 @@ Test_Setup :: struct {
 	sleep:   proc(ctx: rawptr, d: time.Duration), // replaces the retry wait
 	wall:    proc(ctx: rawptr) -> i64, // Unix seconds, for HTTP dates
 	dialed:  proc(ctx: rawptr, a: Address, port: u16), // observes each connect
+	first_write_admitted: proc(ctx: rawptr), // observes a successful foreground send gate
 }
 
 Options :: struct {
