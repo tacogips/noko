@@ -497,7 +497,7 @@ module custody {
     .then(inverseMove).expect(safe and s.placement == [s.installed.root, nil] and s.stored.pending == 0)
   run physical_retirement_resume_run = physicalAbsent.then(swap).then(commitRetirement(1)).then(savePending)
     .then(unlink).then(crash).then(reopen("exact")).expect(safe and last.result == "Partial")
-        .then(unlink).expect(safe and not(noResumeUnlink) and last.result == "AlreadyAbsent")
+    .then(unlink).expect(safe and not(noResumeUnlink) and last.result == "AlreadyAbsent")
     .then(parentSync).then(saveComplete).expect(safe and s.stored.removed == Set(8))
   run physical_stage_placement_run = physicalInit.then(stage("StageRoot", "exact")).then(publishStage(2))
     .then(create("Candidate", noRead, noRead)).then(installV3("candidate"))

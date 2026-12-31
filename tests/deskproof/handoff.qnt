@@ -13,7 +13,7 @@ module handoff {
                 reserved: bool, abandoned: bool, mkdir: bool, started: bool,
                 issued: int, winner: str, loss: str, status: str, physical: bool,
                 takenSerial: int, takenKey: int, offerKey: int, hubCounter: int, keyHeld: bool, sendCut: str,
-                childResult: str, pid: int, birth: int, waited: str, elapsed: int, termSent: bool, killSent: bool }
+                childFailure: str, childResult: str, pid: int, birth: int, waited: str, elapsed: int, termSent: bool, killSent: bool }
   pure val MAX = 18446744073709551615
   pure val SERIAL_MAX = 72057594037927935
   // The plan and instance digests can differ across bindings for one target.
@@ -35,7 +35,7 @@ module handoff {
     reserved: false, abandoned: false, mkdir: false, started: false, issued: 0,
     winner: "None", loss: "None", status: "Idle", physical: false,
     takenSerial: 0, takenKey: 0, offerKey: 0, hubCounter: 0, keyHeld: false, sendCut: "None",
-    childResult: "None", pid: 0, birth: 0, waited: "None", elapsed: 0, termSent: false, killSent: false,
+    childFailure: "None", childResult: "None", pid: 0, birth: 0, waited: "None", elapsed: 0, termSent: false, killSent: false,
   }
   action init = all { s' = initial, dispatched' = true, last' = event("init", "", 0, A, "Idle") }
   action physicalStart(serialBefore: int, hubBefore: int): bool = all {
@@ -215,7 +215,7 @@ module handoff {
         else if (cut == "directorySync") s.with("durable", p).with("pending", "None").with("visible", false)
           .with("committed", p == "Acknowledged").with("status", if (p == "Acknowledged") "Committed" else s.status)
         else s.with("pending", "None").with("stop", true).with("blocked", p != "Prepared" or s.visible)
-          .with("status", parentFailure).with("childResult", if (s.physical) failure else "None"),
+          .with("status", parentFailure).with("childFailure", if (s.physical) failure else "None"),
       dispatched' = true,
       last' = event("persist", cut, s.ticket, s.actual, if (cut == "broken") parentFailure else p),
     }
@@ -264,7 +264,7 @@ module handoff {
   action queueFailed: bool = all {
     s.physical, s.phase == "Active", s.sendCut != "None", s.ack == "None", canSend(s),
     s' = s.with("sendCut", "None").with("stop", true).with("status", "Requested")
-      .with("childResult", if (s.sendCut == "Prepared_Ack") "AdmissionInterrupted" else "Indeterminate"),
+      .with("childFailure", if (s.sendCut == "Prepared_Ack") "AdmissionInterrupted" else "Indeterminate"),
     dispatched' = true,
     last' = event("queueFailed", s.sendCut, s.ticket, s.actual, "Requested"),
   }
@@ -379,11 +379,18 @@ module handoff {
         .with("loss", if (kind == "socket") (if (first) "Prepared" else "Start") else kind)
         .with("status", if (s.physical) "Requested"
           else if (kind == "socket" and first) "AdmissionInterrupted" else "Indeterminate")
-        .with("childResult", if (not(s.physical)) "None"
+        .with("childFailure", if (not(s.physical)) "None"
           else if (kind == "socket" and first) "AdmissionInterrupted" else "Indeterminate"),
       dispatched' = true,
       last' = event("loss", kind, s.ticket, s.actual, if (first) "PreparedLost" else "Interrupted"),
     }
+  }
+
+  action observeChildFailure: bool = all {
+    s.physical, s.phase == "Active", s.childFailure != "None", s.childResult == "None",
+    s' = s.with("childResult", s.childFailure),
+    dispatched' = true,
+    last' = event("childFailure", "", s.ticket, s.actual, s.childFailure),
   }
 
   action exit(proof: str): bool = {
@@ -460,7 +467,7 @@ module handoff {
     takeExact(s.serial, 1), allocateTicket, enterKey, queueFailed,
     invalidateExact(s.serial, 1), invalidateExact(s.serial, 2),
     sampleRunningWait(999), sampleRunningWait(1000), sampleRunningWait(1899), sampleRunningWait(1900),
-    beforeQueue("Prepared_Ack"), beforeQueue("Start_Ack"),
+    beforeQueue("Prepared_Ack"), beforeQueue("Start_Ack"), observeChildFailure,
     publish(1), publish(2), publish(SERIAL_MAX), publish(SERIAL_MAX + 1),
     invalidate(1), invalidate(2), take(1), take(2), take(SERIAL_MAX), boundary,
     review(A, "Instance"), review(B, "Concurrent"), review(B, "Reload"), review(A, "Catalog"),
@@ -500,6 +507,7 @@ module handoff {
     s.physical implies ((s.offer == 0) == (s.offerKey == 0)),
     s.physical and s.phase == "Active" implies (s.pid != 0 and s.birth != 0),
     s.physical and s.reaped implies (s.pid == 0 and s.waited == "Exited"),
+    s.childResult != "None" implies (s.physical and s.childResult == s.childFailure),
     s.termSent implies s.elapsed >= 1000,
     s.killSent implies s.elapsed >= 1900,
     s.physical and s.ticket != 0 implies (s.ticket == s.hubCounter and s.takenSerial != 0 and s.takenKey != 0),
@@ -637,7 +645,8 @@ module handoff {
   action exactSpawn = exactEnqueue.then(spawn).then(enterKey)
   run physical_broken_prepare_run = exactSpawn.then(frame("Prepare", 1)).then(write("broken"))
     .expect(safe and s.disk == "Intent" and s.durable == "Intent" and s.ack == "None"
-      and s.status == "Requested" and s.childResult == "AdmissionInterrupted" and s.issued == 0)
+      and s.status == "Requested" and s.childResult == "None" and s.issued == 0)
+    .then(observeChildFailure).expect(safe and s.status == "Requested" and s.childResult == "AdmissionInterrupted")
   action concurrentSpawn = exactTake.then(peer("Confirmed")).then(review(B, "Concurrent"))
     .then(launch(1, "Concurrent")).then(spawn)
   run physical_competitor_before_lock_run = concurrentSpawn.then(competingReserve)
@@ -669,7 +678,8 @@ module handoff {
   run physical_ack_queue_failure_run = concurrentSpawn.then(enterKey)
     .then(frame("Prepare", 1)).then(write("rename")).then(write("directorySync")).then(beforeQueue("Prepared_Ack"))
     .then(queueFailed).expect(safe and s.ack == "None" and s.durable == "Prepared"
-      and s.status == "Requested" and s.childResult == "AdmissionInterrupted" and not(s.reserved))
+      and s.status == "Requested" and s.childResult == "None" and not(s.reserved))
+    .then(observeChildFailure).expect(safe and s.childResult == "AdmissionInterrupted")
   run physical_wait_escalation_run = exactSpawn.then(stop(1)).then(sampleRunningWait(999))
     .expect(safe and not(s.termSent) and not(s.killSent))
     .then(sampleRunningWait(1000)).expect(safe and last.result == "TERM")
