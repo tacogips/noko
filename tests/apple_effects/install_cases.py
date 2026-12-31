@@ -1,8 +1,10 @@
 """Offline acceptance of the standalone Apple helper's operator entry point."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import shlex
 import shutil
@@ -26,6 +28,10 @@ PAYLOAD = b"offline executable payload\n"
 SEAL_BYTES = b"synthetic resource envelope\n"
 TEAM = "FIXTURE123"
 PREFIX = ".noko-apple-install-"
+PYTHON_PIN = "3.13.18"
+PYTHON_EXE = Path("bin/python3.13")
+PYTHON_LIB = Path("lib/libpython3.13.dylib")
+PYTHON_FLAGS = ("-I", "-B", "-S")
 
 # Executed by the copied installer as its three absolute tools. The only real
 # codesign calls in these doubles are read-only checks of known ad-hoc fixtures.
@@ -55,7 +61,9 @@ elif kind == "codesign":
 with (root / "calls.jsonl").open("a") as log:
     print(json.dumps(dict(kind=kind, args=args, phase=phase, pid=os.getpid(), cwd=str(cwd),
                           private_home=os.environ["HOME"] == str(cwd / "tools"), tmp=os.environ["TMPDIR"],
-                          path=os.environ["PATH"], developer=os.environ.get("DEVELOPER_DIR"))), file=log)
+                          path=os.environ["PATH"], developer=os.environ.get("DEVELOPER_DIR"),
+                          python=sys.executable, isolated=sys.flags.isolated, no_site=sys.flags.no_site,
+                          no_bytecode=sys.dont_write_bytecode)), file=log)
 
 def fail():
     print(DIAGNOSTIC, IDENTITY, file=sys.stderr)
@@ -242,20 +250,61 @@ def replace_once(source, original, replacement):
     return source.replace(original, replacement)
 
 
-def snapshot(path):
+def snapshot(path, *, allow_fifo=False):
     """Compare bytes and modes without following symlinks or using installer state."""
     info = path.lstat()
     mode = info.st_mode
     if stat.S_ISLNK(mode):
         return mode, os.readlink(path)
     if stat.S_ISDIR(mode):
-        return mode, {child.name: snapshot(child) for child in sorted(path.iterdir())}
+        return mode, {child.name: snapshot(child, allow_fifo=allow_fifo) for child in sorted(path.iterdir())}
+    if allow_fifo and stat.S_ISFIFO(mode):
+        return mode, None
     require(stat.S_ISREG(mode), f"unexpected file type in {path}")
     return mode, path.read_bytes()
 
 
 def absent(path):
     return not os.path.lexists(path)
+
+
+def runner_python():
+    literal = sys.executable
+    python = Path(literal)
+    require(sys.platform == "darwin" and sys.version_info[:3] == (3, 13, 18)
+            and python.is_absolute() and literal == str(python)
+            and all(part not in (".", "..") for part in literal.split("/"))
+            and not literal.startswith("//")
+            and python.parts[-3:] == (PYTHON_PIN, *PYTHON_EXE.parts),
+            "invoke the trusted project Python by its literal .../3.13.18/bin/python3.13 path")
+    uid = os.geteuid()
+    for parent in reversed(python.parents):
+        info = parent.lstat()
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid in (0, uid) and not info.st_mode & 0o6022,
+                f"unsafe Python runner ancestor: {parent}")
+    prefix = python.parent.parent
+    info = prefix.lstat()
+    require(info.st_uid == uid and stat.S_IMODE(info.st_mode) == 0o700,
+            "the offline Python prefix must be operator-owned and mode 0700")
+    info = python.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_uid in (0, uid) and not info.st_mode & 0o6022
+            and info.st_nlink == 1 and os.access(python, os.X_OK), "unsafe Python runner executable")
+    return python
+
+
+def write_bootstrap_fixture(prefix, script):
+    # This scaffold is deliberately not a Python distribution. Its executable
+    # only records an invocation. The real install cases use the supplied mirror.
+    prefix.mkdir(parents=True, mode=0o700)
+    python = prefix / PYTHON_EXE
+    python.parent.mkdir(mode=0o700)
+    python.write_text(script)
+    python.chmod(0o700)
+    stdlib = prefix / "lib/python3.13"
+    nested = stdlib / "encodings"
+    nested.mkdir(parents=True, mode=0o700)
+    (nested / "__init__.py").write_bytes(b"# inert stdlib marker\n")
+    (prefix / PYTHON_LIB).write_bytes(b"not a dynamic library\n")
 
 
 class Stage:
@@ -267,9 +316,8 @@ class Stage:
         self.bin.mkdir(mode=0o700)
         self.final = self.bin / APP
         self.fixture = fixture
-        self.python = Path(sys.executable).resolve(strict=True)
-        require(sys.platform == "darwin" and sys.version_info[:3] == (3, 13, 18)
-                and self.python.name == "python3.13", "use the trusted project Python 3.13.18")
+        self.python = runner_python()
+        self.python_root = self.python.parent.parent
         for name in ("Info.plist", "entitlements.plist", *SOURCES):
             shutil.copyfile(HELPER / name, self.source / name)
         self.home = self.root / "home"
@@ -289,14 +337,17 @@ SEAL = Path({str(SEAL)!r})
         installer = (HELPER / "install.py").read_text()
         for name, leaf in (("XCODE_SELECT", "xcode-select"), ("XCRUN", "xcrun"), ("CODESIGN", "codesign")):
             tool = self.root / leaf
-            command = shlex.join([str(self.python), "-I", "-B", "-S", str(program), leaf])
+            command = shlex.join([str(self.python), *PYTHON_FLAGS, str(program), leaf])
             tool.write_text(f"#!/bin/sh\nexec {command} \"$@\"\n")
             tool.chmod(0o700)
             installer = replace_once(installer, f'{name} = "/usr/bin/{leaf}"', f"{name} = {str(tool)!r}")
-        stage = (HELPER / "stage.sh").read_text()
-        stage = replace_once(stage, 'python_root="$account_home/.local/share/mise/installs/python/3.13.18"',
-                             f"python_root={shlex.quote(str(self.python.parent.parent))}")
-        (self.source / "stage.sh").write_text(stage)
+        stage = (HELPER / "stage.sh").read_bytes()
+        entry = self.source / "stage.sh"
+        entry.write_bytes(stage)
+        require(entry.read_bytes() == stage, "copied stage.sh differs from the production entry point")
+        (self.root / "bootstrap.json").write_text(json.dumps(dict(
+            python=str(self.python), python_root=str(self.python_root), flags=PYTHON_FLAGS,
+            stage_sha256=hashlib.sha256(stage).hexdigest(), stage_copy_equal=True)) + "\n")
         (self.source / "install.py").write_text(installer)
         publish = (HELPER / "publish.py").read_text()
         if faults:
@@ -305,6 +356,19 @@ SEAL = Path({str(SEAL)!r})
             publish += f"\nfrom pathlib import Path\n_root = Path({str(self.root)!r})\n" + FAULTS
         (self.source / "publish.py").write_text(publish)
         self.source_before = snapshot(self.source)
+
+        # All fallback candidates are inert canaries in the private fixture.
+        self.trap = self.home / "fallback-executed"
+        self.path = self.home / "path"
+        self.path.mkdir(mode=0o700)
+        canary = f"#!/bin/sh\nprintf '%s\\n' fallback > {shlex.quote(str(self.trap))}\nexit 72\n"
+        for leaf in ("python", "python3", "python3.13", "mise", "xcrun", "xcode-select", "codesign"):
+            tool = self.path / leaf
+            tool.write_text(canary)
+            tool.chmod(0o700)
+        self.mise = self.home / ".local/share/mise"
+        decoy = self.mise / "installs/python" / PYTHON_PIN
+        write_bootstrap_fixture(decoy, canary)
 
     def synthetic_host(self):
         host = self.bin / "noko"
@@ -317,13 +381,20 @@ SEAL = Path({str(SEAL)!r})
         (self.root / "config.json").write_text(json.dumps(
             dict(mode=mode, fixture=str(self.fixture) if self.fixture else None)))
 
-    def start(self, mode="success", target=None, identity=IDENTITY):
+    def start(self, mode="success", target=None, identity=IDENTITY, *, stage_args=None, entry=None, trace=False):
         self.configure(mode)
-        env = {"PATH": "/no-interpreter-fallback", "HOME": str(self.home), "TMPDIR": str(self.tmp),
+        env = {"PATH": str(self.path), "HOME": str(self.home), "TMPDIR": str(self.tmp),
                "TMP": str(self.tmp), "TEMP": str(self.tmp), "XDG_CONFIG_HOME": str(self.home / "config"),
                "XDG_DATA_HOME": str(self.home / "data"), "XDG_STATE_HOME": str(self.home / "state"),
-               "XDG_CACHE_HOME": str(self.home / "cache"), "PYTHONPATH": "/no-import-fallback"}
-        return subprocess.Popen(["/bin/sh", self.source / "stage.sh", target or self.bin, identity],
+               "XDG_CACHE_HOME": str(self.home / "cache"), "PYTHONPATH": str(self.path),
+               "PYTHONHOME": str(self.home), "PYTHONUSERBASE": str(self.home),
+               "PYTHONEXECUTABLE": str(self.path / "python3.13"), "MISE_DATA_DIR": str(self.mise),
+               "__PYVENV_LAUNCHER__": str(self.path / "python3.13"), "DEVELOPER_DIR": str(self.path),
+               "NOKO_BOOTSTRAP_ENV_CANARY": "must not reach the interpreter"}
+        if stage_args is None:
+            stage_args = ["--python-root", self.python_root, target or self.bin, identity]
+        shell = ["/bin/sh", "-x"] if trace else ["/bin/sh"]
+        return subprocess.Popen([*shell, entry or self.source / "stage.sh", *stage_args],
                                 cwd=self.root, env=env, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
@@ -365,6 +436,7 @@ SEAL = Path({str(SEAL)!r})
         if diagnostic is not None:
             require(diagnostic.encode() in err, f"{label}: expected {diagnostic!r}, got {err!r}")
         require(all(gone(call["pid"]) for call in self.calls()), f"{label}: tool left running")
+        require(absent(self.trap), f"{label}: used a fallback tool or interpreter")
         require(snapshot(self.source) == self.source_before, f"{label}: private source state changed")
         return out, err
 
@@ -478,6 +550,8 @@ SEAL = Path({str(SEAL)!r})
                     and call["path"] == "/usr/bin:/bin", "uncontrolled tool cwd or environment")
             require(call["developer"] == (None if call["kind"] == "xcode-select" else "/usr"),
                     "developer directory was not pinned")
+            require(call["python"] == str(self.python) and call["isolated"]
+                    and call["no_site"] and call["no_bytecode"], "tool double used the wrong Python or flags")
             if call["phase"] != "--sign-helper":
                 require(call["private_home"], "a read-only tool received non-fixture HOME")
 
@@ -610,6 +684,174 @@ def input_refusals(folder):
         print(f"PASS {mode}", flush=True)
 
 
+def bootstrap_controls(folder):
+    case = InstallCase(folder)
+    fixture = case.root / "bootstrap inputs with spaces"
+    prefix = fixture / PYTHON_PIN
+    probe = case.root / "interpreter-started"
+    probe_env = case.root / "interpreter-env"
+    script = ("#!/bin/sh\n"
+              f'printf "%s\\n" "$0" "$@" > {shlex.quote(str(probe))}\n'
+              f"/usr/bin/env > {shlex.quote(str(probe_env))}\n"
+              "exit 73\n")
+
+    def argv(root):
+        return ["--python-root", root, case.bin, IDENTITY]
+
+    def untouched(label, before):
+        require(not case.calls() and not case.boundaries(), f"{label}: reached developer tools or publication")
+        require(snapshot(case.bin) == before and absent(case.final) and not case.stage_names(),
+                f"{label}: changed the destination")
+        case.unchanged()
+
+    account_root = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".local/share/mise/installs/python" / PYTHON_PIN
+
+    def refuse(label, args, *, entry=None, trace=False):
+        inputs = snapshot(fixture, allow_fifo=True)
+        before = snapshot(case.bin)
+        _, error = case.attempt(label, stage_args=args, entry=entry, trace=trace, status=1)
+        require(any(line.startswith((b"Apple helper installation refused.", b"Usage: "))
+                    for line in error.splitlines()), f"{label}: did not reach a shell refusal")
+        require(absent(probe) and absent(probe_env), f"{label}: started an interpreter")
+        require(snapshot(fixture, allow_fifo=True) == inputs, f"{label}: changed bootstrap inputs")
+        untouched(label, before)
+        if not trace:
+            print(f"PASS {label}", flush=True)
+        return error
+
+    write_bootstrap_fixture(prefix, script)
+    before = snapshot(case.bin)
+    inputs = snapshot(fixture)
+    # A positive probe makes the invocation marker meaningful and observes the
+    # shell handoff before Python can interpret or strip any environment keys.
+    case.attempt("isolated bootstrap handoff", stage_args=argv(prefix), status=73)
+    observed = probe.read_text().splitlines()
+    require(observed == [str(prefix / PYTHON_EXE), *PYTHON_FLAGS,
+                         str(case.source / "install.py"), str(case.bin), IDENTITY],
+            "bootstrap changed the executable, flags or installer operands")
+    seen = dict(line.split("=", 1) for line in probe_env.read_text().splitlines())
+    # /bin/sh may export its own process bookkeeping while starting the probe.
+    require({key: value for key, value in seen.items() if key not in ("PWD", "SHLVL", "_")} == {"LC_ALL": "C"},
+            "bootstrap did not clear the inherited environment")
+    untouched("isolated bootstrap handoff", before)
+    require(snapshot(fixture) == inputs, "bootstrap probe changed its input tree")
+    (case.root / "handoff.json").write_text(json.dumps(dict(
+        argv=[*observed[:-1], "[identity]"], environment=seen, exit=73)) + "\n")
+    probe.unlink()
+    probe_env.unlink()
+    print("PASS isolated bootstrap handoff with spaces", flush=True)
+
+    # A missing adjacent installer stops the real legacy shell path before it
+    # can run anything from the operator's account installation.
+    legacy = fixture / "legacy/stage.sh"
+    legacy.parent.mkdir(mode=0o700)
+    shutil.copyfile(case.source / "stage.sh", legacy)
+    def selected_account(error):
+        assignments = {token.partition("=")[2] for line in os.fsdecode(error).splitlines() if line.startswith("+ ")
+                       for token in shlex.split(line[2:]) if "=" in token}
+        return str(account_root) in assignments or str(account_root / PYTHON_EXE) in assignments
+
+    error = refuse("legacy account selection", [case.bin, IDENTITY], entry=legacy, trace=True)
+    require(selected_account(error),
+            "legacy bootstrap did not select the account database's pinned runtime")
+    print("PASS legacy account selection", flush=True)
+
+    # Use a public dummy operand for the trace because sh -x can echo argv.
+    error = refuse("explicit bootstrap does not retry the account runtime",
+                   [*argv(fixture / "missing" / PYTHON_PIN)[:-1], "offline routing probe"], trace=True)
+    require(not selected_account(error), "explicit bootstrap retried the account database runtime")
+    print("PASS explicit bootstrap does not retry the account runtime", flush=True)
+
+    for label, args in (
+        ("bootstrap no arguments", []),
+        ("bootstrap one argument", ["--python-root"]),
+        ("bootstrap three arguments", argv(prefix)[:-1]),
+        ("bootstrap five arguments", [*argv(prefix), "extra"]),
+        ("bootstrap unknown option", ["--python-prefix", *argv(prefix)[1:]]),
+        ("bootstrap option after operands", [case.bin, IDENTITY, "--python-root", prefix]),
+        ("bootstrap empty prefix", argv("")),
+        ("bootstrap relative prefix", argv(prefix.relative_to(case.root))),
+        ("bootstrap traversal", argv(f"{prefix}/../{PYTHON_PIN}")),
+        ("bootstrap dot component", argv(f"{prefix.parent}/./{PYTHON_PIN}")),
+        ("bootstrap repeated slash", argv(f"{prefix.parent}//{PYTHON_PIN}")),
+        ("bootstrap trailing slash", argv(f"{prefix}/")),
+    ):
+        refuse(label, args)
+
+    wrong = prefix.with_name("3.13.17")
+    prefix.rename(wrong)
+    refuse("bootstrap wrong pin", argv(wrong))
+    wrong.rename(prefix)
+    linked = fixture / "linked parent"
+    linked.symlink_to(fixture)
+    refuse("bootstrap linked parent", argv(linked / PYTHON_PIN))
+    linked.unlink()
+    linked.mkdir(mode=0o700)
+    linked_prefix = linked / PYTHON_PIN
+    linked_prefix.symlink_to(prefix)
+    refuse("bootstrap linked prefix", argv(linked_prefix))
+    fixture.chmod(0o720)
+    refuse("bootstrap writable parent", argv(prefix))
+    fixture.chmod(0o700)
+    prefix.chmod(0o755)
+    refuse("bootstrap prefix mode is not 0700", argv(prefix))
+    prefix.chmod(0o700)
+
+    python = prefix / PYTHON_EXE
+    library = prefix / PYTHON_LIB
+    nested = prefix / "lib/python3.13/encodings/__init__.py"
+    for label, path, mode in (
+        ("bootstrap executable has no execute bit", python, 0o600),
+        ("bootstrap writable executable", python, 0o720),
+        ("bootstrap writable dylib", library, 0o664),
+        ("bootstrap writable nested stdlib", nested, 0o664),
+    ):
+        original = stat.S_IMODE(path.stat().st_mode)
+        path.chmod(mode)
+        refuse(label, argv(prefix))
+        path.chmod(original)
+
+    for path in (python, library, nested):
+        original = path.with_name(path.name + ".saved")
+        path.rename(original)
+        if path != nested:
+            refuse(f"bootstrap missing {path.name}", argv(prefix))
+        path.symlink_to(original)
+        refuse(f"bootstrap linked {path.name}", argv(prefix))
+        path.unlink()
+        os.link(original, path)
+        refuse(f"bootstrap multiply linked {path.name}", argv(prefix))
+        path.unlink()
+        original.rename(path)
+    stdlib = prefix / "lib/python3.13"
+    original = stdlib.with_name("stdlib.saved")
+    stdlib.rename(original)
+    refuse("bootstrap missing standard library", argv(prefix))
+    original.rename(stdlib)
+
+    zip_file = prefix / "lib/python313.zip"
+    zip_file.touch(mode=0o664)
+    zip_file.chmod(0o664)
+    refuse("bootstrap writable zip", argv(prefix))
+    zip_file.unlink()
+    zip_file.symlink_to("missing-zip")
+    refuse("bootstrap dangling zip", argv(prefix))
+    zip_file.unlink()
+    fifo = prefix / "bin/special"
+    os.mkfifo(fifo, mode=0o600)
+    refuse("bootstrap special file outside stdlib", argv(prefix))
+    fifo.unlink()
+    for redirect in ("pyvenv.cfg", "bin/pyvenv.cfg", "bin/python3.13._pth",
+                     "lib/libpython3.13._pth", "bin/pybuilddir.txt"):
+        path = prefix / redirect
+        path.write_text("redirect-canary\n")
+        refuse(f"bootstrap startup redirect {redirect}", argv(prefix))
+        path.unlink()
+        path.symlink_to("missing-redirect")
+        refuse(f"bootstrap dangling startup redirect {redirect}", argv(prefix))
+        path.unlink()
+
+
 def boundaries(folder):
     for mode in ("before", "after"):
         case = InstallCase(folder / mode)
@@ -712,6 +954,7 @@ def main():
     options = parser.parse_args()
     os.umask(0o022)
     folder = absolute_private(options.directory)
+    bootstrap_controls(folder / "bootstrap")
     tool_failures(folder)
     input_refusals(folder)
     boundaries(folder)
