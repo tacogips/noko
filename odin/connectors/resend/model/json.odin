@@ -33,14 +33,16 @@ close :: proc(doc: ^Document) {
 
 @(private)
 valid_tokens :: proc(text: string) -> bool {
-	if strings.has_prefix(text, "\ufeff") {return false}
+	// The tokenizer also treats a raw NUL as EOF. JSON permits it only escaped.
+	if strings.has_prefix(text, "\ufeff") || strings.index_byte(text, 0) >= 0 {return false}
 	tokenizer := json.make_tokenizer(text, .JSON, true)
 	depth := 0
 	for {
 		token, err := json.get_token(&tokenizer)
+		// The tokenizer reports ordinary end of input in both return values.
+		if token.kind == .EOF {return err == .EOF && depth == 0}
 		if err != nil {return false}
 		#partial switch token.kind {
-		case .EOF: return depth == 0
 		case .Open_Brace, .Open_Bracket:
 			depth += 1
 			if depth > 32 {return false}
