@@ -176,6 +176,12 @@ parse :: proc(argv: []string, allocator: mem.Allocator) -> (Command, bool) {
 	if !args_ok || !select_ok {return {}, false}
 	cmd.operands = {id, spec.arguments(id, values), selected, u32(timeout), args[.Correlation]}
 	if spec.validate(id, cmd.operands) != .Valid {return {}, false}
+	if spec.single_request(id) {
+		host := spec.ORIGIN if cmd.origin == .X else spec.LEGACY_ORIGIN
+		wire, valid := build_wire(cmd.operands, host, "1" if requires_reader else "", allocator)
+		if !valid {return {}, false}
+		if _, sealed := soc.wire_digest(&wire); !sealed {return {}, false}
+	}
 	return cmd, true
 }
 

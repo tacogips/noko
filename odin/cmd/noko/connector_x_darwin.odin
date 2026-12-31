@@ -1,0 +1,164 @@
+package main
+
+import "core:mem"
+import "core:fmt"
+import "core:os"
+import "core:strings"
+import "core:sys/posix"
+import "core:time"
+import "../../approot"
+import auth "../../connectors/auth"
+import sa "../../connectors/socialauth"
+import soc "../../connectors/soceffects"
+import "../../connectors/x"
+import xs "../../connectors/x/spec"
+import "../../connectors/transport"
+import "../../pdfcli"
+
+@(private)
+X_CLI_Host :: struct {
+	credentials: auth.Store,
+	account: sa.Env,
+	effects: x.Environment,
+	dir: posix.FD,
+	key: soc.Digest,
+}
+
+@(private)
+x_cli_active :: proc(_: rawptr) -> bool {return !transport.cancelled(&service_cancel)}
+
+@(private)
+x_cli_now :: proc(_: rawptr) -> i64 {return time.time_to_unix(time.now())}
+
+@(private)
+x_cli_open :: proc(host: ^X_CLI_Host, timeout_ms: u32, origin: sa.Origin, credential: sa.Credential_Kind,
+                   effects, create: bool, allocator: mem.Allocator) -> bool {
+	host.dir = -1
+	home := os.get_env("HOME", allocator)
+	root_buf: [approot.MAX_PATH]u8
+	root, located := approot.locate(home, .App, root_buf[:])
+	if !located {return false}
+	credentials, joined := strings.concatenate({root, "/credentials"}, allocator)
+	if joined != nil {return false}
+	st: auth.Status
+	host.credentials, st = auth.open(credentials, false)
+	if st != .Ok {return false}
+	deadline := time.tick_add(time.tick_now(), time.Duration(timeout_ms) * time.Millisecond)
+	host.account = {store = &host.credentials, owner = "local", catalog = x.catalog, scopes_allow = x.scopes_allow,
+		now = x_cli_now, gate = {live = x_cli_active, active = x_cli_active, deadline = deadline}}
+	host.effects = {account = &host.account, origin = origin, credential = credential,
+		effects = {dir = -1, cancel = &service_cancel, deadline = deadline, live = x_cli_active, wall_seconds = x_cli_now}}
+	if effects {
+		dir, opened := approot.open(home, .App, false)
+		if opened != .Ready {return false}
+		host.dir = posix.FD(dir)
+		if !x.open_key(host.dir, create, &host.key) {return false}
+		host.effects.effects.dir = host.dir
+		host.effects.effects.key = &host.key
+	}
+	return true
+}
+
+@(private)
+x_cli_close :: proc(host: ^X_CLI_Host) -> bool {
+	auth.close(&host.credentials)
+	closed := host.dir < 0 || posix.close(host.dir) == .OK
+	mem.zero_explicit(&host.key, size_of(host.key))
+	host.dir = -1
+	return closed
+}
+
+@(private)
+x_connector_help :: proc(args: []string) -> (int, bool) {
+	if len(args) < 3 || args[0] != "x" {return 0, false}
+	if args[1] == "auth" {return help_write(sa.Auth_Help), true}
+	if args[1] == "capabilities" && len(args) == 4 && args[2] == "list" {
+		return help_write("capabilities list prints the native operation names\n"), true
+	}
+	if args[1] == "version" {return help_write("version prints the native X interface version\n"), true}
+	if args[1] == "health" {return help_write("health validates the local X operation table\n"), true}
+	return 0, false
+}
+
+@(private)
+x_connector_run :: proc(args: []string) -> (int, bool) {
+	if len(args) == 0 || args[0] != "x" {return 0, false}
+	if len(args) == 2 {
+		switch args[1] {
+		case "version": return help_write("x native v1\n"), true
+		case "health":
+			if xs.table_valid() {return help_write("x local operation table valid\n"), true}
+			return service_error("noko: x: invalid operation table\n", 1), true
+		}
+	}
+	if len(args) == 3 && args[1] == "capabilities" && args[2] == "list" {
+		for id in xs.ID {
+			if xs.routable(id) && (!pdfcli.write_all(.Out, xs.get(id).name) || !pdfcli.write_all(.Out, "\n")) {return 1, true}
+		}
+		return 0, true
+	}
+	if len(args) > 1 && args[1] == "auth" {return x_connector_auth(args[2:]), true}
+	scratch: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&scratch)
+	defer mem.dynamic_arena_destroy(&scratch)
+	allocator := mem.dynamic_arena_allocator(&scratch)
+	command, parsed := x.parse(args[1:], allocator)
+	if !parsed {return service_error("noko: x: invalid operation, operands or grant\n", 2), true}
+	posix.signal(.SIGINT, service_stop)
+	posix.signal(.SIGTERM, service_stop)
+	host: X_CLI_Host
+	timeout := command.operands.timeout_ms if command.verb != .Status else 30000
+	streaming := xs.get(command.id).effect == .Stream
+	if streaming {timeout = 1000 * x.stream_duration(command)}
+	opened := x_cli_open(&host, timeout, command.origin, command.credential,
+		command.verb != .Read, command.verb == .Plan, allocator)
+	if !opened {
+		_ = x_cli_close(&host)
+		return service_error("noko: x: private account or journal unavailable\n", 1), true
+	}
+	if streaming {
+		code, result := x.stream(&host.effects, command, nil, proc(_: rawptr, selected: string) -> bool {
+			return pdfcli.write_all(.Out, selected) && pdfcli.write_all(.Out, "\n")
+		}, context.allocator)
+		if !x_cli_close(&host) {return 1, true}
+		text: [128]u8
+		if !pdfcli.write_all(.Err, fmt.bprintf(text[:], "noko: x stream ended with %v after %d events\n", result.reason, result.count)) {
+			return 1, true
+		}
+		return code, true
+	}
+	out, err := make([]u8, xs.MAX_JSON_BYTES + 512, allocator)
+	if err != nil {
+		_ = x_cli_close(&host)
+		return 1, true
+	}
+	code, result := x.execute(&host.effects, command, out, context.allocator)
+	if !x_cli_close(&host) {return service_error("noko: x: private journal close failed\n", 1), true}
+	if result.written == 0 {return service_error("noko: x: operation did not complete\n", code), true}
+	text := out[:result.written]
+	if !pdfcli.write_all(.Out, string(text)) ||
+	   (text[len(text)-1] != '\n' && !pdfcli.write_all(.Out, "\n")) {return 1, true}
+	return code, true
+}
+
+@(private)
+x_connector_auth :: proc(args: []string) -> int {
+	command, parsed := sa.parse_auth(.X, args)
+	if !parsed {return service_error("noko: x: invalid account arguments\n", 2)}
+	if command.verb == .Help {return help_write(sa.Auth_Help)}
+	scratch: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&scratch)
+	defer mem.dynamic_arena_destroy(&scratch)
+	posix.signal(.SIGINT, service_stop)
+	posix.signal(.SIGTERM, service_stop)
+	host: X_CLI_Host
+	if !x_cli_open(&host, 30000, .X, .Bearer, false, false, mem.dynamic_arena_allocator(&scratch)) {
+		_ = x_cli_close(&host)
+		return service_error("noko: x: private account unavailable\n", 1)
+	}
+	out: [1024]u8
+	code, n := sa.run_auth(&host.account, .X, args, out[:])
+	if !x_cli_close(&host) {return 1}
+	if n != 0 && !pdfcli.write_all(.Out, string(out[:n])) {return 1}
+	return code
+}
