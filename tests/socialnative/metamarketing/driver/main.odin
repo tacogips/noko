@@ -71,15 +71,17 @@ seed :: proc(env: ^social.Env, file_root: string) {
         return wanted.issuer == spec.ORIGIN && wanted.subject == "123" && wanted.client == "456" &&
                kind == .Bearer && secret.expose(received) == "synthetic-token" && expiry == 0
     }
-    targets := []string{"", "123", "act_123/campaigns", "act_123/456", "me/adaccounts"}
+    // The policy encoder requires bytewise lexical order.
+    targets := []string{"", "123", "act_123", "act_123/456", "act_123/campaigns", "me/adaccounts"}
     roots := []string{"", file_root}
     for role in ([?]spec.Role{.Reader, .Writer, .Deleter}) {
         alias := "fr" if role == .Reader else "fw" if role == .Writer else "fd"
         scopes := "ads_read" if role == .Reader else "ads_management"
-        rights: [8]social.Right
+        rights: [16]social.Right
         n := 0
         for id in ([?]spec.ID{.Campaigns_List, .Campaign_Delete, .Campaign_Create,
-                              .Accounts_List, .Graph_Collect, .Graph_Get, .Plan_Apply}) {
+                              .Accounts_List, .Graph_Collect, .Graph_Get, .Plan_Apply,
+                              .Ad_Set_Delete, .Ad_Delete, .Creative_Delete, .Generic_Delete}) {
             row := spec.get(id)
             if row.role != role {continue}
             // Keep the insertion order lexical for the canonical policy.
@@ -97,7 +99,7 @@ seed :: proc(env: ^social.Env, file_root: string) {
             limits = {request_bytes = spec.MAX_PLAN_BYTES, response_bytes = spec.MAX_COLLECT_BYTES,
                       file_bytes = spec.MAX_PLAN_BYTES, requests = 3000, seconds = 120}}
         _, status := social.login(env, p, {subject = "123", scopes = scopes, client_id = "456", access = token}, {})
-        if status != .Ok {fail(fmt.tprintf("fixture login: %v", status))}
+        if status != .Ok {fail(fmt.tprintf("fixture login for %s: %v", alias, status))}
     }
 }
 
@@ -139,6 +141,8 @@ main :: proc() {
     fixture := Fixture{broker_dir = broker_dir, fault = os.args[4], now = 1000}
     if fixture.fault == "expired" {fixture.now += 300}
     if fixture.fault == "rollback" {fixture.now -= 1}
+    if fixture.fault == "plan-age-900" {fixture.now += 900}
+    if fixture.fault == "plan-age-901" {fixture.now += 901}
     account_store, opened := auth.open(credential_root, os.args[5] == "seed")
     if opened != .Ok {fail("fixture store")}
     defer auth.close(&account_store)

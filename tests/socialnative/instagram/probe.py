@@ -4,6 +4,8 @@ import argparse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 from pathlib import Path
+import os
+import socket
 import ssl
 import subprocess
 from tempfile import TemporaryDirectory
@@ -21,7 +23,10 @@ class Peer(BaseHTTPRequestHandler):
 
     def exchange(self):
         path = urlsplit(self.path)
-        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        length = int(self.headers.get("Content-Length", 0))
+        assert 0 <= length <= 65537, length
+        body = self.rfile.read(length)
+        assert len(body) == length
         self.server.calls.append((self.command, self.headers["Host"], path.path,
                                   parse_qs(path.query), body, self.headers["Authorization"],
                                   self.headers.get("offset"), self.headers.get("file_size")))
@@ -31,12 +36,17 @@ class Peer(BaseHTTPRequestHandler):
             "/v26.0/15": {"messages": {"data": [{"id": "message"}],
                                       "paging": {"cursors": {"after": "later"},
                                                  "next": "https://untrusted.invalid"}}},
-            "/v26.0/123": {"business_discovery": {"id": "123", "username": "fixture"}},
+            "/v26.0/123": {"id": "123", "username": "fixture",
+                          "business_discovery": {"id": "123", "username": "fixture"}},
             "/ig-api-upload/v26.0/456": {"success": True},
             "/ig-api-upload/v26.0/654": {"success": True},
             "/v26.0/123/media_publish": {"id": "789"},
             "/v26.0/123/subscribed_apps": {"success": True},
         }
+        if path.path == "/v26.0/123/media_publish" and self.server.drop_publish:
+            self.connection.shutdown(socket.SHUT_RDWR)
+            self.close_connection = True
+            return
         payload = json.dumps(records[path.path]).encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(payload)))
@@ -55,18 +65,21 @@ SESSION = "https://rupload.facebook.com/ig-api-upload/v26.0/456"
 
 
 def exercise(driver, root, cert, server):
-    journal = root / "journal"
-    journal.mkdir(mode=0o700)
-    files = {
+    def switch_journal(name, video=b"abcdefgh"):
+        directory = root / name
+        directory.mkdir(mode=0o700)
+        for leaf, contents in {
         "create.json": b'{"media_type":"REELS","upload_type":"resumable"}',
-        "video": b"abcdefgh",
+        "video": video,
         "offset-video": b"abcdefgh",
         "publish.json": b'{"creation_id":"456"}',
-    }
-    for name, contents in files.items():
-        path = journal / name
-        path.write_bytes(contents)
-        path.chmod(0o600)
+        }.items():
+            fd = os.open(directory / leaf, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as output:
+                output.write(contents)
+        return directory
+
+    journal = switch_journal("journal")
 
     def invoke(op, *args, account="iw", login="instagram", fault="none"):
         process = subprocess.run(
@@ -88,6 +101,9 @@ def exercise(driver, root, cert, server):
 
     for account, login, expected in (("fb", "facebook", "graph.facebook.com"),
                                      ("ir", "instagram", "graph.instagram.com")):
+        code, value = invoke("account.get", account=account, login=login)
+        assert code == "0 Complete" and value["data"]["username"] == "fixture", (code, value)
+        assert server.calls[-1][:3] == ("GET", expected, "/v26.0/123")
         code, value = invoke("media.list", "--limit", "2", account=account, login=login)
         assert code == "0 Complete" and value["data"] == [{"id": "7"}], (code, value)
         assert server.calls[-1][:5] == ("GET", expected, "/v26.0/123/media", {
@@ -120,11 +136,24 @@ def exercise(driver, root, cert, server):
     swapped_container = [("457" if item == "456" else item) for item in upload]
     assert not invoke("upload", *swapped_container, *apply_args(approved_upload))[0].startswith("0 ")
     assert not invoke("upload", *upload, *apply_args(approved_upload), login="facebook")[0].startswith("0 ")
+    for flag, replacement in (
+        ("--uri", "https://rupload.facebook.com/ig-api-upload/v26.0/457"),
+        ("--upload-account", "ir"), ("--reader-account", "ir"),
+        ("--predecessor", "12" * 16), ("--offset", "8"), ("--offset", "9"),
+    ):
+        changed = upload[:]
+        changed[changed.index(flag) + 1] = replacement
+        assert not invoke("upload", *changed, *apply_args(approved_upload))[0].startswith("0 "), flag
     assert len(server.calls) == before
     (journal / "video").write_bytes(b"ABCDEFGH")
     assert not invoke("upload", *upload, *apply_args(approved_upload))[0].startswith("0 ")
     assert len(server.calls) == before
-    (journal / "video").write_bytes(files["video"])
+    replacement = journal / "replacement"
+    replacement.write_bytes(b"abcdefgh")
+    replacement.chmod(0o600)
+    replacement.replace(journal / "video")
+    assert not invoke("upload", *upload, *apply_args(approved_upload))[0].startswith("0 ")
+    assert len(server.calls) == before
     approved_upload = preview("upload", upload)
     code, value = invoke("upload", *upload, *apply_args(approved_upload))
     assert code == "0 Complete" and value["acknowledged"] == 8, (code, value)
@@ -148,7 +177,9 @@ def exercise(driver, root, cert, server):
                "--reader-grant", "upload"]
     approved_publish = preview("publish.publish", publish)
     before = len(server.calls)
-    code, _ = invoke("publish.publish", *publish, *apply_args(approved_publish), fault="lost")
+    server.drop_publish = True
+    code, _ = invoke("publish.publish", *publish, *apply_args(approved_publish))
+    server.drop_publish = False
     assert code.endswith(" Unknown") and len(server.calls) == before + 1
     assert server.calls[-1][4] == b"creation_id=456"
     code, _ = invoke("publish.publish", "--status", approved_publish["intent"])
@@ -162,16 +193,50 @@ def exercise(driver, root, cert, server):
     code, _ = invoke("subscriptions.subscribe", *subscription, *apply_args(approved_subscription),
                      account="ir")
     assert not code.startswith("0 ") and len(server.calls) == before
+    assert invoke("subscriptions.subscribe", *subscription,
+                  *apply_args(approved_subscription)[:-1])[0] == "2 Invalid"
+    assert len(server.calls) == before
     code, value = invoke("subscriptions.subscribe", *subscription, *apply_args(approved_subscription))
     assert code == "0 Complete" and value["durable"], (code, value)
     assert server.calls[-1][2:5] == ("/v26.0/123/subscribed_apps", {}, b"subscribed_fields=comments%2Cstory_insights")
+    assert len(server.calls) == before + 1
+    delete = preview("subscriptions.delete", [])
+    assert len(server.calls) == before + 1
+    result = invoke("subscriptions.delete", *apply_args(delete))
+    assert result[0] == "0 Complete" and result[1]["durable"], result
+    assert server.calls[-1][:5] == ("DELETE", "graph.instagram.com", "/v26.0/123/subscribed_apps", {}, b"")
+    assert invoke("subscriptions.delete", *apply_args(delete)) == result
+    assert len(server.calls) == before + 2
+
+    for length in (65536, 65537):
+        video = b"x" * (length - 1) + b"y"
+        journal = switch_journal(f"complete-{length}", video)
+        created = preview("publish.create", create)
+        assert invoke("publish.create", *create, *apply_args(created))[0] == "0 Complete"
+        fresh_upload = upload[:]
+        fresh_upload[fresh_upload.index("--predecessor") + 1] = created["intent"]
+        uploaded = preview("upload", fresh_upload)
+        code, result = invoke("upload", *fresh_upload, *apply_args(uploaded))
+        assert code == "0 Complete" and result["acknowledged"] == length, (length, code, result)
+        assert server.calls[-1][4:] == (video, "OAuth synthetic-upload", "0", str(length))
+        fresh_publish = publish[:]
+        fresh_publish[fresh_publish.index("--predecessor") + 1] = uploaded["intent"]
+        published = preview("publish.publish", fresh_publish)
+        before = len(server.calls)
+        code, result = invoke("publish.publish", *fresh_publish, *apply_args(published))
+        assert code == "0 Complete" and result["durable"] and result["correlation"] == "789"
+        assert server.calls[-1][:5] == ("POST", "graph.instagram.com", "/v26.0/123/media_publish",
+                                        {}, b"creation_id=456")
+        assert invoke("publish.publish", "--status", published["intent"])[0] == "0 Complete"
+        assert len(server.calls) == before + 1
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("driver", type=Path)
+    parser.add_argument("--work-root", type=Path)
     args = parser.parse_args()
-    with TemporaryDirectory(prefix="noko-instagram-") as directory:
+    with TemporaryDirectory(prefix="noko-instagram-", dir=args.work_root) as directory:
         root = Path(directory).resolve()
         ca, key = root / "peer.pem", root / "peer.key"
         subprocess.run(
@@ -185,6 +250,7 @@ def main():
         with HTTPServer(("127.0.0.1", 0), Peer) as server:
             server.socket = tls.wrap_socket(server.socket, server_side=True)
             server.calls = []
+            server.drop_publish = False
             owner = Thread(target=server.serve_forever)
             owner.start()
             try:

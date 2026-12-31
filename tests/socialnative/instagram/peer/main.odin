@@ -95,9 +95,9 @@ main :: proc() {
   }},
  }
  account(&env, "fb", "synthetic-facebook", "instagram_basic instagram_manage_messages pages_manage_metadata",
-  .Instagram_Facebook_Reader, .Facebook, {.Media_List, .Messages_List, .OEmbed}, os.args[1])
+  .Instagram_Facebook_Reader, .Facebook, {.Account, .Media_List, .Messages_List, .OEmbed}, os.args[1])
  account(&env, "ir", "synthetic-reader", "instagram_business_basic",
-  .Instagram_Reader, .Instagram, {.Media_List, .Business_Discovery, .OEmbed}, os.args[1])
+  .Instagram_Reader, .Instagram, {.Account, .Media_List, .Business_Discovery, .OEmbed}, os.args[1])
  account(&env, "iw", "synthetic-writer",
   "instagram_business_basic instagram_business_content_publish instagram_business_manage_messages",
   .Instagram_Writer, .Instagram, {.Create, .Publish, .Upload, .Subscribe, .Unsubscribe}, os.args[1])

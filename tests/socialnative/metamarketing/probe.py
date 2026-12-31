@@ -12,7 +12,7 @@ import tempfile
 from threading import Lock, Thread
 
 
-OPERATIONS = (
+HISTORICAL_OPERATIONS = (
     "ads.ad-accounts.list", "ads.ad-accounts.get",
     "ads.campaigns.list", "ads.campaigns.get", "ads.ad-sets.list", "ads.ad-sets.get",
     "ads.ads.list", "ads.ads.get", "ads.ad-creatives.list", "ads.ad-creatives.get",
@@ -22,6 +22,7 @@ OPERATIONS = (
     "generic.write", "graph.post", "plan.apply", "ads.campaign.delete",
     "ads.adset.delete", "ads.ad.delete", "ads.adcreative.delete", "generic.delete",
 )
+OPERATIONS = (*HISTORICAL_OPERATIONS, "plan.reconcile")
 PAUSED = '{"status":"PAUSED"}'
 CAMPAIGN = ("ads.campaign.create", "--account", "fw", "--grant", "ads.campaign.create",
             "--target-account", "act_123", "--body", PAUSED)
@@ -34,6 +35,13 @@ COLLECT = ("graph.collect", "--account", "fr", "--grant", "graph.collect",
            "--max-pages", "2", "--max-items", "10", "--max-bytes", "65536")
 DELETE = ("ads", "campaigns", "delete", "--account", "fd", "--grant",
           "ads.campaign.delete", "--id", "123")
+DELETIONS = (
+    ("ads.campaign.delete", ("ads", "campaigns", "delete"), "ads.campaigns.delete"),
+    ("ads.adset.delete", ("ads", "ad-sets", "delete"), "ads.ad-sets.delete"),
+    ("ads.ad.delete", ("ads", "ads", "delete"), "ads.ads.delete"),
+    ("ads.adcreative.delete", ("ads", "ad-creatives", "delete"), "ads.ad-creatives.delete"),
+    ("generic.delete", ("graph", "delete"), "graph.delete"),
+)
 FIRST_PAGE = "/v25.0/act_123/campaigns?fields=id%2Cname"
 SECOND_PAGE = "/v25.0/act_123/campaigns?after=two&fields=id%2Cname"
 
@@ -84,6 +92,9 @@ class Peer(BaseHTTPRequestHandler):
             reply = b'{"data":[{"id":"2","name":"synthetic-token"}]}'
         elif config == "wrong-next":
             reply = b'{"data":[],"paging":{"next":"https://graph.facebook.com/v25.0/123?after=two"}}'
+        elif config == "wrong-origin":
+            reply = (b'{"data":[],"paging":{"next":"https://synthetic.invalid/v25.0/'
+                     b'act_123/campaigns?after=two"}}')
         elif config == "next-token":
             reply = (b'{"data":[],"paging":{"next":"https://graph.facebook.com/v25.0/'
                      b'act_123/campaigns?after=two&access_token=hidden"}}')
@@ -144,6 +155,7 @@ def exercise(driver, root, ca, server):
 
     discovered = subprocess.run([driver, "discover"], check=True, capture_output=True,
                                 text=True, timeout=10).stdout.splitlines()
+    assert tuple(discovered[:29]) == HISTORICAL_OPERATIONS, discovered
     assert tuple(discovered) == OPERATIONS, discovered
     assert invoke(fixture("broker"), "broker-check") == ["broker verified"]
 
@@ -173,12 +185,19 @@ def exercise(driver, root, ca, server):
     assert result["items"] == [{"id": "1", "Client-Secret": "[REDACTED]"},
                                {"id": "2", "name": "[REDACTED]"}], result
     observe([("GET", FIRST_PAGE, b""), ("GET", SECOND_PAGE, b"")])
-    for invalid in ("duplicate", "wrong-next", "next-token"):
+    for invalid in ("duplicate", "wrong-next", "wrong-origin", "next-token"):
         server.config = invalid
         response = invoke(reads, *COLLECT)
         assert response == ["Partial"], (invalid, response)
         observe([("GET", "/v25.0/act_123/campaigns", b"")])
     server.config = "plain"
+    for flag, ceiling in (("--max-pages", 1000), ("--max-items", 1000000), ("--max-bytes", 67108864)):
+        at = COLLECT.index(flag) + 1
+        maximum = (*COLLECT[:at], str(ceiling), *COLLECT[at+1:])
+        assert invoke(reads, *maximum)[0] == "Complete"
+        observe([("GET", "/v25.0/act_123/campaigns", b"")])
+        assert invoke(reads, *COLLECT[:at], str(ceiling + 1), *COLLECT[at+1:]) == ["Invalid"]
+        observe([])
 
     plans = fixture("offline-plan")
     command = ("graph", "post", "--account", "offline", "--grant", "graph.post",
@@ -198,6 +217,10 @@ def exercise(driver, root, ca, server):
     file_apply = ("plan.apply", "--account", "fw", "--grant", "plan.apply",
                   "--target-account", "act_123", "--api-version", "v25.0",
                   "--input", "pause.json", "--read-grant", "pause.json")
+    assert invoke(plans, *file_apply, "--plan", fault="rollback") == ["Denied"]
+    assert invoke(plans, *file_apply, "--plan", fault="plan-age-900")[0] == "Complete"
+    assert invoke(plans, *file_apply, "--plan", fault="plan-age-901") == ["Denied"]
+    observe([])
     approval = approve(plans, file_apply)
     payload = plans / "files" / "pause.json"
     payload.write_bytes(snapshot.replace(b"PAUSED", b"ACTIVE"))
@@ -251,6 +274,31 @@ def exercise(driver, root, ca, server):
     assert launch(deleter, permit, DELETE, ("--confirm-id", "123"))[0] == "Complete"
     assert launch(deleter, permit, DELETE, ("--confirm-id", "123"))[0] == "Complete"
     observe([("DELETE", "/v25.0/123", b"")])
+
+    for grant, words, dotted in DELETIONS:
+        generic = grant == "generic.delete"
+        target = ("--api-version", "v25.0", "--path", "123") if generic else ("--id", "123")
+        echo = "--confirm-path" if generic else "--confirm-id"
+        for number, selector in enumerate(((grant,), words, (dotted,))):
+            area = fixture(f"{grant}-{number}")
+            base = (*selector, "--account", "fd", "--grant", grant)
+            command = (*base, *target)
+            permit = approve(area, command)
+            observe([])
+            for wrong_grant in (dotted, "", "*", "instagram.upload",
+                                *(other for other, _, _ in DELETIONS if other != grant)):
+                assert invoke(area, *base[:-1], wrong_grant, *target, "--plan") == ["Invalid"]
+            for malformed in ((*command, "--grant", grant), (*command, "--surplus", "123"),
+                              (*command, "--apply", permit["intent"]), (*selector, *base[len(selector):-2], *target)):
+                assert invoke(area, *malformed, "--plan") == ["Invalid"]
+            wrong_alias = (*selector, "--account", "fw", "--grant", grant, *target)
+            assert invoke(area, *wrong_alias, "--plan") == ["Denied"]
+            assert launch(area, permit, command, (echo, "456")) == ["Invalid"]
+            observe([])
+            assert launch(area, permit, command, (echo, "123"))[0] == "Complete"
+            assert launch(area, permit, command, (echo, "123"))[0] == "Complete"
+            assert status(area, permit, base)[0] == "Complete"
+            observe([("DELETE", "/v25.0/123", b"")])
 
     for proof_kind, expected in (("effect", "Complete"), ("no-effect", "Unsent")):
         area = fixture(proof_kind)
