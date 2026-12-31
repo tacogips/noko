@@ -167,7 +167,8 @@ RECORD_TREE_STAMPS :: RECORD_SELF_STAMP + 33
 
 @(private)
 record_number :: proc(bytes: []u8) -> (value: u64) {
-	for byte, i in bytes do value |= u64(byte) << uint(8 * i)
+	// Installation records store each fixed-width integer most significant byte first.
+	for byte in bytes do value = (value << 8) | u64(byte)
 	return
 }
 

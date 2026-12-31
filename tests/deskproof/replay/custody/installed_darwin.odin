@@ -299,6 +299,8 @@ reopen :: proc(d: ^Driver, codec: string) -> (index: int, result: Result, succes
 	if !same(s, "reopen.close", dd.Error.None, local.root_close(&f.root)) || !open_root(f) {
 		return 0, .None, false
 	}
+	// A rejected read must not inherit the preceding successful record size.
+	d.event.bytes = 0
 	if codec != "exact" {return malformed_reopen(d, codec)}
 	out: dd.Outcome
 	if d.state.slot == .Retired {

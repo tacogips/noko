@@ -8,6 +8,13 @@ import "core:testing"
 import dd "../../../../odin/desktopdelivery"
 import local "../../../../odin/desktopdelivery/local"
 
+@(test)
+custody_record_numbers_follow_installation_wire_order :: proc(t: ^testing.T) {
+	testing.expect_value(t, record_number([]u8{0x01, 0x02}), u64(0x0102))
+	testing.expect_value(t, record_number([]u8{0, 0, 0x0d, 0x1e}), u64(3358))
+	testing.expect_value(t, record_number([]u8{0x80, 1, 2, 3, 4, 5, 6, 7}), u64(0x8001020304050607))
+}
+
 @(private = "file")
 HEADER :: `{"#meta":{"format":"ITF","format-description":"ITF","source":"tests/deskproof/custody.qnt","status":"ok","description":"native fixture","timestamp":0},"vars":["last","s"],"states":[`
 @(private = "file")
