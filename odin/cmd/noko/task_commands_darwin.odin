@@ -22,7 +22,9 @@ TASK_COMMAND_USAGE :: "usage: noko task list [--output text|json] [--limit N] [-
 	"       noko task run ID [--dry-run]\n" +
 	"       noko task answer ID --question Q [--answer-json JSON|--answer-file PATH|--text S|--option S|--use-default] [--principal P]\n" +
 	"       noko task decide ID --accept|--reject|--rerun|--cancel --expected-version V [--decision-id D] [--principal P]\n" +
-	"Each accepts --local-root BASE.\n"
+	"Each accepts --local-root BASE.\n" +
+	"Dry-run previews the stored task. Start checks the stored limits and recorded history.\n" +
+	"A completed run exits 0. Read taskState in the receipt for required decisions.\n"
 
 @(private = "file")
 ANSWER_FILE_BYTES :: 256 * 1024
