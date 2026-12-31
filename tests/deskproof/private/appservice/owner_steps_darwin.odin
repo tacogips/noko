@@ -2267,9 +2267,14 @@ deskproof_owner_observed_takeover_and_submitted_refusal :: proc(t: ^testing.T) {
 		trials, err := make([]Owner_Cut, len(h.attach_trials))
 		if !testing.expect(t, err == nil) {return}
 		defer delete(trials)
-		control := Owner_Takeover_Control{home = h.home, trials = trials}
-		// The fixture and both borrowed buffers remain owned here until join.
-		caller := thread.create_and_start_with_poly_data(&control, owner_test_takeover)
+		allocator := context.allocator
+		control, alloc_err := new(Owner_Takeover_Control, allocator)
+		if !testing.expect(t, alloc_err == nil) {return}
+		defer free(control, allocator)
+		control.home = h.home
+		control.trials = trials
+		// lifetime: this test owns control, trials, and the home path through the join.
+		caller := thread.create_and_start_with_poly_data(control, owner_test_takeover)
 		if !testing.expect(t, caller != nil) {return}
 		defer if caller != nil {thread.destroy(caller)}
 		limit := time.tick_add(time.tick_now(), 2 * time.Second)
