@@ -71,94 +71,174 @@ Keep the former staged election gap and nine public diagnostics separately
 the original OPEN through generation 3 at 8 and refuses it at 9. Never
 replace any of these with a changed binary's result.
 
-## One real namespace denial per reached cut
+## Proposed private write diagnostic only
 
-Use two operations only. Deny same-directory rename of the freshly closed
-private publication temp to the selected target, or deny unlink of the
-checked private READY at exit. Both must fail before mutation. The minimum
-environment is an isolated Darwin test filesystem with one-shot operation
-denial on the case volume. Ordinary scratch storage has no demonstrated
-such facility here. Treat provision and qualification as a separate
-blocking dependency. No installation, mount, new privilege, external
-service, shared host change or production fault hook is authorized.
+**No verdict.** This amendment to 3ebac8cc addresses
+`darwin-premove-fixture-feasibility-contradiction`. No adequate evidence
+exists for selective Darwin namespace denial here. Withdraw the volume
+proposal. Keep actual failed rename after successful temp IO and actual
+failed private unlink as independent open obligations, including their
+original operands, timing, independently authenticated single denial,
+qualified EIO evidence, verified disarm and cleanup. Keep their guards.
+No mount, install, service, privilege, namespace trick or product fault
+hook. Nothing here authorizes execution or changes a public result.
 
-A concrete fixture contract for that environment follows. Use a
-reviewed, pinned pass-through test volume implementation that can reject at its actual
-rename/unlink dispatch before forwarding any mutation. Use a descriptor
-control on the already pinned run directory with an independently readable
-per-case operation journal. These are requirements on a test filesystem,
-not claims that stock Darwin provides those controls. Require a separate
-review of the actual interface, implementation, trust anchor and evidence
-before connecting it. Without that review or any required capability keep
-the current pre-call Unavailable and abort. Never probe support by
-attempting the destructive product call.
+**Invariant.** Only an isolated companion with exclusive control of its
+process may temporarily restrict file growth. One reached eligible call
+must account for the entire interval and exactly one failed extension of
+its own new temp. No other writer or inheriting actor may exist. No
+report, next operation or normal return before verified restoration.
+An uncertain interval invalidates the case. The limit is process-wide,
+neither FD-selective nor self-clearing after one write.
 
-1. Qualify on disposable twins under the resolved private build root.
-   Pin filesystem type, version, configuration, volume identity and case
-   ancestry independently in stage evidence. Require real Darwin no-follow,
-   descriptor-relative operations, atomic replacement, independent flock
-   descriptions, stable identity, uid, mode, links, size, ctime/mtime,
-   readback, fsync and close semantics through the normal production path.
-   Compare unarmed successful whole and split runs with ordinary storage.
-   Demonstrate armed Missing and Private destinations, successful cleanup,
-   failed private unlink, then successful unrestricted operations on fresh
-   twins. Reject caching, emulated successes or different lock behavior.
-2. Keep the six private case children, isolated HOME and temporary paths,
-   separate output, pinned images, NDPL 9, NDPP 12 to peer 9, pipes 10/11,
-   lane 1 schema 3 starts 1/2, zero worker and wait budget. Only the bound
-   owner companion may arm under the current validated request. Bind the
-   control to kernel-verified process lifetime and image, volume, case,
-   app/run and service directory pins, sealed session, request digest,
-   index, occurrence, operation and exact destination with expected inode
-   or proved absence. Require exclusive registration and fresh single-use
-   generation. Checkout has independent read-only verification under its
-   pinned run FD. No environment flag, pathname marker, PID alone, log
-   text, signal, expected state, trace name, future row or second command
-   channel can select or certify a fault.
-3. Arm synchronously just before the existing finish/publish/exit call,
-   after the guards below, outside state lock. There is one writer under
-   selection. The random source name does not yet exist. Match the single
-   newly created exclusive private regular file in that directory with
-   exact `.app.tmp.` and 32 lower-case hex digits, same creator, completed
-   write, sync and close. Bind its actual name and inode in the journal.
-   Allow temp IO and all checks. Deny exactly the matching rename or the
-   selected private unlink with a fixed qualified error (require EIO for
-   this fixture). Atomically consume the rule before returning failure.
-   Never deny temp retirement, election, refresh clear, OPEN or PROCESS.
-   Keep all foreign operations outside the rule. Any interfering writer,
-   extra candidate, wrong pin or lost custody invalidates the case.
-4. Read back the consumed generation, exact operation, operands, pins,
-   outcome and count through the trusted volume independently on both
-   sides. Use the matching client/server projection digest and the
-   request hash already verified in the first 32 reply bytes. Require one hit, zero residual rules and no mutation. Bind the
-   receipt to the current request and native sites before checkpoint.
-   Require no hit for skipped and positive sites. A mismatched, missing,
-   stale or extra receipt fails even with plausible bytes. Disarm explicitly
-   on every return including early failure, with automatic revocation on
-   process death and coordinator verification on abort. Check disarm
-   before another operation. Keep the poll failure path intact even on
-   evidence error. Never undo an unexpected move or repair disk for replay.
-   Preserve first failure plus every cleanup error. No rule survives into
-   shutdown or a second election. ACK failure followed by retirement
-   failure requires two separate arms.
+### What can be observed
 
-For the volume implementer, put the one-shot decision inside the filesystem
-operation while it owns the namespace serialization. Resolve the source
-and destination there. Under that same exclusion compare the registered
-tuple, consume it, append the denial to the protected journal and return
-the native error without invoking backing rename or unlink. Pass unrelated
-operations through unchanged. Keep the journal outside the visible case
-tree. Reserve its bounded slot before arming. Reject an ambiguous or stale
-registration before admitting the product call. Do not rely on a userspace
-watcher racing a successful syscall. Keep production oblivious to the
-volume type and to registrations.
+In this checkout `odin/appservice/owner_darwin.odin` at 487, 556 and 700
+calls the real kind 1 READY, kind 3 REPLY and kind 1 rotation publishers.
+A false publish returns before READY reread or rotation enqueue and
+propagates through ACK. Lines 300–352 separate failure from exit.
+`owner_files_darwin.odin:258–345` draws 16 bytes, opens exclusively,
+sets mode, writes, requires the entire image before checking and syncing,
+closes even on short total and returns before destination lookup on
+failure. Deferred retirement still runs. Lines 23–54 and 210–248 allow
+a zero-length private temp, capture its named pin and perform real
+unlink and directory sync. A zero **soft** RLIMIT_FSIZE could therefore
+exercise the same false publication edge while leaving rename completely
+unreached. It cannot fail the unlink in owner_exit.
 
-Reject permission, ACL, immutable flag or ownership edits, exhaustion,
-races, unsafe stand-ins, moving a name aside, changed operands, fake draws,
-clocks, errno, callbacks or syscall substitution. Keep those existing
-unsafe-name controls separate. A permanent process restriction cannot
-prove disarm. If the volume cannot meet the contract the native gate stays
-open. An independent environment proposal needs equivalent evidence.
+The current evidence is insufficient. The loop at 291–298 discards the
+write error after testing EINTR. Owner_Write and owner_put_write in
+`tests/deskproof/private/appservice/owner_steps_darwin.odin` (61–80,
+1296–1322) carry attempts and total but no immediate write errno or
+open-file identity proving the cleanup match. Zero total, a probe on
+another file, an ignored signal, later errno and a false move bit cannot
+identify EFBIG. **As shipped, none of these cuts can be certified.**
+
+For separate review only, require a read-only observation extension at
+the existing observed specialization of publish_record_sample in
+`odin/appservice/owner_files_darwin.odin`. Preserve one real write and
+the original loop, bounds and branch decisions. On a negative return
+take the same immediate errno once before any other call, use it for
+the existing EINTR test and retain it with signed return, actual FD,
+requested span, offset in image and attempt ordinal. Sample the open
+FD by fstat after the failure before close, without gating IO or
+changing the saved decision. Record observation failure separately.
+Require reviewed equivalence with the untouched unobserved path.
+Carry these facts and the restoration record through separately
+reviewed, pinned private encoding and independent checkout decoding.
+No silent layout extension, alias of another site's errno, new command
+channel or staging exception. If source, schema or trust boundaries
+exclude this evidence, retain Unavailable. This is a dependency outside
+the consumer-only edit below.
+
+### Darwin qualification before any arm
+
+* `mise.toml:5` pins Odin dev-2026-12. The safety guide references
+  macOS arm64. Neither supplies the exact executable or runtime audit.
+  The case-12 process receipt references build digest
+  `5a4e112ada39c665ecbd810d470cb3ce0dbd692be7bdf1dfc21b840f991305f8`,
+  not its full dependency contents here. Require independent inspection
+  of the exact compiler digest, staged manifest, flags (-o:none for
+  checks), exported dependencies, runtime startup, TLS errno, crypto
+  randomness, allocator, linked libraries, SDK, architecture, Darwin
+  build and filesystem for each candidate binary. Validate actual
+  rlim_t widths, infinity, saved hard-limit round trip, sigaction ABI,
+  masks and EFBIG semantics. No guessed constants or assumption that
+  this release honors zero or permits restoration. Block if unproved.
+* `tests/deskproof/transport/stage.py:265–273,779–804` builds owner
+  as a normal executable. Only approval gets the test-thread define.
+  `transport/owner/main_darwin.odin` calls deskproof_serve directly.
+  `owner_steps_darwin.odin:1660–1704` checks zero worker and wait budget,
+  allocates before dispatch and serves synchronously. The takeover
+  thread at 2277 belongs to a test. These facts do not prove one OS
+  thread. Require both reviewed absence of asynchronous work throughout
+  the reachable interval and live self thread enumeration immediately
+  before and after, exactly the main thread, releasing inspection
+  resources. Reject unknown runtime helpers, dispatch pools, concurrent
+  service loops, callbacks, other writers, signal handlers with IO,
+  fork/spawn/exec, instrumentation or sanitizer workers. Never arm in a
+  test runner, parent, checkout verifier, shared process or another lane.
+  Preserve sanitizer gates separately. Snapshots alone cannot exclude
+  a transient actor.
+* Keep six case children, isolated HOME and temporary paths, separate
+  output, pinned binaries, NDPL 9, NDPP 12 to peer 9, pipes 10/11,
+  lane 1 schema 3 starts 1/2 and one disposable process per history.
+  Bind session, image, case, app/run, service FD, request digest,
+  index, occurrence, explicit input, destination and preimage. Preserve
+  real no-follow, flock, uid, mode, link, timestamp, identity, sync and
+  close checks. No other actor may mutate the case.
+  `transport/link/report_darwin.odin:73–91` and
+  `session_darwin.odin:503–549` give the child regular log FDs 1/2
+  and request default signals and empty mask. Logs are exposed to the
+  limit too. Preallocate bounded records, audit even error paths for no
+  printing, flushing, tracing, lazy file writes or panic, including
+  crypto.rand_bytes and deferred cleanup. Keep abort diagnostics and
+  transport replies outside. Require unchanged log pins and lengths
+  across the interval and complete independent parent receipts.
+  No redirection, suppressed errors, descriptor exhaustion or parent
+  resource or signal changes.
+* Require prior platform review of safe synchronous signal disposal,
+  then independent qualification on fresh disposable matched twins on
+  that exact stack, including Missing and Private targets, unarmed
+  successful whole and split paths and normal writes after restoration.
+  No deliberate default-signal trial, crash report, process-wide machine
+  setting or destructive capability probe. Reject uncertain delivery,
+  unexpected IO, unsupported ABI or unsafe recovery before attempting
+  a history. A twin never supplies the row witness.
+
+### Proposed interval and witness
+
+1. Under retained selection outside state lock, qualify only the actual
+   reached guards at owner_steps_darwin.odin:543, 717 or 635 in a
+   separately admitted private diagnostic. Finish normal preparation,
+   eligibility and disk snapshots first. No selection by expected
+   state, history name, future row, environment or clock. Save verified
+   getrlimit pair (positive current, restorable under unchanged max),
+   full SIGXFSZ disposition, thread mask and pending set. Require default,
+   unblocked and no pending SIGXFSZ. Install SIG_IGN with sigaction,
+   verify previous and active dispositions and unchanged mask before
+   lowering only rlim_cur to zero. Read back both limits. Never block
+   alone or install an Odin handler. Require evidence that ignored
+   SIGXFSZ is discarded with no delayed delivery on this Darwin build.
+2. Execute exactly the original finish or publish once, including its
+   normal defers. Restore immediately on every path, including partial
+   setup, before reporting. Restore the exact soft value with identical
+   hard limit while still ignoring SIGXFSZ, verify both, unchanged mask,
+   no pending signal and no late source, then restore and verify the
+   entire prior disposition and recheck mask and pending state. Do not
+   discard preexisting signals. Check cleanup explicitly before returning
+   results. Preserve actual poll failure handling under selection and
+   every error. Setup refusal before IO stays 2, invalid observations
+   after entry fail 3. If safe restoration cannot be confirmed, keep
+   ignore in place where possible, terminate the disposable child by
+   quiet nonzero _exit without normal reporting or unwinding into log
+   writers. Parent records incomplete evidence, reaps and quarantines
+   the case. Never resume or credit that row.
+3. Require group 3 enclosing/write pairs 305/354, 317/366 or 309/378,
+   exact target dir/name, kind and independently encoded 250 bytes.
+   Require fresh `.app.tmp.` plus 32 lowercase hex digits, exclusive
+   no-follow create in that directory with original flags, successful
+   mode 0600, one write of 250 at initial offset zero returning -1
+   with immediate EFBIG, total zero. No partial, retry, zero return or
+   competing failure qualifies. Match private regular FD device/inode,
+   uid, links one and size zero to named cleanup. Require no checked
+   file site, file sync, destination lookup, rename operands, move entry
+   or publication directory sync. Require successful close then nested
+   cleanup at write+8 before false write completion, same directory,
+   temp name and pin, Private, successful unlink and bounded successful
+   directory sync. Require false enclosing result. Independently check
+   ENOENT for that temp, no debris and unchanged destination (absence
+   or identical pin, metadata and bytes), neighbors and lock custody
+   from checkout. Directory metadata may reflect create and cleanup.
+   Bind the receipt to the verified request hash in the first 32 reply
+   bytes and matching projection digest. Reject missing, extra, replayed
+   or out-of-order evidence. Never repair disk after unexpected effects.
+
+Reject permission, ACL, immutable flag or ownership edits, races,
+unsafe stand-ins, moving a name aside, changed operands, fake draws,
+clocks, errno, callbacks or syscall substitution. Keep existing unsafe
+name controls separate. No write diagnostic discharges a rename-specific
+or unlink-specific assertion.
 
 ## Dispatch and normalized results
 
@@ -166,6 +246,9 @@ Use the existing ITF domains and one authenticated exchange per row.
 `owner_request` receives only explicit operands. Consume, renameOpen and
 readProcess derive the epoch locally. A negative target requests an
 opportunity, never a result. Apply the same rules to every generated row.
+“Arm” below specifies a required opportunity, never permission. The
+write diagnostic ends before any namespace denial. Shutdown at line
+590 remains guarded even after a witnessed ACK failure.
 
 * **ready(-1/-2)** uses absolute holder identity. Idle and checked free
   custody without an owner, contention for the wrong holder, or a proven
@@ -233,16 +316,17 @@ after release. Keep original deadlines, lock ordering and waits.
 
 ## Observer and checkout changes for separate review
 
-Limit the consumer edit to `tests/deskproof/private/appservice/owner_steps_darwin.odin`
+For the original namespace obligations only, limit the consumer edit to `tests/deskproof/private/appservice/owner_steps_darwin.odin`
 and `tests/deskproof/replay/owner/{fixture_darwin,wire_darwin,replay_darwin,owner_darwin_test}.odin`.
 Keep ordinary tests without a qualified fixture unavailable at the same
 guards. Add qualified controls separately. No public adapter fallback,
 stage, link, launcher, manifest, production or other lane edit in this
-slice. Environment provisioning and evidence pins belong to the
+slice. Any future capability review and evidence pins belong to the
 coordinator under separate review.
 
-* Replace only reached guards in owner_ready_step, owner_rotate_step,
-  owner_drain and owner_shutdown after qualification. Remove the logical
+* Only after separate qualification of actual namespace denial, replace
+  reached guards in owner_ready_step, owner_rotate_step, owner_drain
+  and owner_shutdown. Remove the logical
   suppression of a successful unchanged reread so the real discrepancy
   reaches compare. Preserve explicit arg, input, absent echo and called=false
   on failures. An observed product refusal/fault is status 1 with complete
@@ -277,7 +361,7 @@ coordinator under separate review.
   failure snapshots and release independently of event and projected
   state. Compare all neighbors, pins and bytes before and after through
   verify_stop_files, including app.lock and open.lock probes. Bind the
-  journal source pin to cleanup. Check the current request in bound_rows
+  independently witnessed source pin to cleanup. Check the current request in bound_rows
   before advancing history. Keep verify_native_event, verify_native_projection,
   all six event and 19 state fields, exact continuity and safe read table.
   No special casing by trace identity. Reject unexpected effects even if
@@ -294,6 +378,19 @@ coordinator under separate review.
 | physical_rotation_fault_run | 6–8 rename, read, retire and claim, 9 denied rotation retains challenge 1 READY, 10 successful retirement clears bytes with fault retained. |
 | physical_ack_fault_run | 11 transfer, 12 denied REPLY, 13 separately denied READY unlink. Empty accepted, ack and REPLY, retained rotated READY. |
 | physical_read_retire_fault_run | 13 stop, 14 denied unlink, 15 Contended, 16 wrong nonce Waiting, 17 exact Attached with both READY reads, chain, lifetime and unchanged REPLY. Pair with physical_read_retired_run. |
+
+For a separately qualified write failure, owner.qnt:59–72, 139–150
+and 172–187 distinguish logical and physical starts. Keep all assertions
+at 363–370, 413–418, 432–434, 460ff and 584ff. The case-12 operation
+could supply a real private Refused observation, still a failed logical
+comparison at 7. Likewise publication_run remains red at 5. Physical
+failed READY (including election) and rotation could provide real
+pre-publication observations, with all subsequent rows still required.
+Physical ACK could supply only the publication evidence through 12
+(13 rows), never the failed unlink at 13 in the 14-row original.
+The read-retire failure has no applicable write cut. No shortened
+history, alternate physical start or new diagnostic becomes a positive
+by this proposal.
 
 The first two conflicts follow from owner.qnt publish and rotate and
 owner_darwin.odin owner_run, independent of the injected environment.
@@ -323,14 +420,17 @@ unreached site consumes no denial. Refute mutants allowing acceptance
 after failure, forgetting fault, losing retained bytes, publishing after
 failed ACK, or treating missing retirement as a failed unlink.
 
-If the fixture introduces a state machine, specify it separately before
-implementation. At most one live registration belongs to a case and
-generation. Only its matching operation can consume it, at most once.
-Model idle, armed, consumed and revoked with abort or owner death from
-every live phase, concurrent foreign access, duplicate requests, stale
-generation reuse and a second arm after verified teardown. Refute cross-case
-denial, duplicate hits and surviving abort. Compare journal and namespace
-effects in independent qualification runs.
+Model the interval separately before implementation. Use idle, saved,
+ignored, limited, returned, limit restored, restored and terminal abort.
+Track actual request generation, actor count, disposition, pending
+signal, limits, extension attempts and reports. Model partial setup,
+foreign access, duplicate requests, stale reuse, abort or death at every
+phase and a second interval only after verified restoration. Refute
+cross-case effects, duplicate hits, surviving restrictions on continuation,
+premature reporting, late signals and competing writes. Unknown actors
+block admission. A model cannot establish Darwin runtime behavior.
+Retain separate single-consumption, revocation and independent operation
+evidence requirements for any future namespace design.
 
 Require independent review, simulation, exhaustive definedness and safety,
 negative witnesses and directed replay with separately pinned discovery
@@ -358,16 +458,86 @@ independent observer/decoder goldens. A malformed packet, unrelated
 failure, timeout or compile error cannot kill a semantic mutant. Preserve
 every predecessor control and the minimized original regression separately.
 
-Coordinator retains stage order and exact tool, import, option, revision,
-fixture and log keys. Keep 52 directed histories / 629 rows, both 1,000
-sample and 1,000 ITF Rust sets at depth 60 seed 12345 (2,052 histories /
-122,629 rows total), original exhaustive starts and state target, all
-noAttach/noFence/noABA and historical refutations at their full scopes
-including 20,000 × 60 seed 42. Retain the fewer-than-10,000 state
+Mutate saved and effective limits independently, changed hard limit,
+wrong signal disposition, mask drift, pending signal, missing restoration,
+extra actor, unexpected log growth, FD substitution, stale errno,
+partial count, wrong span, missing close, cleanup pin and skipped sites.
+Use evidence mutations and safe controls, never unsafe live signal
+experiments. Require rejection of a write receipt as rename or unlink.
+
+## Separate permission to continue observations
+
+The expansion decision in `.riela/incoming/formal-owner-expand-review.json`
+authorized stopping at first failure. `owner-rest1.log` ends in stage
+rejection at attempt 12. That permission is spent. **Propose a new
+independent review decision only for unaffected private observations.**
+Require an explicit allowlist bound to the original 46f01677 revision,
+complete inventory and generation hashes, trace digests, runner and
+companion images and receipts, exact coordinator procedure, stage and
+case isolation. No authority to change tooling or reinterpret its exit.
+If it cannot select separate cases under those constraints, stop.
+
+Reconcile the entire ordered manifest before scheduling. Keep indices
+0–11 sealed and 12 failed. At most 2,039 untouched originals remain
+(39 directed plus both sets of 1,000). Partition by explicit operations
+and operands before launch, conservatively quarantine histories containing
+negative READY, rotate(0), publishAck(0), shutdown(0), any other known
+blocked prefix or uncertain dependency. Include all seven named failures
+above in the retained regression ledger, especially failed_rotation_run.
+Record every exclusion, duplicate digest, input index, length and reason.
+No dropping a row, changing order within a history, substituting a
+prefix, retrying the same failure or passing scheduling information to
+the consumer. Run only individually approved whole histories in original
+order in fresh cases. Stop at the first new failure or evidence drift,
+seal all results and require another decision. Missing receipts stay
+open. Counts must reconcile to the full inventory including exclusions.
+This permission would supply partial evidence only. Fresh integrated
+replay remains mandatory on changed inputs after independent acceptance.
+
+## Phase order and exact bounds
+
+Keep [deskproof](deskproof.md) Phase 1 before Phase 2. Preserve all
+original 23 owner names, 14 initial physical additions and later
+extensions. For every applicable model use the individual formal.py
+sequence, check then Rust safe simulation, Rust directed discovery,
+inventory check, exhaustive verification and required refutations.
+Keep new models separate. No dependent Odin work before accepted design,
+simulation, proofs and independent coordinator acceptance.
+
+* Owner positives use the same step from init and physicalInit, each
+  1,000 samples and 1,000 ITFs at depth 60 seed 12345, 61 rows each,
+  61,000 rows per start. Require Rust `_run$` seed 12345, all 52 names
+  and exact lengths in deskproof-transport.md (629 rows), total 2,052
+  histories and 122,629 rows. Require Veil definedness and exhaustive
+  safe from both starts. Prior 280,533 and 3,648,189 counts leave the
+  state target open. Phase 2 requires fresh differential comparison of
+  every row with the current integrated consumer.
+* Require separate actual Rust-first noAttach, noFence and noABA
+  violations from init, **each** 20,000 samples × 60 steps seed 42,
+  plus every historical negative and additional scope at original
+  bounds. Preserve owner.qnt:335–360 in full, including attach_run
+  Attached, fence_run refusing epoch 1 at epoch 2 on the same lock
+  and aba_run refusing live generation 1 at 3 on the same profile
+  and epoch. Directed assertions and negative searches stay separate.
+* Freeze `tests/deskproof/regressions/owner/receipt.baseline` with its
+  inputs and logs, original Rust directed seed 12345 and the 91c35e60
+  and e70b2738 s.wire triple above. Preserve public ready.native_cut
+  triples under public inventory 20520a3f and generation 8359856d,
+  runner only, fresh cases, no companion. Preserve the 9792d750 staged
+  election gap at lock index 1 (two-row prefix, one-row preimage,
+  no verdict inferred). Case 12 requires separate 8/8/7 artifacts
+  under a regression decision, never an automatic retry. Retain
+  independent first-failure prefixes and preimages for new cuts.
+
+Coordinator retains exact tool, import, option, revision, fixture and
+log keys. Retain the fewer-than-10,000 state
 target including trace fields. Split by interface with shared witnesses
 if needed, never truncate. Use the formal wrapper with Veil readiness,
 verify for invariants and Rust-first refute for violations. Preserve the two-job limit, 180 s searches,
-no-verdict and isolated retry rules. Reuse only intact identical evidence.
+long jobs last, no identical retry on timeout, one isolated retry
+after system kill. Missing engine, exit 3 or timeout 124 gives no verdict.
+Only the coordinator may consider Java after native no verdict for one
+named model with recorded reason and immediate teardown. Reuse only intact identical evidence.
 Require fresh current replay, complete logs and terminal statuses, first
 failure prefixes and preimages, N comparisons, Close, request EOF,
 Closed(N,0,0), reply EOF and clean exact waits for success. Keep source
