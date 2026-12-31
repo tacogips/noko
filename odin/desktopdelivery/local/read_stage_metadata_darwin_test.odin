@@ -88,6 +88,7 @@ Stage_Read_Trace :: struct {
 	ticks, stop_at: int,
 	stop_error: dd.Error,
 	released: [dd.BUNDLE_MEMBER_COUNT + 1]dd.Root_ID,
+	release_ticks: [dd.BUNDLE_MEMBER_COUNT + 1]int,
 	release_count: int,
 }
 
@@ -234,6 +235,7 @@ stage_read_close_fault :: proc(fd: posix.FD, io: ^Read_IO_Check) -> Read_IO_Fail
 	st: posix.stat_t
 	if posix.fstat(fd, &st) == .OK && trace.release_count < len(trace.released) {
 		trace.released[trace.release_count] = identity(st)
+		trace.release_ticks[trace.release_count] = trace.ticks
 	}
 	trace.release_count += 1
 	close_install_read_checked(fd, io)
@@ -272,8 +274,12 @@ stage_metadata_checked_close_failure_stops_and_unwinds :: proc(t: ^testing.T) {
 		testing.expect_value(t, err, primary)
 		testing.expect_value(t, read_io_failure(&io), Read_IO_Failure{primary, .IO})
 		testing.expect_value(t, trace.release_count, 3)
-		for id, i in trace.released[:3] do testing.expect_value(t, id, f.creation.nodes[2-i].id)
+		for id, i in trace.released[:3] {
+			testing.expect_value(t, id, f.creation.nodes[2-i].id)
+			testing.expect_value(t, trace.release_ticks[i], trace.ticks)
+		}
 		if primary == .None do first_close_ticks = trace.ticks
+		if primary == .Identity do testing.expect(t, trace.ticks < first_close_ticks)
 		if primary == .Timeout do testing.expect_value(t, trace.ticks, first_close_ticks)
 	}
 }
