@@ -23,6 +23,11 @@ import spec "../../../../odin/connectors/x/spec"
 
 fail :: proc(message: string) -> ! {
 	fmt.eprintln(message)
+	when journal.RACE_AUDIT {
+		if race := active_race_control; race != nil && !race_close_fds(race) {
+			fmt.eprintln("close fixture race descriptors")
+		}
+	}
 	os.exit(1)
 }
 
@@ -184,6 +189,16 @@ main :: proc() {
 	}
 	fixture_fault = os.get_env("NOKO_X_DRIVER_CUT", a)
 	fixture_closed_sink = os.get_env("NOKO_X_DRIVER_CLOSED_SINK", a) == "1"
+	race_inspection := journal.RACE_AUDIT && os.args[4] == "inspect-race-journal"
+	when journal.RACE_AUDIT {
+		race: Race_Control
+		// lifetime: main owns the capability through cleanup or process exit.
+		active_race_control = &race
+		if !race_read_control(&race, race_inspection) {fail("fixture race capability")}
+		// Register before the directory and invocation resources so their
+		// cleanup and any transport joins precede the seal.
+		defer race_finish(&race)
+	}
 	stream_file_policy := os.args[4] == "provision-stream-file"
 	install := os.args[4] == "setup" || os.args[4] == "provision" || stream_file_policy
 	relogin := os.args[4] == "relogin-stale-fixture"
@@ -198,9 +213,9 @@ main :: proc() {
 	command: x.Command
 	reader: x.Reader_Invocation
 	legacy_read := os.args[4] == "graphql" || os.args[4] == "sdk-query" || os.args[4] == "stream"
-	input := fixture_input(x.READER_SDK_BYTES if legacy_read else spec.MAX_LOCAL_INPUT, a)
+	input := nil if race_inspection else fixture_input(x.READER_SDK_BYTES if legacy_read else spec.MAX_LOCAL_INPUT, a)
 	if !install && !relogin && !initialize_journal && !saved && !local && !observation &&
-	   !attached_inspection && !attached_login {
+	   !attached_inspection && !attached_login && !race_inspection {
 		parsed: bool
 		if legacy_read {
 			reader, parsed = x.reader_parse(os.args[4:], input, a)
@@ -219,6 +234,9 @@ main :: proc() {
 			command, parsed = x.parse_input(os.args[first:], input, a)
 		}
 		if !parsed {
+			when journal.RACE_AUDIT {
+				if race.fds[.Event] != 0 {fail("fixture race command")}
+			}
 			fmt.println(2, "Invalid", 0, false)
 			return
 		}
@@ -230,6 +248,34 @@ main :: proc() {
 	dir := posix.open(path, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
 	if dir < 0 {fail("fixture directory")}
 	defer if posix.close(dir) != .OK {fail("close fixture directory")}
+	when journal.RACE_AUDIT {
+		if race.fds[.Directory] != 0 && !race_pin_matches(race.fds[.Directory], dir) {
+			fail("fixture race directory pin")
+		}
+		if race_inspection {
+			// TODO: Remove this guard when the independent inspector lands.
+			when false {
+				race_inspect(dir, os.args[5:], a)
+				return
+			} else {
+				fail("fixture race inspector unavailable")
+			}
+		}
+		if race.fds[.Event] != 0 {
+			if attached_apply || writer_graphql || command.id != .create_post ||
+			   (command.verb != .Apply && command.verb != .Status) ||
+			   command.reconcile || command.operands.attachments != nil {
+				fail("fixture race writer command")
+			}
+			if race.hold != .None && (command.verb != .Apply ||
+			   !race_prepare_pipes(race.fds[.Ready], race.fds[.Release])) {
+				fail("fixture race control pipes")
+			}
+			if !race_map(&race.mapping, race.fds[.Event], race.fds[.Ticket], dir) {
+				fail("fixture race mappings")
+			}
+		}
+	}
 	when ATTACHED_JOURNAL_FIXTURE {
 		if attached_inspection {
 			attached_inspect(dir, os.args[5:], a)
@@ -362,6 +408,19 @@ main :: proc() {
 			host.effects.fault = attached_cut
 		}
 	}
+	when journal.RACE_AUDIT {
+		if race.mapping.area != nil {race_install_callbacks(&race.mapping, &setup)}
+		if race.hold != .None {
+			race.deadline = deadline
+			#partial switch race.hold {
+			case .None:
+			case .Before_Consume, .After_Consume, .After_Action_Claim, .After_Phase_Claim, .Before_Wire, .After_Receipt:
+				host.effects.user, host.effects.fault = &race, race_phase_cut
+			case:
+				journal.race_set_barrier(race_journal_barrier, &race)
+			}
+		}
+	}
 	if saved {
 		run_saved(&host, os.args[5:], a)
 		return
@@ -387,6 +446,9 @@ main :: proc() {
 		code, result = x.reader_execute_invocation(&host, reader, output[:], context.allocator)
 	} else {
 		code, result = x.execute(&host, command, output[:], context.allocator)
+	}
+	when journal.RACE_AUDIT {
+		if race.hold != .None && !race.released {fail("fixture race checkpoint not reached")}
 	}
 	fmt.println(code, result.category, result.confirmed, result.durable)
 	if command.verb == .Read {

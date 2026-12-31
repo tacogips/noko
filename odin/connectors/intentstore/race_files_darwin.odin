@@ -15,6 +15,7 @@ when RACE_AUDIT {
 		id := scope.operation if fd >= 0 else 0
 		race_track(fd, id)
 		race_end(scope, i64(fd), error = i64(saved) if fd < 0 else 0, descriptor = id)
+		race_barrier_open(leaf, flags, fd)
 		posix.errno(saved)
 		return fd
 	}
@@ -172,6 +173,7 @@ when RACE_AUDIT {
 create_step :: #force_inline proc(step: i64, passed: bool) -> bool {
 	when RACE_AUDIT {
 		race_point(.Create_Step, i64(passed), {0 = step})
+		if step == 2 && passed {race_publication_barrier(.Written)}
 		if !passed && step < 3 {
 			for skipped in step + 1 ..= 3 {race_point(.Create_Step, -1, {0 = skipped})}
 		}

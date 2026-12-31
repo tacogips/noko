@@ -65,6 +65,8 @@ when RACE_AUDIT {
 	Race_Scope :: struct {
 		operation, parent, descriptor: u64,
 		code: Race_Code,
+		barrier_prior: Race_Barrier_Frame,
+		barrier_frame: bool,
 	}
 
 	@(private)
@@ -144,16 +146,20 @@ when RACE_AUDIT {
 		prior := race_parent
 		id := race_emit(race_area, race_ticket, code, 1, 0, prior, descriptor, 0, 0, values, commitment)
 		if id != 0 {race_parent = id}
-		return {id, prior, descriptor, code}
+		scope := Race_Scope{operation = id, parent = prior, descriptor = descriptor, code = code}
+		race_barrier_begin(&scope, values[0])
+		return scope
 	}
 
 	race_end :: proc(scope: Race_Scope, result: i64, values: [6]i64 = {}, error: i64 = 0,
 	                 descriptor: u64 = 0) {
-		if scope.operation == 0 {return}
-		if race_parent != scope.operation {race_invalidate()}
-		race_parent = scope.parent
-		_ = race_emit(race_area, race_ticket, scope.code, 2, scope.operation, scope.parent,
-			descriptor if descriptor != 0 else scope.descriptor, result, error, values, {})
+		if scope.operation != 0 {
+			if race_parent != scope.operation {race_invalidate()}
+			race_parent = scope.parent
+			_ = race_emit(race_area, race_ticket, scope.code, 2, scope.operation, scope.parent,
+				descriptor if descriptor != 0 else scope.descriptor, result, error, values, {})
+		}
+		race_barrier_end(scope, result)
 	}
 
 	race_point :: proc(code: Race_Code, result: i64 = 0, values: [6]i64 = {}, commitment: [32]u8 = {}) {
