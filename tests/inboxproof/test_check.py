@@ -1,11 +1,13 @@
-"""Inbox owner controls using only synthetic products and transcripts."""
+"""Inbox owner controls using synthetic products and native fixture transcripts."""
 
 from copy import deepcopy
+from io import BytesIO, TextIOWrapper
 import json
 import os
 from pathlib import Path
 import shutil
 import sys
+from subprocess import CompletedProcess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -21,6 +23,55 @@ def report(test, failed=False):
     state = "Failed" if failed else "Successful"
     result = "failed" if failed else "was successful"
     return f"Test #1 {test} changed state to {state}.\nFinished 1 test in 1ms. The test {result}.\n"
+
+
+# Coordinator captures from the pinned Odin runner, with reply and relay
+# fixtures as well as the selector rejected before replay is entered.
+REPLAY_TEST = "main.inboxproof_replay"
+NEGATIVE_CAPTURES = {
+    "duplicate_send": (
+        "10:15:04", "10:15:04", 443180131577042, "121.614ms", "chat-test\n",
+        "events_inboxproof_reply_observe_darwin_test.odin:328:inboxproof_reply_compare()",
+        "reply/named/lost_run.itf.json row 11 reopen field posts expected 1 actual 2",
+        "reply/named/lost_run.itf.json",
+    ),
+    "early_promotion": (
+        "10:15:04", "10:15:04", 443180523020500, "134.001ms", "chat-test\n",
+        "events_inboxproof_reply_observe_darwin_test.odin:322:inboxproof_reply_compare()",
+        'reply/named/prefix_run.itf.json row 10 seen field cursor expected "Prior" actual "Candidate"',
+        "reply/named/prefix_run.itf.json",
+    ),
+    "dropped_pending": (
+        "10:15:04", "10:15:05", 443180895819583, "268.26ms", "",
+        "events_inboxproof_relay_replay_darwin_test.odin:796:relay_proof_observe()",
+        "relay/named/pending_run.itf.json row 5 op prepare field pending expected present actual absent",
+        "relay/named/pending_run.itf.json",
+    ),
+    "nonexistent": (
+        "10:15:05", "10:15:05", 443181658851417, "256µs", "",
+        "events_inboxproof_darwin_test.odin:484:inboxproof_replay()",
+        "unknown inboxproof mutant", None,
+    ),
+}
+
+
+def captured_negative(selector):
+    start, end, seed, elapsed, fixture, site, difference, target = NEGATIVE_CAPTURES[selector]
+    info = f"[INFO ] --- [2026-12-31 {start}] "
+    error = f"[ERROR] --- [2026-12-31 {end}] "
+    failed_at = f"{error}[events_inboxproof_darwin_test.odin:499:inboxproof_replay()] inboxproof replay failed at {target}\n"
+    return (
+        f"{info}Starting test runner with 1 thread.\n"
+        f"{info}The random seed sent to every test is: {seed}. Set with -define:ODIN_TEST_RANDOM_SEED=n.\n"
+        f"{info}Memory tracking is enabled. Tests will log their memory usage if there's an issue.\n"
+        f"{info}< Final Mem/ Total Mem> <  Peak Mem> (#Free/Alloc) :: [package.test_name]\n"
+        f"{info}Test #0 {REPLAY_TEST} changed state to Running.\n"
+        f"{fixture}{error}[{site}] {difference}\n"
+        f"{failed_at if target else ''}"
+        f"[INFO ] --- [2026-12-31 {end}] Test #0 {REPLAY_TEST} changed state to Failed.\n\n"
+        f"Finished 1 test in {elapsed}. The test failed.\n"
+        f" - {REPLAY_TEST} \t{difference}\n\n"
+    )
 
 
 class InboxPlan(unittest.TestCase):
@@ -220,16 +271,16 @@ class InboxTranscripts(unittest.TestCase):
             dispatch._check_output(command, 1, good)
 
     def test_mutants_require_first_difference_and_failing_test(self):
-        test = "main.inboxproof_replay"
-        for selector, difference, target in ledger.MUTANTS:
-            markers = f"[ERROR] --- [fixture:1] {difference}\n"
-            if target:
-                markers += f"[ERROR] --- [fixture:2] inboxproof replay failed at {target}\n"
-            good = markers + report(test, failed=True)
+        for selector, difference, _ in ledger.MUTANTS:
+            capture = captured_negative(selector)
+            short = capture.splitlines(keepends=True)[4:-3]
+            markers = "".join(line for line in short if line.startswith("[ERROR]"))
+            _, summary = report(REPLAY_TEST, failed=True).splitlines()
+            good = "".join(short) + summary + "\n"
             check.negative_log(selector, 1, good)
             for bad in (
                 good.replace(difference, "unrelated failure"),
-                good.replace(test, "main.inboxproof_itf_inventory"),
+                good.replace(REPLAY_TEST, "main.inboxproof_itf_inventory"),
                 good + markers,
                 "reply/named/race_run.itf.json row 0 setup failed\n" + good,
                 "inboxproof replay complete 211 12394\n" + good,
@@ -242,6 +293,88 @@ class InboxTranscripts(unittest.TestCase):
                     check.negative_log(selector, 1, bad)
             with self.assertRaises(native_tests.Rejected):
                 check.negative_log(selector, 0, good)
+
+    def test_pinned_odin_negative_captures_with_and_without_terminal_echo(self):
+        self.assertEqual(NEGATIVE_CAPTURES.keys(), {selector for selector, _, _ in ledger.MUTANTS})
+        for selector in NEGATIVE_CAPTURES:
+            capture = captured_negative(selector)
+            footer = capture.splitlines(keepends=True)[-2]
+            with self.subTest(selector=selector):
+                check.negative_log(selector, 1, capture)
+                check.negative_log(selector, 1, capture.replace(footer, ""))
+        # The integrated failure logged the same diagnostic after the caller moved.
+        check.negative_log("duplicate_send", 1, captured_negative("duplicate_send").replace(":499:", ":503:"))
+
+    def test_negative_echo_cannot_supply_or_displace_live_errors(self):
+        for selector, (_, _, _, _, _, site, difference, target) in NEGATIVE_CAPTURES.items():
+            good = captured_negative(selector)
+            first = next(line for line in good.splitlines(keepends=True) if line.startswith("[ERROR]"))
+            failed = next(line for line in good.splitlines(keepends=True) if "changed state to Failed." in line)
+            finished, footer, _ = good.splitlines(keepends=True)[-3:]
+            bad = {
+                "footer alone": good.replace(first, ""),
+                "missing start": "".join(line for line in good.splitlines(keepends=True)
+                                          if "changed state to Running." not in line),
+                "different test index": good.replace(failed, failed.replace("#0", "#1")),
+                "duplicate live error": good.replace(first, first * 2),
+                "extra live error": good.replace(first, first.replace(difference, "setup failed") + first),
+                "wrong live source": good.replace(site, "unrelated.odin:1:unrelated()"),
+                "bare diagnostic": good.replace(first, difference + "\n"),
+                "live error in footer slot": good.replace(footer, first),
+                "footer before Finished": good.replace(finished + footer, footer + finished),
+                "footer before failure": good.replace(failed, footer + failed).replace(finished + footer, finished),
+                "different footer test": good.replace(footer, footer.replace("main.", "alias.")),
+                "unqualified footer test": good.replace(footer, footer.replace("main.", "")),
+                "different footer diagnostic": good.replace(footer, footer.replace(difference, "setup failed")),
+                "different footer spacing": good.replace(footer, footer.replace("\t", " ")),
+                "duplicate footer": good.replace(footer, footer * 2),
+                "extra footer test": good.replace(footer, footer + footer.replace(REPLAY_TEST, "main.other")),
+                "unrelated trailer": good + "fixture teardown failed\n",
+                "injected receipt": good + f"inboxproof checked mutant {selector}\n",
+                "extra Running test": good.replace(first, failed.replace(REPLAY_TEST, "main.other")
+                                                   .replace("Failed.", "Running.") + first),
+                "premature success": good.replace(failed, failed.replace("Failed.", "Successful.") + failed),
+                "premature Finished": good.replace(first, finished + first).replace(finished + footer, footer),
+            }
+            if target:
+                failed_at = next(line for line in good.splitlines(keepends=True) if "inboxproof replay failed at" in line)
+                bad.update({
+                    "missing failed-at": good.replace(failed_at, ""),
+                    "duplicate failed-at": good.replace(failed_at, failed_at * 2),
+                    "wrong failed-at target": good.replace(failed_at, failed_at.replace(target, "reply/named/other.itf.json")),
+                    "wrong error order": good.replace(first + failed_at, failed_at + first),
+                    "failed-at in footer": good.replace(footer, footer.replace(difference, f"inboxproof replay failed at {target}")),
+                })
+            for case, output in bad.items():
+                with self.subTest(selector=selector, case=case), self.assertRaises(
+                    (dispatch.Rejected, native_tests.Rejected)
+                ):
+                    check.negative_log(selector, 1, output)
+
+    def test_mutant_child_emits_receipt_only_after_valid_native_failure(self):
+        for selector in NEGATIVE_CAPTURES:
+            good = captured_negative(selector)
+            receipt = f"inboxproof checked mutant {selector}\n"
+            argv = ("inbox-tests", f"-tests:{REPLAY_TEST}")
+            selection = f"{check.FIXTURE_FAILURE}|{check.CORPUS_LINE}|{check.VERDICT_LINE}"
+            command = dispatch.Command(selector, argv, Path.cwd(), (), (), 1, exit=1,
+                                       tests=(REPLAY_TEST,), select=selection, lines=(receipt.rstrip("\n"),))
+            first = next(line for line in good.splitlines(keepends=True) if line.startswith("[ERROR]"))
+            for output in (good, good.replace(first, "")):
+                with self.subTest(selector=selector, full=output == good), \
+                        patch.dict(os.environ, {check.MUTANT_ENV: selector}), \
+                        patch.object(check.subprocess, "run", return_value=CompletedProcess(argv, 1, output.encode())), \
+                        TextIOWrapper(BytesIO(), encoding="utf-8") as stream, patch.object(sys, "stdout", stream):
+                    if output == good:
+                        self.assertEqual(check.mutant_child(selector, argv), 1)
+                        retained = stream.buffer.getvalue().decode()
+                        self.assertEqual(retained, good + receipt)
+                        dispatch._check_output(command, 1, retained)
+                        check.negative_log(selector, 1, retained.removesuffix(receipt))
+                    else:
+                        with self.assertRaises(dispatch.Rejected):
+                            check.mutant_child(selector, argv)
+                        self.assertEqual(stream.buffer.getvalue(), output.encode())
 
 
 class InboxHistory(unittest.TestCase):

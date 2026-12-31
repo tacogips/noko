@@ -28,6 +28,15 @@ FIXTURE_FAILURE = r".*(?:inboxproof relay fixture:|relay fixture:|inboxproof con
 CORPUS_LINE = r"inboxproof (?:inventory|replay)\b.*"
 VERDICT_LINE = r"inboxproof checked mutant .*"
 ODIN_ROOT = ROOT / "odin/cmd/noko"
+RUNNER_TIME = r"\[[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}\]"
+RUNNER_INFO = rf"\[INFO \] --- {RUNNER_TIME} "
+REPLAY_SITE = "events_inboxproof_darwin_test.odin", "inboxproof_replay"
+MUTANT_SITES = {
+    "duplicate_send": ("events_inboxproof_reply_observe_darwin_test.odin", "inboxproof_reply_compare"),
+    "early_promotion": ("events_inboxproof_reply_observe_darwin_test.odin", "inboxproof_reply_compare"),
+    "dropped_pending": ("events_inboxproof_relay_replay_darwin_test.odin", "relay_proof_observe"),
+    "nonexistent": REPLAY_SITE,
+}
 
 
 def require(condition, message):
@@ -109,19 +118,41 @@ def formal_transcript(producer, raw):
 
 
 def negative_log(selector, status, output):
-    """Check the first scalar difference before emitting a stable receipt line."""
-    native_tests.failed_only(f"main.{ledger.REPLAY}", status, output)
+    """Check live failures in runner order and verify any terminal echo."""
+    name = f"main.{ledger.REPLAY}"
+    native_tests.failed_only(name, status, output)
     raw = re.sub(r"\x1b\[[0-9;]*m", "", output)
-    require(raw.endswith("\n"), "incomplete Inbox negative transcript")
-    require(not re.search(FIXTURE_FAILURE, raw, re.M) and not re.search(f"^{CORPUS_LINE}", raw, re.M)
-            and not re.search(f"^{VERDICT_LINE}", raw, re.M), "unexpected Inbox negative output")
-    _, difference, target = next(item for item in ledger.MUTANTS if item[0] == selector)
-    markers = tuple(
-        re.findall(r"(?:\b(?:reply|relay)/\S+\.itf\.json row \d+\b.*"
-                   r"|\binboxproof replay failed at .*|\bunknown inboxproof mutant\b.*)$", raw, re.M)
+    require(raw.endswith("\n") and "\r" not in raw and "\0" not in raw,
+            "incomplete Inbox negative transcript")
+    mutant = next((item for item in ledger.MUTANTS if item[0] == selector), None)
+    require(mutant is not None, "unplanned Inbox mutant")
+    _, difference, target = mutant
+
+    def error_line(site, message):
+        # The location can move when the Odin source changes.
+        file, proc = site
+        return (rf"\[ERROR\] --- {RUNNER_TIME} \[{re.escape(file)}:[1-9][0-9]*:"
+                rf"{re.escape(proc)}\(\)\] {re.escape(message)}\n")
+
+    header = (
+        rf"{RUNNER_INFO}Starting test runner with 1 thread\.\n"
+        rf"{RUNNER_INFO}The random seed sent to every test is: [0-9]+\. Set with -define:ODIN_TEST_RANDOM_SEED=n\.\n"
+        rf"{RUNNER_INFO}Memory tracking is enabled\. Tests will log their memory usage if there's an issue\.\n"
+        rf"{RUNNER_INFO}< Final Mem/ Total Mem> <  Peak Mem> \(#Free/Alloc\) :: \[package\.test_name\]\n"
     )
-    wanted = (difference, f"inboxproof replay failed at {target}") if target else (difference,)
-    require(markers == wanted, f"wrong first Inbox difference for {selector}: {markers!r}")
+    started = rf"{RUNNER_INFO}Test #(?P<test>[0-9]+) {re.escape(name)} changed state to Running\.\n"
+    failed = rf"{RUNNER_INFO}Test #(?P=test) {re.escape(name)} changed state to Failed\.\n"
+    diagnostics = error_line(MUTANT_SITES[selector], difference)
+    if target:
+        diagnostics += error_line(REPLAY_SITE, f"inboxproof replay failed at {target}")
+    # Reply setup can print its synthetic workflow ID during the selected test.
+    fixture = r"(?:chat-test\n)?" if target and target.startswith("reply/") else ""
+    finished = rf"\n*Finished 1 test in {native_tests._ELAPSED}\. The test failed\.[ \t]*\n"
+    # Odin's footer repeats the first error. The live diagnostic is mandatory
+    # even when the runner includes this exact terminal copy.
+    footer = re.escape(f" - {name} \t{difference}\n")
+    require(re.fullmatch(rf"(?:{header})?{started}{fixture}{diagnostics}{failed}{finished}(?:{footer})?\n*", raw),
+            f"wrong Inbox negative transcript for {selector}")
 
 
 def mutant_child(selector, argv):
