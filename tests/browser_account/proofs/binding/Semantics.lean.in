@@ -1,0 +1,214 @@
+import Lean
+
+namespace AccountBinding
+
+noncomputable section
+open Classical
+local instance (p : Prop) : Decidable p := Classical.propDecidable p
+
+abbrev QSet (α : Type) := α → Prop
+
+def setOfList {α : Type} (values : List α) : QSet α :=
+  fun x => x ∈ values
+
+def setUnion {α : Type} (a b : QSet α) : QSet α :=
+  fun x => a x ∨ b x
+
+def setExclude {α : Type} (a b : QSet α) : QSet α :=
+  fun x => a x ∧ ¬ b x
+
+def setSubset {α : Type} (a b : QSet α) : Prop :=
+  ∀ x, a x → b x
+
+theorem setExt {α : Type} (a b : QSet α) : a = b ↔ ∀ x, a x ↔ b x := by
+  constructor
+  · rintro rfl x
+    exact Iff.rfl
+  · intro h
+    exact funext (fun x => propext (h x))
+
+-- QUINT VALUATION
+
+-- All writes constrain the same post-valuation. Branch guards and choice
+-- domains close over the old state and local operands, without reading writes.
+inductive Action : Type 1 where
+  | test (condition : Prop)
+  | write (assignment : Valuation → Prop)
+  | all (left right : Action)
+  | any (left right : Action)
+  | choose {α : Type} (domain : QSet α) (body : α → Action)
+
+def Holds (post : Valuation) : Action → Prop
+  | .test condition => condition
+  | .write assignment => assignment post
+  | .all left right => Holds post left ∧ Holds post right
+  | .any left right => Holds post left ∨ Holds post right
+  | .choose domain body => ∃ x, domain x ∧ Holds post (body x)
+
+-- One case fixes the alternatives and fresh operands. Conjunctive subactions
+-- share the post-valuation but make independent choices.
+def Branch : Action → Type
+  | .test _ => Unit
+  | .write _ => Unit
+  | .all left right => Branch left × Branch right
+  | .any left right => Branch left ⊕ Branch right
+  | .choose _ body => Σ x, Branch (body x)
+
+def CaseHolds (post : Valuation) : (action : Action) → Branch action → Prop
+  | .test condition, _ => condition
+  | .write assignment, _ => assignment post
+  | .all left right, pair =>
+      CaseHolds post left pair.1 ∧ CaseHolds post right pair.2
+  | .any left right, index =>
+      match index with
+      | .inl a => CaseHolds post left a
+      | .inr b => CaseHolds post right b
+  | .choose domain body, pair =>
+      domain pair.1 ∧ CaseHolds post (body pair.1) pair.2
+
+theorem holds_iff_case (post : Valuation) (action : Action) :
+    Holds post action ↔ ∃ branch : Branch action, CaseHolds post action branch := by
+  induction action with
+  | test condition =>
+      exact ⟨fun h => ⟨(), h⟩, fun ⟨_, h⟩ => h⟩
+  | write assignment =>
+      exact ⟨fun h => ⟨(), h⟩, fun ⟨_, h⟩ => h⟩
+  | all left right leftIH rightIH =>
+      constructor
+      · intro h
+        obtain ⟨a, ha⟩ := leftIH.mp h.1
+        obtain ⟨b, hb⟩ := rightIH.mp h.2
+        exact ⟨(a, b), ha, hb⟩
+      · rintro ⟨⟨a, b⟩, ha, hb⟩
+        exact ⟨leftIH.mpr ⟨a, ha⟩, rightIH.mpr ⟨b, hb⟩⟩
+  | any left right leftIH rightIH =>
+      constructor
+      · rintro (hl | hr)
+        · obtain ⟨a, ha⟩ := leftIH.mp hl
+          exact ⟨Sum.inl a, ha⟩
+        · obtain ⟨b, hb⟩ := rightIH.mp hr
+          exact ⟨Sum.inr b, hb⟩
+      · rintro ⟨branch, h⟩
+        cases branch with
+        | inl a => exact Or.inl (leftIH.mpr ⟨a, h⟩)
+        | inr b => exact Or.inr (rightIH.mpr ⟨b, h⟩)
+  | @choose α domain body ih =>
+      constructor
+      · rintro ⟨x, member, h⟩
+        obtain ⟨b, hb⟩ := (ih x).mp h
+        exact ⟨⟨x, b⟩, member, hb⟩
+      · rintro ⟨⟨x, b⟩, member, h⟩
+        exact ⟨x, member, (ih x).mpr ⟨b, h⟩⟩
+
+-- QUINT DECLARATIONS
+
+def Init (v : Valuation) : Prop := Holds v init
+def Step (v w : Valuation) : Prop := Holds w (step v.s)
+
+theorem step_iff_cases (v w : Valuation) :
+    Step v w ↔ ∃ branch : Branch (step v.s), CaseHolds w (step v.s) branch :=
+  holds_iff_case w (step v.s)
+
+theorem step_only_reads_state (v u w : Valuation) (same : v.s = u.s) :
+    Step v w ↔ Step u w := by
+  unfold Step
+  rw [same]
+
+def pendingInvariant (p : State) (id : String) : Prop :=
+  let c := pending p id
+  if c.kind = "none" then c = noCeremony
+  else kinds c.kind ∧ c.lease.incarnation = p.incarnation ∧
+    p.started (identityOf p id) ∧ ¬ p.consumed (identityOf p id)
+
+def workInvariant (p : State) : Prop :=
+  let w := p.work
+  let identity := identityOf p w.ceremonyId
+  if w.phase = "idle" then w = noWork
+  else ids w.ceremonyId ∧ kinds w.ceremony.kind ∧
+    w.ceremony.lease.incarnation = p.incarnation ∧ p.consumed identity ∧
+    ((w.phase = "taken" ∨ w.phase = "checked") ∧ ¬ p.committed identity ∨
+     (w.phase = "committed" ∨ w.phase = "reserved") ∧ p.committed identity) ∧
+    (w.phase = "reserved" → p.slot.phase = "empty" ∧ hashes w.hash ∧
+      0 < w.ceremony.lease.slotId ∧ w.ceremony.lease.slotId = p.highWater)
+
+def slotInvariant (p : State) : Prop :=
+  (p.rowA = "owned" ↔ p.slot.hash = "hashA" ∧ p.slot.phase ≠ "empty") ∧
+  (p.rowB = "owned" ↔ p.slot.hash = "hashB" ∧ p.slot.phase ≠ "empty") ∧
+  (if p.slot.phase = "empty" then p.slot = noSlot
+   else (p.slot.phase = "provisional" ∨ p.slot.phase = "live" ∨ p.slot.phase = "retired") ∧
+     hashes p.slot.hash ∧ p.slot.lease.incarnation = p.incarnation ∧
+     0 < p.slot.lease.slotId ∧ p.slot.lease.slotId ≤ p.highWater ∧ ∃ id, p.started id)
+
+def I (p : State) : Prop :=
+  (p.incarnation = 1 ∨ p.incarnation = 2) ∧
+  (∀ id, p.started id → id = "A1" ∨ id = "B1" ∨
+    p.incarnation = 2 ∧ (id = "A2" ∨ id = "B2")) ∧
+  setSubset p.committed p.consumed ∧ setSubset p.consumed p.started ∧
+  pendingInvariant p "A" ∧ pendingInvariant p "B" ∧ workInvariant p ∧
+  0 ≤ p.redemptions ∧ p.redemptions ≤ 1 ∧
+  0 ≤ p.highWater ∧ p.highWater ≤ 2 ∧ slotInvariant p ∧
+  (p.stopped → p.ceremonyA = noCeremony ∧ p.ceremonyB = noCeremony ∧
+    p.work = noWork ∧ p.slot.phase ≠ "provisional" ∧ p.slot.phase ≠ "live")
+
+def initial : Valuation :=
+  { s := cold, inp := noInput, result := "initialized", effect := "none", observed := noEvidence }
+
+theorem init_unique (v : Valuation) (h : Init v) : v = initial := by
+  cases v with
+  | mk s inp result effect observed =>
+    change s = cold ∧ inp = noInput ∧ result = "initialized" ∧
+      effect = "none" ∧ observed = noEvidence at h
+    rcases h with ⟨rfl, rfl, rfl, rfl, rfl⟩
+    rfl
+
+set_option linter.unusedSimpArgs false in
+theorem init_establishes (v : Valuation) (h : Init v) : I v.s ∧ safe v := by
+  rw [init_unique v h]
+  simp [initial, I, pendingInvariant, workInvariant, slotInvariant, pending,
+    safe, repeatCeremonySafe, doubleRedeemSafe, equalDeadlineSafe, equalInvitationSafe,
+    changedSubjectSafe, staleCountSafe, cookieReentrySafe, registerLoginSafe,
+    reuseSlotSafe, wrapSlotSafe, evictLiveSafe, reviveLogoutSafe, committedAfterTake,
+    ownedRows, deliveryBeforeActivation, authorityLossSafe, didCommit, cold,
+    noCeremony, noWork, noSlot, noInput, noEvidence, noLease, setSubset, setOfList]
+
+-- Every case, including refusals and stutters, is still owed this obligation.
+-- It is intentionally a proposition, with no inhabitant assumed by the target.
+def OneStep : Prop :=
+  ∀ v w, I v.s → Step v w → I w.s ∧ safe w
+
+def OneStepCases : Prop :=
+  ∀ v w (branch : Branch (step v.s)), I v.s →
+    CaseHolds w (step v.s) branch → I w.s ∧ safe w
+
+theorem one_step_iff_case_obligations : OneStep ↔ OneStepCases := by
+  constructor
+  · intro preserve v w branch invariant caseHolds
+    exact preserve v w invariant ((step_iff_cases v w).mpr ⟨branch, caseHolds⟩)
+  · intro preserve v w invariant edge
+    obtain ⟨branch, caseHolds⟩ := (step_iff_cases v w).mp edge
+    exact preserve v w branch invariant caseHolds
+
+inductive Reachable : Valuation → Prop where
+  | start {v} : Init v → Reachable v
+  | advance {v w} : Reachable v → Step v w → Reachable w
+
+theorem reachable_satisfies (preserve : OneStep) {v : Valuation}
+    (path : Reachable v) : I v.s ∧ safe v := by
+  induction path with
+  | start h => exact init_establishes _ h
+  | advance _ edge ih => exact preserve _ _ ih.1 edge
+
+theorem reachable_safe (preserve : OneStep) {v : Valuation} (path : Reachable v) :
+    safe v :=
+  (reachable_satisfies preserve path).2
+
+#print axioms setExt
+#print axioms step_iff_cases
+#print axioms step_only_reads_state
+#print axioms init_establishes
+#print axioms one_step_iff_case_obligations
+#print axioms reachable_safe
+
+end
+
+end AccountBinding
