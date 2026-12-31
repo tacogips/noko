@@ -32,6 +32,8 @@ TASKS = {
 }
 PRIVATE_ENV = {"HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
                "XDG_CACHE_HOME", "TMPDIR", "TMP", "TEMP"}
+CF_ENCODING = "__CF_USER_TEXT_ENCODING"
+CF_POISON = "fixture-ambient-encoding-poison"
 
 
 class TaskGraph(unittest.TestCase):
@@ -137,6 +139,45 @@ elif kind == "export":
 '''
 
 
+CHECK_LAUNCH_ENV = '''
+# Seed the owner after Python startup so the marker is definitely in its ambient env.
+os.environ[cf_encoding] = cf_poison
+popen = subprocess.Popen
+
+def checked_popen(argv, **kwargs):
+    env = kwargs["env"]
+    assert os.environ[cf_encoding] == cf_poison
+    log = Path(kwargs["stdout"].name)
+    label = log.stem
+    if label in ("placement", "delivery-export"):
+        expected = placement_env
+    elif label == "check-modes":
+        expected = {"PATH": placement_env["PATH"], "LC_ALL": "C"}
+        if os.environ.get("ODIN_CHECK_RELEASE") == "1":
+            expected["ODIN_CHECK_RELEASE"] = "1"
+    else:
+        scratch = Path(env["HOME"]).parent
+        assert scratch.parent == placement and scratch.name.startswith("run."), scratch
+        expected = {
+            "HOME": str(scratch / "home"), "XDG_CONFIG_HOME": str(scratch / "config"),
+            "XDG_DATA_HOME": str(scratch / "data"), "XDG_STATE_HOME": str(scratch / "state"),
+            "XDG_CACHE_HOME": str(scratch / "cache"), "TMPDIR": str(scratch / "tmp"),
+            "TMP": str(scratch / "tmp"), "TEMP": str(scratch / "tmp"),
+            "PATH": scope_path, "LC_ALL": "C", "ODIN_BUILD_ROOT": str(placement.parent),
+            "RAVEN_OUTPUT_DIR": str(log.parent),
+        }
+        if os.environ.get("ODIN_CHECK_RELEASE") == "1":
+            expected["ODIN_CHECK_RELEASE"] = "1"
+        if label in ("entry-head", "handoff-head", "exit-head"):
+            expected.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null",
+                            GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0")
+    assert env == expected, (label, env, expected)
+    return popen(argv, **kwargs)
+
+subprocess.Popen = checked_popen
+'''
+
+
 class LaunchFixture(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve(strict=True)
@@ -157,6 +198,9 @@ class LaunchFixture(unittest.TestCase):
         self.home = self.tmp / "original home"
         self.home.mkdir()
         self.compiler = self.tmp / "compiler with spaces"
+        self.placement_env = {"HOME": str(self.home), "ODIN_BUILD_ROOT": str(self.scratch),
+                              "PATH": SYSTEM, "LC_ALL": "C"}
+        self.scope_path = f"{PYTHON.parent}:{self.compiler}:{SYSTEM}"
         self.compiler.mkdir()
         for name in ("base", "core"):
             (self.compiler / name).mkdir()
@@ -208,10 +252,13 @@ class LaunchFixture(unittest.TestCase):
         self.bootstrap = self.suite / "bootstrap.py"
         self.bootstrap.write_text(
             "from pathlib import Path\nimport sys\n"
+            "import os, subprocess\n"
             "sys.path.insert(0, str(Path(__file__).parent))\n"
             "import launch\n"
             f"launch.CLT = Path({str(self.clt)!r})\nlaunch.SANDBOX = {str(sandbox)!r}\n"
-            "sys.exit(launch.main(sys.argv[1:]))\n")
+            f"placement_env = {self.placement_env!r}\nplacement = Path({str(self.placement)!r})\n"
+            f"scope_path = {self.scope_path!r}\ncf_encoding = {CF_ENCODING!r}\ncf_poison = {CF_POISON!r}\n"
+            + CHECK_LAUNCH_ENV + "sys.exit(launch.main(sys.argv[1:]))\n")
         self.prepared = {}
         for mode in ("check", "bin"):
             directory = self.root / ".raven" / mode
@@ -255,6 +302,19 @@ class LaunchFixture(unittest.TestCase):
         return [event for event in map(json.loads, self.recording.read_text().splitlines())
                 if event["name"] == name]
 
+    def python_environment(self, clean_env):
+        if sys.platform != "darwin":
+            return clean_env
+        # Match the fixture interpreter, startup flags, cwd and clean input env.
+        probe = subprocess.run([PYTHON, "-IB", "-c", "import json, os; print(json.dumps(dict(os.environ)))"],
+                               cwd=self.root, env=clean_env, capture_output=True, timeout=10, check=True)
+        observed = json.loads(probe.stdout)
+        value = observed[CF_ENCODING]
+        self.assertNotEqual(value, CF_POISON)
+        expected = {**clean_env, CF_ENCODING: value}
+        self.assertEqual(observed, expected)
+        return expected
+
     def receipt(self, scope, status):
         evidence, = (self.root / ".raven").glob(f"completion-{scope}.*")
         records = [json.loads(line) for line in (evidence / "receipt.jsonl").read_text().splitlines()]
@@ -283,9 +343,11 @@ class LaunchFixture(unittest.TestCase):
                 self.assertEqual(scope_event["argv"], (["--ordinary"] if scope == "services" else [])
                                  + [str(item) for item in pair])
                 env = scope_event["env"]
-                self.assertEqual(set(env) - {"PWD", "SHLVL", "_"},
-                                 PRIVATE_ENV | {"PATH", "LC_ALL", "ODIN_BUILD_ROOT", "RAVEN_OUTPUT_DIR"})
-                self.assertEqual(env["PATH"], f"{PYTHON.parent}:{self.compiler}:{SYSTEM}")
+                keys = PRIVATE_ENV | {"PATH", "LC_ALL", "ODIN_BUILD_ROOT", "RAVEN_OUTPUT_DIR"}
+                expected = self.python_environment({key: env[key] for key in keys})
+                self.assertEqual({key: value for key, value in env.items() if key not in {"PWD", "SHLVL", "_"}},
+                                 expected)
+                self.assertEqual(env["PATH"], self.scope_path)
                 self.assertEqual(env["LC_ALL"], "C")
                 self.assertEqual(env["ODIN_BUILD_ROOT"], str(self.scratch))
                 self.assertEqual(env["TMP"], env["TMPDIR"])
@@ -325,10 +387,9 @@ class LaunchFixture(unittest.TestCase):
                     "--toolchain-digest", self.spec["TOOLCHAIN_SHA256"], "--",
                     str(PYTHON), "-IB", str(SUITE / "services/delivery.py"), work, command, sibling, frozen,
                 ])
-                placement_env = {"HOME": str(self.home), "ODIN_BUILD_ROOT": str(self.scratch),
-                                 "PATH": SYSTEM, "LC_ALL": "C"}
-                self.assertEqual(event["env"], placement_env)
-                self.assertEqual(self.records("placement")[-1]["env"], placement_env)
+                expected = self.python_environment(self.placement_env)
+                self.assertEqual(event["env"], expected)
+                self.assertEqual(self.records("placement")[-1]["env"], expected)
                 self.assertEqual(event["cwd"], str(self.root))
                 self.assertEqual(event["optimized"], 0)
                 for build, package, output in zip(self.records("build")[-2:],
