@@ -1,10 +1,13 @@
 """Run the Darwin Flowproof consumers against a verified, private corpus snapshot."""
 
 from contextlib import ExitStack, suppress
+from dataclasses import dataclass
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import secrets
 import shutil
 import signal
 import stat
@@ -47,6 +50,7 @@ SELECTOR_TESTS = (
     "selection.selection_itf_number_and_duplicate_key_validation",
     "selection.selection_catalog_binds_and_checks_committed_ticket",
     "selection.selection_itf_compares_entire_initial_state",
+    "selection.selection_grant_survives_argv_reuse",
 )
 RUNHOST_TESTS = (
     "runhost.flowproof_selector_matrix",
@@ -60,6 +64,38 @@ OFFLINE = "(version 1) (allow default) (deny network*)"
 MANIFEST_LIMIT = 1024 * 1024
 TRACE_LIMIT = {"selection": 256 * 1024, "publication": 32 * 1024 * 1024}
 CORPUS_LIMIT = 128 * 1024 * 1024
+SELECTION_SOURCE = "tests/flowproof/selection.qnt"
+SELECTION_PROFILE = (
+    ("named/scope_run.itf.json", 4),
+    ("named/secondary_run.itf.json", 6),
+    ("named/ticket_run.itf.json", 4),
+    ("named/storage_run.itf.json", 4),
+    *((f"random/{index}.itf.json", 61) for index in range(100)),
+)
+SELECTION_TRACES = 104
+SELECTION_ROWS = 6118
+SELECTION_LINES = 6222
+LINE_LIMIT = 8 * 1024
+STREAM_LIMIT = SELECTION_LINES * LINE_LIMIT
+RECEIPT = b"flowproof paired"
+SELECTION_ENV = ("FLOWPROOF_SELECTION_DIR", "FLOWPROOF_SELECTION_FD", "FLOWPROOF_SELECTION_RUN_ID")
+
+
+@dataclass(frozen=True)
+class SelectionTrace:
+    path: str
+    snapshot: Path
+    size: int
+    digest: str
+    count: int
+
+
+@dataclass(frozen=True)
+class SelectionBlock:
+    trace: SelectionTrace
+    offset: int
+    end: int
+    digest: str
 
 
 class CommandFailed(ValueError):
@@ -115,20 +151,25 @@ def file_digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def run_logged(argv, log, *, cwd=ROOT, env=None, check=False, timeout=None):
+def run_logged(argv, log, *, cwd=ROOT, env=None, check=False, timeout=None, input_bytes=None, pass_fds=()):
     argv = [os.fspath(arg) for arg in argv]
     timed_out = False
     with log.open("xb") as output:
         try:
-            child = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                                     stdout=output, stderr=subprocess.STDOUT, process_group=0)
+            child = subprocess.Popen(argv, cwd=cwd, env=env,
+                                     stdin=subprocess.DEVNULL if input_bytes is None else subprocess.PIPE,
+                                     stdout=output, stderr=subprocess.STDOUT, process_group=0, pass_fds=pass_fds)
         except OSError as error:
             output.write(f"\n{error}\n".encode())
             code = 127
         else:
             with child:
                 try:
-                    code = child.wait(timeout)
+                    if input_bytes is None:
+                        code = child.wait(timeout)
+                    else:
+                        child.communicate(input_bytes, timeout=timeout)
+                        code = child.returncode
                 except subprocess.TimeoutExpired:
                     timed_out = True
                     with suppress(ProcessLookupError):
@@ -139,10 +180,12 @@ def run_logged(argv, log, *, cwd=ROOT, env=None, check=False, timeout=None):
                         os.killpg(child.pid, signal.SIGKILL)
                     flush_log(output, child.wait())
                     raise
+        output.flush()
+        body_size = output.tell()
         flush_log(output, code, timed_out)
 
     result = {"argv": argv, "cwd": str(cwd), "log": str(log), "sha256": file_digest(log),
-              "exit": code, "timedOut": timed_out}
+              "exit": code, "timedOut": timed_out, "bodyBytes": body_size}
     if check and (code != 0 or timed_out):
         raise CommandFailed(f"exit {code} from {argv[0]}: {log}")
     return result
@@ -231,6 +274,7 @@ def snapshot(scope, destination, inventory, retained):
                 and type(manifest["schema"]) is int and manifest["schema"] == 1 and manifest["module"] == model
                 and manifest["model"] == f"tests/flowproof/{model}.qnt", f"invalid {model} manifest")
         paths = {}
+        selection_entries = []
         budget = CORPUS_LIMIT
         counts = {"named": 0, "random": 0, "rows": 0}
         for kind, stems in (("named", [f"{name}_run" for name in witnesses]), ("random", list(map(str, range(100))))):
@@ -253,9 +297,239 @@ def snapshot(scope, destination, inventory, retained):
                 replica = target / relative
                 write(replica, data)
                 paths[relative] = replica
+                if model == "selection":
+                    selection_entries.append(SelectionTrace(relative, replica, entry["bytes"],
+                                                            entry["sha256"], len(doc["states"])))
         write(target / "manifest.json", raw)
         products[model] = {"manifest": manifest_hash, "counts": counts, "paths": paths}
+        if model == "selection":
+            products[model]["entries"] = tuple(selection_entries)
     return products
+
+
+SELECTION_INPUT = dict.fromkeys(("op", "saved", "location", "coordinate", "selector", "variant"), str) | {
+    "sequence": int,
+}
+SELECTION_STATE = {
+    "inp": SELECTION_INPUT,
+    "saved": str,
+    "lowered": dict.fromkeys(("tag", "arm", "operation", "account"), str),
+    "preview": {
+        **dict.fromkeys(("service", "gmail", "google"), bool),
+        **dict.fromkeys(("stepId", "source", "instance"), str),
+        "sequence": int,
+    },
+    "observed": {
+        **dict.fromkeys(("parseKind", "structural", "binding", "preparation", "guardResult"), str),
+        "grant": dict.fromkeys(("arm", "operation", "account", "readerAccount", "readerRight", "readPath",
+                               "storageAccount", "bucketRight", "objectRight", "listRight", "payment",
+                               "approvalId", "confirmation"), str),
+        "dispatch": {
+            **dict.fromkeys(("serviceOnly", "activePresent", "livePresent", "cancelPresent", "startedPresent",
+                             "deadlinePresent", "previewValid", "policyPresent", "productivityBound"), bool),
+            **dict.fromkeys(("inode", "runId", "serial", "wave", "item"), int),
+        },
+        **dict.fromkeys(("remainingMs", "budgetMs", "workerEntries"), int),
+        "anchoredBeforeSample": bool,
+    },
+    "draftBeforeSend": bool,
+    "previousExact": bool,
+}
+
+
+def native_integer(text):
+    require(re.fullmatch(r"0|[1-9][0-9]{0,18}", text) is not None
+            and (len(text) < 19 or text <= "9223372036854775807"),
+            f"invalid selection integer: {text[:24]}")
+    return int(text)
+
+
+def check_record(value, schema, location):
+    if isinstance(schema, dict):
+        require(type(value) is dict and value.keys() == schema.keys(), f"invalid fields: {location}")
+        for key, child in schema.items():
+            check_record(value[key], child, f"{location}.{key}")
+        return
+    require(type(value) is schema, f"invalid type: {location}")
+    if schema is str:
+        require("\0" not in value, f"NUL in {location}")
+        value.encode("utf-8")  # Reject unpaired surrogate escapes.
+
+
+def selection_line(stream, offset, location):
+    end = stream.find(b"\n", offset, offset + LINE_LIMIT)
+    require(offset < end, f"missing, empty or oversized selection line: {location}")
+    try:
+        raw = stream[offset:end]
+        require(b"\0" not in raw, "NUL in selection JSON")
+        value = json.loads(raw.decode("utf-8"), object_pairs_hook=unique, parse_int=native_integer,
+                           parse_float=invalid_number, parse_constant=invalid_number)
+    except (ValueError, RecursionError) as error:
+        raise ValueError(f"invalid selection JSON at {location}: {error}") from error
+    return value, end + 1
+
+
+def selection_input(row, location):
+    inp = row["inp"]
+    seq = inp.get("sequence")
+    require(type(seq) is dict and seq.keys() == {"#bigint"} and type(seq["#bigint"]) is str,
+            f"invalid ITF sequence: {location}")
+    digits = seq["#bigint"]
+    # Match the existing private ITF input reader's six-digit bound.
+    require(re.fullmatch(r"0|[1-9][0-9]{0,5}", digits) is not None, f"invalid ITF sequence: {location}")
+    result = dict(inp, sequence=int(digits))
+    check_record(result, SELECTION_INPUT, f"{location} inp")
+    return result
+
+
+def selection_root(product):
+    return product["entries"][0].snapshot.parents[1]
+
+
+def selection_document(entry):
+    raw = read_product(entry.snapshot, TRACE_LIMIT["selection"])
+    require(len(raw) == entry.size and digest(raw) == entry.digest, f"selection snapshot changed: {entry.path}")
+    kind, filename = entry.path.split("/")
+    doc = trace_document(raw, "selection", kind, filename.removesuffix(".itf.json"), entry.snapshot)
+    require(doc["#meta"]["source"] == SELECTION_SOURCE and len(doc["states"]) == entry.count,
+            f"invalid selection profile for {entry.path}")
+    return doc
+
+
+def selection_manifest(product):
+    profile = tuple((entry.path, entry.count) for entry in product["entries"])
+    require(profile == SELECTION_PROFILE and len(profile) == SELECTION_TRACES
+            and sum(count for _, count in profile) == SELECTION_ROWS, "invalid selection snapshot inventory")
+    root = selection_root(product)
+    require(root.is_absolute() and root == root.resolve(strict=True), f"noncanonical selection snapshot: {root}")
+    corpus_directory(root, ("manifest.json", "named", "random"))
+    for kind, profile_entries in (("named", profile[:4]), ("random", profile[4:])):
+        corpus_directory(root / kind, (path.split("/")[1] for path, _ in profile_entries))
+    raw = read_product(root / "manifest.json", MANIFEST_LIMIT)
+    require(digest(raw) == product["manifest"], "selection snapshot manifest changed")
+    for entry in product["entries"]:
+        require(entry.snapshot == root / entry.path and entry.snapshot.is_absolute(),
+                f"invalid selection snapshot path: {entry.path}")
+
+
+def validate_selection_stream(stream, product, run_id):
+    require(0 < len(stream) <= STREAM_LIMIT, "invalid selection stream length")
+    require(re.fullmatch(r"[0-9a-f]{64}", run_id) is not None, "invalid selection run identity")
+    selection_manifest(product)
+    blocks = []
+    offset = 0
+    for entry in product["entries"]:
+        doc = selection_document(entry)
+        start = offset
+        header, offset = selection_line(stream, offset, entry.path)
+        expected = {"version": 1, "runId": run_id, "source": SELECTION_SOURCE, "path": entry.path,
+                    "bytes": entry.size, "traceDigest": entry.digest, "count": entry.count}
+        check_record(header, {key: type(value) for key, value in expected.items()}, entry.path)
+        require(header == expected, f"wrong selection header: {entry.path}")
+        for index, row in enumerate(doc["states"]):
+            location = f"{entry.path} step {index}"
+            observed, offset = selection_line(stream, offset, location)
+            check_record(observed, {"index": int, "actual": SELECTION_STATE}, location)
+            require(observed["index"] == index, f"wrong selection index: {location}")
+            require(observed["actual"]["inp"] == selection_input(row, location),
+                    f"wrong selection input: {location}")
+        blocks.append(SelectionBlock(entry, start, offset, digest(stream[start:offset])))
+    require(offset == len(stream), "trailing selection observations")
+    require(len(blocks) + sum(block.trace.count for block in blocks) == SELECTION_LINES,
+            "wrong selection line count")
+    return tuple(blocks)
+
+
+def selection_invocation(commit, mode, model, manifest, binaries):
+    record = {"nonce": secrets.token_hex(32), "commit": commit, "mode": mode,
+              "model": {"source": SELECTION_SOURCE, "sha256": model}, "manifest": manifest,
+              "binaries": {name: dict(binaries[name]) for name in ("runhost", "replay")}}
+    return record, digest(json.dumps(record, sort_keys=True, separators=(",", ":")).encode("ascii"))
+
+
+def read_selection_descriptor(stream):
+    info = os.fstat(stream.fileno())
+    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 0 and info.st_uid == os.geteuid()
+            and stat.S_IMODE(info.st_mode) == 0o600 and 0 < info.st_size <= STREAM_LIMIT,
+            "invalid anonymous selection stream")
+    stream.seek(0)
+    data = stream.read(info.st_size + 1)
+    after = os.fstat(stream.fileno())
+    require(len(data) == info.st_size == after.st_size and info.st_ctime_ns == after.st_ctime_ns
+            and info.st_mtime_ns == after.st_mtime_ns, "anonymous selection stream changed during read")
+    return data
+
+
+def command_output(result, code):
+    path = Path(result["log"])
+    require(result["exit"] == code and not result["timedOut"], f"expected exit {code}: {path}")
+    raw = path.read_bytes()
+    boundary = result["bodyBytes"]
+    require(digest(raw) == result["sha256"] and raw[boundary:] == f"\nexit={code}\n".encode("ascii"),
+            f"incomplete or changed command log: {path}")
+    return raw[:boundary]
+
+
+def producer_output(result):
+    native_tests.clean(RUNHOST_TESTS, result["exit"], command_output(result, 0).decode("utf-8", errors="replace"))
+
+
+def paired_receipt(result, run_id, block):
+    entry = block.trace
+    body = command_output(result, 0)
+    line = f"flowproof paired {run_id} {entry.path} {entry.digest} {block.digest} {entry.count}\n".encode("ascii")
+    require(body.count(RECEIPT) == 1 and (body == line or body.endswith(b"\n" + line)),
+            f"wrong or missing paired completion: {result['log']}")
+    return {"path": entry.path, "traceDigest": entry.digest, "blockDigest": block.digest, "count": entry.count,
+            "log": result["log"], "logSha256": result["sha256"], "exit": result["exit"],
+            "timedOut": result["timedOut"]}
+
+
+def check_paired_failure(result, path, steps, fields):
+    body = command_output(result, 1)
+    prefix = f"flowproof selection {path} ({SELECTION_SOURCE}) step ".encode("utf-8")
+    diagnostics = [line[len(prefix):] for line in body.split(b"\n") if line.startswith(prefix)]
+    require(RECEIPT not in body and diagnostics, f"missing paired rejection: {result['log']}")
+    match = re.fullmatch(rb"(-?\d+) ([^:]+): .*", diagnostics[0])
+    require(match is not None and int(match[1]) in steps, f"wrong paired rejection step: {result['log']}")
+    field = match[2].decode("ascii")
+    # Reader and comparator diagnostics can qualify the failing field with the
+    # enclosing header, block or private observation.
+    require(any(field == expected or field.endswith("." + expected) for expected in fields),
+            f"wrong paired rejection field: {result['log']}")
+
+
+def selection_coverage(receipts, blocks):
+    require(len(receipts) == len(blocks) == SELECTION_TRACES
+            and sum(receipt["count"] for receipt in receipts) == SELECTION_ROWS
+            and all((receipt["path"], receipt["count"], receipt["traceDigest"], receipt["blockDigest"])
+                    == (block.trace.path, block.trace.count, block.trace.digest, block.digest)
+                    for receipt, block in zip(receipts, blocks, strict=True)),
+            "incomplete or unordered paired selection coverage")
+
+
+def selection_mutant(stream, blocks, choose, change):
+    for block in blocks:
+        original = stream[block.offset:block.end]
+        _, offset = selection_line(original, 0, block.trace.path)
+        for index in range(block.trace.count):
+            row, end = selection_line(original, offset, block.trace.path)
+            if choose(row["actual"]["inp"]):
+                change(row["actual"]["observed"])
+                line = json.dumps(row, separators=(",", ":")).encode("utf-8") + b"\n"
+                return block, index, original[:offset] + line + original[end:]
+            offset = end
+    raise ValueError("no input for paired semantic mutation")
+
+
+def selector_tests():
+    # Register every added test from the checked selection test source, without
+    # relying on the consumer lane's choice of names or on runner discovery.
+    source = (HERE / "replay/selection/selection_darwin_test.odin").read_text()
+    declared = re.findall(r"^@\(test\)\s+([A-Za-z_]\w*)\s*::\s*proc\(", source, re.M)
+    additional = tuple(f"selection.{name}" for name in declared if f"selection.{name}" not in SELECTOR_TESTS)
+    require(additional, "missing paired selection unit tests")
+    return SELECTOR_TESTS + additional
 
 
 def executable(path):
@@ -302,22 +576,28 @@ class Mode:
         self.failures = []
         self.binaries = {}
         self.prerequisites = {}
+        self.pairing = None
+        self.selection_validation = None
         self.output.mkdir(mode=0o700)
         self.scratch.mkdir(mode=0o700)
         self.env = isolate(scratch / "home", scratch / "tmp")
         # Compiler resolution and dependency setup use the outer HOME.
         self.setup = dict(os.environ, TMPDIR=self.env["TMPDIR"], TMP=self.env["TMP"], TEMP=self.env["TEMP"])
         self.setup.pop("PYTHONOPTIMIZE", None)
+        for name in SELECTION_ENV:
+            self.setup.pop(name, None)
         if label == "none":
             self.setup.pop(check_modes.VARIABLE, None)
         self.odin = shutil.which("odin")
         require(self.odin is not None, "the prepared Odin compiler must be on PATH")
         self.odin = str(Path(self.odin).absolute())
 
-    def run(self, label, argv, *, setup=False, timeout=None):
+    def run(self, label, argv, *, setup=False, timeout=None, child_env=None, input_bytes=None, pass_fds=()):
         log = self.output / f"{label}.log"
+        env = self.setup if setup else self.env
         result = run_logged(argv, log, cwd=ROOT if setup else self.scratch,
-                            env=self.setup if setup else self.env, timeout=timeout)
+                            env=env if child_env is None else env | child_env, timeout=timeout,
+                            input_bytes=input_bytes, pass_fds=pass_fds)
         self.commands.append(result)
         return result
 
@@ -388,7 +668,7 @@ class Mode:
 
     def attempt(self, label, check):
         try:
-            check()
+            return check()
         except (OSError, ValueError, native_tests.Rejected) as error:
             self.reject(label, error)
 
@@ -397,17 +677,148 @@ class Mode:
                              timeout=native_tests.LIMIT)
         native_tests.clean(names, 0, output)
 
-    def selection(self, paths):
+    def selection(self, product, commit, source):
         self.record("runhost", self.build("runhost-tests", "odin/runhost", *UNIT,
                                           "-define:NOKO_FLOWPROOF_REPLAY=true"))
         self.record("selection", self.build("selection-tests", HERE / "replay/selection", *UNIT))
         self.seal("selection")
-        self.env["FLOWPROOF_SELECTION_DIR"] = str(next(iter(paths.values())).parents[1])
-        self.attempt("runhost", lambda: self.units("runhost", RUNHOST_TESTS))
-        self.attempt("selection-tests", lambda: self.units("selection", SELECTOR_TESTS))
-        for name, path in paths.items():
-            self.attempt(f"selection/{name}", lambda: self.replay_selection("selection-" + trace_label(name), path))
-        self.attempt("scope-sensitivity", lambda: self.scope_control(paths["named/scope_run.itf.json"]))
+        self.pairing = {"dispatches": [], "receipts": [], "controls": {},
+                        "counts": {"attempted": 0, "completed": 0, "comparisons": 0}}
+        evidence = self.pairing
+        prepared = self.attempt("runhost", lambda: self.produce_selection(product, commit, source))
+        tests = self.attempt("selection test registration", selector_tests)
+        self.attempt("selection-tests", lambda: self.units("selection", tests or SELECTOR_TESTS))
+        self.attempt("scope-sensitivity", lambda: self.scope_control(product["paths"]["named/scope_run.itf.json"]))
+        if prepared is None:
+            self.reject("selection pairing", "paired replay requires the completed and validated runhost stream")
+            return
+        run_id, stream, blocks = prepared
+        for block in blocks:
+            name = block.trace.path
+            evidence["counts"]["attempted"] += 1
+            result = self.attempt(f"selection/{name} dispatch", lambda: self.run_paired(
+                "selection-" + trace_label(name), block, run_id, stream[block.offset:block.end]))
+            if result is not None:
+                evidence["dispatches"].append(result)
+                receipt = self.attempt(f"selection/{name} receipt", lambda: self.checked_receipt(result, run_id, block))
+                if receipt is not None:
+                    evidence["receipts"].append(receipt)
+                    evidence["counts"]["completed"] += 1
+                    evidence["counts"]["comparisons"] += receipt["count"]
+        self.selection_controls(run_id, stream, blocks)
+        self.selection_validation = (product, run_id, blocks)
+
+    def produce_selection(self, product, commit, source):
+        selection_manifest(product)
+        self.check_binaries()
+        record, run_id = selection_invocation(commit, self.label, source, product["manifest"], self.binaries)
+        evidence = self.pairing
+        evidence.update({"runId": run_id, "invocation": record})
+        write_json(self.output / "selection-invocation.json", {"runId": run_id, "record": record})
+        with tempfile.TemporaryFile(mode="w+b", dir=self.output) as output:
+            fd = output.fileno()
+            require(fd >= 3 and os.fstat(fd).st_nlink == 0, "expected an anonymous selection descriptor >= 3")
+            result = self.run("test-runhost", [*SANDBOX, OFFLINE, self.binary("runhost"),
+                              "-tests:" + ",".join(RUNHOST_TESTS)], timeout=native_tests.LIMIT, pass_fds=(fd,),
+                              child_env={"FLOWPROOF_SELECTION_DIR": str(selection_root(product)),
+                                         "FLOWPROOF_SELECTION_FD": str(fd), "FLOWPROOF_SELECTION_RUN_ID": run_id})
+            evidence["producer"] = result
+            producer_output(result)
+            self.check_binaries()
+            stream = read_selection_descriptor(output)
+        blocks = validate_selection_stream(stream, product, run_id)
+        stream_path = self.output / "selection-observations.jsonl"
+        write(stream_path, stream)
+        evidence["stream"] = {"path": str(stream_path), "sha256": digest(stream), "bytes": len(stream)}
+        evidence["blocks"] = [
+            {"path": block.trace.path, "traceDigest": block.trace.digest, "traceBytes": block.trace.size,
+             "count": block.trace.count, "blockDigest": block.digest, "offset": block.offset,
+             "bytes": block.end - block.offset}
+            for block in blocks
+        ]
+        return run_id, stream, blocks
+
+    def run_paired(self, label, block, run_id, data):
+        self.check_binaries()
+        return self.run(label, [*SANDBOX, OFFLINE, self.binary("replay"), "selection-paired",
+                                block.trace.snapshot, run_id, digest(data)], timeout=180, input_bytes=data)
+
+    def checked_receipt(self, result, run_id, block):
+        self.check_binaries()
+        return paired_receipt(result, run_id, block)
+
+    def selection_controls(self, run_id, stream, blocks):
+        scope, _, ticket, _ = blocks[:4]
+        scope_bytes = stream[scope.offset:scope.end]
+        last_row = scope_bytes.rfind(b"\n", 0, -1) + 1
+        self.paired_control("swap", run_id, stream, scope, stream[ticket.offset:ticket.end],
+                            {-1}, {"path"})
+        self.paired_control("truncate", run_id, stream, scope, scope_bytes[:last_row],
+                            {-1, scope.trace.count - 1}, {"row", "rows", "lines", "count", "eof"})
+
+        def selector(inp):
+            return inp["op"] == "selector" and inp["variant"] == "exact" and inp["saved"] == inp["selector"]
+
+        def clock(inp):
+            return inp["op"] == "host" and inp["variant"] == "exact" and inp["sequence"] == 1
+
+        def change_account(observed):
+            observed["grant"]["account"] += "-mutated"
+
+        def change_clock(observed):
+            observed["remainingMs"] += 1
+
+        for label, predicate, change, field in (
+            ("selector", selector, change_account, "observed.grant.account"),
+            ("clock", clock, change_clock, "observed.remainingMs"),
+        ):
+            mutant = self.attempt(f"paired {label} target", lambda: selection_mutant(stream, blocks, predicate, change))
+            if mutant is not None:
+                block, index, data = mutant
+                self.paired_control(label, run_id, stream, block, data, {index}, {field})
+
+    def paired_control(self, label, run_id, stream, block, data, steps, fields):
+        evidence = {"path": block.trace.path, "steps": sorted(steps), "fields": sorted(fields)}
+        self.pairing["controls"][label] = evidence
+
+        def reject():
+            result = self.run_paired(f"paired-{label}-mutant", block, run_id, data)
+            evidence["mutant"] = result
+            self.check_binaries()
+            check_paired_failure(result, block.trace.snapshot, steps, fields)
+
+        def restore():
+            result = self.run_paired(f"paired-{label}-restored", block, run_id, stream[block.offset:block.end])
+            evidence["restored"] = result
+            evidence["restoredReceipt"] = self.checked_receipt(result, run_id, block)
+
+        self.attempt(f"paired {label} sensitivity", reject)
+        self.attempt(f"paired {label} restoration", restore)
+
+    def revalidate_selection(self, product, run_id, blocks):
+        evidence = self.pairing
+        self.check_binaries()
+        producer_output(evidence["producer"])
+        selection_manifest(product)
+        retained = evidence["stream"]
+        raw = read_product(Path(retained["path"]), STREAM_LIMIT)
+        require(len(raw) == retained["bytes"] and digest(raw) == retained["sha256"], "selection stream evidence changed")
+        for block in blocks:
+            selection_document(block.trace)
+        receipts, dispatches = evidence["receipts"], evidence["dispatches"]
+        selection_coverage(receipts, blocks)
+        require(len(dispatches) == SELECTION_TRACES, "incomplete paired selection dispatches")
+        for receipt, result, block in zip(receipts, dispatches, blocks, strict=True):
+            require(receipt == paired_receipt(result, run_id, block), "paired receipt evidence changed")
+        require(evidence["counts"] == {"attempted": SELECTION_TRACES, "completed": SELECTION_TRACES,
+                                       "comparisons": SELECTION_ROWS}, "wrong paired selection totals")
+        for label in ("swap", "truncate", "selector", "clock"):
+            control = evidence["controls"].get(label, {})
+            require({"mutant", "restored", "restoredReceipt"} <= control.keys(), f"incomplete paired {label} control")
+            block = next(block for block in blocks if block.trace.path == control["path"])
+            check_paired_failure(control["mutant"], block.trace.snapshot, control["steps"], control["fields"])
+            require(control["restoredReceipt"] == paired_receipt(control["restored"], run_id, block),
+                    f"paired {label} restoration evidence changed")
 
     def replay_selection(self, label, path):
         self.expect(label, [*SANDBOX, OFFLINE, self.binary("replay"), "selection", path], timeout=180)
@@ -464,9 +875,12 @@ class Mode:
                 f"publication evidence belongs to another trace: {recorded}")
 
     def finish(self):
-        write_json(self.output / "result.json", {
+        result = {
             "mode": self.label, "exit": int(bool(self.failures)), "failures": self.failures, "commands": self.commands,
-        })
+        }
+        if self.pairing is not None:
+            result["selection"] = self.pairing
+        write_json(self.output / "result.json", result)
 
 
 def trace_label(relative):
@@ -569,10 +983,13 @@ def verify_native(scope, inventory, sources, group_log, focus):
                 try:
                     lane.prepare()
                     if focus != "publication":
-                        lane.attempt("selection setup", lambda: lane.selection(products["selection"]["paths"]))
+                        lane.attempt("selection setup", lambda: lane.selection(products["selection"], commit,
+                                                                               sources["selection"]))
                     if focus != "selection":
                         lane.attempt("publication setup", lambda: lane.publication(products["publication"]["paths"]))
                     lane.check_binaries()
+                    if lane.selection_validation is not None:
+                        lane.attempt("selection coverage", lambda: lane.revalidate_selection(*lane.selection_validation))
                 except (OSError, ValueError) as error:
                     lane.reject("native setup or executable integrity", error)
                 finally:
