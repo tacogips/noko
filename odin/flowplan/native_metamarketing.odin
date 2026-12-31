@@ -10,8 +10,8 @@ metamarketing_workflow_lookup :: proc(local: string) -> Social_Row {
 metamarketing_workflow_row :: proc(id: meta.ID) -> Social_Row {
     row := meta.get(id)
     switch row.effect {
-    case .Read: return {u16(row.id), row.name, false}
-    case .Submit, .Delete: return {u16(row.id), row.name, true}
+    case .Read: return {u16(row.id), row.name, .None}
+    case .Submit, .Delete: return {u16(row.id), row.name, .Required}
     case .Invalid, .Local_Write, .Reconcile: return {}
     }
     return {}

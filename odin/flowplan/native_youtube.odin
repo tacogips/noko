@@ -9,7 +9,7 @@ youtube_workflow_lookup :: proc(local: string) -> Social_Row {
 youtube_workflow_row :: proc(id: youtube.ID) -> Social_Row {
 	row := youtube.get(id)
 	if row.id == .Invalid {return {}}
-	return {u16(row.id), row.name, row.effect == .Mutation}
+	return {u16(row.id), row.name, .Required if row.effect == .Mutation else .None}
 }
 
 // The cursor borrows the compiler's checked tape. Decode strings and bytes

@@ -36,6 +36,10 @@ connector_social_run :: proc(args: []string) -> int {
 	if len(args) < 2 {return connector_social_usage()}
 	family, route, found := connector_social_route(args[0])
 	if !found {return connector_social_unavailable()}
+	if family.id == "x" && len(args) == 2 && (args[1] == "help" || args[1] == "--version" || args[1] == "-V") {
+		if args[1] == "help" {return connector_social_guide("x")}
+		return connector_social_invoke(route, args)
+	}
 	for operation in family.operations {
 		if args[1] != operation.id {continue}
 		// X uses the shared saved preview grammar. The other families keep
@@ -95,6 +99,11 @@ connector_social_help :: proc(args: []string) -> (int, bool) {
 			if row.name == tail[0] {return connector_social_blocks(family.social.operations[i:i+1]), true}
 		}
 		if len(tail) == 3 {return service_error("noko: unknown connector operation\n", 2), true}
+	}
+	if args[0] == "x" && len(tail) == 3 && (tail[2] == "--help" || tail[2] == "-h") &&
+	   (tail[0] == "stream" && (tail[1] == "sample" || tail[1] == "filtered") ||
+	    tail[0] == "graphql" && tail[1] == "query") {
+		return route.help(args)
 	}
 	// Delegate only an exact local selector followed by help, with no operands.
 	// No help request reaches run, including a malformed help tail.

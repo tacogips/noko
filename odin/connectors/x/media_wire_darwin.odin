@@ -147,7 +147,16 @@ media_upload_wire :: proc(state: ^Media_Operation, row: Media_Phase, id: string,
 			row.region, row.request_limit, a)
 		return wire, ok
 	}
-	if state.legacy {wire.target = MEDIA_LEGACY_UPLOAD_PATH}
+	if state.legacy {
+		wire.target = MEDIA_LEGACY_UPLOAD_PATH
+		#partial switch row.kind {
+		case .Initialize: wire.x_upload = .Initialize
+		case .Append: wire.x_upload = .Append
+		case .Finalize: wire.x_upload = .Finalize
+		case .Metadata: wire.x_upload = .Metadata
+		case: return {}, false
+		}
+	}
 	#partial switch row.kind {
 	case .Initialize:
 		if state.legacy {
@@ -361,9 +370,11 @@ media_standalone_projection :: proc(o: ^spec.Operands, root: soc.JSON_Node, id: 
 	if protected != "" && ((id != "" && strings.contains(id, protected)) ||
 	   (has_key && strings.contains(key.text, protected))) {return "", false}
 	out := buffer_start(spec.MAX_JSON_BYTES, a)
-	put(&out, "{")
+	write_graph_reply_start(&out, o)
 	sep := ""
-	for field in o.select_fields.fields[:o.select_fields.count] {
+	picks, count := write_picks(o)
+	for pick in picks[:count] {
+		field := pick.field
 		switch field {
 		case "id": if id == "" {continue}
 		case "mediaKey": if !has_key {continue}
@@ -374,7 +385,7 @@ media_standalone_projection :: proc(o: ^spec.Operands, root: soc.JSON_Node, id: 
 		}
 		put(&out, sep)
 		sep = ","
-		quoted(&out, field)
+		quoted(&out, pick.key)
 		put(&out, ":")
 		switch field {
 		case "id": quoted(&out, id)
@@ -383,7 +394,7 @@ media_standalone_projection :: proc(o: ^spec.Operands, root: soc.JSON_Node, id: 
 		case "ok": put(&out, "true")
 		}
 	}
-	put(&out, "}")
+	write_graph_reply_end(&out, o)
 	return buffer_text(&out), !out.failed
 }
 

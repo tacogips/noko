@@ -9,8 +9,11 @@ x_workflow_lookup :: proc(local: string) -> Social_Row {
 
 x_workflow_row :: proc(id: x.ID) -> Social_Row {
 	row := x.get(id)
-	if !x.routable(id) || row.effect == .Stream {return {}}
-	return {id = u16(id), name = row.name, approval = row.effect == .Write}
+	if !x.routable(id) {return {}}
+	approval := Approval_Mode.None
+	if row.effect == .Write || row.effect == .Upload {approval = .Required}
+	if id == .collect || id == .digest || id == .update_stream_rules {approval = .By_Operands}
+	return {u16(id), row.name, approval}
 }
 
 // The literal decoder passes checked borrowed values here after field
@@ -19,19 +22,31 @@ x_workflow_operands :: proc(id: x.ID, values: [x.MAX_ARGS]x.Value, selection: x.
                             timeout_ms: u32, correlation: string) -> (x.Operands, bool) {
 	if x_workflow_row(id).id == 0 {return {}, false}
 	o := x.Operands{id = id, args = x.arguments(id, values), select_fields = selection, timeout_ms = timeout_ms, correlation = correlation}
-	if !x.v1_operands(&o) {return {}, false}
+	if _, valid := x.effective(&o); !valid {return {}, false}
 	return o, true
 }
 
-// The currently saved X operations take at most one ID list. Its slice
-// borrows the compiler's scratch array or the final plan's inline backing.
+// Backing lives at a stable address in the compiler and in the final plan.
 @(private)
-x_workflow_decode :: proc(id: x.ID, object: Social_Literal, ids: ^[100]string) -> (x.Operands, bool) {
+X_Backing :: struct {
+	ids: [100]string,
+	attachments: [x.MAX_ATTACHMENTS]x.Attachment,
+	projection: [x.MAX_PROJECTION_FIELDS]x.Projection_Field,
+}
+
+@(private)
+x_workflow_decode :: proc(id: x.ID, object: Social_Literal, backing: ^X_Backing) -> (x.Operands, x.Choices, string, x.File_Ref, bool) {
 	row := x.get(id)
 	values: [x.MAX_ARGS]x.Value
 	selection: x.Selection
 	timeout: u64 = 30000
-	correlation: string
+	correlation, output: string
+	local: x.Local_Input
+	attachments: x.Attachments
+	projection: x.Projection
+	local_mode: x.Local_Mode
+	protected_input: x.File_Ref
+	origin, credential: Maybe(string)
 	member: Social_Literal
 	for {
 		key, next, found := social_literal_next(object, member)
@@ -39,12 +54,49 @@ x_workflow_decode :: proc(id: x.ID, object: Social_Literal, ids: ^[100]string) -
 		member = next
 		ok: bool
 		switch key {
-		case "select":
+		case "origin", "credential":
 			text, valid := social_literal_text(member)
-			if !valid || len(text) > 4096 {return {}, false}
+			if !valid {return {}, {}, "", {}, false}
+			if key == "origin" {origin = text} else {credential = text}
+		case "output":
+			output, ok = social_literal_text(member)
+			if !ok || !x.absolute_input_path(output) {return {}, {}, "", {}, false}
+		case "input":
+			if id != .send_encrypted_chat_message {
+				index := x.parameter_index(id, "input")
+				if index < 0 || row.parameters[index].kind != .Local_Input {return {}, {}, "", {}, false}
+				if _, present := social_literal_member(member, "path"); present {
+					ref, valid := social_literal_file(member, x.MAX_LOCAL_INPUT)
+					if !valid {return {}, {}, "", {}, false}
+					local.source = x.File_Ref{ref.path, ref.length, ref.sha256}
+				} else {
+					mode, valid := x_saved_mode(id, member, false)
+					if !valid {return {}, {}, "", {}, false}
+					local = {x.Inline_Local_Input(social_literal_raw(member)), mode}
+				}
+				continue
+			}
+			ref, valid := social_literal_file(member, x.MAX_DOCUMENT)
+			if !valid {return {}, {}, "", {}, false}
+			protected_input = {ref.path, ref.length, ref.sha256}
+		case "rootAlias":
+			projection.root_alias, ok = social_literal_text(member)
+			if !ok || projection.root_alias == "" {return {}, {}, "", {}, false}
+		case "inputMode":
+			local_mode, ok = x_saved_mode(id, member, true)
+			if !ok {return {}, {}, "", {}, false}
+		case "select":
+			if social_literal_kind(member) == .Object {
+				count := 0
+				if !x_saved_projection(member, &backing.projection, &count, 0, 1) {return {}, {}, "", {}, false}
+				projection.fields = backing.projection[:count]
+				continue
+			}
+			text, valid := social_literal_text(member)
+			if !valid || len(text) > 4096 {return {}, {}, "", {}, false}
 			for rest := text; true; {
 				field, separator, tail := strings.partition(rest, ",")
-				if field == "" || int(selection.count) == len(selection.fields) {return {}, false}
+				if field == "" || int(selection.count) == len(selection.fields) {return {}, {}, "", {}, false}
 				selection.fields[selection.count] = field
 				selection.count += 1
 				if separator == "" {break}
@@ -52,44 +104,187 @@ x_workflow_decode :: proc(id: x.ID, object: Social_Literal, ids: ^[100]string) -
 			}
 		case "timeoutMs":
 			timeout, ok = social_literal_uint(member, 600000)
-			if !ok {return {}, false}
+			if !ok {return {}, {}, "", {}, false}
 		case "correlation":
 			correlation, ok = social_literal_text(member)
-			if !ok || correlation == "" {return {}, false}
+			if !ok || correlation == "" {return {}, {}, "", {}, false}
 		case:
 			index := x.parameter_index(id, key)
-			if index < 0 || index >= len(values) {return {}, false}
+			if index < 0 || index >= len(values) {return {}, {}, "", {}, false}
 			switch row.parameters[index].kind {
 			case .Text, .ID, .Path, .Conversation, .Cursor, .JSON:
 				text, valid := social_literal_text(member)
-				if !valid {return {}, false}
+				if !valid {return {}, {}, "", {}, false}
 				if row.parameters[index].kind == .JSON {values[index] = x.Raw_JSON(text)} else {values[index] = text}
 			case .Bool:
 				value, valid := social_literal_bool(member)
-				if !valid {return {}, false}
+				if !valid {return {}, {}, "", {}, false}
 				values[index] = value
 			case .Int:
 				value, valid := social_literal_uint(member, max(u64))
-				if !valid {return {}, false}
+				if !valid {return {}, {}, "", {}, false}
 				values[index] = value
 			case .IDs:
-				if social_literal_kind(member) != .Array || ids[0] != "" {return {}, false}
+				if social_literal_kind(member) != .Array || backing.ids[0] != "" {return {}, {}, "", {}, false}
 				count := 0
 				item: Social_Literal
 				for {
 					_, next_item, present := social_literal_next(member, item)
 					if !present {break}
 					item = next_item
-					if count == len(ids) {return {}, false}
-					ids[count], ok = social_literal_text(item)
-					if !ok || ids[count] == "" {return {}, false}
+					if count == len(backing.ids) {return {}, {}, "", {}, false}
+					backing.ids[count], ok = social_literal_text(item)
+					if !ok || backing.ids[count] == "" {return {}, {}, "", {}, false}
 					count += 1
 				}
-				values[index] = ids[:count]
-			case .Invalid, .File, .Local_Input, .Attachments:
-				return {}, false
+				values[index] = backing.ids[:count]
+			case .File:
+				ref, valid := social_literal_file(member, x.MAX_FILE_BYTES)
+				if !valid {return {}, {}, "", {}, false}
+				values[index] = x.File_Ref{ref.path, ref.length, ref.sha256}
+			case .Attachments:
+				attachments, ok = x_saved_attachments(member, &backing.attachments)
+				if !ok {return {}, {}, "", {}, false}
+			case .Local_Input, .Invalid: return {}, {}, "", {}, false
 			}
 		}
 	}
-	return x_workflow_operands(id, values, selection, u32(timeout), correlation)
+	if _, pinned := local.source.(x.File_Ref); pinned {
+		if local_mode == nil {return {}, {}, "", {}, false}
+		local.mode = local_mode
+	} else if local_mode != nil {return {}, {}, "", {}, false}
+	if id == .send_encrypted_chat_message {
+		if protected_input == {} {return {}, {}, "", {}, false}
+		for value in values {if value != nil {return {}, {}, "", {}, false}}
+		values = {0 = string("synthetic"), 1 = string("synthetic"), 2 = string("YQ==")}
+	}
+	if projection.fields != nil && projection.root_alias == "" && (row.effect == .Write || row.effect == .Upload) {
+		projection.root_alias = row.root
+	}
+	o := x.Operands{id = id, args = x.arguments(id, values), select_fields = selection,
+		timeout_ms = u32(timeout), correlation = correlation, projection = projection, local = local, attachments = attachments}
+	_, valid := x.effective(&o)
+	choices, selected := x.decode_choices(id, origin, credential)
+	if !choices.has_origin && !choices.has_credential {choices = {}}
+	return o, choices, output, protected_input, valid && selected
+}
+
+@(private)
+x_saved_projection :: proc(tree: Social_Literal, storage: ^[x.MAX_PROJECTION_FIELDS]x.Projection_Field,
+                            used: ^int, parent: u16, depth: int) -> bool {
+	if social_literal_kind(tree) != .Object || depth > x.MAX_PROJECTION_DEPTH {return false}
+	prior: Social_Literal
+	first := used^
+	for {
+		field, child, found := social_literal_next(tree, prior)
+		if !found {return used^ > first}
+		prior = child
+		if used^ == len(storage) {return false}
+		storage[used^] = {field, "", parent}
+		used^ += 1
+		if social_literal_kind(child) == .Object {
+			if !x_saved_projection(child, storage, used, u16(used^), depth+1) {return false}
+		} else {
+			value, valid := social_literal_bool(child)
+			if !valid || !value {return false}
+		}
+	}
+}
+
+@(private)
+x_saved_attachments :: proc(array: Social_Literal, storage: ^[x.MAX_ATTACHMENTS]x.Attachment) -> (x.Attachments, bool) {
+	if social_literal_kind(array) != .Array {return nil, false}
+	count := 0
+	prior: Social_Literal
+	for {
+		_, child, found := social_literal_next(array, prior)
+		if !found {return x.Attachments(storage[:count]), count != 0}
+		prior = child
+		if count == len(storage) || social_literal_kind(child) != .Object {return nil, false}
+		item: x.Attachment
+		field: Social_Literal
+		for {
+			name, next, present := social_literal_next(child, field)
+			if !present {break}
+			field = next
+			switch name {
+			case "kind":
+				kind, valid := social_literal_text(field)
+				if !valid {return nil, false}
+				switch kind {
+				case "image": item.kind = .Image
+				case "gif": item.kind = .GIF
+				case "video": item.kind = .Video
+				case: return nil, false
+				}
+			case "filePath":
+				ref, ok := social_literal_file(field, x.MAX_FILE_BYTES)
+				if !ok {return nil, false}
+				item.ref = {ref.path, ref.length, ref.sha256}
+			case "altText":
+				alt, ok := social_literal_text(field)
+				if !ok {return nil, false}
+				item.alt = alt
+			case: return nil, false
+			}
+		}
+		storage[count] = item
+		count += 1
+	}
+}
+
+@(private)
+x_saved_mode :: proc(id: x.ID, input: Social_Literal, pinned: bool) -> (x.Local_Mode, bool) {
+	if id == .digest {
+		value := input
+		if !pinned {
+			found: bool
+			value, found = social_literal_member(input, "operation")
+			if !found {return nil, false}
+		}
+		text, good := social_literal_text(value)
+		action := x.resolve_digest_action(strings.trim_space(text))
+		return action, good && action != .Invalid
+	}
+	if id != .collect || social_literal_kind(input) != .Object {return nil, false}
+	mode := x.Collect_Input_Mode{mode = .Author}
+	if pinned {
+		literal, found := social_literal_member(input, "mode")
+		mode_text, valid := social_literal_text(literal)
+		if !found || !valid {return nil, false}
+		switch mode_text {
+		case "author":
+		case "lookup": mode.mode = .Lookup
+		case "empty-lookup": mode.mode, mode.empty_lookup = .Lookup, true
+		case: return nil, false
+		}
+	} else {
+		options, exists := social_literal_member(input, "options")
+		if !exists || social_literal_kind(options) != .Object {return nil, false}
+		if literal, found := social_literal_member(options, "mode"); found {
+			text, valid := social_literal_text(literal)
+			if !valid || text != "lookup" {return nil, false}
+			mode.mode = .Lookup
+			ids, present := social_literal_member(options, "ids")
+			if !present || social_literal_kind(ids) != .Array {return nil, false}
+			mode.empty_lookup = social_literal_len(ids) == 0
+		}
+	}
+	for key in ([2]string{"userCache", "usageCache"}) {
+		member, present := social_literal_member(input, key)
+		if !present {continue}
+		flag, valid := social_literal_bool(member)
+		if !valid {return nil, false}
+		if key == "userCache" {mode.user_cache = flag} else {mode.usage_cache = flag}
+	}
+	if pinned {
+		member: Social_Literal
+		for {
+			key, next, found := social_literal_next(input, member)
+			if !found {break}
+			member = next
+			if key != "mode" && key != "userCache" && key != "usageCache" {return nil, false}
+		}
+	}
+	return mode, true
 }

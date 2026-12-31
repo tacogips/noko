@@ -20,20 +20,6 @@ write_response_key :: proc(node: spec.Projection_Field) -> string {
 	return node.alias if node.alias != "" else node.field
 }
 
-@(private)
-write_rule_child :: proc(parent, child: string) -> bool {
-	switch parent {
-	case "rules": return child == "id" || child == "value" || child == "tag"
-	case "pageInfo":
-		return child == "resultCount" || child == "nextToken" || child == "previousToken" ||
-		       child == "newestId" || child == "oldestId"
-	case "summary":
-		return child == "created" || child == "deleted" || child == "invalid" || child == "notCreated" ||
-		       child == "notDeleted" || child == "valid"
-	case "errors": return child == "title" || child == "type" || child == "detail" || child == "status"
-	}
-	return false
-}
 
 // Produces the equivalent flat shape for pure typed checks and policy. The
 // caller must keep and commit the original tree for matching and rendering.
@@ -41,31 +27,11 @@ write_flat :: proc(input: spec.Operands) -> (spec.Operands, bool) {
 	o := input
 	p := o.projection
 	if p.fields == nil && p.root_alias == "" {return o, true}
-	if o.select_fields != {} || !write_name(p.root_alias) ||
-	   len(p.fields) < 1 || len(p.fields) > spec.MAX_PROJECTION_FIELDS {return {}, false}
-	children: [spec.MAX_PROJECTION_FIELDS]bool
-	for field, i in p.fields {
-		if !write_name(field.field) || field.alias != "" && !write_name(field.alias) {return {}, false}
-		parent := int(field.parent)
-		if parent > i {return {}, false}
-		for prior in p.fields[:i] {
-			if prior.parent == field.parent &&
-			   (prior.field == field.field || write_response_key(prior) == write_response_key(field)) {return {}, false}
-		}
-		if parent == 0 {
+	if o.select_fields != {} || !spec.projection_valid(o.id, p) {return {}, false}
+	for field in p.fields {
+		if field.parent == 0 {
 			o.select_fields.fields[o.select_fields.count] = field.field
 			o.select_fields.count += 1
-		} else {
-			root := p.fields[parent-1]
-			if o.id != .update_stream_rules || root.parent != 0 || !write_rule_child(root.field, field.field) {
-				return {}, false
-			}
-			children[parent-1] = true
-		}
-	}
-	for field, i in p.fields {
-		if field.parent == 0 && o.id == .update_stream_rules && field.field != "sent" && !children[i] {
-			return {}, false
 		}
 	}
 	o.projection = {}

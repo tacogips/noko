@@ -8,7 +8,7 @@ tiktokbusiness_workflow_lookup :: proc(local: string) -> Social_Row {
 
 tiktokbusiness_workflow_row :: proc(id: spec.ID) -> Social_Row {
 	row := spec.get(id)
-	return {u16(row.id), row.name, row.role == .Writer}
+	return {u16(row.id), row.name, .Required if row.role == .Writer else .None}
 }
 
 // The shared checked cursor supplies allocation-free member, item and scalar

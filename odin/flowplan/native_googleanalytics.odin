@@ -9,7 +9,7 @@ googleanalytics_workflow_lookup :: proc(local: string) -> Social_Row {
 googleanalytics_workflow_row :: proc(id: ga.ID) -> Social_Row {
 	row := ga.get(id)
 	if !row.supported do return {}
-	return {u16(row.id), row.name, row.effect != .Read}
+	return {u16(row.id), row.name, .Required if row.effect != .Read else .None}
 }
 
 // Text and raw operands borrow the compiler's source and decoded string pool.

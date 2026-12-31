@@ -204,7 +204,7 @@ digest_run :: proc(ctx: ^Digest_Context, cmd: Command, raw: string, pin: Digest_
 // launch commitment, then repeats the same checks at dispatch.
 digest_workflow_approval :: proc(ctx: ^Digest_Context, cmd: Command, raw: string, pin: Digest_Pin,
                                  a: mem.Allocator) -> bool {
-	if ctx == nil || ctx.preview == {} || ctx.launch == {} || cmd.verb != .Apply {return false}
+	if ctx == nil || ctx.preview == {} || cmd.verb != .Apply {return false}
 	_, verdict := digest_dispatch(ctx, cmd, raw, pin, nil, a, true)
 	return verdict.category == .Complete
 }
@@ -212,7 +212,7 @@ digest_workflow_approval :: proc(ctx: ^Digest_Context, cmd: Command, raw: string
 @(private)
 digest_dispatch :: proc(ctx: ^Digest_Context, cmd: Command, raw: string, pin: Digest_Pin,
                         out: []u8, allocator: mem.Allocator, check_only: bool) -> (int, soc.Outcome) {
-	if ctx == nil || (cmd.verb == .Apply && (ctx.preview == {}) != (ctx.launch == {})) ||
+	if ctx == nil || (!check_only && cmd.verb == .Apply && (ctx.preview == {}) != (ctx.launch == {})) ||
 	   (cmd.verb != .Apply && ctx.launch != {}) || spec.validate(.digest, cmd.operands) != .Extended ||
 	   cmd.verb == .Status || cmd.operands.timeout_ms < 1 || cmd.operands.timeout_ms > 600000 ||
 	   len(raw) == 0 || len(raw) > spec.MAX_LOCAL_INPUT {

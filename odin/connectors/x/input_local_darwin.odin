@@ -141,8 +141,8 @@ decode_local_input :: proc(id: spec.ID, raw: string, a: mem.Allocator) -> (spec.
 	return {source = spec.Inline_Local_Input(raw), mode = mode}, true
 }
 
-// Exactly one source. The inline wrapper keeps the ordinary argv limit and
-// must be {"input":{...}}. Stdin callers pass bytes after grammar admission.
+// Accept one source. File references require the explicit inputMode shape.
+// Stdin carries an object directly, while inline bytes use the input wrapper.
 decode_local_arguments :: proc(id: spec.ID, inline: string, input: []u8, a: mem.Allocator) -> (spec.Local_Input, bool) {
 	if (inline == "") == (input == nil) {return {}, false}
 	if input != nil {return decode_local_input(id, string(input), a)}
@@ -159,12 +159,14 @@ decode_local_arguments :: proc(id: spec.ID, inline: string, input: []u8, a: mem.
 		opener, err := json.get_token(&tokens)
 		if err != nil || opener.kind != .Open_Brace {return {}, false}
 		key, token, span, ok := next_input_member(&tokens, tmp)
-		if !ok || key != "input" || token.kind != .Open_Brace {return {}, false}
+		if !ok {return {}, false}
 		end, end_err := json.get_token(&tokens)
-		if end_err != nil || end.kind != .Close_Brace {return {}, false}
-		raw = span
+		if end_err == nil && end.kind == .Close_Brace && key == "input" && token.kind == .Open_Brace {
+			raw = span
+		}
 	}
 	if allocations.failed {return {}, false}
+	if raw == "" {return decode_pinned_local(id, inline, a)}
 	return decode_local_input(id, raw, a)
 }
 

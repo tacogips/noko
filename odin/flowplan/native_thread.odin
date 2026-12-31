@@ -9,7 +9,7 @@ thread_workflow_lookup :: proc(local: string) -> Social_Row {
 thread_workflow_row :: proc(id: spec.ID) -> Social_Row {
 	entry := spec.row(id)
 	if !spec.saved(entry) {return {}}
-	return {u16(id), entry.name, entry.mode == .Effect}
+	return {u16(id), entry.name, .Required if entry.mode == .Effect else .None}
 }
 
 // The checked preorder tape and decoded pool stay owned by the plan.

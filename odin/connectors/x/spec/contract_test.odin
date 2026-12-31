@@ -12,7 +12,7 @@ x_contract_keeps_command_ids_and_rights_separate :: proc(t: ^testing.T) {
 	for id in ID {
 		if routable(id) {active += 1}
 	}
-	testing.expect_value(t, active, 32)
+	testing.expect_value(t, active, 65)
 	for name, i in ([13]string{"digest.read-state", "digest.normalize-fetched-posts", "digest.validate-summary-output",
 		"digest.persist-state", "digest.no-digest-output", "rules.validate", "media.initialize", "media.status",
 		"cache.author.read", "cache.author.write", "cache.usage.read", "cache.usage.write", "memory.read"}) {

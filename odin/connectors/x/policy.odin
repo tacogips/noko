@@ -16,8 +16,16 @@ profile :: proc(id: spec.ID, credential: sa.Credential_Kind) -> sa.Profile {
 }
 
 catalog :: proc(approval_profile: sa.Profile, origin: sa.Origin, right: sa.Right) -> bool {
+	if (origin != .X && origin != .Twitter) || !spec.right_valid({u16(right.id), right.name}) {return false}
+	#partial switch spec.Secondary_Right(right.id) {
+	case .Rules_Validate: return approval_profile == .X_App || approval_profile == .X_Writer
+	case .Media_Initialize: return approval_profile == .X_Writer
+	case .Media_Status, .Cache_Author_Read, .Cache_Author_Write, .Cache_Usage_Read, .Cache_Usage_Write, .Memory_Read:
+		return approval_profile == .X_Reader
+	case:
+	}
 	row := spec.get(spec.ID(right.id))
-	if !spec.routable(row.id) || row.name != right.name || (origin != .X && origin != .Twitter) {return false}
+	if !spec.routable(row.id) || row.id == .digest {return false}
 	if approval_profile == .X_App {return row.id == .update_stream_rules}
 	return approval_profile == profile(row.id, .Bearer)
 }
@@ -33,22 +41,7 @@ scope :: proc(scopes, want: string) -> bool {
 }
 
 scopes_allow :: proc(p: sa.Profile, origin: sa.Origin, credential: sa.Credential_Kind, right: sa.Right, scopes: string) -> bool {
-	if !catalog(p, origin, right) {return false}
-	if p == .X_App {return credential == .Application && scope(scopes, "tweet.write")}
-	if (credential != .Bearer && credential != .OAuth1) || !scope(scopes, "tweet.read") || !scope(scopes, "users.read") {return false}
-	id := spec.ID(right.id)
-	#partial switch id {
-	case .account_me, .posts, .search_posts, .following_timeline, .stream_sample, .stream_filtered: return true
-	case .bookmark_post, .remove_bookmark: return scope(scopes, "bookmark.write")
-	case .like_post, .unlike_post: return scope(scopes, "like.write")
-	case .follow_user, .unfollow_user: return scope(scopes, "follows.write")
-	case .mute_user, .unmute_user: return scope(scopes, "mute.write")
-	case .create_list, .update_list, .delete_list, .add_list_member, .remove_list_member,
-	     .follow_list, .unfollow_list, .pin_list, .unpin_list: return scope(scopes, "list.write")
-	case .create_direct_message, .create_direct_message_in_conversation, .create_direct_message_conversation, .delete_direct_message:
-		return scope(scopes, "dm.write")
-	}
-	return scope(scopes, "tweet.write")
+	return catalog(p, origin, right) && account_scope_requirements(p, origin, credential, right, scopes)
 }
 
 @(private)

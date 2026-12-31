@@ -19,7 +19,7 @@ metamarketing_workflow_rights :: proc(view: fp.Meta_Marketing_View, grant: ^Meta
         expected_rights.read.paths[0] = input.input.path
     }
     if grant.rights != expected_rights {return false}
-    if preview || !row.approval {return grant.approval == {}}
+    if preview || row.approval == .None {return grant.approval == {}}
     if !native_approval_fields(true, grant.approval.apply, grant.approval.confirm) {return false}
     assertions: Social_Assertions
     switch value in view.operands {

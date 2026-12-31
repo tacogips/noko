@@ -24,7 +24,7 @@ native_social_saved_arm_owns_operands_and_round_trips :: proc(t: ^testing.T) {
 	_, exact_arm := view.(TikTok_Business_View)
 	commitment, sealed := native_social_operands_digest(&plan, 1)
 	testing.expect(t, ok && exact_arm && op == .TikTok_Business && tag == op && version == 1 &&
-	               account == "bw" && row.name == "campaigns.status.update" && row.approval && sealed && commitment != {})
+	               account == "bw" && row.name == "campaigns.status.update" && row.approval == .Required && sealed && commitment != {})
 	testing.expect(t, !native_social_matches(.X, view) && !native_social_matches(.TikTok_Business, X_View{}))
 	dst := transmute([]u8)source
 	n, exported := export_source(&plan, dst)

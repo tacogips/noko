@@ -15,7 +15,8 @@ decode_choices :: proc "contextless" (id: ID, origin, credential: Maybe(string))
 	row := get(id)
 	switch row.effect {
 	case .Unavailable: return {}, false
-	case .Local_Read, .Local_Write: return {}, origin == nil && credential == nil
+	case .Local_Read, .Local_Write:
+		if id != .collect {return {}, origin == nil && credential == nil}
 	case .Read, .Write, .Upload, .Stream:
 	}
 	result := Choices{origin = .X, credential = .Bearer}
@@ -47,7 +48,8 @@ choices_valid :: proc "contextless" (id: ID, selected: Choices) -> bool {
 	row := get(id)
 	switch row.effect {
 	case .Unavailable: return false
-	case .Local_Read, .Local_Write: return selected == {}
+	case .Local_Read, .Local_Write:
+		if id != .collect {return selected == {}}
 	case .Read, .Write, .Upload, .Stream:
 	}
 	if selected.origin != .X && (selected.origin != .Twitter || !selected.has_origin) {return false}

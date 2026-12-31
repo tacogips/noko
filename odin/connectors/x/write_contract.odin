@@ -58,7 +58,7 @@ publish_wire :: proc(input: spec.Operands, authority, actor: string, media_ids: 
 		return {}, false
 	}
 	for id, i in media_ids {
-		if !spec.digits(id, 19) {return {}, false}
+		if !media_valid_id(id) || id == "0" {return {}, false}
 		for prior in media_ids[:i] {if id == prior {return {}, false}}
 	}
 	return build_exact_wire(o, authority, actor, media_ids, a)

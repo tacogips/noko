@@ -25,6 +25,7 @@ Social_File_Grants :: struct {
 }
 
 Social_Rights :: struct {
+	x_origin, x_credential: string,
 	reader_account, reader_grant: string,
 	related: [SOCIAL_MAX_RELATED_GRANTS]Social_Related_Grant,
 	related_count: u8,

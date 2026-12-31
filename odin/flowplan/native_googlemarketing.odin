@@ -9,7 +9,7 @@ googlemarketing_workflow_lookup :: proc(local: string) -> Social_Row {
 googlemarketing_workflow_row :: proc(id: spec.ID) -> Social_Row {
 	row := spec.get(id)
 	if !spec.saved(row) {return {}}
-	return {u16(id), row.name, spec.effects(row)}
+	return {u16(id), row.name, .Required if spec.effects(row) else .None}
 }
 
 @(private)

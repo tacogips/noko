@@ -196,6 +196,7 @@ media_status_wire :: proc(recipe: Media_Status_Recipe, original: ^soc.Outcome, u
 	if err != nil {return {}, false}
 	wire := soc.Wire{method = .GET, authority = row.authority, target = target, correlation = id,
 		limits = recipe.limits, credential = soc.Credential{row.authority, "Authorization", recipe.prefix, nil}}
+	if recipe.legacy {wire.x_upload = .Status}
 	if _, valid := soc.wire_digest(&wire); !valid {return {}, false}
 	token, allowed := authorize(user, row, wire, a)
 	if !allowed || token == nil {return {}, false}

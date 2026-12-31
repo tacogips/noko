@@ -15,10 +15,12 @@ import metamarketing "../connectors/metamarketing/spec"
 SOCIAL_NATIVE_VERSION :: 1
 
 // An executable, saved-capable row from a family spec. Zero ID refuses.
+Approval_Mode :: enum u8 {Invalid, None, Required, By_Operands}
+
 Social_Row :: struct {
 	id: u16,
 	name: string, // exact canonical local spelling, excluding the family
-	approval: bool,
+	approval: Approval_Mode,
 }
 
 // The compiler supplies checked literals. A decoder may return strings
@@ -43,6 +45,8 @@ X_View :: struct {
 	account: string,
 	operands: x.Operands,
 	choices: x.Choices,
+	output: string,
+	protected_input: x.File_Ref,
 }
 
 YouTube_View :: struct {

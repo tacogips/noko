@@ -2,6 +2,7 @@ package runhost
 
 import "core:crypto/sha2"
 import fp "../flowplan"
+import xs "../connectors/x/spec"
 
 @(private)
 social_hash_preview :: proc(h: ^sha2.Context_256, op: fp.Native_Op, input: Native_Connector_Preview) {
@@ -49,6 +50,18 @@ social_hash_grant :: proc(h: ^sha2.Context_256, g: Social_Grant_View) {
 	                          a.id, a.path, a.status, a.account, a.name, a.customer_id, a.resource_name,
 	                          a.manager_customer_id, a.client_customer_id}) {
 		catalog_launch_hash_text(h, field)
+	}
+	if g.op == .X && (g.x_choices != {} ||
+	   g.x_primary != {} && g.x_primary != xs.operation_right(xs.ID(g.id))) {
+		catalog_launch_hash_text(h, "noko-native-x-grant-extension-1")
+		right := g.x_primary
+		if right == {} {right = xs.operation_right(xs.ID(g.id))}
+		catalog_launch_hash_number(h, u64(right.id))
+		catalog_launch_hash_text(h, right.name)
+		for n in ([4]u64{u64(g.x_choices.origin), u64(g.x_choices.credential),
+		                 u64(g.x_choices.has_origin), u64(g.x_choices.has_credential)}) {
+			catalog_launch_hash_number(h, n)
+		}
 	}
 	catalog_launch_hash_number(h, u64(r.paid))
 	catalog_launch_hash_number(h, u64(a.yes))

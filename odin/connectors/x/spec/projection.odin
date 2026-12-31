@@ -96,6 +96,8 @@ projection_child :: proc(parent: Projection_Shape, field: string) -> Projection_
 // The tree is the historical read projection. Native flat selections are
 // checked separately against the native row fields.
 projection_valid :: proc(id: ID, projection: Projection) -> bool {
+	row := get(id)
+	if row.effect == .Write || row.effect == .Upload {return writer_projection_valid(row, projection)}
 	root := projection_root(id)
 	if root == .Invalid || len(projection.fields) < 1 || len(projection.fields) > MAX_PROJECTION_FIELDS ||
 	   (projection.root_alias != "" && !projection_name(projection.root_alias)) {return false}
@@ -122,6 +124,51 @@ projection_valid :: proc(id: ID, projection: Projection) -> bool {
 	}
 	for _, i in projection.fields {
 		if has_children[i+1] != (shapes[i+1] != .Scalar) {return false}
+	}
+	return true
+}
+
+writer_rule_child :: proc(parent, child: string) -> bool {
+	switch parent {
+	case "rules": return child == "id" || child == "value" || child == "tag"
+	case "pageInfo":
+		return child == "resultCount" || child == "nextToken" || child == "previousToken" ||
+		       child == "newestId" || child == "oldestId"
+	case "summary":
+		return child == "created" || child == "deleted" || child == "invalid" || child == "notCreated" ||
+		       child == "notDeleted" || child == "valid"
+	case "errors": return child == "title" || child == "type" || child == "detail" || child == "status"
+	}
+	return false
+}
+
+@(private)
+writer_projection_valid :: proc(row: Row, projection: Projection) -> bool {
+	if !projection_name(projection.root_alias) || len(projection.fields) == 0 ||
+	   len(projection.fields) > MAX_PROJECTION_FIELDS {return false}
+	children: [MAX_PROJECTION_FIELDS]bool
+	for node, i in projection.fields {
+		if !projection_name(node.field) || (node.alias != "" && !projection_name(node.alias)) ||
+		   int(node.parent) > i {return false}
+		key := node.alias if node.alias != "" else node.field
+		for prior in projection.fields[:i] {
+			if node.parent == prior.parent &&
+			   (node.field == prior.field || key == (prior.alias if prior.alias != "" else prior.field)) {return false}
+		}
+		if node.parent == 0 {
+			allowed := false
+			for field in row.fields {if node.field == field {allowed = true; break}}
+			if !allowed {return false}
+			continue
+		}
+		parent := projection.fields[node.parent-1]
+		if row.id != .update_stream_rules || parent.parent != 0 || !writer_rule_child(parent.field, node.field) {return false}
+		children[node.parent-1] = true
+	}
+	if row.id == .update_stream_rules {
+		for node, i in projection.fields {
+			if node.parent == 0 && node.field != "sent" && !children[i] {return false}
+		}
 	}
 	return true
 }

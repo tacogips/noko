@@ -115,7 +115,8 @@ media_file_paths :: proc(state: ^Media_Operation, relative: string,
 // Admit the historical explicitly empty owner list and payload selection
 // on append while the pure inventory still keeps its original flat schema.
 media_operands_valid :: proc(input: spec.Operands) -> bool {
-	o := input
+	o, selected := write_flat(input)
+	if !selected {return false}
 	if o.id == .upload_media {
 		slot := spec.parameter_index(o.id, "additionalOwners")
 		if owners, supplied := spec.value(&o, "additionalOwners").([]string); supplied && len(owners) == 0 {
@@ -148,7 +149,7 @@ media_operands_valid :: proc(input: spec.Operands) -> bool {
 		o.select_fields = selection
 	}
 	mode, valid := spec.effective(&o)
-	return valid && mode == .Upload && o.projection.fields == nil && o.projection.root_alias == ""
+	return valid && mode == .Upload
 }
 
 @(private)
@@ -184,7 +185,8 @@ media_rights_valid :: proc(cmd: Command, options: Media_Options) -> bool {
 		alias := cmd.reader_account if right == spec.secondary_right(.Media_Status) else cmd.account
 		matches := 0
 		for grant in cmd.related {
-			if grant.right == right && grant.account == alias {matches += 1}
+			legacy_upload := cmd.credential == .OAuth1 && !dm_result(cmd.id) && right != spec.secondary_right(.Media_Status)
+			if grant.right == right && (grant.account == alias || legacy_upload && auth.valid_name(grant.account)) {matches += 1}
 		}
 		if matches != 1 {return false}
 	}
@@ -256,6 +258,11 @@ media_operands_seal :: proc(state: ^Media_Operation, a: mem.Allocator) -> (soc.D
 	frame(&h, o.correlation)
 	frame_number(&h, u64(o.select_fields.count))
 	for selection in o.select_fields.fields[:o.select_fields.count] {frame(&h, selection)}
+	if o.projection.fields != nil {
+		projection, ok := write_projection_digest(o^)
+		if !ok {return {}, false}
+		frame_bytes(&h, projection[:])
+	}
 	for param in spec.get(o.id).parameters {
 		v := spec.value(o, param.name)
 		if v == nil || param.kind == .File {frame_number(&h, 0); continue}
@@ -389,7 +396,7 @@ media_prepare_files :: proc(state: ^Media_Operation, ctx: ^soc.Context, cmd: Com
 	attached := cmd.operands.attachments
 	state.file_count = len(attached) if attached != nil else 1
 	if len(cmd.read_grants) != state.file_count || len(options.files.read) != state.file_count ||
-	   len(cmd.create_grants) != 0 || len(options.files.create) != 0 {return 0, .Denied}
+	   len(options.files.create) != 0 {return 0, .Denied}
 	// Check the complete ordered grant list and lexical coordinates before I/O.
 	for i in 0..<state.file_count {
 		f := &state.files[i]

@@ -2,19 +2,41 @@ package runhost
 
 import "core:crypto/hash"
 import "core:mem"
+import "core:fmt"
 import "core:reflect"
 import "core:time"
 import fp "../flowplan"
 import "../connectors/x"
+import sa "../connectors/socialauth"
 import spec "../connectors/x/spec"
 import soc "../connectors/soceffects"
 import transport "../connectors/transport"
 
-x_workflow_command :: proc(view: fp.X_View, grant: ^X_Grant, preview: bool) -> (x.Command, bool) {
+x_workflow_command :: proc(view: fp.X_View, grant: ^X_Grant, preview: bool, allocator := context.allocator) -> (x.Command, bool) {
 	if !x_workflow_rights(view, grant, preview) {return {}, false}
 	cmd := x.Command{verb = .Read, id = view.operation, account = view.account, origin = .X, credential = .Bearer,
 		reader_account = grant.rights.reader_account, operands = view.operands, primary = grant.primary}
+	if view.choices.origin == .Twitter {cmd.origin = .Twitter}
+	#partial switch view.choices.credential {
+	case .OAuth1: cmd.credential = .OAuth1
+	case .Application: cmd.credential = .Application
+	}
 	if cmd.primary == {} {cmd.primary = spec.operation_right(view.operation)}
+	if view.operation == .digest {cmd.origin, cmd.credential = .Invalid, .Invalid}
+	r := &grant.rights
+	cmd.read_grants, cmd.create_grants = r.read.paths[:r.read.count], r.create.paths[:r.create.count]
+	cmd.output_path, cmd.protected_input = view.output, view.protected_input
+	has_status := r.reader_grant == spec.secondary_right(.Media_Status).name
+	count := int(r.related_count)+int(has_status)
+	if count > 0 {
+		related, err := make([]x.Related_Right, count, allocator)
+		if err != nil {return {}, false}
+		for grant, i in r.related[:r.related_count] {related[i] = {spec.resolve_right(grant.operation), grant.account}}
+		if has_status {
+			related[count-1] = {spec.secondary_right(.Media_Status), r.reader_account}
+		}
+		cmd.related = related
+	}
 	if spec.needs_approval(&cmd.operands) {
 		if preview {
 			cmd.verb = .Plan
@@ -83,25 +105,31 @@ x_dispatch_parts :: proc(d: ^Native_Dispatch) -> (fp.X_View, X_Grant, bool) {
 // The central union and selector admit the X view and grant before this
 // typed dispatch helper runs. Keep store and account liveness distinct.
 x_workflow_dispatch :: proc(env: ^x.Environment, dispatch: ^Native_Dispatch, out: []u8, allocator: mem.Allocator) -> (int, Native_Result) {
-	if env == nil || env.account == nil || len(out) < 512 || !native_service_dispatch_valid(dispatch) {
+	if env == nil || len(out) < 512 || !native_service_dispatch_valid(dispatch) {
 		return 0, .Refused
 	}
 	view, grant, matched := x_dispatch_parts(dispatch)
 	if !matched {return 0, .Refused}
-	cmd, allowed := x_workflow_command(view, &grant, false)
+	scratch: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&scratch, allocator, allocator)
+	defer mem.dynamic_arena_destroy(&scratch)
+	cmd, allowed := x_workflow_command(view, &grant, false, mem.dynamic_arena_allocator(&scratch))
 	if !allowed {return 0, .Refused}
 	if !dispatch.active(dispatch.live_ctx) || transport.cancelled((^transport.Cancel)(dispatch.cancel)) ||
 	   time.tick_diff(time.tick_now(), dispatch.deadline) <= 0 {return 0, .Stopped}
 	if !dispatch.live(dispatch.live_ctx) {return 0, .Refused}
-	preview, pinned := x_preview_commitment(dispatch.connector.preview)
-	launch, bound := x_launch_commitment(dispatch.connector)
+	preview, pinned := x_saved_preview_commitment(dispatch.connector.preview, view, &grant)
+	launch, bound := x_saved_launch_commitment(dispatch.connector, preview, view, &grant)
 	if !pinned || !bound {return 0, .Refused}
-	if cmd.verb != .Apply {launch = {}}
+
 	active := env^
-	auth_env := env.account^
-	active.account = &auth_env
+	auth_env: sa.Env
+	if env.account != nil {
+		auth_env = env.account^
+		active.account = &auth_env
+	}
 	deadline := dispatch.deadline
-	if active.effects.deadline != {} && time.tick_diff(active.effects.deadline, deadline) > 0 {deadline = active.effects.deadline}
+	if active.effects.deadline != {} && time.tick_diff(active.effects.deadline, deadline) < 0 {deadline = active.effects.deadline}
 	auth_env.gate.ctx, auth_env.gate.live, auth_env.gate.active = dispatch.live_ctx, dispatch.live, dispatch.active
 	auth_env.gate.deadline = deadline
 	active.effects.deadline, active.effects.cancel = deadline, (^transport.Cancel)(dispatch.cancel)
@@ -109,6 +137,14 @@ x_workflow_dispatch :: proc(env: ^x.Environment, dispatch: ^Native_Dispatch, out
 	// Test contexts belong to the separately injected test host. The
 	// production dispatch owns the saved worker's callback context.
 	active.effects.authorize, active.effects.fault = nil, nil
+	if spec.get(cmd.id).effect == .Stream {
+		stream, valid := x.stream_saved_file(&active, cmd, launch, allocator)
+		if !valid {return 0, .Lost}
+		summary := fmt.bprintf(out, "{\"count\":%d,\"stop\":\"%v\"}\n", stream.count, stream.reason)
+		if len(summary) == len(out) || !dispatch.live(dispatch.live_ctx) {return 0, .Lost}
+		return len(summary), .Ok
+	}
+	if cmd.verb != .Apply {launch = {}}
 	_, result := x.execute(&active, cmd, out, allocator, preview, launch)
 	#partial switch result.category {
 	case .Complete:
@@ -124,4 +160,55 @@ x_workflow_dispatch :: proc(env: ^x.Environment, dispatch: ^Native_Dispatch, out
 		if !dispatch.active(dispatch.live_ctx) {return 0, .Stopped}
 	}
 	return 0, .Failed
+}
+
+@(private)
+x_extended_view :: proc(v: fp.X_View, g: ^X_Grant) -> bool {
+	return v.operation > .publish_article || v.choices != {} || g.primary == spec.secondary_right(.Rules_Validate) ||
+	       v.output != "" || v.operands.local.source != nil || v.operands.attachments != nil ||
+	       v.operands.projection.fields != nil
+}
+
+// Legacy saved launch bytes remain stable for unchanged flat inputs.
+x_saved_preview_commitment :: proc(p: Native_Connector_Preview, v: fp.X_View,
+                                     g: ^X_Grant) -> (soc.Digest, bool) {
+	base, valid := x_preview_commitment(p)
+	if !valid || g == nil {return {}, false}
+	if !x_extended_view(v, g) {return base, true}
+	if p.operands == {} {return {}, false}
+	o := v.operands
+	mode, admitted := spec.effective(&o)
+	if !admitted {return {}, false}
+	required := spec.primary_right(&o)
+	h: hash.Context
+	hash.init(&h, .SHA256)
+	x_hash_field(&h, transmute([]u8)string("noko.x.saved-preview.v2"))
+	x_hash_field(&h, base[:])
+	operands_digest := p.operands
+	x_hash_field(&h, operands_digest[:])
+	x_hash_field(&h, transmute([]u8)required.name)
+	x_hash_field(&h, transmute([]u8)v.output)
+	coordinates := [6]u64le{u64le(required.id), u64le(mode), u64le(v.choices.origin),
+		u64le(v.choices.credential), u64le(v.choices.has_origin), u64le(v.choices.has_credential)}
+	x_hash_field(&h, (cast(^[48]u8)&coordinates)[:])
+	out: soc.Digest
+	hash.final(&h, out[:])
+	return out, out != {}
+}
+
+@(private)
+x_saved_launch_commitment :: proc(p: Native_Connector_Dispatch, preview: soc.Digest, v: fp.X_View,
+                                    g: ^X_Grant) -> (soc.Digest, bool) {
+	base, valid := x_launch_commitment(p)
+	if !valid || preview == {} {return {}, false}
+	if !x_extended_view(v, g) {return base, true}
+	h: hash.Context
+	hash.init(&h, .SHA256)
+	x_hash_field(&h, transmute([]u8)string("noko.x.saved-launch.v2"))
+	x_hash_field(&h, base[:])
+	sealed := preview
+	x_hash_field(&h, sealed[:])
+	out: soc.Digest
+	hash.final(&h, out[:])
+	return out, out != {}
 }

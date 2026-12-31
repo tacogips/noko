@@ -10,7 +10,7 @@ instagram_workflow_lookup :: proc(local: string) -> Social_Row {
 instagram_workflow_row :: proc(id: ig.ID) -> Social_Row {
  if !ig.saved(id) {return {}}
  row := ig.get(id)
- return {u16(id), row.name, row.effect == .Mutation}
+ return {u16(id), row.name, .Required if row.effect == .Mutation else .None}
 }
 
 instagram_workflow_decode :: proc(id: ig.ID, value: Social_Literal) -> (ig.Operands, bool) {

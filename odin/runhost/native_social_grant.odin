@@ -19,26 +19,36 @@ Social_Grant_View :: struct {
 	account: string,
 	rights: Social_Rights,
 	approval: Social_Approval,
+	x_primary: x.Right,
+	x_choices: x.Choices,
 }
 
 @(private)
 social_grant_view :: proc(g: ^Service_Grant) -> Social_Grant_View {
 	if g == nil {return {}}
 	#partial switch v in g^ {
-	case X_Grant: return {.X, u16(v.operation), v.account, v.rights, v.approval}
-	case YouTube_Grant: return {.YouTube, u16(v.operation), v.account, v.rights, v.approval}
-	case Thread_Grant: return {.Thread, u16(v.operation), v.account, v.rights, v.approval}
-	case Instagram_Grant: return {.Instagram, u16(v.operation), v.account, v.rights, v.approval}
-	case TikTok_Business_Grant: return {.TikTok_Business, u16(v.operation), v.account, v.rights, v.approval}
-	case Google_Marketing_Grant: return {.Google_Marketing, u16(v.operation), v.account, v.rights, v.approval}
-	case Google_Analytics_Grant: return {.Google_Analytics, u16(v.operation), v.account, v.rights, v.approval}
-	case Meta_Marketing_Grant: return {.Meta_Marketing, u16(v.operation), v.account, v.rights, v.approval}
+	case X_Grant: return {.X, u16(v.operation), v.account, v.rights, v.approval, v.primary, v.choices}
+	case YouTube_Grant: return {.YouTube, u16(v.operation), v.account, v.rights, v.approval, {}, {}}
+	case Thread_Grant: return {.Thread, u16(v.operation), v.account, v.rights, v.approval, {}, {}}
+	case Instagram_Grant: return {.Instagram, u16(v.operation), v.account, v.rights, v.approval, {}, {}}
+	case TikTok_Business_Grant: return {.TikTok_Business, u16(v.operation), v.account, v.rights, v.approval, {}, {}}
+	case Google_Marketing_Grant: return {.Google_Marketing, u16(v.operation), v.account, v.rights, v.approval, {}, {}}
+	case Google_Analytics_Grant: return {.Google_Analytics, u16(v.operation), v.account, v.rights, v.approval, {}, {}}
+	case Meta_Marketing_Grant: return {.Meta_Marketing, u16(v.operation), v.account, v.rights, v.approval, {}, {}}
 	}
 	return {}
 }
 
 @(private)
 social_select_grant :: proc(qualified, account: string, rights: Social_Rights, approval: Social_Approval, preview: bool) -> (Service_Grant, bool) {
+	if qualified == "x.rules.validate" {
+		if preview || approval != {} {return nil, false}
+		grant, ok := social_make_grant(.X, fp.x_workflow_row(.update_stream_rules), account, rights, approval, false)
+		if !ok {return nil, false}
+		typed := grant.(X_Grant)
+		typed.primary = x.secondary_right(.Rules_Validate)
+		return typed, true
+	}
 	op := fp.native_social_family(qualified)
 	row := fp.native_social_lookup(qualified)
 	return social_make_grant(op, row, account, rights, approval, preview)
@@ -47,10 +57,24 @@ social_select_grant :: proc(qualified, account: string, rights: Social_Rights, a
 @(private)
 social_make_grant :: proc(op: fp.Native_Op, row: fp.Social_Row, account: string, rights: Social_Rights,
                          approval: Social_Approval, preview: bool) -> (Service_Grant, bool) {
-	if !social_grant_valid({op, row.id, account, rights, approval}, preview) {return nil, false}
+	r := rights
+	choices: x.Choices
+	primary: x.Right
+	if op == .X {
+		origin, credential: Maybe(string)
+		if r.x_origin != "" {origin = r.x_origin}
+		if r.x_credential != "" {credential = r.x_credential}
+		ok: bool
+		choices, ok = x.decode_choices(x.ID(row.id), origin, credential)
+		if !ok {return nil, false}
+		if !choices.has_origin && !choices.has_credential {choices = {}}
+		r.x_origin, r.x_credential = "", ""
+		primary = x.operation_right(x.ID(row.id))
+	}
+	if !social_grant_valid({op, row.id, account, r, approval, primary, choices}, preview) {return nil, false}
 	#partial switch op {
-	case .X: return X_Grant{operation = x.ID(row.id), account = account, rights = rights, approval = approval,
-		primary = x.operation_right(x.ID(row.id))}, true
+	case .X: return X_Grant{operation = x.ID(row.id), account = account, rights = r, approval = approval,
+		primary = primary, choices = choices}, true
 	case .YouTube: return YouTube_Grant{youtube.ID(row.id), account, rights, approval}, true
 	case .Thread: return Thread_Grant{thread.ID(row.id), account, rights, approval}, true
 	case .Instagram: return Instagram_Grant{instagram.ID(row.id), account, rights, approval}, true
@@ -88,18 +112,30 @@ native_social_grant_matches :: proc(g: ^Service_Grant, op: fp.Native_Op, view: f
 social_grant_valid :: proc(g: Social_Grant_View, preview: bool) -> bool {
 	row := fp.native_social_row(g.op, g.id)
 	if row.id == 0 || fp.native_social_local_lookup(g.op, row.name) != row || !fp.social_account_name(g.account) {return false}
+	if row.approval == .Invalid {return false}
 	if preview {
-		if !row.approval || g.approval != {} {return false}
-	} else if !native_approval_fields(row.approval, g.approval.apply, g.approval.confirm) ||
-	          !row.approval && g.approval.assertions != {} {
-		return false
+		if row.approval == .None || g.approval != {} {return false}
+	} else {
+		required := row.approval == .Required || row.approval == .By_Operands &&
+		            (g.approval.apply != "" || g.approval.confirm != "")
+		if !native_approval_fields(required, g.approval.apply, g.approval.confirm) ||
+		   (!required && g.approval.assertions != {}) {return false}
+		if g.op == .X && (g.approval.assertions != {} ||
+		   required && (!x_hex(g.approval.apply, 32) || !x_hex(g.approval.confirm, 64))) {return false}
 	}
+	if g.op == .X {
+		if g.x_choices != {} && !x.choices_valid(x.ID(g.id), g.x_choices) {return false}
+		if g.x_primary != {} && g.x_primary != x.operation_right(x.ID(g.id)) &&
+		   !(x.ID(g.id) == .update_stream_rules && g.x_primary == x.secondary_right(.Rules_Validate) &&
+		     !preview && g.approval == {}) {return false}
+	} else if g.x_primary != {} || g.x_choices != {} {return false}
 	a := g.approval.assertions
 	for field in ([9]string{a.id, a.path, a.status, a.account, a.name, a.customer_id, a.resource_name,
 	                          a.manager_customer_id, a.client_customer_id}) {
 		if field != "" && !social_option_text(field) {return false}
 	}
 	r := g.rights
+	if r.x_origin != "" || r.x_credential != "" {return false}
 	if (r.reader_account == "") != (r.reader_grant == "") {return false}
 	// An Instagram upload continuation needs a separate status grant for
 	// its predecessor, using the original writer alias and upload right.
@@ -208,6 +244,8 @@ social_add_file :: proc(files: ^Social_File_Grants, path: string) -> bool {
 @(private)
 social_right_option :: proc(r: ^Social_Rights, flag, value: string) -> bool {
 	switch flag {
+	case "origin": return social_set_text(&r.x_origin, value)
+	case "credential": return social_set_text(&r.x_credential, value)
 	case "read-grant": return social_add_file(&r.read, value)
 	case "create-grant": return social_add_file(&r.create, value)
 	case "headers-grant": return social_add_file(&r.headers, value)

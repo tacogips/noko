@@ -254,8 +254,6 @@ single_request :: proc(id: ID) -> bool {
 }
 
 routable :: proc(id: ID) -> bool {
-	// This inventory covers the single-request routes with a checked reply.
-	// Remaining IDs stay reserved until their native lifecycle is implemented.
-	return id == .account_me || id == .posts || id == .search_posts || id == .following_timeline || id == .stream_sample || id == .stream_filtered ||
-	       (id >= .create_post && id <= .publish_article)
+	return (id >= .account_me && id <= .following_timeline) || id == .collect ||
+	       (id >= .stream_sample && id <= .digest)
 }

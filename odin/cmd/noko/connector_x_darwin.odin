@@ -37,29 +37,33 @@ x_cli_now :: proc(_: rawptr) -> i64 {return time.time_to_unix(time.now())}
 
 @(private)
 x_cli_open :: proc(host: ^X_CLI_Host, timeout_ms: u32, origin: sa.Origin, credential: sa.Credential_Kind,
-                   effects, create: bool, allocator: mem.Allocator) -> bool {
+                   effects, create: bool, allocator: mem.Allocator, local_only := false, import_login := false, anchor := false) -> bool {
 	host.dir = -1
 	home := os.get_env("HOME", allocator)
 	root_buf: [approot.MAX_PATH]u8
 	root, located := approot.locate(home, .App, root_buf[:])
 	if !located {return false}
-	credentials, joined := strings.concatenate({root, "/credentials"}, allocator)
-	if joined != nil {return false}
-	st: auth.Status
-	host.credentials, st = auth.open(credentials, false)
-	if st != .Ok {return false}
+	if !local_only {
+		credentials, joined := strings.concatenate({root, "/credentials"}, allocator)
+		if joined != nil {return false}
+		st: auth.Status
+		host.credentials, st = auth.open(credentials, import_login)
+		if st != .Ok {return false}
+	}
 	deadline := time.tick_add(time.tick_now(), time.Duration(timeout_ms) * time.Millisecond)
-	host.account = {store = &host.credentials, owner = "local", catalog = x.catalog, scopes_allow = x.scopes_allow,
+	host.account = {store = &host.credentials, owner = "local", catalog = x.account_catalog, scopes_allow = x.account_scopes_allow,
 		now = x_cli_now, gate = {live = x_cli_active, active = x_cli_active, deadline = deadline}}
 	host.effects = {account = &host.account, origin = origin, credential = credential,
 		effects = {dir = -1, cancel = &service_cancel, deadline = deadline, live = x_cli_active, wall_seconds = x_cli_now}}
-	if effects {
+	if effects || local_only || import_login || anchor {
 		dir, opened := approot.open(home, .App, false)
 		if opened != .Ready {return false}
 		host.dir = posix.FD(dir)
-		if !x.open_key(host.dir, create, &host.key) {return false}
 		host.effects.effects.dir = host.dir
-		host.effects.effects.key = &host.key
+		if effects {
+			if !x.open_key(host.dir, create, &host.key) {return false}
+			host.effects.effects.key = &host.key
+		}
 	}
 	return true
 }
@@ -76,11 +80,13 @@ x_cli_close :: proc(host: ^X_CLI_Host) -> bool {
 @(private)
 x_connector_help :: proc(args: []string) -> (int, bool) {
 	if len(args) < 3 || args[0] != "x" {return 0, false}
-	if args[1] == "auth" {return help_write(sa.Auth_Help), true}
+	if args[1] == "auth" {return help_write(x.Account_Help), true}
+	if args[1] == "graphql" {return help_write(x.READER_HELP + x.WRITER_HELP + "\n"), true}
+	if args[1] == "sdk-query" || args[1] == "stream" {return help_write(x.READER_HELP), true}
 	if args[1] == "capabilities" && len(args) == 4 && args[2] == "list" {
 		return help_write("capabilities list prints the native operation names\n"), true
 	}
-	if args[1] == "version" {return help_write("version prints the native X interface version\n"), true}
+	if args[1] == "version" || args[1] == "--version" || args[1] == "-V" {return help_write("version prints the native X interface version\n"), true}
 	if args[1] == "health" {
 		return help_write("health validates X operation identities and the separate grant catalog locally.\n"), true
 	}
@@ -92,7 +98,7 @@ x_connector_run :: proc(args: []string) -> (int, bool) {
 	if len(args) == 0 || args[0] != "x" {return 0, false}
 	if len(args) == 2 {
 		switch args[1] {
-		case "version": return help_write("x native v1\n"), true
+		case "version", "--version", "-V": return help_write("x native v1\n"), true
 		case "health":
 			if xs.table_valid() {return help_write("x local operation table valid\n"), true}
 			return service_error("noko: x: invalid operation table\n", 1), true
@@ -100,7 +106,7 @@ x_connector_run :: proc(args: []string) -> (int, bool) {
 	}
 	if len(args) == 3 && args[1] == "capabilities" && args[2] == "list" {
 		for id in xs.ID {
-			if xs.routable(id) && (!pdfcli.write_all(.Out, xs.get(id).name) || !pdfcli.write_all(.Out, "\n")) {return 1, true}
+			if xs.routable(id) && (!pdfcli.write_all(.Out, "noko.connector.x.") || !pdfcli.write_all(.Out, xs.get(id).name) || !pdfcli.write_all(.Out, "\n")) {return 1, true}
 		}
 		return 0, true
 	}
@@ -109,16 +115,29 @@ x_connector_run :: proc(args: []string) -> (int, bool) {
 	mem.dynamic_arena_init(&scratch)
 	defer mem.dynamic_arena_destroy(&scratch)
 	allocator := mem.dynamic_arena_allocator(&scratch)
-	command, parsed := x.parse(args[1:], allocator)
-	if !parsed {return service_error("noko: x: invalid operation, operands or grant\n", 2), true}
+	limit, allowed := x.cli_input_limit(args[1:])
+	if !allowed {return service_error("noko: x: invalid input route or grant\n", 2), true}
 	posix.signal(.SIGINT, service_stop)
 	posix.signal(.SIGTERM, service_stop)
+	input: []u8
+	if limit > 0 {
+		allocated, err := make([]u8, limit+1, allocator)
+		if err != nil {return 1, true}
+		deadline := time.tick_add(time.tick_now(), 30*time.Second)
+		n, ready := x.input_read(0, deadline, x_cli_active, allocated)
+		if !ready || n > limit {return service_error("noko: x: bounded input required\n", 2), true}
+		input = allocated[:n]
+	}
+	invocation, parsed := x.cli_parse(args[1:], input, allocator)
+	if !parsed {return service_error("noko: x: invalid operation, operands or grant\n", 2), true}
+	command := invocation.command
 	host: X_CLI_Host
 	timeout := command.operands.timeout_ms if command.verb != .Status else 30000
 	streaming := xs.get(command.id).effect == .Stream
 	if streaming {timeout = 1000 * x.stream_duration(command)}
+	if command.id == .collect {timeout = min(timeout, 30_000)}
 	opened := x_cli_open(&host, timeout, command.origin, command.credential,
-		command.verb != .Read, command.verb == .Plan, allocator)
+		command.verb != .Read, command.verb == .Plan, allocator, x_cli_local(command), anchor = x_cli_local_input(command))
 	if !opened {
 		_ = x_cli_close(&host)
 		return service_error("noko: x: private account or journal unavailable\n", 1), true
@@ -139,7 +158,12 @@ x_connector_run :: proc(args: []string) -> (int, bool) {
 		_ = x_cli_close(&host)
 		return 1, true
 	}
-	code, result := x.execute(&host.effects, command, out, context.allocator)
+	code, result := 0, soc.Outcome{}
+	if invocation.reader {
+		code, result = x.reader_execute_invocation(&host.effects, invocation.reader_call, out, context.allocator)
+	} else {
+		code, result = x.execute(&host.effects, command, out, context.allocator)
+	}
 	if !x_cli_close(&host) {return service_error("noko: x: private journal close failed\n", 1), true}
 	if result.written == 0 {return service_error("noko: x: operation did not complete\n", code), true}
 	text := out[:result.written]
@@ -152,20 +176,43 @@ x_connector_run :: proc(args: []string) -> (int, bool) {
 x_connector_auth :: proc(args: []string) -> int {
 	command, parsed := sa.parse_auth(.X, args)
 	if !parsed {return service_error("noko: x: invalid account arguments\n", 2)}
-	if command.verb == .Help {return help_write(sa.Auth_Help)}
+	if command.verb == .Help {return help_write(x.Account_Help)}
 	scratch: mem.Dynamic_Arena
 	mem.dynamic_arena_init(&scratch)
 	defer mem.dynamic_arena_destroy(&scratch)
 	posix.signal(.SIGINT, service_stop)
 	posix.signal(.SIGTERM, service_stop)
 	host: X_CLI_Host
-	if !x_cli_open(&host, 30000, .X, .Bearer, false, false, mem.dynamic_arena_allocator(&scratch)) {
+	importing := command.verb == .Login || command.verb == .Refresh
+	allocator := mem.dynamic_arena_allocator(&scratch)
+	if !x_cli_open(&host, 30000, .X, .Bearer, false, false, allocator, false, command.verb == .Login) {
 		_ = x_cli_close(&host)
 		return service_error("noko: x: private account unavailable\n", 1)
 	}
+	if importing && host.dir < 0 {
+		home := os.get_env("HOME", allocator)
+		dir, ready := approot.open(home, .App, false)
+		if ready != .Ready { _ = x_cli_close(&host); return 1 }
+		host.dir = posix.FD(dir)
+	}
 	out: [1024]u8
-	code, n := sa.run_auth(&host.account, .X, args, out[:])
+	code, n := x.account_auth_at(&host.account, args, host.dir, 0 if importing else -1, out[:], allocator)
 	if !x_cli_close(&host) {return 1}
 	if n != 0 && !pdfcli.write_all(.Out, string(out[:n])) {return 1}
 	return code
+}
+
+@(private)
+x_cli_local :: proc(cmd: x.Command) -> bool {
+	if cmd.id == .digest {return true}
+	if mode, ok := cmd.operands.local.mode.(xs.Collect_Input_Mode); ok {
+		return cmd.id == .collect && mode.empty_lookup
+	}
+	return false
+}
+
+@(private)
+x_cli_local_input :: proc(cmd: x.Command) -> bool {
+	_, pinned := cmd.operands.local.source.(xs.File_Ref)
+	return pinned
 }
