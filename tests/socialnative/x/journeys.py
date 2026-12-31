@@ -178,7 +178,7 @@ def writer_graphql(j):
     for case, document in (
         (dm, 'mutation { chosen: createDirectMessage(participantId:"42",text:"Hi") { id eventType } }'),
         (hidden, compact({
-            "query": "mutation Check($subject: String!, $flag: Boolean!) { chosen: hideReply(postId:$subject,hidden:$flag) { ok } }",
+            "query": "mutation Check($subject: ID!, $flag: Boolean!) { chosen: hideReply(postId:$subject,hidden:$flag) { ok } }",
             "variables": {"subject": "42", "flag": False},
         })),
     ):
@@ -186,6 +186,11 @@ def writer_graphql(j):
         invalid = document.replace("chosen:", "duplicate: chosen:")
         outcome(j.invoke("writer-graphql", invalid, *argv, "--plan"), 2, "Invalid")
         j.empty()
+        if case.id == 48:
+            wrong_type = document.replace("$subject: ID!", "$subject: String!")
+            outcome(j.invoke("writer-graphql", wrong_type, *argv, "--plan"),
+                    2, "Invalid", phases=0, durable=False)
+            j.empty()
         pair = approval(j.invoke("writer-graphql", document, *argv, "--plan"))
         j.empty()
         changed = document.replace('"42"', '"43"') if case.id == 44 else document.replace("false", "true")
@@ -405,13 +410,25 @@ def legacy_reader(j, reply):
 
 def author_checkpoint(j):
     query = "from:a OR from:b"
-    j.provision("xr", "reader", [(1, "account_me"), (3, "search_posts"), (10, "collect")],
-                ("", framed("noko.x.policy-target.v1", 3, query)))
-    args = ("collect", "--account", "xr", "--grant", "collect", "--select", "payload",
-            "--related-grant", "account_me@xr", "--related-grant", "search_posts@xr")
+    rights = [(1, "account_me"), (3, "search_posts"), (10, "collect")]
+    page_targets = ("", framed("noko.x.policy-target.v1", 3, query))
+    collection_target = framed("noko.x.collection-target.v1", 0, 2, "a", "b")
+    j.provision("xr", "reader", rights,
+                (*page_targets, collection_target, framed("noko.x.policy-target.v1", 3, "from:a")))
+    j.provision("xm", "reader", rights, page_targets)
+
+    def collect_args(account):
+        return ("collect", "--account", account, "--grant", "collect", "--select", "payload",
+                "--related-grant", f"account_me@{account}", "--related-grant", f"search_posts@{account}")
+
     opts = {"expectedHandle": "owner", "authorHandles": ["a", "b"],
             "earliest": "2026-01-01T00:00:00Z",
             "start": "2026-01-02T00:00:00Z", "end": "2026-01-03T00:00:00Z", "maxPages": 1}
+    outcome(j.invoke(*collect_args("xm"), data={"version": "1", "options": opts}),
+            2, "Denied", phases=0, durable=False)
+    j.empty()
+
+    args = collect_args("xr")
     owner = {"data": {"id": "9", "username": "Owner"}}
     includes = {"users": [{"id": "7", "username": "a"}, {"id": "8", "username": "b"}]}
     rows = [{"id": "42", "text": "kept", "author_id": "7", "created_at": "2026-01-02T12:00:00Z"},
@@ -419,17 +436,21 @@ def author_checkpoint(j):
     cursor = "page+/="
     page = {"data": rows, "includes": includes, "meta": {"result_count": 2, "next_token": cursor}}
 
-    def turn(options, response, expected_cursor=None):
+    def turn(options, response, expected_cursor=None, *, expected_query=query):
         j.script(owner, response)
-        selected, = outcome(j.invoke(*args, data={"version": "1", "options": options}), 0, "Complete")
+        selected, = outcome(j.invoke(*args, data={"version": "1", "options": options}),
+                            0, "Complete", phases=0, durable=False)
         account, search = j.take()
         assert (account[0], urlsplit(account[1]).path, account[2]) == ("GET", "/2/users/me", b"")
         target = urlsplit(search[1])
         assert (search[0], target.path, search[2]) == ("GET", "/2/tweets/search/recent", b"")
         actual = parse_qs(target.query, strict_parsing=True)
-        assert actual["query"] == [query]
+        assert actual["query"] == [expected_query]
         assert actual.get("next_token") == (None if expected_cursor is None else [expected_cursor])
-        return selected.get("payload", selected)
+        assert selected["ok"] is True
+        assert selected["data"]["checkpoint"]["account_id"] == "9"
+        assert selected["data"]["checkpoint"]["expected_handle"] == options["expectedHandle"]
+        return selected["data"]
 
     first = turn(opts, page)
     checkpoint = first["checkpoint"]
@@ -441,6 +462,13 @@ def author_checkpoint(j):
     assert cycle["checkpoint"]["pending_scan"]["next_token"] == cursor
     done = turn(resumed, {"data": [], "meta": {"result_count": 0}}, cursor)
     assert done["complete"] is True and not done["checkpoint"].get("pending_scan")
+
+    sampled = turn(opts | {"authorSampling": {"a": 1, "b": 0}},
+                   {"data": rows[:1], "includes": includes, "meta": {"result_count": 1}},
+                   expected_query="from:a")
+    assert [post["id"] for post in sampled["posts"]] == ["42"]
+    assert [(entry["handle"], entry["probability"], entry["status"])
+            for entry in sampled["sampling"]["handles"]] == [("a", 1, "drawn"), ("b", 0, "skipped")]
 
 
 def stream_controls(j, reply):
@@ -555,9 +583,9 @@ def attached(j, reply):
                 {"kind": "image", "filePath": str(path)}]}), "--read-grant", str(path))
     for right in ("upload_media", "media.initialize", "append_media_upload", "finalize_media_upload"):
         args += ("--related-grant", f"{right}@xw")
-    args += ("--related-grant", "media.status@xr")
-    outcome(j.invoke(*args[:-2], "--plan"), 2, "Invalid")
+    outcome(j.invoke(*args, "--plan"), 2, "Invalid")
     j.empty()
+    args += ("--reader-account", "xr", "--reader-grant", "media.status")
 
     def inspect(requests):
         init, first, tail, finalize, publish = requests
@@ -598,9 +626,10 @@ def attached(j, reply):
         requests = j.take()
         assert len(requests) == 4 + polls + sends
         assert requests[4][:3] == ("GET", "/2/media/upload?media_id=123", b"")
-        status = (*args[:5], *args[9:], "--status", pair[1])
-        outcome(j.invoke(*status), 0 if expected == "Complete" else 1, expected,
-                phases=count, durable=True)
+        status = (*args[:5], "--status", pair[1])
+        receipt, = outcome(j.invoke(*status), 0 if expected == "Complete" else 1, expected,
+                           phases=count, durable=True)
+        assert receipt["acknowledged"] == len(data)
         j.empty()
 
 
@@ -611,14 +640,21 @@ def attached_oauth1(j, reply):
     path.touch(mode=0o600, exist_ok=False)
     path.write_bytes(data)
     j.provision("xw", "writer-x-oauth1", [(18, "create_post")], ("",), ("", str(j.session)))
-    j.provision("xu", "legacy-upload", [(54, "finalize_media_upload"), (73, "append_media_upload"),
-                                        (77, "media.initialize")], ("", "123"), ("", str(j.session)))
+    j.provision("xu", "legacy-upload", [(54, "finalize_media_upload"), (72, "upload_media"),
+                                        (73, "append_media_upload"), (77, "media.initialize")],
+                ("", "123"), ("", str(j.session)))
     j.provision("xs", "legacy-status", [(78, "media.status")], ("", "123"))
     args = ("create_post", "--account", "xw", "--grant", "create_post", "--credential", "oauth1",
             "--select", "id", "--arguments", compact({"text": "hello", "attachments": [
                 {"kind": "image", "filePath": str(path)}]}), "--read-grant", str(path),
             "--related-grant", "media.initialize@xu", "--related-grant", "append_media_upload@xu",
-            "--related-grant", "finalize_media_upload@xu", "--related-grant", "media.status@xs")
+            "--related-grant", "finalize_media_upload@xu")
+    upload_right = ("--related-grant", "upload_media@xu")
+    status_reader = ("--reader-account", "xs", "--reader-grant", "media.status")
+    for incomplete in ((*args, *status_reader), (*args, *upload_right)):
+        outcome(j.invoke(*incomplete, "--plan"), 2, "Invalid", phases=0, durable=False)
+        j.empty()
+    args += (*upload_right, *status_reader)
     pair = approval(j.invoke(*args, "--plan"))
     j.empty()
     j.script({"media_id_string": "123"}, reply(204, None), reply(204, None),
@@ -631,7 +667,7 @@ def attached_oauth1(j, reply):
     assert init[:2] == ("POST", endpoint)
     assert parse_qs(init[2].decode(), strict_parsing=True) == {
         "command": ["INIT"], "total_bytes": [str(len(data))], "media_type": ["image/png"],
-        "media_category": ["tweet_image"],
+        "media_category": ["TweetImage"],
     }
     for index, segment in enumerate((first, tail)):
         multipart(segment, endpoint, [("command", "APPEND"), ("media_id", "123"),
@@ -662,12 +698,20 @@ def digest_backends(j):
     normalized, = outcome(call("normalize", "file", raw), 0, "Complete")
     assert normalized["maxFetchedPostId"] == "43"
     assert [p["id"] for p in normalized["selectedPosts"]] == ["42", "9"]
-    proposal = {"operation": "validate-summary-output", "upstream": upstream(normalized, {"topicDigests": [
+    topics = [
         {"topic": "Views", "sourcePostIds": ["42", "42", "404"], "totalViewCount": 99999},
-    ]})}
+    ]
+    proposal = {"operation": "validate-summary-output",
+                "upstream": upstream(normalized, {"topicDigests": topics, "shouldSendTelegram": False})}
     validated, = outcome(call("validate", "file", proposal), 0, "Complete")
     topic, = validated["topicDigests"]
     assert topic["totalViewCount"] == 50 and topic["sourcePostIds"] == ["42"]
+    assert validated["droppedInvalidSourcePostIdCount"] == 1
+    assert validated["shouldSendTelegram"] is True and validated["when"]["should_send_telegram"] is True
+    incomplete = proposal | {"upstream": upstream(normalized, {"topicDigests": topics})}
+    ignored, = outcome(call("validate", "file", incomplete), 0, "Complete", phases=0, durable=False)
+    assert ignored["topicDigests"] == [] and ignored["replyText"] == ""
+    assert ignored["shouldSendTelegram"] is False and ignored["when"]["should_send_telegram"] is False
     outcome(call("no-output", "file", proposal), 2, "Denied")
     j.empty()
 
