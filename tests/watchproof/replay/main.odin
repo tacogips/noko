@@ -278,7 +278,12 @@ worker :: proc(r: ^Replay, l: ^Line, a: wp.Action, sample: rs.Sample) -> bool {
 		cmd.payload = transmute([]u8)string("result")
 		cost, settle = {present = true, units = u64(l.key.ticket.item)}, true
 		if a.outcome == "Timeout" {
-			req.outcome, event.outcome, cost, cmd.payload = .Timeout, .Timeout, {}, nil
+			mapped := rp.map_job({
+				valid = true, reason = .Timed_Out, cleanup = .Succeeded if a.cleanup_ok else .Failed,
+				turn_ran = true, turn_completed = a.terminal_receipt, tools_ran = a.tools_ran,
+			})
+			if mapped.outcome != .Timeout || mapped.effects != .None_Outstanding {return false}
+			req.outcome, event.outcome, cost, cmd.payload = mapped.outcome, .Timeout, {}, nil
 		}
 	case "Stop_Confirmed":
 		return confirm_stop(r, l, a)
@@ -473,7 +478,13 @@ apply :: proc(r: ^Replay, a: wp.Action) -> bool {
 	}
 	l := r.slots[a.slot]
 	if l == nil {return false}
+	if a.op != "Output" && !(a.op == "Heartbeat" && a.outcome != "session_open") &&
+	   a.key != model_key(r, l.key) {return false}
 	switch a.op {
+	case "Publish":
+		if !a.cancelled {return false}
+		stopped, ok := clock_stop(r, sample, a.lost)
+		return stopped && ok
 	case "Map_Job":
 		return map_job(r, a)
 	case "Recover":
@@ -549,6 +560,30 @@ check_field :: proc(path: string, step: int, op: string, state: q.Record, field:
 	return err == nil && check_value(path, step, op, field, expected, actual)
 }
 
+check_outstanding :: proc(r: ^Replay, state: q.Record, path: string, step: int, op: string) -> bool {
+	keys, err := q.expect_set(q.field_value(state, "outstanding"))
+	if err != nil {return false}
+	count := r.head.terminal.uncertain_count if r.head != nil else 0
+	if !check_value(path, step, op, "outstanding count", len(keys), int(count)) {return false}
+	matched: [fr.MAX_CONCURRENCY]bool
+	for raw in keys {
+		expected, decode := wp.decode_key(raw)
+		if decode != nil {return false}
+		found := false
+		for i in 0 ..< count {
+			if !matched[i] && model_key(r, r.head.terminal.uncertain[i]) == expected {
+				matched[i], found = true, true
+				break
+			}
+		}
+		if !found {
+			fmt.eprintf("%s step %d %s outstanding key %v missing from terminal receipts\n", path, step, op, expected)
+			return false
+		}
+	}
+	return true
+}
+
 check_state :: proc(r: ^Replay, state: q.Record, path: string, step: int, op: string) -> bool {
 	head, he := wp.decode_head(state)
 	status, se := q.expect_string(q.field_value(state, "status"))
@@ -587,6 +622,21 @@ check_state :: proc(r: ^Replay, state: q.Record, path: string, step: int, op: st
 	   !check_field(path, step, op, state, "due", r.due) ||
 	   !check_field(path, step, op, state, "stagedRev", r.staged_rev) ||
 	   !check_field(path, step, op, state, "provisional", "candidate" if r.staged != {} else "none") {return false}
+	if !check_outstanding(r, state, path, step, op) {return false}
+	ordinal: u32
+	claimed_at: u64
+	nudge := "None"
+	if l := r.slots[0]; l != nil && l.engine.attempt_n != 0 {
+		last := l.engine.attempt_n - 1
+		ordinal = l.engine.attempts[last].nudges
+		if ordinal != 0 {
+			selected := l.engine.nudges[last][ordinal - 1]
+			claimed_at, nudge = selected.claim_ms, fmt.tprintf("%v", selected.state)
+		}
+	}
+	if !check_field(path, step, op, state, "ordinal", ordinal) ||
+	   !check_field(path, step, op, state, "claim", claimed_at) ||
+	   !check_field(path, step, op, state, "nudge", nudge) {return false}
 	units: u64
 	for &line in r.lines {
 		totals := rc.inspect(&line.engine).totals

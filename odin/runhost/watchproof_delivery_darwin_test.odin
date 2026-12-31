@@ -15,6 +15,7 @@ import rp "../runprogress"
 import rs "../runstate"
 import st "../runstore"
 import wp "../../tests/watchproof/witness"
+import q "../../vendor/raven/quint-odin"
 
 @(private = "file")
 DELIVERY_BOOT :: [16]u8{0 = 9}
@@ -322,6 +323,12 @@ when #config(NOKO_WATCHPROOF_REPLAY, false) {
 			   !testing.expect(t, s.stamp == previous && w.current.budget.nudges == 0 &&
 			                   w.provisional.budget.nudges == 1 && selection.attachment != {}) {return}
 
+			// A valid-looking row with an unrelated attachment cannot
+			// authorize the staged decision or visit the prospective row.
+			rejected := selection
+			if !testing.expect(t, previous.digest != selection.attachment &&
+			                   !watch_candidate_row(&rejected, previous.digest, {}, previous.digest, decision.record) &&
+			                   !rejected.visited && s.stamp == previous) {return}
 			want_charge: u32
 			switch branch {
 			case 0: // The staged file is unreachable from the durable predecessor.
@@ -509,115 +516,360 @@ delivery_projection :: proc(s: ^Session, job: ^fr.Job, joined: Watch_Joined, liv
 	return mapped
 }
 
+@(private = "file")
+Delivery_Join_Case :: enum {Replace, Expire, Freeze}
+
+@(private = "file")
+delivery_joined_case :: proc(t: ^testing.T, scenario: Delivery_Join_Case) {
+	name: [posix.PATH_MAX + 1]u8
+	root := delivery_root(t, &name)
+	if root == "" {return}
+	defer testing.expect(t, os.remove_all(root) == nil)
+	grant, valid := delivery_grant(t, root)
+	if !testing.expect(t, valid) {return}
+	f, err := new(Delivery_Fixture)
+	if !testing.expect(t, err == nil) {return}
+	defer delivery_close(t, f)
+	if !delivery_open(t, f, root, grant) {return}
+	s := f.s
+	s.pool, err = new(fr.Effect_Pool, s.a)
+	if !testing.expect(t, err == nil &&
+	                   fr.effect_pool_create(s.pool, s.a, s.identity.run_id, 0, s.header.deadline_ms,
+	                                         now_ctx = f, now_checked = delivery_now)) {return}
+	f.now = 1
+	if !testing.expect_value(t, delivery_advance(f, .Reserve), Adv.Committed) {return}
+	f.now = 2
+	if !testing.expect(t, watch_dispatch(s, rs.active_view(s.head)[0].key)) {return}
+	f.now = 4
+	if !testing.expect_value(t, delivery_advance(f, .Reserve), Adv.Committed) {return}
+	key := rs.active_view(s.head)[0].key
+	f.now = 5
+	if !testing.expect(t, watch_dispatch(s, key)) {return}
+	job, live := s.slots[0].job, &s.watch.live[0]
+	limit := time.tick_now()
+	for !ring_started(&live.ring, live.token) && !fr.effect_job_ready(job) &&
+	    time.tick_since(limit) < 3 * time.Second {
+		time.sleep(time.Millisecond)
+	}
+	if !testing.expect(t, ring_started(&live.ring, live.token), "offline peer reached the active turn") {return}
+	f.now = 6
+	if !testing.expect(t, watch_poll_slot(s, 0) && live.started) {return}
+	// Consume the binding notice if it is queued. Rerun policy uses the
+	// same stop independently of whether the notice has been selected.
+	if !testing.expect(t, watch_poll_slot(s, 0)) {return}
+	f.now = 2006
+	if !testing.expect(t, watch_poll_slot(s, 0)) {return}
+	for _ in 0 ..< 3 {
+		if live.fenced {break}
+		// A queued binding notice or output can win the first poll.
+		f.now = max(f.now + 1, live.next_tick)
+		if !testing.expect(t, watch_poll_slot(s, 0)) {return}
+	}
+	if !testing.expect(t, live.fenced && live.stop_requested && fr.job_stop_source(job) == .Job) {return}
+	stopped := watch_join_stamp(s, 0)
+	limit = time.tick_now()
+	for !fr.effect_job_ready(job) && time.tick_since(limit) < 5 * time.Second {
+		time.sleep(time.Millisecond)
+	}
+	if !testing.expect(t, fr.effect_job_ready(job)) {return}
+	if !testing.expect_value(t, delivery_projection(s, job, stopped, live).effects, rc.Effects_State.Unknown) {return}
+	fr.effect_pool_join(s.pool, job)
+	s.slots[0] = {}
+	if !testing.expect(t, fr.joined_watch_interruption(job, stopped.token, stopped.env.dispatch_revision,
+	                   key.ticket, stopped.route), "physical join retired the interrupted peer") ||
+	   !testing.expect_value(t, delivery_projection(s, job, stopped, live).effects, rc.Effects_State.None_Outstanding) {return}
+
+	for field in ([6]string{"spent", "token", "route", "owner", "epoch", "ring"}) {
+		hostile := stopped
+		generation := live.ring.generation
+		switch field {
+		case "spent": hostile.right.spent = false
+		case "token": hostile.token += 1
+		case "route": hostile.route = .Claude_Code
+		case "owner": hostile.env.owner_token = 0
+		case "epoch": hostile.env.dispatch_revision += 1
+		case "ring": live.ring.generation += 1
+		}
+		projected := delivery_projection(s, job, hostile, live)
+		live.ring.generation = generation
+		if !testing.expect(t, projected.effects == .Unknown, field) {return}
+	}
+	started, fenced, stop_requested, has_grant := live.started, live.fenced, live.stop_requested, s.has_grant
+	for field in ([5]string{"started", "fence", "job_stop", "grant", "receipt"}) {
+		switch field {
+		case "started": live.started = false
+		case "fence": live.fenced = false
+		case "job_stop": live.stop_requested = false
+		case "grant": s.has_grant = false
+		case "receipt": live.delivery_unknown = true
+		}
+		projected := delivery_projection(s, job, stopped, live)
+		live.started, live.fenced, live.stop_requested, s.has_grant = started, fenced, stop_requested, has_grant
+		live.delivery_unknown = false
+		if !testing.expect(t, projected.effects == .Unknown, field) {return}
+	}
+	// Feed overflow to a separate local ring with the same joined identity.
+	loss := Watch_Live{
+		token = live.token, ingress = live.ingress, started = live.started,
+		fenced = live.fenced, stop_requested = live.stop_requested,
+	}
+	ring_reset(&loss.ring, live.ring.generation, live.ring.key)
+	watch_start_sink(&loss.ring, stopped.token)
+	for _ in 0 ..= PROGRESS_RING {
+		watch_output(&loss, stopped.token, .Output, 1)
+	}
+	if !testing.expect(t, ring_lost(&loss.ring)) ||
+	   !testing.expect_value(t, delivery_projection(s, job, stopped, &loss).effects, rc.Effects_State.Unknown) {return}
+
+	// Positive settlement crosses the same host boundary as watch_settle
+	// after it has retired the pool job and mapped its real receipt.
+	line := watch_line(s.watch.current, key.ticket)
+	if !testing.expect(t, line != nil) {return}
+	f.now += 1
+	p := delivery_keyed(f, line, .Stop_Confirmed)
+	p.input.request.seq = 0
+	p.input.session = {}
+	p.input.teardown = {key = key, exited = true, joined = true, retired = true,
+	                    effects = delivery_projection(s, job, stopped, live).effects}
+	mapped := delivery_projection(s, job, stopped, live)
+	cost, verdict := watch_joined_cost(s, job, key, mapped, false)
+	before := s.stamp
+	if !testing.expect_value(t, verdict, Monitor_Verdict.Settle) {return}
+	if scenario == .Freeze {
+		delivery_joined_suffix(t, f, key, job, stopped, live)
+		return
+	}
+	if scenario == .Expire {
+		// A valid proposal at expiry-1 is still subject to the final
+		// pre-selection resample. The actual clock supplies expiry.
+		p.input.sample.now_ms = live.expiry - 1
+		f.now = live.expiry
+	}
+	if !testing.expect(t, watch_confirm_stop(s, line, p.input, cost, verdict, job, stopped, live)) {return}
+	if scenario == .Expire {
+		totals := watch_fold_totals(s.watch.current)
+		testing.expect(t, s.stamp.revision == before.revision + 2 &&
+		                  s.head.terminal.cause == .Timeout && s.head.last_ms == live.expiry &&
+		                  s.watch.current.budget.replacements == 0 &&
+		                  totals.unreported_n == 1 && totals.pending_n == 0)
+		return
+	}
+	line = watch_line(s.watch.current, key.ticket)
+	if !testing.expect(t, line != nil && line.key.ticket == key.ticket && line.key.attempt > key.attempt &&
+	                   s.stamp.revision == before.revision + 1 && s.stamp.digest != before.digest &&
+	                   s.watch.current.budget.replacements == 1 && s.watch.current.budget.nudges == 0 &&
+	                   watch_fold_totals(s.watch.current).unreported_n == 1) {return}
+	rotated := line.key
+	head, stamp, status := delivery_read(f, s.watch.provisional, &f.readback[0], true)
+	if !testing.expect(t, status.reason == .None && head != nil && stamp.digest == s.stamp.digest &&
+	                   stamp.revision == s.stamp.revision && stamp.identity == s.stamp.identity) {return}
+	s.head, s.scratch, s.stamp = head, &f.readback[0][1] if head == &f.readback[0][0] else &f.readback[0][0], stamp
+	s.watch.current, s.watch.provisional = s.watch.provisional, s.watch.current
+	f.now += 1
+	if !testing.expect_value(t, watch_recover(s, {now_ms = f.now}, false), Adv.Committed) {return}
+	line = watch_line(s.watch.current, key.ticket)
+	if !testing.expect(t, line != nil && line.key.ticket == rotated.ticket && line.key.attempt > rotated.attempt) {return}
+	entry, found := watch_active(s.head, line.key)
+	testing.expect(t, found && entry.reservation_revision == s.stamp.revision && entry.dispatch_revision == 0 &&
+	                  s.watch.current.budget.replacements == 1 && s.watch.current.budget.issued == 2 &&
+	                  watch_fold_totals(s.watch.current).unreported_n == 1)
+}
+
 when #config(NOKO_WATCHPROOF_REPLAY, false) {
 	@(test)
-	watchproof_delivery_joined_authority :: proc(t: ^testing.T) {
+	watchproof_delivery_denied_stop_freezes :: proc(t: ^testing.T) {
 		name: [posix.PATH_MAX + 1]u8
 		root := delivery_root(t, &name)
 		if root == "" {return}
 		defer testing.expect(t, os.remove_all(root) == nil)
-		grant, valid := delivery_grant(t, root)
-		if !testing.expect(t, valid) {return}
 		f, err := new(Delivery_Fixture)
 		if !testing.expect(t, err == nil) {return}
 		defer delivery_close(t, f)
-		if !delivery_open(t, f, root, grant) {return}
+		if !delivery_open(t, f, root) {return}
+		key, started := delivery_started(t, f)
+		if !started {return}
 		s := f.s
-		s.pool, err = new(fr.Effect_Pool, s.a)
-		if !testing.expect(t, err == nil &&
-		                   fr.effect_pool_create(s.pool, s.a, s.identity.run_id, 0, s.header.deadline_ms,
-		                                         now_ctx = f, now_checked = delivery_now)) {return}
-		f.now = 1
-		if !testing.expect_value(t, delivery_advance(f, .Reserve), Adv.Committed) {return}
-		f.now = 2
-		if !testing.expect(t, watch_dispatch(s, rs.active_view(s.head)[0].key)) {return}
-		f.now = 4
-		if !testing.expect_value(t, delivery_advance(f, .Reserve), Adv.Committed) {return}
-		key := rs.active_view(s.head)[0].key
-		f.now = 5
-		if !testing.expect(t, watch_dispatch(s, key)) {return}
-		job, live := s.slots[0].job, &s.watch.live[0]
-		limit := time.tick_now()
-		for !ring_started(&live.ring, live.token) && !fr.effect_job_ready(job) &&
-		    time.tick_since(limit) < 3 * time.Second {
-			time.sleep(time.Millisecond)
-		}
-		if !testing.expect(t, ring_started(&live.ring, live.token), "offline peer reached the active turn") {return}
-		f.now = 6
-		if !testing.expect(t, watch_poll_slot(s, 0) && live.started) {return}
-		// Consume the binding notice if it is queued. Rerun policy uses the
-		// same stop independently of whether the notice has been selected.
-		if !testing.expect(t, watch_poll_slot(s, 0)) {return}
-		f.now = 2006
-		if !testing.expect(t, watch_poll_slot(s, 0)) {return}
-		if !live.fenced {
-			// The binding notice can win this poll. The tick still must
-			// reach the job when the next production check becomes due.
-			f.now = live.next_tick
-			if !testing.expect(t, watch_poll_slot(s, 0)) {return}
-		}
-		if !testing.expect(t, live.fenced && live.stop_requested && fr.job_stop_source(job) == .Job) {return}
-		stopped := watch_join_stamp(s, 0)
-		limit = time.tick_now()
-		for !fr.effect_job_ready(job) && time.tick_since(limit) < 5 * time.Second {
-			time.sleep(time.Millisecond)
-		}
-		if !testing.expect(t, fr.effect_job_ready(job)) {return}
-		if !testing.expect_value(t, delivery_projection(s, job, stopped, live).effects, rc.Effects_State.Unknown) {return}
-		fr.effect_pool_join(s.pool, job)
-		s.slots[0] = {}
-		if !testing.expect(t, fr.joined_watch_interruption(job, stopped.token, stopped.env.dispatch_revision,
-		                   key.ticket, stopped.route), "physical join retired the interrupted peer") ||
-		   !testing.expect_value(t, delivery_projection(s, job, stopped, live).effects, rc.Effects_State.None_Outstanding) {return}
-
-		for field in ([6]string{"spent", "token", "route", "owner", "epoch", "ring"}) {
-			hostile := stopped
-			generation := live.ring.generation
-			switch field {
-			case "spent": hostile.right.spent = false
-			case "token": hostile.token += 1
-			case "route": hostile.route = .Claude_Code
-			case "owner": hostile.env.owner_token = 0
-			case "epoch": hostile.env.dispatch_revision += 1
-			case "ring": live.ring.generation += 1
-			}
-			projected := delivery_projection(s, job, hostile, live)
-			live.ring.generation = generation
-			if !testing.expect(t, projected.effects == .Unknown, field) {return}
-		}
-		started, fenced, stop_requested, has_grant := live.started, live.fenced, live.stop_requested, s.has_grant
-		for field in ([5]string{"started", "fence", "job_stop", "grant", "receipt"}) {
-			switch field {
-			case "started": live.started = false
-			case "fence": live.fenced = false
-			case "job_stop": live.stop_requested = false
-			case "grant": s.has_grant = false
-			case "receipt": live.delivery_unknown = true
-			}
-			projected := delivery_projection(s, job, stopped, live)
-			live.started, live.fenced, live.stop_requested, s.has_grant = started, fenced, stop_requested, has_grant
-			live.delivery_unknown = false
-			if !testing.expect(t, projected.effects == .Unknown, field) {return}
-		}
-		// Positive settlement crosses the same host boundary as watch_settle
-		// after it has retired the pool job and mapped its real receipt.
-		line := watch_line(s.watch.current, key.ticket)
+		w := s.watch
+		line := watch_line(w.current, key.ticket)
 		if !testing.expect(t, line != nil) {return}
-		f.now += 1
-		p := delivery_keyed(f, line, .Stop_Confirmed)
-		p.input.request.seq = 0
-		p.input.session = {}
-		p.input.teardown = {key = key, exited = true, joined = true, retired = true,
-		                    effects = delivery_projection(s, job, stopped, live).effects}
-		mapped := delivery_projection(s, job, stopped, live)
-		cost, verdict := watch_joined_cost(s, job, key, mapped, false)
+		f.now = 2006
+		tick, proposed := delivery_tick(f, line)
+		if !testing.expect(t, proposed.committed && proposed.effect.kind == .Stop_Attempt) ||
+		   !testing.expect_value(t, delivery_advance(f, .Watch_Meta, key, p = tick), Adv.Committed) {return}
+		f.now = 2007
+		line = watch_line(w.current, key.ticket)
+		if !testing.expect(t, line != nil) {return}
+		stop := delivery_keyed(f, line, .Stop_Confirmed)
+		stop.input.request.seq = 0
+		stop.input.teardown = {key = key, exited = true, retired = true, effects = .None_Outstanding}
+		denied := rc.replay_watch_input(&line.engine, &w.current.next, s.head, stop.input)
+		if !testing.expect(t, denied.committed && denied.status == .Denied && denied.reason == .Teardown) {return}
 		before := s.stamp
-		if !testing.expect(t, verdict == .Settle && watch_confirm_stop(s, line, p.input, cost,
-		                   verdict, job, stopped, live)) {return}
-		line = watch_line(s.watch.current, key.ticket)
-		testing.expect(t, line != nil && line.key.ticket == key.ticket && line.key.attempt > key.attempt &&
-		                  s.stamp.revision == before.revision + 1 && s.stamp.digest != before.digest &&
-		                  s.watch.current.budget.replacements == 1 && s.watch.current.budget.nudges == 0 &&
-		                  watch_fold_totals(s.watch.current).unreported_n == 1)
+		// Missing join supplied to the host settlement boundary. The denial
+		// can commit metadata but cannot authorize any replacement.
+		if !testing.expect(t, watch_confirm_stop(s, line, stop.input, {}, .Pending, nil, {}, &w.live[0])) {return}
+		testing.expect(t, s.stamp.revision == before.revision + 2 && s.head.terminal.cause == .Ambiguous &&
+		                  watch_frozen_outstanding(s, key) && w.current.budget.replacements == 0 &&
+		                  watch_fold_totals(w.current).pending_n == 1)
+	}
+}
+
+@(private = "file")
+delivery_joined_suffix :: proc(t: ^testing.T, f: ^Delivery_Fixture, key: rs.Key, job: ^fr.Job,
+                               joined: Watch_Joined, live: ^Watch_Live) {
+	s := f.s
+	w := s.watch
+	f.cancel = true
+	if !testing.expect_value(t, delivery_advance(f, .Poll), Adv.Committed) {return}
+	f.cancel = false
+	frozen := s.stamp
+	wrong_route := joined
+	wrong_route.route = .Claude_Code
+	if !testing.expect(t, s.head.terminal.cause == .Cancelled && watch_frozen_outstanding(s, key) &&
+	                   watch_frozen_account(s, job, wrong_route, live) && w.suffix.count == 0) {return}
+	live.nudge = 1
+	refused := watch_frozen_account(s, job, joined, live)
+	live.nudge = 0
+	if !testing.expect(t, refused && w.suffix.count == 0 && s.stamp == frozen) ||
+	   !testing.expect(t, watch_frozen_account(s, job, joined, live) && s.stamp == frozen && w.suffix.count == 1) ||
+	   !testing.expect(t, watch_frozen_account(s, job, joined, live) && s.stamp == frozen && w.suffix.count == 1) {return}
+	before := w.suffix
+	totals := watch_fold_totals(w.current)
+	for &workspaces in f.readback {
+		head, stamp, status := delivery_read(f, w.provisional, &workspaces, true)
+		if !testing.expect(t, status.reason == .None && head != nil && stamp.digest == frozen.digest &&
+		                   stamp.revision == frozen.revision && stamp.identity == frozen.identity &&
+		                   stamp.cursor != s.stamp.cursor && head.terminal == s.head.terminal) {return}
+		s.head, s.stamp = head, stamp
+		s.scratch = &workspaces[1] if head == &workspaces[0] else &workspaces[0]
+		w.current, w.provisional = w.provisional, w.current
+		w.suffix = {}
+		if !testing.expect_value(t, watch_suffix_read(s), st.Reason.None) ||
+		   !testing.expect(t, w.suffix == before && watch_fold_totals(w.current) == totals &&
+		                   totals.unreported_n == 1 && totals.pending_n == 0) {return}
+	}
+
+	// Write an independent, canonically encoded second suffix for the
+	// already-settled key. Only the physical reader can reject this copy.
+	line := watch_line(w.current, key.ticket)
+	if !testing.expect(t, line != nil && line.suffix_settled) {return}
+	evidence := rp.job_scalars(job.scalars)
+	evidence.terminal_receipt = true
+	duplicate := watch_suffix_encode(frozen.digest, w.suffix.last, {
+		key = key, evidence = evidence, image = line.image,
+	})
+	name: [14]u8
+	if !testing.expect_value(t, write_immutable(s.host_fd, watch_suffix_name(&name, 1),
+	                          duplicate[:], s.device), st.Reason.None) {return}
+	head, stamp, status := delivery_read(f, w.provisional, &f.readback[0], true)
+	if !testing.expect(t, status.reason == .None && head != nil && stamp.digest == frozen.digest) {return}
+	s.head, s.stamp = head, stamp
+	w.current, w.provisional = w.provisional, w.current
+	w.suffix = {}
+	testing.expect_value(t, watch_suffix_read(s), st.Reason.Corrupt)
+}
+
+when #config(NOKO_WATCHPROOF_REPLAY, false) {
+	@(test)
+	watchproof_delivery_joined_authority :: proc(t: ^testing.T) {
+		delivery_joined_case(t, .Replace)
+	}
+
+	@(test)
+	watchproof_delivery_selection_expiry :: proc(t: ^testing.T) {
+		delivery_joined_case(t, .Expire)
+	}
+
+	@(test)
+	watchproof_delivery_joined_suffix :: proc(t: ^testing.T) {
+		delivery_joined_case(t, .Freeze)
+	}
+}
+
+// Replay the private take boundary against the trace. The ordinary CLI
+// remains the harness for the public scheduler and recovery prefix.
+@(private = "file")
+delivery_take_trace :: proc(t: ^testing.T, f: ^Delivery_Fixture, trace: ^q.Trace) {
+	key, started := delivery_started(t, f)
+	if !started {return}
+	s := f.s
+	w := s.watch
+	live := &w.live[0]
+	binding := ad.Codex_Steer_Binding(live.ring.generation)
+	variant := live.ring.generation - 1
+	takes: u64
+	take_checks: int
+	ordinal: u32
+	due: u64
+take_steps: for raw, step in trace.states {
+		record, re := q.expect_record(raw)
+		a, ae := wp.decode_action(record, .Delivery)
+		state, se := q.expect_record(q.field_value(record, "s"))
+		if !testing.expect(t, re == nil && ae == nil && se == nil, fmt.tprintf("step %d: decode", step)) {return}
+		switch a.op {
+		case "Heartbeat":
+			if a.outcome != "session_open" {continue}
+			f.now = a.at
+			if !delivery_heartbeat(t, f, key, binding) {return}
+		case "Tick":
+			if ordinal != 0 || a.slot != 0 || a.outcome != "Nudge" ||
+			   a.cancelled || a.lost || live.session != .Live_Conversational {continue}
+			f.now = a.at
+			line := watch_line(w.current, key.ticket)
+			if !testing.expect(t, line != nil) {return}
+			p, tick := delivery_tick(f, line)
+			if tick.status == .Idle && !tick.committed {continue}
+			if !testing.expect(t, tick.committed && tick.effect.kind == .Send_Nudge) ||
+			   !testing.expect_value(t, delivery_advance(f, .Watch_Meta, key, p = p), Adv.Committed) {return}
+			ordinal = tick.effect.ordinal
+			due = min(watch_add_ms(a.at, w.input.policy.grace_ms), live.expiry)
+		case "Publish":
+			if a.outcome != "owner" {continue}
+			if !testing.expect(t, ordinal == a.ordinal && ordinal != 0 &&
+			                   watch_send(&live.mail, {binding, ordinal, due, DELIVERY_PROMPT},
+			                              live.producer_seq)) {return}
+		case "Take":
+			take_checks += 1
+			f.now = a.at
+			got, taken := watch_command(live, binding if a.binding == variant else 0)
+			if taken {
+				takes += 1
+				if !testing.expect(t, got == (ad.Codex_Steer_Command{binding, ordinal, due, DELIVERY_PROMPT})) {return}
+			}
+			expected, err := q.expect_int(q.field_value(state, "takeCount"), u64)
+			if !testing.expect(t, err == nil && expected == takes,
+			                   fmt.tprintf("step %d Take takeCount expected %v got %v at now=%v due=%v",
+			                                step, expected, takes, a.at, due)) {return}
+		case "Nudge_Result":
+			// The take-only consumer stops at the first retirement. The
+			// separate mailbox regression checks real result selection.
+			break take_steps
+		case "init", "configure", "Reserve", "Dispatch", "Consume_Dispatch", "Start",
+		     "Complete", "Stutter", "Progress", "Callback", "Output":
+		case: testing.expect(t, false, fmt.tprintf("step %d unsupported take witness action %s", step, a.op)); return
+		}
+	}
+	testing.expect(t, take_checks != 0, "witness has no mailbox take before retirement")
+}
+
+when #config(NOKO_WATCHPROOF_REPLAY, false) {
+	@(test)
+	watchproof_delivery_take_witness :: proc(t: ^testing.T) {
+		path := os.get_env_alloc("NOKO_WATCHPROOF_DELIVERY_TAKE_ITF", context.allocator)
+		defer delete(path)
+		if !testing.expect(t, path != "", "set NOKO_WATCHPROOF_DELIVERY_TAKE_ITF") {return}
+		trace: q.Trace
+		defer q.destroy_trace(&trace)
+		err, io := q.read_trace(&trace, path, context.allocator)
+		if !testing.expect(t, err == nil && io == nil && len(trace.states) > 0) {return}
+		name: [posix.PATH_MAX + 1]u8
+		root := delivery_root(t, &name)
+		if root == "" {return}
+		defer testing.expect(t, os.remove_all(root) == nil)
+		f, alloc := new(Delivery_Fixture)
+		if !testing.expect(t, alloc == nil) {return}
+		defer delivery_close(t, f)
+		if !delivery_open(t, f, root) {return}
+		delivery_take_trace(t, f, &trace)
 	}
 }
