@@ -12,12 +12,14 @@ transition. In particular only the exclusive winner past the prior pin
 check may retire election records. Poll failure precedes service exit and
 exit precedes release of owner custody.
 
-This is a proposal against `264d39b7`. Keep [owner observation](deskproof-owner-observation.md),
+This amendment to `c5c6a8e2` uses the integrated staged ABI at
+`9792d750` (equivalent to `ee80f10d`). Keep [owner observation](deskproof-owner-observation.md),
 [owner fidelity](deskproof-owner-fidelity.md), [private seams](deskproof-private-seams.md#owner),
 [transport](deskproof-transport.md) and [launch ABI](deskproof-launch-abi.md)
 including all predecessor obligations. No new model state, action, algorithm
 or theorem. The incoming serving report names a different implementation
-revision. Its checks do not certify this tree. Here `deskproof_serve` emits
+revision. Its checks do not certify this tree. At that integrated ABI,
+`deskproof_serve` emits
 only init and pre-election free probes, then labels **any** otherwise
 observed step unavailable at `owner.election.retirement_attempts`.
 `bound_rows` independently rejects other operations. Neither proves which
@@ -38,7 +40,7 @@ Request separate review of three extensions to the earlier private scope.
 * Complete the single staged `tests/deskproof/private/appservice/owner_steps_darwin.odin`
   overlay and the previously assigned checkout files under
   `tests/deskproof/replay/owner/` (itf, replay, fixture, wire and owner
-  tests). The coordinator separately owns entry, staging and shared
+  tests). The coordinator separately owns entry verification, staging and shared
   descriptor recovery below. No production import of the overlay, link or
   replay. No other lane edits implied.
 
@@ -341,11 +343,26 @@ process and companion receipts.
 
 ## Separate coordinator work on launch custody
 
-The current transport/owner/main_darwin.odin tests a bool while staged
-deskproof_serve returns an int. Have the coordinator propagate that exact
-exit status, build the real entry with the one overlay, and check the
-pinned staged executable and marker sets. A scratch main does not cover
-this boundary.
+Keep the frozen transport unchanged. In `9792d750` (equivalent to
+`ee80f10d`), `tests/deskproof/private/appservice/owner_steps_darwin.odin:713–782`
+defines `deskproof_serve :: proc() -> bool`. It accepts with
+`link.accept(&server, .Owner)`, defers server abort, returns false on
+failure and on Close returns `link.closed(&server, errors, live) == .None`
+after owner cleanup. Preserve `deskproof_owner_serve_abi` including its
+typed assignment and non-nil assertion. Keep
+`tests/deskproof/transport/owner/main_darwin.odin:7–9` verbatim.
+False exits 1 and true returns normally with status zero, as specified
+in [transport](deskproof-transport.md) lines 45–49 and 230–238.
+
+The coordinator must build that real entry at `odin/deskproof_entry`
+with only the owner overlay added to staged appservice
+(`tests/deskproof/transport/stage.py:46,264–273`). Verify the exact
+manifest delta, executable identity, pins and hashes, and exact marker
+sets including the ABI test and four staged owner controls. Keep the
+two private generation MAX tests separate and unchanged. A scratch main
+or type check cannot establish launch success. Require the full close
+and wait evidence above, including image recheck
+(`transport/link/session_darwin.odin:767–784,913–926`).
 
 In owner/itf_darwin.odin projection_owned starts false and becomes true
 only **after** bind and launch_info. In link/session_darwin.odin
@@ -401,11 +418,49 @@ controls, public takeover, mailbox, shutdown, failed poll, prior pins,
 generation, private markers and two-open importer controls. Require whole
 versus split comparisons on equivalent fresh fixtures and independent
 negative mutations. Keep the original regression immutable. Coordinator
-owns scoped check/vet, fatal bad memory, allocator failure, sanitizer,
-safety, package and check-mode gates. Preserve both starts' definedness
-and exhaustive safety, state-count target, all 52 directed files / 629
-rows and both 1,000 depth-60 sets at seed 12345, noAttach/noFence/noABA
-Rust-first witnesses at 20,000 × 60 seed 42 and all historical negatives.
+owns scoped check/vet at -o:none, fatal bad memory, allocator failure,
+ASan and TSan, safety, package and check-mode gates.
+
+Keep [Phase 1 and Phase 2](deskproof.md) in order. Require independent
+re-review and coordinator acceptance before dependent implementation.
+Preserve the following evidence separately.
+
+* **Positive inventory.** Keep model check, Rust safe simulation from
+  each of `init` and `physicalInit` with 1,000 samples and 1,000 ITFs
+  each at depth 60, seed 12345 (61 rows including init at full depth),
+  then Rust directed `_run$` tests at seed 12345. Require exact nonempty
+  inventories including all 52 directed names and 629 rows in the
+  [transport length table](deskproof-transport.md#inventory-and-dependency-order).
+  Preserve exhaustive definedness and safe under the same step from
+  both starts. Target fewer than 10,000 states including trace fields.
+  Earlier counts of 280,533 and 3,648,189 in [owner fidelity](deskproof-owner-fidelity.md)
+  leave that target open. Never truncate. Require fresh differential
+  replay of every row of all three sets against the integrated consumer.
+* **Negative witnesses.** Require actual Rust-first violations at
+  20,000 samples × 60 steps, seed 42 per predicate from the original
+  init and retain all additional historical scopes and negatives.
+  Preserve every assertion in `tests/deskproof/owner.qnt:335–360`,
+  including attach_run reaching Attached, fence_run refusing the old
+  epoch on the same lock and aba_run refusing the live generation-1
+  input at generation 3 on the same profile and epoch. Keep the directed
+  witnesses in positive discovery separately from refutation results.
+* **Historical regression.** Freeze `tests/deskproof/regressions/owner/receipt.baseline`
+  and its inputs and logs (source `91c35e60`, probe `e70b2738`, directed
+  seed 12345). For aba_run retain the archived 10-row original and
+  9-row prefix failing at zero-based step 8 on `s.wire` (both exit 1)
+  and 8-row passing preimage (exit 0). Keep baselines outside positives.
+* **Diagnostic cuts.** Preserve the public `ready.native_cut` reports
+  in `.riela/incoming/deskownerrun9.log` at aba_run 3, sim/1 9 and
+  physicalInit/0 19 (`replay/owner/replay_darwin.odin:192`). Retain
+  failing prefixes of 4, 10 and 20 rows and preceding 3, 9 and 19 rows
+  respectively, with full inputs. Require separate evidence for each
+  preimage. For staged aba_run the first lock is index 1 after init
+  (2-row diagnostic prefix, 1-row preimage). The blanket unavailable
+  branch in `owner_steps_darwin.odin:765–774` at `9792d750` and checkout restriction at
+  `replay/owner/replay_darwin.odin:552–556` explain the expected limit.
+  No observed verdict follows from source inspection. Never credit
+  a prefix, unavailable cut or historical reproduction as full replay.
+
 Reuse only intact identical formal evidence. Key current replay separately
 by revision, consumer, dependencies, fixture, traces, options and tools.
 Require terminal status and complete log path for every check. Keep the
