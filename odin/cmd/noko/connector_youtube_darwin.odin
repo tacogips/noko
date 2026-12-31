@@ -4,7 +4,6 @@ import "core:os"
 import "core:sys/posix"
 import "core:time"
 import sa "../../connectors/socialauth"
-import fx "../../connectors/soceffects"
 import transport "../../connectors/transport"
 import youtube "../../connectors/youtube"
 import spec "../../connectors/youtube/spec"
@@ -46,31 +45,35 @@ youtube_family_run :: proc(args: []string) -> (int, bool) {
 }
 
 @(private = "file")
-youtube_auth_main :: proc(args: []string) -> (code: int) {
+youtube_auth_main :: proc(args: []string) -> int {
 	request, valid := youtube.parse_auth(args)
 	if !valid {return service_error("noko: youtube auth: invalid arguments\n", 2)}
 	command, parsed := sa.parse_auth(.YouTube, request.args[:request.count])
 	if !parsed {return 2}
 	if command.verb == .Help {return help_write(spec.AUTH_HELP)}
 	local: youtube.Local
-	defer if !youtube.close_local(&local) {code = 1}
 	home := os.get_env("HOME", context.temp_allocator)
 	deadline := time.tick_add(time.tick_now(), request.timeout)
 	if !youtube.open_local(&local, home, deadline, &youtube_cancel, {}, command.verb == .Login, false, false, context.allocator) {
+		_ = youtube.close_local(&local)
 		return service_error("noko: youtube auth: private store unavailable\n", 1)
 	}
+	return youtube_auth_opened(&local, request)
+}
+
+@(private)
+youtube_auth_opened :: proc(local: ^youtube.Local, request: youtube.Auth_Request) -> int {
 	out: [256]byte
-	n: int
-	code, n = youtube.run_auth_local(&local, request, proc(_: rawptr, line: string) {
+	code, n := youtube.run_auth_local(local, request, proc(_: rawptr, line: string) {
 		_ = service_error(line, 0)
 		_ = service_error("\n", 0)
 	}, out[:])
-	if n != 0 && help_write(string(out[:n])) != 0 {return 1}
-	return code
+	if n != 0 && help_write(string(out[:n])) != 0 {code = 1}
+	return youtube_close_exit(local, code)
 }
 
 @(private = "file")
-youtube_local_command :: proc(command: spec.Command) -> (code: int) {
+youtube_local_command :: proc(command: spec.Command) -> int {
 	// Parse and check all standalone authority before opening any root.
 	if !spec.command_valid(command) {return service_error("noko: youtube: invalid authority\n", 2)}
 	row := spec.get(command.id)
@@ -81,21 +84,31 @@ youtube_local_command :: proc(command: spec.Command) -> (code: int) {
 	if err != nil {return 1}
 	defer delete(out, a)
 	local: youtube.Local
-	defer if !youtube.close_local(&local) {code = 1}
 	home := os.get_env("HOME", context.temp_allocator)
 	deadline := time.tick_add(time.tick_now(), 120*time.Second)
 	journal := row.effect == .Mutation || row.bounds.file != 0
 	if !youtube.open_local(&local, home, deadline, &youtube_cancel, {}, false, journal,
 	                       command.mode == .Plan || command.id == .Collect, a) {
+		_ = youtube.close_local(&local)
 		return service_error("noko: youtube: private store unavailable\n", 1)
 	}
-	result: fx.Outcome
-	code, result = youtube.run(&local.host, command, out, a)
+	return youtube_command_opened(&local, command, out)
+}
+
+@(private)
+youtube_command_opened :: proc(local: ^youtube.Local, command: spec.Command, out: []byte) -> int {
+	code, result := youtube.run(&local.host, command, out, context.allocator)
 	if result.written != 0 {
-		if help_write(string(out[:result.written])) != 0 {return 1}
-		if out[result.written-1] != '\n' && help_write("\n") != 0 {return 1}
+		if help_write(string(out[:result.written])) != 0 ||
+		   out[result.written-1] != '\n' && help_write("\n") != 0 {code = 1}
 	} else if code != 0 {
 		_ = service_error("noko: youtube: operation unavailable or refused\n", code)
 	}
+	return youtube_close_exit(local, code)
+}
+
+@(private)
+youtube_close_exit :: proc(local: ^youtube.Local, code: int) -> int {
+	if !youtube.close_local(local) && code == 0 {return 1}
 	return code
 }

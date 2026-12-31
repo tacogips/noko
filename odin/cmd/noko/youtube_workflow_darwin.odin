@@ -55,22 +55,32 @@ youtube_coordinate :: proc(coordinate: rh.Native_Connector_Preview) -> ([32]byte
 
 @(private)
 youtube_workflow_preview :: proc(view: fp.YouTube_View, grant: ^rh.YouTube_Grant,
-                                coordinate: rh.Native_Connector_Preview) -> (code: int) {
+                                coordinate: rh.Native_Connector_Preview) -> int {
 	command, allowed := rh.youtube_workflow_command(view, grant, true)
 	seal, selected := youtube_coordinate(coordinate)
 	if !allowed || !selected {return 2}
 	local: youtube.Local
-	defer if !youtube.close_local(&local) {code = 1}
 	a := context.allocator
 	deadline := time.tick_add(time.tick_now(), 120*time.Second)
 	journal := command.mode == .Plan
 	if !youtube.open_local(&local, os.get_env("HOME", context.temp_allocator), deadline,
-	                       &youtube_cancel, {}, false, journal, journal, a) {return 1}
+	                       &youtube_cancel, {}, false, journal, journal, a) {
+		_ = youtube.close_local(&local)
+		return 1
+	}
+	return youtube_preview_opened(&local, command, seal)
+}
+
+@(private)
+youtube_preview_opened :: proc(local: ^youtube.Local, command: spec.Command, seal: [32]byte) -> int {
 	out: [2048]byte
-	exit, result := youtube.saved_preview(&local.host, command, seal, out[:], a)
-	if exit != 0 {return exit}
-	if result.written != 0 {return help_write(string(out[:result.written]))}
-	return help_write("YouTube read step validated. Launch requires its exact connector grant.\n")
+	code, result := youtube.saved_preview(&local.host, command, seal, out[:], context.allocator)
+	if code == 0 {
+		text := string(out[:result.written]) if result.written != 0 else
+			"YouTube read step validated. Launch requires its exact connector grant.\n"
+		code = help_write(text)
+	}
+	return youtube_close_exit(local, code)
 }
 
 @(private)

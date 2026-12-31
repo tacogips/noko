@@ -360,13 +360,24 @@ launch_record :: proc(call: ^Call, id: fx.Intent_ID, launch: fx.Digest) -> (fx.D
 }
 
 @(private)
-effect :: proc(call: ^Call, preview, launch: fx.Digest, out: []u8, allocator: mem.Allocator) -> (code: int, result: fx.Outcome) {
+effect :: proc(call: ^Call, preview, launch: fx.Digest, out: []u8, allocator: mem.Allocator) -> (int, fx.Outcome) {
+	code, result := effect_with_file(call, preview, launch, out, allocator)
+	if !fx.file_close(&call.session.file) && code == 0 {
+		// Keep the outcome, including any durable provider receipt.
+		code = 1
+	}
+	return code, result
+}
+
+// The caller closes the file after all uses of the pinned snapshot.
+@(private = "file")
+effect_with_file :: proc(call: ^Call, preview, launch: fx.Digest, out: []u8,
+                         allocator: mem.Allocator) -> (code: int, result: fx.Outcome) {
 	arena: mem.Dynamic_Arena
 	mem.dynamic_arena_init(&arena, allocator, allocator)
 	defer mem.dynamic_arena_destroy(&arena)
 	a := mem.dynamic_arena_allocator(&arena)
 	s := &call.session
-	defer if !fx.file_close(&s.file) {code = 1}
 	file := spec.file_of(call.cmd.operands)
 	if len(out) < 768 {return 1, {category = .Unsent}}
 	if call.cmd.mode == .Apply &&

@@ -21,7 +21,10 @@ import spec "../../../odin/connectors/youtube/spec"
 Fixture :: struct {
 	now: i64,
 	cut: string,
+	snapshot_closed: bool,
 }
+
+CLEANUP_INPUT :: "noko fixture: pinned cleanup"
 
 must :: proc(ok: bool, message: string) {
 	if !ok {
@@ -33,8 +36,39 @@ must :: proc(ok: bool, message: string) {
 alive :: proc(_: rawptr) -> bool {return true}
 clock :: proc(raw: rawptr) -> i64 {return (^Fixture)(raw).now}
 fence :: proc(raw: rawptr, at: fx.Fault, ordinal: u32) -> bool {
-	cut := (^Fixture)(raw).cut
-	return !(cut == "lose-tail" && at == .After_Wire && ordinal == 3)
+	f := (^Fixture)(raw)
+	if f.cut == "close-after-receipt" && at == .After_Receipt && ordinal == 2 {
+		close_snapshot(f)
+	}
+	return !(f.cut == "lose-tail" && at == .After_Wire && ordinal == 3)
+}
+
+authorize :: proc(raw: rawptr, request: fx.Authorization) -> bool {
+	f := (^Fixture)(raw)
+	if f.cut == "close-before-refusal" && request.point == .Read && request.http_authority != "" {
+		close_snapshot(f)
+		return false
+	}
+	return true
+}
+
+// The short-lived driver owns the only unlinked file with these fixture bytes.
+// Closing it at an existing callback makes the production closer see EBADF.
+close_snapshot :: proc(f: ^Fixture) {
+	must(!f.snapshot_closed, "close fixture snapshot once")
+	snapshot: posix.FD = -1
+	for i in 3..<128 {
+		fd := posix.FD(i)
+		st: posix.stat_t
+		if posix.fstat(fd, &st) != .OK || !posix.S_ISREG(st.st_mode) ||
+		   st.st_nlink != 0 || st.st_size != len(CLEANUP_INPUT) {continue}
+		data: [len(CLEANUP_INPUT)]byte
+		if posix.pread(fd, raw_data(data[:]), len(data), 0) != len(data) || string(data[:]) != CLEANUP_INPUT {continue}
+		must(snapshot == -1, "unique fixture snapshot")
+		snapshot = fd
+	}
+	must(snapshot >= 0 && posix.close(snapshot) == .OK, "invalidate the pinned fixture descriptor")
+	f.snapshot_closed = true
 }
 
 seed :: proc(env: ^sa.Env, profile: sa.Profile, alias, root: string) {
@@ -118,7 +152,7 @@ main :: proc() {
 	grants := [1]transport.Test_Grant{{host = spec.ORIGIN, address = {127, 0, 0, 1}, port = u16(port)}}
 	test := transport.Test_Setup{grants = grants[:], roots = &roots,
 		resolve = proc(_: rawptr, _: string, _: []transport.Address) -> int {return 0}}
-	fixture := Fixture{1000, os.args[5]}
+	fixture := Fixture{now = 1000, cut = os.args[5]}
 	deadline := time.tick_add(time.tick_now(), 30*time.Second)
 	accounts := sa.Env{store = &account_store, owner = "fixture", catalog = youtube.catalog,
 		scopes_allow = youtube.scopes_allow, now = clock, clock_ctx = &fixture, gate = {&fixture, alive, alive, deadline},
@@ -131,7 +165,7 @@ main :: proc() {
 	key := youtube.commitment({"fixture-only"})
 	host := youtube.Host{accounts = &accounts, root = root, root_name = root_name,
 		effects = {user = &fixture, dir = root, key = &key, test_transport = &test,
-			deadline = deadline, live = alive, wall_seconds = clock, fault = fence}}
+			deadline = deadline, live = alive, authorize = authorize, wall_seconds = clock, fault = fence}}
 	out, allocation := make([]byte, spec.RESPONSE_BYTES, a)
 	must(allocation == nil, "result buffer")
 	defer delete(out, a)
@@ -148,6 +182,9 @@ main :: proc() {
 		return
 	case "saved-run": code, result = youtube.saved_run(&host, command, coordinate, launch, out, a)
 	case: must(false, "fixture mode")
+	}
+	if fixture.cut == "close-before-refusal" || fixture.cut == "close-after-receipt" {
+		must(fixture.snapshot_closed, "exercise the cleanup fault")
 	}
 	fmt.printf("%d %v\n", code, result.category)
 	if result.written != 0 {fmt.println(string(out[:result.written]))}

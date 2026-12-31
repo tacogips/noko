@@ -231,6 +231,33 @@ def exercise(driver, directory, ca, server):
     server.bad_ack = False
     server.location = LOCATION
 
+    cleanup_bytes = b"noko fixture: pinned cleanup"
+    private_file("cleanup.mp4", cleanup_bytes)
+    cleanup = [*base, "--input", "cleanup.mp4", "--read-grant", "cleanup.mp4",
+               "--media-type", "video/mp4", "--title", "Synthetic clip",
+               "--correlation", "cleanup"]
+    before = len(server.requests)
+    assert call("video-upload", *cleanup, "--plan", cut="close-before-refusal") == (
+        "2 Denied", [],
+    )
+    assert len(server.requests) == before
+
+    approval = issue("video-upload", cleanup)
+    before = len(server.requests)
+    state, receipt = call("video-upload", *cleanup, *approval, cut="close-after-receipt")
+    assert state == "1 Complete", (state, receipt)
+    assert receipt[0]["durable"] is True and receipt[0]["confirmed"] == 2
+    assert receipt[0]["acknowledged"] == len(cleanup_bytes)
+    assert receipt[1] == {"resourceId": OUTPUT}
+    writes = [req for req in server.requests[before:] if req[0] != "GET"]
+    assert [req[0] for req in writes] == ["POST", "PUT"]
+    assert writes[1][2] == cleanup_bytes
+    after = len(server.requests)
+    assert call("video-upload", "--scope", "force-ssl", "--status", approval[1]) == (
+        "0 Complete", receipt,
+    )
+    assert len(server.requests) == after
+
     privacy = [*video_owner, "--privacy", "public"]
     approval = issue("video-privacy", privacy, mode="saved-preview")
     args = [*privacy, *approval, "--confirm-status", "public"]
