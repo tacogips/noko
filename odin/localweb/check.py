@@ -170,7 +170,11 @@ STEP_NEGATIVES = (
     "neverStopAfterCollision", "neverStopGenerationOne", "neverExitIntoCollision", "neverExitAfterClear",
     "neverExitAboveRepresentatives",
 )
-BROWSER_NEGATIVES = ("ticketSafe", "blockedSafe")
+# Invariant, opt-in step, and the only transition it adds to the normal step.
+BROWSER_NEGATIVES = (
+    ("ticketSafe", "droppedTicketStep", 'completeWithTicket("obsolete", s.target, false)'),
+    ("blockedSafe", "retainedRevokedDetailStep", "revokeWithErase(false)"),
+)
 CORRESPONDENCE_RECORD = ("web.qnt / WebInduction.lean / web_step.qnt correspondence: "
                          "12 alternatives, 13 original runs, 2034 canonical non-sentinel rows and 48 finite runs")
 BROWSER_REPLAY_RECORD = ("PASS browser reducer: 14 directed traces (180 rows), 1000 simulations (61000 rows), "
@@ -259,6 +263,16 @@ def same_names(found, listed):
 def same_rows(found, expected):
     """Every row, its inputs and result, once and in the order of the proof."""
     return found == expected
+
+
+def browser_mutations_match(source):
+    actions = re.findall(r"(?m)^[ \t]*action[ \t]+(\w+Step)\b", source)
+    invariants = re.findall(r"(?m)^[ \t]*val[ \t]+(\w+)[ \t]*:", source)
+    if not same_names(actions, [action for _, action, _ in BROWSER_NEGATIVES]):
+        return False
+    return all(invariants.count(name) == 1 and re.search(
+        rf"(?m)^[ \t]*action {action}: bool = any \{{\s*step,\s*{re.escape(transition)},\s*\}}[ \t]*$", source)
+        for name, action, transition in BROWSER_NEGATIVES)
 
 
 def read_log(path):
@@ -375,6 +389,22 @@ def check_judgments():
         (1, BROWSER_REPLAY_RECORD + "\n"), (0, BROWSER_REPLAY_RECORD), (0, BROWSER_REPLAY_RECORD + "\r\n"),
         (0, (BROWSER_REPLAY_RECORD + "\n") * 2), (0, BROWSER_REPLAY_RECORD + "\nextra\n"),
         (0, BROWSER_REPLAY_RECORD.replace("61000", "60999") + "\n"))]
+    mutations = '''  val ticketSafe: bool = true
+  val blockedSafe: bool = true
+  action droppedTicketStep: bool = any {
+    step,
+    completeWithTicket("obsolete", s.target, false),
+  }
+  action retainedRevokedDetailStep: bool = any {
+    step,
+    revokeWithErase(false),
+  }
+'''
+    accepted.append(browser_mutations_match(mutations))
+    refused += [browser_mutations_match(mutations.replace(old, new)) for old, new in (
+        ("ticketSafe", "replacementSafe"), ("droppedTicketStep", "renamedStep"),
+        ("revokeWithErase(false)", 'completeWithTicket("obsolete", s.target, false)'),
+        ("    step,\n", ""))]
     names = ["a.x", "a.y"]
     accepted.append(same_names(["a.y", "a.x"], names))
     refused += [same_names(found, names) for found in (["a.x", "a.z"], ["a.x"], ["a.x", "a.y", "a.z"],
@@ -496,8 +526,10 @@ def count_trace_rows(paths, rows, *, each=None):
     print(f"counted {len(paths)} traces and {total} states in {paths[0].parent}", flush=True)
 
 
-def browser_formal_and_replay(run, work):
+def browser_formal_and_replay(run, work, browser_search_options):
     """Check the additive models and run the current packed reducer in system JSC."""
+    if not browser_mutations_match(Path(BROWSER_MODEL).read_text()):
+        sys.exit("browser mutation invariants or actions differ from the reviewed inventory")
     for model, stem, invariant, steps in ((STEP_MODEL, "web-step", "preserved", 30),
                                            (BROWSER_MODEL, "browser", "safe", 60)):
         formal(run, stem + "-check", [".raven/raven", "quint", "check", model])
@@ -514,19 +546,20 @@ def browser_formal_and_replay(run, work):
     run("veil-ready", [".raven/raven", "veil", "install", "--check"], timeout=180,
         judged=lambda code, text: code == 0 and len(re.findall(r"(?m)^ready\b.*$", text)) == 1)
     step_inputs = (MODEL, CORRESPONDENCE, INDUCTION_PROOF)
-    for model, invariant, states, negatives, inputs in (
-        (STEP_MODEL, "preserved", 2035, STEP_NEGATIVES, step_inputs),
-        (BROWSER_MODEL, "safe", 2556, BROWSER_NEGATIVES, ()),
+    for model, invariant, states, negatives, inputs, options in (
+        (STEP_MODEL, "preserved", 2035, [(name, ()) for name in STEP_NEGATIVES], step_inputs, ()),
+        (BROWSER_MODEL, "safe", 2556, [(name, ("--step", action)) for name, action, _ in BROWSER_NEGATIVES],
+         (), browser_search_options),
     ):
         # formal.py checks cached evidence and the named verdict. Also require the full Veil state count.
         stem = Path(model).stem
         text = formal(run, f"verify-{stem}-{invariant}",
-                      [".raven/raven", "quint", "verify", model, "--invariant", invariant], inputs)
+                      [*options, ".raven/raven", "quint", "verify", model, "--invariant", invariant], inputs)
         if f"holds {invariant}: veil, {states} states" not in text.splitlines():
             sys.exit(f"{model}: expected Veil to exhaust all {states} states")
-        for name in negatives:
+        for name, step in negatives:
             formal(run, f"refute-{stem}-{name}",
-                   [".raven/raven", "quint", "refute", model, name], inputs)
+                   [*options, ".raven/raven", "quint", "refute", model, name, *step], inputs)
 
     # The replay checks both directories, every row, and the pinned first divergences.
     run("browser-jsc-replay", ["python3", "-B", BROWSER_REPLAY, "--directed", work / "browser-directed",
@@ -535,6 +568,12 @@ def browser_formal_and_replay(run, work):
 
 
 def main():
+    # The earlier 180s attempt failed during Raven's output directory migration,
+    # before a solver started. The three completed browser searches used 179s.
+    prior_budget = os.environ.get("NOKO_BROWSER_REUSE_SECONDS")
+    if prior_budget not in (None, "179"):
+        sys.exit("NOKO_BROWSER_REUSE_SECONDS must be unset or 179 for prior browser search evidence")
+    browser_search_options = ("--seconds", prior_budget, "--reuse-only") if prior_budget else ()
     check_judgments()
     if not os.environ.get("RAVEN_RUN_DIR"):
         sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -709,7 +748,7 @@ def main():
         trace = live / f"{witness}_run.itf.json"
         run(f"mutant-{name}", [exe, trace], divergence=divergence_line(trace, row, field))
 
-    browser_formal_and_replay(run, work)
+    browser_formal_and_replay(run, work, browser_search_options)
 
     binaries = []
     for mode, option in MODES.items():
