@@ -345,6 +345,13 @@ def exercise(driver, session, cert, peer):
     ]
 
 
+def private_race_report(path):
+    """Create evidence exclusively and keep it private even with the caller's usual umask."""
+    def create(name, flags):
+        return os.open(name, flags | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    return open(path, "x", encoding="utf-8", opener=create)
+
+
 def main():
     if not __debug__:
         raise RuntimeError("X acceptance requires enabled assertions")
@@ -389,7 +396,7 @@ def main():
                 # start contenders or create an apparent race evidence file.
                 exercise(args.driver, session, cert, peer)
                 from race_harness import RaceCoordinator
-                report = nullcontext(sys.stdout) if args.race_report is None else args.race_report.open("x")
+                report = nullcontext(sys.stdout) if args.race_report is None else private_race_report(args.race_report)
                 with report as evidence:
                     race = RaceCoordinator(evidence)
                     try:

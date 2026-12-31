@@ -2,6 +2,7 @@
 import argparse
 from io import BytesIO
 import json
+import stat
 from pathlib import Path
 import socket
 import ssl
@@ -12,7 +13,7 @@ import unittest
 from unittest.mock import Mock
 
 from journeys import Journey, approval, attached, attached_oauth1, multipart, outcome
-from probe import Peer, Reply, TLS_Server, driver_call, isolated_run
+from probe import Peer, Reply, TLS_Server, driver_call, isolated_run, private_race_report
 from writer_vectors import compact
 
 
@@ -151,7 +152,24 @@ def check_malformed_append(j):
         j.empty()
 
 
+def verify_report_creation(root):
+    report = root / "mode-check.jsonl"
+    with private_race_report(report) as stream:
+        assert stat.S_IMODE(report.stat().st_mode) == 0o600
+        stream.write("{}\n")
+    alias = root / "mode-link"
+    alias.symlink_to(report)
+    for path in (report, alias):
+        try:
+            with private_race_report(path):
+                raise AssertionError("race report must not replace an existing file")
+        except FileExistsError:
+            pass
+    assert report.read_bytes() == b"{}\n"
+
+
 def native(driver, openssl, root):
+    verify_report_creation(root)
     cert, key = root / "ca.pem", root / "key.pem"
     generated = isolated_run(
         openssl, ("req", "-x509", "-nodes", "-newkey", "rsa:2048", "-subj", "/CN=api.x.com",
