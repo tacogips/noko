@@ -2,19 +2,10 @@
 package main
 
 import "core:time"
-import "core:mem"
 import "core:thread"
-import trl "../../taskreconcile/local"
+import "../../workhost"
 
-// The embedding caller supplies the invocation independently of the socket
-// and installs its own decider when starting the composed Work host.
-@(private)
-Catalog_Work_Invocation :: struct {
-	request: Task_Run_Local_Request,
-	data: rawptr,
-	// Borrowed result strings are valid only during this synchronous call.
-	result: proc(rawptr, Task_Run_Result),
-}
+Catalog_Work_Invocation :: workhost.Invocation
 
 @(private = "file")
 Catalog_Work_Listener :: struct {
@@ -45,30 +36,10 @@ catalog_work_serve :: proc(opts: Catalog_Serve_Options, run_store: string, start
 		task_run_host_join(work)
 		return 1
 	}
-	allocator := context.allocator
-	job, refused := task_run_host_dispatch(work, invocation.request, allocator)
-	if job == nil {
-		invocation.result(invocation.data, task_run_failure(refused))
-	} else {
-		result := task_run_job_wait(work, job)
-		if result.receipt.session != "" {trl.task_run_durability_boundary("work-successor-receipt-before")}
-		invocation.result(invocation.data, result)
-		if result.receipt.session != "" {trl.task_run_durability_boundary("work-successor-receipt-after")}
-		task_run_job_destroy(job, allocator)
-	}
+	_ = workhost.invoke(work, invocation)
 	thread.destroy(server)
 	task_run_host_join(work)
 	return listener.code
 }
 
-// The same signed report operation is used during foreground execution.
-// Reopen supplies an existing source identity separately from the listener.
-@(private)
-catalog_work_recover :: proc(database, source: string, arena: mem.Allocator) -> (trl.Run_Receipt, bool, string) {
-	since, delay := time.tick_now(), TASK_RUN_BUSY_BACKOFF
-	for {
-		receipt, state, message := trl.run_report_suspended(database, source, task_run_now, arena)
-		if task_run_retry(message, since, TASK_RUN_BUSY_WINDOW, &delay, false) {continue}
-		return receipt, state == .Published, message
-	}
-}
+catalog_work_recover :: workhost.recover

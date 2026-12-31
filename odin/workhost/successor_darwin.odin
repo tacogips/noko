@@ -1,5 +1,5 @@
 #+build darwin
-package main
+package workhost
 
 import "core:crypto"
 import "core:crypto/sha2"
@@ -8,22 +8,19 @@ import "core:strings"
 import "core:sync"
 import "core:sys/posix"
 import "core:time"
-import tc "../../taskcommand"
-import tr "../../taskreconcile"
-import trl "../../taskreconcile/local"
+import tc "../taskcommand"
+import tr "../taskreconcile"
+import trl "../taskreconcile/local"
 
-@(private)
 Task_Run_Start_Request :: struct {
 	database, task: string,
 	supplied: tc.Json,
 }
 
-@(private)
 Task_Run_Successor_Request :: struct {
 	database, task, source, handover: string,
 }
 
-@(private)
 Task_Run_Local_Request :: union {
 	Task_Run_Start_Request,
 	Task_Run_Successor_Request,
@@ -31,14 +28,12 @@ Task_Run_Local_Request :: union {
 
 // Installed by the trusted composition owner, separately from the request.
 // The issuer string and callback context live through host join.
-@(private)
 Task_Run_Successor_Decider :: struct {
 	data: rawptr,
 	issuer: string,
 	decide: proc(rawptr, trl.Run_Successor_Proposal, [32]u8) -> Task_Run_Successor_Decision,
 }
 
-@(private)
 Task_Run_Successor_Decision :: struct {
 	approved: bool,
 	commitment: [32]u8,
@@ -50,7 +45,6 @@ Task_Run_Successor_Approval :: struct {
 	expected: [32]u8,
 }
 
-@(private)
 TASK_SUCCESSOR_DENIED :: "task successor approval refused"
 
 @(private)
@@ -82,7 +76,6 @@ task_run_successor_expired :: proc(job: ^Task_Run_Job) -> bool {
 		tr.before(now, p.issued) || !tr.before(now, p.expires)
 }
 
-@(private)
 task_run_prepare_successor :: proc(host: ^Task_Run_Host, request: Task_Run_Successor_Request,
                                     ticket: tc.Custody_Ticket, job: ^Task_Run_Job, arena: mem.Allocator) -> string {
 	owner := host.decider

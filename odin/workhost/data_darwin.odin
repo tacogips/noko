@@ -1,8 +1,8 @@
 #+build darwin
-package main
+package workhost
 
 import "core:time"
-import tc "../../taskcommand"
+import tc "../taskcommand"
 
 task_run_selector_stop :: proc(raw: rawptr) -> bool {
 	run := cast(^Task_Run)raw

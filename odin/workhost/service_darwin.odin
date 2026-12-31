@@ -1,21 +1,19 @@
 #+build darwin
-package main
+package workhost
 
 // The local foreground workflow runner of `noko task run`
 // (docs/migration/noko-task-command-parity.md). It walks the registered graph of
 // offline plugin nodes, and every committed step is guarded by the live lease.
 
-import "base:intrinsics"
 import "core:fmt"
 import "core:crypto/ed25519"
 import "core:mem"
 import "core:strings"
-import "core:sys/posix"
 import "core:time"
-import ta "../../taskattempt"
-import tc "../../taskcommand"
-import tr "../../taskreconcile"
-import trl "../../taskreconcile/local"
+import ta "../taskattempt"
+import tc "../taskcommand"
+import tr "../taskreconcile"
+import trl "../taskreconcile/local"
 
 TASK_RUN_BUSY_BACKOFF :: 10 * time.Millisecond
 TASK_RUN_BUSY_BACKOFF_MAX :: 200 * time.Millisecond
@@ -43,6 +41,7 @@ Task_Run :: struct {
 	visits, entry: int,
 	suffix: []tc.Json,
 	foreground, late_result, signed_suspension: bool,
+	interrupted: proc() -> bool,
 	signing: ^ed25519.Private_Key,
 	observer: Task_Run_Observer,
 	stop:     tc.Run_Refusal, // why this owner may no longer write
@@ -59,44 +58,15 @@ Task_Run_End :: enum u8 {
 	Broken, // an execution error, an interruption, a cancellation or a lost lease
 }
 
-@(private = "file")
-task_run_interrupted: bool
-
-@(private = "file")
-task_run_on_signal :: proc "c" (_: posix.Signal) {
-	intrinsics.atomic_store(&task_run_interrupted, true)
-}
-
-Task_Run_Signals :: struct {
-	interrupt, terminate: proc "c" (_: posix.Signal),
-}
-
-// The caller restores the returned handlers.
-task_run_watch_signals :: proc() -> (prior: Task_Run_Signals) {
-	intrinsics.atomic_store(&task_run_interrupted, false)
-	prior.interrupt = posix.signal(.SIGINT, task_run_on_signal)
-	prior.terminate = posix.signal(.SIGTERM, task_run_on_signal)
-	return
-}
-
-task_run_restore_signals :: proc(prior: Task_Run_Signals) {
-	_ = posix.signal(.SIGINT, prior.interrupt)
-	_ = posix.signal(.SIGTERM, prior.terminate)
-}
-
-task_run_signal_pending :: proc() -> bool {
-	return intrinsics.atomic_load(&task_run_interrupted)
-}
-
 task_run_now :: proc() -> tr.Instant {
 	return tr.from_unix_nanos(time.time_to_unix_nano(time.now()))
 }
 
 // True when a write refused for a busy store should be tried again. It never
 // sleeps past window, and a signal ends the wait of an interruptible write.
-task_run_retry :: proc(message: string, since: time.Tick, window: time.Duration, delay: ^time.Duration, interruptible: bool) -> bool {
+task_run_retry :: proc(message: string, since: time.Tick, window: time.Duration, delay: ^time.Duration, interrupted: proc() -> bool) -> bool {
 	if message != trl.OWNER_BUSY {return false}
-	if interruptible && intrinsics.atomic_load(&task_run_interrupted) {return false}
+	if interrupted != nil && interrupted() {return false}
 	if time.tick_since(since) + delay^ >= window {return false}
 	time.sleep(delay^)
 	delay^ = min(2 * delay^, TASK_RUN_BUSY_BACKOFF_MAX)
@@ -159,7 +129,7 @@ task_run_held :: proc(run: ^Task_Run, failure: string) -> bool {
 	for reason in ([]tc.Run_Refusal{.Lease_Lost, .Cancellation_Pending}) {
 		if failure == tc.run_refusal_message(reason) {run.stop = reason}
 	}
-	if failure == trl.OWNER_BUSY && run.foreground && intrinsics.atomic_load(&task_run_interrupted) {run.stop = .Interrupted}
+	if failure == trl.OWNER_BUSY && run.interrupted != nil && run.interrupted() {run.stop = .Interrupted}
 	return false
 }
 
@@ -169,7 +139,7 @@ task_run_lease_window :: proc(run: ^Task_Run) -> time.Duration {
 }
 
 task_run_check_signal :: proc(run: ^Task_Run) -> bool {
-	if !run.foreground || !intrinsics.atomic_load(&task_run_interrupted) {return true}
+	if run.interrupted == nil || !run.interrupted() {return true}
 	run.stop = .Interrupted
 	return false
 }
@@ -181,7 +151,7 @@ task_run_renew :: proc(run: ^Task_Run) -> bool {
 	for {
 		started := time.tick_now()
 		failure := trl.run_renew(run.database, run.owner, run.policy.ttl_nanos, task_run_now(), run.arena)
-		if task_run_retry(failure, run.renewed, task_run_lease_window(run), &delay, run.foreground) {continue}
+		if task_run_retry(failure, run.renewed, task_run_lease_window(run), &delay, run.interrupted) {continue}
 		if !task_run_held(run, failure) {return false}
 		run.renewed = started
 		return true
@@ -200,7 +170,7 @@ task_run_record :: proc(run: ^Task_Run, record: trl.Run_Record, selector := fals
 	delay := TASK_RUN_BUSY_BACKOFF
 	for {
 		failure, rolled_back := trl.run_record_checked(run.database, run.owner, record, task_run_now(), run.arena)
-		if task_run_retry(failure, run.renewed, task_run_lease_window(run), &delay, run.foreground) {
+		if task_run_retry(failure, run.renewed, task_run_lease_window(run), &delay, run.interrupted) {
 			if selector && task_run_selector_stop(run) {return false}
 			continue
 		}
@@ -216,7 +186,7 @@ task_run_child :: proc(run: ^Task_Run, child, parent, workflow: string) -> bool 
 	delay := TASK_RUN_BUSY_BACKOFF
 	for {
 		failure := trl.run_child(run.database, run.owner, child, parent, workflow, task_run_now(), run.arena)
-		if task_run_retry(failure, run.renewed, task_run_lease_window(run), &delay, run.foreground) {continue}
+		if task_run_retry(failure, run.renewed, task_run_lease_window(run), &delay, run.interrupted) {continue}
 		return task_run_held(run, failure)
 	}
 }
@@ -425,7 +395,7 @@ task_run_suspend :: proc(run: ^Task_Run, record: trl.Run_Record, variables: ^tc.
 	delay := TASK_RUN_BUSY_BACKOFF
 	for {
 		failure := trl.run_suspend_signed(run.database, run.owner, record, variables_text, run.signing, task_run_now(), run.arena)
-		if task_run_retry(failure, run.renewed, task_run_lease_window(run), &delay, run.foreground) {continue}
+		if task_run_retry(failure, run.renewed, task_run_lease_window(run), &delay, run.interrupted) {continue}
 		if !task_run_held(run, failure) {
 			run.late_result = run.stop != .Cancellation_Pending
 			return false

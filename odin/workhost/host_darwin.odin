@@ -1,5 +1,5 @@
 #+build darwin
-package main
+package workhost
 
 import "core:crypto"
 import "core:crypto/ed25519"
@@ -9,12 +9,10 @@ import "core:strings"
 import "core:sync"
 import "core:thread"
 import "core:time"
-import tc "../../taskcommand"
-import trl "../../taskreconcile/local"
+import tc "../taskcommand"
+import trl "../taskreconcile/local"
 
-@(private)
 RUN_HOST_CLOSED :: "task run host is closed"
-@(private)
 RUN_HOST_FULL :: "task run host is full"
 
 Task_Run_Job :: struct {
@@ -50,7 +48,6 @@ Task_Run_Observer :: struct {
 	entry: proc(rawptr, Task_Run_Entry),
 }
 
-@(private)
 Task_Run_Entry :: struct {
 	task, attempt, session, execution, step: string,
 	fence: i64,
@@ -65,6 +62,7 @@ Task_Run_Host :: struct {
 	custody: tc.Run_Custody,
 	slots: [tc.RUN_CAPACITY]Task_Run_Slot,
 	mode: tc.Run_Host_Mode,
+	interrupted: proc() -> bool,
 	observer: Task_Run_Observer,
 	decider: Task_Run_Successor_Decider,
 	instance: [32]u8,
@@ -73,7 +71,7 @@ Task_Run_Host :: struct {
 	heartbeat_storage: virtual.Arena,
 }
 
-task_run_host_start :: proc(host: ^Task_Run_Host, mode: tc.Run_Host_Mode, observer: Task_Run_Observer = {}, decider: Task_Run_Successor_Decider = {}) -> bool {
+task_run_host_start :: proc(host: ^Task_Run_Host, mode: tc.Run_Host_Mode, observer: Task_Run_Observer = {}, decider: Task_Run_Successor_Decider = {}, interrupted: proc() -> bool = nil) -> bool {
 	if mode == .Unknown || (decider.decide != nil && (mode != .Composed || decider.issuer == "")) {return false}
 	if decider.decide != nil {
 		instance: [16]u8
@@ -85,7 +83,7 @@ task_run_host_start :: proc(host: ^Task_Run_Host, mode: tc.Run_Host_Mode, observ
 		}
 	}
 	if virtual.arena_init_growing(&host.heartbeat_storage) != nil {return false}
-	host.mode, host.observer, host.decider = mode, observer, decider
+	host.mode, host.observer, host.decider, host.interrupted = mode, observer, decider, interrupted
 	// lifetime: the host supervisor joins both threads before releasing host.
 	host.worker = thread.create_and_start_with_poly_data(host, task_run_host_worker)
 	if host.worker == nil {
@@ -145,7 +143,6 @@ task_run_host_join :: proc(host: ^Task_Run_Host) {
 	virtual.arena_destroy(&host.heartbeat_storage)
 }
 
-@(private)
 task_run_host_prepare :: proc(host: ^Task_Run_Host, database, id: string, supplied: tc.Json, ticket: tc.Custody_Ticket, job: ^Task_Run_Job, arena: mem.Allocator, successor := false) -> string {
 	refused := tc.run_refusal_message(.Not_Runnable)
 	task, copied := task_run_clone_json(supplied, arena)
@@ -199,7 +196,7 @@ task_run_host_prepare :: proc(host: ^Task_Run_Host, database, id: string, suppli
 	}
 	if !successor {ed25519.private_key_public_bytes(&job.signing, job.request.report_key[:])}
 	job.variables = variables
-	job.run = {task_id = task_id, database = db_path, plan = plan, policy = policy, arena = arena, foreground = host.mode == .Foreground, signing = &job.signing, observer = host.observer}
+	job.run = {task_id = task_id, database = db_path, plan = plan, policy = policy, arena = arena, foreground = host.mode == .Foreground, signing = &job.signing, observer = host.observer, interrupted = host.interrupted}
 	task_run_notify(&job.run, "prepared")
 	return ""
 }
@@ -282,7 +279,6 @@ task_run_host_submit :: proc(host: ^Task_Run_Host, database, id: string, supplie
 	return task_run_host_dispatch(host, Task_Run_Start_Request{database, id, supplied}, allocator)
 }
 
-@(private)
 task_run_host_dispatch :: proc(host: ^Task_Run_Host, request: Task_Run_Local_Request, allocator := context.allocator) -> (^Task_Run_Job, string) {
 	if request == nil {return nil, TASK_SUCCESSOR_DENIED}
 	sync.mutex_lock(&host.state)
@@ -339,7 +335,7 @@ task_run_host_dispatch :: proc(host: ^Task_Run_Host, request: Task_Run_Local_Req
 			closing := host.closing
 			sync.mutex_unlock(&host.state)
 			if closing {message = RUN_HOST_CLOSED; break}
-			if host.mode == .Foreground && task_run_signal_pending() {break}
+			if host.interrupted != nil && host.interrupted() {break}
 			if time.tick_since(since) + delay >= TASK_RUN_BUSY_WINDOW {break}
 			delay = min(2 * delay, TASK_RUN_BUSY_BACKOFF_MAX)
 		}
@@ -413,7 +409,7 @@ task_run_host_deliver :: proc(job: ^Task_Run_Job) -> Task_Run_Result {
 			failure = trl.run_deliver(run.database, run.owner, job.request.credential,
 				job.request.launch_token, task_run_now(), run.arena)
 		}
-		if task_run_retry(failure, since, TASK_RUN_BUSY_WINDOW, &delay, run.foreground) {continue}
+		if task_run_retry(failure, since, TASK_RUN_BUSY_WINDOW, &delay, run.interrupted) {continue}
 		if failure == tc.run_refusal_message(.Cancellation_Pending) {return task_run_cancelled(run)}
 		if failure != "" {return task_run_failure(failure)}
 		when #config(NOKO_CATALOG_DURABILITY_PROBE, false) {
