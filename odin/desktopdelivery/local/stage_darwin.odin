@@ -52,6 +52,18 @@ Bundle_Files :: struct {
 
 @(private)
 bundle_dirs :: proc(tree: ^Bundle_Files, parent: posix.FD, app: cstring, create: bool, device := u64(0)) -> dd.Error {
+	if create do return bundle_dirs_impl(tree, parent, app, device, nil, true, false)
+	return bundle_dirs_impl(tree, parent, app, device, nil, false, false)
+}
+
+@(private)
+bundle_dirs_impl :: proc(tree: ^Bundle_Files, parent: posix.FD, app: cstring, device: u64,
+                         io: ^Read_IO_Check, $create, $checked: bool) -> dd.Error {
+	when checked {
+		#assert(!create)
+		if !read_io_ready(io, checked) do return read_io_primary(io, checked)
+		if tree == nil || tree.held != {} do return read_io_primary(io, checked, .Invalid)
+	}
 	names, parents := BUNDLE_DIR_NAMES, BUNDLE_DIR_PARENTS
 	for dir in Bundle_Dir {
 		old := parent if dir == .App else tree.dirs[parents[dir]].fd
@@ -59,7 +71,7 @@ bundle_dirs :: proc(tree: ^Bundle_Files, parent: posix.FD, app: cstring, create:
 		leaf := app if dir == .App else leaf_c(names[dir], &buffer)
 		node: Node
 		err: dd.Error
-		if create {
+		when create {
 			index := stage_directory_index(dir)
 			node.fd, err = stage_create_directory(old, leaf, device, &tree.creation, index, &tree.cleanup)
 			if err == .None {
@@ -70,9 +82,9 @@ bundle_dirs :: proc(tree: ^Bundle_Files, parent: posix.FD, app: cstring, create:
 				}
 			}
 		} else {
-			node, err = open_node(old, leaf, DIR_MODE, 0o755)
+			node, err = open_node_impl(old, leaf, DIR_MODE, 0o755, io, checked)
 		}
-		if err != .None do return err
+		if err != .None || !read_io_ready(io, checked) do return err
 		tree.dirs[dir] = node
 		tree.held += {dir}
 	}
@@ -87,17 +99,7 @@ stage_directory_index :: proc(dir: Bundle_Dir) -> int {
 
 @(private)
 close_bundle_dirs :: proc(tree: ^Bundle_Files, parent: posix.FD, app: cstring, unchanged: bool) -> dd.Error {
-	names, parents := BUNDLE_DIR_NAMES, BUNDLE_DIR_PARENTS
-	err: dd.Error
-	#reverse for node, i in tree.dirs {
-		if i not_in tree.held do continue
-		old := parent if i == .App else tree.dirs[parents[i]].fd
-		buffer: [256]u8
-		leaf := app if i == .App else leaf_c(names[i], &buffer)
-		err = first_error(err, finish_node(old, leaf, node, unchanged, .None))
-	}
-	tree.held = {}
-	return err
+	return close_bundle_dirs_impl(tree, parent, app, unchanged, nil, false)
 }
 
 @(private)
@@ -107,49 +109,17 @@ member_leaf :: proc(name: string, buffer: ^[256]u8) -> cstring {
 
 @(private)
 verify_member :: proc(dir: posix.FD, member: dd.Member, version: string, number: u64) -> dd.Error {
-	buffer: [256]u8
-	leaf := member_leaf(member.name, &buffer)
-	bytes, err := read_leaf(dir, leaf, member.mode, int(member.length), context.allocator)
-	if err != .None do return err
-	defer delete(bytes)
-	if u64(len(bytes)) != member.length || hash_bytes(bytes) != member.digest do return .Pin
-	#partial switch member.kind {
-	case .Plist:
-		plist: [4096]u8
-		if string(bytes) != render_plist(version, number, plist[:]) do return .Metadata
-	case .Icon:
-		if !valid_icon(bytes) do return .Icon
-	case .Executable:
-		if !valid_image(bytes) do return .Image
-	}
-	return .None
+	return verify_member_impl(dir, member, version, number, nil, false)
 }
 
 @(private)
 verify_tree :: proc(tree: ^Bundle_Files, bundle: ^dd.Bundle) -> dd.Error {
-	app, contents, macos, resources := APP_NAMES, CONTENTS_NAMES, MACOS_NAMES, RESOURCES_NAMES
-	expected := [Bundle_Dir][]string{.App = app[:], .Contents = contents[:], .MacOS = macos[:], .Resources = resources[:]}
-	for names, dir in expected {
-		if err := exact_names(tree.dirs[dir].fd, names); err != .None do return err
-	}
-	parents := MEMBER_PARENT
-	for m, i in bundle.members {
-		if m.kind == .Directory do continue
-		err := verify_member(tree.dirs[parents[i]].fd, m, bundle.version, bundle.build_number)
-		if err != .None do return err
-	}
-	return .None
+	return verify_tree_impl(tree, bundle, nil, false)
 }
 
 @(private)
 inspect_tree :: proc(parent: posix.FD, app: cstring, bundle: ^dd.Bundle) -> (dd.Root_ID, dd.Error) {
-	tree: Bundle_Files
-	err := bundle_dirs(&tree, parent, app, false)
-	if err == .None do err = verify_tree(&tree, bundle)
-	closed := close_bundle_dirs(&tree, parent, app, true)
-	if closed != .None do return {}, closed
-	if err != .None do return {}, err
-	return identity(tree.dirs[.App].stat), .None
+	return inspect_tree_impl(parent, app, bundle, nil, false)
 }
 
 @(private)
@@ -211,41 +181,7 @@ inspect :: proc(root: ^Root, slot: dd.Slot, pin: dd.Bundle_Pin, allocator: mem.A
 // and manifest allocation on success. The container holds exactly Noko.app and
 // bundle.record. Reinspect copies with inspect_at before using them.
 open_staged :: proc(workspace: ^Workspace, pin: dd.Bundle_Pin, allocator: mem.Allocator) -> (posix.FD, []u8, dd.Outcome) {
-	fd, _, err := workspace_descriptor(workspace)
-	if err != .None do return -1, nil, refusal(err)
-	if pin.generation == {} || pin.digest == {} do return -1, nil, refusal(.Pin)
-	buffer: [64]u8
-	leaf := pin_name("stage-", pin.generation, &buffer)
-	box, opened := open_node(fd, leaf, DIR_MODE, 0o700)
-	if opened != .None do return -1, nil, refusal(opened)
-	names := STAGE_NAMES
-	err = exact_names(box.fd, names[:])
-	manifest: []u8
-	if err == .None do manifest, err = read_leaf(box.fd, BUNDLE_RECORD, 0o600, dd.MAX_RECORD_BYTES, allocator)
-	if err == .None {
-		bundle, parsed := parse_bundle_record(manifest, pin)
-		err = parsed
-		if err == .None do _, err = inspect_tree(box.fd, dd.BUNDLE_NAME, &bundle)
-	}
-	cleanup: dd.Error
-	if err == .None && workspace.metadata_store != nil {
-		creation, loaded := load_stage_metadata(workspace, pin, &cleanup)
-		err = loaded
-		if err == .None do err = verify_stage_tree(box.fd, dd.BUNDLE_NAME, identity(box.stat).device, &creation, &cleanup)
-	}
-	if err == .None && !node_still_named(fd, leaf, box, true) do err = .Identity
-	if err == .None do _, _, err = workspace_descriptor(workspace)
-	if err != .None || cleanup != .None {
-		delete(manifest, allocator)
-		closed := close_fd(box.fd)
-		outcome := refusal(err)
-		outcome.cleanup = first_error(cleanup, closed)
-		if err == .Identity || outcome.cleanup != .None {
-			outcome.decision, outcome.publication = .Recovery_Required, .Recovery_Required
-		}
-		return -1, nil, outcome
-	}
-	return box.fd, manifest, refusal(.None)
+	return open_staged_impl(workspace, pin, allocator, nil, false)
 }
 
 // Inspect a staged generation. The caller owns the version in the supplied allocator.
