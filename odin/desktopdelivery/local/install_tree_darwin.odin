@@ -455,7 +455,7 @@ copy_directory :: proc(run: ^Install_Run, source, destination: posix.FD, source_
 		if run.root.installer.cancelled(run.root.installer.user) do return .Cancelled
 		rfd, st, e := open_install_node(source, part.name, part.mode, source_device)
 		if e != .None do return e
-		e = copy_member(run, destination, rfd, st, source_device, index, i)
+		e = install_copy_member(run, destination, rfd, st, source_device, index, i)
 		last, ok := verify_install_node(source, part.name, rfd, part.mode, source_device)
 		if !ok || !stable(st, last) do e = .Identity
 		e = close_install(run, rfd, e)
@@ -469,7 +469,7 @@ copy_directory :: proc(run: ^Install_Run, source, destination: posix.FD, source_
 }
 
 @(private)
-copy_member :: proc(run: ^Install_Run, parent, source: posix.FD, source_stat: posix.stat_t, source_device: u64, index, i: int) -> dd.Error {
+install_copy_member :: proc(run: ^Install_Run, parent, source: posix.FD, source_stat: posix.stat_t, source_device: u64, index, i: int) -> dd.Error {
 	part := install_layout[i]
 	device := run.root.directory.id.device
 	fd: posix.FD
