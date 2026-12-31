@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Content-addressed evidence for individual Noko model and proof commands."""
+"""Dispatch Noko formal checks and keep content-addressed evidence."""
 import argparse
 import contextlib
 import fcntl
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -14,90 +13,200 @@ import subprocess
 import sys
 import tempfile
 import time
-import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import run_checks as checks  # noqa: E402
 
 
-def digest(path):
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
-
+import formal_evidence as evidence  # noqa: E402
+from formal_evidence import digest  # noqa: E402
 
 def label(path):
     return str(path.relative_to(ROOT) if path.is_relative_to(ROOT) else path)
 
 
+def file_input(path):
+    resolved = path.resolve(strict=True)
+    return {"resolved": label(resolved), "sha256": digest(resolved)}
+
+
+def tree_inputs(path, suffixes=()):
+    """Capture files and membership without keying incidental empty directories."""
+    path = Path(path)
+    if path.is_file():
+        return {label(path.absolute()): file_input(path)}
+    files = {}
+    if not path.is_dir():
+        return files
+
+    def visit(directory, ancestors):
+        resolved = directory.resolve(strict=True)
+        if resolved in ancestors:
+            raise ValueError(f"cyclic input root: {directory}")
+        for item in sorted(directory.iterdir()):
+            if item.name in {".git", ".raven", "__pycache__"}:
+                continue
+            if item.is_dir():
+                visit(item, {*ancestors, resolved})
+            elif not suffixes or item.name.endswith(suffixes):
+                files[label(item.absolute())] = file_input(item)
+
+    visit(path, set())
+    return files
+
+
 def sources(path, seen):
-    path = path.resolve(strict=True)
-    key = label(path)
-    if key in seen:
+    logical = label(path.absolute())
+    if logical in seen:
         return
-    seen[key] = digest(path)
-    data = path.read_text()
+    seen[logical] = file_input(path)
+    # Quint permits quoted relative file imports. Also capture candidate files
+    # beside the module so its key records alternative resolution and membership.
     if path.suffix == ".qnt":
-        for name in re.findall(r'\bfrom\s+"([^"]+)"', data):
+        for name in re.findall(r'\bfrom\s+"([^"]+)"', path.read_text()):
             sibling = path.parent / name
             sources(sibling if name.endswith(".qnt") else Path(str(sibling) + ".qnt"), seen)
-    else:
-        # Resolve every possible local source when multiple proofs share a module
-        # name. External modules are covered by the toolchain and LEAN_PATH.
-        for module in re.findall(r'(?m)^\s*(?:public\s+)?import\s+([\w.]+)', data):
-            name = module.replace(".", "/") + ".lean"
-            candidates = {path.parent / name, ROOT / name, Path(os.getenv("RAVEN_LEAN_SRC", ROOT)) / name}
-            for parent in (path.parent, *path.parents):
-                candidates.add(parent / "proofs" / name)
-                candidates.add(parent / name)
-                if parent == ROOT:
-                    break
-            for directory in os.environ.get("LEAN_PATH", "").split(os.pathsep):
-                if directory:
-                    candidates.add(Path(directory) / name)
-                    obj = Path(directory) / Path(name).with_suffix(".olean")
-                    if obj.is_file():
-                        seen[label(obj.resolve())] = digest(obj)
-            for source in candidates:
-                if source.is_file():
-                    sources(source, seen)
-            if not any(s.is_file() for s in candidates) and module.split(".")[0] not in {"Std", "Init", "Lean"}:
-                raise ValueError(f"unresolved Lean import {module} in {path}")
 
+
+def source_inputs(spec, roots=()):
+    files = {}
+    sources(spec, files)
+    if spec.suffix == ".lean":
+        paths = [spec.parent, *roots]
+        for name in ("LEAN_PATH", "RAVEN_LEAN_SRC", "RAVEN_LEAN_OLEAN"):
+            paths += [Path(part or ".") for part in os.environ.get(name, "").split(os.pathsep)
+                      if part or name in os.environ]
+        for parent in spec.absolute().parents:
+            if parent == ROOT:
+                break
+            if (parent / "proofs").is_dir():
+                paths.append(parent / "proofs")
+        for directory in dict.fromkeys(paths):
+            files.update(tree_inputs(directory, LEAN_INPUTS))
+    else:
+        files.update(tree_inputs(spec.parent, (".qnt",)))
+    return files
+
+
+LEAN_INPUTS = (".lean", ".olean", ".olean.private", ".olean.server", ".ilean", ".lean.in")
+
+
+def tool_input(name, override=None):
+    executable = shutil.which(override or os.environ.get("RAVEN_TOOL_" + name.upper()) or name)
+    if not executable:
+        return None
+    path = Path(executable).absolute()
+    return {"invocation": str(path), **file_input(path)}
+
+
+def environment(prefixes):
+    names = {"PATH", "LANG", "LANGUAGE", "LC_ALL", "TZ", "SDKROOT", "CPATH", "LIBRARY_PATH",
+             "NODE_PATH", "NODE_OPTIONS", "CC", "CFLAGS", "LDFLAGS", "GODEBUG"}
+    values = {name: value for name, value in os.environ.items()
+              if name in names or name.startswith(("LC_", "DYLD_", "LD_", "RAVEN_TOOL_", *prefixes))}
+    # Name settings may point at a private copy of the same evaluator or
+    # compiled imports. Their bytes are checked, and other roots remain literal.
+    return values
+
+
+def raven_settings():
+    path = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "raven/config.toml"
+    return digest(path) if path.is_file() else None
+
+
+def evaluator_inputs():
+    root = Path(os.environ.get("QUINT_HOME") or Path.home() / ".quint")
+    evaluations = {}
+    for directory in sorted(root.glob("rust-evaluator-*")):
+        for name, record in tree_inputs(directory).items():
+            logical = Path(name)
+            if not logical.is_absolute():
+                logical = ROOT / logical
+            # These executables and dependencies are copied byte-for-byte into
+            # the coordinator's private HOME for every gate.
+            relative = logical.relative_to(root.absolute())
+            resolved = logical.resolve()
+            physical = str(resolved.relative_to(root.resolve())) if resolved.is_relative_to(root.resolve()) else str(resolved)
+            evaluations[str(relative)] = {"resolved": physical, "sha256": record["sha256"]}
+    return evaluations
+
+
+def drivers(*paths):
+    return {path.name: digest(path) for path in (Path(__file__), Path(evidence.__file__), *paths)}
 
 def git(directory, *args):
     return subprocess.check_output(["git", "-C", directory, *args], text=True).strip()
 
 
-def fingerprint(argv, spec, timeout, raven, revision, extra=()):
-    files = {}
-    sources(spec, files)
+def fingerprint(argv, spec, timeout, raven, revision, extra=(), *, stream="merged", roots=(),
+                actual=None, generated=False):
+    lean = spec.suffix == ".lean"
+    search = argv[:2] in (["quint", "verify"], ["quint", "refute"])
+    files = source_inputs(spec, roots)
     for item in extra:
-        files[label(item.resolve())] = digest(item)
-    tools = {"raven": digest(raven)}
-    for name in ("lean", "quint"):
-        tool = shutil.which(name)
-        if tool:
-            tools[name] = digest(Path(tool).resolve())
-    options = {name: os.environ.get(name) for name in
-               ("LEAN_PATH", "LEAN_SYSROOT", "RAVEN_LEAN_SRC", "RAVEN_VEIL_HOME", "RAVEN_RUNNER")}
-    for name in ("lean-toolchain", "lake-manifest.json", "raven.json"):
-        if (ROOT / name).is_file():
-            files[name] = digest(ROOT / name)
-    record = dict(version=1, files=files, argv=argv, seconds=timeout, raven=revision, tools=tools, env=options)
-    # The approval gate verifies an immutable copy of the current proof.
-    # Do not key the same capture on a new random run directory each time.
+        files.update(tree_inputs(item))
+        if not item.exists():
+            raise ValueError(f"missing formal input: {item}")
+    opts = environment(("LEAN_", "ELAN_", "RAVEN_LEAN_") if lean else ("QUINT_",))
+    tools = {"raven": file_input(raven), "lean" if lean else "quint": tool_input("lean" if lean else "quint")}
+    if lean:
+        for name in ("lean-toolchain", "lake-manifest.json"):
+            if (ROOT / name).is_file():
+                files.update(tree_inputs(ROOT / name))
+        # Include installed Lean modules alongside the resolved Lean executable.
+        lean_tool = tools["lean"]
+        if lean_tool:
+            binary = Path(lean_tool["resolved"])
+            if not binary.is_absolute():
+                binary = ROOT / binary
+            files.update(tree_inputs(binary.parents[1] / "lib/lean", LEAN_INPUTS))
+    else:
+        opts.pop("QUINT_HOME", None)
+        tools.update(node=tool_input("node"), evaluator=evaluator_inputs())
+        quint_tool = tools["quint"]
+        if quint_tool:
+            binary = Path(quint_tool["resolved"])
+            if not binary.is_absolute():
+                binary = ROOT / binary
+            for parent in binary.parents:
+                if (parent / "package.json").is_file():
+                    files.update(tree_inputs(parent))
+                    break
+        if search:
+            opts.update(environment(("RAVEN_VEIL_",)))
+            opts.pop("QUINT_HOME", None)
+            if opts.get("RAVEN_VEIL_HOME"):
+                files.update(tree_inputs(Path(opts["RAVEN_VEIL_HOME"]).expanduser()))
+    record = dict(version=2, files=files, argv=list(argv), executable=actual, seconds=timeout,
+                  raven=revision, tools=tools, env=opts, stream=stream, stdin="devnull",
+                  cwd=str(Path.cwd().resolve()), settings=raven_settings(), drivers=drivers())
     run_dir = os.environ.get("RAVEN_RUN_DIR")
-    if run_dir and spec.suffix == ".lean":
+    if run_dir and lean:
         capture = (Path(run_dir) / "capture").resolve()
-        if spec.resolve().is_relative_to(capture):
-            logical = spec.resolve().relative_to(capture)
-            if digest(ROOT / logical) != files[label(spec.resolve())]:
+        physical = spec.resolve()
+        if physical.is_relative_to(capture):
+            logical = physical.relative_to(capture)
+            if digest(ROOT / logical) != digest(physical):
                 raise ValueError("captured proof no longer matches checkout")
-            files[str(logical)] = files.pop(label(spec.resolve()))
-            record["argv"] = [str(logical) if arg == str(spec) else arg for arg in argv]
-    key = hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
-    return key, record
+            compare = source_inputs(ROOT / logical, roots)
+            for name in files:
+                path = Path(name)
+                if path.is_absolute() and path.is_relative_to(capture):
+                    counterpart = ROOT / path.relative_to(capture)
+                    if not counterpart.is_file() or digest(counterpart) != files[name]["sha256"]:
+                        raise ValueError("captured Lean root no longer matches checkout")
+            files = {name: value for name, value in files.items()
+                     if not (Path(name).is_absolute() and Path(name).is_relative_to(capture))}
+            files.update(compare)
+            record.update(files=files, argv=[str(logical) if arg == str(spec) else arg for arg in argv])
+    if generated:
+        if len(extra) != 2 or spec.read_bytes() != b"".join(path.read_bytes() for path in extra):
+            raise ValueError("generated Lean program differs from its reviewed source and template")
+        files.pop(label(spec.absolute()))
+        record["generated"] = dict(filename=spec.name, sha256=digest(spec))
+        record["argv"] = [spec.name if arg == str(spec) else arg for arg in record["argv"]]
+    return evidence.key(record), record
 
 
 @contextlib.contextmanager
@@ -119,16 +228,18 @@ def budget(alone):
             yield
 
 
-def run(argv, limit, log):
-    with log.open("wb") as out:
-        process = subprocess.Popen(argv, cwd=ROOT, stdout=out, stderr=subprocess.STDOUT,
+def run(argv, limit, log, *, cwd=None, env=None, separate=False):
+    with contextlib.ExitStack() as streams:
+        out = streams.enter_context(log.open("xb"))
+        err = streams.enter_context(log.with_name("stderr.log").open("xb")) if separate else subprocess.STDOUT
+        process = subprocess.Popen(argv, cwd=cwd or ROOT, env=env, stdout=out, stderr=err,
                                    stdin=subprocess.DEVNULL, start_new_session=True)
         try:
             return process.wait(timeout=limit)
         except subprocess.TimeoutExpired:
             return 124
         finally:
-            # No solver or JVM may survive a search, including a timed-out one.
+            # Reap the subprocess and stop descendants before closing the transcript.
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(process.pid, signal.SIGTERM)
             try:
@@ -140,88 +251,178 @@ def run(argv, limit, log):
             process.wait()
 
 
+def mandatory_fresh():
+    mode = os.environ.get("ODIN_CHECK_RELEASE", "")
+    fresh = os.environ.get("RAVEN_VERIFY_FRESH", "")
+    if mode not in ("", "1") or fresh not in ("", "0", "1"):
+        raise ValueError("invalid formal freshness or Odin check mode")
+    return mode == "1" or fresh == "1" or any(
+        os.environ.get(name, "").lower() in {"1", "true"} for name in ("CI", "GITHUB_ACTIONS")
+    )
+
+
 def report(row, reused=False):
-    log = Path(row["log"])
-    if log.is_file() and digest(log) == row["logHash"]:
-        with log.open("rb") as f:
-            shutil.copyfileobj(f, sys.stdout.buffer)
-    print(f"formal {'reuse' if reused else 'run'} {row['result']} {row['key']} {log}", file=sys.stderr)
+    for name, stream in (("stdout", sys.stdout), ("stderr", sys.stderr)):
+        entry = row["streams"].get(name)
+        if entry:
+            path = Path(entry["path"])
+            if evidence.intact(entry, path.parent):
+                with path.open("rb") as f:
+                    shutil.copyfileobj(f, stream.buffer)
+                stream.flush()
+    print(f"formal {'reuse' if reused else 'run'} {row['result']} {row['key']} "
+          f"{row['streams']['stdout']['path']}", file=sys.stderr)
     return row["exit"]
 
 
 def trace_files(target):
     pattern = re.escape(target.name).replace(re.escape("{test}"), ".+").replace(re.escape("{seq}"), "[0-9]+")
-    return [item for item in target.parent.glob("*.itf.json") if re.fullmatch(pattern, item.name)]
+    return sorted(item for item in target.parent.glob("*.itf.json") if re.fullmatch(pattern, item.name))
 
 
-def execute(folder, fingerprint_fn, argv, limit, reason="", prerequisite=None, traces=None):
+def trace_products(attempt, traces):
+    items = trace_files(attempt / traces.name)
+    if not items or set(items) != set(attempt.glob("*.itf.json")):
+        raise ValueError("missing or unexpected ITF products")
+    return [evidence.describe(item) for item in items]
+
+
+def restore(traces, products, attempt):
+    if traces is None:
+        return not products
+    if not products or trace_files(traces):
+        return False
+    for entry in products:
+        if not evidence.intact(entry, attempt):
+            return False
+    names = [Path(item["path"]).name for item in products]
+    if len(set(names)) != len(names) or any(not name.endswith(".itf.json") for name in names):
+        return False
+    made = []
+    try:
+        for name, entry in zip(names, products):
+            target = traces.parent / name
+            with target.open("xb") as stream:
+                made.append(target)
+                with Path(entry["path"]).open("rb") as source:
+                    shutil.copyfileobj(source, stream)
+            if digest(target) != entry["sha256"]:
+                raise ValueError(f"trace changed while restoring {name}")
+    except BaseException:
+        for target in made:
+            target.unlink()
+        raise
+    return True
+
+
+def direct_origin(folder, index, key, inputs, traces, separate):
+    found = evidence.origin(index, folder)
+    if not found:
+        return None
+    row, attempt = found
+    try:
+        if (row["key"], row["inputs"], row["result"], row["exit"]) != (key, inputs, "passed", 0):
+            return None
+        if set(row["streams"]) != ({"stdout", "stderr"} if separate else {"stdout"}):
+            return None
+        if not all(evidence.intact(entry, attempt) for entry in row["streams"].values()):
+            return None
+        if restore(traces, row["products"], attempt):
+            return row
+    except (KeyError, TypeError, ValueError):
+        return None
+    return None
+
+
+def history_status(path):
+    if not path.exists():
+        return None
+    row = evidence.read(path)
+    if row["state"] == "running":
+        raise ValueError(f"search attempt interrupted with unknown outcome: {path}")
+    if row["state"] != "complete" or type(row["exit"]) is not int or type(row["retry"]) is not bool:
+        raise ValueError(f"invalid search history: {path}")
+    return row
+
+
+def execute(folder, fingerprint_fn, argv, limit, reason="", prerequisite=None, traces=None,
+            *, search=None, expected=None, separate=False, cwd=None, reusable=True):
     key, inputs = fingerprint_fn()
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     index = folder / (key + ".json")
-    with locked(folder / (key + ".lock")):
-        previous = json.loads(index.read_text()) if index.exists() else None
-        if previous and previous["key"] == key and previous["inputs"] == inputs:
-            if previous["result"] == "no verdict" or (previous["result"] == "killed" and previous["retry"]):
-                return report(previous, True)
-            log = Path(previous["log"])
-            if previous["result"] == "passed" and previous["exit"] == 0 and log.is_file() and digest(log) == previous["logHash"]:
-                artifacts = previous["artifacts"]
-                if all(Path(p).is_file() and digest(Path(p)) == h for p, h in artifacts.items()):
-                    for p in artifacts:
-                        if p.endswith(".zip"):
-                            with zipfile.ZipFile(p) as archive:
-                                for name in archive.namelist():
-                                    if Path(name).name != name or not name.endswith(".itf.json"):
-                                        raise ValueError("invalid cached ITF path")
-                                    with (traces.parent / name).open("xb") as out:
-                                        out.write(archive.read(name))
-                        else:
-                            shutil.copyfile(p, traces.parent / Path(p).name)
-                    return report(previous, True)
-        if prerequisite:
-            prerequisite()
-        retry = bool(previous and previous["result"] == "killed")
-        while True:
+    retry = False
+    fresh = mandatory_fresh()
+    history = folder / ("search-" + search + ".json") if search else None
+    while True:
+        # A waiter must not hold an operation lock while acquiring a heavy slot.
+        # Release the shared heavy lock before trying the exclusive retry.
+        with budget(retry), contextlib.ExitStack() as locks:
+            if history:
+                locks.enter_context(locked(history.with_suffix(".lock")))
+            locks.enter_context(locked(folder / (key + ".lock")))
+            if fingerprint_fn()[0] != key:
+                raise ValueError("formal inputs changed while waiting")
+            if history:
+                previous = history_status(history)
+                if previous and (previous["exit"] in (3, 124) or
+                                 (previous["exit"] in (-9, 137) and previous["retry"])):
+                    print(f"formal search remains open: {history}", file=sys.stderr)
+                    return previous["exit"]
+                if previous and previous["exit"] in (-9, 137) and not retry:
+                    retry = True
+                    continue
+                if retry and (not previous or previous["exit"] not in (-9, 137)):
+                    retry = False
+                    continue
+            if reusable and not fresh:
+                origin = direct_origin(folder, index, key, inputs, traces, separate)
+                if origin:
+                    return report(origin, True)
+            if prerequisite:
+                prerequisite()
             attempt = Path(tempfile.mkdtemp(prefix=key[:12] + ".", dir=folder))
             log = attempt / "output.log"
             started = time.time()
-            with budget(retry):
-                if fingerprint_fn()[0] != key:
-                    raise ValueError("formal inputs changed while waiting")
-                command = list(argv)
-                if traces is not None:
-                    # Isolate new traces, including when a killed search is retried.
-                    command[command.index("--out-itf") + 1] = str(attempt / traces.name)
-                status = run(command, limit, log)
-            result = "failed"
-            if status == 0:
-                result = "passed"
-            elif status in (124, 3):
-                result = "no verdict"
-            elif status in (-signal.SIGKILL, 137):
-                result = "killed"
+            command = list(argv)
+            if traces is not None:
+                command[command.index("--out-itf") + 1] = str(attempt / traces.name)
+            if history:
+                evidence.write(history, dict(state="running", retry=retry, log=str(log), started=started),
+                               replace=True)
+            settings = {}
+            if separate:
+                settings["separate"] = True
+            if cwd is not None:
+                settings["cwd"] = cwd
+            status = run(command, limit, log, **settings)
+            streams = {"stdout": evidence.describe(log)}
+            if separate:
+                streams["stderr"] = evidence.describe(log.with_name("stderr.log"))
+            if history:
+                evidence.write(history, dict(state="complete", retry=retry, exit=status, log=str(log),
+                                             streams=streams, started=started, finished=time.time()), replace=True)
+            result = {0: "passed", 3: "no verdict", 124: "no verdict", -9: "killed", 137: "killed"}.get(status, "failed")
+            final = status
             if fingerprint_fn()[0] != key:
-                result, status = "changed inputs", 1
-            artifacts = {}
+                result, final = "changed inputs", 1
+            if result == "passed" and expected and not expected(log):
+                result, final = "unexpected verdict", 1
+            products = []
             if result == "passed" and traces is not None:
-                items = trace_files(attempt / traces.name)
-                if items:
-                    bundle = attempt / "traces.zip"
-                    with zipfile.ZipFile(bundle, "x", zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
-                        for item in items:
-                            archive.write(item, item.name)
-                            shutil.move(item, traces.parent / item.name)
-                    artifacts[str(bundle)] = digest(bundle)
-                else:
-                    result, status = "missing traces", 1
-            row = dict(key=key, inputs=inputs, result=result, exit=status, log=str(log), logHash=digest(log),
-                       retry=retry, reason=reason, started=started, finished=time.time(), artifacts=artifacts)
+                try:
+                    products = trace_products(attempt, traces)
+                    if not restore(traces, products, attempt):
+                        raise ValueError("could not restore traces")
+                except ValueError:
+                    result, final = "invalid traces", 1
+            row = dict(key=key, inputs=inputs, result=result, exit=final, processExit=status,
+                       streams=streams, cleanup="complete", argv=command, retry=retry, reason=reason,
+                       started=started, finished=time.time(), products=products)
             manifest = attempt / "result.json"
-            manifest.write_text(json.dumps(row, sort_keys=True, indent=2) + "\n")
-            temp = index.with_suffix(".next")
-            shutil.copyfile(manifest, temp)
-            temp.replace(index)
-            if result != "killed" or retry:
+            evidence.write(manifest, row)
+            if result == "passed" and reusable:
+                evidence.write(index, {"manifest": evidence.describe(manifest)}, replace=True)
+            if result != "killed" or retry or not history:
                 return report(row)
             print(f"system kill: retry once alone, first log {log}", file=sys.stderr)
             retry = True
@@ -255,32 +456,140 @@ def selected_raven():
     return ROOT / ".raven/raven", vendor
 
 
-def main():
+def store_path():
+    return Path(os.environ.get("NOKO_FORMAL_CACHE") or checks.slot_directory() / "evidence").resolve()
+
+
+def eval_command(cmd, extra):
+    """Only the three reviewed evaluation commands use this entry point."""
+    if cmd == ["lean", "--run", "odin/connectors/gmailwrite/proofs/Upload.lean"] and not extra:
+        spec = Path(cmd[-1])
+        executable = shutil.which("lean")
+        return spec, executable, False
+    allowed = {
+        ("odin/runstore/proofs/PromptReceipt.lean", "odin/runstore/proofs/PromptVectors.lean.in"),
+        ("odin/runhost/proofs/PromptTurns.lean", "odin/runhost/proofs/PromptTurnsVectors.lean.in"),
+    }
+    if len(cmd) == 2 and tuple(map(str, extra)) in allowed:
+        spec = Path(cmd[1])
+        work = os.environ.get("RAVEN_RUN_DIR")
+        if work and spec.resolve() == (Path(work) / "vectors/Vectors.lean").resolve():
+            candidate = Path(cmd[0])
+            if candidate.is_absolute() and candidate.name == "lean":
+                return spec, str(candidate), True
+    raise ValueError("Lean evaluation is limited to the reviewed vector producers")
+
+
+def search_arguments(action, args):
+    defaults = {"--init": "init", "--step": "step"}
+    flags = dict(defaults)
+    rest = list(args)
+    if action == "refute":
+        flags.update({"--seed": "42", "--sim-samples": "20000", "--sim-steps": "60"})
+        if not rest or rest[0].startswith("-"):
+            raise ValueError("refutation requires an explicit invariant name")
+        flags["properties"] = [rest.pop(0)]
+    used = set()
+    while rest:
+        flag, sep, value = rest.pop(0).partition("=")
+        allowed = {"--main", *defaults}
+        allowed |= {"--seed", "--sim-samples", "--sim-steps"} if action == "refute" else {"--invariant", "--invariants"}
+        if flag not in allowed or flag in used:
+            raise ValueError(f"unsupported automatic search argument: {flag}")
+        used.add(flag)
+        values = [value] if sep else []
+        if not values and rest and not rest[0].startswith("-"):
+            values.append(rest.pop(0))
+        if flag == "--invariants":
+            while rest and not rest[0].startswith("-"):
+                values.append(rest.pop(0))
+        if not values or not all(values):
+            raise ValueError(f"missing search argument: {flag}")
+        if flag in ("--invariant", "--invariants"):
+            if "properties" in flags:
+                raise ValueError("ambiguous invariant selectors")
+            flags["properties"] = values
+        else:
+            flags[flag] = values[0]
+    if "properties" not in flags:
+        raise ValueError("verification requires an explicit invariant name")
+    return flags
+
+
+def search_identity(spec, action, arguments, limit):
+    files = {}
+    sources(spec, files)
+    # Standalone aliases, surrounding gates, pass-store inputs and log paths
+    # cannot grant a new attempt against the same model.
+    model = spec.resolve()
+    sources_by_path = {os.path.relpath((ROOT / name).resolve(), model.parent): entry["sha256"]
+                       for name, entry in files.items()}
+    return evidence.key(dict(version=1, model=model.name, sources=sources_by_path,
+                             action=action, arguments=arguments, seconds=limit))
+
+
+def verdict(log, action, properties):
+    want = "violated" if action == "refute" else "holds"
+    rows = re.findall(r"(?m)^(holds|violated) ([^:\s]+): [^\r\n]+$", log.read_text())
+    return sorted(rows) == sorted((want, name) for name in properties)
+
+
+def simulation_replay(raven, cmd):
+    # Raven owns the runner build and replay. Only its Rust child uses evidence.
+    original = os.environ["PATH"]
+    shim = Path(__file__).resolve().parent / "simulation"
+    env = dict(os.environ, NOKO_SIMULATION_PATH=original, PATH=str(shim) + os.pathsep + original)
+    if os.environ.get("NOKO_CHECK_IN_SLOT") == "1":
+        return subprocess.call([str(raven), *cmd[1:]], cwd=ROOT, env=env)
+    with checks.pool.Control() as control, checks.take_slot(control):
+        env["NOKO_CHECK_IN_SLOT"] = "1"
+        return subprocess.call([str(raven), *cmd[1:]], cwd=ROOT, env=env)
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seconds", type=int, default=180)
     parser.add_argument("--reason", default="")
     parser.add_argument("--input", action="append", type=Path, default=[])
+    parser.add_argument("--stdout", action="store_true", help="keep stderr separate")
+    parser.add_argument("--always-run", action="store_true", help="record each invocation without reusing passes")
     parser.add_argument("command", nargs=argparse.REMAINDER)
-    opts = parser.parse_args()
+    opts = parser.parse_args(argv)
     cmd = opts.command
     if opts.seconds < 1 or (opts.seconds > 180 and not opts.reason.strip()):
         parser.error("use 1..180 seconds or document a longer search with --reason")
+    if cmd[:1] == ["group"]:
+        if len(cmd) != 2 or opts.input or opts.stdout or opts.always_run or opts.reason or opts.seconds != 180:
+            parser.error("group requires one reviewed gate name")
+        import formal_group
+        return formal_group.dispatch(sys.modules[__name__], cmd[1])
+    if not cmd:
+        parser.error("expected a group or an individual formal command")
+    fresh = mandatory_fresh()
+    raven, owner = selected_raven()
+    if cmd[0] == "bin/raven" and not raven.is_file():
+        raven = ROOT / "bin/raven"
+
+    if cmd[0] == "lean" or Path(cmd[0]).name == "lean":
+        spec, executable, generated = eval_command(cmd, opts.input)
+        if executable is None:
+            raise ValueError("pinned Lean executable is unavailable")
+
+        def inputs():
+            return fingerprint(cmd, spec, opts.seconds, raven, git(owner, "rev-parse", "HEAD"),
+                               opts.input, actual=file_input(Path(executable)), generated=generated,
+                               stream="separate" if opts.stdout else "merged")
+
+        return execute(store_path(), inputs, [executable, *cmd[1:]], opts.seconds, opts.reason,
+                       separate=opts.stdout, reusable=not opts.always_run)
     if len(cmd) < 3 or cmd[0] not in ("raven", ".raven/raven", "bin/raven", "quint"):
         parser.error("expected raven lean prove, raven quint check/verify/refute or quint run/test")
-    raven, owner = selected_raven()
     raw = cmd[0] == "quint"
     action = cmd[1:2] if raw else cmd[1:3]
     if action in (["quint", "test"], ["quint", "simulate"]):
-        # Raven retains ownership of trace count checks, cleanup, runner build
-        # and replay. Intercept only the Rust simulation, never the Odin result.
-        original = os.environ["PATH"]
-        shim = Path(__file__).resolve().parent / "simulation"
-        env = dict(os.environ, NOKO_SIMULATION_PATH=original, PATH=str(shim) + os.pathsep + original)
-        if os.environ.get("NOKO_CHECK_IN_SLOT") == "1":
-            return subprocess.call([str(raven), *cmd[1:]], cwd=ROOT, env=env)
-        with checks.pool.Control() as control, checks.take_slot(control):
-            env["NOKO_CHECK_IN_SLOT"] = "1"
-            return subprocess.call([str(raven), *cmd[1:]], cwd=ROOT, env=env)
+        if opts.stdout or opts.input or opts.always_run or opts.reason or opts.seconds != 180:
+            parser.error("replay keeps Raven's own streams, timeout and runner")
+        return simulation_replay(raven, cmd)
     if raw:
         if action[0] not in ("run", "test") or not ("--backend=rust" in cmd or
                 any(cmd[i:i+2] == ["--backend", "rust"] for i in range(len(cmd)))):
@@ -292,8 +601,7 @@ def main():
         parser.error("provide one source file")
     spec = specs[0]
     search = action in (["quint", "verify"], ["quint", "refute"])
-    if search and any(a.split("=")[0] in {"--backend", "--max-steps", "--out", "--temporal", "--tlc-config"} for a in cmd):
-        parser.error("use automatic Veil/Refute. Keep bounded fallback checks separate")
+    arguments = search_arguments(action[-1], cmd[4:]) if search else None
     argv = list(cmd) if raw else [str(raven), *cmd[1:]]
     options = list(cmd)
     traces = None
@@ -306,10 +614,18 @@ def main():
         options[idx] = "{traces}/" + target.name
     if any(x.startswith(("--out=", "--out-itf=")) or x == "--out" for x in cmd):
         parser.error("unmanaged output cannot be reused")
+
     def inputs():
-        return fingerprint(options, spec, opts.seconds, raven, git(owner, "rev-parse", "HEAD"), opts.input)
-    store = Path(os.environ.get("NOKO_FORMAL_CACHE") or checks.slot_directory() / "evidence").resolve()
-    return execute(store, inputs, argv, opts.seconds, opts.reason, (lambda: ensure_ready(raven)) if search else None, traces)
+        return fingerprint(options[1:] if not raw else options, spec, opts.seconds, raven,
+                           git(owner, "rev-parse", "HEAD"), opts.input,
+                           stream="separate" if opts.stdout else "merged",
+                           actual=tool_input("quint") if raw else file_input(raven))
+
+    return execute(store_path(), inputs, argv, opts.seconds, opts.reason,
+                   (lambda: ensure_ready(raven)) if search else None, traces,
+                   search=search_identity(spec, action[-1], arguments, opts.seconds) if search else None,
+                   expected=(lambda log: verdict(log, action[-1], arguments["properties"])) if search else None,
+                   separate=opts.stdout, reusable=not opts.always_run and not fresh)
 
 
 if __name__ == "__main__":
