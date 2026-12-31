@@ -81,10 +81,17 @@ main :: proc() {
 		seed(&env, "reader", "fixture-reader", .Threads_Reader,
 			{{accounts.Operation(spec.ID.Container_Status), "container-status"},
 			 {accounts.Operation(spec.ID.Me), "me"},
-			 {accounts.Operation(spec.ID.Posts), "posts"}}, {"", "100", "200"})
+			 {accounts.Operation(spec.ID.Post), "post"},
+			 {accounts.Operation(spec.ID.Posts), "posts"}}, {"", "100", "200", "400", "401", "402", "403", "404", "405"})
 		seed(&env, "writer", "fixture-writer", .Threads_Writer,
-			{{accounts.Operation(spec.ID.Create), "create"},
-			 {accounts.Operation(spec.ID.Publish), "publish"}}, {"100", "200"})
+			{{accounts.Operation(spec.ID.Approve_Reply), "approve-reply"},
+			 {accounts.Operation(spec.ID.Create), "create"},
+			 {accounts.Operation(spec.ID.Delete), "delete"},
+			 {accounts.Operation(spec.ID.Hide_Reply), "hide-reply"},
+			 {accounts.Operation(spec.ID.Ignore_Reply), "ignore-reply"},
+			 {accounts.Operation(spec.ID.Publish), "publish"},
+			 {accounts.Operation(spec.ID.Repost), "repost"},
+			 {accounts.Operation(spec.ID.Unhide_Reply), "unhide-reply"}}, {"100", "200", "400", "401", "402", "403", "404", "405"})
 		return
 	}
 	pem, io_error := os.read_entire_file(os.args[2], context.allocator)

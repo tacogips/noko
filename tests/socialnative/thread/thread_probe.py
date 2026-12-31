@@ -18,9 +18,11 @@ class Peer(BaseHTTPRequestHandler):
     def serve_reply(self, method):
         body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
         self.server.seen.append((method, self.path, self.headers.get("Authorization"), body))
-        if self.path == "/v1.0/200?fields=id%2Cstatus%2Cowner":
+        if self.path in ("/v1.0/200?fields=id%2Cstatus", "/v1.0/200?fields=id%2Cstatus%2Cowner"):
             status = "PUBLISHED" if self.server.published else "FINISHED"
-            reply = {"id": "200", "owner": {"id": "100"}, "status": status}
+            reply = {"id": "200", "status": status}
+            if self.path.endswith("%2Cowner"):
+                reply["owner"] = {"id": "100"}
         elif self.path == "/v1.0/100/threads_publish" and method == "POST":
             self.server.published = True
             if self.server.drop:
@@ -36,6 +38,18 @@ class Peer(BaseHTTPRequestHandler):
             reply = {"id": "100", "username": "fixture", "access_token": "fixture-reader", "name": "omit"}
         elif self.path == "/v1.0/100/threads?fields=id&after=repeat":
             reply = {"data": [{"id": "200"}], "paging": {"cursors": {"after": "repeat"}}}
+        elif self.path.startswith("/v1.0/40") and method == "GET":
+            identifier = self.path.split("?")[0].rsplit("/", 1)[1]
+            reply = {"id": identifier, "owner": "100", "is_reply": True,
+                     "hide_status": "HIDDEN" if identifier == "403" else "NOT_HIDDEN",
+                     "reply_approval_status": "PENDING"}
+        elif self.path == "/v1.0/400/repost" and method == "POST":
+            reply = {"id": "600"}
+        elif self.path == "/v1.0/401" and method == "DELETE":
+            reply = {"success": True}
+        elif self.path in ("/v1.0/402/manage_reply", "/v1.0/403/manage_reply",
+                           "/v1.0/404/manage_pending_reply", "/v1.0/405/manage_pending_reply") and method == "POST":
+            reply = {"success": True}
         else:
             self.send_error(404)
             return
@@ -51,6 +65,9 @@ class Peer(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self.serve_reply("POST")
+
+    def do_DELETE(self):
+        self.serve_reply("DELETE")
 
 
 def exercise(driver, root, ca, peer):
@@ -126,6 +143,25 @@ def exercise(driver, root, ca, peer):
 ", 1)
     assert category == "Complete" and json.loads(status)["durable"]
     requests([])
+
+    path = reset("moderation")
+    for name, key, target, method, route, body in (
+        ("repost", "media-id", "400", "POST", "/repost", b""),
+        ("delete", "media-id", "401", "DELETE", "", b""),
+        ("hide-reply", "reply-id", "402", "POST", "/manage_reply", b"hide=true"),
+        ("unhide-reply", "reply-id", "403", "POST", "/manage_reply", b"hide=false"),
+        ("approve-reply", "reply-id", "404", "POST", "/manage_pending_reply", b"approve=true"),
+        ("ignore-reply", "reply-id", "405", "POST", "/manage_pending_reply", b"approve=false"),
+    ):
+        args = (name, "--account", "writer", "--grant", name, "--reader-account", "reader",
+                "--reader-grant", "post", f"--{key}", target)
+        prepared = issue(path, args)
+        requests([])
+        category, receipt = apply(path, args, prepared, target)
+        assert category == "Complete" and json.loads(receipt)["durable"], receipt
+        requests([("GET", f"/v1.0/{target}?fields=id%2Cowner%2Cis_reply%2Chide_status%2Creply_approval_status",
+                   "Bearer fixture-reader", b""),
+                  (method, f"/v1.0/{target}{route}", "Bearer fixture-writer", body)])
 
     path = reset("lost-acknowledgement")
     prepared = issue(path, publish)
