@@ -53,7 +53,7 @@ publish_receipt :: proc(s: ^Session, predecessor: st.Stamp = {}) -> st.Reason {
 		chain = s.stamp.digest, run_id = run_id, terminal = terminal}
 	want, ok := encode_receipt(data)
 	if !ok {return .Invalid}
-	if !getpath_equals(s.root_fd, s.req.root) || !receipt_recheck_binding(s) {return .Policy}
+	if !receipt_root_ok(s) || !receipt_recheck_binding(s) {return .Policy}
 	hold := Receipt_Hold{fd = -1}
 	defer if hold.fd >= 0 {close_fd(hold.fd)}
 	missing, reason := observe_receipt(s, &hold)
@@ -64,6 +64,15 @@ publish_receipt :: proc(s: ^Session, predecessor: st.Stamp = {}) -> st.Reason {
 	case .Reject: return .Policy
 	}
 	return .Policy
+}
+
+// An instance append uses the descriptor-bound runstore owner. Acknowledge
+// that same root even if its enclosing directory moved during publication.
+// The host directory, plan, selected head and destination still must match.
+@(private)
+receipt_root_ok :: proc(s: ^Session) -> bool {
+	if s.instance_parent != {} {return st.owner_bound(&s.owner, s.token) == .None}
+	return getpath_equals(s.root_fd, s.req.root)
 }
 
 // The receipt projects the validated head of an ordinary or a review run.
@@ -169,7 +178,7 @@ revalidate_receipt :: proc(s: ^Session, hold: ^Receipt_Hold) -> bool {
 	if status.reason != .None || summary.identity != s.identity || summary.revision != s.stamp.revision ||
 		summary.digest != s.stamp.digest || summary.terminal != terminal {return false}
 	dev, ino, _, _, uid, mode, root_ok := fd_meta(s.root_fd)
-	if !root_ok || ino == 0 || !dir_meta_ok(mode, uid, dev, s.device) || !getpath_equals(s.root_fd, s.req.root) ||
+	if !root_ok || ino == 0 || !dir_meta_ok(mode, uid, dev, s.device) || !receipt_root_ok(s) ||
 		!fd_acl_private(s.root_fd) || !receipt_recheck_binding(s) {return false}
 	nbuf, valid := name_buffer("receipt")
 	if !valid {return false}
@@ -250,7 +259,7 @@ publish_receipt_bytes :: proc(s: ^Session, data: []u8, hold: ^Receipt_Hold) -> s
 	if s == nil || hold == nil || !s.owner_live || len(data) == 0 || len(data) > 1024 {
 		return .Invalid
 	}
-	if !getpath_equals(s.root_fd, s.req.root) || !receipt_recheck_binding(s) {
+	if !receipt_root_ok(s) || !receipt_recheck_binding(s) {
 		return .Policy
 	}
 	for attempt in 0 ..< 256 {
@@ -290,7 +299,7 @@ publish_receipt_bytes :: proc(s: ^Session, data: []u8, hold: ^Receipt_Hold) -> s
         if !read_ok || count != len(data) {return .IO}
         for b, i in data {if readback[i] != b {return .Policy}}
         dev, ino, _, _, uid, mode, root_ok := fd_meta(s.root_fd)
-        if !root_ok || ino == 0 || !dir_meta_ok(mode, uid, dev, s.device) || !getpath_equals(s.root_fd, s.req.root) || !fd_acl_private(s.root_fd) || !receipt_recheck_binding(s) {return .Policy}
+        if !root_ok || ino == 0 || !dir_meta_ok(mode, uid, dev, s.device) || !receipt_root_ok(s) || !fd_acl_private(s.root_fd) || !receipt_recheck_binding(s) {return .Policy}
         if !file_binding_size_ok(s.host_fd, n, fd, s.device, u64(len(data))) {return .Policy}
         if !revalidate_receipt(s, hold) {return .Policy}
         if hold.fd < 0 {

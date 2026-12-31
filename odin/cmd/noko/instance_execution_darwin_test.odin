@@ -15,6 +15,7 @@ import host "../../instancehost"
 import ins "../../instances"
 import x "../../instanceexecution"
 import rh "../../runhost"
+import st "../../runstore"
 import "core:c"
 import "core:fmt"
 import "core:os"
@@ -169,6 +170,64 @@ instance_execution_cancels_the_active_run_only :: proc(t: ^testing.T) {
 	// A later session is untouched by the earlier cancellation.
 	code, why, answer = exec_run(f)
 	testing.expect(t, code == 0 && why == "" && strings.contains(answer, `"sessionId":"2"`))
+}
+
+@(private = "file")
+Exec_Root_Move :: struct {
+	t: ^testing.T,
+	root, parked, run: string,
+	before: rh.Receipt_Data,
+	calls: int,
+}
+
+@(private = "file")
+exec_move_root_after_receipt :: proc(ctx: rawptr) {
+	p := (^Exec_Root_Move)(ctx)
+	p.calls += 1
+	receipt, reason := rh.session_read(p.run, 1)
+	if !testing.expect_value(p.t, reason, st.Reason.None) {return}
+	p.before = receipt
+	root := strings.clone_to_cstring(p.root, context.temp_allocator)
+	parked := strings.clone_to_cstring(p.parked, context.temp_allocator)
+	if !testing.expect_value(p.t, posix.rename(root, parked), 0) {return}
+	testing.expect(p.t, posix.mkdir(root, {.IRUSR, .IWUSR, .IXUSR}) == .OK)
+}
+
+@(test)
+instance_execution_reopens_after_its_root_moves_at_journal_ready :: proc(t: ^testing.T) {
+	f := exec_fixture(t)
+	reloaded, failure, _ := exec_reload(f)
+	if !testing.expect(t, reloaded == 0 && failure == "") {return}
+	root := f.target.root
+	p := Exec_Root_Move{
+		t = t, root = root, parked = fmt.tprintf("%s.parked", root),
+		run = fmt.tprintf("%s/run-1", root),
+	}
+	code, why, _ := exec_run(f, "1", {ctx = &p, journaled = exec_move_root_after_receipt})
+	testing.expect_value(t, p.calls, 1)
+	testing.expect(t, code == 1 && why == "Indeterminate")
+
+	// Removing the empty replacement also proves it received no run data.
+	root_path := strings.clone_to_cstring(root, context.temp_allocator)
+	parked_path := strings.clone_to_cstring(p.parked, context.temp_allocator)
+	if !testing.expect(t, posix.rmdir(root_path) == .OK && posix.rename(parked_path, root_path) == 0) {return}
+	history_code, history_why, rows := exec_history(f)
+	testing.expect(t, history_code == 0 && history_why == "")
+	testing.expect_value(t, rows, `[{"sessionId":"1","status":"running","exitCode":null,"reason":null}]` + "\n")
+	after, reason := rh.session_read(p.run, 1)
+	testing.expect_value(t, reason, st.Reason.None)
+	testing.expect_value(t, after, p.before)
+	page, page_reason := rh.session_events(p.run, 1, p.before.revision, 1)
+	testing.expect_value(t, page_reason, st.Reason.None)
+	testing.expect(t, page.count == 0 && !page.has_more && page.next_after == p.before.revision)
+	_, retry_why, _ := exec_run(f)
+	testing.expect_value(t, retry_why, "Busy")
+	cancel_code, cancel_why, _ := exec_command(f, "cancel",
+		{"--identity", "nightly", "--if-revision", "1", "--session", "1", "--reason", "operator stop"})
+	testing.expect(t, cancel_code == 0 && cancel_why == "")
+	history_code, history_why, rows = exec_history(f)
+	testing.expect(t, history_code == 0 && history_why == "")
+	testing.expect_value(t, rows, `[{"sessionId":"1","status":"cancelled","exitCode":1,"reason":"operator stop"}]` + "\n")
 }
 
 @(test)

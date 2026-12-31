@@ -294,7 +294,8 @@ visit_owned :: proc(ctx: rawptr, p: ^ins.Key_View) -> ins.Change {
 			return {}
 		}
 		t := c.target
-		terminal := rh.pinned_terminal(call.run_root, t.session, t.selected.revision, t.selected.instance)
+		terminal := rh.pinned_terminal(call.run_root, t.session, t.selected.revision, t.selected.instance,
+			{call.pin.device, call.pin.inode})
 		phase, confirmed := end_phase(terminal.end)
 		if (call.request.op == .Settle && (!confirmed || phase != call.request.outcome || terminal != call.terminal)) ||
 		   (call.request.op == .Abandon && terminal.end != .Unstarted) {
@@ -354,7 +355,8 @@ end_phase :: proc(end: rh.Pinned_End) -> (x.Phase, bool) {
 abandon :: proc(call: ^Run_Call, root, why: string) {
 	record := call.result.record
 	if !root_matches(call.target.root, call.pin) ||
-	   rh.pinned_observe(root, record.session, record.selected.revision, record.selected.instance) != .Unstarted {
+	   rh.pinned_terminal(root, record.session, record.selected.revision, record.selected.instance,
+		{call.pin.device, call.pin.inode}).end != .Unstarted {
 		call.result.failure = "Indeterminate"
 		return
 	}
@@ -418,11 +420,13 @@ drive :: proc(call: ^Run_Call, agent: Drive_Agent = nil) {
 	}
 	end: rh.Pinned_End
 	why := "IO"
+	parent := rh.Instance_Root_Pin{call.pin.device, call.pin.inode}
 	if agent != nil {
 		end, why = agent(call.fit_ctx, call.target.root, root, record, call.source)
 	} else {
 		end = rh.pinned_execute({
 			root = root, run_id = record.session, source = call.source,
+			parent = parent,
 			revision = record.selected.revision, instance = record.selected.instance,
 			ctx = call.hooks.ctx, journaled = call.hooks.journaled,
 		}, context.allocator)
@@ -436,7 +440,7 @@ drive :: proc(call: ^Run_Call, agent: Drive_Agent = nil) {
 		return
 	}
 	if call.hooks.before != nil {call.hooks.before(call.hooks.ctx, .Terminal)}
-	terminal := rh.pinned_terminal(root, record.session, record.selected.revision, record.selected.instance)
+	terminal := rh.pinned_terminal(root, record.session, record.selected.revision, record.selected.instance, parent)
 	phase, confirmed := end_phase(terminal.end)
 	if !confirmed {
 		call.result.failure = "Indeterminate"

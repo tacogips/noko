@@ -52,6 +52,7 @@ Session :: struct {
 	owner:       st.Owner,
 	token:       u64,
 	owner_live:  bool,
+	instance_parent: Instance_Root_Pin,
 	root_fd:     i32,
 	host_fd:     i32,
 	device:      u64,
@@ -322,6 +323,7 @@ execute_with_host :: proc(
 	req: Request, platform: Platform, cat: ^Catalog_Host, a: mem.Allocator, out: ^Report,
 	guard: ^Control_Guard, observer := false, typed: ^Http_Input = nil, expected: Maybe(u64) = nil,
 	call: ^Call_Frame = nil, effective: ^Effective_Launch = nil, mixed_launch: ^Launch_Run = nil,
+	instance_parent: Instance_Root_Pin = {},
 ) -> int {
 	out^ = {}
 	out.kind = .None
@@ -348,6 +350,7 @@ execute_with_host :: proc(
 	s.typed = typed
 	s.effective_values = effective
 	s.mixed_launch = mixed_launch
+	s.instance_parent = instance_parent
 	if call != nil {s.calls = {tree = call.tree, frame = call}}
 	s.expected = expected
 	s.root_fd = -1
@@ -811,7 +814,7 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	s.authority = need
 	s.calls.granted = plan.calls > 0
 	// Walk the root and arm signals before creating anything durable.
-	root_fd, device, inode, wreason := walk_root(req.root)
+	root_fd, device, inode, wreason := walk_instance_root(req.root, s.instance_parent)
 	if wreason != .None {
 		set_store_error(out, wreason, .Acquire)
 		return
@@ -1161,7 +1164,7 @@ structural :: proc(s: ^Session, out: ^Report, code: string) {
 @(private)
 execute_reopen :: proc(s: ^Session, out: ^Report, existing_only := false) {
 	req := s.req
-	root_fd, device, inode, wreason := walk_root(req.root)
+	root_fd, device, inode, wreason := walk_instance_root(req.root, s.instance_parent)
 	if wreason != .None {
 		set_store_error(out, wreason, .Acquire)
 		return

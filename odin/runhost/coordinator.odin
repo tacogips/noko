@@ -163,6 +163,12 @@ fail_store :: proc(s: ^Session, reason: st.Reason, phase: st.Phase) -> Adv {
 do_append :: proc(
 	s: ^Session, sample: rs.Sample, command: rs.Command, record: rs.Record,
 ) -> (Adv, st.Commit_Result) {
+	// Keep the last acknowledged cursor when an instance store moves.
+	// If the move races an append already in flight, receipt publication
+	// still acknowledges that append under the original owner.
+	if s.instance_parent != {} && !instance_root_current(s) {
+		return fail_store(s, .Ownership_Lost, .Validate), {}
+	}
 	// The prompt repair version pairs every record with its receipt.
 	if s.prompt != nil {
 		return prompt_do_append(s, sample, command, record)

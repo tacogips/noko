@@ -15,6 +15,7 @@ import "core:mem"
 
 Pinned_Run :: struct {
 	root:               string,
+	parent:             Instance_Root_Pin,
 	run_id:             u64,
 	source:             []u8, // borrowed for the call
 	revision, instance: [32]u8,
@@ -23,6 +24,12 @@ Pinned_Run :: struct {
 	// before any dispatch.
 	journaled:          proc(ctx: rawptr),
 	live:               Launch_Live_Proc, // optional foreground custody check
+}
+
+// The private instance store that owns a per-session root. A zero value is
+// for callers that supply a standalone run root.
+Instance_Root_Pin :: struct {
+	device, inode: u64,
 }
 
 // What the saved state of one run confirms.
@@ -123,14 +130,14 @@ pinned_execute :: proc(run: Pinned_Run, a: mem.Allocator) -> Pinned_End {
 	req := Request{op = .Run, verb = operation_name(.Run), root = run.root, run_id = run.run_id,
 		file = "selected", max_steps = fr.MAX_BUDGET, deadline_ms = fr.DEFAULT_DEADLINE_MS}
 	out: Report
-	_ = execute(req, platform, a, &out)
-	return pinned_observe(run.root, run.run_id, run.revision, run.instance)
+	_ = execute_with_host(req, platform, nil, a, &out, nil, instance_parent = run.parent)
+	return pinned_terminal(run.root, run.run_id, run.revision, run.instance, run.parent).end
 }
 
 // True when the journal directory of the run certainly or possibly exists.
 @(private)
-pinned_journal :: proc(root: string, run_id: u64) -> (exists, uncertain: bool) {
-	root_fd, _, _, reason := walk_root(root)
+pinned_journal :: proc(root: string, run_id: u64, parent: Instance_Root_Pin = {}) -> (exists, uncertain: bool) {
+	root_fd, _, _, reason := walk_instance_root(root, parent)
 	if reason == .Missing { return false, false }
 	if reason != .None { return false, true }
 	defer close_fd(root_fd)
@@ -139,8 +146,8 @@ pinned_journal :: proc(root: string, run_id: u64) -> (exists, uncertain: bool) {
 }
 
 // True only when the journal directory certainly exists.
-pinned_journaled :: proc(root: string, run_id: u64) -> bool {
-	exists, uncertain := pinned_journal(root, run_id)
+pinned_journaled :: proc(root: string, run_id: u64, parent: Instance_Root_Pin = {}) -> bool {
+	exists, uncertain := pinned_journal(root, run_id, parent)
 	return exists && !uncertain
 }
 
@@ -166,15 +173,15 @@ pinned_end :: proc(cause: rs.Cause) -> Pinned_End {
 // Read only. A terminal answer needs the receipt, the journal head and chain,
 // the definition digest and the plan instance pin to agree. One confirmed read
 // answers all of it, so a caller needs no second read for the receipt facts.
-pinned_terminal :: proc(root: string, run_id: u64, revision, instance: [32]u8) -> Pinned_Terminal {
-	return pinned_confirm(root, run_id, {revision, instance}, nil, nil)
+pinned_terminal :: proc(root: string, run_id: u64, revision, instance: [32]u8, parent: Instance_Root_Pin = {}) -> Pinned_Terminal {
+	return pinned_confirm(root, run_id, {revision, instance}, nil, nil, parent = parent)
 }
 
 // The observer sees each frame of the one confirmed walk, as in session_read.
 @(private)
-pinned_confirm :: proc(root: string, run_id: u64, pin: Plan_Pin, observe: st.Observer, observe_ctx: rawptr, why: ^st.Reason = nil) -> Pinned_Terminal {
+pinned_confirm :: proc(root: string, run_id: u64, pin: Plan_Pin, observe: st.Observer, observe_ctx: rawptr, why: ^st.Reason = nil, parent: Instance_Root_Pin = {}) -> Pinned_Terminal {
 	if why != nil {why^ = .None}
-	exists, uncertain := pinned_journal(root, run_id)
+	exists, uncertain := pinned_journal(root, run_id, parent)
 	if uncertain {
 		if why != nil {why^ = .IO}
 		return {end = .Unconfirmed}
@@ -183,7 +190,7 @@ pinned_confirm :: proc(root: string, run_id: u64, pin: Plan_Pin, observe: st.Obs
 		if why != nil {why^ = .Missing}
 		return {end = .Unstarted}
 	}
-	receipt, reason := session_read_observed(root, run_id, observe, observe_ctx)
+	receipt, reason := session_read_observed(root, run_id, observe, observe_ctx, instance_parent = parent)
 	if reason != .None {
 		if why != nil {why^ = .Bad_Result if reason == .Missing else reason}
 		return {end = .Unconfirmed}
@@ -216,17 +223,17 @@ pinned_cancel :: proc(root: string, run_id: u64, a: mem.Allocator) -> Pinned_Can
 // and are compared with the binding under the owner and before the busy
 // marker, so a run of another definition or instance under the same id is
 // left untouched.
-pinned_cancel_checked :: proc(root: string, run_id: u64, revision, instance: [32]u8, a: mem.Allocator) -> Pinned_Cancel {
-	return cancel_request(root, run_id, Plan_Pin{revision, instance}, native_platform(), a)
+pinned_cancel_checked :: proc(root: string, run_id: u64, revision, instance: [32]u8, a: mem.Allocator, parent: Instance_Root_Pin = {}) -> Pinned_Cancel {
+	return cancel_request(root, run_id, Plan_Pin{revision, instance}, native_platform(), a, parent)
 }
 
 @(private)
-cancel_request :: proc(root: string, run_id: u64, selected: Maybe(Plan_Pin), platform: Platform, a: mem.Allocator) -> Pinned_Cancel {
-	exists, uncertain := pinned_journal(root, run_id)
+cancel_request :: proc(root: string, run_id: u64, selected: Maybe(Plan_Pin), platform: Platform, a: mem.Allocator, parent: Instance_Root_Pin = {}) -> Pinned_Cancel {
+	exists, uncertain := pinned_journal(root, run_id, parent)
 	if uncertain || !exists { return .Unavailable }
 	req := Request{op = .Cancel, verb = operation_name(.Cancel), root = root, run_id = run_id, selected = selected}
 	out: Report
-	_ = execute(req, platform, a, &out)
+	_ = execute_with_host(req, platform, nil, a, &out, nil, instance_parent = parent)
 	#partial switch out.kind {
 	case .Pending_Cancel: return .Requested
 	case .View_Report: return .Settled if out.view.has_terminal else .Failed

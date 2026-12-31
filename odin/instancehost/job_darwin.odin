@@ -155,15 +155,16 @@ visit_cancel :: proc(ctx: rawptr, p: ^ins.Key_View) -> ins.Change {
 	buf: [PATH_CAP]u8
 	root := session_path(buf[:], call.root, wanted.session)
 	if root == "" {return {}}
+	parent := rh.Instance_Root_Pin{call.proposal.subject.root.device, call.proposal.subject.root.inode}
 	d := x.decide(c, {op = .Cancel, session = wanted.session, expected = wanted.revision,
-		journaled = rh.pinned_journaled(root, wanted.session)})
+		journaled = rh.pinned_journaled(root, wanted.session, parent)})
 	if d.reason != .None {return {}}
 	change := ins.Change{effect = d.effect, record = d.record, set_reason = d.first}
 	change.reason, _ = ins.text_make("application quit")
-	switch rh.pinned_cancel_checked(root, wanted.session, wanted.selected.revision, wanted.selected.instance, context.allocator) {
+	switch rh.pinned_cancel_checked(root, wanted.session, wanted.selected.revision, wanted.selected.instance, context.allocator, parent) {
 	case .Requested: return change
 	case .Settled:
-		terminal := rh.pinned_terminal(root, wanted.session, wanted.selected.revision, wanted.selected.instance)
+		terminal := rh.pinned_terminal(root, wanted.session, wanted.selected.revision, wanted.selected.instance, parent)
 		phase, confirmed := end_phase(terminal.end)
 		if confirmed {
 			change.effect, change.record.phase = .Update, phase

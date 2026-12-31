@@ -371,6 +371,31 @@ walk_root :: proc(root: string) -> (fd: i32, device: u64, inode: u64, reason: st
 	return walk_root_releasing(root, {})
 }
 
+// Check the parent of the opened directory, so a concurrent path replacement
+// cannot redirect a pinned instance run or cancellation to the new store.
+@(private)
+walk_instance_root :: proc(root: string, parent: Instance_Root_Pin) -> (i32, u64, u64, st.Reason) {
+	fd, device, inode, reason := walk_root(root)
+	if reason != .None || parent == {} {return fd, device, inode, reason}
+	info: posix.stat_t
+	if posix.fstatat(posix.FD(fd), "..", &info, {.SYMLINK_NOFOLLOW}) == .OK &&
+	   u64(u32(info.st_dev)) == parent.device && u64(info.st_ino) == parent.inode {
+		return fd, device, inode, .None
+	}
+	if posix.close(posix.FD(fd)) != .OK {return -1, 0, 0, .IO}
+	return -1, 0, 0, .Ownership_Lost
+}
+
+@(private)
+instance_root_current :: proc(s: ^Session) -> bool {
+	path: [1024]u8
+	if len(s.req.root) >= len(path) || !getpath_equals(s.root_fd, s.req.root) {return false}
+	copy(path[:], s.req.root)
+	info: posix.stat_t
+	return posix.lstat(cstring(&path[0]), &info) == .OK &&
+		u64(u32(info.st_dev)) == s.device && u64(info.st_ino) == s.inode
+}
+
 // walk_root with every close of the walk observed by probe.
 @(private)
 walk_root_releasing :: proc(root: string, probe: st.Release_Probe) -> (fd: i32, device: u64, inode: u64, reason: st.Reason) {

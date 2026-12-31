@@ -90,6 +90,63 @@ pin_cancel :: proc(f: Pin_Store, pin: Plan_Pin, platform: Platform) -> Pinned_Ca
 	return cancel_request(f.root, PIN_RUN, pin, platform, context.allocator)
 }
 
+@(private = "file")
+Instance_Receipt_Move :: struct {
+	parent, parked: cstring,
+	moved, replaced: bool,
+}
+
+@(private = "file")
+move_before_instance_receipt :: proc(ctx: rawptr, point: Barrier_Point) {
+	if point != .Before_Initial_Receipt {return}
+	move := (^Instance_Receipt_Move)(ctx)
+	move.moved = posix.rename(move.parent, move.parked) == 0
+	if move.moved {
+		move.replaced = posix.mkdir(move.parent, {.IRUSR, .IWUSR, .IXUSR}) == .OK
+	}
+}
+
+@(test)
+instance_initial_receipt_follows_the_selected_journal_when_parent_moves :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	buf: [posix.PATH_MAX + 1]u8
+	parent := fixture_store(t, &buf, "/rh-receipt-move-XXXXXX")
+	run := strings.concatenate({parent, "/run-77"}, context.temp_allocator)
+	run_path := strings.clone_to_cstring(run, context.temp_allocator)
+	if !testing.expect(t, posix.mkdir(run_path, {.IRUSR, .IWUSR, .IXUSR}) == .OK) {return}
+	move := Instance_Receipt_Move{
+		parent = strings.clone_to_cstring(parent, context.temp_allocator),
+		parked = strings.clone_to_cstring(strings.concatenate({parent, ".parked"}, context.temp_allocator), context.temp_allocator),
+	}
+	info: posix.stat_t
+	if !testing.expect(t, posix.lstat(move.parent, &info) == .OK) {return}
+	pin := Instance_Root_Pin{u64(u32(info.st_dev)), u64(info.st_ino)}
+	req, kind := parse_request("run", {"--store", run, "--run-id", "77", "wf.json"})
+	if !testing.expect_value(t, kind, Parse_Kind.Ok) {return}
+	platform := pin_quiet(&move)
+	platform.snapshot = bar_snapshot
+	platform.barrier = move_before_instance_receipt
+	out: Report
+	code := execute_with_host(req, platform, nil, context.allocator, &out, nil, instance_parent = pin)
+	testing.expect(t, code == 1 && report_code(&out) == "ownership_lost_validate")
+	if !testing.expect(t, move.moved && move.replaced) {return}
+	if !testing.expect(t, posix.lstat(move.parent, &info) == .OK) {return}
+	replacement := Instance_Root_Pin{u64(u32(info.st_dev)), u64(info.st_ino)}
+	if !testing.expect(t, posix.rmdir(move.parent) == .OK && posix.rename(move.parked, move.parent) == 0) {return}
+	receipt, reason := session_read(run, PIN_RUN)
+	if !testing.expect_value(t, reason, st.Reason.None) {return}
+	testing.expect(t, receipt.revision == 1 && receipt.terminal.cause == .None)
+	source := bar_snapshot(nil, "", context.temp_allocator)
+	if !testing.expect_value(t, source.status, fr.Snapshot_Status.Ok) {return}
+	revision, instance, ok := pinned_digests(source.bytes, context.temp_allocator)
+	if !testing.expect(t, ok) {return}
+	testing.expect_value(t, pinned_cancel_checked(run, PIN_RUN, revision, instance, context.allocator, replacement),
+		Pinned_Cancel.Unavailable)
+	after, read := session_read(run, PIN_RUN)
+	testing.expect_value(t, read, st.Reason.None)
+	testing.expect_value(t, after, receipt)
+}
+
 // The pins that name another plan under the same run id.
 @(private = "file")
 other_pins :: proc(f: Pin_Store) -> [2]Plan_Pin {

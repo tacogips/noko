@@ -283,9 +283,9 @@ when ODIN_TEST {
 // The one confirmed read. The optional observer is private and synchronous. It
 // sees each validated frame and its data counts only when this returns None.
 @(private)
-session_read_observed :: proc(root: string, id: u64, observe: st.Observer, observe_ctx: rawptr, typed := false, allow_catalog := false, exact_catalog: ^Desktop_Catalog_Pin = nil) -> (projection: Receipt_Data, reason: st.Reason) {
+session_read_observed :: proc(root: string, id: u64, observe: st.Observer, observe_ctx: rawptr, typed := false, allow_catalog := false, exact_catalog: ^Desktop_Catalog_Pin = nil, instance_parent: Instance_Root_Pin = {}) -> (projection: Receipt_Data, reason: st.Reason) {
  if id == 0 {return {}, .Invalid}
- root_fd, device, inode, rr := walk_root(root)
+ root_fd, device, inode, rr := walk_instance_root(root, instance_parent)
  if rr != .None {return {}, rr}
  defer close_fd(root_fd)
  if exact_catalog != nil && (exact_catalog.device != device || exact_catalog.inode != inode) {return {}, .Identity_Mismatch}
