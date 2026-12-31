@@ -196,7 +196,10 @@ within its format cap for that change, then compare native vectors.
 
 ## Phase 2 · Only after coordinator acceptance
 
-Use `tests/deskproof/replay/` as an external Odin consumer. Decode inputs
+Use `tests/deskproof/replay/` as an external Odin consumer. Follow
+`odin/appscreens/fence/replay/main.odin` for an argv-driven program with
+its own strict ITF decoder using `core:encoding/json`. Reject malformed
+rows before dispatch. Decode inputs
 only, compare init and every post-state, refusal, counters and exact effect.
 Use directed traces for every witness plus seeded ITF. Never drive effects
 from expected fields. Use the following production boundaries.
@@ -204,11 +207,8 @@ from expected fields. Use the following production boundaries.
 * Call `appservice.desktop_owner_open/observe/select/deliver/stop/close`
   (full `desktop_owner_` prefix), `desktopjobs.offer_publish/take/invalidate`,
   `launch/stop/snapshot`, `instanceexecution.cohort_add/decide_overlap/decide`.
-  Use private Darwin tests only for inaccessible cuts. In `appservice` drive
-  `poll_owner/update_selection` at exhaustion with a private home. In
-  `appscreens/instances` perturb one frozen review field at a time before
-  `desktop_authorize` (desktop_reader_darwin.odin:258–283), require Stale
-  and zero launches. In `desktopjobs` use real workerhost socket pairs,
+  Use the private Darwin fixtures below only for inaccessible cuts.
+  In `desktopjobs` use real workerhost socket pairs,
   slot files, sync/ack hooks and `slot_messages/child_barrier/slot_recover`.
   Pair with the existing driver through `instancehost.visit_reserve` and
   `run_darwin.odin:382–420` for actual store writes. Check persisted bytes,
@@ -243,45 +243,127 @@ from expected fields. Use the following production boundaries.
   open for the command owner to bind desired at grant construction. Never
   normalize replay input or relax grant equality to obtain a pass.
 
+### Private Darwin fixtures
+
+Follow `tests/catalog_lifecycle/check.py:557–566`. Keep one standalone
+`*_darwin_test.odin` fixture per owner under `tests/deskproof/private/<owner>/`
+with the production package name. For each run copy the current `odin/`
+tree into private scratch preserving relative paths, excluding existing
+`*_test.odin`, proofs, binaries and Raven output. Resolve pinned vendor
+imports read-only as in that precedent. Add the fixture only to its copied
+package. Verify production source bytes against the checkout before and
+after execution. No production edits, exported hooks or test declarations
+in the original packages. Keep the public replay against the checkout.
+
+Run `odin test` on each staged package separately with `-vet -o:none`,
+`-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1`
+and a distinct `-out:` under the run's Raven output. Require exit zero,
+one completed test per fixture and every Phase 2 case and observation
+assigned to that owner. Record fixture and source digests and reject
+missing cases. Keep the original suites intact. Both the source declaration
+count (`tests/app_shell/harness_test.py:test_counts`) and the first-run
+summary (`tests/app_shell/harness.py`) must remain 18 for `appservice`
+in `verify:app-shell` and 26 for `appscreens/instances` in
+`verify:app-instances`. Leave the harness, mutation runs and mise rows unchanged.
+
+* In `appservice` elect with a private HOME and no activation thread.
+  Under the selection lock set generation to max(u64) and use `set_stamp`
+  to publish the matching generation in memory. Require `update_selection`
+  to retain the unchanged selection and `poll_owner` to publish a readable
+  matching ready record. In separate cases populate and confirm a live
+  pending or accepted request under the state lock, then release that lock.
+  Change the private profile selection and require `update_selection` to
+  return false, zero the stamp, clear pending and accepted and never wrap. Drive
+  `poll_owner` under the same lock and require ready retirement and no reply
+  or delivery. Close the owner after releasing the lock.
+* In `appscreens/instances` (package `instances_screen`) use a real private
+  target and fresh successful `desktop_preview` for each case. Hold target,
+  payload and stamp stable. Supply counting selection and launch callbacks
+  with no external effects. Require an unchanged affirmative control to
+  reach launch once. Perturb one frozen `local.Review` field at a time
+  before `desktop_authorize` (desktop_reader_darwin.odin:258–283). Require
+  Stale and zero launches for comparison mismatches. Check the recomputed
+  preview succeeds and differs before claiming this branch. Mode also
+  drives preview. Test invalid requests separately with their specified
+  refusal and zero launches. They cannot replace a Stale witness.
+  Check deferred offer invalidation, cleared
+  review, preview ID and payload after each authorization.
+* Stage the socket and recovery cuts in `desktopjobs` and intermediate
+  save, observation, unlink and codec cuts in `desktopdelivery/local`
+  (package `deliverylocal`) by the same method.
+
 ## Coordinator evidence
 
 On each machine change update its transitions, witnesses and replay mapping
-together. For project registration group the six models with verify [safe],
-the listed refute names per module and one replay selecting all six. Declare
-inputs [] only for a trace-only consumer. Explicit step mutants stay direct.
-Keep simulation seed separate from refutation as in the reference manifests.
-Use one compatible project selection per phase under the reviewed dispatcher.
-Inventory with `raven verify --list tests/deskproof`, reconcile dependencies
-and variants, then `raven verify --jobs 1 tests/deskproof` for grouped parts.
-There is currently no deskproof group in `scripts/migration/formal_gates.py`.
-Do not invent a gate or edit scheduling. For uncovered operations only,
-prefix the following with `python3 -B scripts/migration/formal.py`.
+together. Leave root configuration, dispatch, scheduling and all existing
+gates unchanged. There is no deskproof group. The coordinator's stage 4
+`formal.py group test` selects `.`. Give each file a module matching its
+stem and conventional `init`, `step`, `safe` so default discovery can
+simulate it and run its named witnesses. Expect one model part per file.
+Add no deskproof manifest entries or exclusions. In particular,
+`formal_group.py:config_at` rejects verify, refute and engine keys even
+for unrelated groups. Project simulation cannot discharge the searches.
 
-* `raven quint check MODEL`, Rust `quint run MODEL --backend rust --invariant safe --max-samples 1000 --max-steps 60 --seed 12345` and directed
-  `quint test MODEL --backend rust --match '_run$' --seed 12345` before verification.
-  For direct trace production append `--n-traces 1000 --out-itf "$dir/random-{seq}.itf.json"`
-  to run and `--out-itf "$dir/{test}.itf.json"` to test in fresh per-model
-  directories. Require every named run and count. Preserve all existing
-  sample counts, seeds, depths, negatives and replays separately.
-* After `raven veil install --check` reports ready, use automatic
-  `raven quint verify MODEL --invariant safe` with definedness and exhaustive
-  reachability. Use `raven quint refute MODEL NAME` per control, adding
-  `--step MUTANT` for faulty steps against safe. Require actual violations,
-  Rust first (20000 × 60, seed 42), then automatic Veil if needed.
-  Exit 0 means holds for verify or violated for refute, 1 opposite, 2
-  configuration error, 3 no verdict. Missing engine leaves the gate open.
+The offline executable reads private stores and uses sockets. Keep it
+outside project replay discovery by using the self-decoding precedent
+above, without a quint-odin import, decoder manifest or replay registration
+(`.riela/reference/raven.md:418–421`). Never claim empty runtime inputs.
+The coordinator must reconcile the dispatcher's stage 4 listing against
+the existing inventory plus the new model parts. Any unresolved item,
+unexpected build or replay, or missing declared inputs blocks integration.
+This checkout lacks the coordinator's root `raven.json` required by
+`config_at` for `.`. That prerequisite remains open. Do not supply a
+partial manifest. Any future minimized ITF regression also needs a reviewed
+positive route and complete runtime inputs before project integration.
 
-Two heavy jobs globally, long jobs last, 180 s per search. Never repeat a
-timeout. Retry a system kill once alone. Only one individually justified
-model after native no verdict may use Java with teardown. Record complete
+For **each** Phase 1 file use only the following individual invocations,
+from the checkout root. Substitute its path for MODEL and use separate
+fresh random and directed directories per model under `.raven`. Stop on
+any unsuccessful operation. Repeat the NAME line for every named negative
+in that module and the MUTANT line for each of the four handoff mutations.
+
+```sh
+python3 -B scripts/migration/formal.py raven quint check MODEL
+python3 -B scripts/migration/formal.py quint run MODEL --backend rust --invariant safe --max-samples 1000 --max-steps 60 --seed 12345 --n-traces 1000 --out-itf "$random/{seq}.itf.json"
+python3 -B scripts/migration/formal.py quint test MODEL --backend rust --match '_run$' --seed 12345 --out-itf "$directed/{test}.itf.json"
+python3 -B scripts/migration/formal.py raven quint verify MODEL --invariant safe
+python3 -B scripts/migration/formal.py raven quint refute MODEL NAME
+python3 -B scripts/migration/formal.py raven quint refute MODEL safe --step MUTANT
+```
+
+Before searches compare the exact witness filenames and 1000 random
+products to the expected inventory, requiring regular nonempty files as
+in `tests/app_shell/check.py:traces_of`. Preserve all existing sample counts,
+seeds, depths, negatives and replays separately. The wrapper's
+`ensure_ready` requires `raven veil install --check` to report ready before
+executing searches. Require definedness and exhaustive reachability for
+safe, and actual violations for refutations (Rust first, 20000 × 60,
+seed 42, then automatic Veil if needed). Exit 0 means holds for verify or
+violated for refute, 1 opposite, 2 configuration error, 3 no verdict.
+Missing engine leaves the gate open.
+
+Keep the wrapper's shared budget, search history, verdict checks and
+`result.json` manifests. Two heavy jobs globally, long jobs last, 180 s
+per search. A timeout (124) gives no verdict. Never repeat it at unchanged
+limits. Leave the single isolated system-kill retry to the wrapper.
+No direct project commands or engine overrides. Any exceptional Java
+request remains open for separate coordinator review of one named model
+after native no verdict, with recorded reason and teardown. Record complete
 log path, final exit, engine, states, bounds, seed, witness, commit, Raven
 pin, tools, options and transitive inputs. Reuse intact matching passes
-only. Key replay separately on current consumer and traces. Keep binaries
+only, respecting mandatory fresh runs. In Phase 2 the coordinator runs
+the native executable separately in a shared heavy slot with each model's
+exact directed and random trace paths, checking file and step totals.
+Key replay separately on current consumer, production dependencies, build
+options, tools, fixture inputs and trace digests. Require complete logs
+and final exits for every process including native fixtures. Keep binaries
 and generated traces under `.raven`, minimized failing regressions under
 tests. No skips or simulation-only acceptance.
 
-Resolve the checkout build root before changing HOME. Use private run
-directories for HOME and all temp variables, offline fixtures, no visible
+Resolve `root=$(python3 -B scripts/odin_paths.py)` before changing HOME.
+Use `mktemp -d "$root/run.XXXXXXXX"` for private scratch, set TMPDIR, TMP
+and TEMP there and give each native case a fresh private HOME inside it.
+Use synthetic offline fixtures without credentials, providers or a visible
 desktop. Borrow rows for one step, check allocations, move owners once,
 join before freeing callback storage, close descriptors, reap children and
 clean only that run. Coordinator retains package/importer checks, vet,
