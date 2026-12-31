@@ -2,10 +2,12 @@ package main
 
 import "core:crypto/cert_store"
 import "core:fmt"
+import "core:encoding/hex"
 import "core:mem"
 import "core:os"
 import "core:strconv"
 import "core:strings"
+import "core:slice"
 import "core:sys/posix"
 import "core:time"
 import auth "../../../../odin/connectors/auth"
@@ -23,28 +25,95 @@ fail :: proc(message: string) -> ! {
 }
 
 live :: proc(_: rawptr) -> bool {return true}
-now :: proc(_: rawptr) -> i64 {return 1000}
+fixture_now: i64 = 1000
+fixture_fault: string
+fixture_closed_sink: bool
+
+now :: proc(_: rawptr) -> i64 {return fixture_now}
+
+cut :: proc(_: rawptr, at: soc.Fault, ordinal: u32) -> bool {
+	name, _, phase := strings.partition(fixture_fault, "@")
+	which, ok := strconv.parse_u64(phase, 10)
+	if !ok || which != u64(ordinal) {return true}
+	switch at {
+	case .Before_Consume: return name != "Before_Consume"
+	case .After_Consume: return name != "After_Consume"
+	case .After_Action_Claim: return name != "After_Action_Claim"
+	case .After_Phase_Claim: return name != "After_Phase_Claim"
+	case .Before_Wire: return name != "Before_Wire"
+	case .After_Wire: return name != "After_Wire"
+	case .Before_Receipt: return name != "Before_Receipt"
+	case .After_Receipt: return name != "After_Receipt"
+	case .Before_Resolution: return name != "Before_Resolution"
+	case .After_Resolution: return name != "After_Resolution"
+	}
+	return true
+}
+
+FIXTURE_OAUTH1 :: "fixture:synthetic-consumer-secret:synthetic-user-token:synthetic-user-secret"
 
 verify :: proc(_: rawptr, expected: sa.Identity, kind: sa.Credential_Kind,
                access: secret.Secret, expires: i64) -> bool {
-	return expected.issuer == "https://api.x.com" && expected.subject == "9" && expected.client == "fixture" &&
-	       kind == .Bearer && expires == 2000 && secret.expose(access) == "synthetic-x"
+	if expected.subject != "9" || expected.client != "fixture" {return false}
+	switch kind {
+	case .Bearer:
+		return expected.issuer == "https://api.x.com" && expires == fixture_now + 1000 &&
+		       secret.expose(access) == "synthetic-x"
+	case .OAuth1:
+		return (expected.issuer == "https://api.twitter.com" || expected.issuer == "https://api.x.com") &&
+		       expires == 0 && secret.expose(access) == FIXTURE_OAUTH1
+	case .Application:
+		return expected.issuer == "https://api.x.com" && expires == 0 && secret.expose(access) == "synthetic-x"
+	case .Invalid, .Signing_Secret, .App_Secret, .Webhook_Secret:
+		return false
+	}
+	return false
 }
 
-setup_account :: proc(env: ^sa.Env, account: string, role: sa.Profile, rights: []sa.Right) {
-	token, allocated := secret.make_secret("synthetic-x")
+setup_account :: proc(env: ^sa.Env, account: string, role: sa.Profile, rights: []sa.Right,
+                     targets: []string = {"", "a/b"}, roots: []string = {""},
+                     origin: sa.Origin = .X, kind: sa.Credential_Kind = .Bearer) {
+	raw := FIXTURE_OAUTH1 if kind == .OAuth1 else "synthetic-x"
+	token, allocated := secret.make_secret(raw)
 	if !allocated {fail("allocate fixture token")}
 	defer secret.destroy(&token)
 	scopes := "tweet.read users.read"
-	if role == .X_Writer {scopes = "list.write tweet.read tweet.write users.read"}
-	targets := [2]string{"", "a/b"}
-	policy := sa.Policy{version = 1, profile = role, origin = .X, credential = .Bearer,
-		account = account, owner = "local", issuer = "https://api.x.com", subject = "9", client = "fixture",
-		scopes = scopes, rights = rights, targets = targets[:], roots = {""},
-		limits = {request_bytes = spec.MAX_DOCUMENT, response_bytes = 1024 * 1024 * 1024, requests = 5005, seconds = 86400}}
+	if role == .X_Writer {
+		scopes = "bookmark.write dm.write follows.write like.write list.write mute.write tweet.read tweet.write users.read"
+	} else if role == .X_App {
+		scopes = "tweet.write"
+	}
+	expiry := fixture_now + 1000 if kind == .Bearer else 0
+	issuer := "https://api.twitter.com" if origin == .Twitter else "https://api.x.com"
+	policy := sa.Policy{version = 1, profile = role, origin = origin, credential = kind,
+		account = account, owner = "local", issuer = issuer, subject = "9", client = "fixture",
+		scopes = scopes, rights = rights, targets = targets, roots = roots,
+		limits = {request_bytes = 512 * 1024 * 1024, file_bytes = 512 * 1024 * 1024,
+			response_bytes = 1024 * 1024 * 1024, requests = 5005, seconds = 86400}}
 	_, status := sa.login(env, policy, {subject = "9", scopes = scopes, client_id = "fixture",
-		access = token, expires_at = 2000}, {})
+		access = token, expires_at = expiry}, {})
 	if status != .Ok {fail("install fixture login")}
+}
+
+fixture_stream_sink :: proc(_: rawptr, selected: string) -> bool {
+	if fixture_closed_sink {return false}
+	fmt.println(selected)
+	return true
+}
+
+fixture_input :: proc(limit: int, a: mem.Allocator) -> []u8 {
+	if os.get_env("NOKO_X_DRIVER_STDIN", a) != "1" {return nil}
+	buffer, allocated := make([]u8, limit + 1, a)
+	if allocated != nil {fail("fixture stdin allocation")}
+	total := 0
+	for total < len(buffer) {
+		n, status := os.read(os.stdin, buffer[total:])
+		total += n
+		if status == .EOF || (n == 0 && status == nil) {break}
+		if status != nil {fail("fixture stdin read")}
+	}
+	if total > limit {fail("fixture stdin size")}
+	return buffer[:total]
 }
 
 main :: proc() {
@@ -53,10 +122,40 @@ main :: proc() {
 	mem.dynamic_arena_init(&scratch)
 	defer mem.dynamic_arena_destroy(&scratch)
 	a := mem.dynamic_arena_allocator(&scratch)
+	clock := os.get_env("NOKO_X_DRIVER_NOW", a)
+	if clock != "" {
+		value, valid := strconv.parse_i64(clock, 10)
+		if !valid || value < 0 || value > max(i64) - 1000 {fail("fixture clock")}
+		fixture_now = value
+	}
+	fixture_fault = os.get_env("NOKO_X_DRIVER_CUT", a)
+	fixture_closed_sink = os.get_env("NOKO_X_DRIVER_CLOSED_SINK", a) == "1"
+	install := os.args[4] == "setup" || os.args[4] == "provision"
+	saved := os.args[4] == "saved"
+	local := os.args[4] == "digest-fixture"
+	observation := os.args[4] == "observe-reader"
+	writer_graphql := os.args[4] == "writer-graphql"
 	command: x.Command
-	if os.args[4] != "setup" {
+	reader: x.Reader_Invocation
+	legacy_read := os.args[4] == "graphql" || os.args[4] == "sdk-query" || os.args[4] == "stream"
+	input := fixture_input(x.READER_SDK_BYTES if legacy_read else spec.MAX_LOCAL_INPUT, a)
+	if !install && !saved && !local && !observation {
 		parsed: bool
-		command, parsed = x.parse(os.args[4:], a)
+		if legacy_read {
+			reader, parsed = x.reader_parse(os.args[4:], input, a)
+			command = reader.command
+		} else if writer_graphql {
+			if len(os.args) < 7 || input != nil {fail("expected fixture GraphQL document and canonical grant envelope")}
+			command, parsed = x.parse_input(os.args[6:], nil, a)
+			operand, lowered := x.lower_write(os.args[5], a)
+			parsed = parsed && lowered && command.id == operand.id
+			if command.verb != .Status {
+				operand.correlation, operand.timeout_ms = command.operands.correlation, command.operands.timeout_ms
+				command.operands = operand
+			}
+		} else {
+			command, parsed = x.parse_input(os.args[4:], input, a)
+		}
 		if !parsed {
 			fmt.println(2, "Invalid", 0, false)
 			return
@@ -69,14 +168,61 @@ main :: proc() {
 	dir := posix.open(path, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
 	if dir < 0 {fail("fixture directory")}
 	defer if posix.close(dir) != .OK {fail("close fixture directory")}
+	if local {
+		digest_fixture(x.File_Root{os.args[1], dir}, os.args[5:], input, a)
+		return
+	}
 	account_path, joined := strings.concatenate({os.args[1], "/credentials"}, a)
 	if joined != nil {fail("join fixture credentials path")}
-	store, st := auth.open(account_path, os.args[4] == "setup")
+	store, st := auth.open(account_path, install)
 	if st != .Ok {fail("fixture credential store")}
 	defer auth.close(&store)
 	deadline := time.tick_add(time.tick_now(), 10*time.Second)
-	env := sa.Env{store = &store, owner = "local", catalog = x.catalog, scopes_allow = x.scopes_allow,
+	env := sa.Env{store = &store, owner = "local", catalog = x.account_catalog, scopes_allow = x.account_scopes_allow,
 		now = now, gate = {live = live, active = live, deadline = deadline}, provider = {verify = verify}}
+	if observation {
+		if len(os.args) != 6 {fail("expected fixture observation alias")}
+		record, observed := sa.observe(&env, .X_Reader, os.args[5])
+		defer auth.summary_destroy(&record)
+		if observed != .Ok {fail("observe synthetic login")}
+		login := ([16]u8)(record.login)
+		variant, encoded := hex.encode(login[:], a)
+		if encoded != nil {fail("encode login observation")}
+		fmt.println(u8(record.state), record.generation, string(variant))
+		return
+	}
+	if os.args[4] == "provision" {
+		// Explicit numeric IDs and names come from the frozen acceptance cases.
+		// Never consult discovery or infer a broader grant from the command.
+		if len(os.args) < 10 {fail("fixture provision arguments")}
+		role: sa.Profile
+		origin: sa.Origin = .X
+		kind: sa.Credential_Kind = .Bearer
+		switch os.args[6] {
+		case "reader": role = .X_Reader
+		case "writer": role = .X_Writer
+		case "writer-twitter": role, origin, kind = .X_Writer, .Twitter, .OAuth1
+		case "writer-x-oauth1": role, kind = .X_Writer, .OAuth1
+		case "legacy-upload": role, origin, kind = .X_Writer, .X_Legacy_Upload, .OAuth1
+		case "legacy-status": role, origin, kind = .X_Reader, .X_Legacy_Upload, .OAuth1
+		case "application": role, kind = .X_App, .Application
+		case: fail("fixture role")
+		}
+		targets, target_error := strings.split(os.args[7], ",", a)
+		roots, root_error := strings.split(os.args[8], ",", a)
+		if target_error != nil || root_error != nil {fail("fixture policy scope")}
+		rights, allocated := make([]sa.Right, len(os.args) - 9, a)
+		if allocated != nil {fail("fixture rights")}
+		for text, i in os.args[9:] {
+			number, _, name := strings.partition(text, ":")
+			id, valid := strconv.parse_u64(number, 10)
+			if !valid || id == 0 || id > 65535 || name == "" {fail("fixture right")}
+			rights[i] = {sa.Operation(id), name}
+		}
+		slice.sort_by(rights, proc(left, right: sa.Right) -> bool {return left.name < right.name})
+		setup_account(&env, os.args[5], role, rights, targets, roots, origin, kind)
+		return
+	}
 	if os.args[4] == "setup" {
 		if _, found := registry.find("x"); !found {
 			if !registry.register_x_family() {fail("register fixture discovery")}
@@ -99,24 +245,44 @@ main :: proc() {
 	cert_store.init(&roots)
 	defer cert_store.destroy(&roots)
 	if cert_store.append_pem(&roots, ca) != nil {fail("parse fixture CA")}
-	grants := [1]transport.Test_Grant{{host = "api.x.com", address = {127, 0, 0, 1}, port = u16(port)}}
+	grants := [3]transport.Test_Grant{
+		{host = "api.x.com", address = {127, 0, 0, 1}, port = u16(port)},
+		{host = "api.twitter.com", address = {127, 0, 0, 1}, port = u16(port)},
+		{host = "upload.twitter.com", address = {127, 0, 0, 1}, port = u16(port)},
+	}
 	setup := transport.Test_Setup{grants = grants[:], roots = &roots,
 		resolve = proc(_: rawptr, _: string, _: []transport.Address) -> int {return 0}}
 	key: soc.Digest
 	defer mem.zero_explicit(&key, size_of(key))
-	if command.verb != .Read && !x.open_key(dir, command.verb == .Plan, &key) {fail("fixture journal key")}
+	if !saved && command.verb != .Read && !x.open_key(dir, command.verb == .Plan, &key) {fail("fixture journal key")}
 	host := x.Environment{account = &env, origin = command.origin, credential = command.credential,
-		effects = {dir = dir, key = &key, test_transport = &setup, deadline = deadline, live = live, wall_seconds = now}}
+		effects = {dir = dir, key = &key, test_transport = &setup, deadline = deadline, live = live, wall_seconds = now, fault = cut}}
+	if saved {
+		run_saved(&host, os.args[5:], a)
+		return
+	}
+	invocation := x.Invocation{
+		related = command.related, files = {read = command.read_grants, create = command.create_grants},
+		deadline = deadline,
+	}
+	root := x.File_Root{os.args[1], dir}
+	if len(command.read_grants) != 0 || len(command.create_grants) != 0 {
+		invocation.files.roots = slice.from_ptr(&root, 1)
+	}
+	if len(command.related) != 0 || len(invocation.files.roots) != 0 {host.invocation = &invocation}
 	if spec.get(command.id).effect == .Stream {
-		code, result := x.stream(&host, command, nil, proc(_: rawptr, selected: string) -> bool {
-			fmt.println(selected)
-			return true
-		}, context.allocator)
+		code, result := x.stream(&host, command, nil, fixture_stream_sink, context.allocator)
 		fmt.println(code, result.count, result.reason)
 		return
 	}
 	output: [32768]u8
-	code, result := x.execute(&host, command, output[:], context.allocator)
+	code: int
+	result: soc.Outcome
+	if legacy_read {
+		code, result = x.reader_execute_invocation(&host, reader, output[:], context.allocator)
+	} else {
+		code, result = x.execute(&host, command, output[:], context.allocator)
+	}
 	fmt.println(code, result.category, result.confirmed, result.durable)
 	if result.written > 0 {
 		fmt.println(string(output[:result.written]))

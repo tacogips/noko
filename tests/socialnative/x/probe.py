@@ -3,12 +3,39 @@
 import argparse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
+import os
+import pwd
 from pathlib import Path
 import socket
 import ssl
 import subprocess
 import tempfile
+from dataclasses import dataclass
 from threading import Lock, Thread
+
+from journeys import exercise_full
+
+
+@dataclass(frozen=True)
+class Reply:
+    status: int
+    body: object
+    location: str = ""
+
+
+class TLS_Server(HTTPServer):
+    def __init__(self, tls):
+        self.tls = tls
+        super().__init__(("127.0.0.1", 0), Peer)
+
+    def get_request(self):
+        connection, address = super().get_request()
+        connection.settimeout(10)
+        try:
+            return self.tls.wrap_socket(connection, server_side=True), address
+        except OSError:
+            connection.close()
+            raise
 
 
 class Peer(BaseHTTPRequestHandler):
@@ -23,14 +50,26 @@ class Peer(BaseHTTPRequestHandler):
         pass
 
     def exchange(self):
-        body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        self.connection.settimeout(10)
+        length = int(self.headers.get("Content-Length", "0"))
+        if not 0 <= length <= 16 * 1024 * 1024:
+            self.send_error(413)
+            return
+        body = self.rfile.read(length)
         with self.server.lock:
             self.server.requests.append(
                 (self.command, self.headers["Host"], self.path, body,
                  self.headers["Authorization"])
             )
+            self.server.content_types.append(self.headers.get("Content-Type", ""))
             reply = self.server.reply
-            if self.server.pages is not None:
+            if self.server.script is not None:
+                if self.server.script:
+                    reply = self.server.script.pop(0)
+                else:
+                    self.server.unexpected += 1
+                    reply = Reply(500, {})
+            elif self.server.pages is not None:
                 reply = self.server.pages.get(self.path.split("?")[0])
         if isinstance(reply, bytes):
             self.send_response(200)
@@ -47,28 +86,73 @@ class Peer(BaseHTTPRequestHandler):
             self.connection.shutdown(socket.SHUT_RDWR)
             self.close_connection = True
             return
-        self.send_response(200)
-        payload = json.dumps(reply).encode()
+        response = reply if isinstance(reply, Reply) else Reply(200, reply)
+        self.send_response(response.status)
+        if response.location:
+            self.send_header("Location", response.location)
+        if isinstance(response.body, bytes):
+            payload = response.body
+        else:
+            payload = b"" if response.body is None else json.dumps(response.body).encode()
+        self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
 
-    do_GET = do_POST = do_DELETE = exchange
+    do_GET = do_POST = do_PUT = do_DELETE = exchange
+
+
+def isolated_run(binary, args, root, port, *, data=None, flags=None, fds=()):
+    """Always fail closed if the macOS sandbox cannot enforce loopback-only I/O."""
+    env = {"HOME": str(root), "TMPDIR": str(root), "TMP": str(root), "TEMP": str(root),
+           "PATH": "/usr/bin:/bin", "LC_ALL": "C", **(flags or {})}
+    real_home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    rules = ["(version 1)", "(allow default)", "(deny network*)", "(deny file-write*)",
+             f"(allow file-write* (subpath {json.dumps(str(root))}))",
+             '(deny mach-lookup (global-name "com.apple.securityd")'
+             ' (global-name "com.apple.securityd.xpc") (global-name "com.apple.secd"))']
+    if port:
+        rules.append(f'(allow network-outbound (remote ip "127.0.0.1:{int(port)}"))')
+    for path in (real_home / ".noko", real_home / "Library/Keychains", Path("/Library/Keychains")):
+        rules.append(f"(deny file-read* (subpath {json.dumps(str(path))}))")
+    command = ["/usr/bin/sandbox-exec", "-p", "\n".join(rules), binary, *map(str, args)]
+    return subprocess.run(command, cwd=root, env=env, pass_fds=fds, input=data or b"",
+                          capture_output=True, timeout=20, check=False)
+
+
+def driver_call(driver, session, cert, peer, *args, data=None, now=None, fault=None, digest_variant=None, closed=False):
+    flags = {}
+    if data is not None:
+        flags["NOKO_X_DRIVER_STDIN"] = "1"
+    if now is not None:
+        flags["NOKO_X_DRIVER_NOW"] = str(now)
+    if fault is not None:
+        flags["NOKO_X_DRIVER_CUT"] = fault
+    if digest_variant is not None:
+        flags["NOKO_X_DRIVER_DIGEST_VARIANT"] = digest_variant
+    if closed:
+        flags["NOKO_X_DRIVER_CLOSED_SINK"] = "1"
+    got = isolated_run(driver, (session, cert, peer.server_port, *args), session, peer.server_port,
+                       data=data, flags=flags)
+    assert got.returncode == 0, ("driver process", args[0], got.returncode)
+    assert not got.stderr, ("driver diagnostic", args[0])
+    assert not any(secret in got.stdout for secret in
+                   (b"synthetic-x", b"synthetic-consumer-secret", b"synthetic-user-token",
+                    b"synthetic-user-secret")), ("credential echo", args[0])
+    return got.stdout.decode().splitlines()
 
 
 def exercise(driver, session, cert, peer):
     def invoke(*args):
-        return subprocess.run(
-            [driver, str(session), str(cert), str(peer.server_port), *args],
-            check=True, capture_output=True, text=True, timeout=15,
-        ).stdout.splitlines()
+        return driver_call(driver, session, cert, peer, *args)
 
     def wire():
         with peer.lock:
             result = peer.requests[:]
             peer.requests.clear()
+            peer.content_types.clear()
         assert all(host == "api.x.com" and token == "Bearer synthetic-x"
-                   for _, host, _, _, token in result), result
+                   for _, host, _, _, token in result), "actor audience or credential"
         return [(method, path, body) for method, _, path, body, _ in result]
 
     def reply(value):
@@ -171,29 +255,42 @@ def exercise(driver, session, cert, peer):
 
 
 def main():
+    if not __debug__:
+        raise RuntimeError("X acceptance requires enabled assertions")
     cli = argparse.ArgumentParser()
     cli.add_argument("--driver", required=True, type=lambda path: str(Path(path).resolve()))
+    cli.add_argument("--noko", type=lambda path: str(Path(path).resolve()))
+    cli.add_argument("--work-root", type=Path)
+    cli.add_argument("--openssl", default="/usr/bin/openssl",
+                     type=lambda path: str(Path(path).resolve(strict=True)))
     args = cli.parse_args()
-    with tempfile.TemporaryDirectory(prefix="noko-x-offline-") as temp:
+    with tempfile.TemporaryDirectory(prefix="noko-x-offline-", dir=args.work_root) as temp:
         root = Path(temp).resolve()
         session = root / "private"
         session.mkdir(mode=0o700)
         cert, key = root / "ca.pem", root / "key.pem"
-        subprocess.run(
-            ["openssl", "req", "-x509", "-nodes", "-newkey", "rsa:2048",
-             "-subj", "/CN=api.x.com", "-addext", "subjectAltName=DNS:api.x.com",
-             "-days", "1", "-keyout", str(key), "-out", str(cert)],
-            check=True, capture_output=True,
+        generated = isolated_run(
+            args.openssl,
+            ("req", "-x509", "-nodes", "-newkey", "rsa:2048", "-subj", "/CN=api.x.com",
+             "-addext", "subjectAltName=DNS:api.x.com,DNS:api.twitter.com,DNS:upload.twitter.com",
+             "-days", "1", "-keyout", key, "-out", cert),
+            root, None,
         )
-        with HTTPServer(("127.0.0.1", 0), Peer) as peer:
-            tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            tls.load_cert_chain(certfile=cert, keyfile=key)
-            peer.socket = tls.wrap_socket(peer.socket, server_side=True)
+        assert generated.returncode == 0, "fixture TLS certificate generation failed"
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(certfile=cert, keyfile=key)
+        with TLS_Server(tls) as peer:
             peer.lock, peer.requests, peer.reply, peer.pages = Lock(), [], {}, None
+            peer.script, peer.unexpected, peer.content_types = None, 0, []
             runner = Thread(target=peer.serve_forever)
             runner.start()
             try:
                 exercise(args.driver, session, cert, peer)
+                exercise_full(args.driver, root, cert, peer, driver_call, Reply)
+                if args.noko:
+                    from cli_probe import exercise_cli
+                    exercise_cli(args.noko, root, isolated_run, driver=args.driver, openssl=args.openssl)
+                print("X offline driver and TLS assertions complete")
             finally:
                 peer.shutdown()
                 runner.join()

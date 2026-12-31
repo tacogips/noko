@@ -1,0 +1,815 @@
+"""Foreground independent X scenarios against the connector entrances."""
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from email import policy
+from email.parser import BytesParser
+import json
+import re
+from urllib.parse import parse_qs, urlsplit
+
+from writer_vectors import VECTORS, compact, framed, old
+
+
+ACTOR = ("GET", "/2/users/me?user.fields=id", b"")
+APPLY = ("--apply", "11" * 16, "--confirm", "22" * 32)
+NOW = 1767441600  # 2026-01-03T12:00:00Z
+
+
+class Journey:
+    def __init__(self, driver, session, cert, peer, call, clock=NOW):
+        session.mkdir(mode=0o700)
+        self.driver, self.session, self.cert = driver, session, cert
+        self.peer, self.call, self.clock = peer, call, clock
+
+    def invoke(self, *args, data=None, cut=None, digest_variant=None, closed=False):
+        return self.call(self.driver, self.session, self.cert, self.peer, *args,
+                         data=None if data is None else compact(data).encode(),
+                         now=self.clock, fault=cut, digest_variant=digest_variant, closed=closed)
+
+    def provision(self, account, role, rights, targets=("",), roots=("",)):
+        got = self.invoke("provision", account, role, ",".join(sorted(set(targets))),
+                          ",".join(sorted(set(roots))), *(f"{i}:{name}" for i, name in rights))
+        assert got == [], ("fixture provisioning output", account)
+
+    def script(self, *replies):
+        with self.peer.lock:
+            assert not self.peer.requests and not self.peer.unexpected and not self.peer.script
+            self.peer.script = list(replies)
+
+    def take(self, *, authority="api.x.com", oauth=False):
+        with self.peer.lock:
+            assert not self.peer.unexpected, "unplanned provider request"
+            assert not self.peer.script, "expected provider request missing"
+            requests, content = self.peer.requests[:], self.peer.content_types[:]
+            self.peer.requests.clear()
+            self.peer.content_types.clear()
+        hosts = [authority] * len(requests) if isinstance(authority, str) else authority
+        for (_, host, _, _, token), expected in zip(requests, hosts, strict=True):
+            assert host == expected, "incorrectly bound provider authority"
+            if oauth:
+                assert token.startswith("OAuth ") and 'oauth_consumer_key="fixture"' in token
+                assert 'oauth_token="synthetic-user-token"' in token and 'oauth_signature="' in token
+                assert "synthetic-consumer-secret" not in token and "synthetic-user-secret" not in token
+            else:
+                assert token == "Bearer synthetic-x", "incorrectly bound provider credential"
+        return [(method, path, body, header)
+                for (method, _, path, body, _), header in zip(requests, content, strict=True)]
+
+    def empty(self):
+        assert not self.take(), "provider request on a zero-send path"
+
+
+def outcome(lines, code, category, *, phases=None, durable=None):
+    assert lines, (code, category, "missing native outcome")
+    fields = lines[0].split()
+    assert len(fields) == 4 and fields[:2] == [str(code), category], (fields, code, category)
+    if phases is not None:
+        assert fields[2] == str(phases), (fields, phases)
+    if durable is not None:
+        assert fields[3] == str(durable).lower(), (fields, durable)
+    return [json.loads(line) for line in lines[1:]]
+
+
+def approval(lines):
+    plan = outcome(lines, 0, "Complete", phases=0, durable=True)
+    assert re.fullmatch(r"[0-9a-f]{32}", plan[0]["intent"])
+    assert re.fullmatch(r"[0-9a-f]{64}", plan[0]["confirm"])
+    assert plan[0]["expires"] - plan[0]["issued"] == 300
+    return ("--apply", plan[0]["intent"], "--confirm", plan[0]["confirm"])
+
+
+def write_wire(request, case):
+    method, path, data, content = request
+    assert (method, path) == (case.method, case.path), (case.name, method, path)
+    if case.body is None:
+        assert data == b"", (case.name, "unexpected body")
+    else:
+        assert content == "application/json", (case.name, content)
+        assert compact_sorted(json.loads(data, object_pairs_hook=unique_object)) == compact_sorted(case.body), (case.name, "wrong request body")
+
+
+def unique_object(members):
+    result = dict(members)
+    assert len(result) == len(members), "duplicate JSON keys on the wire"
+    return result
+
+
+def compact_sorted(value):
+    # Canonical comparison preserves JSON number and boolean types.
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def run_write(j, case, *, response=None, controls=True, correlation=None):
+    label = case.name
+    args = case.argv()
+    if correlation:
+        args += ["--correlation", correlation]
+    if controls:
+        for bad in (case.argv(grant="account_me"), case.argv(selection="notASelection"),
+                    case.argv(arguments=case.arguments | {"unexpected": "canary"}),
+                    *(case.argv(arguments={k: v for k, v in case.arguments.items() if k != missing})
+                      for missing in case.arguments if missing not in case.optional)):
+            outcome(j.invoke(*bad, "--plan"), 2, "Invalid", phases=0)
+            j.empty()
+        outcome(j.invoke(*args, *APPLY), 2, "Denied", phases=0)
+        j.empty()
+    actor = ({"data": {"id": "9"}},) if case.actor else ()
+    j.script(*actor)
+    approve = approval(j.invoke(*args, "--plan"))
+    assert [r[:3] for r in j.take()] == ([ACTOR] if case.actor else []), (label, "effect during preview")
+    wrong = (*approve[:3], ("0" if approve[3][0] != "0" else "1") + approve[3][1:])
+    outcome(j.invoke(*args, *wrong), 2, "Denied", phases=0)
+    j.empty()
+
+    j.script(*actor, case.provider if response is None else response)
+    result = outcome(j.invoke(*args, *approve), 0, "Complete", phases=1, durable=True)
+    assert len(result) == 2 and result[1] == case.selected, (label, "selected response")
+    *observed_actor, observed = j.take()
+    assert [r[:3] for r in observed_actor] == ([ACTOR] if case.actor else []), label
+    write_wire(observed, case)
+    status = (*args[:5], "--status", approve[1])
+    reopened = outcome(j.invoke(*status), 0, "Complete", phases=1, durable=True)
+    assert reopened == result[:1], (label, "different durable receipt")
+    j.empty()
+    outcome(j.invoke(*args, *approve), 0, "Complete", phases=1, durable=True)
+    j.empty()
+
+
+def writer_matrix(j):
+    # Secret-bearing chat input requires the protected ingress fixture.
+    cases = [case for case in VECTORS if case.id != 70]
+    j.provision("xr", "reader", [(1, "account_me")])
+    j.provision("xw", "writer", [(case.id, case.name) for case in cases],
+                ("", *(case.target for case in cases)))
+    for case in cases:
+        try:
+            run_write(j, case)
+        except AssertionError as error:
+            raise AssertionError(f"writer vector {case.id} {case.name}") from error
+    chat = VECTORS[-2]
+    outcome(j.invoke(*chat.argv(), "--plan"), 2, "Invalid", phases=0)
+    j.empty()
+
+    article = next(case for case in cases if case.id == 42)
+    block = {"key": "fixed", "text": "🟢", "type": "unstyled", "data": {},
+             "inline_style_ranges": [{"offset": 0, "length": 2, "style": "BOLD"}],
+             "entity_ranges": []}
+    rich = replace(article, arguments={"title": "Rich", "contentStateJSON": compact({"blocks": [block]})},
+                   body={"title": "Rich", "content_state": {"blocks": [block], "entities": []}},
+                   provider={"data": {"id": "81", "title": "Rich"}})
+    bad_range = block | {"inline_style_ranges": [{"offset": 1, "length": 2, "style": "BOLD"}]}
+    duplicate = {"blocks": [block, block]}
+    for state in ({"blocks": [bad_range]}, duplicate):
+        outcome(j.invoke(*rich.argv(arguments={"title": "Rich", "contentStateJSON": compact(state)}),
+                         "--plan"), 2, "Invalid", phases=0)
+        j.empty()
+    # Correlation identifies this as a different logical article.
+    run_write(j, rich, controls=False, correlation="rich-article")
+
+
+def writer_graphql(j):
+    dm = next(case for case in VECTORS if case.id == 44)
+    hidden = next(case for case in VECTORS if case.id == 48)
+    j.provision("xw", "writer", [(dm.id, dm.name), (hidden.id, hidden.name)],
+                ("", dm.target, hidden.target))
+    for case, document in (
+        (dm, 'mutation { chosen: createDirectMessage(participantId:"42",text:"Hi") { id eventType } }'),
+        (hidden, compact({
+            "query": "mutation Check($subject: String!, $flag: Boolean!) { chosen: hideReply(postId:$subject,hidden:$flag) { ok } }",
+            "variables": {"subject": "42", "flag": False},
+        })),
+    ):
+        argv = case.argv()
+        invalid = document.replace("chosen:", "duplicate: chosen:")
+        outcome(j.invoke("writer-graphql", invalid, *argv, "--plan"), 2, "Invalid")
+        j.empty()
+        pair = approval(j.invoke("writer-graphql", document, *argv, "--plan"))
+        j.empty()
+        changed = document.replace('"42"', '"43"') if case.id == 44 else document.replace("false", "true")
+        outcome(j.invoke("writer-graphql", changed, *argv, *pair), 2, "Denied")
+        j.empty()
+        j.script(case.provider)
+        seen = outcome(j.invoke("writer-graphql", document, *argv, *pair), 0, "Complete",
+                       phases=1, durable=True)
+        assert seen[-1] == {"chosen": case.selected}
+        request, = j.take()
+        write_wire(request, case)
+
+
+def serious_outcomes(j, reply):
+    case = next(v for v in VECTORS if v.id == 18)
+    j.provision("xw", "writer", [(case.id, case.name)])
+    args = case.argv()
+    for index, (provider, fault) in enumerate((
+        (None, None),
+        (reply(429, {"detail": "synthetic-x provider-only-canary"}), None),
+        (reply(200, {"data": {"id": 81, "text": "Hi"}}), None),
+        (reply(307, {}, "https://fixture.invalid/forbidden"), None),
+        (case.provider, "After_Wire@1"),
+    ), 1):
+        action = (*args, "--correlation", f"irreversible-{index}")
+        pair = approval(j.invoke(*action, "--plan"))
+        j.empty()
+        j.script(provider)
+        rows = j.invoke(*action, *pair, cut=fault)
+        outcome(rows, 1, "Unknown", phases=0)
+        assert "provider-only-canary" not in "\n".join(rows)
+        observed, = j.take()
+        write_wire(observed, case)
+        status = (*args[:5], "--status", pair[1])
+        outcome(j.invoke(*status), 1, "Unknown", phases=0)
+        j.empty()
+        changed = (*case.argv(arguments={"text": "different private text"}), "--correlation", f"irreversible-{index}")
+        replacement = approval(j.invoke(*changed, "--plan"))
+        j.empty()
+        outcome(j.invoke(*changed, *replacement), 1, "Unknown", phases=0)
+        j.empty()
+
+    expiry = (*args, "--correlation", "expiry")
+    pair = approval(j.invoke(*expiry, "--plan"))
+    j.empty()
+    j.clock += 301
+    outcome(j.invoke(*expiry, *pair), 2, "Denied", phases=0)
+    j.empty()
+    stale = (*args, "--correlation", "stale-login")
+    pair = approval(j.invoke(*stale, "--plan"))
+    j.empty()
+    j.provision("xw", "writer", [(case.id, case.name)])
+    outcome(j.invoke(*stale, *pair), 2, "Denied", phases=0)
+    j.empty()
+
+    competing = (*args, "--correlation", "concurrent")
+    pair = approval(j.invoke(*competing, "--plan"))
+    j.empty()
+    j.script(case.provider)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        contenders = [workers.submit(j.invoke, *competing, *pair) for _ in range(2)]
+        results = [future.result() for future in contenders]
+    assert any(lines[0] == "0 Complete 1 true" for lines in results)
+    assert all(lines[0] in ("0 Complete 1 true", "2 Denied 0 false") for lines in results)
+    request, = j.take()
+    write_wire(request, case)
+
+
+def rule_validation(j):
+    name = "update_stream_rules"
+    a = {"addJSON": '[{"value":"synthetic"}]', "dryRun": True, "deleteAll": True}
+    case = old(41, name, a, "POST", "tweets/search/stream/rules?dry_run=true&delete_all=true",
+               {"add": [{"value": "synthetic"}]}, {"summary": {}})
+    j.provision("xw", "writer", [(76, "rules.validate")])
+    good = case.argv(grant="rules.validate")
+    for invalid in (case.argv(), [*good, "--plan"], [*good, *APPLY],
+                    [*good, "--related-grant", f"{name}@xw"],
+                    case.argv(grant="rules.validate", arguments=a | {"dryRun": False}),
+                    case.argv(grant="rules.validate", arguments={"addJSON": a["addJSON"]})):
+        outcome(j.invoke(*invalid), 2, "Invalid", phases=0)
+        j.empty()
+    j.script({"meta": {"summary": {"created": 1, "not_created": 2, "deleted": 3, "not_deleted": 4}}})
+    selected, = outcome(j.invoke(*good), 0, "Complete", phases=0)
+    assert selected == {"summary": {"created": 1, "notCreated": 2, "deleted": 3, "notDeleted": 4}}
+    observed, = j.take()
+    write_wire(observed, case)
+    assert not any("intent" in path.name or "claim" in path.name for path in j.session.iterdir())
+    j.provision("xa", "application", [(76, "rules.validate")])
+    app = (*case.argv(account="xa", grant="rules.validate"), "--credential", "application")
+    j.script({"meta": {"summary": {"created": 1, "not_created": 0, "deleted": 0, "not_deleted": 0}}})
+    projected, = outcome(j.invoke(*app), 0, "Complete", phases=0)
+    assert projected["summary"] == {"created": 1, "notCreated": 0, "deleted": 0, "notDeleted": 0}
+    observed, = j.take()
+    write_wire(observed, case)
+
+    j.provision("xl", "writer", [(41, name)])
+    j.provision("xb", "writer", [(41, name), (76, "rules.validate")])
+    outcome(j.invoke(*case.argv(account="xl", grant="rules.validate")), 2, "Denied")
+    j.empty()
+    live_args = {"addJSON": a["addJSON"], "dryRun": False}
+    outcome(j.invoke(*case.argv(arguments=live_args), "--plan"), 2, "Denied")
+    j.empty()
+    both = case.argv(account="xb", grant="rules.validate")
+    j.script({"meta": {"summary": {"created": 1, "not_created": 0, "deleted": 0, "not_deleted": 0}}})
+    outcome(j.invoke(*both), 0, "Complete")
+    observed, = j.take()
+    write_wire(observed, case)
+    live = next(vector for vector in VECTORS if vector.id == 41)
+    live = replace(live, arguments=live_args)
+    approved = (*live.argv(account="xb"), "--correlation", "rules-live-false")
+    pair = approval(j.invoke(*approved, "--plan"))
+    j.empty()
+    j.script(None)
+    outcome(j.invoke(*approved, *pair), 1, "Unknown", phases=0)
+    sent, = j.take()
+    write_wire(sent, live)
+    outcome(j.invoke(*approved, *pair), 1, "Unknown", phases=0)
+    j.empty()
+
+
+def read_and_local(j):
+    def read(name, args, select="id", **kw):
+        return (name, "--account", "xr", "--grant", kw.get("grant", name),
+                "--arguments", compact(args), "--select", select)
+
+    search = "from:owner x+y"
+    j.provision("xr", "reader", [(1, "account_me"), (2, "posts"), (3, "search_posts"),
+                                 (10, "collect"), (17, "stream.filtered")],
+                ("", framed("noko.x.policy-target.v1", 2, "42", "43"),
+                 framed("noko.x.policy-target.v1", 2, "42"),
+                 framed("noko.x.policy-target.v1", 3, search)))
+    for name, args, path, query in (
+        ("posts", {"ids": ["42", "43"]}, "/2/tweets", {"ids": ["42,43"]}),
+        ("search_posts", {"query": search, "nextToken": "+/="}, "/2/tweets/search/recent",
+         {"query": [search], "max_results": ["10"], "next_token": ["+/="]}),
+    ):
+        j.script({"data": [{"id": "42", "text": "unselected"}], "meta": {"result_count": 1}})
+        selected, = outcome(j.invoke(*read(name, args)), 0, "Complete")
+        assert selected["posts"] == [{"id": "42"}], name
+        method, target, body, _ = j.take()[0]
+        parsed = urlsplit(target)
+        actual = parse_qs(parsed.query, strict_parsing=True)
+        assert (method, parsed.path, body) == ("GET", path, b"")
+        assert {k: actual[k] for k in query} == query, name
+
+    collect = ("collect", "--account", "xr", "--grant", "collect", "--select", "payload")
+    related = ("--related-grant", "account_me@xr", "--related-grant", "posts@xr")
+    options = {"mode": "lookup", "expectedAccount": "9", "expectedHandle": "owner",
+               "ids": ["42", "43"], "maxPosts": 1}
+    data = {"version": "1", "context": {"n": 1}, "options": options}
+    duplicate = data | {"options": options | {"ids": ["42", "42"]}}
+    outcome(j.invoke(*collect, *related, data=duplicate), 2, "Invalid")
+    j.empty()
+    j.script({"data": {"id": "8", "username": "Owner"}})
+    outcome(j.invoke(*collect, *related, data=data), 2, "Denied")
+    assert [urlsplit(target).path for _, target, _, _ in j.take()] == ["/2/users/me"]
+    j.script({"data": {"id": "9", "username": "Owner"}},
+             {"data": [{"id": "42", "text": "Hi", "created_at": "2026-01-02T12:00:00Z"}]})
+    selected, = outcome(j.invoke(*collect, *related, data=data), 0, "Complete")
+    payload = selected.get("payload", selected)
+    assert payload["complete"] is False and payload["pendingIds"] == ["43"]
+    assert payload["deferredIds"] == ["43"]
+    assert [urlsplit(target).path for _, target, _, _ in j.take()] == ["/2/users/me", "/2/tweets"]
+    empty = data | {"options": options | {"ids": []}}
+    outcome(j.invoke(*collect, data=empty), 0, "Complete")
+    j.empty()
+
+    digest = ("digest", "--account", "xr", "--grant", "digest", "--select", "payload",
+              "--related-grant", "digest.no-digest-output@xr")
+    source = {"operation": "no-digest-output",
+              "upstream": [{"output": {"payload": {"persisted": True, "maxFetchedPostId": "42"}}}]}
+    selected, = outcome(j.invoke(*digest, data=source), 0, "Complete")
+    result = selected.get("payload", selected)
+    assert result["status"] == "no_digest" and result["persisted"] is True
+    assert result["shouldSendTelegram"] is False
+    outcome(j.invoke(*digest, data=source | {"operation": "persist-state"}), 2, "Invalid")
+    j.empty()
+
+    j.script(b'\r\n{"data":{"id":"42","text":"ok"}}\r\n')
+    lines = j.invoke(*read("stream.filtered", {"maxEvents": 1}))
+    assert lines[-1] == "0 1 Exhausted" and json.loads(lines[0]) == {"id": "42"}
+    method, path, body, _ = j.take()[0]
+    assert (method, urlsplit(path).path, body) == ("GET", "/2/tweets/search/stream", b"")
+
+
+def legacy_reader(j, reply):
+    j.provision("xr", "reader", [(1, "account_me"), (16, "stream.sample")])
+    fixed = ("--account", "xr", "--grant", "account_me")
+    graphql = ("graphql", "query", "query { owner: accountMe { identifier: id } }", *fixed)
+    sdk = ("sdk-query", *fixed)
+    config = {"version": "1", "operation": "accountMe", "selection": ["id"]}
+    account = {"data": {"id": "9", "username": "owner", "privateFixture": "unselected"}}
+    for args, data, expected_root in ((graphql, None, "owner"), (sdk, config, "accountMe")):
+        j.script(account)
+        selected, = outcome(j.invoke(*args, data=data), 0, "Complete")
+        projected = selected["data"][expected_root]
+        assert projected == ({"identifier": "9"} if expected_root == "owner" else {"id": "9"})
+        method, path, body, _ = j.take()[0]
+        assert (method, urlsplit(path).path, body) == ("GET", "/2/users/me", b"")
+    for invalid in (
+        config | {"version": 1}, config | {"selection": ["id", "id"]},
+        config | {"queryTemplate": "{ accountMe { id } }"}, config | {"nowVariables": {}},
+    ):
+        outcome(j.invoke(*sdk, data=invalid), 2, "Invalid")
+        j.empty()
+    denial = reply(200, {"errors": [{"detail": "provider-only-canary"}]})
+    j.script(denial)
+    outcome(j.invoke(*sdk, data=config), 1, "Partial")
+    assert len(j.take()) == 1
+    j.script(denial)
+    result, = outcome(j.invoke(*sdk, data=config | {"providerFailure": "output"}), 0, "Complete")
+    assert result["data"] is None and result["providerFailure"] == {"kind": "provider_error"}
+    assert result["usage"]["requests"] == 1 and result["retry"]["retries"] == 0
+    assert "provider-only-canary" not in compact(result)
+    assert len(j.take()) == 1
+
+
+def author_checkpoint(j):
+    query = "from:a OR from:b"
+    j.provision("xr", "reader", [(1, "account_me"), (3, "search_posts"), (10, "collect")],
+                ("", framed("noko.x.policy-target.v1", 3, query)))
+    args = ("collect", "--account", "xr", "--grant", "collect", "--select", "payload",
+            "--related-grant", "account_me@xr", "--related-grant", "search_posts@xr")
+    opts = {"expectedHandle": "owner", "authorHandles": ["a", "b"],
+            "earliest": "2026-01-01T00:00:00Z",
+            "start": "2026-01-02T00:00:00Z", "end": "2026-01-03T00:00:00Z", "maxPages": 1}
+    owner = {"data": {"id": "9", "username": "Owner"}}
+    includes = {"users": [{"id": "7", "username": "a"}, {"id": "8", "username": "b"}]}
+    rows = [{"id": "42", "text": "kept", "author_id": "7", "created_at": "2026-01-02T12:00:00Z"},
+            {"id": "43", "text": "draw-zero", "author_id": "8", "created_at": "2026-01-02T12:01:00Z"}]
+    cursor = "page+/="
+    page = {"data": rows, "includes": includes, "meta": {"result_count": 2, "next_token": cursor}}
+
+    def turn(options, response, expected_cursor=None):
+        j.script(owner, response)
+        selected, = outcome(j.invoke(*args, data={"version": "1", "options": options}), 0, "Complete")
+        account, search = j.take()
+        assert (account[0], urlsplit(account[1]).path, account[2]) == ("GET", "/2/users/me", b"")
+        target = urlsplit(search[1])
+        assert (search[0], target.path, search[2]) == ("GET", "/2/tweets/search/recent", b"")
+        actual = parse_qs(target.query, strict_parsing=True)
+        assert actual["query"] == [query]
+        assert actual.get("next_token") == (None if expected_cursor is None else [expected_cursor])
+        return selected.get("payload", selected)
+
+    first = turn(opts, page)
+    checkpoint = first["checkpoint"]
+    assert sorted(post["id"] for post in first["posts"]) == ["42", "43"]
+    assert checkpoint["pending_scan"]["next_token"] == cursor and first["complete"] is False
+    resumed = opts | {"previous": checkpoint}
+    cycle = turn(resumed, page, cursor)
+    assert cycle["checkpoint"]["scan_stop_reason"] == "gateway-failure"
+    assert cycle["checkpoint"]["pending_scan"]["next_token"] == cursor
+    done = turn(resumed, {"data": [], "meta": {"result_count": 0}}, cursor)
+    assert done["complete"] is True and not done["checkpoint"].get("pending_scan")
+
+
+def stream_controls(j, reply):
+    j.provision("xr", "reader", [(16, "stream.sample"), (17, "stream.filtered")])
+    def args(name):
+        return (name, "--account", "xr", "--grant", name, "--arguments",
+                '{"maxEvents":1,"durationSeconds":5}', "--select", "id,text")
+
+    valid = b'{"data":{"id":"42","text":"safe"}}\r\n'
+    for name, endpoint in (("stream.sample", "/2/tweets/sample/stream"),
+                           ("stream.filtered", "/2/tweets/search/stream")):
+        for payload, closed, expected in (
+            (b"\r\n" + valid, False, "0 1 Exhausted"),
+            (b'{"data":{"id":"nonnumeric"}}\n', False, "1 0 Invalid"),
+            (reply(200, b"x" * (1024 * 1024 + 1) + b"\n"), False, "1 0 Invalid"),
+            (valid, True, "1 0 Refused"),
+        ):
+            j.script(payload)
+            got = j.invoke(*args(name), closed=closed)
+            assert got[-1] == expected, (name, got[-1])
+            if expected.startswith("0 "):
+                assert json.loads(got[0]) == {"id": "42", "text": "safe"}
+            else:
+                assert len(got) == 1
+            request, = j.take()
+            assert (request[0], urlsplit(request[1]).path, request[2]) == ("GET", endpoint, b"")
+
+
+    # An unfinished frame on the first connection cannot prefix a valid
+    # event delivered on the next connection.
+    j.script(b'{"data":{"id":"99"', valid)
+    result = j.invoke(*args("stream.sample"))
+    assert result[-1] == "0 1 Exhausted" and json.loads(result[0]) == {"id": "42", "text": "safe"}
+    assert [urlsplit(request[1]).path for request in j.take()] == ["/2/tweets/sample/stream"] * 2
+
+
+def multipart(request, target, fields, png, filename="fixture.png"):
+    method, actual, body, content = request
+    assert (method, actual) == ("POST", target)
+    assert content.startswith("multipart/form-data;") and "\r" not in content and "\n" not in content
+    message = BytesParser(policy=policy.default).parsebytes(
+        b"Content-Type: " + content.encode("ascii") + b"\r\n\r\n" + body
+    )
+    assert message.is_multipart() and not message.defects
+    parts = list(message.iter_parts())
+    assert all(not part.defects for part in parts)
+    assert [(p.get_param("name", header="content-disposition"), p.get_payload(decode=True))
+            for p in parts] == [(key, value.encode()) for key, value in fields] + [("media", png)]
+    assert parts[-1].get_filename() == filename
+    assert parts[-1].get_content_type() == "image/png"
+    boundary = message.get_boundary().encode("ascii")
+    assert body.startswith(b"--" + boundary + b"\r\n")
+    assert body.endswith(b"\r\n--" + boundary + b"--\r\n")
+    assert body.count(b"\r\n--" + boundary) == len(parts)
+
+
+def uploads(j):
+    # A fixed synthetic one-pixel PNG. Compare transmitted bytes, not a hash from the driver.
+    png = bytes.fromhex("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
+                        "0000000d4944415408d763f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082")
+    local = j.session / "fixture.png"
+    local.touch(mode=0o600, exist_ok=False)
+    local.write_bytes(png)
+    chat = framed("noko.x.chat-upload-target.v1", "71", "9-42")
+    names = [(72, "upload_media"), (73, "append_media_upload"), (74, "append_chat_media_upload")]
+    j.provision("xw", "writer", names, ("", "71", chat), ("", str(j.session)))
+    cases = (
+        (names[0][1], {"mediaCategory": "tweet_image", "mediaType": "image/png", "shared": False,
+                        "additionalOwners": ["42"]}, "/2/media/upload",
+         [("media_category", "tweet_image"), ("media_type", "image/png"), ("shared", "false"), ("additional_owners", "42")]),
+        (names[1][1], {"mediaId": "71", "segmentIndex": 0}, "/2/media/upload/71/append", [("segment_index", "0")]),
+        (names[2][1], {"id": "71", "segmentIndex": 0, "conversationId": "9-42", "mediaHashKey": "synthetic"},
+         "/2/chat/media/upload/71/append", [("conversation_id", "9-42"), ("media_hash_key", "synthetic"), ("segment_index", "0")]),
+    )
+    for name, arguments, path, fields in cases:
+        base = (name, "--account", "xw", "--grant", name, "--arguments",
+                compact(arguments | {"filePath": str(local)}), "--select", "ok")
+        outcome(j.invoke(*base, "--plan"), 2, "Invalid")
+        j.empty()
+        full = (*base, "--read-grant", str(local))
+        pair = approval(j.invoke(*full, "--plan"))
+        j.empty()
+        local.write_bytes(png + b"changed")
+        outcome(j.invoke(*full, *pair), 2, "Denied")
+        j.empty()
+        local.write_bytes(png)
+        pair = approval(j.invoke(*full, "--plan"))
+        j.empty()
+        j.script({"data": {"id": "71"}})
+        result = outcome(j.invoke(*full, *pair), 0, "Complete", phases=1, durable=True)
+        assert result[-1] == {"ok": True}
+        request, = j.take()
+        multipart(request, path, fields, png)
+        outcome(j.invoke(*base[:5], "--status", pair[1]), 0, "Complete", phases=1, durable=True)
+        j.empty()
+        outcome(j.invoke(*full, *pair), 0, "Complete", phases=1, durable=True)
+        j.empty()
+
+
+def attached(j, reply):
+    chunk = 4 * 1024 * 1024
+    data = (bytes(range(251)) * ((chunk + 97) // 251 + 1))[:chunk + 97]
+    path = j.session / "fixture.png"
+    path.touch(mode=0o600, exist_ok=False)
+    path.write_bytes(data)
+    j.provision("xr", "reader", [(78, "media.status")], ("", "123"))
+    rights = [(18, "create_post"), (54, "finalize_media_upload"),
+              (72, "upload_media"), (73, "append_media_upload"), (77, "media.initialize")]
+    j.provision("xw", "writer", rights, ("", "123"), ("", str(j.session)))
+    args = ("create_post", "--account", "xw", "--grant", "create_post", "--select", "id",
+            "--arguments", compact({"text": "hello", "attachments": [
+                {"kind": "image", "filePath": str(path)}]}), "--read-grant", str(path))
+    for right in ("upload_media", "media.initialize", "append_media_upload", "finalize_media_upload"):
+        args += ("--related-grant", f"{right}@xw")
+    args += ("--related-grant", "media.status@xr")
+    outcome(j.invoke(*args[:-2], "--plan"), 2, "Invalid")
+    j.empty()
+
+    def inspect(requests):
+        init, first, tail, finalize, publish = requests
+        assert init[:2] == ("POST", "/2/media/upload/initialize")
+        assert json.loads(init[2]) == {"media_type": "image/png", "total_bytes": len(data),
+                                       "media_category": "tweet_image"}
+        for index, segment in enumerate((first, tail)):
+            multipart(segment, "/2/media/upload/123/append", [("segment_index", str(index))],
+                      data[index * chunk:(index + 1) * chunk], "media")
+        assert finalize[:3] == ("POST", "/2/media/upload/123/finalize", b"")
+        assert publish[:2] == ("POST", "/2/tweets")
+        assert json.loads(publish[2]) == {"text": "hello", "media": {"media_ids": ["123"]}}
+
+    pair = approval(j.invoke(*args, "--plan"))
+    j.empty()
+    plan_replies = ({"data": {"id": "123"}}, reply(204, None), reply(204, None),
+                    {"data": {"id": "123"}}, {"data": {"id": "81", "text": "hello"}})
+    j.script(*plan_replies)
+    done = outcome(j.invoke(*args, *pair), 0, "Complete", phases=5, durable=True)
+    assert done[-1] == {"id": "81"}
+    inspect(j.take())
+
+    pending = {"data": {"id": "123", "processing_info": {"state": "pending", "check_after_secs": 1}}}
+    settled = {"data": {"id": "123", "processing_info": {"state": "succeeded"}}}
+    for cut, expected, count, polls, sends in (
+        ("Before_Resolution@4", "Pending", 3, 1, 0),
+        ("After_Resolution@4", "Partial", 4, 1, 0),
+        ("After_Receipt@5", "Complete", 5, 1, 1),
+    ):
+        separate = (*args, "--correlation", cut.replace("@", "-"))
+        pair = approval(j.invoke(*separate, "--plan"))
+        j.empty()
+        j.script(*plan_replies[:3], pending, settled, *plan_replies[4:4+sends])
+        # The apply return is interrupted by the test seam. Reopened durable
+        # evidence, not the interrupted response, supplies the terminal verdict.
+        rows = j.invoke(*separate, *pair, cut=cut)
+        assert rows and int(rows[0].split()[0]) in (0, 1)
+        requests = j.take()
+        assert len(requests) == 4 + polls + sends
+        assert requests[4][:3] == ("GET", "/2/media/upload?media_id=123", b"")
+        status = (*args[:5], *args[9:], "--status", pair[1])
+        outcome(j.invoke(*status), 0 if expected == "Complete" else 1, expected,
+                phases=count, durable=True)
+        j.empty()
+
+
+def attached_oauth1(j, reply):
+    chunk = 1024 * 1024
+    data = (bytes(range(251)) * ((chunk + 97) // 251 + 1))[:chunk + 97]
+    path = j.session / "fixture.png"
+    path.touch(mode=0o600, exist_ok=False)
+    path.write_bytes(data)
+    j.provision("xw", "writer-x-oauth1", [(18, "create_post")], ("",), ("", str(j.session)))
+    j.provision("xu", "legacy-upload", [(54, "finalize_media_upload"), (73, "append_media_upload"),
+                                        (77, "media.initialize")], ("", "123"), ("", str(j.session)))
+    j.provision("xs", "legacy-status", [(78, "media.status")], ("", "123"))
+    args = ("create_post", "--account", "xw", "--grant", "create_post", "--credential", "oauth1",
+            "--select", "id", "--arguments", compact({"text": "hello", "attachments": [
+                {"kind": "image", "filePath": str(path)}]}), "--read-grant", str(path),
+            "--related-grant", "media.initialize@xu", "--related-grant", "append_media_upload@xu",
+            "--related-grant", "finalize_media_upload@xu", "--related-grant", "media.status@xs")
+    pair = approval(j.invoke(*args, "--plan"))
+    j.empty()
+    j.script({"media_id_string": "123"}, reply(204, None), reply(204, None),
+             {"media_id_string": "123"}, {"data": {"id": "81", "text": "hello"}})
+    done = outcome(j.invoke(*args, *pair), 0, "Complete", phases=5, durable=True)
+    assert done[-1] == {"id": "81"}
+    init, first, tail, finalize, publish = j.take(
+        authority=["upload.twitter.com"] * 4 + ["api.x.com"], oauth=True)
+    endpoint = "/1.1/media/upload.json"
+    assert init[:2] == ("POST", endpoint)
+    assert parse_qs(init[2].decode(), strict_parsing=True) == {
+        "command": ["INIT"], "total_bytes": [str(len(data))], "media_type": ["image/png"],
+        "media_category": ["tweet_image"],
+    }
+    for index, segment in enumerate((first, tail)):
+        multipart(segment, endpoint, [("command", "APPEND"), ("media_id", "123"),
+                  ("segment_index", str(index))], data[index * chunk:(index + 1) * chunk], "media")
+    assert finalize[:3] == ("POST", endpoint, b"command=FINALIZE&media_id=123")
+    assert publish[:2] == ("POST", "/2/tweets")
+    assert json.loads(publish[2]) == {"text": "hello", "media": {"media_ids": ["123"]}}
+
+
+def digest_backends(j):
+    def call(action, backend, data, *tail, variant=None):
+        argv = ("digest-fixture", action, backend, "digest", "--account", "xr", "--grant", "digest",
+                "--related-grant", f'digest.{data["operation"]}@xr', "--select", "payload")
+        return j.invoke(*argv, *tail, data=data, digest_variant=variant)
+
+    def upstream(*values):
+        return [{"output": {"payload": value}} for value in values]
+
+    posts = [
+        {"id": "9", "createdAt": "2026-01-03T11:15:00Z"},
+        {"id": "42", "createdAt": "2026-01-03T11:30:00Z", "text": "selected",
+         "author": {"username": "alice"}, "metrics": {"impressionCount": 50}},
+        {"id": "43", "createdAt": "2026-01-03T12:01:00Z"},
+    ]
+    raw = {"operation": "normalize-fetched-posts", "upstream": upstream(
+        {"sinceId": "8", "windowStartIso": "2026-01-03T11:00:00Z", "requestedAt": "2026-01-03T12:00:00Z"},
+        {"xGateway": {"data": {"data": {"followingTimeline": {"posts": posts}}}}})}
+    normalized, = outcome(call("normalize", "file", raw), 0, "Complete")
+    assert normalized["maxFetchedPostId"] == "43"
+    assert [p["id"] for p in normalized["selectedPosts"]] == ["42", "9"]
+    proposal = {"operation": "validate-summary-output", "upstream": upstream(normalized, {"topicDigests": [
+        {"topic": "Views", "sourcePostIds": ["42", "42", "404"], "totalViewCount": 99999},
+    ]})}
+    validated, = outcome(call("validate", "file", proposal), 0, "Complete")
+    topic, = validated["topicDigests"]
+    assert topic["totalViewCount"] == 50 and topic["sourcePostIds"] == ["42"]
+    outcome(call("no-output", "file", proposal), 2, "Denied")
+    j.empty()
+
+    for backend, leaf in (("file", "state.json"), ("kv", "kv/x-digest.sqlite")):
+        path = str(j.session / leaf)
+        read = {"operation": "read-state", "nowIso": "2026-01-03T12:00:00Z"}
+        put = {"operation": "persist-state", "upstream": upstream({"maxFetchedPostId": "42"})}
+        next_state = put | {"upstream": upstream({"maxFetchedPostId": "43"})}
+        read_grant = ("--read-grant", path)
+        grants = (*read_grant, "--create-grant", path)
+        empty, = outcome(call("read", backend, read, *read_grant), 0, "Complete")
+        assert empty["sinceId"] == ""
+        first = approval(call("persist", backend, put, *grants, "--plan"))
+        stale = approval(call("persist", backend, next_state, *grants, "--plan"))
+        done, = outcome(call("persist", backend, put, *grants, *first), 0, "Complete", durable=True)
+        assert done["persisted"] is True
+        outcome(call("persist", backend, next_state, *grants, *stale), 2, "Denied")
+        outcome(call("persist", backend, put, *grants, *first), 2, "Denied")
+        outcome(call("persist", backend, put, *grants, *first, variant="status"),
+                0, "Complete", phases=1, durable=True)
+        reopen, = outcome(call("read", backend, read, *read_grant), 0, "Complete")
+        assert reopen["sinceId"] == "42"
+        fresh = approval(call("persist", backend, next_state, *grants, "--plan"))
+        outcome(call("persist", backend, next_state, *grants, *fresh, variant="sync-cut"),
+                1, "Unknown")
+        outcome(call("persist", backend, next_state, *grants, *fresh, variant="status"),
+                0, "Complete", durable=True)
+        reopened, = outcome(call("read", backend, read, *read_grant), 0, "Complete")
+        assert reopened["sinceId"] == "43"
+        j.empty()
+
+
+def saved_definition(name, native):
+    return {
+        "format": "noko-plan-2", "id": name, "entryStepId": "start",
+        "nodes": [{"id": "literal", "kind": "literal", "text": "ready"},
+                  {"id": "native", "kind": "native", "native": native}],
+        "steps": [{"id": "start", "nodeId": "literal"}, {"id": "effect", "nodeId": "native"}],
+        "transitions": [{"fromStepId": "start", "target": {"kind": "local", "toStepId": "effect"}}],
+    }
+
+
+def private_definition(root, name, native):
+    path = root / (name + ".json")
+    path.touch(mode=0o600, exist_ok=False)
+    data = (compact(saved_definition(name, native)) + "\n").encode()
+    path.write_bytes(data)
+    return path, data
+
+
+def saved_peer(j):
+    case = next(case for case in VECTORS if case.id == 48)
+    j.provision("xw", "writer", [(case.id, case.name)], ("", case.target))
+    j.provision("xr", "reader", [(1, "account_me"), (16, "stream.sample")])
+    native = {"op": "x.hide_reply", "version": 1, "account": "xw",
+              "operands": case.arguments | {"select": "ok"}}
+    path, _ = private_definition(j.session, "stored-write", native)
+    changed, _ = private_definition(j.session, "changed-write", native | {
+        "operands": native["operands"] | {"hidden": True}})
+    reader, _ = private_definition(j.session, "stored-read", {
+        "op": "x.account_me", "version": 1, "account": "xr", "operands": {"select": "id"}})
+    assert j.invoke("saved", "preview", reader.name, 1, 11, "xr", "account_me") == ["saved Refused"]
+    j.empty()
+    j.script({"data": {"id": "9", "username": "unselected"}})
+    read = j.invoke("saved", "fresh", reader.name, 1, 11, "xr", "account_me")
+    assert read[0] == "saved Ok" and json.loads(read[1]) == {"id": "9"}
+    method, path_read, body, _ = j.take()[0]
+    assert (method, urlsplit(path_read).path, body) == ("GET", "/2/users/me", b"")
+    pair = approval(j.invoke("saved", "preview", path.name, 1, 12, "xw", case.name))
+    j.empty()
+    token, confirm = pair[1], pair[3]
+    for coordinates in (
+        (path.name, 1, 12, "xw", case.name),
+        (path.name, 1, 12, "xw", case.name, token),
+        (path.name, 1, 12, "xr", case.name, token, confirm),
+        (path.name, 1, 12, "xw", "create_post", token, confirm),
+        (path.name, 2, 12, "xw", case.name, token, confirm),
+        (changed.name, 1, 12, "xw", case.name, token, confirm),
+    ):
+        assert j.invoke("saved", "fresh", *coordinates) == ["saved Refused"]
+        j.empty()
+    exact = (path.name, 1, 12, "xw", case.name, token, confirm)
+    j.script(case.provider)
+    finished = j.invoke("saved", "fresh", *exact)
+    assert finished[0] == "saved Ok" and json.loads(finished[-1]) == {"ok": True}
+    request, = j.take()
+    write_wire(request, case)
+    # No host publication was recorded in this fixture. A family receipt
+    # alone cannot make a saved resume report completed host output.
+    assert j.invoke("saved", "resume", *exact) == ["saved Lost"]
+    j.empty()
+    assert j.invoke("saved", "resume", *exact[:2], 13, *exact[3:]) == ["saved Refused"]
+    j.empty()
+
+
+def saved_oauth_and_stream(j):
+    case = next(case for case in VECTORS if case.id == 48)
+    j.provision("xt", "writer-twitter", [(48, "hide_reply")], ("", case.target))
+    j.provision("xr", "reader", [(16, "stream.sample")])
+    path, _ = private_definition(j.session, "twitter-oauth", {
+        "op": "x.hide_reply", "version": 1, "account": "xt", "operands": case.arguments | {
+            "select": "ok", "origin": "api.twitter.com", "credential": "oauth1"}})
+    base = (path.name, 1, 12, "xt", "hide_reply")
+    choices = ("--selectors", "api.twitter.com", "oauth1")
+    for wrong in ((), ("--selectors", "-", "oauth1"), ("--selectors", "api.twitter.com", "-"),
+                  ("--selectors", "api.x.com", "oauth1"), ("--selectors", "api.twitter.com", "bearer")):
+        assert j.invoke("saved", "preview", *base, *wrong) == ["saved Refused"]
+        j.empty()
+    pair = approval(j.invoke("saved", "preview", *base, *choices))
+    j.empty()
+    for wrong in ((), ("--selectors", "-", "oauth1"), ("--selectors", "api.twitter.com", "-")):
+        assert j.invoke("saved", "fresh", *base, pair[1], pair[3], *wrong) == ["saved Refused"]
+        j.empty()
+    j.script(case.provider)
+    done = j.invoke("saved", "fresh", *base, pair[1], pair[3], *choices)
+    assert done[0] == "saved Ok" and json.loads(done[-1]) == {"ok": True}
+    request, = j.take(authority="api.twitter.com", oauth=True)
+    write_wire(request, case)
+    assert j.invoke("saved", "resume", *base, pair[1], pair[3], *choices) == ["saved Lost"]
+    j.empty()
+
+    stream, _ = private_definition(j.session, "stored-stream", {
+        "op": "x.stream.sample", "version": 1, "account": "xr",
+        "operands": {"select": "id", "maxEvents": 1, "durationSeconds": 5}})
+    flags = (stream.name, 1, 13, "xr", "stream.sample")
+    j.script(b'{"data":{"id":"42"}}\n')
+    lines = j.invoke("saved", "fresh", *flags)
+    assert json.loads(lines[0]) == {"id": "42"} and lines[-1] == "0 1 Exhausted"
+    request, = j.take()
+    assert request[0] == "GET" and urlsplit(request[1]).path == "/2/tweets/sample/stream"
+    assert j.invoke("saved", "resume", *flags) == ["1 0 Refused"]
+    j.empty()
+
+
+def exercise_full(driver, root, cert, peer, call, reply):
+    for name, use in (
+        ("writer-matrix", writer_matrix), ("writer-graphql", writer_graphql),
+        ("irreversible", lambda j: serious_outcomes(j, reply)),
+        ("rules", rule_validation), ("read-local", read_and_local),
+        ("legacy-reader", lambda j: legacy_reader(j, reply)), ("author", author_checkpoint),
+        ("stream", lambda j: stream_controls(j, reply)), ("multipart", uploads),
+        ("attached", lambda j: attached(j, reply)), ("attached-oauth1", lambda j: attached_oauth1(j, reply)),
+        ("digest-backends", digest_backends),
+        ("saved", saved_peer), ("saved-selectors-stream", saved_oauth_and_stream),
+    ):
+        journey = Journey(driver, root / name, cert, peer, call)
+        use(journey)
+        print(f"X {name} assertions complete")
