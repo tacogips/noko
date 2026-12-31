@@ -27,7 +27,7 @@ project :: proc(value: View, storage: []u8) -> ([]u8, bool) {
 	if !rendered || len(sample) == 0 || sample[len(sample) - 1] != '\n' {return nil, false}
 
 	header_storage: [80]u8
-	header := fmt.bprintf(header_storage[:], "{\"vendor\":\"%s\",\"status\":\"%s\",\"sample\":", value.vendor, value.status)
+	header := fmt.bprintf(header_storage[:], "{{\"vendor\":\"%s\",\"status\":\"%s\",\"sample\":", value.vendor, value.status)
 	headroom_storage: [176]u8
 	headroom := "null"
 	if value.headroom.present {
@@ -36,7 +36,7 @@ project :: proc(value: View, storage: []u8) -> ([]u8, bool) {
 		reset := "null"
 		if h.reset_ms.present {reset = fmt.bprintf(reset_storage[:], "%d", h.reset_ms.value)}
 		headroom = fmt.bprintf(headroom_storage[:],
-			"{\"remaining_numerator\":%d,\"remaining_denominator\":%d,\"rate_limited\":%s,\"reset_ms\":%s}",
+			"{{\"remaining_numerator\":%d,\"remaining_denominator\":%d,\"rate_limited\":%s,\"reset_ms\":%s}}",
 			h.remaining_numerator, h.remaining_denominator, "true" if h.rate_limited else "false", reset)
 	}
 
