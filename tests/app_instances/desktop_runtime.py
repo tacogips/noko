@@ -170,6 +170,8 @@ def catalog_stop(base, noko, driver):
     observations = [json.loads(line) for line in (c.base / "a" / "claude.obs").read_text().splitlines()]
     require(sum("argv" in event for event in observations) == 1, "Catalog approval dispatched twice")
     require(not c.executions(), "default run cancellation touched instance history")
+    require([path.name for path in (c.app / "runs").iterdir()] == [str(number)],
+            "withheld consent reserved a default run")
 
 
 def dispatched_loss(base, noko, driver):

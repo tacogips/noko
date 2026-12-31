@@ -39,6 +39,7 @@ Desktop_Fixture :: struct {
 	paths: [16][4096]u8,
 	path_count: int,
 	count, next: int,
+	refuse_panel: int,
 	bad: bool,
 	outcome: app.Outcome,
 }
@@ -73,6 +74,7 @@ desktop_prompt :: proc(f: ^Desktop_Fixture, kind: Prompt_Kind, title, text: stri
 		f.bad = true
 		return "", false
 	}
+	if kind == .Panel && f.next == f.refuse_panel {return "", false}
 	answer, err := strings.clone(p.answer, a)
 	return answer, err == nil
 }
@@ -355,12 +357,20 @@ desktop_catalog_stop :: proc(sh: ^shell.Shell, d: ^kit.Desktop_Session, f: ^Desk
 	desktop_add(f, {.Panel, "Private agent home", "", ""})
 	desktop_add(f, {.Folder, "", "", desktop_path(f, "a", "/private")})
 	desktop_add(f, {.Panel, "Review local workflow launch", "offlineAgent", ""})
+	f.refuse_panel = f.count
+	desktop_add(f, {.Panel, "Review local workflow launch", "offlineAgent", ""})
 	if !desktop_click(sh, "Workflows") || !desktop_click(sh, "nightly-flow") ||
 	   !desktop_click(sh, "Catalog actions") || !desktop_action(sh, f, "Configured agents", .Completed) ||
 	   !desktop_click(sh, "Add default agent") || !desktop_action(sh, f, "Run", .Pending) ||
 	   !desktop_click(sh, "Settings") || !desktop_click(sh, "Start local workflow") {
-		return fail("Catalog agent consent through Settings")
+		return fail("Catalog agent review through Settings")
 	}
+	for row in jobs.snapshot(d.table, app.desktop_observe(&d.runtime)) {
+		if row.ticket != 0 {return fail("withheld consent dispatched a job")}
+	}
+	if !desktop_click(sh, "Workflows") || !desktop_action(sh, f, "Discard preview", .Completed) ||
+	   !desktop_action(sh, f, "Run", .Pending) || !desktop_click(sh, "Settings") ||
+	   !desktop_click(sh, "Start local workflow") {return fail("fresh Catalog consent through Settings")}
 	before := time.tick_now()
 	for time.tick_since(before) < 8*time.Second {
 		for row in jobs.snapshot(d.table, app.desktop_observe(&d.runtime)) {
