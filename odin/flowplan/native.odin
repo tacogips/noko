@@ -216,7 +216,7 @@ native_home_view :: proc(b: ^Backing, operands: ^Native_Operands) -> Native_View
 }
 
 native_home_matches :: proc(op: Native_Op, operation: Home_Operation) -> bool {
-	switch op {
+	#partial switch op {
 	case .Home_State: return operation == .State
 	case .Home_States: return operation == .States
 	case .Home_Config: return operation == .Config

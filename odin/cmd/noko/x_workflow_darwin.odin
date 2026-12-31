@@ -37,8 +37,12 @@ x_workflow_preview :: proc(view: fp.X_View, grant: ^rh.X_Grant, pinned: rh.Nativ
 	return code
 }
 
-// The coordinator supplies the original launch commitment on resume for
-// consumed effects. A preview coordinate cannot reconstruct this value.
+@(private)
+x_workflow_bind :: proc(view: fp.X_View, grant: ^rh.X_Grant, pinned: rh.Native_Connector_Preview,
+                        fresh: bool) -> ([32]u8, bool) {
+	return x_workflow_bind_pinned(view, grant, pinned, {}, fresh)
+}
+
 @(private)
 x_workflow_bind_pinned :: proc(view: fp.X_View, grant: ^rh.X_Grant, pinned: rh.Native_Connector_Preview,
                               launch: [32]u8, fresh: bool) -> ([32]u8, bool) {

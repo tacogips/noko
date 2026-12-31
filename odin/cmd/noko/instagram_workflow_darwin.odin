@@ -92,7 +92,7 @@ instagram_workflow_bind :: proc(view: fp.Instagram_View, grant: ^rh.Instagram_Gr
  allocator := mem.dynamic_arena_allocator(&arena)
  env: host.Environment
  if !instagram_open(&env, nil, true, allocator) {return {}, false}
- commitment, bound := host.bind(&env, command, coordinate, fresh, allocator)
+ commitment, bound := host.bind_physical(&env, command, coordinate, fresh, allocator)
  closed := instagram_close_host(&env)
  if !bound || !closed {return {}, false}
  return commitment, true
@@ -113,13 +113,17 @@ instagram_workflow_run :: proc(dispatch: ^rh.Native_Dispatch, out: []u8, allocat
  // Binding uses the active gate without recursively invoking host liveness.
  binding_env: host.Environment
  if !instagram_open(&binding_env, dispatch, true, allocator) {return 0, .Refused}
- binding, same := host.bind(&binding_env, command, coordinate, true, allocator)
+ binding, same := host.bind_physical(&binding_env, command, coordinate, true, allocator)
  binding_closed := instagram_close_host(&binding_env)
  if !same || !binding_closed || binding != dispatch.service_binding {return 0, .Refused}
+ launch: [32]u8
+ if command.mode == .Apply {
+  sealed: bool
+  launch, sealed = rh.native_social_launch_commitment(dispatch)
+  if !sealed {return 0, .Refused}
+ }
  env: host.Environment
  if !instagram_open(&env, dispatch, false, allocator) {return 0, .Refused}
- launch: [32]u8
- if command.mode == .Apply {launch = dispatch.service_binding}
  reply := host.execute(&env, command, coordinate, launch, out, allocator)
  if !instagram_close_host(&env) {return 0, .Lost}
  if reply.code == 0 && reply.outcome.category == .Complete &&

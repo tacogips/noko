@@ -49,13 +49,12 @@ saved_bind :: proc(host: ^Host, cmd: spec.Command, coordinate: fx.Digest,
 	input: fx.File_Ref
 	plan, built := build_plan(&call, record, coordinate, &input, mem.dynamic_arena_allocator(&arena))
 	if !built {return {}, false}
-	launch: fx.Digest
-	if !fresh {
-		known: bool
-		launch, known = launch_record(&call, approval.id, {})
+	digest, accepted := fx.check_approval(&call.ctx, &plan, approval, {}, true)
+	if !fresh && !accepted {
+		launch, known := launch_record(&call, approval.id, {})
 		if !known {return {}, false}
+		digest, accepted = fx.check_approval(&call.ctx, &plan, approval, launch, false)
 	}
-	digest, accepted := fx.check_approval(&call.ctx, &plan, approval, launch, fresh)
 	if !accepted {return {}, false}
 	return commitment({"noko.youtube.saved-effect.v1", string(digest[:]), string(approval.id[:]),
 		string(approval.confirm[:]), string(coordinate[:])}), true

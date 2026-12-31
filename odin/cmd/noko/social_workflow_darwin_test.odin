@@ -119,3 +119,22 @@ social_workflow_cli_selects_registered_head_before_preview :: proc(t: ^testing.T
 	}
 	testing.expect_value(t, probe.calls, 1)
 }
+
+@(test)
+social_cli_routes_saved_x_preview_and_foreground_meta_broker :: proc(t: ^testing.T) {
+	for id in ([]string{"x", "youtube", "thread", "instagram", "tiktok-business",
+	                     "google-marketing", "google-analytics", "meta-marketing"}) {
+		family, route, installed := connector_social_route(id)
+		testing.expect(t, installed && family != nil && route.id == id && route.run != nil && route.help != nil)
+	}
+	code, handled := connector_family_run({"x", "health"})
+	testing.expect(t, handled && code == 0)
+	// X must claim the saved preview syntax before standalone parsing, even
+	// when a malformed snapshot means there is no catalog to open.
+	code, handled = connector_family_run({"x", "create_post", "--plan", "--snapshot=invalid"})
+	testing.expect(t, handled && code == 2)
+	code, handled = connector_family_help({"meta-marketing", "broker", "--help"})
+	testing.expect(t, handled && code == 0)
+	code, handled = connector_family_run({"meta-marketing", "broker", "--writer-uid", "invalid"})
+	testing.expect(t, handled && code == 2)
+}

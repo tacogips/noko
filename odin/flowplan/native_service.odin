@@ -6,7 +6,7 @@ native_service_operation :: proc(op: Native_Op) -> bool {
 
 // Saved productivity dispatch requires the exact service binding sampled at admission.
 native_productivity_operation :: proc(op: Native_Op) -> bool {
-	switch op {
+	#partial switch op {
 	case .Docs, .Sheets, .Drive, .Calendar, .Gmail_Action: return true
 	case:
 		return false

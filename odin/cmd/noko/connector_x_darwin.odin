@@ -15,6 +15,11 @@ import xs "../../connectors/x/spec"
 import "../../connectors/transport"
 import "../../pdfcli"
 
+@(init, private = "file")
+register_x_cli :: proc "contextless" () {
+	connector_cli_add({xs.FAMILY, x_connector_help, x_connector_run})
+}
+
 @(private)
 X_CLI_Host :: struct {
 	credentials: auth.Store,

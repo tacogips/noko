@@ -47,6 +47,16 @@ googlemarketing_literal_field :: proc(ctx: rawptr, key: string, kind: Social_Lit
 googlemarketing_workflow_decode :: proc(id: spec.ID, value: Social_Literal) -> (spec.Operands, bool) {
 	if googlemarketing_workflow_row(id).id == 0 {return {}, false}
 	decoded: Google_Marketing_Decode
-	if !social_literal_each_field(value, &decoded, googlemarketing_literal_field) {return {}, false}
+	if social_literal_kind(value) != .Object {return {}, false}
+	member: Social_Literal
+	for {
+		key, next, found := social_literal_next(value, member)
+		if !found {break}
+		member = next
+		kind := social_literal_kind(member)
+		text := social_literal_raw(member)
+		if kind == .Text {text, _ = social_literal_text(member)}
+		if !googlemarketing_literal_field(&decoded, key, kind, text) {return {}, false}
+	}
 	return spec.make_operands(id, decoded.fields)
 }

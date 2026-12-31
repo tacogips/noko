@@ -16,8 +16,11 @@ For example, a step named `change` can point to this node.
 ```
 
 For authorized file input, the operation's operand schema names its file
-reference. Use an absolute path, exact byte length and lowercase SHA-256
-of the file. Supply the same path as a file grant at preview, run and resume.
+reference. Supply the exact byte length and lowercase SHA-256 of the file. Use an
+absolute path unless the family opens the input from its own private root.
+YouTube, Instagram, TikTok Business and Meta Marketing use relative paths
+within those roots. Supply
+the same path as a file grant at preview, run and resume.
 
 Preview an effect by selecting its exact account, operation, snapshot and
 step. The preview uses the operands from the registered definition.

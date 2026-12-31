@@ -41,11 +41,11 @@ x_preview_commitment :: proc(input: Native_Connector_Preview) -> (soc.Digest, bo
 	if !encoded {return {}, false}
 	h: hash.Context
 	hash.init(&h, .SHA256)
-	x_hash_field(&h, transmute([]u8)"noko.x.snapshot.v1")
+	x_hash_field(&h, transmute([]u8)string("noko.x.snapshot.v1"))
 	x_hash_field(&h, snapshot[:n])
 	x_hash_field(&h, c.source[:])
 	x_hash_field(&h, c.instance[:])
-	x_hash_field(&h, transmute([]u8)NATIVE_CATALOG_OWNER)
+	x_hash_field(&h, transmute([]u8)string(NATIVE_CATALOG_OWNER))
 	x_hash_field(&h, transmute([]u8)c.step)
 	out: soc.Digest
 	hash.final(&h, out[:])
@@ -61,7 +61,7 @@ x_launch_commitment :: proc(input: Native_Connector_Dispatch) -> (soc.Digest, bo
 	coordinates := [5]u64le{u64le(d.device), u64le(d.inode), u64le(ticket.run_id), u64le(ticket.step), u64le(ticket.serial)}
 	h: hash.Context
 	hash.init(&h, .SHA256)
-	x_hash_field(&h, transmute([]u8)"noko.x.dispatch.v1")
+	x_hash_field(&h, transmute([]u8)string("noko.x.dispatch.v1"))
 	x_hash_field(&h, preview[:])
 	x_hash_field(&h, d.policy[:])
 	x_hash_field(&h, (cast(^[40]u8)&coordinates)[:])

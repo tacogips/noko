@@ -147,11 +147,11 @@ social_account_name :: proc(text: string) -> bool {
 }
 
 @(private)
-decode_social :: proc(op: Native_Op, row: Social_Row, account: string, literal: Social_Literal) -> (Social_Record, bool) {
+decode_social :: proc(op: Native_Op, row: Social_Row, account: string, literal: Social_Literal, x_ids: ^[100]string) -> (Social_Record, bool) {
 	#partial switch op {
 	case .X:
 		id := x.ID(row.id)
-		value, ok := x_workflow_decode(id, literal)
+		value, ok := x_workflow_decode(id, literal, x_ids)
 		if ok {return X_Record{{SOCIAL_NATIVE_VERSION, id, account, value}}, true}
 	case .YouTube:
 		id := youtube.ID(row.id)
@@ -200,7 +200,8 @@ schema_social :: proc(s: ^Schema, obj: u32) -> bool {
 	if !social_unique_keys(s, value) {return false}
 	name := decoded(s, f.values[0])
 	row := native_social_lookup(name)
-	_, valid := decode_social(native_social_family(name), row, decoded(s, account), {s.tape, s.pool, s.source, value})
+	x_ids: [100]string
+	_, valid := decode_social(native_social_family(name), row, decoded(s, account), {s.tape, s.pool, s.source, value}, &x_ids)
 	if !valid {return reject(s, value, .Invalid_Value)}
 	if s.social_count == len(s.social_objects) {return reject(s, obj, .Count_Limit)}
 	s.social_objects[s.social_count] = obj
@@ -270,7 +271,7 @@ lower_native_social :: proc(p: ^Preparation, b: ^Backing, index: int, obj: u32, 
 	account := token_span(s.tape[lookup_member(s, obj, "account")])
 	value := lookup_member(s, obj, "operands")
 	row := native_social_lookup(name)
-	record, ok := decode_social(op, row, material(p.pool, account), {s.tape, p.pool, s.source, value})
+	record, ok := decode_social(op, row, material(p.pool, account), {s.tape, p.pool, s.source, value}, &b.social_x_ids)
 	if !ok {return {code = .Invalid_Value, phase = .Resolution, at = locate(s, s.tape[value].start)}}
 	b.social = record
 	b.social_literal = {s.tape[value].start, s.tape[value].end - s.tape[value].start}

@@ -1,6 +1,7 @@
 package main
 
 import "core:slice"
+import fp "../../flowplan"
 import registry "../../connectors/registry"
 import flowrun "../../flowrun"
 import guides "../../guides"
@@ -36,7 +37,14 @@ connector_social_run :: proc(args: []string) -> int {
 	family, route, found := connector_social_route(args[0])
 	if !found {return connector_social_unavailable()}
 	for operation in family.operations {
-		if args[1] == operation.id {return connector_social_invoke(route, args)}
+		if args[1] != operation.id {continue}
+		// X uses the shared saved preview grammar. The other families keep
+		// their own preview options and select the same checked catalog step.
+		if family.id == "x" {
+			flowrun.native_ignore_sigpipe()
+			if code, claimed := social_workflow_preview(args[1:], fp.Native_Op.X); claimed {return code}
+		}
+		return connector_social_invoke(route, args)
 	}
 	for command in family.social.commands {
 		if registry.social_words_match(args[1:], command.words) {

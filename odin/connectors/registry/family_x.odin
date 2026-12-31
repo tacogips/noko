@@ -1,6 +1,7 @@
 package connector_registry
 
 import "core:fmt"
+import "base:runtime"
 import spec "../x/spec"
 
 @(private = "file")
@@ -43,8 +44,13 @@ x_metadata := Social_Metadata{
 x_family := Family{id = "x", title = "X", hosts = X_Hosts[:], credential_hosts = X_Hosts[:],
 	credential_header = "Authorization", credential_prefix = "Bearer ", social = &x_metadata}
 
-// The integrator calls this with the matching CLI registration after the
-// shared saved adapters and independent X probes are ready.
+@(init, private = "file")
+register_x :: proc "contextless" () {
+	context = runtime.default_context()
+	_ = register_x_family()
+}
+
+// The compiled registry and the standalone fixture share this registration.
 register_x_family :: proc() -> bool {
 	if !spec.table_valid() || len(x_family.operations) != 0 {return false}
 	count := 0

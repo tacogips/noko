@@ -4,6 +4,7 @@ package flowplan
 import "core:mem"
 import "core:strings"
 import "core:testing"
+import x "../connectors/x/spec"
 
 @(private = "file")
 SOCIAL_TEST_EFFECT :: `{"op":"tiktok-business.campaigns.status.update","version":1,"account":"bw","operands":{"advertiserId":"123","resourceId":"456","resourceFamily":"MANUAL","status":"DISABLE"}}`
@@ -76,4 +77,22 @@ native_social_saved_compile_releases_each_failed_allocation :: proc(t: ^testing.
 		defer release(&refused)
 		testing.expect(t, refused == nil && reason.code == .Out_Of_Memory && fault.live == 0)
 	}
+}
+
+@(test)
+native_x_saved_post_ids_borrow_owned_plan_storage :: proc(t: ^testing.T) {
+	source, err := strings.clone(NATIVE_BEGIN +
+		`{"op":"x.posts","version":1,"account":"xr","operands":{"ids":["123","456"],"select":"id,text"}}` + NATIVE_END)
+	if !testing.expect(t, err == nil) {return}
+	defer delete(source)
+	plan, diagnostic := compile(transmute([]u8)source, nil, context.allocator)
+	defer release(&plan)
+	if !testing.expect_value(t, diagnostic.code, Code.None) {return}
+	mem.zero_slice(transmute([]u8)source)
+	op, view, found := native(&plan, 1)
+	typed, matches := view.(X_View)
+	if !testing.expect(t, found && matches && op == .X) {return}
+	ids, selected := x.value(&typed.operands, "ids").([]string)
+	testing.expect(t, selected && len(ids) == 2 && ids[0] == "123" && ids[1] == "456")
+	testing.expect(t, typed.operands.select_fields.count == 2 && typed.operands.select_fields.fields[1] == "text")
 }

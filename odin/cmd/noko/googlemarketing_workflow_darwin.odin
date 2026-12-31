@@ -15,7 +15,8 @@ import rh "../../runhost"
 @(private)
 googlemarketing_snapshot :: proc(args: []string, command: marketing.Command) -> int {
 	if command.mode != .Saved_Preview {return 2}
-	return social_workflow_preview(args, .Google_Marketing)
+	code, handled := social_workflow_preview(args, .Google_Marketing)
+	return code if handled else 2
 }
 
 @(private)

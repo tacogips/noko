@@ -413,6 +413,19 @@ verify :: proc(request: ^Request, out: []u8, allocator: mem.Allocator) -> Result
 
 bind :: proc(env: ^Environment, command: spec.Command, preview: soc.Digest, fresh: bool,
              allocator: mem.Allocator) -> (soc.Digest, bool) {
+ return bind_impl(env, command, preview, fresh, false, allocator)
+}
+
+// The saved host binds the actual launch separately from the family policy
+// sample. Only that host can supply the physical launch for execution.
+bind_physical :: proc(env: ^Environment, command: spec.Command, preview: soc.Digest, fresh: bool,
+                      allocator: mem.Allocator) -> (soc.Digest, bool) {
+ return bind_impl(env, command, preview, fresh, true, allocator)
+}
+
+@(private)
+bind_impl :: proc(env: ^Environment, command: spec.Command, preview: soc.Digest, fresh, physical_launch: bool,
+                  allocator: mem.Allocator) -> (soc.Digest, bool) {
  if preview == {} {return {}, false}
  preview := preview
  arena: mem.Dynamic_Arena
@@ -455,10 +468,11 @@ bind :: proc(env: ^Environment, command: spec.Command, preview: soc.Digest, fres
   ig.frame(&h, yes.id[:])
   ig.frame(&h, yes.confirm[:])
   launch = ig.finish(&h)
-  request.launch = launch
-  _, valid = soc.check_approval(&request.effects, &state.plan, yes, launch, true)
+  if !physical_launch {request.launch = launch}
+  _, valid = soc.check_approval(&request.effects, &state.plan, yes, request.launch, true)
   if !valid && !fresh {
-   _, valid = soc.check_approval(&request.effects, &state.plan, yes, launch, false)
+   if physical_launch {request.launch = soc.workflow_consumed_launch(&request.effects, &state.plan, yes)}
+   _, valid = soc.check_approval(&request.effects, &state.plan, yes, request.launch, false)
   }
  }
  closed := soc.file_close(&pinned)

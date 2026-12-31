@@ -639,12 +639,6 @@ bind :: proc(host: ^Host, cmd: Command, preview, launch: effects.Digest, fresh: 
 	defer cleanup(&work)
 	if !bind_operation(&work, scratch) {return {}, false}
 	launch := launch
-	if cmd.mode == .Apply && !fresh && launch == {} {
-		original, found := read_launch(&work.ctx, cmd.approval.id)
-		if !found {return {}, false}
-		launch = original
-		work.launch = original
-	}
 	sealed: effects.Digest
 	if cmd.mode == .Apply {
 		p, valid := plan(&work, preview)
@@ -652,7 +646,12 @@ bind :: proc(host: ^Host, cmd: Command, preview, launch: effects.Digest, fresh: 
 		approval, restored := restore_issued(&work, cmd.approval)
 		if !restored {return {}, false}
 		verified: bool
-		sealed, verified = effects.check_approval(&work.ctx, &p, approval, launch, fresh)
+		sealed, verified = effects.check_approval(&work.ctx, &p, approval, launch, true)
+		if !fresh && !verified {
+			if launch == {} {launch, _ = read_launch(&work.ctx, cmd.approval.id)}
+			work.launch = launch
+			sealed, verified = effects.check_approval(&work.ctx, &p, approval, launch, false)
+		}
 		if !verified {return {}, false}
 	} else {
 		attach(&work, &work.fixed, 0)

@@ -106,10 +106,13 @@ thread_auth_at :: proc(state: ^Thread_Host, args: []string, command: accounts.Au
 		return accounts.run_auth(&state.env, .Threads, args, out)
 	}
 	raw: [Thread_Private_Bytes+1]u8
-	decoded: [8*Thread_Private_Bytes]u8
+	allocator := context.allocator
+	decoded, err := make([]u8, 8*Thread_Private_Bytes, allocator)
+	if err != nil {return 1, 0}
+	defer delete(decoded, allocator)
 	defer mem.zero_explicit(&raw, size_of(raw))
-	defer mem.zero_explicit(&decoded, size_of(decoded))
-	packet, valid := thread_private_read(state.effect.deadline, raw[:], decoded[:])
+	defer mem.zero_explicit(raw_data(decoded), len(decoded))
+	packet, valid := thread_private_read(state.effect.deadline, raw[:], decoded)
 	fields := "app-account"
 	if command.verb == .Login {fields = "policy,access-token,expires-at,app-account,hook-body,hook-signature"}
 	if !valid || !thread_shape(packet, fields) {return 2, 0}
@@ -200,12 +203,14 @@ thread_private_command :: proc(state: ^Thread_Host, call: spec.Invocation, out: 
 		return (n if closed && ok else 0), (.Complete if closed && ok else .Denied)
 	}
 	raw: [Thread_Private_Bytes+1]u8
-	decoded: [8*Thread_Private_Bytes]u8
+	decoded, alloc_err := make([]u8, 8*Thread_Private_Bytes, a)
+	if alloc_err != nil {return 0, .Unsent}
+	defer delete(decoded, a)
 	defer mem.zero_explicit(&raw, size_of(raw))
-	defer mem.zero_explicit(&decoded, size_of(decoded))
+	defer mem.zero_explicit(raw_data(decoded), len(decoded))
 	deadline := time.tick_add(time.tick_now(), 120*time.Second)
 	if state != nil {deadline = state.effect.deadline}
-	packet, valid := thread_private_read(deadline, raw[:], decoded[:])
+	packet, valid := thread_private_read(deadline, raw[:], decoded)
 	if !valid {return 0, .Invalid}
 	fields: string
 	#partial switch call.id {
@@ -336,7 +341,7 @@ thread_redirect_pin :: proc(root: posix.FD, alias, wanted_client: string, out: [
 	info: posix.stat_t
 	size: int
 	read := false
-	if journal.private_input_stat(fd, &info) && info.st_size > 0 && info.st_size <= i64(len(out)) {
+	if journal.private_input_stat(fd, &info) && info.st_size > 0 && i64(info.st_size) <= i64(len(out)) {
 		size = int(info.st_size)
 		read = journal.read_open(fd, out[:size])
 	}

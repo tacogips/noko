@@ -313,5 +313,5 @@ native_service_dispatch_valid :: proc(d: ^Native_Dispatch) -> bool {
 	       pinned.instance != {} && d.connector.policy != {} && d.connector.inode != 0 &&
 	       ticket.run_id != 0 && ticket.serial != 0 && ticket.wave == 0 && ticket.item == 0 &&
 	       (!fpl.native_social_operation(d.op) || d.binding != {} && pinned.operands != {} && d.connector.device != 0 && d.live_ctx != nil &&
-	        ticket.step == pinned.step_index)
+	        ticket.step == pinned.step_index && (d.service_binding == {} || d.service_binding == d.binding))
 }

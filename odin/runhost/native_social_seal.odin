@@ -1,11 +1,11 @@
-#+build darwin
 package runhost
 
 import "core:crypto/sha2"
 import fp "../flowplan"
 
 @(private)
-social_hash_preview :: proc(h: ^sha2.Context_256, op: fp.Native_Op, p: Native_Connector_Preview) {
+social_hash_preview :: proc(h: ^sha2.Context_256, op: fp.Native_Op, input: Native_Connector_Preview) {
+	p := input
 	catalog_launch_hash_text(h, "noko-native-social-preview-1")
 	catalog_launch_hash_text(h, fp.native_social_name(op))
 	catalog_launch_hash_number(h, fp.SOCIAL_NATIVE_VERSION)
@@ -57,7 +57,8 @@ social_hash_grant :: proc(h: ^sha2.Context_256, g: Social_Grant_View) {
 		catalog_launch_hash_text(h, item.operation)
 		catalog_launch_hash_text(h, item.account)
 	}
-	for files in ([4]Social_File_Grants{r.read, r.create, r.headers, r.body}) {
+	for file_grants in ([4]Social_File_Grants{r.read, r.create, r.headers, r.body}) {
+		files := file_grants
 		catalog_launch_hash_number(h, u64(files.count))
 		for path in files.paths[:files.count] {catalog_launch_hash_text(h, path)}
 	}
@@ -70,9 +71,10 @@ native_social_store_seal :: proc(s: ^Session, prior: [32]u8) -> [32]u8 {
 	if social_grant_view(&s.native_grant.service).op == .Invalid {return prior}
 	h: sha2.Context_256
 	out: [32]u8
+	original := prior
 	sha2.init_256(&h)
 	catalog_launch_hash_text(&h, "noko-native-social-store-1")
-	catalog_launch_hash_text(&h, transmute(string)prior[:])
+	catalog_launch_hash_text(&h, transmute(string)original[:])
 	catalog_launch_hash_text(&h, s.req.root)
 	catalog_launch_hash_number(&h, s.req.run_id)
 	catalog_launch_hash_number(&h, s.device)

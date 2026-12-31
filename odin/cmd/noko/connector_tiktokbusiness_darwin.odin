@@ -82,7 +82,7 @@ tiktokbusiness_open :: proc(h: ^TikTok_Business_Host, provision, journal, input:
 	if journal || input {
 		if provision {
 			made := posix.mkdirat(h.root, "tiktok-business", {.IRUSR, .IWUSR, .IXUSR})
-			if made != .OK && made != .EEXIST {return false}
+			if made != .OK && posix.errno() != .EEXIST {return false}
 			if posix.fsync(h.root) != .OK {return false}
 		}
 		h.dir = posix.openat(h.root, "tiktok-business", {.DIRECTORY, .NOFOLLOW, .CLOEXEC})

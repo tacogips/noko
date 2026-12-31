@@ -188,6 +188,11 @@ social_file_path :: proc(path: string) -> bool {
 
 // Exact file reference grammar shared with family decoders.
 social_literal_file :: proc(value: Social_Literal, limit: u64) -> (Social_File_Ref, bool) {
+	return social_literal_file_checked(value, limit, social_file_path)
+}
+
+@(private)
+social_literal_file_checked :: proc(value: Social_Literal, limit: u64, path_valid: proc(string) -> bool) -> (Social_File_Ref, bool) {
 	if social_literal_kind(value) != .Object {return {}, false}
 	out: Social_File_Ref
 	seen: bit_set[enum {Path, Length, Digest}]
@@ -200,15 +205,15 @@ social_literal_file :: proc(value: Social_Literal, limit: u64) -> (Social_File_R
 		switch key {
 		case "path":
 			out.path, ok = social_literal_text(v)
-			if !ok || !social_file_path(out.path) {return {}, false}
+			if !ok || !path_valid(out.path) {return {}, false}
 			seen += {.Path}
 		case "length":
 			out.length, ok = social_literal_uint(v, limit)
 			if !ok {return {}, false}
 			seen += {.Length}
 		case "sha256":
-			text, ok := social_literal_text(v)
-			if !ok || len(text) != 2*len(out.sha256) {return {}, false}
+			text, decoded := social_literal_text(v)
+			if !decoded || len(text) != 2*len(out.sha256) {return {}, false}
 			for i in 0..<len(out.sha256) {
 				hi, high_ok := social_hex(text[2*i])
 				lo, low_ok := social_hex(text[2*i+1])
@@ -228,4 +233,16 @@ social_hex :: proc(c: u8) -> (u8, bool) {
 	if c >= '0' && c <= '9' {return c-'0', true}
 	if c >= 'a' && c <= 'f' {return c-'a'+10, true}
 	return 0, false
+}
+
+// Count immediate children of a checked object or array.
+social_literal_len :: proc(parent: Social_Literal) -> int {
+	count := 0
+	value: Social_Literal
+	for {
+		_, next, found := social_literal_next(parent, value)
+		if !found {return count}
+		count += 1
+		value = next
+	}
 }

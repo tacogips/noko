@@ -151,7 +151,7 @@ lock_private :: proc(dir: posix.FD, leaf: cstring) -> posix.FD {
 	if !private_directory(dir) {return -1}
 	fd := posix.openat(dir, leaf, {.RDWR, .CREAT, .NOFOLLOW, .NONBLOCK, .CLOEXEC}, {.IRUSR, .IWUSR})
 	if fd < 0 {return -1}
-	if !private_payload_ok(fd, 0) || intent_flock(fd, 2 | 4) != 0 {
+	if !private_regular(fd, 0) || intent_flock(fd, 2 | 4) != 0 {
 		posix.close(fd)
 		return -1
 	}

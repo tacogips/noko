@@ -147,3 +147,26 @@ check_approval :: proc(ctx: ^Context, plan: ^Plan, approval: Approval,
 	if use != .Verified || !related(&preview, &used) || used.parent != preview.tag || used.launch != launch {return {}, false}
 	return digest, true
 }
+
+// Sample a saved binding before or after consumption. Recovering a launch
+// here authenticates the binding for inspection only. The executor still
+// requires the physical dispatch's launch to match before reopening.
+check_workflow_binding :: proc(ctx: ^Context, plan: ^Plan, approval: Approval,
+                               expected_launch: Digest, unused: bool) -> (Digest, bool) {
+	if digest, ok := check_approval(ctx, plan, approval, expected_launch, true); ok || unused {
+		return digest, ok
+	}
+	launch := expected_launch
+	if launch == {} {launch = workflow_consumed_launch(ctx, plan, approval)}
+	return check_approval(ctx, plan, approval, launch, false)
+}
+
+// Recover a sealed launch coordinate for metadata inspection. Call
+// check_approval with this coordinate to authenticate the current plan.
+workflow_consumed_launch :: proc(ctx: ^Context, plan: ^Plan, approval: Approval) -> Digest {
+	if plan == nil || plan.preview == {} || approval.id == {} || approval.confirm == {} ||
+	   !allowed(ctx, {point = .Apply, access = plan.access, intent = approval.id}) {return {}}
+	used, found := record_read(ctx, record_leaf(approval.id, .Consumed), .Consumed)
+	if found != .Verified || used.id != approval.id || !equal_digest(used.parent, approval.confirm) {return {}}
+	return used.launch
+}

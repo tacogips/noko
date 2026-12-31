@@ -2,7 +2,6 @@
 package main
 
 import "core:fmt"
-import "core:mem"
 import "core:os"
 import "core:sys/posix"
 import "core:time"

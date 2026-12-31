@@ -513,7 +513,7 @@ execute :: proc(env: ^Environment, command: Command, out: []u8,
 }
 
 // Saved identity construction performs account metadata inspection only.
-// For a reopened effect the host supplies the original consumed launch seal.
+// An omitted launch is recovered only from the authenticated consumed record.
 bind_workflow :: proc(env: ^Environment, command: Command, preview, launch: soc.Digest, fresh: bool,
                       allocator: mem.Allocator) -> (soc.Digest, bool) {
 	if preview == {} || (command.verb != .Apply && command.verb != .Read) {return {}, false}
@@ -551,7 +551,7 @@ bind_workflow :: proc(env: ^Environment, command: Command, preview, launch: soc.
 		approval := command.approval
 		ctx := effects_context(&op)
 		if !load_clock(ctx.dir, &approval) {return {}, false}
-		identity, checked := soc.check_approval(&ctx, &plan, approval, launch, fresh)
+		identity, checked := soc.check_workflow_binding(&ctx, &plan, approval, launch, fresh)
 		if !checked {return {}, false}
 		frame_bytes(&h, identity[:])
 		frame_bytes(&h, approval.id[:])

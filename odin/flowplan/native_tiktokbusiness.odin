@@ -45,10 +45,10 @@ tiktokbusiness_workflow_decode :: proc(id: spec.ID, value: Social_Literal) -> (s
 		operands = spec.Advertiser_Get{advertiser}
 	} else {
 		if !advertiser_ok {return nil, false}
-		if file, found := social_literal_member(value, "input"); found {
+		if file, has_file := social_literal_member(value, "input"); has_file {
 			if id != .Reports_Integrated || size != 2 {return nil, false}
-			ref, ok := social_literal_file(file)
-			if !ok || !spec.file_path(ref.path) {return nil, false}
+			ref, ok := social_literal_file_checked(file, spec.INPUT_LIMIT, spec.file_path)
+			if !ok {return nil, false}
 			operands = spec.Report_File{advertiser, {ref.path, ref.length, ref.sha256}}
 		} else {
 			page := spec.Pagination{1, 100}
@@ -56,7 +56,7 @@ tiktokbusiness_workflow_decode :: proc(id: spec.ID, value: Social_Literal) -> (s
 			for key, i in ([]string{"page", "pageSize"}) {
 				entry, found := social_literal_member(value, key)
 				if !found {continue}
-				n, ok := social_literal_uint(entry)
+				n, ok := social_literal_uint(entry, spec.PAGE_LIMIT)
 				if !ok || n == 0 || n > spec.PAGE_LIMIT {return nil, false}
 				if i == 0 {page.page = u32(n)} else {page.size = u32(n)}
 				fields += 1
@@ -102,14 +102,16 @@ tt_literal_text :: proc(obj: Social_Literal, name: string) -> (string, bool) {
 tt_literal_array :: proc(obj: Social_Literal, name: string, out: []string) -> int {
 	array, present := social_literal_member(obj, name)
 	if !present || social_literal_kind(array) != .Array {return 0}
-	n := social_literal_len(array)
-	if n < 1 || n > len(out) {return 0}
-	for i in 0..<n {
-		value, found := social_literal_item(array, i)
-		if !found {return 0}
+	n := 0
+	value: Social_Literal
+	for {
+		_, next, found := social_literal_next(array, value)
+		if !found {return n}
+		if n == len(out) {return 0}
+		value = next
 		text, ok := social_literal_text(value)
 		if !ok {return 0}
-		out[i] = text
+		out[n] = text
+		n += 1
 	}
-	return n
 }

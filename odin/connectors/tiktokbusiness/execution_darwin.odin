@@ -524,11 +524,6 @@ bind_saved :: proc(host: ^Host, request: Request, fresh: bool, a: mem.Allocator)
 		if command.confirm_status != update_value(command.operands).status || !scope_load(host, &command, &scope) {
 			return {}, false
 		}
-		if !fresh {
-			pin, found := launch_load(host, command.approval.id)
-			if !found || pin.preview != request.preview || (request.launch != {} && pin.launch != request.launch) {return {}, false}
-			launch = pin.launch
-		}
 	} else if command.mode != .Read {
 		return {}, false
 	}
@@ -539,7 +534,14 @@ bind_saved :: proc(host: ^Host, request: Request, fresh: bool, a: mem.Allocator)
 	if command.mode == .Apply {
 		if !plan_update(&c, request.preview) {return {}, false}
 		matched: bool
-		approval, matched = fx.check_approval(&c.ctx, &c.plan, command.approval, launch, fresh)
+		approval, matched = fx.check_approval(&c.ctx, &c.plan, command.approval, {}, true)
+		if !fresh && !matched {
+			pin, found := launch_load(host, command.approval.id)
+			if !found || pin.preview != request.preview || (request.launch != {} && pin.launch != request.launch) {return {}, false}
+			current.launch = pin.launch
+			c.launch = pin.launch
+			approval, matched = fx.check_approval(&c.ctx, &c.plan, command.approval, pin.launch, false)
+		}
 		if !matched {return {}, false}
 	}
 	return saved_binding_value(&c, current, approval, a)

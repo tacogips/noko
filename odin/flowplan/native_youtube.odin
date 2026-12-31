@@ -131,7 +131,7 @@ youtube_literal_file :: proc(value: Social_Literal, index: u32, limit: u64) -> (
 		case "sha256":
 			text := youtube_literal_text(value, i+1)
 			if file.sha256 != {} || arg.kind != .Text || len(text) != 64 {return {}, false}
-			for b, j in &file.sha256 {
+			for &b, j in &file.sha256 {
 				hi, a := hex_nibble(text[2*j])
 				lo, z := hex_nibble(text[2*j+1])
 				if !a || !z {return {}, false}

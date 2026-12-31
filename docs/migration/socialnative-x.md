@@ -65,7 +65,11 @@ lookup and author collection, persisted digest, media and attachments,
 private account import and refresh, and the full reviewed offline parity
 matrix remain open.
 
-Connect the shared X saved operation and grant arms, checked literal
-accessors, and launch-coordinate resume binding before installing discovery
-with the CLI callbacks. Keep the separately scoped read gap and all runtime,
-safety, counterexample, replay and final acceptance gates open until verified.
+Saved X steps take operation fields directly in their operands object, plus
+`select` as a comma-separated string and optional `timeoutMs`. An effect
+can also bind its `correlation`. Preview a registered effect with
+`--plan --snapshot TOKEN --step STEP`, the exact account and operation
+grant, and the actor reader grant if required. The run host derives the
+launch commitment from the selected snapshot and physical dispatch.
+The separately scoped read gap and runtime, safety, counterexample,
+replay and final acceptance gates remain open until verified.

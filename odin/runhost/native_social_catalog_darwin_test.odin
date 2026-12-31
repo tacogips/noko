@@ -282,3 +282,27 @@ native_social_all_family_selectors_use_the_closed_arm :: proc(t: ^testing.T) {
 		testing.expect(t, !native_service_grant_matches(&grant.service, fixture.op, fp.Public_Page_View{}))
 	}
 }
+
+@(test)
+native_social_file_grants_follow_the_selected_family_root :: proc(t: ^testing.T) {
+	for fixture in ([]struct{selector, path: string, effect, allowed: bool}{
+		{"meta-marketing.plan.apply@mw", "plans/paused.json", true, true},
+		{"meta-marketing.plan.apply@mw", "../paused.json", true, false},
+		{"meta-marketing.plan.apply@mw", "/elsewhere/paused.json", true, false},
+		{"instagram.moderate.reply@iw", "reply.json", true, true},
+		{"instagram.moderate.reply@iw", "input/../reply.json", true, false},
+		{"youtube.collect@yr", "batch.json", false, true},
+		{"tiktok-business.reports.integrated@br", "reports/query.json", false, true},
+		{"tiktok-business.campaigns.list@br", "reports/query.json", false, false},
+	}) {
+		args: [20]string
+		n := copy(args[:], []string{"--store", "/private/synthetic", "--run-id", "29", "--catalog-snapshot", SOCIAL_TOKEN,
+			"--authorize-launch", "--connector-grant", fixture.selector, "--connector-read-grant", fixture.path})
+		if fixture.effect {
+			n += copy(args[n:], []string{"--connector-apply", SERVICE_TEST_ID, "--connector-confirm", SERVICE_TEST_CONFIRM})
+		}
+		req, status := parse_request("run", args[:n])
+		testing.expect(t, (status == .Ok) == fixture.allowed)
+		if fixture.allowed {testing.expect(t, validate_request(req))}
+	}
+}

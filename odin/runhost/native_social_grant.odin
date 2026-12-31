@@ -116,16 +116,30 @@ social_grant_valid :: proc(g: Social_Grant_View, preview: bool) -> bool {
 			if prior == item {return false}
 		}
 	}
-	for files in ([4]Social_File_Grants{r.read, r.create, r.headers, r.body}) {
+	for files, field in ([4]Social_File_Grants{r.read, r.create, r.headers, r.body}) {
 		if int(files.count) > len(files.paths) {return false}
 		for path, i in files.paths {
 			if i >= int(files.count) {
 				if path != "" {return false}
 				continue
 			}
-			if !fp.social_file_path(path) {return false}
-			for prior in files.paths[:i] {
-				if prior == path {return false}
+			valid := fp.social_file_path(path)
+			if g.op == .Meta_Marketing && metamarketing.ID(g.id) == .Plan_Apply && field == 0 {
+				valid = metamarketing.relative_path(path)
+			}
+			if g.op == .Instagram && (field == 0 || field == 3) {
+				valid = instagram.relative_path(path)
+			}
+			if field == 0 {
+				#partial switch g.op {
+				case .YouTube: valid = youtube.file_valid({path = path}, max(u64))
+				case .TikTok_Business:
+					if tiktokbusiness.ID(g.id) == .Reports_Integrated {valid = tiktokbusiness.file_path(path)}
+				}
+			}
+			if !valid {return false}
+			for prior in 0..<i {
+				if files.paths[prior] == path {return false}
 			}
 		}
 	}
@@ -175,7 +189,8 @@ social_set_text :: proc(dst: ^string, value: string) -> bool {
 
 @(private)
 social_add_file :: proc(files: ^Social_File_Grants, path: string) -> bool {
-	if int(files.count) >= len(files.paths) || !fp.social_file_path(path) {return false}
+	// The completed selector checks the path against the family and right.
+	if int(files.count) >= len(files.paths) || !social_option_text(path) {return false}
 	for prior in files.paths[:files.count] {
 		if prior == path {return false}
 	}

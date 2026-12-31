@@ -11,7 +11,6 @@ import "../../approot"
 import auth "../../connectors/auth"
 import journal "../../connectors/intentstore"
 import registry "../../connectors/registry"
-import secret "../../connectors/secret"
 import accounts "../../connectors/socialauth"
 import effects "../../connectors/soceffects"
 import threads "../../connectors/thread"
@@ -131,7 +130,7 @@ thread_open :: proc(state: ^Thread_Host, credential_create, journal_open, journa
 thread_private_dir :: proc(root: posix.FD, name: cstring, create: bool) -> posix.FD {
 	if create {
 		status := posix.mkdirat(root, name, {.IRUSR, .IWUSR, .IXUSR})
-		if status != .OK && status != .EEXIST {return -1}
+		if status != .OK && posix.errno() != .EEXIST {return -1}
 		if status == .OK && posix.fsync(root) != .OK {return -1}
 	}
 	fd := posix.openat(root, name, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
