@@ -356,7 +356,7 @@ class GroupTests(unittest.TestCase):
         arguments = ["quint", "verify", str(model), "--invariant", "safe"]
         with contextlib.chdir(self.root), patch.object(formal, "run", run), \
                 patch.object(formal, "ensure_ready", lambda _: None), \
-                patch.object(formal, "report", lambda row, **_: row["exit"]):
+                patch.object(formal, "report", lambda row, reused=False: row["exit"]):
             self.assertEqual(formal.main([".raven/raven", *arguments]), 124)
             with patch.dict(os.environ, RAVEN_VERIFY_FRESH="1"):
                 self.assertEqual(formal.main(["bin/raven", *arguments]), 124)
@@ -380,7 +380,7 @@ class GroupTests(unittest.TestCase):
         arguments = ["quint", "run", str(model), "--backend", "rust", "--n-traces=1",
                      "--seed=17", "--out-itf", str(template)]
         with contextlib.chdir(self.root), patch.object(formal, "run", run), \
-                patch.object(formal, "report", lambda row, **_: row["exit"]):
+                patch.object(formal, "report", lambda row, reused=False: row["exit"]):
             self.assertEqual(formal.main(arguments), 0)
             product = folder / "seed-0.itf.json"
             self.assertEqual(product.read_bytes(), b'{"states": []}\n')
