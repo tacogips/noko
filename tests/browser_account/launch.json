@@ -17,7 +17,7 @@
     "vendor/odin-epub": "d53f61b4ff0e5a9a1bbcf3866a0cf6e886695f04",
     "vendor/odin-graphql": "fe4816fa63e14c8694a26276130b96fc21085118",
     "vendor/odin-http-client": "24915080305d1c3e9e07bc64ab6be3920776d715",
-    "vendor/odin-pdf": "8bc88789f522f8085695634a291cc46400d2a8",
+    "vendor/odin-pdf": "8bc88789f522f8085695634c4a291cc46400d2a8",
     "vendor/raven": "9fb5bc05a5e8e5299daec843e15e59b1f72c0258",
     "vendor/soko": "2596ef557673c1391ce557dfe8f5ee01d1c991be"
   },
@@ -339,8 +339,8 @@
     },
     {
       "path": "tests/browser_account/test_gate.py",
-      "length": 7175,
-      "sha256": "19cf567d4f6ae6770e1ec807fa50f1d7b9936f48741a22eda9ad7d77cba6d1ca"
+      "length": 9282,
+      "sha256": "c234dd497abc1d609f4d452e71ceaeef893ec421c1c021fc6ff8dc17b08e9e0f"
     },
     {
       "path": "tests/device_approve/journey.py",

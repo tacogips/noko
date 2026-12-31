@@ -3,13 +3,18 @@
 import importlib.util
 import os
 from pathlib import Path
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location("browser_account_gate", Path(__file__).with_name("gate.py"))
 gate = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gate)
+
+with patch.object(sys, "path", [str(gate.ROOT / "scripts"), *sys.path]):
+    import check_modes
 
 
 class GateControls(unittest.TestCase):
@@ -39,6 +44,21 @@ class GateControls(unittest.TestCase):
         path.symlink_to(self.root / "consumer/linux_only_linux.odin")
         with self.assertRaisesRegex(gate.GateError, "single-link"):
             gate.check_sources(self.root, rows)
+
+        dependency = "vendor/fixture"
+        digest = "0123456789abcdef0123456789abcdef01234567"
+        tree = f"160000 commit {digest}\t{dependency}\n"
+        run = SimpleNamespace(invoke=lambda *args, **kwargs: tree,
+                              manifest={"gitlinks": {dependency: digest}})
+        gate.check_gitlinks(run, ["git"], {}, "gitlinks")
+        for damaged in (digest[:-2], "f" + digest[1:]):
+            run.manifest["gitlinks"][dependency] = damaged
+            with self.subTest(pin=damaged), self.assertRaisesRegex(gate.GateError, "pinned dependency revisions"):
+                gate.check_gitlinks(run, ["git"], {}, "gitlinks")
+        run.manifest["gitlinks"][dependency] = digest
+        tree += f"160000 commit {digest[:-2]}\tvendor/extra\n"
+        with self.assertRaisesRegex(gate.GateError, "invalid gitlink row"):
+            gate.check_gitlinks(run, ["git"], {}, "gitlinks")
 
     def test_witness_inventory(self):
         init = SimpleNamespace(inp={"op": "init"}, expected={"phase": "cli"})
@@ -103,8 +123,9 @@ class GateControls(unittest.TestCase):
         installed.chmod(0o500)
         build = dict(binary=gate.executable(binary), mode="none")
         gate.installed_identity(build, installed, "none")
-        with self.assertRaisesRegex(gate.GateError, "mode"):
-            gate.installed_identity(build, installed, "speed")
+        with patch.dict(os.environ, {check_modes.VARIABLE: "1"}):
+            with self.assertRaisesRegex(gate.GateError, "mode"):
+                gate.installed_identity(build, installed, check_modes.last())
         installed.unlink()
         with installed.open("xb") as replacement:
             replacement.write(b"subbed")
@@ -118,13 +139,30 @@ class GateControls(unittest.TestCase):
             gate.installed_identity(build, installed, "none")
 
     def test_mode_matrix(self):
-        gate.complete_modes({"none": {}, "speed": {}}, ("none", "speed"))
-        gate.complete_modes({"none": {}}, ("none",))
-        with self.assertRaisesRegex(gate.GateError, "mode matrix"):
-            gate.complete_modes({"none": {}}, ("none", "speed"))
-        with self.assertRaisesRegex(gate.GateError, "mode matrix"):
-            gate.complete_modes({"speed": {}, "none": {}}, ("none", "speed"))
-        with self.assertRaisesRegex(gate.GateError, "release mode"):
-            gate.requested_modes(lambda _: (), "0")
-        with self.assertRaisesRegex(gate.GateError, "selected modes"):
-            gate.requested_modes(lambda entries: entries[:1], "1")
+        with patch.dict(os.environ):
+            os.environ.pop(check_modes.VARIABLE, None)
+            checked = gate.requested_modes(check_modes)
+            self.assertEqual(checked, ("none",))
+            gate.complete_modes(dict.fromkeys(checked), checked)
+            os.environ[check_modes.VARIABLE] = ""
+            self.assertEqual(gate.requested_modes(check_modes), checked)
+
+            os.environ[check_modes.VARIABLE] = "1"
+            release = gate.requested_modes(check_modes)
+            self.assertEqual(release, (*checked, check_modes.last()))
+            gate.complete_modes(dict.fromkeys(release), release)
+            for incomplete in (checked, release[::-1]):
+                with self.subTest(completed=incomplete), self.assertRaisesRegex(gate.GateError, "mode matrix"):
+                    gate.complete_modes(dict.fromkeys(incomplete), release)
+            for incorrect in (checked, release[::-1], (*checked, *checked)):
+                with self.subTest(selected=incorrect), patch.object(check_modes, "select", return_value=incorrect):
+                    with self.assertRaisesRegex(gate.GateError, "selected modes"):
+                        gate.requested_modes(check_modes)
+
+            os.environ[check_modes.VARIABLE] = ""
+            with patch.object(check_modes, "select", return_value=release):
+                with self.assertRaisesRegex(gate.GateError, "selected modes"):
+                    gate.requested_modes(check_modes)
+            os.environ[check_modes.VARIABLE] = "0"
+            with self.assertRaisesRegex(gate.GateError, "release mode"):
+                gate.requested_modes(check_modes)

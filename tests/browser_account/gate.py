@@ -20,7 +20,7 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = ROOT / "tests/browser_account"
-MANIFEST_SHA256 = "51395e9cb36a8b33cde2b442abf45e24dc3bd8aafd905ad1b36714efe7a668e7"
+MANIFEST_SHA256 = "26b0d86acbbd13df4c7c495b964186146a2b20f75c219f361aafdc0ab73510ae"
 PYTHON = (sys.executable, "-IB")
 MODEL = "odin/localweb/account.qnt"
 PROOF = "odin/localweb/proofs/AccountPort.lean"
@@ -39,7 +39,6 @@ REPLAY_CONTROLS = (
     "stale_model_digest_is_refused", "omitted_duplicate_and_changed_native_rows_are_refused",
     "mutant_must_first_diverge_at_the_intended_cut", "itf_successor_must_keep_every_observation",
 )
-MODES = {"none": ("none",), "speed": ("none", "speed")}
 HEX = re.compile(r"[0-9a-f]{64}")
 ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 
@@ -365,19 +364,24 @@ def import_dependencies():
     # absolute Python and isolated-mode subprocesses with explicitly added roots.
     for directory in ("scripts", "scripts/migration", "tests", "tests/browser_account", "tests/local_web"):
         sys.path.append(str(ROOT / directory))
-    names = ("check_modes", "formal", "formal_evidence", "odin_paths", "replay", "workflow_process")
+    import check_modes
+
+    names = ("formal", "formal_evidence", "odin_paths", "replay", "workflow_process")
     entries = ("scripts/check_modes.py", FORMAL, "scripts/migration/formal_evidence.py", "scripts/odin_paths.py",
                "tests/browser_account/replay.py", "tests/workflow_process.py")
-    modules = tuple(importlib.import_module(name) for name in names)
+    modules = (check_modes, *(importlib.import_module(name) for name in names))
     for module, entry in zip(modules, entries):
         exact(Path(module.__file__).resolve(strict=True), ROOT / entry, "verification driver origin")
     return modules
 
 
-def requested_modes(select, release):
+def requested_modes(check_modes):
+    release = os.environ.get(check_modes.VARIABLE, "")
     require(release in ("", "1"), "invalid Odin release mode")
-    modes = tuple(select(("none", "speed")))
-    exact(modes, MODES["speed" if release else "none"], "selected modes")
+    modes = tuple(check_modes.select(("none", "speed")))
+    exact(len(modes), 2 if release else 1, "selected modes count")
+    exact(modes[0], "none", "selected modes baseline")
+    exact(modes[-1], check_modes.last(), "selected modes final")
     return modes
 
 
@@ -994,10 +998,16 @@ def tool_identity(run, formal, raven, env):
 
 def check_gitlinks(run, git, env, label):
     output = run.invoke(label, [*git, "ls-tree", "-r", "HEAD", "vendor"], env=env)
-    rows = re.findall(r"(?m)^160000 commit ([0-9a-f]{40})\t([^\n]+)$", output)
-    require(len(rows) == len({path for _, path in rows}),
-            "duplicate pinned dependency")
-    exact({path: digest for digest, path in rows}, run.manifest["gitlinks"], "pinned dependency revisions")
+    gitlinks = {}
+    for line in output.splitlines():
+        if not line.startswith("160000 "):
+            continue
+        match = re.fullmatch(r"160000 commit ([0-9a-f]{40})\t(.+)", line)
+        require(match is not None, "invalid gitlink row")
+        digest, path = match.groups()
+        require(path not in gitlinks, "duplicate pinned dependency")
+        gitlinks[path] = digest
+    exact(gitlinks, run.manifest["gitlinks"], "pinned dependency revisions")
 
 
 def check_custody(run, work, env):
@@ -1056,7 +1066,7 @@ def main():
     exact(replay.reviewed_inventory((ROOT / MODEL).read_text()),
           {name: set(rows) for name, rows in manifest["runs"].items()}, "model declarations")
     exact(tuple(manifest["dispatch"]["nativeObservations"]), replay.FIELDS, "native observation schema")
-    modes = requested_modes(modes_helper.select, os.environ.get("ODIN_CHECK_RELEASE", ""))
+    modes = requested_modes(modes_helper)
     raven, revision = validate_authority(formal, manifest)
     formal_env = dict(os.environ)
     formal_env.update(NO_COLOR="1")
