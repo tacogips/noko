@@ -470,7 +470,8 @@ browser_journey_client :: proc(job: ^Browser_Journey) {
 		body, status, probe_err := probe(job.home, .Graphql)
 		defer delete(body)
 		job.graph_error, job.graph_status = probe_err, status
-		job.graph_body_matches = string(body) == browser_graph_body(job.port)
+		expected_body: [BROWSER_GRAPH_BODY_MAX]u8
+		job.graph_body_matches = string(body) == browser_graph_body(expected_body[:], job.port)
 	}
 }
 
@@ -490,8 +491,26 @@ browser_announce :: proc(line: string) -> bool {
 browser_graph_limit :: proc() -> int {return 1024}
 
 @(private = "file")
-browser_graph_body :: proc(port: u16) -> string {
-	return fmt.tprintf(`{"data":{"webProbe":{"port":%d,"instanceStore":false,"instances":null}}}`, port)
+BROWSER_GRAPH_PREFIX :: `{"data":{"webProbe":{"port":`
+@(private = "file")
+BROWSER_GRAPH_SUFFIX :: `,"instanceStore":false,"instances":null}}}`
+@(private = "file")
+BROWSER_GRAPH_BODY_MAX :: len(BROWSER_GRAPH_PREFIX) + 5 + len(BROWSER_GRAPH_SUFFIX)
+
+// The result borrows buf. Pass JSON braces as data because fmt interprets
+// braces in the format string as formatting directives.
+@(private = "file")
+browser_graph_body :: proc(buf: []u8, port: u16) -> string {
+	return fmt.bprintf(buf, "%s%d%s", BROWSER_GRAPH_PREFIX, port, BROWSER_GRAPH_SUFFIX)
+}
+
+@(test)
+browser_graph_fixture_matches_probe_contract :: proc(t: ^testing.T) {
+	buf: [BROWSER_GRAPH_BODY_MAX]u8
+	port :: max(u16)
+	body := browser_graph_body(buf[:], port)
+	testing.expect_value(t, body, `{"data":{"webProbe":{"port":65535,"instanceStore":false,"instances":null}}}`)
+	testing.expect(t, wg.probe_valid(body, port))
 }
 
 @(private = "file")
@@ -499,7 +518,8 @@ browser_graph_answer :: proc(req: ^Graphql_Request, allocator: mem.Allocator) ->
 	(^int)(req.ctx)^ += 1
 	if req.profile != "default" || string(req.body) != wg.PROBE_REQUEST ||
 	   req.attempt.phase != .Dispatched || req.attempt.received != u64(len(wg.PROBE_REQUEST)) {return nil, false}
-	json := browser_graph_body(req.port)
+	buf: [BROWSER_GRAPH_BODY_MAX]u8
+	json := browser_graph_body(buf[:], req.port)
 	body, err := make([]u8, len(json), allocator)
 	if err != nil {return nil, false}
 	copy(body, json)
