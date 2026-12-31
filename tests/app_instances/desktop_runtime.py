@@ -47,7 +47,7 @@ class Native(Case):
         self.store.mkdir(mode=0o700)
         path = private_file(self.base / "birth.json", definition("before reload", agent))
         private_file(self.base / "reload.json", definition("after reload", agent))
-        self.cli("workflow", "register", path)
+        self.cli("workflow", "register", path.name)
         self.instance("create", "--workflow", "nightly-flow", "--definition", path,
                       "--display-name", "Nightly", "--if-revision", "0")
         self.instance("reload", "--if-revision", "1", "--definition", path)
