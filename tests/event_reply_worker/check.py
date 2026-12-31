@@ -193,6 +193,12 @@ class Fixture:
             assert len(rows) <= 1, rows
             return rows[0] if rows else None
 
+    def checkpoint(self):
+        raw = (self.events / "sources.v1" / identity("src")).read_bytes()
+        checksum, wire = raw.split(b"\n", 1)
+        assert hashlib.sha256(wire).hexdigest().encode() == checksum
+        return json.loads(wire)
+
     def check_post(self, request):
         text = "Reply: synthetic"
         if self.platform == "telegram":
@@ -212,7 +218,11 @@ class Fixture:
         assert (delivered is not None) == (outcome == "delivered")
         rows = [json.loads(line) for line in self.log.read_bytes().splitlines()]
         assert len(rows) == 1, rows
-        assert rows[0]["outcome"] == {"kind": "dispatched", "session_id": ident}
+        row = rows[0]
+        assert row["outcome"] == {"kind": "dispatched", "session_id": ident}
+        assert row["receipt_id"] == "evt-" + identity("src", row["event_id"], "reply-rule")[:32]
+        checkpoint = self.checkpoint()
+        assert not checkpoint["armed"] and checkpoint["batch"] == "" and checkpoint["position"]["batch"] == 2
         listing = self.call("events", "list", "--local-root", str(self.base), "--output", "json")
         replies = self.call("events", "replies", "--local-root", str(self.base), "--output", "json")
         state = {"no_effect": b"rejected", "uncertain": b"dispatch_started"}.get(outcome, outcome.encode())
@@ -245,6 +255,8 @@ def case(root, cli, runner, pki, platform, *, cut="", outcome="delivered", custo
     with f.peer(pki, response) as peer:
         before = f.serve(peer, pki.ca_pem, cut=cut, status=86 if cut else 0)
         if cut:
+            pending = f.checkpoint()
+            assert pending["armed"] and pending["position"]["batch"] == 1
             initial = f.claim()
             if cut == "witnessed":
                 assert initial is None and not f.log.read_bytes()
@@ -252,6 +264,11 @@ def case(root, cli, runner, pki, platform, *, cut="", outcome="delivered", custo
                 assert initial[1] == ("uncertain" if cut in ("fenced", "response") else "pending")
                 assert initial[3] is None
                 assert bool(f.log.read_bytes()) == (cut != "admitted")
+            if cut == "admitted":
+                f.set_grant([f.grant | {"operation": "getUpdates"}])
+                assert not f.serve(peer, pki.ca_pem, mode="refused")
+                assert f.claim() == initial and f.checkpoint() == pending
+                f.set_grant()
             resumed = f.serve(peer, pki.ca_pem)
             if cut != "witnessed":
                 assert not resumed, resumed
