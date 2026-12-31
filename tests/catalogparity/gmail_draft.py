@@ -254,7 +254,7 @@ def local_denials(c):
     require(c.workflow(c.run_args(4, approval, token, grant=f"google-service.services.enable@{ACCOUNT}"))[0] != 0,
             "Google Service grant cannot use Gmail approval")
     google_plan = json.loads(source("google-service-control"))
-    google_plan["nodes"][0]["native"] = {"op": "google-service.services.enable", "account": ACCOUNT,
+    next(n for n in google_plan["nodes"] if n["id"] == "draft")["native"] = {"op": "google-service.services.enable", "account": ACCOUNT,
                                           "project": "123", "service": "example.googleapis.com"}
     google_token = c.register("google-service-control", plan=json.dumps(google_plan).encode())
     require(c.workflow(c.run_args(6, approval, google_token, grant=f"google-service.services.enable@{ACCOUNT}"))[0] != 0,
