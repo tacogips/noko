@@ -8,11 +8,16 @@ import transport "../transport"
 
 execute :: proc(ctx: ^Context, plan: ^Plan, approval: Approval, launch: Digest,
                 out: []u8, allocator: mem.Allocator) -> (int, Outcome) {
+	when store.RACE_AUDIT {
+		scope := store.race_begin(.Effects_Apply)
+		defer store.race_end(scope, 0)
+	}
 	if plan == nil || len(plan.phases) < 1 || len(plan.phases) > MAX_PHASES ||
 	   len(plan.files) > MAX_FILE_REFS || len(plan.pinned) > MAX_FILE_REFS ||
 	   approval.id == {} || approval.confirm == {} {return show(out, {category = .Invalid})}
+	when store.RACE_AUDIT {store.race_value(.Preview, plan.preview[:])}
 	auth := Authorization{point = .Apply, access = plan.access, intent = approval.id, launch = launch}
-	if !allowed(ctx, auth) || !journal_ready(ctx) || (plan.preview == {}) != (launch == {}) {
+	if !allowed(ctx, auth) || !journal_ready(ctx) || !race_predicate(1, (plan.preview == {}) == (launch == {})) {
 		return show(out, {category = .Denied})
 	}
 	// The executor owns the accepted order. A materializer cannot modify it
@@ -32,14 +37,23 @@ execute :: proc(ctx: ^Context, plan: ^Plan, approval: Approval, launch: Digest,
 	staged.pinned = pinned[:copy(pinned[:], plan.pinned)]
 	sealed := &staged
 	digest, valid := plan_digest(sealed)
-	if !valid {return show(out, {category = .Invalid})}
+	if !race_predicate(2, valid) {return show(out, {category = .Invalid})}
+	when store.RACE_AUDIT {
+		approval := approval
+		store.race_point(.Apply_Coordinates, 0, {0 = approval.issued, 1 = approval.expires})
+		store.race_value(.Intent, approval.id[:])
+		store.race_value(.Tag, approval.confirm[:])
+		store.race_value(.Plan, digest[:])
+		launch_copy := launch
+		store.race_value(.Launch, launch_copy[:])
+	}
 	preview, saved := record_read(ctx, record_leaf(approval.id, .Preview), .Preview)
-	if saved != .Verified || preview.id != approval.id || preview.plan != digest ||
-	   !equal_digest(preview.tag, approval.confirm) || i64(preview.issued) != approval.issued ||
-	   i64(preview.expires) != approval.expires {return show(out, {category = .Denied})}
+	if saved != .Verified || !race_predicate(3, preview.id == approval.id) || !race_predicate(4, preview.plan == digest) ||
+	   !race_predicate(5, equal_digest(preview.tag, approval.confirm)) || !race_predicate(6, i64(preview.issued) == approval.issued) ||
+	   !race_predicate(7, i64(preview.expires) == approval.expires) {return show(out, {category = .Denied})}
 	old, exists := record_read(ctx, record_leaf(approval.id, .Consumed), .Consumed)
 	if exists != .Missing {
-		if exists != .Verified || !related(&preview, &old) || old.parent != preview.tag || old.launch != launch {
+		if exists != .Verified || !race_predicate(8, related(&preview, &old)) || !race_predicate(9, old.parent == preview.tag) || !race_predicate(10, old.launch == launch) {
 			return show(out, {category = .Unknown, intent = approval.id})
 		}
 		return status(ctx, sealed.access, approval.id, out, allocator)
@@ -47,14 +61,14 @@ execute :: proc(ctx: ^Context, plan: ^Plan, approval: Approval, launch: Digest,
 	lock := submission_lock(ctx, approval.id)
 	if lock < 0 {return show(out, {category = .Unknown, intent = approval.id})}
 	result := execute_locked(ctx, sealed, &preview, auth, allocator)
-	if posix.close(lock) != .OK {return show(out, {category = .Unknown, intent = approval.id})}
+	if race_close(lock) != .OK {return show(out, {category = .Unknown, intent = approval.id})}
 	return show(out, result)
 }
 
 @(private)
 submission_lock :: proc(ctx: ^Context, id: Intent_ID) -> posix.FD {
 	leaf := record_leaf(id, .Submission_Lock)
-	return store.lock_private(ctx.dir, cstring(&leaf[0]))
+	return store.lock_submission(ctx.dir, cstring(&leaf[0]))
 }
 
 @(private)
@@ -68,7 +82,7 @@ execute_locked :: proc(ctx: ^Context, plan: ^Plan, preview: ^Record, auth: Autho
 		prior = results
 	}
 	defer delete(prior, allocator)
-	if !files_ready(ctx, plan, auth) {return {category = .Unsent, intent = preview.id}}
+	if !race_predicate(26, files_ready(ctx, plan, auth)) {return {category = .Unsent, intent = preview.id}}
 	if !fresh(ctx, preview) {
 		return {category = .Denied if auth.access.family == .X else .Unsent, intent = preview.id}
 	}
@@ -131,7 +145,8 @@ execute_phase :: proc(ctx: ^Context, plan: ^Plan, recipe: Phase, auth: Authoriza
 	   (!recipe.inspect && (wire.method == .GET || wire.method == .HEAD ||
 	    (wire.credential == nil && wire.sealed_target == nil))) {return progress, {}}
 	wire_seal, valid := wire_digest(&wire)
-	if !valid || (recipe.mode == .Exact && wire_seal != recipe.wire) ||
+	if !race_predicate(34, valid, auth.phase) ||
+	   (recipe.mode == .Exact && !race_predicate(35, wire_seal == recipe.wire, auth.phase)) ||
 	   (wire.file != nil && !plan_file(plan, wire.file)) {return progress, {}}
 	auth := auth
 	auth.http_authority, auth.http_target = wire.authority, wire.target
@@ -170,7 +185,7 @@ execute_phase :: proc(ctx: ^Context, plan: ^Plan, recipe: Phase, auth: Authoriza
 	} else if failure.code == .None && allowed(ctx, auth) &&
 	          (wire.file == nil || file_current(wire.file)) {
 		matched := plan.match(plan.user, auth.phase, recipe, &wire, &reply, scratch)
-		if valid_match(matched, wire.correlation, reply.status) {result = matched}
+		if race_predicate(25, valid_match(matched, wire.correlation, reply.status), auth.phase) {result = matched}
 	}
 	if processing_chain(consumed) && result.category == .Pending {
 		step, opted := processing_step(plan, auth.phase)
@@ -226,7 +241,12 @@ valid_match :: proc(receipt: Receipt, expected: string, status: int) -> bool {
 }
 
 @(private)
-anchor :: proc(ctx: ^Context, at: Anchor_Point, record: ^Record) -> bool {
+anchor :: proc(ctx: ^Context, at: Anchor_Point, record: ^Record) -> (admitted: bool) {
+	when store.RACE_AUDIT {
+		scope := store.race_begin(.Anchor, {0 = i64(at), 1 = i64(record.kind), 2 = i64(record.ordinal)})
+		defer store.race_end(scope, i64(admitted))
+		store.race_value(.Tag, record.tag[:])
+	}
 	if record.family != .Meta_Marketing {return true}
 	return ctx.anchor != nil && ctx.anchor(ctx.user, at, record.id, u32(record.ordinal), record.plan, record.tag)
 }

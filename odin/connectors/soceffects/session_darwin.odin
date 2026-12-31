@@ -3,24 +3,39 @@ package soc_effects
 import "core:mem"
 import "core:sys/posix"
 import "core:time"
+import store "../intentstore"
 import "core:unicode/utf8"
 import http "../../../vendor/odin-http-client/odin/http"
 import transport "../transport"
 import secret "../secret"
 
 @(private)
-live :: proc(ctx: ^Context) -> bool {
+live :: proc(ctx: ^Context) -> (current: bool) {
+	when store.RACE_AUDIT {
+		scope := store.race_begin(.Liveness, {0 = 1})
+		defer store.race_end(scope, i64(current))
+	}
 	return ctx != nil && ctx.deadline != {} && time.tick_diff(time.tick_now(), ctx.deadline) > 0 &&
 		!transport.cancelled(ctx.cancel) && ctx.live != nil && ctx.live(ctx.user)
 }
 
 @(private)
-allowed :: proc(ctx: ^Context, auth: Authorization) -> bool {
+allowed :: proc(ctx: ^Context, auth: Authorization) -> (admitted: bool) {
+	when store.RACE_AUDIT {
+		scope := store.race_begin(.Authorization,
+			{i64(auth.point), i64(auth.purpose), i64(auth.phase), i64(auth.access.family), i64(auth.access.operation), i64(auth.method)})
+		defer store.race_end(scope, i64(admitted))
+		race_authorization(auth)
+	}
 	return valid_access(auth.access) && live(ctx) && ctx.authorize != nil && ctx.authorize(ctx.user, auth)
 }
 
 @(private)
-cut :: proc(ctx: ^Context, at: Fault, ordinal: u32) -> bool {
+cut :: proc(ctx: ^Context, at: Fault, ordinal: u32) -> (proceed: bool) {
+	when store.RACE_AUDIT {
+		scope := store.race_begin(.Cut, {0 = i64(at), 1 = i64(ordinal)})
+		defer store.race_end(scope, i64(proceed))
+	}
 	return ctx.fault == nil || ctx.fault(ctx.user, at, ordinal)
 }
 
@@ -42,12 +57,13 @@ ongoing :: proc(user: rawptr) -> bool {
 }
 
 @(private)
-first_write :: proc(user: rawptr) -> bool {
+first_write :: proc(user: rawptr) -> (admitted: bool) {
+	when store.RACE_AUDIT {defer store.race_point(.Predicate, i64(admitted), {0 = 32})}
 	g := cast(^Send_Gate)user
 	if g.entered || !ongoing(g) || (g.freshness != nil && !fresh(g.ctx, g.freshness)) {return false}
 	if g.wire.file != nil && !file_current(g.wire.file) {return false}
 	sealed, valid := wire_digest(g.wire)
-	if !valid || sealed != g.digest {return false}
+	if !race_predicate(27, valid && sealed == g.digest, g.auth.phase) {return false}
 	g.entered = true
 	return true
 }
@@ -61,7 +77,11 @@ Session :: struct {
 @(private)
 exchange :: proc(ctx: ^Context, auth: Authorization, wire: ^Wire, digest: Digest,
                  allocator: mem.Allocator, session: ^Session, freshness: ^Record = nil, stream: http.Stream_Proc = nil, stream_user: rawptr = nil,
-                 paired: ^Authorization = nil) -> (Response, transport.Failure, bool) {
+                 paired: ^Authorization = nil) -> (returned: Response, problem: transport.Failure, entered: bool) {
+	when store.RACE_AUDIT {
+		scope := store.race_begin(.Exchange, {0 = i64(auth.phase)})
+		defer store.race_end(scope, i64(problem.code), {0 = i64(entered), 1 = i64(returned.status)})
+	}
 	if wire.streamed != (stream != nil) {return {}, {code = .Invalid_Request}, false}
 	if !wire_host_allowed(auth.access.family, wire) ||
 	   (wire.x_upload == .Status && (auth.point != .Reconcile || auth.access.operation != 78)) ||

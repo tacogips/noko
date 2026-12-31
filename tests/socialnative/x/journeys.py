@@ -1,5 +1,4 @@
 """Foreground independent X scenarios against the connector entrances."""
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from email import policy
 from email.parser import BytesParser
@@ -214,7 +213,7 @@ def writer_graphql(j):
         write_wire(request, case)
 
 
-def serious_outcomes(j, reply):
+def serious_outcomes(j, reply, race):
     case = next(v for v in VECTORS if v.id == 18)
     j.provision("xw", "writer", [(case.id, case.name)])
     args = case.argv()
@@ -260,17 +259,7 @@ def serious_outcomes(j, reply):
     outcome(j.invoke(*ungranted.argv(), "--plan"), 2, "Denied", phases=0, durable=False)
     j.empty()
 
-    competing = (*args, "--correlation", "concurrent")
-    pair = approval(j.invoke(*competing, "--plan"))
-    j.empty()
-    j.script(case.provider)
-    with ThreadPoolExecutor(max_workers=2) as workers:
-        contenders = [workers.submit(j.invoke, *competing, *pair) for _ in range(2)]
-        results = [future.result() for future in contenders]
-    assert any(lines[0] == "0 Complete 1 true" for lines in results)
-    assert all(lines[0] in ("0 Complete 1 true", "2 Denied 0 false") for lines in results)
-    request, = j.take()
-    write_wire(request, case)
+    race.integrated(j, case)
 
 
 def rule_validation(j, reply, oauth_nonces):
@@ -1322,11 +1311,11 @@ COLLECTION_JOURNEYS = {
 }
 
 
-def exercise_full(driver, root, cert, peer, call, reply):
+def exercise_full(driver, root, cert, peer, call, reply, race):
     oauth_nonces = set()
     for name, use in (
         ("writer-matrix", writer_matrix), ("writer-graphql", writer_graphql),
-        ("irreversible", lambda j: serious_outcomes(j, reply)),
+        ("irreversible", lambda j: serious_outcomes(j, reply, race)),
         ("rules", lambda j: rule_validation(j, reply, oauth_nonces)), ("read-local", read_and_local),
         ("legacy-reader", lambda j: legacy_reader(j, reply)),
         ("lookup", lookup_collection), ("author", author_checkpoint),

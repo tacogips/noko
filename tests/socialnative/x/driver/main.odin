@@ -23,6 +23,11 @@ import spec "../../../../odin/connectors/x/spec"
 
 fail :: proc(message: string) -> ! {
 	fmt.eprintln(message)
+	when journal.RACE_AUDIT {
+		if race := active_race_control; race != nil && !race_close_fds(race) {
+			fmt.eprintln("close fixture race descriptors")
+		}
+	}
 	os.exit(1)
 }
 
@@ -72,10 +77,10 @@ verify :: proc(_: rawptr, expected: sa.Identity, kind: sa.Credential_Kind,
 	return false
 }
 
-setup_account :: proc(env: ^sa.Env, account: string, role: sa.Profile, rights: []sa.Right,
-                     targets: []string = {"", "a/b"}, roots: []string = {""},
-                     origin: sa.Origin = .X, kind: sa.Credential_Kind = .Bearer,
-                     relogin: bool = false, file_bytes: u64 = 512 * 1024 * 1024) {
+// The returned policy borrows rights, targets and roots from the caller.
+fixture_account_policy :: proc(account: string, role: sa.Profile, rights: []sa.Right,
+                              targets, roots: []string, origin: sa.Origin, kind: sa.Credential_Kind,
+                              file_bytes: u64 = 512 * 1024 * 1024) -> sa.Policy {
 	scopes := "tweet.read users.read"
 	if role == .X_Writer {
 		scopes = "bookmark.write dm.write follows.write like.write list.write mute.write tweet.read tweet.write users.read"
@@ -83,15 +88,23 @@ setup_account :: proc(env: ^sa.Env, account: string, role: sa.Profile, rights: [
 		scopes = "tweet.write"
 	}
 	issuer := "https://api.twitter.com" if origin == .Twitter else "https://api.x.com"
-	policy := sa.Policy{version = 1, profile = role, origin = origin, credential = kind,
+	return sa.Policy{version = 1, profile = role, origin = origin, credential = kind,
 		account = account, owner = "local", issuer = issuer, subject = "9", client = "fixture",
 		scopes = scopes, rights = rights, targets = targets, roots = roots,
 		limits = {request_bytes = 512 * 1024 * 1024, file_bytes = file_bytes,
 			response_bytes = 1024 * 1024 * 1024, requests = 5005, seconds = 86400}}
+}
+
+setup_account :: proc(env: ^sa.Env, account: string, role: sa.Profile, rights: []sa.Right,
+                     targets: []string = {"", "a/b"}, roots: []string = {""},
+                     origin: sa.Origin = .X, kind: sa.Credential_Kind = .Bearer,
+                     relogin: bool = false, file_bytes: u64 = 512 * 1024 * 1024) {
+	policy := fixture_account_policy(account, role, rights, targets, roots, origin, kind, file_bytes)
 	if diagnostic := login_fixture_account(env, policy, relogin); diagnostic != "" {fail(diagnostic)}
 }
 
-login_fixture_account :: proc(env: ^sa.Env, policy: sa.Policy, relogin: bool) -> string {
+login_fixture_account :: proc(env: ^sa.Env, policy: sa.Policy, relogin: bool,
+                              observed: auth.Observed = {}) -> string {
 	raw := FIXTURE_OAUTH1 if policy.credential == .OAuth1 else "synthetic-x"
 	token, allocated := secret.make_secret(raw)
 	if !allocated {return "allocate fixture token"}
@@ -100,7 +113,7 @@ login_fixture_account :: proc(env: ^sa.Env, policy: sa.Policy, relogin: bool) ->
 	grant := auth.Grant{subject = policy.subject, scopes = policy.scopes, client_id = policy.client,
 		access = token, expires_at = expiry}
 	if relogin {return relogin_fixture_account(env, policy, grant)}
-	_, status := sa.login(env, policy, grant, {})
+	_, status := sa.login(env, policy, grant, observed)
 	if status != .Ok {return "install fixture login"}
 	return ""
 }
@@ -184,6 +197,21 @@ main :: proc() {
 	}
 	fixture_fault = os.get_env("NOKO_X_DRIVER_CUT", a)
 	fixture_closed_sink = os.get_env("NOKO_X_DRIVER_CLOSED_SINK", a) == "1"
+	race_inspection := journal.RACE_AUDIT && os.args[4] == "inspect-race-journal"
+	race_drop_right := journal.RACE_AUDIT && os.args[4] == "drop-race-create-post-right"
+	when journal.RACE_AUDIT {
+		race: Race_Control
+		// lifetime: main owns the capability through cleanup or process exit.
+		active_race_control = &race
+		if !race_read_control(&race, race_inspection || race_drop_right) {fail("fixture race capability")}
+		// Register before the directory and invocation resources so their
+		// cleanup and any transport joins precede the seal.
+		defer race_finish(&race)
+		if race_drop_right && (len(os.args) != 5 || posix.getenv("NOKO_X_DRIVER_STDIN") != nil ||
+		   posix.getenv("NOKO_X_RACE_NONCE") != nil || posix.getenv("NOKO_X_RACE_PARTIAL") != nil) {
+			fail("expected only the fixture race directory pin")
+		}
+	}
 	stream_file_policy := os.args[4] == "provision-stream-file"
 	install := os.args[4] == "setup" || os.args[4] == "provision" || stream_file_policy
 	relogin := os.args[4] == "relogin-stale-fixture"
@@ -198,9 +226,9 @@ main :: proc() {
 	command: x.Command
 	reader: x.Reader_Invocation
 	legacy_read := os.args[4] == "graphql" || os.args[4] == "sdk-query" || os.args[4] == "stream"
-	input := fixture_input(x.READER_SDK_BYTES if legacy_read else spec.MAX_LOCAL_INPUT, a)
+	input := nil if race_inspection || race_drop_right else fixture_input(x.READER_SDK_BYTES if legacy_read else spec.MAX_LOCAL_INPUT, a)
 	if !install && !relogin && !initialize_journal && !saved && !local && !observation &&
-	   !attached_inspection && !attached_login {
+	   !attached_inspection && !attached_login && !race_inspection && !race_drop_right {
 		parsed: bool
 		if legacy_read {
 			reader, parsed = x.reader_parse(os.args[4:], input, a)
@@ -219,6 +247,9 @@ main :: proc() {
 			command, parsed = x.parse_input(os.args[first:], input, a)
 		}
 		if !parsed {
+			when journal.RACE_AUDIT {
+				if race.fds[.Event] != 0 {fail("fixture race command")}
+			}
 			fmt.println(2, "Invalid", 0, false)
 			return
 		}
@@ -227,9 +258,35 @@ main :: proc() {
 	if path_error != nil {fail("fixture path")}
 	port, port_ok := strconv.parse_u64(os.args[3], 10)
 	if !port_ok || port == 0 || port > u64(max(u16)) {fail("fixture port")}
-	dir := posix.open(path, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
-	if dir < 0 {fail("fixture directory")}
-	defer if posix.close(dir) != .OK {fail("close fixture directory")}
+	path_dir := posix.open(path, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
+	if path_dir < 0 {fail("fixture directory")}
+	defer if posix.close(path_dir) != .OK {fail("close fixture directory")}
+	dir := path_dir
+	when journal.RACE_AUDIT {
+		if pin := race.fds[.Directory]; pin != 0 {
+			if !race_pin_matches(pin, path_dir) {fail("fixture race directory pin")}
+			// Borrow the recorded descriptor through the invocation. Race_Control owns its close.
+			dir = pin
+		}
+		if race_inspection {
+			race_inspect(dir, os.args[5:], a)
+			return
+		}
+		if race.fds[.Event] != 0 {
+			if attached_apply || writer_graphql || command.id != .create_post ||
+			   (command.verb != .Apply && command.verb != .Status) ||
+			   command.reconcile || command.operands.attachments != nil {
+				fail("fixture race writer command")
+			}
+			if race.hold != .None && (command.verb != .Apply ||
+			   !race_prepare_pipes(race.fds[.Ready], race.fds[.Release])) {
+				fail("fixture race control pipes")
+			}
+			if !race_map(&race.mapping, race.fds[.Event], race.fds[.Ticket], dir) {
+				fail("fixture race mappings")
+			}
+		}
+	}
 	when ATTACHED_JOURNAL_FIXTURE {
 		if attached_inspection {
 			attached_inspect(dir, os.args[5:], a)
@@ -256,6 +313,14 @@ main :: proc() {
 	deadline := time.tick_add(time.tick_now(), 10*time.Second)
 	env := sa.Env{store = &store, owner = "local", catalog = x.account_catalog, scopes_allow = x.account_scopes_allow,
 		now = now, gate = {live = live, active = live, deadline = deadline}, provider = {verify = verify}}
+	when journal.RACE_AUDIT {
+		if race_drop_right {
+			if diagnostic := race_drop_create_post_right(&env, dir, path_dir); diagnostic != "" {
+				fail(diagnostic)
+			}
+			return
+		}
+	}
 	when ATTACHED_JOURNAL_FIXTURE {
 		if attached_login {
 			if len(os.args) != 5 || input != nil {fail("attached login operands")}
@@ -362,6 +427,19 @@ main :: proc() {
 			host.effects.fault = attached_cut
 		}
 	}
+	when journal.RACE_AUDIT {
+		if race.mapping.area != nil {race_install_callbacks(&race.mapping, &setup)}
+		if race.hold != .None {
+			race.deadline = deadline
+			#partial switch race.hold {
+			case .None:
+			case .Before_Consume, .After_Consume, .After_Action_Claim, .After_Phase_Claim, .Before_Wire, .After_Receipt:
+				host.effects.user, host.effects.fault = &race, race_phase_cut
+			case:
+				journal.race_set_barrier(race_journal_barrier, &race)
+			}
+		}
+	}
 	if saved {
 		run_saved(&host, os.args[5:], a)
 		return
@@ -387,6 +465,9 @@ main :: proc() {
 		code, result = x.reader_execute_invocation(&host, reader, output[:], context.allocator)
 	} else {
 		code, result = x.execute(&host, command, output[:], context.allocator)
+	}
+	when journal.RACE_AUDIT {
+		if race.hold != .None && !race.released {fail("fixture race checkpoint not reached")}
 	}
 	fmt.println(code, result.category, result.confirmed, result.durable)
 	if command.verb == .Read {

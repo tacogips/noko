@@ -4,6 +4,7 @@ import "core:crypto/hash"
 import "core:strings"
 import "core:mem"
 import auth "../auth"
+import store "../intentstore"
 import sa "../socialauth"
 import secret "../secret"
 import soc "../soceffects"
@@ -169,7 +170,11 @@ command_valid :: proc(cmd: ^Command) -> bool {
 }
 
 @(private)
-init_operation :: proc(op: ^Operation, env: ^Environment, command: Command, allocator: mem.Allocator) -> soc.Category {
+init_operation :: proc(op: ^Operation, env: ^Environment, command: Command, allocator: mem.Allocator) -> (category: soc.Category) {
+	when store.RACE_AUDIT {
+		scope := store.race_begin(.X_Admission, {0 = i64(command.verb), 1 = i64(command.id)})
+		defer store.race_end(scope, i64(category))
+	}
 	if env == nil || env.account == nil || authority(env.origin) == "" {return .Denied}
 	op.env, op.command, op.allocator = env, command, allocator
 	if command.origin != env.origin || command.credential != env.credential {return .Denied}
@@ -242,7 +247,12 @@ init_operation :: proc(op: ^Operation, env: ^Environment, command: Command, allo
 		need.file_root = root
 	}
 	status: auth.Status
+	when store.RACE_AUDIT {
+		binding := store.race_begin(.Account_Bind, {0 = i64(need.right.id), 1 = i64(need.grant.id),
+			2 = i64(need.origin), 3 = i64(need.credential)})
+	}
 	op.main, status = sa.bind(env.account, need, allocator)
+	when store.RACE_AUDIT {store.race_end(binding, i64(status))}
 	if status != .Ok {return .Denied}
 	identity := sa.binding_identity(&op.main)
 	if op.protected.binding.valid &&
@@ -285,7 +295,11 @@ init_operation :: proc(op: ^Operation, env: ^Environment, command: Command, allo
 }
 
 @(private)
-live :: proc(user: rawptr) -> bool {
+live :: proc(user: rawptr) -> (current: bool) {
+	when store.RACE_AUDIT {
+		scope := store.race_begin(.Liveness, {0 = 2})
+		defer store.race_end(scope, i64(current))
+	}
 	op := cast(^Operation)user
 	external := op.env.effects
 	return external.live != nil && external.live(external.user)
@@ -305,7 +319,14 @@ fault :: proc(user: rawptr, point: soc.Fault, ordinal: u32) -> bool {
 }
 
 @(private)
-authorize :: proc(user: rawptr, request: soc.Authorization) -> bool {
+authorize :: proc(user: rawptr, request: soc.Authorization) -> (admitted: bool) {
+	when store.RACE_AUDIT {
+		scope := store.race_begin(.X_Authorization,
+			{i64(request.point), i64(request.purpose), i64(request.phase),
+			 i64(request.access.family), i64(request.access.operation), i64(request.method)})
+		defer store.race_end(scope, i64(admitted))
+		race_x_authorization(request)
+	}
 	op := cast(^Operation)user
 	actor := op.actor.valid && request.access == op.actor_access
 	point := request.purpose if request.purpose != .Invalid else request.point
@@ -349,10 +370,10 @@ authorize :: proc(user: rawptr, request: soc.Authorization) -> bool {
 		   request.method != wire.method || request.wire != seal || request.x_upload != wire.x_upload {return false}
 	}
 	external := op.env.effects
-	if external.authorize != nil && !external.authorize(external.user, request) {return false}
+	if external.authorize != nil && !race_x_check(33, external.authorize(external.user, request)) {return false}
 	return memory_current(op.memory) && protected_input_current(op) && invocation_files_current(op) && invocation_media_current(op) &&
-	       sa.revalidate(op.env.account, &op.main) == .Ok &&
-	       (!op.actor.valid || sa.revalidate(op.env.account, &op.actor) == .Ok)
+	       race_revalidate(op.env.account, &op.main, 1) == .Ok &&
+	       (!op.actor.valid || race_revalidate(op.env.account, &op.actor, 2) == .Ok)
 }
 
 @(private)
@@ -403,7 +424,11 @@ materialize :: proc(user: rawptr, ordinal: u32, recipe: soc.Phase, previous: ^so
 	if ordinal != 1 || recipe.mode != .Exact || recipe.wire != op.seal || previous.confirmed != 0 ||
 	   !verify_actor(op) {return {}, false}
 	status: auth.Status
+	when store.RACE_AUDIT {
+		leasing := store.race_begin(.Account_Lease, {0 = i64(ordinal)})
+	}
 	op.main_lease, status = sa.lease(op.env.account, &op.main)
+	when store.RACE_AUDIT {store.race_end(leasing, i64(status))}
 	if status != .Ok {return {}, false}
 	wire := op.wire
 	if !attach_credential(op, &wire) {return {}, false}
@@ -574,7 +599,7 @@ read_operation :: proc(op: ^Operation, ctx: ^soc.Context, out: []u8) -> (int, so
 // Inputs and callbacks remain borrowed through this synchronous call.
 execute :: proc(env: ^Environment, command: Command, out: []u8,
                 allocator: mem.Allocator, preview: soc.Digest = {}, launch: soc.Digest = {}) -> (int, soc.Outcome) {
-	if len(out) < 512 || (command.verb == .Apply && (preview == {}) != (launch == {})) ||
+	if len(out) < 512 || (command.verb == .Apply && !race_x_check(1, (preview == {}) == (launch == {}))) ||
 	   (command.verb != .Apply && launch != {}) {return 2, {category = .Invalid}}
 	if command.id == .digest {return local_digest_execute(env, command, out, preview, launch, allocator)}
 	if command.id == .collect {return invocation_collect_execute(env, command, out, preview, launch, allocator)}
@@ -607,6 +632,7 @@ execute :: proc(env: ^Environment, command: Command, out: []u8,
 		media: Invocation_Media
 		defer invocation_media_close(&op)
 		plan, prepared := invocation_plan(&op, &ctx, preview, &phase, &media)
+		when store.RACE_AUDIT {store.race_point(.Plan_Preparation, i64(prepared))}
 		if prepared != .Complete {return exit_code(prepared), {category = prepared}}
 		if command.verb == .Plan {
 			if !verify_actor(&op) {return 2, {category = .Denied}}
@@ -638,7 +664,7 @@ execute :: proc(env: ^Environment, command: Command, out: []u8,
 		}
 		n := result.written
 		if n > len(out) {return 1, result}
-		if op.projected != "" && result.durable && (result.category == .Complete || result.category == .Partial) {
+		if race_x_check(29, op.projected != "" && result.durable && (result.category == .Complete || result.category == .Partial)) {
 			if !authorize(&op, {point = .Publish, purpose = .Apply, access = op.main_access, intent = command.approval.id, launch = launch}) {
 				return 1, {category = .Unknown, intent = command.approval.id}
 			}

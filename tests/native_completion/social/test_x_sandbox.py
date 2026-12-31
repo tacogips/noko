@@ -20,7 +20,8 @@ OFFLINE = "(version 1) (allow default) (deny network*)"
 RECIPE = (
     "x-driver\tbuild\ttests/socialnative/x/driver\t-o:none\t-debug\t-vet"
     "\t-vet-nil-deref\t-vet-uninitialized\t-vet-atomic-access"
-    "\t-custom-attribute:raven_checked,raven_wrap\n"
+    "\t-custom-attribute:raven_checked,raven_wrap"
+    "\t-define:NOKO_X_RACE_AUDIT=true\t-define:NOKO_X_ATTACHED_JOURNAL_FIXTURE=true\n"
 )
 
 
@@ -70,8 +71,10 @@ exit 42
         work = self.root / "cases/x-probe"
         self.executable(self.python, f"""#!/bin/sh
 set -eu
-[ "$#" -eq 4 ] && [ "$1" = -B ] && [ "$2" = {quote(PROBE)} ] &&
-    [ "$3" = --driver ] && [ "$4" = {quote(str(self.driver))} ] || exit 51
+[ "$#" -eq 8 ] && [ "$1" = -B ] && [ "$2" = {quote(PROBE)} ] &&
+    [ "$3" = --driver ] && [ "$4" = {quote(str(self.driver))} ] &&
+    [ "$5" = --work-root ] && [ "$6" = {quote(str(work / 'tmp'))} ] &&
+    [ "$7" = --race-report ] && [ "$8" = {quote(str(self.root / 'x-race.jsonl'))} ] || exit 51
 [ "$HOME" = {quote(str(work / 'home'))} ] && [ "$TMPDIR" = {quote(str(work / 'tmp'))} ] &&
     [ "$TMP" = "$TMPDIR" ] && [ "$TEMP" = "$TMPDIR" ] &&
     [ "$XDG_CONFIG_HOME" = "$HOME/.config" ] &&
@@ -133,6 +136,7 @@ exit "$verdict"
         self.assertEqual((self.root / "cases.tsv").read_text(), "x-probe\t1\n")
         self.assertEqual((self.root / "commands.tsv").read_text(), f"x-probe\t1\t{log}\n")
         self.assertFalse(self.outside.exists())
+        self.assertFalse((self.root / "x-race.jsonl").exists())
         return log.read_text()
 
     def test_fixed_dispatch_applies_seatbelt_to_the_driver(self):

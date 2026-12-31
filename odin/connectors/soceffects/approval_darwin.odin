@@ -4,7 +4,6 @@ import "core:crypto"
 import "core:crypto/hash"
 import "core:fmt"
 import "core:strings"
-import "core:sys/posix"
 import "core:time"
 import store "../intentstore"
 
@@ -92,12 +91,20 @@ x_plan_file_coordinate :: proc(path, relative: string) -> bool {
 
 @(private)
 fresh :: proc(ctx: ^Context, preview: ^Record) -> bool {
-	if ctx.wall_seconds == nil {return false}
+	when store.RACE_AUDIT {scope := store.race_begin(.Freshness)}
+	if ctx.wall_seconds == nil {
+		when store.RACE_AUDIT {store.race_end(scope, 0)}
+		return false
+	}
 	now := ctx.wall_seconds(ctx.user)
 	tick := time.tick_now()._nsec
 	start := i64(preview.issued_tick)
-	return start > 0 && tick >= start && tick - start < APPROVAL_SECONDS * i64(time.Second) && i64(preview.issued) > 0 && i64(preview.expires) - i64(preview.issued) == APPROVAL_SECONDS &&
+	valid := start > 0 && tick >= start && tick - start < APPROVAL_SECONDS * i64(time.Second) && i64(preview.issued) > 0 && i64(preview.expires) - i64(preview.issued) == APPROVAL_SECONDS &&
 		now >= i64(preview.issued) && now < i64(preview.expires)
+	when store.RACE_AUDIT {
+		store.race_end(scope, i64(valid), {now, tick, i64(preview.issued), i64(preview.expires), start, 1})
+	}
+	return valid
 }
 
 issue :: proc(ctx: ^Context, plan: ^Plan) -> (Approval, Category) {
@@ -143,7 +150,7 @@ action_claim :: proc(ctx: ^Context, consumed: ^Record) -> bool {
 			if intact && prior.resolution.tag != {} && prior.resolution.category == .Unsent && same_preview(ctx, &old) {
 				_, verified = check_review_chain(ctx, &old, &prior)
 			}
-			if posix.close(prior_lock) != .OK || !verified {return false}
+			if race_close(prior_lock) != .OK || !verified {return false}
 		} else {
 			progress := reopen(ctx, &old)
 			if progress.out.category != .Unsent || !progress.resolved || progress.out.confirmed != 0 {return false}
@@ -154,7 +161,7 @@ action_claim :: proc(ctx: ^Context, consumed: ^Record) -> bool {
 	if lock < 0 {return false}
 	action := child(consumed, .Action, 0, consumed.tag)
 	saved := record_create(ctx, action_leaf(&action), &action)
-	closed := posix.close(lock) == .OK
+	closed := race_close(lock) == .OK
 	return saved == .Durable && closed
 }
 

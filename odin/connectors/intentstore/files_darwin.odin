@@ -17,10 +17,15 @@ foreign libc {
 	marker_acl_free :: proc(acl: rawptr) -> c.int ---
 }
 
-private_directory :: proc(dir: posix.FD) -> bool {
+private_directory :: proc(dir: posix.FD) -> (valid: bool) {
+	when RACE_AUDIT {
+		scope := race_begin(.Directory, {0 = i64(dir)})
+		defer race_end(scope, i64(valid))
+	}
 	info: posix.stat_t
-	if dir < 0 || posix.fstat(dir, &info) != .OK ||
-	   u32(transmute(posix._mode_t)info.st_mode) != 0o040700 || info.st_uid != posix.geteuid() {
+	if dir < 0 || race_fstat(dir, &info) != .OK ||
+	   !metadata_check(4, i64(u32(transmute(posix._mode_t)info.st_mode)), 0o040700) ||
+	   !metadata_check(1, i64(info.st_uid), i64(posix.geteuid())) {
 		return false
 	}
 	return no_extended_acl(dir)
@@ -59,17 +64,16 @@ publish_guarded :: proc(dir: posix.FD, final_name: cstring, data: []u8, gate: Pu
 	return published && cleaned && posix.fsync(dir) == .OK
 }
 
-private_regular :: proc(fd: posix.FD, size: int) -> bool {
-	info: posix.stat_t
-	if posix.fstat(fd, &info) != .OK || info.st_uid != posix.geteuid() ||
-	   info.st_nlink != 1 || i64(info.st_size) != i64(size) ||
-	   u32(transmute(posix._mode_t)info.st_mode) != 0o100600 {return false}
-	acl := marker_acl_get(fd, 0x100) // ACL_TYPE_EXTENDED
-	if acl != nil {
-		marker_acl_free(acl)
-		return false
+private_regular :: proc(fd: posix.FD, size: int) -> (valid: bool) {
+	when RACE_AUDIT {
+		scope := race_begin(.Regular, {0 = i64(fd), 1 = i64(size)}, race_descriptor(fd))
+		defer race_end(scope, i64(valid))
 	}
-	return posix.errno() == .ENOENT
+	info: posix.stat_t
+	if race_fstat(fd, &info) != .OK || !metadata_check(1, i64(info.st_uid), i64(posix.geteuid())) ||
+	   !metadata_check(2, i64(info.st_nlink), 1) || !metadata_check(3, i64(info.st_size), i64(size)) ||
+	   !metadata_check(4, i64(u32(transmute(posix._mode_t)info.st_mode)), 0o100600) {return false}
+	return no_extended_acl(fd)
 }
 
 @(private)
@@ -77,7 +81,11 @@ read_payload :: proc(fd: posix.FD, payload: []u8) -> bool {
 	read := 0
 	for read < len(payload) {
 		rest := payload[read:]
-		count := posix.read(fd, raw_data(rest), uint(len(rest)))
+		when RACE_AUDIT {
+			count := race_io(fd, rest, read, false)
+		} else {
+			count := posix.read(fd, raw_data(rest), uint(len(rest)))
+		}
 		if count < 0 && posix.errno() == .EINTR {continue}
 		if count <= 0 || count > len(rest) {return false}
 		read += int(count)
@@ -85,12 +93,16 @@ read_payload :: proc(fd: posix.FD, payload: []u8) -> bool {
 	return true
 }
 
-read :: proc(dir: posix.FD, leaf: cstring, bytes: []u8) -> bool {
-	fd := posix.openat(dir, leaf, {.NOFOLLOW, .CLOEXEC, .NONBLOCK})
+read :: proc(dir: posix.FD, leaf: cstring, bytes: []u8) -> (valid: bool) {
+	when RACE_AUDIT {
+		scope := race_begin(.Private_Read, {0 = i64(len(bytes))}, commitment = race_leaf(leaf))
+		defer race_end(scope, i64(valid))
+	}
+	fd := race_openat(dir, leaf, {.NOFOLLOW, .CLOEXEC, .NONBLOCK})
 	if fd < 0 {return false}
 	read := read_open(fd, bytes)
-	closed := posix.close(fd)
-	return read && closed == .OK && posix.fsync(dir) == .OK
+	closed := race_close(fd)
+	return read && closed == .OK && race_fsync(dir) == .OK
 }
 
 // Borrows an already-open file, leaving close and directory sync to its owner.
@@ -102,21 +114,43 @@ Publication :: enum {Uncertain, Exists, Durable}
 
 // Create the exact leaf once. A partial or unsynced entry is deliberately
 // retained. Reopening it cannot grant another contender the write.
-create_once :: proc(dir: posix.FD, leaf: cstring, bytes: []u8) -> Publication {
-	fd := posix.openat(dir, leaf, {.WRONLY, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC}, {.IRUSR, .IWUSR})
-	if fd < 0 {return .Exists if posix.errno() == .EEXIST else .Uncertain}
-	written := posix.fchmod(fd, {.IRUSR, .IWUSR}) == .OK && write_all(fd, bytes) && private_regular(fd, len(bytes))
+create_once :: proc(dir: posix.FD, leaf: cstring, bytes: []u8) -> (publication: Publication) {
+	when RACE_AUDIT {
+		scope := race_begin(.Create_Once, {0 = i64(len(bytes))}, commitment = race_leaf(leaf))
+		defer race_end(scope, i64(publication))
+	}
+	fd := race_openat(dir, leaf, {.WRONLY, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC}, {.IRUSR, .IWUSR})
+	if fd < 0 {
+		saved := posix.errno()
+		when RACE_AUDIT {
+			for step in i64(1) ..= 6 {race_point(.Create_Step, -1, {0 = step})}
+		}
+		return .Exists if saved == .EEXIST else .Uncertain
+	}
+	written := create_step(1, race_fchmod(fd, {.IRUSR, .IWUSR}) == .OK) &&
+		create_step(2, write_all(fd, bytes)) && create_step(3, private_regular(fd, len(bytes)))
 	full_sync := transmute(posix.FCNTL_Cmd)i32(51) // Darwin F_FULLFSYNC
-	synced := written && posix.fcntl(fd, full_sync, c.int(0)) == 0
-	closed := posix.close(fd)
-	return .Durable if synced && closed == .OK && posix.fsync(dir) == .OK else .Uncertain
+	synced := written && create_step(4, race_full_sync(fd, full_sync) == 0)
+	if !written {
+		when RACE_AUDIT {race_point(.Create_Step, -1, {0 = 4})}
+	}
+	closed := create_step(5, race_close(fd) == .OK)
+	if !synced || !closed {
+		when RACE_AUDIT {race_point(.Create_Step, -1, {0 = 6})}
+		return .Uncertain
+	}
+	return .Durable if create_step(6, race_fsync(dir) == .OK) else .Uncertain
 }
 
 write_all :: proc(fd: posix.FD, data: []u8) -> bool {
 	written := 0
 	for written < len(data) {
 		rest := data[written:]
-		count := posix.write(fd, raw_data(rest), uint(len(rest)))
+		when RACE_AUDIT {
+			count := race_io(fd, rest, written, true)
+		} else {
+			count := posix.write(fd, raw_data(rest), uint(len(rest)))
+		}
 		if count < 0 && posix.errno() == .EINTR {continue}
 		if count <= 0 || count > len(rest) {return false}
 		written += int(count)
@@ -125,9 +159,9 @@ write_all :: proc(fd: posix.FD, data: []u8) -> bool {
 }
 
 no_extended_acl :: proc(fd: posix.FD) -> bool {
-	acl := marker_acl_get(fd, 0x100) // ACL_TYPE_EXTENDED
+	acl := race_acl(fd, 0x100) // ACL_TYPE_EXTENDED
 	if acl != nil {
-		marker_acl_free(acl)
+		race_acl_free(acl)
 		return false
 	}
 	return posix.errno() == .ENOENT
@@ -147,12 +181,38 @@ private_input_stat :: proc(fd: posix.FD, out: ^posix.stat_t) -> bool {
 
 // The persistent empty lock is never unlinked. The caller owns fd and releases
 // the exclusive lock by closing it. A contender can retry without blocking.
-lock_private :: proc(dir: posix.FD, leaf: cstring) -> posix.FD {
+lock_private :: proc(dir: posix.FD, leaf: cstring) -> (locked: posix.FD) {
+	when RACE_AUDIT {
+		scope := race_begin(.Private_Lock, {0 = race_lock_class(leaf)}, commitment = race_leaf(leaf))
+		defer race_end(scope, i64(locked))
+	}
 	if !private_directory(dir) {return -1}
-	fd := posix.openat(dir, leaf, {.RDWR, .CREAT, .NOFOLLOW, .NONBLOCK, .CLOEXEC}, {.IRUSR, .IWUSR})
+	fd := race_openat(dir, leaf, {.RDWR, .CREAT, .NOFOLLOW, .NONBLOCK, .CLOEXEC}, {.IRUSR, .IWUSR})
+	return finish_lock(fd)
+}
+
+// Borrows a private directory and its persistent submission leaf. A successful
+// acquisition transfers one descriptor to the caller, who releases it by closing
+// it. Keep the leaf in place across releases.
+lock_submission :: proc(dir: posix.FD, leaf: cstring) -> (locked: posix.FD) {
+	when RACE_AUDIT {
+		scope := race_begin(.Private_Lock, {0 = 1}, commitment = race_leaf(leaf))
+		defer race_end(scope, i64(locked))
+	}
+	if !private_directory(dir) {return -1}
+	fd := race_openat(dir, leaf, {.RDWR, .CREAT, .EXCL, .NOFOLLOW, .NONBLOCK, .CLOEXEC}, {.IRUSR, .IWUSR})
+	if fd < 0 {
+		if posix.errno() != .EEXIST {return -1}
+		fd = race_openat(dir, leaf, {.RDWR, .NOFOLLOW, .NONBLOCK, .CLOEXEC})
+	}
+	return finish_lock(fd)
+}
+
+@(private)
+finish_lock :: proc(fd: posix.FD) -> posix.FD {
 	if fd < 0 {return -1}
-	if !private_regular(fd, 0) || intent_flock(fd, 2 | 4) != 0 {
-		posix.close(fd)
+	if !private_regular(fd, 0) || race_flock(fd, 2 | 4) != 0 {
+		race_close(fd) // Refusal and uncertain cleanup both return -1.
 		return -1
 	}
 	return fd
@@ -162,5 +222,5 @@ lock_private :: proc(dir: posix.FD, leaf: cstring) -> posix.FD {
 // as durable evidence after an uncertain publication.
 sync_payload :: proc(fd: posix.FD) -> bool {
 	full_sync := transmute(posix.FCNTL_Cmd)i32(51) // Darwin F_FULLFSYNC
-	return posix.fcntl(fd, full_sync, c.int(0)) == 0
+	return race_full_sync(fd, full_sync) == 0
 }

@@ -35,10 +35,19 @@ save_clock :: proc(dir: posix.FD, approval: soc.Approval) -> bool {
 @(private)
 load_clock :: proc(dir: posix.FD, approval: ^soc.Approval) -> bool {
 	leaf := approval_leaf(approval.id)
+	when store.RACE_AUDIT {
+		scope := store.race_begin(.X_Clock)
+		store.race_value(.Intent, approval.id[:])
+	}
 	record: Approval_Clock
-	if !store.read(dir, cstring(&leaf[0]), (cast(^[size_of(Approval_Clock)]u8)&record)[:]) {return false}
+	if !store.read(dir, cstring(&leaf[0]), (cast(^[size_of(Approval_Clock)]u8)&record)[:]) {
+		when store.RACE_AUDIT {store.race_end(scope, 0)}
+		return false
+	}
 	issued, expires := i64(record.issued), i64(record.expires)
-	if issued <= 0 || expires <= issued || expires - issued != soc.APPROVAL_SECONDS {return false}
+	valid := race_x_check(28, issued > 0 && expires > issued && expires - issued == soc.APPROVAL_SECONDS)
+	when store.RACE_AUDIT {store.race_end(scope, i64(valid), {0 = issued, 1 = expires})}
+	if !valid {return false}
 	approval.issued, approval.expires = issued, expires
 	return true
 }
