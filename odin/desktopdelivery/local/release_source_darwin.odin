@@ -246,26 +246,50 @@ release_root_current :: proc(d: ^Directory, expected: Release_Source_Root) -> bo
 
 @(private = "file")
 release_custody :: proc(workspace: ^Workspace, store: ^Directory, e: ^Release_Source_Expected, cleanup: ^dd.Error) -> dd.Error {
-	if workspace.metadata_store != store ||
-	   !release_root_current(&workspace.directory, e.workspace) || !release_root_current(store, e.metadata_owner) ||
-	   store.id == workspace.directory.id || store.id.device != workspace.directory.id.device ||
-	   !pin_named_path(e.source.path, e.source.id) || !pin_named_path(e.toolchain.path, e.toolchain.id) {
+	return release_custody_impl(workspace, store, e, cleanup, nil, nil, false, custody_flock_attempt, custody_probe_close)
+}
+
+@(private)
+release_custody_impl :: proc(workspace: ^Workspace, store: ^Directory, e: ^Release_Source_Expected,
+                             cleanup: ^dd.Error, io: ^Read_IO_Check, data: rawptr, $checked: bool,
+                             $attempt: proc(rawptr, posix.FD) -> (bool, posix.Errno),
+                             $release: proc(posix.FD) -> dd.Error) -> dd.Error {
+	if !read_io_ready(io, checked) do return read_io_primary(io, checked)
+	when checked {
+		if workspace == nil || store == nil || e == nil do return read_io_primary(io, checked, .Identity)
+	}
+	if workspace.metadata_store != store do return read_io_primary(io, checked, .Identity)
+	if !release_root_current_impl(&workspace.directory, e.workspace, io, checked) ||
+	   !release_root_current_impl(store, e.metadata_owner, io, checked) {
+		when checked do return read_io_primary(io, checked)
+		return .Identity
+	}
+	if store.id == workspace.directory.id || store.id.device != workspace.directory.id.device {
+		return read_io_primary(io, checked, .Identity)
+	}
+	if !pin_named_path_impl(e.source.path, e.source.id, io, checked) ||
+	   !pin_named_path_impl(e.toolchain.path, e.toolchain.id, io, checked) {
+		when checked do return read_io_primary(io, checked)
 		return .Identity
 	}
 	// An independent open description must contend with the run owner's
 	// lease. The trusted request callback identifies who owns that lease.
+	if !read_io_tick(io, checked, 1) do return read_io_primary(io, checked)
 	fd := posix.openat(store.fd, ".", {.DIRECTORY, .CLOEXEC, .NOFOLLOW, .NONBLOCK})
-	if fd < 0 do return .IO
-	err := dd.Error.Authority
-	for {
-		if delivery_flock(i32(fd), 2 | 4) == 0 do break
-		why := posix.errno()
-		if why == .EINTR do continue
-		err = .None if why == .EWOULDBLOCK else .IO
-		break
+	if fd < 0 do return read_io_primary(io, checked, .IO)
+	err: dd.Error
+	if read_io_tick(io, checked, 0) {
+		err = custody_flock(fd, io, data, checked, true, attempt)
+	} else {
+		err = read_io_primary(io, checked)
 	}
-	if posix.close(fd) != .OK do cleanup^ = .IO
-	return err
+	closed := release(fd)
+	when checked {
+		read_io_cleanup(io, checked, closed)
+	} else {
+		if closed != .None do cleanup^ = closed
+	}
+	return read_io_primary(io, checked, err)
 }
 
 @(private = "file")

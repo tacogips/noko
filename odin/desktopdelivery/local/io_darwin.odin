@@ -553,22 +553,32 @@ exact_names_impl :: proc(dir: posix.FD, expected: []string, io: ^Read_IO_Check, 
 
 @(private)
 work_lock :: proc(workspace: ^Workspace) -> (posix.FD, dd.Error) {
-	fd, id, err := workspace_descriptor(workspace)
-	if err != .None do return -1, err
+	return work_lock_impl(workspace, nil, nil, false, custody_flock_attempt, close_fd)
+}
+
+@(private)
+work_lock_impl :: proc(workspace: ^Workspace, io: ^Read_IO_Check, data: rawptr, $checked: bool,
+                       $attempt: proc(rawptr, posix.FD) -> (bool, posix.Errno),
+                       $release: proc(posix.FD) -> dd.Error) -> (posix.FD, dd.Error) {
+	fd, id, err := workspace_descriptor_impl(workspace, io, checked)
+	if fd < 0 || err != .None do return -1, err
 	// Reopen to acquire an independent file description. A dup of the launcher
 	// fd would share a lock with another operation on the same open description.
+	if !read_io_tick(io, checked, 1) do return -1, read_io_primary(io, checked)
 	lock := posix.openat(fd, ".", {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
-	if lock < 0 do return -1, .IO
-	s: posix.stat_t
-	if posix.fstat(lock, &s) != .OK || identity(s) != id {
-		return -1, first_error(close_fd(lock), .Identity)
+	if lock < 0 do return -1, read_io_primary(io, checked, .IO)
+	err = work_lock_stat(lock, id, io, checked)
+	if err == .None && read_io_ready(io, checked) {
+		// On success the return tick runs while the independent lock is held.
+		err = custody_flock(lock, io, data, checked, false, attempt)
 	}
-	for delivery_flock(i32(lock), 2 | 4) != 0 {
-		why := posix.errno()
-		if why == .EINTR do continue
-		return -1, first_error(close_fd(lock), .Busy if why == .EWOULDBLOCK else .IO)
+	if err == .None && read_io_ready(io, checked) do return lock, .None
+	cleanup := release(lock)
+	when checked {
+		read_io_cleanup(io, checked, cleanup)
+		return -1, read_io_primary(io, checked, err)
 	}
-	return lock, .None
+	return -1, first_error(cleanup, err)
 }
 
 @(private)

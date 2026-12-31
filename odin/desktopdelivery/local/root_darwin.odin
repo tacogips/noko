@@ -125,58 +125,177 @@ disjoint :: proc(a, b: string) -> bool {
 
 @(private)
 fd_path :: proc(fd: posix.FD, path: ^[PATH_CAP]u8) -> int {
+	return fd_path_impl(fd, path, nil, false)
+}
+
+@(private)
+fd_path_impl :: proc(fd: posix.FD, path: ^[PATH_CAP]u8, io: ^Read_IO_Check, $checked: bool,
+                     expected: ^Directory = nil) -> int {
+	if !read_io_ready(io, checked) do return 0
+	when checked {
+		if path == nil {
+			read_io_primary(io, checked, .Invalid)
+			return 0
+		}
+	}
+	if !read_io_tick(io, checked, 1) do return 0
 	// Darwin F_GETPATH writes at most MAXPATHLEN bytes including the NUL.
-	if posix.fcntl(fd, posix.FCNTL_Cmd(50), raw_data(path[:])) < 0 do return 0
+	if posix.fcntl(fd, posix.FCNTL_Cmd(50), raw_data(path[:])) < 0 {
+		read_io_primary(io, checked, .Identity)
+		return 0
+	}
 	length := strings.index_byte(string(path[:]), 0)
-	if length < 2 || path[0] != '/' do return 0
+	if length < 2 || path[0] != '/' {
+		read_io_primary(io, checked, .Identity)
+		return 0
+	}
+	when checked {
+		if expected != nil && (length != expected.length ||
+		   string(path[:length]) != string(expected.path[:length])) {
+			read_io_primary(io, checked, .Identity)
+			return 0
+		}
+	}
+	if !read_io_tick(io, checked, 0) do return 0
 	return length
 }
 
 @(private)
 pin_named_path :: proc(path: string, id: dd.Root_ID) -> bool {
+	return pin_named_path_impl(path, id, nil, false)
+}
+
+@(private)
+pin_named_component :: proc(parent: posix.FD, name: cstring, next: posix.FD,
+                             io: ^Read_IO_Check, $checked: bool) -> bool {
+	a, b: posix.stat_t
+	if !read_io_tick(io, checked, 1) do return false
+	if posix.fstat(next, &a) != .OK {
+		read_io_primary(io, checked, .Identity)
+		return false
+	}
+	if !read_io_tick(io, checked, 0) || !read_io_tick(io, checked, 1) do return false
+	if posix.fstatat(parent, name, &b, {.SYMLINK_NOFOLLOW}) != .OK || identity(a) != identity(b) {
+		read_io_primary(io, checked, .Identity)
+		return false
+	}
+	return read_io_tick(io, checked, 0)
+}
+
+@(private)
+pin_named_path_impl :: proc(path: string, id: dd.Root_ID, io: ^Read_IO_Check, $checked: bool) -> bool {
+	if !read_io_ready(io, checked) do return false
+	when checked {
+		if len(path) < 2 || len(path) >= PATH_CAP || path[0] != '/' || path[len(path)-1] == '/' {
+			read_io_primary(io, checked, .Identity)
+			return false
+		}
+	}
 	// Rewalk the kernel's canonical spelling with NOFOLLOW and check each
 	// named/open pair. Ancestors can be mount points (e.g. the build volume).
+	if !read_io_tick(io, checked, 1) do return false
 	current := posix.open("/", {.DIRECTORY, .CLOEXEC})
-	if current < 0 do return false
+	if current < 0 {
+		read_io_primary(io, checked, .Identity)
+		return false
+	}
 	rest := path[1:]
-	ok := true
-	for part in strings.split_iterator(&rest, "/") {
+	next := posix.FD(-1)
+	ok := read_io_tick(io, checked, 0)
+	for ok && len(rest) != 0 {
+		if !read_io_tick(io, checked, 1) {
+			ok = false
+			break
+		}
+		part, _ := strings.split_iterator(&rest, "/")
 		buffer: [256]u8
 		name := leaf_c(part, &buffer)
 		if name == nil {
+			read_io_primary(io, checked, .Identity)
 			ok = false
 			break
 		}
-		next := posix.openat(current, name, {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK})
+		if !read_io_tick(io, checked, 0) || !read_io_tick(io, checked, 1) {
+			ok = false
+			break
+		}
+		next = posix.openat(current, name, {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK})
 		if next < 0 {
+			read_io_primary(io, checked, .Identity)
 			ok = false
 			break
 		}
-		a, b: posix.stat_t
-		matched := posix.fstat(next, &a) == .OK &&
-			posix.fstatat(current, name, &b, {.SYMLINK_NOFOLLOW}) == .OK && identity(a) == identity(b)
+		matched := read_io_tick(io, checked, 0) && pin_named_component(current, name, next, io, checked)
+		when checked {
+			if !matched {
+				ok = false
+				break
+			}
+		}
 		closed := posix.close(current)
-		current = next
+		current, next = next, -1
 		if !matched || closed != .OK {
+			read_io_cleanup(io, checked, .IO if closed != .OK else .None)
 			ok = false
 			break
 		}
 	}
 	s: posix.stat_t
-	ok = ok && posix.fstat(current, &s) == .OK && identity(s) == id
-	return posix.close(current) == .OK && ok
+	if ok && read_io_tick(io, checked, 1) {
+		ok = posix.fstat(current, &s) == .OK && identity(s) == id
+		if ok {
+			ok = read_io_tick(io, checked, 0)
+		} else {
+			read_io_primary(io, checked, .Identity)
+		}
+	} else {
+		ok = false
+	}
+	when checked {
+		if next >= 0 && posix.close(next) != .OK do read_io_cleanup(io, checked, .IO)
+	}
+	closed := posix.close(current)
+	if closed != .OK do read_io_cleanup(io, checked, .IO)
+	return closed == .OK && ok
 }
 
 @(private)
 directory_current :: proc(d: ^Directory) -> bool {
-	if d == nil || !d.held do return false
+	return directory_current_impl(d, nil, false)
+}
+
+@(private)
+directory_current_impl :: proc(d: ^Directory, io: ^Read_IO_Check, $checked: bool) -> bool {
+	if !read_io_ready(io, checked) do return false
+	if d == nil || !d.held {
+		read_io_primary(io, checked, .Identity)
+		return false
+	}
+	if !read_io_tick(io, checked, 1) do return false
 	s: posix.stat_t
-	if posix.fstat(d.fd, &s) != .OK || identity(s) != d.id ||
-		mode_of(s) != DIR_MODE | 0o700 || s.st_uid != posix.geteuid() || !no_acl(d.fd) {return false}
+	if posix.fstat(d.fd, &s) != .OK || identity(s) != d.id || mode_of(s) != DIR_MODE | 0o700 {
+		read_io_primary(io, checked, .Identity)
+		return false
+	}
+	if !read_io_tick(io, checked, 0) || !read_io_tick(io, checked, 1) do return false
+	if s.st_uid != posix.geteuid() {
+		read_io_primary(io, checked, .Identity)
+		return false
+	}
+	if !read_io_tick(io, checked, 0) do return false
+	when checked {
+		if !read_io_no_acl(d.fd, io) do return false
+	} else {
+		if !no_acl(d.fd) do return false
+	}
 	path: [PATH_CAP]u8
-	n := fd_path(d.fd, &path)
-	return n == d.length && string(path[:n]) == string(d.path[:d.length]) &&
-		pin_named_path(string(path[:n]), d.id)
+	n := fd_path_impl(d.fd, &path, io, checked, d)
+	when checked {
+		if n == 0 do return false
+	} else {
+		if n != d.length || string(path[:n]) != string(d.path[:d.length]) do return false
+	}
+	return pin_named_path_impl(string(path[:n]), d.id, io, checked)
 }
 
 @(private)
@@ -238,13 +357,34 @@ root_close :: proc(root: ^Root) -> dd.Error {
 // Descriptor and identity borrow the owner and are refreshed on every call.
 // Adapters must never close the borrowed descriptor.
 workspace_descriptor :: proc(workspace: ^Workspace) -> (posix.FD, dd.Root_ID, dd.Error) {
-	if workspace == nil || !directory_current(&workspace.directory) do return -1, {}, .Identity
-	return workspace.directory.fd, workspace.directory.id, .None
+	return workspace_descriptor_impl(workspace, nil, false)
+}
+
+@(private)
+workspace_descriptor_impl :: proc(workspace: ^Workspace, io: ^Read_IO_Check, $checked: bool) -> (posix.FD, dd.Root_ID, dd.Error) {
+	if !read_io_ready(io, checked) do return -1, {}, read_io_primary(io, checked)
+	if workspace == nil do return -1, {}, read_io_primary(io, checked, .Identity)
+	return directory_descriptor_impl(&workspace.directory, io, checked)
 }
 
 root_descriptor :: proc(root: ^Root) -> (posix.FD, dd.Root_ID, dd.Error) {
-	if root == nil || !directory_current(&root.directory) do return -1, {}, .Identity
-	return root.directory.fd, root.directory.id, .None
+	return root_descriptor_impl(root, nil, false)
+}
+
+@(private)
+root_descriptor_impl :: proc(root: ^Root, io: ^Read_IO_Check, $checked: bool) -> (posix.FD, dd.Root_ID, dd.Error) {
+	if !read_io_ready(io, checked) do return -1, {}, read_io_primary(io, checked)
+	if root == nil do return -1, {}, read_io_primary(io, checked, .Identity)
+	return directory_descriptor_impl(&root.directory, io, checked)
+}
+
+@(private)
+directory_descriptor_impl :: proc(d: ^Directory, io: ^Read_IO_Check, $checked: bool) -> (posix.FD, dd.Root_ID, dd.Error) {
+	if !directory_current_impl(d, io, checked) {
+		when checked do return -1, {}, read_io_primary(io, checked)
+		return -1, {}, .Identity
+	}
+	return d.fd, d.id, .None
 }
 
 // All managed slots are single leaves of the pinned installation root.
