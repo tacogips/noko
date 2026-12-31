@@ -1,0 +1,339 @@
+#+build darwin
+package runhost
+
+import "core:encoding/json"
+import "core:fmt"
+import "core:mem/virtual"
+import "core:os"
+import "core:reflect"
+import "core:strconv"
+import "core:strings"
+import "core:sys/posix"
+import "core:testing"
+import "core:unicode/utf8"
+
+@(private = "file")
+FP_Model :: "tests/flowproof/selection.qnt"
+
+@(private = "file")
+FP_Trace_State :: struct {
+	inp: FP_Input,
+	saved: string,
+	lowered: FP_Lowered,
+	preview: FP_Preview,
+	observed: FP_Observed,
+	draftBeforeSend, previousExact: bool,
+}
+
+@(private = "file")
+fp_bigint :: proc(value: json.Value) -> (int, bool) {
+	obj, typed := value.(json.Object)
+	if !typed || len(obj) != 1 {return 0, false}
+	s, present := obj["#bigint"].(string)
+	if !present || len(s) == 0 || len(s) > 6 || len(s) > 1 && s[0] == '0' {return 0, false}
+	for c in transmute([]u8)s {
+		if c < '0' || c > '9' {return 0, false}
+	}
+	return strconv.parse_int(s, 10)
+}
+
+// Use the JSON object directly so omitted zero-valued fields, duplicate keys,
+// wrong types, extra fields and noncanonical ITF integers cannot pass.
+@(private = "file")
+fp_compare :: proc(t: ^testing.T, label, path: string, want: json.Value, got: any) -> bool {
+	switch actual in got {
+	case string:
+		expected, ok := want.(string)
+		return testing.expectf(t, ok && expected == actual, "%s %s got %q want %v", label, path, actual, want)
+	case bool:
+		expected, ok := want.(bool)
+		return testing.expectf(t, ok && expected == actual, "%s %s got %v want %v", label, path, actual, want)
+	case int:
+		expected, ok := fp_bigint(want)
+		return testing.expectf(t, ok && expected == actual, "%s %s got %d want %v", label, path, actual, want)
+	case:
+		obj, ok := want.(json.Object)
+		fields := reflect.struct_fields_zipped(got.id)
+		if !testing.expectf(t, ok && len(fields) > 0 && len(obj) == len(fields),
+			"%s %s object fields got %d want %d", label, path, len(obj), len(fields)) {return false}
+		for field in fields {
+			value, found := obj[field.name]
+			subpath := fmt.tprintf("%s.%s", path, field.name)
+			if !testing.expectf(t, found, "%s missing %s", label, subpath) ||
+				!fp_compare(t, label, subpath, value, reflect.struct_field_value(got, field)) {return false}
+		}
+	}
+	return true
+}
+
+@(private = "file")
+fp_decode_input :: proc(t: ^testing.T, label: string, value: json.Value, inp: ^FP_Input) -> bool {
+	obj, ok := value.(json.Object)
+	if !testing.expectf(t, ok && len(obj) == 7, "%s inp fields", label) {return false}
+	text_fields := [?]struct{name: string, dst: ^string}{
+		{"op", &inp.op}, {"saved", &inp.saved}, {"location", &inp.location},
+		{"coordinate", &inp.coordinate}, {"selector", &inp.selector}, {"variant", &inp.variant},
+	}
+	for field in text_fields {
+		v, valid := obj[field.name].(string)
+		if !testing.expectf(t, valid, "%s inp.%s %v", label, field.name, obj[field.name]) {return false}
+		field.dst^ = v
+	}
+	seq, integer := fp_bigint(obj["sequence"])
+	if !testing.expectf(t, integer, "%s inp.sequence %v", label, obj["sequence"]) {return false}
+	inp.sequence = seq
+	return true
+}
+
+@(private = "file")
+fp_compare_state :: proc(t: ^testing.T, label: string, want: json.Object, got: FP_Trace_State) -> bool {
+	fields := reflect.struct_fields_zipped(FP_Trace_State)
+	if !testing.expectf(t, len(want) == len(fields)+1, "%s state object fields got %d want %d",
+		label, len(want), len(fields)+1) {return false}
+	for field in fields {
+		value, found := want[field.name]
+		if !testing.expectf(t, found, "%s missing %s", label, field.name) ||
+			!fp_compare(t, label, field.name, value, reflect.struct_field_value(got, field)) {return false}
+	}
+	return true
+}
+
+@(private = "file")
+fp_itf_text :: proc(value: json.Value) -> string {
+	s, _ := value.(string)
+	return s
+}
+
+@(private = "file")
+fp_itf_rows :: proc(t: ^testing.T, path: string, doc: json.Value, count: int) -> (json.Array, bool) {
+	root, object := doc.(json.Object)
+	if !testing.expectf(t, object && len(root) == 3, "%s top-level fields", path) {return nil, false}
+	meta, metadata := root["#meta"].(json.Object)
+	timestamp, time_known := meta["timestamp"].(i64)
+	rows, states := root["states"].(json.Array)
+	vars, labels := root["vars"].(json.Array)
+	// The scope handoff verifies the manifest, hashes and exact filenames.
+	if !testing.expectf(t, metadata && len(meta) == 6 &&
+		fp_itf_text(meta["format"]) == "ITF" && fp_itf_text(meta["source"]) == FP_Model &&
+		fp_itf_text(meta["status"]) == "ok" && fp_itf_text(meta["format-description"]) == "https://apalache-mc.org/docs/adr/015adr-trace.html" &&
+		strings.has_prefix(fp_itf_text(meta["description"]), "Created by Quint on ") && time_known && timestamp > 0,
+		"%s #meta", path) {return nil, false}
+	want_vars := [?]string{"draftBeforeSend", "inp", "lowered", "observed", "preview", "previousExact", "saved"}
+	if !testing.expectf(t, labels && len(vars) == len(want_vars), "%s vars", path) {return nil, false}
+	for name, i in want_vars {
+		if !testing.expectf(t, fp_itf_text(vars[i]) == name, "%s vars[%d] want %q", path, i, name) {return nil, false}
+	}
+	return rows, testing.expectf(t, states && len(rows) == count, "%s states count got %d want %d", path, len(rows), count)
+}
+
+@(private = "file")
+fp_itf_select :: proc(t: ^testing.T, label: string, inp: FP_Input, plan: ^Admitted, out: ^FP_Trace_State) -> bool {
+	if !testing.expectf(t,
+		inp.selector == "" && inp.variant == "" &&
+		(inp.location == "native" && (inp.coordinate == "saved" && (inp.sequence == 1 || inp.sequence == 2) ||
+			inp.coordinate == "foreign" && inp.sequence == 1) ||
+		 inp.location == "literal" && inp.coordinate == "saved" && inp.sequence == 1),
+		"%s select inp %v", label, inp) {return false}
+	source, allocated := fp_source(inp.saved, "exact")
+	if !testing.expectf(t, allocated, "%s select source %q", label, inp.saved) {return false}
+	defer delete(source)
+	admitted_release(plan)
+	ad, diagnostic := admit_catalog_source(transmute([]u8)source, {}, false, true, context.allocator)
+	plan^ = ad
+	if !testing.expectf(t, diagnostic == "" && fp_source_identity(plan, source), "%s plan admission/identity %s", label, diagnostic) {return false}
+	return fp_itf_inspect(t, label, inp, plan, out)
+}
+
+@(private = "file")
+fp_itf_inspect :: proc(t: ^testing.T, label: string, inp: FP_Input, plan: ^Admitted, out: ^FP_Trace_State) -> bool {
+	coord := Catalog_Coord{authority = {0 = 1}, id = inp.coordinate, sequence = i64(inp.sequence)}
+	lowered, preview, _, _, _, valid := fp_preview(plan, coord, 1 if inp.location == "native" else 0)
+	if !testing.expectf(t, valid, "%s selected native lowering", label) {return false}
+	out.saved, out.lowered, out.preview = inp.saved, lowered, preview
+	return true
+}
+
+@(private = "file")
+fp_itf_probe :: proc(t: ^testing.T, label: string, inp: FP_Input, plan: ^Admitted, fd: posix.FD, out: ^FP_Trace_State) -> bool {
+	if !testing.expectf(t, inp.saved == out.saved && out.preview.sequence != 0 &&
+		inp.sequence == out.preview.sequence && inp.location == "" && inp.coordinate == "" &&
+		inp.variant != "" && (inp.op == "selector" || inp.selector == inp.saved),
+		"%s probe inp %v", label, inp) {return false}
+	coord := Catalog_Coord{authority = {0 = 1}, id = "saved", sequence = i64(inp.sequence)}
+	_, _, pin, op, view, ready := fp_preview(plan, coord, 1)
+	if !testing.expectf(t, ready, "%s probe preview", label) {return false}
+	if inp.op == "guard" {
+		return testing.expectf(t, fp_guard(inp, pin, op, view, &out.observed), "%s guard inp %v", label, inp)
+	}
+	domain := fp_selector_variant(inp.saved, inp.selector, inp.variant) if inp.op == "selector" else
+		fp_host_variant(inp.saved, inp.variant, inp.sequence)
+	if !testing.expectf(t, domain, "%s %s variant %q", label, inp.op, inp.variant) {return false}
+	args: FP_Argv
+	if !testing.expectf(t, fp_args(&args, inp.selector, inp.variant, "/private/flowproof-unused", ""),
+		"%s selector inp %v", label, inp) {return false}
+	req, parsed := parse_request("resume", args.items[:args.count])
+	if !testing.expectf(t, fp_selector(req, parsed, plan, op, view, &out.observed), "%s private selector projection", label) {return false}
+	if inp.op == "selector" {return true}
+	if !testing.expectf(t, parsed == .Ok && out.observed.structural == "Matched" && (out.preview.service || inp.saved == FP_DRAFT),
+		"%s binding prerequisites %v/%s", label, parsed, out.observed.structural) {return false}
+
+	source, allocated := fp_source(inp.saved, inp.variant)
+	if !testing.expectf(t, allocated, "%s host source", label) {return false}
+	defer delete(source)
+	req.op = .Run
+	if inp.variant != "changed_file" {return fp_prepare_probe(t, label, inp, plan, pin, pin, req, source, fd, &out.observed)}
+	changed, diagnostic := admit_catalog_source(transmute([]u8)source, {}, false, true, context.allocator)
+	defer admitted_release(&changed)
+	if !testing.expectf(t, diagnostic == "" && fp_source_identity(&changed, source), "%s changed source admission/identity %s", label, diagnostic) {return false}
+	_, _, changed_pin, _, _, changed_ready := fp_preview(&changed, coord, 1)
+	if !testing.expectf(t, changed_ready && changed_pin.source != pin.source, "%s changed source preview", label) {return false}
+	return fp_prepare_probe(t, label, inp, &changed, changed_pin, pin, req, source, fd, &out.observed)
+}
+
+@(private = "file")
+fp_itf_row :: proc(t: ^testing.T, label: string, row: json.Value, index: int, plan: ^Admitted, fd: posix.FD, state: ^FP_Trace_State, selection: ^FP_Input) -> bool {
+	obj, typed := row.(json.Object)
+	meta, indexed := obj["#meta"].(json.Object)
+	i, integer := meta["index"].(i64)
+	if !testing.expectf(t, typed && indexed && len(meta) == 1 && integer && i == i64(index),
+		"%s #meta.index got %v", label, meta["index"]) {return false}
+	inp: FP_Input
+	if !fp_decode_input(t, label, obj["inp"], &inp) {return false}
+	old := state^
+	state.inp, state.observed, state.draftBeforeSend, state.previousExact = inp, FP_EMPTY_OBS, false, false
+	switch inp.op {
+	case "init":
+		if !testing.expectf(t, index == 0 && inp == FP_Input{op = "init"}, "%s init inp %v", label, inp) {return false}
+	case "status":
+		if !testing.expectf(t, index > 0 && state.saved != "" && inp == FP_Input{op = "status", saved = state.saved},
+			"%s status inp %v", label, inp) {return false}
+		if !fp_itf_inspect(t, label, selection^, plan, state) {return false}
+	case "select":
+		if !testing.expectf(t, index > 0, "%s missing init", label) || !fp_itf_select(t, label, inp, plan, state) {return false}
+		selection^ = inp
+		state.draftBeforeSend = old.inp.op == "select" && old.saved == FP_DRAFT && old.preview.gmail &&
+			state.saved == FP_SEND && state.preview.service && old.preview.sequence == state.preview.sequence
+	case "selector", "guard", "host":
+		if !fp_itf_probe(t, label, inp, plan, fd, state) {return false}
+		state.draftBeforeSend = old.draftBeforeSend && old.inp.op == "select" && inp.op == "selector" &&
+			inp.saved == FP_SEND && inp.selector == FP_DRAFT && inp.variant == "exact"
+		consecutive := old.inp.saved == inp.saved && old.inp.op == inp.op && old.inp.variant == "exact"
+		if consecutive {
+			state.previousExact = (old.inp.selector == inp.selector && old.observed.structural == "Matched" &&
+				inp.op == "selector" && (inp.saved == FP_UPDATE && inp.selector == FP_UPDATE && inp.variant == "wrong_reader_right" ||
+				inp.saved == FP_OCR && inp.selector == FP_OCR && inp.variant == "duplicate_storage")) ||
+				(old.observed.guardResult == "Accepted" && inp.op == "guard" && inp.variant == "nonzero_item")
+		}
+	case: return testing.expectf(t, false, "%s unknown inp.op %q", label, inp.op)
+	}
+	return fp_compare_state(t, label, obj, state^)
+}
+
+@(private = "file")
+fp_itf_file :: proc(t: ^testing.T, path, witness: string, count: int, fd: posix.FD) -> bool {
+	// Strings projected through fmt.tprintf only borrow this trace's arena.
+	arena: virtual.Arena
+	if !testing.expect(t, virtual.arena_init_growing(&arena) == nil) {return false}
+	defer virtual.arena_destroy(&arena)
+	context.temp_allocator = virtual.arena_allocator(&arena)
+	info, stated := os.lstat(path, context.temp_allocator)
+	if !testing.expectf(t, stated == nil && info.type == .Regular && 0 < info.size && info.size <= 1024*1024,
+		"%s invalid trace file", path) {return false}
+	bytes, read := os.read_entire_file(path, context.allocator)
+	if !testing.expectf(t, read == nil, "%s read %v", path, read) {return false}
+	defer delete(bytes)
+	if !testing.expectf(t, len(bytes) == int(info.size) && utf8.valid_string(string(bytes)) && strings.index_byte(string(bytes), 0) < 0, "%s invalid UTF-8, NUL or changed size", path) {return false}
+	value, err := json.parse(bytes, spec = .JSON, parse_integers = true, allocator = context.temp_allocator)
+	if !testing.expectf(t, err == nil, "%s ITF decode %v", path, err) {return false}
+	rows, ok := fp_itf_rows(t, path, value, count)
+	if !ok {return false}
+	plan: Admitted
+	defer admitted_release(&plan)
+	state := FP_Trace_State{lowered = FP_EMPTY_LOWER, observed = FP_EMPTY_OBS}
+	crossed_reader, refused_reader := false, false
+	selection: FP_Input
+	for row, i in rows {
+		label := fmt.tprintf("%s step %d", path, i)
+		if !fp_itf_row(t, label, row, i, &plan, fd, &state, &selection) {return false}
+		if state.inp.variant == "wrong_reader_right" && state.previousExact {refused_reader = true}
+		if state.inp.variant == "other_reader_account" && state.observed.structural == "Matched" {crossed_reader = true}
+	}
+	switch witness {
+	case "scope": return testing.expectf(t, state.draftBeforeSend && state.observed.structural == "Mismatch", "%s final scope witness", path)
+	case "secondary":
+		return testing.expectf(t, refused_reader && crossed_reader && state.observed.binding == "Refused" &&
+			state.observed.workerEntries == 0, "%s final secondary witness", path)
+	case "ticket": return testing.expectf(t, state.previousExact && state.observed.guardResult == "Refused", "%s final ticket witness", path)
+	case "storage": return testing.expectf(t, state.previousExact && state.observed.parseKind == "Usage", "%s final storage witness", path)
+	case "": return true
+	}
+	return testing.expectf(t, false, "%s unknown witness %q", path, witness)
+}
+
+@(test)
+flowproof_preparation_matrix :: proc(t: ^testing.T) {
+	tmp: [posix.PATH_MAX + 1]u8
+	store := fp_store(t, &tmp)
+	if store == "" {return}
+	defer testing.expect(t, os.remove_all(store) == nil)
+	fd := posix.open(cstring(&tmp[0]), {.DIRECTORY, .CLOEXEC, .NOFOLLOW})
+	if !testing.expect(t, fd >= 0, "open private preparation directory") {return}
+	defer testing.expect_value(t, posix.close(fd), posix.result.OK)
+
+	for saved in ([?]string{FP_WR, FP_BATCH, FP_UPDATE, FP_OCR, FP_DRAFT, FP_SEND}) {
+		for sequence in 1..=2 {
+			plan: Admitted
+			defer admitted_release(&plan)
+			state: FP_Trace_State
+			if !fp_itf_select(t, saved, {op = "select", saved = saved, location = "native", coordinate = "saved", sequence = sequence},
+				&plan, &state) {return}
+			for example in ([?]struct{variant, bind, prepare: string, left, budget, entries: int}{
+				{"exact", "Accepted", "Prepared", 2, 1, 1},
+				{"changed_confirmation", "Refused", "", 0, 0, 0},
+				{"changed_file", "Refused", "", 0, 0, 0},
+				{"other_reader_account", "Refused", "", 0, 0, 0},
+				{"foreign_run", "Accepted", "Refused", 0, 0, 0},
+				{"other_step", "Accepted", "Refused", 0, 0, 0},
+				{"not_fresh", "Accepted", "Refused", 0, 0, 0},
+				{"budget_one", "Accepted", "Refused", 1, 0, 0},
+				{"long_mail_budget", "Accepted", "Prepared", 600002, 600000, 1},
+			}) {
+				if !fp_host_variant(saved, example.variant, sequence) {continue}
+				label := fmt.tprintf("%s snapshot %d %s", saved, sequence, example.variant)
+				if !fp_itf_probe(t, label, {op = "host", saved = saved, selector = saved, variant = example.variant, sequence = sequence},
+					&plan, fd, &state) {return}
+				seen := state.observed
+				bind, prepare, left, budget, entries := example.bind, example.prepare, example.left, example.budget, example.entries
+				if sequence == 2 {bind, prepare, left, budget, entries = "Refused", "", 0, 0, 0}
+				if !testing.expectf(t, seen.binding == bind && seen.preparation == prepare && seen.remainingMs == left &&
+					seen.budgetMs == budget && seen.workerEntries == entries && seen.anchoredBeforeSample == (left > 0),
+					"%s binding/preparation/remaining/budget/entries/sampled = %s/%s/%d/%d/%d/%v", label,
+					seen.binding, seen.preparation, seen.remainingMs, seen.budgetMs, seen.workerEntries, seen.anchoredBeforeSample) {return}
+			}
+		}
+	}
+}
+
+@(test)
+flowproof_selection_itf :: proc(t: ^testing.T) {
+	env: [posix.PATH_MAX + 1]u8
+	dir := os.get_env(env[:], "FLOWPROOF_SELECTION_DIR")
+	if !testing.expect(t, dir != "" && strings.has_prefix(dir, "/"),
+		"FLOWPROOF_SELECTION_DIR must name the absolute verified selection corpus") {return}
+	tmp: [posix.PATH_MAX + 1]u8
+	store := fp_store(t, &tmp)
+	if store == "" {return}
+	defer testing.expect(t, os.remove_all(store) == nil)
+	fd := posix.open(cstring(&tmp[0]), {.DIRECTORY, .CLOEXEC, .NOFOLLOW})
+	if !testing.expect(t, fd >= 0, "open private preparation directory") {return}
+	defer testing.expect_value(t, posix.close(fd), posix.result.OK)
+
+	for witness in ([?]struct{name: string, count: int}{{"scope", 4}, {"secondary", 6}, {"ticket", 4}, {"storage", 4}}) {
+		path := fmt.tprintf("%s/named/%s_run.itf.json", dir, witness.name)
+		if !fp_itf_file(t, path, witness.name, witness.count, fd) {return}
+	}
+	for i in 0..<100 {
+		path := fmt.tprintf("%s/random/%d.itf.json", dir, i)
+		if !fp_itf_file(t, path, "", 61, fd) {return}
+	}
+}
