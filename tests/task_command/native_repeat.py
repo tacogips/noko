@@ -3,6 +3,7 @@ from contextlib import ExitStack
 import json
 import os
 
+from check_server import result_bytes
 import process as work
 
 
@@ -16,11 +17,10 @@ def independent_repeat(cli, probe, driver, evidence, *, Server, seeded, launch, 
         token = "a" * 64
         server = stack.enter_context(Server(cli, catalog.env, catalog.fds, catalog.path / "cwd",
                                             evidence, "independent-catalog", ("--read",), token))
-        query = json.dumps({"query": "{ __typename }"}).encode()
-
         def serve():
-            status, data = server.request(query)
-            assert status == 200 and "data" in json.loads(data)
+            response = server.gql("{ catalogList { bytes } }")
+            listing = json.loads(result_bytes(response, "catalogList"))
+            assert len(listing["entries"]) == 3, listing
 
         serve()
         work.refused(home, store, ("run", "task-1"), "task is not runnable")
