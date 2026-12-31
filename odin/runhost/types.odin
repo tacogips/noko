@@ -160,6 +160,7 @@ Request :: struct {
 	// may resupply inputs for a catalog binding. The ID and the values borrow
 	// argv or the typed caller for the whole call.
 	native: Native_Selectors,
+	media_grant: string, // selector borrowed from argv for this request
 	has_snapshot:  bool,
 	snapshot:      Catalog_Coord,
 	inputs:        Input_Set,
@@ -441,6 +442,7 @@ Platform :: struct {
 	plugin_guard: proc(ctx: rawptr, buf: ^[1100]u8) -> string,
 	containers:   Container_Machine,
 	public_native: Native_Adapter,
+	media: Media_Adapter,
 	// Coordinator thread only; the clock callback's copy of this struct never
 	// touches it. lifetime: owned by the CLI entry's Trace, which outlives execute; nil when off.
 	trace: ^tm.Recorder,

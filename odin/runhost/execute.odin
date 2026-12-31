@@ -19,6 +19,7 @@ import "core:sync"
 Session :: struct {
 	a:           mem.Allocator,
 	platform:    Platform,
+	media:       Media_Session,
 	req:         Request,
 	out:         ^Report,
 	plan:        ^fr.Plan,
@@ -194,7 +195,7 @@ validate_request :: proc(req: Request) -> bool {
 	if !plugin_request_ok(req) {
 		return false
 	}
-	if !workflows_request_ok(req) {return false}
+	if !workflows_request_ok(req) || !media_request_ok(req) {return false}
 	if !progress_request_valid(req) || !prompt_request_valid(req) {
 		return false
 	}
@@ -320,7 +321,8 @@ execute_with_host :: proc(
 	out.verb = req.verb
 	out.op = req.op
 	if !validate_request(req) || req.has_snapshot != (cat != nil) ||
-	   req.native != {} && (typed != nil || guard != nil || call != nil) {
+	   (req.media_grant != "" && effective != nil) ||
+	   (req.native != {} || req.media_grant != "") && (typed != nil || guard != nil || call != nil) {
 		report_error(out, "usage")
 		return 2
 	}
@@ -414,6 +416,7 @@ cleanup_session :: proc(s: ^Session) -> (released: bool) {
 	command_release(s)
 	container_release(s)
 	step_hosts_release(s)
+	mem.dynamic_arena_destroy(&s.media.arena)
 	plugin_release(s)
 	// Every child that borrowed the list is joined.
 	delete(s.targets)
@@ -526,6 +529,59 @@ make_pool :: proc(s: ^Session, start_ms: u64, budget_ms: u64) -> bool {
 	return true
 }
 
+// Holds the exclusive owner and opens the private host directory for creation.
+@(private)
+reserve_create :: proc(s: ^Session, out: ^Report, now: u64) -> bool {
+	req := s.req
+	if !make_pool(s, now, req.deadline_ms) {
+		report_error(out, "out_of_memory")
+		return false
+	}
+	if s.effective_values != nil {
+		when RUNHOST_DRIVER {st.probe_cut("effective_prelock")}
+		if !effective_prelock(s) {
+			report_error(out, "denied")
+			return false
+		}
+	}
+	ist := acquire_owner(s)
+	if ist.reason != .None {
+		set_store_error(out, ist.reason, ist.phase)
+		return false
+	}
+	idname := id_hex(req.run_id)
+	hname_arr: [18]u8
+	copy(hname_arr[:2], "h-")
+	copy(hname_arr[2:], idname[:])
+	hname := string(hname_arr[:])
+	idname_s := string(idname[:])
+	when RUNHOST_DRIVER {driver_peek(s.root_fd)}
+	host_state := observe_name(s.root_fd, hname)
+	run_state := observe_name(s.root_fd, idname_s)
+	when RUNHOST_DRIVER {st.probe_cut("observed")}
+	// Revalidate authority after the observations and before the first mkdir.
+	bound := st.owner_bound(&s.owner, s.token)
+	authority: Reservation_Authority = .Verified if bound == .None else .Unverified
+	if !reservation_permitted(authority, host_state, run_state) {
+		set_store_error(out, bound if bound != .None else .Stale, .Reserve)
+		return false
+	}
+	// Launch only: the one final decision, under the owner, after both absences.
+	if s.platform.before_create != nil && !s.platform.before_create(s.platform.ctx, s.device, s.inode) {
+		report_error(out, "denied")
+		return false
+	}
+	host_fd, mreason := make_host_dir(s.root_fd, hname)
+	if mreason != .None {
+		set_store_error(out, mreason, .Reserve)
+		return false
+	}
+	s.host_fd = host_fd
+	if s.platform.after_create != nil { s.platform.after_create(s.platform.ctx) }
+	when RUNHOST_DRIVER {st.probe_cut("synced_host")}
+	return true
+}
+
 @(private)
 execute_run :: proc(s: ^Session, out: ^Report) {
 	req := s.req
@@ -584,7 +640,9 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	} else if s.effective_values != nil {
 		ad, acode = admit_effective(s.source, s.effective_values, supplied, s.a)
 	} else {
-		if s.calls.frame != nil {
+		if req.media_grant != "" {
+			ad, acode = admit_media_source(s.source, s.a)
+		} else if s.calls.frame != nil {
 			ad, acode = admit_bound(s.source, s.calls.frame.bindings[:s.calls.frame.n_bindings], s.a)
 		} else {
 			ad, qplan, acode = admit_or_question(s.source, supplied || typed, s.a, command = req.commands, workflow = req.workflows)
@@ -648,6 +706,11 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	}
 	if s.is_native && !native_admit(s) {report_error(out, "denied"); return}
 	s.native_live = s.is_native
+	s.media.selected = req.media_grant != ""
+	if s.media.selected && (!arm_signals(s, out) || !media_preflight(s)) {
+		if out.kind != .Error {report_error(out, "denied")}
+		return
+	}
 	// Typed turns give the agent only.
 	if typed && given - {.Agent} != {} {
 		report_error(out, "denied")
@@ -804,39 +867,47 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	}
 	definition := sha256(s.source)
 	fp := sealed
-	if frame := s.calls.frame; frame != nil && frame.mixed.generation != 0 {
-		fp = mixed_claim_hash(frame.mixed,frame.mixed_source,frame.tree.digest,frame.name,sealed)
-	}
-	if manifest_n > 0 {
-		// The binding's fingerprint field commits the whole sealed manifest.
-		fp = manifest_commitment(manifest_bytes[:manifest_n])
-	}
-	if profile_n > 0 {
-		fp = profile_manifest_commitment(profile_bytes[:profile_n])
-	}
-	// With calls, in a root and in a child, the binding holds the digest of the
-	// root's callee file, which contains the root's seal.
-	if plan.calls > 0 {fp = s.calls.tree.digest}
 	// Opt-in progress policy: the resolved stall window replaces the literal
 	// zero stall input and the binding field commits grant, policy and bound.
 	stall_ms: u64
 	progress_pol: rc.Policy
-	grant_fp := fp
-	if req.progress.enabled {
-		pol, pok := progress_request_policy(req)
-		if !pok {
-			report_error(out, "usage")
-			return
+	grant_fp: [32]u8
+	if s.media.selected {
+		if !reserve_create(s, out, now) {return}
+		value, staged := media_stage(s, sealed)
+		if !staged {report_error(out, "media_stage_failed"); return}
+		fp = value
+	} else {
+		if frame := s.calls.frame; frame != nil && frame.mixed.generation != 0 {
+			fp = mixed_claim_hash(frame.mixed,frame.mixed_source,frame.tree.digest,frame.name,sealed)
 		}
-		progress_pol = pol
-		stall_ms = pol.stall_ms
-		fp = progress_binding_field(pol, grant_fp)
+		if manifest_n > 0 {
+			// The binding's fingerprint field commits the whole sealed manifest.
+			fp = manifest_commitment(manifest_bytes[:manifest_n])
+		}
+		if profile_n > 0 {
+			fp = profile_manifest_commitment(profile_bytes[:profile_n])
+		}
+		// With calls, in a root and in a child, the binding holds the digest of the
+		// root's callee file, which contains the root's seal.
+		if plan.calls > 0 {fp = s.calls.tree.digest}
+		grant_fp = fp
+		if req.progress.enabled {
+			pol, pok := progress_request_policy(req)
+			if !pok {
+				report_error(out, "usage")
+				return
+			}
+			progress_pol = pol
+			stall_ms = pol.stall_ms
+			fp = progress_binding_field(pol, grant_fp)
+		}
+		if typed {
+			// The binding's fingerprint field commits the whole typed manifest.
+			fp = http_fp
+		}
+		if s.effective_values != nil {fp = effective_seal_authority(s, fp)}
 	}
-	if typed {
-		// The binding's fingerprint field commits the whole typed manifest.
-		fp = http_fp
-	}
-	if s.effective_values != nil {fp = effective_seal_authority(s, fp)}
 	// The plan ceiling (maxIssues) bounds the effective limit and policy.
 	// A durable question source and a monitored run (NOKOHST4) keep the
 	// legacy contract: no ceiling, no instance pin.
@@ -919,52 +990,8 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 		return
 	}
 	s.binding_bytes = binding_bytes
-	if !make_pool(s, now, req.deadline_ms) {
-		report_error(out, "out_of_memory")
-		return
-	}
-	if s.effective_values != nil {
-		when RUNHOST_DRIVER {st.probe_cut("effective_prelock")}
-		if !effective_prelock(s) {
-			report_error(out, "denied")
-			return
-		}
-	}
-	ist := acquire_owner(s)
-	if ist.reason != .None {
-		set_store_error(out, ist.reason, ist.phase)
-		return
-	}
-	idname := id_hex(req.run_id)
-	hname_arr: [18]u8
-	copy(hname_arr[:2], "h-")
-	copy(hname_arr[2:], idname[:])
-	hname := string(hname_arr[:])
-	idname_s := string(idname[:])
-	when RUNHOST_DRIVER {driver_peek(s.root_fd)}
-	host_state := observe_name(s.root_fd, hname)
-	run_state := observe_name(s.root_fd, idname_s)
-	when RUNHOST_DRIVER {st.probe_cut("observed")}
-	// Revalidate authority after the observations and before the first mkdir.
-	bound := st.owner_bound(&s.owner, s.token)
-	authority: Reservation_Authority = .Verified if bound == .None else .Unverified
-	if !reservation_permitted(authority, host_state, run_state) {
-		set_store_error(out, bound if bound != .None else .Stale, .Reserve)
-		return
-	}
-	// Launch only: the one final decision, under the owner, after both absences.
-	if s.platform.before_create != nil && !s.platform.before_create(s.platform.ctx, s.device, s.inode) {
-		report_error(out, "denied")
-		return
-	}
-	host_fd, mreason := make_host_dir(s.root_fd, hname)
-	if mreason != .None {
-		set_store_error(out, mreason, .Reserve)
-		return
-	}
-	s.host_fd = host_fd
-	if s.platform.after_create != nil { s.platform.after_create(s.platform.ctx) }
-	when RUNHOST_DRIVER {st.probe_cut("synced_host")}
+	if !s.media.selected && !reserve_create(s, out, now) {return}
+	host_fd := s.host_fd
 	s.result_ctx = {host_fd = host_fd, device = device, identity = s.identity}
 	if manifest_n > 0 || profile_n > 0 {
 		// Permanent short lock first, held through create publication; then
@@ -1239,6 +1266,10 @@ execute_reopen :: proc(s: ^Session, out: ^Report, existing_only := false) {
 		report_error(out, REVIEW_BINDING_REJECTED)
 		return
 	}
+	if req.media_grant != "" {
+		kind, version := binding_class(binding_buf[:])
+		if kind != .Ordinary || version != .Plan_1 {report_error(out, "denied"); return}
+	}
 	// An explicit repair never falls through to a legacy or monitored resume.
 	if req.prompt != {} && !binding_is_v5(binding_buf[:]) {
 		report_error(out, "unsupported")
@@ -1455,10 +1486,18 @@ execute_reopen :: proc(s: ^Session, out: ^Report, existing_only := false) {
 			return
 		}
 	}
+	if !media_load_manifest(s, info, derived) || (bound_values && s.media.selected) {
+		mem.zero_explicit(raw_data(source_buf), len(source_buf))
+		delete(source_buf, s.a)
+		structural(s, out, "corrupt_validate")
+		return
+	}
 	ad: Admitted
 	qplan: ^fr.Plan
 	acode: string
-	if s.is_catalog {
+	if s.media.selected {
+		ad, acode = admit_media_source(source_buf[:sn], s.a)
+	} else if s.is_catalog {
 		// Frozen bytes recompiled with the resupplied inputs. No catalog read.
 		ad, acode = admit_catalog_source(source_buf[:sn], input_view(&s.req.inputs), true, s.is_native, s.a)
 	} else if bound_values {
@@ -1501,6 +1540,10 @@ execute_reopen :: proc(s: ^Session, out: ^Report, existing_only := false) {
 	}
 	plan := qplan if qplan != nil else admitted_plan(&s.admitted)
 	s.plan = plan
+	if !media_binding_ok(s, fp) {
+		structural(s, out, "corrupt_validate")
+		return
+	}
 	if bound_values && req.has_grant {
 		expected := request_given(&s.req, false)
 		seal, ok := session_seal(s, expected)
@@ -1585,6 +1628,10 @@ execute_reopen :: proc(s: ^Session, out: ^Report, existing_only := false) {
 		if !native_admit(s) {report_error(out, "denied"); return}
 		seal, ok := session_seal(s, {})
 		if !ok || seal != fp {report_error(out, "denied"); return}
+	}
+	if s.media.selected && req.media_grant != "" && !media_reopen_grant(s) {
+		report_error(out, "denied")
+		return
 	}
 	if is_terminal(s) {
 		if req.op == .Continue {
@@ -1682,7 +1729,15 @@ execute_reopen :: proc(s: ^Session, out: ^Report, existing_only := false) {
 			verdict = native_resume_verdict(req.native != {}, matching, safety)
 			s.native_live = verdict == .Granted
 		}
-		launches := need != {} || plan.calls > 0 || s.is_native
+		if s.media.selected {
+			if verdict != .Granted || req.op != .Resume {
+				report_error(out, "denied")
+				return
+			}
+			verdict = native_resume_verdict(req.media_grant != "", s.media.config.identity != {}, safety)
+			s.media.live = verdict == .Granted
+		}
+		launches := need != {} || plan.calls > 0 || s.is_native || s.media.selected
 		pending := rs.wait_is_pending(s.head)
 		if verdict == .Granted && !safety && !mixed_history(s,out,true) {return}
 		switch resume_gate(req.op, given, verdict, launches, pending, safety) {
