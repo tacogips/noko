@@ -58,8 +58,8 @@ module x_submission {
     caller(s, a).stage != "idle" and caller(s, a).stage != "done" and caller(s, a).stage != "crashed"
   pure def scheduled(s: State, a: int): bool =
     s.nestedParent != a or not(active(s, 3))
-  pure def advance(s: State, a: int, next: str): State =
-    update(s, a, { ...caller(s, a), stage: next, cause: "" })
+  pure def advance(s: State, a: int, nextStage: str): State =
+    update(s, a, { ...caller(s, a), stage: nextStage, cause: "" })
   pure def finish(s: State, a: int, why: str, result: Result): State =
     update(s, a, { ...caller(s, a), stage: "done", dir: 0, fd: 0, hold: "none", cause: why, result: result })
   pure def returning(s: State, a: int, why: str, result: Result): State =
@@ -84,12 +84,12 @@ module x_submission {
   // Status and reapply start in the same public admission path after restart.
   action enterAt(a: int, kind: str, age: int): bool = {
     val who = caller(state, a)
-    val next = if (kind == "apply") "applyPreview" else "statusPreview"
+    val nextStage = if (kind == "apply") "applyPreview" else "statusPreview"
     all {
       roles.contains(a), state.leaf != "unconfigured", who.hold == "none",
       kind != "apply" or state.leaf != "vanished",
       who.stage == "idle" or (not(who.again) and Set("done", "crashed").contains(who.stage)),
-      record(update(state, a, { ...idle, stage: next, again: who.stage != "idle" }),
+      record(update(state, a, { ...idle, stage: nextStage, again: who.stage != "idle" }),
         { ...event("enter", a, kind, -1), wall: age, tick: age }),
     }
   }
@@ -127,7 +127,7 @@ module x_submission {
       else if (site == "readAction" or site == "readUnusedAction") 1 else 0
     val seenNow = seen(state, i, probe)
     val s = readSynced(state, i, seenNow)
-    val next =
+    val nextStage =
       if (site == "readApply" and seenNow == "missing") advance(s, a, "directory")
       else if (site == "readApply" and seenNow == "verified") advance(s, a, "statusPreview")
       else if (site == "readStatus" and seenNow == "missing") advance(s, a, "readUnusedAction")
@@ -148,7 +148,7 @@ module x_submission {
     all {
       at(a, site),
       probe != "unrelated" or row(state, i) == "full" or row(state, i) == "durable",
-      record(next, event(site, a, seenNow, i)),
+      record(nextStage, event(site, a, seenNow, i)),
     }
   }
   action scanLive(a: int, live: bool): bool = all {
@@ -247,14 +247,14 @@ module x_submission {
   // gate. The chosen offsets partition each gate, including both rollbacks.
   action clock(a: int, site: str, wall: int, tick: int, allowed: bool, bypass: bool): bool = {
     val admitted = allowed and fresh(wall, tick)
-    val next = if (site == "fresh") "beforeConsume" else if (site == "phaseAuth") "wireAuth"
+    val nextStage = if (site == "fresh") "beforeConsume" else if (site == "phaseAuth") "wireAuth"
       else if (site == "wireAuth") "writeClaim" else "awaitReply"
     val stopped = returning(state, a, site, if (site == "fresh") d0
       else if (site == "wireAuth") unsent1 else unsent0)
     val tried = { ...state, sender: a, attempts: state.attempts + 1 }
     all {
       at(a, site), scheduled(state, a),
-      record(if (admitted or bypass) advance(if (site == "send") tried else state, a, next)
+      record(if (admitted or bypass) advance(if (site == "send") tried else state, a, nextStage)
         else if (site == "send") advance({ ...state, reply: "Unsent", peer: "noEntry" }, a, "afterWire")
         else stopped,
         { ...event(site, a, if (allowed) "allowed" else "denied", -1), wall: wall, tick: tick }),
@@ -279,13 +279,13 @@ module x_submission {
       a, "afterWire"), event("observe", a, peer, -1)),
   }
   action cut(a: int, site: str, proceed: bool): bool = {
-    val next = if (site == "beforeConsume") "consume" else if (site == "afterConsume") "actionAuth"
+    val nextStage = if (site == "beforeConsume") "consume" else if (site == "afterConsume") "actionAuth"
       else if (site == "afterAction") "phaseAuth" else if (site == "afterClaim") "beforeWire"
       else if (site == "beforeWire") "send" else if (site == "afterWire") "publishAuth"
       else if (site == "beforeReceipt") "writeReceipt" else "returnAuth"
     all {
       at(a, site), scheduled(state, a),
-      record(if (proceed) advance(state, a, next) else returning(state, a, site,
+      record(if (proceed) advance(state, a, nextStage) else returning(state, a, site,
         if (site == "beforeConsume") unsent0 else if (site == "afterConsume" or site == "afterAction") u0 else u1),
         event(site, a, if (proceed) "continue" else "stop", -1)),
     }
@@ -328,11 +328,11 @@ module x_submission {
     }
   }
   action sync(a: int, i: int, mode: str): bool = {
-    val next = if (i == 0) "afterConsume" else if (i == 1) "resourceClose"
+    val nextStage = if (i == 0) "afterConsume" else if (i == 1) "resourceClose"
       else if (i == 2) "afterClaim" else "afterReceipt"
     all {
       at(a, syncStage(i)),
-      record(if (mode == "durable") advance(journal(state, i, "durable"), a, next)
+      record(if (mode == "durable") advance(journal(state, i, "durable"), a, nextStage)
         else returning(state, a, mode, writeFailure(i)), event("sync", a, mode, i)),
     }
   }
