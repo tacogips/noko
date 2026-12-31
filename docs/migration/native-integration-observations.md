@@ -701,3 +701,60 @@ The same counts passed under the address and thread sanitizers
 files and all seven controls passed. Mode checks covered 1,588 commands
 in 1,142 files (`safety72b.log`, `modes72b.log`). These results cover
 only the stated packages and fixtures.
+
+## Parent mutation model and passive checks on 2027-01-01
+
+At `82eca7023` the integrated files matched 20 files in seven independent
+reviews, including the [Case 1 wire](../../tests/desktop_image/private-copy-case-wire.md)
+and the test-only child observer. Clang 21 accepted that observer under
+strict warnings with syntax checking only (`imobserver1.log`). The
+synthetic custody oracle passed against 68 verified overlay sources
+(`icustor73c.log`). Live execution and host qualification remain open.
+
+The checked delivery primitives at `b7fdd62cd` passed 57 tests. The same
+result applies at integration because the relevant dependencies, options
+and package files were unchanged (`imfileio1.log`, `isamelocal73.log`).
+Checked directory creation, passive Terminal2 decoding and cleanup
+comparisons passed 164, 182 and 180 tests respectively before integration.
+The integrated image package passed 192. The same 192 image and 57
+delivery tests passed with both the address and thread sanitizers
+(`icheck73c.log`, `imjoin73c.log`, `imasan73c.log`, `imtsan73c.log`,
+`ilasan73c.log`, `iltsan73c.log`). Safety covered 3,896 files without
+findings and seven controls passed. Compilation mode checks covered
+1,588 commands in 1,142 files (`safety73c.log`, `modes73c.log`).
+
+### W evidence
+
+The [model](../../specs/desktopimagework.qnt) at `0031f15b1` has
+SHA-256 `f84fb66e31a4f6ed74b003be6a6b552d6186c516ab7b4400fb9a0d506ce39ff3`.
+The integrated model, design, Raven pin `9fb5bc05a` and verification driver
+are unchanged. The model has no imports. The independent review covered
+the following [obligations](desktop-image-work-cuts.md#assurance-and-separate-replay).
+
+* The first deterministic batch reached 762 files in 180 seconds without
+  a verdict. With a documented 600 second limit for this batch, the same
+  1,062 assertions passed and all 16,469 typed rows matched. The prior
+  source check was reused (`worknom3-check.log`, `worknom4exec.log`,
+  `workDcheck71.log`).
+* Quint's JavaScript client exhausted its heap processing Rust output
+  (`worknom4-sim.log`). The isolated recovery kept the Rust evaluator,
+  model, seed 12345, 1,000 samples and 1,024 steps. A reviewed local
+  reader streamed the large response. All 1,025,000 typed rows matched
+  the original Rust response and the independent shape and range checks
+  (`worknom5exec.log`, `workraw72.log`, `workranges72.log`).
+* Veil exhausted 3,902 states in 38.3 seconds. Each of the ten refutations
+  used seed 42 and limits of 20,000 samples and 1,024 steps. The Rust
+  witnesses matched the intended first differences on the same operands
+  as their ordinary counterparts (`workpos1.summary.json`,
+  `workneg1.summary.json`, `workneg2.summary.json`, `workverify72.log`).
+* The retained compiler input identified checker `edd91aa03ec00e48`.
+  Its emitted assignments capture the old cursor before the four writes.
+  Both choice arms and both invariant selectors were checked. The raw
+  transitions and display matched 633 Rust rows over 37 selected paths,
+  with all six predicates true on each row (`worklower72emitb.log`,
+  `workpath73.log`, `workcmp73.log`).
+
+The generic Raven listing discovers W with its default 60-step simulation
+(`ireg73c.log`). Use the explicit W commands and bounds above for evidence.
+The current Odin replay, concrete ownership evidence, exchange protocol,
+cross-layer correspondence and operational gates remain separate.
