@@ -25,7 +25,10 @@ Effects :: bit_set[Effect; u32]
 Replay :: struct {
 	guard: jobs.Generation_Guard,
 	installed, drift: int,
+	baseline: jobs.Generation_Pin,
+	physical: jobs.Generation_Observation,
 	request: jobs.Generation_Request,
+	route: jobs.Generation_Route,
 	frozen: jobs.Generation_Approval,
 	effects: Effects,
 }
@@ -35,6 +38,7 @@ Outcome :: struct {
 	changed: bool,
 	observed: int,
 	unsupported: bool,
+	invalid: bool,
 }
 
 INCUMBENT :: jobs.Generation_Process{640, 4900}
@@ -43,6 +47,28 @@ STAMP :: app.Desktop_Stamp{
 }
 
 apply :: proc(r: ^Replay, event: Event, row: int) -> Outcome {
+	return dispatch(r, event, row, false, nil)
+}
+
+apply_full :: proc(r: ^Replay, event: Event, row: int, source: Idle_Source) -> Outcome {
+	view := jobs.generation_view(&r.guard)
+	request, _ := jobs.generation_request_view(&r.guard, r.request)
+	if !valid_cut(r, event, row, view, request) {
+		return {result = {.Refused, .None}, invalid = true}
+	}
+	return dispatch(r, event, row, true, source)
+}
+
+// Publish the fixture's external commit and independent installed walk.
+// The guard's frozen launch pin remains owned by that incarnation.
+publish_install :: proc(r: ^Replay, reference: int) {
+	r.installed = reference
+	r.baseline = pin_for(reference)
+	r.physical = observation_for(reference, {})
+}
+
+dispatch :: proc(r: ^Replay, event: Event, row: int, full: bool, source: Idle_Source) -> Outcome {
+	if r.baseline.status.receipt.root == {} {publish_install(r, 0)}
 	arg, input := int(event.arg), int(event.input)
 	view := jobs.generation_view(&r.guard)
 	session := view.session
@@ -50,14 +76,13 @@ apply :: proc(r: ^Replay, event: Event, row: int) -> Outcome {
 	if event.op == .Approve || event.op == .Approve_Unreviewed {owner = owner_for(arg)}
 
 	code := r.drift
-	if (code == 0 || event.op == .Enqueue) && event.op >= .Exec {code = input}
-	nominal := observation_for(r.installed, owner)
-	observed := nominal
-	// Keep an unrepresentable status input separate from the independently
-	// known drift. Never substitute some other failed status comparison.
-	if (event.op != .Install && event.op != .Input_Write && event.op != .Reconcile) ||
-	   status_carries(code, r.installed) {
-		damage(&observed, code)
+	observed := r.physical
+	observed.names.owner = owner
+	if event.op >= .Exec && (code == 0 || event.op == .Enqueue) {
+		code = input
+		// A direct challenge path failure belongs to the child resolution.
+		// Persistent path drift also remains visible in the full inspection.
+		if event.op != .Challenge || input != 31 {damage(&observed, code)}
 	}
 	if view.lost && (event.op >= .Exec || event.op == .Join) {
 		observed.names.channel_live = false
@@ -67,16 +92,23 @@ apply :: proc(r: ^Replay, event: Event, row: int) -> Outcome {
 	case .Init:
 		return {}
 	case .Install, .Input_Write:
-		out.result = jobs.generation_delivery(&r.guard, &nominal.status, &observed.status)
-		if out.result.decision == .Accepted {
-			out.unsupported = !status_carries(code, r.installed)
-			if event.op == .Install {
-				if r.installed < 4 {
-					r.installed += 1
-				} else {
-					// End of the external fixture's receipt inventory.
-					out.result.decision = .Refused
-				}
+		if full {
+			before := collect_idle(source, &observed)
+			out.result = jobs.generation_delivery_idle(&r.guard, &r.baseline, &before)
+			out.unsupported = !before.complete
+		} else {
+			status := &observed.status if status_carries(code, r.installed) else &r.baseline.status
+			out.result = jobs.generation_delivery(&r.guard, &r.baseline.status, status)
+			out.unsupported = out.result.decision == .Accepted && !status_carries(code, r.installed)
+		}
+		if out.result.decision == .Accepted && event.op == .Install {
+			if r.installed < 4 {
+				publish_install(r, r.installed + 1)
+				// Preserve the disturbance if the status-only path cannot see it.
+				damage(&r.physical, r.drift)
+			} else {
+				// End of the external fixture's receipt inventory.
+				out.result.decision = .Refused
 			}
 		}
 	case .Approve, .Approve_Unreviewed:
@@ -89,26 +121,35 @@ apply :: proc(r: ^Replay, event: Event, row: int) -> Outcome {
 			wanted.review.review = {}
 			out.observed = 1
 		} else if code == 0 {
-			if nominal.status.receipt.current == {} {
+			if r.baseline.status.receipt.current == {} {
 				out.observed = 2
-			} else if receipt.current != nominal.status.receipt.current {
+			} else if receipt.current != r.baseline.status.receipt.current {
 				out.observed = 3
-			} else if receipt != nominal.status.receipt {
+			} else if receipt != r.baseline.status.receipt {
 				out.observed = 5
 			}
 		}
 		out.result = jobs.generation_approve(&r.guard, &wanted, &observed)
 		if out.result.decision == .Approved {
-			r.frozen, r.request, r.effects = wanted, {}, {}
+			r.frozen, r.request, r.route, r.effects = wanted, {}, .None, {}
 		}
 	case .Disturb:
+		damage(&r.physical, arg)
 		r.drift = arg
 		out.changed, out.observed = true, arg
 	case .Restore_Names:
 		if arg == r.drift {
 			switch r.drift {
-			case 23, 24: r.drift = 25
-			case 26, 27: r.drift = 28
+			case 23, 24:
+				r.physical.names.app_named = r.baseline.app.file
+				r.physical.app = r.baseline.app.image
+				r.drift = 25
+				damage(&r.physical, r.drift)
+			case 26, 27:
+				r.physical.names.cli_named = r.baseline.cli.file
+				r.physical.cli = r.baseline.cli.image
+				r.drift = 28
+				damage(&r.physical, r.drift)
 			}
 		}
 		out.changed, out.observed = true, r.drift
@@ -124,14 +165,28 @@ apply :: proc(r: ^Replay, event: Event, row: int) -> Outcome {
 	case .Join:
 		out.result = jobs.generation_join(&r.guard, session, jobs.Generation_Join(arg), &observed)
 	case .Reconcile:
-		receipt := nominal.status.receipt
+		// Read the permitted recovery record and the candidate after-walk
+		// separately. Publish the candidate only when recovery succeeds.
+		recovered := pin_for(r.installed)
+		repaired := observation_for(r.installed, {})
+		receipt := recovered.status.receipt
 		review := jobs.Generation_Review{receipt, receipt, {}}
 		if arg == 1 {review.review = {0 = 1}}
 		exit := jobs.Generation_Incumbent_Exit{INCUMBENT, input == 1}
-		out.result = jobs.generation_reconcile(&r.guard, &nominal.status, &observed.status, &nominal.status, &review, exit)
-		out.unsupported = view.life == .Available && arg == 1 && (!view.attached || exit.gone) &&
-		                  !status_carries(code, r.installed)
-		if out.result.decision == .Reconciled {r.drift = 0}
+		if full {
+			before := collect_idle(source, &observed)
+			after := collect_idle(source, &repaired)
+			out.result = jobs.generation_reconcile_idle(&r.guard, &r.baseline, &before, &recovered, &after, &review, exit)
+			out.unsupported = !before.complete || !after.complete
+		} else {
+			status := &observed.status if status_carries(code, r.installed) else &r.baseline.status
+			out.result = jobs.generation_reconcile(&r.guard, &r.baseline.status, status, &recovered.status, &review, exit)
+			out.unsupported = view.life == .Available && arg == 1 && (!view.attached || exit.gone) &&
+			                  !status_carries(code, r.installed)
+		}
+		if out.result.decision == .Reconciled {
+			r.baseline, r.physical, r.drift = recovered, repaired, 0
+		}
 	case .Observe_Start:
 		out.result = jobs.generation_observe_start(&r.guard, r.request)
 		out.observed = 0
@@ -139,14 +194,14 @@ apply :: proc(r: ^Replay, event: Event, row: int) -> Outcome {
 	case .Exec, .Challenge, .Elect, .First_Sibling, .Before_Selection, .Catalog_Before_Reserve,
 	     .Enqueue, .Before_Slot, .Before_Spawn, .Queue_Intent, .Flush_Intent,
 	     .Queue_Prepared_Ack, .Flush_Prepared_Ack, .Queue_Start_Ack, .Flush_Start_Ack:
-		out.result = advance(r, event, view, &observed, code)
-		if out.result.fault == .Channel && view.lost {
+		if view.lost {
 			out.observed = 19
-		} else if out.result.fault == .Fence {
+		} else if view.fenced {
 			out.observed = 45
-		} else if out.result.fault == .Custody {
+		} else if view.life != .Held {
 			out.observed = 44
 		}
+		out.result = advance(r, event, view, &observed, code, &out.invalid)
 	case:
 		out.result = {.Refused, .Order}
 	}
@@ -168,7 +223,7 @@ write_probe :: proc(data: rawptr, phase: wh.Desktop_Phase, ticket: u64) -> jobs.
 }
 
 advance :: proc(r: ^Replay, event: Event, view: jobs.Generation_View,
-	o: ^jobs.Generation_Observation, code: int) -> jobs.Generation_Result {
+	o: ^jobs.Generation_Observation, code: int, invalid: ^bool) -> jobs.Generation_Result {
 	session := view.session
 	result := jobs.Generation_Result{.Refused, .Order}
 	effect: Effects
@@ -183,7 +238,7 @@ advance :: proc(r: ^Replay, event: Event, view: jobs.Generation_View,
 		result = jobs.generation_exec(&r.guard, session, o)
 		effect = {.Exec}
 	case .Challenge:
-		c := challenge_for(o, view.owner, session, code)
+		c := challenge_for(o, view.owner, session, int(event.input))
 		result = jobs.generation_challenge(&r.guard, session, &c)
 	case .Elect:
 		election := [3]service.Desktop_Election{.Elected, .Attached, .Refused}
@@ -196,8 +251,9 @@ advance :: proc(r: ^Replay, event: Event, view: jobs.Generation_View,
 		effect = {.Sibling}
 	case .Before_Selection:
 		request: jobs.Generation_Request
-		request, result = jobs.generation_select(&r.guard, session, jobs.Generation_Route(event.arg), stamp, o)
-		if result.decision == .Accepted {r.request = request}
+		route := jobs.Generation_Route(event.arg)
+		request, result = jobs.generation_select(&r.guard, session, route, stamp, o)
+		if result.decision == .Accepted {r.request, r.route = request, route}
 		effect = {.Selection}
 	case .Catalog_Before_Reserve, .Before_Slot, .Before_Spawn:
 		cut := jobs.Generation_Cut.Catalog_Before_Reserve
@@ -212,7 +268,7 @@ advance :: proc(r: ^Replay, event: Event, view: jobs.Generation_View,
 		result = jobs.generation_enqueue(&r.guard, r.request, stamp, 1)
 		effect = {.Pending}
 	case .Queue_Intent, .Queue_Prepared_Ack, .Queue_Start_Ack, .Flush_Intent, .Flush_Prepared_Ack, .Flush_Start_Ack:
-		return send(r, event, o, stamp, now)
+		return send(r, event, o, stamp, now, invalid)
 	case .Init, .Install, .Input_Write, .Approve, .Approve_Unreviewed, .Disturb, .Restore_Names,
 	     .Untrusted_Entry, .Lose_Owner, .Drain, .Join, .Reconcile, .Observe_Start:
 		return result
@@ -222,7 +278,7 @@ advance :: proc(r: ^Replay, event: Event, view: jobs.Generation_View,
 }
 
 send :: proc(r: ^Replay, event: Event, o: ^jobs.Generation_Observation,
-	stamp: app.Desktop_Stamp, now: u64) -> jobs.Generation_Result {
+	stamp: app.Desktop_Stamp, now: u64, invalid: ^bool) -> jobs.Generation_Result {
 	observation := jobs.Generation_Send_Observation{names = o.names, full = o, stamp = stamp, now = now}
 	phase: wh.Desktop_Phase
 	queued, bytes, sent: Effect
@@ -244,17 +300,15 @@ send :: proc(r: ^Replay, event: Event, o: ^jobs.Generation_Observation,
 	probe := Write_Probe{outcome = outcomes[event.arg]}
 	// lifetime: the synchronous guard call borrows this stack probe once.
 	result := jobs.generation_flush(&r.guard, r.request, phase, &observation, write_probe, &probe)
-	if probe.calls > 1 || (probe.calls == 1 &&
-	   (probe.phase != phase || probe.ticket != 1 || result.fault != .None)) {
-		return {.Refused, .Order}
+	// Includes would-block and failed writes. Check the actual invocation
+	// separately from the guard's verbatim decision and diagnostic.
+	if probe.calls != (1 if result.fault == .None else 0) ||
+	   (probe.calls == 1 && (probe.phase != phase || probe.ticket != 1)) {
+		invalid^ = true
 	}
-	if probe.calls == 1 {
+	if probe.calls > 0 {
 		if probe.outcome == .Partial || probe.outcome == .Complete {r.effects += {bytes}}
 		if probe.outcome == .Complete {r.effects += {sent}}
-	} else if result.fault == .None {
-		// Includes would-block and failed writes. A result alone cannot show
-		// that the guard passed the correct frame to the writer.
-		return {.Refused, .Order}
 	}
 	return result
 }

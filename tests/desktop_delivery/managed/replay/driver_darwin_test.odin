@@ -56,10 +56,21 @@ generation_replay_pending_name_change_keeps_partial_start_frame :: proc(t: ^test
 @(test)
 generation_replay_idle_status_cannot_represent_held_role_description :: proc(t: ^testing.T) {
 	r: Replay
+	apply(&r, {.Init, 0, 0}, 0)
 	testing.expect_value(t, apply(&r, {.Install, 0, 0}, 1).result.decision, .Accepted)
 	testing.expect(t, apply(&r, {.Disturb, 23, 0}, 2).changed)
 	out := apply(&r, {.Reconcile, 1, 1}, 3)
 	testing.expect(t, out.unsupported)
 	testing.expect_value(t, out.result, jobs.Generation_Result{.Refused, .Recovery_Needed})
 	testing.expect_value(t, r.drift, 23)
+
+	full: Replay
+	prefix := [?]Event{{.Init, 0, 0}, {.Install, 0, 0}, {.Disturb, 23, 0}}
+	for event, row in prefix {
+		apply_full(&full, event, row, sample_idle)
+	}
+	out = apply_full(&full, {.Reconcile, 1, 1}, len(prefix), sample_idle)
+	testing.expect(t, !out.unsupported && !out.invalid)
+	testing.expect_value(t, out.result, jobs.Generation_Result{.Reconciled, .App_Inode})
+	testing.expect_value(t, full.drift, 0)
 }

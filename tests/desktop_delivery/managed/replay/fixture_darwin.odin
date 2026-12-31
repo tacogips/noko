@@ -91,9 +91,28 @@ observation_for :: proc(reference: int, owner: jobs.Generation_Owner) -> jobs.Ge
 	}
 }
 
+// This source samples the fixture's physical inventory after the caller's
+// simulated collection. Idle evidence has no active channel or peer.
+Idle_Source :: proc(physical: ^jobs.Generation_Observation) -> jobs.Generation_Idle
+
+sample_idle :: proc(physical: ^jobs.Generation_Observation) -> jobs.Generation_Idle {
+	idle := jobs.Generation_Idle{complete = true, physical = physical^}
+	idle.physical.names.owner = {}
+	idle.physical.names.channel_live = false
+	return idle
+}
+
+collect_idle :: proc(source: Idle_Source, physical: ^jobs.Generation_Observation) -> jobs.Generation_Idle {
+	if source == nil {return {}}
+	return source(physical)
+}
+
 // The ITF code selects an observation to inject. This switch constructs its
 // evidence only. All equalities and vetoes are evaluated by desktopjobs.
 damage :: proc(o: ^jobs.Generation_Observation, code: int) {
+	// Use the role walk for unexpected directories when Current is absent.
+	// On an installed tree the walked directory ID and slot tree agree.
+	empty := o.status.current.file == {}
 	switch code {
 	case 2: o.status.result = .Interrupted
 	case 3: o.status.receipt.current.digest[0] ~= 0x80
@@ -106,9 +125,15 @@ damage :: proc(o: ^jobs.Generation_Observation, code: int) {
 	case 10: o.names.named.home.inode += 500
 	case 18: o.names.lease_contended = false
 	case 19: o.names.channel_live = false
-	case 20: o.status.current.file.inode += 500
-	case 21: o.status.current.contents.inode += 500
-	case 22: o.status.current.macos.inode += 500
+	case 20:
+		o.names.tree.inode += 500
+		if !empty {o.status.current.file = o.names.tree}
+	case 21:
+		o.names.contents.inode += 500
+		if !empty {o.status.current.contents = o.names.contents}
+	case 22:
+		o.names.macos.inode += 500
+		if !empty {o.status.current.macos = o.names.macos}
 	case 23: o.names.app_named.id.inode += 500
 	case 24: o.app.sha = role_for(2 if o.app.ino == 117 else 1, false).image.sha
 	case 25: o.names.app_held.metadata.generation += 1
@@ -117,7 +142,9 @@ damage :: proc(o: ^jobs.Generation_Observation, code: int) {
 	case 28: o.names.cli_held.metadata.generation += 1
 	case 29: o.status.current.members[3].digest[0] ~= 0x80
 	case 30: o.status.cleanup_ok = false
-	case 31: o.app.path[1] = 'x'
+	case 31:
+		if empty {o.app.path_len = copy(o.app.path[:], APP_PATH)}
+		o.app.path[1] = 'x'
 	case 34: o.names.app_held.id.inode += 500
 	case 37: o.names.cli_held.id.inode += 500
 	case 40: o.status.sidecars_ok = false
@@ -145,6 +172,7 @@ challenge_for :: proc(o: ^jobs.Generation_Observation, owner: jobs.Generation_Ow
 	case 15: c.reply_session[0] ~= 0x80
 	case 16: c.now = c.frame_deadline
 	case 17: c.now = c.frame_issued - 1
+	case 31: c.resolved_app.path[1] = 'x'
 	case 38: c.entry = .Ambiguous
 	case 39: c.handoff = false
 	}
