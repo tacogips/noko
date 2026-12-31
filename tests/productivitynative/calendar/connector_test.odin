@@ -1,6 +1,7 @@
 package saved_calendar_test
 
 import "core:mem"
+import "core:strings"
 import "core:testing"
 import cal "../../../odin/connectors/calendar"
 import spec "../../../odin/connectors/calendar/spec"
@@ -69,7 +70,8 @@ saved_raw_only_allows_one_calendar_relative_request :: proc(t: ^testing.T) {
 
 @(test)
 saved_free_busy_bounds_and_meet_id :: proc(t: ^testing.T) {
-	body :: `{"summary":"fixture","conferenceData":{"createRequest":{"requestId":"replace"}}}`
+	// The prepared request is compact JSON with sorted keys.
+	body :: `{"conferenceData":{"createRequest":{"requestId":"replace"}},"summary":"fixture"}`
 	a: mem.Dynamic_Arena
 	mem.dynamic_arena_init(&a)
 	defer mem.dynamic_arena_destroy(&a)
@@ -88,10 +90,86 @@ saved_free_busy_bounds_and_meet_id :: proc(t: ^testing.T) {
 	if !testing.expect_value(t, built, cal.Status.Ok) {return}
 	_, _, original := cal.saved_request(&p)
 	_, _, reviewed := cal.saved_request(&frozen)
-	testing.expect(t, string(original) == body && string(reviewed) != body)
+	testing.expect_value(t, string(original), body)
+	testing.expect(t, string(reviewed) != body)
 	reopened, authenticated := cal.restore_saved(&p, reviewed, allocator)
 	if !testing.expect_value(t, authenticated, cal.Status.Ok) {return}
 	testing.expect_value(t, cal.saved_request_digest(&reopened), cal.saved_request_digest(&frozen))
 	_, substituted := cal.restore_saved(&p, original, allocator)
 	testing.expect_value(t, substituted, cal.Status.Invalid_Request)
+	check_borrowed_event_body(t, allocator)
+}
+
+@(private = "file")
+check_borrowed_event_body :: proc(t: ^testing.T, allocator: mem.Allocator) {
+	source :: `{ "summary": "borrowed", "conferenceData": {"createRequest":{"z":1,"requestId":"replace","a":2}}}`
+	canonical :: `{"conferenceData":{"createRequest":{"a":2,"requestId":"replace","z":1}},"summary":"borrowed"}`
+	prefix :: `{"conferenceData":{"createRequest":{"a":2,"requestId":"`
+	suffix :: `","z":1}},"summary":"borrowed"}`
+	buffer: [len(source)]u8
+	copy(buffer[:], source)
+	borrowed := string(buffer[:])
+	create := spec.Selection{id = .Create, args = #partial {.Calendar = "primary", .Body = borrowed}}
+	prepared, st := cal.prepare_saved(create, "calendar", allocator)
+	if !testing.expect_value(t, st, cal.Status.Ok) {return}
+	_, _, original := cal.saved_request(&prepared)
+	original_digest := cal.saved_request_digest(&prepared)
+	testing.expect_value(t, string(original), canonical)
+	testing.expect_value(t, borrowed, source)
+
+	direct, dst := cal.prepare({"create", "primary", borrowed}, allocator)
+	if !testing.expect_value(t, dst, cal.Status.Ok) {return}
+	testing.expect(t, len(direct.body) == len(prefix) + 36 + len(suffix) &&
+	               strings.has_prefix(string(direct.body), prefix) && strings.has_suffix(string(direct.body), suffix),
+	               "direct create replaces only the request ID")
+	testing.expect_value(t, borrowed, source)
+
+	frozen, fst := cal.freeze_saved(&prepared, allocator)
+	if !testing.expect_value(t, fst, cal.Status.Ok) {return}
+	_, _, reviewed := cal.saved_request(&frozen)
+	frozen_digest := cal.saved_request_digest(&frozen)
+	reviewed_text := string(reviewed)
+	if !testing.expect(t, len(reviewed_text) == len(prefix) + 36 + len(suffix) &&
+	                   strings.has_prefix(reviewed_text, prefix) && strings.has_suffix(reviewed_text, suffix),
+	                   "only the request ID was replaced") {return}
+	id := reviewed_text[len(prefix):len(prefix) + 36]
+	testing.expect_value(t, id[14], '4')
+	testing.expect(t, strings.index_byte("89ab", id[19]) >= 0, "UUID variant")
+
+	review_buffer: [len(prefix) + 36 + len(suffix)]u8
+	copy(review_buffer[:], reviewed)
+	restored, rst := cal.restore_saved(&prepared, review_buffer[:], allocator)
+	if !testing.expect_value(t, rst, cal.Status.Ok) {return}
+	testing.expect_value(t, string(review_buffer[:]), reviewed_text)
+	review_buffer[len(prefix) + 14] = '1'
+	_, wrong_version := cal.restore_saved(&prepared, review_buffer[:], allocator)
+	testing.expect_value(t, wrong_version, cal.Status.Invalid_Request)
+	review_buffer[len(prefix) + 14] = '4'
+	review_buffer[len(review_buffer) - 3] = 'X'
+	_, tampered := cal.restore_saved(&prepared, review_buffer[:], allocator)
+	testing.expect_value(t, tampered, cal.Status.Invalid_Request)
+	_, _, restored_body := cal.saved_request(&restored)
+	testing.expect_value(t, string(restored_body), reviewed_text)
+	testing.expect_value(t, cal.saved_request_digest(&restored), frozen_digest)
+	testing.expect_value(t, cal.saved_request_digest(&frozen), frozen_digest)
+
+	for selection in ([?]spec.Selection{
+		{id = .Update, args = #partial {.Calendar = "primary", .Event = "E", .Body = borrowed}},
+		{id = .Raw_Write, args = #partial {.Method = "POST", .Path = "calendars/primary/events", .Access = "write", .Body = borrowed}},
+	}) {
+		other, ost := cal.prepare_saved(selection, "calendar", allocator)
+		if !testing.expect_value(t, ost, cal.Status.Ok) {continue}
+		other_frozen, ofst := cal.freeze_saved(&other, allocator)
+		if !testing.expect_value(t, ofst, cal.Status.Ok) {continue}
+		_, _, other_body := cal.saved_request(&other_frozen)
+		testing.expect_value(t, string(other_body), canonical)
+		_, wrong := cal.restore_saved(&other, reviewed, allocator)
+		testing.expect_value(t, wrong, cal.Status.Invalid_Request)
+	}
+	testing.expect_value(t, string(original), canonical)
+	testing.expect_value(t, cal.saved_request_digest(&prepared), original_digest)
+	prepared_again, ast := cal.prepare_saved(create, "calendar", allocator)
+	if !testing.expect_value(t, ast, cal.Status.Ok) {return}
+	testing.expect_value(t, cal.saved_request_digest(&prepared_again), original_digest)
+	testing.expect_value(t, borrowed, source)
 }

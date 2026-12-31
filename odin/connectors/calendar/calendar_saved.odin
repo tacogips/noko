@@ -17,8 +17,10 @@ Prepared_Saved :: struct {
 	selection: spec.Selection,
 }
 
-// Borrows the input strings and caller's arena through execution. Validation
-// is deterministic. Only freeze_saved generates a conference request ID.
+// Borrows the selection and account strings through execution. The arena
+// owns the compact, key-sorted body. Preparation keeps the supplied request
+// ID so the request digest is deterministic. freeze_saved generates the ID
+// for a typed create with an object at conferenceData.createRequest.
 prepare_saved :: proc(s: spec.Selection, account: string, allocator: mem.Allocator) -> (Prepared_Saved, Status) {
 	p, st := saved_plan(s, account, "", allocator)
 	if st != .Ok {return {}, st}
@@ -52,8 +54,9 @@ saved_plan :: proc(s: spec.Selection, account: string, conference_id: Maybe(stri
 	return p, .Ok
 }
 
-// Exact request reviewed for display and evidence. Never use metadata loaded
-// from disk as the URL, method or account.
+// Exact request bytes for display and evidence. The returned body borrows
+// the plan's arena and must be treated as read-only. Build the URL, method
+// and account from the checked selection.
 saved_request :: proc(p: ^Prepared_Saved) -> (method, uri: string, body: []u8) {
 	methods := [Method]string{.Get = "GET", .Post = "POST", .Put = "PUT", .Patch = "PATCH", .Delete = "DELETE"}
 	return methods[p.plan.method], p.plan.url, p.plan.body
