@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
 
@@ -100,12 +101,13 @@ SUCCESSOR_MUTANTS = {
     "uncertain-reissue": ("return !spent && !uncertain", "return true", "successor_unknown_run", 4),
 }
 SUCCESSOR_SOURCE = "odin/taskcommand/run_successor.odin"
-SUCCESSOR_STALE_MUTANT = ("stop := lease_stop(f.lease)",
-    "live := f.lease; live.unexpired = true; stop := lease_stop(live)", "successor_expired_run", 6)
+SUCCESSOR_STALE_MUTANT = ("return lease_stop(f.lease)",
+    "live := f.lease; live.unexpired = true; return lease_stop(live)", "successor_expired_run", 6)
 
 
 def custody_replay(binary, path, log):
     states = json.loads(path.read_text())["states"]
+    need(bool(states), f"{path.name}: empty custody witness")
 
     def shown(v):
         if isinstance(v, bool):
@@ -114,10 +116,19 @@ def custody_replay(binary, path, log):
 
     lines = "custody\n" + "".join(" ".join(shown(s["inp"][k]) for k in ("op", "slot", "ticket", "flag")) + "\n"
                                   for s in states)
-    done = subprocess.run([str(binary)], input=lines, capture_output=True, text=True, timeout=300)
-    log.write_text(f"{binary} < {path}\n{lines}\n{done.stdout}{done.stderr}exit status: {done.returncode}\n")
-    actual = done.stdout.splitlines()
-    need(done.returncode == 0 and len(actual) == len(states), f"{path.name}: incomplete replay, {log}")
+    started = time.monotonic()
+    try:
+        done = subprocess.run([str(binary)], input=lines, capture_output=True, text=True, timeout=300)
+        status, stdout, stderr = done.returncode, done.stdout, done.stderr
+    except subprocess.TimeoutExpired as exc:
+        status = 124
+        stdout, stderr = ((raw or b"").decode("utf-8", "replace") for raw in (exc.stdout, exc.stderr))
+    except OSError as exc:
+        status, stdout, stderr = 127, "", str(exc)
+    log.write_text(f"{binary} < {path}\n{lines}\n{stdout}{stderr}\nexit status: {status}\n"
+                   f"elapsed seconds: {time.monotonic() - started:.6f}\n")
+    actual = stdout.splitlines()
+    need(status == 0 and len(actual) == len(states), f"{path.name}: incomplete replay, {log}")
     for index, (state, got) in enumerate(zip(states, actual)):
         w = state["w"]
         expected = [w[k][attr] for k in ("a", "b") for attr in ("phase", "ticket")]
@@ -143,10 +154,11 @@ def check_custody_replay(run, traces, mutant_tree, replay, evidence):
                                            "--seed", str(SEEDS[0])])
     witnesses = {path.name.rsplit("-", 1)[0]: path for path in directed}
     named = set(re.findall(r"(?m)^ *run (\w+_run) =", (ROOT / CUSTODY_MODEL).read_text()))
-    need(set(witnesses) == named, "missing directed custody witness")
+    need(set(witnesses) == named and len(witnesses) == len(directed), "incorrect directed custody inventory")
     seeded = traces("custody-seeded", ["run", CUSTODY_MODEL, "--backend", "rust", "--invariant", "safe",
                                         "--seed", str(SEEDS[1]), "--max-samples", "50", "--max-steps", "40",
                                         "--n-traces", "50"])
+    need(len(seeded) == 50, "custody seed must export 50 traces")
     for path in directed + seeded:
         log = evidence / f"custody-{path.parent.name}-{path.stem}.log"
         need(custody_replay(replay, path, log) is None, f"production custody diverged, log {log}")
@@ -156,21 +168,29 @@ def check_custody_replay(run, traces, mutant_tree, replay, evidence):
     variants = [(CUSTODY_SOURCE, name, mutant) for name, mutant in CUSTODY_MUTANTS.items()]
     variants += [(SUCCESSOR_SOURCE, name, mutant) for name, mutant in SUCCESSOR_MUTANTS.items()]
     variants.append((RUN_DECIDE, "successor-expired-publication", SUCCESSOR_STALE_MUTANT))
+    restored_witnesses = set()
     for path, name, (old, replacement, witness, index) in variants:
         tree = mutant_tree(name, "run_replay")
         source = tree / path
-        text = source.read_text()
+        original = source.read_bytes()
+        text = original.decode()
         need(text.count(old) == 1, f"custody mutant {name} source changed")
         source.write_text(text.replace(old, replacement))
         binary = tree / "replay-bin"
-        run(f"custody-mutant-build-{name}", ["odin", "build", tree / "tests/task_command/run_replay",
-                                           *check_modes.plain(), f"-out:{binary}"])
+        try:
+            run(f"custody-mutant-build-{name}", ["odin", "build", tree / "tests/task_command/run_replay",
+                                               *check_modes.plain(), f"-out:{binary}"])
+        finally:
+            source.write_bytes(original)
+        need(source.read_bytes() == original, f"custody mutant {name} source was not restored")
         log = evidence / f"custody-mutant-{name}.log"
         need(custody_replay(binary, witnesses[witness], log) == index,
              f"custody mutant {name} did not first diverge at state {index}, log {log}")
         if name == "early-send":
             minimal_log = evidence / "custody-minimized-early-send-mutant.log"
             need(custody_replay(binary, minimal, minimal_log) == 2, f"minimal mutant survived, log {minimal_log}")
+            restored = evidence / "custody-minimized-early-send-restored.log"
+            need(custody_replay(replay, minimal, restored) is None, f"minimal trace failed, log {restored}")
         if name in SUCCESSOR_MUTANTS or name == "successor-expired-publication":
             fixture = name if name.startswith("successor-") else f"successor-{name}"
             regression = minimal.with_name(f"{fixture}.itf.json")
@@ -180,6 +200,10 @@ def check_custody_replay(run, traces, mutant_tree, replay, evidence):
             need(custody_replay(replay, regression, restored) is None, f"minimal trace failed, log {restored}")
 
         restore = evidence / f"custody-restored-{name}.log"
+        need(custody_replay(replay, witnesses[witness], restore) is None, f"custody recovery diverged, log {restore}")
+        restored_witnesses.add(witness)
+    for witness in sorted(named - restored_witnesses):
+        restore = evidence / f"custody-restored-{witness}.log"
         need(custody_replay(replay, witnesses[witness], restore) is None, f"custody recovery diverged, log {restore}")
     print(f"Work custody passed: {len(directed)} directed and {len(seeded)} seeded traces, {len(variants)} mutants")
 
@@ -259,8 +283,11 @@ def main():
     need(named <= {p.name.rsplit("-", 1)[0] for p in directed}, "a witness has no trace")
     seeded = []
     for seed in SEEDS:
-        seeded += traces(f"seed-{seed}", ["run", MODEL, "--backend", "rust", "--invariant", "safe", "--max-samples",
-                                          "50", "--max-steps", "30", "--seed", str(seed), "--n-traces", "50"])
+        corpus = traces(f"seed-{seed}", ["run", MODEL, "--backend", "rust", "--invariant", "safe",
+                                           "--max-samples", "50", "--max-steps", "30", "--seed", str(seed),
+                                           "--n-traces", "50"])
+        need(len(corpus) == 50, f"seed-{seed} must export 50 traces")
+        seeded += corpus
 
     def shown(v):
         if isinstance(v, bool):
@@ -331,11 +358,15 @@ def main():
     need(named <= {p.name.rsplit("-", 1)[0] for p in run_directed}, "a run witness has no trace")
     run_seeded = []
     for seed in SEEDS:
-        run_seeded += traces(f"run-seed-{seed}", ["run", RUN_MODEL, "--backend", "rust", "--invariant", "safe",
-                                                  "--max-samples", "50", "--max-steps", "30", "--seed", str(seed),
-                                                  "--n-traces", "50"])
+        corpus = traces(f"run-seed-{seed}", ["run", RUN_MODEL, "--backend", "rust", "--invariant", "safe",
+                                           "--max-samples", "50", "--max-steps", "30", "--seed", str(seed),
+                                           "--n-traces", "50"])
+        need(len(corpus) == 50, f"run-seed-{seed} must export 50 traces")
+        run_seeded += corpus
+    run_replays = {}
     for mode in check_modes.select(("none", "speed")):
         replay = work / f"run-replay-{mode}"
+        run_replays[mode] = replay
         run(f"run-replay-build-{mode}", ["odin", "build", "tests/task_command/run_replay", "-vet", f"-o:{mode}",
                                          f"-out:{replay}"])
         for path in run_directed + run_seeded:
@@ -391,6 +422,9 @@ def main():
                                 check_modes.tool(), "-define:NOKO_CATALOG_DURABILITY_PROBE=true", f"-out:{probe}"])
     print(run("data-pin-drift", [sys.executable, "-B", "tests/task_command/data_process.py",
                                  work / "data-pin-drift", "--pin-probe", probe]))
+    for mode, replay in run_replays.items():
+        run(f"custody-native-controls-{mode}", [sys.executable, "-B", "tests/task_command/custody_native.py",
+                                                replay, evidence / f"custody-native-{mode}"])
     print(f"task command passed: {len(directed) + len(run_directed)} directed and "
           f"{len(seeded) + len(run_seeded)} seeded traces, 3 mutants")
 

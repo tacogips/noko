@@ -222,6 +222,11 @@ status_name :: proc(w: ^World) -> string {
 }
 
 main :: proc() {
+	if len(os.args) > 1 {
+		if status := replay_custody_paths(os.args[1:]); status != 0 {os.exit(status)}
+		return
+	}
+
 	input: [64 * 1024]u8
 	total := 0
 	for total < len(input) {
