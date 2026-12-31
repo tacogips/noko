@@ -7,9 +7,9 @@ Keep the four mise tasks and their dependencies. Change the default dispatch in
 work_root, evidence, step, sink=...)`, return records and `LocalQuintError.records`.
 Pass explicit init, step and required artifact metadata from searchindex
 `prove_model`. Keep its argv builders for fallback. Never infer intent by
-executing an arbitrary builder. Move the four unconditional Java tool selections
-to the individual fallback invocation, retaining the pinned version. Native
-success must work without Java. Leave production, vendor, scheduling and
+executing an arbitrary builder. Remove the four task-level Java selections
+only together with the offline staging contract below. Native success must
+work without Java or Apalache. Leave production, vendor, scheduling and
 validation tools untouched.
 
 Require exactly one accepted outcome per row member, keyed by suite, source
@@ -60,21 +60,23 @@ artifacts or independent execution tests.
 
 Stage a private copy of each source and relative imports in a separate tree
 under the run. Generate a sibling harness per source and bound, importing
-`model.* from "./model"` (collection uses collect, weak uses module model
-from "./weak"). For example, use this file bounded.qnt for retrieval.
+`model.* from "./model"` (collection uses `collect.* from "./collect"`, weak
+uses `model.* from "./weak"`). Retrieval, searchcli and searchindex export
+`pure def advance`. Reserve the three fresh names below and reject collisions
+with imported declarations. For retrieval generate this bounded.qnt.
 
 ```quint
 module bounded {
   import model.* from "./model"
-  var used: int
-  action start = all { init, used' = 0 }
-  action advance = all { used < 8, step, used' = used + 1 }
+  var bounded_used: int
+  action bounded_init = all { init, bounded_used' = 0 }
+  action bounded_step = all { bounded_used < 8, step, bounded_used' = bounded_used + 1 }
 }
 ```
 
 Substitute the row's initializer and literal depth, including zero. Check the
 imported predicate at initialization and every successor. Each original prefix
-of length k up to D lifts uniquely with used = k and projects unchanged.
+of length k up to D lifts uniquely with bounded_used = k and projects unchanged.
 No outgoing transition is required at the bound. Preserve every nondeterministic
 choice. Typecheck original and generated sources. Keep harness traces separate
 from original replay inputs.
@@ -86,8 +88,8 @@ P the exact declared name and D the positive refutation depth.
 
 ```text
 raven quint check H
-raven quint verify H --main bounded --init start --step advance --invariant P
-raven quint refute H P --main bounded --init start --step advance --seed 42 --sim-samples 20000 --sim-steps D
+raven quint verify H --main bounded --init bounded_init --step bounded_step --invariant P
+raven quint refute H P --main bounded --init bounded_init --step bounded_step --seed 42 --sim-samples 20000 --sim-steps D
 ```
 
 Require successful `raven veil install --check` with ready before native search.
@@ -102,7 +104,7 @@ positive explored count where reported, Rust seed for a simulator witness and
 no conflicting result, partial operator error, crash or infrastructure failure.
 Verify accepts exit 0 with `holds P: veil, N states`. Refute accepts exit 0
 with violated P and actual ordered states from Rust or Veil. Require initial
-used = 0 and consecutive increments, last used at most D, and the named
+`bounded_used = 0` and consecutive increments, last `bounded_used` at most D, and the named
 violation at the endpoint. Count transitions from the witness, never from
 explored totals. Exit 1 is a contrary verdict, 2 usage/configuration, 3 no
 verdict. Reject malformed, missing, duplicate, truncated or mismatched evidence
@@ -113,11 +115,11 @@ For the control require exactly one deletion of
 ` and (s.head.exists implies s.head.gen != s.sh.gen)` from framedState.
 Automatic refute has no out-itf switch. Losslessly decode its actual two states
 into `induction-control.itf.json` with the original variable schema, stripping
-only used and retaining exact integers. Validate round-trip against both
+only `bounded_used` and retaining exact integers. Validate round-trip against both
 states. Preserve the existing checks for init, Ok, prev == cur, existing head,
 active shadow and equal generations. If the engine cannot emit lossless states,
 require a separate genuine weak-model Rust witness via
-`quint run H --main bounded --init start --step advance --backend rust --invariant inductive --seed 42 --max-steps 1 --max-samples 20000 --out-itf FILE`
+`quint run H --main bounded --init bounded_init --step bounded_step --backend rust --invariant inductive --seed 42 --max-steps 1 --max-samples 20000 --out-itf FILE`
 with named violation, exit 1 and the same checks. Missing required evidence
 after a decisive verdict blocks acceptance. Never synthesize a frame.
 
@@ -154,9 +156,10 @@ writing formal indexes.
   teardown, including failure diagnostics. Never overwrite historical runs.
 * Coordinator owns two heavy slots globally across checkouts, long jobs last.
   Serialize nested work in one inherited slot, including searchindex proof
-  versus builds and simulations. Reserve two independent slots for the overlap
-  test. An inherited slot flag cannot authorize fan-out. Limit every search to
-  180 s including fallback. Never repeat a timeout, even via regrouping.
+  versus builds and simulations. In searchindex join the outer proof job
+  before other heavy work and run its three inner jobs serially. An inherited
+  slot flag cannot authorize fan-out. Use 180 s for every native search and
+  ordinary fallback. Never repeat a timeout, even via regrouping.
   Record it as undecided. Retry a confirmed system kill once alone after
   releasing parent locks, never upgrade an inherited shared lock in place.
   Preserve both attempts. Cancellation or timeout cleanup is no system retry.
@@ -177,7 +180,84 @@ writing formal indexes.
   immediately. Report fallback separately, leaving native undecided.
   Never use Java for readiness, disagreement, bad evidence or a whole suite.
 
+## Mandatory overlap check
+
+`run_checks.py` holds one of two slots until the mise task exits. In
+`tests/searchindex/check.py` keep `parallel-quint-supervisor` with `--cheap`,
+following `tests/retrieval/check.py`. After task slots have been released,
+require a separate foreground `python -B tests/retrieval/test_parallel_quint.py`
+without `--cheap` under the coordinator's private run environment. Require its
+complete log, exit zero and live overlap evidence for the same revision before
+accepting search-index. A cheap pass alone leaves the gate open.
+
+Enter RealParallelVerification with no inherited slot or heavy lock. Before
+starting either worker serialize pair reservations across checkouts with an
+exclusive advisory lock on `overlap.lock` in the resolved global slot directory.
+Only pair callers take this lock, always before either slot. Use the existing
+`take_slot(control)` twice, then take the shared `heavy_lock()`. Give each
+worker one distinct held reservation through the supervised API, with no
+further budget acquisition. Use unique execution keys so neither waits on a
+suite cache lock. Release in reverse order after both workers and children
+join. Bound and cancel waits, unwind partial acquisitions and abort the
+barrier on startup failure. Never enter this path from a single-slot task.
+
+## Offline fallback and limits
+
+`run_checks.py` snapshots the incoming Quint directory before HOME isolation.
+Without a task Java entry it copies only `rust-evaluator-v*`. Keep that path
+unchanged. For a run with fallback materials the coordinator supplies two
+optional absolute inputs before isolation, `NOKO_APALACHE_DIST` pointing to
+the exact installed `apalache-dist-*` directory for the pinned Quint release
+and `NOKO_FALLBACK_JDK` to the Java home of the installed mise
+`temurin-21.0.13.1+2.0.LTS` pin. Resolve from the original tool roots offline.
+Pass these paths through the copied environment, separate from HOME and
+QUINT_HOME. Their presence grants no permission. Do not probe them on native
+dispatch or require them for a native pass.
+
+Only after authorization validate both inputs against coordinator-recorded
+installation identities and digests. Copy just that distribution under its
+original basename into a fresh attempt-local `home/.quint`. Reject escaping
+links, incomplete copies or version mismatches before launch. Set HOME to
+that private home and QUINT_HOME to its .quint in the child environment.
+Set JAVA_HOME to the verified JDK and prepend its bin to PATH, checking that
+java resolves to its executable. Preserve the supervisor's English
+JAVA_TOOL_OPTIONS and locale. Keep `build_argv` and its extensions unchanged.
+Record both identities in evidence. Missing inputs leave the gate open.
+Never download, use ambient Java or write to the source installations.
+
+For the two depth-one `anywhere` cases only, the arbitrary Int tuples may
+leave native enumeration undecided. Require separate authorization per case.
+Use the following limits and reasons on the supervised fallback case, applying
+the `formal.py --seconds` and nonblank `--reason` rule through the typed API.
+The standalone CLI excludes raw `quint verify`. Keep that restriction.
+
+| Authorized Apalache case | Seconds | Required reason from [the measurements](noko-p3-sessions.md) |
+| --- | ---: | --- |
+| quint-induction-step | 600 | Step took 293 s alone and 498 s under load. Allow startup and load margin. |
+| quint-induction-control | 300 | Weak control took 225 s under load. Allow startup and load margin. |
+
+Bind the limit and reason to the exact case and native attempt in the key
+and log before launch. Override local_quint's 1800 s default explicitly.
+Keep base at 180 s. A fallback timeout remains undecided with no further search.
+
 ## Coordinator acceptance
+
+Run these checks offline in private scratch with synthetic inputs and no
+external network. Typecheck the four staged originals, weak mutation and
+all six harnesses (three depth-eight, base, step and control). Check action
+selection and counter projection, including zero depth and a name collision
+fixture. In an isolated two-slot fixture hold one task slot and verify cheap
+completion without another acquisition. Release it and exercise competing
+pair callers, cancellation after one reservation and full release on failure.
+Keep the real global overlap run separate.
+
+Exercise the isolated task environment with only the Rust evaluator staged.
+Use fake launchers to inspect child argv, PATH, Java home and the exact private
+distribution copy. Check native success with both optional inputs absent,
+missing or mismatched fallback tools, unchanged parent environment and cleanup.
+Capture supervisor deadlines with a fake clock. Reject a blank reason, an
+extended native or base limit and transfer of a control authorization to step.
+Fixtures cannot authorize or replace a real verdict.
 
 Keep all existing task gates, Lean proofs, vectors, package checks, safety,
 sanitizers, CLI and storage cases, fixed regressions, targeted failures,
