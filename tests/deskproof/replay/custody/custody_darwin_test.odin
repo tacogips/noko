@@ -1,9 +1,12 @@
 #+build darwin
 package custody
 
+import "core:encoding/json"
 import "core:fmt"
 import "core:os"
+import "core:path/filepath"
 import "core:strings"
+import "core:sys/posix"
 import "core:testing"
 import dd "../../../../odin/desktopdelivery"
 import local "../../../../odin/desktopdelivery/local"
@@ -346,4 +349,515 @@ custody_native_foreign_control_refuses_before_consumption_or_copy :: proc(t: ^te
 	testing.expect_value(t, d.event.observed, Inventory{})
 	testing.expect_value(t, d.state.lease_acquires, 1)
 	testing.expect_value(t, d.state.lease_releases, 1)
+
+	custody_refusal_driver_control(t)
+	custody_refusal_public_control(t)
+	custody_installed_comparison_control(t)
+	custody_frozen_refusal_controls(t)
+}
+
+@(private = "file")
+REFUSAL_INPUT :: Input{op = .installV3, arg = "foreignControl", first = NO_READ, second = NO_READ}
+
+@(private = "file")
+custody_check_refusal :: proc(t: ^testing.T, s: Site, event: Event, state: Projection) -> bool {
+	want_event := Event{REFUSAL_INPUT, 3, .Identity, {primary = .Identity}}
+	want_state := Projection{physical = true, apply_tried = true, lease_acquires = 1, lease_releases = 1}
+	return testing.expect(t, compare_event(s, want_event, event, true)) &&
+		testing.expect(t, compare_state(s, want_state, state, true))
+}
+
+@(private = "file")
+custody_refusal_driver_control :: proc(t: ^testing.T) {
+	s := Site{"custody-refusal-driver", 0}
+	buffer: [1024]u8
+	dir, ok := scratch_path(s, &buffer)
+	if !testing.expect(t, ok) do return
+	d := Driver{fs = Fixture{site = s, scratch = -1, workspace_fd = -1,
+		store_fd = -1, install_fd = -1, stage_fd = -1}, state = {physical = true}}
+	defer testing.expect(t, close_fixture(&d.fs, dir))
+	if !testing.expect(t, init_fixture(&d.fs, dir)) do return
+	init := Input{op = .init, first = NO_READ, second = NO_READ}
+	index, result, initialized := advance(&d, init)
+	if !testing.expect(t, initialized) ||
+	   !testing.expect(t, compare_event(s, {init, 0, .None, {}}, {init, index, result, d.event}, true)) ||
+	   !testing.expect(t, compare_state(s, {physical = true}, d.state, true)) {return}
+
+	s.step = 1
+	d.fs.site = s
+	d.event = {}
+	index, result, ok = advance(&d, REFUSAL_INPUT)
+	if !testing.expect(t, ok) do return
+	event := Event{REFUSAL_INPUT, index, result, d.event}
+	if !custody_check_refusal(t, s, event, d.state) do return
+	custody_refusal_comparisons(t, s, event, d.state)
+}
+
+// The production comparator reports the first difference to stderr. The
+// coordinator checks the field and both values for each labeled operand.
+@(private = "file")
+custody_refusal_comparisons :: proc(t: ^testing.T, s: Site, event: Event, state: Projection) {
+	changes := [?]struct{label: string, change: proc(^Event)}{
+		{"result", proc(e: ^Event) {e.result = .Installed}},
+		{"primary", proc(e: ^Event) {e.native.primary = .None}},
+		{"cleanup", proc(e: ^Event) {e.native.cleanup = .IO}},
+		{"codec", proc(e: ^Event) {e.native.codec = .NotRead}},
+		{"bytes", proc(e: ^Event) {e.native.bytes = 1}},
+		{"control", proc(e: ^Event) {e.native.observed.control = {20, {1, 0}}}},
+		{"state", proc(e: ^Event) {e.native.observed.state = {21, {1, 0}}}},
+		{"root", proc(e: ^Event) {e.native.observed.root = {1, {1, 0}}}},
+		{"sibling", proc(e: ^Event) {e.native.observed.sibling = {2, {1, 0}}}},
+		{"members-length", proc(e: ^Event) {
+			// Substitute the whole typed members vector. Count and entries agree.
+			e.native.observed.count = len(e.native.observed.members)
+			for &pin, i in e.native.observed.members do pin = {31 + i, {1, 0}}
+		}},
+		{"observed-stamp", proc(e: ^Event) {e.native.observed_stamp = {1, 0}}},
+	}
+	for entry in changes {
+		withheld := event
+		entry.change(&withheld)
+		testing.expect(t, !compare_event({entry.label, s.step}, withheld, event, true), entry.label)
+	}
+	state_changes := [?]struct{label: string, change: proc(^Projection)}{
+		{"apply-tried", proc(p: ^Projection) {p.apply_tried = false}},
+		{"creations", proc(p: ^Projection) {p.creations = 1}},
+		{"installed", proc(p: ^Projection) {p.installed.state = {21, {1, 0}}}},
+		{"lease-acquires", proc(p: ^Projection) {p.lease_acquires = 0}},
+		{"lease-releases", proc(p: ^Projection) {p.lease_releases = 0}},
+	}
+	for entry in state_changes {
+		withheld := state
+		entry.change(&withheld)
+		testing.expect(t, !compare_state({entry.label, s.step}, withheld, state, true), entry.label)
+	}
+}
+
+@(private = "file")
+Custody_Observed_Node :: struct {
+	stat: posix.stat_t,
+	stamp: Disk_Stamp,
+	size: int,
+	bytes: [1024]u8,
+}
+
+@(private = "file")
+Custody_Refusal_Snapshot :: struct {
+	root, workspace, source, store, seal, control: Custody_Observed_Node,
+	tree: [len(LEAVES)]Custody_Observed_Node,
+	foreign_names: [len(FOREIGN_ATTR) + 1 + len(PROVENANCE)]u8,
+	foreign_name_size: int,
+	foreign_value: u8,
+	foreign_provenance: [4096]u8,
+	foreign_provenance_size: int,
+}
+
+foreign import custody_test_libc "system:c"
+@(default_calling_convention = "c")
+foreign custody_test_libc {
+	@(private = "file", link_name = "acl_get_fd_np")
+	custody_acl_get :: proc(fd, kind: i32) -> rawptr ---
+	@(private = "file", link_name = "acl_get_entry")
+	custody_acl_entry :: proc(acl: rawptr, selector: i32, entry: ^rawptr) -> i32 ---
+	@(private = "file", link_name = "acl_free")
+	custody_acl_free :: proc(acl: rawptr) -> i32 ---
+}
+
+@(private = "file")
+custody_acl_absent :: proc(s: Site, fd: posix.FD) -> bool {
+	acl := custody_acl_get(i32(fd), 0x100) // ACL_TYPE_EXTENDED
+	if acl == nil do return same(s, "acl.lookup", posix.Errno.ENOENT, posix.errno())
+	entry: rawptr
+	result := custody_acl_entry(acl, 0, &entry) // ACL_FIRST_ENTRY
+	why := posix.errno()
+	closed := same(s, "acl.free", i32(0), custody_acl_free(acl))
+	return closed && same(s, "acl.entry", i32(-1), result) &&
+		same(s, "acl.errno", posix.Errno.EINVAL, why) && same(s, "acl.empty", rawptr(nil), entry)
+}
+
+@(private = "file")
+custody_observed_stat :: proc(s: Site, fd: posix.FD) -> (st: posix.stat_t, ok: bool) {
+	if !same(s, "descriptor.fstat", posix.result.OK, posix.fstat(fd, &st)) do return {}, false
+	// Reading file contents and enumerating directories can update atime.
+	st.st_atim = {}
+	return st, true
+}
+
+@(private = "file")
+custody_named_observation :: proc(s: Site, parent: posix.FD, leaf: cstring, fd: posix.FD) -> (st: posix.stat_t, ok: bool) {
+	st = custody_observed_stat(s, fd) or_return
+	named: posix.stat_t
+	if !same(s, string(leaf), posix.result.OK, posix.fstatat(parent, leaf, &named, {.SYMLINK_NOFOLLOW})) do return {}, false
+	named.st_atim = {}
+	return st, same(s, string(leaf), st, named)
+}
+
+@(private = "file")
+custody_directory_entries :: proc(t: ^testing.T, s: Site, fd: posix.FD, expected: []cstring) -> bool {
+	list_fd := posix.openat(fd, ".", {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
+	if !testing.expect(t, list_fd >= 0) do return false
+	stream := posix.fdopendir(list_fd)
+	if !testing.expect(t, stream != nil) {
+		testing.expect_value(t, posix.close(list_fd), posix.result.OK)
+		return false
+	}
+	defer testing.expect_value(t, posix.closedir(stream), posix.result.OK)
+	seen: u16
+	for {
+		posix.set_errno({})
+		entry := posix.readdir(stream)
+		if entry == nil {
+			if !testing.expect_value(t, posix.errno(), posix.Errno(0)) do return false
+			break
+		}
+		name := string(cstring(rawptr(&entry.d_name[0])))
+		if name == "." || name == ".." do continue
+		bit: u16
+		for leaf, i in expected {
+			if leaf != nil && name == string(leaf) do bit = u16(1) << uint(i)
+		}
+		if bit == 0 || (seen & bit) != 0 do return fail(s, "directory.entry", expected, name)
+		seen |= bit
+	}
+	want: u16
+	for leaf, i in expected {
+		if leaf != nil do want |= u16(1) << uint(i)
+	}
+	return same(s, "directory.entries", want, seen)
+}
+
+@(private = "file")
+custody_observe_node :: proc(t: ^testing.T, s: Site, parent: posix.FD, leaf: cstring, fd: posix.FD,
+	children: []cstring, size: int) -> (node: Custody_Observed_Node, ok: bool) {
+	first := custody_named_observation(s, parent, leaf, fd) or_return
+	if !custody_acl_absent(s, fd) do return {}, false
+	observed := Custody_Observed_Node{stat = first, size = size}
+	observed.stamp = read_stamp(s, fd, string(leaf)) or_return
+	if size == 0 {
+		if !custody_directory_entries(t, s, fd, children) do return {}, false
+	} else {
+		if !same(s, string(leaf), posix.off_t(size), first.st_size) do return {}, false
+		offset := 0
+		for offset < size {
+			n := posix.pread(fd, &observed.bytes[offset], uint(size - offset), posix.off_t(offset))
+			if n < 0 && posix.errno() == .EINTR do continue
+			if n <= 0 do return {}, fail(s, string(leaf), size - offset, n)
+			offset += int(n)
+		}
+	}
+	last := custody_named_observation(s, parent, leaf, fd) or_return
+	return observed, same(s, string(leaf), first, last)
+}
+
+@(private = "file")
+custody_observe_source :: proc(t: ^testing.T, f: ^Fixture, snapshot: ^Custody_Refusal_Snapshot) -> bool {
+	fds: [len(LEAVES)]posix.FD
+	for &fd in fds do fd = -1
+	defer {
+		for fd in fds {
+			if fd >= 0 do testing.expect_value(t, posix.close(fd), posix.result.OK)
+		}
+	}
+	leaves, parents, members := LEAVES, PARENTS, MEMBERS
+	for leaf, i in leaves {
+		parent := f.stage_fd if i == 0 else fds[parents[i]]
+		directory := i == 0 || members[i - 1].kind == .Directory
+		flags := posix.O_Flags{.NOFOLLOW, .NONBLOCK, .CLOEXEC}
+		if directory do flags += {.DIRECTORY}
+		fd := posix.openat(parent, leaf, flags)
+		if !testing.expectf(t, fd >= 0, "open source %s", leaf) do return false
+		fds[i] = fd
+		children: [len(LEAVES)]cstring
+		for parent_index, j in parents {
+			if parent_index == i do children[j] = leaves[j]
+		}
+		size := 0 if directory else 1
+		snapshot.tree[i] = custody_observe_node(t, f.site, parent, leaf, fd, children[:], size) or_return
+		if !same(f.site, string(leaf), f.creation.nodes[i].id, fd_identity(fd)) ||
+		   (!directory && !same(f.site, string(leaf), u8(i), snapshot.tree[i].bytes[0])) {return false}
+	}
+	return true
+}
+
+@(private = "file")
+custody_absent_name :: proc(s: Site, fd: posix.FD, leaf: cstring) -> bool {
+	st: posix.stat_t
+	if posix.fstatat(fd, leaf, &st, {.SYMLINK_NOFOLLOW}) == .OK {
+		return fail(s, string(leaf), posix.Errno.ENOENT, "name exists")
+	}
+	return same(s, string(leaf), posix.Errno.ENOENT, posix.errno())
+}
+
+@(private = "file")
+custody_observe_foreign :: proc(t: ^testing.T, f: ^Fixture, root, original: posix.FD, snapshot: ^Custody_Refusal_Snapshot) -> bool {
+	s := f.site
+	leaf: cstring = ".delivery-control"
+	fd := posix.openat(root, leaf, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
+	if !testing.expect(t, fd >= 0) do return false
+	defer testing.expect_value(t, posix.close(fd), posix.result.OK)
+	st := custody_named_observation(s, root, leaf, fd) or_return
+	retained := custody_observed_stat(s, original) or_return
+	if !same(s, "foreign.retained", retained, st) || !custody_acl_absent(s, fd) do return false
+	snapshot.control.stat = st
+
+	names := &snapshot.foreign_names
+	n := list_xattr(i32(fd), raw_data(names[:]), len(names), 0)
+	foreign_name :: FOREIGN_ATTR + "\x00"
+	if !testing.expect(t, n == len(foreign_name) || n == len(names)) do return false
+	listed := string(names[:n])
+	has_provenance := n == len(names)
+	if !testing.expect(t, listed == foreign_name || listed == foreign_name + PROVENANCE || listed == PROVENANCE + foreign_name) do return false
+	snapshot.foreign_name_size = n
+	n = get_xattr(i32(fd), FOREIGN_ATTR, &snapshot.foreign_value, 1, 0, 0)
+	if !same(s, "foreign.value.length", 1, n) || !same(s, "foreign.value", u8(1), snapshot.foreign_value) do return false
+	n = get_xattr(i32(fd), "com.apple.provenance", nil, 0, 0, 0)
+	if has_provenance {
+		value := &snapshot.foreign_provenance
+		if !testing.expect(t, n > 0 && n <= len(value)) ||
+		   !same(s, "foreign.provenance.length", n, get_xattr(i32(fd), "com.apple.provenance", raw_data(value[:]), uint(n), 0, 0)) {return false}
+		snapshot.foreign_provenance_size = n
+	} else if !same(s, "foreign.provenance.absence", [2]int{-1, 93}, {n, int(posix.errno())}) {
+		return false
+	}
+	if !custody_absent_name(s, fd, "state") || !custody_absent_name(s, fd, ".pending") ||
+	   !custody_directory_entries(t, s, fd, nil) {return false}
+	last := custody_named_observation(s, root, leaf, fd) or_return
+	return same(s, "foreign.descriptor", st, last)
+}
+
+@(private = "file")
+custody_refusal_snapshot :: proc(t: ^testing.T, f: ^Fixture, control: posix.FD) -> (snapshot: Custody_Refusal_Snapshot, ok: bool) {
+	s := f.site
+	root, id, err := local.root_descriptor(&f.root)
+	if !same(s, "root.descriptor", dd.Error.None, err) || !same(s, "root.pin", f.root_id, id) do return {}, false
+	for slot in ([?]dd.Slot{.Current, .Previous, .Candidate, .Retired_Current, .Retired_Previous}) {
+		if !custody_absent_name(s, root, local.slot_leaf(slot)) do return {}, false
+	}
+	image: Custody_Refusal_Snapshot
+	image.root = custody_observe_node(t, s, f.scratch, "install", root, {".delivery-control"}, 0) or_return
+	image.workspace = custody_observe_node(t, s, f.scratch, "workspace", f.workspace_fd, {"source"}, 0) or_return
+	image.source = custody_observe_node(t, s, f.workspace_fd, "source", f.stage_fd, {"Noko.app"}, 0) or_return
+	if !custody_observe_foreign(t, f, root, control, &image) || !custody_observe_source(t, f, &image) do return {}, false
+
+	prefix :: "stage-metadata-"
+	name: [len(prefix) + 2 * len(dd.ID{}) + 1]u8
+	copy(name[:], prefix)
+	digits := "0123456789abcdef"
+	for byte, i in BUNDLE.generation {
+		name[len(prefix) + 2 * i] = digits[byte >> 4]
+		name[len(prefix) + 2 * i + 1] = digits[byte & 15]
+	}
+	leaf := cstring(raw_data(name[:]))
+	image.store = custody_observe_node(t, s, f.scratch, "store", f.store_fd, {leaf}, 0) or_return
+	fd := posix.openat(f.store_fd, leaf, {.NOFOLLOW, .NONBLOCK, .CLOEXEC})
+	if !testing.expect(t, fd >= 0) do return {}, false
+	defer testing.expect_value(t, posix.close(fd), posix.result.OK)
+	seal_magic :: "NOKO-STAGE-METADATA\x00\x01"
+	seal_size :: len(seal_magic) + 16 + 48 + len(LEAVES) * 49 + len(dd.Digest{})
+	image.seal = custody_observe_node(t, s, f.store_fd, leaf, fd, nil, seal_size) or_return
+	if !testing.expect_value(t, string(image.seal.bytes[:len(seal_magic)]), seal_magic) do return {}, false
+	payload_end :: seal_size - len(dd.Digest{})
+	checksum := dd.digest_bytes(image.seal.bytes[:payload_end])
+	if !same(s, "seal.checksum", string(checksum[:]), string(image.seal.bytes[payload_end:seal_size])) do return {}, false
+	return image, true
+}
+
+@(private = "file")
+custody_refusal_public_control :: proc(t: ^testing.T) {
+	s := Site{"custody-refusal-public", 1}
+	buffer: [1024]u8
+	dir, ok := scratch_path(s, &buffer)
+	if !testing.expect(t, ok) do return
+	f := Fixture{site = s, scratch = -1, workspace_fd = -1,
+		store_fd = -1, install_fd = -1, stage_fd = -1}
+	defer testing.expect(t, close_fixture(&f, dir))
+	if !testing.expect(t, init_fixture(&f, dir) && stage_tree(&f) && bind_and_seal(&f)) do return
+	initial := dd.State{root = f.root_id}
+	request := dd.Request{verb = .Install, expect = initial, bundle = BUNDLE}
+	grant, previewed := preview_grant(&f, &request, 1)
+	if !testing.expect(t, previewed) do return
+	acquires, releases := f.acquires, f.releases
+	testing.expect_value(t, acquires, 1)
+	testing.expect_value(t, releases, 1)
+	testing.expect(t, check_lease(&f))
+	testing.expect_value(t, f.used_nonces, [256]bool{})
+
+	control, created := new_dir(s, f.install_fd, ".delivery-control")
+	if !testing.expect(t, created) do return
+	defer testing.expect_value(t, posix.close(control), posix.result.OK)
+	pin := fd_identity(control)
+	if !testing.expect(t, pin.inode != 0 && pin.device == f.root_id.device) ||
+	   !testing.expect(t, set_foreign(s, control)) {return}
+	before, observed := custody_refusal_snapshot(t, &f, control)
+	if !testing.expect(t, observed) || !testing.expect_value(t, fd_identity(control), pin) do return
+	effects := [6]int{f.consumes, f.inspected, f.controls, f.pendings, f.candidates, f.members}
+	testing.expect_value(t, effects, [6]int{})
+
+	out := local.apply(&f.root, &f.workspace, request, &grant)
+	testing.expect(t, check_outcome(s, out, .Identity, .Recovery_Required, .Recovery_Required))
+	testing.expect_value(t, out.remaining, bit_set[dd.Slot]{})
+	testing.expect_value(t, out.state, initial)
+	testing.expect_value(t, out.transaction, dd.ID{})
+	testing.expect(t, check_lease(&f))
+	testing.expect_value(t, f.acquires - acquires, 1)
+	testing.expect_value(t, f.releases - releases, 1)
+	testing.expect_value(t, f.used_nonces, [256]bool{})
+	testing.expect_value(t, [6]int{f.consumes, f.inspected, f.controls, f.pendings, f.candidates, f.members}, effects)
+
+	after, reread := custody_refusal_snapshot(t, &f, control)
+	if !testing.expect(t, reread) do return
+	testing.expect_value(t, fd_identity(control), pin)
+	testing.expect(t, before == after, "refusal changed root, workspace, source, store, seal or control evidence")
+}
+
+@(private = "file")
+custody_installed_comparison_control :: proc(t: ^testing.T) {
+	s := Site{"custody-installed-driver", 0}
+	buffer: [1024]u8
+	dir, ok := scratch_path(s, &buffer)
+	if !testing.expect(t, ok) do return
+	d := Driver{fs = Fixture{site = s, scratch = -1, workspace_fd = -1,
+		store_fd = -1, install_fd = -1, stage_fd = -1}, state = {physical = true}}
+	defer testing.expect(t, close_fixture(&d.fs, dir))
+	if !testing.expect(t, init_fixture(&d.fs, dir)) do return
+	_, _, ok = advance(&d, {op = .init, first = NO_READ, second = NO_READ})
+	if !testing.expect(t, ok) do return
+	s.step = 1
+	d.fs.site = s
+	d.event = {}
+	input := Input{op = .installV3, arg = "absent", first = NO_READ, second = NO_READ}
+	index, result, installed := advance(&d, input)
+	if !testing.expect(t, installed) do return
+	live, observed := read_inventory(&d.fs, .Current)
+	if !testing.expect(t, observed) do return
+	reread, reread_ok := read_inventory(&d.fs, .Current)
+	if !testing.expect(t, reread_ok) || !testing.expect(t, compare_live_inventory(s, "live", live, reread)) do return
+	projected, classified := project_inventory(&d, live)
+	if !testing.expect(t, classified) do return
+	event := Event{input, index, result, d.event}
+	want := Event{input, 3, .Installed, {observed = projected}}
+	if !testing.expect(t, compare_event(s, want, event, true)) ||
+	   !testing.expect(t, compare_inventory(s, "s.installed", projected, d.state.installed)) {return}
+	if !testing.expect_value(t, d.root_pin, live.root.id.inode) ||
+	   !testing.expect_value(t, d.sibling_pin, live.members[0].id.inode) ||
+	   !testing.expect_value(t, projected.sibling.stamp, projected.members[0].stamp) ||
+	   !testing.expect(t, live.root.id != live.members[0].id) {return}
+
+	labels := [?]string{"control", "state", "root", "sibling", "members[0]", "members[1]", "members[2]",
+		"members[3]", "members[4]", "members[5]", "members[6]", "members[7]"}
+	inodes := [?]int{20, 21, 1, 2, 31, 32, 33, 34, 35, 36, 37, 38}
+	for label, i in labels {
+		withheld := want
+		inv := &withheld.native.observed
+		roles := [?]^Pin{&inv.control, &inv.state, &inv.root, &inv.sibling,
+			&inv.members[0], &inv.members[1], &inv.members[2], &inv.members[3],
+			&inv.members[4], &inv.members[5], &inv.members[6], &inv.members[7]}
+		if !testing.expect_value(t, roles[i].inode, inodes[i]) do return
+		roles[i].inode = 22
+		testing.expect(t, !compare_event({fmt.tprintf("installed-inode.%s", label), s.step}, withheld, event, true), label)
+	}
+
+	withheld := want
+	// Replace the entire stamp with the other valid tag/digest form.
+	stamp := projected.state.stamp
+	withheld.native.observed.state.stamp = {2, 1} if stamp.tag == 1 else {1, 0}
+	testing.expect(t, !compare_event({"installed-state-stamp", s.step}, withheld, event, true))
+
+	wire: Record_Bytes
+	if !testing.expect(t, read_record(&d.fs, &wire)) do return
+	_, valid := committed_record(&d, &wire, live)
+	if !testing.expect(t, valid) do return
+	// Keep the record payload and all pins intact. Change the final byte
+	// of the measured checksum in a detached copy to test the full digest.
+	withheld_wire := wire
+	withheld_wire.data[wire.length - 1] ~= 1
+	d.fs.site.path = "installed-record-checksum"
+	_, valid = committed_record(&d, &withheld_wire, live)
+	testing.expect(t, !valid)
+
+	// When this host provides provenance, exercise both its symbolic class
+	// and full measured digest with tag 2 held fixed.
+	pins := [?]Disk_Pin{live.control, live.state, live.root,
+		live.members[0], live.members[1], live.members[2], live.members[3],
+		live.members[4], live.members[5], live.members[6], live.members[7]}
+	for pin, i in pins {
+		if pin.stamp.tag != 2 do continue
+		mutant := live
+		mutant_pins := [?]^Disk_Pin{&mutant.control, &mutant.state, &mutant.root,
+			&mutant.members[0], &mutant.members[1], &mutant.members[2], &mutant.members[3],
+			&mutant.members[4], &mutant.members[5], &mutant.members[6], &mutant.members[7]}
+		last := len(pin.stamp.digest) - 1
+		mutant_pins[i].stamp.digest[last] ~= 1
+		if mutant_pins[i].stamp.digest == {} do mutant_pins[i].stamp.digest[last] = 2
+		testing.expect(t, !compare_live_inventory({"installed-live-digest", s.step}, "live", mutant, reread))
+
+		withheld = want
+		inv := &withheld.native.observed
+		stamps := [?]^Stamp{&inv.control.stamp, &inv.state.stamp, &inv.root.stamp,
+			&inv.members[0].stamp, &inv.members[1].stamp, &inv.members[2].stamp, &inv.members[3].stamp,
+			&inv.members[4].stamp, &inv.members[5].stamp, &inv.members[6].stamp, &inv.members[7].stamp}
+		if !testing.expect_value(t, stamps[i].tag, 2) do return
+		stamps[i].digest = 2 if stamps[i].digest == 1 else 1
+		testing.expect(t, !compare_event({"installed-stamp-digest", s.step}, withheld, event, true))
+		return
+	}
+	fmt.eprintf("custody installed provenance digest mutations unavailable: every observed stamp is absent\n")
+}
+
+@(private = "file")
+custody_frozen_refusal_controls :: proc(t: ^testing.T) {
+	cases := [?]struct{asset: string, rows, refusal: int}{
+		{"998/case-998-all-5.itf.json.baseline", 5, 1},
+		{"998/case-998-min-4.itf.json.baseline", 4, 1},
+		{"999/case-999-all-5.itf.json.baseline", 5, 2},
+		{"999/case-999-min-4.itf.json.baseline", 4, 1},
+	}
+	for entry in cases {
+		path := fmt.tprintf("%s/../../regressions/custody/%s", filepath.dir(#file), entry.asset)
+		custody_frozen_refusal_control(t, path, entry.rows, entry.refusal)
+	}
+}
+
+// Decode the original operand and its actual predecessors on a fresh driver.
+// The coordinator separately owns the full receipt-prefix replay procedure.
+@(private = "file")
+custody_frozen_refusal_control :: proc(t: ^testing.T, path: string, rows, refusal: int) {
+	s := Site{path, 0}
+	file, err := os.open(path)
+	if !testing.expect(t, err == nil) do return
+	data, read := read_trace(s, file, context.allocator)
+	closed := os.close(file)
+	defer if read {delete(data)}
+	if !testing.expect(t, closed == nil) || !testing.expect(t, read) do return
+	root, items, current, decoded := decode_root(s, data, context.allocator)
+	if !testing.expect(t, decoded) do return
+	defer json.destroy_value(root, context.allocator)
+	if !testing.expect(t, current) || !testing.expect_value(t, len(items), rows) do return
+
+	buffer: [1024]u8
+	dir, ok := scratch_path(s, &buffer)
+	if !testing.expect(t, ok) do return
+	d := Driver{fs = Fixture{site = s, scratch = -1, workspace_fd = -1,
+		store_fd = -1, install_fd = -1, stage_fd = -1}, state = {physical = true}}
+	defer testing.expect(t, close_fixture(&d.fs, dir))
+	if !testing.expect(t, init_fixture(&d.fs, dir)) do return
+	for i in 0..=refusal {
+		s.step = i
+		d.fs.site = s
+		row, valid := decode_state(s, items[i], current)
+		if !testing.expect(t, valid && row.dispatched) do return
+		input := row.event.input
+		d.event = {}
+		index, result, dispatched := advance(&d, input)
+		if !testing.expect(t, dispatched) do return
+		event := Event{input, index, result, d.event}
+		if i < refusal {
+			if !testing.expect(t, compare_event(s, row.event, event, true)) ||
+			   !testing.expect(t, compare_state(s, row.projection, d.state, true)) {return}
+			continue
+		}
+		if !custody_check_refusal(t, s, event, d.state) ||
+		   !testing.expect_value(t, row.event.native.observed.state.inode, 21) {return}
+		testing.expect(t, !compare_event(s, row.event, event, true))
+	}
 }
