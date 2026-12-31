@@ -15,7 +15,6 @@ import rp "../runprogress"
 import rs "../runstate"
 import st "../runstore"
 import wp "../../tests/watchproof/witness"
-import q "../../vendor/raven/quint-odin"
 
 @(private = "file")
 WP_BOOT :: [16]u8{0 = 9}
@@ -23,7 +22,7 @@ WP_BOOT :: [16]u8{0 = 9}
 @(private = "file")
 WP_PROMPT :: "continue the offline fixture"
 
-@(private = "file")
+@(private)
 Watchproof_Fixture :: struct {
 	s: ^Session,
 	out: Report,
@@ -34,7 +33,17 @@ Watchproof_Fixture :: struct {
 	now: u64,
 	cancel, lost: bool,
 	budget: rp.Watch_Budget_Result,
-	engine: rc.Result,
+	engine, usage: rc.Result,
+	scheduler: rs.Status,
+	suffix_reason: st.Reason,
+	issue_denied: bool,
+	reopens: u32,
+	count, width: u32,
+	lane: string,
+	status, reason: string,
+	history: [fr.MAX_BUDGET][rc.MAX_ATTEMPTS]rs.Key,
+	retired_images: [fr.MAX_BUDGET]rs.Ref,
+	retired_revisions: [fr.MAX_BUDGET]u64,
 	keys: [fr.MAX_BUDGET]rs.Key,
 	generations: [fr.MAX_BUDGET]u32,
 }
@@ -54,7 +63,7 @@ wp_cancel :: proc(ctx: rawptr) -> bool {return (^Watchproof_Fixture)(ctx).cancel
 // The fixture owns the two session workspaces and the checked plan. No
 // provider, worker or grant is installed. Scalar proposals use only the
 // same internal append seam as the offline window journal tests.
-@(private = "file")
+@(private)
 wp_open :: proc(t: ^testing.T, f: ^Watchproof_Fixture, root: string, count, width, limit: u32, window: bool) -> bool {
 	a := context.allocator
 	source, shaped := wp.plan_source(f.source[:], count, width, window)
@@ -74,6 +83,7 @@ wp_open :: proc(t: ^testing.T, f: ^Watchproof_Fixture, root: string, count, widt
 	s.platform = {ctx = f, now_ms = wp_now, boot_uuid = wp_boot, signalled = wp_cancel}
 	s.req = {op = .Run, verb = "run", root = root, run_id = 7}
 	s.source = source
+	f.count, f.width = count, width
 	s.ws_a, err = new(rs.Workspace, a)
 	if !testing.expect(t, err == nil) {return false}
 	s.ws_b, err = new(rs.Workspace, a)
@@ -140,7 +150,7 @@ wp_open :: proc(t: ^testing.T, f: ^Watchproof_Fixture, root: string, count, widt
 	return testing.expect_value(t, publish_receipt(s), st.Reason.None)
 }
 
-@(private = "file")
+@(private)
 wp_close :: proc(t: ^testing.T, f: ^Watchproof_Fixture) {
 	window_journal_release(&f.journal)
 	if f.s != nil {
@@ -157,30 +167,60 @@ wp_close :: proc(t: ^testing.T, f: ^Watchproof_Fixture) {
 	free(f)
 }
 
-@(private = "file")
+@(private)
 wp_advance :: proc(f: ^Watchproof_Fixture, command: rs.Command, proposal: Watch_Proposal = {}) -> Adv {
 	s := f.s
 	sample, lost := current_sample(s)
+	use, cmd := sample, command
+	if lost {
+		use, cmd = pin_clock_sample(sample, s.head.last_ms), {event = {op = .Stop, reason = .Clock_Lost}}
+	}
+	decision := watch_scheduler_prepare(s, use, cmd)
+	f.scheduler = decision.status
+	f.issue_denied = false
+	if decision.status == .Prepared && decision.record.event.op == .Reserve && decision.record.issued_count != 0 {
+		_, budget := rp.watch_debit(s.watch.current.budget, .Issue, decision.record.issued_count)
+		f.issue_denied = budget == .Root_Limit
+	}
 	adv := watch_advance(s, sample, command, lost, proposal)
 	if adv == .Committed {
-		for entry in rs.active_view(s.head) {
-			serial := entry.key.ticket.serial
-			if serial < 1 || serial > len(f.keys) {return .Error}
-			i := serial - 1
-			if f.keys[i] != entry.key {
-				f.keys[i] = entry.key
-				f.generations[i] += 1
+		// Every selected accounting image is immutable. Keep the reference for
+		// historical Usage after the host has retired the corresponding line.
+		delta := s.watch.current.reader.last
+		for change in delta.changes[:delta.count] {
+			serial := change.key.ticket.serial
+			if serial == 0 || serial > len(f.keys) {return .Error}
+			if change.accounting != {} {
+				f.retired_images[serial - 1] = change.after
+				f.retired_revisions[serial - 1] = s.head.revision - 1
 			}
 		}
+		if !wp_refresh_keys(f) {return .Error}
 	}
 	return adv
 }
 
-@(private = "file")
+@(private)
+wp_refresh_keys :: proc(f: ^Watchproof_Fixture) -> bool {
+	for entry in rs.active_view(f.s.head) {
+		serial := entry.key.ticket.serial
+		if serial < 1 || serial > len(f.keys) {return false}
+		i := serial - 1
+		if f.keys[i] == entry.key {continue}
+		generation := f.generations[i]
+		if generation >= len(f.history[i]) {return false}
+		f.history[i][generation] = entry.key
+		f.keys[i], f.generations[i] = entry.key, generation + 1
+	}
+	return true
+}
+
+@(private)
 wp_key :: proc(f: ^Watchproof_Fixture, key: wp.Key) -> rs.Key {
 	if key.serial == 0 || key.serial > len(f.keys) {return {}}
-	if f.generations[key.serial - 1] != key.attempt {return {}}
-	return f.keys[key.serial - 1]
+	if key.attempt == 0 || key.attempt > f.generations[key.serial - 1] {return {}}
+	native := f.history[key.serial - 1][key.attempt - 1]
+	return native if wp_model_key(f, native) == key else rs.Key{}
 }
 
 @(private = "file")
@@ -192,22 +232,29 @@ wp_proposal :: proc(f: ^Watchproof_Fixture, line: ^Watch_Lineage, req: rc.Reques
 	return p
 }
 
-@(private = "file")
+@(private)
 wp_claim :: proc(f: ^Watchproof_Fixture, key: rs.Key) -> Adv {
 	s := f.s
 	line := watch_line(s.watch.current, key.ticket)
 	if line == nil {return .Error}
 	_, text, ok := watch_input(s, key)
 	if !ok {return .Error}
+	parent: st.Digest
+	if line.engine.next == .Handover {
+		text, ok = watch_handover(s, line.engine.attempts[line.engine.attempt_n - 1], text, line.engine.allowance_used + 1)
+		if !ok {return .Error}
+		parent = line.assembly
+	}
 	req := rc.Request{id = line.engine.revision + 1, op = .Claim, key = key,
 	                  input_rev = input_revision(text), final_bytes = u64(len(text))}
 	req.auth = watch_auth(s.watch.current.route, s.head.revision, s.header.limit, req, key, req.input_rev)
 	p := wp_proposal(f, line, req)
-	p.input.assembly = ref_of(transmute([]u8)text)
+	p.input.parent_input, p.input.assembly = parent, ref_of(transmute([]u8)text)
+	f.engine = rc.replay_watch_input(&line.engine, &s.watch.current.next, s.head, p.input)
 	return wp_advance(f, {event = {op = .Dispatch, key = key}}, p)
 }
 
-@(private = "file")
+@(private)
 wp_keyed :: proc(f: ^Watchproof_Fixture, key: rs.Key, op: rc.Op, nudge := rc.Nudge_Result.None) -> Adv {
 	s := f.s
 	line := watch_line(s.watch.current, key.ticket)
@@ -223,6 +270,7 @@ wp_keyed :: proc(f: ^Watchproof_Fixture, key: rs.Key, op: rc.Op, nudge := rc.Nud
 	if op == .Heartbeat {
 		p.input.session = {state = .Live_Conversational, bound = line.epoch}
 	}
+	f.engine = rc.replay_watch_input(&line.engine, &s.watch.current.next, s.head, p.input)
 	return wp_advance(f, {event = {op = .Watch_Meta, key = key}}, p)
 }
 
@@ -253,7 +301,7 @@ wp_tick :: proc(f: ^Watchproof_Fixture, key: rs.Key) -> Adv {
 	return wp_advance(f, {event = {op = .Watch_Meta, key = key}}, p)
 }
 
-@(private = "file")
+@(private)
 wp_complete :: proc(f: ^Watchproof_Fixture, key: rs.Key, cost: rc.Cost, definite: bool, tamper: string) -> Adv {
 	s := f.s
 	fold := s.watch.current
@@ -262,16 +310,19 @@ wp_complete :: proc(f: ^Watchproof_Fixture, key: rs.Key, cost: rc.Cost, definite
 	i := mon_attempt(&line.engine, key)
 	if i < 0 {return .Error}
 	a := line.engine.attempts[i]
-	p := wp_proposal(f, line, {
+	p := Watch_Proposal{input = {sample = {now_ms = f.now}, route = fold.route, request = {
 		id = line.engine.revision + 1, op = .Complete, key = key,
 		seq = a.last_seq + 1, outcome = .Success,
-	})
+	}}}
 	f.engine = rc.replay_watch_input(&line.engine, &fold.next, s.head, p.input)
 	if !f.engine.committed || f.engine.status != .Applied {return .Error}
 	watch_pair_usage(&p, f.engine, cost, .Settle if definite else .Pending)
+	if p.usage != {} {
+		f.usage = rc.replay_watch_input(&fold.next, &fold.paired, s.head, p.usage)
+	}
 	switch tamper {
 	case "none":
-	case "key": p.usage.request.key.attempt += 1
+	case "key": p.usage.request.key = f.keys[2] if key == f.keys[1] else f.keys[1]
 	case "route": p.usage.route += 1
 	case "sample": p.usage.sample.now_ms += 1
 	case "session": p.usage.session = {state = .Ended}
@@ -286,8 +337,8 @@ wp_complete :: proc(f: ^Watchproof_Fixture, key: rs.Key, cost: rc.Cost, definite
 
 // Re-read the selected files with a fresh production fold and, for
 // windows, a fresh pair of validator caches. This does not install a cursor.
-@(private = "file")
-wp_replay :: proc(t: ^testing.T, f: ^Watchproof_Fixture) -> bool {
+@(private)
+wp_replay :: proc(t: ^testing.T, f: ^Watchproof_Fixture, scan: ^Watchproof_Rows = nil, suffix_verdict := st.Reason.None) -> bool {
 	s := f.s
 	w := s.watch
 	a := s.a
@@ -314,22 +365,32 @@ wp_replay :: proc(t: ^testing.T, f: ^Watchproof_Fixture) -> bool {
 		if !testing.expect(t, window_journal_init(&j, view, f.plan.view, a)) {return false}
 		validate = watch_window_validate
 	}
+	visit, visit_ctx := st.Watch_Replay_Visit(watch_fold_record), rawptr(fold)
+	if scan != nil {
+		scan.fold = fold
+		visit, visit_ctx = wp_check_row, scan
+	}
 	head, stamp, status := st.replay_watch(&s.owner, s.token, s.header, s.binding, &pair[0], &pair[1],
-		result_reader, &s.result_ctx, watch_fold_record, fold, window = validate, window_ctx = &j)
+		result_reader, &s.result_ctx, visit, visit_ctx, window = validate, window_ctx = &j)
 	if !testing.expect_value(t, status.reason, st.Reason.None) || !testing.expect(t, head != nil) {return false}
 	if is_terminal(s) {
 		selected, suffix := w.current, w.suffix
+		live_head, live_stamp := s.head, s.stamp
 		w.current, w.suffix = fold, {}
+		s.head, s.stamp = head, stamp
 		reason := watch_suffix_read(s)
 		replayed := w.suffix
 		w.current, w.suffix = selected, suffix
-		if !testing.expect(t, reason == .None && suffix == replayed, "frozen suffix matches selected head") {return false}
+		s.head, s.stamp = live_head, live_stamp
+		if !testing.expect(t, reason == suffix_verdict && suffix == replayed, "frozen suffix matches selected head") {return false}
 	}
 	if !testing.expect(t, head^ == s.head^) ||
-	   !testing.expect(t, stamp.identity == s.stamp.identity && stamp.revision == s.stamp.revision &&
+	   !testing.expect(t, stamp.identity == s.stamp.identity && stamp.revision == s.stamp.revision && stamp.cursor == 0 &&
 	                   stamp.digest == s.stamp.digest, "selected identity, revision and chain digest") ||
 	   !testing.expect(t, fold.budget == w.current.budget && fold.reader.previous == w.current.reader.previous &&
-	                   fold.lines == w.current.lines && fold.retired == w.current.retired,
+	                   fold.lines == w.current.lines && fold.retired == w.current.retired &&
+	                   fold.attempts == w.current.attempts && fold.receipts == w.current.receipts &&
+	                   fold.engine_revision == w.current.engine_revision && fold.collect == w.current.collect,
 	                   "selected blobs, lineage and retired accounting") ||
 	   !testing.expect_value(t, watch_fold_totals(fold), watch_fold_totals(w.current)) {return false}
 	if validate != nil {
@@ -345,7 +406,7 @@ wp_replay :: proc(t: ^testing.T, f: ^Watchproof_Fixture) -> bool {
 	return true
 }
 
-@(private = "file")
+@(private)
 wp_root :: proc(t: ^testing.T, buf: ^[posix.PATH_MAX + 1]u8) -> string {
 	parent := os.get_env_alloc("NOKO_WATCHPROOF_SCRATCH", context.allocator)
 	defer delete(parent)
@@ -361,12 +422,12 @@ wp_root :: proc(t: ^testing.T, buf: ^[posix.PATH_MAX + 1]u8) -> string {
 // An offline scalar scenario may deliberately omit a usage input or
 // present malformed paired input. All journal and effect checks remain
 // in the production fold and scheduler.
-@(private = "file")
+@(private)
 wp_apply_refill :: proc(f: ^Watchproof_Fixture, a: wp.Action) -> (Adv, bool) {
+	if a.op == "Stutter" {return .Idle, true}
 	f.now, f.cancel = a.at, a.op == "Cancel"
 	key := wp_key(f, a.key)
 	switch a.op {
-	case "Stutter": return .Idle, true
 	case "Reserve", "Join": return wp_advance(f, {event = {op = .Reserve}}), true
 	case "Dispatch":
 		if key == {} {return .Error, false}
@@ -374,8 +435,17 @@ wp_apply_refill :: proc(f: ^Watchproof_Fixture, a: wp.Action) -> (Adv, bool) {
 		return wp_advance(f, {event = {op = .Dispatch, key = key}}), true
 	case "Start":
 		return wp_keyed(f, key, .Start), key != {}
+	case "Heartbeat":
+		return wp_keyed(f, key, .Heartbeat), key != {}
+	case "Usage":
+		return wp_historical_usage(f, key, a), key != {}
+	case "Frozen_Usage":
+		return wp_frozen_usage(f, key, a), key != {}
 	case "Complete":
 		if key == {} {return .Error, false}
+		if a.slot < 0 && a.key.item >= 0 {
+			return wp_advance(f, {event = {op = .Complete, key = key, outcome = .Success}}), true
+		}
 		if a.slot < 0 && a.key.item == -1 {
 			return wp_advance(f, {event = {op = .Complete, key = key, outcome = .Success}}), true
 		}
@@ -403,19 +473,22 @@ wp_apply_refill :: proc(f: ^Watchproof_Fixture, a: wp.Action) -> (Adv, bool) {
 		outcome := rs.Outcome.Timeout if result.status == .Applied else rs.Outcome.Lost
 		return wp_advance(f, {event = {op = .Complete, key = key, outcome = outcome}}), true
 	case "Tick": return wp_tick(f, key), key != {}
-	case "Nudge_Result": return wp_keyed(f, key, .Nudge_Result, .Delivered), key != {}
+	case "Nudge_Result":
+		if key == {} || a.mode != "Delivered" {return .Error, false}
+		return wp_keyed(f, key, .Nudge_Result, .Delivered), true
 	case: return .Error, false
 	}
 }
 
 // Rebuild installs a new cursor. The old stamp must fail even while
 // the selected identity, chain and revision still match.
-@(private = "file")
+@(private)
 wp_rebuild :: proc(t: ^testing.T, f: ^Watchproof_Fixture) -> (Adv, bool) {
 	s := f.s
 	w := s.watch
 	old_stamp := s.stamp
 	before := watch_fold_totals(w.current)
+	before_suffix := w.suffix
 	_, anchor, encoded := st.watch_manifest_encode(w.input.manifest)
 	if !testing.expect(t, encoded) {return .Error, false}
 	fold := w.provisional
@@ -434,7 +507,7 @@ wp_rebuild :: proc(t: ^testing.T, f: ^Watchproof_Fixture) -> (Adv, bool) {
 			result_reader, &s.result_ctx, watch_fold_record, fold, validate, w.window)
 	if !testing.expect(t, status.reason == .None && head != nil && stamp.revision == old_stamp.revision &&
 	                   stamp.identity == old_stamp.identity && stamp.digest == old_stamp.digest &&
-	                   stamp.cursor != old_stamp.cursor, "rebuilt identity, chain and fresh cursor") {return .Error, false}
+	                   stamp.generation == old_stamp.generation && stamp.cursor != old_stamp.cursor, "rebuilt identity, chain and fresh cursor") {return .Error, false}
 	s.head, s.stamp = head, stamp
 	s.scratch = s.ws_b if head == s.ws_a else s.ws_a
 	w.current, w.provisional = fold, w.current
@@ -444,232 +517,17 @@ wp_rebuild :: proc(t: ^testing.T, f: ^Watchproof_Fixture) -> (Adv, bool) {
 	if !testing.expect_value(t, stale.status.reason, st.Reason.Stale) {return .Error, false}
 	if is_terminal(s) {
 		w.suffix = {}
-		if !testing.expect_value(t, watch_suffix_read(s), st.Reason.None) {return .Error, false}
+		if !testing.expect_value(t, watch_suffix_read(s), st.Reason.None) ||
+		   !testing.expect_value(t, w.suffix, before_suffix) {return .Error, false}
 	}
 	if !testing.expect_value(t, watch_fold_totals(fold), before) {return .Error, false}
+	f.reopens += 1
 	if is_terminal(s) {return .Frozen, true}
-	return watch_recover(s, sample, lost), true
+	adv := watch_recover(s, sample, lost)
+	return adv, (adv == .Idle || adv == .Committed) && wp_refresh_keys(f)
 }
 
-@(private = "file")
-Watchproof_Rows :: struct {
-	expected: q.List,
-	fixture: ^Watchproof_Fixture,
-	t: ^testing.T,
-	n: int,
-}
-
-@(private = "file")
-wp_check_row :: proc(ctx: rawptr, _, _, _: st.Digest, r: rs.Record) -> bool {
-	scan := (^Watchproof_Rows)(ctx)
-	if scan.n >= len(scan.expected) {return false}
-	value, shaped := scan.expected[scan.n].(q.Record)
-	if !shaped {return false}
-	row, err := wp.decode_row(value)
-	if err != nil {return false}
-	scan.n += 1
-	kind := fmt_operation(r.event.op)
-	key := r.event.key
-	if r.event.op == .Reserve && r.issued_count == 1 {key = r.issued[0]}
-	if r.terminal.cause != .None && r.issued_count == 0 {kind = "Stop"}
-	count := r.issued_count if r.event.op == .Reserve else 0
-	serial := key.ticket.serial
-	item := -1
-	if serial != 0 && key.ticket.step == 1 {item = int(key.ticket.item)}
-	if serial != 0 && key.ticket.step == 2 {item = -2}
-	f := scan.fixture
-	expected_attempt: u32
-	if serial > 0 && serial <= len(f.keys) && f.generations[serial - 1] == 1 {expected_attempt = 1}
-	return testing.expectf(scan.t, r.revision == u64(scan.n) + 1 &&
-	       row.kind == kind && row.sample == r.now_ms && row.issued_count == count &&
-	       row.key == (wp.Key{serial, item, expected_attempt}),
-	       "selected row %d expected %s key %v at %d count %d, got %s key %v at %d count %d",
-	       scan.n, row.kind, row.key, row.sample, row.issued_count,
-	       kind, wp.Key{serial, item, expected_attempt}, r.now_ms, count)
-}
-
-@(private = "file")
-fmt_operation :: proc(op: rs.Operation) -> string {
-	#partial switch op {
-	case .Reserve: return "Reserve"
-	case .Dispatch: return "Dispatch"
-	case .Complete: return "Complete"
-	case .Stop, .Poll: return "Stop"
-	case .Watch_Meta: return "Start"
-	case .Recover: return "Recover"
-	case .Replace_Reserve: return "Replace_Reserve"
-	case .Progress: return "Progress"
-	}
-	return "Unknown"
-}
-
-@(private = "file")
-wp_check_cursor :: proc(t: ^testing.T, f: ^Watchproof_Fixture, state: q.Record, step: int) -> bool {
-	next, ne := q.expect_int(q.field_value(state, "next"), u32)
-	done, de := q.expect_set(q.field_value(state, "done"))
-	dropped, dre := q.expect_set(q.field_value(state, "dropped"))
-	joined, je := q.expect_bool(q.field_value(state, "joined"))
-	outputs, oe := q.expect_list(q.field_value(state, "outputs"))
-	size, se := q.expect_int(q.field_value(state, "size"), u32)
-	if !testing.expect(t, ne == nil && de == nil && dre == nil && je == nil && oe == nil && se == nil) {return false}
-	s := f.s
-	actual_next, actual_done, actual_dropped: u32
-	for key in f.keys {
-		if key.ticket.serial != 0 && fr.plan_node_kind(s.binding.plan, key.ticket.step) == .Agent {
-			actual_next += 1
-			if receipt, exists := rs.receipt(s.head, key.ticket); exists {
-				if receipt.disposition == .Success {actual_done += 1}
-				if receipt.disposition == .Uncertain || receipt.disposition == .Unlaunched {actual_dropped += 1}
-			}
-		}
-	}
-	if size > 254 || !testing.expectf(t, next == actual_next && len(done) == int(actual_done) &&
-	   len(dropped) == int(actual_dropped), "step %d cursor next/done/dropped", step) {return false}
-	sets := [2]q.Set{done, dropped}
-	for set, index in sets {
-		for v in set {
-			item, err := q.expect_int(v, u32)
-			if err != nil || item >= next || item >= size {return false}
-			receipt, exists := rs.receipt(s.head, f.keys[item + 1].ticket)
-			if !testing.expect(t, exists &&
-			   (receipt.disposition == .Success if index == 0 else
-			    receipt.disposition == .Uncertain || receipt.disposition == .Unlaunched)) {return false}
-		}
-	}
-	join := f.keys[size + 1]
-	if !testing.expectf(t, joined == (join.ticket.serial != 0), "step %d cursor joined", step) {return false}
-	if !joined {return testing.expect_value(t, len(outputs), 0)}
-	if j := s.watch.window; j != nil {
-		cache := journal_cache(j, s.head)
-		if cache == nil {return false}
-		cursor := &cache.cursor.window
-		if !testing.expect(t, cursor.next == next && cursor.done == actual_done &&
-		                   cursor.dropped == actual_dropped && cursor.joined == joined) {return false}
-	}
-	_, text, valid := watch_input(s, join)
-	expected: [254 * 6 + 2]u8
-	expected[0] = '['
-	n := 1
-	for v, idx in outputs {
-		item, err := q.expect_int(v, u32)
-		if err != nil || item != u32(idx) || item >= size {return false}
-		if idx > 0 {expected[n] = ','; n += 1}
-		part := [5]u8{'"', '0' + u8(item / 100), '0' + u8(item / 10 % 10), '0' + u8(item % 10), '"'}
-		n += copy(expected[n:], part[:])
-	}
-	expected[n] = ']'
-	return testing.expectf(t, valid && len(outputs) == int(size) && text == string(expected[:n+1]),
-	                       "step %d ordered join input", step)
-}
-
-@(private = "file")
-wp_check_refill :: proc(t: ^testing.T, f: ^Watchproof_Fixture, state: q.Record, adv: Adv, step: int, op: string) -> bool {
-	head, err := wp.decode_head(state)
-	if !testing.expect(t, err == nil) {return false}
-	status, se := q.expect_string(q.field_value(state, "status"))
-	term, te := q.expect_string(q.field_value(state, "term"))
-	if !testing.expect(t, se == nil && te == nil) {return false}
-	s := f.s
-	w := s.watch.current
-	if !testing.expectf(t, head.rev + 1 == s.head.revision, "step %d %s head.rev expected %d got %d", step, op, head.rev, s.head.revision - 1) ||
-	   !testing.expectf(t, head.issued == w.budget.issued && head.issued == s.head.scheduler.used,
-	                    "step %d %s head.i expected %d got %d", step, op, head.issued, w.budget.issued) ||
-	   !testing.expectf(t, head.nudges == w.budget.nudges, "step %d %s head.n expected %d got %d", step, op, head.nudges, w.budget.nudges) ||
-	   !testing.expectf(t, head.replacements == w.budget.replacements, "step %d %s head.r expected %d got %d", step, op, head.replacements, w.budget.replacements) ||
-	   !testing.expectf(t, term == fmt_cause(s.head.terminal.cause), "step %d %s terminal %s, production %v", step, op, term, s.head.terminal.cause) {return false}
-	if op != "Stutter" && op != "Reopen" && !testing.expectf(t,
-	   (adv == .Committed && status == "Prepared") || (adv == .Idle && status == "Idle") ||
-	   (adv == .Error && (status == "Refused" || status == "Invalid" || status == "Conflict")),
-	   "step %d %s status %s, production %v", step, op, status, adv) {return false}
-	totals := watch_fold_totals(w)
-	fields := [?]struct{name: string, value: u32}{
-		{"launched", totals.launches}, {"reported", totals.reported_n}, {"pending", totals.pending_n},
-		{"unreported", totals.unreported_n}, {"zero", totals.zero_n},
-	}
-	for field in fields {
-		v, e := q.expect_int(q.field_value(state, field.name), u32)
-		if !testing.expectf(t, e == nil && v == field.value, "step %d %s %s expected %d got %d",
-		                   step, op, field.name, v, field.value) {return false}
-	}
-	retired, retired_err := q.expect_int(q.field_value(state, "retiredUnits"), u64)
-	active, active_err := q.expect_int(q.field_value(state, "activeUnits"), u64)
-	overflow, overflow_err := q.expect_bool(q.field_value(state, "overflow"))
-	active_totals: rc.Totals
-	for &line in w.lines {
-		if !watch_totals_add(&active_totals, rc.inspect(&line.engine).totals) {active_totals.overflow = true; break}
-	}
-	if !testing.expectf(t, retired_err == nil && retired == w.retired.units, "step %d %s retiredUnits", step, op) ||
-	   !testing.expectf(t, active_err == nil && (active == active_totals.units || active_totals.overflow), "step %d %s activeUnits", step, op) ||
-	   !testing.expectf(t, overflow_err == nil && overflow == totals.overflow, "step %d %s overflow", step, op) {return false}
-	scan := Watchproof_Rows{head.rows, f, t, 0}
-	stamp, checked := st.inspect_watch(&s.owner, s.token, s.header, wp_check_row, &scan)
-	return wp_check_cursor(t, f, state, step) &&
-	       testing.expect_value(t, checked.reason, st.Reason.None) &&
-	       testing.expect(t, scan.n == len(head.rows) && stamp.revision == s.stamp.revision && stamp.digest == s.stamp.digest) &&
-	       wp_replay(t, f)
-}
-
-@(private = "file")
-fmt_cause :: proc(cause: rs.Cause) -> string {
-	#partial switch cause {
-	case .None: return "None"
-	case .Cancelled: return "Cancelled"
-	case .Timeout: return "Timeout"
-	case .Ambiguous: return "Ambiguous"
-	case .Step_Limit: return "Step_Limit"
-	}
-	return "Unexpected"
-}
-
-@(private = "file")
-watchproof_refill_witness_case :: proc(t: ^testing.T) {
-	path := os.get_env_alloc("NOKO_WATCHPROOF_REFILL_ITF", context.allocator)
-	defer delete(path)
-	if !testing.expect(t, path != "", "set NOKO_WATCHPROOF_REFILL_ITF to a refill ITF file") {return}
-	trace: q.Trace
-	defer q.destroy_trace(&trace)
-	err, io := q.read_trace(&trace, path, context.allocator)
-	if !testing.expect(t, err == nil && io == nil && len(trace.states) >= 1) {return}
-
-	dir_buf: [posix.PATH_MAX + 1]u8
-	root := wp_root(t, &dir_buf)
-	if root == "" {return}
-	defer testing.expect(t, os.remove_all(root) == nil, "remove private watchproof store")
-	f, alloc := new(Watchproof_Fixture)
-	if !testing.expect(t, alloc == nil) {return}
-	defer wp_close(t, f)
-	for raw, step in trace.states {
-		row, row_err := q.expect_record(raw)
-		act, act_err := wp.decode_action(row, .Refill)
-		state, state_err := q.expect_record(q.field_value(row, "s"))
-		if !testing.expectf(t, row_err == nil && act_err == nil && state_err == nil,
-		                    "%s step %d invalid ITF", path, step) {return}
-		if step == 0 {
-			init, init_err := wp.decode_head(state)
-			if !testing.expect(t, act.op == "init" && init_err == nil && init.rev == 0 && init.issued == 0 && init.nudges == 0 && init.replacements == 0) {return}
-			continue
-		}
-		if f.s == nil {
-			if act.op == "Stutter" {continue}
-			if !testing.expect(t, act.op == "configure" && (act.mode == "Window" || act.mode == "Normal")) ||
-			   !wp_open(t, f, root, act.size, act.width, act.limit, act.mode == "Window") ||
-			   !wp_check_refill(t, f, state, .Idle, step, act.op) {return}
-			continue
-		}
-		adv: Adv
-		handled: bool
-		if act.op == "Reopen" {
-			f.now = act.at
-			adv, handled = wp_rebuild(t, f)
-		} else {
-			adv, handled = wp_apply_refill(f, act)
-		}
-		if !testing.expectf(t, handled, "%s step %d %s has no native action", path, step, act.op) ||
-		   !wp_check_refill(t, f, state, adv, step, act.op) {return}
-	}
-}
-
-@(private = "file")
+@(private)
 wp_seed_started :: proc(t: ^testing.T, f: ^Watchproof_Fixture) -> (rs.Key, bool) {
 	f.now = 1
 	if !testing.expect_value(t, wp_advance(f, {event = {op = .Reserve}}), Adv.Committed) {return {}, false}
@@ -801,7 +659,10 @@ wp_stop_proposal :: proc(f: ^Watchproof_Fixture, key: rs.Key, joined: bool) -> (
 	fold := s.watch.current
 	line := watch_line(fold, key.ticket)
 	if line == nil {return {}, {}}
-	p := wp_proposal(f, line, {id = line.engine.revision + 1, op = .Stop_Confirmed, key = key})
+	p := Watch_Proposal{input = {
+		sample = {now_ms = f.now}, route = fold.route,
+		request = {id = line.engine.revision + 1, op = .Stop_Confirmed, key = key},
+	}}
 	p.input.teardown = {key = key, exited = true, joined = joined, retired = true, effects = .None_Outstanding}
 	result := rc.replay_watch_input(&line.engine, &fold.next, s.head, p.input)
 	return p, result
@@ -951,12 +812,110 @@ watchproof_frozen_suffix_case :: proc(t: ^testing.T) {
 	testing.expect(t, s.stamp.digest == frozen.digest && s.stamp.revision == frozen.revision)
 }
 
-when #config(NOKO_WATCHPROOF_REPLAY, false) {
-	@(test)
-	watchproof_refill_witness :: proc(t: ^testing.T) {
-		watchproof_refill_witness_case(t)
-	}
+@(private = "file")
+watchproof_refill_rejects_sibling_attachment_case :: proc(t: ^testing.T) {
+	buf: [posix.PATH_MAX + 1]u8
+	root := wp_root(t, &buf)
+	if root == "" {return}
+	defer testing.expect(t, os.remove_all(root) == nil)
+	f, err := new(Watchproof_Fixture)
+	if !testing.expect(t, err == nil) {return}
+	defer wp_close(t, f)
+	if !wp_open(t, f, root, 2, 2, 4, true) {return}
+	first, ok := wp_seed_started(t, f)
+	if !ok {return}
+	f.now += 1
+	if !testing.expect_value(t, wp_advance(f, {event = {op = .Reserve}}), Adv.Committed) {return}
+	second := f.keys[2]
+	f.now += 1
+	if !testing.expect_value(t, wp_claim(f, second), Adv.Committed) {return}
+	f.now += 1
+	if !testing.expect_value(t, wp_keyed(f, second, .Start), Adv.Committed) {return}
 
+	s := f.s
+	w := s.watch
+	predecessor := s.stamp
+	f.now += 1
+	sample := rs.Sample{now_ms = f.now}
+	attachments: [2]st.Digest
+	commands: [2]rs.Command
+	proposals: [2]Watch_Proposal
+	keys := [2]rs.Key{first, second}
+	for key, i in keys {
+		line := watch_line(w.current, key.ticket)
+		if !testing.expect(t, line != nil) {return}
+		attempt := mon_attempt(&line.engine, key)
+		if !testing.expect(t, attempt >= 0) {return}
+		commands[i] = {event = {op = .Watch_Meta, key = key}}
+		proposals[i] = wp_proposal(f, line, {
+			id = line.engine.revision + 1, op = .Heartbeat, key = key,
+			seq = line.engine.attempts[attempt].last_seq + 1,
+		})
+		proposals[i].input.session = {state = .Live_Conversational, bound = line.epoch}
+		decision := watch_scheduler_prepare(s, sample, commands[i])
+		if !testing.expect_value(t, decision.status, rs.Status.Prepared) {return}
+		selection: Watch_Selection
+		if !testing.expect_value(t, watch_prepare_delta(w.current, w.provisional, s.head, s.scratch,
+		                          predecessor, decision.record, proposals[i], &selection), st.Reason.None) {return}
+		attachments[i] = selection.attachment
+	}
+	if !testing.expect(t, attachments[0] != attachments[1] && s.stamp == predecessor) {return}
+	decision := watch_scheduler_prepare(s, sample, commands[0])
+	if !testing.expect_value(t, decision.status, rs.Status.Prepared) {return}
+	w.provisional^ = w.current^
+	if !testing.expect(t, !watch_fold_record(w.provisional, s.head, s.scratch, predecessor.digest,
+	                                        attachments[0], attachments[1], decision.record),
+	                   "reject same-prefix sibling metadata") ||
+	   !testing.expect_value(t, wp_advance(f, commands[0], proposals[0]), Adv.Committed) {return}
+	testing.expect(t, w.current.reader.previous == attachments[0] &&
+	                  watch_line(w.current, first.ticket).session == .Live_Conversational &&
+	                  watch_line(w.current, second.ticket).session == .Absent)
+	_ = wp_replay(t, f)
+}
+
+@(private = "file")
+watchproof_refill_recovery_freezes_dispatched_case :: proc(t: ^testing.T) {
+	buf: [posix.PATH_MAX + 1]u8
+	root := wp_root(t, &buf)
+	if root == "" {return}
+	defer testing.expect(t, os.remove_all(root) == nil)
+	f, err := new(Watchproof_Fixture)
+	if !testing.expect(t, err == nil) {return}
+	defer wp_close(t, f)
+	if !wp_open(t, f, root, 2, 2, 4, true) {return}
+	started, ok := wp_seed_started(t, f)
+	if !ok {return}
+	f.now += 1
+	if !testing.expect_value(t, wp_advance(f, {event = {op = .Reserve}}), Adv.Committed) {return}
+	reserved := f.keys[2]
+	s := f.s
+	before := s.stamp
+	f.now += 1
+	adv, recovered := wp_rebuild(t, f)
+	running_receipt, running_closed := rs.receipt(s.head, started.ticket)
+	waiting_receipt, waiting_closed := rs.receipt(s.head, reserved.ticket)
+	budget := s.watch.current.budget
+	if !testing.expect(t, recovered && adv == .Committed && s.stamp.cursor != before.cursor &&
+	                   s.stamp.revision == before.revision + 1 && s.stamp.digest != before.digest &&
+	                   s.head.terminal.cause == .Ambiguous && s.head.terminal.uncertain_count == 1 &&
+	                   s.head.terminal.uncertain[0] == started && len(rs.active_view(s.head)) == 0 &&
+	                   running_closed && running_receipt.disposition == .Uncertain &&
+	                   waiting_closed && waiting_receipt.disposition == .Unlaunched &&
+	                   budget.issued == 3 && budget.nudges == 0 && budget.replacements == 0 &&
+	                   f.keys[2] == reserved, "mandatory recovery freezes both existing keys") ||
+	   !testing.expect_value(t, watch_fold_totals(s.watch.current), rc.Totals{launches = 1, pending_n = 1}) ||
+	   !wp_replay(t, f) {return}
+	frozen := s.stamp
+	f.now += 1
+	adv, recovered = wp_rebuild(t, f)
+	if !testing.expect(t, recovered && adv == .Frozen && s.stamp.cursor != frozen.cursor &&
+	                   s.stamp.revision == frozen.revision && s.stamp.digest == frozen.digest) {return}
+	testing.expect_value(t, wp_advance(f, {event = {op = .Reserve}}), Adv.Frozen)
+	testing.expect(t, s.stamp.digest == frozen.digest)
+	_ = wp_replay(t, f)
+}
+
+when #config(NOKO_WATCHPROOF_REPLAY, false) {
 	@(test)
 	watchproof_window_join_uses_selected_nudge_room :: proc(t: ^testing.T) {
 		watchproof_window_join_uses_selected_nudge_room_case(t)
@@ -979,5 +938,13 @@ when #config(NOKO_WATCHPROOF_REPLAY, false) {
 	@(test)
 	watchproof_frozen_suffix :: proc(t: ^testing.T) {
 		watchproof_frozen_suffix_case(t)
+	}
+	@(test)
+	watchproof_refill_rejects_sibling_attachment :: proc(t: ^testing.T) {
+		watchproof_refill_rejects_sibling_attachment_case(t)
+	}
+	@(test)
+	watchproof_refill_recovery_freezes_dispatched :: proc(t: ^testing.T) {
+		watchproof_refill_recovery_freezes_dispatched_case(t)
 	}
 }
