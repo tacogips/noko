@@ -10,6 +10,7 @@ import as "../../../odin/appservice"
 import ar "../../../odin/approot"
 import cat "../../../odin/catalog"
 import jobs "../../../odin/desktopjobs"
+import dl "../../../odin/desktoplaunch"
 import rh "../../../odin/runhost"
 import runhome "../../../odin/runhome"
 import wh "../../../odin/workerhost"
@@ -34,37 +35,54 @@ wait_release :: proc(f: ^Fixture) -> bool {
 
 sync_observe :: proc(user: rawptr, slot: u8, phase: wh.Desktop_Slot_Phase, point: wh.Desktop_Sync_Stage) {
 	f := (^Fixture)(user)
-	if f.mode != "hold-intent" || phase != .Intent || point != .After_Directory_Sync {return}
+	if phase != .Intent || point != .After_Directory_Sync {return}
+	if f.mode == "expired" {
+		// This request has a 1 ms deadline plus the custody allowance of
+		// 2000 ms. Hold durable Intent past both, before the frame is queued.
+		until := wh.now_ms() + 2500
+		for wh.now_ms() < until {wh.desktop_sleep()}
+		return
+	}
+	if f.mode != "hold-intent" {return}
 	record, current := wh.desktop_slot_read(f.dir, slot)
 	if current != .Valid {return}
 	fmt.printf("intent %d %d %d\n", slot, record.child, record.generation)
 	_ = wait_release(f)
 }
 
-admission :: proc(home, token: string, f: ^Fixture, config_fd, store_fd: i32, args: ^[8]string, path_buf: ^[4096]u8,
+catalog_review :: proc(root: cat.Verified_Root, req: rh.Request) -> (rh.Catalog_Launch_Review, bool) {
+	caller := cat.Caller{principal = rh.NATIVE_CATALOG_OWNER, read = true, source = true}
+	owner, opened := cat.open(root, .Existing, context.allocator)
+	if opened != .None {return {}, false}
+	key := req.snapshot
+	selected, selected_err := cat.select_durable(&owner, caller, {key.authority, key.id, key.sequence}, nil, {}, context.allocator)
+	if selected_err != .None {
+		_, _ = cat.close_checked(&owner)
+		return {}, false
+	}
+	review, allowed := rh.catalog_launch_preflight(req, {key, selected.bytes, selected.revision, selected.instance}, context.allocator)
+	closed, why := cat.durable_release_checked(&selected)
+	if closed == .Retained {_, _ = cat.close_checked(&owner)}
+	return review, allowed && closed == .Closed && why == .None
+}
+
+admission :: proc(home, token: string, f: ^Fixture, config_fd, store_fd: i32, args: ^[10]string, path_buf: ^[4096]u8,
 	number_buf: ^[32]u8) -> (app.Desktop_Admission, bool) {
-	key, valid := rh.catalog_token_parse(token)
-	if !valid {return {}, false}
 	cfg, cfg_ok := wh.desktop_dir_pin(config_fd)
 	store, store_ok := wh.desktop_dir_pin(store_fd)
 	if !cfg_ok || !store_ok {return {}, false}
-	caller := cat.Caller{principal = rh.NATIVE_CATALOG_OWNER, read = true, source = true}
 	root := cat.Verified_Root{store_fd = store_fd, config_fd = config_fd, device = store.device, inode = store.inode,
 		config_device = cfg.device, config_inode = cfg.inode}
-	owner, opened := cat.open(root, .Existing, context.allocator)
-	if opened != .None {return {}, false}
-	defer cat.close_checked(&owner)
-	selected, selected_err := cat.select_durable(&owner, caller, {key.authority, key.id, key.sequence}, nil, {}, context.allocator)
-	if selected_err != .None {return {}, false}
-	defer cat.durable_release_checked(&selected)
 	// Review before reserving the default run number.
-	tail := [2]string{rh.CATALOG_OPTION, token}
-	req, kind := rh.parse_request("run", {"--store", "/preview", "--run-id", "1", tail[0], tail[1]})
+	args^ = {"workflow", "run", "--store", "/preview", "--run-id", "1", rh.CATALOG_OPTION, token, "--deadline-ms", "1"}
+	n := len(args) if f.mode == "expired" else 8
+	req, kind := rh.parse_request("run", args[2:n])
 	if kind != .Ok {return {}, false}
-	review, allowed := rh.catalog_launch_preflight(req, {key, selected.bytes, selected.revision, selected.instance}, context.allocator)
+	key := req.snapshot
+	review, allowed := catalog_review(root, req)
 	if !allowed {return {}, false}
 	preview := rh.desktop_catalog_preview(req, &review)
-	grant, granted := rh.desktop_grant_commit(req)
+	grant, granted := dl.catalog_grant(home, f.stamp, req, context.allocator)
 	if !granted {return {}, false}
 	number, problem := runhome.reserve(home)
 	if problem.reason != .None {return {}, false}
@@ -76,16 +94,16 @@ admission :: proc(home, token: string, f: ^Fixture, config_fd, store_fd: i32, ar
 	closed := posix.close(posix.FD(run_fd)) == .OK
 	if !pinned || !closed {return {}, false}
 	run_id := fmt.bprintf(number_buf[:], "%d", number)
-	args^ = {"workflow", "run", "--store", run_root, "--run-id", run_id, rh.CATALOG_OPTION, token}
-	op, digested := jobs.desktop_operation(args[:])
+	args[3], args[5] = run_root, run_id
+	op, digested := jobs.desktop_operation(args[:n])
 	id, named := app.desktop_text(key.id)
 	if !digested || !named {return {}, false}
 	return {
 		ticket = 1, key = {stamp = f.stamp, section_generation = 1, verb = 1, target = 1},
-		choice = {mode = .Catalog_Run, preview = preview, grant = grant, operation = op,
+		choice = {mode = .Catalog_Run, preview = preview, grant = grant.digest, operation = op,
 			catalog = {root = {store.device, store.inode}, config = {cfg.device, cfg.inode},
 				authority = key.authority, id = id, sequence = key.sequence, digests = {review.revision, review.instance}}},
-		args = args[:], catalog_config_fd = config_fd, catalog_store_fd = store_fd,
+		args = args[:n], catalog_config_fd = config_fd, catalog_store_fd = store_fd,
 		default_root = {run_pin.device, run_pin.inode},
 	}, true
 }
@@ -164,7 +182,7 @@ journey :: proc(table: ^jobs.Jobs, f: ^Fixture, token, home, mode: string) -> in
 	store_fd, store := ar.open(home, .Catalog_Store, false)
 	if store != .Ready {return 8}
 	defer posix.close(posix.FD(store_fd))
-	args: [8]string
+	args: [10]string
 	path_buf: [4096]u8
 	number_buf: [32]u8
 	ad, prepared := admission(home, token, f, config_fd, store_fd, &args, &path_buf, &number_buf)
@@ -176,6 +194,8 @@ journey :: proc(table: ^jobs.Jobs, f: ^Fixture, token, home, mode: string) -> in
 	refused := ad
 	refused.choice.preview = {}
 	if jobs.launch(table, refused, nil).state != .Refused {return 11}
+	if mode == "mismatched-grant" {ad.choice.grant[0] ~= 1}
+	if mode == "mismatched-catalog" {ad.choice.catalog.digests.revision[0] ~= 1}
 	if jobs.launch(table, ad, nil).state != .Pending || jobs.launch(table, ad, nil).state != .Refused {return 11}
 	now := wh.now_ms()
 	for wh.now_ms() - now < 12000 {
@@ -184,6 +204,9 @@ journey :: proc(table: ^jobs.Jobs, f: ^Fixture, token, home, mode: string) -> in
 			if item.outcome.state != .Pending {
 				fmt.printf("job %v %v %d %v\n", item.outcome.state, item.reaped, item.wait_status, item.blocked)
 				if mode == "swapped" {return 0 if !item.reaped && item.outcome.state == .Failed else 12}
+				if mode == "mismatched-grant" || mode == "mismatched-catalog" || mode == "expired" {
+					return check_refusal(f, item, mode)
+				}
 				return 0 if item.reaped && item.wait_status == 0 && item.outcome.state == .Completed &&
 					item.outcome.run == app.Run_Reference(app.Default_Run{1}) else 12
 			}
@@ -191,4 +214,17 @@ journey :: proc(table: ^jobs.Jobs, f: ^Fixture, token, home, mode: string) -> in
 		wh.desktop_sleep()
 	}
 	return 13
+}
+
+check_refusal :: proc(f: ^Fixture, item: jobs.Observation, mode: string) -> int {
+	expired := mode == "expired"
+	expected := app.Desktop_State.Stale if mode == "mismatched-catalog" else .Refused
+	if item.outcome.state != expected || item.blocked || item.outcome.run != {} || item.reaped != expired {return 12}
+	// The real private CLI exits 2 when it receives no admissible Intent.
+	if item.wait_status != (2 << 8 if expired else 0) {return 12}
+	// A mismatch must never acquire custody. An expired Intent may retire
+	// only after the owned child exits without starting the run.
+	record, read := wh.desktop_slot_read(f.dir, 0)
+	generation := u64(1) if expired else 0
+	return 0 if read == .Valid && record.phase == .Idle && record.generation == generation else 12
 }

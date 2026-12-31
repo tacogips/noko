@@ -107,13 +107,15 @@ verify_catalog :: proc(ad: app.Desktop_Admission) -> bool {
 	inputs := ph.input_view(&req.inputs)
 	selected, read := cat.select_durable(&held, {principal = rh.NATIVE_CATALOG_OWNER, read = true, source = true},
 		{c.authority, id, c.sequence}, cat.Digest_Pair{c.digests.revision, c.digests.instance}, inputs, context.allocator)
-	ok := false
-	if read == .None {
-		review, valid := rh.catalog_launch_preflight(req, {req.snapshot, selected.bytes, selected.revision, selected.instance}, context.allocator)
-		ok = valid && rh.desktop_catalog_preview(req, &review) == ad.choice.preview
-		_, why := cat.durable_release_checked(&selected)
-		ok = why == .None && ok
+	if read != .None {
+		// A failed selection leaves the owner with the caller.
+		_, _ = cat.close_checked(&held)
+		return false
 	}
-	_, why := cat.close_checked(&held)
-	return why == .None && ok
+	review, valid := rh.catalog_launch_preflight(req, {req.snapshot, selected.bytes, selected.revision, selected.instance}, context.allocator)
+	preview_matches := valid && rh.desktop_catalog_preview(req, &review) == ad.choice.preview
+	// Releasing a durable selection closes its catalog owner as well.
+	closed, why := cat.durable_release_checked(&selected)
+	if closed == .Retained {_, _ = cat.close_checked(&held)}
+	return closed == .Closed && why == .None && preview_matches
 }

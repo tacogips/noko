@@ -204,7 +204,9 @@ slot_spawn :: proc(j: ^Jobs, i: int, p: ^Pending, stamp: app.Desktop_Stamp) -> a
 		request_stop(j, s)
 		return .Indeterminate
 	}
-	if j.authority.observe(j.authority.user) != stamp || is_stopping(j, i) ||
+	// Persistence can consume the remaining authority window. Record a
+	// definite denial only while no authority frame could have reached the child.
+	if j.authority.observe(j.authority.user) != stamp || is_stopping(j, i) || wh.now_ms() >= r.deadline ||
 	   !wh.desktop_queue(&s.channel, {r, .Intent}) {
 		s.refused = true // No frame was ever queued.
 		request_stop(j, s)
