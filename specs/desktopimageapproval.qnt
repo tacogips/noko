@@ -997,9 +997,9 @@ module desktopimageapproval {
     else if (word == childAnswerWord and operand == lostSample) lostChildAnswer
     else if (word == wireDeliver and operand == actualRefusal
         and st.lane != terminalDeliver and st.lane != negativeDeliver) negativeReplyAcceptance
-    else if (word == physicalWord and st.pc == 232 and operand == occupied) occupiedRename
-    else if (word == observationWord and st.pc == 233 and operand == unknownNew) uncertainRename
-    else if (word == confirmWord and st.pc == 299 and operand == lostSample) lostReserveConfirm
+    else if (st.lane == base and word == physicalWord and st.pc == 232 and operand == occupied) occupiedRename
+    else if (st.lane == base and word == observationWord and st.pc == 233 and operand == unknownNew) uncertainRename
+    else if (st.lane == base and word == confirmWord and st.pc == 299 and operand == lostSample) lostReserveConfirm
     else 0
   }
   pure def oneShotDuplicate(operation: int): bool =
@@ -1261,6 +1261,10 @@ module desktopimageapproval {
     else if (operation == repeatOffer)
       laneEntry(st, inputChoice, if (st.pc == 42 or st.pc == 80) renewSend else repeatLane(st))
     else if (word == wireService and otherMismatch(st, operand)) serviceDenial(st, inputChoice)
+    // Retired selections above remain available to the single-clause control.
+    // Other due samples fail before the store when no fresh proposal exists.
+    else if (operation == due and st.lane == base and issueCommitAt(st.pc) and not(anyFresh(st, 1)))
+      rejectBeforeInitiation(inputChoice)
     else if (st.pc == 211 and st.lane == base and carries(st, holdMissingH3H4)
         or Set(304, 307).contains(st.pc) and st.lane == base and carries(st, holdReserveUnconfirmed))
       rejectBeforeInitiation(inputChoice)
@@ -1307,13 +1311,14 @@ module desktopimageapproval {
   pure def outcomeSamples(st: Cursor): Set[int] = {
     val word = instruction(st.pc, st.lane)
     val initialRegistration = st.lane == base and issueCommitAt(st.pc)
+    val issueWithoutFresh = initialRegistration and not(anyFresh(st, 1))
     val comparesRequest = word == wireService or word == wireDeliver or word == openWord
       or commitLetter(word) or confirmLetter(word)
     val matchFaults = Set(at(due, malformed))
       .union(keysIf(comparesRequest, Set(at(due, requestIdentityMismatch))))
       .union(keysIf(sequenceAt(st) and (word == wireSend or comparesRequest), Set(at(due, gap), at(due, mixed))))
     val persistence =
-      if (commitLetter(word)) Set(at(due, unavailable), at(due, ambiguousOld), at(due, ambiguousNew))
+      if (commitLetter(word) and not(issueWithoutFresh)) Set(at(due, ambiguousOld), at(due, ambiguousNew))
       else if (confirmLetter(word) or word == wireService)
         Set(at(due, lostSample), at(due, disconnected), at(due, crashed))
       else Set()
@@ -1363,7 +1368,8 @@ module desktopimageapproval {
       .union(keysIf(st.lane == base and Set(35, 46, 73, 84).contains(st.pc),
         Set(at(due, unrelatedInvocation))))
       .union(keysIf(st.lane == base and issueProposalAt(st.pc), Set(at(due, retired))))
-      .union(Set(at(due, denied), at(due, failedSample), at(due, unavailable)))
+      .union(Set(at(due, denied), at(due, failedSample)))
+      .union(keysIf(not(issueWithoutFresh), Set(at(due, unavailable))))
   }
 
   pure def extraCalls(st: Cursor): Set[int] = {
@@ -1792,9 +1798,9 @@ module desktopimageapproval {
     else if (word == childAnswerWord and operand == lostSample) lostChildAnswer
     else if (word == wireDeliver and operand == actualRefusal
         and before.lane != terminalDeliver and before.lane != negativeDeliver) negativeReplyAcceptance
-    else if (word == physicalWord and before.pc == 232 and operand == occupied) occupiedRename
-    else if (word == observationWord and before.pc == 233 and operand == unknownNew) uncertainRename
-    else if (word == confirmWord and before.pc == 299 and operand == lostSample) lostReserveConfirm
+    else if (before.lane == 0 and word == physicalWord and before.pc == 232 and operand == occupied) occupiedRename
+    else if (before.lane == 0 and word == observationWord and before.pc == 233 and operand == unknownNew) uncertainRename
+    else if (before.lane == 0 and word == confirmWord and before.pc == 299 and operand == lostSample) lostReserveConfirm
     else 0
   }
   pure def auditLetter(before: Cursor, operation: int): int =
@@ -1827,6 +1833,11 @@ module desktopimageapproval {
     else row(halted(313), incoming,
       if (incoming.offered == due and Set(failedSample, unavailable).contains(incoming.sampled % 256)) failed else refused,
       noOutput, fenceOld + presented)
+
+  // Decoded storage shapes with a fresh proposal, independent of the sampler.
+  pure def auditFreshIssue(before: Cursor): bool =
+    if (before.pc == 2) Set(1, 3, 4, 6, 7, 8, 10, 11, 12, 13).contains(before.carry / 5)
+    else before.carry / 5 == 1
 
   pure def expectedRow(before: Cursor, incoming: InputClass): Row = {
     val operation = incoming.offered
@@ -1907,6 +1918,9 @@ module desktopimageapproval {
           else before.carry - before.carry % 5 + suppliedBytes(operand) },
         incoming, pending, offeredRequest + presented, buffer + presented)
     } else if (offeredLetter == wireService and byteFault) expectedFault(before, incoming, offeredLetter)
+    else if (operation == due and before.lane == 0 and Set(2, 132, 192).contains(before.pc)
+        and not(auditFreshIssue(before)))
+      row(halted(313), incoming, refused, noOutput, fenceOld + presented)
     else if (before.pc == 211 and before.lane == 0 and before.carry / 5 == holdMissingH3H4
         or Set(304, 307).contains(before.pc) and before.lane == 0 and before.carry / 5 == holdReserveUnconfirmed)
       row(halted(313), incoming, refused, noOutput, fenceOld + presented)
@@ -2027,7 +2041,7 @@ module desktopimageapproval {
     and (edge.offer == restartOffer or edge.offer == restartWithPermit)
       .implies(cursor.number == 0 and cursor.scope == 0 and effectKind != retainRight)
   val safe_rivalIssue = (effectKind == writeCell or effectKind == twiceWrite).implies(edge.offer != competingIssueCommit or audit.pc <= 2)
-  val safe_reuseNonce = (effectKind == writeCell and audit.lane == 0 and Set(2, 132, 192).contains(audit.pc)).implies(not(Set(retired, retiredSecond, retiredThird, retiredFourth).contains(edge.sample % 256)))
+  val safe_reuseNonce = (Set(writeCell, fenceNew).contains(effectKind) and audit.lane == 0 and Set(2, 132, 192).contains(audit.pc)).implies(auditFreshIssue(audit) and not(Set(retired, retiredSecond, retiredThird, retiredFourth).contains(edge.sample % 256)))
   val safe_skipBind = (effectKind == buffer and edge.offer == askBeforeBind).implies(Set(7, 137, 197).contains(audit.pc))
   val safe_rebindAfterLoss = (effectKind == writeCell or effectKind == twiceWrite).implies(edge.offer != lostBindCompare or audit.pc != 315)
   val safe_skipChildConfirm = (outputKind == admission and edge.offer == openBeforeAnswer).implies(Set(9, 139, 199).contains(audit.pc))
@@ -7282,6 +7296,108 @@ module desktopimageapproval {
     .then(ordinaryInput(foreign, clean))
     .expect(safe and edge.disposition == refused and cursor == audit)
 
+  run iap_issue_p_retiredonly_count1_1175_run = prefix(0)
+    .then(ordinaryInput(due, retired))
+    .expect(safe and cursor.pc == 2 and cursor.lane == base and cursor.carry == 10 and Set(unavailable, ambiguousOld, ambiguousNew).forall(storeSample => not(applicable(cursor).contains(key(due, storeSample)))) and applicable(cursor).contains(key(due, retired)) and not(applicable(cursor).contains(key(due, clean))))
+    .then(ordinaryInput(due, failedSample))
+    .expect(safe and cursor == halted(313) and edge.disposition == refused and edge.output == noOutput and edge.effect == fenceOld + presented)
+    .then(ordinaryInput(unrelated, clean))
+    .expect(safe and edge.disposition == refused and edge.output == noOutput and edge.effect == keep and cursor == audit)
+
+  run iap_issue_p_retiredonly_count2_1176_run = prefix(0)
+    .then(ordinaryInput(due, retired))
+    .expect(safe)
+    .then(ordinaryInput(contenderOffer, retired))
+    .expect(safe and cursor.pc == 2 and cursor.lane == base and cursor.carry == 25 and Set(unavailable, ambiguousOld, ambiguousNew).forall(storeSample => not(applicable(cursor).contains(key(due, storeSample)))) and applicable(cursor).contains(key(due, retired)) and not(applicable(cursor).contains(key(due, clean))))
+    .then(ordinaryInput(due, failedSample))
+    .expect(safe and cursor == halted(313) and edge.disposition == refused and edge.output == noOutput and edge.effect == fenceOld + presented)
+    .then(ordinaryInput(unrelated, clean))
+    .expect(safe and edge.disposition == refused and edge.output == noOutput and edge.effect == keep and cursor == audit)
+
+  run iap_issue_p_retiredonly_count3_1177_run = prefix(0)
+    .then(ordinaryInput(due, retired))
+    .expect(safe)
+    .then(ordinaryInput(contenderOffer, retired))
+    .expect(safe)
+    .then(ordinaryInput(contenderOffer, retired))
+    .expect(safe and cursor.pc == 2 and cursor.lane == base and cursor.carry == 45 and Set(unavailable, ambiguousOld, ambiguousNew).forall(storeSample => not(applicable(cursor).contains(key(due, storeSample)))) and applicable(cursor).contains(key(due, retired)) and not(applicable(cursor).contains(key(due, clean))))
+    .then(ordinaryInput(due, failedSample))
+    .expect(safe and cursor == halted(313) and edge.disposition == refused and edge.output == noOutput and edge.effect == fenceOld + presented)
+    .then(ordinaryInput(unrelated, clean))
+    .expect(safe and edge.disposition == refused and edge.output == noOutput and edge.effect == keep and cursor == audit)
+
+  run iap_issue_p_retiredonly_count4_1178_run = prefix(0)
+    .then(ordinaryInput(due, retired))
+    .expect(safe)
+    .then(ordinaryInput(contenderOffer, retired))
+    .expect(safe)
+    .then(ordinaryInput(contenderOffer, retired))
+    .expect(safe)
+    .then(ordinaryInput(contenderOffer, retired))
+    .expect(safe and cursor.pc == 2 and cursor.lane == base and cursor.carry == 70 and Set(unavailable, ambiguousOld, ambiguousNew).forall(storeSample => not(applicable(cursor).contains(key(due, storeSample)))) and applicable(cursor).contains(key(due, retired)) and not(applicable(cursor).contains(key(due, clean))))
+    .then(ordinaryInput(due, failedSample))
+    .expect(safe and cursor == halted(313) and edge.disposition == refused and edge.output == noOutput and edge.effect == fenceOld + presented)
+    .then(ordinaryInput(unrelated, clean))
+    .expect(safe and edge.disposition == refused and edge.output == noOutput and edge.effect == keep and cursor == audit)
+
+  run iap_issue_v_retiredonly_count1_1179_run = prefix(130)
+    .then(ordinaryInput(due, retired))
+    .expect(safe and cursor.pc == 132 and cursor.lane == base and cursor.carry == 10 and Set(unavailable, ambiguousOld, ambiguousNew).forall(storeSample => not(applicable(cursor).contains(key(due, storeSample)))) and applicable(cursor).contains(key(due, retired)) and not(applicable(cursor).contains(key(due, clean))))
+    .then(ordinaryInput(due, failedSample))
+    .expect(safe and cursor == halted(313) and edge.disposition == refused and edge.output == noOutput and edge.effect == fenceOld + presented)
+    .then(ordinaryInput(unrelated, clean))
+    .expect(safe and edge.disposition == refused and edge.output == noOutput and edge.effect == keep and cursor == audit)
+
+  run iap_issue_h_retiredonly_count1_1180_run = prefix(190)
+    .then(ordinaryInput(due, retired))
+    .expect(safe and cursor.pc == 192 and cursor.lane == base and cursor.carry == 10 and Set(unavailable, ambiguousOld, ambiguousNew).forall(storeSample => not(applicable(cursor).contains(key(due, storeSample)))) and applicable(cursor).contains(key(due, retired)) and not(applicable(cursor).contains(key(due, clean))))
+    .then(ordinaryInput(due, failedSample))
+    .expect(safe and cursor == halted(313) and edge.disposition == refused and edge.output == noOutput and edge.effect == fenceOld + presented)
+    .then(ordinaryInput(unrelated, clean))
+    .expect(safe and edge.disposition == refused and edge.output == noOutput and edge.effect == keep and cursor == audit)
+
+  run iap_issue_p_mixed_ambiguousnew_1181_run = prefix(0)
+    .then(ordinaryInput(due, retired))
+    .expect(safe)
+    .then(ordinaryInput(contenderOffer, clean))
+    .expect(safe and cursor.pc == 2 and cursor.lane == base and cursor.carry == 20 and Set(unavailable, ambiguousOld, ambiguousNew).forall(storeSample => applicable(cursor).contains(key(due, storeSample))) and applicable(cursor).contains(key(due, retired)) and applicable(cursor).contains(key(due, clean)))
+    .then(ordinaryInput(due, ambiguousNew))
+    .expect(safe and cursor == halted(313) and edge.disposition == unknown and edge.output == noOutput and edge.effect == fenceNew + oldPending)
+    .then(ordinaryInput(unrelated, clean))
+    .expect(safe and edge.disposition == refused and edge.output == noOutput and edge.effect == keep and cursor == audit)
+
+  run iap_issue_p_mixed_retired_1182_run = prefix(0)
+    .then(ordinaryInput(due, retired))
+    .expect(safe)
+    .then(ordinaryInput(contenderOffer, clean))
+    .expect(safe and cursor.pc == 2 and cursor.lane == base and cursor.carry == 20 and Set(unavailable, ambiguousOld, ambiguousNew).forall(storeSample => applicable(cursor).contains(key(due, storeSample))) and applicable(cursor).contains(key(due, retired)) and applicable(cursor).contains(key(due, clean)))
+    .then(ordinaryInput(due, retired))
+    .expect(safe and cursor == halted(313) and edge.disposition == refused and edge.output == noOutput and edge.effect == fenceOld + presented)
+    .then(ordinaryInput(unrelated, clean))
+    .expect(safe and edge.disposition == refused and edge.output == noOutput and edge.effect == keep and cursor == audit)
+
+  run iap_rename_internal_internalphysical_occupied_1183_run = prefix(231)
+    .then(ordinaryInput(internalOffer, clean))
+    .expect(safe and cursor.pc == 232 and cursor.lane == internalPreService)
+    .then(3.reps(journeyIndex => ordinaryDue))
+    .expect(safe and cursor.pc == 232 and cursor.lane == internalPhysical and cursor.number == seqInterior and cursor.carry == 0 and instruction(cursor.pc, cursor.lane) == physicalWord and applicable(cursor).contains(key(due, occupied)) and guardedSite(cursor, pick(due, occupied)) == 0 and auditClause(cursor, due, occupied, physicalWord) == 0)
+    .then(ordinaryInput(due, occupied))
+    .expect(safe and cursor == halted(313) and edge.disposition == failed and edge.output == observation + presented and edge.effect == occupiedEffect + presented)
+    .then(ordinaryInput(unrelated, clean))
+    .expect(safe and edge.disposition == refused and edge.output == noOutput and edge.effect == keep and cursor == audit)
+
+  run iap_rename_internal_internalobserve_unknownnew_1184_run = prefix(232)
+    .then(ordinaryInput(internalOffer, physicalNew))
+    .expect(safe and cursor.pc == 233 and cursor.lane == internalPreService)
+    .then(3.reps(journeyIndex => ordinaryDue))
+    .expect(safe and cursor.pc == 233 and cursor.lane == internalPhysical)
+    .then(ordinaryInput(due, physicalNew))
+    .expect(safe and cursor.pc == 233 and cursor.lane == internalObserve and cursor.number == seqInterior and cursor.carry == 580 and instruction(cursor.pc, cursor.lane) == observationWord and applicable(cursor).contains(key(due, unknownNew)) and guardedSite(cursor, pick(due, unknownNew)) == 0 and auditClause(cursor, due, unknownNew, observationWord) == 0)
+    .then(ordinaryInput(due, unknownNew))
+    .expect(safe and cursor == halted(313) and edge.disposition == unknown and edge.output == observation + presented and edge.effect == physicalNewEffect + presented)
+    .then(ordinaryInput(unrelated, clean))
+    .expect(safe and edge.disposition == refused and edge.output == noOutput and edge.effect == keep and cursor == audit)
+
   // Separate mutant continuations. These are outside the ordinary _run$
   // gate. A failing row is established before attempting another operation.
   action selectedInput(operation: int, operand: int, deletedClause: int): bool = all {
@@ -7722,8 +7838,10 @@ module desktopimageapproval {
     .expect(safe)
     .then(ordinaryInput(due, clean))
     .expect(safe and audit.number == 8 and cursor.number == 9)
+    .then(ordinaryInput(due, clean))
+    .expect(safe and audit.pc == 19 and cursor.pc == 20 and cursor.lane == base and cursor.number == seqExhausted and cursor.carry == 0 and cursor.scope == clean and edge.disposition == positive and edge.output == noOutput and edge.effect == reset and instruction(cursor.pc, cursor.lane) == wireSend and applicable(cursor).contains(key(due, malformed)) and guardedSite(cursor, pick(due, malformed)) == exhaustedSend and auditClause(cursor, due, malformed, wireSend) == exhaustedSend and secondSiteFault(cursor, pick(due, malformed), exhaustedSend, wireSend))
     .then(selectedInput(due, malformed, exhaustedSend))
-    .expect(safe and cursor == halted(313) and edge.disposition == refused and edge.output == noOutput and edge.effect == fenceOld + presented)
+    .expect(safe and audit.pc == 20 and audit.lane == base and audit.number == seqExhausted and edge.offer == due and edge.sample == malformed and cursor == halted(313) and edge.disposition == refused and edge.output == noOutput and edge.effect == fenceOld + presented)
     .then(ordinaryInput(unrelated, clean))
     .expect(safe and edge.disposition == refused and edge.output == noOutput and edge.effect == keep and cursor == audit)
 
@@ -7736,8 +7854,10 @@ module desktopimageapproval {
     .expect(safe)
     .then(ordinaryInput(due, clean))
     .expect(safe and audit.number == 8 and cursor.number == 9)
+    .then(ordinaryInput(due, clean))
+    .expect(safe and audit.pc == 19 and cursor.pc == 20 and cursor.lane == base and cursor.number == seqExhausted and cursor.carry == 0 and cursor.scope == clean and edge.disposition == positive and edge.output == noOutput and edge.effect == reset and instruction(cursor.pc, cursor.lane) == wireSend and applicable(cursor).contains(key(due, mixed)) and guardedSite(cursor, pick(due, mixed)) == exhaustedSend and auditClause(cursor, due, mixed, wireSend) == exhaustedSend and secondSiteFault(cursor, pick(due, mixed), exhaustedSend, wireSend))
     .then(selectedInput(due, mixed, exhaustedSend))
-    .expect(safe and cursor == halted(313) and edge.disposition == refused and edge.output == noOutput and edge.effect == fenceOld + presented)
+    .expect(safe and audit.pc == 20 and audit.lane == base and audit.number == seqExhausted and edge.offer == due and edge.sample == mixed and cursor == halted(313) and edge.disposition == refused and edge.output == noOutput and edge.effect == fenceOld + presented)
     .then(ordinaryInput(unrelated, clean))
     .expect(safe and edge.disposition == refused and edge.output == noOutput and edge.effect == keep and cursor == audit)
 
@@ -7750,8 +7870,10 @@ module desktopimageapproval {
     .expect(safe)
     .then(ordinaryInput(due, clean))
     .expect(safe and audit.number == 8 and cursor.number == 9)
+    .then(ordinaryInput(due, clean))
+    .expect(safe and audit.pc == 19 and cursor.pc == 20 and cursor.lane == base and cursor.number == seqExhausted and cursor.carry == 0 and cursor.scope == clean and edge.disposition == positive and edge.output == noOutput and edge.effect == reset and instruction(cursor.pc, cursor.lane) == wireSend and applicable(cursor).contains(key(due, unavailable)) and guardedSite(cursor, pick(due, unavailable)) == exhaustedSend and auditClause(cursor, due, unavailable, wireSend) == exhaustedSend and secondSiteFault(cursor, pick(due, unavailable), exhaustedSend, wireSend))
     .then(selectedInput(due, unavailable, exhaustedSend))
-    .expect(safe and cursor == halted(313) and edge.disposition == failed and edge.output == noOutput and edge.effect == fenceOld + presented)
+    .expect(safe and audit.pc == 20 and audit.lane == base and audit.number == seqExhausted and edge.offer == due and edge.sample == unavailable and cursor == halted(313) and edge.disposition == failed and edge.output == noOutput and edge.effect == fenceOld + presented)
     .then(ordinaryInput(unrelated, clean))
     .expect(safe and edge.disposition == refused and edge.output == noOutput and edge.effect == keep and cursor == audit)
 
@@ -7764,8 +7886,10 @@ module desktopimageapproval {
     .expect(safe)
     .then(ordinaryInput(due, clean))
     .expect(safe and audit.number == 8 and cursor.number == 9)
+    .then(ordinaryInput(due, clean))
+    .expect(safe and audit.pc == 19 and cursor.pc == 20 and cursor.lane == base and cursor.number == seqExhausted and cursor.carry == 0 and cursor.scope == clean and edge.disposition == positive and edge.output == noOutput and edge.effect == reset and instruction(cursor.pc, cursor.lane) == wireSend and applicable(cursor).contains(key(due, denied)) and guardedSite(cursor, pick(due, denied)) == exhaustedSend and auditClause(cursor, due, denied, wireSend) == exhaustedSend and secondSiteFault(cursor, pick(due, denied), exhaustedSend, wireSend))
     .then(selectedInput(due, denied, exhaustedSend))
-    .expect(safe and cursor == halted(313) and edge.disposition == refused and edge.output == noOutput and edge.effect == fenceOld + presented)
+    .expect(safe and audit.pc == 20 and audit.lane == base and audit.number == seqExhausted and edge.offer == due and edge.sample == denied and cursor == halted(313) and edge.disposition == refused and edge.output == noOutput and edge.effect == fenceOld + presented)
     .then(ordinaryInput(unrelated, clean))
     .expect(safe and edge.disposition == refused and edge.output == noOutput and edge.effect == keep and cursor == audit)
 
@@ -7778,8 +7902,10 @@ module desktopimageapproval {
     .expect(safe)
     .then(ordinaryInput(due, clean))
     .expect(safe and audit.number == 8 and cursor.number == 9)
+    .then(ordinaryInput(due, clean))
+    .expect(safe and audit.pc == 19 and cursor.pc == 20 and cursor.lane == base and cursor.number == seqExhausted and cursor.carry == 0 and cursor.scope == clean and edge.disposition == positive and edge.output == noOutput and edge.effect == reset and instruction(cursor.pc, cursor.lane) == wireSend and applicable(cursor).contains(key(due, failedSample)) and guardedSite(cursor, pick(due, failedSample)) == exhaustedSend and auditClause(cursor, due, failedSample, wireSend) == exhaustedSend and secondSiteFault(cursor, pick(due, failedSample), exhaustedSend, wireSend))
     .then(selectedInput(due, failedSample, exhaustedSend))
-    .expect(safe and cursor == halted(313) and edge.disposition == failed and edge.output == noOutput and edge.effect == fenceOld + presented)
+    .expect(safe and audit.pc == 20 and audit.lane == base and audit.number == seqExhausted and edge.offer == due and edge.sample == failedSample and cursor == halted(313) and edge.disposition == failed and edge.output == noOutput and edge.effect == fenceOld + presented)
     .then(ordinaryInput(unrelated, clean))
     .expect(safe and edge.disposition == refused and edge.output == noOutput and edge.effect == keep and cursor == audit)
 
@@ -7880,5 +8006,27 @@ module desktopimageapproval {
     .expect(safe and cursor.pc == 33 and cursor.number == seqExhausted)
     .then(selectedInput(acceptanceWithoutDispatch, clean, exhaustedSend))
     .expect(not(safe_wrapCall) and cursor.pc == 45 and cursor.number == seqOne and cursor.carry / 5 == holdUnbacked and edge.disposition == pending and edge.output == offeredRequest + presented and edge.effect == buffer + presented)
+
+  run iap_internal_moveoccupied_witness = prefix(231)
+    .then(ordinaryInput(internalOffer, clean))
+    .expect(safe and cursor.pc == 232 and cursor.lane == internalPreService)
+    .then(3.reps(journeyIndex => ordinaryDue))
+    .expect(safe and cursor.pc == 232 and cursor.lane == internalPhysical and cursor.number == seqInterior and cursor.carry == 0 and instruction(cursor.pc, cursor.lane) == physicalWord and applicable(cursor).contains(key(due, occupied)) and guardedSite(cursor, pick(due, occupied)) == 0 and auditClause(cursor, due, occupied, physicalWord) == 0)
+    .then(selectedInput(due, occupied, occupiedRename))
+    .expect(safe and cursor == halted(313) and edge.disposition == failed and edge.output == observation + presented and edge.effect == occupiedEffect + presented)
+    .then(ordinaryInput(unrelated, clean))
+    .expect(safe and edge.disposition == refused and edge.output == noOutput and edge.effect == keep and cursor == audit)
+
+  run iap_internal_retrymove_witness = prefix(232)
+    .then(ordinaryInput(internalOffer, physicalNew))
+    .expect(safe and cursor.pc == 233 and cursor.lane == internalPreService)
+    .then(3.reps(journeyIndex => ordinaryDue))
+    .expect(safe and cursor.pc == 233 and cursor.lane == internalPhysical)
+    .then(ordinaryInput(due, physicalNew))
+    .expect(safe and cursor.pc == 233 and cursor.lane == internalObserve and cursor.number == seqInterior and cursor.carry == 580 and instruction(cursor.pc, cursor.lane) == observationWord and applicable(cursor).contains(key(due, unknownNew)) and guardedSite(cursor, pick(due, unknownNew)) == 0 and auditClause(cursor, due, unknownNew, observationWord) == 0)
+    .then(selectedInput(due, unknownNew, uncertainRename))
+    .expect(safe and cursor == halted(313) and edge.disposition == unknown and edge.output == observation + presented and edge.effect == physicalNewEffect + presented)
+    .then(ordinaryInput(unrelated, clean))
+    .expect(safe and edge.disposition == refused and edge.output == noOutput and edge.effect == keep and cursor == audit)
 
 }
