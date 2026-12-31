@@ -71,10 +71,16 @@ write_and_close_stdout :: proc(
 write_stdout_bytes :: proc(
 	fd: posix.FD, bytes: []u8, $write: proc(posix.FD, []u8) -> (int, posix.Errno),
 ) -> dd.Error {
+	// Bound interruptions across the whole payload, including after short writes.
+	interrupted := 0
 	pending := bytes
 	for len(pending) != 0 {
 		n, err := write(fd, pending)
-		if n < 0 && err == .EINTR do continue
+		if n < 0 && err == .EINTR {
+			interrupted += 1
+			if interrupted == 16 do return .IO
+			continue
+		}
 		if err != posix.Errno(0) || n <= 0 || n > len(pending) do return .IO
 		pending = pending[n:]
 	}

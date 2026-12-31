@@ -8,6 +8,7 @@ import di "../../desktopimage"
 
 Output_Test_Fault :: enum {
 	None, Short_And_Interrupted, Zero, Write_Error, Close_Error, Wrong_Completion, Nil_Output, Oversize,
+	Interrupted_15, Interrupted_16, Always_Interrupted, Interrupted_Across_Progress,
 }
 
 // State belongs to the isolated test child, which exits after one case.
@@ -19,6 +20,18 @@ write_calls, close_calls: int
 @(test)
 image_stdout_retries_short_writes_and_eintr :: proc(t: ^testing.T) {
 	check_entry_child(t, {fault = .Short_And_Interrupted}, .Success, TEST_HELP)
+}
+
+@(test)
+image_stdout_stops_at_sixteenth_eintr :: proc(t: ^testing.T) {
+	check_entry_child(t, {fault = .Interrupted_15}, .Success, TEST_HELP)
+	check_entry_child(t, {fault = .Interrupted_16}, .Failure, "")
+	check_entry_child(t, {fault = .Always_Interrupted}, .Failure, "")
+}
+
+@(test)
+image_stdout_eintr_budget_survives_short_progress :: proc(t: ^testing.T) {
+	check_entry_child(t, {fault = .Interrupted_Across_Progress}, .Failure, TEST_HELP[:7])
 }
 
 @(test)
@@ -54,6 +67,8 @@ run_output_fault :: proc(fault: Output_Test_Fault) -> di.Image_Command_Exit {
 	expected_writes, expected_closes := 1, 1
 	#partial switch fault {
 	case .Short_And_Interrupted: expected_writes = 3
+	case .Interrupted_15, .Interrupted_16, .Always_Interrupted: expected_writes = 16
+	case .Interrupted_Across_Progress: expected_writes = 17
 	case .Zero, .Write_Error: expected_writes = 2
 	case .Nil_Output, .Oversize: expected_writes, expected_closes = 0, 0
 	}
@@ -66,6 +81,25 @@ test_stdout_write :: proc(fd: posix.FD, bytes: []u8) -> (int, posix.Errno) {
 	write_calls += 1
 	if fd != 1 do posix._exit(94)
 	#partial switch output_fault {
+	case .Interrupted_15, .Interrupted_16, .Always_Interrupted:
+		if string(bytes) != TEST_HELP do posix._exit(95)
+		if output_fault == .Always_Interrupted {
+			// Fail the fixture immediately if a writer without a cap calls again.
+			if write_calls > 16 do posix._exit(93)
+			return -1, .EINTR
+		}
+		interruptions := 15 if output_fault == .Interrupted_15 else 16
+		if write_calls <= interruptions do return -1, .EINTR
+	case .Interrupted_Across_Progress:
+		// Eight interruptions, one short write, then eight more interruptions.
+		if write_calls <= 9 {
+			if string(bytes) != TEST_HELP do posix._exit(95)
+			if write_calls == 9 do return stdout_write(fd, bytes[:7])
+		} else {
+			if string(bytes) != TEST_HELP[7:] do posix._exit(96)
+			if write_calls > 17 do posix._exit(93)
+		}
+		return -1, .EINTR
 	case .Short_And_Interrupted, .Zero, .Write_Error:
 		switch write_calls {
 		case 1:
