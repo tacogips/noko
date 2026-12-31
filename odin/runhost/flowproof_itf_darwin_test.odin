@@ -314,8 +314,17 @@ flowproof_preparation_matrix :: proc(t: ^testing.T) {
 	}
 }
 
-@(test)
-flowproof_selection_itf :: proc(t: ^testing.T) {
+// The full selection corpus is created by verify:flowproof. Its runner
+// registers this test explicitly and requires a completed result by name.
+when #config(NOKO_FLOWPROOF_REPLAY, false) {
+	@(test)
+	flowproof_selection_itf :: proc(t: ^testing.T) {
+		fp_selection_corpus(t)
+	}
+}
+
+@(private)
+fp_selection_corpus :: proc(t: ^testing.T) {
 	env: [posix.PATH_MAX + 1]u8
 	dir := os.get_env(env[:], "FLOWPROOF_SELECTION_DIR")
 	if !testing.expect(t, dir != "" && strings.has_prefix(dir, "/"),
