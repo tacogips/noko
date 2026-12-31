@@ -15,6 +15,7 @@ Effect_Child :: struct {
 	reap_unconfirmed: bool,
 	close_failed: bool,
 	signal_failed: bool,
+	group_pending: bool,
 	send, receive: px.FD,
 	peer_in, peer_out: px.FD,
 	started: time.Tick,
@@ -112,6 +113,13 @@ helper_signal :: proc(child: ^Effect_Child, target: px.pid_t, signal: px.Signal)
 	why := px.errno() if result != .OK else px.Errno.NONE
 	when TEST_TRUST {helper_trace(child, "signal", i64(target), i64(signal), i64(why))}
 	if signal == .SIGCONT {return why == .NONE}
+	// A group consisting solely of a zombie can return EPERM on Darwin.
+	// Do not infer success. Keep the negative observation until a matching
+	// terminal wait and a distinct no-signal group absence check.
+	if target == -child.pid && child.pid > 1 && signal == .SIGKILL && why == .EPERM {
+		child.group_pending = true
+		return false
+	}
 	ok := why == .NONE || why == .ESRCH
 	child.signal_failed = child.signal_failed || !ok
 	return ok
@@ -253,6 +261,23 @@ helper_reap :: proc(child: ^Effect_Child) -> (end: c.int, confirmed: bool) {
 	return 0, false
 }
 
+// Once the exact leader is collected the identifier may be reused.
+// Signal zero only observes existence. Never retry an actual signal here.
+@(private = "file")
+helper_group_confirm :: proc(child: ^Effect_Child, pid: px.pid_t, reaped: bool) -> bool {
+	if !child.group_pending {return !child.signal_failed}
+	child.group_pending = false
+	absent := false
+	if reaped && pid > 1 && child.pid == 0 {
+		result := px.kill(-pid, .NONE)
+		why := px.errno() if result != .OK else px.Errno.NONE
+		when TEST_TRUST {helper_trace(child, "group-probe", i64(-pid), 0, i64(why))}
+		absent = why == .ESRCH
+	}
+	child.signal_failed = child.signal_failed || !absent
+	return !child.signal_failed
+}
+
 // Signal the original group while its unreaped leader still owns the ID.
 @(private)
 helper_stop :: proc(child: ^Effect_Child) -> (confirmed, closed, signaled: bool) {
@@ -278,8 +303,9 @@ helper_stop :: proc(child: ^Effect_Child) -> (confirmed, closed, signaled: bool)
 	helper_close(child, &child.send)
 	helper_close(child, &child.receive)
 	closed = !child.close_failed
-	signaled = !child.signal_failed
-	if child.pid > 1 {_, confirmed = helper_reap(child)} else {confirmed = !child.reap_unconfirmed}
+	pid := child.pid
+	if pid > 1 {_, confirmed = helper_reap(child)} else {confirmed = !child.reap_unconfirmed}
+	signaled = helper_group_confirm(child, pid, confirmed)
 	return
 }
 
@@ -309,8 +335,10 @@ helper_finish :: proc(child: ^Effect_Child) -> Status {
 		}
 		if info.si_pid == child.pid {
 			when TEST_TRUST {helper_trace(child, "observe", i64(child.pid), i64(info.si_pid))}
-			group := helper_signal(child, -child.pid, .SIGKILL)
+			pid := child.pid
+			_ = helper_signal(child, -pid, .SIGKILL)
 			end, reaped := helper_reap(child)
+			group := helper_group_confirm(child, pid, reaped)
 			return .Ok if reaped && end == 0 && group && effect_alive(child.started) else .Native
 		}
 		time.sleep(time.Millisecond)

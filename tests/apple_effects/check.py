@@ -495,6 +495,7 @@ def check_launch(c, decision):
         actual, sent, error, unused = take("signal")
         require((actual, sent, unused) == (target, signum, 0) and error in results,
                 f"unexpected signal {(actual, sent, error)}")
+        return error
 
     pid, flags, error, group = take("spawn")
     require(pid > 1 and (flags, error, group) == (0x408E, 0, pid), "expected a suspended private group spawn")
@@ -528,7 +529,7 @@ def check_launch(c, decision):
         else:
             signal_to(-pid, signal.SIGTERM, (0,))
             require(take("grace") == [300, 0, 0, 0], "resumed teardown omitted its TERM grace")
-        signal_to(-pid, signal.SIGKILL, (0, errno.ESRCH))
+        group_error = signal_to(-pid, signal.SIGKILL, (0, errno.ESRCH, errno.EPERM))
     else:
         resumes = [row for row in rows if row[:3] == ("signal", pid, signal.SIGCONT)]
         if decision == "resume":
@@ -536,7 +537,7 @@ def check_launch(c, decision):
                     take("signal") == [pid, signal.SIGCONT, errno.EPERM, 1], "expected a single failed resume")
         else:
             require(not resumes, "[apple_cleanup_resume] cleanup attempted SIGCONT on a rejected suspended leader")
-        signal_to(-pid, signal.SIGKILL, (0, errno.ESRCH))
+        group_error = signal_to(-pid, signal.SIGKILL, (0, errno.ESRCH, errno.EPERM))
         signal_to(pid, signal.SIGKILL, (0, errno.ESRCH))
         if decision == "peer-close":
             close_fd(peer_out)
@@ -565,7 +566,13 @@ def check_launch(c, decision):
 
     if decision == "interrupted-wait":
         require(interrupted >= 1, "interrupted wait control did not reach cleanup")
-    require(take("stop") == [int(decision != "lost-wait"), int(decision != "peer-close"), 1, 0]
+    group_confirmed = True
+    if group_error == errno.EPERM:
+        group_confirmed = decision != "lost-wait"
+        if group_confirmed:
+            require(take("group-probe") == [-pid, 0, errno.ESRCH, 0],
+                    "group denial was not resolved by terminal wait and proven absence")
+    require(take("stop") == [int(decision != "lost-wait"), int(decision != "peer-close"), int(group_confirmed), 0]
             and next(calls, None) is None,
             "unexpected cleanup outcome or repeated cleanup")
     entries = (c.fixture / "child.entry").read_text().splitlines()
