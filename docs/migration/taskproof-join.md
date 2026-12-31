@@ -60,7 +60,7 @@ The two opaque handles are zero-initialized caller storage. No global
 current transcript, optional host argument or unpaired Interrupt dispatch.
 
 ```odin
-// g, Darwin
+// g, Darwin, public within the test support package
 Input_Trace :: struct { inputs: []Input }
 Product :: struct { path: string, data: []byte, rows: []Host_Row }
 begin_emit :: proc(e: ^Emission, a: mem.Allocator) -> ([]Input_Trace, bool)
@@ -90,10 +90,43 @@ hashing and file closure. `consume` includes the exclusive marker and returns
 products in execution order with **original diagnostic** path, retained ITF
 and matched rows. Main parses only retained data, destroys each q.Trace
 after synchronous comparison and retains stream summaries. Keep
-`run_cli(args: []string) -> int` and its original usage. Stage the final
-main call against the declared guard signature with the guard owner when
-available. 2a can exercise the whole join independently using typed test
-rows without accepting an old two-field consumer as a paired result.
+`run_cli(args: []string) -> int` and its original usage.
+
+### Phase 2 handoff (P1-2)
+
+At reviewed revision 4a551820, R/main.odin:47–51 stores an integer row
+count, and :94–117 calls the three-argument Interrupt consumer.
+R/interrupt/trace_darwin.odin:119–139 opens a writer fixture without
+host rows. Neither a count nor a successful legacy replay proves a join.
+Keep the repair's exclusive owners and use these successive source states.
+
+1. **2a shared replay.** Put the five g procedures, both handle types,
+   Input_Trace, Product and all exposed record types in ordinary Darwin
+   sources under R/guardtrace. Export them to importing tests and replay
+   packages. A declaration confined to a test file or marked private
+   cannot serve those callers. Keep handle internals encapsulated by the
+   procedures. Exercise publication and exclusive consumption directly
+   with typed test rows. Remove main's interrupt import and three-argument
+   call together. Reject both Interrupt CLI forms with status 2 before
+   consumption or fixture setup while the comparator is unavailable.
+   Also reject .Interrupt in the old count-only dispatch permanently.
+   Keep History, Authority and vectors wired. No success summary for a
+   blocked invocation.
+2. **2b guard.** Replace the public check_trace signature and body together
+   inside R/interrupt. Require nonempty states, exactly one row per state
+   and matching indices and operations before opening a fixture. Exercise
+   the mandatory four-argument entry directly. Keep main disconnected
+   throughout the parallel 2b edits. No overload, default slice, fabricated
+   host, registration callback or build flag to bypass pairing.
+3. **Phase 2 integration after 2b, before paired acceptance or Stage 3.**
+   The same shared replay owner alone finishes R/main.odin and its tests.
+   Restore the import and replace both temporary CLI refusals with the
+   g.consume path. For each g.Product parse product.data and call
+   `interrupt.check_trace(product.path, &trace, product.rows, context.allocator)`.
+   Never route through the count-only Product. Preserve cleanup, stream
+   summaries and failure order. Require the coordinator's scoped package
+   and importer checks at each handoff and actual paired one and traces
+   at integration. Interim rejection proves no replay or mutation result.
 
 Each begin/consume failure returns nil,false and releases partial resources.
 Call the matching end even on failure. It checks remaining closes, clears
@@ -175,6 +208,32 @@ and run-1 digests alone cannot supply the missing old streams. No seed
 substitution, patched expectations or promotion of historical bytes.
 Current positive byte digests come exclusively from accepted producer
 receipts. Keep all original logs, alignment reports and provenance gaps.
+
+The inventories above define three separate limits. Count init as row 0.
+
+* **Positive.** A generic one has indices 0 through length minus one,
+  at most 60. A named witness requires its entire declared length even
+  when a difference is predicted early. For traces the exact totals
+  including random are History 1033/61185, Interrupt 1055/61403 and
+  Authority 1033/61367. Only Interrupt consumes host rows, one per state.
+* **Historical.** Authority inventory baseline.firstDifference and
+  regressions.full bind run-113 indices 0–60 to retained_run113_run-32.
+  Reproduce row 10 reply.disposition Observed versus Refused before
+  shrinking. The five mapped inputs above target stale_recovery_run-25
+  row 4, still unconfirmed. Interrupt inventory historical.idleInputPairing
+  and recordedFirstDifference require idle_run-2 indices 0–5, row 4
+  state.expiry 100000000 versus 99000000 ns and retention of row 5.
+  No minimized Interrupt length is established. Recover both original
+  executions and check the shortest legal subsequences against both
+  oracles independently. The two digest-only Interrupt streams each need
+  all 61 inputs including run-0 row 6 and run-1 row 17. Retain the full
+  old stream obligations. Missing numeric exits and identities remain
+  **no verdict**.
+* **Diagnostic.** R/corpus_darwin.odin:60,65,108 fixes late_run-8 at
+  18 rows, idle_fail_true_run-13 at 7 and lost_ack_run-19 at 10.
+  The respective first differences below at 5, 6 and 8 limit reporting
+  only. Preflight the entire selection and emit the entire required host
+  stream before comparison. A malformed suffix cannot earn a kill.
 
 For each child independently, preserve descriptor-relative inventory,
 no-follow directory and nonblocking regular-file reads, 1..1048576 bytes
@@ -654,10 +713,31 @@ only decoded inputs and prior native facts to select calls.
   Queued refresh at 49 gives 99, delivery at 0 gives 50 and delivery at
   49 gives 99. Do not advance progress. Observe committed attempts,
   entries, active pending result and pre-entry overtaken separately.
+* **Record probe (P1-1).** At 4a551820 W/service_darwin.odin:167–180,194–200
+  makes task_run_record and task_run_child file-private. W's sibling
+  test calls neither. For progress, nested and late require an active
+  guard, selector false and a nonempty .Running record. These exclude
+  selector, root terminal staging and unguarded writes. Use the exact
+  active branch at :176–178 in one private synchronous test helper.
+  Copy the record to local pending and return
+  `task_run_check_signal(run) && task_run_guard_check(run, record = &pending)`.
+  The signal helper at :144–148 is visible, the guard at
+  W/guard_darwin.odin:122–158 is package-private. Preserve short circuit,
+  default polling false and the real latch check before sampling.
+  Count entry once even if blocked. Keep pending and its backing bytes
+  alive through return. No new production visibility or claim of wrapper
+  coverage.
+  Match R/interrupt/drive_darwin.odin:27–30,71–73,204–218 on each side
+  independently. Use root session and PROGRESS for progress, root and
+  LATE for late. For nested first require successful public L.run_child
+  (L/task_run_darwin.odin:297) with prefix-child, root parent, workflow w
+  and the modeled instant, then target prefix-child with PROGRESS.
+  Preserve any child failure and never issue a record on failed setup.
+  Keep child creation separate from guard checkpoint counts.
 * I2–I3 use W/guard_darwin.odin task_run_guard_check(polling=true) for
-  sample, real forced checkpoint for entry/return, W/service_darwin.odin
-  task_run_record for nonempty progress and nested child after real
-  run_child, and W/data_darwin.odin task_run_selector_stop for selector.
+  sample, real task_run_checkpoint (:160–165) for forced entry/return,
+  the record probe above for progress and nested, and
+  W/data_darwin.odin:7–20 task_run_selector_stop for selector.
   Keep signal, TTL, heartbeat, ownership and sampler results separate.
   Use independent scripted wall and tick callbacks. Selector uses
   time.tick_since(run.renewed), renewal uses time.tick_now(), neither
@@ -724,7 +804,7 @@ only decoded inputs and prior native facts to select calls.
   substituting terminal policyWallUsage, changing writer time to raise
   elapsed alone, recomputing a cause from raw facts or zeroing stored.
   This join authorizes none of that outstanding work.
-* I4 late invokes the latched host record path and independently
+* I4 late invokes the same record probe on the retained latch and independently
   L.run_record with LATE on the same input. Host.status stays Interrupted
   on a latch. Writer requested, calls, disposition and refusal describe
   the direct attempt, other Writer fields inactive for the refused record.
@@ -864,6 +944,14 @@ late_run-8.itf.json row=5 field=reply.disposition expected=Refused actual=Checke
 idle_fail_true_run-13.itf.json row=6 field=state.outcome.state expected=failed actual=needsDecision
 lost_ack_run-19.itf.json row 8 field host.sinks expected 0 actual 1
 ```
+
+There is an open diagnostic conflict at 4a551820. T/controls.py:50–53,
+227–229,322–324 requires empty stdout and exactly one UTF-8 diagnostic
+line with the original path and final LF for mutant one. R/main.odin:113–116
+adds a replay-failed context line after a false comparator return.
+Preserve both requirements pending separate Stage 3 review. Capture
+complete streams and fail that control on any extra byte. Never strip
+context, accept a prefix or count an interim rejection as the prediction.
 
 Require clean 0, builds 0 and mutant 1 with the exact first difference
 and required native effect. Earlier differences, a second late refusal,
