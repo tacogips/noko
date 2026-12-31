@@ -106,6 +106,13 @@ observation_wait :: proc(sh: ^appshell.Shell, ref: appmodel.Run_Reference, acted
 		}
 		time.sleep(10 * time.Millisecond)
 	}
+	health, ready := appmodel.model_health(&sh.model, timeline_screen.ID)
+	fmt.eprintfln("Timeline timeout: ready=%v acted=%d after=%d failed=%v problem=%s",
+	               ready, health.acted, acted, health.failed, appmodel.problem_text(&health.problem))
+	if data, has := appmodel.model_data(&sh.model, timeline_screen.ID, timeline_screen.Data); has {
+		fmt.eprintfln("Timeline selection: run=%d instance=%d ticket=%d attempt=%d expected=%d",
+		               data.run, data.instance.session, data.output_ticket, data.attempt, attempt)
+	}
 	return nil, false
 }
 
