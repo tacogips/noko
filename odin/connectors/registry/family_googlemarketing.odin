@@ -20,6 +20,7 @@ googlemarketing_commands := [?]Social_Command{
 	{[]string{"capabilities"}, ""},
 	{[]string{"catalog"}, ""},
 	{[]string{"health"}, ""},
+	{[]string{"prepare-login"}, ""},
 	{[]string{"version"}, ""},
 }
 
@@ -30,6 +31,7 @@ googlemarketing_social := Social_Metadata{
 	guide = `Google Marketing provides Google Ads, AdSense, AdMob, Analytics Data and Search Console operations.
 Use auth login, status, refresh or logout with --account ALIAS and --role ROLE.
 The role selects the product, for example google-ads:reader or admob:reader.
+Use prepare-login --help to prepare a private login packet offline.
 Google sign-in uses a private owner policy and manual browser open.
 Ads requests need a separate developer-token alias with the same product role and provider identity.
 Use catalog or capabilities for local operation inventory. Health reports local availability.

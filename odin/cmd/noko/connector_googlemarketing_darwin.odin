@@ -20,7 +20,8 @@ googlemarketing_cli_register :: proc "contextless" () {
 googlemarketing_local_help :: proc(command: string) -> string {
 	switch command {
 	case "auth":
-		return social.Auth_Help + "Select PRODUCT:ROLE or use --product PRODUCT --role ROLE. Login accepts --no-browser. Read the owner-approved private input on stdin.\n"
+		return social.Auth_Help + "Select PRODUCT:ROLE or use --product PRODUCT --role ROLE. Login accepts --no-browser. Read the owner-approved private input on stdin. See prepare-login --help for offline packet preparation.\n"
+	case "prepare-login": return GOOGLEMARKETING_PREPARE_HELP
 	case "catalog", "capabilities":
 		return "catalog and capabilities list local Google Marketing operations and their availability.\n"
 	case "health":
@@ -30,6 +31,50 @@ googlemarketing_local_help :: proc(command: string) -> string {
 	}
 	return ""
 }
+
+@(private = "file")
+GOOGLEMARKETING_PREPARE_HELP :: `Prepare a private Google Marketing login packet offline.
+
+noko connector google-marketing prepare-login --check --read-grant approval.json --read-grant credential
+noko connector google-marketing prepare-login --read-grant approval.json --read-grant credential --create-grant login.packet
+noko connector google-marketing auth login --account mr --role google-ads:reader --no-browser < login.packet
+
+Work in a directory you own with mode 0700 and no ACL. Use the literal file
+names shown above. Each input must be an owner-only regular 0600 file with
+one link and no ACL. Check validates the would-be packet offline. Create
+repeats the checks and publishes a private file without replacing an entry.
+Both commands are silent on success. Separate login can contact Google.
+
+Write approval.json with every field shown here. This example uses synthetic
+identifiers. Select your account alias and qualified role explicitly and
+use the already verified provider subject and approved OAuth client ID.
+
+{
+  "version": 1, "approved": true, "owner": "local",
+  "account": "mr", "role": "google-ads:reader", "mode": "pkce",
+  "issuer": "https://accounts.google.com",
+  "subject": "synthetic-subject", "client": "synthetic-client",
+  "scopes": "https://www.googleapis.com/auth/adwords",
+  "rights": ["google-ads.agency-search"], "targets": ["123"], "roots": [""],
+  "limits": {"requestBytes": 262144, "responseBytes": 8388608,
+             "fileBytes": 0, "requests": 1, "seconds": 120}
+}
+
+Use pkce with the private Google OAuth client JSON in credential.
+Use bearer-import with four LF-terminated lines in credential: future Unix
+expiry, access token, optional refresh token and optional OAuth client
+secret. Keep empty optional lines. Both bearer modes need the exact profile
+scopes. For Ads, use a separate alias and approval in developer-import mode
+with empty scopes, expiry 0, the developer token and two empty optional
+lines. Match the bearer alias's Ads role, Google subject and client ID.
+
+Use the family --help --operations listing for exact rights and limits.
+Approve sorted, unique rights and targets. Every combination is approved.
+An explicit empty target covers account-wide listing or bearer effect
+receipt status where supported. Use a single empty root and zero file bytes.
+Keep files private through login and remove sensitive copies under your
+control when done. Redirect the regular packet file to login as shown.
+`
 
 @(private = "file")
 googlemarketing_help :: proc(args: []string) -> (int, bool) {
@@ -67,6 +112,12 @@ googlemarketing_cli :: proc(args: []string) -> (int, bool) {
 	if len(args) < 2 || args[0] != spec.FAMILY {return 2, true}
 	switch args[1] {
 	case "auth": return googlemarketing_auth(args[2:]), true
+	case "prepare-login":
+		switch marketing.prepare_login(args[2:], context.allocator) {
+		case .Ok: return 0, true
+		case .Usage: return service_error("noko: invalid Google Marketing prepare-login arguments\n", 2), true
+		case .Failed: return service_error("noko: Google Marketing login preparation failed. Inspect private files before retrying.\n", 1), true
+		}
 	case "catalog", "capabilities":
 		if len(args) == 2 || len(args) == 3 && args[2] == "list" {return googlemarketing_catalog(), true}
 		return 2, true

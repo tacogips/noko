@@ -24,17 +24,68 @@ replacement require a new approval for any pending effect.
 | Analytics Data | Reader | `analytics.readonly` under the Marketing profile |
 | Search Console | Reader | `webmasters.readonly` |
 
-Prepare the policy using `socialauth.policy_encode` with
-`googlemarketing.catalog`. Use owner `local`, issuer
-`https://accounts.google.com`, the verified Google subject and OAuth client
-ID, the product profile and origin, and only the approved operation IDs
-and exact targets. Rights and target arrays sort by name and value.
-Use a single empty root for operations without file access.
-Use the empty target for account-wide listing or private receipt status only
-when the owner approves that access. Removal requires the customer and the
-full resource name. Inspection binds both `siteUrl` and `inspectionUrl`.
-Set policy ceilings high enough for the requested row, including the
-256 KiB request cap, 8 MiB per response and 120-second operation deadline.
+### Prepare the private login file
+
+In a directory you own with mode 0700 and no ACL, put the reviewed decision
+in `approval.json` and the private client file or token import in `credential`.
+Use those exact names. Each input must be a regular 0600 file that you own,
+with one link and no ACL. Use a separate private directory per alias.
+
+```sh
+noko connector google-marketing prepare-login --check --read-grant approval.json --read-grant credential
+noko connector google-marketing prepare-login --read-grant approval.json --read-grant credential --create-grant login.packet
+noko connector google-marketing auth login --account mr --role google-ads:reader --no-browser < login.packet
+```
+
+Check validates the would-be packet offline. Create repeats the validation
+and publishes `login.packet` exclusively. Both are silent on success.
+Preparation installs no credentials and issues no grants. The separate login
+selects the approved alias and qualified role again and can contact Google.
+If preparation fails, inspect the files privately before retrying. Keep all
+three files private and remove sensitive copies under your control when done.
+
+The example uses synthetic identifiers. Supply the provider subject and OAuth
+client ID you have already verified and approved.
+
+```json
+{
+  "version": 1,
+  "approved": true,
+  "owner": "local",
+  "account": "mr",
+  "role": "google-ads:reader",
+  "mode": "pkce",
+  "issuer": "https://accounts.google.com",
+  "subject": "synthetic-subject",
+  "client": "synthetic-client",
+  "scopes": "https://www.googleapis.com/auth/adwords",
+  "rights": ["google-ads.agency-search"],
+  "targets": ["123"],
+  "roots": [""],
+  "limits": {
+    "requestBytes": 262144,
+    "responseBytes": 8388608,
+    "fileBytes": 0,
+    "requests": 1,
+    "seconds": 120
+  }
+}
+```
+
+Choose `pkce` for Google OAuth client JSON, `bearer-import` for a bearer
+token import, or `developer-import` for a separate Ads developer token.
+In either import mode, `credential` holds the four LF-terminated fields
+described below. Bearer modes use the exact scope set for the selected
+profile. The Ads developer token uses empty scopes.
+
+Use the operation names from `--help --operations`. List rights and exact
+targets in sorted order with no duplicates. The approval covers every
+combination. An explicit empty target covers account-wide listing or bearer
+receipt status where supported. Use a single empty root and zero file bytes.
+Removal requires the customer and full resource name. Inspection binds both
+`siteUrl` and `inspectionUrl`. Cover each row's ceilings, including the
+256 KiB request cap, 8 MiB response cap, 120-second deadline and three
+requests for a manager link.
 
 Ads requires the bearer alias plus one independently provisioned
 developer-token alias for the same Ads role, OAuth client and Google subject.
