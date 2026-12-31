@@ -1,6 +1,7 @@
 package googlemarketing_fixture
 
 import "core:fmt"
+import "core:net"
 import "core:os"
 import "core:slice"
 import "core:strconv"
@@ -20,6 +21,10 @@ import cert "core:crypto/cert_store"
 
 BEARER :: "synthetic-marketing-bearer"
 DEVELOPER :: "synthetic-marketing-developer"
+PREPARED_CLIENT :: "synthetic-prepare-client"
+PREPARED_CODE :: "synthetic-prepare-code"
+ADS_SCOPE :: "https://www.googleapis.com/auth/adwords"
+OAUTH_HOST :: "oauth2.googleapis.com"
 
 Fixture :: struct {
 	now: i64,
@@ -44,6 +49,110 @@ verify :: proc(_: rawptr, expected: soc.Identity, kind: soc.Credential_Kind, tok
 	case .Invalid, .OAuth1, .Application, .Webhook_Secret, .Signing_Secret: return false
 	}
 	return false
+}
+
+Manual_Browser :: struct {
+	now: i64,
+	bad_state, prompt, presented, invalid, connected: bool,
+	socket: net.TCP_Socket,
+}
+
+query_value :: proc(data, name: string) -> string {
+	rest := data
+	for rest != "" {
+		part, _, tail := strings.partition(rest, "&")
+		key, _, value := strings.partition(part, "=")
+		if key == name {
+			text, decoded := net.percent_decode(value, context.temp_allocator)
+			return text if decoded else ""
+		}
+		rest = tail
+	}
+	return ""
+}
+
+// Consume the production manual presentation in memory. Only the numeric
+// loopback redirect receives a request. No browser is opened.
+manual_callback :: proc(ctx: rawptr, line: string) {
+	browser := (^Manual_Browser)(ctx)
+	AUTH_PREFIX :: "https://accounts.google.com/o/oauth2/v2/auth?"
+	REDIRECT_PREFIX :: "http://127.0.0.1:"
+	if line == "Open this address in a browser to sign in:" {browser.prompt = true; return}
+	if !strings.has_prefix(line, AUTH_PREFIX) {return}
+	if browser.presented || !browser.prompt {browser.invalid = true; return}
+	browser.presented = true
+	browser.invalid = true
+	query := line[len(AUTH_PREFIX):]
+	state := query_value(query, "state")
+	redirect := query_value(query, "redirect_uri")
+	if !strings.has_prefix(redirect, REDIRECT_PREFIX) || len(state) != 43 ||
+	   query_value(query, "client_id") != PREPARED_CLIENT || query_value(query, "scope") != ADS_SCOPE ||
+	   query_value(query, "response_type") != "code" || query_value(query, "code_challenge_method") != "S256" ||
+	   len(query_value(query, "code_challenge")) != 43 {return}
+	port, _, path := strings.partition(redirect[len(REDIRECT_PREFIX):], "/")
+	n, parsed := strconv.parse_int(port, 10)
+	if !parsed || n < 1 || n > 65535 || path != "" {return}
+	socket, err := net.dial_tcp(net.Endpoint{address = net.IP4_Loopback, port = n})
+	if err != nil {return}
+	browser.socket, browser.connected = socket, true
+	answer_state := state if !browser.bad_state else "incorrect-state"
+	request := fmt.tprintf("GET /?state=%s&code=%s HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", answer_state, PREPARED_CODE)
+	bytes := transmute([]u8)request
+	for len(bytes) > 0 {
+		written, failed := net.send_tcp(socket, bytes)
+		if failed != nil || written <= 0 || written > len(bytes) {return}
+		bytes = bytes[written:]
+	}
+	browser.invalid = false
+}
+
+auth_fixture :: proc(f: ^Fixture, home, pem, port: string, args: []string, deadline: time.Tick) -> bool {
+	normalized_parts: [5]string
+	role: [64]u8
+	normalized, command, parsed := marketing.auth_args(args, &normalized_parts, &role)
+	if !parsed || command.verb == .Help {return false}
+	n, numbered := strconv.parse_int(port, 10)
+	if !numbered || n < 1 || n > 65535 {return false}
+	ca, read := os.read_entire_file(pem, context.allocator)
+	if read != nil {return false}
+	defer delete(ca)
+	roots: cert.Store
+	cert.init(&roots)
+	defer cert.destroy(&roots)
+	if cert.append_pem(&roots, ca) != nil {return false}
+	hosts := [1]string{OAUTH_HOST}
+	grants := [1]transport.Test_Grant{{host = OAUTH_HOST, address = {127,0,0,1}, port = u16(n)}}
+	peer := transport.Test_Setup{grants = grants[:], roots = &roots,
+		resolve = proc(_: rawptr, _: string, _: []transport.Address) -> int {return 0}}
+	browser := Manual_Browser{now = f.now, bad_state = f.cut == "bad-state"}
+	defer if browser.connected {net.close(browser.socket)}
+	auth_deadline := time.tick_add(time.tick_now(), 2*time.Second) if browser.bad_state else deadline
+	gate := soc.Gate{f, alive, alive, auth_deadline}
+	cancel: transport.Cancel
+	host: marketing.Native_Host
+	if !marketing.open_host(&host, home, command.verb == .Login, false, false, gate, &cancel, context.allocator) {
+		_ = marketing.close_host(&host)
+		return false
+	}
+	// The host borrows the CA, peer, cancellation flag, and manual browser
+	// through this synchronous call. The native provider keeps all its checks.
+	host.client_open = transport.client_open(&host.client, {hosts = hosts[:], test = &peer}) == .None
+	if !host.client_open {
+		_ = marketing.close_host(&host)
+		return false
+	}
+	host.google_env.client = &host.client
+	host.google_env.ctx = &browser
+	host.google_env.say = manual_callback
+	host.google_env.open = proc(_: rawptr, _: string) -> bool {return false}
+	host.google_env.now = proc(ctx: rawptr) -> i64 {return (^Manual_Browser)(ctx).now}
+	host.accounts.now, host.accounts.clock_ctx = clock, f
+	out: [1024]u8
+	code, length := soc.run_auth(&host.accounts, .Google_Marketing, normalized, out[:], marketing.private_login, &host)
+	closed := marketing.close_host(&host)
+	if !closed || browser.invalid {return false}
+	fmt.printf("%d %v\n", code, browser.presented)
+	return intent.write_all(posix.FD(1), out[:length])
 }
 
 seed :: proc(env: ^soc.Env, profile: soc.Profile, alias: string, kind: soc.Credential_Kind) {
@@ -86,6 +195,12 @@ main :: proc() {
 	if f.cut == "rollback" {f.now = 999}
 	deadline := time.tick_add(time.tick_now(), 12*time.Second)
 	mode := os.args[5]
+	if mode == "auth" {
+		if !auth_fixture(&f, os.args[1], os.args[2], os.args[3], os.args[6:], deadline) {
+			die("offline Google Marketing auth fixture failed")
+		}
+		return
+	}
 	production_seed := mode == "seed-native"
 	suffix := "/.noko/nokoapp/credentials" if production_seed else "/accounts"
 	credentials, allocated := strings.concatenate({os.args[1], suffix})

@@ -11,6 +11,13 @@ import ssl
 import subprocess
 import tempfile
 from threading import Thread
+from urllib.parse import parse_qs, urlsplit
+
+from prepare_fixture import (
+    ACCESS, CLIENT, CLIENT_PRIVATE, CODE, ISSUER, NEXT_REFRESH, REFRESH, ROLE,
+    ROTATED, SCOPE, SUBJECT, assert_private_output, client_file, decision,
+    import_file, legacy_packet, write_private,
+)
 
 
 ADS = "googleads.googleapis.com"
@@ -19,6 +26,7 @@ MOB = "admob.googleapis.com"
 DATA = "analyticsdata.googleapis.com"
 WEBMASTERS = "www.googleapis.com"
 INSPECT = "searchconsole.googleapis.com"
+OAUTH = "oauth2.googleapis.com"
 
 CAMPAIGN = "google-ads.campaigns.create"
 LINK = "google-ads.manager-links.link"
@@ -93,6 +101,105 @@ def exchange(method, host, target, body=None, customer=None):
         "synthetic-marketing-developer" if host == ADS else None,
         customer,
     )
+
+
+def auth_journey(driver, root, ca, server):
+    home = root / "auth"
+    home.mkdir(mode=0o700)
+    env = {"HOME": str(home), "PATH": "/usr/bin:/bin", "LC_ALL": "C"}
+    env.update({name: str(home) for name in ("TMPDIR", "TMP", "TEMP")})
+    pkce = home / "pkce.packet"
+    write_private(pkce, legacy_packet(decision("pkce", "pkce-reader"), client_file()))
+    imported = home / "import.packet"
+    write_private(imported, legacy_packet(decision("bearer-import", "import-reader"),
+                                         import_file(1120, ACCESS, REFRESH, CLIENT_PRIVATE)))
+
+    def token(access, refresh):
+        return reply({"access_token": access, "refresh_token": refresh, "expires_in": 120, "scope": SCOPE})
+
+    def identity(**overrides):
+        return reply(dict({"sub": SUBJECT, "aud": CLIENT, "scope": SCOPE,
+                           "iss": ISSUER, "exp": "9900"}, **overrides))
+
+    def run(verb, *, status, exchanges=(), packet=None, fault="none", account="pkce-reader",
+            presented=False, code=0, no_browser=False):
+        # The parent social gate supplies the loopback-only Seatbelt profile.
+        # The driver pins the OAuth host to this private TLS peer.
+        assert not server.seen and not server.replies
+        server.replies.extend(response for _, _, response in exchanges)
+        args = [driver, home, ca, str(server.server_port), fault, "auth",
+                verb, "--account", account, "--role", ROLE]
+        if no_browser:
+            args.append("--no-browser")
+        try:
+            if packet is None:
+                proc = subprocess.run(args, stdin=subprocess.DEVNULL, cwd=home, env=env, capture_output=True, timeout=15)
+            else:
+                with packet.open("rb") as source:
+                    proc = subprocess.run(args, stdin=source, cwd=home, env=env, capture_output=True, timeout=15)
+        except subprocess.TimeoutExpired:
+            raise AssertionError("offline Google Marketing auth driver timed out") from None
+        assert_private_output(proc.stdout, proc.stderr)
+        assert proc.returncode == 0 and not proc.stderr, "offline auth fixture child failed"
+        expected = f"{code} {str(presented).lower()}\n".encode() + status
+        assert proc.stdout == expected, "unexpected offline auth exit, presentation or public status"
+        assert len(server.seen) == len(exchanges) and not server.replies, "unexpected OAuth exchange count"
+        for observed, (target, expected_form, _) in zip(server.seen, exchanges, strict=True):
+            method, host, path, body, authorization, developer, customer = observed
+            assert (method, host, path, authorization, developer, customer) == (
+                "POST", OAUTH, target, None, None, None,
+            ), "unexpected OAuth request route or credential headers"
+            try:
+                form = parse_qs(body.decode("ascii"), strict_parsing=True, keep_blank_values=True)
+                if expected_form.get("grant_type") == "authorization_code":
+                    verifier, = form.pop("code_verifier")
+                    redirect, = form.pop("redirect_uri")
+                    uri = urlsplit(redirect)
+                    assert (uri.scheme, uri.hostname, uri.path, uri.query, uri.fragment) == (
+                        "http", "127.0.0.1", "/", "", "",
+                    ) and uri.port is not None, "unexpected PKCE redirect"
+                    assert len(verifier) == 43 and all(c.isalnum() or c in "-_" for c in verifier), (
+                        "unexpected PKCE verifier"
+                    )
+            except (KeyError, ValueError):
+                raise AssertionError("invalid OAuth request form") from None
+            assert form == {key: [value] for key, value in expected_form.items()}, "unexpected OAuth request form"
+        server.seen.clear()
+
+    exchange_code = {"grant_type": "authorization_code", "code": CODE,
+                     "client_id": CLIENT, "client_secret": CLIENT_PRIVATE}
+    def sign_in(observed_identity):
+        return (("/token", exchange_code, token(ACCESS, REFRESH)),
+                ("/tokeninfo", {"access_token": ACCESS}, observed_identity))
+
+    def rotate(key, access, next_key):
+        form = {"grant_type": "refresh_token", "refresh_token": key,
+                "client_id": CLIENT, "client_secret": CLIENT_PRIVATE}
+        return (("/token", form, token(access, next_key)),
+                ("/tokeninfo", {"access_token": access}, identity()))
+
+    run("login", packet=pkce, fault="bad-state", code=1, status=b"conflict\n", presented=True)
+    run("status", code=1, status=b"absent\n")
+    for wrong in ({"sub": "foreign-subject"}, {"aud": "foreign-client"},
+                  {"scope": SCOPE + " extra"}, {"iss": "https://fixture.test"}, {"exp": "1119"}):
+        run("login", packet=pkce, exchanges=sign_in(identity(**wrong)), code=1,
+            status=b"conflict\n", presented=True, no_browser=True)
+        run("status", code=1, status=b"absent\n")
+    # Both login spellings use manual presentation. Status only reopens local state.
+    run("login", packet=pkce, exchanges=sign_in(identity()), status=b"ok\n", presented=True)
+    run("status", status=b"active\n")
+    run("refresh", exchanges=rotate(REFRESH, ROTATED, NEXT_REFRESH), status=b"ok\n")
+    run("login", packet=pkce, exchanges=sign_in(identity(sub="foreign-subject")),
+        code=1, status=b"conflict\n", presented=True, no_browser=True)
+    run("refresh", exchanges=rotate(NEXT_REFRESH, ROTATED, NEXT_REFRESH), status=b"ok\n")
+    run("status", status=b"active\n")
+    run("logout", status=b"ok\n")
+    run("status", status=b"revoked\n")
+    run("login", packet=imported, account="import-reader", status=b"ok\n",
+        exchanges=(("/tokeninfo", {"access_token": ACCESS}, identity()),))
+    run("status", account="import-reader", status=b"active\n")
+    run("logout", account="import-reader", status=b"ok\n")
+    run("status", account="import-reader", status=b"revoked\n")
 
 
 def probe(driver, directory, ca, server):
@@ -339,7 +446,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="googlemarketing-", dir=args.work_root.resolve()) as private:
         root = Path(private).resolve()
         ca, key = root / "fixture.pem", root / "fixture.key"
-        names = ",".join("DNS:" + host for host in (ADS, SENSE, MOB, DATA, WEBMASTERS, INSPECT))
+        names = ",".join("DNS:" + host for host in (ADS, SENSE, MOB, DATA, WEBMASTERS, INSPECT, OAUTH))
         subprocess.run(
             ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
              "-subj", "/CN=offline-google-marketing", "-addext", f"subjectAltName={names}",
@@ -354,6 +461,7 @@ def main():
             worker.start()
             try:
                 probe(args.driver.resolve(), root, ca, server)
+                auth_journey(args.driver.resolve(), root, ca, server)
             finally:
                 server.shutdown()
                 worker.join(timeout=15)
