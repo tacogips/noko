@@ -1,0 +1,1225 @@
+#+build darwin
+package desktopjobs
+
+import "core:bytes"
+import "core:crypto/sha2"
+import "core:fmt"
+import "core:mem/virtual"
+import "core:os"
+import "core:sys/posix"
+import "core:testing"
+import "core:thread"
+import app "../appmodel"
+import as "../appservice"
+import x "../instanceexecution"
+import local "../instanceexecution/local"
+import host "../instancehost"
+import ins "../instances"
+import rh "../runhost"
+import wh "../workerhost"
+
+#assert(wh.DESKTOP_SLOTS == 3)
+#assert(MAX_LIFETIME_MS == 86401000)
+#assert(STOP_TERM_MS == 1000 && STOP_KILL_MS == 1900)
+
+@(private = "file")
+Identity :: "handoff"
+@(private = "file")
+Plan_A :: `{"format":"noko-local-v1","id":"report","entryStepId":"s","nodes":[{"id":"n","kind":"literal","text":"private A"}],"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}`
+@(private = "file")
+Plan_B :: `{"format":"noko-local-v1","id":"report","entryStepId":"s","nodes":[{"id":"n","kind":"literal","text":"private B"}],"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}`
+
+@(private = "file")
+Cut :: enum {
+	round_trip_run, prepared_loss_run, start_loss_run, stopped_buffer_run, expiry_run,
+	broken_prepare_run, broken_reserved_run, prepared_rename_cut_run, confirmed_rename_cut_run,
+	stale_receipt_run, owner_loss_run, intent_only_run, busy_lifetime_run, wrong_birth_run,
+	wrong_pin_run, damaged_run, uncertain_run, generation_run, serial_run, peer_ack_run,
+	spawn_peer_mode_run, spawn_peer_before_generation_run, full_run, untargeted_block_run,
+	competing_reserve_run, offer_run, reload_run, catalog_run, timer, duration, workerhost,
+}
+
+@(private = "file")
+Sync_Event :: struct {
+	slot: u8,
+	phase: wh.Desktop_Slot_Phase,
+	stage: wh.Desktop_Sync_Stage,
+	read: wh.Desktop_Slot_Read,
+	disk, saved: wh.Desktop_Slot_Phase,
+}
+@(private = "file")
+Ack_Event :: struct {
+	slot: u8,
+	phase: wh.Desktop_Phase,
+	sent: bool,
+	disk, saved: wh.Desktop_Slot_Phase,
+}
+
+@(private = "file")
+Witness :: struct {
+	t: ^testing.T,
+	cut: Cut,
+	step: int,
+	home: string,
+	path, root_path, plan_a, plan_b: [posix.PATH_MAX]u8,
+	owner: ^as.Desktop_Owner,
+	activation: ^thread.Thread,
+	activation_result: string,
+	resources: as.Desktop_Launch_Owner,
+	stamp: app.Desktop_Stamp,
+	table: ^Jobs,
+	target: local.Target,
+	key: app.Desktop_Key,
+	pin: ins.Root_Pin,
+	duration: u64,
+	replacement: app.Desktop_Digests,
+	verifies, starts: int,
+	break_write: wh.Desktop_Slot_Phase,
+	moved, fsync_cut, fsync_restored: bool,
+	pipe: [2]posix.FD,
+	events: [64]Sync_Event,
+	events_n: int,
+	acks: [16]Ack_Event,
+	acks_n: int,
+}
+
+@(private = "file")
+eq :: proc(f: ^Witness, field: string, want, got: $T, loc := #caller_location) -> bool {
+	buf: [128]u8
+	path := fmt.bprintf(buf[:], ".riela/evidence/traces/named/%v.itf.json", f.cut)
+	if f.cut == .timer || f.cut == .workerhost || f.cut == .duration {path = #file}
+	return testing.expectf(f.t, want == got, "%s case %v step %d field %s expected %v actual %v",
+		path, f.cut, f.step, field, want, got, loc = loc)
+}
+
+@(private = "file")
+flag :: proc(f: ^Witness, name: string) -> bool {
+	buf: [posix.PATH_MAX]u8
+	return os.exists(fmt.bprintf(buf[:], "%s/%s", f.home, name))
+}
+
+@(private = "file")
+arm :: proc(f: ^Witness, name: string) -> bool {
+	buf: [posix.PATH_MAX]u8
+	return eq(f, name, os.Error(nil), os.write_entire_file(
+		fmt.bprintf(buf[:], "%s/hold-%s", f.home, name), "", {.Read_User, .Write_User}))
+}
+
+@(private = "file")
+release :: proc(f: ^Witness, name: string) -> bool {
+	buf: [posix.PATH_MAX]u8
+	return eq(f, name, os.Error(nil), os.remove(fmt.bprintf(buf[:], "%s/hold-%s", f.home, name)))
+}
+
+@(private = "file")
+wait_flag :: proc(f: ^Witness, name: string) -> bool {
+	f.step += 1
+	start := wh.now_ms()
+	for !flag(f, name) && wh.now_ms() - start < 3000 {wh.desktop_sleep()}
+	return eq(f, name, true, flag(f, name))
+}
+
+@(private = "file")
+activate :: proc(f: ^Witness) {
+	service := as.desktop_owner_service(f.owner)
+	f.activation_result = service.run(service.data, service.signal)
+}
+
+@(private = "file")
+observe_authority :: proc(user: rawptr) -> app.Desktop_Stamp {
+	return as.desktop_owner_observe((^Witness)(user).owner)
+}
+
+@(private = "file")
+verify_admission :: proc(user: rawptr, ad: app.Desktop_Admission) -> (Reviewed, bool) {
+	f := (^Witness)(user)
+	f.verifies += 1
+	return {deadline_ms = f.duration, replacement = f.replacement}, ad.key.stamp == f.stamp
+}
+
+@(private = "file")
+record_path :: proc(f: ^Witness, i: u8, buf: []u8) -> string {
+	return fmt.bprintf(buf, "%s/.noko/nokoapp/run/desktop-%d.record", f.home, i)
+}
+
+@(private = "file")
+slot_sync :: proc(user: rawptr, i: u8, phase: wh.Desktop_Slot_Phase, stage: wh.Desktop_Sync_Stage) {
+	f := (^Witness)(user)
+	disk, status := wh.desktop_slot_read(f.resources.run_fd, i)
+	if f.events_n < len(f.events) {
+		f.events[f.events_n] = {i, phase, stage, status, disk.phase, f.table.slots[i].saved.phase}
+	}
+	f.events_n += 1
+	if phase == f.break_write && phase == .Confirmed {
+		// Keep an independent directory descriptor for observation. Redirect
+		// only the service descriptor for the single real fsync call.
+		if stage == .Before_Directory_Sync {
+			f.fsync_cut = posix.dup2(f.pipe[0], posix.FD(f.table.dir)) == posix.FD(f.table.dir)
+		}
+		if stage == .After_Directory_Sync {
+			f.fsync_restored = posix.dup2(posix.FD(f.resources.run_fd), posix.FD(f.table.dir)) == posix.FD(f.table.dir) &&
+				posix.fcntl(posix.FD(f.table.dir), .SETFD, i32(1)) == 0
+		}
+	} else if phase == f.break_write && stage == .After_File_Sync {
+		buf, hold: [posix.PATH_MAX]u8
+		f.moved = os.rename(record_path(f, i, buf[:]), fmt.bprintf(hold[:], "%s/predecessor", f.home)) == nil
+	}
+}
+
+@(private = "file")
+slot_ack :: proc(user: rawptr, i: u8, phase: wh.Desktop_Phase, sent: bool) {
+	f := (^Witness)(user)
+	disk, _ := wh.desktop_slot_read(f.resources.run_fd, i)
+	if f.acks_n < len(f.acks) {
+		f.acks[f.acks_n] = {i, phase, sent, disk.phase, f.table.slots[i].saved.phase}
+	}
+	f.acks_n += 1
+}
+
+@(private = "file")
+read_instance :: proc(user: rawptr, view: ^ins.Key_View) -> ins.Change {
+	b := (^app.Desktop_Instance)(user)
+	if view.live {
+		b.revision = view.row.revision
+		b.birth = {view.row.binding.revision, view.row.binding.instance}
+		b.digests = {view.selection.digests.revision, view.selection.digests.instance}
+		b.selected, b.selection_revision = view.selection.present, view.selection.revision
+	}
+	return {}
+}
+
+@(private = "file")
+refresh :: proc(f: ^Witness) -> bool {
+	err := ins.execution_transact(local.target_of(&f.target), Identity, false, &f.pin, &f.target.binding, read_instance)
+	f.target.binding.root = {f.pin.device, f.pin.inode}
+	return eq(f, "store.read", ins.Error.None, err) && eq(f, "store.revision", u64(1), f.target.binding.revision)
+}
+
+@(private = "file")
+initialize :: proc(f: ^Witness) -> bool {
+	base := posix.getenv("TMPDIR")
+	resolved: [posix.PATH_MAX]u8
+	if !eq(f, "scratch.realpath", true, base != nil && posix.realpath(base, raw_data(resolved[:])) != nil) {return false}
+	parent := string(cstring(raw_data(resolved[:])))
+	suffix :: "/deskproof-handoff.XXXXXX"
+	if !eq(f, "scratch.length", true, len(parent) > 0 && len(parent) + 100 < len(f.path)) {return false}
+	path := fmt.bprintf(f.path[:], "%s%s", parent, suffix)
+	if !eq(f, "scratch.create", true, posix.mkdtemp(raw_data(f.path[:])) != nil) {return false}
+	f.home = path
+	election: as.Desktop_Election
+	f.owner, election = as.desktop_owner_open(f.home, context.allocator)
+	if !eq(f, "owner.election", as.Desktop_Election.Elected, election) {return false}
+	f.stamp = as.desktop_owner_observe(f.owner)
+	var_ok: bool
+	f.resources, var_ok = as.desktop_owner_resources(f.owner)
+	if !eq(f, "owner.resources", true, var_ok) {return false}
+
+	// lifetime: the activation worker only reads the elected owner and writes
+	// its result. The case owner stops and joins it before either can expire.
+	as.desktop_owner_attached(f.owner, true)
+	f.activation = thread.create_and_start_with_poly_data(f, activate)
+	if !eq(f, "owner.activation", true, f.activation != nil) {return false}
+	at := wh.now_ms()
+	for !as.desktop_child_owner_live(f.home, f.stamp, f.resources.incarnation) && wh.now_ms() - at < 3000 {
+		wh.desktop_sleep()
+	}
+	if !eq(f, "owner.ready", true, as.desktop_child_owner_live(f.home, f.stamp, f.resources.incarnation)) {return false}
+	f.table, var_ok = open(f.home, f.resources.run_fd, f.resources.lock_fd,
+		{user = f, observe = observe_authority, verify = verify_admission, incarnation = f.resources.incarnation},
+		context.allocator, {user = f, sync = slot_sync, ack = slot_ack})
+	if !eq(f, "jobs.open.pinned_companion", true, var_ok) {return false}
+	if !eq(f, "jobs.init.snapshot", [3]Observation{}, snapshot(f.table, f.stamp)) {return false}
+	for i in 0 ..< wh.DESKTOP_SLOTS {
+		slot_recover(f.table, i, true)
+		if !check_disk(f, i, .Idle, 0) || !check_sync(f, i*4, i, .Idle, .Invalid, .Missing) {return false}
+	}
+	f.table.ready = true // Synchronous service turns own the same slots and mutex.
+	f.target.home = f.home
+	f.target.root = instance_root(f.home, f.root_path[:])
+	f.target.binding.profile, _ = app.desktop_text(string(f.stamp.profile[:f.stamp.profile_n]))
+	f.target.binding.identity, _ = app.desktop_text(Identity)
+	f.target.binding.scope = .User
+	a := fmt.bprintf(f.plan_a[:], "%s/a.json", f.home)
+	b := fmt.bprintf(f.plan_b[:], "%s/b.json", f.home)
+	if !eq(f, "store.mkdir", os.Error(nil), os.make_directory(f.target.root, {.Read_User, .Write_User, .Execute_User})) ||
+	   !eq(f, "store.plan_a", os.Error(nil), os.write_entire_file(a, Plan_A, {.Read_User, .Write_User})) ||
+	   !eq(f, "store.plan_b", os.Error(nil), os.write_entire_file(b, Plan_B, {.Read_User, .Write_User})) {return false}
+	r := ins.execute(local.target_of(&f.target), {verb = .Create, identity = Identity, workflow = "report",
+		display_name = "Handoff witness", definition = a})
+	defer ins.result_release(&r)
+	if !eq(f, "store.create", ins.Error.None, r.error) || !refresh(f) {return false}
+	tail: [40]string
+	digits: [24]u8
+	args := local.command_tail(&f.target, .Instance_Reload, {a}, &tail, &digits)
+	review: local.Review
+	if !eq(f, "store.select.preview", "", local.preview(f.target, .Instance_Reload, {a}, args, &review)) ||
+	   !eq(f, "store.select.write", "", local.reload_desktop(f.target, args, a, &review.choice, f, always)) ||
+	   !refresh(f) {return false}
+	f.duration = 1000 if f.cut == .expiry_run else 15000
+	f.key = {stamp = f.stamp, section_generation = 1, target = 1, expected_revision = 1}
+	return check_store(f, 1, 0) &&
+		eq(f, "init.last_ticket", u64(0), f.table.last_ticket) && eq(f, "init.ack_count", 0, f.acks_n) &&
+		eq(f, "init.offer", Offer_View{}, offer_snapshot(f.table, f.stamp)) &&
+		eq(f, "init.offer_serial", u64(0), f.table.offer_serial) &&
+		eq(f, "init.snapshot", [3]Observation{}, snapshot(f.table, f.stamp))
+}
+
+@(private = "file")
+always :: proc(_: rawptr) -> bool {return true}
+
+@(private = "file")
+cleanup :: proc(f: ^Witness) {
+	if f.table != nil {
+		for &slot in f.table.slots {
+			_ = eq(f, "cleanup.channel", true, wh.desktop_channel_close(&slot.channel))
+			if slot.pid > 1 && !slot.uncertain {
+				// Only signal a child for which wait still proves ownership.
+				state, _ := wh.desktop_wait(slot.pid)
+				if state == .Running {
+					_ = eq(f, "cleanup.signal", true, wh.desktop_signal(slot.pid, true))
+					status: i32
+					for {
+						got := posix.waitpid(posix.pid_t(slot.pid), &status, {})
+						if got < 0 && posix.errno() == .EINTR {continue}
+						_ = eq(f, "cleanup.wait", slot.pid, i32(got))
+						break
+					}
+				}
+			}
+		}
+		for &pending in f.table.pending {_ = eq(f, "cleanup.pending", true, pending_clear(&pending, context.allocator))}
+		_ = eq(f, "cleanup.jobs", true, destroy(f.table))
+	}
+	if f.owner != nil {
+		as.desktop_owner_stop(f.owner)
+		if f.activation != nil {
+			thread.destroy(f.activation)
+			_ = eq(f, "cleanup.activation", "", f.activation_result)
+		}
+		_ = eq(f, "cleanup.owner", true, as.desktop_owner_close(f.owner))
+	}
+	if f.home != "" {_ = eq(f, "cleanup.home", os.Error(nil), os.remove_all(f.home))}
+}
+
+@(private = "file")
+Store_View :: struct {
+	next: u64,
+	count: int,
+	row: x.Record,
+	retired: bool,
+	selection: x.Selection,
+}
+
+@(private = "file")
+read_store :: proc(user: rawptr, view: ^ins.Key_View) -> ins.Change {
+	a := (^Store_View)(user)
+	a.next, a.count, a.selection = view.next, len(view.history), view.selection
+	if a.count > 0 {a.row, a.retired = view.history[a.count-1].record, view.history[a.count-1].retired}
+	return {}
+}
+
+@(private = "file")
+check_store :: proc(f: ^Witness, next: u64, count: int, phase: x.Phase = .Starting, retired := false,
+	selection: app.Desktop_Digests = {}) -> bool {
+	a: Store_View
+	err := ins.execution_transact(local.target_of(&f.target), Identity, false, &f.pin, &a, read_store)
+	b := &f.target.binding
+	digests := b.digests if selection == {} else selection
+	row := x.Record{session = next - 1, revision = b.revision, phase = phase,
+		selected = {b.digests.revision, b.digests.instance}} if count > 0 else {}
+	return eq(f, "store.read", ins.Error.None, err) &&
+		eq(f, "store.next", next, a.next) && eq(f, "store.count", count, a.count) &&
+		eq(f, "store.retired", retired, a.retired) && eq(f, "store.last_row", row, a.row) &&
+		eq(f, "store.selection", x.Selection{true, b.revision, {digests.revision, digests.instance}}, a.selection)
+}
+
+@(private = "file")
+seal :: proc(record: ^wh.Desktop_Slot_Record) {
+	raw := (cast(^[size_of(wh.Desktop_Slot_Record)]u8)record)[:offset_of(wh.Desktop_Slot_Record, checksum)]
+	h: sha2.Context_256
+	sha2.init_256(&h)
+	sha2.update(&h, raw)
+	sha2.final(&h, record.checksum[:])
+}
+
+@(private = "file")
+check_disk :: proc(f: ^Witness, i: int, phase: wh.Desktop_Slot_Phase, generation: u64,
+	check_saved := true) -> bool {
+	s := &f.table.slots[i]
+	buf: [40]u8
+	fd, _ := wh.desktop_slot_open(f.table.dir, u8(i), false)
+	if !eq(f, "slot.lifetime.open", true, fd >= 0) {return false}
+	pin, pinned := wh.desktop_file_at(f.table.dir, wh.desktop_slot_name(u8(i), "lock", &buf), fd)
+	closed := posix.close(posix.FD(fd))
+	if !eq(f, "slot.lifetime.pin", true, pinned) || !eq(f, "slot.lifetime.close", posix.result.OK, closed) {return false}
+	want := wh.Desktop_Slot_Record{
+		magic = {'N','O','K','O','D','E','S','K'}, version = 1, slot = u8(i),
+		phase = phase, generation = generation, lifetime = pin,
+	}
+	if phase != .Idle {
+		want.child, want.child_birth, want.ticket = s.record.child, s.record.child_birth, s.record.ticket
+		want.binding = s.record.binding
+	}
+	seal(&want)
+	got, read := wh.desktop_slot_read(f.table.dir, u8(i))
+	if !eq(f, "disk.status", wh.Desktop_Slot_Read.Valid, read) ||
+	   !eq(f, "disk.image", want, got) {return false}
+	if check_saved && !eq(f, "slot.saved", want, s.saved) {return false}
+	path: [posix.PATH_MAX]u8
+	raw, err := os.read_entire_file(record_path(f, u8(i), path[:]), context.allocator)
+	defer delete(raw)
+	image := (cast(^[size_of(wh.Desktop_Slot_Record)]u8)&want)[:]
+	return eq(f, "disk.bytes.read", os.Error(nil), err) && eq(f, "disk.bytes.length", len(image), len(raw)) &&
+		eq(f, "disk.bytes.equal", true, bytes.equal(raw, image))
+}
+
+@(private = "file")
+check_sync :: proc(f: ^Witness, at, i: int, phase, prior: wh.Desktop_Slot_Phase,
+	prior_read: wh.Desktop_Slot_Read = .Valid) -> bool {
+	if !eq(f, "sync.event_count_at_cut", at+4, f.events_n) {return false}
+	for stage in wh.Desktop_Sync_Stage.Before_File_Sync ..= .After_Directory_Sync {
+		renamed := stage >= .Before_Directory_Sync
+		want := Sync_Event{u8(i), phase, stage, .Valid if renamed else prior_read, phase if renamed else prior, prior}
+		if !eq(f, "sync.observed", want, f.events[at+int(stage)]) {return false}
+	}
+	return true
+}
+
+@(private = "file")
+offer_start :: proc(user: rawptr, ticket: u64, key: app.Desktop_Key, signal: ^as.Signal) -> app.Desktop_Outcome {
+	f := (^Witness)(user)
+	f.starts += 1
+	return {key = key, state = .Refused}
+}
+
+@(private = "file")
+serial_cut :: proc(f: ^Witness) -> bool {
+	ceiling :: (u64(1)<<56)-1
+	f.table.offer_serial = ceiling - 2
+	view := Offer_View{key = f.key, target = f.target.binding.identity, mode = .Instance_Run, source = "fixture"}
+	candidate := Offer{view, f, offer_start}
+	f.step += 1
+	first, published := offer_publish(f.table, candidate)
+	if !eq(f, "offer.first", true, published) || !eq(f, "offer.first.serial", ceiling-1, first) {return false}
+	f.step += 1
+	last, replaced := offer_publish(f.table, candidate)
+	offer_invalidate(f.table, first, f.key)
+	view.serial = ceiling
+	if !eq(f, "offer.last", true, replaced) || !eq(f, "offer.last.serial", ceiling, last) ||
+	   !eq(f, "offer.stale_invalidate", view, offer_snapshot(f.table, f.stamp)) {return false}
+	f.step += 1
+	got, accepted := offer_publish(f.table, candidate)
+	if !eq(f, "offer.exhausted", false, accepted) || !eq(f, "offer.exhausted.return", u64(0), got) ||
+	   !eq(f, "offer.counter", ceiling, f.table.offer_serial) {return false}
+	taken, took := offer_take(f.table, last, f.key)
+	_, repeated := offer_take(f.table, last, f.key)
+	return eq(f, "offer.taken", true, took) && eq(f, "offer.taken.view", view, taken.view) &&
+		eq(f, "offer.duplicate", false, repeated) && eq(f, "offer.cleared", Offer_View{}, offer_snapshot(f.table, f.stamp)) &&
+		eq(f, "offer.start_count", 0, f.starts)
+}
+
+@(private = "file")
+enqueue :: proc(f: ^Witness, ticket: u64, mode: app.Desktop_Mode, proposed: u64,
+	expect: app.Desktop_State = .Pending, reload := false) -> bool {
+	f.step += 1
+	tail: [40]string
+	digits: [24]u8
+	operands: []string
+	if reload {operands = {string(cstring(raw_data(f.plan_b[:])))}}
+	args := local.command_tail(&f.target, mode, operands, &tail, &digits)
+	review: local.Review
+	if !eq(f, "review.preview", "", local.preview(f.target, mode, operands, args, &review)) {return false}
+	if reload {
+		f.replacement = {review.selected.revision, review.selected.instance}
+	} else if !eq(f, "review.proposed", proposed, review.choice.next_session) {return false}
+	ad := app.Desktop_Admission{key = f.key, ticket = ticket, choice = review.choice, args = args}
+	out := launch(f.table, ad, nil)
+	if !eq(f, "launch.outcome", app.Desktop_Outcome{key = f.key, state = expect}, out) ||
+	   !eq(f, "launch.ticket", ticket, f.table.last_ticket) {return false}
+	stale := launch(f.table, ad, nil)
+	return eq(f, "launch.duplicate", app.Desktop_Outcome{key = f.key, state = .Refused}, stale)
+}
+
+@(private = "file")
+spawn_turn :: proc(f: ^Witness, i: int, mode: app.Desktop_Mode, expect: app.Desktop_State,
+	generation: u64 = 1) -> bool {
+	f.step += 1
+	j := f.table
+	s := &j.slots[i]
+	ticket := j.pending[i].admission.ticket
+	choice := j.pending[i].admission.choice
+	if !eq(f, "enqueue.pending", true, j.pending[i].present) ||
+	   !eq(f, "enqueue.pid", i32(0), s.pid) ||
+	   !eq(f, "enqueue.snapshot", Observation{outcome = {key = f.key, state = .Pending},
+		ticket = ticket, mode = mode, target = f.target.binding.identity, profile = f.target.binding.profile, busy = true},
+		snapshot(j, f.stamp)[i]) ||
+	   !check_disk(f, i, .Idle, s.saved.generation) {return false}
+	begin := wh.now_ms()
+	verified_before := f.verifies
+	writes_before := f.events_n
+	slot_turn(j, i)
+	end := wh.now_ms()
+	if !eq(f, "spawn.verify_count", verified_before+1, f.verifies) || !eq(f, "spawn.consumed", false, j.pending[i].present) ||
+	   !eq(f, "spawn.state", expect, snapshot(j, f.stamp)[i].outcome.state) {return false}
+	if expect != .Pending {
+		return eq(f, "spawn.no_child", i32(0), s.pid) && eq(f, "spawn.no_write", writes_before, f.events_n) &&
+			eq(f, "spawn.blocked", expect == .Indeterminate, snapshot(j, f.stamp)[i].blocked) &&
+			check_disk(f, i, .Idle, generation)
+	}
+	r := s.record
+	// Only value fields from the enqueued admission are used here. The
+	// service freed its argv after the turn.
+	b := &f.target.binding
+	budget := 2000 if mode == .Instance_Reload else f.duration
+	return eq(f, "spawn.pid", true, s.pid > 1) &&
+		eq(f, "intent.parent", wh.desktop_pid(), r.parent) &&
+		eq(f, "intent.parent_birth", wh.desktop_birth(r.parent), r.parent_birth) &&
+		eq(f, "intent.child", s.pid, r.child) &&
+		eq(f, "intent.child_birth", wh.desktop_birth(s.pid), r.child_birth) &&
+		eq(f, "intent.generation", generation, r.generation) &&
+		eq(f, "intent.ticket", ticket, r.ticket) &&
+		eq(f, "intent.deadline_ms", true, begin+budget+2000 <= r.deadline && r.deadline <= end+budget+2000) &&
+		eq(f, "intent.nonce", true, r.nonce != {}) &&
+		eq(f, "intent.owner", f.stamp.owner, r.owner) &&
+		eq(f, "intent.incarnation", f.resources.incarnation, r.incarnation) &&
+		eq(f, "intent.image", j.image.sha, r.image) &&
+		eq(f, "intent.preview", choice.preview, r.preview) &&
+		eq(f, "intent.grant", choice.grant, r.grant) &&
+		eq(f, "binding.app", j.app_pin, r.binding.app) &&
+		eq(f, "binding.store", wh.Desktop_File{f.pin.device, f.pin.inode}, r.binding.store) &&
+		eq(f, "binding.id", Identity, wire_text(r.binding.id[:])) &&
+		eq(f, "binding.profile", app.desktop_string(&b.profile), wire_text(r.binding.profile[:])) &&
+		eq(f, "binding.revision", b.revision, r.binding.revision) &&
+		eq(f, "binding.birth", b.birth, app.Desktop_Digests{r.binding.birth_revision, r.binding.birth_instance}) &&
+		eq(f, "binding.plan", b.digests, app.Desktop_Digests{r.binding.plan_revision, r.binding.plan_instance}) &&
+		eq(f, "binding.session", choice.next_session, r.binding.number) &&
+		eq(f, "binding.operation", choice.operation, r.binding.operation) &&
+		eq(f, "binding.cohort", choice.active_sessions, r.binding.active) &&
+		eq(f, "binding.cohort.count", choice.active_count, r.binding.active_count) &&
+		eq(f, "binding.mode", u8(mode), r.binding.mode) &&
+		eq(f, "binding.scope", u8(b.scope), r.binding.scope) &&
+		eq(f, "binding.selected", u8(b.selected), r.binding.selected) &&
+		eq(f, "binding.selection_revision", b.selection_revision, r.binding.selection) &&
+		eq(f, "binding.selection_generation", f.stamp.selection_generation, r.binding.selection_generation) &&
+		eq(f, "binding.catalog_revision", f.stamp.catalog_revision, r.binding.catalog_revision) &&
+		eq(f, "binding.member_generation", f.stamp.member_generation, r.binding.member_generation) &&
+		eq(f, "binding.replacement", f.replacement, app.Desktop_Digests{r.binding.replacement_revision, r.binding.replacement_instance}) &&
+		eq(f, "intent.wire_header", true, r.magic == wh.DESKTOP_MAGIC && r.version == wh.DESKTOP_WIRE_VERSION && r.slot == u8(i)) &&
+		eq(f, "intent.queued", wh.Desktop_Frame{r, .Intent}, s.channel.outgoing) &&
+		eq(f, "intent.sending", true, s.channel.sending) &&
+		check_disk(f, i, .Intent, generation) && check_sync(f, writes_before, i, .Intent, .Idle)
+}
+
+@(private = "file")
+frame_ready :: proc(f: ^Witness, i: int) -> bool {
+	ch := &f.table.slots[i].channel
+	wait := posix.pollfd{fd = posix.FD(ch.fd), events = {.IN}}
+	begin := wh.now_ms()
+	got: i32
+	for {
+		got = posix.poll(&wait, 1, 100)
+		if got > 0 || (got < 0 && posix.errno() != .EINTR) || wh.now_ms() - begin >= 3000 {break}
+	}
+	return eq(f, "socket.readable", true, got == 1 && .IN in wait.revents)
+}
+
+@(private = "file")
+flush_intent :: proc(f: ^Witness) -> bool {
+	f.step += 1
+	count := f.acks_n
+	slot_messages(f.table, 0, false)
+	return eq(f, "intent.flush", false, f.table.slots[0].channel.sending) &&
+		eq(f, "intent.ack_callbacks", count, f.acks_n)
+}
+
+@(private = "file")
+receive_barrier :: proc(f: ^Witness, phase: wh.Desktop_Slot_Phase, stopping := false) -> bool {
+	f.step += 1
+	if !frame_ready(f, 0) {return false}
+	s := &f.table.slots[0]
+	prev := s.saved.phase
+	n, a := f.events_n, f.acks_n
+	slot_messages(f.table, 0, stopping)
+	if f.break_write == .Confirmed {
+		return eq(f, "sync.directory_fault.installed", true, f.fsync_cut) &&
+			eq(f, "sync.directory_fault.restored", true, f.fsync_restored) &&
+			check_sync(f, n, 0, phase, prev) && check_disk(f, 0, phase, s.record.generation, check_saved = false) &&
+			eq(f, "sync.directory_fault.saved", prev, s.saved.phase) &&
+			eq(f, "sync.directory_fault.failed", true, s.failed) &&
+			eq(f, "sync.directory_fault.no_ack", a, f.acks_n) &&
+			eq(f, "sync.directory_fault.closed", i32(-1), s.channel.fd)
+	}
+	if f.break_write == .Prepared {
+		path, hold: [posix.PATH_MAX]u8
+		if !eq(f, "sync.broken.move", true, f.moved) ||
+		   !eq(f, "sync.broken.restore", os.Error(nil), os.rename(
+			fmt.bprintf(hold[:], "%s/predecessor", f.home), record_path(f, 0, path[:]))) {return false}
+		return eq(f, "sync.broken.no_ack", a, f.acks_n) && eq(f, "sync.broken.saved", prev, s.saved.phase) &&
+			eq(f, "sync.broken.failed", true, s.failed) && eq(f, "sync.broken.closed", i32(-1), s.channel.fd) &&
+			check_disk(f, 0, prev, s.record.generation)
+	}
+	ack := wh.Desktop_Phase.Prepared_Ack if phase == .Prepared else .Start_Ack
+	attempt := Ack_Event{0, ack, false, phase, phase}
+	if !check_sync(f, n, 0, phase, prev) || !check_disk(f, 0, phase, s.record.generation) ||
+	   !eq(f, "ack.attempt.count", a+1, f.acks_n) || !eq(f, "ack.attempt", attempt, f.acks[a]) {return false}
+	if stopping {
+		return eq(f, "ack.stop.no_queue", wh.Desktop_Phase.Empty, s.ack) &&
+			eq(f, "ack.stop.channel", i32(-1), s.channel.fd) &&
+			eq(f, "ack.stop.state", app.Desktop_State.Requested, s.last.outcome.state)
+	}
+	return eq(f, "ack.queued", ack, s.ack) && eq(f, "ack.sending", true, s.channel.sending) &&
+		eq(f, "ack.frame", wh.Desktop_Frame{s.record, ack}, s.channel.outgoing)
+}
+
+@(private = "file")
+flush_ack :: proc(f: ^Witness, ack: wh.Desktop_Phase) -> bool {
+	f.step += 1
+	s := &f.table.slots[0]
+	n, phase := f.acks_n, s.saved.phase
+	slot_messages(f.table, 0, false)
+	show(f.table, 0)
+	return eq(f, "ack.flush.count", n+1, f.acks_n) &&
+		eq(f, "ack.flush.effect", Ack_Event{0, ack, true, phase, phase}, f.acks[n]) &&
+		eq(f, "ack.flush.empty", wh.Desktop_Phase.Empty, s.ack) &&
+		eq(f, "ack.flush.snapshot", app.Desktop_State.Committed if ack == .Start_Ack else .Pending,
+			snapshot(f.table, f.stamp)[0].outcome.state)
+}
+
+@(private = "file")
+pause_child :: proc(f: ^Witness) -> bool {
+	pid := f.table.slots[0].pid
+	if !eq(f, "pause.owned_pid", true, pid > 1) ||
+	   !eq(f, "pause.kill", posix.result.OK, posix.kill(posix.pid_t(pid), .SIGSTOP)) {return false}
+	status: i32
+	begin := wh.now_ms()
+	for wh.now_ms() - begin < 3000 {
+		got := posix.waitpid(posix.pid_t(pid), &status, {.NOHANG, .UNTRACED})
+		if i32(got) == pid {
+			if !posix.WIFSTOPPED(status) {f.table.slots[0].pid = 0}
+			return eq(f, "pause.wait.stop", true, posix.WIFSTOPPED(status))
+		}
+		if got < 0 && posix.errno() != .EINTR {break}
+		wh.desktop_sleep()
+	}
+	return eq(f, "pause.wait.stop", true, false)
+}
+
+@(private = "file")
+reap :: proc(f: ^Witness, expected_status: i32, kill := false) -> bool {
+	f.step += 1
+	s := &f.table.slots[0]
+	pid, birth := s.pid, s.record.child_birth
+	if kill && !eq(f, "exit.kill", true, wh.desktop_signal(pid, true)) {return false}
+	begin := wh.now_ms()
+	for s.pid != 0 && !s.uncertain && wh.now_ms() - begin < 4000 {
+		slot_wait(f.table, 0)
+		if s.pid != 0 {wh.desktop_sleep()}
+	}
+	out := snapshot(f.table, f.stamp)[0]
+	return eq(f, "reap.pid", i32(0), s.pid) && eq(f, "reap.snapshot.pid", i32(0), out.pid) &&
+		eq(f, "reap.exact", true, out.reaped) && eq(f, "reap.orphan", false, out.orphan_exited) &&
+		eq(f, "reap.wait_status", expected_status, out.wait_status) &&
+		eq(f, "reap.gone", true, wh.desktop_gone(pid, birth))
+}
+
+@(private = "file")
+directory :: proc(f: ^Witness, session: u64, buf: []u8) -> string {
+	return fmt.bprintf(buf, "%s/run-%d", f.target.root, session)
+}
+
+@(private = "file")
+terminal :: proc(f: ^Witness, session: u64) -> rh.Pinned_Terminal {
+	buf: [posix.PATH_MAX]u8
+	d := f.target.binding.digests
+	return rh.pinned_terminal(directory(f, session, buf[:]), session, d.revision, d.instance, {f.pin.device, f.pin.inode})
+}
+
+@(private = "file")
+no_dispatch :: proc(f: ^Witness) -> bool {
+	buf: [posix.PATH_MAX]u8
+	return eq(f, "child.start_ack_received", false, flag(f, "start-received")) &&
+		eq(f, "child.mkdir", false, os.exists(directory(f, 1, buf[:]))) &&
+		eq(f, "child.issue", false, flag(f, "issued"))
+}
+
+@(private = "file")
+outcome :: proc(f: ^Witness, state: app.Desktop_State, blocked, reaped, orphan: bool) -> bool {
+	view := snapshot(f.table, f.stamp)[0]
+	return eq(f, "snapshot.outcome", state, view.outcome.state) && eq(f, "snapshot.blocked", blocked, view.blocked) &&
+		eq(f, "snapshot.reaped", reaped, view.reaped) && eq(f, "snapshot.orphan", orphan, view.orphan_exited) &&
+		eq(f, "snapshot.busy", false, view.busy)
+}
+
+@(private = "file")
+write_image :: proc(f: ^Witness, i: int, record: wh.Desktop_Slot_Record, malformed := false) -> bool {
+	path: [posix.PATH_MAX]u8
+	image := record
+	seal(&image)
+	if malformed {image.checksum[0] ~= 1}
+	raw := (cast(^[size_of(wh.Desktop_Slot_Record)]u8)&image)[:]
+	return eq(f, "fault.image.write", os.Error(nil), os.write_entire_file(record_path(f, u8(i), path[:]), raw,
+		{.Read_User, .Write_User}))
+}
+
+@(private = "file")
+freeze_peer :: proc(f: ^Witness) -> bool {
+	// Seed an already-persisted peer in physical slot 1. No peer transition
+	// is simulated by this seed and no running PID is borrowed for wait.
+	s := &f.table.slots[1]
+	pid := wh.desktop_pid()
+	b := &f.target.binding
+	r := wh.Desktop_Record{
+		slot = 1, child = pid, child_birth = wh.desktop_birth(pid), ticket = 99, generation = 1,
+		binding = {mode = u8(app.Desktop_Mode.Instance_Run), app = f.table.app_pin, lifetime = s.saved.lifetime,
+			store = {f.pin.device, f.pin.inode}, scope = u8(b.scope), number = 1, operation = {0 = 1}},
+	}
+	copy(r.binding.id[:], app.desktop_string(&b.identity))
+	copy(r.binding.profile[:], app.desktop_string(&b.profile))
+	s.record = r
+	for phase in ([3]wh.Desktop_Slot_Phase{.Intent, .Prepared, .Confirmed}) {
+		n, prior := f.events_n, s.saved.phase
+		if !eq(f, "peer.persist", true, slot_write(f.table, 1, wh.desktop_slot_record(r, phase))) ||
+		   !check_sync(f, n, 1, phase, prior) || !check_disk(f, 1, phase, 1) {return false}
+	}
+	if f.cut == .peer_ack_run {s.ack = .Start_Ack}
+	if f.cut == .spawn_peer_before_generation_run {slot_block(f.table, 1)}
+	return true
+}
+
+@(private = "file")
+admission_cut :: proc(f: ^Witness) -> bool {
+	if f.cut == .full_run {
+		for i in 0 ..< wh.DESKTOP_SLOTS {
+			if !enqueue(f, u64(i+1), .Instance_Concurrent, 1) {return false}
+		}
+		return enqueue(f, 4, .Instance_Concurrent, 1, .Busy) &&
+			eq(f, "full.spawn_count", 0, f.verifies) && check_store(f, 1, 0)
+	}
+	if f.cut == .untargeted_block_run {
+		slot_block(f.table, 1)
+		return enqueue(f, 1, .Instance_Concurrent, 1, .Indeterminate) &&
+			eq(f, "untargeted.spawn_count", 0, f.verifies) && check_store(f, 1, 0)
+	}
+	generation: u64
+	if f.cut == .generation_run || f.cut == .spawn_peer_before_generation_run {
+		generation = max(u64)
+		disk := f.table.slots[0].saved
+		disk.generation = generation
+		if !write_image(f, 0, disk) {return false}
+		slot_recover(f.table, 0, false)
+		if !check_disk(f, 0, .Idle, generation) {return false}
+	}
+	if f.cut != .generation_run && !freeze_peer(f) {return false}
+	mode := app.Desktop_Mode.Instance_Concurrent
+	if f.cut == .generation_run || f.cut == .spawn_peer_mode_run {mode = .Instance_Run}
+	expect := app.Desktop_State.Indeterminate if f.cut == .generation_run else .Busy
+	return enqueue(f, 1, mode, 1) && spawn_turn(f, 0, mode, expect, generation) && check_store(f, 1, 0)
+}
+
+@(private = "file")
+child_result :: proc(f: ^Witness, result: string) -> bool {
+	path: [posix.PATH_MAX]u8
+	raw, err := os.read_entire_file(fmt.bprintf(path[:], "%s/result", f.home), context.allocator)
+	defer delete(raw)
+	return eq(f, "child.result.read", os.Error(nil), err) && eq(f, "child.result", result, string(raw))
+}
+
+@(private = "file")
+mark_stop :: proc(f: ^Witness) -> bool {
+	f.step += 1
+	wrong := f.key
+	wrong.target += 1
+	return eq(f, "stop.wrong_key", app.Desktop_Outcome{key = wrong, state = .Stale}, stop(f.table, 1, wrong)) &&
+		eq(f, "stop.wrong_ticket", app.Desktop_Outcome{key = f.key, state = .Stale}, stop(f.table, 2, f.key)) &&
+		eq(f, "stop.exact", app.Desktop_State.Requested, stop(f.table, 1, f.key).state)
+}
+
+@(private = "file")
+orphan_cut :: proc(f: ^Witness, phase: wh.Desktop_Slot_Phase) -> bool {
+	f.step += 1
+	j := f.table
+	s := &j.slots[0]
+	pid, birth := s.pid, s.record.child_birth
+	if !eq(f, "exit.kill", true, wh.desktop_signal(pid, true)) {return false}
+	begin := wh.now_ms()
+	wait: i32
+	state := wh.Desktop_Wait.Running
+	for state == .Running && wh.now_ms() - begin < 3000 {
+		state, wait = wh.desktop_wait(pid)
+		if state == .Running {wh.desktop_sleep()}
+	}
+	if !eq(f, "external.wait", wh.Desktop_Wait.Exited, state) ||
+	   !eq(f, "external.signal", i32(posix.Signal.SIGKILL), wait) ||
+	   !eq(f, "external.birth_gone", true, wh.desktop_gone(pid, birth)) {return false}
+	if f.cut == .uncertain_run {
+		slot_wait(j, 0)
+		if !eq(f, "wait.uncertain", true, s.uncertain) ||
+		   !outcome(f, .Indeterminate, true, false, false) {return false}
+		s.stop_at = wh.now_ms() - min(wh.now_ms(), 3000)
+		slot_turn(j, 0)
+		return eq(f, "wait.no_TERM", false, s.term_sent) && eq(f, "wait.no_KILL", false, s.kill_sent) &&
+			check_disk(f, 0, phase, 1) && check_store(f, 2, 1) && no_dispatch(f)
+	}
+	if !eq(f, "orphan.channel.close", true, wh.desktop_channel_close(&s.channel)) {return false}
+	// A replacement service starts with only disk and lock evidence. The
+	// supervisor's external reap never supplies the service with wait status.
+	r := s.record
+	s^ = {channel = {fd = -1}, record = r}
+	j.visible[0] = {}
+	if f.cut == .wrong_birth_run || f.cut == .wrong_pin_run {
+		want := wh.desktop_slot_record(r, phase)
+		if f.cut == .wrong_birth_run {want.binding.birth_revision[0] ~= 1}
+		if f.cut == .wrong_pin_run {want.binding.store.inode ~= 1}
+		if !write_image(f, 0, want) {return false}
+		s.record.binding = want.binding
+	} else if f.cut == .damaged_run {
+		buf, leaf: [posix.PATH_MAX]u8
+		if !eq(f, "damaged.mkdir", os.Error(nil), os.make_directory(directory(f, 1, buf[:]), {.Read_User, .Write_User, .Execute_User})) ||
+		   !eq(f, "damaged.journal_dir", os.Error(nil), os.make_directory(
+			fmt.bprintf(leaf[:], "%s/0000000000000001", directory(f, 1, buf[:])),
+			{.Read_User, .Write_User, .Execute_User})) ||
+		   !eq(f, "damaged.journal_file", os.Error(nil), os.write_entire_file(
+			fmt.bprintf(leaf[:], "%s/0000000000000001/journal", directory(f, 1, buf[:])),
+			"damaged", {.Read_User, .Write_User})) {return false}
+	}
+	if f.cut == .busy_lifetime_run {
+		fd, _ := wh.desktop_slot_open(j.dir, 0, false)
+		if !eq(f, "lifetime.open", true, fd >= 0) {return false}
+		can_retry := false
+		{
+			defer {can_retry = eq(f, "lifetime.release", posix.result.OK, posix.close(posix.FD(fd))) && can_retry}
+			if !eq(f, "lifetime.acquired", true, wh.desktop_lock(fd)) {return false}
+			slot_recover(j, 0, false)
+			can_retry = outcome(f, .Indeterminate, true, false, false) && check_disk(f, 0, phase, 1) && check_store(f, 2, 1)
+		}
+		if !can_retry {return false}
+	}
+	n := f.events_n
+	slot_recover(j, 0, false)
+	if !eq(f, "orphan.recovered_key", (u64(1)<<55)|4, snapshot(j, f.stamp)[0].recovered_key) {return false}
+	if f.cut == .wrong_birth_run || f.cut == .wrong_pin_run || f.cut == .damaged_run {
+		return outcome(f, .Indeterminate, true, false, true) && check_disk(f, 0, phase, 1) &&
+			check_store(f, 2, 1)
+	}
+	return outcome(f, .Refused, false, false, true) && check_sync(f, n, 0, .Idle, phase) &&
+		check_disk(f, 0, .Idle, 1) && check_store(f, 1 if phase == .Intent else 2, 0) && no_dispatch(f)
+}
+
+@(private = "file")
+store_digest :: proc(f: ^Witness) -> ([32]u8, bool) {
+	path: [posix.PATH_MAX]u8
+	raw, err := os.read_entire_file(fmt.bprintf(path[:], "%s/instances.img", f.target.root), context.allocator)
+	defer delete(raw)
+	if !eq(f, "store.bytes.read", os.Error(nil), err) {return {}, false}
+	h: sha2.Context_256
+	sha2.init_256(&h)
+	sha2.update(&h, raw)
+	digest: [32]u8
+	sha2.final(&h, digest[:])
+	return digest, true
+}
+
+@(private = "file")
+completed :: proc(f: ^Witness, baseline, reservation: [32]u8) -> bool {
+	buf: [posix.PATH_MAX]u8
+	if !flush_ack(f, .Start_Ack) || !wait_flag(f, "start-received") ||
+	   !eq(f, "start_ack.mkdir", false, os.exists(directory(f, 1, buf[:]))) ||
+	   !check_store(f, 2, 1) || !release(f, "start-received") || !wait_flag(f, "before-start") ||
+	   !eq(f, "mkdir.exists", true, os.exists(directory(f, 1, buf[:]))) || !check_store(f, 2, 1) ||
+	   !release(f, "before-start") || !wait_flag(f, "issued") || !check_store(f, 2, 1, .Running) {return false}
+	started := store_digest(f) or_return
+	if !eq(f, "store.start.bytes_changed", true, started != reservation && started != baseline) ||
+	   !eq(f, "issue.before_terminal", rh.Pinned_End.Unstarted, terminal(f, 1).end) ||
+	   !release(f, "issued") || !wait_flag(f, "before-settle") || !check_store(f, 2, 1, .Running) {return false}
+	winner := terminal(f, 1)
+	if !eq(f, "terminal.winner", rh.Pinned_End.Completed, winner.end) ||
+	   !eq(f, "terminal.chain", true, winner.chain != {}) ||
+	   !mark_stop(f) || !release(f, "before-settle") || !reap(f, 0) || !child_result(f, "true/Completed/1/") {return false}
+	settled := store_digest(f) or_return
+	return eq(f, "store.settle.bytes_changed", true, settled != started) &&
+		eq(f, "terminal.winner_retained", winner, terminal(f, 1)) &&
+		outcome(f, .Completed, false, true, false) && check_store(f, 2, 1, .Completed) &&
+		check_disk(f, 0, .Idle, 1) &&
+		eq(f, "terminal.run_reference", app.Run_Reference(app.Instance_Run{binding = f.target.binding, session = 1}),
+			snapshot(f.table, f.stamp)[0].outcome.run)
+}
+
+@(private = "file")
+reload_cut :: proc(f: ^Witness) -> bool {
+	if !freeze_peer(f) || !arm(f, "before-reload") || !arm(f, "reload-admitted") || !enqueue(f, 1, .Instance_Reload, 0, reload = true) ||
+	   !spawn_turn(f, 0, .Instance_Reload, .Pending) || !flush_intent(f) || !release(f, "before-reload") ||
+	   !wait_flag(f, "reload-admitted") ||
+	   !check_store(f, 1, 0, selection = f.replacement) || !frame_ready(f, 0) {return false}
+	n := f.events_n
+	slot_messages(f.table, 0, false)
+	if !check_sync(f, n, 0, .Acknowledged, .Intent) || !check_disk(f, 0, .Acknowledged, 1) ||
+	   !eq(f, "reload.no_barrier_ack", 0, f.acks_n) ||
+	   !eq(f, "reload.committed", app.Desktop_State.Committed, f.table.slots[0].last.outcome.state) ||
+	   !release(f, "reload-admitted") || !reap(f, 0) {return false}
+	return outcome(f, .Completed, false, true, false) && check_disk(f, 0, .Idle, 1) &&
+		check_store(f, 1, 0, selection = f.replacement) && no_dispatch(f)
+}
+
+@(private = "file")
+run_barriers :: proc(f: ^Witness) -> bool {
+	s := &f.table.slots[0]
+	mode := app.Desktop_Mode.Instance_Run
+	if f.cut == .prepared_loss_run {
+		if !freeze_peer(f) {return false}
+		mode = .Instance_Concurrent
+	}
+	if f.cut == .round_trip_run {
+		for gate in ([4]string{"start-received", "before-start", "issued", "before-settle"}) {
+			if !arm(f, gate) {return false}
+		}
+	}
+	if !arm(f, "before-prepare") || !arm(f, "reserved") {return false}
+	base := store_digest(f) or_return
+	if !enqueue(f, 1, mode, 1) || !spawn_turn(f, 0, mode, .Pending) ||
+	   !eq(f, "spawn.no_ack", 0, f.acks_n) {return false}
+	if f.cut == .intent_only_run {return orphan_cut(f, .Intent)}
+	if f.cut == .broken_prepare_run {f.break_write = .Prepared}
+	// Prepare is called inside visit_reserve while it owns the store writer.
+	// Compare the persisted image at this cut without opening a transaction.
+	if !check_store(f, 1, 0) || !flush_intent(f) || !release(f, "before-prepare") || !receive_barrier(f, .Prepared) {return false}
+	prepared := store_digest(f) or_return
+	if !eq(f, "prepared.store_bytes", base, prepared) || !no_dispatch(f) {return false}
+	if f.cut == .broken_prepare_run {
+		return reap(f, 256) && child_result(f, "false/Starting/0/AdmissionInterrupted") &&
+			outcome(f, .Indeterminate, true, true, false)
+	}
+	if f.cut == .prepared_loss_run || f.cut == .prepared_rename_cut_run {
+		if !pause_child(f) {return false}
+		if f.cut == .prepared_loss_run && !flush_ack(f, .Prepared_Ack) {return false}
+		if !reap(f, i32(posix.Signal.SIGKILL), kill = true) ||
+		   !outcome(f, .Indeterminate, true, true, false) || !check_disk(f, 0, .Prepared, 1) ||
+		   !eq(f, "child.prepared_ack_received", false, flag(f, "prepared-received")) ||
+		   !check_store(f, 1, 0) || !no_dispatch(f) {return false}
+		if f.cut == .prepared_loss_run {
+			// An independent writer may complete session 1 but still cannot
+			// resolve the lost authority acknowledgement for this slot.
+			peer := host.run_fresh(local.target_of(&f.target), Identity, f.target.binding.revision, nil, nil, nil, {})
+			winner := terminal(f, 1)
+			snapshot_before := snapshot(f.table, f.stamp)[0]
+			image := store_digest(f) or_return
+			slot_recover(f.table, 0, false)
+			image_after := store_digest(f) or_return
+			return eq(f, "prepared_loss.peer_owned", true, peer.owned) &&
+				eq(f, "prepared_loss.peer_completed", x.Phase.Completed, peer.record.phase) &&
+				eq(f, "prepared_loss.retained_slot", snapshot_before, snapshot(f.table, f.stamp)[0]) &&
+				eq(f, "prepared_loss.peer_bytes", image, image_after) &&
+				eq(f, "prepared_loss.peer_terminal", winner, terminal(f, 1)) &&
+				check_disk(f, 0, .Prepared, 1) && check_store(f, 2, 1, .Completed)
+		}
+		return true
+	}
+		if !flush_ack(f, .Prepared_Ack) || !wait_flag(f, "prepared-received") ||
+	   !wait_flag(f, "reserved") || !check_store(f, 2, 1) {return false}
+	reservation := store_digest(f) or_return
+	if !eq(f, "reserve.store_bytes_changed", true, reservation != base) || !no_dispatch(f) || !release(f, "reserved") {return false}
+	stopping := f.cut == .stopped_buffer_run
+	if stopping && (!frame_ready(f, 0) || !mark_stop(f)) {return false}
+	if f.cut == .broken_reserved_run {
+		f.break_write = .Confirmed
+		if !eq(f, "directory_fault.pipe", posix.result.OK, posix.pipe(&f.pipe)) {return false}
+	}
+	defer if f.cut == .broken_reserved_run {
+		for fd in f.pipe {_ = eq(f, "directory_fault.pipe.close", posix.result.OK, posix.close(fd))}
+	}
+	if !receive_barrier(f, .Confirmed, stopping) {return false}
+	confirmed := store_digest(f) or_return
+	if !eq(f, "confirmed.store_bytes", reservation, confirmed) {return false}
+	#partial switch f.cut {
+	case .round_trip_run: return completed(f, base, reservation)
+	case .busy_lifetime_run, .wrong_pin_run, .wrong_birth_run, .damaged_run, .uncertain_run:
+		return orphan_cut(f, .Confirmed)
+	case .broken_reserved_run:
+		return reap(f, 256) && child_result(f, "true/Starting/1/Indeterminate") &&
+			outcome(f, .Indeterminate, true, true, false) && check_store(f, 2, 1) && no_dispatch(f)
+	case .stopped_buffer_run:
+		return reap(f, 256) && child_result(f, "true/Starting/1/Indeterminate") &&
+			outcome(f, .Refused, false, true, false) && check_store(f, 2, 0) && no_dispatch(f)
+	}
+	if !pause_child(f) {return false}
+	if f.cut == .stale_receipt_run {s.channel.outgoing.record.ticket += 1}
+	if f.cut == .expiry_run || f.cut == .owner_loss_run || f.cut == .stale_receipt_run {
+		if !flush_ack(f, .Start_Ack) {return false}
+		if f.cut == .owner_loss_run {
+			as.desktop_owner_attached(f.owner, false)
+			begin := wh.now_ms()
+			for as.desktop_child_owner_live(f.home, f.stamp, f.resources.incarnation) && wh.now_ms() - begin < 3000 {
+				wh.desktop_sleep()
+			}
+			if !eq(f, "ready.retired", false, as.desktop_child_owner_live(f.home, f.stamp, f.resources.incarnation)) {return false}
+		}
+		if f.cut == .expiry_run {
+			// Keep the child suspended until its original wire deadline.
+			for wh.now_ms() < s.record.deadline {wh.desktop_sleep()}
+		}
+		if !eq(f, "child.resume", posix.result.OK, posix.kill(posix.pid_t(s.pid), .SIGCONT)) ||
+		   !reap(f, 256) || !child_result(f, "true/Starting/1/Indeterminate") {return false}
+	} else {
+		if f.cut == .start_loss_run && !flush_ack(f, .Start_Ack) {return false}
+		if !reap(f, i32(posix.Signal.SIGKILL), kill = true) {return false}
+	}
+	if !outcome(f, .Refused, false, true, false) || !check_disk(f, 0, .Idle, 1) ||
+	   !check_store(f, 2, 0) || !no_dispatch(f) {return false}
+	after := store_digest(f) or_return
+	if !eq(f, "store.abandon.bytes_changed", true, after != reservation) {return false}
+	if f.cut == .start_loss_run {return reuse_after_loss(f)}
+	return true
+}
+
+@(private = "file")
+competing_cut :: proc(f: ^Witness) -> bool {
+	// Production holds its writer from the frozen-next check through Prepare
+	// and publication. The competitor must win before this transaction starts.
+	if !freeze_peer(f) || !arm(f, "before-reserve") ||
+	   !enqueue(f, 1, .Instance_Concurrent, 1) ||
+	   !spawn_turn(f, 0, .Instance_Concurrent, .Pending) || !flush_intent(f) ||
+	   !wait_flag(f, "before-reserve") || !check_store(f, 1, 0) {return false}
+	win := host.run_fresh(local.target_of(&f.target), Identity, f.target.binding.revision, nil, nil, nil, {})
+	if !eq(f, "competitor.result", host.Result{owned = true, record = {
+		session = 1, revision = f.target.binding.revision, phase = .Completed,
+		selected = {f.target.binding.digests.revision, f.target.binding.digests.instance}}}, win) {return false}
+	winner := terminal(f, 1)
+	image := store_digest(f) or_return
+	if !eq(f, "competitor.winner", rh.Pinned_End.Completed, winner.end) ||
+	   !release(f, "before-reserve") || !reap(f, 256) || !child_result(f, "false/Starting/0/Stale") {return false}
+	after := store_digest(f) or_return
+	return eq(f, "competitor.no_prepare_ack", 0, f.acks_n) &&
+		eq(f, "competitor.no_dispatch", false, flag(f, "issued")) &&
+		eq(f, "competitor.image_retained", image, after) &&
+		eq(f, "competitor.terminal_retained", winner, terminal(f, 1)) &&
+		outcome(f, .Refused, false, true, false) && check_disk(f, 0, .Idle, 1) && check_store(f, 2, 1, .Completed)
+}
+
+@(private = "file")
+timer_cut :: proc(f: ^Witness) -> bool {
+	if !enqueue(f, 1, .Instance_Run, 1) || !spawn_turn(f, 0, .Instance_Run, .Pending) || !pause_child(f) {return false}
+	s := &f.table.slots[0]
+	request_stop(f.table, s)
+	slot_wait(f.table, 0)
+	if !eq(f, "timer.initial.term", false, s.term_sent) ||
+	   !eq(f, "timer.initial.kill", false, s.kill_sent) {return false}
+	for wh.now_ms() - s.stop_at < 1000 {wh.desktop_sleep()}
+	f.step += 1
+	slot_wait(f.table, 0)
+	if !eq(f, "timer.term", true, s.term_sent) ||
+	   !eq(f, "timer.term_before_kill", false, s.kill_sent) {return false}
+	for wh.now_ms() - s.stop_at < 1900 {wh.desktop_sleep()}
+	f.step += 1
+	slot_wait(f.table, 0)
+	return eq(f, "timer.kill", true, s.kill_sent) && reap(f, i32(posix.Signal.SIGKILL)) &&
+		outcome(f, .Refused, false, true, false) && check_store(f, 1, 0)
+}
+
+@(private = "file")
+socket_send :: proc(f: ^Witness, ch: ^wh.Desktop_Channel, frame: wh.Desktop_Frame) -> bool {
+	return eq(f, "socket.queue", true, wh.desktop_queue(ch, frame)) &&
+		eq(f, "socket.flush", wh.Desktop_IO.Ready, wh.desktop_flush(ch))
+}
+
+@(private = "file")
+wire_seed :: proc(f: ^Witness, mode: app.Desktop_Mode, generation: u64 = 1) -> bool {
+	s := &f.table.slots[0]
+	r := wh.Desktop_Record{
+		magic = wh.DESKTOP_MAGIC, version = wh.DESKTOP_WIRE_VERSION, parent = wh.desktop_pid(),
+		child = wh.desktop_pid(), child_birth = wh.desktop_birth(wh.desktop_pid()), generation = generation,
+		ticket = 1, deadline = wh.now_ms() + 10000,
+		binding = {app = f.table.app_pin, store = {f.pin.device, f.pin.inode}, lifetime = s.saved.lifetime,
+			mode = u8(mode), number = 1, operation = {0 = 1}, member_generation = f.stamp.member_generation},
+	}
+	r.parent_birth = r.child_birth
+	copy(r.binding.id[:], Identity)
+	copy(r.binding.profile[:], app.desktop_string(&f.target.binding.profile))
+	s.record, s.key = r, f.key
+	s.last = {mode = mode, ticket = 1, target = f.target.binding.identity, profile = f.target.binding.profile,
+		outcome = {key = f.key, state = .Pending}, busy = true}
+	if generation != 1 {
+		if !write_image(f, 0, wh.desktop_slot_record(r, .Intent)) {return false}
+		s.last = {}
+		slot_recover(f.table, 0, false)
+		return true
+	}
+	return eq(f, "wire.intent.write", true, slot_write(f.table, 0, wh.desktop_slot_record(r, .Intent)))
+}
+
+@(private = "file")
+catalog_cut :: proc(f: ^Witness) -> bool {
+	if !wire_seed(f, .Catalog_Run) {return false}
+	s := &f.table.slots[0]
+	fds, present := wh.desktop_socket_pair()
+	if !eq(f, "catalog.socket", true, present) {return false}
+	s.channel.fd = fds[0]
+	peer := wh.Desktop_Channel{fd = fds[1]}
+	defer eq(f, "catalog.close", true, wh.desktop_channel_close(&peer))
+	n := f.events_n
+	if !socket_send(f, &peer, {s.record, .Admitted}) {return false}
+	slot_messages(f.table, 0, false)
+	if !eq(f, "catalog.committed", app.Desktop_State.Committed, s.last.outcome.state) ||
+	   !eq(f, "catalog.no_ack", 0, f.acks_n) ||
+	   !check_sync(f, n, 0, .Acknowledged, .Intent) || !check_disk(f, 0, .Acknowledged, 1) ||
+	   !socket_send(f, &peer, {s.record, .Finished}) {return false}
+	slot_messages(f.table, 0, false)
+	if !eq(f, "catalog.finished", true, s.finished) {return false}
+	// A second notice cannot replace the terminal winner. A missing catalog
+	// receipt cannot reconcile the acknowledged slot.
+	if !socket_send(f, &peer, {s.record, .Refused}) {return false}
+	slot_messages(f.table, 0, false)
+	_, retired := recover_record(f.home, &s.saved, s.refused)
+	return eq(f, "catalog.late_notice", false, s.refused) && eq(f, "catalog.no_receipt", false, retired) &&
+		eq(f, "catalog.no_ack", 0, f.acks_n) && check_disk(f, 0, .Acknowledged, 1) && check_store(f, 1, 0)
+}
+
+@(private = "file")
+workerhost_cut :: proc(f: ^Witness) -> bool {
+	s := &f.table.slots[0]
+	if !wire_seed(f, .Instance_Run) {return false}
+	intent := s.saved
+	_, skipped := wh.desktop_slot_write(f.table.dir, intent, wh.desktop_slot_record(s.record, .Confirmed))
+	different := s.record
+	different.ticket += 1
+	_, stale := wh.desktop_slot_write(f.table.dir, intent, wh.desktop_slot_record(different, .Prepared))
+	if !eq(f, "predecessor.skipped", false, skipped) || !eq(f, "predecessor.substituted", false, stale) ||
+	   !check_disk(f, 0, .Intent, 1) {return false}
+	fds, present := wh.desktop_socket_pair()
+	if !eq(f, "wire.socket", true, present) {return false}
+	peer := wh.Desktop_Channel{fd = fds[1]}
+	defer eq(f, "wire.close", true, wh.desktop_channel_close(&peer))
+	s.channel.fd = fds[0]
+	frame := wh.Desktop_Frame{different, .Prepare}
+	raw := (cast(^[size_of(wh.Desktop_Frame)]u8)&frame)[:]
+	if !eq(f, "wire.short.write", 1, posix.write(posix.FD(peer.fd), raw_data(raw), 1)) {return false}
+	slot_messages(f.table, 0, false)
+	if !eq(f, "wire.short.read", 1, s.channel.read_at) || !check_disk(f, 0, .Intent, 1) ||
+	   !eq(f, "wire.rest.write", len(raw)-1, posix.write(posix.FD(peer.fd), raw_data(raw[1:]), uint(len(raw)-1))) {return false}
+	slot_messages(f.table, 0, false)
+	if !eq(f, "wire.stale.close", i32(-1), s.channel.fd) || !eq(f, "wire.stale.ack", 0, f.acks_n) ||
+	   !check_disk(f, 0, .Intent, 1) {return false}
+	cutoff :: u64(1)<<53
+	for generation in ([2]u64{cutoff-1, cutoff}) {
+		f.step += 1
+		s.last = {}
+		if !wire_seed(f, .Instance_Run, generation) {return false}
+		want := (u64(1)<<55)|(generation<<2) if generation < cutoff else 0
+		if !eq(f, "display.recovered_key", want, snapshot(f.table, f.stamp)[0].recovered_key) ||
+		   !outcome(f, .Indeterminate, true, false, false) {return false}
+	}
+	if !write_image(f, 0, s.saved, malformed = true) {return false}
+	slot_recover(f.table, 0, false)
+	_, got := wh.desktop_slot_read(f.table.dir, 0)
+	if !lifetime_substitution(f) {return false}
+	return eq(f, "wire.damaged_checksum", wh.Desktop_Slot_Read.Damaged, got) &&
+		eq(f, "wire.damaged_quarantine", true, s.failed) && check_store(f, 1, 0)
+}
+
+@(private = "file")
+run_cut :: proc(t: ^testing.T, cut: Cut) -> bool {
+	arena: virtual.Arena
+	f := Witness{t = t, cut = cut}
+	if !eq(&f, "workspace.arena", true, virtual.arena_init_growing(&arena) == nil) {return false}
+	defer virtual.arena_destroy(&arena)
+	context.temp_allocator = virtual.arena_allocator(&arena)
+	defer cleanup(&f)
+	if !initialize(&f) {return false}
+	#partial switch cut {
+	case .serial_run: return serial_cut(&f)
+	case .offer_run: return offer_cut(&f)
+	case .full_run, .untargeted_block_run, .generation_run, .peer_ack_run,
+		.spawn_peer_mode_run, .spawn_peer_before_generation_run: return admission_cut(&f)
+	case .workerhost: return workerhost_cut(&f)
+	case .catalog_run: return catalog_cut(&f)
+	case .timer: return timer_cut(&f)
+	case .duration: return duration_cut(&f)
+	case .reload_run: return reload_cut(&f)
+	case .competing_reserve_run: return competing_cut(&f)
+	case:
+		return run_barriers(&f)
+	}
+}
+
+@(test)
+deskproof_private_desktopjobs_handoff :: proc(t: ^testing.T) {
+	for cut in Cut.round_trip_run ..= .workerhost {
+		if run_cut(t, cut) {fmt.printfln("deskproof desktopjobs %v", cut)}
+	}
+}
+
+@(private = "file")
+reuse_after_loss :: proc(f: ^Witness) -> bool {
+	for name in ([4]string{"before-reserve", "before-prepare", "prepared-received", "reserved"}) {
+		buf: [posix.PATH_MAX]u8
+		if !eq(f, name, os.Error(nil), os.remove(fmt.bprintf(buf[:], "%s/%s", f.home, name))) {return false}
+	}
+	if !arm(f, "before-prepare") || !arm(f, "reserved") ||
+	   !enqueue(f, 2, .Instance_Run, 2) || !spawn_turn(f, 0, .Instance_Run, .Pending, 2) ||
+	   !flush_intent(f) || !release(f, "before-prepare") || !receive_barrier(f, .Prepared) || !flush_ack(f, .Prepared_Ack) ||
+	   !wait_flag(f, "reserved") || !check_store(f, 3, 1) || !release(f, "reserved") || !receive_barrier(f, .Confirmed) ||
+	   !flush_ack(f, .Start_Ack) || !reap(f, 0) {return false}
+	buf: [posix.PATH_MAX]u8
+	return eq(f, "reuse.old_directory", false, os.exists(directory(f, 1, buf[:]))) &&
+		eq(f, "reuse.new_terminal", rh.Pinned_End.Completed, terminal(f, 2).end) &&
+		outcome(f, .Completed, false, true, false) && check_disk(f, 0, .Idle, 2) && check_store(f, 3, 1, .Completed)
+}
+
+@(private = "file")
+offer_cut :: proc(f: ^Witness) -> bool {
+	view := Offer_View{key = f.key, mode = .Instance_Run, source = "fixture", target = f.target.binding.identity}
+	first, initial := offer_publish(f.table, {view, f, offer_start})
+	f.step += 1
+	last, replaced := offer_publish(f.table, {view, f, offer_start})
+	offer_invalidate(f.table, first, f.key)
+	_, stale := offer_take(f.table, first, f.key)
+	taken, take := offer_take(f.table, last, f.key)
+	_, repeat := offer_take(f.table, last, f.key)
+	view.serial = 2
+	return eq(f, "offer.first", true, initial && first == 1) &&
+		eq(f, "offer.replacement", true, replaced && last == 2) &&
+		eq(f, "offer.take_stale", false, stale) && eq(f, "offer.take_exact", true, take) &&
+		eq(f, "offer.take_duplicate", false, repeat) && eq(f, "offer.view", view, taken.view) &&
+		eq(f, "offer.start_count", 0, f.starts) && enqueue(f, 2, .Instance_Run, 1) &&
+		spawn_turn(f, 0, .Instance_Run, .Pending) &&
+		eq(f, "offer.stop_other_ticket", app.Desktop_State.Stale, stop(f.table, 1, f.key).state) &&
+		eq(f, "offer.stop_exact", app.Desktop_State.Requested, stop(f.table, 2, f.key).state)
+}
+
+@(private = "file")
+duration_cut :: proc(f: ^Witness) -> bool {
+	for budget, i in ([4]u64{0, 86399001, 1, 86399000}) {
+		f.duration = budget
+		if !enqueue(f, u64(i+1), .Instance_Run, 1) {return false}
+		if i < 2 {
+			if !spawn_turn(f, 0, .Instance_Run, .Refused, 0) {return false}
+			continue
+		}
+		generation := u64(i-1)
+		if !spawn_turn(f, 0, .Instance_Run, .Pending, generation) ||
+		   !reap(f, i32(posix.Signal.SIGKILL), kill = true) ||
+		   !check_disk(f, 0, .Idle, generation) || !check_store(f, 1, 0) {return false}
+	}
+	return true
+}
+
+@(private = "file")
+lifetime_substitution :: proc(f: ^Witness) -> bool {
+	f.step += 1
+	i :: 2
+	j := f.table
+	original := j.slots[i].saved
+	path, moved: [posix.PATH_MAX]u8
+	lock := fmt.bprintf(path[:], "%s/.noko/nokoapp/run/desktop-%d.lock", f.home, i)
+	hidden := fmt.bprintf(moved[:], "%s/old-lifetime", f.home)
+	if !eq(f, "lifetime.substitute.move", os.Error(nil), os.rename(lock, hidden)) {return false}
+	fd, created := wh.desktop_slot_open(j.dir, i, true)
+	if !eq(f, "lifetime.substitute.new", true, fd >= 0 && created) {return false}
+	if !eq(f, "lifetime.substitute.close", posix.result.OK, posix.close(posix.FD(fd))) {return false}
+	f.events_n = 0
+	slot_recover(j, i, false)
+	got, read := wh.desktop_slot_read(j.dir, i)
+	return eq(f, "lifetime.substitute.quarantine", true, j.slots[i].failed) &&
+		eq(f, "lifetime.substitute.blocked", true, snapshot(j, f.stamp)[i].blocked) &&
+		eq(f, "lifetime.substitute.no_writes", 0, f.events_n) &&
+		eq(f, "lifetime.substitute.read", wh.Desktop_Slot_Read.Valid, read) &&
+		eq(f, "lifetime.substitute.image_retained", original, got)
+}
