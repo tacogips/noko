@@ -1,4 +1,5 @@
-"""Collect two immutable trace bundles from the scoped Flowproof group."""
+"""Verify both Flowproof corpora against the native consumers."""
+import argparse
 import hashlib
 import json
 import os
@@ -70,7 +71,7 @@ def check_inventory(scope):
         print(f"flowproof {name}: {len(runs)} witnesses + 100 random, manifest {hashlib.sha256(raw).hexdigest()}")
 
 
-def collect():
+def collect(execute_group):
     output = os.environ.get("RAVEN_OUTPUT_DIR") or subprocess.check_output(
         ["bin/raven", "home"], cwd=ROOT, text=True).strip()
     require(output and Path(output).is_absolute(), "missing Raven output directory")
@@ -81,11 +82,38 @@ def collect():
     scope = Path(tempfile.mkdtemp(prefix="group-", dir=base))
     print(f"flowproof scope: {scope}", flush=True)
     env = dict(os.environ, RAVEN_OUTPUT_DIR=str(root), FLOWPROOF_CORPUS_DIR=str(scope))
-    subprocess.run([sys.executable, "-B", "scripts/migration/formal.py", "group", "verify:flowproof"],
-                   cwd=ROOT, env=env, check=True)
+    log = scope.with_suffix(".log")
+    execute_group([sys.executable, "-B", "scripts/migration/formal.py", "group", "verify:flowproof"],
+                  log, cwd=ROOT, env=env, check=True)
     check_inventory(scope)
-    return scope
+    return scope, log
+
+
+def main(argv=None):
+    from runtime import CommandFailed, corpus_sources, require_source_pin, run_logged, verify_native
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--replay", type=Path, metavar="VERIFIED_ABSOLUTE_DIRECTORY",
+                        help="run native checks on the independently verified retained pair")
+    parser.add_argument("--focus", choices=("selection", "publication"),
+                        help="troubleshoot one native lane with --replay; never a full verdict")
+    args = parser.parse_args(argv)
+    if args.focus and args.replay is None:
+        parser.error("--focus requires --replay")
+    try:
+        sources = corpus_sources(INVENTORY)
+        if args.replay is None:
+            scope, group_log = collect(run_logged)
+        else:
+            require_source_pin(args.replay, sources)
+            scope, group_log = args.replay, None
+            check_inventory(scope)
+        require(corpus_sources(INVENTORY) == sources, "Flowproof model inputs changed during collection")
+        return verify_native(scope, INVENTORY, sources, group_log, args.focus)
+    except (CommandFailed, OSError, ValueError) as error:
+        print(f"flowproof: {error}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
-    collect()
+    sys.exit(main())
