@@ -31,6 +31,9 @@ Tool_Operand_Sibling :: struct {
 
 Tool_Operand_Pins :: struct {
 	nodes: [Tool_Operand_Slot]Tool_Operand_Pin,
+	// Retained by the creator before the release request can name its inode.
+	// An empty scope and empty Parent creation pin select proven absence.
+	parent_creation_scope: Held_Metadata_Scope,
 	siblings: []Tool_Operand_Sibling,
 	underlying_mount: posix.FD, // required when the private empty directory is overmounted
 	frozen_app: dd.Digest,
@@ -63,6 +66,7 @@ Tool_Held_Operands :: struct {
 	prior_app: Submission_Receipt,
 	keychain: Keychain_Observation,
 	release_route: Tool_Open_Route,
+	parent_creation_scope: Held_Metadata_Scope,
 	allocator: mem.Allocator,
 }
 
@@ -171,6 +175,7 @@ tool_operand_scope_root :: proc(slot: Tool_Operand_Slot) -> Tool_Operand_Slot {
 
 @(private)
 tool_operand_scope :: proc(held: ^Tool_Held_Operands, g: Engine_Grant, slot: Tool_Operand_Slot) -> Held_Metadata_Scope {
+	if slot == .Parent && held.parent_creation_scope != {} do return held.parent_creation_scope
 	n := &held.nodes[slot]
 	kind := Held_Metadata_Kind.Directory if n.directory else .File
 	return {g.run, g.attempt, g.request, held.nodes[tool_operand_scope_root(slot)].pin.stat.id,
@@ -473,7 +478,9 @@ tool_operand_read_metadata :: proc(node, parent: ^Tool_Operand_Node, slot: Tool_
 }
 
 @(private)
-tool_operand_root :: proc(held: ^Tool_Held_Operands, fd: posix.FD, pin: Tool_Operand_Pin) -> Engine_Outcome {
+tool_operand_root :: proc(held: ^Tool_Held_Operands, fd: posix.FD, pin: Tool_Operand_Pin,
+	creation_scope: Held_Metadata_Scope,
+) -> Engine_Outcome {
 	root := &held.nodes[.Parent]
 	root.fd = tool_dup(fd)
 	if root.fd < 0 do return tool_failure(.IO)
@@ -504,6 +511,16 @@ tool_operand_root :: proc(held: ^Tool_Held_Operands, fd: posix.FD, pin: Tool_Ope
 		if status != .None do return tool_file_failure(status)
 	}
 	if route.stamp[route.count-1] != stamp do return tool_failure(.Identity)
+	if (creation_scope == {}) != (pin.creation == {}) do return tool_failure(.Pin)
+	if creation_scope != {} {
+		container := route.stamp[route.count-2].id
+		if creation_scope.root != container || creation_scope.parent != container ||
+		   creation_scope.slot != root.leaf || creation_scope.kind != .Directory {
+			return tool_failure(.Pin)
+		}
+		held.parent_creation_scope = creation_scope
+		held.parent_creation_scope.slot = root.leaf
+	}
 	return tool_operand_root_edges(held)
 }
 
@@ -701,7 +718,9 @@ tool_operands_prepare :: proc(p: ^Tool_Preparation, input: Tool_Preparation_Inpu
 		rows[index] = row
 		if !tool_clone(&rows[index].leaf, a) do return {}, tool_failure(.Allocation)
 	}
-	if o := tool_operand_root(h, input.release_parent, pins.nodes[.Parent]); engine_bad(o) do return {}, o
+	if o := tool_operand_root(h, input.release_parent, pins.nodes[.Parent], pins.parent_creation_scope); engine_bad(o) {
+		return {}, o
+	}
 	if o := tool_operand_read(h, b, .Parent, pins.nodes[.Parent], false, false); engine_bad(o) do return {}, o
 	present := tool_operands_present(b, h.layout, false)
 	for &node, slot in nodes {
@@ -719,7 +738,8 @@ tool_operands_prepare :: proc(p: ^Tool_Preparation, input: Tool_Preparation_Inpu
 		// The private source and its original stage slots must carry the
 		// retained creation stamps. Unwitnessed tool outputs use absence.
 		if ((slot == .Storage && b.step <= .Sign_Storage) || (slot == .CLI && b.step <= .Sign_Cli) ||
-		    (slot == .Main && b.step <= .Sign_Main) || slot == .Source || slot == .Set && b.grant.operation == .Produce ||
+		    (slot == .Main && b.step <= .Sign_Main) || slot == .Source || slot == .Set ||
+		    slot == .Checksum || slot == .Manifest || (slot == .DMG && b.grant.operation == .Handoff) ||
 		    slot == .Work || slot == .Mount || slot == .Entitlements ||
 		    (slot >= .App && slot <= .Icon && slot != .Ticket &&
 		     slot != .Storage && slot != .CLI && slot != .Main)) && want.creation == {} {
@@ -935,6 +955,7 @@ tool_operands_recheck :: proc(p: ^Tool_Preparation, f: Tool_Host_Facts, post: bo
 		nodes = h.nodes, siblings = h.siblings, layout = h.layout, stage = h.stage,
 		frozen = h.frozen, allocator = h.allocator, mount_pins = h.mount_pins,
 		mount_app = h.mount_app, release_route = h.release_route,
+		parent_creation_scope = h.parent_creation_scope,
 	}
 	new_fds: [Tool_Operand_Slot]bool
 	result := tool_operand_post_open(p, &after, present, f, &new_fds)

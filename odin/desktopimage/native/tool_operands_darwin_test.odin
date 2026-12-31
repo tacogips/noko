@@ -16,10 +16,12 @@ PREFLIGHT_TEST_DIGEST :: dd.Digest{
 PREFLIGHT_TEST_SET :: "candidate-01000000000000000000000000000000"
 PREFLIGHT_TEST_WORK :: "work-02000000000000000000000000000000"
 PREFLIGHT_TEST_DMG :: "noko-app-1.2.3-darwin-arm64.dmg"
+PREFLIGHT_TEST_PARENT :: "release"
 
 Preflight_Test_Files :: struct {
 	tmp, canonical: [1024]u8,
 	directory_created: bool,
+	container: posix.FD,
 	fd: [Tool_Operand_Slot]posix.FD,
 	approval: [8192]u8,
 	approval_len: int,
@@ -72,6 +74,7 @@ preflight_test_path :: proc(out: ^[1024]u8, parts: []string) -> string {
 }
 
 preflight_test_files_init :: proc(t: ^testing.T, f: ^Preflight_Test_Files) -> bool {
+	f.container = -1
 	for &fd in f.fd do fd = -1
 	base := posix.getenv("TMPDIR")
 	if !testing.expect(t, base != nil, "Require coordinator private TMPDIR") do return false
@@ -79,8 +82,23 @@ preflight_test_files_init :: proc(t: ^testing.T, f: ^Preflight_Test_Files) -> bo
 	dir := posix.mkdtemp(raw_data(f.tmp[:]))
 	if !testing.expect(t, dir != nil) do return false
 	f.directory_created = true
-	f.fd[.Parent] = posix.open(dir, {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK})
+	f.container = posix.open(dir, {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK})
+	if !testing.expect(t, f.container >= 0) do return false
+	container, container_err := held_file_stat(f.container)
+	if !testing.expect_value(t, container_err, .None) do return false
+	// The approval request names the release inode, so its digest can only
+	// be computed after creation. Use a distinct, pre-existing fixture lease.
+	creation_scope := Held_Metadata_Scope{
+		run = {0 = 91}, attempt = {0 = 92}, request = {0 = 93},
+		root = container.id, parent = container.id, slot = PREFLIGHT_TEST_PARENT, kind = .Directory,
+	}
+	release_fd, pin, created := held_metadata_capture_create(f.container, f.container, creation_scope,
+		{&creation_scope, preflight_test_scope_current})
+	f.fd[.Parent] = release_fd
+	if !testing.expect_value(t, created, Held_Metadata_Create_Failure{}) do return false
 	if !testing.expect(t, f.fd[.Parent] >= 0) do return false
+	f.pins.parent_creation_scope = creation_scope
+	f.pins.nodes[.Parent].creation = pin
 	// Read the kernel spelling independently of the production route walker.
 	if !testing.expect(t, posix.fcntl(f.fd[.Parent], posix.FCNTL_Cmd(50), raw_data(f.canonical[:])) >= 0) do return false
 	parent_path := string(cstring(raw_data(f.canonical[:])))
@@ -161,6 +179,12 @@ preflight_test_files_destroy :: proc(t: ^testing.T, f: ^Preflight_Test_Files) {
 		testing.expect_value(t, posix.unlinkat(f.fd[.Parent], PREFLIGHT_TEST_WORK, {.REMOVEDIR}), posix.result.OK)
 	}
 	if f.fd[.Parent] >= 0 do testing.expect_value(t, posix.close(f.fd[.Parent]), posix.result.OK)
+	if f.container >= 0 {
+		if posix.unlinkat(f.container, PREFLIGHT_TEST_PARENT, {.REMOVEDIR}) != .OK {
+			testing.expect_value(t, posix.errno(), .ENOENT)
+		}
+		testing.expect_value(t, posix.close(f.container), posix.result.OK)
+	}
 	if f.directory_created do testing.expect_value(t, posix.rmdir(cstring(raw_data(f.tmp[:]))), posix.result.OK)
 }
 
@@ -185,10 +209,14 @@ native_tool_operand_rechecks_reject_revision_and_membership_drift :: proc(t: ^te
 		mem.arena_init(&p.arena, scratch[:])
 		defer testing.expect_value(t, destroy_tool_preparation(&p), .None)
 		_, prepared := tool_operands_prepare(&p, input, r, {})
-		if !testing.expect_value(t, prepared, engine_ok()) do return
+		if !testing.expectf(t, prepared == engine_ok(), "%v operand preparation returned %v", fault, prepared) do return
 		fd := p.operands.nodes[.DMG].fd
 		cwd := p.operands.nodes[.Work].fd
 		testing.expect(t, fd >= 0 && cwd >= 0)
+		// Rechecks retain the admitted creation scope even if the caller reuses
+		// its input storage. The original proof must survive both passes.
+		f.pins.parent_creation_scope = {}
+		f.pins.nodes[.Parent].creation = {}
 		if !testing.expect_value(t, tool_operands_recheck(&p, {}, false), engine_ok()) do return
 		switch fault {
 		case .Unchanged:

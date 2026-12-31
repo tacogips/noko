@@ -7,6 +7,12 @@ import "core:sys/posix"
 import "core:testing"
 import dd "../../desktopdelivery"
 
+foreign import preflight_test_libc "system:c"
+foreign preflight_test_libc {
+	@(link_name = "fgetxattr")
+	preflight_test_get_xattr :: proc "c" (fd: i32, name: cstring, value: rawptr, size: uint, position: u32, flags: i32) -> int ---
+}
+
 Preflight_Test_Host :: struct {
 	calls: int,
 	no_restriction: bool,
@@ -102,12 +108,95 @@ native_tool_preflight_rejects_before_any_tool_start :: proc(t: ^testing.T) {
 		}
 		pre, result := prepare_native_tool(&p, input, b, r)
 		testing.expect_value(t, pre, Tool_Preflight{})
-		testing.expect_value(t, result, Engine_Outcome{.Refused, primary, .None})
+		testing.expectf(t, result == (Engine_Outcome{.Refused, primary, .None}),
+			"%v preflight returned %v, expected refusal %v", fault, result, primary)
 		testing.expect_value(t, host.calls, calls)
 		_, executable, cwd := native_prepared_tool(&p)
 		testing.expect_value(t, executable, posix.FD(-1))
 		testing.expect_value(t, cwd, posix.FD(-1))
 		testing.expect_value(t, destroy_tool_preparation(&p), .None)
+	}
+}
+
+@(test)
+native_tool_preflight_binds_original_creation_and_proves_absence :: proc(t: ^testing.T) {
+	Control :: enum {
+		Witnessed, Missing_Parent_Pin, Wrong_Parent_Slot, Wrong_Parent_Request, Wrong_Parent_Stamp,
+		Parent_Absence, Missing_Set_Pin, Missing_Checksum_Pin, Missing_Manifest_Pin, DMG_Absence,
+	}
+	for control in Control {
+		f: Preflight_Test_Files
+		ready := preflight_test_files_init(t, &f)
+		defer preflight_test_files_destroy(t, &f)
+		if !ready do return
+		// Query the live fixture independently of the observer and its pins.
+		// ENOATTR is the only valid absent result. No OS metadata is modified.
+		provenance: [Tool_Operand_Slot]int
+		for slot in ([2]Tool_Operand_Slot{.Parent, .DMG}) {
+			n := preflight_test_get_xattr(i32(f.fd[slot]), "com.apple.provenance", nil, 0, 0, 0)
+			err := posix.errno()
+			absent := n == -1 && err == posix.Errno(93)
+			if !testing.expectf(t, absent || (0 < n && n <= 4096),
+				"%v provenance probe returned length %v and errno %v", slot, n, err) {
+				return
+			}
+			if !testing.expectf(t, absent == (f.pins.nodes[slot].creation.stamp == HELD_METADATA_ABSENT),
+				"%v creation evidence disagrees with the provenance probe (length %v)", slot, n) {
+				return
+			}
+			provenance[slot] = n
+		}
+		input, b, r := preflight_test_inputs(&f)
+		host: Preflight_Test_Host
+		input.host = {&host, preflight_test_current}
+		// This fails specifically at the installation slash pin, after
+		// successful operand admission. No installed tools are needed.
+		install_edges: [4]dd.Root_ID
+		input.installation = {edges = install_edges[:], developer_root = {1, 1}, max_length = 4}
+		slot := Tool_Operand_Slot.Parent
+		want := dd.Error.Pin
+		switch control {
+		case .Witnessed:
+			want = .Identity
+		case .Missing_Parent_Pin:
+			f.pins.nodes[.Parent].creation = {}
+		case .Wrong_Parent_Slot:
+			f.pins.parent_creation_scope.slot = "wrong-release"
+		case .Wrong_Parent_Request:
+			f.pins.parent_creation_scope.request = b.grant.request
+		case .Wrong_Parent_Stamp:
+			stamp := &f.pins.nodes[.Parent].creation.stamp
+			stamp^ = {tag = 2, digest = {0 = 1}} if stamp^ == HELD_METADATA_ABSENT else HELD_METADATA_ABSENT
+			want = .Metadata
+		case .Parent_Absence, .DMG_Absence:
+			if control == .Parent_Absence {
+				f.pins.parent_creation_scope = {}
+			} else {
+				slot = .DMG
+			}
+			f.pins.nodes[slot].creation = {}
+			want = .Metadata if provenance[slot] > 0 else .Identity
+		case .Missing_Set_Pin:
+			slot = .Set
+			f.pins.nodes[slot].creation = {}
+		case .Missing_Checksum_Pin:
+			slot = .Checksum
+			f.pins.nodes[slot].creation = {}
+		case .Missing_Manifest_Pin:
+			slot = .Manifest
+			f.pins.nodes[slot].creation = {}
+		}
+		p: Tool_Preparation
+		defer testing.expect_value(t, destroy_tool_preparation(&p), .None)
+		pre, outcome := prepare_native_tool(&p, input, b, r)
+		testing.expect_value(t, pre, Tool_Preflight{})
+		testing.expectf(t, outcome == (Engine_Outcome{.Refused, want, .None}),
+			"%v preflight control at %v returned %v, expected refusal %v (parent provenance length %v, DMG length %v)",
+			control, slot, outcome, want, provenance[.Parent], provenance[.DMG])
+		testing.expect_value(t, host.calls, 1)
+		_, executable, cwd := native_prepared_tool(&p)
+		testing.expect_value(t, executable, posix.FD(-1))
+		testing.expect_value(t, cwd, posix.FD(-1))
 	}
 }
 

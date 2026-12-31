@@ -525,6 +525,9 @@ tool_approval_pins :: proc(input: Tool_Preparation_Input, g: Engine_Grant) -> dd
 
 // No tool starts here. The owner supplies independently retained pins and
 // admission facts. Do not pass a candidate-derived policy or revision.
+// A witnessed release parent keeps its original creation scope, relative to
+// its containing directory. The current approval independently pins its path
+// and identity. A release parent without a witness must prove absence.
 prepare_native_tool :: proc(p: ^Tool_Preparation, input: Tool_Preparation_Input,
 	boundary: Engine_Boundary, request: Engine_Tool_Request,
 ) -> (Tool_Preflight, Engine_Outcome) {
