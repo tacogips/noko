@@ -462,37 +462,16 @@ when NOKO_INBOXPROOF {
 		}
 	}
 
-	@(private = "file")
-	inboxproof_native_discord_restart :: proc(r: ^Inboxproof_Reply_Replay, cut: string) -> bool {
-		if !inboxproof_native_row(r, "Closed", "crash", "Keep") do return false
-		host, reader := &r.server.sources, r.reader
-		remote := &reader.remote
-		// Discord owns a source reservation. Only Telegram Updates acquires
-		// a second lock in inbound-accounts.v1 (ees_remote_reserve).
-		if !testing.expectf(r.t, remote.descriptor.operation == .Discord_Messages &&
-			remote.account_lock < 0 && host.remote.account_dir < 0, "%s: Discord reservation layout", cut) {
-			return false
-		}
-		name := cstring(&remote.reservation_name[0])
-		remote.reservation = i32(posix.openat(posix.FD(host.dir), name, {.RDWR, .NOFOLLOW, .NONBLOCK, .CLOEXEC}, {}))
-		if !testing.expectf(r.t, remote.reservation >= 0 && ees_source_lock(remote.reservation) &&
-			posix.fstat(posix.FD(remote.reservation), &remote.reservation_info) == .OK,
-			"%s: reacquire Discord source reservation", cut) {
-			return false
-		}
-		if !testing.expectf(r.t, ees_checkpoint_open(host, reader, r.a), "%s: reopen source checkpoint", cut) do return false
-		cp, read := ees_checkpoint(&reader.store, r.a)
-		if !testing.expectf(r.t, read && ees_remote_seen_open(host, reader, &cp), "%s: read checkpoint and reopen seen chain", cut) do return false
-		r.cp = cp
-		reader.disabled = false
-		return testing.expectf(r.t, ees_remote_recheck(host, reader, r.a), "%s: verify reopened source authority", cut) &&
-			testing.expectf(r.t, inboxproof_reply_open_stores(r), "%s: reopen inbound stores", cut)
-	}
-
 	@(test)
 	inboxproof_reply_native_discord_reopen :: proc(t: ^testing.T) {
 		_ = inboxproof_native_check(t, "Discord reserved projection reopen", proc(r: ^Inboxproof_Reply_Replay, _: rawptr) -> bool {
-			if !inboxproof_native_project(r) || !inboxproof_native_discord_restart(r, "Reserved") do return false
+			if !inboxproof_native_project(r) || !inboxproof_native_restart(r, "Reserved") do return false
+			host, reader := &r.server.sources, r.reader
+			if !testing.expect(r.t, reader.remote.descriptor.operation == .Discord_Messages &&
+				reader.remote.reservation >= 0 && reader.remote.account_lock < 0 && host.remote.account_dir < 0 &&
+				ees_remote_recheck(host, reader, r.a), "Discord source authority after shared reopen") {
+				return false
+			}
 			image, read := inboxproof_reply_observe(r)
 			return testing.expectf(r.t, read && image.open && image.armed && image.claim == "Reserved" &&
 				image.outcome == "Absent" && image.witness == "Exact" && image.log == "Durable" &&
@@ -500,6 +479,73 @@ when NOKO_INBOXPROOF {
 				image.owner == {} && image.attempt == {} && image.callbacks == 0 && image.posts == 0,
 				"Discord reserved projection after reopen: read=%v image=%+v", read, image)
 		}, platform = .Discord)
+	}
+
+	@(test)
+	inboxproof_reply_native_discord_seen :: proc(t: ^testing.T) {
+		_ = inboxproof_native_check(t, "Discord witness publication and reuse", proc(r: ^Inboxproof_Reply_Replay, _: rawptr) -> bool {
+			if !inboxproof_native_project(r) ||
+			   !inboxproof_native_row(r, "Ok", "abandon", "Exact", "Commit") ||
+			   !inboxproof_native_restart(r, "No_Effect") {
+				return false
+			}
+			before := inboxproof_reply_observe(r) or_return
+			if !testing.expect(r.t, before.seen == "Absent" && !before.seen_checked &&
+				before.armed && before.cursor == "Prior" && before.outcome == "No_Effect" &&
+				before.session == r.admitted && before.session != {} && before.callbacks == 0 && before.posts == 0,
+				"Discord terminal receipt before seen") {
+				return false
+			}
+			if !inboxproof_native_row(r, "Unrecorded", "seen", "Conflict", "Commit") ||
+			   !inboxproof_native_row(r, "Published", "seen", "Exact", "Commit") {
+				return false
+			}
+			checked := before
+			checked.seen, checked.seen_checked = "Exact", true
+			published := inboxproof_reply_observe(r) or_return
+			if !testing.expect(r.t, published == checked, "Discord witness leaf published without advancing the checkpoint") ||
+			   !inboxproof_native_restart(r, "No_Effect") {
+				return false
+			}
+			checked.seen_checked = false
+			reopened := inboxproof_reply_observe(r) or_return
+			if !testing.expect(r.t, reopened == checked, "Discord witness survives reopen without a cached check") ||
+			   !inboxproof_native_row(r, "Reused", "seen", "Exact", "Commit") {
+				return false
+			}
+			reused := inboxproof_reply_observe(r) or_return
+			return testing.expect(r.t, reused == published && r.reader.remote.account_lock < 0 &&
+				ees_remote_recheck(&r.server.sources, r.reader, r.a), "Discord witness reuse preserves source authority and state")
+		}, platform = .Discord)
+	}
+
+	@(test)
+	inboxproof_reply_native_telegram_reopen_locks :: proc(t: ^testing.T) {
+		_ = inboxproof_native_check(t, "Telegram source and account lock contention", proc(r: ^Inboxproof_Reply_Replay, _: rawptr) -> bool {
+			if !inboxproof_native_project(r) || !inboxproof_native_row(r, "Closed", "crash", "Keep") do return false
+			before := inboxproof_reply_observe(r) or_return
+			host, reader := &r.server.sources, r.reader
+			for account in ([2]bool{false, true}) {
+				dir := host.remote.account_dir if account else host.dir
+				name := cstring(&reader.remote.account_name[0]) if account else cstring(&reader.remote.reservation_name[0])
+				{
+					contender := posix.openat(posix.FD(dir), name, {.RDWR, .NOFOLLOW, .NONBLOCK, .CLOEXEC}, {})
+					if !testing.expectf(r.t, contender >= 0, "open competing Telegram lock (account=%v)", account) do return false
+					defer inboxproof_reply_expect(r, posix.close(contender) == .OK, "close competing Telegram lock")
+					if !testing.expectf(r.t, ees_source_lock(i32(contender)), "hold competing Telegram lock (account=%v)", account) do return false
+					_, reopened := inboxproof_reply_apply(r, "reopen", {})
+					after := inboxproof_reply_observe(r) or_return
+					if !testing.expectf(r.t, !reopened && !r.open && after == before,
+						"shared reopen refuses occupied Telegram lock (account=%v) without changing the persisted state", account) {
+						return false
+					}
+					if !inboxproof_reply_close_source(r) do return false
+				}
+			}
+			return inboxproof_native_row(r, "Reserved", "reopen") &&
+				testing.expect(r.t, reader.remote.reservation >= 0 && reader.remote.account_lock >= 0 &&
+					ees_remote_recheck(host, reader, r.a), "Telegram source authority after both locks are released")
+		})
 	}
 
 	@(private = "file")
@@ -527,7 +573,8 @@ when NOKO_INBOXPROOF {
 		r.send.current = false
 		if !inboxproof_native_row(r, "Ok", "settle", "Confirmed" if phase == "Posted" else "Lost",
 			"Conflict" if phase == "Posted" else "Exact", "Commit") ||
-		   !inboxproof_native_discord_restart(r, phase) {
+		   !inboxproof_native_restart(r, "Uncertain") ||
+		   !testing.expectf(r.t, ees_remote_recheck(&r.server.sources, r.reader, r.a), "%s: verify reopened source authority", phase) {
 			return false
 		}
 		image, read := inboxproof_reply_observe(r)

@@ -97,7 +97,7 @@ when NOKO_INBOXPROOF {
 
 	@(private = "file")
 	inboxproof_reply_lock :: proc(dir: i32, name: cstring, fd: ^i32, info: ^posix.stat_t) -> bool {
-		fd^ = i32(posix.openat(posix.FD(dir), name, {.RDWR, .CREAT, .NOFOLLOW, .CLOEXEC}, {.IRUSR, .IWUSR}))
+		fd^ = i32(posix.openat(posix.FD(dir), name, {.RDWR, .CREAT, .NOFOLLOW, .NONBLOCK, .CLOEXEC}, {.IRUSR, .IWUSR}))
 		return fd^ >= 0 && ees_source_lock(fd^) && posix.fstat(posix.FD(fd^), info) == .OK
 	}
 
@@ -105,9 +105,13 @@ when NOKO_INBOXPROOF {
 	inboxproof_reply_open_source :: proc(r: ^Inboxproof_Reply_Replay) -> bool {
 		host, reader := &r.server.sources, r.reader
 		remote := &reader.remote
-		if !inboxproof_reply_lock(host.dir, cstring(&remote.reservation_name[0]), &remote.reservation, &remote.reservation_info) ||
-		   !inboxproof_reply_lock(host.remote.account_dir, cstring(&remote.account_name[0]), &remote.account_lock, &remote.account_info) ||
-		   !ees_checkpoint_open(host, reader, r.a) { return false }
+		if !inboxproof_reply_lock(host.dir, cstring(&remote.reservation_name[0]), &remote.reservation, &remote.reservation_info) do return false
+		// Match source startup: only Telegram Updates also owns an account lock.
+		if remote.descriptor.operation == .Telegram_Updates &&
+		   !inboxproof_reply_lock(host.remote.account_dir, cstring(&remote.account_name[0]), &remote.account_lock, &remote.account_info) {
+			return false
+		}
+		if !ees_checkpoint_open(host, reader, r.a) do return false
 		cp, valid := ees_checkpoint(&reader.store, r.a)
 		if !valid || !ees_remote_seen_open(host, reader, &cp) do return false
 		r.cp = cp
