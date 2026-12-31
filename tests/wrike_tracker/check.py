@@ -591,3 +591,121 @@ def private_schema_and_sync_failure(binary):
         j.plan(events[-2], "tasks.update", codes=3)
         assert len(j.remote.writes) == 3 and j.events()[-2]["state"] == "quarantined"
 
+
+def continuous_and_revocation(binary):
+    with case(binary) as j:
+        head = j.ready()[0]
+        plan = j.prepare(head, "tasks.create", approve=False)
+        with j.live(once=False) as child:
+            until(lambda: j.sql("SELECT holder FROM specialist_service_leases " + LEASE) not in ([], [(None,)]))
+            assert j.approve(head, "tasks.create", plan)["state"] == "approved"
+            until(lambda: j.events()[0]["state"] == "delivered")
+            child.terminate()
+            out, err = child.communicate(timeout=15)
+            assert child.returncode == 0 and json.loads(out)["mode"] == "durable_supervised_lanes", err
+        assert j.sql("SELECT holder FROM specialist_service_leases " + LEASE) == [(None,)]
+        assert len(j.remote.writes) == 1
+    with case(binary) as j:
+        head = j.ready()[0]
+        j.prepare(head, "tasks.create")
+        with j.live("before-send", once=False) as child:
+            child.terminate()
+            child.send_signal(signal.SIGCONT)
+            out, err = child.communicate(timeout=15)
+            assert child.returncode == 0 and json.loads(out)["mode"] == "durable_supervised_lanes", err
+        assert j.sql("SELECT holder FROM specialist_service_leases " + LEASE) == [(None,)]
+        assert j.events()[0]["state"] == "pending" and not j.remote.writes
+    with case(binary) as j:
+        head = j.ready()[0]
+        j.prepare(head, "tasks.create")
+        j.cli.wrike("auth", "logout", "--account", "writer")
+        before = j.peer.count()
+        assert "account or folder grant refused" in j.serve(codes=1)
+        assert j.peer.count() == before
+
+
+def until(predicate):
+    end = time.monotonic() + 35
+    while time.monotonic() < end:
+        if predicate():
+            return
+        time.sleep(0.02)
+    raise AssertionError("timed out waiting for a tracker operation")
+
+
+def matrix_handoff(binary, driver):
+    with case(binary) as j:
+        j.catalog()
+        j.profiles()
+        matrix_dir = j.cli.work / "matrix-peer"
+        matrix_dir.mkdir(mode=0o700)
+        room = "!tracker:fixture"
+        event_id = "$handoff"
+        matrix_puts = []
+
+        def matrix(call):
+            method, path, _, _, auth, authority = call
+            assert auth == "Bearer " + MATRIX_TOKEN and authority == HOST
+            if method == "GET":
+                assert path == "/_matrix/client/v3/sync"
+                return 200, {"next_batch": "cursor-1", "rooms": {"join": {room: {"timeline": {"events": [{
+                    "type": "m.room.message", "event_id": event_id, "sender": "@owner:fixture",
+                    "content": {"msgtype": "m.text", "body": "explicit handoff"},
+                }]}}}}}
+            assert method == "PUT" and path.startswith("/_matrix/client/v3/rooms/%21tracker%3Afixture/send/m.room.message/")
+            matrix_puts.append(path)
+            return 200, {"event_id": f"$receipt-{len(matrix_puts)}"}
+
+        peer = Peer(matrix_dir, matrix)
+        try:
+            def drive(mode):
+                cfg = {"matrix": {"homeserver": f"https://{HOST}", "roomId": room, "accountId": "matrix-owner",
+                                  "localUserId": "@bot:fixture", "accessTokenEnvironment": "MATRIX_FIXTURE_TOKEN"}}
+                path = put_json(matrix_dir / "input.json", {"config": json.dumps(cfg), "port": peer.port,
+                    "ca": str(peer.ca), "root": str(j.root), "routing": json.dumps({
+                        "workflow": "flow", "specialistConfig": "{}", "variables": {}, "body": "",
+                    }), "position": "", "mode": mode})
+                proc = subprocess.run([driver, str(path)], input=MATRIX_TOKEN.encode(), cwd=matrix_dir,
+                                      env=j.cli.env, capture_output=True, timeout=45)
+                canary_free(proc.stdout + proc.stderr)
+                assert proc.returncode == 0, (proc.stdout, proc.stderr)
+                return json.loads(proc.stdout)
+
+            assert drive("once-intake")["accepted"] == [event_id]
+            j.name = "matrix-" + hashlib.sha256(event_id.encode()).hexdigest()[:48]
+            principal, = j.sql("SELECT principal FROM specialist_tasks WHERE task_id=?", j.name)[0]
+            j.authorize(principal=principal)
+            j.enrollment()
+            events = j.start_job()
+            assert not matrix_puts and not j.remote.writes
+            j.prepare(events[0], "tasks.create")
+            j.serve()
+            tracker_before = j.events()
+            assert tracker_before[0]["state"] == "delivered" and tracker_before[1]["state"] == "pending"
+            # The Matrix lane consumes the original outbox and its acknowledgments
+            # never settle any tracker version.
+            assert drive("once-delivery")["delivered"]
+            assert matrix_puts and j.events() == tracker_before
+            assert len(j.remote.writes) == 1
+        finally:
+            peer.close()
+
+
+def main():
+    if len(sys.argv) != 4:
+        raise SystemExit(__doc__)
+    binary, driver, scratch = map(lambda p: Path(p).resolve(strict=True), sys.argv[1:])
+    for path in (scratch, *scratch.parents):
+        info = path.stat()
+        assert info.st_uid in (0, os.geteuid()) and stat.S_IMODE(info.st_mode) & 0o022 == 0, path
+    os.environ["NOKO_WRIKE_TMP"] = str(scratch)
+    for check in (policy_denials, clean_lifecycle, expiry_and_first_write, restart_cuts, uncertain_cases,
+                  private_schema_and_sync_failure, continuous_and_revocation):
+        check(binary)
+        print(f"ok {check.__name__}", flush=True)
+    matrix_handoff(binary, driver)
+    print("ok matrix_handoff", flush=True)
+
+
+if __name__ == "__main__":
+    main()
