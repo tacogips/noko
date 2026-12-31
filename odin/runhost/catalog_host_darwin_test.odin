@@ -501,8 +501,8 @@ native_catalog_requires_an_adapter_and_stays_local :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.begins, 0)
 	testing.expect_value(t, execute_catalog(req, &host, p, context.allocator, &out), 1)
 	testing.expect(t, report_code(&out) == "denied" && f.revals == 0 && f.releases == 1)
-	p.public_native = {fp.PUBLIC_NATIVE_VERSION, &f, proc(ctx: rawptr, op: fp.Native_Op, view: fp.Native_View) -> ([32]u8, bool) {return [32]u8{0 = 1}, true},
-		native_catalog_probe, proc(ctx: rawptr, state: ^Native_Cancel) {}}
+	p.public_native = {version = fp.PUBLIC_NATIVE_VERSION, ctx = &f, identity = proc(ctx: rawptr, op: fp.Native_Op, view: fp.Native_View) -> ([32]u8, bool) {return [32]u8{0 = 1}, true},
+		run = native_catalog_probe, cancel = proc(ctx: rawptr, state: ^Native_Cancel) {}}
 	code := execute_catalog(req, &host, p, context.allocator, &out)
 	testing.expectf(t, code == 0 && out.kind == .View_Report && out.view.terminal.cause == .Succeeded,
 		"native start exit %d code %s", code, report_code(&out))

@@ -43,8 +43,8 @@ native_stop_reaches_the_owned_worker_before_join :: proc(t: ^testing.T) {
 		fixture: Native_Stop_Fixture
 		// lifetime: the fixture and native slot stay in this frame through the pool join.
 		slot := Native_Slot{
-			adapter = {fp.PUBLIC_NATIVE_VERSION, &fixture, native_stop_fixture_identity,
-				native_stop_fixture_run, native_stop_fixture_signal},
+			adapter = {version = fp.PUBLIC_NATIVE_VERSION, ctx = &fixture, identity = native_stop_fixture_identity,
+				run = native_stop_fixture_run, cancel = native_stop_fixture_signal},
 			op = .Public_Page, view = fp.Public_Page_View{url = "https://example.org/"},
 			identity = [32]u8{0 = 1}, deadline = time.tick_add(time.tick_now(), 5*time.Second),
 		}
