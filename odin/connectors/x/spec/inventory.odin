@@ -107,11 +107,13 @@ Row :: struct {
 	fields: []string,
 }
 
+@(private)
 ROWS := [ID]Row{
+	.Invalid = {},
 	.account_me = {.account_me, "account_me", "accountMe", .Reader, .Read, .GET, "/2/users/me", []Parameter{}, []string{"id", "username", "name", "createdAt", "description", "location", "url", "verified", "profileImageUrl", "metrics"}},
-	.posts = {.posts, "posts", "posts", .Reader, .Read, .GET, "/2/tweets", []Parameter{{"ids", .IDs, true}}, []string{"id", "text", "authorId", "createdAt", "lang", "metrics", "author", "urls", "media", "references", "availability"}},
-	.search_posts = {.search_posts, "search_posts", "searchPosts", .Reader, .Read, .GET, "/2/tweets/search/recent", []Parameter{{"query", .Text, true}, {"maxResults", .Int, false}, {"sinceId", .ID, false}, {"nextToken", .Cursor, false}, {"startTime", .Text, false}, {"endTime", .Text, false}}, []string{"id", "text", "authorId", "createdAt", "lang", "metrics", "author", "urls", "media", "references", "availability"}},
-	.following_timeline = {.following_timeline, "following_timeline", "followingTimeline", .Reader, .Read, .GET, "/2/users/me", []Parameter{{"maxResults", .Int, false}, {"maxUsers", .Int, false}, {"maxResultsPerUser", .Int, false}, {"includePromoted", .Bool, false}}, []string{"id", "text", "authorId", "createdAt", "lang", "metrics", "author", "urls", "media", "references", "availability"}},
+	.posts = {.posts, "posts", "posts", .Reader, .Read, .GET, "/2/tweets", []Parameter{{"ids", .IDs, true}}, []string{"id", "text", "authorId", "createdAt", "lang", "metrics", "author", "urls", "media", "references", "availability", "promotionStatus"}},
+	.search_posts = {.search_posts, "search_posts", "searchPosts", .Reader, .Read, .GET, "/2/tweets/search/recent", []Parameter{{"query", .Text, true}, {"maxResults", .Int, false}, {"sinceId", .ID, false}, {"nextToken", .Cursor, false}, {"startTime", .Text, false}, {"endTime", .Text, false}}, []string{"id", "text", "authorId", "createdAt", "lang", "metrics", "author", "urls", "media", "references", "availability", "promotionStatus"}},
+	.following_timeline = {.following_timeline, "following_timeline", "followingTimeline", .Reader, .Read, .GET, "/2/users/me", []Parameter{{"maxResults", .Int, false}, {"maxUsers", .Int, false}, {"maxResultsPerUser", .Int, false}, {"includePromoted", .Bool, false}}, []string{"id", "text", "authorId", "createdAt", "lang", "metrics", "author", "urls", "media", "references", "availability", "promotionStatus"}},
 	.lists_get = {.lists_get, "lists.get", "", .Reader, .Unavailable, .GET, "/2/lists/{listId}", []Parameter{{"listId", .Path, true}}, []string{"id", "name"}},
 	.lists_members = {.lists_members, "lists.members", "", .Reader, .Unavailable, .GET, "/2/lists/{listId}/members", []Parameter{{"listId", .Path, true}}, []string{"id", "username"}},
 	.lists_posts = {.lists_posts, "lists.posts", "", .Reader, .Unavailable, .GET, "/2/lists/{listId}/tweets", []Parameter{{"listId", .Path, true}}, []string{"id", "text"}},
@@ -123,8 +125,8 @@ ROWS := [ID]Row{
 	.digest_validate_summary_output = {.digest_validate_summary_output, "digest.validate-summary-output", "", .Reader, .Local_Read, .None, "", []Parameter{{"input", .JSON, true}}, []string{"payload"}},
 	.digest_persist_state = {.digest_persist_state, "digest.persist-state", "", .Reader, .Local_Write, .None, "", []Parameter{{"input", .JSON, true}}, []string{"payload"}},
 	.digest_no_digest_output = {.digest_no_digest_output, "digest.no-digest-output", "", .Reader, .Local_Read, .None, "", []Parameter{{"input", .JSON, true}}, []string{"payload"}},
-	.stream_sample = {.stream_sample, "stream.sample", "", .Reader, .Stream, .GET, "/2/tweets/sample/stream", []Parameter{{"maxEvents", .Int, false}, {"durationSeconds", .Int, false}}, []string{"count"}},
-	.stream_filtered = {.stream_filtered, "stream.filtered", "", .Reader, .Stream, .GET, "/2/tweets/search/stream", []Parameter{{"maxEvents", .Int, false}, {"durationSeconds", .Int, false}}, []string{"count"}},
+	.stream_sample = {.stream_sample, "stream.sample", "", .Reader, .Stream, .GET, "/2/tweets/sample/stream", []Parameter{{"maxEvents", .Int, false}, {"durationSeconds", .Int, false}}, []string{"id", "text", "authorId", "createdAt", "lang", "metrics"}},
+	.stream_filtered = {.stream_filtered, "stream.filtered", "", .Reader, .Stream, .GET, "/2/tweets/search/stream", []Parameter{{"maxEvents", .Int, false}, {"durationSeconds", .Int, false}}, []string{"id", "text", "authorId", "createdAt", "lang", "metrics"}},
 	.create_post = {.create_post, "create_post", "createPost", .Writer, .Write, .POST, "/2/tweets", []Parameter{{"text", .Text, true}}, []string{"id", "text"}},
 	.reply_to_post = {.reply_to_post, "reply_to_post", "replyToPost", .Writer, .Write, .POST, "/2/tweets", []Parameter{{"replyToPostId", .ID, true}, {"text", .Text, true}}, []string{"id", "text"}},
 	.quote_post = {.quote_post, "quote_post", "quotePost", .Writer, .Write, .POST, "/2/tweets", []Parameter{{"quotedPostId", .ID, true}, {"text", .Text, true}}, []string{"id", "text"}},
@@ -181,7 +183,7 @@ ROWS := [ID]Row{
 	.initialize_chat_group = {.initialize_chat_group, "initialize_chat_group", "initializeChatGroup", .Writer, .Write, .POST, "/2/chat/conversations/group/initialize", []Parameter{}, []string{"ok", "payload"}},
 	.upload_media = {.upload_media, "upload_media", "uploadMedia", .Writer, .Upload, .POST, "/2/media/upload", []Parameter{{"filePath", .File, true}, {"mediaCategory", .Text, true}, {"mediaType", .Text, false}, {"shared", .Bool, false}, {"additionalOwners", .IDs, false}}, []string{"id", "mediaKey"}},
 	.append_media_upload = {.append_media_upload, "append_media_upload", "appendMediaUpload", .Writer, .Upload, .POST, "/2/media/upload/{mediaId}/append", []Parameter{{"filePath", .File, true}, {"mediaId", .Path, true}, {"segmentIndex", .Int, true}}, []string{"id"}},
-	.append_chat_media_upload = {.append_chat_media_upload, "append_chat_media_upload", "appendChatMediaUpload", .Writer, .Upload, .POST, "/2/chat/media/upload/{mediaId}/append", []Parameter{{"filePath", .File, true}, {"mediaId", .Path, true}, {"segmentIndex", .Int, true}}, []string{"id"}},
+	.append_chat_media_upload = {.append_chat_media_upload, "append_chat_media_upload", "appendChatMediaUpload", .Writer, .Upload, .POST, "/2/chat/media/upload/{id}/append", []Parameter{{"filePath", .File, true}, {"id", .Path, true}, {"conversationId", .Text, true}, {"mediaHashKey", .Text, true}, {"segmentIndex", .Int, true}}, []string{"id"}},
 }
 
 get :: proc "contextless" (id: ID) -> Row {
@@ -209,7 +211,8 @@ table_valid :: proc "contextless" () -> bool {
 	for row, index in ROWS {
 		if index == .Invalid {continue}
 		if row.id != index || row.name == "" || row.role == .Invalid {return false}
-		for prior in ROWS[:int(index)] {
+		for j in 0..<int(index) {
+			prior := ROWS[ID(j)]
 			if prior.name == row.name || (row.root != "" && prior.root == row.root) {return false}
 		}
 		for parameter, number in row.parameters {
