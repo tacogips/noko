@@ -173,7 +173,7 @@ when NOKO_INBOXPROOF {
 		{"claim", "Absent|Reserved|Active|Released"}, {"session", i64(2)}, {"generation", i64(1)}, {"owner", i64(2)},
 		{"log", "Absent|Unsynced|Durable|Torn"}, {"logId", i64(2)}, {"attempt", i64(2)}, {"attemptGeneration", i64(1)},
 		{"outcome", "Absent|Delivered|Rejected|No_Effect|Uncertain"}, {"proof", "Absent|Unsettled|Settled"},
-		{"terminalSnapshot", Inboxproof_Field_Kind.Boolean}, {"issuePhase", "Absent|Fenced|Entered|Silent|Posted"},
+		{"journalSettled", Inboxproof_Field_Kind.Boolean}, {"terminalSnapshot", Inboxproof_Field_Kind.Boolean}, {"issuePhase", "Absent|Fenced|Entered|Silent|Posted"},
 		{"seen", "Absent|Exact|Conflict"}, {"seenChecked", Inboxproof_Field_Kind.Boolean}, {"cursor", "Prior|Candidate"}, {"otherReceipt", Inboxproof_Field_Kind.Boolean},
 		{"admittedId", i64(2)}, {"projections", i64(2)}, {"callbacks", i64(2)}, {"posts", i64(2)}, {"promotions", i64(2)},
 		{"rival", "|Duplicate|Busy"}, {"repaired", Inboxproof_Field_Kind.Boolean}, {"issueAuthorized", Inboxproof_Field_Kind.Boolean}, {"handoffProven", Inboxproof_Field_Kind.Boolean},
