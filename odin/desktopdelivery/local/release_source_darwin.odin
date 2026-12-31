@@ -102,11 +102,12 @@ decode_release_build :: proc(bytes: []u8, pin: dd.Build_Pin) -> (Release_Build_R
 		if name != expected || digest == {} do return {}, .Record
 		out.dependencies[i] = {name, digest}
 	}
+	role_leaves := ROLE_LEAF
 	for role in dd.Role {
 		count := int(get_u32(&r))
 		check := r
 		if count <= 0 || count > MAX_ARGS ||
-		   !read_build_arguments(&check, role, b.mode, b.version, ROLE_LEAF[role], count) {
+		   !read_build_arguments(&check, role, b.mode, b.version, role_leaves[role], count) {
 			return {}, .Record
 		}
 		out.counts[role] = count
@@ -161,9 +162,10 @@ release_match_build :: proc(actual: ^Release_Build_Record, e: ^Release_Source_Ex
 	compiler := fmt.bprintf(compiler_buffer[:], "%s/odin", e.toolchain.path)
 	generation: [64]u8
 	pending := pin_name(".build-", e.build.generation, &generation)
+	role_leaves := ROLE_LEAF
 	for role in dd.Role {
 		output_buffer: [PATH_CAP+5]u8
-		output := fmt.bprintf(output_buffer[:], "-out:%s/%s/%s", e.workspace.path, string(pending), ROLE_LEAF[role])
+		output := fmt.bprintf(output_buffer[:], "-out:%s/%s/%s", e.workspace.path, string(pending), role_leaves[role])
 		count := actual.counts[role]
 		output_index := count - (2 if role == .CLI else 1)
 		// The structural parser fixed all other words and their positions.
@@ -530,7 +532,8 @@ read_release_source :: proc(workspace: ^Workspace, expected: Release_Source_Expe
                             lease: Release_Source_Lease, allocator: mem.Allocator) -> (Release_Source, dd.Outcome) {
 	if workspace == nil || workspace.metadata_store == nil || lease.current == nil do return {}, refusal(.Authority)
 	if allocator.procedure == nil do return {}, refusal(.Allocation)
-	if err := release_expected_valid(&expected); err != .None do return {}, refusal(err)
+	request := expected
+	if err := release_expected_valid(&request); err != .None do return {}, refusal(err)
 	lock, locked := work_lock(workspace)
 	if locked != .None do return {}, refusal(locked)
 
@@ -540,10 +543,10 @@ read_release_source :: proc(workspace: ^Workspace, expected: Release_Source_Expe
 	r: Release_Source_Read
 	// These buffers outlive every retained descriptor and its borrowed name.
 	build_buf, stage_buf, evidence_buf: [64]u8
-	build_name := pin_name("build-", expected.build.generation, &build_buf)
-	stage_name := pin_name("stage-", expected.bundle.generation, &stage_buf)
-	evidence_name := pin_name("stage-metadata-", expected.bundle.generation, &evidence_buf)
-	err := release_read_locked(workspace, store, &expected, lease, &r, &out, build_name, stage_name, evidence_name)
+	build_name := pin_name("build-", request.build.generation, &build_buf)
+	stage_name := pin_name("stage-", request.bundle.generation, &stage_buf)
+	evidence_name := pin_name("stage-metadata-", request.bundle.generation, &evidence_buf)
+	err := release_read_locked(workspace, store, &request, lease, &r, &out, build_name, stage_name, evidence_name)
 	release_close_read(&r)
 	if posix.close(lock) != .OK do r.cleanup = .IO
 	result := refusal(err)
@@ -555,6 +558,6 @@ read_release_source :: proc(workspace: ^Workspace, expected: Release_Source_Expe
 		release_source_destroy(&out)
 		return {}, result
 	}
-	out.build, out.bundle, out.target = expected.build, expected.bundle, RELEASE_SOURCE_TARGET
+	out.build, out.bundle, out.target = request.build, request.bundle, RELEASE_SOURCE_TARGET
 	return out, result
 }

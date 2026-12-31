@@ -156,7 +156,8 @@ release_fixture_tree :: proc(bundle: ^dd.Bundle, portable: bool) -> dd.Digest {
 		release_test_be32(buffer[at:], u32(m.length >> 32))
 		release_test_be32(buffer[at+4:], u32(m.length))
 		at += 8
-		at += copy(buffer[at:], m.digest[:])
+		digest := m.digest
+		at += copy(buffer[at:], digest[:])
 	}
 	return hash_bytes(buffer[:at])
 }
@@ -201,9 +202,9 @@ release_fixture_stage :: proc(t: ^testing.T, f: ^Release_Fixture, icon: []u8, va
 		}
 		bytes := icon
 		if part.kind == .Plist do bytes = plist_bytes
-		if part.kind == .Executable do bytes = transmute([]u8)f.image[part.role][:]
+		if part.kind == .Executable do bytes = mem.slice_to_bytes(f.image[part.role][:])
 		if variant == .Different_Image && part.kind == .Executable && part.role == .CLI {
-			bytes = transmute([]u8)other_image[:]
+			bytes = mem.slice_to_bytes(other_image[:])
 		}
 		bundle.members[i].length = u64(len(bytes))
 		bundle.members[i].digest = hash_bytes(bytes)
@@ -285,18 +286,20 @@ release_fixture_make :: proc(t: ^testing.T, f: ^Release_Fixture, variant := Rele
 	}
 	compiler := fmt.bprintf(f.compiler[:], "%s/odin", e.toolchain.path)
 	roles := [dd.Role]cstring{.App = "noko-app", .CLI = "noko", .Storage = "noko-storage"}
+	role_sources := ROLE_SOURCE
+	role_vets := ROLE_VET
 	for leaf, role in roles {
 		f.image[role] = RELEASE_FIXTURE_IMAGE
 		f.image[role][26] = u32le(u32(role)+1)
-		bytes := transmute([]u8)f.image[role][:]
+		bytes := mem.slice_to_bytes(f.image[role][:])
 		id: dd.Root_ID
 		if !testing.expect_value(t, write_leaf(f.build_fd, leaf, 0o755, bytes, &id), dd.Error.None) do return false
 		f.build.members[role] = {string(leaf), .Executable, role, 0o755, u64(len(bytes)), hash_bytes(bytes)}
 		output := fmt.bprintf(f.output[role][:], "-out:%s/.build-2f000000000000000000000000000000/%s",
 		                      e.workspace.path, string(leaf))
-		f.argv[role] = {compiler, "build", ROLE_SOURCE[role], "-target:darwin_arm64", "-minimum-os-version:14.0",
+		f.argv[role] = {compiler, "build", role_sources[role], "-target:darwin_arm64", "-minimum-os-version:14.0",
 		                "-thread-count:1", "-no-rpath", "-extra-linker-flags:-Wl,-no_source_version",
-		                "-vet", "-vet-nil-deref", "-vet-uninitialized", "-vet-atomic-access", ROLE_VET[role],
+		                "-vet", "-vet-nil-deref", "-vet-uninitialized", "-vet-atomic-access", role_vets[role],
 		                "-o:speed", output, "-define:NOKO_VERSION=" + RELEASE_FIXTURE_VERSION}
 		count := 16 if role == .CLI else 15
 		e.arguments[role] = f.argv[role][:count]
@@ -345,7 +348,7 @@ release_source_reads_held_darwin_snapshot :: proc(t: ^testing.T) {
 		switch member.kind {
 		case .Executable:
 			testing.expect(t, release_valid_image(got.files[i]))
-			testing.expect(t, slice.equal(got.files[i], transmute([]u8)f.image[member.role][:]))
+			testing.expect(t, slice.equal(got.files[i], mem.slice_to_bytes(f.image[member.role][:])))
 		case .Directory: testing.expect(t, got.files[i] == nil)
 		case .Plist: testing.expect(t, hash_bytes(got.files[i]) == member.digest)
 		case .Icon: testing.expect(t, hash_bytes(got.files[i]) == f.expected.icon)
@@ -381,6 +384,7 @@ release_source_binds_every_dependency_and_role_vector :: proc(t: ^testing.T) {
 		e.build = pin
 		release_expect_denial(t, &f, e, .Pin)
 	}
+	role_leaves := ROLE_LEAF
 	for role in dd.Role {
 		for word in 0..<len(f.build.arguments[role]) {
 			args := f.argv[role]
@@ -390,7 +394,7 @@ release_source_binds_every_dependency_and_role_vector :: proc(t: ^testing.T) {
 				args[word] = "/different compiler/odin"
 				primary = .Pin
 			case 14:
-				args[word] = fmt.tprintf("-out:/other parent/.build-2f000000000000000000000000000000/%s", ROLE_LEAF[role])
+				args[word] = fmt.tprintf("-out:/other parent/.build-2f000000000000000000000000000000/%s", role_leaves[role])
 				primary = .Pin
 			case:
 				args[word] = "unexpected"
@@ -499,6 +503,7 @@ release_source_requires_current_roots_pins_and_creation_evidence :: proc(t: ^tes
 @(test)
 release_source_rejects_foreign_stage_formats_and_cross_record_drift :: proc(t: ^testing.T) {
 	for primary, variant in ([Release_Fixture_Stage]dd.Error{
+		.Darwin = .None,
 		.Portable_Plist = .Metadata, .Portable_Tree = .Record,
 		.Different_Image = .Identity, .Wrong_Build = .Pin,
 	}) {
@@ -536,7 +541,7 @@ release_source_reopens_files_and_evidence_after_observation :: proc(t: ^testing.
 		owner_fd := f.roots[.Owner].directory.fd
 		state := Release_Fixture_Drift{from = owner_fd}
 		mode := u16(0o755)
-		bytes := transmute([]u8)f.image[.CLI][:]
+		bytes := mem.slice_to_bytes(f.image[.CLI][:])
 		primary := dd.Error.Identity
 		switch replacement {
 		case 0:
@@ -571,7 +576,7 @@ release_source_rejects_fifo_hard_link_and_extra_member :: proc(t: ^testing.T) {
 	release_expect_denial(t, &f, f.expected, .Identity)
 	if !testing.expect(t, posix.unlinkat(workspace.fd, "hard-link", {}) == .OK) do return
 	id: dd.Root_ID
-	if !testing.expect_value(t, write_leaf(f.macos_fd, "extra", 0o644, transmute([]u8)"extra", &id), dd.Error.None) do return
+	if !testing.expect_value(t, write_leaf(f.macos_fd, "extra", 0o644, transmute([]u8)string("extra"), &id), dd.Error.None) do return
 	release_expect_denial(t, &f, f.expected, .Membership)
 	if !testing.expect(t, posix.unlinkat(f.macos_fd, "extra", {}) == .OK) do return
 	if !testing.expect(t, posix.unlinkat(f.build_fd, "noko", {}) == .OK) do return
@@ -592,10 +597,12 @@ release_source_validates_actual_build_image_after_repin :: proc(t: ^testing.T) {
 	if !release_fixture_make(t, &f) do return
 	mach := f.image[.Storage]
 	mach[2] = 1 // Wrong Mach-O subtype, valid lengths and record checksum.
-	bytes := transmute([]u8)mach[:]
+	bytes := mem.slice_to_bytes(mach[:])
 	id: dd.Root_ID
 	if !testing.expect(t, posix.unlinkat(f.build_fd, "noko-storage", {}) == .OK) ||
-	   !testing.expect_value(t, write_leaf(f.build_fd, "noko-storage", 0o755, bytes, &id), dd.Error.None) do return
+	   !testing.expect_value(t, write_leaf(f.build_fd, "noko-storage", 0o755, bytes, &id), dd.Error.None) {
+		return
+	}
 	b := f.build
 	b.members[.Storage].digest = hash_bytes(bytes)
 	pin, ok := release_fixture_build_record(t, &f, &b)
