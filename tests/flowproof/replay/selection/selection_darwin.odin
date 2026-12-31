@@ -77,21 +77,21 @@ saved_source :: proc(row: string, digest: string, buf: []byte) -> []byte {
 	case BATCH, UPDATE:
 		b: [512]byte
 		target := `,"id":"mail"` if row == UPDATE else ""
-		native = fmt.bprintf(b[:], `{"op":"%s","account":"saved","version":1,"input":"%s","inputSha256":"%s"%s}`, row, INPUT_PATH, digest, target)
+		native = fmt.bprintf(b[:], `{{"op":"%s","account":"saved","version":1,"input":"%s","inputSha256":"%s"%s}}`, row, INPUT_PATH, digest, target)
 		return plan_source(native, buf)
 	case OCR:
 		native = `{"op":"` + OCR_QUALIFIED + `","account":"saved","version":"v1","project":"demo","location":"us","processor":"scanner","allowPaid":true,"gcsInput":"gs://input-bucket/report.pdf","gcsOutput":"gs://output-bucket/result/","inputGeneration":"19","storageAccount":"storage","readerAccount":"reader"}`
 	case DRAFT, SEND:
 		b: [512]byte
 		if row == DRAFT {
-			native = fmt.bprintf(b[:], `{"op":"%s","account":"saved","mailSha256":"%s"}`, row, digest)
+			native = fmt.bprintf(b[:], `{{"op":"%s","account":"saved","mailSha256":"%s"}}`, row, digest)
 		} else {
-			native = fmt.bprintf(b[:], `{"op":"%s","account":"saved","version":1,"operands":{"mailSha256":"%s"}}`, row, digest)
+			native = fmt.bprintf(b[:], `{{"op":"%s","account":"saved","version":1,"operands":{{"mailSha256":"%s"}}}}`, row, digest)
 		}
 		return plan_source(native, buf)
 	case COLLECT, RESUME:
 		b: [512]byte
-		native = fmt.bprintf(b[:], `{"op":"%s","account":"saved","q":"in:inbox","first":2}`, row)
+		native = fmt.bprintf(b[:], `{{"op":"%s","account":"saved","q":"in:inbox","first":2}}`, row)
 		return plan_source(native, buf)
 	case PROJECTS:
 		native = `{"op":"google-service.projects.list","account":"saved"}`
@@ -103,7 +103,7 @@ saved_source :: proc(row: string, digest: string, buf: []byte) -> []byte {
 
 @(private)
 plan_source :: proc(native: string, buf: []byte) -> []byte {
-	return transmute([]byte)fmt.bprintf(buf, `{"format":"noko-plan-2","id":"saved","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"},{"id":"provider","kind":"native","native":%s}],"steps":[{"id":"start","nodeId":"seed"},{"id":"native","nodeId":"provider"}],"transitions":[{"fromStepId":"start","target":{"kind":"local","toStepId":"native"}}]}`, native)
+	return transmute([]byte)fmt.bprintf(buf, `{{"format":"noko-plan-2","id":"saved","entryStepId":"start","nodes":[{{"id":"seed","kind":"literal","text":"go"}},{{"id":"provider","kind":"native","native":%s}}],"steps":[{{"id":"start","nodeId":"seed"}},{{"id":"native","nodeId":"provider"}}],"transitions":[{{"fromStepId":"start","target":{{"kind":"local","toStepId":"native"}}}}]}}`, native)
 }
 
 @(private)
