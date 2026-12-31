@@ -329,7 +329,7 @@ def journey(work, binary, timing, tls_client):
         listing = {"source": "test-loopback", "fetched": observed, "models": [MODEL, OTHER]}
         check(home.file.read_bytes() == render(1, {"openrouter": listing}), "ordinary refresh bytes")
         choices = json.loads(j.list())["models"]
-        openrouter = {row["id"]: row["sources"] for row in choices if row["backend"] == "openrouter"}
+        openrouter = {row["id"]: row["sources"] for row in choices if row["backend"] == "open-router"}
         check(openrouter == {MODEL: ["Reported", "Custom"], OTHER: ["Reported", "Custom"]} and
               len(server.requests) == 1, f"wrong offline list {choices}")
 
