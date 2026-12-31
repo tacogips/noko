@@ -20,26 +20,58 @@ Collect_Author_Plan :: struct {
 }
 
 @(private)
-collect_groups :: proc(handles: []string, a: mem.Allocator) -> ([]Collect_Group, bool) {
-	groups: [dynamic]Collect_Group
-	groups.allocator = a
-	first := 0
-	for first < len(handles) {
-		b := buffer_start(COLLECT_QUERY_LIMIT, a)
-		last := first
-		for last < len(handles) {
-			separator := "" if last == first else " OR "
-			if len(separator)+5+len(handles[last]) > COLLECT_QUERY_LIMIT-len(buffer_text(&b)) {break}
-			put(&b, separator)
-			put(&b, "from:")
-			put(&b, handles[last])
-			if b.failed {return nil, false}
-			last += 1
-		}
-		if _, err := append(&groups, Collect_Group{buffer_text(&b), handles[first:last]}); err != nil {return nil, false}
-		first = last
+COLLECT_AUTHOR_PREFIX :: "from:"
+
+@(private)
+COLLECT_AUTHOR_SEPARATOR :: " OR "
+
+@(private)
+collect_group_size :: proc(handles: []string) -> (count, bytes: int) {
+	for handle, i in handles {
+		overhead := len(COLLECT_AUTHOR_PREFIX)
+		if i != 0 {overhead += len(COLLECT_AUTHOR_SEPARATOR)}
+		if len(handle) > COLLECT_QUERY_LIMIT-bytes-overhead {break}
+		count += 1
+		bytes += overhead+len(handle)
 	}
-	return groups[:], true
+	return
+}
+
+// The result owns the group slice and each query. Group handles borrow the input.
+@(private)
+collect_groups :: proc(handles: []string, a: mem.Allocator) -> ([]Collect_Group, bool) {
+	if len(handles) == 0 {return nil, true}
+	group_count := 0
+	for first := 0; first < len(handles); {
+		count, _ := collect_group_size(handles[first:])
+		if count == 0 {return nil, false}
+		first += count
+		group_count += 1
+	}
+	groups, err := make([]Collect_Group, group_count, a)
+	if err != nil {return nil, false}
+	built := 0
+	defer if built != len(groups) {
+		for group in groups[:built] {delete(group.query, a)}
+		delete(groups, a)
+	}
+	first := 0
+	for &group in groups {
+		count, bytes := collect_group_size(handles[first:])
+		shard := handles[first:first+count]
+		query, query_err := make([]u8, bytes, a)
+		if query_err != nil {return nil, false}
+		offset := 0
+		for handle, i in shard {
+			if i != 0 {offset += copy(query[offset:], COLLECT_AUTHOR_SEPARATOR)}
+			offset += copy(query[offset:], COLLECT_AUTHOR_PREFIX)
+			offset += copy(query[offset:], handle)
+		}
+		group = {string(query), shard}
+		first += count
+		built += 1
+	}
+	return groups, true
 }
 
 @(private)

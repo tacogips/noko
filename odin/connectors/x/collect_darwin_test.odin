@@ -236,6 +236,127 @@ collect_author_fixture_input :: proc(start, end: string, previous: soc.JSON_Node
 	return buffer_text(&b)
 }
 
+@(private = "file")
+Collect_Group_Allocator :: struct {
+	backing: mem.Allocator,
+	live: [8]struct {ptr: rawptr, size: int},
+	count, calls, fail_at, wrong_sizes: int,
+}
+
+@(private = "file")
+collect_group_test_allocate :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int,
+                                   old: rawptr, old_size: int, loc := #caller_location) -> ([]u8, mem.Allocator_Error) {
+	state := (^Collect_Group_Allocator)(data)
+	slot := state.count
+	if old != nil {
+		for entry, i in state.live[:state.count] {
+			if entry.ptr == old {slot = i; break}
+		}
+		if slot == state.count {
+			state.wrong_sizes += 1
+			return nil, .Invalid_Argument
+		}
+		if state.live[slot].size != old_size {state.wrong_sizes += 1}
+	}
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		state.calls += 1
+		if state.calls == state.fail_at || slot == len(state.live) {return nil, .Out_Of_Memory}
+	case .Free:
+		if old != nil {
+			size_at_allocation := state.live[slot].size
+			bytes, err := state.backing.procedure(state.backing.data, mode, size, alignment, old, size_at_allocation, loc)
+			if err == nil {
+				state.count -= 1
+				state.live[slot] = state.live[state.count]
+			}
+			return bytes, err
+		}
+	}
+	bytes, err := state.backing.procedure(state.backing.data, mode, size, alignment, old, old_size, loc)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		if err == nil && len(bytes) > 0 {
+			state.live[slot] = {raw_data(bytes), size}
+			if slot == state.count {state.count += 1}
+		}
+	}
+	return bytes, err
+}
+
+@(test)
+x_collect_groups_own_exact_allocations_and_refuse_partial_results :: proc(t: ^testing.T) {
+	full_handle: [COLLECT_QUERY_LIMIT-len("from:")]u8
+	for &c in full_handle {c = 'a'}
+	handles := []string{string(full_handle[:]), "b"}
+	for fail_at in 0..=3 {
+		state := Collect_Group_Allocator{backing = context.allocator, fail_at = fail_at}
+		a := mem.Allocator{collect_group_test_allocate, &state}
+		groups, ok := collect_groups(handles, a)
+		if ok {
+			defer delete(groups, a)
+			defer for group in groups {delete(group.query, a)}
+			if testing.expect_value(t, len(groups), 2) {
+				testing.expect_value(t, len(groups[0].query), COLLECT_QUERY_LIMIT)
+				testing.expect_value(t, groups[0].query[:len("from:")], "from:")
+				testing.expect_value(t, groups[0].query[len("from:"):], handles[0])
+				testing.expect(t, slice.equal(groups[0].handles, handles[:1]))
+				testing.expect_value(t, groups[1].query, "from:b")
+				testing.expect(t, slice.equal(groups[1].handles, handles[1:]))
+			}
+		}
+		testing.expect_value(t, ok, fail_at == 0)
+		if fail_at != 0 {testing.expect(t, groups == nil)}
+		testing.expect_value(t, state.calls, 3 if fail_at == 0 else fail_at)
+		testing.expect_value(t, state.wrong_sizes, 0)
+		testing.expect_value(t, state.count, 0)
+	}
+
+	oversized: [COLLECT_QUERY_LIMIT]u8
+	state := Collect_Group_Allocator{backing = context.allocator}
+	a := mem.Allocator{collect_group_test_allocate, &state}
+	empty, empty_ok := collect_groups(nil, a)
+	testing.expect(t, empty_ok && empty == nil)
+	stalled, stalled_ok := collect_groups({"a", string(oversized[:])}, a)
+	testing.expect(t, !stalled_ok && stalled == nil)
+	testing.expect_value(t, state.calls, 0)
+}
+
+@(test)
+x_collect_author_queries_keep_order_across_exact_query_limit :: proc(t: ^testing.T) {
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	a := mem.dynamic_arena_allocator(&arena)
+	now, _ := tr.parse_rfc3339("2026-01-08T00:00:00Z")
+	f := Collect_Fixture{t = t, now = now, subject = "9", handle = "Owner", allowed = true}
+	start :: "2026-01-02T00:00:00Z"
+	end :: "2026-01-03T00:00:00Z"
+	raw :: `{"options":{"expectedHandle":"owner","start":"2026-01-02T00:00:00Z",
+		"end":"2026-01-03T00:00:00Z","earliest":"2026-01-01T00:00:00Z","authorHandles":[
+		"author_handle01","author_handle02","author_handle03","author_handle04","author_handle05",
+		"author_handle06","author_handle07","author_handle08","author_handle09","author_handle10",
+		"author_handle11","author_handle12","author_handle13","author_handle14","author_handle15",
+		"author_handle16","author_handle17","author_handle18","author_handle19","author_handle20",
+		"author_handle21","abc","last"]}}`
+	first :: "from:author_handle01 OR from:author_handle02 OR from:author_handle03 OR from:author_handle04" +
+		" OR from:author_handle05 OR from:author_handle06 OR from:author_handle07 OR from:author_handle08" +
+		" OR from:author_handle09 OR from:author_handle10 OR from:author_handle11 OR from:author_handle12" +
+		" OR from:author_handle13 OR from:author_handle14 OR from:author_handle15 OR from:author_handle16" +
+		" OR from:author_handle17 OR from:author_handle18 OR from:author_handle19 OR from:author_handle20" +
+		" OR from:author_handle21 OR from:abc"
+	testing.expect_value(t, len(first), COLLECT_QUERY_LIMIT)
+	collect_fixture_reset(&f, {
+		{payload = `{"posts":[]}`, category = .Complete, query = first, start = start, end = end},
+		{payload = `{"posts":[]}`, category = .Complete, query = "from:last", start = start, end = end},
+	})
+	_, result := collect_fixture_run(&f, raw, COLLECT_AUTHOR_ARGS, a)
+	testing.expect_value(t, result.category, soc.Category.Complete)
+	testing.expect_value(t, f.admit_calls, 1)
+	testing.expect_value(t, f.reads, 3)
+	testing.expect_value(t, f.commits, 0)
+}
+
 @(test)
 x_collect_author_resumes_suffix_prefix_and_rejects_cycles :: proc(t: ^testing.T) {
 	arena: mem.Dynamic_Arena
