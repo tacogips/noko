@@ -5153,8 +5153,8 @@ catalog_generation_actions :: proc(t: ^testing.T) {
 					return "", panel.title == "Review local workflow launch" && panel.accept == "Authorize launch once"
 				},
 			}
-			sh, made := appshell.shell_create({SCREEN, settings.SCREEN}, hub, desk, context.allocator)
-			if !testing.expect(t, made) {return}
+			sh, shell_created := appshell.shell_create({SCREEN, settings.SCREEN}, hub, desk, context.allocator)
+			if !testing.expect(t, shell_created) {return}
 			view_rig = {hub = hub, sh = sh}
 			hub.worker_selection = p.stamp
 			if !catalog_generation_read(t, &view_rig, state, &stop) || !draw(t, &view_rig) ||
@@ -5173,14 +5173,14 @@ catalog_generation_actions :: proc(t: ^testing.T) {
 				{false, true, false, false},
 				{true, true, false, true},
 			}
-			for mode, i in wiring {
+			for mode, wiring_index in wiring {
 				runtime.managed = mode.managed
 				runtime.managed_before_reserve = before_reserve if mode.complete else nil
 				runtime.launch = ordinary if mode.ordinary else nil
 				sh.dirty = true
 				if !draw(t, &view_rig) {return}
 				_, has_run := catalog_generation_target(&view_rig, KIND_DESKTOP, u64(Desktop_Control.Preview_Run))
-				testing.expectf(t, has_run == mode.want, "Workflows launch readiness case %d", i)
+				testing.expectf(t, has_run == mode.want, "Workflows launch readiness case %d", wiring_index)
 				_, has_back := catalog_generation_target(&view_rig, KIND_DESKTOP, u64(Desktop_Control.Back))
 				testing.expect(t, has_back)
 			}
