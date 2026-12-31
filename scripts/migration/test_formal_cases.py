@@ -622,9 +622,25 @@ class FormalCases(unittest.TestCase):
         with mock.patch.object(native, "supervise", self.runner), \
              mock.patch.object(fallback, "supervise", self.runner), \
              mock.patch.object(local_quint, "allocate_endpoint", side_effect=[4321, 4322, 4323]) as allocate:
-            with self.assertRaisesRegex(local_quint.LocalQuintError, "no verdict") as failed:
+            with self.assertRaises(local_quint.LocalQuintError) as failed:
                 verify()
+            self.assertEqual(str(failed.exception), "obligation failed: native timeout")
             parent, = failed.exception.records
+            self.assertEqual(parent["result"], "no verdict")
+            self.assertIs(parent["accepted"], False)
+            self.assertIs(parent["timeout"], True)
+            self.assertEqual(parent["exit"], -15)
+            self.assertIs(parent["logComplete"], True)
+            reference = parent["attemptReference"]
+            self.assertEqual(reference["key"], parent["key"])
+            manifest = Path(reference["manifest"]["path"])
+            self.assertEqual(formal.evidence.read(Path(reference["receipt"])),
+                             {"manifest": reference["manifest"]})
+            self.assertEqual(reference["manifest"], formal.evidence.describe(manifest))
+            recorded = formal.evidence.read(manifest)
+            for field in ("key", "result", "accepted", "timeout", "exit", "logComplete", "logHash"):
+                self.assertEqual(recorded[field], parent[field], field)
+            self.assertEqual(formal.evidence.digest(Path(recorded["logPath"])), recorded["logHash"])
             self.assertEqual(len(self.calls), 4)
             allocate.assert_not_called()
             self.fallback_fixture(self.case(), parent, 4321)
