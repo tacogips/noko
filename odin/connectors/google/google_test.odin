@@ -43,6 +43,10 @@ scopes_match_the_rust_table :: proc(t: ^testing.T) {
 		{"google-service:writer", P + "cloud-platform"},
 		{"google-service:deleter", P + "cloud-platform"},
 		{"google-service:admin", P + "cloud-platform"},
+		{"google-document-ocr:reader", P + "cloud-platform"},
+		{"google-document-ocr:writer", P + "cloud-platform"},
+		{"google-document-ocr:deleter", P + "cloud-platform"},
+		{"google-storage:reader", P + "devstorage.read_only"},
 		{"calendar:writer", P + "calendar.events " + P + "calendar.calendarlist.readonly " + P + "calendar.freebusy"},
 	}
 	for row in rows {
