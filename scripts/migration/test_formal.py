@@ -150,6 +150,63 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(first, formal.search_arguments("refute", ["safe", "--seed=42"]))
         self.assertNotEqual(first, formal.search_arguments("refute", ["safe", "--seed=12345"]))
 
+    def test_combined_verdict_requires_exact_names_and_no_adverse_rows(self):
+        log = self.root / "output.log"
+        for line in ("holds defined, safe: veil, 7 states", "holds safe: veil\nholds defined: veil"):
+            log.write_text(line + "\n")
+            self.assertTrue(formal.verdict(log, "verify", ["safe", "defined"]))
+            self.assertFalse(formal.verdict(log, "refute", ["defined", "safe"]))
+            self.assertFalse(formal.verdict(log, "verify", ["safe"]))
+        for text in ("holds defined, safe2: veil", "holds defined, safe, safe: veil",
+                     "holds defined, safe: veil\nviolated safe: simulator",
+                     "holds defined, safe: veil\nraven: no verdict: timeout",
+                     "holds defined, safe: veil\nholds", "holds defined, safe: "):
+            log.write_text(text + "\n")
+            self.assertFalse(formal.verdict(log, "verify", ["safe", "defined"]), text)
+
+    def test_reuse_only_never_starts_a_solver(self):
+        with self.assertRaisesRegex(ValueError, "reuse only"):
+            formal.execute(self.root, self.key, ["quint", "test"], 180, reuse_only=True)
+        self.assertEqual(self.statuses, [0])
+        self.assertEqual(self.invoke(), 0)
+        self.assertEqual(formal.execute(self.root, self.key, ["quint", "test"], 180, reuse_only=True), 0)
+        self.assertEqual(self.statuses, [])
+
+    def test_recheck_preserves_parser_failure_and_binds_both_records(self):
+        command = ["raven", "quint", "verify", "sample.qnt", "--invariants", "defined", "safe"]
+        inputs = dict(version=3, drivers=formal.drivers(), argv=command[1:], raven="pinned")
+        old = formal.transcripts.prior_inputs(inputs)
+        self.assertIsNotNone(old)
+        key = evidence.key(old)
+        attempt = self.root / (key[:12] + ".example")
+        attempt.mkdir()
+        log = attempt / "output.log"
+        log.write_text("holds defined, safe: veil, 17 states\n")
+        streams = dict(stdout=evidence.describe(log))
+        original = dict(key=key, inputs=old, argv=command, processExit=0, result="unexpected verdict",
+                        streams=streams, started=1, retry=False, exit=1, cleanup="complete", products=[])
+        history = dict(log=str(log), state="complete", exit=0, retry=False, started=1, streams=streams)
+        source = attempt / "result.json"
+        evidence.write(source, original)
+
+        def review(record=history, current=inputs):
+            return formal.transcripts.review_combined(
+                self.root, record, current, command,
+                lambda path: formal.verdict(path, "verify", ["defined", "safe"]))
+
+        self.assertEqual(review()["exit"], 0)
+        self.assertEqual(evidence.read(source), original)
+        self.assertEqual(len(list(self.root.glob("review-*.json"))), 1)
+        self.assertIsNone(review(dict(history, exit=124)))
+        self.assertIsNone(review(dict(history, state="running")))
+        self.assertIsNone(review(dict(history, streams={})))
+        self.assertIsNone(review(current=dict(inputs, raven="different")))
+        evidence.write(source, dict(original, processExit=1), replace=True)
+        self.assertIsNone(review())
+        evidence.write(source, original, replace=True)
+        log.write_text("holds defined, safe: veil, 18 states\n")
+        self.assertIsNone(review())
+
     def test_corrupt_trace_bundle_reruns_original_producer(self):
         self.trace = self.root / "{test}.itf.json"
         target = self.root / "sample.itf.json"

@@ -24,6 +24,7 @@ import run_checks as checks  # noqa: E402
 
 import formal_evidence as evidence  # noqa: E402
 import formal_toolhash as toolhash  # noqa: E402
+import formal_transcripts as transcripts  # noqa: E402
 from formal_evidence import digest  # noqa: E402
 
 def label(path):
@@ -198,7 +199,7 @@ def evaluator_inputs():
 
 def drivers(*paths):
     return {path.name: digest(path) for path in
-            (Path(__file__), Path(evidence.__file__), Path(toolhash.__file__), *paths)}
+            (Path(__file__), Path(evidence.__file__), Path(toolhash.__file__), Path(transcripts.__file__), *paths)}
 
 def git(directory, *args):
     return subprocess.check_output(["git", "-C", directory, *args], text=True).strip()
@@ -450,7 +451,8 @@ def history_status(path):
 
 
 def execute(folder, fingerprint_fn, argv, limit, reason="", prerequisite=None, traces=None,
-            *, search=None, expected=None, separate=False, cwd=None, reusable=True, history_folder=None):
+            *, search=None, expected=None, separate=False, cwd=None, reusable=True, history_folder=None,
+            reuse_only=False):
     key, inputs = fingerprint_fn()
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     index = folder / (key + ".json")
@@ -486,8 +488,18 @@ def execute(folder, fingerprint_fn, argv, limit, reason="", prerequisite=None, t
                     continue
             if reusable and not fresh and not retry:
                 origin = direct_origin(folder, index, key, inputs, traces, separate)
+                if not origin:
+                    origin = transcripts.previous_pass(folder, inputs, traces, separate,
+                                                       direct_origin, expected)
                 if origin:
                     return report(origin, True)
+                if history and previous and expected and not separate and traces is None:
+                    reviewed = transcripts.review_combined(folder, previous, inputs, argv, expected)
+                    if reviewed:
+                        print("rechecked Raven transcript:", previous["log"], file=sys.stderr)
+                        return report(reviewed, True)
+            if reuse_only:
+                raise ValueError("no verified evidence for these inputs (reuse only)")
             if prerequisite:
                 prerequisite()
             attempt = Path(tempfile.mkdtemp(prefix=key[:12] + ".", dir=folder))
@@ -675,9 +687,20 @@ def search_identity(spec, action, arguments, limit):
 
 
 def verdict(log, action, properties):
+    if action not in ("verify", "refute") or not properties or len(set(properties)) != len(properties):
+        return False
     want = "violated" if action == "refute" else "holds"
-    rows = re.findall(r"(?m)^(holds|violated) ([^:\s]+): [^\r\n]+$", log.read_text())
-    return sorted(rows) == sorted((want, name) for name in properties)
+    names = []
+    for line in log.read_text().splitlines():
+        if line.startswith("raven: no verdict"):
+            return False
+        if not re.match(r"^(holds|violated)\b", line):
+            continue
+        match = re.fullmatch(r"(holds|violated) ([^:\s,]+(?:, [^:\s,]+)*): (\S.*)", line)
+        if not match or match[1] != want:
+            return False
+        names.extend(match[2].split(", "))
+    return sorted(names) == sorted(properties)
 
 
 def simulation_replay(raven, cmd):
@@ -706,9 +729,12 @@ def main(argv=None):
     parser.add_argument("--input", action="append", type=Path, default=[])
     parser.add_argument("--stdout", action="store_true", help="keep stderr separate")
     parser.add_argument("--always-run", action="store_true", help="record each invocation without reusing passes")
+    parser.add_argument("--reuse-only", action="store_true", help="check saved individual evidence without launching a solver")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     opts = parser.parse_args(argv)
     cmd = opts.command
+    if opts.reuse_only and (opts.always_run or cmd[:1] == ["group"] or cmd[1:3] in (["quint", "test"], ["quint", "simulate"])):
+        parser.error("--reuse-only requires an individual, reusable check")
     if opts.seconds < 1 or (opts.seconds > 180 and not opts.reason.strip()):
         parser.error("use 1..180 seconds or document a longer search with --reason")
     if cmd[:1] == ["group"]:
@@ -734,7 +760,7 @@ def main(argv=None):
                                stream="separate" if opts.stdout else "merged")
 
         return execute(store_path(), inputs, [executable, *cmd[1:]], opts.seconds, opts.reason,
-                       separate=opts.stdout, reusable=not opts.always_run, cwd=Path.cwd())
+                       separate=opts.stdout, reusable=not opts.always_run, cwd=Path.cwd(), reuse_only=opts.reuse_only)
     if len(cmd) < 3 or cmd[0] not in ("raven", ".raven/raven", "bin/raven", "quint"):
         parser.error("expected raven lean prove, raven quint check/verify/refute or quint run/test")
     raw = cmd[0] == "quint"
@@ -777,7 +803,7 @@ def main(argv=None):
                    (lambda: ensure_ready(raven)) if search else None, traces,
                    search=search_identity(spec, action[-1], arguments, opts.seconds) if search else None,
                    expected=(lambda log: verdict(log, action[-1], arguments["properties"])) if search else None,
-                   separate=opts.stdout, reusable=not opts.always_run and not fresh,
+                   separate=opts.stdout, reusable=not opts.always_run and not fresh, reuse_only=opts.reuse_only,
                    cwd=Path.cwd(), history_folder=checks.slot_directory().resolve() / "formal-search"
                    if search else None)
 
