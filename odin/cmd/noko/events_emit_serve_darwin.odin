@@ -45,7 +45,8 @@ EES_USAGE_SERVE :: "Usage: noko events serve [--limit N] [--dry-run|--read-only]
 	"  [--scope project|user|all|auto] [--runtime-environment-channel stdin]\n" +
 	"  [--routine-store ROOT] [--source-grants [--remote-sources [--chat-replies]]]\n" +
 	"Remote sources require a version 2 grant and an initial credential frame on stdin.\n" + EES_USAGE_GRANT +
-	"Cron sources fire while the server runs. With --routine-store the active routines of ROOT fire too.\n"
+	"Cron sources fire while the server runs. With --routine-store the active routines of ROOT fire too.\n" +
+	EES_CHAT_HELP
 
 @(private = "file")
 EES_MAX_CONFIG :: 1 << 20
