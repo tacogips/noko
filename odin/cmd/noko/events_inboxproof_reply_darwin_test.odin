@@ -30,6 +30,8 @@ foreign inboxproof_sql {
 	inboxproof_sql_finalize :: proc "c" (stmt: rawptr) -> i32 ---
 	@(private, link_name = "sqlite3_column_int64")
 	inboxproof_sql_int :: proc "c" (stmt: rawptr, index: i32) -> i64 ---
+	@(private, link_name = "sqlite3_column_text")
+	inboxproof_sql_text :: proc "c" (stmt: rawptr, index: i32) -> rawptr ---
 	@(private, link_name = "sqlite3_column_type")
 	inboxproof_sql_type :: proc "c" (stmt: rawptr, index: i32) -> i32 ---
 }
@@ -179,7 +181,7 @@ inboxproof_reply_close_probe :: proc(p: ^Inboxproof_Reply_Probe) -> bool {
 }
 
 @(private)
-inboxproof_reply_restart :: proc(t: ^testing.T, cut: Inboxproof_Reply_Cut, cancel_write := false) {
+inboxproof_reply_restart :: proc(t: ^testing.T, cut: Inboxproof_Reply_Cut, cancel_write := false, check_retained_proof := false) {
 	arena: virtual.Arena
 	if !testing.expect(t, virtual.arena_init_growing(&arena) == nil) do return
 	defer virtual.arena_destroy(&arena)
@@ -293,7 +295,7 @@ inboxproof_reply_restart :: proc(t: ^testing.T, cut: Inboxproof_Reply_Cut, cance
 	if cut == .Deliver {
 		if testing.expect_value(t, status, rh.Inbound_Status.Delivered) &&
 		   testing.expect(t, rh.inbound_custody_close(&custody)) {
-			inboxproof_reply_prune(t, &head, &p, &observer, &log, &guard)
+			inboxproof_reply_prune(t, &head, &p, &observer, &log, &guard, check_retained_proof)
 		}
 		return
 	}
@@ -343,7 +345,7 @@ inboxproof_reply_restart :: proc(t: ^testing.T, cut: Inboxproof_Reply_Cut, cance
 
 @(private)
 inboxproof_reply_prune :: proc(t: ^testing.T, head: ^Ees_Reply_Head, p: ^Inboxproof_Reply_Probe,
-	store: ^rh.Inbound_Store, log: ^Ees_Log, guard: ^Ees_Guard) {
+	store: ^rh.Inbound_Store, log: ^Ees_Log, guard: ^Ees_Guard, check_retained_proof: bool) {
 	neighbor := inboxproof_reply_binding("neighbor")
 	at := p.at
 	neighbor_custody: rh.Inbound_Custody
@@ -355,6 +357,20 @@ inboxproof_reply_prune :: proc(t: ^testing.T, head: ^Ees_Reply_Head, p: ^Inboxpr
 	if !testing.expect_value(t, admitted, rh.Inbound_Status.Committed) do return
 	_, found := rh.inbound_find_pending(store, p.pending)
 	if !testing.expect_value(t, found, rh.Inbound_Status.No_Effect) do return
+	if check_retained_proof {
+		session := rh.inbound_session_id(&p.id)
+		query, err := strings.clone_to_cstring(fmt.tprintf(`
+			SELECT count(*) FROM workflow_attempt_proofs p
+			JOIN workflow_inbound_attempts a ON (a.session_id,a.attempt)=(p.session_id,p.attempt_id)
+			JOIN workflow_session_claims c ON c.session_id=p.session_id
+			JOIN workflow_runtime_snapshots s ON s.session_id=p.session_id
+			WHERE p.session_id='%s' AND p.attempt_id=p.session_id AND p.owner='local:owner' AND p.settled=1
+			AND a.result='delivered' AND a.generation='1' AND c.phase='released' AND c.generation='1'
+			AND json_extract(s.header_json,'$.status')='completed'
+			AND NOT EXISTS (SELECT 1 FROM workflow_inbound_receipt_state WHERE session_id=p.session_id)`, session), p.a)
+		if !testing.expect(t, err == nil && inboxproof_sql_count_is(p.db, query, 1),
+			"receipt retention must leave the released, settled session journal intact") { return }
+	}
 	if !testing.expect(t, inboxproof_reply_projection(p, p.pending.key, p.id, p.pending.witness)) do return
 	run := head.run
 	if !testing.expect_value(t, ees_log_open(log, p.root, true, .Serve, &run.agents, guard, existing_only = true), Ees_Done.Ok) do return
@@ -384,6 +400,11 @@ when NOKO_INBOXPROOF {
 	@(test)
 	inboxproof_reply_fence_survives_failed_commit :: proc(t: ^testing.T) {
 		inboxproof_reply_restart(t, .Commit)
+	}
+
+	@(test)
+	inboxproof_reply_retention_keeps_physical_proof :: proc(t: ^testing.T) {
+		inboxproof_reply_restart(t, .Deliver, check_retained_proof = true)
 	}
 
 	@(test)
