@@ -15,7 +15,7 @@ requests it, but `reader_exchange_darwin.odin` returns raw rows. Collection
 bypasses the mapping in `reader_projection.odin:239`. The absent key gives
 `collect_bound` an empty date, explaining zero accepted pages inside Complete.
 
-Limit production edits to `x/integration_collect_darwin.odin:collection_read`.
+Limit the row repair to `x/integration_collect_darwin.odin:collection_read`.
 After existing status and cache observation checks, stage search and lookup
 rows locally. Copy row descriptors and key/item arrays with checked sizes and
 allocations in the supplied page arena. Rename exactly one root `created_at`
@@ -38,10 +38,63 @@ Retain the 30 s cap, cancellable end+11 s wait and one-second future guard,
 8,000,000 input/output and 6,000,000 post bytes with all reserves, 8192-byte
 history cursor, 100 recent IDs and 10000 history pages.
 
+### Owner request boundary (P1-1, proposed)
+
+**Historical acceptance target.** At `a5e62e1a`, both `read/src/collect.rs:244`
+and `read/src/collect/author.rs:113` submit `ReadPlan::AccountMe`.
+`read/src/recent_search/execute.rs:364–383` calls the builder in
+`read/src/account_me.rs:8–13`. With `core/src/auth.rs:9–40` its exact target is
+`/2/users/me?user.fields=id%2Cname%2Cusername`.
+`read/tests/collect_lookup.rs:80–90` independently matches the decoded
+`id,name,username`. The author mocks at `read/tests/collect_author.rs:272–279,351–358`
+check method, path and counts, leaving query order to the shared builder.
+Keep all three fields, including display name, even though collection uses
+only checked ID and handle.
+
+**Current diagnostic target.** In `odin/connectors/x`,
+`integration_collect_darwin.odin:79–93,201–220` builds a flat id selection
+with no projection and calls `reader_read` for self.
+`spec/operands.odin:232–249` gives .Valid. With empty history,
+`reader_exchange_darwin.odin:182–191,246–257` and `reader_query.odin:80–94`
+take the early `build_wire` return. `request.odin:72–78,91–98,238` encodes
+`USER_FIELDS` as the single pair in
+`/2/users/me?user.fields=id%2Cname%2Cusername%2Ccreated_at%2Cdescription%2Clocation%2Curl%2Cverified%2Cprofile_image_url%2Cpublic_metrics`.
+Keep this exact positive flat-read witness and id-only output in
+`tests/socialnative/x/probe.py:166–174`. Expect these same bytes when
+diagnosing either collection mode with only the row repair applied.
+The extended reader's `id,username,name` (`reader_probe/probe.py:88`) and
+the writer actor's id-only request (`execute_darwin.odin:263`) remain
+separate witnesses. None of these three variants satisfies collection parity.
+
+**Separate correction required.** `xcompletion.md:5–11,75,764–779` requires
+independent historical wire comparison. `collect_HANDOFF.md:81–100` gives
+the adapter query ownership under the authorized single read. The empty
+resource selector (`socialnative-x.md:43–48`) and right 1 on the same alias
+do not establish field parity. Retain the historical target without any
+grant change. Accepting ten fields for collection would require an explicit
+reviewed contract amendment. This proposal grants no such exception.
+
+Keep the discrepancy open for separate adapter review before collection
+acceptance. Scope that correction to a private collection self-read path
+from `collection_read` through Reader's existing one-read machinery. Choose
+the historical query only for that bound account_me read before credential
+attachment and sealing (`reader_exchange_darwin.odin:191–205`). Preserve
+authorization, limits, lease, cancellation, usage and response checks.
+No public selector, shared field changes, extra probe, fallback or retry.
+Leave row staging and OAuth1 work in their existing order and scope.
+
+### Collection witnesses
+
+For both journeys compare the first owner exchange against the literal
+historical target above, bodyless GET on api.x.com, whenever self is due.
+Compare the entire raw target, including order and uppercase escapes.
+Reject extra, repeated, missing or reordered fields or parameters in the
+wire assertion. A diagnostic match alone leaves acceptance open.
+
 * Extend `journeys.py:author_checkpoint` independently. Missing collection
   target denies xm before traffic. Keep xr rights 1/3/10, empty target,
   framed a,b collection and both full and sampled query targets. Check two
-  empty-body api.x.com GETs, `/2/users/me` with user.fields=id,username,name
+  empty-body api.x.com GETs, the exact owner request first,
   then `/2/tweets/search/recent` with January 2–3 UTC 2026 window,
   `from:a OR from:b`, max_results 25, unchanged fields and author expansion.
   Assert 9/owner, 42 and 43 at 12:00 and 12:01 UTC with authors a and b,
@@ -49,9 +102,11 @@ history cursor, 100 recent IDs and 10000 history pages.
   `page+/=` as `page%2B%2F%3D`. Cycle keeps cursor with gateway-failure,
   empty terminal clears pending, sampling 1/0 requests from:a and returns 42.
 * Exercise the X completion lookup example with exact 10/1/2 grants and
-  framed targets. Owner then GET /2/tweets for 42 only, 43 deferred and
+  framed targets. Exact owner request then bodyless api.x.com GET
+  /2/tweets for 42 only, 43 deferred and
   pending. Preserve provider post order, input ID order, selection and
   _fetched_at/_account_id. Keep duplicate/empty/wrong-owner counts 0/0/1.
+  Wrong owner stops after that same exact owner request with Denied.
   In both modes try missing, non-string, invalid, alias collision, bad
   second row and allocation failure. Require zero batch progress, failed
   shard or lookup-unavailable with IDs pending, and unchanged usage rules.
@@ -116,4 +171,6 @@ representations at existing boundaries. No arithmetic, signing algorithm,
 admission, recovery or delivery transition changes. Existing xstate, xfiles
 and soceffects obligations do not establish byte interoperability. Keep all
 proofs, bounds, refutations, mutations, replays and acceptance gates open
-for coordinator verification. Source review only.
+for coordinator verification. Source review only. No verdict on this
+amendment or the separate owner correction. Independent re-review,
+implementation, tests, safety and all coordinator gates remain open.
