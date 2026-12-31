@@ -368,8 +368,8 @@ native_engine_post_mount_fence_fails_in_recovery :: proc(t: ^testing.T) {
 		{.Attach_Copy, .Detach_Copy, .Handoff, 2},
 	}
 	for c in cases {
-		for attach in [2]bool{true, false} {
-			for cleanup_fails in [2]bool{true, false} {
+		for attach in ([2]bool{true, false}) {
+			for cleanup_fails in ([2]bool{true, false}) {
 				f: Engine_Test
 				engine_test_init(&f, context.allocator)
 				fx := engine_test_effects(&f)
@@ -414,8 +414,8 @@ native_engine_post_mount_fence_fails_in_recovery :: proc(t: ^testing.T) {
 
 @(test)
 native_engine_cleanup_outcome_precedes_terminal_row :: proc(t: ^testing.T) {
-	for cleanup_fails in [2]bool{true, false} {
-		for refused in [2]bool{true, false} {
+	for cleanup_fails in ([2]bool{true, false}) {
+		for refused in ([2]bool{true, false}) {
 			f: Engine_Test
 			engine_test_init(&f, context.allocator)
 			fx := engine_test_effects(&f)
