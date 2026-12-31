@@ -12,7 +12,10 @@ STORAGE_S3_SERVE_HELP :: STORAGE_S3_SERVE_USAGE +
 	"Inherit distinct descriptors 3–255 for the directory, v1 grant channel, and signing pipe.\n" +
 	"Keep the grant channel open and silent. Send NKFS1, 32 lowercase hex access-ID digits,\n" +
 	"64 lowercase hex secret digits, then LF and EOF on the signing pipe.\n" +
-	"Use header SigV4 with region us-east-1 and service s3 for this mount only.\n"
+	"Sign with the supplied ASCII credentials, region us-east-1, and service s3.\n" +
+	"Sign Host, x-amz-date, x-amz-content-sha256, and Content-Type when present.\n" +
+	"Use PUT, GET, HEAD, or DELETE on /BUCKET/KEY. List with GET on /BUCKET\n" +
+	"and list-type=2, prefix, max-keys, and optional continuation-token query fields.\n"
 
 storage_s3_serve_main :: proc(args: []string) -> int {
 	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {

@@ -486,7 +486,8 @@ exchange_reply :: proc(
 	}
 
 	// Both pipes ended, so the worker is exiting. Reap it before trusting anything.
-	state, wait_status: Reap, c.int
+	state: Reap
+	wait_status: c.int
 	if lifetime.check == nil {
 		state, wait_status = child_wait(ch, STOP_GRACE)
 	} else {
