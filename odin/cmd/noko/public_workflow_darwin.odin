@@ -17,6 +17,8 @@ Public_Workflow_Config :: struct {
 	model, account, policy, home_policy: string,
 	approved: bit_set[fp.Public_Credential; u8],
 	allocator: mem.Allocator,
+	connector: rh.Native_Adapter,
+	connector_boundary: rh.Google_Service_Boundary,
 }
 
 @(private)
@@ -34,7 +36,16 @@ public_workflow_adapter :: proc(cfg: ^Public_Workflow_Config) -> rh.Native_Adapt
 			if handle == name {cfg.approved += {fp.Public_Credential(i)}}
 		}
 	}
-	return {fp.PUBLIC_NATIVE_VERSION, cfg, public_workflow_identity, public_workflow_run, public_workflow_cancel}
+	cfg.connector_boundary = {
+		version = fp.PUBLIC_NATIVE_VERSION, accepts = connector_boundary_accepts,
+		identity = connector_boundary_identity, dispatch = connector_native_run, cancel = public_workflow_cancel,
+	}
+	connector, ready := rh.google_service_adapter(&cfg.connector_boundary)
+	if ready {cfg.connector = connector}
+	return {
+		version = fp.PUBLIC_NATIVE_VERSION, ctx = cfg, identity = public_workflow_identity,
+		run = public_workflow_run, cancel = public_workflow_cancel, connector_approval = connector_native_approval,
+	}
 }
 
 @(private)
@@ -49,12 +60,12 @@ public_workflow_config_release :: proc(cfg: ^Public_Workflow_Config) {
 
 @(private)
 public_workflow_identity :: proc(ctx: rawptr, op: fp.Native_Op, view: fp.Native_View) -> (id: [32]u8, ok: bool) {
-	if connector, typed := view.(fp.Google_Service_View); typed {
-		if op != .Google_Service {return {}, false}
-		return connector_native_identity(connector)
-	}
 	cfg := (^Public_Workflow_Config)(ctx)
 	if cfg == nil {return {}, false}
+	if _, typed := view.(fp.Google_Service_View); typed {
+		if op != .Google_Service || cfg.connector.identity == nil {return {}, false}
+		return cfg.connector.identity(cfg.connector.ctx, op, view)
+	}
 	if home, typed := view.(fp.Home_View); typed {
 		if !fp.native_home_matches(op, home.operation) {return {}, false}
 		return home_workflow_identity(cfg.home_policy, home)
@@ -124,7 +135,9 @@ public_workflow_run :: proc(ctx: rawptr, job: ^rh.Native_Dispatch, out: []u8, a:
 	n: int
 	code: public.Result
 	switch view in job.view {
-	case fp.Google_Service_View: return connector_native_run(ctx, job, out, a)
+	case fp.Google_Service_View:
+		if cfg == nil || cfg.connector.run == nil {return 0, .Refused}
+		return cfg.connector.run(cfg.connector.ctx, job, out, a)
 	case fp.Public_Search_View:
 		if job.op != .Public_Search {return 0, .Refused}
 		n, code = public.search(view, job.grant.providers, rights, {cfg, public_workflow_secret, cfg.model, cfg.approved}, out, a)

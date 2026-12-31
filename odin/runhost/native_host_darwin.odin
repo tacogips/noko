@@ -4,6 +4,8 @@ package runhost
 import "core:mem"
 import "core:time"
 import "core:sync"
+import "core:sys/posix"
+import spec "../connectors/googleservice/spec"
 import fpl "../flowplan"
 import fr "../flowrun"
 
@@ -18,6 +20,7 @@ Native_Slot :: struct {
 	view: fpl.Native_View,
 	identity: [32]u8,
 	deadline: time.Tick,
+	connector: Native_Connector_Dispatch,
 	job: ^fr.Job, // worker only; borrowed through join
 	token: u64, // worker only
 }
@@ -38,17 +41,20 @@ native_view_at :: proc(s: ^Session, step: u32) -> (fpl.Native_Op, fpl.Native_Vie
 	return op, view, true
 }
 
+// The coordinator also calls this after a result is staged. Only worker
+// preparation requires an unused approval. Publication checks the same seal
+// and live binding after the intent has been consumed.
 @(private)
-native_dispatch_allowed :: proc(s: ^Session, step: u32) -> bool {
+native_dispatch_allowed :: proc(s: ^Session, step: u32, fresh := false) -> bool {
 	if !s.native_live {return false}
 	if _, _, ok := native_view_at(s, step); !ok {return false}
-	id, valid := native_config(s, &s.native_grant)
+	id, valid := native_config(s, &s.native_grant, fresh)
 	return valid && id == s.native_identity
 }
 
 @(private)
 native_prepare :: proc(s: ^Session, index: int, ticket: fr.Ticket) -> (fr.Command_Worker, bool) {
-	if ticket.wave != 0 || !native_dispatch_allowed(s, ticket.step) {return {}, false}
+	if ticket.wave != 0 || !native_dispatch_allowed(s, ticket.step, fresh = true) {return {}, false}
 	op, view, known := native_view_at(s, ticket.step)
 	if !known {return {}, false}
 	// Anchor before sampling the integer clock. Converting its remaining
@@ -60,6 +66,15 @@ native_prepare :: proc(s: ^Session, index: int, ticket: fr.Ticket) -> (fr.Comman
 	adapter := s.platform.public_native
 	id, live := adapter.identity(adapter.ctx, op, view)
 	if !live || id == {} || s.native_grant.home != {} && id != s.native_grant.home {return {}, false}
+	connector: Native_Connector_Dispatch
+	if view, is_connector := view.(fpl.Google_Service_View); is_connector && spec.get(view.operation).mutation {
+		preview, found := native_connector_preview_at(s, fpl.Step_Index(ticket.step))
+		info: posix.stat_t
+		if !found || ticket.run_id != s.identity.run_id || ticket.serial == 0 ||
+		   s.host_fd < 0 || posix.fstat(posix.FD(s.host_fd), &info) != .OK {return {}, false}
+		connector = {preview = preview, policy = s.identity.policy, device = u64(info.st_dev),
+		             inode = u64(info.st_ino), ticket = ticket}
+	}
 	grant := s.native_grant
 	if search, is_search := view.(fpl.Public_Search_View); is_search {
 		grant = {}
@@ -69,7 +84,7 @@ native_prepare :: proc(s: ^Session, index: int, ticket: fr.Ticket) -> (fr.Comman
 	}
 	slot := &s.steps.native[index]
 	slot^ = {adapter = adapter, grant = grant, op = op, view = view, identity = id,
-		deadline = time.tick_add(anchor, time.Duration(left-1) * time.Millisecond)}
+		deadline = time.tick_add(anchor, time.Duration(left-1) * time.Millisecond), connector = connector}
 	return {ctx = slot, run = native_work, stop = native_stop}, true
 }
 
@@ -106,7 +121,7 @@ native_work :: proc(ctx: rawptr, job: ^fr.Job) {
 	defer mem.zero_explicit(&dst, size_of(dst))
 	dispatch := Native_Dispatch{
 		op = slot.op, view = slot.view, grant = &slot.grant, started = started, deadline = slot.deadline,
-		live_ctx = slot, live = native_job_live, cancel = &slot.cancel,
+		live_ctx = slot, live = native_job_live, cancel = &slot.cancel, connector = slot.connector,
 	}
 	n, result := slot.adapter.run(slot.adapter.ctx, &dispatch, dst[:], context.allocator)
 	if result == .Lost {
@@ -115,7 +130,7 @@ native_work :: proc(ctx: rawptr, job: ^fr.Job) {
 	}
 	live := native_job_live(slot)
 	valid_result := n > 0 && n <= fr.result_limit(.Plugin, 0)
-	if slot.op == .Home_Service && result == .Ok && (!live || !valid_result) {
+	if (slot.op == .Home_Service || slot.connector.ticket.serial != 0) && result == .Ok && (!live || !valid_result) {
 		fr.job_command_lost(job, false)
 		return
 	}

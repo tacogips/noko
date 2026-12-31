@@ -16,6 +16,8 @@ Native_Adapter :: struct {
 	identity: proc(ctx: rawptr, op: fpl.Native_Op, view: fpl.Native_View) -> ([32]u8, bool),
 	run: proc(ctx: rawptr, work: ^Native_Dispatch, out: []u8, allocator: mem.Allocator) -> (int, Native_Result),
 	cancel: proc(ctx: rawptr, state: ^Native_Cancel),
+	connector_approval: proc(view: fpl.Google_Service_View, grant: ^Native_Grant, preview: Native_Connector_Preview,
+	                         fresh: bool) -> ([32]u8, bool),
 }
 
 // Connector-owned state is initialized before the worker starts. The stop
@@ -31,6 +33,7 @@ Native_Dispatch :: struct {
 	live_ctx: rawptr,
 	live: proc(ctx: rawptr) -> bool,
 	cancel: ^Native_Cancel,
+	connector: Native_Connector_Dispatch,
 }
 
 @(private)
@@ -50,7 +53,7 @@ native_blocked :: proc(host: string, blocks: []string) -> bool {
 }
 
 @(private)
-native_config :: proc(s: ^Session, grant: ^Native_Grant) -> (identity: [32]u8, ok: bool) {
+native_config :: proc(s: ^Session, grant: ^Native_Grant, fresh := false) -> (identity: [32]u8, ok: bool) {
 	adapter := s.platform.public_native
 	if adapter.version != fpl.PUBLIC_NATIVE_VERSION || adapter.identity == nil || adapter.run == nil || adapter.cancel == nil {
 		return {}, false
@@ -76,11 +79,21 @@ native_config :: proc(s: ^Session, grant: ^Native_Grant) -> (identity: [32]u8, o
 		}
 		op, view, typed := fpl.native(plan, step.node)
 		if !typed || encoded != .Plugin || s.plan.nodes[step.node].repeatable {return {}, false}
+		id: [32]u8
+		identity_ok: bool
+		approved := false
 		switch scoped in view {
 		case fpl.Google_Service_View:
 			if op != .Google_Service || count != 0 || grant.home != {} || scoped.version != spec.VERSION ||
-			   scoped.operation != grant.connector || scoped.account != grant.account ||
-			   spec.get(scoped.operation).mutation {return {}, false}
+			   scoped.operation != grant.connector || scoped.account != grant.account {return {}, false}
+			row := spec.get(scoped.operation)
+			if row.id == .Invalid {return {}, false}
+			if row.mutation {
+				preview, pinned := native_connector_preview_at(s, fpl.Step_Index(i))
+				if !pinned || adapter.connector_approval == nil {return {}, false}
+				id, identity_ok = adapter.connector_approval(scoped, grant, preview, fresh)
+				approved = true
+			}
 		case fpl.Public_Search_View:
 			if grant.home != {} || grant.connector != .Invalid {return {}, false}
 			for provider_index in 0..<scoped.provider_count {providers += {scoped.providers[provider_index]}}
@@ -103,8 +116,8 @@ native_config :: proc(s: ^Session, grant: ^Native_Grant) -> (identity: [32]u8, o
 				return {}, false
 			}
 		}
-		id, valid := adapter.identity(adapter.ctx, op, view)
-		if !valid || id == {} || home && id != grant.home {return {}, false}
+		if !approved {id, identity_ok = adapter.identity(adapter.ctx, op, view)}
+		if !identity_ok || id == {} || home && id != grant.home {return {}, false}
 		sha2.update(&hash, id[:])
 		count += 1
 	}
@@ -119,7 +132,7 @@ native_config :: proc(s: ^Session, grant: ^Native_Grant) -> (identity: [32]u8, o
 native_admit :: proc(s: ^Session) -> bool {
 	grant, selected := native_selectors(s.req.native)
 	if !selected {return false}
-	id, ok := native_config(s, &grant)
+	id, ok := native_config(s, &grant, fresh = s.req.op == .Run)
 	if !ok {return false}
 	s.native_grant = grant
 	s.native_identity = id

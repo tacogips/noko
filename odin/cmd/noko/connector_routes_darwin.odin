@@ -148,6 +148,7 @@ Service_Admission :: struct {
 	env: ^google.Env,
 	binding: policy.Binding,
 	work: ^Service_Read_Work,
+	send_since, send_until: i64,
 }
 
 @(private)
@@ -158,7 +159,12 @@ service_live :: proc(ctx: rawptr) -> bool {
 		return false
 	}
 	live, found := google.service_binding(job.env, job.binding.account, job.binding.role)
-	return found && live == job.binding
+	if !found || live != job.binding {return false}
+	if job.send_until != 0 {
+		now := job.env.now(job.env.ctx)
+		return now >= job.send_since && now < job.send_until
+	}
+	return true
 }
 
 @(private)
@@ -181,6 +187,7 @@ google_service_family_run :: proc(args: []string) -> (int, bool) {
 	}
 	if spec.get(selection.id).mutation && selection.mode != .Read {
 		flowrun.native_ignore_sigpipe()
+		if selection.snapshot != "" {return connector_workflow_plan(&selection), true}
 		return connector_service_mutation(&selection), true
 	}
 	listing := wire.listing_key(selection.id) != ""

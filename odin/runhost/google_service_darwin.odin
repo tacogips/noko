@@ -3,6 +3,7 @@ package runhost
 import "core:mem"
 import "core:time"
 import fpl "../flowplan"
+import spec "../connectors/googleservice/spec"
 
 // The host borrows these callbacks until it has joined the native worker.
 // The concrete connector supplies identity, dispatch and cancel. The signal
@@ -39,7 +40,7 @@ google_service_adapter :: proc(boundary: ^Google_Service_Boundary) -> (Native_Ad
 @(private = "file")
 google_service_view :: proc(op: fpl.Native_Op, view: fpl.Native_View) -> bool {
 	typed, ok := view.(fpl.Google_Service_View)
-	return op == .Google_Service && ok && typed.version == 1 && typed.operation != .Invalid
+	return op == .Google_Service && ok && typed.version == spec.VERSION && spec.get(typed.operation).id != .Invalid
 }
 
 @(private = "file")
@@ -52,9 +53,14 @@ google_service_work :: proc(ctx: rawptr, work: ^Native_Dispatch, output: []u8, a
 	owner := (^Google_Service_Boundary)(ctx)
 	if !owner.accepts(owner.ctx, work.op, work.view) {return 0, .Refused}
 	size, status := owner.dispatch(owner.ctx, work, output, allocator)
+	if status == .Lost || status == .Stopped {
+		mem.zero_explicit(raw_data(output), len(output))
+		return 0, status
+	}
 	live := work.live(work.live_ctx) && time.tick_diff(time.tick_now(), work.deadline) > 0
 	if live && status == .Ok && size > 0 && size <= len(output) {return size, .Ok}
 	mem.zero_explicit(raw_data(output), len(output))
+	if !live && status == .Ok && work.connector.ticket.serial != 0 {return 0, .Lost}
 	if !live {return 0, .Stopped}
 	return 0, .Failed if status == .Ok else status
 }

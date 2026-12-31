@@ -55,7 +55,7 @@ catalog_run_current_head :: proc(o: ^catalog.Owner, caller: catalog.Caller, key:
 
 catalog_run_begin :: proc(ctx: rawptr, out: ^runhost.Catalog_Selected) -> runhost.Catalog_Status {
  export := clispec.rights_of(.Export)
- caller := catalog.Caller{principal = "local", read = export.read, source = export.source}
+ caller := catalog.Caller{principal = runhost.NATIVE_CATALOG_OWNER, read = export.read, source = export.source}
  return catalog_run_begin_as((^Catalog_Run_State)(ctx), out, caller, nil, nil, nil, context.allocator)
 }
 

@@ -31,23 +31,28 @@ Service_Mutation :: struct {
 	id: intent.ID,
 	confirmation: intent.Digest,
 	reply: wire.Operation_Reply,
+	work: ^Service_Read_Work,
+	run, ticket: string,
+	expires, observed_at: i64,
 }
 
 @(private)
-connector_service_mutation :: proc(input: ^spec.Selection) -> int {
+connector_service_mutation :: proc(input: ^spec.Selection, work: ^Service_Read_Work = nil,
+                                   preview: intent.Preview_Context = {}, run := "", ticket := "") -> int {
 	value := input^
 	selection := &value
-	if selection.snapshot != "" || !spec.get(selection.id).mutation {
-		return service_error("noko: google-service: operation unavailable\n", 2)
+	if !spec.get(selection.id).mutation || (work != nil && (selection.mode != .Apply ||
+	   preview == {} || run == "" || ticket == "" || work.live == nil || !work.live(work.live_ctx))) {
+		return service_read_error(work, "noko: google-service: operation unavailable\n", 2)
 	}
 	home := os.get_env("HOME", context.temp_allocator)
 	app, opened := approot.open(home, .App, false)
-	if opened != .Ready {return service_error("noko: google-service: account unavailable\n", 3)}
+	if opened != .Ready {return service_read_error(work, "noko: google-service: account unavailable\n", 3)}
 	defer posix.close(posix.FD(app))
 	dir := posix.FD(-1)
 	if selection.mode != .Plan {
 		dir = mutation_directory(posix.FD(app), false)
-		if dir < 0 {return service_error("noko: google-service: intent store unavailable\n", 3)}
+		if dir < 0 {return service_read_error(work, "noko: google-service: intent store unavailable\n", 3)}
 	}
 	defer if dir >= 0 {posix.close(dir)}
 
@@ -60,7 +65,7 @@ connector_service_mutation :: proc(input: ^spec.Selection) -> int {
 	if selection.mode != .Plan {
 		if !intent.parse_hex(selection.intent, id[:]) ||
 		   !intent.signing_key_at(dir, false, &key) || !intent.load_durable_at(dir, id, &saved) {
-			return service_error("noko: google-service: invalid intent\n", 2)
+			return service_read_error(work, "noko: google-service: invalid intent\n", 2)
 		}
 		view, operands, valid := intent.durable_plan_view(&saved)
 		if !valid || view.op != selection.id || view.binding.account != selection.account {return 2}
@@ -76,9 +81,15 @@ connector_service_mutation :: proc(input: ^spec.Selection) -> int {
 	if !built {return 2}
 	if selection.mode != .Plan {
 		at := time.time_to_unix(time.now()) if selection.mode == .Apply else plan.issued
-		if !intent.verify(&plan, selection.id, plan.binding, {}, request, confirmation, at, &key) {return 2}
+		expected := preview
+		if selection.mode == .Status {expected = plan.preview}
+		if expected != {} {
+			if !intent.verify_preview(&plan, selection.id, expected, plan.binding, request, confirmation, at, &key) {
+				return 2
+			}
+		} else if !intent.verify(&plan, selection.id, plan.binding, {}, request, confirmation, at, &key) {return 2}
 		if selection.mode == .Apply && intent.marker_at(dir, plan.id) != .Absent {
-			return service_error("noko: google-service: intent already consumed or unavailable\n", 3)
+			return service_read_error(work, "noko: google-service: intent already consumed or unavailable\n", 3)
 		}
 	}
 
@@ -91,8 +102,10 @@ connector_service_mutation :: proc(input: ^spec.Selection) -> int {
 	if opened_store != .Ok {return 3}
 	defer auth.close(&store)
 
-	posix.signal(.SIGINT, service_stop)
-	posix.signal(.SIGTERM, service_stop)
+	if work == nil {
+		posix.signal(.SIGINT, service_stop)
+		posix.signal(.SIGTERM, service_stop)
+	}
 	oauth_hosts := [1]string{"oauth2.googleapis.com"}
 	oauth: transport.Client
 	if transport.client_open(&oauth, {hosts = oauth_hosts[:]}) != .None {return 1}
@@ -102,19 +115,29 @@ connector_service_mutation :: proc(input: ^spec.Selection) -> int {
 		deadline = time.tick_add(time.tick_now(), 5 * time.Minute),
 		now = proc(_: rawptr) -> i64 {return time.time_to_unix(time.now())},
 	}
+	if work != nil {
+		env.cancel = work.cancel
+		if time.tick_diff(work.deadline, env.deadline) > 0 {env.deadline = work.deadline}
+		if !work.live(work.live_ctx) {return 130}
+	}
 	role := spec.get(selection.id).role
 	binding, found := google.service_binding(&env, selection.account, role)
 	if !found || (selection.mode != .Plan && binding != plan.binding) {return 3}
 	// lifetime: the admission and token are borrowed by synchronous transport only.
-	admission := Service_Admission{env = &env, binding = binding}
+	admission := Service_Admission{env = &env, binding = binding, work = work}
 	env.admission = {ctx = &admission, allowed = service_live}
 	pending: intent.Receipt
 	if selection.mode == .Status {
+		if plan.preview != {} {
+			if !service_live(&admission) {return 3}
+			if intent.marker_at(dir, id) == .Absent {return help_write("{\"status\":\"planned\"}\n")}
+			if !intent.verify_dispatch_at(dir, &plan, &key) {return mutation_result(work, .Unknown)}
+		}
 		receipt, ok := intent.load_receipt_at(dir, id, confirmation, &key)
 		if !service_live(&admission) {return 3}
-		if ok && receipt.state != .Pending {return mutation_result(receipt.state)}
+		if ok && receipt.state != .Pending {return mutation_result(work, receipt.state)}
 		if !ok {
-			if intent.marker_at(dir, id) != .Absent {return mutation_result(.Unknown)}
+			if intent.marker_at(dir, id) != .Absent {return mutation_result(work, .Unknown)}
 			return help_write("{\"status\":\"planned\"}\n")
 		}
 		pending = receipt
@@ -134,6 +157,7 @@ connector_service_mutation :: proc(input: ^spec.Selection) -> int {
 	job := Service_Mutation{
 		dir = dir, client = &client, admission = &admission, lease = &lease,
 		selection = selection, key = &key, id = id, confirmation = confirmation,
+		work = work, run = run, ticket = ticket, expires = plan.expires,
 	}
 	if selection.mode == .Status {
 		job.reply.status = .Pending
@@ -146,8 +170,11 @@ connector_service_mutation :: proc(input: ^spec.Selection) -> int {
 		dir = mutation_directory(posix.FD(app), true)
 		if dir < 0 || !intent.signing_key_at(dir, true, &key) {return 1}
 		crypto.rand_bytes(id[:])
-		plan, found = intent.sign(id, selection.id, current, {}, fingerprint, request,
-		                          env.now(env.ctx), &key)
+		if preview != {} {
+			plan, found = intent.sign_preview(id, selection.id, current, preview, fingerprint, request, env.now(env.ctx), &key)
+		} else {
+			plan, found = intent.sign(id, selection.id, current, {}, fingerprint, request, env.now(env.ctx), &key)
+		}
 		if !found {return 1}
 		record, encoded := intent.durable_plan_record(&plan, &selection.operands)
 		if !encoded || !intent.save_durable_at(dir, &record) || !service_live(&admission) {return 1}
@@ -156,12 +183,15 @@ connector_service_mutation :: proc(input: ^spec.Selection) -> int {
 		id_text, id_ok := intent.format_hex(id[:], id_bytes[:])
 		digest_text, digest_ok := intent.format_hex(plan.confirmation[:], digest_bytes[:])
 		if !id_ok || !digest_ok {return 1}
-		buffer: [1024]u8
+		buffer: [wire.MAX_PATH_BYTES + wire.MAX_REQUEST_BYTES + 1024]u8
 		output := wire.Buffer{data = buffer[:]}
 		wire.write(&output, "{\"status\":\"planned\",\"id\":\"", id_text, "\",\"confirmation\":\"",
 		           digest_text, "\",\"operation\":\"", selection.grant, "\",\"account\":\"", selection.account,
 		           "\",\"project\":\"", selection.operands.project, "\",\"service\":\"",
 		           selection.operands.service, "\"")
+		if preview != {} {
+			wire.write(&output, ",\"snapshot\":\"", preview.snapshot, "\",\"step\":\"", preview.step, "\"")
+		}
 		operands := &selection.operands
 		for field in ([5]spec.Field{.Key, .Metric, .Limit, .Override, .Billing_Account}) {
 			if field not_in operands.fields {continue}
@@ -185,19 +215,25 @@ connector_service_mutation :: proc(input: ^spec.Selection) -> int {
 		if output.failed {return 1}
 		return help_write(string(buffer[:output.used]))
 	}
-	result := intent.apply(&plan, selection.id, selection.account, selection.grant, current,
-	                       {}, request, confirmation, i64(time.tick_diff({}, env.deadline)), &key,
-	                       {&job, mutation_observe, mutation_marker, mutation_fingerprint,
-	                        mutation_consume, mutation_send})
+	boundary := intent.Boundary{&job, mutation_observe, mutation_marker, mutation_fingerprint, mutation_consume, mutation_send}
+	deadline := i64(time.tick_diff({}, env.deadline))
+	result: intent.Status
+	if preview != {} {
+		result = intent.apply_preview(&plan, selection.id, selection.account, selection.grant, current,
+		                              preview, run, ticket, request, confirmation, deadline, &key, boundary)
+	} else {
+		result = intent.apply(&plan, selection.id, selection.account, selection.grant, current,
+		                      {}, request, confirmation, deadline, &key, boundary)
+	}
 	#partial switch result {
 	case .Dispatched: return finish_mutation(&job)
-	case .Outcome_Unknown: return mutation_result(.Unknown)
+	case .Outcome_Unknown: return mutation_result(work, .Unknown)
 	}
-	if transport.cancelled(&service_cancel) {return 130}
-	return service_error("noko: google-service: intent refused\n", 3)
+	if transport.cancelled(env.cancel) {return 130}
+	return service_read_error(work, "noko: google-service: intent refused\n", 3)
 }
 
-@(private = "file")
+@(private)
 mutation_directory :: proc(app: posix.FD, create: bool) -> posix.FD {
 	label :: "google-service-intents"
 	dir := posix.openat(app, label, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
@@ -210,7 +246,9 @@ mutation_directory :: proc(app: posix.FD, create: bool) -> posix.FD {
 @(private = "file")
 mutation_observe :: proc(ctx: rawptr) -> intent.Observation {
 	job := (^Service_Mutation)(ctx)
-	return {job.admission.binding, !service_live(job.admission), time.time_to_unix(time.now()), i64(time.tick_diff({}, time.tick_now()))}
+	live := service_live(job.admission)
+	job.observed_at = time.time_to_unix(time.now())
+	return {job.admission.binding, !live, job.observed_at, i64(time.tick_diff({}, time.tick_now()))}
 }
 
 @(private = "file")
@@ -220,7 +258,9 @@ mutation_marker :: proc(ctx: rawptr, id: intent.ID) -> intent.Marker {
 
 @(private = "file")
 mutation_consume :: proc(ctx: rawptr, id: intent.ID, stamp: intent.Digest) -> intent.Consumption {
-	return intent.consume_at((^Service_Mutation)(ctx).dir, id, stamp)
+	job := (^Service_Mutation)(ctx)
+	if job.run != "" {return intent.consume_dispatch_at(job.dir, id, stamp, job.run, job.ticket)}
+	return intent.consume_at(job.dir, id, stamp)
 }
 
 @(private = "file")
@@ -285,7 +325,11 @@ mutation_fingerprint :: proc(ctx: rawptr) -> (intent.Digest, bool) {
 @(private = "file")
 mutation_send :: proc(ctx: rawptr, request: wire.Request) -> bool {
 	job := (^Service_Mutation)(ctx)
+	admission := job.admission
+	admission.send_since = job.observed_at
+	admission.send_until = job.expires
 	response, ok := mutation_request(job, request)
+	admission.send_since, admission.send_until = 0, 0
 	defer transport.response_destroy(&response)
 	if !ok || wire.classify(response.status, string(response.body)) != .Ready {return false}
 	if job.selection.id == .Billing_Link || job.selection.id == .Billing_Unlink {
@@ -309,19 +353,19 @@ finish_mutation :: proc(job: ^Service_Mutation, resumed := false) -> int {
 	   (job.selection.id == .Billing_Link || job.selection.id == .Billing_Unlink) {
 		if !mutation_readback(job, initial) || !service_live(job.admission) ||
 		   !intent.save_receipt_at(job.dir, job.id, job.confirmation, job.key, .Succeeded, "") {
-			return mutation_result(.Unknown)
+			return mutation_result(job.work, .Unknown)
 		}
-		return mutation_result(.Succeeded)
+		return mutation_result(job.work, .Succeeded)
 	}
 	state, admitted := poll.start(job.selection.id, args.project, name, i64(time.tick_diff({}, time.tick_now())), i64(time.tick_diff({}, env.deadline)))
 	if !admitted || (!resumed && !intent.save_receipt_at(job.dir, job.id, job.confirmation, job.key, .Pending, name)) {
-		return mutation_result(.Unknown)
+		return mutation_result(job.work, .Unknown)
 	}
 	reply := job.reply
 	for reply.status == .Pending {
-		if !service_live(job.admission) {
-			if transport.cancelled(env.cancel) {return 130}
-			return mutation_result(.Unknown)
+		if transport.cancelled(env.cancel) {
+			if job.work == nil {return 130}
+			return mutation_result(job.work, .Unknown)
 		}
 		storage: wire.Storage
 		tick := i64(time.tick_diff({}, time.tick_now()))
@@ -330,7 +374,7 @@ finish_mutation :: proc(job: ^Service_Mutation, resumed := false) -> int {
 			time.sleep(20 * time.Millisecond)
 			continue
 		}
-		if decision != .Send {return mutation_result(.Unknown)}
+		if decision != .Send {return mutation_result(job.work, .Unknown)}
 		response, ok := mutation_request(job, next)
 		if ok && wire.classify(response.status, string(response.body)) == .Ready {
 			reply = wire.operation_reply(string(response.body), name, secret.expose(job.lease.access))
@@ -338,21 +382,24 @@ finish_mutation :: proc(job: ^Service_Mutation, resumed := false) -> int {
 			reply = {}
 		}
 		transport.response_destroy(&response)
-		if reply.status == .Invalid {return mutation_result(.Unknown)}
+		if reply.status == .Invalid {return mutation_result(job.work, .Unknown)}
 		if reply.status == .Pending && poll.observe(&state, true, i64(time.tick_diff({}, time.tick_now())), name, false, false) != .Pending {
-			return mutation_result(.Unknown)
+			return mutation_result(job.work, .Unknown)
 		}
 	}
 	outcome := intent.Receipt_State.Failed
 	if reply.status == .Succeeded {
-		if !mutation_readback(job, &reply) {return mutation_result(.Unknown)}
+		if !mutation_readback(job, &reply) {return mutation_result(job.work, .Unknown)}
 		outcome = .Succeeded
 	}
-	if !service_live(job.admission) ||
-	   !intent.save_receipt_at(job.dir, job.id, job.confirmation, job.key, outcome, name) {
-		return mutation_result(.Unknown)
+	if !service_live(job.admission) {return mutation_result(job.work, .Unknown)}
+	if !intent.save_receipt_at(job.dir, job.id, job.confirmation, job.key, outcome, name) {
+		receipt, found := intent.load_receipt_at(job.dir, job.id, job.confirmation, job.key)
+		if !found || receipt.state == .Pending || string(receipt.operation[:receipt.length]) != name ||
+		   !service_live(job.admission) {return mutation_result(job.work, .Unknown)}
+		return mutation_result(job.work, receipt.state)
 	}
-	return mutation_result(outcome)
+	return mutation_result(job.work, outcome)
 }
 
 @(private = "file")
@@ -395,11 +442,11 @@ mutation_readback :: proc(job: ^Service_Mutation, reply: ^wire.Operation_Reply) 
 }
 
 @(private = "file")
-mutation_result :: proc(state: intent.Receipt_State) -> int {
+mutation_result :: proc(work: ^Service_Read_Work, state: intent.Receipt_State) -> int {
 	switch state {
-	case .Succeeded: return help_write("{\"status\":\"succeeded\"}\n")
-	case .Failed: return service_error("{\"status\":\"failed\"}\n", 1)
-	case .Unknown, .Pending: return service_error("{\"status\":\"outcome_unknown\"}\n", 4)
+	case .Succeeded: return service_read_reply(work, "{\"status\":\"succeeded\"}\n")
+	case .Failed: return service_read_error(work, "{\"status\":\"failed\"}\n", 1)
+	case .Unknown, .Pending: return service_read_error(work, "{\"status\":\"outcome_unknown\"}\n", 4)
 	}
 	return 4
 }

@@ -161,7 +161,7 @@ load_receipt_at :: proc(dir: posix.FD, id: ID, confirmation: Digest, key: ^Key) 
 			return {}, false
 		}
 		tag := receipt_tag(&record, key)
-		if crypto.compare_constant_time(tag[:], record.tag[:]) != 1 {return {}, false}
+		if crypto.compare_constant_time(tag[:], record.tag[:]) != 1 || posix.fsync(dir) != .OK {return {}, false}
 		return {record.state, record.name, u16(length)}, true
 	}
 	return {}, false

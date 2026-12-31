@@ -31,6 +31,22 @@ Boundary :: struct {
 apply :: proc(plan: ^Plan, expected_op: spec.ID, account, grant: string, admitted_binding: policy.Binding,
               workflow: Context, request: wire.Request, confirmation: Digest, deadline: i64,
               key: ^Key, boundary: Boundary) -> Status {
+	return apply_bound(plan, expected_op, account, grant, admitted_binding, workflow, {}, "", "",
+	                   request, confirmation, deadline, key, boundary)
+}
+
+apply_preview :: proc(plan: ^Plan, expected_op: spec.ID, account, grant: string, admitted_binding: policy.Binding,
+                      preview: Preview_Context, run, ticket: string, request: wire.Request,
+                      confirmation: Digest, deadline: i64, key: ^Key, boundary: Boundary) -> Status {
+	if preview == {} {return .Denied}
+	return apply_bound(plan, expected_op, account, grant, admitted_binding, {}, preview, run, ticket,
+	                   request, confirmation, deadline, key, boundary)
+}
+
+@(private)
+apply_bound :: proc(plan: ^Plan, expected_op: spec.ID, account, grant: string, admitted_binding: policy.Binding,
+                    workflow: Context, preview: Preview_Context, run, ticket: string, request: wire.Request,
+                    confirmation: Digest, deadline: i64, key: ^Key, boundary: Boundary) -> Status {
 	if plan == nil || boundary.live == nil || boundary.fingerprint == nil ||
 	   boundary.marker == nil || boundary.consume == nil || boundary.send == nil {
 		return .Denied
@@ -38,8 +54,15 @@ apply :: proc(plan: ^Plan, expected_op: spec.ID, account, grant: string, admitte
 	confirmed := plan^
 	first := boundary.live(boundary.ctx)
 	if !policy.admitted(expected_op, grant, account, admitted_binding, first.binding,
-	                    first.cancelled, first.monotonic_time, deadline) ||
-	   !verify(&confirmed, expected_op, first.binding, workflow, request, confirmation, first.unix_time, key) {
+	                    first.cancelled, first.monotonic_time, deadline) || confirmed.op != expected_op {
+		return .Denied
+	}
+	stamp := confirmed.confirmation
+	if preview != {} {
+		bound, ok := bind_dispatch(&confirmed, preview, first.binding, request, confirmation, run, ticket, first.unix_time, key)
+		if !ok {return .Denied}
+		stamp = bound
+	} else if !verify(&confirmed, expected_op, first.binding, workflow, request, confirmation, first.unix_time, key) {
 		return .Denied
 	}
 	switch boundary.marker(boundary.ctx, confirmed.id) {
@@ -63,9 +86,9 @@ apply :: proc(plan: ^Plan, expected_op: spec.ID, account, grant: string, admitte
 	   before_consumption.unix_time < before_read.unix_time || before_consumption.unix_time >= confirmed.expires {
 		return .Denied
 	}
-	switch boundary.consume(boundary.ctx, confirmed.id, confirmed.confirmation) {
+	switch boundary.consume(boundary.ctx, confirmed.id, stamp) {
 	case .Already_Consumed: return .Replay
-	case .Uncertain: return .Storage
+	case .Uncertain: return .Outcome_Unknown if preview != {} else .Storage
 	case .Durable:
 	}
 	before_send := boundary.live(boundary.ctx)

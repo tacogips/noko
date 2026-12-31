@@ -47,7 +47,7 @@ parse :: proc(args: []string) -> (Selection, bool) {
 			if next.confirmation != "" || !hex_digest(value) {return {}, false}
 			next.confirmation = value
 		case "--snapshot":
-			if next.snapshot != "" || !identifier(value) {return {}, false}
+			if next.snapshot != "" || len(value) > MAX_ID_BYTES {return {}, false}
 			next.snapshot = value
 		case "--step":
 			if next.step != "" || !identifier(value) {return {}, false}
