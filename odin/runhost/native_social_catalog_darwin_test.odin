@@ -476,7 +476,7 @@ native_meta_instagram_saved_dispatch_and_resume_offline :: proc(t: ^testing.T) {
 		{.Instagram, `{"op":"instagram.webhooks.decode","version":1,"account":"iv","operands":{"login":"facebook","target-account":"123","input":{"path":"hook.json","length":8,"sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},"signature":"sha256=0000000000000000000000000000000000000000000000000000000000000000"}}`,
 		 "instagram.webhooks.decode@iv", "instagram.webhooks.decode@other", {"--connector-body-grant", "hook.json"}, false, false},
 		{.Instagram, `{"op":"instagram.subscriptions.subscribe","version":1,"account":"iw","operands":{"login":"facebook","target-account":"123","fields":["comments","story_insights"]}}`,
-		 "instagram.subscriptions.subscribe@iw", "instagram.subscriptions.unsubscribe@iw", {"--connector-yes"}, true, true},
+		 "instagram.subscriptions.subscribe@iw", "instagram.subscriptions.delete@iw", {"--connector-yes"}, true, true},
 		{.Instagram, `{"op":"instagram.upload","version":1,"account":"iw","operands":{"login":"facebook","target-account":"123","input":{"path":"video","length":8,"sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},"creation-id":"456","uri":"https://rupload.facebook.com/ig-api-upload/v26.0/456","offset":3,"predecessor":"12121212121212121212121212121212","upload-account":"up"}}`,
 		 "instagram.upload@iw", "instagram.upload@other", {"--connector-yes", "--connector-read-grant", "video",
 		  "--connector-reader-account", "iw", "--connector-reader-grant", "upload"}, true, false},
@@ -537,6 +537,14 @@ native_meta_instagram_saved_dispatch_and_resume_offline :: proc(t: ^testing.T) {
 		out: Report
 		wrong := run
 		wrong.native.connector = fixture.wrong
+		if _, admitted := native_selectors(wrong.native); !testing.expectf(t, admitted,
+			"foreign selector %s must be well formed", fixture.wrong) {return}
+		if fixture.selector == "instagram.subscriptions.subscribe@iw" {
+			invalid := run
+			invalid.native.connector = "instagram.subscriptions.unsubscribe@iw"
+			testing.expect_value(t, execute_catalog(invalid, &cat, platform, context.allocator, &out), 2)
+			testing.expect_value(t, report_code(&out), "usage")
+		}
 		testing.expect_value(t, execute_catalog(wrong, &cat, platform, context.allocator, &out), 1)
 		testing.expect_value(t, report_code(&out), "denied")
 		stale := run
@@ -560,6 +568,12 @@ native_meta_instagram_saved_dispatch_and_resume_offline :: proc(t: ^testing.T) {
 			fixture.selector, exit, report_code(&out), dispatches, f.begins, f.closes) {return}
 		wrong = resume
 		wrong.native.connector = fixture.wrong
+		if fixture.selector == "instagram.subscriptions.subscribe@iw" {
+			invalid := resume
+			invalid.native.connector = "instagram.subscriptions.unsubscribe@iw"
+			testing.expect_value(t, execute(invalid, platform, context.allocator, &out), 2)
+			testing.expect_value(t, report_code(&out), "usage")
+		}
 		testing.expect_value(t, execute(wrong, platform, context.allocator, &out), 1)
 		testing.expect_value(t, report_code(&out), "denied")
 		for _ in 0..<2 {
