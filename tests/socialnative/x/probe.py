@@ -44,8 +44,7 @@ class TLS_Server(ThreadingMixIn, HTTPServer):
     def process_request(self, connection, address):
         with self.connections:
             observation = self.race
-            if observation is not None:
-                observation.accept()
+            identifier = observation.accept() if observation is not None else None
             if not self.slots.acquire(blocking=False):
                 if observation is not None:
                     observation.fail("connection limit")
@@ -53,19 +52,21 @@ class TLS_Server(ThreadingMixIn, HTTPServer):
                 return
             self.active += 1
         try:
-            super().process_request(connection, (address, observation))
+            super().process_request(connection, (address, observation, identifier))
         except BaseException:
             self.connection_finished()
             raise
 
     def process_request_thread(self, connection, address_and_observation):
-        address, observation = address_and_observation
+        address, observation, identifier = address_and_observation
         handshook = False
         try:
             with connection:
                 connection.settimeout(10)
                 with self.tls.wrap_socket(connection, server_side=True) as secured:
                     handshook = True
+                    if observation is not None:
+                        secured.x_race = observation, identifier
                     self.finish_request(secured, address)
         except OSError:
             if observation is not None:
@@ -109,7 +110,11 @@ class Peer(BaseHTTPRequestHandler):
         if not 0 <= length <= 16 * 1024 * 1024:
             self.send_error(413)
             return
+        observed = getattr(self.server, "race", None)
+        head_ns = monotonic_ns() if observed is not None else None
         body = self.rfile.read(length)
+        received_ns = monotonic_ns() if observed is not None else None
+        received_ticket = observed.receive() if observed is not None else None
         authorization = self.headers["Authorization"]
         if authorization:
             # An ambiguous Authorization field must not appear as a valid capture.
@@ -130,11 +135,12 @@ class Peer(BaseHTTPRequestHandler):
                     reply = Reply(500, {})
             elif self.server.pages is not None:
                 reply = self.server.pages.get(self.path.split("?")[0])
-            observation = self.server.race
-        if observation is not None:
-            from race_harness_io import peer_exchange
-            peer_exchange(self, observation, length, body, authorization, reply)
-            return
+        if observed is not None:
+            observation, identifier = self.connection.x_race
+            if observation is not observed:
+                raise RuntimeError("X peer observation changed during request")
+            if isinstance(reply, bytes) or reply is None:
+                observation.fail("unexpected chunked or disconnected race response")
         if isinstance(reply, bytes):
             self.send_response(200)
             self.send_header("Transfer-Encoding", "chunked")
@@ -151,20 +157,28 @@ class Peer(BaseHTTPRequestHandler):
             self.close_connection = True
             return
         response = reply if isinstance(reply, Reply) else Reply(200, reply)
+        payload = (response.body if isinstance(response.body, bytes) else
+                   b"" if response.body is None else json.dumps(response.body).encode())
+        item = None
+        if observed is not None:
+            if response.location or response.status == 204:
+                observed.fail("unexpected race response framing")
+            item = observed.response(self, identifier, head_ns, received_ns, received_ticket,
+                                     length, body, authorization, response.status, payload)
+            if item is None:
+                return
         self.send_response(response.status)
         if response.location:
             self.send_header("Location", response.location)
         if response.status == 204:
             self.end_headers()
             return
-        if isinstance(response.body, bytes):
-            payload = response.body
-        else:
-            payload = b"" if response.body is None else json.dumps(response.body).encode()
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
+        if item is not None:
+            observed.finished(item)
 
     do_GET = do_POST = do_PUT = do_DELETE = exchange
 

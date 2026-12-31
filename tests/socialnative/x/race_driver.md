@@ -12,6 +12,8 @@ behavior and output.
 | `NOKO_X_RACE_EVENT_FD` | Decimal inherited read/write event descriptor |
 | `NOKO_X_RACE_TICKET_FD` | Decimal inherited read/write shared ticket descriptor |
 | `NOKO_X_RACE_DIR_FD` | Decimal inherited read-only pinned session/effects directory descriptor |
+| `NOKO_X_RACE_NONCE` | Inspector-only 64-digit lowercase hex commitment nonce |
+| `NOKO_X_RACE_PARTIAL` | Inspector-only record kind during that record's exclusive-open hold |
 | `NOKO_X_RACE_HOLD` | Optional single checkpoint name, with ordinal where shown below |
 | `NOKO_X_RACE_READY_FD` | Inherited pipe write end for the one-byte readiness acknowledgement |
 | `NOKO_X_RACE_RELEASE_FD` | Inherited pipe read end for the one-byte release |
@@ -43,35 +45,27 @@ original ten-second deadline. The original interrupting
 `NOKO_X_DRIVER_CUT` stays separate. No barrier descriptors or checkpoint
 are present on either unrestricted apply.
 
-Inspector command `inspect-race-journal INTENT CONFIRM MODE NONCE` uses
-`NOKO_X_RACE_DIR_FD` and the synthetic key from the pinned store. NONCE
-is 64 lowercase hex digits for the fixture commitment key. MODE is
-`verify` for initial and settled evidence or `observe` for a controlled
-hold. The inspector creates no journals and sends no requests. In observe
-mode skip payload and directory sync so a pre-sync checkpoint remains
-under the writer's control. Check bytes and authenticate complete records
-in both modes. Pin and verify the exact approval times against the clock
-index. Return one newline-terminated JSON object with these keys.
+The read-only command `inspect-race-journal INTENT CONFIRM` follows
+[inspector wire v1](race_inspect.md). Pass only the directory pin and the
+original Preview confirmation, with the nonce in `NOKO_X_RACE_NONCE`.
+There is no mode or nonce argument. When the native writer is held immediately
+after exclusive open, supply only that record's kind in `NOKO_X_RACE_PARTIAL`.
+Truncated preexisting Consumed must be Invalid. No inspection syncs or creates
+files, so a held pre-sync publication remains under the writer's control.
 
-- `records` maps `Preview`, `Consumed`, `Action`, `Claim`, `Receipt`, and
-  `Resolution` to `Missing`, `Partial`, `Invalid`, or `Verified`.
-  Missing requires ENOENT. Partial names a short private inode, including
-  the deliberately truncated fault fixture. The event evidence and
-  schedule distinguish the fault from a short writer publication.
-- `leaves` maps the same names and `SubmissionLock` and `ResourceLock`
-  to their basenames. Derive names from the exact intent, ordinal and
-  authenticated preview even for absent records.
-- `bindings` holds the independent authenticated evidence expected by the
-  oracle. Use the race ABI domains for commitments to verified record
-  identifiers, plan, parent, tag, generation, wire, evidence, launch,
-  owner, rights, and previous intent. Record ordinal, phase count,
-  issued/expires/issued tick, category, acknowledged and the relation to
-  the independently rebuilt fixture recipe. Bind the complete receipt to
-  the exact selected response and the claim to the exact outbound body.
-  Use metadata for partial records without inferring authenticated fields.
-  The driver and oracle owners must agree on the binding field names and
-  encoding. Keep keys, raw tags, raw confirmations, credentials and raw
-  journal payloads inside the inspector.
+The runner derives leaf names and commitments from the input recipe, compares
+independent descriptor-relative inventory and ACL observations to the
+inspector's metadata and byte fingerprints, and maps the authenticated
+projections to the oracle's `Record` values. The existing irreversible journey
+can have the empty Resource lock for this operation from earlier sends.
+Inventory preserves and checks that inode across the pair. Fresh controls
+use separate private sessions.
+
+The directory FD in the oracle fixture is the inherited numeric descriptor
+the native event reports for effects operations. The driver must use that
+same pinned descriptor for effects I/O, after checking it against the opened
+session. Merely checking the inode and using a different unreported
+descriptor leaves the actor binding incomplete.
 
 `drop-race-create-post-right` is test-build-only and requires the same
 directory pin. Replace only the synthetic xw fixture policy with a policy
@@ -82,55 +76,55 @@ The next standalone apply must hit the actual X current-right check.
 
 ## Python oracle integration
 
-`audit_pair(event_files=..., bindings=..., fixture=..., peer=...)` receives
-immutable event bytes and `Binding` objects in role order. For unrestricted
-invocations role order is submission order. Controlled cases assign their
-slots in advance and run the schedules with each role as writer in turn.
-The fixture dictionary provides typed synthetic coordinates, the expected
-scripted action/response, exact pinned directory identity, initial/previous
-inventory, the independently authenticated `preview` and `final`
-inspections, the final shared `ticket_count`, and scheduled acknowledgements
-when present. The wrong-confirmation fixture has `wrong_confirmation_role`.
-Its caller uses the nonzero hex value `11` repeated 32 times, or `22`
-repeated 32 times if that was the real confirmation. Unix monotonic
-nanoseconds bind peer accept, full request receipt, release, reply start
-and reply completion. Per-request observations retain method, authority,
-path, content type, exact body, checked authorization boolean and exact
-scripted reply bytes. They exclude the Authorization value. `pending`,
-`unexpected`, `errors` and `overflow` are independent negative signals.
+`audit_pair(event_files=..., bindings=..., fixture=..., peer=...)` receives two
+immutable event files and two `Binding` values in submission order. The Python
+runner initializes the wire header and reads the sealed bytes after the
+children and peer handlers finish. The first event slot is at byte 192.
+Each slot has the 160-byte structure in [race ABI v1](race_events.md).
+Send no acknowledgement capability on the two unrestricted applies.
 
-A successful prediction returns a JSON-safe object containing a one-based
-`winner` and a `roles` array with entries in role order. Each entry has
-`role`, `row`, exact `header`, `phase` (null for a header-only refusal)
-and boolean `selected`. Use `busy`, `stale-missing`, `short-consumed`,
-`action-missing`, `short-action`, `claim-missing`, `short-claim`,
-`outstanding`, or `short-receipt` for clean Unknown rows. Other rows
-represent verified completion or an evidenced denial. Error diagnostics
-contain only oracle-owned messages. The harness flushes the prediction to
-the report before it reads pair stdout or stderr. A failed audit is
-recorded as insufficient evidence before any historical output check.
+The `Fixture` value carries the directory FD numbers, both wall times, issued
+monotonic tick, per-role operand commitments, inspected records, independent
+initial and final inventories, and the pinned leaf commitments. The runner
+issues the supplied wrong confirmation independently. It reserves parent
+tickets by native atomic increment on the same mapped 64-bit ticket as Odin.
+Tickets reserved for peer accept, full request and first response bytes are
+supplied in `Peer`; controlled acknowledgement, reap and release tickets go
+in `Fixture.barrier_tickets`. Monotonic timestamps also record the parsed
+head, completed body, and reply completion. The usual peer callback handles
+the original request and sends the original response bytes. The held POST
+blocks immediately before response writing, outside the peer mutex. No
+Authorization value is included in the oracle input.
 
-`verify_pair(prediction=..., terminals=..., settlement=..., forbidden=...)`
-raises on a mismatch. Terminals are mappings with `returncode`, raw
-`stdout`, raw `stderr`, and `error` (null for a normal subprocess
-completion), or null for an absent result. Settlement includes raw
-`status` and `reapply`, post-reap `inspection`, subsequent `comparison`,
-`before`/`after` inventories, `peer_before`/`peer_after`, and a
-capture error if any. The harness also checks the exact byte sequence and
-historical headers, the original singleton request and wire predicates,
-physical settlement, and the scheduled witness. The coordinator supplies
-the offline oracle sensitivity controls for the captured cases.
+The oracle returns a `Prediction` with a one-based winner, two ordered
+`Row` values and event bounds. The runner flushes the prediction or an
+insufficient-evidence diagnostic before interpreting the pair's terminals.
+`verify_control` checks the expected causal row and `verify_hold` checks the
+ordinary held prefixes. The four exclusive-open and four full-write
+controls also tie the held inode to final publication. Held standalone
+status runs have separate event files and counters and use `audit_status`
+and `verify_terminal`.
 
-The standalone fault controls use the same mapping ABI with one role
-and require `audit_fault(event_file=..., binding=..., fixture=..., peer=...)`
-and `verify_fault(prediction=..., terminal=..., forbidden=...)`. Fixture
-input names the independently created fault, effective clock, journal
-snapshots and inventories. Fault predictions are JSON-safe and never
-qualify as clean overlap. The harness independently checks the exact fault
-terminal and absence of sends.
+After each pair, run operand-free status and identical apply at +301 in
+that order. `Settlement` contains a `Terminal` for each and its own
+authenticated inventory and zero-traffic `Peer` snapshot after each call.
+The status stream is audited independently and the reapply stream must
+seal without create, lock or exchange operations. `verify_pair` compares
+the two raw apply terminals and both settlement calls against the
+prediction. The original singleton `take`, `write_wire`, and two historical
+header predicates run on the same pair, including on an audit failure.
+The frozen safe4 and attach1 extracts remain insufficient evidence.
+
+For standalone faults, call `audit_fault(event_file=..., binding=...,
+fixture=..., peer=..., fault=...)`, then `verify_terminal(row=..., terminal=...,
+forbidden=...)`. The typed fault names are `missing-grant`, `unused-expiry`,
+`lock-unsafe-mode`, `lock-symlink`, `truncated-consumed` and
+`bad-consumed-mac`. The expiry control pre-seeds its empty private submission
+lock, then requires the real locked freshness check and unchanged inventory.
+The short and bad-MAC controls seed Consumed through the original interrupting
+cut, then mutate just that independent fixture before the audited apply.
 
 Use `probe.py --driver DRIVER --work-root PRIVATE_RUN --race-report REPORT`
-for the full journey once both integrations are present. REPORT is a new
-JSONL file, or omit it to use the foreground log. Retain the complete
-foreground log and terminal exit. The existing collection-only command
-does not use either race capability.
+for the full journey with the instrumented driver. REPORT is a new JSONL
+file, or omit it to use the foreground log. Retain the complete foreground
+log and terminal exit. The collection-only command uses neither race capability.
