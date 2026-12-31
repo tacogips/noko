@@ -117,7 +117,7 @@ class StageControls:
         lines = result.stdout.decode("ascii").splitlines()
         require(len(lines) == (2 if committed else 1), f"{label}: extra output {lines!r}")
         fields = lines[0].split()
-        require(len(fields) == 8, f"{label}: malformed diagnostics {fields!r}")
+        require(len(fields) == 9, f"{label}: malformed diagnostics {fields!r}")
         require(fields[:3] == [transaction, remaining, str(calls)] and
                 fields[5:] == ["0", "true", "false" if committed else "true", "true"],
                 f"{label}: transaction, grant, ownership or result fields: {fields!r}")
