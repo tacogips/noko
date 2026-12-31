@@ -176,10 +176,13 @@ Event_Log :: struct {
 	held: appshell.Event,
 	defer_outcome: bool,
 	replay: Replay,
+	replayed: u64,
+	click: appshell.Target,
 }
 events: Event_Log // main thread only
 
 screen_event :: proc(state: rawptr, view: ^appshell.View, event: appshell.Event) -> bool {
+	if event.kind == .Click {events.click = event.target}
 	if event.kind == .Outcome {
 		if events.count == len(events.outcomes) {posix._exit(1)}
 		events.outcomes[events.count] = event.outcome
@@ -203,6 +206,7 @@ screen_event :: proc(state: rawptr, view: ^appshell.View, event: appshell.Event)
 		case .Selection: old.outcome.selection.selection_generation += 1
 		case .Exact, .None:
 		}
+		events.replayed = old.outcome.ticket
 		redraw := topics.SCREEN.event(state, view, old)
 		return topics.SCREEN.event(state, view, event) || redraw
 	}
@@ -349,7 +353,8 @@ Frame :: struct {
 	labels: []Label,
 	targets: []Target,
 	outcomes: []appmodel.Outcome,
-	pixels, body_pixels, revision, acted, failures, prompt, probe: u64,
+	click: appshell.Target,
+	pixels, body_pixels, revision, acted, failures, prompt, probe, replayed: u64,
 	open, ready, busy, failed, presented: bool,
 	result: string,
 	entries, next_entries, waiting, results, allocations, draft_failures, presentations: int,
@@ -388,10 +393,12 @@ frame :: proc(sh: ^appshell.Shell, width, height: int, probe: u64) -> bool {
 	}
 	f := Frame{
 		width = width, height = height, labels = labels[:sh.frame.label_count], targets = targets[:count],
-		outcomes = events.outcomes[:events.count], probe = probe,
+		outcomes = events.outcomes[:events.count], click = events.click, probe = probe, replayed = events.replayed,
 		pixels = pixel_digest(&px, 0, 0), body_pixels = pixel_digest(&px, 200, 94),
 		revision = appmodel.model_revision(&sh.model, topics.SCREEN.source.id),
-		presented = appshell.view_presented(&appshell.View{shell = sh}),
+		presented = appshell.view_presented(&appshell.View{
+			shell = sh, section = sh.active, selection = sh.selection, generation = sh.generation,
+		}),
 		entries = sync.atomic_load_explicit(&fixture.entries, .Acquire),
 		next_entries = sync.atomic_load_explicit(&fixture.next_entries, .Acquire),
 		results = sync.atomic_load_explicit(&fixture.results, .Acquire),
@@ -409,6 +416,8 @@ frame :: proc(sh: ^appshell.Shell, width, height: int, probe: u64) -> bool {
 	}
 	ok := kit.emit(f, context.temp_allocator)
 	events.count = 0
+	events.replayed = 0
+	events.click = {}
 	return ok
 }
 

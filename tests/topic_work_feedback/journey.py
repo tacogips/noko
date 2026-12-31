@@ -27,6 +27,7 @@ STOPPED, UNSUPPORTED = 254, 255
 
 UNSENT = "Request not sent. Review and try again."
 APPROVAL_UNSENT = "Approval not sent."
+CANCEL_UNCONFIRMED = "Cancellation could not be confirmed."
 QUEUED = "Request queued."
 CHANGED = "Local Work changed. Review again."
 UNAVAILABLE = "Local Work unavailable. Review again."
@@ -119,6 +120,9 @@ class Desk:
         box = target["box"]
         x, y = box["left"] + box["width"] / 2, box["top"] + box["height"] / 2
         assert box["width"] > 0 and box["height"] > 0
+        return self.click_at(frame, x, y, double=double)
+
+    def click_at(self, frame, x, y, *, double=False):
         assert 0 < x < frame["width"] and 0 < y < frame["height"]
         return self.command(f"{'double' if double else 'click'} {x:.4f} {y:.4f}")
 
@@ -165,22 +169,33 @@ def launch(driver, home, evidence, name, mode="normal", point=None):
                 desk.finish()
 
 
-def withhold(desk, kind):
+def withhold(desk, kind, *, repeat=False):
     # Fill all sixteen reservations and wait for the last outcome to be
     # undrained. A click happens against the already committed frame.
+    text = APPROVAL_UNSENT if kind == ALLOW else UNSENT
     full = desk.command("fill")
+    assert full["presented"]
+    target, = targets(full, kind)
+    assert notice(full, text) == repeat, "unexpected notice before clicking the full queue"
     last = full["probe"]
     offset = len(desk.outcomes)
     marked = desk.click(kind)
-    assert marked["pixels"] != full["pixels"], "the unsent feedback did not paint"
-    label(marked, APPROVAL_UNSENT if kind == ALLOW else UNSENT, prefix=kind == ALLOW)
+    assert marked["click"] == {"kind": kind, "key": target["key"]}
+    if repeat:
+        assert marked["pixels"] == full["pixels"], "the same refusal changed visible feedback"
+    else:
+        assert marked["pixels"] != full["pixels"], "the unsent feedback did not paint"
+    label(marked, text)
+    no_job(marked)
     for _ in range(2):
         frame = desk.command("frame")
         assert frame["pixels"] == marked["pixels"], "unsent notice changed without an observation"
     desk.command("release")
     drained = desk.until(lambda _: any(o["ticket"] == last for o in desk.outcomes[offset:]))
-    label(drained, APPROVAL_UNSENT if kind == ALLOW else UNSENT, prefix=kind == ALLOW)
+    label(drained, text)
+    assert drained["pixels"] == marked["pixels"], "unrelated outcomes changed the refusal"
     assert sorted(o["ticket"] for o in desk.outcomes[offset:]) == list(range(last - 15, last + 1))
+    assert [(o["key"], o["code"]) for o in desk.outcomes[offset:]] == [(i, UNSUPPORTED) for i in range(1, 17)]
     assert desk.command("probe")["probe"] == last + 1, "replayed click consumed a hidden ticket"
     desk.until(lambda _: any(o["ticket"] == last + 1 for o in desk.outcomes[offset:]))
     no_job(desk.current)
@@ -191,20 +206,39 @@ def queue_capacity(cli, driver, evidence):
     for i in range(34):
         store.add(work.task(f"z-{i:02}"))
     before = work.run_rows(store)
-    with launch(driver, home, evidence, "open-start-pages") as (desk, _):
+    with launch(driver, home, evidence, "open-and-repeat-start") as (desk, _):
         desk.button(OPEN)
         withhold(desk, OPEN)
         desk.open()
         desk.button(START)
         withhold(desk, START)
-        desk.button(MORE)
+        withhold(desk, START, repeat=True)
+    assert work.run_rows(store) == before
+
+    with launch(driver, home, evidence, "more-and-first") as (desk, _):
+        initial = desk.open()
+        label(initial, "task-1")
+        more, = targets(desk.button(MORE), MORE)
         withhold(desk, MORE)
+        offset = len(desk.outcomes)
+        assert not notice(desk.current, "z-31")
         desk.click(MORE)
-        desk.until(lambda f: notice(f, "z-31"))
-        desk.button(FIRST)
+        desk.outcome(offset, more["key"], DONE)
+        second = desk.until(lambda f: notice(f, "z-31"))
+        assert second["body_pixels"] != initial["body_pixels"] and not targets(second, MORE)
+        first, = targets(desk.button(FIRST), FIRST)
         withhold(desk, FIRST)
+        offset = len(desk.outcomes)
         desk.click(FIRST)
-        desk.button(START)
+        desk.outcome(offset, first["key"], DONE)
+        restored = desk.button(START)
+        label(restored, "task-1")
+        assert restored["body_pixels"] != second["body_pixels"] and targets(restored, MORE)
+        no_job(restored)
+    assert work.run_rows(store) == before
+
+    with launch(driver, home, evidence, "narrow-start") as (desk, _):
+        desk.open()
         desk.command("resize narrow")
         desk.button(START)
         withhold(desk, START)
@@ -260,9 +294,10 @@ def outcome_cases(cli, driver, evidence):
         desk.command("held")
         genuine = desk.outcome(offset, key, FAILED)
         for wrong in ("ticket", "key", "section", "selection"):
-            desk.command(f"outcome {wrong}")
+            replay = desk.command(f"outcome {wrong}")
+            assert replay["replayed"] == genuine["ticket"] + (wrong == "ticket")
             label(desk.command("frame"), QUEUED)
-        desk.command("outcome exact")
+        assert desk.command("outcome exact")["replayed"] == genuine["ticket"]
         label(desk.command("frame"), FAILED_START)
         desk.command("release")
         desk.button(START)
@@ -273,7 +308,7 @@ def outcome_cases(cli, driver, evidence):
         offset = len(desk.outcomes)
         desk.click(START)
         desk.command("held")
-        desk.command("outcome exact")
+        assert desk.command("outcome exact")["replayed"] == genuine["ticket"]
         label(desk.command("frame"), QUEUED)
         desk.command("release")
         newer = desk.outcome(offset, key, BUSY)
@@ -292,20 +327,31 @@ def submission_failure(cli, driver, evidence):
             desk.open()
             if previous:
                 frame = desk.button(START)
-                first = targets(frame, START)[0]
+                first, second = targets(frame, START)
                 desk.command("defer-outcome")
+                desk.command("hold-act")
                 offset = len(desk.outcomes)
-                desk.click(START, key=first["key"])
-                desk.outcome(offset, first["key"], REQUESTED)
+                queued = desk.click(START, key=first["key"])
+                label(queued, QUEUED)
+                desk.command("held")
+                desk.command("release")
+                accepted = desk.outcome(offset, first["key"], REQUESTED)
                 waiting = desk.until(lambda f: f["result"] == "Waiting")
-                assert waiting["acted"] > 0
+                assert queued["acted"] < accepted["ticket"] <= waiting["acted"]
+                assert waiting["pixels"] != queued["pixels"]
+                label(waiting, "Waiting for the task answer.")
+                assert not notice(waiting, QUEUED) and not notice(waiting, RECEIVED)
                 # Deliver the actual acceptance after its result is current.
-                desk.command("outcome exact")
-                settled = desk.command("frame")
+                assert desk.command("outcome exact")["replayed"] == accepted["ticket"]
+                settled = desk.command("resize wide")
                 label(settled, "Waiting for the task answer.")
-                assert not notice(settled, RECEIVED)
+                assert not notice(settled, QUEUED) and not notice(settled, RECEIVED)
+                assert settled["pixels"] == waiting["pixels"]
             frame = desk.button(START)
-            key = targets(frame, START)[0]["key"]
+            target, = targets(frame, START)
+            key = target["key"]
+            if previous:
+                assert target["box"] == second["box"] and key != first["key"]
             revision = frame["revision"]
             before = work.run_rows(store)
             counts = [frame[field] for field in ("entries", "waiting", "results")]
@@ -313,7 +359,9 @@ def submission_failure(cli, driver, evidence):
             if not previous:
                 desk.command("hold-read")
             offset = len(desk.outcomes)
-            label(desk.click(START), QUEUED)
+            queued = desk.click(START)
+            label(queued, QUEUED)
+            assert not notice(queued, "Waiting for the task answer.")
             if not previous:
                 desk.command("held")
                 desk.outcome(offset, key, FAILED)
@@ -387,13 +435,19 @@ def prepare_scheduled(cli, driver, evidence, name):
         key = targets(desk.button(START), START)[0]["key"]
         desk.command("hold-read")
         offset = len(desk.outcomes)
-        label(desk.click(START), QUEUED)
+        queued = desk.click(START)
+        label(queued, QUEUED)
         desk.command("held")
-        desk.outcome(offset, key, REQUESTED)
-        label(desk.current, RECEIVED)
+        accepted = desk.outcome(offset, key, REQUESTED)
+        pending = desk.current
+        label(pending, RECEIVED)
+        assert pending["acted"] < accepted["ticket"] and pending["result"] == "None"
+        assert pending["pixels"] != queued["pixels"]
         desk.command("release")
         waiting = desk.until(lambda f: f["result"] == "Waiting")
         label(waiting, "Waiting for the task answer.")
+        assert waiting["acted"] >= accepted["ticket"] and waiting["pixels"] != pending["pixels"]
+        assert not notice(waiting, RECEIVED)
         assert waiting["entries"] == 2 and waiting["waiting"] == 1 and waiting["results"] == 0
     source, = store.sql("SELECT session_id FROM work_attempts")[0]
     work.check_signed_suspension(store, source)
@@ -436,7 +490,7 @@ def consent_refusal(cli, driver, evidence):
             no_old_prompt(closed, prompt)
             assert not notice(closed, "Work completed.") and not notice(closed, QUEUED)
             if last:
-                assert neutral(closed) or notice(closed, "Request not sent.", prefix=True), closed
+                label(closed, CANCEL_UNCONFIRMED)
                 assert desk.command("probe")["probe"] == last + 1
             no_job(closed)
         assert work.run_rows(store) == before
@@ -454,18 +508,25 @@ def consent_refusal(cli, driver, evidence):
         desk.command("resize narrow")
         narrow = desk.command("frame")
         assert not targets(narrow, ALLOW) and narrow["presentations"] == 0
-        desk.command("fill")
+        last = desk.command("fill")["probe"]
+        offset = len(desk.outcomes)
         desk.command("resize wide")
         wide = desk.command("frame")
-        assert targets(wide, ALLOW) and wide["presentations"] == 0
-        copy = {line["text"] for line in wide["labels"]}
-        assert any("review" in text.lower() and text != WARN for text in copy), copy
-        desk.click(ALLOW)
+        assert wide["presented"] and targets(wide, CANCEL) and not targets(wide, ALLOW)
+        assert wide["presentations"] == 0 and wide["prompt"] == short["prompt"]
+        label(wide, "Review pending.")
+        label(wide, "Allow this continuation once")
+        inert, = [line for line in wide["labels"] if line["text"] == "Allow this continuation once"]
+        clicked = desk.click_at(wide, inert["x"] + 8, inert["y"] - 6)
+        assert clicked["click"] == {"kind": 0, "key": 0}
         desk.command("return")
         assert work.run_rows(store) == before
         desk.command("release")
-        desk.until(lambda f: f["presentations"] == 1)
+        acknowledged = desk.outcome(offset, wide["prompt"], DONE)
+        assert acknowledged["ticket"] == last + 1, "another request preceded the review acknowledgement"
         desk.button(ALLOW)
+        assert desk.current["presentations"] == 1
+        no_job(desk.current)
         desk.click(CANCEL)
         no_job(desk.until(lambda f: not f["busy"] and not targets(f, ALLOW)))
     assert work.run_rows(store) == before
