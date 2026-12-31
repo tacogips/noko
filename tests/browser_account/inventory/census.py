@@ -1906,6 +1906,23 @@ _DIRECTED_SITES = {
     (11, "H"): ("parkReturn_run", (8, 9), "Incompatible"),
     (13, "V"): ("advisoryStatus_run", (8, 9), "Incompatible"),
 }
+
+# First authored edge names for the shared prefixes, per the witness decoders.
+# The remaining edges in each worked prefix are first authored in that run.
+_SHARED_PREFIXES = {
+    ("S", "missingFetch_run"): ("numericPublic_run:1",) + tuple(
+        f"localPaste_run:{i}" for i in range(2, 9)
+    ),
+    ("V", "advisoryStatus_run"): tuple(f"emptyScrub_run:{i}" for i in range(1, 4)),
+    ("H", "writableReturn_run"): tuple(f"parkReturn_run:{i}" for i in range(1, 5)),
+}
+
+
+def _edge_name(model, run, number):
+    prefix = _SHARED_PREFIXES.get((model, run), ())
+    return prefix[number - 1] if number <= len(prefix) else f"{run}:{number}"
+
+
 _ANCHOR_GAPS = {
     (0, "S"): "launchWitness", (1, "V"): "documentDelivery",
     (2, "S"): "selectorSequence", (3, "S"): "selectorSequence",
@@ -2006,15 +2023,262 @@ def _literal_run(model, data, initial, types, run, last):
     return rows
 
 
+def _authority_leaves(record, prefix=""):
+    for field, value in record.items():
+        path = prefix + field
+        if type(value) is dict:
+            yield from _authority_leaves(value, path + ".")
+        else:
+            yield path, value
+
+
+def _authority_rows(initial, state, entries, prior=None):
+    """Expand the fixed model-source transcription without reading candidate data."""
+    rows = [dict(_authority_leaves(initial))]
+    prefix = state + "."
+    for entry in entries:
+        previous = rows[-1]
+        row = rows[0].copy()
+        row.update((field, value) for field, value in previous.items() if field.startswith(prefix))
+        row.update(_authority_leaves(entry))
+        if prior is not None:
+            row.update(prior(previous))
+        rows.append(row)
+    return rows
+
+
+# S account_selector.qnt: noLease/noSlot, cold and init (30–56), launch
+# (81–130), browserLive and missingFetch_run, route/frame/send (346–483).
+_SELECTOR_REFUSALS = (
+    ("status_missing_site", "site", "absent"),
+    ("status_missing_mode", "mode", "absent"),
+    ("status_missing_dest", "dest", "absent"),
+    ("status_duplicate_mode", "mode", "duplicate"),
+    ("status_duplicate_dest", "dest", "duplicate"),
+)
+
+
+def _selector_authority():
+    no_lease = dict(incarnation="na", generation=0, ticket=0, routeName="na")
+    no_slot = dict(stage="idle", fixture="na", bodyKind="na", progress="zero", lease=no_lease)
+    cold = dict(phase="cli", mountKind="na", worker="off", listener="none", controlHeld=False,
+                incarnation="na", publication="absent", pinState="match", lost=False, failed=False,
+                issued=0, slot=no_slot)
+    operands = dict(op="init", arg="na", fixture="na", lockState="na", age="na",
+                    released="na", leaseClass="na", offered=no_lease)
+    output = dict(result="initialized", effect="none", progress="zero", handoff=no_lease,
+                  priorLost=False, priorPublication="na", priorSlot=no_slot)
+    entries = []
+    for op, arg, result, state in (
+        ("parse", "valid", "parsed", dict(phase="mount")),
+        ("mount", "ceremony", "mounted", dict(phase="preflight", mountKind="ceremony")),
+        ("preflight", "existing", "checked", dict(phase="bind")),
+        ("bind", "exact", "bound", dict(phase="elect", listener="exact")),
+        ("elect", "inc_a", "elected", dict(phase="publish", controlHeld=True, incarnation="inc_a")),
+        ("publish", "commit", "published", dict(phase="announce", publication="ours")),
+        ("worker", "started", "worker_started", dict(worker="running")),
+        ("announce", "sent", "ready_numeric", dict(phase="live")),
+    ):
+        observed = dict(result=result)
+        if op == "preflight":
+            observed["effect"] = "read_only_preflight"
+        if op == "publish":
+            observed["priorPublication"] = "absent"
+        entries.append(dict(s=state, inp=dict(op=op, arg=arg), out=observed))
+    for fixture, _, _ in _SELECTOR_REFUSALS:
+        entries.append(dict(inp=dict(op="route", fixture=fixture), out=dict(result="route_refused")))
+    lease = dict(incarnation="inc_a", generation=1, ticket=1, routeName="status")
+    framing = dict(no_slot, stage="framing", fixture="status", lease=lease)
+    sending = dict(framing, stage="sending", bodyKind="complete_zero")
+    entries.extend((
+        dict(s=dict(issued=1, slot=framing), inp=dict(op="route", fixture="status"),
+             out=dict(result="lifecycle_head")),
+        dict(s=dict(slot=sending), inp=dict(op="frame", arg="complete_zero", fixture="status"),
+             out=dict(result="lifecycle_admitted", handoff=lease)),
+        dict(s=dict(slot=no_slot), inp=dict(op="send", arg="complete", fixture="status",
+                                           lockState="checked", age="before", released="ok",
+                                           leaseClass="exact", offered=lease),
+             out=dict(result="complete", effect="lifecycle_bytes", progress="full", priorSlot=sending)),
+    ))
+    return _authority_rows(dict(s=cold, inp=operands, out=output), "s", entries)
+
+
+def _selector_heads(directed):
+    # headOf/statusHead and the five individual replacements (215–223, 281–289).
+    head = dict(parseStatus="parsed", loopback=True, host="localhost", origin="absent",
+                routeName="status", target="literal", verb="GET", site="same_origin",
+                mode="same_origin", dest="empty", extra="absent", media="na",
+                announced="zero", cookie="absent")
+    heads = directed["S"]["heads"]
+    for number, (fixture, field, value) in enumerate(_SELECTOR_REFUSALS, 9):
+        _need(_same(heads.get(fixture), {**head, field: value}), "directedSelectorHead",
+              _CEREMONY, _FIRST, position=number)
+    _need(_same(heads.get("status"), head), "directedSelectorHead", _CEREMONY, _FIRST, position=14)
+
+
+# V account_view.qnt: cold/init, openPage, statusPending and advisoryStatus_run.
+# All callback tickets in this prefix are current in V's own history.
+def _view_authority():
+    cold = dict(phase="cold", fragment="na", scrubResult="na", issued=0, active=0, intent="na",
+                invitation=False, frame="na", optionsSchema="na", nextPending=False, nextAccepted=0,
+                loginHeaders=frozenset(), detail="na", advisory="na", rendered=0, outcome="na")
+    initial = dict(inp=dict(op="init", ticket=0, choice="na"), view=cold, effect="none",
+                   priorActive=0, retiredBefore=cold)
+    first = dict(cold, phase="status", scrubResult="removed", issued=1, active=1,
+                 intent="status", outcome="pending")
+    entries = []
+    for op, ticket, choice, state, effect in (
+        ("capture", 0, "empty", dict(fragment="empty"), "replaceHistory"),
+        ("scrub", 0, "removed", dict(cold, phase="scrubbed", scrubResult="removed",
+                                     outcome="scrubbed"), "none"),
+        ("ready", 0, "na", dict(phase="idle"), "none"),
+        ("status", 0, "explicitSecureTop", first, "statusGet"),
+        ("headers", 1, "canonical", dict(frame="headers", nextPending=True), "none"),
+        ("statusEnd", 1, "userV", dict(phase="settled", frame="complete", nextPending=False,
+                                      advisory="userV", rendered=1, outcome="advisory"), "render"),
+        ("status", 0, "explicitSecureTop", dict(first, issued=2, active=2), "statusGet"),
+        ("headers", 2, "absent", dict(frame="headers"), "none"),
+        ("statusEnd", 2, "signedOut", dict(phase="settled", frame="complete",
+                                          outcome="signedOut"), "none"),
+    ):
+        entries.append(dict(inp=dict(op=op, ticket=ticket, choice=choice), view=state, effect=effect))
+    return _authority_rows(initial, "view", entries,
+                           lambda previous: {"priorActive": previous["view.active"]})
+
+
+# B account_binding.qnt 6–89 supplies standalone initialization for the
+# declared comparison order. The worked cuts retain their SourceOnly and GapRef records.
+def _binding_authority():
+    no_lease = dict(incarnation=0, generation=0, ticket="none", slotId=0)
+    no_subject = dict(uuid="none", credential="none", algorithm="none", keyBytes="none",
+                      keyLength="none", backup="none", enabled=False, counter=0)
+    subject = dict(no_subject, uuid="U", credential="K", algorithm="ES256", keyBytes="K",
+                   keyLength="expected", backup="eligible", enabled=True)
+    ceremony = dict(kind="none", challenge="none", lease=no_lease)
+    work = dict(phase="idle", ceremonyId="none", ceremony=ceremony, snapshot=no_subject,
+                asserted=0, hash="none")
+    slot = dict(phase="empty", hash="none", kind="none", lease=no_lease, subject=no_subject)
+    cold = dict(incarnation=1, owner="exact", stopped=False, ceremonyA=ceremony, ceremonyB=ceremony,
+                started=frozenset(), consumed=frozenset(), committed=frozenset(), redemptions=0,
+                invite="exact", inviteAge="before", registered=False, stored=subject, subject=subject,
+                work=work, highWater=0, slot=slot, rowA="absent", rowB="absent")
+    operands = dict(op="init", ceremonyId="none", challenge="none", kind="none", route="none",
+                    rawClass="none", lease=no_lease, hash="none", counter=-1, ceremonyTime="none",
+                    inviteTime="none", sessionTime="none", storeLock="none", dbLock="none",
+                    hostLock="none", fault="none", population="none")
+    evidence = dict(incarnation=0, owner="none", stopped=False, took=False, priorCommits=0,
+                    priorRedemptions=0, invite="none", verified=no_subject, liveSubject=no_subject,
+                    asserted=-1, slot=slot, highWater=0, row="none")
+    return dict(_authority_leaves(dict(s=cold, inp=operands, result="initialized", effect="none",
+                                       observed=evidence)))
+
+
+# H account_handoff.qnt: init and preceding, borrowed and parkReturn_run.
+# writableReturn_run uses only the shared first four operations here.
+def _handoff_authority():
+    no_lease = dict(incarnation=0, slotIndex=0, generation=0, ticket=0)
+    first = dict(incarnation=1, slotIndex=1, generation=1, ticket=1)
+    cold = dict(phase="cold", owner="vacant", socketOpen=False, incarnation=0, generation=0,
+                highTicket=0, loan=no_lease, retired=no_lease, credits=0, route="na",
+                subject="na", pollKind="na", returnKind="na", workNotice=False,
+                returnNotice=False, cancelled=False, logoutPhase="none", logoutSubject="na")
+    operands = dict(op="init", lease=no_lease, route="na", subject="na", pollKind="na",
+                    capacity="na", wake="na", schedule="na", returnKind="na", startup="na",
+                    stopCause="na", lockKind="na", clockKind="na")
+    preceding = dict(phase="cold", owner="vacant", lease=no_lease, credits=0, socketOpen=False,
+                     cancelled=False, logoutPhase="none", logoutSubject="na", route="na", subject="na")
+    initial = dict(s=cold, inp=operands, prior=preceding, result="initialized", effect="none")
+
+    def prior(previous):
+        return {"prior." + field: previous["s." + field.replace("lease.", "loan.", 1)]
+                for field, _ in _authority_leaves(preceding)}
+
+    entries = (
+        (dict(op="start", lease=dict(no_lease, incarnation=1), startup="ready"),
+         dict(phase="live", incarnation=1), "ready", "announce"),
+        (dict(op="openSocket"), dict(owner="reactor", socketOpen=True, generation=1, pollKind="head"),
+         "opened", "openSocket"),
+        (dict(op="submit", lease=first, route="status", subject="U", pollKind="head",
+              capacity="room", wake="sent"),
+         dict(owner="queued", loan=first, credits=1, highTicket=1, route="status", subject="U",
+              workNotice=True), "notified", "loan"),
+        (dict(op="take", lease=first, schedule="signal"), dict(owner="worker", workNotice=False),
+         "taken", "take"),
+        (dict(op="access", lease=first), {}, "accessed", "workerAccess"),
+        (dict(op="expireSocket", clockKind="equal"), {}, "borrowed", "none"),
+        (dict(op="openSocket"), {}, "occupied", "none"),
+        (dict(op="handback", lease=first, returnKind="complete", wake="sent"),
+         dict(owner="returned", returnKind="complete", returnNotice=True), "notified", "handback"),
+        (dict(op="collect", lease=first, schedule="signal"),
+         dict(owner="reactor", loan=no_lease, retired=first, credits=0, route="na", subject="na",
+              pollKind="complete", returnKind="na", returnNotice=False), "complete", "collect"),
+    )
+    return _authority_rows(initial, "s", (dict(s=s, inp=inp, result=result, effect=effect)
+                                          for inp, s, result, effect in entries), prior)
+
+
+# P account_publication.qnt: init, signedOut_run, databaseCut and hostCut.
+# The two-byte extent and lock stack are facts of this unmapped analogue.
+def _publication_authority():
+    cold = dict(phase="idle", route="none", identity="none", work="none", locks=(),
+                fact="exact", owner="exact", lost=False, pendingLoss=False, enteredAfterLoss=False,
+                age=0, sendAge=0, ceremonyTime=0, inviteTime=0, sessionTime=0, offset=0,
+                slotState="empty", nextState="empty", committed=False, issuedRow=False,
+                bystanderRow=True, debtHash="none", retired=False, delivered=False,
+                optionsPending=False, cleanupDeferred=False, cutResult="none")
+    operands = dict(op="init", route="na", identity="na", mapping="na", observed="na",
+                    resource="na", fault="na", syscall="na")
+    effect = dict(bytes=0, durable="none", hash="none", acquired="none", released=(), priorLocks=(),
+                  releaseResult="na", priorOffset=0, priorAge=0, priorSendAge=0, priorRow=False,
+                  priorDebt="none")
+    locks = ("database", "host", "exclusion")
+    entries = [
+        dict(inp=dict(op="selectRoute", route="signedOut", identity="first", mapping="unmapped"),
+             s=dict(phase="ready", route="signedOut", identity="first", work="stage"), result="Selected"),
+        dict(inp=dict(op="stage", fault="ok"), s=dict(work="send"), result="Staged"),
+        dict(inp=dict(op="begin"), s=dict(phase="acquire"), result="Acquiring"),
+    ]
+    for depth, resource in enumerate(locks, 1):
+        entries.append(dict(inp=dict(op="acquire", resource=resource, fault="ok"),
+                            s=dict(locks=locks[:depth], phase="cut" if depth == len(locks) else "acquire"),
+                            result="Acquired", effect=dict(acquired=resource)))
+    entries.extend((
+        dict(inp=dict(op="effect", syscall="full"), s=dict(phase="release", offset=2, cutResult="Full"),
+             result="Full", effect=dict(bytes=2)),
+        dict(inp=dict(op="release", fault="ok"),
+             s=dict(phase="done", work="none", locks=(), cutResult="none", delivered=True),
+             result="Complete", effect=dict(released=locks[::-1], priorLocks=locks,
+                                            releaseResult="ok", priorOffset=2)),
+    ))
+    return _authority_rows(dict(s=cold, inp=operands, result="Initialized", effect=effect), "s", entries)
+
+
+def _check_authority_rows(key, run, actual, expected, types):
+    _need(tuple(types) == tuple(expected[0]), "directedAuthorityOrder", _CEREMONY, _FIRST, field=key)
+    tags = {str: "str", int: "int", bool: "bool", tuple: "List[str]", frozenset: "Set[str]"}
+    for field, value in expected[0].items():
+        tag = "Set[int]" if field in ("view.loginHeaders", "retiredBefore.loginHeaders") else tags[type(value)]
+        _need(types[field] == tag, "directedAuthorityType", _CEREMONY, _FIRST, field=f"{key}/{field}")
+    _need(len(actual) == len(expected), "directedAuthoritySize", _CEREMONY, _FIRST, field=run)
+    for number, (row, authority) in enumerate(zip(actual, expected)):
+        for field, value in authority.items():
+            _need(_same(row[field], value), "directedAuthorityLeaf", _CEREMONY, _FIRST,
+                  position=number, field=f"{run}/{field}")
+
+
 def _directed_facts(directed, layout):
     models = layout["models"]
     _need(_same([(row["key"], len(row["comparisonOrder"])) for row in models],
                 list(zip(_GROUP_ORDER, (47, 37, 137, 55, 48)))), "comparisonOrders")
     runs = {}
+    layouts = {}
     for model in models:
         key = model["key"]
         data = directed[key]
         types, initial = _initial_leaves(model, data["initRow"])
+        layouts[key] = types
+        if key == "B":
+            _check_authority_rows(key, "B/init", [initial], [_binding_authority()], types)
         for run in dict.fromkeys(run for (_, actor), (run, _, _) in _DIRECTED_SITES.items() if actor == key):
             last = max(max(rows) for (_, actor), (name, rows, _) in _DIRECTED_SITES.items()
                        if actor == key and name == run)
@@ -2049,6 +2313,20 @@ def _directed_facts(directed, layout):
                  publication[7]["result"], publication[8]["result"], publication[8]["effect.releaseResult"]],
                 ["signedOut", "unmapped", "Full", "Complete", "ok"]),
           "directedPublicationFacts")
+    custody = _handoff_authority()
+    for key, run, expected in (
+        ("S", "missingFetch_run", _selector_authority()),
+        ("V", "advisoryStatus_run", _view_authority()),
+        ("H", "writableReturn_run", custody[:5]),
+        ("H", "parkReturn_run", custody),
+        ("P", "signedOut_run", _publication_authority()),
+    ):
+        _check_authority_rows(key, run, runs[key, run], expected, layouts[key])
+        vector = directed[key]["vectors"][run]
+        for number in range(1, len(expected)):
+            _need(_same(vector[number - 1], _edge_name(key, run, number)), "directedAuthorityEdge",
+                  _CEREMONY, _FIRST, position=number, field=run)
+    _selector_heads(directed)
 
 
 def _anchors(spans, directed, position, model):
@@ -2061,9 +2339,10 @@ def _anchors(spans, directed, position, model):
             edge = {"Init": None}
             if number:
                 label = _at(vector, number - 1, "anchorIndex", _CEREMONY, _FIRST)
-                _need(type(label) is str and label in directed[model]["edges"],
+                name = _edge_name(model, run, number)
+                _need(_same(label, name) and name in directed[model]["edges"],
                       "anchorEdge", _CEREMONY, _FIRST, position=position)
-                edge = {"Id": label}
+                edge = {"Id": name}
             expected.append({"Directed": {
                 "relation": relation if type(relation) is str else relation[i],
                 "row": {"model": model, "run": run, "index": number, "edge": edge},
@@ -2098,18 +2377,41 @@ def _anchors(spans, directed, position, model):
     return {"model": model, "refs": expected}
 
 
+# Worked example, join-plan 194–219. Origins remain local to root 1222.
+_WORKED_CASE = Case("ceremony_matrix/joined/ES256/login/signedOut/absent/complete", _FIRST,
+                    "join/ceremony_matrix/signedOut/ES256/login/absent/complete")
+_WORKED_OFFERS = (
+    ("S", "launch", "empty"), ("V", "request", "intentA"), ("S", "head", "admitted"),
+    ("S", "frame", "complete"), ("H", "loan", "exactTuple"), ("B", "consumeLoan", "once"),
+    ("B", "status", "absent"), ("P", "stage", "ownedFrame"), ("P", "first", "fullBytes"),
+    ("P", "release", "success"), ("B", "settlePublish", "Complete"), ("H", "handback", "matching"),
+    ("B", "cleanup", "wipeAndRelease"), ("V", "receipt", "validated"),
+)
+
+
 def _ledger_cuts(history, segment, spans, directed):
     cuts = history["cuts"]
-    join = segment.case.join
+    join = _WORKED_CASE.join
     use = segment.use
     _need(type(cuts) is list, "ledgerCuts", _CEREMONY, _FIRST, use=use)
-    for i, offer in enumerate(segment.steps):
+    _need(len(segment.steps) == len(_WORKED_OFFERS), "workedOfferCount", _CEREMONY, _FIRST, use=use)
+    input_site = _case_site("/inputs/entries/1047")
+    join_site = join.replace("/", "~1")
+    for i, (actor, name, offered) in enumerate(_WORKED_OFFERS):
         _need(i < len(cuts), "ledgerMissingCut", _CEREMONY, _FIRST, use=use, position=i)
+        path = f"/tables/stepRows/entries/1222/{i}"
+        local = Local(_WORKED_CASE, i, 0, actor, name, _case_site(path))
+        _need(segment.steps[i] == Offer(
+            use, local, _case_site(f"/joins/{join_site}/cutRefs/{i}"), i, i, input_site,
+            _case_site(path + "/6"), offered,
+            _case_site("/expectations/entries/87" if i == 13 else path + "/8"),
+            _case_site("/inputs/entries/1047/variant"),
+        ), "workedOffer", _CEREMONY, _FIRST, use=use, position=i)
         cut = cuts[i]
         expected = {
-            "sequence": i, "local": _local_record(offer.local), "arrival": i, "release": i,
-            "input": _json_site(offer.input),
-            "key": _ledger_key(spans, offer.local.cut),
+            "sequence": i, "local": _local_record(local), "arrival": i, "release": i,
+            "input": _json_site(input_site),
+            "key": _ledger_key(spans, name),
             "produces": [port for producer, port, _ in _PORTS if producer == i],
             "consumes": [_ref(join, producer, port)
                          for producer, port, consumer in _PORTS if consumer == i],
@@ -2223,6 +2525,61 @@ def _partner(family, case, section, position, actor, cut, pointer, reason, targe
     }
 
 
+def _head_partner_input(head):
+    # Ssn 263–285 and join-plan cuts 2–3. Compare header cardinality as
+    # well as the classes. The synthetic localhost port remains byte-pinned.
+    inputs = head["inputs"]
+    fields = "peer host_fields origin_fields site_fields mode_fields dest_fields extra_header".split()
+    fields += ["json_media_fields", "launch_csrf", "cookie", "method", "target", "frame", "body",
+               "boundary"]
+    _need(_same(inputs["columns"], fields), "headPartnerInputColumns", _HEAD, 2326)
+    row = inputs["rows"]["17"]
+    _need(type(row) is list and len(row) == len(fields), "headPartnerInput", _HEAD, 2326)
+    host = row[1]
+    _need(type(host) is list and len(host) == 1 and type(host[0]) is str
+          and re.fullmatch(r"localhost:[1-9][0-9]{0,4}", host[0]) is not None
+          and int(host[0].split(":")[1]) <= 65535, "headPartnerInput", _HEAD, 2326, field="host_fields")
+    for field, value in (
+        ("peer", "loopback"), ("origin_fields", []), ("site_fields", ["same-origin"]),
+        ("mode_fields", ["same-origin"]), ("dest_fields", ["empty"]), ("extra_header", "none"),
+        ("launch_csrf", "absent"), ("cookie", "absent"), ("method", "GET"),
+        ("target", "/api/v1/auth/status"), ("frame", ["none", "absent", 0, "complete", 0, "absent"]),
+        ("body", "absent"),
+    ):
+        _need(_same(row[fields.index(field)], value), "headPartnerInput", _HEAD, 2326, field=field)
+
+
+def _publication_partner_observations(tables):
+    # join-plan 248–258 and the publication exclusion/settlement clauses.
+    # Separate operands attached to the target cuts from cleanup and receipt.
+    step = tables["steps"][23491]
+    _need(type(step) is list and len(step) == 3 and _same(step[0], 0) and _same(step[2], 12699),
+          "publicationPartnerExpectation", _PUBLICATION, 44503)
+    refs = step[1]
+    _need(type(refs) is list and len(refs) == 11, "publicationPartnerSteps", _PUBLICATION, 44503)
+    clocks = _PUBLICATION_OBSERVATION["stagePriorTargetEventClocksNs"]
+    target = (
+        ["H", "handoff", "worker", "parked", 1],
+        ["barrier", "before", "arrive"],
+        ["inject", ["clean", "before", "none", "exact", "clean", 1, clocks]],
+        ["barrier", "before", "release", "target-syscall"],
+        ["P", "acquireOnce", ["open", "absenceLocks"]],
+        ["P", "finalFence", "admit"],
+        ["P", "targetSyscall", "full", "start", "end"],
+        ["P", "release", ["open", "absenceLocks"], "ok"],
+        ["B", "consumePResultOnce", "Complete"],
+        ["H", "handback", 0],
+        ["B", "settle", "Complete"],
+    )
+    for i, (ref, expected) in enumerate(zip(refs, target)):
+        actual = _at(tables["stepLiterals"], ref, "publicationPartnerSteps", _PUBLICATION, 44503)
+        _need(_same(actual, expected), "publicationPartnerOperand", _PUBLICATION, 44503, position=i)
+    _need(_same(tables["cleanup"][62], [
+        ["release", ["open", "absenceLocks"], "ok"], ["settleOnce", "Complete"],
+        ["wipe", "frame-header-body-cookie-ceremony-csrf"], ["handback", "beforeClose", 0],
+    ]), "publicationPartnerCleanup", _PUBLICATION, 44503)
+
+
 def _partners(cases, publication_index, history, use):
     join = use.root
     head = cases[_HEAD]
@@ -2231,15 +2588,28 @@ def _partners(cases, publication_index, history, use):
     _need(head_row[0] == _HEAD_CASE.id and _same(decision[:2], ["service_owner", "decision"])
           and _same(decision[4], 17) and _same(decision[8], "absentStatus")
           and head_row[11]["join"] == _HEAD_CASE.join, "headSite", _HEAD, 2326)
+    _need(_same(head_row[5], ["status", "absent", "absent"])
+          and _same(decision[7], "status")
+          and _same(head_row[11], {"case_step_index": 0, "cut": "decision", "join": "signedOut",
+                                  "projection_rows": {"item": "tuple_join", "tag": "open"},
+                                  "route": "status"}), "headPartnerLink", _HEAD, 2326)
+    _head_partner_input(head)
     result = head["expectations"]["rows"]["absentStatus"]
     _need(_same(result["http"], 200) and _same(result["reason"], "signed_out")
+          and _same(result["decision"], "status")
           and _same(result["fields"], {"identity": "absent", "next": "absent",
                                        "set_cookie": "absent", "status": "signed-out", "user": None})
           and _same(result["dispatch"], [0, 0, 1] + [0] * 13), "headObservation", _HEAD, 2326)
+    _need(_same(head["expectations"]["dispatch_columns"], (
+        "health document lifecycle device account_instances account_environment ordinary_fallback "
+        "overview bootstrap console_read original_write graphql settings worker editor instance"
+    ).split()), "headPartnerDispatchColumns", _HEAD, 2326)
     _need(len(head["joins"]) == 7 and sum(len(row["head_candidates"]) for row in head["joins"].values()) == 61
           and len(head["open_items"]["tuple_join"]["affected_ordered_id_indices"]) == 74,
           "headCandidatesAndDeficits", _HEAD)
     head_join = head["joins"]["signedOut"]
+    _need(_same(head_join["head_candidates"][0], [_HEAD_CASE.id, 0]),
+          "headPartnerCandidate", _HEAD, 2326)
     _need(_same(head_join["cut_order"][-3:], ["B_settle", "H_handback", "V_receipt"])
           and _same(head_join["delivery_branches"]["nominal"][-3:], ["handback", "settle", "receipt"])
           and _same(head_join["delivery_branches"]["first_loss"][-3:], ["handback", "abort", "receipt_loss"])
@@ -2253,14 +2623,27 @@ def _partners(cases, publication_index, history, use):
 
     pub = cases[_PUBLICATION]
     _, row, route, shard, physical = publication_index[44503]
+    literal_row = [_PUBLICATION_CASE.id, 3, 14, 15, 21, 10459, 23491, 147, 94, 62, 0, 48847]
     _need((route, shard, physical) == ("signedOut", "absence-clean", 37)
-          and _same(row, [_PUBLICATION_CASE.id, 3, 14, 15, 21, 10459, 23491, 147, 94, 62, 0, 48847]),
+          and _same(row, literal_row) and _same(pub["cases"]["signedOut"]["absence-clean"][37], literal_row),
           "publicationSite", _PUBLICATION, 44503)
     link = pub["joins"][48847]
     _need(_same([link[name] for name in ("clean", "pairedSide", "setupRef", "stepRef", "cuts")],
                 [44503, 44469, 15, 23491, 1642]), "publicationPartnerLink", _PUBLICATION, 44503)
-    _need(_same(pub["tables"]["steps"][23491][-1], 12699), "publicationPartnerExpectation",
-          _PUBLICATION, 44503)
+    _, paired, paired_route, _, _ = publication_index[44469]
+    _need(paired_route == "signedOut" and paired[0] != _PUBLICATION_CASE.id
+          and _same(link["projectionRows"], ["open", "projectionRows"]),
+          "publicationPartnerPairedSide", _PUBLICATION, 44503)
+    _need(_same(pub["tables"]["routes"][21],
+                ["GET", "/api/v1/auth/status", ["open", "absenceLocks"], "absence"])
+          and _same(pub["tables"]["factors"][10459],
+                    ["absence", "before", "first", "full", "absence-clean", "none", "absence", "byContract"]),
+          "publicationPartnerRoute", _PUBLICATION, 44503)
+    _need(_same(pub["setups"][15][1], [
+        ["admit", "S", "complete-current-head-and-request"], ["loan", "H", "worker"],
+        ["consume", "B", 1], ["selectStatus", "B", "signedOut"],
+    ]), "publicationPartnerSetup", _PUBLICATION, 44503)
+    _publication_partner_observations(pub["tables"])
     result = pub["expectations"][12699]
     columns = pub["dictionaryColumns"]["expectations"]
     _need(_same(columns, list(_PUBLICATION_OBSERVATION)),
@@ -2270,9 +2653,14 @@ def _partners(cases, publication_index, history, use):
     for value, (field, expected_value) in zip(result, _PUBLICATION_OBSERVATION.items()):
         _need(_same(value, expected_value), "publicationObservation", _PUBLICATION, 44503, field=field)
     cuts = pub["tables"]["joinCuts"][1642]
-    _need(len(cuts) == 17 and _same([cut[0] for cut in cuts[4:8]], ["H", "barrier", "inject", "barrier"])
-          and _same([cut[2] for cut in cuts[4:8]], [0, 1, 2, 3]),
-          "publicationIntermediate", _PUBLICATION, 44503)
+    _need(type(cuts) is list and len(cuts) == 17, "publicationIntermediate", _PUBLICATION, 44503)
+    for i, intermediate in enumerate((
+        ["H", "target", 0, "handoff"], ["barrier", "target", 1, "before"],
+        ["inject", "target", 2, ["clean", "before", "none", "exact", "clean", 1,
+                                 _PUBLICATION_OBSERVATION["stagePriorTargetEventClocksNs"]]],
+        ["barrier", "target", 3, "before"],
+    ), 4):
+        _need(_same(cuts[i], intermediate), "publicationIntermediate", _PUBLICATION, 44503, position=i)
     for index, section, pos, actor, cut, target, reason in _PUBLICATION_PARTNERS:
         pattern = ([actor, "setup", 1, pos, cut] if section == "Setup"
                    else [actor, section.lower(), pos, cut])
@@ -2288,30 +2676,55 @@ def _partners(cases, publication_index, history, use):
     key = _CUSTODY_CASE.join.replace("/", "~1")
     path = f"/custody_matrix/joins/{key}/cuts/17"
     custody_join = custody["joins"][_CUSTODY_CASE.join]
-    _need(_same(custody_join["tuple"][4], "unmapped")
-          and _same([row[2] for row in custody_join["cuts"][4:12]],
-                    ["explicitPriorLogin", "priorOptions", "priorAssertion", "priorInsert",
-                     "priorComplete", "returnLoan", "collect", "priorLogout"])
+    _need(_same(custody_join["case"], _CUSTODY_CASE.id)
+          and _same(cust_row[5], ["signedOut", "first", "attemptWins"])
+          and _same(custody_join["tupleColumns"][4], "kind")
+          and _same(custody_join["tuple"][4], "unmapped")
+          and _same(custody_join["cuts"][4:12], [
+              ["setup", i, name, actor, ["open", "join"]]
+              for i, (name, actor) in enumerate((
+                  ("explicitPriorLogin", "V"), ("priorOptions", "B"), ("priorAssertion", "B"),
+                  ("priorInsert", "B"), ("priorComplete", "B"), ("returnLoan", "H"),
+                  ("collect", "H"), ("priorLogout", "B"),
+              ), 20)
+          ])
           and _same(custody_join["cuts"][19], ["steps", 1, "latchLoss", "S", ["open", "join"]]),
           "custodyPartnerPredecessor", _CUSTODY, 4166)
     _need(_same(_pointer(cases, path), ["steps", 0, "targetSend", "P", ["open", "join"]]),
           "custodyPartnerCut", _CUSTODY, 4166)
+    steps = custody["inputs"]["steps"]
+    sequence = _at(custody["inputs"]["sequences"], cust_row[6], "custodyPartnerSteps", _CUSTODY, 4166)
+    for i, actor, name, offered in (
+        (0, "worker", "targetSend", "short"), (1, "reactor", "latchLoss", "ok"),
+        (4, "browser", "independentReceipt", "ok"),
+    ):
+        ref = _at(sequence, i, "custodyPartnerSteps", _CUSTODY, 4166)
+        step = _at(steps, ref, "custodyPartnerSteps", _CUSTODY, 4166)
+        _need(_same([step[0], step[1], step[7]], [actor, name, offered]),
+              "custodyPartnerOperand", _CUSTODY, 4166, position=i)
     expected.append(_partner(_CUSTODY, _CUSTODY_CASE, "Steps", 0, "P", "targetSend", path,
                              "PriorLoginAndLogoutUnmappedShortSendThenLatchLoss",
                              8, join, "Incompatible"))
     installed = cases[_INSTALLED]["cases"][232]
     _need(installed[0] == _INSTALLED_CASE.id and _same(installed[11], [_INSTALLED_CASE.join]),
           "installedPartnerCase", _INSTALLED, 232)
-    installed_tuple = cases[_INSTALLED]["joins"][_INSTALLED_CASE.join]["tuple"]
+    installed_join = cases[_INSTALLED]["joins"][_INSTALLED_CASE.join]
+    installed_tuple = installed_join["tuple"]
     _need(_same([installed_tuple[key] for key in (
         "hash", "connectionIndex", "generation", "requestTicket", "frame",
     )], ["HashU", 2, "3", "TicketA", "FrameA"]), "installedPartnerIdentity", _INSTALLED, 232)
-    for pos, actor, cut, target, reason in (
-        (6, "P", "SendFirst", 8, "HashIndexGenerationRequestAndFrameDiffer"),
-        (10, "V", "Receipt", 13, "InstalledIntentAndRequestTupleDiffer"),
+    _need(_same(installed_join["case"], _INSTALLED_CASE.id)
+          and _same([installed_tuple[name] for name in ("route", "intent", "receiptOrdinal")],
+                    ["signedOut", "IntentA", 1]), "installedPartnerReceiptIdentity", _INSTALLED, 232)
+    for pos, actor, cut, target, reason, operands, offered in (
+        (6, "P", "SendFirst", 8, "HashIndexGenerationRequestAndFrameDiffer",
+         ["FrameA", 0, "open:wireGeometry"], "full"),
+        (10, "V", "Receipt", 13, "InstalledIntentAndRequestTupleDiffer", ["IntentA", 1], "validated"),
     ):
-        _need(_same(installed[6][pos][:2], [actor, cut]), "installedPartnerCut", _INSTALLED, 232,
-              position=pos)
+        _need(_same(installed[6][pos][:2], [actor, cut])
+              and _same(installed_join["cuts"][pos], [actor, cut, "open:projectionRows"])
+              and _same(installed[6][pos][4], operands) and _same(installed[6][pos][7], offered),
+              "installedPartnerCut", _INSTALLED, 232, position=pos)
         expected.append(_partner(_INSTALLED, _INSTALLED_CASE, "Steps", pos, actor, cut,
                                  f"/installed_matrix/cases/232/6/{pos}",
                                  reason, target, join, "Incompatible"))
@@ -2470,16 +2883,74 @@ def _first_ledger(cases, ledger, spans, directed, layout, publication_index, seg
     _need(type(histories) is list and len(histories) == 1, "ledgerHistoryCount")
     history = histories[0]
     use = segment.use
+    join = _WORKED_CASE.join
+    _need(segment.case == _WORKED_CASE and segment.parent is None and use == Use(join, (join,)),
+          "workedRoot", _CEREMONY, _FIRST, use=use)
     _need(type(history) is dict and history.keys() == {"id", "root", "parents", "cuts", "partners", "gaps"}
-          and _same(history["id"], segment.case.join) and _same(history["parents"], [])
-          and _same(history["root"], _case_record(_CEREMONY, segment.case, "Id"))
+          and _same(history["id"], join) and _same(history["parents"], [])
+          and _same(history["root"], _case_record(_CEREMONY, _WORKED_CASE, "Id"))
           and _same(history["gaps"], _HISTORY_GAPS), "ledgerHistory", _CEREMONY, _FIRST, use=use)
     _directed_facts(directed, layout)
+    _worked_case_facts(cases, segment)
     _ledger_cuts(history, segment, spans, directed)
     _partners(cases, publication_index, history, use)
     _retry_partner_discrepancies(cases)
     _ledger_gaps(cases, ledger, spans, directed, use)
     _ledger_negatives(cases, ledger, use)
+
+
+def _worked_case_facts(cases, segment):
+    # Join-plan 194–201, 220–228. Tracked snapshot comparisons leave the
+    # construction of the population and the actual volatile state open.
+    use = segment.use
+    ceremony = cases[_CEREMONY]
+    _need(segment.setup == (
+        _case_site("/tables/setupSequences/13/0"), _case_site("/tables/setupSequences/13/1"),
+        _case_site("/setups/entries/13/1"),
+    ) and _same(ceremony["setups"]["entries"][13], [13, _open("reachability")])
+          and _same(ceremony["tables"]["setupSequences"][13],
+                    ["launchB", "preparePopulationByPriorOperations"]),
+          "workedSetup", _CEREMONY, _FIRST, use=use)
+    tracked = {
+        "counterK": 7, "bystander": "VUnchanged", "grant": [],
+        "invitationA": {"inapplicable": {"clause": "commit", "reason": "Login uses no invitation"}},
+        "sessionForCut": _open("reachability"),
+    }
+    for side, site, expected in (
+        ("before", segment.before, tracked),
+        ("after", segment.after, {**tracked, "cleanupDebt": _open("reachability"),
+                                  "settledSlot": _open("reachability")}),
+    ):
+        _need(site == _case_site(f"/tables/snapshots/entries/12/{side}")
+              and _same(_pointer(cases, site.path),
+                        {"tracked": expected, "fullDurableAndVolatile": _open("reachability")}),
+              "workedSnapshot", _CEREMONY, _FIRST, use=use, field=side)
+    observation = _pointer(cases, _case_site("/expectations/entries/87").path)
+    _need(_same(observation["decision"], "Complete") and _same(observation["effects"], [])
+          and _same(observation["dispatch"], dict.fromkeys(_DISPATCH_COLUMNS, 0))
+          and _same(observation["view"], {
+              "acceptsNext": False, "advisoryName": False, "rendersNewIdentity": False,
+          }), "workedReceipt", _CEREMONY, _FIRST, use=use, position=13)
+    cleanup = _case_site("/tables/cleanup/ordinary")
+    _need(segment.cleanup == tuple(Site(cleanup.version, f"{cleanup.path}/{i}")
+                                   for i in range(len(_CLEANUP["ordinary"])))
+          and _same(_pointer(cases, cleanup.path), _CLEANUP["ordinary"]),
+          "workedCleanup", _CEREMONY, _FIRST, use=use, position=12)
+    followup = _case_site("/tables/followup/freshLogin")
+    control = _pointer(cases, followup.path)
+    operations = ["newConnectionAndIntent", "loginOptions", "get", "loginFinish", "mappedStatusAdvisory"]
+    _need(segment.followup == (
+        *(Site(followup.version, f"{followup.path}/ordered/{i}") for i in range(len(operations))),
+        Site(followup.version, followup.path + "/final"),
+    ) and _same(control["ordered"], operations) and _same(control["final"]["intent"], "intentB")
+          and _same(control["final"]["binding"], "verifiedLogin")
+          and _same(control["final"]["grant"], []), "workedFollowup", _CEREMONY, _FIRST, use=use)
+    deficits = ["syntheticOperands", "wireAndDom", "productionAnchors", "reachability",
+                "baselineCounts", "branch", "joinedProjections"]
+    _need(segment.deficits == tuple(_case_site(f"/openItems/deficits/1222/1/{i}")
+                                    for i in range(len(deficits)))
+          and _same(ceremony["openItems"]["deficits"][1222], [_WORKED_CASE.id, deficits]),
+          "workedDeficits", _CEREMONY, _FIRST, use=use)
 
 
 def _compare_pinned(raw):

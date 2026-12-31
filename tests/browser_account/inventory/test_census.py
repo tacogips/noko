@@ -972,6 +972,145 @@ class PinnedControls(Control):
                          segment.parent, segment.use, use=segment.use, census_index=n)
         self.rejects("dispatch", census._check_dispatch_table, swapped, position=110, field=marker)
 
+    def test_worked_authority_rejects_leaf_changes_in_each_projection(self):
+        for actor, run, position, record, leaf, changed, field in (
+            ("S", "missingFetch_run", 9, "input", "fixture", "status_missing_mode", "inp.fixture"),
+            ("S", "missingFetch_run", 16, "output", "priorSlot.progress", "prefix", "out.priorSlot.progress"),
+            ("V", "advisoryStatus_run", 6, "state", "detail", "userV", "view.detail"),
+            ("H", "parkReturn_run", 8, "state", "returnNotice", False, "s.returnNotice"),
+            ("P", "signedOut_run", 8, "effect", "effect.released",
+             ["database", "host", "exclusion"], "effect.released"),
+        ):
+            with self.subTest(actor=actor, row=position, field=field):
+                source = self.directed[actor]
+                edge_id = source["vectors"][run][position - 1]
+                edge = source["edges"][edge_id]
+                altered = {**self.directed, actor: {**source, "edges": {
+                    **source["edges"], edge_id: {**edge, record: {**edge[record], leaf: changed}},
+                }}}
+                self.rejects("directedAuthorityLeaf", census._first_ledger, self.cases, self.ledger,
+                             self.spans, altered, self.layout, self.publication, self.first,
+                             position=position, field=f"{run}/{field}", census_index=1222)
+        binding = self.directed["B"]
+        initial = binding["initRow"]
+        altered = {**self.directed, "B": {**binding, "initRow": {
+            **initial, "s": {**initial["s"], "consumed": ["A"]},
+        }}}
+        self.rejects("directedAuthorityLeaf", census._directed_facts, altered, self.layout,
+                     position=0, field="B/init/s.consumed", census_index=1222)
+
+    def test_worked_authority_rejects_compensating_selector_edits(self):
+        selector = self.directed["S"]
+        run = "missingFetch_run"
+        original = selector["vectors"][run]
+        vector = list(original)
+        edges = dict(selector["edges"])
+        first, second = vector[8:10]
+        vector[8:10] = [second, first]
+        edges[first], edges[second] = edges[second], edges[first]
+        altered = {**self.directed, "S": {
+            **selector, "vectors": {**selector["vectors"], run: vector}, "edges": edges,
+        }}
+        self.rejects("directedAuthorityEdge", census._directed_facts, altered, self.layout,
+                     position=9, field=run, census_index=1222)
+        fixture = "status_duplicate_dest"
+        altered = {**self.directed, "S": {**selector, "heads": {
+            **selector["heads"], fixture: {**selector["heads"][fixture], "dest": "empty"},
+        }}}
+        self.rejects("directedSelectorHead", census._directed_facts, altered, self.layout,
+                     position=13, census_index=1222)
+
+    def test_worked_authority_rejects_all_seventy_group_changes(self):
+        cuts = self.history["cuts"]
+        for i, cut in enumerate(cuts):
+            for j, group in enumerate(cut["anchors"]):
+                with self.subTest(cut=i, model=group["model"]):
+                    groups = list(cut["anchors"])
+                    groups[j] = {**group, "refs": group["refs"][1:]}
+                    edited = {**cut, "anchors": groups}
+                    history = {**self.history, "cuts": [*cuts[:i], edited, *cuts[i+1:]]}
+                    self.rejects("ledgerCut", census._ledger_cuts, history,
+                                 self.first, self.spans, self.directed, position=i, field="anchors",
+                                 use=self.first.use, census_index=1222)
+        cut = cuts[6]
+        for j, field, changed in ((0, "counter", 0), (1, "hostLock", "busy")):
+            groups = list(cut["anchors"])
+            refs = list(groups[2]["refs"])
+            source = refs[j]["SourceOnly"]
+            refs[j] = {"SourceOnly": {**source, "operands": {**source["operands"], field: changed}}}
+            groups[2] = {**groups[2], "refs": refs}
+            history = {**self.history, "cuts": [*cuts[:6], {**cut, "anchors": groups}, *cuts[7:]]}
+            self.rejects("ledgerCut", census._ledger_cuts, history, self.first, self.spans,
+                         self.directed, position=6, field="anchors", use=self.first.use, census_index=1222)
+        groups = list(cut["anchors"])
+        first, second, gap = groups[2]["refs"]
+        groups[2] = {**groups[2], "refs": [second, first, gap]}
+        history = {**self.history, "cuts": [*cuts[:6], {**cut, "anchors": groups}, *cuts[7:]]}
+        self.rejects("ledgerCut", census._ledger_cuts, history, self.first, self.spans, self.directed,
+                     position=6, field="anchors", use=self.first.use, census_index=1222)
+
+    def test_worked_authority_rejects_compensating_port_changes(self):
+        cuts = self.history["cuts"]
+        for producer, port, consumer in (
+            (0, "ready", 2), (1, "request", 2), (2, "head", 3), (3, "frame", 4),
+            (4, "loan", 5), (5, "admitted", 6), (6, "decision", 7), (7, "frame", 8),
+            (8, "call", 9), (9, "result", 10), (10, "disposition", 11), (11, "return", 12),
+            (1, "intent", 13),
+        ):
+            with self.subTest(producer=producer, port=port, consumer=consumer):
+                edited = list(cuts)
+                edited[producer] = {**cuts[producer], "produces": [
+                    "substitute" if name == port else name for name in cuts[producer]["produces"]
+                ]}
+                edited[consumer] = {**cuts[consumer], "consumes": [
+                    {**ref, "port": "substitute"} if ref["sequence"] == producer and ref["port"] == port
+                    else ref for ref in cuts[consumer]["consumes"]
+                ]}
+                self.rejects("ledgerCut", census._ledger_cuts, {**self.history, "cuts": edited},
+                             self.first, self.spans, self.directed, position=producer, field="produces",
+                             use=self.first.use, census_index=1222)
+
+    def test_worked_authority_rejects_all_nineteen_partner_reason_and_target_changes(self):
+        partners = self.history["partners"]
+        for i, partner in enumerate(partners):
+            for field, replacement in (
+                ("reason", "UnsupportedClaim"), ("target", {**partner["target"], "port": "intent"}),
+            ):
+                with self.subTest(partner=i, field=field):
+                    edited = {**partner, field: replacement}
+                    history = {**self.history, "partners": [*partners[:i], edited, *partners[i+1:]]}
+                    self.rejects("partner", census._partners, self.cases, self.publication, history,
+                                 self.first.use, position=i, use=self.first.use, census_index=1222)
+
+    def test_worked_authority_rejects_a_publication_handoff_with_no_credit(self):
+        family = "publication_matrix"
+        publication = self.cases[family]
+        tables = publication["tables"]
+        index = tables["steps"][23491][1][0]
+        literals = list(tables["stepLiterals"])
+        literals[index] = [*literals[index][:-1], 0]
+        edited = {**self.cases, family: {
+            **publication, "tables": {**tables, "stepLiterals": literals},
+        }}
+        self.rejects("publicationPartnerOperand", census._partners, edited,
+                     self.publication, self.history, self.first.use, position=0, census_index=44503)
+
+    def test_worked_authority_rejects_seeded_snapshot_state(self):
+        tables = self.section["tables"]
+        snapshots = tables["snapshots"]
+        entries = list(snapshots["entries"])
+        pair = entries[12]
+        after = pair["after"]
+        entries[12] = {**pair, "after": {**after, "tracked": {
+            **after["tracked"], "settledSlot": "empty",
+        }}}
+        cases = {**self.cases, "ceremony_matrix": {**self.section, "tables": {
+            **tables, "snapshots": {**snapshots, "entries": entries},
+        }}}
+        self.rejects("workedSnapshot", census._first_ledger, cases, self.ledger,
+                     self.spans, self.directed, self.layout, self.publication, self.first,
+                     field="after", use=self.first.use, census_index=1222)
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
