@@ -230,6 +230,15 @@ run_store_refuses_duplicate_start_and_stale_settlement :: proc(t: ^testing.T) {
 	testing.expect_value(t, rejected_live, REGISTRATION_UNVERIFIED)
 	testing.expect_value(t, premature, Run_Receipt{})
 	testing.expect_value(t, settlement_rows(t, database), prefix)
+	// A delivered worker sees a malformed terminal prefix. After stopping,
+	// the same worker has lost its lease and can no longer record progress.
+	execute_one(t, database, "CREATE TABLE checkpoint AS SELECT header_json FROM workflow_runtime_snapshots")
+	execute_one(t, database, "UPDATE workflow_runtime_snapshots SET header_json=json_set((SELECT header_json FROM checkpoint),'$.status','completed')")
+	live_legacy := settlement_rows(t, database)
+	testing.expect_value(t, run_record(database, owner, {session = owner.session, status = .Running}, NOW), "session has not finished")
+	testing.expect_value(t, settlement_rows(t, database), live_legacy)
+	execute_one(t, database, "UPDATE workflow_runtime_snapshots SET header_json=(SELECT header_json FROM checkpoint)")
+	testing.expect_value(t, settlement_rows(t, database), prefix)
 	testing.expect_value(t, run_mark_stopped(database, owner, NOW), "")
 	prefix = settlement_rows(t, database)
 	wrong_root := final_record
@@ -239,7 +248,6 @@ run_store_refuses_duplicate_start_and_stale_settlement :: proc(t: ^testing.T) {
 	testing.expect_value(t, empty, Run_Receipt{})
 	testing.expect_value(t, settlement_rows(t, database), prefix)
 
-	execute_one(t, database, "CREATE TABLE checkpoint AS SELECT header_json FROM workflow_runtime_snapshots")
 	execute_one(t, database, "UPDATE workflow_runtime_snapshots SET header_json=json_set(header_json,'$._rielaExecutionWitness','bad')")
 	damaged := settlement_rows(t, database)
 	empty, rejected, _ = run_settle(database, owner, NOW, final_record = &final_record)
@@ -254,7 +262,7 @@ run_store_refuses_duplicate_start_and_stale_settlement :: proc(t: ^testing.T) {
 	empty, rejected, _ = run_settle(database, owner, NOW, final_record = &final_record)
 	testing.expect_value(t, rejected, "session has not finished")
 	testing.expect_value(t, empty, Run_Receipt{})
-	testing.expect_value(t, run_record(database, owner, {session = owner.session, status = .Running}, NOW), "session has not finished")
+	testing.expect_value(t, run_record(database, owner, {session = owner.session, status = .Running}, NOW), tc.run_refusal_message(.Lease_Lost))
 	testing.expect_value(t, settlement_rows(t, database), legacy)
 	execute_one(t, database, "UPDATE workflow_runtime_snapshots SET header_json=(SELECT header_json FROM checkpoint)")
 	testing.expect_value(t, settlement_rows(t, database), prefix)
