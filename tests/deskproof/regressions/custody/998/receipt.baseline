@@ -1,0 +1,297 @@
+{
+  "status": "RED",
+  "obligation": "Historical physical custody correspondence remains open. Native suffixes after the first failure have no verdict.",
+  "origin": {
+    "trace": "physicalInit/998.itf.json",
+    "rows": 5,
+    "input": {
+      "tests/deskproof/custody.qnt": {
+        "length": 30242,
+        "sha256": "0c70c94320c3e8476c83f456a2b9c34710f4d046c1ce5dbc13e28eb599c3bd85"
+      }
+    },
+    "raven": "9fb5bc05a5e8e5299daec843e15e59b1f72c0258",
+    "engine": "rust",
+    "evidenceKey": "54acda326c59b1ffa3466275bafa9a707d533471979bd3b6a014d6a4263421da",
+    "receipt": {
+      "file": "result.json",
+      "length": 229413,
+      "sha256": "dc8e0b14af93142c6a9d2bcda478a5a2fc3582b8b30c68561f54093e821aa4f8"
+    },
+    "documentedArgv": [
+      "python3",
+      "-B",
+      "scripts/migration/formal.py",
+      "quint",
+      "run",
+      "tests/deskproof/custody.qnt",
+      "--backend",
+      "rust",
+      "--invariant",
+      "safe",
+      "--max-samples",
+      "1000",
+      "--max-steps",
+      "60",
+      "--seed",
+      "12345",
+      "--n-traces",
+      "1000",
+      "--out-itf",
+      "{physical}/{seq}.itf.json",
+      "--init",
+      "physicalInit"
+    ],
+    "producerLog": {
+      "file": "desk-custody6.log",
+      "revision": "ad4553de0b1520cc84d67f1439148d180f29f65b",
+      "length": 347400,
+      "sha256": "3443e53a60c3d2dbe81f0b06389408d5df295d3051f3b7741d1b0aba4789f14d"
+    }
+  },
+  "frozenReplay": {
+    "revision": "58e495e31db7fe4e73a0bc3ee8dd0f055e3a4ed1",
+    "executable": {
+      "file": "probe",
+      "length": 18569208,
+      "sha256": "257b007582aa2176952740544295cf6a0fae1f89a1f4b8819b5ed8af1403311f"
+    },
+    "argv": [
+      "{probe}",
+      "custody",
+      "{trace}"
+    ],
+    "argvEvidence": "Portable invocation reconstructed from the deskproof CLI and complete per-attempt transcripts. The supplied evidence does not include a literal shell command line.",
+    "inputsManifest": {
+      "file": "manifest.json",
+      "length": 2998581,
+      "sha256": "a1cbfc19ac3cafdc8fc8fd6d201a197bb9602f8c91fa7cdd3b94e18e07f04a57"
+    },
+    "observations": {
+      "file": "observations.json",
+      "length": 73968,
+      "sha256": "27831a03596900f4b1cf5fdf8ba2b7a14d3f3b6c9682a7db957e7da1d939f02a"
+    },
+    "summaryLog": {
+      "file": "custody-old1.log",
+      "length": 1535,
+      "sha256": "041b57e60a3793d64da94e7ba0875f6d2c7b147c0cf5372b2a23f9b1f5508717"
+    },
+    "difference": {
+      "field": "last.observed.state.inode",
+      "expected": 21,
+      "actual": 0
+    },
+    "controls": {
+      "all": {
+        "complete": "case-998-all-5",
+        "lastGoodPrefix": "case-998-all-1",
+        "firstFailingPrefix": "case-998-all-2",
+        "firstFailingRow": {
+          "index": 1,
+          "asset": "case-998-all-5.itf.json.baseline",
+          "byteStart": 3384,
+          "byteEndExclusive": 7151,
+          "length": 3767,
+          "sha256": "52dad01833f9d4930c9d8b3791bc4e752cc191ae09014087abc0471e74ad21bb",
+          "op": "installV3",
+          "arg": "foreignControl",
+          "result": "Identity"
+        }
+      },
+      "min": {
+        "complete": "case-998-min-4",
+        "lastGoodPrefix": "case-998-min-1",
+        "firstFailingPrefix": "case-998-min-2",
+        "firstFailingRow": {
+          "index": 1,
+          "asset": "case-998-min-4.itf.json.baseline",
+          "byteStart": 3384,
+          "byteEndExclusive": 7151,
+          "length": 3767,
+          "sha256": "52dad01833f9d4930c9d8b3791bc4e752cc191ae09014087abc0471e74ad21bb",
+          "op": "installV3",
+          "arg": "foreignControl",
+          "result": "Identity"
+        },
+        "omittedOriginalRow": 2
+      }
+    },
+    "attempts": {
+      "case-998-all-1": {
+        "rows": 1,
+        "input": {
+          "file": "case-998-all-1.itf.json",
+          "asset": "case-998-all-5.itf.json.baseline",
+          "prefixBytes": 3383,
+          "length": 3385,
+          "sha256": "8a449671820ce383c63b3b8927b65f7b39c4033e66f3bbfaee9f681dda4f24c2"
+        },
+        "exit": 0,
+        "firstFailure": null,
+        "log": {
+          "file": "case-998-all-1.log",
+          "length": 35,
+          "sha256": "60e3a9c17f5cb50607dcccb20c2e9d57ceb2942f30bb73eccc19c19bf5b4acc1",
+          "portable": {
+            "length": 35,
+            "sha256": "60e3a9c17f5cb50607dcccb20c2e9d57ceb2942f30bb73eccc19c19bf5b4acc1"
+          },
+          "transcript": "deskproof custody: 1 traces passed\n"
+        }
+      },
+      "case-998-all-2": {
+        "rows": 2,
+        "input": {
+          "file": "case-998-all-2.itf.json",
+          "asset": "case-998-all-5.itf.json.baseline",
+          "prefixBytes": 7151,
+          "length": 7153,
+          "sha256": "383fcee84c942e4e90120e5f7bda5aea6f430520df526178fdd18e41459ff372"
+        },
+        "exit": 1,
+        "firstFailure": 1,
+        "log": {
+          "file": "case-998-all-2.log",
+          "length": 309,
+          "sha256": "2c9886812e487f412d1360c9b732d634444d9683cf6f337cabc4c0c09c2ff622",
+          "portable": {
+            "length": 127,
+            "sha256": "15c52cf06673e63895f5f009165fe7d6114ed9c0219926dabc48e2d5167c29de"
+          },
+          "transcript": "custody trace=<trace> step=1 field=last.observed.state.inode expected=21 actual=0\ndeskproof custody: failed trace 0 at <trace>\n"
+        }
+      },
+      "case-998-all-4": {
+        "rows": 4,
+        "input": {
+          "file": "case-998-all-4.itf.json",
+          "asset": "case-998-all-5.itf.json.baseline",
+          "prefixBytes": 13331,
+          "length": 13333,
+          "sha256": "c3b001b75d6cb049884ecc14a687c0b6174a6ec7254d6daccf2e5ecfac8cee17"
+        },
+        "exit": 1,
+        "firstFailure": 1,
+        "log": {
+          "file": "case-998-all-4.log",
+          "length": 309,
+          "sha256": "558bed3f11866570cb364e3e71ab30aad5dae9d4481cd06cf01ffd51e2295df4",
+          "portable": {
+            "length": 127,
+            "sha256": "15c52cf06673e63895f5f009165fe7d6114ed9c0219926dabc48e2d5167c29de"
+          },
+          "transcript": "custody trace=<trace> step=1 field=last.observed.state.inode expected=21 actual=0\ndeskproof custody: failed trace 0 at <trace>\n"
+        }
+      },
+      "case-998-all-5": {
+        "rows": 5,
+        "input": {
+          "file": "case-998-all-5.itf.json",
+          "asset": "case-998-all-5.itf.json.baseline",
+          "length": 16436,
+          "sha256": "941a690f08d584d5442e2cf6c319d8fac45df05766c35b8976cfd0def6de6b4d"
+        },
+        "exit": 1,
+        "firstFailure": 1,
+        "log": {
+          "file": "case-998-all-5.log",
+          "length": 309,
+          "sha256": "41a741b0f5acf5aff584f54fb97bec372c6763b16bfea8cc75afd341d01d9685",
+          "portable": {
+            "length": 127,
+            "sha256": "15c52cf06673e63895f5f009165fe7d6114ed9c0219926dabc48e2d5167c29de"
+          },
+          "transcript": "custody trace=<trace> step=1 field=last.observed.state.inode expected=21 actual=0\ndeskproof custody: failed trace 0 at <trace>\n"
+        }
+      },
+      "case-998-min-1": {
+        "rows": 1,
+        "input": {
+          "file": "case-998-min-1.itf.json",
+          "asset": "case-998-min-4.itf.json.baseline",
+          "prefixBytes": 3383,
+          "length": 3385,
+          "sha256": "8a449671820ce383c63b3b8927b65f7b39c4033e66f3bbfaee9f681dda4f24c2"
+        },
+        "exit": 0,
+        "firstFailure": null,
+        "log": {
+          "file": "case-998-min-1.log",
+          "length": 35,
+          "sha256": "60e3a9c17f5cb50607dcccb20c2e9d57ceb2942f30bb73eccc19c19bf5b4acc1",
+          "portable": {
+            "length": 35,
+            "sha256": "60e3a9c17f5cb50607dcccb20c2e9d57ceb2942f30bb73eccc19c19bf5b4acc1"
+          },
+          "transcript": "deskproof custody: 1 traces passed\n"
+        }
+      },
+      "case-998-min-2": {
+        "rows": 2,
+        "input": {
+          "file": "case-998-min-2.itf.json",
+          "asset": "case-998-min-4.itf.json.baseline",
+          "prefixBytes": 7151,
+          "length": 7153,
+          "sha256": "383fcee84c942e4e90120e5f7bda5aea6f430520df526178fdd18e41459ff372"
+        },
+        "exit": 1,
+        "firstFailure": 1,
+        "log": {
+          "file": "case-998-min-2.log",
+          "length": 309,
+          "sha256": "607528b9dc7299d4e0287df445272274ad3f39a5c53aac688f468e62aeb686b7",
+          "portable": {
+            "length": 127,
+            "sha256": "15c52cf06673e63895f5f009165fe7d6114ed9c0219926dabc48e2d5167c29de"
+          },
+          "transcript": "custody trace=<trace> step=1 field=last.observed.state.inode expected=21 actual=0\ndeskproof custody: failed trace 0 at <trace>\n"
+        }
+      },
+      "case-998-min-3": {
+        "rows": 3,
+        "input": {
+          "file": "case-998-min-3.itf.json",
+          "asset": "case-998-min-4.itf.json.baseline",
+          "prefixBytes": 10240,
+          "length": 10242,
+          "sha256": "aaeca971b338953dd7a74be03885dbf782fe94094349d3fff21179336a9a7c0d"
+        },
+        "exit": 1,
+        "firstFailure": 1,
+        "log": {
+          "file": "case-998-min-3.log",
+          "length": 309,
+          "sha256": "b8cf68a357a6d0804f693a15c10729615f55fb906b55cfc570e3e49848217afe",
+          "portable": {
+            "length": 127,
+            "sha256": "15c52cf06673e63895f5f009165fe7d6114ed9c0219926dabc48e2d5167c29de"
+          },
+          "transcript": "custody trace=<trace> step=1 field=last.observed.state.inode expected=21 actual=0\ndeskproof custody: failed trace 0 at <trace>\n"
+        }
+      },
+      "case-998-min-4": {
+        "rows": 4,
+        "input": {
+          "file": "case-998-min-4.itf.json",
+          "asset": "case-998-min-4.itf.json.baseline",
+          "length": 13345,
+          "sha256": "85b0cdf613929899897d4711c7e69aafcd55916cfaab7fdc7f22cb588bb34396"
+        },
+        "exit": 1,
+        "firstFailure": 1,
+        "log": {
+          "file": "case-998-min-4.log",
+          "length": 309,
+          "sha256": "69b35e65562df4a3855c9e6abaab104930f0fa5b16b9b7dd630aba4243b220b0",
+          "portable": {
+            "length": 127,
+            "sha256": "15c52cf06673e63895f5f009165fe7d6114ed9c0219926dabc48e2d5167c29de"
+          },
+          "transcript": "custody trace=<trace> step=1 field=last.observed.state.inode expected=21 actual=0\ndeskproof custody: failed trace 0 at <trace>\n"
+        }
+      }
+    }
+  }
+}
