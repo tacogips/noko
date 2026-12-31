@@ -51,6 +51,11 @@ def vote(ident):
     return json.dumps([{"specialistId": ident, "kind": "claim", "reason": "PRIVATE MODEL TEXT"}])
 
 
+def completed_notice(task, effect):
+    # The specialist Matrix completion contract includes the task state.
+    return f"task {task} is completed\n\n{effect}"
+
+
 class Case:
     def __init__(self, suite, name, access=None, prefix=PREFIX):
         self.suite = suite
@@ -188,7 +193,9 @@ class Case:
         return self.suite.matrix.event(event_id, body, thread="$thread")
 
     def status(self, event_id=EVENT):
-        task = self.suite.matrix.task_of(event_id)
+        return self.status_for_task(self.suite.matrix.task_of(event_id))
+
+    def status_for_task(self, task):
         return json.loads(self.call("status", task, "--state-root", self.jobs))
 
     def check_result(self, target, source):
@@ -210,7 +217,8 @@ class Case:
                           "account_id,actor_id,room_id,thread_id FROM specialist_outbox ORDER BY seq")
         assert [row[0] for row in rows] == ["queued", "ownership", "running", "completed"]
         assert all(row[1] == "delivered" and row[2] for row in rows)
-        assert rows[-1][3] == target + "-effect"
+        task = self.suite.matrix.task_of(EVENT)
+        assert rows[-1][3] == completed_notice(task, target + "-effect"), rows[-1]
         assert all(row[4:] == ("acc", "@ann:x", self.suite.matrix.ROOM, "$thread") for row in rows)
         assert self.status()["classification"] == {"state": "selected"}
         for row in calls:
@@ -244,6 +252,18 @@ def once(suite, name, ident, target, access, waiting=False):
             assert c.check_result(target, source) == before
         puts = suite.matrix.puts(server)
         assert len(puts) == 4 and len({item["path"] for item in puts}) == 4
+        task = suite.matrix.task_of(EVENT)
+        notices = [json.loads(item["body"]) for item in puts]
+        assert [notice["body"] for notice in notices] == [
+            f"task {task} is queued",
+            f"task {task} is owned by specialist-runner and queued",
+            f"task {task} is running",
+            completed_notice(task, target + "-effect"),
+        ]
+        assert all(notice["msgtype"] == "m.notice" and notice["m.relates_to"] == {
+            "event_id": "$thread", "rel_type": "m.thread",
+        } for notice in notices)
+        assert [row[2] for row in before] == ["$receipt-" + item["path"].rsplit("/", 1)[1] for item in puts]
 
 
 def continuous(suite, name, ident, target):
@@ -426,9 +446,12 @@ def cancel_target(suite):
         assert c.status()["state"] == "running"
         c.call("cancel", suite.matrix.task_of(EVENT), "--state-root", c.jobs)
         c.finished(proc)
-        assert c.status()["state"] == "cancelled"
-        assert c.f.sql("SELECT count(*) FROM specialist_dispatches") == [(1,)]
-        assert c.f.sql("SELECT count(*) FROM specialist_outbox WHERE json_extract(payload,'$.message')='help-effect'") == [(0,)]
+        # Once a dispatch starts, cancellation is fenced for reconciliation.
+        assert c.status()["state"] == "cancel_requested"
+        assert c.f.sql("SELECT state,launch_phase FROM specialist_dispatches") == [("recovery_required", 3)]
+        assert c.f.sql("SELECT count(*) FROM specialist_outbox WHERE operation='completed' "
+                       "OR instr(json_extract(payload,'$.message'), 'help-effect') > 0") == [(0,)]
+        assert all("help-effect" not in json.loads(item["body"])["body"] for item in suite.matrix.puts(server))
         assert suite.matrix.base.gone(pid) and len(c.launches()) == 2
 
 
@@ -445,7 +468,9 @@ def selected_before_other_job_failure(suite):
         c.finished(c.start(owner, server, c.argv(), expected=1))
         task = suite.matrix.task_of(EVENT)
         assert c.status()["state"] == "queued" and c.status()["classification"] == {"state": "selected"}
-        assert c.f.sql("SELECT task_id,state FROM specialist_dispatches") == [(ready, "completed")]
+        assert c.status_for_task(ready)["state"] == "failed"
+        assert c.f.sql("SELECT task_id,state,launch_phase FROM specialist_dispatches") == [
+            (ready, "recovery_required", 3)]
         c.call("execute", task, "--state-root", c.jobs, *c.grant, expected=1)
         c.call("serve", "--once", "--state-root", c.jobs, *c.grant, expected=1)
         c.finished(c.start(owner, server, c.argv(cursor=False)))
@@ -457,10 +482,11 @@ def retry_delivery_receipt(suite):
     c = Case(suite, "lost-receipt")
     c.script(vote("billing"))
     retried = []
+    expected_notice = completed_notice(suite.matrix.task_of(EVENT), "invoice-effect")
 
     def reply(request):
         message = json.loads(request["body"])["body"]
-        if message == "invoice-effect":
+        if message == expected_notice:
             retried.append((request["path"], request["body"]))
             if len(retried) == 1:
                 return suite.matrix.reply(close=True)
@@ -468,6 +494,7 @@ def retry_delivery_receipt(suite):
 
     with c.server([c.inbound()], send=reply) as server, c.owner() as owner:
         c.finished(c.start(owner, server, c.argv(), expected=1))
+        assert len(retried) == 1
         assert c.status()["state"] == "completed"
         assert c.f.sql("SELECT state FROM specialist_outbox WHERE operation='completed'") == [("retryable_failure",)]
         deadline = time.monotonic() + TIMEOUT
@@ -477,7 +504,9 @@ def retry_delivery_receipt(suite):
             time.sleep(0.05)
         c.finished(c.start(owner, server, c.argv(cursor=False)))
         assert len(retried) == 2 and retried[0] == retried[1]
-        c.check_result("invoice", "default/danger-full-access")
+        rows = c.check_result("invoice", "default/danger-full-access")
+        assert rows[-1][2] == "$receipt-" + retried[0][0].rsplit("/", 1)[1]
+        assert len(suite.matrix.puts(server)) == 5
 
 
 def recover_after_claim(suite):

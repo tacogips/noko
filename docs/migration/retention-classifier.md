@@ -389,7 +389,10 @@ the standard adapter. Have the harness own, bound and reap every process.
 Keep policy, work and catalog fixed in two fresh stores, changing only the final
 provider bytes. Require one classifier invocation and exactly the chosen invoice
 or help effect, original message, matching revision, one dispatch and ordered
-principal delivery. Inspect DB rows, launch counter and receipt across two reopens.
+principal delivery. The destination answer appears in the existing Matrix
+completion notice as `task <task-id> is completed\n\n<answer>`. Check the full
+notice in the outbox and on the wire. A lost receipt must retry the same notice
+with the same Matrix transaction ID. Inspect DB rows, launch counter and receipt across two reopens.
 Repeat in continuous mode and with already waiting work.
 
 * Start continuous serve idle with an empty store. Release one sync work event

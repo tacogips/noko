@@ -138,6 +138,67 @@ classifier_durable_selection_and_recovery :: proc(t: ^testing.T) {
 }
 
 @(test)
+classifier_selected_answer_retries_the_same_completion_notice :: proc(t: ^testing.T) {
+	fixture, opened := fixture_open(t)
+	if !opened {return}
+	defer fixture_close(&fixture)
+	store := &fixture.store
+	events := []Matrix_Event{{id = "$invoice", task_id = "job", actor = "@ann:x", thread = "$thread", body = "invoice?", route = .Work}}
+	if !testing.expect_value(t, classifier_seed(store, events), Status.Ok) {return}
+	work, found := classifier_work(t, store, "job", "invoice?")
+	if !found {return}
+	active, leased := acquire_lease(store, "specialist", "current", 15)
+	if !testing.expect_value(t, leased, Status.Ok) {return}
+	lease := Lease_Claim{"specialist", "current", active.generation}
+	auth := Classifier_Authority{"policy", "catalog"}
+	if !testing.expect_value(t, classifier_reserve(store, CLASSIFY_SCOPE, work, lease, auth, "stated/read-only"), Status.Ok) {return}
+	choice := Classifier_Result{outcome = .Selected, id = "billing", workflow = "invoice", pin = TEST_PIN}
+	if !testing.expect_value(t, classifier_finish(store, CLASSIFY_SCOPE, work, lease, auth, choice), Status.Ok) {return}
+	preview, read := dispatch_preview(store, "job")
+	if !testing.expect_value(t, read, Status.Ok) {return}
+	claim := Classifier_Claim{CLASSIFY_SCOPE, preview.classification, preview.payload}
+	started, dispatched := start_dispatch(store, "job", lease, claim)
+	if !testing.expect_value(t, dispatched, Status.Ok) {return}
+	answer :: "invoice-effect\n\nRésumé"
+	end, recorded := settle_run(store, {dispatch_id = "job", task_id = "job", running_version = started.running_version,
+		succeeded = true, answer = answer})
+	if !testing.expect(t, recorded == .Ok && end == .Completed) {return}
+
+	expected := [4]string{
+		"task job is queued",
+		"task job is owned by specialist-runner and queued",
+		"task job is running",
+		"task job is completed\n\n" + answer,
+	}
+	completion: Matrix_Send
+	for notice, index in expected {
+		send, available, expired, status := matrix_send_begin(store, CLASSIFY_SCOPE)
+		if !testing.expect(t, status == .Ok && available && expired == 0) {return}
+		testing.expect_value(t, send.text, notice)
+		testing.expect_value(t, send.thread, "$thread")
+		if index == len(expected) - 1 {
+			completion = send
+			break
+		}
+		next, settled := matrix_send_settle(store, send.seq, send.generation, .Sent, "$receipt", 0)
+		if !testing.expect(t, settled == .Ok && next == .Delivered) {return}
+	}
+	next, settled := matrix_send_settle(store, completion.seq, completion.generation, .Unknown, "", 0)
+	if !testing.expect(t, settled == .Ok && next == .Retry) {return}
+	retry, available, expired, status := matrix_send_begin(store, CLASSIFY_SCOPE)
+	if !testing.expect(t, status == .Ok && available && expired == 0) {return}
+	testing.expect(t, retry.seq == completion.seq && retry.generation == completion.generation + 1)
+	testing.expect_value(t, retry.event_id, completion.event_id)
+	testing.expect_value(t, retry.txn, completion.txn)
+	testing.expect_value(t, retry.thread, completion.thread)
+	testing.expect_value(t, retry.text, expected[3])
+	posted, confirmed := matrix_send_settle(store, retry.seq, retry.generation, .Sent, "$invoice-receipt", 0)
+	testing.expect(t, confirmed == .Ok && posted == .Delivered)
+	waiting, looked := matrix_send_waiting(store, CLASSIFY_SCOPE)
+	testing.expect(t, looked == .Ok && !waiting)
+}
+
+@(test)
 classifier_holds_are_excluded_before_limit :: proc(t: ^testing.T) {
 	fixture, opened := fixture_open(t)
 	if !opened {return}
