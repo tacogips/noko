@@ -25,12 +25,14 @@ upload on that facility. A new stat, extra Current, opaque token or hash
 doesn't solve this.
 
 Propose **one separately registered profile 2**. Enrich the value returned
-at the existing childAnswer and replace only the Terminal payload in that
-profile. Use the existing authenticated owner session at the launcher and
-the existing FD 5 request/reply. No extra message, lookup, acknowledgement,
+at the existing childAnswer and discriminate every FD 5 payload from the
+first Open. Only Terminal adds evidence on that stream. Use the existing
+authenticated owner session at the launcher and the existing FD 5
+request/reply. No extra evidence message, lookup, acknowledgement,
 descriptor, helper, writer, monitoring process or durable transaction.
-This requires explicit approval of a new Terminal encoding on FD 5 and a
-richer host answer. It is outside the earlier no-new-bytes design. If either
+Charge every required Current separately within the original limits.
+This requires explicit approval of new profile magic, Terminal encoding
+on FD 5 and a richer host answer. It is outside the earlier no-new-bytes design. If either
 is unavailable, deny before launch. No such owner, channel adapter or
 release launcher is provided here.
 
@@ -137,6 +139,35 @@ the consumed lease, actual file comparisons, exact second pointer, copy gate,
 first-tool check and all later preservation checks. No optional missing
 baseline on the production path.
 
+### Long reads remain blocked
+
+The separate bounded-read proposal failed independent design review. There
+is no accepted polling design or formal verdict to import. The signatures
+above describe inventory values only. If Read_Progress is separately
+approved, both inspect_build_baseline and inspect_release_baseline must
+take the same mandatory borrowed launcher progress context as the checked
+staged inspection for that journey. Thread it through lock acquisition,
+listings, each nested record and sealed-file read, tree walk, revalidation,
+retries and final comparison. Before Issue charge actual work and elapsed
+time to the original finite launcher bootstrap budget under live custody.
+No G, Burn, child token or opcode 6 exists there. Never refill on a nested
+call or restart a deadline. Veto stops forward reads and publication.
+Keep checked unwind, first primary and first cleanup separately and carry
+uncertainty through local and native errors. A missing context denies live use.
+
+After Issue require separate launcher and exact per-effect child authority,
+including consumed source reads. Never install one checkpoint across an
+engine run or infer consumption at entry or launcher finish. Preserve actual
+partial write counts and mandatory containment stat observations even after
+veto. No new forward work from cleanup. Require a separately reviewed
+worst-case accounting for each operation, all polls, retries, nested walks,
+transfer, Terminal and deadlines on one aligned clock. For example 2 GiB
+at 64 KiB gives 32768 chunks. Two Calls each already spend all 65536 before
+other mandatory traffic. Neither silently coalesce required checks nor
+shrink legal inputs. Budgets, progress, reacquisition and partial-write
+recovery need their own refinement or proof. This design authorizes no
+checked production IO wiring.
+
 ## Calls and authority
 
 These are proposed private Darwin signatures at the already specified
@@ -155,7 +186,10 @@ its own authenticated correlation to the single outstanding lookup. No
 deserialization of Live or Peer from a claimant.
 
 ```text
-Answer2 = (Registration, policy_pin: dd.Digest, stage: dd.Bundle,
+Epoch = distinct [16]u8
+Clock = (epoch: Epoch, high: u64)
+Bracket = (prior: Clock, before: Clock, owner: Clock, after: Clock)
+Answer2 = (Registration, epoch: Epoch, now: u64, policy_pin: dd.Digest, stage: dd.Bundle,
            parent: Held_File_Stamp, prior: ProduceInputs | VerifyInputs | HandoffInputs)
 ProduceInputs = (baseline: local.Release_Baseline)
 VerifyInputs = (producer: Registration, produced: Approval_Produced, original: Production)
@@ -167,15 +201,17 @@ Production = (parents: ParentChain, candidate: Snapshot, images: [3]Revision)
 Verification = (parents: ParentChain)
 Transfer = (parents: ParentChain, sealed: Snapshot, durable: Snapshot)
 Revision = (effect: di.Effect, invocation: dd.ID, pin: Held_File_Pin)
-child_answer2(^Live, ^Peer, []string, mem.Allocator) -> (^Answer2, Engine_Outcome)
+child_answer2(^Live, ^Peer, []string, Clock, mem.Allocator)
+    -> (^Answer2, Bracket, Engine_Outcome)
 destroy_answer2(^^Answer2) -> dd.Error
-admit2(^Live, ^Answer2, ^Approval_Open, di.Image_Command, di.Image_Command_Decision)
-    -> (Approval_Projection, dd.Error)
+admit2(^Live, ^Answer2, Bracket, Clock, ^Approval_Open, di.Image_Command, di.Image_Command_Decision)
+    -> (Approval_Projection, Clock, dd.Error)
 freeze_terminal2(^Operation, ^Engine_Result, u32) -> (Terminal2, dd.Error)
 encode_terminal2([]u8, ^Terminal2) -> (int, dd.Error)
 decode_terminal2([]u8) -> (Terminal2, dd.Error)
-service_terminal2(^Live, ^Peer, ^Registration, ^Terminal2) -> (Approval_Reply, Engine_Outcome)
-retain2(^Live, ^Registration, ^Closure) -> Engine_Outcome
+service_terminal2(^Live, ^Peer, ^Registration, ^Terminal2, Clock)
+    -> (Approval_Reply, Bracket, Engine_Outcome)
+retain2(^Live, ^Registration, ^Closure, Clock) -> (Bracket, Engine_Outcome)
 view2(^Session, Engine_Boundary, Engine_Files_At) -> (Held_Set_Evidence, dd.Error)
 ```
 
@@ -185,6 +221,56 @@ view of that specific live registration. Closure contains the independently
 observed exchange, stream, output, wait, cleanup and finality facts below.
 Use distinct nonzero union arms, empty invalid, Incomplete carrying no
 positive evidence. No method takes a caller-selected history key.
+
+### Clock transfer
+
+Epoch is exactly one nonzero I in host canonical byte order (opaque bytes,
+no UUID conversion), independently authenticated for this host and raw clock
+lifetime. Require exact equality of installed live epoch, Issue, Bind,
+all registrations, Answer2 and every bracket component on both ends.
+Recheck at each sample and use. A reboot, reset, missing binding or changed
+epoch fences even with increasing numbers. No translation across epochs.
+
+Clock inputs come from actor-owned session state only. Initialize each
+local history with a positive same-host CLOCK_MONOTONIC_RAW nanosecond
+reading before first use. Carry the owner and launcher histories across
+grants. For each exchange take prior from that history, read before locally
+immediately before request, obtain a fresh authenticated owner sample in
+the corresponding answer or confirmation, then read after locally on
+receipt before acceptance. Require checked u64 conversion and
+
+```text
+0 < prior.high <= before.high <= owner.high <= after.high
+  < G.deadline <= R.overall_deadline
+```
+
+Also test after < R independently. Owner checks its own monotone history,
+scope and both limits at decision, write and confirmation. Keep every
+intervening local reading nondecreasing. Save after as the new high water
+and advance on each later read. Never rewind on error. Failed brackets
+yield no usable permission. Preserve actual samples, writes and delivery
+even on loss. Apply current G only, comparing historical G unchanged.
+
+* child_answer2 spans childAsk to childAnswer. Require owner =
+  (Answer2.epoch, Answer2.now) sampled for that lookup after Bind.
+  Freeze the checked bracket before Open. admit2 requires that exact
+  unspent result and current local high at least its after, checks fresh
+  local reads before and after Open processing, same epoch, live scope and
+  strict limits, and transfers the resulting high into the child session.
+  Open carries no new time. First Call and every later Call bracket their
+  own matching Reply from before send through receipt.
+* service_terminal2 takes launcher high, brackets the owner transaction
+  through confirmation and returns the checked bracket with Reply.now =
+  bracket.owner.high. Use a fresh owner response for every Reply including
+  negative status. Independently check the child's enclosing bracket on
+  delivery using its own history and authenticated epoch. Never substitute
+  launcher time. retain2 takes launcher high advanced through closure,
+  brackets the separate Retain proposal through confirmation and passes
+  after to the next launcher operation. Recheck at every intervening cut.
+  Missing confirmation or a late sample cannot roll back an actual commit
+  or enable success. Keep negative reporting and containment rules on loss.
+
+### Admission
 
 * At Issue construct the sole legal [argv](desktop-image-approval.md#entry-results-and-stop-rules)
   from retained pins, request hash and, for Verify and Handoff, retained
@@ -293,38 +379,144 @@ local slots and zero unused tail. Actions 1 candidate create, 2 work create,
 original directory creation pin, identical across create/remove or
 create/rename. Names are derived from the corresponding G and action,
 including the approved destination. One operation uses one private work
-directory for all its tools. On clean completion require respectively
-candidate create for Produce, no set mutation in P for Verify, copy create
-then rename for Handoff, plus exactly the actual ordered work pair if used.
-Validate against the fixed tool plan and recorded effects, including exact
-placement relative to reads and moves. No discretionary delta. Keep count
-and order from actual mutations, never infer a work pair from changed
-timestamps. Capture before any mutable local baseline is advanced.
+directory for all its tools, including the held cwd before the first tool.
+Only these complete ordered (effect, action) lists can accompany success.
 
-### Profile 2 framing
+| Operation | Required pairs | Placement |
+| --- | --- | --- |
+| Produce | (8,1) (9,2) (35,3) | Private_Copy before SOURCE, Sign_Storage before tool preparation, Detach_Production after confirmed detach and tool teardown, before Measure_Final |
+| Verify | (42,2) (45,3) | After Candidate_Records 41, before first Candidate_Image tool, after confirmed Detach_Candidate before Candidate_Reopen 46 |
+| Handoff | (49,4) (50,2) (53,3) (57,5) | After Candidate read and current at 49 before Copy read, before first Copy_Image tool, after confirmed Detach_Copy before Copy_Reopen 54, then Move after Seal_Set 56 before sync 58 |
 
-On FD 5 retain the single N length and 1..1048576 payload cap. Open,
-Calls 2–8 and all Replies including 137 remain exact v1. At the Call
-position only, profile 2 requires the following for opcode 9.
+For each row require the next exact pair and subject, live same boundary,
+fresh pre-current and one authorized start under the cancellation barrier.
+Observe the real mutation separately, validate its before/after delta,
+sync and recheck current before advancing the authorized prefix. Never
+spend a tool start on mkdir or a detach acknowledgement on removal.
+Drain tool users, verify unmounted identity and remove only inventoried
+scratch before work removal. Capture actual outcomes before any fallible
+advance. Failure stops the effect, preserving the prefix, in-flight facts
+and bounded containment separately. No positive chain from cleanup.
+No discretionary delta or inference from timestamps.
+
+### Profile 2 framing and exact byte accounting
+
+All numbers count encoded bytes. Use the existing v1 field validators
+including narrower semantic constraints. Let d be destination leaf byte
+length (zero for Produce and Verify, 1..255 for Handoff) and a the asset
+length (at most 9+128+17=154). From the v1 records,
 
 ```text
-"NOKOIMT2" B(1048576) canonical_v1_Approval_Call evidence
-Incomplete             empty
-Candidate_Closed       Parents Snapshot(candidate) 3 * Revision
-Observations_Complete  Parents
-Handoff_Complete       Parents Snapshot(sealed) Snapshot(durable)
+G = 2+5*16+3*32+4*16+4+d+1+8 = 255+d
+M = 40, S = 3*16+4*(16+40) = 272
+Dispatch = 57, Accepted = 57+16+1 = 74
+Produced = 255+272+2*74+4*33 = 807
+Verified = 255+807+272 = 1334
+Approval = 80+4+a+40+16+4+d+48 = 192+a+d <= 601
+Moved = 255+d+1334+Approval+272+198 <= 2915
+Stat = 16+2+8+8+8+48+8 = 98
+Binding = 64+32+255+1 = 352
+Creation = 352+16+4+16+33 = 421
+FilePin = 32+80+382+98+33+352+1 = 978
+Dir = 519, File = 1399, Revision = 17+978 = 995
+Material = 1+64+8+128+4+255+16+272 = 748
+Snapshot = 255+d+1+748+98+2*519+4*1399 = 7736+d
+Delta = 2+421+196 = 619
+Parents = 197+619*count = 2054 / 1435 / 2673 in operation order
 ```
 
-The inner blob is exactly the v1 payload without transport length. Decode
-with approval_decode, require Terminal and select the sole arm from its
-completion. Never dispatch the inner bytes to v1 service. Profile 2 rejects
-bare opcode 9 even on failure. V1 rejects the new magic. Outer length
-includes magic, count, inner bytes and evidence together. No second
-sequence or reply. Even a six-row Snapshot fits below 16 KiB (G below
-1 KiB, Material below 1 KiB, each Dir or File below 2 KiB), Parents below
-4 KiB and three revisions below 4 KiB. The closed v1 Terminal is below
-16 KiB by its three grants, three sets, approval, stamps and submission
-slots. No need to reduce any prior bound. Check actual sizes before addition,
+FD 5 retains one N length and 1..1048576 payload bytes. Before spawn
+require matching installed profile, host code requirements and Issue.
+Before Open require matching Bind, authenticated child confirmation
+and pinned endpoint on both sides. Reject absent, mixed or stale profiles
+before sending or accepting Open. The selected decoder is fixed before
+reading bytes. Profile 2 Open, Calls 2–8 and Replies 130–137 replace
+exactly the initial eight bytes NOKOIMA1 with NOKOIMA2. Check that magic
+before any private v1 body validation. Preserve every remaining byte and
+direction. A v1 Open fails at a profile 2 child and the converse fails at
+a v1 child before any Call, Burn, submission or Move. Test both pairings,
+wrong host profile with matching stream magic, and switches in flight.
+Never retry with a different decoder. Only the Terminal Call uses
+
+```text
+"NOKOIMT2" N inner_length raw[inner_length] evidence
+```
+
+The inner bytes are one canonical v1 Approval_Call payload including
+NOKOIMA1 without a transport length. Require 105..3020 bytes before
+slicing, bounded also by remaining payload. Require approval_decode,
+opcode 9, exact completion-selected size and exactly the evidence below.
+Never dispatch embedded bytes to v1 service. Reject bare Terminal even on
+failure. One sequence and one Reply. The Call header is 8+1+48+4+1=62,
+Result prefix 7, each slot 1+16+1=18 plus 57 if dispatched and 74 if
+accepted. Both slots are full for Produce success and empty for Verify
+and Handoff success. Incomplete preserves actual legal flags.
+
+| Completion | Inner maximum | Exact evidence | Maximum payload including 8+4 |
+| --- | --- | --- | --- |
+| Incomplete | 62+7+2*149=367 | empty | 379 |
+| Candidate_Closed | 367+807=1174 | Parents + candidate Snapshot + three Revisions = 2054+7736+2985=12775 | 13961 |
+| Observations_Complete | 105+1334=1439 | Parents = 1435 | 2886 |
+| Handoff_Complete | 105+2915=3020 | Parents + sealed and durable Snapshots = 2673+2*(7736+d) <= 18655 | 21687 |
+
+### Authenticated host value layout
+
+Use a distinct bounded host value, no FD 5 upload. Grammar below uses
+B(k) for one N followed by that many bytes, 1..k. A single Shared
+prefix belongs to every Registration in the answer. Expand by position
+only. Compare the full shared values to **each** independent original
+before packing and after expansion at its consumer. No hash interning,
+index lookup, optional duplicate, or replacement of a prior pin by R.
+
+```text
+Shared = B(524288) R B(262144) Policy H installed_policy_pin Stage
+Registration = U(2) I epoch I channel I child I spawn_generation_id
+               H argv_digest G Stat issue_parent B(65536) HostFields
+HostFields = host lease launcher interpreter entry imports approved_code
+             principal spawn_generation launcher_endpoint child_endpoint roots
+             U argc argc * B(65536) argument
+Answer2 = "NOKOIMH2" U operation I epoch Q now Shared Stat parent
+          Registration(producer) continuation
+Produce continuation = Baseline
+Verify continuation = Registration(verifier) Produced Production
+Handoff continuation = Registration(verifier) Produced Production
+                       Registration(handoff) Verified Verification Approval
+```
+
+Each of the twelve named HostFields before argc is one B(65536) of
+the complete canonical facility value in the independently installed
+type for that position. Require injective encodings, exact decode and
+re-encode, including ordered imports, all code identities and held/named
+roots. Pin the facility schema independently before Issue. The nonzero
+generation ID is an additional registered correlation value, never a
+replacement for the full generation. Include argv[0] and all actual raw
+words without NUL, argc 8/6/6 respectively. Require the exact command
+and digest. The **whole** HostFields body including all counts must fit
+65536. Reject unsupported facilities before launch, never truncate,
+compress identities to fit or limit any existing Noko input. Authentication,
+recipient and outstanding lookup correlation are supplied independently
+by Live. Require authenticated bounded transport before allocating.
+The last Registration is current. Each issue_parent equals the preceding
+retained final P or the original Produce Issue stat. Answer parent equals
+current issue_parent. Preserve separate original observations even when
+equal. Validate operation order, common epoch, grants, full repeated
+Produced inside Verified and every prior association.
+
+```text
+Stage <= 32+132+8+32+8*(259+1+1+2+8+32) = 2628
+STAGE_METADATA_SIZE = 21+16+48+9*49+32 = 558
+Baseline = 4*1040+2*48+558+9*49+17*(98+33) = 7482
+Shared <= 4+524288+4+262144+32+2628 = 789100
+Registration <= 1+4*16+32+255+d+98+4+65536 = 65990+d
+Answer prefix <= 8+1+16+8+789100+98 = 789231
+Produce <= 789231+65990+7482 = 862703
+Verify <= 789231+2*65990+807+12775 = 934793
+Handoff <= 934793+66245+1334+1435+601 = 1004408
+```
+
+Enforce those structural ceilings per arm and 1004408 total for Answer2.
+These are allocation bounds even if inner validators admit fewer bytes.
+Check actual sizes before addition,
 allocation, narrowing or slicing. Require exact consumption and canonical
 re-encoding of both levels. Preserve nil measure, nonoverlap and immutable
 borrow rules of approval_encode/decode. No partial output on error.
@@ -353,7 +545,13 @@ unobserved creation from structural validation alone.
   At service and after wait compare final to independent launcher observations
   under its held P. Authenticate and retain each chain with its own operation.
   A new view uses the authorized chain prefix at its cut. No read may
-  refresh a stat. Include cleanup after durable reopen before Terminal.
+  refresh a stat. Require candidate.parent at 39 and durable.parent at 59
+  equal their own Parents.final. At 46 compare the current Verify view's
+  parent to Verify.final without editing the Produce snapshot. Sealed.parent
+  equals the prefix through 53 and Move.before, Move.after equals final.
+  Forbid any further P mutation by that operation after 39, 46 or 59,
+  including across freeze, service, Retain and finish. Only the next
+  authorized operation may resume the table. No late work cleanup.
 * At 39 freeze the four original rows and P as read at Candidate_Close.
   Snapshot.origin identifies the freezing boundary, never a substitute
   creator. Bind creation to the enclosing authenticated registration and
@@ -405,11 +603,37 @@ unobserved creation from structural validation alone.
   parent chain and projections independently. Relay the exact observed
   bytes with that authenticated origin in the existing Terminal proposal.
   The external owner compares against its own Issue, Bind, Burn, submissions,
-  predecessor and review rows and stores the complete value atomically
+  predecessor and review rows. At service_terminal2 for Candidate_Closed it requires
+  exactly effects 24, 25, 28 in revision slots 0..2. Compare all ten
+  pairs of the three nonzero invocation IDs and its independently stored
+  Dispatch IDs at 18 and 27 for inequality. Require exact Dispatch and
+  Accepted matches to the slots and Produced, including both input lengths
+  and digests, kinds and distinct submission IDs. Require Revision[1].pin.content
+  equal the signed DMG input and Revision[2].pin equal the complete
+  candidate.image.local_pin, including all stat, binding, ticket, zero tail
+  and provenance fields. Check all three distinct digests and original
+  operand associations under authenticated execution custody. Repeat
+  against retained originals on downstream uses. Never infer execution
+  from distinct IDs. Validate the exact table and snapshots for each
+  positive arm. Require the launcher's fresh named and held P observations
+  to match final before positive storage. The owner stores the complete
+  value atomically
   **with** the provisional Terminal before positive acknowledgement. No
   detached attachment, later upload or reconstructing provenance after
   teardown. Preserve commit, owner confirmation and actual matching Reply
   delivery as distinct cuts. Check every echo including G and time.
+  Incomplete permits no positive promotion. Compare only present failure
+  facts with the corresponding history, preserving missing observations
+  as missing and recording contradictions without erasing prior effects.
+* Closure carries the original service observation plus a separate launcher
+  observation after matched wait, reap and descendant finality. Each holds
+  its actual registration and cut, held fstat(P) and independent no-follow
+  named Stat, listing, route, custody and errors. Compare both full stats
+  and exact expected listing at each cut against the authorized final
+  revision under the original descriptor. At retain2 require the fresh
+  post-wait pair, unchanged through commit, equal to the service pair and
+  the owner's provisional final P. Missing, stale, failed or child-supplied
+  observations veto promotion even after a positive Reply.
 * retain2 uses only that confirmed immutable proposal after orderly half-close,
   exact EOF both ways, bounded exact output, empty diagnostics, checked
   closes, zero exit, independently matched wait, reap, descendants gone,
@@ -457,12 +681,87 @@ before store, never unlock inherited descriptions. Check all closes and
 syncs before success. Keep Python supervision and Odin decisions separate,
 existing import direction and private bridge only.
 
+## Proposed residual partition for link L
+
+Keep Q's 32 Defects bits (zero-based in published order), 20 payload
+columns, separate presented/reference Frame and Fact, Time and all 75
+controls. This is a proposed comparison dictionary, **not** a verdict.
+Apply recursively to each occurrence on each side, including comparisons
+to retained state. Keep raw values, provenance, position, multiplicity,
+first differing cut and every failed primitive outside the projection.
+A column compares the entire indicated typed tuple. Classify equal, absent
+when required, or other. Multiple applicable differences set all their
+bits. Never collapse unequal valid profile 2 operands because v1 agrees.
+
+| Consumer and residual | Defects and payload column or independent sample |
+| --- | --- |
+| Issue, Bind, ask, answer, Open and every stream header | Wrong magic 0, direction 1, offset 2, profile/version 3, size/count/truncation 4, suffix 5. A switched magic also fails profile. Compare actual endpoint before claims. |
+| Registration and echoed fields at every use | argv 6 (argv), interpreter/entry/imports/code 7 (launcher), principal 8 (principal), host/launcher 9 (launcher), spawn 10 (child), endpoint/channel 11 (child and Frame channel), roots 12 (roots), policy bytes and independent pin 13 (policy), R and hash 14 (request), operation 15 (issuance), Release 16 (grant issuer), forbidden nonzero fields/tails 17 (enclosing column), network 18 and deadline 19 (grant issuer). Preserve Frame grant, attempt, nonce and peer relations too. |
+| Lease, epoch and fresh samples from Issue through finish | Compare lease binding in launcher, actual lease and epoch in live mask, epoch equality and each clock inequality in Time, changed deadline also 19. A stale or wrong lookup is a correlation failure even with equal ranks. |
+| Stage and Baseline at inventory, answer, admission and locked comparisons | Root paths/IDs 12 (roots), pins, bundle rows, build and all Node stats 21 (stage), sealed bytes, creation rows and metadata 22 (stamps), including nested 21 for disagreement with actual stage. Before Issue failure prevents proposal, no synthetic Q step. |
+| Parents at each mutation, service, answer, validation, closure and reinspection | P identity/route 12 (roots), all initial/before/after/final stats, subject, listing and chain adjacency 23 (set), creation stamp 22 (stamps), effect/action/order 25 (kind) plus effect relation where consumed, destination 28 (destination). A changed delta timestamp alone is 23. |
+| Snapshot and views at freeze, service, retained use and physical reads | Origin G as above, boundary and location 25 (kind), origin registration (issuance), manifest 20 (manifest), version 21 (stage), asset spelling 23 (asset), provenance 22 (stamps), S, Material, full FilePin, Creation, directory and node state 23 (set), image digest 26 and length 27 (set), destination 28 (destination). A changed image stat generation alone is 23. |
+| Revision slots, tool observation, Terminal and later ancestry | Each full pin as for Snapshot, invocation substitution or any five-way collision 24 (invocation), effect, slot or operand kind 25 (kind), predecessor or final-pin inequality 23 (set), input/output measurement 26/27 (set). Preserve independent held and returned measurements, execution and owner-record facts. |
+| Handoff review, retention and launcher use | Keep reviewer 29, decision 30, verification 31 in like-named columns, nested fields as above. Preserve closure Evidence bits separately, including waited child, nonce, descendants, both EOFs and Received. |
+
+At first read buffer structural differences as other bytes, wrong sequence
+or both through service. OR correlation differences componentwise with
+the fresh independent comparison. Retain registration fresh/retired and
+B7/B8 ID correlations until their specified consumers. Scope failures
+use denial, including clock veto. Use isolated site samples only for an
+actual matching single primitive at its published site. Preserve known
+failure, cleanup uncertain, unavailable, lost, partial, physical old/new,
+occupied, unknown old/new and ambiguous store old/new at their actual
+cuts. Keep actual effects and delivery suffixes, uncertainty, first errors,
+hints and reason copies independent of priority. A missing predecessor
+comes from Audit. A foreign contender leaves winner unchanged. Winning
+stream mismatch fences. No pending success promotes before confirmation
+and matching delivery, and no successor before confirmed clean Retain.
+
+For each row require both directions of L for ordinary **and each single
+guard deletion**, including simultaneous differences within one bit,
+identical v1 projections, and inverse witnesses from real prefixes. If
+a consumer does not read the proposed group, a deletion distinguishes
+two grouped values, or an independent new action is required, that row
+is open. Do not add a bit, treat a veto as a stutter or claim an existing
+control proves a new guard.
+
+### Separate open obligation for physical actions
+
+In particular the work pair inside tool effects cannot be assumed to be
+the tool start or an invisible state change. Require a separate small
+Quint obligation for any such unmatched cut before implementation. Index
+by operation and the fixed table prefix (0 through its row count), with
+one pending pair, current right, actual old/new/occupied image, observation
+and stopped flag. Bind to the actual enclosing E effect and Q flight.
+Start empty at independent initial P. Only the next pair may consume a
+fresh purpose-specific current once. A start leaves the prefix unchanged.
+Physical completion records the actual image even on loss. Observation
+checks that exact change, and only successful post-current advances once
+and clears flight. Require new current for any next start. Reuse Q's
+Move cuts exactly once. Failure, cancellation, restart or uncertain
+observation clears rights, retains physical facts and forbids promotion.
+No forward advance past an outstanding pair, no final success without
+the full prefix, no mutation after the last cut. Containment cannot
+complete a prefix. Prove composition at every interruptible cut including
+tool failure after mkdir and loss after removal. Require reachable clean
+paths, directed loss on both sides, simulation, exhaustive safety, isolated
+guard removals for order, current, single spend, physical correlation,
+post-check, freeze and stop, and separate native replay. Keep the same
+bounds. Leave any other unmatched action for separately reviewed proof.
+No change to E, Q, their trace lengths or published verdicts is implied.
+
 ## Review and acceptance
 
 This proposes a data refinement under the [reviewed product and exact
 factor](desktop-image-approval-protocol.md#exact-composition-and-scope-of-the-proof).
 It has no existing protocol verdict. Before coding require independent
 review of the profile, host contract, exact field dictionary and link L.
+Q authoring approval supplies no Q safety result. Stateful exchange,
+live operation tracking, host binding, engine adapters and production
+wiring stay closed pending verified Q, reviewed L, discharge of unmatched
+actions, external authentication, clock, storage and barrier evidence,
+and the independent IO gate. Passive codecs confer no authority.
 
 1. Extend the **exact residual inventory** at Issue/Bind, childAsk/childAnswer,
    Open, each actual physical observation, Terminal send/service/commit/
@@ -488,14 +787,19 @@ review of the profile, host contract, exact field dictionary and link L.
    invariant, guard-removal refutation and separate current replay in the
    [coordinator plan](desktop-image-approval-protocol.md#coordinator-acceptance-and-subsequent-replay).
    Require those gates before stateful implementation as specified there.
-   No additional machine or exact algorithm proposed. If a separate delivery,
+   The physical obligation above remains open. If a separate delivery,
    retry, persistence cut or independent authorization proves necessary,
    stop for reviewed Quint design, simulation, exhaustive safety, negative
    witnesses and subsequent production replay. A new exact algorithm needs
    a reviewed Lean theorem and completed proof before code.
 4. Require independent byte vectors, unchanged v1 positives and negatives,
    cross-profile rejection, truncation at every byte, limits and overflow,
-   signed time extremes, nanosecond bounds, zero generation, all tails,
+   each arm at its structural limit and one beyond, wrong epoch with
+   increasing time, stale Answer, rollback before Open and first Reply,
+   deadline equality at confirmation and delivery, each invocation collision,
+   final-pin drift with equal content, post-wait-only P drift, every
+   missing, extra or mistimed mutation, signed time extremes,
+   nanosecond bounds, zero generation, all tails,
    missing/duplicate/reordered rows and one-field mutants on each side.
    Exercise actual approved launcher calls and paired native consumers with
    isolated fixtures and independent filesystem, metadata and wire readers.
