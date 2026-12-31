@@ -47,6 +47,8 @@ OS_TAGS = {"darwin", "linux", "windows", "freebsd", "openbsd", "netbsd", "haiku"
            "dragonfly", "solaris", "android", "essence", "js", "wasi", "orca", "freestanding"}
 ARCH_TAGS = {"arm64", "arm32", "amd64", "i386", "wasm32", "wasm64p32", "riscv64"}
 TARGET_TAGS = {"darwin", "arm64", "darwin:default", "default"}
+VALGRIND_PACKAGE = "core/sys/valgrind"
+VALGRIND_FILES = ("callgrind.odin", "helgrind.odin", "memcheck.odin", "valgrind.odin")
 TOKEN = re.compile(
     r'//[^\n]*|/\*|"(?:\\.|[^"\\])*"|\x60[^\x60]*\x60|\'(?:\\.|[^\'\\])*\'|'
     r'#[a-zA-Z_][a-zA-Z_0-9]*|[a-zA-Z_][a-zA-Z_0-9]*|[^\s]', re.DOTALL
@@ -381,6 +383,17 @@ class CompilerInputs:
         require(parent.resolve(strict=True) == parent and parent.is_dir(), f"invalid package: {parent}")
         return sorted(f"{relative}/{path.name}" for path in parent.iterdir())
 
+    def stage_valgrind(self, members):
+        # Pinned core/sync imports this package on arm64, where Odin excludes
+        # all four files. Keep their original bytes in the toolchain snapshot.
+        require(members == [f"{VALGRIND_PACKAGE}/{name}" for name in VALGRIND_FILES],
+                f"unexpected compiler package membership: {VALGRIND_PACKAGE}")
+        for member in members:
+            data = self.put("compiler", member).read_bytes()
+            require(data.startswith(b"#+build amd64\npackage sys_valgrind\n")
+                    and len(re.findall(rb"(?m)^[ \t]*#\+build\b", data)) == 1,
+                    f"unexpected compiler package declaration or build constraint: {member}")
+
     def stage(self):
         self.put("source", "VERSION")
         for vendor in ("vendor/emaki", "vendor/hako", "vendor/odin-http-client"):
@@ -398,9 +411,13 @@ class CompilerInputs:
             if (tree, relative) in visited:
                 continue
             visited.add((tree, relative))
+            members = self.package_files(tree, relative)
+            if tree == "compiler" and relative == VALGRIND_PACKAGE:
+                self.stage_valgrind(members)
+                continue
             active = 0
             intrinsic = False
-            for member in self.package_files(tree, relative):
+            for member in members:
                 name = posixpath.basename(member)
                 if not name.endswith(".odin") or not platform_file(name, b""):
                     continue

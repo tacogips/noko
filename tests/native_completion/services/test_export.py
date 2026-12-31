@@ -13,6 +13,14 @@ from unittest.mock import MagicMock, patch
 import export
 
 
+VALGRIND = "core/sys/valgrind"
+VALGRIND_MEMBERS = {
+    f"{name}.odin": (f"#+build amd64\npackage sys_valgrind\n\n"
+                    f'import "base:intrinsics"\n\n{name}_fixture :: 1\n').encode()
+    for name in ("callgrind", "helgrind", "memcheck", "valgrind")
+}
+
+
 class ExportTests(unittest.TestCase):
     def setUp(self):
         directory = self.enterContext(tempfile.TemporaryDirectory())
@@ -65,6 +73,75 @@ asset :: #load("assets/hello world.txt", string)
         self.assertFalse(export.intrinsic_declarations("compiler", "base/runtime/runtime.odin", body))
         for bad in (b"", body.replace(b"ignore", b"linux"), body.replace(b"intrinsics", b"other")):
             self.assertFalse(export.intrinsic_declarations("compiler", path, bad))
+
+    def compiler_inputs_with_valgrind(self, members, *, package=VALGRIND, tree="compiler"):
+        fixture = Path(self.enterContext(tempfile.TemporaryDirectory(dir=self.root)))
+        prefix = fixture.relative_to(self.root)
+        origin = fixture / "checkout"
+        compiler = fixture / "odin"
+        self.write(prefix / "checkout/VERSION", b"0.0.0\n")
+        for role in export.ROLES:
+            self.write(prefix / "checkout" / role / "main.odin", b'package main\nimport "core:sync"\n')
+        for vendor in ("emaki", "soko"):
+            self.write(prefix / "checkout" / "vendor" / vendor / "pkg/pkg.odin", b"package pkg\n")
+        sync = "package sync\n"
+        if tree == "compiler":
+            sync += f'import "core:{package.removeprefix("core/")}"\n'
+        self.write(prefix / "odin/core/sync/sync.odin", sync.encode())
+        for name in ("builtin", "runtime"):
+            self.write(prefix / "odin/base" / name / "main.odin", f"package {name}\n".encode())
+        self.write(prefix / "odin/base/intrinsics/intrinsics.odin", b"#+build ignore\npackage intrinsics\n")
+        if tree == "source":
+            self.write(prefix / "checkout" / export.ROLES[0] / "main.odin",
+                       b'package main\nimport "../../../core/sys/valgrind"\n')
+        package_dir = (compiler if tree == "compiler" else origin) / package
+        package_dir.mkdir(parents=True)
+        for name, data in members.items():
+            (package_dir / name).write_bytes(data)
+        hako = self.write(prefix / "libhako_sqlite.a", b"!<arch>\n")
+        tls = self.write(prefix / "tls/tls.odin",
+                         b'package tls\nimport "../../../emaki/pkg"\nimport "../../../soko/pkg"\n').parent
+        tracked = MagicMock()
+        tracked.entries = {f"vendor/{name}": export.GitEntry(b"160000", "1" * 40)
+                           for name in ("emaki", "hako", "odin-http-client")}
+        tracked.files.side_effect = lambda relative: [
+            path.relative_to(origin).as_posix() for path in (origin / relative).iterdir()]
+        tracked.export.side_effect = lambda relative, target: export.copy_file(origin / relative, target)
+        return export.CompilerInputs(tracked, fixture / "source", compiler, fixture / "toolchain", hako, tls)
+
+    def test_stage_keeps_original_valgrind_files_in_toolchain(self):
+        inputs = self.compiler_inputs_with_valgrind(VALGRIND_MEMBERS)
+        inputs.stage()
+        staged = inputs.roots["compiler"] / VALGRIND
+        self.assertEqual({path.name: path.read_bytes() for path in staged.iterdir()}, VALGRIND_MEMBERS)
+        self.assertFalse((inputs.roots["source"] / VALGRIND).exists())
+
+    def test_stage_refuses_changed_valgrind_membership(self):
+        missing = VALGRIND_MEMBERS.copy()
+        del missing["memcheck.odin"]
+        for members in ({}, missing, {**VALGRIND_MEMBERS, "invented.odin": VALGRIND_MEMBERS["memcheck.odin"]}):
+            with self.subTest(members=members.keys()):
+                inputs = self.compiler_inputs_with_valgrind(members)
+                with self.assertRaisesRegex(export.ExportError, "unexpected compiler package membership"):
+                    inputs.stage()
+
+    def test_stage_refuses_changed_valgrind_declaration_or_constraint(self):
+        body = VALGRIND_MEMBERS["memcheck.odin"]
+        for data in (b"", body.replace(b"sys_valgrind", b"other"),
+                     body.replace(b"amd64", b"linux"), body.replace(b"amd64", b"amd64, arm64"),
+                     body.replace(b"amd64", b"amd64\n#+build darwin"), body + b"\n#+build linux\n"):
+            with self.subTest(header=data.splitlines()[:3]):
+                inputs = self.compiler_inputs_with_valgrind({**VALGRIND_MEMBERS, "memcheck.odin": data})
+                with self.assertRaisesRegex(export.ExportError,
+                                            "unexpected compiler package declaration or build constraint"):
+                    inputs.stage()
+
+    def test_stage_refuses_inactive_lookalikes(self):
+        for tree, package in (("source", VALGRIND), ("compiler", "core/sys/other")):
+            with self.subTest(tree=tree, package=package):
+                inputs = self.compiler_inputs_with_valgrind(VALGRIND_MEMBERS, package=package, tree=tree)
+                with self.assertRaisesRegex(export.ExportError, f"no Darwin arm64 sources for package: {package}"):
+                    inputs.stage()
 
     def test_copy_verifies_blob_and_materializes_regular_file(self):
         data = b"prepared"
