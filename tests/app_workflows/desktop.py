@@ -2,6 +2,8 @@
 
 import json
 import os
+import hashlib
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -29,7 +31,12 @@ def invoke(env, exe, args, *, cwd, pass_fds=(), expected=0):
     )
     visible = ["<input>" if i > 0 and args[i - 1] == "--param" else str(arg)
                for i, arg in enumerate(args)]
-    print(f"{exe.name} {visible!r} exit {result.returncode}", flush=True)
+    log = next(path for i in range(1000) if not (path := cwd / f"command-{i:03d}.log").exists())
+    log.write_bytes((f"{exe.name} {visible!r}\n").encode()
+                    + result.stdout.replace(b"one=two", b"<input>")
+                    + result.stderr.replace(b"one=two", b"<input>")
+                    + f"\n[exit {result.returncode}]\n".encode())
+    print(f"{exe.name} {visible!r} exit {result.returncode} {log}", flush=True)
     if result.returncode != expected:
         diagnostic = result.stderr.decode(errors="replace").replace("one=two", "<input>")
         print(diagnostic, end="", file=sys.stderr, flush=True)
@@ -102,6 +109,44 @@ def run(driver, noko, scratch):
             require(pin.read_bytes().hex() == result["planInstance"], "wrong resolved instance pin")
             expected = (base, bound, result["planRevision"], result["planInstance"])
             invoke(env, driver, ("catalog-readback", *expected), cwd=base)
+            installation = private(base / "bin")
+            native_driver = Path(shutil.copy2(driver, installation / "desktop-catalog-driver"))
+            companion = Path(shutil.copy2(noko, installation / "noko"))
+            (base / "images.json").write_text(json.dumps({
+                binary.name: {"sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+                              "mode": oct(binary.stat().st_mode)}
+                for binary in (native_driver, companion)
+            }) + "\n")
+            live = invoke(env, native_driver, ("catalog-live", base), cwd=base)
+            lines = live.decode().splitlines()
+            require(lines[-1] == "joined desktop services", "integrated desktop did not join")
+            number = json.loads(lines[0])["run"]
+            require(number != 7, "desktop collided with the CLI oracle")
+            desktop_status = json.loads(cli("session", "show", number, "--output", "json"))
+            require(desktop_status["workflowId"] == "bound" and desktop_status["status"] == "completed",
+                    "integrated desktop run cannot be independently reopened")
+            desktop_root = runs / str(number)
+            desktop_pin = desktop_root / f"h-{number:016x}" / "instance"
+            require(desktop_pin.read_bytes() == pin.read_bytes(), "desktop resolved other input bytes")
+            require(len(list(runs.iterdir())) >= 2, "desktop and oracle should have separate stores")
+            wave = dict(seed, id="wave")
+            wave["nodes"] += [{"id": "worker", "kind": "pass"}, {"id": "join", "kind": "pass"}]
+            wave["steps"] += [{"id": "worker", "nodeId": "worker"}, {"id": "join", "nodeId": "join"}]
+            wave["transitions"] = [{"fromStepId": "s", "target": {
+                "kind": "fanout", "targetStepId": "worker", "joinStepId": "join",
+                "fanoutDecl": {"items": ["left", "right"], "concurrency": 2},
+            }}]
+            wave_path = base / "wave.json"
+            wave_path.write_text(json.dumps(wave), encoding="utf-8")
+            wave_path.chmod(0o600)
+            cli("workflow", "register", wave_path)
+            output = invoke(env, native_driver, ("catalog-fanout", base), cwd=base).decode().splitlines()
+            require(output[-1] == "joined desktop services", "fanout driver did not join")
+            fanout = json.loads(output[0])["run"]
+            require(fanout not in (number, 7), "fanout reused a default number")
+            result = json.loads(cli("workflow", "status", "--store", runs / str(fanout), "--run-id", fanout))
+            require(result["terminal"]["cause"] == "succeeded" and len(result["receipts"]) == 4,
+                    "real fanout did not dispatch two workers and a join")
             original = pin.read_bytes()
             pin.write_bytes(bytes([original[0] ^ 1]) + original[1:])
             try:

@@ -46,6 +46,7 @@ run :: proc(args: []string) -> int {
 	switch args[0] {
 	case "pixels": return pixels()
 	case "real": return real(home)
+	case "catalog-live", "catalog-fanout": return catalog_desktop_live_launch(home, args[0] == "catalog-fanout")
 	case "catalog-desktop": return catalog_desktop(home, args[1])
 	case "catalog-seed": return catalog_desktop_seed(home)
 	case "catalog-readback": return catalog_desktop_readback(home, args[2], args[3], args[4], .Completed)

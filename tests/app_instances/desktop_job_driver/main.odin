@@ -21,12 +21,6 @@ Fixture :: struct {
 	released: cstring,
 }
 
-observe :: proc(user: rawptr) -> app.Desktop_Stamp {return (^Fixture)(user).stamp}
-
-verify :: proc(user: rawptr, admission: app.Desktop_Admission) -> (jobs.Reviewed, bool) {
-	return {}, admission.key.stamp == observe(user)
-}
-
 wait_release :: proc(f: ^Fixture) -> bool {
 	start := wh.now_ms()
 	for wh.now_ms() - start < 10000 {
@@ -76,6 +70,11 @@ admission :: proc(home, token: string, f: ^Fixture, config_fd, store_fd: i32, ar
 	if problem.reason != .None {return {}, false}
 	run_root, path_ok := runhome.root(home, number, path_buf[:])
 	if !path_ok {return {}, false}
+	run_fd := wh.open_root(run_root)
+	if run_fd < 0 {return {}, false}
+	run_pin, pinned := wh.desktop_dir_pin(run_fd)
+	closed := posix.close(posix.FD(run_fd)) == .OK
+	if !pinned || !closed {return {}, false}
 	run_id := fmt.bprintf(number_buf[:], "%d", number)
 	args^ = {"workflow", "run", "--store", run_root, "--run-id", run_id, rh.CATALOG_OPTION, token}
 	op, digested := jobs.desktop_operation(args[:])
@@ -87,6 +86,7 @@ admission :: proc(home, token: string, f: ^Fixture, config_fd, store_fd: i32, ar
 			catalog = {root = {store.device, store.inode}, config = {cfg.device, cfg.inode},
 				authority = key.authority, id = id, sequence = key.sequence, digests = {review.revision, review.instance}}},
 		args = args[:], catalog_config_fd = config_fd, catalog_store_fd = store_fd,
+		default_root = {run_pin.device, run_pin.inode},
 	}, true
 }
 
@@ -100,35 +100,44 @@ run :: proc() -> int {
 	fd, opened := ar.open(home, .App, false)
 	if opened != .Ready {return 3}
 	defer posix.close(posix.FD(fd))
-	pin, matched := wh.desktop_dir_pin(fd)
-	if !matched {return 4}
-	dir := wh.open_private_dir(fd, "run", true)
-	if dir < 0 {return 4}
-	defer posix.close(posix.FD(dir))
-	lock := posix.openat(posix.FD(dir), "app.lock", {.RDWR, .CREAT, .CLOEXEC, .NOFOLLOW}, {.IRUSR, .IWUSR})
-	if lock < 0 {return 4}
-	defer posix.close(lock)
-	if !wh.desktop_lock(i32(lock)) {return 4}
+	owner, elected := as.desktop_owner_open(home, context.allocator)
+	if elected != .Elected {return 4}
+	defer _ = as.desktop_owner_close(owner)
+	resources, bound := as.desktop_owner_resources(owner)
+	if !bound {return 4}
 	log := wh.open_private_dir(fd, "logs", true)
 	if log < 0 {return 4}
 	supervisor, active := as.open(posix.FD(log), as.DEFAULT_TIMING, context.allocator)
 	if !active {return 4}
-	f := Fixture{stamp = {root = {pin.device, pin.inode}, profile = {0 = 't'}, profile_n = 1, selection_generation = 1},
-		dir = dir, mode = mode, released = "release"}
-	private_id: [32]u8
-	wh.random_bytes(f.stamp.owner[:])
-	wh.random_bytes(private_id[:])
-	a := jobs.Authority{user = &f, observe = observe, verify = verify, incarnation = private_id}
-	// lifetime: f survives the physical join below. On an uncertain join the
-	// fixture exits immediately with the owner lock and callbacks still held.
-	table, ok := jobs.open(home, dir, i32(lock), a, context.allocator, {user = &f, sync = sync_observe})
-	if !ok {_ = as.shutdown(supervisor, 3000); return 5}
-	if as.spawn(supervisor, jobs.service(table)) != .None {
-		_ = jobs.destroy(table)
-		_ = as.shutdown(supervisor, 3000)
+	if as.spawn(supervisor, as.desktop_owner_service(owner)) != .None {
+		if !as.shutdown(supervisor, 3000) {os.exit(6)}
+		return 4
+	}
+	as.desktop_owner_attached(owner, true)
+	f := Fixture{dir = resources.run_fd, mode = mode, released = "release"}
+	// lifetime: f survives the physical join below. An uncertain join exits
+	// without releasing anything the worker can still use.
+	runtime: app.Desktop_Runtime
+	table, ok := jobs.open_elected(owner, &runtime, supervisor, context.allocator, {user = &f, sync = sync_observe})
+	if !ok {
+		as.desktop_owner_stop(owner)
+		if !as.shutdown(supervisor, 3000) {os.exit(6)}
 		return 5
 	}
+	f.stamp = as.desktop_owner_observe(owner)
+	begin := wh.now_ms()
+	for {
+		if _, ready := as.desktop_owner_launch(owner, f.stamp); ready {break}
+		if wh.now_ms() - begin >= 5000 {
+			as.desktop_owner_stop(owner)
+			if !as.shutdown(supervisor, 3000) {os.exit(6)}
+			_ = jobs.destroy(table)
+			return 7
+		}
+		wh.desktop_sleep()
+	}
 	code := journey(table, &f, token, home, mode)
+	as.desktop_owner_stop(owner)
 	jobs.drain(table)
 	joined, released := as.shutdown_reported(supervisor, 3000)
 	if !joined {os.exit(6)}

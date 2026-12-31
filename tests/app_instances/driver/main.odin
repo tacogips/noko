@@ -750,13 +750,19 @@ output_faults_stop_the_steps :: proc(listed: ^instances_screen.Data, settings: ^
 }
 
 run :: proc(args: []string) -> int {
-	if len(args) != 2 {return fail("usage: driver instances|stop|profiles|workers|records|session SCRATCH")}
+	if len(args) < 2 || len(args) > 3 {return fail("usage: driver MODE SCRATCH [DESKTOP_OPTION]")}
+	options := args[0] == "desktop-configure" || args[0] == "desktop-overlap" || args[0] == "desktop-cut" ||
+		args[0] == "desktop-catalog-stop" || args[0] == "desktop-running"
+	if options != (len(args) == 3) {return fail("wrong number of arguments for this driver mode")}
 	home := string(posix.getenv("HOME"))
 	if why := kit.check_home(home, args[1], context.temp_allocator); why != .None {
 		fmt.eprintfln("driver: HOME refused: %v", why)
 		return 1
 	}
 	switch args[0] {
+	case "desktop-configure": return desktop_configure_fixture(home, args[2])
+	case "desktop-overlap", "desktop-cut", "desktop-catalog-stop", "desktop-running": return desktop_case(home, args[1], args[0], args[2])
+	case "desktop-recover", "desktop-reopen": return desktop_case(home, args[1], args[0], "")
 	case "instances": return instances_mode(home)
 	case "stop": return stop_mode(home)
 	case "profiles": return profiles_mode(home)

@@ -53,3 +53,6 @@ ownership and journal absence.
 R is the current revision, or 0 for a new identity. Each verb has help, for example
 `noko instance create --help`, and `noko instance --help` lists all.
 Exit 0 success, 1 failure, 2 usage.
+
+See [Noko on macOS](../../../docs/native-desktop.md) for the matching
+companion installation, the Settings review and recovery after interruption.

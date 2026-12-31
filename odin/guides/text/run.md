@@ -48,3 +48,7 @@ stored output. The app verifies the output against the recorded result and
 redacts it before display. Stop a default run from Runs or stop the selected
 instance session from Instances. Use `noko help instance` for execution history
 and cancellation from the command line.
+
+The macOS Settings screen also opens the exact run of a local job. See
+[Noko on macOS](../../../docs/native-desktop.md) for consent, cancellation
+and interrupted admission.

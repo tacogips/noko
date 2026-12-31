@@ -1,7 +1,6 @@
 # noko workflow
 
-Catalog actions manage registered workflows. File actions never start runs.
-Runs use a private store.
+File actions never start runs. Runs use a private store.
 
 ## Commands
 
@@ -85,9 +84,8 @@ noko workflow status --store "$ROOT" --run-id 1
 
 ## Notes
 
-Agent steps start only with an explicit launch grant, GRANT being `--authorize-launch --claude PATH
---workdir DIR --home DIR [--model NAME]`; each step then has the access it declares, full access by
-default. For `definition`, FENCE is `--expected-version V --expected-revision R`, HEAD is
+Agent steps require GRANT, `--authorize-launch --claude PATH
+--workdir DIR --home DIR [--model NAME]`; steps get their declared access, full by default. For `definition`, FENCE is `--expected-version V --expected-revision R`, HEAD is
 `FENCE (--dry-run | --yes --request-id HEX)`, AUDIT is `[--reason TEXT] [--actor NAME]
 [--actor-kind KIND] [--evidence TEXT]` and EDIT is `[--expected-version V] [--expected-revision R]
 [--history-retention N] [--dry-run] [AUDIT]`; `import` publishes only with `--force`, `prune` also
@@ -104,5 +102,7 @@ only reports; with --dir it writes the converted definitions into that directory
 outside every source folder. It opens no catalog and starts no agent.
 Exit 0 success, 1 failure, 2 usage. See `noko help run`, `noko help session`, `noko help package`.
 
-On macOS, after reporting completion, a workflow can apply due retention
-with standing user or project consent. See `noko help gc` for consent and intervals.
+On macOS, completed runs can apply due retention with standing user
+or project consent. See `noko help gc` for intervals and consent.
+See [Noko on macOS](../../../docs/native-desktop.md) for installation,
+launch review and Timeline.

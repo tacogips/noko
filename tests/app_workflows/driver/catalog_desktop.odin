@@ -16,6 +16,10 @@ import rh "../../../odin/runhost"
 
 import appmodel "../../../odin/appmodel"
 import flows "../../../odin/appscreens/flows"
+import settings "../../../odin/appscreens/settings"
+import timeline "../../../odin/appscreens/timeline"
+import desktopapp "../../../odin/desktopapp"
+import jobs "../../../odin/desktopjobs"
 import appshell "../../../odin/appshell"
 import paint "../../../vendor/emaki/odin/gekko/scene_paint"
 import ui "../../../vendor/emaki/odin/gekko/ui"
@@ -29,6 +33,7 @@ Catalog_Prompt :: struct {
 Catalog_Fixture :: struct {
 	stamp: appmodel.Desktop_Stamp,
 	path: string,
+	target: string,
 	prompts: []Catalog_Prompt,
 	next: int,
 	bad: bool,
@@ -68,7 +73,7 @@ catalog_panel :: proc(user: rawptr, panel: appshell.Author_Panel, a: mem.Allocat
 	return catalog_prompt((^Catalog_Fixture)(user), false, panel.title, panel.text, a)
 }
 
-catalog_click_label :: proc(sh: ^appshell.Shell, title: string) -> bool {
+catalog_click_label :: proc(sh: ^appshell.Shell, title: string, quiet := false) -> bool {
 	_ = appshell.shell_turn({phase = .Live}, sh)
 	pixels, e := appshell.shell_capture(sh, 1000, 740, 1)
 	if e != .None {return false}
@@ -86,7 +91,7 @@ catalog_click_label :: proc(sh: ^appshell.Shell, title: string) -> bool {
 			return true
 		}
 	}
-	fmt.eprintfln("driver: no actionable %s", title)
+	if !quiet {fmt.eprintfln("driver: no actionable %s", title)}
 	return false
 }
 
@@ -290,11 +295,10 @@ catalog_desktop_readback :: proc(home, token, revision, instance: string, want: 
 	return 0
 }
 
-// The integrated driver supplies the real Process runtime and the native view
-// handoff. This journey sends every input and its one approval through Desk.
-catalog_desktop_live_launch :: proc(home: string, runtime: ^appmodel.Desktop_Runtime, adapters: flows.Catalog_Desktop_Adapters) -> int {
-	if runtime == nil || runtime.launch == nil || adapters.open_run == nil {return fail("native launch composition unavailable")}
-	fixture := Catalog_Fixture{}
+// The public Catalog preview and Settings confirmation share the real owner,
+// Source callbacks and installed companion. Timeline observes the saved run.
+catalog_desktop_live_launch :: proc(home: string, wave: bool) -> int {
+	fixture := Catalog_Fixture{target = "bound"}
 	prompts := [?]Catalog_Prompt{
 		{title = "Parameter name", answer = "p"},
 		{title = "Public parameter value", answer = "one=two"},
@@ -302,17 +306,15 @@ catalog_desktop_live_launch :: proc(home: string, runtime: ^appmodel.Desktop_Run
 		{title = "Review inputs", contains = "one=two"},
 		{title = "Review local workflow launch", contains = "Workflow bound"},
 	}
+	single := [?]Catalog_Prompt{{title = "Review local workflow launch", contains = "Workflow wave"}}
 	fixture.prompts = prompts[:]
-	flows.catalog_desktop_bind(adapters)
-	sources := [?]appmodel.Source{flows.SCREEN.source}
-	// lifetime: runtime is owned by caller through worker shutdown; the
-	// fixture owns the prompts used by the offscreen shell on this thread.
-	code, _ := kit.session_run(kit.production(), LIVE, {home = home, desktop = runtime}, sources[:], catalog_desktop_launch_body, &fixture)
-	return code
+	if wave {fixture.target, fixture.prompts = "wave", single[:]}
+	desktopapp.configure()
+	screens := catalog_launch_screens()
+	return kit.desktop_session_run(home, screens[:], LIVE, catalog_desktop_launch_body, &fixture)
 }
 
-catalog_desktop_launch_body :: proc(session: ^kit.Session, user: rawptr) -> int {
-	f := (^Catalog_Fixture)(user)
+catalog_launch_screens :: proc() -> [3]appshell.Screen {
 	screen := flows.SCREEN
 	screen.event = proc(state: rawptr, v: ^appshell.View, e: appshell.Event) -> bool {
 		if e.kind == .Outcome && e.outcome.desktop.state != .None {
@@ -320,19 +322,26 @@ catalog_desktop_launch_body :: proc(session: ^kit.Session, user: rawptr) -> int 
 		}
 		return flows.SCREEN.event(state, v, e)
 	}
-	screens := [?]appshell.Screen{screen}
+	return {screen, settings.SCREEN, timeline.SCREEN}
+}
+
+catalog_desktop_launch_body :: proc(session: ^kit.Session, desktop: ^kit.Desktop_Session) -> int {
+	f := (^Catalog_Fixture)(desktop.user)
+	screens := catalog_launch_screens()
 	desk := appshell.Desk{user = f, author_panel = catalog_panel,
 		pump = proc(_: rawptr, _: int) -> bool {return true}}
 	sh, made := appshell.shell_create(screens[:], session.hub, desk, context.allocator)
 	if !made {return fail("catalog launch shell unavailable")}
 	defer appshell.shell_destroy(sh)
-	if !catalog_wait_row(sh, "bound", 1) || !catalog_click_label(sh, "bound") ||
-	   !catalog_click_label(sh, "Catalog actions") || !catalog_click_label(sh, "Edit inputs") ||
-	   !catalog_click_label(sh, "Add parameter") || !catalog_click_label(sh, "Add allowed dependency") ||
-	   !catalog_action(sh, f, "Review and load inputs", .Completed) ||
-	   !catalog_action(sh, f, "Run", .Pending) ||
-	   !catalog_click_label(sh, "Authorize launch once") {
-		return fail("the displayed input-bound selection could not be authorized")
+	if !catalog_wait_row(sh, f.target, 1) || !catalog_click_label(sh, f.target) ||
+	   !catalog_click_label(sh, "Catalog actions") {return fail("the selected Catalog row was not presented")}
+	if f.target == "bound" &&
+	   (!catalog_click_label(sh, "Edit inputs") || !catalog_click_label(sh, "Add parameter") ||
+	    !catalog_click_label(sh, "Add allowed dependency") ||
+	    !catalog_action(sh, f, "Review and load inputs", .Completed)) {return fail("could not load the exact inputs")}
+	if !catalog_action(sh, f, "Run", .Pending) ||
+	   !catalog_click_label(sh, "Settings") || !catalog_wait_click(sh, "Start local workflow") {
+		return fail("the displayed selection could not be authorized from Settings")
 	}
 	start := time.tick_now()
 	for time.tick_since(start) < WAIT {
@@ -341,9 +350,39 @@ catalog_desktop_launch_body :: proc(session: ^kit.Session, user: rawptr) -> int 
 		if data, ok := appmodel.model_data(&sh.model, flows.SCREEN.source.id, flows.Data); ok && data.desktop.launch == .Completed {
 			ref, valid := data.desktop.timeline.(appmodel.Default_Run)
 			if !valid || ref.number == 0 || f.next != len(f.prompts) {return fail("no confirmed default run reference")}
-			return 0 if emit(struct {run: u64}{ref.number}) else 1
+			if !catalog_wait_click(sh, "Open Timeline") {return fail("Settings run link missing")}
+			return catalog_timeline(sh, desktop, ref.number)
 		}
 		time.sleep(10*time.Millisecond)
 	}
 	return fail("no durable catalog launch receipt")
+}
+
+catalog_wait_click :: proc(sh: ^appshell.Shell, label: string) -> bool {
+	start := time.tick_now()
+	for time.tick_since(start) < WAIT {
+		_ = appshell.shell_turn({phase = .Live}, sh)
+		if catalog_click_label(sh, label, quiet = true) {return true}
+		time.sleep(10*time.Millisecond)
+	}
+	return false
+}
+
+catalog_timeline :: proc(sh: ^appshell.Shell, desktop: ^kit.Desktop_Session, number: u64) -> int {
+	stamp := appmodel.desktop_observe(&desktop.runtime)
+	start := time.tick_now()
+	for time.tick_since(start) < WAIT {
+		_ = appshell.shell_turn({phase = .Live}, sh)
+		if data, ok := appmodel.model_data(&sh.model, timeline.ID, timeline.Data); ok &&
+		   data.run == number && data.instance == {} && data.recorded && data.ending == .Succeeded {
+			for row in jobs.snapshot(desktop.table, stamp) {
+				if row.reaped && !row.blocked && row.wait_status == 0 && row.outcome.state == .Completed &&
+				   row.outcome.run == appmodel.Run_Reference(appmodel.Default_Run{number}) {
+					return 0 if emit(struct {run: u64}{number}) else 1
+				}
+			}
+		}
+		time.sleep(10*time.Millisecond)
+	}
+	return fail("Timeline or the exact child exit did not confirm the Settings launch")
 }
