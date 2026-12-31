@@ -5,11 +5,14 @@ module refill {
   type Input = { op: str, slot: int, key: Key, at: int, value: int, mode: str,
     cost: str, route: int, session: int, teardown: bool, engineId: int,
     lane: str, size: int, width: int, limit: int, tamper: str }
+  type Closure = { key: Key, disposition: str, cause: str }
   type State = {
     lane: str, mode: str, size: int, width: int, limit: int, cap: int,
     source: str, next: int, done: Set[int], dropped: Set[int], slots: List[Slot],
     joined: bool, joinActive: Key, joinRevision: int, outputs: List[int], openedAt: int, openingRoom: int, batch: int,
     head: Head, status: str, reason: str, term: str, reopens: int,
+    lastMs: int, terminalOp: str, terminalReason: str, decisive: Key,
+    closed: List[Closure], uncertain: Set[Key],
     launched: int, pending: int, reported: int, unreported: int, zero: int,
     activeUnits: int, retiredUnits: int, overflow: bool, suffix: Set[Key]
   }
@@ -17,7 +20,9 @@ module refill {
   var inp: Input
 
   pure val maxU64 = 18446744073709551615
+  pure val runEnd = 20000
   pure def low(a: int, b: int): int = if (a < b) a else b
+  pure def later(a: int, b: int): int = if (a < b) b else a
   pure def free(index: int): Slot =
     { index: index, key: noKey, epoch: 0, phase: "empty", engineId: 0, lineUnits: 0, session: "Absent" }
   pure def blank(op: str, at: int): Input =
@@ -29,22 +34,56 @@ module refill {
       source: "empty", next: 0, done: Set(), dropped: Set(), slots: [free(0), free(1)],
       joined: false, joinActive: noKey, joinRevision: 0, outputs: [], openedAt: 0, openingRoom: 0, batch: 0,
       head: emptyHead, status: "Idle", reason: "None", term: "None", reopens: 0,
+      lastMs: 0, terminalOp: "None", terminalReason: "None", decisive: noKey,
+      closed: [], uncertain: Set(),
       launched: 0, pending: 0, reported: 0, unreported: 0, zero: 0,
       activeUnits: 0, retiredUnits: 0, overflow: false, suffix: Set() }
 
   action init = all { s' = fresh, inp' = blank("init", 0) }
   action publishStep(x: State, input: Input): bool = all { s' = x, inp' = input }
   pure def reserve(x: State, e: Row): State =
-    { ...x, head: selectCandidate(x.head, e, "candidate", true), status: "Prepared", reason: "None" }
+    { ...x, head: selectCandidate(x.head, e, "candidate", true), lastMs: later(x.lastMs, e.sample),
+      status: "Prepared", reason: "None" }
   pure def settleRow(kind: str, t: Slot, at: int, cost: str, units: int): Row =
     { ...row(kind, t.key, at), epoch: t.epoch, engineId: t.engineId + 1,
       route: 1, teardown: kind != "Complete",
       usageId: if (cost == "unknown") 0 else t.engineId + 2, cost: cost, units: units }
+  pure def freeze(x: State, cause: str, op: str, why: str, decisive: Key, at: int): State = {
+    // Keep the normalized Stop for the existing differential. The raw
+    // terminal operation and definitive completion key are separate.
+    val q = reserve(x, row(if (op == "Poll") "Poll" else "Stop", noKey, at))
+    val workers = x.slots.foldl([], (a, t) => if (t.phase == "empty") a else {
+      val c = { key: t.key, disposition: if (t.key == decisive) "Failure"
+        else if (t.phase == "reserved") "Unlaunched" else "Uncertain",
+        cause: if (t.key == decisive) cause else "None" }
+      if (a.length() == 0) [c] else if (a[0].key.serial < c.key.serial) a.append(c) else [c, a[0]]
+    })
+    val withSource = if (x.source == "reserved" or x.source == "dispatched")
+      [{ key: sourceKey, disposition: if (x.source == "reserved") "Unlaunched" else "Uncertain",
+        cause: "None" }].concat(workers) else workers
+    val closed = if (x.joined)
+      withSource.append({ key: x.joinActive, disposition: "Unlaunched", cause: "None" }) else withSource
+    { ...q, reason: cause, term: cause, terminalOp: op, terminalReason: why,
+      decisive: decisive, closed: closed,
+      uncertain: closed.foldl(Set(), (a, c) => if (c.disposition == "Uncertain") a.union(Set(c.key)) else a),
+      dropped: workers.foldl(Set(), (a, c) => a.union(Set(c.key.item))) }
+  }
   pure def stop(x: State, cause: str, at: int): State =
-    { ...x, head: selectCandidate(x.head, row("Stop", noKey, at), "candidate", true), status: "Prepared",
-      reason: cause, term: cause,
-      dropped: x.slots.foldl(Set(), (s0, t) =>
-        if (t.phase == "empty") s0 else s0.union(Set(t.key.item))) }
+    freeze(x, cause, "Stop", "Watch_Budget", noKey, at)
+  pure def shortReserve(x: State, at: int): State =
+    freeze(x, "Step_Limit", "Reserve", "None", noKey, at)
+
+  // Structural and engine checks admit the request first. Arbitration
+  // chooses a row before the requested operation can change the prefix.
+  action schedulerStep(proposal: State, input: Input): bool = {
+    val lost = input.mode == "Clock_Lost"
+    val at = if (lost) s.lastMs else input.at
+    val x = if (input.op == "Cancel") freeze(s, "Cancelled", "Stop", "Cancel", noKey, at)
+      else if (lost) freeze(s, "Timeout", "Stop", "Clock_Lost", noKey, at)
+      else if (at < s.lastMs or at >= runEnd) freeze(s, "Timeout", "Poll", "None", noKey, at)
+      else proposal
+    publishStep(x, input)
+  }
   pure def reject(x: State, reason: str): State = { ...x, status: "Refused", reason: reason }
   pure def live(x: State): int = if (x.term != "None") 0
     else x.slots.foldl(0, (a, t) => a + (if (t.phase == "empty") 0 else 1))
@@ -64,14 +103,14 @@ module refill {
             else if (op == "Dispatch") dispatchRow(sourceKey, at, s.head.rev + 1)
             else row("Complete", sourceKey, at)
     val x = if (op == "Reserve" and s.mode == "Window" and schedulerRoom(s) < s.size + 2)
-      stop(s, "Step_Limit", at)
+      shortReserve(s, at)
       else { ...reserve(s, e), source: if (op == "Reserve") "reserved"
         else if (op == "Dispatch") "dispatched" else "done" }
     all {
       s.lane != "none", s.term == "None",
       (op == "Reserve" and s.source == "empty") or
         (op == "Dispatch" and s.source == "reserved") or (op == "Complete" and s.source == "dispatched"),
-      publishStep(x, { ...blank(op, at), key: sourceKey })
+      schedulerStep(x, { ...blank(op, at), key: sourceKey })
     }
   }
 
@@ -84,7 +123,7 @@ module refill {
     val t = { ...free(idx), key: key, phase: "reserved", engineId: 1 }
     val x = if (live(s) == s.width or (short and live(s) > 0))
       { ...s, status: "Idle", reason: "None" }
-      else if (short) stop(s, "Step_Limit", at)
+      else if (short) shortReserve(s, at)
       else if (debit(s.head, s.limit, s.cap, "Reserve", 1) != "Applied")
         { ...stop(s, "Step_Limit", at), reason: "Root_Limit" }
       else {
@@ -96,7 +135,7 @@ module refill {
       }
     all {
       s.term == "None", s.source == "done", s.next < s.size,
-      publishStep(x, { ...blank("Reserve", at), slot: idx, key: key })
+      schedulerStep(x, { ...blank("Reserve", at), slot: idx, key: key })
     }
   }
 
@@ -110,7 +149,7 @@ module refill {
     all {
       s.term == "None",
       (op == "Dispatch" and t.phase == "reserved") or (op == "Start" and t.phase == "dispatched"),
-      publishStep({ ...q, slots: s.slots.replaceAt(idx, { ...t, epoch: epoch,
+      schedulerStep({ ...q, slots: s.slots.replaceAt(idx, { ...t, epoch: epoch,
         phase: if (start) "started" else "dispatched", engineId: e.engineId }),
         launched: s.launched + (if (start) 1 else 0), pending: s.pending + (if (start) 1 else 0) },
         { ...blank(op, at), key: t.key, slot: idx })
@@ -155,12 +194,17 @@ module refill {
           activeUnits: s.activeUnits - t.lineUnits,
           overflow: not(fits(s.retiredUnits + t.lineUnits + unitsIn(e), s.activeUnits - t.lineUnits)) }
       }
+    val input = { ...blank("Complete", at), slot: idx, key: t.key, value: units, cost: cost,
+      route: e.route, session: e.session, teardown: e.teardown, engineId: e.engineId, tamper: tamper }
+    val lineAt = s.head.rows.foldl(0, (last, old) =>
+      if (old.key.serial == t.key.serial and old.engineId > 0) later(last, old.sample) else last)
     all {
       s.term == "None",
       t.phase == "started",
       countKey(s.head, "Nudge", t.key) == countKey(s.head, "Nudge_Result", t.key),
-      publishStep(x, { ...blank("Complete", at), slot: idx, key: t.key, value: units, cost: cost,
-        route: e.route, session: e.session, teardown: e.teardown, engineId: e.engineId, tamper: tamper })
+      if (at < lineAt or at >= runEnd)
+        publishStep({ ...reject(s, if (at < lineAt) "Clock" else "Deadline"), status: "Latched" }, input)
+      else schedulerStep(x, input)
     }
   }
 
@@ -175,7 +219,7 @@ module refill {
     all {
       s.term == "None", t.phase == "started", t.session == "Absent",
       s.head.rows.foldl(true, (ok, old) => ok and old.sample <= at),
-      publishStep({ ...q, slots: s.slots.replaceAt(idx,
+      schedulerStep({ ...q, slots: s.slots.replaceAt(idx,
         { ...t, engineId: e.engineId, session: "Live_Conversational" }) },
         { ...blank("Heartbeat", at), key: t.key, slot: idx, engineId: e.engineId, route: 1, session: 1 })
     }
@@ -189,7 +233,7 @@ module refill {
       else stop(s, "Step_Limit", at)
     all {
       s.term == "None", s.head.n == 0, t.phase == "started", t.session == "Live_Conversational",
-      publishStep({ ...x, reason: verdict, slots: x.slots.replaceAt(idx,
+      schedulerStep({ ...x, reason: verdict, slots: x.slots.replaceAt(idx,
         { ...t, engineId: t.engineId + (if (verdict == "Applied") 1 else 0) }) },
         { ...blank("Tick", at), slot: idx, key: t.key, mode: "Nudge" })
     }
@@ -202,7 +246,7 @@ module refill {
     all {
       s.term == "None", s.slots[idx].phase == "started",
       countKey(s.head, "Nudge", t.key) == 1, countKey(s.head, "Nudge_Result", t.key) == 0,
-      publishStep({ ...q, slots: s.slots.replaceAt(idx, { ...t, engineId: e.engineId }) },
+      schedulerStep({ ...q, slots: s.slots.replaceAt(idx, { ...t, engineId: e.engineId }) },
         { ...blank("Nudge_Result", at), slot: idx, key: t.key, mode: "Delivered" })
     }
   }
@@ -215,7 +259,7 @@ module refill {
       t.key.attempt == 1,
       (mode == "Rerun" and t.session == "Absent") or
         (mode == "Handover" and t.session == "Live_Conversational" and countKey(s.head, "Nudge_Result", t.key) == 1),
-      publishStep({ ...q, slots: s.slots.replaceAt(idx, { ...t, phase: mode, engineId: t.engineId + 1 }) },
+      schedulerStep({ ...q, slots: s.slots.replaceAt(idx, { ...t, phase: mode, engineId: t.engineId + 1 }) },
         { ...blank("Tick", at), slot: idx, key: t.key, mode: mode })
     }
   }
@@ -225,17 +269,19 @@ module refill {
     val verdict = debit(s.head, s.limit, s.cap, "Replace_Reserve", 1)
     val e = settleRow(if (verdict == "Applied") "Replace_Reserve" else "Watch_Meta", t, at, cost, units)
     val base = closedCost(reserve(s, e), e)
-    val q = { ...base, activeUnits: s.activeUnits + unitsIn(e),
+    val q = { ...base, slots: s.slots.replaceAt(idx, { ...t, engineId: e.usageId }),
+      activeUnits: s.activeUnits + unitsIn(e),
       overflow: not(fits(s.retiredUnits, s.activeUnits + unitsIn(e))) }
     val x = if (verdict == "Applied")
       { ...q, slots: s.slots.replaceAt(idx, { ...free(idx), key: workerKey(t.key.item, 2),
         phase: "reserved", engineId: e.usageId, lineUnits: t.lineUnits + unitsIn(e) }) }
-      else stop(q, if (verdict == "Restart_Cap") "Timeout" else "Step_Limit", at)
+      else if (verdict == "Restart_Cap") freeze(q, "Timeout", "Complete", "None", t.key, at)
+      else stop(q, "Step_Limit", at)
     all {
       s.term == "None",
       t.phase == "Rerun" or t.phase == "Handover", fits(t.lineUnits, unitsIn(e)),
       pairMatches(e, pairedUsage(e, "none")),
-      publishStep({ ...x, reason: verdict },
+      schedulerStep({ ...x, reason: verdict },
         { ...blank("Stop_Confirmed", at), slot: idx, key: t.key, mode: t.phase, cost: cost, value: units,
           route: e.route, session: e.session, teardown: e.teardown, engineId: e.engineId })
     }
@@ -246,6 +292,7 @@ module refill {
   action join(at: int): bool = {
     val key = joinKey(s)
     val x = if (s.joined or not(allDone(s))) { ...s, status: "Idle", reason: "None" }
+      else if (s.mode == "Normal" and schedulerRoom(s) == 0) shortReserve(s, at)
       else if (debit(s.head, s.limit, s.cap, "Reserve", 1) != "Applied")
         stop(s, "Step_Limit", at)
       else {
@@ -256,13 +303,19 @@ module refill {
     all {
       s.source == "done", s.term == "None",
       (s.next == s.size or live(s) == s.width),
-      publishStep(x, { ...blank("Join", at), key: key })
+      schedulerStep(x, { ...blank("Join", at), key: key })
     }
   }
 
   action cancel(at: int): bool = all {
     s.term == "None", s.source == "done",
-    publishStep(stop(s, "Cancelled", at), blank("Cancel", at))
+    schedulerStep(s, blank("Cancel", at))
+  }
+
+  action poll(at: int, lost: bool, cancelled: bool): bool = all {
+    s.term == "None", s.source == "done",
+    schedulerStep({ ...s, status: "Idle", reason: "None" },
+      { ...blank(if (cancelled) "Cancel" else "Poll", at), mode: if (lost) "Clock_Lost" else "none" })
   }
 
   pure def historySum(h: Head): int = h.rows.foldl(0, (a, e) => a + unitsIn(e))
@@ -301,12 +354,14 @@ module refill {
     val rotate = q.term == "None" and q.joinActive != noKey
     val key = { ...q.joinActive, attempt: q.joinActive.attempt + 1 }
     val x = if (rotate) {
-      val h = selectCandidate(q.head, row("Recover", key, at), "candidate", true)
-      { ...q, head: h, joinActive: key, joinRevision: h.rev }
+      val next = reserve(q, row("Recover", key, at))
+      { ...next, joinActive: key, joinRevision: next.head.rev }
     } else q
+    val input = blank("Reopen", at)
+    val reopened = { ...x, reopens: s.reopens + 1, status: "Reopened", reason: "None" }
     all {
       s.reopens < 2, live(s) == 0,
-      publishStep({ ...x, reopens: s.reopens + 1, status: "Reopened", reason: "None" }, blank("Reopen", at))
+      if (rotate) schedulerStep(reopened, input) else publishStep(reopened, input)
     }
   }
 
@@ -326,6 +381,92 @@ module refill {
   }
 
   action idle: bool = publishStep(s, blank("Stutter", 0))
+
+  action frozenScheduler(input: Input): bool = all {
+    s.term != "None",
+    publishStep({ ...s, status: "Frozen", reason: "None" }, input)
+  }
+
+  pure def latestSample(rows: List[Row]): int =
+    rows.foldl(0, (a, e) => later(a, e.sample))
+  pure def lineRevision(h: Head, serial: int): int =
+    h.rows.foldl(1, (rev, e) => if (e.key.serial != serial) rev
+      else later(rev, later(e.engineId, e.usageId)))
+
+  // Derive closure in serial order from the selected history, independently
+  // of the slot iteration used to freeze. Dispatch alone makes a worker
+  // uncertain. The decisive completion closes definitively after metadata.
+  pure def closedKey(x: State, k: Key): Closure =
+    { key: k, disposition: if (k == x.decisive) "Failure"
+      else if (countKey(x.head, "Dispatch", k) == 1) "Uncertain" else "Unlaunched",
+      cause: if (k == x.decisive) "Timeout" else "None" }
+  pure def historyClosed(x: State): List[Closure] = {
+    val active = historyLive(x.head)
+    val sourceClosure = if (countKey(x.head, "Reserve", sourceKey) == 1 and
+      countKey(x.head, "Complete", sourceKey) == 0) [closedKey(x, sourceKey)] else []
+    val workers = range(0, x.next).foldl(sourceClosure, (a, item) =>
+      if (active.contains(workerKey(item, 1))) a.append(closedKey(x, workerKey(item, 1)))
+      else if (active.contains(workerKey(item, 2))) a.append(closedKey(x, workerKey(item, 2))) else a)
+    val joinReservation = selectedJoin(x.head, joinKey(x))
+    if (joinReservation != noKey) workers.append(closedKey(x, joinReservation)) else workers
+  }
+  def terminalSafe =
+    if (s.term == "None")
+      s.closed == [] and s.uncertain == Set() and s.decisive == noKey and
+        s.terminalOp == "None" and s.terminalReason == "None"
+    else and {
+      s.closed == historyClosed(s),
+      s.uncertain == s.closed.foldl(Set(), (a, c) =>
+        if (c.disposition == "Uncertain") a.union(Set(c.key)) else a),
+      if (s.terminalOp == "Complete" and s.head.rev >= 2) and {
+        s.term == "Timeout", s.decisive != noKey,
+        s.head.rows[s.head.rev - 2].kind == "Watch_Meta",
+        s.head.rows[s.head.rev - 2].key == s.decisive,
+        s.head.rows[s.head.rev - 2].usageId > 0,
+        s.head.rows[s.head.rev - 2].teardown,
+        s.head.rows[s.head.rev - 1] == row("Stop", noKey, s.head.rows[s.head.rev - 2].sample),
+        s.closed.foldl(false, (a, c) => a or
+          (c.key == s.decisive and c.disposition == "Failure" and c.cause == "Timeout")),
+      } else s.terminalOp != "Complete",
+      s.terminalOp != "Complete" implies s.decisive == noKey,
+    }
+
+  // Compare an arbitration winner with the prefix preceding its selected
+  // row. On an unselected request that prefix is still the entire head.
+  def prioritySafe = {
+    val cancelled = inp.op == "Cancel"
+    val lost = inp.mode == "Clock_Lost"
+    val won = s.terminalOp == "Poll" or s.terminalReason == "Clock_Lost" or s.terminalReason == "Cancel"
+    val checked = Set("Reserve", "Join", "Dispatch", "Start", "Heartbeat", "Tick",
+      "Nudge_Result", "Stop_Confirmed", "Poll", "Cancel").contains(inp.op) or
+      (inp.op == "Complete" and (inp.slot >= 0 or inp.key == sourceKey)) or
+      (inp.op == "Reopen" and won and s.status == "Prepared")
+    if (not(checked) or s.status == "Frozen") true
+    else {
+      val before = if (won) s.head.rows.slice(0, s.head.rev - 1) else s.head.rows
+      // For a selected ordinary row including the input sample in the
+      // maximum cannot make that input look regressed.
+      val high = latestSample(before)
+      val lineAt = before.foldl(0, (a, e) =>
+        if (e.key.serial == inp.key.serial and e.engineId > 0) later(a, e.sample) else a)
+      val engineRefusal = inp.op == "Complete" and inp.slot >= 0 and (inp.at < lineAt or inp.at >= runEnd)
+      if (engineRefusal)
+        not(won) and s.term == "None" and s.status == "Latched" and
+          s.reason == (if (inp.at < lineAt) "Clock" else "Deadline")
+      else if (cancelled or lost or inp.at < high or inp.at >= runEnd) and {
+        won, s.status == "Prepared", s.lastMs == later(high, if (lost) high else inp.at),
+        s.term == (if (cancelled) "Cancelled" else "Timeout"),
+        s.terminalOp == (if (cancelled or lost) "Stop" else "Poll"),
+        s.terminalReason == (if (cancelled) "Cancel" else if (lost) "Clock_Lost" else "None"),
+        if (won and s.head.rev > 0)
+          s.head.rows[s.head.rev - 1] == row(s.terminalOp, noKey, if (lost) high else inp.at)
+        else false,
+        s.head.i == before.foldl(0, (a, e) => a + e.issuedCount),
+        s.head.n == before.foldl(0, (a, e) => a + (if (e.kind == "Nudge") 1 else 0)),
+        s.head.r == before.foldl(0, (a, e) => a + (if (e.kind == "Replace_Reserve") 1 else 0)),
+      } else not(won)
+    }
+  }
 
   def safe = and {
     account(s.head, s.limit, s.cap),
@@ -370,6 +511,14 @@ module refill {
       (e.usageId == 0 or (e.engineId + 1 == e.usageId and e.route == 1 and e.session == 0)) and
       (e.kind != "Replace_Reserve" or (e.usageId > 0 and e.teardown)) and
       (e.usageId == 0 or countKey(s.head, "Start", e.key) == 1)),
+    s.lastMs == latestSample(s.head.rows), prioritySafe, terminalSafe,
+    s.slots.foldl(true, (ok, t) => ok and
+      (t.phase == "empty" or t.engineId == lineRevision(s.head, t.key.serial))),
+    if (s.joined and s.joinRevision > 0)
+      countKey(s.head, "Dispatch", s.joinActive) == 0 and s.head.rows[s.joinRevision - 1].epoch == 0
+    else not(s.joined),
+    s.suffix.forall(k => s.uncertain.contains(k) and
+      countKey(s.head, "Nudge", k) == countKey(s.head, "Nudge_Result", k)),
   }
 
   def partial = s.head.i == 4 and s.limit == 4 and s.next == 3 and
@@ -405,8 +554,7 @@ module refill {
 
   def initialWorkers = low(s.width, s.size)
   def initialReady = countKind(s.head, "Start") >= initialWorkers
-  pure def later(a: int, b: int): int = if (a < b) b else a
-  def latest = s.head.rows.foldl(0, (a, e) => later(a, e.sample))
+  def latest = s.lastMs
   action sourceStep = any {
     source("Reserve", 1), source("Dispatch", 2), source("Complete", 3),
   }
@@ -683,4 +831,154 @@ module refill {
     .expect(safe and s.status == "Invalid" and s.reason == "Usage_Overflow" and s.activeUnits == maxU64)
   run Pair_aggregate_overflow_run = line.then(complete(1, "reported", 1, 2010))
     .expect(safe and s.overflow and s.activeUnits == maxU64 and s.retiredUnits == 1)
+
+  // Source-derived priority probes. Keep the original fixed samples above
+  // and give each competing decision a separate monotone prefix.
+  def clockPoll(raw: int, high: int): bool =
+    safe and s.term == "Timeout" and s.terminalOp == "Poll" and
+      inp.at == raw and s.lastMs == high and s.head.rows[s.head.rev - 1] == row("Poll", noKey, raw)
+  action fullNudge = begin("Join", "Window", 3, 2, 5).then(both)
+    .then(openSession(0, 10).expect(safe)).then(nudge(0, 2006).expect(safe))
+  action fullRegression = fullNudge.then(issue(11))
+    .expect(clockPoll(11, 2006) and s.head.rev == 12 and s.head.i == 3 and
+      s.head.n == 1 and s.head.r == 0 and s.next == 2 and
+      s.uncertain == Set(workerKey(0, 1), workerKey(1, 1)) and s.dropped == Set(0, 1))
+  run Refill_full_regression_run = fullRegression
+  run Refill_full_monotone_run = fullNudge.then(issue(2006))
+    .expect(safe and s.status == "Idle" and s.head.rev == 11 and s.next == 2 and s.term == "None")
+  run Refill_full_frozen_tail_run = fullRegression
+    .then(frozenScheduler({ ...blank("Nudge_Result", 2007), slot: 0, key: workerKey(0, 1), mode: "Delivered" }))
+    .expect(safe and s.status == "Frozen" and s.head.rev == 12 and s.slots[0].engineId == 5)
+    .then(frozenScheduler({ ...blank("Complete", 2010), slot: 1, key: workerKey(1, 1),
+      route: 1, engineId: 4, cost: "reported" }))
+    .expect(safe and s.status == "Frozen" and s.head.rev == 12 and s.done == Set() and s.pending == 2)
+    .then(frozenScheduler({ ...blank("Reserve", 11), slot: 1, key: workerKey(2, 1) }))
+    .expect(safe and s.status == "Frozen" and s.head.rev == 12 and s.lastMs == 2006 and
+      not(s.joined) and s.uncertain == Set(workerKey(0, 1), workerKey(1, 1)))
+
+  action afterSibling = fullNudge.then(complete(1, "reported", 0, 2010).expect(safe))
+  run Refill_room_regression_run = afterSibling.then(issue(11))
+    .expect(clockPoll(11, 2010) and s.next == 2 and s.head.i == 3 and s.head.n == 1 and
+      s.done == Set(1) and s.uncertain == Set(workerKey(0, 1)))
+  run Refill_room_monotone_run = afterSibling.then(issue(2010))
+    .expect(safe and s.next == 3 and s.head.i == 4 and s.head.n == 1 and
+      s.slots[1].key == workerKey(2, 1) and s.slots[1].epoch == 0)
+
+  action widthOneAfterCompletion = begin("Join", "Window", 2, 1, 4).then(seed).then(first).then(aDone)
+  run Refill_width_one_regression_run = widthOneAfterCompletion.then(issue(11))
+    .expect(clockPoll(11, 2010) and s.next == 1 and s.head.i == 2 and s.closed == [])
+  run Refill_width_one_monotone_run = widthOneAfterCompletion.then(issue(2010))
+    .expect(safe and s.next == 2 and s.head.i == 3 and s.slots[0].key == workerKey(1, 1))
+
+  run Refill_receipt_regression_run = afterSibling.then(receipt(0, 2007))
+    .expect(clockPoll(2007, 2010) and s.slots[0].engineId == 5 and s.head.n == 1 and
+      countKind(s.head, "Nudge_Result") == 0 and s.uncertain == Set(workerKey(0, 1)))
+  run Refill_receipt_monotone_run = afterSibling.then(receipt(0, 2010))
+    .expect(safe and s.slots[0].engineId == 6 and s.head.n == 1 and countKind(s.head, "Nudge_Result") == 1)
+
+  action capAfterNudge = begin("Cap", "Normal", 2, 2, 6).then(both)
+    .then(openSession(1, 10).expect(safe)).then(nudge(1, 2009).expect(safe))
+  run Refill_stall_regression_run = capAfterNudge.then(stall(0, "Rerun", 2006))
+    .expect(clockPoll(2006, 2009) and s.slots[0].phase == "started" and
+      s.slots[0].engineId == 3 and s.head.r == 0 and s.uncertain.size() == 2)
+  run Refill_stall_monotone_run = capAfterNudge.then(stall(0, "Rerun", 2009))
+    .expect(safe and s.slots[0].phase == "Rerun" and s.slots[0].engineId == 4 and s.head.r == 0)
+    .then(receipt(1, 2010).expect(safe)).then(stall(1, "Handover", 4010).expect(safe))
+    .then(replace(0, 4011)).expect(safe and s.head.r == 1)
+    .then(replace(1, 4011)).expect(safe and s.reason == "Restart_Cap" and s.term == "Timeout")
+
+  action overflowAfterUnknown = begin("Overflow", "Normal", 2, 2, 4).then(both)
+    .then(complete(0, "unknown", 0, 11)).expect(safe and s.pending == 2 and s.done == Set(0))
+  run Refill_overflow_regression_run = overflowAfterUnknown.then(complete(1, "reported", maxU64, 10))
+    .expect(clockPoll(10, 11) and s.pending == 2 and s.reported == 0 and s.retiredUnits == 0 and
+      s.uncertain == Set(workerKey(1, 1)))
+  run Refill_overflow_monotone_run = overflowAfterUnknown.then(complete(1, "reported", maxU64, 11))
+    .expect(safe and s.retiredUnits == maxU64 and s.pending == 1 and s.reported == 1 and not(s.overflow))
+
+  action lineAfterSibling = begin("Line", "Normal", 2, 2, 6).then(both)
+    .then(stall(0, "Rerun", 2006).expect(safe)).then(replaceCost(0, 2007, "reported", maxU64).expect(safe))
+    .then(complete(1, "reported", 1, 2010).expect(safe))
+  // Preserve the combined overflow input as a differential obligation.
+  // The native fold must retire the Unlaunched lineage and its checked
+  // addition can refuse the proposed Poll. The zero-cost companion
+  // reaches the same scheduler decision without that retirement conflict.
+  run Refill_redispatch_regression_run = lineAfterSibling.then(worker("Dispatch", 0, 2008))
+    .expect(clockPoll(2008, 2010) and s.slots[0].engineId == 6 and s.slots[0].epoch == 0 and
+      s.head.r == 1 and s.overflow and s.activeUnits == maxU64 and s.retiredUnits == 1 and s.uncertain == Set() and
+      s.closed == [{ key: workerKey(0, 2), disposition: "Unlaunched", cause: "None" }])
+  run Refill_redispatch_without_overflow_run = begin("Line", "Normal", 2, 2, 6).then(both)
+    .then(stall(0, "Rerun", 2006).expect(safe)).then(replace(0, 2007).expect(safe))
+    .then(complete(1, "reported", 1, 2010).expect(safe)).then(worker("Dispatch", 0, 2008))
+    .expect(clockPoll(2008, 2010) and s.slots[0].engineId == 6 and s.slots[0].epoch == 0 and
+      s.head.r == 1 and not(s.overflow) and s.activeUnits == 0 and s.retiredUnits == 1 and
+      s.uncertain == Set() and s.closed == [{ key: workerKey(0, 2), disposition: "Unlaunched", cause: "None" }])
+  run Refill_redispatch_monotone_run = lineAfterSibling.then(worker("Dispatch", 0, 2010))
+    .expect(safe and s.slots[0].phase == "dispatched" and s.slots[0].engineId == 7 and
+      s.slots[0].epoch == s.head.rev and s.head.r == 1 and s.launched == 2)
+    .then(worker("Start", 0, 2011)).expect(safe and s.slots[0].engineId == 8 and s.launched == 3)
+    .then(complete(0, "reported", 1, 2011))
+    .expect(safe and s.status == "Invalid" and s.reason == "Usage_Overflow" and s.overflow)
+
+  run Refill_cancel_clock_loss_run = fullNudge.then(poll(11, true, true))
+    .expect(safe and s.term == "Cancelled" and s.terminalOp == "Stop" and s.terminalReason == "Cancel" and
+      inp.at == 11 and s.lastMs == 2006 and s.head.rows[11] == row("Stop", noKey, 2006))
+  run Refill_clock_loss_run = fullNudge.then(poll(11, true, false))
+    .expect(safe and s.term == "Timeout" and s.terminalOp == "Stop" and s.terminalReason == "Clock_Lost" and
+      inp.at == 11 and s.lastMs == 2006 and s.head.rows[11] == row("Stop", noKey, 2006))
+  run Refill_root_equality_run = fullNudge.then(issue(runEnd - 1))
+    .expect(safe and s.status == "Idle" and s.lastMs == 2006)
+    .then(issue(runEnd)).expect(clockPoll(runEnd, runEnd) and s.next == 2 and s.head.i == 3 and s.uncertain.size() == 2)
+  run Refill_engine_clock_refusal_run = fullNudge.then(receipt(0, 2007).expect(safe))
+    .then(complete(0, "reported", 7, 2006))
+    .expect(safe and s.status == "Latched" and s.reason == "Clock" and s.term == "None" and
+      s.lastMs == 2007 and s.head.rev == 12 and s.pending == 2 and s.slots[0].engineId == 6)
+
+  action capExhausted = begin("Cap", "Normal", 2, 2, 5).then(both)
+    .then(openSession(1, 10).expect(safe)).then(stall(0, "Rerun", 2006).expect(safe))
+    .then(nudge(1, 2009).expect(safe)).then(receipt(1, 2010).expect(safe))
+    .then(stall(1, "Handover", 4010).expect(safe))
+  def capClosure(winner: int, loser: int): bool = {
+    val unlaunched = { key: workerKey(winner, 2), disposition: "Unlaunched", cause: "None" }
+    val failed = { key: workerKey(loser, 1), disposition: "Failure", cause: "Timeout" }
+    safe and room(s.head, s.limit) == 0 and s.reason == "Restart_Cap" and
+      s.terminalOp == "Complete" and s.decisive == failed.key and s.head.rev == 17 and
+      s.head.rows[15].key == failed.key and s.head.rows[15].cost == "absent" and
+      s.head.rows[15].engineId == (if (loser == 0) 5 else 8) and
+      s.closed == (if (winner == 0) [unlaunched, failed] else [failed, unlaunched]) and
+      s.uncertain == Set() and s.pending == 0 and s.unreported == 2 and s.head.r == 1
+  }
+  run Refill_cap_rerun_closure_run = capExhausted.then(replace(0, 4011))
+    .expect(safe and room(s.head, s.limit) == 0 and s.term == "None" and s.slots[0].epoch == 0)
+    .then(replace(1, 4011)).expect(capClosure(0, 1))
+  run Refill_cap_handover_closure_run = capExhausted.then(replace(1, 4011))
+    .expect(safe and room(s.head, s.limit) == 0 and s.term == "None" and s.slots[1].epoch == 0)
+    .then(replace(0, 4011)).expect(capClosure(1, 0))
+
+  run Refill_single_window_join_run = begin("Join", "Window", 1, 1, 3).then(seed).then(first).then(aDone)
+    .then(join(2011)).expect(safe and s.joined and s.head.i == 3 and s.outputs == [0])
+    .then(join(2011)).expect(safe and s.status == "Idle" and s.joinRevision == s.head.rev)
+
+  // Directed only. Retain the small exhaustive graph and leave physical
+  // dispatch, sink bytes, cache validation and invalid helper inputs to
+  // the native maximum-drain controls.
+  action drainSibling = issue(latest + 1).then(worker("Dispatch", 1, latest + 1))
+    .then(worker("Start", 1, latest + 1))
+    .then(complete(1, "reported", s.slots[1].key.item, latest + 1))
+    .expect(safe and s.slots[0].key == workerKey(0, 1) and s.slots[0].phase == "started" and s.pending == 1)
+  action maximumDrain(mode: str, size: int): bool = {
+    val siblings = size - 1
+    begin("Drain", mode, size, 2, size + 2).then(seed).then(first)
+      .then(siblings.reps(_ => drainSibling))
+      .then(complete(0, "reported", 0, latest + 1)).expect(safe and allDone(s))
+      .then(join(latest + 1)).expect(safe and s.joinActive == joinKey(s) and s.head.i == size + 2)
+      .then(reopen(latest + 1)).expect(safe and s.joinActive.attempt == 2 and s.joinRevision == s.head.rev)
+      .then(reopen(latest + 1)).expect(safe and s.joinActive.attempt == 3 and s.joinRevision == s.head.rev and
+        s.joinActive.serial == size + 2 and s.head.i == size + 2 and s.head.n == 0 and s.head.r == 0 and
+        s.launched == size and s.reported == size and s.zero == 1 and s.pending == 0 and s.unreported == 0 and
+        s.outputs == range(0, size) and s.uncertain == Set())
+  }
+  run Refill_static_maximum_drain_run = maximumDrain("Normal", 8)
+    .expect(safe and s.retiredUnits == 28)
+  run Refill_window_maximum_drain_run = maximumDrain("Window", 254)
+    .expect(safe and s.retiredUnits == 32131)
 }
