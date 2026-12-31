@@ -5,6 +5,7 @@ package deliverylocal
 
 import "core:compress/deflate"
 import "core:hash"
+import "core:mem"
 import "core:testing"
 import dd ".."
 
@@ -52,9 +53,10 @@ progress_test_le32 :: proc(out: []u8, word: u32) {
 }
 
 @(private = "file")
-progress_test_library_image :: proc(out: []u8, name: string, command_size: int) -> []u8 {
+progress_test_library_image :: proc(t: ^testing.T, out: []u8, name: string, command_size: int) -> []u8 {
 	base := PROGRESS_MACH
-	bytes := transmute([]u8)base[:]
+	bytes := mem.slice_to_bytes(base[:])
+	if !testing.expect_value(t, len(bytes), 108) do return nil
 	copy(out[:88], bytes[:88])
 	copy(out[88+command_size:], bytes[88:])
 	progress_test_le32(out[16:], 4)
@@ -70,11 +72,12 @@ progress_test_library_image :: proc(out: []u8, name: string, command_size: int) 
 @(test)
 read_progress_image_sequence_and_nested_veto :: proc(t: ^testing.T) {
 	program := PROGRESS_MACH
-	bytes := transmute([]u8)program[:]
+	bytes := mem.slice_to_bytes(program[:])
+	if !testing.expect_value(t, len(bytes), 108) do return
 	trace: Progress_Trace
 	ok, err := release_valid_image_checked(bytes, progress_test_binding(&trace))
 	testing.expect(t, ok && err == .None && release_valid_image(bytes))
-	expected := [?]u64{
+	expected := [19]u64{
 		1, 0, 1, 0, 1, 0, 1, 0, 0, // Packaging header, commands and exit.
 		1, 0, 1, 0, 1, 1, 0, 0, 1, 0, // Local header, commands and dyld path.
 	}
@@ -92,7 +95,8 @@ read_progress_image_sequence_and_nested_veto :: proc(t: ^testing.T) {
 @(test)
 read_progress_image_invalid_inputs_and_local_failure :: proc(t: ^testing.T) {
 	program := PROGRESS_MACH
-	bytes := transmute([]u8)program[:]
+	bytes := mem.slice_to_bytes(program[:])
+	if !testing.expect_value(t, len(bytes), 108) do return
 	trace: Progress_Trace
 	for progress in ([?]Read_Progress{{}, {data = &trace}, {tick = progress_test_tick}}) {
 		ok, err := release_valid_image_checked(bytes, progress)
@@ -127,6 +131,7 @@ read_progress_image_invalid_inputs_and_local_failure :: proc(t: ^testing.T) {
 	for end in 0..=len(bytes) {
 		trace = {}
 		ok, err = release_valid_image_checked(bytes[:end], progress_test_binding(&trace))
+		testing.expect_value(t, ok, end == 108)
 		testing.expect_value(t, ok, release_valid_image(bytes[:end]))
 		testing.expect_value(t, err, ok ? dd.Error.None : dd.Error.Image)
 	}
@@ -140,10 +145,12 @@ read_progress_image_padding_cut :: proc(t: ^testing.T) {
 	out, allocated := make([]u8, 108+COMMAND_SIZE)
 	if !testing.expect(t, allocated == nil) do return
 	defer delete(out)
-	bytes := progress_test_library_image(out, "/usr/lib/x", COMMAND_SIZE)
+	bytes := progress_test_library_image(t, out, "/usr/lib/x", COMMAND_SIZE)
+	if !testing.expect_value(t, len(bytes), 16_777_388) do return
 	trace: Progress_Trace
 	ok, err := release_valid_image_checked(bytes, progress_test_binding(&trace))
-	if !testing.expect(t, ok && err == .None && release_valid_image(bytes) && trace.count < len(trace.events)) do return
+	if !testing.expect(t, ok && err == .None && release_valid_image(bytes)) do return
+	if !testing.expect_value(t, trace.count, 63) do return
 	forced := 0
 	for event, i in trace.events[:trace.count] {
 		if event.force {
@@ -152,7 +159,8 @@ read_progress_image_padding_cut :: proc(t: ^testing.T) {
 			forced = i+1
 		}
 	}
-	if !testing.expect(t, forced > 31 && forced+2 < trace.count) do return
+	// The path entry follows 24 earlier ticks. Sixteen byte blocks add 32 ticks.
+	if !testing.expect_value(t, forced, 56) do return
 	for i in forced-32..<forced {
 		testing.expect_value(t, trace.events[i].units, i % 2 == (forced-32) % 2 ? u64(1) : u64(0))
 	}
@@ -176,22 +184,25 @@ read_progress_image_component_cut_and_path_parity :: proc(t: ^testing.T) {
 	name: [519]u8
 	at := copy(name[:], "/usr/lib")
 	for _ in 0..<255 do at += copy(name[at:], "/x")
+	if !testing.expect_value(t, at, 519) do return
 
 	// At 256 and 257 components, the packaging pass uses two component
 	// blocks in both cases. Delivery's stricter pass adds its second block
 	// only at 257 because it starts after the leading slash.
 	trace: Progress_Trace
-	bytes := progress_test_library_image(out[:], string(name[:at-2]), 1024)
+	bytes := progress_test_library_image(t, out[:], string(name[:at-2]), 1024)
+	if !testing.expect_value(t, len(bytes), 1132) do return
 	ok, err := release_valid_image_checked(bytes, progress_test_binding(&trace))
-	testing.expect(t, ok && err == .None)
-	short_count := trace.count
+	testing.expect(t, ok && err == .None && release_valid_image(bytes))
+	testing.expect_value(t, trace.count, 33)
 	out = {}
-	bytes = progress_test_library_image(out[:], string(name[:at]), 1024)
+	bytes = progress_test_library_image(t, out[:], string(name[:at]), 1024)
+	if !testing.expect_value(t, len(bytes), 1132) do return
 	trace = {}
 	ok, err = release_valid_image_checked(bytes, progress_test_binding(&trace))
 	testing.expect(t, ok && err == .None && release_valid_image(bytes))
-	if !testing.expect_value(t, trace.count, short_count+2) do return
-	second_block := trace.count-4
+	if !testing.expect_value(t, trace.count, 35) do return
+	second_block :: 31
 	trace = {deny_at = second_block, deny = .Timeout}
 	ok, err = release_valid_image_checked(bytes, progress_test_binding(&trace))
 	testing.expect(t, !ok && err == .Timeout)
@@ -208,7 +219,8 @@ read_progress_image_component_cut_and_path_parity :: proc(t: ^testing.T) {
 		{"/usr/lib/x y", false}, {"/usr/lib/x\\y", false}, {"/elsewhere/x", false},
 	}) {
 		out = {}
-		bytes = progress_test_library_image(out[:], test.path, 1024)
+		bytes = progress_test_library_image(t, out[:], test.path, 1024)
+		if !testing.expect_value(t, len(bytes), 1132) do return
 		trace = {}
 		ok, err = release_valid_image_checked(bytes, progress_test_binding(&trace))
 		testing.expect_value(t, ok, test.valid)
