@@ -378,6 +378,8 @@ ocr_execute :: proc(selection: spec.Selection, home: string, work: ^OCR_Work) ->
 		if time.tick_diff(work.deadline, env.deadline) > 0 {env.deadline = work.deadline}
 		env.cancel = work.cancel
 	}
+	opts: OCR_Client_Options
+	defer ocr_transport_close(&opts)
 	main_profile: OCR_Profile
 	defer ocr_cleanup(&main_profile)
 	row := spec.get(s.id)
@@ -385,8 +387,6 @@ ocr_execute :: proc(selection: spec.Selection, home: string, work: ^OCR_Work) ->
 	   !policy.allows(main_profile.policy, s) {return ocr_fail(work, "account_or_policy_denied", 3)}
 	if work != nil && spec.is_process(s.id) {work.input_read = main_profile.policy.file}
 	limit := main_profile.policy.limits[s.id]
-	opts: OCR_Client_Options
-	defer ocr_transport_close(&opts)
 	if s.mode == .Read {
 		if s.all_pages && s.page_limit == 0 {s.page_limit = int(limit.pages)}
 		if work != nil && s.id != .Operation_Get {
@@ -523,18 +523,18 @@ ocr_effect :: proc(profile: ^OCR_Profile, selection: spec.Selection, dir: posix.
 		return ocr_fail(work, "intent_inputs_changed", 1, refused = true)
 	}
 	if !ocr_connect(profile, opts) {return ocr_fail(work, "account_or_policy_denied", 3)}
+	launch := OCR_Launch{profile, &batch, spec.is_batch(s.id)}
 	if spec.is_batch(s.id) {
 		if !ocr_pinned(&batch.read) || !ocr_pinned(&batch.input) ||
 		   (env.now(env.ctx) >= batch.scope.protect_until) {return ocr_fail(work, "batch_authority_changed", 3)}
 		if _, empty := storage.list(&batch.input.conn, batch.scope, batch.scope.output.key, true, a); !empty {
 			return ocr_fail(work, "batch_output_unavailable", 1, refused = true)
 		}
-		if !intent.reserve_prefix(dir, &previous, s.gcs_output) {
+		if !ocr_launch_live(&launch) || !intent.reserve_prefix(dir, &previous, s.gcs_output) {
 			return ocr_fail(work, "batch_output_unavailable", 1, refused = true)
 		}
 	}
 	execution := work.ticket if work != nil else intent.Digest{}
-	launch := OCR_Launch{profile, &batch, spec.is_batch(s.id)}
 	if !ocr_launch_live(&launch) || !intent.consume(dir, &previous, key, execution) {
 		return ocr_fail(work, "intent_unavailable", 1)
 	}
