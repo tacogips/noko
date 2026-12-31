@@ -214,13 +214,52 @@ targets with `specialist_jobs_darwin.odin::job_admit_workflow` and existing root
 separation, publication, authority, revision and instance checks. Freeze those
 facts and policy digest for the pass. Refuse unavailable or unauthorized entries
 before sending any body. Refresh and compare on use. No untrusted specialist config
-as instructions. Use the published classifier's fixed instructions and existing
-literal `{{message}}` substitution for bounded untrusted text. Require the literal
-input to feed one tool-free agent, no other effects, fanout or child launch.
-The policy author publishes the candidate IDs in those instructions. Validate
-the actual admitted plan and provider capabilities, refuse uncertain confinement.
-Use `spec_authorize` separately on classifier and destination. The classifier
-grant never bypasses destination checks or supplies a missing grant.
+as instructions. Use `spec_authorize` separately on classifier and destination.
+Give that file-private helper package visibility inside `cmd/noko` for reuse.
+The classifier grant never bypasses destination checks or supplies a missing grant.
+
+### Confinement of the classifier turn
+
+**Invariant.** Every classifier launch uses the same privately owned, filled,
+checked and locked plan and the same validated grant. A missing check means no
+launch. The published bytes, catalog identity and destination access never change.
+
+1. In `specialist_jobs_darwin.odin::job_admit_under` use a classifier-only
+   admission request. Inspect the original compiled plan before filling and the
+   returned plan after recompilation. Require admitted `noko-local-v1`, exactly
+   two nodes and two ordinary steps, entry literal with one local edge to a
+   distinct terminal agent (`.Finish`), one agent step. Check actual indices,
+   kinds, roles and successors. Reject extra nodes, repeated steps, branches,
+   fanout, questions, other effects and child calls. An agent cannot carry
+   `text` (`flowcore/plan.odin`). Publish fixed instructions including candidate
+   IDs in the entry literal followed by a newline and exactly one final
+   `{{message}}` line. Require a nonempty prefix and no other placeholder.
+   In the classifier path alone, extract that prefix from the decoded literal,
+   normalize just its text to the exact placeholder in a temporary canonical
+   copy, then use `specialistcli/message.odin::fill_message` with the prefix,
+   newline and JSON-quoted body as one string. Require successful replacement,
+   unchanged graph and IDs, and exact expected decoded literal after compile.
+   Never rescan the body for templates. Refuse overflow or truncation. Ordinary
+   workflows retain exact whole-literal substitution with the original body.
+2. Follow `agentaccess/agentaccess.odin::resolve` and its test table. Accept
+   omission (`.Default`, danger-full-access) or a valid `.Stated` read-only,
+   workspace-write or danger-full-access as source only. Require the same pair
+   after fill. Reject authored `no-tools`, invalid values and unknown provenance.
+   None of the accepted source levels is safe to execute as compiled.
+3. On the final classifier plan call `flowrun.plan_lock_access` before use,
+   following the narrowing operation in `runhost/access_rule.odin::apply_access_rule`.
+   It writes `agentaccess.legacy()` to agent nodes. Treat that internal tag
+   solely as the effect of locking. Record the original access and classifier
+   restriction separately in the attempt facts. Never fabricate a legacy record.
+   Require successful `spec_authorize`, `has_grant`, a valid local specialist
+   grant including any standalone node binding, `flowrun.route_expresses(grant.route, .Locked)`
+   and no refusal from `flowrun.grant_access_check`. Check the actual agent step
+   with `flowrun.plan_step_access` for `.Locked` (a non-agent also reads locked).
+   Complete these checks before reservation and repeat the effective checks
+   immediately before `flowrun.run`. Any rebuild must repeat admission and locking.
+   No unlocked retry, route substitution or shared cached plan. Preserve
+   `flowrun/dispatch_darwin.odin::run_grant_step` and `adapter/plan.odin::permission_reason`
+   enforcing matching Deny_All, Locked and NoTools through dispatch.
 
 ### Selection and custody
 
@@ -236,20 +275,60 @@ grant never bypasses destination checks or supplies a missing grant.
    matching work under lease before processing. Never replace a submitted binding,
    prepared/running dispatch, already routed payload or another scope's work.
    Exclude marked rows from `matrix_route_waiting` even after restart.
-2. Run selection on the service coordinator after intake and before
-   `spec_matrix_jobs` in `cmd/noko/specialist_exec_darwin.odin`, and before the
-   corresponding job in `specialist_service_darwin.odin::spec_service_job`.
-   Use ordered bounded pages (existing 200 limit), advance past held rows and
-   retain the existing once and continuous scheduling bounds. In an immediate
-   transaction recheck work metadata, queued unowned version, no cancel, exact
-   continuation, absence of dispatch and live service lease. Atomically reserve
-   one attempt before provider I/O. Release SQLite before waiting. Do not classify
-   during generic preflight, which runs more than once.
+2. Schedule classification independently of dispatch. `accept_event` stores
+   body and route only. `specialisthost/service_darwin.odin::NEXT_JOB` requires
+   a text workflow, so neither `spec_service_job` nor repeated generic preflight
+   can discover pending work. Keep that dispatch filter intact.
+
+   * Add a separate host lookup joining tasks, intake metadata, continuations
+     and optional classification records. Select matching account, room and work
+     route, exact source event, queued unowned task, absent workflow key in valid
+     work JSON, no binding or dispatch, pending or eligible unmarked work only.
+     Handle stranded reservations separately under recovery. Use strictly increasing
+     task IDs after an exclusive cursor, at most 200 per page. Exclude durable
+     holds and settled decisions before LIMIT. Advance even on a stale row or
+     refusal. Copy the cursor before releasing temporary storage. Close the
+     statement before admission. Never retain a page across a worker wait.
+   * In `specialist_exec_darwin.odin::spec_matrix_pass` after successful intake
+     process up to 200 rows by successive one-row lookups before
+     `spec_matrix_jobs`. Retain a nonfatal
+     refusal through the normal jobs, settlement, renewal and delivery sequence.
+     Respect the existing fatal stop rule. No second intake or speculative call.
+   * In `specialist_service_darwin.odin::spec_service` keep signal, lane halt,
+     lease renewal, `host.change_mark` and 64-row cancel settlement ahead of
+     `sp.service_step`. Preserve its 100 ms wait and 30 s held-job retry.
+     On Begin reset separate owned classification and dispatch cursors and
+     exhaustion flags. On Begin or Continue **before** `host.next_dispatchable`,
+     look up one pending row (page size one), advance and process at most one
+     classifier turn. After a turn repeat the stop, lane, renewal, mark and
+     cancel checks inline before dispatch. If settlement needs another batch,
+     remember dispatch is due and resume there after draining. Allow one
+     ordinary dispatch lookup per iteration even with a classification backlog.
+     A miss on one scan leaves the other active. Sweep holds and call
+     `sp.service_pass_end` only after both scans finish. Preserve bounded
+     diagnostic suppression and release both cursors on reset and exit.
+   * Keep the pass's original mark. Intake commits on another connection,
+     including an insert behind either cursor, trigger another pass via
+     `specialist/service.odin::service_step`. A selection on this connection
+     does **not** change SQLite data_version. On successful selection reopen
+     the dispatch scan if exhausted and, if the selected ID is at or behind
+     its cursor, schedule a fresh dispatch scan from the beginning after the
+     current scan ends, before idle. Coalesce such requests into one flag.
+     Never reset classification for a local selection or depend on a later
+     event to dispatch it. Non-classifier service keeps its current loop.
+   * Force `spec_lease_renew(lease, true)` after preflight. In an immediate
+     transaction recheck all lookup predicates, principal, body hash, task
+     version, no cancel, policy, exact continuation and unexpired service lease
+     holder and generation. Atomically reserve one attempt before provider I/O.
+     Only a confirmed commit may launch. Release SQLite before waiting.
 3. Extract the joined execution portion of `spec_run` for reuse in
    `cmd/noko/specialist_classifier_run_darwin.odin`. Use the real `flowrun.run`,
    `spec_start/join/cancelled`, configured deadline and existing bounded grant.
    No task claim, completion event or answer publication for this internal turn.
-   Renew the five-second lease while polling cancellation. Stop and join on signal,
+   Keep file-private runner callbacks and their state together in the same
+   file as the extracted helper. Expose only that helper within `cmd/noko`.
+   Use the existing one-second renewal cadence for the five-second lease while
+   polling cancellation. Stop and join on signal,
    timeout, lease/store loss or callback failure. Keep the store on its coordinator,
    worker records stable and borrowed inputs alive through join. Release plans,
    results, poll arena and owned config exactly once. Copy only validated facts
@@ -298,14 +377,41 @@ grant never bypasses destination checks or supplies a missing grant.
 
 C adds `tests/specialist_classifier/check.py` and package decision, storage and
 allocation tests. Future command
-`python3 -B tests/specialist_classifier/check.py "$NOKO"`. Use the real serve
-commands above, the offline Matrix fixture from `tests/matrix`, a private fake
-provider executable exercising the standard adapter, and published catalog plans.
+`python3 -B tests/specialist_classifier/check.py "$NOKO"`. Run public CLI refusal cases
+with the ordinary binary. For successful serve paths use the same argv and real
+CLI entry including parsing in an Odin test process. As in `tests/matrix/driver/main.odin`,
+supply only the scripted loopback TLS server's host grant and private CA via
+`matrix_lanes.Settings.test` at `spec_matrix_open` under `when ODIN_TEST`. Keep
+the setup alive through lane shutdown. Production always passes nil. Use
+`tests/matrix/check.py` sync/send scripts, synthetic tokens, isolated HOME,
+cwd, state and catalog, published plans and a private fake executable through
+the standard adapter. Have the harness own, bound and reap every process.
 Keep policy, work and catalog fixed in two fresh stores, changing only the final
 provider bytes. Require one classifier invocation and exactly the chosen invoice
 or help effect, original message, matching revision, one dispatch and ordered
 principal delivery. Inspect DB rows, launch counter and receipt across two reopens.
 Repeat in continuous mode and with already waiting work.
+
+* Start continuous serve idle with an empty store. Release one sync work event
+  and withhold further events. Block the fake on a barrier, inspect the reserved
+  row and workflow-free continuation, then release a claim. Require dispatch
+  before the retry interval without another intake commit. Repeat with a
+  previously passed dispatch cursor sorting after the winning task ID. At package level
+  hold the change mark constant across the local selection. Insert a lower ID
+  from another connection during a pass and require discovery on the next pass.
+  Put more than 200 held rows before eligible work, interleave ready dispatches,
+  and check bounded progress, cancellation settlement and renewal across a TTL.
+* Use the recording peer pattern in `tests/full_access/fake.py`. For omission
+  and each accepted stated level require exactly the locked classifier arguments
+  `["--tools", "", "--permission-mode", "dontAsk"]` from the T13 check in
+  `tests/full_access/check.py`, no conflicting flags and exact prompt bytes
+  including quotes, newlines and a literal placeholder in the body. Independently
+  check destination access is unchanged. Refuse authored no-tools at compilation.
+  Exercise missing prefix, extra agent, branch, fanout, changed filled shape,
+  wrong standalone binding, missing grant and an unlocked rebuilt plan with
+  zero launches. Check the locked route table against `flowrun/access_test.odin`.
+  Use a package-level false capability result to exercise denial without
+  inventing an unsupported local route or exposing a production override.
 
 Exercise all settlement combinations including priority ties, empty, duplicate,
 forbidden, malformed, oversize and truncated results. Assert zero target starts
