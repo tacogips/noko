@@ -633,8 +633,20 @@ def failure_and_renewal(j):
     j.token_action = lambda _: reply(body=encoded(
         {"access_token": "fixture-secret-renewed", "expires_in": 3600, "scope": SCOPE + ".readonly"}))
     before, oauth = j.count()
-    j.run(101, rights(op, "wrong-renewal", approval), snapshot=denied, expected="observe")
-    assert j.count() == (before, oauth + 1) and not j.results(101)
+    rejected_grant = rights(op, "wrong-renewal", approval)
+    failed = j.run(101, rejected_grant, snapshot=denied, expected="observe")
+    # A definitive denial writes one failure marker, never a Docs result.
+    only_failure = [b'{"reason":"service_workflow_failed"}']
+    assert failed.returncode == 1 and j.results(101) == only_failure
+    assert j.count() == (before, oauth + 1)
+    status = json.loads(j.run(101, [], verb="status"))
+    effect = status["receipts"][-1]
+    assert effect["disposition"] == "failure" and effect["failure"] == "failed"
+    assert effect["output"] is None and status["terminal"]["sink"] is None
+    assert status["terminal"]["cause"] == "failed"
+    resumed = j.run(101, rejected_grant, verb="resume", expected="observe")
+    assert resumed.returncode == 1 and json.loads(resumed.stdout)["receipts"] == status["receipts"]
+    assert j.results(101) == only_failure and j.count() == (before, oauth + 1)
 
 
 def main(binary, driver, directory):
