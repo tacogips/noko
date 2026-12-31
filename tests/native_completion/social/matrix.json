@@ -84,7 +84,132 @@
     "x-probe": {
       "driver": "x-driver",
       "source": "tests/socialnative/x/driver",
-      "flags": []
+      "flags": [
+        "-define:NOKO_X_RACE_AUDIT=true",
+        "-define:NOKO_X_ATTACHED_JOURNAL_FIXTURE=true"
+      ]
+    },
+    "x-attached": {
+      "driver": "x-driver",
+      "source": "tests/socialnative/x/driver",
+      "flags": [
+        "-define:NOKO_X_RACE_AUDIT=true",
+        "-define:NOKO_X_ATTACHED_JOURNAL_FIXTURE=true"
+      ]
+    },
+    "x-probe-framing": {
+      "driver": "x-driver",
+      "source": "tests/socialnative/x/driver",
+      "flags": [
+        "-define:NOKO_X_RACE_AUDIT=true",
+        "-define:NOKO_X_ATTACHED_JOURNAL_FIXTURE=true"
+      ]
+    },
+    "x-writer-workspace": {
+      "driver": "x-driver",
+      "source": "tests/socialnative/x/driver",
+      "flags": [
+        "-define:NOKO_X_RACE_AUDIT=true",
+        "-define:NOKO_X_ATTACHED_JOURNAL_FIXTURE=true"
+      ]
+    },
+    "x-race-oracle": {},
+    "x-race-units": {
+      "source": "tests/socialnative/x/driver",
+      "flags": [
+        "-define:NOKO_X_RACE_AUDIT=true",
+        "-define:NOKO_X_ATTACHED_JOURNAL_FIXTURE=true"
+      ],
+      "names": [
+        "main.x_digest_fixture_approval_has_two_frames",
+        "main.x_fixture_write_output_preserves_frames",
+        "main.x_fixture_write_output_reports_failed_write",
+        "main.x_race_audit_busy_preserves_raw_flock_and_close",
+        "main.x_race_audit_claim_cut_and_status_use_authenticated_prefix",
+        "main.x_race_audit_short_consumed_preserves_invalid_read",
+        "main.x_race_audit_wrong_confirmation_preserves_denial",
+        "main.x_race_control_exclusive_and_written_hold_real_consumed_publication",
+        "main.x_race_control_phase_hold_observes_durable_claim",
+        "main.x_race_control_rejects_bad_descriptors_and_early_release",
+        "main.x_race_control_rejects_wrong_and_duplicate_release",
+        "main.x_race_control_requires_read_only_matching_directory",
+        "main.x_race_control_waits_after_real_missing_reads",
+        "main.x_race_inspector_binds_production_preview_and_claim",
+        "main.x_race_inspector_distinguishes_partial_and_rejects_bad_mac",
+        "main.x_race_inspector_requires_parent_and_authenticated_clock"
+      ]
+    },
+    "x-execution-expiry": {
+      "source": "odin/connectors/x",
+      "names": [
+        "x.x_unused_approval_expiry_denies_before_consumption"
+      ],
+      "flags": [
+        "-define:NOKO_X_EXECUTION_TLS_TEST=true"
+      ]
+    },
+    "x-execution-repost": {
+      "source": "odin/connectors/x",
+      "names": [
+        "x.x_execution_tls_repost_reopens_without_actor"
+      ],
+      "flags": [
+        "-define:NOKO_X_EXECUTION_TLS_TEST=true"
+      ]
+    },
+    "x-execution-durability": {
+      "source": "odin/connectors/x",
+      "names": [
+        "x.x_execution_tls_contender_and_durable_reopen"
+      ],
+      "flags": [
+        "-define:NOKO_X_EXECUTION_TLS_TEST=true"
+      ]
+    },
+    "x-execution-validation": {
+      "source": "odin/connectors/x",
+      "names": [
+        "x.x_execution_tls_validation_reports_zero_phases"
+      ],
+      "flags": [
+        "-define:NOKO_X_EXECUTION_TLS_TEST=true"
+      ]
+    },
+    "x-execution-posts": {
+      "source": "odin/connectors/x",
+      "names": [
+        "x.x_execution_tls_flat_posts_coverage_controls"
+      ],
+      "flags": [
+        "-define:NOKO_X_EXECUTION_TLS_TEST=true"
+      ]
+    },
+    "x-collection-owner": {
+      "source": "odin/connectors/x",
+      "names": [
+        "x.x_collection_owner_tls_real_turns"
+      ],
+      "flags": [
+        "-define:NOKO_X_EXECUTION_TLS_TEST=true"
+      ]
+    },
+    "x-collection-owner-subject": {
+      "source": "odin/connectors/x",
+      "names": [
+        "x.x_collection_owner_tls_subject_refusal"
+      ],
+      "flags": [
+        "-define:NOKO_X_EXECUTION_TLS_TEST=true"
+      ]
+    },
+    "x-posts-decoder-coverage": {
+      "source": "odin/connectors/x",
+      "names": [
+        "x.x_execution_tls_posts_decoder_coverage"
+      ],
+      "flags": [
+        "-define:NOKO_X_EXECUTION_TLS_TEST=true"
+      ]
     },
     "x-processing-tls": {
       "source": "odin/connectors/soceffects",
@@ -265,6 +390,12 @@
     }
   },
   "sha256": {
+    "tests/socialnative/x/probe.py": "7687a05d63dbb13e3a874d6136eeaef75fee2cece37da93b2da4540b01de6b18",
+    "tests/socialnative/x/attached_cases.py": "886141bf9f8c6c08c34a6cb9f93ca84d085273328cdee6f01bf3a1e6beac82d6",
+    "tests/socialnative/x/probe_framing_test.py": "5a704b68cf98fd24ec3c2d93c953769436f81c4c526431166afd3f67d533db0e",
+    "tests/socialnative/x/writer_workspace_test.py": "729a9f0e1ad3c88ec54128d7214df000c5cb202370225de25c129c43590c4614",
+    "tests/socialnative/x/race_oracle_test.py": "b2c6828d9d59be95aee06c7dec604597993c12beaaddfe0cb093453100b635b7",
+    "odin/connectors/x/execution_tls_fixture.py": "fcdb72caaa48df8119d910015f6adf45f808340fa966f02efa472dc41f80966c",
     "tests/native_completion/social/105cbf63.json": "a5d47e8d60a255901db3f9d9296f96c398585890f65ebcb622d75bf047ca6fa4",
     "tests/native_completion/social/inventory.json": "fc1fac38fd85767d73873fef1b6e6be5f10ce945cc2e91320dc145872c566c01",
     "tests/native_completion/services/8d5ef35f.json": "e0b78eb09cab64d94bb0758492bc5b382c01194b74b2fe89a78d8dab5f0914e6",
