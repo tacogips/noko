@@ -455,7 +455,20 @@ held_metadata_darwin_exclusive_create_and_real_ticket :: proc(t: ^testing.T) {
 	testing.expect_value(t, folder_pin.identity.id.device, scope.parent.device)
 	testing.expect(t, folder_pin.identity.id != scope.parent)
 
-	scope.slot = "other/forged"
+	// Subsequent creation scans must preserve both a prefix and the longer name.
+	scope.slot, scope.kind = "nested/mai", .File
+	prefix_fd, prefix_pin, prefix_created := held_metadata_capture_create(root, parent, scope, custody)
+	if !testing.expect_value(t, prefix_created, Held_Metadata_Create_Failure{}) do return
+	if !testing.expect(t, prefix_fd >= 0) do return
+	defer testing.expect(t, posix.close(prefix_fd) == .OK)
+	scope.slot = "nested/maintained"
+	next_fd, next_pin, next_created := held_metadata_capture_create(root, parent, scope, custody)
+	if !testing.expect_value(t, next_created, Held_Metadata_Create_Failure{}) do return
+	if !testing.expect(t, next_fd >= 0) do return
+	defer testing.expect(t, posix.close(next_fd) == .OK)
+	testing.expect(t, prefix_pin.identity.id != next_pin.identity.id)
+
+	scope.slot, scope.kind = "other/forged", .Directory
 	fd, denied_pin, denied := held_metadata_capture_create(root, parent, scope, custody)
 	if fd >= 0 do testing.expect(t, posix.close(fd) == .OK)
 	testing.expect_value(t, fd, posix.FD(-1))

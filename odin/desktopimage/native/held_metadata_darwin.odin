@@ -380,7 +380,10 @@ held_metadata_scan :: proc(fd: posix.FD, leaf: string, inode: u64,
 @(private = "file")
 held_metadata_sort_siblings :: proc(rows: []Held_Metadata_Sibling) {
 	slice.sort_by(rows, proc(a, b: Held_Metadata_Sibling) -> bool {
-		return string(a.name[:]) < string(b.name[:])
+		for byte, i in a.name {
+			if byte != b.name[i] do return byte < b.name[i]
+		}
+		return false
 	})
 }
 
