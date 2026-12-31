@@ -452,12 +452,13 @@ held_file_read_metadata :: proc(
 	fd: posix.FD, request: Held_File_Request, file: Held_File_Stamp, failure: ^Held_File_Failure,
 	$checked: bool, c: ^Read_Checks,
 ) -> (Held_Metadata_Observation, Held_File_Error) {
+	observed: Held_Metadata_Observation
+	err: Held_Metadata_Failure
 	when checked {
-		// The metadata reader has no progress argument yet. Bracket the entire
-		// observation, including its internal ACL, xattr and ticket rounds.
-		if !read_file_progress(c, 1) do return {}, .Invalid
+		observed, err = held_metadata_reobserve_checked(c, fd, request.metadata_scope, request.ticket, request.ticket_scratch)
+	} else {
+		observed, err = held_metadata_reobserve(fd, request.metadata_scope, request.ticket, request.ticket_scratch)
 	}
-	observed, err := held_metadata_reobserve(fd, request.metadata_scope, request.ticket, request.ticket_scratch)
 	primary := held_file_metadata_error(err.primary)
 	if err.cleanup != .None do return {}, held_file_cleanup(primary, failure)
 	if primary != .None do return {}, primary

@@ -107,77 +107,9 @@ Held_Metadata_Scratch :: struct {
 	first, next: [dd.MAX_RECORD_BYTES]u8,
 }
 
-@(private = "file")
+@(private)
 held_metadata_id_valid :: proc(id: dd.Root_ID) -> bool {
 	return id.device != 0 && id.inode != 0
-}
-
-@(private = "file")
-held_metadata_binding :: proc(scope: Held_Metadata_Scope) -> (Held_Metadata_Binding, dd.Error) {
-	if scope.run == {} || scope.request == {} || scope.attempt == {} ||
-	   !held_metadata_id_valid(scope.root) || !held_metadata_id_valid(scope.parent) ||
-	   scope.root.device != scope.parent.device ||
-	   (scope.kind != .File && scope.kind != .Directory) ||
-	   len(scope.slot) > image.MAX_INVENTORY_PATH || strings.index_byte(scope.slot, 0) >= 0 {
-		return {}, .Pin
-	}
-	if scope.slot == "" {
-		if scope.kind != .Directory do return {}, .Pin
-	} else {
-		remaining := scope.slot
-		for {
-			slash := strings.index_byte(remaining, '/')
-			part := remaining if slash < 0 else remaining[:slash]
-			if part == "" || part == "." || part == ".." do return {}, .Pin
-			if slash < 0 do break
-			remaining = remaining[slash + 1:]
-		}
-	}
-	binding := Held_Metadata_Binding{
-		run = scope.run, attempt = scope.attempt, request = scope.request,
-		root = scope.root, parent = scope.parent, kind = scope.kind,
-	}
-	copy(binding.slot[:], scope.slot)
-	return binding, .None
-}
-
-@(private = "file")
-held_metadata_ticket_slot :: proc(scope: Held_Metadata_Scope, selected: Held_Metadata_Ticket) -> (Held_Metadata_Ticket_Slot, dd.Error) {
-	switch selected.mode {
-	case .Invalid: return {}, .Pin
-	case .No_Ticket:
-		if selected.host != "" || selected.name != "" do return {}, .Pin
-		return {mode = .No_Ticket}, .None
-	case .Forbidden, .Required:
-	}
-	name := selected.name
-	if selected.host != scope.slot || len(name) == 0 || len(name) > image.MAX_TICKET_ATTRIBUTE_NAME ||
-	   name[0] == '.' || name[0] == '-' || name[0] == '_' || name[len(name) - 1] == '.' {
-		return {}, .Pin
-	}
-	for c in transmute([]u8)name {
-		if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') &&
-		   c != '.' && c != '-' && c != '_' {
-			return {}, .Pin
-		}
-	}
-	// Reserved OS metadata cannot become an allowed ticket, including aliases
-	// of the reserved spellings. A toolchain still has to approve the token.
-	reserved := [?]string{
-		"com.apple.provenance", "com.apple.quarantine", "com.apple.FinderInfo",
-		"com.apple.ResourceFork", "com.apple.decmpfs", "com.apple.Macl",
-		"com.apple.rootless", "com.apple.system.Security", "com.apple.TextEncoding",
-		"com.apple.fscompression", "com.apple.diskimages.fsck",
-	}
-	for item in reserved {
-		if strings.equal_fold(name, item) do return {}, .Pin
-	}
-	for prefix in ([?]string{"com.apple.metadata.", "com.apple.cs.", "com.apple.fscompression."}) {
-		if len(name) >= len(prefix) && strings.equal_fold(name[:len(prefix)], prefix) do return {}, .Pin
-	}
-	slot := Held_Metadata_Ticket_Slot{mode = selected.mode}
-	copy(slot.name[:], name)
-	return slot, .None
 }
 
 @(private = "file")
@@ -211,28 +143,67 @@ held_metadata_ticket_valid :: proc(value: Held_Metadata_Ticket_Value) -> bool {
 	return value.length > 0 && value.length <= dd.MAX_RECORD_BYTES && value.digest != {}
 }
 
-// Borrow fd, scope, ticket, and (only for Required) caller-owned scratch for
+// lifetime: fd, scope, ticket, and (only for Required) exclusive caller scratch borrow for
 // this call. The caller brackets parent, exact name, and fd across metadata
 // and all other observations. This call also checks the held stat itself.
 @(private)
 held_metadata_reobserve :: proc(fd: posix.FD, scope: Held_Metadata_Scope, ticket: Held_Metadata_Ticket,
                                 scratch: ^Held_Metadata_Scratch) -> (Held_Metadata_Observation, Held_Metadata_Failure) {
+	return held_metadata_reobserve_impl(fd, scope, ticket, scratch, false, nil, HELD_METADATA_SYSTEM, held_metadata_stat)
+}
+
+// Trusted callers bracket the named edge and compare the returned observation
+// to independently held policy and custody. On failure, consult the stopped
+// latch before mapping Invalid and preserve cleanup independently. Scratch
+// holds working bytes only. lifetime: c shares the caller's latch through
+// those checks and this synchronous fd and exclusive scratch borrow.
+@(private)
+held_metadata_reobserve_checked :: proc(
+	c: ^Read_Checks, fd: posix.FD, scope: Held_Metadata_Scope, ticket: Held_Metadata_Ticket,
+	scratch: ^Held_Metadata_Scratch,
+) -> (Held_Metadata_Observation, Held_Metadata_Failure) {
+	return held_metadata_reobserve_impl(fd, scope, ticket, scratch, true, c, HELD_METADATA_SYSTEM, held_metadata_stat)
+}
+
+@(private = "file")
+held_metadata_stat :: proc(_: rawptr, fd: posix.FD, out: ^posix.stat_t) -> posix.result {
+	return posix.fstat(fd, out)
+}
+
+@(private = "file")
+held_metadata_reobserve_impl :: proc(
+	fd: posix.FD, scope: Held_Metadata_Scope, ticket: Held_Metadata_Ticket, scratch: ^Held_Metadata_Scratch,
+	$checked: bool, c: ^Read_Checks, reader: Held_Metadata_Reader, $stat: type_of(held_metadata_stat),
+) -> (Held_Metadata_Observation, Held_Metadata_Failure) {
 	binding, bound := held_metadata_binding(scope)
 	if bound != .None do return {}, {primary = bound}
 	slot, selected := held_metadata_ticket_slot(scope, ticket)
 	if selected != .None do return {}, {primary = selected}
 	if slot.mode == .Required && scratch == nil do return {}, {primary = .Invalid}
 	before, after: posix.stat_t
-	if posix.fstat(fd, &before) != .OK do return {}, {primary = .IO}
+	when checked {
+		if !read_file_progress(c, 1) do return {}, {primary = .Invalid}
+	}
+	// Reobservation has always treated fstat interruption as a local error.
+	if stat(reader.user, fd, &before) != .OK do return {}, {primary = .IO}
 	id := held_metadata_identity(before)
 	if !held_metadata_type_valid(before, scope.kind) || !held_metadata_id_valid(id.id) ||
 	   id.id.device != binding.root.device || (scope.slot == "" && id.id != scope.root) {
 		return {}, {primary = .Identity}
 	}
-	stamp, value, failure := held_metadata_read(HELD_METADATA_SYSTEM, fd, slot, scratch)
+	when checked {
+		if !read_file_progress(c, 0) do return {}, {primary = .Invalid}
+	}
+	stamp, value, failure := held_metadata_read_impl(reader, fd, slot, scratch, checked, c)
 	if failure != {} do return {}, failure
-	if posix.fstat(fd, &after) != .OK do return {}, {primary = .IO}
+	when checked {
+		if !read_file_progress(c, 1) do return {}, {primary = .Invalid}
+	}
+	if stat(reader.user, fd, &after) != .OK do return {}, {primary = .IO}
 	if !held_metadata_stable(before, after) do return {}, {primary = .Identity}
+	when checked {
+		if !read_file_progress(c, 0) do return {}, {primary = .Invalid}
+	}
 	return {binding, id, stamp, slot, value}, {}
 }
 
@@ -669,8 +640,8 @@ foreign held_metadata_libc {
 	held_metadata_get_native :: proc(fd: i32, name: cstring, buffer: rawptr, size: uint, position: u32, flags: i32) -> int ---
 }
 
-// The system reader is bound at each production call site. Controlled reads
-// exercise the same parser but produce neither a bound observation nor a pin.
+// Production binds the system reader here. Controlled readers are available
+// only to tests and cannot issue a creation pin.
 @(private = "file")
 Held_Metadata_Reader :: struct {
 	user: rawptr,
@@ -724,18 +695,40 @@ held_metadata_get :: proc(_: rawptr, fd: posix.FD, name: cstring, out: []u8, fla
 
 @(private = "file")
 held_metadata_no_acl :: proc(reader: Held_Metadata_Reader, fd: posix.FD) -> Held_Metadata_Failure {
+	return held_metadata_no_acl_impl(reader, fd, false, nil)
+}
+
+@(private = "file")
+held_metadata_no_acl_impl :: proc(
+	reader: Held_Metadata_Reader, fd: posix.FD, $checked: bool, c: ^Read_Checks,
+) -> Held_Metadata_Failure {
+	when checked {
+		if !read_file_progress(c, 1) do return {primary = .Invalid}
+	}
 	acl, why := reader.acl_get(reader.user, fd)
-	if acl == nil {
-		return {} if why == .ENOENT else {primary = .IO}
-	}
-	status, first_error, entry := reader.acl_entry(reader.user, acl)
 	failure: Held_Metadata_Failure
-	if status == 0 {
-		failure.primary = .Metadata
-	} else if status != -1 || first_error != .EINVAL || entry != nil {
-		failure.primary = .IO
+	if acl == nil {
+		if why != .ENOENT do return {primary = .IO}
+	} else {
+		// acl_get already transferred ownership. Always free it once, even
+		// if the check after acquisition vetoes the query for an entry.
+		when checked {
+			if !read_file_progress(c, 0) || !read_file_progress(c, 1) do failure.primary = .Invalid
+		}
+		if failure.primary == .None {
+			status, first_error, entry := reader.acl_entry(reader.user, acl)
+			if status == 0 {
+				failure.primary = .Metadata
+			} else if status != -1 || first_error != .EINVAL || entry != nil {
+				failure.primary = .IO
+			}
+		}
+		// Teardown is mandatory after both a veto and a local error.
+		if reader.acl_free(reader.user, acl) != 0 do failure.cleanup = .IO
 	}
-	if reader.acl_free(reader.user, acl) != 0 do failure.cleanup = .IO
+	when checked {
+		if failure == {} && !read_file_progress(c, 0) do failure.primary = .Invalid
+	}
 	return failure
 }
 
@@ -749,17 +742,30 @@ held_metadata_read_error :: proc(why: posix.Errno) -> dd.Error {
 
 @(private = "file")
 held_metadata_names :: proc(reader: Held_Metadata_Reader, fd: posix.FD, ticket: cstring,
-                            flags: i32) -> (Held_Metadata_Names, dd.Error) {
+                            flags: i32, $checked: bool, c: ^Read_Checks) -> (Held_Metadata_Names, dd.Error) {
 	bytes: [HELD_METADATA_LIST_MAX]u8
+	when checked {
+		if !read_file_progress(c, 1) do return {}, .Invalid
+	}
 	size, why := reader.list(reader.user, fd, nil, flags)
 	if size == -1 do return {}, held_metadata_read_error(why)
 	if size < 0 || size > len(bytes) do return {}, .Metadata
+	when checked {
+		if !read_file_progress(c, 0) || !read_file_progress(c, 1) do return {}, .Invalid
+	}
 	// Use real storage even when the query returns zero. Fill it with a
 	// non-delimiter so an unwritten suffix cannot supply an apparent NUL.
 	for &byte in bytes do byte = 0xff
+	when checked {
+		if !read_file_progress(c, 1) do return {}, .Invalid
+	}
 	count, read_error := reader.list(reader.user, fd, bytes[:], flags)
 	if count == -1 do return {}, held_metadata_read_error(read_error)
 	if count != size do return {}, .Metadata
+	when checked {
+		// One bounded parser block (at most HELD_METADATA_LIST_MAX bytes).
+		if !read_file_progress(c, 0) || !read_file_progress(c, 1) do return {}, .Invalid
+	}
 
 	names: Held_Metadata_Names
 	start := 0
@@ -778,22 +784,42 @@ held_metadata_names :: proc(reader: Held_Metadata_Reader, fd: posix.FD, ticket: 
 		start = i + 1
 	}
 	if start != count do return {}, .Metadata
+	when checked {
+		if !read_file_progress(c, 0) do return {}, .Invalid
+	}
 	return names, .None
 }
 
 @(private = "file")
 held_metadata_read_value :: proc(reader: Held_Metadata_Reader, fd: posix.FD, name: cstring,
-                                 out: []u8, present: bool, flags: i32) -> (int, dd.Error) {
+                                 out: []u8, present: bool, flags: i32, $checked: bool, c: ^Read_Checks) -> (int, dd.Error) {
+	when checked {
+		if !read_file_progress(c, 1) do return 0, .Invalid
+	}
 	size, why := reader.get(reader.user, fd, name, nil, flags)
-	if !present && size == -1 && why == HELD_METADATA_ENOATTR do return 0, .None
+	if !present && size == -1 && why == HELD_METADATA_ENOATTR {
+		when checked {
+			if !read_file_progress(c, 0) do return 0, .Invalid
+		}
+		return 0, .None
+	}
 	if size == -1 do return 0, held_metadata_read_error(why)
 	if !present || size <= 0 || size > len(out) do return 0, .Metadata
+	when checked {
+		if !read_file_progress(c, 0) || !read_file_progress(c, 1) do return 0, .Invalid
+	}
 	count, read_error := reader.get(reader.user, fd, name, out[:size], flags)
 	if count == -1 do return 0, held_metadata_read_error(read_error)
 	if count != size do return 0, .Metadata
+	when checked {
+		if !read_file_progress(c, 0) || !read_file_progress(c, 1) do return 0, .Invalid
+	}
 	last, last_error := reader.get(reader.user, fd, name, nil, flags)
 	if last == -1 do return 0, held_metadata_read_error(last_error)
 	if last != size do return 0, .Metadata
+	when checked {
+		if !read_file_progress(c, 0) do return 0, .Invalid
+	}
 	return size, .None
 }
 
@@ -813,8 +839,17 @@ held_metadata_provenance_stamp :: proc(bytes: []u8) -> Held_Metadata_Stamp {
 }
 
 @(private = "file")
-held_metadata_read :: proc(reader: Held_Metadata_Reader, fd: posix.FD, slot: Held_Metadata_Ticket_Slot,
-                           scratch: ^Held_Metadata_Scratch) -> (Held_Metadata_Stamp, Held_Metadata_Ticket_Value, Held_Metadata_Failure) {
+held_metadata_read :: proc(
+	reader: Held_Metadata_Reader, fd: posix.FD, slot: Held_Metadata_Ticket_Slot, scratch: ^Held_Metadata_Scratch,
+) -> (Held_Metadata_Stamp, Held_Metadata_Ticket_Value, Held_Metadata_Failure) {
+	return held_metadata_read_impl(reader, fd, slot, scratch, false, nil)
+}
+
+@(private = "file")
+held_metadata_read_impl :: proc(
+	reader: Held_Metadata_Reader, fd: posix.FD, slot: Held_Metadata_Ticket_Slot,
+	scratch: ^Held_Metadata_Scratch, $checked: bool, c: ^Read_Checks,
+) -> (Held_Metadata_Stamp, Held_Metadata_Ticket_Value, Held_Metadata_Failure) {
 	ticket := slot.name
 	name := cstring(raw_data(ticket[:]))
 	required := slot.mode == .Required
@@ -824,20 +859,22 @@ held_metadata_read :: proc(reader: Held_Metadata_Reader, fd: posix.FD, slot: Hel
 	provenance_length, ticket_length: int
 	first_names: Held_Metadata_Names
 	for round in 0..<2 {
-		if failure := held_metadata_no_acl(reader, fd); failure != {} do return {}, {}, failure
-		visible, listed := held_metadata_names(reader, fd, name, HELD_METADATA_SHOW_COMPRESSION)
+		if failure := held_metadata_no_acl_impl(reader, fd, checked, c); failure != {} do return {}, {}, failure
+		visible, listed := held_metadata_names(reader, fd, name, HELD_METADATA_SHOW_COMPRESSION, checked, c)
 		if listed != .None do return {}, {}, {primary = listed}
-		ordinary, agreed := held_metadata_names(reader, fd, name, 0)
+		ordinary, agreed := held_metadata_names(reader, fd, name, 0, checked, c)
 		if agreed != .None do return {}, {}, {primary = agreed}
 		if ordinary != visible || (.Ticket in visible) != required || (round != 0 && visible != first_names) {
 			return {}, {}, {primary = .Metadata}
 		}
 		first_names = visible
 		provenance := first[:] if round == 0 else next[:]
-		length, read := held_metadata_read_value(reader, fd, HELD_METADATA_PROVENANCE, provenance, .Provenance in visible, 0)
+		length, read := held_metadata_read_value(reader, fd, HELD_METADATA_PROVENANCE, provenance, .Provenance in visible, 0, checked, c)
 		if read != .None do return {}, {}, {primary = read}
-		if round != 0 && (length != provenance_length || string(first[:length]) != string(next[:length])) {
-			return {}, {}, {primary = .Metadata}
+		if round != 0 {
+			if err := held_metadata_equal(first[:provenance_length], next[:length], checked, c); err != .None {
+				return {}, {}, {primary = err}
+			}
 		}
 		provenance_length = length
 
@@ -850,35 +887,64 @@ held_metadata_read :: proc(reader: Held_Metadata_Reader, fd: posix.FD, slot: Hel
 			if required && scratch != nil {
 				out = scratch.first[:] if baseline else scratch.next[:]
 			}
-			n, ticket_read := held_metadata_read_value(reader, fd, name, out, required, flags)
+			n, ticket_read := held_metadata_read_value(reader, fd, name, out, required, flags, checked, c)
 			if ticket_read != .None do return {}, {}, {primary = ticket_read}
 			if baseline {
 				ticket_length = n
 			} else if required && scratch != nil {
-				if n != ticket_length || string(scratch.first[:n]) != string(scratch.next[:n]) {
-					return {}, {}, {primary = .Metadata}
+				if err := held_metadata_equal(scratch.first[:ticket_length], scratch.next[:n], checked, c); err != .None {
+					return {}, {}, {primary = err}
 				}
 			}
 		}
 	}
 
+	when checked {
+		if !read_file_progress(c, 1) do return {}, {}, {primary = .Invalid}
+	}
 	stamp := held_metadata_provenance_stamp(first[:provenance_length])
+	when checked {
+		if stamp.tag == 2 && stamp.digest == {} do return {}, {}, {primary = .Metadata}
+		if !read_file_progress(c, 0) do return {}, {}, {primary = .Invalid}
+	}
 	value: Held_Metadata_Ticket_Value
 	if required && scratch != nil {
+		when checked {
+			if !read_file_progress(c, 1) do return {}, {}, {primary = .Invalid}
+		}
 		value.length = u64(ticket_length)
 		hash: sha2.Context_256
 		sha2.init_256(&hash)
 		sha2.update(&hash, scratch.first[:ticket_length])
 		sha2.final(&hash, value.digest[:])
+		when checked {
+			if value.digest == {} do return {}, {}, {primary = .Metadata}
+			if !read_file_progress(c, 0) do return {}, {}, {primary = .Invalid}
+		}
 	}
-	if (stamp.tag == 2 && stamp.digest == {}) || (required && value.digest == {}) {
-		return {}, {}, {primary = .Metadata}
+	when !checked {
+		if (stamp.tag == 2 && stamp.digest == {}) || (required && value.digest == {}) {
+			return {}, {}, {primary = .Metadata}
+		}
 	}
 	return stamp, value, {}
 }
 
-// Test-only entry points expose raw observation and the syscall bindings. No
-// injected reader can reach the production creator or bound reobservation.
+// Both operands together fit in one memory block under the existing caps.
+@(private = "file")
+held_metadata_equal :: proc(a, b: []u8, $checked: bool, c: ^Read_Checks) -> dd.Error {
+	if len(a) != len(b) do return .Metadata
+	when checked {
+		if !read_file_progress(c, 1) do return .Invalid
+	}
+	if string(a) != string(b) do return .Metadata
+	when checked {
+		if !read_file_progress(c, 0) do return .Invalid
+	}
+	return .None
+}
+
+// Test-only syscall bindings and fixtures never issue a creation pin.
 when ODIN_TEST {
 	@(private)
 	Held_Metadata_Test_Reader :: Held_Metadata_Reader
@@ -890,5 +956,13 @@ when ODIN_TEST {
 	held_metadata_test_read :: proc(reader: Held_Metadata_Test_Reader, fd: posix.FD, slot: Held_Metadata_Ticket_Slot,
 	                                scratch: ^Held_Metadata_Scratch) -> (Held_Metadata_Stamp, Held_Metadata_Ticket_Value, Held_Metadata_Failure) {
 		return held_metadata_read(reader, fd, slot, scratch)
+	}
+
+	@(private)
+	held_metadata_test_reobserve :: proc(
+		c: ^Read_Checks, fd: posix.FD, scope: Held_Metadata_Scope, ticket: Held_Metadata_Ticket,
+		scratch: ^Held_Metadata_Scratch, reader: Held_Metadata_Test_Reader, $stat: type_of(held_metadata_stat),
+	) -> (Held_Metadata_Observation, Held_Metadata_Failure) {
+		return held_metadata_reobserve_impl(fd, scope, ticket, scratch, true, c, reader, stat)
 	}
 }
