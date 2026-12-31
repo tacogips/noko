@@ -526,6 +526,13 @@ def execute(folder, fingerprint_fn, argv, limit, reason="", prerequisite=None, t
             retry = True
 
 
+def execute_case(case, *, work_root, evidence, on_attempt):
+    import formal_cases
+
+    return formal_cases.execute_case(sys.modules[__name__], case, work_root=work_root,
+                                     evidence=evidence, on_attempt=on_attempt)
+
+
 def ensure_ready(raven):
     folder = store_path()
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
