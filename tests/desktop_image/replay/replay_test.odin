@@ -1,6 +1,6 @@
 package main
 
-import "core:fmt"
+import "core:bytes"
 import "core:mem"
 import "core:strings"
 import "core:testing"
@@ -30,40 +30,47 @@ COMMON :: `"content":{"app":{"#bigint":"0"},"frozen":{"#bigint":"0"},"zip":{"#bi
 
 TRACE_PREFIX :: `{"#meta":{"format":"ITF","status":"ok"},
 "vars":["input","op","reply","requested","s"],"states":[`
-ROW_FORMAT :: `{"#meta":{"index":%d},"op":"%s","reply":"%s","requested":{"#bigint":"%d"},
-"input":{"attempt":{"#bigint":"%d"},"effect":{"#bigint":"%d"},"outcome":"%s",
-"observed":{"#bigint":"%d"},"binding":{"#bigint":"%d"},"explicitKeychain":false},"s":{%s,%s}}`
 
-fixture :: proc() -> string {
-	return fmt.tprintf("%s%s,%s,%s,%s]}",
-		TRACE_PREFIX,
-		fmt.tprintf(ROW_FORMAT, 0, "init", "ready", 0, 0, 0, "none", 0, 0, IDLE, COMMON),
-		fmt.tprintf(ROW_FORMAT, 1, "begin", "started", 1, 1, 0, "none", 0, 0, ACTIVE, COMMON),
-		fmt.tprintf(ROW_FORMAT, 2, "complete", "refused", 1, 2, 1, "clean", 1, 12, ACTIVE, COMMON),
-		fmt.tprintf(ROW_FORMAT, 3, "complete", "accepted", 2, 1, 1, "clean", 1, 12, AFTER_GRANT, COMMON),
-	)
-}
+ROW_INIT :: `{"#meta":{"index":0},"op":"init","reply":"ready","requested":{"#bigint":"0"},
+"input":{"attempt":{"#bigint":"0"},"effect":{"#bigint":"0"},"outcome":"none",
+"observed":{"#bigint":"0"},"binding":{"#bigint":"0"},"explicitKeychain":false},"s":{` + IDLE + "," + COMMON + "}}"
+
+ROW_BEGIN :: `{"#meta":{"index":1},"op":"begin","reply":"started","requested":{"#bigint":"1"},
+"input":{"attempt":{"#bigint":"1"},"effect":{"#bigint":"0"},"outcome":"none",
+"observed":{"#bigint":"0"},"binding":{"#bigint":"0"},"explicitKeychain":false},"s":{` + ACTIVE + "," + COMMON + "}}"
+
+ROW_REFUSED :: `{"#meta":{"index":2},"op":"complete","reply":"refused","requested":{"#bigint":"1"},
+"input":{"attempt":{"#bigint":"2"},"effect":{"#bigint":"1"},"outcome":"clean",
+"observed":{"#bigint":"1"},"binding":{"#bigint":"12"},"explicitKeychain":false},"s":{` + ACTIVE + "," + COMMON + "}}"
+
+ROW_ACCEPTED :: `{"#meta":{"index":3},"op":"complete","reply":"accepted","requested":{"#bigint":"2"},
+"input":{"attempt":{"#bigint":"1"},"effect":{"#bigint":"1"},"outcome":"clean",
+"observed":{"#bigint":"1"},"binding":{"#bigint":"12"},"explicitKeychain":false},"s":{` + AFTER_GRANT + "," + COMMON + "}}"
+
+FIXTURE :: TRACE_PREFIX + ROW_INIT + "," + ROW_BEGIN + "," + ROW_REFUSED + "," + ROW_ACCEPTED + "]}"
 
 replay_text :: proc(text: string, rows: int) -> int {
 	arena: mem.Dynamic_Arena
 	mem.dynamic_arena_init(&arena, context.allocator, context.allocator)
 	defer mem.dynamic_arena_destroy(&arena)
-	root, err := q.json_parse(transmute([]u8)text, mem.dynamic_arena_allocator(&arena))
+	allocator := mem.dynamic_arena_allocator(&arena)
+	// Give each parse its own writable input and keep the source immutable.
+	source, clone_err := bytes.clone_safe(transmute([]byte)text, allocator)
+	if clone_err != nil do return 2
+	root, err := q.json_parse(source, allocator)
 	if err != nil do return 2
 	return replay(root, rows, "test trace")
 }
 
 @(test)
 complete_trace_includes_initial_refusal_and_successor :: proc(t: ^testing.T) {
-	source := fixture()
-	testing.expect_value(t, replay_text(source, 4), 0)
-	testing.expect_value(t, replay_text(source, 3), 2) // Extra row.
-	testing.expect_value(t, replay_text(source, 5), 2) // Missing tail.
+	testing.expect_value(t, replay_text(FIXTURE, 4), 0)
+	testing.expect_value(t, replay_text(FIXTURE, 3), 2) // Extra row.
+	testing.expect_value(t, replay_text(FIXTURE, 5), 2) // Missing tail.
 }
 
 @(test)
 every_coordinate_detects_divergence :: proc(t: ^testing.T) {
-	source := fixture()
 	Change :: struct { before, after: string }
 	for change in ([?]Change{
 		{`"op":"init"`, `"op":"observe"`},
@@ -74,7 +81,7 @@ every_coordinate_detects_divergence :: proc(t: ^testing.T) {
 		{`"reply":"refused"`, `"reply":"accepted"`},
 		{`"last":{"#bigint":"1"}`, `"last":{"#bigint":"2"}`},
 	}) {
-		bad, replaced := strings.replace_all(source, change.before, change.after, context.temp_allocator)
+		bad, replaced := strings.replace_all(FIXTURE, change.before, change.after, context.temp_allocator)
 		testing.expect(t, replaced)
 		testing.expectf(t, replay_text(bad, 4) == 1, "comparison for %s", change.before)
 	}
@@ -82,7 +89,6 @@ every_coordinate_detects_divergence :: proc(t: ^testing.T) {
 
 @(test)
 strict_itf_rejects_extra_duplicate_missing_and_mistyped_fields :: proc(t: ^testing.T) {
-	source := fixture()
 	Change :: struct { before, after: string }
 	for change in ([?]Change{
 		{`"format":"ITF"`, `"format":"ITF","format":"ITF"`},
@@ -107,8 +113,9 @@ strict_itf_rejects_extra_duplicate_missing_and_mistyped_fields :: proc(t: ^testi
 		{`"outcome":"clean"`, `"outcome":"none"`}, // Invalid for complete.
 		{`"detaches":{"#bigint":"0"}`, `"detaches":{"#bigint":"4"}`},
 	}) {
-		bad, replaced := strings.replace_all(source, change.before, change.after, context.temp_allocator)
+		bad, replaced := strings.replace_all(FIXTURE, change.before, change.after, context.temp_allocator)
 		testing.expect(t, replaced)
 		testing.expectf(t, replay_text(bad, 4) == 2, "strict decode for %s", change.after)
 	}
+	testing.expect_value(t, replay_text(FIXTURE, 4), 0)
 }
