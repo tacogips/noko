@@ -424,3 +424,251 @@ importer checks, fatal bad memory, both sanitizers, safety, package boundaries,
 check modes, migration ledger, default and release web gates and independent
 reviews. Full suite once at final integration. Dependent work stays blocked.
 No checks run for this design.
+
+## Addendum for the two pinned inputs
+
+**Invariant.** Every noninteger numeric token has exactly one approved
+historical site and spelling. No such token can enter a semantic value.
+Every dispatch field has exactly the reviewed value at its own observation,
+including an explicit unresolved value where required. Neither preservation
+check can discharge an obligation.
+
+Keep the approved text through line 426 at
+`9c8f5f00006f7e464a7f445791f8ed70de4cbead` as the original design.
+Review and pin this addition separately at its own commit. The checker
+base is `e8c64d86d9e0d1b0bcdce2c81069b82d934228e0`. The incoming
+logs do not certify a checked revision. bcpristine75.log reports
+Invalid dispatch at ceremony_matrix 1201. bcblobs75.log reports number
+during PinnedControls setup after seven boundary tests. bctr75.log is
+diagnostic only. None supplies expectations or a passing exit. Preserve
+the 33 ordered sources and separate joins pin, versions, lengths and
+SHA-256 checks above. The design revision format check alone does not
+close the outstanding design, first-review or transitive source pins.
+
+### Private boundary for a later reviewed change
+
+Only census.py and test_census.py as above. Keep the current public
+`inspect(blobs: Mapping[Version, bytes]) -> Invalid` until the full
+contract is independently satisfied. Use these private frozen types
+and comparisons, with brackets denoting ordered tuples.
+
+```text
+TimingToken = (ascii: bytes)                       # nominal, no numeric interface
+Timing = (site: Site, token: TimingToken)
+Directed = (tree: DirectedObject, history: [Timing])
+Count = (value: u32)
+BaselineOpen = ()                                 # distinct nominal tag
+Dispatch = [(column: DispatchColumn, value: Count | BaselineOpen)]
+_decode_directed(raw: bytes) -> Directed
+_check_dispatch(entry: Index, at: Site, actual: object,
+                coordinate: _Coordinate | None, use: Use | None) -> Dispatch
+```
+
+Both callers use the same helpers after _read_pins. Fail by _Mismatch
+with the existing Invalid boundary. The call owns the decoded tree,
+tokens, tuples and indexes, borrowed by comparisons only. Tests may
+retain their own validated snapshot through the control suite and use
+private overlays. No mutable shared edits, published tokens or raw
+diagnostics. DirectedObject is the original object tree with opaque
+leaves only at the following sites. Only strictly typed semantic subtrees
+feed witness comparisons. No token in Value, Fact, pointer arithmetic,
+counts, bounds, verdicts, evidence keys, gap resolution or output.
+
+### Historical token transcription
+
+Only `tests/browser_account/inventory/adversarial.json` at
+`1ec4e094a202a0b5905b5387f5df1088056732b1`, 863,949 bytes, SHA-256
+`077845d3cf7d7b6182115d3f67b7957b4c9d99947131b7250973c15da405a0b2`.
+Keep _decode unchanged for ordinary inputs. In the directed decoder
+use the same strict UTF-8, object, duplicate, integer and constant rules.
+Use the JSON parse_float callback solely to capture the original ASCII
+token as TimingToken before conversion. Never parse to float, Decimal,
+a scaled integer or a semantic string. Never normalize or reserialize.
+Walk the entire tree including arrays, unused branches and assetControls
+with exact typed path components and RFC6901 escaping. Require a bijection
+with the following 77 versioned object paths and exact bytes, including
+repeated spellings at distinct paths. Reject missing, duplicate, extra,
+moved or retyped leaves. An array cannot stand in for an object.
+
+Substitute each literal name for N in its group's path. Each adjacent
+number is the required token spelling.
+
+```text
+/B/pairs/N/historicalRefutation/seconds
+repeatCeremony 3.36  doubleRedeem 2.975  equalDeadline 2.862
+equalInvitation 2.792  changedSubject 2.805  staleCount 2.75
+cookieReentry 2.724  registerLogin 2.731  reuseSlot 2.713
+wrapSlot 2.729  evictLive 2.728  reviveLogout 3.383
+
+/S/pairs/N/historicalRefutation/seconds
+numericAlias 2.467  unelected 2.393  foreignOrigin 2.475
+fetchBypass 2.406  ambiguousCookie 2.417  deviceNull 2.414
+readFallback 2.423  lostRestore 2.655
+
+/V/pairs/N/historicalRefutation/elapsedSeconds
+skipScrub 2.574  autoPrompt 2.367  badLists 2.365
+missingHandle 2.204  omitTicket 2.141  lateSuccess 1.985
+retainRevoked 1.972  partialRender 2.003  statusAdopt 1.977
+
+/H/observations/refutations/N/elapsedSeconds
+afterReturn 2.114  staleGeneration 2.446  doubleLoan 2.169
+prematureClose 2.19  earlyFree 2.683  skipLogout 2.215
+
+/P/mutations/N/historicalRefutation/elapsedSeconds
+invertLocks 2.806  skipFence 2.451  staleImage 2.451
+retiredSend 3.09  resumeRevoked 2.5  pendingLoss 2.352
+resetAge 2.365  earlyNext 2.324  failedRelease 2.313
+orphanAbort 2.316  wrongDelete 2.355
+```
+
+For `/M/observations/steps/N/elapsedSeconds` take M from the first
+column and N from the header. A dash forbids that site. Last column
+uses `/M/observations/originalVeil/elapsedSeconds` for B, S, V and H,
+and only `/P/observations/historicalVeil/duration` for P.
+
+```text
+M  check  nominal disabled mutant prefix sim     last
+B  1.806  3.136   1.852    2.279  -      10.092  180.885
+S  1.457  2.412   1.574    1.819  -      6.85    98.321
+V  1.355  2.086   1.485    1.667  -      4.545   34.623
+H  1.52   2.042   1.313    1.485  1.528  6.236   38.483
+P  1.574  2.692   1.571    1.872  -      4.894   111.673
+```
+
+Reject unexpected numbers anywhere. No suffix match, generic metadata
+exemption or check-step exemption. Reject exponents, nonfinite constants,
+negative zero, numeric substitutions and extensions. Keep canonical integers
+within −2^63 through 2^64−1 and each narrower schema, strict bool separation,
+signed operands and exact leaf, set and list checks. P historicalVeil.seconds
+remains integer 180. Preservation outside the compared semantic subset
+still requires the original whole-blob pin.
+
+### Dispatch transcription and independent selection
+
+Use the original `tests/browser_account/inventory/ceremony_matrix.json` at
+`ddd2e549d47040a7c18e8c47094105449eae0114`,
+section SHA-256 `2e6a2c9f6bea8bc7da67933f2915eb8cccc2365359b6f9c449ac620185e20222`
+per cases-assembly. Compare against the assembled cases pin above.
+Freeze the following transcription independently of candidate tables.
+Use ceremony-coverage lines 7–12 for scope, external-cases 77–89 and
+450–473 and join-plan 115–191 and 379–396 for obligations. Literal
+identity alone supplies no behavioral oracle.
+
+Require tables.dispatchColumns in this exact order, then each dispatch
+object with exactly those keys. Read by name in this order, independently
+of sorted JSON member order.
+
+```text
+browserOptionsRequests browserFinishRequests serverFinishRequests finishHandler
+takes verificationAttempts credentialCommits invitationConsumptions counterCommits
+reservations inserts deletes promotions serverNextActivations clientNextAcceptances
+ordinaryFallback CReads CWrites GraphQL workerDispatch instanceDispatch
+```
+
+After the joined comparisons check all 129 expectations.entries in
+physical order once for table integrity. Each character in the first
+column below fixes one required field. Digits
+are exact JSON integers. Only ? requires the exact singleton object
+`{"open":"baselineCounts"}`. Compare tag and payload, including zero.
+No wildcard, default, bool, null, alternate reason or extra member.
+Require complete disjoint index coverage. These groups compress the
+specification only.
+
+```text
+000000000000000000000 3,5,6,7,8,9,18,22,23,42,43,44,73,74,75,76,77,79,80,82,83,84,85,86,87,88,89,90,98,99,100,101,102,116,119,120,122,123,124
+000000000000100000000 115,118
+000000000000110000000 117,121
+000000000001000000000 78,81,103,104,105,106
+001??0000000000000000 19,21,125
+011100000000000000000 27
+011110000000000000000 26
+011111000000000000000 24,25,28,29,30,34,40,127,128
+011111101000000000000 32
+011111101100000000000 64
+011111101110000000000 68
+011111101110110000000 110
+011111101110111000000 1,107
+01111110111011?000000 111
+011111101111000000000 65,66,67,69,70,108,109,113,114
+011111101111001000000 112
+011111101????00000000 41
+01111110?110111000000 126
+011111110000000000000 31
+011111110100000000000 57
+011111110110000000000 61
+011111110110100000000 0,91,94
+011111110111000000000 58,59,60,62,63,92,93,95,96,97
+011111110????00000000 38
+011???000000000000000 37,39
+022222110??0?00000000 35
+02222?110??0?00000000 33
+0?0000000000000000000 20
+100000000000000000000 4,13,14,15,16,17
+200000000000000000000 48,49
+?00000000000000000000 2
+??????????0?000000000 46,51,53,55,56
+??????????????0000000 10,11,12,36,45,47,50,52,54,71,72
+```
+
+Separately require these entries by the first walk's route, variant and
+suffix order for both algorithms. Compare indexByCase before using its
+result. Check every local and inherited use at its original census and
+Site `/ceremony_matrix/expectations/entries/{entry}/dispatch`. Supply
+both coordinate and Use there, neither for the table-only comparison.
+An equal vector at a different entry cannot substitute.
+
+```text
+either options/new   87  88  89  87  87  87  87  90
+enrollFinish/new     91  92  93  94  94  94  94  95  96  97
+loginFinish/new     107 108 109 110 110 111 110 112 113 114
+mappedStatus/mapped  98  99 100  87  87  87  87 101
+signedOut/unmapped   87  99 100  87  87  87  87 102
+signedOut/absent     87  99 100  87  87  87  87 102
+logoutAck/mapped    103 104 105 103 103 103 103 106
+logoutAck/absent     87  99 100  87  87  87  87 102
+```
+
+Cross-check finish take through insertion once, invitation versus counter
+by kind, one deletion on abort even with busy retry, promotion only on
+Complete and server activation only on completed login. Mapped logout
+deletes once even on delivery failure. Keep option observation zeros
+separate from request offers. At 1201 and 1317 only, delayed login
+entry 111 leaves clientNextAcceptances unresolved alongside false
+acceptsNext at this cut and one server activation and promotion. Preserve
+both deficit lists. Never infer a final receipt, count, zero, success or
+permission from BaselineOpen. Keep 1199, 1200 and 1202 at entry 110,
+1203 at 112 with one client acceptance despite server abort, and 1222
+at 87 with all zeros. Keep the separate view, effects, prefix, retry,
+ledger and refusal checks. Neither a deficit nor an open decision licenses
+an open dispatch field. Other families retain their own schemas.
+
+### Additional controls and remaining refusal
+
+Coordinator retains the outer size and digest negatives. Inside the same
+private comparisons after pin validation, check all 77 pairs and perturb
+each spelling separately. Include 3.360, exponent, quoted and integer
+substitutions, swapped sites, omission, duplicate key, extra token under
+an unused array, and a token in a semantic input. Require number for
+token mismatch, duplicateKey for duplicates and existing syntax and
+leaf failures at their own boundaries. Retain ordinary decoder negatives.
+
+Require dispatchColumns on column reorder, dispatchIndex on a valid but
+wrong selection (including 87 versus 98), dispatch on shape or value
+drift. Keep existing earlier bounds failures. Identify ceremony_matrix,
+entry as position for table-only failures, census and Use for occurrence
+failures, and first trusted column for a bad value. Exercise each marker
+against zero and one, each known field against a different count and an
+open marker, malformed reason, surplus key, missing zero, bool and overflow.
+Isolate each delayed use with the other unchanged. Swap 110 and 111 with
+compensating references and require independent rejection. Keep controls
+for 112, 87, a nonjoined open entry and a count of two.
+
+Require complete coordinator logs and final exits for pristine and all
+controls with supplied blobs, no skips. If implemented comparisons finish,
+the current pristine command must still exit 1 with
+`Invalid("independentComparisonIncomplete")`. Any earlier mismatch remains
+a separate blocker. No Open, acceptance or B execution here. The eventual
+Open requirement above remains gated on the entire independent comparison,
+source closure, outstanding controls and exact revision reviews. This is
+static transcription and comparison only. No new machine or exact algorithm,
+no additional formal obligation and no change to any deferred gate.
