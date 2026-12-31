@@ -127,7 +127,7 @@ service_child_view :: proc(
 	}
 	view.available = has_policy && links[0] && links[1] &&
 		service_child_binding(entry, view.row, approved, view.entry_digest) &&
-		posix.access("/usr/bin/sandbox-exec", {.X_OK}) == .OK
+		service_child_profile_supported() && posix.access("/usr/bin/sandbox-exec", {.X_OK}) == .OK
 	if opts.invoke && !view.available {return {}, "unavailable"}
 	return view, ""
 }
@@ -171,6 +171,9 @@ service_child_launch :: proc(
 	path, fits := service_child_join(path_buf[:], dir, "/" + SC_COPY)
 	if !fits {return 0, "stage"}
 
+	if !service_child_profile_supported() || posix.access("/usr/bin/sandbox-exec", {.X_OK}) != .OK {
+		return 0, "unavailable"
+	}
 	profile_buf: [SC_PROFILE_MAX]byte
 	profile, ok := service_child_profile(profile_buf[:], path)
 	if !ok {return 0, "launch"}
