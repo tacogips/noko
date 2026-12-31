@@ -5,6 +5,7 @@ package deliverylocal
 import "core:compress/deflate"
 import "core:fmt"
 import "core:hash"
+import "core:mem"
 import "core:os"
 import "core:strings"
 import "core:sys/posix"
@@ -152,8 +153,9 @@ check_delivery_recovery :: proc(t: ^testing.T, at_stage: bool) {
 	   !testing.expect_value(t, os.write_entire_file(fmt.tprintf("%s/source/vendor/hako/.raven/libhako_sqlite.a", root), "fixture"), nil) {return}
 	compiler := fmt.tprintf("%s/toolchain/odin", root)
 	image := CUSTODY_MACHO
-	if !testing.expect(t, valid_image(transmute([]u8)image[:])) ||
-	   !testing.expect_value(t, os.write_entire_file(fmt.tprintf("%s/toolchain/image", root), transmute([]u8)image[:]), nil) ||
+	image_bytes := mem.slice_to_bytes(image[:])
+	if !testing.expect(t, valid_image(image_bytes)) ||
+	   !testing.expect_value(t, os.write_entire_file(fmt.tprintf("%s/toolchain/image", root), image_bytes), nil) ||
 	   !testing.expect_value(t, os.write_entire_file(compiler, CUSTODY_COMPILER), nil) ||
 	   !testing.expect_value(t, os.chmod(compiler, os.perm(0o755)), nil) {return}
 
