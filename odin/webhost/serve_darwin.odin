@@ -42,6 +42,12 @@ Serve_Error :: enum u8 {
 // Receives the readiness line once, after publication.
 Announce_Proc :: #type proc(line: string) -> bool
 
+// An optional static document and its quoted CSP hash sources. The strings
+// are borrowed for the duration of serve. The zero value leaves it unmounted.
+Browser_Document :: struct {
+	body, script_csp, style_csp: string,
+}
+
 @(private)
 MAX_CONNECTIONS :: 128
 @(private)
@@ -787,6 +793,7 @@ serve :: proc(
 	settings := Settings{},
 	device_root := "", // borrowed for the whole call, empty without a mount
 	drafter := Drafter{}, // borrowed for the whole call, zero without an agent
+	browser := Browser_Document{},
 ) -> (result: Serve_Error) {
 	// serve owns an opened GraphQL context from here on, on every return.
 	mounted_graphql := graphql
