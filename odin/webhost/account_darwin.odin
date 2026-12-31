@@ -179,4 +179,3 @@ account_observe_cut :: proc(host: ^Account_Host, observer: lw.Account_Observer, 
 	}
 	return lw.account_observe(&host.guard, observer, .busy if lock == .busy else .checked)
 }
-
