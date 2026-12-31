@@ -101,6 +101,13 @@ def absolute(path):
     return path
 
 
+def _check_physical_name(fd, path):
+    if sys.platform == "darwin":
+        # Darwin F_GETPATH reports the spelling of the opened object, including case.
+        name = fcntl.fcntl(fd, 50, bytes(MAX_PATH + 1)).split(b"\0", 1)[0]
+        require(name == os.fsencode(path), f"nonphysical path spelling: {path}")
+
+
 @contextmanager
 def directory(path):
     """Walk all components by descriptor without following symlinks."""
@@ -113,8 +120,10 @@ def directory(path):
             os.close(fd)
             fd = child
         require(os.path.samestat(os.fstat(fd), path.lstat()), f"directory replaced: {path}")
+        _check_physical_name(fd, path)
         yield fd
         require(os.path.samestat(os.fstat(fd), path.lstat()), f"directory replaced: {path}")
+        _check_physical_name(fd, path)
     finally:
         os.close(fd)
 
@@ -148,6 +157,7 @@ def inspect_file(path, *, mode=None, output=None, limit=None):
         with os.fdopen(fd, "rb") as stream:
             opened = os.fstat(fd)
             require(signature(opened) == signature(before), f"file replaced: {path}")
+            _check_physical_name(fd, path)
             if mode is not None:
                 require(opened.st_nlink == 1 and pin(opened)[2:] == (os.getuid(), mode) and
                         opened.st_uid == os.geteuid(),
@@ -167,6 +177,7 @@ def inspect_file(path, *, mode=None, output=None, limit=None):
             require(signature(os.fstat(fd)) == signature(opened) ==
                     signature(os.stat(path.name, dir_fd=parent, follow_symlinks=False)),
                     f"file drift: {path}")
+            _check_physical_name(fd, path)
     return File(path, pin(opened), opened.st_size, h.hexdigest())
 
 
@@ -1023,6 +1034,7 @@ def record_fd(file):
         fd = os.open(file.path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
         try:
             st = os.fstat(fd)
+            _check_physical_name(fd, file.path)
             require(stat.S_ISREG(st.st_mode) and pin(st) == file.pin and st.st_nlink == 1 and
                     0 < st.st_size == file.size <= 8192 and
                     os.path.samestat(st, file.path.lstat()), "launch descriptor differs")
@@ -1154,6 +1166,14 @@ def run_history(inventory, identity, *, runner, output, build_root, build=None,
         require(runner.bound != frozen, "runner build does not match history route")
         require((build is not None) == (history.route == "private"),
                 "missing or unexpected companion build")
+        if not frozen:
+            members = ["trace.itf.json", "launch.bin"]
+            if build:
+                members.extend(("projection.bin", "companion.log", "companion.stderr.log", "companion.json"))
+            if history.lane == "handoff" and (build or history.schema == 2):
+                members.append("entry.json")
+            for member in members:
+                _path_bytes(output / member)
         if build:
             require(build.lane == history.lane and build.runner == runner and
                     bool(build.worker) == (history.lane == "handoff"), "build binding mismatch")

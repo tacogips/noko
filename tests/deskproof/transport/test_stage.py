@@ -434,7 +434,7 @@ class NativeRoundTrip(unittest.TestCase):
     def setUpClass(cls):
         import shutil
 
-        cls.root = Path(tempfile.mkdtemp(prefix="deskproof-native-control.")).resolve()
+        cls.root = Path(tempfile.mkdtemp(prefix="deskproof native control.")).resolve()
         cls.checkout = cls.root / "checkout"
         cls.checkout.mkdir(mode=0o700)
         cls.output = cls.checkout / ".raven"
@@ -506,8 +506,12 @@ class NativeRoundTrip(unittest.TestCase):
         stage.verify(cls.compiler)
         for file in sources.values():
             stage.verify(file)
-        names = json.loads(dependencies.read_bytes(), object_pairs_hook=stage._unique_object)
-        observed = {Path(path).resolve() for path in names["source_files"]}
+        dependency_file = stage.inspect_file(dependencies)
+        names = json.loads(stage.read_pinned(dependency_file), object_pairs_hook=stage._unique_object)
+        source_files = names["source_files"]
+        observed = {(witness / path).resolve(strict=True) for path in source_files}
+        if len(observed) != len(source_files):
+            raise AssertionError("compiler dependency report contains source aliases")
         if not set(sources) <= observed:
             raise AssertionError(f"compiler omitted pinned control sources: {set(sources) - observed}")
         transport_members = {path for path in observed if path.is_relative_to(stage.HERE) or
@@ -519,7 +523,7 @@ class NativeRoundTrip(unittest.TestCase):
         receipt = stage.write(witness / "receipt.json", stage.canonical({
             "exitStatus": code, "argv": process["argv"], "process": process, "executable": binary.record(),
             "compiler": cls.compiler.record(), "sources": [file.record() for file in sources.values()],
-            "dependencies": stage.inspect_file(dependencies).record(),
+            "dependencies": dependency_file.record(),
             "resolvedInputs": [stage.inspect_file(path).record() for path in sorted(observed)],
         }))
         return binary, receipt
@@ -527,8 +531,7 @@ class NativeRoundTrip(unittest.TestCase):
     def prepare(self, name, lane="owner", route="private", scenario="clean"):
         inputs = self.output / f"input-{name}"
         inputs.mkdir(mode=0o700)
-        model = stage.write(inputs / "control.model", b"deskproof native control v1
-")
+        model = stage.write(inputs / "control.model", b"deskproof native control v1\n")
         trace = stage.write(inputs / "control.itf.json", stage.canonical({
             "scenario": scenario, "states": ["init", "dispatch", "dispatch"],
         }))
@@ -572,6 +575,10 @@ class NativeRoundTrip(unittest.TestCase):
                 peer_err = self.observed(output / "companion.stderr.log")
                 self.assertIn(f"PEER launch {launch}", peer)
                 self.assertIn(f"PEER projection {projection}", peer_err)
+                self.assertIn(f"PEER cwd {record['caseRoot']}", peer)
+                self.assertEqual(set(record["caseChildren"]), {"home", "scratch", "config", "data", "state", "cache"})
+                self.assertEqual(Path(record["trace"]["path"]).parent, output)
+                self.assertNotEqual(Path(record["caseRoot"]), output)
                 self.assertEqual([line for line in runner if line.startswith(
                     ("CHECKOUT send ", "CHECKOUT compare ", "CHECKOUT checkpoint "))],
                     [f"CHECKOUT {phase} {i}" for i in range(3) for phase in ("send", "compare", "checkpoint")])
@@ -599,6 +606,11 @@ class NativeRoundTrip(unittest.TestCase):
             byte = data[index] ^ 1 if value is None else value
             return data[:index] + bytes([byte]) + data[index + 1:]
 
+        def writable_runner(raw, peer):
+            runner_path_length = int.from_bytes(raw[205:209], "big")
+            mode_low_byte = 209 + runner_path_length + 23
+            return change_byte(raw, mode_low_byte, 0xc0), peer  # 0100500 becomes 0100700.
+
         cases = (
             ("old-layout", "owner", lambda raw, peer: (b"NDLR" + raw[4:], peer), "identity Record"),
             ("trailing", "owner", lambda raw, peer: (raw + b"\0", peer), "identity Record"),
@@ -606,6 +618,7 @@ class NativeRoundTrip(unittest.TestCase):
             ("path-size", "owner", lambda raw, peer: (change_byte(raw, 205, 0xff), peer), "identity Record"),
             ("selector", "owner", lambda raw, peer: (change_byte(raw, 7, 1), peer), "identity Record"),
             ("nonce", "owner", lambda raw, peer: (raw[:13] + bytes(32) + raw[45:], peer), "identity Record"),
+            ("runner-mode", "owner", writable_runner, "identity Record"),
             ("trace-pin", "owner", lambda raw, peer: (change_byte(raw, len(raw)-41), peer), "bind Path"),
             ("budget", "owner", lambda raw, peer: (change_byte(raw, len(raw)-1), peer), "identity Record"),
             ("old-projection", "owner", lambda raw, peer: (raw, b"NDPI" + peer[4:]), "open Record"),
@@ -643,8 +656,7 @@ class NativeRoundTrip(unittest.TestCase):
                     elif name == "record-offset":
                         os.lseek(records[9], 1, os.SEEK_SET)
                     else:
-                        case, = Path(env["TMPDIR"]).glob("case")
-                        (case / "home").chmod(0o750)
+                        (Path(env["TMPDIR"]) / "case" / "home").chmod(0o750)
                     return spawn(argv, cwd, env, records, cleanup)
 
                 with patch.object(stage, "_spawn", fault), self.assertRaises(stage.Rejected):
@@ -661,6 +673,7 @@ class NativeRoundTrip(unittest.TestCase):
         self.assertNotIn("CHECKOUT send", (output / "stdout.log").read_text())
         if (output / "companion.log").exists():
             self.assertEqual((output / "companion.log").read_bytes(), b"")
+            self.assertEqual((output / "companion.stderr.log").read_bytes(), b"")
             report = json.loads((output / "companion.json").read_bytes())
             self.assertEqual(report["pid"], 0)
             self.assertIsNone(report["exitStatus"])

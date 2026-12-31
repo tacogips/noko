@@ -207,8 +207,9 @@ control_record :: proc(cur: ^Cursor, p: ^Plan, projection: bool) {
 }
 
 @(private)
-control_file :: proc(path: string, data: []u8) -> bool {
-	return os.write_entire_file(path, data) == nil && os.chmod(path, transmute(os.Permissions)u32(0o400)) == nil
+control_file :: proc(path: ^Path, data: []u8) -> bool {
+	return os.write_entire_file(path_text(path), data) == nil &&
+	       px.chmod(cstring(raw_data(path[:])), transmute(px.mode_t)u16(0o400)) == {}
 }
 
 @(private)
@@ -264,9 +265,13 @@ control_parent :: proc(t: ^testing.T, root: string, variant: Control) -> bool {
 	if !testing.expect(t, pid_path(px.getpid(), raw_data(runner[:]), MAX_PATH) > 0) do return false
 	plan.runner, err = control_image(runner, false, end)
 	if !testing.expect_value(t, err, .None) do return false
+	if !testing.expect(t, plan.runner.pin.mode == 0o100500,
+	                   "seal the private link-control executable to mode 0500 before running it") {
+		return false
+	}
 	sibling := control_path(root, "/peer")
 	if !testing.expect(t, os.copy_file(path_text(&sibling), path_text(&runner)) == nil &&
-	   os.chmod(path_text(&sibling), transmute(os.Permissions)u32(0o500)) == nil) {
+	   px.chmod(cstring(raw_data(sibling[:])), transmute(px.mode_t)u16(0o500)) == {}) {
 		return false
 	}
 	p.sibling, err = control_image(sibling, false, end)
@@ -276,8 +281,7 @@ control_parent :: proc(t: ^testing.T, root: string, variant: Control) -> bool {
 	trace_path := control_path(root, "/trace")
 	scenario := control_path(root, "/scenario")
 	mode := [1]u8{u8(variant)}
-	if !testing.expect(t, control_file(path_text(&trace_path), trace[:]) &&
-	   control_file(path_text(&scenario), mode[:])) {
+	if !testing.expect(t, control_file(&trace_path, trace[:]) && control_file(&scenario, mode[:])) {
 		return false
 	}
 	plan.trace, err = control_image(trace_path, false, end)
@@ -287,15 +291,19 @@ control_parent :: proc(t: ^testing.T, root: string, variant: Control) -> bool {
 	record, projection: [MAX_RECORD]u8
 	w := Cursor{data = record[:]}
 	control_record(&w, &plan, false)
+	// NDPL has 473 fixed bytes and four present paths for this Approval fixture.
+	launch_size := 473 + len(path_text(&runner)) + len(path_text(&sibling)) + len(root) + len(path_text(&trace_path))
+	if !testing.expect(t, !w.bad && w.offset == launch_size) do return false
 	p.id.launch = digest(record[:w.offset])
 	r := Cursor{data = projection[:]}
 	control_record(&r, &plan, true)
+	if !testing.expect(t, !r.bad && r.offset == 397) do return false
 	if variant == .Bad_Record do w.offset += 1
 	if variant == .Bad_Projection do r.offset += 1
 	record_path := control_path(root, "/record")
 	project_path := control_path(root, "/projection")
-	if !testing.expect(t, !w.bad && !r.bad && control_file(path_text(&record_path), record[:w.offset]) &&
-	   control_file(path_text(&project_path), projection[:r.offset])) {
+	if !testing.expect(t, control_file(&record_path, record[:w.offset]) &&
+	   control_file(&project_path, projection[:r.offset])) {
 		return false
 	}
 	if !testing.expect(t, px.fcntl(RECORD_FD, .GETFD) < 0 && px.fcntl(PROJECTION_FD, .GETFD) < 0) do return false
@@ -304,9 +312,19 @@ control_parent :: proc(t: ^testing.T, root: string, variant: Control) -> bool {
 	defer testing.expect_value(t, close_fd(&record_fd), .None)
 	if !testing.expect(t, control_mount(&project_path, projection_fd)) do return false
 	defer testing.expect_value(t, close_fd(&projection_fd), .None)
+	if variant == .Roundtrip {
+		// Compare bytes read through both mounted ABI slots before binding the trace.
+		for fd, i in ([2]px.FD{record_fd, projection_fd}) {
+			want := record[:w.offset] if i == 0 else projection[:r.offset]
+			read_buf: [MAX_RECORD]u8
+			got, record_err := read_record(fd, read_buf[:], end)
+			if !testing.expect_value(t, record_err, .None) || !testing.expect(t, bytes.equal(got, want)) do return false
+		}
+	}
 	bound, bind_err := bind(path_text(&trace_path), trace[:], .Approval, .Current, .Init, p.id.rows)
 	if variant == .Bad_Record do return testing.expect_value(t, bind_err, .Record)
 	if !testing.expect_value(t, bind_err, .None) do return false
+	if !testing.expect_value(t, bound, plan) do return false
 
 	parent := Parent_Fds{service = control_service, interests = control_interests}
 	dirs := [?]string{"/workspace", "/install", "", "/source", "/toolchain"}
@@ -507,7 +525,7 @@ private_link_sessions :: proc(t: ^testing.T) {
 		                 "/workspace", "/install", "/source", "/toolchain"}
 		for leaf in dirs {
 			path := control_path(case_root, leaf)
-			if !testing.expect(t, os.mkdir(path_text(&path), transmute(os.Permissions)u32(0o700)) == nil) {
+			if !testing.expect(t, px.mkdir(cstring(raw_data(path[:])), transmute(px.mode_t)u16(0o700)) == {}) {
 				return
 			}
 		}

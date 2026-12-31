@@ -29,6 +29,7 @@ serve :: proc(lane: link.Lane) -> int {
 	projection := link.digest_text(link.server_projection_digest(&server))
 	fmt.println("PEER launch", string(launch[:]))
 	fmt.eprintln("PEER projection", string(projection[:]))
+	if !observe_case() do return 1
 	mode: u16
 	observed: u8
 	held_writer := px.FD(-1)
@@ -93,6 +94,23 @@ serve :: proc(lane: link.Lane) -> int {
 		fmt.println("PEER sent", req.index)
 		fmt.eprintln("PEER reply", req.index)
 	}
+}
+
+observe_case :: proc() -> bool {
+	root: link.Path
+	if px.getcwd(raw_data(root[:]), len(root)) == nil || root[len(root)-1] != 0 do return false
+	cwd := string(cstring(raw_data(root[:])))
+	keys := [?]cstring{"HOME", "TMPDIR", "TMP", "TEMP", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"}
+	leaves := [?]string{"/home", "/scratch", "/scratch", "/scratch", "/config", "/data", "/state", "/cache"}
+	for key, i in keys {
+		value := px.getenv(key)
+		if value == nil do return false
+		path := string(value)
+		if len(path) != len(cwd)+len(leaves[i]) || path[:len(cwd)] != cwd || path[len(cwd):] != leaves[i] do return false
+	}
+	if px.getenv("OTEL_SDK_DISABLED") == nil || string(px.getenv("OTEL_SDK_DISABLED")) != "true" do return false
+	fmt.println("PEER cwd", cwd)
+	return true
 }
 
 approval_service :: proc(end: u64) -> bool {
