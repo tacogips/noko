@@ -338,8 +338,19 @@ module custody {
     present.with("names", "extra"), noRead.with("probe", "value"), present.with("digest", 0),
     present.with("digest", 2)]
 
+  val heldCandidate = and {
+    s.physical, s.applyTried, s.slot == "Candidate",
+    s.domain == "StageRoot" or s.domain == "StageMember",
+    s.destination.inode == 3, valid(s.destination),
+    s.stored == blank, s.staged == blank, s.save == "None",
+    not(s.opened), not(s.blocked), s.installed == noInventory,
+    s.leaseAcquires == 1, s.leaseReleases == 1, s.creations == 0,
+    last.op == "create", last.arg == "Candidate", last.result == "Created",
+    last.index == 3, last.observedStamp == s.destination.stamp,
+  }
   action stutter: bool = all {
-    s.stored.complete or s.blocked, s' = s, last' = last, dispatched' = false,
+    s.stored.complete or s.blocked or heldCandidate,
+    s' = s, last' = last, dispatched' = false,
   }
 
   action step = any {
