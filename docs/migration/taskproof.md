@@ -1,7 +1,10 @@
 # Task policy and continuation proof contract
 
 Source baseline `59138034`, survey ranks 3 and 4. This is a design, with both
-implementation phases open. Add only under `tests/taskproof/`. Preserve the
+implementation phases open. Put the specifications, fixture helpers, replay
+and controls under `tests/taskproof/`. The sole additional source is the
+phase 2 package test `odin/workhost/taskproof_darwin_test.odin`. The inventory
+and gate owners handle registration separately before integration. Preserve the
 existing owners, interfaces, limits, proofs, directed and seeded traces,
 mutations, negative fixtures and process gates. No change to scheduling,
 validation, production policy or signature algorithms.
@@ -51,7 +54,8 @@ Add `Accounting.lean` for the changed history fold still missing from
 `task-enforcement.md:98`. No second custody theorem. Use arbitrary lists and
 natural numbers capped at U = 2^64−1. Prove the following against declarative
 definitions, without axioms or admits. Export boundary examples as exact
-decimal data for replay, never through floating point.
+decimal data for replay, never through floating point. Use the proved
+literal table below so export needs no executable Lean entry point.
 
 1. `meter_exact` equates the fold to min(U, sum of last values per nonempty
    execution ID **within each attempt**, then across attempts). Keep the
@@ -86,6 +90,38 @@ decimal data for replay, never through floating point.
    canonical distinct violations, missing facts, state and stop decision in
    the abstract successful write. Denied or rolled-back writes preserve the
    prior snapshot. SQLite agreement needs phase 2.
+
+### Accounting examples
+
+End `Accounting.lean` with one contiguous, reviewed block of closed named
+theorems to EOF. Use one line per case of the form
+`theorem vector_ID : observe [INPUT] = some [OUTPUT] := by decide`.
+Here ID is a unique ASCII identifier and each bracket encloses a nonempty
+comma-separated list of canonical decimal naturals. Define
+`observe : List Nat → Option (List Nat)` above the block. Decode a case tag
+and its operands, reject invalid encodings with none, then project the
+proved definitions. Never dispatch on the theorem name or expected result.
+Document each tag's input and result layout beside it, including separate
+presence, sign and known bits, lengths for ordered rows and explicit enum
+codes. Cover all four obligations, including repeated and missing last
+values, U plus one via two charges, both counters at max−2, max−1 and max,
+zero and exact limits, missing versus exhausted, judgment order, freshness
+and rollback. Review the exact ID set and layouts independently in replay.
+
+Phase 1 adds `vectors.py` as a fixture reader only. After proof success on
+the same source digest, parse the entire final block with a strict full-line
+grammar, starting at a unique standalone `-- taskproof vectors` marker.
+Require top-level declarations in the audited module, no comments or
+directives in the block, and byte-for-byte reconstruction of that suffix
+from the rows. Reject extra, missing, duplicate or malformed cases. Emit
+one JSON line per theorem with id, input and output arrays of decimal
+strings (id is a string). Use exclusive creation and check close. Bind the
+source, reader, case inventory and output digests and count to the proof
+log. The kernel checks each equality. The reader only transcribes it.
+Phase 2 checks the entire file, widths before conversion, and the exact ID
+set. Construct native fixtures from input alone and compare each result
+field in order. Changing one expected digit must fail comparison, and
+dropping a case must fail coverage. Keep both controls on private copies.
 
 Add three finite Quint modules with `init`, `step`, `safe`, named
 `*_run` witnesses and the named negative properties below. Record `op="init"`
@@ -220,7 +256,18 @@ authority, settlement or measurement outputs into production.
   Never infer an entry from a row. For expired slot consumption inaccessible
   through dispatch, isolate `odin/workhost/taskproof_darwin_test.odin`
   at private `task_run_enter_successor_commit` with a real reserved slot,
-  elapsed window and repeat attempt. Keep exact tick equality in Quint,
+  elapsed window and repeat attempt. Name the test
+  `taskproof_expired_slot_consumed`. Prepare through
+  `task_run_prepare_successor` with a private signed source and explicit
+  decider. Keep admission live, host open, ticket committable, proposal
+  and grant matching and wall interval valid. Before publishing to any
+  worker, backdate only `approval_started` by the positive approval window
+  with `time.tick_add`. Require false, gate unheld, slot approval cleared,
+  launch token zeroed and unchanged durable state. Restore the tick and
+  retry the captured pair without reapproval, requiring refusal again.
+  Use an independent fresh live approval as a successful control and
+  release the held admission lock before teardown. No sleeps.
+  Keep exact tick equality in Quint,
   since the host reads real ticks. No exported test hook.
 * Require first differing observables for mutants dropping prior usage,
   using terminal emptiness at Start, skipping convergence-only reruns,
@@ -231,21 +278,64 @@ authority, settlement or measurement outputs into production.
 
 ## Coordinator acceptance
 
-Use one reviewed `python3 -B scripts/migration/formal.py group GATE` for
-compatible parts when registered. No taskproof group exists at baseline.
-Follow `proofreuse.md` and the reference match/seed arrays. Keep searches
-out of group configuration. For uncovered parts prefix each command below
-with `python3 -B scripts/migration/formal.py`. M is each new model path,
-N each listed no-property of that model. DIR is fresh per model under .raven.
+### Discovery and ownership
+
+Keep the multi-model SQLite replay, its fixture reads, direct ITF producers,
+searches and mode-specific mutations together under the existing
+`verify:task-command-parity` gate. At this baseline its
+`tests/task_command/check.py` does **not** run taskproof and there is no
+root `raven.json`. Require a separate reviewed handoff to that gate's owner
+to invoke the following checks in addition to every current check. The
+inventory owner must merge these exact entries into the version 1 root
+`skip` map with that wiring, before accepting discovery.
+
+```json
+{
+  "tests/taskproof/replay": "verify:task-command-parity multi-model SQLite replay and mutants in each mode",
+  "tests/taskproof/History.qnt": "verify:task-command-parity direct History witnesses and simulation for replay",
+  "tests/taskproof/Interrupt.qnt": "verify:task-command-parity direct Interrupt witnesses and simulation for replay",
+  "tests/taskproof/Authority.qnt": "verify:task-command-parity direct Authority witnesses and simulation for replay",
+  "tests/taskproof/Accounting.lean": "verify:task-command-parity direct proof coupled to decimal vector export"
+}
+```
+
+Give each future checked-in regression directory its own exact direct
+entry and replay obligation when added. No parent exclusion, competing
+`replays` mapping or grouped searches. Follow `proofreuse.md` for starter
+and bootstrap coverage. Require current `formal.py group test` discovery
+and execution at final integration with matching reasons, no overlapping
+parts, zero unresolved, failed or blocked, and separate complete direct
+logs at the same revision. A named gate alone supplies no coverage.
+Missing wiring, inventory or evidence leaves integration open.
+
+### Phase 1 commands
+
+Use a fresh private `out=$(mktemp -d "$PWD/.raven/taskproof.XXXXXXXX")`
+under umask 077. For each of History, Interrupt and Authority set
+`M=tests/taskproof/$name.qnt`, `DIR=$out/$name` and run
+`mkdir "$DIR" "$DIR/directed" "$DIR/random"` before either producer.
+Use fresh destinations even for restored products. The test pattern
+also matches run-0.itf.json in a shared directory. Prefix each formal
+line below with `python3 -B scripts/migration/formal.py`. Prove once,
+check, test, run and verify per model, and refute separately for every
+listed no-property N of that model.
 
 ```
 raven lean prove tests/taskproof/Accounting.lean
 raven quint check M
-quint test M --backend rust --match '_run$' --seed 12345 --out-itf DIR/{test}-{seq}.itf.json
-quint run M --backend rust --invariant safe --seed 12345 --max-samples 1000 --max-steps 60 --n-traces 1000 --out-itf DIR/run-{seq}.itf.json
+quint test M --backend rust --match '_run$' --seed 12345 --out-itf "DIR/directed/{test}-{seq}.itf.json"
+quint run M --backend rust --invariant safe --seed 12345 --max-samples 1000 --max-steps 60 --n-traces 1000 --out-itf "DIR/random/run-{seq}.itf.json"
 raven quint verify M --invariant safe
 raven quint refute M N
 ```
+
+Substitute M, DIR and N literally with the paths and names above. After
+the proof, export once from the checkout root with
+`python3 -B tests/taskproof/vectors.py tests/taskproof/Accounting.lean "$out/accounting.jsonl"`.
+This is an ordinary fixture command outside the formal wrapper.
+`raven lean prove` audits the declarations without emitting vectors.
+`formal.py:eval_command` admits only the existing producers. Do not use
+`lean --run`, change its allowlist or parse diagnostic output.
 
 Require every directed witness, exact trace counts and successful proof,
 check and simulation before search. Confirm `raven veil install --check`
@@ -256,6 +346,92 @@ each refute exit 0 violated N with matching witness (Rust first, seed 42,
 180 s per search. Never repeat timeout. Retry system kill once alone.
 Only one named model after native no verdict may use Java with recorded
 justification and teardown. Keep original evidence.
+
+### Phase 2 commands
+
+These are proposed interfaces for the new test files. Run from the root
+on Darwin with the gate's prepared Hako SQLite and HTTP TLS dependencies,
+the pinned tools and a credential-free environment. Follow
+`tests/native_completion/check.sh` for isolation. Resolve
+`root=$(python3 -B scripts/odin_paths.py)` before changing HOME, allocate
+`run=$(mktemp -d "$root/run.XXXXXXXX")`, set TMPDIR, TMP and TEMP to it,
+and set HOME to a new mode-0700 directory inside it. Give every invocation
+a fresh private store there, with synthetic identities, local fixtures and
+no provider, network or desktop access. Remove only owned scratch on exit.
+Use the accepted phase 1 products under `$out` after checking their manifest
+(revision, digests, model, seed, directed names and counts). Preserve a
+separate durable evidence directory under .raven. No implicit regeneration.
+
+Use POSIX sh with `set -eu` and the following argument vectors. Record
+each command separately. As in `tests/task_command/check.py`, run none
+by default and both none and speed only for ODIN_CHECK_RELEASE=1.
+
+```sh
+. scripts/check-modes.sh
+vet='-vet -vet-nil-deref -vet-uninitialized -vet-atomic-access'
+odin check tests/taskproof/replay $vet -vet-packages:main
+odin check odin/workhost -no-entry-point $vet -vet-packages:workhost
+for mode in $check_modes; do
+  bin="$out/replay-$mode"
+  host="$out/workhost-$mode"
+  odin build tests/taskproof/replay $vet -vet-packages:main -o:"$mode" -out:"$bin"
+  odin build odin/workhost -build-mode:test $vet -vet-packages:workhost -o:"$mode" \
+    -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_LOG_STATE_CHANGES=true \
+    -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$host"
+  python3 -B tests/native_tests.py "$host" 1 workhost.taskproof_expired_slot_consumed
+  "$host"
+  "$bin" vectors "$out/accounting.jsonl"
+  for name in History Interrupt Authority; do
+    "$bin" traces "$name" "$out/$name/directed" "$out/$name/random"
+  done
+  python3 -B tests/taskproof/controls.py vectors "$bin" "$out/accounting.jsonl"
+  python3 -B tests/taskproof/controls.py mutants "$mode" "$bin" "$out"
+done
+```
+
+Require the exact successful terminal test and count via
+`tests/native_tests.py`, as in the native Settings journey. Preserve the
+whole workhost suite with the unfiltered invocation of that same binary.
+Apply `tests/native_tests.py:complete` to its status and complete output
+and require the reviewed guard tests and new case by name.
+Require replay totals per model and
+stream, one trace per reviewed directed run, all 1,000 random traces per
+model, every row and all checked-in regressions. Read directories in sorted
+order, reject unexpected files or mismatched sources, and enumerate any
+regressions separately by model from the reviewed test inventory. Keep
+the catalog journey's own unmodified CLI, barrier probe, driver and
+private evidence checks. Correlate its cuts with replay by case and
+observable, never substitute the probe for the clean consumer.
+
+`controls.py` must reject modes outside `check_modes.select(("none", "speed"))`.
+For vectors, run `"$bin" vectors "$copy"` on each altered file above.
+For mutants, follow the isolated source-copy pattern in
+`tests/task_command/check.py:mutant_tree`. For each mutation already
+required above, pin a unique production source replacement, model,
+directed witness, first differing row, field and expected/actual values
+before execution. Create a new `tree` beneath `$out` per mode and mutant,
+preserving relative imports, schema paths and prepared dependencies.
+Copy the affected sources as regular files, never write through links,
+and leave the checkout, vendor, replay, oracle and traces unchanged.
+Require exactly one replacement and verify the diff. With `trace` the
+single pinned directed ITF, run these commands individually under the
+helper, capturing the expected nonzero child status explicitly.
+
+```sh
+"$bin" one "$name" "$trace"
+odin build "$tree/tests/taskproof/replay" $vet -vet-packages:main -o:"$mode" -out:"$tree/mutant"
+"$tree/mutant" one "$name" "$trace"
+```
+
+Use the same decoder and comparator in single-trace and directory modes.
+Require clean exit 0 and build exit 0, then mutant exit 1 with the exact
+predicted first mismatch. Require exit 1 for the changed vector field and
+exit 2 for the missing ID with the corresponding diagnostics. The helper
+returns zero only for a complete matching inventory. A crash, timeout,
+skipped case, unrelated error or surviving mutant fails the gate. Retain
+the per-child argv, effective mode, fixture and binary digests, witness,
+complete stdout/stderr log paths and final exit statuses, including
+expected failures. Require zero for every positive command and helper.
 
 Preserve old 12345/5162887 seeds, 50×30 per seed for both command/run,
 custody 50×40 at 5162887, all named runs and regressions. On changes key
