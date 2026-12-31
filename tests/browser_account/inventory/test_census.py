@@ -286,6 +286,55 @@ class PinnedControls(Control):
                     self.rejects("tupleField", census._segment, modified, c, segment.parent, use,
                                  use=use, census_index=n, field=field)
 
+    def test_snapshot_failures_keep_direct_and_inherited_occurrence_diagnostics(self):
+        section = self.section
+        tables = section["tables"]
+        snapshots = tables["snapshots"]
+        n = 1188
+        index = snapshots["indexByCase"][n]
+        pair = snapshots["entries"][index]
+
+        def with_snapshots(**changes):
+            return {**section, "tables": {**tables, "snapshots": {**snapshots, **changes}}}
+
+        def with_pair(replacement):
+            entries = list(snapshots["entries"])
+            entries[index] = replacement
+            return with_snapshots(entries=entries)
+
+        choices = list(snapshots["indexByCase"])
+        choices[n] = len(snapshots["entries"])
+        mutations = [
+            ("tableTag", "snapshots", with_snapshots(table="setups")),
+            ("tableCount", "snapshots", with_snapshots(entries=snapshots["entries"][:-1])),
+            ("entryIndex", "snapshots", with_snapshots(indexByCase=choices)),
+            ("snapshotPair", "before", with_pair({"before": pair["before"]})),
+        ]
+        for column, side, other_side in ((7, "before", "after"), (8, "after", "before")):
+            rows = list(section["cases"])
+            row = list(rows[n])
+            row[column] = [n, other_side]
+            rows[n] = row
+            mutations.append(("snapshotSide", side, {**section, "cases": rows}))
+            mutations.append(("snapshotOpen", side, with_pair({
+                **pair, side: {**pair[side], "fullDurableAndVolatile": {"open": "baselineCounts"}},
+            })))
+
+        for path in ((1188,), (1196, 1188), (1206, 1196, 1188)):
+            joins = tuple(self.coordinates[number].case.join for number in path)
+            expected_use = census.Use(joins[0], joins)
+            world = self.worlds[path[0] - 1130]
+            segment = world.segments[0]
+            self.assertEqual(segment.case.census, n)
+            self.assertEqual(segment.use, expected_use)
+            args = (self.coordinates[n], segment.parent, segment.use)
+            self.assertEqual(census._segment(section, *args), segment)
+            for rule, field, altered in mutations:
+                with self.subTest(path=path, rule=rule, field=field):
+                    report = self.rejects(rule, census._segment, altered, *args,
+                                          use=expected_use, census_index=n, field=field)
+                    self.assertEqual(report.family, census._CEREMONY)
+
     def test_every_occurrence_rejects_step_edits_in_its_own_use(self):
         step_rows = self.section["tables"]["stepRows"]
         for world in self.worlds:
@@ -687,7 +736,8 @@ class PinnedControls(Control):
             choices[n] = wrong
             altered = {**self.section, "expectations": {**table, "indexByCase": choices}}
             self.rejects("entryIndex", census._segment, altered, self.coordinates[n],
-                         segment.parent, segment.use, census_index=n, field="expectations")
+                         segment.parent, segment.use, use=segment.use, census_index=n,
+                         field="expectations")
 
     def test_dispatch_values_keep_occurrence_diagnostics_for_local_and_inherited_uses(self):
         table = self.section["expectations"]

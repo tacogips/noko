@@ -488,9 +488,9 @@ def _canonical_ledger(value, raw):
     comparison.finish()
 
 
-def _at(rows, index, rule, family=None, census=None, *, field=None):
+def _at(rows, index, rule, family=None, census=None, *, field=None, use=None):
     _need(type(rows) is list and type(index) is int and 0 <= index < len(rows),
-          rule, family, census, field=field)
+          rule, family, census, field=field, use=use)
     return rows[index]
 
 
@@ -875,16 +875,17 @@ def _ceremony_axes(section, coordinates):
           "joinMembership", _CEREMONY)
 
 
-def _entry(section, table, name, size, ref, census, *, expected_index=None, use=None):
+def _entry(section, table, name, size, ref, census, *, use, expected_index=None):
     _need(type(table) is dict and table.keys() == {"entries", "indexByCase", "table"}
-          and _same(table["table"], name), "tableTag", _CEREMONY, census, field=name)
+          and _same(table["table"], name), "tableTag", _CEREMONY, census, use=use, field=name)
     choices = table["indexByCase"]
     values = table["entries"]
     _need(type(choices) is list and len(choices) == len(section["cases"]) == 1476
           and type(values) is list and len(values) == size, "tableCount",
-          _CEREMONY, census, field=name)
-    index = _at(choices, ref, "casePosition", _CEREMONY, census, field=name)
-    _need(type(index) is int and 0 <= index < size, "entryIndex", _CEREMONY, census, field=name)
+          _CEREMONY, census, use=use, field=name)
+    index = _at(choices, ref, "casePosition", _CEREMONY, census, use=use, field=name)
+    _need(type(index) is int and 0 <= index < size, "entryIndex",
+          _CEREMONY, census, use=use, field=name)
     if expected_index is not None:
         _need(index == expected_index, "dispatchIndex", _CEREMONY, census, use=use)
     return index, values[index]
@@ -894,17 +895,17 @@ def _case_site(pointer):
     return Site(_CASES, "/" + _CEREMONY + pointer)
 
 
-def _snapshot(sections, row, position, side, census):
+def _snapshot(section, row, position, side, census, use):
     ref = row[position]
-    _need(_same(ref, [census, side]), "snapshotSide", _CEREMONY, census, field=side)
-    index, pair = _entry(sections, sections["tables"]["snapshots"], "snapshots", 30,
-                         ref[0], census)
+    _need(_same(ref, [census, side]), "snapshotSide", _CEREMONY, census, use=use, field=side)
+    index, pair = _entry(section, section["tables"]["snapshots"], "snapshots", 30,
+                         ref[0], census, use=use)
     _need(type(pair) is dict and pair.keys() == {"before", "after"},
-          "snapshotPair", _CEREMONY, census, field=side)
+          "snapshotPair", _CEREMONY, census, use=use, field=side)
     _need(type(pair[side]) is dict and pair[side].keys() == {"tracked", "fullDurableAndVolatile"}
           and type(pair[side]["tracked"]) is dict
           and _same(pair[side]["fullDurableAndVolatile"], _open("reachability")),
-          "snapshotOpen", _CEREMONY, census, field=side)
+          "snapshotOpen", _CEREMONY, census, use=use, field=side)
     return _case_site(f"/tables/snapshots/entries/{index}/{side}")
 
 
@@ -1182,7 +1183,7 @@ def _segment(section, c, parent, use):
         "publicationRoute": c.route,
     }), "crossFamilyRefs", _CEREMONY, n, use=use)
 
-    setup_entry, setup = _entry(section, section["setups"], "setups", 16, row[3], n)
+    setup_entry, setup = _entry(section, section["setups"], "setups", 16, row[3], n, use=use)
     kind_offset = 0 if c.kind == "register" else 1
     setup_index = 13
     expected_setup = ("launchB", "preparePopulationByPriorOperations")
@@ -1199,15 +1200,15 @@ def _segment(section, c, parent, use):
         )
     _need(_same(setup, [setup_index, _open("reachability")]), "setup", _CEREMONY, n, use=use)
     sequences = tables["setupSequences"]
-    sequence = _at(sequences, setup_index, "setupSequence", _CEREMONY, n)
+    sequence = _at(sequences, setup_index, "setupSequence", _CEREMONY, n, use=use)
     _need(_same(sequence, list(expected_setup)),
           "setupSequence", _CEREMONY, n, use=use)
     setup_sites = tuple(
         _case_site(f"/tables/setupSequences/{setup_index}/{i}") for i in range(len(sequence))
     ) + (_case_site(f"/setups/entries/{setup_entry}/1"),)
 
-    before = _snapshot(section, row, 7, "before", n)
-    after = _snapshot(section, row, 8, "after", n)
+    before = _snapshot(section, row, 7, "before", n, use)
+    after = _snapshot(section, row, 8, "after", n, use)
     cleanup = "ordinary"
     if c.finish and c.aborted:
         cleanup = "retryDebt" if c.retry else "deleteExact"
@@ -1227,12 +1228,12 @@ def _segment(section, c, parent, use):
     if c.route == "signedOut" or c.suffix == "receiptDelayed":
         expected_deficits.extend(("baselineCounts", "branch"))
     expected_deficits.append("joinedProjections")
-    _need(_same(_at(deficits, n, "deficitIndex", _CEREMONY, n), [case.id, expected_deficits]),
+    _need(_same(_at(deficits, n, "deficitIndex", _CEREMONY, n, use=use), [case.id, expected_deficits]),
           "deficits", _CEREMONY, n, use=use)
     deficit_sites = tuple(_case_site(f"/openItems/deficits/{n}/1/{i}")
                           for i in range(len(expected_deficits)))
 
-    input_index, inputs = _entry(section, section["inputs"], "inputs", 1208, n, n)
+    input_index, inputs = _entry(section, section["inputs"], "inputs", 1208, n, n, use=use)
     input_site = _case_site(f"/inputs/entries/{input_index}")
     _need(type(inputs) is dict and inputs.keys() == {"algorithm", "finishKind", "variant"}
           and _same(inputs["algorithm"], c.algorithm) and _same(inputs["finishKind"], c.kind),
@@ -1245,7 +1246,7 @@ def _segment(section, c, parent, use):
               "tupleField", _CEREMONY, n, use=use, field=name)
     expected_index = _DISPATCH_SELECTION[c.route, c.variant][_SUFFIXES.index(c.suffix)]
     expectation_index, observation = _entry(section, section["expectations"], "expectations",
-                                            129, n, n, expected_index=expected_index, use=use)
+                                            129, n, n, use=use, expected_index=expected_index)
     expectation_site = _case_site(f"/expectations/entries/{expectation_index}")
     _need(type(observation) is dict, "dispatch", _CEREMONY, n, use=use)
     _need(_same(observation["prefix"], variant["offset"]), "expectationPrefix", _CEREMONY, n, use=use)
@@ -1274,7 +1275,7 @@ def _segment(section, c, parent, use):
     if c.retry:
         _retry_observation(section, c, before, after, observation, use)
     _check_route_dispatch(c, observation, dispatch, use)
-    step_index, steps = _entry(section, tables["stepRows"], "stepRows", 1476, row[6], n)
+    step_index, steps = _entry(section, tables["stepRows"], "stepRows", 1476, row[6], n, use=use)
     offers = _check_offers(c, steps, join["cutRefs"], use, step_index, input_site, expectation_site)
     gaps = _local_gaps(c, use, offers, setup_sites, before, after, followup_sites)
     return Segment(use, case, parent, setup_sites, before, offers, after,
