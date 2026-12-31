@@ -1,7 +1,12 @@
 . scripts/check-modes.sh
 
-run_case x-probe driver_probe x-driver "$suite/x/driver" \
-    "$suite/x/probe.py" --driver "$bin/x-driver"
+# The loopback coordinator applies its own Seatbelt profile to each child.
+x_probe() {
+    build_once x-driver "$suite/x/driver" &&
+        logged "$case_name" clean_env "$python" -B "$suite/x/probe.py" --driver "$built"
+}
+run_case x-probe x_probe
+
 
 x_processing_tls() {
     names=soc_effects.x_processing_tls_sends_suffix_only_after_live_resolution
