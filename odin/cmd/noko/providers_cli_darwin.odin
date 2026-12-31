@@ -209,6 +209,7 @@ Provider_Scope :: struct {
 	actor:    string, // borrowed from argv
 	grant:    pv.Grant,
 	expected: u64,
+	read_only: bool, // passive reads cannot trigger SQLite rollback recovery
 }
 
 // The one checked operation. out holds the snapshot read or committed and is
@@ -216,12 +217,16 @@ Provider_Scope :: struct {
 provider_apply :: proc(scope: ^Provider_Scope, cmd: ^pv.Command, out: ^pv.Snapshot) -> pv.Reason {
 	cmd.grant = scope.grant
 	cmd.expected = scope.expected
+	if scope.read_only && pv.is_write(cmd.op) {
+		out^ = {}
+		return .Forbidden
+	}
 	if !pv.is_write(cmd.op) {
 		if cmd.op not_in cmd.grant {
 			out^ = {}
 			return .Forbidden
 		}
-		if r := ps.load(&scope.loc, scope.actor, out); r != .None {return r}
+		if r := ps.load(&scope.loc, scope.actor, out, scope.read_only); r != .None {return r}
 		r := pv.precheck(out, cmd)
 		if r != .None {out^ = {}}
 		return r

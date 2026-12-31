@@ -57,7 +57,9 @@ model_help :: proc "contextless" (args: []string) -> (text: string, ok: bool) {
 	switch args[0] {
 	case "list": return MODEL_LIST_HELP, true
 	case "show": return MODEL_SHOW_HELP, true
-	case "refresh": return MODEL_REFRESH_HELP, true
+	case "refresh":
+		if len(args) > 1 && args[1] == "pricing" {return MODEL_PRICING_HELP, true}
+		return MODEL_REFRESH_HELP, true
 	case "default": return MODEL_DEFAULT_HELP, true
 	}
 	if len(args[0]) > 0 && args[0][0] == '-' {return MODEL_HELP, true}
@@ -68,6 +70,15 @@ model_help :: proc "contextless" (args: []string) -> (text: string, ok: bool) {
 @(private) MODEL_LIST_USE :: "noko model list [--provider NAME] [--output text|json] [PROFILE]\n"
 @(private) MODEL_SHOW_USE :: "noko model show ID [--output text|json] [PROFILE]\n"
 @(private) MODEL_REFRESH_USE :: "noko model refresh --route ROUTE [--source SOURCE] [--authorize-launch --codex ABS] [--credential-fd FD]\n"
+@(private) MODEL_PRICING_USE :: "noko model refresh pricing --route openrouter --source openrouter-models-api --provider P --model M --grant-provider P --grant-model M --profile-dir ROOT --profile NAME [--actor ACTOR] [--test-loopback PORT]\n"
+@(private) MODEL_PRICING_TEXT :: `
+pricing reads an explicit quote for one OpenRouter registration and listed model in PROFILE.
+The provider and model grants must match exactly. Refresh the OpenRouter list in the same mode
+first. An explicit test port requires a test-loopback listing. The public source requires its
+production listing and recorded corroboration of the source rate units.
+The JSON quote reports USD per input and output token as exact decimal strings. A missing
+amount is unknown. A supplied zero is a known rate. Stale evidence requires revalidation.
+`
 @(private) MODEL_DEFAULT_USE :: "noko model default set --route ROUTE MODEL\n" +
 	"       noko model default show [--route ROUTE] [--output text|json]\n" +
 	"       noko model default clear --route ROUTE\n"
@@ -104,9 +115,10 @@ exit: 0 success, 1 failure or unknown model, 2 usage or a refused value
 `
 
 @(private) MODEL_HELP :: "usage: " + MODEL_LIST_USE + "       " + MODEL_SHOW_USE + "       " + MODEL_REFRESH_USE +
-	"       " + MODEL_DEFAULT_USE + MODEL_PROFILE_TEXT + MODEL_ROUTE_TEXT + MODEL_REFRESH_TEXT + MODEL_DEFAULT_TEXT +
+	"       " + MODEL_PRICING_USE + "       " + MODEL_DEFAULT_USE + MODEL_PROFILE_TEXT + MODEL_ROUTE_TEXT + MODEL_REFRESH_TEXT + MODEL_PRICING_TEXT + MODEL_DEFAULT_TEXT +
 	MODEL_EXIT_TEXT
 @(private) MODEL_LIST_HELP :: "usage: " + MODEL_LIST_USE + MODEL_PROFILE_TEXT + MODEL_EXIT_TEXT
 @(private) MODEL_SHOW_HELP :: "usage: " + MODEL_SHOW_USE + MODEL_PROFILE_TEXT + MODEL_EXIT_TEXT
-@(private) MODEL_REFRESH_HELP :: "usage: " + MODEL_REFRESH_USE + MODEL_ROUTE_TEXT + MODEL_REFRESH_TEXT + MODEL_EXIT_TEXT
+@(private) MODEL_REFRESH_HELP :: "usage: " + MODEL_REFRESH_USE + "       " + MODEL_PRICING_USE + MODEL_ROUTE_TEXT + MODEL_REFRESH_TEXT + MODEL_EXIT_TEXT
 @(private) MODEL_DEFAULT_HELP :: "usage: " + MODEL_DEFAULT_USE + MODEL_ROUTE_TEXT + MODEL_DEFAULT_TEXT + MODEL_EXIT_TEXT
+@(private) MODEL_PRICING_HELP :: "usage: " + MODEL_PRICING_USE + MODEL_PROFILE_TEXT + MODEL_PRICING_TEXT + MODEL_EXIT_TEXT

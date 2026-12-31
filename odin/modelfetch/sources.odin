@@ -31,6 +31,10 @@ Reason :: enum u8 {
 	Child,
 	Cancelled,
 	Memory,
+	Unavailable,
+	Stale,
+	Denied,
+	Unconfirmed_Pricing,
 }
 
 reason_text :: proc "contextless" (r: Reason) -> string {
@@ -58,6 +62,10 @@ reason_text :: proc "contextless" (r: Reason) -> string {
 	case .Child:        return "child"
 	case .Cancelled:    return "cancelled"
 	case .Memory:       return "memory"
+	case .Unavailable:  return "pricing_unavailable"
+	case .Stale:        return "pricing_stale"
+	case .Denied:       return "pricing_denied"
+	case .Unconfirmed_Pricing: return "pricing_source_units_unconfirmed"
 	}
 	return "usage"
 }

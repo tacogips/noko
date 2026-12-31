@@ -39,6 +39,12 @@ digits_value :: proc(s: string, lo, hi: u64) -> (u64, bool) {
 	return v, ok && v >= lo && v <= hi
 }
 
+@(private)
+model_loopback_port :: proc(s: string) -> (u16, bool) {
+	port, ok := digits_value(s, 1, 65535)
+	return u16(port), ok
+}
+
 // args is everything after `refresh`. Purely structural. A route without a
 // source has source .None and starts nothing.
 model_refresh_parse :: proc(args: []string) -> (a: Refresh_Args, ok: bool) {
@@ -72,8 +78,8 @@ model_refresh_parse :: proc(args: []string) -> (a: Refresh_Args, ok: bool) {
 			a.credential_fd, have_fd = i32(fd), true
 		case "--test-loopback":
 			if have_port {return}
-			port := digits_value(value, 1, 65535) or_return
-			a.loopback_port, have_port = u16(port), true
+			a.loopback_port = model_loopback_port(value) or_return
+			have_port = true
 		case:
 			return
 		}
@@ -208,6 +214,7 @@ or_none :: proc(s: string) -> string {
 }
 
 model_refresh_main :: proc(args: []string) -> int {
+	if len(args) > 0 && args[0] == "pricing" {return model_pricing_main(args[1:])}
 	a, ok := model_refresh_parse(args)
 	if !ok {
 		_ = pdfcli.write_all(.Err, MODEL_REFRESH_USAGE)

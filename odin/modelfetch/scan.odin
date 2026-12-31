@@ -359,3 +359,47 @@ at_end :: proc(s: ^Scanner) -> bool {
 	skip_space(s)
 	return !s.bad && s.pos == len(s.data) && s.depth == 0
 }
+
+// Quotes validate decoded key uniqueness throughout the response, including
+// objects whose values the projection skips. The scratch is exactly body
+// sized: decoded keys never occupy more bytes than their wire spellings.
+@(private)
+Strict_Scan :: struct {
+	keys: []u8,
+	used: int,
+	members_left: int,
+	allocator: mem.Allocator,
+}
+
+@(private)
+strict_value :: proc(s: ^Scanner, scratch: ^Strict_Scan) -> Reason {
+	#partial switch peek_kind(s) {
+	case .Object:
+		if !enter(s, '{') {return .Malformed}
+		saved := scratch.used
+		defer scratch.used = saved
+		keys := make(map[string]bool, scratch.allocator)
+		defer delete(keys)
+		first := true
+		for {
+			buf := scratch.keys[scratch.used:]
+			key, more := next_member(s, &first, buf)
+			if s.bad {return .Malformed}
+			if !more {return .None}
+			if key in keys || scratch.members_left == 0 {return .Malformed}
+			scratch.members_left -= 1
+			scratch.used += len(key)
+			if _, failed := map_insert(&keys, key, true); failed != nil {return .Memory}
+			if why := strict_value(s, scratch); why != .None {return why}
+		}
+	case .Array:
+		if !enter(s, '[') {return .Malformed}
+		first := true
+		for next_element(s, &first) {
+			if why := strict_value(s, scratch); why != .None {return why}
+		}
+	case:
+		skip_value(s)
+	}
+	return .Malformed if s.bad else .None
+}

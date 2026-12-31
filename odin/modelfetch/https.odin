@@ -24,6 +24,7 @@ Transfer :: struct {
 	cancel:  proc() -> bool,
 	cap:     int,
 	why:     Reason,
+	pricing: ^Pricing_Transfer, // nil for ordinary list refresh
 }
 
 // Wipes every block on release, so no request head keeps a key in freed memory.
@@ -83,6 +84,9 @@ on_head :: proc(user: rawptr, head: ^http.Head) -> http.Decision {
 		case encodings > 1 || (encodings == 1 && !strings.equal_fold(encoding, "identity")):
 			t.why = .Malformed
 		}
+	}
+	if t.why == .None && t.pricing != nil {
+		t.why = pricing_head(t.pricing, head)
 	}
 	if t.why != .None {
 		return {action = .Reject}
@@ -181,39 +185,8 @@ fetch_with :: proc(r: Request, base: string, d: http.Dialer, a: mem.Allocator) -
 	}
 	t.body.allocator = a
 	defer delete(t.body)
-
-	req := http.new_request(.GET, uri, headers[:n])
-	req.allow_plain = strings.has_prefix(base, "http://127.0.0.1:")
-	req.limits.max_response = u64(t.cap)
-	req.limits.max_error = ERROR_CAP
-	req.limits.connect = CONNECT_LIMIT
-	req.limits.request = HEAD_LIMIT
-	req.limits.idle = IDLE_LIMIT
-	req.decide = on_head
-	req.user = &t
-
-	response, failure := http.perform_with(req, d, wiping)
-	defer http.response_destroy(&response)
-
-	if t.why != .None {
-		return {}, t.why
-	}
-	switch failure.err {
-	case .None:
-	case .Invalid_Input, .Policy_Denied: return {}, .Usage
-	case .Resolution: return {}, .Resolve
-	case .Connect: return {}, .Connect
-	case .Tls_Validation, .Tls_Protocol: return {}, .Tls
-	case .Timeout: return {}, .Timeout
-	case .Socket_Io, .Truncated, .Length_Mismatch: return {}, .Truncated
-	case .Invalid_Framing, .Unsupported_Framing, .File_Io: return {}, .Malformed
-	case .Limit: return {}, .Too_Large
-	case .Head_Rejected: return {}, .Status
-	case .Allocation: return {}, .Memory
-	case .Cancelled: return {}, .Cancelled
-	}
-	if time.tick_since(t.start) > TOTAL_LIMIT {
-		return {}, .Timeout
+	if why := transfer_http(uri, headers[:n], strings.has_prefix(base, "http://127.0.0.1:"), d, &t, wiping); why != .None {
+		return {}, why
 	}
 	listing, why := decode(r.route, r.source, t.body[:], a)
 	if why != .None {
@@ -221,6 +194,46 @@ fetch_with :: proc(r: Request, base: string, d: http.Dialer, a: mem.Allocator) -
 	}
 	listing.at = r.now
 	return listing, .None
+}
+
+// The caller owns the accumulated body and its allocator.
+@(private)
+transfer_http :: proc(uri: string, headers: []http.Field, allow_plain: bool, d: http.Dialer,
+	t: ^Transfer, allocator: mem.Allocator) -> Reason {
+	req := http.new_request(.GET, uri, headers)
+	req.allow_plain = allow_plain
+	req.limits.max_response = u64(t.cap)
+	req.limits.max_error = ERROR_CAP
+	req.limits.connect = CONNECT_LIMIT
+	req.limits.request = HEAD_LIMIT
+	req.limits.idle = IDLE_LIMIT
+	req.decide = on_head
+	req.user = t
+
+	response, failure := http.perform_with(req, d, allocator)
+	defer http.response_destroy(&response)
+
+	if t.why != .None {
+		return t.why
+	}
+	switch failure.err {
+	case .None:
+	case .Invalid_Input, .Policy_Denied: return .Usage
+	case .Resolution: return .Resolve
+	case .Connect: return .Connect
+	case .Tls_Validation, .Tls_Protocol: return .Tls
+	case .Timeout: return .Timeout
+	case .Socket_Io, .Truncated, .Length_Mismatch: return .Truncated
+	case .Invalid_Framing, .Unsupported_Framing, .File_Io: return .Malformed
+	case .Limit: return .Too_Large
+	case .Head_Rejected: return .Status
+	case .Allocation: return .Memory
+	case .Cancelled: return .Cancelled
+	}
+	if time.tick_since(t.start) > TOTAL_LIMIT {
+		return .Timeout
+	}
+	return .None
 }
 
 // Fetch the list of one source. A nonzero loopback port sends the same request

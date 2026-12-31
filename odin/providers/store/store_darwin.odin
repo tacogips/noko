@@ -183,13 +183,15 @@ entry :: proc(d: ^Dir, name: cstring) -> (e: Entry, r: pv.Reason) {
 // Admit the database and its sidecars. found = false means no write was ever
 // accepted for this profile.
 @(private)
-admit_database :: proc(d: ^Dir) -> (db: Entry, r: pv.Reason) {
+admit_database :: proc(d: ^Dir, read_only := false) -> (db: Entry, r: pv.Reason) {
 	for name in ([]cstring{"providers.db-wal", "providers.db-shm"}) {
 		s: posix.stat_t
 		if posix.fstatat(posix.FD(d.fd), name, &s, {.SYMLINK_NOFOLLOW}) == .OK {return {}, .Unsafe}
 	}
 	journal: Entry
 	if journal, r = entry(d, JOURNAL_NAME); r != .None {return {}, r}
+	// An observation must leave rollback recovery to the store owner.
+	if read_only && journal.found {return {}, .Busy}
 	if db, r = entry(d, DB_NAME); r != .None {return {}, r}
 	if !db.found && journal.found {return {}, .Invalid}
 	if db.found {
@@ -206,13 +208,15 @@ same_entry :: proc(d: ^Dir, name: cstring, want: Entry) -> bool {
 }
 
 @(private)
-db_open :: proc(d: ^Dir, name: string) -> (db: rawptr, r: pv.Reason) {
+db_open :: proc(d: ^Dir, name: string, read_only := false) -> (db: rawptr, r: pv.Reason) {
 	path: [lc.MAX_PATH_BYTES + 64]u8
 	n := copy(path[:], string(d.path[:d.path_n]))
 	path[n] = '/'
 	n += 1
 	copy(path[n:], name)
-	if sqlite3_open_v2(cstring(&path[0]), &db, OPEN_FLAGS, nil) != SQLITE_OK {
+	SQLITE_OPEN_READONLY_NOFOLLOW :: i32(0x00000001 | 0x01000000)
+	flags := SQLITE_OPEN_READONLY_NOFOLLOW if read_only else OPEN_FLAGS
+	if sqlite3_open_v2(cstring(&path[0]), &db, flags, nil) != SQLITE_OK {
 		if db != nil {_ = sqlite3_close(db)}
 		return nil, .IO
 	}
@@ -432,18 +436,19 @@ write_snapshot :: proc(db: rawptr, namespace: string, cur, next: ^pv.Snapshot, l
 	return .None
 }
 
-// Read one namespace. Holds the lock for the whole read and creates nothing.
-load :: proc(loc: ^lc.Locator, namespace: string, out: ^pv.Snapshot) -> (result: pv.Reason) {
+// Read one namespace under the profile lock. read_only also rules out
+// SQLite rollback recovery, for callers making a strictly passive observation.
+load :: proc(loc: ^lc.Locator, namespace: string, out: ^pv.Snapshot, read_only := false) -> (result: pv.Reason) {
 	out^ = {}
 	defer if result != .None {out^ = {}}
 	if !lc.valid_name(namespace) {return .Bad_Value}
 	d: Dir
 	if r := dir_open(loc, &d); r != .None {return r}
 	defer dir_close(&d)
-	found, r := admit_database(&d)
+	found, r := admit_database(&d, read_only)
 	if r != .None || !found.found {return r}
 	db: rawptr
-	if db, r = db_open(&d, DB_NAME); r != .None {return r}
+	if db, r = db_open(&d, DB_NAME, read_only); r != .None {return r}
 	defer _ = sqlite3_close(db)
 	if !same_entry(&d, DB_NAME, found) {return .Unsafe}
 	return read_snapshot(db, namespace, out)
