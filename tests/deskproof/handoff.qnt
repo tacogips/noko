@@ -89,10 +89,10 @@ module handoff {
     val result = if (not(valid)) "Refused"
       else if (s.peer == "UntargetedBlock") "Indeterminate"
       else if (s.peer == "Full") "Busy" else "Pending"
-    val next = if (valid) s.with("lastTicket", key) else s
+    val nextState = if (valid) s.with("lastTicket", key) else s
     all {
       s.phase == "Idle", s.status == "Idle",
-      s' = if (result == "Pending") next.with("phase", "Enqueued").with("status", "Pending") else next,
+      s' = if (result == "Pending") nextState.with("phase", "Enqueued").with("status", "Pending") else nextState,
       last' = event("launch", mode, key, s.frozen, result),
     }
   }
