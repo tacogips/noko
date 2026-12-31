@@ -120,7 +120,8 @@ def main():
     code = "\n".join(line for line in lean.read_text().splitlines() if not line.lstrip().startswith("--"))
     for banned in ("sorry", "admit", "axiom", "native_decide", "unsafe", "implemented_by"):
         require(re.search(r"\b" + banned + r"\b", code) is None, "proof uses " + banned)
-    run("lean", [ROOT / ".raven/raven", "lean", "prove", lean])
+    run("lean", [sys.executable, "-B", ROOT / "scripts/migration/formal.py",
+                 "group", "verify:knowledge-operations"])
 
     unit_tmp = private("unit-tmp")
     for package in ("odin/knowledge", "odin/knowledgecli", "odin/searchindex"):

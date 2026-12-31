@@ -3,6 +3,7 @@
 import argparse
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -62,12 +64,21 @@ def sources(path, seen):
     if logical in seen:
         return
     seen[logical] = file_input(path)
-    # Quint permits quoted relative file imports. Also capture candidate files
-    # beside the module so its key records alternative resolution and membership.
     if path.suffix == ".qnt":
-        for name in re.findall(r'\bfrom\s+"([^"]+)"', path.read_text()):
-            sibling = path.parent / name
-            sources(sibling if name.endswith(".qnt") else Path(str(sibling) + ".qnt"), seen)
+        # Lex the import operands without treating comments or ordinary
+        # string contents as source dependencies.
+        tokens = re.finditer(r'//[^\n]*|/\*[\s\S]*?\*/|"(?:[^"\\]|\\.)*"|[A-Za-z_][A-Za-z_0-9]*|[^\s]',
+                             path.read_text())
+        previous = ""
+        for match in tokens:
+            token = match[0]
+            if token.startswith(("//", "/*")):
+                continue
+            if previous == "from" and token.startswith('"'):
+                name = json.loads(token)
+                sibling = path.parent / name
+                sources(sibling if name.endswith(".qnt") else Path(str(sibling) + ".qnt"), seen)
+            previous = token
 
 
 def source_inputs(spec, roots=()):
@@ -111,9 +122,34 @@ def environment(prefixes):
     return values
 
 
+def raven_config():
+    return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "raven/config.toml"
+
+
 def raven_settings():
-    path = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "raven/config.toml"
+    path = raven_config()
     return digest(path) if path.is_file() else None
+
+
+def veil_inputs():
+    config = raven_config()
+    settings = tomllib.loads(config.read_text()).get("veil", {}) if config.is_file() else {}
+    directory = Path(os.environ.get("RAVEN_VEIL_HOME") or settings.get("home") or
+                     Path.home() / ".cache/raven/veil").expanduser().absolute()
+    files = {}
+    if directory.is_dir():
+        for entry in sorted(directory.iterdir()):
+            if entry.name.startswith("rust-evaluator-"):
+                files.update(tree_inputs(entry))
+            elif entry.is_file():
+                files.update(tree_inputs(entry))
+        for entry in sorted((directory / "veil").glob("*/.quint-built")):
+            workspace = entry.parent
+            files.update(tree_inputs(entry))
+            files.update(tree_inputs(workspace, LEAN_INPUTS + ("lake-manifest.json", "lean-toolchain", ".so", ".dylib")))
+            for toolchain in workspace.glob(".lake/packages/*/bin"):
+                files.update(tree_inputs(toolchain))
+    return {"root": str(directory), "files": files}
 
 
 def evaluator_inputs():
@@ -177,8 +213,7 @@ def fingerprint(argv, spec, timeout, raven, revision, extra=(), *, stream="merge
         if search:
             opts.update(environment(("RAVEN_VEIL_",)))
             opts.pop("QUINT_HOME", None)
-            if opts.get("RAVEN_VEIL_HOME"):
-                files.update(tree_inputs(Path(opts["RAVEN_VEIL_HOME"]).expanduser()))
+            tools["veil"] = veil_inputs()
     record = dict(version=2, files=files, argv=list(argv), executable=actual, seconds=timeout,
                   raven=revision, tools=tools, env=opts, stream=stream, stdin="devnull",
                   cwd=str(Path.cwd().resolve()), settings=raven_settings(), drivers=drivers())
@@ -229,27 +264,42 @@ def budget(alone):
             yield
 
 
+def stop_children(process):
+    # A successful caller may have left a solver in its process group.
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(process.pid, signal.SIGTERM)
+    try:
+        process.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        pass
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(process.pid, signal.SIGKILL)
+    process.wait()
+
+
 def run(argv, limit, log, *, cwd=None, env=None, separate=False):
     with contextlib.ExitStack() as streams:
         out = streams.enter_context(log.open("xb"))
-        err = streams.enter_context(log.with_name("stderr.log").open("xb")) if separate else subprocess.STDOUT
-        process = subprocess.Popen(argv, cwd=cwd or ROOT, env=env, stdout=out, stderr=err,
+        err = streams.enter_context(log.with_name("stderr.log").open("xb")) if separate else None
+        process = subprocess.Popen(argv, cwd=cwd or ROOT, env=env, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE if separate else subprocess.STDOUT,
                                    stdin=subprocess.DEVNULL, start_new_session=True)
+        status = None
         try:
-            return process.wait(timeout=limit)
+            stdout, stderr = process.communicate(timeout=limit)
+            status = process.returncode
         except subprocess.TimeoutExpired:
-            return 124
+            stop_children(process)
+            stdout, stderr = process.communicate()
+            status = 124
         finally:
-            # Reap the subprocess and stop descendants before closing the transcript.
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(process.pid, signal.SIGTERM)
-            try:
-                process.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                pass
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(process.pid, signal.SIGKILL)
-            process.wait()
+            stop_children(process)
+            if status is None:
+                stdout, stderr = process.communicate()
+            out.write(stdout)
+            if err is not None:
+                err.write(stderr)
+    return status
 
 
 def mandatory_fresh():
@@ -267,10 +317,11 @@ def report(row, reused=False):
         entry = row["streams"].get(name)
         if entry:
             path = Path(entry["path"])
-            if evidence.intact(entry, path.parent):
-                with path.open("rb") as f:
-                    shutil.copyfileobj(f, stream.buffer)
-                stream.flush()
+            data = path.read_bytes()
+            if len(data) != entry["length"] or hashlib.sha256(data).hexdigest() != entry["sha256"]:
+                raise ValueError(f"formal transcript changed while reporting: {path}")
+            stream.buffer.write(data)
+            stream.flush()
     return row["exit"]
 
 
@@ -352,13 +403,17 @@ def history_status(path):
 
 
 def execute(folder, fingerprint_fn, argv, limit, reason="", prerequisite=None, traces=None,
-            *, search=None, expected=None, separate=False, cwd=None, reusable=True):
+            *, search=None, expected=None, separate=False, cwd=None, reusable=True, history_folder=None):
     key, inputs = fingerprint_fn()
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     index = folder / (key + ".json")
     retry = False
     fresh = mandatory_fresh()
-    history = folder / ("search-" + search + ".json") if search else None
+    history = None
+    if search:
+        authority = history_folder or folder
+        authority.mkdir(mode=0o700, parents=True, exist_ok=True)
+        history = authority / ("search-" + search + ".json")
     while True:
         # A waiter must not hold an operation lock while acquiring a heavy slot.
         # Release the shared heavy lock before trying the exclusive retry.
@@ -400,7 +455,18 @@ def execute(folder, fingerprint_fn, argv, limit, reason="", prerequisite=None, t
                 settings["separate"] = True
             if cwd is not None:
                 settings["cwd"] = cwd
-            status = run(command, limit, log, **settings)
+            try:
+                status = run(command, limit, log, **settings)
+            except (SystemExit, KeyboardInterrupt, OSError) as error:
+                streams = {}
+                for channel, path in (("stdout", log), ("stderr", log.with_name("stderr.log"))):
+                    if path.is_file():
+                        streams[channel] = evidence.describe(path)
+                evidence.write(attempt / "result.json", dict(
+                    key=key, inputs=inputs, result="interrupted", exit=None, streams=streams,
+                    cleanup="no completed verdict", argv=command, started=started,
+                    finished=time.time(), error=str(error), products=[]))
+                raise
             streams = {"stdout": evidence.describe(log)}
             if separate:
                 streams["stderr"] = evidence.describe(log.with_name("stderr.log"))
@@ -435,9 +501,19 @@ def execute(folder, fingerprint_fn, argv, limit, reason="", prerequisite=None, t
 
 
 def ensure_ready(raven):
-    done = subprocess.run([str(raven), "veil", "install", "--check"], capture_output=True, text=True)
-    if done.returncode or not re.search(r"^ready\b", done.stdout + done.stderr, re.M):
-        raise ValueError("Raven Veil not ready. Leave verification open, do not install or clean")
+    folder = store_path()
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    attempt = Path(tempfile.mkdtemp(prefix="veil-ready.", dir=folder))
+    log = attempt / "output.log"
+    command = [str(raven), "veil", "install", "--check"]
+    started = time.time()
+    status = run(command, 180, log)
+    ready = status == 0 and bool(re.search(r"^ready\b", log.read_text(), re.M))
+    evidence.write(attempt / "result.json", dict(argv=command, exit=status, ready=ready,
+                                               started=started, finished=time.time(),
+                                               cleanup="complete", log=evidence.describe(log)))
+    if not ready:
+        raise ValueError(f"Raven Veil readiness failed ({status}): {log}")
 
 
 def selected_raven():
@@ -551,11 +627,18 @@ def simulation_replay(raven, cmd):
     original = os.environ["PATH"]
     shim = Path(__file__).resolve().parent / "simulation"
     env = dict(os.environ, NOKO_SIMULATION_PATH=original, PATH=str(shim) + os.pathsep + original)
+    def replay():
+        process = subprocess.Popen([str(raven), *cmd[1:]], cwd=ROOT, env=env, start_new_session=True)
+        try:
+            return process.wait()
+        finally:
+            stop_children(process)
+
     if os.environ.get("NOKO_CHECK_IN_SLOT") == "1":
-        return subprocess.call([str(raven), *cmd[1:]], cwd=ROOT, env=env)
+        return replay()
     with checks.pool.Control() as control, checks.take_slot(control):
         env["NOKO_CHECK_IN_SLOT"] = "1"
-        return subprocess.call([str(raven), *cmd[1:]], cwd=ROOT, env=env)
+        return replay()
 
 
 def main(argv=None):
@@ -593,7 +676,7 @@ def main(argv=None):
                                stream="separate" if opts.stdout else "merged")
 
         return execute(store_path(), inputs, [executable, *cmd[1:]], opts.seconds, opts.reason,
-                       separate=opts.stdout, reusable=not opts.always_run)
+                       separate=opts.stdout, reusable=not opts.always_run, cwd=Path.cwd())
     if len(cmd) < 3 or cmd[0] not in ("raven", ".raven/raven", "bin/raven", "quint"):
         parser.error("expected raven lean prove, raven quint check/verify/refute or quint run/test")
     raw = cmd[0] == "quint"
@@ -637,7 +720,9 @@ def main(argv=None):
                    (lambda: ensure_ready(raven)) if search else None, traces,
                    search=search_identity(spec, action[-1], arguments, opts.seconds) if search else None,
                    expected=(lambda log: verdict(log, action[-1], arguments["properties"])) if search else None,
-                   separate=opts.stdout, reusable=not opts.always_run and not fresh)
+                   separate=opts.stdout, reusable=not opts.always_run and not fresh,
+                   cwd=Path.cwd(), history_folder=checks.slot_directory().resolve() / "formal-search"
+                   if search else None)
 
 
 if __name__ == "__main__":
@@ -647,6 +732,7 @@ if __name__ == "__main__":
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGHUP, stop)
     try:
-        sys.exit(main())
+        status = main()
+        sys.exit(128 - status if status < 0 else status)
     except (ValueError, OSError, subprocess.CalledProcessError) as error:
         sys.exit(f"formal: {error}")

@@ -80,7 +80,8 @@ def main():
         require(re.search(r"\b" + banned + r"\b", code) is None, "proof uses " + banned)
     for theorem in THEOREMS:
         require("theorem " + theorem in code, "missing theorem " + theorem)
-    proof = run("lean", [raven, "lean", "prove", lean])
+    proof = run("lean", [sys.executable, "-B", ROOT / "scripts/migration/formal.py",
+                         "--input", Path(__file__), ".raven/raven", "lean", "prove", lean])
     require("sorryAx" not in proof, "proof depends on sorryAx")
 
     strict = ["-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1"]

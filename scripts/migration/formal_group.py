@@ -199,9 +199,14 @@ def validate_plan(root, config, plan, requirements, selectors, parent=None):
         for kind, path in requirements:
             if not any(part.kind == kind and part.path == path for part in plan.parts.values()):
                 raise ValueError(f"missing required Raven part: {kind} {path}")
-            if (kind == "model" and path in MODELS
-                    and config.get("models", {}).get(path) != MODELS[path]):
-                raise ValueError(f"Raven model settings differ from the original gate: {path}")
+            if kind == "model" and path in MODELS:
+                original = MODELS[path]
+                defaults = {name: original[name] for name in ("main", "init", "step", "samples")}
+                selected = config.get("models", {}).get(path, {})
+                if (not isinstance(selected, dict) or {**defaults, **selected} != original
+                        or not any(part.path == path and part.detail == " (simulate 1000x24)"
+                                   for part in plan.parts.values())):
+                    raise ValueError(f"Raven model settings differ from the original gate: {path}")
         # Scoped selection admits known local Lean module dependencies
         # and their configured extraction checks only.
         wanted = {path for _, path in requirements}
@@ -249,6 +254,38 @@ def validate_plan(root, config, plan, requirements, selectors, parent=None):
                 raise ValueError(f"missing or unexpected model variant: {path}")
 
 
+def model_settings(config, plan):
+    """Match variant settings without using execution order or timings."""
+    result = {}
+    paths = {part.path for part in plan.parts.values() if part.kind == "model"}
+    for path in paths:
+        matching = [part for part in plan.parts.values() if part.kind == "model" and part.path == path]
+        variants = config.get("models", {}).get(path, {})
+        if isinstance(variants, dict):
+            if len(matching) != 1:
+                raise ValueError(f"unexpected variants for {path}")
+            result[matching[0].label] = variants
+            continue
+        remaining = list(variants)
+        for part in matching:
+            simulation = re.search(r"\bsimulate (\d+)x(\d+)\b", part.detail)
+            seed = re.search(r"\bseed[ =:]+(\d+)\b", part.detail)
+            candidates = [variant for variant in remaining if (
+                (simulation is None or (variant.get("samples", 1000), variant.get("steps", 60))
+                 == tuple(map(int, simulation.groups()))) and
+                (seed is None or variant.get("seed", 12345) == int(seed[1])))]
+            named = [variant for variant in candidates if variant.get("runs") and variant["runs"] in part.detail]
+            if named:
+                candidates = named
+            if len(candidates) != 1:
+                raise ValueError(f"cannot reconcile variant with configuration: {part.label}")
+            result[part.label] = candidates[0]
+            remaining.remove(candidates[0])
+        if remaining:
+            raise ValueError(f"unlisted Raven variants: {path}")
+    return result
+
+
 def selected_config(config, part):
     path, kind = part.path, part.kind
     settings = {"version": 1}
@@ -278,6 +315,7 @@ def capture(formal, raven, owner, config, plan):
     code = formal.drivers(Path(__file__), Path(__file__).with_name("formal_gates.py"))
     common = dict(version=1, cwd=str(root.resolve()), ravenRevision=revision, raven=formal.file_input(raven),
                   stdin="devnull", stream="Raven stdout and stderr", settings=formal.raven_settings(), driver=code)
+    variants = model_settings(config, plan)
     tool_inputs = {}
     trees = {}
     digests = {}
@@ -306,6 +344,8 @@ def capture(formal, raven, owner, config, plan):
         path = root / part.path
         config_slice = selected_config(config, part)
         kind = part.kind
+        if kind == "model":
+            config_slice["models"] = variants[label]
         files, tools, roots = {}, {}, {}
         argv = [str(raven), "verify", f"<{kind}>", part.path]
         prefixes = ()
@@ -421,8 +461,8 @@ def capture(formal, raven, owner, config, plan):
     return resolved
 
 
-def manifest_ok(index, folder, key, label, inputs, validated):
-    found = evidence.origin(index, folder)
+def manifest_ok(index, folder, key, label, inputs, validated, cache):
+    found = evidence.origin(index, folder, cache)
     if not found:
         return False
     row, attempt = found
@@ -456,7 +496,15 @@ def launch(formal, attempt, prefix, argv):
     run_dir.mkdir()
     out = run_dir / "stdout.log"
     started = time.time()
-    status = formal.run(argv, None, out, cwd=formal.ROOT, separate=True)
+    try:
+        status = formal.run(argv, None, out, cwd=formal.ROOT, separate=True)
+    except (SystemExit, KeyboardInterrupt, OSError) as error:
+        streams = {name: evidence.describe(path) for name, path in
+                   (("stdout", out), ("stderr", run_dir / "stderr.log")) if path.is_file()}
+        evidence.write(run_dir / "result.json", dict(
+            argv=argv, exit=None, started=started, finished=time.time(), streams=streams,
+            cleanup="no completed verdict", error=str(error)))
+        raise
     streams = {"stdout": evidence.describe(out), "stderr": evidence.describe(run_dir / "stderr.log")}
     command = dict(argv=argv, exit=status, started=started, finished=time.time(),
                    streams=streams, cleanup="complete")
@@ -509,7 +557,8 @@ def dispatch(formal, gate, groups=GROUPS):
     project = evidence.key({"project": str(root.resolve())})
     scope = evidence.key({"project": project, "paths": selectors})
     gaps_file = folder / f"group-gaps-{scope}.json"
-    with formal.budget(False), formal.locked(folder / f"project-{project}.lock"):
+    project_lock = formal.checks.slot_directory().resolve() / f"formal-project-{project}.lock"
+    with formal.budget(False), formal.locked(project_lock):
         config = config_at(root, selectors == (".",))
 
         def listing(paths, parent=None):
@@ -541,10 +590,11 @@ def dispatch(formal, gate, groups=GROUPS):
             def origins(current):
                 known = {}
                 validated = set()
+                cache = {}
                 for label in current.parts:
                     key, inputs = keys[label]
                     index = folder / f"group-pass-{key}.json"
-                    if manifest_ok(index, folder, key, label, inputs, validated):
+                    if manifest_ok(index, folder, key, label, inputs, validated, cache):
                         known[label] = evidence.read(index)["manifest"]
                 return known
 

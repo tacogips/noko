@@ -1,11 +1,11 @@
 """Offline evidence tests. No prover or simulator is launched."""
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 from pathlib import Path
 import tempfile
-import os
 import tomllib
-from concurrent.futures import ThreadPoolExecutor
 import unittest
 from unittest.mock import patch
 
@@ -13,6 +13,7 @@ import completion_gate
 import formal
 import formal_evidence as evidence
 import formal_group
+from formal_gates import PYTHON_GROUPS
 import run_checks
 
 
@@ -139,6 +140,40 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(self.invoke(), 0)
         self.assertEqual(self.statuses, [])
         self.assertEqual(target.read_text(), "trace")
+
+    def test_mandatory_fresh_runs_even_with_valid_direct_origin(self):
+        self.statuses = [0, 0]
+        self.assertEqual(self.invoke(), 0)
+        with patch.dict(os.environ, GITHUB_ACTIONS="true"):
+            self.assertEqual(self.invoke(), 0)
+        self.assertEqual(self.statuses, [])
+        self.assertEqual(len(list(self.root.glob("abc.*/result.json"))), 2)
+
+    def test_search_outcome_survives_a_new_pass_store(self):
+        self.statuses = [124]
+        authority = self.root / "shared"
+        command = ["quint", "verify"]
+        self.assertEqual(formal.execute(self.root / "first", self.key, command, 180, search="fixed",
+                                        history_folder=authority), 124)
+        self.assertEqual(formal.execute(self.root / "second", self.key, command, 180, search="fixed",
+                                        history_folder=authority), 124)
+        self.assertEqual(self.statuses, [])
+
+    def test_generated_lean_keys_require_the_same_source_and_template(self):
+        proof = self.root / "Prompt.lean"
+        template = self.root / "Vectors.lean.in"
+        proof.write_bytes(b"def p := 1\n")
+        template.write_bytes(b"#eval p\n")
+        def inputs(directory):
+            directory.mkdir(exist_ok=True)
+            spec = directory / "Vectors.lean"
+            spec.write_bytes(proof.read_bytes() + template.read_bytes())
+            return formal.fingerprint(["lean", str(spec)], spec, 180, Path(__file__), "r",
+                                      (proof, template), generated=True)[0]
+        before = inputs(self.root / "one")
+        self.assertEqual(before, inputs(self.root / "two"))
+        template.write_bytes(b"#eval p + 1\n")
+        self.assertNotEqual(before, inputs(self.root / "two"))
 
     def test_final_nomination(self):
         plan = dict(commit="head", readyForFinal=True, complete=False, slices=[], gaps=[])
@@ -283,6 +318,34 @@ class GroupTests(unittest.TestCase):
         self.assertEqual(self.invoke("test"), 0)
         self.assertEqual(self.script, [])
 
+    def test_reversed_overlapping_gates_in_private_homes(self):
+        for root in (self.root / "first", self.root / "second"):
+            root.mkdir()
+        parts = [self.alpha, self.common, self.beta]
+        self.listing(["Alpha.lean", "Beta.lean"], parts)
+        self.execution(["Alpha.lean", "Beta.lean"], parts)
+        with patch.dict(os.environ, HOME=str(self.root / "first")):
+            self.assertEqual(self.invoke("both"), 0)
+        self.groups["reverse"] = tuple(reversed(self.groups["both"]))
+        self.listing(["Beta.lean", "Alpha.lean"], list(reversed(parts)), hits=parts)
+        self.execution(["Beta.lean", "Alpha.lean"], list(reversed(parts)), hits=parts)
+        with patch.dict(os.environ, HOME=str(self.root / "second")):
+            self.assertEqual(self.invoke("reverse"), 0)
+
+    def test_failed_repair_leaves_original_scope_unrun(self):
+        parts = [self.alpha, self.common]
+        self.listing(["."], parts, hits=parts)
+        self.listing(["Alpha.lean"], parts)
+        self.execution(["."], parts, fresh=True, status=1)
+        self.assertEqual(self.invoke("test"), 1)
+        self.assertEqual(self.script, [])
+        self.assertEqual(list(self.store.glob("group-pass-*.json")), [])
+
+    def test_no_groups_for_unknown_or_direct_only_gate(self):
+        with self.assertRaisesRegex(ValueError, "unknown formal gate"):
+            self.invoke("direct")
+        self.assertEqual(self.calls, [])
+
     def test_rejects_late_variant_search_key_and_surprise_search_row(self):
         self.config["models"] = {"M.qnt": [{}, {"engine": {"name": "tlc"}}]}
         self.save_config()
@@ -379,7 +442,13 @@ class CallSiteTests(unittest.TestCase):
         table = tomllib.loads((formal.ROOT / "mise.toml").read_text())["tasks"]
         for gate in formal_group.GROUPS.keys() - {"test"}:
             body = table[gate]["run"]
-            self.assertEqual(body.count("scripts/migration/formal.py group " + gate), 1)
+            source = PYTHON_GROUPS.get(gate)
+            if source:
+                self.assertIn(source, body)
+                text = (formal.ROOT / source).read_text()
+                self.assertEqual(text.count(f'"group", "{gate}"'), 1)
+            else:
+                self.assertEqual(body.count("scripts/migration/formal.py group " + gate), 1)
         model = table["model"]["run"]
         self.assertTrue(model.endswith("quint verify specs/counter.qnt --invariant safe"))
 

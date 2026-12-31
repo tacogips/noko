@@ -468,7 +468,7 @@ python -B "$deps" odin/eventquery --forbid odin/runhost --forbid odin/runstore -
 python -B "$deps" odin/cmd/noko --require odin/eventquery --require odin/runhost --require odin/runtimesession --require odin/flowapi --require odin/operator
 python -B "$deps" odin/runhost --forbid odin/flowapi --forbid vendor/odin-graphql --forbid odin/eventquery
 work="$RAVEN_RUN_DIR"
-python -B scripts/migration/formal.py .raven/raven lean prove odin/eventquery/proofs/GraphqlEvents.lean
+python -B scripts/migration/formal.py group verify:graphql-events
 python -B scripts/migration/formal.py .raven/raven quint check odin/eventquery/graphql_events.qnt
 python -B scripts/migration/formal.py quint run odin/eventquery/graphql_events.qnt --main=graphql_events --invariant=inv --max-samples=1000 --max-steps=12 --seed=12345 --backend rust --verbosity=1
 python -B scripts/migration/formal.py quint test odin/eventquery/graphql_events.qnt --main=graphql_events --match='Test$' --backend rust --seed=12345
@@ -537,7 +537,7 @@ deps=.agents/skills/odin-package-design/scripts/deps.py
 python -B "$deps" odin/runhost --require odin/runstore --require odin/runstate --forbid odin/tui --forbid odin/flowapi --forbid odin/operator --forbid odin/runtimesession --forbid odin/catalog
 work="$RAVEN_RUN_DIR"
 package="$(pwd -P)/odin/runhost"
-python -B scripts/migration/formal.py .raven/raven lean prove odin/runhost/proofs/SessionEvents.lean
+python -B scripts/migration/formal.py group verify:session-events
 python -B scripts/migration/formal.py .raven/raven quint check odin/runhost/session_events.qnt
 python -B scripts/migration/formal.py quint run odin/runhost/session_events.qnt --main=session_events --invariant=inv --max-samples=1000 --max-steps=12 --seed=12345 --backend rust --verbosity=1
 python -B scripts/migration/formal.py quint test odin/runhost/session_events.qnt --main=session_events --match='Test$' --backend rust --seed=12345
@@ -754,7 +754,7 @@ for suite in flowcore flowrun flowplan/local planhost/cli; do
 done
 python -B odin/planhost/tests/review_limits.py $check_noko
 python -B odin/planhost/tests/review_cli.py $check_noko
-python -B scripts/migration/formal.py .raven/raven lean prove odin/flowrun/proofs/ReviewGate.lean
+python -B scripts/migration/formal.py group test:review-gate
 python -B scripts/migration/formal.py .raven/raven quint check odin/flowrun/review_gate.qnt
 python -B odin/flowrun/tests/replay_review_gate.py
 python -IB -c 'import shutil, sys; shutil.rmtree(sys.argv[1])' "$work"
@@ -898,7 +898,7 @@ python -B .agents/skills/odin-package-design/scripts/deps.py odin/aicli --requir
 for mode in $check_modes; do
   odin test tests/usage_route/replay -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$RAVEN_RUN_DIR/usage-replay-$mode"
 done
-python -B scripts/migration/formal.py .raven/raven lean prove tests/usage_route/Settlement.lean
+python -B scripts/migration/formal.py group test:usage-route
 python -B scripts/migration/formal.py .raven/raven quint check tests/usage_route/UsageRoute.qnt
 python -B scripts/migration/formal.py quint test tests/usage_route/UsageRoute.qnt --backend rust --match '_run$'
 python -B scripts/migration/formal.py quint run tests/usage_route/UsageRoute.qnt --backend rust --invariant invariant --seed 5162887 --max-samples 100 --max-steps 12
@@ -938,7 +938,7 @@ python -B tests/workflow_usage/check.py "$d/noko-debug"
 if [ -n "$check_release" ]; then
   python -B tests/workflow_usage/check.py "$d/noko-speed"
 fi
-python -B scripts/migration/formal.py .raven/raven lean prove tests/workflow_usage/Settlement.lean
+python -B scripts/migration/formal.py group verify:workflow-usage
 python -B scripts/migration/formal.py .raven/raven quint check tests/workflow_usage/WorkflowUsage.qnt
 python -B scripts/migration/formal.py quint test tests/workflow_usage/WorkflowUsage.qnt --backend rust --match '_run$'
 python -B scripts/migration/formal.py quint run tests/workflow_usage/WorkflowUsage.qnt --backend rust --invariant invariant --seed 5162887 --max-samples 100 --max-steps 12
@@ -977,7 +977,7 @@ grep -q "'root_result_export_observed' is not declared by 'runhost'" "$d/observe
 mkdir -p "$d/itf"
 python -B scripts/migration/formal.py quint test tests/root_result/RootResult.qnt --backend rust --match '_run$' --seed=12345 --out-itf "$d/itf/{test}.itf.json"
 ls "$d"/itf/*.itf.json > "$d/itf.list"
-python -B scripts/migration/formal.py .raven/raven lean prove tests/root_result/Release.lean
+python -B scripts/migration/formal.py group verify:root-result
 python -B scripts/migration/formal.py .raven/raven quint check tests/root_result/RootResult.qnt
 python -B scripts/migration/formal.py quint run tests/root_result/RootResult.qnt --backend rust --invariant invariant --seed 5162887 --max-samples 100 --max-steps 12
 export RR_ITF_LIST="$d/itf.list"
@@ -1028,7 +1028,7 @@ for mode in $check_modes; do
   (cd "$fixture" && odin test "$package" -vet -o:"$mode" -define:LOCALCONFIG_FAULTS=true -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/localconfig-$mode")
   python -IB scripts/noko_artifact.py build -- odin build odin/cmd/noko -vet -vet-packages:main,localconfig -o:"$mode" -out:"$work/noko-$mode"
 done
-python -B scripts/migration/formal.py .raven/raven lean prove odin/localconfig/proofs/Localconfig.lean
+python -B scripts/migration/formal.py group verify:localconfig
 python -B scripts/migration/formal.py .raven/raven quint check odin/localconfig/model.qnt
 odin build odin/localconfig/replay $check_plain -vet -out:"$work/replay"
 odin build odin/localconfig/replay $check_plain -vet -define:LOCALCONFIG_FAULTS=true -out:"$work/replay-faults"
@@ -1121,7 +1121,7 @@ for mode in $check_modes; do
   python -IB scripts/noko_artifact.py build -- odin build odin/cmd/noko -vet -vet-packages:main,aicli,pdfcli,flowgraph,flowapi,flowrun,operator -o:"$mode" -out:"$work/$mode/noko"
   odin build tests/protocol_routes/consumer -vet -vet-packages:main -o:"$mode" -out:"$work/$mode/consumer"
 done
-python -B scripts/migration/formal.py .raven/raven lean prove tests/protocol_routes/Route.lean
+python -B scripts/migration/formal.py group verify:protocol-routes
 python -B scripts/migration/formal.py .raven/raven quint check tests/protocol_routes/Route.qnt
 python -B tests/protocol_routes/replay.py
 python -B tests/protocol_routes/consumer_check.py "$work/consumer" "$work/none/consumer" ${check_release:+"$work/speed/consumer"}
@@ -1152,7 +1152,7 @@ for mode in $check_modes; do
   done
   python -IB scripts/noko_artifact.py build -- odin build odin/cmd/noko -vet -vet-packages:main,aicli,pdfcli,flowgraph,flowapi,flowrun,operator -o:"$mode" -out:"$work/$mode/noko"
 done
-python -B scripts/migration/formal.py .raven/raven lean prove tests/standalone_profiles/Select.lean
+python -B scripts/migration/formal.py group verify:standalone-profiles
 python -B scripts/migration/formal.py .raven/raven quint check tests/standalone_profiles/Select.qnt
 python -B tests/standalone_profiles/replay.py
 python -B tests/standalone_profiles/check.py "$work/cli" "$work/none/noko" ${check_release:+"$work/speed/noko"}
@@ -1217,7 +1217,7 @@ for mode in $check_modes; do
   odin build tests/local_cursor/consumer -vet -vet-packages:main -o:"$mode" -out:"$work/$mode/consumer"
   odin build tests/local_cursor/child -vet -vet-packages:main -o:"$mode" -out:"$work/$mode/child"
 done
-python -B scripts/migration/formal.py .raven/raven lean prove tests/local_cursor/Route.lean
+python -B scripts/migration/formal.py group verify:local-cursor
 python -B scripts/migration/formal.py .raven/raven quint check tests/local_cursor/Route.qnt
 odin check tests/local_cursor/replay -vet -vet-packages:main
 RAVEN_RUNNER=tests/local_cursor/replay python -B scripts/migration/formal.py .raven/raven quint test tests/local_cursor/Route.qnt safe 100 30 12345
@@ -1404,7 +1404,7 @@ odin test odin/httpturns $check_plain -vet -define:ODIN_TEST_THREADS=1
 for mode in $check_modes; do
   python -IB scripts/noko_artifact.py build -- odin build odin/cmd/noko -vet -vet-packages:main,aicli,httpturns,pdfcli,flowgraph,flowapi,flowrun,operator -o:"$mode" -out:"$work/$mode/noko"
 done
-python -B scripts/migration/formal.py .raven/raven lean prove tests/http_turns/Turn.lean
+python -B scripts/migration/formal.py group verify:http-turns
 python -B scripts/migration/formal.py .raven/raven quint check tests/http_turns/Turn.qnt
 python -B scripts/migration/formal.py .raven/raven quint check tests/http_turns/Decision.qnt
 python -B tests/http_turns/replay.py
@@ -1500,7 +1500,7 @@ python -B "$deps" odin/modelquery --forbid odin/runhost --forbid odin/runstore -
 python -B "$deps" odin/cmd/noko --require odin/modelquery --require odin/runhost --require odin/runtimesession --require odin/flowapi --require odin/operator
 python -B "$deps" odin/runhost --forbid odin/flowapi --forbid vendor/odin-graphql --forbid odin/eventquery --forbid odin/modelquery
 work="$RAVEN_RUN_DIR"
-python -B scripts/migration/formal.py .raven/raven lean prove odin/modelquery/proofs/GraphqlModels.lean
+python -B scripts/migration/formal.py group verify:graphql-models
 python -B scripts/migration/formal.py .raven/raven quint check odin/modelquery/graphql_models.qnt
 python -B scripts/migration/formal.py quint run odin/modelquery/graphql_models.qnt --main=graphql_models --invariant=inv --max-samples=1000 --max-steps=12 --seed=12345 --backend rust --verbosity=1
 python -B scripts/migration/formal.py quint test odin/modelquery/graphql_models.qnt --main=graphql_models --match='Test$' --backend rust --seed=12345
@@ -1596,7 +1596,7 @@ if [ -z "$lean" ]; then
   echo "pinned lean from github:leanprover/lean4 is not installed or not executable under $lean_root" >&2
   exit 1
 fi
-python -B scripts/migration/formal.py .raven/raven lean prove odin/servicemanifest/proofs/ServiceManifest.lean
+python -B scripts/migration/formal.py group verify:service-manifest
 python -I -B "$gate" axioms "$lean" "$(mktemp -d "$work/service-axioms.XXXXXXXX")"
 # Quint model, witnesses, production replay and mutants.
 python -B tests/service_manifest/model_check.py
@@ -1780,7 +1780,7 @@ python -B "$deps" odin/cmd/noko --require odin/sessionview --require odin/runhos
 python -B "$deps" odin/sessionview --forbid odin/runhost --forbid odin/runstore --forbid odin/cmd --forbid odin/flowapi --forbid odin/operator --forbid odin/runtimesession --forbid vendor/odin-graphql
 python -B "$deps" odin/runhost --require odin/sessionview --forbid odin/flowapi --forbid vendor/odin-graphql
 work="$RAVEN_RUN_DIR"
-python -B scripts/migration/formal.py .raven/raven lean prove odin/sessionview/proofs/GraphqlSessionViews.lean
+python -B scripts/migration/formal.py group verify:graphql-session-views
 python -B scripts/migration/formal.py .raven/raven quint check odin/sessionview/graphql_session_views.qnt
 python -B scripts/migration/formal.py quint run odin/sessionview/graphql_session_views.qnt --main=graphql_session_views --invariant=inv --max-samples=1000 --max-steps=12 --seed=12345 --backend rust --verbosity=1
 python -B scripts/migration/formal.py quint test odin/sessionview/graphql_session_views.qnt --main=graphql_session_views --match='Test$' --backend rust --seed=12345
@@ -2167,7 +2167,7 @@ done
 for name in parse_json read_file load_registry; do
   grep -q "'$name' is not exported by 'nodecataloglocal'" "$d/probe-private.log"
 done
-python -B scripts/migration/formal.py .raven/raven lean prove odin/nodecatalog/proofs/Nodecatalog.lean
+python -B scripts/migration/formal.py group verify:node-catalog
 if grep -nwE 'sorry|admit|axiom|native_decide|unsafe' odin/nodecatalog/proofs/Nodecatalog.lean; then
   echo "proof uses a placeholder or an added assumption"; exit 1
 fi
@@ -2254,7 +2254,7 @@ if [ "$status" -ne 0 ] || [ "$decision" -ne 0 ]; then
   echo "failed, complete log $log" >&2
   exit 1
 fi
-python -B scripts/migration/formal.py .raven/raven lean prove odin/connectors/transport/proofs/Hop.lean
+python -B scripts/migration/formal.py group verify:connector-base
 python -B scripts/migration/formal.py .raven/raven quint check odin/connectors/auth/refresh.qnt
 odin build tests/connector_base/vectors $check_plain -vet -out:"$d/vectors"
 odin build odin/connectors/auth/replay $check_plain -vet -out:"$d/replay"
@@ -2880,7 +2880,7 @@ root="$(pwd -P)"
 reader="$root/scripts/test_completion.py"
 deps=.agents/skills/odin-package-design/scripts/deps.py
 python -B "$deps" odin/connectors/notion --require odin/connectors/auth --require odin/connectors/transport --require odin/connectors/secret --forbid odin/connectors/google --forbid odin/connectors/gmail --forbid odin/connectors/web --forbid odin/approot --forbid odin/cmd --forbid vendor/miko --forbid vendor/raven
-python -B scripts/migration/formal.py .raven/raven lean prove odin/connectors/notion/proofs/Publish.lean
+python -B scripts/migration/formal.py group verify:notion-write
 odin build tests/notion_write/vectors $check_plain -vet -out:"$d/vectors"
 python -B tests/notion_write/cases.py proofs "$d/vectors"
 for mode in $check_modes; do
@@ -3321,8 +3321,7 @@ for mode in $check_modes; do
   "$work/plugin-consumer-$mode"
   python -IB scripts/noko_artifact.py build -- odin build odin/cmd/noko -vet -vet-packages:main,pluginregistry,pluginregistry_local -o:"$mode" -out:"$work/noko-$mode"
 done
-python -B scripts/migration/formal.py .raven/raven lean prove odin/pluginregistry/proofs/Pluginregistry.lean
-python -B scripts/migration/formal.py .raven/raven lean prove odin/pluginregistry/proofs/Lifecycle.lean
+python -B scripts/migration/formal.py group verify:local-plugin-lifecycle
 python -B scripts/migration/formal.py .raven/raven quint check odin/pluginregistry/model.qnt
 python -B scripts/migration/formal.py .raven/raven quint check odin/pluginregistry/lifecycle.qnt
 odin build odin/pluginregistry/lifecycle_replay $check_plain -vet -out:"$work/lifecycle-replay"
@@ -3380,7 +3379,7 @@ done
 for name in launch_snapshot standalone_before_create; do
   grep -q "'$name' is not exported by 'runhost'" "$d/probe-private.log"
 done
-python -B scripts/migration/formal.py .raven/raven lean prove odin/noderun/proofs/NodeRun.lean
+python -B scripts/migration/formal.py group verify:single-node-execution
 mkdir "$d/itf" "$d/fixture"
 python -B scripts/migration/formal.py .raven/raven quint check odin/noderun/model.qnt
 python -B scripts/migration/formal.py quint test odin/noderun/model.qnt --backend rust --match '_run$' --seed=12345 --out-itf "$d/itf/{test}.itf.json"
@@ -3601,7 +3600,7 @@ python -B "$deps" odin/routine/store --require odin/routine --require odin/sqlit
 python -B "$deps" odin/sqlitefile --forbid odin/cmd --forbid odin/routine --forbid odin/research
 python -B "$deps" odin/routine/replay --require odin/routine --require vendor/raven/quint-odin --forbid odin/routine/store --forbid odin/cmd --forbid odin/flowapi --forbid vendor/odin-graphql
 python -B "$deps" odin/cmd/noko --require odin/routine --require odin/routine/store
-python -B scripts/migration/formal.py .raven/raven lean prove odin/routine/proofs/Routine.lean
+python -B scripts/migration/formal.py group verify:routines
 model=odin/routine/model.qnt
 python -B scripts/migration/formal.py .raven/raven quint check "$model"
 python -B scripts/migration/formal.py quint run "$model" --main=routine_model --invariant=inv --max-samples=1000 --max-steps=12 --seed=12345 --backend rust --verbosity=1
@@ -4333,7 +4332,7 @@ for mode in $check_modes; do
   echo "$out" | grep -Eq "Finished 1 test"
   python -IB scripts/noko_artifact.py build -- odin build odin/cmd/noko -vet -vet-packages:main,localconfig,configprofiles -o:"$mode" -out:"$work/noko-profiles-$mode"
 done
-python -B scripts/migration/formal.py .raven/raven lean prove odin/localconfig/proofs/Profiles.lean
+python -B scripts/migration/formal.py group verify:configuration-profiles
 python -B scripts/migration/formal.py .raven/raven quint check odin/localconfig/profiles.qnt
 python -B scripts/migration/formal.py quint run odin/localconfig/profiles.qnt --invariant=safe --max-samples=1000 --max-steps=12 --seed=12345 --backend rust --verbosity=1
 # Public boundary: the surface compiles and private helpers are refused.
@@ -4399,7 +4398,7 @@ fi
 for name in owner_publish owner_step shared_absorb; do
   grep -q "'$name' is not exported by 'localconfig'" "$work/owner-probe.log"
 done
-python -B scripts/migration/formal.py .raven/raven lean prove odin/localconfig/proofs/Owner.lean
+python -B scripts/migration/formal.py group verify:configuration-owner
 python -B scripts/migration/formal.py .raven/raven quint check odin/localconfig/owner.qnt
 python -B scripts/migration/formal.py quint run odin/localconfig/owner.qnt --invariant=safe --max-samples=1000 --max-steps=20 --seed=12345 --backend rust --verbosity=1
 mkdir "$work/owner-traces"
@@ -4458,7 +4457,7 @@ for mode in $check_modes; do
   echo "$out"
   echo "$out" | grep -Eq "Finished 4 tests"
 done
-python -B scripts/migration/formal.py .raven/raven lean prove odin/providers/proofs/Providers.lean
+python -B scripts/migration/formal.py group verify:providers
 python -B scripts/migration/formal.py .raven/raven quint check odin/providers/model.qnt
 odin build odin/providers/replay $check_plain -vet -out:"$d/replay"
 python -B tests/providers/replay_check.py "$d/replay" odin/providers/model.qnt "$d/replay-run"
@@ -4497,7 +4496,7 @@ for mode in $check_modes; do
   echo "$out"
   echo "$out" | grep -Eq "Finished 10 tests"
 done
-python -B scripts/migration/formal.py .raven/raven lean prove odin/modelcatalog/proofs/ModelCatalog.lean
+python -B scripts/migration/formal.py group verify:model-list
 python -B scripts/migration/formal.py .raven/raven quint check odin/modelcatalog/model.qnt
 odin build odin/modelcatalog/replay $check_plain -vet -out:"$d/replay"
 python -B tests/model_list/replay_check.py "$d/replay" odin/modelcatalog/model.qnt "$d/replay-run"
@@ -4524,7 +4523,7 @@ python -B "$deps" odin/runhost --require odin/sessionsnapshot --forbid odin/flow
 python -B "$deps" odin/cmd/noko --require odin/sessionsnapshot --require odin/runhost --require odin/runtimesession
 python -B "$deps" odin/sessionsnapshot --forbid odin/runhost --forbid odin/runstore --forbid odin/cmd --forbid odin/flowapi --forbid odin/runtimesession --forbid vendor/odin-graphql
 work="$RAVEN_RUN_DIR"
-python -B scripts/migration/formal.py .raven/raven lean prove odin/sessionsnapshot/proofs/GraphqlSessionSnapshot.lean
+python -B scripts/migration/formal.py group verify:graphql-session-snapshot
 python -B scripts/migration/formal.py .raven/raven quint check odin/sessionsnapshot/graphql_session_snapshot.qnt
 python -B scripts/migration/formal.py quint run odin/sessionsnapshot/graphql_session_snapshot.qnt --main=graphql_session_snapshot --invariant=inv --max-samples=1000 --max-steps=14 --seed=12345 --backend rust --verbosity=1
 python -B scripts/migration/formal.py quint test odin/sessionsnapshot/graphql_session_snapshot.qnt --main=graphql_session_snapshot --match='Test$' --backend rust --seed=12345
@@ -4644,7 +4643,7 @@ python -B "$deps" odin/runhost --require odin/sessionview --forbid odin/flowapi 
 python -B "$deps" odin/runstore --require odin/runstate --forbid odin/flowapi --forbid odin/cmd --forbid vendor/raven
 python -B "$deps" odin/cmd/noko --require odin/sessionview --require odin/runhost --require odin/runtimesession
 work="$RAVEN_RUN_DIR"
-python -B scripts/migration/formal.py .raven/raven lean prove odin/sessionview/proofs/SessionActivity.lean
+python -B scripts/migration/formal.py group verify:session-activity
 python -B scripts/migration/formal.py .raven/raven quint check odin/sessionview/session_activity.qnt
 python -B scripts/migration/formal.py quint run odin/sessionview/session_activity.qnt --main=session_activity --invariant=inv --max-samples=1000 --max-steps=14 --seed=12345 --backend rust --verbosity=1
 python -B scripts/migration/formal.py quint test odin/sessionview/session_activity.qnt --main=session_activity --match='Test$' --backend rust --seed=12345
@@ -4823,7 +4822,7 @@ python -B "$deps" tests/session_reports/consumer --require odin/sessionreport $p
 python -B "$deps" odin/runhost --require odin/sessionreport --forbid odin/flowapi --forbid odin/cmd
 python -B "$deps" odin/cmd/noko --require odin/runhost --require odin/sessionreport
 work="$RAVEN_RUN_DIR"
-python -B scripts/migration/formal.py .raven/raven lean prove odin/sessionreport/proofs/SessionReports.lean
+python -B scripts/migration/formal.py group verify:session-reports
 python -B scripts/migration/formal.py .raven/raven quint check odin/sessionreport/session_reports.qnt
 python -B scripts/migration/formal.py quint run odin/sessionreport/session_reports.qnt --main=session_reports --invariant=inv --max-samples=2000 --max-steps=20 --seed=12345 --backend rust --verbosity=1
 python -B scripts/migration/formal.py quint test odin/sessionreport/session_reports.qnt --main=session_reports --match='^(orderedSuccess|sessionTable|executionTable|parked|uncertain|logs|boundary|missingAge|saturation|early|refusal|usage|damaged)Test$' --backend rust --seed=12345 --out-itf "$work/{test}.itf.json"
@@ -4933,7 +4932,7 @@ python -B "$deps" odin/runhost --require odin/taskhandover --require odin/runsto
 python -B "$deps" odin/cmd/noko --require odin/taskhandover --require odin/runhost --require odin/runtimesession
 python -B "$deps" tests/task_handover_packets/replay --require odin/taskhandover --forbid odin/runhost --forbid odin/cmd --forbid vendor
 work="$RAVEN_RUN_DIR"
-python -B scripts/migration/formal.py .raven/raven lean prove odin/taskhandover/proofs/TaskHandover.lean
+python -B scripts/migration/formal.py group verify:task-handover-packets
 python -B scripts/migration/formal.py .raven/raven quint check odin/taskhandover/task_handover.qnt
 python -B scripts/migration/formal.py quint run odin/taskhandover/task_handover.qnt --invariant=inv --max-samples=1000 --max-steps=12 --seed=12345 --backend rust --verbosity=1
 mkdir "$work/task-replay"
@@ -5092,7 +5091,7 @@ python -B "$deps" odin/definitionapi --require odin/catalog --forbid odin/cmd --
 python -B "$deps" odin/flowapi --forbid odin/catalog --forbid odin/definitionapi
 python -B "$deps" odin/cmd/noko --require odin/catalog --require odin/flowapi --require odin/definitionapi
 python -B "$deps" tests/catalog_lifecycle/replay --require odin/catalog --forbid odin/cmd --forbid odin/flowapi --forbid odin/definitionapi
-python -B scripts/migration/formal.py .raven/raven lean prove odin/catalog/proofs/Lifecycle.lean
+python -B scripts/migration/formal.py group verify:catalog-lifecycle
 model=odin/catalog/lifecycle.qnt
 python -B scripts/migration/formal.py .raven/raven quint check "$model"
 python -B scripts/migration/formal.py quint test "$model" --match '_run$' --backend rust --seed=12345
@@ -5243,7 +5242,7 @@ for mode in $check_modes; do
   python -B "$tests/count_check.py" "$work/records-cmd-$mode.log" odin/cmd/noko "records_*_test.odin"
 done
 # The Lean proof, without the proof gates being relaxed. The model check also screens it for sorry, admit and axioms.
-python -B scripts/migration/formal.py .raven/raven lean prove odin/records/proofs/ServiceRecords.lean
+python -B scripts/migration/formal.py group verify:service-records
 # Quint model, deterministic witnesses, production replay and fault builds. A fresh directory under the run directory holds its traces and logs.
 model="$work/model"
 mkdir "$model"
@@ -5458,7 +5457,7 @@ python -B "$deps" odin/cmd/noko --require odin/sessionmutations --require odin/c
 python -B "$deps" odin/runhost --forbid odin/sessionmutations --forbid odin/controlsession --forbid vendor/odin-graphql
 work="$RAVEN_RUN_DIR"
 model=odin/sessionmutations/session_mutations.qnt
-python -B scripts/migration/formal.py .raven/raven lean prove odin/sessionmutations/proofs/SessionMutations.lean
+python -B scripts/migration/formal.py group verify:graphql-session-mutations
 python -B scripts/migration/formal.py .raven/raven quint check "$model"
 python -B scripts/migration/formal.py quint run "$model" --main=session_mutations --invariant=safe --max-samples=2000 --max-steps=8 --seed=12345 --backend rust --verbosity=1
 mkdir "$work/session-mutation-traces"
@@ -5773,7 +5772,7 @@ set -eu
 deps=.agents/skills/odin-package-design/scripts/deps.py
 python -B "$deps" odin/specialist --forbid odin/specialisthost --forbid odin/cmd --forbid odin/catalog --forbid odin/adapter --forbid vendor
 python -B "$deps" odin/specialisthost --require odin/specialist --forbid odin/cmd --forbid vendor/miko
-python -B scripts/migration/formal.py .raven/raven lean prove odin/specialist/proofs/Specialist.lean
+python -B scripts/migration/formal.py group verify:specialist-serve
 python -B scripts/migration/formal.py .raven/raven quint check odin/specialist/model.qnt
 python -B scripts/migration/formal.py .raven/raven quint check odin/specialist/service.qnt
 python -B tests/test_completion/check.py
@@ -5916,7 +5915,7 @@ set -eu
 deps=.agents/skills/odin-package-design/scripts/deps.py
 python -B "$deps" odin/eventsserve --forbid odin/cmd --forbid odin/catalog --forbid odin/runhost --forbid odin/flowrun --forbid odin/agentaccess --forbid vendor
 python -B "$deps" odin/cmd/noko --require odin/eventsserve --require odin/runhome
-python -B scripts/migration/formal.py .raven/raven lean prove odin/eventsserve/proofs/EventsAgents.lean
+python -B scripts/migration/formal.py group verify:events-agents
 python -B scripts/migration/formal.py .raven/raven quint check odin/eventsserve/agents.qnt
 python -B scripts/migration/formal.py quint run odin/eventsserve/agents.qnt --main=agents --invariant=safe --max-samples=2000 --max-steps=16 --seed=12345 --backend rust --verbosity=1
 python -B tests/events_agents/check.py
@@ -5931,7 +5930,7 @@ set -eu
 deps=.agents/skills/odin-package-design/scripts/deps.py
 python -B "$deps" odin/schedulefire --require odin/occurrence --require odin/eventschedules --forbid odin/cmd --forbid odin/catalog --forbid odin/eventsserve --forbid odin/routine --forbid odin/runhost --forbid vendor
 python -B "$deps" odin/cmd/noko --require odin/schedulefire --require odin/routine/store
-python -B scripts/migration/formal.py .raven/raven lean prove odin/schedulefire/proofs/Schedules.lean
+python -B scripts/migration/formal.py group verify:schedules
 python -B scripts/migration/formal.py .raven/raven quint check odin/schedulefire/model.qnt
 python -B scripts/migration/formal.py quint run odin/schedulefire/model.qnt --main=schedules --invariant=safe --max-samples=2000 --max-steps=20 --seed=12345 --backend rust --verbosity=1
 python -B tests/schedules/check.py
@@ -5980,7 +5979,7 @@ for pair in private_core:slug private_local:run_child; do
   fi
   grep -q "$symbol" "$work/$fixture.log"
 done
-python -B scripts/migration/formal.py .raven/raven lean prove odin/pluginexec/proofs/Pluginexec.lean
+python -B scripts/migration/formal.py group verify:plugin-exec-acquire
 if grep -nwE 'sorry|admit|axiom|native_decide|unsafe' odin/pluginexec/proofs/Pluginexec.lean; then
   exit 1
 fi
@@ -6168,8 +6167,8 @@ python -B "$deps" odin/cmd/noko --require odin/sessioncli --require odin/runhost
 
 for proof in "$commands/SessionCommands.lean" "$maintenance/Maintenance.lean"; do
   if grep -nwE 'sorry|admit|native_decide|^axiom' "$proof"; then echo "proof hole or new axiom"; exit 1; fi
-  python -B scripts/migration/formal.py .raven/raven lean prove "$proof"
 done
+python -B scripts/migration/formal.py group verify:legacy-sessioncli
 
 model="$commands/session_commands.qnt"
 python -B scripts/migration/formal.py .raven/raven quint check "$model"
@@ -6356,7 +6355,7 @@ for mode in $check_modes; do
     echo "$out" | grep -Eq "Finished $count tests"
   done
 done
-python -B scripts/migration/formal.py .raven/raven lean prove odin/modelconfig/proofs/ModelConfig.lean
+python -B scripts/migration/formal.py group verify:model-discovery
 # Two homes publish at once; only the thread sanitizer sees a race on the stage counter.
 tsan=$(mktemp -d "$d/store-tsan-fixture.XXXXXXXX")
 (cd "$tsan" && odin test "$root/odin/modelconfig/store" -vet $check_plain -debug -sanitize:thread -define:MODELCONFIG_FAULTS=true -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/store-tsan")
@@ -6538,7 +6537,7 @@ set -eu
 deps=.agents/skills/odin-package-design/scripts/deps.py
 python -B "$deps" odin/runhome --require odin/approot --require odin/sessiondirectory --forbid odin/cmd --forbid odin/runhost --forbid odin/runstore --forbid odin/catalog --forbid vendor
 python -B "$deps" odin/cmd/noko --require odin/runhome
-python -B scripts/migration/formal.py .raven/raven lean prove odin/runhome/proofs/RunNumber.lean
+python -B scripts/migration/formal.py group verify:run-defaults
 python -B scripts/migration/formal.py .raven/raven quint check odin/runhome/reserve.qnt
 python -B scripts/migration/formal.py quint run odin/runhome/reserve.qnt --main=reserve --invariant=inv --max-samples=2000 --max-steps=12 --seed=12345 --backend rust --verbosity=1
 python -B tests/run_defaults/check.py
@@ -6637,7 +6636,7 @@ for mode in $check_modes; do
   odin build tests/data_steps/consumer -vet -vet-packages:main,datastep -o:"$mode" -out:"$work/$mode/consumer"
   odin build odin/runhost/tests/driver -vet -vet-packages:main,runhost,datastep -o:"$mode" -define:RUNHOST_DRIVER=true -out:"$work/$mode/driver"
 done
-python -B scripts/migration/formal.py .raven/raven lean prove odin/datastep/proofs/Batch.lean
+python -B scripts/migration/formal.py group verify:data-steps
 model=odin/runhost/data_step.qnt
 python -B scripts/migration/formal.py .raven/raven quint check "$model"
 python -B scripts/migration/formal.py quint test "$model" --backend rust --match '_run$' --seed=12345
@@ -6690,7 +6689,7 @@ for mode in $check_modes; do
   done
   odin build odin/runhost/tests/driver -vet -vet-packages:main,runhost,runstate,flowrun -o:"$mode" -define:RUNHOST_DRIVER=true -out:"$work/$mode/driver"
 done
-python -B scripts/migration/formal.py .raven/raven lean prove odin/flowrun/proofs/DynamicWave.lean
+python -B scripts/migration/formal.py group verify:dynamic-fanout
 model=odin/runstate/dynamic_wave.qnt
 python -B scripts/migration/formal.py .raven/raven quint check "$model"
 python -B scripts/migration/formal.py quint test "$model" --backend rust --match '_run$' --seed=12345
@@ -7313,7 +7312,7 @@ model=odin/runhost/state_step.qnt
 python -B scripts/migration/formal.py .raven/raven quint check "$model"
 python -B scripts/migration/formal.py quint test "$model" --backend rust --match '_run$' --seed=12345
 RAVEN_RUNNER=odin/runhost/state_replay python -B scripts/migration/formal.py .raven/raven quint test "$model" safe 1000 60 12345
-python -B scripts/migration/formal.py .raven/raven lean prove tests/state_steps/Transactions.lean
+python -B scripts/migration/formal.py group verify:state-steps
 python -B scripts/migration/formal.py .raven/raven quint check tests/state_steps/transactions.qnt
 python -B scripts/migration/formal.py quint test tests/state_steps/transactions.qnt --backend rust --match '_run$' --seed=12345
 python -B scripts/migration/formal.py quint run tests/state_steps/transactions.qnt --backend rust --invariant safe --max-samples 1000 --max-steps 30 --verbosity=1 --seed=12345
@@ -7496,7 +7495,7 @@ for mode in $check_modes; do
   done
   odin build odin/runhost/tests/driver -vet -vet-packages:main,runhost,workflowcall,flowrun -o:"$mode" -define:RUNHOST_DRIVER=true -out:"$work/$mode/driver"
 done
-python -B scripts/migration/formal.py .raven/raven lean prove odin/workflowcall/proofs/CallGraph.lean
+python -B scripts/migration/formal.py group verify:workflow-calls
 model=odin/workflowcall/calls.qnt
 python -B scripts/migration/formal.py .raven/raven quint check "$model"
 python -B scripts/migration/formal.py quint test "$model" --backend rust --match '_run$' --seed=12345
@@ -7545,7 +7544,7 @@ for mode in $check_modes; do
   printf '%s\n' "$out" | python -B tests/command_steps/names.py finished 9
   odin build odin/runhost/tests/driver -vet -vet-packages:main,runhost,stepgrant,workflowcall,flowrun -o:"$mode" -define:RUNHOST_DRIVER=true -define:GITSTEP_LOCAL_REMOTES=true -out:"$work/$mode/driver"
 done
-python -B scripts/migration/formal.py .raven/raven lean prove odin/stepgrant/proofs/StepGrant.lean
+python -B scripts/migration/formal.py group verify:step-combinations
 model=odin/stepgrant/step_grants.qnt
 python -B scripts/migration/formal.py .raven/raven quint check "$model"
 python -B scripts/migration/formal.py quint test "$model" --backend rust --match '_run$' --seed=12345

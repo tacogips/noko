@@ -82,7 +82,7 @@ def intact(record, parent):
         return False
 
 
-def origin(index, folder):
+def origin(index, folder, cache=None):
     """Validate an index before following its immutable attempt pointer."""
     ref = read_index(index)
     if ref is None:
@@ -90,8 +90,14 @@ def origin(index, folder):
     try:
         entry = ref["manifest"]
         path = Path(entry["path"])
+        identity = (path, entry["sha256"], entry["length"])
+        if cache is not None and identity in cache:
+            return cache[identity]
         if path.parent.parent == folder and intact(entry, path.parent):
-            return read(path), path.parent
+            result = read(path), path.parent
+            if cache is not None:
+                cache[identity] = result
+            return result
     except (TypeError, KeyError, OSError, ValueError):
         pass
     return None
