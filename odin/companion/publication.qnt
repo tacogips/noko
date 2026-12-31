@@ -254,10 +254,14 @@ module publication {
     }
   }
 
-  action cleanupAs(who: int, binding: str): bool = {
+  // A current name binding cannot restore custody after an ambiguous rename
+  // or a creator crash. A definite failure leaves the stopped attempt in
+  // custody of scratch it created, subject to the cleanup binding check.
+  action cleanupWith(who: int, binding: str, bypass: bool): bool = {
     val a = attempt(who)
     val owned = Set("partial", "complete", "wrong_tree").contains(a.scratch)
-    val removed = binding == "current" and owned
+    val definiteFailure = a.outcome == "refused" or a.outcome == "conflict"
+    val removed = binding == "current" and owned and (definiteFailure or bypass)
     all {
       a.phase == "done", a.scratch != "absent",
       advance(who, if (removed) { ...a, scratch: "absent" } else a, {
@@ -266,6 +270,8 @@ module publication {
       }),
     }
   }
+
+  action cleanupAs(who: int, binding: str): bool = cleanupWith(who, binding, false)
 
   // A fresh inspect is observational even for a full match. It cannot
   // retroactively supply an installer sync, checked close or delivered receipt.
@@ -377,8 +383,18 @@ module publication {
     },
   }
 
-  val cleanupPreservesUnowned = (event.op == "cleanup" and event.observed == "removed")
-    implies event.binding == "current" and Set("partial", "complete", "wrong_tree").contains(event.input)
+  val cleanupPreservesUnowned = and {
+    (event.op == "cleanup" and event.observed == "removed") implies and {
+      event.binding == "current",
+      Set("partial", "complete", "wrong_tree").contains(event.input),
+      attempt(event.who).phase == "done",
+      Set("refused", "conflict").contains(attempt(event.who).outcome),
+      not(attempt(event.who).moved),
+      attempt(event.who).scratch == "absent",
+    },
+    (event.op == "cleanup" and event.observed == "preserved") implies
+      attempt(event.who).scratch == event.input,
+  }
 
   val safe = and {
     exclusive, completeAtPublish, preservePrior, successRequiresDurability,
@@ -416,6 +432,24 @@ module publication {
     step,
     nondet who = Set(1, 2).oneOf()
     renameAs(who, "scratch", "renamed", "ignore_binding"),
+  }
+
+  action stepCleanupAfterUncertainRename = any {
+    step,
+    nondet who = Set(1, 2).oneOf()
+    all {
+      attempt(who).outcome == "uncertain",
+      cleanupWith(who, "current", true),
+    },
+  }
+
+  action stepCleanupAfterCreatorCrash = any {
+    step,
+    nondet who = Set(1, 2).oneOf()
+    all {
+      attempt(who).outcome == "interrupted",
+      cleanupWith(who, "current", true),
+    },
   }
 
   action ready(who: int, build: str): bool =
@@ -460,18 +494,26 @@ module publication {
     .then(beginAs(2, "A", "authenticated"))
       .expect(safe and event.observed == "recovery_required" and second.phase == "new")
     .then(cleanupAs(1, "unconfirmed")).expect(safe and first.scratch == "complete")
+    .then(cleanupAs(1, "current"))
+      .expect(safe and event.observed == "preserved" and first.scratch == "complete" and recovery == "required")
     .then(inspectAs("A", "readable")).expect(safe and event.observed == "absent" and recovery == "absent")
+    .then(cleanupAs(1, "current"))
+      .expect(safe and event.observed == "preserved" and first.scratch == "complete" and recovery == "absent")
 
   run fresh_retry_run = initAs("absent")
     .then(ready(1, "A"))
     .then(renameAs(1, "current", "lost_before", "normal"))
       .expect(safe and first.outcome == "uncertain" and not(first.moved))
+    .then(cleanupAs(1, "current"))
+      .expect(safe and event.observed == "preserved" and first.scratch == "complete" and recovery == "required")
     .then(retransmit(1)).expect(safe and event.observed == "uncertain" and disk.destination == "absent")
     .then(inspectAs("A", "unconfirmed")).expect(safe and recovery == "required")
     .then(inspectAs("A", "readable")).expect(safe and recovery == "absent")
     .then(ready(2, "A")).expect(safe and second.admission == "proven_absent")
     .then(publish(2))
     .then(deliver(2)).expect(safe and second.outcome == "installed" and disk.owner == 2 and not(first.moved))
+    .then(cleanupAs(1, "current"))
+      .expect(safe and event.observed == "preserved" and first.scratch == "complete" and disk.owner == 2)
 
   run recovery_absence_race_run = initAs("absent")
     .then(ready(1, "A"))
@@ -550,4 +592,17 @@ module publication {
     .then(copyAs(2, "wrong_tree"))
     .then(verifyAs(2, "match", false))
       .expect(safe and second.outcome == "refused" and not(second.verified) and disk.destination == "absent")
+
+  run definite_failure_cleanup_run = initAs("absent")
+    .then(beginAs(1, "A", "authenticated"))
+    .then(copyAs(1, "copy_failed"))
+      .expect(safe and first.outcome == "refused" and first.scratch == "partial")
+    .then(cleanupAs(1, "unconfirmed"))
+      .expect(safe and event.observed == "preserved" and first.scratch == "partial")
+    .then(beginAs(2, "B", "authenticated"))
+    .then(copyAs(2, "copy_failed"))
+      .expect(safe and second.outcome == "refused" and second.scratch == "partial")
+    .then(cleanupAs(2, "current"))
+      .expect(safe and event.observed == "removed" and second.scratch == "absent"
+        and first.scratch == "partial" and disk.destination == "absent")
 }
