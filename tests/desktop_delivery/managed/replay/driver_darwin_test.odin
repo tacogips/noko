@@ -5,6 +5,23 @@ import "core:testing"
 import jobs "../../../../odin/desktopjobs"
 
 @(test)
+generation_replay_refuses_changed_challenge_reply :: proc(t: ^testing.T) {
+	r: Replay
+	testing.expect_value(t, apply(&r, {.Install, 0, 0}, 1).result.decision, .Accepted)
+	testing.expect_value(t, apply(&r, {.Approve, 1, 1}, 2).result.decision, .Approved)
+	testing.expect_value(t, apply(&r, {.Exec, 0, 0}, 3).result.decision, .Accepted)
+	before := r.effects
+	event := Event{.Challenge, 0, 15}
+	testing.expect(t, valid_event(event))
+	testing.expect(t, !valid_event({.Challenge, 1, 15}))
+	testing.expect(t, !valid_event({.Challenge, 0, 44}))
+	testing.expect(t, !valid_event({Op(255), 0, 0}))
+	testing.expect_value(t, apply(&r, event, 4).result, jobs.Generation_Result{.Refused, .Nonce})
+	testing.expect_value(t, jobs.generation_view(&r.guard).startup, .Challenge)
+	testing.expect_value(t, r.effects, before)
+}
+
+@(test)
 generation_replay_pending_name_change_keeps_partial_start_frame :: proc(t: ^testing.T) {
 	events := [?]Event{
 		{.Init, 0, 0}, {.Install, 0, 0}, {.Approve, 1, 1}, {.Exec, 0, 0},

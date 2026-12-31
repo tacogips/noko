@@ -52,8 +52,11 @@ valid_event :: proc(event: Event) -> bool {
 	case .Flush_Intent, .Flush_Prepared_Ack, .Flush_Start_Ack: return a <= 3 && i <= 43
 	case .Init, .Untrusted_Entry, .Lose_Owner, .Drain, .Observe_Start:
 		return a == 0 && i == 0
-	case: return a == 0 && i <= 43
+	case .Exec, .Challenge, .First_Sibling, .Catalog_Before_Reserve, .Enqueue, .Before_Slot, .Before_Spawn,
+	     .Queue_Intent, .Queue_Prepared_Ack, .Queue_Start_Ack:
+		return a == 0 && i <= 43
 	}
+	return false
 }
 
 emit :: proc(r: ^Replay, out: Outcome, row: int, op: Op) -> bool {

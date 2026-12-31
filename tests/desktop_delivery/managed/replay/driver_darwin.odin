@@ -136,14 +136,19 @@ apply :: proc(r: ^Replay, event: Event, row: int) -> Outcome {
 		out.result = jobs.generation_observe_start(&r.guard, r.request)
 		out.observed = 0
 		if out.result.decision == .Started {r.effects += {.Child_Start}}
-	case:
+	case .Exec, .Challenge, .Elect, .First_Sibling, .Before_Selection, .Catalog_Before_Reserve,
+	     .Enqueue, .Before_Slot, .Before_Spawn, .Queue_Intent, .Flush_Intent,
+	     .Queue_Prepared_Ack, .Flush_Prepared_Ack, .Queue_Start_Ack, .Flush_Start_Ack:
 		out.result = advance(r, event, view, &observed, code)
-		switch out.result.fault {
-		case .Channel: if view.lost {out.observed = 19}
-		case .Fence: out.observed = 45
-		case .Custody: out.observed = 44
-		case:
+		if out.result.fault == .Channel && view.lost {
+			out.observed = 19
+		} else if out.result.fault == .Fence {
+			out.observed = 45
+		} else if out.result.fault == .Custody {
+			out.observed = 44
 		}
+	case:
+		out.result = {.Refused, .Order}
 	}
 	return out
 }
@@ -195,12 +200,12 @@ advance :: proc(r: ^Replay, event: Event, view: jobs.Generation_View,
 		if result.decision == .Accepted {r.request = request}
 		effect = {.Selection}
 	case .Catalog_Before_Reserve, .Before_Slot, .Before_Spawn:
-		cut: jobs.Generation_Cut
-		switch event.op {
-		case .Catalog_Before_Reserve: cut, effect = .Catalog_Before_Reserve, {.Reservation}
-		case .Before_Slot: cut, effect = .Before_Slot, {.Slot}
-		case .Before_Spawn: cut, effect = .Before_Spawn, {.Spawn}
-		case:
+		cut := jobs.Generation_Cut.Catalog_Before_Reserve
+		effect = {.Reservation}
+		if event.op == .Before_Slot {
+			cut, effect = .Before_Slot, {.Slot}
+		} else if event.op == .Before_Spawn {
+			cut, effect = .Before_Spawn, {.Spawn}
 		}
 		result = jobs.generation_job_check_full(&r.guard, r.request, cut, o, stamp, now, 800, false)
 	case .Enqueue:
@@ -208,7 +213,9 @@ advance :: proc(r: ^Replay, event: Event, view: jobs.Generation_View,
 		effect = {.Pending}
 	case .Queue_Intent, .Queue_Prepared_Ack, .Queue_Start_Ack, .Flush_Intent, .Flush_Prepared_Ack, .Flush_Start_Ack:
 		return send(r, event, o, stamp, now)
-	case:
+	case .Init, .Install, .Input_Write, .Approve, .Approve_Unreviewed, .Disturb, .Restore_Names,
+	     .Untrusted_Entry, .Lose_Owner, .Drain, .Join, .Reconcile, .Observe_Start:
+		return result
 	}
 	if result.decision == .Accepted {r.effects += effect}
 	return result
@@ -219,14 +226,14 @@ send :: proc(r: ^Replay, event: Event, o: ^jobs.Generation_Observation,
 	observation := jobs.Generation_Send_Observation{names = o.names, full = o, stamp = stamp, now = now}
 	phase: wh.Desktop_Phase
 	queued, bytes, sent: Effect
-	switch event.op {
-	case .Queue_Intent, .Flush_Intent:
+	if event.op == .Queue_Intent || event.op == .Flush_Intent {
 		phase, queued, bytes, sent = .Intent, .Intent, .Intent_Bytes, .Intent_Sent
-	case .Queue_Prepared_Ack, .Flush_Prepared_Ack:
+	} else if event.op == .Queue_Prepared_Ack || event.op == .Flush_Prepared_Ack {
 		phase, queued, bytes, sent = .Prepared_Ack, .Prepared, .Prepared_Bytes, .Prepared_Sent
-	case .Queue_Start_Ack, .Flush_Start_Ack:
+	} else if event.op == .Queue_Start_Ack || event.op == .Flush_Start_Ack {
 		phase, queued, bytes, sent = .Start_Ack, .Start, .Start_Bytes, .Start_Sent
-	case: return {.Refused, .Order}
+	} else {
+		return {.Refused, .Order}
 	}
 	if event.op == .Queue_Intent || event.op == .Queue_Prepared_Ack || event.op == .Queue_Start_Ack {
 		result := jobs.generation_queue(&r.guard, r.request, phase, &observation)

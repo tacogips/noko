@@ -96,10 +96,10 @@ observation_for :: proc(reference: int, owner: jobs.Generation_Owner) -> jobs.Ge
 damage :: proc(o: ^jobs.Generation_Observation, code: int) {
 	switch code {
 	case 2: o.status.result = .Interrupted
-	case 3: o.status.receipt.current.digest[0] ^= 0x80
+	case 3: o.status.receipt.current.digest[0] ~= 0x80
 	case 4: o.status.receipt.previous = bundle_for(3)
 	case 5: o.status.receipt.sequence += 10
-	case 6: o.status.receipt.transaction[0] ^= 0x80
+	case 6: o.status.receipt.transaction[0] ~= 0x80
 	case 7: o.names.named.run.inode += 500
 	case 8: o.names.named.workspace.inode += 500
 	case 9: o.names.named.install.inode += 500
@@ -115,15 +115,15 @@ damage :: proc(o: ^jobs.Generation_Observation, code: int) {
 	case 26: o.names.cli_named.id.inode += 500
 	case 27: o.cli.sha = role_for(2 if o.cli.ino == 118 else 1, true).image.sha
 	case 28: o.names.cli_held.metadata.generation += 1
-	case 29: o.status.current.members[3].digest[0] ^= 0x80
+	case 29: o.status.current.members[3].digest[0] ~= 0x80
 	case 30: o.status.cleanup_ok = false
 	case 31: o.app.path[1] = 'x'
 	case 34: o.names.app_held.id.inode += 500
 	case 37: o.names.cli_held.id.inode += 500
 	case 40: o.status.sidecars_ok = false
-	case 41: o.status.current.members[5].digest[0] ^= 0x80
-	case 42: o.status.current.members[7].digest[0] ^= 0x80
-	case 43: o.status.current.members[1].digest[0] ^= 0x80
+	case 41: o.status.current.members[5].digest[0] ~= 0x80
+	case 42: o.status.current.members[7].digest[0] ~= 0x80
+	case 43: o.status.current.members[1].digest[0] ~= 0x80
 	}
 }
 
@@ -142,7 +142,7 @@ challenge_for :: proc(o: ^jobs.Generation_Observation, owner: jobs.Generation_Ow
 	case 12: c.peer.parent.birth += 1
 	case 13: c.spawned.birth += 1
 	case 14: c.exact_frame = false
-	case 15: c.reply_session[0] ^= 0x80
+	case 15: c.reply_session[0] ~= 0x80
 	case 16: c.now = c.frame_deadline
 	case 17: c.now = c.frame_issued - 1
 	case 38: c.entry = .Ambiguous
