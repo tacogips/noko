@@ -61,6 +61,17 @@ independent list of grants and effects. A reader grant cannot stand in for
 a writer, deleter or administrator grant. The runtime journey still needs
 a matching account and its own evidence.
 
+## Native dispatch additions
+
+The CLI now has 148 exit sites. The private Darwin service supervisor
+precedes regular command dispatch. It has no discovery entry. The explicit
+`noko storage s3 serve` route precedes the existing `storage s3` fallback.
+All 146 earlier exits keep their guards, expressions and relative order.
+The service command now dispatches child and effects operations. The provider
+parser accepts `replace` alongside `add` and `update`. It still refuses
+`save`. The Settings client reads a confirmed status before publishing it.
+These observations describe routing and leave historical verdicts unchanged.
+
 ## Source relations
 
 The audit retains the 1,514 original scenario occurrences and their 912
@@ -76,19 +87,19 @@ remain open.
 
 | Group | SHA-256 |
 | --- | --- |
-| capabilities | `e0415ba1b353b391e1e586254040cef7d2e6cef1f75f9fbef8724fd51bf3cbf6` |
-| cli-differences | `9a0f448e42b5232a213986096b394ceac7e55be7c8686cd911acaab682d61cf5` |
+| capabilities | `d0f667d61faffce4b206d05041e1345a2a419bb449cf3549d4fc61e86b386132` |
+| cli-differences | `98a6b155015f73cfa024f73bcb4eede8204938c73672ee80e665085f69344660` |
 | counts | `e8d11d9b1198d23c871e9440b41a8e66576ba66f3006dae1010cdd04a0d05814` |
 | deferred | `748cde76db75fdf3f3aa847555dad4ee5460c3abc36cab2bdc0d13977a4fc25d` |
-| dispatch | `0e0ed4570cb109abc7832932c918bdd26ad692f88d05db2e2d9faf1dabbc993a` |
-| findings | `e46c27fa54cf114e428b40f5037d85915c0b2b10758f4c56f669cd2ba9d1a241` |
+| dispatch | `4d192504333ab49cce7cf3e40047f34b50e0549d90af4ac5748862571a9476d8` |
+| findings | `ed83f7b98c0ad371b6f0a8d74658da32403eca9db47d36f279aad981947b8ca2` |
 | frozen | `1c5806fd54381e082f7bc7ef9bc7061ca4870847d1fdea0d997ccdc6c2ec4266` |
-| inputs | `29891a814940c0ee8d19912b16d27fb23146cf601e0658768408d717a05a130b` |
+| inputs | `187c277428f5fd530595a6c214e7f6312e63a679c0cbfc01c9e9d7867a1d3192` |
 | obligations | `7ebc51d81cd671c07d8944e4ce6e0086c8e94379d1e557d6c37289a282b80c56` |
 | operator | `6c77cced4b2564d7e35f253ac75924df928e8fa8b59b51ca7fdaaca292689912` |
 | parity | `4582e991cd37653bff6af219305a2ddcd66c85d89dc17851f93d0cb6110adf8c` |
 | replacements | `aa1a0f3a6681e023f23926a969ab4ca6bfaf76e7794539e59b44d7a9f0616d38` |
-| reverse | `8c9c56046c26117d3237805de981c360e17ba0dfb27fdb8ea5106cd0ebd06802` |
+| reverse | `665ee481eb93987e7ce00eb4782d6ec9838cfa32876fefa7bf79931dde81e159` |
 | service | `c63ec5ade120ebf87cca577cf1d3457bed5e7d1848fbb8ec78e52c451682a550` |
 | triage | `eeb7d5346acf07cf6f4787b486e49468c2966ee20851c177be9f91ba22b6b720` |
-| witnesses | `441ee31d73ddc6330425e7c5660996b77ae78f7f31f9f1a513e224afd1a24f9b` |
+| witnesses | `53827106205940ff00be532c7d4064a375b6ea8e5ab58d7c67b55412b9963212` |

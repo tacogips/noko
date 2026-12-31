@@ -914,9 +914,9 @@ def dispatch(sources):
 
 def check_appended_dispatch(sources, routes):
     for root, order, handler in (
-        ("serve", 35, "webcli . process_main"),
-        ("worker", 49, "workerhost . process_main"),
-        ("service", 136, "service_main"),
+        ("serve", 36, "webcli . process_main"),
+        ("worker", 50, "workerhost . process_main"),
+        ("service", 138, "service_main"),
     ):
         spelling = f"noko {root}"
         matches = [i for i, route in enumerate(routes, 1) if spelling in route.paths]
@@ -926,10 +926,33 @@ def check_appended_dispatch(sources, routes):
                 and route.exit == f"{handler} ( args [ 2 : ] )",
                 f"registry.dispatch: {root} root predicate, order or exit changed")
 
+    # The private supervisor must precede public dispatch. The S3 listener
+    # must win over the existing S3 command without shadowing it.
+    supervisors = [i for i, route in enumerate(routes, 1)
+                   if "SERVICE_CHILD_SUPERVISOR" in " ".join(route.predicates)]
+    require(supervisors == [3] and routes[2].paths == () and routes[2].predicates == (
+        "when ODIN_OS == . Darwin", "if len ( args ) >= 2 && args [ 1 ] == SERVICE_CHILD_SUPERVISOR")
+        and routes[2].exit == "service_child_owner ( args [ 2 : ] )",
+        "registry.dispatch: service child supervisor selection or exit changed")
+    for suffix, order, size, target in (
+        (" serve", 124, 4, "storage_s3_serve_main"),
+        ("", 125, 3, "storage_s3_main"),
+    ):
+        spelling = f"noko storage s3{suffix}"
+        matches = [i for i, route in enumerate(routes, 1) if spelling in route.paths]
+        predicate = f'if len ( args ) >= {size} && args [ 1 ] == "storage" && args [ 2 ] == "s3"'
+        if suffix:
+            predicate += ' && args [ 3 ] == "serve"'
+        require(matches == [order] and routes[order - 1].predicates == (predicate,) and
+                routes[order - 1].exit == f"{target} ( args [ {size} : ] )",
+                f"registry.dispatch: {spelling} selection or exit changed")
+
     # These spans cover complete scoped paths from verb selection through
     # execution. They do not count as historical runtime evidence.
     for path, procedures in (
-        ("odin/cmd/noko/service_main.odin", (("service_main", 13, 85, "d53ec91eb9b2e4ff"),)),
+        ("odin/cmd/noko/service_main.odin", (("service_main", 13, 88, "784a99e664deca3e"),)),
+        ("odin/cmd/noko/service_child_darwin.odin", (("service_child_owner", 27, 36, "2772e3c79a24eec7"),)),
+        ("odin/cmd/noko/storage_s3_serve_darwin.odin", (("storage_s3_serve_main", 21, 43, "8ea30e42388964e3"),)),
         ("odin/cmd/noko/service_key_darwin.odin", (
             ("service_key_parse", 129, 155, "4ae948f6da6b0928"),
             ("service_key_main", 223, 269, "6e574b11c73a69ba"),
@@ -941,8 +964,10 @@ def check_appended_dispatch(sources, routes):
         ("odin/webcli/client_darwin.odin", (("client_main", 41, 78, "5cb813a78f84a608"),)),
         ("odin/serviceclient/selection.odin", (("parse", 150, 189, "e4d9d489fac0214e"),)),
         ("odin/serviceclient/client_darwin.odin", (
-            ("execute", 344, 353, "7c8ee546156dfe7b"),
-            ("manage", 295, 340, "c755172ace340543"),
+            ("read_status", 153, 208, "73785b6db7a8fa2a"),
+            ("manage", 332, 391, "8953616a68a6fb81"),
+            ("execute", 395, 412, "6c5cf75ad9d9fbc6"),
+            ("publish_status", 511, 536, "c5de77d6d4f8e838"),
         )),
         ("odin/workerhost/lease_cli_darwin.odin", (
             ("lease_selected", 53, 58, "24f1b367e912b4e5"),
@@ -1270,9 +1295,9 @@ WITNESSES = {
         'unknown ID refused, known ID rendered'),
     'model-refuse': LineWitness('tests/default_root/cli_check.py', 143, 143, '66f99931d62f3976',
         'unknown model returns exact diagnostic and status 1'),
-    'provider-parse': LineWitness('odin/cmd/noko/providers_cli_darwin.odin', 95, 106, '23b5b9189bc890a8',
+    'provider-parse': LineWitness('odin/cmd/noko/providers_cli_darwin.odin', 101, 113, '4dd7b3d925cdfcfc',
         'parser accepts add and update and rejects unrecognized save'),
-    'provider-main': LineWitness('odin/cmd/noko/providers_cli_darwin.odin', 383, 389, 'f83884f2988114d1',
+    'provider-main': LineWitness('odin/cmd/noko/providers_cli_darwin.odin', 397, 403, 'f83884f2988114d1',
         'parse failure returns usage'),
     'provider-help': LineWitness('tests/help_guides/check.py', 70, 70, '11174efc7f099330',
         'guide check expects add and update spellings'),

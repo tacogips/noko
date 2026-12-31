@@ -373,6 +373,12 @@ class AuditControls(unittest.TestCase):
         audit.check_appended_dispatch(self.sources, audit.dispatch(self.sources))
         client = "odin/webcli/client_darwin.odin"
         cases = [
+            (audit.MAIN, "os.exit(service_child_owner(args[2:]))",
+             "os.exit(service_child_owner(args[3:]))", "service child supervisor"),
+            (audit.MAIN, "os.exit(storage_s3_serve_main(args[4:]))",
+             "os.exit(storage_s3_main(args[4:]))", "noko storage s3 serve"),
+            (audit.MAIN, "os.exit(storage_s3_main(args[3:]))",
+             "os.exit(storage_s3_main(args[4:]))", "noko storage s3 selection"),
             (audit.MAIN, "os.exit(service_main(args[2:]))", "os.exit(service_main(args[1:]))", "service root"),
             (audit.MAIN, "os.exit(webcli.process_main(args[2:]))", "os.exit(service_main(args[2:]))", "serve root"),
             (audit.MAIN, 'if len(args) >= 2 && args[1] == "worker" {',
@@ -380,8 +386,12 @@ class AuditControls(unittest.TestCase):
             ("odin/cmd/noko/service_key_darwin.odin", "return key_list(cmd.keys, opts)",
              'return service_key_main({"inspect", "--keys", cmd.keys}) // return key_list(cmd.keys, opts)',
              "service_key_main"),
-            ("odin/serviceclient/client_darwin.odin", "case .Status: return status(request)",
-             "case .Status: return enroll(request)", "execute"),
+            ("odin/serviceclient/client_darwin.odin", "err := read_status(request, &result)",
+             "err := enroll(request)", "execute"),
+            ("odin/serviceclient/client_darwin.odin", "result.facts = confirmed",
+             "result.facts = candidate", "read_status"),
+            ("odin/serviceclient/client_darwin.odin", "number(&b, entry.generation)",
+             "number(&b, result.revision)", "publish_status"),
             ("odin/serviceclient/client_darwin.odin", "p.view.selected = r.name",
              "p.view.selected = entry.direct.instance", "manage"),
             ("odin/workerhost/lease_cli_darwin.odin", 'return lease_command("classify", tail)',
@@ -409,62 +419,71 @@ class AuditControls(unittest.TestCase):
             'args [ 2 ] == "reconcile" )'
         )
         expected = (
-            (8, "286–288 #fdfbbcf436cf81a7", ('when ODIN_OS == . Darwin',
+            (3, "272–273 #c99d39671cf86dff", ('when ODIN_OS == . Darwin',
+             'if len ( args ) >= 2 && args [ 1 ] == SERVICE_CHILD_SUPERVISOR'),
+             "service_child_owner ( args [ 2 : ] )"),
+            (9, "289–291 #fdfbbcf436cf81a7", ('when ODIN_OS == . Darwin',
              'if len ( args ) >= 2 && args [ 1 ] == "connector"',
              'if code , handled := connector_family_help ( args [ 2 : ] ) ; handled'), "code"),
-            (22, "356–358 #96e6ae99c07fa4a5", (package + " && package_store_claims ( args [ 2 ] )",),
+            (23, "359–361 #96e6ae99c07fa4a5", (package + " && package_store_claims ( args [ 2 ] )",),
              "package_store_main ( args [ 2 : ] )"),
-            (23, "360–362 #7f6cc87211ba33ca", (workflow_package + " && package_store_claims ( args [ 3 ] )",),
+            (24, "363–365 #7f6cc87211ba33ca", (workflow_package + " && package_store_claims ( args [ 3 ] )",),
              "package_store_main ( args [ 3 : ] )"),
-            (24, "366–368 #5f3e46446f1f3e59", (package_claim, "if registry_grant_present ( args [ 2 : ] )"),
+            (25, "369–371 #5f3e46446f1f3e59", (package_claim, "if registry_grant_present ( args [ 2 : ] )"),
              "package_query_main ( args [ 2 : ] )"),
-            (25, "366–369 #fd7386cdfe237e5b", (package_claim,), "pkgcli . process_main ( args [ 2 : ] )"),
-            (26, "371–373 #d1e2b32d413d1f7b", (workflow_package_claim, "if registry_grant_present ( args [ 3 : ] )"),
+            (26, "369–372 #fd7386cdfe237e5b", (package_claim,), "pkgcli . process_main ( args [ 2 : ] )"),
+            (27, "374–376 #d1e2b32d413d1f7b", (workflow_package_claim, "if registry_grant_present ( args [ 3 : ] )"),
              "package_query_main ( args [ 3 : ] )"),
-            (27, "371–374 #c4da828fc4a6c5ff", (workflow_package_claim,), "pkgcli . process_main ( args [ 3 : ] )"),
-            (30, "385–386 #0e063a2ab9ea4d1b", ('if len ( args ) >= 2 && args [ 1 ] == "research"',),
+            (28, "374–377 #c4da828fc4a6c5ff", (workflow_package_claim,), "pkgcli . process_main ( args [ 3 : ] )"),
+            (31, "388–389 #0e063a2ab9ea4d1b", ('if len ( args ) >= 2 && args [ 1 ] == "research"',),
              "researchcli . process_main ( args [ 2 : ] , research_model , research_read_run )"),
-            (35, "408–409 #623c4c4e70b7f5cf", ('if len ( args ) >= 2 && args [ 1 ] == "serve"',),
+            (36, "411–412 #623c4c4e70b7f5cf", ('if len ( args ) >= 2 && args [ 1 ] == "serve"',),
              "webcli . process_main ( args [ 2 : ] )"),
-            (49, "458–459 #a1faebcec568e2ca", ('if len ( args ) >= 2 && args [ 1 ] == "worker"',),
+            (50, "461–462 #a1faebcec568e2ca", ('if len ( args ) >= 2 && args [ 1 ] == "worker"',),
              "workerhost . process_main ( args [ 2 : ] )"),
-            (92, "563–565 #344cfe3357b0c7e7", (
+            (93, "566–568 #344cfe3357b0c7e7", (
                 'if len ( args ) >= 4 && args [ 1 ] == "workflow" && ( args [ 2 ] == "run" || '
                 'args [ 2 ] == "resume" ) && args [ 3 ] == "--store" && runhost . media_selected ( args [ 4 : ] )',),
              "media_process_main ( args [ 2 ] , args [ 3 : ] )"),
-            (93, "571–573 #d92ac6adf560e819", (public_workflow,),
+            (94, "574–576 #d92ac6adf560e819", (public_workflow,),
              "public_workflow_process_main ( args [ 2 ] , args [ 3 : ] )"),
-            (102, "608–609 #3c6bfc7e66898488", (validate, "if description . claims_validation ( args [ 3 : ] )"),
+            (103, "611–612 #3c6bfc7e66898488", (validate, "if description . claims_validation ( args [ 3 : ] )"),
              "effective_validation_main ( args [ 2 : ] )"),
-            (103, "608–610 #7e92c19008c94cdc", (validate,), "phcli . validate_main ( args [ 3 : ] )"),
-            (131, "715–716 #35163505fc0900d4", ('if len ( args ) >= 2 && args [ 1 ] == "web"',),
+            (104, "611–613 #7e92c19008c94cdc", (validate,), "phcli . validate_main ( args [ 3 : ] )"),
+            (124, "697–698 #fc7e0675d05df142",
+             ('if len ( args ) >= 4 && args [ 1 ] == "storage" && args [ 2 ] == "s3" && args [ 3 ] == "serve"',),
+             "storage_s3_serve_main ( args [ 4 : ] )"),
+            (125, "700–701 #eba7b39164626263",
+             ('if len ( args ) >= 3 && args [ 1 ] == "storage" && args [ 2 ] == "s3"',),
+             "storage_s3_main ( args [ 3 : ] )"),
+            (133, "721–722 #35163505fc0900d4", ('if len ( args ) >= 2 && args [ 1 ] == "web"',),
              "web_main ( args [ 2 : ] )"),
-            (134, "724–726 #2c45b290afe0b52b", ('if len ( args ) >= 2 && args [ 1 ] == "connector"',
+            (136, "730–732 #2c45b290afe0b52b", ('if len ( args ) >= 2 && args [ 1 ] == "connector"',
              'when ODIN_OS == . Darwin', 'if code , handled := connector_family_run ( args [ 2 : ] ) ; handled'), "code"),
-            (135, "724–728 #b5e440356a60c10d", ('if len ( args ) >= 2 && args [ 1 ] == "connector"',),
+            (137, "730–734 #b5e440356a60c10d", ('if len ( args ) >= 2 && args [ 1 ] == "connector"',),
              "connectorhost . process_main ( args [ 2 : ] )"),
-            (136, "731–732 #d804db35f2c6a7da", ('if len ( args ) >= 2 && args [ 1 ] == "service"',),
+            (138, "737–738 #d804db35f2c6a7da", ('if len ( args ) >= 2 && args [ 1 ] == "service"',),
              "service_main ( args [ 2 : ] )"),
         )
-        self.assertEqual(len(routes), 146)
+        self.assertEqual(len(routes), 148)
         for order, span, predicates, expression in expected:
             route = routes[order - 1]
             # Check the parsed route before the digest so controls identify the changed behavior.
             self.assertEqual(route.predicates, predicates, f"dispatch predicate at exit {order}")
             self.assertEqual(route.exit, expression, f"dispatch expression at exit {order}")
             self.assertEqual(route.ref, f"{audit.MAIN}:{span}", f"dispatch span at exit {order}")
-        for root, order in (("serve", 35), ("worker", 49), ("service", 136)):
+        for root, order in (("serve", 36), ("worker", 50), ("service", 138)):
             self.assertEqual([i for i, route in enumerate(routes, 1) if f"noko {root}" in route.paths], [order])
         self.assertEqual((routes[-1].line, routes[-1].predicates, routes[-1].exit),
-                         (770, (), "aicli . process_main ( args )"))
+                         (776, (), "aicli . process_main ( args )"))
 
     def test_integrated_dispatch_and_reverse_links(self):
         self.assert_integrated_routes(audit.dispatch(self.sources))
         reverse = {row["command"]: row for row in self.report["reverse"]["commands"]}
         for command, orders in (
-            ("noko package", [22, 24, 25]),
-            ("noko workflow package", [23, 26, 27]),
-            ("noko workflow validate", [102, 103]),
+            ("noko package", [23, 25, 26]),
+            ("noko workflow package", [24, 27, 28]),
+            ("noko workflow validate", [103, 104]),
         ):
             self.assertEqual(reverse[command]["dispatch"], orders, command)
             self.assertEqual(reverse[command]["status"], "open", command)
@@ -472,14 +491,14 @@ class AuditControls(unittest.TestCase):
     def test_integrated_dispatch_rejects_misrouting(self):
         self.assert_integrated_routes(audit.dispatch(self.sources))
         for old, new, diagnostic in (
-            ("connector_family_help(args[2:])", "connector_family_run(args[2:])", "dispatch predicate at exit 8"),
+            ("connector_family_help(args[2:])", "connector_family_run(args[2:])", "dispatch predicate at exit 9"),
             ("media_process_main(args[2], args[3:])", "media_process_main(args[2], args[4:])",
-             "dispatch expression at exit 92"),
-            ("connector_family_run(args[2:])", "connector_family_help(args[2:])", "dispatch predicate at exit 134"),
-            ("package_query_main(args[2:])", "package_query_main(args[3:])", "dispatch expression at exit 24"),
-            ("if description.claims_validation(args[3:])", "if true", "dispatch predicate at exit 102"),
+             "dispatch expression at exit 93"),
+            ("connector_family_run(args[2:])", "connector_family_help(args[2:])", "dispatch predicate at exit 136"),
+            ("package_query_main(args[2:])", "package_query_main(args[3:])", "dispatch expression at exit 25"),
+            ("if description.claims_validation(args[3:])", "if true", "dispatch predicate at exit 103"),
             ("public_workflow_process_main(args[2], args[3:])",
-             "rh.process_main(args[2], args[3:], state_route_link())", "dispatch expression at exit 93"),
+             "rh.process_main(args[2], args[3:], state_route_link())", "dispatch expression at exit 94"),
         ):
             with self.subTest(changed=old):
                 source = self.edited_sources([(audit.MAIN, old, new)])
@@ -489,8 +508,8 @@ class AuditControls(unittest.TestCase):
     def test_validate_selector_candidates_do_not_attest_a_route(self):
         capabilities = {row["key"][0]: row["current"] for row in self.report["ledgers"]["capabilities"]}
         for command, spans in (
-            ("workflow validate", ("608–609 #3c6bfc7e66898488", "608–610 #7e92c19008c94cdc")),
-            ("workflow manifest validate", ("642–644 #a1fae9a1b763df1d",)),
+            ("workflow validate", ("611–612 #3c6bfc7e66898488", "611–613 #7e92c19008c94cdc")),
+            ("workflow manifest validate", ("645–647 #a1fae9a1b763df1d",)),
         ):
             with self.subTest(command=command):
                 current = capabilities[f"cli:{command}"]
