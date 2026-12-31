@@ -392,8 +392,12 @@ exchange_reply :: proc(
 		left := left_ms(dl)
 		// The single start decision, after the request is delivered and authority was just seen live.
 		if in_open && sent == len(request) {
-			close_fd(&ch.in_fd)
+			closed := close_fd(&ch.in_fd)
 			in_open = false
+			if !closed && lifetime.check != nil {
+				why = .Cleanup_Failed
+				break
+			}
 			started = true
 			n, failed := write_some(ch.chan_fd, start)
 			start_written = n
@@ -474,15 +478,21 @@ exchange_reply :: proc(
 			k, failed := write_some(ch.in_fd, request[sent:end])
 			if failed {
 				// The worker stopped reading. No start is sent. Its exit explains why.
-				close_fd(&ch.in_fd)
+				closed := close_fd(&ch.in_fd)
 				in_open = false
+				if !closed && lifetime.check != nil {
+					why = .Cleanup_Failed
+				}
 			} else {
 				sent += k
 			}
 		}
 	}
 	if why != .Ok {
-		return settle(ch, lost(verb, started, why))
+		if why == .Cleanup_Failed {
+			return settle(ch, Failure{.Cleanup_Failed, .Unavailable}, true)
+		}
+		return settle(ch, lost(verb, started, why), lifetime.check != nil)
 	}
 
 	// Both pipes ended, so the worker is exiting. Reap it before trusting anything.
@@ -494,7 +504,7 @@ exchange_reply :: proc(
 		drain := deadline_after(STOP_GRACE)
 		for {
 			if st := exchange_authority(dl, caller, lifetime); st != .Ok {
-				return settle(ch, lost(verb, started, st))
+				return settle(ch, lost(verb, started, st), true)
 			}
 			left := min(left_ms(drain), left_ms(dl), POLL_STEP_MS)
 			state, wait_status = child_wait(ch, time.Duration(left)*time.Millisecond)
@@ -507,10 +517,13 @@ exchange_reply :: proc(
 		}
 	}
 	if state != .Exited {
-		return settle(ch, lost(verb, started, .Unavailable))
+		return settle(ch, lost(verb, started, .Unavailable), lifetime.check != nil)
+	}
+	if lifetime.check != nil && !child_close(ch) {
+		return Failure{.Cleanup_Failed, lost(verb, started, .Unavailable).status}
 	}
 	if late := exchange_authority(dl, caller, lifetime); late != .Ok {
-		return settle(ch, lost(verb, started, late))
+		return settle(ch, lost(verb, started, late), lifetime.check != nil)
 	}
 
 	if len(reply) == 0 {
@@ -555,8 +568,9 @@ exchange_reply :: proc(
 
 // Joins the child and wraps a failed join around the primary failure.
 @(private)
-settle :: proc(ch: ^Child, f: Failure) -> Failure {
-	if child_stop(ch) {
+settle :: proc(ch: ^Child, f: Failure, check_close := false) -> Failure {
+	stopped := child_stop(ch, check_close)
+	if stopped || f.status == .Cleanup_Failed {
 		return f
 	}
 	return Failure{.Cleanup_Failed, f.status}

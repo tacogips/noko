@@ -122,11 +122,12 @@ sibling_checked :: proc(path: cstring) -> bool {
 	return mode & 0o022 == 0 && mode & 0o100 != 0
 }
 
-child_close :: proc(ch: ^Child) {
-	close_fd(&ch.in_fd)
-	close_fd(&ch.out_fd)
-	close_fd(&ch.err_fd)
-	close_fd(&ch.chan_fd)
+child_close :: proc(ch: ^Child) -> bool {
+	ok := true
+	for fd in ([?]^posix.FD{&ch.in_fd, &ch.out_fd, &ch.err_fd, &ch.chan_fd}) {
+		ok = close_fd(fd) && ok
+	}
+	return ok
 }
 
 // The system calls that start a worker, so that each can be made to fail in a test.
@@ -317,9 +318,9 @@ child_wait :: proc(ch: ^Child, budget: time.Duration) -> (state: Reap, status: c
 // Stops the worker. Closing its input and its channel is the cooperative request. It
 // refuses further work when authority closes. A bounded grace follows and then the kill.
 // Output is dropped. True means the child is joined.
-child_stop :: proc(ch: ^Child) -> bool {
-	close_fd(&ch.in_fd)
-	close_fd(&ch.chan_fd)
+child_stop :: proc(ch: ^Child, check_close := false) -> bool {
+	input_closed := close_fd(&ch.in_fd)
+	grant_closed := close_fd(&ch.chan_fd)
 	ok := true
 	if ch.live {
 		state, _ := child_wait(ch, STOP_GRACE)
@@ -331,9 +332,9 @@ child_stop :: proc(ch: ^Child) -> bool {
 			ok = false
 		}
 	}
-	close_fd(&ch.out_fd)
-	close_fd(&ch.err_fd)
-	return ok
+	reply_closed := close_fd(&ch.out_fd)
+	err_closed := close_fd(&ch.err_fd)
+	return ok && (!check_close || (input_closed && grant_closed && reply_closed && err_closed))
 }
 
 // A normal exit with the given code.

@@ -3,6 +3,7 @@ package s3serve
 
 import "core:sys/posix"
 import storage "../../storage"
+import cli ".."
 
 // Pre-dispatch no-follow metadata check along the requested path. Missing
 // components are legitimate: the worker decides absence or creates parents
@@ -55,7 +56,7 @@ path_status :: proc(m: ^Mount, req: storage.Request) -> storage.Status {
 		opened: posix.stat_t
 		same := posix.fstat(child, &opened) == .OK &&
 			opened.st_dev == st.st_dev && opened.st_ino == st.st_ino
-		closed := close_checked(&owned)
+		closed := cli.close_fd(&owned)
 		base, owned = child, child
 		if !closed {
 			status = .Cleanup_Failed
@@ -66,6 +67,6 @@ path_status :: proc(m: ^Mount, req: storage.Request) -> storage.Status {
 			break
 		}
 	}
-	if !close_checked(&owned) {return .Cleanup_Failed}
+	if !cli.close_fd(&owned) {return .Cleanup_Failed}
 	return status
 }

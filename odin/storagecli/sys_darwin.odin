@@ -489,9 +489,9 @@ lift_fd :: proc(fd: posix.FD) -> posix.FD {
 	return posix.FD(n)
 }
 
-close_fd :: proc(fd: ^posix.FD) {
-	if fd^ >= 0 {
-		posix.close(fd^)
-		fd^ = -1
-	}
+close_fd :: proc(fd: ^posix.FD) -> bool {
+	old := fd^
+	fd^ = -1
+	// Do not retry an ambiguous close. The descriptor number may be reused.
+	return old < 0 || posix.close(old) == .OK
 }

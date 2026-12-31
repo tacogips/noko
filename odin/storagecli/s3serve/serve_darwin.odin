@@ -38,13 +38,6 @@ Mount :: struct {
 	sign_scratch: []u8,
 }
 
-// Close errors are terminal. A close is never retried on an uncertain FD.
-close_checked :: proc(fd: ^posix.FD) -> bool {
-	old := fd^
-	fd^ = -1
-	return old < 0 || posix.close(old) == .OK
-}
-
 protect_fd :: proc(fd: posix.FD) -> bool {
 	return posix.fcntl(fd, .SETFD, c.int(posix.FD_CLOEXEC)) >= 0
 }
@@ -60,7 +53,7 @@ lock_directory :: proc(fd: posix.FD) -> posix.FD {
 	own := posix.openat(fd, ".", {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
 	if own < 0 {return -1}
 	if flock(c.int(own), 2 | 4) != 0 { // LOCK_EX | LOCK_NB
-		_ = close_checked(&own)
+		_ = cli.close_fd(&own)
 		return -1
 	}
 	return own
@@ -79,7 +72,7 @@ mount_live :: proc(m: ^Mount) -> storage.Status {
 		m.last_ns = now
 		m.revoked = cli.authority_lost(m.deadline, m.caller)
 	}
-	if m.revoked != .Ok && !close_checked(&m.listener) {
+	if m.revoked != .Ok && !cli.close_fd(&m.listener) {
 		m.revoked = .Cleanup_Failed
 	}
 	return m.revoked
@@ -148,7 +141,7 @@ serve :: proc(d: Descriptors, streams: cli.Streams) -> int {
 	lock := posix.FD(-1)
 	code := mount(&m, &signing, &lock, streams)
 	for fd in ([?]^posix.FD{&m.listener, &signing, &m.caller.fd, &m.dir, &lock}) {
-		if !close_checked(fd) {code = 1}
+		if !cli.close_fd(fd) {code = 1}
 	}
 	if code != 0 {
 		_ = cli.write_text(streams.err_fd, "storage s3 serve: unavailable; inspect the store before reopening\n")
@@ -182,7 +175,7 @@ mount :: proc(m: ^Mount, signing, lock: ^posix.FD, streams: cli.Streams) -> int 
 	   !cli.sibling_path(&m.path) || !cli.sibling_checked(cli.path_cstring(&m.path)) {
 		return 1
 	}
-	if !read_credentials(m, signing^, handshake) || !close_checked(signing) {
+	if !read_credentials(m, signing^, handshake) || !cli.close_fd(signing) {
 		return 1
 	}
 	scratch, aerr := make([]u8, SIGNING_SCRATCH_MAX)
@@ -217,7 +210,7 @@ mount :: proc(m: ^Mount, signing, lock: ^posix.FD, streams: cli.Streams) -> int 
 		} else {
 			status = exchange(m, client, host, u64(attempt), deadline)
 		}
-		if !close_checked(&client) || status == .Cleanup_Failed || status == .Unknown_Mutation ||
+		if !cli.close_fd(&client) || status == .Cleanup_Failed || status == .Unknown_Mutation ||
 		   status == .Unavailable ||
 		   m.revoked == .Cleanup_Failed {
 			return 1
