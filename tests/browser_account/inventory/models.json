@@ -1595,7 +1595,7 @@
           "traceCount": 0,
           "checkExit": 1,
           "checkLog": {
-            "path": "/Users/taco/noko-recovery-20261227-0838.1rUWluyB/finish-20261231/bcs-nom1-check.log",
+            "path": "bcs-nom1-check.log",
             "sha256": "adc1084cfd5c75a56a9b44693e4092751c667c231e3c75498389d2224fcde5f6",
             "exit": 1,
             "supplied": false
@@ -5102,7 +5102,7 @@
             ],
             "tracePaths": [],
             "executionLog": {
-              "path": "/Users/taco/noko-recovery-20261227-0838.1rUWluyB/finish-20261231/bch-nom3-prefix.log",
+              "path": "bch-nom3-prefix.log",
               "sha256": "76e6665d86472f22027ab389100517d7a9ac7e0570a821ccee964ae3a95f6b30",
               "exit": 0,
               "supplied": false
