@@ -67,7 +67,6 @@ leads_to :: proc(dir: i32, name: cstring, want: Identity) -> bool {
 
 @(private)
 part_create :: proc(p: ^Part, path: string, replace := false, probe: Save_Probe = {}) -> bool {
-	p^ = {dir = -1, stage = -1, fd = -1, replace = replace}
 	slash := -1
 	for i in 0 ..< len(path) {
 		if path[i] == 0 {return false}
@@ -75,6 +74,26 @@ part_create :: proc(p: ^Part, path: string, replace := false, probe: Save_Probe 
 	}
 	leaf := path[slash + 1:]
 	if len(leaf) == 0 || len(leaf) > PART_NAME_MAX || leaf == "." || leaf == ".." {return false}
+	parent := slash < 0 ? "." : slash == 0 ? "/" : path[:slash]
+	parent_z: [1024]u8
+	if len(parent) >= len(parent_z) {return false}
+	copy(parent_z[:], parent)
+	directory := i32(posix.open(cstring(&parent_z[0]), {.DIRECTORY, .CLOEXEC}))
+	if directory < 0 {return false}
+	return part_create_owned(p, directory, leaf, replace, probe)
+}
+
+// Takes ownership of the opened parent descriptor, including on failure.
+@(private)
+part_create_owned :: proc(p: ^Part, directory: i32, leaf: string, replace: bool, probe: Save_Probe) -> bool {
+	p^ = {dir = directory, stage = -1, fd = -1, replace = replace}
+	if len(leaf) == 0 || len(leaf) > PART_NAME_MAX || leaf == "." || leaf == ".." {
+		part_abort(p)
+		return false
+	}
+	for byte in transmute([]u8)leaf {
+		if byte == 0 || byte == '/' {part_abort(p); return false}
+	}
 	// ".<stem>.<16 hex>.part" must fit one name. A long leaf is cut between
 	// code points, because the file system refuses broken UTF-8.
 	stem := leaf
@@ -83,12 +102,6 @@ part_create :: proc(p: ^Part, path: string, replace := false, probe: Save_Probe 
 		for cut > 0 && leaf[cut] & 0xc0 == 0x80 {cut -= 1}
 		stem = leaf[:cut]
 	}
-	parent := slash < 0 ? "." : slash == 0 ? "/" : path[:slash]
-	parent_z: [1024]u8
-	if len(parent) >= len(parent_z) {return false}
-	copy(parent_z[:], parent)
-	p.dir = i32(posix.open(cstring(&parent_z[0]), {.DIRECTORY, .CLOEXEC}))
-	if p.dir < 0 {return false}
 	copy(p.leaf[:], leaf)
 	s: posix.stat_t
 	usable: bool
