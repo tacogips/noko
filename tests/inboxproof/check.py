@@ -118,7 +118,7 @@ def formal_transcript(producer, raw):
 
 
 def negative_log(selector, status, output):
-    """Check live failures in runner order and verify any terminal echo."""
+    """Check the runner states, live failures and any terminal echo."""
     name = f"main.{ledger.REPLAY}"
     native_tests.failed_only(name, status, output)
     raw = re.sub(r"\x1b\[[0-9;]*m", "", output)
@@ -147,11 +147,17 @@ def negative_log(selector, status, output):
         diagnostics += error_line(REPLAY_SITE, f"inboxproof replay failed at {target}")
     # Reply setup can print its synthetic workflow ID during the selected test.
     fixture = r"(?:chat-test\n)?" if target and target.startswith("reply/") else ""
+    bodies = [f"{started}{fixture}{diagnostics}"]
+    if selector == "nonexistent":
+        # Odin timestamps worker diagnostics at emission and state notices when
+        # the runner handles the event, then sorts the logs by timestamp. The
+        # pinned unknown-selector capture has its sole error before Running.
+        bodies.append(f"{diagnostics}{started}")
     finished = rf"\n*Finished 1 test in {native_tests._ELAPSED}\. The test failed\.[ \t]*\n"
     # Odin's footer repeats the first error. The live diagnostic is mandatory
     # even when the runner includes this exact terminal copy.
     footer = re.escape(f" - {name} \t{difference}\n")
-    require(re.fullmatch(rf"(?:{header})?{started}{fixture}{diagnostics}{failed}{finished}(?:{footer})?\n*", raw),
+    require(any(re.fullmatch(rf"(?:{header})?{body}{failed}{finished}(?:{footer})?\n*", raw) for body in bodies),
             f"wrong Inbox negative transcript for {selector}")
 
 

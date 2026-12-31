@@ -54,6 +54,21 @@ NEGATIVE_CAPTURES = {
     ),
 }
 
+# Native stdout and stderr from .riela/incoming/live-nonexistent.log, up to
+# the wrapper's final rejection line.
+EARLY_UNKNOWN_CAPTURE = (
+    "[INFO ] --- [2026-12-31 11:43:47] Starting test runner with 1 thread.\n"
+    "[INFO ] --- [2026-12-31 11:43:47] The random seed sent to every test is: 448503282093667. "
+    "Set with -define:ODIN_TEST_RANDOM_SEED=n.\n"
+    "[INFO ] --- [2026-12-31 11:43:47] Memory tracking is enabled. Tests will log their memory usage if there's an issue.\n"
+    "[INFO ] --- [2026-12-31 11:43:47] < Final Mem/ Total Mem> <  Peak Mem> (#Free/Alloc) :: [package.test_name]\n"
+    "[ERROR] --- [2026-12-31 11:43:47] [events_inboxproof_darwin_test.odin:488:inboxproof_replay()] unknown inboxproof mutant\n"
+    "[INFO ] --- [2026-12-31 11:43:47] Test #0 main.inboxproof_replay changed state to Running.\n"
+    "[INFO ] --- [2026-12-31 11:43:47] Test #0 main.inboxproof_replay changed state to Failed.\n\n"
+    "Finished 1 test in 80µs. The test failed.\n"
+    " - main.inboxproof_replay \tunknown inboxproof mutant\n\n"
+)
+
 
 def captured_negative(selector):
     start, end, seed, elapsed, fixture, site, difference, target = NEGATIVE_CAPTURES[selector]
@@ -305,6 +320,31 @@ class InboxTranscripts(unittest.TestCase):
         # The integrated failure logged the same diagnostic after the caller moved.
         check.negative_log("duplicate_send", 1, captured_negative("duplicate_send").replace(":499:", ":503:"))
 
+    def test_pinned_unknown_error_before_running_preserves_failure_contract(self):
+        good = EARLY_UNKNOWN_CAPTURE
+        error, running, failed = good.splitlines(keepends=True)[4:7]
+        footer = " - main.inboxproof_replay \tunknown inboxproof mutant\n"
+        check.negative_log("nonexistent", 1, good)
+        check.negative_log("nonexistent", 1, good.replace(footer, ""))
+        for case, output in {
+            "footer alone": good.replace(error, ""),
+            "error after Failed": good.replace(error + running + failed, running + failed + error),
+            "Failed before Running": good.replace(running + failed, failed + running),
+            "wrong Running ordinal": good.replace(running, running.replace("#0", "#1")),
+            "wrong Running test": good.replace(running, running.replace(REPLAY_TEST, "main.other")),
+            "duplicate Running": good.replace(running, running * 2),
+            "duplicate Failed": good.replace(failed, failed * 2),
+            "errors on both sides": good.replace(running, running + error),
+            "wrong error source": good.replace(error, error.replace(":inboxproof_replay()", ":unrelated()")),
+            "unrelated line before Running": good.replace(running, "setup failed\n" + running),
+            "unexpected fixture": good.replace(running, "chat-test\n" + running),
+            "injected corpus marker": good.replace(running, "inboxproof replay complete 211 12394\n" + running),
+            "wrong summary": good.replace("The test failed.", "The test was successful."),
+            "wrapper rejection": good + "Inbox proof: wrong Inbox negative transcript for nonexistent\n",
+        }.items():
+            with self.subTest(case=case), self.assertRaises((dispatch.Rejected, native_tests.Rejected)):
+                check.negative_log("nonexistent", 1, output)
+
     def test_negative_echo_cannot_supply_or_displace_live_errors(self):
         for selector, (_, _, _, _, _, site, difference, target) in NEGATIVE_CAPTURES.items():
             good = captured_negative(selector)
@@ -337,8 +377,10 @@ class InboxTranscripts(unittest.TestCase):
                 "premature Finished": good.replace(first, finished + first).replace(finished + footer, footer),
             }
             if target:
+                running = next(line for line in good.splitlines(keepends=True) if "changed state to Running." in line)
                 failed_at = next(line for line in good.splitlines(keepends=True) if "inboxproof replay failed at" in line)
                 bad.update({
+                    "replay error before Running": good.replace(first, "").replace(running, first + running),
                     "missing failed-at": good.replace(failed_at, ""),
                     "duplicate failed-at": good.replace(failed_at, failed_at * 2),
                     "wrong failed-at target": good.replace(failed_at, failed_at.replace(target, "reply/named/other.itf.json")),
@@ -352,8 +394,9 @@ class InboxTranscripts(unittest.TestCase):
                     check.negative_log(selector, 1, output)
 
     def test_mutant_child_emits_receipt_only_after_valid_native_failure(self):
-        for selector in NEGATIVE_CAPTURES:
-            good = captured_negative(selector)
+        captures = [(selector, captured_negative(selector)) for selector in NEGATIVE_CAPTURES]
+        captures.append(("nonexistent", EARLY_UNKNOWN_CAPTURE))
+        for selector, good in captures:
             receipt = f"inboxproof checked mutant {selector}\n"
             argv = ("inbox-tests", f"-tests:{REPLAY_TEST}")
             selection = f"{check.FIXTURE_FAILURE}|{check.CORPUS_LINE}|{check.VERDICT_LINE}"
@@ -361,7 +404,7 @@ class InboxTranscripts(unittest.TestCase):
                                        tests=(REPLAY_TEST,), select=selection, lines=(receipt.rstrip("\n"),))
             first = next(line for line in good.splitlines(keepends=True) if line.startswith("[ERROR]"))
             for output in (good, good.replace(first, "")):
-                with self.subTest(selector=selector, full=output == good), \
+                with self.subTest(selector=selector, early=good == EARLY_UNKNOWN_CAPTURE, full=output == good), \
                         patch.dict(os.environ, {check.MUTANT_ENV: selector}), \
                         patch.object(check.subprocess, "run", return_value=CompletedProcess(argv, 1, output.encode())), \
                         TextIOWrapper(BytesIO(), encoding="utf-8") as stream, patch.object(sys, "stdout", stream):
