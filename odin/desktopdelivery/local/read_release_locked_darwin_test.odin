@@ -459,8 +459,14 @@ read_release_locked_native_stage_record_refusal :: proc(t: ^testing.T) {
 	got, denied := locked_read_fixture(&f, &trace, {release_observe_test_allocate, &state})
 	locked_expect_empty(t, &got, denied, .Pin)
 	testing.expect_value(t, trace.lease_calls, 1)
-	// Build record, three images and the independently loaded stage record.
-	testing.expect_value(t, state.calls, 5)
+	// The held build and stage inventories use a bitmask, and creation
+	// evidence uses stack storage. After the build record and CLI, App and
+	// Storage image reads, open_staged independently inventories the stage.
+	// That inventory allocates one vector and clones the app and record names.
+	// The manifest read closes its leaf before parsing; the digest mismatch
+	// stops the read before tree inspection, version cloning or revalidation.
+	expected_allocations :: 1 + 3 + (1 + 2) + 1
+	testing.expect_value(t, state.calls, expected_allocations)
 	testing.expect_value(t, state.frees, state.calls)
 	locked_expect_unlocked(t, &f.roots[.Workspace])
 }
