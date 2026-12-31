@@ -107,7 +107,7 @@ module delivery {
       else if (a.dispatched) { key: a.key, kind: "Uncertain", cause: "None" }
       else { key: a.key, kind: "Unlaunched", cause: "None" }))
   pure def uncertainKeys(closed: List[Disposition]): Set[Key] =
-    closed.foldl(Set(), (keys, c) => if (c.kind == "Uncertain") keys.union(Set(c.key)) else keys)
+    closed.foldl(Set(), (seenKeys, c) => if (c.kind == "Uncertain") seenKeys.union(Set(c.key)) else seenKeys)
   pure def freezeWith(x: State, outcome: str, e: Row): State = {
     val q = record(x, e)
     val closed = terminalClosed(x.head, e, outcome)
@@ -739,10 +739,10 @@ module delivery {
   }
 
   pure def issuedKeys(h: Head): Set[Key] =
-    h.rows.foldl(Set(), (keys, e) =>
-      if (e.kind == "Reserve" or (e.kind == "Recover" and e.key != noKey)) keys.union(Set(e.key))
-      else if (e.kind == "Replace_Reserve") keys.union(Set({ ...e.key, attempt: e.key.attempt + 1 }))
-      else keys)
+    h.rows.foldl(Set(), (pickedKeys, e) =>
+      if (e.kind == "Reserve" or (e.kind == "Recover" and e.key != noKey)) pickedKeys.union(Set(e.key))
+      else if (e.kind == "Replace_Reserve") pickedKeys.union(Set({ ...e.key, attempt: e.key.attempt + 1 }))
+      else pickedKeys)
 
   pure def terminalSafe(x: State): bool =
     if (x.term == "None") x.closed == [] and x.terminalUncertain == Set() and x.decisive == noKey

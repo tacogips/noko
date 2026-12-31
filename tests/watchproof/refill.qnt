@@ -354,8 +354,8 @@ module refill {
     val rotate = q.term == "None" and q.joinActive != noKey
     val key = { ...q.joinActive, attempt: q.joinActive.attempt + 1 }
     val x = if (rotate) {
-      val next = reserve(q, row("Recover", key, at))
-      { ...next, joinActive: key, joinRevision: next.head.rev }
+      val reservedState = reserve(q, row("Recover", key, at))
+      { ...next, joinActive: key, joinRevision: reservedState.head.rev }
     } else q
     val input = blank("Reopen", at)
     val reopened = { ...x, reopens: s.reopens + 1, status: "Reopened", reason: "None" }
@@ -404,9 +404,9 @@ module refill {
     val active = historyLive(x.head)
     val sourceClosure = if (countKey(x.head, "Reserve", sourceKey) == 1 and
       countKey(x.head, "Complete", sourceKey) == 0) [closedKey(x, sourceKey)] else []
-    val workers = range(0, x.next).foldl(sourceClosure, (a, item) =>
-      if (active.contains(workerKey(item, 1))) a.append(closedKey(x, workerKey(item, 1)))
-      else if (active.contains(workerKey(item, 2))) a.append(closedKey(x, workerKey(item, 2))) else a)
+    val workers = range(0, x.next).foldl(sourceClosure, (a, workIndex) =>
+      if (active.contains(workerKey(workIndex, 1))) a.append(closedKey(x, workerKey(workIndex, 1)))
+      else if (active.contains(workerKey(workIndex, 2))) a.append(closedKey(x, workerKey(workIndex, 2))) else a)
     val joinReservation = selectedJoin(x.head, joinKey(x))
     if (joinReservation != noKey) workers.append(closedKey(x, joinReservation)) else workers
   }
@@ -965,17 +965,17 @@ module refill {
     .then(worker("Start", 1, latest + 1))
     .then(complete(1, "reported", s.slots[1].key.item, latest + 1))
     .expect(safe and s.slots[0].key == workerKey(0, 1) and s.slots[0].phase == "started" and s.pending == 1)
-  action maximumDrain(mode: str, size: int): bool = {
-    val siblings = size - 1
-    begin("Drain", mode, size, 2, size + 2).then(seed).then(first)
+  action maximumDrain(mode: str, drainCount: int): bool = {
+    val siblings = drainCount - 1
+    begin("Drain", mode, drainCount, 2, drainCount + 2).then(seed).then(first)
       .then(siblings.reps(_ => drainSibling))
       .then(complete(0, "reported", 0, latest + 1)).expect(safe and allDone(s))
-      .then(join(latest + 1)).expect(safe and s.joinActive == joinKey(s) and s.head.i == size + 2)
+      .then(join(latest + 1)).expect(safe and s.joinActive == joinKey(s) and s.head.i == drainCount + 2)
       .then(reopen(latest + 1)).expect(safe and s.joinActive.attempt == 2 and s.joinRevision == s.head.rev)
       .then(reopen(latest + 1)).expect(safe and s.joinActive.attempt == 3 and s.joinRevision == s.head.rev and
-        s.joinActive.serial == size + 2 and s.head.i == size + 2 and s.head.n == 0 and s.head.r == 0 and
-        s.launched == size and s.reported == size and s.zero == 1 and s.pending == 0 and s.unreported == 0 and
-        s.outputs == range(0, size) and s.uncertain == Set())
+        s.joinActive.serial == drainCount + 2 and s.head.i == drainCount + 2 and s.head.n == 0 and s.head.r == 0 and
+        s.launched == drainCount and s.reported == drainCount and s.zero == 1 and s.pending == 0 and s.unreported == 0 and
+        s.outputs == range(0, drainCount) and s.uncertain == Set())
   }
   run Refill_static_maximum_drain_run = maximumDrain("Normal", 8)
     .expect(safe and s.retiredUnits == 28)
