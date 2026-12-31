@@ -34,7 +34,9 @@ stage_read_fixture :: proc(t: ^testing.T, f: ^Stage_Read_Fixture) -> bool {
 		defer testing.expect_value(t, posix.close(fd), posix.result.OK)
 		st: posix.stat_t
 		if !testing.expect_value(t, posix.fchmod(fd, file_mode(0o700)), posix.result.OK) ||
-		   !testing.expect_value(t, posix.fstat(fd, &st), posix.result.OK) do return false
+		   !testing.expect_value(t, posix.fstat(fd, &st), posix.result.OK) {
+			return false
+		}
 		slot := &f.workspace if i == 0 else &f.owner
 		err: dd.Error
 		slot^, err = workspace_open(fd, identity(st))

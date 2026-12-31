@@ -66,11 +66,11 @@ load_stage_metadata_impl :: proc(workspace: ^Workspace, pin: dd.Bundle_Pin, clea
 	buffer: [64]u8
 	name := pin_name("stage-metadata-", pin.generation, &buffer)
 	when checked {
-		_, exists, failure := named_install_checked(store.fd, name, io)
-		if !exists || !read_io_ready(io, checked) do return {}, failure.primary
+		_, exists, lookup := named_install_checked(store.fd, name, io)
+		if !exists || !read_io_ready(io, checked) do return {}, lookup.primary
 	} else {
-		_, exists, err := named_install(store.fd, name)
-		if err != .None || !exists do return {}, err
+		_, exists, lookup := named_install(store.fd, name)
+		if lookup != .None || !exists do return {}, lookup
 	}
 
 	mode :: FILE_MODE | 0o400
