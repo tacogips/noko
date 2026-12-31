@@ -64,7 +64,8 @@ def make_plan(items, window):
 
 
 class Case:
-    def __init__(self, root, name, mode="complete", items=0, window=False):
+    def __init__(self, root, name, mode="complete", items=0, window=False, *,
+                 max_steps=40, step_timeout_ms=None):
         self.root = root / name
         self.root.mkdir(mode=0o700)
         self.store = self.root / "store"
@@ -93,23 +94,28 @@ class Case:
         self.peer.write_text(f'#!/bin/sh\nexec {interpreter} -IB "$0.py" "$@"\n')
         self.peer.chmod(0o700)
         self.plan = self.root / "workflow.json"
-        self.plan.write_text(json.dumps(make_plan(items, window)))
+        plan = make_plan(items, window)
+        if step_timeout_ms is not None:
+            plan["steps"][1]["timeoutMs"] = step_timeout_ms
+        self.plan.write_text(json.dumps(plan))
         self.env = {"HOME": str(self.home), "TMPDIR": str(self.tmp),
                     "TMP": str(self.tmp), "TEMP": str(self.tmp),
                     "PATH": "/usr/bin:/bin", "LC_ALL": "C"}
         self.window = window
         self.mode = mode
         self.items = items
+        self.max_steps = max_steps
 
     def argv(self, binary, verb, grant=False):
         argv = [str(binary), "workflow", verb, "--store", str(self.store), "--run-id", "7"]
         if self.window and verb in ("run", "resume"):
             argv += ["--durable-window"]
         if verb == "run":
-            argv += ["--max-steps", "40", "--deadline-ms", "20000", "--stall-recovery",
+            argv += ["--max-steps", str(self.max_steps), "--deadline-ms", "20000", "--stall-recovery",
                      "--stall-check-interval-seconds", "1", "--stall-threshold-seconds",
                      ("8" if self.items and self.mode != "replace-item" else "2"), "--stall-nudge-grace-seconds", "2",
-                     "--stall-strategy", ("nudge" if self.mode in ("nudge", "handover") else "rerun"),
+                     "--stall-strategy", ("nudge" if self.mode in (
+                         "nudge", "handover", "wrong-steer", "wrong-steer-answered") else "rerun"),
                      "--stall-max-handover-restarts", "1",
                      "--stall-nudge-prompt", self.prompt]
         if grant or verb == "run":
@@ -169,11 +175,14 @@ class Case:
                 require(self.prompt.encode() not in path.read_bytes(), "private nudge text in the store")
 
     def cut(self, driver, operation, occurrence):
+        return self.at_cut(driver, "cut_after_append", operation, occurrence)
+
+    def at_cut(self, driver, point, operation, occurrence, *, clock=None, resume=False, before_reply=None):
         read_end, emit_end = os.pipe()
         reply_end, write_end = os.pipe()
         try:
             cfg = {"RH_CUT": f"{emit_end},{reply_end}",
-                   "RH_CUT_ARM": f"cut_after_append/{operation}/{occurrence}"}
+                   "RH_CUT_ARM": f"{point}/{operation}/{occurrence}"}
             with self.spawn(driver, "run", extra=cfg, fds=(emit_end, reply_end), driver=True) as proc:
                 try:
                     deadline = time.monotonic() + WAIT
@@ -185,12 +194,18 @@ class Case:
                         require(part, "truncated driver cut")
                         frame += part
                     fields = frame.strip().split()
-                    require(fields[1:4] == [b"cut_after_append", operation.encode(), str(occurrence).encode()],
+                    require(fields[1:4] == [point.encode(), operation.encode(), str(occurrence).encode()],
                             "unexpected driver cut")
-                    reply = b"die " + b" ".join(fields[1:4]) + b" - - 1 0"
+                    if before_reply is not None:
+                        before_reply()
+                    action = b"go" if resume or clock is not None else b"die"
+                    row = b"- - 1 0" if clock is None else f"{clock} {clock} 1 0".encode()
+                    reply = action + b" " + b" ".join(fields[1:4]) + b" " + row
                     os.write(write_end, reply.ljust(127) + b"\n")
-                    proc.communicate(timeout=WAIT)
-                    require(proc.returncode == 42, "cut did not exit at the requested barrier")
+                    rc, view = self.finish(proc, point)
+                    if action == b"die":
+                        require(rc == 42, "cut did not exit at the requested barrier")
+                    return rc, view
                 finally:
                     if proc.poll() is None:
                         proc.kill()
@@ -208,11 +223,29 @@ def succeeded(case, cli, starts):
     return view
 
 
+def require_usage(view, launched, pending, unreported):
+    require(view["watch"]["usage"] == {
+        "launched": str(launched), "pending": str(pending), "reported": "0",
+        "unreported": str(unreported), "zero": "0", "unitsNano": "0",
+        "complete": False,
+    }, "interrupted usage was lost, duplicated or reported as a zero cost")
+
+
+def check_denial(case, cli, rc, view, cause, launched=1, pending=1, unreported=0, restarts="0"):
+    require(rc != 0 and view["terminal"]["cause"] == cause, "unexpected stop classification")
+    require(view["watch"]["restarts"] == restarts, "an unqualified stop consumed a replacement")
+    require_usage(view, launched, pending, unreported)
+    case.check_reopened(cli, view)
+    case.check_exits(launched)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("cli", type=lambda p: Path(p).resolve(strict=True))
     parser.add_argument("driver", type=lambda p: Path(p).resolve(strict=True))
     parser.add_argument("scratch", type=lambda p: Path(p).resolve(strict=True))
+    parser.add_argument("--close-fault-cli", type=lambda p: Path(p).resolve(strict=True),
+                        help="optional prebuilt CLI with the existing NOKO_USAGE_CLOSE_FAULT define")
     args = parser.parse_args()
     root = Path(tempfile.mkdtemp(prefix="native-watch-", dir=args.scratch))
     print(f"watch logs: {root}", flush=True)
@@ -221,6 +254,7 @@ def main():
     nudge_view = succeeded(nudge, args.cli, 1)
     require(len(nudge.milestones("steered")) == 1 and nudge_view["watch"]["nudges"] == "1",
             "missing acknowledged steer or selected charge")
+    require_usage(nudge_view, 1, 0, 1)
     handover = Case(root, "handover", "handover")
     handover_view = succeeded(handover, args.cli, 2)
     require(handover_view["watch"]["nudges"] == "1" and handover_view["watch"]["restarts"] == "1" and
@@ -230,6 +264,15 @@ def main():
     rerun_view = succeeded(rerun, args.cli, 2)
     require(len(rerun.milestones("interrupted")) == 1 and rerun_view["watch"]["restarts"] == "1",
             "missing definitive stop or selected replacement debit")
+    for case, view, nudges in ((handover, handover_view, 1), (rerun, rerun_view, 0)):
+        require(len(case.milestones("interrupted")) == 1 and len(case.milestones("fresh-successor")) == 1,
+                "replacement did not follow one fully reaped interruption")
+        require(len(case.milestones("steered")) == nudges and view["watch"]["nudges"] == str(nudges),
+                "replacement took the wrong steering path")
+        require(view["terminal"]["sink"]["hash"] == hashlib.sha256(b"finished").hexdigest(),
+                "fenced output escaped instead of the successor answer")
+        require_usage(view, 2, 0, 2)
+        require(not any(case.private.iterdir()), "completed replacement left a private home")
 
     for name, count, window in (("static", 4, False), ("window", 10, True)):
         case = Case(root, name, items=count, window=window)
@@ -243,6 +286,109 @@ def main():
     require(len(replacement.milestones("item-8")) == 2 and
             len(replacement.milestones("interrupted")) == 1,
             "replacement did not preserve the high window index")
+
+    for mode in ("ack-only", "error-ack-only", "foreign-terminal", "tool-drain", "tool-started-drain",
+                 "tool-completed-drain", "completed-under-cancel", "home-removal-fault", "home-swapped", "wrong-steer"):
+        case = Case(root, mode, mode)
+        rc, view = case.run(args.cli, "run")
+        check_denial(case, args.cli, rc, view, "ambiguous")
+        if mode == "wrong-steer":
+            require(len(case.milestones("steered")) == 1, "wrong reply did not test a sent steer")
+        else:
+            require(len(case.milestones("interrupted")) == 1, "negative peer did not reach interrupt")
+        if mode == "home-swapped":
+            require(any(p.is_file() for p in case.private.iterdir()), "cleanup removed a substituted home")
+
+    answered = Case(root, "wrong-steer-after-progress", "wrong-steer-answered")
+    rc, view = answered.at_cut(args.driver, "cut_after_receipt", "progress", 1, resume=True,
+                               before_reply=lambda: (answered.work / "release-steer").touch())
+    check_denial(answered, args.cli, rc, view, "ambiguous")
+    require(len(answered.milestones("steered")) == 1, "progress did not race a sent steer")
+
+    missing_start = Case(root, "missing-start", "missing-start")
+    rc, view = missing_start.run(args.cli, "run")
+    require(rc != 0 and view["terminal"]["cause"] == "ambiguous" and
+            view["watch"]["restarts"] == "0", "a turn without Start gained a settlement right")
+    require_usage(view, 0, 0, 0)
+    missing_start.check_reopened(args.cli, view)
+    missing_start.check_exits(1)
+
+    if args.close_fault_cli:
+        close_fault = Case(root, "close-fault", "rerun")
+        rc, view = close_fault.run(args.close_fault_cli, "run")
+        check_denial(close_fault, args.cli, rc, view, "ambiguous")
+        require(len(close_fault.milestones("interrupted")) == 1, "missing matched terminal before close fault")
+
+    exhausted = Case(root, "exhausted-budget", "rerun", max_steps=2)
+    rc, view = exhausted.run(args.cli, "run")
+    check_denial(exhausted, args.cli, rc, view, "step_limit", pending=0, unreported=1)
+
+    failed = Case(root, "failed-successor", "failed-successor")
+    rc, view = failed.run(args.cli, "run")
+    check_denial(failed, args.cli, rc, view, "ambiguous", launched=2, unreported=1, restarts="1")
+    require(len(failed.milestones("fresh-successor")) == 1, "the scripted successor never ran")
+
+    for point, op, nth in (("watch_after_join", "-", 1), ("cut_before_append", "replace", 1)):
+        expired = Case(root, f"expired-{point}", "rerun", step_timeout_ms=8000)
+        rc, view = expired.at_cut(args.driver, point, op, nth, clock=12000,
+                                  before_reply=lambda: expired.check_exits(1))
+        check_denial(expired, args.cli, rc, view, "timeout", pending=0, unreported=1)
+
+    expiry_over_budget = Case(root, "expiry-over-budget", "rerun", step_timeout_ms=8000, max_steps=2)
+    rc, view = expiry_over_budget.at_cut(args.driver, "watch_after_join", "-", 1, clock=12000)
+    check_denial(expiry_over_budget, args.cli, rc, view, "timeout", pending=0, unreported=1)
+
+    frozen = Case(root, "selection-frozen", "rerun")
+    rc, view = frozen.at_cut(args.driver, "cut_before_append", "replace", 1, clock=20000,
+                             before_reply=lambda: frozen.check_exits(1))
+    check_denial(frozen, args.cli, rc, view, "timeout", pending=0, unreported=1)
+    suffixes = sorted(frozen.store.glob("h-*/watch-settle-*"))
+    require(len(suffixes) == 1, "superseded stop did not produce exactly one accounting suffix")
+    original_suffix = suffixes[0].read_bytes()
+    suffixes[0].write_bytes(original_suffix[:-1] + bytes([original_suffix[-1] ^ 1]))
+    rc, _ = frozen.run(args.cli, "status", "tampered-suffix")
+    require(rc != 0, "status accepted a corrupt frozen accounting suffix")
+    suffixes[0].write_bytes(original_suffix)
+    for conflict in (False, True):
+        duplicate = bytearray(original_suffix)
+        duplicate[40:72] = hashlib.sha256(original_suffix).digest()
+        if conflict:
+            duplicate[178] = 1  # Present, replacing the absent cost with reported zero.
+        duplicate[-32:] = hashlib.sha256(duplicate[:-32]).digest()
+        extra = suffixes[0].with_name("watch-settle-1")
+        extra.write_bytes(duplicate)
+        extra.chmod(0o600)
+        try:
+            rc, _ = frozen.run(args.cli, "status", "conflicting-suffix" if conflict else "duplicate-suffix")
+            require(rc != 0, "status accepted a second settlement for the same frozen key")
+        finally:
+            extra.unlink()
+    frozen.check_reopened(args.cli, view)
+
+    for point, op, nth, cause, starts, restarts in (
+        ("watch_after_join", "-", 1, "ambiguous", 1, "0"),
+        ("cut_before_append", "replace", 1, "ambiguous", 1, "0"),
+        ("cut_after_append", "replace", 1, "succeeded", 2, "1"),
+        ("cut_after_append", "dispatch", 3, "ambiguous", 1, "1"),
+    ):
+        case = Case(root, f"replacement-{point}-{op}", "rerun")
+        case.at_cut(args.driver, point, op, nth, before_reply=lambda: case.check_exits(1))
+        if op == "replace" and point == "cut_after_append":
+            denied, _ = case.run(args.cli, "resume", "takeover-no-grant")
+            require(denied != 0, "a safe reservation bypassed the owner's launch grant")
+            model = case.model
+            case.model += "-substitute"
+            denied, _ = case.run(args.cli, "resume", "takeover-wrong-grant", grant=True)
+            case.model = model
+            require(denied != 0, "takeover accepted a substituted model")
+            case.check_exits(1)
+        rc, view = case.run(args.cli, "resume", "takeover", grant=True)
+        require((rc == 0) == (cause == "succeeded") and view["terminal"]["cause"] == cause and
+                view["watch"]["restarts"] == restarts, "takeover replayed an effect or charged twice")
+        pending = int(restarts == "0")
+        require_usage(view, starts, pending, starts - pending)
+        case.check_reopened(args.cli, view)
+        case.check_exits(starts)
 
     for operation, want in (("reserve", "succeeded"), ("dispatch", "ambiguous")):
         case = Case(root, f"crash-{operation}")
@@ -266,6 +412,14 @@ def main():
     require(view["terminal"]["cause"] == "cancelled", "cancel did not freeze the run")
     cancelled.check_reopened(args.cli, view)
     cancelled.check_exits(1)
+
+    pool_stop = Case(root, "cancel-after-selected-start", "cancel")
+    rc, view = pool_stop.at_cut(args.driver, "cut_after_receipt", "watch_meta", 1, resume=True,
+                                before_reply=lambda: pool_stop.run(args.cli, "cancel"))
+    check_denial(pool_stop, args.cli, rc, view, "cancelled", pending=0, unreported=1)
+    require(len(pool_stop.milestones("interrupted")) == 1 and
+            len(list(pool_stop.store.glob("h-*/watch-settle-*"))) == 1,
+            "pool cancellation did not account the joined turn exactly once")
     journal = nudge.store / "0000000000000007" / "journal"
     image = journal.read_bytes()
     selected = image[144 + 1056:144 + 1088].hex()

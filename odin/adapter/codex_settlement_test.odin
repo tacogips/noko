@@ -23,6 +23,42 @@ codex_req :: proc(env: []agent.Env_Entry) -> Req {
 }
 
 @(test)
+test_codex_interruption_observer_never_reads_foreign_handle :: proc(t: ^testing.T) {
+	env := [?]agent.Env_Entry{{"HOME", "/tmp/home"}, {"CODEX_HOME", "/tmp/home"}}
+	for mismatch in 0 ..< 4 {
+		r := codex_req(env[:])
+		p := Probe{cancel_at_end = true, final_prompt_poll = true}
+		driver := probe_driver(&p)
+		hook := Interruption_Hook{
+			driver = driver,
+			observe = proc(_: rawptr) -> Watch_Interruption {
+				panic("observer received a foreign handle")
+			},
+		}
+		switch mismatch {
+		case 0: hook.driver.ctx = nil
+		case 1:
+			hook.driver.open = proc(_: rawptr, _: agent.Session_Config, _: agent.Cancel, _: mem.Allocator) -> (rawptr, agent.Agent_Error) {
+				return nil, {}
+			}
+		case 2:
+			hook.driver.prompt = proc(_: rawptr, _: agent.Turn_Input, _: u32, _: agent.Event_Sink,
+			                          _: agent.Cancel, _: mem.Allocator) -> (agent.Turn_Result, agent.Agent_Error) {
+				return {}, {}
+			}
+		case 3:
+			hook.driver.close = proc(_: rawptr, _: mem.Allocator) -> agent.Agent_Error {return {}}
+		}
+		receipt := Watch_Interruption.Interrupted_No_Tools
+		out := run_step_core(agent.run_turn, driver, r.step, &r.auth, r.launch, r.limits, {},
+		                     {}, {&p, probe_cancelled}, context.allocator, interruption_hook = hook, interruption = &receipt)
+		defer free_step_outcome(&out, context.allocator)
+		testing.expect_value(t, receipt, Watch_Interruption.Unavailable)
+		testing.expect(t, out.reason == .Cancelled && !out.turn_completed && p.closes == 1)
+	}
+}
+
+@(test)
 test_codex_prompt_failure_settles_against_expired_deadline :: proc(t: ^testing.T) {
 	env := [?]agent.Env_Entry{{"HOME", "/tmp/home"}, {"CODEX_HOME", "/tmp/home"}}
 	Row :: struct {
