@@ -25,15 +25,15 @@ export TMPDIR="$work" TMP="$work" TEMP="$work"
 odin build odin/cmd/noko-storage -o:none -vet -vet-nil-deref -vet-uninitialized \
   -vet-atomic-access -define:NOKO_STORAGE_S3_TEST_OBSERVE=true \
   -out:"$work/noko-storage-observed"
-status=0
+driver_status=0
 python3 -B tests/storage_s3_mount/run.py \
   --noko "$NOKO_CHECKED" --worker "$NOKO_STORAGE_CHECKED" \
   --observed-worker "$work/noko-storage-observed" --run-dir "$work" \
-  >"$work/storage-s3-mount.log" 2>&1 || status=$?
-printf '\nexit=%s\n' "$status" >>"$work/storage-s3-mount.log"
+  >"$work/storage-s3-mount.log" 2>&1 || driver_status=$?
+printf '\nexit=%s\n' "$driver_status" >>"$work/storage-s3-mount.log"
 printf '%s\n' "$work/storage-s3-mount.log"
 cat "$work/storage-s3-mount.log"
-test "$status" -eq 0
+test "$driver_status" -eq 0
 ```
 
 Record the integrated commit, build results, driver exit and complete log.

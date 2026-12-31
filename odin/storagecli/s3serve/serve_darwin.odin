@@ -92,7 +92,7 @@ lifetime_check :: proc(user: rawptr) -> storage.Status {
 // Wait at most one poll slice before rechecking revocation and the wall clock.
 ready :: proc(m: ^Mount, fd: posix.FD, events: c.short, dl: cli.Deadline) -> bool {
 	for mount_live(m) == .Ok {
-		left := cli.left_ms(dl)
+		left := min(cli.left_ms(dl), cli.left_ms(m.deadline))
 		if left == 0 {return false}
 		fds := [?]cli.Pollfd{{fd = c.int(fd), events = events}}
 		n := cli.poll_fds(fds[:], min(left, POLL_MS))
@@ -209,7 +209,8 @@ mount :: proc(m: ^Mount, signing, lock: ^posix.FD, streams: cli.Streams) -> int 
 	for attempt in 1 ..= CONNECTION_MAX {
 		client, ok := accept(m)
 		if !ok {return 0 if m.revoked != .Ok && m.revoked != .Cleanup_Failed else 1}
-		deadline := cli.deadline_after(EXCHANGE_TIME)
+		remaining := m.deadline.budget - time.tick_since(m.deadline.start)
+		deadline := cli.deadline_after(min(EXCHANGE_TIME, remaining))
 		status := storage.Status.Ok
 		if !protect_fd(client) || !cli.set_nonblock(client) {
 			status = .Unavailable
