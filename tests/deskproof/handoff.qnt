@@ -12,7 +12,8 @@ module handoff {
                 blocked: bool, retryable: bool, reaped: bool, orphan: bool, peer: str,
                 reserved: bool, abandoned: bool, mkdir: bool, started: bool,
                 issued: int, winner: str, loss: str, status: str, physical: bool,
-                takenSerial: int, takenKey: int, hubCounter: int, keyHeld: bool, sendCut: str }
+                takenSerial: int, takenKey: int, offerKey: int, hubCounter: int, keyHeld: bool, sendCut: str,
+                childResult: str, pid: int, birth: int, waited: str, elapsed: int, termSent: bool, killSent: bool }
   pure val MAX = 18446744073709551615
   pure val SERIAL_MAX = 72057594037927935
   // The plan and instance digests can differ across bindings for one target.
@@ -33,7 +34,8 @@ module handoff {
     uncertain: false, blocked: false, retryable: false, reaped: false, orphan: false, peer: "None",
     reserved: false, abandoned: false, mkdir: false, started: false, issued: 0,
     winner: "None", loss: "None", status: "Idle", physical: false,
-    takenSerial: 0, takenKey: 0, hubCounter: 0, keyHeld: false, sendCut: "None",
+    takenSerial: 0, takenKey: 0, offerKey: 0, hubCounter: 0, keyHeld: false, sendCut: "None",
+    childResult: "None", pid: 0, birth: 0, waited: "None", elapsed: 0, termSent: false, killSent: false,
   }
   action init = all { s' = initial, dispatched' = true, last' = event("init", "", 0, A, "Idle") }
   action physicalStart(serialBefore: int, hubBefore: int): bool = all {
@@ -69,17 +71,17 @@ module handoff {
     val ok = nextSerial <= SERIAL_MAX
     all {
       s.physical, s.phase == "Idle", s.takenSerial == 0,
-      s' = if (ok) s.with("offer", nextSerial).with("serial", nextSerial).with("takenKey", key) else s,
+      s' = if (ok) s.with("offer", nextSerial).with("serial", nextSerial).with("offerKey", key) else s,
       dispatched' = true,
       last' = event("offerSuccessor", "", key, A, if (ok) "Published" else "Refused"),
     }
   }
 
   action takeExact(serial: int, key: int): bool = {
-    val ok = serial != 0 and serial == s.offer and key == s.takenKey
+    val ok = serial != 0 and serial == s.offer and key == s.offerKey
     all {
       s.physical, s.phase == "Idle", s.serial != 0,
-      s' = if (ok) s.with("offer", 0).with("takenSerial", serial) else s,
+      s' = if (ok) s.with("offer", 0).with("offerKey", 0).with("takenSerial", serial).with("takenKey", key) else s,
       dispatched' = true,
       last' = event("offerTakeExact", "", serial, A.with("stamp", key), if (ok) "Taken" else "Refused"),
     }
@@ -93,10 +95,20 @@ module handoff {
   }
 
   action invalidate(key: int): bool = all {
-    key != 0, s.ticket == 0,
+    not(s.physical), key != 0, s.ticket == 0,
     s' = if (key == s.offer) s.with("offer", 0) else s,
     dispatched' = true,
     last' = event("offerInvalidate", "", key, A, if (key == s.offer) "Invalidated" else "Stale"),
+  }
+
+  action invalidateExact(serial: int, key: int): bool = {
+    val ok = serial != 0 and serial == s.offer and key == s.offerKey
+    all {
+      s.physical, serial != 0,
+      s' = if (ok) s.with("offer", 0).with("offerKey", 0) else s,
+      dispatched' = true,
+      last' = event("offerInvalidateExact", "", serial, A.with("stamp", key), if (ok) "Invalidated" else "Stale"),
+    }
   }
 
   action take(key: int): bool = {
@@ -160,7 +172,8 @@ module handoff {
       s' = if (result == "Busy") s.with("phase", "Rejected").with("status", result)
         else if (result == "Indeterminate") s.with("phase", "Blocked").with("status", result).with("blocked", true)
         else s.with("phase", "Active").with("child", "Intent").with("disk", "Intent")
-          .with("durable", "Intent").with("generation", s.generation + 1),
+          .with("durable", "Intent").with("generation", s.generation + 1)
+          .with("pid", if (s.physical) 1 else 0).with("birth", if (s.physical) 1 else 0),
       dispatched' = true,
       last' = event("spawn", s.mode, s.ticket, s.frozen, result),
     }
@@ -190,6 +203,7 @@ module handoff {
     val p = s.pending
     val before = if (p == "Confirmed") "Prepared" else "Intent"
     val failure = if (p == "Prepared") "AdmissionInterrupted" else "Indeterminate"
+    val parentFailure = if (s.physical) "Requested" else failure
     all {
       s.phase == "Active", p != "None", s.durable == before, not(s.exited),
       if (cut == "rename") not(s.visible) else if (cut == "directorySync") s.visible else true,
@@ -197,9 +211,9 @@ module handoff {
         else if (cut == "directorySync") s.with("durable", p).with("pending", "None").with("visible", false)
           .with("committed", p == "Acknowledged").with("status", if (p == "Acknowledged") "Committed" else s.status)
         else s.with("pending", "None").with("stop", true).with("blocked", p != "Prepared" or s.visible)
-          .with("status", failure),
+          .with("status", parentFailure).with("childResult", if (s.physical) failure else "None"),
       dispatched' = true,
-      last' = event("persist", cut, s.ticket, s.actual, if (cut == "broken") failure else p),
+      last' = event("persist", cut, s.ticket, s.actual, if (cut == "broken") parentFailure else p),
     }
   }
 
@@ -241,6 +255,14 @@ module handoff {
       dispatched' = true,
       last' = event("queue", kind, s.ticket, s.actual, "Queued"),
     }
+  }
+
+  action queueFailed: bool = all {
+    s.physical, s.phase == "Active", s.sendCut != "None", s.ack == "None", canSend(s),
+    s' = s.with("sendCut", "None").with("stop", true).with("status", "Requested")
+      .with("childResult", if (s.sendCut == "Prepared_Ack") "AdmissionInterrupted" else "Indeterminate"),
+    dispatched' = true,
+    last' = event("queueFailed", s.sendCut, s.ticket, s.actual, "Requested"),
   }
 
   action flush: bool = {
@@ -351,7 +373,10 @@ module handoff {
       s' = s.with("owner", s.owner and kind != "owner").with("live", s.live and kind != "expiry")
         .with("stop", true).with("ack", "None")
         .with("loss", if (kind == "socket") (if (first) "Prepared" else "Start") else kind)
-        .with("status", if (kind == "socket" and first) "AdmissionInterrupted" else "Indeterminate"),
+        .with("status", if (s.physical) "Requested"
+          else if (kind == "socket" and first) "AdmissionInterrupted" else "Indeterminate")
+        .with("childResult", if (not(s.physical)) "None"
+          else if (kind == "socket" and first) "AdmissionInterrupted" else "Indeterminate"),
       dispatched' = true,
       last' = event("loss", kind, s.ticket, s.actual, if (first) "PreparedLost" else "Interrupted"),
     }
@@ -364,7 +389,9 @@ module handoff {
       s' = s.with("phase", "Exited").with("exited", exact).with("reaped", proof == "wait")
         .with("orphan", proof == "orphan").with("uncertain", not(exact)).with("stop", true)
         .with("ack", "None").with("blocked", not(exact) or s.blocked)
-        .with("keyHeld", false).with("sendCut", "None"),
+        .with("keyHeld", false).with("sendCut", "None")
+        .with("pid", if (exact) 0 else s.pid).with("waited", if (proof == "wait") "Exited"
+          else if (proof == "uncertain") "Uncertain" else s.waited),
       dispatched' = true,
       last' = event("exit", proof, s.ticket, s.actual, if (exact) "Exited" else "Indeterminate"),
     }
@@ -406,6 +433,19 @@ module handoff {
     }
   }
 
+  action sampleRunningWait(elapsed: int): bool = {
+    val kill = elapsed >= 1900 and not(s.killSent)
+    val term = not(kill) and elapsed >= 1000 and not(s.termSent)
+    val observedSignal = if (kill) "KILL" else if (term) "TERM" else "None"
+    all {
+      s.physical, s.phase == "Active", s.pid != 0, s.stop, not(s.uncertain), elapsed >= s.elapsed,
+      s' = s.with("elapsed", elapsed).with("waited", "Running")
+        .with("killSent", s.killSent or kill).with("termSent", s.termSent or term),
+      dispatched' = true,
+      last' = event("sampleRunningWait", "", elapsed, s.actual, observedSignal),
+    }
+  }
+
   action stutter: bool = all {
     Set("Retired", "Blocked", "Rejected").contains(s.phase),
     s' = s, last' = last, dispatched' = false,
@@ -413,7 +453,9 @@ module handoff {
 
   action step = any {
     publishSuccessor(1), publishSuccessor(2), takeExact(s.offer, 1), takeExact(s.offer, 2),
-    takeExact(s.serial, 1), allocateTicket, enterKey,
+    takeExact(s.serial, 1), allocateTicket, enterKey, queueFailed,
+    invalidateExact(s.serial, 1), invalidateExact(s.serial, 2),
+    sampleRunningWait(999), sampleRunningWait(1000), sampleRunningWait(1899), sampleRunningWait(1900),
     beforeQueue("Prepared_Ack"), beforeQueue("Start_Ack"),
     publish(1), publish(2), publish(SERIAL_MAX), publish(SERIAL_MAX + 1),
     invalidate(1), invalidate(2), take(1), take(2), take(SERIAL_MAX), boundary,
@@ -451,6 +493,11 @@ module handoff {
 
   val safe = and {
     not(s.premature),
+    s.physical implies ((s.offer == 0) == (s.offerKey == 0)),
+    s.physical and s.phase == "Active" implies (s.pid != 0 and s.birth != 0),
+    s.physical and s.reaped implies (s.pid == 0 and s.waited == "Exited"),
+    s.termSent implies s.elapsed >= 1000,
+    s.killSent implies s.elapsed >= 1900,
     s.physical and s.ticket != 0 implies (s.ticket == s.hubCounter and s.takenSerial != 0 and s.takenKey != 0),
     s.physical and s.child == "PreparedReceived" and s.phase == "Active" implies s.keyHeld,
     last.op == "competingReserve" and last.result == "Blocked" implies (s.keyHeld and s.peer == "Confirmed"),
@@ -586,7 +633,7 @@ module handoff {
   action exactSpawn = exactEnqueue.then(spawn).then(enterKey)
   run physical_broken_prepare_run = exactSpawn.then(frame("Prepare", 1)).then(write("broken"))
     .expect(safe and s.disk == "Intent" and s.durable == "Intent" and s.ack == "None"
-      and s.status == "AdmissionInterrupted" and s.issued == 0)
+      and s.status == "Requested" and s.childResult == "AdmissionInterrupted" and s.issued == 0)
   action concurrentSpawn = exactTake.then(peer("Confirmed")).then(review(B, "Concurrent"))
     .then(launch(1, "Concurrent")).then(spawn)
   run physical_competitor_before_lock_run = concurrentSpawn.then(competingReserve)
@@ -614,5 +661,24 @@ module handoff {
     .then(publishSuccessor(2)).expect(safe and last.result == "Refused" and s.offer == SERIAL_MAX)
     .then(takeExact(SERIAL_MAX, 1)).then(allocateTicket)
     .expect(safe and s.takenSerial == SERIAL_MAX and s.ticket == 1)
+
+  run physical_ack_queue_failure_run = concurrentSpawn.then(enterKey)
+    .then(frame("Prepare", 1)).then(write("rename")).then(write("directorySync")).then(beforeQueue("Prepared_Ack"))
+    .then(queueFailed).expect(safe and s.ack == "None" and s.durable == "Prepared"
+      and s.status == "Requested" and s.childResult == "AdmissionInterrupted" and not(s.reserved))
+  run physical_wait_escalation_run = exactSpawn.then(stop(1)).then(sampleRunningWait(999))
+    .expect(safe and not(s.termSent) and not(s.killSent))
+    .then(sampleRunningWait(1000)).expect(safe and last.result == "TERM")
+    .then(sampleRunningWait(1899)).expect(safe and last.result == "None" and not(s.killSent))
+    .then(sampleRunningWait(1900)).expect(safe and last.result == "KILL" and s.waited == "Running")
+    .then(sampleRunningWait(1900)).expect(safe and last.result == "None")
+    .then(exit("wait")).expect(safe and s.reaped and s.pid == 0)
+  run physical_untargeted_ticket_run = exactTake.then(peer("UntargetedBlock")).then(review(B, "Concurrent"))
+    .then(launch(1, "Concurrent")).expect(safe and last.result == "Indeterminate" and s.lastTicket == 1)
+    .then(launch(1, "Concurrent")).expect(safe and last.result == "Refused" and s.pid == 0)
+  run physical_stale_offer_run = physicalInit.then(publishSuccessor(1)).then(publishSuccessor(2))
+    .then(invalidateExact(1, 1)).expect(safe and last.result == "Stale" and s.offer == 2)
+    .then(takeExact(2, 2)).expect(safe and last.result == "Taken").then(allocateTicket)
+    .expect(safe and s.takenSerial == 2 and s.ticket == 1)
 
 }
