@@ -1,6 +1,7 @@
 package imagenative
 
 import "core:crypto/sha2"
+import "core:slice"
 import "core:strings"
 import "core:sys/posix"
 import image ".."
@@ -309,7 +310,14 @@ held_metadata_private_directory :: proc(st: posix.stat_t) -> bool {
 HELD_METADATA_OPEN_DIR :: posix.O_Flags{.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK}
 
 @(private = "file")
-held_metadata_scan :: proc(fd: posix.FD, leaf: string, inode: u64) -> Held_Metadata_Failure {
+Held_Metadata_Sibling :: struct {
+	name: [256]u8,
+	stat: posix.stat_t,
+}
+
+@(private = "file")
+held_metadata_scan :: proc(fd: posix.FD, leaf: string, inode: u64,
+                           siblings: ^[dynamic]Held_Metadata_Sibling = nil) -> Held_Metadata_Failure {
 	scan := posix.openat(fd, ".", HELD_METADATA_OPEN_DIR)
 	if scan < 0 do return {primary = .IO}
 	stream := posix.fdopendir(scan)
@@ -336,20 +344,70 @@ held_metadata_scan :: proc(fd: posix.FD, leaf: string, inode: u64) -> Held_Metad
 		// lifetime: name borrows the dirent until the next readdir.
 		name := string(entry.d_name[:n])
 		if name == "." || name == ".." do continue
-		if leaf == "" {
+		if leaf != "" && (name == leaf || u64(entry.d_ino) == inode) {
+			if found || name != leaf || u64(entry.d_ino) != inode {
+				failure.primary = .Identity
+				break
+			}
+			found = true
+			continue
+		}
+		if siblings == nil {
+			if leaf != "" do continue
 			failure.primary = .Membership
 			break
 		}
-		if name != leaf && u64(entry.d_ino) != inode do continue
-		if found || name != leaf || u64(entry.d_ino) != inode {
+		row: Held_Metadata_Sibling
+		copy(row.name[:], name)
+		if posix.fstatat(fd, cstring(raw_data(row.name[:])), &row.stat, {.SYMLINK_NOFOLLOW}) != .OK {
+			failure.primary = .IO
+			break
+		}
+		if u64(row.stat.st_ino) != u64(entry.d_ino) {
 			failure.primary = .Identity
 			break
 		}
-		found = true
+		if _, err := append(siblings, row); err != nil {
+			failure.primary = .Allocation
+			break
+		}
 	}
 	if posix.closedir(stream) != .OK do failure.cleanup = .IO
 	if failure.primary == .None && leaf != "" && !found do failure.primary = .Membership
 	return failure
+}
+
+@(private = "file")
+held_metadata_sort_siblings :: proc(rows: []Held_Metadata_Sibling) {
+	slice.sort_by(rows, proc(a, b: Held_Metadata_Sibling) -> bool {
+		return string(a.name[:]) < string(b.name[:])
+	})
+}
+
+// Darwin filesystems can count every immediate entry (APFS) or only
+// subdirectories. Both endpoints must fit the same convention. Widen the
+// reported counts and bound the measured count before adding "." and "..".
+@(private)
+held_metadata_parent_links :: proc(before, after, entries, directories: u64, kind: Held_Metadata_Kind) -> bool {
+	if directories > entries || (kind != .File && kind != .Directory) do return false
+	directory_delta: u64 = 1 if kind == .Directory else 0
+	limit := u64(max(u16))
+	return (entries <= limit - 3 && before == entries + 2 && after == entries + 3) ||
+	       (directories <= limit - 2 - directory_delta &&
+	        before == directories + 2 && after == directories + 2 + directory_delta)
+}
+
+@(private = "file")
+held_metadata_same_siblings :: proc(before, after: []Held_Metadata_Sibling, device: u64) -> bool {
+	if len(before) != len(after) do return false
+	for row, i in before {
+		if row.name != after[i].name || held_metadata_identity(row.stat).id.device != device ||
+		   !held_metadata_stable(row.stat, after[i].stat) ||
+		   (i > 0 && row.name == before[i - 1].name) {
+			return false
+		}
+	}
+	return true
 }
 
 // Verify the exact route to the parent from the pinned root. The caller keeps
@@ -420,7 +478,7 @@ held_metadata_parent_route :: proc(root_fd: posix.FD, scope: Held_Metadata_Scope
 held_metadata_fresh_stat :: proc(st: posix.stat_t, scope: Held_Metadata_Scope) -> bool {
 	id := held_metadata_identity(st).id
 	if !held_metadata_id_valid(id) || id.device != scope.parent.device do return false
-	if scope.kind == .Directory do return held_metadata_private_directory(st)
+	if scope.kind == .Directory do return held_metadata_private_directory(st) && st.st_nlink == 2
 	return held_metadata_type_valid(st, .File) && st.st_uid == posix.geteuid() &&
 	       transmute(u16)st.st_mode == 0o100600 && st.st_size == 0
 }
@@ -428,6 +486,8 @@ held_metadata_fresh_stat :: proc(st: posix.stat_t, scope: Held_Metadata_Scope) -
 // Borrow root and parent descriptors, scope, and custody callback state only
 // for this call. The caller holds the independent lease throughout, including
 // subsequent use. On success the caller owns fd and the fixed creation pin.
+// The parent can already contain siblings. The owner authorizes that namespace
+// under the lease; creation checks that only the requested entry is added.
 @(private)
 held_metadata_capture_create :: proc(root_fd, parent_fd: posix.FD, scope: Held_Metadata_Scope,
                                      custody: Held_Metadata_Custody) -> (posix.FD, Held_Metadata_Pin, Held_Metadata_Create_Failure) {
@@ -451,6 +511,12 @@ held_metadata_capture_create :: proc(root_fd, parent_fd: posix.FD, scope: Held_M
 	if failure := held_metadata_parent_route(root_fd, scope, parent); failure != {} {
 		return -1, {}, {primary = failure.primary, cleanup = failure.cleanup}
 	}
+	siblings: [dynamic]Held_Metadata_Sibling
+	defer delete(siblings)
+	if failure := held_metadata_scan(parent_fd, "", 0, &siblings); failure != {} {
+		return -1, {}, {primary = failure.primary, cleanup = failure.cleanup}
+	}
+	held_metadata_sort_siblings(siblings[:])
 	if err := custody.current(custody.user, scope); err != .None do return -1, {}, {primary = err}
 	root_now, parent_now: posix.stat_t
 	if posix.fstat(root_fd, &root_now) != .OK || posix.fstat(parent_fd, &parent_now) != .OK {
@@ -467,7 +533,7 @@ held_metadata_capture_create :: proc(root_fd, parent_fd: posix.FD, scope: Held_M
 
 	// No adoption or retry after a failed exclusive operation. For mkdirat
 	// the first no-follow lookup follows immediately, before any other work.
-	named_before: posix.stat_t
+	named_before, parent_after: posix.stat_t
 	fd: posix.FD
 	if scope.kind == .Directory {
 		if posix.mkdirat(parent_fd, name, transmute(posix.mode_t)u16(0o700)) != .OK {
@@ -480,6 +546,9 @@ held_metadata_capture_create :: proc(root_fd, parent_fd: posix.FD, scope: Held_M
 		if !held_metadata_fresh_stat(named_before, scope) {
 			return -1, {}, {primary = .Identity, entry_may_exist = true}
 		}
+		if posix.fstat(parent_fd, &parent_after) != .OK {
+			return -1, {}, {primary = .IO, entry_may_exist = true}
+		}
 		fd = posix.openat(parent_fd, name, HELD_METADATA_OPEN_DIR)
 	} else {
 		fd = posix.openat(parent_fd, name, {.CREAT, .EXCL, .RDWR, .NOFOLLOW, .CLOEXEC, .NONBLOCK},
@@ -488,7 +557,15 @@ held_metadata_capture_create :: proc(root_fd, parent_fd: posix.FD, scope: Held_M
 	}
 	if fd < 0 do return -1, {}, {primary = .IO, entry_may_exist = true}
 
-	held, stamp, failure := held_metadata_capture_created(root_fd, parent_fd, fd, name, leaf, scope, custody, root, parent, named_before)
+	held: posix.stat_t
+	stamp: Held_Metadata_Stamp
+	failure: Held_Metadata_Failure
+	if scope.kind == .File && posix.fstat(parent_fd, &parent_after) != .OK {
+		failure.primary = .IO
+	} else {
+		held, stamp, failure = held_metadata_capture_created(root_fd, parent_fd, fd, name, leaf,
+			scope, custody, root, parent, parent_after, named_before, siblings[:])
+	}
 	if failure != {} {
 		if posix.close(fd) != .OK do failure.cleanup = .IO
 		return -1, {}, {failure.primary, failure.cleanup, true}
@@ -501,25 +578,34 @@ held_metadata_capture_create :: proc(root_fd, parent_fd: posix.FD, scope: Held_M
 @(private = "file")
 held_metadata_capture_created :: proc(root_fd, parent_fd, fd: posix.FD, name: cstring, leaf: string,
                                       scope: Held_Metadata_Scope, custody: Held_Metadata_Custody,
-                                      root, parent, named_before: posix.stat_t) -> (posix.stat_t, Held_Metadata_Stamp, Held_Metadata_Failure) {
-	held, named, parent_after: posix.stat_t
+                                      root, parent, parent_after, named_before: posix.stat_t,
+                                      siblings: []Held_Metadata_Sibling) -> (posix.stat_t, Held_Metadata_Stamp, Held_Metadata_Failure) {
+	held, named, parent_now: posix.stat_t
 	if posix.fstat(fd, &held) != .OK ||
 	   posix.fstatat(parent_fd, name, &named, {.SYMLINK_NOFOLLOW}) != .OK ||
-	   posix.fstat(parent_fd, &parent_after) != .OK {
+	   posix.fstat(parent_fd, &parent_now) != .OK {
 		return {}, {}, {primary = .IO}
 	}
 	if !held_metadata_fresh_stat(held, scope) || !held_metadata_stable(held, named) ||
+	   !held_metadata_stable(parent_after, parent_now) ||
 	   (scope.kind == .Directory && !held_metadata_stable(held, named_before)) {
 		return {}, {}, {primary = .Identity}
 	}
 
-	// Creating a child updates the parent's size and times, and can change
-	// its link count for mkdir. All other fields remain pinned.
+	directories: u64
+	for sibling in siblings {
+		if transmute(u16)sibling.stat.st_mode & 0o170000 == 0o040000 do directories += 1
+	}
+	if !held_metadata_parent_links(u64(parent.st_nlink), u64(parent_after.st_nlink),
+		u64(len(siblings)), directories, scope.kind) {
+		return {}, {}, {primary = .Identity}
+	}
+	// Size, times and the validated count may change only at creation.
 	normalized := parent_after
 	normalized.st_size = parent.st_size
 	normalized.st_mtim = parent.st_mtim
 	normalized.st_ctim = parent.st_ctim
-	if scope.kind == .Directory do normalized.st_nlink = parent.st_nlink
+	normalized.st_nlink = parent.st_nlink
 	if !held_metadata_stable(parent, normalized) do return {}, {}, {primary = .Identity}
 	if failure := held_metadata_scan(parent_fd, leaf, u64(held.st_ino)); failure != {} do return {}, {}, failure
 	if scope.kind == .Directory {
@@ -529,6 +615,15 @@ held_metadata_capture_created :: proc(root_fd, parent_fd, fd: posix.FD, name: cs
 	if observed != {} do return {}, {}, observed
 	if err := custody.current(custody.user, scope); err != .None do return {}, {}, {primary = err}
 	if failure := held_metadata_parent_route(root_fd, scope, parent_after); failure != {} do return {}, {}, failure
+	siblings_after: [dynamic]Held_Metadata_Sibling
+	defer delete(siblings_after)
+	if failure := held_metadata_scan(parent_fd, leaf, u64(held.st_ino), &siblings_after); failure != {} {
+		return {}, {}, failure
+	}
+	held_metadata_sort_siblings(siblings_after[:])
+	if !held_metadata_same_siblings(siblings, siblings_after[:], scope.parent.device) {
+		return {}, {}, {primary = .Identity}
+	}
 
 	last, last_named, last_parent, last_root: posix.stat_t
 	if posix.fstat(fd, &last) != .OK ||

@@ -233,6 +233,8 @@ Held_Meta_Test_Lease :: struct {
 	run, attempt: dd.ID,
 	request: dd.Digest,
 	calls, expire_on: int,
+	write_on: int,
+	sibling_fd: posix.FD,
 }
 
 held_meta_test_lease :: proc(user: rawptr, scope: Held_Metadata_Scope) -> dd.Error {
@@ -241,6 +243,10 @@ held_meta_test_lease :: proc(user: rawptr, scope: Held_Metadata_Scope) -> dd.Err
 	if scope.run != lease.run || scope.attempt != lease.attempt || scope.request != lease.request ||
 	   lease.calls == lease.expire_on {
 		return .Authority
+	}
+	if lease.calls == lease.write_on {
+		byte: u8 = 'x'
+		if posix.write(lease.sibling_fd, &byte, 1) != 1 do return .IO
 	}
 	return .None
 }
@@ -366,6 +372,36 @@ held_meta_test_real_node :: proc(t: ^testing.T, root, parent: posix.FD, scope: H
 }
 
 @(test)
+held_metadata_parent_link_counts_are_exact :: proc(t: ^testing.T) {
+	Case :: struct {
+		before, after, entries, directories: u64,
+		kind: Held_Metadata_Kind,
+		ok: bool,
+	}
+	for c in ([?]Case{
+		{2, 3, 0, 0, .File, true},
+		{3, 4, 1, 0, .Directory, true},
+		{4, 5, 2, 1, .File, true},
+		{3, 3, 2, 1, .File, true},
+		{3, 4, 2, 1, .Directory, true},
+		{2, 4, 0, 0, .File, false},
+		{3, 3, 1, 0, .File, false},
+		{4, 3, 2, 1, .File, false},
+		{3, 3, 2, 1, .Directory, false},
+		{4, 5, 1, 0, .Directory, false},
+		{2, 3, 0, 0, .Invalid, false},
+		{2, 3, 0, 1, .File, false},
+		{65534, 65535, 65532, 65532, .Directory, true},
+		{65535, 65535, 65533, 65533, .File, true},
+		{65535, 0, 65533, 65533, .Directory, false},
+		{65535, 65536, 65533, 65533, .Directory, false},
+		{0, 1, max(u64), max(u64), .Directory, false},
+	}) {
+		testing.expect_value(t, held_metadata_parent_links(c.before, c.after, c.entries, c.directories, c.kind), c.ok)
+	}
+}
+
+@(test)
 held_metadata_darwin_exclusive_create_and_real_ticket :: proc(t: ^testing.T) {
 	base := posix.getenv("TMPDIR")
 	if !testing.expect(t, base != nil, "Use the coordinator's private TMPDIR") do return
@@ -399,8 +435,25 @@ held_metadata_darwin_exclusive_create_and_real_ticket :: proc(t: ^testing.T) {
 	defer free(scratch)
 	scope.slot, scope.kind = "app", .Directory
 	held_meta_test_real_node(t, root, root, scope, custody, scratch)
+	empty_parent, file_parent, directory_parent: posix.stat_t
+	if !testing.expect(t, posix.fstat(parent, &empty_parent) == .OK) do return
+	testing.expect_value(t, u64(empty_parent.st_nlink), u64(2))
 	scope.parent, scope.slot, scope.kind = pin.identity.id, "nested/main", .File
 	held_meta_test_real_node(t, root, parent, scope, custody, scratch)
+	if !testing.expect(t, posix.fstat(parent, &file_parent) == .OK) do return
+	file_links := u64(file_parent.st_nlink)
+	testing.expect(t, file_links == 2 || file_links == 3)
+
+	// A populated parent keeps its file while adding one directory.
+	scope.slot, scope.kind = "nested/folder", .Directory
+	folder, folder_pin, folder_created := held_metadata_capture_create(root, parent, scope, custody)
+	if !testing.expect_value(t, folder_created, Held_Metadata_Create_Failure{}) do return
+	if !testing.expect(t, folder >= 0) do return
+	defer testing.expect(t, posix.close(folder) == .OK)
+	if !testing.expect(t, posix.fstat(parent, &directory_parent) == .OK) do return
+	testing.expect_value(t, u64(directory_parent.st_nlink), file_links + 1)
+	testing.expect_value(t, folder_pin.identity.id.device, scope.parent.device)
+	testing.expect(t, folder_pin.identity.id != scope.parent)
 
 	scope.slot = "other/forged"
 	fd, denied_pin, denied := held_metadata_capture_create(root, parent, scope, custody)
@@ -412,6 +465,25 @@ held_metadata_darwin_exclusive_create_and_real_ticket :: proc(t: ^testing.T) {
 	scope.kind = .Directory
 	fd, denied_pin, denied = held_metadata_capture_create(root, parent, scope, custody)
 	if fd >= 0 do testing.expect(t, posix.close(fd) == .OK)
+	testing.expect_value(t, denied_pin, Held_Metadata_Pin{})
+	testing.expect_value(t, denied, Held_Metadata_Create_Failure{primary = .Identity})
+
+	// The descriptor and its claimed ID agree, but the exact route names a
+	// different directory on the same device.
+	wrong_parent := scope
+	wrong_parent.parent, wrong_parent.slot, wrong_parent.kind = id, "nested/wrong-parent", .File
+	fd, denied_pin, denied = held_metadata_capture_create(root, root, wrong_parent, custody)
+	if fd >= 0 do testing.expect(t, posix.close(fd) == .OK)
+	testing.expect_value(t, fd, posix.FD(-1))
+	testing.expect_value(t, denied_pin, Held_Metadata_Pin{})
+	testing.expect_value(t, denied, Held_Metadata_Create_Failure{primary = .Identity})
+
+	// An exclusive create cannot adopt a symlink to a same-device file.
+	if !testing.expect(t, posix.symlinkat("main", parent, "file-alias") == .OK) do return
+	scope.slot, scope.kind = "nested/file-alias", .File
+	fd, denied_pin, denied = held_metadata_capture_create(root, parent, scope, custody)
+	if fd >= 0 do testing.expect(t, posix.close(fd) == .OK)
+	testing.expect_value(t, fd, posix.FD(-1))
 	testing.expect_value(t, denied_pin, Held_Metadata_Pin{})
 	testing.expect_value(t, denied, Held_Metadata_Create_Failure{primary = .Identity})
 
@@ -430,4 +502,20 @@ held_metadata_darwin_exclusive_create_and_real_ticket :: proc(t: ^testing.T) {
 	testing.expect_value(t, fd, posix.FD(-1))
 	testing.expect_value(t, denied_pin, Held_Metadata_Pin{})
 	testing.expect_value(t, denied, Held_Metadata_Create_Failure{primary = .Authority, entry_may_exist = true})
+
+	// A sibling content change preserves parent membership and link count.
+	// Break the custody callback contract deterministically and require denial.
+	sibling := posix.openat(parent, "main", {.RDWR, .NOFOLLOW, .NONBLOCK, .CLOEXEC})
+	if !testing.expect(t, sibling >= 0) do return
+	defer testing.expect(t, posix.close(sibling) == .OK)
+	lease.sibling_fd, lease.write_on = sibling, lease.calls + 3
+	scope.slot = "nested/sibling-drift"
+	fd, denied_pin, denied = held_metadata_capture_create(root, parent, scope, custody)
+	if fd >= 0 do testing.expect(t, posix.close(fd) == .OK)
+	testing.expect_value(t, fd, posix.FD(-1))
+	testing.expect_value(t, denied_pin, Held_Metadata_Pin{})
+	testing.expect_value(t, denied, Held_Metadata_Create_Failure{primary = .Identity, entry_may_exist = true})
+	sibling_after: posix.stat_t
+	if !testing.expect(t, posix.fstat(sibling, &sibling_after) == .OK) do return
+	testing.expect(t, sibling_after.st_size == 1)
 }
