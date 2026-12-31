@@ -128,7 +128,8 @@ their own binding. It is a Gekko gap.
 
 `odin/guides` embeds the guide index and texts and handles request selection
 and rendering for `noko help [COMMAND]`, `noko --skill` and
-`noko COMMAND --skill`. It has no production imports. `cmd/noko/help_main.odin`
+`noko COMMAND --skill`. It imports the typed Google Service spec for
+connector guide selection. `cmd/noko/help_main.odin`
 writes the rendered result. A new top-level command adds a guide file, a table
 row and its words in `tests/help_guides/check.py`. Run
 `mise run verify:help-guides`.

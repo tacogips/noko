@@ -29,7 +29,9 @@ Four mise tasks supply Java for their existing Apalache checks:
   search reached the time limit.
 
 See [Connectors](docs/connectors.md) for the available service commands and
-Google account setup on macOS. The Google Service connector for Cloud is in progress.
+Google account setup on macOS. Run `noko connector google-service --help`
+to list the 22 Cloud operations, the required grants and the confirmation
+steps for changes.
 
 ## Workflow review
 

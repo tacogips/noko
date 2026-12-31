@@ -19,6 +19,7 @@ Directories are relative to `odin/connectors/`.
 | Directory | What it serves |
 | --- | --- |
 | `google/` | Shared OAuth, account selection and credential leases for Google connectors. Use `noko google auth` to manage accounts. |
+| `googleservice/` | `noko connector google-service` handles Google Cloud discovery, services, quotas, API keys, projects and billing. |
 | `gmail/`, `gmailcli/`, `gmailwrite/` | `noko gmail` reads mail through `gmail/`, with CLI support in `gmailcli/` and draft and send operations in `gmailwrite/`. |
 | `calendar/` | `noko calendar` reads and changes Google Calendar. |
 | `googledocs/` | `noko gdocs` reads and changes Docs, Sheets and Drive. |
@@ -36,8 +37,8 @@ configured path in this order.
 3. `$HOME/.noko/nokoapp/google-client.json`.
 
 The following example uses a fictional account name. With `--no-browser`,
-Noko leaves browser launch to you. Complete Google's consent flow manually
-before listing accounts or checking the new account's status. Consent requires
+Noko leaves browser launch to you. Keep the login command running
+until you finish the consent flow. Then check the new account's status. Consent requires
 a connection to Google.
 
 ```text
@@ -48,30 +49,33 @@ noko google auth status --account demo-mail
 
 See the [Google account guide](migration/noko-google-auth.md) for details.
 
-## Google Service (in progress)
+## Google Service
 
-> **Preview only.** This checkout cannot execute the Cloud setup or commands
-> below. Discovery lists read and write metadata for the `google-service`
-> family. The proposed `odin/connectors/googleservice/` package and Cloud
-> routes are in progress.
+Use `noko connector google-service --help` to see all 22 operations. Ten
+read current state and twelve require a reviewed plan. The shared Google
+connector manages sign-in. The Google Service connector uses that account
+to call Google Cloud. Creating a restricted API key does not create a
+Desktop OAuth client.
 
-### Proposed account setup and grants
+### Accounts and grants
 
-The proposed setup uses the Desktop OAuth client file described above and a
-dedicated profile with one explicit Google Service role. These fictional
-profiles illustrate separate reader and writer logins.
+Use the Desktop OAuth client file described above. Give each Google Service
+profile one role and an explicit account name. Keep the command running
+until it reports the result. If the local callback listener has closed,
+run login again and open the new link. Never reuse a callback URL or paste
+one into a chat or log.
 
-```text
-noko google auth login --account demo-read --service google-service:reader --no-browser
-noko google auth login --account demo-write --service google-service:writer --no-browser
+```sh
+noko google auth login --account demo-read --service google-service:reader --no-browser --timeout 300
+noko google auth login --account demo-write --service google-service:writer --no-browser --timeout 300
 ```
 
-| Role | OAuth scope | Operations |
+| Role | OAuth scope | Exact operation grants |
 | --- | --- | --- |
-| `reader` | `https://www.googleapis.com/auth/cloud-platform.read-only` | Read Cloud resources and service state. |
-| `writer` | `https://www.googleapis.com/auth/cloud-platform` | Enable services and create restricted API keys, subject to operation grants. |
-| `deleter` | `https://www.googleapis.com/auth/cloud-platform` | Delete or restore approved resources, with separate grants for each operation. |
-| `admin` | `https://www.googleapis.com/auth/cloud-platform` | Access and manage billing, subject to operation grants. |
+| `reader` | `https://www.googleapis.com/auth/cloud-platform.read-only` | `projects.list`, `projects.get`, `services.list`, `services.get`, `keys.list`, `keys.get`, `iam.test`, `quotas.list`, `overrides.list` |
+| `writer` | `https://www.googleapis.com/auth/cloud-platform` | `services.enable`, `overrides.create`, `overrides.update`, `keys.create`, `keys.restrict` |
+| `deleter` | `https://www.googleapis.com/auth/cloud-platform` | `overrides.delete`, `projects.delete`, `projects.restore`, `keys.delete`, `keys.restore` |
+| `admin` | `https://www.googleapis.com/auth/cloud-platform` | `billing.get`, `billing.link`, `billing.unlink` |
 
 Each request requires a matching account login and role, live policy allowing
 the operation grant and target, and the necessary Google Cloud permissions.
@@ -93,11 +97,12 @@ noko connector google-service services.get --account demo-read --grant services.
 
 ### Plan, apply and check status
 
-The proposed `--plan` mode may read current state without performing the
+The `--plan` mode may read current state without performing the
 mutation. Inspect the account, operation, target, restrictions and expiry.
 For `--apply`, use the intent ID and confirmation digest from that operation's
-reviewed plan. The values below are fictional. A plan expires after 300
-seconds. Changed state, an incorrect confirmation, stale authority or an
+reviewed plan. Copy the returned values into `ID` and `DIGEST` for that
+plan. The example project number and service name are fictional. A plan
+expires after 300 seconds. Changed state, an incorrect confirmation, stale authority or an
 already consumed intent prevents dispatch.
 
 If a reply is lost or the result is uncertain, use `--status` with the same
@@ -107,27 +112,68 @@ automatically reapply.
 
 #### Enable a service
 
+Use the numeric part of `projects/N` returned by `projects.get`. Check the
+specific service with `services.get`. The enabled-services list alone cannot
+distinguish all service states.
+
 ```text
 noko connector google-service services.enable --account demo-write --grant services.enable \
-  --project demo-cloud-123 --service maps.example.invalid --plan
+  --project 123456789 --service maps.example.invalid --plan
 noko connector google-service services.enable --account demo-write --grant services.enable \
-  --project demo-cloud-123 --service maps.example.invalid --apply demo-enable-intent \
-  --confirm 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+  --project 123456789 --service maps.example.invalid --apply "$ID" \
+  --confirm "$DIGEST"
 noko connector google-service services.enable --account demo-write --grant services.enable \
-  --status demo-enable-intent
+  --status "$ID"
 ```
 
 #### Create a restricted API key
 
-The new key would be restricted to `maps.example.invalid`. Results would
-show only sanitized operation or resource metadata, never the key string.
+The new key is restricted to the named service. Noko returns sanitized
+operation or resource metadata and keeps the key string out of the response.
+Review this plan separately and use its own ID and digest.
 
 ```text
 noko connector google-service keys.create --account demo-write --grant keys.create \
-  --project demo-cloud-123 --service maps.example.invalid --plan
+  --project 123456789 --service maps.example.invalid --plan
 noko connector google-service keys.create --account demo-write --grant keys.create \
-  --project demo-cloud-123 --service maps.example.invalid --apply demo-key-intent \
-  --confirm fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210
+  --project 123456789 --service maps.example.invalid --apply "$ID" \
+  --confirm "$DIGEST"
 noko connector google-service keys.create --account demo-write --grant keys.create \
-  --status demo-key-intent
+  --status "$ID"
 ```
+
+
+### Stored workflow changes
+
+A native step records its operation, account and typed operands. For example,
+use the following value for the node's `native` field.
+
+```json
+{"op":"google-service.services.enable","account":"demo-write","project":"123456789","service":"maps.example.invalid"}
+```
+
+Keep the grant and approval outside the workflow definition. Register the
+workflow in the local catalog and use `noko workflow catalog show` to get
+its exact snapshot. Set `SNAPSHOT` to that value and `RUNSTORE` to a private
+run store. This example assumes a step named `enable` after a literal entry.
+
+```sh
+noko connector google-service services.enable --account demo-write --grant services.enable \
+  --plan --snapshot "$SNAPSHOT" --step enable
+```
+
+Review the returned target and set `ID` and `DIGEST` from this preview.
+Use a fresh run ID in that store.
+
+```sh
+noko workflow run --store "$RUNSTORE" --run-id 7 --catalog-snapshot "$SNAPSHOT" \
+  --authorize-launch --connector-grant google-service.services.enable@demo-write \
+  --connector-apply "$ID" --connector-confirm "$DIGEST"
+```
+
+After an interruption check the intent with `--status "$ID"` as above.
+Resume with the same run ID, grant and approval. The pinned snapshot stays
+with the run. Resuming cannot repeat a change that already started.
+Status can continue to check a saved operation after the preview expires.
+See the [embedded connector guide](../odin/guides/text/connector.md) for
+the exact resume command.

@@ -91,11 +91,10 @@ Catalog commands use `NOKO_CATALOG_CONFIG` and `NOKO_CATALOG_STORE`, or their
 `NOKO_CATALOG_PROJECT` or its `_FD` form. Run `noko workflow catalog --help`
 for the exact verbs.
 
-For durable model selection, the `claude` launch profile uses
-`claude-sonnet-5-6` at medium effort. Sonnet 5.6 is the model for new Claude
-profiles. Older 5.5 profile records are read-only evidence.
-`noko workflow model --help` prints the current choices. A selection never
-grants a launch.
+Use `noko workflow model --help` for the profile and model choices supported
+by the current build. `noko workflow model inspect --store "$ROOT" --run-id 7`
+shows the sealed selections and dispatch history. A selection never grants a
+launch. Supply the matching launch grant when resuming an active run.
 
 ### Loopback GraphQL modes
 
@@ -126,6 +125,8 @@ runtime generation or one service catalog read. Their sources are
 ### What root help lists
 
 Root `noko --help` renders the [operator registry](../../odin/operator/operator.odin).
+Its 159 earlier entries keep their positions. The next 22 describe [Google
+Service](../connectors.md#google-service) commands with exact operation grants.
 Alongside the other registered command families, it advertises the `--catalog`,
 `--runtime` (including `--events` and `--models`), `--generation`, `--control` and
 `--session-diff` hosts, `workflow continue`, the file server, `work serve`,
@@ -142,11 +143,10 @@ It does not prove that every subcommand routed by
 
 `noko help COMMAND` and `noko COMMAND --skill` print an embedded guide for each
 top-level command, and `noko model --help` and `noko workflow --help` print their
-whole grammar ([design](noko-help.md)). The code is written and type-checked but
-not yet built or tested. The guides describe this binary's commands. They do not
-restore the Rust skills of integrations that are not ported. `research`,
-`plugin`, `sandbox`, `mesh` and `gmail` still have no `--help` of their own, and
-`package`, `node`, `session` and `setup` lack it only for the bare word.
+whole grammar ([design](noko-help.md)). The [guide checks](../../tests/help_guides/check.py)
+exercise the built command, compare the guide index with the registered
+commands and test the failure cases. For a connector, inspect its guide and
+the specific operation's account and grant requirements.
 
 ### Offline checks and live access
 

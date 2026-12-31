@@ -190,13 +190,15 @@ The store is `HOME/.noko/nokoapp/credentials`. List the Google accounts with
 - `noko calendar` reads and changes Google Calendar with Calendar reader or
   writer access, according to the operation. See the [Calendar guide](noko-calendar.md).
 
-### Google Service (in progress)
+### Google Service
 
-`odin/connectors/google` handles shared OAuth, account selection and leases.
-The proposed `odin/connectors/googleservice` package would handle Google Cloud
-operations for the `google-service` family. Discovery lists read and write
-metadata for this family. The current checkout has no executable Google Service
-route. See the [proposed examples](../connectors.md#google-service-in-progress).
+The shared `odin/connectors/google` package manages Google accounts and
+leases. `odin/connectors/googleservice` implements the Cloud operations in
+`noko connector google-service --help`. Each request selects one account
+and names its exact operation grant. Changes need a five-minute plan and
+separate confirmation. Stored workflow previews also bind the snapshot
+and step. See [Google Service](../connectors.md#google-service) for the
+22 operations, role selection, examples and recovery after an interruption.
 
 ## S3 accounts
 
