@@ -150,6 +150,20 @@ class Boundary(Control):
         with patch.object(census, "_CENSUS_PLAN", census.Version("synthetic", "g" * 40)):
             self.assertEqual(census.inspect({}), census.Invalid("pinFormat", field="censusPlanRevision"))
 
+    def test_authority_pin_slots_preserve_distinct_historical_versions(self):
+        pins = census._PINS
+        self.assertEqual(len(pins), 41)
+        self.assertEqual(len({version for version, _, _ in pins}), 41)
+        self.assertEqual(pins[33][0], census._JOINS)
+        self.assertEqual(pins[34][0], census._CENSUS_ADDENDUM)
+        self.assertEqual(pins[35][0], census._CENSUS_PLAN)
+        self.assertEqual(pins[34][0].path, pins[35][0].path)
+        for first, second in ((9, 17), (10, 19), (12, 15), (15, 18)):
+            with self.subTest(first=first, second=second):
+                self.assertEqual(pins[first][0].path, pins[second][0].path)
+                self.assertNotEqual(pins[first][0].revision, pins[second][0].revision)
+                self.assertEqual(pins[first][1:], pins[second][1:])
+
 
 class PinnedControls(Control):
     directory = None
@@ -1169,6 +1183,120 @@ class PinnedControls(Control):
         self.rejects("workedSnapshot", census._first_ledger, cases, self.ledger,
                      self.spans, self.directed, self.layout, self.publication, self.first,
                      field="after", use=self.first.use, census_index=1222)
+
+    def test_additional_authority_blobs_are_required_at_the_public_boundary(self):
+        raw = _read_blobs(self.directory)
+        for position in range(35, 41):
+            version, _, _ = census._PINS[position]
+            data = raw[version]
+            impostor = census.Version(version.path, "0" * 40)
+            missing = {site: blob for site, blob in raw.items() if site != version}
+            for rule, candidate in (
+                ("blobMembership", missing),
+                ("missingBlob", {**missing, impostor: data}),
+                ("blobSize", {**raw, version: data[:-1]}),
+                ("blobDigest", {**raw, version: bytes([data[0] ^ 1]) + data[1:]}),
+            ):
+                with self.subTest(position=position, rule=rule):
+                    expected = census.Invalid(rule, position=None if rule == "blobMembership" else position)
+                    self.assertEqual(census.inspect(candidate), expected)
+
+    def test_ledger_authority_rejects_in_bounds_edits_and_reordered_sources(self):
+        raw = census._read_pins(_read_blobs(self.directory))
+        sources = self.ledger["sources"]
+        # modelRuns is frozen even when no first-ledger fact uses the clause.
+        position = 9
+        record = sources[position]
+        clauses = record["clauses"]
+        key = "modelRuns"
+        first, current, third, *rest = clauses
+        self.assertEqual(current["key"], key)
+        for edited, rule, field in (
+            ([first, {**current, "first": 71}, third, *rest], "spanAuthority", key),
+            ([first, {**current, "last": 75}, third, *rest], "spanAuthority", key),
+            ([first, {**current, "key": "modelLaunch"}, third, *rest], "spanAuthority", key),
+            ([first, third, current, *rest], "spanAuthority", key),
+            ([first, {**current, "last": True}, third, *rest], "spanBounds", None),
+            ([first, {**current, "key": first["key"]}, third, *rest], "spanBounds", None),
+        ):
+            candidate = [*sources[:position], {**record, "clauses": edited}, *sources[position + 1:]]
+            with self.subTest(edited=edited[1]):
+                self.rejects(rule, census._source_spans,
+                             {**self.ledger, "sources": candidate}, raw,
+                             position=position, field=field)
+        for edited in (clauses[:-1], [*clauses, clauses[-1]]):
+            candidate = [*sources[:position], {**record, "clauses": edited}, *sources[position + 1:]]
+            self.rejects("spanCount", census._source_spans,
+                         {**self.ledger, "sources": candidate}, raw, position=position)
+        reordered = list(sources)
+        reordered[9], reordered[17] = reordered[17], reordered[9]
+        self.rejects("sourceVersion", census._source_spans,
+                     {**self.ledger, "sources": reordered}, raw, position=9)
+        self.assertEqual(census._source_spans(self.ledger, raw), self.spans)
+        self.assertEqual(len(self.spans), 132)
+
+    def test_scoped_authority_checks_every_span_and_preserves_section_roles(self):
+        raw = census._read_pins(_read_blobs(self.directory))
+        scoped = census._scoped_source_spans(raw)
+        self.assertEqual(len(scoped), 53)
+        census._section_authorities(self.cases, self.spans, scoped)
+        # Change bytes inside a join-plan segment that has its own scope.
+        lines = raw[census._PLAN].splitlines(keepends=True)
+        lines[399] = bytes([lines[399][0] ^ 1]) + lines[399][1:]
+        self.rejects("spanDigest", census._scoped_source_spans,
+                     {**raw, census._PLAN: b"".join(lines)}, position=0, field="joinPlanControls")
+
+        for family, key, change in (
+            ("ceremony_matrix", "durable", {"lines": [98, 101]}),
+            ("head_matrix", "numeric", {"clause": "Existing admission and health"}),
+            ("head_matrix", "devices", {"lines": [88, 129]}),
+            ("installed_matrix", "installed", {"fileRevision": census._MODEL_CONTRACT}),
+            ("installed_matrix", "installed", {"reviewedRevision": census._EXTERNAL}),
+        ):
+            with self.subTest(family=family, key=key, change=change):
+                section = self.cases[family]
+                refs = section["references"]
+                candidate = {**section, "references": {**refs, key: {**refs[key], **change}}}
+                report = self.rejects("caseAuthority", census._section_authorities,
+                                      {**self.cases, family: candidate}, self.spans, scoped, field=key)
+                self.assertEqual(report.family, family)
+        # Identical hashes at two revisions do not make them interchangeable.
+        family = census._PUBLICATION
+        section = self.cases[family]
+        refs = section["references"]
+        key = "bindingMembership"
+        edited = list(refs[key])
+        edited[1] = census._MODEL_CONTRACT
+        candidate = {**section, "references": {**refs, key: edited}}
+        self.rejects("caseAuthority", census._section_authorities,
+                     {**self.cases, family: candidate}, self.spans, scoped, field=key)
+        family = census._CUSTODY
+        section = self.cases[family]
+        refs = section["references"]
+        key = "binding"
+        edited = {**refs["clauses"][key], "source": "Ssn"}
+        candidate = {**section, "references": {**refs, "clauses": {**refs["clauses"], key: edited}}}
+        self.rejects("caseAuthority", census._section_authorities,
+                     {**self.cases, family: candidate}, self.spans, scoped, field=key)
+
+    def test_source_pin_review_gap_keeps_its_designated_pointer_source(self):
+        gaps = self.ledger["gaps"]
+        gap = gaps[0]
+        self.assertEqual(gap["id"], "sourcePinReview")
+        altered = {**gap, "at": {**gap["at"], "source": census._CENSUS_PLAN.path}}
+        self.rejects("ledgerGap", census._ledger_gaps, self.cases,
+                     {**self.ledger, "gaps": [altered, *gaps[1:]]}, self.spans,
+                     self.directed, self.first.use, position=0, use=self.first.use)
+
+    def test_ledger_authority_rejects_a_local_pointer_used_as_cut_input(self):
+        cuts = self.history["cuts"]
+        cut = cuts[0]
+        local = cut["local"]["pointer"]
+        self.assertEqual(local["source"], cut["input"]["source"])
+        self.assertNotEqual(local["path"], cut["input"]["path"])
+        altered = {**self.history, "cuts": [{**cut, "input": local}, *cuts[1:]]}
+        self.rejects("ledgerCut", census._ledger_cuts, altered, self.first, self.spans,
+                     self.directed, position=0, field="input", use=self.first.use)
 
 
 if __name__ == "__main__":
