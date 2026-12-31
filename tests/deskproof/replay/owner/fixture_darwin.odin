@@ -4,8 +4,6 @@ package owner
 import "core:mem"
 import "core:sync"
 import "core:sys/posix"
-import "core:thread"
-import "core:time"
 import app "../../../../odin/appservice"
 import approot "../../../../odin/approot"
 import lc "../../../../odin/localconfig"
@@ -23,28 +21,22 @@ Fixture :: struct {
 	allocator: mem.Allocator,
 	run: posix.FD,
 	owner: ^app.Desktop_Owner,
-	worker: ^thread.Thread,
-	turn: app.Signal,
-	parked: bool,
+	physical: bool,
 	lock, epoch, who, challenge: u64,
-	lock_pin: app.Desktop_Pin,
-	stamp: Stamp, // last live selection, also retained across stop and crash
+	lock_pins: [2]app.Desktop_Pin,
+	identities: [2]Identity,
+	stamp: Stamp, // last selection, retained across stop and crash
 	frozen_image, submitted_image: Image,
-	frozen: Request,
-	frozen_present, reply_read: bool,
-	expire_at, request_deadline: i64,
+	request_deadline: i64,
 	submitted_at: u64,
-	rotation: Rotation,
+	expired, fault, retired: bool,
 }
 
 @(private)
-Rotation :: struct {
-	input: Request,
-	before: Stamp,
-	ready_before: Stamp,
-	ready_after: Stamp,
-	pending: Request,
-	valid: bool,
+Identity :: struct {
+	owner, incarnation: [32]u8,
+	root: app.Desktop_Pin,
+	who: u64,
 }
 
 @(private)
@@ -89,77 +81,69 @@ setup_profiles :: proc(s: Site, f: ^Fixture, buf: ^[approot.MAX_PATH]u8) -> bool
 }
 
 @(private)
-worker_main :: proc(f: ^Fixture) {
-	service := app.desktop_owner_service(f.owner)
-	_ = service.run(service.data, &f.turn)
-}
-
-@(private)
-start_worker :: proc(s: Site, f: ^Fixture) -> bool {
-	f.turn = {}
-	sync.mutex_lock(&f.owner.selection)
-	f.parked = true
-	// lifetime: replay owns f, its owner and the signal until close_owner joins.
-	f.worker = thread.create_and_start_with_poly_data(f, worker_main)
-	return f.worker != nil || fail(s, "service.start", "owned worker", nil)
-}
-
-@(private)
-pulse :: proc(s: Site, f: ^Fixture) -> bool {
-	if f.worker == nil || !f.parked || app.signal_stopped(&f.turn) {
-		return fail(s, "service.turn", "live parked worker", "unavailable")
-	}
-	// The service consumes this notification only after its production poll.
-	app.signal_notify(&f.turn)
-	sync.mutex_unlock(&f.owner.selection)
-	f.parked = false
-	deadline := time.tick_add(time.tick_now(), 2 * time.Second)
-	completed := false
-	for time.tick_now()._nsec < deadline._nsec {
-		{
-			sync.mutex_lock(&f.turn.mutex)
-			defer sync.mutex_unlock(&f.turn.mutex)
-			completed = !f.turn.notified || f.turn.stopped
-		}
-		if completed {break}
-		time.sleep(time.Millisecond)
-	}
-	sync.mutex_lock(&f.owner.selection)
-	f.parked = true
-	return completed || fail(s, "service.poll", "completed production poll", "timed out")
-}
-
-@(private)
-join_worker :: proc(f: ^Fixture) {
-	if f.worker != nil {app.signal_stop(&f.turn)}
-	if f.parked {
-		sync.mutex_unlock(&f.owner.selection)
-		f.parked = false
-	}
-	if f.worker != nil {
-		thread.destroy(f.worker)
-		f.worker = nil
-	}
-}
-
-@(private)
 close_owner :: proc(s: Site, f: ^Fixture) -> bool {
+	if f.owner == nil {return true}
+	sync.mutex_lock(&f.owner.selection)
+	f.fault = f.owner.fault
+	sync.mutex_unlock(&f.owner.selection)
 	app.desktop_owner_stop(f.owner)
-	join_worker(f)
-	want_closed := f.owner == nil || !f.owner.fault
-	ok := app.desktop_owner_close(f.owner)
+	fds := [3]posix.FD{f.owner.app, f.owner.dir, f.owner.lock}
+	bound: [3]posix.stat_t
+	ok := true
+	for fd, i in fds {
+		if fd >= 0 && !same(s, "owner.descriptor_bound", posix.result.OK, posix.fstat(fd, &bound[i])) {ok = false}
+	}
+	closed := app.desktop_owner_close(f.owner)
 	f.owner = nil
-	return same(s, "owner.close", want_closed, ok)
+	ok = same(s, "owner.close", !f.fault, closed) && ok
+	for fd, i in fds {
+		if fd < 0 {continue}
+		st: posix.stat_t
+		status := posix.fstat(fd, &st)
+		// A concurrent, unrelated test can reuse a descriptor number.
+		released := posix.errno() == .EBADF if status != .OK else
+			st.st_dev != bound[i].st_dev || st.st_ino != bound[i].st_ino
+		if !same(s, "owner.descriptor_released", true, released) {ok = false}
+	}
+	return ok
 }
 
 @(private)
 lock_stat :: proc(dir: posix.FD, name: cstring) -> (app.Desktop_Pin, bool) {
 	st: posix.stat_t
 	if posix.fstatat(dir, name, &st, {.SYMLINK_NOFOLLOW}) != .OK ||
-	   u32(transmute(posix._mode_t)st.st_mode) != 0o100600 {
+	   !private_record_meta(&st) {
 		return {}, false
 	}
 	return {u64(st.st_dev), u64(st.st_ino)}, true
+}
+
+@(private)
+prepare_initial_probe :: proc(s: Site, f: ^Fixture) -> bool {
+	if f.run >= 0 {return true}
+	app_fd, status := approot.open(f.home, .App, true)
+	if !same(s, "probe.app", approot.Status.Ready, status) {return false}
+	mode := transmute(posix.mode_t)u16(0o700)
+	made := posix.mkdirat(posix.FD(app_fd), "run", mode) == .OK
+	run: posix.FD = -1
+	if made && posix.fchmodat(posix.FD(app_fd), "run", mode, {.SYMLINK_NOFOLLOW}) == .OK {
+		run = posix.openat(posix.FD(app_fd), "run", {.DIRECTORY, .CLOEXEC, .NOFOLLOW})
+	}
+	app_closed := posix.close(posix.FD(app_fd))
+	f.run = run
+	if !same(s, "probe.app.close", posix.result.OK, app_closed) ||
+	   !same(s, "probe.run", true, run >= 0) {return false}
+	fd := posix.openat(run, "app.lock", {.RDWR, .CREAT, .EXCL, .CLOEXEC, .NOFOLLOW},
+		transmute(posix.mode_t)u16(0o600))
+	if fd < 0 {return fail(s, "probe.lock.create", "private lock", posix.errno())}
+	mode_set := posix.fchmod(fd, transmute(posix.mode_t)u16(0o600)) == .OK
+	closed := posix.close(fd)
+	pin, pinned := lock_stat(run, "app.lock")
+	if !same(s, "probe.lock.mode", true, mode_set && pinned) ||
+	   !same(s, "probe.lock.close", posix.result.OK, closed) ||
+	   !same(s, "probe.run.sync", true, sync_file(run)) {return false}
+	f.lock_pins[0] = pin
+	return true
 }
 
 @(private)
@@ -177,31 +161,67 @@ contender_held :: proc(s: Site, f: ^Fixture) -> (bool, bool) {
 @(private)
 elect :: proc(s: Site, f: ^Fixture, who: u64) -> (result: Result, success: bool) {
 	if f.owner != nil {
-		// The model's Held is nonblocking lock contention. The full Open call
-		// would instead wait for a client reply for up to five seconds.
 		held := contender_held(s, f) or_return
-		if !same(s, "lock.contender.held", true, held) {return .Refused, false}
-		return .Held, true
+		return .Held, same(s, "lock.contender.held", true, held)
 	}
-	owner, election := app.desktop_owner_open(f.home, f.allocator)
-	f.owner = owner
-	if election != .Elected || owner == nil {return .Refused, true}
-	resources, ok := app.desktop_owner_resources(owner)
-	if !same(s, "owner.resources", true, ok) {return .Refused, false}
+	if f.epoch == u64(len(f.identities)) {
+		if !f.physical {
+			return .Held, true // The abstract history's separate finite bound.
+		}
+		return .HistoryLimit, true
+	}
+	before: [4]Snapshot
+	if f.run >= 0 {before = snapshot_names(s, f.run) or_return}
+	o, election := app.desktop_owner_open(f.home, f.allocator)
+	f.owner = o
+	if election != .Elected || o == nil {
+		if !same(s, "owner.refusal", app.Desktop_Election.Refused, election) ||
+		   !same(s, "owner.refusal.no_owner", true, o == nil) {return {}, false}
+		after := snapshot_names(s, f.run) or_return
+		if !same(s, "owner.refusal.names_preserved", true, before == after) {return {}, false}
+		pin, pinned := lock_stat(f.run, "app.lock")
+		record := packet_record(before[0].image)
+		bad_pin := f.epoch > 0 && before[0].status == .Present &&
+			(record.lock != pin || record.stamp.root != f.identities[f.epoch - 1].root)
+		if !same(s, "owner.refusal.prior_pin", true, pinned && bad_pin) {return {}, false}
+		held := contender_held(s, f) or_return
+		if !same(s, "owner.refusal.lock_released", false, held) {return {}, false}
+		if !f.physical {
+			return {}, fail(s, "owner.abstract_election", "original abstract acquisition",
+				"native election refuses a prior READY with mismatched pins")
+		}
+		return .Refused, true
+	}
+	resources, ok := app.desktop_owner_resources(o)
+	if !same(s, "owner.resources", true, ok) {return {}, false}
 	if f.run < 0 {
 		f.run = posix.dup(posix.FD(resources.run_fd))
-		if f.run < 0 {return .Refused, fail(s, "run.dup", "private run descriptor", posix.errno())}
+		if f.run < 0 {return {}, fail(s, "run.dup", "private run descriptor", posix.errno())}
 	}
 	pin, pinned := lock_stat(f.run, "app.lock")
-	if !same(s, "lock.stat", true, pinned) || !same(s, "lock.owner_pin", pin, owner.lock_pin) ||
-	   !same(s, "owner.incarnation", resources.incarnation, owner.incarnation) {return .Refused, false}
-	if f.lock_pin != {} && !same(s, "lock.identity", f.lock_pin, pin) {return .Refused, false}
-	f.lock_pin = pin
+	slot := &f.lock_pins[f.lock - 1]
+	if !same(s, "lock.stat", true, pinned) ||
+	   !same(s, "lock.owner_pin", true, pin == o.lock_pin) ||
+	   !same(s, "owner.incarnation", true, resources.incarnation == o.incarnation && o.incarnation != {}) ||
+	   !same(s, "owner.identity", true, o.owner_id != {}) ||
+	   !same(s, "lock.identity", true, slot^ == {} || slot^ == pin) {return {}, false}
+	after := snapshot_names(s, f.run) or_return
+	for i in 0 ..< 3 {
+		if !same(s, "owner.election.retired", File_Status.Missing, after[i].status) {return {}, false}
+	}
+	if !same(s, "owner.election.open_preserved", true, after[3] == before[3]) {return {}, false}
+	for i in 0 ..< int(f.epoch) {
+		prior := f.identities[i]
+		if !same(s, "owner.election.fresh_identity", true,
+			o.owner_id != prior.owner && o.incarnation != prior.incarnation) {return {}, false}
+	}
+	slot^ = pin
+	f.identities[f.epoch] = {o.owner_id, o.incarnation, o.pin, who}
 	f.who = who
 	f.epoch += 1
 	f.challenge = 1
-	f.reply_read = false
-	return .Elected, start_worker(s, f)
+	f.fault, f.retired = false, false
+	return .Elected, true
 }
 
 @(private)
@@ -219,10 +239,10 @@ replace_lock :: proc(s: Site, f: ^Fixture) -> bool {
 	if !same(s, "lock.replace.mode", posix.result.OK, mode) ||
 	   !same(s, "lock.replace.close", posix.result.OK, closed) {return false}
 	pin, pinned := lock_stat(f.run, "app.lock")
-	if !pinned || pin == f.lock_pin {return fail(s, "lock.replace.inode", "new lock identity", pin)}
-	f.lock_pin = pin
-	f.lock += 1
-	return true
+	if !pinned || pin == f.lock_pins[0] {return fail(s, "lock.replace.inode", "new lock identity", pin)}
+	f.lock_pins[1] = pin
+	f.lock = 2
+	return same(s, "lock.replace.sync", true, sync_file(f.run))
 }
 
 @(private)
@@ -248,14 +268,8 @@ select_profile :: proc(s: Site, f: ^Fixture, arg: int) -> (result: Result, succe
 	if f.owner == nil {return .Refused, true}
 	stamp := app.desktop_owner_observe(f.owner)
 	change := Select{path = f.profiles, name = "default" if arg == 1 else "other"}
-	// Let the public selection APIs own their selection lock. The worker's
-	// turn remains asynchronous, so park it before reading the new custody.
-	sync.mutex_unlock(&f.owner.selection)
-	f.parked = false
 	validated := app.desktop_owner_select(f.owner, stamp, nil, selection_callback)
 	changed := validated && app.desktop_owner_change(f.owner, &change, switch_profile)
-	sync.mutex_lock(&f.owner.selection)
-	f.parked = true
 	if !changed {return .Refused, true}
 	if !same(s, "select.callback.count", 1, change.calls) ||
 	   !same(s, "select.catalog", lc.Catalog_Reason.None, change.reason) {return .Refused, false}

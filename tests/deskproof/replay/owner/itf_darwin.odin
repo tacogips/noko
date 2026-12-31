@@ -125,11 +125,29 @@ check_trace :: proc(path: string, allocator: mem.Allocator) -> bool {
 	states := make([]State, len(items), allocator) or_else nil
 	if states == nil {return fail(s, "trace.states", "allocated states", "allocation failed")}
 	defer delete(states, allocator)
+	physical := decode_rows(s, items, states) or_return
+	return replay(path, states, physical, allocator)
+}
+
+
+// Quint encodes the choice of initial action in s.physical because both
+// initializers emit last.op = "init". Treat only the initial marker as input.
+@(private)
+decode_rows :: proc(s: Site, items: json.Array, states: []State) -> (physical: bool, success: bool) {
+	s := s
 	for item, i in items {
 		s.step = i
 		states[i] = decode_state(s, item) or_return
+		if i == 0 {physical = states[i].post.physical}
+		if !same(s, "s.physical", physical, states[i].post.physical) {return false, false}
+		#partial switch states[i].input.op {
+		case .probeLock, .renameOpen, .readProcess, .takeAck, .publishAck, .shutdown:
+			if !physical {return false, fail(s, "last.op", "physical history", states[i].input.op)}
+		case .reply:
+			if physical {return false, fail(s, "last.op", "abstract history", states[i].input.op)}
+		}
 	}
-	return replay(path, states, allocator)
+	return physical, true
 }
 
 
@@ -164,23 +182,24 @@ Request :: struct {
 
 @(private)
 Projection :: struct {
-	stamp, ready: Stamp,
-	frozen, wire, claimed, pending, accepted, reply: Request,
+	stamp, ready, ready_bytes: Stamp,
+	frozen, wire, claimed, pending, accepted, reply, ack, process_bytes: Request,
 	host_attached: bool,
 	submitted_at: u64,
-	expired, accepting: bool,
+	expired, accepting, physical, fault, retired, decoded: bool,
 }
 
 @(private)
 Op :: enum {
-	init, lock, hostAttach, ready, freeze, submit, consume, rotate,
-	deliver, reply, read, select, generationBoundary, expire, stop, crash, replaceLock,
+	init, lock, probeLock, hostAttach, ready, freeze, submit, renameOpen, readProcess, consume, rotate,
+	deliver, takeAck, publishAck, reply, read, select, generationBoundary, expire, stop, crash, replaceLock, shutdown,
 }
 
 @(private)
 Result :: enum {
 	None, Elected, Held, HostAttached, Detached, Ready, Refused, Frozen, Submitted,
 	Claimed, Pending, Delivered, Replied, Attached, Invalidated, Selected, Max, Cut,
+	HistoryLimit, Acquired, Contended, Renamed, Read, InFlight, Fault, Waiting, Retired,
 }
 
 @(private)
@@ -241,23 +260,23 @@ decode_state :: proc(s: Site, v: json.Value) -> (decoded: State, ok: bool) {
 	}
 	valid := false
 	switch op {
-	case .init, .freeze, .reply, .generationBoundary, .expire, .stop, .crash, .replaceLock:
+	case .init, .freeze, .takeAck, .reply, .generationBoundary, .expire, .stop, .crash, .replaceLock:
 		valid = arg == 0
-	case .lock, .read, .select:
+	case .lock, .probeLock, .read, .select:
 		valid = arg == 1 || arg == 2
 	case .ready:
 		valid = arg >= -2 && arg <= 2 && arg != 0
-	case .hostAttach, .rotate, .deliver:
+	case .hostAttach, .rotate, .deliver, .publishAck, .shutdown:
 		valid = arg == 0 || arg == 1
 	case .submit:
 		valid = arg >= 0 && arg <= 3
-	case .consume:
-		valid = arg >= 0 && arg <= 2
+	case .renameOpen, .readProcess, .consume:
+		valid = arg >= 1 && arg <= 2
 	}
 	if !valid || ((op == .init) != (s.step == 0)) {
 		return {}, fail(s, "last.op/arg", "operation and argument in the owner domain", Input{op, arg})
 	}
-	p := object(s, "s", o["s"], 12) or_return
+	p := object(s, "s", o["s"], 19) or_return
 	return {
 		input = {op, arg},
 		effect = {
@@ -269,6 +288,7 @@ decode_state :: proc(s: Site, v: json.Value) -> (decoded: State, ok: bool) {
 		post = {
 			stamp = decode_stamp(s, "s.stamp", p["stamp"]) or_return,
 			ready = decode_stamp(s, "s.ready", p["ready"]) or_return,
+			ready_bytes = decode_stamp(s, "s.readyBytes", p["readyBytes"]) or_return,
 			frozen = decode_request(s, "s.frozen", p["frozen"]) or_return,
 			wire = decode_request(s, "s.wire", p["wire"]) or_return,
 			claimed = decode_request(s, "s.claimed", p["claimed"]) or_return,
@@ -279,6 +299,12 @@ decode_state :: proc(s: Site, v: json.Value) -> (decoded: State, ok: bool) {
 			submitted_at = natural(s, p, "submittedAt", 2) or_return,
 			expired = boolean(s, p, "expired") or_return,
 			accepting = boolean(s, p, "accepting") or_return,
+			physical = boolean(s, p, "physical") or_return,
+			ack = decode_request(s, "s.ack", p["ack"]) or_return,
+			fault = boolean(s, p, "fault") or_return,
+			retired = boolean(s, p, "retired") or_return,
+			process_bytes = decode_request(s, "s.processBytes", p["processBytes"]) or_return,
+			decoded = boolean(s, p, "decoded") or_return,
 		},
 	}, true
 }
@@ -301,5 +327,12 @@ compare :: proc(s: Site, row: State, effect: Effect, p: Projection) -> bool {
 	       same(s, "s.hostAttached", w.host_attached, p.host_attached) &&
 	       same(s, "s.submittedAt", w.submitted_at, p.submitted_at) &&
 	       same(s, "s.expired", w.expired, p.expired) &&
-	       same(s, "s.accepting", w.accepting, p.accepting)
+	       same(s, "s.accepting", w.accepting, p.accepting) &&
+	       same(s, "s.physical", w.physical, p.physical) &&
+	       same(s, "s.readyBytes", w.ready_bytes, p.ready_bytes) &&
+	       same(s, "s.ack", w.ack, p.ack) &&
+	       same(s, "s.fault", w.fault, p.fault) &&
+	       same(s, "s.retired", w.retired, p.retired) &&
+	       same(s, "s.processBytes", w.process_bytes, p.process_bytes) &&
+	       same(s, "s.decoded", w.decoded, p.decoded)
 }

@@ -12,27 +12,64 @@ Native_Record :: type_of(app.Desktop_Owner{}.ready)
 Image :: [250]u8
 
 @(private)
-File_Status :: enum {Missing, Present, Invalid}
+File_Status :: enum {Missing, Present, Unsafe, Short, Oversized, IO, Changed}
 
 @(private)
 read_image :: proc(dir: posix.FD, name: cstring) -> (Image, File_Status) {
-	if dir < 0 {return {}, .Missing}
+	file := read_snapshot(dir, name)
+	return file.image, file.status
+}
+
+@(private)
+read_snapshot :: proc(dir: posix.FD, name: cstring) -> Snapshot {
+	if dir < 0 {return {status = .Missing}}
 	fd := posix.openat(dir, name, {.CLOEXEC, .NONBLOCK, .NOFOLLOW})
-	if fd < 0 {return {}, .Missing if posix.errno() == .ENOENT else .Invalid}
+	if fd < 0 {
+		if posix.errno() == .ENOENT {return {status = .Missing}}
+		if posix.errno() == .ELOOP {return {status = .Unsafe}}
+		return {status = .IO}
+	}
+	status := File_Status.Present
 	st: posix.stat_t
-	ok := posix.fstat(fd, &st) == .OK && u32(transmute(posix._mode_t)st.st_mode) == 0o100600 &&
-	      st.st_uid == posix.geteuid() && st.st_nlink == 1 && st.st_size == len(Image)
+	if posix.fstat(fd, &st) != .OK {
+		status = .IO
+	} else if !private_record_meta(&st) {
+		status = .Unsafe
+	} else if st.st_size < len(Image) {
+		status = .Short
+	} else if st.st_size > len(Image) {
+		status = .Oversized
+	}
 	image: Image
 	n := 0
 	for _ in 0 ..< len(image) + 32 {
-		if !ok || n == len(image) {break}
+		if status != .Present || n == len(image) {break}
 		got := posix.read(fd, raw_data(image[n:]), uint(len(image) - n))
 		if got > 0 {n += int(got)}
-		else if got == 0 || posix.errno() != .EINTR {break}
+		else if got == 0 {status = .Short}
+		else if posix.errno() != .EINTR {status = .IO}
 	}
-	closed := posix.close(fd) == .OK
-	if !ok || !closed || n != len(image) {return {}, .Invalid}
-	return image, .Present
+	if status == .Present {
+		after, named: posix.stat_t
+		if n != len(image) || posix.fstat(fd, &after) != .OK {
+			status = .IO
+		} else if posix.fstatat(dir, name, &named, {.SYMLINK_NOFOLLOW}) != .OK ||
+		   !private_record_meta(&after) || !private_record_meta(&named) ||
+		   st.st_dev != named.st_dev || st.st_ino != named.st_ino ||
+		   st.st_size != after.st_size || st.st_ctim != after.st_ctim || st.st_mtim != after.st_mtim ||
+		   after.st_size != named.st_size || after.st_ctim != named.st_ctim || after.st_mtim != named.st_mtim {
+			status = .Changed
+		}
+	}
+	if posix.close(fd) != .OK {return {status = .IO}}
+	if status != .Present {return {status = status}}
+	return {image, .Present, {u64(st.st_dev), u64(st.st_ino)}}
+}
+
+@(private)
+private_record_meta :: proc(st: ^posix.stat_t) -> bool {
+	return u32(transmute(posix._mode_t)st.st_mode) == 0o100600 &&
+	       st.st_uid == posix.geteuid() && st.st_nlink == 1
 }
 
 @(private)
@@ -76,9 +113,9 @@ packet_record :: proc(image: Image) -> Native_Record {
 }
 
 @(private)
-write_open :: proc(dir: posix.FD, image: Image) -> bool {
+write_image :: proc(dir: posix.FD, name: cstring, image: Image) -> bool {
 	packet := image
-	fd := posix.openat(dir, "app.open", {.WRONLY, .CREAT, .EXCL, .CLOEXEC, .NOFOLLOW},
+	fd := posix.openat(dir, name, {.WRONLY, .CREAT, .EXCL, .CLOEXEC, .NOFOLLOW},
 		transmute(posix.mode_t)u16(0o600))
 	if fd < 0 {return false}
 	ok := posix.fchmod(fd, transmute(posix.mode_t)u16(0o600)) == .OK
@@ -89,7 +126,48 @@ write_open :: proc(dir: posix.FD, image: Image) -> bool {
 		if written > 0 {n += int(written)}
 		else if written == 0 || posix.errno() != .EINTR {break}
 	}
-	synced := posix.fsync(fd) == .OK
+	synced := sync_file(fd)
 	closed := posix.close(fd) == .OK
-	return ok && synced && closed && n == len(packet) && posix.fsync(dir) == .OK
+	return ok && synced && closed && n == len(packet) && sync_file(dir)
+}
+
+@(private)
+Snapshot :: struct {image: Image, status: File_Status, pin: app.Desktop_Pin}
+
+@(private)
+snapshot_names :: proc(s: Site, dir: posix.FD) -> (files: [4]Snapshot, success: bool) {
+	kinds := [4]byte{1, 2, 3, 2}
+	for name, i in ([4]cstring{"app.ready", "app.processing", "app.reply", "app.open"}) {
+		file := read_snapshot(dir, name)
+		image, status := file.image, file.status
+		kind := kinds[i]
+		if status != .Missing && status != .Present {
+			return {}, fail(s, string(name), "missing or stable private record", status)
+		}
+		if status == .Present && !valid_record(image, kind) {
+			return {}, fail(s, string(name), "valid record", "malformed record")
+		}
+		files[i] = file
+	}
+	return files, true
+}
+
+@(private)
+valid_record :: proc(image: Image, kind: byte) -> bool {
+	image := image
+	if !matches_kind(&image, kind) || image[249] > 1 {return false}
+	r := packet_record(image)
+	if !app.desktop_stamp_valid(r.stamp) || r.incarnation == {} ||
+	   r.challenge == {} || r.lock.inode == 0 {return false}
+	if kind == 1 {return r.nonce == {} && r.expiry == 0}
+	return r.nonce != {} && r.expiry > 0
+}
+
+@(private)
+sync_file :: proc(fd: posix.FD) -> bool {
+	for _ in 0 ..< 32 {
+		if posix.fsync(fd) == .OK {return true}
+		if posix.errno() != .EINTR {break}
+	}
+	return false
 }
