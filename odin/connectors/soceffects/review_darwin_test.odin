@@ -40,6 +40,8 @@ with_claim_directory :: proc(t: ^testing.T, use: proc(^testing.T, posix.FD)) {
 	dir := posix.open(name, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
 	if !testing.expect(t, dir >= 0) {return}
 	defer testing.expect(t, posix.close(dir) == .OK)
+	// The intent store requires a 0700 directory regardless of the caller's umask.
+	if !testing.expect(t, posix.fchmod(dir, transmute(posix.mode_t)u16(0o700)) == .OK) {return}
 	use(t, dir)
 }
 
