@@ -42,4 +42,18 @@ reader_probe_installs_and_binds_reader_policy :: proc(t: ^testing.T) {
 	defer sa.binding_destroy(&refused)
 	testing.expect_value(t, denied, auth.Status.Conflict)
 	testing.expect(t, !refused.valid)
+
+	filtered_right := sa.Right{17, "stream.filtered"}
+	filtered_need := sa.Need{profile = .X_Reader, origin = .X, credential = .Bearer, account = "xr",
+		right = filtered_right, grant = filtered_right, limits = {response_bytes = 1024*1024*1024, requests = 10, seconds = 8}}
+	filtered, filtered_status := sa.bind(&env, filtered_need, a)
+	defer sa.binding_destroy(&filtered)
+	if !testing.expect_value(t, filtered_status, auth.Status.Ok) {return}
+	testing.expect(t, filtered.valid)
+
+	filtered_need.account = "other-reader"
+	missing, missing_status := sa.bind(&env, filtered_need, a)
+	defer sa.binding_destroy(&missing)
+	testing.expect_value(t, missing_status, auth.Status.Absent)
+	testing.expect(t, !missing.valid)
 }

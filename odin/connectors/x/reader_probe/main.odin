@@ -41,7 +41,7 @@ setup :: proc(env: ^sa.Env) -> auth.Status {
 	// The policy codec requires canonical name order, independent of operation ID.
 	rights := [?]sa.Right{
 		{1, "account_me"}, {4, "following_timeline"}, {2, "posts"}, {3, "search_posts"},
-		{16, "stream.sample"}, {17, "stream.filtered"},
+		{17, "stream.filtered"}, {16, "stream.sample"},
 	}
 	// Empty for the coordinate-free operations, then the exact posts (42,43)
 	// and search ("a b") selectors in lexicographic order.
