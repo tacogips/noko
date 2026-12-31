@@ -47,6 +47,46 @@ native_service_seal :: proc(s: ^Session, prior: [32]u8) -> [32]u8 {
 		}
 		for field in g.storage_grants {catalog_launch_hash_text(&h, field)}
 		catalog_launch_hash_number(&h, u64(g.paid))
+	case Docs_Grant:
+		catalog_launch_hash_text(&h, "noko-native-docs-grant-1")
+		catalog_launch_hash_number(&h, u64(g.operation))
+		for field in ([4]string{g.account, g.apply, g.confirm, g.read_grant}) {
+			catalog_launch_hash_text(&h, field)
+		}
+		catalog_launch_hash_number(&h, u64(g.has_read))
+	case Sheets_Grant:
+		catalog_launch_hash_text(&h, "noko-native-sheets-grant-1")
+		catalog_launch_hash_number(&h, u64(g.operation))
+		for field in ([4]string{g.account, g.apply, g.confirm, g.read_grant}) {
+			catalog_launch_hash_text(&h, field)
+		}
+		catalog_launch_hash_number(&h, u64(g.has_read))
+	case Drive_Grant:
+		catalog_launch_hash_text(&h, "noko-native-drive-grant-1")
+		catalog_launch_hash_number(&h, u64(g.operation))
+		for field in ([6]string{g.account, g.apply, g.confirm, g.read_grant, g.create_grant, g.overwrite_grant}) {
+			catalog_launch_hash_text(&h, field)
+		}
+		catalog_launch_hash_number(&h, u64(g.has_read))
+		catalog_launch_hash_number(&h, u64(g.has_create))
+		catalog_launch_hash_number(&h, u64(g.has_overwrite))
+	case Calendar_Grant:
+		catalog_launch_hash_text(&h, "noko-native-calendar-grant-1")
+		catalog_launch_hash_number(&h, u64(g.operation))
+		for field in ([3]string{g.account, g.apply, g.confirm}) {
+			catalog_launch_hash_text(&h, field)
+		}
+	case Gmail_Action_Grant:
+		catalog_launch_hash_text(&h, "noko-native-gmail-action-grant-1")
+		catalog_launch_hash_number(&h, u64(g.operation))
+		for field in ([6]string{g.account, g.apply, g.confirm, g.create_grant, g.reader_grant, g.target}) {
+			catalog_launch_hash_text(&h, field)
+		}
+		catalog_launch_hash_number(&h, u64(g.has_create))
+		catalog_launch_hash_number(&h, u64(g.has_reader))
+		catalog_launch_hash_number(&h, u64(g.has_target))
+		catalog_launch_hash_number(&h, u64(g.store_read))
+		catalog_launch_hash_number(&h, u64(g.allowance))
 	}
 	preview := s.native_service.preview
 	legacy := prior

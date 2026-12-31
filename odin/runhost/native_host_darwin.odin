@@ -195,6 +195,7 @@ native_work :: proc(ctx: rawptr, job: ^fr.Job) {
 			live_ctx = slot, live = native_job_live, active = native_job_active, cancel = &slot.cancel, connector = slot.connector,
 		}
 		if is_service {
+			dispatch.service_binding = slot.identity
 			boundary := slot.adapter.services
 			n, result = boundary.run(boundary.ctx, &dispatch, dst[:], context.allocator)
 		} else {

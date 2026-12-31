@@ -63,10 +63,15 @@ native_service_preview :: proc(plan: ^fpl.Plan, coord: Catalog_Coord, index: fpl
 
 @(private)
 native_service_view :: proc(op: fpl.Native_Op, view: fpl.Native_View) -> bool {
-	switch _ in view {
+	switch scoped in view {
 	case fpl.Wrike_View: return op == .Wrike
 	case fpl.Resend_View: return op == .Resend
 	case fpl.DocumentOCR_View: return op == .DocumentOCR
+	case fpl.Docs_View: return op == .Docs && fpl.docs_view_valid(scoped)
+	case fpl.Sheets_View: return op == .Sheets && fpl.sheets_view_valid(scoped)
+	case fpl.Drive_View: return op == .Drive && fpl.drive_view_valid(scoped)
+	case fpl.Calendar_View: return op == .Calendar && fpl.calendar_view_valid(scoped)
+	case fpl.Gmail_Action_View: return op == .Gmail_Action && fpl.gmail_action_view_valid(scoped)
 	case fpl.Public_Search_View, fpl.Public_Page_View, fpl.Home_View, fpl.Google_Service_View, fpl.Gmail_View:
 		return false
 	}

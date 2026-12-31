@@ -65,7 +65,8 @@ public_workflow_identity :: proc(ctx: rawptr, op: fp.Native_Op, view: fp.Native_
 	if cfg == nil {return {}, false}
 	if fp.gmail_operation(op) || fp.native_service_operation(op) {return {}, false}
 	switch _ in view {
-	case fp.Wrike_View, fp.Resend_View, fp.DocumentOCR_View, fp.Gmail_View: return {}, false
+	case fp.Wrike_View, fp.Resend_View, fp.DocumentOCR_View, fp.Gmail_View,
+	     fp.Docs_View, fp.Sheets_View, fp.Drive_View, fp.Calendar_View, fp.Gmail_Action_View: return {}, false
 	case fp.Public_Search_View, fp.Public_Page_View, fp.Home_View, fp.Google_Service_View:
 	}
 	if _, typed := view.(fp.Google_Service_View); typed {
@@ -143,7 +144,8 @@ public_workflow_run :: proc(ctx: rawptr, job: ^rh.Native_Dispatch, out: []u8, a:
 	n: int
 	code: public.Result
 	switch view in job.view {
-	case fp.Gmail_View, fp.Wrike_View, fp.Resend_View, fp.DocumentOCR_View:
+	case fp.Gmail_View, fp.Wrike_View, fp.Resend_View, fp.DocumentOCR_View,
+	     fp.Docs_View, fp.Sheets_View, fp.Drive_View, fp.Calendar_View, fp.Gmail_Action_View:
 		return 0, .Refused
 	case fp.Google_Service_View:
 		if cfg == nil || cfg.connector.run == nil {return 0, .Refused}

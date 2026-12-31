@@ -62,6 +62,14 @@ register_gmail_connector_cli :: proc "contextless" () {
 	connector_cli_add({"gmail", connector_gmail_help, connector_gmail_run})
 }
 
+@(init)
+register_productivity_connector_cli :: proc "contextless" () {
+	connector_cli_add({"docs", docs_workflow_help, docs_workflow_run_cli})
+	connector_cli_add({"sheets", sheets_workflow_help, sheets_workflow_run_cli})
+	connector_cli_add({"drive", drive_workflow_help, drive_workflow_run_cli})
+	connector_cli_add({"calendar", calendar_workflow_help, calendar_workflow_run_cli})
+}
+
 @(private)
 connector_family_help :: proc(args: []string) -> (int, bool) {
 	if len(args) == 0 || connector_cli_invalid {return 0, false}

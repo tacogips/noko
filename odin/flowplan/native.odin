@@ -3,10 +3,10 @@ package flowplan
 import ocr "../connectors/documentocr/spec"
 
 // Stable tags shared by the compiler and the explicitly installed host adapter.
-Native_Op :: enum u8 {Invalid, Public_Search, Public_Page, Home_State, Home_States, Home_Config, Home_Service, Google_Service, Gmail_Collect, Gmail_Resume, Gmail_Draft_Create, Wrike, Resend, DocumentOCR}
+Native_Op :: enum u8 {Invalid, Public_Search, Public_Page, Home_State, Home_States, Home_Config, Home_Service, Google_Service, Gmail_Collect, Gmail_Resume, Gmail_Draft_Create, Wrike, Resend, DocumentOCR, Docs, Sheets, Drive, Calendar, Gmail_Action}
 PUBLIC_NATIVE_VERSION :: 1
 
-Native_View :: union {Public_Search_View, Public_Page_View, Home_View, Google_Service_View, Gmail_View, Wrike_View, Resend_View, DocumentOCR_View}
+Native_View :: union {Public_Search_View, Public_Page_View, Home_View, Google_Service_View, Gmail_View, Wrike_View, Resend_View, DocumentOCR_View, Docs_View, Sheets_View, Drive_View, Calendar_View, Gmail_Action_View}
 
 @(private)
 Native_Record :: struct {
@@ -15,7 +15,7 @@ Native_Record :: struct {
 }
 
 @(private)
-Native_Operands :: union {Public_Record, Home_Record, Google_Service_Record, Gmail_Record, Wrike_Record, Resend_Record, DocumentOCR_Record}
+Native_Operands :: union {Public_Record, Home_Record, Google_Service_Record, Gmail_Record, Wrike_Record, Resend_Record, DocumentOCR_Record, Docs_Record, Sheets_Record, Drive_Record, Calendar_Record, Gmail_Action_Record}
 
 @(private)
 Native_Descriptor :: struct {
@@ -66,6 +66,21 @@ native_descriptor :: proc(name: string, op := Native_Op.Invalid) -> (Native_Desc
 	}
 	if op == .DocumentOCR || documentocr_operation(name, ocr.Version.V1beta3).id != .Invalid {
 		return {"google-document-ocr", .DocumentOCR, schema_documentocr, lower_native_documentocr, native_documentocr_view}, true
+	}
+	if op == .Docs || docs_operation(name) != .Invalid {
+		return {"docs", .Docs, schema_docs, lower_native_docs, native_docs_view}, true
+	}
+	if op == .Sheets || sheets_operation(name) != .Invalid {
+		return {"sheets", .Sheets, schema_sheets, lower_native_sheets, native_sheets_view}, true
+	}
+	if op == .Drive || drive_operation(name) != .Invalid {
+		return {"drive", .Drive, schema_drive, lower_native_drive, native_drive_view}, true
+	}
+	if op == .Calendar || calendar_operation(name) != .Invalid {
+		return {"calendar", .Calendar, schema_calendar, lower_native_calendar, native_calendar_view}, true
+	}
+	if op == .Gmail_Action || gmail_action_operation(name) != .Invalid {
+		return {"gmail", .Gmail_Action, schema_gmail_action, lower_native_gmail_action, native_gmail_action_view}, true
 	}
 	return {}, false
 }
@@ -186,7 +201,7 @@ native_home_matches :: proc(op: Native_Op, operation: Home_Operation) -> bool {
 	case .Home_States: return operation == .States
 	case .Home_Config: return operation == .Config
 	case .Home_Service: return operation == .Service
-	case .Invalid, .Public_Search, .Public_Page, .Google_Service, .Gmail_Collect, .Gmail_Resume, .Gmail_Draft_Create, .Wrike, .Resend, .DocumentOCR: return false
+	case .Invalid, .Public_Search, .Public_Page, .Google_Service, .Gmail_Collect, .Gmail_Resume, .Gmail_Draft_Create, .Wrike, .Resend, .DocumentOCR, .Docs, .Sheets, .Drive, .Calendar, .Gmail_Action: return false
 	}
 	return false
 }

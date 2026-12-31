@@ -23,9 +23,24 @@ GMAIL_CONNECTOR_HELP :: "Gmail reviewed drafts\n\n" +
 	"--connector-confirm DIGEST. A preview expires after five minutes and authorizes one draft only.\n" +
 	"Status uses local evidence. For outcome_unknown, reconcile in Gmail before creating a new approval.\n"
 
+// The new saved actions share the Gmail CLI family with the original draft route.
+@(private)
+connector_gmail_action :: proc(operation: string) -> bool {
+	qualified: [128]u8
+	prefix :: "gmail."
+	if len(operation) == 0 || len(operation) > len(qualified) - len(prefix) {return false}
+	switch operation {
+	case "collect", "resume", "draft_create", "send": return false
+	}
+	copy(qualified[:], prefix)
+	copy(qualified[len(prefix):], operation)
+	return fp.gmail_action_operation(string(qualified[:len(prefix) + len(operation)])) != .Invalid
+}
+
 @(private)
 connector_gmail_help :: proc(args: []string) -> (int, bool) {
 	if len(args) < 2 || args[0] != "gmail" {return 0, false}
+	if connector_gmail_action(args[1]) {return gmail_action_workflow_help(args)}
 	tail := args[1:]
 	if len(tail) == 2 && tail[0] == "draft_create" {tail = tail[1:]}
 	if len(tail) != 1 || (tail[0] != "--help" && tail[0] != "-h") {return 0, false}
@@ -93,6 +108,7 @@ connector_gmail_parse :: proc(args: []string) -> (Gmail_Draft_Selection, bool) {
 @(private)
 connector_gmail_run :: proc(args: []string) -> (int, bool) {
 	if len(args) == 0 || args[0] != "gmail" {return 0, false}
+	if len(args) > 1 && connector_gmail_action(args[1]) {return gmail_action_workflow_run_cli(args)}
 	selection, valid := connector_gmail_parse(args[1:])
 	if !valid {return service_error("noko: gmail: invalid connector arguments; see --help\n", 2), true}
 	fr.native_ignore_sigpipe()

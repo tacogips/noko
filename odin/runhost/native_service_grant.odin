@@ -8,7 +8,7 @@ import fpl "../flowplan"
 
 // Values borrow argv through physical join. No field in a source document
 // can stand in for a runtime right in this union.
-Service_Grant :: union {Native_Wrike_Grant, Resend_Grant, DocumentOCR_Grant}
+Service_Grant :: union {Native_Wrike_Grant, Resend_Grant, DocumentOCR_Grant, Docs_Grant, Sheets_Grant, Drive_Grant, Calendar_Grant, Gmail_Action_Grant}
 
 Resend_Grant :: struct {
 	operation: resend.ID,
@@ -26,13 +26,18 @@ DocumentOCR_Grant :: struct {
 	storage_grants: [3]string,
 }
 
-@(private)
+// Zero means that no Gmail allowance was requested.
+Productivity_Allowance :: enum u8 {None, Send, Modify, Delete, Labels, Import, Insert}
+
 Service_Selectors :: struct {
 	version, read_grant, create_grant, headers_grant, body_grant: string,
 	key, state_account, state_grant, reader_account, reader_grant: string,
 	ocr_reader, ocr_reader_grant, storage_account: string,
 	storage_grants: [3]string,
 	paid_send, ocr_paid: bool,
+	overwrite_grant, target: string,
+	store_read: bool,
+	allowance: Productivity_Allowance,
 }
 
 @(private, rodata)
@@ -79,6 +84,49 @@ native_service_selector :: proc(sel: Native_Selectors, name, account: string) ->
 		rights.version, rights.ocr_paid, rights.ocr_reader, rights.ocr_reader_grant = "", false, "", ""
 		rights.storage_account, rights.storage_grants = "", {}
 		if rights != {} || !ocr_workflow_rights(grant) {return nil, false}
+		return grant, true
+	case "docs":
+		if fpl.docs_operation(name) == .Invalid {return nil, false}
+		rights.read_grant = ""
+		if rights != {} {return nil, false}
+		grant, ok := docs_selector(sel.services, operation, account, sel.apply, sel.confirm)
+		if !ok {return nil, false}
+		return grant, true
+	case "sheets":
+		if fpl.sheets_operation(name) == .Invalid {return nil, false}
+		rights.read_grant = ""
+		if rights != {} {return nil, false}
+		grant, ok := sheets_selector(sel.services, operation, account, sel.apply, sel.confirm)
+		if !ok {return nil, false}
+		return grant, true
+	case "drive":
+		if fpl.drive_operation(name) == .Invalid {return nil, false}
+		rights.read_grant = ""
+		rights.create_grant = ""
+		rights.overwrite_grant = ""
+		if rights != {} {return nil, false}
+		grant, ok := drive_selector(sel.services, operation, account, sel.apply, sel.confirm)
+		if !ok {return nil, false}
+		return grant, true
+	case "calendar":
+		if fpl.calendar_operation(name) == .Invalid {return nil, false}
+		if rights != {} {return nil, false}
+		grant, ok := calendar_selector(sel.services, operation, account, sel.apply, sel.confirm)
+		if !ok {return nil, false}
+		return grant, true
+	case "gmail":
+		if fpl.gmail_action_operation(name) == .Invalid {return nil, false}
+		switch operation {
+		case "collect", "resume", "draft_create", "send": return nil, false
+		}
+		rights.create_grant = ""
+		rights.reader_grant = ""
+		rights.target = ""
+		rights.store_read = false
+		rights.allowance = .None
+		if rights != {} {return nil, false}
+		grant, ok := gmail_action_selector(sel.services, operation, account, sel.apply, sel.confirm)
+		if !ok {return nil, false}
 		return grant, true
 	}
 	return nil, false
@@ -176,6 +224,21 @@ native_service_grant_matches :: proc(g: ^Service_Grant, op: fpl.Native_Op, view:
 		return s.id == grant.operation && s.account == grant.account && s.version == grant.version &&
 		       s.mode == (.Read if row.role == .Reader else .Plan) && s.intent == "" && s.confirmation == "" &&
 		       s.reader_account == grant.reader_account && s.storage_account == grant.storage_account
+	case Docs_Grant:
+		v, ok := view.(fpl.Docs_View)
+		return ok && op == .Docs && fpl.docs_view_valid(v) && docs_matches(&grant, v)
+	case Sheets_Grant:
+		v, ok := view.(fpl.Sheets_View)
+		return ok && op == .Sheets && fpl.sheets_view_valid(v) && sheets_matches(&grant, v)
+	case Drive_Grant:
+		v, ok := view.(fpl.Drive_View)
+		return ok && op == .Drive && fpl.drive_view_valid(v) && drive_matches(&grant, v)
+	case Calendar_Grant:
+		v, ok := view.(fpl.Calendar_View)
+		return ok && op == .Calendar && fpl.calendar_view_valid(v) && calendar_matches(&grant, v)
+	case Gmail_Action_Grant:
+		v, ok := view.(fpl.Gmail_Action_View)
+		return ok && op == .Gmail_Action && fpl.gmail_action_view_valid(v) && gmail_action_matches(&grant, v)
 	}
 	return false
 }
@@ -192,7 +255,8 @@ native_service_only :: proc(g: ^Native_Grant) -> bool {
 // Reassert the worker boundary even when a typed caller bypasses argv.
 native_service_dispatch_valid :: proc(d: ^Native_Dispatch) -> bool {
 	if d == nil || !native_service_only(d.grant) || d.active == nil || d.live == nil || d.cancel == nil ||
-	   d.started == {} || d.deadline == {} || !native_service_grant_matches(&d.grant.service, d.op, d.view) {
+	   d.started == {} || d.deadline == {} ||
+	   (fpl.native_productivity_operation(d.op) && d.service_binding == {}) || !native_service_grant_matches(&d.grant.service, d.op, d.view) {
 		return false
 	}
 	pinned := d.connector.preview

@@ -63,6 +63,16 @@ service_workflow_bind :: proc(ctx: rawptr, op: fp.Native_Op, view: fp.Native_Vie
 		return resend_workflow_bind(scoped, &grant^.(rh.Resend_Grant), preview, fresh)
 	case fp.DocumentOCR_View:
 		return ocr_workflow_bind(scoped, &grant^.(rh.DocumentOCR_Grant), preview, fresh)
+	case fp.Docs_View:
+		return docs_workflow_bind(scoped, &grant^.(rh.Docs_Grant), preview, fresh)
+	case fp.Sheets_View:
+		return sheets_workflow_bind(scoped, &grant^.(rh.Sheets_Grant), preview, fresh)
+	case fp.Drive_View:
+		return drive_workflow_bind(scoped, &grant^.(rh.Drive_Grant), preview, fresh)
+	case fp.Calendar_View:
+		return calendar_workflow_bind(scoped, &grant^.(rh.Calendar_Grant), preview, fresh)
+	case fp.Gmail_Action_View:
+		return gmail_action_workflow_bind(scoped, &grant^.(rh.Gmail_Action_Grant), preview, fresh)
 	case fp.Public_Search_View, fp.Public_Page_View, fp.Home_View, fp.Google_Service_View, fp.Gmail_View:
 		return {}, false
 	}
@@ -77,6 +87,11 @@ service_workflow_run :: proc(ctx: rawptr, dispatch: ^rh.Native_Dispatch, out: []
 	case .Wrike: return wrike_workflow_run(dispatch, out, a)
 	case .Resend: return resend_workflow_run(dispatch, out, a)
 	case .DocumentOCR: return ocr_workflow_run(dispatch, out, a)
+	case .Docs: return docs_workflow_run(dispatch, out, a)
+	case .Sheets: return sheets_workflow_run(dispatch, out, a)
+	case .Drive: return drive_workflow_run(dispatch, out, a)
+	case .Calendar: return calendar_workflow_run(dispatch, out, a)
+	case .Gmail_Action: return gmail_action_workflow_run(dispatch, out, a)
 	}
 	return 0, .Refused
 }
