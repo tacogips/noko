@@ -25,4 +25,3 @@ native_wrike_grant :: proc(g: Native_Wrike_Grant, v: fpl.Wrike_View) -> bool {
 	return checked && (g.apply == "" && g.confirm == "" if spec.get(g.operation).role == .Reader else
 	                  connector_hex(g.apply, 32) && connector_hex(g.confirm, 64))
 }
-

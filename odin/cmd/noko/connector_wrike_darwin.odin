@@ -346,8 +346,9 @@ wrike_print_preview :: proc(p: ^wrike.Preview, m: ^wrike.Mutation) -> int {
 	description, _ := change.description.?
 	result, err := json.marshal(struct {
 		id, confirmation, operation, role, account, host, target, correlation: string,
+		reader_account, reader_grant: string,
 		expires: i64,
-		effects: int,
+		effects, added_members, removed_members: int,
 		title, description, status, importance, custom_status: string,
 		has_description: bool,
 		responsibles, followers, add_responsibles, remove_responsibles, shares, add_shares, remove_shares: []string,
@@ -355,7 +356,11 @@ wrike_print_preview :: proc(p: ^wrike.Preview, m: ^wrike.Mutation) -> int {
 		id = wrike.hex(p.id[:], id[:]), confirmation = wrike.hex(p.confirmation[:], tag[:]),
 		operation = spec.get(p.operation).name, role = spec.role_name(p.role),
 		account = m.account, host = p.host, target = p.target.id, correlation = p.correlation,
+		reader_account = m.reader_account, reader_grant = spec.get(m.reader_grant).name,
 		expires = p.expires, effects = 1,
+		added_members = len(change.responsibles) + len(change.followers) + len(change.add_responsibles) +
+		                len(change.shares) + len(change.add_shares),
+		removed_members = len(change.remove_responsibles) + len(change.remove_shares),
 		title = change.title, description = description, status = change.status, importance = change.importance,
 		custom_status = change.custom_status, has_description = change.description != nil,
 		responsibles = change.responsibles, followers = change.followers,
@@ -403,12 +408,13 @@ wrike_login_args :: proc(root: posix.FD, s: ^spec.Selection, a: mem.Allocator) -
 			port, ok = strconv.parse_uint(port_text, 10)
 			if !ok || port > uint(max(u16)) {return {}, {}, false}
 		}
+		client := wrike_setting("WRIKE_API_CLIENT_ID", "WRIKE_GATEWAY_API_CLIENT_ID", a)
+		if client != p.client {return {}, {}, false}
 		r.oauth = {
-			host = p.host, client = wrike_setting("WRIKE_API_CLIENT_ID", "WRIKE_GATEWAY_API_CLIENT_ID", a),
+			host = p.host, client = client,
 			client_secret = wrike_setting("WRIKE_API_CLIENT_SECRET", "WRIKE_GATEWAY_API_CLIENT_SECRET", a),
 			callback_port = u16(port),
 		}
-		if r.oauth.client != p.client {return {}, {}, false}
 		r.open_url = proc(_: rawptr, url: string) -> bool {return help_write(wrike_line(url)) == 0}
 	}
 	return p, r, true
