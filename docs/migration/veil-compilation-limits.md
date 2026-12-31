@@ -10,7 +10,7 @@ unbounded reachable-state search. Both obligations remain **open**.
 | Owner | Model M | Next useful work |
 | --- | --- | --- |
 | watch | `tests/watchproof/delivery.qnt` | Resolve wide-record instance synthesis in the compiled checker. Check invariant selection against the standard invocation. |
-| task-command-parity | `tests/taskproof/Interrupt.qnt` | Wait for the pending diagnostic. Locate the expensive generated simplifications before selecting a repair. |
+| task-command-parity | `tests/taskproof/Interrupt.qnt` | Isolate the expensive generated simplifications without repeating the completed traversal. |
 
 This is a research plan only. Keep one acceptance route through
 `python3 -B scripts/migration/formal.py` for
@@ -174,13 +174,22 @@ and teardown EPERM. It does not identify a tactic. In contrast,
 `task-interpreter11/stdout.log` contains six deterministic `simp` failures
 at `Verify.lean:23:0` under 6.5 million heartbeats, then displays 451
 states. The recorded exit is 1. The location is the whole module command.
-Six reports need not mean six different declarations. `task-deep12.json`
-records a pending diagnostic with 48 million heartbeats and 2,100 s.
-No terminal result is available. Do not duplicate it, adopt that budget,
-or infer feasibility.
+Six reports need not mean six different declarations. The private run
+`task-deep12.json` used 48 million heartbeats and a 2,100 s deadline.
+Its retained output reports 5,165 states. The driver tried to hash the
+transient input after its removal and failed before persisting the exit
+status. The result is **no verdict**. Keep that run closed. Do not
+repeat it with the same limits or accept the state count as a proof.
 
-Read its eventual full diagnostics first. Rank declarations by work and
-inspect the first failing goal. Candidates include generated action
+The separate receipt `task-deep12-supplement.json` records the retained
+inputs and streams for key
+`d33e30e7b09c495b356f90efb327800dd564d4fbe4a535288d881cef3a60153f`.
+The saved model inputs, Raven wrapper, IR and Lean program match their
+pre-run hashes. The missing status and the unavailable transient file
+remain explicit. These files carry no successful Raven verdict.
+
+The remaining compiler investigation should rank declarations by work
+and inspect the first failing goal. Candidates include generated action
 abstraction or doesNotThrow proofs simplifying repeated record projections
 and conditionals in `checkBoundary` and its callers. The wrapper's
 `raven_114_ok_checkBoundary` shares many local values across sample,
