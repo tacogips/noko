@@ -132,7 +132,7 @@ tracker_connector_main :: proc(args: []string) -> int {
 		}
 		return wrike_error(job_status_text(status), 3)
 	}
-	return help_write(fmt.tprintf("{\"state\":\"approved\",\"eventId\":\"%s\",\"expires\":%d}\n", e.id, proof.expires))
+	return help_write(fmt.tprintf("{{\"state\":\"approved\",\"eventId\":\"%s\",\"expires\":%d}}\n", e.id, proof.expires))
 }
 
 @(private)
