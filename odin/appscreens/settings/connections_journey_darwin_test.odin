@@ -123,7 +123,7 @@ connection_test_logout_origin :: proc(t: ^testing.T, port: u16, token: string) {
 	for headers in ([?]string{"", "Origin: http://127.0.0.1:8787\r\n",
 		"Origin: " + CONNECTION_TEST_ORIGIN + "\r\nOrigin: " + CONNECTION_TEST_ORIGIN + "\r\n"}) {
 		request: [256]u8
-		value := fmt.bprintf(request[:], "%sCookie: noko_session=%s\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}", headers, token)
+		value := fmt.bprintf(request[:], "%sCookie: noko_session=%s\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}", headers, token)
 		raw, ok := connection_test_rest(port, "POST /api/v1/auth/logout", value, reply[:])
 		mem.zero_explicit(&request, size_of(request))
 		testing.expect(t, ok && strings.has_prefix(raw, "HTTP/1.1 403 ") && strings.contains(raw, "invalid_origin"))
@@ -180,7 +180,7 @@ connection_test_finish_once :: proc(t: ^testing.T, port: u16, owner: au.Id, coun
 	copy(token[:], finished[at:at+43])
 	repeated, refused := connection_test_rest(port, "POST /api/v1/auth/login/finish", headers, reply[:])
 	if !testing.expect(t, refused && strings.has_prefix(repeated, "HTTP/1.1 410 ") && !strings.contains(repeated, "Set-Cookie:")) {return false}
-	logout := fmt.bprintf(head[:], "Cookie: noko_session=%s\r\n%s2\r\n\r\n{}", string(token[:]), origin_header)
+	logout := fmt.bprintf(head[:], "Cookie: noko_session=%s\r\n%s2\r\n\r\n{{}}", string(token[:]), origin_header)
 	cleared, logged_out := connection_test_rest(port, "POST /api/v1/auth/logout", logout, reply[:])
 	cookie: [256]u8
 	exact, formatted := lw.format_set_cookie(cookie[:], "", CONNECTION_TEST_ORIGIN, true)
