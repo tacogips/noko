@@ -85,6 +85,8 @@ elif role == "quota" and args[0] == "cli" and fault == "changed-catalog":
     catalog = Path(args[-1])
     catalog.chmod(stat.S_IRWXU)
     catalog.write_text("changed")
+elif role == "serve" and fault == "failed-serve":
+    raise SystemExit(45)
 elif role == "typed" and fault == "failed-typed":
     raise SystemExit(43)
 elif role == "delivery" and fault == "failed-delivery":
@@ -210,6 +212,26 @@ class OrdinaryServices(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0, result.stdout)
         return result, calls
 
+    def assert_gate_tail(self, result, *gates, absent=()):
+        lines = result.stdout.splitlines()
+        headings = [line for line in lines
+                    if line.startswith("Native services ") and not line.startswith("Native services exit ")]
+        logs = [Path(line.removeprefix("Complete log: ")) for line in lines if line.startswith("Complete log: ")]
+        self.assertEqual(headings[-len(gates):], [f"Native services {stem}" for stem, _ in gates], result.stdout)
+        self.assertGreaterEqual(len(logs), len(gates), result.stdout)
+        log_dir = logs[-1].parent
+        self.assertEqual(log_dir.parent.parent, self.evidence)
+        self.assertEqual(log_dir.name, "logs")
+        self.assertEqual(logs[-len(gates):], [log_dir / f"{stem}.log" for stem, _ in gates], result.stdout)
+        for stem, status in gates:
+            log = log_dir / f"{stem}.log"
+            self.assertTrue(log.read_text().endswith(f"\nExit status: {status}\n"), str(log))
+        for stem in absent:
+            self.assertNotIn(f"Native services {stem}", lines)
+            log = log_dir / f"{stem}.log"
+            self.assertNotIn(log, logs)
+            self.assertFalse(log.exists(), str(log))
+
     def test_ordinary_modes_keep_all_service_controls_without_delivery(self):
         for release in ("", "1"):
             with self.subTest(release=release):
@@ -309,7 +331,7 @@ class OrdinaryServices(unittest.TestCase):
                 self.export_fixture(names, **options)
                 result, _ = self.invoke()
                 self.assertNotEqual(result.returncode, 0, result.stdout)
-                self.assertIn("exporter-fixtures.log", result.stdout)
+                self.assert_gate_tail(result, ("typed-provider", 0), ("exporter-fixtures", 1))
                 self.assertNotIn("Approved delivery remains outstanding.", result.stdout)
 
     def test_compiler_transcript_mutations_fail_before_quota(self):
@@ -317,7 +339,8 @@ class OrdinaryServices(unittest.TestCase):
             with self.subTest(fault=fault):
                 result, calls = self.invoke(fault=fault)
                 self.assertNotEqual(result.returncode, 0, result.stdout)
-                self.assertIn("tests-odin-desktopdelivery-local-none.log", result.stdout)
+                self.assert_gate_tail(result, ("tests-odin-desktopdelivery-local-none-seal", 0),
+                                      ("tests-odin-desktopdelivery-local-none", 1))
                 self.assertNotIn("quota", [role for role, *_ in calls])
 
     def test_missing_or_changed_plan_fails_before_builds(self):
@@ -335,17 +358,32 @@ class OrdinaryServices(unittest.TestCase):
                 self.assertEqual(calls, [])
 
     def test_producer_and_consumer_failures_stop_later_ordinary_work(self):
-        for fault, code, stopped_before in (
-            ("failed-producer", 41, "quota-consumer"), ("non-executable", 1, "quota-consumer"),
-            ("changed-catalog", 1, "serve"), ("failed-typed", 43, "export-fixtures"),
+        for fault, code, last_pass, failed_gate, next_role, absent_logs in (
+            ("failed-producer", 41, "quota-discovery-seal", "quota-catalog-build",
+             "quota-consumer", ("quota-catalog-seal", "quota-consumer")),
+            ("non-executable", 1, "quota-catalog-build", "quota-catalog-seal",
+             "quota-consumer", ("quota-consumer",)),
+            ("changed-catalog", 1, "quota-cli", "quota-catalog-before-serve",
+             "serve", ("quota-serve",)),
+            ("failed-serve", 45, "quota-catalog-before-serve", "quota-serve",
+             "typed", ("typed-provider",)),
         ):
             with self.subTest(fault=fault):
                 result, calls = self.invoke(fault=fault)
                 self.assertEqual(result.returncode, code, result.stdout + result.stderr)
-                self.assertNotIn(stopped_before, [role for role, *_ in calls])
-                self.assertNotIn(stopped_before + ".log", result.stdout)
+                self.assertNotIn(next_role, [role for role, *_ in calls])
+                self.assert_gate_tail(result, (last_pass, 0), (failed_gate, code), absent=absent_logs)
         result, _ = self.invoke()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_failed_typed_provider_never_dispatches_exporter(self):
+        result, calls = self.invoke(fault="failed-typed")
+        self.assertEqual(result.returncode, 43, result.stdout + result.stderr)
+        self.assertEqual([role for role, *_ in calls][-1:], ["typed"])
+        self.assertFalse(any(role == "sandbox" and args[-1:] == ["export-fixtures"]
+                             for role, args, _, _ in calls))
+        self.assert_gate_tail(result, ("quota-serve", 0), ("typed-provider", 43),
+                              absent=("exporter-fixtures",))
 
 
 if __name__ == "__main__":
