@@ -12,6 +12,7 @@ import "core:sys/posix"
 import "core:testing"
 import "core:time"
 import link "../../transport/link"
+import wh "../../../../odin/workerhost"
 
 @(test)
 handoff_transport_preserves_exact_operands_without_expected_outputs :: proc(t: ^testing.T) {
@@ -735,4 +736,143 @@ handoff_transport_bound_private_projection_and_partial_diagnostics_cleanup :: pr
 			testing.expect_value(t, string(sentinel), "x")
 		}
 	}
+}
+
+@(test)
+handoff_transport_lexical_operand_golden :: proc(t: ^testing.T) {
+	buf: [128]u8
+	row := Row{dispatched = true, event = {.beforeQueue, "Prepared_Ack", 1, PLAN_A, .Observed}}
+	word, ok := request_body(buf[:], row)
+	// Action, frozen op 32, first lexical alternative. No symbolic key or
+	// expected outcome is sent to the live pre-send hook.
+	testing.expect(t, ok && bytes.equal(word, []u8{2, 0, 32, 0, 1}))
+	row.event.arg = "Start_Ack"
+	word, ok = request_body(buf[:], row)
+	testing.expect(t, ok && bytes.equal(word, []u8{2, 0, 32, 0, 2}))
+	row.event.arg = "PreparedFlushed"
+	_, ok = request_body(buf[:], row)
+	testing.expect(t, !ok)
+
+	row.event.op, row.event.arg = .frame, "Reserved"
+	word, ok = request_body(buf[:], row)
+	testing.expect(t, ok && bytes.equal(word, []u8{2, 0, 10, 0, 0, 0, 0, 0, 0, 0, 1, 0, 3}))
+}
+
+@(test)
+handoff_transport_counted_cut_golden_and_single_field_refusals :: proc(t: ^testing.T) {
+	golden := [22]u8{1 = 4, 5 = 2, 9 = 1, 13 = 1, 21 = 22}
+	c := link.Cursor{data = golden[:]}
+	testing.expect_value(t, get_cut(&c, 4, 2), i64(22))
+	testing.expect(t, link.exact(&c))
+	for byte_index in ([4]int{1, 5, 9, 13}) {
+		mutated := golden
+		mutated[byte_index] += 1
+		c = {data = mutated[:]}
+		_ = get_cut(&c, 4, 2)
+		testing.expect(t, c.bad)
+	}
+	for length in 0..<len(golden) {
+		c = {data = golden[:length]}
+		_ = get_cut(&c, 4, 2)
+		testing.expect(t, c.bad)
+	}
+	trailing: [23]u8
+	copy(trailing[:], golden[:])
+	c = {data = trailing[:]}
+	_ = get_cut(&c, 4, 2)
+	testing.expect(t, !link.exact(&c))
+}
+
+@(test)
+handoff_transport_checks_reopened_reserved_record_and_immutable_wire :: proc(t: ^testing.T) {
+	s := Site{"reserved readback control", 0}
+	path: [posix.PATH_MAX]byte
+	home, made := make_home(s, &path)
+	if !testing.expect(t, made) {return}
+	f: Fixture
+	defer testing.expect(t, close_fixture(s, &f, home))
+	if !testing.expect(t, open_fixture(s, &f, home, context.allocator)) {return}
+	idle, state := wh.desktop_slot_read(f.dir, 0)
+	if !testing.expect_value(t, state, wh.Desktop_Slot_Read.Valid) {return}
+	pid := wh.desktop_pid()
+	wire := wh.Desktop_Record{
+		slot = 0, generation = 1, ticket = 1, child = pid, child_birth = wh.desktop_birth(pid),
+		binding = {app = {f.stamp.root.device, f.stamp.root.inode}, lifetime = idle.lifetime,
+			mode = 2, store = {f.target.binding.root.device, f.target.binding.root.inode},
+			number = 1, operation = {0 = 1}},
+	}
+	prior := idle
+	for phase in ([3]wh.Desktop_Slot_Phase{.Intent, .Prepared, .Confirmed}) {
+		written, ok := wh.desktop_slot_write(f.dir, prior, wh.desktop_slot_record(wire, phase))
+		if !testing.expect(t, ok) {return}
+		reopened, status := wh.desktop_slot_read(f.dir, 0)
+		if !testing.expect(t, status == .Valid && reopened == written) {return}
+		prior = reopened
+	}
+	name: [40]u8
+	leaf := wh.desktop_slot_name(0, "record", &name)
+	st: posix.stat_t
+	if !testing.expect_value(t, posix.fstatat(posix.FD(f.dir), leaf, &st, {.SYMLINK_NOFOLLOW}), .OK) {return}
+	raw := (cast(^[size_of(prior)]u8)&prior)[:]
+	sample := Native_Slot{phase = .Confirmed, pin = {u64(u32(st.st_dev)), u64(st.st_ino),
+		u32(st.st_uid), u32(transmute(u16)st.st_mode)}, digest = link.digest(raw), record = prior}
+	first: link.First_Cut
+	if !testing.expect(t, check_slot_bytes(s, &first, "native.named.record", &sample, 0, &wire)) {return}
+	twin := wire
+	twin.child_birth += 1
+	testing.expect(t, !check_slot_bytes(s, &first, "native.named.record", &sample, 0, &twin))
+	testing.expect_value(t, first.field, "native.named.record")
+	twin = wire
+	twin.binding.operation[0] += 1
+	testing.expect(t, !check_slot_bytes(s, &first, "native.named.record", &sample, 0, &twin))
+	testing.expect_value(t, first.field, "native.named.record")
+	sample.record.checksum[0] += 1
+	damage := (cast(^[size_of(sample.record)]u8)&sample.record)[:]
+	sample.digest = link.digest(damage)
+	testing.expect(t, !check_slot_bytes(s, &first, "native.named.record", &sample, 0, &wire))
+	testing.expect_value(t, first.field, "native.record.checksum")
+}
+
+@(test)
+handoff_transport_callback_requires_the_immutable_report :: proc(t: ^testing.T) {
+	s := Site{"Prepare report control", 10}
+	result := "false/Starting/0/AdmissionInterrupted"
+	cut := Native_Cut{
+		pid = 71, birth = 81, ticket = 1, generation = 1, deadline = 3100,
+		wire = {binding = {number = 1}},
+		hook_at = 120, lost_at = 3100, store_at = 3110,
+		report_ready = true, child_exited = true, exit_pid = 71, exit_status = 1,
+		callback = {2, 1, 118, 3101, 0, 71, 81, 1, 1, 3100, 1},
+		result_pin = {1, 82, 501, 0o100600}, completion_pin = {1, 83, 501, 0o100600},
+		store_pin = {1, 84, 501, 0o40700},
+		result_size = u32(len(result)),
+	}
+	copy(cut.result[:], transmute([]u8)result)
+	first := link.First_Cut{row = 10, occurrence = 10}
+	if !testing.expect(t, check_callback(s, &first, &cut, .AdmissionInterrupted)) {return}
+	twin := cut
+	twin.callback[4] = 1
+	testing.expect(t, !check_callback(s, &first, &twin, .AdmissionInterrupted))
+	testing.expect_value(t, first.field, "native.callback.return")
+	twin = cut
+	twin.callback[3] = 3099
+	testing.expect(t, !check_callback(s, &first, &twin, .AdmissionInterrupted))
+	testing.expect_value(t, first.field, "native.callback.clock")
+	twin = cut
+	twin.completion_pin = twin.result_pin
+	testing.expect(t, !check_callback(s, &first, &twin, .AdmissionInterrupted))
+	testing.expect_value(t, first.field, "native.callback.pins")
+	twin = cut
+	twin.result[0] = 'F'
+	testing.expect(t, !check_callback(s, &first, &twin, .AdmissionInterrupted))
+	testing.expect_value(t, first.field, "native.callback.result")
+	twin = cut
+	twin.store_locked = true
+	testing.expect(t, !check_callback(s, &first, &twin, .AdmissionInterrupted))
+	testing.expect_value(t, first.field, "native.callback.lock_released")
+	twin = cut
+	twin.exit_status = 0
+	testing.expect(t, !check_callback(s, &first, &twin, .AdmissionInterrupted))
+	testing.expect_value(t, first.field, "native.callback.wait")
+	testing.expect_value(t, first.occurrence, u32(10))
 }

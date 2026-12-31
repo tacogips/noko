@@ -7,6 +7,7 @@ import "core:mem"
 import "core:os"
 import "core:reflect"
 import "core:sync"
+import "core:sys/kqueue"
 import "core:sys/posix"
 import "core:thread"
 import app "../appmodel"
@@ -226,13 +227,92 @@ handoff_put_binding :: proc(c: ^link.Cursor, p: Handoff_Binding) {
 }
 
 @(private = "file")
+handoff_tags :: proc($T: typeid) -> []T {
+	when T == Handoff_Op {
+		@static values := [?]T{
+			.init, .offerPublish, .offerInvalidate, .offerTake, .review, .peer, .launch, .generationBoundary,
+			.spawn, .frame, .persist, .queue, .flush, .receive, .reserve, .competingReserve, .mkdir, .start,
+			.issue, .finish, .stop, .loss, .exit, .reconcile, .retire, .signal, .offerSuccessor,
+			.offerTakeExact, .offerInvalidateExact, .allocateTicket, .enterKey, .beforeQueue, .queueFailed,
+			.childFailure, .sampleRunningWait,
+		}
+		return values[:]
+	} else when T == Handoff_Phase {
+		@static values := [?]T{.Idle, .Enqueued, .Active, .Rejected, .Blocked, .Exited, .Reconciled, .Retired}
+		return values[:]
+	} else when T == Handoff_Child {
+		@static values := [?]T{.None, .Intent, .PreparedReceived, .Reserved, .StartReceived, .Directory, .Started}
+		return values[:]
+	} else when T == Handoff_Disk {
+		@static values := [?]T{.Idle, .Intent, .Prepared, .Confirmed, .Acknowledged}
+		return values[:]
+	} else when T == Handoff_Pending {
+		@static values := [?]T{.None, .Prepared, .Confirmed, .Acknowledged}
+		return values[:]
+	} else when T == Handoff_Ack {
+		@static values := [?]T{.None, .PreparedQueued, .PreparedFlushed, .StartQueued, .StartFlushed}
+		return values[:]
+	} else when T == Handoff_Mode {
+		@static values := [?]T{.Instance, .Concurrent, .Reload, .Catalog}
+		return values[:]
+	} else when T == Handoff_Peer {
+		@static values := [?]T{
+			.None, .Full, .UntargetedBlock, .Confirmed, .Prepared, .AckPending, .Blocked, .Settled, .Won,
+		}
+		return values[:]
+	} else when T == Handoff_Winner {
+		@static values := [?]T{.None, .Completed, .Cancelled, .Failed}
+		return values[:]
+	} else when T == Handoff_Loss {
+		@static values := [?]T{.None, .Prepared, .Start, .owner, .expiry}
+		return values[:]
+	} else when T == Handoff_Status {
+		@static values := [?]T{
+			.Idle, .Pending, .Busy, .Indeterminate, .Stale, .Refused, .Requested, .Committed,
+			.AdmissionInterrupted, .Completed, .Cancelled, .Failed,
+		}
+		return values[:]
+	} else when T == Handoff_Send_Cut {
+		@static values := [?]T{.None, .Prepared_Ack, .Start_Ack}
+		return values[:]
+	} else when T == Handoff_Failure {
+		@static values := [?]T{.None, .AdmissionInterrupted, .Indeterminate}
+		return values[:]
+	} else when T == Handoff_Wait {
+		@static values := [?]T{.None, .Running, .Exited, .Uncertain}
+		return values[:]
+	} else when T == Handoff_Exchange {
+		@static values := [?]T{.None, .Prepare, .Reserved}
+		return values[:]
+	} else when T == Handoff_Result {
+		@static values := [?]T{
+			.Idle, .Published, .Refused, .Invalidated, .Stale, .Taken, .Affirmative, .Full, .UntargetedBlock,
+			.Confirmed, .Prepared, .AckPending, .Blocked, .Settled, .Pending, .Indeterminate, .Busy, .Max,
+			.Acknowledged, .AdmissionInterrupted, .Queued, .Flushed, .Received, .Reserve, .Created, .Start,
+			.Issued, .Completed, .Cancelled, .Failed, .Ignored, .Requested, .PreparedLost, .Interrupted,
+			.Exited, .Signalled, .Suppressed, .Allocated, .Observed, .Locked, .None, .TERM, .KILL,
+		}
+		return values[:]
+	}
+	return nil
+}
+
+@(private = "file")
+handoff_put_tag :: proc(c: ^link.Cursor, value: $T) {
+	for entry, i in handoff_tags(T) {
+		if entry == value {link.put_be(c, u16(i+1)); return}
+	}
+	c.bad = true
+}
+
+@(private = "file")
 handoff_put_projection :: proc(c: ^link.Cursor, p: Handoff_Projection) {
-	link.put_be(c, u16(p.phase)+1)
-	link.put_be(c, u16(p.child)+1)
-	link.put_be(c, u16(p.disk)+1)
-	link.put_be(c, u16(p.durable)+1)
-	link.put_be(c, u16(p.pending)+1)
-	link.put_be(c, u16(p.ack)+1)
+	handoff_put_tag(c, p.phase)
+	handoff_put_tag(c, p.child)
+	handoff_put_tag(c, p.disk)
+	handoff_put_tag(c, p.durable)
+	handoff_put_tag(c, p.pending)
+	handoff_put_tag(c, p.ack)
 	link.put_bool(c, p.visible)
 	link.put_bool(c, p.premature)
 	link.put_bool(c, p.committed)
@@ -242,7 +322,7 @@ handoff_put_projection :: proc(c: ^link.Cursor, p: Handoff_Projection) {
 	link.put_be(c, p.lastTicket)
 	link.put_be(c, p.generation)
 	link.put_be(c, p.nextSession)
-	link.put_be(c, u16(p.mode)+1)
+	handoff_put_tag(c, p.mode)
 	handoff_put_binding(c, p.frozen)
 	handoff_put_binding(c, p.actual)
 	link.put_bool(c, p.reviewed)
@@ -256,28 +336,28 @@ handoff_put_projection :: proc(c: ^link.Cursor, p: Handoff_Projection) {
 	link.put_bool(c, p.retryable)
 	link.put_bool(c, p.reaped)
 	link.put_bool(c, p.orphan)
-	link.put_be(c, u16(p.peer)+1)
+	handoff_put_tag(c, p.peer)
 	link.put_bool(c, p.reserved)
 	link.put_bool(c, p.abandoned)
 	link.put_bool(c, p.mkdir)
 	link.put_bool(c, p.started)
 	link.put_be(c, p.issued)
-	link.put_be(c, u16(p.winner)+1)
-	link.put_be(c, u16(p.loss)+1)
-	link.put_be(c, u16(p.status)+1)
+	handoff_put_tag(c, p.winner)
+	handoff_put_tag(c, p.loss)
+	handoff_put_tag(c, p.status)
 	link.put_bool(c, p.physical)
 	link.put_be(c, p.takenSerial)
 	link.put_be(c, p.takenKey)
 	link.put_be(c, p.offerKey)
 	link.put_be(c, p.hubCounter)
 	link.put_bool(c, p.keyHeld)
-	link.put_be(c, u16(p.sendCut)+1)
+	handoff_put_tag(c, p.sendCut)
 	link.put_bool(c, p.fileSynced)
-	link.put_be(c, u16(p.childFailure)+1)
-	link.put_be(c, u16(p.childResult)+1)
+	handoff_put_tag(c, p.childFailure)
+	handoff_put_tag(c, p.childResult)
 	link.put_be(c, p.pid)
 	link.put_be(c, p.birth)
-	link.put_be(c, u16(p.waited)+1)
+	handoff_put_tag(c, p.waited)
 	link.put_be(c, p.elapsed)
 	link.put_bool(c, p.termSent)
 	link.put_bool(c, p.killSent)
@@ -285,18 +365,21 @@ handoff_put_projection :: proc(c: ^link.Cursor, p: Handoff_Projection) {
 
 @(private = "file")
 handoff_put_history :: proc(c: ^link.Cursor, p: Handoff_History) {
-	link.put_be(c, u16(p.prevFailure)+1)
-	link.put_be(c, u16(p.prevResult)+1)
-	link.put_be(c, u16(p.exchange)+1)
-	link.put_be(c, u16(p.expected)+1)
+	handoff_put_tag(c, p.prevFailure)
+	handoff_put_tag(c, p.prevResult)
+	handoff_put_tag(c, p.exchange)
+	handoff_put_tag(c, p.expected)
 }
 @(private = "file")
 handoff_Physical_Fault :: enum {None, Pipe, Duplicate, Wrong_Candidate, Later, Directory}
 
 @(private = "file")
 handoff_Physical_Observation :: struct {
-	result_pin, completion_pin: wh.Desktop_File,
+	result_pin, completion_pin: link.Pin,
 	callback: [11]u64,
+	result: [64]u8,
+	result_size: u32,
+	exit_pid, exit_status: i32,
 }
 
 @(private = "file")
@@ -366,17 +449,18 @@ handoff_find_temporary :: proc(p: ^handoff_Physical_Write) -> bool {
 	for entry in p.names.names[:p.names.count] {
 		if !handoff_has_name(&now, entry) {return false}
 	}
+	p.temporary = {}
 	for &entry in now.names[:now.count] {
 		if handoff_has_name(&p.names, entry) {continue}
+		if p.temporary[0] != 0 {return false}
 		name := string(cstring(&entry[0]))
 		if len(name) != 33 || name[:9] != ".desktop-" {return false}
 		for c in name[9:] {
 			if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {return false}
 		}
 		p.temporary = entry
-		return true
 	}
-	return false
+	return p.temporary[0] != 0
 }
 
 @(private = "file")
@@ -388,13 +472,18 @@ handoff_has_name :: proc(set: ^handoff_Run_Names, name: [256]u8) -> bool {
 }
 
 @(private = "file")
-handoff_read_exact :: proc(dir: i32, name: cstring, output: []u8) -> (wh.Desktop_File, bool) {
+handoff_read_exact :: proc(dir: i32, name: cstring, output: []u8, full: ^link.Pin = nil, until: u64 = max(u64)) -> (wh.Desktop_File, bool) {
 	fd := posix.openat(posix.FD(dir), name, {.NOFOLLOW, .CLOEXEC, .NONBLOCK})
 	if fd < 0 {return {}, false}
 	pin, bound := wh.desktop_file_at(dir, name, i32(fd))
+	st: posix.stat_t
+	if full != nil {
+		bound = bound && posix.fstat(fd, &st) == .OK
+		if bound {full^ = handoff_native_pin(st)}
+	}
 	at := 0
 	started := wh.now_ms()
-	for bound && at < len(output) && wh.now_ms()-started < 8000 {
+	for bound && at < len(output) && wh.now_ms()-started < 8000 && wh.now_ms() < until {
 		n := posix.read(fd, raw_data(output[at:]), uint(len(output[at:])))
 		if n < 0 && posix.errno() == .EINTR {continue}
 		if n <= 0 {break}
@@ -403,7 +492,7 @@ handoff_read_exact :: proc(dir: i32, name: cstring, output: []u8) -> (wh.Desktop
 	extra: u8
 	end := false
 	if at == len(output) {
-		for wh.now_ms()-started < 8000 {
+		for wh.now_ms()-started < 8000 && wh.now_ms() < until {
 			n := posix.read(fd, &extra, 1)
 			if n < 0 && posix.errno() == .EINTR {continue}
 			end = n == 0
@@ -411,6 +500,9 @@ handoff_read_exact :: proc(dir: i32, name: cstring, output: []u8) -> (wh.Desktop
 		}
 	}
 	after, still_bound := wh.desktop_file_at(dir, name, i32(fd))
+	if full != nil && bound {
+		bound = posix.fstat(fd, &st) == .OK && handoff_native_pin(st) == full^
+	}
 	closed := posix.close(fd) == .OK
 	return pin, bound && still_bound && pin == after && end && closed
 }
@@ -430,21 +522,42 @@ handoff_named_absent :: proc(dir: i32, name: cstring) -> bool {
 
 @(private = "file")
 handoff_finished_report :: proc(p: ^handoff_Physical_Write, r: ^wh.Desktop_Record) -> (handoff_Physical_Observation, bool) {
-	report := "true/Starting/1/Indeterminate" if p.reserved else "false/Starting/0/AdmissionInterrupted"
-	bytes_read: [64]u8
+	// Open the result independently of the expected callback class.
 	got: handoff_Physical_Observation
 	result_ok, completion_ok: bool
-	got.result_pin, result_ok = handoff_read_exact(p.home, "result", bytes_read[:len(report)])
-	got.completion_pin, completion_ok = handoff_read_exact(p.home, "completion", (cast(^[size_of(got.callback)]u8)&got.callback)[:])
+	st: posix.stat_t
+	if posix.fstatat(posix.FD(p.home), "result", &st, {.SYMLINK_NOFOLLOW}) != .OK ||
+	   st.st_size <= 0 || st.st_size > len(got.result) {return {}, false}
+	got.result_size = u32(st.st_size)
+	_, result_ok = handoff_read_exact(p.home, "result", got.result[:got.result_size], &got.result_pin)
+	_, completion_ok = handoff_read_exact(p.home, "completion",
+		(cast(^[size_of(got.callback)]u8)&got.callback)[:], &got.completion_pin)
 	c := &got.callback
 	// Fixed record published by the sealed offline child after run_desktop.
 	phase := wh.Desktop_Phase.Reserved if p.reserved else .Prepare
-	return got, result_ok && completion_ok && string(bytes_read[:len(report)]) == report &&
+	report := "true/Starting/1/Indeterminate" if p.reserved else "false/Starting/0/AdmissionInterrupted"
+	return got, result_ok && completion_ok && string(got.result[:got.result_size]) == report &&
 		c[0] == u64(phase) && c[1] == 1 && c[2] != 0 && c[2] <= p.hook_at &&
 		c[3] >= p.lost_at && (c[3] < r.deadline if p.owner_loss else p.lost_at != r.deadline || c[3] >= r.deadline) &&
 		c[4] == 0 && c[5] == u64(r.child) && c[6] == r.child_birth &&
 		c[7] == r.ticket && c[8] == r.generation && c[9] == r.deadline &&
 		c[10] == u64(wh.Desktop_Phase.Prepared_Ack if p.reserved else wh.Desktop_Phase.Intent)
+}
+
+@(private = "file")
+handoff_same_report :: proc(readback, observed: handoff_Physical_Observation) -> bool {
+	got := readback
+	got.exit_pid, got.exit_status = observed.exit_pid, observed.exit_status
+	return got == observed
+}
+
+@(private = "file")
+handoff_report_class :: proc(f: ^Handoff_Fixture) -> Handoff_Failure {
+	switch string(f.fault.observed.result[:f.fault.observed.result_size]) {
+	case "false/Starting/0/AdmissionInterrupted": return .AdmissionInterrupted
+	case "true/Starting/1/Indeterminate": return .Indeterminate
+	}
+	return .None
 }
 
 @(private = "file")
@@ -557,15 +670,17 @@ Handoff_Fixture :: struct {
 	last: Handoff_Event,
 	history: Handoff_History,
 	spawn_before, spawn_after: u64,
+	child_wire: wh.Desktop_Frame,
 	syncs: [64]Handoff_Sync,
 	acks: [16]Handoff_Ack_Event,
+	ack_times: [16]u64,
 	sync_count, ack_count, reported_syncs, reported_acks: int,
 	writing, closing: bool,
 	fault: handoff_Physical_Write,
 	selection_locked: bool,
 	hold_prepare, hold_report, hold_receipt, hold_reserved, hold_start: bool,
 	hold_before_start, hold_issue, hold_settle, hold_reload, hold_admitted: bool,
-	store_locked, child_exited: bool,
+	store_locked, child_exited, report_ready: bool,
 	prepared_entered, file_synced: bool,
 	ack_progress: Handoff_Ack,
 	send_cut: Handoff_Send_Cut,
@@ -577,7 +692,15 @@ Handoff_Fixture :: struct {
 	store_image: []u8,
 	store_readback: []u8,
 	store_image_pin: wh.Desktop_File,
-	error_cut: u16,
+	before: [8192]u8,
+	before_size: int,
+	saved_pin: link.Pin,
+	store_view: Handoff_Store_View,
+	store_view_at: u64,
+	unwind: bool,
+	unwind_syncs, unwind_acks: int,
+	unwind_stage: u16,
+	error_cut, sample_cut: u16,
 	cleanup_errors: u32,
 }
 
@@ -586,7 +709,12 @@ Handoff_Sync :: struct {
 	slot: u8,
 	phase: wh.Desktop_Slot_Phase,
 	stage: wh.Desktop_Sync_Stage,
-	named, saved: wh.Desktop_Slot_Phase,
+	named, saved: wh.Desktop_Slot_Record,
+	named_pin, saved_pin: link.Pin,
+	probe_pin: link.Pin,
+	probe_errno: i64,
+	at: u64,
+	errno: i64,
 }
 
 @(private = "file")
@@ -688,6 +816,7 @@ handoff_init_store :: proc(f: ^Handoff_Fixture) -> bool {
 		return false
 	}
 	f.next_session = view.next
+	f.store_view, f.store_view_at = view, wh.now_ms()
 	return true
 }
 
@@ -830,9 +959,9 @@ handoff_close :: proc(f: ^Handoff_Fixture) -> u32 {
 					if slot.pid != 0 && !slot.uncertain {wh.desktop_sleep()}
 				}
 				if slot.pid != 0 {errors += 1}
-				if i == f.slot && f.child_exited {
+				if i == f.slot && f.report_ready {
 					observed, complete := handoff_finished_report(&f.fault, &slot.record)
-					if !complete || observed != f.fault.observed || slot.last.wait_status != 256 ||
+					if !complete || !handoff_same_report(observed, f.fault.observed) || slot.last.wait_status != 256 ||
 					   !slot.last.reaped || slot.last.orphan_exited {errors += 1}
 					if slot.failed {
 						saved, last := slot.saved, slot.last
@@ -843,6 +972,17 @@ handoff_close :: proc(f: ^Handoff_Fixture) -> u32 {
 				}
 			}
 		}
+		if f.last.op == .reserve || f.reserved && f.unwind_stage == 5 && f.ack_progress == .None {
+			// A control ending at the reservation or the durable pre-send
+			// Reserved cut can unwind without granting Start.
+			no_start := handoff_named_absent(f.fault.home, "start-received") &&
+				handoff_named_absent(f.fault.home, "before-mkdir") &&
+				handoff_named_absent(f.fault.home, "issued") &&
+				handoff_named_absent(f.fault.store, "run-1")
+			if !no_start {errors += 1}
+			fmt.eprintfln("handoff Reserved control teardown noStart=%v cleanup=%d", no_start, errors)
+		}
+
 		for &pending in j.pending {
 			if !pending_clear(&pending, j.allocator) {errors += 1}
 		}
@@ -875,10 +1015,49 @@ handoff_close :: proc(f: ^Handoff_Fixture) -> u32 {
 }
 
 @(private = "file")
-handoff_get_tag :: proc(c: ^link.Cursor, $T: typeid) -> T {
-	value := link.get_be(c, u16)
-	if value == 0 || int(value)-1 > int(max(T)) {c.bad = true; return {}}
-	return T(value-1)
+handoff_arguments :: proc(op: Handoff_Op) -> []Handoff_Argument {
+	#partial switch op {
+	case .init:
+		@static options := [?]Handoff_Argument{.physical}
+		return options[:]
+	case .review, .launch, .spawn:
+		@static options := [?]Handoff_Argument{.Catalog, .Concurrent, .Instance, .Reload}
+		return options[:]
+	case .peer:
+		@static options := [?]Handoff_Argument{.AckPending, .Blocked, .Confirmed, .Full, .Prepared, .Settled, .UntargetedBlock}
+		return options[:]
+	case .frame:
+		@static options := [?]Handoff_Argument{.Admitted, .Prepare, .Reserved}
+		return options[:]
+	case .persist:
+		@static options := [?]Handoff_Argument{.broken, .directorySync, .fileSync, .rename, .wrongPredecessor}
+		return options[:]
+	case .beforeQueue, .queue, .queueFailed:
+		@static options := [?]Handoff_Argument{.Prepared_Ack, .Start_Ack}
+		return options[:]
+	case .flush:
+		@static options := [?]Handoff_Argument{.PreparedQueued, .StartQueued}
+		return options[:]
+	case .receive:
+		@static options := [?]Handoff_Argument{.PreparedFlushed, .StartFlushed}
+		return options[:]
+	case .issue:
+		@static options := [?]Handoff_Argument{.bytes, .consent, .exact, .grant, .level, .route, .rows, .stamp}
+		return options[:]
+	case .finish:
+		@static options := [?]Handoff_Argument{.Cancelled, .Completed, .Failed}
+		return options[:]
+	case .loss:
+		@static options := [?]Handoff_Argument{.expiry, .owner, .socket}
+		return options[:]
+	case .exit:
+		@static options := [?]Handoff_Argument{.orphan, .uncertain, .wait}
+		return options[:]
+	case .reconcile:
+		@static options := [?]Handoff_Argument{.absent, .busy, .damaged, .exact, .settled, .wrongBirth, .wrongPin}
+		return options[:]
+	}
+	return nil
 }
 
 @(private = "file")
@@ -889,9 +1068,10 @@ handoff_request :: proc(f: ^Handoff_Fixture, request: link.Request) -> bool {
 	f.request_op = link.get_be(&c, u16)
 	f.current = {}
 	if f.request_action != 2 {return link.exact(&c)}
-	if f.request_op <= 1 || int(f.request_op)-1 > int(max(Handoff_Op)) {return false}
+	tags := handoff_tags(Handoff_Op)
+	if f.request_op <= 1 || int(f.request_op) > len(tags) {return false}
 	out := &f.current
-	out.op = Handoff_Op(f.request_op-1)
+	out.op = tags[f.request_op-1]
 	#partial switch out.op {
 	case .offerPublish, .offerInvalidate, .offerTake, .offerSuccessor,
 	     .offerTakeExact, .offerInvalidateExact, .frame, .receive, .finish, .stop, .launch, .sampleRunningWait:
@@ -912,9 +1092,11 @@ handoff_request :: proc(f: ^Handoff_Fixture, request: link.Request) -> bool {
 		b.consent = link.get_bool(&c)
 	}
 	#partial switch out.op {
-	case .review, .launch, .peer, .frame, .persist, .queue, .receive, .issue,
-	     .finish, .loss, .exit, .reconcile:
-		out.arg = handoff_get_tag(&c, Handoff_Argument)
+	case .beforeQueue, .exit, .finish, .frame, .issue, .launch, .loss, .peer, .persist, .queue, .receive, .reconcile, .review:
+		code := int(link.get_be(&c, u16))
+		options := handoff_arguments(out.op)
+		if code < 1 || code > len(options) {return false}
+		out.arg = options[code-1]
 	}
 	if !link.exact(&c) {return false}
 	physical := f.id.start != .Init
@@ -953,11 +1135,18 @@ handoff_request :: proc(f: ^Handoff_Fixture, request: link.Request) -> bool {
 
 @(private = "file")
 handoff_put_event :: proc(c: ^link.Cursor, e: Handoff_Event) {
-	link.put_be(c, u16(e.op)+1)
-	link.put_be(c, u16(e.arg)+1 if e.has_arg else u16(0))
+	handoff_put_tag(c, e.op)
+	code := u16(0)
+	if e.has_arg {
+		for arg, i in handoff_arguments(e.op) {
+			if arg == e.arg {code = u16(i+1); break}
+		}
+		if code == 0 {c.bad = true; return}
+	}
+	link.put_be(c, code)
 	link.put_be(c, e.key)
 	handoff_put_binding(c, e.input)
-	link.put_be(c, u16(e.result)+1)
+	handoff_put_tag(c, e.result)
 }
 
 @(private = "file")
@@ -967,74 +1156,358 @@ handoff_named :: proc(f: ^Handoff_Fixture) -> (wh.Desktop_Slot_Record, bool) {
 }
 
 @(private = "file")
+handoff_slot_tag :: proc(phase: wh.Desktop_Slot_Phase) -> u16 {
+	switch phase {
+	case .Invalid: return 0
+	case .Idle: return 1
+	case .Intent: return 2
+	case .Prepared: return 3
+	case .Confirmed: return 4
+	case .Acknowledged: return 5
+	}
+	return 0
+}
+
+@(private = "file")
 handoff_disk :: proc(phase: wh.Desktop_Slot_Phase) -> Handoff_Disk {
-	return Handoff_Disk(int(phase)-int(wh.Desktop_Slot_Phase.Idle))
+	return Handoff_Disk(handoff_slot_tag(phase)-1)
+}
+
+@(private = "file")
+handoff_status_tag :: proc(value: app.Desktop_State) -> u16 {
+	switch value {
+	case .None: return 1
+	case .Pending: return 2
+	case .Busy: return 3
+	case .Indeterminate: return 4
+	case .Stale: return 5
+	case .Refused: return 6
+	case .Requested: return 7
+	case .Committed: return 8
+	case .Completed: return 10
+	case .Cancelled: return 11
+	case .Failed: return 12
+	}
+	return 0
 }
 
 @(private = "file")
 handoff_status :: proc(value: app.Desktop_State) -> Handoff_Status {
-	name, _ := reflect.enum_name_from_value(value)
-	status, ok := reflect.enum_from_name(Handoff_Status, name)
-	return status if ok else .Idle
+	return Handoff_Status(handoff_status_tag(value)-1)
 }
 
 @(private = "file")
-handoff_store_probe :: proc(f: ^Handoff_Fixture) -> bool {
+handoff_wire_phase :: proc(phase: wh.Desktop_Phase) -> u8 {
+	switch phase {
+	case .Empty: return 0
+	case .Intent: return 1
+	case .Prepare: return 2
+	case .Prepared_Ack: return 3
+	case .Reserved: return 4
+	case .Start_Ack: return 5
+	case .Admitted: return 6
+	case .Finished: return 7
+	case .Refused: return 8
+	}
+	return 255
+}
+
+@(private = "file")
+handoff_stage_tag :: proc(stage: wh.Desktop_Sync_Stage) -> u16 {
+	switch stage {
+	case .Before_File_Sync: return 1
+	case .After_File_Sync: return 2
+	case .Before_Directory_Sync: return 3
+	case .After_Directory_Sync: return 4
+	}
+	return 0
+}
+
+@(private = "file")
+handoff_native_pin :: proc(st: posix.stat_t) -> link.Pin {
+	return {u64(u32(st.st_dev)), u64(st.st_ino), u32(st.st_uid), u32(transmute(u16)st.st_mode)}
+}
+
+@(private = "file")
+handoff_store_probe :: proc(f: ^Handoff_Fixture, observed: ^link.Pin = nil) -> bool {
 	opened := posix.openat(posix.FD(f.fault.store), ".", {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
 	if opened < 0 {return false}
 	fd := i32(opened)
 	pin, pinned := wh.desktop_dir_pin(fd)
+	st: posix.stat_t
+	known := posix.fstat(opened, &st) == .OK
+	if observed != nil && known {observed^ = handoff_native_pin(st)}
 	result := handoff_physical_flock(fd, 2 | 4)
 	err := posix.errno()
 	unlocked := result != 0 || handoff_physical_flock(fd, 8) == 0
 	closed := posix.close(opened) == .OK
 	f.store_locked = result == -1 && err == .EWOULDBLOCK
-	return closed && unlocked && pinned && pin == f.fault.store_pin && (result == 0 || f.store_locked)
+	return closed && unlocked && known && pinned && pin == f.fault.store_pin && (result == 0 || f.store_locked)
 }
 
 @(private = "file")
-handoff_put_native :: proc(c: ^link.Cursor, f: ^Handoff_Fixture, named: ^wh.Desktop_Slot_Record) {
+handoff_put_pin :: proc(c: ^link.Cursor, pin: link.Pin) {
+	link.put_be(c, pin.device)
+	link.put_be(c, pin.inode)
+	link.put_be(c, pin.uid)
+	link.put_be(c, pin.mode)
+}
+
+// Receipt markers are immutable empty files made by the staged child.
+@(private = "file")
+handoff_put_marker :: proc(c: ^link.Cursor, dir: i32, name: cstring, until: u64) -> bool {
+	st: posix.stat_t
+	if posix.fstatat(posix.FD(dir), name, &st, {.SYMLINK_NOFOLLOW}) != .OK {
+		if posix.errno() != .ENOENT {return false}
+		link.put_bool(c, false)
+		return true
+	}
+	pin: link.Pin
+	_, valid := handoff_read_exact(dir, name, nil, &pin, until)
+	if !valid || pin != handoff_native_pin(st) {return false}
+	link.put_bool(c, true)
+	handoff_put_pin(c, pin)
+	return true
+}
+
+@(private = "file")
+handoff_cut :: proc(c: ^link.Cursor, id: u16, occurrence: u32, native: i64 = 0) {
+	link.put_be(c, id)
+	link.put_be(c, occurrence)
+	link.put_be(c, u32(1))
+	link.put_be(c, u32(1))
+	link.put_i64(c, native)
+}
+
+@(private = "file")
+handoff_put_slot :: proc(c: ^link.Cursor, record: ^wh.Desktop_Slot_Record, pin: link.Pin) {
+	raw := (cast(^[size_of(record^)]u8)record)[:]
+	hash := link.digest(raw)
+	link.put_be(c, handoff_slot_tag(record.phase))
+	handoff_put_pin(c, pin)
+	link.put_be(c, u32(len(raw)))
+	link.put_bytes(c, hash[:])
+	link.put_bytes(c, raw)
+}
+
+@(private = "file")
+handoff_put_store :: proc(c: ^link.Cursor, f: ^Handoff_Fixture) -> bool {
+	dir := f.fault.store
+	st: posix.stat_t
+	if posix.fstatat(posix.FD(dir), "instances.img", &st, {.SYMLINK_NOFOLLOW}) != .OK ||
+	   st.st_size <= 0 || st.st_size > 64*1024*1024 {return false}
+	first, alloc := make([]u8, int(st.st_size))
+	if alloc != nil {return false}
+	defer delete(first)
+	second, alloc2 := make([]u8, len(first))
+	if alloc2 != nil {return false}
+	defer delete(second)
+	pin, reopened: link.Pin
+	until := link.server_deadline(f.server)
+	_, a := handoff_read_exact(dir, "instances.img", first, &pin, until)
+	_, b := handoff_read_exact(dir, "instances.img", second, &reopened, until)
+	if !a || !b || pin != reopened || pin != handoff_native_pin(st) || !bytes.equal(first, second) {return false}
+	handoff_put_pin(c, pin)
+	link.put_be(c, u64(len(first)))
+	sum := link.digest(first)
+	link.put_bytes(c, sum[:])
+	inline := len(first) <= 2048
+	link.put_bool(c, inline)
+	if inline {link.put_bytes(c, first)}
+	return true
+}
+
+@(private = "file")
+handoff_put_frame :: proc(c: ^link.Cursor, frame: ^wh.Desktop_Frame) {
+	tag := handoff_wire_phase(frame.phase)
+	if tag == 255 || tag == 0 && frame^ != {} {c.bad = true; return}
+	link.put_be(c, tag)
+	if tag != 0 {
+		link.put_bytes(c, (cast(^[size_of(frame.record)]u8)&frame.record)[:])
+	}
+}
+
+// The preimage is sampled after request validation, including requests
+// received while parked. Only the after image carries new hook occurrences.
+@(private = "file")
+handoff_put_native :: proc(c: ^link.Cursor, f: ^Handoff_Fixture, named: ^wh.Desktop_Slot_Record, after: bool) -> bool {
+	f.sample_cut = 12
 	s := &f.table.slots[f.slot]
 	r := &s.record
+	p := &f.fault
+	named_pin: link.Pin
+	name: [40]u8
+	leaf := wh.desktop_slot_name(u8(f.slot), "record", &name)
+	raw: [size_of(named^)]u8
+	until := link.server_deadline(f.server)
+	_, exact := handoff_read_exact(p.run, leaf, raw[:], &named_pin, until)
+	if !exact || !bytes.equal(raw[:], (cast(^[size_of(named^)]u8)named)[:]) {return false}
+	f.sample_cut = 11
+	prior_lock := f.store_locked
+	probe: link.Pin
+	start := wh.now_ms()
+	known := handoff_store_probe(f, &probe)
+	held := f.store_locked
+	f.store_locked = prior_lock
+	if !known {return false}
+	at := wh.now_ms()
+	f.sample_cut = 9
+	row := f.request.index
+	offer := offer_snapshot(f.table, f.stamp)
+	published := snapshot(f.table, f.stamp)[f.slot]
+	internal_tag, public_tag := handoff_status_tag(s.last.outcome.state), handoff_status_tag(published.outcome.state)
+	if internal_tag == 0 || public_tag == 0 {return false}
+
+	link.put_be(c, u32(7))
+	handoff_cut(c, 1, row)
+	hub_counter := u64(0)
+	if f.hub != nil {hub_counter = f.hub.next_ticket}
+	for n in ([7]u64{offer.serial, offer.key.target, f.table.offer_serial, f.ticket, hub_counter,
+		f.taken.serial, f.taken.key.target}) {link.put_be(c, n)}
+	link.put_bytes(c, f.review.choice.grant[:])
+	link.put_bytes(c, f.target.binding.digests.revision[:])
+	link.put_bytes(c, f.target.binding.digests.instance[:])
+
+	f.sample_cut = 10
+	handoff_cut(c, 2, row)
+	link.put_be(c, u8(f.slot))
 	for n in ([7]u64{u64(r.child), r.child_birth, r.generation, r.ticket, f.spawn_before, f.spawn_after, r.deadline}) {
 		link.put_be(c, n)
 	}
-	link.put_be(c, u16(handoff_disk(named.phase))+1)
-	link.put_be(c, u16(handoff_disk(s.saved.phase))+1)
-	named_hash := link.digest((cast(^[size_of(named^)]u8)named)[:])
-	saved_hash := link.digest((cast(^[size_of(s.saved)]u8)&s.saved)[:])
-	link.put_bytes(c, named_hash[:])
-	link.put_bytes(c, saved_hash[:])
-	link.put_be(c, u16(handoff_status(s.last.outcome.state))+1)
-	published := snapshot(f.table, f.stamp)[f.slot]
-	link.put_be(c, u16(handoff_status(published.outcome.state))+1)
-	link.put_bool(c, s.failed)
-	link.put_bool(c, s.channel.fd < 0)
-	link.put_bool(c, f.store_locked)
-	link.put_bool(c, f.child_exited)
+	link.put_bool(c, r.child > 1)
+	if r.child > 1 {link.put_bytes(c, (cast(^[size_of(r^)]u8)r)[:])}
+
+	f.sample_cut = 11
+	handoff_cut(c, 3, row, i64(posix.Errno.EWOULDBLOCK) if held else 0)
+	link.put_be(c, start)
+	link.put_be(c, at)
+	handoff_put_pin(c, probe)
+	link.put_bool(c, held)
+	if !handoff_put_store(c, f) {return false}
+	link.put_be(c, f.store_view_at)
+	if f.store_view_at != 0 {
+		view := &f.store_view
+		link.put_be(c, view.next)
+		link.put_be(c, u32(view.rows))
+		link.put_bool(c, view.selection.present)
+		link.put_be(c, view.selection.revision)
+		link.put_bytes(c, view.selection.digests.revision[:])
+		link.put_bytes(c, view.selection.digests.instance[:])
+		link.put_be(c, view.record.session)
+		link.put_be(c, u8(1 if view.record.phase == .Starting else 0))
+	}
+	link.put_bool(c, handoff_named_absent(p.store, "run-1"))
+
+	f.sample_cut = 12
+	handoff_cut(c, 4, row)
+	handoff_put_slot(c, named, named_pin)
+	handoff_put_slot(c, &s.saved, named_pin if named^ == s.saved else f.saved_pin)
+	// The writable candidate is separately reopened until rename. Once
+	// renamed, its identity is carried by the independently read named file.
+	candidate: wh.Desktop_Slot_Record
+	candidate_pin: link.Pin
+	exists := f.writing && f.prepared_entered && p.temporary[0] != 0 &&
+		!handoff_named_absent(p.run, cstring(&p.temporary[0]))
+	link.put_bool(c, exists)
+	if exists {
+		_, complete := handoff_read_exact(p.run, cstring(&p.temporary[0]),
+			(cast(^[size_of(candidate)]u8)&candidate)[:], &candidate_pin, until)
+		if !complete || candidate != p.next ||
+		   (wh.Desktop_File{candidate_pin.device, candidate_pin.inode}) != p.temp_pin {return false}
+		handoff_put_slot(c, &candidate, candidate_pin)
+	}
 	link.put_be(c, u32(f.sync_count))
+	from_sync := f.reported_syncs if after else f.sync_count
+	link.put_be(c, u32(f.sync_count-from_sync))
+	for &cut, i in f.syncs[from_sync:f.sync_count] {
+		handoff_cut(c, 4, u32(from_sync+i), cut.errno)
+		link.put_be(c, cut.slot)
+		link.put_be(c, handoff_slot_tag(cut.phase))
+		link.put_be(c, handoff_stage_tag(cut.stage))
+		link.put_be(c, cut.at)
+		link.put_bool(c, cut.named != {})
+		if cut.named != {} {handoff_put_slot(c, &cut.named, cut.named_pin)}
+		link.put_bool(c, cut.saved != {})
+		if cut.saved != {} {handoff_put_slot(c, &cut.saved, cut.saved_pin)}
+		link.put_bool(c, cut.probe_pin != {})
+		if cut.probe_pin != {} {
+			handoff_put_pin(c, cut.probe_pin)
+			link.put_i64(c, cut.probe_errno)
+		}
+	}
+	link.put_i64(c, i64(p.file_errno))
+	link.put_i64(c, i64(p.directory_errno))
+	link.put_bool(c, p.installed)
+	link.put_bool(c, p.restored)
+
+	f.sample_cut = 13
+	handoff_cut(c, 5, row)
+	link.put_bool(c, s.channel.fd < 0)
+	link.put_bool(c, s.channel.sending)
+	link.put_be(c, handoff_wire_phase(s.ack))
+	link.put_be(c, u32(s.channel.read_at))
+	link.put_be(c, u32(s.channel.write_at))
+	handoff_put_frame(c, &s.channel.incoming)
+	handoff_put_frame(c, &s.channel.outgoing)
+	handoff_put_frame(c, &f.child_wire)
+	if !handoff_put_marker(c, p.home, "prepared-received", until) ||
+	   !handoff_put_marker(c, p.home, "reserved", until) ||
+	   !handoff_put_marker(c, p.home, "start-received", until) {return false}
 	link.put_be(c, u32(f.ack_count))
-	for n in f.fault.observed.callback {link.put_be(c, n)}
-	link.put_be(c, u32(f.sync_count-f.reported_syncs))
-	for cut in f.syncs[f.reported_syncs:f.sync_count] {
+	from_ack := f.reported_acks if after else f.ack_count
+	link.put_be(c, u32(f.ack_count-from_ack))
+	for cut, i in f.acks[from_ack:f.ack_count] {
+		handoff_cut(c, 5, u32(from_ack+i))
 		link.put_be(c, cut.slot)
-		link.put_be(c, u16(cut.phase))
-		link.put_be(c, u16(cut.stage)+1)
-		link.put_be(c, u16(cut.named))
-		link.put_be(c, u16(cut.saved))
-	}
-	link.put_be(c, u32(f.ack_count-f.reported_acks))
-	for cut in f.acks[f.reported_acks:f.ack_count] {
-		link.put_be(c, cut.slot)
-		link.put_be(c, u16(cut.phase))
+		link.put_be(c, handoff_wire_phase(cut.phase))
 		link.put_bool(c, cut.sent)
+		link.put_be(c, f.ack_times[from_ack+i])
 	}
-	link.put_i64(c, i64(f.fault.file_errno))
-	link.put_i64(c, i64(f.fault.directory_errno))
-	link.put_bool(c, f.fault.installed)
-	link.put_bool(c, f.fault.restored)
-	link.put_bytes(c, (cast(^[size_of(named^)]u8)named)[:])
-	link.put_bytes(c, (cast(^[size_of(s.saved)]u8)&s.saved)[:])
+
+	f.sample_cut = 14
+	handoff_cut(c, 6, row)
+	link.put_bool(c, f.report_ready)
+	link.put_bool(c, f.child_exited)
+	link.put_be(c, p.hook_at)
+	link.put_be(c, p.lost_at)
+	if f.report_ready {
+		for n in p.observed.callback {link.put_be(c, n)}
+		handoff_put_pin(c, p.observed.result_pin)
+		handoff_put_pin(c, p.observed.completion_pin)
+		link.put_be(c, p.observed.result_size)
+		link.put_bytes(c, p.observed.result[:p.observed.result_size])
+		if f.child_exited {
+			link.put_i64(c, i64(p.observed.exit_pid))
+			link.put_i64(c, i64(p.observed.exit_status))
+		}
+	}
+
+	f.sample_cut = 15
+	handoff_cut(c, 7, row)
+	link.put_be(c, internal_tag)
+	link.put_be(c, public_tag)
+	link.put_bool(c, s.failed)
+	link.put_i64(c, i64(s.last.wait_status))
+	link.put_be(c, s.stop_at)
+	for bit in ([7]bool{s.term_sent, s.kill_sent, s.last.reaped, s.uncertain, published.reaped,
+		published.blocked, published.orphan_exited}) {link.put_bool(c, bit)}
+	if after && named^ == s.saved {f.saved_pin = named_pin}
+	if c.bad {return false}
+	f.sample_cut = 0
+	return true
+}
+
+@(private = "file")
+handoff_sample_before :: proc(f: ^Handoff_Fixture) -> bool {
+	f.before_size = 0
+	if f.request_action == 1 {return true}
+	if f.table == nil {return false}
+	named, valid := handoff_named(f)
+	if !valid {return false}
+	c := link.Cursor{data = f.before[:]}
+	if !handoff_put_native(&c, f, &named, false) {return false}
+	f.before_size = c.offset
+	return true
 }
 
 @(private = "file")
@@ -1126,7 +1599,7 @@ handoff_reply :: proc(f: ^Handoff_Fixture, event: Handoff_Event) -> bool {
 			h.expected = .AdmissionInterrupted if h.exchange == .Prepare else .Indeterminate
 		}
 	}
-	buf: [8192]u8
+	buf: [32768]u8
 	c := link.Cursor{data = buf[:]}
 	link.put_bytes(&c, f.request.frame.hash[:])
 	link.put_be(&c, f.request_action)
@@ -1138,7 +1611,9 @@ handoff_reply :: proc(f: ^Handoff_Fixture, event: Handoff_Event) -> bool {
 	handoff_put_projection(&c, actual)
 	link.put_bool(&c, f.request_action != 3)
 	if f.id.schema == .Current {handoff_put_history(&c, h)}
-	handoff_put_native(&c, f, &disk)
+	link.put_bool(&c, f.before_size != 0)
+	if f.before_size != 0 {link.put_bytes(&c, f.before[:f.before_size])}
+	if !handoff_put_native(&c, f, &disk, true) {return false}
 	link.put_be(&c, f.cleanup_errors)
 	if c.bad || link.reply(f.server, buf[:c.offset]) != .None {return false}
 	f.request_action = 0
@@ -1274,12 +1749,55 @@ handoff_enter_key :: proc(f: ^Handoff_Fixture) -> bool {
 		handoff_wait_flag(f, "before-prepare") && handoff_store_probe(f) && f.store_locked
 }
 
+// A requested observation may receive the child's file publication
+// notification. It neither waits for the process nor advances the slot.
+@(private = "file")
+handoff_completion_ready :: proc(dir: i32, until: u64) -> bool {
+	if !handoff_named_absent(dir, "completion") {return true}
+	queue, err := kqueue.kqueue()
+	if err != .NONE || queue < 0 {return false}
+	notes := [1]kqueue.KEvent{{ident = uintptr(dir), filter = .VNode, flags = {.Add, .Clear}}}
+	notes[0].fflags.vnode = {.Write}
+	immediate: posix.timespec
+	count, armed := kqueue.kevent(queue, notes[:], nil, &immediate)
+	ready := false
+	if count == 0 && armed == .NONE {
+		for {
+			now := wh.now_ms()
+			if now == 0 || now >= until {break}
+			if !handoff_named_absent(dir, "completion") {ready = true; break}
+			left := until-now
+			timeout := posix.timespec{tv_sec = posix.time_t(left/1000), tv_nsec = i64(left%1000)*1_000_000}
+			events: [1]kqueue.KEvent
+			n, event_error := kqueue.kevent(queue, nil, events[:], &timeout)
+			if event_error == .EINTR {continue}
+			if event_error != .NONE || n != 1 || events[0].filter != .VNode ||
+			   events[0].ident != uintptr(dir) || .Error in events[0].flags || .EOF in events[0].flags {break}
+		}
+	}
+	closed := posix.close(queue) == .OK
+	return ready && closed
+}
+
+@(private = "file")
+handoff_parked_report :: proc(f: ^Handoff_Fixture) -> bool {
+	p := &f.fault
+	if f.notice || f.report_ready {return false}
+	r := &f.table.slots[f.slot].record
+	until := min(link.server_deadline(f.server), p.hook_at+min(8000, max(u64)-p.hook_at))
+	if !handoff_completion_ready(p.home, until) {return false}
+	report, exact := handoff_finished_report(p, r)
+	if !exact || !handoff_store_probe(f) || f.store_locked {return false}
+	p.observed, f.report_ready = report, true
+	return true
+}
+
 @(private = "file")
 handoff_failure_report :: proc(f: ^Handoff_Fixture) -> bool {
 	p := &f.fault
 	if f.notice {return false}
 	r := &f.table.slots[f.slot].record
-	until := min(link.server_deadline(f.server), p.hook_at+8000)
+	until := min(link.server_deadline(f.server), p.hook_at+min(8000, max(u64)-p.hook_at))
 	for wh.now_ms() < until {
 		state, info, err := handoff_timer_peek(r.child, until)
 		switch state {
@@ -1290,8 +1808,9 @@ handoff_failure_report :: proc(f: ^Handoff_Fixture) -> bool {
 			   info.si_code.chld != .EXITED || info.si_status != 1 {return false}
 			observed, complete := handoff_finished_report(p, r)
 			if !complete || !handoff_store_probe(f) || f.store_locked {return false}
+			observed.exit_pid, observed.exit_status = i32(info.si_pid), info.si_status
 			p.observed = observed
-			f.child_exited = true
+			f.child_exited, f.report_ready = true, true
 			return true
 		}
 	}
@@ -1328,7 +1847,7 @@ handoff_loss :: proc(f: ^Handoff_Fixture, loss: Handoff_Argument) -> bool {
 	case: return false
 	}
 	if f.hub != nil && f.child_failure == .None {
-		f.child_failure = .Indeterminate if f.fault.reserved || f.notice else .AdmissionInterrupted
+		f.child_failure = .AdmissionInterrupted if f.history.exchange == .Prepare else .Indeterminate
 	}
 	return handoff_store_probe(f)
 }
@@ -1403,14 +1922,56 @@ handoff_install_fault :: proc(f: ^Handoff_Fixture, stage: wh.Desktop_Sync_Stage)
 	return true
 }
 
+// A void production hook cannot cancel slot_write. Close the channel
+// before returning so unwind can never release a queued ack to the child.
+@(private = "file")
+handoff_stop_parked :: proc(f: ^Handoff_Fixture, stage: u16, reason: string) {
+	if f.unwind {return}
+	f.unwind = true
+	f.unwind_stage = stage
+	f.unwind_syncs, f.unwind_acks = f.sync_count, f.ack_count
+	if !wh.desktop_channel_close(&f.table.slots[f.slot].channel) {f.cleanup_errors += 1}
+	fmt.eprintfln("handoff parked unwind row=%d stage=%d reason=%s", f.request.index, stage, reason)
+}
+
+@(private = "file")
+handoff_audit_unwind :: proc(f: ^Handoff_Fixture) {
+	slot := &f.table.slots[f.slot]
+	syncs, acks := f.sync_count-f.unwind_syncs, f.ack_count-f.unwind_acks
+	no_grant := !slot.channel.sending && slot.channel.fd < 0 && slot.ack == .Empty &&
+		slot.last.outcome.state != .Committed
+	if acks > 1 || acks == 1 && f.acks[f.unwind_acks].sent || !no_grant {f.cleanup_errors += 1}
+	if f.unwind_stage == 5 {
+		if syncs != 0 || acks != 0 {f.cleanup_errors += 1}
+	} else {
+		// Even when the remaining writer callbacks are explained, Close
+		// at a sync hook cannot produce a clean terminal receipt.
+		f.cleanup_errors += 1
+	}
+	named, valid := handoff_named(f)
+	if !valid {f.cleanup_errors += 1}
+	fmt.eprintfln("handoff unwind stage=%d syncs=%d acks=%d named=%v saved=%v noGrant=%v cleanup=%d",
+		f.unwind_stage, syncs, acks, named.phase, slot.saved.phase, no_grant, f.cleanup_errors)
+}
+
 @(private = "file")
 handoff_park :: proc(f: ^Handoff_Fixture, stage: wh.Desktop_Sync_Stage, completed: Handoff_Event) -> bool {
 	if !handoff_reply(f, completed) {return false}
 	for {
 		req, err := link.next(f.server)
-		if err != .None {return false}
-		if req.closing {f.closing = true; return true}
-		if !handoff_request(f, req) || f.request_action != 2 {return false}
+		if err != .None {
+			handoff_stop_parked(f, handoff_stage_tag(stage), "read")
+			return false
+		}
+		if req.closing {
+			f.closing = true
+			handoff_stop_parked(f, handoff_stage_tag(stage), "close")
+			return true
+		}
+		if !handoff_request(f, req) || f.request_action != 2 || !handoff_sample_before(f) {
+			handoff_stop_parked(f, handoff_stage_tag(stage), "request")
+			return false
+		}
 		input := f.current
 		event := Handoff_Event{op = input.op, input = f.binding, key = f.ticket}
 		#partial switch input.op {
@@ -1418,11 +1979,11 @@ handoff_park :: proc(f: ^Handoff_Fixture, stage: wh.Desktop_Sync_Stage, complete
 			if !handoff_loss(f, input.arg) {return false}
 			event.arg, event.has_arg, event.result = input.arg, true, .Interrupted
 		case .childFailure:
-			if f.child_result != .None || f.loss == .None || !handoff_failure_report(f) {return false}
-			// The report reader validates the actual false Prepare result,
-			// callback entry and return, and the complete exit evidence.
-			f.child_result = .Indeterminate if f.fault.reserved else .AdmissionInterrupted
-			event.result = .Indeterminate if f.fault.reserved else .AdmissionInterrupted
+			if f.child_result != .None || f.loss == .None || !handoff_parked_report(f) {return false}
+			// The child report proves the callback result. Exact exit
+			// evidence is separate and belongs to the sole reap.
+			f.child_result = handoff_report_class(f)
+			event.result = .AdmissionInterrupted if f.child_result == .AdmissionInterrupted else .Indeterminate
 		case .persist:
 			if input.arg == .broken {
 				if f.loss == .None {f.fault.lost_at = wh.now_ms()}
@@ -1432,7 +1993,9 @@ handoff_park :: proc(f: ^Handoff_Fixture, stage: wh.Desktop_Sync_Stage, complete
 				stage == .After_File_Sync && input.arg == .rename ||
 				stage == .Before_Directory_Sync && input.arg == .directorySync
 			return valid
-		case: return false
+		case:
+			f.error_cut = 8
+			return false
 		}
 		if !handoff_reply(f, event) {return false}
 	}
@@ -1459,9 +2022,31 @@ handoff_sync :: proc(user: rawptr, slot: u8, phase: wh.Desktop_Slot_Phase, stage
 		}
 	}
 	if f.sync_count == len(f.syncs) || slot >= wh.DESKTOP_SLOTS {f.error_cut = 4; return}
-	disk, _ := wh.desktop_slot_read(f.table.dir, slot)
-	f.syncs[f.sync_count] = {slot, phase, stage, disk.phase, f.table.slots[slot].saved.phase}
+	disk, status := wh.desktop_slot_read(f.table.dir, slot)
+	observed_errno := i64(0)
+	if stage == .After_File_Sync && p.installed && p.fault == .Pipe {observed_errno = i64(file_errno)}
+	if stage == .After_Directory_Sync && p.installed && p.fault == .Directory {observed_errno = i64(file_errno)}
+	cut := &f.syncs[f.sync_count]
+	cut^ = {slot = slot, phase = phase, stage = stage, named = disk,
+		saved = f.table.slots[slot].saved, at = wh.now_ms(), errno = observed_errno}
 	f.sync_count += 1
+	if status == .Valid {
+		name: [40]u8
+		leaf := wh.desktop_slot_name(slot, "record", &name)
+		raw: [size_of(disk)]u8
+		_, valid := handoff_read_exact(f.table.dir, leaf, raw[:], &cut.named_pin, link.server_deadline(f.server))
+		if !valid || !bytes.equal(raw[:], (cast(^[size_of(disk)]u8)&disk)[:]) {f.error_cut = 4; return}
+	} else if status != .Missing {f.error_cut = 4; return}
+	if cut.saved != {} {
+		cut.saved_pin = cut.named_pin if cut.saved == cut.named else f.saved_pin
+	}
+	if p.store >= 0 {
+		old_lock := f.store_locked
+		known := handoff_store_probe(f, &cut.probe_pin)
+		cut.probe_errno = i64(posix.Errno.EWOULDBLOCK) if f.store_locked else 0
+		f.store_locked = old_lock
+		if !known {f.error_cut = 4; return}
+	}
 	if !f.writing || f.error_cut != 0 || f.closing {return}
 	if int(slot) != f.slot || phase != p.next.phase {f.error_cut = 4; return}
 	event := Handoff_Event{op = f.current.op, arg = f.current.arg, has_arg = true,
@@ -1479,7 +2064,11 @@ handoff_sync :: proc(user: rawptr, slot: u8, phase: wh.Desktop_Slot_Phase, stage
 		if !complete || !handoff_writer_matches(f, p, p.candidate) {f.error_cut = 4; return}
 		f.prepared_entered = true
 		f.file_synced = false
-		if !handoff_park(f, stage, event) {f.error_cut = 4; return}
+		if !handoff_park(f, stage, event) {
+			handoff_stop_parked(f, handoff_stage_tag(stage), "operation")
+			if f.error_cut == 0 {f.error_cut = 4}
+			return
+		}
 		handoff_physical_errno()^ = 0
 	case .After_File_Sync:
 		if p.fault == .Pipe {
@@ -1491,10 +2080,16 @@ handoff_sync :: proc(user: rawptr, slot: u8, phase: wh.Desktop_Slot_Phase, stage
 		if f.current.arg == .fileSync {
 			if file_errno != 0 {f.error_cut = 4; return}
 			f.file_synced = true
-			if !handoff_park(f, stage, event) {f.error_cut = 4}
+			if !handoff_park(f, stage, event) {
+				handoff_stop_parked(f, handoff_stage_tag(stage), "operation")
+				if f.error_cut == 0 {f.error_cut = 4}
+			}
 		}
 	case .Before_Directory_Sync:
-		if f.current.arg != .rename || disk != p.next || !handoff_park(f, stage, event) {f.error_cut = 4}
+		if f.current.arg != .rename || disk != p.next || !handoff_park(f, stage, event) {
+			handoff_stop_parked(f, handoff_stage_tag(stage), "operation")
+			if f.error_cut == 0 {f.error_cut = 4}
+		}
 	}
 }
 
@@ -1503,10 +2098,16 @@ handoff_ack :: proc(user: rawptr, slot: u8, phase: wh.Desktop_Phase, sent: bool)
 	f := (^Handoff_Fixture)(user)
 	if f.ack_count == len(f.acks) {f.error_cut = 5; return}
 	f.acks[f.ack_count] = {slot, phase, sent}
+	f.ack_times[f.ack_count] = wh.now_ms()
 	f.ack_count += 1
+	if !sent && f.writing && (f.closing || f.error_cut != 0) {
+		handoff_stop_parked(f, 5, "ack-veto")
+		return
+	}
 	if sent || !f.writing || f.error_cut != 0 || f.closing || f.loss != .None || is_stopping(f.table, f.slot) {return}
 	if f.current.op != .persist || f.current.arg != .directorySync ||
 	   int(slot) != f.slot || f.table.slots[slot].saved != f.fault.next {
+		handoff_stop_parked(f, 5, "ack-preimage")
 		f.error_cut = 5
 		return
 	}
@@ -1517,30 +2118,37 @@ handoff_ack :: proc(user: rawptr, slot: u8, phase: wh.Desktop_Phase, sent: bool)
 	f.writing = false
 	observed := handoff_reply(f, {op = .persist, arg = .directorySync, has_arg = true,
 		key = f.ticket, input = f.binding, result = .Confirmed if reserved else .Prepared})
-	if !observed || !handoff_next_step(f) {f.error_cut = 5; return}
+	if !observed || !handoff_next_step(f) {handoff_stop_parked(f, 5, "next"); f.error_cut = 5; return}
 	if f.closing {return}
 	if f.hub != nil && f.current.op == .beforeQueue {
-		if f.current.arg != ack {f.error_cut = 5; return}
+		if f.current.arg != ack {handoff_stop_parked(f, 5, "ack-kind"); f.error_cut = 5; return}
 		f.send_cut = .Start_Ack if reserved else .Prepared_Ack
 		if !handoff_reply(f, {op = .beforeQueue, arg = ack, has_arg = true,
 			key = f.ticket, input = f.binding, result = .Observed}) ||
-		   !handoff_next_step(f) {f.error_cut = 5; return}
+		   !handoff_next_step(f) {handoff_stop_parked(f, 5, "next"); f.error_cut = 5; return}
 	}
 	if f.closing {return}
 	if f.current.op == .loss {
-		if !handoff_loss(f, f.current.arg) {f.error_cut = 5}
+		if !handoff_loss(f, f.current.arg) {handoff_stop_parked(f, 5, "loss"); f.error_cut = 5}
 		return
 	}
 	if f.current.op != .queue || f.current.arg != ack ||
-	   f.hub != nil && f.send_cut == .None {f.error_cut = 5}
+	   f.hub != nil && f.send_cut == .None {
+		handoff_stop_parked(f, 5, "operation")
+		f.error_cut = 5
+	}
 }
 
 @(private = "file")
 handoff_next_step :: proc(f: ^Handoff_Fixture) -> bool {
 	req, err := link.next(f.server)
 	if err != .None {return false}
-	if req.closing {f.closing = true; return true}
-	return handoff_request(f, req) && f.request_action == 2
+	if req.closing {
+		f.closing = true
+		handoff_stop_parked(f, 5, "close")
+		return true
+	}
+	return handoff_request(f, req) && f.request_action == 2 && handoff_sample_before(f)
 }
 
 @(private = "file")
@@ -1617,15 +2225,34 @@ handoff_prepare_fault :: proc(f: ^Handoff_Fixture) -> bool {
 }
 
 @(private = "file")
-handoff_frame_ready :: proc(f: ^Handoff_Fixture) -> bool {
+handoff_frame_ready :: proc(f: ^Handoff_Fixture, phase: wh.Desktop_Phase) -> bool {
 	s := &f.table.slots[f.slot]
 	if s.channel.fd < 0 {return false}
 	wait := posix.pollfd{fd = posix.FD(s.channel.fd), events = {.IN}}
 	start := wh.now_ms()
 	for wh.now_ms()-start < 3000 && wh.now_ms() < link.server_deadline(f.server) {
 		got := posix.poll(&wait, 1, 5)
-		if got > 0 {return .IN in wait.revents}
 		if got < 0 && posix.errno() != .EINTR {return false}
+		if got <= 0 {continue}
+		if .IN not_in wait.revents {return false}
+		// Observe the complete immutable frame without consuming a byte.
+		// slot_messages remains the only reader that advances the channel.
+		raw: [size_of(wh.Desktop_Frame)+1]u8
+		n := posix.recv(wait.fd, raw_data(raw[:]), len(raw), {.PEEK})
+		if n < 0 {
+			err := posix.errno()
+			if err == .EINTR || err == .EAGAIN {continue}
+			return false
+		}
+		if n == 0 || n > size_of(wh.Desktop_Frame) {return false}
+		if n == size_of(wh.Desktop_Frame) {
+			frame: wh.Desktop_Frame
+			copy((cast(^[size_of(frame)]u8)&frame)[:], raw[:n])
+			if frame.phase != phase || frame.record != s.record {return false}
+			f.child_wire = frame
+			return true
+		}
+		wh.desktop_sleep()
 	}
 	return false
 }
@@ -1682,13 +2309,14 @@ handoff_frame :: proc(f: ^Handoff_Fixture, input: Handoff_Stimulus) -> bool {
 	if !exact || !bytes.equal(f.store_image, f.store_readback) ||
 	   !(notice || (handoff_release(f, "reserved", &f.hold_reserved) if reserved else
 	     handoff_release(f, "before-prepare", &f.hold_prepare))) ||
-	   !handoff_frame_ready(f) || !handoff_prepare_fault(f) {return false}
+	   !handoff_frame_ready(f, .Admitted if notice else (.Reserved if reserved else .Prepare)) || !handoff_prepare_fault(f) {return false}
 	s := &f.table.slots[f.slot]
 	n, a := f.sync_count, f.ack_count
 	published := snapshot(f.table, f.stamp)[f.slot]
 	f.writing = true
 	slot_messages(f.table, f.slot, is_stopping(f.table, f.slot))
 	f.writing = false
+	if f.unwind {handoff_audit_unwind(f)}
 
 	// Restore pathname faults even when the nested request or writer failed.
 	name: [40]u8
@@ -1701,8 +2329,8 @@ handoff_frame :: proc(f: ^Handoff_Fixture, input: Handoff_Stimulus) -> bool {
 		// Do not restore over a potentially reused descriptor.
 		f.cleanup_errors += 1
 	}
-	if f.error_cut != 0 || f.cleanup_errors != 0 || !f.prepared_entered {return false}
 	if f.closing {return true}
+	if f.error_cut != 0 || f.cleanup_errors != 0 || !f.prepared_entered {return false}
 
 	broken := f.current.arg == .broken
 	if broken {
@@ -1718,7 +2346,7 @@ handoff_frame :: proc(f: ^Handoff_Fixture, input: Handoff_Stimulus) -> bool {
 			if !valid || retained != p.temp_pin || !intact || prior != p.intent_pin || f.sync_count != n+2 {return false}
 		}
 		if f.hub != nil && f.child_failure == .None {
-		f.child_failure = .Indeterminate if f.fault.reserved || f.notice else .AdmissionInterrupted
+		f.child_failure = .AdmissionInterrupted if f.history.exchange == .Prepare else .Indeterminate
 	}
 	} else {
 		pin, visible := handoff_check_image(p.run, leaf, &p.next)
@@ -1740,9 +2368,9 @@ handoff_frame :: proc(f: ^Handoff_Fixture, input: Handoff_Stimulus) -> bool {
 		   s.last.outcome.state != .Requested) {return false}
 	}
 	if !handoff_store_probe(f) {return false}
-	if f.child_exited {
+	if f.report_ready {
 		again, valid := handoff_finished_report(p, &s.record)
-		if !valid || again != p.observed || !handoff_store_unchanged(f) {return false}
+		if !valid || !handoff_same_report(again, p.observed) || !handoff_store_unchanged(f) {return false}
 	}
 	if owner_lost && f.loss != .owner {return false}
 	if f.current.op == .loss && !broken {
@@ -1793,10 +2421,10 @@ handoff_wait_exit :: proc(f: ^Handoff_Fixture) -> bool {
 		case .Running: wh.desktop_sleep()
 		case .Exited:
 			if err != .NONE || i32(info.si_pid) != s.pid || info.si_code.chld != .EXITED ||
-			   info.si_status != (1 if f.child_exited else 0) {return false}
+			   info.si_status != (1 if f.report_ready else 0) {return false}
 			slot_wait(f.table, f.slot)
 			return s.pid == 0 && s.last.reaped && !s.last.orphan_exited &&
-				s.last.wait_status == (256 if f.child_exited else 0)
+				s.last.wait_status == (256 if f.report_ready else 0)
 		}
 	}
 	return false
@@ -1889,6 +2517,11 @@ handoff_apply :: proc(f: ^Handoff_Fixture) -> bool {
 		   f.review.choice.preview == {} || f.review.choice.grant == {} ||
 		   f.review.choice.next_session != (0 if mode == .Instance_Reload else 1) || f.review.choice.active_count != 0 ||
 		   f.review.choice.active_sessions != {} {return false}
+		b := &f.target.binding
+		pin := ins.Root_Pin{b.root.device, b.root.inode}
+		if ins.execution_transact(local.target_of(&f.target), Handoff_ID, false, &pin, &f.store_view, handoff_read_store) != .None ||
+		   f.store_view.selection.digests != (x.Digests{b.digests.revision, b.digests.instance}) {return false}
+		f.store_view_at = wh.now_ms()
 		f.binding = HANDOFF_PLAN_A if f.review.selected == f.digests[0] else HANDOFF_PLAN_B
 		f.binding.stamp = f.stamp.selection_generation
 		if mode != .Instance_Reload {f.binding.session = f.review.choice.next_session}
@@ -1941,6 +2574,9 @@ handoff_apply :: proc(f: ^Handoff_Fixture) -> bool {
 		if ins.execution_transact(local.target_of(&f.target), Handoff_ID, false, &pin, &view, handoff_read_store) != .None ||
 		   view.next != 2 || view.rows != 1 || handoff_flag(f, "before-mkdir") ||
 		   !handoff_named_absent(f.fault.store, "run-1") {return false}
+		if !view.selection.present || view.selection.digests != f.review.selected ||
+		   view.record.session != 1 || view.record.phase != .Starting {return false}
+		f.store_view, f.store_view_at = view, wh.now_ms()
 		f.reserved = true
 		f.next_session = view.next
 		f.child_phase = .Reserved
@@ -1953,8 +2589,8 @@ handoff_apply :: proc(f: ^Handoff_Fixture) -> bool {
 		if f.child_result != .None || f.child_failure == .None {return false}
 		if f.fault.lost_at == 0 {f.fault.lost_at = f.fault.hook_at}
 		if !handoff_failure_report(f) || !handoff_store_unchanged(f) {return false}
-		f.child_result = .Indeterminate if f.fault.reserved else .AdmissionInterrupted
-		event.key, event.input, event.result = f.ticket, f.binding, .Indeterminate if f.fault.reserved else .AdmissionInterrupted
+		f.child_result = handoff_report_class(f)
+		event.key, event.input, event.result = f.ticket, f.binding, .AdmissionInterrupted if f.child_result == .AdmissionInterrupted else .Indeterminate
 	case .mkdir:
 		if f.child_phase != .StartReceived || !handoff_release(f, "start-received", &f.hold_start) ||
 		   !handoff_wait_flag(f, "before-start") || !handoff_run_phase(f, .Starting) {return false}
@@ -2002,12 +2638,13 @@ handoff_apply :: proc(f: ^Handoff_Fixture) -> bool {
 		if !known {return false}
 		event = {op = input.op, key = input.key, input = f.binding, result = result}
 	case .exit:
-		if input.arg != .wait || !(f.child_exited || f.winner != .None ||
+		if input.arg != .wait || !(f.report_ready || f.winner != .None ||
 			f.notice && j.slots[f.slot].last.outcome.state == .Committed) ||
 		   !handoff_release(f, "reload-admitted", &f.hold_admitted) ||
 		   !handoff_release(f, "before-settle", &f.hold_settle) || !handoff_wait_exit(f) {return false}
 		event = {input.op, .wait, true, f.ticket, f.binding, .Exited}
 	case:
+		f.error_cut = 8
 		return false
 	}
 	return handoff_reply(f, event)
@@ -2021,7 +2658,7 @@ handoff_error :: proc(f: ^Handoff_Fixture, cut: u16, cleanup: u32) {
 	link.put_bytes(&c, f.request.frame.hash[:])
 	link.put_be(&c, f.request_action)
 	link.put_be(&c, f.request_op)
-	link.put_be(&c, u8(3 if f.error_cut != 0 || cleanup != 0 else 2))
+	link.put_be(&c, u8(3 if f.sample_cut != 0 || f.error_cut != 0 && f.error_cut != 8 || cleanup != 0 else 2))
 	link.put_be(&c, cut)
 	link.put_i64(&c, i64(f.fault.file_errno) if f.fault.file_errno != 0 else i64(f.fault.directory_errno))
 	link.put_be(&c, cleanup)
@@ -2040,11 +2677,12 @@ deskproof_serve :: proc() -> bool {
 			errors := handoff_close(&f)
 			return link.closed(&server, errors, u32(errors != 0)) == .None
 		}
-		if !handoff_request(&f, req) || !handoff_apply(&f) {
+		if !handoff_request(&f, req) || !handoff_sample_before(&f) || !handoff_apply(&f) {
 			cleanup := handoff_close(&f)
 			fmt.eprintfln("handoff step=%d op=%v cut=%d file_errno=%d directory_errno=%d cleanup=%d",
 				f.request.index, f.current.op, f.error_cut, f.fault.file_errno, f.fault.directory_errno, cleanup)
-			handoff_error(&f, f.error_cut if f.error_cut != 0 else 7, cleanup)
+			remote := f.sample_cut if f.sample_cut != 0 else (f.error_cut if f.error_cut != 0 else 7)
+			handoff_error(&f, remote, cleanup)
 			_ = link.abort_server(&server)
 			return false
 		}
