@@ -6,8 +6,10 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import signal
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -18,6 +20,9 @@ from publication_fixtures import BATCH, DRAFT, UPDATE, WRIKE, Draft, Resend, Wri
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import native_tests
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "odin" / "catalog"))
+from fixture_fds import fd_env
 
 IDS = {"A": 101, "B": 202}
 GMAIL_TEST = "main.gmail_draft_loopback_workflow"
@@ -144,11 +149,30 @@ def record_ref(body):
     return {"size": str(len(body)), "hash": hashlib.sha256(body).hexdigest()}
 
 
-def check_ref(ref, blobs):
-    require(ref is not None and tuple(sorted(ref)) == ("hash", "size"), "output reference")
-    matching = [body for body in blobs if record_ref(body) == ref]
-    require(len(matching) == 1, "committed receipt does not name an exact result blob")
-    return matching[0]
+def blob_name(view, key, ref):
+    # runhost.result_hash_input binds each blob to the run and full ticket,
+    # even when two recorded results contain identical bytes.
+    rid = int(view["id"])
+    identity = struct.pack("<Q", rid) + bytes.fromhex(view["definition"] + view["policy"])
+    ticket = struct.pack("<QIIIIQI", rid, *map(int, key), int(ref["size"]))
+    return "r-" + hashlib.sha256(identity + ticket + bytes.fromhex(ref["hash"])).hexdigest()
+
+
+def literal_ref(plan, step, expected, ref):
+    node_id = plan["steps"][step]["nodeId"]
+    node, = [node for node in plan["nodes"] if node["id"] == node_id]
+    require(node["kind"] == "literal", f"saved step {step} is not a literal")
+    body = node["text"].encode()
+    require(body == expected and ref == record_ref(body),
+            f"literal step {step} does not match its saved source and receipt")
+
+
+def check_ref(view, key, ref, blobs):
+    require(type(ref) is dict and set(ref) == {"hash", "size"}, "output reference")
+    name = blob_name(view, key, ref)
+    require(name in blobs and record_ref(blobs[name]) == ref,
+            "committed receipt does not name an exact result blob")
+    return name, blobs[name]
 
 
 def read_regular(path):
@@ -171,6 +195,7 @@ class Replay:
         self.wire = dict(requests=0, method="", path="", owner="", reviewedBytes=False, draftPosts=0,
                          messageSends=0, previewGets=0, liveGets=0, reconciliationGets=0)
         self.serials, self.identities = {}, {}
+        self.launches, self.staged_blobs = {}, {}
         self.adapter = dict.fromkeys(IDS, "")
         self.journals = {owner: empty_journal() for owner in IDS}
         self.raw = {}
@@ -204,7 +229,7 @@ class Replay:
     def child(self, argv, env=None, fds=()):
         values = dict(self.f.env)
         for key in list(values):
-            if key.startswith(("RH_", "GMAIL_DRAFT_")) or (key.startswith("NOKO_CATALOG_") and not fds):
+            if key.startswith(("RH_", "GMAIL_DRAFT_", "NOKO_CATALOG_")) or key == "NOKO_WRIKE_TEST_CUT":
                 del values[key]
         values.update(env or {})
         return subprocess.Popen([str(arg) for arg in argv], cwd=self.f.cwd, env=values, pass_fds=fds,
@@ -253,6 +278,8 @@ class Replay:
                                                 for m, p, b, r in delta])
         for method, path, body, reader in delta:
             if method == "GET":
+                if self.family == UPDATE:
+                    require(reader in ("original", "changed"), "Resend update read lacked a schedule response")
                 key = {"approve": "previewGets", "reconcile": "reconciliationGets"}.get(phase, "liveGets")
                 self.wire[key] += 1
             else:
@@ -272,22 +299,34 @@ class Replay:
         self.raw.setdefault("familyStatus", []).append({"exit": code, "value": value})
         return code, evidence(value, self.family)
 
-    def runner(self, inp, owner, pause=False):
+    def runner(self, inp, owner, gate=None):
         new = inp["op"] != "resume"
         verb = "run" if new else "resume"
         args = [verb, "--store", str(self.f.runs), "--run-id", str(IDS[owner])]
         if new:
             args += ["--catalog-snapshot", self.f.snapshot]
         args += [str(arg) for arg in self.f.rights(inp["confirmation"] == "exact")]
-        env = self.f.clock(inp["seconds"]) | self.f.cut(inp["barrier"])
-        if pause:
-            env["RH_PAUSE_POINT"] = "after_create"
+        clock = self.f.clock(inp["seconds"])
+        cut = self.f.cut(inp["barrier"])
+        env = clock | cut
+        fds = self.f.fds if new else ()
+        if new:
+            fd_env(env, fds)
+        if gate is not None:
+            env.update(gate.env())
+            fds += gate.child_fds
+        confirmation = args[args.index("--connector-confirm") + 1]
+        offset = 0
+        if clock:
+            name, now = next(iter(clock.items()))
+            offset = int(now) - int(self.f.clock(0)[name])
+        self.launches[owner] = dict(exact=confirmation == self.f.approval["confirmation"], seconds=offset, cut=cut)
         if self.family == DRAFT:
             argv, provider = self.f.runner(args)
             env.update(provider)
         else:
             argv = [self.f.binary, "workflow", *args]
-        return self.child(argv, env, self.f.fds if new else ())
+        return self.child(argv, env, fds)
 
     def invocation_result(self, child, owner):
         code, out, err = self.capture(child, f"invoke-{owner}")
@@ -334,22 +373,23 @@ class Replay:
         identity = [view["definition"], view["policy"], facts.st_dev, facts.st_ino]
         require(self.identities.setdefault(owner, identity) == identity, f"journal{owner}.identity changed")
         self.raw["journal"][owner]["physical"] = identity
-        blobs = [read_regular(file) for file in sorted(base.glob("r-*"))]
-        self.raw["journal"][owner]["blobs"] = [record_ref(blob) for blob in blobs]
+        source = read_regular(base / "source")
+        require(record_ref(source)["hash"] == view["planRevision"], f"journal{owner}.saved source digest")
+        plan = json.loads(source, object_pairs_hook=unique)
+        blobs = {file.name: read_regular(file) for file in sorted(base.glob("r-*"))}
+        self.raw["journal"][owner]["blobs"] = {name: record_ref(blob) for name, blob in blobs.items()}
         journal["started"] = True
-        refs = []
+        named = set()
         native = None
+        following = None
         for receipt in view["receipts"]:
             key = receipt["key"]
             output = receipt["output"]
-            if output is not None:
-                refs.append(output)
             step = int(key[1])
             if step == 0:
                 require(not journal["literalReceipt"] and receipt["disposition"] == "success",
                         f"journal{owner}.literalReceipt")
-                if output is not None:
-                    require(check_ref(output, blobs) == b"ready", f"journal{owner}.literal result bytes")
+                literal_ref(plan, step, b"ready", output)
                 journal["literalReceipt"] = True
             elif step == 1:
                 require(native is None, f"journal{owner}.duplicate native receipt")
@@ -357,16 +397,24 @@ class Replay:
                 journal["receiptKey"] = self.key(owner, key)
                 journal["disposition"] = receipt["disposition"]
                 if output is not None:
-                    data = json.loads(check_ref(output, blobs), object_pairs_hook=unique)
-                    if self.family == DRAFT:
-                        require(data["ok"] is True, f"journal{owner}.draft output")
-                        data = {"status": data["data"]["status"], "draftId": data["data"]["id"]}
-                    ev = evidence(data, self.family)
-                    journal.update(nativeOutput=ev["familyState"], outputFirst=ev["firstId"], outputSecond=ev["secondId"])
+                    name, body = check_ref(view, key, output, blobs)
+                    named.add(name)
+                    data = json.loads(body, object_pairs_hook=unique)
+                    if receipt["disposition"] == "success":
+                        if self.family == DRAFT:
+                            require(data["ok"] is True, f"journal{owner}.draft output")
+                            data = {"status": data["data"]["status"], "draftId": data["data"]["id"]}
+                        ev = evidence(data, self.family)
+                        journal.update(nativeOutput=ev["familyState"], outputFirst=ev["firstId"], outputSecond=ev["secondId"])
+                    else:
+                        reason = "gmail_workflow_failed" if self.family == DRAFT else "service_workflow_failed"
+                        require(receipt["disposition"] == "failure" and data == {"reason": reason},
+                                f"journal{owner}.unexpected native failure payload")
             elif step == 2 and self.family == DRAFT:
                 require(not journal["followingReceipt"] and receipt["disposition"] == "success",
                         f"journal{owner}.followingReceipt")
-                require(check_ref(output, blobs) == self.f.lib.END.encode(), f"journal{owner}.following literal bytes")
+                literal_ref(plan, step, self.f.lib.END.encode(), output)
+                following = receipt
                 journal["followingReceipt"] = True
             else:
                 raise ValueError(f"journal{owner}.unexpected receipt step {step}")
@@ -374,13 +422,27 @@ class Replay:
             active, = view["active"]
             require(active["phase"] == "dispatched", f"journal{owner}.active phase")
             journal["activeKey"] = self.key(owner, active["key"])
-        extras = [blob for blob in blobs if record_ref(blob) not in refs]
+        extras = blobs.keys() - named
         if extras:
             require(len(extras) == 1, f"journal{owner}.unexpected staged blob count")
-            staged = evidence(json.loads(extras[0], object_pairs_hook=unique), self.family)
+            name, = extras
+            body = blobs[name]
+            staged = evidence(json.loads(body, object_pairs_hook=unique), self.family)
             require(staged["familyState"] == "accepted_pending", f"journal{owner}.unrecognized staged blob")
             self.raw["journal"][owner]["staged"] = staged
-            journal["staged"] = True
+            if view["active"]:
+                raw_key = active["key"]
+                require(int(raw_key[1]) == 1 and name == blob_name(view, raw_key, record_ref(body)),
+                        f"journal{owner}.staged blob does not belong to the dispatched key")
+                require(self.staged_blobs.setdefault(owner, (raw_key, name, body)) == (raw_key, name, body),
+                        f"journal{owner}.staged blob changed")
+                journal["staged"] = True
+            else:
+                # Recovery can leave the synced file behind. It still belongs
+                # to the old ticket and has no committed output reference.
+                require(native is not None and native["disposition"] == "uncertain" and native["output"] is None
+                        and self.staged_blobs.get(owner) == (native["key"], name, body),
+                        f"journal{owner}.unrecognized orphan result")
         terminal = view["terminal"]
         if terminal is not None:
             journal["cause"] = terminal["cause"]
@@ -390,9 +452,7 @@ class Replay:
                         f"journal{owner}.uncertain receipt identity")
                 journal["uncertainKey"] = self.key(owner, uncertain)
             if terminal["sink"] is not None:
-                body = check_ref(terminal["sink"], blobs)
-                if self.family == DRAFT and body == self.f.lib.END.encode() and journal["followingReceipt"]:
-                    following = view["receipts"][-1]
+                if following is not None:
                     require(terminal["decisive"] == following["key"] and terminal["sink"] == following["output"],
                             f"journal{owner}.following literal sink identity")
                     journal["sink"] = "following_literal"
@@ -402,7 +462,8 @@ class Replay:
                     journal["sink"] = "native"
         result, data, error = self.call(f"result-{owner}", ["session", "result", rid, "--store", self.f.runs])
         if journal["sink"] == "following_literal":
-            require(result == 0 and record_ref(data) == terminal["sink"], f"journal{owner}.result export")
+            require(result == 0 and not error and data == self.f.lib.END.encode() and record_ref(data) == terminal["sink"],
+                    f"journal{owner}.result export")
         else:
             # The public export currently allows only a literal decisive sink
             # for native workflows. Connector bytes are read via receipt/blob.
@@ -423,7 +484,7 @@ class Replay:
         for owner in IDS:
             self.journals[owner] = self.journal(owner)
 
-    def observe_claim(self, inp, owner):
+    def observe_claim(self, owner, cut):
         marker = self.f.claim
         if not marker.exists():
             require(self.claim_bytes is None, "claim disappeared")
@@ -436,22 +497,57 @@ class Replay:
         key = journal["activeKey"] if journal["activeKey"]["owner"] else journal["receiptKey"]
         require(key["owner"] == owner, "claim exists without observed dispatched key")
         self.claim_bytes = data
-        self.claim = dict(owner=owner, key=key, exact=inp["confirmation"] == "exact",
-                          seconds=inp["seconds"], cutAt=inp["barrier"])
+        launch = self.launches[owner]
+        self.claim = dict(owner=owner, key=key, exact=launch["exact"], seconds=launch["seconds"], cutAt=cut)
         self.checked_family = False
-        if self.family == DRAFT:
-            import struct
+        self.raw["claim"] = record_ref(data)
+        if self.family == WRIKE:
+            approval, confirmation, dispatch, tag = struct.unpack(">16s32s32s32s", data)
+            require(approval.hex() == self.f.approval["id"] and confirmation.hex() == self.f.approval["confirmation"]
+                    and any(dispatch) and any(tag), "Wrike claim approval or dispatch fields")
+        elif self.family in (BATCH, UPDATE):
+            dispatch, tag = struct.unpack(">32s32s", data)
+            require(any(dispatch) and any(tag), "Resend claim dispatch fields")
+        else:
             policy, device, inode, run, serial, step, wave, item, tag = struct.unpack(">32sQQQIIII32s", data)
             _, expected_policy, expected_device, expected_inode = self.identities[owner]
             require((policy.hex(), device, inode, run) == (expected_policy, expected_device, expected_inode, IDS[owner])
                     and [serial, step, wave, item] == list(map(int, self.serials[owner][:4])) and any(tag),
                     "Gmail claim physical identity")
-        self.raw["claim"] = record_ref(data)
-        if self.family == DRAFT:
             self.raw["gmailClaim"] = dict(
                 app=str(self.f.case.intents.parent), id=self.f.approval["id"], policy=policy.hex(),
                 device=str(device), inode=str(inode), run=str(run), serial=serial, step=step, wave=wave, item=item)
 
+    def observe_cut(self, owner, code, delta):
+        cut = self.launches[owner]["cut"]
+        require((code == 42) == bool(cut), f"journal{owner}.exit {code} for cut {cut}")
+        if not cut:
+            return ""
+        point, value = next(iter(cut.items()))
+        barrier = "draft_dial" if point == "GMAIL_DRAFT_CUT_AT_DIAL" else value
+        journal = self.journals[owner]
+        claim = self.f.claim.exists()
+        writes = sum(method != "GET" for method, _, _, _ in delta)
+        active = journal["activeKey"]["owner"] == owner
+        require(journal["literalReceipt"], f"journal{owner}.cut did not commit the first literal")
+        if barrier == "after_receipt_commit:1":
+            require(not claim and not writes and not active and not journal["receiptKey"]["owner"] and
+                    not journal["cause"], "first receipt cut crossed into native dispatch")
+        elif barrier in ("after_claim", "draft_dial"):
+            require(claim and active and not writes and not journal["staged"] and
+                    self.status_evidence["familyState"] == "outcome_unknown", "claim cut crossed into publication")
+        elif barrier == "after_receipt":
+            require(claim and active and writes == 1 and not journal["staged"] and
+                    self.status_evidence["familyState"] == "completed", "family receipt cut lacks durable evidence")
+        elif barrier == "after_result_sync":
+            require(claim and active and writes == 1 and journal["staged"], "result sync cut lacks a staged result")
+        elif barrier == "after_receipt_commit:2":
+            require(claim and not active and writes == 1 and journal["cause"] == "succeeded" and
+                    journal["sink"] == "native", "second receipt cut lacks committed native output")
+        else:
+            raise ValueError(f"unknown publication cut {cut}")
+        self.raw["cut"] = dict(option=point, value=value, exit=code)
+        return barrier
 
     def invoke(self, inp, race=False):
         owner = inp["contender"]
@@ -470,16 +566,24 @@ class Replay:
             losers = {}
         peer_delta = self.observe_wire("invoke", owner)
         self.journal_views()
-        self.observe_claim(inp, owner)
+        if race:
+            for contender, dispatch in self.raw["raceDispatch"].items():
+                view = self.raw["journal"][contender]["view"]
+                receipts = [receipt for receipt in view["receipts"] if receipt["key"][1] == "1"]
+                require(len(receipts) == 1 and int(receipts[0]["key"][4]) == dispatch["attempt"] and
+                        int(receipts[0]["revision"]) > dispatch["revision"],
+                        f"journal{contender}.race disposition is not for the stopped dispatch")
         self.status_evidence = self.family_status(0)[1]
+        cut = self.observe_cut(owner, code, peer_delta)
+        self.observe_claim(owner, cut)
         for journal in self.raw["journal"].values():
             if "staged" in journal:
                 require(journal["staged"] == self.status_evidence, "staged result IDs or state differ from family receipt")
         require(not self.observe_wire("status"), "local status made provider requests")
-        for contender, exit_code in {owner: code, **losers}.items():
+        for contender in (owner, *losers):
             journal = self.journals[contender]
             before = prior if contender == owner else empty_journal()
-            if exit_code == 42 or not journal["started"] or before["cause"]:
+            if not journal["started"] or before["cause"]:
                 continue
             if journal["cause"] == "succeeded":
                 self.adapter[contender] = "Ok"
@@ -500,7 +604,7 @@ class Replay:
                 current = self.raw["journal"][owner]["view"]
                 require(current == prior_views[owner], f"journal{owner}.terminal resume rewrote persisted evidence")
                 self.exact_recovery = owner
-        elif inp["confirmation"] == "foreign":
+        elif not self.launches[owner]["exact"]:
             decision = "denied"
             require(self.raw["journal"][owner]["view"] == prior_views[owner],
                     f"journal{owner}.foreign confirmation changed journal")
@@ -512,7 +616,9 @@ class Replay:
                 self.refused_peer = owner
         elif self.journals[owner]["cause"]:
             decision = self.journals[owner]["cause"]
-            if self.family == UPDATE and any(req[0] == "GET" for req in peer_delta) and not self.claim_bytes:
+            if (self.family == UPDATE and self.journals[owner]["adapter"] == "Refused" and not self.claim_bytes
+                    and any(method == "GET" and reader != self.observed_schedule
+                            for method, _, _, reader in peer_delta)):
                 decision = "stale_observation"
         else:
             decision = "denied"
@@ -534,17 +640,39 @@ class Replay:
         self.f.on_write = hold_response
         with ExitStack() as children:
             active = {}
+            gates = {}
             try:
                 for owner in (winner, loser):
-                    child = self.runner(inp, owner, pause=True)
+                    gate = gates[owner] = DispatchGate(children)
+                    child = self.runner(inp, owner, gate)
                     children.callback(reap, child)
-                    wait_stopped(child)
+                    gate.close_child_ends()
+                    try:
+                        wait_stopped(child)
+                    except ValueError:
+                        if child.returncode is not None:
+                            self.invocation_result(child, owner)
+                        raise
                     active[owner] = child
-                active[winner].send_signal(signal.SIGCONT)
-                active[loser].send_signal(signal.SIGCONT)
+                # Creation alone precedes the worker's fresh approval check.
+                # Hold both after native dispatch so the second contender
+                # reaches the connector's exclusive claim.
+                for owner, child in active.items():
+                    child.send_signal(signal.SIGCONT)
+                    try:
+                        self.raw.setdefault("raceDispatch", {})[owner] = gates[owner].ready(child.pid)
+                    except ValueError:
+                        if child.poll() is not None:
+                            self.invocation_result(child, owner)
+                        raise
+                require(not self.f.claim.exists() and not arrived.is_set(), "claim before the native dispatch gates")
+                gates[winner].go()
                 require(arrived.wait(15) and self.f.claim.exists(), "no contender reached peer after the durable claim")
+                gates[loser].go()
+                outcomes = {loser: self.invocation_result(active[loser], loser)}
+                require(outcomes[loser] == 1, "second contender did not lose while reply held")
                 release.set()
-                outcomes = {owner: self.invocation_result(child, owner) for owner, child in active.items()}
+                outcomes[winner] = self.invocation_result(active[winner], winner)
             finally:
                 release.set()
                 self.f.on_write = lambda: None
@@ -599,6 +727,57 @@ class Replay:
                   raceReady=self.race_ready, refusedPeer=self.refused_peer, exactRecovery=self.exact_recovery,
                   checkedFamily=self.checked_family)
         return dict(index=index, inp=inp, st=st, answer=result, raw=self.raw, clock=clock)
+
+
+class DispatchGate:
+    # The current driver uses fixed-size pipe frames. The literal dispatch
+    # is occurrence one and the connector dispatch is occurrence two.
+    arm = ("cut_after_receipt", "dispatch", "2")
+    frame_size = 128
+
+    def __init__(self, stack):
+        self.events, self.send_event = self.pipe(stack)
+        self.take_reply, self.replies = self.pipe(stack)
+
+    @staticmethod
+    def pipe(stack):
+        read, write = os.pipe()
+        return (stack.enter_context(os.fdopen(read, "rb", buffering=0)),
+                stack.enter_context(os.fdopen(write, "wb", buffering=0)))
+
+    @property
+    def child_fds(self):
+        return self.send_event.fileno(), self.take_reply.fileno()
+
+    def env(self):
+        return dict(RH_PAUSE_POINT="after_create", RH_CUT=",".join(map(str, self.child_fds)),
+                    RH_CUT_ARM="/".join(self.arm))
+
+    def close_child_ends(self):
+        self.send_event.close()
+        self.take_reply.close()
+
+    def ready(self, pid):
+        deadline = time.monotonic() + 15
+        data = bytearray()
+        while len(data) < self.frame_size:
+            left = deadline - time.monotonic()
+            if left <= 0 or not select.select([self.events], [], [], left)[0]:
+                raise TimeoutError("race contender did not reach native dispatch")
+            part = self.events.read(self.frame_size - len(data))
+            require(part, "race contender exited before the native dispatch gate")
+            data.extend(part)
+        fields = data.decode("ascii").split()
+        require(data.endswith(b"\n") and len(fields) == 7 and
+                fields[:5] == ["ready", str(pid), *self.arm] and
+                all(field.isdecimal() and int(field) > 0 for field in fields[5:]),
+                f"invalid race dispatch gate frame {data!r}")
+        return dict(attempt=int(fields[5]), revision=int(fields[6]))
+
+    def go(self):
+        data = " ".join(("go", *self.arm, "-", "-", "1", "0")).encode()
+        frame = data.ljust(self.frame_size - 1) + b"\n"
+        require(self.replies.write(frame) == self.frame_size, "short race dispatch gate reply")
 
 
 def reap(child):
