@@ -554,7 +554,7 @@ generation_check_owned_incumbent :: proc(t: ^testing.T, idle: bool) {
 	g := &guards[2]
 	wrong_pid, wrong_birth := gone, gone
 	wrong_pid.observed.pid = wh.desktop_pid()
-	wrong_birth.observed.birth ^= 1
+	wrong_birth.observed.birth ~= 1
 	for exit in ([4]Generation_Incumbent_Exit{{{}, true}, wrong_pid, wrong_birth, gone}) {
 		generation_incumbent_denied(t, &guards[3], &f, idle, .Custody, review, exit)
 	}
@@ -562,7 +562,7 @@ generation_check_owned_incumbent :: proc(t: ^testing.T, idle: bool) {
 	generation_incumbent_denied(t, g, &f, idle, .Incumbent, review, wrong_pid)
 	generation_incumbent_denied(t, g, &f, idle, .Incumbent, review, wrong_birth)
 	bad_review := review^
-	bad_review.retained.transaction[0] ^= 1
+	bad_review.retained.transaction[0] ~= 1
 	generation_incumbent_denied(t, g, &f, idle, .Recovery_Review, &bad_review, gone)
 	generation_incumbent_denied(t, g, &f, idle, .Cleanup, review, gone, true)
 	expected := generation_view(g)
