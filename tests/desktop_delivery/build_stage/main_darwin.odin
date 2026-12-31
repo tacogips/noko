@@ -86,7 +86,7 @@ read_image :: proc(path: string) -> ([]u8, bool) {
 	return bytes, true
 }
 
-build_case :: proc(w: ^local.Workspace, id: dd.Root_ID, arguments: []string, granted: bool) -> int {
+build_case :: proc(w: ^local.Workspace, id: dd.Root_ID, arguments: []string, mode: dd.Build_Mode, granted: bool) -> int {
 	if len(arguments) != 7 do return 2
 	source, sid, fs := open_dir(arguments[0])
 	if !fs do return 2
@@ -96,7 +96,7 @@ build_case :: proc(w: ^local.Workspace, id: dd.Root_ID, arguments: []string, gra
 	defer posix.close(compiler)
 	inputs := local.Build_Inputs{
 		source_fd = source, toolchain_fd = compiler, source_id = sid, toolchain_id = cid,
-		mode = .Check, minimum_build_number = 1, allow_test_version = true,
+		mode = mode, minimum_build_number = 1, allow_test_version = mode == .Check,
 	}
 	if len(arguments[2]) != len(inputs.revision) do return 2
 	copy(inputs.revision[:], arguments[2])
@@ -189,7 +189,8 @@ run_case :: proc(args: []string) -> int {
 	if opened != .None do return 2
 	code := 2
 	switch args[0] {
-	case "build", "build-ungranted": code = build_case(&workspace, id, args[2:], args[0] == "build")
+	case "build", "build-ungranted": code = build_case(&workspace, id, args[2:], .Check, args[0] == "build")
+	case "build-release": code = build_case(&workspace, id, args[2:], .Release, true)
 	case "stage", "stage-ungranted": code = stage_case(&workspace, id, args[2:], args[0] == "stage")
 	case "inspect", "inspect-deny-allocation": code = inspect_case(&workspace, args[2:], args[0] == "inspect-deny-allocation")
 	}

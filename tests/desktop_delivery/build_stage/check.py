@@ -85,22 +85,44 @@ def inspect_icon(data):
     }, "missing or wrongly sized icon representations")
 
 
+def image_load_path(command, minimum):
+    (offset,) = struct.unpack_from("<I", command, 8)
+    check(minimum <= offset < len(command), "Mach-O loader path offset")
+    path, terminator, padding = command[offset:].partition(b"\0")
+    check(path and terminator and not any(padding), "Mach-O loader path framing")
+    return path
+
+
 def inspect_image(data):
     magic, cpu, subtype, kind, count, command_bytes = struct.unpack_from("<6I", data)
     check((magic, cpu, subtype, kind) == (0xFEEDFACF, 0x0100000C, 0, 2), "thin baseline arm64")
     check(0 < count <= 4096 and 32 + command_bytes <= len(data), "Mach-O command bounds")
-    at, build, signatures = 32, [], []
+    at, build, signatures, linkers = 32, [], [], []
     for _ in range(count):
+        check(at + 8 <= 32 + command_bytes, "Mach-O command header bounds")
         command, size = struct.unpack_from("<II", data, at)
         check(size >= 8 and at + size <= 32 + command_bytes and size % 8 == 0, "Mach-O command length")
+        payload = data[at:at + size]
         if command == 0x32:
-            build.append(struct.unpack_from("<II", data, at + 8))
+            check(size >= 24, "Mach-O build version size")
+            platform, minimum, _, tools = struct.unpack_from("<4I", payload, 8)
+            check(size == 24 + tools * 8, "Mach-O build version tools")
+            build.append((platform, minimum))
         if command == 0x1D:
-            signatures.append(struct.unpack_from("<II", data, at + 8))
-        check(command not in (0x8000001C, 0x27), "runtime search or injection command")
+            check(size == 16, "Mach-O code signature size")
+            signatures.append(struct.unpack_from("<II", payload, 8))
+        if command == 0x0E:
+            linkers.append(image_load_path(payload, 12))
+        if command in (0x0C, 0x20, 0x80000018, 0x8000001F, 0x80000023):
+            name = image_load_path(payload, 24)
+            check(name.startswith((b"/usr/lib/", b"/System/Library/"))
+                  and all(part not in (b"", b".", b"..") for part in name[1:].split(b"/")),
+                  "Mach-O system library path")
+        check(command not in (0x8000001C, 0x27, 0x2A), "runtime search, injection or source version command")
         at += size
     check(at == 32 + command_bytes and len(build) == len(signatures) == 1, "build/signature command cardinality")
-    check(build[0][0] == 1 and 0 < build[0][1] <= 0x000E0000, "macOS deployment target")
+    check(build == [(1, 0x000E0000)], "macOS 14.0 deployment target")
+    check(linkers == [b"/usr/lib/dyld"], "Mach-O system dynamic linker")
     offset, size = signatures[0]
     check(at <= offset < len(data) and 0 < size <= len(data) - offset, "signature range")
 
