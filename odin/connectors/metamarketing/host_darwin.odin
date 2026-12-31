@@ -53,6 +53,7 @@ call_context :: proc(c: ^Call) -> effects.Context {
 @(private)
 call_live :: proc(user: rawptr) -> bool {
     c := (^Call)(user)
+    if transport.cancelled(c.host.cancel) {return false}
     gate := c.host.auth_env.gate
     if c.active_only {return social.gate_active(gate)}
     return social.gate_live(gate)
@@ -91,6 +92,12 @@ call_authorize :: proc(user: rawptr, request: effects.Authorization) -> bool {
            (c.wire_digest != {} && request.wire != c.wire_digest) {return false}
         target, _, _ := strings.partition(request.http_target, "?")
         if target != c.wire_target || (request.method != .GET && target != request.http_target) {return false}
+        if c.setup != nil && c.file != "" {
+            identity, stable := effects.file_identity(c.host.files, c.file)
+            if !stable || identity != c.setup.effect.input.file.identity || !pin_current(c.host.journal, c.pin) {
+                return false
+            }
+        }
     }
     return binding_current(c.host, c.binding)
 }

@@ -152,7 +152,7 @@ Plan_Review_Call :: struct {
     a: mem.Allocator,
     source: effects.Proof_Source,
     associated: bool,
-    commitment, wire: Digest,
+    commitment, wire, link_digest: Digest,
     original: effects.Access,
 }
 
@@ -257,7 +257,10 @@ plan_review_authorize :: proc(c: ^Call, request: effects.Authorization) -> bool 
        !load_status_coordinate(c.host, request.intent, .Plan_Apply, &coord) || coord != state.coord {return false}
     // A disagreement with the authenticated claim wire is an integrity failure.
     // The chain callback will leave the attempt Unknown without lookup.
-    if state.associated && request.phase == 1 && request.wire != state.wire {state.associated = false}
+    if state.associated {
+        if !plan_link_current(state) {return false}
+        if request.phase == 1 && request.wire != state.wire {state.associated = false}
+    }
     return call_live(c)
 }
 
@@ -271,7 +274,7 @@ bind_plan_review :: proc(user: rawptr, original: effects.Access, intent: effects
        original.rights != s.call.access.rights {return false}
     bytes: [PLAN_LINK_LIMIT]u8
     n, state := read_plan_link(s.call.host, intent, bytes[:])
-    if state == .Invalid {return true}
+    if state == .Invalid || (state == .Missing && !no_attempt_export(s.call.host.dir, intent)) {return true}
     preview: Digest
     if state == .Valid {copy(preview[:], bytes[LINK_PREVIEW_AT:LINK_PREVIEW_AT+len(preview)])}
     rebuilt: Effect
@@ -283,9 +286,18 @@ bind_plan_review :: proc(user: rawptr, original: effects.Access, intent: effects
         m, encoded := plan_link_bytes(expected[:], s.call.host.key, intent, &rebuilt,
                                       s.request.account, s.decoded, s.call.pin)
         if !encoded || string(bytes[:n]) != string(expected[:m]) {return true}
+        s.link_digest = sha(string(bytes[:n]))
     }
     s.associated, s.original, s.commitment, s.wire = true, original, commitment, rebuilt.phase[0].wire
     return true
+}
+
+@(private)
+plan_link_current :: proc(s: ^Plan_Review_Call) -> bool {
+    bytes: [PLAN_LINK_LIMIT]u8
+    n, state := read_plan_link(s.call.host, s.request.intent, bytes[:])
+    if s.link_digest == {} {return state == .Missing && no_attempt_export(s.call.host.dir, s.request.intent)}
+    return state == .Valid && sha(string(bytes[:n])) == s.link_digest
 }
 
 @(private)

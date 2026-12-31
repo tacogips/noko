@@ -147,6 +147,14 @@ matches_plan_link :: proc(h: ^Host, id: effects.Intent_ID, effect: ^Effect, alia
 }
 
 @(private)
+no_attempt_export :: proc(dir: posix.FD, intent: effects.Intent_ID) -> bool {
+    name := sidecar_leaf("meta-attempt-v1-", intent)
+    info: posix.stat_t
+    return posix.fstatat(dir, cstring(&name[0]), &info, {.SYMLINK_NOFOLLOW}) != .OK &&
+           posix.errno() == .ENOENT
+}
+
+@(private)
 call_post_claim :: proc(user: rawptr, attempt: effects.Attempt) -> bool {
     c := (^Call)(user)
     if !call_live(c) || !pin_current(c.host.journal, c.pin) || attempt.family != .Meta_Marketing ||

@@ -329,11 +329,15 @@ install_locked :: proc(dir: posix.FD, owner: u32, record: Decision_File, data: [
 }
 
 @(private)
-respond_decision :: proc(dir: posix.FD, root: effects.JSON_Node, uids: UIDs, out: []u8,
-                         deadline: time.Tick, a: mem.Allocator) -> (count: int, ok: bool) {
+decision_request :: proc(root: effects.JSON_Node) -> (effects.Digest, bool) {
     node, found := effects.json_member(root, "claimDigest")
-    if len(root.keys) != 3 || !found || node.kind != .String {return 0, false}
-    digest := parse_digest(node.text) or_return
+    if len(root.keys) != 3 || !found || node.kind != .String {return {}, false}
+    return parse_digest(node.text)
+}
+
+@(private)
+respond_decision :: proc(dir: posix.FD, uids: UIDs, digest: effects.Digest, out: []u8,
+                         deadline: time.Tick, a: mem.Allocator) -> (int, bool) {
     decision := lookup_locked(dir, uids, digest, time.time_to_unix(time.now()), deadline, a, true)
     status, evidence, audit := "unavailable", "null", "null"
     e, u: [66]u8
@@ -347,9 +351,10 @@ respond_decision :: proc(dir: posix.FD, root: effects.JSON_Node, uids: UIDs, out
         evidence, audit = string(e[:]), string(u[:])
     }
     buffer: [320]u8
+    echo: [64]u8
     reply := fmt.bprintf(buffer[:],
         `{{"ok":true,"status":"%s","attemptDigest":"%s","evidenceDigest":%s,"auditDigest":%s}}`,
-        status, node.text, evidence, audit)
+        status, digest_text(digest, echo[:]), evidence, audit)
     if len(out) < len(reply) {return 0, false}
     return copy(out, reply), true
 }

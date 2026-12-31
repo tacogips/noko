@@ -299,23 +299,25 @@ handle_peer :: proc(dir: posix.FD, request: string, out: []u8, uids: UIDs, state
     op, has_op := effects.json_member(root, "operation")
     if !has_version || version.kind != .Number || version.text != "1" ||
        !has_op || op.kind != .String {return 0, false}
-    if op.text == "lookupDecision" && (state_path == "" || !frame_eof(client, deadline) ||
-       !state_current(dir, state_path, uids.owner)) {return 0, false}
+    digest: effects.Digest
+    if op.text == "lookupDecision" {
+        matched: bool
+        digest, matched = decision_request(root)
+        if !matched || state_path == "" || !frame_eof(client, deadline) ||
+           !state_current(dir, state_path, uids.owner) {return 0, false}
+    }
     lock := store.lock_private(dir, ".head.lock")
     if lock < 0 {return 0, false}
-    n, ok := 0, false
-    if op.text == "lookupDecision" {
-        n, ok = respond_decision(dir, root, uids, out, deadline, mem.dynamic_arena_allocator(&arena))
-        ok = ok && state_current(dir, state_path, uids.owner)
-    } else {
-        n, ok = handle_locked(dir, root, op.text, out)
-    }
+    n, ok := handle_locked(dir, root, op.text, out, uids, digest, deadline, mem.dynamic_arena_allocator(&arena))
+    stable := op.text != "lookupDecision" || state_current(dir, state_path, uids.owner)
     closed := posix.close(lock) == .OK
-    return n, ok && closed
+    return n, ok && stable && closed
 }
 
 @(private)
-handle_locked :: proc(dir: posix.FD, root: effects.JSON_Node, op: string, out: []u8) -> (int, bool) {
+handle_locked :: proc(dir: posix.FD, root: effects.JSON_Node, op: string, out: []u8, uids: UIDs,
+                      digest: effects.Digest, deadline: time.Tick, a: mem.Allocator) -> (int, bool) {
+    if op == "lookupDecision" {return respond_decision(dir, uids, digest, out, deadline, a)}
     current, good := load(dir, ".head")
     if !good {return 0, false}
     accepted := true
