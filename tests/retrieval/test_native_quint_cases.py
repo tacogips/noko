@@ -357,10 +357,16 @@ class FormalCaseHistory(unittest.TestCase):
         self.responses = []
         self.binary = self.root / "raven"
         self.binary.write_bytes(b"synthetic Raven identity")
+        # All subprocesses in this class are synthetic. Use a private tool
+        # identity too, so this unit test never scans the workstation's Veil.
+        quint = self.root / "quint"
+        quint.write_bytes(b"synthetic Quint identity")
+        quint.chmod(0o700)
         settings = mock.patch.dict(os.environ, {
+            "HOME": str(self.root), "PATH": str(self.root),
             "RAVEN_RUN_DIR": str(self.root), "NOKO_FORMAL_CACHE": str(self.root / "cache"),
             "NOKO_CHECK_SLOTS": str(self.root / "slots"), "NOKO_CHECK_IN_SLOT": "",
-        })
+        }, clear=True)
         selected = mock.patch.object(formal, "selected_raven", return_value=(self.binary, ROOT))
         revision = mock.patch.object(formal, "git", return_value="synthetic Raven revision")
         for patch in (settings, selected, revision):
