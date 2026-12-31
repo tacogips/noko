@@ -164,7 +164,8 @@ theorem admitted_region_fits (legacyPost : Bool) (kind total offset count stop :
       exact Nat.min_le_right _ _
     · contradiction
   refine ⟨lt, Nat.le_trans below (Nat.le_trans bound (by decide)), capped, ?_⟩
-  have framing := Nat.add_le_add_left (Nat.add_le_add_left capped 65536) 65536
+  have fixed := Nat.le_refl 65536
+  have framing := Nat.add_le_add (Nat.add_le_add capped fixed) fixed
   apply Nat.le_trans framing
   cases legacyPost <;> decide
 
