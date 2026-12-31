@@ -232,9 +232,16 @@ exchange_rows :: proc(client: ^link.Client, id: link.Identity, scenario: string,
 		} else {
 			reply, err = link.exchange(client, row, request[:], now+link.STEP_MS)
 		}
-		if err != .None do return err, 0
+		if err != .None {
+			if err == .Remote && len(reply) == 50 {
+				remote := link.Cursor{data = reply, offset = 38}
+				cut.remoteError = link.get_i64(&remote)
+			}
+			return err, 0
+		}
 		cut.field = "observation"
-		if len(reply) != 37 || reply[36] != u8(row)+10 do return .Identity, 0
+		want := [3]u8{10, 13, 16}
+		if row >= len(want) || len(reply) != 37 || reply[36] != want[row] do return .Identity, 0
 		fmt.println("CHECKOUT compare", row)
 		cut.field = "checkpoint"
 		if err = link.checkpoint(client); err != .None do return err, 0

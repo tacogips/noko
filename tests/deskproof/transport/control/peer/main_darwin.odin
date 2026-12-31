@@ -30,6 +30,7 @@ serve :: proc(lane: link.Lane) -> int {
 	fmt.println("PEER launch", string(launch[:]))
 	fmt.eprintln("PEER projection", string(projection[:]))
 	mode: u16
+	observed: u8
 	held_writer := px.FD(-1)
 	defer if held_writer >= 0 do px.close(held_writer)
 	for {
@@ -58,7 +59,8 @@ serve :: proc(lane: link.Lane) -> int {
 		action := link.get_be(&cur, u8)
 		op := link.get_be(&cur, u16)
 		if req.index == 0 {
-			if action != 1 || op != 0 do return 4
+			if action != 1 || op != 0 || observed != 0 do return 4
+			observed = 10
 			if lane == .Approval && !approval_service(link.server_deadline(&server)) do return 4
 			if lane == .Handoff {
 				path, _, worker_sha, worker_err := link.server_worker(&server)
@@ -66,16 +68,18 @@ serve :: proc(lane: link.Lane) -> int {
 				hash := link.digest_text(worker_sha)
 				fmt.eprintln("PEER worker", string(hash[:]))
 			}
-		} else if action != 2 || op < 1 || op > 7 {
-			return 4
+		} else {
+			if action != 2 || op < 1 || op > 7 || observed > 13 do return 4
+			observed += 3
 		}
+		fmt.println("PEER observed", observed)
 		if op > 1 do mode = op
 		if mode == 7 do time.sleep(9*time.Second)
 		body: [37]u8
 		copy(body[:32], req.frame.hash[:])
 		copy(body[32:35], req.frame.body)
 		body[35] = 1
-		body[36] = u8(req.index)+10
+		body[36] = observed
 		if mode == 2 {
 			packet: [link.HEADER_SIZE+len(body)+len(link.Digest{})]u8
 			raw, bad_err := link.encode_frame(packet[:], id, .Reply, req.index, body[:])
@@ -86,6 +90,7 @@ serve :: proc(lane: link.Lane) -> int {
 		}
 		if mode == 3 do body[36] += 1
 		if link.reply(&server, body[:]) != .None do return 5
+		fmt.println("PEER sent", req.index)
 		fmt.eprintln("PEER reply", req.index)
 	}
 }

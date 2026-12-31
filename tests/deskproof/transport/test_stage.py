@@ -575,8 +575,11 @@ class NativeRoundTrip(unittest.TestCase):
                 self.assertEqual([line for line in runner if line.startswith(
                     ("CHECKOUT send ", "CHECKOUT compare ", "CHECKOUT checkpoint "))],
                     [f"CHECKOUT {phase} {i}" for i in range(3) for phase in ("send", "compare", "checkpoint")])
-                self.assertEqual([line for line in peer if line.startswith("PEER request ")],
-                                 ["PEER request 0", "PEER request 1", "PEER request 2", "PEER request EOF 3"])
+                self.assertEqual([line for line in peer if line.startswith(
+                    ("PEER request ", "PEER observed ", "PEER sent "))],
+                    [event for row, value in enumerate((10, 13, 16)) for event in
+                     (f"PEER request {row}", f"PEER observed {value}", f"PEER sent {row}")] +
+                    ["PEER request EOF 3"])
                 self.assertEqual([line for line in peer_err if line.startswith(("PEER reply ", "PEER closed "))],
                                  ["PEER reply 0", "PEER reply 1", "PEER reply 2", "PEER closed 3"])
                 self.assertEqual(runner[-2:], ["CHECKOUT closed", "CHECKOUT completed"])
