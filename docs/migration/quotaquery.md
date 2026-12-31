@@ -1,6 +1,7 @@
 # Authorized subscription quota query
 
-Design for independent review at 32216eed. Source inspection only. The P1
+Design revised for independent review after QQ-DESIGN-1 and QQ-DESIGN-2
+on e6a98f13 (original source baseline 32216eed). Source inspection only. The P1
 `quota-query` item in .riela/gap-after-integration.json, capability 595 and
 [implementation order](implementation-order.md#L65) require one selected
 profile to obtain a real, bounded measurement through either CLI or service.
@@ -148,6 +149,46 @@ Never treat the header as the subject grant. Mount only the following read
 in this mode, with protocolVersion String default "1.0". No introspection
 of bindings or remote path, grant, account, timeout, environment or input.
 
+### Quota-only startup (QQ-DESIGN-1)
+
+In `webcli/webcli_darwin.odin`, track option presence across the entire
+parse. With `--graphql-quota-fd` allow exactly one each of that flag,
+`--profile` and `--profile-dir`, plus optional single `--host` and `--port`
+only. Keep structural path validation. In `run_host` branch before
+`settings_config`, `device_config`, `workers_config` or `open_writes`.
+Refuse the presence (even empty) of any of
+`NOKO_WEB_INSTANCE_WRITES`, `NOKO_WEB_INSTANCE_DEFINITION`,
+`NOKO_WEB_INSTANCE_RUNS`, `NOKO_WORKERS_PROFILE`,
+`NOKO_WORKERS_WRITE_PROFILE`, `NOKO_SETTINGS_PROFILE`,
+`NOKO_SETTINGS_WRITE_PROFILE` or `NOKO_DEVICE_AUTH_ROOT`.
+Mixed grants are usage errors (exit 2) before reading the pipe, opening
+resources or publishing. Without the quota flag preserve ordinary serve
+validation, environment handling and the configuration meaning of ROOT.
+
+Register a separate quota adapter factory in webcli alongside
+`graphql_install`. Only its launch callback in cmd/noko receives
+`(SERVICE, request.profile_dir, fd, allocator)`. It takes custody of the
+fd on entry and returns a fully opened `webhost.Graphql` with dedicated
+handle, limit, close and stable non-nil context. Use `local.open` and
+`localconfig.catalog_observe` (catalog_darwin.odin, both storage forms).
+Require exact delegated membership even when NAME is active. SERVICE need
+not be a member or active. Missing factory or failed open fails startup
+(exit 1), releasing partial state without binding. On success transfer
+directly to `webhost.serve`, which owns close on every return. Never send
+this context to `web_graphql_handle`, which routes non-nil to public dispatch.
+
+Pass HOME, SERVICE, port, announce, allocator and that adapter to
+`webhost.serve` with **profile_dir = ""** and all other grants zero.
+Leave `adapter.config.services.roots[.Config]` and all other service roots
+empty. The quota context alone owns the catalog pin. This bypasses the
+ordinary `wc.open(profile_dir, profile)` mount in `webhost/serve_darwin.odin`.
+`webconfig/webconfig_darwin.odin::load` requires adoption, positive revision
+and active profile equality. Keep those checks intact for configuration
+grants. Here `host.configuration` stays absent even on an adopted match,
+so bootstrap never reads desired settings from the quota catalog.
+
+### GraphQL admission
+
     query { subscriptionUsage(profile:"blue", vendor:"muse-acp", source:"allowance", protocolVersion:"1.0") }
 
 Return a non-null JSON scalar. First three arguments are required String!.
@@ -171,19 +212,20 @@ transport failure if safe staging fails.
 ### One representation
 
 CLI writes one compact object plus LF. GraphQL returns that object as
-data.subscriptionUsage, never a quoted blob. Use a bounded shared projection
+data.subscriptionUsage, never a quoted blob. Use a bounded shared typed view
 with keys vendor, status, sample, headroom. Vendor is the table spelling.
 Status is stale when stale, else limit_hit on any hit, else available.
-`sample` is exactly the object from `quotacli.render` without LF. Reuse that
-public formatter at the outer adapter, keep the query owner independent of
-CLI. Preserve route, source, observed_ms, received_ms, freshness, any_limit_hit,
+`sample` is exactly the object from `quotacli.render` without LF. The CLI
+encoder calls that formatter. Both encoders use the following field order.
+Preserve route, source, observed_ms, received_ms, freshness, any_limit_hit,
 earliest_reset_ms, ordered windows (name, duration_seconds, used_percent,
 remaining_percent, hit, reset_ms, expired) and nullable credits (unit, enabled,
 unlimited, used, limit, balance, used_percent, reset_ms, expired). Preserve
 u64 decimal tokens without a float or GraphQL Int round trip. Require exact
 engine encoding at boundary values or fail the integration gate. Stage the
 sample in 4096 bytes and the combined value in 8192, always within smaller
-transport limits. CLI shares a 1000 ms sink budget including diagnostics.
+transport limits. These are encoded size ceilings on both surfaces. CLI
+shares a 1000 ms sink budget including diagnostics.
 Check short writes, EINTR, SIGPIPE and failed close. Never retry a prefix.
 
 Expose headroom as null without windows, otherwise remaining_numerator,
@@ -197,6 +239,46 @@ The shared service result must actually contain this projection. Restoring
 mesh telemetry transport, persistence, scheduler and delegate checks remains
 separate work with the original cases above. Keep unsupported-record
 refusals until a complete reviewed codec exists.
+
+### Exact JSON encoding (QQ-DESIGN-2)
+
+In cmd/noko build one checked `View` by value from a successful Result.
+Carry the snapshot and optional headroom by value, static vendor/status
+labels and the same route, source, window names and reset decisions as
+`quotacli/cli.odin` (reuse route_name, source_name, window_name and
+reset_state). Use `usd` or `provider_credits`. Absent reset means null
+expired, otherwise expired is reset ≤ receipt. Preserve false and zero.
+Exclude all internal identifiers from encoding. Keep gql out of quotaquery
+and quotacli.
+
+Check every emitted unsigned value before conversion. In
+`agentquota/normalize.odin`, decimal_micros bounds measured values by
+10^9 × 10^6 = 10^15 and ratio_percent rejects rounded results above
+10^15. Cent conversion and nonnegative balance subtraction cannot increase
+that bound. Remaining percentages, status fractions after scaling and
+headroom components are ≤100000000. Durations fit u32 per the Codex and
+Muse decoders and fixed defaults. All observation, receipt and reset
+times including minima are ≤253402300799999 ms. Thus every public number
+is ≤10^15 < max(i64). Enforce the respective bounds in the shared view
+constructor and guard `v <= 1_000_000_000_000_000` before each
+`gql.v_int(i64(v))`. Reject violations before success publication, without
+clamping, stringification or a second acquisition.
+
+The pinned `vendor/odin-graphql/graphql/types.odin` has ordered objects,
+signed integers and no raw JSON value. For `gql.ty_nn("JSON")` return
+`gql.v_obj` with ordered Field_Value slices, `v_list` for windows,
+`v_null`, `v_bool`, checked `v_int` and `v_str` only for labels.
+`execute.odin::write_leaf` delegates JSON to `write_json_any`, which
+writes signed decimal directly and charges each member and list item.
+Use request-owned fixed arrays for 4 outer, 9 sample, 2 × 7 window,
+9 credit and 4 headroom fields plus 2 window values. Keep them stable
+through execute_single_json, never on a returning resolver's stack.
+Size with all fields, two rows, longest labels, false for booleans and
+maximum-width numbers, covering null widths and the full envelope under
+existing engine limits. Discard that response. The real pass encodes the
+typed tree directly. Never inject CLI bytes into the response. Keep the
+engine body private until the publication fence succeeds, destroying it
+on rejection or transferring ownership once to webhost on success.
 
 ## Local authority and profile changes
 
@@ -270,7 +352,9 @@ so the query can be exercised without filesystem or web dependencies.
 | prepare(^Owner, Poll, q.Outcome) → Result | Private candidate for sizing and encoding only. Result contains q.Code, q.Cleanup, and only on success q.Snapshot and optional Headroom by value. |
 | publish(^Owner, Poll, q.Outcome, Fence) → Result | Fence is host-established current authority epoch, catalog match, live attempt, deadline and stop facts. Re-read q.read under serialized selection. Consume once. Release staged output only for the identical successful Result. |
 | local.open, local.resolve, local.close | Initialize stable Table in place from fd and launch options, resolve exact Selector to Binding after revalidation, wipe and close after all joins. Errors carry closed codes. |
-| project(Result, caller buffer) → (borrowed bytes, ok) | Shared outer formatter for both adapters. Borrow ends at buffer reuse. Never publish a partial object. |
+| view(Result) → (View, ok) | Shared checked projection in cmd/noko. No I/O or borrowed request data. |
+| project(View, caller buffer) → (borrowed bytes, ok) | Compact CLI object without final LF. Strip exactly the render LF from sample. Borrow ends at buffer reuse. CLI appends one LF. |
+| graphql_value(View, ^Storage) → (gql.Value, ok) | Service encoder over the same view. Borrows fixed request storage through engine serialization. Neither encoder publishes partial output. |
 
 For every published sample there must be one matching live admission and
 one successful joined acquisition. No stale completion, success or failure
@@ -391,12 +475,12 @@ path for fixtures.
    checks, clock and revalidation. Share the profile catalog API, never
    duplicate its on-disk codec. Keep changes to localconfig separately owned
    if a pinned observation helper is needed.
-3. CLI owner implements the parser, shared presentation and bounded sinks
+3. CLI owner implements the parser, shared checked view, CLI project and bounded sinks
    in separate files, plus exact main dispatch and AI guide pointers.
    Keep quotacli offline and its dependency closure unchanged.
 4. Service owner implements webcli option, webhost cancellation handoff,
-   dedicated GraphQL adapter and mount/close in cmd/noko. Use the shared
-   formatter and query API. Never import provider drivers into transport.
+   isolated factory, graphql_value and mount/close in cmd/noko. Use the
+   shared view and query API. Never import provider drivers into transport.
 5. Discovery owner adds `noko.ai.subscription-usage` with Reads_Profile,
    Reads_Local, Launches, explicit launch grant, Json, correct limits and
    help-only offline alternative. Document the service mode in serve help.
@@ -438,6 +522,30 @@ Check exact streams, exit, HTTP envelope, every presence bit, launch count,
 argv, env, cwd, EOF, process group, cleanup and unchanged ledger before
 and after each scenario.
 
+* Serve with SERVICE local and delegated blue in three private catalogs,
+  unadopted, adopted active blue and adopted active local with blue also
+  present. Mint matching revisions and generations separately. Require
+  readiness, zero startup launches and one launch for the authorized read.
+  Check GET /api/v1/bootstrap against `localweb/bootstrap.odin` without a
+  grant, both revisions zero, configuredPort equal to boundPort, isEnabled
+  true and restartRequired false. Use distinct desired settings in the
+  adopted fixture. Reject configuration and public roots without a launch.
+  Repeat ordinary serve without quota to retain its adopted-match read
+  and unadopted/mismatched refusals. For each forbidden environment name
+  alone (empty and populated), mixed flag and missing explicit SERVICE,
+  hold the pipe writer open without data. Require exit 2, no discovery,
+  resource changes or launch. Check failed factory open and bind cleanup.
+* With a fixed clock compare the raw byte span of data.subscriptionUsage
+  from the mounted engine against project(view) and the sample span against
+  render minus LF, without parse/reserialize. Require object type, exact
+  member order, nulls and decimal tokens. Include 2147483648 seconds in
+  WHAM, maximum u32 duration, maximum reset epoch, Muse usedPercent
+  1000000000 → 1000000000000000 and Kiro trial 10000000/1 at the same
+  ratio ceiling. Include two windows plus credits and credit-only data.
+  Inject 10^15 + 1 and max(u64) into private projection inputs and require
+  refusal before conversion. Exercise short stages and insufficient engine
+  sizing limits with no partial success or second launch. A quoted object,
+  omitted null, reordered key or truncated integer must fail comparison.
 * Run all seven rows. Claude 0 and weekly 125 with 125 cents gives 1250000
   USD millionths and a hit. WHAM 25% of 18000 s at 1700000000000 plus 60 s
   gives 1700000060000, balance "12.5" gives 12500000. Add a second overlapping
