@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
 import sys
 import tempfile
 import unittest
@@ -240,9 +241,19 @@ else:
     def test_run_history_retains_nonzero_exit_and_complete_logs(self):
         history = self.history(route="public")
         inventory = self.inventory(history)
-        script = f"#!{Path(sys.executable).resolve()}\n".encode() + b"""
+        # Exercise a spaced interpreter path on every host. The shell preamble
+        # is a Python docstring, so exec can reuse this file and keep the child PID.
+        interpreter = self.inputs / "python interpreter"
+        interpreter.symlink_to(Path(sys.executable).resolve())
+        script = (
+            '#!/bin/sh\n'
+            '""":"\n'
+            f'exec {shlex.quote(str(interpreter))} -I -B "$0" "$@"\n'
+            '":"""\n'
+        ).encode() + b"""
 import os, sys
 assert len(sys.argv) == 3 and sys.argv[1] == 'owner'
+assert os.path.basename(sys.argv[0]) == 'runner'
 assert os.read(9, 4) == b'NDLR'
 assert open(sys.argv[2], 'rb').read() == b'{}'
 assert os.environ['HOME'].endswith('/home')
