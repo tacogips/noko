@@ -3,6 +3,8 @@
 Design for independent review against checkout `6fa53e3b89d3620896c122c54fe10cc49efea680`.
 Only the four named findings in the local capability scan are in scope. This is a
 source comparison. No runtime result, approval or change of ledger status follows.
+This revision addresses the service-child and model-pricing findings on
+`f5cf270de68b39e43f2531dc17ec6177dabf969c` and awaits independent review.
 
 ## Reading the evidence
 
@@ -106,19 +108,59 @@ Keep launch and trust policy outside servicemanifest and serviceapi.
   private-copy and identity-checked discard pattern in
   `pluginexec/local/ops_darwin.odin:526–578`. Never route to plugin_action,
   inherit its streaming environment or reopen the source for exec. Require
-  native format, no shell or interpreter, deny network, writes, descendants
-  and user files under Seatbelt, allow only the copy and necessary system
-  runtime reads. Use the supervised process boundary from commandrun with
-  empty environment, private cwd, closed unrelated descriptors and bounded
-  pipes. Refuse if confinement fails. Under owner lock recheck live policy,
-  ceiling, staged identity and digest, cancellation and deadline through
-  spawn. Release lock before waiting. Drain with a combined 64 KiB cap and
+  native format, no shell or interpreter. Close all writable handles and
+  keep the private directory and copy pinned until the supervised run ends.
+  Under owner lock recheck live policy, ceiling, staged name against open
+  identity and digest, cancellation and deadline through the spawn below.
+  Release lock before waiting. Drain with a combined 64 KiB cap and
   120 s absolute maximum. On stop, overflow or timeout terminate and reap.
   Close pipes and discard only the owned copy on every exit. Suppress stderr.
   A lost wait or result after start is unknown, never a reason to start again.
   Surface cleanup failure. Publish one checked JSON receipt with inspection
   origins, selection, handler version, result and result digest. The caller
   can retain this receipt across restart. No new execution journal.
+
+#### Darwin launch boundary
+
+`commandrun/guard_darwin.odin:spawn,supervise` supplies the process-group,
+stop and reap pattern only. Its exec_child calls execve directly.
+`pluginrun/guard_darwin.odin:confine_and_run` shows the separation of
+guard and Seatbelt, but its sandbox.prepare uses `sandbox/profile.odin`
+whose HEAD allows fork, unrestricted exec and global metadata reads.
+Keep both general policies and their consumers unchanged.
+
+* `cmd/noko/service_child_darwin.odin` owns a private, mandatory profile
+  renderer and launch routine for this binding alone. Take only the admitted
+  copy and pinned directory from the host. Start with `(version 1)` and
+  `(deny default)`. Allow `process-exec` only with a `literal` matching the
+  unique canonical absolute copy path. Allow `file-read*` and
+  `file-map-executable` only for that literal and a fixed list of required
+  system runtime files under `/usr/lib` and `/System/Library`. Use literal
+  paths for those files too. Restrict any path traversal metadata
+  to literal ancestors. Deny `process-fork`, `network*` and `file-write*`
+  throughout. No Mach service lookup, general exec, directory listing,
+  other user file, manifest, credential or policy grant. No imported HEAD
+  or caller rules. Validate paths and escape backslash and quote as in
+  `sandbox/profile.odin:literal_ok,put_literal`. Reject controls, NUL,
+  truncation and allocation failure. A literal exec rule restricts the
+  image but cannot count executions. The shipped helper must never
+  re-exec itself. Fork denial prevents a second process.
+* Follow `sandbox/admit_darwin.odin:build_command` for the fixed argv
+  `/usr/bin/sandbox-exec -p PROFILE ABSOLUTE_COPY --fixed` and
+  `sandbox/run_darwin.odin:spawn` for posix_spawn, a fresh process group,
+  reset signals, fchdir to the pinned private directory and close-on-exec
+  by default. Supply an empty envp, EOF on stdin and separate bounded
+  stdout and stderr pipes. As in commandrun, have the supervisor poll
+  a separate owner pipe alongside both streams. Stop the group on EOF
+  or cancellation and retain supervision through termination and wait.
+  Keep final admission and spawn together in the supervisor. No caller
+  may supply a raw profile, executable path or general spawn request.
+  Keep the directory exclusive to this invocation across the wrapper's
+  handoff to the helper. Never invoke the copy directly. Missing backend,
+  invalid profile, failed setup, policy installation or exec prevents
+  helper entry. Wrapper spawn alone establishes neither entry nor success.
+  Require a clean wait and the checked helper result. Preserve uncertainty
+  on loss after possible entry. No retry or less restrictive path.
 
 **shared_child_launch** in `tests/catalogparity/service_child.py` should use
 real compiled variants with equal length and distinguishable valid item lists,
@@ -132,6 +174,23 @@ both changed ancestors, exact child bytes, receipt origin and unchanged
 unrelated rows. Exercise mismatched argv, alias, version, contracts, links,
 sandbox denial, cancellation, oversized or malformed output, crash and
 cleanup faults. Assert no starts for every unbound or denied selection.
+
+In a private HOME use separately digest-pinned native probes with the same
+fixed argv. Bind the listener first and compile its port and synthetic
+paths into the probe. Count entry at the first byte of its JSON output
+in the capture test, separately from wrapper spawn. In the CLI
+case return sorted safe item names reporting each syscall outcome. Require
+denial of fork, spawning another copy (use a terminate-only argument
+for the attempted descendant), exec of a different system image,
+reading an otherwise readable synthetic sibling, creating a file in the
+private cwd and connecting to a listening ephemeral IPv4 loopback peer
+(`tests/sandbox_run/check.py:network`). Check the denial errors, unchanged
+files, zero accepted connections and no surviving process. Establish that
+the fixtures work independently. Require a normal confined positive result.
+In host tests inject backend spawn failure and submit a malformed profile
+to the real wrapper via the private test harness. Require zero helper
+entries, no receipt and complete cleanup. Keep fault injection out of
+argv and the environment. A crash or timeout cannot prove confinement.
 
 ## connector-discovery
 
@@ -472,8 +531,29 @@ before ordinary refresh parsing. Put its parser and coordinator in
 It reads a quote only. It never commits a listing or default.
 
 ```text
-noko model refresh pricing --route openrouter --source openrouter-models-api --provider P --model M --grant-provider P --grant-model M --profile-dir ROOT --profile NAME [--actor ACTOR]
+noko model refresh pricing --route openrouter --source openrouter-models-api --provider P --model M --grant-provider P --grant-model M --profile-dir ROOT --profile NAME [--actor ACTOR] [--test-loopback PORT]
 ```
+
+Keep the requested API and the provenance of the observation separate.
+As in `model_refresh_parse`, require a single canonical decimal port in
+1–65535 if supplied (no sign or leading zero, at most five digits).
+Reuse the file-private digits_value through a package-private parser
+helper. Reject duplicate flags and explicit `--source test-loopback`.
+The required source always selects the keyless OpenRouter API, path and
+decoder. Only the parsed port option selects the fixture transport.
+
+| Explicit option | Only permitted base | Required OpenRouter listing source and emitted quote source |
+| --- | --- | --- |
+| absent | `https://openrouter.ai` | `openrouter-models-api` |
+| `--test-loopback PORT` | `http://127.0.0.1:PORT` | `test-loopback` |
+
+This follows `modelfetch/https.odin:fetch,loopback_base` and
+`noko-model-discovery.md:94–106`. Ordinary refresh resolves the API first
+and stamps a successful local listing with .Test_Loopback. Keep that
+format. It records neither a port nor a peer identity. Pin the explicit
+port for this quote only. Never infer a port or mode from config,
+environment, provider endpoint or transport failure. A fixture quote
+cannot serve as production pricing evidence.
 
 * Require the complete pair of grants equal byte for byte, valid instance
   ID up to 64 bytes and valid open model ID up to 256 bytes. Reject extra
@@ -489,17 +569,26 @@ noko model refresh pricing --route openrouter --source openrouter-models-api --p
   a label or a cross-driver name cannot substitute. Ordinary custom
   selection remains supported independently of quote availability.
 * Pin profile and actor, provider revision and instance, driver, model,
-  config revision, route, source, listed-at and membership before fetch.
-  Use modelconfig.source_allowed. Require positive nonfuture listed-at,
-  ask for explicit ordinary refresh on missing or mismatched source.
+  config revision, route, requested API, mode, port, stored source,
+  listed-at and membership before fetch. Check modelconfig.source_allowed
+  for both the requested API and stored source, then require exact equality
+  of the latter to the table entry for this mode. Both tokens are legal
+  for this route, so source_allowed alone cannot establish that equality.
+  Require positive nonfuture listed-at. On missing or mismatched source
+  refuse before dialing and request explicit ordinary refresh in that mode.
   Repeat admission at send and before publishing under the same owner.
   Compare the full tuple and current rights. Reject changed revision,
   disappearance or clock rollback as stale. Never silently switch sources.
 * In `modelfetch/{https,pricing,scan}.odin` reuse the existing bounded
   transport and scanner, branch into a quote decoder before losing price
-  fields. Exactly one keyless HTTPS GET to openrouter.ai/api/v1/models,
-  no provider secret, query, request body, proxy, redirects, retry or
-  child. Keep TLS checks, status 200, application/json, identity encoding,
+  fields. Resolve endpoint_of(.OpenRouter_Api) from `modelfetch/sources.odin`.
+  Issue exactly one keyless GET to `/api/v1/models` on the selected base.
+  Production requires HTTPS with full TLS checks. Only the explicit fixture
+  branch constructs loopback_base and enables allow_plain for that numeric
+  address. Reject nonempty credentials in both branches before dial.
+  No fixture token, authorization, cookies, provider secret, query, request
+  body, proxy, redirects, retry or child. Keep status 200, application/json,
+  identity encoding,
   10/20/10/60 second connect/head/idle/total maxima, 4 MiB success,
   64 KiB error, depth 32 and 1024 models. Reject partial pages including
   has_more or non-null links.next, duplicate decoded keys or model IDs,
@@ -531,12 +620,41 @@ noko model refresh pricing --route openrouter --source openrouter-models-api --p
   failure with no partial stdout, 0 for a checked quote. Release response,
   scanner storage, clients, catalog and profile owners after rendering.
 
-**pricing_lookup** in `tests/catalogparity/pricing.py` and modelfetch
-tests uses the existing model discovery dialer fixture and real private
-provider/config stores. Configure two instances and colliding IDs,
-perform normal refresh, list, quote and select through the existing
-default command separately. Compare the selected ID through the Miko
-adapter's offline plan boundary. No turn. Compare exact different input
+**pricing_lookup** in `tests/catalogparity/pricing.py` uses the real CLI,
+synthetic private HOME, private profile and the bounded Server, render and
+Home.state pattern of `tests/model_discovery/check.py:case_success`.
+Configure two instances and colliding IDs. Keep one ephemeral listener
+bound through the following calls with invented models and scripted JSON.
+
+1. Run `noko model refresh --route openrouter --source openrouter-models-api --test-loopback PORT`.
+   Check one GET and independently rendered models.conf bytes including
+   `source=test-loopback`, fetched time, revision and exact membership.
+2. Run `noko model list --profile-dir ROOT --profile NAME` with the same
+   actor and HOME. Check the expected choices and no additional request.
+3. Run the complete pricing command above with the same port and grants.
+   Require one additional GET, exact path, loopback Host with port, no
+   credential headers or body, and a quote marked `test-loopback`.
+   Compare revisions, response digest and rates. Check unchanged store
+   identities and bytes. Exercise default set separately after quoting.
+4. Omit the port against that test listing. In a separate synthetic HOME
+   use render to seed a valid production listing and supply the port.
+   Both mismatches must refuse before transport. Also reject explicit
+   test source, duplicate, empty, signed, padded, zero and out-of-range
+   ports, URL and credential flags. Confine process tests to the fixture
+   listener with all other egress and DNS blocked. Fail closed if that
+   isolation is unavailable. Use a counting dialer in Odin tests to detect
+   attempted dials. Change provenance while the peer holds the response
+   and require stale with no quote. A failed local connection ends there.
+
+Separately exercise production base selection, source equality, TLS
+validation and refusal with an in-process modelfetch fixture following
+`fetch_with` and `tests/model_discovery/tls_client/main.odin`. Keep the
+test dialer and local certificate store outside CLI dispatch. Check the
+fixed production URI before substitution. No live request or production
+success claim pending the source schema evidence above.
+
+Compare the selected ID through the Miko adapter's offline plan boundary.
+No turn. Compare exact different input
 and output decimals, zero versus missing independently, both absent,
 tiny fractions, upper bounds and one over. Reject malformed prices,
 duplicate escaped keys, duplicate models, partial and stale responses,
@@ -588,7 +706,8 @@ step authority, consumed start and recovery contracts unchanged. No new
 scheduler transition, accounting formula or decimal arithmetic is proposed.
 Existing external-denial proofs do not prove the independent child binding.
 Hand the later formal owner the implication that a start requires a live
-grant and exact trusted staged bytes. If the intent specialization changes
+grant, exact trusted staged bytes and the restrictive Seatbelt policy in
+force at helper entry. If the intent specialization changes
 the verified domain, require cross-family disjointness and at most one
 draft dispatch per approval across cuts, with no send and no redispatch
 from unknown. Check the combined login/refresh and page invariant if
