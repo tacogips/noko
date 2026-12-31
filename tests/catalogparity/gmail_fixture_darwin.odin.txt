@@ -1,0 +1,75 @@
+#+build darwin
+package main
+
+// Compiled only into the staged fixture. Real commands receive loopback
+// addresses and private trust roots; requests still use production transport.
+
+import "core:crypto/cert_store"
+import "core:os"
+import "core:strconv"
+import "core:strings"
+import "core:sys/posix"
+import approot "../../approot"
+import auth "../../connectors/auth"
+import google "../../connectors/google"
+import secret "../../connectors/secret"
+import transport "../../connectors/transport"
+import rh "../../runhost"
+
+@(private)
+gmail_fixture_setup :: proc(setup: ^transport.Test_Setup, roots: ^cert_store.Store, grants: ^[2]transport.Test_Grant) -> bool {
+	hosts := [2]string{"gmail.googleapis.com", "oauth2.googleapis.com"}
+	ports := [2]string{"GMAIL_TEST_MAIL_PORT", "GMAIL_TEST_TOKEN_PORT"}
+	files := [2]string{"GMAIL_TEST_MAIL_CA", "GMAIL_TEST_TOKEN_CA"}
+	for host, i in hosts {
+		port, valid := strconv.parse_i64(os.get_env(ports[i], context.temp_allocator))
+		if !valid || port < 1 || port > 65535 {return false}
+		pem, err := os.read_entire_file(os.get_env(files[i], context.temp_allocator), context.allocator)
+		if err != nil {return false}
+		defer delete(pem)
+		if cert_store.append_pem(roots, pem) != nil {return false}
+		grants[i] = {host = host, address = {127, 0, 0, 1}, port = u16(port)}
+	}
+	setup^ = {grants = grants[:], roots = roots}
+	return true
+}
+
+@(private)
+gmail_fixture_seed :: proc(args: []string) -> int {
+	if len(args) != 2 {return 2}
+	expires, ok := strconv.parse_i64(args[0])
+	if !ok {return 2}
+	scopes := rh.GMAIL_READER_SCOPE
+	switch args[1] {
+	case "reader":
+	case "broader": scopes = rh.GMAIL_READER_SCOPE + " " + rh.GMAIL_COMPOSE_SCOPE
+	case: return 2
+	}
+	home := os.get_env("HOME", context.temp_allocator)
+	fd, ready := approot.open(home, .App, true)
+	if ready != .Ready {return 1}
+	if posix.close(posix.FD(fd)) != .OK {return 1}
+	path, err := strings.concatenate({home, "/.noko/nokoapp/credentials"}, context.temp_allocator)
+	if err != nil {return 1}
+	store, opened := auth.open(path, true)
+	if opened != .Ok {return 1}
+	defer auth.close(&store)
+	g := auth.Grant{scopes = scopes, client_id = "fixture-client", expires_at = expires}
+	access_ok, refresh_ok: bool
+	g.access, access_ok = secret.make_secret("canary-workflow-access")
+	g.refresh_key, refresh_ok = secret.make_secret("canary-workflow-refresh")
+	defer secret.destroy(&g.access)
+	defer secret.destroy(&g.refresh_key)
+	if !access_ok || !refresh_ok {return 1}
+	_, st := auth.put(&store, google.SERVICE, "reader", g)
+	return 0 if st == .Ok else 1
+}
+
+@(private)
+gmail_fixture_now :: proc() -> i64 {
+	text, found := os.lookup_env_alloc("GMAIL_TEST_NOW", context.allocator)
+	if !found {return 0}
+	defer delete(text)
+	now, ok := strconv.parse_i64(text)
+	return now if ok else 0
+}
