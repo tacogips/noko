@@ -21,10 +21,6 @@ Store :: struct {
 DEFAULT_WAIT :: 30 * time.Second
 LOCK_POLL :: 20 * time.Millisecond
 
-// Google role codes 1–4 are the existing policy-free Google Service profiles.
-@(private)
-FIRST_BOUND_GOOGLE_ROLE :: 5
-
 // root is an absolute path without links; create makes only its last part.
 open :: proc(root: string, create: bool) -> (Store, Status) {
 	fd, st := walk_root(root, create)
@@ -319,13 +315,17 @@ Held :: struct {
 }
 
 @(private)
-hold :: proc(s: ^Store, service, account: string, create: bool, take := true) -> (h: Held, st: Status) {
+hold :: proc(s: ^Store, service, account: string, create: bool, take := true, admission: Admission = {}) -> (h: Held, st: Status) {
 	h = {-1, -1}
 	if !valid_name(service) || !valid_name(account) {return h, .Invalid}
 	h.dir, st = service_dir(s, service, create)
 	if st != .Ok {return h, st}
 	h.lock, st = open_lock(h.dir, account)
-	if st == .Ok && take {st = wait_lock(h.lock, DEFAULT_WAIT, nil, nil)}
+	if st == .Ok && take {
+		wait_admission := admission
+		st = wait_lock(h.lock, DEFAULT_WAIT,
+			proc(ctx: rawptr) -> bool {return !admitted((^Admission)(ctx)^)}, &wait_admission)
+	}
 	if st != .Ok {release(&h)}
 	return h, st
 }
@@ -341,7 +341,7 @@ release :: proc(h: ^Held) {
 // the current generation (0 when there is no record). observed, when set, must be
 // same_sign_in as the record and equal its state and generation. Both are checked
 // under the lock.
-put :: proc(s: ^Store, service, account: string, g: Grant, expect: Maybe(u64) = nil, observed: Maybe(Observed) = nil) -> (generation: u64, st: Status) {
+put :: proc(s: ^Store, service, account: string, g: Grant, expect: Maybe(u64) = nil, observed: Maybe(Observed) = nil, admission: Admission = {}) -> (generation: u64, st: Status) {
 	grant := g
 	if !valid_name(service) || !valid_name(account) || !grant_ok(&grant) || grant.access == nil {return 0, .Invalid}
 	if grant.policy != "" {
@@ -350,14 +350,14 @@ put :: proc(s: ^Store, service, account: string, g: Grant, expect: Maybe(u64) = 
 	} else if service == "google" && indexed_role(grant.subject) >= FIRST_BOUND_GOOGLE_ROLE {
 		return 0, .Invalid
 	}
-	h := hold(s, service, account, true) or_return
+	h := hold(s, service, account, true, admission = admission) or_return
 	defer release(&h)
 	current, lst := load(h.dir, service, account, context.allocator)
 	defer record_destroy(&current)
 	if lst != .Ok && lst != .Absent {return 0, lst}
 	if current.grant.policy != "" && grant.policy == "" {return current.generation, .Conflict}
-	if service == "google" && grant.policy != "" && current.state != .Absent &&
-	   current.grant.subject != grant.subject {
+	if (service == "google" || social_service(service)) && grant.policy != "" &&
+	   current.state != .Absent && current.grant.subject != grant.subject {
 		return current.generation, .Conflict
 	}
 	if want, has := expect.?; has && want != current.generation {return current.generation, .Conflict}
@@ -373,6 +373,7 @@ put :: proc(s: ^Store, service, account: string, g: Grant, expect: Maybe(u64) = 
 	login: Login
 	// The zero login means unknown, so a new sign-in never has it.
 	for login == {} {crypto.rand_bytes(login[:])}
+	if !admitted(admission) {return 0, .Cancelled}
 	st = store_record(s, h.dir, service, account, generation, .Active, login, &grant)
 	return
 }
@@ -483,10 +484,10 @@ delete_account :: proc(s: ^Store, service, account: string) -> Status {
 // it. rejected_notice, when set, is called with ctx, under the lock and before
 // the write, when the record to be revoked is .Rejected. Policy-bound records
 // additionally require an exact policy_binding, including generation.
-revoke :: proc(s: ^Store, service, account: string, remote: Revoke_Proc, ctx: rawptr, keep_on_failure := false, observed: Maybe(Observed) = nil, rejected_notice: proc(ctx: rawptr) = nil, policy_binding: Maybe(Policy_Binding) = nil) -> Status {
+revoke :: proc(s: ^Store, service, account: string, remote: Revoke_Proc, ctx: rawptr, keep_on_failure := false, observed: Maybe(Observed) = nil, rejected_notice: proc(ctx: rawptr) = nil, policy_binding: Maybe(Policy_Binding) = nil, admission: Admission = {}) -> Status {
 	// The seeded defect revokes beside a running refresh, which then writes
 	// its tokens over the revoked record.
-	h, st := hold(s, service, account, false, MUTANT != "revoke_lost")
+	h, st := hold(s, service, account, false, MUTANT != "revoke_lost", admission)
 	if st != .Ok {return st}
 	defer release(&h)
 	pin: Pinned
@@ -508,6 +509,7 @@ revoke :: proc(s: ^Store, service, account: string, remote: Revoke_Proc, ctx: ra
 		if !same_sign_in(want, {r.state, r.generation, r.login}) || want.state != r.state {return .Conflict}
 	}
 	if r.generation >= MAX_GENERATION {return .Too_Large}
+	if !admitted(admission) {return .Cancelled}
 	failed := false
 	if remote != nil && (r.grant.access != nil || r.grant.refresh_key != nil) {
 		view := r.grant
@@ -621,6 +623,7 @@ attempt_begin :: proc(t: ^Attempt, s: ^Store, a: Acquire, summary: ^Summary = ni
 	   (a.refresh == nil && a.policy_binding == nil) {
 		return .Absent, {}, .Invalid
 	}
+	if a.active != nil && a.policy_binding == nil {return .Absent, {}, .Invalid}
 	if binding, bound := a.policy_binding.?; bound {
 		if summary == nil {return .Absent, {}, .Invalid}
 		if !bound_service(a.service) || binding.subject == "" || !text_ok(binding.subject) ||
@@ -657,6 +660,7 @@ attempt_begin :: proc(t: ^Attempt, s: ^Store, a: Acquire, summary: ^Summary = ni
 		}
 	}
 	next = decide(view_of(&t.before), t.a.now(t.a.ctx), t.a.rejected, false)
+	if next == .Use && a.active != nil {next = .Lock}
 	if next == .Use || next == .Lock {
 		if st = admit(t.a, &t.before); st != .Ok {return next, {}, st}
 	}
@@ -668,7 +672,7 @@ attempt_begin :: proc(t: ^Attempt, s: ^Store, a: Acquire, summary: ^Summary = ni
 		}
 		lease, st = supply(t, &t.before)
 	case .Lock:
-		if a.refresh == nil {return next, {}, .Login_Required}
+		if a.refresh == nil && a.active == nil {return next, {}, .Login_Required}
 		t.held.lock, st = open_lock(t.held.dir, a.account)
 	case .Refresh, .Absent, .Login_Required, .Revoked:
 		st = terminal(next)
@@ -711,7 +715,7 @@ attempt_finish :: proc(t: ^Attempt) -> (lease: Lease, st: Status) {
 	if next != .Use && next != .Refresh {return {}, terminal(next)}
 	if a.policy_binding != nil {
 		if st = confirm_bound_record(t.store, t.held.dir, a.service, a.account, &now_file); st != .Ok {return {}, st}
-		if bound_cancelled(a) {return {}, .Cancelled}
+		if bound_cancelled(a) || (a.active != nil && !a.active(a.ctx)) {return {}, .Cancelled}
 	}
 	if next == .Use {return supply(t, &current)}
 	if a.refresh == nil {return {}, .Login_Required}
@@ -763,7 +767,7 @@ attempt_finish :: proc(t: ^Attempt) -> (lease: Lease, st: Status) {
 	if fresh.access == nil || !grant_ok(&fresh) {return {}, .Refresh_Failed}
 	st = store_record(t.store, t.held.dir, a.service, a.account, current.generation + 1, .Active, current.login, &fresh)
 	if st != .Ok {return {}, st}
-	if cancelled_after_refresh || bound_cancelled(a) {return {}, .Cancelled}
+	if cancelled_after_refresh || bound_cancelled(a) || (a.active != nil && !a.active(a.ctx)) {return {}, .Cancelled}
 	access, ok := secret.make_secret(secret.expose(fresh.access))
 	if !ok {return {}, .Memory}
 	if t.summary != nil {

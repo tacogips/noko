@@ -28,13 +28,13 @@ Profile :: enum u8 {
 
 Origin :: enum u8 {
 	Invalid, X, Twitter, YouTube, Threads, Instagram, Facebook, TikTok,
-	Google_Ads, AdSense, AdMob, Analytics_Data, Search_Console, Analytics_Admin, Tag_Manager,
+	Google_Ads, AdSense, AdMob, Analytics_Data, Search_Console, Analytics_Admin, Tag_Manager, Instagram_Upload,
 }
 
 // The only slot exposed to an executor is the credential for its approved
 // audience. OAuth refresh and client credentials stay inside account management.
 Credential_Kind :: enum u8 {
-	Invalid, Bearer, OAuth1, Application, App_Secret, Webhook_Secret,
+	Invalid, Bearer, OAuth1, Application, App_Secret, Webhook_Secret, Signing_Secret,
 }
 
 Operation :: distinct u16
@@ -108,8 +108,7 @@ Identity :: struct {
 }
 
 // The provider verifier checks returned identity, credential type and
-// expiration over a fixed, authorized endpoint. It returns a verified view
-// only for the duration of the call and is responsible for checking expected.
+// expiration over a fixed, authorized endpoint. True requires an exact match.
 Verify :: proc(ctx: rawptr, expected: Identity, kind: Credential_Kind, credential: secret.Secret, expires_at: i64) -> bool
 
 // A provider callback can return a new token but cannot change the policy or
@@ -135,8 +134,9 @@ Profile_Info :: struct {
 	service, subject, scopes: string,
 }
 
-Auth_Help :: `auth login   Approve the exact role, origin, operations, targets and limits and select private credential input.
-auth status  Inspect the exact account and role.
-auth logout  Revoke local access for the observed account and role.
-Auth runs outside saved steps. Supply secrets through the private host channel.
+Auth_Help :: `auth login --account ALIAS --role ROLE    Approve a policy and import or sign in through the private host channel.
+auth status --account ALIAS --role ROLE   Inspect the selected account and role.
+auth refresh --account ALIAS --role ROLE  Refresh where the provider supports it.
+auth logout --account ALIAS --role ROLE   Revoke local access for the observed login.
+Auth runs outside saved steps. A new login or refreshed generation requires new operation approval.
 `

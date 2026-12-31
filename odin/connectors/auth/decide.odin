@@ -161,6 +161,8 @@ Acquire :: struct {
 	// Required for a policy-bound record. For a Google profile, also supply
 	// indexed_subject. This binding supplies the login for the index check.
 	policy_binding:   Maybe(Policy_Binding),
+	// Optional nonblocking host admission under the credential lock.
+	active: proc(ctx: rawptr) -> bool,
 }
 
 Lease :: struct {
@@ -218,4 +220,15 @@ valid_name :: proc "contextless" (s: string) -> bool {
 		return false
 	}
 	return true
+}
+
+
+// Optional nonblocking check under the account lock, borrowed synchronously.
+Admission :: struct {
+	ctx: rawptr,
+	active: proc(rawptr) -> bool,
+}
+@(private)
+admitted :: proc(a: Admission) -> bool {
+	return a.active == nil || a.active(a.ctx)
 }
