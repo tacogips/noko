@@ -1,3 +1,4 @@
+#+test
 package main
 
 import "core:crypto/cert_store"
@@ -174,9 +175,20 @@ instagram_test_damage :: proc(t: ^testing.T, h: ^Instagram_Local, env: ^host.Env
  return testing.expect(t, denied_missing && denied_damaged && removed && restored)
 }
 
+// Register live loopback cases only with the private TLS fixture.
 when #config(NOKO_INSTAGRAM_TLS_TEST, false) {
-@(test)
-instagram_private_upload_continuation :: proc(t: ^testing.T) {
+	@(test)
+	instagram_private_upload_continuation :: proc(t: ^testing.T) {
+		exercise_instagram_private_upload_continuation(t)
+	}
+	@(test)
+	instagram_private_upload_range_boundaries :: proc(t: ^testing.T) {
+		exercise_instagram_private_upload_range_boundaries(t)
+	}
+}
+
+@(private = "file")
+exercise_instagram_private_upload_continuation :: proc(t: ^testing.T) {
  arena: mem.Dynamic_Arena
  mem.dynamic_arena_init(&arena)
  defer mem.dynamic_arena_destroy(&arena)
@@ -347,8 +359,8 @@ instagram_private_upload_continuation :: proc(t: ^testing.T) {
  result = host.execute(&env, status, {}, {}, out[:], a)
  testing.expect_value(t, result.outcome.category, soc.Category.Unknown)
 }
-@(test)
-instagram_private_upload_range_boundaries :: proc(t: ^testing.T) {
+@(private = "file")
+exercise_instagram_private_upload_range_boundaries :: proc(t: ^testing.T) {
  arena: mem.Dynamic_Arena
  mem.dynamic_arena_init(&arena)
  defer mem.dynamic_arena_destroy(&arena)
@@ -425,5 +437,4 @@ instagram_private_upload_range_boundaries :: proc(t: ^testing.T) {
    testing.expect_value(t, result.outcome.category, soc.Category.Unknown)
   }
  }
-}
 }

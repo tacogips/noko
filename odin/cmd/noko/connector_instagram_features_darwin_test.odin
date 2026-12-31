@@ -1,3 +1,4 @@
+#+test
 package main
 
 import "core:crypto/cert_store"
@@ -49,9 +50,16 @@ instagram_test_feature :: proc(h: ^Instagram_Local, account: string, profile: sa
  return (posix.close(dir) == .OK) && ok
 }
 
+// Register live loopback cases only with the private TLS fixture.
 when #config(NOKO_INSTAGRAM_TLS_TEST, false) {
-@(test)
-instagram_private_feature_binding :: proc(t: ^testing.T) {
+	@(test)
+	instagram_private_feature_binding :: proc(t: ^testing.T) {
+		exercise_instagram_private_feature_binding(t)
+	}
+}
+
+@(private = "file")
+exercise_instagram_private_feature_binding :: proc(t: ^testing.T) {
  arena: mem.Dynamic_Arena
  mem.dynamic_arena_init(&arena)
  defer mem.dynamic_arena_destroy(&arena)
@@ -141,5 +149,4 @@ instagram_private_feature_binding :: proc(t: ^testing.T) {
  if !testing.expect(t, updated_ok) {return}
  result = host.execute(&env, updated, {}, {}, output[:], a)
  testing.expect_value(t, result.outcome.category, soc.Category.Complete)
-}
 }
