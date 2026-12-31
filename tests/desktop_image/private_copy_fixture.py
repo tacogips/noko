@@ -629,12 +629,12 @@ def _plan(parts):
         enter(34, step)
         exchange(5, "direct_current", step)
         leave(34)
+        if view == 2:
+            pair(26, step)
         if view in (1, 2):
             enter(35, step)
             pair(25, step)
             leave(35)
-            if view == 2:
-                pair(26, step)
         name = {1: "read_observation", 2: "read_observation", None: "disk_observation",
                 3: "walk_observation"}[view]
         plan.append(Exchange(6, name, STEP_NAMES[step], view))
