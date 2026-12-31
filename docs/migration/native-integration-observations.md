@@ -758,3 +758,31 @@ The generic Raven listing discovers W with its default 60-step simulation
 (`ireg73c.log`). Use the explicit W commands and bounds above for evidence.
 The current Odin replay, concrete ownership evidence, exchange protocol,
 cross-layer correspondence and operational gates remain separate.
+
+## Delivery custody and held tree filesystem on 2027-01-01
+
+The 16 changed files at `767b29054` match the reviewed revisions
+(`ival74a.log`). The [work replay design](../../tests/desktop_image/work-replay.md)
+at `cbfce872c` separates validation of retained inputs, partial observations
+and a full match. It grants no replay credit.
+
+The custody changes at `64fbb6140` cover workspace, root and independent
+lock probes. The install reader at `580e9690b` checks listings, nodes,
+metadata and bounded file reads. The filesystem changes at `814647c8a`
+support checked held tree traversal, including directory scans, mount
+inspection and a separate positional comparison. They leave the current
+entry points and all authority requirements in place. Higher level walks,
+release reading and bounded approval checks through active callers remain
+open.
+
+The individual package logs are `imrootpins1.log` (62), `iminstallscan1.log`
+(63) and `imtreefs1.log` (190). On the joint sources the delivery package
+passed 68 tests and the native image package passed 200. The same counts
+passed with AddressSanitizer and ThreadSanitizer under the December 2026
+nightly at `709b1cf`. See `ilocal74a.log`, `imjoin74a.log`, `ilasan74a.log`,
+`iltsan74a.log`, `imasan74a.log` and `imtsan74a.log`. The independent
+offline child oracle passed against 75 overlay sources (`icustor74a.log`).
+Dependency boundaries (`ideps74a.log`, `iloc74a.log`), safety
+(`safety74a.log`) and check modes (`modes74a.log`) passed. These are
+intermediate checks. The final suite, live host gates, Q, L and acceptance
+of the full chain remain open.
