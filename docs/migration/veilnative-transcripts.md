@@ -9,9 +9,10 @@ A parse failure leaves the obligation open even at exit 0.
 
 This refines [the bounded verification contract](veilnative.md) for Raven
 `9fb5bc05a5e8e5299daec843e15e59b1f72c0258` from
-`.riela/incoming/raven-commit`. The producer references below are to the
-supplied `raven-check.odin` and `raven-verdict.odin`. This revision responds
-to F1–F4 in `formal-bounded-diagnostics-review.json` against `01070272`.
+`.riela/incoming/raven-commit`. Producer paths below refer to the archive
+under `.riela/incoming/pinned/` (`cli/check.odin` and `formal/`). This
+revision retains F1–F3 from `5c10dba0` and addresses the remaining F4 in
+`formal-bounded-diagnostics-review2.json`.
 After independent approval limit implementation to these files and purposes.
 
 * `scripts/local_quint_native.py` owns native request validation, transcript
@@ -161,7 +162,8 @@ F  raven: engine veil (refute fallback): checks every reachable state
 V  raven: engine veil (default): checks every reachable state
 ```
 
-The labels and two following spaces are notation. Substitute the exact
+The labels and two following spaces are notation. V and F above are stems.
+Complete them using the mandatory case suffix below. Substitute the exact
 requested numbers including literal `1 steps` at depth one. Require both
 seed fields on a simulator hit. No seed belongs on a Veil result. S, M, F
 is the only allowed transition between engines, within one Raven process.
@@ -169,43 +171,121 @@ A miss alone supplies no verdict. Reject duplicates even if identical,
 reordering, missing M, a hit followed by fallback, bare Veil on refute,
 simulation on verify, other engine lines and conflicting option echoes.
 
-### Definedness evidence (F4, open)
+### Definedness evidence (F4)
 
-`veil_automatic` appends to V or F, on the same line, optionally
-`, and that U have a value` and then optionally
-`; set fold uses Veil's iteration order`. U is the nonempty list of wrapper
-uses joined by `, `. These describe checks, never a verdict. The set-fold
-literal is fixed in the producer. List `foldl` alone does not establish
-set iteration. The supplied source constructs F directly but delegates V
-to `formal.choose` and U to `formal.wrapper`. V is corroborated by
-`tests/deskproof/regressions/handoff/physicalInit/prefix.log.baseline`.
-That combined baseline gives no bounded credit.
+For each row require exactly **stem + `, and that ` + U + ` have a value` +
+LF**. The last column selects one literal U below. V and F everywhere in
+this contract, including continuation, mean the entire completed line.
+There is no bare stem or set-fold variant for any of these requests.
 
-The incoming directory here contains `raven-check.odin`,
-`raven-verdict.odin` and `raven-guards.txt`, but no `veil*.odin`,
-`choose` or `wrapper` implementation. The guard excerpts show generated
-`raven_defined` expressions and verdict tests, with no use-label mapping.
-Both frozen attempts stop on simulator hits. Consequently the evidenced
-allowlist for nonempty U is currently empty. **Keep F4 and implementation
-approval open.** Do not infer that U is absent on these searches.
+| Staged source under odin | Original init / step | Selected P (one per request) | Stem | U |
+| --- | --- | --- | --- | --- |
+| retrieval/model.qnt | init / step | safe | V | R |
+| retrieval/model.qnt | init / step | neverPublish, neverReturn, neverRevoked, neverInterrupted, neverStale | F | R |
+| searchcli/model.qnt | init / step | safe | V | C |
+| searchcli/model.qnt | init / step | neverPublish, neverBoth, neverBusy, neverDenied, neverStale, neverSource, neverInterrupted | F | G |
+| searchindex/model.qnt | init / step | inductive | V | B |
+| searchindex/model.qnt | anywhere / step | inductive | V | A |
+| searchindex/weak.qnt | anywhere / step | inductive | F | A |
+| connectors/webcollect/collect.qnt | init / step | safe | V | W |
 
-| Source under odin | Uses to trace from init, step and the selected predicate |
-| --- | --- |
-| retrieval/model.qnt | pend indexing and replaceAt, arg % 2 |
-| searchcli/model.qnt | world list indexing and replaceAt, arg % 2 |
-| searchindex/model.qnt and weak deletion | indexing, replaceAt, a % 2 and b % 2, including anywhere for step and control |
-| connectors/webcollect/collect.qnt | ledger and page-related list reads, ledger replaceAt |
+Remove the key and two separating spaces when reading these literals.
 
-Before implementation, inspect the missing pinned producer definitions,
-including traversal, guard elimination, label conversion, ordering and
-deduplication. Record the exact resulting alternatives per harness and
-property here, including whether omission is possible. Require full-line
-membership on V and F, including the fold suffix only where produced and
-only last. Exercise each emitted alternative against separate pinned streams.
-Reject invented labels, extra punctuation, omissions, repetitions and
-reordering outside that set. Source operators, generic identifier patterns
-and diagnostic substrings cannot supply wire labels. An undefined value or
-failed check remains fatal.
+```text
+R  nth in step, replaceAt in advance, nth in advance, replaceAt in clear
+C  replaceAt in setw, nth in advance, nth in anyReq, nth in moved, nth in rows, nth in safe
+G  replaceAt in setw, nth in advance, nth in anyReq, nth in moved, nth in rows
+B  nth in advance, replaceAt in advance, nth in bump, replaceAt in bump, nth in syncVerdict, nth in eligible, nth in readVerdict, nth in doQuery, nth in has, nth in safe, nth in framedState
+A  nth in framedState, nth in has, nth in advance, replaceAt in advance, nth in bump, replaceAt in bump, nth in syncVerdict, nth in eligible, nth in readVerdict, nth in doQuery, nth in safe
+W  nth in pending, nth in dispose, replaceAt in dispose, nth in commit, nth in safe
+```
+
+Bind U to the checked source, mutation, harness selectors and P before
+examining stderr. Choose the stem by command path. The table shows suite
+paths. Direct probes with the same roots retain U across depth, purpose,
+step label and simulation option changes. Keep the original request checks.
+Never infer a source from a suite nickname or accept the union of the rows.
+
+#### How the producer selects the line
+
+* In `formal/engine.odin`, `choose` takes the automatic Veil path V
+  without backend or max-steps. `parse_request` gets P from the invariant
+  option or the second positional refute operand. In `cli/check.odin`,
+  `check_selectors` forwards bounded, bounded_init and bounded_step to
+  simulation and JSON compilation. A simulator hit checks the selected
+  definition (possibly by compilation) and returns without a wrapper.
+  Only simulator Holds prints M and passes the same request to Veil with F.
+* `formal/ir.odin:ir_read` selects the main module's `q::` declarations.
+  `formal/defined.odin:wrapper` validates compiled names, named actions
+  and the ordered `and` of named properties. It walks `q::init`, `q::step`
+  and each `q::inv` argument in that order, sharing one walk. Follow
+  declaration IDs through the harness wildcard import, including module
+  `model` from `./weak` and `collect` from `./collect`. The counter adds no
+  partial operation. Even at D = 0 the walk visits the guarded step.
+  Action coverage checks imported variables without walking unrelated
+  definitions, runs or replay goals for uses.
+* `companion` memoizes by declaration ID, sets location to the declaration
+  name and restores it on return. Ordinary `named_call` visits the callee
+  before its arguments. `inline_higher` binds arguments before entering
+  the higher-order body. Local bindings and inline lambdas retain the
+  enclosing location. The walk visits guards and both branches, and
+  visits conjunction operands left to right before building guards in
+  reverse. Guard construction and removal of unused local text do not
+  retract uses.
+* `ir_operator` and `partial_condition` visit partial operands before
+  recording the operation. List indexing gives `nth`. Both `nth` and
+  `replaceAt` retain an upper bound even for nonnegative literal indices.
+  All uses of `%` here have literal divisor 2, so `imod` returns before
+  recording. Record fields and tuple projections are total. Generated
+  guard text such as the internal `nth` for `select` is never walked again.
+  `record_use` appends the first occurrence of each exact `opcode in location`
+  string, with no sorting, module alias or generated wrapper prefix.
+* Only opcode `fold` sets `w.set_fold`. List `foldl` in index and collection
+  remains a list fold even with a Set accumulator. Quantifiers, powerset
+  and selection do not set the flag. After successful wrapper creation
+  and write, `veil_automatic` joins uses with `, `, appends the value
+  clause for nonempty uses and only then would append
+  `; set fold uses Veil's iteration order` for a true flag. It prints once
+  before checking `raven_inv1` and `raven_defined` under `raven_check`,
+  `raven_init`, `raven_step`. A failure before printing cannot establish
+  dispatch. Undefinedness and opaque-guard errors remain fatal.
+
+#### First visits in the four sources
+
+Ordinary `init` contributes nothing in all four. The following paths
+explain the first occurrences in wire order.
+
+* Retrieval (model lines 35–106) reads pend in the step guards. Through
+  act, advance replaces a slot for begin before reading one for finish.
+  Publish reaches clear. Neither safe nor any selected goal adds a use.
+* Searchcli (39–137) reaches advance via act. Commit enters setw before
+  reading its world argument. Capture enters anyReq. Publish reaches
+  moved through verdict, then rows. Only safe adds its own indexed reads
+  in the forall. Its later rows call adds nothing.
+* Searchindex (54–227, 240–319) reaches advance via act before choose.
+  The source update reads its replacement argument before replaceAt.
+  The add branch does the same in bump. Capture enters syncVerdict before
+  its targetOf argument reaches keysNow and eligible. Query enters
+  readVerdict before doQuery indexes keys. From ordinary init, inductive
+  then visits safe (has before the visible read) and framedState.
+  From anywhere, framedState reads gens and calls has **before step**.
+  Both are already memoized when inductive reaches them. Removing only
+  `WEAK_FACT` deletes a scalar comparison and changes no use. Neither
+  reachStep nor the eight replay goals is selected.
+* Collection (collect lines 29–143) reaches actOn through apply. Reopen
+  tests pending then calls dispose, whose local last reads the ledger
+  before replacement. Commit adds one label for order, depths and ledger
+  together. The guarded depth, order and item reads in safe add one more.
+
+Exercise all rows offline and compare with separate pinned streams where
+available. Both frozen simulator hits lack Veil lines. Keep unobserved
+paths explicitly source-derived. Reject missing, duplicated, reordered,
+foreign or unknown labels, altered punctuation, extra text, spurious
+`imod`, set-fold and bare lines on these cases, including timeout parents.
+Outside the table, a bare stem requires an independently established empty
+walk with no set fold. Keep synthetic history inputs and their expected
+lines consistent in tests. Never use an unknown selection as an empty walk
+or add a production test exception.
 
 ## Trace and endpoint
 
@@ -344,7 +424,7 @@ assertion, two fresh overlapping groups, separate cwd and logs, exits,
 depth, endpoint, cleanup, output snapshot and all cheap and live checks.
 
 Add offline cases for every table row, singular and plural, both Veil
-suffixes once evidenced, mismatched violation counts on both engines,
+stems with their exact required suffixes, mismatched violation counts on both engines,
 large explored counts on holds, both observed assignment
 shapes, nested empty lists, escaped strings and large integers. Mutate one
 field at a time across request, diagnostics, result, state, final exit and
