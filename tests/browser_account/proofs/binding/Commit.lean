@@ -310,7 +310,12 @@ private theorem commit_decision_ok {p q : State} {i : Input}
   · rw [ite_eq_left changedCount]
     exact refuseOk "counter_changed" (by simp)
   rw [ite_eq_right changedCount]
-  change Good (post p i (commitSuccess q i))
+  suffices success : Good (post p i (commitSuccess q i)) by
+    -- Reduce the generated and helper conditionals in the same branch before
+    -- comparing their state updates and pre-write evidence.
+    by_cases reg : i.kind = "register"
+    · simpa only [commitSuccess, commitAfter, reg, ite_true] using success
+    · simpa only [commitSuccess, commitAfter, reg, ite_false] using success
   refine commit_success_ok hq preRunning running sameOwner op id active
     (not_not.mp badAuthority) (not_not.mp badStore) (not_not.mp badHost)
     (not_not.mp expired) ?_ ?_ ?_ ?_ ?_
