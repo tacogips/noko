@@ -1,6 +1,5 @@
 package main
 
-import "core:crypto/cert_store"
 import "core:mem"
 import "core:os"
 import "core:sys/posix"
