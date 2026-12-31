@@ -189,6 +189,7 @@ Decision_Case :: enum {
  Status_201, Status_302, Status_401, Status_402, Status_429, Status_503,
  Interim, Chunked, Tail, Truncated, No_Eof, Inspection, Partial_Write, Cancel_Read, Revoke_Close, Cancel_Cleanup, Cleanup,
  Alias_Model, Usage_Overflow, Error_Envelope, Reflection, Refusal, Invalid_Span, Span_Alias,
+ Request_Model_Mismatch,
 }
 
 @(private = "file")
@@ -196,29 +197,29 @@ fixture_response :: proc(model: string, dest: pt.Destination, scenario: Decision
  if dest == .OpenRouter_Extractions {
   #partial switch scenario {
   case .Invalid_Span:
-   return fmt.tprintf(`{"model":"%s","answers":{"items":{"type":"list","value":[],"spans":[]},"place":{"type":"text","value":"東京","span":[1,7]}},"usage":{"input_tokens":10,"output_tokens":5}}`, model)
+   return fmt.tprintf(`{{"model":"%s","answers":{{"items":{{"type":"list","value":[],"spans":[]}},"place":{{"type":"text","value":"東京","span":[1,7]}}}},"usage":{{"input_tokens":10,"output_tokens":5}}}}`, model)
   case .Span_Alias:
-   return fmt.tprintf(`{"model":"%s","answers":{"items":{"type":"list","value":[],"values":[],"spans":[]},"place":{"type":"text","value":"東京","span":[1,3]}},"usage":{"input_tokens":10,"output_tokens":5}}`, model)
+   return fmt.tprintf(`{{"model":"%s","answers":{{"items":{{"type":"list","value":[],"values":[],"spans":[]}},"place":{{"type":"text","value":"東京","span":[1,3]}}}},"usage":{{"input_tokens":10,"output_tokens":5}}}}`, model)
   case .Empty_Extraction:
-   return fmt.tprintf(`{"model":"%s","answers":{"items":{"type":"list","value":[],"spans":[]},"place":{"type":"text","value":"","span":[1,1]}},"usage":{"input_tokens":0,"output_tokens":0}}`, model)
+   return fmt.tprintf(`{{"model":"%s","answers":{{"items":{{"type":"list","value":[],"spans":[]}},"place":{{"type":"text","value":"","span":[1,1]}}}},"usage":{{"input_tokens":0,"output_tokens":0}}}}`, model)
   }
-  return fmt.tprintf(`{"model":"%s","answers":{"items":{"type":"list","values":["😀","unknown"],"spans":[[3,4],null]},"place":{"type":"text","value":"東京","span":[1,3]}},"usage":{"input_tokens":10,"output_tokens":5}}`, model)
+  return fmt.tprintf(`{{"model":"%s","answers":{{"items":{{"type":"list","values":["😀","unknown"],"spans":[[3,4],null]}},"place":{{"type":"text","value":"東京","span":[1,3]}}}},"usage":{{"input_tokens":10,"output_tokens":5}}}}`, model)
  }
  #partial switch scenario {
  case .Alias_Model:
-  return fmt.tprintf(`{"model":"%s-20260101","answers":{"answer":{"type":"noul","noul":0.8}},"usage":{"input_tokens":10,"output_tokens":5}}`, model)
+  return fmt.tprintf(`{{"model":"%s-20260101","answers":{{"answer":{{"type":"noul","noul":0.8}}}},"usage":{{"input_tokens":10,"output_tokens":5}}}}`, model)
  case .Usage_Overflow:
-  return fmt.tprintf(`{"model":"%s","answers":{"answer":{"type":"noul","noul":0.8}},"usage":{"input_tokens":18446744073709551615,"output_tokens":1}}`, model)
+  return fmt.tprintf(`{{"model":"%s","answers":{{"answer":{{"type":"noul","noul":0.8}}}},"usage":{{"input_tokens":18446744073709551615,"output_tokens":1}}}}`, model)
  case .Error_Envelope:
-  return fmt.tprintf(`{"model":"%s","error":{},"answers":{"answer":{"type":"noul","noul":0.8}},"usage":{"input_tokens":10,"output_tokens":5}}`, model)
+  return fmt.tprintf(`{{"model":"%s","error":{{}},"answers":{{"answer":{{"type":"noul","noul":0.8}}}},"usage":{{"input_tokens":10,"output_tokens":5}}}}`, model)
  case .Reflection:
-  return fmt.tprintf(`{"model":"%s","id":"\u006ffline-fixture-token","answers":{"answer":{"type":"noul","noul":0.8}},"usage":{"input_tokens":10,"output_tokens":5}}`, model)
+  return fmt.tprintf(`{{"model":"%s","id":"\u006ffline-fixture-token","answers":{{"answer":{{"type":"noul","noul":0.8}}}},"usage":{{"input_tokens":10,"output_tokens":5}}}}`, model)
  case .Refusal:
-  return fmt.tprintf(`{"model":"%s","answers":{"answer":{"type":"refusal"}},"usage":{"input_tokens":10,"output_tokens":5}}`, model)
+  return fmt.tprintf(`{{"model":"%s","answers":{{"answer":{{"type":"refusal"}}}},"usage":{{"input_tokens":10,"output_tokens":5}}}}`, model)
  case .No_Usage:
-  return fmt.tprintf(`{"model":"%s","answers":{"answer":{"type":"noul","noul":0.8}}}`, model)
+  return fmt.tprintf(`{{"model":"%s","answers":{{"answer":{{"type":"noul","noul":0.8}}}}}}`, model)
  }
- return fmt.tprintf(`{"model":"%s","answers":{"answer":{"type":"noul","noul":0.8}},"usage":{"input_tokens":10,"output_tokens":5}}`, model)
+ return fmt.tprintf(`{{"model":"%s","answers":{{"answer":{{"type":"noul","noul":0.8}}}},"usage":{{"input_tokens":10,"output_tokens":5}}}}`, model)
 }
 
 @(private = "file")
@@ -289,34 +290,41 @@ run_public_case :: proc(t: ^testing.T, expected_destination: pt.Destination, sce
   revoke = {ctx = &f, requested = fixture_revoke}, cleanup_ctx = &f, cleanup = fixture_cleanup,
  }
  model := fmt.tprintf("fixture/model-%d-%d", int(expected_destination), int(scenario))
+ // Commit to syntactically valid input even when its model differs from the
+ // one independently authorized by policy, launcher and workspace.
+ request_model := model
+ if scenario == .Request_Model_Mismatch {
+  request_model = fmt.tprintf("%s-20260101", model)
+ }
  d := policy.Decision_Destination{engine = .OpenRouter, operation = .Decisions, mode = .Public,
       model = model, revision = 1, service = "openrouter", base = "https://openrouter.ai/api",
       target = "https://openrouter.ai/api/alpha/decisions"}
- input := fmt.tprintf(`{"model":"%s","state":"context","questions":{"answer":{"type":"noul","instructions":"classify"}}}`, model)
- wire_body := fmt.tprintf(`{"model":"%s","questions":{"answer":{"instructions":"classify","type":"noul"}},"state":"context"}`, model)
+ input := fmt.tprintf(`{{"model":"%s","state":"context","questions":{{"answer":{{"type":"noul","instructions":"classify"}}}}}}`, request_model)
+ wire_body := fmt.tprintf(`{{"model":"%s","questions":{{"answer":{{"instructions":"classify","type":"noul"}}}},"state":"context"}}`, model)
  prefix := "openrouter.ai"
  origin := "/api/alpha/decisions"
  #partial switch expected_destination {
  case .TypeSafe_SystemOne:
   d.engine, d.service, d.base, d.target = .TypeSafe, "typesafe", "https://api.typesafe.ai/v1", "https://api.typesafe.ai/v1/systemone"
   prefix, origin = "api.typesafe.ai", "/v1/systemone"
-  wire_body = fmt.tprintf(`{"assets":{},%s`, wire_body[1:])
+  wire_body = fmt.tprintf(`{{"assets":{{}},%s`, wire_body[1:])
  case .OpenRouter_Extractions:
   d.operation, d.target = .Extractions, "https://openrouter.ai/api/alpha/extractions"
   origin = "/api/alpha/extractions"
-  input = fmt.tprintf(`{"model":"%s","state":"a東京😀","fields":{"items":{"type":"list","items":"text"},"place":{"type":"text"}}}`, model)
+  input = fmt.tprintf(`{{"model":"%s","state":"a東京😀","fields":{{"items":{{"type":"list","items":"text"}},"place":{{"type":"text"}}}}}}`, request_model)
   wire_body = input
  case .OpenRouter_Decisions:
  case: testing.expect(t, false, "unexpected fixture row"); return 0
  }
  if scenario == .Invalid_Schema || scenario == .Cancel_Invalid {
-  input = fmt.tprintf(`{"model":"%s","state":"context","sta\u0074e":"duplicate","questions":{"answer":{"type":"noul","instructions":"classify"}}}`, model)
+  input = fmt.tprintf(`{{"model":"%s","state":"context","sta\u0074e":"duplicate","questions":{{"answer":{{"type":"noul","instructions":"classify"}}}}}}`, model)
  }
+ if scenario == .Body_Digest { input = fmt.tprintf("%s ", input) }
  if scenario == .Encoded_Limit {
   // The empty assets object still has to fit the independent serialized cap.
   state: [httpturns.DECISION_INPUT_CAP]u8
   for &octet in state { octet = 's' }
-  before := fmt.tprintf(`{"model":"%s","state":"`, model)
+  before := fmt.tprintf(`{{"model":"%s","state":"`, model)
   after := `","questions":{"answer":{"type":"noul","instructions":"classify"}}}`
   input = fmt.tprintf("%s%s%s", before, string(state[:len(state) - len(before) - len(after)]), after)
   testing.expect_value(t, len(input), httpturns.DECISION_INPUT_CAP)
@@ -353,7 +361,10 @@ run_public_case :: proc(t: ^testing.T, expected_destination: pt.Destination, sce
  supplied_grant := &grant_copy if scenario == .Grant_Copy else &grant
  reader := httpturns.Decision_Credential_Reader{ctx = &f, read = fixture_credential}
  if scenario == .Reader_Mismatch { reader.ctx = &control }
- if scenario == .Body_Digest { bytes = transmute([]u8)fmt.tprintf("%s ", input[1:]) }
+ if scenario == .Body_Digest {
+  // Move one space so the body remains valid JSON of the same size.
+  bytes = transmute([]u8)fmt.tprintf(" %s", input[:len(input) - 1])
+ }
  g_decision_fixture = &f
  defer g_decision_fixture = nil
  result: httpturns.Decision_Result
@@ -377,10 +388,17 @@ run_public_case :: proc(t: ^testing.T, expected_destination: pt.Destination, sce
  case .Unavailable, .Reader_Mismatch, .Loopback_Entry, .Grant_Copy:
   testing.expectf(t, result.line == nil && grant.state == .Fresh && run.phase == .Idle && f.credential_reads == 0 && f.opens == 0, "%s: %v", label, report)
   return alloc.seen
- case .Body_Digest, .Invalid_Schema, .Cancel_Invalid, .Credential_Revoked:
+ case .Body_Digest, .Invalid_Schema, .Cancel_Invalid, .Credential_Revoked, .Request_Model_Mismatch:
   testing.expectf(t, result.line == nil && grant.state == .Spent && f.cleanups == 1 &&
                     f.credential_closes == 1 && f.credential_reads == 0 && f.opens == 0, "%s: %v", label, report)
   if scenario == .Cancel_Invalid { testing.expect_value(t, report.stop, policy.Stop_Cause.Cancelled) }
+  if scenario == .Body_Digest { testing.expect_value(t, report.error, httpturns.Decision_Error.Denied) }
+  if scenario == .Request_Model_Mismatch {
+   testing.expect_value(t, report.error, httpturns.Decision_Error.Invalid_Request)
+   testing.expect_value(t, report.counts, httpturns.Counts{})
+   testing.expect(t, report.receipt.digest == b.digest && report.receipt.ticket == ticket &&
+                     report.receipt.usage == {} && !report.receipt.possible_write)
+  }
   return alloc.seen
  case .Encoded_Limit:
   testing.expectf(t, report.error == .Invalid_Request && result.line == nil &&
@@ -409,7 +427,7 @@ run_public_case :: proc(t: ^testing.T, expected_destination: pt.Destination, sce
   usage := `,"usage":{"input_tokens":10,"output_tokens":5}`
   if scenario == .No_Usage { usage = "" }
   if scenario == .Empty_Extraction { usage = `,"usage":{"input_tokens":0,"output_tokens":0}` }
-  expect_line := fmt.tprintf("{\"answers\":{%s},\"model\":\"%s\"%s}\n", expected_answers, model, usage)
+  expect_line := fmt.tprintf("{{\"answers\":{{%s}},\"model\":\"%s\"%s}}\n", expected_answers, model, usage)
   testing.expectf(t, report.error == .None && report.receipt.verdict == .Ok &&
                    !report.receipt.unresolved && report.receipt.usage.present == (scenario != .No_Usage) &&
                    string(result.line) == expect_line, "%s: report=%v projected output differs", label, report)
@@ -444,6 +462,10 @@ public_typed_decision_exchange_offline :: proc(t: ^testing.T) {
   case .Unavailable:
   case .Invalid_Span, .Span_Alias, .Empty_Extraction: run_public_case(t, .OpenRouter_Extractions, scenario)
   case .No_Usage, .Encoded_Limit: run_public_case(t, .TypeSafe_SystemOne, scenario)
+  case .Request_Model_Mismatch:
+   run_public_case(t, .OpenRouter_Decisions, scenario)
+   run_public_case(t, .OpenRouter_Extractions, scenario)
+   run_public_case(t, .TypeSafe_SystemOne, scenario)
   case: run_public_case(t, .OpenRouter_Decisions, scenario)
   }
  }
