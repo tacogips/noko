@@ -118,14 +118,14 @@ module custody {
 
   pure def nextRemoval(r: Record): int = members.fold(0, (n, i) =>
     if (r.ready.contains(i) and not(r.removed.contains(i)) and i > n) i else n)
-  val member = nextRemoval(s.stored)
-  val nextIndex = if (member == 0) 9 else member
   pure def observedExact(r: Record, root: Pin, peer: Pin, seen: Set[int], place: str): bool =
     peer == r.sibling and
       (if (seen.contains(9)) root == r.node else place == "Retired" and (r.pending == 9 or r.complete))
   val exact = observedExact(s.stored, s.destination, s.installedSibling, s.exists, s.slot)
 
   action save(kind: str, authority: bool): bool = {
+    val member = nextRemoval(s.stored)
+    val nextIndex = if (member == 0) 9 else member
     val update = if (kind == "pending") s.stored.with("pending", nextIndex)
       else if (kind == "complete" and s.stored.pending == 9) s.stored.with("pending", 0).with("complete", true)
       else if (kind == "complete") s.stored.with("pending", 0).with("removed", s.stored.removed.union(Set(s.stored.pending)))
@@ -145,14 +145,15 @@ module custody {
   action publish: bool = {
     val phase = s.save
     val nextPhase = if (phase == "PendingFile") "FileSynced" else if (phase == "FileSynced") "Renamed" else "None"
+    val wasExact = observedExact(s.stored, s.destination, s.installedSibling, s.exists, s.slot)
     all {
       s.opened, not(s.blocked), phase != "None",
-      s' = if (not(exact)) s.with("blocked", true)
+      s' = if (not(wasExact)) s.with("blocked", true)
         else if (phase == "Renamed") s.with("stored", s.staged).with("staged", blank)
           .with("save", "None").with("synced", false)
         else s.with("save", nextPhase),
       last' = event(if (phase == "PendingFile") "fileSync" else if (phase == "FileSynced") "rename" else "directorySync",
-        "", s.staged.pending, if (exact) "Published" else "Identity"),
+        "", s.staged.pending, if (wasExact) "Published" else "Identity"),
     }
   }
 
@@ -205,14 +206,16 @@ module custody {
 
   action unlink: bool = {
     val index = s.stored.pending
+    val wasExact = observedExact(s.stored, s.destination, s.installedSibling, s.exists, s.slot)
+    val resumed = s.sawResume or not(s.exists.contains(index)) or last.op == "reopen"
     all {
       s.opened, s.save == "None", s.slot == "Retired", index != 0, not(s.blocked), not(s.synced),
-      s' = if (not(exact)) s.with("blocked", true)
+      s' = if (not(wasExact)) s.with("blocked", true)
         else s.with("exists", s.exists.exclude(Set(index)))
           .with("placement", if (index == 9) [nil, nil] else s.placement)
-          .with("sawResume", s.sawResume or not(s.exists.contains(index)) or last.op == "reopen"),
+          .with("sawResume", resumed),
       last' = event("unlink", if (s.exists.contains(index)) "present" else "absent", index,
-        if (not(exact)) "Identity" else if (s.exists.contains(index)) "Unlinked" else "AlreadyAbsent"),
+        if (not(wasExact)) "Identity" else if (s.exists.contains(index)) "Unlinked" else "AlreadyAbsent"),
     }
   }
 
