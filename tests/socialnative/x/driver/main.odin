@@ -131,6 +131,7 @@ main :: proc() {
 	fixture_fault = os.get_env("NOKO_X_DRIVER_CUT", a)
 	fixture_closed_sink = os.get_env("NOKO_X_DRIVER_CLOSED_SINK", a) == "1"
 	install := os.args[4] == "setup" || os.args[4] == "provision"
+	initialize_journal := os.args[4] == "init-writer-journal"
 	saved := os.args[4] == "saved"
 	local := os.args[4] == "digest-fixture"
 	observation := os.args[4] == "observe-reader"
@@ -139,7 +140,7 @@ main :: proc() {
 	reader: x.Reader_Invocation
 	legacy_read := os.args[4] == "graphql" || os.args[4] == "sdk-query" || os.args[4] == "stream"
 	input := fixture_input(x.READER_SDK_BYTES if legacy_read else spec.MAX_LOCAL_INPUT, a)
-	if !install && !saved && !local && !observation {
+	if !install && !initialize_journal && !saved && !local && !observation {
 		parsed: bool
 		if legacy_read {
 			reader, parsed = x.reader_parse(os.args[4:], input, a)
@@ -168,6 +169,14 @@ main :: proc() {
 	dir := posix.open(path, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
 	if dir < 0 {fail("fixture directory")}
 	defer if posix.close(dir) != .OK {fail("close fixture directory")}
+	if initialize_journal {
+		if len(os.args) != 5 || input != nil {fail("expected no writer journal operands")}
+		// Prepare only the private journal key, without an account or operation.
+		key: soc.Digest
+		defer mem.zero_explicit(&key, size_of(key))
+		if !x.open_key(dir, true, &key) {fail("initialize fixture journal key")}
+		return
+	}
 	if local {
 		digest_fixture(x.File_Root{os.args[1], dir}, os.args[5:], input, a)
 		return

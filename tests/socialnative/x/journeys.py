@@ -141,6 +141,9 @@ def writer_matrix(j):
     j.provision("xr", "reader", [(1, "account_me")])
     j.provision("xw", "writer", [(case.id, case.name) for case in cases],
                 ("", *(case.target for case in cases)))
+    # The unapproved apply controls need an initialized workspace before the first preview.
+    assert j.invoke("init-writer-journal") == []
+    j.empty()
     for case in cases:
         try:
             run_write(j, case)
