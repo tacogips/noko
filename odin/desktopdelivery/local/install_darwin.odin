@@ -27,9 +27,12 @@ Install_Adapter :: struct {
 	// Optional synchronous observer of exclusively created empty nodes.
 	// The descriptor is borrowed and is revalidated after the observer returns.
 	created: proc(rawptr, Install_Creation, posix.FD),
+	// Optional synchronous veto of a locally valid sample, under both leases.
+	clock_veto: proc(rawptr, Install_Clock_Cut, dd.Grant, u64) -> bool,
 }
 
 Install_Creation :: enum { Control, Pending, Candidate, Member }
+Install_Clock_Cut :: enum { Invalid, Snapshot, Grant, First_Enactment }
 
 // Call from trusted launcher composition after opening the pinned owners.
 installer_bind :: proc(root: ^Root, adapter: Install_Adapter) -> dd.Error {
@@ -64,6 +67,7 @@ Install_Run :: struct {
 	record_node: Install_Node,
 	record_hash: dd.Digest,
 	snapshot: dd.Snapshot,
+	clock_floor: u64,
 	slot_nodes: [dd.Slot]Inventory_Nodes,
 	attempted: bool,
 	uncertain: bit_set[dd.Slot],
@@ -230,6 +234,10 @@ install_locked :: proc(run: ^Install_Run, request: dd.Request, grant: ^dd.Grant)
 		if decision != .Allow {
 			return step, install_fail(run, install_error(decision), decision)
 		}
+		if consumed {
+			if run.snapshot.now < run.clock_floor do return step, install_fail(run, .Authority, .Unauthorized)
+			run.clock_floor = run.snapshot.now
+		}
 		#partial switch step.change.effect {
 		case .Preview:
 			if grant != nil || step.review == {} || step.preview_count < 1 ||
@@ -241,8 +249,8 @@ install_locked :: proc(run: ^Install_Run, request: dd.Request, grant: ^dd.Grant)
 		case .Complete:
 			if run.record.journal != {} do return step, install_fail(run, .Recovery_Required)
 			if grant != nil && !consumed {
-				if !install_grant_matches(run, request, authority, step.transaction) {
-					return step, install_fail(run, .Authority, .Unauthorized)
+				if err = admit_install_grant(run, request, authority, step.transaction); err != .None {
+					return step, install_clock_failure(run, err)
 				}
 				if request.verb == .Recover {
 					if run.snapshot.resolution.transaction != step.transaction do return step, install_fail(run, .Stale, .Stale)
@@ -264,13 +272,15 @@ install_locked :: proc(run: ^Install_Run, request: dd.Request, grant: ^dd.Grant)
 			return {}, install_fail(run, .Invalid)
 		case:
 		}
-		if !consumed {
+		first := !consumed
+		if first {
 			if request.verb != .Recover && run.record.journal != {} {
 				return step, install_fail(run, .Recovery_Required)
 			}
 			if request.expect != run.record.state do return step, install_fail(run, .Stale, .Stale)
-			if grant == nil || !install_grant_matches(run, request, authority, step.transaction) {
-				return step, install_fail(run, .Authority, .Unauthorized)
+			if grant == nil do return step, install_fail(run, .Authority, .Unauthorized)
+			if err = admit_install_grant(run, request, authority, step.transaction); err != .None {
+				return step, install_clock_failure(run, err)
 			}
 			err = adapter.consume(adapter.user, authority)
 			if err != .None do return step, install_fail(run, err, .Unauthorized)
@@ -288,6 +298,9 @@ install_locked :: proc(run: ^Install_Run, request: dd.Request, grant: ^dd.Grant)
 			}
 		}
 		if step.transaction != owned_transaction do return step, install_fail(run, .Identity)
+		if first && !accept_grant_clock(run, .First_Enactment, authority, install_clock(4)) {
+			return step, install_fail(run, .Authority, .Unauthorized)
+		}
 		if step.change.source != .None do run.uncertain += {step.change.source}
 		if step.change.destination != .None do run.uncertain += {step.change.destination}
 		if step.change.effect == .Copy_Candidate do run.uncertain += {.Candidate}
@@ -298,15 +311,49 @@ install_locked :: proc(run: ^Install_Run, request: dd.Request, grant: ^dd.Grant)
 }
 
 @(private)
+install_clock_failure :: proc(run: ^Install_Run, err: dd.Error) -> dd.Outcome {
+	if err == .Authority do return install_fail(run, err, .Unauthorized)
+	return install_fail(run, err)
+}
+
+@(private)
+install_clock_live :: proc(now, prior, deadline: u64) -> bool {
+	return now != 0 && now >= prior && now < deadline
+}
+
+@(private)
+accept_grant_clock :: proc(run: ^Install_Run, cut: Install_Clock_Cut, grant: dd.Grant, now: u64) -> bool {
+	if cut != .Snapshot && cut != .Grant && cut != .First_Enactment do return false
+	if !install_clock_live(now, run.clock_floor, grant.deadline) do return false
+	adapter := &run.root.installer
+	if adapter.clock_veto != nil && !adapter.clock_veto(adapter.user, cut, grant, now) do return false
+	run.clock_floor = now
+	return true
+}
+
+@(private)
+admit_install_grant :: proc(run: ^Install_Run, request: dd.Request, grant: dd.Grant, transaction: dd.ID) -> dd.Error {
+	adapter := &run.root.installer
+	if !accept_grant_clock(run, .Snapshot, grant, run.snapshot.now) do return .Authority
+	if adapter.clock_veto != nil && !install_snapshot_current(run) do return .Identity
+	now := install_clock(4)
+	if !install_grant_matches(run, request, grant, transaction) ||
+	   !accept_grant_clock(run, .Grant, grant, now) {
+		return .Authority
+	}
+	if adapter.clock_veto != nil && !install_snapshot_current(run) do return .Identity
+	return .None
+}
+
+@(private)
 install_grant_matches :: proc(run: ^Install_Run, request: dd.Request, grant: dd.Grant, transaction: dd.ID) -> bool {
 	adapter := &run.root.installer
-	now := install_clock(4)
 	desired := request.expect.current if request.verb == .Recover else request.bundle
 	return grant.verified && grant.nonce != {} && grant.review == request.review &&
 		grant.root == run.record.state.root && grant.caller == adapter.caller &&
 		grant.run == adapter.run && grant.verb == request.verb &&
 		grant.sequence == request.expect.sequence && grant.source == request.expect.current &&
-		grant.desired == desired && now != 0 && grant.deadline > now &&
+		grant.desired == desired &&
 		transaction != {} && grant.transaction == transaction &&
 		(request.verb != .Recover || transaction == request.transaction)
 }

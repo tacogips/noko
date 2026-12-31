@@ -16,6 +16,8 @@ SOURCE_FD :: posix.FD(7)
 TOOLCHAIN_FD :: posix.FD(8)
 WIRE_SIZE :: 474
 MAGIC :: "NOKODLV1"
+@(private)
+APPROVAL_WINDOW_NS :: 600_000_000_000
 
 foreign import launcher_libc "system:c"
 @(default_calling_convention = "c")
@@ -46,6 +48,7 @@ Session :: struct {
 	root: local.Root,
 	run: local.Workspace,
 	acquired, consumed: bool,
+	ticket_time, snapshot_time, grant_time, send_time, reply_time, enactment_time: u64,
 	version: [dd.MAX_VERSION_BYTES]u8,
 	version_size: int,
 	current_description: dd.Bundle_Pin,
@@ -63,6 +66,14 @@ args_digest :: proc(args: []string) -> dd.Digest {
 	digest: dd.Digest
 	sha2.final(&hash, digest[:])
 	return digest
+}
+
+@(private)
+ticket_args_match :: proc(args: []string, expected: dd.Digest) -> bool {
+	for arg in args {
+		if strings.index_byte(arg, 0) >= 0 do return false
+	}
+	return args_digest(args) == expected
 }
 
 wire_part :: proc(input: ^[]u8, dest: []u8) {
@@ -87,7 +98,12 @@ wire_pin :: proc(input: ^[]u8) -> (pin: dd.Bundle_Pin) {
 	return
 }
 
-read_ticket :: proc(args: []string) -> (Ticket, dd.Error) {
+@(private)
+ticket_clock_live :: proc(now, prior, deadline: u64) -> bool {
+	return now != 0 && now >= prior && now < deadline && deadline - now <= APPROVAL_WINDOW_NS
+}
+
+read_ticket :: proc(args: []string) -> (Ticket, u64, dd.Error) {
 	// Darwin socketpair credentials are recorded when the parent creates it.
 	peer: posix.pid_t
 	size := posix.socklen_t(size_of(peer))
@@ -96,15 +112,15 @@ read_ticket :: proc(args: []string) -> (Ticket, dd.Error) {
 	if posix.getsockopt(CHANNEL_FD, 0, posix.Sock_Option(2), &peer, &size) != .OK ||
 	   size != size_of(peer) || peer <= 1 || peer != posix.getppid() ||
 	   peer_eid(c.int(CHANNEL_FD), &uid, &gid) != 0 || uid != posix.geteuid() {
-		return {}, .Authority
+		return {}, 0, .Authority
 	}
 	on := c.int(1)
 	// SO_NOSIGPIPE lets a lost launcher become a reported refusal.
 	if posix.setsockopt(CHANNEL_FD, posix.SOL_SOCKET, posix.Sock_Option(0x1022), &on, size_of(on)) != .OK {
-		return {}, .Authority
+		return {}, 0, .Authority
 	}
 	bytes: [WIRE_SIZE]u8
-	if !transfer(bytes[:], false) || string(bytes[:len(MAGIC)]) != MAGIC do return {}, .Authority
+	if !transfer(bytes[:], false) || string(bytes[:len(MAGIC)]) != MAGIC do return {}, 0, .Authority
 	input := bytes[len(MAGIC):]
 	t: Ticket
 	t.run_root = wire_root(&input)
@@ -128,15 +144,15 @@ read_ticket :: proc(args: []string) -> (Ticket, dd.Error) {
 	wire_part(&input, b.revision[:])
 	wire_part(&input, b.soko_revision[:])
 	b.minimum_build_number = wire_number(&input)
-	if len(input) != 2 || input[0] > 2 || input[1] > 1 do return {}, .Authority
+	if len(input) != 2 || input[0] > 2 || input[1] > 1 do return {}, 0, .Authority
 	b.mode = dd.Build_Mode(input[0])
 	b.allow_test_version = input[1] == 1
 	now := clock_ns(4) // CLOCK_MONOTONIC_RAW, nanoseconds.
-	if t.args_digest != args_digest(args) || t.caller == {} || t.run == {} ||
-	   now == 0 || now >= t.deadline || t.deadline - now > 600_000_000_000 {
-		return {}, .Authority
+	if !ticket_args_match(args, t.args_digest) || t.caller == {} || t.run == {} ||
+	   !ticket_clock_live(now, 0, t.deadline) {
+		return {}, 0, .Authority
 	}
-	return t, .None
+	return t, now, .None
 }
 
 transfer :: proc(bytes: []u8, writing: bool) -> bool {
@@ -170,14 +186,15 @@ protect_descriptor :: proc(fd: posix.FD) -> bool {
 }
 
 open_session :: proc(s: ^Session, args: []string) -> dd.Error {
+	if s.ticket_time != 0 do return .Authority
 	for fd in WORKSPACE_FD..=RUN_FD {
 		if !protect_descriptor(fd) do return .Authority
 	}
 	flags := posix.fcntl(CHANNEL_FD, .GETFL)
 	if flags < 0 || posix.fcntl(CHANNEL_FD, .SETFL, flags | posix.O_NONBLOCK) < 0 do return .Authority
-	ticket, received := read_ticket(args)
+	ticket, ticket_time, received := read_ticket(args)
 	if received != .None do return received
-	s.ticket = ticket
+	s.ticket, s.ticket_time = ticket, ticket_time
 	if s.request.verb == .Build {
 		if ticket.nonce == {} || !protect_descriptor(SOURCE_FD) || !protect_descriptor(TOOLCHAIN_FD) do return .Authority
 	}
@@ -217,6 +234,7 @@ open_session :: proc(s: ^Session, args: []string) -> dd.Error {
 		user = s, caller = ticket.caller, run = ticket.run, inspect = inspect_installed,
 		decide = install_decide, source = staged_source, acquire = acquire, release = release,
 		consume = consume_install, profile_compatible = profile_compatible, cancelled = cancelled,
+		clock_veto = accept_install_clock,
 	})
 }
 
@@ -278,35 +296,71 @@ profile_compatible :: proc(data: rawptr, from, to: dd.Bundle_Pin) -> bool {
 		s.ticket.compatible_source == from && s.ticket.compatible_target == to
 }
 
-consume :: proc(s: ^Session) -> dd.Error {
+@(private)
+accept_install_clock :: proc(data: rawptr, cut: local.Install_Clock_Cut, grant: dd.Grant, now: u64) -> bool {
+	s := (^Session)(data)
+	if !s.acquired || grant != s.grant || grant.deadline != s.ticket.deadline ||
+	   s.ticket_time == 0 {
+		return false
+	}
+	prior: u64
+	sample: ^u64
+	switch cut {
+	case .Snapshot:
+		if s.consumed do return false
+		prior, sample = s.ticket_time, &s.snapshot_time
+	case .Grant:
+		if s.consumed do return false
+		prior, sample = s.snapshot_time, &s.grant_time
+	case .First_Enactment:
+		if !s.consumed do return false
+		prior, sample = s.reply_time, &s.enactment_time
+	case .Invalid:
+		return false
+	case:
+		return false
+	}
+	if sample == nil || sample^ != 0 || prior == 0 ||
+	   !ticket_clock_live(now, prior, s.ticket.deadline) || !session_current(s) {
+		return false
+	}
+	sample^ = now
+	return true
+}
+
+@(private)
+consume :: proc(s: ^Session, prior: u64) -> dd.Error {
+	if prior == 0 || s.consumed || s.ticket.nonce == {} || cancelled(s) || !session_current(s) {
+		return .Authority
+	}
 	now := clock_ns(4)
-	if s.consumed || s.ticket.nonce == {} || now == 0 || now >= s.ticket.deadline ||
-	   cancelled(s) || !session_current(s) {
-				return .Authority
-			}
+	if !ticket_clock_live(now, prior, s.ticket.deadline) do return .Authority
+	s.send_time = now
 	s.consumed = true
 	accepted: [1]u8
 	if !transfer(s.ticket.nonce[:], true) || !transfer(accepted[:], false) ||
 	   accepted[0] != 1 {
-				return .Authority
-			}
+		return .Authority
+	}
 	now = clock_ns(4)
-	return .None if now != 0 && now < s.ticket.deadline && session_current(s) else .Authority
+	if !ticket_clock_live(now, s.send_time, s.ticket.deadline) || !session_current(s) do return .Authority
+	s.reply_time = now
+	return .None
 }
 
 consume_workspace :: proc(data: rawptr, root: dd.Root_ID, request: dd.Request) -> dd.Error {
 	s := (^Session)(data)
 	if root != s.ticket.workspace_root || request != s.request ||
 	   (request.verb != .Build && request.verb != .Stage) {
-				return .Authority
-			}
-	return consume(s)
+		return .Authority
+	}
+	return consume(s, s.ticket_time)
 }
 
 consume_install :: proc(data: rawptr, grant: dd.Grant) -> dd.Error {
 	s := (^Session)(data)
 	if !s.acquired || grant != s.grant do return .Authority
-	return consume(s)
+	return consume(s, s.grant_time)
 }
 
 launcher_environment :: proc() -> bool {
