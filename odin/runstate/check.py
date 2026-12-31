@@ -48,7 +48,7 @@ def verify():
     lean = Path(subprocess.check_output(["mise", "where", "github:leanprover/lean4"], cwd=ROOT, text=True).strip()) / "bin/lean"
     proof = HERE / "proofs/Runstate.lean"
     run("lean-build", lean, "-DwarningAsError=true", "-o", out/"Runstate.olean", proof.relative_to(ROOT))
-    rows = run("lean", lean, "-DwarningAsError=true", "--run", HERE/"vectors/Priority.lean",
+    rows = run("lean", lean, "-DwarningAsError=true", "--run", HERE/"proofs/Vectors/Priority.lean",
                env=dict(os.environ, LEAN_PATH=str(out)))
     if len(rows.splitlines()) != 3200 or len(set(rows.splitlines())) != 3200:
         raise ValueError("incomplete priority grid")

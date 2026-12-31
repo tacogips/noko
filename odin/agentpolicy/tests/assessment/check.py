@@ -41,7 +41,7 @@ def check(directory):
     proofs = PACKAGE / "proofs"
     run("compile.log", ["lean", "-R", proofs, "-o", directory / "Agentpolicy.olean",
                         proofs / "Agentpolicy.lean"])
-    expected = read_rows(run("lean.txt", ["lean", "--run", HERE / "Vectors.lean"]))
+    expected = read_rows(run("lean.txt", ["lean", "--run", proofs / "Vectors/Assessment.lean"]))
     for mode in check_modes.select(("none", "speed")):
         actual = read_rows(run(mode + ".txt", ["odin", "run", HERE, "-vet", "-o:" + mode,
                                                "-out:" + str(directory / mode)]))

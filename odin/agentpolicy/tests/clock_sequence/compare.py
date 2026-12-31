@@ -16,7 +16,7 @@ def run(name, args):
         subprocess.run(args, stdout=log, stderr=errors, env=env, check=True)
 
 run('compile.log', ['lean', '-R', 'odin/agentpolicy/proofs', '-o', out / 'Agentpolicy.olean', 'odin/agentpolicy/proofs/Agentpolicy.lean'])
-run('lean.txt', ['lean', '--run', 'odin/agentpolicy/tests/clock_sequence/Vectors.lean'])
+run('lean.txt', ['lean', '--run', 'odin/agentpolicy/proofs/Vectors/ClockSequence.lean'])
 expected = (out / 'lean.txt').read_text().splitlines()
 if len(expected) != 16807 or len(set(expected)) != len(expected):
     raise ValueError(f'incomplete Lean vector set: {len(expected)}')

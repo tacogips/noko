@@ -216,7 +216,7 @@ def main():
     lean = run("lean-path", "mise", "which", "lean").strip()
     proofs = PACKAGE / "proofs"
     run("compile", lean, "-R", proofs, "-o", evidence / "Runstore.olean", proofs / "Runstore.lean")
-    sizes = run("sizes", lean, "--run", TESTS / "Sizes.lean", LEAN_PATH=str(evidence)).splitlines()
+    sizes = run("sizes", lean, "--run", proofs / "Vectors/Sizes.lean", LEAN_PATH=str(evidence)).splitlines()
     require(len(sizes) == 4102 and len(set(sizes)) == len(sizes), "size oracle incomplete")
     # lateFail needs a failed release, which only an instrumented copy injects.
     staged = replay_stage.stage(evidence / "replay-armed")

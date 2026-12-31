@@ -136,7 +136,7 @@ def main():
                                       'olean', str(PKG / 'proofs/Agentusage.lean')],
                     {'RAVEN_LEAN_SRC': str(PKG / 'proofs'), 'RAVEN_LEAN_OLEAN': str(work / 'olean')})
         lean = run('vectors-lean', ['mise', 'exec', '--', 'lean', '--run',
-                                    str(vectors / 'Decisions.lean'), str(inputs)],
+                                    str(PKG / 'proofs/Vectors/Decisions.lean'), str(inputs)],
                    {'LEAN_PATH': str(work / 'olean')}) if olean.returncode == 0 else None
 
         def records(result):

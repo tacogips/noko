@@ -30,7 +30,7 @@ def main():
     lean = Path(run("lean-path", "mise", "where", "github:leanprover/lean4").strip()) / "bin/lean"
     proof = PACKAGE / "proofs/Agentquota.lean"
     run("proof", lean, f"--root={proof.parent}", "-o", evidence / "Agentquota.olean", proof)
-    expected = run("oracle", lean, "--run", TESTS / "Admission.lean", LEAN_PATH=str(evidence)).splitlines()
+    expected = run("oracle", lean, "--run", proof.parent / "Vectors/Admission.lean", LEAN_PATH=str(evidence)).splitlines()
     if len(expected) != 6 * 6 * 2 * 14 or set(expected) != {
         "Ok", "Invalid", "Denied", "Unsupported", "Clock_Error", "Expired_Grant", "Exhausted"
     }:
