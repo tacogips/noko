@@ -501,12 +501,25 @@ module reply {
   val noPrunedHead = not(row.op == "reopen" and row.result == "Unrecorded"
     and s.otherReceipt and s.log == "Durable" and s.posts == 1 and armedHead)
 
-  run race_run = init.then(arm).then(witness(exact))
+  // Name completed prefixes to keep each then/expect tree shallow in the
+  // Rust evaluator input. Extend each prefix on the left to keep every
+  // transition and assertion at its original point in the history.
+  action testWitnessed = init.then(arm).then(witness(exact))
+  action testReserved = testWitnessed.then(reserve("A", exact, "Commit"))
+  action testProjected = testReserved.then(project("Sync"))
+  action testActive = testProjected.then(activate(exact, "Commit"))
+  action testFenced = testActive.then(fence("Valid", "Commit"))
+  action testPosted = testFenced.then(issue("Current")).then(transport("Current"))
+  action testDelivered = testPosted.then(settle("Confirmed", exact, "Commit"))
+
+  action raceProjected = testWitnessed
     .then(reserve("B", exact, "Busy")).expect(row.result == "Busy" and s.session == 0)
     .then(reserve("A", exact, "Commit"))
     .then(reserve("B", exact, "Commit")).expect(row.result == "Duplicate" and row.id == 1 and s.owner == 1)
     .then(reserve("B", conflict, "Commit")).expect(row.result == conflict and row.id == 0)
     .then(project("Sync"))
+
+  run race_run = raceProjected
     .then(recover(exact, "Commit")).expect(row.result == "Busy")
     .then(project("Reuse")).expect(row.result == "Ok")
     .then(activate(exact, "Commit")).then(fence("Valid", "Commit"))
@@ -515,42 +528,43 @@ module reply {
     .then(crash("Keep")).then(reopen)
     .expect(safe and not(noWinner) and s.callbacks == 1 and s.owner == 0)
 
-  run repair_run = init.then(arm).then(witness(exact))
+  action repairLocated = testWitnessed
     .then(reserve("A", exact, "Old")).expect(row.result == "Uncertain" and s.claim == absent)
     .then(lookup(exact)).expect(row.result == "No_Effect")
     .then(reserve("B", exact, "New")).expect(row.result == "Uncertain" and s.owner == 0)
     .then(crash("Keep")).then(reopen).expect(row.result == "LookupRequired")
     .then(lookup(exact)).expect(row.result == "Duplicate" and row.id == 2)
+
+  run repair_run = repairLocated
     .then(project("Append")).then(crash("Keep")).then(reopen)
     .then(project("Sync")).then(project("Reuse"))
     .then(recover(exact, "Commit")).expect(row.result == "Ok" and s.outcome == "No_Effect")
     .then(crash("Keep")).then(reopen)
     .expect(safe and not(noRepair) and s.callbacks == 0)
 
-  run cancel_run = init.then(arm).then(witness(exact)).then(reserve("A", exact, "Commit"))
-    .then(project("Sync")).then(activate(exact, "Commit")).then(fence("Valid", "Commit"))
+  run cancel_run = testFenced
     .then(issue("Current")).then(transport("Cancelled")).expect(s.callbacks == 1 and s.posts == 0)
     .then(crash("Keep")).then(reopen)
     .then(recover(exact, "Commit")).expect(row.result == "Ok" and s.outcome == "Uncertain" and not(s.journalSettled))
     .then(crash("Keep")).then(reopen)
     .expect(safe and not(noSilentFence) and s.callbacks == 1 and s.posts == 0)
 
-  run lost_run = init.then(arm).then(witness(exact)).then(reserve("A", exact, "Commit"))
-    .then(project("Sync")).then(activate(exact, "Commit")).then(fence("Valid", "Commit"))
-    .then(issue("Current")).then(transport("Current"))
+  action lostRecovered = testPosted
     .then(settle("Lost", exact, "Old")).expect(row.result == "Uncertain" and s.proof == "Unsettled")
     .then(crash("Keep")).then(reopen).expect(row.result == "Uncertain" and s.posts == 1)
     .then(recover(exact, "Commit")).expect(row.result == "Ok" and s.outcome == "Uncertain" and not(s.journalSettled))
+
+  run lost_run = lostRecovered
     .then(crash("Keep")).then(reopen)
     .then(prune("Equal", "Room", "Commit"))
     .expect(safe and not(noLost) and s.session == 1 and s.attempt == 1
       and s.proof == "Settled" and not(s.journalSettled) and s.otherReceipt and s.posts == 1)
 
-  run prefix_run = init.then(arm).then(witness(exact)).then(reserve("A", exact, "Commit"))
-    .then(project("Sync")).then(activate(exact, "Commit")).then(fence("Valid", "Commit"))
-    .then(issue("Current")).then(transport("Current")).then(settle("Refused", exact, "Commit"))
+  action prefixReopened = testPosted.then(settle("Refused", exact, "Commit"))
     .then(seen(exact, "Commit")).expect(row.result == "Published" and s.cursor == "Prior" and s.journalSettled)
     .then(crash("Keep")).then(reopen).expect(not(noSeenGap))
+
+  run prefix_run = prefixReopened
     .then(seen(conflict, "Commit")).expect(row.result == "Unrecorded" and not(s.seenChecked))
     .then(seen(exact, "Commit")).expect(row.result == "Reused")
     .then(save("Marker", "Commit")).expect(s.cursor == "Prior")
@@ -558,9 +572,7 @@ module reply {
     .then(save(exact, "Commit"))
     .expect(safe and s.cursor == "Candidate" and s.promotions == 1 and s.outcome == "Rejected")
 
-  run prune_run = init.then(arm).then(witness(exact)).then(reserve("A", exact, "Commit"))
-    .then(project("Sync")).then(activate(exact, "Commit")).then(fence("Valid", "Commit"))
-    .then(issue("Current")).then(transport("Current")).then(settle("Confirmed", exact, "Commit"))
+  run prune_run = testDelivered
     .then(prune("Below", "Full", "Commit"))
     .expect(row.result == "Full" and terminal and s.journalSettled and not(s.otherReceipt))
     .then(prune("Equal", "Full", "Commit"))
@@ -572,8 +584,7 @@ module reply {
       and s.cursor == "Prior" and s.promotions == 0 and s.posts == 1 and s.projections == 1)
 
   // A model-only control leaves the six exported named traces unchanged.
-  run no_effect_retention_test = init.then(arm).then(witness(exact)).then(reserve("A", exact, "Commit"))
-    .then(project("Sync")).then(abandon(exact, "Commit"))
+  run no_effect_retention_test = testProjected.then(abandon(exact, "Commit"))
     .expect(safe and terminal and s.outcome == "No_Effect" and not(s.journalSettled))
     .then(prune("Equal", "Full", "Commit"))
     .expect(safe and row.result == "Committed" and pruned and not(terminal) and not(s.journalSettled))
@@ -582,14 +593,6 @@ module reply {
 
   // These controls run separately, without ITF export. Keep the six _run
   // witnesses and no_effect_retention_test above intact.
-  action testWitnessed = init.then(arm).then(witness(exact))
-  action testReserved = testWitnessed.then(reserve("A", exact, "Commit"))
-  action testProjected = testReserved.then(project("Sync"))
-  action testActive = testProjected.then(activate(exact, "Commit"))
-  action testFenced = testActive.then(fence("Valid", "Commit"))
-  action testPosted = testFenced.then(issue("Current")).then(transport("Current"))
-  action testDelivered = testPosted.then(settle("Confirmed", exact, "Commit"))
-
   pure def activeImage(phase: str, callbacks: int, posts: int): State = {
     open: true, blocked: "", armed: true, witness: exact,
     claim: "Active", session: 1, generation: 1, owner: 1,
@@ -606,13 +609,15 @@ module reply {
   val unfenced = s == activeImage(absent, 0, 0)
   val parkedFence = s == activeImage("Fenced", 0, 0)
 
-  run fence_precedence_test = testActive
+  action precedenceFenced = testActive
     .then(fence("StepsOver", "Commit")).expect(row.result == "Stopped" and row.id == 1 and unfenced)
     .then(fence("Stale", "Commit")).expect(row.result == "Stopped" and row.id == 1 and unfenced)
     .then(fence("TextOver", "Commit")).expect(row.result == "Stopped" and row.id == 1 and unfenced)
     .then(fence("DiscordOver", "Commit")).expect(row.result == "Stopped" and row.id == 1 and unfenced)
     .then(fence("ValueOver", "Commit")).expect(row.result == conflict and row.id == 1 and unfenced)
     .then(fence("Valid", "Commit")).expect(row.result == "Committed" and row.id == 1 and parkedFence)
+
+  run fence_precedence_test = precedenceFenced
     .then(fence("StepsOver", "Commit")).expect(row.result == "Stopped" and row.id == 1 and parkedFence)
     .then(fence("Stale", "Commit")).expect(row.result == "Stopped" and row.id == 1 and parkedFence)
     .then(fence("TextOver", "Commit")).expect(row.result == "Stopped" and row.id == 1 and parkedFence)
@@ -659,45 +664,79 @@ module reply {
 
   // The inputs and zero-based row indices mirror archived reply/sim/0.
   // Row 20 has the amended result. Retain the original ITF separately.
-  run torn_archived_inputs_test = init.then(arm).then(crash("Keep")).then(reopen)
+  action archivedFirstConflict = init.then(arm).then(crash("Keep")).then(reopen)
     .then(witness(exact)).then(crash("Keep")).then(reopen)
     .then(reserve("A", conflict, "Commit")).expect(row.result == "Unrecorded" and row.id == 0)
+
+  action archivedSecondConflict = archivedFirstConflict
     .then(crash("Keep")).then(reopen).then(crash("Keep")).then(reopen)
     .then(reserve("A", conflict, "Commit")).expect(row.result == "Unrecorded" and row.id == 0)
+
+  action archivedLocated = archivedSecondConflict
     .then(crash("Keep")).then(reopen)
     .then(reserve("A", exact, "New"))
     .expect(row.result == "Uncertain" and row.id == 0 and s.blocked == "Admission" and s.owner == 0)
     .then(lookup(exact)).expect(row.result == "Duplicate" and row.id == 1 and s.owner == 0)
+
+  action archivedTorn = archivedLocated
     .then(recover(conflict, "Commit")).expect(row.result == "Unrecorded")
     .then(crash("Keep")).then(reopen).expect(row.result == "Reserved" and s.owner == 0)
     .then(project("Torn")).expect(row.result == "Torn" and row.id == 1 and tornReceipt and s.owner == 0 and ready)
+
+  action archivedNeighborAdmitted = archivedTorn
     .then(recover(exact, "Commit")).expect(row.result == "Unrecorded" and tornReceipt)
     .then(reserve("A", "Stale", "Commit")).expect(row.result == "Stopped")
     .then(reserve("A", conflict, "Commit")).expect(row.result == conflict)
     .then(prune("Equal", "Room", "Commit")).expect(row.result == "Committed" and tornReceipt and s.otherReceipt)
+
+  action archivedDuplicate = archivedNeighborAdmitted
     .then(recover(conflict, "Commit")).then(recover(conflict, "Commit"))
     .then(project("Reuse")).expect(row.result == "Log_Failed")
     .then(reserve("A", exact, "Commit")).expect(row.result == "Duplicate" and row.id == 1 and s.owner == 0)
+
+  action archivedReuseFailures = archivedDuplicate
     .then(project("Reuse")).expect(row.result == "Log_Failed")
     .then(project("Reuse")).expect(row.result == "Log_Failed")
     .then(recover(exact, "Commit"))
     .then(project("Reuse")).expect(row.result == "Log_Failed")
     .then(recover(conflict, "Commit"))
     .then(project("Reuse")).expect(row.result == "Log_Failed")
+
+  action archivedSecondFailedReopen = archivedReuseFailures
     .then(recover(exact, "Commit")).then(recover(exact, "Commit")).then(recover(conflict, "Commit"))
     .then(crash("Keep")).then(reopen).expect(row.result == "Log_Failed")
     .then(recover(exact, "Commit")).then(reserve("A", "Stale", "Commit"))
     .then(crash("Keep")).then(reopen).expect(row.result == "Log_Failed")
+
+  action archivedFourthFailedReopen = archivedSecondFailedReopen
     .then(project("Reuse")).then(recover(exact, "Commit"))
     .then(crash("Keep")).then(reopen).expect(row.result == "Log_Failed")
     .then(project("Reuse")).then(recover(exact, "Commit"))
     .then(crash("Keep")).then(reopen).expect(row.result == "Log_Failed")
+
+  run torn_archived_inputs_test = archivedFourthFailedReopen
     .then(reserve("A", conflict, "Commit")).then(recover(conflict, "Commit"))
     .then(crash("Keep")).then(reopen).expect(row.result == "Log_Failed")
     .then(reserve("B", conflict, "Commit"))
     .then(crash("Keep")).then(reopen).expect(row.result == "Log_Failed")
     .then(reserve("B", "Stale", "Commit")).then(reserve("B", conflict, "Commit"))
     .expect(safe and row.result == conflict and tornReceipt and s.owner == 0 and s.otherReceipt)
+
+  run archived_torn_boundary_test = archivedLocated
+    .expect(row == { op: "lookup", args: List(exact), result: "Duplicate", id: 1 }
+      and s.claim == "Reserved" and s.owner == 0 and s.log == absent and ready)
+    .then(recover(conflict, "Commit")).then(crash("Keep")).then(reopen)
+    .then(project("Torn"))
+    .expect(safe and row == { op: "project", args: List("Torn"), result: "Torn", id: 1 }
+      and tornReceipt and s.owner == 0 and ready and not(s.otherReceipt))
+
+  run fenced_refusal_boundary_test = precedenceFenced
+    .then(fence("StepsOver", "Commit"))
+    .expect(row == { op: "fence", args: List("StepsOver", "Commit"), result: "Stopped", id: 1 }
+      and parkedFence)
+    .then(fence("Valid", "Commit"))
+    .expect(safe and row == { op: "fence", args: List("Valid", "Commit"), result: conflict, id: 1 }
+      and parkedFence)
 
   run reserve_old_image_test = testWitnessed.then(reserve("A", exact, "Old"))
     .expect(row.result == "Uncertain" and row.id == 0 and s.blocked == "Admission"
