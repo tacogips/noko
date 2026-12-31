@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -16,6 +17,7 @@ import local_quint
 import local_quint_fallback as fallback
 import local_quint_native as native
 from migration import formal
+import formal_toolhash as toolhash
 
 
 class FormalCases(unittest.TestCase):
@@ -109,6 +111,43 @@ class FormalCases(unittest.TestCase):
             self.assertTrue(Path(attempt["publishedLog"]).is_file())
         return row, published, refs
 
+    def legacy_fingerprint(self, *args, **kwargs):
+        _, execution = self.original_fingerprint(*args, **kwargs)
+        manifest = toolhash.read_manifest(formal.store_path(), execution["tools"]["evaluator"])
+        execution["tools"]["evaluator"] = {
+            path: {"resolved": resolved, "sha256": sha} for path, (resolved, sha) in manifest["files"].items()
+        }
+        execution["version"] = 2
+        del execution["distributions"]
+        return formal.evidence.key(execution), execution
+
+    def test_bounded_public_path_shares_one_tool_content_walk(self):
+        veil = self.root / ".cache/raven/veil"
+        tool = veil / "veil/engine/Glue.olean"
+        tool.parent.mkdir(parents=True)
+        tool.write_text("first")
+        (tool.parent / ".quint-built").write_text("ready")
+        with mock.patch.object(toolhash, "local_filesystem", return_value=True), \
+             mock.patch.object(toolhash, "clock", lambda:
+                               (time.time_ns() + 10 * toolhash.CLOCK_MARGIN, time.monotonic_ns())), \
+             mock.patch.object(toolhash, "hash_file", wraps=toolhash.hash_file) as read:
+            first, _, _ = self.execute(self.case())
+            self.assertTrue(first["accepted"], first["verdict"])
+            self.assertEqual(sum(call.args[0] == tool for call in read.call_args_list), 1)
+            warm, _, _ = self.execute(self.case())
+            self.assertTrue(warm["reuse"])
+            self.assertEqual(read.call_count, 2)
+            views = first["inputs"]["execution"]["distributions"]["veil"]
+            self.assertEqual(set(views), {"search", "bounded"})
+            manifest = toolhash.read_manifest(formal.store_path(), views["bounded"])
+            self.assertIn(str(tool), manifest["files"])
+            tool.write_text("other")
+            changed, _, _ = self.execute(self.case())
+            self.assertTrue(changed["accepted"])
+            self.assertNotEqual(changed["key"], first["key"])
+            self.assertEqual(read.call_count, 3)
+        self.assertEqual(len(self.calls), 8)
+
     def test_preflight_failure_is_published_without_search_or_fallback(self):
         self.ready = False
         row, attempts, refs = self.execute(self.case())
@@ -148,7 +187,9 @@ class FormalCases(unittest.TestCase):
 
     def test_timeout_survives_label_freshness_and_deleted_stream(self):
         self.response = (-15, True, "", "engine veil searching\n")
-        first, _, _ = self.execute(self.case(instant=True))
+        self.original_fingerprint = formal.fingerprint
+        with mock.patch.object(formal, "fingerprint", self.legacy_fingerprint):
+            first, _, _ = self.execute(self.case(instant=True))
         self.assertEqual(first["result"], "no verdict")
         self.assertEqual(first["signal"], 15)
         Path(first["logPath"]).unlink()
@@ -295,7 +336,12 @@ class FormalCases(unittest.TestCase):
     def test_fallback_bind_budget_and_original_endpoint_rejudgement(self):
         self.response = (3, False, "", "engine veil: search exhausted\n")
         fixture = self.case(instant=True)
-        parent, _, _ = self.execute(fixture)
+        evaluator = self.root / ".quint/rust-evaluator-fixture/bin/evaluator"
+        evaluator.parent.mkdir(parents=True)
+        evaluator.write_text("fixture evaluator")
+        self.original_fingerprint = formal.fingerprint
+        with mock.patch.object(formal, "fingerprint", self.legacy_fingerprint):
+            parent, _, _ = self.execute(fixture)
         self.assertEqual(parent["result"], "no verdict")
 
         def bind_then_hold(argv, cwd, env):

@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 import tomllib
 import unittest
 from unittest.mock import patch
@@ -14,6 +15,7 @@ import completion_gate
 import formal
 import formal_evidence as evidence
 import formal_group
+import formal_toolhash as toolhash
 from formal_gates import PYTHON_GROUPS
 import run_checks
 
@@ -30,6 +32,7 @@ class EvidenceTests(unittest.TestCase):
         self.search = None
         self.enterContext(patch.dict(os.environ, dict(
             HOME=str(self.root), PATH=str(self.root), QUINT_HOME=str(self.root / "quint"),
+            NOKO_FORMAL_CACHE=str(self.root / "tool-evidence"),
             ODIN_CHECK_RELEASE="", RAVEN_VERIFY_FRESH="", CI="", GITHUB_ACTIONS=""), clear=True))
         def run(command, limit, log):
             log.write_text("result")
@@ -229,6 +232,242 @@ class EvidenceTests(unittest.TestCase):
                 formal.selected_raven()
             link = "merged"
             self.assertEqual(formal.selected_raven()[1], formal.ROOT / "vendor/raven")
+
+
+class InstalledToolTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name).resolve()
+        self.checkout = self.root / "checkout"
+        self.checkout.mkdir()
+        self.store = self.root / "evidence"
+        self.home = self.root / "home"
+        self.veil = self.home / ".cache/raven/veil"
+        self.raven = self.write(self.root / "raven")
+        self.model = self.write(self.checkout / "Model.qnt", "module Model {}")
+        self.reads = self.enterContext(patch.object(toolhash, "hash_file", wraps=toolhash.hash_file))
+        # Exercise the stat path deterministically even when fixture files are
+        # younger than the production clock margin or use a fallback filesystem.
+        self.enterContext(patch.object(toolhash, "clock", lambda:
+                                       (time.time_ns() + 10 * toolhash.CLOCK_MARGIN, time.monotonic_ns())))
+        self.enterContext(patch.object(toolhash, "local_filesystem", return_value=True))
+        self.enterContext(patch.object(formal, "ROOT", self.checkout))
+        self.enterContext(patch.dict(os.environ, {
+            "HOME": str(self.home), "PATH": str(self.root), "NOKO_FORMAL_CACHE": str(self.store),
+        }, clear=True))
+
+    def write(self, path, data="fixture", executable=False):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(data)
+        if executable:
+            path.chmod(0o700)
+        return path
+
+    def fingerprint(self, *, bounded=False, spec=None, argv=None):
+        return formal.fingerprint(argv or ["quint", "verify"], spec or self.model,
+                                  180, self.raven, "pin", bounded_veil=bounded)
+
+    def manifest(self, reference):
+        return toolhash.read_manifest(self.store, reference)
+
+    def test_shared_veil_walk_keeps_both_legacy_views_and_warm_reads_no_bytes(self):
+        marker = self.write(self.veil / "veil/engine/.quint-built")
+        module = self.write(marker.parent / "Imports/Helper.olean.private")
+        binary = self.write(marker.parent / ".lake/packages/pkg/bin/helper")
+        broad = self.write(marker.parent / "only-bounded.txt")
+        evaluator = self.write(self.veil / "rust-evaluator-target/bin/evaluator")
+        (marker.parent / ".git").mkdir()
+        # An installed workspace with a checkout marker is always read.
+        self.fingerprint(bounded=True)
+        self.assertIn(module, [call.args[0] for call in self.reads.call_args_list])
+        (marker.parent / ".git").rmdir()
+        self.reads.reset_mock()
+        first = self.fingerprint(bounded=True)
+        self.assertCountEqual([call.args[0] for call in self.reads.call_args_list],
+                              [marker, module, binary, broad])
+        views = first[1]["distributions"]["veil"]
+        search_files = self.manifest(views["search"])["files"]
+        self.assertEqual(set(map(Path, search_files)), {marker, module, binary, evaluator})
+        self.assertEqual(set(map(Path, self.manifest(views["bounded"])["files"])),
+                         {marker, module, binary, broad, evaluator})
+        self.assertLess(len(json.dumps(first[1])), 5000)
+        self.reads.reset_mock()
+        self.assertEqual(self.fingerprint()[1]["distributions"]["veil"]["search"], views["search"])
+        self.assertEqual(self.fingerprint(bounded=True), first)
+        self.reads.assert_not_called()
+
+    def test_xdg_fallback_and_config_and_environment_precedence(self):
+        xdg = self.root / "private/cache"
+        config_home = self.root / "private/config"
+        old = self.write(self.veil / "legacy")
+        current = self.write(xdg / "raven/veil/xdg")
+        config = config_home / "raven/config.toml"
+        selected = self.write(self.root / "configured/config")
+        override = self.write(self.root / "override/override")
+        with patch.dict(os.environ, XDG_CONFIG_HOME=str(config_home), XDG_CACHE_HOME=str(xdg)):
+            views = self.fingerprint(bounded=True)[1]["distributions"]["veil"]
+            self.assertEqual(set(self.manifest(views["search"])["files"]), {str(old)})
+            self.assertEqual(set(self.manifest(views["bounded"])["files"]), {str(current)})
+            direct = self.fingerprint()[1]["distributions"]["veil"]
+            self.assertEqual(set(self.manifest(direct["xdgSearch"])["files"]), {str(current)})
+            self.write(config, f'[veil]\nhome = "{selected.parent}"\n')
+            configured = self.fingerprint(bounded=True)
+            self.assertEqual(configured[1]["settings"]["veil"]["home"], str(selected.parent))
+            config.write_text(config.read_text() + "extra = 7\n")
+            self.assertNotEqual(self.fingerprint(bounded=True)[0], configured[0])
+            with patch.dict(os.environ, RAVEN_VEIL_HOME=str(override.parent)):
+                views = self.fingerprint(bounded=True)[1]["distributions"]["veil"]
+                for reference in views.values():
+                    self.assertEqual(set(self.manifest(reference)["files"]), {str(override)})
+
+    def test_installed_lean_and_quint_invalidate_independently_of_direct_sources(self):
+        lean = self.write(self.root / "lean-dist/bin/lean", executable=True)
+        library = self.write(lean.parents[1] / "lib/lean/Init.olean.server", "first")
+        proof = self.write(self.checkout / "Proof.lean", "import Local")
+        imported = self.write(self.checkout / "Local.lean")
+        quint = self.write(self.root / "quint-dist/bin/quint", executable=True)
+        self.write(quint.parents[1] / "package.json", "{}")
+        package = self.write(quint.parents[1] / "node_modules/solver/entry.js", "first")
+        with patch.dict(os.environ, RAVEN_TOOL_LEAN=str(lean), RAVEN_TOOL_QUINT=str(quint)):
+            def prove():
+                return self.fingerprint(spec=proof, argv=["lean", "prove", str(proof)])
+
+            original = prove()
+            previous = library.stat()
+            library.write_text("other")
+            os.utime(library, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+            self.assertNotEqual(prove()[0], original[0])
+            self.reads.reset_mock()
+            previous = prove()
+            with patch.object(formal, "digest", wraps=formal.digest) as raw:
+                self.assertEqual(prove(), previous)
+            self.reads.assert_not_called()
+            self.assertIn(imported, [call.args[0] for call in raw.call_args_list])
+            self.assertIn(lean, [call.args[0] for call in raw.call_args_list])
+            self.assertIn(self.raven, [call.args[0] for call in raw.call_args_list])
+            imported.write_text("changed proof")
+            self.assertNotEqual(prove()[0], previous[0])
+            original = self.fingerprint()
+            package.write_text("other")
+            self.assertNotEqual(self.fingerprint()[0], original[0])
+
+    def test_membership_and_link_retargeting_invalidate_and_cycles_fail_closed(self):
+        binary = self.write(self.veil / "bin/solver", "same")
+        alternate = self.write(self.veil / "alt/solver", "same")
+        link = self.veil / "active"
+        link.symlink_to("bin")
+        before = self.fingerprint(bounded=True)
+        link.unlink()
+        link.symlink_to("alt")
+        retargeted = self.fingerprint(bounded=True)
+        self.assertNotEqual(before[0], retargeted[0])
+        view = retargeted[1]["distributions"]["veil"]["bounded"]
+        self.assertEqual(self.manifest(view)["files"][str(link / "solver")][0], str(alternate))
+        binary.unlink()
+        self.assertNotEqual(retargeted[0], self.fingerprint(bounded=True)[0])
+        before = self.fingerprint(bounded=True)
+        self.write(alternate.parent / "new")
+        self.assertNotEqual(before[0], self.fingerprint(bounded=True)[0])
+        (alternate.parent / "back").symlink_to("..")
+        with self.assertRaisesRegex(ValueError, "cyclic"):
+            self.fingerprint(bounded=True)
+
+    def test_corrupt_receipt_and_manifest_and_interrupted_replacement(self):
+        metadata = self.write(self.veil / "status", "first")
+        original = self.fingerprint(bounded=True)
+        folder = self.store / "installed-tools-v1"
+        receipt, = folder.glob("receipt-*.json")
+        old_data = receipt.read_bytes()
+        receipt.write_bytes(old_data.replace(b'"files"', b'"faked"'))
+        self.reads.reset_mock()
+        self.assertEqual(self.fingerprint(bounded=True), original)
+        self.reads.assert_called_once()
+        reference = original[1]["distributions"]["veil"]["bounded"]
+        manifest = folder / f"manifest-{reference['sha256']}.json"
+        manifest.write_text("{}")
+        with self.assertRaisesRegex(ValueError, "damaged"):
+            self.manifest(reference)
+        self.assertEqual(self.fingerprint(bounded=True), original)
+        self.manifest(reference)
+        old_data = receipt.read_bytes()
+        metadata.write_text("other")
+        replace = os.replace
+
+        def interrupt(source, target):
+            if target == receipt:
+                raise KeyboardInterrupt
+            replace(source, target)
+
+        with patch.object(toolhash.os, "replace", side_effect=interrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.fingerprint(bounded=True)
+        self.assertEqual(receipt.read_bytes(), old_data)
+        self.assertEqual(list(folder.glob(".pending-*")), [])
+        self.assertNotEqual(self.fingerprint(bounded=True)[0], original[0])
+
+    def test_private_evaluator_copies_share_content_but_not_stat_receipts(self):
+        left = self.root / "one/.quint"
+        right = self.root / "two/.quint"
+        name = "rust-evaluator-arch/bin/evaluator"
+        self.write(left / name)
+        self.write(right / name)
+        with patch.dict(os.environ, QUINT_HOME=str(left)):
+            first = self.fingerprint()
+        self.reads.reset_mock()
+        with patch.dict(os.environ, QUINT_HOME=str(right)):
+            self.assertEqual(self.fingerprint(), first)
+            self.assertEqual(self.reads.call_args.args[0], right / name)
+            self.reads.reset_mock()
+            self.assertEqual(self.fingerprint(), first)
+            self.reads.assert_not_called()
+
+    def test_unsupported_metadata_is_always_read_and_concurrent_drift_is_rejected(self):
+        metadata = self.write(self.veil / "status")
+        with patch.object(toolhash, "local_filesystem", return_value=False):
+            self.assertEqual(self.fingerprint(bounded=True), self.fingerprint(bounded=True))
+        self.assertEqual(self.reads.call_count, 2)
+        real_read = toolhash.hash_file
+
+        def changed(path, expected):
+            digest = real_read(path, expected)
+            metadata.write_text("changed mid-capture")
+            return digest
+
+        with patch.object(toolhash, "hash_file", side_effect=changed):
+            with self.assertRaisesRegex(ValueError, "changed during capture"):
+                self.fingerprint(bounded=True)
+
+    def test_concurrent_callers_share_the_cold_read(self):
+        self.write(self.veil / "status")
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            left, right = executor.map(lambda _: self.fingerprint(bounded=True), range(2))
+        self.assertEqual(left, right)
+        self.reads.assert_called_once()
+
+    def test_wall_clock_discontinuity_and_external_link_targets_force_reads(self):
+        local = self.write(self.veil / "status")
+        external = self.write(self.root / "editable/solver")
+        (self.veil / "solver").symlink_to(external)
+        first = self.fingerprint(bounded=True)
+        self.reads.reset_mock()
+        self.assertEqual(self.fingerprint(bounded=True), first)
+        self.assertEqual([call.args[0] for call in self.reads.call_args_list], [external])
+        self.reads.reset_mock()
+        with patch.object(toolhash, "clock", lambda:
+                          (time.time_ns() + 20 * toolhash.CLOCK_MARGIN, time.monotonic_ns())):
+            self.assertEqual(self.fingerprint(bounded=True), first)
+        self.assertCountEqual([call.args[0] for call in self.reads.call_args_list], [local, external])
+
+    def test_shared_or_linked_evidence_directory_is_rejected(self):
+        self.store.mkdir()
+        folder = self.store / "installed-tools-v1"
+        shared = self.root / "shared"
+        shared.mkdir()
+        folder.symlink_to(shared)
+        with self.assertRaisesRegex(ValueError, "private installed-tool evidence"):
+            self.fingerprint()
+        self.assertEqual(list(shared.iterdir()), [])
 
 
 class GroupTests(unittest.TestCase):

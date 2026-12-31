@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -22,6 +23,7 @@ import run_checks as checks  # noqa: E402
 
 
 import formal_evidence as evidence  # noqa: E402
+import formal_toolhash as toolhash  # noqa: E402
 from formal_evidence import digest  # noqa: E402
 
 def label(path):
@@ -136,52 +138,74 @@ def raven_settings(*sections):
     return {section: config[section] for section in sections if section in config}
 
 
-def veil_inputs():
-    settings = raven_settings("veil").get("veil", {})
-    directory = Path(os.environ.get("RAVEN_VEIL_HOME") or settings.get("home") or
-                     Path.home() / ".cache/raven/veil").expanduser().absolute()
-    files = {}
-    if directory.is_dir():
-        for entry in sorted(directory.iterdir()):
-            if entry.name.startswith("rust-evaluator-"):
-                files.update(tree_inputs(entry))
-            elif entry.is_file():
-                files.update(tree_inputs(entry))
-        for entry in sorted((directory / "veil").glob("*/.quint-built")):
-            workspace = entry.parent
-            files.update(tree_inputs(entry))
-            files.update(tree_inputs(workspace, LEAN_INPUTS + ("lake-manifest.json", "lean-toolchain", ".so", ".dylib")))
-            for toolchain in workspace.glob(".lake/packages/*/bin"):
-                files.update(tree_inputs(toolchain))
-    return {"root": str(directory), "files": files}
+def installed_tree_input(kind, directory, suffixes=()):
+    """Installed distribution only. Checkout trees still use tree_inputs."""
+    view = "tree:" + ",".join(suffixes)
+    return toolhash.capture(store_path(), ROOT, kind, directory, {
+        view: lambda inputs, root: inputs.tree(root, suffixes),
+    })[view]
+
+
+def veil_search_view(inputs, root):
+    for entry in inputs.candidates(root, lambda _: True):
+        if entry.name.startswith("rust-evaluator-") or stat.S_ISREG(inputs.scan.mode(inputs.resolve(entry))):
+            inputs.tree(entry)
+    for workspace in inputs.candidates(root / "veil", lambda _: True):
+        marker = workspace / ".quint-built"
+        if not inputs.scan.mode(inputs.resolve(marker)):
+            continue
+        inputs.tree(marker)
+        inputs.tree(workspace, LEAN_INPUTS + ("lake-manifest.json", "lean-toolchain", ".so", ".dylib"))
+        for package in inputs.candidates(workspace / ".lake/packages", lambda _: True):
+            inputs.tree(package / "bin")
+
+
+def veil_inputs(settings=None, *, bounded=False):
+    if settings is None:
+        settings = raven_settings("veil")
+    override = os.environ.get("RAVEN_VEIL_HOME") or settings.get("veil", {}).get("home")
+    direct = Path(override or Path.home() / ".cache/raven/veil").expanduser().absolute()
+    xdg_cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    full = Path(override or xdg_cache / "raven/veil").expanduser().absolute()
+    views = {"search": veil_search_view}
+    if bounded and full == direct:
+        views["bounded"] = veil_full_view
+    result = toolhash.capture(store_path(), ROOT, "veil", direct, views, partial="bounded" not in views)
+    if full != direct:
+        # Keep the legacy direct root covered and also bind the XDG location.
+        views = {"xdgSearch": veil_search_view}
+        if bounded:
+            views["bounded"] = veil_full_view
+        result.update(toolhash.capture(store_path(), ROOT, "veil", full, views, partial=not bounded))
+    return result
+
+
+def veil_full_view(inputs, root):
+    inputs.tree(root)
 
 
 def evaluator_inputs():
     root = Path(os.environ.get("QUINT_HOME") or Path.home() / ".quint")
-    evaluations = {}
-    for directory in sorted(root.glob("rust-evaluator-*")):
-        for name, record in tree_inputs(directory).items():
-            logical = Path(name)
-            if not logical.is_absolute():
-                logical = ROOT / logical
-            # These executables and dependencies are copied byte-for-byte into
-            # the coordinator's private HOME for every gate.
-            relative = logical.relative_to(root.absolute())
-            resolved = logical.resolve()
-            physical = str(resolved.relative_to(root.resolve())) if resolved.is_relative_to(root.resolve()) else str(resolved)
-            evaluations[str(relative)] = {"resolved": physical, "sha256": record["sha256"]}
-    return evaluations
+
+    def select(inputs, directory):
+        for entry in inputs.candidates(directory, lambda name: name.startswith("rust-evaluator-")):
+            inputs.tree(entry)
+
+    # Private copies keep a content identity, but each has its own stat receipt.
+    return toolhash.capture(store_path(), ROOT, "quint-evaluator", root,
+                            {"evaluators": select}, relocatable=True)["evaluators"]
 
 
 def drivers(*paths):
-    return {path.name: digest(path) for path in (Path(__file__), Path(evidence.__file__), *paths)}
+    return {path.name: digest(path) for path in
+            (Path(__file__), Path(evidence.__file__), Path(toolhash.__file__), *paths)}
 
 def git(directory, *args):
     return subprocess.check_output(["git", "-C", directory, *args], text=True).strip()
 
 
 def fingerprint(argv, spec, timeout, raven, revision, extra=(), *, stream="merged", roots=(),
-                actual=None, generated=False):
+                actual=None, generated=False, bounded_veil=False):
     lean = spec.suffix == ".lean"
     search = argv[:2] in (["quint", "verify"], ["quint", "refute"])
     files = source_inputs(spec, roots)
@@ -191,6 +215,8 @@ def fingerprint(argv, spec, timeout, raven, revision, extra=(), *, stream="merge
             raise ValueError(f"missing formal input: {item}")
     opts = environment(("LEAN_", "ELAN_", "RAVEN_LEAN_") if lean else ("QUINT_",))
     tools = {"raven": file_input(raven), "lean" if lean else "quint": tool_input("lean" if lean else "quint")}
+    distributions = {}
+    settings = raven_settings("veil") if search or bounded_veil else raven_settings("lean") if lean else {}
     if lean:
         for name in ("lean-toolchain", "lake-manifest.json"):
             if (ROOT / name).is_file():
@@ -201,7 +227,7 @@ def fingerprint(argv, spec, timeout, raven, revision, extra=(), *, stream="merge
             binary = Path(lean_tool["resolved"])
             if not binary.is_absolute():
                 binary = ROOT / binary
-            files.update(tree_inputs(binary.parents[1] / "lib/lean", LEAN_INPUTS))
+            distributions["lean"] = installed_tree_input("lean", binary.parents[1] / "lib/lean", LEAN_INPUTS)
     else:
         opts.pop("QUINT_HOME", None)
         tools.update(node=tool_input("node"), evaluator=evaluator_inputs())
@@ -212,16 +238,15 @@ def fingerprint(argv, spec, timeout, raven, revision, extra=(), *, stream="merge
                 binary = ROOT / binary
             for parent in binary.parents:
                 if (parent / "package.json").is_file():
-                    files.update(tree_inputs(parent))
+                    distributions["quint"] = installed_tree_input("quint", parent)
                     break
-        if search:
+        if search or bounded_veil:
             opts.update(environment(("RAVEN_VEIL_",)))
             opts.pop("QUINT_HOME", None)
-            tools["veil"] = veil_inputs()
-    record = dict(version=2, files=files, argv=list(argv), executable=actual, seconds=timeout,
+            distributions["veil"] = veil_inputs(settings, bounded=bounded_veil)
+    record = dict(version=3, files=files, argv=list(argv), executable=actual, seconds=timeout,
                   raven=revision, tools=tools, env=opts, stream=stream, stdin="devnull",
-                  cwd=str(Path.cwd().resolve()),
-                  settings=raven_settings("veil") if search else raven_settings("lean") if lean else {},
+                  cwd=str(Path.cwd().resolve()), settings=settings, distributions=distributions,
                   drivers=drivers())
     run_dir = os.environ.get("RAVEN_RUN_DIR")
     if run_dir and lean:

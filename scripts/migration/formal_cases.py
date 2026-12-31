@@ -10,9 +10,9 @@ import shutil
 import tempfile
 import threading
 import time
-import tomllib
 
 import formal_evidence as store
+import formal_toolhash as toolhash
 import local_quint
 
 LIMIT = 180
@@ -76,7 +76,7 @@ def inputs(formal, case):
     # classify it as a Raven Veil search. Keep the Rust artifact fingerprint.
     action = ["quint", *argv[1:]] if case.purpose == "control-artifact" else argv[1:]
     _, common = formal.fingerprint(action, spec, case.seconds, raven, formal.selected_revision(owner),
-                                   stream="separate", actual=actual)
+                                   stream="separate", actual=actual, bounded_veil=not raw)
     # The staged closure is already recorded by logical filename and bytes.
     # Keep installed distribution inputs from fingerprint, without capture paths.
     common["files"] = {
@@ -87,13 +87,7 @@ def inputs(formal, case):
     common["drivers"] = formal.drivers(Path(__file__))
     common["env"].pop("QUINT_HOME", None)
     if not raw:
-        config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "raven/config.toml"
-        settings = tomllib.loads(config.read_text()) if config.is_file() else {}
-        veil = os.environ.get("RAVEN_VEIL_HOME") or settings.get("veil", {}).get("home")
-        if not veil:
-            veil = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "raven/veil"
         common["tools"]["veil"] = formal.tool_input("veil")
-        common["veil"] = formal.tree_inputs(Path(veil).expanduser())
     if case.purpose == "fallback":
         common["fallbackEnvironment"] = {
             "LANG": "en_US.UTF-8", "LC_ALL": "en_US.UTF-8",
@@ -477,6 +471,13 @@ def parent_row(root, case, record):
         before, after = row["inputs"]["execution"][name], record["execution"][name]
         if name == "tools":
             before = {key: value for key, value in before.items() if key != "veil"}
+            if row["inputs"]["execution"]["version"] == 2:
+                # A compact fingerprint invalidates pass reuse, but an intact
+                # legacy no-verdict or artifact-needed transcript can still
+                # authorize its original continuation with the same tools.
+                manifest = toolhash.read_manifest(root.parent, after["evaluator"])
+                after = dict(after, evaluator={path: {"resolved": resolved, "sha256": sha}
+                                               for path, (resolved, sha) in manifest["files"].items()})
         if before != after:
             raise ValueError("selected tools changed since the native attempt")
     return row, directory
