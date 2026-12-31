@@ -10,8 +10,8 @@ from fixture_oracle import (
     prefix_inventory, rejected_manifests,
 )
 from launch_oracle import (
-    ABSENT_ROLES, CLOSE, DISCLOSE, ENTRY, GROUP_KILL, LAUNCH_CONTROLS, LEADER_KILL,
-    REAP, RESUME, ROLES, SPAWN, assert_observed, launch_cases,
+    ABSENT_ROLES, CLOSE, DENIALS, DISCLOSE, ENTRY, GROUP_KILL, LAUNCH_CONTROLS, LEADER_KILL,
+    REAP, REJECT_DISCOVERY, RESUME, ROLES, SPAWN, Event, assert_observed, launch_cases,
 )
 
 
@@ -142,6 +142,40 @@ class LaunchOracleTests(unittest.TestCase):
                 for name in ("helper_absent", "helper_damaged", "helper_present"):
                     self.assertEqual([event.kind for event in cases["apple_post", name].events], ["post_script"])
                 self.assertEqual(cases["apple_post", "invalid_post"].events, ())
+
+    def test_precommit_denial_outcomes_follow_role(self):
+        for selection in SETS:
+            cases = {(case.role, case.name): case for case in launch_cases(selection)}
+            for role in ROLES[selection]:
+                outcome = "not_dispatched" if role in ("apple_dismiss", "storage_put") else "refused"
+                for name in (*DENIALS, *REJECT_DISCOVERY):
+                    with self.subTest(selection=selection, role=role, name=name):
+                        self.assertEqual(cases[role, name].outcome, outcome)
+
+    def test_apple_resumed_teardown_preserves_signals_and_order(self):
+        finish = (Event("close_remaining"), Event("sigkill", -41), Event("wait_terminal", 41, "terminal", 41))
+        stop = (finish[0], Event("sigterm", -41), Event("grace"), *finish[1:])
+        current = Event("current_before_disclosure")
+        revoked = Event("current_before_disclosure", result="revoked")
+        reply = Event("complete_reply")
+        expectations = (
+            ("apple_list", "verified_success", "ok", (reply, *finish, current, DISCLOSE)),
+            ("apple_settings", "verified_success", "ok", (reply, *finish, current, DISCLOSE)),
+            ("apple_dismiss", "verified_success", "ok", (reply, *finish, DISCLOSE)),
+            ("apple_list", "delayed_read_revoked", "refused", (reply, *finish, revoked)),
+            ("apple_dismiss", "prepared_grant_revoked", "not_dispatched",
+             (Event("current_before_commit", result="revoked"), *stop)),
+            ("apple_dismiss", "lost_commit_ack", "unknown", (Event("reply", result="lost"), *stop)),
+        )
+        for selection in ("apple", "both"):
+            cases = {(case.role, case.name): case for case in launch_cases(selection)}
+            for role, name, outcome, tail in expectations:
+                with self.subTest(selection=selection, role=role, name=name):
+                    case = cases[role, name]
+                    self.assertIn(RESUME, case.events[:-len(tail)])
+                    self.assertEqual(case.events[-len(tail):], tail)
+                    self.assertEqual(case.outcome, outcome)
+                    self.assertTrue(case.reaped)
 
     def test_exact_observer_accepts_clean_cases_and_rejects_controls(self):
         for selection in SETS:

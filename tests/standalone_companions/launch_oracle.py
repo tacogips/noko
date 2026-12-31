@@ -28,6 +28,8 @@ REBIND = Event("rebind")
 CURRENT = Event("current_before_resume")
 RESUME = Event("sigcont", 41)
 ENTRY = Event("entry")
+GROUP_TERM = Event("sigterm", -41)
+GRACE = Event("grace")
 GROUP_KILL = Event("sigkill", -41)
 LEADER_KILL = Event("sigkill", 41)
 CLOSE = Event("close_remaining")
@@ -37,6 +39,8 @@ START = (PROBE, SPAWN, SETUP, LIVE, REBIND, CURRENT)
 STARTED = (*START, RESUME, ENTRY)
 REPLY = Event("complete_reply")
 FINISH = (CLOSE, REAP)
+APPLE_FINISH = (CLOSE, GROUP_KILL, REAP)
+APPLE_STOP = (CLOSE, GROUP_TERM, GRACE, GROUP_KILL, REAP)
 REQUEST = Event("request")
 DISCLOSE = Event("disclose")
 
@@ -66,17 +70,17 @@ SUCCESS = {
         *STARTED, Event("listen_request"), REPLY, *VOICE_LISTEN_STOP, *FINISH, DISCLOSE,
     ),
     "apple_list": (
-        *STARTED, Event("current_before_request"), REQUEST, REPLY, *FINISH,
+        *STARTED, Event("current_before_request"), REQUEST, REPLY, *APPLE_FINISH,
         Event("current_before_disclosure"), DISCLOSE,
     ),
     "apple_settings": (
-        *STARTED, Event("current_before_request"), REQUEST, REPLY, *FINISH,
+        *STARTED, Event("current_before_request"), REQUEST, REPLY, *APPLE_FINISH,
         Event("current_before_disclosure"), DISCLOSE,
     ),
     "apple_dismiss": (
         *STARTED, Event("current_before_request"), REQUEST, Event("prepare_exact"),
         Event("current_before_commit"), Event("commit"), Event("effect"), REPLY,
-        *FINISH, DISCLOSE,
+        *APPLE_FINISH, DISCLOSE,
     ),
 }
 
@@ -135,17 +139,17 @@ APPLE_AUTHORITY = (
     LaunchCase("apple_dismiss", "missing_grant", (PROBE, Event("admit", result="denied")), "not_dispatched"),
     LaunchCase(
         "apple_list", "delayed_read_revoked",
-        (*APPLE_REQUEST, REPLY, *FINISH, Event("current_before_disclosure", result="revoked")),
+        (*APPLE_REQUEST, REPLY, *APPLE_FINISH, Event("current_before_disclosure", result="revoked")),
         "refused", True,
     ),
     LaunchCase(
         "apple_dismiss", "prepared_grant_revoked",
-        (*APPLE_PREPARED, Event("current_before_commit", result="revoked"), *FINISH),
+        (*APPLE_PREPARED, Event("current_before_commit", result="revoked"), *APPLE_STOP),
         "not_dispatched", True,
     ),
     LaunchCase(
         "apple_dismiss", "lost_commit_ack",
-        (*APPLE_COMMITTED, Event("reply", result="lost"), *FINISH),
+        (*APPLE_COMMITTED, Event("reply", result="lost"), *APPLE_STOP),
         "unknown", True,
     ),
 )
@@ -155,15 +159,16 @@ def launch_cases(selection: str) -> tuple[LaunchCase, ...]:
     cases = []
     for role in ROLES[selection]:
         cases.append(LaunchCase(role, "verified_success", SUCCESS[role], "ok", True))
+        refusal_outcome = "not_dispatched" if role in ("storage_put", "apple_dismiss") else "refused"
         for name, (events, reaped) in DENIALS.items():
-            cases.append(LaunchCase(role, name, events, "refused", reaped))
+            cases.append(LaunchCase(role, name, events, refusal_outcome, reaped))
         for name, wait in UNCONFIRMED.items():
             events = (*DENIALS["live_guest_swap"][0][:-1], wait)
             cases.append(LaunchCase(role, name, events, "cleanup_unconfirmed"))
         for name, outcome in PRE_DISCOVERY.items():
             cases.append(LaunchCase(role, name, (), outcome))
         for name in REJECT_DISCOVERY:
-            cases.append(LaunchCase(role, name, (PROBE._replace(result=name),), "refused"))
+            cases.append(LaunchCase(role, name, (PROBE._replace(result=name),), refusal_outcome))
     cases.extend(
         LaunchCase(role, "absent_role", (PROBE._replace(result="absent"),), "unavailable")
         for role in ABSENT_ROLES[selection]
@@ -203,6 +208,10 @@ LAUNCH_CONTROLS = (
                   (Event("commit"), Event("commit")), "apple_dismiss"),
     LaunchControl("stale_read", "delayed_read_revoked", Event("current_before_disclosure", result="revoked"),
                   (Event("current_before_disclosure", result="revoked"), DISCLOSE), "apple_list"),
+    LaunchControl("skip_apple_stop_term", "prepared_grant_revoked", GROUP_TERM, (), "apple_dismiss"),
+    LaunchControl("skip_apple_stop_grace", "lost_commit_ack", GRACE, (), "apple_dismiss"),
+    LaunchControl("skip_apple_stop_kill", "lost_commit_ack", GROUP_KILL, (), "apple_dismiss"),
+    LaunchControl("skip_apple_finish_kill", "verified_success", GROUP_KILL, (), "apple_list"),
 )
 
 
