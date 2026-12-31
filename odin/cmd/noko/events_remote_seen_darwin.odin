@@ -106,7 +106,7 @@ ees_remote_seen_empty :: proc(dir: i32) -> bool {
 	return posix.closedir(stream) == .OK && valid
 }
 
-@(private = "file")
+@(private)
 ees_remote_event_key :: proc(reader: ^Ees_Reader, id: string) -> [64]u8 {
 	return evs.digest_text(evs.digest_fields({"noko.events.source.seen.v1", string(reader.store.binding[:]), id}))
 }
@@ -121,8 +121,8 @@ ees_remote_seen_remember :: proc(r: ^Ees_Remote_Reader, key, value: string, a: m
 		r.seen = make(map[evs.Digest]evs.Digest, a)
 	}
 	if k in r.seen do return false
-	r.seen[k] = v
-	return k in r.seen
+	_, err := map_insert(&r.seen, k, v)
+	return err == nil
 }
 
 @(private = "file")
@@ -270,7 +270,7 @@ ees_remote_preflight :: proc(run: ^Ees_Run, log: ^Ees_Log, e: evs.Envelope, a: m
 	if !ees_log_sync(log) || !rd_sync(run.config.root_fd) do return .Uncertain
 	if !ees_remote_controls_current(offer.host, reader, a) do return .Stopped
 	cp.armed, cp.log_generation = true, generation
-	return .Ok if ees_checkpoint_save(offer.host, &reader.store, cp^, a) else .Uncertain
+	return .Ok if ees_source_save(offer.host, reader, cp^, a, .Arm) else .Uncertain
 }
 
 ees_remote_check_page_log :: proc(server: ^Ees_Server, reader: ^Ees_Reader, cp: ^Ees_Checkpoint, a: mem.Allocator,
@@ -298,6 +298,10 @@ ees_remote_check_page_log :: proc(server: ^Ees_Server, reader: ^Ees_Reader, cp: 
 		armed := cp.armed && i == cp.head
 		if entry.hash != "" && !indexed && !armed do return .Unrecorded
 		if indexed && !ees_remote_seen_rules(server.run.config, reader.binding.id, &entry) do return .Log_Failed
+		if indexed && reader.remote.descriptor.operation == .Relay_Verify &&
+		   (log.needs_lf || entry.log_generation != generation || !ees_remote_seen_receipts(&entry, &log, e)) {
+			return .Unrecorded
+		}
 		if !indexed {
 			fresh := true
 			for id in new_ids[:new_count] {
@@ -332,6 +336,17 @@ ees_remote_check_page_log :: proc(server: ^Ees_Server, reader: ^Ees_Reader, cp: 
 }
 
 @(private = "file")
+ees_remote_seen_receipts :: proc(entry: ^Ees_Remote_Seen, log: ^Ees_Log, event: evs.Envelope) -> bool {
+	d := &entry.doc
+	for row := d.nodes[entry.witnesses].first; row != 0; row = d.nodes[row].sibling {
+		rule := evs.element(d, row, 0) or_return
+		found := evs.match_and_deduplicate(log.keys[:], {event.source_id, event.event_id, d.nodes[rule].text}, .Serve, false)
+		if found.step != .Duplicate do return false
+	}
+	return true
+}
+
+@(private = "file")
 ees_remote_seen_rules :: proc(config: ^Ees_Config, source: string, entry: ^Ees_Remote_Seen) -> bool {
 	d := &entry.doc
 	row := d.nodes[entry.witnesses].first
@@ -363,8 +378,15 @@ ees_remote_seen_matches :: proc(entry: ^Ees_Remote_Seen, receipt: evs.Receipt) -
 
 ees_remote_witness :: proc(host: ^Ees_Sources, reader: ^Ees_Reader, cp: ^Ees_Checkpoint,
 	e: evs.Envelope, items: []Ees_Item, a: mem.Allocator) -> Ees_Done {
-	if !cp.armed || cp.marker != "" || len(items) != ees_remote_matching(host.config, e.source_id) ||
+	if !cp.armed || cp.marker != "" || cp.head < 0 || cp.head >= len(cp.events) || len(cp.semantics) != len(cp.events) ||
+	   len(items) == 0 || len(items) != ees_remote_matching(host.config, e.source_id) ||
 	   len(items) > EES_REMOTE_SEEN_MAX - cp.seen_count || !ees_remote_seen_current(host, reader) {
+		return .Uncertain
+	}
+	doc, parsed := evs.parse(transmute([]u8)cp.events[cp.head], a, evs.MAX_CONFIG_DEPTH-1)
+	if !parsed do return .Uncertain
+	head, valid_head := evs.envelope_full(&doc)
+	if !valid_head || head.source_id != e.source_id || head.event_id != e.event_id || head.occurred_at != e.occurred_at {
 		return .Uncertain
 	}
 	guard: Ees_Guard
@@ -374,6 +396,7 @@ ees_remote_witness :: proc(host: ^Ees_Sources, reader: ^Ees_Reader, cp: ^Ees_Che
 	root := host.config.root_fd
 	opened := ees_log_open(&log, root, true, .Serve, nil, &guard, existing_only = true, try_once = true)
 	if opened != .Ok do return opened
+	if reader.remote.descriptor.operation == .Relay_Verify && log.needs_lf do return .Unrecorded
 	generation, valid_log := ees_remote_log_id(&log, a)
 	if !valid_log do return .Uncertain
 	if cp.log_generation != generation || !ees_log_sync(&log) || !rd_sync(root) do return .Uncertain
@@ -394,12 +417,20 @@ ees_remote_witness :: proc(host: ^Ees_Sources, reader: ^Ees_Reader, cp: ^Ees_Che
 		evs.put_quoted(&w, f[1])
 	}
 	evs.put(&w, `,"witnesses":[`)
-	for item, i in items {
+	i := 0
+	for rule in host.config.rules {
+		if rule.source != e.source_id do continue
+		item := items[i]
 		key := evs.receipt_key(item.receipt)
+		if key != (evs.Key{e.source_id, e.event_id, rule.id}) do return .Uncertain
 		found := evs.match_and_deduplicate(log.keys[:], key, .Serve, false)
 		if found.step != .Duplicate do return .Uncertain
 		saved := log.receipts[log.physical[found.existing]]
 		if saved.receipt_id != item.receipt.receipt_id || saved.detail != item.receipt.detail do return .Uncertain
+		prior, valid := evs.parse(transmute([]u8)saved.envelope, a, evs.MAX_CONFIG_DEPTH-1)
+		if !valid do return .Uncertain
+		prior_head, complete := evs.envelope_full(&prior)
+		if !complete || !evs.source_same_content(&doc, &prior, head, prior_head, reader.binding.adapter == .Matrix, a) do return .Uncertain
 		if i != 0 do evs.put(&w, ",")
 		evs.put(&w, "[")
 		evs.put_quoted(&w, saved.rule_id)
@@ -411,6 +442,7 @@ ees_remote_witness :: proc(host: ^Ees_Sources, reader: ^Ees_Reader, cp: ^Ees_Che
 		evs.put(&w, ",")
 		evs.put_quoted(&w, saved.detail)
 		evs.put(&w, "]")
+		i += 1
 	}
 	evs.put(&w, "]}")
 	if w.failed || !ees_remote_recheck(host, reader, a) || !ees_log_close(&log) do return .Uncertain
@@ -419,19 +451,27 @@ ees_remote_witness :: proc(host: ^Ees_Sources, reader: ^Ees_Reader, cp: ^Ees_Che
 	key := ees_remote_event_key(reader, e.event_id)
 	prev, indexed, valid := ees_remote_seen_lookup(reader, e.event_id, a)
 	if !valid || indexed do return .Uncertain
+	if prev.hash != "" && prev.hash != string(hash[:]) do return .Uncertain
+	durable: bool
 	if prev.hash == "" {
 		name: [65]u8
 		copy(name[:], key[:])
 		info: posix.stat_t
-		if !ees_state_publish(reader.remote.seen_dir, cstring(&name[0]), w.bytes[:], &info) do return .Uncertain
-	} else if prev.hash != string(hash[:]) || !rd_sync(reader.remote.seen_dir) {
+		durable = ees_state_publish(reader.remote.seen_dir, cstring(&name[0]), w.bytes[:], &info,
+			.Seen_Leaf, &reader.store.test_publication)
+	} else {
+		durable = !ees_publication_cut(&reader.store.test_publication, .Seen_Resync, string(key[:]), .New) &&
+			rd_sync(reader.remote.seen_dir)
+	}
+	if !durable {
+		ees_source_publication_failed(reader)
 		return .Uncertain
 	}
 	chain, chain_ok := clone_remote_hash(&hash, a)
 	key_text, key_ok := clone_remote_hash(&key, a)
 	if !chain_ok || !key_ok do return .Uncertain
+	if !ees_remote_seen_remember(&reader.remote, key_text, chain, host.allocator) do return .Uncertain
 	cp.seen_chain, cp.seen_key = chain, key_text
-	if !ees_remote_seen_remember(&reader.remote, cp.seen_key, cp.seen_chain, host.allocator) do return .Uncertain
 	cp.seen_count += len(items)
 	cp.log_generation = ""
 	return .Ok

@@ -121,26 +121,7 @@ ees_relay_hex :: proc(s: string) -> bool {
 	return true
 }
 
-// Include this digest in the relay tuple when computing the remote owner
-// binding. The registration's exact file hash is a separate pin.
-ees_relay_registration_id :: proc(instance: string, d: evs.Remote_Descriptor) -> evs.Digest {
-	return evs.digest_fields({"noko.webhooky.registration.v1", instance, d.binding.id, d.binding.account,
-		d.binding.endpoint, d.fetch_uuid, "webhooky", "relay", d.scope, d.frame_authority})
-}
-
-Ees_Relay_Options :: struct {
-	descriptor: evs.Remote_Descriptor,
-	binding: evs.Digest, // full owner/checkpoint binding
-	instance: string, // registered instance, chosen by the owner
-	base_fd: i32, // borrowed verified BASE
-	store: ^Ees_Source_Store, // borrowed locked source slot, stable through close
-	existing_position: bool, // a checkpoint (pending or settled) already exists
-	test: ^tr.Test_Setup, // consulted only in test builds
-	test_deadline: ^bool, // borrowed through close and read between exchanges
-	test_seconds: ^i64, // borrowed through close and set between synchronous calls
-}
-
-@(private = "file")
+@(private)
 Ees_Relay_State :: struct {
 	a: mem.Allocator,
 	options: Ees_Relay_Options,
@@ -161,6 +142,14 @@ Ees_Relay_State :: struct {
 	draft_ticket: evs.Remote_Ticket,
 	draft_digest: evs.Digest,
 	recovered_promotion: bool,
+	needs_reopen: bool,
+	test: Ees_Relay_Test,
+}
+
+Ees_Relay_Transaction :: enum u8 { None, Prepare, Settled }
+
+when !ODIN_TEST {
+	Ees_Relay_Test :: struct {}
 }
 
 foreign import relay_lib "system:System"
@@ -308,9 +297,18 @@ ees_relay_close :: proc(state: rawptr) -> bool {
 ees_relay_current :: proc(state: rawptr) -> bool {
 	if state == nil do return false
 	s := (^Ees_Relay_State)(state)
-	return ees_checkpoint_current(s.options.store) &&
+	return !s.needs_reopen && ees_checkpoint_current(s.options.store) &&
 	       (s.options.descriptor.operation == .Relay_Stream ||
 	        (ees_relay_registration_current(s) && ees_relay_db_current(s)))
+}
+
+@(private = "file")
+ees_relay_request_matches :: proc(s: ^Ees_Relay_State, request: evs.Remote_Request) -> bool {
+	d := s.options.descriptor
+	return request.ticket.binding == s.options.binding && request.descriptor.operation == d.operation &&
+	       request.descriptor.binding == d.binding && request.descriptor.frame_authority == d.frame_authority &&
+	       request.descriptor.fetch_uuid == d.fetch_uuid && request.descriptor.scope == d.scope &&
+	       request.descriptor.registration_sha256 == d.registration_sha256
 }
 
 @(private = "file")
@@ -318,10 +316,7 @@ ees_relay_exchange :: proc(_: rawptr, request: evs.Remote_Request) -> evs.Remote
 	if request.state == nil do return {ticket = request.ticket, result = .Denied}
 	s := (^Ees_Relay_State)(request.state)
 	d := s.options.descriptor
-	if s.draft.key.len != 0 || request.ticket.binding != s.options.binding || request.descriptor.operation != d.operation ||
-	   request.descriptor.binding != d.binding || request.descriptor.frame_authority != d.frame_authority ||
-	   request.descriptor.fetch_uuid != d.fetch_uuid || request.descriptor.scope != d.scope ||
-	   request.descriptor.registration_sha256 != d.registration_sha256 {
+	if s.needs_reopen || s.draft.key.len != 0 || !ees_relay_request_matches(s, request) {
 		return {ticket = request.ticket, result = .Denied}
 	}
 	out := relay.supervisor_exchange(&s.session, request, &s.registration, &s.draft)
@@ -361,7 +356,7 @@ foreign import relay_sql "../../../vendor/hako/.raven/libhako_sqlite.a"
 foreign relay_sql {
 	@(private = "file", link_name = "sqlite3_open_v2")
 	relay_sql_open :: proc "c" (path: cstring, db: ^rawptr, flags: i32, vfs: cstring) -> i32 ---
-	@(private = "file", link_name = "sqlite3_close")
+	@(private, link_name = "sqlite3_close")
 	relay_sql_close :: proc "c" (db: rawptr) -> i32 ---
 	@(private = "file", link_name = "sqlite3_prepare_v2")
 	relay_sql_prepare :: proc "c" (db: rawptr, sql: cstring, n: i32, stmt: ^rawptr, tail: ^cstring) -> i32 ---
@@ -420,7 +415,7 @@ relay_prepare_sql :: proc(db: rawptr, sql: cstring, values: []Relay_SQL_Value) -
 	return stmt, 0
 }
 
-@(private = "file")
+@(private)
 relay_exec :: proc(db: rawptr, sql: cstring, values: ..Relay_SQL_Value) -> i32 {
 	stmt, rc := relay_prepare_sql(db, sql, values)
 	if rc != 0 do return rc
@@ -453,7 +448,7 @@ relay_expect :: proc(db: rawptr, sql: cstring, want: string) -> bool {
 }
 
 // SQLite returns INTEGER for numeric pragmas and aggregates.
-@(private = "file")
+@(private)
 relay_expect_int :: proc(db: rawptr, sql: cstring, want: i64) -> bool {
 	stmt, rc := relay_prepare_sql(db, sql, {})
 	if rc != 0 do return false
@@ -524,7 +519,7 @@ ees_relay_non_wal :: proc(s: ^Ees_Relay_State, empty_allowed: bool) -> bool {
 	return posix.close(fd) == .OK && valid
 }
 
-@(private = "file")
+@(private)
 ees_relay_db_open :: proc(s: ^Ees_Relay_State, initializing := false) -> rawptr {
 	if !ees_relay_current(s) || !ees_relay_non_wal(s, initializing) do return nil
 	db: rawptr
@@ -632,6 +627,7 @@ Ees_Relay_Pending :: struct {
 	prior: evs.Remote_Position,
 	token, wire: string,
 	checksum: evs.Digest,
+	key: hook.Replay_Key,
 }
 
 @(private = "file")
@@ -678,6 +674,8 @@ ees_relay_read_pending :: proc(s: ^Ees_Relay_State, db: rawptr, a: mem.Allocator
 			if sum == string(hex[:]) {
 				p.prior.batch = batch
 				p.checksum = digest
+				p.key.len = u8(len(key))
+				copy(p.key.buf[:], key)
 				prior_err, token_err, wire_err: mem.Allocator_Error
 				p.prior.token, prior_err = strings.clone(prior, a)
 				p.token, token_err = strings.clone(token, a)
@@ -705,19 +703,29 @@ relay_db_authorized :: proc(s: ^Ees_Relay_State, db: rawptr) -> bool {
 }
 
 @(private = "file")
-ees_relay_recover :: proc(state: rawptr, request: evs.Remote_Request) -> (out: evs.Remote_Observation) {
+ees_relay_recover :: proc(state: rawptr, request: evs.Remote_Request) -> evs.Remote_Observation {
+	return ees_relay_recover_at(state, request, true)
+}
+
+@(private)
+ees_relay_recover_at :: proc(state: rawptr, request: evs.Remote_Request, allow_pending: bool) -> (out: evs.Remote_Observation) {
 	out.ticket = request.ticket
 	out.result = .Invalid
-	if state == nil || !ees_relay_current(state) || relay.request_cancelled(request) do return
+	if state == nil do return
 	s := (^Ees_Relay_State)(state)
+	if s.needs_reopen {
+		out.result = .Unknown
+		return
+	}
 	s.recovered_promotion = false
-	if request.ticket.binding != s.options.binding do return
+	if !ees_relay_current(state) || relay.request_cancelled(request) || !ees_relay_request_matches(s, request) do return
 	if s.options.descriptor.operation == .Relay_Stream {
 		out.result = .Idle
 		return
 	}
 	db := ees_relay_db_open(s)
 	if db == nil {
+		s.needs_reopen = true
 		out.result = .Unknown
 		return
 	}
@@ -727,11 +735,17 @@ ees_relay_recover :: proc(state: rawptr, request: evs.Remote_Request) -> (out: e
 	closed := relay_sql_close(db) == 0
 	published := false
 	defer if !published {ees_relay_pending_free(&pending, request.allocator)}
-	if !closed || !ok || !ees_relay_current(s) || relay.request_cancelled(request) do return
+	if !closed {
+		s.needs_reopen = true
+		out.result = .Unknown
+		return
+	}
+	if !ok || !ees_relay_current(s) || relay.request_cancelled(request) do return
 	if !found {
 		out.result = .Idle
 		return
 	}
+	if !allow_pending do return
 	if request.ticket.predecessor == (evs.Remote_Position{pending.prior.batch+1, pending.token}) {
 		// Crash after cursor publication. The owner still has to prove the
 		// exact settled witness before calling settled with this position.
@@ -763,14 +777,26 @@ ees_relay_recovered_promotion :: proc(state: rawptr) -> bool {
 Ees_Relay_Prepare :: enum u8 { None, Publish, Duplicate, Hold, Denied, Unknown }
 
 @(private = "file")
-relay_replay_find :: proc(db: rawptr, key, signed, canonical: string) -> (rc: i32, found, same: bool) {
+relay_replay_find :: proc(s: ^Ees_Relay_State, db: rawptr, key, signed, canonical: string) -> (rc: i32, found, same: bool) {
 	stmt, err := relay_prepare_sql(db, "SELECT signed,canonical FROM replay WHERE key=?", {key})
 	if err != 0 do return err, false, false
 	step := relay_sql_step(stmt)
 	if step == RELAY_SQL_ROW {
 		x, xok := relay_text(stmt, 0, 64)
 		y, yok := relay_text(stmt, 1, 64)
-		same = xok && yok && x == signed && y == canonical
+		canonical_matches := y == canonical
+		when ODIN_TEST {
+			fault := &s.test.canonical
+			if xok && yok && x == signed && canonical_matches && fault.hits == 0 && fault.key == s.draft.key {
+				copy(fault.retained_signed[:], x)
+				copy(fault.retained_canonical[:], y)
+				copy(fault.offered_signed[:], signed)
+				copy(fault.offered_canonical[:], canonical)
+				fault.hits += 1
+				canonical_matches = false
+			}
+		}
+		same = xok && yok && x == signed && canonical_matches
 		found = true
 		step = relay_sql_step(stmt)
 	}
@@ -804,7 +830,7 @@ relay_storage_result :: proc(rc: i32) -> Ees_Relay_Prepare {
 
 @(private = "file")
 ees_relay_prepare_tx :: proc(s: ^Ees_Relay_State, db: rawptr, request: evs.Remote_Request,
-                              observation: evs.Remote_Observation) -> Ees_Relay_Prepare {
+                              observation: evs.Remote_Observation, inserted: ^bool) -> Ees_Relay_Prepare {
 	if !relay_db_authorized(s, db) do return .Denied
 	prior := request.ticket.predecessor
 	key := hook.replay_key_view(&s.draft.key)
@@ -821,13 +847,17 @@ ees_relay_prepare_tx :: proc(s: ^Ees_Relay_State, db: rawptr, request: evs.Remot
 		                   existing.token == observation.token && existing.wire == wire else .Denied
 	}
 	now := relay.supervisor_seconds(&s.session)
+	when ODIN_TEST {
+		s.test.prepare_clock_reads += 1
+		s.test.prepare_seconds = now
+	}
 	if now <= 0 || now > max(i64)-relay.REPLAY_SECONDS ||
 	   hook.recheck(&hook.Record{stamp = s.draft.stamp}, {now, true}, relay.SKEW, relay.request_cancelled(request)) != .None {
 		return .Denied
 	}
 	rc := relay_exec(db, "DELETE FROM replay WHERE expires < ?", now)
 	if rc != 0 do return relay_storage_result(rc)
-	find_rc, seen, same := relay_replay_find(db, key, string(signed[:]), string(canonical[:]))
+	find_rc, seen, same := relay_replay_find(s, db, key, string(signed[:]), string(canonical[:]))
 	if find_rc != 0 do return relay_storage_result(find_rc)
 	// Roll back pruning if this was an old delivery or a collision.
 	if seen do return .Duplicate if same else .Denied
@@ -840,6 +870,7 @@ ees_relay_prepare_tx :: proc(s: ^Ees_Relay_State, db: rawptr, request: evs.Remot
 	digest := evs.digest_text(sum)
 	rc = relay_exec(db, "INSERT INTO pending VALUES(1,?,?,?,?,?,?)", key, prior.batch, prior.token, observation.token, wire, string(digest[:]))
 	if rc != 0 do return relay_storage_result(rc)
+	inserted^ = true
 	return .Publish
 }
 
@@ -848,12 +879,15 @@ ees_relay_prepare_tx :: proc(s: ^Ees_Relay_State, db: rawptr, request: evs.Remot
 // .Duplicate consumes a replay without publication. .Hold keeps this exact
 // observation and ticket. .Unknown requires recover before another exchange.
 ees_relay_prepare :: proc(state: rawptr, request: evs.Remote_Request, observation: evs.Remote_Observation) -> Ees_Relay_Prepare {
-	if state == nil || !ees_relay_current(state) || relay.request_cancelled(request) ||
+	if state == nil do return .Denied
+	s := (^Ees_Relay_State)(state)
+	when ODIN_TEST {s.test.prepare_calls += 1}
+	if !ees_relay_current(state) || relay.request_cancelled(request) ||
+	   !ees_relay_request_matches(s, request) ||
 	   request.ticket != observation.ticket || observation.result != .Page || len(observation.events) != 1 {
 		return .Denied
 	}
-	s := (^Ees_Relay_State)(state)
-	if request.ticket.binding != s.options.binding || request.ticket.generation == 0 ||
+	if request.ticket.generation == 0 ||
 	   request.ticket.attempt == 0 || observation.events[0].route != {} ||
 	   observation.token == "" || len(observation.token) > evs.MAX_SOURCE_TOKEN ||
 	   observation.events[0].envelope == "" || len(observation.events[0].envelope) > evs.MAX_ENVELOPE_BYTES ||
@@ -870,65 +904,89 @@ ees_relay_prepare :: proc(state: rawptr, request: evs.Remote_Request, observatio
 		return .Denied
 	}
 	db := ees_relay_db_open(s)
-	if db == nil do return .Unknown
+	if db == nil {
+		s.needs_reopen = true
+		return .Unknown
+	}
 	rc := relay_exec(db, "BEGIN IMMEDIATE")
-	result := ees_relay_prepare_tx(s, db, request, observation) if rc == 0 else relay_storage_result(rc)
+	inserted: bool
+	result := ees_relay_prepare_tx(s, db, request, observation, &inserted) if rc == 0 else relay_storage_result(rc)
 	if result == .Publish {
 		if relay.request_cancelled(request) || !ees_relay_current(s) || !ees_checkpoint_current(s.options.store) {
 			result = .Denied
-		} else if relay_exec(db, "COMMIT") != 0 {
-			result = .Unknown
+		} else {
+			_, acknowledged := ees_relay_commit(s, db, .Prepare, s.draft.key, inserted)
+			if !acknowledged do result = .Unknown
 		}
 	}
 	if relay_sql_autocommit(db) == 0 && relay_exec(db, "ROLLBACK") != 0 do result = .Unknown
 	if relay_sql_close(db) != 0 do result = .Unknown
 	if result == .Publish && (!ees_relay_current(s) || !rd_sync(s.options.store.dir)) do result = .Unknown
+	if result == .Unknown do s.needs_reopen = true
 	if result == .Publish || result == .Duplicate do s.draft = {}
 	return result
 }
 
 @(private = "file")
+ees_relay_commit :: proc(s: ^Ees_Relay_State, db: rawptr, op: Ees_Relay_Transaction, key: hook.Replay_Key,
+	changed: bool) -> (committed, acknowledged: bool) {
+	when ODIN_TEST {
+		fault := &s.test.commit
+		targeted := changed && fault.op == op && fault.key == key && fault.hits == 0
+		if targeted && fault.cut == .Old {
+			fault.hits += 1
+			return false, false
+		}
+	}
+	if relay_exec(db, "COMMIT") != 0 do return false, false
+	when ODIN_TEST {
+		if targeted && fault.cut == .New {
+			fault.hits += 1
+			return true, false
+		}
+	}
+	return true, true
+}
+
+@(private = "file")
 ees_relay_settled :: proc(state: rawptr, position: evs.Remote_Position) -> bool {
-	if state == nil || !ees_relay_current(state) do return false
+	if state == nil do return false
 	s := (^Ees_Relay_State)(state)
+	when ODIN_TEST {s.test.settled_calls += 1}
+	if !ees_relay_current(state) do return false
 	if s.options.descriptor.operation == .Relay_Stream do return true
 	if !ees_checkpoint_current(s.options.store) do return false
 	db := ees_relay_db_open(s)
-	if db == nil do return false
-	ok := relay_exec(db, "BEGIN IMMEDIATE") == 0 && relay_db_authorized(s, db)
+	if db == nil {
+		s.needs_reopen = true
+		return false
+	}
+	begun := relay_exec(db, "BEGIN IMMEDIATE") == 0
+	ok := begun && relay_db_authorized(s, db)
+	removed, unconfirmed: bool
+	key: hook.Replay_Key
 	if ok {
 		pending, found, valid := ees_relay_read_pending(s, db, s.a)
 		defer ees_relay_pending_free(&pending, s.a)
 		ok = valid
 		if valid && found {
-			ok = s.options.store.state_info.st_ino != 0 &&
-			     position == (evs.Remote_Position{pending.prior.batch+1, pending.token}) &&
-			     relay_exec(db, "DELETE FROM pending WHERE slot=1") == 0
+			ok = s.options.store.state_info.st_ino != 0 && position == (evs.Remote_Position{pending.prior.batch+1, pending.token})
+			if ok {
+				ok = relay_exec(db, "DELETE FROM pending WHERE slot=1") == 0
+				removed, unconfirmed, key = ok, !ok, pending.key
+			}
 		}
 	}
-	if ok do ok = ees_relay_current(s) && ees_checkpoint_current(s.options.store) && relay_exec(db, "COMMIT") == 0
-	if relay_sql_autocommit(db) == 0 && relay_exec(db, "ROLLBACK") != 0 do ok = false
-	return relay_sql_close(db) == 0 && ok && ees_relay_current(s) && rd_sync(s.options.store.dir)
-}
-
-when ODIN_TEST {
-	@(private)
-	ees_relay_test_seed_quota :: proc(state: rawptr, expire: bool) -> bool {
-		db := ees_relay_db_open((^Ees_Relay_State)(state))
-		if db == nil do return false
-		sql := cstring("UPDATE replay SET expires=1 WHERE key LIKE 'seed-%'")
-		if !expire {
-			sql = "WITH RECURSIVE seed(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seed WHERE n<100000) INSERT INTO replay SELECT 'seed-'||n,printf('%064d',n),printf('%064d',n),9223372036854775807 FROM seed"
-		}
-		ok := relay_exec(db, sql) == 0
-		return relay_sql_close(db) == 0 && ok
+	if ok && ees_relay_current(s) && ees_checkpoint_current(s.options.store) {
+		committed, acknowledged := ees_relay_commit(s, db, .Settled, key, removed)
+		if committed && removed do s.recovered_promotion = false
+		unconfirmed = !acknowledged
+	} else {
+		ok = false
 	}
-
-	@(private)
-	ees_relay_test_replay_count_is :: proc(state: rawptr, count: i64) -> bool {
-		db := ees_relay_db_open((^Ees_Relay_State)(state))
-		if db == nil do return false
-		ok := relay_expect_int(db, "SELECT count(*) FROM replay", count)
-		return relay_sql_close(db) == 0 && ok
-	}
+	if relay_sql_autocommit(db) == 0 && relay_exec(db, "ROLLBACK") != 0 do unconfirmed = true
+	if relay_sql_close(db) != 0 do unconfirmed = true
+	if ok && !unconfirmed && (!ees_relay_current(s) || !rd_sync(s.options.store.dir)) do unconfirmed = true
+	s.needs_reopen = unconfirmed || !begun
+	return ok && !s.needs_reopen
 }

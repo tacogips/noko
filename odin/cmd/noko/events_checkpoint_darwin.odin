@@ -3,9 +3,11 @@ package main
 
 import "core:crypto"
 import "core:mem"
+import "core:mem/virtual"
 import "core:sys/posix"
 import "core:time"
 import evs "../../eventsserve"
+import tr "../../connectors/transport"
 
 EES_SOURCE_STATE_MAX :: 24 * 1024 * 1024
 EES_SOURCE_BYTES_MAX :: 96 * 1024 * 1024
@@ -39,6 +41,44 @@ Ees_Source_Store :: struct {
 	binding: evs.Digest,
 	remote: bool,
 	operation: evs.Remote_Operation,
+	publication_failed: bool, // old cache is unusable until the store is reopened
+	test_publication: Ees_Publication_Test,
+}
+
+Ees_Relay_Options :: struct {
+	descriptor: evs.Remote_Descriptor,
+	binding: evs.Digest, // full owner/checkpoint binding
+	instance: string, // registered instance, chosen by the owner
+	base_fd: i32, // borrowed verified BASE
+	store: ^Ees_Source_Store, // borrowed locked source slot, stable through close
+	existing_position: bool, // a checkpoint (pending or settled) already exists
+	test: ^tr.Test_Setup, // consulted only in test builds
+	test_deadline: ^bool, // borrowed through close and read between exchanges
+	test_seconds: ^i64, // borrowed through close and set between synchronous calls
+}
+
+Ees_Publication_Op :: enum u8 { Checkpoint, Arm, Candidate, Seen_Leaf, Seen_Resync, Seen_Index, Promotion }
+Ees_Publication_Cut :: enum u8 { None, Old, New }
+
+when ODIN_TEST {
+	Ees_Publication_Test :: struct {
+		op: Ees_Publication_Op,
+		key: [64]u8,
+		cut: Ees_Publication_Cut,
+		hits: int,
+	}
+} else {
+	Ees_Publication_Test :: struct {}
+}
+
+ees_publication_cut :: proc(fault: ^Ees_Publication_Test, op: Ees_Publication_Op, key: string, cut: Ees_Publication_Cut) -> bool {
+	when ODIN_TEST {
+		if fault != nil && fault.hits == 0 && fault.op == op && string(fault.key[:]) == key && fault.cut == cut {
+			fault.hits += 1
+			return true
+		}
+	}
+	return false
 }
 
 @(private = "file")
@@ -77,6 +117,7 @@ ees_position_read :: proc(d: ^evs.Doc, at: int) -> (p: Ees_Position, ok: bool) {
 // A new state has no committed observations. The checksum covers the exact
 // bytes following it; version and binding are checked before recovery.
 ees_checkpoint :: proc(s: ^Ees_Source_Store, a: mem.Allocator) -> (cp: Ees_Checkpoint, ok: bool) {
+	if s.publication_failed do return {}, false
 	if s.data == nil do return {}, true
 	if len(s.data) <= 65 || s.data[64] != '\n' do return
 	body := s.data[65:]
@@ -194,6 +235,7 @@ ees_checkpoint_wire :: proc(s: ^Ees_Source_Store, cp: Ees_Checkpoint, a: mem.All
 }
 
 ees_checkpoint_current :: proc(store: ^Ees_Source_Store) -> bool {
+	if store.publication_failed do return false
 	if store.lock < 0 do return true
 	if !ees_file_stable(store.dir, cstring(&store.lock_name[0]), store.lock, store.lock_info) do return false
 	state: posix.stat_t
@@ -203,7 +245,22 @@ ees_checkpoint_current :: proc(store: ^Ees_Source_Store) -> bool {
 		(!store.remote || ees_remote_private_named(store.dir, cstring(&store.key[0])))
 }
 
-ees_checkpoint_save :: proc(host: ^Ees_Sources, store: ^Ees_Source_Store, cp: Ees_Checkpoint, a: mem.Allocator) -> bool {
+// Read independently of the owner's cached page. The decoded result borrows
+// the caller's arena. A changed snapshot cannot supply authority to this owner.
+ees_checkpoint_disk :: proc(store: ^Ees_Source_Store, a: mem.Allocator) -> (cp: Ees_Checkpoint, ok: bool) {
+	if store.lock < 0 || !ees_checkpoint_current(store) do return {}, false
+	if store.data == nil do return {}, true
+	name := cstring(&store.key[0])
+	fd := i32(posix.openat(posix.FD(store.dir), name, EES_SOURCE_FLAGS, {}))
+	wire := ees_read_stable_config(store.dir, fd, name, EES_SOURCE_STATE_MAX, a) or_return
+	if string(wire) != string(store.data) || !ees_checkpoint_current(store) do return {}, false
+	snapshot := Ees_Source_Store{data = wire, binding = store.binding, remote = store.remote, operation = store.operation}
+	return ees_checkpoint(&snapshot, a)
+}
+
+ees_checkpoint_save :: proc(host: ^Ees_Sources, store: ^Ees_Source_Store, cp: Ees_Checkpoint, a: mem.Allocator,
+	op: Ees_Publication_Op = .Checkpoint) -> bool {
+	if store.publication_failed do return false
 	wire := ees_checkpoint_wire(store, cp, a) or_return
 	if len(wire) > EES_SOURCE_BYTES_MAX - (host.bytes - len(store.data)) do return false
 	saved, err := make([]u8, len(wire), host.allocator)
@@ -211,7 +268,15 @@ ees_checkpoint_save :: proc(host: ^Ees_Sources, store: ^Ees_Source_Store, cp: Ee
 	published := false
 	defer if !published do delete(saved, host.allocator)
 	copy(saved, wire)
-	if !host.read_only && (!ees_checkpoint_current(store) || !ees_checkpoint_write(store, saved)) do return false
+	if !host.read_only {
+		if !ees_checkpoint_current(store) do return false
+		info: posix.stat_t
+		if !ees_state_publish(store.dir, cstring(&store.key[0]), saved, &info, op, &store.test_publication) {
+			store.publication_failed = true
+			return false
+		}
+		store.state_info = info
+	}
 	host.bytes += len(saved) - len(store.data)
 	delete(store.data, host.allocator)
 	store.data = saved
@@ -219,14 +284,10 @@ ees_checkpoint_save :: proc(host: ^Ees_Sources, store: ^Ees_Source_Store, cp: Ee
 	return true
 }
 
-@(private = "file")
-ees_checkpoint_write :: proc(store: ^Ees_Source_Store, data: []u8) -> bool {
-	return ees_state_publish(store.dir, cstring(&store.key[0]), data, &store.state_info)
-}
-
 // Caller holds the source reservation. The named generation is checked and
 // the containing directory is synced before the owner can use the new state.
-ees_state_publish :: proc(dir_fd: i32, key: cstring, data: []u8, info: ^posix.stat_t) -> bool {
+ees_state_publish :: proc(dir_fd: i32, key: cstring, data: []u8, info: ^posix.stat_t,
+	op: Ees_Publication_Op = .Checkpoint, fault: ^Ees_Publication_Test = nil) -> bool {
 	random: [16]u8
 	crypto.rand_bytes(random[:])
 	digest := evs.digest_text(evs.digest_bytes(random[:]))
@@ -239,10 +300,11 @@ ees_state_publish :: proc(dir_fd: i32, key: cstring, data: []u8, info: ^posix.st
 	if fd < 0 do return false
 	written := rd_write(i32(fd), data) && rd_sync(i32(fd))
 	closed := posix.close(fd) == .OK
-	if !written || !closed || posix.renameat(dir, tmp, dir, key) != .OK {
+	if !written || !closed || ees_publication_cut(fault, op, string(key), .Old) || posix.renameat(dir, tmp, dir, key) != .OK {
 		_ = posix.unlinkat(dir, tmp, {})
 		return false
 	}
+	if ees_publication_cut(fault, op, string(key), .New) do return false
 	return posix.fstatat(dir, key, info, {.SYMLINK_NOFOLLOW}) == .OK && rd_sync(dir_fd)
 }
 
@@ -265,7 +327,11 @@ ees_checkpoint_open :: proc(host: ^Ees_Sources, source: ^Ees_Reader, a: mem.Allo
 	}
 	name := cstring(&store.key[0])
 	fd := i32(posix.openat(dir, name, {.NOFOLLOW, .NONBLOCK, .CLOEXEC, .NOCTTY}, {}))
-	if fd < 0 do return posix.errno() == .ENOENT
+	if fd < 0 {
+		if posix.errno() != .ENOENT do return false
+		store.publication_failed = false
+		return true
+	}
 	if posix.fstat(posix.FD(fd), &store.state_info) != .OK || (store.remote && !ees_remote_no_acl(fd)) {
 		_ = posix.close(posix.FD(fd))
 		return false
@@ -279,7 +345,9 @@ ees_checkpoint_open :: proc(host: ^Ees_Sources, source: ^Ees_Reader, a: mem.Allo
 	copy(data, wire)
 	store.data = data
 	host.bytes += len(wire)
+	store.publication_failed = false
 	_, valid := ees_checkpoint(store, a)
+	store.publication_failed = !valid
 	return valid
 }
 
@@ -418,9 +486,18 @@ ees_remote_verify_recovery :: proc(host: ^Ees_Sources, reader: ^Ees_Reader, cp: 
 	}
 	r.attempt += 1
 	request := ees_remote_request(host, reader, cp, a)
-	page := r.driver.recover(r.state, request)
+	page := ees_remote_recover_owner(host, reader, request)
+	ees_remote_verify_recovered(host, reader, cp, request, page, a)
+}
+
+// The supplied observation is the one returned by recover. The checkpoint
+// holds the trusted ordered page, independent of that observation.
+ees_remote_verify_recovered :: proc(host: ^Ees_Sources, reader: ^Ees_Reader, cp: ^Ees_Checkpoint,
+	request: evs.Remote_Request, page: evs.Remote_Observation, a: mem.Allocator) {
+	r := &reader.remote
 	if !ees_remote_controls_current(host, reader, a) do return
-	if page.ticket != request.ticket {
+	if cp.batch == "" || !ees_remote_owner_ticket(host, reader, request.ticket, page.ticket, &cp.batch) ||
+	   request.ticket.predecessor != cp.remote_position {
 		ees_source_disable(reader)
 		return
 	}
@@ -428,15 +505,82 @@ ees_remote_verify_recovery :: proc(host: ^Ees_Sources, reader: ^Ees_Reader, cp: 
 		reader.due, r.wait = time.tick_now(), time.Second
 		return
 	}
-	if page.result != .Page || page.token != cp.remote_candidate.token || len(page.events) != len(cp.events) {
+	if !ees_remote_exact_page(page, cp.remote_candidate.token, cp.events[:], cp.routes) {
 		ees_source_disable(reader)
 		return
 	}
-	for e, i in page.events {
-		if e.envelope != cp.events[i] || e.route != cp.routes[i] {
-			ees_source_disable(reader)
-			return
-		}
-	}
 	r.recovered = true
+}
+
+// Check the unchanged request before using a returned observation or invoking
+// a destructive driver operation. The predecessor comes from the locked file.
+ees_remote_owner_ticket :: proc(host: ^Ees_Sources, reader: ^Ees_Reader, request, returned: evs.Remote_Ticket,
+	batch: ^string = nil) -> bool {
+	if reader.disabled || request != returned || request.binding != reader.store.binding ||
+	   request.generation == 0 || request.attempt == 0 ||
+	   request.generation != host.remote.generation || request.attempt != reader.remote.attempt {
+		return false
+	}
+	scratch: virtual.Arena
+	if virtual.arena_init_growing(&scratch) != nil do return false
+	defer virtual.arena_destroy(&scratch)
+	disk, ok := ees_checkpoint_disk(&reader.store, virtual.arena_allocator(&scratch))
+	return ok && request.predecessor == disk.remote_position && (batch == nil || batch^ == disk.batch)
+}
+
+ees_remote_recover_owner :: proc(host: ^Ees_Sources, reader: ^Ees_Reader, request: evs.Remote_Request) -> evs.Remote_Observation {
+	if !ees_remote_controls_current(host, reader, request.allocator) ||
+	   !ees_remote_owner_ticket(host, reader, request.ticket, request.ticket) || reader.remote.driver.recover == nil {
+		return {ticket = request.ticket, result = .Invalid}
+	}
+	return reader.remote.driver.recover(request.state, request)
+}
+
+ees_relay_prepare_owner :: proc(host: ^Ees_Sources, reader: ^Ees_Reader, request: evs.Remote_Request,
+	observation: evs.Remote_Observation) -> Ees_Relay_Prepare {
+	if request.state != reader.remote.state || !ees_remote_owner_ticket(host, reader, request.ticket, observation.ticket) ||
+	   !ees_remote_recheck(host, reader, request.allocator) {
+		return .Denied
+	}
+	return ees_relay_prepare(request.state, request, observation)
+}
+
+// The raw driver reports the retained handoff. An owner request that does
+// not match the disk predecessor can observe absence only.
+ees_relay_recover_owner :: proc(host: ^Ees_Sources, reader: ^Ees_Reader, request: evs.Remote_Request) -> evs.Remote_Observation {
+	if request.state == nil || request.descriptor.operation != .Relay_Verify ||
+	   (^Ees_Relay_State)(request.state).options.store != &reader.store ||
+	   !ees_remote_controls_current(host, reader, request.allocator) ||
+	   request.ticket.generation == 0 || request.ticket.attempt == 0 ||
+	   request.ticket.binding != reader.store.binding || request.ticket.generation != host.remote.generation ||
+	   request.ticket.attempt != reader.remote.attempt {
+		return {ticket = request.ticket, result = .Invalid}
+	}
+	current := ees_remote_owner_ticket(host, reader, request.ticket, request.ticket)
+	return ees_relay_recover_at(request.state, request, current)
+}
+
+// Stage the exact observation returned by recovery against independently held
+// page evidence. The caller can publish only after this checked boundary.
+ees_remote_candidate_from_recovery :: proc(host: ^Ees_Sources, reader: ^Ees_Reader, cp: ^Ees_Checkpoint,
+	request: evs.Remote_Request, page: evs.Remote_Observation, expected_token: string,
+	expected_events: []string, expected_routes: []evs.Remote_Route, a: mem.Allocator) -> bool {
+	if !ees_remote_recheck(host, reader, a) do return false
+	staged := cp^
+	if cp.batch != "" || !ees_remote_owner_ticket(host, reader, request.ticket, page.ticket, &cp.batch) ||
+	   request.ticket.predecessor != cp.remote_position || !ees_remote_exact_page(page, expected_token, expected_events, expected_routes) ||
+	   !ees_remote_candidate(host, reader, &staged, page, a, false) {
+		ees_source_disable(reader)
+		return false
+	}
+	cp^ = staged
+	return true
+}
+
+ees_remote_exact_page :: proc(page: evs.Remote_Observation, token: string, events: []string, routes: []evs.Remote_Route) -> bool {
+	if page.result != .Page || page.token != token || len(page.events) != len(events) || len(events) != len(routes) do return false
+	for event, i in page.events {
+		if event.envelope != events[i] || event.route != routes[i] do return false
+	}
+	return true
 }

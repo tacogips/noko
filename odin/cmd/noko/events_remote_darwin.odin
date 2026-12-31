@@ -272,6 +272,13 @@ ees_remote_binding :: proc(host: ^Ees_Sources, r: ^Ees_Remote_Reader) -> evs.Dig
 		b.cursor, d.fetch_uuid, evs.REMOTE_OPERATIONS[d.operation], d.scope, d.frame_authority})
 }
 
+// Include this digest in the relay tuple when computing the remote owner
+// binding. The registration's exact file hash is a separate pin.
+ees_relay_registration_id :: proc(instance: string, d: evs.Remote_Descriptor) -> evs.Digest {
+	return evs.digest_fields({"noko.webhooky.registration.v1", instance, d.binding.id, d.binding.account,
+		d.binding.endpoint, d.fetch_uuid, "webhooky", "relay", d.scope, d.frame_authority})
+}
+
 @(private = "file")
 ees_remote_overlapping_principal :: proc(a, b: ^Ees_Remote_Reader) -> bool {
 	if a.descriptor.binding.account != b.descriptor.binding.account {
@@ -809,9 +816,9 @@ ees_remote_pass :: proc(server: ^Ees_Server, reader: ^Ees_Reader, cp: ^Ees_Check
 		}
 		r.attempt += 1
 		request := ees_remote_request(host, reader, cp, a)
-		result := r.driver.recover(r.state, request)
+		result := ees_remote_recover_owner(host, reader, request)
 		if !ees_remote_accept(server, reader, cp, result, request.ticket, a) do return
-		r.recovered = result.result == .Idle || result.result == .Page
+		r.recovered = !reader.disabled && (result.result == .Idle || result.result == .Page)
 		return
 	}
 	if ees_remote_ready_for_poll(host, reader, cp) && ees_remote_controls_current(host, reader, a) &&
@@ -882,8 +889,7 @@ ees_remote_accept :: proc(server: ^Ees_Server, reader: ^Ees_Reader, cp: ^Ees_Che
 		ees_source_disable(reader)
 		return true
 	}
-	if ticket != result.ticket || ticket.binding != reader.store.binding || ticket.generation != host.remote.generation ||
-	   ticket.attempt != r.attempt || ticket.predecessor != cp.remote_position {
+	if !ees_remote_owner_ticket(host, reader, ticket, result.ticket) || ticket.predecessor != cp.remote_position {
 		ees_source_disable(reader)
 		return true
 	}
@@ -932,7 +938,7 @@ ees_remote_accept :: proc(server: ^Ees_Server, reader: ^Ees_Reader, cp: ^Ees_Che
 				}
 			}
 			if !ees_remote_recheck(host, reader, a) do return false
-			if !ees_checkpoint_save(host, &reader.store, cp^, a) do ees_source_disable(reader)
+			if !ees_source_save(host, reader, cp^, a, .Candidate) do ees_source_disable(reader)
 			reader.due, r.wait = {}, 0
 		case: ees_source_disable(reader)
 		}
@@ -942,7 +948,7 @@ ees_remote_accept :: proc(server: ^Ees_Server, reader: ^Ees_Reader, cp: ^Ees_Che
 	return true
 }
 
-@(private = "file")
+@(private)
 ees_remote_candidate :: proc(host: ^Ees_Sources, reader: ^Ees_Reader, cp: ^Ees_Checkpoint, result: evs.Remote_Observation,
 	a: mem.Allocator, unchanged: bool) -> bool {
 	op := reader.remote.descriptor.operation

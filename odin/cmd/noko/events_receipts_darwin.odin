@@ -103,6 +103,18 @@ Ees_Faults :: struct {
 	spawned:     int, // agent spawns attempted
 }
 
+when ODIN_TEST {
+	Ees_Projection_Test :: struct {
+		receipt_id: string, // borrowed from the fixture through projection
+		sync: Ees_Projection_Sync,
+		hits: int,
+	}
+} else {
+	Ees_Projection_Test :: struct {}
+}
+
+Ees_Projection_Sync :: enum u8 { None, Reuse_Log, Directory }
+
 // The result of one append.
 Ees_Append :: enum u8 {
 	Ok,
@@ -189,6 +201,7 @@ Ees_Log :: struct {
 	physical: [dynamic]int, // receipt index for each ordinary key
 	snapshot: posix.stat_t,
 	fault:    ^Ees_Faults,
+	test_projection: Ees_Projection_Test,
 }
 
 ees_log_close :: proc(log: ^Ees_Log) -> bool {
@@ -373,7 +386,19 @@ ees_log_put :: proc(log: ^Ees_Log, data: []u8) -> (int, posix.Errno) {
 	return int(n), posix.errno() if n < 0 else .NONE
 }
 
-ees_log_sync :: proc(log: ^Ees_Log) -> bool {
+ees_reply_projection_cut :: proc(log: ^Ees_Log, receipt_id: string, sync: Ees_Projection_Sync) -> bool {
+	when ODIN_TEST {
+		fault := &log.test_projection
+		if sync != .None && fault.hits == 0 && fault.receipt_id == receipt_id && fault.sync == sync {
+			fault.hits += 1
+			return true
+		}
+	}
+	return false
+}
+
+ees_log_sync :: proc(log: ^Ees_Log, projection: Ees_Projection_Sync = .None, receipt_id := "") -> bool {
+	if ees_reply_projection_cut(log, receipt_id, projection) do return false
 	f := log.fault
 	if f != nil && f.sync && f.appends == f.fail_append {
 		f.failed_syncs += 1

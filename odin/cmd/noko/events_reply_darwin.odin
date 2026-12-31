@@ -599,11 +599,17 @@ ees_reply_write_projection :: proc(job: ^Ees_Reply_Run, id: rh.Inbound_ID, a: me
 	prior, recorded, valid := ees_reply_prior(log, r)
 	if !valid do return {}, .Unrecorded
 	if recorded {
-		if log.needs_lf || prior.detail != r.detail || !ees_log_sync(log) do return {}, .Unrecorded
+		if log.needs_lf || prior.detail != r.detail || !ees_log_sync(log, .Reuse_Log, r.receipt_id) {
+			return {}, .Unrecorded
+		}
 	} else if appended := ees_log_append(log, job.guard, r); appended != .Ok {
 		return {}, ees_unsettled(appended, false)
 	}
-	if !ees_log_refresh(log, run.config.root_fd) || !rd_sync(run.config.root_fd) || !ees_log_close(log) do return {}, .Uncertain
+	if !ees_log_refresh(log, run.config.root_fd) ||
+	   ees_reply_projection_cut(log, r.receipt_id, .Directory) ||
+	   !rd_sync(run.config.root_fd) || !ees_log_close(log) {
+		return {}, .Uncertain
+	}
 	ees_reply_test_cut("projected")
 	return r, .Ok
 }

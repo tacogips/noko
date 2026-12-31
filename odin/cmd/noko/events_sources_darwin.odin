@@ -469,7 +469,7 @@ ees_source_mark :: proc(run: ^Ees_Run, id: string, mark: bool, a: mem.Allocator)
 	offer := run.source_offer
 	if offer == nil do return true
 	offer.cp.marker = id if mark else ""
-	return ees_checkpoint_save(offer.host, &offer.reader.store, offer.cp^, a)
+	return ees_source_save(offer.host, offer.reader, offer.cp^, a)
 }
 
 ees_source_preflight :: proc(run: ^Ees_Run, log: ^Ees_Log, rules: []Ees_Rule, d: ^evs.Doc, envelope: evs.Envelope, a: mem.Allocator) -> Ees_Done {
@@ -630,7 +630,9 @@ ees_sources_fence :: proc(host: ^Ees_Sources) {
 }
 
 ees_source_disable :: proc(reader: ^Ees_Reader) {
+	if reader.disabled do return
 	reader.disabled = true
+	reader.remote.recovered = false
 	ees_remote_cancel(&reader.remote)
 	ees_watch_close(&reader.watch)
 	ees_recording_close(&reader.recording)
@@ -638,12 +640,29 @@ ees_source_disable :: proc(reader: ^Ees_Reader) {
 		"noko: events serve: offline source suspended\n")
 }
 
+ees_source_save :: proc(host: ^Ees_Sources, reader: ^Ees_Reader, cp: Ees_Checkpoint, a: mem.Allocator,
+	op: Ees_Publication_Op = .Checkpoint) -> bool {
+	if reader.disabled do return false
+	if ees_checkpoint_save(host, &reader.store, cp, a, op) do return true
+	if reader.store.publication_failed do ees_source_publication_failed(reader)
+	return false
+}
+
+ees_source_publication_failed :: proc(reader: ^Ees_Reader) {
+	reader.store.publication_failed = true
+	delete(reader.remote.seen)
+	reader.remote.seen = nil
+	ees_source_disable(reader)
+}
+
 ees_source_advance :: proc(host: ^Ees_Sources, reader: ^Ees_Reader, cp: ^Ees_Checkpoint, a: mem.Allocator) -> bool {
 	state := cp^
+	op := Ees_Publication_Op.Checkpoint
 	if evs.source_commit_allowed(len(cp.events) - cp.head, cp.marker != "") {
 		state = {position = cp.candidate}
 		if reader.mode == .Watch do reader.due = time.tick_now()
 		if reader.mode == .Remote {
+			op = .Promotion
 			state.remote_position = cp.remote_candidate
 			state.seen_count = cp.seen_count
 			state.seen_chain, state.seen_key = cp.seen_chain, cp.seen_key
@@ -653,9 +672,11 @@ ees_source_advance :: proc(host: ^Ees_Sources, reader: ^Ees_Reader, cp: ^Ees_Che
 				reader.due, reader.remote.wait = time.tick_now(), time.Second
 			}
 		}
+	} else if reader.mode == .Remote {
+		op = .Seen_Index
 	}
 	if reader.mode == .Remote && !ees_remote_recheck(host, reader, a) do return false
-	if !ees_checkpoint_save(host, &reader.store, state, a) do return false
+	if !ees_source_save(host, reader, state, a, op) do return false
 	if reader.mode == .Remote && state.batch == "" && reader.remote.driver.settled != nil {
 		return reader.remote.driver.settled(reader.remote.state, state.remote_position)
 	}
