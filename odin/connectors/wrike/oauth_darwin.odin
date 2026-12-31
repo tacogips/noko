@@ -201,7 +201,7 @@ callback :: proc(head, want: string, code: []u8) -> (string, Login_Result) {
 form_post :: proc(env: ^Env, host: string, form: ^wire.Buffer, allowed: type_of(transport.Request{}.admission)) ->
 	(transport.Response, transport.Failure) {
 	bad := transport.Failure{code = .Invalid_Request}
-	if form.failed || !active(env) || !spec.host_valid(host) {return {}, bad}
+	if form.failed || allowed.allowed == nil || !allowed.allowed(allowed.ctx) || !spec.host_valid(host) {return {}, bad}
 	url, err := strings.concatenate({"https://", host, "/oauth2/token"}, context.temp_allocator)
 	if err != nil {return {}, bad}
 	hosts := [1]string{host}
@@ -312,7 +312,7 @@ Refresh_Context :: struct {env: ^Env, binding: ^Binding}
 @(private)
 refresh_active :: proc(ctx: rawptr) -> bool {
 	r := (^Refresh_Context)(ctx)
-	return active(r.env)
+	return locked_active(r.env)
 }
 
 @(private)

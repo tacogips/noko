@@ -16,6 +16,7 @@ Query :: struct {
 	document, operation, variables, tenant: string,
 	grants: [spec.ID]bool,
 	single: bool,
+	max_result: int,
 	ctx: rawptr,
 	authorize: Authorize,
 	resolve: Resolve,
@@ -157,6 +158,7 @@ execute :: proc(q: ^Query, allocator := context.allocator) -> ([]u8, bool) {
 	limits.body_bytes, limits.document_bytes = 8 * spec.MAX_DOCUMENT, spec.MAX_DOCUMENT
 	limits.depth, limits.root_fields = 8, 1 if q.single else 10
 	limits.response_bytes = spec.MAX_BODY
+	if q.max_result > 0 {limits.response_bytes = min(q.max_result, limits.response_bytes)}
 	server, mount_error := gql.mount({types = types[:], queries = query_roots[:]}, authorize_query, &w, limits)
 	if mount_error != .None {return nil, false}
 	answer, executed := gql.execute_json(&server, nil, body, limits, allocator)
@@ -231,4 +233,21 @@ direct :: proc(r: Request, selection: string, allocator: mem.Allocator) -> (docu
 	}
 	wire.put(&vars, "}")
 	return doc, string(vars.data[:]), !vars.failed
+}
+
+// Shape validation uses the same closed interpreter as execution, without
+// supplying a resolver or opening an account.
+validate :: proc(q: Query, sink_grant: string, allocator := context.allocator) -> bool {
+	found: bool
+	probe := q
+	probe.tenant = "tenant"
+	probe.ctx = &found
+	probe.resolve = nil
+	probe.authorize = proc(ctx: rawptr, request: Request) -> bool {
+		if request.op != .Attachments_Download {return true}
+		(^bool)(ctx)^ = true
+		return spec.safe_path(request.destination)
+	}
+	_, ok := execute(&probe, allocator)
+	return ok && found == (sink_grant != "")
 }

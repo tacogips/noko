@@ -25,22 +25,14 @@ Query_Context :: struct {env: ^Env, binding: ^Binding, options: Query_Options, p
 
 // Validate syntax, shape, operands and grants before opening the account.
 validate_query :: proc(o: Query_Options) -> bool {
-	found: bool
-	q := reader.Query{
+	return reader.validate({
 		document = o.document, operation = o.operation, variables = o.variables,
-		grants = o.grants, single = o.single, tenant = "tenant",
-		ctx = &found,
-		authorize = proc(ctx: rawptr, r: reader.Request) -> bool {
-			if r.op == .Attachments_Download {(^bool)(ctx)^ = true}
-			return r.op != .Attachments_Download || safe_path(r.destination)
-		},
-	}
-	_, ok := reader.execute(&q)
-	return ok && found == (o.sink_grant != "")
+		grants = o.grants, single = o.single,
+	}, o.sink_grant)
 }
 
 query :: proc(env: ^Env, b: ^Binding, options: Query_Options,
-              allocator := context.allocator) -> ([]u8, Read_Result) {
+              allocator := context.allocator, max_result := 0) -> ([]u8, Read_Result) {
 	if b == nil {return nil, .Unavailable}
 	scratch: mem.Dynamic_Arena
 	mem.dynamic_arena_init(&scratch)
@@ -51,11 +43,12 @@ query :: proc(env: ^Env, b: ^Binding, options: Query_Options,
 	job := Query_Context{env, &current, options, .Unavailable}
 	q := reader.Query{
 		document = options.document, operation = options.operation, variables = options.variables,
-		tenant = current.policy.subject, grants = options.grants, single = options.single,
+		tenant = current.policy.subject, grants = options.grants, single = options.single, max_result = max_result,
 		ctx = &job, authorize = query_authorize, resolve = query_resolve,
 	}
 	answer, ok := reader.execute(&q, allocator)
 	if !ok || !live(env, &current) {
+		if len(answer) > 0 {mem.zero_explicit(raw_data(answer), len(answer))}
 		delete(answer, allocator)
 		return nil, job.publication
 	}

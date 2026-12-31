@@ -5,8 +5,7 @@ import "core:crypto/hash"
 import "core:crypto/hmac"
 import "core:mem"
 import auth "../auth"
-import "admin"
-import "reader"
+import "operands"
 import "spec"
 import "writer"
 
@@ -25,7 +24,7 @@ Workflow_Dispatch :: struct {
 	step, serial: u32,
 }
 
-Effect :: union {writer.Change, admin.Group_Removal}
+Effect :: operands.Effect
 
 Mutation :: struct {
 	account, host: string,
@@ -59,41 +58,15 @@ Receipt :: struct {
 
 @(private)
 Effect_Request :: struct {
-	op: spec.ID,
-	target: spec.Target,
-	path, body, correlation: string,
-	facts: writer.Facts,
-	lookup: reader.Request,
+	using request: operands.Effect_Request,
 	max_bytes: int,
 }
 
 @(private)
 build_effect :: proc(m: ^Mutation, a: mem.Allocator) -> (Effect_Request, bool) {
-	if m == nil || !spec.account_name(m.account) ||
-	   m.host != "" && !spec.host_valid(m.host) || !preview_valid(m.workflow) {
-		return {}, false
-	}
-	switch e in m.effect {
-	case writer.Change:
-		w, ok := writer.build(e, a)
-		if !ok {return {}, false}
-		result := Effect_Request{e.op, e.target, w.path, w.body, e.correlation, w.facts, {}, 0}
-		if m.reader_account != "" {
-			get, allowed := lookup_request(e.op, e.target)
-			if !allowed || m.reader_grant != get.op || !spec.account_name(m.reader_account) ||
-			   m.reader_account == m.account || !writer.valid_correlation(e.correlation) {
-				return {}, false
-			}
-			result.lookup = get
-		} else if m.reader_grant != .Invalid {return {}, false}
-		return result, true
-	case admin.Group_Removal:
-		path, ok := admin.build(e, a)
-		if !ok || m.reader_account != "" || m.reader_grant != .Invalid {return {}, false}
-		return {op = .Groups_Delete, target = {.Group, e.group}, path = path}, true
-	case: return {}, false
-	}
-	return {}, false
+	if m == nil || m.host != "" && !spec.host_valid(m.host) || !preview_valid(m.workflow) {return {}, false}
+	request, ok := operands.build_effect(m.effect, m.account, m.reader_account, m.reader_grant, a)
+	return {request, 0}, ok
 }
 
 mutation_valid :: proc(m: ^Mutation, scratch: mem.Allocator) -> bool {

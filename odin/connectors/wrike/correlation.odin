@@ -5,23 +5,12 @@ import "core:encoding/json"
 import "core:mem"
 import "core:strings"
 import "reader"
+import "operands"
 import "spec"
 import "wire"
 import "writer"
 
-// The exact independently granted route required for an uncertain effect.
-lookup_request :: proc(op: spec.ID, target: spec.Target) -> (reader.Request, bool) {
-	read: spec.ID
-	#partial switch op {
-	case .Tasks_Create: read = .Tasks_List
-	case .Tasks_Update: read = .Tasks_Get
-	case .Folders_Create: read = .Folders_List
-	case .Folders_Update: read = .Folders_Get
-	case: return {}, false
-	}
-	r := reader.Request{op = read, target = target}
-	return r, reader.valid(r)
-}
+lookup_request :: operands.lookup_request
 
 @(private)
 Lookup :: struct {

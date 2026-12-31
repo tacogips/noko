@@ -19,6 +19,9 @@ Env :: struct {
 	test: ^transport.Test_Setup,
 	live_ctx: rawptr,
 	live: proc(rawptr) -> bool,
+	// Called with the credential lock held. Must never inspect credentials.
+	locked_live: proc(rawptr) -> bool,
+	fixture_cut: proc(string),
 	now: proc(rawptr) -> i64,
 	now_ctx: rawptr,
 }
@@ -36,12 +39,23 @@ unix_now :: proc(env: ^Env) -> i64 {
 	return env.now(env.now_ctx) if env.now != nil else time.time_to_unix(time.now())
 }
 
-active :: proc(env: ^Env) -> bool {
+@(private)
+environment_active :: proc(env: ^Env) -> bool {
 	if env == nil || env.store == nil || transport.cancelled(env.cancel) ||
-	   time.tick_diff(time.tick_now(), env.deadline) <= 0 ||
-	   env.live != nil && !env.live(env.live_ctx) {return false}
+	   time.tick_diff(time.tick_now(), env.deadline) <= 0 {return false}
 	owner, ok := owner_of(env.root)
 	return ok && owner == env.owner
+}
+
+active :: proc(env: ^Env) -> bool {
+	return environment_active(env) && (env.live == nil || env.live(env.live_ctx))
+}
+
+@(private)
+locked_active :: proc(env: ^Env) -> bool {
+	if !environment_active(env) {return false}
+	if env.locked_live != nil {return env.locked_live(env.live_ctx)}
+	return env.live == nil || env.live(env.live_ctx)
 }
 
 inspect :: proc(env: ^Env, account, host: string, allocator: mem.Allocator) -> (Binding, auth.State, auth.Status) {

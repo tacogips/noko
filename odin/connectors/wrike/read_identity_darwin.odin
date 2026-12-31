@@ -11,6 +11,11 @@ import "spec"
 read_identity :: proc(env: ^Env, account, host: string, r: reader.Request, select, sink_grant: string,
                       a: mem.Allocator) -> (Digest, bool) {
 	if !reader.valid(r) || !spec.account_name(account) {return {}, false}
+	document, variables, built := reader.direct(r, select, a)
+	if !built {return {}, false}
+	o := Query_Options{document = document, variables = variables, sink_grant = sink_grant, single = true}
+	o.grants[r.op] = true
+	if !validate_query(o) {return {}, false}
 	b, state, st := inspect(env, account, host, a)
 	if st != .Ok || state != .Active || b.policy.role != .Reader || !live(env, &b, false) {
 		return {}, false
@@ -20,11 +25,6 @@ read_identity :: proc(env: ^Env, account, host: string, r: reader.Request, selec
 	if r.op == .Attachments_Download {
 		if sink_grant != allowed.sink || r.destination != allowed.sink || !sink_live(allowed) {return {}, false}
 	} else if sink_grant != "" {return {}, false}
-	document, variables, built := reader.direct(r, select, a)
-	if !built {return {}, false}
-	o := Query_Options{document = document, variables = variables, sink_grant = sink_grant, single = true}
-	o.grants[r.op] = true
-	if !validate_query(o) {return {}, false}
 	c := hash.Context{}
 	hash.init(&c, .SHA256)
 	owner := [3]u64be{u64be(env.owner.uid), u64be(env.owner.device), u64be(env.owner.inode)}

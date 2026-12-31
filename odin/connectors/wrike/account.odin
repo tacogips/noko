@@ -60,18 +60,7 @@ kind_of :: proc(s: string) -> spec.Target_Kind {
 	return .Invalid
 }
 
-safe_path :: proc(path: string) -> bool {
-	if !strings.has_prefix(path, "/") || len(path) < 2 || !spec.text(path, 1000) {return false}
-	start := 1
-	for at in 1..=len(path) {
-		if at == len(path) || path[at] == '/' {
-			part := path[start:at]
-			if part == "" || part == "." || part == ".." || len(part) > 255 {return false}
-			start = at + 1
-		}
-	}
-	return true
-}
+safe_path :: spec.safe_path
 
 // All returned strings and rights borrow the caller-owned arena. Canonical
 // policy is compact JSON with sorted keys and a strictly ordered rights list.

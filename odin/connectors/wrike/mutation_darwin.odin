@@ -185,17 +185,64 @@ approval :: proc(env: ^Env, m: ^Mutation, id: Intent_ID, supplied: Digest, requi
 	stamp := supplied
 	if !read_plan(env, dir, &key, id, &saved) ||
 	   !plan_matches(env, dir, m, &req, &w, &r, &saved, &key, &stamp, require_fresh) {return {}, false}
-	return saved.confirmation, true
+	if !require_fresh {
+		switch marker(dir, id) {
+		case .Absent:
+		case .Consumed: if !use_valid(dir, &key, &saved) {return {}, false}
+		case .Unknown: return {}, false
+		}
+	}
+	return saved.confirmation, live(env, &w, false) && (r.auth.generation == 0 || live(env, &r, false))
+}
+
+@(private)
+authenticated_use :: proc(dir: posix.FD, key: ^Digest, plan: ^Plan_Record) -> (Use_Record, bool) {
+	used: Use_Record
+	name: [64]u8
+	if !record_read(dir, record_name(plan.body.id, ".used", &name), bytes_of(&used)) ||
+	   used.id != plan.body.id || !same_digest(&used.confirmation, &plan.confirmation) {return {}, false}
+	expected := tag(key, "noko/wrike/v1/use", bytes_of(&used)[:size_of(Use_Record)-size_of(Digest)])
+	return used, same_digest(&used.tag, &expected)
 }
 
 @(private)
 use_valid :: proc(dir: posix.FD, key: ^Digest, plan: ^Plan_Record) -> bool {
-	used: Use_Record
-	name: [64]u8
-	if !record_read(dir, record_name(plan.body.id, ".used", &name), bytes_of(&used)) ||
-	   used.id != plan.body.id || !same_digest(&used.confirmation, &plan.confirmation) {return false}
-	expected := tag(key, "noko/wrike/v1/use", bytes_of(&used)[:size_of(Use_Record)-size_of(Digest)])
-	return same_digest(&used.tag, &expected)
+	_, ok := authenticated_use(dir, key, plan)
+	return ok
+}
+
+// Compares authenticated family evidence with the original host dispatch and
+// an existing host receipt. Callers must independently verify the host commit.
+matches_dispatch :: proc(env: ^Env, id: Intent_ID, supplied: Digest, expected: Workflow_Dispatch,
+                         committed: Receipt) -> bool {
+	if !workflow_dispatch_valid(expected) || expected == {} {return false}
+	dir := intent_dir(env, false)
+	if dir < 0 {return false}
+	defer posix.close(dir)
+	key: Digest
+	defer mem.zero_explicit(&key, size_of(key))
+	plan: Plan_Record
+	stamp := supplied
+	if !read_plan(env, dir, &key, id, &plan) || !same_digest(&plan.confirmation, &stamp) ||
+	   plan.body.workflow != workflow_digest(expected.preview) {return false}
+	used, valid := authenticated_use(dir, &key, &plan)
+	want := dispatch_digest(expected)
+	actual, found := read_receipt(dir, &key, &plan)
+	return valid && same_digest(&used.dispatch, &want) && found && actual == committed &&
+	       directory_live(env, dir)
+}
+
+@(private)
+workflow_dispatch_valid :: proc(d: Workflow_Dispatch) -> bool {
+	return d == {} || d.preview != {} && preview_valid(d.preview) && d.seal != {} &&
+	       d.run != 0 && d.serial != 0 && d.inode != 0 && d.device != 0
+}
+
+@(private)
+effect_cut :: proc(env: ^Env, point: string) {
+	when #config(NOKO_WRIKE_OFFLINE, false) {
+		if env.test != nil && env.fixture_cut != nil {env.fixture_cut(point)}
+	}
 }
 
 apply :: proc(env: ^Env, m: ^Mutation, id: Intent_ID, supplied: Digest,
@@ -206,9 +253,7 @@ apply :: proc(env: ^Env, m: ^Mutation, id: Intent_ID, supplied: Digest,
 	a := mem.dynamic_arena_allocator(&arena)
 	context.temp_allocator = a
 	req, valid := build_effect(m, a)
-	if !valid || dispatch.preview != m.workflow ||
-	   dispatch != {} && (dispatch.preview == {} || dispatch.seal == {} || dispatch.run == 0 ||
-	                      dispatch.serial == 0 || dispatch.inode == 0 || dispatch.device == 0) {
+	if !valid || dispatch.preview != m.workflow || !workflow_dispatch_valid(dispatch) {
 		return receipt(.Invalid)
 	}
 	dir := intent_dir(env, false)
@@ -241,6 +286,7 @@ apply :: proc(env: ^Env, m: ^Mutation, id: Intent_ID, supplied: Digest,
 	if !record_write(dir, record_name(id, ".used", &name), bytes_of(&used)) {
 		return receipt(.Already_Consumed if use_valid(dir, &key, &saved) else .Outcome_Unknown)
 	}
+	effect_cut(env, "after_claim")
 	if !launch_live(&launch) || !use_valid(dir, &key, &saved) {return receipt(.Outcome_Unknown)}
 	response, fault := transport.perform(&s.client, http)
 	defer transport.response_destroy(&response)
@@ -274,9 +320,9 @@ apply :: proc(env: ^Env, m: ^Mutation, id: Intent_ID, supplied: Digest,
 	}
 	if state == .Outcome_Unknown || !launch_live(&launch) {return receipt(.Outcome_Unknown)}
 	if state != .Completed {provider_id = ""}
-	if !store_receipt(dir, &key, &saved, state, provider_id) || !launch_live(&launch) {
-		return receipt(.Outcome_Unknown)
-	}
+	if !store_receipt(dir, &key, &saved, state, provider_id) {return receipt(.Outcome_Unknown)}
+	effect_cut(env, "after_receipt")
+	if !launch_live(&launch) {return receipt(.Outcome_Unknown)}
 	return receipt(state, provider_id)
 }
 
