@@ -170,7 +170,7 @@ class Journey:
         if expected != 0:
             return None
         registration = json.loads(result)
-        assert registration["id"] == name and registration["revision"] == digest(source)
+        assert registration["id"] == name and registration["digest"] == digest(source)
         shown = json.loads(self.call("workflow", "catalog", "show", name, catalog=True))
         assert self.call("workflow", "catalog", "export", name, catalog=True) == source
         return shown["snapshot"]
