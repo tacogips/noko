@@ -124,8 +124,9 @@ def exercise(run, noko, driver, logs):
     with (logs / "manifest.jsonl").open("x", encoding="utf-8") as manifest:
         record(manifest, {"revision": revision, "fixture": "shell_restore_redaction"})
 
-        def cli(case, args, public_argv):
-            return invoke(logs, manifest, case, noko, env, box.base, args, ["noko", *public_argv])
+        def cli(case, args, public_argv, home=box.home):
+            return invoke(logs, manifest, case, noko, {**env, "HOME": str(home)}, box.base,
+                          args, ["noko", *public_argv])
 
         def offscreen(case, mode, home=box.home, *extra):
             local_env = {**env, "HOME": str(home)}
@@ -194,12 +195,22 @@ def exercise(run, noko, driver, logs):
         require([r["phase"] for r in offscreen("literal-redactions", "literals")] == ["literals"],
                 "literal redaction observations")
 
+        # Status rebuilds the run with all result blobs. The intact journal
+        # still lets Timeline show the attempts and refuse just the damaged one.
+        unreadable = [shell.row(2, "timeline-markdown", "unreadable"), expected[1]]
         for mode, raw in (("digest", b"!" + body[1:]), ("invalid-utf8", b"\xff" + body[1:]),
-                          ("over-limit", b"x" * 4097)):
+                          ("over-limit", b"x" * 4097), ("short-result", body[:-1]),
+                          ("missing-result", None)):
             scratch = box.base / mode
             shutil.copytree(box.home, scratch)
-            (scratch / output.relative_to(box.home)).write_bytes(raw)
+            artifact = scratch / output.relative_to(box.home)
+            if raw is None:
+                artifact.unlink()
+            else:
+                artifact.write_bytes(raw)
             damaged_before = durable(scratch)
+            require(json.loads(cli(mode + "-status", catalog, catalog, scratch)) == unreadable,
+                    f"CLI readback of {mode} did not report the target unreadable and the neighbor completed")
             require([r["phase"] for r in offscreen(mode, mode, scratch)] == [mode, "quit"],
                     f"no completed {mode} probe")
             require(durable(scratch) == damaged_before, f"{mode} probe changed a journal or lock")

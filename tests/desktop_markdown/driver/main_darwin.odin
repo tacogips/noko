@@ -27,6 +27,8 @@ LINES_Y :: HEIGHT - 240 + 28
 WAIT :: 5 * time.Second
 TARGET_RUN :: u64(2)
 PROBE :: "Timeline heading"
+NOT_STORED :: "The output of this step is not stored."
+DAMAGED :: "The stored output does not match the run and is not shown."
 SCREENS := [?]appshell.Screen{runs.SCREEN, timeline.SCREEN}
 
 Desk_State :: struct {
@@ -212,20 +214,23 @@ wait_ready :: proc(sh: ^appshell.Shell) -> bool {
 	return false
 }
 
-open_run :: proc(sh: ^appshell.Shell) -> bool {
-	if !wait_ready(sh) {return false}
-	// Select the target in Runs, then pick the Timeline sidebar and its run row.
-	if !target(sh, 1, TARGET_RUN) || !frame(sh) {return false}
-	if _, selected := label(sh, "Run 2: Completed"); !selected {return false}
-	click(sh, 65, 98)
-	if !wait_label(sh, "Timeline") {return false}
-	if !target(sh, 1, TARGET_RUN) {return false}
-	return wait_label(sh, "q")
-}
-
 attempt :: proc(sh: ^appshell.Shell, n: u64) -> bool {
 	key, ok := timeline.show_key(TARGET_RUN, n)
 	return ok && target(sh, 2, key)
+}
+
+refuses_damaged_output :: proc(sh: ^appshell.Shell) -> bool {
+	if !wait_label(sh, DAMAGED) {return false}
+	got, ok := appmodel.model_data(&sh.model, timeline.SCREEN.source.id, timeline.Data)
+	if !ok || got.run != TARGET_RUN || got.attempt != 2 || got.output != .Damaged ||
+	   len(got.lines) != 0 || len(got.styles) != 0 {return false}
+	for l in sh.frame.labels[:sh.frame.label_count] {
+		if l.clip.top == LINES_Y {return false}
+	}
+	for c in ui.window_commands(&sh.scene) {
+		if c.kind == .Target && c.rect.top >= LINES_Y && c.rect.left >= PANE_X {return false}
+	}
+	return true
 }
 
 lines_ok :: proc(sh: ^appshell.Shell) -> bool {
@@ -290,15 +295,23 @@ offline_window :: proc(user: rawptr, turn: proc(window.Resident_Event, rawptr) -
 	request := turn({phase = .Idle}, data)
 	if request.action != .Open {return fail("menu did not open")}
 	host := (^paint.Host)(request.user)
-	if !host.on_init(host, nil) || !open_run(sh) || !attempt(sh, 2) {return fail("could not select stored attempt")}
+	if !host.on_init(host, nil) || !wait_ready(sh) {return fail("Runs did not load")}
+	if !target(sh, 1, TARGET_RUN) || !frame(sh) {return fail("could not select run in Runs")}
+	// Runs verifies result blobs while reconstructing status. Timeline can
+	// still read the intact journal and let the user inspect the attempt.
+	damaged_output := s.mode != "clean" && s.mode != "refresh"
+	run_status := "Run 2: Unreadable" if damaged_output else "Run 2: Completed"
+	if _, selected := label(sh, run_status); !selected {return fail(run_status)}
+	click(sh, 65, 98)
+	if !wait_label(sh, "Timeline") || !target(sh, 1, TARGET_RUN) {return fail("could not select run in Timeline")}
+	if !wait_label(sh, "q") || !attempt(sh, 2) {return fail("could not select stored attempt")}
 
 	if s.mode == "refresh" {
 		if !wait_label(sh, PROBE) || !failed_refresh(sh, s) {return fail("retained output after refresh failure")}
-	} else if s.mode != "clean" {
-		refusal := "The stored output does not match the run and is not shown."
-		if !wait_label(sh, refusal) {return fail("damaged output was not refused")}
-		got, ok := appmodel.model_data(&sh.model, timeline.SCREEN.source.id, timeline.Data)
-		if !ok || got.output != .Damaged || len(got.lines) != 0 || len(got.styles) != 0 {return fail("damaged output reached snapshot")}
+	} else if damaged_output {
+		if !refuses_damaged_output(sh) {return fail("damaged output was not refused")}
+		if !attempt(sh, 1) || !wait_label(sh, NOT_STORED) {return fail("could not inspect the literal attempt")}
+		if !attempt(sh, 2) || !refuses_damaged_output(sh) {return fail("damaged output on reselection")}
 		if !kit.emit(Shot{s.mode, WIDTH, 1, 0, 0, dispatches(sh)}, context.temp_allocator) {return fail("write refusal")}
 	} else {
 		if !wait_label(sh, PROBE) || !lines_ok(sh) {return fail("verified rows")}
@@ -323,7 +336,7 @@ offline_window :: proc(user: rawptr, turn: proc(window.Resident_Event, rawptr) -
 		if !attempt(sh, 2) || !frame(sh) {return fail("select stored again")}
 		if _, ok := label(sh, PROBE); ok {return fail("old result on reselect")}
 		if !wait_label(sh, PROBE) {return fail("new result or scroll reset")}
-		if !attempt(sh, 1) || !wait_label(sh, "The output of this step is not stored.") ||
+		if !attempt(sh, 1) || !wait_label(sh, NOT_STORED) ||
 		   !attempt(sh, 2) || !wait_label(sh, PROBE) {return fail("literal refusal or reselect")}
 		s.queued = s.refresh
 		_ = turn({phase = .Live}, data)
@@ -336,8 +349,9 @@ offline_window :: proc(user: rawptr, turn: proc(window.Resident_Event, rawptr) -
 	if request.action != .Open {return fail("menu did not reopen")}
 	host = (^paint.Host)(request.user)
 	if !host.on_init(host, nil) {return fail("reopen visibility")}
-	expected := PROBE if s.mode == "clean" || s.mode == "refresh" else "The stored output does not match the run and is not shown."
-	if !wait_label(sh, expected) {return fail("result after reopening")}
+	if damaged_output {
+		if !refuses_damaged_output(sh) {return fail("damaged output after reopening")}
+	} else if !wait_label(sh, PROBE) {return fail("result after reopening")}
 	s.queued = s.quit
 	action := turn({phase = .Live}, data).action
 	if action != .Quit && action != .Close {return fail("menu did not quit")}
@@ -428,9 +442,12 @@ main :: proc() {
 	}
 	if state.mode == "refresh" && len(os.args) == 6 {
 		state.journal, state.backup, state.damage = os.args[3], os.args[4], os.args[5]
-	} else if len(os.args) != 3 ||
-	          state.mode != "clean" && state.mode != "digest" && state.mode != "invalid-utf8" && state.mode != "over-limit" {
-		os.exit(2)
+	} else {
+		if len(os.args) != 3 {os.exit(2)}
+		switch state.mode {
+		case "clean", "digest", "invalid-utf8", "over-limit", "short-result", "missing-result":
+		case: os.exit(2)
+		}
 	}
 	sources: [appshell.MAX_SCREENS]appmodel.Source
 	listed, fits := appshell.screen_sources(SCREENS[:], &sources)

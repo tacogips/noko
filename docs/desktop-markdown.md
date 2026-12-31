@@ -18,6 +18,10 @@ Timeline says “The output could not be safely redacted and is not shown.”
 The previous result is hidden while a different selection loads or a refresh
 has failed.
 
+A missing or damaged result can make a run appear as **Unreadable** in
+**Runs**. If its journal is intact, you can still select it in **Timeline**
+to inspect the attempts and see which stored output was refused.
+
 The pane recognizes a small Markdown subset:
 
 ~~~markdown
