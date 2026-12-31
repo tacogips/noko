@@ -4,7 +4,7 @@ package interrupt
 import "core:mem"
 import "core:testing"
 
-@(private = "file")
+@(private)
 step :: proc(t: ^testing.T, f: ^Fixture, input: Input, wanted: Reply) -> bool {
 	got, problem := drive(f, input)
 	if !testing.expect_value(t, problem, "") || !testing.expect_value(t, got, wanted) {
@@ -65,8 +65,13 @@ taskproof_cut_preserves_pin_and_commits_once :: proc(t: ^testing.T) {
 	   !step(t, &f, {op = "configure", mode = "hard", actionName = "warn", localBackend = true}, {}) ||
 	   !step(t, &f, {op = "admit", actor = 2}, {"Admitted", ""}) ||
 	   !step(t, &f, {op = "deliver", actor = 2}, {"Delivered", ""}) ||
-	   !step(t, &f, {op = "sample", wall = 50 * MS, tick = 50 * MS}, {"Interrupted", ""}) ||
-	   !step(t, &f, {op = "late", wall = 51 * MS}, {"Refused", "Guard_Evidence_Unavailable"}) ||
+	   !step(t, &f, {op = "sample", wall = 50 * MS, tick = 50 * MS}, {"Interrupted", ""}) {return}
+	latched_image, image_error := durable_image(&f)
+	if !testing.expect_value(t, image_error, "") ||
+	   !step(t, &f, {op = "late", wall = 51 * MS}, {"Refused", "Guard_Evidence_Unavailable"}) {return}
+	after_late, late_error := durable_image(&f)
+	if !testing.expect_value(t, late_error, "") ||
+	   !testing.expect_value(t, after_late, latched_image) ||
 	   !step(t, &f, {op = "stop", wall = 50 * MS}, {"Stopped", ""}) {return}
 	before := f.last.world
 	for binding in ([]string{"ordinal", "session", "attempt", "fence", "pin", "prefix"}) {
