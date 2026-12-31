@@ -66,24 +66,25 @@ module Authority {
     "issuer", "instance", "ticket", "slot", "generation", "commitment", "nonce", "lease",
     "suffix", "prefixVisits", "suffixVisits")
   pure def presented(p: Proposal, change: str): Proposal =
-    if (change == "store") { ...p, store: 2 }
-    else if (change == "host") { ...p, host: 2 }
-    else if (change == "source") { ...p, sourceId: 2 }
-    else if (change == "answer") { ...p, answer: 2 }
-    else if (change == "manifest") { ...p, manifest: 2 }
-    else if (change == "destination") { ...p, destination: 3 }
-    else if (change == "issuer") { ...p, issuer: 2 }
-    else if (change == "instance") { ...p, instance: 2 }
-    else if (change == "ticket") { ...p, ticket: 3 }
-    else if (change == "slot") { ...p, slot: 2 }
-    else if (change == "generation") { ...p, generation: 3 }
-    else if (change == "commitment") { ...p, commitment: 3 }
-    else if (change == "nonce") { ...p, nonce: 3 }
-    else if (change == "lease") { ...p, lease: 3 }
-    else if (change == "suffix") { ...p, suffix: ["last", "next"] }
-    else if (change == "prefixVisits") { ...p, prefixVisits: p.prefixVisits + 1 }
-    else if (change == "suffixVisits") { ...p, suffixVisits: p.suffixVisits + 1 }
-    else p
+    {
+      store: if (change == "store") 2 else p.store,
+      host: if (change == "host") 2 else p.host,
+      sourceId: if (change == "source") 2 else p.sourceId,
+      answer: if (change == "answer") 2 else p.answer,
+      manifest: if (change == "manifest") 2 else p.manifest,
+      destination: if (change == "destination") 3 else p.destination,
+      issuer: if (change == "issuer") 2 else p.issuer,
+      instance: if (change == "instance") 2 else p.instance,
+      ticket: if (change == "ticket") 3 else p.ticket,
+      slot: if (change == "slot") 2 else p.slot,
+      generation: if (change == "generation") 3 else p.generation,
+      commitment: if (change == "commitment") 3 else p.commitment,
+      nonce: if (change == "nonce") 3 else p.nonce,
+      lease: if (change == "lease") 3 else p.lease,
+      suffix: if (change == "suffix") ["last", "next"] else p.suffix,
+      prefixVisits: if (change == "prefixVisits") p.prefixVisits + 1 else p.prefixVisits,
+      suffixVisits: if (change == "suffixVisits") p.suffixVisits + 1 else p.suffixVisits,
+    }
   pure def response(d: str): Reply = { ...noReply, disposition: d }
   pure def denied(r: str): Reply = { ...noReply, disposition: "Refused", refusal: r }
   pure def pureRefusal(r: str): Reply = { ...denied(r), decision: r }
@@ -100,16 +101,20 @@ module Authority {
   pure def published(o: Durable): Durable =
     { ...o, phase: "suspended/waiting", version: 3, fence: 2, reports: 1, release: true,
       durableStatus: "Suspended"}
-  pure def transferred(o: Durable, actor: int, frozen: Proposal, expiry: int): Durable =
-    { ...o, phase: "running", version: 5, fence: 3, generation: frozen.generation,
-      registration: "queued", rawRegistration: "queued",
-      reservation: false, sourceSpent: true, nonceSpent: true, claim: true, winner: actor,
-      durableStatus: "Running", cursor: frozen.prefixVisits, cursorStep: "next",
+  pure def transferred(o: Durable, actor: int, frozen: Proposal, expiry: int): Durable = {
+    val running = { ...o, phase: "running", version: 5, fence: 3, generation: frozen.generation,
+      durableStatus: "Running" }
+    val claimed = { ...running, reservation: false, sourceSpent: true, nonceSpent: true, claim: true, winner: actor }
+    val registered = { ...claimed, registration: "queued", rawRegistration: "queued",
       destinationLease: "active", registeredExpiry: expiry }
-  pure def settled(o: Durable, accepted: List[str]): Durable =
-    { ...o, phase: "succeeded", version: 6, fence: 4, registration: "settled",
-      rawRegistration: "settled", claim: false, destinationLease: "released", durableStatus: "Completed",
-      accepted: accepted, cursor: o.cursor + 1, cursorStep: "", receipt: 1 }
+    { ...registered, cursor: frozen.prefixVisits, cursorStep: "next" }
+  }
+  pure def settled(o: Durable, accepted: List[str]): Durable = {
+    val completed = { ...o, phase: "succeeded", version: 6, fence: 4, durableStatus: "Completed" }
+    val released = { ...completed, registration: "settled", rawRegistration: "settled",
+      claim: false, destinationLease: "released" }
+    { ...released, accepted: accepted, cursor: o.cursor + 1, cursorStep: "", receipt: 1 }
+  }
   pure val successorModes = Set("gate", "transfer", "single", "recovery", "short_lease")
 
   action init = all {input' = in0, db' = initial, host' = emptyHost, reply' = noReply, before' = noBefore}
@@ -166,6 +171,11 @@ module Authority {
       host, response("Applied"))}
   action ordinaryStart: bool = all {db.phase == "scheduled" and host.mode != "human",
     apply({ ...in0, op: "ordinary_start" }, db, host, denied("Reservation_Pending"))}
+  pure def proposalInput(actor: int, signature: bool, change: str, wall: int,
+      elapsed: int, leaseTtl: int, expiry: int): Input = {
+    val presentedInput = { ...in0, actor: actor, signature: signature, binding: change }
+    { ...presentedInput, wall: wall, elapsed: elapsed, ttl: leaseTtl, approvalEnd: expiry }
+  }
   action prompt(actor: int, signature: bool, approval: bool, change: str, wall: int, elapsed: int, leaseTtl: int, expiry: int): bool = {
     val s = which(host, actor)
     val exact = presented(s.frozen, change) == s.frozen
@@ -173,51 +183,60 @@ module Authority {
       not(host.uncertain) and db.reservation and timeValid(wall, elapsed, leaseTtl, expiry) and
       (host.mode != "short_lease" or leaseTtl == shortTtl)
     all {successorModes.contains(host.mode) and db.phase == "scheduled" and not(s.approval),
-      apply({ ...in0, op: "prompt", actor: actor, signature: signature, approved: approval, binding: change,
-        wall: wall, elapsed: elapsed, ttl: leaseTtl, approvalEnd: expiry }, db,
+      apply({ ...proposalInput(actor, signature, change, wall, elapsed, leaseTtl, expiry),
+        op: "prompt", approved: approval }, db,
         if (allowed) setSlot(host, actor, { ...s, approval: true, token: true, leaseTtl: leaseTtl, expiresAt: expiry }) else host,
         if (allowed) response("Approved") else denied("Approval"))}
   }
   action close: bool = all {successorModes.contains(host.mode) and not(host.closed),
     apply({ ...in0, op: "close" }, db, { ...wipe(host), closed: true }, response("Closed"))}
-  action transferAt(actor: int, signature: bool, change: str, wall: int, finalWall: int,
-      elapsed: int, leaseTtl: int, expiry: int, cut: str): bool = {
-    val s = which(host, actor)
+  pure def transferWriterRefusal(o: Durable, h: Host, signature: bool, change: str, wall: int, expiry: int): str = {
     // The writer rereads both persisted representations of the predecessor
     // generation. The frozen proposal is untouched by either fixture edit.
     val sourceColumn = if (Set("source_generation_column", "source_generation_both").contains(change)) 2 else 1
     val sourcePayload = if (change == "source_generation_both") 2 else 1
-    val writerRefusal = if (host.uncertain) "Inspection_Required"
+    if (h.uncertain) "Inspection_Required"
       else if (wall < issued or wall >= expiry) "Writer_Deadline"
-      else if (not(signature and host.signed) or Set("store", "host", "source", "answer", "manifest", "lease").contains(change))
+      else if (not(signature and h.signed) or Set("store", "host", "source", "answer", "manifest", "lease").contains(change))
         "Writer_Unverified"
       else if (sourceColumn != 1 or sourcePayload != 1) "Writer_Unverified"
-      else if (db.sourceSpent or db.nonceSpent) "Writer_Spent"
-      else if (not(db.reservation)) "Reservation" else ""
-    val reached = writerRefusal == "" and not(host.closed)
-    val consume = reached and s.approval
-    val gate = consume and s.token and leaseTtl == s.leaseTtl and expiry == s.expiresAt and
-      timeValid(wall, elapsed, s.leaseTtl, s.expiresAt) and presented(s.frozen, change) == s.frozen and change != "source_version"
+      else if (o.sourceSpent or o.nonceSpent) "Writer_Spent"
+      else if (not(o.reservation)) "Reservation" else ""
+  }
+  pure def transferHost(consumed: Host, allowed: bool, cut: str): Host = {
+    val moved = { ...consumed, restored: restoredSourceValue }
+    if (not(allowed) or cut == "rollback") consumed
+    else if (cut == "unknown_empty") { ...wipe(consumed), uncertain: true }
+    else if (cut == "unknown") { ...wipe(moved), uncertain: true }
+    else moved
+  }
+  pure def transferReply(writerRefusal: str, gate: bool, consume: bool, finalLive: bool, cut: str): Reply =
+    if (writerRefusal != "") denied(writerRefusal)
+    else if (not(gate)) { ...denied("Commit_Gate"), consumed: consume }
+    else if (not(finalLive)) { ...denied("Final_Deadline"), decision: "None", consumed: true }
+    else if (cut == "rollback") { ...response("Rolled_Back"), decision: "None", consumed: true }
+    else if (cut == "unknown" or cut == "unknown_empty")
+      { ...response("Unknown"), decision: "None", consumed: true }
+    else { ...response("Committed"), decision: "None", consumed: true }
+  action transferAt(actor: int, signature: bool, change: str, wall: int, finalWall: int,
+      elapsed: int, leaseTtl: int, expiry: int, cut: str): bool = {
+    val s = which(host, actor)
+    val writerRefusal = transferWriterRefusal(db, host, signature, change, wall, expiry)
+    val consume = writerRefusal == "" and not(host.closed) and s.approval
+    val gate = and {
+      consume, s.token, leaseTtl == s.leaseTtl, expiry == s.expiresAt,
+      timeValid(wall, elapsed, s.leaseTtl, s.expiresAt),
+      presented(s.frozen, change) == s.frozen, change != "source_version",
+    }
     val destinationTtl = registeredTtl(host.mode)
     val finalLive = finalWall >= wall and finalWall < s.expiresAt and finalWall < wall + destinationTtl
     val allowed = gate and finalLive
     val consumed = setSlot(host, actor, cleared(s))
-    val moved = { ...consumed, restored: restoredSourceValue }
     all {successorModes.contains(host.mode) and db.version >= 4,
-      apply({ ...in0, op: "transfer", actor: actor, binding: change, signature: signature,
-        wall: wall, finalWall: finalWall, elapsed: elapsed, ttl: leaseTtl, approvalEnd: expiry, cut: cut },
+      apply({ ...proposalInput(actor, signature, change, wall, elapsed, leaseTtl, expiry),
+        op: "transfer", finalWall: finalWall, cut: cut },
         if (allowed and cut != "rollback" and cut != "unknown_empty") transferred(db, actor, s.frozen, wall + destinationTtl) else db,
-        if (not(allowed) or cut == "rollback") consumed
-        else if (cut == "unknown_empty") { ...wipe(consumed), uncertain: true }
-        else if (cut == "unknown") { ...wipe(moved), uncertain: true }
-        else moved,
-        if (writerRefusal != "") denied(writerRefusal)
-        else if (not(gate)) { ...denied("Commit_Gate"), consumed: consume }
-        else if (not(finalLive)) { ...denied("Final_Deadline"), decision: "None", consumed: true }
-        else if (cut == "rollback") { ...response("Rolled_Back"), decision: "None", consumed: true }
-        else if (cut == "unknown" or cut == "unknown_empty")
-          { ...response("Unknown"), decision: "None", consumed: true }
-        else { ...response("Committed"), decision: "None", consumed: true })}
+        transferHost(consumed, allowed, cut), transferReply(writerRefusal, gate, consume, finalLive, cut))}
   }
   action transfer(actor: int, signature: bool, change: str, wall: int, elapsed: int,
       leaseTtl: int, expiry: int, cut: str): bool =
@@ -261,6 +280,16 @@ module Authority {
         if (allowed) { ...db, rawRegistration: "stopped" } else db,
         host, if (allowed) response("Stopped") else denied("Cursor"))}
   }
+  pure def saveInput(actor: int, compose: bool, ordinal: int, stepName: str, cut: str): Input = {
+    val stepInput = { ...in0, actor: actor, compose: compose, ordinal: ordinal, stepName: stepName }
+    { ...stepInput, op: "save", wall: validWall, cut: cut }
+  }
+  pure def saveReply(allowed: bool, first: bool, short: bool, cut: str): Reply =
+    if (not(allowed)) denied("Cursor")
+    else if (cut == "failed_report") response("Rolled_Back")
+    else if (first and not(short)) response("Saved_Running")
+    else if (cut == "lost_reply") response("Unknown")
+    else response("Committed")
   action save(actor: int, compose: bool, ordinal: int, stepName: str, cut: str): bool = {
     val ordered = which(host, actor).frozen.suffix
     val nextOrdinal = db.accepted.length()
@@ -268,8 +297,10 @@ module Authority {
     val expected = if (nextOrdinal < ordered.length()) ordered.nth(nextOrdinal) else ""
     val running = db.rawRegistration == "delivered" or
       (finalStep and Set("stopped", "publishing").contains(db.rawRegistration))
-    val allowed = running and not(host.expired) and not(host.uncertain) and actor == db.winner and
-      host.entries == 1 and compose and ordinal == nextOrdinal and stepName == expected and expected != ""
+    val allowed = and {
+      running, not(host.expired), not(host.uncertain), actor == db.winner,
+      host.entries == 1, compose, ordinal == nextOrdinal, stepName == expected, expected != "",
+    }
     val first = nextOrdinal == 0
     val rows = db.accepted.append(stepName)
     val short = ordered.length() == 1
@@ -281,14 +312,11 @@ module Authority {
       else if (first and not(short)) { ...db, registration: "publishing", accepted: rows, cursor: db.cursor + 1, cursorStep: "last" }
       else settled(db, rows)
     all {db.claim, not(short) or first,
-      apply({ ...in0, op: "save", actor: actor, compose: compose, ordinal: ordinal, stepName: stepName,
-        wall: validWall, cut: cut },
+      apply(saveInput(actor, compose, ordinal, stepName, cut),
         nextValue,
         if (wrote) { ...host, effect: host.restored + 4,
           sinks: if ((short or not(first)) and cut == "commit") 1 else 0 } else host,
-        if (not(allowed)) denied("Cursor") else if (cut == "failed_report") response("Rolled_Back")
-        else if (first and not(short)) response("Saved_Running")
-        else if (cut == "lost_reply") response("Unknown") else response("Committed"))}
+        saveReply(allowed, first, short, cut))}
   }
   action reopen: bool = all {host.mode != "" and (db.claim or db.receipt == 1 or host.uncertain or db.humanResult == 1),
     apply({ ...in0, op: "reopen" }, db, host,
@@ -412,11 +440,14 @@ module Authority {
   // and the committed prefix. It carries no permission to publish.
   val legacyRegistration = if (db.accepted == ["next"] and db.receipt == 0 and
     Set("delivered", "stopped", "publishing").contains(db.rawRegistration)) "publishing" else db.rawRegistration
-  val historicalSource = host.signed and db.reports == 1 and db.release and
-    db.phase == "scheduled" and db.version == 4 and db.fence == 2 and db.reservation and not(db.sourceSpent)
-  val currentReport = input.signature and input.binding == "" and host.signed and
-    db.phase == "suspended/waiting" and db.version == 3 and db.fence == 2 and
-    db.reports == 1 and db.release and db.durableStatus == "Suspended"
+  val historicalSource = and {
+    host.signed, db.reports == 1, db.release, db.phase == "scheduled",
+    db.version == 4, db.fence == 2, db.reservation, not(db.sourceSpent),
+  }
+  val currentReport = and {
+    input.signature, input.binding == "", host.signed, db.phase == "suspended/waiting",
+    db.version == 3, db.fence == 2, db.reports == 1, db.release, db.durableStatus == "Suspended",
+  }
   pure def frozenIdentities(p: Proposal, actor: int, count: int): bool = and {
     p.store == 1, p.host == 1, p.sourceId == 1, p.answer == 1, p.manifest == 1,
     p.destination == actor, p.issuer == 1, p.instance == 1, p.ticket == actor, p.slot == actor - 1,
@@ -435,9 +466,10 @@ module Authority {
     (input.op == "deliver" and input.binding == "owner_generation") implies
       before.sameDurable and db.rawRegistration == "queued" and reply.refusal == "Lease_Lost",
   }
-  val prefixCut = db.phase == "running" and db.durableStatus == "Running" and
-    db.accepted == ["next"] and db.cursor == 4 and db.cursorStep == "last" and
-    db.claim and db.destinationLease == "active" and db.receipt == 0
+  val prefixCut = and {
+    db.phase == "running", db.durableStatus == "Running", db.accepted == ["next"],
+    db.cursor == 4, db.cursorStep == "last", db.claim, db.destinationLease == "active", db.receipt == 0,
+  }
   val approvalClocks = and {
     ((input.op == "prompt" and reply.disposition == "Approved") or
       (input.op == "transfer" and reply.decision == "None")) implies
@@ -449,7 +481,7 @@ module Authority {
       reply.consumed and db.reservation and not(db.claim or db.sourceSpent or db.nonceSpent),
   }
 
-  val safe = and {
+  val custodySafe = and {
     db.reports <= 1, db.receipt <= 1, host.entries <= 1, host.sinks <= 1,
     db.sourceSpent == db.nonceSpent, db.reservation implies not(db.sourceSpent),
     db.sourceSpent iff db.winner != 0, db.claim implies db.sourceSpent,
@@ -472,8 +504,8 @@ module Authority {
     (input.op == "save" and reply.disposition == "Unknown") implies db.receipt == 1 and host.sinks == 0,
     host.mode == "human" implies not(db.sourceSpent or db.claim) and db.receipt == 0,
     db.humanResult == 1 implies host.entries == 1 and db.version == 6 and db.fence == 4 and db.generation == 2,
-    generationRefinement,
-    approvalClocks,
+  }
+  val recoverySafe = and {
     (input.op == "recover" and reply.disposition == "Observed") implies
       currentReport and before.sameDurable and before.sameSinks and host.sinks == 1 and reply.exitCode == 5,
     (input.op == "recover" and currentReport and reply.disposition != "Published") implies reply.disposition == "Observed",
@@ -484,6 +516,8 @@ module Authority {
       before.sameDurable and before.sameSinks,
     (historicalSource and input.op == "recover") implies db.release and host.entries == 0 and
       not(db.nonceSpent or db.claim) and before.sameDurable and before.sameSinks,
+  }
+  val publicationSafe = and {
     db.registration == legacyRegistration,
     db.rawRegistration == "queued" implies db.accepted == [] and db.claim,
     db.rawRegistration == "settled" iff db.receipt == 1,
@@ -500,6 +534,8 @@ module Authority {
       db.rawRegistration == "publishing" and before.sameExceptRaw and before.sameSinks,
     (input.op == "save" and reply.disposition == "Refused") implies before.sameDurable and before.sameSinks,
     input.op == "reopen" implies before.sameDurable and before.sameSinks,
+  }
+  val registeredLeaseSafe = and {
     (input.op == "transfer" and db.sourceSpent and Set("Committed", "Unknown").contains(reply.disposition)) implies
       db.registeredExpiry == input.wall + (if (host.mode == "short_lease") 10 else 40) * second,
     (input.op == "deliver" and reply.disposition == "Delivered") implies
@@ -507,6 +543,9 @@ module Authority {
     input.op == "transfer" implies
       (if (input.actor == 1) not(host.a.token or host.a.approval) and host.a.expiresAt == 0 and host.a.leaseTtl == 0
        else not(host.b.token or host.b.approval) and host.b.expiresAt == 0 and host.b.leaseTtl == 0),
+  }
+  val safe = and {
+    custodySafe, generationRefinement, approvalClocks, recoverySafe, publicationSafe, registeredLeaseSafe,
   }
   val noRecovery = not(input.op == "recover" and reply.disposition == "Published" and db.phase == "suspended/waiting"
     and db.version == 3 and db.fence == 2 and reply.exitCode == 5)
@@ -525,11 +564,12 @@ module Authority {
   val noPublicationCut = not(input.op == "save" and reply.disposition == "Rolled_Back" and
     prefixCut and before.rawRegistration == "stopped" and db.rawRegistration == "publishing")
 
-  run recovery_run = init.then(configure("recovery")).then(suspend(true, "rollback"))
+  action recoveryObserved = init.then(configure("recovery")).then(suspend(true, "rollback"))
     .expect(db.reports == 0 and host.sinks == 0).then(recover(false, validWall)).expect(reply.disposition == "Refused")
     .then(recover(true, approvalEnd)).expect(reply.disposition == "Refused")
     .then(recover(true, validWall)).expect(not(noRecovery) and host.sinks == 1)
     .then(recover(true, validWall)).expect(reply.disposition == "Observed" and host.sinks == 1)
+  run recovery_run = recoveryObserved
     .then(answer).then(ordinaryStart).expect(db.version == 4 and db.fence == 2 and reply.refusal == "Reservation_Pending" and safe)
     .then(prompt(1, true, false, "current", issued, 0, ttl, approvalEnd)).expect(not(host.a.token))
     .then(commit(1, "commit")).expect(db.reservation and reply.refusal == "Commit_Gate" and safe)
@@ -539,13 +579,15 @@ module Authority {
     .expect(host.a.approval)
     .then(transfer(1, true, "commitment", validWall, 1, ttl, approvalEnd, "commit")).expect(not(noGate) and safe)
     .then(commit(1, "commit")).expect(reply.refusal == "Commit_Gate" and db.reservation and safe)
-  run bindings_run = init.then(configure("gate"))
+  action bindingsThroughSource = init.then(configure("gate"))
     .then(nominate(1)).then(transfer(1, true, "store", validWall, 1, ttl, approvalEnd, "commit"))
-    .expect(reply.refusal == "Writer_Unverified" and db.reservation and not(host.a.token) and safe)
+    .expect(and {reply.refusal == "Writer_Unverified", db.reservation, not(host.a.token), safe,
+      not(reply.consumed), input.binding == "store"})
     .then(nominate(1)).then(transfer(1, true, "host", validWall, 1, ttl, approvalEnd, "commit"))
     .expect(reply.refusal == "Writer_Unverified" and db.reservation and not(host.a.token) and safe)
     .then(nominate(1)).then(transfer(1, true, "source", validWall, 1, ttl, approvalEnd, "commit"))
     .expect(reply.refusal == "Writer_Unverified" and db.reservation and not(host.a.token) and safe)
+  action bindingsThroughIssuer = bindingsThroughSource
     .then(nominate(1)).then(transfer(1, true, "answer", validWall, 1, ttl, approvalEnd, "commit"))
     .expect(reply.refusal == "Writer_Unverified" and db.reservation and not(host.a.token) and safe)
     .then(nominate(1)).then(transfer(1, true, "manifest", validWall, 1, ttl, approvalEnd, "commit"))
@@ -554,6 +596,7 @@ module Authority {
     .expect(reply.refusal == "Commit_Gate" and db.reservation and not(host.a.token) and safe)
     .then(nominate(1)).then(transfer(1, true, "issuer", validWall, 1, ttl, approvalEnd, "commit"))
     .expect(reply.refusal == "Commit_Gate" and db.reservation and not(host.a.token) and safe)
+  action bindingsThroughGeneration = bindingsThroughIssuer
     .then(nominate(1)).then(transfer(1, true, "instance", validWall, 1, ttl, approvalEnd, "commit"))
     .expect(reply.refusal == "Commit_Gate" and db.reservation and not(host.a.token) and safe)
     .then(nominate(1)).then(transfer(1, true, "ticket", validWall, 1, ttl, approvalEnd, "commit"))
@@ -562,22 +605,26 @@ module Authority {
     .expect(reply.refusal == "Commit_Gate" and db.reservation and not(host.a.token) and safe)
     .then(nominate(1)).then(transfer(1, true, "generation", validWall, 1, ttl, approvalEnd, "commit"))
     .expect(reply.refusal == "Commit_Gate" and db.reservation and not(host.a.token) and safe)
+  action bindingsThroughSuffix = bindingsThroughGeneration
     .then(nominate(1)).then(transfer(1, true, "commitment", validWall, 1, ttl, approvalEnd, "commit"))
-    .expect(reply.refusal == "Commit_Gate" and db.reservation and not(host.a.token) and safe)
+    .expect(and {reply.refusal == "Commit_Gate", db.reservation, not(host.a.token), safe,
+      reply.consumed, input.binding == "commitment"})
     .then(nominate(1)).then(transfer(1, true, "nonce", validWall, 1, ttl, approvalEnd, "commit"))
     .expect(reply.refusal == "Commit_Gate" and db.reservation and not(host.a.token) and safe)
     .then(nominate(1)).then(transfer(1, true, "lease", validWall, 1, ttl, approvalEnd, "commit"))
     .expect(reply.refusal == "Writer_Unverified" and db.reservation and not(host.a.token) and safe)
     .then(nominate(1)).then(transfer(1, true, "suffix", validWall, 1, ttl, approvalEnd, "commit"))
     .expect(reply.refusal == "Commit_Gate" and db.reservation and not(host.a.token) and safe)
+  run bindings_run = bindingsThroughSuffix
     .then(nominate(1)).then(transfer(1, true, "prefixVisits", validWall, 1, ttl, approvalEnd, "commit"))
     .expect(reply.refusal == "Commit_Gate" and db.reservation and not(host.a.token) and safe)
     .then(nominate(1)).then(transfer(1, true, "suffixVisits", validWall, 1, ttl, approvalEnd, "commit"))
     .expect(reply.refusal == "Commit_Gate" and db.reservation and not(host.a.token) and safe)
-  run commit_time_run = init.then(configure("gate")).then(nominate(1))
+  action commitTimeThroughNegativeElapsed = init.then(configure("gate")).then(nominate(1))
     .then(transfer(1, true, "current", issued - 1, 0, ttl, approvalEnd, "commit")).expect(reply.refusal == "Writer_Deadline")
     .then(nominate(1)).then(transfer(1, true, "current", approvalEnd, 0, ttl, approvalEnd, "commit")).expect(reply.refusal == "Writer_Deadline")
     .then(nominate(1)).then(transfer(1, true, "current", issued, -1, ttl, approvalEnd, "commit")).expect(reply.consumed)
+  run commit_time_run = commitTimeThroughNegativeElapsed
     .then(prompt(1, true, true, "current", issued, 0, 10 * second, issued + 10 * second))
     .then(transfer(1, true, "current", validWall, 10 * second, 10 * second, issued + 10 * second, "commit"))
     .expect(reply.refusal == "Commit_Gate" and reply.consumed and db.reservation)
@@ -633,17 +680,20 @@ module Authority {
     .then(decisionOnly(8192, 1)).expect(reply.decision == "Budget")
     .then(planLength(256)).expect(reply.disposition == "Plan_Valid")
     .then(planLength(257)).expect(reply.refusal == "Plan_Bound" and safe)
-  run cursor_run = init.then(configure("transfer")).then(nominate(1)).then(commit(1, "commit"))
+  action cursorEntered = init.then(configure("transfer")).then(nominate(1)).then(commit(1, "commit"))
     .then(deliver(1)).then(enter(1, true, "prefix")).expect(host.entries == 0)
     .then(enter(1, false, "next")).expect(host.entries == 0)
     .then(enter(1, true, "next")).expect(host.entries == 1 and db.cursor == 3)
+  run cursor_run = cursorEntered
     .then(save(1, true, 0, "last", "commit")).expect(db.accepted == [])
     .then(save(2, true, 0, "next", "commit")).expect(db.accepted == [])
     .then(save(0, true, 0, "next", "commit")).expect(db.accepted == [])
     .then(save(1, false, 0, "next", "commit")).expect(db.accepted == [])
     .then(save(1, true, 0, "next", "commit")).expect(not(noCursor) and safe)
     .then(save(1, true, 0, "next", "commit")).expect(reply.refusal == "Cursor")
-    .then(save(1, true, 1, "last", "failed_report")).expect(db.receipt == 0 and db.claim)
+    .then(save(1, true, 1, "last", "failed_report"))
+    .expect(and {db.receipt == 0, db.claim, db.rawRegistration == "publishing",
+      before.rawRegistration == "delivered", before.sameExceptRaw, before.sameSinks})
     .then(save(1, true, 1, "last", "commit")).expect(db.accepted == ["next", "last"] and db.receipt == 1 and safe)
   run delivered_reopen_run = init.then(configure("transfer")).then(nominate(1)).then(commit(1, "commit"))
     .then(deliver(1)).then(expire).then(reopen).then(enter(1, true, "next"))
@@ -668,10 +718,11 @@ module Authority {
     .then(humanStart("human")).then(humanFinish).then(humanDecision("human"))
     .expect(reply.refusal == "Version_Conflict" and db.phase == "needsDecision" and
       db.version == 6 and db.fence == 4 and host.entries == 1 and db.humanResult == 1 and safe)
-  run root_run = init.then(configure("human")).then(humanDecision("machine"))
+  action rootThroughGeneration = init.then(configure("human")).then(humanDecision("machine"))
     .expect(reply.refusal == "Rerun_Required").then(humanDecision("human"))
     .then(humanStart("attempt")).then(humanStart("session")).then(humanStart("evidence")).then(humanStart("toVersion"))
-    .then(humanStart("generation")).then(humanStart("fence")).then(humanStart("unreconciled")).then(humanStart("not_latest"))
+    .then(humanStart("generation"))
+  run root_run = rootThroughGeneration.then(humanStart("fence")).then(humanStart("unreconciled")).then(humanStart("not_latest"))
     .then(humanStart("not_applied")).expect(host.entries == 0 and db.version == 4 and safe)
     .then(humanStart("human")).then(humanStart("human")).expect(host.entries == 1 and db.version == 5 and safe)
     .then(humanFinish).then(reopen).expect(not(noRoot) and safe)
@@ -680,18 +731,20 @@ module Authority {
     .then(answer).then(recover(true, validWall))
     .expect(not(noStaleRefusal) and historicalSource and host.sinks == 1 and safe)
 
-  run recovery_boundary_run = init.then(configure("recovery"))
+  action recoveryAcrossExpiry = init.then(configure("recovery"))
     .then(recover(true, validWall)).expect(reply.refusal == "Pending_Refused" and safe)
     .then(suspend(true, "rollback")).then(recover(true, predecessorExpiry))
     .expect(db.reports == 0 and reply.refusal == "Pending_Refused" and safe)
     .then(recover(true, predecessorExpiry - 1)).expect(not(noRecovery) and safe)
     .then(recover(true, predecessorExpiry)).expect(reply.disposition == "Observed" and safe)
     .then(recover(true, predecessorExpiry + 1)).expect(reply.disposition == "Observed" and safe)
+  action recoveryAfterAnswer = recoveryAcrossExpiry
     .then(recoverWith(true, validWall, "report_binding")).expect(reply.refusal == "Pending_Refused" and safe)
     .then(recoverWith(true, validWall, "task_payload")).expect(reply.refusal == "Pending_Refused" and safe)
     .then(recover(false, validWall)).expect(reply.refusal == "Pending_Refused" and safe)
     .then(answer).then(recover(true, predecessorExpiry)).expect(reply.refusal == "Pending_Refused" and safe)
     .then(recover(false, validWall)).expect(reply.refusal == "Pending_Refused" and safe)
+  run recovery_boundary_run = recoveryAfterAnswer
     .then(ordinaryStart).expect(reply.refusal == "Reservation_Pending" and historicalSource and safe)
     .then(commit(1, "commit")).expect(reply.refusal == "Commit_Gate" and historicalSource and safe)
     .then(nominate(1)).expect(host.a.approval and historicalSource and safe)
@@ -720,13 +773,14 @@ module Authority {
       db.version == 6 and db.fence == 4 and db.cursor == 5 and host.sinks == 1 and not(db.claim) and safe)
     .then(reopen).expect(reply.disposition == "Observed" and db.receipt == 1 and host.sinks == 1 and safe)
 
-  run generation_reread_run = init.then(configure("gate"))
+  action generationRereadRefusals = init.then(configure("gate"))
     .then(nominate(1)).then(transfer(1, true, "source_version", validWall, 1, ttl, approvalEnd, "commit"))
     .expect(reply.refusal == "Commit_Gate" and safe)
     .then(nominate(1)).then(transfer(1, true, "source_generation_column", validWall, 1, ttl, approvalEnd, "commit"))
     .expect(reply.refusal == "Writer_Unverified" and safe)
     .then(nominate(1)).then(transfer(1, true, "source_generation_both", validWall, 1, ttl, approvalEnd, "commit"))
     .expect(reply.refusal == "Writer_Unverified" and safe)
+  run generation_reread_run = generationRereadRefusals
     .then(nominate(1)).then(commit(1, "commit")).expect(not(noTransfer) and safe)
     .then(deliverAt(1, "owner_generation", validWall)).expect(reply.refusal == "Lease_Lost" and safe)
     .then(deliver(1)).expect(db.rawRegistration == "delivered" and db.generation == 2 and safe)
@@ -748,7 +802,8 @@ module Authority {
     .expect(db.rawRegistration == "delivered" and db.registeredExpiry == issued + 2 * shortTtl and safe)
 
   // All 61 input rows of the archived seed 12345 run-113, in order.
-  run retained_run113_run = init
+  // Prefix actions keep the serialized then/expect trees shallow.
+  action retainedThroughRow9 = init
     .then(configure("recovery"))
     .then(suspend(true, "commit"))
     .then(close)
@@ -758,6 +813,7 @@ module Authority {
     .then(commit(2, "rollback"))
     .then(recover(false, validWall)).expect(reply.refusal == "Pending_Refused" and safe)
     .then(commit(2, "commit"))
+  action retainedThroughRow18 = retainedThroughRow9
     .then(recover(true, validWall)).expect(reply.refusal == "Pending_Refused" and safe)
     .then(recover(true, validWall)).expect(reply.refusal == "Pending_Refused" and safe)
     .then(recover(true, validWall)).expect(reply.refusal == "Pending_Refused" and safe)
@@ -767,6 +823,7 @@ module Authority {
     .then(prompt(1, true, false, "current", issued, 0, ttl, approvalEnd))
     .then(recover(false, validWall)).expect(reply.refusal == "Pending_Refused" and safe)
     .then(commit(2, "commit"))
+  action retainedThroughRow27 = retainedThroughRow18
     .then(prompt(1, true, false, "current", issued, 0, ttl, approvalEnd))
     .then(recover(true, validWall)).expect(reply.refusal == "Pending_Refused" and safe)
     .then(commit(1, "rollback"))
@@ -776,6 +833,7 @@ module Authority {
     .then(commit(2, "rollback"))
     .then(ordinaryStart)
     .then(recover(false, validWall)).expect(reply.refusal == "Pending_Refused" and safe)
+  action retainedThroughRow36 = retainedThroughRow27
     .then(recover(true, validWall)).expect(reply.refusal == "Pending_Refused" and safe)
     .then(recover(true, validWall)).expect(reply.refusal == "Pending_Refused" and safe)
     .then(commit(1, "unknown_empty"))
@@ -785,6 +843,7 @@ module Authority {
     .then(recover(true, validWall)).expect(reply.refusal == "Pending_Refused" and safe)
     .then(commit(2, "commit"))
     .then(ordinaryStart)
+  action retainedThroughRow45 = retainedThroughRow36
     .then(commit(2, "commit"))
     .then(prompt(1, true, false, "current", issued, 0, ttl, approvalEnd))
     .then(recover(false, validWall)).expect(reply.refusal == "Pending_Refused" and safe)
@@ -794,6 +853,7 @@ module Authority {
     .then(recover(true, predecessorExpiry)).expect(reply.refusal == "Pending_Refused" and safe)
     .then(commit(1, "unknown_empty"))
     .then(ordinaryStart)
+  action retainedThroughRow54 = retainedThroughRow45
     .then(ordinaryStart)
     .then(ordinaryStart)
     .then(commit(2, "rollback"))
@@ -803,6 +863,7 @@ module Authority {
     .then(recover(true, validWall)).expect(reply.refusal == "Pending_Refused" and safe)
     .then(prompt(1, true, false, "current", issued, 0, ttl, approvalEnd))
     .then(recover(false, validWall)).expect(reply.refusal == "Pending_Refused" and safe)
+  run retained_run113_run = retainedThroughRow54
     .then(prompt(1, true, false, "current", issued, 0, ttl, approvalEnd))
     .then(prompt(1, true, false, "current", issued, 0, ttl, approvalEnd))
     .then(recover(true, validWall)).expect(reply.refusal == "Pending_Refused" and safe)
