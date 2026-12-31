@@ -69,7 +69,10 @@ set -e
 model=tests/desktop_delivery/managed/generation.qnt
 python3 -B scripts/migration/formal.py raven quint check "$model"
 python3 -B scripts/migration/formal.py quint run "$model" --backend rust --invariant safe --max-samples 1000 --max-steps 60 --seed 12345 --n-traces 1000 --out-itf "$random/{seq}.itf.json"
-python3 -B scripts/migration/formal.py quint test "$model" --backend rust --match '_run$' --seed 12345 --out-itf "$directed/{test}.itf.json"
+# Select the directed run declarations. The omit_run action is a separate negative control.
+runs=$(awk '$1 == "run" && $2 ~ /_run$/ { names = names sep $2; sep = "|"; count++ }
+    END { if (count != 19) exit 1; print "^(" names ")$" }' "$model")
+python3 -B scripts/migration/formal.py quint test "$model" --backend rust --match "$runs" --seed 12345 --out-itf "$directed/{test}.itf.json"
 python3 -B scripts/migration/formal.py raven quint verify "$model" --invariant safe
 
 for property in noApprovedStart noMixedFirstRefusal noAppOnlyReplacementRefusal \
@@ -92,4 +95,4 @@ do
 done
 ```
 
-Require all directed `*_run` traces and the full Rust simulation inventory before verification. Require exhaustive `safe` and actual counterexamples for all seven reachability properties and every omission, using Rust first for refutation. Compare each omission trace to its intended comparison and cut. A failed command, incomplete log or 180-second timeout leaves the corresponding obligation open. Keep replay and native acceptance separate. Run these model obligations before dependent Odin changes, then replay against the current native guard and exercise the approved offline acceptance cases.
+Require all 19 directed `run` traces and the full Rust simulation inventory before verification. Require exhaustive `safe` and actual counterexamples for all seven reachability properties and every omission, using Rust first for refutation. Compare each omission trace to its intended comparison and cut. A failed command, incomplete log or 180-second timeout leaves the corresponding obligation open. Keep replay and native acceptance separate. Run these model obligations before dependent Odin changes, then replay against the current native guard and exercise the approved offline acceptance cases.
