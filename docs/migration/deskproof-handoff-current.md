@@ -14,7 +14,8 @@ key on return even if the parent writer is still suspended. Failed
 persistence or uncertain custody cannot authorize reuse. No observation
 may confer authority or advance a suspended operation.
 
-Design only at 4169ea26, with 69da0cf0 and 60ad6baa integrated. Retain
+Design only, revising 65dacec2 on the 4169ea26 integration of 69da0cf0
+and 60ad6baa. **No verification verdict.** Retain
 [base](deskproof.md), [repair](deskproof-repair.md), [settlement](deskproof-handoff-counterexample.md),
 [private seams](deskproof-private-seams.md), [transport](deskproof-transport.md)
 and [launch ABI](deskproof-launch-abi.md) in full. No model, theorem,
@@ -116,13 +117,133 @@ Bound the first edit to tests/deskproof/private/desktopjobs/handoff_steps_darwin
 and tests/deskproof/replay/handoff/{transport_darwin,replay_darwin,transport_darwin_test}.odin.
 Keep the existing entry, link, stage, decoder gates, ordinary tests,
 child and product frozen. First capture the two unchanged current
-attempts. Then implement exact observations through the two Prepare
+attempts, including any admission failure. Then repair bound admission
+below and repeat both against the newly pinned runner before extending
+observations. Require exact observations through the two Prepare
 prefixes and a separate successful Prepare through Reserved control.
 No new state machine or algorithm in this increment. Stop on the first
 unsupported operation. Do not consume a suffix after a failed comparison.
 Obtain later fault and reap evidence independently through the retained
 standalone histories and separately bound controls. They give no missing
 row credit. Require fresh review before extending scope.
+
+### Bound admission before any fixture
+
+Apply transport lines 127–168 and launch ABI lines 142–152 in
+`replay/handoff/replay_darwin.odin` (paths below relative to
+`tests/deskproof`). One launch owns one trace and one immutable identity
+through completion. Preserve the following order.
+
+1. At `check_trace` replace the fd 9 GETFD branch (lines 27–36) with
+   `#config(DESKPROOF_BOUND, false)`. False retains ordinary direct
+   controls without touching launch descriptors or earning bound credit.
+   True requires exactly `[runner, "handoff", path]` even for public
+   replay. Check before the first effect since `replay/main_darwin.odin`
+   loops over paths. Missing, unreadable or malformed fd 9 always fails.
+   Neither descriptor presence nor the filename chooses a route.
+2. Establish caller custody in the outer bound entry **before** scratch
+   allocation, argument rejection, launch or trace reads. Stage's
+   `run_history` (transport/stage.py:1207–1246) supplies only 9 for public
+   and 9 and 12 for private. Record inherited slots once at entry under
+   that closed descriptor set, before any open or reuse (initial fstat
+   for cleanup only, EBADF means absent, other uncertainty fails closed).
+   Require agreement with the sealed route before effects. Never wait
+   for successful bind to account for inherited 12 or probe a slot later.
+   Keep 9 through `sealed_plan`. On every exit independently close each
+   still-owned descriptor once, including on arena, read, decode, bind,
+   route, clock, diagnostics and open failures. Check both closes before
+   returning even after an earlier error. Never retry a failed close.
+3. Save `link.launch_identity()` for Handoff, read one stable owned
+   buffer with `read_bound_trace` (itf_darwin.odin:520 onward), and
+   retain it through decode and bind. Preserve the absolute 2..1023
+   byte path, regular 0400 single-link owner, stable pins, exact read,
+   EOF and checked close, 0 < bytes < max(int), 1..2^32−1 rows including
+   init and all smaller limits. For ordinary positive schemas use
+   `decode_trace` with bound schema/start, independent init and all
+   rows checked, and compare actual count before narrowing. For frozen
+   use the existing validator inside bind on those same bytes.
+4. Retain the Plan on **both** paths. Currently `replay_bound` (228–246)
+   returns early on frozen bind and discards the other returned identity.
+   Require successful `link.bind`, successful `link.launch_info(&plan)`
+   and exact returned Identity equality with the saved value before
+   accepting even a historical comparison or calling replay or open.
+   Compare lane, schema, start, rows, nonce, launch, inventory, entry,
+   model, trace and build. In transport/link/session_darwin.odin:93–140
+   bind rereads 9 and checks selectors and trace. Only the whole identity
+   also ties that read to the original SHA-256 of every launch byte
+   (frame_darwin.odin:13–19,287–309). Reject any drift without fallback.
+5. Route once by validated images. Public has neither companion nor
+   worker and never opens a peer. Private requires both the companion
+   and pinned sibling noko. Carry the same ownership flag into
+   `replay_companion` (249–271). Immediately after `link.open`, even on
+   error, relinquish 12 iff `client.projection_consumed` is true.
+   Require consumption on success. In session_darwin.odin:632–651 the
+   flag changes only after projection validation, before ledger, wire
+   and channel setup. Link alone closes after transfer. Follow the
+   transfer in replay/owner/replay_darwin.odin:587–596, with earlier
+   custody than replay/owner/itf_darwin.odin:109–160. Preserve abort,
+   partial log finalization and ordered caller cleanup errors through
+   `finish_diagnostics`. Any failed cleanup defeats success.
+
+### Which executions count
+
+Keep transport/stage.py:869–915 and replay/handoff/itf_darwin.odin:305–445,480–517
+as independent checks. Require approved inventory and generator inputs
+before dispatch. No new predicate or change to assertion order.
+
+* Legacy schema 1 has 38 slot fields and last, start 1 only. Current
+  schema 3 has all 54, last, dispatched and four history fields. Require
+  exact MODEL and status `ok` for both, on their reviewed public or
+  private routes. Current starts 1..4 use (), (0,0), (2^56−2,0), (0,6)
+  respectively. Only directed physical_independent_ticket_run gets 4.
+  Use the transport length vector by name at seed 12345 for all 69,
+  and indices 0..999 at depth 60, exactly 61 states each for starts
+  1..3 only. No diagnostic length cap on these inputs.
+* Frozen schema 2 has 54, last and dispatched only. Keep ABI selectors
+  1..4 public negative only. The existing validator admits just the two
+  reviewed violations at starts 2 and 3, exactly 12 rows each. Require
+  sealed entry model digest, unambiguous generator source and status
+  `violation` (transport/link/entry_darwin.odin:108–151). Preserve each
+  11-row good preimage and 12-row failing prefix, Rust directed seed
+  12345, separately from both original exhaustive failures and frozen
+  safe refutations on step (20000 × 60, seed 42). The reproduction
+  baselines with status `ok` are comparison inputs only. Require first
+  disagreement at 11 exactly as above. A successful validator or printed
+  diagnostic supplies no positive execution.
+* Run the bound public serial ceiling (5 rows) and independent-ticket
+  (8 rows) controls (handoff.qnt:697–705) and real private exchanges.
+  Keep both current regression words whole (rows
+  0..11, handoff.qnt:735–749). Separately bind diagnostic prefixes
+  through Prepare (0..8), loss (0..9), observation (0..10) and the
+  successful Instance control through reserve (0..16, physicallyReserved)
+  then Reserved frame (17), following handoff.qnt:672–675,767–783,802–803.
+  Keep the five-row ticket prefix separate. Use the approved parent
+  digest, field, zero-based occurrence in [0,N) and intended first
+  failure for each negative. For failure at i preserve
+  i+1 rows and the i-row preimage (none at zero). Never truncate a
+  positive, count a parked writer as clean completion or skip an earlier
+  failure to reach a later cut.
+
+In `transport_darwin_test.odin` pair unchanged launches with one fault
+at a time. Include ordinary controls with incidental fd 9, bound missing
+or corrupt 9, extra path, missing or extra 12, changed launch hash with
+unchanged selectors and trace, and frozen identity drift. Exercise each
+early return above, rejected projection and failure after consumption.
+Observe exactly one close per inherited handle, untouched reuse sentinels,
+first error plus close failures and zero unauthorized effects. Require
+the valid private twin to reach actual init and dispatch via
+`exchange_rows` and `handoff_apply` (private/desktopjobs/handoff_steps_darwin.odin:1806 onward),
+with real peer and worker evidence at spawn. Public positives must enter
+`replay`. Require every comparison and checkpoint and complete terminal
+receipts for success. A bound refusal, decoder-only pass, test double
+or zero process status alone cannot stand in for either replay.
+Retain the checked outer end T + 8000 × (N + 3) + reviewed wait budget
+in monotonic ms, with the last 8000 reserved for abort. Bound ordinary
+comparisons through checkpoint and close through wait and diagnostics
+to 8000 ms each without resets. Preserve both complete streams and
+the 65536-byte maximum for companion.json. Timeout gives no verdict.
+
+### Observation work after admission
 
 * Replace the partial Native_Cut evidence on both sides with the
   transport's counted seven groups in order, occurrence, attempted,
@@ -362,7 +483,7 @@ preimage, complete command, absolute log paths, companion logs and
 report, terminal exits and negative first differences. No partial credit
 from missing exits, unresolved cleanup or a diagnostic alone.
 
-Retain all 28 safe conjuncts, tagStable, pairStable, callbackClass,
+Retain all 34 safe conjuncts (handoff.qnt:533–573), tagStable, pairStable, callbackClass,
 definedness, all 12 exhaustive obligations, seven original and eight
 additional intended violations and six negative-prefix safety checks.
 Preserve all four Execution theorems and mutation controls. Keep both
@@ -370,7 +491,8 @@ red physical logs, original and corrected regression routes, 69 directed
 words / 1081 rows and 1000 × 61 rows for each of init, physicalInit and
 physicalSerialInit at seed 12345. Independent ticket is directed only.
 Keep full transport totals 209 / 2538 and 12000 / 732000 separately.
-No bound reduction or change to the open state-count target.
+Keep the under-10,000 state target open against the historical 64,015
+init states. No bound reduction.
 
 Coordinator alone reuses intact identical formal keys including imports,
 options, tools and Raven commit, checks ready Veil, simulates and verifies
