@@ -39,7 +39,7 @@ native_compiler_closed_and_opt_in :: proc(t: ^testing.T) {
 		op, view, typed := native(&plan, 1)
 		testing.expect(t, typed)
 		switch row in view {
-		case Google_Service_View, Gmail_View: testing.expect(t, false, "public fixture lowered as a connector")
+		case Google_Service_View, Gmail_View, Wrike_View, Resend_View, DocumentOCR_View: testing.expect(t, false, "public fixture lowered as a connector")
 		case Public_Search_View:
 			testing.expect(t, op == .Public_Search && row.query == "example" && row.provider_count == 1)
 		case Public_Page_View:
