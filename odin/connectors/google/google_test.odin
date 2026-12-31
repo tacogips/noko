@@ -66,7 +66,8 @@ scopes_match_the_rust_table :: proc(t: ^testing.T) {
 			if _, ok := scopes_for({service, access}); ok {valid += 1}
 		}
 	}
-	testing.expect_value(t, valid, 17)
+	testing.expect_value(t, len(rows), 17 + 4)
+	testing.expect_value(t, valid, len(rows))
 	for bad in ([]string{"google-service", "google-service:draft", "docs:draft", "gmail:writer", "calendar:owner", "youtube", "", "gmail:", ":reader", "Gmail"}) {
 		_, ok := need_parse(bad)
 		testing.expectf(t, !ok, "%q", bad)
