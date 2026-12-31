@@ -10,6 +10,16 @@ import "core:time"
 Change_Source :: struct {
  bytes, bundle_body: []u8,
  allocator: mem.Allocator,
+ file: Source_File,
+}
+
+// Identity of the selected filesystem entry, taken from the stat checked
+// against both the opened descriptor and the named entry.
+Source_File :: struct {
+ device, inode, links: u64,
+ size: i64,
+ uid, mode: u32,
+ modified_s, modified_ns, changed_s, changed_ns: i64,
 }
 
 release_change_source :: proc(source: ^Change_Source) {
@@ -228,7 +238,12 @@ capture_directory :: proc(c: ^Bundle_Capture, fd: posix.FD, parent: int) -> Erro
 capture_selected :: proc(c: ^Bundle_Capture, fd: posix.FD, before: posix.stat_t, directory: bool) -> (Change_Source, Error) {
  if e := capture_verify(c,fd,nil,before); e != .None { return {},e }
  if e := capture_local(&c.guard,fd); e != .None { return {},e }
- source := Change_Source{allocator = c.allocator}
+ source := Change_Source{allocator = c.allocator, file = {
+  device = u64(before.st_dev), inode = u64(before.st_ino), links = u64(before.st_nlink), size = i64(before.st_size),
+  uid = u32(before.st_uid), mode = u32(transmute(posix._mode_t)before.st_mode),
+  modified_s = i64(before.st_mtim.tv_sec), modified_ns = i64(before.st_mtim.tv_nsec),
+  changed_s = i64(before.st_ctim.tv_sec), changed_ns = i64(before.st_ctim.tv_nsec),
+ }}
  published := false
  defer if !published { release_change_source(&source) }
  if directory {

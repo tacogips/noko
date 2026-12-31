@@ -234,3 +234,21 @@ catalog_launch_expiry_at_final_hook :: proc(t: ^testing.T) {
 		testing.expect(t, posix.fstatat(posix.FD(f.fd), leaf, &st, {.SYMLINK_NOFOLLOW}) != .OK && posix.errno() == .ENOENT)
 	}
 }
+
+@(test)
+catalog_desktop_guard_is_checked_again_under_the_held_selection :: proc(t: ^testing.T) {
+	f: Selection_Fixture
+	if !open_selection_fixture(t, &f) {return}
+	defer _ = posix.close(posix.FD(f.fd))
+	key := catalog.Snapshot{authority = f.authority, id = "demo", sequence = 1}
+	caller := catalog.Caller{principal = "local", read = true, source = true}
+	run := Catalog_Run_State{root = f.root, expected = key}
+	selected: runhost.Catalog_Selected
+	live := true
+	bound := proc(user: rawptr) -> bool {return (^bool)(user)^}
+	if !testing.expect_value(t, catalog_run_begin_as(&run, &selected, caller, nil, bound, &live, context.allocator), runhost.Catalog_Status.Ok) {return}
+	defer _ = catalog_run_release(&run)
+	testing.expect_value(t, catalog_run_revalidate(&run), runhost.Catalog_Status.Ok)
+	live = false
+	testing.expect_value(t, catalog_run_revalidate(&run), runhost.Catalog_Status.Conflict)
+}

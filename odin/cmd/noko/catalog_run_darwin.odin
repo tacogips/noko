@@ -21,6 +21,9 @@ Catalog_Run_State :: struct {
  opened: bool,
  caller: catalog.Caller,
  retained, cleanup_failed: bool,
+ bound: proc(ctx: rawptr) -> bool,
+ bound_ctx: rawptr,
+ pair: Maybe(catalog.Digest_Pair),
 }
 
 CATALOG_PATH_BUF :: 1024
@@ -57,7 +60,9 @@ catalog_run_current_head :: proc(o: ^catalog.Owner, caller: catalog.Caller, key:
 catalog_run_begin :: proc(ctx: rawptr, out: ^runhost.Catalog_Selected) -> runhost.Catalog_Status {
  export := clispec.rights_of(.Export)
  caller := catalog.Caller{principal = runhost.NATIVE_CATALOG_OWNER, read = export.read, source = export.source}
- return catalog_run_begin_as((^Catalog_Run_State)(ctx), out, caller, nil, nil, nil, context.allocator)
+ st := (^Catalog_Run_State)(ctx)
+ if st == nil { return .Usage }
+ return catalog_run_begin_as(st, out, caller, st.pair, st.bound, st.bound_ctx, context.allocator)
 }
 
 catalog_run_begin_as :: proc(
@@ -83,6 +88,7 @@ catalog_run_begin_as :: proc(
    st.selection = selection
    selection = {}
    st.opened = true
+   st.bound, st.bound_ctx = bound, ctx
    catalog_run_count("snapshot_read")
    catalog_run_pause(CATALOG_RUN_BEGIN_SELECTED)
    key := catalog.durable_key(&st.selection)
@@ -112,7 +118,9 @@ catalog_run_close_owner :: proc(
 catalog_run_validate_held :: proc(st: ^Catalog_Run_State, a: mem.Allocator) -> runhost.Catalog_Status {
  if st == nil || !st.opened { return .Usage }
  if err := catalog.durable_check(&st.selection); err != .None { return catalog_run_status(err) }
- return catalog_run_current_head(&st.owner, st.caller, st.expected, a)
+ status := catalog_run_current_head(&st.owner, st.caller, st.expected, a)
+ if status == .Ok && st.bound != nil && !st.bound(st.bound_ctx) { return .Conflict }
+ return status
 }
 
 catalog_run_revalidate :: proc(ctx: rawptr) -> runhost.Catalog_Status {
@@ -184,6 +192,15 @@ catalog_workflow_run :: proc(tail: []string) -> int {
  }
  req, kind := runhost.parse_request("run", tail)
  if kind != .Ok || !req.has_snapshot { return 2 }
+ return catalog_workflow_run_checked(req)
+}
+
+// Entry for the private child after checking the inherited descriptors and
+// admission envelope. This call acquires and releases the catalog roots.
+catalog_workflow_run_checked :: proc(req: runhost.Request, pair: Maybe(catalog.Digest_Pair) = nil,
+ bound: proc(ctx: rawptr) -> bool = nil, ctx: rawptr = nil) -> int {
+ req := req
+ if !req.has_snapshot || (bound == nil) != (pair == nil) { return 2 }
  root, valid := catalog_read_root()
  if !valid { _ = pdfcli.write_all(.Err, "noko: catalog root unavailable\n"); return 1 }
  if !catalog_run_roots_apart(root, req.root) {
@@ -195,6 +212,7 @@ catalog_workflow_run :: proc(tail: []string) -> int {
   root = root,
   expected = catalog.Snapshot{authority = req.snapshot.authority, id = req.snapshot.id, sequence = req.snapshot.sequence},
   inputs = ph.input_view(&req.inputs),
+  pair = pair, bound = bound, bound_ctx = ctx,
  }
  host := runhost.Catalog_Host{ctx = &state, begin = catalog_run_begin, revalidate = catalog_run_revalidate, release = catalog_run_release}
  // lifetime: cfg outlives the catalog host and its worker pool.

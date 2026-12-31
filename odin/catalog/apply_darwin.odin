@@ -5,6 +5,13 @@ import "core:time"
 
 // apply publishes a complete batch and its durable receipt in one transaction.
 apply :: proc(o: ^Owner, caller: Caller, key: Request_ID, change: Change, a: mem.Allocator) -> (Receipt, Error) {
+ return apply_expected_active(o, caller, key, change, nil, a)
+}
+
+// The desktop replacement uses the state it showed, even when activation
+// changes at the same sequence. Receipt replays precede the precondition.
+apply_expected_active :: proc(o: ^Owner, caller: Caller, key: Request_ID, change: Change, expected_active: Maybe(bool), a: mem.Allocator) -> (Receipt, Error) {
+ if _, checked := expected_active.?; checked && (change.intent != .Update || len(change.items) != 1) { return {}, .Invalid_Input }
  if o == nil || o.db == nil || o.quarantined { return {}, .Invalid_Input }
  fingerprint, err := change_fingerprint(o.root.authority, caller, key, change)
  if err != .None { return {}, err }
@@ -29,6 +36,11 @@ apply :: proc(o: ^Owner, caller: Caller, key: Request_ID, change: Change, a: mem
   return replay, .None
  }
  if re != .Missing { return {}, re }
+ if was_active, checked := expected_active.?; checked {
+  head, exists, head_error := query_head(o, change.items[0].id)
+  if head_error != .None { return {}, head_error }
+  if !exists || !head.live || head.inactive == was_active { return {}, .Conflict }
+ }
  ids: i64
  if change.intent == .Import { ids = i64(len(change.items)) }
  limits, le := load_limits(o.db, i64(len(change.items)), ids)
