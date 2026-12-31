@@ -80,7 +80,10 @@ def direct_digest(journey, database):
     log = journey.logs / "direct-digest.log"
     log.write_bytes(result.stdout + result.stderr + f"\nexit={result.returncode}\n".encode())
     assert result.returncode == 0 and not result.stderr, log
-    return result.stdout
+    # stdout is one JSON line. The stored result is the exact payload
+    # without the CLI line terminator.
+    assert result.stdout.endswith(b"\n") and result.stdout.count(b"\n") == 1, log
+    return result.stdout[:-1]
 
 
 def result_bytes(journey, run_id):

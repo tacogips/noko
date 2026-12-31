@@ -179,8 +179,8 @@ def catalog_stop(base, noko, driver):
     c = Native(base, "catalog-agent-stop", noko, driver, agent=True)
     c.install_agent("a")
     result, = c.run_driver("desktop-catalog-stop", c.model)
-    number = result["run"]
-    status = json.loads(c.cli("workflow", "status", "--store", c.app / "runs" / str(number), "--run-id", number))
+    number = str(result["run"])
+    status = json.loads(c.cli("workflow", "status", "--store", c.app / "runs" / number, "--run-id", number))
     require(status["terminal"]["cause"] == "cancelled", "exact Catalog cancel winner")
     observations = [json.loads(line) for line in (c.base / "a" / "claude.obs").read_text().splitlines()]
     require(sum("argv" in event for event in observations) == 1, "Catalog approval dispatched twice")
