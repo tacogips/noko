@@ -26,6 +26,7 @@ SCOPES = "https://www.googleapis.com/auth/"
 BASE = "/gmail/v1/users/me/"
 CANARY = b"canary-productivity-"
 ACCESS = "Bearer canary-productivity-access"
+FRESH_EXPIRY = 4_102_444_800  # 2100-01-01 UTC, including the legacy collection path
 
 
 def compact(value):
@@ -130,7 +131,7 @@ class Journey:
             assert not run.stderr, prefix
         return run.stdout
 
-    def seed(self, account, scopes, expiry=0):
+    def seed(self, account, scopes, expiry=FRESH_EXPIRY):
         self.cli("productivity-fixture-seed", account, scopes, expiry)
 
     def register(self, name, operation, *, encode=compact, status=0):
