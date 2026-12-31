@@ -1768,6 +1768,11 @@ execute_reopen :: proc(s: ^Session, out: ^Report, existing_only := false) {
 			return
 		case .Proceed:
 		}
+		if req.op == .Resume && s.is_native && verdict == .Granted && s.native_live &&
+		   !safety && !native_resume_admission(s) {
+			report_error(out, "denied")
+			return
+		}
 		if verdict == .Granted && launches {
 			s.has_grant = plan.agents > 0
 			if s.profile_on {

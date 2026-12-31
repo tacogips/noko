@@ -8,6 +8,7 @@ import "core:sys/posix"
 import spec "../connectors/googleservice/spec"
 import fpl "../flowplan"
 import fr "../flowrun"
+import rs "../runstate"
 
 @(private)
 Native_Slot :: struct {
@@ -42,9 +43,50 @@ native_view_at :: proc(s: ^Session, step: u32) -> (fpl.Native_Op, fpl.Native_Vie
 	return op, view, true
 }
 
+// Called on the verified head under the resume owner, before Recover can
+// rotate a reservation. A dispatch or a native receipt is recovery evidence,
+// even if the approval is no longer fresh.
+@(private)
+native_resume_admission :: proc(s: ^Session) -> bool {
+	if s.admitted.natives != 1 {return true}
+	head := s.head
+	sched := &head.scheduler
+	if !sched.admitted || sched.phase != .Running || sched.has_wave {return true}
+	step: u32
+	switch head.active_n {
+	case 0:
+		if sched.live_n != 0 || !sched.has_ready || sched.used >= sched.limit {return true}
+		step = sched.ready
+	case 1:
+		entry := head.active[0]
+		if entry.phase != .Reserved || entry.key.ticket.wave != 0 || entry.key.ticket.item != 0 {return true}
+		step = entry.key.ticket.step
+	case:
+		return true
+	}
+	if step >= u32(s.plan.n_steps) || sched.used > len(head.receipts) {return false}
+	if fr.plan_node_kind(s.plan, step) != .Plugin {return true}
+	op, view, typed := native_view_at(s, step)
+	if !typed {return false}
+	#partial switch native in view {
+	case fpl.Wrike_View:
+		if native.operation != .Tasks_Create {return true}
+	case fpl.Resend_View:
+		if native.operation != .Emails_Batch && native.operation != .Emails_Update {return true}
+	case fpl.Gmail_View:
+		if op != .Gmail_Draft_Create {return true}
+	case:
+		return true
+	}
+	for receipt in head.receipts[:sched.used] {
+		if receipt.disposition != rs.Disposition.Absent && receipt.ticket.step == step {return true}
+	}
+	return native_dispatch_allowed(s, step, fresh = true)
+}
+
 // The coordinator also calls this after a result is staged. Only worker
-// preparation requires an unused approval. Publication checks the same seal
-// and live binding after the intent has been consumed.
+// preparation and first-launch resume admission require an unused approval.
+// Publication checks the same seal and live binding after consumption.
 @(private)
 native_dispatch_allowed :: proc(s: ^Session, step: u32, fresh := false, gmail: ^Native_Gmail_Config = nil, service: ^Service_Config = nil) -> bool {
 	if !s.native_live {return false}
