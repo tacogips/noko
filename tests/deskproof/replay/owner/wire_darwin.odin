@@ -649,7 +649,7 @@ Native_Row :: struct {
 	stage: u8,
 	decode: Native_File,
 	submitted_at: u64,
-	deadline: i64,
+	deadline, expired_at: i64,
 	expired, exited, retired, last_fault: bool,
 	poll: [Poll_Site]Native_Call,
 	ready_remove, process_pre_remove, process_remove, exit_remove: Native_Removal,
@@ -727,6 +727,7 @@ native_row :: proc(c: ^link.Cursor, n: ^Native_Row, input: Input, result: Result
 	n.claim, n.ack, n.decoded = native_record(c, 2), native_record(c, 2), native_record(c, 2)
 	n.stage, n.decode = link.get_be(c, u8), native_file(c)
 	n.submitted_at, n.deadline = link.get_be(c, u64), link.get_i64(c)
+	n.expired_at = link.get_i64(c)
 	n.expired, n.exited, n.retired, n.last_fault = link.get_bool(c), link.get_bool(c), link.get_bool(c), link.get_bool(c)
 	for &call, site in n.poll {
 		payload := Native_Value.Flag

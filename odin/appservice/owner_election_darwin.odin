@@ -29,6 +29,10 @@ attach_owner :: proc(o: ^Desktop_Owner, deadline: time.Tick, obs: $O, trials: $T
 		if !closed {o.fault = true}
 		when O != Owner_Unobserved {
 			obs.attach_close.value = closed
+			if !closed {
+				obs.attach_close.native_set = true
+				obs.attach_close.native_error = i64(posix.errno())
+			}
 			owner_note_done(obs, &obs.attach_close)
 		}
 	}
@@ -478,6 +482,10 @@ owner_close_body :: proc(o: ^Desktop_Owner, obs: $O, slot: $S) -> bool {
 		closed := posix.close(fd) == .OK
 		when O != Owner_Unobserved {
 			slot.fds[occurrence].value = closed
+			if !closed {
+				slot.fds[occurrence].native_set = true
+				slot.fds[occurrence].native_error = i64(posix.errno())
+			}
 			owner_note_done(obs, &slot.fds[occurrence])
 		}
 		ok = closed && ok

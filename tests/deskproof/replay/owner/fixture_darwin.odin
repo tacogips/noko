@@ -296,7 +296,7 @@ Native_History :: struct {
 	lock_pins: [2]app.Desktop_Pin,
 	identities: [2]Identity,
 	epoch, who, lock, challenge, submitted_at: u64,
-	deadline: i64,
+	deadline, expired_at: i64,
 	expired, retired, exited, fault, logical_read: bool,
 }
 
@@ -789,11 +789,13 @@ verify_native_projection :: proc(s: Site, n: ^Native_Row, h: ^Native_History, op
 	}
 	if h.deadline != 0 && h.deadline != n.deadline ||
 	   (h.deadline == 0 && n.deadline != 0 && op.op != .expire && op.op != .submit) ||
-	   n.expired != (h.expired || op.op == .expire) || n.submitted_at != h.submitted_at {
+	   n.expired != (h.expired || op.op == .expire) || n.submitted_at != h.submitted_at ||
+	   (op.op != .expire && n.expired_at != h.expired_at) ||
+	   (n.expired && (n.expired_at < n.deadline || n.expired_at < h.expired_at)) {
 		first^ = "owner.deadline.continuity"
 		return false
 	}
-	h.deadline, h.expired = n.deadline, n.expired
+	h.deadline, h.expired, h.expired_at = n.deadline, n.expired, n.expired_at
 	if op.op == .shutdown {
 		h.retired, h.exited = n.exit_retired, true
 	}

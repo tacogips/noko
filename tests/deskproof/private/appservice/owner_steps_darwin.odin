@@ -213,7 +213,7 @@ Owner_History :: struct {
 	physical, expired, logical_read, exited, retired, last_fault: bool,
 	who, epoch, lock_epoch, submitted_at: u64,
 	challenge: u64,
-	deadline: i64,
+	deadline, expired_at: i64,
 	named_ready, frozen_projection: Owner_Projection_Stamp,
 	named_record: Rendezvous,
 	lock_pins: [2]Desktop_Pin,
@@ -297,6 +297,11 @@ owner_cleanup :: proc(h: ^Owner_History) -> (errors, live: u32) {
 	h.client_trials = {}
 	delete(h.attach_trials)
 	h.attach_trials = nil
+	for closed in h.election.close.fds {
+		if closed.entry != 0 && (!closed.value || closed.completed <= closed.entry) {errors += 1; live += 1}
+	}
+	if h.election.attach_close.entry != 0 && (!h.election.attach_close.value ||
+	   h.election.attach_close.completed <= h.election.attach_close.entry) {errors += 1; live += 1}
 	if !owner_drop(h) {
 		errors += 1
 		for fd in h.probe.drop.fds {
@@ -382,7 +387,8 @@ owner_retirement_agrees :: proc(slot: ^Owner_Retirement, dir: posix.FD, name: cs
 @(private)
 owner_election_agrees :: proc(h: ^Owner_History, before, after: [4]Owner_Name) -> bool {
 	e := &h.election
-	if e.duplicate || e.allocation.entry == 0 || before[3] != after[3] {return false}
+	if e.duplicate || e.allocation.entry == 0 || before[3] != after[3] ||
+	   (e.attach_close.entry != 0 && !e.attach_close.value) {return false}
 	prior := &e.prior_record
 	if prior.entry != 0 {
 		if e.second_chain.completed >= e.prior.entry || !e.second_chain.value ||
@@ -937,7 +943,11 @@ owner_dispatch :: proc(h: ^Owner_History, op: Owner_Op, arg: i64) -> Owner_Step 
 		return {status = .Observed, field = .None, result = .Max}
 	case .Expire:
 		if h.deadline == 0 {h.deadline = time.tick_now()._nsec}
-		for time.tick_now()._nsec < h.deadline {time.sleep(time.Millisecond)}
+		for {
+			now := time.tick_now()._nsec
+			if now >= h.deadline {h.expired_at = now; break}
+			time.sleep(time.Millisecond)
+		}
 		h.expired = true
 		return {status = .Observed, field = .None, result = .Cut}
 	case .Stop:
@@ -1438,6 +1448,7 @@ owner_put_witness :: proc(cur: ^link.Cursor, h: ^Owner_History, live: Owner_Serv
 	link.put_be(cur, u8(h.decoded_as)+1)
 	link.put_be(cur, h.submitted_at)
 	link.put_i64(cur, h.deadline)
+	link.put_i64(cur, h.expired_at)
 	link.put_bool(cur, h.expired)
 	link.put_bool(cur, h.exited)
 	link.put_bool(cur, h.retired)
