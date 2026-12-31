@@ -63,9 +63,13 @@ def confinement(root, program):
     return f"""
 (version 1)
 (deny default)
+; macOS loads the shared cache from the system cryptex before main.
+; Import only the loader rules. Keep service access and fork denied.
+(import "dyld-support.sb")
 (allow process-exec (literal {executable}))
 (allow sysctl-read)
 (allow file-read-metadata)
+(allow file-map-executable (subpath "/System/Library") (subpath "/usr/lib") (literal {executable}))
 (allow file-read* (subpath "/System/Library") (subpath "/usr/lib")
     (subpath "/usr/share") (subpath "/private/var/db/timezone") (literal {executable}))
 (allow file-read* file-write* (subpath {case}))
