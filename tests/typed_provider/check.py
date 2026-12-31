@@ -341,6 +341,12 @@ def cases(binary, work):
     invoke(binary, work, "open-fails-before-write", decision, model, action="before-dial", code=1, opened=1)
     invoke(binary, work, "closed-output", decision, model, sink_failure=True, code=1, **live)
     invoke(binary, work, "refused", decision, model, code=1, **live, stderr=b"noko: decision refused\n", response=pack({
+        **good, "answers": {"answer": {"type": "refusal"}},
+    }))
+    # A refusal containing the synthetic credential is an invalid response.
+    # The plain refusal above exercises the separate fixed diagnostic.
+    invoke(binary, work, "refused-reflected", decision, model, code=1, **live,
+           stderr=b"noko: invalid decision response\n", response=pack({
         **good, "answers": {"answer": {"type": "refusal", "message": TOKEN.decode()}},
     }))
     invoke(binary, work, "bad-usage", decision, model, code=1, **live,
