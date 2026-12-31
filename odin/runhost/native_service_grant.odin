@@ -1,0 +1,203 @@
+package runhost
+
+import "core:strings"
+import ocr "../connectors/documentocr/spec"
+import resend "../connectors/resend/spec"
+import wrike "../connectors/wrike/spec"
+import fpl "../flowplan"
+
+// Values borrow argv through physical join. No field in a source document
+// can stand in for a runtime right in this union.
+Service_Grant :: union {Native_Wrike_Grant, Resend_Grant, DocumentOCR_Grant}
+
+Resend_Grant :: struct {
+	operation: resend.ID,
+	account, grant, read_grant, create_grant, headers_grant, body_grant: string,
+	key, apply, confirm, state_account, state_grant: string,
+	paid: bool,
+}
+
+DocumentOCR_Grant :: struct {
+	operation: ocr.ID,
+	version: ocr.Version,
+	account, apply, confirmation: string,
+	paid: bool,
+	reader_account, reader_grant, storage_account, input_read: string,
+	storage_grants: [3]string,
+}
+
+@(private)
+Service_Selectors :: struct {
+	version, read_grant, create_grant, headers_grant, body_grant: string,
+	key, state_account, state_grant, reader_account, reader_grant: string,
+	ocr_reader, ocr_reader_grant, storage_account: string,
+	storage_grants: [3]string,
+	paid_send, ocr_paid: bool,
+}
+
+@(private, rodata)
+OCR_STORAGE_GRANTS := [3]string{"buckets.get", "objects.get", "objects.list"}
+
+@(private)
+native_approval_fields :: proc(effect: bool, apply, confirm: string) -> bool {
+	return connector_hex(apply, 32) && connector_hex(confirm, 64) if effect else apply == "" && confirm == ""
+}
+
+@(private)
+native_service_selector :: proc(sel: Native_Selectors, name, account: string) -> (Service_Grant, bool) {
+	rights := sel.services
+	family, _, operation := strings.partition(name, ".")
+	switch family {
+	case wrike.FAMILY:
+		grant, ok := native_wrike_selector(sel.connector, sel.apply, sel.confirm)
+		if !ok {return nil, false}
+		grant.create_grant, grant.reader_account, grant.reader_grant = rights.create_grant, rights.reader_account, rights.reader_grant
+		rights.create_grant, rights.reader_account, rights.reader_grant = "", "", ""
+		if rights != {} || !wrike_workflow_rights(grant) {return nil, false}
+		return grant, true
+	case resend.FAMILY:
+		row := resend.get(fpl.resend_operation(name))
+		grant := Resend_Grant{
+			operation = row.id, account = account, grant = row.name, apply = sel.apply, confirm = sel.confirm,
+			read_grant = rights.read_grant, create_grant = rights.create_grant,
+			headers_grant = rights.headers_grant, body_grant = rights.body_grant,
+			key = rights.key, state_account = rights.state_account, state_grant = rights.state_grant, paid = rights.paid_send,
+		}
+		rights.read_grant, rights.create_grant, rights.headers_grant, rights.body_grant = "", "", "", ""
+		rights.key, rights.state_account, rights.state_grant, rights.paid_send = "", "", "", false
+		if rights != {} || !resend_workflow_rights(grant) {return nil, false}
+		return grant, true
+	case ocr.FAMILY:
+		version := ocr.Version.V1 if rights.version == "" else ocr.version_parse(rights.version)
+		row := ocr.resolve(version, operation)
+		if row.operation != operation {return nil, false}
+		grant := DocumentOCR_Grant{
+			operation = row.id, version = version, account = account, apply = sel.apply, confirmation = sel.confirm,
+			paid = rights.ocr_paid, reader_account = rights.ocr_reader, reader_grant = rights.ocr_reader_grant,
+			storage_account = rights.storage_account, storage_grants = rights.storage_grants,
+		}
+		rights.version, rights.ocr_paid, rights.ocr_reader, rights.ocr_reader_grant = "", false, "", ""
+		rights.storage_account, rights.storage_grants = "", {}
+		if rights != {} || !ocr_workflow_rights(grant) {return nil, false}
+		return grant, true
+	}
+	return nil, false
+}
+
+@(private)
+wrike_workflow_rights :: proc(g: Native_Wrike_Grant) -> bool {
+	row := wrike.get(g.operation)
+	if row.id == .Invalid || !wrike.account_name(g.account) ||
+	   !native_approval_fields(row.role != .Reader, g.apply, g.confirm) {return false}
+	if g.operation == .Attachments_Download {
+		if !root_spelling_ok(g.create_grant) || g.create_grant == "/" || !wrike.text(g.create_grant, 1000) {return false}
+		path := g.create_grant[1:]
+		for component in strings.split_iterator(&path, "/") {
+			if len(component) > 255 {return false}
+		}
+	} else if g.create_grant != "" {return false}
+	if g.reader_account == "" {return g.reader_grant == ""}
+	if !wrike.account_name(g.reader_account) || g.reader_account == g.account {return false}
+	#partial switch g.operation {
+	case .Tasks_Create: return g.reader_grant == "tasks.list"
+	case .Tasks_Update: return g.reader_grant == "tasks.get"
+	case .Folders_Create: return g.reader_grant == "folders.list"
+	case .Folders_Update: return g.reader_grant == "folders.get"
+	}
+	return false
+}
+
+@(private)
+resend_workflow_rights :: proc(g: Resend_Grant) -> bool {
+	row := resend.get(g.operation)
+	if row.id == .Invalid || g.grant != row.name || !resend.alias(g.account) ||
+	   !native_approval_fields(row.role == .Writer, g.apply, g.confirm) {return false}
+	if row.role == .Writer {
+		if !resend.file_path(g.read_grant) || g.create_grant != "" || g.headers_grant != "" || g.body_grant != "" ||
+		   g.key != "" && !resend.visible(g.key, 256) {return false}
+		if row.kind == .Update {
+			return !g.paid && resend.alias(g.state_account) && g.state_account != g.account && g.state_grant == "emails.get"
+		}
+		return g.paid && g.state_account == "" && g.state_grant == ""
+	}
+	if g.paid || g.key != "" || g.state_account != "" || g.state_grant != "" {return false}
+	if row.kind == .Verify {
+		return resend.file_path(g.headers_grant) && resend.file_path(g.body_grant) && g.headers_grant != g.body_grant &&
+		       g.read_grant == "" && g.create_grant == ""
+	}
+	if g.headers_grant != "" || g.body_grant != "" {return false}
+	if row.kind == .Download {
+		return g.read_grant == resend.get(resend.attachment_metadata(row.id)).name && resend.file_path(g.create_grant)
+	}
+	return g.read_grant == "" && g.create_grant == ""
+}
+
+@(private)
+ocr_workflow_rights :: proc(g: DocumentOCR_Grant) -> bool {
+	row := ocr.get(g.operation)
+	if row.id == .Invalid || ocr.resolve(g.version, row.operation).id != row.id || !ocr.account_valid(g.account) ||
+	   !native_approval_fields(row.role != .Reader, g.apply, g.confirmation) ||
+	   g.paid != (row.role == .Writer) || g.input_read != "" {return false}
+	if ocr.is_batch(g.operation) {
+		return ocr.account_valid(g.reader_account) && g.reader_account != g.account &&
+		       g.reader_grant == ocr.OPERATION_GET && ocr.account_valid(g.storage_account) &&
+		       g.storage_account != g.account && g.storage_account != g.reader_account && g.storage_grants == OCR_STORAGE_GRANTS
+	}
+	if g.storage_account != "" || g.storage_grants != {} {return false}
+	if g.operation == .Documents_Delete && g.reader_account != "" {
+		return ocr.account_valid(g.reader_account) && g.reader_account != g.account && g.reader_grant == ocr.OPERATION_GET
+	}
+	return g.reader_account == "" && g.reader_grant == ""
+}
+
+// Validate the exact rights against the selected operands before invoking
+// any adapter, even for an already typed grant.
+native_service_grant_matches :: proc(g: ^Service_Grant, op: fpl.Native_Op, view: fpl.Native_View) -> bool {
+	if g == nil {return false}
+	switch grant in g^ {
+	case Native_Wrike_Grant:
+		v, ok := view.(fpl.Wrike_View)
+		if !ok || op != .Wrike || !wrike_workflow_rights(grant) || grant.operation != v.operation ||
+		   grant.account != v.account {return false}
+		selection, valid := fpl.wrike_selection(v)
+		return valid && grant.create_grant == selection.options[.Destination] && grant.create_grant == selection.options[.Sink_Grant] &&
+		       grant.reader_account == selection.options[.Reader] && grant.reader_grant == selection.options[.Reader_Grant]
+	case Resend_Grant:
+		v, ok := view.(fpl.Resend_View)
+		if !ok || op != .Resend || !resend_workflow_rights(grant) || !fpl.resend_view_valid(v) ||
+		   v.operation != grant.operation || v.account != grant.account {return false}
+		return v.output == grant.create_grant && v.headers == grant.headers_grant && v.body == grant.body_grant &&
+		       (v.input == grant.read_grant || resend.get(v.operation).kind == .Download)
+	case DocumentOCR_Grant:
+		v, ok := view.(fpl.DocumentOCR_View)
+		if !ok || op != .DocumentOCR || !ocr_workflow_rights(grant) {return false}
+		s := v.selection
+		row := ocr.get(s.id)
+		return s.id == grant.operation && s.account == grant.account && s.version == grant.version &&
+		       s.mode == (.Read if row.role == .Reader else .Plan) && s.intent == "" && s.confirmation == "" &&
+		       s.reader_account == grant.reader_account && s.storage_account == grant.storage_account
+	}
+	return false
+}
+
+
+@(private)
+native_service_only :: proc(g: ^Native_Grant) -> bool {
+	if g == nil || g.service == nil {return false}
+	legacy := g^
+	legacy.service = nil
+	return legacy == {}
+}
+
+// Reassert the worker boundary even when a typed caller bypasses argv.
+native_service_dispatch_valid :: proc(d: ^Native_Dispatch) -> bool {
+	if d == nil || !native_service_only(d.grant) || d.active == nil || d.live == nil || d.cancel == nil ||
+	   d.started == {} || d.deadline == {} || !native_service_grant_matches(&d.grant.service, d.op, d.view) {
+		return false
+	}
+	pinned := d.connector.preview
+	ticket := d.connector.ticket
+	return catalog_coord_valid(pinned.snapshot) && catalog_id_valid(pinned.step) && pinned.source != {} &&
+	       pinned.instance != {} && d.connector.policy != {} && d.connector.inode != 0 &&
+	       ticket.run_id != 0 && ticket.serial != 0 && ticket.wave == 0 && ticket.item == 0
+}

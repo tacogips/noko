@@ -46,7 +46,7 @@ google_service_view :: proc(op: fpl.Native_Op, view: fpl.Native_View) -> bool {
 @(private = "file")
 google_service_work :: proc(ctx: rawptr, work: ^Native_Dispatch, output: []u8, allocator: mem.Allocator) -> (int, Native_Result) {
 	if work == nil || !google_service_view(work.op, work.view) || work.cancel == nil ||
-	   work.grant == nil || work.live == nil || len(output) == 0 {return 0, .Refused}
+	   work.grant == nil || work.grant.service != nil || work.live == nil || len(output) == 0 {return 0, .Refused}
 	if !work.live(work.live_ctx) || time.tick_diff(time.tick_now(), work.deadline) <= 0 {
 		return 0, .Stopped
 	}

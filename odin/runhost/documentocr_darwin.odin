@@ -6,15 +6,6 @@ import "core:time"
 import fpl "../flowplan"
 import spec "../connectors/documentocr/spec"
 
-// The integration adapter borrows a sealed selector and a typed view until
-// physical return. Those two values can only narrow the private account policy.
-DocumentOCR_Grant :: struct {
-	operation: spec.ID,
-	version: spec.Version,
-	account, apply, confirmation: string,
-	paid: bool,
-}
-
 documentocr_grant :: proc(view: fpl.DocumentOCR_View, grant: ^DocumentOCR_Grant) -> bool {
 	s := view.selection
 	if grant == nil || s.id == .Invalid || s.version == .Invalid || grant.account != s.account ||

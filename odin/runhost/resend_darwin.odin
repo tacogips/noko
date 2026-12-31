@@ -8,15 +8,6 @@ import writer "../connectors/resend/writer"
 import transport "../connectors/transport"
 import fpl "../flowplan"
 
-// Values come from explicit, sealed grants. Workflow source references do
-// not grant local read or create authority.
-Resend_Grant :: struct {
-	operation: spec.ID,
-	account, grant, read_grant, create_grant, headers_grant, body_grant: string,
-	key, apply, confirm, state_account, state_grant: string,
-	paid: bool,
-}
-
 resend_selection :: proc(view: fpl.Resend_View, grant: Resend_Grant, preview: bool = false) ->
 				(spec.Selection, resend.Input_Digests, bool) {
 	if !fpl.resend_view_valid(view) || view.operation != grant.operation || view.account != grant.account {

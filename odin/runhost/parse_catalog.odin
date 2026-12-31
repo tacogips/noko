@@ -8,7 +8,7 @@ package runhost
 
 import "core:unicode/utf8"
 
-HELP_RUN_CATALOG :: "usage: noko workflow run --store ROOT --run-id ID --catalog-snapshot AUTHORITY/ID/SEQ [--max-steps N] [--deadline-ms N] [--param K=V ...] [--allow-dependency ID ...] [GRANT]\n" + HELP_GMAIL_GRANT
+HELP_RUN_CATALOG :: "usage: noko workflow run --store ROOT --run-id ID --catalog-snapshot AUTHORITY/ID/SEQ [--max-steps N] [--deadline-ms N] [--param K=V ...] [--allow-dependency ID ...] [GRANT]\n" + HELP_GMAIL_GRANT + HELP_SERVICE_GRANT
 HELP_RESUME_CATALOG :: "usage: noko workflow resume --store ROOT --run-id ID [--param K=V ...] [--allow-dependency ID ...] [GRANT]\n"
 
 CATALOG_OPTION :: "--catalog-snapshot"

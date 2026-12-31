@@ -46,17 +46,21 @@ native_view_at :: proc(s: ^Session, step: u32) -> (fpl.Native_Op, fpl.Native_Vie
 // preparation requires an unused approval. Publication checks the same seal
 // and live binding after the intent has been consumed.
 @(private)
-native_dispatch_allowed :: proc(s: ^Session, step: u32, fresh := false, gmail: ^Native_Gmail_Config = nil) -> bool {
+native_dispatch_allowed :: proc(s: ^Session, step: u32, fresh := false, gmail: ^Native_Gmail_Config = nil, service: ^Service_Config = nil) -> bool {
 	if !s.native_live {return false}
 	if _, _, ok := native_view_at(s, step); !ok {return false}
-	id, valid := native_config(s, &s.native_grant, fresh, gmail)
-	return valid && id == s.native_identity
+	sampled: Service_Config
+	id, valid := native_config(s, &s.native_grant, fresh, gmail, &sampled)
+	if !valid || id != s.native_identity || sampled != s.native_service {return false}
+	if service != nil {service^ = sampled}
+	return true
 }
 
 @(private)
 native_prepare :: proc(s: ^Session, index: int, ticket: fr.Ticket) -> (fr.Command_Worker, bool) {
 	mail: Native_Gmail_Config
-	if ticket.wave != 0 || !native_dispatch_allowed(s, ticket.step, fresh = true, gmail = &mail) {return {}, false}
+	service: Service_Config
+	if ticket.wave != 0 || !native_dispatch_allowed(s, ticket.step, fresh = true, gmail = &mail, service = &service) {return {}, false}
 	op, view, known := native_view_at(s, ticket.step)
 	if !known {return {}, false}
 	// Anchor before sampling the integer clock. Converting its remaining
@@ -68,7 +72,10 @@ native_prepare :: proc(s: ^Session, index: int, ticket: fr.Ticket) -> (fr.Comman
 	adapter := s.platform.public_native
 	id := mail.identity
 	is_gmail := fpl.gmail_operation(op)
-	if !is_gmail {
+	is_service := fpl.native_service_operation(op)
+	if is_service {
+		id = service.binding
+	} else if !is_gmail {
 		live: bool
 		id, live = adapter.identity(adapter.ctx, op, view)
 		if !live || id == {} || s.native_grant.home != {} && id != s.native_grant.home {return {}, false}
@@ -78,10 +85,15 @@ native_prepare :: proc(s: ^Session, index: int, ticket: fr.Ticket) -> (fr.Comman
 	google_view, is_google := view.(fpl.Google_Service_View)
 	google_write := is_google && spec.get(google_view.operation).mutation
 	if google_write {preview, pinned = native_connector_preview_at(s, fpl.Step_Index(ticket.step))}
-	if is_gmail || google_write {
+	if is_service {preview, pinned = service.preview, service.binding != {}}
+	if is_gmail || google_write || is_service {
 		info: posix.stat_t
 		if !pinned || ticket.run_id != s.identity.run_id || ticket.serial == 0 || ticket.item != 0 ||
 		   s.host_fd < 0 || posix.fstat(posix.FD(s.host_fd), &info) != .OK {return {}, false}
+		if is_service {
+			step, found := fpl.step(&s.admitted.handle, fpl.Step_Index(ticket.step))
+			if !found || step.id != preview.step || s.identity.policy == {} || info.st_ino == 0 {return {}, false}
+		}
 		connector = {preview = preview, policy = s.identity.policy, device = u64(info.st_dev),
 		             inode = u64(info.st_ino), ticket = ticket}
 	}
@@ -125,20 +137,34 @@ native_job_active :: proc(ctx: rawptr) -> bool {
 
 @(private)
 native_job_live :: proc(ctx: rawptr) -> bool {
-	slot := (^Native_Slot)(ctx)
-	sync.mutex_lock(&slot.gate)
-	defer sync.mutex_unlock(&slot.gate)
-	if !native_slot_active(slot) {return false}
+	return native_job_check((^Native_Slot)(ctx)) == .Ok
+}
+
+@(private)
+native_job_check :: proc(slot: ^Native_Slot) -> Native_Result {
+	if !native_job_active(slot) {return .Stopped}
+	// Inspect outside the gate. Stop must reach the slot while inspection or
+	// I/O is blocked, and binding must never recurse into this callback.
 	allowed: bool
 	if view, gmail := slot.view.(fpl.Gmail_View); gmail {
 		binding, valid := native_gmail_binding(slot.adapter.gmail, slot.op, view)
 		allowed = valid && binding == slot.gmail.binding
+	} else if fpl.native_service_operation(slot.op) {
+		boundary := slot.adapter.services
+		id, valid := boundary.bind(boundary.ctx, slot.op, slot.view, &slot.grant.service, slot.connector.preview, false)
+		allowed = valid && id == slot.identity
 	} else {
 		id, valid := slot.adapter.identity(slot.adapter.ctx, slot.op, slot.view)
 		allowed = valid && id == slot.identity
 	}
-	if !allowed {slot.revoked = true}
-	return allowed && native_slot_active(slot)
+	sync.mutex_lock(&slot.gate)
+	defer sync.mutex_unlock(&slot.gate)
+	if !native_slot_active(slot) {return .Stopped}
+	if !allowed {
+		slot.revoked = true
+		return .Refused
+	}
+	return .Ok
 }
 
 @(private)
@@ -146,7 +172,17 @@ native_work :: proc(ctx: rawptr, job: ^fr.Job) {
 	started := time.tick_now()
 	slot := (^Native_Slot)(ctx)
 	slot.job, slot.token = job, fr.job_token(job)
-	if !native_job_live(slot) {fr.job_command_stopped(job); return}
+	is_service := fpl.native_service_operation(slot.op)
+	start := native_job_check(slot)
+	if start != .Ok {
+		if is_service && start == .Refused {
+			fr.job_command_lost(job, true)
+		} else {
+			if is_service {job.nonlaunch = true}
+			fr.job_command_stopped(job)
+		}
+		return
+	}
 	dst: [fr.MAX_RESULT_BYTES]u8
 	defer mem.zero_explicit(&dst, size_of(dst))
 	n: int
@@ -156,16 +192,38 @@ native_work :: proc(ctx: rawptr, job: ^fr.Job) {
 	} else {
 		dispatch := Native_Dispatch{
 			op = slot.op, view = slot.view, grant = &slot.grant, started = started, deadline = slot.deadline,
-			live_ctx = slot, live = native_job_live, cancel = &slot.cancel, connector = slot.connector,
+			live_ctx = slot, live = native_job_live, active = native_job_active, cancel = &slot.cancel, connector = slot.connector,
 		}
-		n, result = slot.adapter.run(slot.adapter.ctx, &dispatch, dst[:], context.allocator)
+		if is_service {
+			boundary := slot.adapter.services
+			n, result = boundary.run(boundary.ctx, &dispatch, dst[:], context.allocator)
+		} else {
+			n, result = slot.adapter.run(slot.adapter.ctx, &dispatch, dst[:], context.allocator)
+		}
 	}
 	if result == .Lost {
 		fr.job_command_lost(job, false)
 		return
 	}
+	if is_service {
+		switch result {
+		case .Stopped:
+			job.nonlaunch = true
+			fr.job_command_stopped(job)
+			return
+		case .Refused:
+			fr.job_command_lost(job, true)
+			return
+		case .Failed:
+			message := `{"reason":"service_workflow_failed"}`
+			fr.job_command_done(job, transmute([]u8)message, true)
+			return
+		case .Ok, .Lost:
+		}
+	}
 	live := native_job_live(slot)
 	valid_result := n > 0 && n <= fr.result_limit(.Plugin, 0)
+	if is_service && valid_result {valid_result = fr.result_valid(.Plugin, 0, dst[:n])}
 	if (slot.op == .Home_Service || slot.connector.ticket.serial != 0) && result == .Ok && (!live || !valid_result) {
 		fr.job_command_lost(job, false)
 		return

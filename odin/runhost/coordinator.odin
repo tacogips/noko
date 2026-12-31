@@ -819,7 +819,11 @@ drive :: proc(s: ^Session, out: ^Report) {
 			   (!native_dispatch_allowed(s, env.key.ticket.step) || fr.effect_pool_stopped(s.pool)) {
 				verified, data = false, nil
 			}
-			if !verified && s.contract == .V2 && !job.nonlaunch {
+			// Service failures carry only a host-owned classification. If
+			// authority has since changed, preserve the proven failure while
+			// dropping its payload at the publication check above.
+			service_failure := s.native_grant.service != nil && job.eff.kind == .Plugin && job.command_failed
+			if !verified && s.contract == .V2 && !job.nonlaunch && !service_failure {
 				// Version two never freezes a lost effect as Ambiguous. An
 				// explicit Loss event is committed, children drain and the
 				// run reports as paused for operator reconciliation.
@@ -842,7 +846,7 @@ drive :: proc(s: ^Session, out: ^Report) {
 				switch {
 				case job.status == .Cancelled:
 					outcome = .Cancelled // the coordinator's cancel sample decides
-				case job.command_failed && fr.text_valid(data):
+				case service_failure || job.command_failed && fr.text_valid(data):
 					outcome = .Failed
 					payload = data
 				}

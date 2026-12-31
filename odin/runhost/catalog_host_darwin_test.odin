@@ -8,6 +8,8 @@ package runhost
 // SQLite here. Catalog-side behavior is tested with its own package.
 
 import "core:mem"
+import "core:os"
+import "core:strings"
 import "core:sys/posix"
 import "core:testing"
 import fp "../flowplan"
@@ -512,4 +514,142 @@ native_catalog_requires_an_adapter_and_stays_local :: proc(t: ^testing.T) {
 	p.public_native = {}
 	testing.expect_value(t, execute(status, p, context.allocator, &out), 0)
 	testing.expect(t, out.view.has_snapshot && out.view.receipt_count == 2 && out.view.terminal.cause == .Succeeded)
+}
+
+@(private = "file")
+Service_Catalog_Fixture :: struct {
+	selected: ^Fake_Cat,
+	op: fp.Native_Op,
+	fresh_binds, compared_binds, launches: int,
+	ticket: Native_Connector_Dispatch,
+	result: Native_Result,
+}
+
+@(private = "file")
+service_catalog_bind :: proc(ctx: rawptr, op: fp.Native_Op, view: fp.Native_View, grant: ^Service_Grant,
+                             preview: Native_Connector_Preview, fresh: bool) -> ([32]u8, bool) {
+	f := (^Service_Catalog_Fixture)(ctx)
+	if op != f.op || !native_service_grant_matches(grant, op, view) || preview.step != "selected" ||
+	   preview.snapshot != f.selected.coord || preview.source != f.selected.revision ||
+	   preview.instance != f.selected.instance {return {}, false}
+	if fresh {
+		f.fresh_binds += 1
+		if f.launches != 0 {return {}, false}
+	} else {
+		f.compared_binds += 1
+	}
+	return [32]u8{0 = 7}, true
+}
+
+@(private = "file")
+SERVICE_ACCEPTED :: `{"state":"accepted","id":"synthetic"}`
+
+@(private = "file")
+service_catalog_dispatch :: proc(ctx: rawptr, d: ^Native_Dispatch, out: []u8, _: mem.Allocator) -> (int, Native_Result) {
+	f := (^Service_Catalog_Fixture)(ctx)
+	if f.selected.releases == 0 || f.launches != 0 || f.fresh_binds < 2 || d.op != f.op ||
+	   !native_service_dispatch_valid(d) || !d.active(d.live_ctx) || !d.live(d.live_ctx) {
+		return 0, .Refused
+	}
+	f.launches += 1
+	p := d.connector
+	// Keep only scalar dispatch evidence past join. The preview remains borrowed.
+	f.ticket = {policy = p.policy, device = p.device, inode = p.inode, ticket = p.ticket}
+	return copy(out, SERVICE_ACCEPTED), f.result
+}
+
+@(test)
+native_service_catalog_dispatch_and_terminal_resume_use_the_original_grant :: proc(t: ^testing.T) {
+	for c in ([]struct{operands, selector: string, op: fp.Native_Op, rights: []string}{
+		{`{"op":"wrike.tasks.get","version":1,"account":"reader","operands":{"id":"T"}}`, "wrike.tasks.get@reader", .Wrike, {}},
+		{`{"op":"resend.receiving.get","version":1,"account":"reader","id":"incoming"}`, "resend.receiving.get@reader", .Resend, {}},
+		{`{"op":"resend.emails.send","version":1,"account":"writer","input":"/private/mail.json","inputSha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}`,
+		 "resend.emails.send@writer", .Resend, {"--connector-read-grant", "/private/mail.json", "--connector-paid-send",
+			"--connector-apply", SERVICE_TEST_ID, "--connector-confirm", SERVICE_TEST_CONFIRM}},
+		{`{"op":"google-document-ocr.projects.locations.processors.dataset.listDocuments","version":"v1beta3","account":"reader","project":"p","location":"us","processor":"p"}`,
+		 "google-document-ocr.projects.locations.processors.dataset.listDocuments@reader", .DocumentOCR, {"--connector-version", "v1beta3"}},
+	}) {
+		tmpl: [posix.PATH_MAX + 1]u8
+		store := fixture_store(t, &tmpl, "/rh-service-XXXXXX")
+		if !testing.expect(t, store != "") {return}
+		defer testing.expect(t, os.remove_all(store) == nil)
+		source, err := strings.concatenate({
+			`{"format":"noko-plan-2","id":"t","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"},{"id":"provider","kind":"native","native":`,
+			c.operands,
+			`}],"steps":[{"id":"start","nodeId":"seed"},{"id":"selected","nodeId":"provider"}],"transitions":[{"fromStepId":"start","target":{"kind":"local","toStepId":"selected"}}]}`,
+		}, context.allocator)
+		if !testing.expect(t, err == nil) {return}
+		defer delete(source)
+		ad, diagnostic := admit_catalog_source(transmute([]u8)source, {}, false, true, context.allocator)
+		defer admitted_release(&ad)
+		if !testing.expect_value(t, diagnostic, "") {return}
+		coord, valid := catalog_token_parse(TOKEN_T3)
+		if !testing.expect(t, valid) {return}
+		_, _, _, literal := native_service_preview(&ad.handle, coord, 0)
+		preview, op, _, selected := native_service_preview(&ad.handle, coord, 1)
+		if !testing.expect(t, !literal && selected && op == c.op && preview.step == "selected") {return}
+		_, google := native_connector_preview(&ad.handle, coord, 1)
+		testing.expect(t, !google)
+
+		f := Fake_Cat{source = transmute([]u8)source, coord = coord, revision = ad.revision,
+			instance = ad.instance, release_ok = true}
+		fixture := Service_Catalog_Fixture{selected = &f, op = c.op, result = .Ok}
+		// lifetime: execute_catalog releases the selection and joins the worker
+		// before it returns, so the platform and adapter fixtures remain borrowed.
+		cat := fake_host(&f)
+		pctx := Cat_Run_Ctx{cat = &f}
+		platform := cat_platform(&pctx)
+		platform.public_native = {
+			version = fp.PUBLIC_NATIVE_VERSION,
+			services = {&fixture, service_catalog_bind, service_catalog_dispatch},
+			cancel = proc(_: rawptr, _: ^Native_Cancel) {},
+		}
+		args: [32]string
+		n := copy(args[:], []string{"--store", store, "--run-id", "98", "--authorize-launch", "--connector-grant", c.selector})
+		n += copy(args[n:], c.rights)
+		args[n], args[n+1] = "--catalog-snapshot", TOKEN_T3
+
+		req, parsed := parse_request("run", args[:n+2])
+		if !testing.expect(t, parsed == .Ok) {return}
+		out: Report
+		refused := req
+		refused.native.connector = "resend.domains.get@foreign"
+		testing.expect_value(t, execute_catalog(refused, &cat, platform, context.allocator, &out), 1)
+		testing.expect(t, report_code(&out) == "denied" && fixture.fresh_binds == 0 && fixture.launches == 0)
+		exit := execute_catalog(req, &cat, platform, context.allocator, &out)
+		if !testing.expectf(t, exit == 0 && out.kind == .View_Report && out.view.terminal.cause == .Succeeded &&
+			out.view.receipt_count == 2, "service run %v exit %d code %s", c.op, exit, report_code(&out)) {return}
+		p := fixture.ticket
+		testing.expect(t, fixture.launches == 1 && p.inode != 0 && p.policy == out.view.identity.policy &&
+			p.ticket == out.view.receipts[1].ticket && p.ticket.run_id == 98 && p.ticket.step == 1 &&
+			p.ticket.serial != 0 && p.ticket.wave == 0 && p.ticket.item == 0)
+		before := out.view.receipts[1]
+		testing.expect(t, int(before.output.size) == len(SERVICE_ACCEPTED) &&
+			before.output.hash == sha256(transmute([]u8)string(SERVICE_ACCEPTED)))
+
+		bare, bare_ok := parse_request("resume", args[:4])
+		if !testing.expect(t, bare_ok == .Ok) {return}
+		testing.expect_value(t, execute(bare, platform, context.allocator, &out), 1)
+		testing.expect_value(t, report_code(&out), "denied")
+
+		resume, resume_ok := parse_request("resume", args[:n])
+		if !testing.expect(t, resume_ok == .Ok) {return}
+		if c.selector == "resend.emails.send@writer" {
+			swapped := resume
+			swapped.native.confirm = "1123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+			testing.expect_value(t, execute(swapped, platform, context.allocator, &out), 1)
+			testing.expect_value(t, report_code(&out), "denied")
+		}
+		fresh_binds := fixture.fresh_binds
+		testing.expect_value(t, execute(resume, platform, context.allocator, &out), 0)
+		testing.expect(t, out.kind == .View_Report && out.view.receipt_count == 2 && out.view.receipts[1] == before &&
+			fixture.launches == 1 && fixture.fresh_binds == fresh_binds)
+		if c.selector == "resend.emails.send@writer" {
+			args[3] = "99"
+			second, valid_second := parse_request("run", args[:n+2])
+			if !testing.expect(t, valid_second == .Ok) {return}
+			testing.expect_value(t, execute_catalog(second, &cat, platform, context.allocator, &out), 1)
+			testing.expect(t, report_code(&out) == "denied" && fixture.launches == 1)
+		}
+	}
 }

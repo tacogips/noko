@@ -51,3 +51,35 @@ native_connector_preview_at :: proc(s: ^Session, index: fpl.Step_Index) -> (Nati
 	if !ok {return {}, false}
 	return native_connector_preview(&s.admitted.handle, coord, index)
 }
+
+// The snapshot and ordinary step must already be checked by the catalog host.
+// The typed view borrows plan storage throughout a synchronous preview.
+native_service_preview :: proc(plan: ^fpl.Plan, coord: Catalog_Coord, index: fpl.Step_Index) ->
+	(Native_Connector_Preview, fpl.Native_Op, fpl.Native_View, bool) {
+	preview, op, view, ok := native_preview(plan, coord, index)
+	if !ok || !native_service_view(op, view) {return {}, .Invalid, nil, false}
+	return preview, op, view, true
+}
+
+@(private)
+native_service_view :: proc(op: fpl.Native_Op, view: fpl.Native_View) -> bool {
+	switch _ in view {
+	case fpl.Wrike_View: return op == .Wrike
+	case fpl.Resend_View: return op == .Resend
+	case fpl.DocumentOCR_View: return op == .DocumentOCR
+	case fpl.Public_Search_View, fpl.Public_Page_View, fpl.Home_View, fpl.Google_Service_View, fpl.Gmail_View:
+		return false
+	}
+	return false
+}
+
+@(private)
+native_service_plan :: proc(plan: ^fpl.Plan) -> bool {
+	sum, ok := fpl.summary(plan)
+	if !ok || sum.natives != 1 {return false}
+	for i in 0..<sum.nodes {
+		op, view, valid := fpl.native(plan, fpl.Node_Index(i))
+		if valid && native_service_view(op, view) {return true}
+	}
+	return false
+}

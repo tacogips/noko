@@ -10,6 +10,7 @@ Native_Selectors :: struct {
 	search, page, home: string,
 	connector, apply, confirm: string,
 	authorized: bool,
+	services: Service_Selectors,
 }
 
 Native_Grant :: struct {
@@ -21,10 +22,11 @@ Native_Grant :: struct {
 	connector: spec.ID,
 	gmail: fpl.Native_Op,
 	account, apply, confirm: string,
+	service: Service_Grant,
 }
 
 native_host_allowed :: proc(grant: ^Native_Grant, hostname: string) -> bool {
-	if grant == nil || grant.host_count < 0 || grant.host_count > len(grant.hosts) {return false}
+	if grant == nil || grant.service != nil || grant.host_count < 0 || grant.host_count > len(grant.hosts) {return false}
 	buf: [253]u8
 	host, ok := fpl.public_dns_name(hostname, &buf)
 	if !ok {return false}
@@ -37,6 +39,16 @@ native_host_allowed :: proc(grant: ^Native_Grant, hostname: string) -> bool {
 @(private)
 native_selectors :: proc(sel: Native_Selectors) -> (g: Native_Grant, ok: bool) {
 	if !sel.authorized {return {}, false}
+	if sel.connector != "" {
+		name, sep, account := strings.partition(sel.connector, "@")
+		if sep == "" || strings.contains(account, "@") {return {}, false}
+		service, valid := native_service_selector(sel, name, account)
+		if valid {
+			if sel.search != "" || sel.page != "" || sel.home != "" {return {}, false}
+			return {service = service}, true
+		}
+	}
+	if sel.services != {} {return {}, false}
 	if sel.home != "" {
 		if sel.search != "" || sel.page != "" || sel.connector != "" ||
 		   sel.apply != "" || sel.confirm != "" || len(sel.home) != 64 {return {}, false}
@@ -133,11 +145,37 @@ native_request_ok :: proc(req: Request) -> bool {
 	   req.profile_count != 0 || req.catalog != {} || req.profile != {} || req.workdir != "" ||
 	   req.commands || req.command_dir != "" || req.containers || req.state || req.state_grant != {} ||
 	   req.git != {} || req.plugins || req.plugin_dir != "" || req.workflows || req.workflow_dir != "" ||
-	   req.progress != {} || req.prompt != {} || req.pause_uncertain || req.durable_window {
+	   req.progress != {} || req.prompt != {} || req.pause_uncertain || req.durable_window || req.media_grant != "" {
 		return false
 	}
 	_, ok := native_selectors(req.native)
 	return ok
+}
+
+@(private)
+native_value_option :: proc(sel: ^Native_Selectors, flag: string) -> ^string {
+	switch flag {
+	case "--public-search": return &sel.search
+	case "--public-page": return &sel.page
+	case "--home-assistant-grant": return &sel.home
+	case "--connector-grant": return &sel.connector
+	case "--connector-apply": return &sel.apply
+	case "--connector-confirm": return &sel.confirm
+	case "--connector-version": return &sel.services.version
+	case "--connector-read-grant": return &sel.services.read_grant
+	case "--connector-create-grant": return &sel.services.create_grant
+	case "--connector-headers-grant": return &sel.services.headers_grant
+	case "--connector-body-grant": return &sel.services.body_grant
+	case "--connector-idempotency-key": return &sel.services.key
+	case "--connector-state-account": return &sel.services.state_account
+	case "--connector-state-grant": return &sel.services.state_grant
+	case "--connector-reader-account": return &sel.services.reader_account
+	case "--connector-reader-grant": return &sel.services.reader_grant
+	case "--ocr-reader": return &sel.services.ocr_reader
+	case "--reader-grant": return &sel.services.ocr_reader_grant
+	case "--storage-account": return &sel.services.storage_account
+	}
+	return nil
 }
 
 // Only a tail containing a Native selector takes this grammar.
@@ -145,29 +183,37 @@ native_request_ok :: proc(req: Request) -> bool {
 strip_native :: proc(req: ^Request, rest: []string, buf: ^[32]string) -> ([]string, bool) {
 	claimed := false
 	for arg in rest {
-		switch arg {
-		case "--public-search", "--public-page", "--home-assistant-grant", "--connector-grant", "--connector-apply", "--connector-confirm":
-			claimed = true
-		}
+		claimed = native_value_option(&req.native, arg) != nil ||
+		          arg == "--connector-paid-send" || arg == "--allow-paid" || arg == "--storage-grant"
 		if claimed {break}
 	}
 	if !claimed {return rest, true}
 	n := 0
 	for i := 0; i < len(rest); i += 1 {
-		switch rest[i] {
-		case "--public-search", "--public-page", "--home-assistant-grant", "--connector-grant", "--connector-apply", "--connector-confirm":
-			field: ^string
-			switch rest[i] {
-			case "--public-search": field = &req.native.search
-			case "--public-page": field = &req.native.page
-			case "--home-assistant-grant": field = &req.native.home
-			case "--connector-grant": field = &req.native.connector
-			case "--connector-apply": field = &req.native.apply
-			case "--connector-confirm": field = &req.native.confirm
-			}
+		if field := native_value_option(&req.native, rest[i]); field != nil {
 			if field^ != "" || i+1 >= len(rest) || rest[i+1] == "" {return nil, false}
 			field^ = rest[i+1]
 			i += 1
+			continue
+		}
+		switch rest[i] {
+		case "--connector-paid-send":
+			if req.native.services.paid_send {return nil, false}
+			req.native.services.paid_send = true
+		case "--allow-paid":
+			if req.native.services.ocr_paid {return nil, false}
+			req.native.services.ocr_paid = true
+		case "--storage-grant":
+			i += 1
+			if i >= len(rest) {return nil, false}
+			matched := false
+			for name, j in OCR_STORAGE_GRANTS {
+				if rest[i] == name && req.native.services.storage_grants[j] == "" {
+					req.native.services.storage_grants[j], matched = name, true
+					break
+				}
+			}
+			if !matched {return nil, false}
 		case "--authorize-launch":
 			if req.native.authorized {return nil, false}
 			req.native.authorized = true

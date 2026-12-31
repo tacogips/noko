@@ -65,7 +65,7 @@ Native_Gmail_Config :: struct {
 @(private)
 native_gmail_grant :: proc(grant: ^Native_Grant, op: fpl.Native_Op, view: fpl.Gmail_View) -> bool {
 	if grant == nil || !fpl.gmail_view_valid(op, view) || grant.gmail != op || grant.account != view.account ||
-	   grant.connector != .Invalid || grant.home != {} || grant.providers != {} || grant.host_count != 0 {
+	   grant.service != nil || grant.connector != .Invalid || grant.home != {} || grant.providers != {} || grant.host_count != 0 {
 		return false
 	}
 	if op == .Gmail_Draft_Create {return connector_hex(grant.apply, 32) && connector_hex(grant.confirm, 64)}

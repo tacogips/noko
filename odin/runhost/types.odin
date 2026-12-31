@@ -74,11 +74,23 @@ HELP_GMAIL_GRANT :: "GMAIL_GRANT: --authorize-launch --connector-grant gmail.col
 	"Reads require the exact gmail:reader sign-in and authorize a private checkpoint.\n" +
 	"To continue mail collection, start the saved gmail.resume step in a fresh run.\n" +
 	"Draft: --authorize-launch --connector-grant gmail.draft_create@ACCOUNT --connector-apply ID --connector-confirm DIGEST\n"
+HELP_SERVICE_GRANT :: "Saved connector steps: --authorize-launch --connector-grant F.OP@ACCOUNT\n" +
+	"  For Wrike, Resend or Google Document OCR effects, preview the saved step with\n" +
+	"  noko connector F OP --account ACCOUNT --grant OP --plan --snapshot TOKEN --step STEP [RIGHTS]\n" +
+	"  Pass --connector-apply ID --connector-confirm DIGEST on run and resume for reviewed effects.\n" +
+	"  Wrike: --connector-create-grant PATH for downloads, or --connector-reader-account NAME --connector-reader-grant OP for correlation.\n" +
+	"  Resend: --connector-read-grant PATH for writers or OP for downloads, --connector-create-grant PATH for downloads,\n" +
+	"  --connector-paid-send for send and batch, --connector-state-account NAME --connector-state-grant emails.get for update,\n" +
+	"  --connector-idempotency-key KEY for reviewed writers, or --connector-headers-grant PATH --connector-body-grant PATH for webhook verification.\n" +
+	"  Google Document OCR: --connector-version v1beta3 for beta, --allow-paid for processing,\n" +
+	"  --ocr-reader NAME --reader-grant projects.locations.operations.get for an operation reader,\n" +
+	"  --storage-account NAME --storage-grant buckets.get --storage-grant objects.get --storage-grant objects.list for batch.\n"
 HELP_RUN    :: "usage: noko workflow run --store ROOT --run-id ID [--pause-uncertain] [--max-steps N] [--deadline-ms N] [GRANT] FILE\n"
 HELP_STATUS :: "usage: noko workflow status --store ROOT --run-id ID\n"
 HELP_CANCEL :: "usage: noko workflow cancel --store ROOT --run-id ID\n"
 HELP_RESUME :: "usage: noko workflow resume --store ROOT --run-id ID [GRANT]\n" +
-	"For stored Gmail workflows, use the original GMAIL_GRANT. Resume uses the saved snapshot.\n" + HELP_GMAIL_GRANT
+	"For stored Gmail workflows, use the original GMAIL_GRANT. Resume uses the saved snapshot.\n" + HELP_GMAIL_GRANT +
+	"For stored service workflows, repeat the original grant and rights using the saved snapshot.\n" + HELP_SERVICE_GRANT
 HELP_CONTINUE :: "usage: noko workflow continue --store ROOT --run-id ID --question-id Q --if-revision N --answer true|false GRANT\n" +
 	"Answers the pending boolean question of a durable run exactly once, then resumes the run.\n" +
 	"Q and N come from the pending_question object of the run, status or resume view.\n" +

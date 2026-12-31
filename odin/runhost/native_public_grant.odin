@@ -13,6 +13,7 @@ import "core:mem"
 Native_Adapter :: struct {
 	version: u32,
 	gmail: Native_Gmail_Adapter,
+	services: Native_Service_Adapter,
 	ctx: rawptr,
 	identity: proc(ctx: rawptr, op: fpl.Native_Op, view: fpl.Native_View) -> ([32]u8, bool),
 	run: proc(ctx: rawptr, work: ^Native_Dispatch, out: []u8, allocator: mem.Allocator) -> (int, Native_Result),
@@ -33,6 +34,7 @@ Native_Dispatch :: struct {
 	started, deadline: time.Tick,
 	live_ctx: rawptr,
 	live: proc(ctx: rawptr) -> bool,
+	active: proc(ctx: rawptr) -> bool, // stop, token and time only; safe under credential locks
 	cancel: ^Native_Cancel,
 	connector: Native_Connector_Dispatch,
 }
@@ -54,10 +56,10 @@ native_blocked :: proc(host: string, blocks: []string) -> bool {
 }
 
 @(private)
-native_config :: proc(s: ^Session, grant: ^Native_Grant, fresh := false, gmail: ^Native_Gmail_Config = nil) -> (identity: [32]u8, ok: bool) {
+native_config :: proc(s: ^Session, grant: ^Native_Grant, fresh := false, gmail: ^Native_Gmail_Config = nil, service: ^Service_Config = nil) -> (identity: [32]u8, ok: bool) {
 	adapter := s.platform.public_native
-	if adapter.version != fpl.PUBLIC_NATIVE_VERSION || adapter.cancel == nil ||
-	   grant.gmail == .Invalid && (adapter.identity == nil || adapter.run == nil) {
+	if grant == nil || adapter.version != fpl.PUBLIC_NATIVE_VERSION || adapter.cancel == nil ||
+	   grant.service == nil && grant.gmail == .Invalid && (adapter.identity == nil || adapter.run == nil) {
 		return {}, false
 	}
 	plan := &s.admitted.handle
@@ -66,6 +68,8 @@ native_config :: proc(s: ^Session, grant: ^Native_Grant, fresh := false, gmail: 
 	   s.plan.versioned != int(sum.natives) || s.plan.plugins != 0 {return {}, false}
 	providers: bit_set[fpl.Public_Provider; u8]
 	pages, home, google, gmail_used: bool
+	service_use: Service_Config
+	service_used := false
 	mail: Native_Gmail_Config
 	count: u32
 	hash: sha2.Context_256
@@ -82,6 +86,8 @@ native_config :: proc(s: ^Session, grant: ^Native_Grant, fresh := false, gmail: 
 		}
 		op, view, typed := fpl.native(plan, step.node)
 		if !typed || encoded != .Plugin || s.plan.nodes[step.node].repeatable {return {}, false}
+		// A service grant may never reach the legacy identity callback.
+		if (grant.service != nil) != fpl.native_service_operation(op) {return {}, false}
 		id: [32]u8
 		identity_ok: bool
 		approved := false
@@ -109,6 +115,21 @@ native_config :: proc(s: ^Session, grant: ^Native_Grant, fresh := false, gmail: 
 				if !preview_ok || pinned != scoped {return {}, false}
 				mail, identity_ok = native_gmail_config(adapter.gmail, scoped, grant, preview, fresh)
 				id, approved, gmail_used = mail.identity, true, true
+			} else {
+				return {}, false
+			}
+		case fpl.Wrike_View, fpl.Resend_View, fpl.DocumentOCR_View:
+			when ODIN_OS == .Darwin {
+				if count != 0 || sum.natives != 1 || !native_service_only(grant) ||
+				   adapter.services.bind == nil || adapter.services.run == nil ||
+				   !native_service_grant_matches(&grant.service, op, view) {return {}, false}
+				coord, decoded := catalog_snapshot_decode(s.cat_snap[:s.cat_snap_n])
+				if !decoded {return {}, false}
+				preview, selected_op, _, pinned := native_service_preview(plan, coord, fpl.Step_Index(i))
+				if !pinned || selected_op != op {return {}, false}
+				id, identity_ok = adapter.services.bind(adapter.services.ctx, op, view, &grant.service, preview, fresh)
+				service_use = {preview, id}
+				service_used, approved = true, true
 			} else {
 				return {}, false
 			}
@@ -141,11 +162,12 @@ native_config :: proc(s: ^Session, grant: ^Native_Grant, fresh := false, gmail: 
 		count += 1
 	}
 	if count != sum.natives || providers != grant.providers || pages != (grant.host_count != 0) || home != (grant.home != {}) ||
-	   google != (grant.connector != .Invalid) || gmail_used != (grant.gmail != .Invalid) ||
+	   service_used != (grant.service != nil) || google != (grant.connector != .Invalid) || gmail_used != (grant.gmail != .Invalid) ||
 	   (!google && !gmail_used && (grant.account != "" || grant.apply != "" || grant.confirm != "")) {
 		return {}, false
 	}
 	if gmail != nil {gmail^ = mail}
+	if service != nil {service^ = service_use}
 	sha2.final(&hash, identity[:])
 	return identity, true
 }
@@ -154,15 +176,18 @@ native_config :: proc(s: ^Session, grant: ^Native_Grant, fresh := false, gmail: 
 native_admit :: proc(s: ^Session) -> bool {
 	grant, selected := native_selectors(s.req.native)
 	if !selected {return false}
-	id, ok := native_config(s, &grant, fresh = s.req.op == .Run)
+	service: Service_Config
+	id, ok := native_config(s, &grant, fresh = s.req.op == .Run, service = &service)
 	if !ok {return false}
 	s.native_grant = grant
 	s.native_identity = id
+	s.native_service = service
 	return true
 }
 
 @(private)
 native_seal :: proc(s: ^Session, legacy: [32]u8) -> [32]u8 {
+	if s.native_grant.service != nil {return native_service_seal(s, legacy)}
 	hash: sha2.Context_256
 	sha2.init_256(&hash)
 	if s.native_grant.gmail != .Invalid {

@@ -150,6 +150,7 @@ Session :: struct {
 	native_live: bool,
 	native_grant: Native_Grant,
 	native_identity: [32]u8,
+	native_service: Service_Config,
 	cat_snap:     [CATALOG_SNAPSHOT_MAX]u8,
 	cat_snap_n:   int,
 	cat_revision: [32]u8,
@@ -1624,7 +1625,8 @@ execute_reopen :: proc(s: ^Session, out: ^Report, existing_only := false) {
 		return
 	}
 	if is_terminal(s) {
-		if req.op == .Resume && req.native == {} && s.is_native && native_gmail_plan(&s.admitted.handle) {
+		if req.op == .Resume && req.native == {} && s.is_native &&
+		   (native_gmail_plan(&s.admitted.handle) || native_service_plan(&s.admitted.handle)) {
 			report_error(out, "denied")
 			return
 		}

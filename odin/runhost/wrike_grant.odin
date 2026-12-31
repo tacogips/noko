@@ -7,6 +7,7 @@ import fpl "../flowplan"
 Native_Wrike_Grant :: struct {
 	operation: spec.ID,
 	account, apply, confirm: string,
+	create_grant, reader_account, reader_grant: string,
 }
 
 native_wrike_selector :: proc(selector, apply, confirm: string) -> (Native_Wrike_Grant, bool) {
@@ -16,7 +17,7 @@ native_wrike_selector :: proc(selector, apply, confirm: string) -> (Native_Wrike
 	if spec.get(op).role == .Reader {
 		if apply != "" || confirm != "" {return {}, false}
 	} else if !connector_hex(apply, 32) || !connector_hex(confirm, 64) {return {}, false}
-	return {op, account, apply, confirm}, true
+	return {operation = op, account = account, apply = apply, confirm = confirm}, true
 }
 
 native_wrike_grant :: proc(g: Native_Wrike_Grant, v: fpl.Wrike_View) -> bool {
