@@ -87,8 +87,12 @@ offline='(version 1) (allow default) (deny network*)'
 for mode in $check_modes; do
     while read -r package count names; do
         target="tests-$(printf '%s' "$package" | tr / -)-$mode"
+        set --
+        if [ "$package" = odin/cmd/noko ]; then
+            set -- -vet-packages:main
+        fi
         build "$target" "$package" "$mode" -build-mode:test -define:ODIN_TEST_THREADS=1 \
-            -define:ODIN_TEST_LOG_STATE_CHANGES=true -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true
+            -define:ODIN_TEST_LOG_STATE_CHANGES=true -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true "$@"
         logged "$target" /usr/bin/sandbox-exec -p "$offline" \
             python3 -B tests/native_tests.py "$out/$target" "$count" "$names"
     done < "$suite/odin-tests.txt"
