@@ -57,7 +57,7 @@ def plans():
                 yield grammar, audited, "existing", "disappear", actor
 
 
-def make_fixture(stack, directory, leaf, kind):
+def make_fixture(stack, directory, target, leaf, kind):
     files = {}
     if kind in ("absent", "directory"):
         return files
@@ -65,7 +65,9 @@ def make_fixture(stack, directory, leaf, kind):
         files["sentinel"] = new_file(stack, directory, "sentinel", b"protected synthetic sentinel")
         os.symlink("sentinel", leaf, dir_fd=directory)
     elif kind == "fifo":
-        os.mkfifo(leaf, 0o600, dir_fd=directory)
+        # Darwin does not provide mkfifoat. The caller pins this private
+        # target before and after creation and inventories through the held FD.
+        os.mkfifo(target / leaf, 0o600)
     else:
         fd = new_file(stack, directory, leaf, b"nonempty" if kind == "nonempty" else b"")
         files[leaf] = fd
@@ -252,7 +254,9 @@ class Trial:
         self.directory = os.open("target", DIRECTORY, dir_fd=self.fixture_root)
         self.stack.callback(os.close, self.directory)
         self.identity = meta(os.fstat(self.directory))[:2]
-        self.fixture_files = make_fixture(self.stack, self.directory, self.leaf, self.fixture)
+        self.pin()
+        self.fixture_files = make_fixture(self.stack, self.directory, self.target,
+                                          self.leaf, self.fixture)
         self.record["directory"] = self.pin()
         self.record["initial"] = self.snapshot()
         if self.audited:
