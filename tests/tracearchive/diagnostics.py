@@ -61,6 +61,11 @@ def mismatch(status, stdout, stderr, trace, wanted):
             continue
         # Compare the entire field line, allowing pair tags carried on the
         # field or on their own heading.
+        # The native reporter places the oracle label after the field name.
+        # Match the entire suffix so that other text before ':' cannot disappear.
+        suffix = re.fullmatch(r"field (\S+) \[(" + PAIR.pattern + r")\](: expected .+ actual .+)", item)
+        if suffix:
+            item = "field " + suffix[1] + suffix[3]
         field_line = PAIR.sub("", item).strip(" []:")
         field_line = re.sub(r"\[\s*\]|\(\s*\)", "", field_line)
         field_line = re.sub(r"^field [ .:/-]+", "field ", field_line.strip())

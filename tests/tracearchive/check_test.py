@@ -189,8 +189,13 @@ class DiagnosticTest(unittest.TestCase):
             blocks = "".join(f"  [{pair}]\n    field {field}: expected {want} actual {got}\n"
                              for pair, field, want, got in expected.fields)
             mismatch(1, "", header + detail + blocks, path, expected)
+            native = "".join(f"  field {field} [{pair}]: expected {want} actual {got}\n"
+                             for pair, field, want, got in expected.fields)
+            mismatch(1, "", header + detail + native, path, expected)
             third = ({"ODIN != QUINT", "LEAN != QUINT", "ODIN != LEAN"} - set(expected.pairs)).pop()
             for bad in (
+                header + detail + native.replace("]:", "] unexpected:"),
+                header + detail + native.replace(expected.fields[0][0], third),
                 good + third + "\n",
                 good + "  field rejected: expected 0 actual 1\n",
                 header + detail + second + first,
