@@ -58,12 +58,12 @@ tiktokbusiness_live :: proc(user: rawptr) -> bool {
 }
 
 @(private)
-tiktokbusiness_open :: proc(h: ^TikTok_Business_Host, provision, journal, input: bool,
-                            work: ^rh.Native_Dispatch, a: mem.Allocator, credentials := true, create_key := false) -> bool {
+tiktokbusiness_open :: proc(h: ^TikTok_Business_Host, login, journal, input: bool,
+                            work: ^rh.Native_Dispatch, a: mem.Allocator, credentials := true, preview_account := "") -> bool {
 	h^ = {root = -1, dir = -1, work = work, deadline = time.tick_add(time.tick_now(), 120*time.Second)}
 	if work != nil {h.deadline = work.deadline}
 	home := os.get_env("HOME", a)
-	root, ready := approot.open(home, .App, provision)
+	root, ready := approot.open(home, .App, login)
 	if ready != .Ready {return false}
 	h.root = posix.FD(root)
 	success := false
@@ -74,13 +74,22 @@ tiktokbusiness_open :: proc(h: ^TikTok_Business_Host, provision, journal, input:
 	if credentials {
 		access, err := strings.concatenate({path, "/credentials"}, a)
 		if err != nil {return false}
-		open_store, opened := auth.open(access, provision && !create_key)
+		open_store, opened := auth.open(access, login)
 		delete(access, a)
 		if opened != .Ok {return false}
 		h.store = open_store
 	}
+	h.account = {store = &h.store, owner = rh.NATIVE_CATALOG_OWNER, catalog = tt.catalog, scopes_allow = tt.scopes_allow,
+		now = tiktokbusiness_now, gate = {h, tiktokbusiness_live, tiktokbusiness_active, h.deadline}}
+	if preview_account != "" {
+		// Preview journal provisioning requires an existing writer account.
+		// The connector still binds the exact operation and target before issuing approval.
+		summary, status := sa.observe(&h.account, .TikTok_Writer, preview_account)
+		defer auth.summary_destroy(&summary)
+		if status != .Ok || summary.state != .Active {return false}
+	}
 	if journal || input {
-		if provision {
+		if preview_account != "" {
 			made := posix.mkdirat(h.root, "tiktok-business", {.IRUSR, .IWUSR, .IXUSR})
 			if made != .OK && posix.errno() != .EEXIST {return false}
 			if posix.fsync(h.root) != .OK {return false}
@@ -96,7 +105,7 @@ tiktokbusiness_open :: proc(h: ^TikTok_Business_Host, provision, journal, input:
 	}
 	if journal {
 		if !files.read(h.dir, "tiktok-signing-v1.key", h.key[:]) {
-			if !create_key {return false}
+			if preview_account == "" {return false}
 			key: fx.Digest
 			defer mem.zero_explicit(&key, size_of(key))
 			crypto.rand_bytes(key[:])
@@ -106,8 +115,6 @@ tiktokbusiness_open :: proc(h: ^TikTok_Business_Host, provision, journal, input:
 		}
 		if h.key == {} {return false}
 	}
-	h.account = {store = &h.store, owner = rh.NATIVE_CATALOG_OWNER, catalog = tt.catalog, scopes_allow = tt.scopes_allow,
-		now = tiktokbusiness_now, gate = {h, tiktokbusiness_live, tiktokbusiness_active, h.deadline}}
 	cancel := &tiktokbusiness_cancel if work == nil else (^tr.Cancel)(work.cancel)
 	h.family = {
 		auth = &h.account, input_root = h.dir, input_policy_root = policy_root,
@@ -277,8 +284,8 @@ tiktokbusiness_run :: proc(args: []string) -> (int, bool) {
 	posix.signal(.SIGTERM, tiktokbusiness_signal)
 	if command.mode == .Snapshot {return tiktokbusiness_workflow_snapshot(command), true}
 	host: TikTok_Business_Host
-	preview := command.mode == .Preview
-	if !tiktokbusiness_open(&host, preview, command.mode != .Read, command.input != "", nil, a, true, preview) {
+	preview_account := command.account if command.mode == .Preview else ""
+	if !tiktokbusiness_open(&host, false, command.mode != .Read, command.input != "", nil, a, preview_account = preview_account) {
 		return tiktokbusiness_error(3), true
 	}
 	capacity := 4*spec.BODY_LIMIT + 1024 if command.mode == .Read else 1024

@@ -77,7 +77,10 @@ tiktokbusiness_workflow_preview :: proc(view: fp.TikTok_Business_View, grant: ^r
 	a := mem.dynamic_arena_allocator(&arena)
 	host: TikTok_Business_Host
 	write := cmd.mode == .Preview
-	if !tiktokbusiness_open(&host, write, write, cmd.input != "", nil, a, true, write) {return tiktokbusiness_error(3)}
+	preview_account := cmd.account if write else ""
+	if !tiktokbusiness_open(&host, false, write, cmd.input != "", nil, a, preview_account = preview_account) {
+		return tiktokbusiness_error(3)
+	}
 	request := tt.Request{command = cmd, preview = proof}
 	if !write {
 		allowed := tt.preview_read_saved(&host.family, request, a)
