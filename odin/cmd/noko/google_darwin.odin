@@ -12,6 +12,7 @@ import "core:sys/posix"
 import "core:time"
 import approot "../../approot"
 import auth "../../connectors/auth"
+import ocr_policy "../../connectors/documentocr/policy"
 import gmail "../../connectors/gmail"
 import google "../../connectors/google"
 import registry "../../connectors/registry"
@@ -119,7 +120,11 @@ google_main :: proc(args: []string) -> int {
 	login := request.verb == .Login
 	home := os.get_env("HOME", context.temp_allocator)
 	app_fd, app_status, why := approot.open_explained(home, .App, login)
-	if app_fd >= 0 {posix.close(posix.FD(app_fd))}
+	owner: ocr_policy.Owner
+	if app_fd >= 0 {
+		owner, _ = ocr_policy.owner_at(posix.FD(app_fd))
+		posix.close(posix.FD(app_fd))
+	}
 	store: auth.Store
 	defer auth.close(&store)
 	#partial switch app_status {
@@ -153,18 +158,50 @@ google_main :: proc(args: []string) -> int {
 		if st, text := google_client_file(path, &config); st != .Ok {return google_fail(st, text)}
 	}
 
+	policy_memory: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&policy_memory)
+	defer mem.dynamic_arena_destroy(&policy_memory)
+	approved: ocr_policy.Policy
+	if request.policy_file != "" {
+		a := mem.dynamic_arena_allocator(&policy_memory)
+		root_buffer: [approot.MAX_PATH]u8
+		root, located := approot.locate(home, .App, root_buffer[:])
+		if !located {return google_fail(.Store_Failed, "The policy root is unavailable.")}
+		data, _, read := ocr_policy.read_file(request.policy_file, ocr_policy.MAX_POLICY, a, root, owner)
+		if !read {return google_fail(.Client_Unsafe, "The policy file must be private and under the application root.")}
+		valid: bool
+		approved, valid = ocr_policy.decode(string(data), owner, a)
+		if !valid || approved.account != request.account || approved.client != config.client_id ||
+		   ocr_policy.subject_for(approved) != google.policy_subject(request.needs[0]) {
+			return google_fail(.Scope_Missing, "The policy does not match this account, role or OAuth client.")
+		}
+	}
+
 	posix.signal(.SIGINT, google_stop)
 	posix.signal(.SIGTERM, google_stop)
 
 	family, found := registry.find(google.SERVICE)
+	_ = family
 	if !found {return google_fail(.Store_Failed, "The connector registry is invalid.")}
 	client: transport.Client
-	if code := transport.client_open(&client, {hosts = family.hosts}); code != .None {
-		return google_fail(.Unsupported, transport.code_text(code))
+	ocr_options := OCR_Client_Options{hosts = {"oauth2.googleapis.com"}}
+	defer ocr_transport_close(&ocr_options)
+	when OCR_OFFLINE_FIXTURE {
+		if request.need_count == 1 && google.is_policy_service(request.needs[0].service) {
+			if !ocr_transport_open(&client, &ocr_options) {return google_fail(.Unsupported, "OCR fixture transport unavailable.")}
+		} else {
+			return google_fail(.Unsupported, "The OCR fixture accepts only bound Google profiles.")
+		}
+	} else {
+		if code := transport.client_open(&client, {hosts = family.hosts}); code != .None {
+			return google_fail(.Unsupported, transport.code_text(code))
+		}
 	}
 	defer transport.client_close(&client)
 
 	env := google.Env {
+		policy_owner = owner,
+		login_policy = &approved if request.policy_file != "" else nil,
 		store = &store,
 		client = &client,
 		cancel = &google_cancel,
@@ -175,6 +212,7 @@ google_main :: proc(args: []string) -> int {
 			google_line(posix.STDERR_FILENO, "\n")
 		},
 	}
+	when OCR_OFFLINE_FIXTURE {env.now = ocr_now}
 	out := strings.builder_make()
 	err := strings.builder_make()
 	defer strings.builder_destroy(&out)
