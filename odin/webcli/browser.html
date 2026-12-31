@@ -236,25 +236,30 @@ function options(id,items=[],format){
   $(id).replaceChildren(...items.map((r,i)=>new Option(format(r),String(i))));
   $(id).selectedIndex=-1;
 }
+function clearReceipts(text){
+  instance=receipts=scoped=undefined;
+  options("receipts");
+  show("executions",text);
+}
 function clear(){
-  host=sourceRows=receipts=instance=scoped=observed=undefined;
+  host=sourceRows=observed=undefined;
   $("identity").value="";
-  options("sources");options("receipts");
+  options("sources");
   show("overview","Awaiting observation.");
   show("sourceResult","Awaiting observation.");
-  show("executions","Enter a known instance ID.");
+  clearReceipts("Enter a known instance ID.");
   show("detail","Select a source or execution.");
 }
-function render(){
-  const available=s.binding.workflows && ["ready","selected"].includes(s.phase);
+function render(result=s.lastResult){
+  const available=!!host && s.binding.workflows && ["ready","selected"].includes(s.phase);
   $("connect").disabled=!!active || !!host || s.phase==="blocked";
   $("refresh").disabled=!host;
   $("disconnect").disabled=["cold","blocked"].includes(s.phase);
   $("sources").disabled=!available || !sourceRows?.length;
   $("receipts").disabled=!available || !receipts?.length;
   for(const id of ["find","identity","environment"]) $(id).disabled=!available;
-  $("cross").disabled=!available || !scoped;
-  show("status",label(s.lastResult)+(observed?" · Last observation "+observed:s.phase==="blocked"?" · New authorization required.":""));
+  $("cross").disabled=!available || !scoped || !!active;
+  show("status",label(result)+(observed?" · Last observation "+observed:s.phase==="blocked"?" · New authorization required.":""));
   const v=host?.v;
   show("host",v?`Profile ${s.binding.profile} · Bound port ${v.boundPort} · Desired port ${v.configuredPort}
 (${v.isEnabled?"enabled":"disabled"}) · ${v.revision?"Revision "+v.revision:"Launch defaults (revision 0)"}${v.restartRequired?" · Restart required":""}`:"");
@@ -334,7 +339,7 @@ async function run(t,job,home){
   const timer=setTimeout(()=>{if(active===t)t.abort("deadline");},15000);
   const observe=d=>update("bootstrap",0,"current",d.binding).read;
   const fail=reason=>update(["unauthenticated","forbidden"].includes(reason)?"deny":"fail",0,"current",noBinding,reason);
-  let loadSources=false;
+  let loadSources=false, status;
   try{
     if(location.protocol!=="http:" || location.hostname!=="127.0.0.1" || !location.port) bad("wrong_origin");
     let seen=await bootstrap(t);
@@ -361,11 +366,9 @@ async function run(t,job,home){
         if(!same(s.binding,seen.binding)) bad("binding_changed");
         fail(d);
         if(job.key==="definition") $("sources").selectedIndex=-1;
-        if((d==="missing" || d==="conflict") && ["scoped","global","environment"].includes(job.key)){
-          instance=receipts=scoped=undefined;
-          options("receipts");
-          show("executions","Find executions again.");
-        }else if(job.key==="scoped" || job.key==="global") $("receipts").selectedIndex=-1;
+        if((d==="missing" || d==="conflict") && ["scoped","global","environment"].includes(job.key))
+          clearReceipts("Find executions again.");
+        else if(job.key==="scoped") $("receipts").selectedIndex=-1;
         show(slot(job.key),name+" · "+label(d));
       }else{
         observe(seen);
@@ -382,14 +385,15 @@ async function run(t,job,home){
   }catch(err){
     if(active===t){
       const reason=t.signal.aborted?t.signal.reason:err;
-      fail(typeof reason==="string" && (Object.hasOwn(messages,reason) || refusals.includes(reason))
-        ?reason:"interrupted");
+      // Only bootstrap throws a refusal. It interrupts even during detail.
+      status=refusals.includes(reason)?reason:undefined;
+      fail(!status && typeof reason==="string" && Object.hasOwn(messages,reason)?reason:"interrupted");
       clear();
     }
   }finally{
     clearTimeout(timer);
     if(active===t){
-      t.abort();active=undefined;render();
+      t.abort();active=undefined;render(status);
       if(loadSources) begin("select",{key:"sources"});
     }
   }
@@ -398,17 +402,16 @@ function begin(op,job){
   if(!update(op,job).accepted) return;
   active?.abort();
   if(op==="connect") clear();
-  scoped=undefined;
+  const key=job?.key;
+  // Retain the validated scoped receipt as the anchor for a global retry.
+  if(key!=="global") scoped=undefined;
   show("detail","");
-  if(job?.key==="sources"){sourceRows=undefined;options("sources");}
-  if(job?.key==="executions" || (job?.key==="environment" && job.id!==instance)){
-    instance=receipts=undefined;
-    options("receipts");
-    show("executions","Find executions for this instance.");
-  }
-  if(job?.key!=="definition") $("sources").selectedIndex=-1;
-  if(!["scoped","global"].includes(job?.key)) $("receipts").selectedIndex=-1;
-  if(job) show(slot(job.key),label("pending"));
+  if(key==="sources"){sourceRows=undefined;options("sources");}
+  if(key==="executions" || (key==="environment" && job.id!==instance))
+    clearReceipts("Find executions for this instance.");
+  if(key!=="definition") $("sources").selectedIndex=-1;
+  if(!["scoped","global"].includes(key)) $("receipts").selectedIndex=-1;
+  if(job) show(slot(key),label("pending"));
   if(op!=="select") show("overview",label("pending"));
   active=new AbortController();
   render();
@@ -423,11 +426,19 @@ $("refresh").onclick=()=>begin("refresh",s.target || undefined);
 $("disconnect").onclick=()=>stop("disconnect");
 $("lookup").onsubmit=e=>{
   e.preventDefault();
+  if($("identity").disabled) return;
   const key=e.submitter?.id==="environment"?"environment":"executions";
   const id=$("identity").value || (key==="environment"?instance:"");
   $("identity").value="";
-  if(idOK(id)) begin("select",{key,id});
-  else show(slot(key),label("invalid_request"));
+  if(idOK(id)) return begin("select",{key,id});
+  // A local refusal retires the selection without sending a request.
+  active?.abort();active=undefined;
+  s={...retire(s),phase:"ready",target:0,detail:noDetail,lastResult:"invalid_request"};
+  $("sources").selectedIndex=-1;
+  clearReceipts("Find executions again.");
+  show("detail","");
+  show(slot(key),label(s.lastResult));
+  render();
 };
 $("sources").onchange=()=>{
   const row=sourceRows?.[$("sources").value];
