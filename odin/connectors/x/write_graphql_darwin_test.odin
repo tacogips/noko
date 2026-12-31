@@ -1,7 +1,5 @@
 package x
 
-import "core:fmt"
-
 import "core:mem"
 import "core:strings"
 import "core:testing"
@@ -207,23 +205,37 @@ x_writer_rules_graphql_explicit_null_is_invalid :: proc(t: ^testing.T) {
 	mem.dynamic_arena_init(&scratch, context.allocator, context.allocator)
 	defer mem.dynamic_arena_destroy(&scratch)
 	a := mem.dynamic_arena_allocator(&scratch)
-	// Red parity control. The reviewed lowering repair is separate. Each
-	// explicit null has a valid sibling body so absence cannot hide the bug.
-	for v in ([?]struct {name, kind, body: string}{
-		{"addJSON", "String", `deleteJSON:"{}"`},
-		{"deleteJSON", "String", `addJSON:"[]"`},
-		{"dryRun", "Boolean", `addJSON:"[]"`},
-		{"deleteAll", "Boolean", `addJSON:"[]"`},
+	// Keep a sibling body in every case so omitting the tested argument still
+	// leaves an otherwise valid rule update.
+	route :: "/2/tweets/search/stream/rules"
+	for v in ([?]struct {name, kind, sibling, escaped_sibling, value, target, body: string}{
+		{"addJSON", "String", `deleteJSON:"{}"`, `deleteJSON:\"{}\"`, `"[]"`, route, `{"add":[],"delete":{}}`},
+		{"deleteJSON", "String", `addJSON:"[]"`, `addJSON:\"[]\"`, `"{}"`, route, `{"add":[],"delete":{}}`},
+		{"dryRun", "Boolean", `addJSON:"[]"`, `addJSON:\"[]\"`, "false", route + "?dry_run=false", `{"add":[]}`},
+		{"deleteAll", "Boolean", `addJSON:"[]"`, `addJSON:\"[]\"`, "false", route + "?delete_all=false", `{"add":[]}`},
 	}) {
-		literal := fmt.aprintf("mutation {updateStreamRules(%s,%s:null){sent}}",
-			v.body, v.name, allocator = a)
-		// Escape the only quoted member of these synthetic body operands for the JSON envelope.
-		variable_body := `deleteJSON:\"{}\"` if v.name == "addJSON" else `addJSON:\"[]\"`
-		variable := fmt.aprintf(`{"query":"mutation M($v:%s){updateStreamRules(%s,%s:$v){sent}}","variables":{"v":null}}`,
-			v.kind, variable_body, v.name, allocator = a)
-		for document in ([?]string{literal, variable}) {
+		literal, literal_err := strings.concatenate({`mutation {updateStreamRules(`, v.sibling, ",", v.name, ":"}, a)
+		if !testing.expect_value(t, literal_err, mem.Allocator_Error.None) {continue}
+		variable, variable_err := strings.concatenate({`{"query":"mutation M($v:`, v.kind, `){updateStreamRules(`,
+			v.escaped_sibling, ",", v.name, `:$v){sent}}","variables":{"v":`}, a)
+		if !testing.expect_value(t, variable_err, mem.Allocator_Error.None) {continue}
+		for carrier in ([?]struct {prefix, suffix: string}{
+			{literal, `){sent}}`},
+			{variable, `}}`},
+		}) {
+			document, err := strings.concatenate({carrier.prefix, "null", carrier.suffix}, a)
+			if !testing.expect_value(t, err, mem.Allocator_Error.None) {continue}
 			_, status := lower_write_input(document, {}, a)
-			testing.expect(t, status == .Invalid, document)
+			testing.expectf(t, status == .Invalid, "Explicit null should return Invalid, got %v for %s", status, document)
+
+			control, control_err := strings.concatenate({carrier.prefix, v.value, carrier.suffix}, a)
+			if !testing.expect_value(t, control_err, mem.Allocator_Error.None) {continue}
+			o, control_status := lower_write_input(control, {}, a)
+			if !testing.expectf(t, control_status == .Valid, "Positive control returned %v for %s", control_status, control) {continue}
+			wire, built := build_wire(o, spec.ORIGIN, "", a)
+			testing.expectf(t, built && wire.method == .POST && wire.target == v.target && string(wire.body) == v.body,
+				"Expected POST %s with %s, got %v %s with %s (built=%v) for %s",
+				v.target, v.body, wire.method, wire.target, string(wire.body), built, control)
 		}
 	}
 }
