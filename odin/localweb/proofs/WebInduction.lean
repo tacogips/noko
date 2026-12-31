@@ -395,9 +395,9 @@ private theorem empty_if (guard : Prop) [Decidable guard] (yes no : Reply) (inve
     (onFalse : ¬guard → EmptyReply no.status no.code inventory) :
     EmptyReply (if guard then yes else no).status (if guard then yes else no).code inventory := by
   by_cases holds : guard
-  · rw [if_pos holds]
+  · rw [ite_eq_left holds]
     exact onTrue holds
-  · rw [if_neg holds]
+  · rw [ite_eq_right holds]
     exact onFalse holds
 
 private theorem ordinary_empty (g : Int) (inventory method path : String) (offset token announced : Int) :
@@ -578,9 +578,9 @@ private theorem probe_inv (x : PairState) (shape : Shape x.s) : Inv (advance x .
       decide
   · by_cases live : x.s.phase = "published" ∧ x.s.record = x.s.generation
     · apply quiet
-      · simpa only [advance, action_probe, if_neg absent, if_pos live] using shape
+      · simpa only [advance, action_probe, ite_eq_right absent, ite_eq_left live, Shape] using shape
       · have reply : (200 : Int) ≠ 200 ∨ "health" ≠ "empty" := Or.inr (by decide)
-        simpa only [advance, action_probe, if_neg absent, if_pos live] using reply
+        simpa only [advance, action_probe, ite_eq_right absent, ite_eq_left live] using reply
       · change "probe" ≠ "request"
         decide
     · apply quiet
@@ -610,7 +610,7 @@ private theorem stop_inv (x : PairState) (shape : Shape x.s) (serving : enabled 
     · have replacement : x.s.record = 99 := by simpa [PhaseRecord, replaced] using record
       by_cases same : x.s.record = x.s.generation
       · simp [same]
-      · rw [if_neg same, replacement]
+      · rw [ite_eq_right same, replacement]
         exact Or.inr rfl
   apply quiet
   · refine ⟨gen, inventory, ?_, Or.inr (Or.inr ⟨Or.inr (Or.inr rfl), clearsOrRetains⟩)⟩
@@ -821,7 +821,7 @@ private theorem lifecycle_record (s : State) (shape : Shape s) :
   dsimp only
   by_cases published : s.phase = "published"
   · have own : s.record = s.generation := by simpa [PhaseRecord, published] using shape.2.2.2
-    rw [if_pos published]
+    rw [ite_eq_left published]
     refine ⟨Or.inl ⟨published, rfl⟩, ?_, ?_, ?_, ?_⟩
     · rw [own]
       omega
@@ -835,7 +835,7 @@ private theorem lifecycle_record (s : State) (shape : Shape s) :
       · exact False.elim (published phase)
       · exact Or.inr replacement
       · exact kept
-    rw [if_neg published]
+    rw [ite_eq_right published]
     refine ⟨?_, Iff.rfl, ?_, Iff.rfl, ?_⟩
     · rcases phaseRecord with ⟨phase, _⟩ | replacement | kept
       · exact False.elim (published phase)
@@ -1020,10 +1020,10 @@ theorem step_decision (x : PairState) (label : Label) (domain : Choices label) :
   | probe =>
     simp only [replyOf, decision, lifeReply, advance, action_probe]
     by_cases absent : x.s.record = 0
-    · simp only [if_pos absent]
+    · simp only [ite_eq_left absent]
     · by_cases live : x.s.phase = "published" ∧ x.s.record = x.s.generation
-      · simp only [if_neg absent, if_pos live]
-      · simp only [if_neg absent, if_neg live]
+      · simp only [ite_eq_right absent, ite_eq_left live]
+      · simp only [ite_eq_right absent, ite_eq_right live]
   | bind wanted ok => cases ok <;> rfl
   | publish ok => cases ok <;> rfl
   | change found => rfl
@@ -1057,10 +1057,10 @@ theorem row_frame (x : PairState) (label : Label) :
   | probe =>
     simp only [advance, action_probe]
     by_cases absent : x.s.record = 0
-    · simp only [if_pos absent] <;> exact ⟨rfl, rfl⟩
+    · simp only [ite_eq_left absent] <;> exact ⟨rfl, rfl⟩
     · by_cases live : x.s.phase = "published" ∧ x.s.record = x.s.generation
-      · simp only [if_neg absent, if_pos live] <;> exact ⟨rfl, rfl⟩
-      · simp only [if_neg absent, if_neg live] <;> exact ⟨rfl, rfl⟩
+      · simp only [ite_eq_right absent, ite_eq_left live] <;> exact ⟨rfl, rfl⟩
+      · simp only [ite_eq_right absent, ite_eq_right live] <;> exact ⟨rfl, rfl⟩
   | _ => exact ⟨rfl, rfl⟩
 
 theorem previous_reply_irrelevant (x : PairState) (label : Label) (oldInput : Input)
@@ -1113,8 +1113,9 @@ private theorem empty_from_row (x : PairState) (label : Label) (domain : Choices
   cases label with
   | send method path offset token announced =>
     by_cases overview : path = "/overview"
-    · have inventory : (advance (representative x (.send method path offset token announced))
-          (.send method path offset token announced)).s.inventory = x.s.inventory := by
+    · let post := advance (representative x (.send method path offset token announced))
+          (.send method path offset token announced)
+      have inventory : post.s.inventory = x.s.inventory := by
         change (if path = "/overview" then x.s.inventory else "empty") = x.s.inventory
         simp [overview]
       have status := congrArg Reply.status same
@@ -1122,7 +1123,9 @@ private theorem empty_from_row (x : PairState) (label : Label) (domain : Choices
       change EmptyReply (replyOf (advance x (.send method path offset token announced))).status
         (replyOf (advance x (.send method path offset token announced))).code x.s.inventory
       rw [status, code]
-      simpa only [inventory] using rowEmpty
+      change EmptyReply post.s.status post.s.code post.s.inventory at rowEmpty
+      rw [inventory] at rowEmpty
+      exact rowEmpty
     · have nonempty := ordinary_empty x.s.generation "present" method path offset token announced
       have irrelevant : ordinaryReply x.s.generation x.s.inventory method path offset token announced =
           ordinaryReply x.s.generation "present" method path offset token announced := by
@@ -1146,6 +1149,9 @@ private theorem empty_from_row (x : PairState) (label : Label) (domain : Choices
       (replyOf (advance x (.change found))).code found
     rw [status, code]
     exact rowEmpty
+  | replace | stop | exit_host =>
+    rw [table]
+    exact Or.inl (Or.inl (by decide : (0 : Int) ≠ 200))
   | _ =>
     rw [table]
     simp only [decision, lifeReply, EmptyReply] <;> repeat' split <;> simp_all
