@@ -174,7 +174,7 @@ def main():
 
     # This child proves a write on the readerless setup can actually kill
     # an unprotected command. An inherited SIG_IGN or mask would fail it.
-    check_case(scratch, Path("/bin/sh"), ("-c", "printf '%s' pipe-probe"),
+    check_case(scratch, Path("/usr/bin/printf"), ("%s", "pipe-probe"),
                "broken", (-signal.SIGPIPE, b"", b""))
 
     success = [
