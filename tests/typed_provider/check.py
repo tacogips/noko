@@ -44,15 +44,16 @@ def stage(work):
         if package.is_dir() and package.name != "publicturns":
             (odin / package.name).symlink_to(package, target_is_directory=True)
     (work / "vendor").symlink_to(ROOT / "vendor", target_is_directory=True)
-    count = 0
+    splices = {}
     for source in (ROOT / "odin/publicturns").glob("*.odin"):
         if source.name.endswith("_test.odin"):
             continue
         content, replaced = OPS.subn("typed_fixture_ops()", source.read_text())
-        count += replaced
+        if replaced:
+            splices[source.name] = replaced
         (compose / source.name).write_text(content)
-    if count == 0:
-        raise RuntimeError("publicturns Ops initializer moved; reconcile the offline splice")
+    if splices != {"decision.odin": 1, "publicturns.odin": 1}:
+        raise RuntimeError(f"publicturns Ops initializers changed; reconcile the offline splices: {splices}")
     shutil.copyfile(HERE / "templates/peer.odin", compose / "typed_fixture_peer.odin")
     consumer = work / "tests/typed_provider/consumer"
     consumer.mkdir(parents=True)
@@ -195,16 +196,25 @@ def invoke(binary, cases, name, row, model, *, code=0, request=None, response=No
         for fd in descriptors:
             os.close(fd)
     output = result.stdout or b""
+    try:
+        observed = json.loads((case / "observation.json").read_bytes())
+    except (OSError, ValueError) as error:
+        raise AssertionError(f"{name}: invalid transport observation after exit {result.returncode}") from error
     if result.returncode != code:
-        raise AssertionError(f"{name}: exit {result.returncode}, expected {code}")
+        raise AssertionError(f"{name}: exit {result.returncode}, expected {code}; transport {observed}")
     if TOKEN in output or TOKEN in result.stderr:
         raise AssertionError(f"{name}: credential escaped the exchange")
     if stderr is not None and result.stderr != stderr:
         raise AssertionError(f"{name}: wrong diagnostic")
-    observed = json.loads((case / "observation.json").read_bytes())
     expected_facts = {"opens": opened, "dials": dials, "possible_write": written, "wire_ok": verified_wire}
     if dials:
-        expected_facts.update(destination=row[-1], target_ok=True, closes=1, releases=1, drops=0)
+        expected_facts.update(destination=row[-1], target_ok=True, reserves=1, closes=1, releases=1, drops=0)
+    if verified_wire:
+        expected_facts["writes"] = 2
+        if observed["timeouts"] <= 0 or observed["reads"] <= 0:
+            raise AssertionError(f"{name}: no bounded response read; transport {observed}")
+    if action in ("missing-timeout", "reject-timeout"):
+        expected_facts.update(timeouts=int(action == "reject-timeout"), writes=0, reads=0)
     if action == "unclean":
         expected_facts["supervises"] = 1
     if any(observed[key] != value for key, value in expected_facts.items()):
@@ -323,6 +333,9 @@ def cases(binary, work):
     for action, code in (("cancel-read", 130), ("cancel-close", 130), ("missing-eof", 1), ("unclean", 1)):
         invoke(binary, work, action, decision, model, action=action, code=code, **live)
     invoke(binary, work, "cancel-open", decision, model, action="cancel-open", code=130, opened=1)
+    for action in ("missing-timeout", "reject-timeout"):
+        invoke(binary, work, action, decision, model, action=action, code=1, opened=1, dials=1,
+               stderr=b"noko: invalid decision response\n")
     invoke(binary, work, "read-fails-after-write", decision, model, action="partial-write",
            code=1, opened=1, dials=1, written=True)
     invoke(binary, work, "open-fails-before-write", decision, model, action="before-dial", code=1, opened=1)

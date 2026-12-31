@@ -10,6 +10,7 @@ import "core:mem"
 import "core:os"
 import "core:strings"
 import "core:sys/posix"
+import "core:time"
 import pt "../providertransport"
 import http "../../vendor/odin-http-client/odin/http"
 
@@ -18,7 +19,8 @@ Peer :: struct {
  action: string,
  reply, expected_head, expected_body: []u8,
  dest: pt.Destination,
- opens, reserves, dials, reads, closes, releases, drops, supervises: int,
+ opens, reserves, dials, timeouts, reads, closes, releases, drops, supervises: int,
+ writes: u32,
  used, cursor: int,
  target_ok, wire_ok, possible_write: bool,
  sent: [80 * 1024]u8,
@@ -48,8 +50,8 @@ typed_fixture_finish :: proc() -> bool {
   peer = {}
  }
  record := fmt.tprintf(
-  "{\"destination\":\"%v\",\"opens\":%d,\"reserves\":%d,\"dials\":%d,\"reads\":%d,\"closes\":%d,\"releases\":%d,\"drops\":%d,\"supervises\":%d,\"target_ok\":%t,\"wire_ok\":%t,\"possible_write\":%t}\n",
-  peer.dest, peer.opens, peer.reserves, peer.dials, peer.reads, peer.closes, peer.releases,
+  "{{\"destination\":\"%v\",\"opens\":%d,\"reserves\":%d,\"dials\":%d,\"timeouts\":%d,\"writes\":%d,\"reads\":%d,\"closes\":%d,\"releases\":%d,\"drops\":%d,\"supervises\":%d,\"target_ok\":%t,\"wire_ok\":%t,\"possible_write\":%t}}\n",
+  peer.dest, peer.opens, peer.reserves, peer.dials, peer.timeouts, peer.writes, peer.reads, peer.closes, peer.releases,
   peer.drops, peer.supervises, peer.target_ok, peer.wire_ok, peer.possible_write,
  )
  return os.write_entire_file("observation.json", transmute([]u8)record) == nil
@@ -83,7 +85,12 @@ peer_dial :: proc(user: rawptr, target: ^http.Target, _: http.Limits) -> (http.C
  peer.target_ok = host != "" && target.kind == .Dns && target.tls && target.port == 443 &&
                   target.host == host && target.authority == host && target.origin == origin
  if !peer.target_ok { return {}, .Policy_Denied, .Dial }
- return {user = user, write = peer_write, read = peer_read, close = peer_close}, .None, .Handshake
+ // The typed wrapper requires a bounded stream. This peer's callbacks
+ // complete synchronously from memory, so they only need a positive budget.
+ conn := http.Conn{user = user, write = peer_write, read = peer_read, close = peer_close,
+                   set_timeout = peer_set_timeout}
+ if peer.action == "missing-timeout" { conn.set_timeout = nil }
+ return conn, .None, .Handshake
 }
 
 @(private = "file")
@@ -92,14 +99,21 @@ peer_dialer :: proc(h: pt.Handle) -> http.Dialer {
 }
 
 @(private = "file")
+peer_set_timeout :: proc(_: rawptr, budget: time.Duration) -> bool {
+ peer.timeouts += 1
+ return budget > 0 && peer.action != "reject-timeout"
+}
+
+@(private = "file")
 peer_write :: proc(_: rawptr, bytes: []u8) -> (int, http.Io_Status) {
+ peer.writes += 1
+ peer.possible_write = true
  if peer.action == "partial-write" && peer.used > 0 { return 0, .Error }
  if len(bytes) > len(peer.sent) - peer.used { return 0, .Error }
  n := len(bytes)
  if peer.action == "partial-write" { n = min(n, 5) }
  copy(peer.sent[peer.used:], bytes[:n])
  peer.used += n
- peer.possible_write = true
  return n, .Ok
 }
 
@@ -176,7 +190,8 @@ peer_unreserve :: proc(_: pt.Handle) -> bool {
 @(private = "file")
 peer_inspect :: proc(_: pt.Handle) -> (pt.Result, bool) {
  facts := pt.Facts{cleanup_failed = peer.action == "unclean"}
- return {dials = u8(peer.dials), writes = u32(peer.possible_write), possible_write = peer.possible_write, facts = facts}, true
+ return {dest = peer.dest, dials = u8(peer.dials), writes = peer.writes,
+         possible_write = peer.possible_write, facts = facts}, true
 }
 
 @(private = "file")

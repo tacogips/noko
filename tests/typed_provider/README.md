@@ -1,6 +1,7 @@
 # Offline public typed CLI fixture
 
-Run on Darwin after merging the admission, exchange, composition and trust changes.
+Run on Darwin with the pinned Odin compiler, Python 3, `/usr/bin/sandbox-exec`,
+and the HTTP client's TLS dependency prepared by `build:http-tls`.
 
 ```sh
 python3 -B tests/typed_provider/check.py --check
@@ -20,11 +21,15 @@ production `publicturns.enter` to install the typed adapter, then calls
 destination and TLS authority at dial, the POST start line, all headers,
 the exact encoded bytes, exchange and cleanup counts, and the published line
 and exit status. The peer splits reads, including Unicode response bytes,
-and can return a late read after cancellation or fail to produce EOF. A
-summary records counts and booleans without logging request bytes or headers.
+and can return a late read after cancellation or fail to produce EOF. The
+typed connection must supply a timeout callback that accepts a positive
+budget. Cases with an absent callback or a rejected first budget require
+one dial, one close and one release with zero writes, reads and publication.
+A summary records counts and booleans without logging request bytes or headers.
 
-A failure to locate the native Ops initializer stops staging. If composition
-moves or changes the initializer, reconcile the splice against the reviewed
-composition and keep the actual installer and typed perform path in use.
+Staging requires exactly one replacement in each of `decision.odin` and
+`publicturns.odin`. If composition changes, reconcile both splices against
+the reviewed composition and keep the actual installer and typed perform
+path in use.
 The frozen TLS and trust fixtures, direct exchange receipt cases, safety
 checks, and existing loopback tests remain separate coordinator checks.
