@@ -77,7 +77,8 @@ inbound_admit_locked :: proc(store: ^Inbound_Store, db: rawptr, id: Inbound_ID, 
 	if !written || !gate.current(gate.user, b) {
 		return {}, inbound_end(store, db, false, .Unavailable if !written else .Denied)
 	}
-	status := inbound_end(store, db, inbound_lock_current(store, id, fd), .Denied)
+	// Retention and the neighbor insertion share this transaction and target.
+	status := inbound_end(store, db, inbound_lock_current(store, id, fd), .Denied, .Admission, b.key)
 	return id if status == .Committed else {}, status
 }
 
@@ -220,8 +221,9 @@ inbound_progress :: proc(c: ^Inbound_Custody, b: Inbound_Binding, step: Inbound_
 	if opened != .Committed {return opened}
 	result: Inbound_Status
 	if task_write(db, "BEGIN IMMEDIATE") {
+		target := Inbound_Transaction.Activation if activate else .None
 		result = inbound_end(c.store, db, inbound_progress_db(c, db, b, step, next, at, activate, a) &&
-			inbound_lock_current(c.store, c.id, c.lock), .Conflict)
+			inbound_lock_current(c.store, c.id, c.lock), .Conflict, target, b.key)
 	} else {
 		result = inbound_sql_status(db)
 	}
@@ -287,7 +289,7 @@ inbound_send :: proc(c: ^Inbound_Custody, b: Inbound_Binding, effect: Inbound_Ef
 	status: Inbound_Status
 	if task_write(db, "BEGIN IMMEDIATE") {
 		status = inbound_end(c.store, db, inbound_fence(c, db, b, effect, at, a) && io.current(io.user, b) &&
-			inbound_lock_current(c.store, c.id, c.lock), .Conflict)
+			inbound_lock_current(c.store, c.id, c.lock), .Conflict, .Fence, b.key)
 	} else {
 		status = inbound_sql_status(db)
 	}

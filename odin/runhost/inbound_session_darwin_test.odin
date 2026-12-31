@@ -53,10 +53,13 @@ inbound_fixture_end :: proc(t: ^testing.T, f: Inbound_Fixture) {
 Inbound_Rig :: struct {
 	t: ^testing.T,
 	projection: Inbound_ID,
-	requests, checks, reservations, deny_at: int,
+	requests, posts, checks, reservations, deny_at: int,
 	result: Inbound_Observation,
 	stale: bool,
 	block_confirmation: rawptr,
+	fence_observer: ^Inbound_Store,
+	fence_arena: mem.Allocator,
+	fence_image: string,
 	at: tr.Instant,
 }
 
@@ -91,11 +94,15 @@ inbound_test_projection :: proc(data: rawptr, _: Inbound_Key, id: Inbound_ID, wi
 inbound_test_send :: proc(data: rawptr, ticket: Inbound_Ticket) -> Inbound_Completion {
 	r := cast(^Inbound_Rig)data
 	r.requests += 1
+	r.posts += 1
 	testing.expect_value(r.t, ticket.binding.channel, "-4321")
 	testing.expect_value(r.t, ticket.binding.target, "17")
 	testing.expect_value(r.t, ticket.text, "synthetic reply")
 	testing.expect_value(r.t, ticket.generation, i64(1))
 	testing.expect(r.t, ticket.session == r.projection)
+	if r.fence_observer != nil {
+		r.fence_image = inbound_test_image(r.t,r.fence_observer,ticket.binding.key,r.fence_arena)
+	}
 	if r.block_confirmation != nil {
 		testing.expect(r.t, task_write(r.block_confirmation, "BEGIN EXCLUSIVE"))
 	}
@@ -138,6 +145,448 @@ inbound_test_dispatch :: proc(c: ^Inbound_Custody, b: Inbound_Binding, rig: ^Inb
 	if result := inbound_record(c, b, {"data","data",b.input,b.input}, "reply", rig.at); result != .Committed {return result}
 	return inbound_send(c, b, {"reply","reply",b.input,"synthetic reply"},
 		{rig,inbound_test_current,inbound_test_send,inbound_test_clock}, rig.at)
+}
+
+@(private = "file")
+inbound_test_sql :: proc(t: ^testing.T, store: ^Inbound_Store, sql: cstring, args: []Task_Arg, a: mem.Allocator) -> string {
+	db, opened := inbound_connect(store, a)
+	if !testing.expect_value(t, opened, Inbound_Status.Committed) {return ""}
+	value, read := inbound_value(db, sql, args, a)
+	testing.expect(t, read && value != "")
+	testing.expect_value(t, sqlite3_close(db), i32(0))
+	return value
+}
+
+@(private = "file")
+INBOUND_TEST_IMAGE :: cstring(`WITH found AS (
+	SELECT session_id AS id FROM workflow_inbound_bindings WHERE (origin,workflow,receipt)=(?1,?2,?3)
+)
+SELECT json_array(
+	(SELECT count(*) FROM workflow_inbound_receipts WHERE (origin,workflow,receipt)=(?1,?2,?3)),
+	(SELECT json_array(outcome,created_at,terminal_at,delivered_at,session_id)
+		FROM workflow_inbound_receipt_state WHERE (origin,workflow,receipt)=(?1,?2,?3)),
+	(SELECT json_array(binding,source,input,witness) FROM workflow_inbound_bindings JOIN found ON session_id=id),
+	(SELECT json_array(phase,generation,owner,execution_id) FROM workflow_session_claims JOIN found ON session_id=id),
+	(SELECT json_array(result,attempt,generation,ordinal,step,node,text,input,output,issued_at)
+		FROM workflow_inbound_attempts JOIN found ON session_id=id),
+	(SELECT json_array(attempt_id,owner,settled) FROM workflow_attempt_proofs JOIN found ON session_id=id),
+	(SELECT header_json FROM workflow_runtime_snapshots JOIN found ON session_id=id),
+	(SELECT json_group_array(json_array(ordinal,payload_sha256)) FROM
+		(SELECT ordinal,payload_sha256 FROM workflow_runtime_executions JOIN found ON session_id=id ORDER BY ordinal)),
+	(SELECT json_group_array(json_array(sha256,CAST(payload AS TEXT))) FROM
+		(SELECT sha256,payload FROM workflow_runtime_payloads JOIN found ON root_session_id=id ORDER BY sha256))
+)`)
+
+@(private = "file")
+inbound_test_image :: proc(t: ^testing.T, store: ^Inbound_Store, key: Inbound_Key, a: mem.Allocator) -> string {
+	return inbound_test_sql(t, store, INBOUND_TEST_IMAGE, {key.origin,key.workflow,key.receipt}, a)
+}
+
+@(private = "file")
+inbound_test_state :: proc(t: ^testing.T, store: ^Inbound_Store, key: Inbound_Key, a: mem.Allocator) -> string {
+	return inbound_test_sql(t, store, `WITH input(origin,workflow,receipt) AS (VALUES (?1,?2,?3))
+		SELECT COALESCE(r.outcome,'absent')||':'||COALESCE(c.phase,'absent')||':'||
+			COALESCE(a.result,'absent')||':'||COALESCE(CAST(p.settled AS TEXT),'-')||':'||
+			COALESCE(json_extract(s.header_json,'$.status'),'absent')
+		FROM input LEFT JOIN workflow_inbound_receipt_state r USING (origin,workflow,receipt)
+		LEFT JOIN workflow_session_claims c ON c.session_id=r.session_id AND c.generation='1'
+		LEFT JOIN workflow_inbound_attempts a ON a.session_id=r.session_id AND a.attempt=r.session_id AND a.generation='1'
+		LEFT JOIN workflow_attempt_proofs p ON p.session_id=r.session_id AND p.attempt_id=r.session_id
+		LEFT JOIN workflow_runtime_snapshots s ON s.session_id=r.session_id`, {key.origin,key.workflow,key.receipt}, a)
+}
+
+@(private = "file")
+inbound_test_ready_to_send :: proc(c: ^Inbound_Custody, b: Inbound_Binding, rig: ^Inbound_Rig) -> bool {
+	return testing.expect_value(rig.t, inbound_activate(c,b,{rig,inbound_test_projected,inbound_test_current},rig.at), Inbound_Status.Committed) &&
+		testing.expect_value(rig.t, inbound_record(c,b,{"data","data",b.input,b.input},"reply",rig.at), Inbound_Status.Committed)
+}
+
+@(private = "file")
+Inbound_Parked_Phase :: enum {Fenced, Entered, Silent, Posted}
+
+@(private = "file")
+Inbound_Parked :: struct {
+	rig: Inbound_Rig,
+	custody: ^Inbound_Custody,
+	observer: ^Inbound_Store,
+	a: mem.Allocator,
+	phase: Inbound_Parked_Phase,
+	checks, probes: int,
+}
+
+// Run the refusal at a synchronous rendezvous on the owner thread. The
+// original send remains parked on the stack until the probe returns.
+@(private = "file")
+inbound_parked_probe :: proc(p: ^Inbound_Parked, b: Inbound_Binding, callbacks, posts: int) {
+	t, c, r := p.rig.t, p.custody, &p.rig
+	id, lock, store := c.id, c.lock, c.store
+	image := inbound_test_image(t, p.observer, b.key, p.a)
+	testing.expect_value(t, inbound_test_state(t,p.observer,b.key,p.a), "uncertain:active:uncertain:0:running")
+	gate := Inbound_Progress{r,inbound_test_projected,inbound_test_current}
+	testing.expect_value(t, r.requests, callbacks)
+	testing.expect_value(t, r.posts, posts)
+	testing.expect(t, inbound_test_fault_arm(store,.Abandon,b.key,.New))
+	testing.expect_value(t, inbound_abandon(c,b,gate,r.at), Inbound_Status.Denied)
+	testing.expect_value(t, inbound_test_fault_read(store).hits, 0)
+	inbound_test_fault_clear(store)
+	testing.expect(t, c.id == id && c.lock == lock && c.store == store && inbound_lock_current(store,id,lock))
+	testing.expect_value(t, inbound_recover(p.observer,id,inbound_test_recovery(b),{r,inbound_test_projection},r.at), Inbound_Status.Busy)
+	testing.expect_value(t, inbound_test_image(t,p.observer,b.key,p.a), image)
+	testing.expect_value(t, r.requests, callbacks)
+	testing.expect_value(t, r.posts, posts)
+	p.probes += 1
+}
+
+@(private = "file")
+inbound_parked_current :: proc(user: rawptr, b: Inbound_Binding) -> bool {
+	p := (^Inbound_Parked)(user)
+	p.checks += 1
+	if p.checks == 3 && p.phase == .Fenced {inbound_parked_probe(p,b,0,0)}
+	return true
+}
+
+@(private = "file")
+inbound_parked_send :: proc(user: rawptr, ticket: Inbound_Ticket) -> Inbound_Completion {
+	p := (^Inbound_Parked)(user)
+	p.rig.requests += 1
+	testing.expect(p.rig.t, ticket.session == p.rig.projection && ticket.attempt == ticket.session && ticket.generation == 1)
+	switch p.phase {
+	case .Entered: inbound_parked_probe(p,ticket.binding,1,0)
+	case .Silent:
+		inbound_parked_probe(p,ticket.binding,1,0)
+		return {ticket.session,ticket.attempt,ticket.generation,.Unknown}
+	case .Fenced, .Posted:
+	}
+	p.rig.posts += 1
+	if p.phase == .Posted {inbound_parked_probe(p,ticket.binding,1,1)}
+	return {ticket.session,ticket.attempt,ticket.generation,.Confirmed}
+}
+
+@(private = "file")
+inbound_parked_clock :: proc(user: rawptr) -> tr.Instant {
+	return (^Inbound_Parked)(user).rig.at
+}
+
+@(test)
+inbound_live_abandon_preserves_parked_fence :: proc(t: ^testing.T) {
+	scratch: virtual.Arena
+	if !testing.expect(t, virtual.arena_init_growing(&scratch) == nil) {return}
+	defer virtual.arena_destroy(&scratch)
+	a := virtual.arena_allocator(&scratch)
+	f, ok := inbound_fixture(t,a)
+	if !ok {return}
+	defer inbound_fixture_end(t,f)
+	store, observer: Inbound_Store
+	if !testing.expect_value(t,inbound_open(&store,f.events,f.fd),Inbound_Status.Committed) {return}
+	defer testing.expect(t,inbound_close(&store))
+	if !testing.expect_value(t,inbound_open(&observer,f.events,f.fd),Inbound_Status.Committed) {return}
+	defer testing.expect(t,inbound_close(&observer))
+	for name, index in ([]string{"evt-fenced","evt-entered","evt-silent","evt-posted"}) {
+		c: Inbound_Custody
+		defer testing.expect(t,inbound_custody_close(&c))
+		p := Inbound_Parked{rig={t=t,at={seconds=1_800_000_000}},custody=&c,observer=&observer,a=a,phase=Inbound_Parked_Phase(index)}
+		b := inbound_test_binding(name)
+		id, admitted := inbound_admit(&store,b,{&p.rig,inbound_test_reserve,inbound_test_current},p.rig.at,&c)
+		if !testing.expect_value(t,admitted,Inbound_Status.Committed) {return}
+		p.rig.projection = id
+		if !inbound_test_ready_to_send(&c,b,&p.rig) {return}
+		io := Inbound_Issue{&p,inbound_parked_current,inbound_parked_send,inbound_parked_clock}
+		effect := Inbound_Effect{"reply","reply",b.input,"synthetic reply"}
+		silent := p.phase == .Silent
+		terminal := Inbound_Status.Uncertain if silent else .Delivered
+		testing.expect_value(t,inbound_send(&c,b,effect,io,p.rig.at),terminal)
+		testing.expect_value(t,p.probes,1)
+		state := "uncertain:released:uncertain:0:failed" if silent else "delivered:released:delivered:1:completed"
+		testing.expect_value(t,inbound_test_state(t,&observer,b.key,a),state)
+		gate := Inbound_Progress{&p.rig,inbound_test_projected,inbound_test_current}
+		testing.expect_value(t,inbound_abandon(&c,b,gate,p.rig.at),Inbound_Status.Denied)
+		testing.expect_value(t,inbound_send(&c,b,effect,io,p.rig.at),Inbound_Status.Conflict)
+		testing.expect_value(t,p.rig.requests,1)
+		testing.expect_value(t,p.rig.posts,0 if silent else 1)
+		if !testing.expect(t,inbound_custody_close(&c)) {return}
+		testing.expect_value(t,inbound_recover(&observer,id,inbound_test_recovery(b),{&p.rig,inbound_test_projection},p.rig.at),terminal)
+		testing.expect_value(t,inbound_test_state(t,&observer,b.key,a),state)
+	}
+}
+
+@(test)
+inbound_live_abandon_requires_exact_pending :: proc(t: ^testing.T) {
+	scratch: virtual.Arena
+	if !testing.expect(t, virtual.arena_init_growing(&scratch) == nil) {return}
+	defer virtual.arena_destroy(&scratch)
+	a := virtual.arena_allocator(&scratch)
+	f, ok := inbound_fixture(t,a)
+	if !ok {return}
+	defer inbound_fixture_end(t,f)
+	store: Inbound_Store
+	if !testing.expect_value(t,inbound_open(&store,f.events,f.fd),Inbound_Status.Committed) {return}
+	defer testing.expect(t,inbound_close(&store))
+	for active in ([]bool{false,true}) {
+		r := Inbound_Rig{t=t,at={seconds=1_800_000_000}}
+		b := inbound_test_binding("evt-pending-active" if active else "evt-pending-reserved")
+		c: Inbound_Custody
+		defer testing.expect(t,inbound_custody_close(&c))
+		id, admitted := inbound_admit(&store,b,{&r,inbound_test_reserve,inbound_test_current},r.at,&c)
+		if !testing.expect_value(t,admitted,Inbound_Status.Committed) {return}
+		gate := Inbound_Progress{&r,inbound_test_projected,inbound_test_current}
+		original := inbound_test_image(t,&store,b.key,a)
+		testing.expect_value(t,inbound_abandon(&c,b,gate,r.at),Inbound_Status.Denied)
+		testing.expect_value(t,inbound_test_image(t,&store,b.key,a),original)
+		r.projection = id
+		if active && !inbound_test_ready_to_send(&c,b,&r) {return}
+		before := inbound_test_image(t,&store,b.key,a)
+		changed := b
+		changed.target = "18"
+		testing.expect_value(t,inbound_abandon(&c,changed,gate,r.at),Inbound_Status.Denied)
+		testing.expect_value(t,inbound_test_image(t,&store,b.key,a),before)
+		// A matching stored witness alone cannot authorize a live owner
+		// after the persisted binding input has changed.
+		db, opened := inbound_connect(&store,a)
+		if !testing.expect_value(t,opened,Inbound_Status.Committed) {return}
+		update :: cstring("UPDATE workflow_inbound_bindings SET input=?2 WHERE session_id=?1")
+		session := inbound_session_id(&id)
+		corrupted := task_write(db,update,{session,`{"enabled":false}`},1)
+		if !testing.expect(t,sqlite3_close(db) == 0 && corrupted) {return}
+		mismatch := inbound_test_image(t,&store,b.key,a)
+		testing.expect(t,mismatch != before)
+		testing.expect_value(t,inbound_abandon(&c,b,gate,r.at),Inbound_Status.Denied)
+		testing.expect_value(t,inbound_test_image(t,&store,b.key,a),mismatch)
+		db, opened = inbound_connect(&store,a)
+		if !testing.expect_value(t,opened,Inbound_Status.Committed) {return}
+		restored := task_write(db,update,{session,b.input},1)
+		if !testing.expect(t,sqlite3_close(db) == 0 && restored) {return}
+		testing.expect(t,c.id == id && inbound_lock_current(&store,c.id,c.lock))
+		testing.expect_value(t,inbound_abandon(&c,b,gate,r.at),Inbound_Status.No_Effect)
+		testing.expect_value(t,inbound_test_state(t,&store,b.key,a),"no_effect:released:absent:-:failed")
+		testing.expect_value(t,inbound_abandon(&c,b,gate,r.at),Inbound_Status.Denied)
+		testing.expect_value(t,r.requests,0)
+		testing.expect_value(t,r.posts,0)
+		if !testing.expect(t,inbound_custody_close(&c)) {return}
+		testing.expect_value(t,inbound_recover(&store,id,inbound_test_recovery(b),{&r,inbound_test_projection},r.at),Inbound_Status.No_Effect)
+	}
+}
+
+@(private = "file")
+inbound_test_commit_image :: proc(t: ^testing.T, store, observer: ^Inbound_Store, b: Inbound_Binding,
+	target: Inbound_Test_Transaction, image: Inbound_Test_Commit_Image, a: mem.Allocator) {
+	r := Inbound_Rig{t=t,at={seconds=1_800_000_000},result=.Confirmed}
+	c: Inbound_Custody
+	defer testing.expect(t,inbound_custody_close(&c))
+	admit := Inbound_Admission{&r,inbound_test_reserve,inbound_test_current}
+	gate := Inbound_Progress{&r,inbound_test_projected,inbound_test_current}
+	projection := Inbound_Projection{&r,inbound_test_projection}
+	io := Inbound_Issue{&r,inbound_test_current,inbound_test_send,inbound_test_clock}
+	effect := Inbound_Effect{"reply","reply",b.input,"synthetic reply"}
+	id: Inbound_ID
+	if target != .Admission {
+		admitted: Inbound_Status
+		id, admitted = inbound_admit(store,b,admit,r.at,&c)
+		if !testing.expect_value(t,admitted,Inbound_Status.Committed) {return}
+		r.projection = id
+	}
+	if (target == .Fence || target == .Settlement) && !inbound_test_ready_to_send(&c,b,&r) {return}
+	if target == .Settlement {r.fence_observer, r.fence_arena = observer, a}
+	if target == .Recovery && !testing.expect(t,inbound_custody_close(&c)) {return}
+	before := inbound_test_image(t,observer,b.key,a)
+	if !testing.expect(t,inbound_test_fault_arm(store,target,b.key,image)) {return}
+	defer inbound_test_fault_clear(store)
+	found, lookup := inbound_find(store,b)
+	expected_lookup := Inbound_Status.No_Effect if target == .Admission else .Duplicate
+	testing.expect_value(t,lookup,expected_lookup)
+	testing.expect(t,found == id)
+	testing.expect_value(t,inbound_test_fault_read(store).hits,0)
+
+	result: Inbound_Status
+	new_state: string
+	switch target {
+	case .Admission:
+		unknown_id: Inbound_ID
+		unknown_id, result = inbound_admit(store,b,admit,r.at,&c)
+		testing.expect(t,unknown_id == {} && c.store == nil)
+		new_state = "pending:reserved:absent:-:created"
+	case .Activation:
+		result = inbound_activate(&c,b,gate,r.at)
+		new_state = "pending:active:absent:-:running"
+	case .Fence:
+		result = inbound_send(&c,b,effect,io,r.at)
+		new_state = "uncertain:active:uncertain:0:running"
+	case .Settlement:
+		result = inbound_send(&c,b,effect,io,r.at)
+		new_state = "delivered:released:delivered:1:completed"
+	case .Recovery:
+		result = inbound_recover(store,id,inbound_test_recovery(b),projection,r.at)
+		new_state = "no_effect:released:absent:-:failed"
+	case .Abandon:
+		result = inbound_abandon(&c,b,gate,r.at)
+		new_state = "no_effect:released:absent:-:failed"
+	case .None:
+		testing.expect(t,false,"missing commit target")
+		return
+	}
+	testing.expect_value(t,result,Inbound_Status.Unknown)
+	hit := inbound_test_fault_read(store)
+	testing.expect_value(t,hit.hits,1)
+	testing.expect(t,hit.image_confirmed)
+	testing.expect_value(t,r.requests,1 if target == .Settlement else 0)
+	testing.expect_value(t,r.posts,1 if target == .Settlement else 0)
+	after := inbound_test_image(t,observer,b.key,a)
+	if image == .Old && target != .Settlement {
+		testing.expect_value(t,after,before)
+	} else {
+		testing.expect(t,after != before)
+		expected := "uncertain:active:uncertain:0:running" if image == .Old else new_state
+		testing.expect_value(t,inbound_test_state(t,observer,b.key,a),expected)
+	}
+	if target == .Settlement {
+		testing.expect(t,r.fence_image != "" && r.fence_image != before)
+		if image == .Old {testing.expect_value(t,after,r.fence_image)}
+	}
+
+	if target == .Settlement || (target == .Fence && image == .New) {
+		testing.expect_value(t,inbound_abandon(&c,b,gate,r.at),Inbound_Status.Denied)
+		testing.expect_value(t,inbound_send(&c,b,effect,io,r.at),Inbound_Status.Conflict)
+		testing.expect_value(t,inbound_test_image(t,observer,b.key,a),after)
+		testing.expect_value(t,inbound_recover(observer,id,inbound_test_recovery(b),projection,r.at),Inbound_Status.Busy)
+		if !testing.expect(t,inbound_custody_close(&c)) {return}
+		recovered := Inbound_Status.Delivered if target == .Settlement && image == .New else .Uncertain
+		testing.expect_value(t,inbound_recover(store,id,inbound_test_recovery(b),projection,r.at),recovered)
+		state := "delivered:released:delivered:1:completed" if recovered == .Delivered else "uncertain:released:uncertain:0:failed"
+		testing.expect_value(t,inbound_test_state(t,observer,b.key,a),state)
+		testing.expect_value(t,r.posts,1 if target == .Settlement else 0)
+	} else if target == .Recovery || target == .Abandon {
+		if !testing.expect(t,inbound_custody_close(&c)) {return}
+		// Old must now commit normally. New must recognize the real terminal
+		// state without making a new transition.
+		testing.expect_value(t,inbound_recover(store,id,inbound_test_recovery(b),projection,r.at),Inbound_Status.No_Effect)
+		testing.expect_value(t,inbound_test_state(t,observer,b.key,a),new_state)
+	}
+	testing.expect_value(t,inbound_test_fault_read(store),hit)
+}
+
+@(test)
+inbound_targeted_commit_images :: proc(t: ^testing.T) {
+	scratch: virtual.Arena
+	if !testing.expect(t, virtual.arena_init_growing(&scratch) == nil) {return}
+	defer virtual.arena_destroy(&scratch)
+	a := virtual.arena_allocator(&scratch)
+	f, ok := inbound_fixture(t,a)
+	if !ok {return}
+	defer inbound_fixture_end(t,f)
+	store, observer: Inbound_Store
+	if !testing.expect_value(t,inbound_open(&store,f.events,f.fd),Inbound_Status.Committed) {return}
+	defer testing.expect(t,inbound_close(&store))
+	if !testing.expect_value(t,inbound_open(&observer,f.events,f.fd),Inbound_Status.Committed) {return}
+	defer testing.expect(t,inbound_close(&observer))
+	targets := []Inbound_Test_Transaction{.Admission,.Activation,.Fence,.Settlement,.Recovery,.Abandon}
+	names := []string{"admit","activate","fence","settle","recover","abandon"}
+	for target, index in targets {
+		for image in ([]Inbound_Test_Commit_Image{.Old,.New}) {
+			suffix := "-old" if image == .Old else "-new"
+			name, err := strings.concatenate({"evt-",names[index],suffix},a)
+			if !testing.expect(t,err == nil) {return}
+			inbound_test_commit_image(t,&store,&observer,inbound_test_binding(name),target,image,a)
+		}
+	}
+}
+
+@(test)
+inbound_neighbor_prune_commit_images :: proc(t: ^testing.T) {
+	scratch: virtual.Arena
+	if !testing.expect(t, virtual.arena_init_growing(&scratch) == nil) {return}
+	defer virtual.arena_destroy(&scratch)
+	a := virtual.arena_allocator(&scratch)
+	f, ok := inbound_fixture(t,a)
+	if !ok {return}
+	defer inbound_fixture_end(t,f)
+	store, observer: Inbound_Store
+	if !testing.expect_value(t,inbound_open(&store,f.events,f.fd),Inbound_Status.Committed) {return}
+	defer testing.expect(t,inbound_close(&store))
+	if !testing.expect_value(t,inbound_open(&observer,f.events,f.fd),Inbound_Status.Committed) {return}
+	defer testing.expect(t,inbound_close(&observer))
+	r := Inbound_Rig{t=t,at={seconds=1_800_000_000},result=.Confirmed}
+	c: Inbound_Custody
+	defer testing.expect(t,inbound_custody_close(&c))
+	b := inbound_test_binding("evt-retained-original")
+	admit := Inbound_Admission{&r,inbound_test_reserve,inbound_test_current}
+	id, admitted := inbound_admit(&store,b,admit,r.at,&c)
+	if !testing.expect_value(t,admitted,Inbound_Status.Committed) {return}
+	r.projection = id
+	if !testing.expect_value(t,inbound_test_dispatch(&c,b,&r),Inbound_Status.Delivered) ||
+	   !testing.expect(t,inbound_custody_close(&c)) {return}
+	history :: cstring(`SELECT json_array(c.phase,s.header_json,a.result,p.settled)
+		FROM workflow_session_claims c JOIN workflow_runtime_snapshots s USING (session_id)
+		JOIN workflow_inbound_attempts a USING (session_id) JOIN workflow_attempt_proofs p USING (session_id)
+		WHERE c.session_id=?1 AND c.generation='1' AND p.attempt_id=a.attempt`)
+	session := inbound_session_id(&id)
+	retained := inbound_test_image(t,&observer,b.key,a)
+	physical := inbound_test_sql(t,&observer,history,{session},a)
+	testing.expect(t,strings.has_suffix(physical,`,"delivered",1]`))
+	r.at.seconds += INBOUND_RETENTION_SECONDS
+	neighbor := inbound_test_binding("evt-pruning-neighbor")
+	before := inbound_test_image(t,&observer,neighbor.key,a)
+	for image in ([]Inbound_Test_Commit_Image{.Old,.New}) {
+		if !testing.expect(t,inbound_test_fault_arm(&store,.Admission,neighbor.key,image)) {return}
+		new_id, result := inbound_admit(&store,neighbor,admit,r.at,&c)
+		testing.expect_value(t,result,Inbound_Status.Unknown)
+		testing.expect(t,new_id == {} && c.store == nil)
+		testing.expect_value(t,inbound_test_fault_read(&store),Inbound_Test_Commit_Result{1,true})
+		testing.expect_value(t,inbound_test_sql(t,&observer,history,{session},a),physical)
+		count_sql :: cstring("SELECT CAST(count AS TEXT) FROM workflow_inbound_receipt_counts WHERE origin=?1")
+		testing.expect_value(t,inbound_test_sql(t,&observer,count_sql,{b.key.origin},a),"1")
+		if image == .Old {
+			testing.expect_value(t,inbound_test_image(t,&observer,b.key,a),retained)
+			testing.expect_value(t,inbound_test_image(t,&observer,neighbor.key,a),before)
+		} else {
+			testing.expect_value(t,inbound_test_state(t,&observer,b.key,a),"absent:absent:absent:-:absent")
+			testing.expect_value(t,inbound_test_state(t,&observer,neighbor.key,a),"pending:reserved:absent:-:created")
+		}
+	}
+	if !testing.expect(t,inbound_close(&store)) ||
+	   !testing.expect_value(t,inbound_open(&store,f.events,f.fd),Inbound_Status.Committed) {return}
+	found, status := inbound_find(&store,neighbor)
+	testing.expect_value(t,status,Inbound_Status.Duplicate)
+	testing.expect(t,found != id && found != {})
+	testing.expect_value(t,r.requests,1)
+	testing.expect_value(t,r.posts,1)
+}
+
+@(test)
+inbound_commit_fault_is_store_key_and_operation_local :: proc(t: ^testing.T) {
+	scratch: virtual.Arena
+	if !testing.expect(t,virtual.arena_init_growing(&scratch) == nil) {return}
+	defer virtual.arena_destroy(&scratch)
+	a := virtual.arena_allocator(&scratch)
+	f, ok := inbound_fixture(t,a)
+	if !ok {return}
+	defer inbound_fixture_end(t,f)
+	store, observer: Inbound_Store
+	if !testing.expect_value(t,inbound_open(&store,f.events,f.fd),Inbound_Status.Committed) {return}
+	defer testing.expect(t,inbound_close(&store))
+	if !testing.expect_value(t,inbound_open(&observer,f.events,f.fd),Inbound_Status.Committed) {return}
+	defer testing.expect(t,inbound_close(&observer))
+	r := Inbound_Rig{t=t,at={seconds=1_800_000_000}}
+	admit := Inbound_Admission{&r,inbound_test_reserve,inbound_test_current}
+	b := inbound_test_binding("evt-fault-scope")
+	other := inbound_test_binding("evt-other-key")
+	c: Inbound_Custody
+	defer testing.expect(t,inbound_custody_close(&c))
+	if !testing.expect(t,inbound_test_fault_arm(&store,.Admission,b.key,.Old)) {return}
+	defer inbound_test_fault_clear(&store)
+	if !testing.expect(t,inbound_close(&observer)) ||
+	   !testing.expect_value(t,inbound_open(&observer,f.events,f.fd),Inbound_Status.Committed) {return}
+	_, other_key := inbound_admit(&store,other,admit,r.at,&c)
+	if !testing.expect_value(t,other_key,Inbound_Status.Committed) ||
+	   !testing.expect(t,inbound_custody_close(&c)) {return}
+	id, same_key := inbound_admit(&observer,b,admit,r.at,&c)
+	if !testing.expect_value(t,same_key,Inbound_Status.Committed) ||
+	   !testing.expect(t,inbound_custody_close(&c)) {return}
+	seen, duplicate := inbound_admit(&store,b,admit,r.at,&c)
+	testing.expect_value(t,duplicate,Inbound_Status.Duplicate)
+	testing.expect(t,seen == id && c.store == nil)
+	r.projection = id
+	testing.expect_value(t,inbound_recover(&store,id,inbound_test_recovery(b),{&r,inbound_test_projection},r.at),Inbound_Status.No_Effect)
+	testing.expect_value(t,inbound_test_fault_read(&store).hits,0)
+	testing.expect(t,!inbound_test_fault_arm(&store,.Recovery,b.key,.New))
 }
 
 @(private = "file")

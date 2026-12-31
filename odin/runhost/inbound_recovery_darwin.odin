@@ -147,27 +147,31 @@ inbound_recover :: proc(store: ^Inbound_Store, id: Inbound_ID, pending: Inbound_
 	   !projection.projected(projection.user, pending.key, id, pending.witness) {return .Denied}
 	lock, locked := inbound_session_lock(store, id)
 	if locked != .Committed {return locked}
-	result := inbound_finalize(store, id, lock, pending, .Unknown, at, true)
+	result := inbound_finalize(store, id, lock, pending, .Unknown, at, .Orphan)
 	return result if inbound_close_fd(lock) else .Unknown
 }
 
 // Explicit terminal no-send path for a live owner whose preparation or
-// authority failed. It is allowed only under the same exact no-attempt proof
-// used by recovery. Call after the log projection is synced.
+// authority failed. Only exact pending work with no attempt or proof can be
+// abandoned. Call after the log projection is synced.
 inbound_abandon :: proc(c: ^Inbound_Custody, b: Inbound_Binding, projection: Inbound_Progress, at: tr.Instant) -> Inbound_Status {
 	if c.store == nil || projection.projected == nil || !projection.projected(projection.user, b, c.id) {return .Denied}
 	witness, valid := inbound_binding_witness(b)
 	if !valid {return .Denied}
-	return inbound_finalize(c.store, c.id, c.lock, {b.key,witness}, .Unknown, at, true)
+	return inbound_finalize(c.store, c.id, c.lock, {b.key,witness}, .Unknown, at, .Live_Abandon, b)
 }
 
 @(private)
 inbound_settle :: proc(c: ^Inbound_Custody, b: Inbound_Binding, observation: Inbound_Observation, at: tr.Instant) -> Inbound_Status {
-	return inbound_finalize(c.store, c.id, c.lock, {b.key,inbound_witness_of(b)}, observation, at, false)
+	return inbound_finalize(c.store, c.id, c.lock, {b.key,inbound_witness_of(b)}, observation, at, .Observation)
 }
 
 @(private)
-inbound_finalize :: proc(store: ^Inbound_Store, session: Inbound_ID, lock: i32, pending: Inbound_Recovery, observation: Inbound_Observation, at: tr.Instant, recovery: bool) -> Inbound_Status {
+Inbound_Finalize_Mode :: enum {Observation, Orphan, Live_Abandon}
+
+@(private)
+inbound_finalize :: proc(store: ^Inbound_Store, session: Inbound_ID, lock: i32, pending: Inbound_Recovery,
+	observation: Inbound_Observation, at: tr.Instant, mode: Inbound_Finalize_Mode, live_binding: Inbound_Binding = {}) -> Inbound_Status {
 	if !inbound_recovery_valid(pending) || !inbound_lock_current(store, session, lock) {return .Denied}
 	scratch: virtual.Arena
 	if virtual.arena_init_growing(&scratch) != nil {return .Unavailable}
@@ -179,9 +183,17 @@ inbound_finalize :: proc(store: ^Inbound_Store, session: Inbound_ID, lock: i32, 
 	if task_write(db, "BEGIN IMMEDIATE") {
 		owned_id := session
 		id := inbound_session_id(&owned_id)
-		outcome := inbound_finalize_db(db, id, pending, observation, at, recovery, a)
+		changed := false
+		outcome := inbound_finalize_db(db, id, pending, observation, at, mode, live_binding, &changed, a)
 		ok := outcome == .No_Effect || outcome == .Uncertain || outcome == .Delivered || outcome == .Rejected
-		status := inbound_end(store, db, ok && inbound_lock_current(store, session, lock), .Unavailable if ok else outcome)
+		target: Inbound_Transaction
+		switch mode {
+		case .Observation: target = .Settlement
+		case .Orphan: target = .Recovery
+		case .Live_Abandon: target = .Abandon
+		}
+		if !changed {target = .None}
+		status := inbound_end(store, db, ok && inbound_lock_current(store, session, lock), .Unavailable if ok else outcome, target, pending.key)
 		result = outcome if status == .Committed else status
 	} else {
 		result = inbound_sql_status(db)
@@ -190,21 +202,27 @@ inbound_finalize :: proc(store: ^Inbound_Store, session: Inbound_ID, lock: i32, 
 }
 
 @(private)
-inbound_finalize_db :: proc(db: rawptr, id: string, pending: Inbound_Recovery, observation: Inbound_Observation, at: tr.Instant, recovery: bool, a: mem.Allocator) -> Inbound_Status {
+inbound_finalize_db :: proc(db: rawptr, id: string, pending: Inbound_Recovery, observation: Inbound_Observation,
+	at: tr.Instant, mode: Inbound_Finalize_Mode, live_binding: Inbound_Binding, changed: ^bool, a: mem.Allocator) -> Inbound_Status {
 	key := pending.key
 	witness := pending.witness
+	refusal := Inbound_Status.Denied if mode == .Live_Abandon else .Conflict
 	exact, read := task_count(db, "SELECT count(*) FROM workflow_inbound_bindings WHERE (session_id,origin,workflow,receipt,witness)=(?1,?2,?3,?4,?5)",
 		{id,key.origin,key.workflow,key.receipt,string(witness[:])})
-	if !read || exact != 1 {return .Conflict}
+	if !read || exact != 1 {return refusal}
 	row, checked := inbound_row(db, id, a)
-	if !checked {return .Conflict}
+	if !checked {return refusal}
+	if mode == .Live_Abandon && (row.terminal != "open" || row.outcome != "pending" || row.attempt != "none" ||
+	   !inbound_bound(db, id, live_binding, a)) {
+		return .Denied
+	}
 	run, loaded := load_run(db, id, a)
-	if !loaded {return .Conflict}
+	if !loaded {return refusal}
 	status, known := status_in(&run)
-	if !known {return .Conflict}
+	if !known {return refusal}
 
 	if row.terminal == "ended" {
-		if !recovery || row.phase != "released" {return .Conflict}
+		if mode != .Orphan || row.phase != "released" {return .Conflict}
 		switch row.outcome {
 		case "no_effect":
 			if status == .Failed && row.attempt == "none" {return .No_Effect}
@@ -222,14 +240,13 @@ inbound_finalize_db :: proc(db: rawptr, id: string, pending: Inbound_Recovery, o
 	result := Inbound_Status.No_Effect
 	payload := ""
 	if row.outcome == "pending" {
-		// Session lock proves the prior owner no longer holds custody. The
-		// claim, verified history and absence of every proof establish no send.
-		if !recovery || row.attempt != "none" || !inbound_pending(db, id, row.phase) ||
+		// The claim, verified history and absence of every proof establish no send.
+		if mode == .Observation || row.terminal != "open" || row.attempt != "none" || !inbound_pending(db, id, row.phase) ||
 		   !((row.phase == "reserved" && status == .Created && len(run.record.payloads) == 0) ||
-		     (row.phase == "active" && status == .Running)) {return .Conflict}
+		     (row.phase == "active" && status == .Running)) {return refusal}
 	} else if row.outcome == "uncertain" && row.attempt == "uncertain" && row.phase == "active" && status == .Running {
 		outcome, result = "uncertain", .Uncertain
-		if !recovery {
+		if mode == .Observation {
 			switch observation {
 			case .Unknown:
 			case .Confirmed: outcome, failure, terminal, result = "delivered", "", "completed", .Delivered
@@ -256,6 +273,7 @@ inbound_finalize_db :: proc(db: rawptr, id: string, pending: Inbound_Recovery, o
 		WHERE (origin,workflow,receipt,session_id)=(?1,?2,?3,?4) AND outcome=?5 AND terminal_at IS NULL AND created_at<=?7`,
 		{key.origin,key.workflow,key.receipt,id,row.outcome,outcome,at.seconds}, 1) ||
 	   !task_write(db, "UPDATE workflow_session_claims SET phase='released' WHERE session_id=?1 AND generation='1' AND phase=?2", {id,row.phase}, 1) {return .Conflict}
+	changed^ = true
 	return result
 }
 

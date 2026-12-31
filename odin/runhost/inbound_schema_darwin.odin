@@ -5,6 +5,7 @@ import lc "../localconfig"
 import "core:mem"
 import "core:mem/virtual"
 import "core:strings"
+import "core:sync"
 import "core:sys/posix"
 
 INBOUND_DB :: "runtime-message-log.sqlite"
@@ -16,6 +17,7 @@ Inbound_Store :: struct {
 	ready: bool,
 	root, database: string,
 	allocator: mem.Allocator,
+	commit_fault: Inbound_Commit_Fault,
 }
 
 Inbound_Status :: enum {
@@ -340,15 +342,107 @@ inbound_sql_status :: proc(db: rawptr) -> Inbound_Status {
 }
 
 @(private)
-inbound_end :: proc(store: ^Inbound_Store, db: rawptr, ok: bool, failure: Inbound_Status) -> Inbound_Status {
+Inbound_Transaction :: enum u8 {None, Admission, Activation, Fence, Settlement, Recovery, Abandon}
+
+@(private)
+inbound_end :: proc(store: ^Inbound_Store, db: rawptr, ok: bool, failure: Inbound_Status,
+	target: Inbound_Transaction = .None, key: Inbound_Key = {}) -> Inbound_Status {
 	if !ok || !inbound_current(store) {
 		return failure if task_write(db, "ROLLBACK") else .Unknown
+	}
+	when ODIN_TEST {
+		if target != .None && inbound_fault_commit(store, db, target, key) {return .Unknown}
 	}
 	if task_write(db, "COMMIT") {return .Committed}
 	// A failed COMMIT result never authorizes a send, even if a subsequent
 	// exact lookup finds the admission or fence.
 	_ = task_write(db, "ROLLBACK")
 	return .Unknown
+}
+
+@(private)
+Inbound_Fault_Mutex :: sync.Mutex
+
+when ODIN_TEST {
+	Inbound_Test_Transaction :: Inbound_Transaction
+	Inbound_Test_Commit_Image :: enum u8 {None, Old, New}
+	Inbound_Test_Commit_Result :: struct {
+		hits: int,
+		image_confirmed: bool,
+	}
+
+	@(private)
+	Inbound_Commit_Fault :: struct {
+		mutex: Inbound_Fault_Mutex,
+		target: Inbound_Test_Transaction,
+		key: Inbound_Key,
+		image: Inbound_Test_Commit_Image,
+		result: Inbound_Test_Commit_Result,
+	}
+
+	// The test owns the key bytes until a hit, clear, or store close. Arm
+	// after open. Read the result after the targeted public call returns.
+	inbound_test_fault_arm :: proc(store: ^Inbound_Store, target: Inbound_Test_Transaction, key: Inbound_Key,
+		image: Inbound_Test_Commit_Image) -> bool {
+		if !store.ready || target == .None || image == .None {return false}
+		fault := &store.commit_fault
+		sync.mutex_lock(&fault.mutex)
+		defer sync.mutex_unlock(&fault.mutex)
+		if fault.target != .None {return false}
+		fault.target, fault.key, fault.image, fault.result = target, key, image, {}
+		return true
+	}
+
+	inbound_test_fault_read :: proc(store: ^Inbound_Store) -> Inbound_Test_Commit_Result {
+		fault := &store.commit_fault
+		sync.mutex_lock(&fault.mutex)
+		defer sync.mutex_unlock(&fault.mutex)
+		return fault.result
+	}
+
+	inbound_test_fault_clear :: proc(store: ^Inbound_Store) {
+		fault := &store.commit_fault
+		sync.mutex_lock(&fault.mutex)
+		defer sync.mutex_unlock(&fault.mutex)
+		fault.target, fault.key, fault.image, fault.result = .None, {}, .None, {}
+	}
+
+	foreign inbound_sqlite {
+		@(private)
+		sqlite3_commit_hook :: proc "c" (db: rawptr, callback: proc "c" (rawptr) -> i32, user: rawptr) -> rawptr ---
+		@(private)
+		sqlite3_get_autocommit :: proc "c" (db: rawptr) -> i32 ---
+	}
+
+	// SQLite rolls back when its commit hook vetoes a write transaction.
+	@(private)
+	inbound_test_veto_commit :: proc "c" (user: rawptr) -> i32 {
+		(^bool)(user)^ = true
+		return 1
+	}
+
+	@(private)
+	inbound_fault_commit :: proc(store: ^Inbound_Store, db: rawptr, target: Inbound_Transaction, key: Inbound_Key) -> bool {
+		fault := &store.commit_fault
+		sync.mutex_lock(&fault.mutex)
+		defer sync.mutex_unlock(&fault.mutex)
+		if fault.target != target || fault.key != key {return false}
+		image := fault.image
+		fault.target, fault.key, fault.image = .None, {}, .None
+		vetoed := false
+		// lifetime: COMMIT calls the veto synchronously and the hook is
+		// removed before vetoed or the connection can go out of scope.
+		if image == .Old {_ = sqlite3_commit_hook(db, inbound_test_veto_commit, &vetoed)}
+		committed := task_write(db, "COMMIT")
+		if image == .Old {_ = sqlite3_commit_hook(db, nil, nil)}
+		ended := sqlite3_get_autocommit(db) != 0
+		fault.result = {1, ended && (committed if image == .New else vetoed && !committed)}
+		if !ended {_ = task_write(db, "ROLLBACK")}
+		return true
+	}
+} else {
+	@(private)
+	Inbound_Commit_Fault :: struct {}
 }
 
 @(private)
