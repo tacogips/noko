@@ -103,6 +103,7 @@ CASES = {
         collection_get(COLLECTION_OWNER, {"errors": [{"title": "partial"}]}),
         collection_get(COLLECTION_OWNER, {"data": {"id": "8", "username": "Owner"}}),
         collection_get(COLLECTION_OWNER, OWNER),
+        collection_get(COLLECTION_OWNER, OWNER | {"includes": {"users": [{"id": "7", "username": "a"}]}}),
     ],
     "posts": [
         ("GET", LOOKUP, b"", {"data": [ITEM, {"id": "43", "text": "hidden"}],

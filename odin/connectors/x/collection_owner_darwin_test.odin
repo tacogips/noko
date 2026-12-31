@@ -260,6 +260,20 @@ collection_owner_tls :: proc(t: ^testing.T, f: ^Execution_Test, _: File_Root, a:
 		testing.expect(t, valid && has_flag && !flag.flag && has_body &&
 			len(body.keys) == 1 && body.keys[0] == "cacheStatus")
 	}
+
+	parent, parsed := parse_input(COLLECT_LOOKUP_ARGS, transmute([]u8)string(COLLECTION_TEST_LOOKUP), a)
+	if !testing.expect(t, parsed) {return}
+	const_body :: `{"data":{"id":"9","username":"Owner"},"includes":{"users":[{"id":"7","username":"a"}]}}`
+	command := collection_read_command(parent, {kind = .account_me})
+	budget := Reader_Budget{2, spec.MAX_JSON_BYTES}
+	before := f.writes
+	report, status := reader_collection_owner(&f.env, command, &budget, a)
+	testing.expect(t, status == .Complete && report.usage.requests == 1 &&
+		report.usage.response_bytes == len(const_body) && f.writes == before + 1 &&
+		budget.requests == 1 && budget.bytes == spec.MAX_JSON_BYTES - len(const_body))
+	observed, adapted := collection_read_report(.account_me, &report, status, a, {true, true})
+	testing.expect(t, adapted == .Complete && observed.account_id == "9" && observed.handle == "Owner" &&
+		observed.attempts == 1 && observed.usage_observation != "" && observed.author_delta == "")
 }
 
 when #config(NOKO_X_EXECUTION_TLS_TEST, false) {
