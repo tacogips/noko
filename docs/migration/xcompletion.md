@@ -45,7 +45,8 @@ For review reserve policy-only IDs 76 rules.validate, 77 media.initialize,
 78 media.status, 79 cache.author.read, 80 cache.author.write, 81 cache.usage.read,
 82 cache.usage.write and 83 memory.read. Resolve these by an explicit right
 table alongside the action rights. Keep them out of spec.ID iteration and
-reject them as primary command IDs. Require the exact read/write pair for
+reject them as command IDs. A primary **grant** can differ from the command
+only for validation of row 41, where it must be 76. Require the exact read/write pair for
 each enabled read-modify-write cache, scoped to its reader alias and root.
 Use a private owner-approved local capability record for digest and offline
 state, with the same exact ID/name, alias, root, target, limits and generation
@@ -97,7 +98,8 @@ descriptors, clock, cancellation, output and allocator. Stable seams follow.
   a: mem.Allocator) -> (Command, bool)` for bounded stdin. Parse flags before
   reading. Lower in `lower_read` and `lower_write`, each taking
   `(source: string, a: mem.Allocator) -> (spec.Operands, bool)` with aliases and
-  selection tree retained. Verify lowered ID against the explicit grant.
+  selection tree retained. Verify the explicit grant against the primary
+  right derived from the lowered ID and validated operands.
 * Reader exposes `read_one(op: ^Operation, o: spec.Operands, a: mem.Allocator)
   -> (Read_Report, soc.Category)` for one authorized logical read. Read_Report
   holds checked rows, page info, usage, diagnostics and optional deferred cache
@@ -127,8 +129,9 @@ descriptors, clock, cancellation, output and allocator. Stable seams follow.
 
 ## CLI and authority
 
-Native spelling is `noko connector x OP --account A --grant OP --arguments JSON
---select FIELDS`. Omit arguments only for empty rows. Preserve --target-account
+Native spelling is `noko connector x OP --account A --grant RIGHT --arguments JSON
+--select FIELDS`. RIGHT equals OP except for rule validation below.
+Omit arguments only for empty rows. Preserve --target-account
 (numeric owner assertion), --timeout-ms, --correlation, --origin, --credential,
 --reader-account/--reader-grant and the exact mutually exclusive preview, apply and
 status forms. Add bounded repeated --related-grant OP@A, --read-grant PATH and
@@ -196,11 +199,38 @@ entitlements by operation in addition to applicable base scopes. Never invent
 provider scope strings or infer product access from a generic token. Freeze
 the product/credential matrix against approved verifier fixtures before enabling
 each case. Default deny unknown tiers. Only rules may select X_App with explicit
-Application and tweet.write. For dryRun=true require additional validate-only
-`rules.validate` right and a validation-only command mode with no apply,
-including when deleteAll is true. Seal both flags. No validation grant can
-change rules. Require separate same-subject account_me reader for actor routes.
+Application and tweet.write. Require separate same-subject account_me reader for actor routes.
 Check actor via /2/users/me before effects, never trust a supplied actor.
+
+**Rule authority (PS-X3).** Preserve command ID 41, its Write_Arguments,
+writer limits, addJSON or deleteJSON requirement and summary projection.
+In parse defer the grant comparison and verb selection until after typed
+decoding. Share this total decision with lowered queries and saved views.
+
+|Validated dryRun|Sole primary grant|Allowed invocation|
+|---|---|---|
+|true|76 `--grant rules.validate`|Validation only, no plan, apply, confirm, correlation or status|
+|false or absent|41 `--grant update_stream_rules`|Live preview or confirmed apply only|
+
+Operand-free status for a live intent keeps right 41. Neither grant may
+substitute for the other or arrive as a related grant, even with both in
+policy. In x/policy.odin admit the exact pair (76, rules.validate) directly
+in catalog before routable lookup and explicitly in scopes_allow for
+X_App/Application with tweet.write and X_Writer/Bearer or OAuth1 with
+tweet.read, users.read and tweet.write, under the same origin and verified
+entitlement restrictions as 41. No reader, alias, public row or root for 76.
+
+Carry the supplied ID/name pair in Command. Recompute the required pair in
+command_valid and init_operation, replacing the blanket dry-run denial and
+unconditional right_of(cmd.id). Bind Need.right to the required pair and
+Need.grant to the supplied pair. Use 76 for validation access, keeping 41
+as the operation for encoding. Use .Read with a dedicated validation branch
+in execute and bind_workflow. Only authorize one bounded read_pages POST
+to /2/tweets/search/stream/rules with the sealed rules_body, exactly one
+dry_run=true and the independently encoded delete_all if present, even
+when true. Check both flags' presence and values, wire digest, audience,
+credential and live binding at send and publication. Match rule results
+without issuing or consuming an intent. No retry, redirect or mutation path.
 
 Only connectors/transport through soceffects, authenticated fixed HTTPS
 api.x.com or explicitly bound api.twitter.com, no redirects or caller URL.
@@ -514,14 +544,63 @@ predecessor. soc.reconcile alone cannot drive later phases. Keep this behavior
 on reopen. Use a fixed ordered soc.Plan of INIT, known APPEND regions, FINALIZE,
 optional metadata per file and final publish. Seal dynamic .From_Predecessor
 recipes including polling policy and required prior receipts. Add a narrow
-shared `processing_check(ctx: ^Context, plan: ^Plan, ordinal: u32,
-pending: ^Outcome, a: mem.Allocator) -> Outcome` after durable Pending in
-the original locked execution only. Use read-only poll_status/reconcile
-semantics, with a separate status access and recorded poll budget. Avoid
-recursive locks. Authenticate resolution as a child of the pending receipt,
-teach reopen to validate that chain before the next claim. Only verified
-successful resolution can advance in that same live execution. Materialize
-from authenticated ordered prefix, exposing a checked list of prior outcomes
+private helper in soceffects with this signature.
+
+```odin
+processing_check :: proc(ctx: ^Context, plan: ^Plan, ordinal: u32,
+                         consumed, claim, receipt: ^Record, pending: Outcome,
+                         a: mem.Allocator) -> (Outcome, Digest)
+```
+
+Call inside execute_phase while the three records are in scope, only for
+an opted-in processing phase after durable Pending, After_Receipt and
+reauthorization. Pass progress with the prior confirmed count and acknowledged
+prefix. Keep decide.advance's Stop on Pending. A separate resolution transition
+requires matching consumed identity, launch, ordinal, claim, receipt and
+correlation. Borrow records synchronously under the original submission lock.
+Share the locked read and resolution writer with reconcile_locked, never
+call public reconcile or poll_status under that lock. Bind status GETs to
+the verified media ID and separate media.status access, recheck liveness
+and rights at send and publication, durably charge the bounded poll budget
+before each request across reopen. Exhaustion leaves Pending. No failed
+check, lost sync or ambiguous reply supplies a successor tag.
+
+Use one parent rule in both writers and status_darwin.reopen. Construct
+child(claim, .Resolution, ordinal, parent) with the original claim wire,
+matching correlation and nonempty verified evidence. Authenticate, anchor
+at .Reconcile and create once durably. Verify with matches_child against
+the claim and the selected parent, including the pending correlation when
+present. Invalid records or wrong parents yield Unknown and block further
+reconciliation and advancement. Never treat corrupt evidence as missing.
+
+* A verified Pending receipt must itself match the claim with parent
+  claim.tag. Resolution.parent is receipt.tag. On verified Complete use
+  receipt_progress once on the pending outcome, preserving cumulative bytes
+  and incrementing confirmed once. Return that durable outcome and
+  resolution.tag through execute_phase. Only the original live execute_locked
+  may use that nonzero tag as the next Claim.parent after fresh checks.
+  All other helper returns are non-Complete with zero tag.
+* Reopen folds that same Complete resolution into the prefix, sets parent
+  to resolution.tag, clears per-ordinal claim, receipt and resolved state
+  and continues scanning existing records. Missing next Claim gives Partial.
+  Stop on missing resolution with Pending, or verified No_Effect with
+  Unsent. Only completion of the final ordinal yields Complete for the plan.
+  Guard interruption between ordinals so a prefix cannot escape as Complete.
+* With a missing receipt or verified Unknown or Unsent receipt, resolution
+  stays claim-parented and terminal at this ordinal. Set resolved only on
+  verified resolution to block repeat reconciliation. Without a resolution
+  retain the original outcome. A resolved intermediate success reports Partial.
+  Ordinary Complete receipts still advance via receipt.tag. Preserve other
+  terminal categories. Reconcile returns the reopened status and never sends
+  a suffix. Preserve existing journal semantics for earlier plans by marking
+  the new chain format in authenticated preview metadata (a distinct magic
+  version selected at issue for opted-in plans, copied by child, preserved
+  by authenticate and checked by related and record_read). Seal the format
+  in plan_digest and retain the same logical action and lock namespace.
+  Keep old records on their original claim-parented, stop-only resolution
+  path. Never retry a failed new-format check under legacy rules.
+
+Materialize from the authenticated ordered prefix, exposing a checked list of prior outcomes
 to media through a synchronous callback. Validate all IDs against that list.
 Never accept caller-supplied predecessor IDs. Keep generic callers unchanged.
 If interrupted, status reports proven prefix, phase, pending or unknown,
@@ -559,6 +638,78 @@ unique entries and empty tails. Reject every unused arm. Explicit origin and
 credential variants must be pinned before use. Bind secondary aliases and
 policy generations. Preserve ordinary bearer/X defaults only for existing
 authorized policy. Account management stays outside workflows.
+
+### Saved authority decisions
+
+Replace fp.Social_Row.approval's bool with Approval_Mode (Invalid zero,
+then None, Required, By_Operands). Convert all family constructors and
+consumers together, mapping existing false/true to None/Required with the
+same assertion checks. Only X rows 10, 75 and 41 use By_Operands. Assign
+other X rows explicitly by their fixed effect. Reject invalid rows and modes.
+
+1. Before loading the snapshot, social_make_grant and social_grant_valid
+   check syntax only. None permits only non-preview with empty approval.
+   Required permits preview with empty approval or non-preview with the
+   complete native_approval_fields(true, apply, confirm) pair. By_Operands
+   admits either shape, including an empty non-preview approval. Reject
+   partial pairs and malformed hex. For X reject zero IDs or confirmations
+   and all assertions. Preserve account, tag, rights and unused-field checks.
+   This stage alone never authorizes a bind, preview or dispatch.
+2. At native_social_grant_matches call x_workflow_rights(view, grant,
+   preview) after matching family, version, operation and account. Revalidate
+   operands and require successful spec.effective before calling
+   spec.needs_approval(&view.operands). Require approval for collect when
+   userCache or usageCache is enabled, digest only for persist-state, and
+   update_stream_rules unless dryRun is true. Determine mode before provider
+   results, including turns that ultimately write nothing. Keep these
+   discriminators literal in the frozen operands even for pinned inputs,
+   and require exact agreement on decoding the granted bytes before use.
+   Reject indeterminate mode. Check the exact primary and all secondary
+   grants for that mode, including the digest action and cache pairs.
+3. If approval is needed accept only preview with empty approval or execution
+   with the exact nonzero 32/64 lowercase hex apply/confirm pair. Otherwise
+   require !preview and completely empty approval. Repeat for typed callers,
+   prepare, resume and dispatch. x_workflow_command uses that decision for
+   .Plan/.Apply or .Read (including validation), never static row.effect.
+   No read preview may slip through the cmd/noko preview hook.
+
+Keep the native object keys op, version, account and operands. For network
+X rows reserve optional text keys `operands.origin` (api.x.com or
+api.twitter.com) and `operands.credential` (bearer, oauth1 or application).
+Parse in x_workflow_decode before parameter_index in both schema_social and
+lower_native_social. Return the choices alongside operands to decode_social.
+Store them by value in fp.X_View and rh.X_Grant as a comparable pure spec
+record with origin and credential enums and two presence bits. Omission
+normalizes independently to .X and .Bearer with clear bits. Reject unknown,
+empty, duplicate, null, unsupported combinations and explicit selectors on
+local-only operations. Local execution never opens a login. Application
+requires row 41. No upload host selector.
+
+Extend Social_Rights with X-only selector text slots for social_right_option
+to collect once via `--origin` and `--credential` in native_social_preview_request
+and `--connector-origin` and `--connector-credential` in parse_social_tail
+on run and resume. Reject them for other families. In social_make_grant
+normalize with the same spec decoder, clear the transient slots in the
+stored rights and reject nonempty slots on typed grants. Require exact
+values and presence equality to the frozen view in x_workflow_rights.
+Map those checked enums to socialauth in x_workflow_command instead of
+hardcoding .X/.Bearer. Pass them unchanged to x_cli_open and init_operation.
+
+Add the explicit primary right ID and canonical name to X_Grant. Normal
+qualified selectors supply the row right. In social_select_grant handle
+exactly `--connector-grant x.rules.validate@A` as a grant-only mapping to
+row 41 with primary 76 before native_social_lookup. Keep the saved op
+`x.update_stream_rules`. No such preview exists. Live preview still needs
+`--grant update_stream_rules`. Never resolve x.rules.validate as a step.
+Thread primary and normalized choices through Social_Grant_View,
+social_grant_valid and social_hash_grant, rejecting surplus fields on other
+arms. Copy primary into Command. Length-frame the new values and presence
+bits in the extended grant and workflow binding, and commit the validated
+mode, primary, audience and signer in extended preview and launch inputs
+alongside the existing operand/source and policy commitments. Preserve old
+seal bytes for unchanged shapes. No selector overrides a saved value.
+
+### Saved launch and recovery
 
 One declared and used ordinary native node in a registered noko-plan-2
 definition, literal/pass/fail scaffolding only. No mixed, nested, fanout,
@@ -650,6 +801,28 @@ output, receipt and reopened status. Keep separate evidence per row and mode.
   dryRun/deleteAll and notCreated/notDeleted counters. Split stream UTF-8
   and CRLF at every byte, blank, oversize, disconnect, timeout, cancel and
   closed sink. Include saved no-restart and providerFailure distinctions.
+* Give xw only right 76 with the required scopes. Run
+  `noko connector x update_stream_rules --account xw --grant rules.validate --arguments '{"addJSON":"[{\"value\":\"synthetic\"}]","dryRun":true}' --select summary`.
+  Repeat with the same fields and select under saved operands using
+  `--connector-grant x.rules.validate@xw`. Expect one validation POST per
+  fresh invocation, correct counters and zero live changes or intents.
+  Repeat with deleteAll true and with X_App and explicit application.
+  Cross true, false and absent with 76-only, 41-only and both policies.
+  Swap the supplied grant separately, omit it, add the other as related,
+  attempt validation preview/apply or register the right as a step. Require
+  denial and zero requests on each mismatch. With 41 and false or absent
+  require live preview then one confirmed send even on lost response.
+* Register separate collect views with both caches off, each on and both
+  on, all five digest actions and both rules modes. Exercise the real
+  preview parser, run, terminal resume and forged typed grants. Reads run
+  without approval and reject preview or apply. Effects reject missing,
+  half or swapped approval and succeed only with matching preview and pair.
+  Pin `"origin":"api.twitter.com","credential":"oauth1"` in a supported
+  writer's operands and repeat both selectors on preview, run and resume.
+  Check the peer audience and signer. Change or omit each selector in turn,
+  substitute application on a non-rule row and inject X flags on another
+  family. Require refusal before credential acquisition or network. Compare
+  unchanged default and non-X seals against existing fixtures.
 * Reproduce B/writer/tests/attachments.rs:505–710 with chunk+97 bytes
   (index modulo 251), both signers, compare reconstructed bytes and indices
   0,1, finalization, 5 vs 60 second ceilings, missing, duplicated, swapped
@@ -658,6 +831,17 @@ output, receipt and reopened status. Keep separate evidence per row and mode.
   append, finalize, poll, metadata, final acceptance, sync and host publish.
   Reopen in a new process. Assert no premature send, no replay of accepted
   prefix, one final post on clean success and at most one under every cut.
+  With one image and one APPEND, inspect authenticated Claim 3 → Pending
+  Receipt 3 → Complete Resolution 3 → Publish Claim 4 → Receipt 4.
+  Compare each parent to the preceding tag. Cut before resolution, after
+  its sync and after publication. Expect Pending, Partial with three
+  confirmed and Complete with four respectively on fresh status, zero
+  new sends. Resolve Pending by explicit read-only reconciliation after
+  restart and expect Partial without Claim 4. Exercise missing, Unknown
+  and Unsent receipts with claim-parented resolutions and no traversal.
+  Use private journal fixtures with valid authentication but wrong parent,
+  ordinal, wire, correlation or generation. Require Unknown without suffix.
+  Check legacy stop-only records and budget exhaustion across reopen.
 * For every surface test absent/foreign grant, forged union, changed snapshot,
   target, account, scope, file and generation, redirects, duplicate keys,
   every bound and one beyond, pool exhaustion, failing allocation at each
@@ -679,6 +863,9 @@ specific obligations and reuse matching existing lemmas where possible.
   pending and resolution chain, generation change, crash around claim,
   receipt and publication. No duplicate phase, no progress on unverified
   predecessor, pending allows only reads, no final send before all files ready.
+  Require receipt-parented Pending resolution and resolution-parented
+  successor, exact confirmed count and final-only plan success. Refute
+  claim substitution for a pending parent and premature prefix success.
   Include mutations skipping a claim, accepting a stale resolution and
   reissuing a final send. Lean prove checked region partition for both chunk
   sizes over the full file bounds, cumulative acknowledged prefix and exact
