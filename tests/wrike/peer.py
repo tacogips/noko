@@ -1,6 +1,7 @@
 """Private loopback TLS fixture used by the native Wrike CLI journeys."""
 
 import contextlib
+import errno
 import http.server
 import json
 import os
@@ -97,7 +98,11 @@ class Peer:
                         answer = owner.reply(request)
                     if answer is DROP:
                         self.close_connection = True
-                        self.connection.shutdown(socket.SHUT_RDWR)
+                        try:
+                            self.connection.shutdown(socket.SHUT_RDWR)
+                        except OSError as error:
+                            if error.errno != errno.ENOTCONN:
+                                raise
                         return
                     status, body = answer
                     media = "application/json"
