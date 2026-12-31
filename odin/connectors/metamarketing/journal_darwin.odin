@@ -215,3 +215,68 @@ journal_anchor :: proc(j: ^Journal, point: effects.Anchor_Point, intent: effects
     }
     return (posix.close(lock) == .OK) && good
 }
+
+// Called with the submission lock held. No effects record is read or
+// published while this function owns the anchor lock.
+@(private)
+call_review_chain :: proc(user: rawptr, check: effects.Review_Chain) -> (Digest, bool) {
+    c := (^Call)(user)
+    j := c.host.journal
+    if !call_live(c) || !pin_current(j, c.pin) || (c.review != nil && !c.review.associated) {return {}, false}
+    lock := store.lock_private(j.dir, ".anchor.lock")
+    if lock < 0 {return {}, false}
+    head, ready := recover_locked(j)
+    tag: Digest
+    valid := false
+    if ready {tag, valid = walk_review_chain(c, head, check)}
+    closed := posix.close(lock) == .OK
+    return tag, valid && closed && call_live(c) && pin_current(j, c.pin)
+}
+
+@(private)
+walk_review_chain :: proc(c: ^Call, head: broker.Head, want: effects.Review_Chain) -> (Digest, bool) {
+    tip := head
+    head := head
+    origin := genesis()
+    // Brent's cycle check uses constant space and the live gate bounds the walk.
+    checkpoint := head
+    span, steps: u64 = 1, 0
+    claim, receipt, resolution: Digest
+    for head != origin {
+        if head.length != 64 || !call_live(c) {return {}, false}
+        leaf: [65]u8
+        copy(leaf[:64], head.bytes[:64])
+        event: Event
+        if !store.read(c.pin.dir, cstring(&leaf[0]), event_bytes(&event)) ||
+           !event_valid(&event) || event_head(&event) != head {return {}, false}
+        if event.intent == want.intent {
+            if event.plan != want.plan || event.phase != ([4]u8{1, 0, 0, 0}) {return {}, false}
+            switch effects.Anchor_Point(event.point) {
+            case .Claim:
+                if claim != {} || event.evidence != want.claim {return {}, false}
+                claim = event.evidence
+            case .Receipt:
+                if claim != {} || receipt != {} || event.evidence != want.receipt {return {}, false}
+                receipt = event.evidence
+            case .Reconcile:
+                if claim != {} || receipt != {} || resolution != {} || want.claim == {} ||
+                   (want.resolution != {} && event.evidence != want.resolution) {return {}, false}
+                resolution = event.evidence
+            case .Recover: return {}, false
+            }
+        }
+        parent, valid := previous_head(&event)
+        if !valid || parent == checkpoint {return {}, false}
+        head = parent
+        steps += 1
+        if steps == span {
+            if span > max(u64)/2 {return {}, false}
+            checkpoint, span, steps = head, span*2, 0
+        }
+    }
+    // A fresh trusted-head observation is required after the complete traversal.
+    if claim != want.claim || receipt != want.receipt ||
+       (want.resolution != {} && resolution != want.resolution) || !call_live(c) {return {}, false}
+    remote, trusted := broker.read_head(pinned_client(c.pin))
+    return resolution, trusted && remote == tip
+}

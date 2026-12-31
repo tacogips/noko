@@ -120,7 +120,19 @@ frame_write :: proc(fd: posix.FD, text: string, deadline: time.Tick) -> bool {
 }
 
 @(private)
-wire_exchange :: proc(client: Client, request: string, reply: []u8) -> (int, bool) {
+frame_eof :: proc(fd: posix.FD, deadline: time.Tick) -> bool {
+    for {
+        if time.tick_diff(time.tick_now(), deadline) <= 0 {return false}
+        byte: u8
+        n := posix.recv(fd, &byte, 1, {})
+        if n >= 0 {return n == 0}
+        if posix.errno() == .EINTR {continue}
+        if posix.errno() != .EAGAIN || !ready(fd, {.IN, .HUP}, deadline) {return false}
+    }
+}
+
+@(private)
+wire_exchange :: proc(client: Client, request: string, reply: []u8, single := false) -> (int, bool) {
     if client.fixture != nil {return client.fixture(client.user, request, reply)}
     addr, valid := address(client.socket)
     if !valid || client.uid == u32(posix.geteuid()) {return 0, false}
@@ -152,8 +164,10 @@ wire_exchange :: proc(client: Client, request: string, reply: []u8) -> (int, boo
     after: posix.stat_t
     if connected && peer(fd, client.uid) && private_socket(parent, cstring(&leaf[0]), client.uid, &after) &&
        after.st_dev == socket_stat.st_dev && after.st_ino == socket_stat.st_ino &&
-       frame_write(fd, request, deadline) {
+       frame_write(fd, request, deadline) && (!single || posix.shutdown(fd, .WR) == .OK) {
         n, ok = frame_read(fd, reply, deadline)
+        ok = ok && (!single || frame_eof(fd, deadline)) &&
+             private_socket(parent, cstring(&leaf[0]), client.uid, &after) && same_inode(socket_stat, after)
     }
     closed := posix.close(fd) == .OK
     parent_closed := posix.close(parent) == .OK
@@ -269,7 +283,13 @@ save :: proc(dir: posix.FD, leaf: cstring, value: Head) -> bool {
 // checks the kernel peer before calling this function. A fixture can call it
 // over its own already authorized endpoint to exercise persistent state.
 handle :: proc(dir: posix.FD, request: string, out: []u8) -> (int, bool) {
-    if !store.private_directory(dir) {return 0, false}
+    return handle_peer(dir, request, out, {}, "", -1, time.tick_add(time.tick_now(), 5*time.Second))
+}
+
+@(private)
+handle_peer :: proc(dir: posix.FD, request: string, out: []u8, uids: UIDs, state_path: string,
+                    client: posix.FD, deadline: time.Tick) -> (int, bool) {
+    if len(request) == 0 || len(request) > MAX_FRAME || !store.private_directory(dir) {return 0, false}
     arena: mem.Dynamic_Arena
     mem.dynamic_arena_init(&arena, context.allocator, context.allocator)
     defer mem.dynamic_arena_destroy(&arena)
@@ -279,9 +299,17 @@ handle :: proc(dir: posix.FD, request: string, out: []u8) -> (int, bool) {
     op, has_op := effects.json_member(root, "operation")
     if !has_version || version.kind != .Number || version.text != "1" ||
        !has_op || op.kind != .String {return 0, false}
+    if op.text == "lookupDecision" && (state_path == "" || !frame_eof(client, deadline) ||
+       !state_current(dir, state_path, uids.owner)) {return 0, false}
     lock := store.lock_private(dir, ".head.lock")
     if lock < 0 {return 0, false}
-    n, ok := handle_locked(dir, root, op.text, out)
+    n, ok := 0, false
+    if op.text == "lookupDecision" {
+        n, ok = respond_decision(dir, root, uids, out, deadline, mem.dynamic_arena_allocator(&arena))
+        ok = ok && state_current(dir, state_path, uids.owner)
+    } else {
+        n, ok = handle_locked(dir, root, op.text, out)
+    }
     closed := posix.close(lock) == .OK
     return n, ok && closed
 }
@@ -426,7 +454,8 @@ accept_foreground :: proc(config: Config, listener, state: posix.FD) -> bool {
             deadline := time.tick_add(time.tick_now(), 5*time.Second)
             n, read := frame_read(client, input[:], deadline)
             if read {
-                count, written := handle(state, string(input[:n]), output[:])
+                count, written := handle_peer(state, string(input[:n]), output[:],
+                    {u32(posix.geteuid()), config.writer_uid}, config.state_dir, client, deadline)
                 if written {frame_write(client, string(output[:count]), deadline)}
             }
         }

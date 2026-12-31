@@ -35,6 +35,9 @@ Call :: struct {
     wire_target, file: string,
     wire_digest: Digest,
     active_only: bool,
+    pin: Broker_Pin,
+    review: ^Plan_Review_Call,
+    setup: ^Effect_Setup,
 }
 
 @(private)
@@ -43,7 +46,7 @@ call_context :: proc(c: ^Call) -> effects.Context {
     return {
         user = c, dir = h.dir, key = h.key, cancel = h.cancel, deadline = h.auth_env.gate.deadline,
         live = call_live, authorize = call_authorize, anchor = call_anchor, wall_seconds = call_clock,
-        test_transport = h.test, fault = call_fault,
+        test_transport = h.test, fault = call_fault, review_chain = call_review_chain, post_claim = call_post_claim,
     }
 }
 
@@ -65,7 +68,8 @@ call_clock :: proc(user: rawptr) -> i64 {
 call_anchor :: proc(user: rawptr, point: effects.Anchor_Point, id: effects.Intent_ID, phase: u32,
                     plan, evidence: Digest) -> bool {
     c := (^Call)(user)
-    return !c.active_only && call_live(user) && journal_anchor(c.host.journal, point, id, phase, plan, evidence)
+    return !c.active_only && call_live(user) &&
+           (c.pin.inode == 0 || pin_current(c.host.journal, c.pin)) && journal_anchor(c.host.journal, point, id, phase, plan, evidence)
 }
 
 @(private)
@@ -80,6 +84,7 @@ call_authorize :: proc(user: rawptr, request: effects.Authorization) -> bool {
     c := (^Call)(user)
     if request.access != c.access || request.point == .Invalid ||
        (request.file_path != "" && request.file_path != c.file) {return false}
+    if c.review != nil {return plan_review_authorize(c, request)}
     if request.http_authority != "" {
         if c.active_only || request.http_authority != spec.HOST || request.method != c.method ||
            request.wire == {} ||
@@ -87,12 +92,19 @@ call_authorize :: proc(user: rawptr, request: effects.Authorization) -> bool {
         target, _, _ := strings.partition(request.http_target, "?")
         if target != c.wire_target || (request.method != .GET && target != request.http_target) {return false}
     }
-    current, status := bind_account(c.host.auth_env, c.binding.need, context.allocator)
+    return binding_current(c.host, c.binding)
+}
+
+@(private)
+binding_current :: proc(h: ^Host, binding: ^social.Binding, strict := false) -> bool {
+    current, status := bind_account(h.auth_env, binding.need, context.allocator)
     defer social.binding_destroy(&current)
-    now := c.host.auth_env.now(c.host.auth_env.clock_ctx)
+    now := h.auth_env.now(h.auth_env.clock_ctx)
     return status == .Ok && now > 0 &&
            (current.summary.expires_at == 0 || current.summary.expires_at > now) &&
-           social.binding_snapshot(&current) == social.binding_snapshot(c.binding)
+           social.binding_snapshot(&current) == social.binding_snapshot(binding) &&
+           (!strict || (social.binding_identity(&current) == social.binding_identity(binding) &&
+                        current.summary.expires_at == binding.summary.expires_at))
 }
 
 @(private)
@@ -155,7 +167,7 @@ open_relative :: proc(root: posix.FD, path: string) -> posix.FD {
 
 @(private)
 checked_plan :: proc(h: ^Host, command: Command, input: spec.Write, pin: ^effects.Checked_File,
-                    active_only: bool, a: mem.Allocator) -> (Offline_Plan, effects.File_Ref, Digest, bool) {
+                    active_only: bool, a: mem.Allocator, retained: ^social.Binding = nil) -> (Offline_Plan, effects.File_Ref, Digest, bool) {
     request, allowed := need(command.id, command.account, spec.get(command.id).name,
         "", h.file_root, {file_bytes = spec.MAX_PLAN_BYTES, requests = 1, seconds = 120})
     if !allowed || h.file_root == "" || command.input_grant != input.input.path {return {}, {}, {}, false}
@@ -183,6 +195,10 @@ checked_plan :: proc(h: ^Host, command: Command, input: spec.Write, pin: ^effect
     if !valid || !call_authorize(&c, {point = .Read, access = access, file_path = input.input.path}) {return {}, {}, {}, false}
     if pin != nil && effects.file_pin(&ctx, access, h.files, reference, spec.MAX_PLAN_BYTES, pin, a) != .Complete {
         return {}, {}, {}, false
+    }
+    if retained != nil {
+        retained^ = binding
+        binding = {}
     }
     return plan, reference, access.generation, true
 }
@@ -234,16 +250,19 @@ save_status :: proc(h: ^Host, id: effects.Intent_ID, op: spec.ID, target, file: 
 }
 
 @(private)
+load_status_coordinate :: proc(h: ^Host, id: effects.Intent_ID, op: spec.ID, coord: ^Status_Coordinate) -> bool {
+    name := status_leaf(id)
+    return store.read(h.dir, cstring(&name[0]), status_bytes(coord)) &&
+           spec.ID(coord.operation) == op && status_tag(h, id, coord) == coord.tag &&
+           coord.target[len(coord.target)-1] == 0 && coord.file[len(coord.file)-1] == 0
+}
+
+@(private)
 read_status :: proc(h: ^Host, command: Command, out: []u8, a: mem.Allocator) -> (int, effects.Outcome) {
     id: effects.Intent_ID
     if !unhex(command.status, id[:]) || id == {} {return 0, {category = .Invalid}}
-    name := status_leaf(id)
     coord: Status_Coordinate
-    if !store.read(h.dir, cstring(&name[0]), status_bytes(&coord)) ||
-       spec.ID(coord.operation) != command.id || status_tag(h, id, &coord) != coord.tag ||
-       coord.target[len(coord.target)-1] != 0 || coord.file[len(coord.file)-1] != 0 {
-        return 0, {category = .Denied}
-    }
+    if !load_status_coordinate(h, id, command.id, &coord) {return 0, {category = .Denied}}
     target, file := string(cstring(&coord.target[0])), string(cstring(&coord.file[0]))
     limits := social.Limits{response_bytes = spec.MAX_PAGE_BYTES, requests = 1, seconds = 120}
     if file != "" {limits.file_bytes = spec.MAX_PLAN_BYTES}
@@ -299,14 +318,17 @@ run_effect :: proc(h: ^Host, command: Command, preview, launch: Digest, out: []u
             approval, category := issue(&setup.ctx, &setup.effect)
             outcome = {category = category}
             if category == .Complete {
-                if save_status(h, approval.id, command.id, setup.effect.input.path, setup.call.file) {
+                linked := command.id != .Plan_Apply ||
+                    save_plan_link(h, approval.id, &setup.effect, command.account, setup.decoded, setup.call.pin)
+                if linked && save_status(h, approval.id, command.id, setup.effect.input.path, setup.call.file) {
                     n, _ = render_preview(out, &setup.effect, approval)
                 } else {outcome.category = .Unsent}
                 if n == 0 && outcome.category == .Complete {outcome.category = .Unsent}
             }
         } else {
             approval, ok := approval_from(h.dir, command.apply, command.confirm)
-            if !ok {
+            if !ok || (command.id == .Plan_Apply &&
+                !matches_plan_link(h, approval.id, &setup.effect, command.account, setup.decoded, setup.call.pin)) {
                 outcome.category = .Denied
             } else if launch != {} && !remember_launch(h.dir, approval.id, launch) {
                 outcome.category = .Denied
@@ -331,6 +353,7 @@ Effect_Setup :: struct {
     call: Call,
     ctx: effects.Context,
     effect: Effect,
+    decoded: Offline_Plan,
 }
 
 @(private)
@@ -355,7 +378,7 @@ effect_setup :: proc(h: ^Host, command: Command, preview: Digest, binding_only, 
     input.file = file
     if !binding_only && command.mode == .Apply && !journal_ready(h.journal) {return .Denied}
     limits := social.Limits{request_bytes = u64(len(input.body)), response_bytes = spec.MAX_PAGE_BYTES,
-                            file_bytes = file.length, requests = 1, seconds = 120}
+                            file_bytes = spec.MAX_PLAN_BYTES if file.path != "" else 0, requests = 1, seconds = 120}
     request, allowed := need(command.id, command.account, spec.get(command.id).name, input.path,
                             h.file_root if file.path != "" else "", limits)
     if !allowed {return .Denied}
@@ -364,18 +387,16 @@ effect_setup :: proc(h: ^Host, command: Command, preview: Digest, binding_only, 
     if bound != .Ok {return .Denied}
     access := access_of(&s.binding, input.path, file.path, input.confirmation.status)
     if file.path != "" && access.generation != file_generation {return .Denied}
-    anchor_info: posix.stat_t
-    if h.journal == nil || posix.fstat(h.journal.dir, &anchor_info) != .OK {return .Denied}
-    dev, inode, uid := u64le(anchor_info.st_dev), u64le(anchor_info.st_ino), u32le(h.journal.client.uid)
-    access.rights = seal("noko.meta.broker-rights.v1", string(access.rights[:]), h.journal.client.socket,
-                         string((cast([^]u8)&uid)[:4]), string((cast([^]u8)&dev)[:8]),
-                         string((cast([^]u8)&inode)[:8]))
+    pin, pinned_broker := broker_pin(h.journal)
+    if !pinned_broker {return .Denied}
+    access.rights = broker_rights(access, pin)
     previous: effects.Intent_ID
     if command.previous != "" && (!unhex(command.previous, previous[:]) || previous == {}) {return .Invalid}
     if !prepare(&s.effect, input, access, preview, previous, nil, pinned, a) {return .Invalid}
     s.call = {host = h, binding = &s.binding, access = access, file = file.path,
               method = input.method, wire_target = s.effect.wire.target,
-              wire_digest = s.effect.phase[0].wire, active_only = binding_only}
+              wire_digest = s.effect.phase[0].wire, active_only = binding_only, pin = pin, setup = s}
+    s.decoded = decoded
     s.ctx = call_context(&s.call)
     return .Complete
 }
@@ -393,7 +414,8 @@ bind_approval :: proc(h: ^Host, command: Command, preview, launch: Digest, fresh
     defer social.binding_destroy(&state.binding)
     if status != .Complete {return {}, false}
     approval, ok := approval_from(h.dir, command.apply, command.confirm)
-    if !ok {return {}, false}
+    if !ok || (fresh && command.id == .Plan_Apply &&
+       !matches_plan_link(h, approval.id, &state.effect, command.account, state.decoded, state.call.pin)) {return {}, false}
     commitment, checked := effects.check_approval(&state.ctx, &state.effect.plan, approval, {}, true)
     if checked && command.id == .Plan_Apply && !fresh {
         // Live binding can precede consumption. It must still enforce the
