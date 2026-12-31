@@ -148,7 +148,12 @@ def run(driver, noko, scratch):
             wave_path = base / "wave.json"
             wave_path.write_text(json.dumps(wave), encoding="utf-8")
             wave_path.chmod(0o600)
-            cli("workflow", "register", wave_path)
+            # Register resolves SOURCE relative to the project descriptor (cwd here).
+            refused = cli("workflow", "register", wave_path, expected=1,
+                          expected_stderr=b"Invalid_Input_File\n")
+            require(refused == b"", "absolute registration path produced output")
+            cli("workflow", "register", wave_path.name)
+            require(catalog_call("export", "wave") == wave_path.read_bytes(), "stored wave differs from its source")
             output = invoke(env, native_driver, ("catalog-fanout", base), cwd=base).decode().splitlines()
             require(output[-1] == "joined desktop services", "fanout driver did not join")
             fanout = json.loads(output[0])["run"]
@@ -156,6 +161,13 @@ def run(driver, noko, scratch):
             result = json.loads(cli("workflow", "status", "--store", runs / str(fanout), "--run-id", fanout))
             require(result["terminal"]["cause"] == "succeeded" and len(result["receipts"]) == 4,
                     "real fanout did not dispatch two workers and a join")
+            require(all(receipt["disposition"] == "success" for receipt in result["receipts"]),
+                    "fanout did not record four successful receipts")
+            require(result["terminal"]["sink"]["hash"] == hashlib.sha256(b'["left","right"]').hexdigest(),
+                    "fanout join did not preserve authored item order")
+            wave_status = json.loads(cli("session", "show", fanout, "--output", "json"))
+            require(wave_status["workflowId"] == "wave" and wave_status["status"] == "completed",
+                    "fanout session cannot be independently reopened")
             original = pin.read_bytes()
             pin.write_bytes(bytes([original[0] ^ 1]) + original[1:])
             try:
