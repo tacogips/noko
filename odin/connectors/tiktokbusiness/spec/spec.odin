@@ -2,6 +2,7 @@
 package tiktokbusiness_spec
 
 import "core:slice"
+import "core:strings"
 
 FAMILY :: "tiktok-business"
 HOST :: "business-api.tiktok.com"
@@ -40,6 +41,7 @@ Row :: struct {
 
 BOUND :: Bounds{INPUT_LIMIT, BODY_LIMIT, ATTEMPTS}
 PREFIX_ID :: "noko.connector.tiktok-business."
+@(rodata)
 ROWS := [9]Row{
 	{.Advertisers_List, "advertisers.list", PREFIX_ID + "advertisers.list", PREFIX + "oauth2/advertiser/get/", .Reader, .Read, .Query, "", "", []string{"advertisers", "list"}, "GET", "", "List policy-approved advertisers using the pinned application credential.", BOUND},
 	{.Advertisers_Get, "advertisers.get", PREFIX_ID + "advertisers.get", PREFIX + "advertiser/info/", .Reader, .Read, .Query, "", `["advertiser_id","name","status","timezone","currency"]`, []string{"advertisers", "get"}, "GET", "--advertiser-id ID", "Read one advertiser.", BOUND},
@@ -90,7 +92,7 @@ Report :: struct {
 	page: Pagination,
 }
 Report_File :: struct {advertiser: string, file: File_Ref}
-Update :: struct {advertiser, resource, family, status: string}
+Update :: struct {advertiser, resource, family, status, after_receipt: string}
 Campaign_Update :: distinct Update
 Adgroup_Update :: distinct Update
 Ad_Update :: distinct Update
@@ -185,6 +187,15 @@ report_valid :: proc(input: Report) -> Diagnostic {
 update_valid :: proc(value: Update) -> Diagnostic {
 	if !decimal_id(value.advertiser) || !decimal_id(value.resource) {return .Target}
 	if value.family != "MANUAL" || (value.status != "ENABLE" && value.status != "DISABLE") {return .Update}
+	if value.after_receipt != "" {
+		if len(value.after_receipt) != 32 {return .Update}
+		nonzero := false
+		for c in value.after_receipt {
+			if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {return .Update}
+			if c != '0' {nonzero = true}
+		}
+		if !nonzero {return .Update}
+	}
 	return .Ok
 }
 
@@ -200,7 +211,7 @@ validate :: proc(id: ID, operands: Operands) -> Diagnostic {
 	case Report_File:
 		if id != .Reports_Integrated {return .Operation}
 		if !decimal_id(value.advertiser) {return .Target}
-		if value.file.path == "" || value.file.length == 0 || value.file.length > INPUT_LIMIT ||
+		if !file_path(value.file.path) || value.file.length == 0 || value.file.length > INPUT_LIMIT ||
 		   value.file.sha256 == {} {return .File}
 		return .Ok
 	case Campaign_Update: if id == .Campaigns_Status_Update {return update_valid(Update(value))}
@@ -208,4 +219,16 @@ validate :: proc(id: ID, operands: Operands) -> Diagnostic {
 	case Ad_Update: if id == .Ads_Status_Update {return update_valid(Update(value))}
 	}
 	return .Operation
+}
+
+file_path :: proc(path: string) -> bool {
+	if path == "" || len(path) > 4096 {return false}
+	rest := path
+	for {
+		part, slash, tail := strings.partition(rest, "/")
+		if part == "" || len(part) > 255 || part == "." || part == ".." {return false}
+		for c in part {if c < 0x20 || c == 0x7f || c == '\\' {return false}}
+		if slash == "" {return true}
+		rest = tail
+	}
 }

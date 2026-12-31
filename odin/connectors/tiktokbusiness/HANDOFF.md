@@ -24,3 +24,28 @@ can complete a claimed update. A lost response leaves the action fenced.
 The registry and compiler depend on the pure inventory. The CLI composes
 account bindings and the shared executor. The coordinator owns the shared
 dispatch arms, runtime tests, and safety and acceptance gates.
+
+A subsequent deliberate status action can name a completed `afterReceipt`.
+The authenticated scope metadata and shared status result must match the
+same resource and operation before the successor can be previewed or used.
+The predecessor ID selects one stable action slot, so competing previews
+from the same completed predecessor share the same exclusive claim.
+
+The compiler adapter expects these pure accessors on the shared checked
+cursor, which this checkout declares with file-private storage:
+
+- `social_literal_kind(Social_Literal) -> Social_Literal_Kind`
+- `social_literal_len(Social_Literal) -> int` for object members or array items
+- `social_literal_member(Social_Literal, string) -> (Social_Literal, bool)`
+- `social_literal_item(Social_Literal, int) -> (Social_Literal, bool)`
+- `social_literal_text(Social_Literal) -> (string, bool)`
+- `social_literal_uint(Social_Literal) -> (u64, bool)`
+- `social_literal_file(Social_Literal) -> (Social_File_Ref, bool)`
+
+The dispatch selector uses the normal social `related` field for
+`advertisers.list@APP_ALIAS` and the `read` field for a report file.
+The family adapter implements preview, bind and run using these shared
+views and rights. Bind returns the same checked commitment for the original
+consumed launch. Run requires the host to supply that admission commitment
+and the pinned dispatch identity. The added family launch pin is private
+recovery metadata and cannot publish a host result.
