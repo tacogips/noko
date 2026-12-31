@@ -44,6 +44,9 @@ inboxproof_sql_count_is :: proc(db: rawptr, sql: cstring, count: i64) -> bool {
 }
 
 @(private)
+Inboxproof_Reply_Cut :: enum { Exclusive, Commit, Deliver }
+
+@(private)
 Inboxproof_Reply_Probe :: struct {
 	t: ^testing.T,
 	root: i32,
@@ -54,8 +57,9 @@ Inboxproof_Reply_Probe :: struct {
 	pending: rh.Inbound_Recovery,
 	at: tr.Instant,
 	completion: rh.Inbound_Observation,
+	cut: Inboxproof_Reply_Cut,
 	checks, callbacks, posts: int,
-	sending, block_settlement, cancel_write: bool,
+	sending, cancel_write: bool,
 	held: bool,
 }
 
@@ -143,8 +147,12 @@ inboxproof_reply_issue :: proc(user: rawptr, ticket: rh.Inbound_Ticket) -> rh.In
 		return {}
 	}
 	if !p.cancel_write do p.posts += 1
-	if p.block_settlement {
-		p.held = inboxproof_sql_exec(p.db, "BEGIN EXCLUSIVE", nil, nil, nil) == 0
+	if p.cut != .Deliver {
+		// A RESERVED writer may proceed through BEGIN IMMEDIATE with a reader
+		// present, but its terminal COMMIT requires that reader to leave.
+		lock := cstring("BEGIN; SELECT count(*) FROM workflow_inbound_receipt_state")
+		if p.cut == .Exclusive do lock = "BEGIN EXCLUSIVE"
+		p.held = inboxproof_sql_exec(p.db, lock, nil, nil, nil) == 0
 		testing.expect(p.t, p.held)
 	}
 	return {ticket.session, ticket.attempt, ticket.generation, p.completion}
@@ -171,7 +179,7 @@ inboxproof_reply_close_probe :: proc(p: ^Inboxproof_Reply_Probe) -> bool {
 }
 
 @(private)
-inboxproof_reply_restart :: proc(t: ^testing.T, cancel_write: bool, prune := false) {
+inboxproof_reply_restart :: proc(t: ^testing.T, cut: Inboxproof_Reply_Cut, cancel_write := false) {
 	arena: virtual.Arena
 	if !testing.expect(t, virtual.arena_init_growing(&arena) == nil) do return
 	defer virtual.arena_destroy(&arena)
@@ -251,8 +259,8 @@ inboxproof_reply_restart :: proc(t: ^testing.T, cancel_write: bool, prune := fal
 		return
 	}
 	p := Inboxproof_Reply_Probe{t = t, root = i32(fd), a = a, receipt = receipt,
-		pending = witness.pending, at = {seconds = 1_800_000_000}, completion = .Confirmed if prune else .Unknown,
-		block_settlement = !prune, cancel_write = cancel_write}
+		pending = witness.pending, at = {seconds = 1_800_000_000}, completion = .Confirmed if cut == .Deliver else .Unknown,
+		cut = cut, cancel_write = cancel_write}
 	defer testing.expect(t, inboxproof_reply_close_probe(&p))
 	if !testing.expect(t, inboxproof_reply_open_probe(&p, &observer)) do return
 	custody, rival: rh.Inbound_Custody
@@ -282,15 +290,15 @@ inboxproof_reply_restart :: proc(t: ^testing.T, cancel_write: bool, prune := fal
 	status = rh.inbound_send(&custody, b, {"reply", "reply", b.input, "synthetic reply"},
 		{&p, inboxproof_reply_authority, inboxproof_reply_issue, inboxproof_reply_clock}, p.at)
 	p.sending = false
-	if prune {
+	if cut == .Deliver {
 		if testing.expect_value(t, status, rh.Inbound_Status.Delivered) &&
 		   testing.expect(t, rh.inbound_custody_close(&custody)) {
 			inboxproof_reply_prune(t, &head, &p, &observer, &log, &guard)
 		}
 		return
 	}
-	testing.expect_value(t, status, rh.Inbound_Status.Busy)
-	testing.expect_value(t, ees_reply_status(status), Ees_Done.Busy)
+	testing.expect_value(t, status, .Busy if cut == .Exclusive else rh.Inbound_Status.Unknown)
+	testing.expect_value(t, ees_reply_status(status), .Busy if cut == .Exclusive else Ees_Done.Uncertain)
 	if !testing.expect(t, p.held && inboxproof_sql_exec(p.db, "ROLLBACK", nil, nil, nil) == 0 &&
 		inboxproof_reply_check_fence(&p, false)) {
 		return
@@ -369,12 +377,17 @@ inboxproof_reply_admit :: proc(p: ^Inboxproof_Reply_Probe, store: ^rh.Inbound_St
 when NOKO_INBOXPROOF {
 	@(test)
 	inboxproof_reply_fence_survives_busy_settlement :: proc(t: ^testing.T) {
-		inboxproof_reply_restart(t, false)
-		inboxproof_reply_restart(t, true)
+		inboxproof_reply_restart(t, .Exclusive)
+		inboxproof_reply_restart(t, .Exclusive, cancel_write = true)
+	}
+
+	@(test)
+	inboxproof_reply_fence_survives_failed_commit :: proc(t: ^testing.T) {
+		inboxproof_reply_restart(t, .Commit)
 	}
 
 	@(test)
 	inboxproof_reply_pruned_projection_blocks_dispatch :: proc(t: ^testing.T) {
-		inboxproof_reply_restart(t, false, prune = true)
+		inboxproof_reply_restart(t, .Deliver)
 	}
 }
