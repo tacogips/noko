@@ -332,43 +332,12 @@ source_copy_file_request :: proc(o: ^Source_Copy_Owner, slot: Source_Copy_Slot) 
 
 @(private)
 source_copy_observe :: proc(o: ^Source_Copy_Owner, slot: Source_Copy_Slot, bytes: []u8, allocator: mem.Allocator) -> Engine_Outcome {
-	if before := source_copy_check(o, .Forward); engine_bad(before) do return before
-	failure: Held_File_Failure
-	got, err := observe_held_file(source_copy_parent_fd(o, slot), o._nodes[slot].fd,
-		source_copy_file_request(o, slot), allocator, &failure)
-	if err != .None {
-		if err == .Cleanup do return source_copy_error(source_copy_file_error(failure.primary), .IO)
-		return source_copy_error(source_copy_file_error(err))
-	}
-	// Move the allocation into fixed owner storage before another check.
-	o._files[slot] = got
-	got = {}
-	readback := o._files[slot].bytes
-	if len(readback) != len(bytes) do return engine_refuse(.Stale)
-	for offset := 0; offset < len(bytes); {
-		if now := source_copy_current(o, .Forward); engine_bad(now) do return now
-		end := offset + min(SOURCE_COPY_COMPARE_CHUNK, len(bytes) - offset)
-		if string(readback[offset:end]) != string(bytes[offset:end]) do return engine_refuse(.Stale)
-		offset = end
-	}
-	return source_copy_check(o, .Forward)
+	return source_copy_observe_impl(o, slot, bytes, allocator, false, nil)
 }
 
 @(private)
 source_copy_reopen :: proc(o: ^Source_Copy_Owner, slot: Source_Copy_Slot) -> Engine_Outcome {
-	if before := source_copy_check(o, .Forward); engine_bad(before) do return before
-	node := &o._nodes[slot]
-	if err := source_copy_close_node(node); err != .None do return source_copy_error(err, err)
-	leaf := source_copy_leaf(o, slot)
-	parent := source_copy_parent_fd(o, slot)
-	directory := source_copy_kind(slot) == .Directory
-	opened: Held_Tree_Node
-	err := held_tree_open_node(&opened, parent, leaf, directory, transmute(u16)node.stat.st_mode & 0o777,
-		node.creation.identity.id, posix.geteuid(), held_tree_limit(held_tree_spec(source_copy_tree_slot(slot)).kind))
-	if opened.open do node.fd, node.open = opened.fd, true
-	if err != .None do return source_copy_error(err, unknown = true)
-	if slot == .Candidate do o._tree.root = node.fd
-	return source_copy_check(o, .Forward)
+	return source_copy_reopen_impl(o, slot, false, nil)
 }
 
 // Create only candidate-<attempt>/SOURCE/Noko.app. The request stage and exact
