@@ -24,11 +24,16 @@ def wait_for(predicate, label, seconds=8):
 
 
 class Fixture:
-    def __init__(self, driver, scratch):
+    def __init__(self, driver, scratch, existing_home=False):
         self.scratch = scratch
-        scratch.mkdir(mode=0o700)
         self.home = scratch / "home"
-        self.home.mkdir(mode=0o700)
+        if existing_home:
+            require(scratch.is_dir() and self.home.is_dir(), "missing private web fixture")
+            require(not self.home.is_symlink() and self.home.stat().st_mode & 0o077 == 0,
+                    "unsafe private web fixture")
+        else:
+            scratch.mkdir(mode=0o700)
+            self.home.mkdir(mode=0o700)
         self.run = self.home / ".noko" / "nokoapp" / "run"
         self.driver = driver
         self.children = []

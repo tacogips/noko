@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Acceptance of the local key settings over real loopback HTTP.
 
-Usage: journey.py WORK NOKO... Run by `verify:web-settings`. Every HOME is
+Usage: journey.py WORK NOKO... or journey.py desktop-owner WORK NOKO DRIVER. Run by `verify:web-settings`. Every HOME is
 synthetic and lives below WORK. Each child is owned, bounded and reaped. Tokens
 are compared, never printed.
 """
@@ -297,7 +297,34 @@ def damaged(work, binary):
     check(not f.record.exists(), "refused startup published")
 
 
+def desktop_owner(work, binary, driver):
+    from desktop_owner import Fixture as DesktopFixture
+
+    f = fixture(work, binary, "desktop-and-serve")
+    with Server(f, "--port", "0") as server, DesktopFixture(driver, f.root, existing_home=True) as desktop:
+        client = Client(server)
+        expect(client.read(), 200, EMPTY)
+        publication = f.record.read_bytes()
+        owner = desktop.race()
+        expect(client.read(), 200, EMPTY)
+        check(f.record.read_bytes() == publication, "desktop activation altered serve publication")
+
+        conflict = f.run("serve", "--port", str(server.port))
+        check(conflict.returncode == 1 and not conflict.stdout, "second HTTP listener accepted")
+        check(conflict.stderr == b"noko serve: error: cannot bind the loopback port\n", "HTTP bind refusal")
+        expect(client.read(), 200, EMPTY)
+        (desktop.scratch / "quit").touch()
+        desktop.exit(owner, 0, ["hidden", "open", "joined"])
+        check(f.record.read_bytes() == publication, "desktop shutdown retired serve")
+        expect(client.read(), 200, EMPTY)
+        server.stop()
+
+
 def main(argv):
+    if len(argv) == 5 and argv[1] == "desktop-owner":
+        sys.path.append(str(Path(__file__).resolve().parents[1] / "app_shell"))
+        desktop_owner(*(Path(p).resolve(strict=True) for p in argv[2:]))
+        return
     if len(argv) < 3:
         sys.exit("usage: journey.py WORK NOKO...")
     work = Path(argv[1]).resolve(strict=True)
