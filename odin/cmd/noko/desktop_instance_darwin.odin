@@ -8,14 +8,25 @@ import wh "../../workerhost"
 
 @(private)
 desktop_instance_prepare :: proc(user: rawptr, record: x.Record) -> bool {
-	return desk.child_prepare((^desk.Child)(user), record.session, record.revision,
-		{record.selected.revision, record.selected.instance})
+	child := (^desk.Child)(user)
+	if !desk.child_prepare(child, record.session, record.revision, {record.selected.revision, record.selected.instance}) {return false}
+	when DESKTOP_ADMISSION_FIXTURE {
+		desktop_fixture_hold(child, "desktop-test-prepare", "desktop-observed-prepare")
+	}
+	return desk.child_admission_live(child)
 }
 
 @(private)
 desktop_instance_reserved :: proc(user: rawptr, record: x.Record) -> bool {
-	return desk.child_start((^desk.Child)(user), record.session, record.revision,
-		{record.selected.revision, record.selected.instance})
+	child := (^desk.Child)(user)
+	when DESKTOP_ADMISSION_FIXTURE {
+		desktop_fixture_hold(child, "desktop-test-reserve", "desktop-observed-reserve")
+	}
+	if !desk.child_start(child, record.session, record.revision, {record.selected.revision, record.selected.instance}) {return false}
+	when DESKTOP_ADMISSION_FIXTURE {
+		desktop_fixture_hold(child, "desktop-test-start-ack", "desktop-observed-start-ack")
+	}
+	return desk.child_admission_live(child)
 }
 
 @(private)
@@ -39,7 +50,9 @@ desktop_instance_entry :: proc(child: ^desk.Child, cmd: Instance_Command, args: 
 			},
 		},
 	}
-	result := instance_desktop_execute(cmd.target, args, &invocation)
+	hooks: Instance_Hooks
+	when DESKTOP_ADMISSION_FIXTURE {hooks = {ctx = child, before = desktop_fixture_before}}
+	result := instance_desktop_execute(cmd.target, args, &invocation, hooks)
 	if invocation.choice.mode == .Instance_Reload {
 		if result.failure == "" {
 			if desk.child_notice(child, .Admitted) {

@@ -121,22 +121,7 @@ catalog_plan_review :: proc(req: rh.Request, selected: rh.Catalog_Selected, a: m
 	physical := local.owner_plan(&host)
 	if physical == nil || !rh.catalog_launch_request_valid(req) || fr.plan_versioned(physical) ||
 	   sg.admit_run(rh.plan_needs(physical), rh.request_given(&req, false)) != .Granted {return {}, false}
-	rh.apply_access_rule(physical, rh.ACCESS_CREATE_RULE)
-	review := Catalog_Desktop_View{steps = sum.steps, parameters = sum.parameters,
-		max_issues = min(req.max_steps, sum.max_issues), max_width = sum.max_width, deadline_ms = req.deadline_ms}
-	for i in 0..<sum.nodes {
-		node, found := fp.node(&plan, fp.Node_Index(i))
-		if !found {return {}, false}
-		if node.kind != .Agent {continue}
-		id, valid := appmodel.desktop_text(node.id)
-		if !valid || access.name(node.access.level) == "" || access.source_name(node.access.source) == "" {return {}, false}
-		row := Access_Row{id, node.access.level, node.access.source}
-		if rh.ACCESS_CREATE_RULE == .Locked_V1 {row.level, row.source = .Locked, .Legacy}
-		review.access[review.access_n] = row
-		review.access_n += 1
-	}
-	if !agent && review.access_n != 0 {return {}, false}
-	return review, true
+	return {steps = sum.steps, parameters = sum.parameters, max_width = sum.max_width}, true
 }
 
 // The view fills the argument vector below from configured choices. The
@@ -230,7 +215,13 @@ catalog_launch_prepare :: proc(s: ^Source_State, key: appmodel.Desktop_Key, c: ^
 	if !fits || appmodel.desktop_observe(s.env.desktop) != key.stamp {return {}, {}, false}
 	preflight, checked := rh.catalog_launch_preflight(req, selected, a)
 	commit, granted := dl.catalog_grant(s.native.home, key.stamp, req, a)
-	if !checked || !granted {return {}, {}, false}
+	if !checked || !granted || preflight.count > len(review.access) {return {}, {}, false}
+	for &row, i in preflight.rows[:preflight.count] {
+		node_id, bounded := appmodel.desktop_text(string(row.id[:row.size]))
+		if !bounded {return {}, {}, false}
+		review.access[i] = {node_id, row.level, row.source}
+	}
+	review.access_n, review.max_issues, review.deadline_ms = preflight.count, preflight.max_steps, preflight.deadline_ms
 	choice.grant, review.executables = commit.digest, commit.executables
 	choice.preview = rh.desktop_catalog_preview(req, &preflight)
 	review.target = id

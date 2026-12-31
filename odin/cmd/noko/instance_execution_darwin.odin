@@ -80,6 +80,7 @@ Instance_Execution_Request :: struct {
 Instance_Hooks :: struct {
 	ctx:       rawptr,
 	journaled: proc(ctx: rawptr),
+	before: proc(ctx: rawptr, stage: host.Stage),
 }
 
 instance_execution_verb :: proc(name: string) -> Instance_Execution_Verb {
@@ -620,7 +621,7 @@ instance_desktop_execute :: proc(target: ins.Target, args: []string, desktop: ^I
 		user = desktop.user, alive = desktop.alive, prepare = desktop.prepare, reserved = desktop.reserved,
 	}
 	agent: host.Drive_Agent = drive_agent if req.has_launch else drive_desktop_compute
-	return host.run_desktop(target, req.identity, &guard, call, fit_run, agent, {ctx = hooks.ctx, journaled = hooks.journaled})
+	return host.run_desktop(target, req.identity, &guard, call, fit_run, agent, {ctx = hooks.ctx, journaled = hooks.journaled, before = hooks.before})
 }
 
 @(private = "file")

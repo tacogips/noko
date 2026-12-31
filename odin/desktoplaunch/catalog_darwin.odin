@@ -67,14 +67,24 @@ catalog_grant :: proc(home: string, stamp: as.Desktop_Stamp, req: rh.Request, a:
 	after, current := rh.desktop_grant_commit(req)
 	if !pinned || !current || after != physical || review.providers_revision != configured.providers_revision ||
 	   review.models_revision != configured.models_revision || review.models_present != configured.models_present {return {}, false}
-	parts: [1 + 2*ms.MAX_PROFILES]string
-	parts[0] = string(physical[:])
+	pins: [1 + 2*ms.MAX_PROFILES][32]u8
+	pins[0] = grant_path_key(&review.workspace)
+	parts: [2 + 3*ms.MAX_PROFILES]string
+	parts[0], parts[1] = string(physical[:]), string(pins[0][:])
 	out: Catalog_Grant
 	for i in 0 ..< count {
 		out.executables[i] = review.executables[i].digest
-		parts[1+i*2] = string(bindings[i][:])
-		parts[2+i*2] = string(out.executables[i][:])
+		pins[1+i*2], pins[2+i*2] = grant_path_key(&review.executables[i]), grant_path_key(&review.homes[i])
+		parts[2+i*3], parts[3+i*3], parts[4+i*3] = string(bindings[i][:]), string(pins[1+i*2][:]), string(pins[2+i*2][:])
 	}
-	out.digest = ordered_args_digest(parts[:1+count*2])
+	out.digest = ordered_args_digest(parts[:2+count*3])
 	return out, true
+}
+
+@(private)
+grant_path_key :: proc(pin: ^Path_Pin) -> [32]u8 {
+	metadata: [256]u8
+	s := fmt.bprintf(metadata[:], "%d/%d/%d/%d/%d/%d/%d/%d/%d", pin.device, pin.inode, pin.size,
+		pin.mtime.tv_sec, pin.mtime.tv_nsec, pin.ctime.tv_sec, pin.ctime.tv_nsec, pin.mode, pin.uid)
+	return ordered_args_digest({s, string(pin.digest[:])})
 }
