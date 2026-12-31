@@ -11,7 +11,7 @@ EES_REMOTE_SEEN_MAX :: 100_000
 EES_REMOTE_WITNESS_MAX :: 1 << 20
 
 Ees_Remote_Seen :: struct {
-	key, hash, previous, previous_hash, semantic, log_generation, pins: string,
+	hash, previous, previous_hash, semantic, log_generation, pins: string,
 	records: int,
 	batch: i64,
 	witnesses: int, // array node within doc
@@ -160,7 +160,7 @@ ees_remote_seen_decode :: proc(reader: ^Ees_Reader, key: string, data: []u8, a: 
 	expected := ees_remote_event_key(reader, event_id)
 	binding := evs.digest_text(reader.store.binding)
 	r := Ees_Remote_Seen{
-		key = key, hash = string(data[:64]), previous = d.nodes[previous].text, previous_hash = d.nodes[previous_hash].text,
+		hash = string(data[:64]), previous = d.nodes[previous].text, previous_hash = d.nodes[previous_hash].text,
 		semantic = evs.source_text(&d, 0, "semantic"), log_generation = evs.source_text(&d, 0, "log_generation"),
 		pins = evs.source_text(&d, 0, "pins"), records = d.nodes[witnesses].count,
 		witnesses = witnesses, doc = d,
@@ -197,8 +197,6 @@ ees_remote_seen_lookup :: proc(reader: ^Ees_Reader, event_id: string, a: mem.All
 	entry, found := ees_remote_seen_read(reader, string(key[:]), a)
 	if found == .Absent do return {}, false, !indexed
 	if found != .Ok do return {}, false, false
-	// The key passed to the decoder was stack-backed. Callers never need it.
-	entry.key = ""
 	if indexed {
 		text := evs.digest_text(hash)
 		if entry.hash != string(text[:]) do return {}, false, false

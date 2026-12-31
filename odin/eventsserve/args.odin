@@ -344,7 +344,7 @@ parse_args :: proc(args: []string) -> (out: Options, fault: Fault) {
 	if out.help {
 		return out, {}
 	}
-	if !remote_options_valid(out) {
+	if !remote_options_valid(out) || (out.remote_sources && .Status in seen) {
 		return out, {reason = "remote sources require source grants, stdin and ordinary serve"}
 	}
 	if out.verb == .Emit && .Routine_Store in seen {

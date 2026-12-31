@@ -307,8 +307,14 @@ ees_remote_binding :: proc(host: ^Ees_Sources, r: ^Ees_Remote_Reader) -> evs.Dig
 	b := &d.binding
 	channel_digest := evs.digest_fields(d.channels)
 	slot_digest := evs.digest_fields(d.names)
-	owner := evs.writer(context.temp_allocator, 28)
-	evs.put_integer(&owner, i64(posix.geteuid()))
+	events: posix.stat_t
+	if posix.fstat(posix.FD(host.config.root_fd), &events) != .OK do return {}
+	owner := evs.writer(context.temp_allocator, 128)
+	for id in ([5]i64{i64(posix.geteuid()), i64(host.remote.base_info.st_dev), i64(host.remote.base_info.st_ino),
+		i64(events.st_dev), i64(events.st_ino)}) {
+		evs.put_integer(&owner, id)
+		evs.put(&owner, "/")
+	}
 	if owner.failed do return {}
 	return evs.digest_fields({"noko.events.source.remote.v2", string(owner.bytes[:]), host.remote.base, host.config.root,
 		b.id, evs.SOURCE_NAMES[b.adapter], b.account, b.endpoint, r.principal, string(slot_digest[:]), string(channel_digest[:]),
@@ -705,7 +711,6 @@ ees_remote_close :: proc(host: ^Ees_Sources) -> bool {
 	return ok
 }
 
-@(private = "file")
 ees_remote_request :: proc(host: ^Ees_Sources, reader: ^Ees_Reader, cp: ^Ees_Checkpoint,
 	a: mem.Allocator, cancel_user: rawptr = nil) -> evs.Remote_Request {
 	r := &reader.remote
@@ -794,6 +799,11 @@ ees_remote_pass :: proc(server: ^Ees_Server, reader: ^Ees_Reader, cp: ^Ees_Check
 		return
 	}
 	if cp.batch != "" {
+		if !r.recovered && r.descriptor.operation == .Relay_Verify {
+			if r.wait > 0 && time.tick_since(reader.due) < r.wait do return
+			ees_remote_verify_recovery(host, reader, cp, a)
+			return
+		}
 		ees_remote_pending(server, reader, cp, a)
 		return
 	}
@@ -893,7 +903,8 @@ ees_remote_accept :: proc(server: ^Ees_Server, reader: ^Ees_Reader, cp: ^Ees_Che
 	}
 	switch result.result {
 	case .Idle, .Transient, .Continue:
-		if len(result.events) != 0 || result.token != "" || result.delay_ms < 0 || result.delay_ms > 60_000 {
+		if len(result.events) != 0 || result.token != "" || result.delay_ms < 0 || result.delay_ms > 60_000 ||
+		   (cp.baseline_issued && result.result == .Idle) {
 			ees_source_disable(reader)
 		} else {
 			delay := result.delay_ms if result.result == .Continue else max(result.delay_ms, 1000 if result.result == .Idle else 100)

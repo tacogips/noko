@@ -4,6 +4,7 @@ package main
 import "core:crypto"
 import "core:mem"
 import "core:sys/posix"
+import "core:time"
 import evs "../../eventsserve"
 
 EES_SOURCE_STATE_MAX :: 24 * 1024 * 1024
@@ -400,7 +401,41 @@ ees_checkpoint_remote_header :: proc(s: ^Ees_Source_Store, d: ^evs.Doc, cp: ^Ees
 	log := evs.member_of_kind(d, 0, "log_generation", .String) or_return
 	cp.credentials, cp.pins = d.nodes[credentials].text, d.nodes[pins].text
 	cp.seen_chain, cp.seen_key, cp.log_generation = d.nodes[chain].text, d.nodes[key].text, d.nodes[log].text
-	if !evs.remote_digest_string(cp.credentials) do return false
+	if !evs.remote_digest_string(cp.credentials) || (cp.armed && !evs.remote_digest_string(cp.log_generation)) do return false
 	if n == 0 do return cp.seen_chain == "" && cp.seen_key == ""
 	return evs.remote_digest_string(cp.seen_chain) && evs.remote_digest_string(cp.seen_key)
+}
+
+
+// A signed relay must recover the replay-store handoff even when the owner
+// already has a pending checkpoint. Compare the entire ordered page before
+// releasing any head to dispatch. Recovery performs no provider exchange.
+ees_remote_verify_recovery :: proc(host: ^Ees_Sources, reader: ^Ees_Reader, cp: ^Ees_Checkpoint, a: mem.Allocator) {
+	r := &reader.remote
+	if r.driver.recover == nil || r.attempt == u64(max(i64)) {
+		ees_source_disable(reader)
+		return
+	}
+	r.attempt += 1
+	request := ees_remote_request(host, reader, cp, a)
+	page := r.driver.recover(r.state, request)
+	if page.ticket != request.ticket {
+		ees_source_disable(reader)
+		return
+	}
+	if page.result == .Transient {
+		reader.due, r.wait = time.tick_now(), time.Second
+		return
+	}
+	if page.result != .Page || page.token != cp.remote_candidate.token || len(page.events) != len(cp.events) {
+		ees_source_disable(reader)
+		return
+	}
+	for e, i in page.events {
+		if e.envelope != cp.events[i] || e.route != cp.routes[i] {
+			ees_source_disable(reader)
+			return
+		}
+	}
+	r.recovered = true
 }
