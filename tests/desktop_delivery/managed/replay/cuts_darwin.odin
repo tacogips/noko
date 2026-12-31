@@ -61,6 +61,7 @@ valid_cut :: proc(r: ^Replay, event: Event, row: int, view: jobs.Generation_View
 		       (phase != 6 || request.route == .Catalog) &&
 		       (event.input == 0 || (view.life == .Held && r.drift == 0 && direct_fault(phase, event.input)))
 	}
+	return false
 }
 
 pending_bytes :: proc(effects: Effects, next: jobs.Generation_Cut) -> bool {
@@ -71,4 +72,5 @@ pending_bytes :: proc(effects: Effects, next: jobs.Generation_Cut) -> bool {
 	case .None, .Catalog_Before_Reserve, .Enqueue, .Before_Slot, .Before_Spawn,
 	     .Queue_Intent, .Queue_Prepared_Ack, .Queue_Start_Ack, .Observe_Start: return false
 	}
+	return false
 }
