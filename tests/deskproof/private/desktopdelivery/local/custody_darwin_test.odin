@@ -727,22 +727,32 @@ custody_substitution :: proc(c: ^Custody_Case, kind: string) {
 	custody_eq(c, "substitute.lease_balance", [3]int{c.attempts, c.acquires, c.releases}, [3]int{2, 2, 2})
 }
 
-custody_write_record :: proc(c: ^Custody_Case, run: ^Install_Run, record: ^Install_Record, magic: string,
-                             adjustment := 0) -> bool {
-	fd, control, err := fresh_directory(run.fd, INSTALL_CONTROL, record.state.root.device, &run.cleanup_error)
-	if !custody_eq(c, "seed.control", err, dd.Error.None) {return false}
-	run.control = fd
-	record.control_id, record.control_stamp = custody_id(c, fd), control.stamp
-	file, node, created := fresh_file(fd, INSTALL_RECORD, record.state.root.device, &run.cleanup_error)
-	if !custody_eq(c, "seed.state", created, dd.Error.None) {return false}
-	defer custody_close_fd(c, file)
-	record.self_id, record.self_stamp = custody_id(c, file), node.stamp
-	bytes: [4097]u8
-	n, encoded := encode_install_record(record^, bytes[:4096], magic)
-	if !custody_eq(c, "seed.encode", encoded, dd.Error.None) {return false}
-	if adjustment == 4097 {n = adjustment} else {n += adjustment}
-	return custody_eq(c, "seed.write", write_install(file, bytes[:n]), true) &&
-	       custody_eq(c, "seed.sync", install_sync(file) && install_sync(fd), true)
+custody_seed_wire :: proc(c: ^Custody_Case, control, file: posix.FD, bytes: []u8) -> bool {
+	return custody_eq(c, "seed.rewind", posix.lseek(file, 0, .SET), posix.off_t(0)) &&
+	       custody_eq(c, "seed.write", write_install(file, bytes), true) &&
+	       custody_eq(c, "seed.length", posix.ftruncate(file, posix.off_t(len(bytes))), .OK) &&
+	       custody_eq(c, "seed.sync", install_sync(file) && install_sync(control), true)
+}
+
+custody_check_wire :: proc(c: ^Custody_Case, control, file: posix.FD, id: dd.Root_ID, bytes: []u8) -> bool {
+	readback: [4097]u8
+	st: posix.stat_t
+	custody_named_id(c, control, INSTALL_RECORD, id)
+	custody_named_id(c, control, INSTALL_PENDING, {})
+	return custody_eq(c, "state.readback.stat", posix.fstat(file, &st), .OK) &&
+	       custody_eq(c, "state.readback.length", st.st_size, posix.off_t(len(bytes))) &&
+	       custody_eq(c, "state.readback.read", read_install(file, readback[:len(bytes)], 0), true) &&
+	       custody_eq(c, "state.readback.bytes", string(readback[:len(bytes)]), string(bytes))
+}
+
+custody_legacy_vector :: proc(next: Install_Record) -> Install_Record {
+	// Specify what the legacy codec reconstructs without touching live metadata.
+	legacy := next
+	legacy.self_id = {}
+	legacy.control_stamp, legacy.self_stamp = METADATA_ABSENT, METADATA_ABSENT
+	legacy.inventory[0].stamp = METADATA_ABSENT
+	for &member in legacy.inventory[0].members do member.stamp = METADATA_ABSENT
+	return legacy
 }
 
 custody_legacy :: proc(c: ^Custody_Case, magic: string, adjustment: int, drift: bool) {
@@ -752,32 +762,89 @@ custody_legacy :: proc(c: ^Custody_Case, magic: string, adjustment: int, drift: 
 	defer custody_close_tree(c, &fds)
 	inv := custody_tree(c, run.fd, slot_leaf(.Current), &fds)
 	if c.failed {return}
-	// A legacy record has no metadata fields. Require the physical input
-	// to satisfy that absence contract before treating it as a control.
-	if !custody_eq(c, "legacy.root.absent", inv.stamp, Metadata_Stamp{tag = 1}) {return}
-	for member in inv.members {
-		if !custody_eq(c, "legacy.member.absent", member.stamp, Metadata_Stamp{tag = 1}) {return}
-	}
 	state := dd.State{root = c.root.directory.id, sequence = 1, current = CUSTODY_PIN}
 	next := Install_Record{state = state, current = inv.tree, inventory = {0 = inv},
 		receipt_transaction = CUSTODY_TX, receipt_review = CUSTODY_REVIEW}
-	if !custody_write_record(c, &run, &next, magic, adjustment) {return}
+	control, control_node, err := fresh_directory(run.fd, INSTALL_CONTROL, state.root.device, &run.cleanup_error)
+	if !custody_eq(c, "seed.control", err, dd.Error.None) {return}
+	run.control = control
+	next.control_id, next.control_stamp = identity(control_node.stat), control_node.stamp
+	file, file_node, created := fresh_file(control, INSTALL_RECORD, state.root.device, &run.cleanup_error)
+	if !custody_eq(c, "seed.state", created, dd.Error.None) {return}
+	defer custody_close_fd(c, file)
+	next.self_id, next.self_stamp = identity(file_node.stat), file_node.stamp
+	legacy := custody_legacy_vector(next)
+	if !custody_codec(c, legacy, magic) {return}
+	bytes: [4097]u8
+	n, encoded := encode_install_record(next, bytes[:4096], magic)
+	if !custody_eq(c, "seed.encode", encoded, dd.Error.None) {return}
+	decoded, decode_error := decode_install_record(bytes[:n])
+	if !custody_eq(c, "legacy.canonical.decode", decode_error, dd.Error.None) ||
+	   !custody_eq(c, "legacy.canonical.absent_fields", decoded, legacy) {return}
+
+	control_absent := next.control_stamp == METADATA_ABSENT && next.self_stamp == METADATA_ABSENT
+	tree_absent := inv.stamp == METADATA_ABSENT
+	for member in inv.members do tree_absent = tree_absent && member.stamp == METADATA_ABSENT
+	absent := control_absent && tree_absent
+	status := dd.Request{verb = .Status}
+	if adjustment == 0 && !absent {
+		// With live provenance, use a v3 record as a positive control on
+		// the very same inodes before writing the legacy bytes.
+		current_wire: [4096]u8
+		current_size, current_error := encode_install_record(next, current_wire[:])
+		if !custody_eq(c, "present.v3.encode", current_error, dd.Error.None) ||
+		   !custody_eq(c, "present.v3.canonical_size", current_size, 3408) ||
+		   !custody_seed_wire(c, run.control, file, current_wire[:current_size]) ||
+		   !custody_reopen(c, &run) ||
+		   !custody_eq(c, "present.v3.reopened_record", run.record, next) {return}
+		_, out := install_preview(&c.root, &c.workspace, status)
+		if !custody_eq(c, "present.v3.status", out, dd.Outcome{decision = .Allow, publication = .Committed,
+			transaction = CUSTODY_TX, state = state, remaining = {.Current}}) ||
+		   !custody_check_wire(c, run.control, file, next.self_id, current_wire[:current_size]) {return}
+	}
+
+	if adjustment == 4097 {n = adjustment} else {n += adjustment}
+	wire := bytes[:n]
+	if !custody_seed_wire(c, run.control, file, wire) {return}
 	c.step += 1
 	if adjustment != 0 {
 		expected := dd.Error.Bounds if adjustment == 4097 else dd.Error.Record
 		if !custody_reopen(c, &run, expected) {return}
-		_, out := install_preview(&c.root, &c.workspace, {verb = .Status})
+		_, out := install_preview(&c.root, &c.workspace, status)
 		custody_eq(c, "codec.public_refusal", out, dd.Outcome{decision = .Recovery_Required,
 			primary = expected, publication = .Recovery_Required, state = {root = state.root}})
-		custody_named_id(c, run.fd, slot_leaf(.Current), inv.tree.id)
+		custody_presence(c, &run, &fds, inv, .Current, 0, true)
+		custody_check_wire(c, run.control, file, next.self_id, wire)
 		custody_eq(c, "codec.no_consume", c.consumes, 0)
 		custody_eq(c, "codec.lease_balance", [3]int{c.attempts, c.acquires, c.releases}, [3]int{1, 1, 1})
 		return
 	}
+	if !absent {
+		load_error := dd.Error.None if control_absent else dd.Error.Identity
+		if !custody_reopen(c, &run, load_error) {return}
+		expected := dd.Outcome{decision = .Recovery_Required, primary = .Identity,
+			publication = .Recovery_Required, state = {root = state.root}}
+		if control_absent {
+			expected.state = state
+			expected.remaining = {.Current}
+		}
+		_, out := install_preview(&c.root, &c.workspace, status)
+		if !custody_eq(c, "present.legacy.status", out, expected) ||
+		   !custody_check_wire(c, run.control, file, next.self_id, wire) ||
+		   !custody_eq(c, "present.no_consume", c.consumes, 0) ||
+		   !custody_eq(c, "present.lease_balance", [3]int{c.attempts, c.acquires, c.releases}, [3]int{2, 2, 2}) {return}
+		custody_presence(c, &run, &fds, inv, .Current, 0, true)
+	}
+
+	// The occupied legacy acceptance and drift histories require a real
+	// absent fixture. A successful refusal above cannot close those cases.
+	if !custody_eq(c, "legacy.root.absent", inv.stamp, METADATA_ABSENT) {return}
+	for member, i in inv.members {
+		if !custody_eq(c, fmt.tprintf("legacy.member_%d.absent", i), member.stamp, METADATA_ABSENT) {return}
+	}
+	if !custody_eq(c, "legacy.control.absent", next.control_stamp, METADATA_ABSENT) ||
+	   !custody_eq(c, "legacy.state.absent", next.self_stamp, METADATA_ABSENT) {return}
 	if !custody_reopen(c, &run) || !custody_eq(c, "legacy.reopened_record", run.record, next) {return}
-	legacy := next
-	legacy.self_id = {}
-	if !custody_codec(c, legacy, magic) {return}
 	snap := custody_snapshot(state, CUSTODY_TX, CUSTODY_REVIEW)
 	snap.slots[.Current], snap.receipt_current = inv.tree, inv.tree.id
 	if drift {
@@ -785,10 +852,16 @@ custody_legacy :: proc(c: ^Custody_Case, magic: string, adjustment: int, drift: 
 		if !custody_eq(c, "legacy.foreign_metadata", custody_setattr(i32(fds[0]), "org.noko.deskproof", &value, 1, 0, 0),
 			i32(0)) {return}
 		if !custody_observe(c, &run, snap, true, .Identity) {return}
-		custody_eq(c, "legacy.observe.refusal", install_fail(&run, .Identity), dd.Outcome{
+		want := dd.Outcome{
 			decision = .Recovery_Required, primary = .Identity, publication = .Recovery_Required,
-			state = state, remaining = {.Current}})
+			state = state, remaining = {.Current}}
+		_, out := install_preview(&c.root, &c.workspace, status)
+		custody_eq(c, "legacy.observe.refusal", install_fail(&run, .Identity), want)
+		custody_eq(c, "legacy.drift.public_refusal", out, want)
 		custody_version(c, run.control, magic)
+		custody_check_wire(c, run.control, file, next.self_id, wire)
+		custody_eq(c, "legacy.drift.no_consume", c.consumes, 0)
+		custody_eq(c, "legacy.drift.lease_balance", [3]int{c.attempts, c.acquires, c.releases}, [3]int{1, 1, 1})
 		return
 	}
 	if !custody_observe(c, &run, snap, false) {return}
@@ -797,7 +870,8 @@ custody_legacy :: proc(c: ^Custody_Case, magic: string, adjustment: int, drift: 
 	if !custody_eq(c, "legacy.preview", out, dd.Outcome{decision = .Allow, publication = .Unchanged,
 	    state = state, remaining = {.Current}}) ||
 	   !custody_eq(c, "legacy.preview.effect", preview.change.effect, dd.Effect.Preview) ||
-	   !custody_eq(c, "legacy.preview.review", preview.review != {}, true) {return}
+	   !custody_eq(c, "legacy.preview.review", preview.review != {}, true) ||
+	   !custody_check_wire(c, run.control, file, next.self_id, wire) {return}
 	request.review = preview.review
 	grant := custody_grant(request, dd.ID{0 = 17})
 	grant.verified = false
@@ -806,7 +880,7 @@ custody_legacy :: proc(c: ^Custody_Case, magic: string, adjustment: int, drift: 
 	    publication = .Unchanged, state = state, remaining = {.Current}}) ||
 	   !custody_version(c, run.control, magic) ||
 	   !custody_eq(c, "legacy.denied_consume", c.consumes, 0) {return}
-	custody_named_id(c, run.control, INSTALL_RECORD, next.self_id)
+	if !custody_check_wire(c, run.control, file, next.self_id, wire) {return}
 	c.step += 1
 	grant.verified = true
 	out = apply(&c.root, &c.workspace, request, &grant)
