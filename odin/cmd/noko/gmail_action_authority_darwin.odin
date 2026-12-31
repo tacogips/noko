@@ -75,9 +75,12 @@ gmail_action_summary_ok :: proc(op: ga.ID, summary: auth.Summary) -> bool {
 @(private)
 gmail_action_inspect :: proc(home: string, store: ^Gmail_Workflow_Store, op: ga.ID, account: string) -> (rh.Native_Gmail_Binding, bool) {
 	if !gw.saved_registry_valid(op) || !ga.account_name(account) {return {}, false}
-	summary, st := auth.inspect(&store.credentials, google.SERVICE, account, include_policy = true)
+	summary, renewable, st := auth.gmail_action_inspect(&store.credentials, account)
 	defer auth.summary_destroy(&summary)
-	if st != .Ok || !gmail_action_summary_ok(op, summary) || !gmail_workflow_store_live(store, home) {return {}, false}
+	now := gmail_workflow_now(nil)
+	if st != .Ok || now <= 0 || now > max(i64) - auth.EXPIRY_MARGIN ||
+	   (!renewable && summary.expires_at <= now + auth.EXPIRY_MARGIN) ||
+	   !gmail_action_summary_ok(op, summary) || !gmail_workflow_store_live(store, home) {return {}, false}
 	binding := store.binding
 	binding.login = ([16]u8)(summary.login)
 	return binding, true

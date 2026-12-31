@@ -4,6 +4,14 @@ import "core:mem"
 import ga "../connectors/gmail/spec"
 import fp "../flowplan"
 
+#assert(u8(ga.Allowance.None) == u8(Productivity_Allowance.None))
+#assert(u8(ga.Allowance.Send) == u8(Productivity_Allowance.Send))
+#assert(u8(ga.Allowance.Modify) == u8(Productivity_Allowance.Modify))
+#assert(u8(ga.Allowance.Delete) == u8(Productivity_Allowance.Delete))
+#assert(u8(ga.Allowance.Labels) == u8(Productivity_Allowance.Labels))
+#assert(u8(ga.Allowance.Import) == u8(Productivity_Allowance.Import))
+#assert(u8(ga.Allowance.Insert) == u8(Productivity_Allowance.Insert))
+
 @(private)
 gmail_action_target_required :: proc(row: ga.Row) -> bool {
 	return row.allowance == .Modify || row.allowance == .Delete || row.allowance == .Labels

@@ -163,15 +163,25 @@ fetch :: proc(env: ^Env, target: string, cap: int, allocator: mem.Allocator, exa
 // After deadline, on the clock of monotonic, nothing is renewed or sent.
 fetch_with :: proc(env: ^Env, target: string, cap: int, data: rawptr, take: Take, exact := false, ledger: ^Ledger = nil, deadline: time.Duration = 0) -> (st: Status) {
 	if !transport_present(env) {return .Unimplemented}
+	end := deadline
+	if end == 0 && env.lease_valid != nil {
+		// Bound standalone saved reads and original observations on the same
+		// monotonic clock as collection reads and their transport admission.
+		left := invocation_limit(env)
+		if env.deadline != {} {left = min(left, time.tick_diff(time.tick_now(), env.deadline))}
+		now := monotonic(env)
+		if left <= 0 || now > max(time.Duration) - left {return .Timeout}
+		end = now + left
+	}
 	for attempt in 0 ..< 2 {
-		if expired(env, deadline) {return .Timeout}
+		if expired(env, end) {return .Timeout}
 		if env.live != nil && !collection_live(env) {return .Cancelled}
 		if env.renew != nil {
 			if rst := env.renew(env, attempt == 1); rst != .Ok {return rst}
 			// A renewal is a request of its own and can take any time.
-			if expired(env, deadline) {return .Timeout}
+			if expired(env, end) {return .Timeout}
 		}
-		st = fetch_once(env, target, cap, data, take, exact, ledger, deadline)
+		st = fetch_once(env, target, cap, data, take, exact, ledger, end)
 		when MUTANT == "renew_never" {
 			return
 		}

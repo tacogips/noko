@@ -94,7 +94,7 @@ label_target :: proc(id: ID, label, target_id: string, a: mem.Allocator) -> (str
 	}
 	if id == .Create_Label {
 		name, is_text := object["name"].(json.String)
-		if !is_text || !text(string(name), 4096) {return "", false}
+		if !is_text || !utf8.valid_string(string(name)) || len(name) == 0 || strings.index_byte(string(name), 0) >= 0 {return "", false}
 		return string(name), true
 	}
 	return target_id, true
@@ -136,7 +136,7 @@ selection_valid :: proc(id: ID, s: Selection, a: mem.Allocator) -> bool {
 		seen += {opt}
 		bound := LIMITS[opt]
 		if opt == .Id && id == .Attachment_Get {bound = 2048}
-		if len(value) > bound {return false}
+		if len(value) > bound || !utf8.valid_string(value) || strings.index_byte(value, 0) >= 0 {return false}
 		switch opt {
 		case .Id, .Message, .Thread, .Thread_Id:
 			if !identifier(value, bound) {return false}

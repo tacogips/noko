@@ -8,6 +8,7 @@ import "core:strings"
 import "core:sys/posix"
 import "core:time"
 import auth "../../connectors/auth"
+import gmail "../../connectors/gmail"
 import ga "../../connectors/gmail/spec"
 import gw "../../connectors/gmailwrite"
 import hex "../../connectors/gmailwrite/intent"
@@ -41,7 +42,8 @@ GMAIL_ACTION_EFFECT := [ga.Effect]string{.Invalid = "", .Read = "read", .Write =
 gmail_action_workflow_help :: proc(args: []string) -> (int, bool) {
 	if len(args) < 3 || args[0] != "gmail" {return 0, false}
 	if len(args) == 3 && args[1] == "--help" && args[2] == "--operations" {
-		b := strings.builder_make(context.allocator)
+		b, err := strings.builder_make(context.allocator)
+		if err != nil {return 1, true}
 		defer strings.builder_destroy(&b)
 		fmt.sbprintf(&b, "Gmail saved workflow operations\n\n")
 		for op in ga.ID {
@@ -56,7 +58,8 @@ gmail_action_workflow_help :: proc(args: []string) -> (int, bool) {
 	detailed := len(args) == 4 && args[2] == "--help" && args[3] == "--operation"
 	row := ga.get(ga.resolve(args[1]))
 	if row.id == .Invalid || (!simple && !detailed) {return 0, false}
-	b := strings.builder_make(context.allocator)
+	b, err := strings.builder_make(context.allocator)
+	if err != nil {return 1, true}
 	defer strings.builder_destroy(&b)
 	fmt.sbprintf(&b, "gmail.%s\n\nLogin %s\nEffect %s\nSaved operands", row.name, GMAIL_ACTION_ROLE[row.role], GMAIL_ACTION_EFFECT[row.effect])
 	for opt in ga.Option {
@@ -81,7 +84,12 @@ gmail_action_workflow_help :: proc(args: []string) -> (int, bool) {
 		if .Raw_Hash in row.required {fmt.sbprintf(&b, " --raw -")}
 		fmt.sbprintf(&b, "\nStatus with noko connector gmail %s --account ACCOUNT --grant %s --status ID\n", row.name, row.name)
 	}
-	fmt.sbprintf(&b, "\nUse a private offline fixture account and catalog snapshot to exercise this operation.\n")
+	if row.effect == .Read {
+		fmt.sbprintf(&b, "\nOffline run with a seeded %s fixture account and saved snapshot\n", GMAIL_ACTION_ROLE[row.role])
+		fmt.sbprintf(&b, "  noko workflow run --store /private/fixture/runs --run-id 11 --catalog-snapshot TOKEN --authorize-launch --connector-grant gmail.%s@fixture", row.name)
+		if row.id == .Digest {fmt.sbprintf(&b, " --connector-store-read")}
+		fmt.sbprintf(&b, "\n")
+	}
 	return help_write(strings.to_string(b)), true
 }
 
@@ -219,6 +227,8 @@ gmail_action_preview_cli :: proc(ctx: rawptr, preview: rh.Native_Connector_Previ
 		used = n
 	}
 	cancel: transport.Cancel
+	// lifetime: the private review borrows this session and store through
+	// the synchronous original read and the transport watchdog's join.
 	session := Gmail_Action_Session{home = home, view = v, store = &store, expected = binding, cancel = &cancel,
 		deadline = time.tick_add(time.tick_now(), rh.GMAIL_READ_LIMIT)}
 	defer auth.lease_destroy(&session.lease)
@@ -230,7 +240,8 @@ gmail_action_preview_cli :: proc(ctx: rawptr, preview: rh.Native_Connector_Previ
 		if !gmail_action_clients(&mail, &token) {return 1}
 		session.token_client = &token
 	}
-	summary := strings.builder_make(context.allocator)
+	summary, summary_error := strings.builder_make(context.allocator)
+	if summary_error != nil {return 1}
 	defer {
 		if len(summary.buf) != 0 {mem.zero_explicit(raw_data(summary.buf), len(summary.buf))}
 		strings.builder_destroy(&summary)
@@ -256,14 +267,17 @@ gmail_action_preview_cli :: proc(ctx: rawptr, preview: rh.Native_Connector_Previ
 	if !gmail_workflow_store_close(&store) || !saved || !linked || !closed {return 1}
 	id: [32]u8
 	tag, request_hex: [64]u8
-	line := strings.builder_make(context.allocator)
+	line, err := strings.builder_make(context.allocator)
+	if err != nil {return 1}
 	defer {
 		if len(line.buf) != 0 {mem.zero_explicit(raw_data(line.buf), len(line.buf))}
 		strings.builder_destroy(&line)
 	}
-	fmt.sbprintf(&line, "{{\"id\":\"%s\",\"confirmation\":\"%s\",\"account\":\"%s\",\"role\":\"%s\",\"operation\":\"%s\",\"requestSha256\":\"%s\",\"expiresAt\":%d,\"change\":%s}}\n",
+	header: [1024]u8
+	prefix := fmt.bprintf(header[:], "{{\"id\":\"%s\",\"confirmation\":\"%s\",\"account\":\"%s\",\"role\":\"%s\",\"operation\":\"%s\",\"step\":\"%s\",\"requestSha256\":\"%s\",\"expiresAt\":%d,\"change\":",
 		hex.hex_encode(plan.id[:], id[:]), hex.hex_encode(plan.tag[:], tag[:]), v.account, GMAIL_ACTION_ROLE[row.role],
-		row.name, hex.hex_encode(request[:], request_hex[:]), i64(plan.end), strings.to_string(summary))
+		row.name, preview.step, hex.hex_encode(request[:], request_hex[:]), i64(plan.end))
+	if !gmail.write_whole(&line, prefix, strings.to_string(summary), "}\n") {return 1}
 	return help_write(strings.to_string(line))
 }
 

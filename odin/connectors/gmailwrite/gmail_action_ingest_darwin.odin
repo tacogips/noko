@@ -29,7 +29,8 @@ saved_ingest_prepare :: proc(r: Saved_Request, input: []u8, plan: ^Saved_Plan, s
 	if head, _, ok := split_head(string(raw)); !ok || head == "" {return .Invalid}
 	large := size > MAX_JSON_MIME
 	values := r.selection.values
-	b := strings.builder_make(a)
+	b, builder_error := strings.builder_make(a)
+	if builder_error != nil {return .Storage}
 	if !gmail.write_whole(&b, "{") {return .Storage}
 	has_labels := values[.Label_Ids] != ""
 	if has_labels {
@@ -65,8 +66,20 @@ saved_ingest_prepare :: proc(r: Saved_Request, input: []u8, plan: ^Saved_Plan, s
 		if upload_err != nil {return .Storage}
 		plan.upload = upload
 	}
-	return .Ok if gmail.write_whole(summary, "{\"rawBytes\":", fmt.tprintf("%d", size),
-		",\"rawSha256\":\"", values[.Raw_Hash], "\"}") else .Storage
+	if !gmail.write_whole(summary, "{\"rawBytes\":", fmt.tprintf("%d", size), ",\"rawSha256\":\"", values[.Raw_Hash], "\"") {
+		return .Storage
+	}
+	// Summarize only checked operands and the decoded byte count. The reviewed
+	// payload and the upload bytes stay in the caller's private storage.
+	for opt in ([6]ga.Option{.Label_Ids, .Thread_Id, .Internal_Date_Source, .Deleted, .Never_Mark_Spam, .Process_For_Calendar}) {
+		value := values[opt]
+		if value == "" {continue}
+		if !gmail.write_whole(summary, ",\"", ga.NAMES[opt], "\":") {return .Storage}
+		if opt == .Thread_Id || opt == .Internal_Date_Source {
+			if !saved_json_string(summary, value, a) {return .Storage}
+		} else if !gmail.write_whole(summary, value) {return .Storage}
+	}
+	return .Ok if gmail.write_whole(summary, "}") else .Storage
 }
 
 @(private)
@@ -94,7 +107,8 @@ saved_ingest_session :: proc(env: ^gmail.Env, guard: ^Saved_Guard, address: secr
 		if (failure.delivery != .Not_Sent || failure.code == .None) && !probe {
 			sent = max(sent, end)
 		}
-		if final && verdict == .Unknown {possible_effect = true}
+		incomplete_answer := status == 308 && (response.status != 308 || failure.code != .None)
+		if final && (verdict == .Unknown || incomplete_answer) {possible_effect = true}
 		if verdict == .Accepted {
 			if !(final || probe && possible_effect) {return {st = .Bad_Response, unknown = true}}
 			return saved_ingest_answer(env, &response, failure, out)
@@ -117,7 +131,7 @@ saved_ingest_session :: proc(env: ^gmail.Env, guard: ^Saved_Guard, address: secr
 			probe, offset = false, held
 			continue
 		}
-		if verdict == .Unknown && !probe && saved_guard_live(env, guard) {
+		if (verdict == .Unknown || incomplete_answer) && !probe && saved_guard_live(env, guard) {
 			probe = true
 			continue
 		}

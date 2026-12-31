@@ -179,7 +179,8 @@ saved_wire :: proc(r: Saved_Request, upload: bool) -> (Saved_Wire, bool) {
 saved_ingest_wire :: proc(r: Saved_Request, upload: bool) -> (Saved_Wire, bool) {
 	opts := r.selection.values
 	resource := "messages/import" if r.operation == .Import_Message else "messages/insert"
-	b := strings.builder_make(context.temp_allocator)
+	b, err := strings.builder_make(context.temp_allocator)
+	if err != nil {return {}, false}
 	for opt in ([4]ga.Option{.Internal_Date_Source, .Deleted, .Never_Mark_Spam, .Process_For_Calendar}) {
 		if opts[opt] == "" {continue}
 		if !gmail.write_whole(&b, "?" if len(b.buf) == 0 else "&", ga.NAMES[opt], "=", opts[opt]) {return {}, false}
@@ -329,7 +330,7 @@ saved_prepare_mail :: proc(r: Saved_Request, input: []u8, env: ^gmail.Env, plan:
 	mime, problem := mime_build(&mail, string(boundary[:]), a)
 	if problem.problem != .None {return result_of(problem)}
 	if env != nil && env.bearer != nil && gmail.refuse_echo(env, mime) != .Ok {return {st = .Bad_Response}}
-	if !saved_mail_summary(&mail, thread, mime, summary, a) {return {st = .Storage}}
+	if !saved_mail_summary(&mail, req, thread, mime, summary, a) {return {st = .Storage}}
 	draft := !sends(req.op)
 	if len(mime) <= MAX_JSON_MIME {
 		plan.body, trouble = payload_build(mime, thread, draft, plan.allocator)
@@ -345,8 +346,8 @@ saved_prepare_mail :: proc(r: Saved_Request, input: []u8, env: ^gmail.Env, plan:
 }
 
 @(private)
-saved_mail_summary :: proc(mail: ^Mail, thread: string, mime: []u8, out: ^strings.Builder, a: mem.Allocator) -> bool {
-	if !gmail.write_whole(out, "{\"from\":") || !saved_json_string(out, mail.from, a) {return false}
+saved_mail_summary :: proc(mail: ^Mail, req: Request, thread: string, mime: []u8, out: ^strings.Builder, a: mem.Allocator) -> bool {
+	if !gmail.write_whole(out, "{\"draftId\":\"", req.id, "\",\"originalId\":\"", req.message, "\",\"from\":") || !saved_json_string(out, mail.from, a) {return false}
 	for group, i in ([2][]string{mail.to, mail.cc}) {
 		if !gmail.write_whole(out, ",\"to\":[" if i == 0 else ",\"cc\":[") {return false}
 		for recipient, n in group {
