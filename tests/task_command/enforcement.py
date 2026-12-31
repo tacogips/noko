@@ -190,13 +190,17 @@ def seed_history(store, outcome):
 
 
 def check_candidate(evidence, home, store, reason):
+    # A real first run allocates its own session ID. Compare every recorded
+    # execution, including its ordinal, root and digest, across the refusal.
+    execution_rows = ("SELECT session_id, ordinal, root_session_id, payload_sha256 "
+                      "FROM workflow_runtime_executions ORDER BY session_id, ordinal")
+    before = store.sql(execution_rows)
     rerun(evidence, home, store)
     if reason:
         unchanged(evidence, home, store, RUN, f"task guard {reason}")
         work.need(work.task_row(store) == ("scheduled", 4, 2), "unchanged scheduled counters")
         work.need(store.sql("SELECT count(*) FROM work_attempts") == [(1,)], "refusal inserted an attempt")
-        work.need(store.sql("SELECT count(*) FROM workflow_runtime_executions WHERE session_id<>'session-1'")
-                  == [(0,)], "refusal recorded an execution")
+        work.need(store.sql(execution_rows) == before, "refusal changed recorded executions")
     else:
         result = evidence.command(home, RUN)
         got = assert_receipt(result, "completed", "succeeded")
