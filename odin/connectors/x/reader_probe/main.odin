@@ -26,31 +26,48 @@ die :: proc(message: string) -> ! {
 now :: proc(_: rawptr) -> i64 {return 1000}
 live :: proc(_: rawptr) -> bool {return true}
 
+READER_SCOPES :: "tweet.read users.read"
+
 verify :: proc(_: rawptr, expected: sa.Identity, kind: sa.Credential_Kind, token: secret.Secret, expiry: i64) -> bool {
 	return expected.issuer == "https://api.x.com" && expected.subject == "9" &&
-		expected.client == "reader-probe" && kind == .Bearer && secret.expose(token) == "synthetic-reader" && expiry == 2000
+		expected.client == "reader-probe" && expected.scopes == READER_SCOPES &&
+		kind == .Bearer && secret.expose(token) == "synthetic-reader" && expiry == 2000
 }
 
-setup :: proc(env: ^sa.Env) {
+setup :: proc(env: ^sa.Env) -> auth.Status {
 	token, made := secret.make_secret("synthetic-reader")
-	if !made {die("fixture token")}
+	if !made {return .Memory}
 	defer secret.destroy(&token)
-	scope := "tweet.read users.read"
+	// The policy codec requires canonical name order, independent of operation ID.
 	rights := [?]sa.Right{
-		{1, "account_me"}, {2, "posts"}, {3, "search_posts"}, {4, "following_timeline"},
+		{1, "account_me"}, {4, "following_timeline"}, {2, "posts"}, {3, "search_posts"},
 		{16, "stream.sample"}, {17, "stream.filtered"},
 	}
+	// Empty for the coordinate-free operations, then the exact posts (42,43)
+	// and search ("a b") selectors in lexicographic order.
 	targets := [?]string{
 		"",
 		"sha256:5b0a9e9ab6b109b945b33062ff14859156b257b381dba952c0a27fea51581d53",
 		"sha256:cdddbda7e87e6b740caba30e04c06455d734673d4cdbecc4ee96db697b973a56",
 	}
-	policy := sa.Policy{version = 1, profile = .X_Reader, origin = .X, credential = .Bearer, account = "xr",
-		owner = "local", issuer = "https://api.x.com", subject = "9", client = "reader-probe", scopes = scope,
+	// The two-event sample needs 5*(2+1) requests. Finite reads request 30 seconds.
+	policy := sa.Policy{version = sa.POLICY_VERSION, profile = .X_Reader, origin = .X, credential = .Bearer, account = "xr",
+		owner = "local", issuer = "https://api.x.com", subject = "9", client = "reader-probe", scopes = READER_SCOPES,
 		rights = rights[:], targets = targets[:], roots = {""},
-		limits = {response_bytes = 1024*1024*1024, requests = 5005, seconds = 86400}}
-	if _, result := sa.login(env, policy, {subject = "9", scopes = scope, client_id = "reader-probe",
-		access = token, expires_at = 2000}, {}); result != .Ok {die("install fixture policy")}
+		limits = {response_bytes = 1024*1024*1024, requests = 15, seconds = 30}}
+	_, status := sa.login(env, policy, {subject = "9", scopes = READER_SCOPES, client_id = "reader-probe",
+		access = token, expires_at = 2000}, {})
+	return status
+}
+
+fixture_env :: proc(store: ^auth.Store, deadline: time.Tick) -> sa.Env {
+	return {store = store, owner = "local", catalog = x.account_catalog, scopes_allow = x.account_scopes_allow,
+		now = now, gate = {live = live, active = live, deadline = deadline}, provider = {verify = verify}}
+}
+
+die_auth :: proc(stage: string, status: auth.Status) -> ! {
+	fmt.eprintfln("fixture auth %s %d", stage, u8(status))
+	os.exit(1)
 }
 
 stdin_bytes :: proc(a: mem.Allocator) -> ([]u8, bool) {
@@ -110,12 +127,14 @@ main :: proc() {
 	account_path, joined := strings.concatenate({os.args[1], "/credentials"}, a)
 	if joined != nil {die("join fixture credentials")}
 	account, opened := auth.open(account_path, is_setup)
-	if opened != .Ok {die("fixture credentials")}
+	if opened != .Ok {die_auth("open", opened)}
 	defer auth.close(&account)
 	deadline := time.tick_add(time.tick_now(), 12*time.Second)
-	env := sa.Env{store = &account, owner = "local", catalog = x.catalog, scopes_allow = x.scopes_allow,
-		now = now, gate = {live = live, active = live, deadline = deadline}, provider = {verify = verify}}
-	if is_setup {setup(&env); return}
+	env := fixture_env(&account, deadline)
+	if is_setup {
+		if status := setup(&env); status != .Ok {die_auth("login", status)}
+		return
+	}
 
 	port, valid_port := strconv.parse_u64(os.args[3], 10)
 	if !valid_port || port == 0 || port > u64(max(u16)) {die("fixture peer port")}

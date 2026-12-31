@@ -6,6 +6,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 from pathlib import Path
+import re
 import ssl
 import subprocess
 import tempfile
@@ -45,10 +46,22 @@ class Peer(BaseHTTPRequestHandler):
 
 def exercise(driver, private, cert, peer):
     def invoke(*argv, stdin=None):
-        return subprocess.run(
-            [driver, str(private), str(cert), str(peer.server_port), *argv],
-            input=stdin, text=True, capture_output=True, check=True, timeout=15,
-        ).stdout.splitlines()
+        action = argv[0] if argv[0] in {
+            "setup", "graphql", "sdk-query", "stream", "saved", "closed", "cancel",
+        } else "unknown"
+        try:
+            result = subprocess.run(
+                [driver, str(private), str(cert), str(peer.server_port), *argv],
+                input=stdin, text=True, capture_output=True, check=True, timeout=15,
+            )
+        except subprocess.CalledProcessError as error:
+            # Forward only the fixed auth stage and numeric auth.Status.
+            status = re.fullmatch(r"fixture auth (open|login) ([0-9]{1,3})", error.stderr.strip())
+            detail = f" during auth {status[1]} (auth.Status {status[2]})" if status else ""
+            raise AssertionError(f"reader fixture {action} exited {error.returncode}{detail}") from None
+        except subprocess.TimeoutExpired:
+            raise AssertionError(f"reader fixture {action} exceeded 15 seconds") from None
+        return result.stdout.splitlines()
 
     def replies(*items):
         with peer.lock:
@@ -76,6 +89,16 @@ def exercise(driver, private, cert, peer):
 
     invalid = invoke("graphql", "query", "{accountMe{id}}", *cli("posts"))
     assert invalid == ["2 Invalid"] and wire() == []
+
+    for label, document, right, flags in (
+        ("ungranted post order", '{posts(ids:["43","42"]){posts{id}}}', "posts", ()),
+        ("ungranted search", '{searchPosts(query:"different"){posts{id}}}', "search_posts", ()),
+        ("wrong credential kind", "{accountMe{id}}", "account_me", ("--credential", "oauth1")),
+        ("read timeout above grant", "{accountMe{id}}", "account_me", ("--timeout-ms", "30001")),
+    ):
+        denied = invoke("graphql", "query", document, *cli(right), *flags)
+        assert denied == ["2 Denied"], label
+        assert wire() == [], label
 
     replies((200, {
         "data": [{"id": "42", "public_metrics": {"like_count": 0}}],
@@ -178,6 +201,10 @@ def exercise(driver, private, cert, peer):
     assert result[-1] == "0 1 Exhausted", result
     assert [path.split("?")[0] for path in wire()] == ["/2/tweets/search/stream"]
     assert invoke(*saved) == ["1 0 Refused"]
+    assert wire() == []
+
+    assert invoke("stream", "sample", *cli("stream.sample"),
+                  "--max-events", "3", "--duration", "8s") == ["2 0 Refused"]
     assert wire() == []
 
 
