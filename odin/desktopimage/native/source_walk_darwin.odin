@@ -160,90 +160,22 @@ source_walk_copy_source :: proc(data: rawptr, b: Engine_Boundary, s: ^local.Rele
 	return engine_ok()
 }
 
-@(private = "file")
+@(private)
 Source_Walk_Nodes :: [Source_Copy_Slot]Held_Tree_Node
 
-@(private = "file")
+@(private)
 source_walk_parent :: proc(o: ^Source_Copy_Owner, nodes: ^Source_Walk_Nodes, slot: Source_Copy_Slot) -> posix.FD {
 	return o._parent if slot == .Candidate else nodes[source_copy_parent_slot(slot)].fd
 }
 
-// Fresh directory positions on the independently opened route. Within the
-// candidate the fixed unsigned slot table admits every entry exactly once.
 @(private = "file")
 source_walk_list :: proc(o: ^Source_Copy_Owner, nodes: ^Source_Walk_Nodes, parent: Source_Copy_Slot) -> Engine_Outcome {
-	scan: posix.FD
-	for {
-		scan = posix.openat(nodes[parent].fd, ".", SOURCE_COPY_OPEN_DIR)
-		if scan >= 0 do break
-		if posix.errno() != .EINTR do return source_copy_error(.IO)
-	}
-	stream: posix.DIR
-	for {
-		stream = posix.fdopendir(scan)
-		if stream != nil do break
-		if posix.errno() != .EINTR do return source_copy_error(.IO, .IO if posix.close(scan) != .OK else .None)
-	}
-	seen: [Source_Copy_Slot]bool
-	err: dd.Error
-	for {
-		posix.set_errno(.NONE)
-		entry := posix.readdir(stream)
-		if entry == nil {
-			if posix.errno() == .EINTR do continue
-			if posix.errno() != .NONE do err = .IO
-			break
-		}
-		n := int(entry.d_namelen)
-		if n < 1 || n > 255 || int(entry.d_reclen) <= int(offset_of(posix.dirent, d_name)) + n ||
-		   entry.d_name[n] != 0 {
-			err = .Membership
-			break
-		}
-		// lifetime: the name borrows the current dirent until the next read.
-		name := string(entry.d_name[:n])
-		if name == "." || name == ".." do continue
-		matched := false
-		for slot in Source_Copy_Slot {
-			if slot == .Candidate || source_copy_parent_slot(slot) != parent ||
-			   name != string(source_copy_leaf(o, slot)) {
-				continue
-			}
-			if seen[slot] || u64(entry.d_ino) != o._nodes[slot].creation.identity.id.inode do break
-			seen[slot], matched = true, true
-			break
-		}
-		if !matched {
-			err = .Membership
-			break
-		}
-	}
-	if err == .None {
-		for slot in Source_Copy_Slot {
-			if slot != .Candidate && source_copy_parent_slot(slot) == parent && !seen[slot] {
-				err = .Membership
-				break
-			}
-		}
-	}
-	return source_copy_error(err, .IO if posix.closedir(stream) != .OK else .None)
+	return source_walk_list_impl(o, nodes, parent, false, nil)
 }
 
 @(private = "file")
 source_walk_edges :: proc(o: ^Source_Copy_Owner, nodes: ^Source_Walk_Nodes) -> dd.Error {
-	root: posix.stat_t
-	if err := held_tree_fd_stat(o._parent, &root); err != .None do return err
-	if !held_tree_stable(root, o._parent_stat) do return .Identity
-	for slot in Source_Copy_Slot {
-		node := &nodes[slot]
-		held, named: posix.stat_t
-		if err := held_tree_fd_stat(node.fd, &held); err != .None do return err
-		if err := held_tree_named(source_walk_parent(o, nodes, slot), source_copy_leaf(o, slot), &named); err != .None {
-			return err
-		}
-		if !held_tree_stable(node.stat, held) || !held_tree_stable(held, named) do return .Identity
-	}
-	return .None
+	return source_walk_edges_impl(o, nodes, false, nil)
 }
 
 @(private = "file")
