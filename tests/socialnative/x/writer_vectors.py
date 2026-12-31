@@ -1,5 +1,5 @@
 """Wire and projection expectations from the frozen X writer and reviewed matrix."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 import json
 
@@ -85,6 +85,27 @@ def dm(id, name, args, path, body, coordinates):
                target=framed("noko.x.writer-target.v1", id, *coordinates))
 
 
+# The classic writer projects provider meta.sent only when it is a string.
+# The preceding durable receipt establishes the confirmed mutation.
+RULES_OMITTED = old(
+    41, "update_stream_rules", {"addJSON": '[{"value":"synthetic"}]'}, "POST",
+    "tweets/search/stream/rules", {"add": [{"value": "synthetic"}]}, {"sent": None},
+    provider={"meta": {"summary": {"created": 1, "not_created": 0, "deleted": 0, "not_deleted": 0}}},
+)
+
+# These specialist fixtures do not add another operation to the inventory.
+RULES_FALSE = old(
+    41, "update_stream_rules", {"addJSON": '[{"value":"synthetic"}]', "dryRun": False}, "POST",
+    "tweets/search/stream/rules?dry_run=false", {"add": [{"value": "synthetic"}]}, {"sent": None},
+    provider=RULES_OMITTED.provider,
+    optional=("dryRun",),
+)
+RULES_SENT = replace(
+    RULES_OMITTED, selected={"sent": "now"},
+    provider={"meta": RULES_OMITTED.provider["meta"] | {"sent": "now"}},
+)
+RULES_SENT_BOOLEAN_MUTATION = {"sent": True}
+
 VECTORS = (
     old(18, "create_post", {"text": "Hi"}, "POST", "tweets", {"text": "Hi"}, {"id": "81"}),
     old(19, "reply_to_post", {"replyToPostId": "42", "text": "Hi"}, "POST", "tweets",
@@ -114,9 +135,7 @@ VECTORS = (
     relationship(38, "unfollow_list", "listId", "users/9/followed_lists", "following", False),
     relationship(39, "pin_list", "listId", "users/9/pinned_lists", "pinned", True),
     relationship(40, "unpin_list", "listId", "users/9/pinned_lists", "pinned", False),
-    old(41, "update_stream_rules", {"addJSON": '[{"value":"synthetic"}]'}, "POST",
-        "tweets/search/stream/rules", {"add": [{"value": "synthetic"}]}, {"sent": True},
-        provider={"meta": {"summary": {"created": 1, "not_created": 0, "deleted": 0, "not_deleted": 0}}}),
+    RULES_OMITTED,
     old(42, "create_article_draft", {"title": "T", "text": "Body"}, "POST", "articles/draft",
         {"title": "T", "content_state": {"blocks": [{"key": "xgw0", "text": "Body", "type": "unstyled",
            "inline_style_ranges": [], "entity_ranges": [], "data": {}}], "entities": []}}, {"id": "81"}),

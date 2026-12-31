@@ -1,7 +1,11 @@
 package x
 
+import "core:fmt"
+
 import "core:mem"
 import "core:testing"
+import soc "../soceffects"
+
 import "spec"
 
 @(test)
@@ -111,4 +115,137 @@ x_writer_targets_bound_to_ordered_resource_coordinates :: proc(t: ^testing.T) {
 	gamma, gamma_handled, gamma_ok := write_target(swapped, a)
 	testing.expect(t, decoded && decoded_other && decoded_swapped && alpha_handled && beta_handled && gamma_handled &&
 		alpha_ok && beta_ok && gamma_ok && alpha == beta && alpha != gamma)
+}
+
+@(test)
+x_writer_rules_graphql_aliases_and_partial_in_both_modes :: proc(t: ^testing.T) {
+	scratch: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&scratch, context.allocator, context.allocator)
+	defer mem.dynamic_arena_destroy(&scratch)
+	a := mem.dynamic_arena_allocator(&scratch)
+	query :: "mutation Check($dry:Boolean,$all:Boolean,$add:String,$delete:String) {" +
+	         " result:updateStreamRules(dryRun:$dry,deleteAll:$all,addJSON:$add,deleteJSON:$delete) { " +
+	         "%s } }"
+	full :: "when:sent rows:rules { key:id value tag } page:pageInfo { count:resultCount nextToken previousToken newestId oldestId } " +
+	        "counts:summary { created rejected:notCreated deleted notDeleted valid invalid } issues:errors { code:status detail title type }"
+	for selection in ([?]struct {fields, partial, clean: string}{
+		{full,
+		 `{"result":{"when":"now","rows":[{"key":"2","value":"cats","tag":"t"}],"page":{"count":1,"nextToken":null,"previousToken":"p","newestId":"2","oldestId":"1"},"counts":{"created":1,"rejected":2,"deleted":3,"notDeleted":4,"valid":null,"invalid":null},"issues":[{"code":400,"detail":null,"title":null,"type":null}]}}`,
+		 `{"result":{"when":null,"rows":[{"key":"2","value":"cats","tag":null}],"page":{"count":9,"nextToken":"n","previousToken":null,"newestId":null,"oldestId":null},"counts":{"created":0,"rejected":null,"deleted":null,"notDeleted":null,"valid":0,"invalid":0},"issues":null}}`},
+		{"counts:summary { created }", `{"result":{"counts":{"created":1}}}`, `{"result":{"counts":{"created":0}}}`},
+	}) {
+		for dry in ([?]bool{false, true}) {
+			document := fmt.aprintf(`{"query":"%s","variables":{"dry":%v,"all":%v,"add":"[{\"value\":\"cats\",\"tag\":\"t\"}]","delete":"{\"ids\":[\"1\"]}"}}`,
+				fmt.aprintf(query, selection.fields, allocator = a), dry, !dry, allocator = a)
+			o, valid := lower_write(document, a)
+			if !testing.expect(t, valid, document) {continue}
+			right := spec.Right{76, "rules.validate"} if dry else spec.Right{41, "update_stream_rules"}
+			wire: soc.Wire
+			built: bool
+			if dry {
+				wire, built = rule_validation_wire(o, right, spec.ORIGIN, a)
+			} else {
+				wire, built = build_wire(o, spec.ORIGIN, "", a)
+			}
+			if !testing.expect(t, built, document) {continue}
+			target := "/2/tweets/search/stream/rules?dry_run=true&delete_all=false" if dry else
+			          "/2/tweets/search/stream/rules?dry_run=false&delete_all=true"
+			testing.expect_value(t, wire.method, soc.Method.POST)
+			testing.expect_value(t, wire.target, target)
+			testing.expect_value(t, string(wire.body), `{"add":[{"value":"cats","tag":"t"}],"delete":{"ids":["1"]}}`)
+			testing.expect_value(t, wire.limits.body, u64(1_048_576))
+			testing.expect_value(t, wire.limits.error_body, u64(16_384))
+			seal, sealed := soc.wire_digest(&wire)
+			if !testing.expect(t, sealed) {continue}
+			for v in ([?]struct {body, expected: string, category: soc.Category}{
+				{`{"data":[{"id":"2","value":"cats","tag":"t","hidden":true}],"meta":{"sent":"now","summary":{"created":1,"not_created":2,"deleted":3,"not_deleted":4},"previous_token":"p","newest_id":"2","oldest_id":"1"},"errors":[{"status":400,"title":"canary","detail":"private rule text","type":"problem"}]}`, selection.partial, .Partial},
+				{`{"data":[{"id":"2","value":"cats"}],"sent":"decoy","meta":{"sent":1,"summary":{"created":0,"valid":0,"invalid":0},"result_count":9,"next_token":"n"},"errors":[]}`, selection.clean, .Complete},
+			}) {
+				response := writer_test_response(v.body)
+				if dry {
+					page, selected, accepted := rule_validation_reply(o, right, &response, {}, a)
+					testing.expect(t, accepted && page.items == 1 && page.partial == (v.category == .Partial))
+					testing.expect_value(t, selected, v.expected)
+				} else {
+					receipt, selected := match_bound_write(o, seal, &wire, &response, {}, a)
+					testing.expect_value(t, receipt.category, v.category)
+					testing.expect_value(t, selected, v.expected)
+				}
+			}
+		}
+	}
+}
+
+@(test)
+x_writer_rules_graphql_omitted_optional_variables_stay_absent :: proc(t: ^testing.T) {
+	scratch: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&scratch, context.allocator, context.allocator)
+	defer mem.dynamic_arena_destroy(&scratch)
+	a := mem.dynamic_arena_allocator(&scratch)
+	for v in ([?]struct {document, body: string}{
+		{`{"query":"mutation M($add:String,$dry:Boolean,$all:Boolean){r:updateStreamRules(addJSON:$add,deleteJSON:\"{\\\"ids\\\":[\\\"1\\\"]}\",dryRun:$dry,deleteAll:$all){ when:sent }}","variables":{}}`,
+		 `{"delete":{"ids":["1"]}}`},
+		{`{"query":"mutation M($delete:String,$dry:Boolean){r:updateStreamRules(addJSON:\"[]\",deleteJSON:$delete,dryRun:$dry){ when:sent }}"}`,
+		 `{"add":[]}`},
+	}) {
+		o, valid := lower_write(v.document, a)
+		if !testing.expect(t, valid, v.document) {continue}
+		wire, built := build_wire(o, spec.ORIGIN, "", a)
+		testing.expect(t, built && wire.method == .POST)
+		testing.expect_value(t, wire.target, "/2/tweets/search/stream/rules")
+		testing.expect_value(t, string(wire.body), v.body)
+	}
+}
+
+@(test)
+x_writer_rules_graphql_explicit_null_is_invalid :: proc(t: ^testing.T) {
+	scratch: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&scratch, context.allocator, context.allocator)
+	defer mem.dynamic_arena_destroy(&scratch)
+	a := mem.dynamic_arena_allocator(&scratch)
+	// Red parity control. The reviewed lowering repair is separate. Each
+	// explicit null has a valid sibling body so absence cannot hide the bug.
+	for v in ([?]struct {name, kind, body: string}{
+		{"addJSON", "String", `deleteJSON:"{}"`},
+		{"deleteJSON", "String", `addJSON:"[]"`},
+		{"dryRun", "Boolean", `addJSON:"[]"`},
+		{"deleteAll", "Boolean", `addJSON:"[]"`},
+	}) {
+		literal := fmt.aprintf("mutation {updateStreamRules(%s,%s:null){sent}}",
+			v.body, v.name, allocator = a)
+		// Escape the only quoted member of these synthetic body operands for the JSON envelope.
+		variable_body := `deleteJSON:\"{}\"` if v.name == "addJSON" else `addJSON:\"[]\"`
+		variable := fmt.aprintf(`{"query":"mutation M($v:%s){updateStreamRules(%s,%s:$v){sent}}","variables":{"v":null}}`,
+			v.kind, variable_body, v.name, allocator = a)
+		for document in ([?]string{literal, variable}) {
+			_, status := lower_write_input(document, {}, a)
+			testing.expect(t, status == .Invalid, document)
+		}
+	}
+}
+
+@(test)
+x_writer_rules_graphql_document_bound_and_selection :: proc(t: ^testing.T) {
+	scratch: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&scratch, context.allocator, context.allocator)
+	defer mem.dynamic_arena_destroy(&scratch)
+	a := mem.dynamic_arena_allocator(&scratch)
+	for document in ([?]string{
+		`mutation {updateStreamRules(addJSON:"[]"){sent{status}}}`,
+		`mutation {updateStreamRules(addJSON:"[]"){rules}}`,
+		`mutation {updateStreamRules(addJSON:"[]"){summary{badCounter}}}`,
+		`mutation {updateStreamRules(addJSON:"[]"){same:sent same:summary{created}}}`,
+		`{"query":"mutation M($dry:Boolean){updateStreamRules(addJSON:\"[]\",dryRun:$dry){sent}}","variables":{"dry":"false"}}`,
+	}) {
+		_, status := lower_write_input(document, {}, a)
+		testing.expect(t, status == .Invalid, document)
+	}
+	source, err := make([]u8, 262_145, a)
+	if !testing.expect_value(t, err, mem.Allocator_Error.None) {return}
+	for &byte in source {byte = ' '}
+	copy(source, `mutation {updateStreamRules(addJSON:"[]"){sent}}`)
+	_, at_limit := lower_write_input(string(source[:262_144]), {}, a)
+	_, over_limit := lower_write_input(string(source), {}, a)
+	testing.expect_value(t, at_limit, Write_Diagnostic.Valid)
+	testing.expect_value(t, over_limit, Write_Diagnostic.Invalid)
 }

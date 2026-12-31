@@ -7,7 +7,10 @@ import json
 import re
 from urllib.parse import parse_qs, urlsplit
 
-from writer_vectors import VECTORS, compact, framed, old
+from writer_vectors import (
+    RULES_FALSE, RULES_OMITTED, RULES_SENT, RULES_SENT_BOOLEAN_MUTATION,
+    VECTORS, compact, framed, old,
+)
 
 
 ACTOR = ("GET", "/2/users/me?user.fields=id", b"")
@@ -263,56 +266,208 @@ def serious_outcomes(j, reply):
     write_wire(request, case)
 
 
-def rule_validation(j):
-    name = "update_stream_rules"
-    a = {"addJSON": '[{"value":"synthetic"}]', "dryRun": True, "deleteAll": True}
+def rule_validation(j, reply):
+    name = RULES_OMITTED.name
+    a = RULES_OMITTED.arguments | {"dryRun": True, "deleteAll": True}
     case = old(41, name, a, "POST", "tweets/search/stream/rules?dry_run=true&delete_all=true",
                {"add": [{"value": "synthetic"}]}, {"summary": {}})
+    counts = {"created": 1, "not_created": 2, "deleted": 3, "not_deleted": 4}
+    projected = {"created": 1, "notCreated": 2, "deleted": 3, "notDeleted": 4}
+    zeroes = RULES_OMITTED.provider
     j.provision("xw", "writer", [(76, "rules.validate")])
     good = case.argv(grant="rules.validate")
     for invalid in (case.argv(), [*good, "--plan"], [*good, *APPLY],
                     [*good, "--related-grant", f"{name}@xw"],
                     case.argv(grant="rules.validate", arguments=a | {"dryRun": False}),
-                    case.argv(grant="rules.validate", arguments={"addJSON": a["addJSON"]})):
-        outcome(j.invoke(*invalid), 2, "Invalid", phases=0)
+                    case.argv(grant="rules.validate", arguments=RULES_OMITTED.arguments)):
+        outcome(j.invoke(*invalid), 2, "Invalid", phases=0, durable=False)
         j.empty()
-    j.script({"meta": {"summary": {"created": 1, "not_created": 2, "deleted": 3, "not_deleted": 4}}})
-    selected, = outcome(j.invoke(*good), 0, "Complete", phases=0)
-    assert selected == {"summary": {"created": 1, "notCreated": 2, "deleted": 3, "notDeleted": 4}}
-    observed, = j.take()
-    write_wire(observed, case)
+    check_rule_read(j, good, case, {"meta": {"summary": counts}}, 0, "Complete",
+                    [{"summary": projected}])
     assert not any("intent" in path.name or "claim" in path.name for path in j.session.iterdir())
+
     j.provision("xa", "application", [(76, "rules.validate")])
     app = (*case.argv(account="xa", grant="rules.validate"), "--credential", "application")
-    j.script({"meta": {"summary": {"created": 1, "not_created": 0, "deleted": 0, "not_deleted": 0}}})
-    projected, = outcome(j.invoke(*app), 0, "Complete", phases=0)
-    assert projected["summary"] == {"created": 1, "notCreated": 0, "deleted": 0, "notDeleted": 0}
-    observed, = j.take()
-    write_wire(observed, case)
+    expected_zeroes = {"summary": {"created": 1, "notCreated": 0, "deleted": 0, "notDeleted": 0}}
+    check_rule_read(j, app, case, zeroes, 0, "Complete", [expected_zeroes])
 
     j.provision("xl", "writer", [(41, name)])
     j.provision("xb", "writer", [(41, name), (76, "rules.validate")])
-    outcome(j.invoke(*case.argv(account="xl", grant="rules.validate")), 2, "Denied")
+    outcome(j.invoke(*case.argv(account="xl", grant="rules.validate")), 2, "Denied", phases=0, durable=False)
     j.empty()
-    live_args = {"addJSON": a["addJSON"], "dryRun": False}
-    outcome(j.invoke(*case.argv(arguments=live_args), "--plan"), 2, "Denied")
+    outcome(j.invoke(*RULES_FALSE.argv(), "--plan"), 2, "Denied", phases=0, durable=False)
     j.empty()
     both = case.argv(account="xb", grant="rules.validate")
-    j.script({"meta": {"summary": {"created": 1, "not_created": 0, "deleted": 0, "not_deleted": 0}}})
-    outcome(j.invoke(*both), 0, "Complete")
+    check_rule_read(j, both, case, zeroes, 0, "Complete", [expected_zeroes])
+    # Preserve the original false/drop path as an independent delivery case.
+    check_live_rule(j, RULES_FALSE, "rules-live-false", None, 1, "Unknown", [])
+
+    for invalid in (case.argv(account="xb"), [*both, "--correlation", "read-correlation"],
+                    [*both, "--confirm", APPLY[3]], [*both[:5], "--status", APPLY[1]],
+                    ["rules.validate", *both[1:]], [*both, "--related-grant", f"{name}@xb"],
+                    [*RULES_FALSE.argv(account="xb", grant="rules.validate"), "--plan"],
+                    [*RULES_OMITTED.argv(account="xb", grant="rules.validate"), "--plan"],
+                    [*RULES_FALSE.argv(account="xb"), "--related-grant", "rules.validate@xb", "--plan"]):
+        outcome(j.invoke(*invalid), 2, "Invalid", phases=0, durable=False)
+        j.empty()
+    outcome(j.invoke(*RULES_OMITTED.argv(), "--plan"), 2, "Denied", phases=0, durable=False)
+    j.empty()
+
+    combined_args = {"addJSON": '[{"value":"cats","tag":"t"}]',
+                     "deleteJSON": '{"ids":["1"]}', "dryRun": True, "deleteAll": False}
+    combined = replace(case, arguments=combined_args, path="/2/tweets/search/stream/rules?dry_run=true&delete_all=false",
+                       body={"add": [{"value": "cats", "tag": "t"}], "delete": {"ids": ["1"]}})
+    partial = {
+        "data": [{"id": "2", "value": "cats", "tag": "t", "hidden": "unselected"}],
+        "meta": {"sent": "now", "summary": counts, "result_count": 1},
+        "errors": [{"status": 400, "detail": "provider-only-canary"}],
+    }
+    aliased = (
+        'mutation Check($add: String, $delete: String, $dry: Boolean, $all: Boolean) {'
+        ' result: updateStreamRules(addJSON:$add,deleteJSON:$delete,dryRun:$dry,deleteAll:$all) {'
+        ' when:sent rows:rules { key:id value tag } page:pageInfo { resultCount nextToken }'
+        ' counters:summary { created notCreated deleted notDeleted } issues:errors { status detail } } }'
+    )
+    variables = {
+        "add": combined_args["addJSON"], "delete": combined_args["deleteJSON"], "dry": True, "all": False,
+    }
+    document = compact({"query": aliased, "variables": variables})
+    graph_selected = {"result": {
+        "when": "now", "rows": [{"key": "2", "value": "cats", "tag": "t"}],
+        "page": {"resultCount": 1, "nextToken": None}, "counters": projected,
+        "issues": [{"status": 400, "detail": None}],
+    }}
+    grant = "rules.validate"
+    argv = combined.argv(account="xb", grant=grant, selection="sent,errors")
+    check_rule_read(j, argv, combined, partial, 1, "Partial", [{"sent": "now", "errors": {"count": 1}}])
+    check_rule_read(j, ("writer-graphql", document, *argv), combined, partial, 1, "Partial", [graph_selected])
+    check_rule_read(j, combined.argv(account="xb", grant=grant), combined, partial, 1, "Partial",
+                    [{"summary": projected}])
+    check_rule_read(j, argv, combined, partial | {"errors": []}, 0, "Complete",
+                    [{"sent": "now", "errors": None}])
+    check_rule_read(j, argv, combined, {"data": partial["data"]}, 1, "Partial", [])
+    check_rule_read(j, argv, combined, reply(500, {}), 1, "Partial", [])
+
+    check_live_rule(j, RULES_OMITTED, "rules-omission-complete", zeroes, 0, "Complete",
+                    [RULES_OMITTED.selected], account="xl", check_substitutions=True)
+    check_live_rule(j, RULES_OMITTED, "rules-omission-drop", None, 1, "Unknown", [])
+    check_live_rule(j, RULES_FALSE, "rules-false-complete", zeroes, 0, "Complete",
+                    [RULES_FALSE.selected], check_substitutions=True)
+    j.provision("xo", "writer-x-oauth1", [(41, name)])
+    outcome(j.invoke(*RULES_FALSE.argv(account="xo"), "--plan"), 2, "Denied", phases=0, durable=False)
+    j.empty()
+    check_live_rule(j, RULES_FALSE, "rules-false-oauth1", zeroes, 0, "Complete",
+                    [RULES_FALSE.selected], account="xo", credential="oauth1")
+    j.provision("xal", "application", [(41, name)])
+    outcome(j.invoke(*RULES_FALSE.argv(account="xal"), "--plan"), 2, "Denied", phases=0, durable=False)
+    j.empty()
+    check_live_rule(j, RULES_FALSE, "rules-false-application", zeroes, 0, "Complete",
+                    [RULES_FALSE.selected], account="xal", credential="application")
+    check_live_rule(j, RULES_SENT, "rules-omission-sent", RULES_SENT.provider, 0, "Complete",
+                    [RULES_SENT.selected])
+    check_live_rule(j, RULES_FALSE, "rules-false-malformed", {"data": []}, 1, "Unknown", [])
+    all_rules = replace(RULES_FALSE, arguments={"addJSON": "[]", "dryRun": False, "deleteAll": True},
+                        path="/2/tweets/search/stream/rules?dry_run=false&delete_all=true", body={"add": []})
+    check_live_rule(j, all_rules, "rules-false-500", reply(500, {}), 1, "Unknown", [])
+    check_live_rule(j, RULES_FALSE, "rules-false-claimed", None, 1, "Unknown", [], cut="Before_Wire@1")
+    check_live_rule(j, RULES_FALSE, "rules-false-torn", zeroes, 1, "Unknown", [], cut="After_Wire@1")
+
+    combined_live = replace(combined, arguments=combined_args | {"dryRun": False, "deleteAll": True},
+                            path="/2/tweets/search/stream/rules?dry_run=false&delete_all=true")
+    live_doc = compact({"query": aliased, "variables": variables | {"dry": False, "all": True}})
+    check_live_rule(j, combined_live, "rules-false-aliased-partial", partial, 1, "Partial",
+                    [graph_selected], document=live_doc)
+    check_live_rule(j, combined_live, "rules-false-partial-hidden-errors", partial, 1, "Partial",
+                    [{"summary": projected}])
+
+    sent_meta = zeroes["meta"]
+    for label, response, expected in (
+        ("other-text", {"meta": sent_meta | {"sent": "later"}}, "later"),
+        ("empty-text", {"meta": sent_meta | {"sent": ""}}, ""),
+        ("null", {"meta": sent_meta | {"sent": None}}, None),
+        ("boolean", {"meta": sent_meta | RULES_SENT_BOOLEAN_MUTATION}, None),
+        ("number", {"meta": sent_meta | {"sent": 1}}, None),
+        ("top-level-decoy", zeroes | {"sent": "outside meta"}, None),
+    ):
+        check_live_rule(j, RULES_FALSE, f"rules-sent-{label}", response, 0, "Complete", [{"sent": expected}])
+
+
+def rule_journal(j):
+    return {path.name: path.read_bytes() for path in j.session.glob("social-*") if path.is_file()}
+
+
+def check_rule_read(j, argv, case, provider, code, category, expected):
+    before = rule_journal(j)
+    j.script(provider)
+    rows = j.invoke(*argv)
+    actual = outcome(rows, code, category, phases=0, durable=False)
+    assert compact_sorted(actual) == compact_sorted(expected), (rows, expected)
     observed, = j.take()
     write_wire(observed, case)
-    live = next(vector for vector in VECTORS if vector.id == 41)
-    live = replace(live, arguments=live_args)
-    approved = (*live.argv(account="xb"), "--correlation", "rules-live-false")
-    pair = approval(j.invoke(*approved, "--plan"))
+    assert rule_journal(j) == before
+
+
+def check_live_rule(j, case, correlation, provider, code, category, expected, *,
+                    account="xb", credential=None, document=None, check_substitutions=False, cut=None):
+    flags = case.argv(account=account)
+    selector = ("--credential", credential) if credential else ()
+    action = (*flags, *selector, "--correlation", correlation)
+    if document is not None:
+        action = ("writer-graphql", document, *action)
+    pair = approval(j.invoke(*action, "--plan"))
     j.empty()
-    j.script(None)
-    outcome(j.invoke(*approved, *pair), 1, "Unknown", phases=0)
-    sent, = j.take()
-    write_wire(sent, live)
-    outcome(j.invoke(*approved, *pair), 1, "Unknown", phases=0)
+    wrong = (*pair[:3], ("0" if pair[3][0] != "0" else "1") + pair[3][1:])
+    outcome(j.invoke(*action, *wrong), 2, "Denied", phases=0, durable=False)
     j.empty()
+
+    if check_substitutions:
+        other = RULES_OMITTED if case is RULES_FALSE else RULES_FALSE
+        for replacement, key in (
+            (other.argv(account=account), correlation),
+            (case.argv(account=account, arguments=case.arguments | {"addJSON": "[]"}), correlation),
+            (case.argv(account=account, selection="summary"), correlation),
+            (case.argv(account="xb" if account == "xl" else "xl"), correlation),
+            (flags, correlation + "-changed"),
+        ):
+            outcome(j.invoke(*replacement, "--correlation", key, *pair), 2, "Denied", phases=0, durable=False)
+            j.empty()
+        outcome(j.invoke(*case.argv(account=account, grant="rules.validate"), "--correlation", correlation, *pair),
+                2, "Invalid", phases=0, durable=False)
+        j.empty()
+        issued = j.clock
+        try:
+            for now in (issued - 1, issued + 301):
+                j.clock = now
+                outcome(j.invoke(*action, *pair), 2, "Denied", phases=0, durable=False)
+                j.empty()
+        finally:
+            j.clock = issued
+
+    assert f"social-v1-{pair[1]}-2" not in rule_journal(j)
+    before_wire = cut == "Before_Wire@1"
+    if not before_wire:
+        j.script(provider)
+    rows = j.invoke(*action, *pair, cut=cut)
+    confirmed = int(category == "Complete")
+    durable = cut is None
+    actual = outcome(rows, code, category, phases=confirmed, durable=durable)
+    receipt = {"category": category, "phase": 1, "confirmed": confirmed, "acknowledged": 0, "durable": durable}
+    assert compact_sorted(actual) == compact_sorted([receipt, *expected]), (correlation, rows, receipt, expected)
+    if before_wire:
+        j.empty()
+    else:
+        sent, = j.take(oauth=credential == "oauth1")
+        write_wire(sent, case)
+    journal = rule_journal(j)
+    for suffix in ("2", "400000001"):
+        assert journal.get(f"social-v1-{pair[1]}-{suffix}"), (correlation, suffix)
+    assert (f"social-v1-{pair[1]}-500000001" in journal) == durable, correlation
+    status = (*flags[:5], *selector, "--status", pair[1])
+    for reopen in (status, (*action, *pair)):
+        reopened = j.invoke(*reopen)
+        assert reopened == rows[:2], (correlation, reopened, rows[:2])
+        j.empty()
+        assert rule_journal(j) == journal
 
 
 def read_and_local(j):
@@ -854,7 +1009,7 @@ def exercise_full(driver, root, cert, peer, call, reply):
     for name, use in (
         ("writer-matrix", writer_matrix), ("writer-graphql", writer_graphql),
         ("irreversible", lambda j: serious_outcomes(j, reply)),
-        ("rules", rule_validation), ("read-local", read_and_local),
+        ("rules", lambda j: rule_validation(j, reply)), ("read-local", read_and_local),
         ("legacy-reader", lambda j: legacy_reader(j, reply)), ("author", author_checkpoint),
         ("stream", lambda j: stream_controls(j, reply)), ("multipart", uploads),
         ("attached", lambda j: attached(j, reply)), ("attached-oauth1", lambda j: attached_oauth1(j, reply)),

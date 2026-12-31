@@ -1,5 +1,7 @@
 package x
 
+import "core:fmt"
+
 import "core:mem"
 import "core:testing"
 import soc "../soceffects"
@@ -198,4 +200,130 @@ x_writer_rules_authority_and_article_requests :: proc(t: ^testing.T) {
 	pub, pub_ok := writer_test_input(.publish_article, `{"articleId":"a/b"}`, "postId", a)
 	pub_wire, pub_built := build_wire(pub, spec.ORIGIN, "", a)
 	testing.expect(t, pub_ok && pub_built && pub_wire.target == "/2/articles/a%2Fb/publish" && string(pub_wire.body) == "{}")
+}
+
+@(test)
+x_writer_rules_wire_crosses_flag_presence_and_body_operands :: proc(t: ^testing.T) {
+	scratch: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&scratch, context.allocator, context.allocator)
+	defer mem.dynamic_arena_destroy(&scratch)
+	a := mem.dynamic_arena_allocator(&scratch)
+
+	flags := [?]struct {args, suffix: string, validation: bool}{
+		{"", "", false},
+		{`,"deleteAll":false`, "?delete_all=false", false},
+		{`,"deleteAll":true`, "?delete_all=true", false},
+		{`,"dryRun":false`, "?dry_run=false", false},
+		{`,"dryRun":false,"deleteAll":false`, "?dry_run=false&delete_all=false", false},
+		{`,"dryRun":false,"deleteAll":true`, "?dry_run=false&delete_all=true", false},
+		{`,"dryRun":true`, "?dry_run=true", true},
+		{`,"dryRun":true,"deleteAll":false`, "?dry_run=true&delete_all=false", true},
+		{`,"dryRun":true,"deleteAll":true`, "?dry_run=true&delete_all=true", true},
+	}
+	bodies := [?]struct {args, body: string}{
+		{`"addJSON":"[]"`, `{"add":[]}`},
+		{`"deleteJSON":"{}"`, `{"delete":{}}`},
+		{`"deleteJSON":"{\"ids\":[\"2\",\"1\"]}","addJSON":"[{\"value\":\"cats\",\"tag\":\"t\",\"extra\":[false,null,2,{}]}]"`,
+		 `{"add":[{"value":"cats","tag":"t","extra":[false,null,2,{}]}],"delete":{"ids":["2","1"]}}`},
+	}
+	for flag in flags {
+		for body in bodies {
+			raw := fmt.aprintf("{%s%s}", body.args, flag.args, allocator = a)
+			target := fmt.aprintf("/2/tweets/search/stream/rules%s", flag.suffix, allocator = a)
+			live := spec.Right{41, "update_stream_rules"}
+			read := spec.Right{76, "rules.validate"}
+			right := read if flag.validation else live
+			argv := [?]string{"update_stream_rules", "--account", "writer", "--grant", right.name,
+			                  "--arguments", raw, "--select", "sent", "--plan"}
+			count := len(argv)-1 if flag.validation else len(argv)
+			cmd, parsed := parse_input(argv[:count], nil, a)
+			if !testing.expect(t, parsed, raw) {continue}
+			testing.expect_value(t, cmd.verb, .Read if flag.validation else .Plan)
+			testing.expect_value(t, cmd.primary, right)
+			wire, built := operation_wire(&cmd, spec.ORIGIN, "", a)
+			if !testing.expect(t, built, raw) {continue}
+			testing.expect_value(t, wire.method, soc.Method.POST)
+			testing.expect_value(t, wire.target, target)
+			testing.expect_value(t, string(wire.body), body.body)
+			if testing.expect_value(t, len(wire.headers), 1) {
+				testing.expect_value(t, wire.headers[0], soc.Field{"Content-Type", "application/json"})
+			}
+			_, sealed := soc.wire_digest(&wire)
+			testing.expect(t, sealed)
+			argv[4] = live.name if flag.validation else read.name
+			_, swapped := parse_input(argv[:count], nil, a)
+			testing.expect(t, !swapped, raw)
+			if flag.validation {
+				_, can_write := build_wire(cmd.operands, spec.ORIGIN, "", a)
+				testing.expect(t, !can_write, raw)
+				testing.expect_value(t, wire.limits.body, u64(1_048_576))
+				testing.expect_value(t, wire.limits.error_body, u64(16_384))
+			} else {
+				_, can_validate := rule_validation_wire(cmd.operands, read, spec.ORIGIN, a)
+				testing.expect(t, !can_validate, raw)
+			}
+		}
+	}
+}
+
+@(test)
+x_writer_rules_json_ingress_rejects_bad_operands_before_preview :: proc(t: ^testing.T) {
+	scratch: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&scratch, context.allocator, context.allocator)
+	defer mem.dynamic_arena_destroy(&scratch)
+	a := mem.dynamic_arena_allocator(&scratch)
+	argv := [?]string{"update_stream_rules", "--account", "writer", "--grant", "update_stream_rules",
+	                  "--arguments", "", "--select", "sent", "--plan"}
+
+	for raw in ([?]string{
+		`{"deleteAll":true}`, `{"addJSON":"["}`, `{"addJSON":"1"}`, `{"deleteJSON":"null"}`,
+		`{"addJSON":[]}`, `{"addJSON":"[]","deleteJSON":"false"}`,
+		`{"addJSON":"[]","dryRun":"false"}`, `{"addJSON":"[]","deleteAll":0}`,
+		`{"addJSON":"[]","unknown":false}`, `{"addJSON":"[]","addJSON":"{}"}`,
+		`{"addJSON":"[{\"value\":\"cats\",\"extra\":{\"a\":1,\"\\u0061\":2}}]"}`,
+		`{"deleteJSON":"{\"nested\":[{\"é\":1,\"e\\u0301\":2}]}"}`,
+	}) {
+		argv[6] = raw
+		_, admitted := parse_input(argv[:], nil, a)
+		testing.expect(t, !admitted, raw)
+	}
+	argv[6] = `{"addJSON":"[]"}`
+	argv[8] = "unknown"
+	_, bad_selection := parse_input(argv[:], nil, a)
+	testing.expect(t, !bad_selection)
+
+	// Native JSON intentionally retains its own optional-null ingress contract.
+	argv[8] = "sent"
+	argv[6] = `{"addJSON":null,"deleteJSON":"{\"ids\":[\"1\"]}","dryRun":null,"deleteAll":null}`
+	cmd, parsed := parse_input(argv[:], nil, a)
+	if !testing.expect(t, parsed) {return}
+	wire, built := operation_wire(&cmd, spec.ORIGIN, "", a)
+	testing.expect(t, built)
+	testing.expect_value(t, wire.target, "/2/tweets/search/stream/rules")
+	testing.expect_value(t, string(wire.body), `{"delete":{"ids":["1"]}}`)
+}
+
+@(test)
+x_writer_rules_embedded_operand_byte_bound :: proc(t: ^testing.T) {
+	scratch: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&scratch, context.allocator, context.allocator)
+	defer mem.dynamic_arena_destroy(&scratch)
+	a := mem.dynamic_arena_allocator(&scratch)
+	raw, err := make([]u8, 262_145, a)
+	if !testing.expect_value(t, err, mem.Allocator_Error.None) {return}
+	for &byte in raw {byte = ' '}
+	copy(raw, "[]")
+	o, valid := writer_test_input(.update_stream_rules, `{"addJSON":"[]"}`, "sent", a)
+	if !testing.expect(t, valid) {return}
+	args := spec.values_of(o.args)
+	index := spec.parameter_index(o.id, "addJSON")
+	args[index] = spec.Raw_JSON(string(raw[:262_144]))
+	o.args = spec.arguments(o.id, args)
+	wire, built := build_wire(o, spec.ORIGIN, "", a)
+	testing.expect(t, built)
+	testing.expect_value(t, string(wire.body), `{"add":[]}`)
+	args[index] = spec.Raw_JSON(string(raw))
+	o.args = spec.arguments(o.id, args)
+	_, over := build_wire(o, spec.ORIGIN, "", a)
+	testing.expect(t, !over)
 }

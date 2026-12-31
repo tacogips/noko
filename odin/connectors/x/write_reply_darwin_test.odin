@@ -165,3 +165,125 @@ x_writer_multipart_responses_require_observed_coordinates :: proc(t: ^testing.T)
 	receipt, output = match_write_reply(append, &response, {}, a)
 	testing.expect(t, receipt.category == .Complete && output == `{"ok":true}`)
 }
+
+@(test)
+x_writer_rules_flat_sent_is_nullable_provider_text :: proc(t: ^testing.T) {
+	scratch: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&scratch, context.allocator, context.allocator)
+	defer mem.dynamic_arena_destroy(&scratch)
+	a := mem.dynamic_arena_allocator(&scratch)
+	for args in ([?]string{`{"addJSON":"[]"}`, `{"addJSON":"[]","dryRun":true}`}) {
+		o, valid := writer_test_input(.update_stream_rules, args, "sent", a)
+		if !testing.expect(t, valid) {continue}
+		for v in ([?]struct {body, expected: string}{
+			{`{"meta":{"summary":{"created":1,"not_created":0,"deleted":0,"not_deleted":0}}}`, `{"sent":null}`},
+			{`{"meta":{"summary":{"created":1,"not_created":0,"deleted":0,"not_deleted":0},"sent":"now"}}`, `{"sent":"now"}`},
+			{`{"meta":{"summary":{},"sent":"later"}}`, `{"sent":"later"}`},
+			{`{"meta":{"summary":{},"sent":""}}`, `{"sent":""}`},
+			{`{"meta":{"summary":{},"sent":null}}`, `{"sent":null}`},
+			{`{"meta":{"summary":{},"sent":true}}`, `{"sent":null}`},
+			{`{"meta":{"summary":{},"sent":1}}`, `{"sent":null}`},
+			{`{"sent":"decoy","meta":{"summary":{}}}`, `{"sent":null}`},
+		}) {
+			response := writer_test_response(v.body)
+			receipt, projection := match_write_reply(o, &response, {}, a)
+			testing.expect_value(t, receipt.category, soc.Category.Complete)
+			// Exact equality kills the historical {"sent":true} fixture mutation.
+			testing.expect_value(t, projection, v.expected)
+			if args == `{"addJSON":"[]","dryRun":true}` {
+				page, validated, accepted := rule_validation_reply(o, {76, "rules.validate"}, &response, {}, a)
+				testing.expect(t, accepted && page.items == 1 && !page.partial)
+				testing.expect_value(t, validated, v.expected)
+			}
+		}
+	}
+}
+
+@(test)
+x_writer_rules_flat_partial_and_strict_summary :: proc(t: ^testing.T) {
+	scratch: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&scratch, context.allocator, context.allocator)
+	defer mem.dynamic_arena_destroy(&scratch)
+	a := mem.dynamic_arena_allocator(&scratch)
+	for selection in ([?]struct {fields, expected: string}{
+		{"rules,sent,pageInfo,summary,errors", `{"rules":[{"id":"2","value":"cats","tag":"t"}],"sent":"now","pageInfo":{"resultCount":1,"nextToken":null,"previousToken":"p","newestId":"2","oldestId":"1"},"summary":{"created":1,"deleted":3,"notCreated":2,"notDeleted":4},"errors":{"count":1}}`},
+		{"summary", `{"summary":{"created":1,"deleted":3,"notCreated":2,"notDeleted":4}}`},
+	}) {
+		o, valid := writer_test_input(.update_stream_rules, `{"addJSON":"[]"}`, selection.fields, a)
+		if !testing.expect(t, valid) {continue}
+		response := writer_test_response(`{"data":[{"id":"2","value":"cats","tag":"t","hidden":true}],"meta":{"summary":{"created":1,"not_created":2,"deleted":3,"not_deleted":4},"sent":"now","result_count":1,"previous_token":"p","newest_id":"2","oldest_id":"1"},"errors":[{"status":400,"detail":"private rule text"}]}`)
+		receipt, projection := match_write_reply(o, &response, {}, a)
+		testing.expect_value(t, receipt.category, soc.Category.Partial)
+		testing.expect_value(t, projection, selection.expected)
+	}
+
+	o, valid := writer_test_input(.update_stream_rules, `{"deleteJSON":"{\"ids\":[\"1\"]}"}`, "rules,summary,errors", a)
+	if !testing.expect(t, valid) {return}
+	for v in ([?]struct {body, expected: string}{
+		{`{"meta":{"summary":{"deleted":1}}}`, `{"rules":[],"summary":{"deleted":1},"errors":null}`},
+		{`{"meta":{"summary":{"created":18446744073709551615,"deleted":0,"invalid":0,"valid":2}},"errors":[]}`,
+		 `{"rules":[],"summary":{"created":18446744073709551615,"deleted":0,"invalid":0,"valid":2},"errors":null}`},
+		// Native leaves an unrelated-only summary empty. Historical Rust returned null.
+		{`{"meta":{"summary":{"unrelated":7}}}`, `{"rules":[],"summary":{},"errors":null}`},
+	}) {
+		response := writer_test_response(v.body)
+		receipt, projection := match_write_reply(o, &response, {}, a)
+		testing.expect_value(t, receipt.category, soc.Category.Complete)
+		testing.expect_value(t, projection, v.expected)
+	}
+}
+
+@(test)
+x_writer_rules_malformed_results_cannot_confirm_or_validate :: proc(t: ^testing.T) {
+	scratch: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&scratch, context.allocator, context.allocator)
+	defer mem.dynamic_arena_destroy(&scratch)
+	a := mem.dynamic_arena_allocator(&scratch)
+	live, live_ok := lower_write(`mutation {updateStreamRules(addJSON:"[]",dryRun:false){sent}}`, a)
+	read, read_ok := lower_write(`mutation {updateStreamRules(addJSON:"[]",dryRun:true){sent}}`, a)
+	if !testing.expect(t, live_ok && read_ok) {return}
+	wire, built := build_wire(live, spec.ORIGIN, "", a)
+	if !testing.expect(t, built) {return}
+	seal, sealed := soc.wire_digest(&wire)
+	if !testing.expect(t, sealed) {return}
+	reply := Write_Reply_Context{forbidden = {"fixture-protected"}}
+
+	// All invalid fields are unselected. A historical count coercion cannot confirm delivery.
+	for body in ([?]string{
+		`{}`, `{"meta":{"sent":"now"}}`, `{"meta":{"summary":[]}}`, `{"meta":{"summary":{}}`,
+		`{"meta":{"summary":{"created":"2"}}}`, `{"meta":{"summary":{"created":"bad"}}}`,
+		`{"meta":{"summary":{"created":null}}}`, `{"meta":{"summary":{"created":2.9}}}`,
+		`{"meta":{"summary":{"created":-1}}}`, `{"meta":{"summary":{"created":18446744073709551616}}}`,
+		`{"meta":{"summary":{"not_created":1,"not_created":0}}}`,
+		`{"meta":{"summary":{"created":1,"creat\u0065d":0}}}`,
+		`{"meta":{"summary":{}},"data":{}}`, `{"meta":{"summary":{}},"data":[null]}`,
+		`{"meta":{"summary":{}},"data":[{"id":2,"value":"cats"}]}`,
+		`{"meta":{"summary":{}},"data":[{"id":"..","value":"cats"}]}`,
+		`{"meta":{"summary":{}},"data":[{"id":"2","value":""}]}`,
+		`{"meta":{"summary":{}},"data":[{"id":"2","value":"cats","tag":false}]}`,
+		`{"meta":{"summary":{}},"errors":null}`, `{"meta":{"summary":{}},"errors":{"status":400}}`,
+		`{"meta":{"summary":{},"sent":"\u0066ixture-protected"}}`,
+		`{"meta":{"summary":{}},"errors":[{"detail":"fixture-protected"}]}`,
+	}) {
+		response := writer_test_response(body)
+		receipt, selected := match_bound_write(live, seal, &wire, &response, reply, a)
+		testing.expect(t, receipt == (soc.Receipt{}) && selected == "", body)
+		page, output, accepted := rule_validation_reply(read, {76, "rules.validate"}, &response, reply, a)
+		testing.expect(t, !accepted && page.items == 0 && output == "", body)
+	}
+
+	padded, err := make([]u8, 1_048_577, a)
+	if !testing.expect_value(t, err, mem.Allocator_Error.None) {return}
+	for &byte in padded {byte = ' '}
+	copy(padded, `{"meta":{"summary":{}}}`)
+	exact := soc.Response{status = 200, body = padded[:1_048_576]}
+	receipt, selected := match_bound_write(live, seal, &wire, &exact, reply, a)
+	testing.expect(t, receipt.category == .Complete && selected == `{"updateStreamRules":{"sent":null}}`)
+	page, _, accepted := rule_validation_reply(read, {76, "rules.validate"}, &exact, reply, a)
+	testing.expect(t, accepted && page.items == 1)
+	over := soc.Response{status = 200, body = padded}
+	receipt, selected = match_bound_write(live, seal, &wire, &over, reply, a)
+	testing.expect(t, receipt == (soc.Receipt{}) && selected == "")
+	page, selected, accepted = rule_validation_reply(read, {76, "rules.validate"}, &over, reply, a)
+	testing.expect(t, !accepted && page.items == 0 && selected == "")
+}
