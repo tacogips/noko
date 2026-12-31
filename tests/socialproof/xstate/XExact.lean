@@ -25,7 +25,7 @@ theorem lookup_reserves (context metadata body : Nat) (nonempty : Bool)
     split at h
     · contradiction
     · rename_i room
-      cases h
+      rw [← Option.some.inj h]
       constructor
       · have hspace := Nat.min_le_right postsCap (outputCap - (context + 64 + metadata + 4096))
         omega
