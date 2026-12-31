@@ -26,6 +26,10 @@ Decision_IO :: struct {
  revoked: proc(i32) -> bool,
  close_fd: proc(i32) -> bool,
  publish: proc(string, rawptr, proc(rawptr) -> (u64, bool)) -> bool,
+ pipe_identity: proc(i32) -> (Decision_Pipe, bool),
+ secure_pipe: proc(i32, bool) -> bool,
+ read_public_stdin: proc(rawptr, []u8, u64) -> (int, Read_Status),
+ read_credential: proc(i32, []u8, rawptr, proc(rawptr) -> bool, proc(rawptr) -> u64, u64) -> (int, bool),
 }
 
 @(private)
@@ -34,6 +38,10 @@ Decision_Live :: struct {
  deadline: policy.Deadline_Sample,
  fd: i32,
  cause: policy.Stop_Cause,
+ public: bool,
+ credential_fd: i32,
+ credential_pipe, revoke_pipe: Decision_Pipe,
+ credential_status: httpturns.Decision_Credential_Status,
 }
 
 @(private)
@@ -50,7 +58,9 @@ decision_clock :: proc(ctx: rawptr) -> u64 {
 @(private)
 decision_revoked :: proc(ctx: rawptr) -> bool {
  s := (^Decision_Live)(ctx)
- return s.fd >= 0 && s.host.decision_io.revoked(s.fd)
+ if s.fd < 0 { return false }
+ if s.public && !decision_pipe_matches(s, s.fd, s.revoke_pipe) { return true }
+ return s.host.decision_io.revoked(s.fd)
 }
 
 @(private)
@@ -58,6 +68,12 @@ decision_cleanup :: proc(ctx: rawptr) -> bool {
  s := (^Decision_Live)(ctx)
  if s.fd < 0 { return true }
  fd := s.fd
+ if s.public {
+  // Keep revocation sticky after the descriptor is closed. Never close a
+  // replacement that the invocation did not acquire.
+  if s.deadline.budget_ms != 0 { _, _ = decision_poll(s) }
+  if !decision_pipe_matches(s, fd, s.revoke_pipe) { s.fd = -1; return false }
+ }
  s.fd = -1
  return s.host.decision_io.close_fd(fd)
 }
@@ -95,23 +111,30 @@ decision_stop_exit :: proc(host: Host, stop: policy.Stop_Cause) -> int {
 }
 
 @(private)
-execute_decision :: proc(args: []string, host: Host, a: mem.Allocator) -> int {
+execute_decision :: proc(args: []string, host: Host, a: mem.Allocator, mode := policy.Decision_Mode.Loopback) -> int {
  target_buf: [2][80]u8
- options, status := parse_decision_args(args, &target_buf)
+ options, status := parse_decision_args(args, &target_buf, mode)
  switch status {
  case .Execute:
  case .Help:
-  return 0 if host.write != nil && host.write(host.ctx, .Out, DECISION_HELP) else 1
+  help := PUBLIC_DECISION_HELP if mode == .Public else DECISION_HELP
+  return 0 if host.write != nil && host.write(host.ctx, .Out, help) else 1
  case .Invalid: return decision_diagnostic(host, 2, "noko: invalid decision arguments\n")
- case .Consent: return decision_diagnostic(host, 3, "noko: --authorize-decision is required\n")
+ case .Consent:
+  message := "noko: --authorize-public-decision is required\n" if mode == .Public else "noko: --authorize-decision is required\n"
+  return decision_diagnostic(host, 3, message)
  case .Denied: return decision_diagnostic(host, 3, "noko: decision authority mismatch\n")
  case .Unknown_Provider: return decision_diagnostic(host, 2, "noko: unknown decision provider\n")
  case .Unsupported: return decision_diagnostic(host, 2, "noko: unsupported decision destination\n")
+ }
+ if mode == .Public && !httpturns.public_decision_installed() {
+  return decision_diagnostic(host, 1, "noko: public decision transport unavailable\n")
  }
  if host.now_ms == nil || host.cancel.requested == nil || host.arm == nil || host.disarm == nil ||
     host.stdin_is_terminal == nil || host.read_stdin == nil || host.decision_io.publish == nil {
   return decision_diagnostic(host, 1, "noko: decision controls unavailable\n")
  }
+ if mode == .Public { return execute_public_decision(options, host, a) }
  if options.fd >= 0 &&
     (host.decision_io.valid_fd == nil || host.decision_io.revoked == nil || host.decision_io.close_fd == nil ||
      !host.decision_io.valid_fd(options.fd)) {
@@ -123,6 +146,14 @@ execute_decision :: proc(args: []string, host: Host, a: mem.Allocator) -> int {
  if host.stdin_is_terminal(host.ctx) { return decision_diagnostic(host, 2, "noko: decision stdin is a terminal\n") }
  if !host.arm(host.ctx) { return decision_diagnostic(host, 1, "noko: decision controls unavailable\n") }
  defer host.disarm(host.ctx)
+ return run_bound_decision(options, &live, {}, a)
+}
+
+// live, authority, control, source, grant and run each keep their original
+// address through the synchronous exchange and publication.
+@(private)
+run_bound_decision :: proc(options: Decision_Args, live: ^Decision_Live, authority: policy.Public_Decision_Authority, a: mem.Allocator) -> int {
+ host := live.host^
  start := host.now_ms(host.ctx)
  if start > max(u64) - options.budget { return decision_stop_exit(host, .Timeout) }
  expiry := start + options.budget
@@ -134,12 +165,19 @@ execute_decision :: proc(args: []string, host: Host, a: mem.Allocator) -> int {
  ticket := policy.Ticket{attempt, 1}
  control := policy.Control{ticket = ticket}
  source := policy.Decision_Source{
-  clock = {ctx = &live, now_ms = decision_clock}, cancel = {ctx = &live, requested = decision_cancelled},
-  revoke = {ctx = &live, requested = decision_revoked}, cleanup_ctx = &live, cleanup = decision_cleanup,
+  clock = {ctx = live, now_ms = decision_clock}, cancel = {ctx = live, requested = decision_cancelled},
+  revoke = {ctx = live, requested = decision_revoked}, cleanup_ctx = live, cleanup = decision_cleanup,
+ }
+ if live.public {
+  source.clock.now_ms = public_decision_clock
+  source.cancel.requested = public_decision_cancelled
+  source.revoke.requested = public_decision_revoked
+  if _, ok := decision_poll(live); !ok { return decision_stop_exit(host, live.cause) }
  }
  grant_binding := policy.Decision_Binding{
   destination = options.grant, ticket = ticket, workspace_id = options.workspace,
   start_ms = start, expiry_ms = expiry, control = &control, source = &source, digest = options.digest,
+  public_authority = authority,
  }
  limits := policy.Limits{deadline_ms = options.budget, stream_bytes = 1048576,
                          result_bytes = 65536, events = 4096}
@@ -156,9 +194,11 @@ execute_decision :: proc(args: []string, host: Host, a: mem.Allocator) -> int {
  }
  count := 0
  for {
-  if _, ok := decision_poll(&live); !ok { return decision_stop_exit(host, live.cause) }
-  n, read := host.read_stdin(host.ctx, body[count:], expiry)
-  if _, ok := decision_poll(&live); !ok { return decision_stop_exit(host, live.cause) }
+  if _, ok := decision_poll(live); !ok { return decision_stop_exit(host, live.cause) }
+  reader, reader_ctx := host.read_stdin, host.ctx
+  if live.public { reader, reader_ctx = host.decision_io.read_public_stdin, live }
+  n, read := reader(reader_ctx, body[count:], expiry)
+  if _, ok := decision_poll(live); !ok { return decision_stop_exit(host, live.cause) }
   if read == .Eof { break }
   if read == .Again { continue }
   if read != .Data || n <= 0 || n > len(body) - count {
@@ -182,15 +222,48 @@ execute_decision :: proc(args: []string, host: Host, a: mem.Allocator) -> int {
  l.permit.exact_size = u64(count)
  w.permit.exact_size = u64(count)
  request := policy.Decision_Request{binding = binding, size = u64(count)}
- route, reason := policy.resolve_decision(request, p, l, w, limits)
+ route: policy.Decision_Route
+ reason: policy.Decision_Reason
+ if live.public {
+  route, reason = policy.resolve_public_decision(request, p, l, w, limits, authority)
+ } else {
+  route, reason = policy.resolve_decision(request, p, l, w, limits)
+ }
  if reason != .None { return decision_diagnostic(host, 3, "noko: decision authority mismatch\n") }
  grant: policy.Decision_Grant
  run: policy.Decision_Run
- if policy.decision_issue(&grant, route) != .Ok { return decision_diagnostic(host, 3, "noko: decision authority mismatch\n") }
- answer, report := httpturns.decision_run(&grant, &run, route, body[:count], a)
+ issued: policy.Grant_Result
+ if live.public {
+  issued = policy.decision_issue_public(&grant, route, authority)
+ } else {
+  issued = policy.decision_issue(&grant, route)
+ }
+ if issued != .Ok { return decision_diagnostic(host, 3, "noko: decision authority mismatch\n") }
+ answer: httpturns.Decision_Result
+ report: httpturns.Decision_Report
+ if live.public {
+  reader := httpturns.Decision_Credential_Reader{ctx = live, read = read_public_decision_credential}
+  answer, report = httpturns.decision_run_public(&grant, &run, route, body[:count], authority, reader, a)
+ } else {
+  answer, report = httpturns.decision_run(&grant, &run, route, body[:count], a)
+ }
  defer httpturns.decision_result_destroy(&answer)
+ if live.public {
+  if _, ok := decision_poll(live); !ok { return decision_stop_exit(host, live.cause) }
+  report.refusal_len = 0
+  if live.credential_status == .Io {
+   return decision_diagnostic(host, 1, "noko: decision credential unreadable or invalid\n")
+  }
+  if live.credential_status == .Cleanup {
+   return decision_diagnostic(host, 1, "noko: decision cleanup failed\n")
+  }
+ }
  if report.error != .None { return report_decision_error(host, report) }
- if !host.decision_io.publish(string(answer.line), &live, decision_poll) {
+ if live.public && (report.receipt.verdict != .Ok || live.credential_status != .Ok ||
+    live.credential_fd >= 0 || live.fd >= 0 || len(answer.line) == 0 || answer.line[len(answer.line)-1] != '\n') {
+  return decision_diagnostic(host, 1, "noko: invalid decision settlement\n")
+ }
+ if !host.decision_io.publish(string(answer.line), live, decision_poll) {
   if live.cause != .None { return decision_stop_exit(host, live.cause) }
   return decision_diagnostic(host, 1, "noko: writing decision result failed\n")
  }

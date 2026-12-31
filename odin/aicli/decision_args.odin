@@ -10,6 +10,7 @@ import "../providers"
 Decision_Arg :: enum {
  Authorize, Stdin, Loopback, Provider, Grant_Provider, Model, Grant_Model,
  Route, Grant_Route, Endpoint, Grant_Endpoint, Workspace, Generation, Digest, Deadline, Revoke,
+ Authorize_Public, Credential, Grant_Credential,
 }
 
 @(private, rodata)
@@ -30,6 +31,9 @@ DECISION_OPTIONS := [Decision_Arg]cliargs.Option_Spec{
  .Digest = {long = "grant-sha256", arity = .Value},
  .Deadline = {long = "deadline-ms", arity = .Value},
  .Revoke = {long = "revoke-fd", arity = .Value},
+ .Authorize_Public = {long = "authorize-public-decision", arity = .Flag},
+ .Credential = {long = "credential-fd", arity = .Value},
+ .Grant_Credential = {long = "grant-credential-fd", arity = .Value},
 }
 
 @(private)
@@ -37,8 +41,11 @@ Decision_Args :: struct {
  request, grant: policy.Decision_Destination,
  workspace, generation, budget: u64,
  digest: [32]u8,
- fd: i32,
+ fd, credential_fd: i32,
 }
+
+@(private)
+PUBLIC_DECISION_DEADLINE_MS :: 60000
 
 @(private)
 Decision_Syntax :: enum { Invalid, Execute, Help, Consent, Denied, Unknown_Provider, Unsupported }
@@ -96,7 +103,7 @@ decision_operation :: proc(name: string) -> policy.Decision_Operation {
 // The target buffer lives through execution. Both targets are independently
 // derived, and both must match the catalog selection before any input read.
 @(private)
-parse_decision_args :: proc(args: []string, target_buf: ^[2][80]u8) -> (Decision_Args, Decision_Syntax) {
+parse_decision_args :: proc(args: []string, target_buf: ^[2][80]u8, mode := policy.Decision_Mode.Loopback) -> (Decision_Args, Decision_Syntax) {
  if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") { return {}, .Help }
  for arg in args { if arg == "--" || arg == "--help" || arg == "-h" { return {}, .Invalid } }
  items: [len(DECISION_OPTIONS)]cliargs.Item
@@ -109,9 +116,16 @@ parse_decision_args :: proc(args: []string, target_buf: ^[2][80]u8) -> (Decision
   values[opt] = it.value
   present += {opt}
  }
- if .Authorize not_in present { return {}, .Consent }
  required := bit_set[Decision_Arg]{.Stdin, .Provider, .Grant_Provider, .Model, .Grant_Model, .Route,
                                  .Grant_Route, .Endpoint, .Grant_Endpoint, .Workspace, .Generation, .Digest}
+ if mode == .Public {
+  if present & {.Authorize, .Loopback} != {} { return {}, .Invalid }
+  if .Authorize_Public not_in present { return {}, .Consent }
+  required += {.Credential, .Grant_Credential}
+ } else {
+  if present & {.Authorize_Public, .Credential, .Grant_Credential} != {} { return {}, .Invalid }
+  if .Authorize not_in present { return {}, .Consent }
+ }
  if required - present != {} { return {}, .Invalid }
  engine, driver := decision_engine(values[.Provider])
  grant_engine, grant_driver := decision_engine(values[.Grant_Provider])
@@ -120,10 +134,17 @@ parse_decision_args :: proc(args: []string, target_buf: ^[2][80]u8) -> (Decision
  path, suffix := policy.decision_paths(engine, operation)
  grant_path, grant_suffix := policy.decision_paths(grant_engine, grant_operation)
  if suffix == "" || grant_suffix == "" { return {}, .Unsupported }
- if .Loopback not_in present { return {}, .Unsupported }
- if !httpturns.loopback_base_valid(values[.Endpoint], path) ||
-    !httpturns.loopback_base_valid(values[.Grant_Endpoint], grant_path) ||
-    !providers.valid_model(values[.Model]) || !providers.valid_model(values[.Grant_Model]) ||
+ if mode == .Public {
+  if values[.Provider] != providers.driver_id(driver) || values[.Grant_Provider] != providers.driver_id(grant_driver) ||
+     !public_decision_base(engine, values[.Endpoint]) || !public_decision_base(grant_engine, values[.Grant_Endpoint]) {
+   return {}, .Invalid
+  }
+ } else {
+  if .Loopback not_in present { return {}, .Unsupported }
+  if !httpturns.loopback_base_valid(values[.Endpoint], path) ||
+     !httpturns.loopback_base_valid(values[.Grant_Endpoint], grant_path) { return {}, .Invalid }
+ }
+ if !providers.valid_model(values[.Model]) || !providers.valid_model(values[.Grant_Model]) ||
     !policy.decision_model_valid(values[.Model]) || !policy.decision_model_valid(values[.Grant_Model]) {
   return {}, .Invalid
  }
@@ -131,17 +152,26 @@ parse_decision_args :: proc(args: []string, target_buf: ^[2][80]u8) -> (Decision
  generation, gok := positive_u64(values[.Generation])
  digest, dok := decision_digest_arg(values[.Digest])
  if !wok || !gok || !dok { return {}, .Invalid }
- budget := u64(DEFAULT_DEADLINE_MS)
+ ceiling := u64(PUBLIC_DECISION_DEADLINE_MS) if mode == .Public else u64(policy.TURN_DEADLINE_MS)
+ budget := u64(PUBLIC_DECISION_DEADLINE_MS) if mode == .Public else u64(DEFAULT_DEADLINE_MS)
  if .Deadline in present {
   ok: bool
   budget, ok = parse_deadline(values[.Deadline])
-  if !ok || budget > policy.TURN_DEADLINE_MS { return {}, .Invalid }
+  if !ok || budget > ceiling { return {}, .Invalid }
  }
  fd: i32 = -1
  if .Revoke in present {
   ok: bool
   fd, ok = parse_fd(values[.Revoke])
   if !ok { return {}, .Invalid }
+ }
+ credential_fd: i32 = -1
+ if mode == .Public {
+  credential, valid := parse_fd(values[.Credential])
+  granted, grant_valid := parse_fd(values[.Grant_Credential])
+  if !valid || !grant_valid || credential == fd { return {}, .Invalid }
+  if credential != granted { return {}, .Denied }
+  credential_fd = credential
  }
  records := [1]providers.Decision_Service{{
   enabled = true, id = providers.driver_id(grant_driver), driver = grant_driver,
@@ -154,14 +184,25 @@ parse_decision_args :: proc(args: []string, target_buf: ^[2][80]u8) -> (Decision
  m := copy(target_buf[1][:], values[.Grant_Endpoint])
  m += copy(target_buf[1][m:], grant_suffix)
  request := policy.Decision_Destination{
-  engine = engine, operation = operation, mode = .Loopback, family = policy.Decision_Family(service.family),
+  engine = engine, operation = operation, mode = mode, family = policy.Decision_Family(service.family),
   service = service.id, model = values[.Model], base = values[.Endpoint],
   target = string(target_buf[0][:n]), revision = service.revision,
  }
  grant := policy.Decision_Destination{
-  engine = grant_engine, operation = grant_operation, mode = .Loopback, family = policy.Decision_Family(service.family),
+  engine = grant_engine, operation = grant_operation, mode = mode, family = policy.Decision_Family(service.family),
   service = records[0].id, model = records[0].model, base = records[0].base,
   target = string(target_buf[1][:m]), revision = records[0].revision,
  }
- return {request, grant, workspace, generation, budget, digest, fd}, .Execute
+ if request != grant { return {}, .Denied }
+ return {request, grant, workspace, generation, budget, digest, fd, credential_fd}, .Execute
+}
+
+@(private)
+public_decision_base :: proc(engine: policy.Decision_Provider, base: string) -> bool {
+ switch engine {
+ case .OpenRouter: return base == "https://openrouter.ai/api"
+ case .TypeSafe: return base == "https://api.typesafe.ai/v1"
+ case .Unspecified: return false
+ }
+ return false
 }

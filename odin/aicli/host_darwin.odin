@@ -204,7 +204,7 @@ host_read_stdin :: proc(ctx: rawptr, buf: []u8, deadline_ms: u64) -> (n: int, st
 }
 
 @(private)
-read_stdin_with_poll :: proc(ctx: rawptr, fd: c.int, buf: []u8, deadline_ms: u64, poll_fn: proc "c" (^Pollfd, c.uint, c.int) -> c.int) -> (n: int, status: Read_Status) {
+read_stdin_with_poll :: proc(ctx: rawptr, fd: c.int, buf: []u8, deadline_ms: u64, poll_fn: proc "c" (^Pollfd, c.uint, c.int) -> c.int, decision: ^Decision_Live = nil) -> (n: int, status: Read_Status) {
 	if len(buf) == 0 {
 		return 0, .Failed
 	}
@@ -212,11 +212,22 @@ read_stdin_with_poll :: proc(ctx: rawptr, fd: c.int, buf: []u8, deadline_ms: u64
 	if flags < 0 || posix.fcntl(posix.FD(fd), .SETFL, flags | O_NONBLOCK) < 0 {
 		return 0, .Failed
 	}
-	defer _ = posix.fcntl(posix.FD(fd), .SETFL, flags)
+	nread, status_read := read_stdin_once(ctx, fd, buf, deadline_ms, poll_fn, decision)
+	if posix.fcntl(posix.FD(fd), .SETFL, flags) < 0 && decision != nil {
+		return 0, .Failed
+	}
+	return nread, status_read
+}
+
+@(private)
+read_stdin_once :: proc(ctx: rawptr, fd: c.int, buf: []u8, deadline_ms: u64, poll_fn: proc "c" (^Pollfd, c.uint, c.int) -> c.int, decision: ^Decision_Live) -> (n: int, status: Read_Status) {
+	if decision != nil {
+		if _, live := decision_poll(decision); !live { return 0, .Again }
+	}
 	if host_cancel_requested(ctx) { return 0, .Again }
 	now := host_now_ms(ctx)
-	wait_ms, live := stdin_poll_wait(deadline_ms, now)
-	if !live { return 0, .Again }
+	wait_ms, within_budget := stdin_poll_wait(deadline_ms, now)
+	if !within_budget { return 0, .Again }
 	pfd := Pollfd{fd = fd, events = POLLIN}
 	ready := poll_fn(&pfd, 1, c.int(min(wait_ms, 1000)))
 	if ready < 0 {
@@ -235,6 +246,9 @@ read_stdin_with_poll :: proc(ctx: rawptr, fd: c.int, buf: []u8, deadline_ms: u64
 	}
 	if host_cancel_requested(ctx) || host_now_ms(ctx) >= deadline_ms {
 		return 0, .Again
+	}
+	if decision != nil {
+		if _, live := decision_poll(decision); !live { return 0, .Again }
 	}
 	got := c_read(fd, raw_data(buf), uint(len(buf)))
 	if got > 0 {
@@ -530,7 +544,9 @@ process_main :: proc(argv: []string) -> int {
 		validate_http     = host_validate_http,
 		run_http          = host_run_http,
 		decision_io      = {valid_fd = decision_valid_fd, revoked = decision_fd_revoked,
-		                    close_fd = c_close_fd, publish = publish_decision},
+		                    close_fd = c_close_fd, publish = publish_decision,
+		                    pipe_identity = darwin_decision_pipe, secure_pipe = darwin_secure_decision_pipe,
+		                    read_public_stdin = darwin_read_decision_stdin, read_credential = httpturns.read_credential},
 	}
 	return execute(args, host, context.allocator)
 }

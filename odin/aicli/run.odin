@@ -269,8 +269,11 @@ answer_report :: proc(host: Host, m: ^Machine, route: adapter.Route, outcome: ad
 }
 
 execute :: proc(args: []string, host: Host, a: mem.Allocator) -> int {
-	if len(args) >= 2 && args[0] == "ai" && args[1] == "decide" {
-		return execute_decision(args[2:], host, a)
+	if len(args) >= 2 && args[0] == "ai" {
+		switch args[1] {
+		case "decide": return execute_decision(args[2:], host, a)
+		case "decide-public": return execute_decision(args[2:], host, a, .Public)
+		}
 	}
 	m := machine_init()
 	items: [RUN_ITEMS]cliargs.Item
