@@ -155,17 +155,28 @@ wrike_view_valid :: proc(view: Wrike_View) -> bool {
 @(private)
 wrike_fields_valid :: proc(fields: string) -> bool {
 	depth := 0
+	in_string, escaped, comment: bool
 	for byte in transmute([]u8)fields {
+		if comment {
+			comment = byte != '\n' && byte != '\r'
+			continue
+		}
+		if in_string {
+			if escaped {escaped = false; continue}
+			if byte == '\\' {escaped = true}
+			if byte == '"' {in_string = false}
+			continue
+		}
 		switch byte {
+		case '#': comment = true
+		case '"': in_string = true
 		case '{': depth += 1
 		case '}':
 			if depth == 0 {return false}
 			depth -= 1
-		case ' ', '\t', '\n', '\r', ',', ':', '_', 'a'..='z', 'A'..='Z', '0'..='9':
-		case: return false
 		}
 	}
-	return depth == 0
+	return depth == 0 && !in_string && !comment
 }
 
 wrike_node :: proc(plan: ^Plan, index: Node_Index) -> (Wrike_View, bool) {

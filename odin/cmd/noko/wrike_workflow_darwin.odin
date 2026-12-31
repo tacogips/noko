@@ -158,7 +158,10 @@ wrike_workflow_run :: proc(dispatch: ^rh.Native_Dispatch, out: []u8,
 	if spec.get(view.operation).role == .Reader {
 		data, result := rh.native_wrike_read(&host.env, view, grant, a)
 		defer if len(data) > 0 {mem.zero_explicit(raw_data(data), len(data))}
-		if result != .Ok {return 0, result}
+		if result != .Ok {
+			if result != .Lost && !dispatch.active(dispatch.live_ctx) {return 0, .Stopped}
+			return 0, result
+		}
 		if len(data) == 0 || len(data) > limit || !wrike.active(&host.env) || !wrike_close_host(&host) {
 			return 0, .Lost if view.operation == .Attachments_Download else .Failed
 		}
