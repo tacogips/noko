@@ -303,7 +303,8 @@ def cli_probe(noko, root, invoke, seen, reply):
         }}],
         "steps": [{"id": "change", "nodeId": "pause"}], "transitions": [],
     }))
-    cli("workflow", "register", str(definition), "--output", "json")
+    # Registration resolves components beneath the command's working directory.
+    cli("workflow", "register", definition.name, "--output", "json")
     token = json.loads(cli("workflow", "catalog", "show", "tiktok-status-only"))["snapshot"]
     command = ("connector", "tiktok-business", "campaigns", "status", "update",
                "--account", "bw", "--grant", "campaigns.status.update", "--plan",
