@@ -323,6 +323,9 @@ when #config(NOKO_WORK_HOST_TEST, false) {
 		testing.expect(t, !task_run_host_try_join(&host))
 		release_work(&hold)
 		task_run_host_join(&host)
+		testing.expect(t, host.worker == nil && host.heartbeat == nil &&
+			host.worker_done && host.heartbeat_done && tc.custody_drained(&host.custody),
+			"Work close did not join both workers after the queued ticket drained")
 		first_result := task_run_job_wait(&host, first)
 		second_result := task_run_job_wait(&host, second)
 		testing.expect(t, first_result.code == tc.EXIT_SUSPENDED, first_result.message)
