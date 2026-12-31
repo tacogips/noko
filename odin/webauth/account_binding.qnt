@@ -161,19 +161,19 @@ module account_binding {
     liveSubject.enabled,
   }
 
-  pure def changedSubjectFrom(baseline: Subject, field: str): Subject =
-    if (field == "uuid") baseline.with("uuid", "V")
-    else if (field == "credential") baseline.with("credential", "L")
-    else if (field == "algorithm") baseline.with("algorithm", "Ed25519")
+  pure def changedSubjectFrom(baseline: Subject, affectedField: str): Subject =
+    if (affectedField == "uuid") baseline.with("uuid", "V")
+    else if (affectedField == "credential") baseline.with("credential", "L")
+    else if (affectedField == "algorithm") baseline.with("algorithm", "Ed25519")
     // The sampled key differs from the durable key even after a commit stores L.
-    else if (field == "key_bytes") baseline.with("keyBytes", if (baseline.keyBytes == "L") "K" else "L")
-    else if (field == "key_length") baseline.with("keyLength", "different")
-    else if (field == "backup") baseline.with("backup", "ineligible")
-    else if (field == "disabled") baseline.with("enabled", false)
-    else if (field == "missing") noSubject
-    else if (field == "counter_zero") baseline.with("counter", 0)
-    else if (field == "counter_one") baseline.with("counter", 1)
-    else if (field == "counter_two") baseline.with("counter", 2)
+    else if (affectedField == "key_bytes") baseline.with("keyBytes", if (baseline.keyBytes == "L") "K" else "L")
+    else if (affectedField == "key_length") baseline.with("keyLength", "different")
+    else if (affectedField == "backup") baseline.with("backup", "ineligible")
+    else if (affectedField == "disabled") baseline.with("enabled", false)
+    else if (affectedField == "missing") noSubject
+    else if (affectedField == "counter_zero") baseline.with("counter", 0)
+    else if (affectedField == "counter_one") baseline.with("counter", 1)
+    else if (affectedField == "counter_two") baseline.with("counter", 2)
     else baseline
 
   pure def unchanged(p: State, outcome: str): Change =
@@ -342,12 +342,12 @@ module account_binding {
         if (uncertain) "insertion_debt" else "row_inserted", facts)
     }
 
-  pure def leaseVariant(carried: Lease, difference: str): Lease =
-    if (difference == "slot") carried.with("slotId", if (carried.slotId == 2) 1 else 2)
-    else if (difference == "generation") carried.with("generation", if (carried.generation == 2) 1 else 2)
-    else if (difference == "ticket") carried.with("ticket", "retired")
-    else if (difference == "incarnation") carried.with("incarnation", if (carried.incarnation == 2) 1 else 2)
-    else if (difference == "missing") noLease
+  pure def leaseVariant(carried: Lease, observedDifference: str): Lease =
+    if (observedDifference == "slot") carried.with("slotId", if (carried.slotId == 2) 1 else 2)
+    else if (observedDifference == "generation") carried.with("generation", if (carried.generation == 2) 1 else 2)
+    else if (observedDifference == "ticket") carried.with("ticket", "retired")
+    else if (observedDifference == "incarnation") carried.with("incarnation", if (carried.incarnation == 2) 1 else 2)
+    else if (observedDifference == "missing") noLease
     else carried
 
   pure def deliveryInput(binding: Slot, carried: Lease, delivery: str, clock: str, fence: str): Input =
@@ -581,16 +581,16 @@ module account_binding {
     applyInput(deleteInput(hash, deletion), mutation),
   }
 
-  action sampleSubject(field: str): bool =
-    applyInput(noInput.with("op", "subjectChanged").with("rawClass", field), "none")
+  action sampleSubject(affectedField: str): bool =
+    applyInput(noInput.with("op", "subjectChanged").with("rawClass", affectedField), "none")
 
   action revokeEnrolled: bool = all {
     s.registered,
     applyInput(noInput.with("op", "revokeEnrolled").with("rawClass", "L"), "none"),
   }
 
-  action sampleInvite(field: str): bool =
-    applyInput(noInput.with("op", "inviteChanged").with("rawClass", field), "none")
+  action sampleInvite(affectedField: str): bool =
+    applyInput(noInput.with("op", "inviteChanged").with("rawClass", affectedField), "none")
 
   action sampleOwner(op: str, pins: str): bool =
     applyInput(noInput.with("op", op).with("rawClass", pins)
@@ -734,8 +734,8 @@ module account_binding {
       deliver(s.slot.lease, delivery, "before", "acquired")
     },
     {
-      nondet difference = leaseChanges.exclude(Set("exact")).oneOf()
-      deliver(leaseVariant(s.slot.lease, difference), "complete", "before", "acquired")
+      nondet observedDifference = leaseChanges.exclude(Set("exact")).oneOf()
+      deliver(leaseVariant(s.slot.lease, observedDifference), "complete", "before", "acquired")
     },
     {
       nondet clock = times.exclude(Set("before")).oneOf()
@@ -775,8 +775,8 @@ module account_binding {
     s.slot.phase != "empty",
     any {
       {
-        nondet difference = leaseChanges.oneOf()
-        probeEligibility(leaseVariant(s.slot.lease, difference), "before", "acquired", "acquired", "none")
+        nondet observedDifference = leaseChanges.oneOf()
+        probeEligibility(leaseVariant(s.slot.lease, observedDifference), "before", "acquired", "acquired", "none")
       },
       {
         nondet clock = times.exclude(Set("before")).oneOf()
@@ -813,13 +813,13 @@ module account_binding {
 
   action externalStep: bool = any {
     {
-      nondet field = subjectChanges.oneOf()
-      sampleSubject(field)
+      nondet affectedField = subjectChanges.oneOf()
+      sampleSubject(affectedField)
     },
     revokeEnrolled,
     {
-      nondet field = inviteChanges.oneOf()
-      sampleInvite(field)
+      nondet affectedField = inviteChanges.oneOf()
+      sampleInvite(affectedField)
     },
     ownerStep,
   }
