@@ -78,6 +78,8 @@ Stage_Tree_Fixture :: struct {
 	path: string,
 	workspace, owner: Workspace,
 	box: posix.FD,
+	box_id: dd.Root_ID,
+	creation: Stage_Creation,
 	pin: dd.Bundle_Pin,
 	manifest: [4096]u8,
 	manifest_size: int,
@@ -113,7 +115,7 @@ stage_tree_fixture_make :: proc(t: ^testing.T, f: ^Stage_Tree_Fixture, defect :=
 	box, created := create_dir(f.workspace.directory.fd, pin_name("stage-", f.pin.generation, &name), &id)
 	if !testing.expect_value(t, created, dd.Error.None) do return false
 	f.box = box.fd
-	creation: Stage_Creation
+	f.box_id = id
 	cleanup: dd.Error
 	dirs: [dd.BUNDLE_MEMBER_COUNT+1]posix.FD
 	for &fd in dirs do fd = -1
@@ -123,7 +125,7 @@ stage_tree_fixture_make :: proc(t: ^testing.T, f: ^Stage_Tree_Fixture, defect :=
 		}
 	}
 	err: dd.Error
-	dirs[0], err = stage_create_directory(box.fd, dd.BUNDLE_NAME, id.device, &creation, 0, &cleanup)
+	dirs[0], err = stage_create_directory(box.fd, dd.BUNDLE_NAME, id.device, &f.creation, 0, &cleanup)
 	if !testing.expect(t, err == .None && cleanup == .None) do return false
 
 	bundle := dd.Bundle{version = "1.2.3", build_number = 45, build_digest = {0 = 1}, members = BUNDLE_LAYOUT}
@@ -139,14 +141,14 @@ stage_tree_fixture_make :: proc(t: ^testing.T, f: ^Stage_Tree_Fixture, defect :=
 	for part, i in install_layout {
 		dir := dirs[part.parent+1]
 		if part.kind == .Directory {
-			dirs[i+1], err = stage_create_directory(dir, part.name, id.device, &creation, i+1, &cleanup)
+			dirs[i+1], err = stage_create_directory(dir, part.name, id.device, &f.creation, i+1, &cleanup)
 		} else {
 			bytes := mem.slice_to_bytes(image[:])
 			if part.kind == .Plist do bytes = plist
 			if part.kind == .Icon do bytes = icon
 			bundle.members[i].length = u64(len(bytes))
 			bundle.members[i].digest = hash_bytes(bytes)
-			err = stage_write_member(dir, part.name, id.device, bundle.members[i].mode, bytes, &creation, i+1, &cleanup)
+			err = stage_write_member(dir, part.name, id.device, bundle.members[i].mode, bytes, &f.creation, i+1, &cleanup)
 		}
 		if !testing.expect(t, err == .None && cleanup == .None) do return false
 	}
@@ -169,7 +171,7 @@ stage_tree_fixture_make :: proc(t: ^testing.T, f: ^Stage_Tree_Fixture, defect :=
 			// The passive staged reader accepts absent evidence only for
 			// nodes with the existing absent stamp. Source admission is separate.
 		case:
-			err = stage_seal_metadata(&f.workspace, box.fd, dd.BUNDLE_NAME, f.pin, creation, &cleanup)
+			err = stage_seal_metadata(&f.workspace, box.fd, dd.BUNDLE_NAME, f.pin, f.creation, &cleanup)
 		}
 	}
 	return testing.expect(t, err == .None && cleanup == .None)
@@ -184,6 +186,27 @@ stage_tree_fixture_destroy :: proc(t: ^testing.T, f: ^Stage_Tree_Fixture) {
 		testing.expect_value(t, os.remove_all(f.path), nil)
 		delete(f.path)
 	}
+}
+
+@(private = "file")
+stage_tree_first_stamped_node :: proc(creation: ^Stage_Creation) -> int {
+	// Use the producer's creation observations before any reader runs.
+	for node, i in creation.nodes {
+		if node.stamp != METADATA_ABSENT do return i
+	}
+	return -1
+}
+
+@(private = "file")
+stage_tree_expect_no_evidence :: proc(t: ^testing.T, f: ^Stage_Tree_Fixture) -> bool {
+	name: [64]u8
+	leaf := pin_name("stage-metadata-", f.pin.generation, &name)
+	st: posix.stat_t
+	status := posix.fstatat(f.owner.directory.fd, leaf, &st, {.SYMLINK_NOFOLLOW})
+	why := posix.errno() if status != .OK else .NONE
+	return testing.expectf(t, status != .OK && why == .ENOENT,
+	                       "metadata owner=%v leaf=%s fstatat=%v errno=%v",
+	                       f.owner.directory.id, string(leaf), status, why)
 }
 
 @(private = "file")
@@ -211,21 +234,57 @@ staged_read_checked_parity_and_every_native_cut :: proc(t: ^testing.T) {
 		f: Stage_Tree_Fixture
 		defer stage_tree_fixture_destroy(t, &f)
 		if !stage_tree_fixture_make(t, &f, defect, bound) do return
+		stamped_node := stage_tree_first_stamped_node(&f.creation)
+		missing_required_evidence := defect == .Absent_Evidence && stamped_node >= 0
+		if defect == .Absent_Evidence && !stage_tree_expect_no_evidence(t, &f) do return
 		allocator := context.allocator
 		legacy, expected, allowed := open_staged(&f.workspace, f.pin, allocator)
 		defer if expected != nil do delete(expected, allocator)
-		defer testing.expect_value(t, close_fd(legacy), dd.Error.None)
-		if !testing.expect(t, legacy >= 0 && allowed == refusal(.None)) do return
+		defer if legacy >= 0 do testing.expect_value(t, close_fd(legacy), dd.Error.None)
+		want := refusal(.None)
+		if missing_required_evidence {
+			want = refusal(.Identity)
+			want.decision, want.publication = .Recovery_Required, .Recovery_Required
+		}
+		legacy_result_ok := legacy >= 0 && slice.equal(expected, f.manifest[:f.manifest_size])
+		if missing_required_evidence {
+			legacy_result_ok = legacy == -1 && expected == nil
+		}
+		if !testing.expectf(t, legacy_result_ok && allowed == want,
+		                    "legacy variant=%d bound=%v defect=%v stamped node=%d fd=%d bytes=%d outcome=%v expected=%v",
+		                    variant, bound, defect, stamped_node, legacy, len(expected), allowed, want) {
+			return
+		}
 		trace: Stage_Tree_Trace
 		progress := read_progress_begin({&trace, stage_tree_test_tick})
 		io := Read_IO_Check{progress = &progress}
 		fd, bytes, got := open_staged_checked(&f.workspace, f.pin, allocator, &io)
 		defer if bytes != nil do delete(bytes, allocator)
-		defer testing.expect_value(t, close_fd(fd), dd.Error.None)
+		defer if fd >= 0 do testing.expect_value(t, close_fd(fd), dd.Error.None)
+		if missing_required_evidence {
+			failure := read_io_failure(&io)
+			if !testing.expectf(t, fd == -1 && bytes == nil && got == want && failure == {primary = .Identity},
+			                    "checked variant=%d stamped node=%d fd=%d bytes=%d outcome=%v latch=%v expected=%v",
+			                    variant, stamped_node, fd, len(bytes), got, failure, want) {
+				return
+			}
+			continue
+		}
+		if !testing.expectf(t, fd >= 0 && got == want && slice.equal(bytes, expected),
+		                    "checked variant=%d bound=%v defect=%v fd=%d bytes=%d outcome=%v latch=%v expected=%v",
+		                    variant, bound, defect, fd, len(bytes), got, read_io_failure(&io), want) {
+			return
+		}
 		legacy_stat, checked_stat: posix.stat_t
-		if !testing.expect(t, fd >= 0 && got == allowed && slice.equal(bytes, expected) &&
-		                    posix.fstat(legacy, &legacy_stat) == .OK && posix.fstat(fd, &checked_stat) == .OK &&
-		                    identity(checked_stat) == identity(legacy_stat)) {
+		legacy_status := posix.fstat(legacy, &legacy_stat)
+		legacy_errno := posix.errno() if legacy_status != .OK else .NONE
+		checked_status := posix.fstat(fd, &checked_stat)
+		checked_errno := posix.errno() if checked_status != .OK else .NONE
+		if !testing.expectf(t, legacy_status == .OK && checked_status == .OK &&
+		                    identity(legacy_stat) == f.box_id && identity(checked_stat) == f.box_id,
+		                    "variant=%d legacy fd=%d id=%v status=%v errno=%v checked fd=%d id=%v status=%v errno=%v expected id=%v",
+		                    variant, legacy, identity(legacy_stat), legacy_status, legacy_errno,
+		                    fd, identity(checked_stat), checked_status, checked_errno, f.box_id) {
 			return
 		}
 		cuts := trace.ticks
@@ -249,6 +308,40 @@ staged_read_checked_parity_and_every_native_cut :: proc(t: ^testing.T) {
 			_, failure := inspect_tree_checked(f.box, dd.BUNDLE_NAME, nil, &io)
 			if !testing.expect(t, failure == {primary = veto} && trace.ticks == stop) do return
 		}
+	}
+}
+
+@(test)
+staged_inspect_requires_evidence_for_creation_provenance :: proc(t: ^testing.T) {
+	f: Stage_Tree_Fixture
+	defer stage_tree_fixture_destroy(t, &f)
+	if !stage_tree_fixture_make(t, &f) do return
+	allocator := context.allocator
+	original, admitted := inspect_staged(&f.workspace, f.pin, allocator)
+	defer if original.version != "" do delete(original.version, allocator)
+	if !testing.expect_value(t, admitted, refusal(.None)) do return
+
+	// Remove only the evidence created by this fixture. The staged tree and
+	// its OS attributes keep the same identities and creation observations.
+	name: [64]u8
+	leaf := pin_name("stage-metadata-", f.pin.generation, &name)
+	removed := posix.unlinkat(f.owner.directory.fd, leaf, {})
+	why := posix.errno() if removed != .OK else .NONE
+	if !testing.expectf(t, removed == .OK, "unlink sealed evidence %s: status=%v errno=%v", string(leaf), removed, why) {
+		return
+	}
+	if !stage_tree_expect_no_evidence(t, &f) do return
+	observed, outcome := inspect_staged(&f.workspace, f.pin, allocator)
+	defer if observed.version != "" do delete(observed.version, allocator)
+	stamped_node := stage_tree_first_stamped_node(&f.creation)
+	if stamped_node >= 0 {
+		want := refusal(.Identity)
+		want.decision, want.publication = .Recovery_Required, .Recovery_Required
+		testing.expectf(t, observed == {} && outcome == want,
+		                "removed evidence for stamped node=%d outcome=%v expected=%v", stamped_node, outcome, want)
+	} else {
+		testing.expectf(t, observed == original && outcome == admitted,
+		                "removed evidence from metadata-empty tree outcome=%v expected=%v", outcome, admitted)
 	}
 }
 
