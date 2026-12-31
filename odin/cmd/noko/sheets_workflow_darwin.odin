@@ -1,11 +1,10 @@
 #+build darwin
 package main
 
-import "core:crypto/sha2"
-import "core:encoding/hex"
 import "core:mem"
 import "core:strings"
 import "core:time"
+import http "../../../vendor/odin-http-client/odin/http"
 import auth "../../connectors/auth"
 import google "../../connectors/google"
 import office "../../connectors/googledocs"
@@ -19,41 +18,32 @@ import rh "../../runhost"
 
 @(private)
 sheets_prepare :: proc(view: fp.Sheets_View, read_path: string, live: transport.Live_Admission,
-                        a: mem.Allocator) -> (office.Prepared, office.Status) {
+                        input: ^office.Saved_Input, a: mem.Allocator) -> (office.Prepared, office.Status) {
 	buffer: [len(spec.Option)]spec.Operand
 	selection, valid := fp.sheets_selection(view, &buffer)
 	if !valid || read_path != view.options[.Input_File] {return {}, .Invalid_Argument}
-	inputs: office.Inputs
-	if read_path != "" {
-		verified, status := office.read_saved_input(read_path, view.input_sha256, office.SHEETS_SAVED_INPUT_LIMIT, live, a)
-		if status != .Ok {return {}, status}
-		inputs = verified
-	}
-	defer {
-		if len(inputs.bytes) != 0 {mem.zero_explicit(raw_data(inputs.bytes), len(inputs.bytes))}
-		delete(inputs.bytes, a)
-	}
-	return office.prepare_saved(selection, inputs, a)
+	handle, status := office_open_input(read_path, view.input_sha256, office.SHEETS_SAVED_INPUT_LIMIT, live, a)
+	if status != .Ok {return {}, status}
+	input^ = handle
+	return office.prepare_saved(selection, office_input_view(input), a)
 }
 
 @(private)
-sheets_granted_approval :: proc(reviews: ^review.Store, g: ^rh.Sheets_Grant, subject: review.Subject,
+sheets_granted_approval :: proc(reviews: ^review.Store, g: ^rh.Sheets_Grant, subject: ^review.Subject,
                                  fresh: bool) -> (review.Approval, bool) {
 	id: review.ID
 	confirmation: review.Digest
-	_, id_ok := hex.decode_into_buffer(transmute([]u8)g.apply, id[:])
-	_, confirm_ok := hex.decode_into_buffer(transmute([]u8)g.confirm, confirmation[:])
-	if !id_ok || !confirm_ok || id == {} || confirmation == {} {return {}, false}
-	approval, valid := review.inspect(reviews, id, subject, confirmation, sheets_now(nil), fresh)
-	return approval, valid && approval.id == id && approval.commitment != {}
+	if !review.hex_decode(g.apply, id[:]) || !review.hex_decode(g.confirm, confirmation[:]) {return {}, false}
+	return office_review_inspect(reviews, id, confirmation, subject, fresh, sheets_now(nil))
 }
 
 @(private)
 sheets_sample :: proc(a: ^Sheets_Account, g: ^rh.Sheets_Grant, subject: review.Subject,
                        fresh: bool, reviews: ^review.Store) -> ([32]u8, review.Approval, bool) {
+	subject := subject
 	approval: review.Approval
 	if spec.identity(g.operation).effect == .Change {
-		checked, valid := sheets_granted_approval(reviews, g, subject, fresh)
+		checked, valid := sheets_granted_approval(reviews, g, &subject, fresh)
 		if !valid {return {}, {}, false}
 		approval = checked
 	}
@@ -73,16 +63,30 @@ sheets_workflow_bind :: proc(view: fp.Sheets_View, g: ^rh.Sheets_Grant, p: rh.Na
 	account, opened := sheets_account_open(home, view.account, view.operation)
 	if !opened {return {}, false}
 	defer if account.store.app_open {_ = gmail_workflow_store_close(&account.store)}
-	prepared, status := sheets_prepare(view, g.read_grant, {}, a)
-	if status != .Ok {return {}, false}
-	defer office.prepared_destroy(&prepared)
-	request := office.saved_request(&prepared)
-	subject, valid := sheets_subject(&account, view, g.read_grant, p, request)
-	if !valid {return {}, false}
+	row := spec.identity(view.operation)
+	change := row.effect == .Change
+	subject := review.Subject{family = .Sheets, operation = row.qualified, principal = account.seal,
+	                          binding = account.seal, preview = sheets_preview_seal(p)}
+	if fresh || !change {
+		input: office.Saved_Input
+		prepared, status := sheets_prepare(view, g.read_grant, {}, &input, a)
+		closed := office.saved_input_close(&input)
+		if status != .Ok || !closed {
+			office.prepared_destroy(&prepared)
+			return {}, false
+		}
+		defer office.prepared_destroy(&prepared)
+		headers: [4]http.Field
+		scratch: [80]u8
+		request, projected := office.saved_request(&prepared, &headers, &scratch)
+		if !projected {return {}, false}
+		checked, valid := sheets_subject(&account, view, g.read_grant, p, request)
+		if !valid {return {}, false}
+		subject = checked
+	}
 	reviews: review.Store
-	change := request.identity.effect == .Change
 	if change {
-		store, opened_review := review.open_at(account.store.app, .Sheets, false)
+		store, opened_review := review.open_at(account.store.app, false)
 		if !opened_review {return {}, false}
 		reviews = store
 	}
@@ -100,49 +104,36 @@ sheets_claim :: proc(ctx: rawptr, prepared: ^office.Prepared) -> bool {
 	work := guard.dispatch
 	view := work.view.(fp.Sheets_View)
 	g := work.grant.service.(rh.Sheets_Grant)
-	request := office.saved_request(prepared)
+	headers: [4]http.Field
+	scratch: [80]u8
+	request, projected := office.saved_request(prepared, &headers, &scratch)
+	if !projected {return false}
 	current, valid := sheets_subject(guard.account, view, g.read_grant, work.connector.preview, request)
 	if !valid || current != guard.subject {return false}
 	guard.claim_attempted = true
-	claim, won := review.consume(guard.reviews, guard.approval.id, current, guard.approval.confirmation,
-	                            guard.physical, {request.body, request.upload}, sheets_now(nil))
+	claim, won := review.consume(guard.reviews, guard.approval.id, guard.approval.confirmation, current,
+	                            guard.physical, {request.body, request.upload}, {ctx, sheets_now, sheets_guard_live})
 	if !won {return false}
 	guard.claimed, guard.claim_won = claim, true
-	return sheets_guard_active(ctx) && review.dispatch_matches(guard.reviews, &guard.claimed)
+	return true
 }
 
 @(private)
-sheets_physical :: proc(work: rh.Native_Connector_Dispatch) -> review.Physical {
-	t := work.ticket
-	return {policy = review.Digest(work.policy), device = u64be(work.device), inode = u64be(work.inode),
-	        run = u64be(t.run_id), step = u32be(t.step), serial = u32be(t.serial), wave = u32be(t.wave), item = u32be(t.item)}
+sheets_claimed_live :: proc(ctx: rawptr) -> bool {
+	guard := (^Sheets_Guard)(ctx)
+	return guard.claim_won && review.dispatch_matches(guard.reviews, guard.subject, guard.claimed, guard.physical)
 }
 
 @(private)
-sheets_receipt :: proc(id: spec.ID, outcome: office.Outcome, complete: bool, bytes: []u8) -> (review.Receipt, rh.Native_Result) {
-	receipt: review.Receipt
-	switch {
-	case outcome.status == .Ok && complete:
-		receipt.state = .Applied
-		provider, count := office.sheets_saved_receipt_fields(id, bytes)
-		receipt.id, receipt.count, receipt.bytes = provider, u64be(count), u64be(len(bytes))
-		h: sha2.Context_256
-		sha2.init_256(&h)
-		sha2.update(&h, bytes)
-		receipt.result = sheets_hash_finish(&h)
-		return receipt, .Ok
-	case outcome.status != .Outcome_Unknown && outcome.http >= 400 && outcome.http < 500:
-		receipt.state = .Rejected
-		return receipt, .Failed
-	case outcome.status == .Transport_Failure && outcome.http == 0:
-		receipt.state = .Not_Sent
-		return receipt, .Failed
-	case outcome.status == .Ok || outcome.http >= 200 && outcome.http < 300:
-		receipt.state = .Accepted_Unread
-	case:
-		receipt.state = .Unknown
+sheets_finish :: proc(ctx: rawptr, outcome: office.Outcome, bytes: []u8) -> bool {
+	guard := (^Sheets_Guard)(ctx)
+	receipt := office_review_receipt(outcome, bytes, guard.capacity)
+	if receipt.state == .Applied {
+		provider, count := office.sheets_saved_receipt_fields(guard.dispatch.view.(fp.Sheets_View).operation, bytes)
+		receipt.id, receipt.count = provider, u64be(count)
 	}
-	return receipt, .Lost
+	guard.receipt_durable = review.finish(guard.reviews, guard.subject, guard.claimed, receipt)
+	return guard.receipt_durable
 }
 
 @(private)
@@ -179,19 +170,25 @@ sheets_workflow_dispatch :: proc(work: ^rh.Native_Dispatch, out: []u8, a: mem.Al
 	token_env := google.Env{store = &account.store.credentials, client = &token_client, cancel = cancel,
 	                       deadline = deadline, exact_refresh_scope = account.scope, refresh_exact_scope_set = true,
 	                       now = sheets_now}
-	state := Sheets_Guard{account = &account, dispatch = work, env = &token_env, physical = sheets_physical(work.connector)}
+	state := Sheets_Guard{account = &account, dispatch = work, env = &token_env, physical = office_review_physical(work.connector), capacity = len(out)}
 	token_env.ctx, token_env.admission = &state, {&state, sheets_refresh_allowed}
-	prepared, status := sheets_prepare(view, g.read_grant, {&state, sheets_guard_live}, a)
+	input: office.Saved_Input
+	defer if input.open {_ = office.saved_input_close(&input)}
+	prepared, status := sheets_prepare(view, g.read_grant, {&state, sheets_guard_live}, &input, a)
+	if input.open {state.input = &input}
 	if status != .Ok {return 0, .Stopped if !sheets_guard_active(&state) else .Refused}
 	defer office.prepared_destroy(&prepared)
-	request := office.saved_request(&prepared)
+	headers: [4]http.Field
+	scratch: [80]u8
+	request, projected := office.saved_request(&prepared, &headers, &scratch)
+	if !projected {return 0, .Refused}
 	subject, valid := sheets_subject(&account, view, g.read_grant, work.connector.preview, request)
 	if !valid {return 0, .Refused}
 	reviews: review.Store
 	reviews_open := false
 	defer if reviews_open {_ = review.close(&reviews)}
 	if change {
-		opened_store, review_ready := review.open_at(account.store.app, .Sheets, false)
+		opened_store, review_ready := review.open_at(account.store.app, false)
 		if !review_ready {return 0, .Refused}
 		reviews, reviews_open = opened_store, true
 		state.reviews = &reviews
@@ -207,7 +204,7 @@ sheets_workflow_dispatch :: proc(work: ^rh.Native_Dispatch, out: []u8, a: mem.Al
 	guard := office.Guard{
 		ctx = &state, deadline = deadline, cancel = cancel, login = auth.Login(account.store.binding.login),
 		active = sheets_guard_active, live = sheets_guard_live, acquire = sheets_acquire, lease_live = sheets_lease_live,
-		claim = sheets_claim,
+		claim = sheets_claim, claimed_live = sheets_claimed_live, finish = sheets_finish,
 	}
 	builder, alloc_err := strings.builder_make_len_cap(0, 4096, a)
 	if alloc_err != nil {return 0, .Failed}
@@ -219,15 +216,14 @@ sheets_workflow_dispatch :: proc(work: ^rh.Native_Dispatch, out: []u8, a: mem.Al
 	bytes := transmute([]u8)strings.to_string(builder)
 	complete := len(bytes) != 0 && len(bytes) <= len(out) && core.result_valid(.Plugin, 0, bytes)
 	result := rh.Native_Result.Failed
-	if change && state.claim_attempted {
-		if !state.claim_won || !review.dispatch_matches(&reviews, &state.claimed) {return 0, .Lost}
-		receipt, effect := sheets_receipt(view.operation, outcome, complete, bytes)
-		if !review.finish(&reviews, &state.claimed, receipt) ||
-		   !review.discard_body(&reviews, state.approval.id, state.subject) {return 0, .Lost}
-		result = effect
-	} else if change {
-		if outcome.status == .Ok {return 0, .Lost}
-		return 0, .Stopped if !sheets_guard_active(&state) else .Refused
+	if change {
+		if !state.claim_won {
+			if !sheets_guard_active(&state) {return 0, .Stopped}
+			return 0, .Refused if state.claim_attempted || !state.lease_issued else .Failed
+		}
+		if !state.receipt_durable || outcome.effect == .Accepted_Unread || outcome.effect == .Unknown ||
+		   outcome.status == .Outcome_Unknown || outcome.status == .Ok && !complete {return 0, .Lost}
+		if outcome.status == .Ok {result = .Ok}
 	} else if outcome.status == .Ok && complete {
 		result = .Ok
 	} else if !state.lease_issued && (outcome.status == .Sign_In || outcome.status == .Cancelled) {
@@ -236,9 +232,10 @@ sheets_workflow_dispatch :: proc(work: ^rh.Native_Dispatch, out: []u8, a: mem.Al
 	live := result == .Ok && sheets_guard_live(&state)
 	reviews_closed := !reviews_open || review.close(&reviews)
 	reviews_open = false
+	input_closed := office.saved_input_close(&input)
 	store_closed := gmail_workflow_store_close(&account.store)
 	if result != .Ok {return 0, result}
-	if !live || !reviews_closed || !store_closed || !sheets_guard_active(&state) {
+	if !live || !reviews_closed || !input_closed || !store_closed || !sheets_guard_active(&state) {
 		return 0, .Lost if change else .Failed
 	}
 	return copy(out, bytes), .Ok

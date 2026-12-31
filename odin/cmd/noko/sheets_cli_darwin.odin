@@ -4,6 +4,7 @@ package main
 import "core:encoding/hex"
 import "core:encoding/json"
 import "core:fmt"
+import http "../../../vendor/odin-http-client/odin/http"
 import office "../../connectors/googledocs"
 import spec "../../connectors/googledocs/spec"
 import review "../../connectors/productivityreview"
@@ -114,19 +115,25 @@ sheets_cli_preview :: proc(ctx: rawptr, preview: rh.Native_Connector_Preview, op
 	account, opened := sheets_account_open(home, view.account, view.operation)
 	if !opened {return sheets_cli_denied()}
 	defer if account.store.app_open {_ = gmail_workflow_store_close(&account.store)}
-	prepared, status := sheets_prepare(view, selection.read_path, {}, a)
+	input: office.Saved_Input
+	defer if input.open {_ = office.saved_input_close(&input)}
+	prepared, status := sheets_prepare(view, selection.read_path, {}, &input, a)
 	if status != .Ok {return sheets_cli_denied()}
 	defer office.prepared_destroy(&prepared)
-	request := office.saved_request(&prepared)
+	headers: [4]http.Field
+	scratch: [80]u8
+	request, projected := office.saved_request(&prepared, &headers, &scratch)
+	if !projected {return sheets_cli_denied()}
 	subject, valid := sheets_subject(&account, view, selection.read_path, preview, request)
-	if !valid || !sheets_account_live(&account) {return sheets_cli_denied()}
-	reviews, ready := review.open_at(account.store.app, .Sheets, true)
+	if !valid || !sheets_account_live(&account) || input.open && !office.saved_input_live(&input, {nil, office_input_active}) {return sheets_cli_denied()}
+	reviews, ready := review.open_at(account.store.app, true)
 	if !ready {return sheets_cli_denied()}
 	approval, saved := review.save(&reviews, subject, {request.body, request.upload}, sheets_now(nil))
 	bound := sheets_account_live(&account)
 	review_closed := review.close(&reviews)
 	account_closed := gmail_workflow_store_close(&account.store)
-	if !saved || !bound || !review_closed || !account_closed {return sheets_cli_denied()}
+	input_closed := office.saved_input_close(&input)
+	if !saved || !bound || !review_closed || !account_closed || !input_closed {return sheets_cli_denied()}
 	id, id_error := hex.encode(approval.id[:], a)
 	if id_error != nil {return 1}
 	defer delete(id, a)
@@ -176,10 +183,10 @@ sheets_cli_status :: proc(selection: Sheets_CLI_Selection) -> int {
 	account, opened := sheets_account_open(home, selection.account, selection.operation)
 	if !opened {return sheets_cli_denied()}
 	defer if account.store.app_open {_ = gmail_workflow_store_close(&account.store)}
-	reviews, ready := review.open_at(account.store.app, .Sheets, false)
+	reviews, ready := review.open_at(account.store.app, false)
 	if !ready {return sheets_cli_denied()}
 	row := spec.identity(selection.operation)
-	receipt, state := review.status(&reviews, id, row.qualified, account.seal, sheets_now(nil))
+	receipt, state := review.status(&reviews, id, {.Sheets, row.qualified, account.seal}, sheets_now(nil))
 	bound := sheets_account_live(&account)
 	review_closed := review.close(&reviews)
 	account_closed := gmail_workflow_store_close(&account.store)

@@ -159,9 +159,10 @@ docs_save_preview :: proc(store: ^Gmail_Workflow_Store, home: string, view: fp.D
 	login, bound := docs_summary(store, home, view.account, scope)
 	if !bound {return nil, false}
 	a := context.allocator
-	input, read := docs_input_read(read_path, view.input_sha256, a)
-	if !read {return nil, false}
-	defer docs_bytes_destroy(input.bytes, a)
+	handle, input_status := office_open_input(read_path, view.input_sha256, spec.DOCS_BODY_LIMIT, {}, a)
+	if input_status != .Ok {return nil, false}
+	defer if handle.open {_ = gd.saved_input_close(&handle)}
+	input := office_input_view(&handle)
 	selection := fp.docs_selection(&view)
 	prepared, status := gd.prepare_saved(selection, input, a)
 	defer gd.prepared_destroy(&prepared)
@@ -177,13 +178,14 @@ docs_save_preview :: proc(store: ^Gmail_Workflow_Store, home: string, view: fp.D
 	reviews, opened := review.open_at(store.app, true)
 	if !opened {return nil, false}
 	current, live := docs_summary(store, home, view.account, scope)
-	if !live || current != login {
+	if !live || current != login || handle.open && !gd.saved_input_live(&handle, {nil, office_input_active}) {
 		_ = review.close(&reviews)
 		return nil, false
 	}
 	approval, saved := review.save(&reviews, subject, {request.body, request.upload}, docs_now(nil))
 	closed := review.close(&reviews)
-	if !saved || !closed {return nil, false}
+	input_closed := gd.saved_input_close(&handle)
+	if !saved || !closed || !input_closed {return nil, false}
 	id: [32]u8
 	confirm, body_digest, request_digest: [64]u8
 	digest := docs_hash(request.body)
@@ -264,9 +266,9 @@ docs_status_open :: proc(store: ^Gmail_Workflow_Store, home: string, row: spec.I
 	if !bound {return {}, .Unavailable}
 	reviews, opened := review.open_at(store.app, false)
 	if !opened {return {}, .Unavailable}
-	expected := review.Subject{
+	expected := review.Status_Subject{
 		family = .Docs, operation = row.qualified,
-		binding = docs_account_digest(store, args.operation, args.account, scope, login),
+		principal = docs_account_digest(store, args.operation, args.account, scope, login),
 	}
 	receipt, state := review.status(&reviews, id, expected, docs_now(nil))
 	closed := review.close(&reviews)

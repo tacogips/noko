@@ -128,9 +128,9 @@ drive_request_digest :: proc(p: ^gd.Prepared, grant: rh.Drive_Grant) -> review.D
 	h: sha2.Context_256
 	sha2.init_256(&h)
 	drive_frame_text(&h, "noko-drive-request-1")
-	length: [24]u8
+	scratch: [80]u8
 	headers: [4]http.Field
-	wire, built := gd.drive_saved_wire(p, length[:], &headers)
+	wire, built := gd.saved_request(p, &headers, &scratch)
 	if !built {return {}}
 	drive_frame_text(&h, wire.host)
 	drive_frame_text(&h, wire.url)
@@ -160,13 +160,6 @@ drive_request_digest :: proc(p: ^gd.Prepared, grant: rh.Drive_Grant) -> review.D
 }
 
 @(private)
-drive_physical :: proc(d: ^rh.Native_Dispatch) -> review.Physical {
-	t := d.connector.ticket
-	return {review.Digest(d.connector.policy), u64be(d.connector.device), u64be(d.connector.inode), u64be(t.run_id),
-	        u32be(t.step), u32be(t.serial), u32be(t.wave), u32be(t.item)}
-}
-
-@(private)
 drive_decode_hex :: proc(s: string, out: []u8) -> bool {
 	if len(s) != 2 * len(out) {return false}
 	for i in 0..<len(s) {
@@ -190,13 +183,16 @@ Drive_Work :: struct {
 	need: google.Need,
 	oauth: google.Env,
 	prepared: gd.Prepared,
-	parent: Drive_Path,
-	previous_fd: posix.FD,
-	sink_open, previous_open, published: bool,
+	input: gd.Saved_Input,
+	sink: gd.Saved_Sink,
+	published: bool,
 	subject: review.Subject,
 	approval: review.Approval,
+	reviews: review.Store,
 	claim: review.Claim,
-	claimed: bool,
+	review_open, claim_attempted, claimed, receipt_durable: bool,
+	deadline: time.Tick,
+	capacity: int,
 }
 
 @(private)
@@ -205,30 +201,43 @@ drive_work_active :: proc(ctx: rawptr) -> bool {
 	if w.dispatch == nil {return true}
 	d := w.dispatch
 	return d.active(d.live_ctx) && !transport.cancelled((^transport.Cancel)(d.cancel)) &&
-	       time.tick_diff(time.tick_now(), d.deadline) > 0
+	       time.tick_diff(time.tick_now(), w.deadline) > 0
 }
 
 @(private)
 drive_work_linked :: proc(ctx: rawptr) -> bool {
 	w := (^Drive_Work)(ctx)
-	return drive_work_active(w) && gmail_workflow_store_live(&w.store, w.home)
+	return drive_work_active(w) && gmail_workflow_store_live(&w.store, w.home) &&
+	       (!w.input.open || gd.saved_input_live(&w.input, {ctx, drive_work_active}))
 }
 
 @(private)
 drive_work_live :: proc(ctx: rawptr) -> bool {
 	w := (^Drive_Work)(ctx)
-	return drive_work_linked(w) && (w.dispatch == nil || w.dispatch.live(w.dispatch.live_ctx))
+	return drive_refresh_live(ctx) && (w.dispatch == nil || w.dispatch.live(w.dispatch.live_ctx)) && drive_work_active(w)
+}
+
+@(private)
+drive_refresh_live :: proc(ctx: rawptr) -> bool {
+	w := (^Drive_Work)(ctx)
+	if !drive_work_linked(w) {return false}
+	if !w.review_open {return true}
+	if !review.linked(&w.reviews) {return false}
+	if w.approval.id == {} {return w.sink.open}
+	now := drive_now(nil)
+	return now >= w.approval.issued && now < w.approval.expires
 }
 
 @(private)
 drive_take_lease :: proc(ctx: rawptr, account: string, need: google.Need, rejected: u64) -> (auth.Lease, google.Status) {
 	w := (^Drive_Work)(ctx)
-	if account != w.account || need != w.need || !drive_work_live(w) {return {}, .Replaced}
+	if account != w.account || need != w.need ||
+	   rejected != 0 && need.access == .Writer || !drive_work_live(w) {return {}, .Replaced}
 	pick := google.acquisition(&w.oauth, account, rejected)
 	pick.bound = auth.Login(w.store.binding.login)
 	pick.allows_ctx = w
 	pick.allows = proc(ctx: rawptr, scopes: string) -> bool {
-		return scopes == (^Drive_Work)(ctx).scope && drive_work_linked(ctx)
+		return scopes == (^Drive_Work)(ctx).scope && drive_refresh_live(ctx)
 	}
 	pick.cancelled = proc(ctx: rawptr) -> bool {
 		return !drive_work_active((^google.Env)(ctx).ctx)
@@ -267,42 +276,39 @@ drive_prepare_work :: proc(w: ^Drive_Work, view: ^fp.Drive_View, grant: rh.Drive
 	w.need, w.scope, w.account = need, scope, view.account
 	selection := fp.drive_selection(view)
 	inputs: gd.Inputs
-	defer drive_wipe(inputs.bytes, a)
 	live := transport.Live_Admission{w, drive_work_linked}
 	r, valid := gd.drive_saved_request(selection)
 	if !valid {return false}
 	store, store_opened := gmail_workflow_store_open(w.home)
 	if !store_opened {return false}
 	w.store = store
-	summary, st := auth.inspect(&w.store.credentials, google.SERVICE, view.account, include_policy = true)
+	summary, st := saved_google_account_inspect(&w.store.credentials, view.account, drive_now(nil))
 	defer auth.summary_destroy(&summary)
 	if st != .Ok || !drive_summary_ok(summary, scope) || !drive_work_linked(w) {return false}
 	w.store.binding.login = ([16]u8)(summary.login)
-	if grant.has_read {
-		read: bool
-		inputs.bytes, inputs.input, read = drive_read_file(grant.read_grant, view.input_sha256, r.max_bytes, live, a)
-		if !read {return false}
+	if check_target && grant.has_read {
+		handle, status := gd.saved_input_open(r.values[.Input], grant.read_grant,
+		                                      view.input_sha256, r.max_bytes, live, a)
+		if status != .Ok {return false}
+		w.input = handle
+		inputs = office_input_view(&w.input)
 	}
 	if grant.has_create {
-		parent, opened := drive_file_parent(grant.create_grant, live)
-		if !opened {return false}
-		w.parent, w.sink_open = parent, true
-		inputs.sink = {path = grant.create_grant, replace = grant.has_overwrite, parent = parent.id}
+		path := r.values[.Output]
 		if check_target {
-			if w.dispatch != nil && drive_file_flock(i32(parent.fd), 2 | 4) != 0 {return false}
-			previous, target_ok := drive_check_sink(&parent, grant.has_overwrite)
-			if !target_ok {return false}
-			inputs.sink.previous = previous
-			if grant.has_overwrite {
-				fd, pinned := drive_pin_target(&parent, inputs.sink)
-				if !pinned {return false}
-				w.previous_fd, w.previous_open = fd, true
-			}
+			sink, status := gd.saved_sink_open(path, grant.create_grant, grant.overwrite_grant, grant.has_overwrite, live)
+			if status != .Ok {return false}
+			w.sink = sink
+			inputs.sink = gd.saved_sink_description(&w.sink)
+		} else {
+			parent, found := gd.saved_sink_parent(path, grant.create_grant, live)
+			if !found {return false}
+			inputs.sink = {path = path, parent = parent, replace = grant.has_overwrite}
 		}
 	}
 	// Read comparison binds the source and parent but does not inspect the
 	// output leaf. A completed read must reopen after publishing that leaf.
-	if check_target || office.identity(view.operation).effect == .Change {
+	if check_target {
 		prepared, status := gd.prepare_saved(selection, inputs, a)
 		if status != .Ok {return false}
 		w.prepared = prepared
@@ -311,13 +317,14 @@ drive_prepare_work :: proc(w: ^Drive_Work, view: ^fp.Drive_View, grant: rh.Drive
 	if !drive_work_linked(w) {return false}
 	pinned := preview
 	digest := drive_read_digest(preview, inputs.sink, grant)
-	if office.identity(view.operation).effect == .Change {
+	if check_target && office.identity(view.operation).effect == .Change {
 		digest = drive_request_digest(&w.prepared, grant)
 		if digest == {} {return false}
 	}
+	binding := drive_authority(&w.store, view.operation, view.account, scope)
 	w.subject = {
 		family = .Drive, operation = office.identity(view.operation).qualified,
-		binding = drive_authority(&w.store, view.operation, view.account, scope), preview = drive_preview_digest(&pinned),
+		principal = binding, binding = binding, preview = drive_preview_digest(&pinned),
 		request = digest,
 	}
 	return true
@@ -326,10 +333,11 @@ drive_prepare_work :: proc(w: ^Drive_Work, view: ^fp.Drive_View, grant: rh.Drive
 @(private)
 drive_work_close :: proc(w: ^Drive_Work) -> bool {
 	gd.prepared_destroy(&w.prepared)
-	previous_closed := !w.previous_open || posix.close(w.previous_fd) == .OK
-	parent_closed := !w.sink_open || posix.close(w.parent.fd) == .OK
-	w.sink_open, w.previous_open = false, false
-	return gmail_workflow_store_close(&w.store) && parent_closed && previous_closed
+	input_closed := gd.saved_input_close(&w.input)
+	sink_closed := gd.saved_sink_close(&w.sink)
+	review_closed := !w.review_open || review.close(&w.reviews)
+	w.review_open = false
+	return gmail_workflow_store_close(&w.store) && input_closed && sink_closed && review_closed
 }
 
 @(private)
@@ -340,7 +348,10 @@ drive_binding :: proc(w: ^Drive_Work, grant: rh.Drive_Grant, fresh: bool) -> ([3
 	if office.identity(grant.operation).effect == .Change {
 		if !drive_decode_hex(grant.apply, id[:]) || !drive_decode_hex(grant.confirm, confirmation[:]) {return {}, false}
 		found: bool
-		approval, found = review.inspect(w.store.app, id, confirmation, w.subject, drive_now(nil), fresh)
+		reviews, opened := review.open_at(w.store.app, false)
+		if !opened {return {}, false}
+		w.reviews, w.review_open = reviews, true
+		approval, found = office_review_inspect(&w.reviews, id, confirmation, &w.subject, fresh, drive_now(nil))
 		if !found {return {}, false}
 	}
 	h: sha2.Context_256
@@ -370,7 +381,7 @@ drive_workflow_bind :: proc(view: fp.Drive_View, grant: ^rh.Drive_Grant, preview
 		return {}, false
 	}
 	binding, valid := drive_binding(&w, grant^, fresh)
-	linked := drive_work_linked(&w)
+	linked := drive_account_live(&w.store, w.home, w.account, w.scope)
 	closed := drive_work_close(&w)
 	if !valid || !linked || !closed {return {}, false}
 	return binding, true
@@ -379,13 +390,43 @@ drive_workflow_bind :: proc(view: fp.Drive_View, grant: ^rh.Drive_Grant, preview
 @(private)
 drive_claim :: proc(ctx: rawptr, prepared: ^gd.Prepared) -> bool {
 	w := (^Drive_Work)(ctx)
-	if prepared != &w.prepared || w.claimed || w.dispatch == nil || !drive_work_live(w) {return false}
-	physical := drive_physical(w.dispatch)
+	if prepared != &w.prepared || !w.review_open || w.claim_attempted || w.dispatch == nil ||
+	   !drive_work_live(w) {return false}
+	w.claim_attempted = true
+	physical := office_review_physical(w.dispatch.connector)
 	frozen := review.Frozen{prepared.body, prepared.upload}
-	claim, ok := review.consume(w.store.app, w.approval, w.subject, physical, frozen, drive_now(nil))
+	claim, ok := review.consume(&w.reviews, w.approval.id, w.approval.confirmation, w.subject, physical,
+	                            frozen, {ctx, drive_now, drive_work_live})
 	if !ok {return false}
 	w.claim, w.claimed = claim, true
-	return review.dispatch_matches(w.store.app, claim, physical) && drive_work_live(w)
+	return true
+}
+
+@(private)
+drive_claimed_live :: proc(ctx: rawptr) -> bool {
+	w := (^Drive_Work)(ctx)
+	return w.claimed && review.dispatch_matches(&w.reviews, w.subject, w.claim,
+	                                            office_review_physical(w.dispatch.connector))
+}
+
+@(private)
+drive_finish :: proc(ctx: rawptr, outcome: gd.Outcome, bytes: []u8) -> bool {
+	w := (^Drive_Work)(ctx)
+	receipt := office_review_receipt(outcome, bytes, w.capacity)
+	if receipt.state == .Applied {
+		receipt.count = 1
+		receipt.id = gd.drive_receipt_id(bytes)
+	}
+	w.receipt_durable = review.finish(&w.reviews, w.subject, w.claim, receipt)
+	return w.receipt_durable
+}
+
+@(private)
+drive_account_live :: proc(store: ^Gmail_Workflow_Store, home, account, scope: string) -> bool {
+	summary, status := saved_google_account_inspect(&store.credentials, account, drive_now(nil))
+	defer auth.summary_destroy(&summary)
+	return status == .Ok && drive_summary_ok(summary, scope) && summary.login == auth.Login(store.binding.login) &&
+	       gmail_workflow_store_live(store, home)
 }
 
 @(private)
@@ -415,8 +456,16 @@ drive_workflow_run_clients :: proc(d: ^rh.Native_Dispatch, out: []u8, a: mem.All
 	home, present := os.lookup_env_alloc("HOME", a)
 	if !present {return 0, .Refused}
 	defer delete(home, a)
-	w := Drive_Work{dispatch = d, home = home}
-	defer if w.store.app_open || w.sink_open || w.prepared.allocator.procedure != nil {_ = drive_work_close(&w)}
+	budget := 30 * time.Second
+	if office.identity(view.operation).effect == .Change {budget = 120 * time.Second}
+	#partial switch view.operation {
+	case .Files_Download, .Files_Export, .Revisions_Download: budget = 120 * time.Second
+	case .Files_Upload: budget = 300 * time.Second
+	}
+	cap := time.tick_add(d.started, budget)
+	deadline := cap if time.tick_diff(cap, d.deadline) > 0 else d.deadline
+	w := Drive_Work{dispatch = d, home = home, deadline = deadline, capacity = len(out)}
+	defer if w.store.app_open || w.sink.open || w.prepared.allocator.procedure != nil {_ = drive_work_close(&w)}
 	if !drive_prepare_work(&w, &view, grant, d.connector.preview, true, a) {
 		return 0, .Refused if drive_work_active(&w) else .Stopped
 	}
@@ -424,20 +473,27 @@ drive_workflow_run_clients :: proc(d: ^rh.Native_Dispatch, out: []u8, a: mem.All
 	if !valid || binding != d.service_binding || !drive_work_live(&w) {
 		return 0, .Refused if drive_work_active(&w) else .Stopped
 	}
+	if grant.has_create {
+		reviews, opened := review.open_at(w.store.app, true)
+		if !opened {return 0, .Refused}
+		w.reviews, w.review_open = reviews, true
+		physical := office_review_physical(d.connector)
+		if !review.sink_unused(&w.reviews, w.subject, physical) {return 0, .Refused}
+	}
 	oauth, api: transport.Client
 	defer transport.client_close(&oauth)
 	defer transport.client_close(&api)
 	if open == nil || !drive_work_live(&w) || !open(ctx, &oauth, &api) {return 0, .Failed}
 	w.oauth = {
-		store = &w.store.credentials, client = &oauth, now = drive_now, ctx = &w, deadline = d.deadline,
+		store = &w.store.credentials, client = &oauth, now = drive_now, ctx = &w, deadline = deadline,
 		cancel = (^transport.Cancel)(d.cancel), exact_refresh_scope = w.scope, refresh_exact_scope_set = true,
-		admission = {&w, drive_work_linked},
+		admission = {&w, drive_refresh_live},
 	}
 	env := gd.Env{google = &w.oauth, client = &api, cancel = w.oauth.cancel}
 	guard := gd.Guard{
-		ctx = &w, deadline = d.deadline, cancel = w.oauth.cancel, login = auth.Login(w.store.binding.login),
+		ctx = &w, deadline = deadline, cancel = w.oauth.cancel, login = auth.Login(w.store.binding.login),
 		active = drive_work_active, live = drive_work_live, acquire = drive_take_lease, lease_live = drive_lease_live,
-		claim = drive_claim, sink_live = drive_sink_live, sink_commit = drive_sink_commit,
+		claim = drive_claim, claimed_live = drive_claimed_live, finish = drive_finish, sink_live = drive_sink_live, sink_commit = drive_sink_commit,
 	}
 	built, alloc_error := strings.builder_make_none(a)
 	if alloc_error != nil {return 0, .Failed}
@@ -452,11 +508,9 @@ drive_workflow_run_clients :: proc(d: ^rh.Native_Dispatch, out: []u8, a: mem.All
 	            len(data) != 0 && len(data) <= len(out) && fc.result_valid(.Plugin, 0, data)
 	change := office.identity(view.operation).effect == .Change
 	if change && outcome.status == .Ok && !w.claimed {return 0, .Lost}
-	receipt: review.Receipt
-	if w.claimed {
-		receipt = drive_receipt(outcome, data, complete)
-		if !review.finish(w.store.app, w.claim, receipt) {return 0, .Lost}
-		if !review.discard_body(w.store.app, w.claim) {return 0, .Lost}
+	if w.claimed && !w.receipt_durable {return 0, .Lost}
+	if change && !w.claimed && w.claim_attempted {
+		return 0, .Refused if drive_work_active(&w) else .Stopped
 	}
 	live := drive_work_live(&w)
 	closed := drive_work_close(&w)
@@ -466,25 +520,11 @@ drive_workflow_run_clients :: proc(d: ^rh.Native_Dispatch, out: []u8, a: mem.All
 	}
 	if !complete {
 		if outcome.status == .Outcome_Unknown || w.published ||
-		   w.claimed && (receipt.state == .Accepted_Unread || receipt.state == .Unknown) {return 0, .Lost}
+		   w.claimed && (outcome.effect == .Accepted_Unread || outcome.effect == .Unknown || outcome.status == .Ok) {return 0, .Lost}
 		if outcome.status == .Cancelled && !w.claimed {return 0, .Stopped}
 		return 0, .Failed
 	}
 	return copy(out, data), .Ok
-}
-
-@(private)
-drive_receipt :: proc(outcome: gd.Outcome, data: []u8, complete: bool) -> review.Receipt {
-	if complete {
-		return {state = .Applied, id = gd.drive_receipt_id(data), count = 1, bytes = u64be(len(data)),
-		        result = review.Digest(drive_hash(data))}
-	}
-	if outcome.status == .Ok || outcome.status == .Redaction_Failure || outcome.http >= 200 && outcome.http < 300 {
-		return {state = .Accepted_Unread}
-	}
-	if outcome.status == .Outcome_Unknown {return {state = .Unknown}}
-	if outcome.http >= 400 && outcome.http < 500 {return {state = .Rejected}}
-	return {state = .Not_Sent}
 }
 
 @(private)

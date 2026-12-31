@@ -5,7 +5,7 @@ import "core:sys/posix"
 
 // Inspect the same sign-in as inspect, with the availability of refresh
 // sampled from that record. No secret lease or refresh procedure is exposed.
-gmail_action_inspect :: proc(s: ^Store, account: string) -> (Summary, bool, Status) {
+google_account_inspect :: proc(s: ^Store, account: string) -> (Summary, bool, Status) {
 	service :: "google"
 	if !valid_name(account) {return {}, false, .Invalid}
 	dir, st := service_dir(s, service, false)
@@ -20,3 +20,6 @@ gmail_action_inspect :: proc(s: ^Store, account: string) -> (Summary, bool, Stat
 	if described != .Ok {return {}, false, described}
 	return summary, record.grant.refresh_key != nil, .Ok
 }
+
+// Existing saved Gmail callers use the same account inspection.
+gmail_action_inspect :: google_account_inspect

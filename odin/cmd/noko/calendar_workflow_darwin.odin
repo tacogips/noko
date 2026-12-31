@@ -110,7 +110,7 @@ calendar_bind_at :: proc(home: string, v: fp.Calendar_View, g: ^rh.Calendar_Gran
 	store, open := gmail_workflow_store_open(home)
 	if !open {return {}, false}
 	defer if store.app_open {_ = gmail_workflow_store_close(&store)}
-	sum, inspected := auth.inspect(&store.credentials, google.SERVICE, v.account)
+	sum, inspected := saved_google_account_inspect(&store.credentials, v.account, gmail_workflow_now(nil))
 	defer auth.summary_destroy(&sum)
 	if inspected != .Ok || !calendar_summary_valid(v, sum) {return {}, false}
 	subject := calendar_subject(v, preview, cal.saved_request_digest(&prepared), calendar_binding(v, &store, sum.login))
@@ -254,7 +254,11 @@ calendar_dispatch_at :: proc(home: string, d: ^rh.Native_Dispatch, dst: []u8, a:
 	v := d.view.(fp.Calendar_View)
 	g := &d.grant.service.(rh.Calendar_Grant)
 	if !d.active(d.live_ctx) {return 0, .Stopped}
-	prepared, st := cal.prepare_saved(v.selection, v.account, a)
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena, a, a)
+	defer mem.dynamic_arena_destroy(&arena)
+	scratch := mem.dynamic_arena_allocator(&arena)
+	prepared, st := cal.prepare_saved(v.selection, v.account, scratch)
 	if st != .Ok {return 0, .Refused}
 	family, valid := cal.saved_registry(v.selection)
 	oauth, oauth_ok := registry.find(google.SERVICE)
@@ -262,7 +266,7 @@ calendar_dispatch_at :: proc(home: string, d: ^rh.Native_Dispatch, dst: []u8, a:
 	store, open := gmail_workflow_store_open(home)
 	if !open {return 0, .Refused}
 	defer if store.app_open {_ = gmail_workflow_store_close(&store)}
-	summary, checked := auth.inspect(&store.credentials, google.SERVICE, v.account)
+	summary, checked := saved_google_account_inspect(&store.credentials, v.account, gmail_workflow_now(nil))
 	defer auth.summary_destroy(&summary)
 	if checked != .Ok || !calendar_summary_valid(v, summary) {return 0, .Refused}
 	subject := calendar_subject(v, d.connector.preview, cal.saved_request_digest(&prepared),
@@ -280,7 +284,7 @@ calendar_dispatch_at :: proc(home: string, d: ^rh.Native_Dispatch, dst: []u8, a:
 		p, valid = calendar_load_review(&reviews, g, subject)
 		if !valid || !cal.review_current(&p, gmail_workflow_now(nil)) || !cal.review_unused(&reviews, &p) {return 0, .Refused}
 		service = calendar_service_identity(subject, &p)
-		prepared, valid = cal.review_restore(&reviews, &p, &prepared, data[:], a)
+		prepared, valid = cal.review_restore(&reviews, &p, &prepared, data[:], scratch)
 		if !valid {return 0, .Refused}
 	}
 	// Acquisition takes this very login under lock. A subsequent same-alias
@@ -325,7 +329,7 @@ calendar_dispatch_at :: proc(home: string, d: ^rh.Native_Dispatch, dst: []u8, a:
 		mem.zero_explicit(raw_data(out), cap(out))
 		delete(out)
 	}
-	result := cal.execute_saved(&env, &prepared, &guard, a, &out)
+	result := cal.execute_saved(&env, &prepared, &guard, scratch, &out)
 	output_ok := result.status == .Ok && len(out) <= len(dst) && fr.result_valid(.Plugin, 0, out[:])
 	if work.claim_uncertain {return 0, .Lost}
 	if work.denied {return 0, .Refused}
@@ -333,7 +337,7 @@ calendar_dispatch_at :: proc(home: string, d: ^rh.Native_Dispatch, dst: []u8, a:
 		receipt := review.Receipt{state = .Not_Sent}
 		switch {
 		case output_ok:
-			receipt = cal.saved_receipt(&prepared, out[:], a)
+			receipt = cal.saved_receipt(&prepared, out[:], scratch)
 		case result.status == .Ok || result.status == .Applied_Unread:
 			receipt = {state = .Accepted_Unread, count = 1}
 		case result.status == .Outcome_Unknown:

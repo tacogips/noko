@@ -8,6 +8,7 @@ import "core:sys/posix"
 import auth "../../connectors/auth"
 import gd "../../connectors/googledocs"
 import google "../../connectors/google"
+import http "../../../vendor/odin-http-client/odin/http"
 import review "../../connectors/productivityreview"
 import registry "../../connectors/registry"
 import spec "../../connectors/googledocs/spec"
@@ -99,7 +100,7 @@ docs_summary_valid :: proc(summary: ^auth.Summary, scope: string) -> bool {
 
 @(private)
 docs_summary :: proc(store: ^Gmail_Workflow_Store, home, account, scope: string) -> (auth.Login, bool) {
-	checked, status := auth.inspect(&store.credentials, google.SERVICE, account, include_policy = true)
+	checked, status := saved_google_account_inspect(&store.credentials, account, docs_now(nil))
 	defer auth.summary_destroy(&checked)
 	if status != .Ok || !docs_summary_valid(&checked, scope) ||
 	   !gmail_workflow_store_live(store, home) {return {}, false}
@@ -173,7 +174,9 @@ docs_slot_digest :: proc(subject: review.Subject, approval: review.Digest) -> [3
 @(private)
 docs_request :: proc(prepared: ^gd.Prepared, view: ^fp.Docs_View, input: gd.Input_Identity,
                     binding, preview: review.Digest) -> (gd.Saved_Request, review.Subject, bool) {
-	request, projected := gd.saved_request(prepared)
+	headers: [4]http.Field
+	scratch: [80]u8
+	request, projected := gd.saved_request(prepared, &headers, &scratch)
 	need, _, valid := docs_need(view.operation)
 	selection := fp.docs_selection(view)
 	row := spec.identity(view.operation)
@@ -184,7 +187,9 @@ docs_request :: proc(prepared: ^gd.Prepared, view: ^fp.Docs_View, input: gd.Inpu
 		return {}, {}, false
 	}
 	digest := docs_request_digest(&request, selection, spec.docs_value(selection, .Json_File))
-	return request, {.Docs, row.qualified, binding, preview, digest}, true
+	// The projected headers borrow local buffers and are only used above.
+	request.headers = nil
+	return request, {.Docs, row.qualified, binding, binding, preview, digest}, true
 }
 
 @(private)
@@ -212,15 +217,22 @@ docs_bind_open :: proc(store: ^Gmail_Workflow_Store, home: string, view: fp.Docs
 	account, bound := docs_summary(store, home, view.account, scope)
 	if !bound {return {}, false}
 	binding := docs_account_digest(store, view.operation, view.account, scope, account)
-	a := context.allocator
-	input, read := docs_input_read(grant.read_grant, view.input_sha256, a)
-	if !read {return {}, false}
-	defer docs_bytes_destroy(input.bytes, a)
-	prepared, status := gd.prepare_saved(fp.docs_selection(&view), input, a)
-	defer gd.prepared_destroy(&prepared)
-	if status != .Ok {return {}, false}
-	_, subject, valid := docs_request(&prepared, &view, input.input, binding, preview)
-	if !valid {return {}, false}
+	row := spec.identity(view.operation)
+	subject := review.Subject{family = .Docs, operation = row.qualified,
+	                          principal = binding, binding = binding, preview = preview}
+	if fresh || row.effect == .Read {
+		a := context.allocator
+		handle, opened := office_open_input(grant.read_grant, view.input_sha256, spec.DOCS_BODY_LIMIT, {}, a)
+		if opened != .Ok {return {}, false}
+		input := office_input_view(&handle)
+		prepared, status := gd.prepare_saved(fp.docs_selection(&view), input, a)
+		defer gd.prepared_destroy(&prepared)
+		closed := gd.saved_input_close(&handle)
+		if status != .Ok || !closed {return {}, false}
+		_, projected, valid := docs_request(&prepared, &view, input.input, binding, preview)
+		if !valid {return {}, false}
+		subject = projected
+	}
 	commitment: review.Digest
 	if spec.identity(view.operation).effect == .Change {
 		id: review.ID
@@ -228,7 +240,7 @@ docs_bind_open :: proc(store: ^Gmail_Workflow_Store, home: string, view: fp.Docs
 		if !docs_decode_hex(grant.apply, id[:]) || !docs_decode_hex(grant.confirm, confirm[:]) {return {}, false}
 		reviews, opened := review.open_at(store.app, false)
 		if !opened {return {}, false}
-		approval, approved := review.inspect(&reviews, id, confirm, subject, fresh, docs_now(nil))
+		approval, approved := office_review_inspect(&reviews, id, confirm, &subject, fresh, docs_now(nil))
 		closed := review.close(&reviews)
 		if !approved || !closed || approval.commitment == {} {return {}, false}
 		commitment = approval.commitment

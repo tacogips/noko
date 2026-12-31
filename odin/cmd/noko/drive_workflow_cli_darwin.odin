@@ -5,7 +5,6 @@ import "core:fmt"
 import "core:os"
 import "core:strings"
 import auth "../../connectors/auth"
-import google "../../connectors/google"
 import office "../../connectors/googledocs/spec"
 import review "../../connectors/productivityreview"
 import fc "../../flowcore"
@@ -145,8 +144,11 @@ drive_review_visit :: proc(ctx: rawptr, pinned: rh.Native_Connector_Preview, op:
 	frozen := review.Frozen{w.prepared.body, w.prepared.upload}
 	body_size, upload_size := len(frozen.body), len(frozen.upload)
 	request_digest := w.subject.request
-	approval, ok := review.save(w.store.app, w.subject, frozen, drive_now(nil))
-	linked := drive_work_linked(&w)
+	reviews, opened := review.open_at(w.store.app, true)
+	if !opened {return 3}
+	w.reviews, w.review_open = reviews, true
+	approval, ok := review.save(&w.reviews, w.subject, frozen, drive_now(nil))
+	linked := drive_account_live(&w.store, home, w.account, w.scope)
 	closed := drive_work_close(&w)
 	if !ok || !linked || !closed {return service_error("noko: drive: review could not be saved\n", 1)}
 	return drive_show_review(view, &approval, &request_digest, body_size, upload_size)
@@ -194,17 +196,20 @@ drive_review_status :: proc(request: Drive_CLI) -> int {
 	defer delete(home)
 	store, opened := gmail_workflow_store_open(home)
 	if !opened {return 3}
-	defer gmail_workflow_store_close(&store)
-	summary, st := auth.inspect(&store.credentials, google.SERVICE, request.grant.account, include_policy = true)
+	defer if store.app_open {_ = gmail_workflow_store_close(&store)}
+	summary, st := saved_google_account_inspect(&store.credentials, request.grant.account, drive_now(nil))
 	defer auth.summary_destroy(&summary)
 	if st != .Ok || !drive_summary_ok(summary, scope) {return 3}
 	store.binding.login = ([16]u8)(summary.login)
 	binding := drive_authority(&store, request.grant.operation, request.grant.account, scope)
 	row := office.identity(request.grant.operation)
-	state, ok := review.status(store.app, id, review.Family.Drive, row.qualified, binding, drive_now(nil))
-	linked := gmail_workflow_store_live(&store, home)
+	reviews, ready := review.open_at(store.app, false)
+	if !ready {return 3}
+	_, state := review.status(&reviews, id, {.Drive, row.qualified, binding}, drive_now(nil))
+	review_closed := review.close(&reviews)
+	linked := drive_account_live(&store, home, request.grant.account, scope)
 	closed := gmail_workflow_store_close(&store)
-	if !ok || !linked || !closed {return 3}
+	if state == .Unavailable || !review_closed || !linked || !closed {return 3}
 	line: [128]u8
 	return help_write(fmt.bprintf(line[:], "%v\n", state))
 }

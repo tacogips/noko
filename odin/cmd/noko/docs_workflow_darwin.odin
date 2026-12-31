@@ -25,7 +25,7 @@ DOCS_FIXTURE :: #config(NOKO_DOCS_FIXTURE, false)
 
 @(private)
 docs_fixture_home :: proc(home: string) -> bool {
-	when DOCS_FIXTURE {
+	if DOCS_FIXTURE {
 		return home != "" && home == string(posix.getenv("NOKO_DOCS_FIXTURE_HOME"))
 	} else {
 		return true
@@ -34,7 +34,7 @@ docs_fixture_home :: proc(home: string) -> bool {
 
 @(private)
 docs_now :: proc(_: rawptr) -> i64 {
-	when DOCS_FIXTURE {
+	if DOCS_FIXTURE {
 		if now, ok := strconv.parse_i64(string(posix.getenv("NOKO_DOCS_FIXTURE_NOW"))); ok && now > 0 {return now}
 		return 0
 	} else {
@@ -44,7 +44,7 @@ docs_now :: proc(_: rawptr) -> i64 {
 
 @(private)
 docs_fixture_cut :: proc(point: string) {
-	when DOCS_FIXTURE {
+	if DOCS_FIXTURE {
 		if string(posix.getenv("NOKO_DOCS_FIXTURE_CUT")) == point {posix._exit(42)}
 	}
 }
@@ -59,7 +59,7 @@ Docs_Fixture_Peer :: struct {
 
 @(private)
 docs_fixture_peer :: proc(peer: ^Docs_Fixture_Peer, home: string) -> (^tr.Test_Setup, bool) {
-	when DOCS_FIXTURE {
+	if DOCS_FIXTURE {
 		if !docs_fixture_home(home) || docs_now(nil) == 0 {return nil, false}
 		token_port, token_ok := strconv.parse_u64(string(posix.getenv("NOKO_DOCS_FIXTURE_OAUTH_PORT")))
 		docs_port, docs_ok := strconv.parse_u64(string(posix.getenv("NOKO_DOCS_FIXTURE_API_PORT")))
@@ -98,10 +98,11 @@ Docs_Work :: struct {
 	id: review.ID,
 	confirmation: review.Digest,
 	subject: review.Subject,
-	request: gd.Saved_Request,
+	input: ^gd.Saved_Input,
 	claim: review.Claim,
 	approval: review.Approval,
-	claimed, claim_attempted, launch_allowed: bool,
+	claimed, claim_attempted, receipt_durable: bool,
+	capacity: int,
 }
 
 @(private)
@@ -115,27 +116,36 @@ docs_work_active :: proc(raw: rawptr) -> bool {
 docs_oauth_active :: proc(raw: rawptr) -> bool {
 	work := (^Docs_Work)(raw)
 	// auth can hold the account lock. No inspection or host binding here.
-	return docs_work_active(raw) && gmail_workflow_store_live(work.store, work.home)
+	return docs_work_active(raw) && gmail_workflow_store_live(work.store, work.home) &&
+	       (work.input == nil || gd.saved_input_live(work.input, {raw, docs_work_active})) && docs_review_live(work)
 }
 
 @(private)
 docs_work_live :: proc(raw: rawptr) -> bool {
 	work := (^Docs_Work)(raw)
 	return docs_work_active(raw) && work.dispatch.live(work.dispatch.live_ctx) &&
-	       gmail_workflow_store_live(work.store, work.home) && docs_work_active(raw)
+	       gmail_workflow_store_live(work.store, work.home) &&
+	       (work.input == nil || gd.saved_input_live(work.input, {raw, docs_work_active})) && docs_work_active(raw)
 }
 
-// Immediately before both the first request and a definitive-401 retry,
-// require the original authenticated physical claim and a current approval.
 @(private)
 docs_transport_live :: proc(raw: rawptr) -> bool {
 	work := (^Docs_Work)(raw)
-	if !docs_work_live(raw) {return false}
+	return docs_work_live(raw) && docs_review_live(work)
+}
+
+@(private)
+docs_review_live :: proc(work: ^Docs_Work) -> bool {
 	if work.reviews == nil {return true}
 	now := docs_now(nil)
-	if now < work.approval.issued || now >= work.approval.expires {return false}
-	if !work.claimed {return true}
-	return review.dispatch_matches(work.reviews, &work.claim, docs_physical(work.dispatch.connector))
+	return review.linked(work.reviews) && now >= work.approval.issued && now < work.approval.expires
+}
+
+@(private)
+docs_claimed_live :: proc(raw: rawptr) -> bool {
+	work := (^Docs_Work)(raw)
+	return work.claimed && review.dispatch_matches(work.reviews, work.subject, work.claim,
+	                                               office_review_physical(work.dispatch.connector))
 }
 
 @(private)
@@ -183,31 +193,22 @@ docs_lease_acquire :: proc(raw: rawptr, account: string, need: google.Need, reje
 }
 
 @(private)
-docs_physical :: proc(d: rh.Native_Connector_Dispatch) -> review.Physical {
-	t := d.ticket
-	return {policy = review.Digest(d.policy), device = u64be(d.device), inode = u64be(d.inode),
-	        run = u64be(t.run_id), step = u32be(t.step), serial = u32be(t.serial),
-	        wave = u32be(t.wave), item = u32be(t.item)}
-}
-
-@(private)
 docs_effect_claim :: proc(raw: rawptr, prepared: ^gd.Prepared) -> bool {
 	work := (^Docs_Work)(raw)
-	if work.reviews == nil || work.claim_attempted || !docs_work_live(raw) {return false}
+	if work.reviews == nil || work.claim_attempted || !docs_transport_live(raw) {return false}
 	work.claim_attempted = true
 	view, valid := work.dispatch.view.(fp.Docs_View)
 	if !valid {return false}
-	request, subject, projected := docs_request(prepared, &view, work.request.input, work.subject.binding, work.subject.preview)
+	request, subject, projected := docs_request(prepared, &view, office_input_view(work.input).input, work.subject.binding, work.subject.preview)
 	if !projected || subject != work.subject {return false}
-	physical := docs_physical(work.dispatch.connector)
+	physical := office_review_physical(work.dispatch.connector)
 	docs_fixture_cut("before-claim")
 	claim, taken := review.consume(work.reviews, work.id, work.confirmation, subject,
-	                               physical, {request.body, request.upload}, docs_now(nil))
+	                               physical, {request.body, request.upload}, {raw, docs_now, docs_work_live})
 	if !taken {return false}
 	work.claim, work.claimed = claim, true
 	docs_fixture_cut("after-claim")
-	work.launch_allowed = docs_transport_live(raw)
-	return work.launch_allowed
+	return true
 }
 
 @(private)
@@ -262,15 +263,18 @@ docs_run_open :: proc(initial: Docs_Work, view: fp.Docs_View, grant: rh.Docs_Gra
 	if !bound {return 0, .Refused}
 	work.login = login
 	binding := docs_account_digest(work.store, view.operation, view.account, work.scope, login)
-	input, read := docs_input_read(grant.read_grant, view.input_sha256, a, work, docs_work_active)
-	if !read {return 0, .Refused if docs_work_active(work) else .Stopped}
-	defer docs_bytes_destroy(input.bytes, a)
+	handle, input_status := office_open_input(grant.read_grant, view.input_sha256, spec.DOCS_BODY_LIMIT,
+	                                          {work, docs_work_active}, a)
+	if input_status != .Ok {return 0, .Refused if docs_work_active(work) else .Stopped}
+	defer if handle.open {_ = gd.saved_input_close(&handle)}
+	if handle.open {work.input = &handle}
+	input := office_input_view(&handle)
 	prepared, status := gd.prepare_saved(fp.docs_selection(&view), input, a)
 	defer gd.prepared_destroy(&prepared)
 	if status != .Ok {return 0, .Refused}
 	request, subject, valid := docs_request(&prepared, &view, input.input, binding, pin)
 	if !valid {return 0, .Refused}
-	work.request, work.subject = request, subject
+	work.subject = subject
 	is_change := request.identity.effect == .Change
 	reviews: review.Store
 	reviews_open := false
@@ -283,7 +287,7 @@ docs_run_open :: proc(initial: Docs_Work, view: fp.Docs_View, grant: rh.Docs_Gra
 		if !opened {return 0, .Refused}
 		reviews_open = true
 		work.reviews = &reviews
-		approval, approved := review.inspect(&reviews, work.id, work.confirmation, subject, true, docs_now(nil))
+		approval, approved := office_review_inspect(&reviews, work.id, work.confirmation, &subject, true, docs_now(nil))
 		if !approved || approval.commitment == {} {return 0, .Refused}
 		work.approval = approval
 		commitment = approval.commitment
@@ -305,48 +309,49 @@ docs_run_open :: proc(initial: Docs_Work, view: fp.Docs_View, grant: rh.Docs_Gra
 	// lifetime: work, OAuth environment, clients and reviews outlive all
 	// synchronous hooks and are released only after execute_saved returns.
 	oauth := google.Env{store = &work.store.credentials, client = &oauth_client, ctx = work, now = docs_now,
-	                   cancel = work.cancel, deadline = work.deadline, exact_refresh_scope = work.scope,
+	                   cancel = work.cancel, deadline = work.deadline, exact_refresh_scope = work.scope, refresh_exact_scope_set = true,
 	                   admission = {work, docs_oauth_active}}
 	work.oauth = &oauth
 	env := gd.Env{google = &oauth, client = &api_client, cancel = work.cancel}
 	guard := gd.Guard{ctx = work, deadline = work.deadline, cancel = work.cancel, login = work.login,
 	                  active = docs_work_active, live = docs_transport_live, acquire = docs_lease_acquire,
-	                  lease_live = docs_lease_live, claim = docs_effect_claim}
-	out := strings.builder_from_bytes(result)
-	outcome := gd.execute_saved(&env, &prepared, &guard, &out)
-	if is_change && !work.claimed {
-		if work.claim_attempted {return 0, .Refused}
-		return 0, .Stopped if !docs_work_active(work) else .Failed
+	                  lease_live = docs_lease_live, claim = docs_effect_claim,
+	                  claimed_live = docs_claimed_live, finish = docs_finish}
+	work.capacity = len(result)
+	out, alloc_error := strings.builder_make_len_cap(0, min(4096, len(result)), a)
+	if alloc_error != nil {return 0, .Failed}
+	defer {
+		mem.zero_explicit(raw_data(out.buf), len(out.buf))
+		strings.builder_destroy(&out)
 	}
-	complete := outcome.status == .Ok && len(out.buf) != 0 && fc.result_valid(.Plugin, 0, out.buf[:])
+	outcome := gd.execute_saved(&env, &prepared, &guard, &out)
+	if !work.claimed && !docs_work_active(work) {return 0, .Stopped}
 	if is_change {
-		docs_fixture_cut("before-receipt")
-		receipt := docs_effect_receipt(outcome, complete, work.launch_allowed, out.buf[:], fp.docs_selection(&view))
-		finished := review.finish(&reviews, &work.claim, receipt)
-		discarded := review.discard_body(&reviews, &work.claim)
+		if !work.claimed && work.claim_attempted {return 0, .Refused}
+		if work.claimed && !work.receipt_durable {return 0, .Lost}
 		closed := review.close(&reviews)
 		reviews_open = false
 		work.reviews = nil
-		if !finished || !discarded || !closed || receipt.state == .Unknown || receipt.state == .Accepted_Unread {
-			return 0, .Lost
-		}
-		docs_fixture_cut("after-receipt")
+		if !closed {return 0, .Lost if work.claimed else .Failed}
 	}
-	if !complete {
-		if !work.launch_allowed && !docs_work_active(work) {return 0, .Stopped}
-		return 0, .Failed
+	if outcome.status == .Outcome_Unknown || outcome.effect == .Accepted_Unread ||
+	   outcome.effect == .Unknown || outcome.status == .Ok && len(out.buf) > len(result) && work.claimed {
+		return 0, .Lost
 	}
-	return len(out.buf), .Ok
+	if outcome.status != .Ok || len(out.buf) > len(result) {return 0, .Failed}
+	if !gd.saved_input_close(&handle) {return 0, .Lost if work.claimed else .Failed}
+	return copy(result, out.buf[:]), .Ok
 }
 
 @(private)
-docs_effect_receipt :: proc(outcome: gd.Outcome, complete, launch_allowed: bool, bytes: []u8, selection: spec.Selection) -> review.Receipt {
-	r: review.Receipt
-	switch {
-	case complete:
-		r.state, r.count, r.bytes = .Applied, 1, u64be(len(bytes))
-		r.result = docs_hash(bytes)
-		id := spec.docs_value(selection, .Document_Id)
+docs_finish :: proc(raw: rawptr, outcome: gd.Outcome, bytes: []u8) -> bool {
+	work := (^Docs_Work)(raw)
+	docs_fixture_cut("before-receipt")
+	receipt := office_review_receipt(outcome, bytes, work.capacity)
+	if receipt.state == .Applied {
+		receipt.count = 1
+		view := work.dispatch.view.(fp.Docs_View)
+		id := spec.docs_value(fp.docs_selection(&view), .Document_Id)
 		if id == "" {
 			if root, err := json.parse(bytes, .JSON, true, context.temp_allocator); err == .None {
 				if object, ok := root.(json.Object); ok {
@@ -354,17 +359,11 @@ docs_effect_receipt :: proc(outcome: gd.Outcome, complete, launch_allowed: bool,
 				}
 			}
 		}
-		if len(id) > 0 && len(id) <= len(r.id) && docs_receipt_id_valid(id) {copy(r.id[:], id)}
-	case outcome.status == .Ok || outcome.status == .Redaction_Failure || outcome.http >= 200 && outcome.http < 300:
-		r.state, r.count = .Accepted_Unread, 1
-	case outcome.http >= 400 && outcome.http < 500:
-		r.state = .Rejected
-	case !launch_allowed || outcome.status == .Transport_Failure:
-		r.state = .Not_Sent
-	case:
-		r.state = .Unknown
+		if len(id) <= len(receipt.id) && docs_receipt_id_valid(id) {copy(receipt.id[:], id)}
 	}
-	return r
+	work.receipt_durable = review.finish(work.reviews, work.subject, work.claim, receipt)
+	if work.receipt_durable {docs_fixture_cut("after-receipt")}
+	return work.receipt_durable
 }
 
 @(private)

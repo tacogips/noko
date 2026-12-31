@@ -97,7 +97,7 @@ sheets_account_open :: proc(home, account: string, id: spec.ID) -> (Sheets_Accou
 	if !opened {return {}, false}
 	published := false
 	defer if !published {_ = gmail_workflow_store_close(&store)}
-	summary, checked := auth.inspect(&store.credentials, google.SERVICE, account, include_policy = true)
+	summary, checked := saved_google_account_inspect(&store.credentials, account, sheets_now(nil))
 	defer auth.summary_destroy(&summary)
 	if checked != .Ok || !sheets_summary_valid(summary, scope) || !gmail_workflow_store_live(&store, home) {return {}, false}
 	store.binding.login = ([16]u8)(summary.login)
@@ -120,7 +120,7 @@ sheets_account_open :: proc(home, account: string, id: spec.ID) -> (Sheets_Accou
 @(private)
 sheets_account_live :: proc(a: ^Sheets_Account, lease: ^auth.Lease = nil) -> bool {
 	if !gmail_workflow_store_live(&a.store, a.home) {return false}
-	summary, checked := auth.inspect(&a.store.credentials, google.SERVICE, a.account, include_policy = true)
+	summary, checked := saved_google_account_inspect(&a.store.credentials, a.account, sheets_now(nil))
 	defer auth.summary_destroy(&summary)
 	if checked != .Ok || !sheets_summary_valid(summary, a.scope) ||
 	   ([16]u8)(summary.login) != a.store.binding.login {return false}
@@ -177,7 +177,7 @@ sheets_subject :: proc(a: ^Sheets_Account, v: fp.Sheets_View, read_path: string,
 	}
 	sheets_hash_bytes(&h, request.body)
 	sheets_hash_bytes(&h, request.upload)
-	return {.Sheets, id.qualified, a.seal, sheets_preview_seal(p), sheets_hash_finish(&h)}, true
+	return {.Sheets, id.qualified, a.seal, a.seal, sheets_preview_seal(p), sheets_hash_finish(&h)}, true
 }
 
 @(private)
@@ -198,6 +198,7 @@ sheets_slot_seal :: proc(s: review.Subject, g: ^rh.Sheets_Grant, approval: revie
 @(private)
 Sheets_Guard :: struct {
 	account: ^Sheets_Account,
+	input: ^office.Saved_Input,
 	dispatch: ^rh.Native_Dispatch,
 	env: ^google.Env,
 	reviews: ^review.Store,
@@ -205,7 +206,8 @@ Sheets_Guard :: struct {
 	approval: review.Approval,
 	physical: review.Physical,
 	claimed: review.Claim,
-	claim_attempted, claim_won, lease_issued: bool,
+	claim_attempted, claim_won, lease_issued, receipt_durable: bool,
+	capacity: int,
 }
 
 @(private)
@@ -221,7 +223,15 @@ sheets_guard_live :: proc(ctx: rawptr) -> bool {
 	guard := (^Sheets_Guard)(ctx)
 	return sheets_guard_active(ctx) && guard.dispatch.live(guard.dispatch.live_ctx) &&
 	       sheets_account_live(guard.account) &&
-	       (guard.reviews == nil || review.linked(guard.reviews)) && sheets_guard_active(ctx)
+	       sheets_review_live(guard) &&
+	       (guard.input == nil || office.saved_input_live(guard.input, {ctx, sheets_guard_active})) && sheets_guard_active(ctx)
+}
+
+@(private)
+sheets_review_live :: proc(guard: ^Sheets_Guard) -> bool {
+	if guard.reviews == nil {return true}
+	now := sheets_now(nil)
+	return review.linked(guard.reviews) && now >= guard.approval.issued && now < guard.approval.expires
 }
 
 // This callback is also used during auth refresh with the account record
@@ -230,7 +240,7 @@ sheets_guard_live :: proc(ctx: rawptr) -> bool {
 sheets_refresh_allowed :: proc(ctx: rawptr) -> bool {
 	guard := (^Sheets_Guard)(ctx)
 	return sheets_guard_active(ctx) && gmail_workflow_store_live(&guard.account.store, guard.account.home) &&
-	       (guard.reviews == nil || review.linked(guard.reviews))
+	       sheets_review_live(guard)
 }
 
 @(private)

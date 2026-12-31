@@ -63,9 +63,10 @@ canonical_fd :: proc(fd: posix.FD, expected: string) -> bool {
 @(private)
 directory_safe :: proc(fd: posix.FD) -> bool {
 	info: posix.stat_t
-	return posix.fstat(fd, &info) == .OK && posix.S_ISDIR(info.st_mode) &&
-	       (info.st_uid == 0 || info.st_uid == posix.geteuid()) &&
-	       u32(transmute(posix._mode_t)info.st_mode) & 0o022 == 0 && files.no_extended_acl(fd)
+	if posix.fstat(fd, &info) != .OK || !posix.S_ISDIR(info.st_mode) ||
+	   (info.st_uid != 0 && info.st_uid != posix.geteuid()) || !files.no_extended_acl(fd) {return false}
+	mode := u32(transmute(posix._mode_t)info.st_mode)
+	return mode & 0o022 == 0 || info.st_uid == 0 && mode & 0o1000 != 0
 }
 
 @(private)
@@ -112,7 +113,9 @@ open_parent :: proc(path: string, live: transport.Live_Admission) -> (Path_Handl
 	}
 	p.parent = fd_identity(p.dir)
 	end := max(1, len(path) - len(rest) - 1)
+	parent_info: posix.stat_t
 	if p.parent.inode == 0 || p.parent.owner != u64(posix.geteuid()) ||
+	   posix.fstat(p.dir, &parent_info) != .OK || u32(transmute(posix._mode_t)parent_info.st_mode) & 0o022 != 0 ||
 	   !canonical_fd(p.dir, path[:end]) {return {}, false}
 	copy(p.leaf[:], rest)
 	published = true
@@ -209,10 +212,9 @@ saved_sink_open :: proc(path, create_grant, overwrite_grant: string, replace: bo
 	published := false
 	defer if !published {_ = saved_sink_close(&h)}
 	if !files.private_directory(p.dir) || !path_live(live) {return {}, .Admission_Denied}
+	// Hold the owner-only parent lock from target inspection to publication.
+	if saved_flock(p.dir, 2 | 4) != 0 {return {}, .Admission_Denied} // LOCK_EX | LOCK_NB
 	if replace {
-		// Hold the owner-only parent lock from target inspection to
-		// publication. A filesystem without this lock is refused.
-		if saved_flock(p.dir, 2 | 4) != 0 {return {}, .Admission_Denied} // LOCK_EX | LOCK_NB
 		h.old = posix.openat(p.dir, cstring(&p.leaf[0]), {.NOFOLLOW, .CLOEXEC, .NONBLOCK})
 		if h.old < 0 {return {}, .Admission_Denied}
 		h.replacing = true

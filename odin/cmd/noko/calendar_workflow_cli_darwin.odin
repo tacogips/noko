@@ -10,7 +10,6 @@ import clispec "../../catalog/clispec"
 import auth "../../connectors/auth"
 import cal "../../connectors/calendar"
 import spec "../../connectors/calendar/spec"
-import google "../../connectors/google"
 import review "../../connectors/productivityreview"
 import fp "../../flowplan"
 import fr "../../flowrun"
@@ -163,7 +162,7 @@ calendar_review_at :: proc(home: string, v: fp.Calendar_View, preview: rh.Native
 	store, opened := gmail_workflow_store_open(home)
 	if !opened {return calendar_workflow_error("Account unavailable.", 3)}
 	defer if store.app_open {_ = gmail_workflow_store_close(&store)}
-	sum, inspected := auth.inspect(&store.credentials, google.SERVICE, v.account)
+	sum, inspected := saved_google_account_inspect(&store.credentials, v.account, gmail_workflow_now(nil))
 	defer auth.summary_destroy(&sum)
 	if inspected != .Ok || !calendar_summary_valid(v, sum) {return calendar_workflow_error("Writer sign-in required.", 3)}
 	subject := calendar_subject(v, preview, cal.saved_request_digest(&prepared), calendar_binding(v, &store, sum.login))
@@ -205,7 +204,7 @@ calendar_workflow_status :: proc(options: Calendar_CLI_Options) -> int {
 	if !opened {return calendar_workflow_error("Account unavailable.", 3)}
 	defer if store.app_open {_ = gmail_workflow_store_close(&store)}
 	v := fp.Calendar_View{version = spec.VERSION, account = options.account, selection = {id = options.id}}
-	sum, inspected := auth.inspect(&store.credentials, google.SERVICE, options.account)
+	sum, inspected := saved_google_account_inspect(&store.credentials, options.account, gmail_workflow_now(nil))
 	defer auth.summary_destroy(&sum)
 	if inspected != .Ok || !calendar_summary_valid(v, sum) {return calendar_workflow_error("Account refused.", 3)}
 	binding := calendar_binding(v, &store, sum.login)
@@ -240,7 +239,7 @@ calendar_workflow_status :: proc(options: Calendar_CLI_Options) -> int {
 @(private)
 calendar_account_current :: proc(home: string, store: ^Gmail_Workflow_Store, v: fp.Calendar_View, login: auth.Login) -> bool {
 	if !gmail_workflow_store_live(store, home) {return false}
-	sum, st := auth.inspect(&store.credentials, google.SERVICE, v.account)
+	sum, st := saved_google_account_inspect(&store.credentials, v.account, gmail_workflow_now(nil))
 	defer auth.summary_destroy(&sum)
 	return st == .Ok && calendar_summary_valid(v, sum) && sum.login == login &&
 	       gmail_workflow_store_live(store, home)
