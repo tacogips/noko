@@ -7,9 +7,9 @@ module relay {
   }
   type Replay = { key: str, signed: str, canonical: str, expires: int }
   type State = {
-    link: str, draft: str, stamp: int, needsReopen: bool, page: bool, flagged: bool,
+    link: str, draft: str, draftPrior: str, stamp: int, needsReopen: bool, page: bool, flagged: bool,
     pending: Pending, replay: Replay, quotaRows: int, held: bool,
-    candidate: bool, batchChecked: bool, receipt: bool, seen: bool, cursor: str, cleaned: bool,
+    candidate: bool, batchChecked: bool, receipt: bool, seen: bool, indexed: bool, cursor: str, cleaned: bool,
     accepts: int, promotions: int, promotionProven: bool
   }
   var s: State
@@ -24,8 +24,8 @@ module relay {
     key: "", binding: "", prior: "", token: "", wire: "", checksum: ""
   }
   pure val emptyReplay: Replay = { key: "", signed: "", canonical: "", expires: 0 }
-  // Symbolic witnesses for exact components. Each mismatched input below
-  // changes only its selected component, leaving all others exact.
+  // Key and Checksum name the exact components of the committed admission,
+  // whether Original or Room. A competing delivery never occupies the slot.
   pure val original: Pending = {
     key: "Key", binding: "Binding", prior: "Prior",
     token: "Token", wire: "Wire", checksum: "Checksum"
@@ -34,12 +34,17 @@ module relay {
   pure def draftSigned(frame: str): str =
     if (Set("SignedConflict", "BodyConflict").contains(frame)) "ChangedSigned" else "Signed"
   pure def draftCanonical(frame: str): str =
-    if (Set("CanonicalConflict", "BodyConflict").contains(frame)) "ChangedCanonical" else "Canonical"
-  pure def draftPage(frame: str): Pending =
-    if (frame == "BodyConflict") { ...original, wire: "ChangedWire", checksum: "ChangedChecksum" }
-    else if (Set("SignedConflict", "CanonicalConflict").contains(frame))
-      { ...original, checksum: "ChangedChecksum" }
-    else original
+    if (frame == "BodyConflict") "ChangedCanonical" else "Canonical"
+  pure def draftPage(frame: str, prior: str, key: str): Pending = {
+    val changedBody = frame == "BodyConflict"
+    val changed = key != original.key or prior != original.prior or draftSigned(frame) != "Signed"
+    {
+      ...original, key: key, prior: prior,
+      token: if (changedBody) "ChangedToken" else original.token,
+      wire: if (changedBody) "ChangedWire" else original.wire,
+      checksum: if (changed) "ChangedChecksum" else original.checksum
+    }
+  }
   pure def bump(n: int): int = if (n < 2) n + 1 else 2
   pure def fresh(stamp: int, now: int): bool =
     now > 0 and now <= maxClock and stamp >= now - skew and stamp <= now + skew
@@ -60,17 +65,24 @@ module relay {
     s.candidate implies s.pending == original and s.cursor == "Prior",
     s.batchChecked implies s.candidate and not(s.needsReopen),
     s.seen implies s.receipt,
+    s.indexed implies s.seen and s.receipt,
     s.cursor == "Successor" implies s.promotions == 1 and s.promotionProven
-      and s.receipt and s.seen,
+      and s.receipt and s.seen and s.indexed,
     s.flagged implies s.cursor == "Successor" and s.pending == original,
-    s.link == "Closed" implies s.draft == "" and not(s.page) and not(s.flagged)
+    s.link == "Closed" implies s.draft == "" and not(s.page) and not(s.flagged),
+    Set("", "Prior", "Successor").contains(s.draftPrior),
+    (s.draftPrior == "") == (s.draft == ""),
+    (s.stamp == 0) == (s.draft == ""),
+    s.draft != "" implies s.link == "Open" and s.stamp > 0,
+    s.draftPrior == "Successor" implies s.cursor == "Successor",
+    s.needsReopen implies Set("Unknown", "Open", "Closed", "Invalid").contains(row.result)
   }
 
   action init = all {
     s' = {
-      link: "Closed", draft: "", stamp: 0, needsReopen: false, page: false, flagged: false,
+      link: "Closed", draft: "", draftPrior: "", stamp: 0, needsReopen: false, page: false, flagged: false,
       pending: emptyPending, replay: emptyReplay, quotaRows: 0, held: false,
-      candidate: false, batchChecked: false, receipt: false, seen: false, cursor: "Prior",
+      candidate: false, batchChecked: false, receipt: false, seen: false, indexed: false, cursor: "Prior",
       cleaned: false, accepts: 0, promotions: 0, promotionProven: false
     },
     row' = { op: "init", args: List(), result: "", token: "", wire: "" }
@@ -83,6 +95,10 @@ module relay {
 
   val connected = s.link == "Open" and not(s.needsReopen)
   val pendingPresent = s.pending.key != ""
+  val roomAdmitted = s.replay.expires == base + 601 + lifetime
+
+  def draftKey(frame: str): str =
+    if (s.accepts == 0 or (frame == "Room") == roomAdmitted) original.key else "OtherKey"
 
   action seedQuota(quotaClass: str): bool = all {
     s.link == "Closed" and s.accepts == 0 and s.quotaRows == 0 and not(s.needsReopen),
@@ -96,7 +112,8 @@ module relay {
   }
 
   pure def drop(image: State): State = {
-    ...image, link: "Closed", draft: "", stamp: 0, page: false, flagged: false, batchChecked: false
+    ...image, link: "Closed", draft: "", draftPrior: "", stamp: 0, page: false, flagged: false,
+    batchChecked: false
   }
 
   action disconnect = all {
@@ -144,32 +161,38 @@ module relay {
         else Set("Original", "Early", "TooEarly", "TooLate", "IncompleteFrame").contains(frame)
           and clock == "Base"
       } else if (s.cleaned) {
-        s.replay.expires == base + lifetime and
-          (if (frame == "Original") Set("BeforeExpiry", "AtExpiry", "AfterExpiry").contains(clock)
-           else Set("SignedConflict", "CanonicalConflict", "BodyConflict").contains(frame) and clock == "AtExpiry")
-      } else Set("Original", "BodyConflict").contains(frame) and clock == "Base",
+        if (roomAdmitted) frame == "Room" and clock == "AfterExpiry"
+        else if (frame == "Original") Set("BeforeExpiry", "AtExpiry", "AfterExpiry").contains(clock)
+        else Set("SignedConflict", "CanonicalConflict", "BodyConflict").contains(frame) and clock == "AtExpiry"
+      } else (Set("Original", "BodyConflict").contains(frame) and clock == "Base")
+        or (roomAdmitted and frame == "Room" and clock == "AfterExpiry"),
       record("exchange", List(frame, clock), if (valid) "Page" else "Invalid",
-        if (valid) draftPage(frame) else emptyPending,
-        if (valid) { ...s, draft: frame, stamp: stamp } else s)
+        if (valid) draftPage(frame, s.cursor, draftKey(frame)) else emptyPending,
+        if (valid) { ...s, draft: frame, draftPrior: s.cursor, stamp: stamp } else drop(s))
     }
   }
+
+  val observedDraft: Pending = draftPage(s.draft, s.draftPrior, draftKey(s.draft))
+
+  // The raw prepare comparison uses the captured request. The owner gate
+  // below must first compare its predecessor with the current checkpoint.
+  def compareDraft(now: int): str =
+    if (pendingPresent) { if (observedDraft == s.pending) "Publish" else "Denied" }
+    else if (not(fresh(s.stamp, now))) "Denied"
+    else if (s.replay.key != "" and observedDraft.key == s.replay.key and s.replay.expires >= now) {
+      // CanonicalConflict exchanges authentic bytes and perturbs only
+      // the canonical operand of the retained evidence comparison.
+      val canonical = if (s.draft == "CanonicalConflict") "ChangedCanonical" else draftCanonical(s.draft)
+      if (draftSigned(s.draft) == s.replay.signed and canonical == s.replay.canonical) "Duplicate" else "Denied"
+    } else if (now <= base + lifetime and s.quotaRows >= quota) "Hold"
+    else "Publish"
 
   action prepare(evidence: str, clock: str, write: str): bool = {
     val now = clockAt(clock)
     val expired = now > base + lifetime
-    val stale = evidence != exact or (not(pendingPresent) and not(fresh(s.stamp, now)))
-    val same = draftSigned(s.draft) == s.replay.signed and draftCanonical(s.draft) == s.replay.canonical
-    val observed = draftPage(s.draft)
-    val page = if (s.cursor == "Prior") observed
-      else { ...observed, prior: "Successor", checksum: "ChangedChecksum" }
-    val retained = s.replay.key != "" and s.replay.expires >= now
     val used = if (expired) 0 else s.quotaRows
     val result =
-      if (stale) "Denied"
-      else if (pendingPresent) { if (page == s.pending) "Publish" else "Denied" }
-      else if (retained) { if (same) "Duplicate" else "Denied" }
-      else if (used >= quota) "Hold"
-      else "Publish"
+      if (evidence != exact or s.draftPrior != s.cursor) "Denied" else compareDraft(now)
     val insert = result == "Publish" and not(pendingPresent) and write != "Old"
     val unknown = result == "Publish" and write != "Commit"
     val consume = not(unknown) and (result == "Publish" or result == "Duplicate")
@@ -184,10 +207,11 @@ module relay {
       result != "Publish" or pendingPresent or s.accepts == 0,
       record("prepare", List(evidence, clock, write), if (unknown) "Unknown" else result,
         emptyPending, {
-          ...s, draft: if (consume) "" else s.draft, stamp: if (consume) 0 else s.stamp,
+          ...s, draft: if (consume) "" else s.draft, draftPrior: if (consume) "" else s.draftPrior,
+          stamp: if (consume) 0 else s.stamp,
           needsReopen: unknown, held: s.held or result == "Hold",
-          pending: if (insert) page else s.pending,
-          replay: if (insert) { key: page.key, signed: draftSigned(s.draft), canonical: draftCanonical(s.draft),
+          pending: if (insert) observedDraft else s.pending,
+          replay: if (insert) { key: observedDraft.key, signed: draftSigned(s.draft), canonical: draftCanonical(s.draft),
             expires: now + lifetime } else s.replay,
           quotaRows: if (insert) used else s.quotaRows,
           accepts: if (insert) bump(s.accepts) else s.accepts
@@ -195,22 +219,32 @@ module relay {
     }
   }
 
-  // Exchange is fenced after Unknown until the store is reopened. Prior
-  // returns the original token and wire; a successor only reports a flag.
+  // Raw recovery compares the request to the retained handoff. It cannot
+  // establish that the request represents the actual owner checkpoint.
+  def rawRecovery(position: str): { result: str, output: Pending, hint: bool } = {
+    val page = pendingPresent and position == s.pending.prior
+    val hint = pendingPresent and position == "Successor"
+    {
+      result: if (page) "Page" else if (not(pendingPresent) or hint) "Idle" else "Invalid",
+      output: if (page) s.pending else emptyPending,
+      hint: hint
+    }
+  }
+
   action reopen(position: str, clock: str): bool = {
     val prior = position == "Prior"
     val successor = position == "Successor"
     val matching = (prior or successor) and position == s.cursor
-    val result = if (not(pendingPresent)) "Idle"
-      else if (not(matching)) "Invalid" else if (successor) "Idle" else "Page"
+    val raw = rawRecovery(position)
+    val result = if (pendingPresent and not(matching)) "Invalid" else raw.result
     all {
       s.link == "Open" and s.draft == "",
       if (pendingPresent) Set("Base", "AfterExpiry").contains(clock) else clock == "Base",
       record("reopen", List(position, clock), result,
-        if (result == "Page") s.pending else emptyPending, {
+        if (result == "Invalid") emptyPending else raw.output, {
           ...s, needsReopen: if (result == "Invalid") s.needsReopen else false,
           page: result == "Page", batchChecked: false,
-          flagged: result == "Idle" and successor and pendingPresent
+          flagged: matching and raw.hint
         })
     }
   }
@@ -241,8 +275,8 @@ module relay {
       allowed or write == "Commit",
       record("receipt", List(evidence, write),
         if (not(allowed)) "Invalid" else if (write == "Commit") "Ok" else "Unknown",
-        emptyPending, {
-          ...s, receipt: allowed and write != "Old", batchChecked: write == "Commit", needsReopen: write != "Commit"
+        emptyPending, if (not(allowed)) s else {
+          ...s, receipt: write != "Old", batchChecked: write == "Commit", needsReopen: write != "Commit"
         })
     }
   }
@@ -250,18 +284,21 @@ module relay {
   action seen(evidence: str, write: str): bool = {
     val allowed = evidence == exact
     all {
-      connected and s.candidate and s.batchChecked and s.receipt and not(s.seen),
+      connected and s.candidate and s.batchChecked and s.receipt and not(s.indexed),
       allowed or write == "Commit",
+      // Exact witness work resyncs the receipt and may reuse the same leaf.
+      // The leaf and the drained index survive distinct write boundaries.
       record("seen", List(evidence, write),
         if (not(allowed)) "Invalid" else if (write == "Commit") "Ok" else "Unknown",
-        emptyPending, {
-          ...s, seen: allowed and write != "Old", batchChecked: write == "Commit", needsReopen: write != "Commit"
+        emptyPending, if (not(allowed)) s else {
+          ...s, seen: s.seen or write != "Old", indexed: write == "Commit",
+          batchChecked: write == "Commit", needsReopen: write != "Commit"
         })
     }
   }
 
   action promote(evidence: str, write: str): bool = {
-    val proven = s.receipt and s.seen and evidence == exact
+    val proven = s.receipt and s.seen and s.indexed and evidence == exact
     val committed = proven and write != "Old"
     all {
       connected and s.candidate and s.batchChecked,
@@ -280,7 +317,7 @@ module relay {
 
   action settled(position: str, evidence: str, write: str): bool = {
     val positioned = position == "Successor" and s.cursor == position
-    val ownerProven = s.receipt and s.seen and evidence == exact
+    val ownerProven = s.receipt and s.seen and s.indexed and evidence == exact
     val allowed = positioned and ownerProven
     val removed = allowed and write != "Old"
     all {
@@ -372,10 +409,11 @@ module relay {
     .then(fragment("Header")).then(lost).expect(not(noDraftLoss))
     .then(connect).then(fragment("Length")).then(lost).expect(not(noDraftLoss))
     .then(connect).then(fragment("Payload")).then(lost).expect(not(noDraftLoss))
-    .then(connect).then(exchange("IncompleteFrame", "Base")).expect(row.result == "Invalid" and s.draft == "")
-    .then(exchange("TooEarly", "Base")).expect(row.result == "Invalid")
-    .then(exchange("TooLate", "Base")).expect(row.result == "Invalid")
-    .then(exchange("Early", "Base")).expect(row.result == "Page")
+    .then(connect).then(exchange("IncompleteFrame", "Base"))
+    .expect(safe and row.result == "Invalid" and s.link == "Closed" and s.draft == "")
+    .then(connect).then(exchange("TooEarly", "Base")).expect(row.result == "Invalid" and s.link == "Closed")
+    .then(connect).then(exchange("TooLate", "Base")).expect(row.result == "Invalid" and s.link == "Closed")
+    .then(connect).then(exchange("Early", "Base")).expect(row.result == "Page")
     .then(disconnect).then(connect).then(exchange("Original", "Base"))
     .expect(row.result == "Page" and s.draft == "Original")
     .then(disconnect).then(connect).then(reopen("Prior", "Base"))
@@ -385,6 +423,7 @@ module relay {
     .then(prepare("Ticket", "Base", "Commit")).expect(row.result == "Denied" and s.accepts == 0)
     .then(prepare(exact, "Base", "Commit")).expect(row.result == "Publish" and s.pending == original)
     .then(exchange("BodyConflict", "Base"))
+    .expect(row.result == "Page" and row.token == "ChangedToken" and row.wire == "ChangedWire")
     .then(prepare(exact, "Base", "Commit")).expect(row.result == "Denied" and s.pending == original)
     .then(disconnect).then(connect).then(exchange("Original", "Base"))
     .then(prepare(exact, "AfterExpiry", "Commit")).expect(row.result == "Publish" and s.accepts == 1)
@@ -426,11 +465,200 @@ module relay {
     .then(exchange("BodyConflict", "AtExpiry")).then(prepare(exact, "AtExpiry", "Commit"))
     .expect(not(noCollision) and s.replay.signed == "Signed" and s.replay.canonical == "Canonical")
     .then(disconnect).then(connect).then(exchange("Original", "AfterExpiry"))
-    .expect(safe and row.result == "Invalid" and s.accepts == 1 and not(pendingPresent))
+    .expect(safe and row.result == "Invalid" and s.link == "Closed" and s.accepts == 1 and not(pendingPresent))
 
   run room_run = init.then(seedQuota("Full")).then(connect).then(exchange("Room", "AtExpiry"))
     .then(prepare(exact, "AtExpiry", "Commit"))
     .expect(row.result == "Hold" and s.quotaRows == quota and s.draft == "Room" and s.accepts == 0)
     .then(prepare(exact, "AfterExpiry", "Commit"))
     .expect(safe and not(noRoomRetry) and s.pending == original and s.replay.expires == base + 1201)
+
+  // Run these tests separately without exporting ITF.
+  run stale_draft_after_cleanup_test = init.then(connect).then(exchange("Original", "Base"))
+    .then(prepare(exact, "Base", "Commit")).then(exchange("Original", "Base"))
+    .then(saveCandidate(exact, "Commit")).then(receipt(exact, "Commit"))
+    .then(seen(exact, "Commit")).then(promote(exact, "Commit"))
+    .expect(safe and s.cursor == "Successor" and s.draftPrior == "Prior" and observedDraft == original)
+    .then(settled("Successor", exact, "Commit"))
+    .expect(row.result == "True" and compareDraft(clockAt("AtExpiry")) == "Duplicate")
+    .then(prepare(exact, "AtExpiry", "Commit"))
+    .expect(safe and row.result == "Denied" and s.draft == "Original" and s.draftPrior == "Prior"
+      and s.stamp == base + skew and not(pendingPresent) and s.cleaned and s.accepts == 1 and s.promotions == 1
+      and s.replay == { key: original.key, signed: "Signed", canonical: "Canonical", expires: base + lifetime })
+    .then(disconnect).then(connect).then(exchange("Original", "AtExpiry"))
+    .expect(row.result == "Page" and s.draftPrior == "Successor" and observedDraft.prior == "Successor"
+      and observedDraft.checksum != original.checksum)
+    .then(prepare(exact, "AtExpiry", "Commit"))
+    .expect(safe and row.result == "Duplicate" and s.draft == "" and s.draftPrior == "" and s.stamp == 0
+      and s.accepts == 1 and s.promotions == 1)
+
+  run stale_draft_before_cleanup_test = init.then(connect).then(exchange("Original", "Base"))
+    .then(prepare(exact, "Base", "Commit")).then(exchange("Original", "Base"))
+    .then(saveCandidate(exact, "Commit")).then(receipt(exact, "Commit"))
+    .then(seen(exact, "Commit")).then(promote(exact, "Commit"))
+    .expect(compareDraft(clockAt("AfterExpiry")) == "Publish")
+    .then(prepare(exact, "AfterExpiry", "Commit"))
+    .expect(safe and row.result == "Denied" and s.draft == "Original" and s.draftPrior == "Prior"
+      and s.stamp == base + skew and s.pending == original and s.replay.expires == base + lifetime
+      and s.accepts == 1 and s.promotions == 1)
+    .then(disconnect).then(connect).then(exchange("Original", "Base"))
+    .expect(row.result == "Page" and s.draftPrior == "Successor"
+      and observedDraft.prior != s.pending.prior and observedDraft.checksum != s.pending.checksum)
+    .then(prepare(exact, "AfterExpiry", "Commit"))
+    .expect(safe and row.result == "Denied" and s.draftPrior == "Successor" and s.pending == original)
+
+  run room_identity_test = init.then(seedQuota("Full")).then(connect).then(exchange("Room", "AtExpiry"))
+    .then(prepare(exact, "AtExpiry", "Commit"))
+    .expect(row.result == "Hold" and s.draftPrior == "Prior" and s.stamp == base + lifetime)
+    .then(prepare(exact, "AfterExpiry", "Commit"))
+    .expect(row.result == "Publish" and s.pending == original and roomAdmitted)
+    .then(exchange("Room", "AfterExpiry"))
+    .expect(row.result == "Page" and observedDraft == s.pending and s.stamp == base + lifetime)
+    .then(prepare(exact, "AfterExpiry", "Commit"))
+    .expect(row.result == "Publish" and s.draft == "" and s.accepts == 1)
+    .then(exchange("Original", "Base"))
+    .expect(row.result == "Page" and observedDraft.token == s.pending.token and observedDraft.wire == s.pending.wire
+      and observedDraft.key != s.pending.key and observedDraft.checksum != s.pending.checksum)
+    .then(prepare(exact, "Base", "Commit"))
+    .expect(row.result == "Denied" and s.draft == "Original" and s.pending == original and roomAdmitted)
+    .then(disconnect).then(connect).then(exchange("BodyConflict", "Base"))
+    .expect(row.token == "ChangedToken" and row.wire == "ChangedWire" and observedDraft.key != s.pending.key)
+    .then(prepare(exact, "Base", "Commit"))
+    .expect(row.result == "Denied" and s.draft == "BodyConflict" and s.pending == original and roomAdmitted)
+    .then(disconnect).then(connect).then(saveCandidate(exact, "Commit")).then(receipt(exact, "Commit"))
+    .then(seen(exact, "Commit")).then(promote(exact, "Commit")).then(settled("Successor", exact, "Commit"))
+    .then(exchange("Room", "AfterExpiry")).then(prepare(exact, "AfterExpiry", "Commit"))
+    .expect(safe and row.result == "Duplicate" and s.draftPrior == "" and s.accepts == 1
+      and s.promotions == 1 and s.cleaned and roomAdmitted and not(pendingPresent))
+
+  run room_ambiguous_commit_test = init.then(seedQuota("Full")).then(connect).then(exchange("Room", "AtExpiry"))
+    .then(prepare(exact, "AfterExpiry", "Old"))
+    .expect(safe and row.result == "Unknown" and s.needsReopen and s.draft == "Room"
+      and s.draftPrior == "Prior" and s.stamp == base + lifetime and not(roomAdmitted)
+      and s.pending == emptyPending and s.replay == emptyReplay and s.quotaRows == quota)
+    .then(disconnect).then(connect).then(reopen("Prior", "Base"))
+    .expect(row.result == "Idle" and not(s.needsReopen) and s.draftPrior == "")
+    .then(exchange("Room", "AfterExpiry")).then(prepare(exact, "AfterExpiry", "New"))
+    .expect(safe and row.result == "Unknown" and s.needsReopen and s.draft == "Room"
+      and s.draftPrior == "Prior" and s.stamp == base + lifetime and roomAdmitted
+      and s.pending == original and s.accepts == 1 and s.quotaRows == 0)
+    .then(disconnect).then(connect).then(reopen("Prior", "AfterExpiry"))
+    .expect(safe and row.result == "Page" and row.token == original.token and row.wire == original.wire
+      and not(s.needsReopen) and s.draftPrior == "" and s.pending == original and roomAdmitted)
+
+  run retained_digest_comparison_test = init.then(connect).then(exchange("Original", "Base"))
+    .then(prepare(exact, "Base", "Commit")).then(saveCandidate(exact, "Commit"))
+    .then(receipt(exact, "Commit")).then(seen(exact, "Commit"))
+    .then(promote(exact, "Commit")).then(settled("Successor", exact, "Commit"))
+    .then(exchange("SignedConflict", "AtExpiry"))
+    .expect(row.result == "Page" and row.token == original.token and row.wire == original.wire
+      and draftSigned(s.draft) == "ChangedSigned" and draftCanonical(s.draft) == "Canonical")
+    .then(prepare(exact, "AtExpiry", "Commit"))
+    .expect(row.result == "Denied" and s.draft == "SignedConflict" and s.accepts == 1)
+    .then(disconnect).then(connect).then(exchange("CanonicalConflict", "AtExpiry"))
+    .expect(row.result == "Page" and observedDraft == draftPage("Original", "Successor", original.key)
+      and draftSigned(s.draft) == "Signed" and draftCanonical(s.draft) == "Canonical")
+    .then(prepare("Authority", "AtExpiry", "Commit"))
+    .expect(row.result == "Denied" and s.draft == "CanonicalConflict" and s.draftPrior == "Successor")
+    .then(prepare(exact, "AfterExpiry", "Commit"))
+    .expect(row.result == "Denied" and s.draft == "CanonicalConflict")
+    .then(prepare(exact, "AtExpiry", "Commit"))
+    .expect(safe and row.result == "Denied" and s.draft == "CanonicalConflict"
+      and s.stamp == base + skew and s.accepts == 1 and not(pendingPresent)
+      and s.replay == { key: original.key, signed: "Signed", canonical: "Canonical", expires: base + lifetime })
+
+  run recovery_owner_mismatch_test = init.then(connect).then(exchange("Original", "Base"))
+    .then(prepare(exact, "Base", "New")).then(disconnect).then(connect)
+    .expect(s.cursor == "Prior" and s.needsReopen and rawRecovery("Successor").result == "Idle"
+      and rawRecovery("Successor").hint and rawRecovery("Successor").output == emptyPending)
+    .then(reopen("Successor", "Base"))
+    .expect(row.result == "Invalid" and row.token == "" and row.wire == ""
+      and s.needsReopen and not(s.flagged) and not(s.page) and not(s.candidate) and not(s.cleaned))
+    .then(reopen("Prior", "AfterExpiry")).then(saveCandidate(exact, "Commit"))
+    .then(receipt(exact, "Commit")).then(seen(exact, "Commit")).then(promote(exact, "New"))
+    .expect(s.cursor == "Successor" and s.needsReopen and rawRecovery("Prior").result == "Page"
+      and rawRecovery("Prior").output == original and not(rawRecovery("Prior").hint))
+    .then(disconnect).then(connect).then(reopen("Prior", "Base"))
+    .expect(row.result == "Invalid" and row.token == "" and row.wire == ""
+      and s.needsReopen and not(s.flagged) and not(s.page) and not(s.candidate) and not(s.cleaned))
+    .then(reopen("Successor", "Base"))
+    .expect(safe and row.result == "Idle" and s.flagged and not(s.needsReopen) and s.pending == original)
+
+  run seen_index_repair_test = init.then(connect).then(exchange("Original", "Base"))
+    .then(prepare(exact, "Base", "Commit")).then(saveCandidate(exact, "Old"))
+    .expect(row.result == "Unknown" and not(s.candidate) and s.cursor == "Prior" and s.pending == original)
+    .then(disconnect).then(connect).then(reopen("Prior", "Base")).then(saveCandidate(exact, "New"))
+    .expect(row.result == "Unknown" and s.candidate and not(s.batchChecked) and s.cursor == "Prior")
+    .then(disconnect).then(connect).then(reopen("Prior", "Base")).then(verifyBatch(exact))
+    .then(receipt("Wrong", "Commit"))
+    .expect(row.result == "Invalid" and s.batchChecked and not(s.receipt))
+    .then(receipt(exact, "Old"))
+    .expect(row.result == "Unknown" and s.candidate and not(s.receipt))
+    .then(disconnect).then(connect).then(reopen("Prior", "Base")).then(verifyBatch(exact))
+    .then(receipt(exact, "New"))
+    .expect(row.result == "Unknown" and s.candidate and s.receipt and not(s.seen) and not(s.indexed))
+    .then(disconnect).then(connect).then(reopen("Prior", "Base")).then(verifyBatch(exact))
+    .then(seen(exact, "Old"))
+    .expect(row.result == "Unknown" and not(s.seen) and not(s.indexed))
+    .then(disconnect).then(connect).then(reopen("Prior", "Base")).then(verifyBatch(exact))
+    .then(seen(exact, "New"))
+    .expect(row.result == "Unknown" and s.seen and not(s.indexed))
+    .then(disconnect).then(connect).then(reopen("Prior", "Base")).then(verifyBatch(exact))
+    .then(promote(exact, "Commit"))
+    .expect(row.result == "Invalid" and s.cursor == "Prior" and s.promotions == 0 and not(s.indexed))
+    .then(seen("Wrong", "Commit"))
+    .expect(row.result == "Invalid" and s.batchChecked and s.seen and not(s.indexed))
+    .then(seen(exact, "Old"))
+    .expect(row.result == "Unknown" and s.seen and not(s.indexed))
+    .then(disconnect).then(connect).then(reopen("Prior", "Base")).then(verifyBatch(exact))
+    .then(seen(exact, "Commit"))
+    .expect(row.result == "Ok" and s.seen and s.indexed)
+    .then(promote(exact, "Old"))
+    .expect(row.result == "Unknown" and s.pending == original and s.candidate and s.indexed
+      and s.cursor == "Prior" and s.promotions == 0)
+    .then(disconnect).then(connect).then(reopen("Prior", "Base")).then(verifyBatch(exact))
+    .then(promote(exact, "New"))
+    .expect(safe and row.result == "Unknown" and s.pending == original and not(s.candidate) and not(s.page)
+      and s.indexed and s.cursor == "Successor" and s.promotions == 1)
+
+  run settlement_images_test = init.then(connect).then(exchange("Original", "Base"))
+    .then(prepare(exact, "Base", "Commit")).then(saveCandidate(exact, "Commit"))
+    .then(receipt(exact, "Commit")).then(seen(exact, "Commit")).then(promote(exact, "Commit"))
+    .then(reopen("Successor", "Base")).expect(row.result == "Idle" and s.flagged)
+    .then(settled("Successor", "Log", "Commit"))
+    .expect(row.result == "Unwitnessed" and s.flagged and s.pending == original)
+    .then(settled("Successor", exact, "Old"))
+    .expect(row.result == "Unknown" and s.needsReopen and s.pending == original and not(s.cleaned))
+    .then(disconnect).then(connect).then(reopen("Successor", "Base"))
+    .expect(row.result == "Idle" and s.flagged and not(s.needsReopen))
+    .then(settled("Successor", exact, "New"))
+    .expect(row.result == "Unknown" and s.needsReopen and not(s.flagged) and not(pendingPresent) and s.cleaned)
+    .then(disconnect).then(connect).then(reopen("Successor", "Base"))
+    .expect(safe and row.result == "Idle" and not(s.flagged) and not(s.needsReopen)
+      and not(rawRecovery("Successor").hint) and s.replay.key == original.key)
+
+  run prepare_refusals_test = init.then(seedQuota("OneFree")).then(connect).then(exchange("Original", "Base"))
+    .then(prepare("Registration", "Base", "Commit")).expect(row.result == "Denied")
+    .then(prepare("Ticket", "Base", "Commit")).expect(row.result == "Denied")
+    .then(prepare("Predecessor", "Base", "Commit")).expect(row.result == "Denied")
+    .then(prepare("Digest", "Base", "Commit")).expect(row.result == "Denied")
+    .then(prepare("Authority", "Base", "Commit")).expect(row.result == "Denied")
+    .then(prepare(exact, "Zero", "Commit")).expect(row.result == "Denied")
+    .then(prepare(exact, "Overflow", "Commit")).expect(row.result == "Denied")
+    .then(prepare(exact, "AfterExpiry", "Commit"))
+    .expect(row.result == "Denied" and s.draft == "Original" and s.draftPrior == "Prior"
+      and s.accepts == 0 and s.pending == emptyPending and s.replay == emptyReplay and s.quotaRows == quota - 1)
+    .then(prepare(exact, "Base", "Commit"))
+    .expect(row.result == "Publish" and s.pending == original and s.quotaRows == quota - 1)
+    .then(exchange("Original", "Base"))
+    .then(prepare("Registration", "AfterExpiry", "Commit")).expect(row.result == "Denied")
+    .then(prepare("Ticket", "AfterExpiry", "Commit")).expect(row.result == "Denied")
+    .then(prepare("Predecessor", "AfterExpiry", "Commit")).expect(row.result == "Denied")
+    .then(prepare("Digest", "AfterExpiry", "Commit")).expect(row.result == "Denied")
+    .then(prepare("Authority", "AfterExpiry", "Commit"))
+    .expect(row.result == "Denied" and s.draft == "Original" and s.draftPrior == "Prior"
+      and s.pending == original and s.quotaRows == quota - 1 and s.replay.expires == base + lifetime)
+    .then(prepare(exact, "AfterExpiry", "Commit"))
+    .expect(safe and row.result == "Publish" and s.pending == original and s.accepts == 1
+      and s.draft == "" and s.draftPrior == "" and s.stamp == 0)
 }
