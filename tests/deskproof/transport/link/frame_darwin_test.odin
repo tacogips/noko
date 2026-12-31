@@ -261,8 +261,15 @@ control_parent :: proc(t: ^testing.T, root: string, variant: Control) -> bool {
 	p.started, p.end = now, end
 	p.root, err = control_image(control_path(root, ""), true, end)
 	if !testing.expect_value(t, err, .None) do return false
+	// proc_pidpath can write unrelated bytes after the terminating NUL. NDPL
+	// carries only the name, and the expected Plan must have a zero-filled tail.
+	raw_runner: Path
+	for &b in raw_runner do b = 0xff
+	if !testing.expect(t, pid_path(px.getpid(), raw_data(raw_runner[:]), MAX_PATH) > 0) do return false
+	runner_len := bytes.index_byte(raw_runner[:], 0)
+	if !testing.expect(t, runner_len >= 2) do return false
 	runner: Path
-	if !testing.expect(t, pid_path(px.getpid(), raw_data(runner[:]), MAX_PATH) > 0) do return false
+	copy(runner[:], raw_runner[:runner_len])
 	plan.runner, err = control_image(runner, false, end)
 	if !testing.expect_value(t, err, .None) do return false
 	if !testing.expect(t, plan.runner.pin.mode == 0o100500,
@@ -292,12 +299,22 @@ control_parent :: proc(t: ^testing.T, root: string, variant: Control) -> bool {
 	w := Cursor{data = record[:]}
 	control_record(&w, &plan, false)
 	// NDPL has 473 fixed bytes and four present paths for this Approval fixture.
-	launch_size := 473 + len(path_text(&runner)) + len(path_text(&sibling)) + len(root) + len(path_text(&trace_path))
+	sibling_len := len(path_text(&sibling))
+	launch_size := 473 + runner_len + sibling_len + len(root) + len(path_text(&trace_path))
 	if !testing.expect(t, !w.bad && w.offset == launch_size) do return false
 	p.id.launch = digest(record[:w.offset])
 	r := Cursor{data = projection[:]}
 	control_record(&r, &plan, true)
 	if !testing.expect(t, !r.bad && r.offset == 397) do return false
+	if variant == .Roundtrip {
+		worker_offset := 205 + 60 + runner_len + 60 + sibling_len
+		absent_image: [60]u8
+		absent_short: [56]u8
+		if !testing.expect(t, bytes.equal(record[worker_offset:worker_offset+60], absent_image[:])) ||
+		   !testing.expect(t, bytes.equal(projection[293:349], absent_short[:])) {
+			return false
+		}
+	}
 	if variant == .Bad_Record do w.offset += 1
 	if variant == .Bad_Projection do r.offset += 1
 	record_path := control_path(root, "/record")

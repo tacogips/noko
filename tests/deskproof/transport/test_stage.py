@@ -447,30 +447,39 @@ class NativeRoundTrip(unittest.TestCase):
             raise RuntimeError("the pinned Darwin Odin compiler is required")
         cls.compiler = stage.inspect_file(Path(tool).resolve())
         control = stage.HERE / "control"
-        staged = cls.root / "staged" / "transport"
-        staged_peer = staged / "control" / "peer"
-        staged_link = staged / "link"
-        staged_peer.mkdir(mode=0o700, parents=True)
-        staged_link.mkdir(mode=0o700)
-        peer_sources = {}
-        for source in [*sorted((stage.HERE / "link").glob("*_darwin.odin")),
-                       control / "peer/main_darwin.odin", control / "peer/entry_darwin_test.odin"]:
-            copied = stage.copy(stage.inspect_file(source),
-                                (staged_link if source.parent.name == "link" else staged_peer) / source.name)
-            peer_sources[copied.path] = copied
+        link_sources = tuple(stage.HERE / "link" / name for name in (
+            "entry_darwin.odin", "frame_darwin.odin", "process_darwin.odin",
+            "report_darwin.odin", "session_darwin.odin",
+        ))
+        peer_main = control / "peer/main_darwin.odin"
+        peer_test = control / "peer/entry_darwin_test.odin"
+        checkout_main = control / "checkout/main_darwin.odin"
+        # Odin's export lists parsed package files, including the imported link
+        # test source in this executable build. Test selection does not filter it.
+        checkout_sources = (checkout_main, *link_sources, stage.HERE / "link/frame_darwin_test.odin")
+        source_pins = {path: stage.inspect_file(path) for path in (*checkout_sources, peer_main, peer_test)}
         cls.runner = cls.compile(
-            "runner", control / "checkout", cls.output, ("-define:DESKPROOF_BOUND=true",),
-            {path: stage.inspect_file(path) for path in
-             [control / "checkout/main_darwin.odin", *sorted((stage.HERE / "link").glob("*_darwin.odin"))]})
+            "runner", checkout_main.parent, cls.output, ("-define:DESKPROOF_BOUND=true",),
+            {path: source_pins[path] for path in checkout_sources})
         cls.runner = stage.Runner(*cls.runner, True)
         cls.builds = {}
         for lane in ("owner", "handoff", "approval"):
             parent = cls.output / f"build-{lane}"
             parent.mkdir(mode=0o700)
+            staged = cls.root / "staged" / lane / "transport"
+            staged_peer = staged / "control" / "peer"
+            staged_peer.mkdir(mode=0o700, parents=True)
+            (staged / "link").mkdir(mode=0o700)
+            peer_sources = (*link_sources, peer_main)
+            if lane == "approval":
+                peer_sources = (*peer_sources, peer_test)
+            sources = {}
+            for path in peer_sources:
+                copied = stage.copy(source_pins[path], staged / path.relative_to(stage.HERE))
+                sources[copied.path] = copied
             worker = None
             worker_receipt = None
             flags = [f"-define:DESKPROOF_CONTROL_LANE={stage.LANES[lane]}"]
-            sources = {path: file for path, file in peer_sources.items() if not path.name.endswith("_test.odin")}
             if lane == "handoff":
                 worker, worker_receipt = cls.compile("noko", staged_peer, parent,
                                                       (*flags, "-define:DESKPROOF_CONTROL_WORKER=true"), sources)
@@ -478,7 +487,6 @@ class NativeRoundTrip(unittest.TestCase):
                 flags.extend(("-build-mode:test", "-define:ODIN_TEST_NAMES=main.deskproof_session",
                               "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                               stage.native_tests.STATE_LOG))
-                sources = peer_sources
             executable, compile_receipt = cls.compile("companion", staged_peer, parent, flags, sources)
             receipt = stage.write(parent / "build.json", stage.canonical({
                 "result": "built", "lane": lane, "executable": executable.record(),
@@ -498,33 +506,38 @@ class NativeRoundTrip(unittest.TestCase):
                 "-vet-uninitialized", "-vet-atomic-access", stage.check_modes.tool(), *flags,
                 f"-out:{executable}", "-export-dependencies:json", f"-export-dependencies-file:{dependencies}"]
         process = {}
+        stage.verify(cls.compiler)
+        for file in sources.values():
+            stage.verify(file)
         with stage.workspace(cls.work) as scratch:
             env = stage.environment(scratch, build_tools=(cls.compiler.path.parent, "/usr/bin", "/bin"))
             code = stage.supervise(argv, witness, env, stage.now_ms() + 180000, witness, process)
         if code != 0:
             raise RuntimeError(f"control build exited {code}: {witness}")
         stage.verify(cls.compiler)
-        for file in sources.values():
-            stage.verify(file)
         dependency_file = stage.inspect_file(dependencies)
         names = json.loads(stage.read_pinned(dependency_file), object_pairs_hook=stage._unique_object)
         source_files = names["source_files"]
         observed = {(witness / path).resolve(strict=True) for path in source_files}
         if len(observed) != len(source_files):
             raise AssertionError("compiler dependency report contains source aliases")
-        if not set(sources) <= observed:
-            raise AssertionError(f"compiler omitted pinned control sources: {set(sources) - observed}")
-        transport_members = {path for path in observed if path.is_relative_to(stage.HERE) or
+        transport_members = {path for path in observed if path.is_relative_to(stage.ROOT) or
                              path.is_relative_to(cls.root)}
-        if transport_members != set(sources):
-            raise AssertionError(f"unexpected control sources: {transport_members - set(sources)}")
+        missing = set(sources) - transport_members
+        extra = transport_members - set(sources)
+        if missing or extra:
+            raise AssertionError(f"compiler control sources differ: missing={sorted(missing)}, extra={sorted(extra)}")
+        resolved_inputs = {path: stage.inspect_file(path) for path in sorted(observed)}
+        for path, file in sources.items():
+            if resolved_inputs[path] != file:
+                raise AssertionError(f"pinned control source changed: {path}")
         executable.chmod(0o500)
         binary = stage.inspect_file(executable, mode=0o500)
         receipt = stage.write(witness / "receipt.json", stage.canonical({
             "exitStatus": code, "argv": process["argv"], "process": process, "executable": binary.record(),
             "compiler": cls.compiler.record(), "sources": [file.record() for file in sources.values()],
             "dependencies": dependency_file.record(),
-            "resolvedInputs": [stage.inspect_file(path).record() for path in sorted(observed)],
+            "resolvedInputs": [file.record() for file in resolved_inputs.values()],
         }))
         return binary, receipt
 
@@ -611,11 +624,18 @@ class NativeRoundTrip(unittest.TestCase):
             mode_low_byte = 209 + runner_path_length + 23
             return change_byte(raw, mode_low_byte, 0xc0), peer  # 0100500 becomes 0100700.
 
+        def worker_offset(raw):
+            offset = 205
+            for _ in range(2):
+                offset += 60 + int.from_bytes(raw[offset:offset + 4], "big")
+            return offset
+
         cases = (
             ("old-layout", "owner", lambda raw, peer: (b"NDLR" + raw[4:], peer), "identity Record"),
             ("trailing", "owner", lambda raw, peer: (raw + b"\0", peer), "identity Record"),
             ("truncated", "owner", lambda raw, peer: (raw[:-1], peer), "identity Record"),
             ("path-size", "owner", lambda raw, peer: (change_byte(raw, 205, 0xff), peer), "identity Record"),
+            ("path-nul", "owner", lambda raw, peer: (change_byte(raw, 210, 0), peer), "identity Record"),
             ("selector", "owner", lambda raw, peer: (change_byte(raw, 7, 1), peer), "identity Record"),
             ("nonce", "owner", lambda raw, peer: (raw[:13] + bytes(32) + raw[45:], peer), "identity Record"),
             ("runner-mode", "owner", writable_runner, "identity Record"),
@@ -625,6 +645,8 @@ class NativeRoundTrip(unittest.TestCase):
             ("projection-length", "owner", lambda raw, peer: (raw, peer + b"\0"), "open Record"),
             ("projection-identity", "owner", lambda raw, peer: (raw, change_byte(peer, 46)), "open Identity"),
             ("private-frozen", "handoff", lambda raw, peer: (change_byte(raw, 7, 2), peer), "identity Record"),
+            ("partial-worker", "owner", lambda raw, peer: (change_byte(raw, worker_offset(raw) + 28), peer),
+             "identity Record"),
             ("missing-worker", "handoff", None, "identity Record"),
         )
         for name, lane, mutation, marker in cases:
@@ -636,8 +658,7 @@ class NativeRoundTrip(unittest.TestCase):
                     if mutation is not None:
                         return mutation(raw, peer)
                     worker = fields["worker"]
-                    offset = 205 + sum(60 + len(os.fsencode(fields[key].path))
-                                       for key in ("runner", "companion"))
+                    offset = worker_offset(raw)
                     return raw[:offset] + bytes(60) + raw[offset+60+len(os.fsencode(worker.path)):], peer
 
                 with patch.object(stage, "launch_bytes", mutated), self.assertRaises(stage.Rejected):
