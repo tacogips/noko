@@ -55,6 +55,12 @@ fixture_log :: proc(home, event: string) -> bool {
 	return write_error == nil && n == len(event) && closed == nil
 }
 
+@(private = "file")
+fixture_switch :: proc(home, name: string) -> bool {
+	path, err := strings.concatenate({home, "/", name}, context.temp_allocator)
+	return err == nil && os.exists(path)
+}
+
 fixture_service_perform :: proc(_: ^transport.Client, request: transport.Request) -> (transport.Response, transport.Failure) {
 	failed := transport.Failure{code = .Invalid_Request}
 	if request.admission.allowed == nil || !request.admission.allowed(request.admission.ctx) ||
@@ -101,23 +107,43 @@ fixture_service_perform :: proc(_: ^transport.Client, request: transport.Request
 		return fixture_reply(`{"projects":[{"name":"projects/123","projectId":"demo","state":"ACTIVE"}]}`)
 	case service + "?fields=state":
 		if request.method != .GET || !fixture_log(home, "state\n") {return {}, failed}
+		if fixture_switch(home, "block-dispatch") && !fixture_obstruct_dispatch(home) {return {}, failed}
 		if os.exists(token) {return fixture_reply(`{"state":"ENABLED"}`)}
 		return fixture_reply(`{"state":"DISABLED"}`)
 	case service + ":enable":
+		if fixture_switch(home, "cancel-before-send") {
+			transport.cancel(request.cancel)
+			if !request.admission.allowed(request.admission.ctx) {return {}, {code = .Cancelled}}
+		}
+		if fixture_switch(home, "replace-before-send") {
+			if fixture_seed() != 0 {return {}, failed}
+			if !request.admission.allowed(request.admission.ctx) {return {}, {code = .Cancelled}}
+		}
 		body, bytes := request.body.([]u8)
-		if request.method != .POST || !bytes || string(body) != "{}" || os.exists(token) ||
-		   !fixture_log(home, "enable\n") || os.write_entire_file(token, "") != nil {return {}, failed}
+		if request.method != .POST || !bytes || string(body) != "{}" ||
+		   !fixture_log(home, "enable\n") || os.exists(token) || os.write_entire_file(token, "") != nil {return {}, failed}
+		if fixture_switch(home, "exit-after-effect") {posix._exit(42)}
 		if os.exists(dropped) {return {}, {code = .Cancelled, delivery = .Unknown}}
 		return fixture_reply(`{"name":"projects/123/operations/op","done":false}`)
 	case "https://serviceusage.googleapis.com/v1/projects/123/operations/op":
 		if request.method != .GET || !os.exists(token) || !fixture_log(home, "poll-enable\n") {return {}, failed}
+		if fixture_switch(home, "swap-poll") {
+			return fixture_reply(`{"name":"projects/999/operations/other","done":true,"response":{}}`)
+		}
+		if fixture_switch(home, "cancel-poll") {
+			transport.cancel(request.cancel)
+			return {}, {code = .Cancelled}
+		}
+		if fixture_switch(home, "failed-operation") {
+			return fixture_reply(`{"name":"projects/123/operations/op","done":true,"error":{"code":7,"message":"fixture-token"}}`)
+		}
 		return fixture_reply(`{"name":"projects/123/operations/op","done":true,"response":{}}`)
 	case keys:
 		if request.method == .GET && fixture_log(home, "keys\n") {return fixture_reply(`{"keys":[]}`)}
 		body, bytes := request.body.([]u8)
 		if request.method != .POST || !bytes ||
 		   string(body) != `{"restrictions":{"apiTargets":[{"service":"api.example"}]}}` ||
-		   os.exists(created) || !fixture_log(home, "create\n") ||
+		   !fixture_log(home, "create\n") || os.exists(created) ||
 		   os.write_entire_file(created, "") != nil {return {}, failed}
 		return fixture_reply(`{"name":"operations/create","done":false}`)
 	case "https://apikeys.googleapis.com/v2/operations/create":
@@ -129,6 +155,27 @@ fixture_service_perform :: proc(_: ^transport.Client, request: transport.Request
 		return fixture_reply(`{"name":"projects/123/locations/global/keys/key1","keyString":"fixture-token","restrictions":{"apiTargets":[{"service":"api.example"}]}}`)
 	}
 	return fixture_extended(home, request)
+}
+
+// Obstruct a single publication in the private fixture HOME. Production still
+// creates and syncs the exclusive consumed marker and handles the failed link.
+@(private = "file")
+fixture_obstruct_dispatch :: proc(home: string) -> bool {
+	switch_path, err := strings.concatenate({home, "/block-dispatch"}, context.temp_allocator)
+	if err != nil {return false}
+	id, read_err := os.read_entire_file(switch_path, context.temp_allocator)
+	if read_err != nil || len(id) != 32 {return false}
+	for c in id {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {return false}
+	}
+	root_buf: [approot.MAX_PATH]u8
+	root, located := approot.locate(home, .App, root_buf[:])
+	if !located {return false}
+	leaf, joined := strings.concatenate({root, "/google-service-intents/", string(id), ".dispatch-v1"}, context.temp_allocator)
+	if joined != nil {return false}
+	fd, opened := os.open(leaf, {.Write, .Create, .Excl}, {.Read_User, .Write_User})
+	if opened != nil {return false}
+	return os.close(fd) == nil
 }
 
 fixture_extended :: proc(home: string, request: transport.Request) -> (transport.Response, transport.Failure) {

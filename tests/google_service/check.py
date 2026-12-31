@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "odin/catalog"))
 import check_modes
 from fixture_fds import fd_env, fixture_fds
+from stored import stored_mutations
 
 SUITE = Path("tests/google_service")
 SERVICE = Path("odin/connectors/googleservice")
@@ -48,7 +49,7 @@ def help_matches(output):
 
 
 def run(args, work, log, limit=60, *, shipped=False, journey_home=None, catalog_fds=(),
-        receipt_cut=None):
+        receipt_cut=None, crash_point=None):
     with tempfile.TemporaryDirectory(prefix="child.", dir=work) as scratch:
         child = Path(scratch)
         home = journey_home or child / "home"
@@ -60,7 +61,10 @@ def run(args, work, log, limit=60, *, shipped=False, journey_home=None, catalog_
         if catalog_fds:
             fd_env(env, catalog_fds)
         if receipt_cut is not None:
-            env["RH_CRASH_POINT"] = f"after_receipt_commit:{receipt_cut}"
+            assert crash_point is None
+            crash_point = f"after_receipt_commit:{receipt_cut}"
+        if crash_point is not None:
+            env["RH_CRASH_POINT"] = crash_point
         with log.open("wb") as out:
             proc = subprocess.Popen(args, cwd=child, env=env, process_group=0,
                                     pass_fds=catalog_fds,
@@ -187,12 +191,15 @@ def shipped_mutations(output, scratch, *, workflow_only=False):
     if status != 0 or timed_out:
         return [str(build)]
 
-    def operation(home, label, args, expected, *, catalog_fds=(), raw=False, receipt_cut=None):
+    def operation(home, label, args, expected, *, catalog_fds=(), raw=False, receipt_cut=None,
+                  crash_point=None):
         log = output / f"{label}.log"
         status, timed_out = run([binary, *args], scratch, log, shipped=True,
-                                journey_home=home, catalog_fds=catalog_fds, receipt_cut=receipt_cut)
+                                journey_home=home, catalog_fds=catalog_fds, receipt_cut=receipt_cut,
+                                crash_point=crash_point)
         data = log.read_bytes()
-        if status != expected or timed_out or b"fixture-token" in data:
+        codes = expected if isinstance(expected, tuple) else (expected,)
+        if status not in codes or timed_out or b"fixture-token" in data:
             raise AssertionError(str(log))
         if raw:
             return data.removesuffix(f"\nexit={status}, timeout=False\n".encode())
@@ -236,6 +243,7 @@ def shipped_mutations(output, scratch, *, workflow_only=False):
         "projects": [{"name": "projects/123", "projectId": "demo", "state": "ACTIVE"}],
     }]
     assert (home / "transcript").read_text().splitlines() == ["projects"]
+    stored_mutations(operation, scratch, mutation_cases())
     if workflow_only:
         return []
 
@@ -317,22 +325,7 @@ def shipped_mutations(output, scratch, *, workflow_only=False):
                            "--account", role, "--grant", name, *target], 0)
         assert result == expected, (name, result)
     assert (read_home / "transcript").read_text().splitlines() == [row[3] for row in read_cases]
-    cases = [
-        ("enable", "services.enable", "writer", service, None, "state", "enable", "poll-enable"),
-        ("key-create", "keys.create", "writer", service, None, "keys", "create", "poll-create"),
-        ("enable-lost", "services.enable", "writer", service, None, "state", "enable", None),
-        ("restrict", "keys.restrict", "writer", [*key, "--service", "api.example"], None, "key-read", "key-restrict", "poll-key"),
-        ("delete-key", "keys.delete", "deleter", key, None, "key-read", "key-delete", "poll-key"),
-        ("restore-key", "keys.restore", "deleter", key, "key-delete", "key-read", "key-restore", "poll-key"),
-        ("delete-project", "projects.delete", "deleter", project, None, "project-read", "project-delete", "poll-project"),
-        ("restore-project", "projects.restore", "deleter", project, "project-delete", "project-read", "project-restore", "poll-project"),
-        ("create-override", "overrides.create", "writer", [*quota, "--value", "7"], None, "quota-read", "quota-create", "poll-quota"),
-        ("update-override", "overrides.update", "writer", [*quota, "--override", "ov1", "--value", "7"], "quota-prior", "quota-read", "quota-update", "poll-quota"),
-        ("delete-override", "overrides.delete", "deleter", [*quota, "--override", "ov1"], "quota-prior", "quota-read", "quota-delete", "poll-quota"),
-        ("link-billing", "billing.link", "admin", ["--project", "demo", "--billing-account", "b1"], None, "billing-read", "billing-link", None),
-        ("unlink-billing", "billing.unlink", "admin", ["--project", "demo"], "linked", "billing-read", "billing-unlink", None),
-    ]
-    for case, name, role, target, initial, read, send, poll in cases:
+    for case, name, role, target, initial, read, send, poll in mutation_cases():
         lost = case == "enable-lost"
         final = "key" if case == "key-create" else read
         events = [read, read, send, *([poll] if poll else []), *([] if lost else [final])]
@@ -355,6 +348,28 @@ def shipped_mutations(output, scratch, *, workflow_only=False):
         assert checked == applied, checked
         assert (home / "transcript").read_text().splitlines() == events, case
     return []
+
+
+def mutation_cases():
+    project = ["--project", "123"]
+    service = [*project, "--service", "api.example"]
+    key = [*project, "--key", "key1"]
+    quota = [*service, "--metric", "metric", "--limit", "limit"]
+    return [
+        ("enable", "services.enable", "writer", service, None, "state", "enable", "poll-enable"),
+        ("key-create", "keys.create", "writer", service, None, "keys", "create", "poll-create"),
+        ("enable-lost", "services.enable", "writer", service, None, "state", "enable", None),
+        ("restrict", "keys.restrict", "writer", [*key, "--service", "api.example"], None, "key-read", "key-restrict", "poll-key"),
+        ("delete-key", "keys.delete", "deleter", key, None, "key-read", "key-delete", "poll-key"),
+        ("restore-key", "keys.restore", "deleter", key, "key-delete", "key-read", "key-restore", "poll-key"),
+        ("delete-project", "projects.delete", "deleter", project, None, "project-read", "project-delete", "poll-project"),
+        ("restore-project", "projects.restore", "deleter", project, "project-delete", "project-read", "project-restore", "poll-project"),
+        ("create-override", "overrides.create", "writer", [*quota, "--value", "7"], None, "quota-read", "quota-create", "poll-quota"),
+        ("update-override", "overrides.update", "writer", [*quota, "--override", "ov1", "--value", "7"], "quota-prior", "quota-read", "quota-update", "poll-quota"),
+        ("delete-override", "overrides.delete", "deleter", [*quota, "--override", "ov1"], "quota-prior", "quota-read", "quota-delete", "poll-quota"),
+        ("link-billing", "billing.link", "admin", ["--project", "demo", "--billing-account", "b1"], None, "billing-read", "billing-link", None),
+        ("unlink-billing", "billing.unlink", "admin", ["--project", "demo"], "linked", "billing-read", "billing-unlink", None),
+    ]
 
 
 def main():

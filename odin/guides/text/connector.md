@@ -71,3 +71,20 @@ noko connector google-service keys.create --account cloud-write --grant keys.cre
 
 Use the ID and digest from the reviewed preview and keep the same account and target.
 Status takes the ID and uses the saved target. Workflow planning uses `--plan --snapshot SNAPSHOT --step STEP`.
+
+For a stored workflow, put the operation, account and typed operands in its native
+step. Register the workflow and copy the snapshot from `noko workflow catalog show`.
+Preview the named step with that exact snapshot. Supply the returned ID and confirmation
+as launch arguments. The approval expires after five minutes.
+
+```sh
+noko connector google-service services.enable --account cloud-write --grant services.enable --plan --snapshot "$SNAPSHOT" --step enable
+noko workflow run --store "$RUNSTORE" --run-id 1 --catalog-snapshot "$SNAPSHOT" --authorize-launch --connector-grant google-service.services.enable@cloud-write --connector-apply "$ID" --connector-confirm "$DIGEST"
+noko workflow resume --store "$RUNSTORE" --run-id 1 --authorize-launch --connector-grant google-service.services.enable@cloud-write --connector-apply "$ID" --connector-confirm "$DIGEST"
+noko connector google-service services.enable --account cloud-write --grant services.enable --status "$ID"
+```
+
+Resume uses the saved snapshot and never repeats a started change. Use the connector
+status command to check the effect after an interruption. Status can continue polling
+a saved operation after the approval expires. If the service reply was lost before Noko
+could save an operation identifier, status reports `outcome_unknown`.
