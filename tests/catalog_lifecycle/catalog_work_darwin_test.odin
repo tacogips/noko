@@ -30,6 +30,8 @@ when #config(NOKO_WORK_HOST_TEST, false) {
 			sync.mutex_lock(&hold.lock)
 			hold.queued_renewed = true
 			sync.cond_broadcast(&hold.changed)
+			// Keep the renewal in flight until close has stopped admissions.
+			for !hold.release {sync.cond_wait(&hold.changed, &hold.lock)}
 			sync.mutex_unlock(&hold.lock)
 			return
 		}

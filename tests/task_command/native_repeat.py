@@ -34,11 +34,23 @@ def independent_repeat(cli, probe, driver, evidence, *, Server, seeded, launch, 
             desk.run("absent start", "absent request")
             desk.finish()
             assert not entries(desk)
-        partial = json.loads(human[2])
-        partial["kind"]["fromStepId"] = "root"
-        store.sql("UPDATE work_decisions SET payload_json=? WHERE id=?", (work.compact(partial), human[0]))
-        work.refused(home, store, ("run", "task-1"), "a prior attempt requires a full rerun decision")
+        for edit in ("partial", "other-attempt", "missing-evidence"):
+            invalid = json.loads(human[2])
+            if edit == "partial":
+                invalid["kind"]["fromStepId"] = "root"
+            elif edit == "other-attempt":
+                invalid["attempt_id"] = "foreign-attempt"
+            else:
+                invalid["caused_by"] = ["missing"]
+            store.sql("UPDATE work_decisions SET payload_json=? WHERE id=?", (work.compact(invalid), human[0]))
+            work.refused(home, store, ("run", "task-1"), "a prior attempt requires a full rerun decision")
         store.sql("UPDATE work_decisions SET payload_json=? WHERE id=?", (human[2], human[0]))
+        applied, = store.sql("SELECT payload_json FROM work_decision_applications WHERE decision_id=?", (human[0],))
+        assert json.loads(applied[0])["toVersion"] == 4
+        store.sql("UPDATE work_decision_applications SET payload_json=json_set(payload_json,'$.toVersion',3) "
+                  "WHERE decision_id=?", (human[0],))
+        work.refused(home, store, ("run", "task-1"), "a prior attempt requires a full rerun decision")
+        store.sql("UPDATE work_decision_applications SET payload_json=? WHERE decision_id=?", (applied[0], human[0]))
         with work.held_work(probe, home.env, "work-delivery-after", ["task", "run", "task-1"]) as (child, control):
             serve()
             assert work.task_row(store) == ("running", 5, 3)
@@ -53,4 +65,3 @@ def independent_repeat(cli, probe, driver, evidence, *, Server, seeded, launch, 
         assert store.sql("SELECT json_extract(payload_json,'$.kind.kind') FROM work_decisions ORDER BY rowid") == [("start",), ("rerun",)]
         serve()
     (evidence / "independent-catalog.exit").write_text(f"exit status: {server.proc.returncode}\n")
-
