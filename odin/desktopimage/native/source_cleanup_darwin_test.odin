@@ -80,6 +80,10 @@ source_copy_containment_refuses_drift_and_lost_custody :: proc(t: ^testing.T) {
 		st: posix.stat_t
 		testing.expect_value(t, posix.fstatat(f.root, SOURCE_COPY_TEST_LEAF, &st, {.SYMLINK_NOFOLLOW}), posix.result.OK)
 		testing.expect_value(t, held_tree_identity(st), o._nodes[.Candidate].creation.identity)
+		// Icon would be the first unlink if containment missed the refusal.
+		icon_path :: SOURCE_COPY_TEST_LEAF + "/SOURCE/Noko.app/Contents/Resources/NokoAppIcon.icns"
+		testing.expect_value(t, posix.fstatat(f.root, icon_path, &st, {.SYMLINK_NOFOLLOW}), posix.result.OK)
+		testing.expect(t, held_tree_stable(st, o._nodes[.Icon].stat))
 		if variant == 0 {
 			testing.expect_value(t, posix.fstatat(f.root, "foreign-link", &st, {.SYMLINK_NOFOLLOW}), posix.result.OK)
 			testing.expect_value(t, held_tree_identity(st), o._nodes[.Plist].creation.identity)

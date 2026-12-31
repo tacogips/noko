@@ -112,8 +112,8 @@ source_copy_test_init :: proc(t: ^testing.T, f: ^Source_Copy_Test) -> bool {
 		build = {{0 = 0x11}, {0 = 0x22}}, bundle = {{0 = 0x33}, {0 = 0x44}},
 		target = "darwin-arm64",
 		files = {
-			nil, f.plist[:], nil, transmute([]u8)f.images[.CLI][:], transmute([]u8)f.images[.App][:],
-			transmute([]u8)f.images[.Storage][:], nil, f.icon[:],
+			nil, f.plist[:], nil, mem.slice_to_bytes(f.images[.CLI][:]), mem.slice_to_bytes(f.images[.App][:]),
+			mem.slice_to_bytes(f.images[.Storage][:]), nil, f.icon[:],
 		},
 	}
 	copy(f.source.revision[:], SOURCE_COPY_TEST_REVISION)
@@ -305,6 +305,37 @@ source_copy_rejects_wrong_source_and_occupied_attempt :: proc(t: ^testing.T) {
 			testing.expect_value(t, posix.fstatat(f.root, occupied, &after, {.SYMLINK_NOFOLLOW}), posix.result.OK)
 			testing.expect(t, held_tree_stable(original, after))
 		}
+		source_copy_test_sentinel(t, &f)
+	}
+}
+
+@(test)
+source_copy_refuses_truncated_mach_o_with_matching_content_pin :: proc(t: ^testing.T) {
+	// The old fixture exposed 27 bytes. Also exercise a complete load-command
+	// table with a signature range that extends one byte past EOF.
+	for length in ([?]int{27, 107}) {
+		f: Source_Copy_Test
+		ok := source_copy_test_init(t, &f)
+		defer source_copy_test_end(t, &f)
+		if !ok do return
+		cli_member :: 3
+		image := f.source.files[cli_member]
+		if !testing.expect_value(t, len(image), 108) do return
+		truncated := image[:length]
+		f.source.files[cli_member] = truncated
+		f.stage.members[cli_member].length = u64(len(truncated))
+		f.stage.members[cli_member].digest = dd.digest_bytes(truncated)
+		f.source.description = f.stage
+
+		original: posix.stat_t
+		if !testing.expect_value(t, posix.fstat(f.root, &original), posix.result.OK) do return
+		testing.expect_value(t, source_copy_test_create(&f), engine_refuse(.Image))
+		for node in f.owner._nodes do testing.expect(t, !node.open && !node.owned)
+		testing.expect_value(t, source_copy_contain(&f.owner), engine_ok())
+		after: posix.stat_t
+		testing.expect_value(t, posix.fstat(f.root, &after), posix.result.OK)
+		testing.expect(t, held_tree_stable(original, after))
+		source_copy_test_missing(t, f.root, SOURCE_COPY_TEST_LEAF)
 		source_copy_test_sentinel(t, &f)
 	}
 }
