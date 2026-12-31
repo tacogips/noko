@@ -74,9 +74,14 @@ def private(path, data):
     return path
 
 
+def check_credentials(data):
+    for token in (*SECRETS.values(), "fixture-secret-renewed"):
+        assert token.encode() not in data, "credential escaped its surface"
+
+
 def check_private(data):
-    for token in (*SECRETS.values(), "fixture-secret-renewed", PRIVATE_TEXT):
-        assert token.encode() not in data, "private value escaped its surface"
+    check_credentials(data)
+    assert PRIVATE_TEXT.encode() not in data, "private document text escaped its surface"
 
 
 def selection(operation, account, **operands):
@@ -124,16 +129,19 @@ class Journey:
         self.driver_count = 0
         self.call("workflow", "catalog", "init", catalog=True)
 
-    def call(self, *args, catalog=False, expected=0, env=None, stderr=None):
+    def _invoke(self, args, *, catalog, env=None):
         with ExitStack() as stack:
             fds = stack.enter_context(fixture_fds(self.home)) if catalog else ()
             values = self.env | (env or {})
             if fds:
                 fd_env(values, fds)
-            run = subprocess.run(
+            return subprocess.run(
                 [self.binary, *map(str, args)], env=values, cwd=self.home, pass_fds=fds, timeout=45,
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             )
+
+    def call(self, *args, catalog=False, expected=0, env=None, stderr=None):
+        run = self._invoke(args, catalog=catalog, env=env)
         check_private(run.stdout + run.stderr)
         if stderr is not None:
             assert run.stderr == stderr, (args, run.stderr)
@@ -145,6 +153,16 @@ class Journey:
         else:
             assert run.returncode == expected, (args, run.returncode, run.stdout, run.stderr)
         return run.stdout
+
+    def expect_source_export(self, name, source, *, snapshot=None):
+        # An authorized export returns the entire registered source, including inline Docs operands.
+        coord = (snapshot,) if snapshot is not None else ()
+        run = self._invoke(("workflow", "catalog", "export", name, *coord), catalog=True)
+        check_credentials(run.stdout + run.stderr)
+        check_private(run.stderr)
+        assert run.returncode == 0, (name, run.returncode)
+        assert run.stderr == b"", "source export produced diagnostics"
+        assert run.stdout == source, "source export differs from the registered bytes"
 
     def driver_call(self, mode, *, secrets=None, **opts):
         self.driver_count += 1
@@ -180,7 +198,7 @@ class Journey:
         shown = json.loads(self.call("workflow", "catalog", "show", name, catalog=True))
         assert shown["graph"] == {"entry": 0, "max_issues": 256, "node_steps": [1, 1],
                                  "step_node": [0, 1], "edges": [[0, 1]]}
-        assert self.call("workflow", "catalog", "export", name, catalog=True) == source
+        self.expect_source_export(name, source)
         return shown["snapshot"]
 
     def preview(self, snapshot, op, *, account="writer", path=None, step="effect", extra=(), expected=0):
@@ -289,6 +307,36 @@ def reads(j):
     for rid, account in enumerate(("writer", "mixed", "cross"), 25):
         other = j.register(f"scope-{rid}", source | {"account": account})
         j.run(rid, rights(op, account), snapshot=other, expected="denied")
+    assert j.count() == before
+
+
+def source_confidentiality(j):
+    name, op = "private-source", "document_update"
+    before = j.count()
+    snapshot = j.register(name, selection(op, "writer", **{"document-id": "D1", "text": PRIVATE_TEXT}))
+    source_path = j.home / "project" / (name + ".json")
+    source = source_path.read_bytes()
+    assert json.loads(source)["nodes"][1]["native"]["operands"]["text"] == PRIVATE_TEXT
+    source_path.unlink()
+    j.expect_source_export(name, source, snapshot=snapshot)
+
+    assert j.call("workflow", "catalog", "inspect", name, snapshot, catalog=True,
+                  stderr=b"") == b"nodes=2 steps=2 edges=1 entry=0\n"
+    approval = j.preview(snapshot, op)
+    assert approval["requests"] == ["insertText"]
+    assert j.status(op, approval)["state"] == "ready"
+    assert j.call("connector", "docs", op, "--account", "writer", "--grant", op,
+                  "--plan", "--snapshot", snapshot, "--step", "start", catalog=True,
+                  expected=3, stderr=b"noko: connector: snapshot step refused\n") == b""
+
+    # Keep the ID and sequence while changing the catalog authority in the token.
+    foreign = ("2" if snapshot[0] == "1" else "1") + snapshot[1:]
+    assert j.call("workflow", "catalog", "export", name, foreign, catalog=True,
+                  expected=1, stderr=b"Invalid_Input\n") == b""
+    # An explicit store alone cannot authorize access to the registered bytes.
+    assert j.call("workflow", "catalog", "export", name, snapshot,
+                  env={"NOKO_CATALOG_STORE": str(j.home / "store")},
+                  expected=1, stderr=b"") == b""
     assert j.count() == before
 
 
@@ -548,6 +596,7 @@ def main(binary, driver, directory):
         j.login("mixed", SCOPE + " " + SCOPE + ".readonly")
         j.login("cross", "https://www.googleapis.com/auth/spreadsheets.readonly")
         reads(j)
+        source_confidentiality(j)
         changes(j)
         denied_writes(j)
         interruption(j)
