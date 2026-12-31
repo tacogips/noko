@@ -255,7 +255,13 @@ def run_cases():
     check((r.returncode, r.stdout, r.stderr) == (0, "usage: noko workflow run [--max-steps N] [--deadline-ms N] [--authorize-launch --claude PATH --workdir DIR --home DIR [--model NAME]] FILE\n", ""),
           f"standalone run --help unchanged: {r.returncode} {r.stdout!r} {r.stderr!r}")
     r = run(["workflow", "run", "--store", "--help"])
-    check((r.returncode, r.stdout, r.stderr) == (0, "usage: noko workflow run --store ROOT --run-id ID [--pause-uncertain] [--max-steps N] [--deadline-ms N] [GRANT] FILE\n", ""),
+    durable_help = (
+        "usage: noko workflow run --store ROOT --run-id ID [--pause-uncertain] [--max-steps N] [--deadline-ms N] [GRANT] FILE\n"
+        "       noko workflow run --store ROOT --run-id ID --catalog-snapshot TOKEN [--max-steps N] [--deadline-ms N] GMAIL_GRANT\n"
+        "GMAIL_GRANT: --authorize-launch --connector-grant gmail.collect@ACCOUNT or gmail.resume@ACCOUNT\n"
+        "Draft: --authorize-launch --connector-grant gmail.draft_create@ACCOUNT --connector-apply ID --connector-confirm DIGEST\n"
+    )
+    check((r.returncode, r.stdout, r.stderr) == (0, durable_help, ""),
           f"durable run --store --help: {r.returncode} {r.stdout!r} {r.stderr!r}")
     r = run(["workflow", "status", "--help"])
     check((r.returncode, r.stdout) == (0, "usage: noko workflow status --store ROOT --run-id ID\n"),

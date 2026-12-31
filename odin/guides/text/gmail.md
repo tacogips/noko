@@ -61,3 +61,53 @@ accepted the change but the receipt could not be read or printed, do not repeat 
 Mailbox exit codes include 0 for success, 2 for invalid arguments, 3 for refused permission
 or sign-in, 5 for provider, transport, receipt or storage failures, and 6 for cancellation
 before a request could be delivered.
+
+### Stored workflow steps
+
+A local catalog workflow can store one native Gmail step alongside ordinary
+literal, pass and fail steps. Use `noko-plan-2` and place the Gmail operation
+under the step's native node. The version-1 operands are:
+
+```json
+{"op":"gmail.collect","account":"reader","q":"in:inbox","first":2}
+{"op":"gmail.resume","account":"reader","q":"in:inbox","first":2}
+{"op":"gmail.draft_create","account":"drafter","mailSha256":"abababababababababababababababababababababababababababababababab"}
+```
+
+Use an explicit Google account name. Read steps need a query of 1–4,096 UTF-8
+bytes without control bytes. `first` accepts 1–100 and defaults to 25. The
+collection operations require the exact `gmail:reader` scope set and permit
+writes to the private collection checkpoint for that account and sign-in.
+Draft approval uses the exact `gmail:draft` scope set and binds to the
+hash of the separately supplied message. This workflow path has no send
+operation.
+
+Register the file, then copy the snapshot token from
+`noko workflow catalog show WORKFLOW`. Use
+`noko workflow catalog export WORKFLOW` to inspect the stored source.
+
+```sh
+noko workflow register workflows/inbox.json
+noko workflow catalog show inbox
+noko workflow run --store "$RUNSTORE" --run-id 1 --catalog-snapshot "$SNAPSHOT" --authorize-launch --connector-grant gmail.collect@reader
+noko workflow resume --store "$RUNSTORE" --run-id 1 --authorize-launch --connector-grant gmail.collect@reader
+```
+
+Workflow resume reopens the selected run's saved snapshot and requires the
+same authorization to continue. A changed catalog head does not change this
+run. Use `noko workflow status --store "$RUNSTORE" --run-id 1` to inspect
+the committed receipt after an interruption.
+
+After a failed or uncertain collection, launch a separately registered
+`gmail.resume` step in a fresh run with `--connector-grant gmail.resume@reader`
+and the original account, query and `first`. This continues the mailbox
+checkpoint. Reopening the original workflow never restarts a committed or
+uncertain Gmail dispatch. Signing in again under the same account name
+cannot take over the saved sign-in or its collection.
+
+A draft launch requires `--connector-grant gmail.draft_create@drafter`
+and the reviewed `--connector-apply ID --connector-confirm DIGEST` pair.
+If draft delivery is uncertain, inspect the approval's status before taking
+any action on the message. Workflow resume never issues a second draft
+request for that started ticket. Stored launch requires the corresponding
+collector or draft handler to be installed in the local build.

@@ -68,3 +68,56 @@ native_compile_allocation_failures_are_atomic :: proc(t: ^testing.T) {
 		testing.expect_value(t, control.live, 0)
 	}
 }
+
+@(test)
+native_gmail_operands_survive_export_and_reopen :: proc(t: ^testing.T) {
+	for item in ([3]struct{raw: string, op: Native_Op, first: int, query, hash: string}{
+		{`{"op":"gmail.collect","account":"reader","q":"in:\u0069nbox"}`, .Gmail_Collect, 25, "in:inbox", ""},
+		{`{"op":"gmail.resume","account":"reader","q":"é","first":100}`, .Gmail_Resume, 100, "é", ""},
+		{`{"op":"gmail.draft_create","account":"reader","mailSha256":"abababababababababababababababababababababababababababababababab"}`,
+		 .Gmail_Draft_Create, 0, "", "abababababababababababababababababababababababababababababababab"},
+	}) {
+		authored, joined := strings.concatenate({NATIVE_BEGIN, item.raw, NATIVE_END}, context.allocator)
+		if !testing.expect(t, joined == nil) {return}
+		defer delete(authored)
+		input, allocated := make([]u8, len(authored), context.allocator)
+		if !testing.expect(t, allocated == nil) {return}
+		defer delete(input)
+		copy(input, transmute([]u8)authored)
+		plan, diagnostic := compile(input, nil, context.allocator)
+		defer release(&plan)
+		if !testing.expect_value(t, diagnostic.code, Code.None) {return}
+		for i in 0..<len(input) {input[i] = 'x'}
+		n, exported := export_source(&plan, input)
+		if !testing.expect(t, exported && n == len(authored) && string(input) == authored) {return}
+		reopened, again := compile(input, nil, context.allocator)
+		defer release(&reopened)
+		if !testing.expect_value(t, again.code, Code.None) {return}
+		before, original_known := summary(&plan)
+		after, known := summary(&reopened)
+		testing.expect(t, original_known && known && before.revision == after.revision && before.instance == after.instance)
+		op, native_view, found := native(&reopened, 1)
+		view, typed := native_view.(Gmail_View)
+		testing.expect(t, found && typed && op == item.op && gmail_view_valid(op, view) &&
+			view.account == "reader" && view.first == item.first && view.query == item.query && view.mail_sha256 == item.hash)
+	}
+}
+
+@(test)
+native_gmail_compile_allocation_failure_returns_no_plan :: proc(t: ^testing.T) {
+	source := NATIVE_BEGIN + `{"op":"gmail.collect","account":"reader","q":"in:inbox","first":2}` + NATIVE_END
+	audit: Compile_Allocation_Audit
+	a := mem.Allocator{procedure = compile_audit_allocator, data = &audit}
+	plan, diagnostic := compile(transmute([]u8)source, nil, a)
+	testing.expect(t, plan != nil && diagnostic.code == .None)
+	release(&plan)
+	testing.expect_value(t, audit.live, 0)
+	for failure in 1..=audit.attempts {
+		fault := Compile_Allocation_Audit{fail_at = failure}
+		allocator := mem.Allocator{procedure = compile_audit_allocator, data = &fault}
+		failed, reason := compile(transmute([]u8)source, nil, allocator)
+		testing.expect(t, failed == nil && reason.code == .Out_Of_Memory)
+		release(&failed)
+		testing.expect_value(t, fault.live, 0)
+	}
+}
