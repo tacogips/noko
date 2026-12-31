@@ -274,7 +274,17 @@ def operation_once(h):
 
     original = f.store / "run-1"
     saved = f.base / "confirmed-journal"
-    original.rename(saved)
+    donor = Fixture(h, "different-confirmed-chain", STEPS).prepared(neighbor=False)
+    require(donor.execute()["sessionId"] == "1", "replacement fixture session")
+
+    def change_chain():
+        original.rename(saved)
+        shutil.copytree(donor.store / "run-1", original)
+        (f.base / "probe-release").touch()
+
+    require("changed confirmed chain refused" in f.drive("changed_chain", checkpoint=("probe-ready", change_chain)),
+            "changed chain disclosed through the prior cursor")
+    original.rename(f.base / "different-journal")
     shutil.copytree(saved, original)
     require(tree(original) == turn["first"], "confirmed journal copy")
     recovered = frames(f.drive("reopen"))

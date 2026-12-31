@@ -164,7 +164,7 @@ Probe_Line :: struct {
 probe_run :: proc(mode, home: string) -> int {
 	mode_ok := false
 	for allowed in ([?]string{"quit_owned", "quit_held", "quit_before_reserve", "quit_after_start",
-		"duplicate", "cut_reserve", "cut_start", "cut_journal", "cut_terminal", "cut_settle", "lookups", "pages", "expired",
+		"duplicate", "cut_reserve", "cut_start", "cut_journal", "cut_terminal", "cut_settle", "lookups", "pages", "changed_chain", "expired",
 		"stale_profile", "stale_root", "stale_revision", "changed_number", "changed_reload",
 		"manual_stop", "manual_quit", "quit_replaced_root", "allocation", "completion_first",
 		"stale_selection", "denied_grant", "switch_profile", "unsupported_settings"}) {
@@ -180,7 +180,7 @@ probe_run :: proc(mode, home: string) -> int {
 		defer ins.result_release(&updated)
 		return 0 if updated.error == .None else fail("fixture environment update")
 	}
-	if mode == "lookups" || mode == "pages" || mode == "expired" || mode == "stale_selection" || mode == "denied_grant" {
+	if mode == "lookups" || mode == "pages" || mode == "changed_chain" || mode == "expired" || mode == "stale_selection" || mode == "denied_grant" {
 		return read_probe(&p)
 	}
 	p.proposal = proposal_of(&p, "nightly")
@@ -259,24 +259,22 @@ probe_run :: proc(mode, home: string) -> int {
 external_cut :: proc(p: ^Probe) -> bool {
 	// The coordinator changes only the isolated fixture. A file handshake keeps
 	// the observer outside image and job locks throughout.
+	if !await_change(p) {return false}
+	if p.mode == "quit_replaced_root" || p.mode == "manual_quit" {return true}
+	sync.sema_post(&p.release)
+	if !sync.sema_wait_with_timeout(&p.finished, WAIT) {return false}
+	if p.mode == "manual_stop" {return p.result.failure == "" && p.result.record.phase == .Cancelled}
+	expected := "Unsafe" if p.mode == "stale_root" else "Stale"
+	return p.result.failure == expected && !p.result.owned
+}
+
+await_change :: proc(p: ^Probe) -> bool {
 	spot := p.home[:len(p.home)-len("/home")]
 	if os.write_entire_file_from_string(fmt.tprintf("%s/probe-ready", spot), "ready\n") != nil {return false}
-	waiting := time.tick_now()
 	release := fmt.tprintf("%s/probe-release", spot)
-	for time.tick_since(waiting) < WAIT {
-		if exists(release) {
-			if p.mode == "manual_stop" {
-				sync.sema_post(&p.release)
-				return sync.sema_wait_with_timeout(&p.finished, WAIT) && p.result.failure == "" && p.result.record.phase == .Cancelled
-			}
-			if p.mode != "quit_replaced_root" && p.mode != "manual_quit" {
-				sync.sema_post(&p.release)
-				expected := "Unsafe" if p.mode == "stale_root" else "Stale"
-				return sync.sema_wait_with_timeout(&p.finished, WAIT) &&
-					p.result.failure == expected && !p.result.owned
-			}
-			return true
-		}
+	start := time.tick_now()
+	for time.tick_since(start) < WAIT {
+		if exists(release) {return true}
 		time.sleep(10 * time.Millisecond)
 	}
 	return false
@@ -405,6 +403,16 @@ read_probe :: proc(p: ^Probe) -> int {
 	}
 	page, cursor, status := host.read_events(p.root, p.proposal, {}, 2, guard)
 	if status != .Ready || page.count != 2 {return fail("first typed page")}
+	if p.mode == "changed_chain" {
+		if !await_change(p) {return fail("journal replacement checkpoint")}
+		_, new_head, new_status := host.read_events(p.root, p.proposal, {}, 2, guard)
+		cursor.after = page.next_after
+		hidden, stamp, stale := host.read_events(p.root, p.proposal, cursor, 2, guard)
+		if new_status != .Ready || new_head.chain == cursor.chain || hidden.count != 0 ||
+		   stamp != {} || stale != .Stale {return fail("changed confirmed chain accepted the earlier cursor")}
+		fmt.println("changed confirmed chain refused")
+		return 0
+	}
 	for bad in ([?]u64{0, 65}) {
 		invalid, _, refused := host.read_events(p.root, p.proposal, {}, bad, guard)
 		if invalid.count != 0 || refused != .Stale {return fail("invalid page limit")}
