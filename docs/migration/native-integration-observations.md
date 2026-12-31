@@ -175,3 +175,49 @@ Safety checked 3,738 Odin files, found zero issues and passed seven
 controls. Check-mode validation covered 1,111 files and 1,587 compiler
 commands. Integrated verification, fresh native replay and the final
 suite are still pending.
+
+## Public browser launch and lock observations on 2027-01-01
+
+The isolated browser launch was reviewed at
+`2745b8eea503146ae7444dfd37da43879d10d63b`. It serves only public
+requests. It grants no account or service access. The installed CLI test
+used a relocated copy of the checked executable, SHA-256
+`c4bb75f6602320aec02fdd0a9698b0086ca25f2bf4da64d741fa3506012a7453`.
+The incomplete host at `d3e86f70e` timed out waiting for a control reply
+in `ba-install1.log`. After wiring the listener and control transport,
+`ba-install2.log` passed usage, unsafe roots, public routes, occupied
+ports, authority loss including restoration, and ordinary launch.
+No live credentials or external services were used.
+
+| Observation | Retained local evidence | Result |
+| --- | --- | --- |
+| Canonical account port | `bport-lean2.log` | 66 declarations, 52 theorems, axiom audit passed |
+| Launch model | `baccount2.json`, `baccountsafe1.log`, `baccountmut1.summary.json` | 2,789 reachable states, 10 required violations, 5 disabled actions checked separately |
+| Native guard replay | `ba-replay1.log` | 351 rows across 37 named traces, 41,000 rows across 1,000 random traces, 10 first divergences over 90 mutant rows. Six reader and four Odin controls passed |
+| Package tests | `balocal-unit1.log`, `bapre-opt2.log`, `ba-webunit2.log`, `ba-host1.log` | 25 local web, 8 account preflight suite, 30 CLI, 34 host including four account cases. The host total includes the ordinary 30 |
+| Integrated checks | `safety58.log`, `modes58.log` | 3,751 Odin files, zero findings. 1,587 compile commands checked |
+
+The port, model, replay and production evidence cover different source
+sets. Preserve the original input digests when reusing them. The current
+combined tree still needs its own final acceptance. Invitation redemption,
+authenticated account reads and later account operations remain open.
+See [the slice boundaries](browser-account-session.md).
+
+The independent X primitive projection at `905ac56eb` used the original
+four-helper manifest and the committed trace set. Sample 101 initially
+failed because creation changed the observed Darwin parent directory link
+count from two to three. The corrected comparison requires identical device,
+inode, mode and owner, and the exact link delta for the independently
+checked directory contents. The same retained evidence then matched 11
+steps. Samples 102–104 matched 6, 5 and 7 steps respectively, covering
+disappearance, symlink and unsafe mode. See `xmap-t2.log`,
+`xmap-v1.log`, `xmap-v2.log` and `xmap-v3.log`. All four reports retain
+`accepted=false` and enumerate missing steps and fields. Primitive
+observations cannot establish full X submission or remote effects.
+
+The independent search CLI safety run in `bounded-clisafe2.log` held
+through depth eight over 58,816,207 states in 128.954 seconds. Its
+accepted evidence key is
+`99488e0d120e31319a9566b4b2b9f5dc080151178960bedba68cb27fcde2930b`.
+The earlier run with changing verification inputs remains failed. This
+does not settle the arbitrary-state induction for the search index.
