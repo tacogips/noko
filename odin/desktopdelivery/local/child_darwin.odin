@@ -94,9 +94,24 @@ join_path :: proc(fd: posix.FD, leaf: string, output: ^[PATH_CAP]u8) -> string {
 }
 
 @(private)
-spawn_child :: proc(exe: cstring, argv, env: [^]cstring, cwd: posix.FD, out, err: posix.FD, maps: []FD_Map) -> (posix.pid_t, dd.Error) {
+Child_Spawn_Facts :: struct {
+	pid: posix.pid_t,
+	attempted, no_spawn, launched: bool,
+	setup, cleanup: dd.Error,
+}
+
+@(private)
+Child_Spawn_Check :: proc(data: rawptr, executable: cstring, argv: [^]cstring) -> dd.Error
+
+@(private)
+spawn_child :: proc(exe: cstring, argv, env: [^]cstring, cwd: posix.FD, out, err: posix.FD,
+                    maps: []FD_Map, check: Child_Spawn_Check = nil, data: rawptr = nil) -> Child_Spawn_Facts {
+	facts := Child_Spawn_Facts{no_spawn = true}
 	actions, attrs: rawptr
-	if del_actions_init(&actions) != 0 do return 0, .IO
+	if del_actions_init(&actions) != 0 {
+		facts.setup = .IO
+		return facts
+	}
 	attrs_ready := del_attrs_init(&attrs) == 0
 	empty: u32
 	reset := ~(u32(1) << 8 | u32(1) << 16)
@@ -111,29 +126,105 @@ spawn_child :: proc(exe: cstring, argv, env: [^]cstring, cwd: posix.FD, out, err
 		configured = configured && m.from >= 10 && m.into >= 3 && m.into <= 4 &&
 			del_actions_dup(&actions, i32(m.from), m.into) == 0
 	}
-	pid: posix.pid_t
-	started := configured && del_spawn(&pid, exe, &actions, &attrs, argv, env) == 0 && pid > 0
+	when ODIN_TEST {
+		if check != nil && child_test_hooks.image_setup != nil {
+			configured = child_test_hooks.image_setup(cwd, out, err) && configured
+		}
+	}
+	if !configured {
+		facts.setup = .IO
+	} else {
+		if check != nil do facts.setup = check(data, exe, argv)
+		if facts.setup == .None {
+			facts.attempted = true
+			result: i32
+			when ODIN_TEST {
+				if check != nil && child_test_hooks.image_spawn != nil {
+					result = child_test_hooks.image_spawn(&facts.pid, exe, argv, env)
+				} else {
+					result = del_spawn(&facts.pid, exe, &actions, &attrs, argv, env)
+				}
+			} else {
+				result = del_spawn(&facts.pid, exe, &actions, &attrs, argv, env)
+			}
+			facts.no_spawn = result != 0 && facts.pid == 0
+			facts.launched = result == 0 && facts.pid > 0
+			if !facts.launched do facts.setup = .IO
+		}
+	}
 	free_actions := del_actions_destroy(&actions)
 	free_attrs := del_attrs_destroy(&attrs) if attrs_ready else 0
-	if !started do return 0, .IO
-	return pid, .None if free_actions == 0 && free_attrs == 0 else .IO
+	if free_actions != 0 || free_attrs != 0 do facts.cleanup = .IO
+	when ODIN_TEST {
+		if check != nil && child_test_hooks.image_destroy != nil {
+			facts.cleanup = first_error(facts.cleanup, child_test_hooks.image_destroy())
+		}
+	}
+	return facts
 }
 
 @(private)
-read_capture :: proc(fd: ^posix.FD, output: []u8, size: ^int, discard := false) -> dd.Error {
-	if fd^ < 0 do return .None
+Child_Stream_Facts :: struct {
+	count, discarded: int,
+	eof, overflow: bool,
+}
+
+@(private)
+Child_Wait_Facts :: struct {
+	exited, lost_custody, reaped, group_absent: bool,
+	group_signalled, leader_signalled: bool,
+	group_signal_error, leader_signal_error, group_probe_error, wait_error: posix.Errno,
+	status, code: i32,
+}
+
+@(private = "file")
+read_capture :: proc(fd: ^posix.FD, output: []u8, stream: ^Child_Stream_Facts, image: bool, discard := false) -> (dd.Error, dd.Error) {
+	if fd^ < 0 do return .None, .None
 	buf: [4096]u8
-	n := posix.read(fd^, raw_data(buf[:]), len(buf))
-	if n == 0 do return close_reader(fd)
-	if n < 0 {
-		why := posix.errno()
-		return .None if why == .EAGAIN || why == .EINTR else .IO
+	limit := len(buf)
+	if image && discard {
+		limit = min(limit, len(output) - stream.discarded)
+		if limit == 0 do return .None, .None
 	}
-	if discard do return .None
-	if n > len(output) - size^ do return .Bounds
-	copy(output[size^:], buf[:n])
-	size^ += n
-	return .None
+	n: int
+	why: posix.Errno
+	when ODIN_TEST {
+		if image && child_test_hooks.image_read != nil {
+			n, why = child_test_hooks.image_read(fd^, buf[:limit])
+		} else {
+			n = posix.read(fd^, raw_data(buf[:]), uint(limit))
+			if n < 0 do why = posix.errno()
+		}
+	} else {
+		n = posix.read(fd^, raw_data(buf[:]), uint(limit))
+		if n < 0 do why = posix.errno()
+	}
+	if n == 0 {
+		stream.eof = true
+		closed := close_reader(fd)
+		return closed, closed if image else .None
+	}
+	if n < 0 do return (.None if why == .EAGAIN || why == .EINTR else .IO), .None
+	if n > limit do return .IO, .None
+	if discard {
+		if image {
+			stream.discarded += n
+		}
+		return .None, .None
+	}
+	room := len(output) - stream.count
+	if n > room {
+		stream.overflow = true
+		if image {
+			copy(output[stream.count:], buf[:room])
+			stream.count += room
+			stream.discarded = n - room
+		}
+		return .Bounds, .None
+	}
+	copy(output[stream.count:], buf[:n])
+	stream.count += n
+	return .None, .None
 }
 
 // Test overrides are scoped to the synchronous caller's thread. Production
@@ -148,6 +239,13 @@ when ODIN_TEST {
 		sleep: proc(time.Duration),
 		close_reader: proc(^posix.FD) -> dd.Error,
 		invocation: proc(^cstring, ^[^]cstring),
+		image_setup: proc(posix.FD, posix.FD, posix.FD) -> bool,
+		image_spawn: proc(^posix.pid_t, cstring, [^]cstring, [^]cstring) -> i32,
+		image_destroy: proc() -> dd.Error,
+		image_close_writer: proc(^posix.FD) -> dd.Error,
+		image_read: proc(posix.FD, []u8) -> (int, posix.Errno),
+		image_poll: proc(i32) -> dd.Error,
+		image_clock: proc() -> u64,
 	}
 
 	@(private, thread_local)
@@ -211,11 +309,12 @@ GROUP_PROBE_BUDGET :: 5 * time.Second
 GROUP_PROBE_INTERVAL :: 20 * time.Millisecond
 
 @(private = "file")
-verify_group_absent :: proc(pid: posix.pid_t) -> dd.Error {
+verify_group_absent :: proc(pid: posix.pid_t, last_error: ^posix.Errno) -> dd.Error {
 	start := group_tick()
 	for {
 		// The leader was reaped. The number may now refer to another group.
 		why := signal_child(-pid, .NONE)
+		last_error^ = why
 		#partial switch why {
 		case .ESRCH:
 			return .None if time.tick_diff(start, group_tick()) < GROUP_PROBE_BUDGET else .Recovery_Required
@@ -230,32 +329,40 @@ verify_group_absent :: proc(pid: posix.pid_t) -> dd.Error {
 }
 
 @(private = "file")
-finish_child :: proc(pid: posix.pid_t, aborting, exited, lost_custody: bool, capture: ^Child_Streams) -> dd.Error {
+finish_child :: proc(pid: posix.pid_t, aborting: bool, facts: ^Child_Wait_Facts) -> dd.Error {
+	if pid <= 0 do return .Recovery_Required
 	cleanup: dd.Error
-	owned := !lost_custody && pid > 1
+	owned := !facts.lost_custody && pid > 1
 	if !owned {
 		cleanup = .Recovery_Required
 	} else {
-		// The unreaped leader still pins the private group ID. Darwin can
-		// deny a group kill when only a zombie remains. Require finality below.
+		// Until reap the leader still pins the private group ID.
+		facts.group_signalled = true
 		why := signal_child(-pid, .SIGKILL)
-		if why != .NONE && why != .ESRCH && !(why == .EPERM && exited) do cleanup = .Recovery_Required
-		if aborting && !exited {
+		facts.group_signal_error = why
+		if why != .NONE && why != .ESRCH && !(why == .EPERM && facts.exited) do cleanup = .Recovery_Required
+		if aborting && !facts.exited {
+			facts.leader_signalled = true
 			direct := signal_child(pid, .SIGKILL)
+			facts.leader_signal_error = direct
 			if direct != .NONE && direct != .ESRCH do cleanup = .Recovery_Required
 		}
 	}
 	for {
 		reaped, status, why := reap_child(pid)
 		if reaped < 0 && why == .EINTR do continue
+		facts.wait_error = why
+		facts.status = status
 		if why != .NONE || reaped != pid || !(posix.WIFEXITED(status) || posix.WIFSIGNALED(status)) {
 			return .Recovery_Required
 		}
-		if posix.WIFEXITED(status) do capture.code = posix.WEXITSTATUS(status)
+		facts.reaped = true
+		if posix.WIFEXITED(status) do facts.code = posix.WEXITSTATUS(status)
 		break
 	}
 	if !owned do return cleanup
-	finality := verify_group_absent(pid)
+	finality := verify_group_absent(pid, &facts.group_probe_error)
+	facts.group_absent = finality == .None
 	return first_error(cleanup, finality)
 }
 
@@ -267,51 +374,96 @@ close_reader :: proc(fd: ^posix.FD) -> dd.Error {
 	return close_end(fd)
 }
 
+@(private = "file")
+observe_custody :: proc(pid: posix.pid_t, facts: ^Child_Wait_Facts) -> dd.Error {
+	observed, why := observe_child(pid)
+	if why == .NONE && observed == pid {
+		facts.exited = true
+	} else if (why != .NONE && why != .EINTR) || (why == .NONE && observed != 0) {
+		facts.lost_custody = true
+	}
+	return .Recovery_Required if facts.lost_custody else .None
+}
+
 @(private)
-drain_child :: proc(workspace: ^Workspace, pid: posix.pid_t, timeout: time.Duration, descriptors: ^[2]posix.FD, capture: ^Child_Streams, first: dd.Error) -> (dd.Error, dd.Error) {
+Child_Stop :: proc(rawptr) -> (dd.Error, i32)
+
+@(private = "file")
+poll_child :: proc(descriptors: ^[2]posix.FD, delay: i32, image: bool) -> dd.Error {
+	when ODIN_TEST {
+		if image && child_test_hooks.image_poll != nil do return child_test_hooks.image_poll(delay)
+	}
+	polls := [2]posix.pollfd{{fd = descriptors[0], events = {.IN}}, {fd = descriptors[1], events = {.IN}}}
+	if posix.poll(raw_data(polls[:]), 2, delay) < 0 && posix.errno() != .EINTR do return .IO
+	return .None
+}
+
+@(private)
+drain_child_core :: proc(workspace: ^Workspace, pid: posix.pid_t, timeout: time.Duration,
+                         descriptors: ^[2]posix.FD, buffers: [2][]u8, streams: ^[2]Child_Stream_Facts,
+                         facts: ^Child_Wait_Facts, first: dd.Error, stop: Child_Stop = nil,
+                         data: rawptr = nil) -> (dd.Error, dd.Error) {
 	err := first
-	// Never pass a non-child selector to waitpid, or a reserved selector to kill.
+	image := stop != nil
 	if pid <= 0 {
 		_ = close_reader(&descriptors[0])
 		_ = close_reader(&descriptors[1])
 		return first_error(err, .Recovery_Required), .Recovery_Required
 	}
 	start := time.tick_now()
-	exited, lost_custody := false, false
-	for err == .None {
-		err = read_capture(&descriptors[0], capture.out[:], &capture.nout)
-		err = first_error(err, read_capture(&descriptors[1], capture.err[:], &capture.nerr))
-		observed, why := observe_child(pid)
-		if why == .NONE && observed == pid {
-			exited = true
-		} else if (why != .NONE && why != .EINTR) || (why == .NONE && observed != 0) {
-			err = first_error(err, .Recovery_Required)
-			lost_custody = true
-		}
-		if err != .None || (exited && descriptors[0] < 0 && descriptors[1] < 0) do break
-		if cancelled(workspace) {
-			err = .Cancelled
-		} else if time.tick_since(start) >= timeout {
-			err = .Timeout
-		} else {
-			polls := [2]posix.pollfd{{fd = descriptors[0], events = {.IN}}, {fd = descriptors[1], events = {.IN}}}
-			if posix.poll(raw_data(polls[:]), 2, 20) < 0 && posix.errno() != .EINTR do err = .IO
-		}
+	cleanup: dd.Error
+	if image && err != .None {
+		// Setup and writer-close failures still need an exact ownership
+		// observation before destructive cleanup of a reported child.
+		_ = observe_custody(pid, facts)
 	}
-	cleanup := finish_child(pid, err != .None, exited, lost_custody, capture)
+	if image && pid <= 1 do err = first_error(err, .Recovery_Required)
+	for err == .None {
+		for &fd, i in descriptors^ {
+			read_error, closed := read_capture(&fd, buffers[i], &streams[i], image)
+			err = first_error(err, read_error)
+			cleanup = first_error(cleanup, closed)
+		}
+		err = first_error(err, observe_custody(pid, facts))
+		done := facts.exited && descriptors[0] < 0 && descriptors[1] < 0
+		if err != .None do break
+		delay: i32 = 20
+		if image {
+			err, delay = stop(data)
+		} else if !done {
+			if cancelled(workspace) {
+				err = .Cancelled
+			} else if time.tick_since(start) >= timeout {
+				err = .Timeout
+			}
+		}
+		if err != .None || done do break
+		err = poll_child(descriptors, delay, image)
+	}
+	cleanup = first_error(cleanup, finish_child(pid, err != .None, facts))
 	if err != .None {
-		// Drain what the killed child left. The nonblocking readers have a
-		// fixed byte budget even if an escaped writer is holding one open.
-		for _ in 0..<CHILD_OUTPUT_MAX/4096 {
+		rounds := len(buffers[0]) / 4096
+		for _ in 0..<rounds {
 			if descriptors[0] < 0 && descriptors[1] < 0 do break
-			cleanup = first_error(cleanup, read_capture(&descriptors[0], nil, nil, true))
-			cleanup = first_error(cleanup, read_capture(&descriptors[1], nil, nil, true))
+			for &fd, i in descriptors^ {
+				read_error, closed := read_capture(&fd, buffers[i], &streams[i], image, true)
+				cleanup = first_error(cleanup, first_error(read_error, closed))
+			}
 		}
 		if descriptors[0] >= 0 || descriptors[1] >= 0 do cleanup = first_error(cleanup, .Recovery_Required)
 	}
 	cleanup = first_error(cleanup, close_reader(&descriptors[0]))
 	cleanup = first_error(cleanup, close_reader(&descriptors[1]))
 	return err, cleanup
+}
+
+@(private)
+drain_child :: proc(workspace: ^Workspace, pid: posix.pid_t, timeout: time.Duration, descriptors: ^[2]posix.FD, capture: ^Child_Streams, first: dd.Error) -> (dd.Error, dd.Error) {
+	streams := [2]Child_Stream_Facts{{count = capture.nout}, {count = capture.nerr}}
+	facts := Child_Wait_Facts{code = capture.code}
+	primary, cleanup := drain_child_core(workspace, pid, timeout, descriptors, {capture.out[:], capture.err[:]}, &streams, &facts, first)
+	capture.nout, capture.nerr, capture.code = streams[0].count, streams[1].count, facts.code
+	return primary, cleanup
 }
 
 @(private)
@@ -346,7 +498,12 @@ run_child :: proc(workspace: ^Workspace, executable: string, argv, env: []string
 		when ODIN_TEST {
 			if child_test_hooks.invocation != nil do child_test_hooks.invocation(&program, &arguments)
 		}
-		pid, err = spawn_child(program, arguments, raw_data(vars[:]), cwd, out[1], errors[1], maps)
+		spawn := spawn_child(program, arguments, raw_data(vars[:]), cwd, out[1], errors[1], maps)
+		if spawn.launched {
+			pid, err = spawn.pid, spawn.cleanup
+		} else {
+			err = spawn.setup
+		}
 	}
 	closed := close_end(&out[1])
 	closed = first_error(closed, close_end(&errors[1]))
