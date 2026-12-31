@@ -8,9 +8,9 @@ import ph "../../../../odin/planhost"
 import rh "../../../../odin/runhost"
 
 @(private)
-PLAN_BEGIN :: `{"format":"noko-plan-2","id":"fixture","entryStepId":"use","nodes":[{"id":"gmail","kind":"native","native":`
+PLAN_BEGIN :: `{"format":"noko-plan-2","id":"fixture","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"start"},{"id":"gmail","kind":"native","native":`
 @(private)
-PLAN_END :: `}],"steps":[{"id":"use","nodeId":"gmail"}],"transitions":[]}`
+PLAN_END :: `}],"steps":[{"id":"start","nodeId":"seed"},{"id":"use","nodeId":"gmail"}],"transitions":[{"fromStepId":"start","target":{"kind":"local","toStepId":"use"}}]}`
 @(private)
 ID :: "123456789abcdef0123456789abcdef0"
 @(private)
@@ -36,11 +36,16 @@ gmail_action_saved_source_contract :: proc(t: ^testing.T) {
 		plan, diagnostic := ph.open_inputs(transmute([]u8)src, {}, ph.stored_native_caps(), context.allocator)
 		defer fp.release(&plan)
 		if c.op == .Invalid {
-			testing.expect(t, diagnostic.code != .None)
+			testing.expect(t, diagnostic.code != .None && diagnostic.code != .Invalid_Entry && plan == nil)
 			continue
 		}
-		if !testing.expect(t, diagnostic.code == .None) {continue}
-		op, native, admitted := fp.native(&plan, 0)
+		if !testing.expect_value(t, diagnostic.code, fp.Code.None) {continue}
+		route, routing := fp.route(&plan, 0, "start")
+		next, local := route.(fp.Next)
+		if !testing.expect(t, routing.code == .None && local && next.step == 1) {continue}
+		effect, found := fp.step(&plan, next.step)
+		if !testing.expect(t, found && effect.id == "use" && effect.role == .Ordinary && effect.route == .Finish) {continue}
+		op, native, admitted := fp.native(&plan, effect.node)
 		view, typed := native.(fp.Gmail_Action_View)
 		if !testing.expect(t, admitted && typed && op == .Gmail_Action && fp.gmail_action_view_valid(view)) {continue}
 		testing.expect_value(t, view.operation, c.op)

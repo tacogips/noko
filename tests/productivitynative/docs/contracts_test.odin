@@ -6,7 +6,9 @@ import spec "../../../odin/connectors/googledocs/spec"
 import fp "../../../odin/flowplan"
 import rh "../../../odin/runhost"
 
-DOCS_SOURCE :: `{"format":"noko-plan-2","id":"write-doc","entryStepId":"effect","nodes":[{"id":"doc","kind":"native","native":{"op":"docs.document_update","version":1,"account":"writer","operands":{"document-id":"D1","json-file":"/private/inputs/changes.json","inputSha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}],"steps":[{"id":"effect","nodeId":"doc"}],"transitions":[]}`
+DOCS_NATIVE :: `{"id":"doc","kind":"native","native":{"op":"docs.document_update","version":1,"account":"writer","operands":{"document-id":"D1","json-file":"/private/inputs/changes.json","inputSha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}`
+DOCS_SOURCE :: `{"format":"noko-plan-2","id":"write-doc","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"start"},` +
+	DOCS_NATIVE + `],"steps":[{"id":"start","nodeId":"seed"},{"id":"effect","nodeId":"doc"}],"transitions":[{"fromStepId":"start","target":{"kind":"local","toStepId":"effect"}}]}`
 DOCS_APPLY :: "0123456789abcdef0123456789abcdef"
 DOCS_CONFIRM :: DOCS_APPLY + DOCS_APPLY
 DOCS_INPUT :: "/private/inputs/changes.json"
@@ -14,6 +16,13 @@ DOCS_TOKEN :: "0123456789abcdef0123456789abcdef/write-doc/1"
 
 @(test)
 saved_docs_typed_grant_and_projection :: proc(t: ^testing.T) {
+	native_entry :: `{"format":"noko-plan-2","id":"write-doc","entryStepId":"effect","nodes":[` +
+		DOCS_NATIVE + `],"steps":[{"id":"effect","nodeId":"doc"}],"transitions":[]}`
+	refused, refusal := fp.compile(transmute([]u8)string(native_entry), nil, context.allocator)
+	defer fp.release(&refused)
+	testing.expect_value(t, refusal.code, fp.Code.Invalid_Entry)
+	testing.expect(t, refused == nil)
+
 	source, err := make([]u8, len(DOCS_SOURCE), context.allocator)
 	if !testing.expect(t, err == nil) {return}
 	defer delete(source)
@@ -24,9 +33,11 @@ saved_docs_typed_grant_and_projection :: proc(t: ^testing.T) {
 	mem.zero_explicit(raw_data(source), len(source))
 	coord, known := rh.catalog_token_parse(DOCS_TOKEN)
 	if !testing.expect(t, known) {return}
-	_, op, native, found := rh.native_service_preview(&plan, coord, 0)
+	_, _, _, entry_found := rh.native_service_preview(&plan, coord, 0)
+	testing.expect(t, !entry_found)
+	preview, op, native, found := rh.native_service_preview(&plan, coord, 1)
 	view, typed := native.(fp.Docs_View)
-	if !testing.expect(t, found && typed && op == .Docs) {return}
+	if !testing.expect(t, found && typed && op == .Docs && preview.step == "effect") {return}
 
 	selection := fp.docs_selection(&view)
 	testing.expect(t, selection.operation == .Document_Update && selection.version == 1 && selection.account == "writer")
