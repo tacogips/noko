@@ -3,6 +3,7 @@
 package imagenative
 
 import dd "../../desktopdelivery"
+import image ".."
 import "core:crypto/sha2"
 import "core:mem"
 import "core:strings"
@@ -10,6 +11,11 @@ import "core:sys/posix"
 
 Held_File_Error :: enum {
 	Invalid, None, Bounds, Identity, Volume, Metadata, Mismatch, IO, Allocation, Cleanup,
+}
+
+// Optional diagnostic detail for cleanup failures, including a prior denial.
+Held_File_Failure :: struct {
+	primary, cleanup: Held_File_Error,
 }
 
 Held_File_Content :: struct {
@@ -35,8 +41,11 @@ Held_File_Pin :: struct {
 	parent, id: dd.Root_ID,
 	content, ticket: Held_File_Content,
 	leaf: [255]u8,
-	ticket_name: [HELD_FILE_TICKET_NAME_MAX]u8,
+	ticket_name: [image.MAX_TICKET_ATTRIBUTE_NAME]u8,
 	stamp: Held_File_Stamp,
+	provenance: Held_Metadata_Stamp,
+	binding: Held_Metadata_Binding,
+	ticket_mode: Held_Metadata_Ticket_Mode,
 }
 
 Held_File_Expectation :: union {Held_File_Content, Held_File_Pin}
@@ -47,7 +56,16 @@ Held_File_Request :: struct {
 	uid: posix.uid_t, // Trusted expected owner of the file.
 	mode: u16, // Exact permission bits, without type bits.
 	max_length: u64, // Supply the approved bound for the role.
-	expected: Held_File_Expectation, // Nil for initial observation.
+	expected: Held_File_Expectation, // Nil measures bytes without proving original contents.
+	metadata_scope: Held_Metadata_Scope, // Trusted issuance scope and exact relative slot.
+	metadata_policy: Held_Metadata_Policy,
+	creation_pin: ^Held_Metadata_Pin, // Borrowed from the independent owner.
+	// Only the owner may authorize a move. Keep the creation scope, and supply
+	// the independently checked new parent and leaf above.
+	moved: bool,
+	ticket: Held_Metadata_Ticket,
+	ticket_check: Held_Metadata_Ticket_Check,
+	ticket_scratch: ^Held_Metadata_Scratch, // Exclusive borrow for a required ticket.
 	retain: bool, // Use false for streaming a DMG or ZIP.
 }
 
@@ -69,22 +87,27 @@ HELD_SHA256_MAX_BYTES :: (u64(1) << 61) - 1
 // outlive retained bytes. Streaming makes no caller-allocator allocations.
 observe_held_file :: proc(
 	parent_fd, file_fd: posix.FD, request: Held_File_Request, allocator: mem.Allocator,
+	failure: ^Held_File_Failure = nil,
 ) -> (Held_File_Observation, Held_File_Error) {
-	return observe_held_file_impl(parent_fd, file_fd, request, "", allocator)
+	if failure != nil do failure^ = {}
+	if request.ticket.mode == .Required do return {}, .Invalid
+	return observe_held_file_impl(parent_fd, file_fd, request, allocator, failure)
 }
 
-// Use only when the independently approved layout selects this file and
-// exact ticket attribute. The name borrows for the call; the pin copies it.
-// The attribute must be present, alone, nonempty and within the record bound.
+// Use only for the file and exact attribute selected by independent policy.
+// The required ticket is measured once, then rechecked against a pinned value.
 observe_held_file_with_ticket :: proc(
 	parent_fd, file_fd: posix.FD, request: Held_File_Request, ticket_name: string,
-	allocator: mem.Allocator,
+	allocator: mem.Allocator, failure: ^Held_File_Failure = nil,
 ) -> (Held_File_Observation, Held_File_Error) {
-	if len(ticket_name) == 0 || len(ticket_name) > HELD_FILE_TICKET_NAME_MAX ||
-	   strings.index_byte(ticket_name, 0) >= 0 {
+	if failure != nil do failure^ = {}
+	if request.ticket.mode != .Required || ticket_name != request.ticket.name {
 		return {}, .Invalid
 	}
-	return observe_held_file_impl(parent_fd, file_fd, request, ticket_name, allocator)
+	if _, full := request.expected.(Held_File_Pin); full && request.ticket_check.mode != .Pinned {
+		return {}, .Invalid
+	}
+	return observe_held_file_impl(parent_fd, file_fd, request, allocator, failure)
 }
 
 destroy_held_file :: proc(observation: ^Held_File_Observation) -> Held_File_Error {
@@ -93,6 +116,12 @@ destroy_held_file :: proc(observation: ^Held_File_Observation) -> Held_File_Erro
 	observation^ = {}
 	if bytes != nil && delete(bytes, allocator) != .None do return .Cleanup
 	return .None
+}
+
+@(private)
+held_file_cleanup :: proc(primary: Held_File_Error, failure: ^Held_File_Failure) -> Held_File_Error {
+	if failure != nil do failure^ = {primary, .Cleanup}
+	return .Cleanup
 }
 
 @(private)
@@ -120,6 +149,7 @@ held_file_stat :: proc(fd: posix.FD) -> (Held_File_Stamp, Held_File_Error) {
 @(private)
 held_file_exact_entry :: proc(
 	parent_fd: posix.FD, leaf: string, inode: u64, $close_listing: type_of(posix.closedir),
+	failure: ^Held_File_Failure = nil,
 ) -> Held_File_Error {
 	fd: posix.FD
 	for {
@@ -132,7 +162,7 @@ held_file_exact_entry :: proc(
 		dir = posix.fdopendir(fd)
 		if dir != nil do break
 		if posix.errno() == .EINTR do continue
-		if posix.close(fd) != .OK do return .Cleanup
+		if posix.close(fd) != .OK do return held_file_cleanup(.IO, failure)
 		return .IO
 	}
 	err := Held_File_Error.Identity
@@ -146,16 +176,21 @@ held_file_exact_entry :: proc(
 			break
 		}
 		n := int(entry.d_namelen)
-		if n <= 0 || n >= len(entry.d_name) {
+		if n <= 0 || n >= len(entry.d_name) ||
+		   int(entry.d_reclen) <= int(offset_of(posix.dirent, d_name)) + n || entry.d_name[n] != 0 {
 			err = .IO
 			break
 		}
-		if n != len(leaf) do continue
-		if string(transmute([]u8)entry.d_name[:n]) != leaf do continue
-		if u64(entry.d_ino) == inode do err = .None
-		break
+		exact := string(entry.d_name[:n]) == leaf
+		same_inode := u64(entry.d_ino) == inode
+		if !exact && !same_inode do continue
+		if err == .None || !exact || !same_inode {
+			err = .Identity
+			break
+		}
+		err = .None
 	}
-	if close_listing(dir) != .OK do return .Cleanup
+	if close_listing(dir) != .OK do return held_file_cleanup(err, failure)
 	return err
 }
 
@@ -177,6 +212,7 @@ held_file_at :: proc(parent_fd: posix.FD, leaf: cstring) -> (Held_File_Stamp, He
 @(private)
 held_file_edge :: proc(
 	parent_fd, file_fd: posix.FD, request: Held_File_Request, leaf: cstring,
+	failure: ^Held_File_Failure,
 ) -> (Held_File_Stamp, Held_File_Stamp, Held_File_Error) {
 	parent, err := held_file_stat(parent_fd)
 	if err != .None do return {}, {}, err
@@ -185,13 +221,14 @@ held_file_edge :: proc(
 	file, read := held_file_stat(file_fd)
 	if read != .None do return {}, {}, read
 	if file.id.device != parent.id.device do return {}, {}, .Volume
+	if parent.flags != 0 || file.flags != 0 do return {}, {}, .Metadata
 	if file.id.inode == 0 || !posix.S_ISREG(file.mode) || file.links != 1 {
 		return {}, {}, .Identity
 	}
 	if file.mode != posix.S_IFREG | transmute(posix.mode_t)request.mode || file.uid != request.uid {
 		return {}, {}, .Metadata
 	}
-	if exact := held_file_exact_entry(parent_fd, request.leaf, file.id.inode, posix.closedir); exact != .None {
+	if exact := held_file_exact_entry(parent_fd, request.leaf, file.id.inode, posix.closedir, failure); exact != .None {
 		return {}, {}, exact
 	}
 	named, looked := held_file_at(parent_fd, leaf)
@@ -237,9 +274,45 @@ held_file_hash :: proc(fd: posix.FD, length: u64, retained: []u8) -> (Held_File_
 }
 
 @(private)
+held_file_metadata_error :: proc(err: dd.Error) -> Held_File_Error {
+	#partial switch err {
+	case .None: return .None
+	case .Pin, .Invalid: return .Invalid
+	case .Identity: return .Identity
+	case .Metadata: return .Metadata
+	case: return .IO
+	}
+}
+
+@(private)
+held_file_check_edge :: proc(
+	parent_fd, file_fd: posix.FD, request: Held_File_Request, name: cstring,
+	parent, file: Held_File_Stamp, failure: ^Held_File_Failure,
+) -> Held_File_Error {
+	parent_now, file_now, checked := held_file_edge(parent_fd, file_fd, request, name, failure)
+	if checked != .None do return checked
+	if parent_now != parent || file_now != file do return .Identity
+	return .None
+}
+
+@(private)
+held_file_read_metadata :: proc(
+	fd: posix.FD, request: Held_File_Request, file: Held_File_Stamp, failure: ^Held_File_Failure,
+) -> (Held_Metadata_Observation, Held_File_Error) {
+	observed, err := held_metadata_reobserve(fd, request.metadata_scope, request.ticket, request.ticket_scratch)
+	primary := held_file_metadata_error(err.primary)
+	if err.cleanup != .None do return {}, held_file_cleanup(primary, failure)
+	if primary != .None do return {}, primary
+	if observed.identity != (Held_Metadata_Identity{file.id, file.generation, file.created}) {
+		return {}, .Identity
+	}
+	return observed, .None
+}
+
+@(private)
 observe_held_file_impl :: proc(
-	parent_fd, file_fd: posix.FD, request: Held_File_Request, ticket: string,
-	allocator: mem.Allocator,
+	parent_fd, file_fd: posix.FD, request: Held_File_Request,
+	allocator: mem.Allocator, failure: ^Held_File_Failure,
 ) -> (Held_File_Observation, Held_File_Error) {
 	if parent_fd < 0 || file_fd < 0 || request.parent_id.device == 0 ||
 	   request.parent_id.inode == 0 || len(request.leaf) == 0 || len(request.leaf) > 255 ||
@@ -256,14 +329,33 @@ observe_held_file_impl :: proc(
 	leaf: [256]u8
 	copy(leaf[:], request.leaf)
 	name := cstring(raw_data(leaf[:]))
-	parent, file, err := held_file_edge(parent_fd, file_fd, request, name)
+	parent, file, err := held_file_edge(parent_fd, file_fd, request, name, failure)
 	if err != .None do return {}, err
 	if file.length <= 0 || u64(file.length) > request.max_length do return {}, .Bounds
-	pin := Held_File_Pin{parent = parent.id, id = file.id, stamp = file}
+
+	scope := request.metadata_scope
+	if scope.kind != .File do return {}, .Invalid
+	issuance_leaf := scope.slot[strings.last_index_byte(scope.slot, '/') + 1:]
+	if request.moved {
+		if request.metadata_policy != .Creation_Pin do return {}, .Invalid
+		// A move cannot change the spelling of a policy-selected ticket host.
+		if request.ticket.mode != .No_Ticket && issuance_leaf != request.leaf do return {}, .Invalid
+	} else if scope.parent != parent.id || issuance_leaf != request.leaf {
+		return {}, .Invalid
+	}
+	metadata, measured := held_file_read_metadata(file_fd, request, file, failure)
+	if measured != .None do return {}, measured
+	if checked := held_file_check_edge(parent_fd, file_fd, request, name, parent, file, failure); checked != .None {
+		return {}, checked
+	}
+
+	pin := Held_File_Pin{
+		parent = parent.id, id = file.id, stamp = file, provenance = metadata.stamp,
+		binding = metadata.binding, ticket_mode = metadata.ticket.mode,
+		ticket = {metadata.value.length, metadata.value.digest},
+	}
 	copy(pin.leaf[:], request.leaf)
-	copy(pin.ticket_name[:], ticket)
-	pin.ticket, err = held_file_metadata(file_fd, ticket)
-	if err != .None do return {}, err
+	copy(pin.ticket_name[:], metadata.ticket.name[:])
 
 	wanted: Held_File_Content
 	#partial switch expected in request.expected {
@@ -274,6 +366,10 @@ observe_held_file_impl :: proc(
 		custody.content = {}
 		if custody != pin do return {}, .Mismatch
 		wanted = expected.content
+	}
+	if verified := held_metadata_compare(&metadata, scope, file.id, request.metadata_policy,
+	                                    request.creation_pin, request.ticket, request.ticket_check); verified != .None {
+		return {}, held_file_metadata_error(verified)
 	}
 	if request.expected != nil && (wanted.length != u64(file.length) || wanted.digest == {}) {
 		return {}, .Mismatch
@@ -287,18 +383,19 @@ observe_held_file_impl :: proc(
 	}
 	pin.content, err = held_file_hash(file_fd, u64(file.length), working.bytes)
 	if err == .None {
-		ticket_after: Held_File_Content
-		ticket_after, err = held_file_metadata(file_fd, ticket)
-		if err == .None && ticket_after != pin.ticket do err = .Metadata
+		err = held_file_check_edge(parent_fd, file_fd, request, name, parent, file, failure)
 	}
 	if err == .None {
-		parent_after, file_after, checked := held_file_edge(parent_fd, file_fd, request, name)
-		err = checked
-		if err == .None && (parent_after != parent || file_after != file) do err = .Identity
+		metadata_after: Held_Metadata_Observation
+		metadata_after, err = held_file_read_metadata(file_fd, request, file, failure)
+		if err == .None && metadata_after != metadata do err = .Metadata
+	}
+	if err == .None {
+		err = held_file_check_edge(parent_fd, file_fd, request, name, parent, file, failure)
 	}
 	if err == .None && request.expected != nil && wanted != pin.content do err = .Mismatch
 	if err != .None {
-		if destroy_held_file(&working) != .None do return {}, .Cleanup
+		if destroy_held_file(&working) != .None && err != .Cleanup do return {}, held_file_cleanup(err, failure)
 		return {}, err
 	}
 	working.pin = pin

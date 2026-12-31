@@ -19,22 +19,28 @@ HELD_FIXTURE_DIGEST :: dd.Digest{
 
 @(private = "file")
 Held_Fixture :: struct {
-	path: string,
-	dir: ^os.File,
+	path: [1024]u8,
+	path_created: bool,
 	parent, file: posix.FD,
 	request: Held_File_Request,
+	creation: Held_Metadata_Pin,
 }
 
 @(private = "file")
 held_fixture_init :: proc(t: ^testing.T, fixture: ^Held_Fixture) -> bool {
 	fixture.parent, fixture.file = -1, -1
-	path, made := os.make_directory_temp("", "noko held file-*", context.allocator)
-	if !testing.expect_value(t, made, nil) do return false
-	fixture.path = path
-	dir, opened := os.open(path)
-	if !testing.expect_value(t, opened, nil) do return false
-	fixture.dir = dir
-	fixture.parent = posix.FD(os.fd(dir))
+	base := posix.getenv("TMPDIR")
+	if !testing.expect(t, base != nil, "Use the coordinator's private TMPDIR") do return false
+	prefix := string(base)
+	suffix :: "/noko held file.XXXXXXXX"
+	if !testing.expect(t, len(prefix) + len(suffix) < len(fixture.path)) do return false
+	copy(fixture.path[:], prefix)
+	copy(fixture.path[len(prefix):], suffix)
+	path := posix.mkdtemp(raw_data(fixture.path[:]))
+	if !testing.expect(t, path != nil) do return false
+	fixture.path_created = true
+	fixture.parent = posix.open(path, {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK})
+	if !testing.expect(t, fixture.parent >= 0) do return false
 	stat: posix.stat_t
 	if !testing.expect_value(t, posix.fstat(fixture.parent, &stat), posix.result.OK) do return false
 	fixture.request = {
@@ -42,23 +48,44 @@ held_fixture_init :: proc(t: ^testing.T, fixture: ^Held_Fixture) -> bool {
 		leaf = HELD_FIXTURE_LEAF, uid = posix.geteuid(), mode = 0o600,
 		max_length = dd.MAX_RECORD_BYTES,
 	}
-	fd := held_fixture_create(t, fixture.parent, HELD_FIXTURE_LEAF)
-	fixture.file = fd
-	return fd >= 0
+	scope := Held_Metadata_Scope{
+		root = fixture.request.parent_id, parent = fixture.request.parent_id,
+		slot = HELD_FIXTURE_LEAF, kind = .File,
+	}
+	scope.run[0], scope.attempt[0], scope.request[0] = 1, 2, 3
+	fixture.file, fixture.creation = held_fixture_create(t, fixture.parent, scope)
+	fixture.request.metadata_scope = scope
+	fixture.request.metadata_policy = .Creation_Pin
+	// lifetime: The request borrows the pin in the caller-owned fixture.
+	fixture.request.creation_pin = &fixture.creation
+	fixture.request.ticket = {mode = .No_Ticket}
+	return fixture.file >= 0
 }
 
 @(private = "file")
-held_fixture_create :: proc(t: ^testing.T, parent: posix.FD, leaf: cstring) -> posix.FD {
-	mode := transmute(posix.mode_t)u16(0o600)
-	fd := posix.openat(parent, leaf, {.CREAT, .EXCL, .RDWR, .CLOEXEC, .NOFOLLOW}, mode)
-	if !testing.expect(t, fd >= 0) do return -1
-	bytes := [3]u8{'a', 'b', 'c'}
-	if !testing.expect_value(t, posix.fchmod(fd, mode), posix.result.OK) ||
-	   !testing.expect_value(t, posix.write(fd, raw_data(bytes[:]), 3), 3) {
-		testing.expect_value(t, posix.close(fd), posix.result.OK)
-		return -1
+held_fixture_current :: proc(owner: rawptr, scope: Held_Metadata_Scope) -> dd.Error {
+	return .None if scope == (cast(^Held_Metadata_Scope)owner)^ else .Authority
+}
+
+@(private = "file")
+held_fixture_create :: proc(t: ^testing.T, parent: posix.FD, scope: Held_Metadata_Scope) -> (posix.FD, Held_Metadata_Pin) {
+	lease := scope
+	// lifetime: The helper borrows the fixture's private lease for this call.
+	custody := Held_Metadata_Custody{&lease, held_fixture_current}
+	fd, pin, created := held_metadata_capture_create(parent, parent, scope, custody)
+	if !testing.expect_value(t, created, Held_Metadata_Create_Failure{}) ||
+	   !testing.expect(t, fd >= 0) {
+		return -1, {}
 	}
-	return fd
+	when ODIN_TEST {
+		testing.expect_value(t, pin.stamp, held_meta_test_raw_stamp(t, fd))
+	}
+	bytes := [3]u8{'a', 'b', 'c'}
+	if !testing.expect_value(t, posix.write(fd, raw_data(bytes[:]), 3), 3) {
+		testing.expect_value(t, posix.close(fd), posix.result.OK)
+		return -1, {}
+	}
+	return fd, pin
 }
 
 @(private = "file")
@@ -70,11 +97,10 @@ held_fixture_destroy :: proc(t: ^testing.T, fixture: ^Held_Fixture) {
 			status := posix.unlinkat(fixture.parent, name, {})
 			testing.expect(t, status == .OK || posix.errno() == .ENOENT)
 		}
+		testing.expect_value(t, posix.close(fixture.parent), posix.result.OK)
 	}
-	if fixture.dir != nil do testing.expect_value(t, os.close(fixture.dir), nil)
-	if fixture.path != "" {
-		testing.expect_value(t, os.remove(fixture.path), nil)
-		testing.expect_value(t, delete(fixture.path, context.allocator), mem.Allocator_Error.None)
+	if fixture.path_created {
+		testing.expect_value(t, os.remove(string(cstring(raw_data(fixture.path[:])))), nil)
 	}
 }
 
@@ -186,7 +212,7 @@ held_file_refuses_aliases_nonregular_entries_and_substitution :: proc(t: ^testin
 	expect_held_refusal(t, &special, special_err, .Identity)
 
 	if !testing.expect_value(t, posix.renameat(f.parent, HELD_FIXTURE_LEAF, f.parent, "Old"), posix.result.OK) do return
-	replacement := held_fixture_create(t, f.parent, HELD_FIXTURE_LEAF)
+	replacement, _ := held_fixture_create(t, f.parent, f.request.metadata_scope)
 	if replacement < 0 do return
 	defer testing.expect_value(t, posix.close(replacement), posix.result.OK)
 	stale, stale_err := observe_held_file(f.parent, f.file, f.request, {})
@@ -274,7 +300,7 @@ Held_Alloc_Fault :: struct {
 	backing: mem.Allocator,
 	fd: posix.FD,
 	length: posix.off_t, // Zero disables truncation.
-	fail: bool,
+	fail, fail_free: bool,
 	changed: bool,
 	allocations, frees: int,
 }
@@ -291,7 +317,9 @@ held_fault_allocator :: proc(
 		if fault.length != 0 do fault.changed = posix.ftruncate(fault.fd, fault.length) == .OK
 	}
 	if mode == .Free do fault.frees += 1
-	return fault.backing.procedure(fault.backing.data, mode, size, alignment, old_memory, old_size, location)
+	bytes, err := fault.backing.procedure(fault.backing.data, mode, size, alignment, old_memory, old_size, location)
+	if mode == .Free && fault.fail_free && err == .None do return nil, .Invalid_Argument
+	return bytes, err
 }
 
 @(test)
@@ -324,6 +352,14 @@ held_file_refuses_growth_shrink_and_failed_allocation_without_output :: proc(t: 
 	defer testing.expect_value(t, posix.close(write_only), posix.result.OK)
 	refused, why = observe_held_file(f.parent, write_only, f.request, context.allocator)
 	expect_held_refusal(t, &refused, why, .IO)
+
+	fault = {backing = context.allocator, fd = f.file, fail_free = true}
+	failure: Held_File_Failure
+	refused, why = observe_held_file(f.parent, write_only, f.request, allocator, &failure)
+	expect_held_refusal(t, &refused, why, .Cleanup)
+	testing.expect_value(t, failure, Held_File_Failure{primary = .IO, cleanup = .Cleanup})
+	testing.expect_value(t, fault.allocations, 1)
+	testing.expect_value(t, fault.frees, 1)
 }
 
 @(private = "file")
@@ -342,7 +378,11 @@ held_file_directory_close_failure_overrides_a_found_entry :: proc(t: ^testing.T)
 	s: posix.stat_t
 	if !testing.expect_value(t, posix.fstat(f.file, &s), posix.result.OK) do return
 	testing.expect_value(t, held_file_exact_entry(f.parent, HELD_FIXTURE_LEAF, u64(s.st_ino), posix.closedir), Held_File_Error.None)
-	testing.expect_value(t, held_file_exact_entry(f.parent, HELD_FIXTURE_LEAF, u64(s.st_ino), held_fail_closedir), Held_File_Error.Cleanup)
+	failure: Held_File_Failure
+	testing.expect_value(t, held_file_exact_entry(f.parent, HELD_FIXTURE_LEAF, u64(s.st_ino), held_fail_closedir, &failure), Held_File_Error.Cleanup)
+	testing.expect_value(t, failure, Held_File_Failure{primary = .None, cleanup = .Cleanup})
+	testing.expect_value(t, held_file_exact_entry(f.parent, "missing", u64(s.st_ino), held_fail_closedir, &failure), Held_File_Error.Cleanup)
+	testing.expect_value(t, failure, Held_File_Failure{primary = .Identity, cleanup = .Cleanup})
 }
 
 foreign import held_fixture_libc "system:c"
@@ -371,30 +411,62 @@ held_file_measures_only_the_selected_ticket_attribute :: proc(t: ^testing.T) {
 		0x14, 0x06, 0x94, 0x29, 0x15, 0x0a, 0xbc, 0xbf, 0x24, 0x4c, 0x4c, 0x2f, 0xb2, 0xc4, 0xc4, 0x6a,
 		0x49, 0xc9, 0x3c, 0xa9, 0x45, 0x72, 0x63, 0xec, 0xd9, 0xeb, 0xb1, 0x76, 0xde, 0x3a, 0x58, 0xbb,
 	}
-	got, err := observe_held_file_with_ticket(f.parent, f.file, f.request, ticket, {})
+	scratch, allocated := new(Held_Metadata_Scratch)
+	if !testing.expect_value(t, allocated, mem.Allocator_Error.None) do return
+	defer testing.expect_value(t, free(scratch), mem.Allocator_Error.None)
+	required := f.request
+	required.ticket = {mode = .Required, host = HELD_FIXTURE_LEAF, name = ticket}
+	required.ticket_check = {mode = .Measure}
+	required.ticket_scratch = scratch
+	forbidden := f.request
+	forbidden.ticket = {mode = .Forbidden, host = HELD_FIXTURE_LEAF, name = ticket}
+	before, before_err := observe_held_file(f.parent, f.file, forbidden, {})
+	defer testing.expect_value(t, destroy_held_file(&before), Held_File_Error.None)
+	testing.expect_value(t, before_err, Held_File_Error.None)
+	got, err := observe_held_file_with_ticket(f.parent, f.file, required, ticket, {})
 	expect_held_refusal(t, &got, err, .Metadata)
 	if !testing.expect_value(t, held_fixture_setxattr(i32(f.file), ticket, raw_data(bytes[:]), 6, 0, 0), 0) do return
 	got, err = observe_held_file(f.parent, f.file, f.request, {})
 	expect_held_refusal(t, &got, err, .Metadata)
-	got, err = observe_held_file_with_ticket(f.parent, f.file, f.request, other, {})
+	got, err = observe_held_file(f.parent, f.file, forbidden, {})
 	expect_held_refusal(t, &got, err, .Metadata)
-	got, err = observe_held_file_with_ticket(f.parent, f.file, f.request, ticket + "\x00other", {})
+	bad := required
+	bad.ticket.name = other
+	got, err = observe_held_file_with_ticket(f.parent, f.file, bad, other, {})
+	expect_held_refusal(t, &got, err, .Metadata)
+	bad.ticket.name = ticket + "\x00other"
+	got, err = observe_held_file_with_ticket(f.parent, f.file, bad, bad.ticket.name, {})
 	expect_held_refusal(t, &got, err, .Invalid)
 
-	observed, observed_err := observe_held_file_with_ticket(f.parent, f.file, f.request, ticket, {})
+	bad = required
+	bad.ticket.host = "Old"
+	got, err = observe_held_file_with_ticket(f.parent, f.file, bad, ticket, {})
+	expect_held_refusal(t, &got, err, .Invalid)
+	bad = required
+	bad.ticket.name = "com.apple.provenance"
+	got, err = observe_held_file_with_ticket(f.parent, f.file, bad, bad.ticket.name, {})
+	expect_held_refusal(t, &got, err, .Invalid)
+
+	observed, observed_err := observe_held_file_with_ticket(f.parent, f.file, required, ticket, {})
 	defer testing.expect_value(t, destroy_held_file(&observed), Held_File_Error.None)
 	if !testing.expect_value(t, observed_err, Held_File_Error.None) do return
 	testing.expect_value(t, observed.pin.ticket, Held_File_Content{6, digest})
 	testing.expect_value(t, observed.pin.content, Held_File_Content{3, HELD_FIXTURE_DIGEST})
-	request := f.request
+	bad = required
+	bad.expected = Held_File_Content{3, HELD_FIXTURE_DIGEST}
+	bad.ticket_check = {mode = .Pinned, value = {6, dd.Digest{0 = 1}}}
+	got, err = observe_held_file_with_ticket(f.parent, f.file, bad, ticket, {})
+	expect_held_refusal(t, &got, err, .Metadata)
+	request := required
 	request.expected = observed.pin
+	request.ticket_check = {mode = .Pinned, value = {6, digest}}
 	rechecked, rechecked_err := observe_held_file_with_ticket(f.parent, f.file, request, ticket, {})
 	defer testing.expect_value(t, destroy_held_file(&rechecked), Held_File_Error.None)
 	testing.expect_value(t, rechecked_err, Held_File_Error.None)
 	testing.expect_value(t, rechecked.pin, observed.pin)
 
 	if !testing.expect_value(t, held_fixture_setxattr(i32(f.file), other, raw_data(bytes[:]), 6, 0, 0), 0) do return
-	got, err = observe_held_file_with_ticket(f.parent, f.file, f.request, ticket, {})
+	got, err = observe_held_file_with_ticket(f.parent, f.file, required, ticket, {})
 	expect_held_refusal(t, &got, err, .Metadata)
 	if !testing.expect_value(t, held_fixture_removexattr(i32(f.file), other, 0), 0) do return
 	bytes[0] = 'T'
@@ -411,8 +483,113 @@ held_file_refuses_an_extended_acl :: proc(t: ^testing.T) {
 	if !ready do return
 	acl := held_fixture_acl_parse("!#acl 1\ngroup:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:::allow:read\n")
 	if !testing.expect(t, acl != nil) do return
-	defer testing.expect_value(t, held_acl_free(acl), 0)
-	if !testing.expect_value(t, held_fixture_acl_set(i32(f.file), acl, HELD_ACL_EXTENDED), 0) do return
+	defer {
+		when ODIN_TEST {
+			testing.expect_value(t, HELD_METADATA_TEST_SYSTEM.acl_free(nil, acl), i32(0))
+		}
+	}
+	if !testing.expect_value(t, held_fixture_acl_set(i32(f.file), acl, 0x100), 0) do return
 	got, err := observe_held_file(f.parent, f.file, f.request, {})
 	expect_held_refusal(t, &got, err, .Metadata)
+}
+
+@(test)
+held_file_requires_independent_creation_evidence :: proc(t: ^testing.T) {
+	f: Held_Fixture
+	ready := held_fixture_init(t, &f)
+	defer held_fixture_destroy(t, &f)
+	if !ready do return
+	f.request.expected = Held_File_Content{3, HELD_FIXTURE_DIGEST}
+
+	request := f.request
+	request.creation_pin = nil
+	got, err := observe_held_file(f.parent, f.file, request, {})
+	expect_held_refusal(t, &got, err, .Invalid)
+	request = f.request
+	request.metadata_policy = .Invalid
+	got, err = observe_held_file(f.parent, f.file, request, {})
+	expect_held_refusal(t, &got, err, .Invalid)
+	request = f.request
+	request.metadata_policy = .Absence_Only
+	got, err = observe_held_file(f.parent, f.file, request, {})
+	expect_held_refusal(t, &got, err, .Invalid)
+	request.creation_pin = nil
+	got, err = observe_held_file(f.parent, f.file, request, {})
+	defer testing.expect_value(t, destroy_held_file(&got), Held_File_Error.None)
+	if f.creation.stamp == HELD_METADATA_ABSENT {
+		testing.expect_value(t, err, Held_File_Error.None)
+		testing.expect_value(t, got.pin.provenance, HELD_METADATA_ABSENT)
+		testing.expect_value(t, destroy_held_file(&got), Held_File_Error.None)
+	} else {
+		expect_held_refusal(t, &got, err, .Metadata)
+	}
+
+	request = f.request
+	request.metadata_scope.attempt[0] = 4
+	got, err = observe_held_file(f.parent, f.file, request, {})
+	expect_held_refusal(t, &got, err, .Invalid)
+	request = f.request
+	request.metadata_scope.slot = "nested/Payload.dmg"
+	got, err = observe_held_file(f.parent, f.file, request, {})
+	expect_held_refusal(t, &got, err, .Invalid)
+	request = f.request
+	wrong := f.creation
+	wrong.stamp = HELD_METADATA_ABSENT
+	if wrong.stamp == f.creation.stamp do wrong.stamp = {tag = 2, digest = dd.Digest{0 = 1}}
+	request.creation_pin = &wrong
+	got, err = observe_held_file(f.parent, f.file, request, {})
+	expect_held_refusal(t, &got, err, .Metadata)
+	wrong.stamp = {}
+	got, err = observe_held_file(f.parent, f.file, request, {})
+	expect_held_refusal(t, &got, err, .Invalid)
+
+	lease := f.request.metadata_scope
+	fd, late, collision := held_metadata_capture_create(f.parent, f.parent, lease, {&lease, held_fixture_current})
+	if fd >= 0 do testing.expect_value(t, posix.close(fd), posix.result.OK)
+	testing.expect_value(t, fd, posix.FD(-1))
+	testing.expect_value(t, late, Held_Metadata_Pin{})
+	testing.expect_value(t, collision, Held_Metadata_Create_Failure{primary = .Identity})
+}
+
+@(test)
+held_file_binds_creation_and_content_across_authorized_rename :: proc(t: ^testing.T) {
+	f: Held_Fixture
+	ready := held_fixture_init(t, &f)
+	defer held_fixture_destroy(t, &f)
+	if !ready do return
+	before, measured := observe_held_file(f.parent, f.file, f.request, {})
+	defer testing.expect_value(t, destroy_held_file(&before), Held_File_Error.None)
+	if !testing.expect_value(t, measured, Held_File_Error.None) do return
+	if !testing.expect_value(t, posix.renameat(f.parent, HELD_FIXTURE_LEAF, f.parent, "Old"), posix.result.OK) do return
+	request := f.request
+	request.leaf = "Old"
+	request.expected = Held_File_Content{3, HELD_FIXTURE_DIGEST}
+	got, err := observe_held_file(f.parent, f.file, request, {})
+	expect_held_refusal(t, &got, err, .Invalid)
+
+	request.moved = true
+	after, checked := observe_held_file(f.parent, f.file, request, {})
+	defer testing.expect_value(t, destroy_held_file(&after), Held_File_Error.None)
+	if !testing.expect_value(t, checked, Held_File_Error.None) do return
+	testing.expect_value(t, after.pin.id, before.pin.id)
+	testing.expect_value(t, after.pin.binding, before.pin.binding)
+	testing.expect_value(t, after.pin.provenance, f.creation.stamp)
+	testing.expect_value(t, after.pin.content, before.pin.content)
+	request.expected = before.pin
+	got, err = observe_held_file(f.parent, f.file, request, {})
+	expect_held_refusal(t, &got, err, .Mismatch)
+
+	replacement, fresh := held_fixture_create(t, f.parent, f.request.metadata_scope)
+	if replacement < 0 do return
+	defer testing.expect_value(t, posix.close(replacement), posix.result.OK)
+	request = f.request
+	request.expected = Held_File_Content{3, HELD_FIXTURE_DIGEST}
+	got, err = observe_held_file(f.parent, replacement, request, {})
+	expect_held_refusal(t, &got, err, .Invalid)
+	request.creation_pin = &fresh
+	replaced, validated := observe_held_file(f.parent, replacement, request, {})
+	defer testing.expect_value(t, destroy_held_file(&replaced), Held_File_Error.None)
+	testing.expect_value(t, validated, Held_File_Error.None)
+	testing.expect_value(t, replaced.pin.content, before.pin.content)
+	testing.expect(t, replaced.pin.id != before.pin.id)
 }
