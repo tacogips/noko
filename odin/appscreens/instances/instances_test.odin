@@ -2737,7 +2737,7 @@ Desktop_Desk_Probe :: struct {
 }
 
 @(private = "file")
-desktop_source_work :: proc(r: ^Rig) {
+desktop_source_work :: proc(r: ^Rig) -> (state: appmodel.Desktop_State) {
 	for {
 		action, queued := appmodel.hub_begin_action(r.hub)
 		if !queued {break}
@@ -2745,9 +2745,11 @@ desktop_source_work :: proc(r: ^Rig) {
 			appmodel.hub_finish_action(r.hub, action, SCREEN.source.act(r.reader, action, nil))
 		} else {
 			out := SCREEN.source.desktop_act(r.reader, action, nil)
+			state = out.state
 			appmodel.hub_finish_action(r.hub, action, appmodel.CODE_UNSUPPORTED, out)
 		}
 	}
+	return
 }
 
 @(private = "file")
@@ -2760,7 +2762,8 @@ desktop_source_case :: proc(user: rawptr, home: string) {
 		stamp = {selection_generation = 1, member_generation = 1, profile_n = 7}}
 	copy(probe.stamp.profile[:], "default")
 	probe.stamp.owner[0] = 1
-	app_dir := strings.clone_to_cstring(fmt.tprintf("%s/.noko/nokoapp", home), context.temp_allocator)
+	app_dir, path_err := strings.clone_to_cstring(fmt.tprintf("%s/.noko/nokoapp", home), context.temp_allocator)
+	if !testing.expect(t, path_err == nil) {return}
 	facts: posix.stat_t
 	if !testing.expect(t, posix.lstat(app_dir, &facts) == .OK) {return}
 	probe.stamp.root = {u64(u32(facts.st_dev)), u64(facts.st_ino)}
@@ -2788,23 +2791,31 @@ desktop_source_case :: proc(user: rawptr, home: string) {
 	hub, made_hub := appmodel.hub_create({home = home, desktop = &runtime}, {SCREEN.source}, context.allocator)
 	if !testing.expect(t, made_hub) {return}
 	defer appmodel.hub_destroy(hub)
+	// This fixture drives the feed synchronously. hub_publish stamps snapshots
+	// with the worker's observed selection, which model_take requires.
+	hub.worker_selection = appmodel.desktop_observe(hub.env.desktop)
 	reader, opened_source := SCREEN.source.open(hub.env, context.allocator)
 	if !testing.expect(t, opened_source) {return}
 	defer SCREEN.source.close(reader)
-	desk := appshell.Desk{user = &probe, config = {title = "Noko", width = 1380, height = 840},
-		pump = proc(user: rawptr, wait_ms: int) -> bool {return true}}
+	desk := appshell.Desk{
+		user = &probe, config = {title = "Noko", width = 1380, height = 840},
+		pump = proc(user: rawptr, wait_ms: int) -> bool {return true},
+		choose_file = proc(user: rawptr, purpose: appshell.File_Purpose, allocator: mem.Allocator) -> (string, bool) {
+			p := (^Desktop_Desk_Probe)(user)
+			if purpose != .Definition {return "", false}
+			p.picks += 1
+			if !p.choose {return "", false}
+			path, err := strings.clone(p.path, allocator)
+			return path, err == nil
+		},
+	}
 	sh, made_shell := appshell.shell_create({SCREEN}, hub, desk, context.allocator)
 	if !testing.expect(t, made_shell) {return}
 	defer appshell.shell_destroy(sh)
 	r := Rig{hub = hub, reader = (^Reader)(reader), sh = sh}
 	if !testing.expect(t, bind_desktop(sh, {
-		user = desk.user,
 		choose_definition = proc(user: rawptr, view: ^appshell.View, allocator: mem.Allocator) -> (string, bool) {
-			p := (^Desktop_Desk_Probe)(user)
-			p.picks += 1
-			if !p.choose {return "", false}
-			path, err := strings.clone(p.path, allocator)
-			return path, err == nil
+			return appshell.view_choose_file(view, .Definition, allocator)
 		},
 	})) {return}
 	if !rows_fed(t, &r, 1) {return}
@@ -2814,44 +2825,56 @@ desktop_source_case :: proc(user: rawptr, home: string) {
 	if !fed(t, &r, .Published) {return}
 	draw(t, &r)
 	data := model_data_of(&r)
-	if !testing.expect(t, data.desktop.generation != 0 && drawn(&r, "Reload for future runs")) {return}
+	if !testing.expect(t, data != nil && data.desktop.generation != 0 && drawn(&r, "Reload for future runs")) {return}
 
-	click :: proc(r: ^Rig, target: appshell.Target) {
-		view := appshell.View{shell = r.sh, section = 0, area = {200, 0, 1180, 840}, theme = &r.sh.theme}
-		_ = SCREEN.event(r.sh.states[0], &view, {kind = .Click, target = target})
-	}
-	click(&r, {DESK_RELOAD, data.desktop.generation})
+	// Centers of Reload and Apply in the offscreen 1380 x 840 layout.
+	RELOAD_X :: 547.0
+	RELOAD_Y :: 662.0
+	APPLY_X :: 567.0
+	APPLY_Y :: 753.0
+	press(&r, RELOAD_X, RELOAD_Y)
 	testing.expect(t, probe.picks == 1 && hub.queued == 0 && probe.launches == 0)
 	probe.choose = true
-	click(&r, {DESK_RELOAD, data.desktop.generation})
-	desktop_source_work(&r)
+	press(&r, RELOAD_X, RELOAD_Y)
+	testing.expect_value(t, desktop_source_work(&r), appmodel.Desktop_State.Committed)
 	if !fed(t, &r, .Published) {return}
 	draw(t, &r)
 	data = model_data_of(&r)
-	testing.expect(t, data.desktop.preview_id != 0 && probe.launches == 0)
+	if !testing.expect(t, data != nil && data.desktop.preview_id != 0 && probe.launches == 0) {return}
 	testing.expect(t, drawn(&r, "Apply for future runs"))
+	first_preview := data.desktop.preview_id
 
-	spelled := strings.clone_to_cstring(definition, context.temp_allocator)
-	existing := strings.clone_to_cstring(fmt.tprintf("%s.keep", definition), context.temp_allocator)
+	spelled, spell_err := strings.clone_to_cstring(definition, context.temp_allocator)
+	existing, keep_err := strings.clone_to_cstring(fmt.tprintf("%s.keep", definition), context.temp_allocator)
+	if !testing.expect(t, spell_err == nil && keep_err == nil) {return}
 	if !testing.expect(t, posix.rename(spelled, existing) == 0 && put_file(&files, definition, PLAN)) {return}
-	click(&r, {DESK_AUTHORIZE, data.desktop.preview_id})
-	desktop_source_work(&r)
+	press(&r, APPLY_X, APPLY_Y)
+	testing.expect_value(t, desktop_source_work(&r), appmodel.Desktop_State.Stale)
 	if !fed(t, &r, .Published) {return}
 	draw(t, &r)
 	data = model_data_of(&r)
-	testing.expect(t, probe.launches == 0 && data.desktop.preview_id == 0 && !data.desktop.binding.selected)
+	if !testing.expect(t, data != nil && probe.launches == 0 && data.desktop.preview_id == 0 && !data.desktop.binding.selected) {return}
 
-	click(&r, {DESK_RELOAD, data.desktop.generation})
-	desktop_source_work(&r)
+	press(&r, RELOAD_X, RELOAD_Y)
+	testing.expect_value(t, desktop_source_work(&r), appmodel.Desktop_State.Committed)
 	if !fed(t, &r, .Published) {return}
 	draw(t, &r)
 	data = model_data_of(&r)
-	click(&r, {DESK_AUTHORIZE, data.desktop.preview_id})
-	desktop_source_work(&r)
+	if !testing.expect(t, data != nil && data.desktop.preview_id > first_preview && probe.launches == 0) {return}
+	testing.expect(t, drawn(&r, "Apply for future runs"))
+	reviewed := data.desktop.review.selected
+	press(&r, APPLY_X, APPLY_Y)
+	press(&r, APPLY_X, APPLY_Y)
+	testing.expect_value(t, hub.queued, 1)
+	testing.expect_value(t, desktop_source_work(&r), appmodel.Desktop_State.Completed)
 	if !fed(t, &r, .Published) {return}
 	data = model_data_of(&r)
 	testing.expect_value(t, probe.launches, 1)
+	if !testing.expect(t, data != nil) {return}
 	testing.expect(t, data.desktop.binding.selected && data.desktop.binding.selection_revision == 1)
+	testing.expect_value(t, data.desktop.binding.digests.revision, reviewed.revision)
+	testing.expect_value(t, data.desktop.binding.digests.instance, reviewed.instance)
+	testing.expect_value(t, data.desktop.preview_id, 0)
 	testing.expect_value(t, target.root, fmt.tprintf("%s%s", home, FOLDER))
 }
 
