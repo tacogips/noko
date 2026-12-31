@@ -8,7 +8,7 @@ import pwd
 login_home = pwd.getpwuid(os.geteuid()).pw_dir.rstrip("/")
 print("(version 1) (allow default) (deny network*)")
 for path in (login_home + "/.noko", login_home + "/Library/Keychains", "/Library/Keychains"):
-    print(f"(deny file-read* (subpath {json.dumps(path)}))")
+    print(f"(deny file-read* file-write* (subpath {json.dumps(path)}))")
 for service in ("com.apple.mDNSResponder", "com.apple.mDNSResponderHelper", "com.apple.networkd",
                 "com.apple.securityd", "com.apple.securityd.xpc", "com.apple.secd"):
     print(f"(deny mach-lookup (global-name {json.dumps(service)}))")
