@@ -60,7 +60,8 @@ native_dispatch_allowed :: proc(s: ^Session, step: u32, fresh := false, gmail: ^
 native_prepare :: proc(s: ^Session, index: int, ticket: fr.Ticket) -> (fr.Command_Worker, bool) {
 	mail: Native_Gmail_Config
 	service: Service_Config
-	if ticket.wave != 0 || !native_dispatch_allowed(s, ticket.step, fresh = true, gmail = &mail, service = &service) {return {}, false}
+	if ticket.wave != 0 || ticket.item != 0 || ticket.serial == 0 || ticket.run_id != s.identity.run_id ||
+	   !native_dispatch_allowed(s, ticket.step, fresh = true, gmail = &mail, service = &service) {return {}, false}
 	op, view, known := native_view_at(s, ticket.step)
 	if !known {return {}, false}
 	// Anchor before sampling the integer clock. Converting its remaining
@@ -196,6 +197,7 @@ native_work :: proc(ctx: rawptr, job: ^fr.Job) {
 		}
 		if is_service {
 			dispatch.service_binding = slot.identity
+			if fpl.native_social_operation(slot.op) {dispatch.binding = slot.identity}
 			boundary := slot.adapter.services
 			n, result = boundary.run(boundary.ctx, &dispatch, dst[:], context.allocator)
 		} else {

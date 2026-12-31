@@ -6,6 +6,7 @@ package main
 import flowrun "../../flowrun"
 import guides "../../guides"
 import pdfcli "../../pdfcli"
+import registry "../../connectors/registry"
 
 GUIDE_UNKNOWN :: "noko: error: help: unknown command, run noko help for the list\n"
 GUIDE_USAGE :: "noko: error: usage: noko help [COMMAND]\n"
@@ -20,6 +21,14 @@ help_write :: proc(text: string) -> int {
 // args is argv after the program name. handled is false when this is no guide
 // request, and then nothing was written.
 guide_main :: proc(args: []string) -> (code: int, handled: bool) {
+	when ODIN_OS == .Darwin {
+		if len(args) == 3 &&
+		   ((args[0] == "help" && args[1] == "connector") ||
+		    (args[0] == "connector" && args[2] == "--skill")) {
+			id := args[2] if args[0] == "help" else args[1]
+			if registry.social_family(id) != .Invalid {return connector_social_guide(id, true), true}
+		}
+	}
 	request, guide := guides.route(args)
 	if request == .Pass {return 0, false}
 	flowrun.native_ignore_sigpipe()

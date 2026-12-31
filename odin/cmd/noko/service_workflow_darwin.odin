@@ -16,6 +16,16 @@ with_service_step :: proc(snapshot, step: string, ctx: rawptr,
 	if !valid || !rh.catalog_id_valid(step) || visit == nil {return 2}
 	root, bound := catalog_read_root()
 	if !bound {return service_error("noko: catalog root unavailable\n", 1)}
+	return with_service_step_at_root(root, coord, step, ctx, visit)
+}
+
+// Owns the opened root and passes only checked, plan-backed values to visit.
+@(private)
+with_service_step_at_root :: proc(root: catalog.Verified_Root, coord: rh.Catalog_Coord, step: string, ctx: rawptr,
+                                  visit: proc(rawptr, rh.Native_Connector_Preview, fp.Native_Op, fp.Native_View) -> int) -> int {
+	if !rh.catalog_coord_valid(coord) || !rh.catalog_id_valid(step) || visit == nil {
+		return 2 if catalog_close_root_checked(root) else 1
+	}
 	state := Catalog_Run_State{
 		root = root, expected = catalog.Snapshot{authority = coord.authority, id = coord.id, sequence = coord.sequence},
 	}
@@ -56,7 +66,11 @@ service_workflow_adapter :: proc() -> rh.Native_Service_Adapter {
 service_workflow_bind :: proc(ctx: rawptr, op: fp.Native_Op, view: fp.Native_View, grant: ^rh.Service_Grant,
                               preview: rh.Native_Connector_Preview, fresh: bool) -> ([32]u8, bool) {
 	if !rh.native_service_grant_matches(grant, op, view) {return {}, false}
-	switch scoped in view {
+	if fp.native_social_operation(op) {
+		hooks := social_workflow_hooks()
+		return rh.native_social_hooks_bind(&hooks, op, view, grant, preview, fresh)
+	}
+	#partial switch scoped in view {
 	case fp.Wrike_View:
 		return wrike_workflow_bind(scoped, &grant^.(rh.Native_Wrike_Grant), preview, fresh)
 	case fp.Resend_View:
@@ -83,6 +97,10 @@ service_workflow_bind :: proc(ctx: rawptr, op: fp.Native_Op, view: fp.Native_Vie
 service_workflow_run :: proc(ctx: rawptr, dispatch: ^rh.Native_Dispatch, out: []u8, a: mem.Allocator) -> (int, rh.Native_Result) {
 	if len(out) == 0 || !rh.native_service_dispatch_valid(dispatch) {return 0, .Refused}
 	if !dispatch.active(dispatch.live_ctx) {return 0, .Stopped}
+	if fp.native_social_operation(dispatch.op) {
+		hooks := social_workflow_hooks()
+		return rh.native_social_hooks_run(&hooks, dispatch, out, a)
+	}
 	#partial switch dispatch.op {
 	case .Wrike: return wrike_workflow_run(dispatch, out, a)
 	case .Resend: return resend_workflow_run(dispatch, out, a)

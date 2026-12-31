@@ -859,7 +859,7 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 		s.http_on = true
 	}
 	definition := sha256(s.source)
-	fp := sealed
+	fp := native_social_store_seal(s, sealed)
 	// Opt-in progress policy: the resolved stall window replaces the literal
 	// zero stall input and the binding field commits grant, policy and bound.
 	stall_ms: u64
@@ -1629,10 +1629,14 @@ execute_reopen :: proc(s: ^Session, out: ^Report, existing_only := false) {
 		report_error(out, "stale_revision")
 		return
 	}
+	if s.is_native && req.op == .Resume && req.native == {} && native_social_plan(&s.admitted.handle) {
+		report_error(out, "denied")
+		return
+	}
 	if s.is_native && req.native != {} {
 		if !native_admit(s) {report_error(out, "denied"); return}
 		seal, ok := session_seal(s, {})
-		if !ok || seal != fp {report_error(out, "denied"); return}
+		if !ok || native_social_store_seal(s, seal) != fp {report_error(out, "denied"); return}
 	}
 	if s.media.selected && req.media_grant != "" && !media_reopen_grant(s) {
 		report_error(out, "denied")

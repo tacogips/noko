@@ -82,3 +82,23 @@ signed_hex :: proc "contextless" (c: byte) -> (byte, bool) {
 	}
 	return 0, false
 }
+
+// Performs one foreground exchange to a protected target held in wiping
+// memory. Request.url is only the pinned HTTPS origin followed by a slash.
+perform_sealed :: proc(c: ^Client, request: Request, target: secret.Secret) -> (Response, Failure) {
+	if c == nil || !c.ready || c.options.any_host || c.options.endpoint != nil ||
+	   len(c.options.hosts) != 1 || !request.foreground_admission ||
+	   request.before_send.allowed == nil || request.limits.redirects != 0 ||
+	   request.limits.attempts < 0 || request.limits.attempts > 1 ||
+	   !signed_origin_form(secret.expose(target)) {
+		return {}, {code = .Invalid_Request}
+	}
+	host := c.options.hosts[0]
+	prefix :: "https://"
+	url := request.url
+	if len(url) != len(prefix) + len(host) + 1 || !strings.has_prefix(url, prefix) ||
+	   url[len(prefix):len(url)-1] != host || url[len(url)-1] != '/' {
+		return {}, {code = .Host_Refused}
+	}
+	return run(c, request, -1, target)
+}

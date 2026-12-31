@@ -1,0 +1,86 @@
+package main
+
+import "core:mem"
+import "core:time"
+import "../../connectors/x"
+import fp "../../flowplan"
+import "../../pdfcli"
+import rh "../../runhost"
+
+@(private)
+x_workflow_preview :: proc(view: fp.X_View, grant: ^rh.X_Grant, pinned: rh.Native_Connector_Preview) -> int {
+	command, valid := rh.x_workflow_command(view, grant, true)
+	preview, selected := rh.x_preview_commitment(pinned)
+	if !valid || !selected {return 2}
+	scratch: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&scratch)
+	defer mem.dynamic_arena_destroy(&scratch)
+	allocator := mem.dynamic_arena_allocator(&scratch)
+	host: X_CLI_Host
+	if !x_cli_open(&host, command.operands.timeout_ms, command.origin, command.credential,
+		command.verb == .Plan, command.verb == .Plan, allocator) {
+		_ = x_cli_close(&host)
+		return 1
+	}
+	result_buf: [1024]u8
+	code, n := 0, 0
+	if command.verb == .Plan {
+		status, outcome := x.execute(&host.effects, command, result_buf[:], allocator, preview)
+		code, n = status, outcome.written
+	} else {
+		_, bound := x.bind_workflow(&host.effects, command, preview, {}, true, allocator)
+		if !bound {code = 2}
+		if bound {n = copy(result_buf[:], "{\"category\":\"Complete\",\"kind\":\"read preview\"}\n")}
+	}
+	if !x_cli_close(&host) {return 1}
+	if n > 0 && !pdfcli.write_all(.Out, string(result_buf[:n])) {return 1}
+	return code
+}
+
+@(private)
+x_workflow_bind :: proc(view: fp.X_View, grant: ^rh.X_Grant, pinned: rh.Native_Connector_Preview,
+                        fresh: bool) -> ([32]u8, bool) {
+	return x_workflow_bind_pinned(view, grant, pinned, {}, fresh)
+}
+
+@(private)
+x_workflow_bind_pinned :: proc(view: fp.X_View, grant: ^rh.X_Grant, pinned: rh.Native_Connector_Preview,
+                              launch: [32]u8, fresh: bool) -> ([32]u8, bool) {
+	command, valid := rh.x_workflow_command(view, grant, false)
+	preview, selected := rh.x_preview_commitment(pinned)
+	if !valid || !selected {return {}, false}
+	scratch: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&scratch)
+	defer mem.dynamic_arena_destroy(&scratch)
+	allocator := mem.dynamic_arena_allocator(&scratch)
+	host: X_CLI_Host
+	if !x_cli_open(&host, command.operands.timeout_ms, command.origin, command.credential,
+		command.verb == .Apply, false, allocator) {
+		_ = x_cli_close(&host)
+		return {}, false
+	}
+	binding, checked := x.bind_workflow(&host.effects, command, preview, launch, fresh, allocator)
+	if !x_cli_close(&host) {return {}, false}
+	return binding, checked
+}
+
+@(private)
+x_workflow_run :: proc(dispatch: ^rh.Native_Dispatch, out: []u8, allocator: mem.Allocator) -> (int, rh.Native_Result) {
+	view, grant, matched := rh.x_dispatch_parts(dispatch)
+	if !matched {return 0, .Refused}
+	command, valid := rh.x_workflow_command(view, &grant, false)
+	if !valid || !dispatch.active(dispatch.live_ctx) || !dispatch.live(dispatch.live_ctx) ||
+	   time.tick_diff(time.tick_now(), dispatch.deadline) <= 0 {return 0, .Refused}
+	scratch: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&scratch, allocator, allocator)
+	defer mem.dynamic_arena_destroy(&scratch)
+	host: X_CLI_Host
+	if !x_cli_open(&host, command.operands.timeout_ms, command.origin, command.credential,
+		command.verb == .Apply, false, mem.dynamic_arena_allocator(&scratch)) {
+		_ = x_cli_close(&host)
+		return 0, .Refused
+	}
+	n, result := rh.x_workflow_dispatch(&host.effects, dispatch, out, allocator)
+	if !x_cli_close(&host) {return 0, .Lost}
+	return n, result
+}

@@ -9,6 +9,8 @@ NATIVE_CATALOG_OWNER :: "local"
 Native_Connector_Preview :: struct {
 	snapshot: Catalog_Coord,
 	source, instance: [32]u8,
+	operands: [32]u8, // exact saved social operand bytes
+	step_index: u32, // saved social step index
 	step: string,
 }
 
@@ -42,7 +44,13 @@ native_preview :: proc(plan: ^fpl.Plan, coord: Catalog_Coord, index: fpl.Step_In
 	   !catalog_coord_valid(coord) || step.role != .Ordinary || step.route == .Fanout {return {}, .Invalid, nil, false}
 	op, view, typed := fpl.native(plan, step.node)
 	if !typed {return {}, .Invalid, nil, false}
-	return {coord, sum.revision, sum.instance, step.id}, op, view, true
+	pinned := Native_Connector_Preview{snapshot = coord, source = sum.revision, instance = sum.instance, step = step.id}
+	if fpl.native_social_operation(op) {
+		digest, ok := fpl.native_social_operands_digest(plan, step.node)
+		if !ok || digest == {} {return {}, .Invalid, nil, false}
+		pinned.operands, pinned.step_index = digest, u32(index)
+	}
+	return pinned, op, view, true
 }
 
 @(private)
@@ -63,7 +71,8 @@ native_service_preview :: proc(plan: ^fpl.Plan, coord: Catalog_Coord, index: fpl
 
 @(private)
 native_service_view :: proc(op: fpl.Native_Op, view: fpl.Native_View) -> bool {
-	switch scoped in view {
+	if fpl.native_social_operation(op) {return fpl.native_social_matches(op, view)}
+	#partial switch scoped in view {
 	case fpl.Wrike_View: return op == .Wrike
 	case fpl.Resend_View: return op == .Resend
 	case fpl.DocumentOCR_View: return op == .DocumentOCR
@@ -85,6 +94,17 @@ native_service_plan :: proc(plan: ^fpl.Plan) -> bool {
 	for i in 0..<sum.nodes {
 		op, view, valid := fpl.native(plan, fpl.Node_Index(i))
 		if valid && native_service_view(op, view) {return true}
+	}
+	return false
+}
+
+@(private)
+native_social_plan :: proc(plan: ^fpl.Plan) -> bool {
+	sum, ok := fpl.summary(plan)
+	if !ok || sum.natives != 1 {return false}
+	for i in 0..<sum.nodes {
+		op, view, valid := fpl.native(plan, fpl.Node_Index(i))
+		if valid && fpl.native_social_matches(op, view) {return true}
 	}
 	return false
 }

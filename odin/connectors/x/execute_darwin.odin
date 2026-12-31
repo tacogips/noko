@@ -1,0 +1,582 @@
+package x
+
+import "core:crypto/hash"
+import "core:fmt"
+import "core:strings"
+import "core:mem"
+import auth "../auth"
+import sa "../socialauth"
+import secret "../secret"
+import soc "../soceffects"
+import transport "../transport"
+import "spec"
+
+// The account environment is owned by the host. The fixture fields are
+// explicit callback and descriptor inputs, independent of ambient settings.
+Environment :: struct {
+	account: ^sa.Env,
+	effects: soc.Context,
+	origin: sa.Origin,
+	credential: sa.Credential_Kind,
+}
+
+@(private)
+Operation :: struct {
+	env: ^Environment,
+	command: Command,
+	main, actor: sa.Binding,
+	main_access, actor_access: soc.Access,
+	main_lease, actor_lease: sa.Lease,
+	signature: secret.Secret,
+	wire, actor_wire: soc.Wire,
+	seal, actor_seal: soc.Digest,
+	expected_actor: string,
+	projected: string,
+	timeline: ^Timeline,
+	allocator: mem.Allocator,
+}
+
+@(private)
+authority :: proc(origin: sa.Origin) -> string {
+	#partial switch origin {
+	case .X: return spec.ORIGIN
+	case .Twitter: return spec.LEGACY_ORIGIN
+	}
+	return ""
+}
+
+@(private)
+operation_close :: proc(op: ^Operation) {
+	secret.destroy(&op.signature)
+	sa.lease_destroy(&op.main_lease)
+	sa.lease_destroy(&op.actor_lease)
+	sa.binding_destroy(&op.actor)
+	sa.binding_destroy(&op.main)
+	op^ = {}
+}
+
+// Target selectors are public policy data. Multi-coordinate requests bind a
+// domain-framed digest so separators in opaque identifiers cannot alias them.
+target_selector :: proc(input: Command, allocator: mem.Allocator) -> (string, bool) {
+	cmd := input
+	if cmd.verb == .Status {return "", true}
+	o := &cmd.operands
+	h: hash.Context
+	composite := o.id == .posts || o.id == .search_posts || o.id == .create_direct_message_conversation ||
+	             o.id == .add_list_member || o.id == .remove_list_member
+	if composite {
+		digest_init(&h, "noko.x.policy-target.v1")
+		frame_number(&h, u64(o.id))
+		#partial switch o.id {
+		case .posts, .create_direct_message_conversation:
+			list, _ := spec.value(o, "ids" if o.id == .posts else "participantIds").([]string)
+			for item in list {frame(&h, item)}
+		case .search_posts:
+			frame(&h, param_text(o, "query"))
+		case .add_list_member, .remove_list_member:
+			frame(&h, param_text(o, "listId"))
+			frame(&h, param_text(o, "userId"))
+		}
+		sum := finish(&h)
+		constant: [64]u8
+		digest_hex(sum, &constant)
+		result, err := strings.concatenate({"sha256:", string(constant[:])}, allocator)
+		return result, err == nil
+	}
+	for name in ([?]string{"postId", "replyToPostId", "quotedPostId", "targetUserId", "listId",
+	                       "articleId", "participantId", "conversationId", "eventId"}) {
+		if value := param_text(o, name); value != "" {return value, true}
+	}
+	return "", true
+}
+
+@(private)
+right_of :: proc(id: spec.ID) -> sa.Right {
+	return {sa.Operation(id), spec.get(id).name}
+}
+
+@(private)
+access :: proc(binding, second: ^sa.Binding, cmd: ^Command) -> soc.Access {
+	h: hash.Context
+	digest_init(&h, "noko.x.rights.v1")
+	frame(&h, binding.need.right.name)
+	frame(&h, binding.need.account)
+	frame(&h, binding.need.target)
+	frame(&h, cmd.target)
+	if second != nil && second.valid {
+		frame(&h, second.need.right.name)
+		frame(&h, second.need.account)
+	}
+	return {.X, u16(binding.need.right.id), owner_digest(binding), finish(&h), generation_digest(binding, second)}
+}
+
+@(private)
+command_valid :: proc(cmd: ^Command) -> bool {
+	if cmd == nil || !spec.routable(cmd.id) || !auth.valid_name(cmd.account) {return false}
+	row := spec.get(cmd.id)
+	if cmd.verb == .Status {
+		return row.effect == .Write && cmd.approval.id != {} && cmd.approval.confirm == {} &&
+		       cmd.operands.id == .Invalid && cmd.target == "" && cmd.reader_account == ""
+	}
+	if spec.validate(cmd.id, cmd.operands) != .Valid || (cmd.target != "" && !spec.digits(cmd.target, 19)) {return false}
+	actor_needed := spec.actor_required(cmd.id)
+	if actor_needed {
+		if !auth.valid_name(cmd.reader_account) || cmd.reader_account == cmd.account {return false}
+	} else if cmd.reader_account != "" {return false}
+	switch cmd.verb {
+	case .Invalid, .Status: return false
+	case .Read: return (row.effect == .Read || row.effect == .Stream) && cmd.approval == {}
+	case .Plan: return row.effect == .Write && cmd.approval == {}
+	case .Apply: return row.effect == .Write && cmd.approval.id != {} && cmd.approval.confirm != {}
+	}
+	return false
+}
+
+@(private)
+init_operation :: proc(op: ^Operation, env: ^Environment, command: Command, allocator: mem.Allocator) -> soc.Category {
+	if env == nil || env.account == nil || authority(env.origin) == "" {return .Denied}
+	op.env, op.command, op.allocator = env, command, allocator
+	if command.origin != env.origin || command.credential != env.credential {return .Denied}
+	cmd := &op.command
+	if !command_valid(cmd) {return .Invalid}
+	if dry_run, present := spec.value(&cmd.operands, "dryRun").(bool); present && dry_run {
+		// Dry-run requires separate validate-only authority.
+		return .Denied
+	}
+	if env.credential == .Application && cmd.target != "" {return .Invalid}
+	if env.credential != .Bearer && env.credential != .OAuth1 && (env.credential != .Application || cmd.id != .update_stream_rules) {
+		return .Denied
+	}
+	// Validate concrete JSON and request shape before inspecting an account.
+	if cmd.verb != .Status && cmd.id != .following_timeline && spec.get(cmd.id).effect != .Stream {
+		wire, valid := build_wire(cmd.operands, authority(env.origin), "1" if spec.actor_required(cmd.id) else "", allocator)
+		if !valid {return .Invalid}
+		_, sealed := soc.wire_digest(&wire)
+		if !sealed {return .Invalid}
+	}
+	timeout := cmd.operands.timeout_ms if cmd.verb != .Status else 1000
+	policy_target, valid_target := target_selector(command, allocator)
+	if !valid_target {return .Invalid}
+	request_bytes := u64(0)
+	response_bytes := u64(0)
+	if cmd.verb != .Status {
+		request_bytes = u64(spec.MAX_DOCUMENT) if spec.get(cmd.id).effect == .Write else 0
+		response_bytes = u64(8 * 1024 * 1024) if cmd.id == .search_posts else u64(spec.MAX_JSON_BYTES)
+	}
+	right := right_of(cmd.id)
+	limits := sa.Limits{request_bytes = request_bytes, response_bytes = response_bytes,
+		requests = 1, seconds = (timeout + 999) / 1000}
+	if cmd.id == .following_timeline {limits.requests = u32(param_number(&cmd.operands, "maxUsers", 25)) + 2}
+	if spec.get(cmd.id).effect == .Stream {
+		event_limit := param_number(&cmd.operands, "maxEvents", 100)
+		limits.seconds = u32(param_number(&cmd.operands, "durationSeconds", 30))
+		limits.requests = 5 * u32(event_limit + 1)
+		limits.response_bytes = 1024 * 1024 * 1024
+	}
+	need := sa.Need{profile = profile(cmd.id, env.credential), origin = env.origin, credential = env.credential,
+		account = cmd.account, right = right, grant = right, target = policy_target, limits = limits}
+	status: auth.Status
+	op.main, status = sa.bind(env.account, need, allocator)
+	if status != .Ok {return .Denied}
+	identity := sa.binding_identity(&op.main)
+	if env.credential != .Application && (!spec.digits(identity.subject, 19) || (cmd.target != "" && cmd.target != identity.subject)) {
+		return .Denied
+	}
+	op.expected_actor = identity.subject
+	if spec.actor_required(cmd.id) {
+		reader_right := right_of(.account_me)
+		op.actor, status = sa.bind(env.account, {profile = .X_Reader, origin = env.origin, credential = .Bearer,
+			account = cmd.reader_account, right = reader_right, grant = reader_right,
+			limits = {response_bytes = u64(spec.MAX_JSON_BYTES), requests = 1, seconds = limits.seconds}}, allocator)
+		if status != .Ok {return .Denied}
+		reader := sa.binding_identity(&op.actor)
+		if reader.issuer != identity.issuer || reader.subject != identity.subject {return .Denied}
+		op.actor_access = access(&op.actor, &op.main, cmd)
+		op.actor_wire = {method = .GET, authority = authority(env.origin), target = "/2/users/me?user.fields=id",
+			credential = soc.Credential{authority(env.origin), "Authorization", "Bearer ", nil}, limits = transport.default_limits()}
+		op.actor_seal, _ = soc.wire_digest(&op.actor_wire)
+		if op.actor_seal == {} {return .Invalid}
+	}
+	op.main_access = access(&op.main, &op.actor, cmd)
+	if cmd.verb != .Status && cmd.id != .following_timeline && spec.get(cmd.id).effect != .Stream {
+		wire, built := build_wire(cmd.operands, authority(env.origin), identity.subject, allocator)
+		if !built {return .Invalid}
+		wire.credential = soc.Credential{wire.authority, "Authorization", authorization_prefix(op), nil}
+		seal, sealed := soc.wire_digest(&wire)
+		if !sealed {return .Invalid}
+		op.wire, op.seal = wire, seal
+	}
+	return .Complete
+}
+
+@(private)
+live :: proc(user: rawptr) -> bool {
+	op := cast(^Operation)user
+	external := op.env.effects
+	return external.live != nil && external.live(external.user)
+}
+
+@(private)
+wall :: proc(user: rawptr) -> i64 {
+	env := cast(^Operation)user
+	callback := env.env.effects.wall_seconds
+	return callback(env.env.effects.user) if callback != nil else 0
+}
+
+@(private)
+fault :: proc(user: rawptr, point: soc.Fault, ordinal: u32) -> bool {
+	external := (cast(^Operation)user).env.effects
+	return external.fault == nil || external.fault(external.user, point, ordinal)
+}
+
+@(private)
+authorize :: proc(user: rawptr, request: soc.Authorization) -> bool {
+	op := cast(^Operation)user
+	actor := op.actor.valid && request.access == op.actor_access
+	point := request.purpose if request.purpose != .Invalid else request.point
+	if actor {
+		if point != .Read && point != .Publish && point != .Before_Send {return false}
+	} else {
+		if request.access != op.main_access {return false}
+		#partial switch point {
+		case .Read: if op.command.verb != .Read {return false}
+		case .Preview: if op.command.verb != .Plan {return false}
+		case .Apply: if op.command.verb != .Apply {return false}
+		case .Status: if op.command.verb != .Status && op.command.verb != .Apply {return false}
+		case .Before_Send, .Publish:
+			if op.command.verb != .Apply && op.command.verb != .Read {return false}
+		case: return false
+		}
+	}
+	if request.file_path != "" {return false}
+	if request.http_authority != "" {
+		wire := &op.actor_wire if actor else &op.wire
+		seal := op.actor_seal if actor else op.seal
+		if request.http_authority != wire.authority || request.http_target != wire.target ||
+		   request.method != wire.method || request.wire != seal {return false}
+	}
+	external := op.env.effects
+	if external.authorize != nil && !external.authorize(external.user, request) {return false}
+	return sa.revalidate(op.env.account, &op.main) == .Ok &&
+	       (!op.actor.valid || sa.revalidate(op.env.account, &op.actor) == .Ok)
+}
+
+@(private)
+effects_context :: proc(op: ^Operation) -> soc.Context {
+	ctx := op.env.effects
+	ctx.user, ctx.live, ctx.authorize, ctx.wall_seconds, ctx.fault = op, live, authorize, wall, fault
+	return ctx
+}
+
+@(private)
+actor_build :: proc(user: rawptr, cursor: string, allocator: mem.Allocator) -> (soc.Wire, bool) {
+	_ = allocator
+	op := cast(^Operation)user
+	return op.actor_wire, cursor == ""
+}
+
+@(private)
+actor_decode :: proc(user: rawptr, response: ^soc.Response, allocator: mem.Allocator) -> (soc.Page, bool) {
+	op := cast(^Operation)user
+	root, valid := reply_object(response, allocator)
+	data, has_data := member_kind(root, "data", .Object)
+	id, has_id := member_kind(data, "id", .String)
+	return {items = 1}, valid && has_data && has_id && !provider_errors(root) && id.text == op.expected_actor
+}
+
+@(private)
+verify_actor :: proc(op: ^Operation) -> bool {
+	if !op.actor.valid {return true}
+	if !live(op) {return false}
+	status: auth.Status
+	op.actor_lease, status = sa.lease(op.env.account, &op.actor)
+	if status != .Ok {return false}
+	token := sa.lease_secret(&op.actor_lease)
+	op.actor_wire.credential = soc.Credential{op.actor_wire.authority, "Authorization", "Bearer ", token}
+	ctx := effects_context(op)
+	got, count := soc.read_pages(&ctx, op.actor_access, "", {1, spec.MAX_JSON_BYTES, 1, spec.MAX_CURSOR_BYTES},
+		actor_build, actor_decode, op.allocator)
+	op.actor_wire.credential = soc.Credential{op.actor_wire.authority, "Authorization", "Bearer ", nil}
+	sa.lease_destroy(&op.actor_lease)
+	return got.category == .Complete && count == 1
+}
+
+@(private)
+materialize :: proc(user: rawptr, ordinal: u32, recipe: soc.Phase, previous: ^soc.Outcome,
+                    allocator: mem.Allocator) -> (soc.Wire, bool) {
+	_ = allocator
+	op := cast(^Operation)user
+	if ordinal != 1 || recipe.mode != .Exact || recipe.wire != op.seal || previous.confirmed != 0 ||
+	   !verify_actor(op) {return {}, false}
+	status: auth.Status
+	op.main_lease, status = sa.lease(op.env.account, &op.main)
+	if status != .Ok {return {}, false}
+	wire := op.wire
+	if !attach_credential(op, &wire) {return {}, false}
+	return wire, true
+}
+
+@(private)
+match_phase :: proc(user: rawptr, ordinal: u32, recipe: soc.Phase, wire: ^soc.Wire, reply: ^soc.Response,
+                    allocator: mem.Allocator) -> soc.Receipt {
+	op := cast(^Operation)user
+	if ordinal != 1 || recipe.wire != op.seal || wire.target != op.wire.target {return {}}
+	receipt, projection := match_write(op.command.operands, reply, allocator)
+	if projection != "" {
+		bytes, err := make([]u8, len(projection), op.allocator)
+		if err != nil {return {}}
+		copy(bytes, projection)
+		op.projected = string(bytes)
+	}
+	return receipt
+}
+
+@(private)
+prepare :: proc(op: ^Operation, preview: soc.Digest, phase: ^[1]soc.Phase) -> soc.Plan {
+	h: hash.Context
+	digest_init(&h, "noko.x.resource.v1")
+	frame(&h, op.main.need.target)
+	// Resource uses the operation so that two unrelated submissions do not
+	// share an accidental target solely because their IDs have equal spelling.
+	frame_number(&h, u64(op.command.id))
+	resource := finish(&h)
+	digest_init(&h, "noko.x.action.v1")
+	frame_bytes(&h, resource[:])
+	frame(&h, op.command.operands.correlation)
+	action := finish(&h)
+	digest_init(&h, "noko.x.operands.v1")
+	frame_bytes(&h, op.seal[:])
+	frame_number(&h, u64(op.command.operands.timeout_ms))
+	for field in op.command.operands.select_fields.fields[:op.command.operands.select_fields.count] {
+		frame(&h, field)
+	}
+	operands := finish(&h)
+	digest_init(&h, "noko.x.reply.v1")
+	frame_number(&h, u64(op.command.id))
+	phase[0] = {mode = .Exact, wire = op.seal, reply = finish(&h)}
+	return {access = op.main_access, resource = resource, action = action, operands = operands,
+		preview = preview, phases = phase[:1], user = op, materialize = materialize, match = match_phase}
+}
+
+@(private)
+exit_code :: proc(result: soc.Category) -> int {
+	#partial switch result {
+	case .Complete: return 0
+	case .Invalid, .Denied: return 2
+	}
+	return 1
+}
+
+@(private)
+read_build :: proc(user: rawptr, cursor: string, allocator: mem.Allocator) -> (soc.Wire, bool) {
+	_ = allocator
+	op := cast(^Operation)user
+	return op.wire, cursor == ""
+}
+
+@(private)
+read_decode :: proc(user: rawptr, response: ^soc.Response, allocator: mem.Allocator) -> (soc.Page, bool) {
+	op := cast(^Operation)user
+	root, ok := reply_object(response, allocator)
+	if !ok {return {}, false}
+	o := &op.command.operands
+	data, _ := soc.json_member(root, "data")
+	includes, _ := soc.json_member(root, "includes")
+	read_fields := o.select_fields.fields[:o.select_fields.count]
+	out := buffer_start(spec.MAX_JSON_BYTES, op.allocator)
+	count := 1
+	partial := provider_errors(root)
+	if o.id == .account_me {
+		id, valid_id := member_kind(data, "id", .String)
+		owner, valid_owner := member_kind(data, "username", .String)
+		if partial || !valid_id || !valid_owner || owner.text == "" || id.text != op.expected_actor ||
+		   !project_item(&out, data, includes, read_fields, true) {return {}, false}
+	} else {
+		meta, has_meta := member_kind(root, "meta", .Object)
+		if data.kind == .Null && (has_meta || partial) {data.kind = .Array}
+		if data.kind != .Array {return {}, false}
+		expected, _ := spec.value(o, "ids").([]string)
+		count = len(data.items)
+		if count > 100 || (o.id == .posts && count > len(expected)) {return {}, false}
+		put(&out, "{\"posts\":[")
+		for post, index in data.items {
+			id, valid_id := member_kind(post, "id", .String)
+			if !valid_id || !spec.digits(id.text, 19) {return {}, false}
+			for prior in data.items[:index] {
+				previous, _ := soc.json_member(prior, "id")
+				if previous.text == id.text {return {}, false}
+			}
+			if o.id == .posts {
+				requested := false
+				for value in expected {if value == id.text {requested = true; break}}
+				if !requested {return {}, false}
+			}
+			if index != 0 {put(&out, ",")}
+			if !project_item(&out, post, includes, read_fields, false) {return {}, false}
+		}
+		if o.id == .posts && count != len(expected) {partial = true}
+		token, present := soc.json_member(meta, "next_token")
+		if present && (token.kind != .String || !spec.clean(token.text, spec.MAX_CURSOR_BYTES)) {return {}, false}
+		if current := param_text(o, "nextToken"); current != "" && present && token.text == current {return {}, false}
+		put(&out, "],\"pageInfo\":")
+		page_info(&out, meta, count)
+		put(&out, ",\"complete\":")
+		write_value(&out, !partial)
+		put(&out, "}")
+	}
+	if out.failed {return {}, false}
+	op.projected = buffer_text(&out)
+	return {items = u64(count), partial = partial}, true
+}
+
+@(private)
+read_operation :: proc(op: ^Operation, ctx: ^soc.Context, out: []u8) -> (int, soc.Outcome) {
+	if !live(op) {return 2, {category = .Denied}}
+	status: auth.Status
+	op.main_lease, status = sa.lease(op.env.account, &op.main)
+	if status != .Ok {return 2, {category = .Denied}}
+	if !attach_credential(op, &op.wire) {return 2, {category = .Denied}}
+	result, _ := soc.read_pages(ctx, op.main_access, "", {1, op.wire.limits.body, 100, spec.MAX_CURSOR_BYTES},
+		read_build, read_decode, op.allocator)
+	if result.category != .Complete && result.category != .Partial {return exit_code(result.category), result}
+	if len(op.projected) == 0 || len(op.projected) > len(out) {return 1, result}
+	result.written = copy(out, op.projected)
+	return exit_code(result.category), result
+}
+
+// Inputs and callbacks remain borrowed through this synchronous call.
+execute :: proc(env: ^Environment, command: Command, out: []u8,
+                allocator: mem.Allocator, preview: soc.Digest = {}, launch: soc.Digest = {}) -> (int, soc.Outcome) {
+	if len(out) < 512 || (command.verb == .Apply && (preview == {}) != (launch == {})) ||
+	   (command.verb != .Apply && launch != {}) {return 2, {category = .Invalid}}
+	scratch: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&scratch, allocator, allocator)
+	defer mem.dynamic_arena_destroy(&scratch)
+	op: Operation
+	defer operation_close(&op)
+	categorized := init_operation(&op, env, command, mem.dynamic_arena_allocator(&scratch))
+	if categorized != .Complete {return exit_code(categorized), {category = categorized}}
+	ctx := effects_context(&op)
+	switch command.verb {
+	case .Invalid: return 2, {category = .Invalid}
+	case .Status:
+		return soc.status(&ctx, op.main_access, command.approval.id, out, allocator)
+	case .Read:
+		if spec.get(command.id).effect == .Stream {return 2, {category = .Invalid}}
+		if command.id == .following_timeline {return timeline_run(&op, &ctx, out)}
+		return read_operation(&op, &ctx, out)
+	case .Plan, .Apply:
+		phase: [1]soc.Phase
+		plan := prepare(&op, preview, &phase)
+		if command.verb == .Plan {
+			if !verify_actor(&op) {return 2, {category = .Denied}}
+			approval, result := soc.issue(&ctx, &plan)
+			if result != .Complete {return exit_code(result), {category = result}}
+			if !save_clock(ctx.dir, approval) {return 1, {category = .Unsent}}
+			n, rendered := soc.render_approval(out, approval)
+			if !rendered {return 1, {category = .Unsent}}
+			hex_seal: [64]u8
+			digest_hex(op.seal, &hex_seal)
+			hex_target: [64]u8
+			digest_hex(plan.resource, &hex_target)
+			metadata: [240]u8
+			block := fmt.bprintf(metadata[:], "{\"operation\":\"%s\",\"phases\":1,\"requestSha256\":\"%s\",\"resourceSha256\":\"%s\"}\n",
+				spec.get(command.id).name, string(hex_seal[:]), string(hex_target[:]))
+			if len(block) > len(out) - n {return 1, {category = .Unsent}}
+			n += copy(out[n:], block)
+			return 0, {category = .Complete, intent = approval.id, written = n, durable = true}
+		}
+		approval := command.approval
+		if !load_clock(ctx.dir, &approval) {return 2, {category = .Denied}}
+		receipt: [256]u8
+		code, result := soc.execute(&ctx, &plan, approval, launch, receipt[:], allocator)
+		if launch != {} && result.category == .Complete && op.projected == "" {
+			// A reopened family receipt never substitutes for a missing
+			// saved host result.
+			return 1, {category = .Unknown, intent = command.approval.id}
+		}
+		n := result.written
+		if n > len(out) {return 1, result}
+		if op.projected != "" && result.durable && (result.category == .Complete || result.category == .Partial) {
+			if !authorize(&op, {point = .Publish, purpose = .Apply, access = op.main_access, intent = command.approval.id, launch = launch}) {
+				return 1, {category = .Unknown, intent = command.approval.id}
+			}
+			if len(op.projected) > len(out) - n - 1 {result.written = 0; return 1, result}
+			copy(out[n:], op.projected)
+			out[n + len(op.projected)] = '\n'
+			result.written += len(op.projected) + 1
+		}
+		copy(out, receipt[:n])
+		return code, result
+	}
+	return 2, {category = .Invalid}
+}
+
+// Saved identity construction performs account metadata inspection only.
+// An omitted launch is recovered only from the authenticated consumed record.
+bind_workflow :: proc(env: ^Environment, command: Command, preview, launch: soc.Digest, fresh: bool,
+                      allocator: mem.Allocator) -> (soc.Digest, bool) {
+	if preview == {} || (command.verb != .Apply && command.verb != .Read) {return {}, false}
+	scratch: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&scratch, allocator, allocator)
+	defer mem.dynamic_arena_destroy(&scratch)
+	op: Operation
+	defer operation_close(&op)
+	if init_operation(&op, env, command, mem.dynamic_arena_allocator(&scratch)) != .Complete {return {}, false}
+	h: hash.Context
+	digest_init(&h, "noko.x.workflow.v1")
+	preview_copy := preview
+	frame_bytes(&h, preview_copy[:])
+	frame_bytes(&h, op.main_access.rights[:])
+	frame_bytes(&h, op.main_access.generation[:])
+	#partial switch command.verb {
+	case .Read:
+		frame_bytes(&h, op.seal[:])
+		frame_number(&h, u64(command.id))
+		operands := command.operands
+		for field in operands.select_fields.fields[:operands.select_fields.count] {frame(&h, field)}
+		for parameter in spec.get(command.id).parameters {
+			v := spec.value(&operands, parameter.name)
+			frame_number(&h, u64(v != nil))
+			if v == nil {continue}
+			buf := buffer_start(spec.MAX_DOCUMENT, op.allocator)
+			write_value(&buf, v)
+			if buf.failed {return {}, false}
+			frame(&h, buffer_text(&buf))
+		}
+		frame_number(&h, u64(operands.timeout_ms))
+	case .Apply:
+		phases: [1]soc.Phase
+		plan := prepare(&op, preview, &phases)
+		approval := command.approval
+		ctx := effects_context(&op)
+		if !load_clock(ctx.dir, &approval) {return {}, false}
+		identity, checked := soc.check_workflow_binding(&ctx, &plan, approval, launch, fresh)
+		if !checked {return {}, false}
+		frame_bytes(&h, identity[:])
+		frame_bytes(&h, approval.id[:])
+		frame_bytes(&h, approval.confirm[:])
+	}
+	return finish(&h), true
+}
+
+
+@(private)
+authorization_prefix :: proc(op: ^Operation) -> string {
+	return "OAuth " if op.env.credential == .OAuth1 else "Bearer "
+}
+
+@(private)
+attach_credential :: proc(op: ^Operation, wire: ^soc.Wire) -> bool {
+	token := sa.lease_secret(&op.main_lease)
+	if token == nil {return false}
+	if op.env.credential == .OAuth1 {
+		secret.destroy(&op.signature)
+		signed: bool
+		op.signature, signed = sign_oauth1(wire, token, wall(op), context.allocator)
+		if !signed {return false}
+		token = op.signature
+	}
+	wire.credential = soc.Credential{wire.authority, "Authorization", authorization_prefix(op), token}
+	return true
+}

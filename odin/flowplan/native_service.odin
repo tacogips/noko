@@ -1,15 +1,14 @@
 package flowplan
 
 native_service_operation :: proc(op: Native_Op) -> bool {
-	return op == .Wrike || op == .Resend || op == .DocumentOCR || native_productivity_operation(op)
+	return op == .Wrike || op == .Resend || op == .DocumentOCR || native_productivity_operation(op) || native_social_operation(op)
 }
 
 // Saved productivity dispatch requires the exact service binding sampled at admission.
 native_productivity_operation :: proc(op: Native_Op) -> bool {
-	switch op {
+	#partial switch op {
 	case .Docs, .Sheets, .Drive, .Calendar, .Gmail_Action: return true
-	case .Invalid, .Public_Search, .Public_Page, .Home_State, .Home_States, .Home_Config, .Home_Service,
-	     .Google_Service, .Gmail_Collect, .Gmail_Resume, .Gmail_Draft_Create, .Wrike, .Resend, .DocumentOCR:
+	case:
 		return false
 	}
 	return false

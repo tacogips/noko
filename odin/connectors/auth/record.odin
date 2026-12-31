@@ -235,5 +235,12 @@ decode :: proc(data: []u8, service, account: string, allocator := context.alloca
 
 @(private)
 bound_service :: proc "contextless" (service: string) -> bool {
-	return service == "wrike" || service == "resend" || service == "google"
+	return service == "wrike" || service == "resend" || service == "google" || social_service(service)
+}
+
+
+@(private)
+social_service :: proc "contextless" (service: string) -> bool {
+	return service == "x" || service == "thread" || service == "instagram" ||
+	       service == "tiktok-business" || service == "meta-marketing"
 }

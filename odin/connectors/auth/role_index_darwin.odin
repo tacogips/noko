@@ -13,24 +13,16 @@ Role_Index :: struct {
 
 @(private)
 indexed_subject :: proc(role: u8) -> string {
-	switch role {
-	case 1: return "google-service:reader"
-	case 2: return "google-service:writer"
-	case 3: return "google-service:deleter"
-	case 4: return "google-service:admin"
-	case 5: return "google-document-ocr:reader"
-	case 6: return "google-document-ocr:writer"
-	case 7: return "google-document-ocr:deleter"
-	case 8: return "google-storage:reader"
-	}
-	return ""
+	if int(role) >= len(GOOGLE_ROLE_SUBJECTS) {return ""}
+	subjects := GOOGLE_ROLE_SUBJECTS
+	return subjects[role]
 }
 
 @(private)
 indexed_role :: proc(subject: string) -> u8 {
 	if subject == "" {return 0}
-	for role: u8 = 1; role <= 8; role += 1 {
-		if subject == indexed_subject(role) {return role}
+	for value, role in GOOGLE_ROLE_SUBJECTS {
+		if subject == value {return u8(role)}
 	}
 	return 0
 }
@@ -104,7 +96,7 @@ acquire_index :: proc(dir: i32, a: Acquire) -> (Role_Index, bool) {
 	if a.service != "google" {return {}, false}
 	index, ok := read_role(dir, a.account, a.indexed_subject)
 	bound, has := a.bound.?
-	return index, ok && has && bound == index.login && (index.role >= 5) == (a.policy_binding != nil)
+	return index, ok && has && bound == index.login && (index.role >= FIRST_BOUND_GOOGLE_ROLE) == (a.policy_binding != nil)
 }
 
 inspect_indexed :: proc(s: ^Store, service, account, subject: string, allocator := context.allocator) -> (Summary, Status) {
@@ -117,6 +109,6 @@ inspect_indexed :: proc(s: ^Store, service, account, subject: string, allocator 
 	record, loaded := load(dir, service, account, context.allocator, index = index)
 	defer record_destroy(&record)
 	if loaded != .Ok {return {}, loaded}
-	if (index.role >= 5) != (record.grant.policy != "") {return {}, .Conflict}
+	if (index.role >= FIRST_BOUND_GOOGLE_ROLE) != (record.grant.policy != "") {return {}, .Conflict}
 	return describe(&record, allocator)
 }

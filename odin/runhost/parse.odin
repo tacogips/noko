@@ -196,6 +196,10 @@ parse_request_ordinary :: proc(verb: string, tail: []string) -> (Request, Parse_
 	}
 	req.run_id = id
 	rest := tail[4:]
+	if social_tail_selected(rest) {
+		if !parse_social_tail(&req, rest) {return {}, .Usage}
+		return req, .Ok
+	}
 	// The version two contract is chosen only here, at creation, and only as
 	// the first token after the run id. Reopen never reads argv for it.
 	if op == .Run && len(rest) > 0 && rest[0] == "--pause-uncertain" {

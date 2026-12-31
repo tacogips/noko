@@ -51,6 +51,7 @@ row :: proc(id: string) -> Family {
 
 @(test)
 bad_tables_grant_nothing :: proc(t: ^testing.T) {
+	social_registration_rejects_drift_and_selector_collisions(t)
 	good, other := row("b"), row("a")
 	table: Table
 	table_add(&table, &good)

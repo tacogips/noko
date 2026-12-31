@@ -89,7 +89,11 @@ HELP_SERVICE_GRANT :: "Saved connector steps: --authorize-launch --connector-gra
 	"  Drive and Gmail: --connector-create-grant PATH for a file output. Drive replacement also takes --connector-overwrite-grant PATH.\n" +
 	"  Gmail: --connector-store-read for digest, --connector-reader-grant message_get or draft_get for the original, and --allow-send for sends.\n" +
 	"  Gmail mailbox changes: --connector-target TARGET and exactly one of --allow-modify, --allow-delete or --allow-labels.\n" +
-	"  Gmail ingest: --allow-import for import_message or --allow-insert for insert_message.\n"
+	"  Gmail ingest: --allow-import for import_message or --allow-insert for insert_message.\n" + HELP_SOCIAL_GRANT
+HELP_SOCIAL_GRANT :: "  For installed social, video, advertising and analytics effects, preview the saved step with the same --plan --snapshot TOKEN --step STEP syntax.\n" +
+	"  Use --connector-related-grant OP@ACCOUNT for each additional operation, --connector-reader-account NAME with --connector-reader-grant OP,\n" +
+	"  and repeat --connector-read-grant, --connector-create-grant, --connector-headers-grant or --connector-body-grant for the exact paths.\n" +
+	"  Pass --allow-paid and the connector-prefixed confirmations required by the operation. Resume requires the original rights and store.\n"
 HELP_RUN    :: "usage: noko workflow run --store ROOT --run-id ID [--pause-uncertain] [--max-steps N] [--deadline-ms N] [GRANT] FILE\n"
 HELP_STATUS :: "usage: noko workflow status --store ROOT --run-id ID\n"
 HELP_CANCEL :: "usage: noko workflow cancel --store ROOT --run-id ID\n"

@@ -14,6 +14,7 @@ import "core:time"
 import auth "../auth"
 import bound_policy "../documentocr/policy"
 import secret "../secret"
+import social "../socialauth"
 import transport "../transport"
 
 // Empty in every shipped build. A value selects one seeded defect.
@@ -88,6 +89,7 @@ Env :: struct {
 	client: ^transport.Client,
 	cancel: ^transport.Cancel, // may be nil
 	admission: transport.Live_Admission,
+	social_gate: ^social.Gate, // borrowed by the bound social login/refresh adapter
 	deadline: time.Tick,
 	// When set, a refresh may omit scope but may not change this exact set.
 	exact_refresh_scope: string,
@@ -146,6 +148,7 @@ Sign_In :: struct {
 	requested:      string, // owned
 	profile:        string, // static role spelling
 	bound_policy:   ^bound_policy.Policy,
+	social_login:   bool,
 	expected:       [len(ALL_NEEDS)]Need,
 	expected_count: int,
 	listener:       Listener,
@@ -167,7 +170,8 @@ now_ns :: proc() -> i64 {
 
 @(private)
 cancelled :: proc(env: ^Env) -> bool {
-	return env.cancel != nil && sync.atomic_load(&env.cancel.flag) != 0
+	return (env.cancel != nil && sync.atomic_load(&env.cancel.flag) != 0) ||
+	       (env.social_gate != nil && !social.gate_active(env.social_gate^))
 }
 
 @(private)
@@ -184,15 +188,26 @@ post_transport :: proc(env: ^Env, url: string, form: []u8) -> Post_Result {
 	limits.body = TOKEN_LIMIT
 	limits.error_body = TOKEN_LIMIT
 	limits.total = 30 * time.Second
-	if env.deadline != {} {
-		left := time.tick_diff(time.tick_now(), env.deadline)
+	deadline := env.deadline
+	if env.social_gate != nil && (deadline == {} || time.tick_diff(env.social_gate.deadline, deadline) > 0) {
+		deadline = env.social_gate.deadline
+	}
+	if deadline != {} {
+		left := time.tick_diff(time.tick_now(), deadline)
 		if left <= 0 {return {failed = .Cancelled}}
 		limits.total = min(limits.total, left)
+	}
+	admission := env.admission
+	if env.social_gate != nil {
+		admission = {env, proc(ctx: rawptr) -> bool {
+			return !cancelled((^Env)(ctx))
+		}}
 	}
 	resp, f := transport.perform(
 		env.client,
 		{
-			admission = env.admission,
+			admission = admission,
+			foreground_admission = env.social_gate != nil,
 			method = .POST,
 			url = url,
 			headers = {{"Content-Type", "application/x-www-form-urlencoded"}, {"Accept", "application/json"}},
@@ -210,6 +225,7 @@ post_transport :: proc(env: ^Env, url: string, form: []u8) -> Post_Result {
 
 @(private)
 post :: proc(env: ^Env, url: string, form: []u8) -> Post_Result {
+	if env.social_gate != nil && cancelled(env) {return {failed = .Cancelled}}
 	if env.post != nil {return env->post(url, form)}
 	return post_transport(env, url, form)
 }
@@ -303,13 +319,24 @@ port_text :: proc(port: u16, buffer: []u8) -> string {
 
 // Reads the record, opens the listener and sends the user to Google.
 signin_begin :: proc(s: ^Sign_In, env: ^Env, o: Sign_In_Options) -> Status {
+	return signin_start(s, env, o, "", "", {})
+}
+
+@(private)
+signin_start :: proc(s: ^Sign_In, env: ^Env, o: Sign_In_Options, social_subject, social_scopes: string, observed: Seen) -> Status {
 	s^ = {env = env, account = o.account, config = o.config}
 	if !CALLBACK_SUPPORTED {return .Unsupported}
 	if env.store == nil || !env.store.open {return .Store_Failed}
 	if o.config == nil {return .No_Client}
 	read: bool
 	existing: string
-	if len(o.needs) == 1 && is_policy_service(o.needs[0].service) {
+	if social_subject != "" {
+		s.social_login, s.profile, s.seen = true, social_subject, observed
+		requested, err := strings.clone(social_scopes)
+		if err != nil {return .Memory}
+		s.requested = requested
+		read, existing = true, s.profile
+	} else if len(o.needs) == 1 && is_policy_service(o.needs[0].service) {
 		approved := env.login_policy
 		s.profile = policy_subject(o.needs[0])
 		if approved == nil || s.profile == "" || !o.no_browser ||
@@ -344,8 +371,9 @@ signin_begin :: proc(s: ^Sign_In, env: ^Env, o: Sign_In_Options) -> Status {
 		}
 	}
 	if s.seen.state != .Absent && s.profile != existing {return .Scope_Missing}
-	if s.bound_policy == nil && !plan_request(s, o.needs) {return .Memory}
+	if s.bound_policy == nil && !s.social_login && !plan_request(s, o.needs) {return .Memory}
 
+	if s.social_login && cancelled(env) {return .Cancelled}
 	bound, listening := listener_open(&s.listener, o.config.port)
 	if !listening {return .Listen_Failed}
 	s.port = bound
@@ -368,6 +396,7 @@ signin_begin :: proc(s: ^Sign_In, env: ^Env, o: Sign_In_Options) -> Status {
 	timeout := o.timeout > 0 ? o.timeout : DEFAULT_TIMEOUT
 	s.deadline = now_ns() + i64(timeout)
 	s.phase = .Waiting
+	if s.social_login && cancelled(env) {return .Cancelled}
 	if o.no_browser {
 		if env.say == nil {return .Browser_Failed}
 		if s.profile != "" {
@@ -512,6 +541,7 @@ signin_exchange :: proc(s: ^Sign_In) -> Status {
 		if answer.sent_unknown {tell(env, "The request had left, so Google may already list noko.")}
 		return .Cancelled
 	}
+	if s.social_login && answer.status == 200 && !social_token_json_valid(answer.body) {return .Bad_Response}
 	result := token_parse(answer.status, answer.body, true, &s.tokens)
 	if result != .Ok {return status_of_token(result)}
 	expires_at, timed := expiry_after(now, s.tokens.expires_in)
@@ -520,7 +550,9 @@ signin_exchange :: proc(s: ^Sign_In) -> Status {
 		tokens_destroy(&s.tokens)
 		return .Unsaved
 	}
-	if (s.profile != "" && s.requested != s.tokens.scopes) || !any_granted(s.requested, s.tokens.scopes) {
+	exact := s.requested == s.tokens.scopes
+	if s.social_login {exact = same_refresh_scopes(s.requested, s.tokens.scopes)}
+	if (s.profile != "" && !exact) || !any_granted(s.requested, s.tokens.scopes) {
 		tokens_destroy(&s.tokens)
 		return .Nothing_Granted
 	}
@@ -598,7 +630,7 @@ nameless :: proc(seen: Seen) -> bool {
 // signin_begin.
 signin_store :: proc(s: ^Sign_In, out: ^Result) -> Status {
 	out^ = {}
-	if s.phase != .Exchanged {return .Cancelled}
+	if s.phase != .Exchanged || s.social_login {return .Cancelled}
 	s.phase = .Idle
 	env := s.env
 	env.unidentified = false
@@ -691,103 +723,6 @@ sign_in :: proc(env: ^Env, o: Sign_In_Options, out: ^Result) -> Status {
 	}
 	if st := signin_exchange(&s); st != .Ok {return st}
 	return signin_store(&s, out)
-}
-
-@(private)
-refresh_grant :: proc(ctx: rawptr, g: ^auth.Grant, out: ^auth.Refreshed) -> auth.Refresh_Result {
-	env := (^Env)(ctx)
-	env.detail, env.code = .Ok, .None
-	exact_scope := env.exact_refresh_scope
-	if exact_scope != "" && exact_scope != g.scopes {return .Failed}
-	approved: bound_policy.Policy
-	policy_memory: mem.Dynamic_Arena
-	mem.dynamic_arena_init(&policy_memory)
-	defer mem.dynamic_arena_destroy(&policy_memory)
-	if g.policy != "" {
-		decoded, ok := bound_policy.decode(g.policy, env.policy_owner, mem.dynamic_arena_allocator(&policy_memory))
-		need, valid := need_parse(g.subject)
-		if !ok || !valid || decoded.canonical != g.policy || decoded.client != g.client_id ||
-		   bound_policy.subject_for(decoded) != g.subject || policy_scope(need) != g.scopes {
-			env.detail = .Bad_Response
-			return .Failed
-		}
-		approved, exact_scope = decoded, g.scopes
-	} else if strings.has_prefix(g.subject, "google-service:") {
-		if _, valid := profile_need(g.subject, g.scopes); !valid {
-			env.detail = .Bad_Response
-			return .Failed
-		}
-		exact_scope = g.scopes
-	} else if env.refresh_exact_scope_set {
-		exact_scope = g.scopes
-	}
-	buffer, err := make([]u8, FORM_LIMIT)
-	if err != nil {
-		env.detail = .Memory
-		return .Failed
-	}
-	defer {
-		mem.zero_explicit(raw_data(buffer), len(buffer))
-		delete(buffer)
-	}
-	w := Writer{buffer = buffer}
-	put_field(&w, "grant_type", "refresh_token", true)
-	put_field(&w, "refresh_token", secret.expose(g.refresh_key))
-	put_field(&w, "client_id", g.client_id)
-	if g.client_private != nil {put_field(&w, "client_secret", secret.expose(g.client_private))}
-	if w.full {
-		env.detail = .Bad_Response
-		return .Failed
-	}
-	now := env.now(env.ctx)
-	answer := post(env, TOKEN_URL, buffer[:w.n])
-	defer transport.response_destroy(&answer.inner)
-	if answer.failed != .None {
-		env.code = answer.failed
-		when MUTANT == "network_rejects" {
-			return .Rejected
-		}
-		return answer.failed == .Cancelled ? .Cancelled : .Failed
-	}
-	tokens: Tokens
-	defer tokens_destroy(&tokens)
-	env.detail = token_parse(answer.status, answer.body, false, &tokens, exact_refresh_scope = exact_scope, match_scope_set = env.refresh_exact_scope_set)
-	#partial switch env.detail {
-	case .Ok:
-	case .Grant_Refused:
-		return .Rejected
-	case:
-		return .Failed
-	}
-	expires_at, timed := expiry_after(now, tokens.expires_in)
-	if !timed {
-		env.detail = .Bad_Response // the record is left as it is
-		return .Failed
-	}
-	if g.policy != "" && !verify_policy_identity(env, approved, tokens.access, exact_scope) {
-		env.detail = .Bad_Response
-		return .Failed
-	}
-	out.access, tokens.access = tokens.access, nil
-	out.refresh_key, tokens.refresh_key = tokens.refresh_key, nil
-	out.expires_at = expires_at
-	return .Ok
-}
-
-// What auth needs to refresh a Google account. env must outlive it.
-acquisition :: proc(env: ^Env, account: string, rejected: u64) -> auth.Acquire {
-	return {
-		service = SERVICE,
-		account = account,
-		now = proc(ctx: rawptr) -> i64 {
-			env := (^Env)(ctx)
-			return env.now(env.ctx)
-		},
-		refresh = refresh_grant,
-		cancelled = proc(ctx: rawptr) -> bool {return cancelled((^Env)(ctx))},
-		ctx = env,
-		rejected = rejected,
-	}
 }
 
 @(private)

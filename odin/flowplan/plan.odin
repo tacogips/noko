@@ -54,6 +54,9 @@ Backing :: struct {
 	gits: [128]Git_Record, // git nodes only
 	plugins: [128]Plugin_Record, // plugin nodes only
 	natives: [128]Native_Record,
+	social: Social_Record,
+	social_x_ids: [100]string,
+	social_literal: Span,
 	media_ops: [128]Media_Record,
 	workflows: [128]Workflow_Record, // workflow nodes only
 }

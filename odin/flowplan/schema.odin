@@ -1,5 +1,6 @@
 package flowplan
 
+import "core:mem"
 import "../agentaccess"
 import sp "../stdoutprojection"
 
@@ -18,6 +19,10 @@ Schema :: struct {
 	watched: bool,
 	source, pool: []u8,
 	tape: []Token,
+	allocator: mem.Allocator,
+	allocation_failed: bool,
+	social_objects: [512]u32,
+	social_count: int,
 	stdout_schema_scratch: ^sp.Schema_Scratch,
 	extended: bool,
 	commands: bool, // noko-plan-2: noko-plan-1 plus the command kind
