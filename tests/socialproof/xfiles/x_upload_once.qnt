@@ -150,12 +150,12 @@ module x_upload_once {
     val i = state.cursor
     val effect = if (active) phases(state.fixture).nth(i) else recipe("", 0, 0, 0, 0)
     val saved = writeRow(state, i, { ...current, receipt: category })
-    val next = if (category == "complete") { ...saved, cursor: i + 1, parent: receiptTag(i) }
+    val updatedState = if (category == "complete") { ...saved, cursor: i + 1, parent: receiptTag(i) }
       else if (category == "pending" and state.fixture != "legacy") saved else { ...saved, owner: 0 }
     all {
       active, state.owner == actor, current.sends == 1, current.receipt == "missing",
       category != "pending" or effect.kind == "finalize",
-      record(next, "receipt", actor, i, category),
+      record(updatedState, "receipt", actor, i, category),
     }
   }
 
@@ -221,12 +221,12 @@ module x_upload_once {
       defect: if (stale) "generation" else "", recoveryOnly: state.owner == 0 })
     val matched = (verdict == "effect" and row.sends == 1) or verdict == "noEffect"
     val mayAdvance = pending and result == "complete" and state.owner == actor and state.live
-    val next = if (not(matched)) released
+    val updatedState = if (not(matched)) released
       else if (mayAdvance) { ...settled, cursor: i + 1, parent: resolutionTag(i) }
       else { ...settled, owner: 0 }
     all {
       state.reader == actor, state.readStage == "read", state.generation == 1,
-      record(next, "resolve", actor, i,
+      record(updatedState, "resolve", actor, i,
         if (substitution) "claimSubstitution" else if (stale) "stale" else verdict),
     }
   }

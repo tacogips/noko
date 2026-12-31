@@ -26,26 +26,26 @@ module instagram_upload {
   pure def input(op: str, intent: int): Input =
     { op: op, intent: intent, prior: 0, offset: 0, count: 0, variant: "exact",
       issued: 100, expires: 200, now: 101, proofBytes: 256 }
-  pure def tail(op: str, intent: int, prior: int, offset: int): Input =
+  pure def tailInput(op: str, intent: int, prior: int, offset: int): Input =
     { ...input(op, intent), prior: prior, offset: offset }
-  pure def evidence(a: Input, variant: str): Input = {
-    val selected = { ...a, variant: variant }
-    if (variant == "issuedZero") { ...selected, issued: 0 }
-    else if (variant == "issuedNow") { ...selected, now: 100 }
-    else if (variant == "future") { ...selected, now: 99 }
-    else if (variant == "expiresNow") { ...selected, now: 200 }
-    else if (variant == "lifetime300") { ...selected, expires: 400 }
-    else if (variant == "lifetime301") { ...selected, expires: 401 }
-    else if (variant == "oversizeProof") { ...selected, proofBytes: 1025 }
-    else if (variant == "proofLimit") { ...selected, proofBytes: 1024 }
+  pure def evidence(a: Input, conditionName: str): Input = {
+    val selected = { ...a, variant: conditionName }
+    if (conditionName == "issuedZero") { ...selected, issued: 0 }
+    else if (conditionName == "issuedNow") { ...selected, now: 100 }
+    else if (conditionName == "future") { ...selected, now: 99 }
+    else if (conditionName == "expiresNow") { ...selected, now: 200 }
+    else if (conditionName == "lifetime300") { ...selected, expires: 400 }
+    else if (conditionName == "lifetime301") { ...selected, expires: 401 }
+    else if (conditionName == "oversizeProof") { ...selected, proofBytes: 1025 }
+    else if (conditionName == "proofLimit") { ...selected, proofBytes: 1024 }
     else selected
   }
-  pure def fixture(op: str, intent: int, variant: str): Input =
-    evidence(input(op, intent), variant)
+  pure def fixture(op: str, intent: int, conditionName: str): Input =
+    evidence(input(op, intent), conditionName)
   pure def bytes(op: str, intent: int, count: int): Input =
     { ...input(op, intent), count: count }
-  pure def bootState(length: int): State =
-    { length: length, attempts: Map(1 -> blank, 2 -> blank, 3 -> blank, 4 -> blank),
+  pure def bootState(sourceBytes: int): State =
+    { length: sourceBytes, attempts: Map(1 -> blank, 2 -> blank, 3 -> blank, 4 -> blank),
       expired: Set(), revoked: false, published: false, hostCommitted: false,
       recoveredHost: false, result: "" }
   pure def priorRow(s: State, i: int): Attempt =
@@ -178,8 +178,8 @@ module instagram_upload {
     else if (a.intent.in(ids)) forAttempt(s, a, mutation)
     else { ...s, result: "Refused" }
 
-  action boot(length: int): bool = all {
-    cur' = bootState(length), inp' = bytes("init", 0, length), sendsBefore' = 0
+  action boot(sourceBytes: int): bool = all {
+    cur' = bootState(sourceBytes), inp' = bytes("init", 0, sourceBytes), sendsBefore' = 0
   }
   action init = boot(8)
   action act(a: Input, mutation: str): bool = {
@@ -188,16 +188,16 @@ module instagram_upload {
   }
   action go(op: str, i: int): bool = act(input(op, i), "none")
   action moveBytes(op: str, i: int, n: int): bool = act(bytes(op, i, n), "none")
-  action useTail(op: str, i: int, p: int, offset: int): bool = act(tail(op, i, p, offset), "none")
+  action useTail(op: str, i: int, p: int, offset: int): bool = act(tailInput(op, i, p, offset), "none")
 
   pure def nextBoundary(s: State, i: int): Input = {
     val row = s.attempts.get(i)
     if (row.stage == 0) (
       if (i == 1) input("preview", i)
-      else if (i < 4) tail("preview", i, 1, 3)
-      else if (s.attempts.get(2).sent) tail("preview", i, 2, 5)
-      else tail("preview", i, 3, 5))
-    else if (row.stage == 1) tail("apply", i, row.prior, row.start)
+      else if (i < 4) tailInput("preview", i, 1, 3)
+      else if (s.attempts.get(2).sent) tailInput("preview", i, 2, 5)
+      else tailInput("preview", i, 3, 5))
+    else if (row.stage == 1) tailInput("apply", i, row.prior, row.start)
     else if (row.stage == 2) input("action", i)
     else if (row.stage == 3) input("claim", i)
     else if (row.stage == 4) input("anchor", i)
@@ -215,9 +215,9 @@ module instagram_upload {
     val first = cur.attempts.get(1)
     val second = cur.attempts.get(2)
     val focus = if (first.proof == 0) 1 else if (not(second.sent)) 2 else 4
-    val next = if (choice < 9) nextBoundary(cur, focus)
+    val updatedState = if (choice < 9) nextBoundary(cur, focus)
       else if (choice < 12) nextBoundary(cur, 3)
-      else if (choice == 12) { ...tail("preview", 2, 1, 3), variant: "session" }
+      else if (choice == 12) { ...tailInput("preview", 2, 1, 3), variant: "session" }
       else if (choice == 13) input("expire", 1)
       else if (choice == 14) input("revoke", 0)
       else if (choice == 15) input("restart", 1)
@@ -225,7 +225,7 @@ module instagram_upload {
       else if (choice == 17) bytes("peer_bytes", 1, 8)
       else if (choice == 18) input("receipt", 1)
       else input("status", focus)
-    act(next, mutation)
+    act(updatedState, mutation)
   }
   action step = choose("none")
   action stepWithoutPredecessorBinding = choose("predecessor")
@@ -352,8 +352,8 @@ module instagram_upload {
     .then(act(fixture("peer_stop", 1, "settled"), "none")).then(go("receipt", 1))
     .then(go("expire", 1)).then(go("status", 1)).expect(cur.result == "Complete")
     .then(go("publish", 1)).expect(safe and cur.published and cur.attempts.get(1).proof == 0)
-  action largeWire(length: int): bool =
-    boot(length).then(go("preview", 1)).then(go("apply", 1)).then(go("action", 1))
+  action largeWire(sourceBytes: int): bool =
+    boot(sourceBytes).then(go("preview", 1)).then(go("apply", 1)).then(go("action", 1))
       .then(go("claim", 1)).then(go("anchor", 1)).then(go("post_claim", 1)).then(go("wire", 1))
   run byte_limits_run = largeWire(65536).then(moveBytes("peer_bytes", 1, 65536))
     .then(act(fixture("peer_stop", 1, "settled"), "none")).then(go("receipt", 1))
@@ -365,107 +365,107 @@ module instagram_upload {
   run ceiling_plus_one_run = boot(limit + 1).then(go("preview", 1)).expect(safe and cur.result == "Refused")
 
   run coordinate_substitutions_run = settledPrefix
-    .then(act({ ...tail("preview", 2, 1, 3), variant: "session" }, "none"))
+    .then(act({ ...tailInput("preview", 2, 1, 3), variant: "session" }, "none"))
     .expect(safe and cur.result == "Refused" and countSends(cur) == 1)
-    .then(act({ ...tail("preview", 2, 1, 3), variant: "filePath" }, "none"))
+    .then(act({ ...tailInput("preview", 2, 1, 3), variant: "filePath" }, "none"))
     .expect(safe and cur.result == "Refused" and countSends(cur) == 1)
-    .then(act({ ...tail("preview", 2, 1, 3), variant: "fileLength" }, "none"))
+    .then(act({ ...tailInput("preview", 2, 1, 3), variant: "fileLength" }, "none"))
     .expect(safe and cur.result == "Refused" and countSends(cur) == 1)
-    .then(act({ ...tail("preview", 2, 1, 3), variant: "fileDigest" }, "none"))
+    .then(act({ ...tailInput("preview", 2, 1, 3), variant: "fileDigest" }, "none"))
     .expect(safe and cur.result == "Refused" and countSends(cur) == 1)
-    .then(act({ ...tail("preview", 2, 1, 3), variant: "inode" }, "none"))
+    .then(act({ ...tailInput("preview", 2, 1, 3), variant: "inode" }, "none"))
     .expect(safe and cur.result == "Refused" and countSends(cur) == 1)
-    .then(act({ ...tail("preview", 2, 1, 3), variant: "container" }, "none"))
+    .then(act({ ...tailInput("preview", 2, 1, 3), variant: "container" }, "none"))
     .expect(safe and cur.result == "Refused" and countSends(cur) == 1)
-    .then(act({ ...tail("preview", 2, 1, 3), variant: "target" }, "none"))
+    .then(act({ ...tailInput("preview", 2, 1, 3), variant: "target" }, "none"))
     .expect(safe and cur.result == "Refused" and countSends(cur) == 1)
-    .then(act({ ...tail("preview", 2, 1, 3), variant: "recipient" }, "none"))
+    .then(act({ ...tailInput("preview", 2, 1, 3), variant: "recipient" }, "none"))
     .expect(safe and cur.result == "Refused" and countSends(cur) == 1)
-    .then(act({ ...tail("preview", 2, 1, 3), variant: "writerAlias" }, "none"))
+    .then(act({ ...tailInput("preview", 2, 1, 3), variant: "writerAlias" }, "none"))
     .expect(safe and cur.result == "Refused" and countSends(cur) == 1)
-    .then(act({ ...tail("preview", 2, 1, 3), variant: "uploadAlias" }, "none"))
+    .then(act({ ...tailInput("preview", 2, 1, 3), variant: "uploadAlias" }, "none"))
     .expect(safe and cur.result == "Refused" and countSends(cur) == 1)
-    .then(act({ ...tail("preview", 2, 1, 3), variant: "login" }, "none"))
+    .then(act({ ...tailInput("preview", 2, 1, 3), variant: "login" }, "none"))
     .expect(safe and cur.result == "Refused" and countSends(cur) == 1)
-    .then(act({ ...tail("preview", 2, 1, 3), variant: "readerAlias" }, "none"))
+    .then(act({ ...tailInput("preview", 2, 1, 3), variant: "readerAlias" }, "none"))
     .expect(safe and cur.result == "Refused" and countSends(cur) == 1)
-    .then(act({ ...tail("preview", 2, 1, 3), variant: "primaryK" }, "none"))
+    .then(act({ ...tailInput("preview", 2, 1, 3), variant: "primaryK" }, "none"))
     .expect(safe and cur.result == "Refused" and countSends(cur) == 1)
-    .then(act({ ...tail("preview", 2, 1, 3), variant: "auxiliaryK" }, "none"))
+    .then(act({ ...tailInput("preview", 2, 1, 3), variant: "auxiliaryK" }, "none"))
     .expect(safe and cur.result == "Refused" and countSends(cur) == 1)
-    .then(act({ ...tail("preview", 2, 1, 3), variant: "primaryGeneration" }, "none"))
+    .then(act({ ...tailInput("preview", 2, 1, 3), variant: "primaryGeneration" }, "none"))
     .expect(safe and cur.result == "Refused" and countSends(cur) == 1)
-    .then(act({ ...tail("preview", 2, 1, 3), variant: "combinedGeneration" }, "none"))
+    .then(act({ ...tailInput("preview", 2, 1, 3), variant: "combinedGeneration" }, "none"))
     .expect(safe and cur.result == "Refused" and countSends(cur) == 1)
-    .then(act({ ...tail("preview", 2, 1, 3), variant: "priorIntent" }, "none"))
+    .then(act({ ...tailInput("preview", 2, 1, 3), variant: "priorIntent" }, "none"))
     .expect(safe and cur.result == "Refused" and countSends(cur) == 1)
-    .then(act({ ...tail("preview", 2, 1, 3), variant: "correlation" }, "none"))
+    .then(act({ ...tailInput("preview", 2, 1, 3), variant: "correlation" }, "none"))
     .expect(safe and cur.result == "Refused" and countSends(cur) == 1)
-    .then(act({ ...tail("preview", 2, 1, 3), variant: "metadataDigest" }, "none"))
+    .then(act({ ...tailInput("preview", 2, 1, 3), variant: "metadataDigest" }, "none"))
     .expect(safe and cur.result == "Refused" and countSends(cur) == 1)
-    .then(act({ ...tail("preview", 2, 1, 3), variant: "claimDigest" }, "none"))
+    .then(act({ ...tailInput("preview", 2, 1, 3), variant: "claimDigest" }, "none"))
     .expect(safe and cur.result == "Refused" and countSends(cur) == 1)
 
   run proof_substitutions_run = settledPrefix
-    .then(act({ ...tail("preview", 2, 1, 3), variant: "missingMetadata" }, "none"))
+    .then(act({ ...tailInput("preview", 2, 1, 3), variant: "missingMetadata" }, "none"))
     .expect(safe and cur.result == "Refused" and countSends(cur) == 1)
-    .then(act({ ...tail("preview", 2, 1, 3), variant: "metadataMac" }, "none"))
+    .then(act({ ...tailInput("preview", 2, 1, 3), variant: "metadataMac" }, "none"))
     .expect(safe and cur.result == "Refused" and countSends(cur) == 1)
-    .then(act({ ...tail("preview", 2, 1, 3), variant: "missingClaimFile" }, "none"))
+    .then(act({ ...tailInput("preview", 2, 1, 3), variant: "missingClaimFile" }, "none"))
     .expect(safe and cur.result == "Refused" and countSends(cur) == 1)
-    .then(act({ ...tail("preview", 2, 1, 3), variant: "claimMac" }, "none"))
+    .then(act({ ...tailInput("preview", 2, 1, 3), variant: "claimMac" }, "none"))
     .expect(safe and cur.result == "Refused" and countSends(cur) == 1)
-    .then(act({ ...tail("preview", 2, 1, 3), variant: "missingProof" }, "none"))
+    .then(act({ ...tailInput("preview", 2, 1, 3), variant: "missingProof" }, "none"))
     .expect(safe and cur.result == "Refused" and countSends(cur) == 1)
-    .then(act({ ...tail("preview", 2, 1, 3), variant: "signature" }, "none"))
+    .then(act({ ...tailInput("preview", 2, 1, 3), variant: "signature" }, "none"))
     .expect(safe and cur.result == "Refused" and countSends(cur) == 1)
-    .then(act({ ...tail("preview", 2, 1, 3), variant: "key" }, "none"))
+    .then(act({ ...tailInput("preview", 2, 1, 3), variant: "key" }, "none"))
     .expect(safe and cur.result == "Refused" and countSends(cur) == 1)
-    .then(act({ ...tail("preview", 2, 1, 3), variant: "auditZero" }, "none"))
+    .then(act({ ...tailInput("preview", 2, 1, 3), variant: "auditZero" }, "none"))
     .expect(safe and cur.result == "Refused" and countSends(cur) == 1)
-    .then(act({ ...tail("preview", 2, 1, 3), variant: "auditMismatch" }, "none"))
+    .then(act({ ...tailInput("preview", 2, 1, 3), variant: "auditMismatch" }, "none"))
     .expect(safe and cur.result == "Refused" and countSends(cur) == 1)
-    .then(act({ ...tail("preview", 2, 1, 3), variant: "wrongStatus" }, "none"))
+    .then(act({ ...tailInput("preview", 2, 1, 3), variant: "wrongStatus" }, "none"))
     .expect(safe and cur.result == "Refused" and countSends(cur) == 1)
-    .then(act(evidence(tail("preview", 2, 1, 3), "issuedZero"), "none"))
+    .then(act(evidence(tailInput("preview", 2, 1, 3), "issuedZero"), "none"))
     .expect(safe and cur.result == "Refused" and countSends(cur) == 1)
-    .then(act(evidence(tail("preview", 2, 1, 3), "future"), "none"))
+    .then(act(evidence(tailInput("preview", 2, 1, 3), "future"), "none"))
     .expect(safe and cur.result == "Refused" and countSends(cur) == 1)
-    .then(act(evidence(tail("preview", 2, 1, 3), "expiresNow"), "none"))
+    .then(act(evidence(tailInput("preview", 2, 1, 3), "expiresNow"), "none"))
     .expect(safe and cur.result == "Refused" and countSends(cur) == 1)
-    .then(act(evidence(tail("preview", 2, 1, 3), "lifetime301"), "none"))
+    .then(act(evidence(tailInput("preview", 2, 1, 3), "lifetime301"), "none"))
     .expect(safe and cur.result == "Refused" and countSends(cur) == 1)
-    .then(act(evidence(tail("preview", 2, 1, 3), "oversizeProof"), "none"))
+    .then(act(evidence(tailInput("preview", 2, 1, 3), "oversizeProof"), "none"))
     .expect(safe and cur.result == "Refused" and countSends(cur) == 1)
-    .then(act({ ...tail("preview", 2, 1, 3), variant: "missingConsumption" }, "none"))
+    .then(act({ ...tailInput("preview", 2, 1, 3), variant: "missingConsumption" }, "none"))
     .expect(safe and cur.result == "Refused" and countSends(cur) == 1)
-    .then(act({ ...tail("preview", 2, 1, 3), variant: "missingAction" }, "none"))
+    .then(act({ ...tailInput("preview", 2, 1, 3), variant: "missingAction" }, "none"))
     .expect(safe and cur.result == "Refused" and countSends(cur) == 1)
-    .then(act({ ...tail("preview", 2, 1, 3), variant: "badParent" }, "none"))
+    .then(act({ ...tailInput("preview", 2, 1, 3), variant: "badParent" }, "none"))
     .expect(safe and cur.result == "Refused" and countSends(cur) == 1)
-    .then(act({ ...tail("preview", 2, 1, 3), variant: "badLaunch" }, "none"))
+    .then(act({ ...tailInput("preview", 2, 1, 3), variant: "badLaunch" }, "none"))
     .expect(safe and cur.result == "Refused" and countSends(cur) == 1)
-    .then(act({ ...tail("preview", 2, 1, 3), variant: "badWire" }, "none"))
+    .then(act({ ...tailInput("preview", 2, 1, 3), variant: "badWire" }, "none"))
     .expect(safe and cur.result == "Refused" and countSends(cur) == 1)
-    .then(act({ ...tail("preview", 2, 1, 3), variant: "invalidReceipt" }, "none"))
+    .then(act({ ...tailInput("preview", 2, 1, 3), variant: "invalidReceipt" }, "none"))
     .expect(safe and cur.result == "Refused" and countSends(cur) == 1)
-    .then(act({ ...tail("preview", 2, 1, 3), variant: "conflictingResolution" }, "none"))
+    .then(act({ ...tailInput("preview", 2, 1, 3), variant: "conflictingResolution" }, "none"))
     .expect(safe and cur.result == "Refused" and countSends(cur) == 1)
-    .then(act({ ...tail("preview", 2, 1, 3), variant: "missingUploadGrant" }, "none"))
+    .then(act({ ...tailInput("preview", 2, 1, 3), variant: "missingUploadGrant" }, "none"))
     .expect(safe and cur.result == "Refused" and countSends(cur) == 1)
-    .then(act({ ...tail("preview", 2, 1, 3), variant: "fileGrant" }, "none"))
+    .then(act({ ...tailInput("preview", 2, 1, 3), variant: "fileGrant" }, "none"))
     .expect(safe and cur.result == "Refused" and countSends(cur) == 1)
-    .then(act({ ...tail("preview", 2, 1, 3), variant: "feature" }, "none"))
+    .then(act({ ...tailInput("preview", 2, 1, 3), variant: "feature" }, "none"))
     .expect(safe and cur.result == "Refused" and countSends(cur) == 1)
-    .then(act({ ...tail("preview", 2, 1, 3), variant: "rebind" }, "none"))
+    .then(act({ ...tailInput("preview", 2, 1, 3), variant: "rebind" }, "none"))
     .expect(safe and cur.result == "Refused" and countSends(cur) == 1)
-    .then(act({ ...tail("preview", 2, 1, 3), variant: "conflictingProof" }, "none"))
+    .then(act({ ...tailInput("preview", 2, 1, 3), variant: "conflictingProof" }, "none"))
     .expect(safe and cur.result == "Refused" and countSends(cur) == 1)
 
   run signed_boundaries_run = settledPrefix
-    .then(act(evidence(tail("preview", 2, 1, 3), "proofLimit"), "none"))
+    .then(act(evidence(tailInput("preview", 2, 1, 3), "proofLimit"), "none"))
     .expect(cur.result == "Approved")
-    .then(act(evidence(tail("preview", 3, 1, 3), "lifetime300"), "none"))
+    .then(act(evidence(tailInput("preview", 3, 1, 3), "lifetime300"), "none"))
     .expect(safe and cur.result == "Approved")
   run first_action_stays_closed_run = tailSlotted.then(go("restart", 2))
     .then(go("action", 3)).expect(cur.result == "Refused")

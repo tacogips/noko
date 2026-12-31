@@ -42,20 +42,20 @@ module meta_reconcile {
   pure def req(op: str): Input =
     { op: op, intent: 1, actor: 1, variant: "exact", status: "effect", audit: 1,
       issued: 100, expires: 200, now: 101, frameBytes: 256, auditBytes: 64 }
-  pure def fault(op: str, variant: str): Input = {
-    val a = { ...req(op), variant: variant }
-    if (variant == "issuedZero") { ...a, issued: 0 }
-    else if (variant == "issuedNow") { ...a, now: 100 }
-    else if (variant == "future") { ...a, now: 99 }
-    else if (variant == "expiresNow") { ...a, now: 200 }
-    else if (variant == "lifetime300") { ...a, expires: 400 }
-    else if (variant == "lifetime301") { ...a, expires: 401 }
-    else if (variant == "frame0") { ...a, frameBytes: 0 }
-    else if (variant == "frame8192") { ...a, frameBytes: 8192 }
-    else if (variant == "frame8193") { ...a, frameBytes: 8193 }
-    else if (variant == "auditMissing") { ...a, auditBytes: 0 }
-    else if (variant == "auditLimit") { ...a, auditBytes: 1048576 }
-    else if (variant == "auditOversize") { ...a, auditBytes: 1048577 }
+  pure def fault(op: str, conditionName: str): Input = {
+    val a = { ...req(op), variant: conditionName }
+    if (conditionName == "issuedZero") { ...a, issued: 0 }
+    else if (conditionName == "issuedNow") { ...a, now: 100 }
+    else if (conditionName == "future") { ...a, now: 99 }
+    else if (conditionName == "expiresNow") { ...a, now: 200 }
+    else if (conditionName == "lifetime300") { ...a, expires: 400 }
+    else if (conditionName == "lifetime301") { ...a, expires: 401 }
+    else if (conditionName == "frame0") { ...a, frameBytes: 0 }
+    else if (conditionName == "frame8192") { ...a, frameBytes: 8192 }
+    else if (conditionName == "frame8193") { ...a, frameBytes: 8193 }
+    else if (conditionName == "auditMissing") { ...a, auditBytes: 0 }
+    else if (conditionName == "auditLimit") { ...a, auditBytes: 1048576 }
+    else if (conditionName == "auditOversize") { ...a, auditBytes: 1048577 }
     else a
   }
   pure def decision(op: str, status: str, audit: int): Input =
@@ -111,7 +111,7 @@ module meta_reconcile {
   // Variants isolate one changed byte field or validation fact from the exact
   // frame; the audit and attempt IDs are opaque nonzero digest representatives.
   pure val badClaim = Set("domain", "family", "operation", "owner", "generation", "intent",
-    "ordinal", "launch", "plan", "wire", "tag", "endian", "length", "echo")
+    "ordinal", "launch", "plan", "wire", "tag", "endian", "sourceBytes", "echo")
   pure val badPeer = Set("writerUid", "brokerUid")
   pure val badInstall = Set("key", "writerInstall", "signature", "auditSwap", "trailing")
   pure val badReply = Set("falseOk", "extra", "duplicate", "trailing", "auditZero",
@@ -212,10 +212,10 @@ module meta_reconcile {
   action init = all { cur' = base, inp' = req("init"), sendsBefore' = 0,
     resolutionBefore' = none, changedHead' = false }
   action act(a: Input, mutation: str): bool = {
-    val next = advance(cur, a, mutation)
-    all { cur' = next, inp' = a, sendsBefore' = cur.sends, resolutionBefore' = cur.resolution,
-      changedHead' = next.journalCut != cur.journalCut or next.claimAnchor != cur.claimAnchor or
-        next.receiptAnchor != cur.receiptAnchor or next.resolutionAnchor != cur.resolutionAnchor }
+    val updatedState = advance(cur, a, mutation)
+    all { cur' = updatedState, inp' = a, sendsBefore' = cur.sends, resolutionBefore' = cur.resolution,
+      changedHead' = updatedState.journalCut != cur.journalCut or updatedState.claimAnchor != cur.claimAnchor or
+        updatedState.receiptAnchor != cur.receiptAnchor or updatedState.resolutionAnchor != cur.resolutionAnchor }
   }
   action go(op: str): bool = act(req(op), none)
 
@@ -415,7 +415,7 @@ module meta_reconcile {
     .then(act(fault("review", "wire"), none)).expect(cur.decisionStatus == "invalid")
     .then(act(fault("review", "tag"), none)).expect(cur.decisionStatus == "invalid")
     .then(act(fault("review", "endian"), none)).expect(cur.decisionStatus == "invalid")
-    .then(act(fault("review", "length"), none)).expect(safe and cur.decisionStatus == "invalid")
+    .then(act(fault("review", "sourceBytes"), none)).expect(safe and cur.decisionStatus == "invalid")
   run checked_target_run = signed
     .then(act(fault("review", "accountOnly"), none)).expect(cur.lookups == 0)
     .then(act(fault("review", "accountPrefix"), none)).expect(cur.lookups == 0)
@@ -449,7 +449,7 @@ module meta_reconcile {
     .then(act(fault("review", "wire"), none)).expect(safe and cur.decisionStatus == "invalid")
     .then(act(fault("review", "tag"), none)).expect(safe and cur.decisionStatus == "invalid")
     .then(act(fault("review", "endian"), none)).expect(safe and cur.decisionStatus == "invalid")
-    .then(act(fault("review", "length"), none)).expect(safe and cur.decisionStatus == "invalid")
+    .then(act(fault("review", "sourceBytes"), none)).expect(safe and cur.decisionStatus == "invalid")
     .then(act(fault("review", "echo"), none)).expect(safe and cur.decisionStatus == "invalid")
 
   run all_required_bindings_run = signed
