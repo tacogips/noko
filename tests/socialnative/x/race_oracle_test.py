@@ -8,7 +8,7 @@ import unittest
 
 from race_oracle import (
     AuditError, Binding, C, D, U, Fixture, Hold, Peer, Request, Row, Settlement, Terminal,
-    audit_fault, audit_pair, audit_status, historical_extract, historical_predicates, verify_control, verify_hold, verify_pair, verify_terminal,
+    audit_fault, audit_pair, audit_status, historical_extract, historical_pair, historical_predicates, verify_control, verify_hold, verify_pair, verify_terminal,
 )
 from race_oracle_events import HEADER, SLOT, FILE_SIZE, ZERO, decode_events
 from race_oracle_files import (
@@ -69,8 +69,12 @@ class Trace:
                              b.device, b.inode, len(self.slots), 0, 1, bytes(40))
         return (header + b"".join(SLOT.pack(*slot) for slot in self.slots)).ljust(FILE_SIZE, b"\0")
 
-    def predicate(self, site, ordinal=0, value=1):
-        return self.point(30, args=(site, ordinal), result=value)
+    def predicate(self, site, ordinal=0, value=1, commitments=()):
+        if not commitments:
+            return self.point(30, args=(site, ordinal), result=value)
+        with self.span(30, args=(site, ordinal), result=value):
+            for domain, opaque in commitments:
+                self.point(21, args=(domain,), result=0, tag=opaque)
 
     def enter(self, *, missing_grant=False, verb=3):
         with self.span(22, args=(verb, 18), result=1 if missing_grant else 5):
@@ -221,11 +225,13 @@ class Trace:
         self.auth(_APPLY)
         self.directory()
         self.predicate(1)
-        self.predicate(2)
+        preview = self.sample.records[PREVIEW].commitments
+        self.predicate(2, commitments=((2, preview[0]), (3, preview[1])))
         self.read(PREVIEW)
         self.predicate(3)
         self.predicate(4)
-        self.predicate(5, value=int(not wrong))
+        operand = commitment(_NONCE, 4, b"z" * 32) if wrong else preview[2]
+        self.predicate(5, value=int(not wrong), commitments=((4, operand),))
         if not wrong:
             self.predicate(6)
             self.predicate(7)
@@ -361,7 +367,7 @@ class Trace:
             accept = self.sample.ticket()
             self.auth(_SEND)
             self.fresh()
-            self.predicate(27, 1)
+            self.predicate(27, 1, commitments=((7, self.sample.records[CLAIM].commitments[5]),))
             self.predicate(32, 1)
             self.point(35, result=0)
             request = self.sample.ticket()
@@ -373,7 +379,7 @@ class Trace:
         self.cut(5, 1)
         watch("early-reply")
         self.auth(_WIRE)
-        self.predicate(25, 1)
+        self.predicate(25, 1, commitments=((8, self.sample.records[RECEIPT].commitments[6]),))
         self.auth(_PUBLISH)
         self.cut(6, 1)
         self.anchor(2, RECEIPT, 1)
@@ -603,6 +609,8 @@ class RaceOracleTest(unittest.TestCase):
             ("busy", 0, 35, 3, 0, 5, 34, "branch operation"),  # second dial
             ("busy", 0, 9, 2, 0, 10, 99, "inode or metadata"),  # approval clock inode
             ("busy", 0, 24, 2, 0, 9, _NOW - 1, "clock differs"),
+            ("busy", 0, 21, 3, 1, 15, b"b" * 32, "live operand commitments"),
+            ("wrong-confirmation", 1, 21, 3, -1, 15, b"b" * 32, "live operand commitments"),
             ("short-action", 1, 1, 2, -1, 7, 0, "summary disagrees"),
             ("short-action", 1, 9, 2, -1, 10, 200, "different or unsafe inode"),
             ("verified-receipt", 1, 21, 3, -1, 15, b"z" * 32, "commitments disagree"),
@@ -741,6 +749,14 @@ class RaceOracleTest(unittest.TestCase):
                 got = historical_predicates((_HEADERS[first], _HEADERS[second]))
                 self.assertEqual((got["any"], got["all"]), expected)
         self.assertEqual(historical_predicates((None, _HEADERS["winner"]))["missingIndices"], [0])
+        sample = Sample("busy")
+        report = historical_pair(stdout=(_HEADERS["u0"], _HEADERS["winner"]), peer=sample.peer)
+        self.assertEqual((report["firstFailureLine"], report["take"], report["write_wire"]),
+                         (271, True, True))
+        altered = replace(sample.peer.requests[0], body=b'{"text":"Different"}')
+        report = historical_pair(stdout=(_HEADERS["winner"], _HEADERS["denial"]),
+                                 peer=replace(sample.peer, requests=(altered,)))
+        self.assertEqual(report["firstFailureLine"], 273)
 
 
 if __name__ == "__main__":

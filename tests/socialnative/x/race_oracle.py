@@ -18,6 +18,11 @@ zero-send fixtures. Use audit_status(*, event_file, binding, fixture, peer)
 for an operand-free reader in a held prefix or at settlement. Both return
 a Row, checked by verify_terminal. For audit_status, the inventory is the
 same independently inspected snapshot before and after the reader.
+
+Predicate sites with opaque operands enclose their code-21 points:
+plan digest (site 2, domains 2 and 3), confirmation (site 5, domain 4),
+response match (site 25, domain 8), and first-write match (site 27,
+domain 7). A point-only summary at these sites is insufficient.
 """
 
 from collections import defaultdict, deque
@@ -201,6 +206,13 @@ class _Process:
     def checks(self, *sites):
         return tuple(self.pred(site) for site in sites)
 
+    def _compared(self, op, *expected):
+        actual = self.files.nested(op, 21)
+        for item in actual:
+            self.files.take(item)
+        require(sorted((item.args[0], item.begin.commitment) for item in actual) == list(expected),
+                "live operand commitments disagree with fixture")
+
     def object_commitments(self, scope, kind, active):
         comparisons = self.files.nested(scope, 21)
         for op in comparisons:
@@ -302,7 +314,11 @@ class _Process:
                 "confirmation operand does not match scenario")
         confirmation = self.pred(5, int(not wrong_confirmation))
         checks = self.checks(3, 4)
-        ordered(initial, *self.checks(1, 2), preview.scope, *checks, confirmation)
+        launch, plan = self.checks(1, 2)
+        expected = self.f.records[PREVIEW].commitments
+        self._compared(plan, (2, expected[0]), (3, expected[1]))
+        self._compared(confirmation, (4, self.f.confirmation[self.role - 1]))
+        ordered(initial, launch, plan, preview.scope, *checks, confirmation)
         if wrong_confirmation:
             return confirmation
         issued, expires = self.checks(6, 7)
@@ -356,12 +372,16 @@ class _Process:
                 and exchange.begin.ticket < dial.begin.ticket < write.begin.ticket < exchange.end.ticket
                 and exchange.begin.ticket < send.begin.ticket <= send.end.ticket < write.begin.ticket,
                 "exchange, callback or first-send freshness evidence")
+        matched = self.pred(25, ordinal=1)
+        first_write = self.pred(27, ordinal=1)
+        self._compared(matched, (8, self.f.records[RECEIPT].commitments[6]))
+        self._compared(first_write, (7, self.f.records[CLAIM].commitments[5]))
         ordered(lock.scope, ready, first, self.cut(0), result.scope, self.cut(1),
                 action_lock.scope, action.scope, action_lock.close, self.cut(2), phase, wire,
                 claim.scope, self.anchor(0, CLAIM, 1), self.cut(3, 1), self.cut(4, 1),
-                exchange, self.cut(5, 1), self.pred(25, ordinal=1), self.cut(6, 1),
+                exchange, self.cut(5, 1), matched, self.cut(6, 1),
                 self.anchor(2, RECEIPT, 1), receipt.scope, self.cut(7, 1), lock.close)
-        ordered(send, self.pred(27, ordinal=1), self.pred(32, ordinal=1), write)
+        ordered(send, first_write, self.pred(32, ordinal=1), write)
         return Row("winner", C, 1, selected=True)
 
     def cut(self, point, ordinal=0):
@@ -569,6 +589,10 @@ def _validate_fixture(f, bindings, *, fault=None):
         return
     nonce = bindings[0].nonce
     preview = records[PREVIEW].commitments
+    require(f.now[0] == f.now[1] and any(value == preview[2] for value in f.confirmation)
+            and all(type(value) is bytes and len(value) == 32 and value not in
+                    (ZERO, commitment(nonce, 4, ZERO)) for value in f.confirmation),
+            "different wall clocks or invalid confirmation operands in the pair")
     zero_launch = commitment(nonce, 9, ZERO)
     zero_previous = commitment(nonce, 12, bytes(16))
     require(all(record.commitments[7] == zero_launch and record.commitments[10] == zero_previous
@@ -717,6 +741,7 @@ def audit_pair(*, event_files, bindings, fixture, peer):
     _validate_fixture(fixture, bindings)
     actors = tuple(_Process(stream, fixture) for stream in streams)
     rows = tuple(actor.apply() for actor in actors)
+    require(all(row.cause != "unused-expiry" for row in rows), "expiry belongs to its separate control")
     for actor, row in zip(actors, rows):
         actor.finish(row)
     winner_index = only(tuple(i for i, row in enumerate(rows) if row.selected), "no unique winner")
@@ -888,14 +913,44 @@ def historical_predicates(stdout):
     A missing or blank capture is recorded separately and cannot supply a
     passing predicate. This function does not match wire or infer a phase.
     """
-    headers = [capture.partition(b"\n")[0] if type(capture) is bytes else b"" for capture in stdout]
+    headers = []
+    for capture in stdout:
+        try:
+            lines = capture.decode("utf-8").splitlines() if type(capture) is bytes else []
+        except UnicodeError:
+            lines = []
+        headers.append(lines[0] if lines else None)
     missing = [i for i, header in enumerate(headers) if not header]
-    completed = any(header == b"0 Complete 1 true" for header in headers)
-    permitted = all(header in (b"0 Complete 1 true", b"2 Denied 0 false") for header in headers)
+    completed = any(header == "0 Complete 1 true" for header in headers)
+    permitted = all(header in ("0 Complete 1 true", "2 Denied 0 false") for header in headers)
     return {"any": completed, "all": permitted and len(headers) == 2,
             "offendingIndices": [i for i, header in enumerate(headers)
-                                 if header not in (b"0 Complete 1 true", b"2 Denied 0 false")],
+                                 if header not in ("0 Complete 1 true", "2 Denied 0 false")],
             "missingIndices": missing}
+
+
+def historical_pair(*, stdout, peer):
+    """Report historical predicates and singleton take/write_wire independently.
+
+    Invoke for every captured sample after persisting the causal audit, even
+    if it failed. The later checks report whether they would pass on the same
+    sample even when the historical journey itself stopped at a header.
+    """
+    report = historical_predicates(stdout)
+    take = (peer.pending == peer.unexpected == 0 and len(peer.requests) == 1)
+    request = peer.requests[0] if take else None
+    take = bool(take and request.authority == "api.x.com" and request.authorization_matches is True)
+    wire = False
+    if take:
+        try:
+            wire = (request.method, request.target, request.content_type) == (
+                "POST", "/2/tweets", "application/json"
+            ) and _json(request.body) == {"text": "Hi"}
+        except AuditError:
+            pass
+    failed = next((line for line, passed in ((270, report["any"]), (271, report["all"]),
+                                           (272, take), (273, wire)) if not passed), None)
+    return {**report, "take": take, "write_wire": wire, "firstFailureLine": failed}
 
 
 def historical_extract(raw, *, name):
