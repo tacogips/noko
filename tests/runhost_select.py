@@ -33,7 +33,7 @@ GROUPS = {
     },
     "durable-routes": {"http_host_test": 21, "step_authority_darwin_test": 1},
     "answer-cross": {
-        "control_test": 4, "instance_cancel_darwin_test": 10, "wait_parse_test": 4,
+        "control_test": 4, "instance_cancel_darwin_test": 12, "wait_parse_test": 4,
         "cancel_release_darwin_test": 2,
     },
 }

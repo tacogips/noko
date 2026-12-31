@@ -5,8 +5,8 @@ usage, from the checkout root inside `raven builds run`: python -B tests/runhost
 This script owns the whole runhost suite: no other check runs all of it. Each
 mode builds one test binary in the run directory and runs it in a new private
 directory with an empty .raven. The finished test names must be exactly the
-@(test) procedures of the sources, less the three that only the crash-driver
-build has (verify:progress-cuts runs those). See
+@(test) procedures of the sources, less the exact inventories for the
+crash driver, Flow replay and Watch replay builds. See
 docs/migration/noko-parallel-checks.md.
 """
 
@@ -31,6 +31,41 @@ DRIVER_ONLY = frozenset({
     "runhost.cut_clock_apply_handles_every_binding_state",
     "runhost.cut_origin_before_never_invents_a_start",
 })
+# The replay drivers set their own #config flags, scratch and ITF inputs.
+# Keep this inventory literal. A new unclassified @(test) must fail the
+# ordinary suite until the appropriate driver actually exercises it.
+FLOW_ONLY = frozenset({"runhost.flowproof_selection_itf"})
+WATCH_ONLY = frozenset({
+    "runhost.watchproof_answer_requires_one_definite_transport_receipt",
+    "runhost.watchproof_boundary_vectors",
+    "runhost.watchproof_delivery_collection_gap",
+    "runhost.watchproof_delivery_denied_stop_freezes",
+    "runhost.watchproof_delivery_durable_prefixes",
+    "runhost.watchproof_delivery_joined_authority",
+    "runhost.watchproof_delivery_joined_suffix",
+    "runhost.watchproof_delivery_mail_deadlines",
+    "runhost.watchproof_delivery_malformed_negotiation",
+    "runhost.watchproof_delivery_physical_grant_refusals",
+    "runhost.watchproof_delivery_selection_expiry",
+    "runhost.watchproof_delivery_take_witness",
+    "runhost.watchproof_delivery_uncapped_dispatch",
+    "runhost.watchproof_delivery_worker_deadline_precedes_exec",
+    "runhost.watchproof_frozen_suffix",
+    "runhost.watchproof_refill_maximum_static_drain",
+    "runhost.watchproof_refill_maximum_window_drain",
+    "runhost.watchproof_refill_recovery_freezes_dispatched",
+    "runhost.watchproof_refill_regressed_reserve_freezes",
+    "runhost.watchproof_refill_rejects_sibling_attachment",
+    "runhost.watchproof_refill_witness",
+    "runhost.watchproof_replace_rejects_unjoined_and_uncharged",
+    "runhost.watchproof_window_join_uses_selected_nudge_room",
+})
+
+
+def specialized_names():
+    return DRIVER_ONLY | FLOW_ONLY | WATCH_ONLY
+
+
 # A @(test) line, then comments or further attributes, then the procedure.
 _ATTRIBUTE = re.compile(r"^[ \t]*@\(test\)", re.M)
 _TEST = re.compile(r"^[ \t]*@\(test\)(?:\s|//[^\n]*\n|@\([^)\n]*\))*(\w+)\s*::\s*proc\b", re.M)
@@ -75,10 +110,10 @@ def source_names(paths, package="runhost"):
 def expected_names(package):
     """What the ordinary build of the package must run."""
     found = set(source_names(sorted(Path(package).glob("*.odin")), Path(package).name))
-    gone = sorted(DRIVER_ONLY - found)
+    gone = sorted(specialized_names() - found)
     if gone:
-        raise native_tests.Rejected(f"driver-only tests no longer in the sources: {gone}")
-    return found - DRIVER_ONLY
+        raise native_tests.Rejected(f"specialized tests no longer in the sources: {gone}")
+    return found - specialized_names()
 
 
 def verdict(code, output, names):

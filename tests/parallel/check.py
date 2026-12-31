@@ -867,15 +867,20 @@ class RunhostTests(unittest.TestCase):
     def test_owner_names_are_the_sources_less_the_driver_tests(self):
         every = runhost_native.source_names(self.SOURCES)
         names = runhost_native.expected_names(ROOT / "odin/runhost")
-        self.assertEqual(set(every) - names, runhost_native.DRIVER_ONLY)
+        self.assertEqual(set(every) - names, runhost_native.specialized_names())
         self.assertEqual(len(runhost_native.DRIVER_ONLY), 3)
-        for gone in runhost_native.DRIVER_ONLY:
-            with self.subTest(gone):
-                # Without one exception the sources hold a name that the ordinary build never runs.
-                with mock.patch.object(runhost_native, "DRIVER_ONLY", runhost_native.DRIVER_ONLY - {gone}):
-                    wrong = runhost_native.expected_names(ROOT / "odin/runhost")
-                    with contextlib.redirect_stdout(io.StringIO()):
-                        self.assertEqual(runhost_native.verdict(0, test_report(sorted(names)), wrong), 1)
+        self.assertEqual(len(runhost_native.FLOW_ONLY), 1)
+        self.assertEqual(len(runhost_native.WATCH_ONLY), 23)
+        self.assertEqual(len(runhost_native.specialized_names()), 27)
+        for group in ("DRIVER_ONLY", "FLOW_ONLY", "WATCH_ONLY"):
+            guarded = getattr(runhost_native, group)
+            for gone in guarded:
+                with self.subTest(gone):
+                    # The ordinary build never runs the omitted specialized test.
+                    with mock.patch.object(runhost_native, group, guarded - {gone}):
+                        wrong = runhost_native.expected_names(ROOT / "odin/runhost")
+                        with contextlib.redirect_stdout(io.StringIO()):
+                            self.assertEqual(runhost_native.verdict(0, test_report(sorted(names)), wrong), 1)
         with mock.patch.object(runhost_native, "DRIVER_ONLY", runhost_native.DRIVER_ONLY | {"runhost.gone"}):
             with self.assertRaises(native_tests.Rejected):
                 runhost_native.expected_names(ROOT / "odin/runhost")
@@ -893,7 +898,7 @@ class RunhostTests(unittest.TestCase):
     def test_selection_refuses_before_a_build(self):
         self.assertEqual(
             {group: len(runhost_select.names_of(files)) for group, files in runhost_select.GROUPS.items()},
-            {"launch-profiles": 36, "model-switch": 10, "durable-plan": 25, "durable-routes": 22, "answer-cross": 20},
+            {"launch-profiles": 36, "model-switch": 10, "durable-plan": 25, "durable-routes": 22, "answer-cross": 22},
         )
         for label, files in {"a wrong count": {"model_test": 8}, "a missing file": {"no_such_test": 1}}.items():
             with self.subTest(label), self.assertRaises(native_tests.Rejected):
