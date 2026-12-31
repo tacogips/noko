@@ -34,6 +34,7 @@ Behavior :: enum {
 	Junk,
 	Extra,
 	Wrong_Generation,
+	Wrong_Operation,
 	Real_Evaluator,
 }
 
@@ -96,6 +97,9 @@ child_main :: proc(fx: Behavior, fd: c.int) -> c.int {
 	verdict := Trust_Verdict.Trusted
 	if fx == .Deny { verdict = .Denied }
 	if fx == .Wrong_Generation { id.generation += 1 }
+	if fx == .Wrong_Operation {
+		id.dest = .OpenRouter_Extractions if id.dest == .OpenRouter_Decisions else .OpenRouter_Decisions
+	}
 	trust_reply_encode((^[TRUST_REPLY_BYTES]u8)(&reply), id, verdict)
 	switch fx {
 	case .Junk:
@@ -106,7 +110,7 @@ child_main :: proc(fx: Behavior, fd: c.int) -> c.int {
 		send_all(fd, reply[:TRUST_REPLY_BYTES])
 		_ = c_close(fd)
 		_ = c_poll(nil, 0, 30_000)
-	case .Trust, .Deny, .Wrong_Generation, .Stall, .Crash, .Real_Evaluator:
+	case .Trust, .Deny, .Wrong_Generation, .Wrong_Operation, .Stall, .Crash, .Real_Evaluator:
 		send_all(fd, reply[:TRUST_REPLY_BYTES])
 	}
 	return 0
@@ -480,6 +484,48 @@ a_stalled_reply_keeps_its_timeout_when_final_cleanup_is_late :: proc(t: ^testing
 acceptance_requires_on_time_cleanup_and_preserves_the_exchange_stop :: proc(t: ^testing.T) {
 	@(static) slots: [3]Trust_Slot
 	for i in 0 ..< len(slots) { acceptance_cleanup_case(t, &slots[i], i) }
+}
+
+@(test)
+typed_trust_exchange_requires_the_exact_operation :: proc(t: ^testing.T) {
+	Case :: struct {
+		dest:     Destination,
+		behavior: Behavior,
+	}
+	cases := [?]Case{
+		{.OpenRouter_Decisions, .Trust},
+		{.OpenRouter_Extractions, .Trust},
+		{.TypeSafe_SystemOne, .Trust},
+		{.OpenRouter_Decisions, .Wrong_Operation},
+		{.OpenRouter_Extractions, .Wrong_Operation},
+		{.TypeSafe_SystemOne, .Wrong_Generation},
+	}
+	@(static) slots: [len(cases)]Trust_Slot
+	no_stop :: proc(_: rawptr) -> bool { return false }
+	now :: proc(_: rawptr) -> i64 { return 0 }
+	for tc, i in cases {
+		slot := &slots[i]
+		defer dispose_slot(t, slot)
+		fx := Fixture{behavior = tc.behavior}
+		h, opened := open(tc.dest, "", Control{cancelled = no_stop, revoked = no_stop, now_ms = now, end_ms = 10_000})
+		if !testing.expect_value(t, opened, Open_Status.Ok) { return }
+		defer release(&h)
+		st := state_of(rawptr(h))
+		st.native.slot = slot
+		st.native.launch = launch
+		// lifetime: fx lives through the reserved launch and its teardown.
+		st.native.launch_ctx = &fx
+		limits := http.Limits{connect = 3 * time.Second, request = 3 * time.Second, idle = 3 * time.Second}
+		if !testing.expect_value(t, reserve(h, limits), Reserve_Status.Ok) { return }
+		der := [1]u8{0x30} // the scripted child checks the frame, not the certificate
+		verdict, status := native_acceptance_exchange(st, der[:])
+		testing.expect_value(t, verdict, Trust_Verdict.Trusted if tc.behavior == .Trust else .Failed)
+		testing.expect_value(t, status, Reserve_Status.Ok if tc.behavior == .Trust else .Launch_Failed)
+		testing.expect_value(t, fx.launches, 1)
+		testing.expect(t, st.native.trust.cleanup_ok)
+		expect_disposal_counts(t, slot, 1, 1)
+		testing.expect(t, gone(slot, fx.acquired.pid))
+	}
 }
 
 @(private = "file")

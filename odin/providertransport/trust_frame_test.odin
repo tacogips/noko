@@ -123,6 +123,38 @@ reply_binds_every_identity_field :: proc(t: ^testing.T) {
 	testing.expect(t, !ok)
 }
 
+@(test)
+typed_trust_frames_keep_the_operation_identity :: proc(t: ^testing.T) {
+	dests := [?]Destination{.OpenRouter, .OpenRouter_Decisions, .OpenRouter_Extractions, .TypeSafe_SystemOne}
+	der := [1]u8{0x30}
+	request: [TRUST_REQUEST_HEAD + 4 + len(der)]u8
+	reply: [TRUST_REPLY_BYTES]u8
+	certs: [TRUST_MAX_CERTS][]u8
+	for dest in dests {
+		id := Trust_Id{generation = ID.generation, dest = dest, attempt = ID.attempt}
+		testing.expect(t, trust_request_encode(request[:], id, {der[:]}))
+		decoded, count, ok := trust_request_decode(request[:], &certs)
+		testing.expect(t, ok && count == 1 && decoded == id)
+		trust_reply_encode(&reply, decoded, .Trusted)
+		for other in dests {
+			want := Trust_Id{generation = id.generation, dest = other, attempt = id.attempt}
+			verdict, accepted := trust_reply_decode(reply[:], want)
+			testing.expect(t, accepted == (other == dest))
+			testing.expect_value(t, verdict, Trust_Verdict.Trusted if other == dest else .Failed)
+		}
+	}
+	for tag in ([?]u8{0, 9, 255}) {
+		unknown := Trust_Id{generation = ID.generation, dest = Destination(tag), attempt = ID.attempt}
+		testing.expect(t, !trust_request_encode(request[:], unknown, {der[:]}))
+		request[14] = tag
+		_, _, ok := trust_request_decode(request[:], &certs)
+		testing.expect(t, !ok)
+		reply[14] = tag
+		_, ok = trust_reply_decode(reply[:], unknown)
+		testing.expect(t, !ok)
+	}
+}
+
 @(private = "file")
 failing_alloc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, align: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
 	return nil, .Out_Of_Memory

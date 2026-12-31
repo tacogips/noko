@@ -158,3 +158,11 @@ Design, frozen case table and the complete list of test-only substitutions
   never by `check.py`; `check.py` fails on any drift or if it is missing.
 * Fixture additions used here: `Pki.generate(..., domain=)` and
   `Fixture(..., deny_sni=)`; defaults are unchanged.
+
+`typed-cases.json` supplies three typed destination entries and nine offline
+cases for coordinator registration. Append them to `dests` and `cases` in
+the frozen table and reconcile the exact case-count assertion during the
+independent fixture review. Review the changed transport and host inputs
+before refreshing the adapter manifest. The positive cases preserve the
+canonical Host, SNI and POST path while connecting to the isolated peer.
+The wrong SAN and unknown CA cases require zero application writes.

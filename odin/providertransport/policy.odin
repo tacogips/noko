@@ -103,13 +103,28 @@ origin_allowed :: proc "contextless" (d: Destination, origin, model: string) -> 
 	return false
 }
 
+// Call before handing a typed request to the HTTP parser. The original URI
+// must be exactly "https://" + host_of(d) + the origin of this operation.
+// target_check must still run on the parsed target at the dial boundary.
+typed_uri_allowed :: proc "contextless" (d: Destination, uri: string) -> bool {
+	#partial switch d {
+	case .OpenRouter_Decisions, .OpenRouter_Extractions, .TypeSafe_SystemOne:
+		scheme := "https://"
+		host := host_of(d)
+		origin_at := len(scheme) + len(host)
+		return len(uri) > origin_at && uri[:len(scheme)] == scheme &&
+		       uri[len(scheme):origin_at] == host && origin_allowed(d, uri[origin_at:], "")
+	}
+	return false
+}
+
 // The trusted host picks the row. The parsed request must equal it byte for
 // byte. Never normalizes. Explicit :443, case variants, trailing dots,
 // literals and userinfo all fail because the authority must equal the host.
 target_check :: proc "contextless" (d: Destination, t: ^http.Target, model: string) -> Denial {
 	host := host_of(d)
 	if len(host) == 0 { return .Unknown_Destination }
-	if !t.tls { return .Not_Tls }
+	if t == nil || !t.tls { return .Not_Tls }
 	if t.kind != .Dns { return .Not_Dns }
 	if t.loopback { return .Loopback }
 	if t.port != PUBLIC_PORT { return .Port }

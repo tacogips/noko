@@ -48,8 +48,10 @@ consumer unchanged.
 `inp` carries the model's `Input` record unchanged. Units: `now`, `deadline`
 and every `*_end` are ticks, one tick is one second, `start = 0`. `dur` and
 `limit` are ticks. `n` is a record count. `req`, `sent`, `amount` are bytes.
-`dest` and `row` use the design table order: 1 openai, 2 anthropic, 3 gemini,
-4 openrouter, 5 cursor-api, equal to the `Destination` enum value, 0 is `None`.
+`dest` and `row` use the `Destination` enum values. The model uses 0 None,
+1 OpenAi, 2 Anthropic, 3 Gemini, 4 OpenRouter and 5 Cursor_Api. Native probes
+can also use 6 OpenRouter_Decisions, 7 OpenRouter_Extractions and
+8 TypeSafe_SystemOne.
 `peer` and `ids` use the address ids of `Session.vectors.md` (1 to 8). The
 consumer checks `addr_public` against that table before it reads a request and
 exits 2 on disagreement.
@@ -140,8 +142,8 @@ owner handle and the other `Result` values are the last read before the release
 | signal_cancel, signal_revoke | `trace_signal` | none, sets the probe flag |
 
 `shape` selects one real `http.Target` per request: `exact`, `explicit_port`,
-`case`, `trailing_dot`, `userinfo`, `empty_userinfo`, `alias` (host of the next
-row), `literal` (8.8.8.8), `nul`, `port_8443`, `plain` (not TLS), `loopback`,
+`case`, `trailing_dot`, `userinfo`, `empty_userinfo`, `alias` (a different
+host from the original five rows), `literal` (8.8.8.8), `nul`, `port_8443`, `plain` (not TLS), `loopback`,
 `origin_query`, `origin_slash`, `origin_other`. Every shape except `exact` must be
 denied by `target_check` and finish `Terminal` with fault `Policy` and no resolver
 start. The host strings and origins in `main.odin` come from the design table,

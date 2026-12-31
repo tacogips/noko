@@ -40,19 +40,22 @@ DEFAULT_REQUEST_TICKS :: i64(60)
 GEMINI_MODEL :: "synthetic-segment"
 EXIT_PROTOCOL :: 2
 
-// Rows of the design table. A model row or destination id r is Destination(r).
+// Destination id r uses Destination(r). Session.qnt uses rows 0 through 5.
 Row :: struct {
 	host:   string,
 	origin: string,
 }
 
-ROWS := [6]Row{
+ROWS := [?]Row{
 	{},
 	{"api.openai.com", "/v1/responses"},
 	{"api.anthropic.com", "/v1/messages"},
 	{"generativelanguage.googleapis.com", "/v1beta/models/" + GEMINI_MODEL + ":streamGenerateContent?alt=sse"},
 	{"openrouter.ai", "/api/v1/chat/completions"},
 	{"api.cursor.com", "/v0/agents"},
+	{"openrouter.ai", "/api/alpha/decisions"},
+	{"openrouter.ai", "/api/alpha/extractions"},
+	{"api.typesafe.ai", "/v1/systemone"},
 }
 
 // Address ids of Session.vectors.md and whether the model calls them public.
@@ -192,7 +195,7 @@ concat :: proc(parts: ..string) -> string {
 // Row 0 is the empty row of the table: a real target with empty host and origin
 // that target_check must deny for every destination, and for .None above all.
 make_target :: proc(row: int, shape: string) -> (t: http.Target, ok: bool) {
-	if row < 0 || row > 5 { return {}, false }
+	if row < 0 || row >= len(ROWS) { return {}, false }
 	r := ROWS[row]
 	t = http.Target{tls = true, kind = .Dns, port = 443, host = r.host, authority = r.host, origin = r.origin}
 	switch shape {
@@ -264,7 +267,7 @@ max_i64 :: proc(a, b: i64) -> i64 {
 // ----------------------------------------------------------------- steps
 
 dest_of :: proc(n: i64) -> pt.Destination {
-	if n < 0 || n > 5 { fail("destination out of range") }
+	if n < 0 || n >= len(ROWS) { fail("destination out of range") }
 	return pt.Destination(n)
 }
 

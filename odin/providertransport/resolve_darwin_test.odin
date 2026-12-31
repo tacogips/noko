@@ -386,3 +386,30 @@ mixed_no_data_and_error_fail_closed :: proc(t: ^testing.T) {
 		testing.expect_value(t, n, 0)
 	}
 }
+
+@(test)
+typed_destinations_deny_a_mixed_resolution_snapshot :: proc(t: ^testing.T) {
+	for dest in ([?]Destination{.OpenRouter_Decisions, .OpenRouter_Extractions, .TypeSafe_SystemOne}) {
+		for first_private in ([?]bool{false, true}) {
+			p: Probe
+			st := new_state(&p)
+			defer free(st)
+			st.sess = session_dial(session_new(dest), .None)
+			arm(st)
+			public := rec4(1, 2, 3, 4)
+			private := rec4(10, 0, 0, 1)
+			second := ai4(&public if first_private else &private)
+			first := ai4(&private if first_private else &public, &second)
+			classify_delivery(&st.native.res, 0, 0, &first)
+			classify_delivery(&st.native.res, 1, EAI_NODATA, nil)
+			n, op := resolver_finish(st)
+			testing.expect_value(t, op, Op.Ok)
+			testing.expect_value(t, n, 2)
+			resolved := session_resolved(st.sess, st.answers[:n])
+			testing.expect_value(t, resolved.dest, dest)
+			testing.expect_value(t, resolved.stage, Stage.Terminal)
+			testing.expect_value(t, resolved.fault, Fault.Resolution)
+			testing.expect(t, !resolved.pin_set && resolved.connects == 0 && !resolved.possible_write)
+		}
+	}
+}

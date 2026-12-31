@@ -157,6 +157,9 @@ dest_arg :: proc() -> pt.Destination {
 	case "gemini":     return .Gemini
 	case "openrouter": return .OpenRouter
 	case "cursor":     return .Cursor_Api
+	case "openrouter-decisions":   return .OpenRouter_Decisions
+	case "openrouter-extractions": return .OpenRouter_Extractions
+	case "typesafe-systemone":     return .TypeSafe_SystemOne
 	}
 	die(EXIT_USAGE, "bad dest")
 }
@@ -280,6 +283,12 @@ run_case :: proc() {
 	dest := dest_arg()
 	model, _ := arg("model")
 	origin := need("origin")
+	authority := pt.host_of(dest)
+	uri := fmt.tprintf("https://%s%s", authority, origin)
+	#partial switch dest {
+	case .OpenRouter_Decisions, .OpenRouter_Extractions, .TypeSafe_SystemOne:
+		if !pt.typed_uri_allowed(dest, uri) { die(EXIT_USAGE, "bad typed target") }
+	}
 	body_text := need("body")
 	body_repeat := need_int("body_repeat", 1, MAX_BODY_BYTES)
 	if len(body_text) * body_repeat > MAX_BODY_BYTES { die(EXIT_USAGE, "body too large") }
@@ -314,7 +323,6 @@ run_case :: proc() {
 	if !pt.harness_configure(cfg) { die(EXIT_USAGE, "configure") }
 
 	// The scripted resolver events: A first, then AAAA, each asserting the query.
-	authority := pt.host_of(dest)
 	query := fmt.tprintf("%s.", authority)
 	a4 := addr_arg("a", false)
 	a6 := addr_arg("aaaa", true)
@@ -348,7 +356,6 @@ run_case :: proc() {
 	for i in 0 ..< body_repeat {
 		copy(body[i * len(body_text):], body_text)
 	}
-	uri := fmt.tprintf("https://%s%s", authority, origin)
 	headers := [?]http.Field{{"Content-Type", "application/json"}}
 	req := http.new_request(.POST, uri, headers[:], body)
 	req.limits = lim
