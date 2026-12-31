@@ -52,11 +52,12 @@ binding_of :: proc(ad: ^app.Desktop_Admission, home: string, reviewed: Reviewed)
 		return b, req.deadline_ms, true
 	}
 	if c.mode != .Instance_Run && c.mode != .Instance_Concurrent && c.mode != .Instance_Reload {return {}, 0, false}
+	reload := c.mode == .Instance_Reload
 	i := &c.instance
 	structural := ad.args
 	dir: [4096]u8
 	expected := instance_root(home, dir[:])
-	verb := "reload" if c.mode == .Instance_Reload else "run"
+	verb := "reload" if reload else "run"
 	scope := "user" if i.scope == .User else "project"
 	if len(structural) < 12 || structural[0] != "instance" || structural[1] != verb ||
 	   structural[2] != "--store" || structural[3] != expected || expected == "" ||
@@ -70,13 +71,17 @@ binding_of :: proc(ad: ^app.Desktop_Admission, home: string, reviewed: Reviewed)
 	   i.scope > .Project || c.active_count > len(c.active_sessions) ||
 	   app.desktop_string(&i.profile) != string(stamp.profile[:stamp.profile_n]) ||
 	   app.desktop_string(&i.identity) == "" {return {}, 0, false}
-	if c.mode != .Instance_Reload && !app.run_reference_valid(app.Instance_Run{binding = i^, session = c.next_session}) {
+	// Reload freezes the active cohort and publishes a selection without
+	// reserving a session. Only a run carries a proposed next session.
+	if reload && c.next_session != 0 {return {}, 0, false}
+	if !reload && !app.run_reference_valid(app.Instance_Run{binding = i^, session = c.next_session}) {
 		return {}, 0, false
 	}
 	for n, j in c.active_sessions {
 		if j >= int(c.active_count) {
 			if n != 0 {return {}, 0, false}
-		} else if n == 0 || n >= c.next_session || (j > 0 && c.active_sessions[j-1] >= n) {return {}, 0, false}
+		} else if n == 0 || n > u64(max(i64)) || (!reload && n >= c.next_session) ||
+		          (j > 0 && c.active_sessions[j-1] >= n) {return {}, 0, false}
 	}
 	b.number, b.active_count, b.active = c.next_session, c.active_count, c.active_sessions
 	b.store, b.scope = {i.root.device, i.root.inode}, u8(i.scope)
@@ -84,7 +89,7 @@ binding_of :: proc(ad: ^app.Desktop_Admission, home: string, reviewed: Reviewed)
 	b.plan_revision, b.plan_instance = i.digests.revision, i.digests.instance
 	b.birth_revision, b.birth_instance = i.birth.revision, i.birth.instance
 	copy(b.id[:], app.desktop_string(&i.identity))
-	if c.mode == .Instance_Reload {
+	if reload {
 		if reviewed.replacement.revision == {} || reviewed.replacement.instance == {} {return {}, 0, false}
 		b.replacement_revision, b.replacement_instance = reviewed.replacement.revision, reviewed.replacement.instance
 		return b, 2000, true

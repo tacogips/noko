@@ -18,6 +18,7 @@ import approot "../../../odin/approot"
 import shell "../../../odin/appshell"
 import desktopapp "../../../odin/desktopapp"
 import jobs "../../../odin/desktopjobs"
+import execution "../../../odin/instanceexecution"
 import rs "../../../odin/runstate"
 import lc "../../../odin/localconfig"
 import pv "../../../odin/providers"
@@ -331,7 +332,8 @@ desktop_overlap :: proc(sh: ^shell.Shell, d: ^kit.Desktop_Session, f: ^Desktop_F
 	}
 	if !desktop_action(sh, f, "Reload for future runs", .Committed) {return fail("future reload preview refused")}
 	replacement, fresh := desktop_reload_preview(sh, f.outcome.desktop.key)
-	if !fresh || replacement.key.target <= declined.key.target || replacement.digests != declined.digests {
+	if !fresh || replacement.key.target <= declined.key.target || replacement.digests != declined.digests ||
+	   replacement.prior != declined.prior {
 		return fail("fresh reload review did not publish the same candidate for the running cohort")
 	}
 	if !desktop_action(sh, f, "Apply for future runs", .Pending) || f.outcome.desktop.key != replacement.key {
@@ -339,8 +341,16 @@ desktop_overlap :: proc(sh: ^shell.Shell, d: ^kit.Desktop_Session, f: ^Desktop_F
 	}
 	reload, reloaded := desktop_reaped(d, f.outcome.ticket, .Instance_Reload, 8*time.Second)
 	if !reloaded || reload.outcome.state != .Completed || reload.wait_status != 0 ||
-	   !desktop_history(sh, 2, replacement.digests) {
-		return fail("reviewed replacement did not publish while A and B were held")
+	   reload.outcome.key != replacement.key || reload.outcome.run != {} || reload.blocked {
+		desktop_job_diagnostics(d)
+		return fail("reviewed replacement did not complete as a selection-only job")
+	}
+	selected := replacement.prior
+	selected.selected, selected.selection_revision, selected.digests = true, selected.revision, replacement.digests
+	if !desktop_pinned_history(sh, selected, replacement.key.section_generation, {{br, .Running}, {ar, .Running}}) ||
+	   !desktop_sessions_held(d, {a, b}) {
+		desktop_job_diagnostics(d)
+		return fail("reviewed replacement and original running sessions were not published together")
 	}
 	if !desktop_action(sh, f, "Run concurrently with agent", .Committed) ||
 	   !desktop_action(sh, f, "Authorize launch once", .Pending) {return fail("replacement was not used by C")}
@@ -351,7 +361,13 @@ desktop_overlap :: proc(sh: ^shell.Shell, d: ^kit.Desktop_Session, f: ^Desktop_F
 	   cr.binding.digests != replacement.digests || ar.binding.revision != cr.binding.revision {
 		return fail("session digest drift")
 	}
-	if !desktop_history(sh, 3, replacement.digests) || !desktop_click(sh, "Older") || !desktop_click(sh, "Older") ||
+	if !desktop_pinned_history(sh, selected, replacement.key.section_generation,
+		{{cr, .Running}, {br, .Running}, {ar, .Running}}) ||
+	   !desktop_sessions_held(d, {a, b, c}) {
+		desktop_job_diagnostics(d)
+		return fail("all three exact running sessions were not published before stop")
+	}
+	if !desktop_click(sh, "Older") || !desktop_click(sh, "Older") ||
 	   !desktop_action(sh, f, "Stop this session", .Requested) || f.outcome.desktop.run != a.outcome.run {
 		return fail("exact older session stop refused")
 	}
@@ -365,6 +381,12 @@ desktop_overlap :: proc(sh: ^shell.Shell, d: ^kit.Desktop_Session, f: ^Desktop_F
 		   (i > 0 && settled.wait_status != 0) {return fail("wrong durable winner or missing exact reap")}
 		if !emit(struct {session: int, ticket: u64, wait_status: i32, state: app.Desktop_State}{
 			i+1, row.ticket, settled.wait_status, expected}) {return 1}
+	}
+	// The jobs table can settle before the Instances feed publishes the
+	// terminal rows. Open Timeline with the generation that shows those rows.
+	if !desktop_pinned_history(sh, selected, replacement.key.section_generation,
+		{{cr, .Completed}, {br, .Completed}, {ar, .Cancelled}}) {
+		return fail("terminal instance history was not published before opening Timeline")
 	}
 	if f.bad || f.count != f.next || !desktop_action(sh, f, "Open Timeline", .Committed) ||
 	   f.outcome.desktop.run != a.outcome.run || !desktop_timeline(sh, a.outcome.run, 1, .Cancelled) {
@@ -394,6 +416,7 @@ desktop_withhold :: proc(sh: ^shell.Shell, d: ^kit.Desktop_Session, f: ^Desktop_
 Reload_Preview :: struct {
 	key: app.Desktop_Key,
 	digests: app.Desktop_Digests,
+	prior: app.Desktop_Instance,
 }
 
 desktop_reload_preview :: proc(sh: ^shell.Shell, key: app.Desktop_Key) -> (Reload_Preview, bool) {
@@ -404,13 +427,14 @@ desktop_reload_preview :: proc(sh: ^shell.Shell, key: app.Desktop_Key) -> (Reloa
 		   data.desktop.preview_id != 0 && data.desktop.stamp == key.stamp &&
 		   data.desktop.generation == key.section_generation && data.desktop.binding.revision == key.expected_revision {
 			choice := &data.desktop.review.choice
-			if choice.mode != .Instance_Reload || choice.active_count != 2 ||
+			if choice.mode != .Instance_Reload || choice.instance != data.desktop.binding ||
+			   choice.next_session != 0 || choice.active_count != 2 ||
 			   choice.active_sessions != ([3]u64{1, 2, 0}) {return {}, false}
 			pick := data.desktop.review.selected
 			digests := app.Desktop_Digests{pick.revision, pick.instance}
 			confirm := key
 			confirm.verb, confirm.target = instances_screen.DESKTOP_AUTHORIZE, data.desktop.preview_id
-			return {confirm, digests}, digests != data.desktop.binding.digests
+			return {confirm, digests, data.desktop.binding}, digests != data.desktop.binding.digests
 		}
 		time.sleep(10*time.Millisecond)
 	}
@@ -435,6 +459,67 @@ desktop_history :: proc(sh: ^shell.Shell, count: int, digests: app.Desktop_Diges
 		time.sleep(10*time.Millisecond)
 	}
 	return false
+}
+
+Pinned_Session :: struct {
+	run: app.Instance_Run,
+	phase: execution.Phase,
+}
+
+desktop_pinned_history :: proc(sh: ^shell.Shell, selected: app.Desktop_Instance, previous: u64,
+	expected: []Pinned_Session) -> bool {
+	start := time.tick_now()
+	for time.tick_since(start) < 8*time.Second {
+		_ = shell.shell_turn({phase = .Live}, sh)
+		if data, ok := app.model_data(&sh.model, INSTANCE_SOURCE, instances_screen.Data); ok &&
+		   data.desktop.binding == selected && data.desktop.generation > previous &&
+		   data.desktop.preview_id == 0 && data.desktop.count == len(expected) {
+			exact := true
+			for want, i in expected {
+				ref, valid := instances_screen.session_reference(&data.desktop, u64(i+1))
+				exact = exact && valid && ref == want.run && data.desktop.history[i].phase == want.phase
+			}
+			if exact {return true}
+		}
+		time.sleep(10*time.Millisecond)
+	}
+	fmt.eprintfln("expected selected revision %d, digests %x / %x and %d pinned sessions after generation %d",
+		selected.revision, selected.digests.revision, selected.digests.instance, len(expected), previous)
+	for want in expected {
+		fmt.eprintfln("expected session %d: %v, revision %d, digests %x / %x", want.run.session, want.phase,
+			want.run.binding.revision, want.run.binding.digests.revision, want.run.binding.digests.instance)
+	}
+	if data, ok := app.model_data(&sh.model, INSTANCE_SOURCE, instances_screen.Data); ok {
+		shot := &data.desktop
+		fmt.eprintfln("Instances generation %d preview %d revision %d digests %x / %x history count %d",
+			shot.generation, shot.preview_id, shot.binding.revision,
+			shot.binding.digests.revision, shot.binding.digests.instance, shot.count)
+		for row in shot.history[:shot.count] {
+			fmt.eprintfln("session %d: %v, revision %d, digests %x / %x",
+				row.session, row.phase, row.revision, row.selected.revision, row.selected.instance)
+		}
+	}
+	return false
+}
+
+desktop_sessions_held :: proc(d: ^kit.Desktop_Session, expected: []jobs.Observation) -> bool {
+	rows := jobs.snapshot(d.table, app.desktop_observe(&d.runtime))
+	for want in expected {
+		found := false
+		for row in rows {
+			found = found || (row.ticket == want.ticket && row.pid == want.pid && row.busy &&
+				!row.reaped && !row.blocked && row.outcome == want.outcome)
+		}
+		if !found {return false}
+	}
+	return true
+}
+
+desktop_job_diagnostics :: proc(d: ^kit.Desktop_Session) {
+	for row, slot in jobs.snapshot(d.table, app.desktop_observe(&d.runtime)) {
+		fmt.eprintfln("slot %d: ticket %d %v %v pid %d busy=%v reaped=%v blocked=%v wait=%d",
+			slot, row.ticket, row.mode, row.outcome.state, row.pid, row.busy, row.reaped, row.blocked, row.wait_status)
+	}
 }
 
 desktop_fixture_start :: proc(d: ^kit.Desktop_Session, key: app.Desktop_Key, number: u64, name: string) -> (jobs.Observation, bool) {
