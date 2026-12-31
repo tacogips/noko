@@ -161,6 +161,9 @@ ees_workflow_load :: proc(
 	if expected != 0 && detail.head.sequence != expected {
 		return .Changed
 	}
+	if detail.content_kind == .Inbound_Worker {
+		return .Refused
+	}
 	plan: fp.Plan
 	diagnostic: fp.Diagnostic
 	if offered != nil {

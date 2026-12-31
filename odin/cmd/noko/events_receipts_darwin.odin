@@ -16,6 +16,7 @@ import fr "../../flowrun"
 import sch "../../eventschedules"
 import hookintake "../../hookintake"
 import runhome "../../runhome"
+import rh "../../runhost"
 
 foreign import ees_system "system:System"
 foreign ees_system {
@@ -511,7 +512,7 @@ ees_done_reason :: proc "contextless" (done: Ees_Done) -> (text, code: string) {
 }
 
 // ran is true when a workflow has already run in this process.
-@(private = "file")
+@(private)
 ees_unsettled :: proc "contextless" (result: Ees_Append, ran: bool) -> Ees_Done {
 	switch result {
 	case .Ok:
@@ -722,6 +723,14 @@ ees_process :: proc(
 	if checked := ees_source_preflight(run, &log, rules, events, envelope, allocator); checked != .Ok {
 		return items, suppressed, checked
 	}
+	reply_head: Ees_Reply_Head
+	defer if reply_head.db_open do _ = rh.inbound_close(&reply_head.store)
+	if reply_open := ees_reply_head(&reply_head, run, allocator); reply_open != .Ok {
+		return items, suppressed, .Memory if guard.failures != 0 else reply_open
+	}
+	if ready := ees_reply_preflight(&reply_head, &log, rules, events, envelope, rendered, guard); ready != .Ok {
+		return items, suppressed, ready
+	}
 	readable := false
 	for rule in rules {
 		if rule.source != envelope.source_id {
@@ -729,14 +738,15 @@ ees_process :: proc(
 		}
 		key := evs.Key{envelope.source_id, envelope.event_id, rule.id}
 		plan := evs.match_and_deduplicate(log.keys[:], key, run.mode, run.opts.read_only)
-		if plan.step == .Duplicate {
+		grant, reply_worker := ees_reply_grant_for(&reply_head, rule)
+		if plan.step == .Duplicate && !reply_worker {
 			append(&items, Ees_Item{log.receipts[log.physical[plan.existing]], true})
 			continue
 		}
 		// A recorded event answers above whatever its size. Every rule carries
 		// the same payload, so it is measured once, before the first record or
 		// effect. A read only server writes nothing and measures nothing.
-		if !readable && (plan.append || plan.step == .Dispatch) {
+		if !readable && (reply_worker || plan.append || plan.step == .Dispatch) {
 			if !ees_payload_readable(events, envelope.payload) {
 				return items, suppressed, .Too_Large
 			}
@@ -755,6 +765,13 @@ ees_process :: proc(
 		}
 		if guard.failures != 0 {
 			return items, suppressed, .Memory
+		}
+		if reply_worker {
+			item, result := ees_reply_dispatch(&reply_head, grant, &log, receipt, guard, matching)
+			if result != .Ok do return items, suppressed, result
+			suppressed = false
+			append(&items, item)
+			continue
 		}
 		launched, ran := false, false
 		if plan.step == .Dispatch {
@@ -804,6 +821,10 @@ ees_process :: proc(
 			return items, suppressed, .Memory
 		}
 		append(&items, Ees_Item{receipt, false})
+	}
+	if reply_head.db_open {
+		reply_head.db_open = false
+		if !rh.inbound_close(&reply_head.store) do return items, suppressed, .Uncertain
 	}
 	return items, suppressed, .Ok
 }
