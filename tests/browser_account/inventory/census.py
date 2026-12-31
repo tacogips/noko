@@ -1,0 +1,1853 @@
+"""Offline comparison of the reviewed synthetic inventories.
+
+The coordinate and offer transcriptions come from join-plan.md and
+census-plan.md. Blob digests establish literal preservation only.
+The incomplete independent comparison cannot publish an Open result.
+"""
+
+from collections import Counter
+from collections.abc import Mapping
+from dataclasses import dataclass
+import hashlib
+import json
+import re
+
+
+@dataclass(frozen=True, slots=True)
+class Version:
+    path: str
+    revision: str
+
+
+@dataclass(frozen=True, slots=True)
+class Site:
+    version: Version
+    path: str
+
+
+@dataclass(frozen=True, slots=True)
+class Span:
+    version: Version
+    first: int
+    last: int
+
+
+@dataclass(frozen=True, slots=True)
+class Use:
+    root: str
+    path: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class Invalid:
+    rule: str
+    family: str | None = None
+    census: int | None = None
+    use: Use | None = None
+    position: int | None = None
+    field: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Case:
+    id: str
+    census: int
+    join: str | int
+
+
+@dataclass(frozen=True, slots=True)
+class Local:
+    case: Case
+    position: int
+    occurrence: int
+    actor: str
+    cut: str
+    pointer: Site
+
+
+@dataclass(frozen=True, slots=True)
+class Offer:
+    use: Use
+    local: Local
+    cut_ref: Site
+    arrival: int
+    release: int
+    input: Site
+    fault: Site
+    offered: str
+    expectation: Site
+    tuple_site: Site
+
+
+@dataclass(frozen=True, slots=True)
+class GapAt:
+    use: Use
+    at: Site
+    position: int | None
+    kind: str
+    obligation: str
+    clause: Span
+    related: tuple[Site, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class Segment:
+    use: Use
+    case: Case
+    parent: str | None
+    setup: tuple[Site, ...]
+    before: Site
+    steps: tuple[Offer, ...]
+    after: Site
+    cleanup: tuple[Site, ...]
+    followup: tuple[Site, ...]
+    deficits: tuple[Site, ...]
+    gaps: tuple[GapAt, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class World:
+    root: Case
+    segments: tuple[Segment, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class Chronology:
+    use: Use
+    authority: Span
+    previous_after: Site
+    next_before: Site
+    next_after: Site
+
+
+class _Mismatch(Exception):
+    def __init__(self, diagnostic):
+        self.diagnostic = diagnostic
+
+
+def _need(condition, rule, family=None, census=None, *, use=None, position=None, field=None):
+    if not condition:
+        raise _Mismatch(Invalid(rule, family, census, use, position, field))
+
+
+def _same(actual, expected):
+    if type(actual) is not type(expected):
+        return False
+    if type(expected) is list:
+        return len(actual) == len(expected) and all(map(_same, actual, expected))
+    if type(expected) is dict:
+        return actual.keys() == expected.keys() and all(
+            _same(actual[key], value) for key, value in expected.items()
+        )
+    return actual == expected
+
+
+def _object(pairs):
+    obj = {}
+    for key, value in pairs:
+        _need(key not in obj, "duplicateKey")
+        obj[key] = value
+    return obj
+
+
+def _invalid_number(_):
+    raise _Mismatch(Invalid("number"))
+
+
+def _integer(text):
+    _need(text != "-0" and len(text) <= 20, "number")
+    value = int(text)
+    _need(-(1 << 63) <= value < 1 << 64, "number")
+    return value
+
+
+def _decode(raw):
+    _need(not raw.startswith(b"\xef\xbb\xbf"), "encoding")
+    try:
+        value = json.loads(raw.decode("utf-8"), object_pairs_hook=_object,
+                           parse_float=_invalid_number, parse_constant=_invalid_number,
+                           parse_int=_integer)
+    except (UnicodeError, ValueError, RecursionError):
+        raise _Mismatch(Invalid("encoding")) from None
+    _need(type(value) is dict, "object")
+    return value
+
+
+_INVENTORY = "tests/browser_account/inventory/"
+_ASSEMBLY = "a3743d4264d65d1bdaa0aceb4a611fb6aadc4845"
+_JOIN_PLAN = "7c352aa5bfba89abb93ad3da3be8ca7808ece2ed"
+_FIRST_LEDGER = "356139ad0b34d6d576c69df296697aaa40feac07"
+_DESIGN = "9c8f5f00006f7e464a7f445791f8ed70de4cbead"
+_MODEL_CONTRACT = "20ef07e9ccac74de82dfcdc6e65d9644f60dfafc"
+_EXTERNAL = "5d98f8db15e485a00d0f931cb54e6be8167022d0"
+_DIRECTED = "1ec4e094a202a0b5905b5387f5df1088056732b1"
+_MODELS = "67743bcffc47b660cb89defb8fb480fa2938030e"
+_CASES = Version(_INVENTORY + "cases.json", _ASSEMBLY)
+_JOINS = Version(_INVENTORY + "joins.json", _FIRST_LEDGER)
+_PLAN = Version(_INVENTORY + "join-plan.md", _JOIN_PLAN)
+_CENSUS_PLAN = Version(_INVENTORY + "census-plan.md", _DESIGN)
+_ADVERSARIAL = Version(_INVENTORY + "adversarial.json", _DIRECTED)
+_MODEL_LAYOUT = Version(_INVENTORY + "models.json", "754fd57cd8c028a9769308f3c1349f7dd767082f")
+
+# Ordered separately from the ledger candidate. Digests are literal
+# preservation pins. Accurate line bounds alone do not establish authority.
+_M = "docs/migration/browser-ceremony-models.md"
+_SSN = "docs/migration/browser-account-session.md"
+_R = "tests/browser_account/proofs/binding/remaining.md"
+_M_HASH = "3052fed65939c39aa8a612f9c4a3ffb7f1d2c0153c24f7be7ccbfbc9fea1fdfa"
+_SSN_HASH = "30e5e3c53073290479468a824ac088fb637aa04808f46cba8db4c7cb2c10a375"
+_R_HASH = "27736f2943e117d5d513c7c75c426d69a8edb847c7579c8258e2810c27b6bc74"
+_SOURCE_PINS = (
+    (_PLAN, 31888, "3e27e3c9d9bb8a8a5bceb92e07692325b1e11d523f0c3895aa0e5708f9f15647"),
+    (Version(_INVENTORY + "external-cases.md", _EXTERNAL), 32209, "4b350bed30cfc85a0702f3e06b1250246d6c8a852f8b91d92a171bf47aec6a10"),
+    (Version(_INVENTORY + "cases-assembly.md", _ASSEMBLY), 3436, "1b3b8b84693af7f299cac398872f39d4a50ea753c3c0d4057a82ca70a9375479"),
+    (_CASES, 62323604, "0f7cace884c548e18e74a52c4079fe81e35804973211cabc7a93ef8d6241fde7"),
+    (Version(_INVENTORY + "ceremony-coverage.md", _ASSEMBLY), 4231, "203b39d44bd9db7be34fc62e14c4973af90e2746d8606875bcdcb0b93ea9b4bd"),
+    (Version(_INVENTORY + "head-coverage.md", _ASSEMBLY), 6542, "cb55a5e6abbcf2cb3e7a1e20a1446d189245784ea4090dcb9fc19c7aadd05575"),
+    (Version(_INVENTORY + "publication-coverage.md", _ASSEMBLY), 7904, "2a612ef19ce41ac610afbc330bc6167641b4ec3f9352d64ab26a7ceafadbedcd"),
+    (Version(_INVENTORY + "custody-coverage.md", _ASSEMBLY), 6816, "a336ceb948927f1c09655660e2063a3f81b964cef69eb38c8218d1a315d20e73"),
+    (Version(_INVENTORY + "installed-coverage.md", _ASSEMBLY), 6167, "48968c7f511492f30c0fc68be14bd1b7e0764c163f6766433019af522b73aed1"),
+    (Version(_M, _MODEL_CONTRACT), 53827, _M_HASH),
+    (Version(_SSN, _MODEL_CONTRACT), 54568, _SSN_HASH),
+    (Version(_R, "28a7aa87208671009ec8409b1861b78dec0a3087"), 17358, "b1cd1ab9301415521874738aa7950541cb0c3e6b336f66740c7ef2ff0d22e5d9"),
+    (Version(_R, _MODEL_CONTRACT), 16231, _R_HASH),
+    (Version("docs/migration/noko-legacy-web-auth-accounts.md", _MODEL_CONTRACT), 23071, "57224e067388fe51e9066f41d6bbd283d221b555a5ea2c648492231bbbf95e84"),
+    (Version(_M, "134dd9db8a4475312fec6e4c3741eff6343e95bf"), 53827, _M_HASH),
+    (Version(_R, "89e3cfd090c715e60a495d0e67a61cd11593f548"), 16231, _R_HASH),
+    (Version(_SSN, "d0667b12f6e8c1de6444e03f3dbf3f9fbb42b5"), 54568, _SSN_HASH),
+    (Version(_M, _EXTERNAL), 53827, _M_HASH),
+    (Version(_R, _EXTERNAL), 16231, _R_HASH),
+    (Version(_SSN, _EXTERNAL), 54568, _SSN_HASH),
+    (_MODEL_LAYOUT, 230146, "8c314c0c385a1b0d509c0b98573f8e8dc61be13cf4fbcc3f5d75585ffa386f89"),
+    (_ADVERSARIAL, 863949, "077845d3cf7d7b6182115d3f67b7957b4c9d99947131b7250973c15da405a0b2"),
+    (Version(_INVENTORY + "selector-witnesses.md", _DIRECTED), 16648, "ec8a9eb3b9ff55f2f1db89a796bd60a3d06e8ddbf002483112789b43ffa5b18b"),
+    (Version(_INVENTORY + "view-witnesses.md", _DIRECTED), 15650, "71591a4b705168fd09f7cb698d218777c626b7576202300cb6d7ee73b29c489e"),
+    (Version(_INVENTORY + "binding-witnesses.md", "f8675518f2bc272bb87e70d775973a7c18b7901f"), 23300, "75d8ecb89977cfbf40871ed872ed4cbc72ee9eaa4beb7e9d3c2a9604fbe8bebb"),
+    (Version(_INVENTORY + "handoff-witnesses.md", _DIRECTED), 14095, "a8f8e3ed511e58120bebb4b8596f345b33532b5ca2d65b0409272aedc9f907ad"),
+    (Version(_INVENTORY + "publication-witnesses.md", _DIRECTED), 15230, "edbb1aa05e9228c91bac58257887ef171fc8bc5288479db6bf05774fdc4aff95"),
+    (Version("odin/localweb/account_selector.qnt", _MODELS), 53743, "11fade1551c2ab6374012b7998bc028163be8891bab80c459960ec6a851a2846"),
+    (Version("odin/localweb/account_predicates.qnt", _MODELS), 919, "8c1a2f894dc0a32a9a78c837d702b9060af1fec292398e6e6b76f3d12c33f6fa"),
+    (Version("odin/localweb/account_view.qnt", _MODELS), 32121, "e4240a53e26c8d516836bfb44d4955f010dd9564888673a37594dea6ac503809"),
+    (Version("odin/webauth/account_binding.qnt", _MODELS), 69356, "6cb7a4d89a15a09b356968b693e62fc6e24b0e3999e49d83f5497206d51ebba9"),
+    (Version("odin/webauth/account_handoff.qnt", _MODELS), 34528, "54b49834601884d388c5662c7d697e8d6e5151b342c7fb40f638f841677378"),
+    (Version("odin/webauth/account_publication.qnt", _MODELS), 47760, "dcd7071918bbb04eb4ef79cbbb087bf20ffcc662d88aae16caeb1479ba4538bc"),
+)
+_PINS = _SOURCE_PINS + (
+    (_JOINS, 92909, "ac05ad07ab09698ba138bc39db330a97387930eff76329b9bacffc37c5a02c05"),
+)
+
+# Assembly section order, row counts, authoring revisions and hashes.
+_FAMILIES = (
+    ("ceremony_matrix", 1476, "ddd2e549d47040a7c18e8c47094105449eae0114",
+     "2e6a2c9f6bea8bc7da67933f2915eb8cccc2365359b6f9c449ac620185e20222",
+     "40063112c087a55a9afa3a50380257c4df4939533e8063214d899a7966e504fe"),
+    ("custody_matrix", 4331, "e226f0d55dd8c0e38c703385c6ef8cc8bd861881",
+     "0c1c51ac00c05b09644a1beacddc1d3eb02a219f19eafa55904c7ef9afe4dc08",
+     "43aa0a47d1a3566b5d2f21c705893db744a66b9a5f2dccd6187007a0a618e4b1"),
+    ("head_matrix", 4462, "c3de3c9babfaa2dd1116a2885e5f1883edfca371",
+     "a92d9f85218c2e7ec388ba0f305df6565577b51a9e7f9c5c7f544f1ef2bdbea5",
+     "e167a1026623a013b91040d16d932f39a51706d013163417fc8f34e5bfd4d9ca"),
+    ("installed_matrix", 850, "751431dc2a343c3a1b1400f2315e6ba6b330dbd5",
+     "e8014433381bb93eb78c800b95ea498573f2b532d2cc855b17575bce810d58a5",
+     "f861fdc633969320fb10811f60df3d069398ed04b334125d8e64cfa379ef3d7d"),
+    ("publication_matrix", 49094, "e18038b6832cc309344467714d667e224fc96f71",
+     "190724c87de6ffe89f525878850709ed173a4382e2944173acae4f67de18a935",
+     "d72daa9f661b6c6dafa4d056f365060b0271f632f90161b4d0df90f02e88d39e"),
+)
+_CEREMONY, _CUSTODY, _HEAD, _INSTALLED, _PUBLICATION = (row[0] for row in _FAMILIES)
+_CASE_COLUMNS = "id refs fixture setup route factors steps before after cleanup followup links".split()
+_STEP_COLUMNS = (
+    "actor cut arrivalOrdinal releaseOrdinal inputRef faultLabel faultOccurrence offered expectationRef"
+).split()
+_ENCODER = json.JSONEncoder(ensure_ascii=True, sort_keys=True, separators=(",", ":"),
+                            allow_nan=False)
+_ATOM = re.compile(r"[A-Za-z0-9_]+")
+_INDEX = re.compile(r"0|[1-9][0-9]{0,9}")
+
+
+def _read_pins(blobs):
+    _need(isinstance(blobs, Mapping), "blobMap")
+    _need(len(blobs) == len(_PINS), "blobMembership")
+    raw = {}
+    digests = {}
+    for position, (version, size, digest) in enumerate(_PINS):
+        _need(version in blobs, "missingBlob", position=position)
+        data = blobs[version]
+        _need(type(data) is bytes and len(data) == size, "blobSize", position=position)
+        # A path can refer to identical bytes at distinct reviewed revisions.
+        previous = digests.get(digest)
+        if previous is None:
+            _need(hashlib.sha256(data).hexdigest() == digest, "blobDigest", position=position)
+            digests[digest] = data
+        else:
+            _need(data == previous, "blobDigest", position=position)
+        raw[version] = data
+    return raw
+
+
+class _Canonical:
+    def __init__(self, raw):
+        self.raw = raw
+        self.offset = 0
+
+    def take(self, fragment):
+        end = self.offset + len(fragment)
+        _need(self.raw.startswith(fragment, self.offset), "canonicalBytes")
+        self.offset = end
+
+    def finish(self):
+        self.take(b"\n")
+        _need(self.offset == len(self.raw), "canonicalBytes")
+
+
+def _canonical_cases(value, raw):
+    _need(tuple(value) == tuple(spec[0] for spec in _FAMILIES), "families")
+    comparison = _Canonical(raw)
+    comparison.take(b"{")
+    for position, (family, _, _, digest, _) in enumerate(_FAMILIES):
+        if position:
+            comparison.take(b",")
+        start = (_ENCODER.encode(family) + ":").encode("ascii")
+        section_hash = hashlib.sha256(b"{" + start)
+        comparison.take(start)
+        for piece in _ENCODER.iterencode(value[family]):
+            fragment = piece.encode("ascii")
+            comparison.take(fragment)
+            section_hash.update(fragment)
+        section_hash.update(b"}\n")
+        _need(section_hash.hexdigest() == digest, "sectionDigest", family)
+    comparison.take(b"}")
+    comparison.finish()
+
+
+def _canonical_ledger(value, raw):
+    comparison = _Canonical(raw)
+    for piece in _ENCODER.iterencode(value):
+        comparison.take(piece.encode("ascii"))
+    comparison.finish()
+
+
+def _at(rows, index, rule, family=None, census=None, *, field=None):
+    _need(type(rows) is list and type(index) is int and 0 <= index < len(rows),
+          rule, family, census, field=field)
+    return rows[index]
+
+
+def _pointer(root, pointer):
+    """Resolve one RFC6901 pointer after selecting the pinned source."""
+    _need(type(pointer) is str and (pointer == "" or pointer.startswith("/")), "pointer")
+    if pointer == "":
+        return root
+    for token in pointer[1:].split("/"):
+        _need(re.search(r"~(?![01])", token) is None, "pointerEscape")
+        key = token.replace("~1", "/").replace("~0", "~")
+        if type(root) is list:
+            _need(_INDEX.fullmatch(key) is not None, "pointerIndex")
+            root = _at(root, int(key), "pointerIndex")
+        else:
+            _need(type(root) is dict and key in root, "pointerKey")
+            root = root[key]
+    return root
+
+
+def _publication_rows(section):
+    shards = section["cases"]
+    joins = section["joins"]
+    tables = section["tables"]
+    axes = section["axes"]
+    index = []
+    link_ids = set()
+    _need(type(joins) is list and len(joins) == 49094, "publicationLinks", _PUBLICATION)
+    for route, events in shards.items():
+        for event, rows in events.items():
+            if event in axes["operationPlans"]:
+                _need(route in axes["operationPlans"][event], "publicationShard", _PUBLICATION)
+                steps = tables["operationSteps"]
+                expectations = tables["operationExpectations"]
+            else:
+                if event in axes["events"]:
+                    allowed = route in axes["events"][event][1]
+                elif event.startswith("absence-"):
+                    allowed = route in ("signedOut", "logoutAck") and event in (
+                        "absence-clean", "absence-deadlineEqual", "absence-ownerLoss",
+                        "absence-releaseFailure",
+                    )
+                else:
+                    allowed = route in _ROUTE and re.fullmatch(
+                        r"receipt-(?:cancelled|delayed|lost|truncated|validated)-(?:clean|releaseFailure)",
+                        event,
+                    ) is not None
+                _need(allowed, "publicationShard", _PUBLICATION)
+                steps = tables["steps"]
+                expectations = section["expectations"]
+            for physical, row in enumerate(rows):
+                _need(type(row) is list and len(row) == len(_CASE_COLUMNS),
+                      "rowColumns", _PUBLICATION, physical)
+                case_id = row[0]
+                _need(type(case_id) is str, "rowId", _PUBLICATION, physical)
+                prefix, *encoded = case_id.split("/")
+                _need(prefix == _PUBLICATION and len(encoded) >= 3
+                      and all(_ATOM.fullmatch(atom) for atom in encoded),
+                      "publicationCoordinate", _PUBLICATION, physical)
+                coord = tuple(atom.replace("_", "-") for atom in encoded)
+                _need(coord[:2] == (route, event), "publicationShard", _PUBLICATION, physical)
+                link = row[11]
+                record = _at(joins, link, "publicationLink", _PUBLICATION, physical)
+                _need(link not in link_ids and _same(record["setupRef"], row[3])
+                      and _same(record["stepRef"], row[6]), "publicationLink",
+                      _PUBLICATION, physical)
+                link_ids.add(link)
+                step = _at(steps, row[6], "publicationSteps", _PUBLICATION, physical)
+                _at(expectations, step[-1], "publicationExpectation", _PUBLICATION, physical)
+                _need(len(index) < 49094, "rowCount", _PUBLICATION, physical)
+                index.append((coord, row, route, event, physical))
+    _need(len(link_ids) == 49094, "publicationLinks", _PUBLICATION)
+    index.sort(key=lambda item: item[0])
+    return index
+
+
+def _parent_census(cases):
+    """Walk every materialized row before selecting the joined ceremony rows."""
+    _need(tuple(cases) == tuple(spec[0] for spec in _FAMILIES), "families")
+    ceremony, custody, head, installed, publication = (cases[spec[0]] for spec in _FAMILIES)
+    publication_index = _publication_rows(publication)
+    layouts = (
+        (ceremony["cases"], ceremony["tables"]["caseColumns"], "orderedIds"),
+        (custody["cases"], custody["columns"]["cases"], "orderedIds"),
+        (head["cases"]["rows"], head["cases"]["columns"], "ordered_ids"),
+        (installed["cases"], installed["columns"]["case"], "orderedIDs"),
+        ([item[1] for item in publication_index], publication["caseColumns"], "orderedIds"),
+    )
+    seen = set()
+    for (family, size, _, _, digest), (rows, columns, coverage_key) in zip(_FAMILIES, layouts):
+        _need(_same(columns, _CASE_COLUMNS), "caseColumns", family)
+        _need(type(rows) is list and len(rows) == size, "rowCount", family)
+        coverage = cases[family]["coverage"][coverage_key]
+        _need(type(coverage) is list and len(coverage) == size, "coverageCount", family)
+        ids_hash = hashlib.sha256()
+        for census, row in enumerate(rows):
+            _need(type(row) is list and len(row) == len(_CASE_COLUMNS), "rowColumns", family, census)
+            case_id = row[0]
+            _need(type(case_id) is str and case_id.isascii() and case_id.isprintable()
+                  and case_id.startswith(family + "/"), "rowId", family, census)
+            _need(case_id not in seen, "duplicateId", family, census)
+            _need(_same(coverage[census], case_id), "coverageId", family, census)
+            seen.add(case_id)
+            if family == _INSTALLED:
+                ids_hash.update(b"[" if census == 0 else b",")
+                ids_hash.update(_ENCODER.encode(case_id).encode("ascii"))
+            else:
+                ids_hash.update(case_id.encode("ascii") + b"\n")
+        if family == _INSTALLED:
+            ids_hash.update(b"]\n")
+        _need(ids_hash.hexdigest() == digest, "idDigest", family)
+    _need(len(seen) == 60213, "totalCases")
+    _need(len(custody["joins"]) == 430, "custodyJoins", _CUSTODY)
+    allocation = custody["openItems"]["allocation"]
+    _need(len(allocation["frontiers"]) == 51 and _same(allocation["credit"], 0),
+          "allocationFrontiers", _CUSTODY)
+    _need(len(installed["joins"]) == 46, "installedJoins", _INSTALLED)
+    wire_ids = {"installed_matrix/" + name for name in ("wireClean", "wireScriptByte", "wireStyleByte")}
+    _need(wire_ids <= seen, "wireControls", _INSTALLED)
+    return publication_index
+
+
+_ALGORITHMS = ("ES256", "Ed25519")
+_KINDS = ("register", "login")
+_SUFFIXES = (
+    "complete", "firstLoss", "resumedLoss", "receiptLost", "receiptTruncated",
+    "receiptDelayed", "receiptCancelled", "releaseFailedFull",
+    "firstLossCleanupRetry", "resumedLossCleanupRetry",
+)
+_CELLS = (
+    ("ES256", "register", 1130), ("ES256", "login", 1188),
+    ("Ed25519", "register", 1246), ("Ed25519", "login", 1304),
+)
+_REFS = (
+    "membership externalRows commonVocabulary acceptance commit wire publication intent lifecycle joins joins"
+).split()
+_FORBID = (
+    "seededStagedFrame missingProducer duplicateConsumption mismatchedTuple reorderedEffect "
+    "unexplainedStutter refusalBeforeIntendedCut inferringReceiptFromServerOrReverse"
+).split()
+_LINK_ORDER = "SHBPV"
+_GROUP_ORDER = "SVBHP"
+_ROUTE = {
+    "registerOptions": ("POST", "register/options"),
+    "loginOptions": ("POST", "login/options"),
+    "enrollFinish": ("POST", "register/finish"),
+    "loginFinish": ("POST", "login/finish"),
+    "mappedStatus": ("GET", "status"),
+    "signedOut": ("GET", "status"),
+    "logoutAck": ("POST", "logout"),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class _Coordinate:
+    census: int
+    algorithm: str
+    kind: str
+    route: str
+    variant: str
+    suffix: str
+    parent: int | None
+
+    @property
+    def factors(self):
+        return [self.algorithm, self.kind, self.route, self.variant, self.suffix]
+
+    @property
+    def case(self):
+        case_id = "/".join((_CEREMONY, "joined", *self.factors))
+        join_id = "/".join(("join", _CEREMONY, self.route, self.algorithm, self.kind,
+                            self.variant, self.suffix))
+        return Case(case_id, self.census, join_id)
+
+    @property
+    def options(self):
+        return self.route in ("registerOptions", "loginOptions")
+
+    @property
+    def finish(self):
+        return self.route in ("enrollFinish", "loginFinish")
+
+    @property
+    def retry(self):
+        return self.suffix in _SUFFIXES[8:]
+
+    @property
+    def first_loss(self):
+        return self.suffix in ("firstLoss", "firstLossCleanupRetry")
+
+    @property
+    def resumed_loss(self):
+        return self.suffix in ("resumedLoss", "resumedLossCleanupRetry")
+
+    @property
+    def release_failed(self):
+        return self.suffix == "releaseFailedFull"
+
+    @property
+    def aborted(self):
+        return self.first_loss or self.resumed_loss or self.release_failed
+
+
+def _coordinates():
+    for algorithm, kind, start in _CELLS:
+        options = kind + "Options"
+        finish = "enrollFinish" if kind == "register" else "loginFinish"
+        groups = (
+            (0, options, "new", None),
+            (8, finish, "new", start),
+            (18, "mappedStatus", "mapped", start + 8),
+            (26, "signedOut", "unmapped", None),
+            (34, "signedOut", "absent", None),
+            (42, "logoutAck", "mapped", start + 8),
+            (50, "logoutAck", "absent", None),
+        )
+        for offset, route, variant, parent in groups:
+            for i, suffix in enumerate(_SUFFIXES if offset == 8 else _SUFFIXES[:8]):
+                yield _Coordinate(start + offset + i, algorithm, kind, route, variant, suffix, parent)
+
+
+def _open(reason):
+    return {"open": reason}
+
+
+def _na(reason):
+    return {"inapplicable": {"clause": "joins", "reason": reason}}
+
+
+def _variant(c):
+    ceremony = c.finish or c.options
+    bound = c.finish or c.variant == "mapped"
+    if c.first_loss:
+        offset = {"acceptedProtectedBytes": 0, "interval": [0, 0]}
+    elif c.resumed_loss:
+        offset = {"acceptedEnd": 1, "extent": "unchangedHeaderPrefix"}
+    else:
+        offset = {"acceptedEnd": _open("wireAndDom"), "extent": "full"}
+    ticket = "Status"
+    if c.options:
+        ticket = "Options"
+    elif c.finish:
+        ticket = "Finish"
+    elif c.route == "logoutAck":
+        ticket = "Logout"
+    session_end = "29900000000002" if bound else _na("No session deadline")
+    hash_id = "hashA" if bound else _na("No session hash")
+    if c.variant == "unmapped":
+        session_end = _open("joinedProjections")
+        hash_id = "hashOld"
+    return {
+        "attemptOrdinals": [1, 2] if c.resumed_loss else [1],
+        "ceremonyDeadlineNs": "1400000000000" if ceremony else _na("No ceremony deadline"),
+        "ceremonyID": "A" if ceremony else _na("No ceremony for this route"),
+        "challenge": "challengeA" if ceremony else _na("No challenge for this route"),
+        "connectionIndex": 0,
+        "credential": "K" if bound else _na("No bound credential"),
+        "frameID": "frame" + c.route,
+        "generation": "1",
+        "hash": hash_id,
+        "incarnation": "ownerA",
+        "intent": "intentA",
+        "invitationDeadlineNs": ("1900000000000" if ceremony and c.kind == "register"
+                                 else _na("No invitation deadline")),
+        "kind": c.kind if ceremony else _na("No finish kind at this cut"),
+        "offset": offset,
+        "receiptOrdinal": 1,
+        "requestTicket": "ticket" + ticket,
+        "route": c.route,
+        "sessionDeadlineNs": session_end,
+        "slotIdentity": "1" if bound else _na("No active or provisional slot"),
+        "subject": "U" if bound or c.route == "registerOptions" else _na("No bound subject"),
+    }
+
+
+# Ordered segments from join-plan 152–191, with the stated synthetic offers.
+_START = (
+    ("S", "launch", "empty"), ("V", "request", "intentA"), ("S", "head", "admitted"),
+    ("S", "frame", "complete"), ("H", "loan", "exactTuple"), ("B", "consumeLoan", "once"),
+)
+_FINISH = (
+    ("B", "take", "consumed"), ("B", "verify", "exactSubject"),
+    ("B", "proposeCommit", "once"), ("P", "credentialCommit", "fenced"),
+    ("B", "consumeCommitResult", "once"), ("B", "reserve", "slotAndCleanupCredit"),
+    ("B", "proposeInsert", "once"), ("P", "insert", "hashA"),
+    ("B", "consumeInsertResult", "once"),
+)
+_RESUME = (
+    ("P", "first", "partialHeaderOffset1"), ("P", "firstRelease", "successPending"),
+    ("H", "handbackPending", "matching"), ("H", "continuationLoan", "matching"),
+    ("P", "resumed", "refuseAfterLoss"),
+)
+_RETRY = (
+    ("B", "queueDeletion", "hashA"), ("B", "refuseFurtherIssue", "debt"),
+    ("P", "cleanupRetry", "deleteHashA"), ("B", "consumeCleanupResult", "once"),
+)
+_RECEIPTS = {
+    "receiptLost": "lost", "receiptTruncated": "truncated",
+    "receiptDelayed": "delayed", "receiptCancelled": "cancelled",
+}
+
+
+def _offers(c):
+    yield from _START
+    if c.options:
+        yield ("B", "options", "pendingA")
+    elif c.finish:
+        yield from _FINISH
+    elif c.route == "logoutAck":
+        yield ("B", "retire", "absent" if c.variant == "absent" else "hashA")
+        yield ("P", "delete", "confirmedAbsence" if c.variant == "absent" else "confirmed")
+        yield ("B", "consumeDeleteResult", "once")
+    else:
+        yield ("B", "status", "exactSession" if c.variant == "mapped" else c.variant)
+    yield ("P", "stage", "ownedFrame")
+    if c.first_loss:
+        yield ("P", "first", "refuseAfterLoss")
+    elif c.resumed_loss:
+        yield from _RESUME
+    else:
+        yield ("P", "first", "fullBytes")
+        yield ("P", "release", "failure" if c.release_failed else "success")
+    yield ("B", "settlePublish", "Aborted" if c.aborted else "Complete")
+    if c.aborted and c.options:
+        yield ("B", "cancelOptions", "A")
+    if c.aborted and c.finish:
+        yield ("B", "retire", "hashA")
+        yield ("P", "delete", "busy" if c.retry else "confirmed")
+        if c.retry:
+            yield from _RETRY
+    yield ("H", "handback", "matching")
+    yield ("B", "cleanup", "wipeAndRelease")
+    if c.suffix == "receiptCancelled":
+        yield ("V", "invalidate", "intentA")
+    receipt = "lost" if c.first_loss or c.resumed_loss else _RECEIPTS.get(c.suffix, "validated")
+    yield ("V", "receipt", receipt)
+    if c.release_failed:
+        yield ("V", "subsequentRefusal", "clearsUnusableState")
+
+
+def _ceremony_axes(section, coordinates):
+    axes = section["axes"]
+    rows = section["cases"]
+    joined = section["joins"]
+    _need(_same(axes["algorithm"], list(_ALGORITHMS)) and _same(axes["kind"], list(_KINDS)),
+          "axisOrder", _CEREMONY)
+    _need(_same(axes["tuplePrefixColumns"], ["algorithm", "kind"]), "axisColumns", _CEREMONY)
+    blocks = axes["blockOrder"]
+    leaves = axes["cellLeafTuplesByBlock"]
+    _need(type(blocks) is list and len(blocks) == len(set(blocks)) == 35
+          and set(blocks) == leaves.keys() == axes["leafColumns"].keys(),
+          "axisBlocks", _CEREMONY)
+    census = 0
+    count_by_block = Counter()
+    for block in blocks:
+        _need(type(block) is str and block.isascii(), "axisBlock", _CEREMONY, census)
+        for algorithm in _ALGORITHMS:
+            for kind in _KINDS:
+                cell = leaves[block][algorithm][kind]
+                _need(type(cell) is list and len(cell) <= 1476, "axisCell", _CEREMONY, census)
+                for leaf in cell:
+                    _need(type(leaf) is list and len(leaf) == len(axes["leafColumns"][block])
+                          and all(type(atom) is str and atom.isascii() and atom.isprintable()
+                                  for atom in leaf), "axisLeaf", _CEREMONY, census)
+                    row = _at(rows, census, "axisCensus", _CEREMONY, census)
+                    expected_id = "/".join((_CEREMONY, block, algorithm, kind, *leaf))
+                    _need(_same(row[0], expected_id), "axisId", _CEREMONY, census)
+                    _need((block == "joined") == (census in coordinates), "rootMembership",
+                          _CEREMONY, census)
+                    if census in coordinates:
+                        _need(_same(row[0], coordinates[census].case.id),
+                              "joinedCaseId", _CEREMONY, census)
+                    else:
+                        _need(_same(row[11], _na(
+                            "Local cut diagnostic; joined delivery obligation has a separate named history"
+                        )), "extraCaseLink", _CEREMONY, census)
+                    count_by_block[block] += 1
+                    census += 1
+    _need(census == 1476 and _same(section["coverage"]["countByBlock"], dict(count_by_block)),
+          "axisCensus", _CEREMONY, census)
+    _need(type(joined) is dict and joined.keys() == {c.case.join for c in coordinates.values()},
+          "joinMembership", _CEREMONY)
+
+
+def _entry(section, table, name, size, ref, census):
+    _need(type(table) is dict and table.keys() == {"entries", "indexByCase", "table"}
+          and _same(table["table"], name), "tableTag", _CEREMONY, census, field=name)
+    choices = table["indexByCase"]
+    values = table["entries"]
+    _need(type(choices) is list and len(choices) == len(section["cases"]) == 1476
+          and type(values) is list and len(values) == size, "tableCount",
+          _CEREMONY, census, field=name)
+    index = _at(choices, ref, "casePosition", _CEREMONY, census, field=name)
+    return index, _at(values, index, "entryIndex", _CEREMONY, census, field=name)
+
+
+def _case_site(pointer):
+    return Site(_CASES, "/" + _CEREMONY + pointer)
+
+
+def _snapshot(sections, row, position, side, census):
+    ref = row[position]
+    _need(_same(ref, [census, side]), "snapshotSide", _CEREMONY, census, field=side)
+    index, pair = _entry(sections, sections["tables"]["snapshots"], "snapshots", 30,
+                         ref[0], census)
+    _need(type(pair) is dict and pair.keys() == {"before", "after"},
+          "snapshotPair", _CEREMONY, census, field=side)
+    _need(type(pair[side]) is dict and pair[side].keys() == {"tracked", "fullDurableAndVolatile"}
+          and type(pair[side]["tracked"]) is dict
+          and _same(pair[side]["fullDurableAndVolatile"], _open("reachability")),
+          "snapshotOpen", _CEREMONY, census, field=side)
+    return _case_site(f"/tables/snapshots/entries/{index}/{side}")
+
+
+def _check_offers(c, steps, refs, use, step_index, input_site, expectation_site):
+    expected = tuple(_offers(c))
+    case = c.case
+    n = c.census
+    counts = Counter()
+    materialized = []
+    _need(type(steps) is list and type(refs) is list, "offerShape", _CEREMONY, n, use=use)
+    for i, (actor, cut, offered) in enumerate(expected):
+        _need(i < len(steps), "missingOffer", _CEREMONY, n, use=use, position=i)
+        actual = steps[i]
+        _need(type(actual) is list and len(actual) == len(_STEP_COLUMNS), "offerColumns",
+              _CEREMONY, n, use=use, position=i)
+        expectation = n if i == len(expected) - 1 else _open("reachability")
+        expected_row = [actor, cut, i, i, n, "joinedHistory",
+                        _open("productionAnchors"), offered, expectation]
+        for name, actual_value, expected_value in zip(_STEP_COLUMNS, actual, expected_row):
+            _need(_same(actual_value, expected_value), "offerField",
+                  _CEREMONY, n, use=use, position=i, field=name)
+        _need(i < len(refs) and _same(refs[i], [actor, cut, i, case.join + "/" + actor + "/" + cut]),
+              "cutRef", _CEREMONY, n, use=use, position=i)
+        step = f"/tables/stepRows/entries/{step_index}/{i}"
+        local = Local(case, i, counts[actor, cut], actor, cut, _case_site(step))
+        materialized.append(Offer(
+            use, local, _case_site(f"/joins/{case.join.replace('/', '~1')}/cutRefs/{i}"),
+            i, i, input_site, _case_site(step + "/6"), offered,
+            expectation_site if type(expectation) is int else _case_site(step + "/8"),
+            Site(input_site.version, input_site.path + "/variant"),
+        ))
+        counts[actor, cut] += 1
+    _need(len(steps) == len(refs) == len(expected), "extraOffer", _CEREMONY,
+          n, use=use, position=len(expected))
+    return tuple(materialized)
+
+
+def _local_gaps(c, use, offers, setup_sites, before, after, followup_sites):
+    """Place named obligations beside local offers that omit required events."""
+    gaps = []
+
+    def add(kind, name, site, span, position=None, related=()):
+        gaps.append(GapAt(use, site, position, kind, name, Span(_PLAN, *span), related))
+
+    add("Unresolved", "reachablePreparation", setup_sites[0], (143, 152),
+        related=(before,))
+    add("MissingHook", "documentDeliveryAndScrub", offers[1].local.pointer, (205, 206), 1)
+    for offer in offers:
+        actor, cut, value = offer.local.actor, offer.local.cut, offer.offered
+        site = offer.local.pointer
+        position = offer.local.position
+        if (actor, cut) == ("H", "loan"):
+            add("MissingHook", "parkSubmitTakeAndRealLease", site, (298, 304), position)
+        elif (actor, cut) == ("B", "consumeLoan"):
+            add("MissingExample", "uniqueLoanConsumption", site, (298, 304), position)
+        elif value == "refuseAfterLoss":
+            add("MissingHook", "winningLossAndUnwind", site, (344, 356), position)
+        elif (actor, cut) == ("H", "continuationLoan"):
+            add("MissingHook", "pendingConsumptionCollectionPollAndFreshLoan", site,
+                (344, 356), position)
+        elif (actor, cut) == ("H", "handback"):
+            add("MissingHook", "matchingCollectionAndCreditRelease", site, (306, 316), position)
+            add("Unresolved", "distinctFinalSettlementAfterCollection", site, (186, 191), position)
+        elif (actor, cut) == ("P", "cleanupRetry"):
+            add("Incompatible", "retryOwnerAndDifferentPartnerOrder", site, (359, 377), position)
+        elif (actor, cut) == ("V", "receipt"):
+            add("MissingHook", "independentReceiptAndCurrentCallback", site, (379, 396), position)
+        elif (actor, cut) == ("V", "subsequentRefusal"):
+            add("MissingHook", "independentRefusalProducer", site, (379, 396), position)
+    if c.variant == "unmapped":
+        add("Unspecified", "hashOldProvenance", offers[6].tuple_site, (325, 331), 6)
+    if c.parent is not None:
+        add("Unresolved", "predecessorOverlapAndNewRequest", offers[0].local.pointer,
+            (137, 150), 0, (before,))
+    add("Unresolved", "healthyControlAfterCleanup", followup_sites[0], (306, 316), related=(after,))
+    return tuple(gaps)
+
+
+_OPTIONS_SETUP = (
+    ("launchB", "issueSyntheticInvitation", "captureFragment", "scrub", "explicitIntent"),
+    ("launchB", "captureFragment", "scrub", "explicitIntent"),
+)
+_FINISH_SETUP = (
+    _OPTIONS_SETUP[0] + ("registerOptions", "validateCompleteOptions", "create"),
+    _OPTIONS_SETUP[1] + ("loginOptions", "validateCompleteOptions", "get"),
+)
+_DISPATCH_COLUMNS = (
+    "browserOptionsRequests browserFinishRequests serverFinishRequests finishHandler takes "
+    "verificationAttempts credentialCommits invitationConsumptions counterCommits reservations "
+    "inserts deletes promotions serverNextActivations clientNextAcceptances ordinaryFallback "
+    "CReads CWrites GraphQL workerDispatch instanceDispatch"
+).split()
+_JOINED_CITATIONS = (
+    ("membership", _M, _M_HASH, 208, 211),
+    ("externalRows", _R, _R_HASH, 159, 177),
+    ("commonVocabulary", _M, _M_HASH, 29, 31),
+    ("acceptance", _SSN, _SSN_HASH, 760, 769),
+    ("commit", _SSN, _SSN_HASH, 306, 323),
+    ("wire", _M, _M_HASH, 108, 124),
+    ("publication", _SSN, _SSN_HASH, 497, 578),
+    ("intent", _SSN, _SSN_HASH, 581, 589),
+    ("lifecycle", _SSN, _SSN_HASH, 324, 384),
+    ("joins", _M, _M_HASH, 33, 38),
+)
+_RETRY_EFFECTS = (
+    "takeOnce verify credentialCommit reserve insert retire debtExactHash blockNewIssue deleteExactHashOnRetry"
+).split()
+_CLEANUP = {
+    "ordinary": (
+        "returnLoan releaseOwnedResources wipeHeaderCookieCeremonyBodyCsrfFrame "
+        "releaseOnceWithOriginalAllocatorAndSize"
+    ).split(),
+    "deleteExact": (
+        "retireSlot deleteHashAUnderPinnedDb returnLoan releaseOwnedResources "
+        "wipeHeaderCookieCeremonyBodyCsrfFrame"
+    ).split(),
+    "retryDebt": (
+        "retireSlot keepOnlyHashADebt blockIssuance retryPinnedDbOutsideReactor "
+        "deleteHashAOnce returnLoan wipeHeaderCookieCeremonyBodyCsrfFrame"
+    ).split(),
+}
+
+
+def _retry_observation(section, c, before, after, observation, use):
+    registration = c.kind == "register"
+    first = _pointer({_CEREMONY: section}, before.path)["tracked"]
+    last = _pointer({_CEREMONY: section}, after.path)["tracked"]
+    _need(_same([first["bystander"], last["bystander"]], ["VUnchanged", "VUnchanged"])
+          and _same(last["cleanupDebt"], []) and _same(last["sessionForCut"], "removed")
+          and _same(last["settledSlot"], "retired") and _same(last["grant"], []),
+          "retrySnapshot", _CEREMONY, c.census, use=use)
+    if registration:
+        _need(_same(last["invitationA"], "used"), "retryInvitation", _CEREMONY, c.census, use=use)
+    else:
+        _need(_same([first["counterK"], last["counterK"]], [7, 8]), "retryCounter",
+              _CEREMONY, c.census, use=use)
+    counts = {"takes": 1, "verificationAttempts": 1, "credentialCommits": 1, "reservations": 1,
+              "inserts": 1, "deletes": 1, "promotions": 0, "serverNextActivations": 0,
+              "counterCommits": int(not registration), "invitationConsumptions": int(registration)}
+    _need(_same(observation["effects"], _RETRY_EFFECTS)
+          and all(_same(observation["dispatch"][key], value) for key, value in counts.items()),
+          "retryObservation", _CEREMONY, c.census, use=use)
+
+
+def _segment(section, c, parent, use):
+    case = c.case
+    n = c.census
+    rows = section["cases"]
+    tables = section["tables"]
+    row = rows[n]
+    join = section["joins"][case.join]
+    method, target = _ROUTE[c.route]
+    fields = (
+        (0, case.id), (1, _REFS), (2, "isolated"), (3, n),
+        (4, [method, "/api/v1/auth/" + target]), (5, c.factors), (6, n),
+        (10, "freshRegister" if c.kind == "register" else "freshLogin"),
+    )
+    for column, literal in fields:
+        _need(_same(row[column], literal), "caseField", _CEREMONY, n, use=use,
+              field=_CASE_COLUMNS[column])
+    _need(type(join) is dict and join.keys() == {
+        "case", "crossFamilyRefs", "cutRefs", "forbid", "predecessorJoins",
+        "projectionEvidence", "projectionRefs", "tuple",
+    }, "joinFields", _CEREMONY, n, use=use)
+    projection = {model: case.join + "/" + model for model in _LINK_ORDER}
+    _need(_same(row[11], [case.join, list(projection.values())]), "caseLinks", _CEREMONY, n, use=use)
+    _need(_same(join["case"], case.id), "joinBacklink", _CEREMONY, n, use=use)
+    _need(_same(join["projectionRefs"], projection), "projectionRefs", _CEREMONY, n, use=use)
+    _need(_same(join["forbid"], _FORBID), "forbid", _CEREMONY, n, use=use)
+    _need(_same(join["projectionEvidence"], _open("joinedProjections")),
+          "projectionEvidence", _CEREMONY, n, use=use)
+    _need(_same(join["crossFamilyRefs"], {
+        "custodyExactCase": _open("joinedProjections") if c.retry else _na("No cleanup retry"),
+        "publicationExactCase": _open("joinedProjections"),
+        "publicationRoute": c.route,
+    }), "crossFamilyRefs", _CEREMONY, n, use=use)
+
+    setup_entry, setup = _entry(section, section["setups"], "setups", 16, row[3], n)
+    kind_offset = 0 if c.kind == "register" else 1
+    setup_index = 13
+    expected_setup = ("launchB", "preparePopulationByPriorOperations")
+    if c.options:
+        setup_index = 9 + kind_offset
+        expected_setup = _OPTIONS_SETUP[kind_offset]
+    elif c.finish:
+        setup_index = kind_offset
+        expected_setup = _FINISH_SETUP[kind_offset]
+    elif c.variant == "mapped":
+        setup_index = 14 + kind_offset
+        expected_setup = _FINISH_SETUP[kind_offset] + (
+            "enrollFinish" if c.kind == "register" else "loginFinish", "settleFinish",
+        )
+    _need(_same(setup, [setup_index, _open("reachability")]), "setup", _CEREMONY, n, use=use)
+    sequences = tables["setupSequences"]
+    sequence = _at(sequences, setup_index, "setupSequence", _CEREMONY, n)
+    _need(_same(sequence, list(expected_setup)),
+          "setupSequence", _CEREMONY, n, use=use)
+    setup_sites = tuple(
+        _case_site(f"/tables/setupSequences/{setup_index}/{i}") for i in range(len(sequence))
+    ) + (_case_site(f"/setups/entries/{setup_entry}/1"),)
+
+    before = _snapshot(section, row, 7, "before", n)
+    after = _snapshot(section, row, 8, "after", n)
+    cleanup = "ordinary"
+    if c.finish and c.aborted:
+        cleanup = "retryDebt" if c.retry else "deleteExact"
+    _need(_same(row[9], cleanup) and _same(tables["cleanup"][cleanup], _CLEANUP[cleanup]),
+          "cleanup", _CEREMONY, n, use=use)
+    cleanup_sites = tuple(_case_site(f"/tables/cleanup/{cleanup}/{i}")
+                          for i in range(len(tables["cleanup"][cleanup])))
+    followup = row[10]
+    control = tables["followup"][followup]
+    _need(type(control) is dict and control.keys() == {"ordered", "final"},
+          "followup", _CEREMONY, n, use=use)
+    followup_sites = tuple(_case_site(f"/tables/followup/{followup}/ordered/{i}")
+                           for i in range(len(control["ordered"])))
+    followup_sites += (_case_site(f"/tables/followup/{followup}/final"),)
+    deficits = section["openItems"]["deficits"]
+    expected_deficits = ["syntheticOperands", "wireAndDom", "productionAnchors", "reachability"]
+    if c.route == "signedOut" or c.suffix == "receiptDelayed":
+        expected_deficits.extend(("baselineCounts", "branch"))
+    expected_deficits.append("joinedProjections")
+    _need(_same(_at(deficits, n, "deficitIndex", _CEREMONY, n), [case.id, expected_deficits]),
+          "deficits", _CEREMONY, n, use=use)
+    deficit_sites = tuple(_case_site(f"/openItems/deficits/{n}/1/{i}")
+                          for i in range(len(expected_deficits)))
+
+    input_index, inputs = _entry(section, section["inputs"], "inputs", 1208, n, n)
+    input_site = _case_site(f"/inputs/entries/{input_index}")
+    _need(type(inputs) is dict and inputs.keys() == {"algorithm", "finishKind", "variant"}
+          and _same(inputs["algorithm"], c.algorithm) and _same(inputs["finishKind"], c.kind),
+          "inputAxes", _CEREMONY, n, use=use)
+    variant = _variant(c)
+    for name, value in variant.items():
+        _need(type(join["tuple"]) is dict and type(inputs["variant"]) is dict
+              and join["tuple"].keys() == inputs["variant"].keys() == variant.keys()
+              and _same(join["tuple"][name], value) and _same(inputs["variant"][name], value),
+              "tupleField", _CEREMONY, n, use=use, field=name)
+    expectation_index, observation = _entry(section, section["expectations"], "expectations", 129, n, n)
+    expectation_site = _case_site(f"/expectations/entries/{expectation_index}")
+    _need(_same(observation["prefix"], variant["offset"]), "expectationPrefix", _CEREMONY, n, use=use)
+    _need(type(observation["dispatch"]) is dict
+          and observation["dispatch"].keys() == set(tables["dispatchColumns"])
+          and len(observation["dispatch"]) == 21
+          and all(type(value) is int and 0 <= value < 1 << 32
+                  for value in observation["dispatch"].values()),
+          "dispatch", _CEREMONY, n, use=use)
+    _need(_same(observation["exactHttpAndDom"], _open("wireAndDom"))
+          and _same(observation["lockLeaseAndCreditObservations"], _open("productionAnchors")),
+          "observationOpen", _CEREMONY, n, use=use)
+    if n == 1222:
+        _need(input_index == 1047 and setup_index == 13 and expectation_index == 87
+              and before == _case_site("/tables/snapshots/entries/12/before")
+              and after == _case_site("/tables/snapshots/entries/12/after")
+              and _same(observation["decision"], "Complete") and _same(observation["effects"], [])
+              and all(value == 0 for value in observation["dispatch"].values())
+              and _same(observation["view"], {
+                  "acceptsNext": False, "advisoryName": False, "rendersNewIdentity": False,
+              }), "firstLedgerObservation", _CEREMONY, n, use=use)
+    if c.route == "loginFinish" and (c.release_failed or c.suffix in _RECEIPTS):
+        failed = c.release_failed
+        _need(_same(observation["decision"], "deliveryAborted" if failed else "Complete")
+              and _same(observation["dispatch"]["serverNextActivations"], 0 if failed else 1)
+              and _same(observation["dispatch"]["promotions"], 0 if failed else 1)
+              and _same(observation["view"], {
+                  "acceptsNext": failed, "rendersNewIdentity": failed, "usableBinding": False,
+              }), "independentReceipt", _CEREMONY, n, use=use)
+    if c.retry:
+        _retry_observation(section, c, before, after, observation, use)
+    step_index, steps = _entry(section, tables["stepRows"], "stepRows", 1476, row[6], n)
+    offers = _check_offers(c, steps, join["cutRefs"], use, step_index, input_site, expectation_site)
+    gaps = _local_gaps(c, use, offers, setup_sites, before, after, followup_sites)
+    return Segment(use, case, parent, setup_sites, before, offers, after,
+                   cleanup_sites, followup_sites, deficit_sites, gaps)
+
+
+def _predecessors(section, coordinates):
+    children = Counter()
+    edge_routes = Counter()
+    for c in coordinates.values():
+        parent = coordinates[c.parent].case.join if c.parent is not None else None
+        _check_predecessor(c, section["joins"][c.case.join]["predecessorJoins"], parent)
+        if parent is not None:
+            children[c.parent] += 1
+            edge_routes["finish" if c.finish else "mapped"] += 1
+    _need(edge_routes == {"finish": 40, "mapped": 64}
+          and Counter(children.values()) == {10: 4, 16: 4}, "predecessorTotals", _CEREMONY)
+
+
+def _check_predecessor(c, actual, parent):
+    join = c.case.join
+    _need(_same(actual, [] if parent is None else [parent]), "predecessor",
+          _CEREMONY, c.census, use=Use(join, (join,)))
+
+
+def _chronology(section, world, c):
+    if c.kind != "login" or c.variant != "mapped":
+        return None
+    parent = world.segments[-2]
+    child = world.segments[-1]
+    child_snapshot = 21 if c.route == "mappedStatus" else 23
+    first_before = _case_site("/tables/snapshots/entries/1/before/tracked/counterK")
+    first_after = _case_site("/tables/snapshots/entries/1/after/tracked/counterK")
+    next_before = _case_site(f"/tables/snapshots/entries/{child_snapshot}/before/tracked/counterK")
+    next_after = _case_site(f"/tables/snapshots/entries/{child_snapshot}/after/tracked/counterK")
+    sites = (first_before, first_after, next_before, next_after)
+    observed = [_pointer({_CEREMONY: section}, site.path) for site in sites]
+    _need(parent.after.path + "/tracked/counterK" == first_after.path
+          and child.before.path + "/tracked/counterK" == next_before.path
+          and child.after.path + "/tracked/counterK" == next_after.path
+          and _same(observed, [7, 8, 7, 7]), "chronologySites", _CEREMONY, c.census, use=child.use)
+    return Chronology(child.use, Span(_CENSUS_PLAN, 249, 254),
+                      first_after, next_before, next_after)
+
+
+_OFFER_TOTALS = (
+    ("P", "first", "refuseAfterLoss", 32),
+    ("P", "first", "partialHeaderOffset1", 32),
+    ("P", "firstRelease", "successPending", 32),
+    ("H", "handbackPending", "matching", 32),
+    ("H", "continuationLoan", "matching", 32),
+    ("P", "resumed", "refuseAfterLoss", 32),
+    ("P", "first", "fullBytes", 168),
+    ("P", "release", "success", 140),
+    ("P", "release", "failure", 28),
+    ("B", "settlePublish", "Complete", 140),
+    ("B", "settlePublish", "Aborted", 92),
+    ("B", "cancelOptions", "A", 12),
+    ("P", "delete", "busy", 8),
+    ("V", "receipt", "lost", 92),
+    ("V", "receipt", "truncated", 28),
+    ("V", "receipt", "delayed", 28),
+    ("V", "receipt", "cancelled", 28),
+    ("V", "receipt", "validated", 56),
+)
+
+
+def _worlds(section):
+    coordinates = {c.census: c for c in _coordinates()}
+    _need(tuple(coordinates) == tuple(range(1130, 1362)), "rootCoordinates", _CEREMONY)
+    _need(Counter(c.suffix for c in coordinates.values()) == dict(
+        zip(_SUFFIXES, (28,) * 8 + (4, 4))
+    ), "suffixTotals", _CEREMONY)
+    tables = section["tables"]
+    _need(_same(tables["stepColumns"], _STEP_COLUMNS), "stepColumns", _CEREMONY)
+    _need(_same(tables["dispatchColumns"], _DISPATCH_COLUMNS), "dispatchColumns", _CEREMONY)
+    _need(_same(tables["setupColumns"], ["preparationSequenceIndex", "intermediateObservations"])
+          and len(tables["setupSequences"]) == 16, "setupColumns", _CEREMONY)
+    _need(len(section["openItems"]["deficits"]) == 1476, "deficitCount", _CEREMONY)
+    for key, path, digest, first, last in _JOINED_CITATIONS:
+        _need(_same(section["references"][key], {
+            "clause": key, "path": path, "revision": _MODEL_CONTRACT,
+            "sha256": digest, "lines": [first, last],
+        }), "caseAuthority", _CEREMONY, field=key)
+    _ceremony_axes(section, coordinates)
+    _predecessors(section, coordinates)
+
+    worlds = []
+    conflicts = []
+    for root in coordinates.values():
+        path = [root]
+        while path[-1].parent is not None:
+            _need(len(path) < 3, "predecessorDepth", _CEREMONY, root.census)
+            path.append(coordinates[path[-1].parent])
+        joins = tuple(c.case.join for c in path)
+        segments = []
+        for depth in range(len(path) - 1, -1, -1):
+            c = path[depth]
+            parent = joins[depth + 1] if c.parent is not None else None
+            segments.append(_segment(section, c, parent, Use(joins[0], joins[:depth + 1])))
+        world = World(root.case, tuple(segments))
+        worlds.append(world)
+        conflict = _chronology(section, world, root)
+        if conflict is not None:
+            conflicts.append(conflict)
+    occurrences = Counter(len(world.segments) for world in worlds)
+    local = [offer for world in worlds for offer in world.segments[-1].steps]
+    inherited = Counter(len(segment.steps) for world in worlds for segment in world.segments[:-1])
+    _need(occurrences == {1: 128, 2: 40, 3: 64}
+          and sum(length * count for length, count in occurrences.items()) == 400,
+          "segmentTotals", _CEREMONY)
+    _need(len(local) == 3900 and inherited == {14: 104, 22: 64}
+          and len(local) + sum(size * count for size, count in inherited.items()) == 6764,
+          "offerTotals", _CEREMONY)
+    _need(Counter(offer.local.actor for offer in local) ==
+          {"S": 696, "V": 520, "B": 1288, "H": 528, "P": 868}, "actorTotals", _CEREMONY)
+    offers = Counter((offer.local.actor, offer.local.cut, offer.offered) for offer in local)
+    _need(all(offers[a, cut, value] == count for a, cut, value, count in _OFFER_TOTALS),
+          "deliveryTotals", _CEREMONY)
+    _need(Counter(len(world.segments[-1].deficits) for world in worlds) == {5: 148, 7: 84},
+          "deficitTotals", _CEREMONY)
+    _need(len(conflicts) == 32, "chronologyTotal", _CEREMONY)
+    return tuple(worlds), tuple(conflicts)
+
+
+def _source_spans(ledger, blobs):
+    records = ledger["sources"]
+    _need(type(records) is list and len(records) == len(_SOURCE_PINS) == 33, "sourceCount")
+    spans = {}
+    line_counts = {}
+    for position, (record, (version, _, digest)) in enumerate(zip(records, _SOURCE_PINS)):
+        _need(type(record) is dict and record.keys() == {"path", "revision", "sha256", "clauses"}
+              and _same(record["path"], version.path) and _same(record["revision"], version.revision)
+              and _same(record["sha256"], digest) and type(record["clauses"]) is list,
+              "sourceVersion", position=position)
+        if digest not in line_counts:
+            raw = blobs[version]
+            line_counts[digest] = raw.count(b"\n") + bool(raw and not raw.endswith(b"\n"))
+        for item in record["clauses"]:
+            _need(type(item) is dict and item.keys() == {"first", "key", "last"},
+                  "spanFields", position=position)
+            key, first, last = item["key"], item["first"], item["last"]
+            _need(type(key) is str and _ATOM.fullmatch(key) and key not in spans
+                  and type(first) is int and type(last) is int
+                  and 1 <= first <= last <= line_counts[digest], "spanBounds", position=position)
+            spans[key] = Span(version, first, last)
+    return spans
+
+
+def _span_value(span):
+    return {"key": span[0], "first": span[1], "last": span[2]}
+
+
+def _citation(spans, expected, version):
+    key, first, last = expected
+    _need(spans.get(key) == Span(version, first, last), "clauseAuthority")
+    return _span_value(expected)
+
+
+def _json_site(site):
+    return {"path": site.path, "source": site.version.path}
+
+
+def _local_record(local, section="Steps"):
+    return {
+        "actor": local.actor, "case": _case_record(_CEREMONY, local.case, "Id"),
+        "cut": local.cut, "occurrence": local.occurrence, "pointer": _json_site(local.pointer),
+        "position": local.position, "section": section,
+    }
+
+
+def _case_record(family, case, tag):
+    return {"census": case.census, "id": case.id, "family": family, "join": {tag: case.join}}
+
+
+def _ref(join, sequence, port):
+    return {"history": join, "sequence": sequence, "port": port}
+
+
+_FIRST = 1222
+_PORTS = (
+    (0, "ready", 2), (1, "request", 2), (2, "head", 3), (3, "frame", 4),
+    (4, "loan", 5), (5, "admitted", 6), (6, "decision", 7), (7, "frame", 8),
+    (8, "call", 9), (9, "result", 10), (10, "disposition", 11), (11, "return", 12),
+    (1, "intent", 13),
+)
+
+_HISTORY_GAPS = (
+    "sourcePinReview reachability joinedProjections beforeSnapshot afterSnapshot healthyFollowup "
+    "headReconciliation publicationReconciliation installedIdentity"
+).split()
+_CUT_GAPS = (
+    "launchWitness", "beforeSnapshot documentDelivery", "selectorSequence headReconciliation", "selectorSequence",
+    "physicalHandoff loanIdentity", "consumeLoan", "statusAuthority",
+    "stageAuthority wireAndDom stageAndSendClocks",
+    "sendProposal wireAndDom stageAndSendClocks publicationReconciliation installedIdentity",
+    "releaseEvidence absenceLocks", "consumePublication", "collection",
+    "finalSettlement afterSnapshot healthyFollowup", "receiptInput wireAndDom",
+)
+_COMMON_GAPS = ["productionAnchors", "joinedProjections", "reachability"]
+_CONTRACT_SPANS = {
+    "modelLaunch": (_M, 7, 15), "viewChecks": (_M, 128, 132),
+    "publicationChecks": (_M, 106, 124), "joins": (_M, 33, 38),
+    "fragmentScrub": (_SSN, 254, 262), "statusHead": (_SSN, 263, 285),
+    "signedOutStatus": (_SSN, 354, 365), "orderedExclusion": (_SSN, 510, 535),
+    "wipeAndRelease": (_SSN, 573, 579), "currentReceipt": (_SSN, 581, 589),
+    "modelSharedCuts": (_M, 23, 38), "workerCustody": (_M, 84, 94),
+    "completeAndAbort": (_SSN, 552, 571),
+}
+_FACTS = (
+    (("initialTables", "empty"), ("first", "parse", "modelLaunch"), ("second", "ceremonyMount"),
+     ("third", "preflight"), ("fourth", "exactBind"), ("fifth", "elect"),
+     ("sixth", "publish"), ("seventh", "readyWorker"), ("eighth", "announce")),
+    (("fragment", "empty"), ("scrubBeforeRequest", True, "fragmentScrub"), ("viewReady", True),
+     ("statusIntent", "explicitSecureTop", "viewChecks"), ("activeViewTicket", 1),
+     ("effect", "statusGet"), "/tables/snapshots/entries/12/before/tracked"),
+    (("method", "GET", "statusHead"), ("target", "/api/v1/auth/status", "statusHead"),
+     ("host", "localhost", "statusHead"), ("origin", "absent"), ("cookie", "absent"),
+     ("fetchSite", "same_origin"), ("fetchMode", "same_origin"), ("fetchDest", "empty"),
+     ("announcedBodyBytes", "0"), ("forbiddenFieldsPresent", False),
+     ("selectorResult", "lifecycle_head"), ("selectorEffect", "none")),
+    (("frameClass", "complete_zero"), ("selectorResult", "lifecycle_admitted"), ("selectorEffect", "none")),
+    (("parkBeforeSubmit", True), ("submitBeforeTake", True), ("creditBefore", 0), ("creditAfter", 1)),
+    (("actualTransferConsumptions", 1),),
+    (("status", "signed_out", "signedOutStatus"), ("statusEffect", "none"), ("bindingStateUnchanged", True)),
+    (("selectedVariant", "absent"), ("stageSucceeded", True), ("stagedOffset", "0")),
+    (("fullCalls", 1), ("intervalStart", "0"), ("continuations", 0),
+     ("freshFinalFence", True, "publicationChecks")),
+    (("reverseRelease", True, "orderedExclusion"), ("releaseSucceeded", True)),
+    (("resultConsumptions", 1), ("disposition", "Complete"), ("promotions", 0), ("nextActivations", 0)),
+    (("returnBeforeCollection", True), ("creditBefore", 1), ("creditAfter", 0)),
+    (("settlementBeforeCleanup", True), ("wipes", 1), ("releases", 1, "wipeAndRelease"),
+     ("sessionCreations", 0), ("sessionDeletions", 0),
+     "/tables/snapshots/entries/12/after/tracked", "/tables/cleanup/ordinary"),
+    ("/expectations/entries/87", ("nextHeaders", "absent"), ("statusEnd", "signedOut"),
+     ("activeViewTicket", 1), ("completeValidation", True, "currentReceipt"), ("detail", False),
+     ("advisory", False), ("render", False), ("prompt", False), ("acceptsNext", False)),
+)
+
+
+def _clause_for_cut(spans, position):
+    line = 205 + position
+    return _citation(spans, (f"cut{position}", line, line), _PLAN)
+
+
+def _ledger_expectations(spans, position):
+    expected = []
+    for item in _FACTS[position]:
+        if isinstance(item, str):
+            expected.append({"JsonPointer": _json_site(_case_site(item))})
+            continue
+        field, value, *authority = item
+        clause = _clause_for_cut(spans, position)
+        if authority:
+            key = authority[0]
+            path, first, last = _CONTRACT_SPANS[key]
+            clause = _citation(spans, (key, first, last), Version(path, _MODEL_CONTRACT))
+        tag = {int: "u32", str: "Id", bool: "bool"}[type(value)]
+        if field in ("announcedBodyBytes", "stagedOffset", "intervalStart"):
+            tag = "Wide"
+        expected.append({"Fact": {"authority": clause, "field": field, "value": {"Known": {tag: value}}}})
+    return expected
+
+
+def _ledger_key(spans, cut):
+    joins = _citation(spans, ("joins", 33, 38), Version(_M, _MODEL_CONTRACT))
+    context = _citation(spans, ("root1222", 194, 201), _PLAN)
+    known = {
+        "route": "signedOut", "incarnation": "ownerA", "index": 0, "generation": "1",
+        "request": "ticketStatus", "attempt": 1, "cut": cut, "frame": "framesignedOut",
+        "start": "0", "intent": "intentA", "receipt": 1,
+    }
+    open_keys = {
+        "loan": "loanIdentity", "end": "wireAndDom", "length": "wireAndDom",
+        "staged": "stageAndSendClocks", "sendEnd": "stageAndSendClocks",
+    }
+    inapplicable = {
+        "ceremony": "No ceremony for this route", "challenge": "No challenge for this route",
+        "ceremonyEnd": "No ceremony deadline", "invitationEnd": "No invitation deadline",
+        "sessionEnd": "No session deadline", "hash": "No session hash",
+        "subject": "No bound subject", "credential": "No bound credential",
+        "keyImage": "No bound credential", "slot": "No active or provisional slot",
+        "kind": "No finish kind at this cut",
+    }
+    return {
+        **{key: {"Known": value} for key, value in known.items()},
+        **{key: {"Open": value} for key, value in open_keys.items()},
+        **{key: {"NA": {"clause": joins, "reason": value}} for key, value in inapplicable.items()},
+        "algorithm": {"NA": {"clause": context, "reason": "Algorithm names fixture context only"}},
+    }
+
+
+# Anchor sites and relations are independent of the shared edge keys in the
+# directed inventory. A shared key is resolved only in the selected run.
+_DIRECTED_SITES = {
+    (0, "S"): ("missingFetch_run", tuple(range(9)), "Candidate"),
+    (1, "V"): ("advisoryStatus_run", tuple(range(5)), "Candidate"),
+    (2, "S"): ("missingFetch_run", (14,), "Candidate"),
+    (3, "S"): ("missingFetch_run", (15,), "Candidate"),
+    (4, "H"): ("writableReturn_run", (1, 2, 3, 4), ("Candidate", "Candidate", "Incompatible", "Incompatible")),
+    (7, "P"): ("signedOut_run", (1,), "Incompatible"),
+    (8, "S"): ("missingFetch_run", (16,), "Candidate"),
+    (8, "P"): ("signedOut_run", (7,), "Incompatible"),
+    (9, "P"): ("signedOut_run", (8,), "Incompatible"),
+    (11, "H"): ("parkReturn_run", (8, 9), "Incompatible"),
+    (13, "V"): ("advisoryStatus_run", (8, 9), "Incompatible"),
+}
+_ANCHOR_GAPS = {
+    (0, "S"): "launchWitness", (1, "V"): "documentDelivery",
+    (2, "S"): "selectorSequence", (3, "S"): "selectorSequence",
+    (4, "H"): "physicalHandoff loanIdentity", (5, "B"): "consumeLoan",
+    (6, "B"): "statusAuthority", (7, "P"): "stageAuthority", (8, "P"): "sendProposal",
+    (9, "P"): "releaseEvidence absenceLocks", (10, "B"): "consumePublication",
+    (11, "H"): "collection", (12, "B"): "finalSettlement", (13, "V"): "receiptInput",
+}
+
+_LEAF_TYPES = {
+    "str": str, "int": int, "bool": bool,
+    "Set[int]": list, "Set[str]": list, "List[str]": list,
+}
+_STATE_RECORD = {"S": "s", "V": "view", "B": "s", "H": "s", "P": "s"}
+_DELTA_RECORDS = {
+    "S": (("input", "inp"), ("state", "s"), ("output", "out")),
+    "V": (("input", "inp"), ("state", "view"), ("retiredBefore", "retiredBefore")),
+    "B": (("input", "inp"), ("state", "s"), ("observed", "observed")),
+    "H": (("input", "inp"), ("state", "s"), ("prior", "prior")),
+    "P": (("input", "inp"), ("state", "s"), ("effect", "effect")),
+}
+_DIRECT_FIELDS = {
+    "S": (), "V": ("effect", "priorActive"), "B": ("result", "effect"),
+    "H": ("result", "effect"), "P": ("result",),
+}
+
+
+def _leaf(tag, value):
+    _need(type(value) is _LEAF_TYPES[tag], "directedLeafType")
+    if tag in ("Set[int]", "Set[str]", "List[str]"):
+        kind = int if tag == "Set[int]" else str
+        _need(all(type(item) is kind for item in value), "directedLeafType")
+        if tag != "List[str]":
+            frozen = frozenset(value)
+            _need(len(value) == len(frozen), "directedDuplicateSetMember")
+            return frozen
+        return tuple(value)
+    return value
+
+
+def _initial_leaves(model, initial):
+    values = {}
+    types = {}
+
+    def record(fields, node, prefix, ancestors):
+        _need(type(fields) is list and type(node) is dict
+              and {name for name, _ in fields} == node.keys(), "directedRecordShape")
+        for name, tag in fields:
+            path = prefix + name
+            if tag in _LEAF_TYPES:
+                _need(path not in values, "directedLeafDuplicate")
+                types[path] = tag
+                values[path] = _leaf(tag, node[name])
+            else:
+                _need(tag not in ancestors, "directedRecordCycle")
+                record(model["types"][tag], node[name], path + ".", (*ancestors, tag))
+
+    record(model["observables"], initial, "", ())
+    _need(_same(list(values), model["comparisonOrder"]), "directedComparisonOrder")
+    return types, values
+
+
+def _literal_run(model, data, initial, types, run, last):
+    """Read a bounded prefix of a nominal vector, including intervening rows."""
+    _need(run in model["expected"]["nominal"], "directedNominal")
+    key = model["key"]
+    vector = data["vectors"][run]
+    _need(type(vector) is list and 0 <= last <= len(vector), "directedSize")
+    rows = [initial]
+    for i in range(last):
+        edge = data["edges"][vector[i]]
+        _need(edge.get("mutation", "none") == "none", "directedMutation")
+        previous = rows[-1]
+        row = dict(initial)
+        state_prefix = _STATE_RECORD[key] + "."
+        row.update((field, value) for field, value in previous.items() if field.startswith(state_prefix))
+        for name, member in _DELTA_RECORDS[key]:
+            delta = edge[name]
+            _need(type(delta) is dict, "directedDelta")
+            prefix = member + "."
+            for field, value in delta.items():
+                path = field if key == "P" else prefix + field
+                _need(path.startswith(prefix) and path in types, "directedDeltaField")
+                row[path] = _leaf(types[path], value)
+        for field in _DIRECT_FIELDS[key]:
+            row[field] = _leaf(types[field], edge[field])
+        if key == "V":
+            _need(_same(row["priorActive"], previous["view.active"]), "directedViewPrior")
+            retired = row["inp.ticket"] not in (0, previous["view.active"])
+            base = previous if retired else initial
+            _need(all(_same(row[field], base["view." + field.removeprefix("retiredBefore.")])
+                      for field in row if field.startswith("retiredBefore.")), "directedRetiredView")
+        if key == "H":
+            _need(all(_same(row[field], previous["s." + field.removeprefix("prior.").replace(
+                "lease.", "loan.", 1)]) for field in row if field.startswith("prior.")),
+                  "directedCustodyPrior")
+        rows.append(row)
+    return rows
+
+
+def _directed_facts(directed, layout):
+    models = layout["models"]
+    _need(_same([(row["key"], len(row["comparisonOrder"])) for row in models],
+                list(zip(_GROUP_ORDER, (47, 37, 137, 55, 48)))), "comparisonOrders")
+    runs = {}
+    for model in models:
+        key = model["key"]
+        data = directed[key]
+        types, initial = _initial_leaves(model, data["initRow"])
+        for run in dict.fromkeys(run for (_, actor), (run, _, _) in _DIRECTED_SITES.items() if actor == key):
+            last = max(max(rows) for (_, actor), (name, rows, _) in _DIRECTED_SITES.items()
+                       if actor == key and name == run)
+            runs[key, run] = _literal_run(model, data, initial, types, run, last)
+    selector = runs["S", "missingFetch_run"]
+    _need(_same([row["inp.op"] for row in selector[:9]],
+                "init parse mount preflight bind elect publish worker announce".split())
+          and _same([row["out.result"] for row in selector[9:14]], ["route_refused"] * 5)
+          and _same([row["out.result"] for row in selector[14:]],
+                    ["lifecycle_head", "lifecycle_admitted", "complete"])
+          and _same([row["out.effect"] for row in selector[9:16]], ["none"] * 7)
+          and _same([selector[15]["out.handoff." + name]
+                     for name in ("incarnation", "generation", "ticket", "routeName")],
+                    ["inc_a", 1, 1, "status"]), "directedSelectorFacts")
+    view = runs["V", "advisoryStatus_run"]
+    _need(_same([row["inp.op"] for row in view],
+                "init capture scrub ready status headers statusEnd status headers statusEnd".split())
+          and _same([view[i]["inp.choice"] for i in (1, 2, 4, 6, 8, 9)],
+                    ["empty", "removed", "explicitSecureTop", "userV", "absent", "signedOut"])
+          and _same([view[4]["view.active"], view[4]["effect"], view[8]["inp.ticket"], view[9]["inp.ticket"]],
+                    [1, "statusGet", 2, 2]), "directedViewFacts")
+    loan = runs["H", "writableReturn_run"]
+    _need(_same([row["inp.op"] for row in loan], "init start openSocket submit take".split())
+          and _same([loan[3]["inp.lease." + name]
+                     for name in ("incarnation", "slotIndex", "generation", "ticket")], [1, 1, 1, 1])
+          and _same(loan[3]["inp.subject"], "U"), "directedLoanFacts")
+    handback = runs["H", "parkReturn_run"]
+    _need(_same([row["inp.op"] for row in handback[5:]],
+                "access expireSocket openSocket handback collect".split()), "directedHandbackFacts")
+    publication = runs["P", "signedOut_run"]
+    _need(_same([publication[1]["inp.route"], publication[1]["inp.mapping"],
+                 publication[7]["result"], publication[8]["result"], publication[8]["effect.releaseResult"]],
+                ["signedOut", "unmapped", "Full", "Complete", "ok"]),
+          "directedPublicationFacts")
+
+
+def _anchors(spans, directed, position, model):
+    site = (position, model)
+    expected = []
+    if site in _DIRECTED_SITES:
+        run, numbers, relation = _DIRECTED_SITES[site]
+        vector = directed[model]["vectors"][run]
+        for i, number in enumerate(numbers):
+            edge = {"Init": None}
+            if number:
+                label = _at(vector, number - 1, "anchorIndex", _CEREMONY, _FIRST)
+                _need(type(label) is str and label in directed[model]["edges"],
+                      "anchorEdge", _CEREMONY, _FIRST, position=position)
+                edge = {"Id": label}
+            expected.append({"Directed": {
+                "relation": relation if type(relation) is str else relation[i],
+                "row": {"model": model, "run": run, "index": number, "edge": edge},
+            }})
+    if site == (6, "B"):
+        binding = Version("odin/webauth/account_binding.qnt", _MODELS)
+        operands = dict.fromkeys(
+            "ceremonyId ceremonyTime challenge dbLock fault hash inviteTime kind population".split(),
+            "none",
+        )
+        operands.update({
+            "counter": -1, "hostLock": "acquired", "storeLock": "acquired",
+            "lease": {"generation": 0, "incarnation": 0, "slotId": 0, "ticket": "none"},
+            "op": "status", "route": "status", "rawClass": "absent", "sessionTime": "before",
+        })
+        expected.extend({"SourceOnly": {"clause": _citation(spans, span, binding),
+                                        "model": "B", "operands": operands}}
+                        for span in (("bindingCookieStep", 750, 755), ("bindingStatus", 382, 396)))
+    if site == (10, "B"):
+        binding = Version("odin/webauth/account_binding.qnt", _MODELS)
+        expected.append({"Unrelated": {
+            "clause": _citation(spans, ("bindingDelivery", 363, 375), binding),
+            "reason": "ProvisionalFinishRequired",
+        }})
+    expected.extend({"GapRef": gap} for gap in _ANCHOR_GAPS.get(site, "").split())
+    if not expected:
+        label = dict(zip(_GROUP_ORDER, ("Selector", "Client", "Binding", "Custody", "Publication")))[model]
+        expected.append({"Unrelated": {
+            "clause": _clause_for_cut(spans, position),
+            "reason": "No" + label + "CutAtThisPosition",
+        }})
+    return {"model": model, "refs": expected}
+
+
+def _ledger_cuts(history, segment, spans, directed):
+    cuts = history["cuts"]
+    join = segment.case.join
+    use = segment.use
+    _need(type(cuts) is list, "ledgerCuts", _CEREMONY, _FIRST, use=use)
+    for i, offer in enumerate(segment.steps):
+        _need(i < len(cuts), "ledgerMissingCut", _CEREMONY, _FIRST, use=use, position=i)
+        cut = cuts[i]
+        expected = {
+            "sequence": i, "local": _local_record(offer.local), "arrival": i, "release": i,
+            "input": _json_site(offer.input),
+            "key": _ledger_key(spans, offer.local.cut),
+            "produces": [port for producer, port, _ in _PORTS if producer == i],
+            "consumes": [_ref(join, producer, port)
+                         for producer, port, consumer in _PORTS if consumer == i],
+            "expected": _ledger_expectations(spans, i),
+            "gaps": (_COMMON_GAPS[:2] if i == 13 else _COMMON_GAPS) + _CUT_GAPS[i].split(),
+            "anchors": [_anchors(spans, directed, i, model) for model in _GROUP_ORDER],
+        }
+        _need(type(cut) is dict and cut.keys() == expected.keys(), "ledgerCutFields",
+              _CEREMONY, _FIRST, use=use, position=i)
+        for field, literal in expected.items():
+            _need(_same(cut[field], literal), "ledgerCut", _CEREMONY, _FIRST,
+                  use=use, position=i, field=field)
+    _need(len(cuts) == 14, "ledgerExtraCut", _CEREMONY, _FIRST, use=use, position=14)
+
+
+_HEAD_CASE = Case("head_matrix/cookie/status/absent/absent", 2326, "signedOut")
+_PUBLICATION_CASE = Case("publication_matrix/signedOut/absence_clean/before/first/full", 44503, 48847)
+_CUSTODY_CASE = Case("custody_matrix/join/signedOut/first/attemptWins", 4166,
+                     "custodyJoin/route/signedOut/first/attemptWins")
+_INSTALLED_CASE = Case("installed_matrix/joined/signedOut/ES256/complete", 232,
+                       "installed_matrix/joined/signedOut/ES256/complete")
+_PUBLICATION_PARTNERS = (
+    (0, "Setup", 0, "S", "complete-current-frame", 3, "SetupSegmentOneAdmission"),
+    (1, "Setup", 1, "H", "loan", 4, "SetupSegmentOneLoan"),
+    (2, "Setup", 2, "B", "consume-once", 5, "SetupSegmentOneConsumption"),
+    (3, "Setup", 3, "B", "selectStatus", 6, "SetupSegmentOneSelection"),
+    (8, "Target", 4, "P", "acquireOnce", 8, "AttemptAcquisitionComparisonOnly"),
+    (9, "Target", 5, "P", "finalFence", 8, "FinalFenceComparisonOnly"),
+    (10, "Target", 6, "P", "targetSyscall", 8, "SyscallComparisonOnly"),
+    (11, "Target", 7, "P", "release", 9, "ReleaseComparisonOnly"),
+    (12, "Target", 8, "B", "consumePResultOnce", 10, "ResultConsumptionComparisonOnly"),
+    (13, "Target", 9, "H", "handback", 11, "HandbackComparisonOnly"),
+    (14, "Target", 10, "B", "settle", 12, "SeparateSettlementBeforeCleanup"),
+    (15, "Receipt", 1, "V", "independent-browser-event", 13, "IndependentReceiptAuthorityOpen"),
+    (16, "Cleanup", 0, "B", "release-then-settlement-and-exact-cleanup", 12,
+     "IndependentCleanupComparisonOnly"),
+)
+
+
+def _partner(family, case, section, position, actor, cut, pointer, reason, target, join, relation):
+    tag = "Index" if type(case.join) is int else "Id"
+    return {
+        "local": {"case": _case_record(family, case, tag), "section": section, "position": position,
+                  "occurrence": 0, "actor": actor, "cut": cut,
+                  "pointer": _json_site(Site(_CASES, pointer))},
+        "target": _ref(join, target, "self"), "reason": reason, "relation": relation,
+    }
+
+
+def _partners(cases, publication_index, history, use):
+    join = use.root
+    head = cases[_HEAD]
+    head_row = head["cases"]["rows"][2326]
+    decision = head_row[6][0]
+    _need(head_row[0] == _HEAD_CASE.id and _same(decision[:2], ["service_owner", "decision"])
+          and _same(decision[4], 17) and _same(decision[8], "absentStatus")
+          and head_row[11]["join"] == _HEAD_CASE.join, "headSite", _HEAD, 2326)
+    result = head["expectations"]["rows"]["absentStatus"]
+    _need(_same(result["http"], 200) and _same(result["reason"], "signed_out")
+          and _same(result["fields"], {"identity": "absent", "next": "absent",
+                                       "set_cookie": "absent", "status": "signed-out", "user": None})
+          and _same(result["dispatch"], [0, 0, 1] + [0] * 13), "headObservation", _HEAD, 2326)
+    _need(len(head["joins"]) == 7 and sum(len(row["head_candidates"]) for row in head["joins"].values()) == 61
+          and len(head["open_items"]["tuple_join"]["affected_ordered_id_indices"]) == 74,
+          "headCandidatesAndDeficits", _HEAD)
+    head_join = head["joins"]["signedOut"]
+    _need(_same(head_join["cut_order"][-3:], ["B_settle", "H_handback", "V_receipt"])
+          and _same(head_join["delivery_branches"]["nominal"][-3:], ["handback", "settle", "receipt"])
+          and _same(head_join["delivery_branches"]["first_loss"][-3:], ["handback", "abort", "receipt_loss"])
+          and _same(head_join["delivery_branches"]["resumed_loss"][-3:], ["handback", "abort", "receipt_loss"]),
+          "headSettlementOrder", _HEAD, 2326)
+    expected = [
+        _partner(_HEAD, _HEAD_CASE, "Steps", 0, "service_owner", "decision",
+                 "/head_matrix/cases/rows/2326/6/0", "HeadClassificationOnly", target, join, "Candidate")
+        for target in (2, 3, 6)
+    ]
+
+    pub = cases[_PUBLICATION]
+    _, row, route, shard, physical = publication_index[44503]
+    _need((route, shard, physical) == ("signedOut", "absence-clean", 37)
+          and _same(row, [_PUBLICATION_CASE.id, 3, 14, 15, 21, 10459, 23491, 147, 94, 62, 0, 48847]),
+          "publicationSite", _PUBLICATION, 44503)
+    link = pub["joins"][48847]
+    _need(_same([link[name] for name in ("clean", "pairedSide", "setupRef", "stepRef", "cuts")],
+                [44503, 44469, 15, 23491, 1642]), "publicationPartnerLink", _PUBLICATION, 44503)
+    _need(_same(pub["tables"]["steps"][23491][-1], 12699), "publicationPartnerExpectation",
+          _PUBLICATION, 44503)
+    result = pub["expectations"][12699]
+    _need(_same(result[:2], ["Complete", "Complete"]) and _same(result[12], "ok")
+          and all(_same(result[7][key], count) for key, count in (
+              ("priorSend", 0), ("targetSend", 1), ("preventedTarget", 0),
+              ("completeDelivery", 1), ("terminalAbort", 0),
+          )), "publicationObservation", _PUBLICATION, 44503)
+    cuts = pub["tables"]["joinCuts"][1642]
+    _need(len(cuts) == 17 and _same([cut[0] for cut in cuts[4:8]], ["H", "barrier", "inject", "barrier"])
+          and _same([cut[2] for cut in cuts[4:8]], [0, 1, 2, 3]),
+          "publicationIntermediate", _PUBLICATION, 44503)
+    for index, section, pos, actor, cut, target, reason in _PUBLICATION_PARTNERS:
+        pattern = ([actor, "setup", 1, pos, cut] if section == "Setup"
+                   else [actor, section.lower(), pos, cut])
+        _need(_same(cuts[index], pattern), "publicationPartnerCut", _PUBLICATION, 44503, position=index)
+        expected.append(_partner(_PUBLICATION, _PUBLICATION_CASE, section, pos, actor, cut,
+                                 f"/publication_matrix/tables/joinCuts/1642/{index}",
+                                 reason, target, join, "Candidate"))
+
+    custody = cases[_CUSTODY]
+    cust_row = custody["cases"][4166]
+    _need(cust_row[0] == _CUSTODY_CASE.id and _same(cust_row[11][0], _CUSTODY_CASE.join),
+          "custodyPartnerCase", _CUSTODY, 4166)
+    key = _CUSTODY_CASE.join.replace("/", "~1")
+    path = f"/custody_matrix/joins/{key}/cuts/17"
+    custody_join = custody["joins"][_CUSTODY_CASE.join]
+    _need(_same(custody_join["tuple"][4], "unmapped")
+          and _same([row[2] for row in custody_join["cuts"][4:12]],
+                    ["explicitPriorLogin", "priorOptions", "priorAssertion", "priorInsert",
+                     "priorComplete", "returnLoan", "collect", "priorLogout"])
+          and _same(custody_join["cuts"][19], ["steps", 1, "latchLoss", "S", ["open", "join"]]),
+          "custodyPartnerPredecessor", _CUSTODY, 4166)
+    _need(_same(_pointer(cases, path), ["steps", 0, "targetSend", "P", ["open", "join"]]),
+          "custodyPartnerCut", _CUSTODY, 4166)
+    expected.append(_partner(_CUSTODY, _CUSTODY_CASE, "Steps", 0, "P", "targetSend", path,
+                             "PriorLoginAndLogoutUnmappedShortSendThenLatchLoss",
+                             8, join, "Incompatible"))
+    installed = cases[_INSTALLED]["cases"][232]
+    _need(installed[0] == _INSTALLED_CASE.id and _same(installed[11], [_INSTALLED_CASE.join]),
+          "installedPartnerCase", _INSTALLED, 232)
+    installed_tuple = cases[_INSTALLED]["joins"][_INSTALLED_CASE.join]["tuple"]
+    _need(_same([installed_tuple[key] for key in (
+        "hash", "connectionIndex", "generation", "requestTicket", "frame",
+    )], ["HashU", 2, "3", "TicketA", "FrameA"]), "installedPartnerIdentity", _INSTALLED, 232)
+    for pos, actor, cut, target, reason in (
+        (6, "P", "SendFirst", 8, "HashIndexGenerationRequestAndFrameDiffer"),
+        (10, "V", "Receipt", 13, "InstalledIntentAndRequestTupleDiffer"),
+    ):
+        _need(_same(installed[6][pos][:2], [actor, cut]), "installedPartnerCut", _INSTALLED, 232,
+              position=pos)
+        expected.append(_partner(_INSTALLED, _INSTALLED_CASE, "Steps", pos, actor, cut,
+                                 f"/installed_matrix/cases/232/6/{pos}",
+                                 reason, target, join, "Incompatible"))
+
+    actual = history["partners"]
+    _need(type(actual) is list, "partners", _CEREMONY, _FIRST, use=use)
+    for i, literal in enumerate(expected):
+        _need(i < len(actual) and _same(actual[i], literal), "partner",
+              _CEREMONY, _FIRST, use=use, position=i)
+        _pointer(cases, literal["local"]["pointer"]["path"])
+    _need(len(actual) == 19, "partnerExtra", _CEREMONY, _FIRST, use=use, position=19)
+
+
+def _retry_partner_discrepancies(cases):
+    custody = cases[_CUSTODY]["joins"][
+        "custodyJoin/retry/loginFinish/resumedBefore/busy/beforeIssuance/deleted"
+    ]
+    _need(_same(custody["tuple"][7], "hU")
+          and _same([cut[2] for cut in custody["cuts"][30:]],
+                    ["targetSend", "targetSend", "abort", "abortDelete", "abortDelete",
+                     "returnLoan", "collect", "offerNewIssue", "retryBeforeIssue",
+                     "retryBeforeIssue", "confirmDebtClear"]), "custodyRetryOrder", _CUSTODY)
+    installed = cases[_INSTALLED]["joins"]["installed_matrix/joined/loginFinish/ES256/cleanupRetry"]
+    _need(_same([cut[1] for cut in installed["cuts"][22:]],
+                ["Handback", "Receipt", "RetireAndWipe", "CleanupDelete",
+                 "RefuseIssuance", "CleanupRetry", "Settle"]), "installedRetryOrder", _INSTALLED)
+
+
+_NEGATIVE_SITES = (
+    ("missingFrame", 3, "", "RemoveFrame", "MissingLocalOccurrence"),
+    ("extraConsume", 6, "", "InsertConsumeAfterFive", "UnexpectedLocalOccurrence"),
+    ("earlyStage", 6, "", "MoveStageBeforeStatus", "ReorderedLocalOccurrence"),
+    ("duplicateIdle", 8, "", "InsertDuplicateIdleBeforeEight", "UnexpectedLocalOccurrence"),
+    ("refusedHead", 2, "/7", "SubstituteRefusedHead", "RefusalBeforeIntendedCut"),
+    ("missingFrameProducer", 4, "", "BreakFrameRefFromThree", "MissingProducer"),
+    ("secondReleaseConsumption", 10, "", "ConsumeReleaseResultTwice", "DuplicateConsumption"),
+    ("wrongGeneration", 4, "generation", "ChangeGenerationAtFour", "MismatchedGeneration"),
+    ("wrongSelection", 7, "", "TreatUnmappedAsExactAbsent", "IncompatibleReferenceClaimedExact"),
+    ("wrongFrame", 8, "frameID", "ChangeFrameAtEight", "MismatchedFrame"),
+    ("wrongOffset", 8, "offset", "ChangeOffsetAtEight", "WireAndDomGapOrMismatchedOffset"),
+    ("missingRelease", 9, "/7", "DropSuccessfulReleaseEvidence", "ReleaseEvidenceGapOrMissingEvidence"),
+    ("serverAsReceipt", 13, "", "ReplaceBrowserIntentRefWithServerResult", "ReceiptInputGapOrWrongProducer"),
+)
+
+
+def _ledger_negatives(cases, ledger, use):
+    negatives = ledger["negatives"]
+    _need(type(negatives) is list and len(negatives) == 13, "negativeCount", _CEREMONY, _FIRST)
+    for i, (name, sequence, field, change, reason) in enumerate(_NEGATIVE_SITES):
+        path = f"/tables/stepRows/entries/1222/{sequence}{field}"
+        if field and not field.startswith("/"):
+            path = f"/inputs/entries/1047/variant/{field}"
+        site = _case_site(path)
+        ref = _ref(use.root, sequence, "self")
+        literal = {"id": name, "at": ref, "first": ref, "field": _json_site(site),
+                   "change": change, "reason": reason}
+        _need(_same(negatives[i], literal), "negative", _CEREMONY, _FIRST, use=use, position=sequence)
+        _pointer(cases, site.path)
+
+
+_STEP_1222 = "/tables/stepRows/entries/1222"
+_VARIANT_1222 = "/inputs/entries/1047/variant"
+_GAPS = (
+    ("sourcePinReview", Site(_PLAN, ""), "ledgerShape",
+     "IndependentAdditionalDigestReview", "ConfirmProposedDigestsAtPinnedRevisions"),
+    ("productionAnchors", _case_site(_STEP_1222), "remainingCases",
+     "ProductionFaultAndBarrierOccurrences", "CurrentTypedNativeObservations"),
+    ("reachability", _case_site("/setups/entries/13"), "root1222",
+     "ReachablePreparationAndIntermediateObservations", "ReviewedOrderedPreparationFromEmptyTables"),
+    ("joinedProjections", _case_site(
+        "/joins/join~1ceremony_matrix~1signedOut~1ES256~1login~1absent~1complete/projectionEvidence"
+    ), "modelSharedCuts", "ExactProjectionRowsAndIdentityRefinement", "IndependentPerOccurrenceRefinement"),
+    ("wireAndDom", _case_site(_VARIANT_1222 + "/offset"), "rootTuple",
+     "ByteEndpointsAndExactHttpDom", "ReviewedWireGeometryAndDomAuthority"),
+    ("launchWitness", _case_site(_STEP_1222 + "/0"), "cut0",
+     "NativeEmptyLaunchAndAnnouncement", "OrderedStartupWithCurrentOwner"),
+    ("documentDelivery", _case_site(_STEP_1222 + "/1"), "fragmentScrub",
+     "IndependentDocumentSelectionDeliveryAndScrub", "CurrentDocumentBeforeStatusIntent"),
+    ("beforeSnapshot", _case_site("/tables/snapshots/entries/12/before"), "root1222",
+     "FullBeforeSnapshot", "ObservedReachablePopulationAndVolatileState"),
+    ("afterSnapshot", _case_site("/tables/snapshots/entries/12/after"), "root1222",
+     "FullAfterSnapshotDebtAndSlot", "ObservedDurableAndVolatilePostState"),
+    ("selectorSequence", Site(_ADVERSARIAL, "/S/vectors/missingFetch_run"), "cut3",
+     "ContinuousCleanHeadAndCompleteFrameAfterLaunch", "NoSpliceAcrossFiveRefusedHeads"),
+    ("physicalHandoff", _case_site(_STEP_1222 + "/4"), "workerCustody",
+     "PhysicalParkSubmitTakeAndCredit", "SameFrameAndCurrentLeaseWithCreditZeroToOne"),
+    ("loanIdentity", _case_site(_VARIANT_1222 + "/requestTicket"), "projectionLimits",
+     "ExactLoanIdentityDistinctFromRequest", "ReviewedRequestToLoanRefinement"),
+    ("consumeLoan", _case_site(_STEP_1222 + "/5"), "cut5",
+     "ActualUniqueLoanConsumption", "MatchingTransferFromFrameThroughHandoff"),
+    ("statusAuthority", _case_site(_STEP_1222 + "/6"), "cut6",
+     "CurrentAbsentStatusDecision", "ReachableAbsentCookieAndUnchangedActualStateIndependentOfEmptySlotExample"),
+    ("stageAuthority", _case_site(_STEP_1222 + "/7"), "cut7",
+     "SuccessfulAbsentRouteSelectionAndStaging", "ExactFrameAtOffsetZeroFromActualStatusDecision"),
+    ("stageAndSendClocks", _case_site(_VARIANT_1222), "completeAndAbort",
+     "OriginalStagingAndSendDeadlineNs", "IndependentlySampledClocksAndUnresetDeadline"),
+    ("sendProposal", _case_site(_STEP_1222 + "/8"), "publicationChecks",
+     "ActualProposalAndFinalLeaseCheck", "CurrentAttemptFenceBeforeOneFullSyscall"),
+    ("absenceLocks", Site(_CASES, "/publication_matrix/expectations/12699/9"), "orderedExclusion",
+     "ExactAbsentOnlyAcquisitionAndReverseRelease", "ReviewedApplicableResourcesAndRelease"),
+    ("releaseEvidence", _case_site(_STEP_1222 + "/9"), "cut9",
+     "ActualSuccessfulRelease", "ReverseReleaseResultOnThisAttempt"),
+    ("consumePublication", _case_site(_STEP_1222 + "/10"), "cut10",
+     "ActualResultConsumedOnce", "DistinctDispositionBeforeHandback"),
+    ("collection", _case_site(_STEP_1222 + "/11"), "cut11",
+     "ExactHandbackAndCollection", "SameLoanAndCreditOneToZeroIndependentOfExtraAccessAndRefusalProbes"),
+    ("finalSettlement", _case_site(_STEP_1222 + "/12"), "cut12",
+     "FinalSettlementAfterCollection", "DistinctSettlementThenWipeAndRelease"),
+    ("receiptInput", _case_site(_STEP_1222 + "/13"), "currentReceipt",
+     "IndependentReceiptInputAndActiveCallback", "SameIntentAndTicketOneFullValidationIndependentOfServerCompletion"),
+    ("healthyFollowup", _case_site("/tables/followup/freshLogin"), "root1222",
+     "ReachableDistinctHealthyControl", "IndependentConnectionAndIntentAfterCleanup"),
+    ("headReconciliation", Site(_CASES, "/head_matrix/open_items/tuple_join/affected_ordered_id_indices"),
+     "headPartner", "ExactCrossFamilyHeadTuple", "KeepSeventyFourDeficitsSeparateFromSixtyOneCandidates"),
+    ("publicationReconciliation", Site(_CASES, "/publication_matrix/joins/48847"), "publicationPartner",
+     "BystanderSetupReceiptClocksAndWireReconciliation", "IndependentPartnerRefinementIncludingAbsenceLocks"),
+    ("installedIdentity", Site(_CASES, "/installed_matrix/joins/installed_matrix~1joined~1signedOut~1ES256~1complete/tuple"),
+     "installedPartner", "InstalledIdentityAndBarrierAuthority", "IndependentlyReviewedAbsentTupleAndWire"),
+)
+_PLAN_GAP_SPANS = {
+    "ledgerShape": (23, 112), "root1222": (194, 201), "rootTuple": (220, 228),
+    "projectionLimits": (268, 316), "headPartner": (243, 247),
+    "publicationPartner": (248, 258), "installedPartner": (262, 264),
+}
+
+
+def _gap_clause(spans, key):
+    if key in _CONTRACT_SPANS:
+        path, first, last = _CONTRACT_SPANS[key]
+        return _citation(spans, (key, first, last), Version(path, _MODEL_CONTRACT))
+    if key == "remainingCases":
+        return _citation(spans, (key, 159, 177), Version(_R, "28a7aa87208671009ec8409b1861b78dec0a3087"))
+    if key in _PLAN_GAP_SPANS:
+        return _citation(spans, (key, *_PLAN_GAP_SPANS[key]), _PLAN)
+    return _clause_for_cut(spans, int(key[3:]))
+
+
+def _ledger_gaps(cases, ledger, spans, directed, use):
+    gaps = ledger["gaps"]
+    _need(type(gaps) is list and len(gaps) == 27, "ledgerGapCount", _CEREMONY, _FIRST, use=use)
+    for i, (name, site, clause, missing, needed) in enumerate(_GAPS):
+        literal = {"id": name, "at": _json_site(site), "authority": _gap_clause(spans, clause),
+                   "missing": missing, "needed": needed}
+        _need(_same(gaps[i], literal), "ledgerGap", _CEREMONY, _FIRST, use=use, position=i)
+        if site.version == _CASES:
+            _pointer(cases, site.path)
+        elif site.version == _ADVERSARIAL:
+            _pointer(directed, site.path)
+
+
+def _first_ledger(cases, ledger, spans, directed, layout, publication_index, segment):
+    _need(ledger.keys() == {"version", "scope", "histories", "sources", "gaps", "negatives"}
+          and _same(ledger["version"], 1) and _same(ledger["scope"], "AbsentStatusOne"),
+          "ledgerHeader")
+    histories = ledger["histories"]
+    _need(type(histories) is list and len(histories) == 1, "ledgerHistoryCount")
+    history = histories[0]
+    use = segment.use
+    _need(type(history) is dict and history.keys() == {"id", "root", "parents", "cuts", "partners", "gaps"}
+          and _same(history["id"], segment.case.join) and _same(history["parents"], [])
+          and _same(history["root"], _case_record(_CEREMONY, segment.case, "Id"))
+          and _same(history["gaps"], _HISTORY_GAPS), "ledgerHistory", _CEREMONY, _FIRST, use=use)
+    _directed_facts(directed, layout)
+    _ledger_cuts(history, segment, spans, directed)
+    _partners(cases, publication_index, history, use)
+    _retry_partner_discrepancies(cases)
+    _ledger_gaps(cases, ledger, spans, directed, use)
+    _ledger_negatives(cases, ledger, use)
+
+
+def _compare_pinned(raw):
+    cases = _decode(raw[_CASES])
+    _canonical_cases(cases, raw[_CASES])
+    ledger = _decode(raw[_JOINS])
+    _canonical_ledger(ledger, raw[_JOINS])
+    spans = _source_spans(ledger, raw)
+    publication_index = _parent_census(cases)
+    worlds, _ = _worlds(cases[_CEREMONY])
+    _first_ledger(cases, ledger, spans, _decode(raw[_ADVERSARIAL]), _decode(raw[_MODEL_LAYOUT]),
+                  publication_index, worlds[_FIRST - 1130].segments[-1])
+
+
+def inspect(blobs: Mapping[Version, bytes]) -> Invalid:
+    """Check supplied pinned blobs. The remaining independent gates leave this increment closed."""
+    try:
+        _compare_pinned(_read_pins(blobs))
+    except _Mismatch as failure:
+        return failure.diagnostic
+    except (IndexError, KeyError, TypeError, ValueError, OverflowError, RecursionError, AttributeError):
+        return Invalid("schema")
+    except MemoryError:
+        return Invalid("exhausted")
+    return Invalid("independentComparisonIncomplete")
