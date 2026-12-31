@@ -146,6 +146,12 @@ instagram_local_authorize :: proc(user: rawptr, request: soc.Authorization) -> b
  if attached < 0 {return false}
  same := instagram_same_dir(h.dir, attached)
  if posix.close(attached) != .OK || !same {return false}
+ if request.file_path != "" {
+  input := posix.openat(h.dir, "inputs", {.NOFOLLOW, .DIRECTORY, .CLOEXEC})
+  if input < 0 {return false}
+  same_input := instagram_same_dir(h.input, input)
+  if posix.close(input) != .OK || !same_input {return false}
+ }
  sealed: soc.Digest
  defer mem.zero_explicit(&sealed, size_of(sealed))
  return store.read(h.dir, "signing-v1.key", sealed[:]) &&
