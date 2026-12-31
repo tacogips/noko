@@ -218,7 +218,10 @@ def check_failed_sinks(binary, home):
             assert not list(home.iterdir())
 
 
-def check_frozen_help(binary, baseline, home):
+def check_frozen_help(binary, baseline, home, *, expected_fixture=None):
+    if expected_fixture is None:
+        expected_fixture = fixture
+
     def original(argv):
         if isinstance(baseline, dict):
             return baseline.pop(argv)
@@ -231,7 +234,7 @@ def check_frozen_help(binary, baseline, home):
         (("help", "ai"), "ai-guide"),
         (("ai", "--skill"), "ai-guide"),
     ):
-        probe(binary, home, args, stdout=fixture(name))
+        probe(binary, home, args, stdout=expected_fixture(name))
 
     root = original(("--help",))
     for args in (("--help",), ("-h",)):
@@ -264,6 +267,30 @@ def check_frozen_help(binary, baseline, home):
     assert not set(core).intersection(service) and QUERY_ID not in set(core + service)
 
 
+def integrated_ai_fixtures():
+    # The typed-decision changes added two command lines and one guide section.
+    # Verify the original guide bytes before using its new section as expected text.
+    additions = b"noko ai decide --help\nnoko ai decide-public --help\n"
+    guide_path = FIXTURES.parents[2] / "odin/guides/text/ai.md"
+    guide = guide_path.read_bytes()
+    split = b"\n## Public typed decisions and extractions\n"
+    previous, section, typed = guide.partition(split)
+    assert section == split and previous.endswith(b"\n") and typed.endswith(b"\n")
+    old_guide = fixture("ai-guide")
+    header, marker, _ = old_guide.partition(b"# noko ai\n")
+    assert marker and previous.count(additions) == 1
+    assert header + previous.replace(additions, b"", 1) == old_guide
+
+    old_help = fixture("ai-help")
+    anchor = b"  noko ai quota --help  (separate offline command, never starts a model)\n"
+    assert old_help.count(anchor) == 1
+    indented = b"  " + additions.replace(b"\nnoko", b"\n  noko")
+    return {
+        "ai-guide": header + guide,
+        "ai-help": old_help.replace(anchor, anchor + indented, 1),
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=lambda name: Path(name).resolve(strict=True))
@@ -275,12 +302,20 @@ def main():
     baseline = Path(args.baseline).resolve(strict=True)
     if args.binary.samefile(baseline):
         parser.error("baseline and candidate must be independent executables")
+    ai = integrated_ai_fixtures()
+
+    def expected_fixture(name):
+        return ai[name] if name in ai else fixture(name)
+
     with tempfile.TemporaryDirectory(prefix="noko-query-discovery-") as directory:
         home = Path(directory).resolve()
+        probe(baseline, home, ("ai", "--help"), stdout=fixture("ai-help"))
+        probe(baseline, home, ("help", "ai"), stdout=fixture("ai-guide"))
+        probe(baseline, home, ("ai", "--skill"), stdout=fixture("ai-guide"))
         check_new_help(args.binary, home)
         check_leaf_parse(args.binary, home)
         check_failed_sinks(args.binary, home)
-        check_frozen_help(args.binary, baseline, home)
+        check_frozen_help(args.binary, baseline, home, expected_fixture=expected_fixture)
     print("Subscription query discovery, refusals, pipe sentinels and frozen help matched.")
 
 

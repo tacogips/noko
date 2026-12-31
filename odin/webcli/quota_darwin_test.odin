@@ -2,7 +2,39 @@
 #+build darwin
 package webcli
 
+import "core:strings"
 import "core:testing"
+
+@(test)
+quota_serve_reviewed_synopsis_selects_the_quota_host :: proc(t: ^testing.T) {
+	help, reason := parse({"--help", "--quota"})
+	testing.expect_value(t, reason, "")
+	testing.expect_value(t, help.help, #load("../../tests/quotaquery/fixtures/serve-quota.txt", string))
+
+	line, _, _ := strings.partition(help.help, "\n")
+	prefix := "Usage: noko serve "
+	if !testing.expect(t, strings.has_prefix(line, prefix)) {return}
+	operands := line[len(prefix):]
+	tail: [8]string
+	count := 0
+	for word in strings.fields_iterator(&operands) {
+		if !testing.expect(t, count < len(tail)) {return}
+		switch word {
+		case "SERVICE": tail[count] = "local"
+		case "ROOT": tail[count] = "/private/catalog"
+		case "N": tail[count] = "3"
+		case: tail[count] = word
+		}
+		count += 1
+	}
+	request, rejected := parse(tail[:count])
+	testing.expect_value(t, rejected, "")
+	testing.expect_value(t, request.command, Command.Host)
+	testing.expect_value(t, request.profile, "local")
+	testing.expect_value(t, request.profile_dir, "/private/catalog")
+	testing.expect_value(t, request.quota_fd, i32(3))
+	testing.expect_value(t, request.port, u16(0))
+}
 
 @(test)
 quota_serve_parser_accepts_only_the_explicit_partition_launch :: proc(t: ^testing.T) {

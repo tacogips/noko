@@ -6,15 +6,16 @@ noko serve --profile SERVICE --profile-dir ROOT --graphql-quota-fd N --port 0
 ```
 
 Launch from a trusted local process that owns a private profile catalog and
-supplies a dedicated inherited read pipe on descriptor 3 or greater. The
+supplies a dedicated inherited read pipe on descriptor 3 through 2147483647. The
 launcher writes one bounded [quota grant frame](quotaquery.md#local-authority-and-profile-changes)
 and closes the writer. Each row delegates one catalog member, vendor and
 source to SERVICE until the row's monotonic expiry. The frame carries the
 member generation and catalog revision. A service partition can differ from
 the catalog's active member. An active member still needs its own delegated row.
 
-Supply each launch option once. The quota mount accepts the loopback host
-`127.0.0.1` and the normal serve port options. Port 0 selects a free port.
+Supply each launch option once. The quota mount defaults to `127.0.0.1:8787`.
+The optional `--host` accepts only `127.0.0.1`. Use `--port 0` as shown to
+let the operating system select a free port.
 Other resource flags and the instance writer, worker, settings and device
 authorization environment grants cause a usage error, including when those
 environment variables are empty. The process exits before readiness if the

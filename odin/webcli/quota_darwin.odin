@@ -6,19 +6,12 @@ import "core:strings"
 import "core:sys/posix"
 import "core:time"
 import lw "../localweb"
+import "../operator"
 import wc "../webconfig"
 import "../webhost"
 
 @(private)
-QUOTA_HELP :: `Usage: noko serve --profile SERVICE --profile-dir ROOT --graphql-quota-fd N [--host 127.0.0.1] [--port PORT]
-       noko serve --help --quota
-
-Mount only the subscriptionUsage query on authenticated loopback POST /graphql.
-SERVICE selects the server partition. ROOT is the absolute quota catalog.
-N is an inherited private read pipe carrying the explicit process grants for
-subjects delegated to SERVICE. Port 0 asks the operating system for a free port.
-This mode excludes all other option and environment resource grants.
-`
+QUOTA_HELP :: operator.QUOTA_SERVE_HELP
 
 // Installed before dispatch. The factory takes custody of fd on entry and
 // returns an opened quota mount on success. webhost owns the mount thereafter.
@@ -47,7 +40,7 @@ Quota_Option :: enum { Profile, Root, Grant, Host, Port }
 @(private)
 parse_quota :: proc(tail: []string, defaults: Request) -> (Request, string) {
 	request := defaults
-	if len(tail) == 2 && tail[0] == "--help" && tail[1] == "--quota" {
+	if operator.serve_query_help(tail) == .Serve {
 		request.command, request.help = .Help, QUOTA_HELP
 		return request, ""
 	}
