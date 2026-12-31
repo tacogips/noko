@@ -58,8 +58,11 @@ the current Odin consumer separate from model checks.
 
 Use `raven quint verify` for invariants and `raven quint refute` for required
 violations (Rust first). Check `raven veil install --check` for ready. Do not
-clean or reinstall the shared installation. Noko's Raven update belongs to its
-separate worktree. Do not change vendor/raven here. A missing engine leaves
+clean or reinstall the shared installation. Prepare Raven updates in a
+separate worktree. Keep the gitlink, exact bootstrap pin, compiler input
+list and pin tests in one reviewed change. Only use a revision on Raven's
+main branch. Compare old and new verdicts with the same obligations. Report
+any difference and retain the original evidence. A missing engine leaves
 the gate open. Only after no verdict may a single named model use Java with
 a recorded reason and teardown on exit. Keep every existing invariant, bound,
 negative control and replay.

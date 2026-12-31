@@ -265,4 +265,3 @@ Exact R field spellings grouped by dispatch table. The 119 reader queries, 110 w
 ### Admin queries • refuse (2)
 
 `gaBatchGetAccountAccessBindings` `gaBatchGetPropertyAccessBindings`
-
