@@ -16,8 +16,8 @@ when NOKO_INBOXPROOF {
 	@(private = "file")
 	inboxproof_native_row :: proc(r: ^Inboxproof_Reply_Replay, expected, op: string, first := "", second := "", third := "") -> bool {
 		actual, ok := inboxproof_reply_apply(r, op, {first, second, third})
-		return testing.expectf(r.t, ok && actual.result == expected, "%s(%s,%s,%s): expected %s got %s",
-			op, first, second, third, expected, actual.result)
+		return testing.expectf(r.t, ok && actual.result == expected, "%s(%s,%s,%s): expected %q got %q (row completed: %v)",
+			op, first, second, third, expected, actual.result, ok)
 	}
 
 	@(private = "file")
@@ -270,40 +270,62 @@ when NOKO_INBOXPROOF {
 
 	@(test)
 	inboxproof_reply_native_history_limit :: proc(t: ^testing.T) {
-		_ = inboxproof_native_check(t, "parser and journal step limits", proc(r: ^Inboxproof_Reply_Replay, _: rawptr) -> (ok: bool) {
-			if inboxproof_reply_parse_steps(task.INBOUND_MAX_STEPS, r) != .Worker ||
-			   inboxproof_reply_parse_steps(task.INBOUND_MAX_STEPS + 1, r) != .Invalid ||
-			   !inboxproof_native_project(r) {
+		for &worker_next in ([]bool{false, true}) {
+			name := "128th step is the reply worker" if worker_next else "128th data record conflicts"
+			if !inboxproof_native_check(t, name, inboxproof_native_history_case, &worker_next) do return
+		}
+	}
+
+	@(private = "file")
+	inboxproof_native_history_case :: proc(r: ^Inboxproof_Reply_Replay, user: rawptr) -> (ok: bool) {
+		worker_next := (^bool)(user)^
+		if !worker_next {
+			boundary := inboxproof_reply_parse_steps(task.INBOUND_MAX_STEPS, r)
+			over := inboxproof_reply_parse_steps(task.INBOUND_MAX_STEPS + 1, r)
+			if !testing.expectf(r.t, boundary == .Worker && over == .Invalid,
+				"inbound_parse for %d/%d steps: expected Worker/Invalid, got %v/%v",
+				task.INBOUND_MAX_STEPS, task.INBOUND_MAX_STEPS + 1, boundary, over) {
 				return false
 			}
-			custody := inboxproof_reply_owner(r)
-			if custody == nil do return false
-			w: Ees_Reply_Witness
-			if !inboxproof_reply_read_witness(r, &w) || !w.present do return false
-			p := Inboxproof_Reply_Progress{{head = &r.head, binding = r.b, receipt = r.receipt, witness = &w}, true, true}
-			if rh.inbound_activate(custody, r.b, inboxproof_reply_progress_gate(&p), r.at) != .Committed do return false
-			step := r.b.entry
-			for i in 1 ..< rh.INBOUND_STEP_LIMIT {
+		}
+		if !inboxproof_native_project(r) do return false
+		custody := inboxproof_reply_owner(r)
+		if !testing.expect(r.t, custody != nil, "history fixture has no custody") do return false
+		w: Ees_Reply_Witness
+		if !testing.expect(r.t, inboxproof_reply_read_witness(r, &w) && w.present, "history fixture has no exact witness") do return false
+		p := Inboxproof_Reply_Progress{{head = &r.head, binding = r.b, receipt = r.receipt, witness = &w}, r.log_synced, true}
+		activated := rh.inbound_activate(custody, r.b, inboxproof_reply_progress_gate(&p), r.at)
+		if !testing.expectf(r.t, activated == .Committed, "inbound_activate for history fixture: got %v", activated) do return false
+		step := r.b.entry
+		for i in 1 ..< rh.INBOUND_STEP_LIMIT {
+			next := r.b.worker_step
+			if !worker_next || i < rh.INBOUND_STEP_LIMIT-1 {
 				transient := fmt.tprintf("fixture-data-%d", i)
-				next, err := strings.clone(transient, r.a)
+				cloned, err := strings.clone(transient, r.a)
 				if err != nil do return false
-				if i == rh.INBOUND_STEP_LIMIT-1 do next = r.b.worker_step
-				if rh.inbound_record(custody, r.b, {step, "data", r.b.input, r.b.input}, next, r.at) != .Committed do return false
-				step = next
+				next = cloned
 			}
-			before := inboxproof_reply_journal_image(r) or_return
-			if !inboxproof_sql_count_is(r.probe.db, "SELECT count(*) FROM workflow_runtime_executions", 127) ||
-			   rh.inbound_record(custody, r.b, {step, "data", r.b.input, r.b.input}, "overflow", r.at) != .Conflict {
-				return false
-			}
-			after := inboxproof_reply_journal_image(r) or_return
-			if after != before do return false
-			return inboxproof_native_row(r, "Committed", "fence", "Valid", "Commit") &&
-				inboxproof_native_row(r, "Entered", "issue", "Current") &&
-				inboxproof_native_row(r, "Posted", "transport", "Current") &&
-				inboxproof_native_row(r, "Ok", "settle", "Refused", "Exact", "Commit") &&
-				inboxproof_sql_count_is(r.probe.db, "SELECT count(*) FROM workflow_runtime_executions", 128)
-		})
+			recorded := rh.inbound_record(custody, r.b, {step, "data", r.b.input, r.b.input}, next, r.at)
+			if !testing.expectf(r.t, recorded == .Committed, "inbound_record %d (%s to %s): got %v", i, step, next, recorded) do return false
+			step = next
+		}
+		count :: "SELECT count(*) FROM workflow_runtime_executions"
+		if !testing.expect(r.t, inboxproof_sql_count_is(r.probe.db, count, 127), "expected 127 committed data executions") do return false
+		before, read_before := inboxproof_reply_journal_image(r)
+		if !testing.expect(r.t, read_before, "read journal before extra data record") do return false
+		// The limit is a journal Conflict when the current step is data.
+		// A worker step passed to inbound_record is Denied at preflight.
+		expected := rh.Inbound_Status.Denied if worker_next else .Conflict
+		extra := rh.inbound_record(custody, r.b, {step, "data", r.b.input, r.b.input}, "overflow", r.at)
+		if !testing.expectf(r.t, extra == expected, "inbound_record at %s after 127 records: expected %v got %v", step, expected, extra) do return false
+		after, read_after := inboxproof_reply_journal_image(r)
+		if !testing.expect(r.t, read_after && after == before, "extra data record changed the journal or history") do return false
+		if !worker_next do return true
+		return inboxproof_native_row(r, "Committed", "fence", "Valid", "Commit") &&
+			inboxproof_native_row(r, "Entered", "issue", "Current") &&
+			inboxproof_native_row(r, "Posted", "transport", "Current") &&
+			inboxproof_native_row(r, "Ok", "settle", "Refused", "Exact", "Commit") &&
+			testing.expect(r.t, inboxproof_sql_count_is(r.probe.db, count, 128), "expected 127 data executions plus the reply execution")
 	}
 
 	@(private = "file")
@@ -436,8 +458,48 @@ when NOKO_INBOXPROOF {
 	@(test)
 	inboxproof_reply_native_send_precedence :: proc(t: ^testing.T) {
 		for &stop in ([]string{"Fenced", "Entered", "Posted"}) {
-			if !inboxproof_native_check(t, "send preflight and cancellation", inboxproof_native_send_case, &stop, .Discord) do return
+			if !inboxproof_native_check(t, stop, inboxproof_native_send_case, &stop, .Discord) do return
 		}
+	}
+
+	@(private = "file")
+	inboxproof_native_discord_restart :: proc(r: ^Inboxproof_Reply_Replay, cut: string) -> bool {
+		if !inboxproof_native_row(r, "Closed", "crash", "Keep") do return false
+		host, reader := &r.server.sources, r.reader
+		remote := &reader.remote
+		// Discord owns a source reservation. Only Telegram Updates acquires
+		// a second lock in inbound-accounts.v1 (ees_remote_reserve).
+		if !testing.expectf(r.t, remote.descriptor.operation == .Discord_Messages &&
+			remote.account_lock < 0 && host.remote.account_dir < 0, "%s: Discord reservation layout", cut) {
+			return false
+		}
+		name := cstring(&remote.reservation_name[0])
+		remote.reservation = i32(posix.openat(posix.FD(host.dir), name, {.RDWR, .NOFOLLOW, .NONBLOCK, .CLOEXEC}, {}))
+		if !testing.expectf(r.t, remote.reservation >= 0 && ees_source_lock(remote.reservation) &&
+			posix.fstat(posix.FD(remote.reservation), &remote.reservation_info) == .OK,
+			"%s: reacquire Discord source reservation", cut) {
+			return false
+		}
+		if !testing.expectf(r.t, ees_checkpoint_open(host, reader, r.a), "%s: reopen source checkpoint", cut) do return false
+		cp, read := ees_checkpoint(&reader.store, r.a)
+		if !testing.expectf(r.t, read && ees_remote_seen_open(host, reader, &cp), "%s: read checkpoint and reopen seen chain", cut) do return false
+		r.cp = cp
+		reader.disabled = false
+		return testing.expectf(r.t, ees_remote_recheck(host, reader, r.a), "%s: verify reopened source authority", cut) &&
+			testing.expectf(r.t, inboxproof_reply_open_stores(r), "%s: reopen inbound stores", cut)
+	}
+
+	@(test)
+	inboxproof_reply_native_discord_reopen :: proc(t: ^testing.T) {
+		_ = inboxproof_native_check(t, "Discord reserved projection reopen", proc(r: ^Inboxproof_Reply_Replay, _: rawptr) -> bool {
+			if !inboxproof_native_project(r) || !inboxproof_native_discord_restart(r, "Reserved") do return false
+			image, read := inboxproof_reply_observe(r)
+			return testing.expectf(r.t, read && image.open && image.armed && image.claim == "Reserved" &&
+				image.outcome == "Absent" && image.witness == "Exact" && image.log == "Durable" &&
+				image.session != {} && image.session == r.admitted && image.log_id == image.session &&
+				image.owner == {} && image.attempt == {} && image.callbacks == 0 && image.posts == 0,
+				"Discord reserved projection after reopen: read=%v image=%+v", read, image)
+		}, platform = .Discord)
 	}
 
 	@(private = "file")
@@ -465,12 +527,19 @@ when NOKO_INBOXPROOF {
 		r.send.current = false
 		if !inboxproof_native_row(r, "Ok", "settle", "Confirmed" if phase == "Posted" else "Lost",
 			"Conflict" if phase == "Posted" else "Exact", "Commit") ||
-		   !inboxproof_native_restart(r, "Uncertain") {
+		   !inboxproof_native_discord_restart(r, phase) {
 			return false
 		}
-		image := inboxproof_reply_observe(r) or_return
-		return image.callbacks == (0 if phase == "Fenced" else 1) &&
-			image.posts == (1 if phase == "Posted" else 0) && !image.journal_settled
+		image, read := inboxproof_reply_observe(r)
+		if !testing.expectf(r.t, read && image.outcome == "Uncertain" && image.claim == "Released" &&
+			image.terminal_snapshot && image.owner == {} && image.attempt == r.admitted &&
+			inboxproof_reply_check_fence(&r.probe, true), "%s: expected released Uncertain fence after reopen, read=%v image=%+v",
+			phase, read, image) {
+			return false
+		}
+		return testing.expectf(r.t, image.callbacks == (0 if phase == "Fenced" else 1) &&
+			image.posts == (1 if phase == "Posted" else 0) && !image.journal_settled,
+			"%s: reopened callbacks=%d posts=%d journalSettled=%v", phase, image.callbacks, image.posts, image.journal_settled)
 	}
 
 	@(private = "file")
