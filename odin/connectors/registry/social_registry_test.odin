@@ -14,7 +14,7 @@ shipped_social_inventory_and_selectors :: proc(t: ^testing.T) {
 	counts := [Social_Family]int{
 		.Invalid = 0,
 		.Google_Analytics = 251, .Google_Marketing = 42, .Instagram = 54,
-		.Meta_Marketing = 29, .Thread = 37, .TikTok_Business = 9, .X = 65, .YouTube = 11,
+		.Meta_Marketing = 30, .Thread = 37, .TikTok_Business = 9, .X = 65, .YouTube = 11,
 	}
 	for family in Social_Family {
 		if family == .Invalid {continue}
@@ -32,6 +32,8 @@ shipped_social_inventory_and_selectors :: proc(t: ^testing.T) {
 	}{
 		{.Meta_Marketing, {"auth"}, ""},
 		{.Meta_Marketing, {"broker"}, ""},
+		{.Meta_Marketing, {"broker-install-decision"}, ""},
+		{.Meta_Marketing, {"plan", "reconcile"}, "plan.reconcile"},
 		{.Meta_Marketing, {"catalog", "list"}, ""},
 		{.Meta_Marketing, {"health"}, ""},
 		{.Meta_Marketing, {"version"}, ""},
