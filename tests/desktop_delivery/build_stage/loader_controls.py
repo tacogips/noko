@@ -6,9 +6,13 @@ import hashlib
 import os
 from pathlib import Path
 import struct
+import sys
 import tempfile
 
+# Python isolated mode omits the script directory from the import path.
+sys.path.insert(0, os.fspath(Path(__file__).resolve().parent))
 from check import REPO, ROLES, check, digest, inspect_image, load_module, parse_pin, run
+from stage_preflight_controls import StageControls, archive_case, build_observer, fault_controls, static_controls
 
 REVISION = "1" * 40
 VERSION = "1.2.3-rc.7+loader.fixture"
@@ -213,7 +217,7 @@ def receipt_controls(driver, env, workspace, box, receipt, icon, image):
         record_file.write_bytes(original)
 
 
-def fixture_case(driver, env, parent, release, icon):
+def fixture_case(driver, env, parent, release, icon, observer):
     private = parent / ("Release fixture" if release else "Check fixture")
     source, toolchain, workspace = (private / name for name in ("source tree", "toolchain tree", "build workspace"))
     for directory in (source, toolchain, workspace):
@@ -268,6 +272,10 @@ def fixture_case(driver, env, parent, release, icon):
         check(data[start:end] == struct.pack(">Q", len(image)) + hashlib.sha256(image).digest(),
               f"{verb} {leaf}: clean image length and digest")
     receipt_controls(driver, env, workspace, box, receipt, icon, image)
+    controls = StageControls(driver, env, observer, workspace, box,
+                             [generation, pin, icon, digest(icon.read_bytes())], private)
+    static_controls(controls, receipt, image, forbidden_images()[0][1])
+    fault_controls(controls, private, archive_case, image)
 
     for label, forbidden in forbidden_images():
         for capture in private.glob("argv.*"):
@@ -299,9 +307,10 @@ def main():
         assets = load_module("delivery_loader_icon", REPO / "packaging/desktop/make_stage_icon.py")
         icon = private / "NokoAppIcon.icns"
         icon.write_bytes(assets.make_icon())
+        observer = build_observer(private, env)
         for release in (False, True):
-            fixture_case(driver, env, private, release, icon)
-    print("Checked six native build vectors and native refusal of mutated receipts and forbidden images.")
+            fixture_case(driver, env, private, release, icon, observer)
+    print("Checked six native build vectors, receipt and loader refusals, and native stage preflight controls.")
 
 
 if __name__ == "__main__":

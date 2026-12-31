@@ -15,13 +15,22 @@ Gate :: struct {
 	id: dd.Root_ID,
 	request: dd.Request,
 	used: bool,
+	calls, cancellation_checks, cancel_at: int,
 }
 
 consume_fixture :: proc(data: rawptr, id: dd.Root_ID, request: dd.Request) -> dd.Error {
 	gate := (^Gate)(data)
-	if gate == nil || gate.used || gate.id != id || gate.request != request do return .Authority
+	if gate == nil do return .Authority
+	gate.calls += 1
+	if gate.used || gate.id != id || gate.request != request do return .Authority
 	gate.used = true
 	return .None
+}
+
+cancel_fixture :: proc(data: rawptr) -> bool {
+	gate := (^Gate)(data)
+	gate.cancellation_checks += 1
+	return gate.cancellation_checks == gate.cancel_at
 }
 
 open_dir :: proc(path: string) -> (posix.FD, dd.Root_ID, bool) {
@@ -105,7 +114,7 @@ build_case :: proc(w: ^local.Workspace, id: dd.Root_ID, arguments: []string, mod
 	n, numeric := strconv.parse_u64_of_base(arguments[6], 10)
 	if !numeric do return 2
 	request := dd.Build_Request{version = arguments[5], build_number = n}
-	gate := Gate{id, {verb = .Build, build_request = request}, false}
+	gate := Gate{id = id, request = {verb = .Build, build_request = request}}
 	if input_error := local.workspace_build_inputs(w, inputs); input_error != .None do return 2
 	// lifetime: both the synchronous operation and its callback end before gate.
 	if granted && local.workspace_authorize(w, {data = rawptr(&gate), consume = consume_fixture}) != .None do return 2
@@ -117,7 +126,7 @@ build_case :: proc(w: ^local.Workspace, id: dd.Root_ID, arguments: []string, mod
 	return 0
 }
 
-stage_case :: proc(w: ^local.Workspace, id: dd.Root_ID, arguments: []string, granted: bool) -> int {
+stage_case :: proc(w: ^local.Workspace, id: dd.Root_ID, arguments: []string, granted: bool, observation: ^Stage_Observation = nil) -> int {
 	if len(arguments) != 4 do return 2
 	pin, parsed := parse_pin(arguments[0], arguments[1])
 	if !parsed do return 2
@@ -127,12 +136,24 @@ stage_case :: proc(w: ^local.Workspace, id: dd.Root_ID, arguments: []string, gra
 	metadata := dd.Metadata{icon = icon}
 	if !decode(arguments[3], metadata.icon_digest[:]) do return 2
 	build_pin := dd.Build_Pin{pin.generation, pin.digest}
-	gate := Gate{id, {verb = .Stage, build = build_pin}, false}
+	gate := Gate{id = id, request = {verb = .Stage, build = build_pin}}
+	authority := local.Workspace_Authority{data = rawptr(&gate), consume = consume_fixture}
+	if observation != nil {
+		gate.cancel_at = observation.cancel_at
+		authority.cancelled = cancel_fixture
+		if observation.deny do gate.request = {}
+	}
 	// lifetime: both the synchronous operation and its callback end before gate.
-	if granted && local.workspace_authorize(w, {data = rawptr(&gate), consume = consume_fixture}) != .None do return 2
+	if granted && local.workspace_authorize(w, authority) != .None do return 2
 	defer local.workspace_clear_authority(w)
-	staged, outcome := local.stage(w, build_pin, metadata)
-	if !done(outcome) do return 1
+	staged: dd.Bundle_Pin
+	outcome: dd.Outcome
+	if observation == nil {
+		staged, outcome = local.stage(w, build_pin, metadata)
+	} else {
+		staged, outcome = observe_stage(w, build_pin, metadata, &gate, observation)
+	}
+	if !done(outcome) do return 1 if staged == {} else 2
 	if !gate.used || outcome.publication != .Committed do return 2
 	print_pin(staged.generation, staged.digest)
 	return 0
@@ -192,6 +213,8 @@ run_case :: proc(args: []string) -> int {
 	case "build", "build-ungranted": code = build_case(&workspace, id, args[2:], .Check, args[0] == "build")
 	case "build-release": code = build_case(&workspace, id, args[2:], .Release, true)
 	case "stage", "stage-ungranted": code = stage_case(&workspace, id, args[2:], args[0] == "stage")
+	case "stage-observe", "stage-observe-ungranted", "stage-observe-denied":
+		code = stage_observation_case(&workspace, id, args[2:], args[0] != "stage-observe-ungranted", args[0] == "stage-observe-denied")
 	case "inspect", "inspect-deny-allocation": code = inspect_case(&workspace, args[2:], args[0] == "inspect-deny-allocation")
 	}
 	closed := local.workspace_close(&workspace)

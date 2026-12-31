@@ -325,6 +325,7 @@ def main():
         refused = run([driver, "build", workspace, *bad_inputs, "0.1.0-fixture.a", "1"], env, expected=1)
         check(b"Stale" in refused.stderr.split() and not list(workspace.iterdir()), "stale prepared input refused")
         products = []
+        preflight = load_module("native_stage_preflight", Path(__file__).with_name("stage_preflight_controls.py"))
         for number, letter in enumerate("ab", 1):
             version = f"0.1.0-fixture.{letter}+offline"
             build_pin = parse_pin(run([driver, "build", workspace, *build_args, version, str(number)], env))
@@ -333,6 +334,7 @@ def main():
             stage_args = [*build_pin, icon, icon_digest]
             if number == 1:
                 stage_controls(driver, env, workspace, source_box, stage_args)
+                preflight.real_controls(driver, env, workspace, source_box, stage_args, private / "stage syscall controls")
             bundle_pin = parse_pin(run([driver, "stage", workspace, *stage_args], env))
             staged_box = workspace / f"stage-{bundle_pin[0]}"
             denied_allocation = run([driver, "inspect-deny-allocation", workspace, *bundle_pin], env, expected=1)
