@@ -18,6 +18,7 @@ import "spec"
 Invocation_Media :: struct {
 	state: Media_Operation,
 	rights: [MAX_RELATED_RIGHTS]sa.Binding,
+	root_rights: [MAX_RELATED_RIGHTS][spec.MAX_ATTACHMENTS]sa.Binding,
 	access: [MAX_RELATED_RIGHTS]Media_Binding,
 	steps: [spec.MAX_ATTACHMENTS]soc.Processing_Step,
 	coordinates: [spec.MAX_ATTACHMENTS]string,
@@ -153,6 +154,9 @@ invocation_media_close :: proc(op: ^Operation) -> bool {
 	m := op.media
 	if m == nil {return true}
 	for &binding in m.rights[:m.count] {sa.binding_destroy(&binding)}
+	for &bindings in m.root_rights[:m.count] {
+		for &binding in bindings {sa.binding_destroy(&binding)}
+	}
 	op.media = nil
 	return media_close(&m.state)
 }
@@ -189,7 +193,16 @@ invocation_extend_access :: proc(op: ^Operation) {
 	if op.media != nil {
 		for &binding in op.media.rights[:op.media.count] {
 			generation := generation_digest(&binding, nil)
+			frame(&h, binding.need.file_root)
 			frame_bytes(&h, generation[:])
+		}
+		for &bindings in op.media.root_rights[:op.media.count] {
+			for &binding in bindings {
+				if !binding.valid {continue}
+				generation := generation_digest(&binding, nil)
+				frame(&h, binding.need.file_root)
+				frame_bytes(&h, generation[:])
+			}
 		}
 	}
 	op.main_access.generation = finish(&h)
@@ -237,22 +250,33 @@ invocation_media_bind :: proc(op: ^Operation, m: ^Invocation_Media) -> soc.Categ
 			need.limits.request_bytes = min(capacity.request_bytes, spec.MAX_FILE_BYTES + u64(MEDIA_MAX_PHASES)*spec.MAX_DOCUMENT)
 			need.limits.response_bytes = min(capacity.response_bytes, u64(need.limits.requests)*WRITER_REPLY_BYTES)
 		}
-		binding: sa.Binding
-		status: auth.Status
-		if legacy {
-			need.origin = .X_Legacy_Upload
-			binding, status = account_bind_upload(op.env.account, need, &op.main, op.allocator)
+		if legacy {need.origin = .X_Legacy_Upload}
+		if role == .X_Writer && len(o.attachments) != 0 {
+			first := -1
+			for item, file in o.attachments {
+				if right == spec.operation_right(.create_media_metadata) && item.alt == nil {continue}
+				root, allowed := invocation_policy_root(op.env.account, role, alias, item.ref.path, op.allocator)
+				if !allowed {return .Denied}
+				need.file_root = root
+				binding, status := invocation_media_right(op, need, legacy)
+				if status != .Ok {return .Denied}
+				// Publish each owned binding to the cleanup owner before
+				// inspecting another attachment.
+				if first < 0 {
+					first = file
+					m.rights[i] = binding
+					m.count += 1
+				} else {
+					m.root_rights[i][file] = binding
+				}
+			}
+			if first < 0 {return .Denied}
 		} else {
-			binding, status = sa.bind(op.env.account, need, op.allocator)
+			binding, status := invocation_media_right(op, need, legacy)
+			if status != .Ok {return .Denied}
+			m.rights[i] = binding
+			m.count += 1
 		}
-		if status != .Ok {return .Denied}
-		identity, main := sa.binding_identity(&binding), sa.binding_identity(&op.main)
-		if identity.subject != main.subject || identity.issuer != main.issuer {
-			sa.binding_destroy(&binding)
-			return .Denied
-		}
-		m.rights[i] = binding
-		m.count += 1
 		m.access[i] = {access(&m.rights[i], nil, &op.command), need.limits.request_bytes}
 	}
 	invocation_extend_access(op)
@@ -265,6 +289,11 @@ invocation_media_current :: proc(op: ^Operation) -> bool {
 	if op.media == nil {return true}
 	for &binding in op.media.rights[:op.media.count] {
 		if sa.revalidate(op.env.account, &binding) != .Ok {return false}
+	}
+	for &bindings in op.media.root_rights[:op.media.count] {
+		for &binding in bindings {
+			if binding.valid && sa.revalidate(op.env.account, &binding) != .Ok {return false}
+		}
 	}
 	return true
 }
@@ -281,7 +310,12 @@ invocation_media_credential :: proc(user: rawptr, phase: Media_Phase, input: soc
 	if phase.access != op.main_access {
 		binding = nil
 		for related, i in m.access[:m.count] {
-			if phase.access == related.access {binding = &m.rights[i]; break}
+			if phase.access != related.access {continue}
+			binding = &m.rights[i]
+			if int(phase.file) < len(m.root_rights[i]) && m.root_rights[i][phase.file].valid {
+				binding = &m.root_rights[i][phase.file]
+			}
+			break
 		}
 	}
 	if binding == nil || sa.Operation(phase.right.id) != binding.need.right.id ||
@@ -674,4 +708,22 @@ invocation_close_resources :: proc(op: ^Operation) -> bool {
 	memory_closed := memory_close(op.memory)
 	op.memory = nil
 	return media_closed && roots_closed && document_closed && memory_closed
+}
+
+@(private)
+invocation_media_right :: proc(op: ^Operation, need: sa.Need, legacy: bool) -> (sa.Binding, auth.Status) {
+	binding: sa.Binding
+	status: auth.Status
+	if legacy {
+		binding, status = account_bind_upload(op.env.account, need, &op.main, op.allocator)
+	} else {
+		binding, status = sa.bind(op.env.account, need, op.allocator)
+	}
+	if status != .Ok {return {}, status}
+	identity, main := sa.binding_identity(&binding), sa.binding_identity(&op.main)
+	if identity.subject != main.subject || identity.issuer != main.issuer {
+		sa.binding_destroy(&binding)
+		return {}, .Conflict
+	}
+	return binding, .Ok
 }

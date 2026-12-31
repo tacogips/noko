@@ -236,6 +236,11 @@ init_operation :: proc(op: ^Operation, env: ^Environment, command: Command, allo
 	if cmd.primary != {} {grant = {sa.Operation(cmd.primary.id), cmd.primary.name}}
 	need := sa.Need{profile = profile(cmd.id, env.credential), origin = env.origin, credential = env.credential,
 		account = cmd.account, right = right, grant = grant, target = policy_target, limits = limits}
+	if is_media && cmd.operands.attachments == nil {
+		root, found := invocation_policy_root(env.account, need.profile, cmd.account, cmd.read_grants[0], allocator)
+		if !found {return .Denied}
+		need.file_root = root
+	}
 	status: auth.Status
 	op.main, status = sa.bind(env.account, need, allocator)
 	if status != .Ok {return .Denied}
