@@ -144,17 +144,93 @@ native_store :: proc() -> Store {
 }
 
 @(private)
+Source_State :: struct {
+	reader: ^Reader,
+	local: ^Local,
+	overview: Overview_Cache,
+	allocator: mem.Allocator,
+}
+
+@(private)
 source_open :: proc(env: appmodel.Env, a: mem.Allocator) -> (rawptr, bool) {
-	r, ok := reader_open(native_store(), env.home, a)
-	return r, ok
+	s, err := new(Source_State, a)
+	if err != nil {return nil, false}
+	s.allocator = a
+	ok: bool
+	s.reader, ok = reader_open(native_store(), env.home, a)
+	if !ok {free(s, a); return nil, false}
+	s.local, ok = local_open(env.home, a)
+	if !ok {reader_close(s.reader); free(s, a); return nil, false}
+	return s, true
+}
+
+@(private)
+Overview_Cache :: struct {
+	entries: [MAX_ENTRIES]Entry,
+	services: [MAX_SERVICES]Service,
+	count, service_count, skipped: int,
+	cut, absent: bool,
+}
+
+@(private)
+save_overview :: proc(cache: ^Overview_Cache, data: ^Data) {
+	cache.count = copy(cache.entries[:], data.entries)
+	cache.service_count = copy(cache.services[:], data.services)
+	cache.skipped, cache.cut, cache.absent = data.skipped, data.cut, data.absent
+}
+
+@(private)
+load_overview :: proc(cache: ^Overview_Cache, draft: ^appmodel.Draft) -> (^Data, bool) {
+	data, ok := appmodel.draft_new(draft, Data)
+	if !ok {return nil, false}
+	entries, entry_err := make([]Entry, cache.count, draft.allocator)
+	services, service_err := make([]Service, cache.service_count, draft.allocator)
+	if entry_err != nil || service_err != nil {return nil, false}
+	copy(entries, cache.entries[:cache.count])
+	copy(services, cache.services[:cache.service_count])
+	data^ = {entries = entries, services = services, skipped = cache.skipped, cut = cache.cut, absent = cache.absent}
+	return data, true
 }
 
 @(private)
 source_read :: proc(state: rawptr, full: bool, stop: ^appservice.Signal, draft: ^appmodel.Draft, problem: ^appmodel.Problem) -> appmodel.Read_Status {
-	return reader_read((^Reader)(state), full, stop, draft, problem)
+	s := (^Source_State)(state)
+	local_poll(s.local)
+	if full {s.local.prompt = {}}
+	status := reader_read(s.reader, full, stop, draft, problem)
+	if status == .Published {save_overview(&s.overview, (^Data)(draft.data))}
+	if !s.local.enabled {return status}
+	if stop != nil && appservice.signal_stopped(stop) {return .Unchanged}
+	data: ^Data
+	ok := true
+	if status == .Published {
+		data = (^Data)(draft.data)
+	} else {
+		data, ok = load_overview(&s.overview, draft)
+	}
+	if ok {
+		if status == .Failed || status == .Damaged {data.overview_problem = problem^}
+		ok = local_publish(s.local, data, draft.allocator)
+	}
+	if !ok {
+		s.local.valid = false
+		clear_selection(s.local)
+		appmodel.problem_set(problem, "Local Operations could not publish a fresh view.")
+		return .Failed
+	}
+	return .Published
+}
+
+@(private)
+source_act :: proc(state: rawptr, action: appmodel.Action, stop: ^appservice.Signal) -> u8 {
+	if action.verb < u8(Local_Verb.Connect) || action.verb > u8(Local_Verb.Seek) {return appmodel.CODE_UNSUPPORTED}
+	return u8(local_action((^Source_State)(state).local, action, stop))
 }
 
 @(private)
 source_close :: proc(state: rawptr) {
-	reader_close((^Reader)(state))
+	s := (^Source_State)(state)
+	local_close(s.local)
+	reader_close(s.reader)
+	free(s, s.allocator)
 }

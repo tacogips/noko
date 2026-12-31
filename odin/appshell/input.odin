@@ -97,7 +97,7 @@ shell_key :: proc(sh: ^Shell, e: window.Key) -> bool {
 		}
 		switch e.key_code {
 		case window.KEY_R:
-			appmodel.hub_refresh(sh.model.hub)
+			refresh_sources(sh)
 			return true
 		case window.KEY_W:
 			if sh.win != nil {_ = window.perform_close(sh.win)}

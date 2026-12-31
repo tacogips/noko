@@ -27,6 +27,8 @@ Screen :: struct {
 	destroy: proc(state: rawptr, a: mem.Allocator),
 	build:   proc(state: rawptr, v: ^View, f: ^Frame),
 	event:   proc(state: rawptr, v: ^View, e: Event) -> (redraw: bool),
+	// Optional synchronous invalidation before a shell-wide refresh.
+	refresh: proc(state: rawptr, v: ^View),
 	menu:    proc(state: rawptr, v: ^View, m: ^Menu), // may be nil
 	// A completion for the active screen's current Desk ticket. Runs on the
 	// main thread after the desktop pump and model updates.
@@ -49,6 +51,13 @@ View :: struct {
 view_presented :: proc(v: ^View) -> bool {
 	sh := v.shell
 	return sh.content_valid && !sh.dirty && !sh.shown_pending
+}
+
+// Refuse content input until a fresh frame is committed.
+view_invalidate :: proc(v: ^View) {
+	if v.section != v.shell.active {return}
+	drop_content(v.shell)
+	v.shell.dirty = true
 }
 
 // Borrowed until the next model update.

@@ -6,6 +6,7 @@ package operations_screen
 import "core:fmt"
 import "core:mem"
 
+import appmodel "../../appmodel"
 import appshell "../../appshell"
 import runhome "../../runhome"
 import runs_screen "../runs"
@@ -37,6 +38,7 @@ LOG_ROW :: f32(24)
 @(private)
 Screen_State :: struct {
 	attention, log: appshell.List,
+	local: Local_Screen,
 	counted:        Tally, // of the Runs publication below; counts and row indices only
 	counted_of:     u64, // that publication, 0 none
 	visits:         int, // rows counted, in tests
@@ -250,7 +252,11 @@ screen_build :: proc(state: rawptr, v: ^appshell.View, f: ^appshell.Frame) {
 	x := v.area.left + LEFT
 	width := v.area.width - 2 * LEFT
 	appshell.frame_label(f, "Operations", .Title, x, v.area.top + 30, 200, theme.ink)
-	if problem := appshell.view_problem(v); problem != "" {
+	local_toggle(&s.local, v, f)
+	if s.local.active {draw_local(&s.local, v, f); return}
+	problem := appshell.view_problem(v)
+	if data, ok := log_of(v); problem == "" && ok {problem = appmodel.problem_text(&data.overview_problem)}
+	if problem != "" {
 		appshell.frame_label(f, problem, .Body, x + 220, v.area.top + 30, max(width - 220, 0), theme.coral)
 	}
 	runs, ok := runs_screen.data_of(v)
@@ -282,6 +288,8 @@ screen_build :: proc(state: rawptr, v: ^appshell.View, f: ^appshell.Frame) {
 @(private)
 screen_event :: proc(state: rawptr, v: ^appshell.View, e: appshell.Event) -> bool {
 	s := (^Screen_State)(state)
+	if local_event(&s.local, v, e) {return true}
+	if s.local.active {return false}
 	#partial switch e.kind {
 	case .Scroll:
 		if runs, ok := runs_screen.data_of(v); ok && ui.rect_contains(attention_area(v), e.point) {

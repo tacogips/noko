@@ -395,12 +395,25 @@ desk_result :: proc(out: ^window.Result, f: Desk_Failure) {
 }
 
 @(private)
+refresh_sources :: proc(sh: ^Shell) {
+	screen := &sh.screens[sh.active]
+	if screen.refresh != nil {
+		view := view_of(sh, sh.active)
+		screen.refresh(sh.states[sh.active], &view)
+		drop_content(sh)
+		sh.dirty = true
+	}
+	appmodel.hub_refresh(sh.model.hub)
+	request_redraw(sh)
+}
+
+@(private)
 menu_choose :: proc(sh: ^Shell, id: u64) {
 	switch id {
 	case ID_OPEN:
 		sh.intents.open = true
 	case ID_REFRESH:
-		appmodel.hub_refresh(sh.model.hub)
+		refresh_sources(sh)
 	case ID_QUIT:
 		sh.intents.quit = true
 	case:

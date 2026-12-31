@@ -4,6 +4,7 @@
 // docs/migration/noko-app-runs.md, sections 5.4 and 8.
 package operations_screen
 
+import appmodel "../../appmodel"
 import appshell "../../appshell"
 import runs_screen "../runs"
 
@@ -19,6 +20,7 @@ SCREEN :: appshell.Screen {
 		id         = ID,
 		open       = source_open,
 		read       = source_read,
+		act        = source_act,
 		close      = source_close,
 		visible_ms = 2000,
 		hidden_ms  = 30000,
@@ -27,6 +29,7 @@ SCREEN :: appshell.Screen {
 	destroy = screen_destroy,
 	build = screen_build,
 	event = screen_event,
+	refresh = refresh_local,
 	uses = runs_screen.ID,
 }
 
@@ -49,6 +52,8 @@ Service :: struct {
 }
 
 Data :: struct {
+	overview_problem: appmodel.Problem,
+	local: ^Local_Data, // lifetime: snapshot arena, nil for overview-only reads
 	entries:  []Entry, // lifetime: snapshot arena; newest first
 	services: []Service, // lifetime: snapshot arena; ordered by name
 	skipped:  int, // lines that are not in the format
