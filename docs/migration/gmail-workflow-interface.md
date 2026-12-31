@@ -57,3 +57,50 @@ noko connector gmail draft_create --account A --grant draft_create --status ID
 
 Keep the callback and outcome contracts in C. D and E supply the mailbox
 and intent implementations under the limits in catalogparity.md.
+
+## Production composition
+
+`cmd/noko/gmail_workflow_darwin.odin:gmail_workflow_adapter` binds
+the following package-level procedures when compiled into `cmd/noko`:
+
+```odin
+gmail_workflow_collect :: proc(ctx: rawptr, work: ^rh.Native_Gmail_Work) -> (rh.Native_Gmail_Collection, rh.Native_Result)
+gmail_workflow_draft_approval :: proc(ctx: rawptr, view: fp.Gmail_View, binding: rh.Native_Gmail_Binding, preview: rh.Native_Connector_Preview,
+                                      apply, confirm: string, fresh: bool) -> ([32]u8, bool)
+gmail_workflow_draft :: proc(ctx: rawptr, work: ^rh.Native_Gmail_Work) -> (rh.Native_Gmail_Draft, rh.Native_Result)
+```
+
+D supplies the collection procedure. E supplies both draft procedures.
+The callbacks receive a nil context in the CLI and acquire their own
+synchronous owners. The CLI
+installs registry acceptance and the nonsecret binding callbacks for
+both catalog launch and saved-run reopen. These callbacks identify the
+private app, credential root and Google subdirectory by device and
+inode. They never lease or refresh during admission.
+
+E's preview uses `gmail_workflow_binding(nil, op, view)` after checking
+the typed draft step and local authority, and authenticates the exact
+review with the independently loaded binding. Use the host's
+`gmail_workflow_lease(work, oauth_client, rejected)` to pin the first
+lease and refresh to that same login and exact scope set. The caller
+destroys the returned lease. Its access token is borrowed only for the
+request. `gmail_workflow_lease_live(work, &lease)` checks scope, login,
+generation, expiry margin, private roots and current worker authority
+at use. Use it for send admission and again before committing effects.
+The refresh client must be configured for the fixed Google OAuth token
+endpoint.
+
+D constructs a `gmail.Request` from the typed view with `.Collect` or
+`.Resume`, `account`, `q`, `first`, and `has_q = true`. The helpers
+`gmail.required_grants`, `gmail.authority_of`, `gmail.execute` and the
+existing collection store own mailbox behavior. Keep the adapter's
+deadline within the work deadline and `runhost.GMAIL_READ_LIMIT` for
+each read. Construct expiring grants under principal `google`. Preserve
+the existing page projections and checkpoints.
+
+C's offline driver substitutes only the catalog-selected bytes at the
+runhost boundary and typed effect callbacks. It exercises the production
+public catalog start, saved-run reopen, consumed ticket, bounded receipt
+and crash recovery. The stock CLI covers real catalog registration,
+export, stale head, help and local refusals. The driver does not stand
+in for D's mailbox protocol or E's authenticated durable intent tests.

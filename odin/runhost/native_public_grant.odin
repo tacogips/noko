@@ -101,13 +101,17 @@ native_config :: proc(s: ^Session, grant: ^Native_Grant, fresh := false, gmail: 
 				approved = true
 			} else if grant.apply != "" || grant.confirm != "" {return {}, false}
 		case fpl.Gmail_View:
-			if count != 0 || !native_gmail_grant(grant, op, scoped) {return {}, false}
-			coord, decoded := catalog_snapshot_decode(s.cat_snap[:s.cat_snap_n])
-			if !decoded {return {}, false}
-			preview, pinned, preview_ok := native_gmail_preview(plan, coord, fpl.Step_Index(i))
-			if !preview_ok || pinned != scoped {return {}, false}
-			mail, identity_ok = native_gmail_config(adapter.gmail, scoped, grant, preview, fresh)
-			id, approved, gmail_used = mail.identity, true, true
+			when ODIN_OS == .Darwin {
+				if count != 0 || !native_gmail_grant(grant, op, scoped) {return {}, false}
+				coord, decoded := catalog_snapshot_decode(s.cat_snap[:s.cat_snap_n])
+				if !decoded {return {}, false}
+				preview, pinned, preview_ok := native_gmail_preview(plan, coord, fpl.Step_Index(i))
+				if !preview_ok || pinned != scoped {return {}, false}
+				mail, identity_ok = native_gmail_config(adapter.gmail, scoped, grant, preview, fresh)
+				id, approved, gmail_used = mail.identity, true, true
+			} else {
+				return {}, false
+			}
 		case fpl.Public_Search_View:
 			if grant.home != {} || grant.connector != .Invalid || grant.gmail != .Invalid {return {}, false}
 			for provider_index in 0..<scoped.provider_count {providers += {scoped.providers[provider_index]}}

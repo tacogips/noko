@@ -71,3 +71,15 @@ native_gmail_grant :: proc(grant: ^Native_Grant, op: fpl.Native_Op, view: fpl.Gm
 	if op == .Gmail_Draft_Create {return connector_hex(grant.apply, 32) && connector_hex(grant.confirm, 64)}
 	return grant.apply == "" && grant.confirm == ""
 }
+
+
+@(private)
+native_gmail_plan :: proc(plan: ^fpl.Plan) -> bool {
+	summary, known := fpl.summary(plan)
+	if !known || summary.natives != 1 {return false}
+	for i in 0..<summary.nodes {
+		op, _, valid := fpl.native(plan, fpl.Node_Index(i))
+		if valid && fpl.gmail_operation(op) {return true}
+	}
+	return false
+}

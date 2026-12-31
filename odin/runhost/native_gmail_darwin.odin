@@ -88,12 +88,12 @@ native_gmail_work :: proc(slot: ^Native_Slot, view: fpl.Gmail_View, started: tim
 	receipt, result := adapter.collect(adapter.ctx, &work)
 	if result != .Ok {return 0, result}
 	if receipt.pages < 0 || receipt.pages > 100 || receipt.messages < 0 || receipt.messages > 1000 || !receipt.complete {
-		return 0, .Failed
+		return 0, .Lost
 	}
 	pages, messages: [20]u8
 	n, written := gmail_result(out, `{"ok":true,"data":{"pages":`, strconv.write_uint(pages[:], u64(receipt.pages), 10),
 		`,"messages":`, strconv.write_uint(messages[:], u64(receipt.messages), 10), `,"complete":true}}`)
-	if !written {return 0, .Failed}
+	if !written {return 0, .Lost}
 	return n, .Ok
 }
 

@@ -1621,6 +1621,10 @@ execute_reopen :: proc(s: ^Session, out: ^Report, existing_only := false) {
 		return
 	}
 	if is_terminal(s) {
+		if req.op == .Resume && req.native == {} && s.is_native && native_gmail_plan(&s.admitted.handle) {
+			report_error(out, "denied")
+			return
+		}
 		if req.op == .Continue {
 			// A finished run has no question left. Nothing is committed.
 			report_error(out, "stale_question")

@@ -14,18 +14,19 @@ import transport "../../connectors/transport"
 import fp "../../flowplan"
 import rh "../../runhost"
 
+// The collection and draft slices provide these compile-time callbacks.
+// Both launch and recovery compose this same adapter.
 @(private)
-gmail_workflow_adapter :: proc(effects: rh.Native_Gmail_Adapter) -> rh.Native_Gmail_Adapter {
-	adapter := effects
-	adapter.accepts = gmail_workflow_accepts
-	adapter.binding = gmail_workflow_binding
+gmail_workflow_adapter :: proc() -> rh.Native_Gmail_Adapter {
+	adapter := rh.Native_Gmail_Adapter{accepts = gmail_workflow_accepts, binding = gmail_workflow_binding}
+	when #defined(gmail_workflow_collect) {
+		adapter.collect = gmail_workflow_collect
+	}
+	when #defined(gmail_workflow_draft_approval) && #defined(gmail_workflow_draft) {
+		adapter.approval = gmail_workflow_draft_approval
+		adapter.draft = gmail_workflow_draft
+	}
 	return adapter
-}
-
-// D and E install their native callbacks here for both launch and recovery.
-@(private)
-gmail_workflow_effects :: proc() -> rh.Native_Gmail_Adapter {
-	return {}
 }
 
 @(private)
@@ -65,6 +66,7 @@ gmail_workflow_scopes :: proc(op: fp.Native_Op, scopes: string) -> bool {
 @(private)
 Gmail_Workflow_Store :: struct {
 	app: posix.FD,
+	app_open: bool,
 	credentials: auth.Store,
 	binding: rh.Native_Gmail_Binding,
 }
@@ -74,8 +76,8 @@ gmail_workflow_store_close :: proc(store: ^Gmail_Workflow_Store) -> bool {
 	// This owner acquired both handles here. Use their close results at the
 	// admission boundary instead of losing a close error inside auth.close.
 	credentials_ok := !store.credentials.open || posix.close(posix.FD(store.credentials.dir)) == .OK
-	app_ok := store.app < 0 || posix.close(store.app) == .OK
-	store^ = {app = -1}
+	app_ok := !store.app_open || posix.close(store.app) == .OK
+	store^ = {}
 	return credentials_ok && app_ok
 }
 
@@ -83,7 +85,7 @@ gmail_workflow_store_close :: proc(store: ^Gmail_Workflow_Store) -> bool {
 gmail_workflow_store_open :: proc(home: string) -> (Gmail_Workflow_Store, bool) {
 	app, ready := approot.open(home, .App, false)
 	if ready != .Ready {return {}, false}
-	store := Gmail_Workflow_Store{app = posix.FD(app)}
+	store := Gmail_Workflow_Store{app = posix.FD(app), app_open = true}
 	published := false
 	defer if !published {_ = gmail_workflow_store_close(&store)}
 	buf: [approot.MAX_PATH]u8
@@ -141,10 +143,15 @@ gmail_workflow_summary_ok :: proc(view: fp.Gmail_View, summary: auth.Summary) ->
 
 @(private)
 gmail_workflow_binding :: proc(_: rawptr, op: fp.Native_Op, view: fp.Gmail_View) -> (rh.Native_Gmail_Binding, bool) {
-	if !gmail_workflow_accepts(nil, op, view) {return {}, false}
 	home, present := os.lookup_env_alloc("HOME", context.allocator)
 	if !present {return {}, false}
 	defer delete(home)
+	return gmail_workflow_binding_at(home, op, view)
+}
+
+@(private)
+gmail_workflow_binding_at :: proc(home: string, op: fp.Native_Op, view: fp.Gmail_View) -> (rh.Native_Gmail_Binding, bool) {
+	if !gmail_workflow_accepts(nil, op, view) {return {}, false}
 	store, opened := gmail_workflow_store_open(home)
 	if !opened {return {}, false}
 	summary, checked := auth.inspect(&store.credentials, google.SERVICE, view.account)
@@ -180,12 +187,17 @@ gmail_workflow_refresh_allowed :: proc(ctx: rawptr) -> bool {
 // then only pass a generation that this job received a 401 for.
 @(private)
 gmail_workflow_lease :: proc(work: ^rh.Native_Gmail_Work, client: ^transport.Client, rejected: u64 = 0) -> (auth.Lease, auth.Status) {
-	if work == nil || work.live == nil || work.active == nil || work.cancel == nil ||
-	   !work.live(work.live_ctx) || !gmail_workflow_accepts(nil, work.view.operation, work.view) ||
-	   work.binding.login == {} {return {}, .Conflict}
 	home, present := os.lookup_env_alloc("HOME", context.allocator)
 	if !present {return {}, .Unsafe}
 	defer delete(home)
+	return gmail_workflow_lease_at(home, work, client, rejected)
+}
+
+@(private)
+gmail_workflow_lease_at :: proc(home: string, work: ^rh.Native_Gmail_Work, client: ^transport.Client, rejected: u64 = 0) -> (auth.Lease, auth.Status) {
+	if work == nil || work.live == nil || work.active == nil || work.cancel == nil ||
+	   !work.live(work.live_ctx) || !gmail_workflow_accepts(nil, work.view.operation, work.view) ||
+	   work.binding.login == {} {return {}, .Conflict}
 	store, opened := gmail_workflow_store_open(home)
 	if !opened {return {}, .Unsafe}
 	store.binding.login = work.binding.login
@@ -217,7 +229,7 @@ gmail_workflow_lease :: proc(work: ^rh.Native_Gmail_Work, client: ^transport.Cli
 	defer auth.summary_destroy(&summary)
 	closed := gmail_workflow_store_close(&store)
 	if st != .Ok || !closed || !gmail_workflow_summary_ok(work.view, summary) ||
-	   !gmail_workflow_lease_live(work, &lease) {
+	   !gmail_workflow_lease_live_at(home, work, &lease) {
 		auth.lease_destroy(&lease)
 		if st != .Ok {return {}, st}
 		return {}, .Conflict
@@ -229,13 +241,18 @@ gmail_workflow_lease :: proc(work: ^rh.Native_Gmail_Work, client: ^transport.Cli
 // callback, and before committing data fetched with this lease.
 @(private)
 gmail_workflow_lease_live :: proc(work: ^rh.Native_Gmail_Work, lease: ^auth.Lease) -> bool {
+	home, present := os.lookup_env_alloc("HOME", context.allocator)
+	if !present {return false}
+	defer delete(home)
+	return gmail_workflow_lease_live_at(home, work, lease)
+}
+
+@(private)
+gmail_workflow_lease_live_at :: proc(home: string, work: ^rh.Native_Gmail_Work, lease: ^auth.Lease) -> bool {
 	if work == nil || work.live == nil || work.active == nil || lease == nil || lease.access == nil ||
 	   ([16]u8)(lease.login) != work.binding.login || !work.live(work.live_ctx) {return false}
 	now := gmail_workflow_now(nil)
 	if now <= 0 || now > max(i64) - auth.EXPIRY_MARGIN || lease.expires_at <= now + auth.EXPIRY_MARGIN {return false}
-	home, present := os.lookup_env_alloc("HOME", context.allocator)
-	if !present {return false}
-	defer delete(home)
 	store, opened := gmail_workflow_store_open(home)
 	if !opened {return false}
 	summary, st := auth.inspect(&store.credentials, google.SERVICE, work.view.account)

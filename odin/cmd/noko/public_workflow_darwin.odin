@@ -43,7 +43,7 @@ public_workflow_adapter :: proc(cfg: ^Public_Workflow_Config) -> rh.Native_Adapt
 	connector, ready := rh.google_service_adapter(&cfg.connector_boundary)
 	if ready {cfg.connector = connector}
 	return {
-		version = fp.PUBLIC_NATIVE_VERSION, gmail = gmail_workflow_adapter(gmail_workflow_effects()), ctx = cfg, identity = public_workflow_identity,
+		version = fp.PUBLIC_NATIVE_VERSION, gmail = gmail_workflow_adapter(), ctx = cfg, identity = public_workflow_identity,
 		run = public_workflow_run, cancel = public_workflow_cancel, connector_approval = connector_native_approval,
 	}
 }
