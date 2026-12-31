@@ -11,6 +11,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shlex
 import signal
 import subprocess
 import sys
@@ -63,7 +64,11 @@ def fixture(binary, scratch):
     # The program itself carries executable identity. Its interpreter and
     # fixture files are local, with all effects below the private case root.
     executable = f.home.work / "offline-command"
-    executable.write_bytes(f"#!{Path(sys.executable).resolve()}\n".encode() + f.worker.read_bytes())
+    # Keep the interpreter and worker in the pinned executable. A shebang
+    # alone cannot name a Python installation on a volume with whitespace.
+    interpreter = shlex.quote(str(Path(sys.executable).resolve()))
+    worker = shlex.quote(f.worker.read_text())
+    executable.write_text(f'#!/bin/sh\nexec {interpreter} -IB -c {worker} "$@"\n')
     executable.chmod(0o700)
     plan_path = Path(f.plan)
     plan = json.loads(plan_path.read_bytes())
