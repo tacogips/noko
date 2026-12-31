@@ -1,4 +1,5 @@
 #+test
+
 #+build darwin
 package deliverylocal
 
@@ -650,5 +651,58 @@ release_source_allocation_failures_return_no_snapshot :: proc(t: ^testing.T) {
 		testing.expectf(t, outcome.primary == .Allocation && outcome.cleanup == .None &&
 		                got.allocator.procedure == nil, "allocation %d of %d: %v", at, count, outcome)
 		release_source_destroy(&got)
+	}
+}
+
+@(test)
+release_source_continuity_detects_equal_byte_replacements :: proc(t: ^testing.T) {
+	for replacement in 0..<3 {
+		f: Release_Fixture
+		defer release_fixture_close(t, &f)
+		if !release_fixture_make(t, &f) do return
+		ws, store := &f.roots[.Workspace], &f.roots[.Owner]
+		lease := Release_Source_Lease{current = release_fixture_live}
+		first, admitted := read_release_source(ws, f.expected, lease, context.allocator)
+		defer release_source_destroy(&first)
+		if !testing.expect(t, admitted == refusal(.None)) do return
+		second, repeated := read_release_source(ws, f.expected, lease, context.allocator)
+		defer release_source_destroy(&second)
+		if !testing.expect(t, repeated == refusal(.None) && release_source_same_continuity(&first, &second)) do return
+		empty: Release_Source
+		testing.expect(t, !release_source_same_continuity(&first, nil))
+		testing.expect(t, !release_source_same_continuity(&empty, &empty))
+
+		evidence := cstring(raw_data(f.evidence_leaf[:]))
+		id: dd.Root_ID
+		switch replacement {
+		case 0: // Exact same evidence bytes on a distinct node.
+			if !testing.expect_value(t, write_leaf(store.directory.fd, "new-evidence", 0o400, f.evidence[:], &id), dd.Error.None) do return
+			if !testing.expect(t, posix.renameat(store.directory.fd, "new-evidence", store.directory.fd, evidence) == .OK) do return
+		case 1: // Exact same build bytes on a distinct executable node.
+			bytes := mem.slice_to_bytes(f.image[.CLI][:])
+			if !testing.expect_value(t, write_leaf(ws.directory.fd, "new-image", 0o755, bytes, &id), dd.Error.None) do return
+			if !testing.expect(t, posix.renameat(ws.directory.fd, "new-image", f.build_fd, "noko") == .OK) do return
+		case 2: // A different staged app with independently valid new creation evidence.
+			stage := cstring(raw_data(f.stage_leaf[:]))
+			if !testing.expect(t, posix.renameat(ws.directory.fd, stage, ws.directory.fd, "prior-stage") == .OK &&
+			                      posix.renameat(store.directory.fd, evidence, store.directory.fd, "prior-evidence") == .OK) do return
+			stage_closed := posix.close(f.stage_fd)
+			macos_closed := posix.close(f.macos_fd)
+			f.stage_fd, f.macos_fd = -1, -1
+			if !testing.expect(t, stage_closed == .OK && macos_closed == .OK &&
+			                      posix.mkdirat(ws.directory.fd, stage, file_mode(0o700)) == .OK) do return
+			f.stage_fd = posix.openat(ws.directory.fd, stage, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
+			if !testing.expect(t, f.stage_fd >= 0) do return
+			f.creation = {}
+			icon_size := int(first.description.members[7].length)
+			if !release_fixture_stage(t, &f, f.icon[:icon_size], .Darwin) do return
+		}
+		replaced, read := read_release_source(ws, f.expected, lease, context.allocator)
+		defer release_source_destroy(&replaced)
+		if !testing.expect(t, read == refusal(.None) && first.description == replaced.description &&
+		                      first.build == replaced.build && first.bundle == replaced.bundle) do return
+		for bytes, i in first.files do testing.expect(t, slice.equal(bytes, replaced.files[i]))
+		testing.expect(t, !release_source_same_continuity(&first, &replaced))
+		testing.expect(t, release_source_same_continuity(&first, &second))
 	}
 }

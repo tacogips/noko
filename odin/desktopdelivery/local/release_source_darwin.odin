@@ -47,6 +47,53 @@ Release_Source :: struct {
 	revision: [40]u8,
 	files: [dd.BUNDLE_MEMBER_COUNT][]u8,
 	allocator: mem.Allocator,
+	_continuity: Release_Source_Continuity,
+}
+
+@(private = "file")
+Release_Source_Root_Witness :: struct {
+	id: dd.Root_ID,
+	path: [PATH_CAP]u8,
+}
+
+@(private = "file")
+Release_Source_Node_Witness :: struct {
+	id: dd.Root_ID,
+	mode: u16,
+	uid, gid, flags, generation: u32,
+	links: u64,
+	size: i64,
+	modified, changed, born: [2]i64,
+	stamp: Metadata_Stamp,
+}
+
+@(private = "file")
+Release_Source_Continuity :: struct {
+	roots: [4]Release_Source_Root_Witness,
+	build: dd.Build_Pin,
+	bundle: dd.Bundle_Pin,
+	evidence_bytes: [STAGE_METADATA_SIZE]u8,
+	creation: Stage_Creation,
+	build_box, stage_box, build_record, bundle_record, evidence: Release_Source_Node_Witness,
+	images: [dd.Role]Release_Source_Node_Witness,
+	app: [dd.BUNDLE_MEMBER_COUNT+1]Release_Source_Node_Witness,
+}
+
+// Compare only the custody witness of two successful reads. Callers still
+// compare the independently admitted description and actual file bytes.
+release_source_same_continuity :: proc(first, next: ^Release_Source) -> bool {
+	if first == nil || next == nil do return false
+	a, b := &first._continuity, &next._continuity
+	if a.build == {} || a.bundle == {} ||
+	   a.build != first.build || b.build != next.build ||
+	   a.bundle != first.bundle || b.bundle != next.bundle ||
+	   a.build != b.build || a.bundle != b.bundle || a.roots != b.roots ||
+	   a.evidence_bytes == {} || a.evidence_bytes != b.evidence_bytes || a.creation != b.creation {
+		return false
+	}
+	return a.build_box == b.build_box && a.stage_box == b.stage_box &&
+	       a.build_record == b.build_record && a.bundle_record == b.bundle_record &&
+	       a.evidence == b.evidence && a.images == b.images && a.app == b.app
 }
 
 release_source_destroy :: proc(source: ^Release_Source) {
@@ -208,14 +255,21 @@ release_custody :: proc(workspace: ^Workspace, store: ^Directory, e: ^Release_So
 Release_Source_Node :: struct {
 	held: bool,
 	parent, fd: posix.FD,
-	leaf: cstring,
+	leaf: [64]u8,
 	mode: u16,
 	node: Install_Node,
 }
 
 @(private = "file")
+release_node_leaf :: proc(node: ^Release_Source_Node) -> cstring {
+	return cstring(raw_data(node.leaf[:]))
+}
+
+@(private = "file")
 release_open_node :: proc(out: ^Release_Source_Node, parent: posix.FD, leaf: cstring, mode: u16,
                           device: u64, cleanup: ^dd.Error) -> dd.Error {
+	name := string(leaf)
+	if len(name) == 0 || len(name) >= len(out.leaf) do return .Bounds
 	before, found, err := named_install(parent, leaf)
 	if err != .None do return err
 	if !found || !private_install_stat(before, mode, device) do return .Identity
@@ -231,13 +285,14 @@ release_open_node :: proc(out: ^Release_Source_Node, parent: posix.FD, leaf: cst
 		if posix.close(fd) != .OK do cleanup^ = .IO
 		return .Identity
 	}
-	out^ = {true, parent, fd, leaf, mode, node}
+	out^ = {held = true, parent = parent, fd = fd, mode = mode, node = node}
+	copy(out.leaf[:], name)
 	return .None
 }
 
 @(private = "file")
 release_node_current :: proc(n: ^Release_Source_Node) -> bool {
-	node, ok := verify_install_node(n.parent, n.leaf, n.fd, n.mode, identity(n.node.stat).device)
+	node, ok := verify_install_node(n.parent, release_node_leaf(n), n.fd, n.mode, identity(n.node.stat).device)
 	return ok && same_node(node, n.node)
 }
 
@@ -273,7 +328,7 @@ release_readback :: proc(node: ^Release_Source_Node, bytes: []u8) -> dd.Error {
 @(private = "file")
 release_reopen :: proc(original: ^Release_Source_Node, bytes: []u8, cleanup: ^dd.Error) -> dd.Error {
 	reopened: Release_Source_Node
-	err := release_open_node(&reopened, original.parent, original.leaf, original.mode,
+	err := release_open_node(&reopened, original.parent, release_node_leaf(original), original.mode,
 	                         identity(original.node.stat).device, cleanup)
 	if err != .None do return err
 	if !same_node(original.node, reopened.node) || !release_node_current(original) {
@@ -291,6 +346,39 @@ Release_Source_Read :: struct {
 	images: [dd.Role]Release_Source_Node,
 	app: [dd.BUNDLE_MEMBER_COUNT+1]Release_Source_Node,
 	cleanup: dd.Error,
+}
+
+@(private = "file")
+release_witness_node :: proc(node: Install_Node) -> Release_Source_Node_Witness {
+	// Keep exactly the stat fields used by same_node and the metadata stamp.
+	s := node.stat
+	return {
+		id = identity(s), mode = mode_of(s), uid = u32(s.st_uid), gid = u32(s.st_gid),
+		flags = u32(s.st_flags), generation = u32(s.st_gen), links = u64(s.st_nlink), size = i64(s.st_size),
+		modified = {i64(s.st_mtim.tv_sec), i64(s.st_mtim.tv_nsec)},
+		changed = {i64(s.st_ctim.tv_sec), i64(s.st_ctim.tv_nsec)},
+		born = {i64(s.st_birthtimespec.tv_sec), i64(s.st_birthtimespec.tv_nsec)},
+		stamp = node.stamp,
+	}
+}
+
+@(private = "file")
+release_capture_continuity :: proc(w: ^Release_Source_Continuity, r: ^Release_Source_Read,
+                                  e: ^Release_Source_Expected, creation: ^Stage_Creation,
+                                  evidence: ^[STAGE_METADATA_SIZE]u8) {
+	for root, i in ([?]Release_Source_Root{e.workspace, e.metadata_owner, e.source, e.toolchain}) {
+		w.roots[i].id = root.id
+		copy(w.roots[i].path[:], root.path)
+	}
+	w.build, w.bundle = e.build, e.bundle
+	w.creation, w.evidence_bytes = creation^, evidence^
+	w.build_box = release_witness_node(r.build_box.node)
+	w.stage_box = release_witness_node(r.stage_box.node)
+	w.build_record = release_witness_node(r.build_record.node)
+	w.bundle_record = release_witness_node(r.bundle_record.node)
+	w.evidence = release_witness_node(r.evidence.node)
+	for role in dd.Role do w.images[role] = release_witness_node(r.images[role].node)
+	for &node, i in r.app do w.app[i] = release_witness_node(node.node)
 }
 
 @(private = "file")
@@ -350,7 +438,7 @@ release_open_stage :: proc(workspace: ^Workspace, e: ^Release_Source_Expected,
 		if manifest != nil do delete(manifest, allocator)
 		return nil, outcome.primary
 	}
-	held, ok := verify_install_node(r.stage_box.parent, r.stage_box.leaf, fd, r.stage_box.mode, e.workspace.id.device)
+	held, ok := verify_install_node(r.stage_box.parent, release_node_leaf(&r.stage_box), fd, r.stage_box.mode, e.workspace.id.device)
 	err := dd.Error.Identity
 	if ok && same_node(held, r.stage_box.node) {
 		err = release_readback(&r.bundle_record, manifest)
@@ -419,7 +507,7 @@ release_revalidate :: proc(r: ^Release_Source_Read, e: ^Release_Source_Expected,
 	// Reload the named evidence and verify both its bytes and every creation
 	// pin before the final walk. Retain the initial descriptor until cleanup.
 	node: Release_Source_Node
-	err := release_open_node(&node, r.evidence.parent, r.evidence.leaf, r.evidence.mode,
+	err := release_open_node(&node, r.evidence.parent, release_node_leaf(&r.evidence), r.evidence.mode,
 	                         e.workspace.id.device, &r.cleanup)
 	if err != .None do return err
 	reloaded: [STAGE_METADATA_SIZE]u8
@@ -520,7 +608,9 @@ release_read_locked :: proc(workspace: ^Workspace, store: ^Directory, e: ^Releas
 	if err = lease.current(lease.data); err != .None do return err
 	if err = release_revalidate(r, e, &creation, build_bytes, manifest, evidence[:], out, lease);
 	   err != .None || r.cleanup != .None {return err}
-	return release_custody(workspace, store, e, &r.cleanup)
+	if err = release_custody(workspace, store, e, &r.cleanup); err != .None || r.cleanup != .None do return err
+	release_capture_continuity(&out._continuity, r, e, &creation, &evidence)
+	return .None
 }
 
 // Use a workspace and metadata owner opened with independently pinned launcher
@@ -541,7 +631,7 @@ read_release_source :: proc(workspace: ^Workspace, expected: Release_Source_Expe
 	store := workspace.metadata_store
 	out := Release_Source{allocator = allocator}
 	r: Release_Source_Read
-	// These buffers outlive every retained descriptor and its borrowed name.
+	// Names are copied into the locked read's fixed descriptor slots.
 	build_buf, stage_buf, evidence_buf: [64]u8
 	build_name := pin_name("build-", request.build.generation, &build_buf)
 	stage_name := pin_name("stage-", request.bundle.generation, &stage_buf)
