@@ -177,15 +177,68 @@ class LaunchOracleTests(unittest.TestCase):
                     self.assertEqual(case.outcome, outcome)
                     self.assertTrue(case.reaped)
 
+    def test_storage_resumed_lifecycle_keeps_closes_on_each_side_of_reap(self):
+        request_close = Event("close_storage_request")
+        readers_close = Event("close_storage_readers")
+        grant_close = Event("close_storage_grant")
+        wait = Event("wait_terminal", 41, "terminal", 41)
+        reply = Event("complete_reply")
+        effect = Event("effect")
+        expectations = (
+            ("storage_get", "verified_success", "ok",
+             (request_close, reply, wait, readers_close, grant_close, DISCLOSE)),
+            ("storage_put", "verified_success", "ok",
+             (request_close, effect, reply, wait, readers_close, grant_close, DISCLOSE)),
+            ("storage_put", "lost_reply_after_effect", "unknown",
+             (request_close, effect, Event("reply", result="lost"), grant_close, Event("grace"),
+              Event("sigkill", -41), Event("sigkill", 41), wait, readers_close)),
+        )
+        for selection in SETS:
+            cases = {(case.role, case.name): case for case in launch_cases(selection)}
+            for role, name, outcome, tail in expectations:
+                with self.subTest(selection=selection, role=role, name=name):
+                    case = cases[role, name]
+                    self.assertEqual(case.events[case.events.index(Event("request")) + 1:], tail)
+                    self.assertEqual(case.outcome, outcome)
+                    self.assertTrue(case.reaped)
+                    if outcome != "ok":
+                        self.assertNotIn(DISCLOSE, case.events)
+
+    def test_voice_resumed_lifecycle_kills_group_and_leader_before_reap(self):
+        stdout_close = Event("close_voice_stdout")
+        stderr_close = Event("close_voice_stderr")
+        kills_and_wait = (Event("sigkill", -41), Event("sigkill", 41), Event("wait_terminal", 41, "terminal", 41))
+        finish = (stderr_close, *kills_and_wait, stdout_close)
+        reply = Event("complete_reply")
+        expectations = (
+            ("voice_inventory", "verified_success", "ok", (reply, *finish, DISCLOSE)),
+            ("voice_listen", "verified_success", "ok", (reply, Event("drain"), *finish, DISCLOSE)),
+            ("voice_inventory", "partial_reply_timeout", "refused",
+             (Event("reply", result="partial"), stdout_close, Event("sigterm", -41), Event("grace"),
+              *kills_and_wait, stderr_close)),
+        )
+        for selection in ("voice", "both"):
+            cases = {(case.role, case.name): case for case in launch_cases(selection)}
+            for role, name, outcome, tail in expectations:
+                with self.subTest(selection=selection, role=role, name=name):
+                    case = cases[role, name]
+                    request = Event("listen_request" if role == "voice_listen" else "inventory_request")
+                    self.assertEqual(case.events[case.events.index(request) + 1:], tail)
+                    self.assertEqual(case.outcome, outcome)
+                    self.assertTrue(case.reaped)
+                    if outcome != "ok":
+                        self.assertNotIn(DISCLOSE, case.events)
+
     def test_exact_observer_accepts_clean_cases_and_rejects_controls(self):
+        self.assertEqual(len(LAUNCH_CONTROLS), len({control.name for control in LAUNCH_CONTROLS}))
         for selection in SETS:
             cases = {(case.role, case.name): case for case in launch_cases(selection)}
             for case in cases.values():
                 assert_observed(case, case._replace(events=tuple(list(case.events))))
             for control in LAUNCH_CONTROLS:
-                if control.role not in ROLES[selection]:
+                if control.role is not None and control.role not in ROLES[selection]:
                     continue
-                for role in ROLES[selection] if control.role == "storage_get" else (control.role,):
+                for role in ROLES[selection] if control.role is None else (control.role,):
                     with self.subTest(selection=selection, role=role, control=control.name):
                         case = cases[role, control.clean_case]
                         self.assertEqual(case.events.count(control.anchor), 1)
@@ -193,6 +246,38 @@ class LaunchOracleTests(unittest.TestCase):
                         changed = (*case.events[:index], *control.replacement, *case.events[index + 1:])
                         with self.assertRaises(AssertionError):
                             assert_observed(case, case._replace(events=changed))
+
+    def test_denied_cleanup_closes_and_retries_wait_even_after_failures(self):
+        wait = Event("wait_terminal", 41, "terminal", 41)
+        unconfirmed_waits = (
+            ("lost_wait", Event("wait_terminal", 41, "lost")),
+            ("wrong_wait_pid", Event("wait_terminal", 41, "terminal", 42)),
+            ("wait_budget", Event("wait_terminal", 41, "exhausted")),
+        )
+        failed_cleanup = (
+            Event("sigkill", -41, "failed"), Event("sigkill", 41, "failed"),
+            Event("close_remaining", result="failed"), Event("wait_terminal", 41, "eintr"), wait,
+        )
+        for selection in SETS:
+            cases = {(case.role, case.name): case for case in launch_cases(selection)}
+            for role in ROLES[selection]:
+                with self.subTest(selection=selection, role=role):
+                    spawn = cases[role, "spawn_failure"]
+                    self.assertEqual(spawn.events, (
+                        Event("probe"), Event("spawn_suspended_new_group", result="failed"), CLOSE,
+                    ))
+                    self.assertFalse(spawn.reaped)
+                    failed = cases[role, "cleanup_failures_and_eintr"]
+                    self.assertEqual(failed.events[-len(failed_cleanup):], failed_cleanup)
+                    self.assertTrue(failed.reaped)
+                    repeated = cases[role, "second_stop_after_reap"]
+                    denied = cases[role, "live_guest_swap"]
+                    self.assertEqual(repeated, denied._replace(name="second_stop_after_reap"))
+                    for name, unconfirmed_wait in unconfirmed_waits:
+                        unconfirmed = cases[role, name]
+                        self.assertEqual(unconfirmed.events, (*denied.events[:-1], unconfirmed_wait))
+                        self.assertEqual(unconfirmed.outcome, "cleanup_unconfirmed")
+                        self.assertFalse(unconfirmed.reaped)
 
 
 if __name__ == "__main__":

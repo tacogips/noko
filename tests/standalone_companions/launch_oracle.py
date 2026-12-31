@@ -38,7 +38,13 @@ DENIED_CLEANUP = (GROUP_KILL, LEADER_KILL, CLOSE, REAP)
 START = (PROBE, SPAWN, SETUP, LIVE, REBIND, CURRENT)
 STARTED = (*START, RESUME, ENTRY)
 REPLY = Event("complete_reply")
-FINISH = (CLOSE, REAP)
+STORAGE_REQUEST_CLOSE = Event("close_storage_request")
+STORAGE_GRANT_CLOSE = Event("close_storage_grant")
+STORAGE_READERS_CLOSE = Event("close_storage_readers")
+VOICE_STDOUT_CLOSE = Event("close_voice_stdout")
+VOICE_STDERR_CLOSE = Event("close_voice_stderr")
+STORAGE_FINISH = (REAP, STORAGE_READERS_CLOSE, STORAGE_GRANT_CLOSE)
+VOICE_FINISH = (VOICE_STDERR_CLOSE, GROUP_KILL, LEADER_KILL, REAP, VOICE_STDOUT_CLOSE)
 APPLE_FINISH = (CLOSE, GROUP_KILL, REAP)
 APPLE_STOP = (CLOSE, GROUP_TERM, GRACE, GROUP_KILL, REAP)
 REQUEST = Event("request")
@@ -58,16 +64,17 @@ ROLES = {
 VOICE_LISTEN_STOP = (Event("drain"),)
 SUCCESS = {
     "storage_get": (
-        *STARTED, Event("grant"), REQUEST, REPLY, *FINISH, DISCLOSE,
+        *STARTED, Event("grant"), REQUEST, STORAGE_REQUEST_CLOSE, REPLY, *STORAGE_FINISH, DISCLOSE,
     ),
     "storage_put": (
-        *STARTED, Event("grant"), REQUEST, Event("effect"), REPLY, *FINISH, DISCLOSE,
+        *STARTED, Event("grant"), REQUEST, STORAGE_REQUEST_CLOSE, Event("effect"), REPLY,
+        *STORAGE_FINISH, DISCLOSE,
     ),
     "voice_inventory": (
-        *STARTED, Event("inventory_request"), REPLY, *FINISH, DISCLOSE,
+        *STARTED, Event("inventory_request"), REPLY, *VOICE_FINISH, DISCLOSE,
     ),
     "voice_listen": (
-        *STARTED, Event("listen_request"), REPLY, *VOICE_LISTEN_STOP, *FINISH, DISCLOSE,
+        *STARTED, Event("listen_request"), REPLY, *VOICE_LISTEN_STOP, *VOICE_FINISH, DISCLOSE,
     ),
     "apple_list": (
         *STARTED, Event("current_before_request"), REQUEST, REPLY, *APPLE_FINISH,
@@ -153,6 +160,21 @@ APPLE_AUTHORITY = (
         "unknown", True,
     ),
 )
+RESUMED_FAILURES = (
+    LaunchCase(
+        "storage_put", "lost_reply_after_effect",
+        (*STARTED, Event("grant"), REQUEST, STORAGE_REQUEST_CLOSE, Event("effect"),
+         Event("reply", result="lost"), STORAGE_GRANT_CLOSE, GRACE, GROUP_KILL, LEADER_KILL,
+         REAP, STORAGE_READERS_CLOSE),
+        "unknown", True,
+    ),
+    LaunchCase(
+        "voice_inventory", "partial_reply_timeout",
+        (*STARTED, Event("inventory_request"), Event("reply", result="partial"),
+         VOICE_STDOUT_CLOSE, GROUP_TERM, GRACE, GROUP_KILL, LEADER_KILL, REAP, VOICE_STDERR_CLOSE),
+        "refused", True,
+    ),
+)
 
 
 def launch_cases(selection: str) -> tuple[LaunchCase, ...]:
@@ -175,6 +197,7 @@ def launch_cases(selection: str) -> tuple[LaunchCase, ...]:
     )
     if selection in ("apple", "both"):
         cases.extend(APPLE_AUTHORITY)
+    cases.extend(case for case in RESUMED_FAILURES if case.role in ROLES[selection])
     return (*cases, *SCRIPT_CONTROL)
 
 
@@ -183,7 +206,7 @@ class LaunchControl(NamedTuple):
     clean_case: str
     anchor: Event
     replacement: tuple[Event, ...]
-    role: str = "storage_get"
+    role: str | None = None
 
 
 LAUNCH_CONTROLS = (
@@ -194,6 +217,7 @@ LAUNCH_CONTROLS = (
     LaunchControl("denied_grace", "live_guest_swap", GROUP_KILL, (Event("grace"), GROUP_KILL)),
     LaunchControl("skip_group_kill", "live_guest_swap", GROUP_KILL, ()),
     LaunchControl("skip_leader_kill", "live_guest_swap", LEADER_KILL, ()),
+    LaunchControl("skip_denied_close", "live_guest_swap", CLOSE, ()),
     LaunchControl("skip_wait_after_failed_close", "cleanup_failures_and_eintr", REAP, ()),
     LaunchControl("failed_resume_retry", "failed_resume", GROUP_KILL, (RESUME, GROUP_KILL)),
     LaunchControl("fallback_probe", "bad_role", PROBE._replace(result="bad_role"),
@@ -212,6 +236,34 @@ LAUNCH_CONTROLS = (
     LaunchControl("skip_apple_stop_grace", "lost_commit_ack", GRACE, (), "apple_dismiss"),
     LaunchControl("skip_apple_stop_kill", "lost_commit_ack", GROUP_KILL, (), "apple_dismiss"),
     LaunchControl("skip_apple_finish_kill", "verified_success", GROUP_KILL, (), "apple_list"),
+    LaunchControl("apple_finish_kills_leader_only", "verified_success", GROUP_KILL,
+                  (LEADER_KILL,), "apple_settings"),
+    LaunchControl("wait_targets_group", "live_guest_swap", REAP, (REAP._replace(target=-41),)),
+    LaunchControl("nonterminal_status_credited", "live_guest_swap", REAP, (REAP._replace(result="stopped"),)),
+    LaunchControl("apple_stop_resumes_again", "lost_commit_ack", GROUP_TERM,
+                  (GROUP_TERM, RESUME), "apple_dismiss"),
+    LaunchControl("skip_apple_stop_close", "lost_commit_ack", CLOSE, (), "apple_dismiss"),
+    LaunchControl("storage_skip_request_close", "verified_success", STORAGE_REQUEST_CLOSE, (), "storage_get"),
+    LaunchControl("storage_skip_grant_close", "verified_success", STORAGE_GRANT_CLOSE, (), "storage_put"),
+    LaunchControl("storage_skip_readers_close", "verified_success", STORAGE_READERS_CLOSE, (), "storage_get"),
+    LaunchControl("storage_skip_stop_grace", "lost_reply_after_effect", GRACE, (), "storage_put"),
+    LaunchControl("storage_stop_kills_leader_twice", "lost_reply_after_effect", GROUP_KILL,
+                  (LEADER_KILL,), "storage_put"),
+    LaunchControl("storage_stop_skips_leader_kill", "lost_reply_after_effect", LEADER_KILL, (), "storage_put"),
+    LaunchControl("voice_stop_skip_term", "partial_reply_timeout", GROUP_TERM, (), "voice_inventory"),
+    LaunchControl("voice_stop_skip_grace", "partial_reply_timeout", GRACE, (), "voice_inventory"),
+    LaunchControl("voice_stop_skip_stderr_close", "partial_reply_timeout", VOICE_STDERR_CLOSE, (), "voice_inventory"),
+    *(
+        LaunchControl(f"{role}_{name}", "verified_success", anchor, replacement, role)
+        for role in ("voice_inventory", "voice_listen")
+        for name, anchor, replacement in (
+            ("skip_group_kill", GROUP_KILL, ()),
+            ("skip_leader_kill", LEADER_KILL, ()),
+            ("kill_group_twice", LEADER_KILL, (GROUP_KILL,)),
+            ("skip_stderr_close", VOICE_STDERR_CLOSE, ()),
+            ("skip_tail_close", VOICE_STDOUT_CLOSE, ()),
+        )
+    ),
 )
 
 

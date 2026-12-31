@@ -39,6 +39,26 @@ preserve each interrupted wait. A repeated stop adds no syscall. Missing
 or extra operations are mismatches, including a cleanup SIGCONT with
 zero entry markers or requests.
 
+On a resumed storage success, record the request writer close before the
+start frame can take effect, then the leader reap, then the reply and
+diagnostic reader closes followed by the grant writer close. An interrupted
+exchange after a put may have taken effect closes the grant writer before
+grace. The lost-reply fixture keeps the worker active through grace and
+requires group and leader kills, a matching reap and both remaining reader
+closes. The put outcome is unknown and nothing is disclosed.
+
+The quiet Voice finish fixture keeps stderr open through the complete
+reply and delivers its EOF before `end_helper` chooses whether to send
+TERM. Record the stderr close, both SIGKILLs, the matching leader reap and
+the stdout close in order. For partial inventory followed by a timeout,
+keep diagnostics open through grace so stop closes stdout, sends group
+TERM, exhausts grace, sends both SIGKILLs, reaps the leader and closes
+stderr. The finish and timeout schedules exercise different close orders.
+For resumed Apple paths, place the stream close batch at the last close
+of an owned stream and account for any request writer already closed
+during exchange. The finish path kills only the group before reap. The
+abort path includes group TERM and grace before that group kill.
+
 Use the separate pre-launch, live guest and post-spawn rebind cases at
 their own barriers. Preserve the existing Apple before-launch
 APP_UNAVAILABLE exit 5 expectation. The complete voice listen schedule
