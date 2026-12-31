@@ -7,10 +7,17 @@ import guides "../../guides"
 import mc "../../modelconfig"
 import operator "../../operator"
 
+@(private = "file")
+guide_advertises_desktop_child :: proc(g: guides.Guide) -> bool {
+	return strings.contains(g.word, DESKTOP_CHILD_WORD) ||
+		strings.contains(g.summary, DESKTOP_CHILD_WORD) ||
+		strings.contains(g.body, DESKTOP_CHILD_WORD)
+}
+
 @(test)
 guides_match_the_dispatch :: proc(t: ^testing.T) {
 	dispatch := make(map[string]bool, allocator = context.temp_allocator)
-	add_dispatch_words(&dispatch)
+	testing.expect_value(t, add_dispatch_words(&dispatch), 1)
 	testing.expect(t, len(dispatch) > 1)
 	for word in dispatch {
 		if word == "help" {continue}
@@ -20,6 +27,33 @@ guides_match_the_dispatch :: proc(t: ^testing.T) {
 	for i in 0 ..< guides.count() {
 		g, _ := guides.at(i)
 		testing.expectf(t, g.word in dispatch, "guide %q has no dispatched command", g.word)
+		testing.expectf(t, !guide_advertises_desktop_child(g), "guide %q advertises the private desktop child", g.word)
+	}
+
+	guide_storage: [guides.RENDER_CAP]u8
+	guide_index, guide_ok := guides.render_root(guide_storage[:])
+	testing.expect(t, guide_ok && !strings.contains(guide_index, DESKTOP_CHILD_WORD),
+		"root guide must render without advertising the private desktop child")
+	operator_storage: [operator.ROOT_BUF_CAP]u8
+	operator_help, operator_ok := operator.render_root(operator_storage[:])
+	testing.expect(t, operator_ok && !strings.contains(string(operator_help), DESKTOP_CHILD_WORD),
+		"root help must render without advertising the private desktop child")
+
+	help, _ := guides.route({"help", DESKTOP_CHILD_WORD})
+	testing.expect_value(t, help, guides.Request.Unknown)
+	skill, _ := guides.route({DESKTOP_CHILD_WORD, "--skill"})
+	testing.expect_value(t, skill, guides.Request.Pass)
+}
+
+@(test)
+desktop_child_public_guide_drift_is_detected :: proc(t: ^testing.T) {
+	testing.expect(t, !guide_advertises_desktop_child({"run", "Run a workflow", "noko run FILE"}))
+	for guide in ([?]guides.Guide{
+		{DESKTOP_CHILD_WORD, "Run a workflow", "noko run FILE"},
+		{"run", DESKTOP_CHILD_WORD, "noko run FILE"},
+		{"run", "Run a workflow", "noko " + DESKTOP_CHILD_WORD},
+	}) {
+		testing.expectf(t, guide_advertises_desktop_child(guide), "missed private child in %v", guide)
 	}
 }
 

@@ -8,18 +8,21 @@ import "core:mem"
 import "core:strings"
 import "core:testing"
 
-// The reserved plugin names must join every shipped route. Words come from the
+// The reserved plugin names must join every public route. Words come from the
 // production dispatch source and the operator registry, never from a copied list.
 
 // Reserved although no route or registry entry starts with it: `ai quota`.
 LEGACY_WORD :: "quota"
 
 MAIN_SOURCE :: #load("main.odin", string)
+DESKTOP_CHILD_WORD :: "__desktop-job"
 
 // Every `args[1] == "word"` comparison outside comments, without options.
-add_dispatch_words :: proc(words: ^map[string]bool) {
+// Count the one inherited-descriptor child separately from the public words.
+add_dispatch_words :: proc(words: ^map[string]bool, source_text := MAIN_SOURCE) -> int {
 	OPEN :: `args[1] == "`
-	source: string = MAIN_SOURCE
+	source := source_text
+	desktop_children := 0
 	for line in strings.split_lines_iterator(&source) {
 		rest := line
 		if comment := strings.index(rest, "//"); comment >= 0 {rest = rest[:comment]}
@@ -29,10 +32,30 @@ add_dispatch_words :: proc(words: ^map[string]bool) {
 			rest = rest[start + len(OPEN):]
 			end := strings.index_byte(rest, '"')
 			if end < 0 {break}
-			if end > 0 && rest[0] != '-' {words[rest[:end]] = true}
+			if end > 0 && rest[0] != '-' {
+				word := rest[:end]
+				if word == DESKTOP_CHILD_WORD {
+					desktop_children += 1
+				} else {
+					words[word] = true
+				}
+			}
 			rest = rest[end + 1:]
 		}
 	}
+	return desktop_children
+}
+
+@(test)
+desktop_child_dispatch_requires_the_exact_word :: proc(t: ^testing.T) {
+	dispatch := make(map[string]bool, allocator = context.temp_allocator)
+	absent := add_dispatch_words(&dispatch, `if args[1] == "run" {} // args[1] == "__desktop-job"`)
+	testing.expect_value(t, absent, 0)
+	testing.expect(t, "run" in dispatch)
+
+	wrong := add_dispatch_words(&dispatch, `if args[1] == "__desktop-job-extra" {}`)
+	testing.expect_value(t, wrong, 0)
+	testing.expect(t, "__desktop-job-extra" in dispatch)
 }
 
 // The second word of every `noko ...` syntax alternative, without options.
@@ -62,8 +85,10 @@ service_reserves :: proc(word: string) -> bool {
 expect_reserved_words :: proc(t: ^testing.T) {
 	dispatch := make(map[string]bool, allocator = context.temp_allocator)
 	registry := make(map[string]bool, allocator = context.temp_allocator)
-	add_dispatch_words(&dispatch)
+	testing.expect_value(t, add_dispatch_words(&dispatch), 1)
 	add_registry_words(t, &registry)
+	testing.expect(t, !(DESKTOP_CHILD_WORD in registry), "private desktop child has operator syntax")
+	testing.expect(t, !service_reserves(DESKTOP_CHILD_WORD), "private desktop child is in the service reservation list")
 	testing.expect(t, len(dispatch) > 0 && len(registry) > 0)
 	for word in dispatch {
 		testing.expectf(t, service_reserves(word), "dispatched command %q is missing from SERVICE_RESERVED", word)
@@ -81,7 +106,7 @@ expect_reserved_words :: proc(t: ^testing.T) {
 	testing.expect(t, len(SERVICE_RESERVED) <= sm.MAX_LIST)
 }
 
-// Every shipped top-level word is reserved, so a plugin can never shadow a shipped
+// Every public top-level word is reserved, so a plugin can never shadow a public
 // command. The word checks hold in every build. A Darwin test build also runs the
 // loader refusals, so the named selection of this test exercises them.
 @(test)
@@ -233,8 +258,8 @@ expect_plugin_spelling :: proc(t: ^testing.T, command, alias, workflow: string, 
 	files["local/bin/go"] = "go"
 	fs := sm.Fs{data = &files, read = memory_read}
 
-	// A workflow collision refuses at load. Every other case gets its real pin, so
-	// a refusal cannot come from a digest mismatch.
+	// Source errors refuse at load. Every source that loads gets its real pin,
+	// so compile refusals cannot come from a digest mismatch.
 	loaded, load_error := sm.load(fs, SERVICE_RESERVED[:])
 	if load_error == .None {
 		digest, found := sm.source_digest_of(loaded.sources, "pkg")
@@ -253,12 +278,22 @@ expect_plugin_spelling :: proc(t: ^testing.T, command, alias, workflow: string, 
 	if err == .None {sm.close_service(&service)}
 }
 
+@(test)
+service_rejects_the_private_desktop_child_name :: proc(t: ^testing.T) {
+	// Same fixture and slots with valid public service spellings.
+	expect_plugin_spelling(t, "collect", "gather", "tidy", .None, .None)
+	// The service name grammar rejects the leading underscore at source load.
+	expect_plugin_spelling(t, DESKTOP_CHILD_WORD, "", "", .Bad_Value, .None)
+	expect_plugin_spelling(t, "collect", DESKTOP_CHILD_WORD, "", .Bad_Value, .None)
+	expect_plugin_spelling(t, "collect", "", DESKTOP_CHILD_WORD, .Bad_Value, .None)
+}
+
 // `run`, `setup` and `workflow-call` are routed by main.odin, so no plugin may
 // spell a command, alias or workflow like them.
 @(test)
 service_reserved_blocks_integrated_cli_entry_points :: proc(t: ^testing.T) {
 	dispatch := make(map[string]bool, allocator = context.temp_allocator)
-	add_dispatch_words(&dispatch)
+	testing.expect_value(t, add_dispatch_words(&dispatch), 1)
 
 	// Without this control every refusal below could come from a broken fixture.
 	expect_plugin_spelling(t, "collect", "gather", "tidy", .None, .None)
