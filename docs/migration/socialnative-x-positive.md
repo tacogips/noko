@@ -83,12 +83,40 @@ is never read by step. Do not carry acquisition or clock-event implications
 forward as timeless facts. Prove them anew on every edge. The final theorem
 has no coverage, correctness-of-generator or verifier-success hypotheses.
 
-Use new test-only sources under `tests/socialproof/xlock/positive/` for the
-proposed Lean checker, partition emitter and controls, with a checked theorem
-entry in `proofs/Verified.lean` if required by the proof gate. Keep generated
-instances and evidence in the coordinator's private .raven run. No change to
-the original module, tooling, production, replay or existing gate is needed
-in this design. The following bridge is required work, not an existing API.
+Keep standalone Lean certificates, the generator and controls under
+`tests/socialproof/xlock/positive/`. Leave the scalar C ABI and
+`proofs/Verified.lean` untouched. Keep transient instances and evidence
+in the coordinator's private .raven run. No original module, production,
+tooling, replay or existing gate changes are needed.
+
+### Checking generated source
+
+Use an untrusted generator to emit ordinary Lean definitions and small
+proof terms. Check a derivation for **this file**. There is no requirement
+to implement an executable Quint interpreter or prove a parser correct
+on arbitrary input. Define inductive judgments for well-formed spans and
+their typed denotations. Each constructor consumes a particular production,
+its delimiters, child judgments and binding evidence, and fixes its Lean
+meaning. For instance the rule for a record override constructs the typed
+update on the child's value, with a proof for the field name and type.
+An action rule yields a relation on the two complete pairs. A generated
+Lean function is usable only via a theorem connecting it to that judgment.
+Keep the rule set small enough for independent review against Quint.
+
+Represent the 43,628 bytes by a balanced tree of named literal byte
+chunks, initially at most 256 bytes each. Compare the ordered literal
+payload with the checkout independently of the generator. Certify local
+token spans with exact spelling, maximal boundaries and trivia, joining
+fragments with matching lexer state across cuts. Compose adjacent spans
+by endpoint equality from byte zero through EOF. Use named subproofs per
+expression and declaration, a shared symbol table with checked lookup
+paths and a topological rank witness for references. Prove local equalities
+by reduction on small literals or explicit rewrites. Compose already
+proved lemmas in balanced groups without unfolding their bodies or
+normalizing the whole module, ledger or truth table in one `decide`.
+Split an expensive proof at a smaller syntax node and record costs.
+Ban `native_decide`, `Lean.ofReduceBool`, unchecked evaluation, proof
+placeholders and new axioms throughout the dependency graph.
 
 1. Embed the complete source bytes as data. Compare byte for byte with the
    checkout at evidence creation and consumption. Have Lean check a lexical
@@ -102,6 +130,24 @@ in this design. The following bridge is required work, not an existing API.
    init, step and safe by resolved declaration identity. Prove that excluded
    declarations cannot affect those roots. A line cutoff or regex inventory
    cannot establish this.
+   For the directed suffix use the following file-specific productions
+   after lexing. Braces here denote repetition and brackets optional syntax.
+
+   ```
+   atom  ::= actionName [ "(" expr { "," expr } ")" ]
+   chain ::= atom { "." "then" "(" atom ")" }
+   run   ::= "run" identifier "=" chain "." "expect" "(" expr ")"
+   ```
+
+   Parse helper action bodies as chains too. Resolve bare zero-argument
+   actions such as init, check argument order, arity and types, fold then
+   left in source order and require a final Boolean state assertion for
+   each run. Use the same expression rules inside arguments and assertions.
+   Check all 33 runs and all mutant declarations for syntax, scope, types
+   and references. Only roots and their dependencies need denotation for
+   the positive proof. Reject any chain operator entering that closure
+   without a semantic rule. Independently retain directed execution and
+   refutations.
 2. Give the used Quint fragment a reviewed relational semantics in Lean.
    Use mathematical integers, structural equality, lexical let binding,
    ordered lists, finite extensional sets, lambda binding, filter/size,
@@ -164,6 +210,20 @@ including crash. No child enter or crash. Do not deduce that done implies
 zero fd. For cleanup restrict causes to metadataIO, unsafe, EIO,
 EWOULDBLOCK and unprovedConflict. This excludes a preexisting Busy cause
 when proving the close biconditional.
+
+**Cause.** For every caller outside cleanup, readReturn, release and done,
+require `cause == ""`. In particular successful validate uses advance to
+clear cause at flock. The held update copies that empty cause to files.
+Without this fact a safe leaf with one caller at flock, fd and dir 1,
+no hold, cause EWOULDBLOCK, result u0 and the other callers idle would
+allow uncontended success to falsify acquisition. Keep this predecessor
+as a sensitivity control with the clause removed. With the clause present,
+only the live-conflict branch can leave EWOULDBLOCK on a flock event.
+Cleanup preserves the acting fd and both other records, so the same
+opponent witnesses the postcondition. Prove the empty-cause rule also
+for directory success copying the caller, idle-based entry and crash,
+nest updating 3, openFd, every advance and all untouched callers. Check
+each remaining cause write lands in one of the four exceptions.
 
 **Journal and exchange.** Keep the evidence prefix implications, consumer
 domain and equivalence, sender and attempt constraints. Allow each slot
@@ -270,7 +330,7 @@ cases and link parent stage to live and equal fd. For exclusivity include
 the holder count and the invariant tying all holders to fd 1. The six
 bits alone do not prove that part. Similarly the four-slot alphabet has
 256 tuples before prefix filtering. A fixed slot read has 4 × 3 row/probe
-pairs before its guard. The clock family has 6 + 3 × 7 = 27 actual samples
+pairs before its guard. The clock family has 6 + 3 × 7 = 27 site-eligible samples
 per actor before stage and scheduling guards. Use the exact ordered pairs,
 including negative offsets. These are local sizes, not measured runtimes.
 
@@ -296,27 +356,51 @@ Track unique residuals, total cases, timings and memory in the pilot. The
 number of distinct leaves and Lean reduction cost are unknown. Split a
 slow leaf into genuinely different proved subcases. Do not just rename it.
 
-Emit a small Quint module per residual or small tagged batch. Use a scalar
-cursor from 0 to N−1 over the complete assignment layout, init at 0, step
-incrementing and wrapping to 0, invariant the negation of the residual bad
-expression evaluated on the decoded cursor. Use N = 1 for a constant.
-Use only total bounded arithmetic and Boolean operations, with explicit
-offsets for batches. Keep the formula in the invariant, never an array of
-precomputed pass flags. Prove cursor reachability for every index, layout
-bijection, wrap and decode, and interpretation of the emitted init, step
-and invariant by checking the actual generated bytes against the same
-semantics. These are exhaustive truth tables for induction, with no bound
-on original trace length.
+### Cursor obligations
 
-Require both a complete Raven Veil invariant verdict on each such module
-and a Lean kernel proof of the same universal residual by checked finite
-recursion or a checked decision DAG with both children at every split.
-Do not import a log as a Lean theorem. Check Raven's reported coverage
-against the cursor layout where available, investigate any disagreement
-and require exhaustive mode. Lean composes the leaves, projection lemmas,
-guarded expansion and induction into positive. Keep the checked target and
-the Raven instance linked by exact bytes, formula ID and coverage ledger.
-The only generalization needed is universal implication over all predecessors.
+Emit one module per distinct remaining residual. For k ordered free bits
+let N = 2^k, including N = 1 for zero bits. Substitute decimal literals
+for N and N−1 and emit the actual Boolean DAG as `bad` in this template.
+
+```quint
+var cursor: int
+action init = cursor' = 0
+action step = cursor' = (if (cursor == N - 1) 0 else cursor + 1)
+val cellSafe = 0 <= cursor and cursor < N and not(bad)
+```
+
+Decode without division, remainder or indexing. Starting at [0,N), split
+each interval [l,h) of length greater than one at its literal midpoint m.
+Branch left on `cursor < m` and right otherwise, assigning false and true
+respectively to the next bit, most significant first. Emit each bit as
+the corresponding comparison or nested if expression sharing common
+tests. Stop at singletons. This is total even outside the range. For
+N = 1 use the empty tuple and a self-loop. Emit the formula over those
+bits, never a table of verdicts. Start the pilot at six bits or fewer.
+Split further with proofs if needed. Defer batching. Any later batch
+requires a checked disjoint contiguous layout of offsets covering its
+whole range and the same decode proof per interval.
+
+In Lean prove by interval splitting that in-range decoding is bijective,
+that index i is reached in i increments for every 0 ≤ i < N and that the
+last step wraps to zero. Check the emitted bytes by the same span rules,
+including the module boundary, bindings, numeric constants, bit order,
+DAG references and exact invariant. Prove the emitted relation equals the
+template and `cellSafe(c) ↔ (0 ≤ c ∧ c < N ∧ ¬B(decode c))` for the
+ledger residual B. Separately prove `∀ bits, ¬B(bits)` by kernel-checked
+finite recursion or a decision DAG with both children at each split.
+
+Require a complete symbolic Veil verdict for `cellSafe` on every emitted
+module. The obligations are initiation at zero and preservation from
+**any** integer satisfying cellSafe through the exact step, including
+wrap. An out-of-range predecessor fails the hypothesis. Lean supplies
+exact assignment coverage and independently proves the residual. Veil
+need not enumerate states or report N visits. Record symbolic statistics
+as supplied, mark absent counts unavailable and investigate any conflicting
+verdict or explicit coverage claim. Simulation alone cannot pass. Join
+both results by exact module bytes, formula ID, layout and reverse ledger.
+Lean composes the leaves, projections, expansion and induction without
+assuming a solver verdict. Both gates remain mandatory.
 
 ## Concrete step inventory for review
 
@@ -325,13 +409,28 @@ inventory. For each outer choice retain all three a and five fixture leaves,
 even where irrelevant, and both callStep ok values with their exact polarity.
 Do not silently impose roles or scheduled on all operations.
 
+Before splitting deterministic expressions or simplifying guards, expect
+exactly 2,400 step paths plus a separate init. For fixed a, leaf and ok,
+callStep has 34 alternatives. Replace reads by 3 probes, publications by
+4 modes × 4 alternatives, cuts by 2 choices and each of 4 samples by 7
+alternatives. This gives 34 + 2 + 15 + 1 + 24 = 76. Keep the disabled
+fresh denial with its false guard. Thus 3 × 5 × (8 + 2 × 76) paths
+include the eight non-callStep alternatives without an ok binder.
+Cross each path with all three quantified callers and all three acquisition
+implications for 21,600 initial preservation keys. Count init separately.
+Site tests in reads, cuts and publications are state expressions. Prove
+case splits cover their full domains including disabled cases. Reconstruct
+the ordered child keys at each source node in Lean, with a proof per
+child or a universally quantified lemma instantiated over that exact
+domain. Counts alone cannot detect a substitution.
+
 * fixture writes the chosen leaf and labels actor 0. enter and enterAt cover
   apply and status at 299 and 301 with the exact vanished, hold, stage and
   again guards. nest labels the parent, sets nestedParent and advances **3**.
   crash uses roles, scheduled and nonzero fd, resets only that caller while
   copying again. hostCommit(true) tests done, selected and host, then writes
   both host flags. Keep the false argument in its separate control.
-* Both preview kinds, wrongConfirmation (op preview), all six reads sites
+* Both preview kinds, wrongConfirmation (op preview), all six read sites
   and three probes, scanLive and statusReturn. Derive slot 0 for readApply
   and readStatus, 1 for readUnusedAction and readAction, 2 for readClaim,
   3 for readReceipt. Include unrelated's full/durable guard, read faults,
@@ -361,18 +460,33 @@ Do not silently impose roles or scheduled on all operations.
 
 ## First delivery and rejection tests
 
-First deliver a vertical slice from the **whole** parsed module. Check root
-closure and complete step expansion, prove base, and prove just the original
-acquisition conjunct after every step under the proposed local J facts.
-Include all actors and all non-lock leaves. Discharge unrelated event labels
-by substitution. Check actual exclusive fallback, flock opposition and
-closeRejected equivalence with finite cells. Also prove preservation of
-the cleanup cause restriction and zero fd at exclusive from the relevant
-local classes, recording all remaining dependencies explicitly. Pilot the
-cursor and full proof-to-bytes join on the flock branch. Require a nonempty
-enabled case with real contention and another without it. Record per-cell
-sizes and exits before scaling. This slice alone proves no reachable-state
-verdict while its premises remain open.
+Deliver in independently reviewable increments. No increment alone
+establishes the full positive verdict.
+
+1. First generate a standalone Lean certificate for the exact declaration
+   spans needed for init, caller/update, advance, opposing, cleanup,
+   validate, flock and the acquisition predicate, including their dependencies.
+   Check the local typing and denotation rules and prove the held and
+   conflict cases, with the cause lemma, for each actor. Include enabled
+   examples with and without contention. Record sizes, exits and remaining
+   assumptions. This is a feasibility result on fragments only.
+2. Complete the byte and scope derivation through EOF, root closure,
+   bidirectional step expansion and independent safe lowering. Prove base
+   for J and all five conjuncts. Prove acquisition across the entire key
+   set, discharging unrelated labels by substitution. Use Lean finite
+   cases for exclusive fallback, flock and closeRejected. Include induction
+   for the empty-cause and cleanup restrictions and zero fd at exclusive.
+   Carry the zero fd fact through idle, applyPreview, readApply and
+   directory, including the idle child at nest. Prove every frame or
+   name its exact remaining J premises in the theorem. Preserve the
+   review counterexample as a required failure without the cause premise.
+   Require this source-bound kernel milestone before cursor work.
+3. Pilot the byte-checked cursor on the flock conflict expression, retaining
+   the unsimplified opponent tests even if a direct Lean proof exists.
+   Also emit the exclusive and closeRejected residuals.
+   Check both verdicts, the layout and rejection controls before scaling
+   to all residuals. Record per-cell costs and terminal exits. A missing
+   result keeps the corresponding gate open.
 
 Then close custody and scheduling, journal and writer progress together,
 exchange and authority, pending results, terminal interference and host,
@@ -395,6 +509,25 @@ expose stepArbitraryFallback, stepIOAsBusy and stepBusyCloseIO on their
 ordinary prefixes. Check the exceptional transition against the original
 predicate, without assuming the mutant preserves J. Keep the original
 Rust-first refutations independent of proof diagnostics.
+
+### Evidence binding
+
+For each standalone certificate the coordinator uses this command form
+with the actual entry file. The wrapper scans Lean inputs automatically
+but needs the original Quint bytes explicitly.
+
+```sh
+python3 -B scripts/migration/formal.py --input tests/socialproof/xlock/x_submission.qnt raven lean prove tests/socialproof/xlock/positive/Acquisition.lean
+```
+
+Repeat `--input` before `raven` for the generator, external derivations,
+layout, ledger, emitted Quint bytes and other dependencies of each check
+outside the automatic input set. Bind the original source and corresponding
+certificate inputs likewise for individual generated model checks and
+`raven quint verify FILE.qnt --invariant cellSafe`. Supply one primary
+spec per command. Keep Raven simulation/replay on its existing wrapper
+path without extra flags and join its evidence separately by exact inputs.
+A cache key alone cannot prove equality to embedded bytes.
 
 Coordinator only, through the existing formal wrapper, check readiness,
 simulate new modules before exhaustive raven quint verify, and retain
