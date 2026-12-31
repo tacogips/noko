@@ -219,6 +219,11 @@ def check_failed_sinks(binary, home):
 
 
 def check_frozen_help(binary, baseline, home):
+    def original(argv):
+        if isinstance(baseline, dict):
+            return baseline.pop(argv)
+        return probe(baseline, home, argv)
+
     for args, name in (
         (("ai", "--help"), "ai-help"),
         (("ai", "quota", "--help"), "offline-quota-help"),
@@ -228,7 +233,7 @@ def check_frozen_help(binary, baseline, home):
     ):
         probe(binary, home, args, stdout=fixture(name))
 
-    root = probe(baseline, home, ("--help",))
+    root = original(("--help",))
     for args in (("--help",), ("-h",)):
         probe(binary, home, args, stdout=root)
     core = HELP_ID.findall(root)
@@ -239,7 +244,7 @@ def check_frozen_help(binary, baseline, home):
     service = []
     for family, count in FAMILY_COUNTS.items():
         args = ("connector", family, "--help", "--operations")
-        listing = probe(baseline, home, args)
+        listing = original(args)
         probe(binary, home, args, stdout=listing)
         ids = HELP_ID.findall(listing)
         prefix = f"noko.connector.{family}.".encode()
@@ -250,11 +255,11 @@ def check_frozen_help(binary, baseline, home):
             word = item[len(prefix):].decode("ascii")
             legacy = ("connector", family, word, "--help")
             operation = (*legacy, "--operation")
-            blocks.append(probe(binary, home, operation, stdout=probe(baseline, home, operation)))
-            probe(binary, home, legacy, stdout=probe(baseline, home, legacy))
+            blocks.append(probe(binary, home, operation, stdout=original(operation)))
+            probe(binary, home, legacy, stdout=original(legacy))
         assert listing == b"".join(blocks)
         legacy = ("connector", family, "--help")
-        probe(binary, home, legacy, stdout=probe(baseline, home, legacy))
+        probe(binary, home, legacy, stdout=original(legacy))
     assert len(service) == len(set(service)) == 36
     assert not set(core).intersection(service) and QUERY_ID not in set(core + service)
 

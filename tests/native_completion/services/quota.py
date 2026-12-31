@@ -15,6 +15,11 @@ import service
 
 def check_discovery(cli, baseline):
     assert not cli.samefile(baseline), "discovery requires an independent baseline"
+    transcript = json.loads(baseline.read_bytes())
+    assert transcript["revision"] == "8d5ef35f4f758f8b0184662e18a1097ad68fc998"
+    frozen = {tuple(row["argv"]): row["stdout"].encode() for row in transcript["responses"]}
+    assert len(frozen) == len(transcript["responses"]) == 79
+    assert all(data.endswith(b"\n") for data in frozen.values())
     fixture = discovery.fixture
     guide_split = b"\n## Public typed decisions and extractions\n"
     additions = b"noko ai decide --help\nnoko ai decide-public --help\n"
@@ -45,7 +50,8 @@ def check_discovery(cli, baseline):
             discovery.check_new_help(cli, home)
             discovery.check_leaf_parse(cli, home)
             discovery.check_failed_sinks(cli, home)
-            discovery.check_frozen_help(cli, baseline, home)
+            discovery.check_frozen_help(cli, frozen, home)
+            assert not frozen, "unexamined baseline paths"
     finally:
         discovery.fixture = fixture
     print("Matched quota discovery, legacy catalogs, typed help additions and pipe controls.")

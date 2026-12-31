@@ -20,7 +20,7 @@ if [ "${cli%/*}" != "${worker%/*}" ] || [ "$cli" = "$worker" ] || [ "${worker##*
     echo "services requires the ordinary CLI and its adjacent noko-storage worker" >&2
     exit 2
 fi
-: "${NOKO_QUERY_DISCOVERY_BASELINE:?supply the reviewed pre-discovery CLI}"
+baseline="$PWD/tests/native_completion/services/8d5ef35f.json"
 : "${NOKO_DELIVERY_SOURCE:?supply the prepared offline source export}"
 : "${NOKO_DELIVERY_TOOLCHAIN:?supply the prepared offline toolchain}"
 : "${NOKO_DELIVERY_REVISION:?supply the source revision}"
@@ -47,7 +47,7 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-output_root=${RAVEN_OUTPUT_DIR:-"$PWD/bin"}
+output_root=${RAVEN_OUTPUT_DIR:-$(bin/raven home)}
 mkdir -p "$output_root"
 output_root=$(cd "$output_root" && pwd -P)
 evidence=$(mktemp -d "$output_root/native-services.XXXXXXXX")
@@ -97,7 +97,7 @@ done
 build quota-discovery tests/quotaquery/consumer "$check_tool"
 build quota-catalog tests/quotaquery/service_fixture "$check_tool"
 logged quota-consumer "$out/quota-discovery"
-logged quota-discovery python3 -B "$suite/quota.py" discovery "$cli" "$NOKO_QUERY_DISCOVERY_BASELINE"
+logged quota-discovery python3 -B "$suite/quota.py" discovery "$cli" "$baseline"
 logged quota-cli /usr/bin/sandbox-exec -p "$offline" \
     python3 -B "$suite/quota.py" cli "$run/quota" "$cli" "$out/quota-catalog"
 logged quota-serve /usr/bin/sandbox-exec -p '(version 1) (allow default) (deny network*) (allow network-bind (local ip "localhost:*")) (allow network-inbound (local ip "localhost:*")) (allow network-outbound (remote ip "localhost:*"))' \
