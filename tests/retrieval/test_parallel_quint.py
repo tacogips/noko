@@ -731,9 +731,24 @@ class RealParallelVerification(Fixture):
         self.assertLessEqual(reach["witness_depth"], 8)
         safe_text = (self.evidence / "safe-attempt1.log").read_text()
         reach_text = (self.evidence / "reach-attempt1.log").read_text()
-        self.assertRegex(safe_text, r"holds safe: veil, [1-9][0-9]* states")
         self.assertNotIn("violated safe:", safe_text)
-        self.assertRegex(reach_text, r"violated neverReturn: (rust|veil)")
+        self.assertIsNone(safe["seed"])
+        self.assertEqual(reach["state_count"], reach["witness_depth"] + 1)
+        if reach["engine"] == "rust":
+            self.assertEqual(reach["seed"], 42)
+            wire_engine, wire_seed = "simulator", ", seed 42"
+        else:
+            self.assertIsNone(reach["seed"])
+            wire_engine, wire_seed = "veil", ""
+        for row, text, prefix, suffix in (
+                (safe, safe_text, "holds safe: veil", ""),
+                (reach, reach_text, f"violated neverReturn: {wire_engine}", wire_seed)):
+            count = row["state_count"]
+            states = "state" if count == 1 else "states"
+            result = f"{prefix}, {count} {states}{suffix}"
+            self.assertEqual([line for line in text.splitlines()
+                              if line.startswith(("holds ", "violated "))], [result])
+            self.assertTrue(Path(row["stdout"]).read_bytes().endswith((result + "\n").encode()))
         print(json.dumps({"purpose": purpose, "safe": safe, "reach": reach}), flush=True)
         self.assertEqual(snapshot(*watched), before, "project output grew")
 

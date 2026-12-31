@@ -421,6 +421,118 @@ def receipt(root, directory, row):
     return {**record, "key": key, "receipt": str(target)}
 
 
+def native_origin(root, index, history):
+    ref = store.read_index(index)
+    if ref is None:
+        return None
+    origin = store.origin(index, history)
+    if origin is None:
+        return None
+    row, directory = origin
+    key = row["key"]
+    if (not hash_name(key) or not re.fullmatch(r"[0-9]{8}", directory.name)
+            or index != receipt_path(root, directory, key)
+            or ref != {"manifest": store.describe(directory / "result.json")}
+            or store.key(row["inputs"]) != key):
+        return None
+    intent = store.read(directory / "intent.json")
+    if any(row[name] != intent[name] for name in ("key", "retry", "endpoint")):
+        return None
+    return origin
+
+
+def native_origin_case(formal, case, row, directory, *, parent=False):
+    """Bind the old command without consulting its disposable staging directory."""
+    from local_quint_native import SAMPLES, SEED
+
+    case.staged.check()
+    logical = row["inputs"]["case"]
+    execution = row["inputs"]["execution"]
+    raven, _ = formal.selected_raven()
+    tool = formal.file_input(raven)
+    source = case.staged.source.relative_to(case.staged.root)
+    harness = source.with_name("bounded.qnt")
+    if (not raven.is_absolute() or tool != execution["tools"]["raven"]
+            or tool != execution["executable"] or source.as_posix() != case.logical_source
+            or case.staged.root / harness != case.staged.harness
+            or not {case.staged.source, case.staged.harness} <= case.staged.files.keys()
+            or row["searchStarted"] is not True or row["endpoint"] is not None or logical["reason"] != ""
+            or logical["native_attempt"] is not None or logical["installation"] is not None
+            or any(type(seconds) is not int or seconds != LIMIT
+                   for seconds in (logical["seconds"], execution["seconds"], row["seconds"]))):
+        raise ValueError("inconsistent native origin identity")
+
+    binary = str(raven)
+    stage_harness = "<stage>/" + harness.as_posix()
+    common = ["--main", "bounded", "--init", "bounded_init", "--step", "bounded_step"]
+    if case.expect == "safe":
+        request = [binary, "quint", "verify", stage_harness, *common, "--invariant", case.invariant]
+    elif case.expect == "reachable":
+        request = [binary, "quint", "refute", stage_harness, case.invariant, *common,
+                   "--seed", str(SEED), "--sim-samples", str(SAMPLES), "--sim-steps", str(case.depth)]
+    else:
+        raise ValueError("unexpected native case expectation")
+    if (logical["argv"] != request or execution["argv"] != request[1:]
+            or logical["purpose"] != ("suite" if parent else case.purpose)
+            or (not parent and case.normalized_argv(case.argv) != request)):
+        raise ValueError("recorded native request differs from its case")
+
+    argv = row["argv"]
+    if (not isinstance(argv, list) or len(argv) != len(request)
+            or any(not isinstance(arg, str) for arg in argv)):
+        raise ValueError("missing or malformed native origin argv")
+    old_harness = argv[3]
+    suffix = "/" + harness.as_posix()
+    old_root = old_harness.removesuffix(suffix)
+    if (old_root == old_harness or not old_root or not Path(old_harness).is_absolute()
+            or str(Path(old_harness)) != old_harness or os.path.normpath(old_harness) != old_harness
+            or old_harness.startswith("//")):
+        raise ValueError("invalid original native harness path")
+    physical = request.copy()
+    physical[3] = old_root + suffix
+    if argv != physical:
+        raise ValueError("recorded native argv differs from its request")
+
+    preflight = logical["preflight"]
+    expected = [[binary, "veil", "install", "--check"],
+                [binary, "quint", "check", "<stage>/" + source.as_posix()],
+                [binary, "quint", "check", stage_harness]]
+    if (preflight not in ([], expected)
+            or (not parent and preflight != [case.normalized_argv(phase) for phase in case.preflight])):
+        raise ValueError("invalid original native preflight request")
+    phases = [[binary, "veil", "install", "--check"],
+              [binary, "quint", "check", old_root + "/" + source.as_posix()],
+              [binary, "quint", "check", old_harness]] if preflight else []
+    if ([phase["argv"] for phase in row["preflight"]] != phases
+            or any(type(phase["seconds"]) is not int or phase["seconds"] != LIMIT
+                   or phase["cleanup"] != "complete" or phase["signal"] is not None
+                   or phase["timeout"] is not False or type(phase["exit"]) is not int
+                   for phase in row["preflight"])):
+        raise ValueError("recorded native preflight differs from its request")
+
+    bound = replace(case, argv=tuple(physical), preflight=tuple(map(tuple, phases)),
+                    purpose=logical["purpose"], endpoint=None, seconds=LIMIT, reason="",
+                    parent_attempt=None, installation=None, prepare_env=None,
+                    check_installation=None, reservation=None)
+    if directory.parent.name != history_key(bound, row["inputs"]):
+        raise ValueError("native origin does not belong to its recorded history")
+    return bound
+
+
+def reusable(formal, case, root, index, history, row, directory, record, work):
+    if row["inputs"] != record:
+        return False
+    if case.purpose in {"fallback", "control-artifact"}:
+        return store.origin(index, history) == (row, directory) and rejudge(case, row, directory, work)
+    try:
+        if native_origin(root, index, history) != (row, directory):
+            return False
+        bound = native_origin_case(formal, case, row, directory)
+        return rejudge(bound, row, directory, work)
+    except (KeyError, TypeError, OSError, ValueError, RuntimeError):
+        return False
+
+
 def prior_rows(folder):
     rows = []
     for directory in sorted(folder.iterdir()):
@@ -453,7 +565,7 @@ def parent_row(root, case, record):
         history = manifest.parent.parent
         if history.parent != root / "history" or not hash_name(history.name):
             continue
-        origin = store.origin(index, history)
+        origin = native_origin(root, index, history)
         if origin and (origin[0]["key"], origin[0]["logHash"]) == (parent["key"], parent["logHash"]):
             matches.append(origin)
     if len(matches) != 1:
@@ -483,18 +595,22 @@ def parent_row(root, case, record):
     return row, directory
 
 
-def continuation(root, case, record, work):
+def continuation(formal, root, case, record, work):
     if case.purpose not in {"fallback", "control-artifact"}:
         return
     row, directory = parent_row(root, case, record)
-    native_case = replace(case, purpose="suite", endpoint=None, seconds=LIMIT, reason="",
-                          preflight=tuple(phase["argv"] for phase in row["preflight"]))
+    native_case = native_origin_case(formal, case, row, directory, parent=True)
     if not rejudge(native_case, row, directory, work):
         raise ValueError("native continuation transcript failed rejudgement")
     if case.purpose == "control-artifact":
         if row["result"] != "artifact needed" or row["exit"] != 0 or row["timeout"]:
             raise ValueError("Rust artifact requires a decisive native violation with missing projection")
         return
+    # The pinned exit-3 unknown-status report cannot distinguish exhaustion
+    # from malformed status. Only a confirmed timeout can authorize dispatch.
+    if (row["result"] != "no verdict" or row["timeout"] is not True
+            or Path(row["stdout"]).read_bytes() != b""):
+        raise ValueError("Java fallback requires a confirmed native search timeout")
     from local_quint_fallback import authorization, installation
 
     auth = Path(os.environ.get("NOKO_FALLBACK_AUTHORIZATION") or "")
@@ -505,13 +621,6 @@ def continuation(root, case, record, work):
         raise ValueError("Java authorization changed before dispatch")
     if installation(entry, os.environ)[2] != case.installation:
         raise ValueError("Java installation changed before dispatch")
-    diagnostics = Path(row["stderr"]).read_text()
-    required = ("veil", "rust") if case.expect == "reachable" else ("veil",)
-    search_lines = [line for line in diagnostics.splitlines() if not re.search(
-        r"\b(?:unavailable|disabled|skipped|missing|not installed)\b", line, re.I)]
-    if any(not any(re.search(rf"\b{engine}\b", line, re.I) for line in search_lines)
-           for engine in required):
-        raise ValueError("native evidence does not show the permitted engines reached a search")
     endpoint = re.fullmatch(r"127\.0\.0\.1:([0-9]+)", case.endpoint or "")
     if (not endpoint or not 0 < int(endpoint[1]) <= 65535
             or int(endpoint[1]) == local_quint.DEFAULT_APALACHE_PORT):
@@ -669,7 +778,7 @@ def result_for(formal, case, root, work, record, key, history, publication):
             matching = [(directory, row) for directory, row in rows if row["key"] == key]
             newest = matching[-1] if matching else None
             stopped = blocked(rows, case)
-            continuation(root, case, record, work)
+            continuation(formal, root, case, record, work)
             terminal = None
             if case.reservation is not None and rows:
                 raise ValueError("overlap execution purpose has already been used for this case")
@@ -678,15 +787,15 @@ def result_for(formal, case, root, work, record, key, history, publication):
                            or newest[1]["result"] == "artifact needed"):
                 directory, row = newest
                 index = receipt_path(root, directory, key)
-                origin = store.origin(index, history)
-                if origin == (row, directory) and row["inputs"] == record and rejudge(case, row, directory, work):
+                if reusable(formal, case, root, index, history, row, directory, record, work):
                     if local_quint._STOPPED:
                         raise ValueError("formal case cancelled during rejudgement")
                     if row["accepted"]:
                         restore(case, row["products"])
                     terminal = directory, dict(row, reuse=row["accepted"])
                 elif row["result"] == "artifact needed":
-                    stopped = newest
+                    terminal = directory, historical(row, directory) | failure(
+                        "native artifact continuation requires intact origin evidence")
             if terminal is None and stopped:
                 directory, row = stopped
                 row = historical(row, directory)
