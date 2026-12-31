@@ -279,6 +279,44 @@ read_test_report :: proc(t: ^testing.T, root: string) -> json.Object {
 	return report
 }
 
+@(private = "file")
+sealed_test_passed :: proc(output, name: string) -> bool {
+	if strings.contains(output, "No test found for the name") ||
+	   strings.contains(output, "Memory failure in `") ||
+	   strings.contains(output, "+++ leak ") || strings.contains(output, "+++ bad free ") {return false}
+
+	state_buf: link.Path
+	expected_state := fmt.bprintf(state_buf[:], "Test #0 handoff.%s changed state to ", name)
+	running, successful, finished := false, false, false
+	lines := output
+	for line in strings.split_lines_iterator(&lines) {
+		if at := strings.index(line, "Test #"); at >= 0 && strings.contains(line[at:], " changed state to ") {
+			if finished || !strings.has_prefix(line[at:], expected_state) {return false}
+			switch line[at+len(expected_state):] {
+			case "Running.":
+				if running {return false}
+				running = true
+			case "Successful.":
+				if !running || successful {return false}
+				successful = true
+			case:
+				return false
+			}
+		}
+		if strings.has_prefix(line, "Finished ") {
+			prefix :: "Finished 1 test in "
+			suffix :: ". The test was successful."
+			if !successful || finished || !strings.has_prefix(line, prefix) ||
+			   !strings.has_suffix(line, suffix) || len(line) <= len(prefix)+len(suffix) {return false}
+			elapsed := line[len(prefix):len(line)-len(suffix)]
+			if elapsed[0] < '0' || elapsed[0] > '9' || !strings.has_suffix(elapsed, "s") ||
+			   strings.contains_any(elapsed, " \t") {return false}
+			finished = true
+		}
+	}
+	return finished
+}
+
 // The bound path verifies the running image itself. Run these controls in a
 // private, sealed copy of the test executable, where the ABI slots are ours.
 @(private = "file")
@@ -297,22 +335,42 @@ run_sealed_test :: proc(t: ^testing.T, name: string) -> bool {
 	   !testing.expect_value(t, posix.chmod(test_path(path, &path_buf), transmute(posix.mode_t)u16(0o500)), .OK) {
 		return false
 	}
-	arg_buf, env_buf: link.Path
-	arg := fmt.bprintf(arg_buf[:], "-tests:%s", name)
+	arg_buf, env_buf, log_buf: link.Path
+	arg := fmt.bprintf(arg_buf[:], "-tests:handoff.%s", name)
 	tmp := fmt.bprintf(env_buf[:], "TMPDIR=%s", root)
+	log_path := fmt.bprintf(log_buf[:], "%s/child.log", root)
+	// Use one private file for both streams so their diagnostic order survives.
+	log_file, open_err := os.open(log_path, {.Read, .Write, .Create, .Excl}, {.Read_User, .Write_User})
+	if !testing.expect_value(t, open_err, nil) {return false}
+	defer testing.expect_value(t, os.close(log_file), nil)
 	child, start_err := os.process_start({
 		command = {path, arg}, env = {tmp, "NOKO_HANDOFF_SEALED_TEST=1"},
-		working_dir = root, stdout = os.stdout, stderr = os.stderr,
+		working_dir = root, stdout = log_file, stderr = log_file,
 	})
 	if !testing.expect_value(t, start_err, nil) {return false}
-	state, wait_err := os.process_wait(child, 120*time.Second)
-	if wait_err == os.General_Error.Timeout {
+	started := time.tick_now()
+	state, wait_err := os.process_wait(child, 0)
+	for wait_err == os.General_Error.Timeout && time.tick_since(started) < 120*time.Second {
+		time.sleep(10*time.Millisecond)
+		state, wait_err = os.process_wait(child, 0)
+	}
+	if wait_err != nil {
 		testing.expect_value(t, os.process_kill(child), nil)
-		_, reap_err := os.process_wait(child)
+		reap_err: os.Error
+		state, reap_err = os.process_wait(child)
 		testing.expect_value(t, reap_err, nil)
 	}
-	testing.expect_value(t, wait_err, nil)
-	testing.expect(t, state.success)
+	_, seek_err := os.seek(log_file, 0, .Start)
+	if !testing.expectf(t, seek_err == nil, "sealed child %s log seek: %v (wait: %v, exit: %d, signal: %d)",
+	                    name, seek_err, wait_err, state.exit_code, state.signal) {return false}
+	output, read_err := os.read_entire_file(log_file, context.allocator)
+	if !testing.expectf(t, read_err == nil, "sealed child %s log read: %v (wait: %v, exit: %d, signal: %d)",
+	                    name, read_err, wait_err, state.exit_code, state.signal) {return false}
+	defer delete(output)
+	report := string(output)
+	testing.expectf(t, wait_err == nil && state.exited && state.success && sealed_test_passed(report, name),
+	                "sealed child %s failed validation (wait: %v, exit: %d, signal: %d)\n%s",
+	                name, wait_err, state.exit_code, state.signal, report)
 	return false
 }
 
