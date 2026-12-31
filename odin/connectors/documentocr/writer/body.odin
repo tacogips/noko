@@ -4,49 +4,12 @@ import "core:encoding/base64"
 import "core:mem"
 import "core:strings"
 import "../codec"
+import "../operands"
 import "../spec"
 import "../../transport"
 import gcs "../../gcsreader/spec"
 
-process_options :: proc(body: string, a: mem.Allocator) -> (out: codec.Node, ok: bool) {
-	if body == "" {return {kind = .Object}, true}
-	root := codec.parse(body, a) or_return
-	if !codec.only(root, {"skipHumanReview", "fieldMask", "processOptions", "labels", "imagelessMode"}) {return {}, false}
-	for key, i in root.keys {
-		item := root.items[i]
-		switch key {
-		case "skipHumanReview", "imagelessMode":
-			if item.kind != .Bool {return {}, false}
-		case "fieldMask":
-			if item.kind != .String || len(item.text) > 4096 {return {}, false}
-		case "labels":
-			if item.kind != .Object || len(item.keys) > 64 {return {}, false}
-			for label, index in item.keys {
-				if !spec.segment(label) || item.items[index].kind != .String ||
-				   len(item.items[index].text) > 63 {return {}, false}
-			}
-		case "processOptions":
-			// Page selectors can narrow the cost only within the same document.
-			if !codec.only(item, {"fromStart", "fromEnd", "individualPageSelector"}) || len(item.keys) > 1 {return {}, false}
-			for selector, index in item.keys {
-				if selector == "individualPageSelector" {
-					pages_object := item.items[index]
-					pages := codec.member(pages_object, "pages") or_return
-					if !codec.only(pages_object, {"pages"}) || pages.kind != .Array ||
-					   len(pages.items) == 0 || len(pages.items) > 1000 {return {}, false}
-					for page in pages.items {
-						n := spec.decimal(page.text) or_return
-						if page.kind != .Number || n == 0 || n > 2147483647 {return {}, false}
-					}
-				} else {
-					n := codec.natural(item, selector) or_return
-					if n == 0 || n > 2147483647 {return {}, false}
-				}
-			}
-		}
-	}
-	return root, true
-}
+process_options :: operands.process_options
 
 // The base64 and request text borrow the caller's scratch allocator.
 process_body :: proc(body: string, raw: []u8, mime: string, a: mem.Allocator) -> (out: string, ok: bool) {

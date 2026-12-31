@@ -1,6 +1,8 @@
 package flowplan
 
 import "core:strings"
+import "core:mem"
+import operands "../connectors/documentocr/operands"
 import spec "../connectors/documentocr/spec"
 
 DocumentOCR_View :: struct {
@@ -75,6 +77,14 @@ documentocr_select :: proc(values: ^[DocumentOCR_Field]string, flags: bit_set[Do
 		i += copy(args[i:], []string{"--storage-grant", "buckets.get", "--storage-grant", "objects.get", "--storage-grant", "objects.list"})
 	}
 	s, ok := spec.parse(args[:i])
+	if !ok {return {}, false}
+	if spec.is_process(s.id) {
+		if len(s.file) < 2 || s.file[0] != '/' || !clean_components(s.file[1:]) {return {}, false}
+		components := s.file[1:]
+		for part in strings.split_iterator(&components, "/") {
+			if len(part) > 255 {return {}, false}
+		}
+	}
 	return {s}, ok
 }
 
@@ -98,10 +108,30 @@ schema_documentocr :: proc(s: ^Schema, obj: u32) -> bool {
 			limit := 4096 if field != .Body && field != .Documents else spec.MAX_JSON
 			if !literal_text(s, token, limit) {return false}
 			values[field] = decoded(s, token)
+			if values[field] == "" {return reject(s, token, .Invalid_Value)}
 		}
 	}
-	_, valid := documentocr_select(&values, flags)
-	return valid || reject(s, obj, .Invalid_Value)
+	view, valid := documentocr_select(&values, flags)
+	if !valid {return reject(s, obj, .Invalid_Value)}
+	sel := view.selection
+	if sel.body == "" && sel.documents == "" {return true}
+	scratch: operands.Scratch
+	if !operands.scratch_open(&scratch, 64*mem.Megabyte) {return reject(s, obj, .Invalid_Value)}
+	defer operands.scratch_close(&scratch)
+	a := operands.scratch_allocator(&scratch)
+	token := f.values[int(DocumentOCR_Field.Body)]
+	#partial switch sel.id {
+	case .Documents_Delete:
+		token = f.values[int(DocumentOCR_Field.Documents)]
+		_, _, valid = operands.delete_body(sel.documents, spec.MAX_DELETE, a)
+	case .Documents_List:
+		_, valid = operands.parameters(sel, 100, a)
+	case .Process, .Version_Process:
+		_, valid = operands.process_options(sel.body, a)
+	case:
+		return reject(s, obj, .Invalid_Value)
+	}
+	return valid || reject(s, token, .Invalid_Value)
 }
 
 @(private)
