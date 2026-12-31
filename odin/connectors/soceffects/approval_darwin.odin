@@ -7,7 +7,7 @@ import "core:sys/posix"
 import "core:time"
 import store "../intentstore"
 
-@(private)
+// Compute the exact checked commitment used by issue and execute.
 plan_digest :: proc(plan: ^Plan) -> (Digest, bool) {
 	if plan == nil || !valid_access(plan.access) || plan.resource == {} || plan.action == {} ||
 	   plan.operands == {} || len(plan.phases) < 1 || len(plan.phases) > MAX_PHASES || len(plan.files) > MAX_FILE_REFS ||

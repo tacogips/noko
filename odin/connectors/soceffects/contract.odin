@@ -64,6 +64,8 @@ Context :: struct {
 	authorize: proc(user: rawptr, request: Authorization) -> bool,
 	wall_seconds: proc(user: rawptr) -> i64,
 	anchor: Anchor, // required for Meta effect claims, publication and restart
+	review_chain: Review_Chain_Check, // Plan_Apply journal proof under the family lock
+	post_claim: Post_Claim, // required for Meta Plan_Apply and Instagram Upload
 	test_transport: ^transport.Test_Setup, // offline fixtures only
 	fault: proc(user: rawptr, at: Fault, ordinal: u32) -> bool,
 }
@@ -198,3 +200,53 @@ Reconcile_Match :: #type proc(user: rawptr, original: ^Outcome, response: ^Respo
 Anchor_Point :: enum u8 {Claim, Recover, Receipt, Reconcile}
 Anchor :: #type proc(user: rawptr, at: Anchor_Point, intent: Intent_ID,
 	phase: u32, plan, evidence: Digest) -> bool
+
+// Value projection of the authenticated phase claim. No key, credential,
+// filesystem handle or mutable record crosses these callbacks.
+Attempt :: struct {
+	family: Family,
+	operation: u16,
+	owner, generation: Digest,
+	intent: Intent_ID,
+	ordinal: u32,
+	launch, plan, wire, tag: Digest,
+}
+
+Decision_Status :: enum u8 {Invalid, Pending, Unavailable, Effect, No_Effect}
+
+Decision :: struct {
+	status: Decision_Status,
+	attempt, evidence, audit: Digest,
+}
+
+// Both callbacks run under submission_lock. Bind checks the exact authenticated
+// preview association and original access. Lookup uses only broker custody.
+Proof_Source :: struct {
+	user: rawptr,
+	bind: #type proc(user: rawptr, original: Access, intent: Intent_ID, plan: Digest, previous: Intent_ID) -> bool,
+	lookup: #type proc(user: rawptr, attempt: Attempt) -> Decision,
+}
+
+Resolution_Kind :: enum u8 {None, Verified_Effect, Verified_No_Effect}
+Review_Outcome :: struct {
+	out: Outcome,
+	resolution: Resolution_Kind,
+}
+
+// Read-side journal expectation. A zero tag requires absence, except that
+// an absent local Resolution may have an exact interrupted Reconcile anchor.
+Review_Chain :: struct {
+	intent: Intent_ID,
+	plan, claim, receipt, resolution: Digest,
+}
+
+// Recover and verify the broker chain under its journal lock, then release
+// that lock before returning. Return the verified Reconcile tag (zero if
+// absent) and false on gaps, conflicting events or unconfirmed custody.
+Review_Chain_Check :: #type proc(user: rawptr, chain: Review_Chain) -> (Digest, bool)
+Post_Claim :: #type proc(user: rawptr, attempt: Attempt) -> bool
+
+// The correlation borrows the locked claim through the callback. Complete
+// validation and any predecessor-side publication before returning.
+Upload_Inspection :: #type proc(user: rawptr, attempt: Attempt, correlation: string,
+	allocator: mem.Allocator) -> bool
