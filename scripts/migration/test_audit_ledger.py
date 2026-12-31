@@ -235,7 +235,7 @@ class AuditControls(unittest.TestCase):
         self.assertLess(literal_count, 149)
         self.assertEqual(literal_count, 140)
         ordered, count = audit.registry(self.sources)
-        self.assertEqual((len(ordered), count), (159, 157))
+        self.assertEqual((len(ordered), count), (181, 157))
         self.assertIn("noko.document.convert", {entry.identifier for entry in ordered})
         self.assertIn("noko.work.tree", {entry.identifier for entry in ordered})
         self.assertEqual([entry.symbol for entry in ordered[67:71]],
@@ -245,7 +245,7 @@ class AuditControls(unittest.TestCase):
         prefix = [[row[key] for key in ("ordinal", "enum", "id", "group", "syntax", "prefixes")] for row in old]
         self.assertEqual(audit.digest(audit.encode(prefix)),
                          "152ba401820ff438bf4fd1b2ef3062af7ec1c99b303310ea1694c5c3eaa293d9")
-        self.assertEqual([(entry.symbol, entry.identifier, entry.group) for entry in ordered[151:]], [
+        self.assertEqual([(entry.symbol, entry.identifier, entry.group) for entry in ordered[151:159]], [
             ("Service_Key_List", "noko.service.key.list", "Managed"),
             ("Serve_Client_Enroll", "noko.serve.client.enroll", "Managed"),
             ("Serve_Client_Save", "noko.serve.client.save", "Managed"),
@@ -260,7 +260,7 @@ class AuditControls(unittest.TestCase):
         join_body = re.search(r"(?ms)^JOIN_ROWS := \[\?\]Join_Row \{\n(.*?)^\}", join)[1]
         rows = re.findall(r'\{"([^"]+)", \.(\w+)\}', join_body)
         self.assertEqual((first, len(rows)), (119, 40))
-        self.assertEqual(rows, [(entry.identifier, entry.group) for entry in ordered[119:]])
+        self.assertEqual(rows, [(entry.identifier, entry.group) for entry in ordered[119:159]])
 
     def edited_sources(self, edits):
         overrides = {}
@@ -319,8 +319,8 @@ class AuditControls(unittest.TestCase):
         cases = (
             (audit.CATALOG, table, convert.removesuffix("\n\t},") + "\n\t},\n" + detect + "\n\t},",
              "connector projection changed ordinal for Document_Detect"),
-            (path, "return project(op, index - int(Operation.Document_Detect))",
-             "return project(op, index - int(Operation.Document_Detect) + 1)", "registry.projection"),
+            (path, "e, ok = project(op, index - int(Operation.Document_Detect))",
+             "e, ok = project(op, index - int(Operation.Document_Detect) + 1)", "registry.projection"),
             (path, "d.scopes != {.Read_Private_Directory}", "d.scopes != {.Read_Private_Directory} && false",
              "registry.projection: project_descriptor"),
             (path, 'effect = {.Reads_Store, .Writes_Store}, effect_in = "reads all grants',
@@ -336,6 +336,29 @@ class AuditControls(unittest.TestCase):
             with self.subTest(failure=failure):
                 source = self.edited_sources([(file, old, new)])
                 with self.assertRaisesRegex(ValueError, failure):
+                    audit.registry(source)
+
+    def test_typed_connector_projection_has_its_own_authority_and_ordinals(self):
+        rows = self.report["operator"][159:]
+        self.assertEqual(len(rows), 22)
+        for i, (suffix, _, _) in enumerate(audit.GOOGLE_SUFFIX):
+            row = rows[i]
+            self.assertEqual((row["ordinal"], row["enum"], row["group"]), (159 + i, "Connector", "Connector"))
+            self.assertEqual(row["id"], "noko.connector.google-service." + suffix)
+            self.assertEqual([item["spelling"] for item in row["prefixes"]], ["noko connector google-service " + suffix])
+            self.assertIn(f"--account NAME --grant {suffix}", row["syntax"])
+        join = "odin/cmd/noko/production_registry_join_test.odin"
+        for path, old, new in (
+            (audit.GOOGLE_SPEC, '"billing.get", .Admin', '"billing.get", .Reader'),
+            (audit.GOOGLE_SPEC, '"services.enable", .Writer', '"services.get", .Writer'),
+            (audit.GOOGLE_DISPLAY, 'services.enable --account NAME', 'services.list --account NAME'),
+            (audit.GOOGLE_DISPLAY, 'grant_text = d.grant', 'grant_text = d.help'),
+            (audit.CONNECTOR_ROUTES, 'return google_service_at(index)', 'return google_service_at(index + 1)'),
+            (join, '{"projects.restore", .Write}', '{"projects.restore", .Read}'),
+        ):
+            with self.subTest(old=old):
+                source = self.edit(path, old, new)
+                with self.assertRaisesRegex(ValueError, "registry.connector"):
                     audit.registry(source)
 
     def test_registry_removal_and_duplicate_id(self):

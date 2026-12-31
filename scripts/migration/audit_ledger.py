@@ -31,6 +31,9 @@ AUDIT = "testdata/audit/"
 MAIN = "odin/cmd/noko/main.odin"
 OPERATOR = "odin/operator/operator.odin"
 CATALOG = "odin/connectors/catalog/catalog.odin"
+GOOGLE_SPEC = "odin/connectors/googleservice/spec/spec.odin"
+GOOGLE_DISPLAY = "odin/operator/family_googleservice.odin"
+CONNECTOR_ROUTES = "odin/operator/connector_routes.odin"
 CLI_SPEC = "odin/catalog/clispec/clispec.odin"
 CURSOR = "noko workflow versions --before-snapshot"
 PROVIDER_SAVE = "noko provider save"
@@ -571,24 +574,104 @@ CLIENT_TUPLE = "--endpoint U --instance I --generation G --ref R --run-id N"
 CLIENT_PROFILE = "noko serve client"
 REGISTRY_SUFFIX = (
     ("Service_Key_List", "noko.service.key.list", "noko service key list --keys DIR",
-     ("Reads_Store", "Writes_Store"), "Store_Write", 1357, 1363, "eb9bc3bd0003ce53"),
+     ("Reads_Store", "Writes_Store"), "Store_Write", 1363, 1369, "eb9bc3bd0003ce53"),
     ("Serve_Client_Enroll", "noko.serve.client.enroll",
      f"{CLIENT_PROFILE} enroll --profile-dir P {CLIENT_TUPLE} --pid PID --auth-origin A --auth-pid APID --user USER",
-     ("Reads_Profile", "Writes_Profile", "Network"), "Profile_Write", 1364, 1371, "e377927c4c804f6e"),
+     ("Reads_Profile", "Writes_Profile", "Network"), "Profile_Write", 1370, 1377, "e377927c4c804f6e"),
     ("Serve_Client_Save", "noko.serve.client.save", f"{CLIENT_PROFILE} save --profile-dir P NAME {CLIENT_TUPLE}",
-     ("Reads_Profile", "Writes_Profile"), "Profile_Write", 1372, 1379, "8de45433f12288a2"),
+     ("Reads_Profile", "Writes_Profile"), "Profile_Write", 1378, 1385, "8de45433f12288a2"),
     ("Serve_Client_List", "noko.serve.client.list", f"{CLIENT_PROFILE} list --profile-dir P",
-     ("Reads_Profile",), "None", 1380, 1387, "37fc7f7d5d4f1a58"),
+     ("Reads_Profile",), "None", 1386, 1393, "37fc7f7d5d4f1a58"),
     ("Serve_Client_Show", "noko.serve.client.show", f"{CLIENT_PROFILE} show --profile-dir P NAME",
-     ("Reads_Profile",), "None", 1388, 1395, "843888d331a5c708"),
+     ("Reads_Profile",), "None", 1394, 1401, "843888d331a5c708"),
     ("Serve_Client_Use", "noko.serve.client.use", f"{CLIENT_PROFILE} use --profile-dir P NAME",
-     ("Reads_Profile", "Writes_Profile"), "Profile_Write", 1396, 1403, "db76f451eeb9457c"),
+     ("Reads_Profile", "Writes_Profile"), "Profile_Write", 1402, 1409, "db76f451eeb9457c"),
     ("Serve_Client_Remove", "noko.serve.client.remove", f"{CLIENT_PROFILE} remove --profile-dir P NAME",
-     ("Reads_Profile", "Writes_Profile"), "Profile_Write", 1404, 1411, "19aecc6d2e24f2a0"),
+     ("Reads_Profile", "Writes_Profile"), "Profile_Write", 1410, 1417, "19aecc6d2e24f2a0"),
     ("Serve_Client_Status", "noko.serve.client.status",
      f"{CLIENT_PROFILE} status --profile-dir P ({CLIENT_TUPLE} | --remote NAME | --selected)",
-     ("Reads_Profile", "Network"), "Loopback", 1412, 1419, "213f0bbffc6b2fe6"),
+     ("Reads_Profile", "Network"), "Loopback", 1418, 1425, "213f0bbffc6b2fe6"),
 )
+
+
+# Each connector entry shares one Operation. Its ordinal is Entry.index.
+# Keep this list independent of both production descriptors and the CLI join.
+GOOGLE_SUFFIX = (
+    ("projects.list", "Reader", "Read"), ("projects.get", "Reader", "Read"),
+    ("services.list", "Reader", "Read"), ("services.get", "Reader", "Read"),
+    ("keys.list", "Reader", "Read"), ("keys.get", "Reader", "Read"),
+    ("iam.test", "Reader", "Read"), ("quotas.list", "Reader", "Read"),
+    ("overrides.list", "Reader", "Read"), ("services.enable", "Writer", "Write"),
+    ("overrides.create", "Writer", "Write"), ("overrides.update", "Writer", "Write"),
+    ("overrides.delete", "Deleter", "Delete"), ("keys.create", "Writer", "Write"),
+    ("keys.restrict", "Writer", "Write"), ("projects.delete", "Deleter", "Delete"),
+    ("projects.restore", "Deleter", "Write"), ("keys.delete", "Deleter", "Delete"),
+    ("keys.restore", "Deleter", "Write"), ("billing.get", "Admin", "Read"),
+    ("billing.link", "Admin", "Write"), ("billing.unlink", "Admin", "Write"),
+)
+
+
+def google_projection(sources, join):
+    """Join the typed descriptor, presentation and independent entry-point contract."""
+    spec, display, routes = (lex(sources.read(path)) for path in (GOOGLE_SPEC, GOOGLE_DISPLAY, CONNECTOR_ROUTES))
+    for path, tokens, name, first, last, sha in (
+        (GOOGLE_SPEC, spec, "at", 85, 86, "9311d34ca7ce1d20"),
+        (GOOGLE_DISPLAY, display, "google_service_at", 165, 208, "badaa14a80750546"),
+        (GOOGLE_DISPLAY, display, "google_service_auth", 123, 130, "5d6430039928d7d2"),
+        (GOOGLE_DISPLAY, display, "google_service_argv_matches", 137, 148, "8208958da10686fc"),
+        (CONNECTOR_ROUTES, routes, "connector_count", 7, 7, "e425b6257303a4ec"),
+        (CONNECTOR_ROUTES, routes, "connector_at", 12, 15, "0bfa8e23a20afca9"),
+    ):
+        check_procedure(sources, path, tokens, name, first, last, sha, "registry.connector")
+    mutation = " (--plan | --apply ID --confirm DIGEST)"
+    for source, contract in (
+        (spec, 'FAMILY :: "google-service"'),
+        (spec, 'PROJECTION_PREFIX :: "noko.connector." + FAMILY + "."'),
+        (spec, 'COUNT :: len(rows) - 1'),
+        (display, 'GOOGLE_SERVICE_COUNT :: spec.COUNT'),
+        (display, 'GOOGLE_SERVICE_COMMAND :: "noko connector " + spec.FAMILY + " "'),
+        (display, f'GOOGLE_SERVICE_MUTATION :: {json.dumps(mutation)}'),
+    ):
+        require(len(find(source, values(lex(contract)))) == 1, f"registry.connector: {contract}")
+
+    def rows(source, signature):
+        return list(split(scope_after(source, values(lex(signature))), ","))
+
+    ids = rows(spec, "ID :: enum u8")
+    descriptors = rows(spec, "rows := [ID]Descriptor")
+    presentation = rows(display, "google_service_display := #partial [spec.ID]Google_Service_Display")
+    check = scope_after(join, ["production_join_google_service_catalog_matches_registered_operations", "::", "proc"])
+    expected = rows(check, "expected := [22]Expected")
+    require(len(ids) == len(descriptors) == 23 and len(presentation) == len(expected) == len(GOOGLE_SUFFIX) == 22
+            and values(ids[0]) == ["Invalid"] and values(descriptors[0]) == [".", "Invalid", "=", "{", "}"],
+            "registry.connector: expected 22 distinct Google Service ordinals")
+    entries = []
+    for i, (suffix, role, effect) in enumerate(GOOGLE_SUFFIX):
+        symbol, = values(ids[i + 1])
+        row, text = descriptors[i + 1], presentation[i]
+        name = json.dumps(suffix)
+        problem = f"registry.connector: ordinal {159 + i} {suffix}"
+        require(values(row[:4]) == values(text[:4]) == [".", symbol, "=", "{"]
+                and symbol.lower() == suffix.replace(".", "_"), problem)
+        fields = [values(field) for field in split(row[4:-1], ",")]
+        require(len(fields) == 12 and fields[:6] == [
+            ["VERSION"], [".", symbol], [name], ["PROJECTION_PREFIX", "+", name], [name], [".", role]
+        ] and fields[10] == ["false" if effect == "Read" else "true"]
+                and values(expected[i]) == ["{", name, ",", ".", effect, "}"], problem)
+        syntax, example = (values(field) for field in split(text[4:-1], ","))
+        tail = ["+", "GOOGLE_SERVICE_MUTATION"] if effect != "Read" else []
+        require(syntax[:2] == example[:2] == ["GOOGLE_SERVICE_COMMAND", "+"] and syntax[3:] == tail
+                and len(example) == 3, problem)
+        argv = string_value(syntax[2])
+        sample = string_value(example[2])
+        account = {"Reader": "cloud-read", "Writer": "cloud-write", "Deleter": "cloud-delete", "Admin": "cloud-admin"}[role]
+        require((argv + " ").startswith(f"{suffix} --account NAME --grant {suffix} ")
+                and (sample + " ").startswith(f"{suffix} --account {account} --grant {suffix} ")
+                and sample.endswith(" --plan") == bool(tail), problem)
+        refs = [token_ref(sources, GOOGLE_SPEC, row), token_ref(sources, GOOGLE_DISPLAY, text)]
+        entries.append(Entry("Connector", "noko.connector.google-service." + suffix, "Connector",
+                             "noko connector google-service " + argv + (mutation if tail else ""), refs))
+    return entries
 
 
 def registry(sources):
@@ -664,8 +747,8 @@ def registry(sources):
 
     count = len(entries)
     at = scope_after(operator, ["at", "::", "proc"])
-    projection = lex('if op >= .Document_Detect && op <= .Document_Convert { return project(op, index - int(Operation.Document_Detect)) }')
-    require(find(at, values(projection)) and find(at, ["return", "with_catalog", "(", "with_window", "(", "TABLE"]),
+    projection = lex('if op >= .Document_Detect && op <= .Document_Convert { e, ok = project(op, index - int(Operation.Document_Detect)) }')
+    require(find(at, values(projection)) and find(at, ["e", ",", "ok", "=", "with_catalog", "(", "with_window", "(", "TABLE"]),
             "registry.projection: unrecognized operator projection or syntax overlay")
     require(not any(symbol in entries for symbol in ("Document_Detect", "Document_Convert")),
             "connector projection shadows a table row")
@@ -674,7 +757,9 @@ def registry(sources):
     descriptors = list(split(scope_after(connector, ["TABLE", ":=", "[", "?", "]", "Descriptor"]), ","))
     require(len(descriptors) == 2, "incomplete connector projection")
     require(enum[67:71] == ["Search", *symbols, "Serve_Runtime"], "registry.projection: ordinal boundary")
-    require(count == 157 and len(enum) == 159, "registry.population: expected 157 table rows and 159 ordinals")
+    require(count == 157 and len(enum) == 160 and enum[-1] == "Connector",
+            "registry.population: expected 157 table rows, 2 documents and a shared Connector kind")
+    enum = enum[:-1]  # Only the original 159 entries have a one-to-one enum mapping.
     projector = scope_after(operator, ["project_descriptor", "::", "proc"])
     for clause in (
         ["effects", "!=", "{", ".", "Reads_Local", "}"],
@@ -697,9 +782,10 @@ def registry(sources):
         entries[symbol] = Entry(symbol, evaluate(data["id"], refs, "catalog."), "Document",
                                 evaluate(data["syntax"], refs, "catalog."), refs)
     for path, name, first, last, sha in (
-        (OPERATOR, "at", 1431, 1438, "e6dd424d7a008fa1"),
-        (OPERATOR, "project", 1454, 1458, "1ec49dff8f9446bc"),
-        (OPERATOR, "project_descriptor", 1464, 1490, "9db1d70871a4f7a1"),
+        (OPERATOR, "at", 1436, 1451, "5a0c88d759d1d324"),
+        (OPERATOR, "count", 1430, 1430, "384093ef9a8a1954"),
+        (OPERATOR, "project", 1467, 1471, "1ec49dff8f9446bc"),
+        (OPERATOR, "project_descriptor", 1477, 1503, "9db1d70871a4f7a1"),
         (CATALOG, "at", 116, 117, "0f0e4dd04971e7fb"),
     ):
         check_procedure(sources, path, path_tokens[path], name, first, last, sha, "registry.projection")
@@ -752,6 +838,9 @@ def registry(sources):
         require(values(row) == ["{", json.dumps(ordered[i].identifier), ",", ".", ordered[i].group, "}"],
                 f"registry join test disagrees at ordinal {i}")
     require(first + len(join_rows) == len(ordered), "registry join test omits an added ordinal")
+    ordered.extend(google_projection(sources, join))
+    require(len(ordered) == len({entry.identifier for entry in ordered}) == 181,
+            "registry.connector: duplicate or missing discovery ID")
     return ordered, count
 
 
@@ -981,6 +1070,10 @@ class Selectors:
 def command_prefixes(syntax):
     prefixes = []
     for form in re.split(r"\s*\|\s*(?=noko(?:\s|$))", syntax):
+        connector = re.match(r"noko connector google-service [a-z]+[.][a-z]+(?= |$)", form)
+        if connector:
+            prefixes.append(connector[0])
+            continue
         match = re.match(r"noko(?: (?:[a-z0-9][a-z0-9-]*))*(?=\s|[|\[]|$)", form)
         if not match:
             continue

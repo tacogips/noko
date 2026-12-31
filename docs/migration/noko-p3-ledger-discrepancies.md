@@ -50,6 +50,17 @@ behavioral comparison. Catalog discovery and serve refusal are separate.
   server 903, and durable Gather recovery with separately granted mixed routes
   for plugin 1162. See `service.md:3–9`.
 
+## Discovery after the connector append
+
+The first 159 entries preserve their ordinals, IDs, command syntax and groups.
+The 157 static entries and two projected document commands retain their enum
+positions. The next 22 entries share the Connector kind. Use the discovery
+index (159 through 180) to identify their positions. The audit joins each
+Google Service descriptor to its displayed arguments and the command test's
+independent list of grants and effects. A reader grant cannot stand in for
+a writer, deleter or administrator grant. The runtime journey still needs
+a matching account and its own evidence.
+
 ## Source relations
 
 The audit retains the 1,514 original scenario occurrences and their 912
@@ -65,19 +76,19 @@ remain open.
 
 | Group | SHA-256 |
 | --- | --- |
-| capabilities | `99a98c07368716bd0d8d036a1c9355cbed0e2d8eed7e86dab29f04eccc1c2158` |
+| capabilities | `e0415ba1b353b391e1e586254040cef7d2e6cef1f75f9fbef8724fd51bf3cbf6` |
 | cli-differences | `9a0f448e42b5232a213986096b394ceac7e55be7c8686cd911acaab682d61cf5` |
-| counts | `7a5425103d524b46bf7a95ef18cd9d47a829c3f2a3e9d93d6b7f4fade2d4ac72` |
+| counts | `e8d11d9b1198d23c871e9440b41a8e66576ba66f3006dae1010cdd04a0d05814` |
 | deferred | `748cde76db75fdf3f3aa847555dad4ee5460c3abc36cab2bdc0d13977a4fc25d` |
 | dispatch | `0e0ed4570cb109abc7832932c918bdd26ad692f88d05db2e2d9faf1dabbc993a` |
-| findings | `f080fc36cb4898552e18a0918adedb8f9b0792035290276b66c264d0b57195b8` |
+| findings | `e46c27fa54cf114e428b40f5037d85915c0b2b10758f4c56f669cd2ba9d1a241` |
 | frozen | `1c5806fd54381e082f7bc7ef9bc7061ca4870847d1fdea0d997ccdc6c2ec4266` |
-| inputs | `8522972043fd432f04a101aee56f4255568bd60635e875b82a9effbe8358a857` |
+| inputs | `29891a814940c0ee8d19912b16d27fb23146cf601e0658768408d717a05a130b` |
 | obligations | `7ebc51d81cd671c07d8944e4ce6e0086c8e94379d1e557d6c37289a282b80c56` |
-| operator | `ad6703a2f54f6fc1985066672bf1b279650d06373560e8fac59256471b3fb094` |
+| operator | `6c77cced4b2564d7e35f253ac75924df928e8fa8b59b51ca7fdaaca292689912` |
 | parity | `4582e991cd37653bff6af219305a2ddcd66c85d89dc17851f93d0cb6110adf8c` |
 | replacements | `aa1a0f3a6681e023f23926a969ab4ca6bfaf76e7794539e59b44d7a9f0616d38` |
-| reverse | `dc131b4027860f7d7bfc391259a9f28f657d4c3145631bf46d68d4710a13a90e` |
+| reverse | `8c9c56046c26117d3237805de981c360e17ba0dfb27fdb8ea5106cd0ebd06802` |
 | service | `c63ec5ade120ebf87cca577cf1d3457bed5e7d1848fbb8ec78e52c451682a550` |
 | triage | `eeb7d5346acf07cf6f4787b486e49468c2966ee20851c177be9f91ba22b6b720` |
 | witnesses | `441ee31d73ddc6330425e7c5660996b77ae78f7f31f9f1a513e224afd1a24f9b` |
