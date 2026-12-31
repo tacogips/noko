@@ -14,7 +14,9 @@ body :: proc(input: string, ceiling: u64, a: mem.Allocator) -> (out: string, cou
 	if root.kind != .Array || len(root.items) == 0 ||
 	   len(root.items) > spec.MAX_DELETE || u64(len(root.items)) > ceiling {return "", 0, false}
 	ids: [spec.MAX_DELETE]string
-	bodies: [spec.MAX_DELETE]string
+	// The document id, not the serialized revision field, orders the set.
+	Target :: struct {id, encoded: string}
+	bodies: [spec.MAX_DELETE]Target
 	for row, i in root.items {
 		if !codec.only(row, {"unmanagedDocId", "gcsManagedDocId", "revisionRef"}) || len(row.keys) != 2 {return "", 0, false}
 		revision := codec.member(row, "revisionRef") or_return
@@ -36,14 +38,15 @@ body :: proc(input: string, ceiling: u64, a: mem.Allocator) -> (out: string, cou
 		if slice.contains(ids[:i], ids[i]) {return "", 0, false}
 		b := codec.open(spec.MAX_JSON, a)
 		codec.emit(&b, row, a)
-		bodies[i] = codec.value(&b) or_return
+		bodies[i].id = ids[i]
+		bodies[i].encoded = codec.value(&b) or_return
 	}
-	slice.sort(bodies[:len(root.items)])
+	slice.sort_by(bodies[:len(root.items)], proc(i, j: Target) -> bool {return i.id < j.id})
 	b := codec.open(spec.MAX_JSON, a)
 	codec.write(&b, "{\"datasetDocuments\":{\"individualDocumentIds\":{\"documentIds\":[")
 	for entry, i in bodies[:len(root.items)] {
 		if i != 0 {codec.write(&b, ",")}
-		codec.write(&b, entry)
+		codec.write(&b, entry.encoded)
 	}
 	codec.write(&b, "]}}}")
 	encoded := codec.value(&b) or_return
