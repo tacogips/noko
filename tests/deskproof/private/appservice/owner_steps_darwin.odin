@@ -228,7 +228,8 @@ Owner_History :: struct {
 	election: Owner_Election,
 	client_trials: [dynamic]Owner_Client_Trial,
 	attach_trials: []Owner_Cut,
-	client_terminal: bool,
+	// Logical reads finish one client loop. Physical reads share only fixture custody.
+	logical_client_terminal: bool,
 	client_head: Owner_Result,
 }
 
@@ -814,7 +815,7 @@ owner_probe_client :: proc(h: ^Owner_History, deadline: time.Tick,
 
 @(private)
 owner_client_step :: proc(h: ^Owner_History, nonce: i64) -> Owner_Step {
-	if h.client_terminal {return {status = .Unavailable, field = .Client}}
+	if !h.physical && h.logical_client_terminal {return {status = .Unavailable, field = .Client}}
 	if h.serial < 0 || h.submission == {} {return {status = .Failed, field = .Client}}
 	reply, state := read_rendezvous(h.dir, REPLY_FILE, 3)
 	if state != .Private {return {status = .Failed, field = .Client}}
@@ -835,8 +836,10 @@ owner_client_step :: proc(h: ^Owner_History, nonce: i64) -> Owner_Step {
 		}
 	}
 	if !ok || !stored {return {status = .Failed, field = .Client}}
-	h.client_terminal = result != .Waiting
-	if !h.physical {h.logical_read = true}
+	if !h.physical {
+		h.logical_client_terminal = result != .Waiting
+		h.logical_read = true
+	}
 	return {status = .Observed, field = .None, result = result, arg = nonce, input = reply}
 }
 
@@ -1850,6 +1853,390 @@ deskproof_owner_split_drain_then_claim :: proc(t: ^testing.T) {
 			h.probe.client_confirm_ready.completed < h.probe.client_confirm_chain.entry &&
 			h.probe.client_confirm_chain.completed < h.probe.client_confirm_live.entry &&
 			h.probe.client_confirm_live.value && !h.probe.duplicate)
+	}
+}
+
+@(private)
+Owner_Test_Action :: struct {op: Owner_Op, arg: i64, result: Owner_Result}
+
+@(private)
+owner_test_actions :: proc(t: ^testing.T, h: ^Owner_History, actions: []Owner_Test_Action, first: int) -> bool {
+	for action, index in actions {
+		step := owner_dispatch(h, action.op, action.arg)
+		if !testing.expectf(t, step.status == .Observed && step.result == action.result,
+			"row %d %v(%d): expected %v, got %v/%v (%v)", first + index,
+			action.op, action.arg, action.result, step.status, step.result, step.field) {return false}
+		if action.op == .Deliver &&
+		   !testing.expect(t, step.called && step.input == h.submission && h.probe.delivery_calls == 1) {return false}
+		if (action.op == .Rename_Open || action.op == .Read_Process || action.op == .Consume) &&
+		   !testing.expect(t, step.arg == 1 && step.input == h.submission && !step.called) {return false}
+		if (action.op == .Publish_Ack || action.op == .Reply) &&
+		   !testing.expect(t, step.input == h.submission && step.echoed == h.submission && h.stage == .Idle) {return false}
+		names, measured := owner_names(h)
+		_, _, projected := owner_project(h, names)
+		if !testing.expect(t, measured && projected) {return false}
+	}
+	return true
+}
+
+@(private)
+owner_test_replied :: proc(t: ^testing.T, h: ^Owner_History) -> (Owner_Test_Client_Pins, bool) {
+	if !testing.expect(t, owner_prepare(h)) {return {}, false}
+	opening := [?]Owner_Test_Action{
+		{.Init, 0, .None}, {.Lock, 1, .Elected}, {.Host_Attach, 1, .Host_Attached},
+		{.Ready, 1, .Ready}, {.Freeze, 0, .Frozen},
+	}
+	if !owner_test_actions(t, h, opening[:], 0) {return {}, false}
+	pins, pinned := owner_test_client_pins(t, h)
+	if !pinned {return {}, false}
+	if h.physical {
+		actions := [?]Owner_Test_Action{
+			{.Submit, 0, .Submitted}, {.Rename_Open, 0, .Renamed}, {.Read_Process, 0, .Read}, {.Consume, 0, .Claimed},
+			{.Rotate, 1, .Pending}, {.Deliver, 1, .Delivered}, {.Take_Ack, 0, .In_Flight},
+			{.Publish_Ack, 1, .Replied},
+		}
+		return pins, owner_test_actions(t, h, actions[:], 5)
+	}
+	actions := [?]Owner_Test_Action{
+		{.Submit, 0, .Submitted}, {.Consume, 0, .Claimed}, {.Rotate, 1, .Pending}, {.Deliver, 1, .Delivered}, {.Reply, 0, .Replied},
+	}
+	return pins, owner_test_actions(t, h, actions[:], 5)
+}
+
+@(private)
+Owner_Test_Client_Pins :: struct {
+	fds: [4]posix.FD,
+	pins: [4]Desktop_Pin,
+}
+
+@(private)
+owner_test_client_pins :: proc(t: ^testing.T, h: ^Owner_History) -> (snapshot: Owner_Test_Client_Pins, ok: bool) {
+	snapshot.fds = {h.client.app, h.client.dir, h.client.lock, h.serial}
+	for fd, index in snapshot.fds {
+		st: posix.stat_t
+		if !testing.expect(t, posix.fstat(fd, &st) == .OK) {return {}, false}
+		snapshot.pins[index] = pin_of(&st)
+	}
+	app, run, serial: posix.stat_t
+	if !testing.expect(t, dir_meta(h.app, &app) && dir_meta(h.dir, &run) &&
+	   checked_file(h.dir, OPEN_LOCK, h.serial, &serial) &&
+	   snapshot.pins == [4]Desktop_Pin{pin_of(&app), pin_of(&run), h.client.lock_pin, pin_of(&serial)}) {
+		return {}, false
+	}
+	fd := posix.openat(h.dir, OPEN_LOCK, {.RDWR, .CLOEXEC, .NOFOLLOW, .NONBLOCK})
+	if !testing.expect(t, fd >= 0) {return {}, false}
+	pinned := checked_file(h.dir, OPEN_LOCK, fd, &serial)
+	busy := log_flock(i32(fd), 2 | 4) != 0 && contended()
+	closed := posix.close(fd) == .OK
+	return snapshot, testing.expect(t, pinned && busy && closed)
+}
+
+@(private)
+Owner_Test_Read_Path :: enum {Expired, Replaced, Dead, Missing_Ready, Stale, Wrong_Nonce, Confirmed}
+
+@(private)
+owner_test_read_image :: proc(t: ^testing.T, h: ^Owner_History, read: ^Owner_Read,
+	file: Owner_Name, kind: u8, name: cstring) -> bool {
+	if !testing.expect(t, read.entry != 0 && read.entry < read.completed &&
+	   read.operand.dir == h.client.dir && read.operand.name == owner_name_bytes(name) &&
+	   read.kind == kind && read.length == RECORD_SIZE && read.raw_status == file.state && read.result == file.state) {
+		return false
+	}
+	if file.state == .Missing {return testing.expect(t, read.total == 0 && read.decoded.entry == 0)}
+	return testing.expect(t, file.state == .Private && read.total == RECORD_SIZE &&
+		read.image == file.image && pin_of(&read.before) == file.pin && pin_of(&read.after) == file.pin &&
+		read.closed.value && read.decoded.value)
+}
+
+@(private)
+owner_test_read_path :: proc(t: ^testing.T, h: ^Owner_History, files: [4]Owner_Name,
+	path: Owner_Test_Read_Path) -> bool {
+	c := &h.probe
+	if !testing.expect(t, !c.duplicate && c.client_deadline.entry == 1 && c.client_deadline.completed == 2 &&
+	   c.client_deadline.operand == h.submission.expiry && c.client_deadline.value == (path != .Expired) &&
+	   c.client_serial_lock == {} && !c.serial_contended && c.client_submit == {} &&
+	   c.client_write == {} && c.submission == {} && c.submitted_wire == {}) {return false}
+	if path == .Expired {
+		return testing.expect(t, c.order == 2 && !open_live(h.submission.expiry) &&
+			c.client_chain == {} && c.client_app_lock == {} && c.client_pin == {} &&
+			c.client_ready_image == {} && c.client_reply_image == {} && c.client_confirm_image == {})
+	}
+	if !testing.expect(t, c.client_chain.entry == 3 && c.client_chain.completed == 4 &&
+	   c.client_chain.value == (path != .Replaced)) {return false}
+	if path == .Replaced {
+		return testing.expect(t, c.order == 4 && c.client_app_lock == {} && c.client_pin == {} &&
+			c.client_ready == {} && c.client_reply == {} && c.client_echo_live == {} &&
+			c.client_confirm_ready == {} && c.client_confirm_chain == {} && c.client_confirm_live == {} &&
+			c.client_ready_image == {} && c.client_reply_image == {} && c.client_confirm_image == {})
+	}
+	if !testing.expect(t, c.client_app_lock.entry == 5 && c.client_app_lock.completed == 6 &&
+	   (c.client_app_lock.value == 0) == (path == .Dead) && c.app_contended == (path != .Dead)) {return false}
+	if path == .Dead {
+		return testing.expect(t, c.order == 6 && c.client_pin == {} &&
+			c.client_ready_image == {} && c.client_reply_image == {} && c.client_confirm_image == {})
+	}
+	if !testing.expect(t, c.client_pin.entry == 7 && c.client_pin.completed == 8 && c.client_pin.value &&
+	   c.client_ready.entry == 9 && c.client_ready.entry < c.client_ready_image.entry &&
+	   c.client_ready_image.completed < c.client_ready.completed &&
+	   c.client_ready.status == files[0].state && c.client_ready.value == c.client_ready_image.value) ||
+	   !owner_test_read_image(t, h, &c.client_ready_image, files[0], 1, READY_FILE) {return false}
+	if path == .Missing_Ready || path == .Stale {
+		return testing.expect(t, c.order == c.client_ready.completed &&
+			(c.client_ready.status == .Missing if path == .Missing_Ready else
+				c.client_ready.status == .Private && c.client_ready.value.lock == h.client.lock_pin &&
+				c.client_ready.value.stamp != h.submission.stamp) &&
+			c.client_reply == {} && c.client_reply_image == {} && c.client_confirm_image == {})
+	}
+	if !testing.expect(t, c.client_ready.value.stamp == h.submission.stamp &&
+	   c.client_ready.value.incarnation == h.submission.incarnation &&
+	   c.client_ready.value.challenge != h.submission.challenge &&
+	   c.client_reply.entry == c.client_ready.completed + 1 && c.client_reply.entry < c.client_reply_image.entry &&
+	   c.client_reply_image.completed < c.client_reply.completed &&
+	   c.client_reply.status == .Private && c.client_reply.value == h.submission) ||
+	   !owner_test_read_image(t, h, &c.client_reply_image, files[2], 3, REPLY_FILE) {return false}
+	if path == .Wrong_Nonce {
+		return testing.expect(t, c.order == c.client_reply.completed && c.client_echo_live == {} &&
+			c.client_confirm_ready == {} && c.client_confirm_chain == {} && c.client_confirm_live == {} &&
+			c.client_confirm_image == {})
+	}
+	return testing.expect(t, c.client_echo_live.entry == c.client_reply.completed + 1 &&
+		c.client_echo_live.completed == c.client_echo_live.entry + 1 &&
+		c.client_echo_live.value && c.client_echo_live.operand == h.submission.expiry &&
+		c.client_confirm_ready.entry == c.client_echo_live.completed + 1 &&
+		c.client_confirm_ready.entry < c.client_confirm_image.entry &&
+		c.client_confirm_image.completed < c.client_confirm_ready.completed &&
+		c.client_confirm_ready.status == .Private && c.client_confirm_ready.value == c.client_ready.value &&
+		c.client_confirm_chain.entry == c.client_confirm_ready.completed + 1 &&
+		c.client_confirm_chain.completed == c.client_confirm_chain.entry + 1 && c.client_confirm_chain.value &&
+		c.client_confirm_live.entry == c.client_confirm_chain.completed + 1 &&
+		c.client_confirm_live.completed == c.client_confirm_live.entry + 1 &&
+		c.client_confirm_live.completed == c.order && c.client_confirm_live.value &&
+		c.client_confirm_live.operand == h.submission.expiry) &&
+		owner_test_read_image(t, h, &c.client_confirm_image, files[0], 1, READY_FILE)
+}
+
+@(private)
+owner_test_physical_read :: proc(t: ^testing.T, h: ^Owner_History, nonce: i64,
+	path: Owner_Test_Read_Path, want: Owner_Result) -> bool {
+	before, measured := owner_names(h)
+	projection, live, projected := owner_project(h, before)
+	pins, pinned := owner_test_client_pins(t, h)
+	submission, wire, deadline := h.submission, h.submitted_wire, h.deadline
+	if !testing.expect(t, measured && projected && pinned && submission != {} && submission.expiry == deadline &&
+	   submission.nonce[0] == 1 && before[2].state == .Private && projection.reply == projection.frozen &&
+	   projection.reply != {}) {return false}
+	step := owner_dispatch(h, .Read, nonce)
+	if !testing.expectf(t, step.status == .Observed && step.result == want && step.arg == nonce &&
+	   step.input == submission && step.echoed == {} && !step.called,
+	   "physical %v read(%d): expected Observed/%v, got %v/%v (%v)",
+	   path, nonce, want, step.status, step.result, step.field) {return false}
+	if !testing.expect(t, h.client_head == want && len(h.client_trials) == 0 &&
+	   !h.logical_read && h.submission == submission && h.submitted_wire == wire && h.deadline == deadline) ||
+	   !owner_test_read_path(t, h, before, path) {return false}
+
+	after, remeasured := owner_names(h)
+	post, service, reprojected := owner_project(h, after)
+	retained, repinned := owner_test_client_pins(t, h)
+	custody, probed := owner_probe_lock(h)
+	return testing.expect(t, remeasured && before == after && reprojected && post == projection && service == live &&
+		repinned && pins == retained && probed && custody == (.Acquired if h.o == nil else .Contended))
+}
+
+@(test)
+deskproof_owner_physical_prior_records :: proc(t: ^testing.T) {
+	path: link.Path
+	if !testing.expect(t, owner_test_home(&path)) {return}
+	h := owner_history(owner_path_text(&path), true)
+	defer {
+		errors, live := owner_cleanup(&h)
+		testing.expect(t, errors == 0 && live == 0)
+		testing.expect(t, os.remove_all(h.home) == nil)
+	}
+	pins, replied := owner_test_replied(t, &h)
+	if !replied {return}
+	submission, deadline := h.submission, h.deadline
+	repeat := [?]Owner_Test_Action{{.Submit, 0, .Submitted}}
+	if !owner_test_actions(t, &h, repeat[:], 13) {return}
+	before_pins, pinned := owner_test_client_pins(t, &h)
+	if !testing.expect(t, pinned && before_pins == pins) {return}
+	records, measured := owner_names(&h)
+	ready_image, reply_image, open_image := records[0].image, records[2].image, records[3].image
+	ready, ready_ok := record_decode(&ready_image, 1)
+	reply, reply_ok := record_decode(&reply_image, 3)
+	queued, queued_ok := record_decode(&open_image, 2)
+	lock_stat: posix.stat_t
+	if !testing.expect(t, measured && records[0].state == .Private && records[1].state == .Missing &&
+	   records[2].state == .Private && records[3].state == .Private && reply_image != open_image &&
+	   ready_ok && reply_ok && queued_ok && reply == submission && queued == submission &&
+	   ready.lock == pins.pins[2] && ready.challenge != submission.challenge &&
+	   h.submission == submission && h.submitted_wire == submission && h.deadline == deadline && h.submitted_at == 1 &&
+	   file_at(h.dir, APP_LOCK, &lock_stat) == .Private && pin_of(&lock_stat) == ready.lock &&
+	   file_at(h.dir, "deskproof-old.lock", &lock_stat) == .Missing) {return}
+
+	replaced := owner_dispatch(&h, .Replace_Lock, 0) // Row 14.
+	if !testing.expect(t, replaced.status == .Observed && replaced.result == .Cut && h.probe.drop.freed &&
+	   h.o == nil && h.epoch == 1 && h.lock_epoch == 2 && h.stage == .Idle &&
+	   file_at(h.dir, APP_LOCK, &lock_stat) == .Private) {return}
+	new_lock := pin_of(&lock_stat)
+	frozen := Owner_Projection_Request{{1, 1, 1, 1, 1, 1}, 1, true, true, true}
+	want := Owner_Projection{
+		stamp = {0, 1, 2, 1, 1, 2}, ready_bytes = {1, 1, 1, 1, 1, 2},
+		frozen = frozen, wire = frozen, reply = frozen, submitted_at = 1, physical = true,
+	}
+	for row in 14 ..= 17 {
+		switch row {
+		case 14:
+			// Check the replacement cut before election can inspect the new name.
+		case 15:
+			step := owner_dispatch(&h, .Lock, 2)
+			e := &h.election
+			if !testing.expect(t, step.status == .Observed && step.result == .Refused && step.arg == 2 &&
+			   e.second_chain.value && e.flock.value == 0 && e.prior.status == .Private && e.prior.value == ready &&
+			   e.prior_record.image == ready_image && pin_of(&e.prior_record.before) == records[0].pin &&
+			   e.prior.completed < e.root_match.entry && e.root_match.value &&
+			   e.root_pins == [2]Desktop_Pin{ready.stamp.root, ready.stamp.root} &&
+			   e.root_match.completed < e.lock_match.entry && !e.lock_match.value &&
+			   e.lock_pins == [2]Desktop_Pin{ready.lock, new_lock} && e.retire == {} && e.open_check == {} &&
+			   e.draw_owner == 0 && e.draw_incarnation == 0 && e.transferred == 0 && e.close.freed) {return}
+		case 16, 17:
+			if !owner_test_physical_read(t, &h, i64(18 - row), .Replaced, .Refused) {return}
+		}
+		after, checked := owner_names(&h)
+		actual, service, projected := owner_project(&h, after)
+		retained, repinned := owner_test_client_pins(t, &h)
+		custody, probed := owner_probe_lock(&h)
+		if !testing.expectf(t, checked && after == records && projected && actual == want && service == {} &&
+		   h.o == nil && h.submission == submission && h.deadline == deadline &&
+		   repinned && retained == pins && probed && custody == .Acquired &&
+		   new_lock != ready.lock && file_at(h.dir, APP_LOCK, &lock_stat) == .Private && pin_of(&lock_stat) == new_lock &&
+		   file_at(h.dir, "deskproof-old.lock", &lock_stat) == .Private && pin_of(&lock_stat) == ready.lock,
+		   "prior records, projection or custody changed at row %d", row) {return}
+	}
+}
+
+@(test)
+deskproof_owner_physical_read_paths :: proc(t: ^testing.T) {
+	Scenario :: enum {Current, Dead, Published_Switch, Return, Unpublished_Switch, Stopped, Retired}
+	for scenario in Scenario {
+		path: link.Path
+		if !testing.expect(t, owner_test_home(&path)) {return}
+		h := owner_history(owner_path_text(&path), true)
+		defer {
+			errors, live := owner_cleanup(&h)
+			testing.expect(t, errors == 0 && live == 0)
+			testing.expect(t, os.remove_all(h.home) == nil)
+		}
+		pins, replied := owner_test_replied(t, &h)
+		if !testing.expectf(t, replied, "setup for %v", scenario) {return}
+		actions: [3]Owner_Test_Action
+		count := 1
+		switch scenario {
+		case .Current: actions[0] = {.Select, 1, .Selected}
+		case .Dead: actions[0] = {.Crash, 0, .Cut}
+		case .Published_Switch: actions[0], actions[1], count = {.Select, 2, .Selected}, {.Ready, 1, .Ready}, 2
+		case .Return: actions, count = {{.Select, 2, .Selected}, {.Select, 1, .Selected}, {.Ready, 1, .Ready}}, 3
+		case .Unpublished_Switch: actions[0] = {.Select, 2, .Selected}
+		case .Stopped: actions[0] = {.Stop, 0, .Cut}
+		case .Retired: actions[0], actions[1], count = {.Stop, 0, .Cut}, {.Shutdown, 1, .Retired}, 2
+		}
+		if !owner_test_actions(t, &h, actions[:count], 13) {return}
+		retained, repinned := owner_test_client_pins(t, &h)
+		if !testing.expect(t, repinned && retained == pins) {return}
+
+		read_path := Owner_Test_Read_Path.Wrong_Nonce
+		want := Owner_Result.Waiting
+		switch scenario {
+		case .Dead: read_path, want = .Dead, .Refused
+		case .Published_Switch, .Return:
+			read_path, want = .Stale, .Refused
+			gen := u64(3 if scenario == .Return else 2)
+			if !testing.expect(t, h.named_record.stamp.selection_generation == gen &&
+			   owner_profile_symbol(h.named_record.stamp) == (1 if scenario == .Return else 2)) {return}
+		case .Retired: read_path = .Missing_Ready
+		case .Current, .Unpublished_Switch, .Stopped:
+		}
+		if !owner_test_physical_read(t, &h, 2, read_path, want) {return}
+		if read_path == .Wrong_Nonce {
+			if !owner_test_physical_read(t, &h, 1, .Confirmed, .Attached) ||
+			   !owner_test_physical_read(t, &h, 2, .Wrong_Nonce, .Waiting) ||
+			   !owner_test_physical_read(t, &h, 1, .Confirmed, .Attached) ||
+			   !owner_test_physical_read(t, &h, 1, .Confirmed, .Attached) {return}
+		} else if !owner_test_physical_read(t, &h, 1, read_path, want) {return}
+
+		if scenario == .Current || scenario == .Retired {
+			// In Current the exact same operand must change from Attached to Refused.
+			expire := [?]Owner_Test_Action{{.Expire, 0, .Cut}}
+			if !owner_test_actions(t, &h, expire[:], 13 + count) ||
+			   !testing.expect(t, h.expired_at >= h.submission.expiry) ||
+			   !owner_test_physical_read(t, &h, 1, .Expired, .Refused) ||
+			   !owner_test_physical_read(t, &h, 2, .Expired, .Refused) ||
+			   !owner_test_physical_read(t, &h, 2, .Expired, .Refused) {return}
+		}
+		if scenario == .Current {
+			// The independent REPLY sample is required even for a previously refused operand.
+			if !testing.expect(t, retire_record(h.dir, REPLY_FILE)) {return}
+			step := owner_dispatch(&h, .Read, 2)
+			if !testing.expect(t, step.status == .Failed && step.field == .Client &&
+			   h.probe.order == 0 && h.client_head == .None && len(h.client_trials) == 0) {return}
+		}
+	}
+}
+
+@(test)
+deskproof_owner_logical_read_terminal :: proc(t: ^testing.T) {
+	for nonce in ([2]i64{1, 2}) {
+		path: link.Path
+		if !testing.expect(t, owner_test_home(&path)) {return}
+		h := owner_history(owner_path_text(&path), false)
+		defer {
+			errors, live := owner_cleanup(&h)
+			testing.expect(t, errors == 0 && live == 0)
+			testing.expect(t, os.remove_all(h.home) == nil)
+		}
+		_, replied := owner_test_replied(t, &h)
+		if !replied {return}
+		before, measured := owner_names(&h)
+		projected_before, _, projected := owner_project(&h, before)
+		submission := h.submission
+		if !testing.expect(t, measured && projected && projected_before.reply != {}) {return}
+		step := owner_dispatch(&h, .Read, nonce)
+		if !testing.expect(t, step.status == .Observed && step.result == (.Attached if nonce == 1 else .Refused) &&
+		   step.arg == nonce && step.input == submission && step.echoed == {} && !step.called && h.logical_read) {return}
+		if nonce == 1 {
+			if !testing.expect(t, h.client_head == .Attached && len(h.client_trials) == 0) ||
+			   !owner_test_read_path(t, &h, before, .Confirmed) {return}
+		} else {
+			if !testing.expect(t, h.client_head == .Waiting && len(h.client_trials) > 0) ||
+			   !owner_test_read_path(t, &h, before, .Wrong_Nonce) {return}
+			for &trial, index in h.client_trials {
+				last := index == len(h.client_trials) - 1
+				cut := &trial.cut
+				if !testing.expect(t, cut.client_deadline.entry == 1 && cut.client_deadline.completed == 2 &&
+				   cut.client_deadline.operand == submission.expiry && !cut.duplicate &&
+				   cut.client_serial_lock == {} && cut.client_submit == {} && cut.client_echo_live == {} &&
+				   cut.client_confirm_ready == {} && trial.result == (.Refused if last else .Waiting)) {return}
+				if last {
+					if !testing.expect(t, cut.order == 2 && !cut.client_deadline.value && cut.client_chain == {}) {return}
+				} else if !testing.expect(t, cut.client_deadline.value && cut.client_reply.value == submission &&
+				   cut.order == cut.client_reply.completed) {return}
+			}
+		}
+		after, checked := owner_names(&h)
+		actual, _, reprojected := owner_project(&h, after)
+		projected_before.reply = {}
+		if !testing.expect(t, checked && after == before && reprojected && actual == projected_before) {return}
+		// REPLY is still readable after logical completion, even after another submit.
+		step = owner_dispatch(&h, .Submit, 0)
+		if !testing.expect(t, step.status == .Observed && step.result == .Submitted && h.submission == submission) {return}
+		step = owner_dispatch(&h, .Read, 1)
+		if !testing.expect(t, step.status == .Unavailable && step.field == .Client &&
+		   h.probe.order == 0 && h.client_head == .None && len(h.client_trials) == 0) {return}
+		// Election clears the projection flag. The completed logical client still cannot re-enter.
+		actions := [?]Owner_Test_Action{{.Crash, 0, .Cut}, {.Lock, 2, .Elected}}
+		if !owner_test_actions(t, &h, actions[:], 12) || !testing.expect(t, !h.logical_read) {return}
+		step = owner_dispatch(&h, .Read, 1)
+		if !testing.expect(t, step.status == .Unavailable && step.field == .Client &&
+		   h.probe.order == 0 && h.client_head == .None && len(h.client_trials) == 0) {return}
 	}
 }
 
