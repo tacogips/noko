@@ -1,6 +1,7 @@
 package connector_google
 
 import "core:mem"
+import "core:strings"
 import "core:time"
 import auth "../auth"
 import codec "../documentocr/codec"
@@ -11,6 +12,16 @@ import transport "../transport"
 GOOGLE_SOCIAL_ISSUER :: "https://accounts.google.com"
 @(private)
 TOKEN_INFO_URL :: "https://oauth2.googleapis.com/tokeninfo"
+
+@(private)
+social_token_json_valid :: proc(body: []u8) -> bool {
+	if len(body) > TOKEN_LIMIT {return false}
+	work: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&work)
+	defer mem.dynamic_arena_destroy(&work)
+	_, valid := codec.parse(string(body), mem.dynamic_arena_allocator(&work))
+	return valid
+}
 
 // Keep this context alive while socialauth holds the returned callbacks.
 // The gate must be the account environment's gate. The HTTP adapter is the
@@ -83,7 +94,9 @@ social_sign_in :: proc(env: ^Env, account_env: ^social.Env, approved: social.Pol
 	if env == nil || account_env == nil || env.store == nil || env.store != account_env.store ||
 	   env.now == nil || config == nil || info.service != SERVICE || approved.credential != .Bearer ||
 	   config.client_id != approved.client || account_env.owner != approved.owner ||
-	   timeout < time.Second || timeout > 600 * time.Second {return .Scope_Missing}
+	   timeout < time.Second || timeout > 600 * time.Second || !secret.visible(config.client_id) ||
+	   !strings.has_prefix(config.path, "/") || !secret.visible(config.path) ||
+	   strings.index_any(config.path, "%?#@") >= 0 || len(config.path) > 1024 {return .Scope_Missing}
 	encoded, valid := social.policy_encode(approved, account_env.catalog)
 	defer delete(encoded)
 	if valid != .Ok {return .Scope_Missing}

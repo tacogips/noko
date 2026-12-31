@@ -200,8 +200,7 @@ post_transport :: proc(env: ^Env, url: string, form: []u8) -> Post_Result {
 	admission := env.admission
 	if env.social_gate != nil {
 		admission = {env, proc(ctx: rawptr) -> bool {
-			e := (^Env)(ctx)
-			return !cancelled(e) && (e.admission.allowed == nil || e.admission.allowed(e.admission.ctx))
+			return !cancelled((^Env)(ctx))
 		}}
 	}
 	resp, f := transport.perform(
@@ -374,6 +373,7 @@ signin_start :: proc(s: ^Sign_In, env: ^Env, o: Sign_In_Options, social_subject,
 	if s.seen.state != .Absent && s.profile != existing {return .Scope_Missing}
 	if s.bound_policy == nil && !s.social_login && !plan_request(s, o.needs) {return .Memory}
 
+	if s.social_login && cancelled(env) {return .Cancelled}
 	bound, listening := listener_open(&s.listener, o.config.port)
 	if !listening {return .Listen_Failed}
 	s.port = bound
@@ -396,6 +396,7 @@ signin_start :: proc(s: ^Sign_In, env: ^Env, o: Sign_In_Options, social_subject,
 	timeout := o.timeout > 0 ? o.timeout : DEFAULT_TIMEOUT
 	s.deadline = now_ns() + i64(timeout)
 	s.phase = .Waiting
+	if s.social_login && cancelled(env) {return .Cancelled}
 	if o.no_browser {
 		if env.say == nil {return .Browser_Failed}
 		if s.profile != "" {
@@ -540,6 +541,7 @@ signin_exchange :: proc(s: ^Sign_In) -> Status {
 		if answer.sent_unknown {tell(env, "The request had left, so Google may already list noko.")}
 		return .Cancelled
 	}
+	if s.social_login && answer.status == 200 && !social_token_json_valid(answer.body) {return .Bad_Response}
 	result := token_parse(answer.status, answer.body, true, &s.tokens)
 	if result != .Ok {return status_of_token(result)}
 	expires_at, timed := expiry_after(now, s.tokens.expires_in)

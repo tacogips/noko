@@ -65,12 +65,18 @@ bind :: proc(env: ^Env, need: Need, allocator := context.allocator) -> (Binding,
 	if !allowed {return {}, .Conflict}
 	if !gate_active(env.gate) {return {}, .Cancelled}
 	keep = true
-	return {true, n, sum, allocator}, .Ok
+	return {true, n, identity_of(p), sum, allocator}, .Ok
 }
 
 binding_snapshot :: proc(binding: ^Binding) -> auth.Policy_Binding {
 	if binding == nil || !binding.valid {return {}}
 	return binding_of(binding.summary)
+}
+
+// The private provider identity borrows the binding's policy storage.
+binding_identity :: proc(binding: ^Binding) -> Identity {
+	if binding == nil || !binding.valid {return {}}
+	return binding.identity
 }
 
 binding_destroy :: proc(binding: ^Binding) {
@@ -170,7 +176,7 @@ use_binding :: proc(env: ^Env, binding: ^Binding, may_refresh: bool) -> (Lease, 
 	p, st := policy_decode(binding.summary.policy, env.owner, env.catalog)
 	defer policy_destroy(&p)
 	if st != .Ok {return {}, st}
-	if _, allowed := allow(p, binding.need); !allowed {return {}, .Conflict}
+	if _, allowed := allow(p, binding.need); !allowed || !scopes_admitted(env, p) {return {}, .Conflict}
 	return acquire(env, p, binding_snapshot(binding), may_refresh, false)
 }
 

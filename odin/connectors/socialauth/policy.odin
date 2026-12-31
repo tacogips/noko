@@ -136,7 +136,8 @@ policy_encode :: proc(p: Policy, catalog: Catalog, allocator := context.allocato
 	}
 	if w.full {return "", .Too_Large}
 	out, err := strings.clone(string(raw[:w.used]), allocator)
-	return out, .Ok if err == nil else .Memory
+	if err != nil {return "", .Memory}
+	return out, .Ok
 }
 
 @(private)

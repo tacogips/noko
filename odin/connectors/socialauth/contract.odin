@@ -48,6 +48,8 @@ Right :: struct {
 }
 
 Catalog :: proc(profile: Profile, origin: Origin, right: Right) -> bool
+Scopes_Check :: proc(profile: Profile, origin: Origin, credential: Credential_Kind,
+                     right: Right, scopes: string) -> bool
 
 Limits :: struct {
 	request_bytes, response_bytes, file_bytes: u64,
@@ -85,6 +87,7 @@ Need :: struct {
 Binding :: struct {
 	valid: bool,
 	need: Need,
+	identity: Identity,
 	summary: auth.Summary,
 	allocator: mem.Allocator,
 }
@@ -123,6 +126,7 @@ Env :: struct {
 	store: ^auth.Store,
 	owner: string,
 	catalog: Catalog,
+	scopes_allow: Scopes_Check, // required for provider-specific scope sets
 	now: proc(rawptr) -> i64,
 	clock_ctx: rawptr,
 	gate: Gate,

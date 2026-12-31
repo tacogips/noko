@@ -72,6 +72,7 @@ exchange_refresh :: proc(env: ^Env, g: ^auth.Grant, out: ^auth.Refreshed, exact_
 		}
 		return answer.failed == .Cancelled ? .Cancelled : .Failed
 	}
+	if approved == nil && answer.status == 200 && !social_token_json_valid(answer.body) {return .Rejected}
 	tokens: Tokens
 	defer tokens_destroy(&tokens)
 	env.detail = token_parse(answer.status, answer.body, false, &tokens, exact_refresh_scope = exact_scope, match_scope_set = env.refresh_exact_scope_set || approved == nil)
@@ -112,4 +113,3 @@ acquisition :: proc(env: ^Env, account: string, rejected: u64) -> auth.Acquire {
 		rejected = rejected,
 	}
 }
-
