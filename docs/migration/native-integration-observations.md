@@ -448,3 +448,28 @@ remain open.
 At `13e912469` the integrated safety check reported zero findings in
 3,812 files. The mode check passed 1,588 compile commands
 (`safety64b.log`, `modes64b.log`). Full integration is pending.
+
+## Darwin image custody and independent reader on 2027-01-01
+
+The file and tree observers now compare metadata against the creator's
+retained evidence. Newly created nodes in the private Darwin fixture
+had a provenance attribute. A blank baseline rejected the root at the
+first comparison (`imtr1.log`). With separate capture at creation,
+the independent Python reader passed all 14 controls at `bdbfcb01a`,
+including a mismatched stamp (`imtr2.log`). These tests use disposable
+inputs. They do not establish custody of a released app.
+
+The common observer passed 23 tests at `a82634d19` after accounting for
+the parent link change on APFS. Both observer proposals passed 34 tests
+each with that common code (`imfile2.log`, `imwalk2.log`). The combined
+package at `7077b3eab` passed 45 tests (`imcombined65a.log`).
+At `2b2f469e5` the eleven files matched their independent reviews byte
+for byte. The dependency closure was unchanged (`imjoin65.log`,
+`ideps65a.log`). The safety scan found zero issues in 3,819 files and
+the mode check covered 1,588 compiler commands (`safety65a.log`,
+`modes65a.log`).
+
+The [approval contract](desktop-image-approval.md) describes the separate
+protocol obligations. The real file callback, complete tool and launcher
+integration, read-only mount, signing, notarization and distribution
+remain open. No release operation or complete suite ran in this increment.
