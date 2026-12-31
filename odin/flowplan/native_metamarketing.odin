@@ -9,8 +9,12 @@ metamarketing_workflow_lookup :: proc(local: string) -> Social_Row {
 
 metamarketing_workflow_row :: proc(id: meta.ID) -> Social_Row {
     row := meta.get(id)
-    if row.id == .Invalid || row.effect == .Local_Write {return {}}
-    return {u16(row.id), row.name, row.effect != .Read}
+    switch row.effect {
+    case .Read: return {u16(row.id), row.name, false}
+    case .Submit, .Delete: return {u16(row.id), row.name, true}
+    case .Invalid, .Local_Write, .Reconcile: return {}
+    }
+    return {}
 }
 
 @(private = "file")
@@ -104,7 +108,7 @@ metamarketing_workflow_decode :: proc(id: meta.ID, value: Social_Literal) -> (me
     case .Delete:
         required = {.ID} if row.shape == .Object else {.Version, .Path}
         result = meta.Delete{operands[.ID], operands[.Version], operands[.Path]}
-    case .Invalid, .Local_Write: return nil, false
+    case .Invalid, .Local_Write, .Reconcile: return nil, false
     }
     if seen & required != required || seen-(required+optional) != {} ||
        meta.validate(id, result) != .Valid {return nil, false}

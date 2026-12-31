@@ -9,6 +9,9 @@ import "core:strings"
 import "core:sync"
 import "core:sys/posix"
 import "core:testing"
+import "core:time"
+import ig "../connectors/instagram/spec"
+import meta "../connectors/metamarketing/spec"
 import fp "../flowplan"
 import fr "../flowrun"
 
@@ -304,5 +307,261 @@ native_social_file_grants_follow_the_selected_family_root :: proc(t: ^testing.T)
 		req, status := parse_request("run", args[:n])
 		testing.expect(t, (status == .Ok) == fixture.allowed)
 		if fixture.allowed {testing.expect(t, validate_request(req))}
+	}
+}
+
+@(test)
+native_meta_saved_review_refuses_selectors_and_forged_dispatch :: proc(t: ^testing.T) {
+	snapshot, parsed := catalog_token_parse(SOCIAL_TOKEN)
+	if !testing.expect(t, parsed) {return}
+	preview := Native_Connector_Preview{snapshot = snapshot, step = "selected", step_index = 1,
+		source = {0 = 1}, instance = {0 = 2}, operands = {0 = 3}}
+	for fixture in ([]struct{operation: string, id: meta.ID}{
+		{"ads.campaign.delete", .Campaign_Delete}, {"ads.adset.delete", .Ad_Set_Delete},
+		{"ads.ad.delete", .Ad_Delete}, {"ads.adcreative.delete", .Creative_Delete}, {"generic.delete", .Generic_Delete},
+	}) {
+		req, accepted := native_social_preview_request(.Meta_Marketing, {fixture.operation,
+			"--account", "fw", "--grant", fixture.operation, "--plan", "--snapshot", SOCIAL_TOKEN, "--step", "selected"})
+		grant, typed := req.grant.(Meta_Marketing_Grant)
+		testing.expect(t, accepted && typed && grant.operation == fixture.id && grant.account == "fw")
+	}
+	for operation in ([]string{"plan.reconcile", "plan reconcile", "ads.campaigns.delete", "ads.ad-sets.delete",
+		"ads.ads.delete", "ads.ad-creatives.delete", "graph.delete"}) {
+		selector, err := strings.concatenate({"meta-marketing.", operation, "@fw"}, context.allocator)
+		if !testing.expect(t, err == nil) {return}
+		defer delete(selector)
+		for verb in ([]string{"run", "resume"}) {
+			_, status := parse_request(verb, {"--store", "/private/synthetic", "--run-id", "29",
+				"--authorize-launch", "--connector-grant", selector, "--connector-apply", SERVICE_TEST_ID,
+				"--connector-confirm", SERVICE_TEST_CONFIRM})
+			testing.expect(t, status != .Ok, selector)
+		}
+		_, accepted := native_social_preview_request(.Meta_Marketing, {operation, "--account", "fw", "--grant", operation,
+			"--plan", "--snapshot", SOCIAL_TOKEN, "--step", "selected"})
+		testing.expect(t, !accepted, selector)
+	}
+
+	// Sentinel callbacks make it observable if any forged case reaches an adapter.
+	hooks := Social_Workflow_Adapters{metamarketing = {
+		preview = proc(_: fp.Meta_Marketing_View, _: ^Meta_Marketing_Grant, _: Native_Connector_Preview) -> int {return 17},
+		bind = proc(_: fp.Meta_Marketing_View, _: ^Meta_Marketing_Grant, _: Native_Connector_Preview, _: bool) -> ([32]u8, bool) {
+			return {0 = 1}, true
+		},
+		run = proc(_: ^Native_Dispatch, out: []u8, _: mem.Allocator) -> (int, Native_Result) {
+			out[0] = 'x'
+			return 1, .Ok
+		},
+	}}
+	view := fp.Meta_Marketing_View{version = 1, account = "fw", operation = .Campaign_Delete, operands = meta.Delete{id = "123"}}
+	approval := Social_Approval{apply = SERVICE_TEST_ID, confirm = SERVICE_TEST_CONFIRM, assertions = {id = "123"}}
+	service := Meta_Marketing_Grant{account = "fw", operation = .Campaign_Delete, approval = approval}
+	grant := Native_Grant{service = service}
+	cancel: Native_Cancel
+	work := Native_Dispatch{
+		op = .Meta_Marketing, view = view, grant = &grant,
+		started = time.tick_now(), deadline = time.tick_now(),
+		live_ctx = &cancel, cancel = &cancel, binding = {0 = 1}, service_binding = {0 = 1},
+		live = proc(_: rawptr) -> bool {return true},
+		active = proc(_: rawptr) -> bool {return true},
+		connector = {preview = preview, policy = {0 = 4}, device = 5, inode = 6, ticket = {run_id = 29, serial = 1, step = 1}},
+	}
+	out: [16]u8
+	n, result := native_social_hooks_run(&hooks, &work, out[:], context.allocator)
+	if !testing.expect(t, n == 1 && result == .Ok && out[0] == 'x') {return}
+	for operand in ([]meta.Operands{nil, view.operands, meta.Read{api_version = "v25.0", path = "act_123/campaigns"},
+		meta.Write{target_account = "act_123", api_version = "v25.0", input = {path = "p.json", length = 19, sha256 = {0 = 1}}},
+		meta.Offline{target_account = "act_123", path = "act_123/campaigns"}}) {
+		forged := view
+		forged.operation, forged.operands = .Plan_Reconcile, operand
+		review := Meta_Marketing_Grant{account = "fw", operation = .Plan_Reconcile}
+		preview_grant := Service_Grant(review)
+		testing.expect(t, !metamarketing_workflow_rights(forged, &review, true))
+		testing.expect_value(t, native_social_hooks_preview(&hooks, .Meta_Marketing, forged, &preview_grant, preview), 3)
+		review.approval = approval
+		review.rights = {reader_account = "fr", reader_grant = "graph.get", related_count = 1, related = {0 = {operation = "plan.apply", account = "fw"}},
+			read = {count = 1, paths = {0 = "p.json"}}}
+		testing.expect(t, !metamarketing_workflow_rights(forged, &review, false))
+		for arm in ([]Service_Grant{review, service, Instagram_Grant{operation = .OEmbed, account = "fw"}}) {
+			grant.service, work.view = arm, forged
+			out = {}
+			id, bound := native_social_hooks_bind(&hooks, .Meta_Marketing, forged, &grant.service, preview, false)
+			n, result = native_social_hooks_run(&hooks, &work, out[:], context.allocator)
+			testing.expect(t, !bound && id == {} && !native_service_dispatch_valid(&work))
+			testing.expect(t, n == 0 && result == .Refused && out == {})
+		}
+	}
+}
+
+@(test)
+native_instagram_saved_upload_keeps_exact_predecessor_status_right :: proc(t: ^testing.T) {
+	source := `{"format":"noko-plan-2","id":"social","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"},{"id":"provider","kind":"native","native":{"op":"instagram.upload","version":1,"account":"iw","operands":{"login":"facebook","target-account":"123","input":{"path":"video","length":8,"sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},"creation-id":"456","uri":"https://rupload.facebook.com/ig-api-upload/v26.0/456","offset":3,"predecessor":"12121212121212121212121212121212","upload-account":"up"}}}],"steps":[{"id":"start","nodeId":"seed"},{"id":"selected","nodeId":"provider"}],"transitions":[{"fromStepId":"start","target":{"kind":"local","toStepId":"selected"}}]}`
+	plan, diagnostic := fp.compile(transmute([]u8)string(source), nil, context.allocator)
+	defer fp.release(&plan)
+	if !testing.expect(t, diagnostic.code == .None) {return}
+	op, view, found := fp.native(&plan, 1)
+	if !testing.expect(t, found && op == .Instagram) {return}
+	preview, parsed := native_social_preview_request(op, {"upload", "--plan", "--account", "iw", "--grant", "upload",
+		"--snapshot", SOCIAL_TOKEN, "--step", "selected", "--read-grant", "video", "--reader-account", "iw", "--reader-grant", "upload"})
+	testing.expect(t, parsed && native_social_grant_matches(&preview.grant, op, view, true))
+	for selector in ([]string{"instagram.upload@iw", "instagram.publish.upload@iw", "instagram.publish upload@iw"}) {
+		req, status := parse_request("run", {"--store", "/private/synthetic", "--run-id", "29",
+			"--catalog-snapshot", SOCIAL_TOKEN, "--authorize-launch", "--connector-grant", selector,
+			"--connector-read-grant", "video", "--connector-reader-account", "iw", "--connector-reader-grant", "upload",
+			"--connector-apply", SERVICE_TEST_ID, "--connector-confirm", SERVICE_TEST_CONFIRM, "--connector-yes"})
+		if !testing.expect(t, (status == .Ok) == (selector == "instagram.upload@iw")) {continue}
+		if status != .Ok {continue}
+		grant, selected := native_selectors(req.native)
+		testing.expect(t, selected && native_social_grant_matches(&grant.service, op, view, false))
+		rights := grant.service.(Instagram_Grant)
+		surplus := rights
+		surplus.rights.related_count, surplus.rights.related[0] = 1, {"upload", "iw"}
+		bad_predecessor := rights
+		bad_predecessor.rights.reader_grant = "publish.upload"
+		without_yes := rights
+		without_yes.approval.assertions.yes = false
+		for denied in ([]Service_Grant{
+			surplus,
+			bad_predecessor,
+			without_yes,
+			Instagram_Grant{operation = .Upload, account = "iw", approval = rights.approval},
+			Instagram_Grant{operation = .Upload, account = "other", rights = rights.rights, approval = rights.approval},
+			Instagram_Grant{operation = .Publish, account = "iw", rights = rights.rights, approval = rights.approval},
+		}) {
+			wrong := denied
+			testing.expect(t, !native_social_grant_matches(&wrong, op, view, false))
+		}
+		forged := view.(fp.Instagram_View)
+		forged.version = ig.VERSION + 1
+		testing.expect(t, !native_social_grant_matches(&grant.service, op, forged, false))
+	}
+}
+
+@(private = "file")
+meta_instagram_saved_dispatches: int
+@(private = "file")
+meta_instagram_saved_lost: bool
+
+@(private = "file")
+meta_instagram_saved_offline_run :: proc(d: ^Native_Dispatch, out: []u8, _: mem.Allocator) -> (int, Native_Result) {
+	seal, sealed := native_social_launch_commitment(d)
+	if !sealed || seal == {} || !d.live(d.live_ctx) || d.connector.preview.step != "selected" {return 0, .Refused}
+	intrinsics.atomic_add(&meta_instagram_saved_dispatches, 1)
+	if sync.atomic_load(&meta_instagram_saved_lost) {return 0, .Lost}
+	return copy(out, SOCIAL_OUTPUT), .Ok
+}
+
+@(test)
+native_meta_instagram_saved_dispatch_and_resume_offline :: proc(t: ^testing.T) {
+	hooks := Social_Workflow_Adapters{
+		instagram = {
+			preview = proc(_: fp.Instagram_View, _: ^Instagram_Grant, _: Native_Connector_Preview) -> int {return 0},
+			bind = proc(_: fp.Instagram_View, g: ^Instagram_Grant, p: Native_Connector_Preview, fresh: bool) -> ([32]u8, bool) {
+				if fresh && g.approval.apply != "" && sync.atomic_load(&meta_instagram_saved_dispatches) != 0 {return {}, false}
+				return native_social_preview_commitment(.Instagram, p)
+			},
+			run = meta_instagram_saved_offline_run,
+		},
+		metamarketing = {
+			preview = proc(_: fp.Meta_Marketing_View, _: ^Meta_Marketing_Grant, _: Native_Connector_Preview) -> int {return 0},
+			bind = proc(_: fp.Meta_Marketing_View, g: ^Meta_Marketing_Grant, p: Native_Connector_Preview, fresh: bool) -> ([32]u8, bool) {
+				if fresh && g.approval.apply != "" && sync.atomic_load(&meta_instagram_saved_dispatches) != 0 {return {}, false}
+				return native_social_preview_commitment(.Meta_Marketing, p)
+			},
+			run = meta_instagram_saved_offline_run,
+		},
+	}
+	for fixture in ([]struct{op: fp.Native_Op, source, selector, wrong: string, rights: []string, effect, lost: bool}{
+		{.Instagram, `{"op":"instagram.media.list","version":1,"account":"ir","operands":{"login":"instagram","accountId":"123","limit":2}}`,
+		 "instagram.media.list@ir", "instagram.media.list@other", nil, false, false},
+		{.Instagram, `{"op":"instagram.webhooks.decode","version":1,"account":"iv","operands":{"login":"facebook","target-account":"123","input":{"path":"hook.json","length":8,"sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},"signature":"sha256=0000000000000000000000000000000000000000000000000000000000000000"}}`,
+		 "instagram.webhooks.decode@iv", "instagram.webhooks.decode@other", {"--connector-body-grant", "hook.json"}, false, false},
+		{.Instagram, `{"op":"instagram.subscriptions.subscribe","version":1,"account":"iw","operands":{"login":"facebook","target-account":"123","fields":["comments","story_insights"]}}`,
+		 "instagram.subscriptions.subscribe@iw", "instagram.subscriptions.unsubscribe@iw", {"--connector-yes"}, true, true},
+		{.Instagram, `{"op":"instagram.upload","version":1,"account":"iw","operands":{"login":"facebook","target-account":"123","input":{"path":"video","length":8,"sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},"creation-id":"456","uri":"https://rupload.facebook.com/ig-api-upload/v26.0/456","offset":3,"predecessor":"12121212121212121212121212121212","upload-account":"up"}}`,
+		 "instagram.upload@iw", "instagram.upload@other", {"--connector-yes", "--connector-read-grant", "video",
+		  "--connector-reader-account", "iw", "--connector-reader-grant", "upload"}, true, false},
+		{.Meta_Marketing, `{"op":"meta-marketing.ads.campaigns.list","version":1,"account":"fr","operands":{"id":"123"}}`,
+		 "meta-marketing.ads.campaigns.list@fr", "meta-marketing.ads.campaigns.list@other", nil, false, false},
+		{.Meta_Marketing, `{"op":"meta-marketing.plan.apply","version":1,"account":"fw","operands":{"targetAccount":"act_123","apiVersion":"v25.0","input":{"path":"p.json","length":19,"sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}}}`,
+		 "meta-marketing.plan.apply@fw", "meta-marketing.plan.apply@other",
+		 {"--connector-read-grant", "p.json", "--connector-confirm-account", "act_123",
+		  "--connector-confirm-path", "act_123/campaigns", "--connector-confirm-status", "PAUSED"}, true, true},
+		{.Meta_Marketing, `{"op":"meta-marketing.ads.campaign.delete","version":1,"account":"fw","operands":{"id":"123"}}`,
+		 "meta-marketing.ads.campaign.delete@fw", "meta-marketing.ads.ad.delete@fw",
+		 {"--connector-confirm-id", "123"}, true, false},
+	}) {
+		sync.atomic_store(&meta_instagram_saved_dispatches, 0)
+		sync.atomic_store(&meta_instagram_saved_lost, fixture.lost)
+		parent, configured := os.lookup_env_alloc("TMPDIR", context.allocator)
+		defer delete(parent)
+		if !testing.expect(t, configured && len(parent) > 0 && parent[0] == '/', "run with a private TMPDIR") {return}
+		store, created := os.make_directory_temp(parent, "rh-meta-ig-*", context.allocator)
+		if !testing.expect(t, created == nil) {return}
+		defer delete(store)
+		defer testing.expect(t, os.remove_all(store) == nil)
+		source, err := strings.concatenate({
+			`{"format":"noko-plan-2","id":"social","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"},{"id":"provider","kind":"native","native":`,
+			fixture.source,
+			`}],"steps":[{"id":"start","nodeId":"seed"},{"id":"selected","nodeId":"provider"}],"transitions":[{"fromStepId":"start","target":{"kind":"local","toStepId":"selected"}}]}`,
+		}, context.allocator)
+		if !testing.expect(t, err == nil) {return}
+		defer delete(source)
+		input := transmute([]u8)source
+		ad, diagnostic := admit_catalog_source(input, {}, false, true, context.allocator)
+		defer admitted_release(&ad)
+		if !testing.expect_value(t, diagnostic, "") {return}
+		coord, valid := catalog_token_parse(SOCIAL_TOKEN)
+		if !testing.expect(t, valid) {return}
+		f := Social_Catalog_Fixture{selection = {coord, input, ad.revision, ad.instance}}
+		cat := social_fixture_host(&f)
+		// lifetime: catalog borrowing and adapter callbacks end before execute returns.
+		platform := Platform{
+			write = proc(_: rawptr, _: fr.Stream, _: string) -> bool {return true},
+			arm = fake_arm, disarm = fake_disarm, signalled = fake_signalled,
+			wait_ms = fake_wait, now_ms = fake_now, boot_uuid = fake_boot,
+			public_native = {version = fp.PUBLIC_NATIVE_VERSION, services = native_social_adapter(&hooks),
+			                 cancel = proc(_: rawptr, _: ^Native_Cancel) {}},
+		}
+
+		preview, op, view, found := native_service_preview(&ad.handle, coord, 1)
+		if !testing.expect(t, found && op == fixture.op && preview.operands != {}) {return}
+		args: [32]string
+		n := copy(args[:], []string{"--store", store, "--run-id", "29", "--authorize-launch", "--connector-grant", fixture.selector})
+		n += copy(args[n:], fixture.rights)
+		if fixture.effect {
+			n += copy(args[n:], []string{"--connector-apply", SERVICE_TEST_ID, "--connector-confirm", SERVICE_TEST_CONFIRM})
+		}
+		args[n], args[n+1] = "--catalog-snapshot", SOCIAL_TOKEN
+		run, parsed := parse_request("run", args[:n+2])
+		resume, reopen := parse_request("resume", args[:n])
+		if !testing.expect(t, parsed == .Ok && reopen == .Ok) {return}
+		selected, good := native_selectors(run.native)
+		if !testing.expect(t, good && native_social_grant_matches(&selected.service, op, view, false)) {return}
+		out: Report
+		wrong := run
+		wrong.native.connector = fixture.wrong
+		testing.expect_value(t, execute_catalog(wrong, &cat, platform, context.allocator, &out), 1)
+		testing.expect_value(t, report_code(&out), "denied")
+		stale := run
+		stale.snapshot.sequence += 1
+		testing.expect_value(t, execute_catalog(stale, &cat, platform, context.allocator, &out), 1)
+		testing.expect_value(t, sync.atomic_load(&meta_instagram_saved_dispatches), 0)
+
+		_ = execute_catalog(run, &cat, platform, context.allocator, &out)
+		if !testing.expect(t, sync.atomic_load(&meta_instagram_saved_dispatches) == 1 && f.begins == f.closes) {return}
+		wrong = resume
+		wrong.native.connector = fixture.wrong
+		testing.expect_value(t, execute(wrong, platform, context.allocator, &out), 1)
+		testing.expect_value(t, report_code(&out), "denied")
+		for _ in 0..<2 {
+			_ = execute(resume, platform, context.allocator, &out)
+			succeeded := out.kind == .View_Report && out.view.has_terminal && out.view.terminal.cause == .Succeeded
+			testing.expect(t, succeeded != fixture.lost)
+			if succeeded {
+				testing.expect(t, out.view.receipt_count == 2 &&
+					out.view.receipts[1].output.hash == sha256(transmute([]u8)string(SOCIAL_OUTPUT)))
+			}
+			testing.expect_value(t, sync.atomic_load(&meta_instagram_saved_dispatches), 1)
+		}
 	}
 }

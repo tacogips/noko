@@ -76,7 +76,7 @@ instagram_workflow_preview :: proc(view: fp.Instagram_View, grant: ^rh.Instagram
                                    preview: rh.Native_Connector_Preview) -> int {
  command, admitted := instagram_saved_command(view, grant, true)
  coordinate, pinned := instagram_preview_digest(preview)
- if !admitted || !pinned {return 2}
+ if !admitted || !pinned || command.mode != .Preview {return 2}
  return instagram_execute_cli(command, coordinate)
 }
 

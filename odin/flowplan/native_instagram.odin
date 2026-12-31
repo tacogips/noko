@@ -41,7 +41,9 @@ instagram_workflow_tape :: proc(id: ig.ID, tape: []Token, pool, source: []u8, in
    if login == .Invalid {return nil, false}
    continue
   }
-  if key == "account-id" {key = "target-account"}
+  if key == "account-id" || (id == .Media_List && key == "accountId") {
+   key = "target-account"
+  }
   if key == "cursor" {key = "after"}
   field, found := ig.key_of(key)
   if !found || field in selection.present {return nil, false}

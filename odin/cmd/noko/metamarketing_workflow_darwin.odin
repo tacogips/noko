@@ -26,16 +26,21 @@ metamarketing_saved_command :: proc(view: fp.Meta_Marketing_View, grant: ^rh.Met
     if !rh.metamarketing_workflow_rights(view, grant, preview) {return {}, false}
     command := meta.Command{id = view.operation, account = view.account, operands = view.operands}
     command.input_grant = grant.rights.read.paths[0]
-    if spec.get(view.operation).effect == .Read {
+    switch spec.get(view.operation).effect {
+    case .Read:
         command.mode = .Read
-    } else if preview {
-        command.mode = .Preview
-    } else {
-        command.mode = .Apply
-        approval := grant.approval
-        command.apply, command.confirm = approval.apply, approval.confirm
-        assertions := approval.assertions
-        command.confirmation = {assertions.id, assertions.path, assertions.account, assertions.status}
+    case .Submit, .Delete:
+        if preview {
+            command.mode = .Preview
+        } else {
+            command.mode = .Apply
+            approval := grant.approval
+            command.apply, command.confirm = approval.apply, approval.confirm
+            assertions := approval.assertions
+            command.confirmation = {assertions.id, assertions.path, assertions.account, assertions.status}
+        }
+    case .Invalid, .Local_Write, .Reconcile:
+        return {}, false
     }
     return command, true
 }

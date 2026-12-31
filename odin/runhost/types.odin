@@ -93,6 +93,8 @@ HELP_SERVICE_GRANT :: "Saved connector steps: --authorize-launch --connector-gra
 HELP_SOCIAL_GRANT :: "  For installed social, video, advertising and analytics effects, preview the saved step with the same --plan --snapshot TOKEN --step STEP syntax.\n" +
 	"  Use --connector-related-grant OP@ACCOUNT for each additional operation, --connector-reader-account NAME with --connector-reader-grant OP,\n" +
 	"  and repeat --connector-read-grant, --connector-create-grant, --connector-headers-grant or --connector-body-grant for the exact paths.\n" +
+	"  Instagram media.list requires a literal login and one of target-account, account-id or accountId. Instagram changes require --connector-yes.\n" +
+	"  Use canonical Meta Marketing operation names in saved steps and grants. Run plan.reconcile through the standalone connector.\n" +
 	"  Pass --allow-paid and the connector-prefixed confirmations required by the operation. Resume requires the original rights and store.\n"
 HELP_RUN    :: "usage: noko workflow run --store ROOT --run-id ID [--pause-uncertain] [--max-steps N] [--deadline-ms N] [GRANT] FILE\n"
 HELP_STATUS :: "usage: noko workflow status --store ROOT --run-id ID\n"

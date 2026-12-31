@@ -101,9 +101,12 @@ social_grant_valid :: proc(g: Social_Grant_View, preview: bool) -> bool {
 	}
 	r := g.rights
 	if (r.reader_account == "") != (r.reader_grant == "") {return false}
+	// An Instagram upload continuation needs a separate status grant for
+	// its predecessor, using the original writer alias and upload right.
+	upload_predecessor := g.op == .Instagram && instagram.ID(g.id) == .Upload
 	if r.reader_account != "" && (!fp.social_account_name(r.reader_account) ||
 	   !social_local_right(r.reader_grant) ||
-	   (r.reader_account == g.account && r.reader_grant == row.name)) {return false}
+	   (r.reader_account == g.account && r.reader_grant == row.name && !upload_predecessor)) {return false}
 	if int(r.related_count) > len(r.related) {return false}
 	for item, i in r.related {
 		if i >= int(r.related_count) {
