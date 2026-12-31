@@ -214,8 +214,8 @@ module meta_reconcile {
   action act(a: Input, mutation: str): bool = {
     val updatedState = advance(cur, a, mutation)
     all { cur' = updatedState, inp' = a, sendsBefore' = cur.sends, resolutionBefore' = cur.resolution,
-      changedHead' = updatedState.journalCut != cur.journalCut or updatedState.claimAnchor != cur.claimAnchor or
-        updatedState.receiptAnchor != cur.receiptAnchor or updatedState.resolutionAnchor != cur.resolutionAnchor }
+      changedHead' = (updatedState.journalCut != cur.journalCut or updatedState.claimAnchor != cur.claimAnchor or
+        updatedState.receiptAnchor != cur.receiptAnchor or updatedState.resolutionAnchor != cur.resolutionAnchor) }
   }
   action go(op: str): bool = act(req(op), none)
 
