@@ -79,3 +79,96 @@ Review the canonical revision set and digest and apply with the same complete se
 ## Status
 
 Use `--status ID` in place of operands, with the original account, operation and API version. Exit 4 reports a known pending operation. Exit 5 reports `outcome_unknown`, such as when a submission reply was lost or its receipt became unreadable. A consumed approval cannot be used again. An authenticated terminal receipt remains available after a restart and contains state and an operation name where available. It contains no document text.
+
+## Saved workflows
+
+A saved OCR workflow selects one ordinary native step. Put the canonical operation,
+account, API version and literal operands in the step's `native` object. For
+example, this native object processes a local PDF through the selected processor.
+
+```json
+{
+  "op": "google-document-ocr.projects.locations.processors.process",
+  "account": "ocr-write",
+  "version": "v1",
+  "project": "demo-project",
+  "location": "us",
+  "processor": "scanner",
+  "file": "/absolute/report.pdf",
+  "mimeType": "application/pdf",
+  "allowInputRead": true,
+  "allowPaid": true
+}
+```
+
+Use it in a `noko-plan-2` definition under a node with `"kind":"native"`.
+Register the definition and use its catalog snapshot from `workflow catalog show`.
+The selected step ID comes from `steps[].id`. Each local file path and MIME type
+must match the owner-approved writer policy. Noko checks the file and its
+parent identity, the length and the content digest again at launch.
+
+```sh
+noko workflow register report-ocr.json --output json
+noko workflow catalog show report-ocr
+noko connector google-document-ocr projects.locations.processors.process \
+  --account ocr-write --grant projects.locations.processors.process \
+  --plan --snapshot "$SNAPSHOT" --step process --allow-paid
+noko workflow run --store "$RUNS" --run-id 21 --catalog-snapshot "$SNAPSHOT" \
+  --authorize-launch \
+  --connector-grant google-document-ocr.projects.locations.processors.process@ocr-write \
+  --connector-apply "$INTENT" --connector-confirm "$CONFIRM" --allow-paid
+noko workflow resume --store "$RUNS" --run-id 21 --authorize-launch \
+  --connector-grant google-document-ocr.projects.locations.processors.process@ocr-write \
+  --connector-apply "$INTENT" --connector-confirm "$CONFIRM" --allow-paid
+```
+
+Take `INTENT` and `CONFIRM` from the preview's `id` and `confirm`.
+The snapshot supplies all operands. Use `--version v1beta3` on the snapshot
+preview and `--connector-version v1beta3` on run and resume for beta nodes.
+Omission selects `v1`. Process and batch writers require `--allow-paid`
+at all three stages. Dataset deletion requires a deleter approval.
+Saved reads use the same exact operation and account grant and API selection,
+with no preview, apply, confirmation or paid switches.
+
+All OCR operand values in the saved node are strings except `allPages`,
+`allowInputRead` and `allowPaid`, which accept only literal `true` when present.
+Use `project` and `location` on every operation. The operation adds the
+following fields.
+
+| Operation suffix | Saved fields |
+| --- | --- |
+| `processors.list` | Optional `pageSize`, `pageToken`, `allPages`, `pageLimit` |
+| `processors.dataset.listDocuments` | `processor`, optional `body` and the list paging fields. Requires beta. |
+| `operations.get` | `operationId` |
+| `processors.process` | `processor`, `file`, `mimeType`, `allowInputRead`, `allowPaid`, optional `body` |
+| `processors.processorVersions.process` | Process fields and `processorVersion` |
+| `processors.batchProcess` | `processor`, `gcsInput`, `inputGeneration`, `gcsOutput`, `readerAccount`, `storageAccount`, `allowPaid` |
+| `processors.processorVersions.batchProcess` | Batch fields and `processorVersion` |
+| `processors.dataset.batchDeleteDocuments` | `processor`, `documents`, optional `readerAccount`. Requires beta. |
+
+Use the complete canonical suffix prefixed with `projects.locations.` for
+these operation names. Set `pageLimit` only with `allPages`, which starts
+without a cursor. A dataset body may carry paging fields when the matching
+separate paging fields are absent. Supply `documents` as a JSON array encoded
+in a string, with each document ID pinned to its exact revision.
+
+On batch preview, run and resume, pass `--ocr-reader READER --reader-grant
+projects.locations.operations.get` and `--storage-account STORAGE` with
+one `--storage-grant` each for `buckets.get`, `objects.get` and
+`objects.list`. The aliases must match the node and current owner policies.
+A delete node with `readerAccount` takes the same OCR reader pair on
+preview, run and resume.
+
+Save the run ID and authorization tail to resume the stored revision.
+A known pending operation has a family receipt with its operation name.
+A lost submission reply leaves the consumed intent in `outcome_unknown`.
+Use the original family `--status ID` to inspect the receipt and, when
+authorized, poll a recorded operation. Resume uses the committed workflow
+result and never submits the consumed approval again. Workflow result files
+are private and hold at most 65,536 bytes. Family status can report a succeeded
+effect even if its response exceeded that limit or the workflow did not
+commit a result.
+
+Use `noko connector google-document-ocr --help --operations` for the eight
+executable operations and `noko connector google-document-ocr OP --help --operation`
+for the exact operation entry.

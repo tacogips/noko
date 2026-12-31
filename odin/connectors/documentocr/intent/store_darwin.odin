@@ -3,6 +3,8 @@ package documentocr_intent
 import "core:c"
 import "core:crypto"
 import "core:mem"
+import "core:os"
+import "core:strings"
 import "core:sys/posix"
 import "../../transport"
 
@@ -68,7 +70,21 @@ write_exclusive :: proc(dir: posix.FD, name: cstring, bytes: []u8) -> bool {
 	wrote := posix.fchmod(fd, {.IRUSR, .IWUSR}) == .OK && write_all(fd, bytes) &&
 	         private_file(fd, len(bytes)) && posix.fcntl(fd, full_sync, c.int(0)) == 0
 	closed := posix.close(fd)
-	return wrote && closed == .OK && posix.fsync(dir) == .OK
+	sync_fault := false
+	_ = os.get_env_alloc
+	_ = strings.has_suffix
+	when #config(DOCUMENT_OCR_OFFLINE_FIXTURE, false) {
+		if strings.has_suffix(string(name), ".consumed") {
+			// Still release the real descriptor when injecting a close
+			// failure. Leave the exclusive claim in place in both cases.
+			fault := os.get_env_alloc("NOKO_OCR_TEST_CUT", context.temp_allocator)
+			if fault == "claim_close" {closed = .FAIL}
+			sync_fault = fault == "claim_sync"
+		}
+	}
+	if !wrote || closed != .OK {return false}
+	synced := posix.fsync(dir) if !sync_fault else posix.result.FAIL
+	return synced == .OK
 }
 
 @(private)
@@ -146,10 +162,25 @@ consumed :: proc(dir: posix.FD, p: ^Plan, key: ^Key) -> (present, verified: bool
 	name: Name
 	leaf := name_at(&name, p.id[:], ".consumed")
 	stamp: Consumption
-	verified = read(dir, leaf, (cast(^[size_of(Consumption)]u8)&stamp)[:]) &&
-	           equal(stamp.confirmation, p.confirmation) && equal(stamp.tag, consumption_tag(&stamp, key)) &&
-	           (p.workflow == {}) == (stamp.execution == {})
+	verified = read_consumption(dir, leaf, p, key, &stamp)
 	return verified || !absent(dir, leaf), verified
+}
+
+@(private)
+read_consumption :: proc(dir: posix.FD, leaf: cstring, p: ^Plan, key: ^Key, stamp: ^Consumption) -> bool {
+	return read(dir, leaf, (cast(^[size_of(Consumption)]u8)stamp)[:]) &&
+	       equal(stamp.confirmation, p.confirmation) && equal(stamp.tag, consumption_tag(stamp, key)) &&
+	       (p.workflow == {}) == (stamp.execution == {})
+}
+
+// Requires an authenticated workflow plan and the digest of the original
+// host dispatch. Status alone confers no right to attach a host result.
+matches_dispatch :: proc(dir: posix.FD, p: ^Plan, key: ^Key, expected: Digest) -> bool {
+	if expected == {} || p.workflow == {} || !authentic(p, key, p.id) {return false}
+	name: Name
+	stamp: Consumption
+	return read_consumption(dir, name_at(&name, p.id[:], ".consumed"), p, key, &stamp) &&
+	       equal(stamp.execution, expected)
 }
 
 save_receipt :: proc(dir: posix.FD, p: ^Plan, key: ^Key, state: State, operation: string) -> bool {

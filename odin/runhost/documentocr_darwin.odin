@@ -4,18 +4,39 @@ import "core:crypto/sha2"
 import "core:mem"
 import "core:time"
 import fpl "../flowplan"
+import fr "../flowrun"
 import spec "../connectors/documentocr/spec"
 
-documentocr_grant :: proc(view: fpl.DocumentOCR_View, grant: ^DocumentOCR_Grant) -> bool {
+import gcs "../connectors/gcsreader/spec"
+
+// Preview and launch require the same exact secondary rights. Preview has no
+// approval ID yet. The parser leaves input_read empty in both cases.
+documentocr_rights :: proc(view: fpl.DocumentOCR_View, grant: ^DocumentOCR_Grant) -> bool {
 	s := view.selection
-	if grant == nil || s.id == .Invalid || s.version == .Invalid || grant.account != s.account ||
+	row := spec.get(s.id)
+	if grant == nil || row.id == .Invalid || spec.resolve(s.version, row.operation).id != s.id ||
+	   !spec.account_valid(s.account) || s.intent != "" || s.confirmation != "" || grant.account != s.account ||
 	   grant.operation != s.id || grant.version != s.version {return false}
-	role := spec.get(s.id).role
-	if role == .Reader {
-		return !grant.paid && grant.apply == "" && grant.confirmation == "" && s.mode == .Read
-	}
-	return grant.paid == (role == .Writer) && s.mode == .Plan &&
-	       spec.hex_id(grant.apply, 32) && spec.hex_id(grant.confirmation, 64)
+	if grant.reader_account != s.reader_account || grant.storage_account != s.storage_account {return false}
+	if s.reader_account == "" {
+		if grant.reader_grant != "" {return false}
+	} else if (!spec.is_batch(s.id) && s.id != .Documents_Delete) ||
+	          !spec.account_valid(s.reader_account) || s.reader_account == s.account ||
+	          grant.reader_grant != spec.OPERATION_GET {return false}
+	if spec.is_batch(s.id) {
+		storage := [3]string{gcs.NAMES[.Bucket], gcs.NAMES[.Object], gcs.NAMES[.List]}
+		if !spec.account_valid(s.storage_account) || s.reader_account == "" ||
+		   s.storage_account == s.account || s.storage_account == s.reader_account ||
+		   grant.storage_grants != storage {return false}
+	} else if s.storage_account != "" || grant.storage_grants != {} {return false}
+	if grant.input_read != "" && (!spec.is_process(s.id) || grant.input_read != s.file) {return false}
+	return grant.paid == (row.role == .Writer) && s.mode == (.Read if row.role == .Reader else .Plan)
+}
+
+documentocr_grant :: proc(view: fpl.DocumentOCR_View, grant: ^DocumentOCR_Grant) -> bool {
+	if !documentocr_rights(view, grant) {return false}
+	if spec.get(view.selection.id).role == .Reader {return grant.apply == "" && grant.confirmation == ""}
+	return spec.hex_id(grant.apply, 32) && spec.hex_id(grant.confirmation, 64)
 }
 
 DocumentOCR_Work :: struct {
@@ -83,22 +104,22 @@ documentocr_ticket :: proc(d: Native_Connector_Dispatch, preview: [32]u8) -> ([3
 // has selected this family and issued its current native dispatch.
 documentocr_work :: proc(owner: DocumentOCR_Boundary, view: fpl.DocumentOCR_View, grant: ^DocumentOCR_Grant,
                          dispatch: ^Native_Dispatch, output: []u8, allocator: mem.Allocator) -> (int, Native_Result) {
-	if owner.invoke == nil || dispatch == nil || dispatch.live == nil || dispatch.cancel == nil ||
+	if owner.invoke == nil || dispatch == nil || dispatch.live == nil || dispatch.active == nil || dispatch.cancel == nil ||
 	   !documentocr_grant(view, grant) || len(output) == 0 {return 0, .Refused}
-	if !dispatch.live(dispatch.live_ctx) || time.tick_diff(time.tick_now(), dispatch.deadline) <= 0 {return 0, .Stopped}
-	work := DocumentOCR_Work{view = view, grant = grant, dispatch = dispatch}
-	if spec.get(view.selection.id).role != .Reader {
-		preview, valid := documentocr_preview_digest(dispatch.connector.preview)
-		if !valid {return 0, .Refused}
-		ticket, issued := documentocr_ticket(dispatch.connector, preview)
-		if !issued {return 0, .Refused}
-		work.preview, work.ticket = preview, ticket
-	}
-	n, status := owner.invoke(owner.ctx, &work, output, allocator)
-	live := dispatch.live(dispatch.live_ctx) && time.tick_diff(time.tick_now(), dispatch.deadline) > 0
-	if live && status == .Ok && n > 0 && n <= len(output) {return n, .Ok}
+	if !dispatch.active(dispatch.live_ctx) || !dispatch.live(dispatch.live_ctx) ||
+	   time.tick_diff(time.tick_now(), dispatch.deadline) <= 0 {return 0, .Stopped}
+	preview, valid := documentocr_preview_digest(dispatch.connector.preview)
+	if !valid {return 0, .Refused}
+	ticket, issued := documentocr_ticket(dispatch.connector, preview)
+	if !issued {return 0, .Refused}
+	work := DocumentOCR_Work{view, grant, dispatch, preview, ticket}
+	bounded := output[:min(len(output), fr.MAX_RESULT_BYTES)]
+	n, status := owner.invoke(owner.ctx, &work, bounded, allocator)
+	live := dispatch.active(dispatch.live_ctx) && dispatch.live(dispatch.live_ctx) &&
+	        time.tick_diff(time.tick_now(), dispatch.deadline) > 0
+	if live && status == .Ok && n > 0 && n <= len(bounded) {return n, .Ok}
 	mem.zero_explicit(raw_data(output), len(output))
-	if status == .Lost || status == .Ok && work.ticket != {} {return 0, .Lost}
+	if status == .Lost || status == .Ok && spec.get(view.selection.id).role != .Reader {return 0, .Lost}
 	if !live {return 0, .Stopped}
 	return 0, .Failed if status == .Ok else status
 }

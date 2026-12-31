@@ -10,8 +10,6 @@ import "core:sys/posix"
 import "core:time"
 import "../../approot"
 import "../../flowrun"
-import fp "../../flowplan"
-import rh "../../runhost"
 import "../../guides"
 import "../../connectors/auth"
 import "../../connectors/google"
@@ -36,6 +34,7 @@ register_documentocr_cli :: proc "contextless" () {
 @(private)
 ocr_family_help :: proc(args: []string) -> (int, bool) {
 	if len(args) == 0 || args[0] != spec.FAMILY {return 0, false}
+	if code, handled := ocr_service_help(args[1:]); handled {return code, true}
 	s, ok := spec.parse(args[1:])
 	if !ok || s.mode != .Help {return 0, false}
 	buffer: [8192]u8
@@ -47,6 +46,8 @@ ocr_family_help :: proc(args: []string) -> (int, bool) {
 @(private)
 ocr_family_run :: proc(args: []string) -> (int, bool) {
 	if len(args) == 0 || args[0] != spec.FAMILY {return 0, false}
+	if code, handled := ocr_service_help(args[1:]); handled {return code, true}
+	if code, handled := ocr_snapshot_command(args[1:]); handled {return code, true}
 	s, ok := spec.parse(args[1:])
 	if !ok {return ocr_error("invalid_arguments", 2), true}
 	flowrun.native_ignore_sigpipe()
@@ -65,9 +66,11 @@ OCR_Work :: struct {
 	binding, ticket: intent.Digest,
 	deadline: time.Tick,
 	cancel: ^transport.Cancel,
-	live: transport.Live_Admission,
+	live, active: transport.Live_Admission,
+	input_read: string,
 	output: []u8,
 	size: int,
+	claimed, refused: bool,
 }
 
 @(private)
@@ -93,14 +96,16 @@ ocr_error :: proc(msg: string, code: int) -> int {
 }
 
 @(private)
-ocr_fail :: proc(work: ^OCR_Work, msg: string, code: int) -> int {
-	return code if work != nil else ocr_error(msg, code)
+ocr_fail :: proc(work: ^OCR_Work, msg: string, code: int, refused := false) -> int {
+	if work == nil {return ocr_error(msg, code)}
+	work.refused = refused || code == 2 || code == 3
+	return code
 }
 
 @(private)
 ocr_output :: proc(work: ^OCR_Work, text: string) -> int {
 	if work == nil {return help_write(text)}
-	if len(text) > len(work.output) {return 1}
+	if !ocr_work_active(work) || !work.live.allowed(work.live.ctx) || len(text) > len(work.output) {return 1}
 	work.size = copy(work.output, text)
 	return 0
 }
@@ -159,14 +164,30 @@ ocr_cleanup :: proc(p: ^OCR_Profile) {
 @(private)
 ocr_pinned :: proc(ctx: rawptr) -> bool {
 	p := (^OCR_Profile)(ctx)
-	if transport.cancelled(p.env.cancel) || time.tick_diff(time.tick_now(), p.env.deadline) <= 0 ||
-	   p.work != nil && (p.work.live.allowed == nil || !p.work.live.allowed(p.work.live.ctx)) {return false}
-	now := p.env.now(p.env.ctx)
-	if now <= 0 || p.since != 0 && now < p.since || p.until != 0 && now >= p.until {return false}
+	if !ocr_profile_active(p) ||
+	   p.work != nil && !p.work.live.allowed(p.work.live.ctx) {return false}
 	sum, st := auth.inspect_indexed(p.env.store, google.SERVICE, p.account, p.binding.subject)
 	defer auth.summary_destroy(&sum)
-	return st == .Ok && auth.matches_policy_binding(p.binding, sum) && sum.scopes == p.summary.scopes &&
+	now := p.env.now(p.env.ctx)
+	return ocr_profile_active(p) && st == .Ok && auth.matches_policy_binding(p.binding, sum) && sum.scopes == p.summary.scopes &&
 	       (p.lease.access == nil || sum.expires_at == p.lease.expires_at && sum.expires_at > now)
+}
+
+// OAuth refresh can call this while auth holds the indexed account lock.
+// Auth checks the same record there. Full liveness samples it outside that lock.
+@(private)
+ocr_profile_active :: proc(ctx: rawptr) -> bool {
+	p := (^OCR_Profile)(ctx)
+	if transport.cancelled(p.env.cancel) || time.tick_diff(time.tick_now(), p.env.deadline) <= 0 ||
+	   p.work != nil && !ocr_work_active(p.work) {return false}
+	now := p.env.now(p.env.ctx)
+	return now > 0 && (p.since == 0 || now >= p.since) && (p.until == 0 || now < p.until)
+}
+
+@(private)
+ocr_work_active :: proc(work: ^OCR_Work) -> bool {
+	return !transport.cancelled(work.cancel) && time.tick_diff(time.tick_now(), work.deadline) > 0 &&
+	       (work.active.allowed == nil || work.active.allowed(work.active.ctx))
 }
 
 @(private)
@@ -226,7 +247,7 @@ ocr_transport_open :: proc(client: ^transport.Client, options: ^OCR_Client_Optio
 @(private)
 ocr_connect :: proc(p: ^OCR_Profile, options: ^OCR_Client_Options) -> bool {
 	if !ocr_pinned(p) || !strings.has_prefix(p.policy.origin, "https://") {return false}
-	p.env.admission = {p, ocr_pinned}
+	p.env.admission = {p, ocr_profile_active}
 	st: google.Status
 	p.lease, p.fresh, st = google.policy_lease(p.env, p.account, p.need, p.binding)
 	p.env.admission = {}
@@ -291,6 +312,8 @@ OCR_Batch :: struct {
 ocr_batch_prepare :: proc(b: ^OCR_Batch, env: ^google.Env, work: ^OCR_Work, writer_profile: ^OCR_Profile, s: spec.Selection, until: i64, a: mem.Allocator) -> bool {
 	if !ocr_inspect(&b.input, env, work, s.storage_account, {.Storage, .Reader}, a) ||
 	   !ocr_inspect(&b.read, env, work, s.reader_account, {.Document_OCR, .Reader}, a) {return false}
+	if b.input.binding.login == b.read.binding.login || b.input.binding.login == writer_profile.binding.login ||
+	   b.read.binding.login == writer_profile.binding.login {return false}
 	g, r := &b.input.policy, &b.read.policy
 	if g.storage_grants != gcs.ALL || g.input_uri != s.gcs_input || g.output_uri != s.gcs_output ||
 	   g.generation != s.generation || g.reader_account != s.reader_account || g.storage_account != writer_profile.account ||
@@ -335,13 +358,8 @@ ocr_execute :: proc(selection: spec.Selection, home: string, work: ^OCR_Work) ->
 	defer posix.close(posix.FD(root))
 	owner, owned := policy.owner_at(posix.FD(root))
 	if !owned {return ocr_fail(work, "account_unavailable", 3)}
-	root_buf: [approot.MAX_PATH]u8
-	root_path, located := approot.locate(home, .App, root_buf[:])
-	if !located {return ocr_fail(work, "account_unavailable", 3)}
-	credentials, err := strings.concatenate({root_path, "/credentials"}, a)
-	if err != nil {return 1}
-	store, open_status := auth.open(credentials, false)
-	if open_status != .Ok {return ocr_fail(work, "account_unavailable", 3)}
+	store, available := ocr_auth_open(home, a)
+	if !available {return ocr_fail(work, "account_unavailable", 3)}
 	defer auth.close(&store)
 	oauth_options := OCR_Client_Options{hosts = {"oauth2.googleapis.com"}}
 	oauth: transport.Client
@@ -365,11 +383,15 @@ ocr_execute :: proc(selection: spec.Selection, home: string, work: ^OCR_Work) ->
 	row := spec.get(s.id)
 	if !ocr_inspect(&main_profile, &env, work, s.account, ocr_need(row.role), a) ||
 	   !policy.allows(main_profile.policy, s) {return ocr_fail(work, "account_or_policy_denied", 3)}
+	if work != nil && spec.is_process(s.id) {work.input_read = main_profile.policy.file}
 	limit := main_profile.policy.limits[s.id]
 	opts: OCR_Client_Options
 	defer ocr_transport_close(&opts)
 	if s.mode == .Read {
 		if s.all_pages && s.page_limit == 0 {s.page_limit = int(limit.pages)}
+		if work != nil && s.id != .Operation_Get {
+			if _, ok := reader.parameters(s, limit.count, a); !ok {return ocr_fail(work, "invalid_list_parameters", 1)}
+		}
 		if !ocr_connect(&main_profile, &opts) {return ocr_fail(work, "account_or_policy_denied", 3)}
 		text, ok := reader.execute(&main_profile.conn, s, limit.bytes, limit.count, a)
 		if !ok || !ocr_pinned(&main_profile) {return ocr_fail(work, "read_unavailable", 1)}
@@ -382,6 +404,17 @@ ocr_execute :: proc(selection: spec.Selection, home: string, work: ^OCR_Work) ->
 	defer mem.zero_explicit(&key, size_of(key))
 	if !intent.signing_key(dir, s.mode == .Plan, &key) {return ocr_fail(work, "intent_unavailable", 1)}
 	return ocr_effect(&main_profile, s, dir, &key, &opts, a)
+}
+
+@(private)
+ocr_auth_open :: proc(home: string, a: mem.Allocator) -> (auth.Store, bool) {
+	root_buf: [approot.MAX_PATH]u8
+	root_path, located := approot.locate(home, .App, root_buf[:])
+	if !located {return {}, false}
+	credentials, err := strings.concatenate({root_path, "/credentials"}, a)
+	if err != nil {return {}, false}
+	store, status := auth.open(credentials, false)
+	return store, status == .Ok
 }
 
 @(private)
@@ -411,7 +444,7 @@ ocr_effect :: proc(profile: ^OCR_Profile, selection: spec.Selection, dir: posix.
 			supplied: intent.Digest
 			present, _ := intent.consumed(dir, &previous, key)
 			if present || now >= i64(p.expires) || !intent.unhex(s.confirmation, supplied[:]) ||
-			   !intent.equal(supplied, previous.confirmation) {return ocr_fail(work, "intent_unavailable", 1)}
+			   !intent.equal(supplied, previous.confirmation) {return ocr_fail(work, "intent_unavailable", 1, refused = true)}
 			profile.until, profile.since = i64(p.expires), i64(p.issued)
 		}
 	} else {
@@ -429,6 +462,9 @@ ocr_effect :: proc(profile: ^OCR_Profile, selection: spec.Selection, dir: posix.
 	body: string
 	mime := s.mime
 	if spec.is_process(s.id) {
+		if work != nil && (work.input_read == "" || work.input_read != s.file || !ocr_pinned(profile)) {
+			return ocr_fail(work, "input_authority_denied", 3)
+		}
 		raw, stamp, read := policy.read_file(s.file, min(int(limit.bytes), spec.MAX_FILE), context.allocator)
 		if !read {return ocr_fail(work, "input_unavailable", 2)}
 		defer {
@@ -450,9 +486,9 @@ ocr_effect :: proc(profile: ^OCR_Profile, selection: spec.Selection, dir: posix.
 		if !ocr_connect(&batch.input, &batch.input_opts) {return ocr_fail(work, "storage_authority_denied", 3)}
 		if !ocr_connect(&batch.read, &batch.read_opts) {return ocr_fail(work, "reader_policy_denied", 3)}
 		facts, protected := storage.input_facts(&batch.input.conn, batch.scope, env.now(env.ctx), a)
-		if !protected || facts.object.size > limit.bytes {return ocr_fail(work, "batch_input_unprotected", 1)}
+		if !protected || facts.object.size > limit.bytes {return ocr_fail(work, "batch_input_unprotected", 1, refused = true)}
 		if _, empty := storage.list(&batch.input.conn, batch.scope, batch.scope.output.key, true, a); !empty {
-			return ocr_fail(work, "batch_output_unavailable", 1)
+			return ocr_fail(work, "batch_output_unavailable", 1, refused = true)
 		}
 		p.content, p.input_size, p.count = intent.Digest(facts.content), u64be(facts.object.size), 1
 		p.observed = poll.fingerprint(facts, a)
@@ -463,10 +499,14 @@ ocr_effect :: proc(profile: ^OCR_Profile, selection: spec.Selection, dir: posix.
 		count: int
 		body, count, built = deleter.body(s.documents, limit.count, a)
 		if s.reader_account != "" {
-			if !ocr_read_link(&batch.read, profile, s, a) || !ocr_connect(&batch.read, &batch.read_opts) {
+			if !ocr_read_link(&batch.read, profile, s, a) {
 				return ocr_fail(work, "reader_policy_denied", 3)
 			}
 			p.reader = intent.ref(batch.read.binding)
+			if work != nil && s.mode == .Apply && p.reader != previous.reader {
+				return ocr_fail(work, "intent_binding_mismatch", 3)
+			}
+			if !ocr_connect(&batch.read, &batch.read_opts) {return ocr_fail(work, "reader_policy_denied", 3)}
 		}
 		p.count = u16be(count)
 		if u64(len(body)) > limit.bytes {built = false}
@@ -480,21 +520,33 @@ ocr_effect :: proc(profile: ^OCR_Profile, selection: spec.Selection, dir: posix.
 		return ocr_preview(work, &p, s, mime, body, a)
 	}
 	if !intent.equal(intent.sign(&p, key), previous.confirmation) {
-		return ocr_fail(work, "intent_inputs_changed", 1)
+		return ocr_fail(work, "intent_inputs_changed", 1, refused = true)
 	}
 	if !ocr_connect(profile, opts) {return ocr_fail(work, "account_or_policy_denied", 3)}
 	if spec.is_batch(s.id) {
 		if !ocr_pinned(&batch.read) || !ocr_pinned(&batch.input) ||
 		   (env.now(env.ctx) >= batch.scope.protect_until) {return ocr_fail(work, "batch_authority_changed", 3)}
 		if _, empty := storage.list(&batch.input.conn, batch.scope, batch.scope.output.key, true, a); !empty {
-			return ocr_fail(work, "batch_output_unavailable", 1)
+			return ocr_fail(work, "batch_output_unavailable", 1, refused = true)
 		}
 		if !intent.reserve_prefix(dir, &previous, s.gcs_output) {
-			return ocr_fail(work, "batch_output_unavailable", 1)
+			return ocr_fail(work, "batch_output_unavailable", 1, refused = true)
 		}
 	}
 	execution := work.ticket if work != nil else intent.Digest{}
-	if !ocr_pinned(profile) || !intent.consume(dir, &previous, key, execution) {return ocr_fail(work, "intent_unavailable", 1)}
+	launch := OCR_Launch{profile, &batch, spec.is_batch(s.id)}
+	if !ocr_launch_live(&launch) || !intent.consume(dir, &previous, key, execution) {
+		return ocr_fail(work, "intent_unavailable", 1)
+	}
+	if work != nil {
+		work.claimed = true
+		when OCR_OFFLINE_FIXTURE {
+			if os.get_env("NOKO_OCR_TEST_CUT", context.temp_allocator) == "after_claim" {
+				_ = posix.raise(posix.Signal(posix.SIGKILL))
+			}
+		}
+		if !intent.matches_dispatch(dir, &previous, key, execution) {return 5}
+	}
 	return ocr_dispatch(profile, s, &batch, dir, key, &previous, body, a)
 }
 
@@ -551,7 +603,12 @@ ocr_dispatch :: proc(profile: ^OCR_Profile, s: spec.Selection, batch: ^OCR_Batch
 	// Expiry restricts launch. Post-launch publication still requires the same
 	// live authority, with the operation receipt kept if stdout subsequently fails.
 	profile.since, profile.until = 0, 0
-	if state != .Unknown && ocr_launch_live(&launch) && intent.save_receipt(dir, p, key, state, op) {
+	if state != .Unknown && ocr_launch_live(&launch) &&
+	   (work == nil || intent.matches_dispatch(dir, p, key, work.ticket)) &&
+	   intent.save_receipt(dir, p, key, state, op) {
+		if work != nil && state != .Succeeded && state != .Pending {
+			work.claimed = false
+		}
 		if state == .Succeeded && text != "" {
 			if !ocr_launch_live(&launch) {return ocr_fail(work, "result_unavailable", 1)}
 			return ocr_output(work, text)
@@ -607,7 +664,8 @@ ocr_status :: proc(profile: ^OCR_Profile, selection: spec.Selection, dir: posix.
 ocr_read_link :: proc(secondary, primary: ^OCR_Profile, s: spec.Selection, a: mem.Allocator) -> bool {
 	if !ocr_inspect(secondary, primary.env, primary.work, s.reader_account, {.Document_OCR, .Reader}, a) {return false}
 	p := &secondary.policy
-	return p.api == s.version && p.project == s.project && p.location == s.location &&
+	return secondary.binding.login != primary.binding.login &&
+	       p.api == s.version && p.project == s.project && p.location == s.location &&
 	       p.origin == primary.policy.origin && p.limits[.Operation_Get].bytes > 0
 }
 
@@ -636,84 +694,4 @@ ocr_delete_status :: proc(profile: ^OCR_Profile, selection: spec.Selection, dir:
 		return ocr_dump_state(work, .Unknown, "", a)
 	}
 	return ocr_dump_state(work, state, name, a)
-}
-
-// Family entry for the catalog owner after it validates the active snapshot
-// and selects the typed OCR node. Preview and dispatch share ocr_execute.
-@(private)
-ocr_workflow_plan :: proc(view: fp.DocumentOCR_View, preview: rh.Native_Connector_Preview, live: transport.Live_Admission) -> int {
-	s := view.selection
-	digest, valid := rh.documentocr_preview_digest(preview)
-	if !valid || live.allowed == nil || !live.allowed(live.ctx) ||
-	   spec.get(s.id).role == .Reader || s.mode != .Plan {return 2}
-	output, err := make([]u8, spec.MAX_JSON)
-	if err != nil {return 1}
-	defer {
-		mem.zero_explicit(raw_data(output), len(output))
-		delete(output)
-	}
-	work := OCR_Work{binding = intent.Digest(digest), deadline = time.tick_add(time.tick_now(), 30*time.Second),
-	                 cancel = &service_cancel, live = live, output = output}
-	code := ocr_execute(s, os.get_env("HOME", context.temp_allocator), &work)
-	if code != 0 || work.size <= 0 {return ocr_error("workflow_preview_unavailable", 1)}
-	return help_write(string(output[:work.size]))
-}
-
-@(private)
-ocr_workflow_dispatch :: proc(_: rawptr, job: ^rh.DocumentOCR_Work, output: []u8, allocator: mem.Allocator) -> (int, rh.Native_Result) {
-	if job == nil || job.dispatch == nil || job.dispatch.cancel == nil || !rh.documentocr_grant(job.view, job.grant) {
-		return 0, .Refused
-	}
-	s := job.view.selection
-	if spec.get(s.id).role != .Reader {
-		if job.preview == {} || job.ticket == {} {return 0, .Refused}
-		s.mode, s.intent, s.confirmation = .Apply, job.grant.apply, job.grant.confirmation
-	}
-	d := job.dispatch
-	work := OCR_Work{binding = intent.Digest(job.preview), ticket = intent.Digest(job.ticket),
-	                 deadline = d.deadline, cancel = (^transport.Cancel)(d.cancel),
-	                 live = {d.live_ctx, d.live}, output = output}
-	context.allocator = allocator
-	code := ocr_execute(s, os.get_env("HOME", context.temp_allocator), &work)
-	switch code {
-	case 0: if work.size > 0 {return work.size, .Ok}
-	case 4, 5: return 0, .Lost
-	case 130: return 0, .Stopped
-	}
-	return 0, .Failed
-}
-
-// Reopens the exact workflow preview before its authorization is sealed into
-// a run. The physical dispatch independently reconstructs the request.
-@(private)
-ocr_workflow_approval :: proc(view: fp.DocumentOCR_View, grant: ^rh.DocumentOCR_Grant,
-                              preview: rh.Native_Connector_Preview, fresh: bool) -> ([32]u8, bool) {
-	if !rh.documentocr_grant(view, grant) || spec.get(view.selection.id).role == .Reader {return {}, false}
-	digest, built := rh.documentocr_preview_digest(preview)
-	if !built {return {}, false}
-	id: intent.ID
-	confirmation: intent.Digest
-	if !intent.unhex(grant.apply, id[:]) || !intent.unhex(grant.confirmation, confirmation[:]) {return {}, false}
-	home := os.get_env("HOME", context.temp_allocator)
-	app, opened := approot.open(home, .App, false)
-	if opened != .Ready {return {}, false}
-	defer posix.close(posix.FD(app))
-	owner, valid := policy.owner_at(posix.FD(app))
-	if !valid {return {}, false}
-	dir := intent.open_at(posix.FD(app), false)
-	if dir < 0 {return {}, false}
-	defer posix.close(dir)
-	key: intent.Key
-	defer mem.zero_explicit(&key, size_of(key))
-	p: intent.Plan
-	s := view.selection
-	if !intent.signing_key(dir, false, &key) || !intent.load_plan(dir, id, &key, &p) ||
-	   p.operation != s.id || p.api != s.version || intent.text_view(&p.account) != s.account ||
-	   p.workflow != intent.Digest(digest) || !intent.equal(p.confirmation, confirmation) ||
-	   p.owner_uid != u64be(owner.uid) || p.owner_device != u64be(owner.device) ||
-	   p.owner_inode != u64be(owner.inode) {return {}, false}
-	present, _ := intent.consumed(dir, &p, &key)
-	now := ocr_now(nil)
-	if fresh && (present || now < i64(p.issued) || now >= i64(p.expires)) {return {}, false}
-	return ([32]u8)(p.confirmation), true
 }
