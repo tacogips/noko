@@ -155,7 +155,26 @@ install_record_metadata_is_canonical_and_legacy_implies_absence :: proc(t: ^test
 	pin := dd.Bundle_Pin{generation = {0 = 4}, digest = {0 = 1}}
 	bad = record
 	bad.journal = {transaction = {0 = 7}, review = {0 = 8}, verb = .Install, before = record.state, candidate = {pin = pin}}
-	n = test_encode_record(t, bad, bytes[:], INSTALL_RECORD_V1)
+	// A v1 writer must refuse a live journal. Exercise the reader separately
+	// with a correctly sized and checksummed v1 record that contains one.
+	n, err = encode_install_record(bad, bytes[:], INSTALL_RECORD_V1)
+	testing.expect_value(t, err, .Bounds)
+	testing.expect_value(t, n, 0)
+	n = test_encode_record(t, record, bytes[:], INSTALL_RECORD_V1)
+	end = n - len(dd.Digest{})
+	v1 := Record_Wire{data = bytes[header:end], ok = true}
+	wire_id(&v1, &bad.control_id)
+	wire_state(&v1, &bad.state)
+	wire_bytes(&v1, bad.receipt_transaction[:])
+	wire_bytes(&v1, bad.receipt_review[:])
+	wire_bytes(&v1, bad.recovered_transaction[:])
+	wire_bytes(&v1, bad.recovered_review[:])
+	wire_tree(&v1, &bad.current)
+	wire_tree(&v1, &bad.previous)
+	wire_journal(&v1, &bad.journal)
+	testing.expect(t, v1.ok && v1.offset < len(v1.data))
+	sum = record_digest(bytes[:end])
+	copy(bytes[end:n], sum[:])
 	_, err = decode_install_record(bytes[:n])
 	testing.expect_value(t, err, .Record)
 }

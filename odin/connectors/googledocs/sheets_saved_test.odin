@@ -69,7 +69,8 @@ sheets_saved_batch_formula_mode_and_receipt :: proc(t: ^testing.T) {
 	testing.expect_value(t, id[0], 'S')
 	testing.expect_value(t, id[1], 0)
 	testing.expect_value(t, count, 2)
-	copy_id, copy_count := sheets_saved_receipt_fields(.Sheet_Copy, transmute([]u8)`{"sheetId":42}`)
+	copy_result := `{"sheetId":42}`
+	copy_id, copy_count := sheets_saved_receipt_fields(.Sheet_Copy, transmute([]u8)copy_result)
 	testing.expect_value(t, string(copy_id[:2]), "42")
 	testing.expect_value(t, copy_id[2], 0)
 	testing.expect_value(t, copy_count, 0)
