@@ -51,13 +51,17 @@ gc_auto_hash_field :: proc(hash: ^sha2.Context_256, value: string) {
 }
 
 @(private = "file")
-gc_auto_hash :: proc(domain: string, fields: []string) -> (digest: [32]u8) {
+gc_auto_owner :: proc(target: Gc_Target) -> (digest: [32]u8, ok: bool) {
+	base := gsr.automatic_base_identity(target.base) or_return
 	hash: sha2.Context_256
 	sha2.init_256(&hash)
-	gc_auto_hash_field(&hash, domain)
-	for field in fields {gc_auto_hash_field(&hash, field)}
+	gc_auto_hash_field(&hash, "noko-retention-owner-1")
+	gc_auto_hash_field(&hash, GC_AUTO_KIND[target.kind])
+	gc_auto_hash_field(&hash, target.base)
+	gc_auto_hash_number(&hash, base.device)
+	gc_auto_hash_number(&hash, base.inode)
 	sha2.final(&hash, digest[:])
-	return
+	return digest, true
 }
 
 // Resolve ordinary all-scope ownership once, before any interval filtering.
@@ -87,9 +91,11 @@ gc_auto_site :: proc(allocator: mem.Allocator) -> (site: Gc_Automatic_Site, code
 gc_auto_target :: proc(site: ^Gc_Automatic_Site, target: Gc_Target, t: ^Gc_Automatic_Target) -> bool {
 	t.target = target
 	t.lock_base = target.base
-	t.owner = gc_auto_hash("noko-retention-owner-1", {GC_AUTO_KIND[target.kind], target.base})
-	if target.kind == .User {
-		t.store = true
+	t.store = target.kind == .User
+	owner, admitted := gc_auto_owner(target)
+	if !admitted {return false}
+	t.owner = owner
+	if t.store {
 		t.lock_base = ""
 		if site.runtime_ok {
 			return gc_auto_set_database(t, site.paths.database)
@@ -123,12 +129,12 @@ gc_auto_policy :: proc(site: ^Gc_Automatic_Site, kind: gs.Kind, allocator: mem.A
 	if removed, _ := gc_env("NOKO_GC_RETENTION_DAYS"); removed != "" {return {}, false}
 	home_kept, extra_kept: [dynamic]string
 	home_kept.allocator, extra_kept.allocator = allocator, allocator
-	home := gc_config(site.home, false, &home_kept, allocator) or_return
+	home := gc_config(site.home, false, &home_kept, allocator, true) or_return
 	_, home_ok := gs.resolve(home)
 	if !home_ok {return {}, false}
 	project: gs.Config
 	if site.project != site.home {
-		project = gc_config(site.project, false, &extra_kept, allocator) or_return
+		project = gc_config(site.project, false, &extra_kept, allocator, true) or_return
 		_, project_ok := gs.resolve(project)
 		if !project_ok {return {}, false}
 	}

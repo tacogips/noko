@@ -346,3 +346,14 @@ automatic_store_safe :: proc(l: ^Automatic_Lock, database: string) -> bool {
 	return code == ENOENT || (code == 0 && file.dev == l.base_stat.dev && file.links == 1 &&
 	       file.uid == u32(posix.geteuid()) && gsl.kind_of(file) == .Regular && file.mode & 0o022 == 0)
 }
+
+// Scope identity is separate from the storage parent. A new directory at the
+// same HOME or project path does not inherit the old scope's consent.
+automatic_base_identity :: proc(path: string) -> (Store_Parent, bool) {
+	fd := auto_base(path)
+	if fd < 0 {return {}, false}
+	stat, ok := gsl.stat_fd(fd)
+	closed := posix.close(posix.FD(fd)) == .OK
+	if !closed || !ok || stat.uid != u32(posix.geteuid()) || stat.mode & 0o022 != 0 {return {}, false}
+	return {device = stat.dev, inode = stat.ino}, true
+}

@@ -22,7 +22,9 @@ and HOME carry no retention authority.
 
 The shared-store lock is keyed by database leaf in its canonical parent. A
 project's lock is in its private `.noko`. The versioned record binds to the
-lock inode, target owner and normalized policy. A private HOME locator identifies the user scope's database lock even if
+lock inode, scope directory identity and normalized policy. Policy files are
+reopened under the lock and must be owned, single-link regular files in private
+configuration directories. A private HOME locator identifies the user scope's database lock even if
 the runtime configuration becomes invalid, so disarm can still revoke consent.
 Re-arming for a different database clears the old consent under its own lock
 before granting the new binding. Manual GC continues to use its own existing

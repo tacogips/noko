@@ -192,6 +192,11 @@ def trigger_and_policy(root, binary):
     gc.put(extra_config, data=b'{"retention":{"results":{"maxAgeDays":0}}}')
     emitted(c.finish(), reason=b"invalid_policy", attempts=0)
     extra_config.unlink()
+    alias = c.work / "config-alias"
+    os.link(c.config, alias)
+    emitted(c.finish(), reason=b"invalid_policy", attempts=0)
+    c.store.expect(deleted=False)
+    alias.unlink()
     runtime = c.xdg / "noko/config.toml"
     gc.put(runtime, data=b"[paths]\nunknown = 1\n")
     emitted(c.finish(), reason=b"invalid_policy", attempts=0)

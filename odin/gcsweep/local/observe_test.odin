@@ -375,3 +375,25 @@ injected_swaps_and_changes_make_the_category_unavailable :: proc(t: ^testing.T) 
 		bounded_config_reads(t)
 	}
 }
+
+
+@(test)
+automatic_config_read_fails_closed_on_allocation_and_unsafe_files :: proc(t: ^testing.T) {
+	root := fixture()
+	dirs(root, ".noko")
+	file(root, ".noko/config.json", 4)
+	data, state := read_config(root, mem.nil_allocator(), true)
+	testing.expect_value(t, state, Config_Read.Unreadable)
+	testing.expect(t, data == nil)
+	data, state = read_config(root, context.allocator, true)
+	testing.expect_value(t, state, Config_Read.Read)
+	testing.expect_value(t, string(data), "xxxx")
+	delete(data)
+	assert(posix.link(path(root, ".noko/config.json"), path(root, ".noko/alias")) == .OK)
+	data, state = read_config(root, context.allocator, true)
+	testing.expect_value(t, state, Config_Read.Unreadable)
+	testing.expect(t, data == nil)
+	data, state = read_config(root, context.allocator)
+	testing.expect_value(t, state, Config_Read.Read)
+	delete(data)
+}

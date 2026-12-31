@@ -176,8 +176,9 @@ gc_config :: proc(
 	root_selected: bool,
 	kept: ^[dynamic]string,
 	allocator: mem.Allocator,
+	strict := false,
 ) -> (config: gs.Config, ok: bool) {
-	data, state := gsl.read_config(base, allocator)
+	data, state := gsl.read_config(base, allocator, strict)
 	defer delete(data, allocator)
 	switch state {
 	case .Absent: return {}, true

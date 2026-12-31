@@ -243,32 +243,55 @@ Config_Read :: enum u8 {
 
 // Read `base/.noko/config.json` without following links below the base. data is
 // exactly the file and the caller's to delete; only .Read returns any.
-read_config :: proc(base: string, allocator: mem.Allocator) -> (data: []u8, state: Config_Read) {
+read_config :: proc(base: string, allocator: mem.Allocator, strict := false) -> (data: []u8, state: Config_Read) {
 	root, _, ok := open_base(base)
 	if !ok {return nil, .Unreadable}
-	data, state = config_in_base(root, allocator)
+	data, state = config_in_base(root, allocator, strict)
 	return close_config(root, "base", data, state, allocator)
 }
 
 @(private)
-config_in_base :: proc(root: i32, allocator: mem.Allocator) -> (data: []u8, state: Config_Read) {
+config_in_base :: proc(root: i32, allocator: mem.Allocator, strict: bool) -> (data: []u8, state: Config_Read) {
 	s, code := stat_at(root, ".noko")
 	if code != 0 {return nil, .Absent if code == ENOENT else .Unreadable}
 	if kind_of(s) != .Directory {return nil, .Unsafe_Root}
+	if strict {
+		base, ok := stat_fd(root)
+		if !ok || s.dev != base.dev || s.uid != u32(posix.geteuid()) || s.mode & 0o7777 != PRIVATE_MODE {
+			return nil, .Unsafe_Root
+		}
+	}
 	dir := open_checked(root, ".noko", s)
 	if dir < 0 {return nil, .Unreadable}
-	data, state = config_in_dir(dir, allocator)
+	if strict && !acl_free_of_grants(dir) {
+		return close_config(dir, ".noko", nil, .Unsafe_Root, allocator)
+	}
+	data, state = config_in_dir(dir, allocator, strict)
 	return close_config(dir, ".noko", data, state, allocator)
 }
 
 @(private)
-config_in_dir :: proc(dir: i32, allocator: mem.Allocator) -> (data: []u8, state: Config_Read) {
+config_in_dir :: proc(dir: i32, allocator: mem.Allocator, strict: bool) -> (data: []u8, state: Config_Read) {
 	seen, seen_code := stat_at(dir, "config.json")
 	if seen_code != 0 {return nil, .Absent if seen_code == ENOENT else .Unreadable}
 	if kind_of(seen) != .Regular || seen.size > gs.MAX_CONFIG_BYTES {return nil, .Unreadable}
+	if strict {
+		parent, ok := stat_fd(dir)
+		if !ok || seen.dev != parent.dev || seen.uid != u32(posix.geteuid()) ||
+		   seen.links != 1 || seen.mode & 0o022 != 0 {return nil, .Unreadable}
+	}
 	fd := i32(posix.openat(posix.FD(dir), "config.json", {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
 	if fd < 0 {return nil, .Unreadable}
+	if strict && !acl_free_of_grants(fd) {return close_config(fd, "config.json", nil, .Unreadable, allocator)}
 	data, state = config_bytes(fd, seen, allocator)
+	if strict && state == .Read {
+		opened, stated := stat_fd(fd)
+		named, named_code := stat_at(dir, "config.json")
+		if !stated || opened != seen || named_code != 0 || named != seen {
+			delete(data, allocator)
+			data, state = nil, .Unreadable
+		}
+	}
 	return close_config(fd, "config.json", data, state, allocator)
 }
 
