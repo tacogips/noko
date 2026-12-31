@@ -712,3 +712,307 @@ release_source_continuity_detects_equal_byte_replacements :: proc(t: ^testing.T)
 		testing.expect(t, release_source_same_continuity(&first, &second))
 	}
 }
+
+@(test)
+read_release_observe_native_evidence_decode_order :: proc(t: ^testing.T) {
+	if !testing.expect(t, posix.getenv("TMPDIR") != nil, "Use the coordinator's private TMPDIR") do return
+	f: Release_Fixture
+	defer release_fixture_close(t, &f)
+	if !release_fixture_make(t, &f) do return
+	for cut in 0..=2 {
+		trace := Release_Observe_Trace{stop_at = cut}
+		progress := read_progress_begin({&trace, release_observe_test_tick})
+		io := Read_IO_Check{progress = &progress}
+		creation, failure := release_decode_evidence_checked(f.evidence[:], f.expected.workspace.id, f.expected.bundle, &io)
+		if cut == 0 {
+			testing.expect(t, creation == f.creation && failure == {} && trace.ticks == 2)
+		} else {
+			testing.expect(t, creation == {} && failure == {primary = .Timeout} && trace.ticks == cut)
+		}
+	}
+	for fault in 0..<5 {
+		trace := Release_Observe_Trace{stop_at = 2}
+		progress := read_progress_begin({&trace, release_observe_test_tick})
+		io := Read_IO_Check{progress = &progress}
+		bytes, id, pin := f.evidence, f.expected.workspace.id, f.expected.bundle
+		count := len(bytes)
+		switch fault {
+		case 0: count -= 1
+		case 1: bytes[0] ~= 1
+		case 2: bytes[len(bytes)-1] ~= 1
+		case 3: id.inode ~= 1
+		case 4: pin.generation[0] ~= 1
+		}
+		creation, failure := release_decode_evidence_checked(bytes[:count], id, pin, &io)
+		testing.expect(t, creation == {} && failure == {primary = .Identity})
+		testing.expect_value(t, trace.ticks, 0 if fault == 0 else 1)
+	}
+}
+
+@(test)
+read_release_observe_native_build_and_evidence_cuts :: proc(t: ^testing.T) {
+	if !testing.expect(t, posix.getenv("TMPDIR") != nil, "Use the coordinator's private TMPDIR") do return
+	f: Release_Fixture
+	defer release_fixture_close(t, &f)
+	if !release_fixture_make(t, &f) do return
+	e := &f.expected
+	parent := &f.roots[.Workspace].directory
+	store := &f.roots[.Owner].directory
+	build_name := cstring(raw_data(f.build_leaf[:]))
+	evidence_name := cstring(raw_data(f.evidence_leaf[:]))
+	build_cuts, all_cuts := 0, 0
+	for cut := 0; cut <= all_cuts; cut += 1 {
+		trace := Release_Observe_Trace{stop_at = cut}
+		progress := read_progress_begin({&trace, release_observe_test_tick})
+		io := Read_IO_Check{progress = &progress}
+		r: Release_Source_Read
+		bytes, build_fault := release_hold_build_record_checked(&r, parent.fd, build_name, parent.id.device, context.allocator, &io)
+		defer if bytes != nil do delete(bytes)
+		raw := [STAGE_METADATA_SIZE]u8{0 = 0xee}
+		unpublished := raw
+		creation, evidence_fault := release_hold_evidence_checked(&r, store, evidence_name, e.workspace.id, e.bundle, &raw, &io)
+		closed := release_close_read_checked(&r, &io)
+		if cut == 0 {
+			if !testing.expect(t, build_fault == {} && evidence_fault == {} && closed == {}) do return
+			testing.expect(t, hash_bytes(bytes) == e.build.digest && creation == f.creation && raw == f.evidence)
+			all_cuts = trace.ticks
+			testing.expect(t, all_cuts > 20)
+		} else {
+			testing.expect(t, creation == {} && raw == unpublished && trace.ticks == cut)
+			testing.expect(t, evidence_fault == {primary = .Timeout} && closed == evidence_fault)
+			if build_fault == {} {
+				testing.expect(t, bytes != nil)
+			} else {
+				testing.expect(t, bytes == nil && build_fault == {primary = .Timeout})
+				build_cuts = cut
+			}
+		}
+		testing.expect(t, !r.build_box.held && !r.build_record.held && !r.evidence.held && trace.ticks == (all_cuts if cut == 0 else cut))
+	}
+	testing.expect(t, build_cuts > 0 && build_cuts < all_cuts)
+
+	short: [1]u8
+	short_id: dd.Root_ID
+	if !testing.expect_value(t, write_leaf(store.fd, "short-evidence", 0o400, short[:], &short_id), dd.Error.None) do return
+	for name in ([?]cstring{"missing-evidence", "short-evidence", evidence_name}) {
+		refusal_trace := Release_Observe_Trace{stop_at = all_cuts - build_cuts}
+		refusal_progress := read_progress_begin({&refusal_trace, release_observe_test_tick})
+		refusal_io := Read_IO_Check{progress = &refusal_progress}
+		held: Release_Source_Read
+		raw := [STAGE_METADATA_SIZE]u8{0 = 0xee}
+		unpublished := raw
+		pin := e.bundle
+		pin.digest[0] ~= 1
+		creation, failure := release_hold_evidence_checked(&held, store, name, e.workspace.id, pin, &raw, &refusal_io)
+		testing.expect(t, creation == {} && raw == unpublished && failure == {primary = .Identity})
+		ticks := refusal_trace.ticks
+		testing.expect(t, ticks < refusal_trace.stop_at && release_close_read_checked(&held, &refusal_io) == failure)
+		testing.expect(t, refusal_trace.ticks == ticks && !held.evidence.held)
+	}
+
+	// Remove one exact member. At clean EOF the build reader refuses
+	// membership and cannot enter the evidence reader.
+	if !testing.expect_value(t, posix.unlinkat(f.build_fd, "noko-storage", {}), posix.result.OK) do return
+	trace := Release_Observe_Trace{}
+	progress := read_progress_begin({&trace, release_observe_test_tick})
+	io := Read_IO_Check{progress = &progress}
+	r: Release_Source_Read
+	bytes, failure := release_hold_build_record_checked(&r, parent.fd, build_name, parent.id.device, context.allocator, &io)
+	defer if bytes != nil do delete(bytes)
+	ticks := trace.ticks
+	testing.expect(t, bytes == nil && failure == {primary = .Membership} && !r.build_record.held)
+	raw: [STAGE_METADATA_SIZE]u8
+	creation, evidence_failure := release_hold_evidence_checked(&r, store, evidence_name, e.workspace.id, e.bundle, &raw, &io)
+	testing.expect(t, creation == {} && evidence_failure == failure && trace.ticks == ticks && !r.evidence.held)
+	testing.expect(t, release_close_read_checked(&r, &io) == failure && !r.build_box.held && trace.ticks == ticks)
+}
+
+@(private = "file")
+release_observe_test_prepare :: proc(t: ^testing.T, f: ^Release_Fixture, r: ^Release_Source_Read,
+                                      out: ^Release_Source, allocator: mem.Allocator) -> bool {
+	d := &f.roots[.Workspace].directory
+	name := cstring(raw_data(f.stage_leaf[:]))
+	if !testing.expect_value(t, release_open_node(&r.stage_box, d.fd, name, DIR_MODE | 0o700, d.id.device, &r.cleanup), dd.Error.None) {
+		return false
+	}
+	out.allocator = allocator
+	for part, i in install_layout {
+		if part.kind == .Executable do out.files[i] = mem.slice_to_bytes(f.image[part.role][:])
+	}
+	return true
+}
+
+@(private = "file")
+release_observe_test_free :: proc(t: ^testing.T, out: ^Release_Source) {
+	for part, i in install_layout {
+		if (part.kind == .Plist || part.kind == .Icon) && out.files[i] != nil {
+			testing.expect_value(t, delete(out.files[i], out.allocator), nil)
+			out.files[i] = nil
+		}
+	}
+}
+
+@(test)
+read_release_observe_native_app_and_currency_cuts :: proc(t: ^testing.T) {
+	if !testing.expect(t, posix.getenv("TMPDIR") != nil, "Use the coordinator's private TMPDIR") do return
+	f: Release_Fixture
+	defer release_fixture_close(t, &f)
+	if !release_fixture_make(t, &f) do return
+	e := &f.expected
+	d := &f.roots[.Workspace].directory
+	store := &f.roots[.Owner].directory
+	manifest, read := read_leaf(f.stage_fd, BUNDLE_RECORD, 0o600, dd.MAX_RECORD_BYTES, context.allocator)
+	defer if manifest != nil do delete(manifest)
+	if !testing.expect_value(t, read, dd.Error.None) do return
+	bundle, parsed := parse_bundle_record(manifest, e.bundle)
+	if !testing.expect_value(t, parsed, dd.Error.None) do return
+
+	all_cuts := 0
+	for cut := 0; cut <= all_cuts; cut += 1 {
+		trace := Release_Observe_Trace{stop_at = cut}
+		progress := read_progress_begin({&trace, release_observe_test_tick})
+		io := Read_IO_Check{progress = &progress}
+		r: Release_Source_Read
+		defer {
+			before := trace.ticks
+			testing.expect_value(t, release_close_read_checked(&r, &io).cleanup, dd.Error.None)
+			testing.expect_value(t, trace.ticks, before)
+		}
+		out: Release_Source
+		defer release_observe_test_free(t, &out)
+		if !release_observe_test_prepare(t, &f, &r, &out, context.allocator) do return
+		failure := release_observe_app_checked(&r, &f.creation, &bundle, e, &out, &io)
+		if cut != 0 {
+			testing.expect(t, failure == {primary = .Timeout} && trace.ticks == cut && out.description == {})
+			for part, i in install_layout {
+				if part.kind == .Executable {
+					testing.expect(t, raw_data(out.files[i]) == raw_data(mem.slice_to_bytes(f.image[part.role][:])))
+				} else {
+					testing.expect(t, out.files[i] == nil)
+				}
+			}
+			continue
+		}
+		if !testing.expect(t, failure == {} && out.description.members == bundle.members &&
+		                      out.description.tree_digest == e.tree) {
+			return
+		}
+		all_cuts = trace.ticks
+		testing.expect(t, all_cuts > 50)
+		for member, i in bundle.members {
+			if member.kind != .Directory do testing.expect(t, hash_bytes(out.files[i]) == member.digest)
+		}
+
+		build_name := cstring(raw_data(f.build_leaf[:]))
+		evidence_name := cstring(raw_data(f.evidence_leaf[:]))
+		build, build_failure := release_hold_build_record_checked(&r, d.fd, build_name, d.id.device, context.allocator, &io)
+		defer if build != nil do delete(build)
+		if !testing.expect(t, build_failure == {}) do return
+		for part in install_layout {
+			if part.kind != .Executable do continue
+			failed := release_open_node_checked(&r.images[part.role], r.build_box.fd, part.name, part.mode, d.id.device, &io)
+			if !testing.expect(t, failed == {}) do return
+		}
+		raw: [STAGE_METADATA_SIZE]u8
+		_, evidence_failure := release_hold_evidence_checked(&r, store, evidence_name, d.id, e.bundle, &raw, &io)
+		if !testing.expect(t, evidence_failure == {}) do return
+		if !testing.expect(t, release_open_node_checked(&r.bundle_record, r.stage_box.fd, BUNDLE_RECORD, FILE_MODE | 0o600, d.id.device, &io) == {}) do return
+		before := trace.ticks
+		if !testing.expect(t, release_nodes_current_checked(&r, &io) == {}) do return
+		currency_cuts := trace.ticks - before
+		testing.expect(t, currency_cuts > 20)
+		for currency_cut in 1..=currency_cuts {
+			currency_trace := Release_Observe_Trace{stop_at = currency_cut}
+			currency_progress := read_progress_begin({&currency_trace, release_observe_test_tick})
+			currency_io := Read_IO_Check{progress = &currency_progress}
+			testing.expect(t, release_nodes_current_checked(&r, &currency_io) == {primary = .Timeout})
+			testing.expect_value(t, currency_trace.ticks, currency_cut)
+		}
+		r.images[.Storage].node.stat.st_size += 1
+		trace.stop_at = trace.ticks + currency_cuts
+		testing.expect(t, release_nodes_current_checked(&r, &io) == {primary = .Identity})
+		testing.expect_value(t, trace.ticks, trace.stop_at - 1)
+	}
+}
+
+@(test)
+read_release_observe_native_app_refusal_cleanup :: proc(t: ^testing.T) {
+	if !testing.expect(t, posix.getenv("TMPDIR") != nil, "Use the coordinator's private TMPDIR") do return
+	f: Release_Fixture
+	defer release_fixture_close(t, &f)
+	if !release_fixture_make(t, &f) do return
+	manifest, read := read_leaf(f.stage_fd, BUNDLE_RECORD, 0o600, dd.MAX_RECORD_BYTES, context.allocator)
+	defer if manifest != nil do delete(manifest)
+	if !testing.expect_value(t, read, dd.Error.None) do return
+	bundle, parsed := parse_bundle_record(manifest, f.expected.bundle)
+	if !testing.expect_value(t, parsed, dd.Error.None) do return
+
+	Case :: enum { Clean, Stop, Creation, Bytes, Plist, Icon, Members, Tree, First_Allocation, Second_Allocation }
+	faults := [Case]dd.Error{.Clean = .None, .Stop = .Timeout, .Creation = .Identity, .Bytes = .Identity,
+	                         .Plist = .Metadata, .Icon = .Icon, .Members = .Pin, .Tree = .Pin,
+	                         .First_Allocation = .Allocation, .Second_Allocation = .Allocation}
+	clean_ticks := 0
+	for expected, fault in faults {
+		alloc := Release_Observe_Allocation{base = context.allocator}
+		trace := Release_Observe_Trace{}
+		e, creation, input := f.expected, f.creation, bundle
+		other_image := f.image[.CLI]
+		switch fault {
+		case .Clean:
+		case .Stop: trace.stop_at = clean_ticks
+		case .Creation: creation.nodes[len(creation.nodes)-1].id.inode ~= 1
+		case .Bytes: other_image[len(other_image)-1] ~= 1
+		case .Plist: input.build_number += 1
+		case .Icon: e.icon[0] ~= 1
+		case .Members: input.members[1].digest[0] ~= 1
+		case .Tree:
+			e.tree[0] ~= 1
+			trace.stop_at = clean_ticks
+		case .First_Allocation: alloc.fail_at = 1
+		case .Second_Allocation: alloc.fail_at = 2
+		}
+		alloc.fail_free = fault == .Stop || fault == .Icon || fault == .Second_Allocation
+		progress := read_progress_begin({&trace, release_observe_test_tick})
+		io := Read_IO_Check{progress = &progress}
+		r: Release_Source_Read
+		defer release_close_read_checked(&r, &io)
+		out: Release_Source
+		defer release_observe_test_free(t, &out)
+		if !release_observe_test_prepare(t, &f, &r, &out, {release_observe_test_allocate, &alloc}) do return
+		if fault == .Bytes do out.files[3] = mem.slice_to_bytes(other_image[:])
+		failure := release_observe_app_checked(&r, &creation, &input, &e, &out, &io)
+		if fault == .Clean {
+			if !testing.expect(t, failure == {} && alloc.calls == 2) do return
+			clean_ticks = trace.ticks
+			continue
+		}
+		ticks := trace.ticks
+		testing.expect(t, failure.primary == expected && out.description == {} && out.files[1] == nil && out.files[7] == nil)
+		cleanup := dd.Error.Recovery_Required if alloc.fail_free else .None
+		testing.expect(t, failure.cleanup == cleanup && alloc.frees == alloc.calls - (1 if alloc.fail_at > 0 else 0))
+		if fault == .Tree do testing.expect_value(t, ticks, clean_ticks - 1)
+		if fault == .Stop {
+			testing.expect_value(t, ticks, clean_ticks)
+			// A real EBADF during unwind must retain the earlier allocator
+			// cleanup cause and the primary veto, while closing other fds.
+			if !testing.expect(t, r.app[8].held && r.stage_box.held) do return
+			if !testing.expect_value(t, posix.close(r.app[8].fd), posix.result.OK) do return
+		}
+		testing.expect(t, release_nodes_current_checked(&r, &io) == failure)
+		testing.expect(t, release_close_read_checked(&r, &io) == failure && trace.ticks == ticks)
+		testing.expect(t, !r.stage_box.held && r.app == {})
+	}
+
+	trace := Release_Observe_Trace{}
+	progress := read_progress_begin({&trace, release_observe_test_tick})
+	io := Read_IO_Check{progress = &progress, cleanup = .IO}
+	r: Release_Source_Read
+	defer release_close_read_checked(&r, &io)
+	out: Release_Source
+	if !release_observe_test_prepare(t, &f, &r, &out, context.allocator) do return
+	testing.expect(t, release_observe_app_checked(&r, &f.creation, &bundle, &f.expected, &out, &io) == {cleanup = .IO})
+	held := r.stage_box.fd
+	testing.expect(t, release_close_read_checked(&r, &io) == {cleanup = .IO} && trace.ticks == 0 && r.app == {})
+	st: posix.stat_t
+	testing.expect(t, posix.fstat(held, &st) != .OK && posix.errno() == .EBADF)
+}

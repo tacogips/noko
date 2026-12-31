@@ -355,18 +355,7 @@ release_capture_continuity_checked :: proc(w: ^Release_Source_Continuity, r: ^Re
 
 @(private = "file")
 release_decode_evidence :: proc(bytes: []u8, workspace: dd.Root_ID, pin: dd.Bundle_Pin) -> (Stage_Creation, dd.Error) {
-	if len(bytes) != STAGE_METADATA_SIZE do return {}, .Identity
-	end :: STAGE_METADATA_SIZE - len(dd.Digest{})
-	sum := record_digest(bytes[:end])
-	if string(bytes[:len(STAGE_METADATA_MAGIC)]) != STAGE_METADATA_MAGIC ||
-	   string(bytes[end:]) != string(sum[:]) {return {}, .Identity}
-	wire := Record_Wire{data = bytes[len(STAGE_METADATA_MAGIC):end], reading = true, ok = true}
-	id: dd.Root_ID
-	pinned: dd.Bundle_Pin
-	creation: Stage_Creation
-	wire_stage_metadata(&wire, &id, &pinned, &creation)
-	if !wire.ok || wire.offset != len(wire.data) || id != workspace || pinned != pin do return {}, .Identity
-	return creation, .None
+	return release_decode_evidence_impl(bytes, workspace, pin, nil, false)
 }
 
 @(private = "file")
@@ -397,51 +386,12 @@ release_open_stage :: proc(workspace: ^Workspace, e: ^Release_Source_Expected,
 @(private = "file")
 release_observe_app :: proc(r: ^Release_Source_Read, creation: ^Stage_Creation,
                              bundle: ^dd.Bundle, e: ^Release_Source_Expected, out: ^Release_Source) -> dd.Error {
-	device := e.workspace.id.device
-	err := release_open_node(&r.app[0], r.stage_box.fd, dd.BUNDLE_NAME, DIR_MODE | 0o755, device, &r.cleanup)
-	if err != .None do return err
-	if metadata_pin(r.app[0].node) != creation.nodes[0] do return .Identity
-	observed := BUNDLE_LAYOUT
-	for part, i in install_layout {
-		node := &r.app[i+1]
-		err = release_open_node(node, r.app[part.parent+1].fd, part.name, part.mode, device, &r.cleanup)
-		if err != .None do return err
-		if metadata_pin(node.node) != creation.nodes[i+1] do return .Identity
-		observed[i].mode = mode_of(node.node.stat) & 0o777
-		if part.kind == .Directory do continue
-		bytes: []u8
-		if part.kind == .Executable {
-			bytes = out.files[i]
-			// Compare the staged executable directly to the actual build file.
-			if err = release_readback(node, bytes); err != .None do return err
-		} else {
-			bytes, err = release_read(node, int(member_limit(i)), out.allocator)
-			if err != .None do return err
-			out.files[i] = bytes
-		}
-		observed[i].length = u64(len(bytes))
-		observed[i].digest = hash_bytes(bytes)
-		if part.kind == .Icon && observed[i].digest != e.icon do return .Icon
-		if err = release_member_content(part.kind, bytes, bundle); err != .None do return err
-	}
-	if observed != bundle.members do return .Pin
-	out.description.members = observed
-	out.description.tree_digest = tree_digest(&out.description)
-	if out.description.tree_digest != bundle.tree_digest ||
-	   out.description.tree_digest != e.tree {return .Pin}
-	return .None
+	return release_observe_app_impl(r, creation, bundle, e, out, nil, nil, false)
 }
 
 @(private = "file")
 release_member_content :: proc(kind: dd.Member_Kind, bytes: []u8, bundle: ^dd.Bundle) -> dd.Error {
-	#partial switch kind {
-	case .Plist:
-		plist: [4096]u8
-		if string(bytes) != render_plist(bundle.version, bundle.build_number, plist[:]) do return .Metadata
-	case .Icon:
-		if !valid_icon(bytes) do return .Icon
-	}
-	return .None
+	return release_member_content_impl(kind, bytes, bundle, nil, false)
 }
 
 @(private = "file")
@@ -489,37 +439,19 @@ release_revalidate :: proc(r: ^Release_Source_Read, e: ^Release_Source_Expected,
 
 @(private = "file")
 release_nodes_current :: proc(r: ^Release_Source_Read) -> dd.Error {
-	for &held in r.app {
-		if !release_node_current(&held) do return .Identity
-	}
-	if !release_node_current(&r.build_box) || !release_node_current(&r.stage_box) ||
-	   !release_node_current(&r.build_record) || !release_node_current(&r.bundle_record) ||
-	   !release_node_current(&r.evidence) {return .Identity}
-	for &image in r.images {
-		if !release_node_current(&image) do return .Identity
-	}
-	return .None
+	return release_nodes_current_impl(r, nil, false)
 }
 
 @(private = "file")
 release_hold_build_record :: proc(r: ^Release_Source_Read, parent: posix.FD, name: cstring, device: u64,
                                   allocator: mem.Allocator) -> ([]u8, dd.Error) {
-	if err := release_open_node(&r.build_box, parent, name, DIR_MODE | 0o700, device, &r.cleanup); err != .None do return nil, err
-	build_names := RELEASE_BUILD_NAMES
-	if err := release_exact_names(r.build_box.fd, build_names[:], &r.cleanup); err != .None || r.cleanup != .None do return nil, err
-	if err := release_open_node(&r.build_record, r.build_box.fd, BUILD_RECORD, FILE_MODE | 0o600, device, &r.cleanup); err != .None do return nil, err
-	return release_read(&r.build_record, dd.MAX_RECORD_BYTES, allocator)
+	return release_hold_build_record_impl(r, parent, name, device, allocator, nil, false)
 }
 
 @(private = "file")
 release_hold_evidence :: proc(r: ^Release_Source_Read, store: ^Directory, name: cstring, workspace: dd.Root_ID,
                               pin: dd.Bundle_Pin, evidence: ^[STAGE_METADATA_SIZE]u8) -> (Stage_Creation, dd.Error) {
-	err := release_open_node(&r.evidence, store.fd, name, FILE_MODE | 0o400, workspace.device, &r.cleanup)
-	if err != .None do return {}, err
-	if r.evidence.node.stat.st_size != len(evidence) do return {}, .Identity
-	if err = read_exact(r.evidence.fd, evidence[:], 0); err != .None do return {}, err
-	if !release_node_current(&r.evidence) do return {}, .Identity
-	return release_decode_evidence(evidence[:], workspace, pin)
+	return release_hold_evidence_impl(r, store, name, workspace, pin, evidence, nil, false)
 }
 
 @(private = "file")
