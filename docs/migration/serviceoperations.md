@@ -63,6 +63,41 @@ C394–395,399,1141,1150,1165,1169,1471–1473, I29–31 and G12. Compare P/rese
 * **R3** owns `connectors/resend/hook/`. Expose `webhooks.verify --headers FILE --body FILE` with exact verifier grant, local input rights and separately provisioned endpoint secret for this account. No mail key, public listener or send grant needed. Bound headers to 64 KiB and raw body to 8 MiB. Follow `core/src/webhook.rs` with a complete unambiguous svix- or webhook- id/timestamp/signature triple. Verify original id, dot, timestamp, dot, raw bytes with the existing HMAC-SHA256 library and decoded whsec_ key. Constant-time match any valid space-separated v1 base64 candidate. Reject overflow, duplicate headers, mixed identities and absolute skew over 300 seconds. Only then parse delivery and match endpoint, account and message receipt. Atomically insert unique account/endpoint/event ID and body digest before publication in private storage. Reject duplicate or conflicting replay across rotation and restart. Fail closed on storage error.
 * **Offline acceptance** in `tests/resend/{read,batch,hook}.py` checks credential precedence, alias paths, verified domain pagination, received and sent attachment bytes without bearer leakage, encoded echoes, single send, ordered two-message batch with multiple recipients and unknown fields, exact update, malformed last item, 50/51 and 100/101, dropped reply and restart without repeat. Verify an event for a returned ID with independent signed fixtures, both prefixes, changed whitespace, wrong account, ±300/301 seconds, concurrent duplicates and reopened store. Use separate API and download ledgers. Assert exact signed target at the latter only and no secret in traces. Deny missing pin, suffix lookalike, changed port, private resolution, expired reference, redirected GET, mismatched parent and changed policy with no unauthorized traffic or published file. Count zero sends from verifier and zero DELETE requests.
 
+### Native Resend webhook authorization and offline operation
+
+Use a separate verifier alias. Place its policy and key file under the canonical app root, normally `$HOME/.noko/nokoapp`. The app root and each input's immediate parent must be owned by the effective UID with mode 0700. Use owner-only regular files with mode 0600 and pass absolute paths without symlink components. In this example replace the owner numbers with the effective UID and the app root's device and inode, and use the same subject as the writer that recorded the message receipt.
+
+```json
+{
+  "version": 1,
+  "owner": {"uid": 501, "device": 1, "inode": 12345},
+  "family": "resend",
+  "account": "mail-hooks",
+  "subject": "mail-tenant",
+  "role": "verifier",
+  "origin": "https://api.resend.com",
+  "credentialKind": "webhook-secret",
+  "operations": ["webhooks.verify"],
+  "targets": {"endpoint": "delivery", "writer_account": "mail-writer"},
+  "limits": {"webhooks.verify": {"bytes": 8388608}}
+}
+```
+
+```sh
+ROOT="$HOME/.noko/nokoapp"
+noko connector resend auth login --account mail-hooks --role verifier \
+  --subject mail-tenant --policy "$ROOT/hook-policy.json" --key-file "$ROOT/hook.key"
+noko connector resend webhooks.verify --account mail-hooks --grant webhooks.verify \
+  --headers "$ROOT/event.headers" --headers-grant "$ROOT/event.headers" \
+  --body "$ROOT/event.body" --body-grant "$ROOT/event.body"
+```
+
+Login requires a `whsec_` endpoint secret with canonical standard Base64 that decodes to at least one byte. The full credential is capped at 16 KiB after trimming its line ending. An invalid key is refused before creating or replacing a credential. Verifier login requires the explicit key file. API key environment variables and stored-key fallback are reserved for API roles.
+
+Verification requires the exact operation grant and a separate matching read grant for each file. Supply a complete Svix or Webhook header triple as JSON string fields or HTTP field lines. Preserve the raw body. The native verifier reads at most 64 KiB of headers and the policy's body limit, at most 8 MiB. It checks the signature and the inclusive 300-second clock window, then matches the delivery against local authenticated message evidence in the policy's writer and tenant scope. Any account, endpoint or event ID asserted by the payload must match. The verifier runs offline using the endpoint secret and the existing local receipt. It records the event digest under the tenant, endpoint and event ID before returning only the event type and IDs. Exit 3 with `{"state":"replay"}` indicates a duplicate. Exit 4 indicates uncertain storage or publication.
+
+For offline acceptance, the coordinator runs `python3 -B tests/resend/hook.py /absolute/path/to/noko-resend-fixture` with the native macOS CLI built with `-define:NOKO_RESEND_FIXTURE=true`. The harness needs Python 3, `/usr/bin/openssl` and local loopback listeners. It creates a temporary home, a synthetic clock and secret, and separate TLS peers for API and downloads. One writer POST seeds the authenticated receipt at the local API peer. Verification adds zero peer requests. Each invocation reopens the native private store.
+
 ## document-ocr
 
 C330,352–355,1317,1360, I22–24 and G04. `connectors/catalog/catalog.odin:105` excludes OCR and `anydoc/local/run_darwin.odin:354–357` extracts local PDF text. Preserve both contracts. `connectors/google/services.odin` has no OCR service. P/google-document-ocr `core/src/discovery/documentai-{v1,v1beta3}.json`, `catalog.rs:109–152,240–265`, `request.rs` and tier libraries control the wire.

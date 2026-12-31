@@ -1,7 +1,6 @@
 package resend_account
 
 import "core:time"
-import "core:strings"
 import "../../auth"
 import "../../secret"
 import "../../transport"
@@ -108,6 +107,7 @@ login :: proc(env: ^Environment, selection: ^spec.Selection, policy: ^Policy, ca
 	if !available(env) || selection.mode != .Login || policy.account != selection.account ||
 				policy.subject != selection.subject || policy.role != spec.role_name(selection.role) ||
 				policy.download_origin != selection.download_origin || canonical == "" {return .Invalid}
+	if selection.role == .Verifier && !endpoint_secret_valid(explicit) {return .Invalid}
 	seen: Session
 	defer session_close(&seen)
 	prior := session_open(&seen, env, selection.account, selection.role, active = false)
@@ -125,8 +125,7 @@ login :: proc(env: ^Environment, selection: ^spec.Selection, policy: ^Policy, ca
 		if st != .Ok {return st}
 		key = secret.expose(fallback.access)
 	}
-	if key == "" || !secret.visible(key) || len(key) > secret.MAX_BYTES ||
-				selection.role == .Verifier && !strings.has_prefix(key, "whsec_") {return .Invalid}
+	if key == "" || !secret.visible(key) || len(key) > secret.MAX_BYTES {return .Invalid}
 	owned, copied := secret.make_secret(key)
 	if !copied {return .Memory}
 	defer secret.destroy(&owned)

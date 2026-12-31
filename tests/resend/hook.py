@@ -22,6 +22,17 @@ def signed_headers(raw_key, prefix, event, timestamp, body):
 
 
 def exercise(case):
+    key = b"private independent webhook fixture"
+    policy = case.policy("hooks", "verifier", {"endpoint": "endpoint-a", "writer_account": "writer"},
+                         {"webhooks.verify": {"bytes": 8 * 1024 * 1024}})
+    for invalid in ("whsec_!!!!", "whsec_QUJD!!!!", "whsec_", "whsec_QQ", "whsec_QR==", API_KEY,
+                    "whsec_" + "QUJD" * 4095):
+        assert case.login(policy, invalid, code=3) == b""
+        assert not (case.app / "credentials").exists()
+    case.login(policy, secret(key))
+    # The next fresh event must still verify with the original key.
+    assert case.login(policy, "whsec_QUJD!!!!", code=3) == b""
+
     writer = writer_policy(case)
     case.login(writer, API_KEY)
     case.api.reply = lambda req: Response.json({"id": "hook-mail-id"})
@@ -30,11 +41,6 @@ def exercise(case):
     assert json.loads(case.operation("emails.send", "writer", *args, *confirmation))["ids"] == ["hook-mail-id"]
     assert len(case.api.requests()) == 1
 
-    key = b"private independent webhook fixture"
-    policy = case.policy("hooks", "verifier", {"endpoint": "endpoint-a", "writer_account": "writer"},
-                         {"webhooks.verify": {"bytes": 8 * 1024 * 1024}})
-    case.login(policy, "whsec_!!!!", code=3)
-    case.login(policy, secret(key))
     body = compact({"type": "email.delivered", "account": "tenant-a", "endpoint": "endpoint-a",
                     "data": {"email_id": "hook-mail-id", "to": ["never-publish@example.com"]}})
 
@@ -52,6 +58,15 @@ def exercise(case):
                                 code=code, env=env)
         assert b"never-publish" not in output and b"whsec_" not in output
         return json.loads(output) if output else None
+
+    assert verify("writer-role", alias="writer", code=3) is None
+    denied_headers = case.file("grant.headers", signed_headers(key, "svix", "grant", NOW, body))
+    denied_body = case.file("grant.body", body)
+    common = ("--headers", denied_headers, "--headers-grant", denied_headers, "--body", denied_body)
+    assert case.command("webhooks.verify", "--account", "hooks", "--grant", "emails.send",
+                        *common, "--body-grant", denied_body, code=2) == b""
+    assert case.operation("webhooks.verify", "hooks", *common, "--body-grant", denied_headers, code=2) == b""
+    assert not list((case.app / "resend-v1").glob("event-*"))
 
     for prefix, event, skew in (("svix", "old-boundary", -300), ("webhook", "future-boundary", 300)):
         outcome = verify(event, prefix, timestamp=NOW + skew)

@@ -6,6 +6,7 @@ import "core:encoding/base64"
 import "core:encoding/json"
 import "core:mem"
 import "core:strings"
+import "../account"
 import "../model"
 import "../spec"
 import "../../secret"
@@ -90,11 +91,7 @@ open_headers :: proc(doc: ^model.Document, input: string) -> (Headers, bool) {
 	return h, spec.visible(h.id, 512) && h.timestamp != "" && h.signatures != ""
 }
 
-endpoint_secret_valid :: proc(key: string) -> bool {
-	if !strings.has_prefix(key, "whsec_") || len(key) > secret.MAX_BYTES {return false}
-	n, err := base64.decoded_len(key[len("whsec_"):], options = {.Strict})
-	return err == nil && n > 0
-}
+endpoint_secret_valid :: account.endpoint_secret_valid
 
 in_window :: proc(timestamp: string, now: i64) -> bool {
 	seconds, parsed := spec.decimal(timestamp, max(i64))
@@ -104,12 +101,12 @@ in_window :: proc(timestamp: string, now: i64) -> bool {
 // Only the standard HMAC primitive sees the decoded endpoint key. All
 // candidates of the correct decoded length are compared in constant time.
 verify_signature :: proc(key: string, headers: Headers, body: []u8, now: i64) -> bool {
-	if !endpoint_secret_valid(key) || !spec.visible(headers.id, 512) || !in_window(headers.timestamp, now) ||
+	if !spec.visible(headers.id, 512) || !in_window(headers.timestamp, now) ||
 				len(body) > spec.MAX_BODY {return false}
 	key_buffer: [secret.MAX_BYTES]u8
 	defer mem.zero_explicit(&key_buffer, size_of(key_buffer))
-	decoded, key_error := base64.decode_into_buf(key_buffer[:], key[len("whsec_"):], options = {.Strict})
-	if key_error != nil || len(decoded) == 0 {return false}
+	decoded, valid := account.decode_endpoint_secret(key_buffer[:], key)
+	if !valid {return false}
 	h: hmac.Context
 	defer mem.zero_explicit(&h, size_of(h))
 	hmac.init(&h, .SHA256, decoded)
