@@ -26,7 +26,7 @@ class Noko:
     def __init__(self, binary, root, launch):
         self.binary, self.root, self.launch = binary, root, launch
 
-    def call(self, *args, code=0, data=None, fds=()):
+    def call(self, *args, code=0, data=None, fds=(), diagnostic=None):
         flags = {}
         if fds:
             fd_env(flags, fds)
@@ -38,6 +38,8 @@ class Noko:
             assert not got.stderr, ("unexpected success diagnostic", args[:4])
         else:
             assert not got.stdout and got.stderr, ("failure output contract", args[:4])
+        if diagnostic is not None:
+            assert got.stderr == diagnostic, (args[:4], got.stderr)
         return got.stdout
 
 
@@ -116,6 +118,28 @@ def cli_admission(cli):
     assert selected["status"] == "no_digest" and selected["shouldSendTelegram"] is False
     assert selected["persisted"] is True and selected["maxFetchedPostId"] == "42"
     assert not any(cli.root.iterdir()), "pure digest opened a private store"
+
+
+def cli_rules_explicit_null(cli):
+    invalid = b"noko: x: invalid operation, operands or grant\n"
+    selection = "{when:sent rows:rules{key:id}}"
+    for dry, grant, flags in (("true", "rules.validate", ()),
+                              ("false", "update_stream_rules", ("--plan",))):
+        direct = (
+            'mutation {r:updateStreamRules(addJSON:"[]",'
+            f'dryRun:{dry},deleteAll:null){selection}}}'
+        )
+        variable = compact({
+            "query": (
+                'mutation M($all:Boolean){r:updateStreamRules(addJSON:"[]",'
+                f'dryRun:{dry},deleteAll:$all){selection}}}'
+            ),
+            "variables": {"all": None},
+        })
+        for document in (direct, variable):
+            cli.call(*FAMILY, "graphql", "query", document, "--account", "xw", "--grant", grant,
+                     *flags, code=2, diagnostic=invalid)
+    assert not any(cli.root.iterdir()), "rejected GraphQL rules opened a private store"
 
 
 def register(cli, fds, name, native, *, accepted=True):
@@ -217,6 +241,7 @@ def exercise_cli(binary, root, isolated_run, *, driver, openssl):
     cli = Noko(binary, home, isolated_run)
     discovery(cli)
     cli_admission(cli)
+    cli_rules_explicit_null(cli)
     exercise_auth(cli, driver, openssl)
     saved_catalog(cli)
     print("X shipping CLI and catalog assertions complete")

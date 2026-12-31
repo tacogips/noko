@@ -265,3 +265,145 @@ x_writer_rules_graphql_document_bound_and_selection :: proc(t: ^testing.T) {
 	testing.expect_value(t, at_limit, Write_Diagnostic.Valid)
 	testing.expect_value(t, over_limit, Write_Diagnostic.Invalid)
 }
+
+@(test)
+x_writer_rules_graphql_missing_members_keep_only_supplied_operands :: proc(t: ^testing.T) {
+	scratch: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&scratch, context.allocator, context.allocator)
+	defer mem.dynamic_arena_destroy(&scratch)
+	a := mem.dynamic_arena_allocator(&scratch)
+
+	envelope :: `{"query":"mutation M($dry:Boolean){updateStreamRules(dryRun:$dry,addJSON:\"[]\"){sent}}"`
+	for document in ([?]string{
+		`mutation M($dry:Boolean){updateStreamRules(dryRun:$dry,addJSON:"[]"){sent}}`,
+		envelope + `}`,
+		envelope + `,"variables":null}`,
+		envelope + `,"variables":{}}`,
+		`{"query":"mutation M($dry:Boolean,$add:String){updateStreamRules(dryRun:$dry,addJSON:$add){sent}}","variables":{"add":"[]"}}`,
+	}) {
+		o, status := lower_write_input(document, {}, a)
+		if !testing.expect(t, status == .Valid, document) {continue}
+		testing.expect_value(t, o.timeout_ms, 30000)
+		right, mode, admitted := write_right(o)
+		testing.expect(t, admitted && mode == .Write && right == (spec.Right{41, "update_stream_rules"}))
+		wire, built := build_wire(o, spec.ORIGIN, "", a)
+		testing.expect(t, built && wire.method == .POST, document)
+		testing.expect_value(t, wire.target, "/2/tweets/search/stream/rules")
+		testing.expect_value(t, string(wire.body), `{"add":[]}`)
+	}
+	for document in ([?]string{
+		`{"query":"mutation M($dry:Boolean,$add:String){updateStreamRules(dryRun:$dry,addJSON:$add){sent}}","variables":{"add":"[]","dry":null}}`,
+		`{"query":"mutation M($dry:Boolean,$add:String){updateStreamRules(addJSON:$add,dryRun:$dry){sent}}","variables":{"add":"[]","\u0064ry":null}}`,
+		`mutation M($add:String,$delete:String){updateStreamRules(addJSON:$add,deleteJSON:$delete,deleteAll:true){sent}}`,
+	}) {
+		_, status := lower_write_input(document, {}, a)
+		testing.expect(t, status == .Invalid, document)
+	}
+}
+
+@(test)
+x_writer_rules_graphql_cli_pairs_aliases_null_and_grants :: proc(t: ^testing.T) {
+	scratch: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&scratch, context.allocator, context.allocator)
+	defer mem.dynamic_arena_destroy(&scratch)
+	a := mem.dynamic_arena_allocator(&scratch)
+
+	envelope :: `{"query":"mutation M($v:Boolean,$add:String){r:updateStreamRules(deleteAll:$v,dryRun:$v,addJSON:$add){when:sent rows:rules{key:id}}}","variables":{"add":"[]","v":`
+	route :: "/2/tweets/search/stream/rules"
+	args := [?]string{"graphql", "query", "", "--account", "writer", "--grant", "", "--timeout-ms", "1234", "--pretty", "--plan"}
+	for v in ([?]struct {value, grant, target: string, verb: Verb, right_id: u16}{
+		{"true", "rules.validate", route + "?dry_run=true&delete_all=true", .Read, 76},
+		{"false", "update_stream_rules", route + "?dry_run=false&delete_all=false", .Plan, 41},
+	}) {
+		document, err := strings.concatenate({envelope, v.value, `}}`}, a)
+		if !testing.expect_value(t, err, mem.Allocator_Error.None) {continue}
+		args[2], args[6] = document, v.grant
+		count := len(args)-1 if v.verb == .Read else len(args)
+		invocation, parsed := cli_parse(args[:count], nil, a)
+		if testing.expect(t, parsed, document) {
+			cmd := invocation.command
+			testing.expect(t, invocation.pretty && cmd.id == .update_stream_rules && cmd.verb == v.verb)
+			testing.expect_value(t, cmd.primary, spec.Right{v.right_id, v.grant})
+			testing.expect_value(t, cmd.operands.timeout_ms, 1234)
+			testing.expect_value(t, cmd.operands.projection.root_alias, "r")
+			wire, built := operation_wire(&cmd, spec.ORIGIN, "", a)
+			testing.expect(t, built && wire.method == .POST, document)
+			testing.expect_value(t, wire.target, v.target)
+			testing.expect_value(t, string(wire.body), `{"add":[]}`)
+		}
+		literal_null, literal_err := strings.concatenate({
+			`mutation {r:updateStreamRules(deleteAll:null,dryRun:`, v.value, `,addJSON:"[]"){when:sent rows:rules{key:id}}}`,
+		}, a)
+		if !testing.expect_value(t, literal_err, mem.Allocator_Error.None) {continue}
+		for invalid in ([?]string{envelope + `null}}`, literal_null}) {
+			args[2] = invalid
+			rejected, accepted := cli_parse(args[:count], nil, a)
+			testing.expect(t, !accepted && !rejected.unsupported, invalid)
+		}
+	}
+}
+
+@(test)
+x_writer_rules_graphql_preserves_grammar_and_carrier_validation :: proc(t: ^testing.T) {
+	scratch: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&scratch, context.allocator, context.allocator)
+	defer mem.dynamic_arena_destroy(&scratch)
+	a := mem.dynamic_arena_allocator(&scratch)
+
+	for document in ([?]string{
+		`mutation M($dry:Boolean=false){updateStreamRules(addJSON:"[]",dryRun:$dry){sent}}`,
+		`mutation {updateStreamRules(addJSON:"[]"){sent ...Fields}} fragment Fields on StreamRulesMutationResult {sent}`,
+		`mutation {updateStreamRules(addJSON:"[]"){sent ... on StreamRulesMutationResult {sent}}}`,
+		`mutation {updateStreamRules(addJSON:"[]"){sent}} fragment Fields on StreamRulesMutationResult {sent}`,
+		`mutation {updateStreamRules(addJSON:"[]"){sent} extra:updateStreamRules(addJSON:"[]"){sent}}`,
+		`mutation {updateStreamRules(addJSON:"[]",unknown:false){sent}}`,
+		`mutation M($v:Boolean){updateStreamRules(addJSON:"[]",dryRun:$v,dryRun:false){sent}}`,
+		`mutation M($v:Boolean,$v:Boolean){updateStreamRules(addJSON:"[]",dryRun:$v){sent}}`,
+		`mutation M($v:Boolean){updateStreamRules(addJSON:"[]"){sent}}`,
+		`mutation {updateStreamRules(addJSON:"[]",dryRun:$v){sent}}`,
+		`mutation M($v:Boolean!){updateStreamRules(addJSON:"[]",dryRun:$v){sent}}`,
+		`{"query":"mutation M($v:Boolean!){updateStreamRules(addJSON:\"[]\",dryRun:$v){sent}}","variables":{"v":null}}`,
+		`{"query":"mutation M($v:String){updateStreamRules(addJSON:\"[]\",dryRun:$v){sent}}","variables":{"v":"false"}}`,
+		`{"query":"mutation M($v:Boolean){updateStreamRules(addJSON:\"[]\",dryRun:$v){sent}}","variables":{"v":false,"unknown":true}}`,
+		`{"query":"mutation M($v:Boolean){updateStreamRules(addJSON:\"[]\",dryRun:$v){sent}}","variables":{"v":false,"\u0076":true}}`,
+		`{"query":"mutation {updateStreamRules(addJSON:\"[]\"){sent}}","extra":true}`,
+		`{"query":"mutation M($v:String){updateStreamRules(addJSON:$v,deleteJSON:\"{}\"){sent}}","variables":{"v":[null]}}`,
+		`{"query":"mutation M($v:String){updateStreamRules(addJSON:$v,deleteJSON:\"{}\"){sent}}","variables":{"v":{"field":null}}}`,
+		`{"query":"mutation M($v:Boolean){updateStreamRules(addJSON:\"[]\",dryRun:$v){sent}}","variables":{"v":[null]}}`,
+		`{"query":"mutation M($v:Boolean){updateStreamRules(addJSON:\"[]\",dryRun:$v){sent}}","variables":{"v":{"field":null}}}`,
+		`mutation {updateStreamRules(addJSON:"null",deleteJSON:"{}"){sent}}`,
+		`mutation {updateStreamRules(addJSON:"{\"a\":null,\"\\u0061\":1}",deleteJSON:"{}"){sent}}`,
+	}) {
+		_, status := lower_write_input(document, {}, a)
+		testing.expect(t, status == .Invalid, document)
+	}
+
+	document := `mutation {updateStreamRules(addJSON:"[{\"value\":\"cats\",\"extra\":[null]}]",deleteJSON:"{\"extra\":null}"){sent}}`
+	o, valid := lower_write(document, a)
+	if !testing.expect(t, valid, document) {return}
+	wire, built := build_wire(o, spec.ORIGIN, "", a)
+	testing.expect(t, built && wire.method == .POST)
+	testing.expect_value(t, wire.target, "/2/tweets/search/stream/rules")
+	testing.expect_value(t, string(wire.body), `{"add":[{"value":"cats","extra":[null]}],"delete":{"extra":null}}`)
+}
+
+@(test)
+x_writer_graphql_other_root_keeps_optional_nulls :: proc(t: ^testing.T) {
+	scratch: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&scratch, context.allocator, context.allocator)
+	defer mem.dynamic_arena_destroy(&scratch)
+	a := mem.dynamic_arena_allocator(&scratch)
+	for document in ([?]string{
+		`mutation {updateStreamRules:createDirectMessage(participantId:"42",text:"Hi",attachments:null){id}}`,
+		`{"query":"mutation M($a:[PostAttachmentInput!]){updateStreamRules:createDirectMessage(participantId:\"42\",text:\"Hi\",attachments:$a){id}}","variables":{"a":null}}`,
+	}) {
+		o, status := lower_write_input(document, {}, a)
+		if !testing.expect(t, status == .Valid, document) {continue}
+		testing.expect_value(t, o.id, spec.ID.create_direct_message)
+		testing.expect_value(t, o.projection.root_alias, "updateStreamRules")
+		wire, built := build_wire(o, spec.ORIGIN, "", a)
+		testing.expect(t, built && wire.method == .POST)
+		testing.expect_value(t, wire.target, "/2/dm_conversations/with/42/messages")
+		testing.expect_value(t, string(wire.body), `{"text":"Hi"}`)
+	}
+}

@@ -84,7 +84,7 @@ Write_Type :: enum u8 {Invalid, String, ID, Boolean, Int, PostAttachmentInput}
 Write_Variable :: struct {
 	name: string,
 	kind: Write_Type,
-	list, required, used: bool,
+	list, required, used, supplied: bool,
 	value: soc.JSON_Node,
 }
 
@@ -108,9 +108,9 @@ write_variable :: proc(p: ^Write_Parser, variables: soc.JSON_Node) -> (Write_Var
 		   !write_take(p, ']') {return {}, false}
 	} else if kind == .PostAttachmentInput {return {}, false}
 	required := write_take(p, '!')
-	value, _ := soc.json_member(variables, name)
+	value, supplied := soc.json_member(variables, name)
 	if required && value.kind == .Null {return {}, false}
-	return {name = name, kind = kind, list = list, required = required, value = value}, true
+	return {name = name, kind = kind, list = list, required = required, supplied = supplied, value = value}, true
 }
 
 @(private)
@@ -201,18 +201,21 @@ write_literal :: proc(p: ^Write_Parser, kind: Write_Type, list: bool) -> (soc.JS
 
 @(private)
 write_argument :: proc(p: ^Write_Parser, parameter: spec.Parameter,
-                        variables: []Write_Variable) -> (soc.JSON_Node, bool) {
+                        variables: []Write_Variable) -> (node: soc.JSON_Node, omitted_variable, valid: bool) {
 	kind := write_arg_type(parameter)
 	list := parameter.kind == .IDs || parameter.kind == .Attachments
-	if !write_take(p, '$') {return write_literal(p, kind, list)}
+	if !write_take(p, '$') {
+		literal, parsed := write_literal(p, kind, list)
+		return literal, false, parsed
+	}
 	name := write_ident(p)
 	for &v in variables {
 		if v.name != name {continue}
-		if v.kind != kind || v.list != list || parameter.required && !v.required {return {}, false}
+		if v.kind != kind || v.list != list || parameter.required && !v.required {return {}, false, false}
 		v.used = true
-		return v.value, true
+		return v.value, !v.supplied, true
 	}
-	return {}, false
+	return {}, false, false
 }
 
 @(private)
@@ -353,8 +356,9 @@ lower_write_input :: proc(source: string, input: Write_Input, a: mem.Allocator) 
 			if index < 0 || seen[index] || !write_take(&p, ':') {return {}, .Invalid}
 			seen[index] = true
 			parameter := row.parameters[index]
-			node, valid := write_argument(&p, parameter, declarations[:declared])
+			node, omitted_variable, valid := write_argument(&p, parameter, declarations[:declared])
 			if !valid {return {}, .Invalid}
+			if id == .update_stream_rules && node.kind == .Null && !omitted_variable {return {}, .Invalid}
 			value, attachments, lowered := write_arg_value(node, parameter, &files, a)
 			if !lowered {return {}, .Invalid}
 			values[index] = value
@@ -383,9 +387,9 @@ lower_write_input :: proc(source: string, input: Write_Input, a: mem.Allocator) 
 	return normalized, .Valid
 }
 
-// Native arguments and GraphQL produce the same typed operands. Explicit
-// null is absent only for optional parameters. File paths must exactly match
-// the pre-admitted refs; this procedure never opens a file.
+// Native JSON treats null as absent for optional parameters. GraphQL applies
+// its stream-rule null check before conversion to typed operands. File paths
+// must exactly match the pre-admitted refs. This procedure never opens a file.
 decode_write_arguments :: proc(o: spec.Operands, raw: string, input: Write_Input,
                                a: mem.Allocator) -> (spec.Operands, bool) {
 	row := spec.get(o.id)
