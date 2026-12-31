@@ -447,6 +447,305 @@ generation_attached_release_requires_actual_incumbent_confirmation :: proc(t: ^t
 }
 
 @(test)
+generation_approval_attributes_rollback_with_equal_current_to_previous :: proc(t: ^testing.T) {
+	f := generation_fixture()
+	a := &f.approval
+	earlier := a.pin.status.receipt
+	rollback := earlier
+	rollback.previous, rollback.sequence, rollback.transaction = {{0 = 9}, {0 = 10}}, 3, {0 = 11}
+	cases := [2]Generation_Receipt{earlier, rollback}
+	faults := [6]Generation_Fault{.Previous, .State, .State, .Receipt, .Previous, .State}
+	for selected, i in cases {
+		surviving := cases[1-i]
+		a.pin.status.receipt = selected
+		a.review.selected, a.review.retained = selected, selected
+		for fault, j in faults {
+			o := f.observed
+			r := &o.status.receipt
+			r^ = selected
+			switch j {
+			case 0: r^ = surviving
+			case 1:
+				r^ = surviving
+				r.root.inode += 1
+			case 2: r.sequence = surviving.sequence
+			case 3: r.transaction = surviving.transaction
+			case 4: r.previous = surviving.previous
+			case 5: r.sequence, r.transaction = surviving.sequence, surviving.transaction
+			}
+			g: Generation_Guard
+			generation_expect(t, generation_approve(&g, a, &o), .Refused, fault)
+			testing.expect_value(t, generation_view(&g), Generation_View{})
+			if j == 0 {
+				testing.expect_value(t, generation_status_difference(&a.pin.status, &o.status), Generation_Fault.State)
+			}
+		}
+	}
+}
+
+@(private = "file")
+generation_idle_sample :: proc(pin: ^Generation_Pin) -> Generation_Idle {
+	return {true, {
+		status = pin.status, app = pin.app.image, cli = pin.cli.image,
+		names = {
+			opened = pin.roots, named = pin.roots, lease_contended = true,
+			tree = pin.status.current.file, contents = pin.status.current.contents, macos = pin.status.current.macos,
+			app_named = pin.app.file, app_held = pin.app.file, cli_named = pin.cli.file, cli_held = pin.cli.file,
+		},
+	}}
+}
+
+@(test)
+generation_idle_reports_independent_inventory_discrepancies :: proc(t: ^testing.T) {
+	f := generation_fixture()
+	a := f.approval.pin
+	b := a
+	b.status.receipt.current = {{0 = 12}, {0 = 13}}
+	b.status.current.file.inode += 100
+	b.status.current.contents.inode += 100
+	b.status.current.macos.inode += 100
+	b.app.file.id.inode += 100
+	b.cli.file.id.inode += 100
+	b.app.image.ino, b.cli.image.ino = b.app.file.id.inode, b.cli.file.id.inode
+	b.app.image.sha[0] += 100
+	b.cli.image.sha[0] += 100
+	b.status.current.members[4].digest, b.status.current.members[3].digest = b.app.image.sha, b.cli.image.sha
+	b.status.current.digest[0] += 100
+	b.status.previous, b.status.receipt.previous = a.status.current, a.status.receipt.current
+	b.status.receipt.sequence, b.status.receipt.transaction = 2, {0 = 14}
+	rollback := a
+	rollback.status.previous, rollback.status.receipt.previous = b.status.current, b.status.receipt.current
+	rollback.status.receipt.sequence, rollback.status.receipt.transaction = 3, {0 = 15}
+	initial := Generation_Pin{roots = a.roots, status = {
+		result = .Clean, sidecars_ok = true, cleanup_ok = true, receipt = {root = a.roots.install},
+	}}
+	removed := initial
+	removed.status.receipt.sequence, removed.status.receipt.transaction = 4, {0 = 16}
+	faults := [?]Generation_Fault{
+		.Status, .Cleanup, .Current, .Previous, .State, .Receipt, .Run, .Workspace, .Install, .Home,
+		.Lease, .Tree, .Contents, .MacOS, .App_Inode, .App_Bytes, .App_Metadata, .CLI_Inode,
+		.CLI_Bytes, .CLI_Metadata, .Members, .App_Path, .CLI_Path, .Original_App, .Original_CLI,
+		.Sidecar, .Storage, .Icon, .Plist,
+	}
+	for retained in ([5]Generation_Pin{initial, a, b, rollback, removed}) {
+		baseline := retained
+		recovered := baseline
+		before, after := generation_idle_sample(&baseline), generation_idle_sample(&recovered)
+		review := Generation_Review{baseline.status.receipt, baseline.status.receipt, {0 = 1}}
+		empty := baseline.status.receipt.current == {}
+		g: Generation_Guard
+		generation_expect(t, generation_delivery_idle(&g, &baseline, &before), .Accepted)
+		generation_expect(t, generation_reconcile_idle(&g, &baseline, &before, &recovered, &after, &review),
+			.Refused, .Recovery_Needed)
+		for want in faults {
+			bad := before
+			o := &bad.physical
+			expected := want
+			#partial switch want {
+			case .Status: o.status.result = .Interrupted
+			case .Cleanup: o.status.cleanup_ok = false
+			case .Current: o.status.receipt.current.digest[0] += 1
+			case .Previous:
+				o.status.receipt.previous = {{0 = 30}, {0 = 31}}
+				if baseline.status.receipt.sequence == 0 {expected = .State}
+			case .State: o.status.receipt.sequence += 12
+			case .Receipt: o.status.receipt.transaction[0] += 1
+			case .Run: o.names.named.run.inode += 1
+			case .Workspace: o.names.named.workspace.inode += 1
+			case .Install: o.names.named.install.inode += 1
+			case .Home: o.names.named.home.inode += 1
+			case .Lease: o.names.lease_contended = false
+			case .Tree:
+				if empty {o.names.tree.inode += 1} else {o.status.current.file.inode += 1}
+			case .Contents:
+				if empty {o.names.contents.inode += 1} else {o.status.current.contents.inode += 1}
+			case .MacOS:
+				if empty {o.names.macos.inode += 1} else {o.status.current.macos.inode += 1}
+			case .App_Inode: o.names.app_named.id.inode += 1
+			case .App_Bytes: o.app.sha[0] += 1
+			case .App_Metadata: o.names.app_held.metadata.generation += 1
+			case .CLI_Inode: o.names.cli_named.id.inode += 1
+			case .CLI_Bytes: o.cli.sha[0] += 1
+			case .CLI_Metadata: o.names.cli_held.metadata.generation += 1
+			case .Members: o.status.current.members[3].digest[0] += 1
+			case .App_Path:
+				o.app.path = {}
+				o.app.path_len = copy(o.app.path[:], "/unexpected/app")
+			case .CLI_Path:
+				o.cli.path = {}
+				o.cli.path_len = copy(o.cli.path[:], "/unexpected/cli")
+			case .Original_App: o.names.app_held.id.inode += 1
+			case .Original_CLI: o.names.cli_held.id.inode += 1
+			case .Sidecar: o.status.sidecars_ok = false
+			case .Storage: o.status.current.members[5].digest[0] += 1
+			case .Icon: o.status.current.members[7].digest[0] += 1
+			case .Plist: o.status.current.members[1].digest[0] += 1
+			}
+			generation_expect(t, generation_delivery_idle(&g, &baseline, &bad), .Refused, expected)
+			// A later sample with the same discrepancy is still dirty.
+			dirty_after := bad
+			after_fault := expected
+			if o.status.receipt != review.retained {after_fault = .Recovery_Review}
+			generation_expect(t, generation_reconcile_idle(&g, &baseline, &bad, &recovered, &dirty_after, &review),
+				.Refused, after_fault)
+			generation_expect(t, generation_reconcile_idle(&g, &baseline, &bad, &recovered, &after, &review),
+				.Reconciled, expected)
+			testing.expect_value(t, generation_view(&g), Generation_View{})
+		}
+	}
+}
+
+@(test)
+generation_idle_requires_complete_samples_and_trusted_receipts :: proc(t: ^testing.T) {
+	f := generation_fixture()
+	baseline := &f.approval.pin
+	recovered := baseline^
+	before, after := generation_idle_sample(baseline), generation_idle_sample(&recovered)
+	before.physical.names.opened.run.inode += 1
+	review := &f.approval.review
+	g: Generation_Guard
+	generation_expect(t, generation_delivery_idle(nil, baseline, &before), .Refused, .Status)
+	generation_expect(t, generation_delivery_idle(&g, nil, &before), .Refused, .Status)
+	generation_expect(t, generation_delivery_idle(&g, baseline, nil), .Refused, .Status)
+	incomplete := before
+	incomplete.complete = false
+	generation_expect(t, generation_reconcile_idle(&g, baseline, &incomplete, &recovered, &after, review), .Refused, .Status)
+	unavailable := before
+	unavailable.physical.status.result = .Unavailable
+	generation_expect(t, generation_reconcile_idle(&g, baseline, &unavailable, &recovered, &after, review), .Refused, .Status)
+	generation_expect(t, generation_reconcile_idle(&g, baseline, &before, &recovered, nil, review), .Refused, .Status)
+	generation_expect(t, generation_reconcile_idle(&g, baseline, &before, nil, &after, review), .Refused, .Status)
+	generation_expect(t, generation_reconcile_idle(&g, baseline, &before, &recovered, &after, nil), .Refused, .Status)
+	stale := review^
+	stale.retained.sequence += 1
+	generation_expect(t, generation_reconcile_idle(&g, baseline, &before, &recovered, &after, &stale),
+		.Refused, .Recovery_Review)
+	stale.selected = stale.retained
+	generation_expect(t, generation_reconcile_idle(&g, baseline, &before, &recovered, &after, &stale),
+		.Refused, .Recovery_Review)
+	stale = review^
+	stale.review = {}
+	generation_expect(t, generation_reconcile_idle(&g, baseline, &before, &recovered, &after, &stale),
+		.Refused, .Recovery_Review)
+	for i in 0..<6 {
+		bad := baseline^
+		switch i {
+		case 0: bad.roots.home = bad.roots.run
+		case 1: bad.roots.install.inode += 1
+		case 2: bad.roots.workspace.device = 0
+		case 3: bad.status.sidecars_ok = false
+		case 4: bad.app.image.path_len = 0
+		case 5: bad.status.current.members[4].digest[0] += 1
+		}
+		generation_expect(t, generation_delivery_idle(&g, &bad, &before), .Refused, .Status)
+		generation_expect(t, generation_reconcile_idle(&g, baseline, &before, &bad, &after, review), .Refused, .Status)
+	}
+	generation_expect(t, generation_reconcile_idle(&g, baseline, &before, &recovered, &after, review),
+		.Reconciled, .Run)
+}
+
+@(test)
+generation_idle_recovery_preserves_frozen_request_until_fresh_approval :: proc(t: ^testing.T) {
+	f := generation_fixture()
+	g: Generation_Guard
+	if !generation_to_ready(t, &g, &f) {return}
+	s := f.approval.session
+	tx: Generation_Send_Observation
+	writes: Generation_Write_Script
+	request, partial := generation_to_partial_start(t, &g, &f, &tx, &writes)
+	if !partial {return}
+	frozen_request, found := generation_request_view(&g, request)
+	if !testing.expect(t, found && frozen_request.partial) {return}
+	generation_expect(t, generation_delivery_idle(&g, nil, nil), .Refused, .Custody)
+	generation_expect(t, generation_lose_owner(&g, s), .Fenced, .Channel)
+	generation_expect(t, generation_reconcile_idle(&g, nil, nil, nil, nil, nil), .Refused, .Custody)
+	generation_expect(t, generation_join(&g, s, .Abnormal, &f.observed), .Reconcile_Required)
+	generation_expect(t, generation_delivery_idle(&g, nil, nil), .Refused, .Fence)
+	frozen := generation_view(&g)
+	baseline := f.approval.pin
+	recovered := baseline
+	before, after := generation_idle_sample(&baseline), generation_idle_sample(&recovered)
+	generation_expect(t, generation_reconcile_idle(&g, &baseline, &before, &recovered, &after, &f.approval.review),
+		.Reconciled)
+	expected := frozen
+	expected.life, expected.reconciled = .Available, true
+	testing.expect_value(t, generation_view(&g), expected)
+	pin: Generation_Pin
+	testing.expect(t, generation_pin(&g, s, &pin) && pin == f.approval.pin)
+	current_request, still_found := generation_request_view(&g, request)
+	testing.expect(t, still_found)
+	testing.expect_value(t, current_request, frozen_request)
+	generation_expect(t, generation_delivery_idle(&g, &baseline, &after), .Accepted)
+	generation_expect(t, generation_preflight(&g, s, &f.observed), .Refused, .Channel)
+	calls := writes.calls
+	writes.result = .Complete
+	generation_expect(t, generation_flush(&g, request, .Start_Ack, &tx, generation_test_writer, &writes),
+		.Indeterminate, .Channel)
+	testing.expect_value(t, writes.calls, calls)
+	f.approval.session[0] += 1
+	f.approval.owner.parent.birth += 1
+	f.observed.names.owner = f.approval.owner
+	if !generation_expect(t, generation_approve(&g, &f.approval, &f.observed), .Approved) {return}
+	testing.expect(t, generation_view(&g).fresh)
+	_, old_request := generation_request_view(&g, request)
+	testing.expect(t, !old_request)
+}
+
+@(test)
+generation_idle_recovery_requires_exact_incumbent_exit :: proc(t: ^testing.T) {
+	f := generation_fixture()
+	g: Generation_Guard
+	if !generation_to_election(t, &g, &f) {return}
+	s := f.approval.session
+	incumbent := Generation_Process{640, 4900}
+	generation_expect(t, generation_election(&g, s, &f.observed, .Attached, incumbent), .Attached)
+	generation_expect(t, generation_join(&g, s, .Clean, &f.observed), .Reconcile_Required)
+	generation_expect(t, generation_reconcile_idle(&g, nil, nil, nil, nil, nil), .Refused, .Incumbent)
+	generation_expect(t, generation_reconcile_idle(&g, nil, nil, nil, nil, nil, {{640, 4901}, true}), .Refused, .Incumbent)
+	baseline := &f.approval.pin
+	recovered := baseline^
+	before, after := generation_idle_sample(baseline), generation_idle_sample(&recovered)
+	exit := Generation_Incumbent_Exit{incumbent, true}
+	generation_expect(t, generation_reconcile_idle(&g, baseline, &before, &recovered, &after, &f.approval.review, exit),
+		.Reconciled)
+	testing.expect(t, generation_view(&g).attached)
+}
+
+@(test)
+generation_idle_clean_join_uses_retained_removal_instead_of_launch_pin :: proc(t: ^testing.T) {
+	f := generation_fixture()
+	g: Generation_Guard
+	if !generation_to_ready(t, &g, &f) {return}
+	s := f.approval.session
+	generation_expect(t, generation_drain(&g, s), .Stopping)
+	generation_expect(t, generation_join(&g, s, .Clean, &f.observed), .Joined)
+	removed := Generation_Pin{roots = f.approval.pin.roots, status = {
+		result = .Clean, sidecars_ok = true, cleanup_ok = true,
+		receipt = {root = f.approval.pin.roots.install, sequence = 4, transaction = {0 = 16}},
+	}}
+	recovered := removed
+	before, after := generation_idle_sample(&removed), generation_idle_sample(&recovered)
+	generation_expect(t, generation_delivery_idle(&g, &removed, &before), .Accepted)
+	residue := before
+	residue.physical.status.current.digest = {0 = 1}
+	generation_expect(t, generation_delivery_idle(&g, &removed, &residue), .Refused, .Current)
+	residue = before
+	residue.physical.status.previous.digest = {0 = 1}
+	generation_expect(t, generation_delivery_idle(&g, &removed, &residue), .Refused, .Previous)
+	before.physical.names.cli_held.id = f.approval.pin.cli.file.id
+	review := Generation_Review{removed.status.receipt, removed.status.receipt, {0 = 1}}
+	frozen := generation_view(&g)
+	generation_expect(t, generation_reconcile(&g, &removed.status, &before.physical.status,
+		&after.physical.status, &review), .Refused, .Recovery_Needed)
+	generation_expect(t, generation_reconcile_idle(&g, &removed, &before, &recovered, &after, &review),
+		.Reconciled, .Original_CLI)
+	testing.expect_value(t, generation_view(&g), frozen)
+	testing.expect(t, !frozen.reconciled)
+	pin: Generation_Pin
+	testing.expect(t, generation_pin(&g, s, &pin) && pin == f.approval.pin)
+}
+
+@(test)
 generation_full_checks_keep_independent_receipt_tree_and_cleanup_evidence :: proc(t: ^testing.T) {
 	faults := [12]Generation_Fault{
 		.Status, .Current, .Previous, .State, .Receipt, .Workspace,

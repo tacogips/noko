@@ -240,7 +240,7 @@ generation_bundle_valid :: proc(pin: Generation_Bundle) -> bool {
 @(private = "file")
 generation_process_valid :: proc(p: Generation_Process) -> bool {return p.pid > 1 && p.birth != 0}
 
-@(private = "file")
+@(private)
 generation_review_fault :: proc(review: ^Generation_Review, receipt: ^Generation_Receipt) -> Generation_Fault {
 	if review.review == {} || review.selected != review.retained {return .History}
 	if review.selected.current != receipt.current {return .Current}
@@ -258,24 +258,28 @@ generation_tree_fault :: proc(expected, actual: ^Generation_Tree) -> Generation_
 	if actual.contents != expected.contents {return .Contents}
 	if actual.macos != expected.macos {return .MacOS}
 	for actual_member, i in actual.members {
-		expected_member := expected.members[i]
 		kind := Generation_Member_Kind(i + 1)
-		if actual_member.kind != kind || actual_member.kind != expected_member.kind || actual_member.mode != expected_member.mode ||
-		   actual_member.length != expected_member.length || actual_member.digest != expected_member.digest {
-			switch kind {
-			case .Contents: return .Contents
-			case .MacOS: return .MacOS
-			case .Storage: return .Storage
-			case .Icon: return .Icon
-			case .Plist: return .Plist
-			case .Invalid, .CLI, .App, .Resources: return .Members
-			}
+		if actual_member.kind != kind || actual_member != expected.members[i] {
+			return generation_member_fault(kind)
 		}
 	}
 	return .None
 }
 
-@(private = "file")
+@(private)
+generation_member_fault :: proc(kind: Generation_Member_Kind) -> Generation_Fault {
+	switch kind {
+	case .Contents: return .Contents
+	case .MacOS: return .MacOS
+	case .Storage: return .Storage
+	case .Icon: return .Icon
+	case .Plist: return .Plist
+	case .Invalid, .CLI, .App, .Resources: return .Members
+	}
+	return .Members
+}
+
+@(private)
 generation_status_fault :: proc(expected, actual: ^Generation_Status, require_current: bool) -> Generation_Fault {
 	if actual.result != .Clean {return .Status}
 	if !actual.cleanup_ok {return .Cleanup}
@@ -317,7 +321,7 @@ generation_path_valid :: proc(image: ^wh.Image) -> bool {
 	return true
 }
 
-@(private = "file")
+@(private)
 generation_image_fault :: proc(expected: ^Generation_Image, actual: ^wh.Image, cli: bool) -> Generation_Fault {
 	if !generation_path_valid(actual) || actual.path_len != expected.image.path_len {
 		return .CLI_Path if cli else .App_Path
@@ -335,14 +339,20 @@ generation_image_fault :: proc(expected: ^Generation_Image, actual: ^wh.Image, c
 
 @(private = "file")
 generation_image_member :: proc(image: ^Generation_Image, m: ^Generation_Member, uid: u32) -> bool {
+	return (image.file.metadata.uid == 0 || image.file.metadata.uid == uid) &&
+	       generation_image_member_bound(image, m)
+}
+
+@(private)
+generation_image_member_bound :: proc(image: ^Generation_Image, m: ^Generation_Member) -> bool {
 	f := &image.file.metadata
 	return image.file.id.inode != 0 && f.size > 0 && u64(f.size) == m.length && u64(f.size) <= 1 << 30 &&
 	       f.mode == (0o100000 | m.mode) && m.mode & 0o022 == 0 && m.mode & 0o111 != 0 &&
-	       m.mode & 0o6000 == 0 && (f.uid == 0 || f.uid == uid) &&
+	       m.mode & 0o6000 == 0 &&
 	       m.digest == image.image.sha && generation_image_fault(image, &image.image, false) == .None
 }
 
-@(private = "file")
+@(private)
 generation_role_paths :: proc(pin: ^Generation_Pin) -> Generation_Fault {
 	a, c := &pin.app.image, &pin.cli.image
 	if !generation_path_valid(a) {return .App_Path}
@@ -354,7 +364,7 @@ generation_role_paths :: proc(pin: ^Generation_Pin) -> Generation_Fault {
 	return .None
 }
 
-@(private = "file")
+@(private)
 generation_roots_fault :: proc(want, opened, named: Generation_Roots) -> Generation_Fault {
 	if want.run.inode == 0 || want.run != opened.run || want.run != named.run {return .Run}
 	if want.workspace.inode == 0 || want.workspace != opened.workspace || want.workspace != named.workspace {return .Workspace}
@@ -371,10 +381,15 @@ generation_names_fault :: proc(pin: ^Generation_Pin, owner: Generation_Owner, n:
 	if n.owner.caller != owner.caller || n.owner.run_id != owner.run_id || n.owner.uid != owner.uid {return .Caller}
 	roots := generation_roots_fault(pin.roots, n.opened, n.named)
 	if roots != .None {return roots}
+	return generation_named_inventory_fault(pin, n, true)
+}
+
+@(private)
+generation_named_inventory_fault :: proc(pin: ^Generation_Pin, n: ^Generation_Names, occupied: bool) -> Generation_Fault {
 	t := &pin.status.current
 	if n.tree != t.file {return .Tree}
-	if t.contents.inode == 0 || n.contents != t.contents {return .Contents}
-	if t.macos.inode == 0 || n.macos != t.macos {return .MacOS}
+	if (occupied && t.contents.inode == 0) || n.contents != t.contents {return .Contents}
+	if (occupied && t.macos.inode == 0) || n.macos != t.macos {return .MacOS}
 	if n.app_named.id != pin.app.file.id {return .App_Inode}
 	if n.cli_named.id != pin.cli.file.id {return .CLI_Inode}
 	if n.app_held.id != pin.app.file.id {return .Original_App}
@@ -395,7 +410,7 @@ generation_full_fault :: proc(pin: ^Generation_Pin, owner: Generation_Owner, obs
 	return generation_image_fault(&pin.cli, &observed.cli, true)
 }
 
-@(private = "file")
+@(private)
 generation_release_veto :: proc(g: ^Generation_Guard) -> Generation_Fault {
 	if g.view.life == .Held || g.view.life == .Stopping {return .Custody}
 	if (g.view.fenced || g.view.lost) && !g.view.reconciled {return .Fence}
@@ -470,6 +485,12 @@ generation_approve :: proc(g: ^Generation_Guard, wanted: ^Generation_Approval,
 	if a.session == {} || a.session == g.view.session {return {.Refused, .Nonce}}
 	if a.issued == 0 || a.deadline <= a.issued {return {.Refused, .Deadline}}
 	fault = generation_full_fault(&a.pin, a.owner, observed)
+	expected, actual := &a.pin.status.receipt, &observed.status.receipt
+	// The status comparator has already checked clean status, cleanup and
+	// Current. Attribute simultaneous rollback receipt drift to Previous.
+	if fault == .State && expected.root.inode != 0 && actual.root == expected.root &&
+	   expected.sequence != 0 && actual.sequence != 0 && actual.sequence != expected.sequence &&
+	   actual.previous != expected.previous {return {.Refused, .Previous}}
 	if fault != .None {return {.Refused, fault}}
 	fault = generation_review_fault(&a.review, &observed.status.receipt)
 	if fault != .None {return {.Refused, fault}}
@@ -949,38 +970,26 @@ generation_join :: proc(g: ^Generation_Guard, session: Generation_Session, how: 
 	return {.Reconcile_Required, fault}
 }
 
-// Delivery/input writes consume the retained baseline and independent idle
-// status. The owner serializes the actual delivery operation and obtains a
-// new retained baseline from that operation; the guard never applies it.
-generation_delivery :: proc(g: ^Generation_Guard, baseline, observed: ^Generation_Status) -> Generation_Result {
-	sync.mutex_lock(&g.mutex)
-	defer sync.mutex_unlock(&g.mutex)
-	fault := generation_release_veto(g)
-	if fault == .None {fault = generation_status_fault(baseline, observed, false)}
-	if fault != .None {return {.Refused, fault}}
-	return {.Accepted, .None}
-}
-
 Generation_Incumbent_Exit :: struct {
 	observed: Generation_Process,
 	gone: bool,
 }
 
-// An idle recovery needs a separately observed divergence before recovery;
-// after a fenced join the old incarnation itself establishes the need.
-// The fresh result and the owner's retained recovery review must agree.
-generation_reconcile :: proc(g: ^Generation_Guard, baseline, before, after: ^Generation_Status,
-	review: ^Generation_Review, incumbent: Generation_Incumbent_Exit = {}) -> Generation_Result {
-	sync.mutex_lock(&g.mutex)
-	defer sync.mutex_unlock(&g.mutex)
-	if g.view.life != .Available && g.view.life != .Joined_Fenced {return {.Refused, .Custody}}
+@(private)
+generation_reconcile_veto :: proc(g: ^Generation_Guard, incumbent: Generation_Incumbent_Exit) -> Generation_Fault {
+	if g.view.life != .Available && g.view.life != .Joined_Fenced {return .Custody}
 	if g.view.attached && (!incumbent.gone || !generation_process_valid(incumbent.observed) ||
-	   incumbent.observed != g.incumbent) {return {.Refused, .Incumbent}}
-	drift := generation_status_fault(baseline, before, false)
-	if g.view.life != .Joined_Fenced && drift == .None {return {.Refused, .Recovery_Needed}}
-	if generation_review_fault(review, &after.receipt) != .None {return {.Refused, .Recovery_Review}}
-	fault := generation_status_fault(after, after, false)
-	if fault != .None {return {.Refused, fault}}
+	   incumbent.observed != g.incumbent) {return .Incumbent}
+	return .None
+}
+
+@(private)
+generation_recovery_needed :: proc(g: ^Generation_Guard, drift: Generation_Fault) -> bool {
+	return g.view.life == .Joined_Fenced || drift != .None
+}
+
+@(private)
+generation_reconciled_locked :: proc(g: ^Generation_Guard, drift: Generation_Fault) -> Generation_Result {
 	g.view.life = .Available
 	g.view.reconciled = g.view.fenced && g.view.session != {}
 	return {.Reconciled, drift}
