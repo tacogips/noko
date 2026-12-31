@@ -253,7 +253,8 @@ and compare them on every input, including failed attempts.
    runs with the corresponding build. Reject stale, duplicate, missing,
    extra or reordered observations. Never import the host test package
    into production, copy the monitor or supply expected readings as results.
-   Keep synchronous test storage live through all callbacks.
+   Keep synchronous test storage live through all callbacks. Use the
+   mandatory Phase 2 protocol below for every Interrupt invocation.
 4. **Finding.** L/task_guard_darwin.odin:164–217 reads owner.clock on
    writer entry and again for final lease validation. A scripted counting
    clock scoped solely to guard_check can distinguish zero reads, early
@@ -329,8 +330,8 @@ and leave it open if unreachable. Never disable production checks.
 Credential withdrawal and scan establish neither termination nor permission
 to discard cancellation. Follow the orphan rule in
 odin/taskcommand/run_custody.odin:128–134 and the cancellation priority in
-odin/taskreconcile/decide.odin. Keep reconcile enabled after loss. Represent
-scan and apply separately. Require exact registered binding, strict expiry,
+odin/taskreconcile/decide.odin. Keep reconcile enabled after loss. Require
+exact registered binding, strict expiry,
 verified running unsuspended root, no outcome, no uncertain publication,
 no successor indication and no pending cancellation. Require either matching
 stopped custody or delivered foreground with verified absent process,
@@ -339,11 +340,34 @@ from an owned reaped fixture for absence. Unknown process status fails
 closed. Test removal of each prerequisite independently including expiry
 equality. Preserve cancellation both before and after stop under ownership.
 
-* loss_before_progress_run-31 row 6 keeps lose, progress Lease_Lost,
+Keep **one** Quint action and one post-state per `reconcile`. Preserve
+the race branch, ownsAttempt and lost guard, and the existing input with
+no operands in R/inputs_darwin.odin. Add two records to Reply after the
+existing fields. Record scan time, completion, count, exact owner match
+and unchanged durable image in `scan`. Record invocation, disposition,
+refusal and committed fence delta in `applyResult`. Use canonical inactive
+records on every other operation. Keep disposition and refusal equal to
+the apply result on these reconciliation paths. No new scan or apply op,
+interleaving, extra row or assumption of a single database transaction.
+
+In R/interrupt/drive_darwin.odin derive the instant from the last actual
+expiry plus 2 ms with checked arithmetic. Read the image before and after
+local.scan. Require success, exactly the admitted session and no change
+before passing those IDs and the same instant to local.apply once. Fail
+the row on scan error, unexpected discovery or unreadable evidence.
+Compare both records, the typed reply, fresh state and full durable delta.
+Assert independently that refusal preserves the entire pre-state and
+success alone advances version and fence once. Keep the expiry equality
+probe separate from these strictly expired paths. Keep the old Fenced
+assertions in baseline evidence and require their ownerLoss, zero
+publications and safe assertions on the positive siblings as well.
+
+* loss_before_progress_run-31 row 6 (7 rows) keeps lose, progress Lease_Lost,
   scan at expiry + 2 ms and apply. Live delivered without proof gives
   Refused/Registration_Unverified, active custody and pending result intact.
   Include queued, latched and still-present with prefix.
-* owner_loss_run-33 row 9 and random run-1 row 17 retain stopped pin,
+* owner_loss_run-33 row 9 (11 rows, reopen at 10) and the retained input
+  stream of random run-1 row 17 retain stopped pin,
   pending cancellation, loss and settlement Lease_Lost. Apply refuses
   Cancellation_Pending. Reopen preserves the whole image. Neither denial
   publishes an outcome or ownerLoss.
@@ -395,6 +419,116 @@ and independently assert global missing from the full assessment. Do not
 turn filtered emptiness into missing history. Preserve scalar_visits_run-22,
 scalar_rounds_run-23, R/history/scalar_rounds_maximum.itf.json, all maximum
 comparisons and both decimal corruption controls.
+
+## Mandatory Phase 2 Interrupt protocol
+
+This adds prerequisites to the parent Phase 2 commands. Retain every
+original argv, including `one MODEL FILE`, `traces MODEL DIRECTED_DIR RANDOM_DIR`
+and both controls subcommands. Only Interrupt requires a paired emitter.
+Keep the original workhost test build, exact count-one expired-slot run
+and unfiltered suite with complete terminal checks, all with the protocol
+environment unset. In W/taskproof_darwin_test.odin compile an additional
+test named `workhost.taskproof_emit_interrupt` only when the test-only
+`TASKPROOF_EMITTER` define is true (default false). Never replace or
+conditionally skip an existing test. Build this second binary once per
+selected mode with the parent vet flags. For clean work set source to
+`odin/workhost` and emitter to `$out/emitter-$mode`.
+
+```sh
+odin build "$source" -build-mode:test $vet -vet-packages:workhost -o:"$mode" \
+  -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_LOG_STATE_CHANGES=true \
+  -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:TASKPROOF_EMITTER=true -out:"$emitter"
+```
+
+For each Interrupt command the coordinator creates a fresh absolute
+mode-0700 directory D under private .raven evidence outside all corpora
+and stores. Use umask 077. Pass exactly one additional environment variable
+`TASKPROOF_JOIN_DIR` to each child of this pair, scoped to that command.
+The coordinator writes D/request.json exclusively. It is a closed JSON
+object with version (integer 1), invocation (fresh unique directory
+basename), revision (full checked commit), mode (selected check mode),
+variant (clean or SHA-256 of the unique mutation diff), emitterSha256,
+replaySha256 and argv (exact string array after the replay executable).
+Resolve relative paths from the same checkout root in both children
+without rewriting argv or diagnostic paths. Digests are lowercase hex. Bind these fields
+to the current build receipts and approved input manifest independently
+before launch. No grants, expected results or fixture state in the request.
+
+Run the first line once per pair, then exactly the matching replay line.
+Use the same procedure for each named case, reviewed regression and the
+whole corpus. Historical reproduction retains its original binary and
+interface separately.
+
+```sh
+TASKPROOF_JOIN_DIR="$D" "$emitter" -tests:workhost.taskproof_emit_interrupt
+TASKPROOF_JOIN_DIR="$D" "$bin" one Interrupt "$trace"
+TASKPROOF_JOIN_DIR="$D" "$bin" traces Interrupt "$directed" "$random"
+```
+
+Require emitter exit 0 and apply tests/native_tests.py `exact` to the
+single named result and complete combined test output. Keep child logs
+outside D. No replay after emitter failure. The emitter checks its own
+binary digest and request, requiring only request.json present. Share
+Interrupt input validation and inventory via R/guardtrace, imported only
+by tests and replay. Both readers independently preflight the entire
+selection before fixture work, retaining validated bytes. For one use the
+single file. For traces process all directed products in existing sorted
+order followed by all sorted random products. Start independent host
+storage per trace. Supply only decoded inputs to the real host fixture.
+Record actual responses including refusals without judging expected
+semantics in the emitter. Infrastructure failures fail the test.
+
+Write D/host.jsonl exclusively with one ordered record per trace containing
+requestSha256 (exact request bytes), stream (one, directed or random),
+zero-based stream index, absolute path, ITF byte SHA-256 and rows. Each
+row includes its zero-based index, op and the typed I2–I4 observations
+from init onward, with explicit inactive values when no host call occurs.
+Check all writes, sync and close before publishing D/complete.json last
+with requestSha256, hostSha256 (exact JSONL bytes), trace and row counts.
+Freeze the closed field schema before Stage 2a. The coordinator validates
+both digests, counts and binary identities against its own records.
+
+R/main.odin requires exactly these three regular files in D (no symlinks
+or hard links),
+the matching invocation, actual argv and replay binary digest, intact
+completion and exact ordered bijection against its preflighted products
+and rows before opening writer fixtures. Reject malformed, missing,
+partial, duplicate, reordered, stale, substituted or extra data with exit
+2. Test each rejection in both modes, including a missing environment
+variable, wrong build and reuse across pairs. Never search for a fallback.
+After validation and before dispatch exclusively create D/consumed with
+the request digest, checking write and close. A second reader must fail
+even if both preflighted concurrently. Retain the marker on mismatch.
+Consume the validated bytes once. Compare actual semantics in R/interrupt
+in the original first-difference order, retaining exit 1 for mismatch and
+0 only for complete agreement. Keep host observations independent of
+writer inputs. A valid transcript alone establishes no semantic verdict.
+
+### Stage 3 pairing
+
+T/controls.py owns the same orchestration inside require_clean and
+run_mutation for **every** Interrupt witness. Resolve the clean emitter
+from the approved out and mode above. Take the checked revision and clean
+binary identities from the coordinator's current build receipts under out,
+binding them to the accepted Phase 1 manifest by input digest. Require
+the clean pair first.
+After mutant_tree verifies the sole production diff, retain the parent
+mutant replay build and also run the emitter build above with source
+`$tree/odin/workhost` and emitter `$tree/emitter` in the same mode. Both
+must resolve the copied Odin hierarchy, R/guardtrace and schema files.
+Require both builds to exit 0. Pair this emitter only with `$tree/mutant`
+on the identical witness digest in a new D under that case's evidence.
+Never reuse a clean transcript or clean host for a mutant.
+
+Extend run_child to inject the pair variable explicitly into its isolated
+child environment and capture the selected emitter's merged output for
+the exact test verdict. Preserve separate stdout/stderr and exact diagnostic
+checks for replay. Record each build, emission and replay separately,
+including request and transcript hashes and final statuses. Keep the
+late_run-8 row 5 and idle_fail_true_run-13 row 6 predictions verbatim.
+An earlier host difference, failed emitter, invalid join or unrelated
+exit cannot kill a mutant. Continue the full inventory and fail it on
+any missing or unsuccessful obligation.
 
 ## Exclusive ownership and acceptance order
 
@@ -458,7 +592,8 @@ protocol before stage 2a. No reverse production dependency.
    both verdict histories. Keep exact revision, redacted argv, digests,
    engine, bounds, state counts, seed, mode, final numeric exit, complete
    log path and cleanup per child. An incomplete log cannot pass.
-4. Follow [phase 2 commands](taskproof.md#phase-2-commands) on isolated
+4. Follow [phase 2 commands](taskproof.md#phase-2-commands) with the
+   mandatory Interrupt pairing above on isolated
    Darwin fixtures. Use check alone for vetting, changed package tests,
    shared importers, full workhost and replay package tests with fatal
    bad-memory and named terminal counts. Keep all align-report tests,
@@ -497,3 +632,11 @@ protocol before stage 2a. No reverse production dependency.
    Independent review reads complete logs first. Only final integration
    runs the complete suite once on the accepted revision. All verification,
    integration and unresolved observation obligations remain open here.
+
+Acceptance requires complete execution of every authoritative parent and
+additive check in every required mode, subject to the identical-input
+receipt rule above. Reconcile expected commands, witnesses, rows, named
+tests and controls against actual completed receipts individually. A
+failure may block dependents but must never silently drop independent
+checks from the inventory. Missing, skipped, truncated or blocked work
+keeps the gate open even if an enclosing command exits zero.
