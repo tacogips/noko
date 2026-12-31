@@ -100,15 +100,24 @@ report_decision :: proc(base: Snapshot, assessment: tc.Policy_Assessment) -> tc.
 convergence_counts :: proc(s: Site, input: tc.Acceptance_Input, phase: tc.Policy_Phase,
                             bound: int, out: ^Output, allocator: mem.Allocator) -> bool {
 	facts := input
-	for n in 1 ..= bound {
+	fields := [2]string{"guard", "completion"}
+	values := [2]tc.Json{{}, json_member(input.task, "completion")}
+	facts.task = {kind = .Object, keys = fields[:], items = values[:]}
+	// Probe one threshold beyond the input length to detect an overcount,
+	// including a phantom visit on an empty history.
+	for n in 1 ..= bound + 1 {
 		task := fmt.aprintf(`{{"guard":{{"onViolation":"warn","convergence":{{"maxGateVisits":%d,"maxRepeatedFindingRounds":%d}}}}}}`,
 			n - 1, n, allocator = allocator)
 		probe, parsed := tc.json_parse(task, allocator)
 		if !parsed {return fail(s, "convergence.probe.policy", "valid JSON", task)}
-		facts.task = probe
+		values[0] = json_member(probe, "guard")
 		seen := tc.assess_run(facts, phase, allocator)
 		same(s, "convergence.probe.validity", tc.Policy_Validity.Valid, seen.validity) or_return
 		for v in seen.violations {
+			if n > bound {return fail(s, "convergence.probe.count", bound, n)}
+			if v.gate_id != "g" && v.gate_id != "h" {
+				return fail(s, "convergence.probe.gate", "g or h", v.gate_id)
+			}
 			#partial switch v.code {
 			case .Gate_Visits:
 				if v.gate_id == "g" {out.visits_g = u64(n)}

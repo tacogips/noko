@@ -3,6 +3,7 @@ package history
 
 import "core:mem"
 import "core:os"
+import "core:strings"
 import "core:testing"
 import tc "../../../../odin/taskcommand"
 import local "../../../../odin/taskreconcile/local"
@@ -157,18 +158,107 @@ taskproof_history_human_acceptance_uses_persisted_judgment :: proc(t: ^testing.T
 		testing.expect_value(t, w.durable.fence, 2)
 		if !testing.expect(t, advance(&w, s, {op = "reopen"})) {return}
 		if example.clear {
-			// The model observes clearance. This control also submits a real
-			// Accept to prove that the writer can consume the same input rows.
-			failure := local.decide_task(w.store.path, {
+			accept := local.Decide_Input{
 				task = w.owner.task, principal = "fixture", decision_id = "accept",
 				expected = 3, choice = .Accept,
-			}, NOW, a)
+			}
+			// Keep the accepted ledger and change only its persisted judgment.
+			unbound := example.row
+			unbound.execution = "new"
+			changed, built := join_json({gate_json(unbound, a)}, a)
+			if !testing.expect(t, built && set_list(&w, s, changed, true)) {return}
+			before, captured := read_durable_rows(w.store, s)
+			if !testing.expect(t, captured) {return}
+			refusal := local.decide_task(w.store.path, accept, NOW, a)
+			if !testing.expect_value(t, refusal, tc.refusal_message(.Completion_Unmet)) {return}
+			after, read_after := read_durable_rows(w.store, s)
+			if !testing.expect(t, read_after && unchanged(s, before, after)) {return}
+
+			original, restored := join_json({gate_json(example.row, a)}, a)
+			if !testing.expect(t, restored && set_list(&w, s, original, true)) {return}
+			failure := local.decide_task(w.store.path, accept, NOW, a)
 			if !testing.expect_value(t, failure, "") {return}
 			task, read := read_task(w.store, s)
 			if !testing.expect(t, read) {return}
 			testing.expect_value(t, task.phase, "succeeded")
 			testing.expect_value(t, task.version, 4)
 			testing.expect_value(t, task.fence, 2)
+		}
+	}
+}
+
+@(test)
+taskproof_history_reports_proven_rounds_with_unknown_identity :: proc(t: ^testing.T) {
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena, context.allocator, context.allocator)
+	defer mem.dynamic_arena_destroy(&arena)
+	a := mem.dynamic_arena_allocator(&arena)
+	s := Site{path = "History/native-unknown-report"}
+	w: Replay
+	defer if w.store.dir != "" {testing.expect_value(t, os.remove_all(w.store.dir), nil)}
+	if !testing.expect(t, init_replay(&w, s, a)) {return}
+	if !testing.expect(t, advance(&w, s, {op = "select", fixture = "repeat"})) {return}
+	for finding in ([3]string{"", "A", "A"}) {
+		if !testing.expect(t, advance(&w, s, {op = "append", row = {"g", "e", "review", "rejected", finding}})) {return}
+	}
+	if !testing.expect(t, advance(&w, s, {op = "assess"})) {return}
+	if !testing.expect_value(t, w.result.rounds_g, 2) {return}
+	if !testing.expect(t, advance(&w, s, {op = "commit"})) {return}
+	testing.expect_value(t, w.durable.phase, "needsDecision")
+	testing.expect_value(t, w.durable.output.visits_g, 3)
+	testing.expect_value(t, w.durable.output.rounds_g, 2)
+	if testing.expect_value(t, len(w.durable.output.violations), 2) {
+		testing.expect_value(t, w.durable.output.violations[0], "gateVisits:g")
+		testing.expect_value(t, w.durable.output.violations[1], "repeatedFindings:g")
+	}
+	if testing.expect_value(t, len(w.durable.output.missing), 1) {
+		testing.expect_value(t, w.durable.output.missing[0], "convergence")
+	}
+	testing.expect(t, !w.durable.output.clear && !w.durable.output.stop)
+	testing.expect(t, advance(&w, s, {op = "reopen"}))
+}
+
+@(test)
+taskproof_history_zero_round_threshold_distinguishes_absent_and_unknown :: proc(t: ^testing.T) {
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena, context.allocator, context.allocator)
+	defer mem.dynamic_arena_destroy(&arena)
+	a := mem.dynamic_arena_allocator(&arena)
+	task, parsed := tc.json_parse(
+		`{"guard":{"onViolation":"warn","convergence":{"maxRepeatedFindingRounds":0}}}`, a)
+	if !testing.expect(t, parsed) {return}
+	input := tc.Acceptance_Input{task = task, task_id = "t", prior_count = {true, 0}}
+	empty := tc.assess_run(input, .Candidate, a)
+	testing.expect(t, tc.guards_clear(empty))
+
+	input.prior_count.value = 1
+	input.prior = {tc.Prior_Attempt{id = "a", session = "a"}}
+	PREFIX :: `{"id":"a","sessionId":"a","taskId":"t","outcome":{"sessionStatus":"completed","gateResults":[`
+	input.prior[0].payload = PREFIX + `]}}`
+	unavailable := tc.assess_run(input, .Candidate, a)
+	testing.expect_value(t, unavailable.validity, tc.Policy_Validity.Valid)
+	testing.expect_value(t, len(unavailable.violations), 0)
+	if testing.expect_value(t, len(unavailable.missing), 1) {
+		testing.expect_value(t, unavailable.missing[0], tc.Missing_Policy_Fact.Convergence)
+	}
+
+	for verdict in ([2]string{"rejected", "accepted"}) {
+		row := gate_json({"g", "e", "review", verdict, ""}, a)
+		payload, allocation := strings.concatenate({PREFIX, row, `]}}`}, a)
+		if !testing.expect_value(t, allocation, nil) {return}
+		input.prior[0].payload = payload
+		measured := tc.assess_run(input, .Candidate, a)
+		testing.expect_value(t, measured.validity, tc.Policy_Validity.Valid)
+		if verdict == "rejected" {
+			testing.expect_value(t, len(measured.violations), 0)
+			if testing.expect_value(t, len(measured.missing), 1) {
+				testing.expect_value(t, measured.missing[0], tc.Missing_Policy_Fact.Convergence)
+			}
+		} else {
+			testing.expect_value(t, len(measured.missing), 0)
+			if testing.expect_value(t, len(measured.violations), 1) {
+				testing.expect_value(t, measured.violations[0], tc.Guard_Violation{.Repeated_Findings, "g"})
+			}
 		}
 	}
 }

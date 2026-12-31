@@ -189,7 +189,7 @@ scalar :: proc(s: Site, operation: Input, a: mem.Allocator) -> (value_out: Outpu
 	}
 
 	observed: tc.Policy_Assessment
-	violation: [1]tc.Guard_Violation
+	violations: [2]tc.Guard_Violation
 	missing := [1]tc.Missing_Policy_Fact{.Convergence}
 	if edge == "maximum" && (kind == "visits" || kind == "rounds") {
 		// Supply an already accumulated count to the same threshold decision
@@ -202,11 +202,16 @@ scalar :: proc(s: Site, operation: Input, a: mem.Allocator) -> (value_out: Outpu
 		if kind == "rounds" {counts.rounds, counts.had_last = count, true}
 		decision := tc.compare_convergence(policy, counts)
 		observed = {validity = .Valid, phase = .Candidate, policy = policy}
-		if decision.visits_exceeded || decision.rounds_reached {
-			code := tc.Guard_Code.Gate_Visits if decision.visits_exceeded else tc.Guard_Code.Repeated_Findings
-			violation[0] = {code, "g"}
-			observed.violations = violation[:]
+		n := 0
+		if decision.visits_exceeded {
+			violations[n] = {.Gate_Visits, "g"}
+			n += 1
 		}
+		if decision.rounds_reached {
+			violations[n] = {.Repeated_Findings, "g"}
+			n += 1
+		}
+		observed.violations = violations[:n]
 		if decision.missing_rounds {observed.missing = missing[:]}
 	} else {
 		observed = tc.assess_run(input, phase, a)

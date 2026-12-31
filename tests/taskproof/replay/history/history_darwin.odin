@@ -198,13 +198,24 @@ facts_from_store :: proc(w: ^Replay, s: Site, phase: tc.Policy_Phase) -> (value_
 	executions := read_json(store, s, `SELECT json_group_array(json(payload)) FROM (
 		SELECT CAST(p.payload AS TEXT) AS payload FROM workflow_runtime_executions e JOIN workflow_runtime_payloads p
 		ON e.root_session_id=p.root_session_id AND e.payload_sha256=p.sha256 WHERE e.session_id='session' ORDER BY e.ordinal)`) or_return
+	status, failure, message := local.run_session_state(store.path, w.owner.session, a)
+	same(s, "session.read", "", message) or_return
+	same(s, "session.failure", "", failure) or_return
 	// The report operation supplies a completed final record. Every execution
 	// is read from its durable prefix before final publication.
+	expected := tc.Session_Status.Running if phase == .Report else tc.Session_Status.Completed
+	same(s, "session.prefix.status", expected, status) or_return
 	input.current = {loaded = true, status = "completed", executions = executions.items}
 	input.outcome = tc.json_parse(`{"sessionStatus":"completed"}`, a) or_return
 	if phase == .Human {
 		input.outcome = read_json(store, s, "SELECT json_extract(payload_json,'$.outcome') FROM work_attempts WHERE session_id='session'") or_return
-		input.fresh_projection = true
+		input.current.status = tc.SESSION_STATUS_NAMES[status]
+		evidence := read_json(store, s, `SELECT payload_json FROM work_evidence
+			WHERE task_id=?1 AND session_id=?2 AND json_extract(payload_json,'$.kind')='sessionOutcome'`,
+			w.owner.task, w.owner.session) or_return
+		projection, found := tc.json_get(evidence, "policyProjection")
+		input.fresh_projection = found && projection.kind == .Number && projection.text == "1"
+		same(s, "human.policyProjection", true, input.fresh_projection) or_return
 	}
 	evidence := read_json(store, s, `SELECT json_group_array(payload_json) FROM
 		(SELECT payload_json FROM work_evidence WHERE session_id='session' AND json_extract(payload_json,'$.kind')='gate' ORDER BY rowid)`) or_return
@@ -252,6 +263,9 @@ report_projection :: proc(w: ^Replay, s: Site, task: Snapshot) -> (value_out: Ou
 	payload := query(store, s, "SELECT payload_json FROM work_attempts WHERE session_id='session'", true) or_return
 	attempt, parsed := tc.json_parse(payload, a)
 	if !parsed {return {}, fail(s, "durable.attempt", "valid attempt JSON", payload)}
+	same(s, "durable.attempt.id", w.owner.attempt, json_text(attempt, "id")) or_return
+	same(s, "durable.attempt.task", w.owner.task, json_text(attempt, "taskId")) or_return
+	same(s, "durable.attempt.session", w.owner.session, json_text(attempt, "sessionId")) or_return
 	outcome := json_member(attempt, "outcome")
 	same(s, "durable.outcome.status", "completed", json_text(outcome, "sessionStatus")) or_return
 	status, failure, error := local.run_session_state(store.path, w.owner.session, a)
@@ -259,9 +273,12 @@ report_projection :: proc(w: ^Replay, s: Site, task: Snapshot) -> (value_out: Ou
 	same(s, "durable.session.status", tc.Session_Status.Completed, status) or_return
 	same(s, "durable.session.failure", "", failure) or_return
 	evidence := read_json(store, s, `SELECT payload_json FROM work_evidence
-		WHERE session_id='session' AND json_extract(payload_json,'$.kind')='sessionOutcome'`) or_return
+		WHERE task_id=?1 AND session_id=?2 AND json_extract(payload_json,'$.kind')='sessionOutcome'`,
+		w.owner.task, w.owner.session) or_return
 	same(s, "durable.outcome.attempt", w.owner.attempt, json_text(evidence, "attemptId")) or_return
 	same(s, "durable.outcome.evidenceStatus", "completed", json_text(evidence, "sessionStatus")) or_return
+	same(s, "durable.outcome.policyProjection", tc.Json_Kind.Number, json_member(evidence, "policyProjection").kind) or_return
+	same(s, "durable.outcome.policyProjection", "1", json_member(evidence, "policyProjection").text) or_return
 	expected_history := "sound"
 	for fact in w.result.missing {
 		if fact == "gateEvidence" {expected_history = "corrupt"}
@@ -317,7 +334,8 @@ report_projection :: proc(w: ^Replay, s: Site, task: Snapshot) -> (value_out: Ou
 	// Reassess the persisted outcome as one historical row, including all
 	// repeated gate results in their saved order.
 	prior := [1]tc.Prior_Attempt{{id = w.owner.attempt, session = w.owner.session, payload = payload}}
-	facts := tc.Acceptance_Input{task_id = "t", prior = prior[:], prior_count = {true, 1}}
+	stored_task := read_json(store, s, "SELECT payload_json FROM work_tasks WHERE id=?1", w.owner.task) or_return
+	facts := tc.Acceptance_Input{task_id = w.owner.task, task = stored_task, prior = prior[:], prior_count = {true, 1}}
 	convergence_counts(s, facts, .Candidate, len(w.rows), &out, a) or_return
 	return out, true
 }
