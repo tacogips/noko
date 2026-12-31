@@ -423,7 +423,8 @@ managed_jobs_pending_flush_keeps_partial_intent_indeterminate :: proc(t: ^testin
 		phase: wh.Desktop_Phase, ticket: u64) -> Generation_Write {
 		ch := (^wh.Desktop_Channel)(user)
 		if ch.outgoing.phase != phase || ch.outgoing.record.ticket != ticket {return .Failed}
-		if posix.write(posix.FD(ch.fd), &ch.outgoing, 1) != 1 {return .Failed}
+		bytes := (cast(^[size_of(wh.Desktop_Frame)]u8)&ch.outgoing)[:]
+		if posix.write(posix.FD(ch.fd), raw_data(bytes), 1) != 1 {return .Failed}
 		ch.write_at = 1
 		return .Partial
 	}, &s.channel)
