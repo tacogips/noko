@@ -27,11 +27,15 @@ module owner {
 
   action acquire(who: int): bool = {
     val free = s.stamp.owner == 0 and s.stamp.epoch < 2
-    val result = if (free) "Elected" else if (s.stamp.owner == 0 and s.physical) "HistoryLimit" else "Held"
+    val badPin = s.physical and s.readyBytes != empty and s.readyBytes.lock != s.stamp.lock
+    val wins = free and not(badPin)
+    val result = if (wins) "Elected" else if (free) "Refused"
+      else if (s.stamp.owner == 0 and s.physical) "HistoryLimit" else "Held"
     val nextStamp = { owner: who, epoch: s.stamp.epoch + 1, lock: s.stamp.lock,
                  generation: 1, profile: if (s.physical and s.stamp.profile != 0) s.stamp.profile else 1, challenge: 1 }
     all {
-      s' = if (free) s.with("stamp", nextStamp).with("accepting", true).with("reply", absent)
+      s' = if (wins) s.with("stamp", nextStamp).with("accepting", true).with("reply", absent)
+        .with("readyBytes", if (s.physical) empty else s.readyBytes)
         .with("fault", false).with("retired", false) else s,
       last' = event("lock", who, absent, result, absent),
     }
@@ -192,14 +196,22 @@ module owner {
   }
 
   action read(nonce: int): bool = {
-    val ok = s.accepting and s.ready == s.stamp and bound(s.reply, s.ready, s.expired)
+    val logicalAttach = s.accepting and s.ready == s.stamp and bound(s.reply, s.ready, s.expired)
       and s.reply == s.frozen and s.reply.nonce == nonce
+    // The submitted client samples the pinned lock and named records.
+    // Service readiness can be empty while those records still agree.
+    val disk = s.readyBytes
+    val physicalResult =
+      if (s.expired or s.frozen.stamp.lock != s.stamp.lock or s.stamp.owner == 0) "Refused"
+      else if (disk == empty or disk.lock != s.frozen.stamp.lock) "Waiting"
+      else if (not(bound(s.frozen, disk, s.expired))) "Refused"
+      else if (s.reply == s.frozen and s.reply.nonce == nonce) "Attached"
+      else "Waiting"
     all {
       s.reply != absent,
       s' = if (s.physical) s else s.with("reply", absent),
-      last' = event("read", nonce, s.reply, if (ok) "Attached"
-        else if (s.physical and nonce != s.reply.nonce and s.ready == s.stamp and not(s.expired)) "Waiting"
-        else "Refused", absent),
+      last' = event("read", nonce, s.reply,
+        if (s.physical) physicalResult else if (logicalAttach) "Attached" else "Refused", absent),
     }
   }
 
@@ -265,8 +277,36 @@ module owner {
     renameOpen, readProcess, retireProcess,
   }
 
+  // Check both directions of the observation table independently of read and
+  // bound. A valid disk identity need not match the current service selection.
+  val physicalReadSafe = {
+    val disk = s.readyBytes
+    val client = s.frozen
+    val liveLock = not(s.expired) and s.stamp.owner != 0 and client.stamp.lock == s.stamp.lock
+    val eligible = disk != empty and disk.lock == client.stamp.lock
+    val sameClient = client.nonce != 0 and client.chain and client.materialized and client.live
+      and client.stamp.owner == disk.owner and client.stamp.epoch == disk.epoch
+      and client.stamp.lock == disk.lock and client.stamp.profile == disk.profile
+      and client.stamp.generation == disk.generation and disk.generation != 0
+    val exact = s.reply == client and client.nonce == last.arg
+    val reading = s.physical and last.op == "read"
+    and {
+      (last.result == "Waiting") ==
+        (reading and liveLock and (not(eligible) or (sameClient and client.nonce != last.arg))),
+      reading implies (s.reply != absent and s.reply == last.input
+        and ((last.result == "Refused") == (not(liveLock) or (eligible and not(sameClient))))
+        and ((last.result == "Attached") == (liveLock and eligible and sameClient and exact))),
+    }
+  }
+
   val safe = and {
     s.physical and s.ready != empty implies s.readyBytes == s.ready,
+    s.physical and s.reply != absent implies s.reply == s.frozen,
+    s.physical and last.op == "lock" and last.result == "Elected" implies
+      (s.ready == empty and s.readyBytes == empty and s.processBytes == absent and not(s.decoded) and s.reply == absent),
+    s.physical and last.op == "lock" and last.result == "Refused" implies
+      (s.stamp.owner == 0 and s.stamp.epoch < 2 and s.readyBytes != empty and s.readyBytes.lock != s.stamp.lock),
+    physicalReadSafe,
     s.decoded implies (s.physical and s.processBytes != absent),
     s.processBytes != absent implies (s.physical and s.wire == absent and s.claimed == absent),
     s.ack != absent implies (s.physical and bound(s.ack, s.stamp, false)),
@@ -278,8 +318,14 @@ module owner {
       and s.pending.stamp.challenge == 1 and s.stamp.challenge == 2),
     s.accepted == absent or (s.hostAttached and s.accepting and bound(s.accepted, s.stamp, false)),
     last.result == "Replied" implies (s.accepted == absent and s.reply == last.input and last.echoed == last.input),
-    last.result == "Attached" implies (last.input == s.frozen and last.input.nonce == last.arg
-      and s.ready == s.stamp and bound(last.input, s.ready, s.expired)),
+    last.result == "Attached" implies (last.op == "read" and last.input == s.frozen and last.input.nonce == last.arg),
+    last.result == "Attached" and not(s.physical) implies
+      (s.ready == s.stamp and bound(last.input, s.ready, s.expired)),
+    last.result == "Attached" and s.physical implies
+      (s.reply == last.input and s.stamp.owner != 0 and not(s.expired)
+        and s.readyBytes != empty and s.readyBytes.lock == s.stamp.lock
+        and bound(last.input, s.readyBytes, s.expired)
+        and s.readyBytes.owner == s.stamp.owner and s.readyBytes.epoch == s.stamp.epoch),
     last.called implies (last.op == "deliver" and s.hostAttached and s.accepting
       and s.pending == absent and bound(last.input, s.stamp, s.expired)),
     last.result == "Delivered" implies (last.called and last.arg == 1 and s.accepted == last.input),
@@ -404,4 +450,148 @@ module owner {
     .then(hostAttach(true)).then(publish(2, true)).then(submit(0)).then(physicalClaim)
     .expect(safe and last.result == "Refused" and last.arg == 2 and s.claimed == absent)
 
+  pure val priorReady: Stamp = { owner: 1, epoch: 1, lock: 1, generation: 1, profile: 1, challenge: 1 }
+  pure val priorRequest: Request = { stamp: priorReady, nonce: 1, chain: true, materialized: true, live: true }
+
+  action physicalReplied = physicalDelivered.then(takeAck).then(publishAck(true))
+    .expect(safe and last.result == "Replied" and s.reply == s.frozen
+      and s.readyBytes == s.stamp and s.readyBytes.challenge == 2 and s.frozen.stamp.challenge == 1)
+
+  run physical_election_fault_run = physicalRequested.then(cut("crash"))
+    .expect(safe and s.ready == empty and s.readyBytes == priorReady
+      and s.frozen == priorRequest and s.wire == priorRequest and s.submittedAt == 1)
+    .then(acquire(2)).expect(safe and last.result == "Elected" and s.stamp.epoch == 2
+      and s.readyBytes == empty and s.frozen == priorRequest and s.wire == priorRequest and s.submittedAt == 1)
+    .then(hostAttach(true)).expect(safe and s.readyBytes == empty
+      and s.frozen == priorRequest and s.wire == priorRequest and s.submittedAt == 1)
+    .then(publish(2, false)).expect(safe and last.result == "Refused" and s.fault and not(s.accepting)
+      and s.ready == empty and s.readyBytes == empty and s.accepted == absent and not(last.called)
+      and s.frozen == priorRequest and s.wire == priorRequest and s.submittedAt == 1)
+
+  run physical_election_publish_run = physicalOpened.then(cut("crash"))
+    .expect(safe and s.ready == empty and s.readyBytes == priorReady and s.frozen == priorRequest
+      and s.wire == absent and s.submittedAt == 0)
+    .then(acquire(2)).expect(safe and last.result == "Elected" and s.stamp.epoch == 2
+      and s.readyBytes == empty and s.wire == absent and s.frozen == priorRequest)
+    .then(hostAttach(true)).then(publish(2, true))
+    .expect(safe and last.result == "Ready" and s.readyBytes == s.stamp and s.readyBytes.epoch == 2
+      and s.frozen == priorRequest and s.wire == absent)
+    .then(submit(0)).expect(safe and s.wire == s.frozen and s.submittedAt == 2)
+    .then(renameOpen).expect(safe and last.result == "Renamed" and last.arg == 2
+      and s.wire == absent and s.processBytes == s.frozen and not(s.decoded) and not(last.called))
+    .then(readProcess).expect(safe and last.result == "Read" and last.arg == 2
+      and s.processBytes == s.frozen and s.decoded and not(last.called))
+    .then(retireProcess).expect(safe and last.result == "Refused" and last.arg == 2 and last.input == s.frozen
+      and s.processBytes == absent and s.claimed == absent and not(last.called))
+    .then(deliver(true)).expect(safe and last.result == "Refused" and not(last.called))
+
+  run physical_election_preserve_run = physicalReplied
+    .then(acquire(2)).expect(safe and last.result == "Held" and s.readyBytes == s.frozen.stamp.with("challenge", 2)
+      and s.reply == s.frozen and s.stamp.owner == 1 and s.stamp.epoch == 1)
+    .then(probeLock(2)).expect(safe and last.result == "Contended"
+      and s.readyBytes == s.frozen.stamp.with("challenge", 2) and s.reply == s.frozen)
+    .then(cut("crash")).expect(safe and s.ready == empty
+      and s.readyBytes == s.frozen.stamp.with("challenge", 2) and s.reply == s.frozen)
+    .then(acquire(2)).expect(safe and last.result == "Elected" and s.stamp.owner == 2 and s.stamp.epoch == 2
+      and s.readyBytes == empty and s.reply == absent)
+    .then(hostAttach(true)).then(publish(2, true))
+    .expect(safe and last.result == "Ready" and s.readyBytes == s.stamp)
+    .then(cut("crash")).expect(safe and s.stamp.owner == 0 and s.readyBytes.owner == 2 and s.readyBytes.epoch == 2)
+    .then(acquire(1)).expect(safe and last.result == "HistoryLimit" and s.stamp.owner == 0
+      and s.stamp.epoch == 2 and s.readyBytes == s.stamp.with("owner", 2) and s.reply == absent)
+    .then(probeLock(1)).expect(safe and last.result == "Acquired" and s.stamp.owner == 0
+      and s.stamp.epoch == 2 and s.readyBytes == s.stamp.with("owner", 2) and s.reply == absent)
+
+  run physical_read_current_run = physicalReplied.then(changeSelection(1))
+    .expect(safe and s.readyBytes == s.frozen.stamp.with("challenge", 2))
+    .then(read(2)).expect(safe and last.result == "Waiting" and s.reply == s.frozen and not(last.called))
+    .then(read(1)).expect(safe and last.result == "Attached" and s.reply == s.frozen and not(last.called))
+    .then(deliver(true)).expect(safe and last.result == "Refused" and not(last.called) and s.reply == s.frozen)
+
+  run physical_read_switch_run = physicalReplied.then(changeSelection(2))
+    .expect(safe and s.ready == empty and s.readyBytes == s.frozen.stamp.with("challenge", 2) and s.reply == s.frozen)
+    .then(publish(1, true)).expect(safe and last.result == "Ready" and s.readyBytes == s.stamp
+      and s.readyBytes.profile == 2 and s.readyBytes.generation == 2 and s.reply == s.frozen)
+    .then(read(2)).expect(safe and last.result == "Refused" and s.reply == s.frozen and not(last.called))
+    .then(read(1)).expect(safe and last.result == "Refused" and s.reply == s.frozen and not(last.called))
+
+  run physical_read_return_run = physicalReplied.then(changeSelection(2)).then(changeSelection(1)).then(publish(1, true))
+    .expect(safe and last.result == "Ready" and s.readyBytes.generation == 3 and s.frozen.stamp.generation == 1
+      and s.readyBytes.profile == s.frozen.stamp.profile and s.readyBytes.epoch == s.frozen.stamp.epoch)
+    .then(read(2)).expect(safe and last.result == "Refused" and s.reply == s.frozen)
+    .then(read(1)).expect(safe and last.result == "Refused" and s.reply == s.frozen)
+
+  run physical_read_expired_run = physicalReplied.then(cut("expire"))
+    .expect(safe and s.expired and s.readyBytes == s.frozen.stamp.with("challenge", 2) and s.reply == s.frozen)
+    .then(read(2)).expect(safe and last.result == "Refused" and s.reply == s.frozen)
+    .then(read(1)).expect(safe and last.result == "Refused" and s.reply == s.frozen)
+
+  // Expected complete images on both sides of the pin-refusal fence.
+  pure val priorPinState = initial(true).with("stamp", priorReady.with("owner", 0).with("lock", 2))
+    .with("accepting", false).with("readyBytes", priorReady)
+  pure val priorRecordsState = priorPinState.with("stamp", priorPinState.stamp.with("challenge", 2))
+    .with("readyBytes", priorReady.with("challenge", 2)).with("frozen", priorRequest)
+    .with("reply", priorRequest).with("wire", priorRequest).with("submittedAt", 1)
+
+  run physical_prior_pin_run = physicalInit.then(acquire(1)).then(hostAttach(true)).then(publish(1, true))
+    .then(cut("replaceLock")).expect(safe and s == priorPinState)
+    .then(acquire(2)).expect(safe and last == event("lock", 2, absent, "Refused", absent) and s == priorPinState)
+    .then(probeLock(2)).expect(safe and last.result == "Acquired" and s == priorPinState)
+    .then(acquire(2)).expect(safe and last == event("lock", 2, absent, "Refused", absent) and s == priorPinState)
+
+  run physical_prior_records_run = physicalReplied.then(submit(0)).then(cut("replaceLock"))
+    .expect(safe and s == priorRecordsState)
+    .then(acquire(2)).expect(safe and last == event("lock", 2, absent, "Refused", absent) and s == priorRecordsState)
+    .then(read(2)).expect(safe and last == event("read", 2, priorRequest, "Refused", absent) and s == priorRecordsState)
+    .then(read(1)).expect(safe and last == event("read", 1, priorRequest, "Refused", absent) and s == priorRecordsState)
+
+  run physical_prior_missing_run = physicalRequested.then(cut("stop")).then(shutdown(true))
+    .expect(safe and s.retired and s.readyBytes == empty and s.wire == s.frozen and s.submittedAt == 1)
+    .then(cut("replaceLock")).expect(safe and s.stamp.owner == 0 and s.stamp.lock == 2
+      and s.readyBytes == empty and s.frozen.stamp.lock == 1 and s.wire == s.frozen)
+    .then(acquire(2)).expect(safe and last.result == "Elected" and s.stamp.owner == 2 and s.stamp.epoch == 2
+      and s.stamp.lock == 2 and s.readyBytes == empty and s.wire == s.frozen and s.submittedAt == 1)
+    .then(hostAttach(true)).then(publish(2, true))
+    .expect(safe and last.result == "Ready" and s.readyBytes.lock == 2 and s.wire == s.frozen)
+    .then(renameOpen).expect(safe and last.result == "Renamed" and last.arg == 1
+      and s.wire == absent and s.processBytes == s.frozen and not(s.decoded) and not(last.called))
+    .then(readProcess).expect(safe and last.result == "Read" and last.arg == 1
+      and s.processBytes == s.frozen and s.decoded and not(last.called))
+    .then(retireProcess).expect(safe and last.result == "Refused" and last.arg == 1 and last.input == s.frozen
+      and s.processBytes == absent and s.claimed == absent and not(last.called))
+    .then(deliver(true)).expect(safe and last.result == "Refused" and not(last.called))
+
+  run physical_read_unpublished_run = physicalReplied.then(changeSelection(2))
+    .expect(safe and s.ready == empty and s.stamp.profile == 2
+      and s.readyBytes == s.frozen.stamp.with("challenge", 2) and s.reply == s.frozen)
+    .then(read(2)).expect(safe and last.result == "Waiting" and s.reply == s.frozen)
+    .then(read(1)).expect(safe and last.result == "Attached" and s.reply == s.frozen)
+
+  run physical_read_stop_run = physicalReplied.then(cut("stop")).then(probeLock(2))
+    .expect(safe and last.result == "Contended" and not(s.accepting) and s.ready == empty
+      and s.readyBytes == s.frozen.stamp.with("challenge", 2) and s.reply == s.frozen)
+    .then(read(2)).expect(safe and last.result == "Waiting" and s.reply == s.frozen)
+    .then(read(1)).expect(safe and last.result == "Attached" and s.reply == s.frozen)
+
+  run physical_read_retired_run = physicalReplied.then(cut("stop")).then(shutdown(true))
+    .expect(safe and last.result == "Retired" and s.retired and s.readyBytes == empty and s.reply == s.frozen)
+    .then(probeLock(2)).expect(safe and last.result == "Contended" and s.readyBytes == empty)
+    .then(read(2)).expect(safe and last.result == "Waiting" and s.reply == s.frozen)
+    .then(read(1)).expect(safe and last.result == "Waiting" and s.reply == s.frozen)
+    .then(cut("expire")).then(read(2)).expect(safe and last.result == "Refused" and s.reply == s.frozen)
+    .then(read(1)).expect(safe and last.result == "Refused" and s.reply == s.frozen)
+
+  run physical_read_retire_fault_run = physicalReplied.then(cut("stop")).then(shutdown(false))
+    .expect(safe and last.result == "Fault" and s.fault and not(s.retired) and s.ready == empty
+      and s.readyBytes == s.frozen.stamp.with("challenge", 2) and s.reply == s.frozen)
+    .then(probeLock(2)).expect(safe and last.result == "Contended")
+    .then(read(2)).expect(safe and last.result == "Waiting" and s.reply == s.frozen)
+    .then(read(1)).expect(safe and last.result == "Attached" and s.reply == s.frozen)
+
+  run physical_read_dead_run = physicalReplied.then(cut("crash")).then(probeLock(2))
+    .expect(safe and last.result == "Acquired" and s.stamp.owner == 0 and s.ready == empty
+      and s.readyBytes == s.frozen.stamp.with("challenge", 2) and s.readyBytes.lock == s.stamp.lock
+      and s.reply == s.frozen)
+    .then(read(2)).expect(safe and last.result == "Refused" and s.reply == s.frozen)
+    .then(read(1)).expect(safe and last.result == "Refused" and s.reply == s.frozen)
 }
