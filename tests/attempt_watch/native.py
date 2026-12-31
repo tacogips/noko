@@ -194,13 +194,16 @@ class Case:
                         require(part, "truncated driver cut")
                         frame += part
                     fields = frame.strip().split()
-                    require(fields[1:4] == [point.encode(), operation.encode(), str(occurrence).encode()],
+                    # cut_exchange emits ready, pid, point, op, occurrence, attempt, revision.
+                    require(len(fields) == 7 and fields[:2] == [b"ready", str(proc.pid).encode()]
+                            and fields[2:5] == [point.encode(), operation.encode(), str(occurrence).encode()]
+                            and all(field.isdigit() for field in fields[5:]) and frame.endswith(b"\n"),
                             "unexpected driver cut")
                     if before_reply is not None:
                         before_reply()
                     action = b"go" if resume or clock is not None else b"die"
                     row = b"- - 1 0" if clock is None else f"{clock} {clock} 1 0".encode()
-                    reply = action + b" " + b" ".join(fields[1:4]) + b" " + row
+                    reply = action + b" " + b" ".join(fields[2:5]) + b" " + row
                     os.write(write_end, reply.ljust(127) + b"\n")
                     rc, view = self.finish(proc, point)
                     if action == b"die":
