@@ -6,6 +6,8 @@ import "core:mem"
 import "core:strings"
 import "core:unicode"
 
+import markdown "markdown"
+
 COLUMNS :: 80
 @(private)
 BREAK_WINDOW :: 20 // a space this close to the end is where a line is cut
@@ -32,14 +34,14 @@ emit :: proc(out: []string, count: int, line: string) -> int {
 
 // The lines of one segment without a line break.
 @(private)
-cut_segment :: proc(segment: string, out: []string, count: int) -> int {
+cut_segment :: proc(segment: string, out: []string, count: int, literal := false) -> int {
 	n := count
 	start, column := 0, 0
 	space, space_column := -1, 0
 	for r, i in segment {
 		w := columns_of(r)
 		if w > 0 && column + w > COLUMNS && i > start {
-			if r == ' ' {
+			if !literal && r == ' ' {
 				n = emit(out, n, segment[start:i])
 				start, column, space = i + 1, 0, -1
 				continue
@@ -54,7 +56,7 @@ cut_segment :: proc(segment: string, out: []string, count: int) -> int {
 			}
 			space = -1
 		}
-		if r == ' ' {space, space_column = i, column}
+		if !literal && r == ' ' {space, space_column = i, column}
 		column += w
 	}
 	// An empty segment is still a line.
@@ -83,4 +85,46 @@ wrap :: proc(text: string, a: mem.Allocator) -> ([]string, bool) {
 	if err != nil {return nil, false}
 	cut_lines(text, lines)
 	return lines, true
+}
+
+// Reuses the plain wrap and never drops a byte at a code row boundary.
+// dst and rows belong to the snapshot allocator. Text only shrinks during
+// scanning, so each remaining source segment fits in the remaining storage.
+@(private)
+cut_markdown :: proc(text: string, dst: []u8, out: []string, styles: []markdown.Style) -> (count: int) {
+	if text == "" {return 0}
+	rest := text[:len(text) - 1] if text[len(text) - 1] == '\n' else text
+	fence: markdown.Fence
+	used := 0
+	for {
+		end := strings.index_byte(rest, '\n')
+		segment := rest if end < 0 else rest[:end]
+		if len(segment) > 0 && segment[len(segment) - 1] == '\r' {segment = segment[:len(segment) - 1]}
+		if line, style, show := markdown.scan(&fence, segment, dst[used:]); show {
+			used += len(line)
+			next := cut_segment(line, out, count, style.block == .Code)
+			if len(styles) > 0 {
+				styles[count] = style
+				style.marker_n, style.bullet = 0, false
+				for i in count + 1 ..< next {styles[i] = style}
+			}
+			count = next
+		}
+		if end < 0 {return}
+		rest = rest[end + 1:]
+	}
+}
+
+// Rows borrow the rendered bytes, which are also owned by the draft arena.
+@(private)
+wrap_markdown :: proc(text: string, a: mem.Allocator) -> ([]string, []markdown.Style, bool) {
+	dst, derr := make([]u8, len(text), a)
+	if derr != nil {return nil, nil, false}
+	count := cut_markdown(text, dst, nil, nil)
+	lines, lerr := make([]string, count, a)
+	if lerr != nil {return nil, nil, false}
+	styles, serr := make([]markdown.Style, count, a)
+	if serr != nil {return nil, nil, false}
+	cut_markdown(text, dst, lines, styles)
+	return lines, styles, true
 }

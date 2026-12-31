@@ -11,6 +11,7 @@ import runhome "../../runhome"
 import runhost "../../runhost"
 import runs_screen "../runs"
 import rundecide "decide"
+import markdown "markdown"
 import runtrace "trace"
 import ui "../../../vendor/emaki/odin/gekko/ui"
 import window "../../../vendor/emaki/odin/gekko/window"
@@ -71,6 +72,10 @@ Screen_State :: struct {
 	tab:                         Tab,
 	focus:                       Focus,
 	follow:                      rundecide.Follow,
+	output_selected:             bool, // a selection that requires a follow request
+	output_request, output_ticket: u64, // most recent follow dispatch
+	blocked_revision:            u64, // output suppressed after a failed read
+	pane_key:                    Output_Key,
 }
 
 @(private)
@@ -397,16 +402,59 @@ draw_step_row :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, a
 pane_message :: proc(s: ^Screen_State, v: ^appshell.View, data: ^Data) -> string {
 	NONE :: "Select a step to see its output."
 	if attempt_at(s, v, data, s.attempt) < 0 {return NONE}
-	if data.attempt != s.attempt {return "Loading output…"}
+	if !output_current(s, v, data) {return "Loading output…"}
 	switch data.output {
 	case .None: return NONE
 	case .Pending: return "This step has not finished."
 	case .Not_Stored: return "The output of this step is not stored."
 	case .Damaged: return "The stored output does not match the run and is not shown."
 	case .Unreadable: return "The output cannot be read."
+	case .Withheld: return "The output could not be safely redacted and is not shown."
 	case .Shown: return ""
 	}
 	return NONE
+}
+
+@(private)
+output_current :: proc(s: ^Screen_State, v: ^appshell.View, data: ^Data) -> bool {
+	if data.run != s.run || data.attempt != s.attempt || appshell.view_problem(v) != "" ||
+	   (s.blocked_revision != 0 && s.blocked_revision == appshell.view_revision(v, ID)) {
+		return false
+	}
+	// The matching key and receipt are required independently of the action ticket.
+	// The ticket keeps an earlier publication of the same key behind a newer request.
+	return !s.output_selected ||
+	       (s.output_ticket != 0 && s.output_request == current_key(s) && data.output_ticket == s.output_ticket)
+}
+
+@(private)
+draw_output_line :: proc(f: ^appshell.Frame, theme: ^appshell.Theme, r: ui.Rect, text: string, style: markdown.Style) {
+	x, baseline := r.left + 16, r.top + 13
+	font := appshell.Style.Small
+	switch style.block {
+	case .Plain:
+	case .Heading:
+		font, baseline = .Strong, r.top + 14
+	case .List:
+		x += f32(style.indent) * 4
+		marker_width := f32(14)
+		// Reserve the same gutter on ordered continuations as on the first row.
+		if style.marker_columns > 0 {marker_width = 8 + f32(style.marker_columns) * 7}
+		if style.bullet {
+			appshell.frame_label(f, "•", .Small, x, baseline, min(marker_width, r.left + r.width - 16 - x), theme.ink)
+		} else if style.marker_n > 0 {
+			marker := style.marker
+			appshell.frame_label(f, string(marker[:style.marker_n]), .Small, x, baseline, min(marker_width, r.left + r.width - 16 - x), theme.ink)
+		}
+		x += marker_width
+	case .Quote:
+		appshell.frame_rect(f, {x, r.top + 1, min(2, r.width - 32), LINE - 2}, theme.ink_muted)
+		x += 10
+	case .Code:
+		appshell.frame_rect(f, {x, r.top, r.width - 32, LINE}, theme.subtle)
+		x += 6
+	}
+	appshell.frame_label(f, text, font, x, baseline, r.left + r.width - 16 - x, theme.ink)
 }
 
 @(private)
@@ -426,6 +474,10 @@ draw_pane :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, data:
 		appshell.frame_label(f, message, .Body, pane.left + 16, pane.top + 46, pane.width - 32, theme.ink_secondary)
 		return
 	}
+	if data.output_key != s.pane_key {
+		s.pane_key = data.output_key
+		s.output = {}
+	}
 	area := lines_area(v)
 	if !appshell.frame_push_clip(f, area) {return}
 	defer appshell.frame_pop_clip(f)
@@ -433,7 +485,9 @@ draw_pane :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, data:
 	for i in first ..< end {
 		visit(s)
 		r := appshell.list_row(&s.output, area, LINE, i)
-		appshell.frame_label(f, data.lines[i], .Small, r.left + 16, r.top + 13, r.width - 32, theme.ink)
+		style: markdown.Style
+		if i < len(data.styles) {style = data.styles[i]}
+		draw_output_line(f, theme, r, data.lines[i], style)
 	}
 }
 
@@ -533,6 +587,7 @@ pump :: proc(s: ^Screen_State, v: ^appshell.View) {
 	if !due {return}
 	if ticket, ok := appshell.view_post(v, VERB_SHOW, key); ok {
 		rundecide.follow_posted(&s.follow, ticket)
+		s.output_request, s.output_ticket = key, ticket
 	}
 }
 
@@ -547,6 +602,7 @@ follow_selection :: proc(s: ^Screen_State, v: ^appshell.View) {
 select_run :: proc(s: ^Screen_State, number: u64) -> bool {
 	if number == s.run {return false}
 	s.run, s.attempt = number, 0
+	s.output_selected = false
 	s.steps, s.events, s.output = {}, {}, {}
 	return true
 }
@@ -555,6 +611,7 @@ select_run :: proc(s: ^Screen_State, number: u64) -> bool {
 select_attempt :: proc(s: ^Screen_State, attempt: u64) -> bool {
 	if attempt == s.attempt {return false}
 	s.attempt = attempt
+	s.output_selected = true
 	s.output = {}
 	return true
 }
@@ -656,6 +713,7 @@ scrolled :: proc(s: ^Screen_State, v: ^appshell.View, e: appshell.Event) -> bool
 	if ui.rect_contains(steps_area(v), e.point) {
 		return appshell.list_scroll(&s.steps, steps_area(v), len(data.attempts), STEP_ROW, e)
 	}
+	if !output_current(s, v, data) {return false}
 	return appshell.list_scroll(&s.output, lines_area(v), len(data.lines), LINE, e)
 }
 
@@ -671,6 +729,7 @@ screen_event :: proc(state: rawptr, v: ^appshell.View, e: appshell.Event) -> boo
 		return key_down(s, v, e)
 	case .Data:
 		// A change of health alone also sends Data.
+		if appshell.view_problem(v) != "" {s.blocked_revision = appshell.view_revision(v, ID)}
 		_, has_snapshot := timeline_of(v)
 		rundecide.follow_data(&s.follow, has_snapshot)
 		pump(s, v)

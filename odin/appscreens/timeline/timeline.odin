@@ -10,6 +10,7 @@ import runhost "../../runhost"
 import rs "../../runstate"
 import runstore "../../runstore"
 import runtrace "trace"
+import markdown "markdown"
 
 // Test only. Empty in every shipped build.
 MUTANT :: #config(TIMELINE_SCREEN_MUTANT, "")
@@ -60,6 +61,7 @@ Output_State :: enum u8 {
 	Shown,
 	Damaged, // size, digest, mode or encoding is wrong
 	Unreadable,
+	Withheld, // the verified bytes could not be safely redacted
 }
 
 Event_Line :: struct {
@@ -89,6 +91,9 @@ Data :: struct {
 	events:   []Event_Line, // lifetime: snapshot arena; oldest first
 	output:   Output_State,
 	lines:    []string, // lifetime: snapshot arena; Shown: wrapped output
+	styles:   []markdown.Style, // parallel to lines, owned by the snapshot
+	output_ticket: u64, // action observed by the reader when it published
+	output_key: Output_Key, // full identity of this output observation
 }
 
 File_State :: enum u8 {
