@@ -396,3 +396,55 @@ At `42b45e8c4`, the integrated safety scan found no issues across 3,798
 files, all seven safety controls passed, and the check-mode audit covered
 1,587 commands (`safety63a.log`, `modes63a.log`). The complete pre-merge
 test and installed acceptance remain open.
+
+## Notification reads, browser checks and release orchestration on 2027-01-01
+
+The notification read fixture held each result after acceptance by the
+private helper. At `d528a29d1` with the previous host, withdrawal still
+returned the list (`apred1.log`). At `1010aefc5`, list and settings both
+honoured withdrawal, generation change with equal rights, a new enrolled
+pin and cancellation. Both unchanged grants returned their exact result,
+including an OS denial for settings. The signed fixture, earlier cases
+and three memory modes passed in `apgreen1.log` and `apextra1.log`.
+`apmut2.log` records the six forbidden results with only the release
+check removed and the three existing mutation failures.
+
+At `724e479cd` the complete CLI fixture first stopped before the read
+barrier on a volume with a group-writable ancestor (`apcli64.log`).
+The same executable and helper bytes passed signature verification at
+both locations. With that volume in the private HOME chain, the host
+refused permission. With a private local HOME and the helper on that
+volume it returned unavailable. Only the pair on the private local
+filesystem reached settings (`apreloc64.log`). All ten read cases,
+ordinary notifications and dismissal withdrawal passed there, and the
+CLI mutant exposed the same six forbidden results (`apclicases64.log`,
+`apmutcli64.log`). No device permission was requested. Keep the existing
+ancestry checks and use a suitable private build root for these tests.
+
+The browser launch gate is now a dependency of test. Its task and
+release reachability passed seven negative controls (`bagwire1.log`).
+Earlier arm64 observations covered 24 selected native tests, the replay,
+ten compiled mutations and a relocated CLI. The formal inputs and logs
+were reused (`bagob1.log`, `ba-replay1.log`, `bagroll1.log`).
+The Apple import check identified two existing test sources on the
+production path. Test-only headers removed just those two files from
+both Darwin production lists. The two test lists containing them are
+unchanged. At `724e479cd` the Apple dependency check, four spec tests,
+eight gate controls, seven affected browser tests and six relocated CLI
+scenarios passed (`ideps64ap4.log`, `spec64a.log`, `bagunit64.log`,
+`bagpkg64.log`, `bagcli64.log`). These staged runs leave the complete
+gate, release evidence and authenticated reader journey open.
+
+The command grammar passed 21 tests at `7cd8c563a`. The independent
+review of the release engine found unchecked final record bytes, lost
+mount uncertainty and an inconsistent cleanup failure. At `873c747cf`
+all 19 native package tests passed after repairs (`imeng5.log`).
+The unmerged file and tree readers rejected macOS-created provenance
+in their positive fixtures. The [metadata contract](desktop-image-metadata.md)
+defines the independent creation evidence required to fix those failures.
+Concrete observations, launcher, signing, image creation and distribution
+remain open.
+
+At `13e912469` the integrated safety check reported zero findings in
+3,812 files. The mode check passed 1,588 compile commands
+(`safety64b.log`, `modes64b.log`). Full integration is pending.
