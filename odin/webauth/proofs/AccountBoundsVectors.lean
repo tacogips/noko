@@ -2631,48 +2631,39 @@ private def headMatches (reason decimalLength : String) (body : Nat)
 #guard stageAuthFrame 0 0 0 0 == (some 0) &&
   decide (0 ≤ authBodyLimit) == true
 -- frame.headShort
-#guard let head := authHeadBytes (asciiBytes "OK") (asciiBytes "2")
-    true none false
+#guard let head := authHeadBytes (asciiBytes "OK") (asciiBytes "2") true none false
   head == 200 && stageAuthFrame 1024 199 head 2 == none &&
     decide (2 ≤ authBodyLimit) == true
 -- frame.exact
-#guard let head := authHeadBytes (asciiBytes "OK") (asciiBytes "2")
-    true none false
+#guard let head := authHeadBytes (asciiBytes "OK") (asciiBytes "2") true none false
   head == 200 && stageAuthFrame 1024 202 head 2 == (some 202) &&
     decide (2 ≤ authBodyLimit) == true
 -- frame.oneShort
-#guard let head := authHeadBytes (asciiBytes "OK") (asciiBytes "2")
-    true none false
+#guard let head := authHeadBytes (asciiBytes "OK") (asciiBytes "2") true none false
   head == 200 && stageAuthFrame 1024 201 head 2 == none &&
     decide (2 ≤ authBodyLimit) == true
 -- frame.reserveSmall
-#guard let head := authHeadBytes (asciiBytes "OK") (asciiBytes "2")
-    true none false
+#guard let head := authHeadBytes (asciiBytes "OK") (asciiBytes "2") true none false
   head == 200 && stageAuthFrame 514 514 head 2 == (some 202) &&
     decide (2 ≤ authBodyLimit) == true
 -- frame.reserveMax
-#guard let head := authHeadBytes (asciiBytes "RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR") (asciiBytes "131072")
-    true (some (cookieValueBytes false true)) true
+#guard let head := authHeadBytes (asciiBytes "RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR") (asciiBytes "131072") true (some (cookieValueBytes false true)) true
   head == 442 && stageAuthFrame 131584 131584 head 131072 == (some 131514) &&
     authBodyLimit == 131072
 -- frame.reserveExact
-#guard let head := authHeadBytes (asciiBytes "RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR") (asciiBytes "131072")
-    true (some (cookieValueBytes false true)) true
+#guard let head := authHeadBytes (asciiBytes "RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR") (asciiBytes "131072") true (some (cookieValueBytes false true)) true
   head == 442 && stageAuthFrame 131584 131514 head 131072 == (some 131514) &&
     decide (131072 ≤ authBodyLimit) == true
 -- frame.reserveOneShort
-#guard let head := authHeadBytes (asciiBytes "RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR") (asciiBytes "131072")
-    true (some (cookieValueBytes false true)) true
+#guard let head := authHeadBytes (asciiBytes "RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR") (asciiBytes "131072") true (some (cookieValueBytes false true)) true
   head == 442 && stageAuthFrame 131584 131513 head 131072 == none &&
     decide (131072 ≤ authBodyLimit) == true
 -- frame.machineOneShort
-#guard let head := authHeadBytes (asciiBytes "RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR") (asciiBytes "131072")
-    true (some (cookieValueBytes false true)) true
+#guard let head := authHeadBytes (asciiBytes "RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR") (asciiBytes "131072") true (some (cookieValueBytes false true)) true
   head == 442 && stageAuthFrame 131583 131584 head 131072 == none &&
     decide (131072 ≤ authBodyLimit) == true
 -- frame.bodyPolicyOneOver
-#guard let head := authHeadBytes (asciiBytes "OK") (asciiBytes "131073")
-    true none false
+#guard let head := authHeadBytes (asciiBytes "OK") (asciiBytes "131073") true none false
   head == 205 && stageAuthFrame 131585 131278 head 131073 == (some 131278) &&
     decide (131073 ≤ authBodyLimit) == false
 -- frame.headAtReserve
