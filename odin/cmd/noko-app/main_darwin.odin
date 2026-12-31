@@ -28,7 +28,6 @@ main :: proc() {
 run :: proc(args: []string) -> int {
 	if len(args) == 1 && args[0] == "--help" {
 		fmt.println(USAGE)
-		fmt.println("In Workflows, choose Author to draft a source or revise an editable copy. See docs/native-authoring.md.")
 		return 0
 	}
 	if len(args) != 0 {

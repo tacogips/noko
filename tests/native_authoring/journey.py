@@ -158,11 +158,13 @@ class Fixture:
         self.exe.with_suffix(".cfg").write_text(json.dumps(
             {"scenario": scenario, "answer_file": str(self.answer_file)}), encoding="utf-8")
 
-    def starts(self):
+    def observations(self):
         if not self.log.exists():
             return []
-        lines = self.log.read_bytes().split(b"\n")[:-1]
-        return [record for line in lines if "argv" in (record := json.loads(line))]
+        return [json.loads(line) for line in self.log.read_bytes().split(b"\n")[:-1]]
+
+    def starts(self):
+        return [record for record in self.observations() if "argv" in record]
 
     def custody_released(self):
         with self.lock.open("rb") as handle:
@@ -213,6 +215,7 @@ def check(fixture):
         argv = starts[0]["argv"]
         assert argv[argv.index("--model") + 1] == "fixture-two"
         assert argv[argv.index("--permission-mode") + 1] == "plan"
+        assert any("Describe synthetic changelog" in item.get("stdin", "") for item in f.observations())
         app.click("edit", SOURCE)
         app.state("ready")
         app.click("save")
@@ -230,6 +233,7 @@ def check(fixture):
         app.click("save")
         assert app.click("inspect")["inspected"]
         right_record = f.copy.read_bytes()
+        assert any("Choices: left and right." in item.get("stdin", "") for item in f.observations())
         assert f.source.read_text() == SOURCE
 
     with f.session("stale-preview") as app:
@@ -296,7 +300,7 @@ def check(fixture):
         assert len(f.starts()) == count + 1 and f.copy.read_bytes() == winner
     assert f.source.read_text() == SOURCE
     assert list((f.home / ".noko/nokoapp/drafts").iterdir()) == []
-    assert not (f.home / ".noko/nokoapp/runs").exists()
+    assert not any(path.is_dir() for path in f.home.rglob("runs"))
     print(json.dumps({"source": "native-demo", "starts": len(f.starts()),
                       "source_bytes": f.source.stat().st_size, "copy_bytes": f.copy.stat().st_size,
                       "durable_winner_unchanged": True}), flush=True)
