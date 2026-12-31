@@ -48,4 +48,3 @@ register_facts :: proc(owner: ^catalog.Owner, id: string, overwrite: bool) -> (f
 	}
 	return {}, {}, derr
 }
-

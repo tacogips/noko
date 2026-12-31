@@ -157,7 +157,7 @@ desktop_controls_build :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell
 	row, selected := desktop_selected(s, data)
 	current := c.key == d.key && c.stamp == catalog_view_stamp(v) && c.key.stamp == c.stamp
 	free := c.ticket == 0 && !c.modal
-	available := free && (current && d.state != .Indeterminate || !current)
+	available := free && !d.unresolved
 	heading := "Choose a workflow or preview a file."
 	if selected {
 		buf: [180]u8

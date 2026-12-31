@@ -449,6 +449,10 @@ desktop_read :: proc(s: ^Source_State) {
 		d.view.launch = observed
 		d.view.timeline = appmodel.Default_Run{d.run}
 		d.view.run_stamp = stamp
+		if d.view.kind == .None && d.view.key.stamp == stamp && d.view.key.verb == u8(Desktop_Verb.Authorize) {
+			d.view.state = observed
+			d.view.message = "Matching run journal confirmed."
+		}
 		s.reader.dirty = true
 	}
 }
