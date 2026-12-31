@@ -576,18 +576,56 @@ def read_and_local(j):
               "--related-grant", "digest.no-digest-output@xr")
     source = {"operation": "no-digest-output",
               "upstream": [{"output": {"payload": {"persisted": True, "maxFetchedPostId": "42"}}}]}
-    selected, = outcome(j.invoke(*digest, data=source), 0, "Complete")
+
+    collect = ("collect", "--account", "xr", "--grant", "collect", "--select", "payload")
+    empty = {"version": "1", "context": {"n": 1}, "options": LOOKUP_OPTIONS | {"ids": []}}
+
+    # Command-line grants and the provider login do not supply local authority.
+    for args, data in ((digest, source), (collect, empty)):
+        assert outcome(j.invoke(*args, data=data), 2, "Denied", phases=0, durable=False) == []
+        j.empty()
+
+    policy_file = j.session / "x-local-xr.json"
+    policy_file.touch(mode=0o600, exist_ok=False)
+    policy_file.write_text(compact({"version": "1", "rights": ["digest", "digest.no-digest-output", "collect"],
+                                    "inputBytes": 4096, "outputBytes": 4096, "seconds": 30}))
+
+    selected, = outcome(j.invoke(*digest, data=source), 0, "Complete", phases=0, durable=False)
     result = selected.get("payload", selected)
     assert result["status"] == "no_digest" and result["persisted"] is True
     assert result["shouldSendTelegram"] is False
-    outcome(j.invoke(*digest, data=source | {"operation": "persist-state"}), 2, "Invalid")
+    assert result["maxFetchedPostId"] == "42"
+    j.empty()
+    for invalid in (source | {"operation": "persist-state"}, source | {"nowIso": "bad-date"}):
+        assert outcome(j.invoke(*digest, data=invalid), 2, "Invalid", phases=0, durable=False) == []
+        j.empty()
+
+    selected, = outcome(j.invoke(*collect, data=empty), 0, "Complete", phases=0, durable=False)
+    assert selected["ok"] is True
+    payload = selected["data"]
+    assert payload["accountId"] == "9" and payload["context"] == {"n": 1}
+    assert payload["complete"] is True
+    for field in ("posts", "requestedIds", "returnedIds", "deferredIds", "pendingIds", "failures"):
+        assert payload[field] == [], field
     j.empty()
 
+    # The foreground stream emits selected frames on stdout without a file grant.
+    stream = {"maxEvents": 1}
+    assert outcome(j.invoke(*read("stream.filtered", stream, grant="stream.sample")),
+                   2, "Invalid", phases=0, durable=False) == []
+    j.empty()
+    before = set(j.session.iterdir())
     j.script(b'\r\n{"data":{"id":"42","text":"ok"}}\r\n')
-    lines = j.invoke(*read("stream.filtered", {"maxEvents": 1}))
-    assert lines[-1] == "0 1 Exhausted" and json.loads(lines[0]) == {"id": "42"}
-    method, path, body, _ = j.take()[0]
-    assert (method, urlsplit(path).path, body) == ("GET", "/2/tweets/search/stream", b"")
+    lines = j.invoke(*read("stream.filtered", stream))
+    assert len(lines) == 2 and lines[-1] == "0 1 Exhausted" and json.loads(lines[0]) == {"id": "42"}
+    request, = j.take()
+    assert request[:3] == (
+        "GET",
+        "/2/tweets/search/stream?tweet.fields=id%2Ctext%2Cauthor_id%2Ccreated_at%2Clang%2Cpublic_metrics"
+        "%2Centities%2Cattachments%2Creferenced_tweets",
+        b"",
+    )
+    assert set(j.session.iterdir()) == before
 
 
 def legacy_reader(j, reply):
