@@ -122,7 +122,7 @@ class Fixture:
         return subprocess.Popen([self.binary, *args], env=self.env, cwd=self.root,
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
-    def output(self, p, expected, prefix=b""):
+    def output(self, p, expected, prefix=b"", *, first_line=False):
         try:
             out, err = p.communicate(timeout=25)
         except subprocess.TimeoutExpired:
@@ -131,7 +131,7 @@ class Fixture:
             raise
         assert p.returncode in expected, (p.args, p.returncode, out, prefix + err)
         assert b"canary-" not in out and b"canary-" not in prefix + err, (out, prefix + err)
-        return json.loads(out) if out else None
+        return json.loads(out.splitlines()[0] if first_line else out) if out else None
 
     def run(self, *args, expected=(0,)):
         return self.output(self.spawn(*args), expected)

@@ -34,7 +34,7 @@ def test(f):
         def call(*args, expected=(0,)):
             with subprocess.Popen([f.binary, *args], env=env, cwd=f.root, stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE, pass_fds=tuple(map(int, fds.values()))) as proc:
-                return f.output(proc, expected)
+                return f.output(proc, expected, first_line=args[:2] in (("workflow", "run"), ("workflow", "resume")))
 
         call("workflow", "catalog", "init")
         call("workflow", "register", "ocr.json")

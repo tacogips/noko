@@ -28,6 +28,9 @@ def test(f):
     f.oauth_audience = "mismatched-fixture-client"
     assert f.login("refused", "reader", {listing: limit(100, 5)}, target(), expected=(5,)) is None
     f.oauth_audience = CLIENT
+    exchanged = len(f.oauth.requests)
+    assert f.login("duplicate", "reader", {listing: limit(100, 5)}, target(), expected=(5,), duplicate=True) is None
+    assert len(f.oauth.requests) == exchanged
     f.login("read", "reader", {listing: limit(100, 5)}, target())
     f.login("beta", "reader", {documents: limit(100, 5)}, target("v1beta3", processor="scanner"))
     assert f.api.requests == [] and f.storage.requests == []
