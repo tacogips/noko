@@ -161,7 +161,7 @@ native_home_matches :: proc(op: Native_Op, operation: Home_Operation) -> bool {
 	case .Home_States: return operation == .States
 	case .Home_Config: return operation == .Config
 	case .Home_Service: return operation == .Service
-	case .Invalid, .Public_Search, .Public_Page: return false
+	case .Invalid, .Public_Search, .Public_Page, .Google_Service: return false
 	}
 	return false
 }
