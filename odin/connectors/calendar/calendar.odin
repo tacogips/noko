@@ -246,7 +246,7 @@ free_busy_plan :: proc(input: ^Value, allocator: mem.Allocator) -> (Plan, Status
 // create and update. A new event with a conference request gets a fresh
 // requestId, once, so every send of this command has the same bytes.
 @(private)
-event_plan :: proc(op: Op, segments: []string, text: string, allocator: mem.Allocator) -> (Plan, Status) {
+event_plan :: proc(op: Op, segments: []string, text: string, allocator: mem.Allocator, request_id: Maybe(string) = nil) -> (Plan, Status) {
 	event, st := argument(text, allocator)
 	if st != .Ok {return {}, st}
 	if event.kind != .Object {return {}, .Invalid_Request}
@@ -254,11 +254,15 @@ event_plan :: proc(op: Op, segments: []string, text: string, allocator: mem.Allo
 		data, _ := json_get(&event, "conferenceData")
 		request, found := json_get(data, "createRequest")
 		if found && request.kind == .Object {
-			context.random_generator = crypto.random_generator()
-			buffer: [uuid.EXPECTED_LENGTH]u8
-			id, err := strings.clone(uuid.to_string_buffer(uuid.generate_v4(), buffer[:]), allocator)
-			if err != nil || len(id) != len(buffer) {return {}, .Memory}
-			if !json_set_text(request, "requestId", id) {return {}, .Memory}
+			if id, supplied := request_id.?; supplied {
+				if id != "" && !json_set_text(request, "requestId", id) {return {}, .Memory}
+			} else {
+				context.random_generator = crypto.random_generator()
+				buffer: [uuid.EXPECTED_LENGTH]u8
+				generated, err := strings.clone(uuid.to_string_buffer(uuid.generate_v4(), buffer[:]), allocator)
+				if err != nil || len(generated) != len(buffer) {return {}, .Memory}
+				if !json_set_text(request, "requestId", generated) {return {}, .Memory}
+			}
 		}
 	}
 	body, bst := encode(event, allocator)

@@ -40,6 +40,7 @@ Env :: struct {
 	reason:     [64]u8, // Google's reason word for the last refusal
 	reason_n:   int,
 	code:       transport.Code,
+	saved:      ^Saved_Guard, // set only within execute_saved
 }
 
 // The exit code and the error code of a status. A refused 401 and a failed
@@ -192,6 +193,28 @@ family_for :: proc(p: ^Plan) -> (^registry.Family, bool) {
 }
 
 @(private)
+Saved_Send :: struct {
+	guard: ^Saved_Guard,
+	lease: ^auth.Lease,
+}
+
+@(private)
+saved_send_live :: proc(ctx: rawptr) -> bool {
+	gate := (^Saved_Send)(ctx)
+	return gate.guard.active(gate.guard.ctx) && gate.guard.live(gate.guard.ctx, gate.lease)
+}
+
+@(private)
+saved_first_write :: proc(ctx: rawptr) -> bool {
+	gate := (^Saved_Send)(ctx)
+	g := gate.guard
+	if !saved_send_live(ctx) || g.may_send.allowed != nil && !g.may_send.allowed(g.may_send.ctx) {return false}
+	if g.claim.allowed == nil {return true}
+	if !g.claimed {g.claimed = g.claim.allowed(g.claim.ctx)}
+	return g.claimed && saved_send_live(ctx) && (g.may_send.allowed == nil || g.may_send.allowed(g.may_send.ctx))
+}
+
+@(private)
 send :: proc(env: ^Env, p: ^Plan, family: ^registry.Family, lease: ^auth.Lease) -> (transport.Response, transport.Failure) {
 	limits := transport.default_limits()
 	limits.body = is_change(p) ? CHANGE_LIMIT : READ_LIMIT
@@ -221,6 +244,15 @@ send :: proc(env: ^Env, p: ^Plan, family: ^registry.Family, lease: ^auth.Lease) 
 	r.headers = {{"Accept", "application/json"}, {"Content-Type", "application/json"}}
 	if p.body == nil {r.headers = r.headers[:1]}
 	if p.body != nil {r.body = p.body}
+	if env.saved == nil {return transport.perform(env.client, r)}
+	// lifetime: the guarded transport uses this context on the calling thread.
+	gate := Saved_Send{env.saved, lease}
+	left := time.tick_diff(time.tick_now(), env.saved.deadline)
+	if left <= 0 || !saved_send_live(&gate) {return {}, {code = .Cancelled, delivery = .Not_Sent}}
+	r.limits.total = left
+	r.foreground_admission = true
+	r.admission = {&gate, saved_send_live}
+	r.before_send = {&gate, saved_first_write}
 	return transport.perform(env.client, r)
 }
 
@@ -294,7 +326,13 @@ unsent_status :: proc(code: transport.Code) -> Status {
 renew :: proc(env: ^Env, p: ^Plan, lease: ^auth.Lease, rejected: u64) -> bool {
 	login := lease.login
 	auth.lease_destroy(lease)
-	fresh, st := google.lease(env.google_env, p.account, {.Calendar, needed_access(p)}, rejected, login)
+	fresh: auth.Lease
+	st: google.Status
+	if env.saved != nil {
+		fresh, st = env.saved.acquire(env.saved.ctx, rejected)
+	} else {
+		fresh, st = google.lease(env.google_env, p.account, {.Calendar, needed_access(p)}, rejected, login)
+	}
 	if st != .Ok {
 		auth.lease_destroy(&fresh)
 		env.sign_in = st
@@ -308,7 +346,8 @@ renew :: proc(env: ^Env, p: ^Plan, lease: ^auth.Lease, rejected: u64) -> bool {
 @(private)
 is_cancelled :: proc(env: ^Env) -> bool {
 	c := env.google_env.cancel
-	return c != nil && sync.atomic_load(&c.flag) != 0
+	return c != nil && sync.atomic_load(&c.flag) != 0 ||
+	       env.saved != nil && !env.saved.active(env.saved.ctx)
 }
 
 @(private)

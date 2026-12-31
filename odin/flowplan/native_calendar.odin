@@ -1,6 +1,6 @@
 package flowplan
 
-import "core:strings"
+import "core:slice"
 import cal "../connectors/calendar/spec"
 
 Calendar_View :: struct {
@@ -16,9 +16,9 @@ Calendar_Record :: struct {
 	args: [cal.Option]Span,
 }
 
-calendar_operation :: proc(qualified: string) -> cal.ID {
+calendar_operation :: proc "contextless" (qualified: string) -> cal.ID {
 	prefix :: cal.FAMILY + "."
-	if !strings.has_prefix(qualified, prefix) {return .Invalid}
+	if len(qualified) <= len(prefix) || qualified[:len(prefix)] != prefix {return .Invalid}
 	return cal.resolve(qualified[len(prefix):])
 }
 
@@ -31,7 +31,7 @@ schema_calendar :: proc(s: ^Schema, obj: u32) -> bool {
 	f, operands: Fields
 	if !fields(s, obj, {"op", "version", "account", "operands"}, 4, &f) ||
 	   !positive(s, f.values[1], cal.VERSION) || !literal_text(s, f.values[2], 64) ||
-	   !fields(s, f.values[3], cal.NAMES[:], 0, &operands) {return false}
+	   !fields(s, f.values[3], slice.enumerated_array(&cal.NAMES), 0, &operands) {return false}
 	v := Calendar_View{version = cal.VERSION, account = decoded(s, f.values[2])}
 	v.selection.id = calendar_operation(decoded(s, f.values[0]))
 	for _, key in cal.NAMES {

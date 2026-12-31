@@ -50,7 +50,7 @@ get :: proc(id: ID) -> Row {
 	return ROWS[id]
 }
 
-resolve :: proc(name: string) -> ID {
+resolve :: proc "contextless" (name: string) -> ID {
 	if name == "" {return .Invalid}
 	for row in ROWS {
 		if row.name == name {return row.id}
@@ -89,10 +89,10 @@ segment_size :: proc(s: string) -> int {
 }
 
 @(private)
-raw_path_valid :: proc(given: string) -> bool {
+raw_path_valid :: proc(given: string, suffix_bytes: int) -> bool {
 	if strings.index_any(given, "%\\#") >= 0 || strings.contains(given, "://") {return false}
 	path := strings.trim_prefix(given, "/")
-	n := len(BASE)
+	n := len(BASE) + suffix_bytes
 	for {
 		segment, slash, rest := strings.partition(path, "/")
 		size := segment_size(segment)
@@ -119,7 +119,8 @@ query_key_allowed :: proc(name: string) -> bool {
 		n += 1
 	}
 	switch string(normalized[:n]) {
-	case "", "key", "apikey", "accesstoken", "oauthtoken", "authorization", "bearer", "token",
+	case "", "key", "apikey", "xgoogapikey", "accesstoken", "oauthtoken", "idtoken", "refreshtoken",
+	     "authorization", "auth", "bearer", "token", "clientsecret", "assertion",
 	     "credential", "credentials", "method", "httpmethod", "methodoverride", "httpmethodoverride",
 	     "xhttpmethod", "xhttpmethodoverride", "xmethodoverride":
 		return false
@@ -180,7 +181,7 @@ valid :: proc(s: Selection) -> bool {
 		case: return false
 		}
 		path, mark, query := strings.partition(s.args[.Path], "?")
-		return raw_path_valid(path) && (mark == "" || query_valid(query))
+		return raw_path_valid(path, len(mark) + len(query)) && (mark == "" || query_valid(query))
 	}
 	n := len(BASE) + len("calendars//events")
 	for option in ([2]Option{.Calendar, .Event}) {
