@@ -96,3 +96,37 @@ native_x_saved_post_ids_borrow_owned_plan_storage :: proc(t: ^testing.T) {
 	testing.expect(t, selected && len(ids) == 2 && ids[0] == "123" && ids[1] == "456")
 	testing.expect(t, typed.operands.select_fields.count == 2 && typed.operands.select_fields.fields[1] == "text")
 }
+
+@(test)
+native_x_saved_local_and_media_keep_owned_literal_values :: proc(t: ^testing.T) {
+	fixtures := [?]struct {source: string, id: x.ID, approval: bool}{
+		{`{"op":"x.digest","version":1,"account":"xr","operands":{"input":{"operation":"no-digest-output","upstream":[]},"select":"payload"}}`, .digest, false},
+		{`{"op":"x.collect","version":1,"account":"xr","operands":{"input":{"options":{"mode":"lookup","ids":["42"]},"userCache":true},"select":"payload"}}`, .collect, true},
+		{`{"op":"x.update_stream_rules","version":1,"account":"xw","operands":{"origin":"api.twitter.com","credential":"oauth1","addJSON":"[]","dryRun":true,"select":{"summary":{"valid":true}}}}`, .update_stream_rules, false},
+		{`{"op":"x.create_post","version":1,"account":"xw","operands":{"text":"fixture","attachments":[{"kind":"image","filePath":{"path":"/fixture/p.png","length":97,"sha256":"0900000000000000000000000000000000000000000000000000000000000000"}}],"select":"id"}}`, .create_post, true},
+	}
+	for row in fixtures {
+		source, err := strings.clone(NATIVE_BEGIN + row.source + NATIVE_END)
+		if !testing.expect(t, err == nil) {return}
+		defer delete(source)
+		plan, d := compile(transmute([]u8)source, nil, context.allocator)
+		defer release(&plan)
+		if !testing.expect(t, d.code == .None && plan != nil) {continue}
+		mem.zero_slice(transmute([]u8)source)
+		op, view, found := native(&plan, 1)
+		v, typed := view.(X_View)
+		if !testing.expect(t, op == .X && found && typed && v.operation == row.id) {continue}
+		testing.expect_value(t, x.needs_approval(&v.operands), row.approval)
+		#partial switch row.id {
+		case .digest:
+			input, present := v.operands.local.source.(x.Inline_Local_Input)
+			testing.expect(t, present && strings.contains(string(input), "no-digest-output"))
+		case .create_post:
+			testing.expect(t, len(v.operands.attachments) == 1 &&
+				v.operands.attachments[0].ref.path == "/fixture/p.png" && v.operands.attachments[0].ref.length == 97)
+		case .update_stream_rules:
+			testing.expect(t, v.choices.has_credential && v.choices.origin == .Twitter &&
+				x.primary_right(&v.operands) == x.secondary_right(.Rules_Validate))
+		}
+	}
+}

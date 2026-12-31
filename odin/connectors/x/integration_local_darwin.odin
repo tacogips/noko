@@ -24,6 +24,7 @@ Local_Policy :: struct {
 	settings: Digest_Settings,
 	root, input: string,
 	cache_paths: [2]string,
+	memory: []string,
 	limits: sa.Limits,
 }
 
@@ -79,11 +80,21 @@ local_policy_read :: proc(dir: posix.FD, alias: string, a: mem.Allocator) -> (Lo
 				if entry.kind != .String {return {}, false}
 				right := spec.resolve_right(entry.text)
 				if right.id != 10 && right.id != 75 && (right.id < 11 || right.id > 15) &&
-				   (right.id < 79 || right.id > 82) {return {}, false}
+				   (right.id < 79 || right.id > 83) {return {}, false}
 				for previous in p.rights[:j] {if previous == right {return {}, false}}
 				p.rights[j] = right
 				p.count += 1
 			}
+		case "memoryParts":
+			if node.kind != .Array || len(node.items) == 0 || len(node.items) > READER_MEMORY_PARTS {return {}, false}
+			parts, err := make([]string, len(node.items), a)
+			if err != nil {return {}, false}
+			for item, j in node.items {
+				if item.kind != .String || !spec.absolute_input_path(item.text) {return {}, false}
+				for prior in parts[:j] {if prior == item.text {return {}, false}}
+				parts[j] = item.text
+			}
+			p.memory = parts
 		case "root", "inputPath", "authorCache", "usageCache", "accountUsername", "stateBackend", "stateFile", "kvRoot", "stateStoreId", "stateScope", "stateKey":
 			if node.kind != .String || !spec.clean(node.text, spec.MAX_PATH_BYTES) {return {}, false}
 			switch name {
@@ -197,7 +208,7 @@ local_digest_prepare :: proc(t: ^Local_Digest, env: ^Environment, cmd: Command,
 	if cmd.verb != .Status {
 		if chosen, ok := cmd.operands.local.mode.(spec.Digest_Action); ok {action = chosen} else {return false}
 	}
-	if !digest_action_matches(cmd, action) {return false}
+	if !digest_action_matches(cmd, action) || !preflight_local_semantics(cmd, a) {return false}
 	policy, allowed := local_policy_read(env.effects.dir, cmd.account, a)
 	if !allowed || !local_policy_allows(&policy, cmd.primary) ||
 	   !local_policy_allows(&policy, cmd.related[0].right) ||
@@ -208,9 +219,10 @@ local_digest_prepare :: proc(t: ^Local_Digest, env: ^Environment, cmd: Command,
 	t.ctx = {user = t, authorize = local_digest_authorize, wall_seconds = local_digest_wall,
 		live = local_digest_live, deadline = env.effects.deadline, owner = policy.owner, generation = policy.generation,
 		now = {seconds = env.effects.wall_seconds(env.effects.user)}, root = {policy.root, -1}, key = env.effects.key,
-		settings = policy.settings, preview = preview, launch = launch}
+		settings = policy.settings, preview = preview, launch = launch,
+		fault = env.digest_fault, fault_user = env.effects.user}
 	max_deadline := time.tick_add(time.tick_now(), time.Duration(policy.limits.seconds)*time.Second)
-	if time.tick_diff(max_deadline, t.ctx.deadline) < 0 {t.ctx.deadline = max_deadline}
+	if time.tick_diff(max_deadline, t.ctx.deadline) > 0 {t.ctx.deadline = max_deadline}
 	if action != .Read_State && action != .Persist_State {return true}
 	if policy.root == "" || policy.limits.file_bytes == 0 {return false}
 	expected, resolved := digest_resolve_storage(t.ctx.root, {}, policy.settings, a)
@@ -249,8 +261,14 @@ local_digest_execute :: proc(env: ^Environment, cmd: Command, out: []u8, preview
 			line := fmt.bprintf(text[:], "{\"category\":\"%v\",\"durable\":%v}\n", result.category, result.durable)
 			result.written = copy(out, line)
 		}
+	} else if launch != {} && cmd.verb == .Apply && local_digest_consumed(&t, scratch) {
+		result = {category = .Unknown, intent = cmd.approval.id}
 	} else {
 		_, result = digest_run(&t.ctx, cmd, t.pin.raw, {t.pin.root, t.pin.identity}, out[:min(len(out), max_bytes)], scratch)
+	}
+	if cmd.verb == .Plan && result.durable && result.category == .Complete {
+		detailed, safe := local_digest_preview(&t, out[:min(len(out), max_bytes)], result, scratch)
+		if !safe {result.category, result.written = .Unsent, 0} else {result.written = detailed}
 	}
 	pin_closed := local_pin_close(&t.pin)
 	root_closed := t.ctx.root.root < 0 || posix.close(t.ctx.root.root) == .OK
@@ -402,4 +420,74 @@ decode_pinned_local :: proc(id: spec.ID, text: string, a: mem.Allocator) -> (spe
 		source.mode = config
 	}
 	return source, true
+}
+
+@(private)
+local_digest_consumed :: proc(t: ^Local_Digest, a: mem.Allocator) -> bool {
+	cmd := t.command
+	input, valid := digest_input(t.pin.raw, a)
+	if !valid {return false}
+	target, resolved := digest_resolve_storage(t.ctx.root, input, t.ctx.settings, a)
+	pin_path := t.policy.input if t.pin.identity != {} else ""
+	call := Digest_Call{ctx = &t.ctx, cmd = cmd, a = a, deadline = t.ctx.deadline,
+		input_bytes = len(t.pin.raw), output_bytes = int(t.policy.limits.response_bytes)}
+	if !resolved || !digest_bind_state(&call, target, pin_path) || !digest_journal_ready(&call) {return false}
+	plan, found := digest_record_read(&call, .Preview, cmd.approval.id)
+	expected := digest_commitment(&call, t.pin.raw, pin_path, {t.pin.root, t.pin.identity})
+	if found != .Found || plan.preview != t.ctx.preview || plan.binding != call.binding ||
+	   plan.input != expected || !digest_digest_equal(plan.tag, cmd.approval.confirm) {return false}
+	receipt, settled := digest_record_read(&call, .Receipt, cmd.approval.id)
+	if settled == .Found {
+		return receipt.binding == plan.binding && receipt.input == plan.input && receipt.launch == t.ctx.launch
+	}
+	claim, consumed := digest_record_read(&call, .Claim, {})
+	return consumed == .Found && claim.id == plan.id && claim.binding == plan.binding &&
+	       claim.input == plan.input && claim.launch == t.ctx.launch
+}
+
+// Validate inline configurations before opening account or state storage.
+// File configurations are checked again against their pinned bytes.
+preflight_local_semantics :: proc(cmd: Command, a: mem.Allocator) -> bool {
+	if cmd.id != .collect && cmd.id != .digest || cmd.verb == .Status {return true}
+	raw, inline := cmd.operands.local.source.(spec.Inline_Local_Input)
+	if !inline {
+		_, pinned := cmd.operands.local.source.(spec.File_Ref)
+		return pinned
+	}
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena, a, a)
+	defer mem.dynamic_arena_destroy(&arena)
+	scratch := mem.dynamic_arena_allocator(&arena)
+	if !local_input_matches(cmd.id, cmd.operands.local, string(raw), scratch) {return false}
+	if cmd.id == .digest {
+		_, valid := digest_input(string(raw), scratch)
+		return valid
+	}
+	_, valid := collect_input(string(raw), scratch)
+	return valid
+}
+
+@(private)
+local_digest_preview :: proc(t: ^Local_Digest, out: []u8, result: soc.Outcome, a: mem.Allocator) -> (int, bool) {
+	if result.intent == {} || result.written > len(out) {return 0, false}
+	input, valid := digest_input(t.pin.raw, a)
+	if !valid {return 0, false}
+	target, resolved := digest_resolve_storage(t.ctx.root, input, t.ctx.settings, a)
+	pin_path := t.policy.input if t.pin.identity != {} else ""
+	call := Digest_Call{ctx = &t.ctx, cmd = t.command, a = a, deadline = t.ctx.deadline,
+		input_bytes = len(t.pin.raw), output_bytes = len(out)}
+	if !resolved || !digest_bind_state(&call, target, pin_path) ||
+	   !digest_allow(&call, .Publish, target.grant, result.intent) {return 0, false}
+	plan, found := digest_record_read(&call, .Preview, result.intent)
+	if found != .Found {return 0, false}
+	previous: [64]u8
+	digest_hex(plan.prior.digest, &previous)
+	line := buffer_start(len(out)-result.written, a)
+	put(&line, `{"operation":"digest","right":"digest.persist-state","phases":1,"priorSha256":`)
+	quoted(&line, string(previous[:]))
+	put(&line, `,"fileBytes":`)
+	write_value(&line, t.policy.limits.file_bytes)
+	put(&line, "}\n")
+	if line.failed {return 0, false}
+	return result.written + copy(out[result.written:], buffer_text(&line)), true
 }

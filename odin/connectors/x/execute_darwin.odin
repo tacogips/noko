@@ -1,7 +1,6 @@
 package x
 
 import "core:crypto/hash"
-import "core:fmt"
 import "core:strings"
 import "core:mem"
 import auth "../auth"
@@ -19,6 +18,8 @@ Environment :: struct {
 	origin: sa.Origin,
 	credential: sa.Credential_Kind,
 	invocation: ^Invocation,
+	digest_fault: proc(user: rawptr, at: Digest_Cut) -> bool,
+	cache_probe: Reader_Replace_Probe,
 }
 
 @(private)
@@ -39,7 +40,10 @@ Operation :: struct {
 	file_roots: [2*MAX_FILE_RIGHTS]File_Root,
 	file_bindings: [2*MAX_FILE_RIGHTS]sa.Binding,
 	file_count: int,
+	file_identities: [2*MAX_FILE_RIGHTS]Digest_Identity,
 	protected: Protected_Input,
+	memory: ^Memory_Invocation,
+	memory_users: map[string]soc.JSON_Node,
 }
 
 @(private)
@@ -53,7 +57,7 @@ authority :: proc(origin: sa.Origin) -> string {
 
 @(private)
 operation_close :: proc(op: ^Operation) {
-	protected_input_close(&op.protected)
+	_ = invocation_close_resources(op)
 	secret.destroy(&op.signature)
 	sa.lease_destroy(&op.main_lease)
 	sa.lease_destroy(&op.actor_lease)
@@ -131,13 +135,13 @@ command_valid :: proc(cmd: ^Command) -> bool {
 	row := spec.get(cmd.id)
 	if cmd.verb == .Status {
 		return len(cmd.related) == 0 && len(cmd.read_grants) == 0 && len(cmd.create_grants) == 0 &&
-		       cmd.media_arguments == "" && cmd.output_path == "" && cmd.protected_input == {} && !cmd.reconcile &&
+		       cmd.media_arguments == "" && cmd.output_path == "" && cmd.protected_input == {} && !cmd.reconcile && !cmd.describe_media && !cmd.protected_graphql && len(cmd.memory_refs) == 0 &&
 		       (row.effect == .Write || row.effect == .Upload) && cmd.approval.id != {} && cmd.approval.confirm == {} &&
 		       cmd.operands.id == .Invalid && cmd.operands.args == nil && cmd.operands.select_fields == {} &&
 		       cmd.operands.timeout_ms == 0 && cmd.operands.correlation == "" &&
 		       cmd.operands.projection.fields == nil && cmd.operands.projection.root_alias == "" &&
 		       cmd.operands.local.source == nil && cmd.operands.local.mode == nil && cmd.operands.attachments == nil &&
-		       cmd.target == "" && cmd.reader_account == ""
+		       cmd.target == "" && cmd.reader_account == "" && cmd.previous == {}
 	}
 	mode, valid := spec.effective(&flat)
 	if !valid || cmd.operands.id != cmd.id || (cmd.target != "" && !spec.digits(cmd.target, 19)) {return false}
@@ -146,6 +150,9 @@ command_valid :: proc(cmd: ^Command) -> bool {
 		if !auth.valid_name(cmd.reader_account) || cmd.reader_account == cmd.account {return false}
 	}
 	if !invocation_rights_valid(cmd, &flat, mode) {return false}
+	if cmd.previous != {} && (cmd.verb != .Plan && cmd.verb != .Apply || cmd.reconcile || cmd.operands.attachments != nil) {
+		return false
+	}
 	if cmd.reconcile && (cmd.verb != .Apply ||
 	   (cmd.operands.attachments == nil && (cmd.id != .finalize_media_upload || cmd.reader_account == ""))) {
 		return false
@@ -154,7 +161,9 @@ command_valid :: proc(cmd: ^Command) -> bool {
 	case .Invalid, .Status: return false
 	case .Read: return (mode == .Read || mode == .Stream) && cmd.approval == {}
 	case .Plan: return spec.needs_approval(&flat) && cmd.approval == {}
-	case .Apply: return spec.needs_approval(&flat) && cmd.approval.id != {} && cmd.approval.confirm != {}
+	case .Apply:
+		return spec.needs_approval(&flat) && cmd.approval.id != {} &&
+		       (cmd.reconcile == (cmd.approval.confirm == {}))
 	}
 	return false
 }
@@ -204,9 +213,16 @@ init_operation :: proc(op: ^Operation, env: ^Environment, command: Command, allo
 	right := sa.Right{sa.Operation(pair.id), pair.name}
 	limits := sa.Limits{request_bytes = request_bytes, response_bytes = response_bytes,
 		requests = 1, seconds = (timeout + 999) / 1000}
+	if cmd.id >= .create_direct_message || cmd.primary == spec.secondary_right(.Rules_Validate) {
+		if cmd.verb != .Status {limits.response_bytes = WRITER_REPLY_BYTES}
+	}
 	if is_media {
-		limits.file_bytes = spec.MAX_FILE_BYTES
-		limits.request_bytes = spec.MAX_FILE_BYTES + spec.MAX_DOCUMENT
+		capacity, admitted := invocation_capacity(env.account, profile(cmd.id, env.credential), cmd.account, allocator)
+		if !admitted || capacity.file_bytes == 0 {return .Denied}
+		limits.file_bytes = min(capacity.file_bytes, spec.MAX_FILE_BYTES)
+		ceiling := u64(spec.MAX_DOCUMENT) if cmd.operands.attachments != nil else
+		           u64(spec.MAX_FILE_BYTES + spec.MAX_DOCUMENT)
+		limits.request_bytes = min(capacity.request_bytes, ceiling)
 		limits.response_bytes = WRITER_REPLY_BYTES
 	}
 	if cmd.id == .following_timeline {limits.requests = u32(param_number(&cmd.operands, "maxUsers", 25)) + 2}
@@ -245,7 +261,10 @@ init_operation :: proc(op: ^Operation, env: ^Environment, command: Command, allo
 		if op.actor_seal == {} {return .Invalid}
 	}
 	op.main_access = access(&op.main, &op.actor, cmd)
-	if !invocation_files_bind(op, limits) {return .Denied}
+	if is_memory_command(cmd) {
+		ready := memory_for_reader(op)
+		if ready != .Complete {return ready}
+	} else if !invocation_files_bind(op, limits) {return .Denied}
 	if !is_media {invocation_extend_access(op)}
 	if !is_media && cmd.verb != .Status && cmd.id != .following_timeline && spec.get(cmd.id).effect != .Stream {
 		wire_allocator := allocator
@@ -322,7 +341,7 @@ authorize :: proc(user: rawptr, request: soc.Authorization) -> bool {
 	}
 	external := op.env.effects
 	if external.authorize != nil && !external.authorize(external.user, request) {return false}
-	return protected_input_current(op) && invocation_files_current(op) && invocation_media_current(op) &&
+	return memory_current(op.memory) && protected_input_current(op) && invocation_files_current(op) && invocation_media_current(op) &&
 	       sa.revalidate(op.env.account, &op.main) == .Ok &&
 	       (!op.actor.valid || sa.revalidate(op.env.account, &op.actor) == .Ok)
 }
@@ -435,7 +454,7 @@ prepare :: proc(op: ^Operation, preview: soc.Digest, phase: ^[1]soc.Phase) -> so
 	frame_number(&h, u64(op.command.id))
 	phase[0] = {mode = .Exact, wire = op.seal, reply = finish(&h)}
 	return {access = op.main_access, resource = resource, action = action, operands = operands,
-		preview = preview, phases = phase[:1], user = op, materialize = materialize, match = match_phase}
+		previous = op.command.previous, preview = preview, phases = phase[:1], user = op, materialize = materialize, match = match_phase}
 }
 
 @(private)
@@ -458,7 +477,8 @@ read_build :: proc(user: rawptr, cursor: string, allocator: mem.Allocator) -> (s
 read_decode :: proc(user: rawptr, response: ^soc.Response, allocator: mem.Allocator) -> (soc.Page, bool) {
 	op := cast(^Operation)user
 	if op.command.primary == spec.secondary_right(.Rules_Validate) {
-		page, projection, ok := rule_validation_reply(op.command.operands, op.command.primary, response, {}, allocator)
+		page, projection, ok := rule_validation_reply(op.command.operands, op.command.primary, response,
+			{forbidden = {secret.expose(sa.lease_secret(&op.main_lease)), secret.expose(op.signature)}}, allocator)
 		if !ok {return {}, false}
 		owned, err := strings.clone(projection, op.allocator)
 		if err != nil {return {}, false}
@@ -500,7 +520,8 @@ read_decode :: proc(user: rawptr, response: ^soc.Response, allocator: mem.Alloca
 				if !requested {return {}, false}
 			}
 			if index != 0 {put(&out, ",")}
-			if !project_item(&out, post, includes, read_fields, false) {return {}, false}
+			merged := Reader_Includes{raw = includes, memory = op.memory_users}
+			if !project_item(&out, post, includes, read_fields, false, &merged) {return {}, false}
 		}
 		if o.id == .posts && count != len(expected) {partial = true}
 		token, present := soc.json_member(meta, "next_token")
@@ -548,7 +569,6 @@ execute :: proc(env: ^Environment, command: Command, out: []u8,
 	defer mem.dynamic_arena_destroy(&scratch)
 	op: Operation
 	defer operation_close(&op)
-	defer invocation_files_close(&op)
 	categorized := init_operation(&op, env, command, mem.dynamic_arena_allocator(&scratch))
 	if categorized != .Complete {return exit_code(categorized), {category = categorized}}
 	ctx := effects_context(&op)
@@ -558,8 +578,12 @@ execute :: proc(env: ^Environment, command: Command, out: []u8,
 		return soc.status(&ctx, op.main_access, command.approval.id, out, allocator)
 	case .Read:
 		if spec.get(command.id).effect == .Stream {return 2, {category = .Invalid}}
-		if command.id == .following_timeline {return timeline_run(&op, &ctx, out)}
-		return read_operation(&op, &ctx, out)
+		code, result := 0, soc.Outcome{}
+		if command.id == .following_timeline {
+			code, result = timeline_run(&op, &ctx, out)
+		} else {code, result = read_operation(&op, &ctx, out)}
+		if !invocation_close_resources(&op) {return 1, {category = .Unsent}}
+		return code, result
 	case .Plan, .Apply:
 		phase: [1]soc.Phase
 		media: Invocation_Media
@@ -570,26 +594,23 @@ execute :: proc(env: ^Environment, command: Command, out: []u8,
 			if !verify_actor(&op) {return 2, {category = .Denied}}
 			approval, result := soc.issue(&ctx, &plan)
 			if result != .Complete {return exit_code(result), {category = result}}
-			if !save_clock(ctx.dir, approval) {return 1, {category = .Unsent}}
+			if !save_clock(ctx.dir, approval) || !media_recovery_save(&op, command, &ctx, &plan, approval.id) {
+				return 1, {category = .Unsent}
+			}
 			n, rendered := soc.render_approval(out, approval)
 			if !rendered {return 1, {category = .Unsent}}
-			hex_seal: [64]u8
-			digest_hex(plan.phases[0].wire, &hex_seal)
-			hex_target: [64]u8
-			digest_hex(plan.resource, &hex_target)
-			metadata: [240]u8
-			block := fmt.bprintf(metadata[:], "{{\"operation\":\"%s\",\"phases\":%d,\"requestSha256\":\"%s\",\"resourceSha256\":\"%s\"}}\n",
-				spec.get(command.id).name, len(plan.phases), string(hex_seal[:]), string(hex_target[:]))
-			if len(block) > len(out) - n {return 1, {category = .Unsent}}
-			n += copy(out[n:], block)
+			n, rendered = invocation_preview_metadata(&op, &plan, out, n)
+			if !rendered {return 1, {category = .Unsent, intent = approval.id}}
+			if !invocation_close_resources(&op) {return 1, {category = .Unsent, intent = approval.id}}
 			return 0, {category = .Complete, intent = approval.id, written = n, durable = true}
 		}
 		approval := command.approval
-		if !load_clock(ctx.dir, &approval) {return 2, {category = .Denied}}
 		if command.reconcile {
 			if preview != {} || launch != {} {return 2, {category = .Invalid}}
-			return soc.reconcile_processing(&ctx, &plan, approval.id, out, allocator)
+			out_code, outcome := soc.reconcile_processing(&ctx, &plan, approval.id, out, allocator)
+			return (out_code if invocation_close_resources(&op) else 1), outcome
 		}
+		if !load_clock(ctx.dir, &approval) {return 2, {category = .Denied}}
 		receipt: [256]u8
 		code, result := soc.execute(&ctx, &plan, approval, launch, receipt[:], allocator)
 		if launch != {} && result.category == .Complete && op.projected == "" {
@@ -616,9 +637,7 @@ execute :: proc(env: ^Environment, command: Command, out: []u8,
 			}
 		}
 		copy(out, receipt[:n])
-		files_closed := invocation_media_close(&op)
-		roots_closed := invocation_files_close(&op)
-		if !files_closed || !roots_closed {return 1, result}
+		if !invocation_close_resources(&op) {return 1, result}
 		return code, result
 	}
 	return 2, {category = .Invalid}
@@ -634,7 +653,6 @@ bind_workflow :: proc(env: ^Environment, command: Command, preview, launch: soc.
 	defer mem.dynamic_arena_destroy(&scratch)
 	op: Operation
 	defer operation_close(&op)
-	defer invocation_files_close(&op)
 	if spec.get(command.id).effect == .Stream {
 		return saved_stream_binding(env, command, preview, mem.dynamic_arena_allocator(&scratch))
 	}
@@ -694,8 +712,10 @@ bind_workflow :: proc(env: ^Environment, command: Command, preview, launch: soc.
 		frame_bytes(&h, identity[:])
 		frame_bytes(&h, approval.id[:])
 		frame_bytes(&h, approval.confirm[:])
+		if !invocation_close_resources(&op) {return {}, false}
 	}
-	return finish(&h), true
+	sealed := finish(&h)
+	return sealed, invocation_close_resources(&op)
 }
 
 

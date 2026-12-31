@@ -15,6 +15,7 @@ Saved_Stream_File :: struct {
 	path: string,
 	leaf: [256]u8,
 	dir, fd: posix.FD,
+	identity: Digest_Identity,
 	launch: soc.Digest,
 	limits: u64,
 	size: u64,
@@ -23,7 +24,7 @@ Saved_Stream_File :: struct {
 @(private)
 saved_stream_file_prepare :: proc(s: ^Saved_Stream_File, env: ^Environment, command: Command,
                                    launch: soc.Digest, a: mem.Allocator) -> bool {
-	s.fd = -1
+	s.fd, s.dir = -1, -1
 	if env == nil || command.verb != .Read || spec.get(command.id).effect != .Stream ||
 	   len(command.create_grants) != 1 || command.create_grants[0] != command.output_path {return false}
 	parent, leaf, valid := file_parent(command.output_path)
@@ -32,10 +33,13 @@ saved_stream_file_prepare :: proc(s: ^Saved_Stream_File, env: ^Environment, comm
 	core.create_grants, core.output_path = nil, ""
 	if init_operation(&s.bound, env, core, a) != .Complete {return false}
 	s.bound.command = command
-	if !invocation_files_bind(&s.bound, s.bound.main.need.limits) || s.bound.file_count != 1 ||
-	   s.bound.file_roots[0].path != parent {return false}
+	if !invocation_files_bind(&s.bound, s.bound.main.need.limits) || s.bound.file_count != 1 {return false}
 	s.env, s.launch, s.path = env, launch, command.output_path
-	s.dir = s.bound.file_roots[0].root
+	s.dir = open_file_root(parent)
+	if s.dir < 0 {return false}
+	identity, checked := digest_fd_identity(s.dir)
+	if !checked {return false}
+	s.identity = identity
 	s.limits = s.bound.main.need.limits.response_bytes
 	copy(s.leaf[:], leaf)
 	return journal.private_directory(s.dir)
@@ -51,6 +55,12 @@ saved_stream_live :: proc(user: rawptr) -> bool {
 saved_stream_sink_current :: proc(s: ^Saved_Stream_File) -> bool {
 	if !journal.private_directory(s.dir) || !invocation_files_current(&s.bound) ||
 	   sa.revalidate(s.env.account, &s.bound.main) != .Ok {return false}
+	parent, _, _ := file_parent(s.path)
+	current := open_file_root(parent)
+	if current < 0 {return false}
+	identity, checked := digest_fd_identity(current)
+	closed := posix.close(current) == .OK
+	if !closed || !checked || identity != s.identity {return false}
 	st: posix.stat_t
 	if s.fd < 0 {
 		return posix.fstatat(s.dir, cstring(&s.leaf[0]), &st, {.SYMLINK_NOFOLLOW}) != .OK && posix.errno() == .ENOENT
@@ -90,12 +100,20 @@ saved_stream_wall :: proc(user: rawptr) -> i64 {
 }
 
 @(private)
+saved_stream_close :: proc(s: ^Saved_Stream_File) -> bool {
+	closed := invocation_files_close(&s.bound)
+	if s.dir >= 0 && posix.close(s.dir) != .OK {closed = false}
+	s.dir = -1
+	return closed
+}
+
+@(private)
 saved_stream_binding :: proc(env: ^Environment, command: Command, preview: soc.Digest,
                               a: mem.Allocator) -> (soc.Digest, bool) {
 	s: Saved_Stream_File
 	defer operation_close(&s.bound)
 	if !saved_stream_file_prepare(&s, env, command, {}, a) {
-		_ = invocation_files_close(&s.bound)
+		_ = saved_stream_close(&s)
 		return {}, false
 	}
 	h: hash.Context
@@ -108,7 +126,7 @@ saved_stream_binding :: proc(env: ^Environment, command: Command, preview: soc.D
 	id, identified := digest_fd_identity(s.dir)
 	frame_number(&h, u64(id.device))
 	frame_number(&h, u64(id.inode))
-	return finish(&h), invocation_files_close(&s.bound) && identified
+	return finish(&h), saved_stream_close(&s) && identified
 }
 
 // The saved host supplies the exact launch and current ticket gate. Frames
@@ -124,7 +142,7 @@ stream_saved_file :: proc(env: ^Environment, command: Command, launch: soc.Diges
 	s: Saved_Stream_File
 	defer operation_close(&s.bound)
 	if !saved_stream_file_prepare(&s, env, command, launch, a) {
-		_ = invocation_files_close(&s.bound)
+		_ = saved_stream_close(&s)
 		return {}, false
 	}
 	active := env^
@@ -137,12 +155,16 @@ stream_saved_file :: proc(env: ^Environment, command: Command, launch: soc.Diges
 	core.create_grants, core.output_path = nil, ""
 	code, result := reader_stream_saved(&active, core, launch, a)
 	current := saved_stream_sink_current(&s)
+	if code == 0 && current && s.fd < 0 {
+		s.fd = posix.openat(s.dir, cstring(&s.leaf[0]), {.WRONLY, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC}, {.IRUSR, .IWUSR})
+		current = s.fd >= 0 && saved_stream_sink_current(&s)
+	}
 	synced := true
 	if s.fd >= 0 {
 		synced = posix.fsync(s.fd) == .OK
 		if posix.close(s.fd) != .OK {synced = false}
 		if posix.fsync(s.dir) != .OK {synced = false}
 	}
-	closed := invocation_files_close(&s.bound)
+	closed := saved_stream_close(&s)
 	return result, code == 0 && current && synced && closed
 }

@@ -215,7 +215,12 @@ validate :: proc(id: ID, input: Operands) -> Diagnostic {
 		}
 		if argument == nil {
 			if p.required {return .Argument}
-		} else if !arg_valid(p.kind, argument) {return .Argument}
+		} else if !arg_valid(p.kind, argument) {
+			owners, empty_owners := argument.([]string)
+			if id != .upload_media || p.name != "additionalOwners" || !empty_owners || owners == nil || len(owners) != 0 {
+				return .Argument
+			}
+		}
 	}
 	if !relation_valid(&o) {return .Argument}
 	mode := operand_effect(&o, row.effect)

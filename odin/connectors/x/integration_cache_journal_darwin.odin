@@ -148,6 +148,26 @@ collection_cache_plan :: proc(turn: ^Collect_Invocation, cmd: ^Command, needs: C
 		if r.intent == {} || collection_record_save(turn, &r, .Preview) != .Durable {return {category = .Unsent}}
 		n, rendered := soc.render_approval(out, {r.intent, r.tag, now, now+soc.APPROVAL_SECONDS})
 		if !rendered {return {category = .Unsent, intent = r.intent}}
+		line := buffer_start(len(out)-n, turn.allocator)
+		put(&line, `{"operation":"collect","maxReads":`)
+		write_value(&line, u64(needs.max_reads))
+		put(&line, `,"rights":[`)
+		quoted(&line, "collect")
+		for grant in cmd.related {
+			put(&line, ",")
+			quoted(&line, grant.right.name)
+		}
+		put(&line, `],"priorVersions":[`)
+		for &fingerprint, i in r.before {
+			if (r.flags & (u8(1)<<u8(i))) == 0 {continue}
+			if i == 1 && (r.flags & 1) != 0 {put(&line, ",")}
+			digest: [64]u8
+			digest_hex(fingerprint, &digest)
+			quoted(&line, string(digest[:]))
+		}
+		put(&line, "]}\n")
+		if line.failed {return {category = .Unsent, intent = r.intent}}
+		n += copy(out[n:], buffer_text(&line))
 		return {category = .Complete, intent = r.intent, written = n, durable = true}
 	}
 	id := cmd.approval.id
@@ -168,7 +188,14 @@ collection_cache_plan :: proc(turn: ^Collect_Invocation, cmd: ^Command, needs: C
 	switch collection_record_save(turn, &r, .Consumed) {
 	case .Durable:
 		turn.claim = r
-		if !collection_cache_claim(turn, &r) {return {category = .Unknown, intent = id}}
+		claimed := collection_cache_claim(turn, &r)
+		closed := true
+		for &slot in turn.caches {
+			if slot.lock < 0 {continue}
+			if posix.close(slot.lock) != .OK {closed = false}
+			slot.lock = -1
+		}
+		if !claimed || !closed {return {category = .Unknown, intent = id}}
 		return {category = .Complete, intent = id, durable = true}
 	case .Uncertain, .Exists: return {category = .Unknown, intent = id}
 	}

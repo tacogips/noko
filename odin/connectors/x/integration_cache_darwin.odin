@@ -80,6 +80,8 @@ collection_cache_bind :: proc(t: ^Collect_Invocation, slot: ^Collection_Cache, k
 	if !valid || !reader_leaf_valid(leaf) {return .Invalid}
 	target, hashed := collection_cache_target(path, scope, t.allocator)
 	if !hashed {return .Invalid}
+	policy_root, permitted := invocation_policy_root(t.env.account, .X_Reader, t.command.account, path, t.allocator)
+	if !permitted {return .Denied}
 	limit, _, read, write := reader_cache_parameters(kind)
 	for secondary, i in ([2]spec.Secondary_Right{read, write}) {
 		right := spec.secondary_right(secondary)
@@ -90,7 +92,7 @@ collection_cache_bind :: proc(t: ^Collect_Invocation, slot: ^Collection_Cache, k
 		if !match {return .Denied}
 		need := t.primary.need
 		need.right = {sa.Operation(right.id), right.name}
-		need.grant, need.target, need.file_root = need.right, target, root
+		need.grant, need.target, need.file_root = need.right, target, policy_root
 		need.limits.requests, need.limits.file_bytes = 1, u64(limit)
 		need.limits.request_bytes = u64(limit) if i == 1 else 0
 		need.limits.response_bytes = u64(limit) if i == 0 else 0
@@ -110,7 +112,7 @@ collection_cache_bind :: proc(t: ^Collect_Invocation, slot: ^Collection_Cache, k
 	if !identified || !journal.private_directory(fd) {return .Denied}
 	slot.identity = id
 	slot.access.file, slot.access.kind, slot.access.scope = slot.file, kind, scope
-	slot.access.gate = {t, collection_cache_authorize}
+	slot.access.gate, slot.access.probe = {t, collection_cache_authorize}, t.env.cache_probe
 	if !inspect {return .Complete}
 	snapshot, status := reader_cache_open(slot.access, now, t.allocator)
 	if status != .Complete {return status}
@@ -296,4 +298,14 @@ collection_empty_cache_allowed :: proc(t: ^Collect_Invocation, needs: Collect_Ne
 	}
 	return len(t.command.read_grants) == index &&
 	       len(t.command.create_grants) == (0 if t.command.verb == .Status else creates)
+}
+
+// Inspect only the authenticated local receipt header. The actual status
+// entrance still binds all rights and verifies the original receipt chain.
+collection_status_local :: proc(env: ^Environment, command: Command) -> (bool, bool) {
+	if env == nil || command.id != .collect || command.verb != .Status {return false, false}
+	t := Collect_Invocation{env = env, command = command}
+	r, found := collection_record_load(&t, .Preview, command.approval.id)
+	if found != .Found {return false, false}
+	return (r.flags & 4) != 0, r.paths == collection_cache_paths(&t.command)
 }

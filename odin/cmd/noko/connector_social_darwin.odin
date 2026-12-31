@@ -79,11 +79,12 @@ connector_social_guide :: proc(id: string, skill := false) -> int {
 connector_social_help :: proc(args: []string) -> (int, bool) {
 	if len(args) < 2 {return 0, false}
 	tail := args[1:]
-	if !slice.contains(tail, "--help") && !slice.contains(tail, "-h") {return 0, false}
+	x_help_word := args[0] == "x" && tail[len(tail)-1] == "help"
+	if !x_help_word && !slice.contains(tail, "--help") && !slice.contains(tail, "-h") {return 0, false}
 	if len(tail) == 1 {return connector_social_guide(args[0]), true}
 	list := len(tail) == 2 && tail[0] == "--help" && tail[1] == "--operations"
 	single := (len(tail) == 3 && tail[1] == "--help" && tail[2] == "--operation") ||
-	          (len(tail) == 2 && (tail[1] == "--help" || tail[1] == "-h"))
+	          (len(tail) == 2 && (tail[1] == "--help" || tail[1] == "-h" || x_help_word))
 	if args[0] == "meta-marketing" {
 		if code, handled := metamarketing_alias_help(tail); handled {return code, true}
 	}
@@ -100,14 +101,15 @@ connector_social_help :: proc(args: []string) -> (int, bool) {
 		}
 		if len(tail) == 3 {return service_error("noko: unknown connector operation\n", 2), true}
 	}
-	if args[0] == "x" && len(tail) == 3 && (tail[2] == "--help" || tail[2] == "-h") &&
+	if args[0] == "x" && len(tail) == 3 && (tail[2] == "--help" || tail[2] == "-h" || x_help_word) &&
 	   (tail[0] == "stream" && (tail[1] == "sample" || tail[1] == "filtered") ||
-	    tail[0] == "graphql" && tail[1] == "query") {
+	    tail[0] == "graphql" && tail[1] == "query" ||
+	    tail[0] == "auth" && (tail[1] == "login" || tail[1] == "status" || tail[1] == "refresh" || tail[1] == "logout")) {
 		return route.help(args)
 	}
 	// Delegate only an exact local selector followed by help, with no operands.
 	// No help request reaches run, including a malformed help tail.
-	if tail[len(tail)-1] == "--help" || tail[len(tail)-1] == "-h" {
+	if tail[len(tail)-1] == "--help" || tail[len(tail)-1] == "-h" || x_help_word {
 		for command in family.social.commands {
 			if command.operation == "" && len(command.words) == len(tail)-1 &&
 			   registry.social_words_match(tail, command.words) {

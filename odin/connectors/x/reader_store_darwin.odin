@@ -146,8 +146,8 @@ Reader_Memory :: struct {
 // array of rows, in source order. No partial result is returned on failure.
 // JSON nodes and text belong to a, with no retained descriptors.
 reader_memory :: proc(files: []Reader_Local_File, rights: []Local_Capability,
-                       gate: Reader_Local_Gate, a: mem.Allocator) -> (Reader_Memory, soc.Category) {
-	if len(files) == 0 || len(files) > READER_MEMORY_PARTS || len(rights) != len(files) {return {}, .Invalid}
+                       gate: Reader_Local_Gate, a: mem.Allocator, refs: []spec.File_Ref = nil) -> (Reader_Memory, soc.Category) {
+	if len(files) == 0 || len(files) > READER_MEMORY_PARTS || len(rights) != len(files) || (refs != nil && len(refs) != len(files)) {return {}, .Invalid}
 	for file, i in files {
 		if file.owner != files[0].owner || rights[i].account != rights[0].account ||
 		   rights[i].generation != rights[0].generation || !reader_local_valid(file, rights[i], .Memory_Read) ||
@@ -168,6 +168,9 @@ reader_memory :: proc(files: []Reader_Local_File, rights: []Local_Capability,
 		leaf: [181]u8
 		payload, status := reader_read_file(file.root.root, reader_leaf(file.leaf, leaf[:]), bound, a)
 		if status != .Found {return {}, (.Invalid if status == .Limit else .Unsent)}
+		if refs != nil && (refs[i].length != u64(len(payload)) || refs[i].sha256 != reader_record_digest(payload)) {
+			return {}, .Denied
+		}
 		b := soc.json_bounds(READER_MEMORY_PART_BYTES)
 		b.members = READER_MEMORY_ROWS
 		b.nodes = READER_MEMORY_PART_BYTES

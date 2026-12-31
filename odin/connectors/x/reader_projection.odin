@@ -9,6 +9,7 @@ import "spec"
 Reader_Includes :: struct {
 	raw: soc.JSON_Node,
 	users, tweets, media: map[string]soc.JSON_Node,
+	memory: map[string]soc.JSON_Node,
 }
 
 @(private)
@@ -19,7 +20,11 @@ reader_inclusion :: proc(includes: ^Reader_Includes, group, key, id: string) -> 
 	case "tweets": if node, seen := includes.tweets[id]; seen {return node}
 	case "media": if node, seen := includes.media[id]; seen {return node}
 	}
-	return find_inclusion(includes.raw, group, key, id)
+	node := find_inclusion(includes.raw, group, key, id)
+	if node.kind == .Null && group == "users" {
+		if saved, present := includes.memory[id]; present {return saved}
+	}
+	return node
 }
 
 @(private)

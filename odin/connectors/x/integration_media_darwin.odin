@@ -20,10 +20,12 @@ Invocation_Media :: struct {
 	rights: [MAX_RELATED_RIGHTS]sa.Binding,
 	access: [MAX_RELATED_RIGHTS]Media_Binding,
 	steps: [spec.MAX_ATTACHMENTS]soc.Processing_Step,
+	coordinates: [spec.MAX_ATTACHMENTS]string,
 	count: int,
 	sent: soc.Wire,
 	seal: soc.Digest,
 	finalize: bool,
+	polls: u8,
 }
 
 @(private)
@@ -73,7 +75,8 @@ invocation_files_close :: proc(op: ^Operation) -> bool {
 invocation_files_bind :: proc(op: ^Operation, limits: sa.Limits) -> bool {
 	for paths, writable in ([2][]string{op.command.read_grants, op.command.create_grants}) {
 		for path in paths {
-			root, _, valid := file_parent(path)
+			root, valid := invocation_policy_root(op.env.account, op.main.need.profile,
+				op.command.account, path, op.allocator)
 			if !valid {return false}
 			found := false
 			for entry in op.file_roots[:op.file_count] {
@@ -83,7 +86,12 @@ invocation_files_bind :: proc(op: ^Operation, limits: sa.Limits) -> bool {
 			if op.file_count == len(op.file_roots) {return false}
 			need := op.main.need
 			need.file_root = root
-			if writable == 0 {need.limits.file_bytes = limits.file_bytes}
+			if writable == 0 && op.command.output_path == "" {
+				need.limits.file_bytes = limits.file_bytes
+			} else {
+				need.limits.file_bytes = max(need.limits.file_bytes,
+					limits.response_bytes if spec.get(op.command.id).effect == .Stream else WRITER_REPLY_BYTES)
+			}
 			binding, status := sa.bind(op.env.account, need, op.allocator)
 			if status != .Ok {return false}
 			if sa.binding_identity(&binding) != sa.binding_identity(&op.main) {
@@ -95,6 +103,13 @@ invocation_files_bind :: proc(op: ^Operation, limits: sa.Limits) -> bool {
 				sa.binding_destroy(&binding)
 				return false
 			}
+			identity, checked := digest_fd_identity(fd)
+			if !checked {
+				_ = posix.close(fd)
+				sa.binding_destroy(&binding)
+				return false
+			}
+			op.file_identities[op.file_count] = identity
 			op.file_roots[op.file_count], op.file_bindings[op.file_count] = {root, fd}, binding
 			op.file_count += 1
 		}
@@ -104,8 +119,13 @@ invocation_files_bind :: proc(op: ^Operation, limits: sa.Limits) -> bool {
 
 @(private)
 invocation_files_current :: proc(op: ^Operation) -> bool {
-	for &binding in op.file_bindings[:op.file_count] {
+	for &binding, i in op.file_bindings[:op.file_count] {
 		if sa.revalidate(op.env.account, &binding) != .Ok {return false}
+		current := open_file_root(op.file_roots[i].path)
+		if current < 0 {return false}
+		identity, checked := digest_fd_identity(current)
+		closed := posix.close(current) == .OK
+		if !closed || !checked || identity != op.file_identities[i] {return false}
 	}
 	return true
 }
@@ -133,6 +153,7 @@ invocation_media_close :: proc(op: ^Operation) -> bool {
 	m := op.media
 	if m == nil {return true}
 	for &binding in m.rights[:m.count] {sa.binding_destroy(&binding)}
+	op.media = nil
 	return media_close(&m.state)
 }
 
@@ -151,9 +172,19 @@ invocation_extend_access :: proc(op: ^Operation) {
 	op.main_access.rights = finish(&h)
 	digest_init(&h, "noko.x.invocation-policies.v1")
 	frame_bytes(&h, op.main_access.generation[:])
-	for &binding in op.file_bindings[:op.file_count] {
+	if op.memory != nil {
+		frame_bytes(&h, op.memory.policy.generation[:])
+		for &id, i in op.memory.file_ids[:op.memory.count] {
+			frame_bytes(&h, id[:])
+			frame_number(&h, u64(op.memory.coordinates[i].device))
+			frame_number(&h, u64(op.memory.coordinates[i].inode))
+		}
+	}
+	for &binding, i in op.file_bindings[:op.file_count] {
 		generation := generation_digest(&binding, nil)
 		frame_bytes(&h, generation[:])
+		frame_number(&h, u64(op.file_identities[i].device))
+		frame_number(&h, u64(op.file_identities[i].inode))
 	}
 	if op.media != nil {
 		for &binding in op.media.rights[:op.media.count] {
@@ -188,9 +219,23 @@ invocation_media_bind :: proc(op: ^Operation, m: ^Invocation_Media) -> soc.Categ
 			account = alias, right = {sa.Operation(right.id), right.name}, grant = {sa.Operation(right.id), right.name},
 			target = op.main.need.target, limits = op.main.need.limits}
 		if role == .X_Reader {
-			need.limits.request_bytes = 0
-			need.limits.requests = u32(max(1, len(o.attachments))) * u32(MEDIA_MAX_POLLS)
+			capacity, inspected := invocation_capacity(op.env.account, role, alias, op.allocator)
+			files := u64(max(1, len(o.attachments)))
+			polls := min(u64(MEDIA_MAX_POLLS), u64(capacity.requests)/files,
+				capacity.response_bytes/(files*WRITER_REPLY_BYTES))
+			if !inspected || polls == 0 {return .Denied}
+			m.polls = u8(polls)
+			need.limits.file_bytes, need.limits.request_bytes = 0, 0
+			need.limits.requests = u32(files*polls)
 			need.limits.response_bytes = WRITER_REPLY_BYTES * u64(need.limits.requests)
+		}
+		if role == .X_Writer {
+			capacity, inspected := invocation_capacity(op.env.account, role, alias, op.allocator)
+			if !inspected || capacity.request_bytes == 0 {return .Denied}
+			need.limits.file_bytes = 0
+			need.limits.requests = min(capacity.requests, u32(MEDIA_MAX_PHASES))
+			need.limits.request_bytes = min(capacity.request_bytes, spec.MAX_FILE_BYTES + u64(MEDIA_MAX_PHASES)*spec.MAX_DOCUMENT)
+			need.limits.response_bytes = min(capacity.response_bytes, u64(need.limits.requests)*WRITER_REPLY_BYTES)
 		}
 		binding: sa.Binding
 		status: auth.Status
@@ -261,7 +306,9 @@ invocation_media_credential :: proc(user: rawptr, phase: Media_Phase, input: soc
 			op.signature = signed
 		}
 	}
-	m.sent, m.seal = wire, seal
+	target, allocated := strings.clone(wire.target, op.allocator)
+	if allocated != nil {return nil, false}
+	m.sent, m.seal = {authority = wire.authority, target = target, method = wire.method, x_upload = wire.x_upload}, seal
 	if op.signature != nil {return op.signature, true}
 	return sa.lease_secret(&op.main_lease), true
 }
@@ -356,7 +403,8 @@ invocation_media_plan :: proc(op: ^Operation, ctx: ^soc.Context, preview: soc.Di
 		if !valid {return {}, .Invalid}
 		refs: [spec.MAX_ATTACHMENTS]spec.File_Ref
 		for path, i in paths[:n] {
-			ref, category := media_describe_file(ctx, op.main_access, files, path.path, path.limit, op.allocator)
+			ref, category := media_describe_file(ctx, op.main_access, files, path.path,
+				min(path.limit, op.main.need.limits.file_bytes), op.allocator)
 			if category != .Complete {return {}, category}
 			refs[i] = ref
 		}
@@ -370,7 +418,7 @@ invocation_media_plan :: proc(op: ^Operation, ctx: ^soc.Context, preview: soc.Di
 			if err != nil {return {}, .Unsent}
 			for &item in refs {
 				limit, _ := media_file_kind(item.kind, writer_dm(cmd.id), cmd.credential == .OAuth1)
-				ref, status := media_describe_file(ctx, op.main_access, files, item.ref.path, limit, op.allocator)
+				ref, status := media_describe_file(ctx, op.main_access, files, item.ref.path, min(limit, op.main.need.limits.file_bytes), op.allocator)
 				if status != .Complete {return {}, status}
 				item.ref = ref
 			}
@@ -378,16 +426,29 @@ invocation_media_plan :: proc(op: ^Operation, ctx: ^soc.Context, preview: soc.Di
 		} else {
 			ref, ok := spec.value(&cmd.operands, "filePath").(spec.File_Ref)
 			if !ok {return {}, .Invalid}
-			observed, status := media_describe_file(ctx, op.main_access, files, ref.path, spec.MAX_FILE_BYTES, op.allocator)
+			observed, status := media_describe_file(ctx, op.main_access, files, ref.path, op.main.need.limits.file_bytes, op.allocator)
 			if status != .Complete {return {}, status}
 			values := spec.values_of(cmd.operands.args)
 			values[spec.parameter_index(cmd.id, "filePath")] = observed
 			cmd.operands.args = spec.arguments(cmd.id, values)
 		}
 	}
+	max_file := op.main.need.limits.file_bytes
+	total: u64
+	for attachment in cmd.operands.attachments {
+		if attachment.ref.length > max_file-total {return {}, .Denied}
+		total += attachment.ref.length
+	}
+	if ref, supplied := spec.value(&cmd.operands, "filePath").(spec.File_Ref); supplied && ref.length > max_file {
+		return {}, .Denied
+	}
 	m := op.media
 	inputs := Plan_Inputs{}
 	if op.env.invocation != nil {inputs = op.env.invocation.plan}
+	if cmd.previous != {} {
+		if inputs.previous != {} && inputs.previous != cmd.previous {return {}, .Invalid}
+		inputs.previous = cmd.previous
+	}
 	limits := transport.default_limits()
 	limits.body = WRITER_REPLY_BYTES
 	options := Media_Options{main = {op.main_access, op.main.need.limits.request_bytes},
@@ -396,13 +457,16 @@ invocation_media_plan :: proc(op: ^Operation, ctx: ^soc.Context, preview: soc.Di
 		match_publish = invocation_media_publish_match}
 	plan, category := media_prepare(&m.state, ctx, cmd^, options, inputs, preview, op.allocator)
 	if category != .Complete {return {}, category}
+	if !invocation_media_cost(op) {return {}, .Denied}
+	for f, i in m.state.files[:m.state.file_count] {m.coordinates[i] = f.ref.path}
+	plan.x_file_coordinates = m.coordinates[:m.state.file_count]
 	plan.user, plan.materialize, plan.match = op, invocation_media_single, invocation_media_match
 	if cmd.operands.attachments != nil {
 		count := 0
 		for _, i in plan.phases {
 			recipe, ready := media_status_recipe(&m.state, u32(i+1))
 			if !ready {continue}
-			m.steps[count] = {recipe.ordinal, recipe.phase.access, recipe.phase.authority, MEDIA_MAX_POLLS,
+			m.steps[count] = {recipe.ordinal, recipe.phase.access, recipe.phase.authority, m.polls,
 				time.Second, (60 if recipe.dm else 5)*time.Second}
 			count += 1
 		}
@@ -416,8 +480,18 @@ invocation_media_plan :: proc(op: ^Operation, ctx: ^soc.Context, preview: soc.Di
 
 @(private)
 invocation_rights_valid :: proc(cmd: ^Command, operands: ^spec.Operands, mode: spec.Effect) -> bool {
+	if cmd.protected_graphql && cmd.protected_input == {} {return false}
+	if mode == .Read && is_memory_command(cmd) {
+		if cmd.reader_account != "" || len(cmd.create_grants) != 0 || cmd.output_path != "" ||
+		   cmd.protected_input != {} || cmd.media_arguments != "" || len(cmd.read_grants) == 0 ||
+		   len(cmd.read_grants) > READER_MEMORY_PARTS {return false}
+		for path, i in cmd.read_grants {
+			if !spec.absolute_input_path(path) || slice.contains(cmd.read_grants[:i], path) {return false}
+		}
+		return true
+	}
 	related, ok := spec.rights_for(operands)
-	if !ok {return false}
+	if !ok || len(cmd.memory_refs) != 0 {return false}
 	finalize := cmd.id == .finalize_media_upload && cmd.reader_account != ""
 	if finalize {related.related[0], related.count = spec.secondary_right(.Media_Status), 1}
 	if len(cmd.related) != int(related.count) {return false}
@@ -463,7 +537,7 @@ invocation_plan :: proc(op: ^Operation, ctx: ^soc.Context, preview: soc.Digest, 
 		plan := prepare(op, preview, phase)
 		recipe, ok := invocation_status_recipe(op, 1)
 		if !ok {return {}, .Invalid}
-		media.steps[0] = {1, recipe.phase.access, recipe.phase.authority, MEDIA_MAX_POLLS, time.Second, 5*time.Second}
+		media.steps[0] = {1, recipe.phase.access, recipe.phase.authority, media.polls, time.Second, 5*time.Second}
 		plan.materialize, plan.materialize_prefix = nil, invocation_finalize_prefix
 		plan.processing = media.steps[:1]
 		plan.build_check, plan.match_check, plan.check_delay = invocation_media_build_check,
@@ -475,20 +549,24 @@ invocation_plan :: proc(op: ^Operation, ctx: ^soc.Context, preview: soc.Digest, 
 	}
 	bound := invocation_media_bind(op, media)
 	if bound != .Complete {return {}, bound}
+	if op.command.reconcile {return media_recovery_plan(op, ctx)}
 	return invocation_media_plan(op, ctx, preview)
 }
 
 @(private)
 invocation_publish_selected :: proc(op: ^Operation, ctx: ^soc.Context) -> soc.Category {
 	parent, leaf, ok := file_parent(op.command.output_path)
-	if !ok {return .Invalid}
-	for root in op.file_roots[:op.file_count] {
-		if root.path != parent {continue}
-		if !journal.private_directory(root.root) {return .Denied}
-		return soc.publish_selected(ctx, op.main_access, root.root, leaf,
-			transmute([]u8)op.projected, WRITER_REPLY_BYTES)
+	if !ok || !invocation_files_current(op) {return .Invalid}
+	root, _, anchored := media_resolve_file(op.file_roots[:op.file_count], op.command.output_path)
+	if !anchored || root < 0 {return .Denied}
+	dir := open_file_root(parent)
+	if dir < 0 {return .Denied}
+	category := soc.Category.Denied
+	if journal.private_directory(dir) {
+		category = soc.publish_selected(ctx, op.main_access, dir, leaf, transmute([]u8)op.projected, WRITER_REPLY_BYTES)
 	}
-	return .Denied
+	if posix.close(dir) != .OK {return .Unknown}
+	return category
 }
 
 @(private)
@@ -509,4 +587,91 @@ invocation_finalize_prefix :: proc(user: rawptr, ordinal: u32, phase: soc.Phase,
 	if len(prefix) != 0 {return {}, false}
 	empty: soc.Outcome
 	return materialize(user, ordinal, phase, &empty, a)
+}
+
+@(private)
+invocation_capacity :: proc(env: ^sa.Env, role: sa.Profile, alias: string, a: mem.Allocator) -> (sa.Limits, bool) {
+	summary, status := sa.observe(env, role, alias)
+	if status != .Ok {return {}, false}
+	defer auth.summary_destroy(&summary)
+	policy, decoded := sa.policy_decode(summary.policy, env.owner, env.catalog, a)
+	defer sa.policy_destroy(&policy, a)
+	return policy.limits, decoded == .Ok
+}
+
+@(private)
+invocation_media_cost :: proc(op: ^Operation) -> bool {
+	m := op.media
+	state := &m.state
+	requests: [MAX_RELATED_RIGHTS+1]u32
+	bytes: [MAX_RELATED_RIGHTS+1]u64
+	// Use maximum-width provider IDs for the same request sizing that the
+	// media preflight uses. The actual wire is checked again per phase.
+	ids := [spec.MAX_ATTACHMENTS]string{"18446744073709551615", "18446744073709551614",
+	                                    "18446744073709551613", "18446744073709551612"}
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena, op.allocator, op.allocator)
+	defer mem.dynamic_arena_destroy(&arena)
+	for row in state.rows[:state.count] {
+		defer mem.dynamic_arena_free_all(&arena)
+		a := mem.dynamic_arena_allocator(&arena)
+		i := m.count
+		limit := op.main.need.limits
+		for binding, j in m.access[:m.count] {
+			if row.access == binding.access {i, limit = j, m.rights[j].need.limits; break}
+		}
+		wire: soc.Wire
+		valid: bool
+		#partial switch row.kind {
+		case .Standalone:
+			wire, valid = state.standalone, true
+		case .Publish:
+			wire, valid = media_publish_wire(state, row, ids[:state.file_count], a)
+		case:
+			id := ids[0] if row.kind != .Initialize else ""
+			wire, valid = media_upload_wire(state, row, id, a)
+		}
+		if !valid || requests[i] >= limit.requests {return false}
+		requests[i] += 1
+		cost := u64(len(wire.body))+u64(len(wire.prefix))+u64(len(wire.suffix))+wire.region.length
+		if cost > limit.request_bytes-bytes[i] || u64(requests[i])*wire.limits.body > limit.response_bytes {return false}
+		bytes[i] += cost
+	}
+	return true
+}
+
+@(private)
+is_memory_command :: proc(cmd: ^Command) -> bool {
+	return (cmd.id == .posts || cmd.id == .search_posts || cmd.id == .following_timeline) &&
+	       len(cmd.related) == 1 && cmd.related[0] == (Related_Right{spec.secondary_right(.Memory_Read), cmd.account})
+}
+
+@(private)
+invocation_policy_root :: proc(env: ^sa.Env, role: sa.Profile, alias, path: string,
+                                a: mem.Allocator) -> (string, bool) {
+	if !spec.absolute_input_path(path) {return "", false}
+	summary, status := sa.observe(env, role, alias)
+	if status != .Ok {return "", false}
+	defer auth.summary_destroy(&summary)
+	policy, decoded := sa.policy_decode(summary.policy, env.owner, env.catalog, a)
+	defer sa.policy_destroy(&policy, a)
+	if decoded != .Ok {return "", false}
+	best := ""
+	for root in policy.roots {
+		if len(root) <= len(best) || len(root) >= len(path) {continue}
+		if root == "/" || strings.has_prefix(path, root) && path[len(root)] == '/' {best = root}
+	}
+	if best == "" {return "", false}
+	root, err := strings.clone(best, a)
+	return root, err == nil
+}
+
+@(private)
+invocation_close_resources :: proc(op: ^Operation) -> bool {
+	media_closed := invocation_media_close(op)
+	roots_closed := invocation_files_close(op)
+	document_closed := protected_input_close(&op.protected)
+	memory_closed := memory_close(op.memory)
+	op.memory = nil
+	return media_closed && roots_closed && document_closed && memory_closed
 }

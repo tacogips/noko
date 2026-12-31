@@ -43,13 +43,7 @@ x_cli_open :: proc(host: ^X_CLI_Host, timeout_ms: u32, origin: sa.Origin, creden
 	root_buf: [approot.MAX_PATH]u8
 	root, located := approot.locate(home, .App, root_buf[:])
 	if !located {return false}
-	if !local_only {
-		credentials, joined := strings.concatenate({root, "/credentials"}, allocator)
-		if joined != nil {return false}
-		st: auth.Status
-		host.credentials, st = auth.open(credentials, import_login)
-		if st != .Ok {return false}
-	}
+	if !local_only && !x_cli_open_credentials(host, root, allocator, import_login) {return false}
 	deadline := time.tick_add(time.tick_now(), time.Duration(timeout_ms) * time.Millisecond)
 	host.account = {store = &host.credentials, owner = "local", catalog = x.account_catalog, scopes_allow = x.account_scopes_allow,
 		now = x_cli_now, gate = {live = x_cli_active, active = x_cli_active, deadline = deadline}}
@@ -66,6 +60,15 @@ x_cli_open :: proc(host: ^X_CLI_Host, timeout_ms: u32, origin: sa.Origin, creden
 		}
 	}
 	return true
+}
+
+@(private)
+x_cli_open_credentials :: proc(host: ^X_CLI_Host, root: string, a: mem.Allocator, create: bool) -> bool {
+	credentials, joined := strings.concatenate({root, "/credentials"}, a)
+	if joined != nil {return false}
+	status: auth.Status
+	host.credentials, status = auth.open(credentials, create)
+	return status == .Ok
 }
 
 @(private)
@@ -129,15 +132,30 @@ x_connector_run :: proc(args: []string) -> (int, bool) {
 		input = allocated[:n]
 	}
 	invocation, parsed := x.cli_parse(args[1:], input, allocator)
-	if !parsed {return service_error("noko: x: invalid operation, operands or grant\n", 2), true}
+	if !parsed {
+		if invocation.unsupported {return service_error("noko: x: UNSUPPORTED (10) GraphQL operation\n", 2), true}
+		return service_error("noko: x: invalid operation, operands or grant\n", 2), true
+	}
 	command := invocation.command
 	host: X_CLI_Host
 	timeout := command.operands.timeout_ms if command.verb != .Status else 30000
 	streaming := xs.get(command.id).effect == .Stream
 	if streaming {timeout = 1000 * x.stream_duration(command)}
 	if command.id == .collect {timeout = min(timeout, 30_000)}
+	collection_status := command.id == .collect && command.verb == .Status
 	opened := x_cli_open(&host, timeout, command.origin, command.credential,
-		command.verb != .Read, command.verb == .Plan, allocator, x_cli_local(command), anchor = x_cli_local_input(command))
+		command.verb != .Read, command.verb == .Plan, allocator, x_cli_local(command) || collection_status,
+		anchor = x_cli_local_input(command) || len(command.read_grants) != 0)
+	if opened && collection_status {
+		local, checked := x.collection_status_local(&host.effects, command)
+		if !checked { _ = x_cli_close(&host); return service_error("noko: x: collection intent refused\n", 2), true }
+		if !local {
+			root_buf: [approot.MAX_PATH]u8
+			home := os.get_env("HOME", allocator)
+			root, located := approot.locate(home, .App, root_buf[:])
+			opened = located && x_cli_open_credentials(&host, root, allocator, false)
+		}
+	}
 	if !opened {
 		_ = x_cli_close(&host)
 		return service_error("noko: x: private account or journal unavailable\n", 1), true
@@ -166,8 +184,13 @@ x_connector_run :: proc(args: []string) -> (int, bool) {
 	}
 	if !x_cli_close(&host) {return service_error("noko: x: private journal close failed\n", 1), true}
 	if result.written == 0 {return service_error("noko: x: operation did not complete\n", code), true}
-	text := out[:result.written]
-	if !pdfcli.write_all(.Out, string(text)) ||
+	text := string(out[:result.written])
+	if invocation.pretty && !invocation.reader {
+		formatted, ok := x.cli_format(text, len(out), allocator)
+		if !ok {return 1, true}
+		text = formatted
+	}
+	if !pdfcli.write_all(.Out, text) ||
 	   (text[len(text)-1] != '\n' && !pdfcli.write_all(.Out, "\n")) {return 1, true}
 	return code, true
 }

@@ -3,6 +3,7 @@ package soc_effects
 import "core:crypto"
 import "core:crypto/hash"
 import "core:fmt"
+import "core:strings"
 import "core:sys/posix"
 import "core:time"
 import store "../intentstore"
@@ -12,9 +13,13 @@ plan_digest :: proc(plan: ^Plan) -> (Digest, bool) {
 	if plan == nil || !valid_access(plan.access) || plan.resource == {} || plan.action == {} ||
 	   plan.operands == {} || len(plan.phases) < 1 || len(plan.phases) > MAX_PHASES || len(plan.files) > MAX_FILE_REFS ||
 	   plan.match == nil || !processing_plan_valid(plan) {return {}, false}
+	x_paths := len(plan.x_file_coordinates) != 0
+	if x_paths && (plan.access.family != .X || len(plan.x_file_coordinates) != len(plan.files)) {return {}, false}
 	h: hash.Context
 	hash.init(&h, .SHA256)
-	text_frame(&h, "noko.social.plan.v2" if len(plan.processing) != 0 else "noko.social.plan.v1")
+	domain := "noko.social.plan.v2" if len(plan.processing) != 0 else "noko.social.plan.v1"
+	if x_paths {domain = "noko.social.plan.x-files.v1"}
+	text_frame(&h, domain)
 	number_frame(&h, u64(plan.access.family))
 	number_frame(&h, u64(plan.access.operation))
 	frame(&h, plan.access.owner[:])
@@ -40,8 +45,16 @@ plan_digest :: proc(plan: ^Plan) -> (Digest, bool) {
 		if file.path == "" || len(file.path) > 4096 || file.length == 0 || file.digest == {} || file.identity == {} {
 			return {}, false
 		}
+		if x_paths {
+			path := plan.x_file_coordinates[index]
+			if !x_plan_file_coordinate(path, file.path) {return {}, false}
+			for previous in plan.x_file_coordinates[:index] {
+				if previous == path {return {}, false}
+			}
+			text_frame(&h, path)
+		}
 		for previous in plan.files[:index] {
-			if previous.path == file.path || previous.identity == file.identity {return {}, false}
+			if (!x_paths && previous.path == file.path) || previous.identity == file.identity {return {}, false}
 		}
 		text_frame(&h, file.path)
 		number_frame(&h, file.length)
@@ -60,6 +73,21 @@ plan_digest :: proc(plan: ^Plan) -> (Digest, bool) {
 		number_frame(&h, u64(step.max_delay))
 	}
 	return finish(&h), true
+}
+
+@(private)
+x_plan_file_coordinate :: proc(path, relative: string) -> bool {
+	if len(path) < 2 || len(path) > 4096 || path[0] != '/' ||
+	   !strings.has_suffix(path, relative) || len(relative) >= len(path) ||
+	   path[len(path)-len(relative)-1] != '/' {return false}
+	for rest := path[1:]; true; {
+		part, delimiter, next := strings.partition(rest, "/")
+		if part == "" || part == "." || part == ".." || len(part) > 255 {return false}
+		for b in transmute([]u8)part {if b < 32 || b == 127 || b == '\\' {return false}}
+		if delimiter == "" {return true}
+		rest = next
+	}
+	return false
 }
 
 @(private)

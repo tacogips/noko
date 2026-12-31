@@ -25,7 +25,7 @@ x_workflow_command :: proc(view: fp.X_View, grant: ^X_Grant, preview: bool, allo
 	if view.operation == .digest {cmd.origin, cmd.credential = .Invalid, .Invalid}
 	r := &grant.rights
 	cmd.read_grants, cmd.create_grants = r.read.paths[:r.read.count], r.create.paths[:r.create.count]
-	cmd.output_path, cmd.protected_input = view.output, view.protected_input
+	cmd.output_path, cmd.protected_input, cmd.memory_refs = view.output, view.protected_input, view.memory
 	has_status := r.reader_grant == spec.secondary_right(.Media_Status).name
 	count := int(r.related_count)+int(has_status)
 	if count > 0 {
@@ -46,7 +46,7 @@ x_workflow_command :: proc(view: fp.X_View, grant: ^X_Grant, preview: bool, allo
 			cmd.verb, cmd.approval = .Apply, approval
 		}
 	}
-	return cmd, true
+	return cmd, x.preflight_local_semantics(cmd, allocator)
 }
 
 @(private)
@@ -129,14 +129,16 @@ x_workflow_dispatch :: proc(env: ^x.Environment, dispatch: ^Native_Dispatch, out
 		active.account = &auth_env
 	}
 	deadline := dispatch.deadline
-	if active.effects.deadline != {} && time.tick_diff(active.effects.deadline, deadline) < 0 {deadline = active.effects.deadline}
-	auth_env.gate.ctx, auth_env.gate.live, auth_env.gate.active = dispatch.live_ctx, dispatch.live, dispatch.active
+	if active.effects.deadline != {} && time.tick_diff(active.effects.deadline, deadline) > 0 {deadline = active.effects.deadline}
+	// lifetime: the dispatch and original host context are borrowed until
+	// the foreground connector call, including its callbacks, returns.
+	gate := Saved_X_Gate{dispatch, env.effects, launch}
+	auth_env.gate.ctx, auth_env.gate.live, auth_env.gate.active = &gate, saved_x_live, saved_x_active
 	auth_env.gate.deadline = deadline
 	active.effects.deadline, active.effects.cancel = deadline, (^transport.Cancel)(dispatch.cancel)
-	active.effects.user, active.effects.live = dispatch.live_ctx, dispatch.live
-	// Test contexts belong to the separately injected test host. The
-	// production dispatch owns the saved worker's callback context.
-	active.effects.authorize, active.effects.fault = nil, nil
+	active.effects.user, active.effects.live = &gate, saved_x_live
+	active.effects.authorize, active.effects.fault = saved_x_authorize, saved_x_fault
+	active.effects.wall_seconds = saved_x_wall
 	if spec.get(cmd.id).effect == .Stream {
 		stream, valid := x.stream_saved_file(&active, cmd, launch, allocator)
 		if !valid {return 0, .Lost}
@@ -165,7 +167,7 @@ x_workflow_dispatch :: proc(env: ^x.Environment, dispatch: ^Native_Dispatch, out
 @(private)
 x_extended_view :: proc(v: fp.X_View, g: ^X_Grant) -> bool {
 	return v.operation > .publish_article || v.choices != {} || g.primary == spec.secondary_right(.Rules_Validate) ||
-	       v.output != "" || v.operands.local.source != nil || v.operands.attachments != nil ||
+	       v.output != "" || len(v.memory) != 0 || v.operands.local.source != nil || v.operands.attachments != nil ||
 	       v.operands.projection.fields != nil
 }
 
@@ -211,4 +213,45 @@ x_saved_launch_commitment :: proc(p: Native_Connector_Dispatch, preview: soc.Dig
 	out: soc.Digest
 	hash.final(&h, out[:])
 	return out, out != {}
+}
+
+@(private)
+Saved_X_Gate :: struct {
+	dispatch: ^Native_Dispatch,
+	source: soc.Context,
+	launch: soc.Digest,
+}
+
+@(private)
+saved_x_active :: proc(user: rawptr) -> bool {
+	gate := cast(^Saved_X_Gate)user
+	d := gate.dispatch
+	return d.active(d.live_ctx) && !transport.cancelled((^transport.Cancel)(d.cancel))
+}
+
+@(private)
+saved_x_live :: proc(user: rawptr) -> bool {
+	gate := cast(^Saved_X_Gate)user
+	d := gate.dispatch
+	return saved_x_active(user) && d.live(d.live_ctx) &&
+	       (gate.source.live == nil || gate.source.live(gate.source.user))
+}
+
+@(private)
+saved_x_authorize :: proc(user: rawptr, request: soc.Authorization) -> bool {
+	gate := cast(^Saved_X_Gate)user
+	return saved_x_live(user) && (request.launch == {} || request.launch == gate.launch) &&
+	       (gate.source.authorize == nil || gate.source.authorize(gate.source.user, request))
+}
+
+@(private)
+saved_x_fault :: proc(user: rawptr, point: soc.Fault, ordinal: u32) -> bool {
+	gate := cast(^Saved_X_Gate)user
+	return gate.source.fault == nil || gate.source.fault(gate.source.user, point, ordinal)
+}
+
+@(private)
+saved_x_wall :: proc(user: rawptr) -> i64 {
+	gate := cast(^Saved_X_Gate)user
+	return gate.source.wall_seconds(gate.source.user) if gate.source.wall_seconds != nil else 0
 }

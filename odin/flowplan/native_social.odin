@@ -151,8 +151,8 @@ decode_social :: proc(op: Native_Op, row: Social_Row, account: string, literal: 
 	#partial switch op {
 	case .X:
 		id := x.ID(row.id)
-		value, choices, output, protected_input, ok := x_workflow_decode(id, literal, x_backing)
-		if ok {return X_Record{{version = SOCIAL_NATIVE_VERSION, operation = id, account = account, operands = value, choices = choices, output = output, protected_input = protected_input}}, true}
+		value, choices, output, protected_input, memory, ok := x_workflow_decode(id, literal, x_backing)
+		if ok {return X_Record{{version = SOCIAL_NATIVE_VERSION, operation = id, account = account, operands = value, choices = choices, output = output, protected_input = protected_input, memory = memory}}, true}
 	case .YouTube:
 		id := youtube.ID(row.id)
 		value, ok := youtube_workflow_decode(id, literal)

@@ -19,11 +19,11 @@ x_workflow_preview :: proc(view: fp.X_View, grant: ^rh.X_Grant, pinned: rh.Nativ
 	if !valid || !selected {return 2}
 	host: X_CLI_Host
 	if !x_cli_open(&host, command.operands.timeout_ms, command.origin, command.credential,
-		command.verb == .Plan, command.verb == .Plan, allocator, x_cli_local(command), anchor = x_cli_local_input(command)) {
+		command.verb == .Plan, command.verb == .Plan, allocator, x_cli_local(command), anchor = x_cli_local_input(command) || len(command.memory_refs) != 0) {
 		_ = x_cli_close(&host)
 		return 1
 	}
-	result_buf: [1024]u8
+	result_buf: [8192]u8
 	code, outcome := x.execute(&host.effects, command, result_buf[:], allocator, preview)
 	n := outcome.written
 	if !x_cli_close(&host) {return 1}
@@ -49,7 +49,7 @@ x_workflow_bind_pinned :: proc(view: fp.X_View, grant: ^rh.X_Grant, pinned: rh.N
 	if !valid || !selected {return {}, false}
 	host: X_CLI_Host
 	if !x_cli_open(&host, command.operands.timeout_ms, command.origin, command.credential,
-		command.verb == .Apply, false, allocator, x_cli_local(command), anchor = x_cli_local_input(command)) {
+		command.verb == .Apply, false, allocator, x_cli_local(command), anchor = x_cli_local_input(command) || len(command.memory_refs) != 0) {
 		_ = x_cli_close(&host)
 		return {}, false
 	}
@@ -72,7 +72,7 @@ x_workflow_run :: proc(dispatch: ^rh.Native_Dispatch, out: []u8, allocator: mem.
 	if !valid {return 0, .Refused}
 	host: X_CLI_Host
 	if !x_cli_open(&host, command.operands.timeout_ms, command.origin, command.credential,
-		command.verb == .Apply, false, a, x_cli_local(command), anchor = xs.get(command.id).effect == .Stream || x_cli_local_input(command)) {
+		command.verb == .Apply, false, a, x_cli_local(command), anchor = xs.get(command.id).effect == .Stream || x_cli_local_input(command) || len(command.memory_refs) != 0) {
 		_ = x_cli_close(&host)
 		return 0, .Refused
 	}

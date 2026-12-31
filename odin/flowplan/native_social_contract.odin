@@ -47,6 +47,7 @@ X_View :: struct {
 	choices: x.Choices,
 	output: string,
 	protected_input: x.File_Ref,
+	memory: []x.File_Ref,
 }
 
 YouTube_View :: struct {

@@ -115,6 +115,9 @@ Plan :: struct {
 	previous: Intent_ID, // prior attempt verified to have made no effect, if any
 	phases: []Phase, // one-based implicit predecessor chain
 	files: []File_Ref, // same canonical order at preview and apply
+	// X can borrow identically named relative files from different policy
+	// roots. These absolute policy coordinates identify the ordered pins.
+	x_file_coordinates: []string,
 	pinned: []^Checked_File, // apply borrows a verified handle per file
 	user: rawptr,
 	materialize: Materialize,

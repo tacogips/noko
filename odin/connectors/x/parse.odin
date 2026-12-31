@@ -20,12 +20,14 @@ Command :: struct {
 	credential: sa.Credential_Kind,
 	operands: spec.Operands,
 	approval: soc.Approval,
+	previous: soc.Intent_ID,
 	primary: spec.Right,
 	related: []Related_Right,
 	read_grants, create_grants: []string,
 	media_arguments, output_path: string,
 	protected_input: spec.File_Ref,
-	reconcile, describe_media: bool,
+	memory_refs: []spec.File_Ref,
+	reconcile, describe_media, protected_graphql: bool,
 }
 
 // Canonical GraphQL argument names are used in the checked JSON object.
@@ -87,14 +89,14 @@ decode_selection :: proc(text: string) -> (spec.Selection, bool) {
 }
 
 @(private)
-Flag :: enum u8 {Account, Grant, Args, Select, Target, Reader, Reader_Right, Timeout, Correlation, Apply, Confirm, Status, Plan, Origin, Credential, Reconcile}
+Flag :: enum u8 {Account, Grant, Args, Select, Target, Reader, Reader_Right, Timeout, Correlation, Apply, Confirm, Status, Plan, Origin, Credential, Reconcile, Previous}
 
 @(private)
 FLAGS := [Flag]string{
 	.Account = "--account", .Grant = "--grant", .Args = "--arguments", .Select = "--select",
 	.Target = "--target-account", .Reader = "--reader-account", .Reader_Right = "--reader-grant",
 	.Timeout = "--timeout-ms", .Correlation = "--correlation", .Apply = "--apply", .Confirm = "--confirm",
-	.Status = "--status", .Plan = "--plan", .Origin = "--origin", .Credential = "--credential", .Reconcile = "--reconcile",
+	.Status = "--status", .Plan = "--plan", .Origin = "--origin", .Credential = "--credential", .Reconcile = "--reconcile", .Previous = "--previous",
 }
 
 @(private)
@@ -157,7 +159,7 @@ parse_network :: proc(argv: []string, allocator: mem.Allocator, lowered: spec.Op
 			if flag in seen {return {}, false}
 			found = true
 			seen += {flag}
-			if flag != .Plan && flag != .Reconcile {
+			if flag != .Plan {
 				i += 1
 				if i == len(argv) || argv[i] == "" {return {}, false}
 				args[flag] = argv[i]
@@ -266,7 +268,13 @@ parse_network :: proc(argv: []string, allocator: mem.Allocator, lowered: spec.Op
 	policy, valid := command_operands(cmd.operands)
 	if !valid || cmd.primary != spec.primary_right(&policy) {return {}, false}
 	if spec.needs_approval(&policy) {
-		if .Plan in seen {
+		if .Reconcile in seen {
+			if .Plan in seen || .Apply in seen || .Confirm in seen ||
+			   !decode_fixed(args[.Reconcile], cmd.approval.id[:]) || cmd.approval.id == {} {
+				return {}, false
+			}
+			cmd.verb = .Apply
+		} else if .Plan in seen {
 			if .Apply in seen || .Confirm in seen {return {}, false}
 			cmd.verb = .Plan
 		} else {
@@ -279,6 +287,7 @@ parse_network :: proc(argv: []string, allocator: mem.Allocator, lowered: spec.Op
 		cmd.verb = .Read
 	}
 	cmd.reconcile = .Reconcile in seen
+	if .Previous in seen && (!decode_fixed(args[.Previous], cmd.previous[:]) || cmd.previous == {}) {return {}, false}
 	if !command_valid(&cmd) {return {}, false}
 	if spec.single_request(id) && cmd.operands.attachments == nil && cmd.protected_input.path == "" {
 		host := spec.ORIGIN if cmd.origin == .X else spec.LEGACY_ORIGIN

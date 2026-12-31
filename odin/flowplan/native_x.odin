@@ -32,10 +32,11 @@ X_Backing :: struct {
 	ids: [100]string,
 	attachments: [x.MAX_ATTACHMENTS]x.Attachment,
 	projection: [x.MAX_PROJECTION_FIELDS]x.Projection_Field,
+	memory: [16]x.File_Ref,
 }
 
 @(private)
-x_workflow_decode :: proc(id: x.ID, object: Social_Literal, backing: ^X_Backing) -> (x.Operands, x.Choices, string, x.File_Ref, bool) {
+x_workflow_decode :: proc(id: x.ID, object: Social_Literal, backing: ^X_Backing) -> (x.Operands, x.Choices, string, x.File_Ref, []x.File_Ref, bool) {
 	row := x.get(id)
 	values: [x.MAX_ARGS]x.Value
 	selection: x.Selection
@@ -46,6 +47,7 @@ x_workflow_decode :: proc(id: x.ID, object: Social_Literal, backing: ^X_Backing)
 	projection: x.Projection
 	local_mode: x.Local_Mode
 	protected_input: x.File_Ref
+	memory: []x.File_Ref
 	origin, credential: Maybe(string)
 	member: Social_Literal
 	for {
@@ -56,47 +58,69 @@ x_workflow_decode :: proc(id: x.ID, object: Social_Literal, backing: ^X_Backing)
 		switch key {
 		case "origin", "credential":
 			text, valid := social_literal_text(member)
-			if !valid {return {}, {}, "", {}, false}
+			if !valid {return {}, {}, "", {}, nil, false}
 			if key == "origin" {origin = text} else {credential = text}
 		case "output":
 			output, ok = social_literal_text(member)
-			if !ok || !x.absolute_input_path(output) {return {}, {}, "", {}, false}
+			if !ok || !x.absolute_input_path(output) {return {}, {}, "", {}, nil, false}
 		case "input":
 			if id != .send_encrypted_chat_message {
 				index := x.parameter_index(id, "input")
-				if index < 0 || row.parameters[index].kind != .Local_Input {return {}, {}, "", {}, false}
+				if index < 0 || row.parameters[index].kind != .Local_Input {return {}, {}, "", {}, nil, false}
 				if _, present := social_literal_member(member, "path"); present {
 					ref, valid := social_literal_file(member, x.MAX_LOCAL_INPUT)
-					if !valid {return {}, {}, "", {}, false}
+					if !valid {return {}, {}, "", {}, nil, false}
 					local.source = x.File_Ref{ref.path, ref.length, ref.sha256}
 				} else {
 					mode, valid := x_saved_mode(id, member, false)
-					if !valid {return {}, {}, "", {}, false}
+					if !valid {return {}, {}, "", {}, nil, false}
 					local = {x.Inline_Local_Input(social_literal_raw(member)), mode}
 				}
 				continue
 			}
 			ref, valid := social_literal_file(member, x.MAX_DOCUMENT)
-			if !valid {return {}, {}, "", {}, false}
+			if !valid {return {}, {}, "", {}, nil, false}
 			protected_input = {ref.path, ref.length, ref.sha256}
+		case "memoryParts":
+			if id != .posts && id != .search_posts && id != .following_timeline ||
+			   social_literal_kind(member) != .Array {return {}, {}, "", {}, nil, false}
+			count := 0
+			part: Social_Literal
+			for {
+				_, next_part, part_found := social_literal_next(member, part)
+				if !part_found {break}
+				part = next_part
+				if count == len(backing.memory) {return {}, {}, "", {}, nil, false}
+				ref, valid := social_literal_file(part, 80_000)
+				if !valid || ref.length == 0 || ref.sha256 == {} || !x.absolute_input_path(ref.path) {
+					return {}, {}, "", {}, nil, false
+				}
+				for prior in backing.memory[:count] {
+					if prior.path == ref.path {return {}, {}, "", {}, nil, false}
+				}
+				backing.memory[count] = {ref.path, ref.length, ref.sha256}
+				count += 1
+			}
+			if count == 0 {return {}, {}, "", {}, nil, false}
+			memory = backing.memory[:count]
 		case "rootAlias":
 			projection.root_alias, ok = social_literal_text(member)
-			if !ok || projection.root_alias == "" {return {}, {}, "", {}, false}
+			if !ok || projection.root_alias == "" {return {}, {}, "", {}, nil, false}
 		case "inputMode":
 			local_mode, ok = x_saved_mode(id, member, true)
-			if !ok {return {}, {}, "", {}, false}
+			if !ok {return {}, {}, "", {}, nil, false}
 		case "select":
 			if social_literal_kind(member) == .Object {
 				count := 0
-				if !x_saved_projection(member, &backing.projection, &count, 0, 1) {return {}, {}, "", {}, false}
+				if !x_saved_projection(member, &backing.projection, &count, 0, 1) {return {}, {}, "", {}, nil, false}
 				projection.fields = backing.projection[:count]
 				continue
 			}
 			text, valid := social_literal_text(member)
-			if !valid || len(text) > 4096 {return {}, {}, "", {}, false}
+			if !valid || len(text) > 4096 {return {}, {}, "", {}, nil, false}
 			for rest := text; true; {
 				field, separator, tail := strings.partition(rest, ",")
-				if field == "" || int(selection.count) == len(selection.fields) {return {}, {}, "", {}, false}
+				if field == "" || int(selection.count) == len(selection.fields) {return {}, {}, "", {}, nil, false}
 				selection.fields[selection.count] = field
 				selection.count += 1
 				if separator == "" {break}
@@ -104,58 +128,64 @@ x_workflow_decode :: proc(id: x.ID, object: Social_Literal, backing: ^X_Backing)
 			}
 		case "timeoutMs":
 			timeout, ok = social_literal_uint(member, 600000)
-			if !ok {return {}, {}, "", {}, false}
+			if !ok {return {}, {}, "", {}, nil, false}
 		case "correlation":
 			correlation, ok = social_literal_text(member)
-			if !ok || correlation == "" {return {}, {}, "", {}, false}
+			if !ok || correlation == "" {return {}, {}, "", {}, nil, false}
 		case:
 			index := x.parameter_index(id, key)
-			if index < 0 || index >= len(values) {return {}, {}, "", {}, false}
+			if index < 0 || index >= len(values) {return {}, {}, "", {}, nil, false}
 			switch row.parameters[index].kind {
 			case .Text, .ID, .Path, .Conversation, .Cursor, .JSON:
 				text, valid := social_literal_text(member)
-				if !valid {return {}, {}, "", {}, false}
-				if row.parameters[index].kind == .JSON {values[index] = x.Raw_JSON(text)} else {values[index] = text}
+				if !valid {return {}, {}, "", {}, nil, false}
+				parameter := row.parameters[index]
+				if parameter.kind == .JSON {
+					values[index] = x.Raw_JSON(text)
+				} else if id >= .hide_reply && id <= .initialize_chat_group && parameter.kind == .Text && !parameter.required {
+					normalized := strings.trim_space(text)
+					if normalized != "" {values[index] = normalized}
+				} else {values[index] = text}
 			case .Bool:
 				value, valid := social_literal_bool(member)
-				if !valid {return {}, {}, "", {}, false}
+				if !valid {return {}, {}, "", {}, nil, false}
 				values[index] = value
 			case .Int:
 				value, valid := social_literal_uint(member, max(u64))
-				if !valid {return {}, {}, "", {}, false}
+				if !valid {return {}, {}, "", {}, nil, false}
 				values[index] = value
 			case .IDs:
-				if social_literal_kind(member) != .Array || backing.ids[0] != "" {return {}, {}, "", {}, false}
+				if social_literal_kind(member) != .Array || backing.ids[0] != "" {return {}, {}, "", {}, nil, false}
 				count := 0
 				item: Social_Literal
 				for {
 					_, next_item, present := social_literal_next(member, item)
 					if !present {break}
 					item = next_item
-					if count == len(backing.ids) {return {}, {}, "", {}, false}
+					if count == len(backing.ids) {return {}, {}, "", {}, nil, false}
 					backing.ids[count], ok = social_literal_text(item)
-					if !ok || backing.ids[count] == "" {return {}, {}, "", {}, false}
+					if !ok || backing.ids[count] == "" {return {}, {}, "", {}, nil, false}
 					count += 1
 				}
 				values[index] = backing.ids[:count]
 			case .File:
 				ref, valid := social_literal_file(member, x.MAX_FILE_BYTES)
-				if !valid {return {}, {}, "", {}, false}
+				if !valid {return {}, {}, "", {}, nil, false}
 				values[index] = x.File_Ref{ref.path, ref.length, ref.sha256}
 			case .Attachments:
 				attachments, ok = x_saved_attachments(member, &backing.attachments)
-				if !ok {return {}, {}, "", {}, false}
-			case .Local_Input, .Invalid: return {}, {}, "", {}, false
+				if !ok {return {}, {}, "", {}, nil, false}
+			case .Local_Input, .Invalid: return {}, {}, "", {}, nil, false
 			}
 		}
 	}
 	if _, pinned := local.source.(x.File_Ref); pinned {
-		if local_mode == nil {return {}, {}, "", {}, false}
+		if local_mode == nil {return {}, {}, "", {}, nil, false}
 		local.mode = local_mode
-	} else if local_mode != nil {return {}, {}, "", {}, false}
+	} else if local_mode != nil {return {}, {}, "", {}, nil, false}
 	if id == .send_encrypted_chat_message {
-		if protected_input == {} {return {}, {}, "", {}, false}
-		for value in values {if value != nil {return {}, {}, "", {}, false}}
+		if protected_input == {} {return {}, {}, "", {}, nil, false}
+		for value in values {if value != nil {return {}, {}, "", {}, nil, false}}
 		values = {0 = string("synthetic"), 1 = string("synthetic"), 2 = string("YQ==")}
 	}
 	if projection.fields != nil && projection.root_alias == "" && (row.effect == .Write || row.effect == .Upload) {
@@ -166,7 +196,7 @@ x_workflow_decode :: proc(id: x.ID, object: Social_Literal, backing: ^X_Backing)
 	_, valid := x.effective(&o)
 	choices, selected := x.decode_choices(id, origin, credential)
 	if !choices.has_origin && !choices.has_credential {choices = {}}
-	return o, choices, output, protected_input, valid && selected
+	return o, choices, output, protected_input, memory, valid && selected
 }
 
 @(private)

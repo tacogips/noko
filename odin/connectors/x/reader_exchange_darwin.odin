@@ -289,7 +289,7 @@ reader_output :: proc(op: ^Operation, report: Read_Report, out: []u8, pretty: bo
 	o := &op.command.operands
 	buf := buffer_start(len(out), op.allocator)
 	if len(o.projection.fields) != 0 {
-		includes := Reader_Includes{raw = report.includes}
+		includes := Reader_Includes{raw = report.includes, memory = op.memory_users}
 		if !reader_project_tree(&buf, o, report.data, report.meta, report.rows, report.errors, &includes, len(report.rows)) {
 			return 0, false
 		}
@@ -301,7 +301,8 @@ reader_output :: proc(op: ^Operation, report: Read_Report, out: []u8, pretty: bo
 			put(&buf, "{\"posts\":[")
 			for row, i in report.rows {
 				if i > 0 {put(&buf, ",")}
-				if !project_item(&buf, row, report.includes, selection, false) {return 0, false}
+				merged := Reader_Includes{raw = report.includes, memory = op.memory_users}
+				if !project_item(&buf, row, report.includes, selection, false, &merged) {return 0, false}
 			}
 			put(&buf, "],\"pageInfo\":")
 			page_info(&buf, report.meta, len(report.rows))
@@ -335,7 +336,11 @@ reader_execute :: proc(env: ^Environment, command: Command, mode: Reader_Failure
 	bounded := env^
 	bounded.effects.deadline = ctx.deadline
 	op.env = &bounded
-	if command.id == .following_timeline {return timeline_run(&op, &ctx, out, pretty)}
+	if command.id == .following_timeline {
+		code, result := timeline_run(&op, &ctx, out, pretty)
+		if !invocation_close_resources(&op) {return 1, {category = .Unsent}}
+		return code, result
+	}
 	budget := Reader_Budget{1, u64(spec.MAX_JSON_BYTES)}
 	report, category := read_one(&op, &budget, op.allocator)
 	if report.provider_failure {
@@ -361,5 +366,6 @@ reader_execute :: proc(env: ^Environment, command: Command, mode: Reader_Failure
 	if category != .Complete && !report.partial {return exit_code(category), {category = category}}
 	n, ok := reader_output(&op, report, out, pretty)
 	if !ok {return 1, {category = .Partial}}
+	if !invocation_close_resources(&op) {return 1, {category = .Unsent}}
 	return exit_code(category), {category = category, written = n}
 }

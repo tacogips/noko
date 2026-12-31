@@ -32,6 +32,10 @@ x_workflow_rights :: proc(view: fp.X_View, grant: ^X_Grant, preview: bool) -> bo
 	   int(r.read.count) > len(r.read.paths) || int(r.create.count) > len(r.create.paths) {return false}
 	needs, valid := x.rights_for(&operands)
 	if !valid {return false}
+	if len(view.memory) != 0 {
+		if view.operation != .posts && view.operation != .search_posts && view.operation != .following_timeline {return false}
+		needs.related[0], needs.count = x.secondary_right(.Memory_Read), 1
+	}
 	status_reader := operands.attachments != nil || view.operation == .finalize_media_upload && r.reader_account != ""
 	if view.operation == .finalize_media_upload && status_reader {needs.related[0], needs.count = x.secondary_right(.Media_Status), 1}
 	reader := needs.actor.name
@@ -74,6 +78,11 @@ x_workflow_files :: proc(view: fp.X_View, rights: Social_Rights) -> bool {
 	}
 	o := view.operands
 	count := 0
+	for ref in view.memory {
+		if !x.file_ref_valid(ref, 80_000) || !x.absolute_input_path(ref.path) ||
+		   count >= int(rights.read.count) || rights.read.paths[count] != ref.path {return false}
+		count += 1
+	}
 	if view.operation == .send_encrypted_chat_message {
 		ref := view.protected_input
 		if !x.file_ref_valid(ref, x.MAX_DOCUMENT) || !x.absolute_input_path(ref.path) ||

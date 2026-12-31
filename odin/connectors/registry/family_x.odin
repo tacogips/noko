@@ -16,7 +16,8 @@ x_social_operations: [int(max(spec.ID)) + 1]Social_Operation
 X_Help_Storage :: struct {
 	id: [128]u8,
 	syntax: [516]u8,
-	example: [516]u8,
+	example, second: [516]u8,
+	rights, limits: [2048]u8,
 }
 @(private = "file")
 x_help: [int(max(spec.ID)) + 1]X_Help_Storage
@@ -66,9 +67,11 @@ register_x_family :: proc() -> bool {
 		help := &x_help[count]
 		effect: Effect = .Read
 		effects := bit_set[Social_Effect; u8]{.Network, .Reads_Profile}
+		result := Social_Result.Json
 		account, description, rights, mode := "xr", "Read selected X data.", "Exact X reader alias and operation grant.", ""
 		if row.effect == .Stream {
 			effects += {.Listens}
+			result = .Stream
 			description = "Read a foreground X stream and project complete events."
 		}
 		if row.effect == .Write || row.effect == .Upload {
@@ -93,15 +96,20 @@ register_x_family :: proc() -> bool {
 			rights = "Exact writer grant and a private input document read grant for protected message fields."
 		}
 		if id == .collect {
+			effects += {.Reads_Store, .Writes_Store}
 			description = "Read one X collection. A cache write requires a private approval."
 			rights = "Exact collect grant. Nonempty lookup also needs account_me and posts. Author scans need account_me and search_posts. Cache writes need each exact cache right pair."
 			extra_syntax = " [--related-grant RIGHT@ALIAS] [--plan | --apply ID --confirm DIGEST]"
 		}
 		if id == .digest {
-			effects = {.Reads_Store, .Writes_Store}
+			effects = {.Reads_Local, .Reads_Store, .Writes_Store}
 			description = "Run a local digest action. Persistence requires a private approval."
 			rights = "Exact local digest grant and one digest action right for the same alias. State takes exact read and persistence also takes exact create grants."
 			extras, extra_syntax = " --related-grant digest.no-digest-output@xr", " --related-grant RIGHT@ALIAS [--plan | --apply ID --confirm DIGEST]"
+		}
+		if id == .finalize_media_upload {
+			extra_syntax = " [--reader-account ALIAS --reader-grant media.status]"
+			rights = "Exact finalize grant. Add the same-subject media.status reader at preview to authorize read-only reconciliation."
 		}
 		if id == .update_stream_rules {
 			rights = "Exact writer or application rule authority. Dry-run requires rules.validate instead of update_stream_rules and forbids approval."
@@ -126,12 +134,29 @@ register_x_family :: proc() -> bool {
 		if id == .search_posts {limits = "Search maxResults 10 to 100 with a 10 result default. Response at most 8 MiB."}
 		if id == .following_timeline {limits = "At most 100 followed users, 100 posts per user and 16 MiB across requests."}
 		if row.effect == .Stream {limits = "At most 1000 events, 86400 seconds and 1 MiB per complete frame."}
+		example2 := ""
+		if id == .update_stream_rules {
+			example2 = `noko connector x update_stream_rules --account xw --grant rules.validate --arguments '{"addJSON":"[{"value":"synthetic"}]","dryRun":true}' --select summary`
+		}
+		if id == .digest {
+			example2 = `noko connector x digest --account xr --grant digest --related-grant digest.read-state@xr --read-grant /private/x/state.json --select payload --arguments '{"input":{"operation":"read-state"}}'`
+		}
+		if row.effect != .Local_Read {
+			base := spec.writer_scope(id)
+			scope_text := "User scopes tweet.read and users.read."
+			if base != "" {
+				scope_text = fmt.bprintf(help.second[:], "User scopes tweet.read, users.read and %s.", base)
+			}
+			rights = fmt.bprintf(help.rights[:], "%s %s", rights, scope_text)
+			if len(rights) == len(help.rights) {return false}
+		}
+		details, help_ok := x_help_details(help.limits[:], row, limits)
+		if !help_ok {return false}
 		x_social_operations[count] = {
 			id = fmt.bprintf(help.id[:], "noko.connector.x.%s", row.name),
-			name = row.name, syntax = syntax, example = example_text,
+			name = row.name, syntax = syntax, example = example_text, example2 = example2,
 			effects = effects, effect = description, rights = rights,
-			limits = limits,
-			result = .Json,
+			limits = details, result = result,
 		}
 		count += 1
 	}
@@ -194,4 +219,32 @@ x_help_arguments :: proc(id: spec.ID) -> string {
 @(private = "file")
 x_help_field :: proc(id: spec.ID) -> string {
 	return "ok" if spec.get(id).effect == .Upload else spec.get(id).fields[0]
+}
+
+@(private = "file")
+x_help_details :: proc(storage: []u8, row: spec.Row, limits: string) -> (string, bool) {
+	n := copy(storage, limits)
+	title := " Select "
+	if len(title) > len(storage)-n {return "", false}
+	n += copy(storage[n:], title)
+	for field, i in row.fields {
+		if len(field)+1 > len(storage)-n {return "", false}
+		if i != 0 {n += copy(storage[n:], ",")}
+		n += copy(storage[n:], field)
+	}
+	n += copy(storage[n:], ".")
+	if len(row.parameters) != 0 {
+		title = " Arguments "
+		if len(title) > len(storage)-n {return "", false}
+		n += copy(storage[n:], title)
+		for parameter, i in row.parameters {
+			if len(parameter.name)+4 > len(storage)-n {return "", false}
+			if i != 0 {n += copy(storage[n:], ", ")}
+			if !parameter.required {n += copy(storage[n:], "[")}
+			n += copy(storage[n:], parameter.name)
+			if !parameter.required {n += copy(storage[n:], "]")}
+		}
+		n += copy(storage[n:], ".")
+	}
+	return string(storage[:n]), n < len(storage)
 }

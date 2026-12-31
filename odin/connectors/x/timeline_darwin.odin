@@ -160,6 +160,7 @@ timeline_run :: proc(op: ^Operation, ctx: ^soc.Context, out: []u8, pretty: bool 
 	items, err := make([]Timeline_Item, t.users_limit * t.per_user, op.allocator)
 	if err != nil {return 1, {category = .Unsent}}
 	t.items = items
+	t.includes.memory = op.memory_users
 	t.includes.users.allocator = op.allocator
 	t.includes.tweets.allocator = op.allocator
 	t.includes.media.allocator = op.allocator
