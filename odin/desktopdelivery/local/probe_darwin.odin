@@ -1,5 +1,5 @@
 #+build darwin
-package local
+package deliverylocal
 
 import "core:fmt"
 import "core:sys/posix"

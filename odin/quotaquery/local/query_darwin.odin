@@ -1,5 +1,5 @@
 #+build darwin
-package local
+package quotalocal
 
 import "core:sync"
 import q "../../agentquota"

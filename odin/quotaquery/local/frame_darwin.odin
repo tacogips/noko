@@ -1,5 +1,5 @@
 #+build darwin
-package local
+package quotalocal
 
 import "core:sys/darwin"
 import "core:sys/posix"

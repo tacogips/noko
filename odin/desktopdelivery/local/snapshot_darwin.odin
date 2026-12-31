@@ -1,5 +1,5 @@
 #+build darwin
-package local
+package deliverylocal
 
 import "core:crypto/sha2"
 import "core:strings"

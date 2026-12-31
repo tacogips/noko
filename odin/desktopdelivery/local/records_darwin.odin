@@ -1,5 +1,5 @@
 #+build darwin
-package local
+package deliverylocal
 
 import "core:strings"
 import dd ".."
