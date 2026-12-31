@@ -5,13 +5,7 @@ import fp "../flowplan"
 
 @(private)
 docs_selector :: proc(rights: Service_Selectors, operation, account, apply, confirm: string) -> (Docs_Grant, bool) {
-	id: spec.ID
-	switch operation {
-	case "document_get": id = .Document_Get
-	case "document_create": id = .Document_Create
-	case "document_update": id = .Document_Update
-	case: return {}, false
-	}
+	id := spec.docs_lookup(operation, false)
 	read := rights.read_grant
 	rights := rights
 	rights.read_grant = ""
@@ -33,6 +27,7 @@ docs_grant_valid :: proc(g: Docs_Grant) -> bool {
 docs_matches :: proc(g: ^Docs_Grant, v: fp.Docs_View) -> bool {
 	if g == nil || !docs_grant_valid(g^) || !fp.docs_view_valid(v) ||
 	   g.operation != v.operation || g.account != v.account {return false}
+	v := v
 	path := spec.docs_value(fp.docs_selection(&v), .Json_File)
 	return g.read_grant == path && g.has_read == (path != "")
 }

@@ -25,20 +25,16 @@ Docs_Record :: struct {
 @(private, rodata)
 DOCS_FIELDS := [4]string{"op", "version", "account", "operands"}
 
-@(private, rodata)
-DOCS_OPERANDS := [8]string{
-	"document-id", "include-tabs-content", "suggestions-view-mode",
-	"title", "text", "json", "json-file", "inputSha256",
-}
-
 @(private)
-DOCS_OPTIONS :: [len(DOCS_OPERANDS)-1]spec.Option{
+DOCS_OPTIONS :: [7]spec.Option{
 	.Document_Id, .Include_Tabs, .Suggestions, .Title, .Text, .Json, .Json_File,
 }
 
-docs_operation :: proc(qualified: string) -> spec.ID {
-	id := spec.lookup(qualified)
-	return id if spec.identity(id).product == .Docs else .Invalid
+@(private)
+DOCS_INPUT_DIGEST :: "inputSha256"
+
+docs_operation :: proc "contextless" (qualified: string) -> spec.ID {
+	return spec.docs_lookup(qualified, true)
 }
 
 // The selection borrows the view's inline descriptors as well as the plan.
@@ -50,16 +46,23 @@ docs_selection :: proc(v: ^Docs_View) -> spec.Selection {
 docs_view_valid :: proc(v: Docs_View) -> bool {
 	v := v
 	s := docs_selection(&v)
-	return spec.docs_selection_valid(s)
+	if !spec.docs_selection_valid(s) {return false}
+	for operand in v.operands[v.count:] {
+		if operand != {} {return false}
+	}
+	return true
 }
 
 @(private)
 schema_docs :: proc(s: ^Schema, obj: u32) -> bool {
 	f, operands: Fields
+	names: [len(DOCS_OPTIONS)+1]string
+	for option, i in DOCS_OPTIONS {names[i] = spec.docs_option_name(option)}
+	names[len(DOCS_OPTIONS)] = DOCS_INPUT_DIGEST
 	if !fields(s, obj, DOCS_FIELDS[:], len(DOCS_FIELDS), &f) ||
 	   !positive(s, f.values[1], spec.VERSION) ||
 	   !literal_text(s, f.values[2], 64) ||
-	   !fields(s, f.values[3], DOCS_OPERANDS[:], 0, &operands) {return false}
+	   !fields(s, f.values[3], names[:], 0, &operands) {return false}
 	view := Docs_View{version = spec.VERSION, operation = docs_operation(decoded(s, f.values[0])),
 	                  account = decoded(s, f.values[2])}
 	if !spec.docs_account_valid(view.account) {return reject(s, f.values[2], .Invalid_Value)}
@@ -87,13 +90,13 @@ lower_native_docs :: proc(s: ^Schema, obj: u32) -> Native_Operands {
 		operation = docs_operation(decoded(s, lookup_member(s, obj, "op"))),
 		account = token_span(s.tape[lookup_member(s, obj, "account")]),
 	}
-	for option, i in DOCS_OPTIONS {
-		if token := lookup_member(s, operands, DOCS_OPERANDS[i]); token != 0 {
+	for option in DOCS_OPTIONS {
+		if token := lookup_member(s, operands, spec.docs_option_name(option)); token != 0 {
 			r.options[r.count], r.values[r.count] = option, token_span(s.tape[token])
 			r.count += 1
 		}
 	}
-	if token := lookup_member(s, operands, "inputSha256"); token != 0 {
+	if token := lookup_member(s, operands, DOCS_INPUT_DIGEST); token != 0 {
 		r.input_sha256 = token_span(s.tape[token])
 	}
 	return r

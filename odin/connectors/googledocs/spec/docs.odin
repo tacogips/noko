@@ -13,6 +13,16 @@ Docs_Keys :: struct {
 	allowed, required, one_of: bit_set[Option; u64],
 }
 
+docs_lookup :: proc "contextless" (name: string, qualified: bool) -> ID {
+	if name == "" {return .Invalid}
+	for row, id in IDENTITIES {
+		if row.product != .Docs {continue}
+		word := row.qualified if qualified else row.suffix
+		if name == word {return id}
+	}
+	return .Invalid
+}
+
 docs_keys :: proc(op: ID) -> Docs_Keys {
 	#partial switch op {
 	case .Document_Get:
@@ -73,7 +83,7 @@ docs_value_limit :: proc(option: Option) -> int {
 	#partial switch option {
 	case .Document_Id: return 1024
 	case .Json_File: return DOCS_PATH_LIMIT
-	case .Text, .Json: return DOCS_BODY_LIMIT
+	case .Title, .Text, .Json: return DOCS_BODY_LIMIT
 	case: return DOCS_VALUE_LIMIT
 	}
 }
