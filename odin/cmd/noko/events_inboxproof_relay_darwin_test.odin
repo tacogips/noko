@@ -165,7 +165,7 @@ when NOKO_INBOXPROOF {
 		wire, read_err := os.read_entire_file(path, a)
 		if !testing.expect(t, read_err == nil) do return false
 		record, status := relay.record_read(wire, nil, a)
-		if !testing.expect_value(t, status, relay.Record_Result.Ready) do return false
+		if !testing.expect_value(t, status, relay.Record_Result.Record) do return false
 		defer relay.record_destroy(&record)
 		reg, reg_err := hook.decode_registration(transmute([]u8)string(INBOXPROOF_REGISTRATION),
 			{"fixture", "relay", "fixture-scope"}, a)
