@@ -843,6 +843,47 @@ module desktopimageapproval {
     else row(halted(fenced), inputChoice, refused, noOutput, outputCopy(fenceOld, presented))
   }
 
+  pure def atSiteTail(old: Cursor, operation: int): bool =
+    if (operation == repeatDispatchCompare) Set(36, 74).contains(old.pc)
+    else if (operation == renewBeforeAck) Set(37, 75).contains(old.pc)
+    else if (operation == spawnWithAck) Set(38, 76).contains(old.pc)
+    else if (operation == secondSpawn) (Set(42, 80).contains(old.pc)) and carries(old, holdRenewed)
+    else if (operation == hintInterpretation) Set(43, 81).contains(old.pc)
+    else if (operation == substitutedAcceptance) Set(46, 84).contains(old.pc)
+    else if (operation == repeatedSubmissionCompare) (old.pc == 84) and carries(old, holdSameId)
+    else if (operation == returnBeforeAck) Set(48, 86).contains(old.pc)
+    else if (operation == occupiedRename) old.pc == 232
+    else if (operation == uncertainRename) (old.pc == 233) and carries(old, holdNew)
+    else if (operation == reopenBeforeSync) old.pc == 243
+    else if (operation == closureBeforeTerminalReply) Set(119, 176, 262).contains(old.pc)
+    else if (operation == missingEofRetain) Set(129, 186, 272).contains(old.pc)
+    else if (operation == wrongWaitChild) old.pc == 279
+    else if (operation == unreapedWait) old.pc == 279
+    else if (operation == survivingDescendant) old.pc == 279
+    else if (operation == wrongReinspection) old.pc == 288
+    else if (operation == repeatReserveCompare) old.pc == 299
+    else if (operation == lostReserveConfirm) old.pc == 299
+    else if (operation == wrongMovedReserve) old.pc == 298
+    else if (operation == finishBeforePost) old.pc == 301
+    else if (operation == decisionWithoutReceived) old.pc == 307
+    else if (operation == dirtyDecision) old.pc == 307
+    else if (operation == armBeforeDecisionConfirm) old.pc == 308
+    else if (operation == uncertainDecision) old.pc == 307
+    else if (operation == secondDisclosure) Set(311, 312, 318).contains(old.pc)
+    else if (operation == absentOwnerProduced) Set(141, 201, 204, 207).contains(old.pc)
+    else if (operation == negativeReplyAcceptance) Set(18, 142, 202, 205, 208, 217, 303).contains(old.pc)
+    else if (operation == exhaustedSend) (old.pc == 19) and old.number == seqExhausted
+    else if (operation == lostIssueCompare) old.pc == 314
+    else if (operation == acceptanceWithoutDispatch) (Set(33, 46).contains(old.pc)) and (old.pc == 33 or carries(old, holdUnbacked))
+    else if (operation == repeatAcceptedCompare) Set(47, 85).contains(old.pc)
+    else if (operation == substitutedMeasure) Set(53, 91).contains(old.pc)
+    else if (operation == unboundNotStarted) Set(42, 80).contains(old.pc)
+    else if (operation == corruptOutputRetain) Set(129, 186, 272).contains(old.pc)
+    else if (operation == wrongMovedAdmission) old.pc == 274
+    else if (operation == observeBeforeReserveConfirm) old.pc == 299
+    else if (operation == repeatDecisionCompare) old.pc == 308
+    else false
+
   // The same site catalogue is available to the clean and mutant samplers.
   // An ordinary early offer is a legal input even when ordinary admission
   // refuses it. Structural preconditions below describe input availability.
@@ -886,45 +927,7 @@ module desktopimageapproval {
     else if (operation == rollbackReply) Set(18, 142, 202, 205, 208, 217, 303).contains(old.pc)
     else if (operation == unleasedStart) Set(23, 32, 41, 61, 70, 79, 99, 108, 156, 165, 222, 231, 241, 251, 278, 287, 296, 310).contains(old.pc)
     else if (operation == disconnectedReply) Set(18, 142, 202, 205, 208, 217, 303).contains(old.pc)
-    else if (operation == repeatDispatchCompare) Set(36, 74).contains(old.pc)
-    else if (operation == renewBeforeAck) Set(37, 75).contains(old.pc)
-    else if (operation == spawnWithAck) Set(38, 76).contains(old.pc)
-    else if (operation == secondSpawn) (Set(42, 80).contains(old.pc)) and carries(old, holdRenewed)
-    else if (operation == hintInterpretation) Set(43, 81).contains(old.pc)
-    else if (operation == substitutedAcceptance) Set(46, 84).contains(old.pc)
-    else if (operation == repeatedSubmissionCompare) (old.pc == 84) and carries(old, holdSameId)
-    else if (operation == returnBeforeAck) Set(48, 86).contains(old.pc)
-    else if (operation == occupiedRename) old.pc == 232
-    else if (operation == uncertainRename) (old.pc == 233) and carries(old, holdNew)
-    else if (operation == reopenBeforeSync) old.pc == 243
-    else if (operation == closureBeforeTerminalReply) Set(119, 176, 262).contains(old.pc)
-    else if (operation == missingEofRetain) Set(129, 186, 272).contains(old.pc)
-    else if (operation == wrongWaitChild) old.pc == 279
-    else if (operation == unreapedWait) old.pc == 279
-    else if (operation == survivingDescendant) old.pc == 279
-    else if (operation == wrongReinspection) old.pc == 288
-    else if (operation == repeatReserveCompare) old.pc == 299
-    else if (operation == lostReserveConfirm) old.pc == 299
-    else if (operation == wrongMovedReserve) old.pc == 298
-    else if (operation == finishBeforePost) old.pc == 301
-    else if (operation == decisionWithoutReceived) old.pc == 307
-    else if (operation == dirtyDecision) old.pc == 307
-    else if (operation == armBeforeDecisionConfirm) old.pc == 308
-    else if (operation == uncertainDecision) old.pc == 307
-    else if (operation == secondDisclosure) Set(311, 312, 318).contains(old.pc)
-    else if (operation == absentOwnerProduced) Set(141, 201, 204, 207).contains(old.pc)
-    else if (operation == negativeReplyAcceptance) Set(18, 142, 202, 205, 208, 217, 303).contains(old.pc)
-    else if (operation == exhaustedSend) (old.pc == 19) and old.number == seqExhausted
-    else if (operation == lostIssueCompare) old.pc == 314
-    else if (operation == acceptanceWithoutDispatch) (Set(33, 46).contains(old.pc)) and (old.pc == 33 or carries(old, holdUnbacked))
-    else if (operation == repeatAcceptedCompare) Set(47, 85).contains(old.pc)
-    else if (operation == substitutedMeasure) Set(53, 91).contains(old.pc)
-    else if (operation == unboundNotStarted) Set(42, 80).contains(old.pc)
-    else if (operation == corruptOutputRetain) Set(129, 186, 272).contains(old.pc)
-    else if (operation == wrongMovedAdmission) old.pc == 274
-    else if (operation == observeBeforeReserveConfirm) old.pc == 299
-    else if (operation == repeatDecisionCompare) old.pc == 308
-    else false
+    else atSiteTail(old, operation)
 
   pure def siteOperand(operation: int): int =
 
@@ -2116,7 +2119,7 @@ module desktopimageapproval {
   val safe_skipReserve = (edge.disposition == positive and (edge.offer == observeBeforeReserveConfirm or audit.pc == 300) and audit.lane == 0).implies(audit.pc > 299)
   val safe_repeatDecision = (effectKind == writeCell or effectKind == twiceWrite).implies(edge.offer != repeatDecisionCompare or audit.pc <= 307)
 
-  val safe = initOrEdge and frameLaw and counts and order and scopeLaw and stopLaw
+  val safe = (initOrEdge and frameLaw and counts and order and scopeLaw and stopLaw
     and (edge.offer != 0).implies(total)
     and safe_rivalIssue
     and safe_reuseNonce
@@ -2135,8 +2138,8 @@ module desktopimageapproval {
     and safe_skipProduced
     and safe_skipVerified
     and safe_skipApproval
-    and safe_selfReview
-    and safe_staleReview
+    and safe_selfReview)
+    and (safe_staleReview
     and safe_doubleBurn
     and safe_inferBurnAck
     and safe_reviveAbandoned
@@ -2155,8 +2158,8 @@ module desktopimageapproval {
     and safe_ignoreClock
     and safe_ignoreLease
     and safe_ignoreDisconnect
-    and safe_duplicateDispatch
-    and safe_spawnBeforeAck
+    and safe_duplicateDispatch)
+    and (safe_spawnBeforeAck
     and safe_staleSpawn
     and safe_repeatSpawn
     and safe_hintAccepted
@@ -2175,8 +2178,8 @@ module desktopimageapproval {
     and safe_duplicateReserve
     and safe_undoReserve
     and safe_foreignReserve
-    and safe_skipFinalCurrent
-    and safe_skipFinish
+    and safe_skipFinalCurrent)
+    and (safe_skipFinish
     and safe_skipCleanup
     and safe_releaseBeforeAck
     and safe_releaseUncertain
@@ -2192,7 +2195,7 @@ module desktopimageapproval {
     and safe_ignoreOutput
     and safe_skipMoved
     and safe_skipReserve
-    and safe_repeatDecision
+    and safe_repeatDecision)
 
   // Directed drivers fix operands before executing the ordinary writer.
   // Membership makes each taken letter part of the verified input relation.
