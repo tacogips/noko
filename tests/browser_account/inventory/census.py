@@ -7,7 +7,7 @@ The incomplete independent comparison cannot publish an Open result.
 
 from collections import Counter
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, is_dataclass, replace
 import hashlib
 import json
 import re
@@ -2387,6 +2387,106 @@ _WORKED_OFFERS = (
     ("P", "release", "success"), ("B", "settlePublish", "Complete"), ("H", "handback", "matching"),
     ("B", "cleanup", "wipeAndRelease"), ("V", "receipt", "validated"),
 )
+_WORKED_VARIANT = _case_site("/inputs/entries/1047/variant")
+
+# Join-plan 205–218, 281–322, 331, 344–356 and 379–396; each row lists the
+# cut-specific obligations in order after the three common occurrence gaps.
+# The source-only B clauses and the model vector sites identify references
+# with open obligations, without supplying a cross-model execution witness.
+_WORKED_OFFER_GAPS = (
+    (  # 0: launch
+        ("MissingHook", "emptyLaunchReadyAndAnnouncement", Span(_PLAN, 205, 205)),
+        ("OutsideProjection", "selectorSerialAndTwoAllocationLimit", Span(_PLAN, 281, 296)),
+    ),
+    (  # 1: request
+        ("MissingHook", "documentDeliveryAndScrub", Span(_PLAN, 205, 206)),
+        ("OutsideProjection", "independentDocumentLaunchAndSend", Span(_PLAN, 281, 296)),
+        ("Unresolved", "currentIntentAndCallbackTicketAfterScrub", Span(_CEREMONY_CONTRACT, 128, 132)),
+    ),
+    (  # 2: head
+        ("Unspecified", "exactOriginMetadataAndCookieAdmission", Span(_PLAN, 318, 322),
+         (Site(_CASES, "/head_matrix/cases/rows/2326/6/0"), _case_site("/inputs/entries/1047"))),
+    ),
+    (  # 3: frame
+        ("Unspecified", "exactBodyAndFrameBoundary", Span(_PLAN, 318, 322),
+         (_case_site("/inputs/entries/1047/variant/frameID"),)),
+        ("MissingExample", "frameDecisionSourcePossibility", Span(_SELECTOR, 385, 403)),
+    ),
+    (  # 4: loan
+        ("MissingHook", "parkSubmitTakeAndRealLease", Span(_PLAN, 298, 304)),
+        ("Incompatible", "modeledHandoffSubjectTicketAndPhysicalIndexNeedRefinement", Span(_PLAN, 281, 296),
+         tuple(Site(_ADVERSARIAL, f"/H/vectors/writableReturn_run/{i}") for i in (0, 1, 2, 3))),
+    ),
+    (  # 5: consumeLoan
+        ("MissingExample", "uniqueLoanConsumption", Span(_PLAN, 298, 304)),
+        ("Unresolved", "matchHeadFrameAndLoanBeforeUniqueConsumption", Span(_PLAN, 298, 304),
+         tuple(_case_site(f"/tables/stepRows/entries/1222/{i}") for i in (2, 3, 4))),
+    ),
+    (  # 6: status
+        ("Unresolved", "priorPopulationWithoutLiveMappingOrAdoption", Span(_PLAN, 331, 331)),
+        ("MissingExample", "sourceOnlyAbsentStatusDecision", Span(_BINDING, 382, 396)),
+        ("MissingExample", "sourceOnlyCookieOperands", Span(_BINDING, 750, 755)),
+    ),
+    (  # 7: stage
+        ("MissingHook", "checkedStagingOfImmutableOwnedFrame", Span(_PLAN, 305, 310)),
+        ("OutsideProjection", "publicationSingleSelectionAndImportedState", Span(_PLAN, 281, 296)),
+        ("Incompatible", "routeSelectionAndReachableStaging", Span(_PLAN, 331, 331),
+         (Site(_ADVERSARIAL, "/P/vectors/signedOut_run/0"),)),
+    ),
+    (  # 8: first
+        ("MissingHook", "matchingCustodyAndCurrentFenceAtEffect", Span(_PLAN, 298, 308)),
+        ("Unresolved", "exactLocksImageClockAndReverseUnwindAtEffect", Span(_CEREMONY_CONTRACT, 120, 124)),
+        ("Unresolved", "winningLossLatchAndLogoutPriority", Span(_CEREMONY_CONTRACT, 94, 94)),
+        ("MissingHook", "perAttemptPublicationProposal", Span(_PLAN, 298, 304)),
+        ("MissingHook", "actualDecisionVersusOfferedSend", Span(_PLAN, 305, 310)),
+        ("Unspecified", "wireIntervalAndAcceptedPrefixAtAttempt", Span(_PLAN, 344, 356),
+         (_case_site("/inputs/entries/1047/variant/offset"),)),
+    ),
+    (  # 9: release
+        ("MissingHook", "exactReverseReleaseResult", Span(_PLAN, 306, 311)),
+        ("Incompatible", "routePublicationResultAndRelease", Span(_PLAN, 331, 331),
+         (Site(_ADVERSARIAL, "/P/vectors/signedOut_run/6"), Site(_ADVERSARIAL, "/P/vectors/signedOut_run/7"))),
+    ),
+    (  # 10: settlePublish
+        ("Unresolved", "actualPublicationResultConsumedOnce", Span(_PLAN, 185, 190)),
+        ("Unresolved", "noSecondEffectAndNoPromotionOnAbortOrPending", Span(_PLAN, 302, 312)),
+        ("Unresolved", "localResultOrderVersusHeadDeliveryBranch", Span(_CENSUS_PLAN, 255, 258),
+         (Site(_CASES, "/head_matrix/joins/signedOut/cut_order"),
+          Site(_CASES, "/head_matrix/joins/signedOut/delivery_branches/nominal"))),
+    ),
+    (  # 11: handback
+        ("MissingHook", "matchingCollectionAndCreditRelease", Span(_PLAN, 306, 316)),
+        ("Incompatible", "handbackReferenceFollowsInterveningProbes", Span(_PLAN, 216, 216),
+         (Site(_ADVERSARIAL, "/H/vectors/parkReturn_run/7"), Site(_ADVERSARIAL, "/H/vectors/parkReturn_run/8"))),
+        ("Unresolved", "distinctFinalSettlementAfterCollection", Span(_PLAN, 185, 190)),
+    ),
+    (  # 12: cleanup
+        ("MissingHook", "wipeAndReleaseOnceWithOriginalAllocator", Span(_PLAN, 309, 312)),
+        ("MissingHook", "drainAndJoinBeforeFreeOnStop", Span(_CEREMONY_CONTRACT, 88, 94)),
+    ),
+    (  # 13: receipt
+        ("MissingHook", "independentReceiptAndCurrentCallback", Span(_PLAN, 379, 396)),
+        ("OutsideProjection", "viewIntentBoundAndMissingReceiptOrdinal", Span(_PLAN, 281, 296),
+         (_case_site("/inputs/entries/1047/variant/receiptOrdinal"),)),
+        ("Incompatible", "routeSpecificBrowserCallbackAndValidation", Span(_PLAN, 331, 331),
+         (Site(_ADVERSARIAL, "/V/vectors/advisoryStatus_run/7"),
+          Site(_ADVERSARIAL, "/V/vectors/advisoryStatus_run/8"))),
+        ("Unspecified", "exactHeadersChunksSchemaAndDom", Span(_PLAN, 379, 396)),
+        ("Unresolved", "promptAdvisoryDetailNextAndUsabilityObservedSeparately", Span(_PLAN, 379, 383)),
+    ),
+)
+
+
+def _same_worked_record(actual, expected):
+    # Dataclass equality alone accepts a boolean in an integer field.
+    if type(actual) is not type(expected):
+        return False
+    if type(expected) is tuple:
+        return len(actual) == len(expected) and all(map(_same_worked_record, actual, expected))
+    if is_dataclass(expected):
+        return all(_same_worked_record(getattr(actual, field.name), getattr(expected, field.name))
+                   for field in fields(expected))
+    return actual == expected
 
 
 def _ledger_cuts(history, segment, spans, directed):
@@ -2397,16 +2497,28 @@ def _ledger_cuts(history, segment, spans, directed):
     _need(len(segment.steps) == len(_WORKED_OFFERS), "workedOfferCount", _CEREMONY, _FIRST, use=use)
     input_site = _case_site("/inputs/entries/1047")
     join_site = join.replace("/", "~1")
-    for i, (actor, name, offered) in enumerate(_WORKED_OFFERS):
+    expected_use = Use(join, (join,))
+    expectations = zip(_WORKED_OFFERS, _WORKED_OFFER_GAPS, strict=True)
+    for i, ((actor, name, offered), gaps) in enumerate(expectations):
         _need(i < len(cuts), "ledgerMissingCut", _CEREMONY, _FIRST, use=use, position=i)
         path = f"/tables/stepRows/entries/1222/{i}"
         local = Local(_WORKED_CASE, i, 0, actor, name, _case_site(path))
-        _need(segment.steps[i] == Offer(
-            use, local, _case_site(f"/joins/{join_site}/cutRefs/{i}"), i, i, input_site,
-            _case_site(path + "/6"), offered,
-            _case_site("/expectations/entries/87" if i == 13 else path + "/8"),
-            _case_site("/inputs/entries/1047/variant"),
-        ), "workedOffer", _CEREMONY, _FIRST, use=use, position=i)
+        cut_ref = _case_site(f"/joins/{join_site}/cutRefs/{i}")
+        fault = _case_site(path + "/6")
+        expectation = _case_site("/expectations/entries/87" if i == 13 else path + "/8")
+        obligations = (
+            GapAt(expected_use, fault, i, "MissingHook", "productionBarrierAndFaultOccurrence",
+                  Span(Version(_SSN, _MODEL_CONTRACT), 760, 769), (cut_ref,)),
+            GapAt(expected_use, cut_ref, i, "OutsideProjection", "perOccurrenceIdentityRefinement",
+                  Span(_PLAN, 281, 296), (_WORKED_VARIANT,)),
+            GapAt(expected_use, expectation, i, "Unresolved", "exactObservationAtItsOwnOccurrence",
+                  Span(_PLAN, 305, 312)),
+            *(GapAt(expected_use, local.pointer, i, *gap) for gap in gaps),
+        )
+        expected_offer = Offer(expected_use, local, cut_ref, i, i, input_site, fault,
+                               offered, expectation, _WORKED_VARIANT, obligations)
+        _need(_same_worked_record(segment.steps[i], expected_offer),
+              "workedOffer", _CEREMONY, _FIRST, use=use, position=i)
         cut = cuts[i]
         expected = {
             "sequence": i, "local": _local_record(local), "arrival": i, "release": i,

@@ -8,7 +8,7 @@ The harness never locates or exports Git objects.
 
 from collections import Counter
 import argparse
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
 import hashlib
 import json
 import os
@@ -971,6 +971,65 @@ class PinnedControls(Control):
             self.rejects("dispatchIndex", census._segment, edited, self.coordinates[n],
                          segment.parent, segment.use, use=segment.use, census_index=n)
         self.rejects("dispatch", census._check_dispatch_table, swapped, position=110, field=marker)
+
+    def test_worked_authority_requires_obligations_at_each_position(self):
+        steps = self.first.steps
+        for i, step in enumerate(steps):
+            with self.subTest(position=i):
+                altered = replace(step, obligations=step.obligations[:-1])
+                segment = replace(self.first, steps=(*steps[:i], altered, *steps[i+1:]))
+                self.rejects("workedOffer", census._ledger_cuts, self.history, segment,
+                             self.spans, self.directed, position=i, use=self.first.use,
+                             census_index=1222)
+
+    def test_worked_authority_checks_obligation_types_order_and_pins(self):
+        steps = self.first.steps
+        barrier, *launch_tail = steps[0].obligations
+        *consume_prefix, transfer = steps[5].obligations
+        head, frame, loan = transfer.related
+        cases = (
+            (0, "wrong position type", (replace(barrier, position=False), *launch_tail)),
+            (0, "wrong clause bounds", (
+                replace(barrier, clause=replace(barrier.clause, first=761)), *launch_tail,
+            )),
+            (0, "wrong gap site", (replace(barrier, at=steps[1].fault), *launch_tail)),
+            (0, "wrong container type", list(steps[0].obligations)),
+            (5, "reordered gaps", (*consume_prefix[:-1], transfer, consume_prefix[-1])),
+            (5, "reordered earlier sites", (*consume_prefix, replace(transfer, related=(frame, head, loan)))),
+            (5, "wrong earlier step", (
+                *consume_prefix, replace(transfer, related=(head, frame, steps[5].local.pointer)),
+            )),
+            (5, "wrong source version", (*consume_prefix, replace(transfer, related=(
+                replace(head, version=replace(head.version, revision="0" * 40)), frame, loan,
+            )))),
+        )
+        for i, mutation, obligations in cases:
+            with self.subTest(position=i, mutation=mutation):
+                altered = replace(steps[i], obligations=obligations)
+                segment = replace(self.first, steps=(*steps[:i], altered, *steps[i+1:]))
+                self.rejects("workedOffer", census._ledger_cuts, self.history, segment,
+                             self.spans, self.directed, position=i, use=self.first.use,
+                             census_index=1222)
+
+    def test_public_inspection_rejects_a_worked_offer_with_a_missing_obligation(self):
+        blobs = _read_blobs(self.directory)
+        materialize = census._worlds
+
+        def omit_receipt_obligation(section):
+            worlds, conflicts = materialize(section)
+            index = 1222 - 1130
+            world = worlds[index]
+            segment = world.segments[-1]
+            receipt = segment.steps[13]
+            altered = replace(receipt, obligations=receipt.obligations[:-1])
+            segment = replace(segment, steps=(*segment.steps[:13], altered))
+            world = replace(world, segments=(*world.segments[:-1], segment))
+            return (*worlds[:index], world, *worlds[index+1:]), conflicts
+
+        with patch.object(census, "_worlds", side_effect=omit_receipt_obligation):
+            self.assertEqual(census.inspect(blobs), census.Invalid(
+                "workedOffer", census._CEREMONY, 1222, self.first.use, position=13,
+            ))
 
     def test_worked_authority_rejects_leaf_changes_in_each_projection(self):
         for actor, run, position, record, leaf, changed, field in (
