@@ -314,3 +314,22 @@ exact replay remains open even after a successful word join. Scoped
 native, importer, memory, safety, package, check-mode, independent review
 and acceptance gates remain with the coordinator, with the full suite
 once at final integration. No verification was performed for this design.
+
+## Retained witness audit on 2027-01-01
+
+At `c320d4cd638aef57832cbaef228cc19bc135d50f`, the reader and its
+11 tamper controls passed on both original full1 bundles. In the table
+order the first failed predicate occurred at state 72, 85, 81, 93, 93,
+125 and 131 under each initial condition. The 14 complete prefixes hold
+1,374 indexed valuations including their initial states. The coordinator
+checked the requests, original model and Raven identities, 14 log digests
+and both failed positive transcripts against their immutable records.
+The private run logs are `hlocc1.log` and `hlaudit2.log`. Its occurrence
+table has SHA-256
+`d0c782d8f06a2f84171bda2d3b0d85ecf7213f935ba9f27dafd67b5eb2b3a95f`
+and contains local paths. The audit issued no new searches.
+
+The counterexamples establish the expected first violation for the
+specified changed steps. Both original Veil attempts remain **no verdict**.
+The independent two-word join, native observation and integration gates
+remain open.
