@@ -80,12 +80,12 @@ ROWS = [
         "POST", VALUE_PATH + ":clear", b"{}", effect=("Tab!A1", None)),
     Row("values_batch_update", "values batch-update", dict(RESOURCE, **{"value-input-option": "RAW"}),
         "POST", SHEET + "/values:batchUpdate", b'{"valueInputOption":"RAW",' + UPDATE[1:], UPDATE, ("Tab!A1", 8)),
+    Row("values_filter_update", "values batch-update-by-data-filter", RESOURCE,
+        "POST", SHEET + "/values:batchUpdateByDataFilter", FILTER_UPDATE, FILTER_UPDATE, ("Tab!A1", 9)),
     Row("values_batch_clear", "values batch-clear", dict(RESOURCE, **{"confirm-clear": True}),
         "POST", SHEET + "/values:batchClear", RANGES, RANGES, ("Tab!A1", None)),
     Row("values_filter_clear", "values batch-clear-by-data-filter", dict(RESOURCE, **{"confirm-clear": True}),
         "POST", SHEET + "/values:batchClearByDataFilter", FILTER, FILTER, ("Tab!A1", None)),
-    Row("values_filter_update", "values batch-update-by-data-filter", RESOURCE,
-        "POST", SHEET + "/values:batchUpdateByDataFilter", FILTER_UPDATE, FILTER_UPDATE, ("Tab!A1", 9)),
 ]
 
 
