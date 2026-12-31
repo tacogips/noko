@@ -9,6 +9,9 @@ from race_bridge_inspection import Inventory, Item, drift, framed, metadata, pri
 from race_harness_io import OPEN_FLAGS, private_directory, require
 
 
+# The bound grant names the X writer role. The embedded policy alone
+# carries the fixture provider identity "9" (socialauth.login).
+WRITER_SUBJECT = b"x:writer"
 CREATE_POST = (18, b"create_post")
 DELETE_POST = (21, b"delete_post")
 SCOPES = (b"bookmark.write dm.write follows.write like.write list.write mute.write "
@@ -33,7 +36,7 @@ class WriterAccount:
     right: tuple
 
     def generation_digest(self):
-        return framed(b"noko.x.policy.v1", 1, b"9", self.policy, self.login, self.generation, 0)
+        return framed(b"noko.x.policy.v1", 1, WRITER_SUBJECT, self.policy, self.login, self.generation, 0)
 
 
 def writer_account(source, identity, issued, *, right=CREATE_POST):
@@ -71,7 +74,7 @@ def writer_account(source, identity, issued, *, right=CREATE_POST):
     generation = int(match[1])
     login = bytes.fromhex(match[2].decode("ascii"))
     require(generation < 1 << 63 and any(login), "invalid fixture writer login")
-    fixed = (b"service x\naccount xw\nsubject 9\nscopes " + SCOPES +
+    fixed = (b"service x\naccount xw\nsubject " + WRITER_SUBJECT + b"\nscopes " + SCOPES +
              b"\nclient-id fixture\nclient-private \nexpires-at " + str(issued + 1000).encode("ascii") +
              b"\naccess synthetic-x\nrefresh \npolicy " + policy + b"\nend\n")
     require(raw[match.end():] == fixed, "fixture writer does not hold the exact expected policy and grant")
