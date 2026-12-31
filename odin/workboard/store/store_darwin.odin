@@ -176,10 +176,15 @@ open :: proc(dir_fd: i32, allocator := context.allocator) -> (s: ^Store, why: wb
 }
 
 close :: proc(s: ^Store) {
-	if s == nil {return}
-	posix.close(posix.FD(s.dir))
+	_ = close_checked(s)
+}
+
+close_checked :: proc(s: ^Store) -> bool {
+	if s == nil {return true}
+	closed := posix.close(posix.FD(s.dir)) == .OK
 	allocator := s.allocator
 	free(s, allocator)
+	return closed
 }
 
 @(private)

@@ -302,6 +302,7 @@ Read_Call :: struct {
 	p:    ^Delegation_Args,
 	out:  ^Buffer,
 	code: int,
+	inspection: ^Delegation_Inspection,
 }
 
 @(private)
@@ -311,35 +312,49 @@ read_locked :: proc(ctx: rawptr, policy: topicstore.Scoped_Policy) {
 	json := .Json in p.seen
 	dir, derr := open_dir(p.values[.Store])
 	if derr != .None {
+		if call.inspection != nil {call.inspection.status = .Refused; return}
 		call.code = refuse(out, json, derr == .Unsafe ? Outcome.Unsafe : Outcome.Io, derr == .Missing ? "store_missing" : "unsafe_store")
 		return
 	}
 	st, owhy := store.open(dir, context.allocator)
-	posix.close(posix.FD(dir))
+	closed := posix.close(posix.FD(dir)) == .OK
 	if owhy != .None {
+		if call.inspection != nil {call.inspection.status = delegation_inspect_reason(owhy); return}
 		call.code = refuse_reason(out, json, owhy)
 		return
 	}
-	defer store.close(st)
+	defer {
+		dropped := store.close_checked(st)
+		if !dropped && call.inspection != nil {call.inspection.status = .Failed}
+	}
+	if !closed && call.inspection != nil {return}
 	device, inode := store.identity(st)
 	if device == policy.device && inode == policy.inode {
+		if call.inspection != nil {call.inspection.status = delegation_inspect_reason(.Unsafe_Path); return}
 		call.code = refuse_reason(out, json, .Unsafe_Path)
 		return
 	}
 	state, swhy := store.snapshot(st, context.allocator)
 	if swhy != .None {
+		if call.inspection != nil {call.inspection.status = delegation_inspect_reason(swhy); return}
 		call.code = refuse_reason(out, json, swhy)
 		return
 	}
 	defer wb.state_release(&state)
 	// Binding is checked before anything about a lease is disclosed.
 	if !binding_ok(&state, p, policy) {
+		if call.inspection != nil {call.inspection.status = delegation_inspect_reason(.Foreign_Store); return}
 		call.code = refuse_reason(out, json, .Foreign_Store)
 		return
 	}
 	now, ok := trusted_seconds(nil)
 	if !ok || now < state.handover.last_at {
+		if call.inspection != nil {call.inspection.status = delegation_inspect_reason(.Clock_Regressed); return}
 		call.code = refuse_reason(out, json, .Clock_Regressed)
+		return
+	}
+	if call.inspection != nil {
+		call.inspection.status = delegation_inspect_snapshot(call.inspection, p, &state, policy, device, inode, now)
 		return
 	}
 	d := Doc{b = out, json = json}
@@ -377,7 +392,7 @@ read_locked :: proc(ctx: rawptr, policy: topicstore.Scoped_Policy) {
 		return
 	}
 	if p.verb.kind == .Monitor {
-		if !managed || m.attempt != p.attempt || m.epoch != p.epoch {
+		if !monitor_lease(p, &m, managed) {
 			call.code = refuse_reason(out, json, .Stale_Lease)
 			return
 		}
@@ -571,4 +586,72 @@ delegation_main :: proc(group: string, args: []string, ctx: rawptr, runner: Lite
 		return 1
 	}
 	return code
+}
+
+@(private)
+monitor_lease :: proc(p: ^Delegation_Args, m: ^wb.Managed, managed: bool) -> bool {
+	return managed && m.delegated && m.name == p.name && m.attempt == p.attempt && m.epoch == p.epoch
+}
+
+Delegation_Inspect_Status :: enum u8 {Failed, Ready, Refused, Busy, Stale, Truncated}
+
+Delegation_Inspect_Row :: struct {
+	task, attempt, epoch, deadline, version: u64,
+	device, inode, topic_device, topic_inode: u64,
+	name: wb.Name,
+	phase: string,
+	cancelled: bool,
+}
+
+Delegation_Inspection :: struct {
+	// Selection zero lists this topic. A monitor must match every selection pin.
+	selected: Delegation_Inspect_Row,
+	user: rawptr,
+	emit: proc(user: rawptr, row: Delegation_Inspect_Row) -> bool,
+	status: Delegation_Inspect_Status,
+}
+
+@(private)
+delegation_inspect_reason :: proc(why: wb.Reason) -> Delegation_Inspect_Status {
+	return .Busy if why == .Busy else .Refused
+}
+
+// No new topic or board is created. The same scoped observation, root
+// separation, snapshot and binding check as the monitor CLI precede emission.
+inspect_delegation :: proc(board, topics: string, bot: u64, topic: wb.Topic_ID, read: ^Delegation_Inspection) -> Delegation_Inspect_Status {
+	if !wb.topic_valid(topic) || bot == 0 || read.emit == nil {return .Refused}
+	read.status = .Failed
+	dir, err := open_dir(topics)
+	if err != .None {return .Refused}
+	p := Delegation_Args{topic = topic, bot = bot, task = read.selected.task,
+		name = read.selected.name, attempt = read.selected.attempt, epoch = read.selected.epoch}
+	p.values[.Store] = board
+	call := Read_Call{p = &p, inspection = read}
+	why := topicstore.with_policy(dir, tp.MainBot_ID(bot), topic, &call, read_locked, context.allocator)
+	if posix.close(posix.FD(dir)) != .OK {return .Failed}
+	if why == .Busy {return .Busy}
+	if why != .None {return .Refused}
+	return read.status
+}
+
+@(private)
+delegation_inspect_snapshot :: proc(read: ^Delegation_Inspection, p: ^Delegation_Args,
+	state: ^wb.State, policy: topicstore.Scoped_Policy, device, inode, now: u64) -> Delegation_Inspect_Status {
+	want := read.selected
+	if want.task != 0 && (want.device != device || want.inode != inode ||
+		want.topic_device != policy.device || want.topic_inode != policy.inode) {return .Stale}
+	count := 0
+	for &m in state.handover.tasks {
+		if !m.delegated || m.topic != p.topic || (want.task != 0 && u64(m.task) != want.task) {continue}
+		if want.task != 0 && !monitor_lease(p, &m, true) {return .Stale}
+		if count == 100 {return .Truncated}
+		if !read.emit(read.user, {
+			task = u64(m.task), attempt = m.attempt, epoch = m.epoch, deadline = m.deadline,
+			version = state.version, device = device, inode = inode, topic_device = policy.device,
+			topic_inode = policy.inode, name = m.name, phase = phase_label(&m, now), cancelled = m.phase == .Cancelled,
+		}) {return .Failed}
+		count += 1
+	}
+	if want.task != 0 && count == 0 {return .Stale}
+	return .Ready
 }

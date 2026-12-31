@@ -23,6 +23,7 @@ Model_Snapshot :: struct {
 	id:       u64,
 	revision: u64,
 	terminal: bool,
+	origin: rs.Identity,
 }
 
 Inspect_Sink :: #type proc(ctx: rawptr, snap: ^Model_Snapshot) -> bool
@@ -57,6 +58,17 @@ model_inspect :: proc(root: string, run_id: u64, a: mem.Allocator, sink: Inspect
 	model_operation(req, a, &out, sink, sink_ctx)
 	return out.kind == .Model_Report
 }
+
+// Inspection clients never acquire the model writer lock or resync history.
+model_inspect_read :: proc(root: string, run_id: u64, a: mem.Allocator, sink: Inspect_Sink, sink_ctx: rawptr) -> bool {
+	if sink == nil {return false}
+	req := Request{op = .Model_Inspect, root = root, run_id = run_id}
+	out: Report
+	model_operation(req, a, &out, sink, sink_ctx, read_only = true)
+	return out.kind == .Model_Report
+}
+
+snapshot_origin :: proc(s: ^Model_Snapshot) -> rs.Identity {return s.origin}
 
 @(private)
 snap_ctx :: proc(s: ^Model_Snapshot) -> ^Model_Ctx {

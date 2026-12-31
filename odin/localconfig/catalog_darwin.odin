@@ -428,3 +428,19 @@ catalog_change :: proc(root: string, input: Catalog_Input, out: ^Catalog, prepar
 	out^ = next
 	return .None
 }
+
+// Distinguish a genuinely empty profile root from an incomplete or invalid
+// catalog. The check observes only the names that can establish configuration.
+catalog_unconfigured :: proc(root: string) -> bool {
+	s: Root_Store
+	if root_open(root, &s) != .None {return false}
+	empty := true
+	for name in ([3]string{CATALOG_NAME, OWNER_MARKER, CATALOG_DEFAULT_PROFILE}) {
+		c := cname(name)
+		_, ok, found := named_meta(s.fd, cptr(&c))
+		if !ok || found {empty = false; break}
+	}
+	current := root_still_pinned(&s)
+	closed := posix.close(posix.FD(s.fd)) == .OK
+	return empty && current && closed
+}

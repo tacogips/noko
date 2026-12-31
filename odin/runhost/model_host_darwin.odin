@@ -685,7 +685,7 @@ model_answer :: proc(
 // while the plan, history and short lock are held. The sink must copy what it
 // keeps. No JSON is rendered and the sink path never publishes.
 @(private)
-model_operation :: proc(req: Request, a: mem.Allocator, out: ^Report, sink: Inspect_Sink = nil, sink_ctx: rawptr = nil, publish: History_Publish = publish_history) {
+model_operation :: proc(req: Request, a: mem.Allocator, out: ^Report, sink: Inspect_Sink = nil, sink_ctx: rawptr = nil, publish: History_Publish = publish_history, read_only := false) {
 	if !root_spelling_ok(req.root) || req.run_id == 0 || (req.op != .Model_Inspect && req.op != .Model_Set) {
 		report_error(out, "usage")
 		return
@@ -874,21 +874,26 @@ model_operation :: proc(req: Request, a: mem.Allocator, out: ^Report, sink: Insp
 		}
 	}
 
-	lock_fd, lreason := open_lock_file(host_fd, MODEL_LOCK_NAME, device)
-	if lreason != .None {
-		set_store_error(out, lreason, .Read)
-		return
-	}
-	defer close_fd(lock_fd)
-	if r := lock_short(lock_fd, 100); r != .None {
-		set_store_error(out, r, .Acquire)
-		return
-	}
-	defer unlock_short(lock_fd)
-
-	if r := resync_named(host_fd, MODEL_HISTORY_NAME, device); r != .None {
-		set_store_error(out, r, .Sync)
-		return
+	lock_fd: i32 = -1
+	defer if lock_fd >= 0 {close_fd(lock_fd)}
+	locked := false
+	defer if locked {unlock_short(lock_fd)}
+	if !read_only {
+		lreason: st.Reason
+		lock_fd, lreason = open_lock_file(host_fd, MODEL_LOCK_NAME, device)
+		if lreason != .None {
+			set_store_error(out, lreason, .Read)
+			return
+		}
+		if r := lock_short(lock_fd, 100); r != .None {
+			set_store_error(out, r, .Acquire)
+			return
+		}
+		locked = true
+		if r := resync_named(host_fd, MODEL_HISTORY_NAME, device); r != .None {
+			set_store_error(out, r, .Sync)
+			return
+		}
 	}
 	hbuf: [HISTORY_MAX]u8
 	hn, hreason2 := read_private_file(host_fd, MODEL_HISTORY_NAME, hbuf[:], 0, device)
@@ -946,6 +951,14 @@ model_operation :: proc(req: Request, a: mem.Allocator, out: ^Report, sink: Insp
 		set_store_error(out, .Corrupt, .Validate)
 		return
 	}
+	if read_only {
+		again: [HISTORY_MAX]u8
+		again_size, reason := read_private_file(host_fd, MODEL_HISTORY_NAME, again[:], 0, device)
+		if reason != .None || again_size != hn || again != hbuf {
+			set_store_error(out, .Stale, .Validate)
+			return
+		}
+	}
 	terminal := summary.terminal.cause != .None
 	if sink != nil {
 		if req.op != .Model_Inspect {
@@ -954,7 +967,7 @@ model_operation :: proc(req: Request, a: mem.Allocator, out: ^Report, sink: Insp
 		}
 		snap := Model_Snapshot{
 			ctx = rawptr(ctx), plan = rawptr(plan), mask = pm, id = req.run_id,
-			revision = summary.revision, terminal = terminal,
+			revision = summary.revision, terminal = terminal, origin = header.identity,
 		}
 		if !sink(sink_ctx, &snap) {
 			report_error(out, "internal")

@@ -469,27 +469,37 @@ load :: proc(roots: Roots, scope: policy.Scope, a: runtime.Allocator) -> (doc: ^
 	return parse_document(s.stamp.content, a)
 }
 
-// Merged intent of both layers as TOML plus the historical line ending.
-// The caller owns the text. Nothing on disk changes.
-show :: proc(roots: Roots, allocator: runtime.Allocator) -> (text: string, err: Error) {
-	user := load(roots, .User, allocator) or_return
-	defer destroy_table(user, allocator)
+// All three policy values borrow their documents through the callback.
+Inspect_Intent :: proc(user: rawptr, user_settings, project_settings, merged: policy.Settings) -> Error
+
+inspect_intent :: proc(roots: Roots, allocator: runtime.Allocator, user: rawptr, use: Inspect_Intent, rendered: ^string = nil) -> Error {
+	user_doc := load(roots, .User, allocator) or_return
+	defer destroy_table(user_doc, allocator)
 	project := load(roots, .Project, allocator) or_return
 	defer destroy_table(project, allocator)
-	mine := extract(user, allocator) or_return
+	mine := extract(user_doc, allocator) or_return
 	defer policy.destroy_settings(&mine, allocator)
 	theirs := extract(project, allocator) or_return
 	defer policy.destroy_settings(&theirs, allocator)
 	merged, merge_err := policy.merge(mine, theirs, allocator)
-	if merge_err != nil {return "", .Memory}
+	if merge_err != nil {return .Memory}
 	defer policy.destroy_settings(&merged, allocator)
-	store(user, merged, allocator) or_return
-	out := render_document(user, allocator) or_return
+	if use != nil {use(user, mine, theirs, merged) or_return}
+	if rendered == nil {return .None}
+	store(user_doc, merged, allocator) or_return
+	out := render_document(user_doc, allocator) or_return
 	defer delete(out)
-	if _, append_err := append(&out, '\n'); append_err != nil {return "", .Memory}
+	if _, append_err := append(&out, '\n'); append_err != nil {return .Memory}
 	copied, clone_err := strings.clone(string(out[:]), allocator)
-	if clone_err != nil {return "", .Memory}
-	return copied, .None
+	if clone_err != nil {return .Memory}
+	rendered^ = copied
+	return .None
+}
+
+// The caller owns the merged TOML text. Nothing on disk changes.
+show :: proc(roots: Roots, allocator: runtime.Allocator) -> (text: string, err: Error) {
+	err = inspect_intent(roots, allocator, nil, nil, &text)
+	return
 }
 
 @(private)

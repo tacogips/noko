@@ -5,6 +5,7 @@ package pluginregistry_local
 
 import "base:runtime"
 import "core:bytes"
+import "core:mem"
 import "core:sys/posix"
 import "core:time"
 import reg ".."
@@ -142,7 +143,7 @@ store_path :: proc(base: string, root: ^Path) -> reg.Status {
 }
 
 @(private)
-execute :: proc(request: reg.Request, home: string, out, diag: ^[dynamic]u8, a: runtime.Allocator) -> reg.Status {
+execute :: proc(request: reg.Request, home: string, out, diag: ^[dynamic]u8, a: runtime.Allocator, inspect: ^Inspect_Request = nil) -> reg.Status {
 	work, caller: Path
 	resolve_dir(request.working_dir == "" ? "." : request.working_dir, &work) or_return
 	if request.scope == .User {
@@ -156,6 +157,7 @@ execute :: proc(request: reg.Request, home: string, out, diag: ^[dynamic]u8, a: 
 	writing := request.op == .Enable || request.op == .Disable
 	present := open_store(&store, &root, writing) or_return
 	if !present {
+		if inspect != nil {return .Not_Registered if request.op != .List else .Ok}
 		if request.op != .List {return .Not_Registered}
 		if request.format == .Json {append(out, "[]\n")}
 		return .Ok
@@ -178,6 +180,10 @@ execute :: proc(request: reg.Request, home: string, out, diag: ^[dynamic]u8, a: 
 	adm := Admission{pins = make([dynamic]Pin, a), allocator = a}
 	defer destroy_admission(&adm)
 
+	if inspect != nil {
+		status := inspect_records(&store, index, &doc, &adm, journal, inspect)
+		return status if close_store_checked(&store) else .IO
+	}
 	switch request.op {
 	case .List:
 		hidden := reg.list(&doc, request.format, journal, admit, &adm, out) or_return
@@ -194,14 +200,117 @@ execute :: proc(request: reg.Request, home: string, out, diag: ^[dynamic]u8, a: 
 	case .Log:
 		reg.log_gate(&doc, request.id, journal) or_return
 		log := read_log(&store, request.id, a) or_return
-		defer delete(log, a)
+		defer {
+			if len(log) > 0 {mem.zero_explicit(raw_data(log), len(log))}
+			delete(log, a)
+		}
 		reg.redact_log(log, a, out) or_return
 		again := read_log(&store, request.id, a) or_return
-		defer delete(again, a)
+		defer {
+			if len(again) > 0 {mem.zero_explicit(raw_data(again), len(again))}
+			delete(again, a)
+		}
 		if !bytes.equal(log, again) {return .Stale}
 		return revalidate(&store, index, &adm)
 	case .Install, .Link, .Unlink, .Uninstall, .Update, .Trust, .Search:
 		return .Unsupported
 	}
 	return .Ok
+}
+
+// All text borrows an admitted registration or pinned manifest through Emit.
+Inspect_Plugin :: struct {
+	id, version: string,
+	enabled: bool,
+	tier: reg.Tier,
+	source: reg.Source,
+	device, inode: u64,
+	manifest: [64]u8,
+	actions: []string,
+	log_lines: int, // validated redacted lines; no original log bytes
+	log_status: reg.Status,
+}
+
+Inspect_Emit :: proc(user: rawptr, item: Inspect_Plugin) -> bool
+
+Inspect_Request :: struct {
+	scope: reg.Scope,
+	id: string,
+	device, inode: u64,
+	manifest: [64]u8,
+	offset: int,
+	user: rawptr,
+	emit: Inspect_Emit,
+	more: bool,
+	hidden: bool,
+}
+
+// Uses exactly the same root, index and journal admission as the CLI.
+inspect :: proc(home: string, req: ^Inspect_Request, a: runtime.Allocator) -> reg.Status {
+	if req.emit == nil || req.offset < 0 || (req.id != "" && !reg.valid_id(req.id)) {return .Usage}
+	return execute({op = .List if req.id == "" else .Log, id = req.id, scope = req.scope},
+		home, nil, nil, a, req)
+}
+
+@(private)
+inspect_records :: proc(store: ^Store, index: Index, doc: ^reg.Document, adm: ^Admission, journal: bool, req: ^Inspect_Request) -> reg.Status {
+	if journal {return .Journal}
+	meta, valid := fd_meta(store.dir)
+	if !valid {return .Unsafe}
+	if req.id != "" {
+		reg.log_gate(doc, req.id, journal) or_return
+		r := reg.find_visible(doc, req.id)
+		if r == nil {return .Not_Registered}
+		if meta.device != req.device || meta.inode != req.inode || r.digest != string(req.manifest[:]) {return .Stale}
+		return inspect_record(store, index, adm, r, meta, req)
+	}
+	offset, count := req.offset, 0
+	for &r in doc.records {
+		if reg.find_visible(doc, r.id) == nil {
+			req.hidden = true
+			continue
+		}
+		if offset > 0 {offset -= 1; continue}
+		if count == 100 {req.more = true; break}
+		inspect_record(store, index, adm, &r, meta, req) or_return
+		count += 1
+	}
+	return revalidate(store, index, adm)
+}
+
+@(private)
+inspect_record :: proc(store: ^Store, index: Index, adm: ^Admission, r: ^reg.Record, meta: Meta, req: ^Inspect_Request) -> reg.Status {
+	version := admit(adm, r) or_return
+	tier, trusted := reg.effective_tier(r, true)
+	if !trusted || len(r.digest) != 64 {return .Unsupported}
+	item := Inspect_Plugin{id = r.id, version = version, tier = tier, enabled = r.enabled,
+		source = r.source, device = meta.device, inode = meta.inode}
+	copy(item.manifest[:], r.digest)
+	if req.id == "" {return .Ok if req.emit(req.user, item) else .Memory}
+
+	actions: [reg.MAX_ACTIONS]string
+	count: int
+	_ = reg.admit_manifest(r, adm.pins[len(adm.pins) - 1].data, &actions, &count) or_return
+	item.actions = actions[:count]
+	item.log_lines, item.log_status = inspect_log(store, r.id, adm.allocator)
+	revalidate(store, index, adm) or_return
+	return .Ok if req.emit(req.user, item) else .Memory
+}
+
+@(private)
+inspect_log :: proc(store: ^Store, id: string, a: runtime.Allocator) -> (count: int, status: reg.Status) {
+	log := read_log(store, id, a) or_return
+	defer {
+		if len(log) > 0 {mem.zero_explicit(raw_data(log), len(log))}
+		delete(log, a)
+	}
+	lines: int
+	reg.redact_log(log, a, nil, &lines) or_return
+	again := read_log(store, id, a) or_return
+	defer {
+		if len(again) > 0 {mem.zero_explicit(raw_data(again), len(again))}
+		delete(again, a)
+	}
+	if !bytes.equal(log, again) {return 0, .Stale}
+	return lines, .Ok
 }

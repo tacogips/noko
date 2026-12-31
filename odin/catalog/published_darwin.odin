@@ -42,7 +42,7 @@ publishable :: proc(head: Head) -> bool {
 // open_reader binds an initialized catalog for reading. Existing lock files are
 // fenced shared, so writers are excluded until close. A leftover journal means
 // recovery is required and returns Unknown. Release with close.
-open_reader :: proc(root: Verified_Root) -> (Owner, Error) {
+open_reader :: proc(root: Verified_Root, definition_layout := false) -> (Owner, Error) {
  result := Owner{writer_fd = -1, candidate_fd = -1, config_lock_fd = -1}
  binding, binding_valid := root_binding(root)
  if !binding_valid { return result, .Invalid_Input }
@@ -61,7 +61,7 @@ open_reader :: proc(root: Verified_Root) -> (Owner, Error) {
  if !valid { return result, .Corrupt }
  candidate.identity = identity
  if posix.fcntl(posix.FD(candidate.fd), posix.FCNTL_Cmd(F_GETPATH), rawptr(&candidate.path[0])) != 0 { return result, .Corrupt }
- record, re := read_authority(root.config_fd, "catalog.authority")
+ record, reservation, re := read_authority_identity(root.config_fd, "catalog.authority")
  if re != .None { return result, re }
  if record.project_len != binding.project_len || record.store_len != binding.store_len || record.project != binding.project || record.store != binding.store { return result, .Corrupt }
  if record.identity != identity { return result, .Corrupt }
@@ -76,14 +76,19 @@ open_reader :: proc(root: Verified_Root) -> (Owner, Error) {
  if sql_execute(db, "BEGIN") != .None { return result, .Busy }
  schema_ok := sql_scalar(db, "PRAGMA application_id", 1313819467) == .None &&
   sql_check_authority(db, record.authority) == .None &&
-  sql_scalar(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('meta','heads','history','content','receipts','receipt_items')", 6) == .None &&
-  sql_scalar(db, "SELECT count(*) FROM sqlite_master WHERE type IN ('trigger','view') OR (type='table' AND name NOT IN ('meta','heads','history','content','receipts','receipt_items'))", 0) == .None &&
   sql_scalar(db, "SELECT CASE WHEN high_water=(SELECT count(*) FROM receipts) AND high_water=coalesce((SELECT max(commit_id) FROM receipts),0) THEN 1 ELSE 0 END FROM meta WHERE singleton=1", 1) == .None
+ if definition_layout {
+  schema_ok = schema_ok && check_layout(db, record.authority) == .None
+ } else {
+  schema_ok = schema_ok &&
+   sql_scalar(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('meta','heads','history','content','receipts','receipt_items')", 6) == .None &&
+   sql_scalar(db, "SELECT count(*) FROM sqlite_master WHERE type IN ('trigger','view') OR (type='table' AND name NOT IN ('meta','heads','history','content','receipts','receipt_items'))", 0) == .None
+ }
  if sql_rollback(db) != .None || !schema_ok { return result, .Corrupt }
  bound := root
  bound.authority = record.authority
  success = true
- return Owner{db = db, writer_fd = writer, candidate_fd = candidate.fd, config_lock_fd = config_lock, root = bound, identity = identity}, .None
+ return Owner{db = db, writer_fd = writer, candidate_fd = candidate.fd, config_lock_fd = config_lock, root = bound, identity = identity, reservation = reservation}, .None
 }
 
 @(private)

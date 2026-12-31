@@ -98,9 +98,9 @@ toggle :: proc(
 
 // Every line must be a complete JSON object. Each becomes one fixed marker, so
 // no logged byte reaches the output.
-redact_log :: proc(bytes: []u8, allocator: runtime.Allocator, out: ^[dynamic]u8) -> Status {
+redact_log :: proc(bytes: []u8, allocator: runtime.Allocator, out: ^[dynamic]u8, count: ^int = nil) -> Status {
 	if len(bytes) > MAX_DOCUMENT_BYTES {return .Limit}
-	start := 0
+	start, lines := 0, 0
 	for i in 0 ..< len(bytes) {
 		if bytes[i] != '\n' {continue}
 		p: Parser
@@ -110,10 +110,13 @@ redact_log :: proc(bytes: []u8, allocator: runtime.Allocator, out: ^[dynamic]u8)
 		destroy_parser(&p)
 		if oom {return .Memory}
 		if !object {return .Invalid_Log}
-		if !put(out, "[redacted]\n") {return .Memory}
+		lines += 1
+		if out != nil && !put(out, "[redacted]\n") {return .Memory}
 		start = i + 1
 	}
-	return start == len(bytes) ? .Ok : .Invalid_Log
+	if start != len(bytes) {return .Invalid_Log}
+	if count != nil {count^ = lines}
+	return .Ok
 }
 
 // Log access needs visible membership. The bytes are read only after this.

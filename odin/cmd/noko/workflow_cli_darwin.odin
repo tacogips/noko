@@ -193,63 +193,95 @@ current_record :: proc(owner: ^catalog.Owner, caller: catalog.Caller, id: string
 	return {}, detail_error
 }
 
-@(private = "file")
+@(private)
 Visible_List_Item :: struct {
 	record: workflowcli.Record_Meta,
 	revision: catalog.Digest,
 	source: []u8,
+	package_row: ^pkglocal.Visible_Workflow,
 }
 
-@(private = "file")
-run_list :: proc(owner: ^catalog.Owner, caller: catalog.Caller, host: ^Visible_Workflow_Host, request: workflowcli.Request, a: mem.Allocator) -> (output: string, code: int) {
+@(private)
+Visible_List_Use :: proc(user: rawptr, rows: []Visible_List_Item, host: ^Visible_Workflow_Host) -> string
+
+@(private)
+with_visible_list :: proc(owner: ^catalog.Owner, caller: catalog.Caller, host: ^Visible_Workflow_Host, request: workflowcli.Request, a: mem.Allocator, user: rawptr, use: Visible_List_Use) -> (string, catalog.Error) {
 	observed: pkglocal.Visible_Read
 	defer pkglocal.visible_read_destroy(&observed)
-	if problem := visible_package_read(host, &observed, "", false); problem != "" {return "", workflow_cli_say(problem)}
+	if problem := visible_package_read(host, &observed, "", false); problem != "" {return problem, .None}
 	summaries: []catalog.Registry_Summary
+	defer catalog.release_registry_summaries(summaries, a)
 	if owner != nil && request.scope == .Auto {
 		err: catalog.Error
 		summaries, err = catalog.registry_summaries(owner, caller, request.has_description, a)
-		if err != .None {return "", catalog_exit(err)}
+		if err != .None {return "", err}
 	}
 	rows, failed := make([dynamic]Visible_List_Item, 0, len(summaries) + len(observed.rows), a)
-	if failed != nil {return "", workflow_cli_say("Out_Of_Memory")}
+	if failed != nil {return "Out_Of_Memory", .None}
+	defer delete(rows)
 	for summary in summaries {
 		record := record_of(summary.head.id, summary.head)
 		if workflowcli.is_visible(record, request.scope, host.caller) {
-			if _, err := append(&rows, Visible_List_Item{record, summary.revision, summary.bytes}); err != nil {
-				return "", workflow_cli_say("Out_Of_Memory")
+			if _, err := append(&rows, Visible_List_Item{record = record, revision = summary.revision, source = summary.bytes}); err != nil {
+				return "Out_Of_Memory", .None
 			}
 		}
 	}
-	for p in observed.rows {
+	for &p in observed.rows {
 		record := package_workflow_record(p)
 		if workflowcli.is_visible(record, request.scope, host.caller) {
-			if _, err := append(&rows, Visible_List_Item{record, p.revision, p.source}); err != nil {
-				return "", workflow_cli_say("Out_Of_Memory")
+			if _, err := append(&rows, Visible_List_Item{record = record, revision = p.revision, source = p.source, package_row = &p}); err != nil {
+				return "Out_Of_Memory", .None
 			}
 		}
 	}
 	slice.sort_by(rows[:], proc(a, b: Visible_List_Item) -> bool {return a.record.id < b.record.id})
-	items, items_err := make([dynamic]workflowcli.Item, 0, len(rows), a)
-	if items_err != nil {return "", workflow_cli_say("Out_Of_Memory")}
 	for row, i in rows {
+		if i > 0 && rows[i - 1].record.id == row.record.id {return VISIBLE_CONFLICT, .None}
+	}
+	return use(user, rows[:], host), .None
+}
+
+@(private = "file")
+Visible_List_Output :: struct {
+	request: workflowcli.Request,
+	a: mem.Allocator,
+	text: string,
+}
+
+@(private = "file")
+format_visible_list :: proc(user: rawptr, rows: []Visible_List_Item, host: ^Visible_Workflow_Host) -> string {
+	out := (^Visible_List_Output)(user)
+	request, a := out.request, out.a
+	items, items_err := make([dynamic]workflowcli.Item, 0, len(rows), a)
+	if items_err != nil {return "Out_Of_Memory"}
+	for row in rows {
 		record := row.record
-		if i > 0 && rows[i - 1].record.id == record.id {return "", workflow_cli_say(VISIBLE_CONFLICT)}
 		if request.has_description {
 			_, description, has_description, ok := workflowcli.definition_facts(string(row.source), a)
-			if !ok {return "", workflow_cli_say("cannot read workflow description")}
+			if !ok {return "cannot read workflow description"}
 			record.description, record.has_description = description, has_description
 		}
 		if workflowcli.matches_list_filter(record, request, host.caller) {
 			digest := workflow_cli_digest_text(row.revision, a)
-			if len(digest) != 64 {return "", workflow_cli_say("Out_Of_Memory")}
+			if len(digest) != 64 {return "Out_Of_Memory"}
 			if _, err := append(&items, workflowcli.Item{meta = record, digest = digest}); err != nil {
-				return "", workflow_cli_say("Out_Of_Memory")
+				return "Out_Of_Memory"
 			}
 		}
 	}
 	formatted, ok := workflowcli.format_list_checked(items[:], request.output, a)
-	return formatted, 0 if ok else workflow_cli_say("cannot format workflow list")
+	out.text = formatted
+	return "" if ok else "cannot format workflow list"
+}
+
+@(private = "file")
+run_list :: proc(owner: ^catalog.Owner, caller: catalog.Caller, host: ^Visible_Workflow_Host, request: workflowcli.Request, a: mem.Allocator) -> (output: string, code: int) {
+	result := Visible_List_Output{request = request, a = a}
+	problem, storage := with_visible_list(owner, caller, host, request, a, &result, format_visible_list)
+	if storage != .None {return "", catalog_exit(storage)}
+	if problem != "" {return "", workflow_cli_say(problem)}
+	return result.text, 0
 }
 
 @(private = "file")

@@ -152,9 +152,30 @@ admit_leaf :: proc(dir_fd: i32, access: Access) -> (status: Status) {
 
 // .Absent when there is no database and access does not create one. Never
 // repairs a database that is not ours.
-open :: proc(dir_fd: i32, dir_path: string, access: Access, host: ^Lock = nil) -> (s: Store, status: Status) {
+open :: proc(dir_fd: i32, dir_path: string, access: Access, host: ^Lock = nil) -> (Store, Status) {
+	return open_database(dir_fd, dir_path, access, host, false)
+}
+
+// Inspection must not trigger SQLite recovery or create sidecar files.
+open_inspection :: proc(dir_fd: i32, dir_path: string) -> (Store, Status) {
+	for name in ([3]cstring{"drones.db-wal", "drones.db-shm", "drones.db-journal"}) {
+		meta: posix.stat_t
+		if posix.fstatat(posix.FD(dir_fd), name, &meta, {.SYMLINK_NOFOLLOW}) == .OK {return {}, .Busy}
+		if posix.errno() != .ENOENT {return {}, .Unsafe}
+	}
+	return open_database(dir_fd, dir_path, .Read, nil, true)
+}
+
+@(private)
+open_database :: proc(dir_fd: i32, dir_path: string, access: Access, host: ^Lock, inspection: bool) -> (s: Store, status: Status) {
 	status = admit_leaf(dir_fd, access)
 	if status != .Ok {return {}, status}
+	pin: Inspection_Leaf
+	if inspection {
+		var_ok: bool
+		pin, var_ok = identify_inspection_leaf(dir_fd)
+		if !var_ok {return {}, .Unsafe}
+	}
 	// An empty path would open a private throwaway database.
 	full, ferr := strings.concatenate({dir_path, "/", DATABASE}, context.temp_allocator)
 	if ferr != nil {return {}, .Io}
@@ -163,7 +184,8 @@ open :: proc(dir_fd: i32, dir_path: string, access: Access, host: ^Lock = nil) -
 	db: rawptr
 	when ODIN_TEST {sqlite_opens += 1}
 	// Reading may have to roll back a journal that a killed writer left.
-	if sqlite3_open_v2(path, &db, OPEN_READWRITE | OPEN_FULLMUTEX | OPEN_NOFOLLOW, nil) != SQLITE_OK {
+	mode := i32(1) if inspection else OPEN_READWRITE // SQLITE_OPEN_READONLY
+	if sqlite3_open_v2(path, &db, mode | OPEN_FULLMUTEX | OPEN_NOFOLLOW, nil) != SQLITE_OK {
 		_ = sqlite3_close(db)
 		return {}, .Io
 	}
@@ -180,7 +202,25 @@ open :: proc(dir_fd: i32, dir_path: string, access: Access, host: ^Lock = nil) -
 		_ = sqlite3_close(db)
 		return {}, identified
 	}
+	if inspection {
+		if after, verified := identify_inspection_leaf(dir_fd); !verified || after != pin {
+			_ = sqlite3_close(db)
+			return {}, .Unsafe
+		}
+	}
 	return store, .Ok
+}
+
+@(private)
+Inspection_Leaf :: struct {device, inode: u64}
+
+@(private)
+identify_inspection_leaf :: proc(dir_fd: i32) -> (Inspection_Leaf, bool) {
+	meta: posix.stat_t
+	if posix.fstatat(posix.FD(dir_fd), DATABASE, &meta, {.SYMLINK_NOFOLLOW}) != .OK ||
+	   !posix.S_ISREG(meta.st_mode) || meta.st_uid != posix.geteuid() ||
+	   meta.st_nlink != 1 || u32(transmute(posix._mode_t)meta.st_mode) & 0o077 != 0 {return {}, false}
+	return {u64(u32(meta.st_dev)), u64(meta.st_ino)}, true
 }
 
 // A v1 host that already opened SQLite has to exit before any v2

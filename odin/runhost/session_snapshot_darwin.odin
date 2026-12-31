@@ -195,6 +195,7 @@ public_trail_copy :: proc(trail: ^ps.Trail, plan: ^fr.Plan, out: ^Public_Session
 @(private)
 public_confirm :: proc(
 	root_fd: i32, device: u64, root: string, id: u64, source: []u8, a: mem.Allocator, out: ^Public_Session,
+	inspection: ^Inspection_Projection = nil, sink: Run_Inspection_Sink = nil, user: rawptr = nil,
 ) -> (ok: bool) {
 	out^ = {allocator = a}
 	defer if !ok {public_session_release(out)}
@@ -223,7 +224,7 @@ public_confirm :: proc(
 		source = -1,
 		source_buf = source,
 	}
-	receipt, info, pair_reason := session_pair_verified(host, device, &check.read, id)
+	receipt, info, pair_reason := session_pair_verified(host, device, &check.read, id, allow_catalog = inspection != nil)
 	if pair_reason != .None {return false}
 	defer session_check_release(&check.read)
 
@@ -264,7 +265,9 @@ public_confirm :: proc(
 		mem.zero_explicit(trail, size_of(ps.Trail))
 		free(trail, a)
 	}
-	selected, summary, status := st.committed(root_fd, id, directory_final_check, &check, public_fold_observe, trail)
+	observer := Inspection_Observe{trail, inspection}
+	if inspection != nil {inspection.trace.start = info.header.start_ms}
+	selected, summary, status := st.committed(root_fd, id, directory_final_check, &check, inspection_observe, &observer)
 	if status.reason != .None {return false}
 	if !session_stream_matches(selected, summary, info.header, receipt, check.read.contract) {return false}
 	cause, known := public_cause(receipt.terminal.cause)
@@ -284,6 +287,14 @@ public_confirm :: proc(
 	out.workflow_id = workflow
 	if !public_trail_copy(trail, plan, out) {return false}
 	out.outcome = .Confirmed
+	if inspection != nil {
+		if sink == nil || inspection.trace.bad || inspection.trace.revision != summary.revision {return false}
+		inspection.origin = info.header.identity
+		inspection.plan = &ad.handle if qplan == nil else nil
+		inspection.native = plan
+		inspection.model = binding_is_v2(binding[:]) || binding_is_v3(binding[:])
+		if !sink(user, inspection) {return false}
+	}
 	return true
 }
 

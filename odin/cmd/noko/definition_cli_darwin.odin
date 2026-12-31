@@ -552,23 +552,36 @@ selected :: proc(history: ^catalog.Definition_CLI_History, id, text: string, sco
 	return sequence, true
 }
 
-// The canonical document of one version, or its authored view.
+// Both CLI and terminal comparison construct the same canonical document.
+// The value borrows source, so a scoped caller releases source after use.
+@(private)
+Version_Document :: struct {
+	value: dc.Value,
+	source: []u8,
+	decoded: bool,
+}
+
+@(private)
+read_version_document :: proc(owner: ^catalog.Owner, caller: catalog.Caller, id: string, sequence: i64,
+	a: mem.Allocator, authored := false, read: Listed_Content = catalog.definition_content) -> (Version_Document, catalog.Error) {
+	source, _, err := read(owner, caller, id, sequence, a)
+	if err != .None {return {}, err}
+	result := Version_Document{source = source}
+	if authored {
+		result.value, result.decoded = dc.authored_view(string(source), a)
+	} else {
+		result.value, result.decoded = dc.document(string(source), a)
+	}
+	return result, .None
+}
+
 @(private = "file")
 load_document :: proc(s: ^Session, id: string, sequence: i64, authored := false) -> (value: dc.Value, code: int) {
-	source, _, err := content(s, id, sequence)
-	if err != .None {
-		return {}, storage_fail(err, id)
-	}
-	ok: bool
-	if authored {
-		value, ok = dc.authored_view(source, s.a)
-	} else {
-		value, ok = dc.document(source, s.a)
-	}
-	if !ok {
-		return {}, fail("unsupported definition source")
-	}
-	return value, 0
+	document, err := read_version_document(s.owner, s.caller, id, sequence, s.a, authored)
+	if err != .None {return {}, storage_fail(err, id)}
+	if !document.decoded {return {}, fail("unsupported definition source")}
+	// The CLI retains the source in its request arena until printing ends.
+	return document.value, 0
 }
 
 @(private = "file")
@@ -1028,4 +1041,52 @@ definition_cli_main :: proc(args: []string) -> int {
 		return run_versions(&session, command, &history)
 	}
 	return run_definition(&session, command, &history, key)
+}
+
+// The history operations for inspection borrow one already-open read owner.
+@(private)
+Listed_History :: proc(o: ^catalog.Owner, caller: catalog.Caller, id: string, a: mem.Allocator) -> (catalog.Definition_CLI_History, catalog.Error)
+
+@(private)
+Listed_Content :: proc(o: ^catalog.Owner, caller: catalog.Caller, id: string, sequence: i64, a: mem.Allocator) -> ([]u8, catalog.Digest, catalog.Error)
+
+@(private)
+INSPECTION_HISTORY_CALLER :: catalog.Caller{principal = "local", read = true, source = true}
+
+@(private)
+inspection_history :: proc(owner: ^catalog.Owner, id: string, a: mem.Allocator, read: Listed_History = catalog.definition_cli_history) -> (catalog.Definition_CLI_History, catalog.Error) {
+	return read(owner, INSPECTION_HISTORY_CALLER, id, a)
+}
+
+@(private)
+inspection_versions :: proc(history: ^catalog.Definition_CLI_History, id: string, before: i64, out: []i64) -> (int, bool) {
+	if before != 0 {
+		buf: [32]u8
+		if _, ok := selected(history, id, strconv.write_int(buf[:], before, 10), .Listed); !ok {return 0, false}
+	}
+	return dc.page(history.rows[:], id, before, out)
+}
+
+@(private)
+inspection_compare :: proc(owner: ^catalog.Owner, history: ^catalog.Definition_CLI_History, id: string,
+	first, second: i64, a: mem.Allocator, read: Listed_Content = catalog.definition_content) -> (bool, catalog.Error) {
+	left_id: [32]u8
+	right_id: [32]u8
+	if _, ok := selected(history, id, strconv.write_int(left_id[:], first, 10), .Listed); !ok {return false, .Missing}
+	if _, ok := selected(history, id, strconv.write_int(right_id[:], second, 10), .Listed); !ok {return false, .Missing}
+	left, le := read_version_document(owner, INSPECTION_HISTORY_CALLER, id, first, a, read = read)
+	if le != .None {return false, le}
+	defer release_inspection_source(left.source, a)
+	if !left.decoded {return false, .Damaged_Snapshot}
+	right, re := read_version_document(owner, INSPECTION_HISTORY_CALLER, id, second, a, read = read)
+	if re != .None {return false, re}
+	defer release_inspection_source(right.source, a)
+	if !right.decoded {return false, .Damaged_Snapshot}
+	return dc.equal(left.value, right.value), .None
+}
+
+@(private)
+release_inspection_source :: proc(source: []u8, a: mem.Allocator) {
+	if len(source) > 0 {mem.zero_explicit(raw_data(source), len(source))}
+	delete(source, a)
 }

@@ -435,6 +435,59 @@ fail :: proc(k: ^Sink, name: string) -> int {
 	return 2 if name == "usage" || name == "unsupported" else 1
 }
 
+// sample acquires and validates the same offline sample used by the CLI.
+sample :: proc(p: Parsed, host: Host, allocator := context.allocator) -> (q.Snapshot, string) {
+	if p.kind != .Run {return {}, "usage"}
+	key := q.Key{route = p.route, account = 1, generation = 1, source = p.source, transport = .Response}
+	if !q.supported(key) { return {}, "unsupported" }
+	if host.clock.sample == nil || host.read == nil { return {}, "io" }
+
+	r: q.Reader
+	if !q.init(&r, 1) { return {}, "binding" }
+	start, utc, cok := host.clock.sample(host.clock.ctx)
+	if !cok || utc == 0 || start > max(u64) - GRANT_MS || start > max(u64) - BUDGET_MS { return {}, "clock_error" }
+	request := q.Request{key = key, grant_id = 1, budget_ms = BUDGET_MS, max_age_ms = MAX_AGE_MS}
+	grant := q.Grant{key = key, id = 1, expiry_ms = start + GRANT_MS}
+	ticket, code := q.begin(&r, request, grant, host.clock)
+	if code != .Ok { return {}, code_name(code) }
+	defer _ = q.revoke(&r)
+
+	buf, merr := make([]u8, MAX_INPUT + 1, allocator)
+	if merr != nil || len(buf) != MAX_INPUT + 1 {
+		_ = q.cancel(&r, ticket)
+		return {}, "out_of_memory"
+	}
+	defer {
+		intrinsics.mem_zero_volatile(raw_data(buf), len(buf))
+		delete(buf, allocator)
+	}
+
+	// Read through EOF or byte 65537 within the remaining input budget.
+	total := 0
+	for total <= MAX_INPUT {
+		now, _, ok := host.clock.sample(host.clock.ctx)
+		if !ok || now < start { _ = q.cancel(&r, ticket); return {}, "clock_error" }
+		spent := now - start
+		if spent >= BUDGET_MS { _ = q.cancel(&r, ticket); return {}, "timeout" }
+		n, st := host.read(host.ctx, buf[total:], BUDGET_MS - spent)
+		if n < 0 || n > len(buf) - total { _ = q.cancel(&r, ticket); return {}, "io" }
+		total += n
+		if st == .Eof { break }
+		if st == .Timeout { _ = q.cancel(&r, ticket); return {}, "timeout" }
+		if st == .Failed { _ = q.cancel(&r, ticket); return {}, "io" }
+	}
+
+	reply := q.Reply{ticket = ticket, status = .Ok, bytes = buf[:total]}
+	first := q.acquire(&r, ticket, q.Input{transport = .Response, reply = reply})
+	second := q.read(&r, ticket)
+	if first.code != .Ok { return {}, code_name(first.code) }
+	if second.code != .Ok && second.code != first.code { return {}, "binding" }
+	if !publish_allowed(publication_of(ticket, ticket, key, first, second)) {
+		return {}, code_name(second.code) if second.code != .Ok else "binding"
+	}
+	return second.snapshot, ""
+}
+
 // run executes one invocation. args is the tail after `ai quota`.
 // Memory: one input buffer from allocator, wiped and freed on every exit.
 run :: proc(args: []string, host: Host, allocator := context.allocator) -> int {
@@ -448,55 +501,11 @@ run :: proc(args: []string, host: Host, allocator := context.allocator) -> int {
 		return 0
 	case .Run:
 	}
-	key := q.Key{route = p.route, account = 1, generation = 1, source = p.source, transport = .Response}
-	if !q.supported(key) { return fail(&k, "unsupported") }
-	if host.clock.sample == nil || host.read == nil || host.write == nil { return fail(&k, "io") }
-
-	r: q.Reader
-	if !q.init(&r, 1) { return fail(&k, "binding") }
-	start, utc, cok := host.clock.sample(host.clock.ctx)
-	if !cok || utc == 0 || start > max(u64) - GRANT_MS || start > max(u64) - BUDGET_MS { return fail(&k, "clock_error") }
-	request := q.Request{key = key, grant_id = 1, budget_ms = BUDGET_MS, max_age_ms = MAX_AGE_MS}
-	grant := q.Grant{key = key, id = 1, expiry_ms = start + GRANT_MS}
-	ticket, code := q.begin(&r, request, grant, host.clock)
-	if code != .Ok { return fail(&k, code_name(code)) }
-	defer _ = q.revoke(&r)
-
-	buf, merr := make([]u8, MAX_INPUT + 1, allocator)
-	if merr != nil || len(buf) != MAX_INPUT + 1 {
-		_ = q.cancel(&r, ticket)
-		return fail(&k, "out_of_memory")
-	}
-	defer {
-		intrinsics.mem_zero_volatile(raw_data(buf), len(buf))
-		delete(buf, allocator)
-	}
-
-	// Read through EOF or byte 65537 within the remaining input budget.
-	total := 0
-	for total <= MAX_INPUT {
-		now, _, ok := host.clock.sample(host.clock.ctx)
-		if !ok || now < start { _ = q.cancel(&r, ticket); return fail(&k, "clock_error") }
-		spent := now - start
-		if spent >= BUDGET_MS { _ = q.cancel(&r, ticket); return fail(&k, "timeout") }
-		n, st := host.read(host.ctx, buf[total:], BUDGET_MS - spent)
-		if n < 0 || n > len(buf) - total { _ = q.cancel(&r, ticket); return fail(&k, "io") }
-		total += n
-		if st == .Eof { break }
-		if st == .Timeout { _ = q.cancel(&r, ticket); return fail(&k, "timeout") }
-		if st == .Failed { _ = q.cancel(&r, ticket); return fail(&k, "io") }
-	}
-
-	reply := q.Reply{ticket = ticket, status = .Ok, bytes = buf[:total]}
-	first := q.acquire(&r, ticket, q.Input{transport = .Response, reply = reply})
-	second := q.read(&r, ticket)
-	if first.code != .Ok { return fail(&k, code_name(first.code)) }
-	if second.code != .Ok && second.code != first.code { return fail(&k, "binding") }
-	if !publish_allowed(publication_of(ticket, ticket, key, first, second)) {
-		return fail(&k, code_name(second.code) if second.code != .Ok else "binding")
-	}
+	if host.write == nil && q.supported(q.Key{route = p.route, account = 1, generation = 1, source = p.source, transport = .Response}) {return fail(&k, "io")}
+	snapshot, problem := sample(p, host, allocator)
+	if problem != "" {return fail(&k, problem)}
 	stage: [STAGE_BYTES]u8
-	out, ok := render(stage[:], second.snapshot)
+	out, ok := render(stage[:], snapshot)
 	if !ok { return fail(&k, "io") }
 	if !sink_write(&k, .Out, out) { return fail(&k, "io") }
 	return 0

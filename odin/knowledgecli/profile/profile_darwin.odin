@@ -224,3 +224,27 @@ open_roots :: proc(allocator := context.allocator) -> (out: Roots, why: Failure)
 	}
 	return out, .None
 }
+
+// An existing note store, admitted without opening or updating the search index.
+open_notes_read :: proc(home: string) -> (fd: i32, absent, ok: bool) {
+	current, why := open_home(home)
+	if why != .None {return -1, false, false}
+	names := [4]string{PARENTS[0], PARENTS[1], ROOT_NAME, STORE_NAME}
+	for name, i in names {
+		next := open_child(current, name)
+		missing := next < 0 && posix.errno() == .ENOENT
+		if posix.close(posix.FD(current)) != .OK {
+			if next >= 0 {_ = posix.close(posix.FD(next))}
+			return -1, false, false
+		}
+		if next < 0 {return -1, missing, missing}
+		current = next
+		meta, valid := dir_meta(current)
+		if !valid || !owned_dir(meta) || (meta.mode & MODE_OTHERS_WRITE != 0) ||
+		   (i >= 2 && meta.mode != MODE_PRIVATE_DIR) || (i == 2 && layout_known(current) != .None) {
+			_ = posix.close(posix.FD(current))
+			return -1, false, false
+		}
+	}
+	return current, false, true
+}

@@ -253,9 +253,15 @@ Store :: struct {
 
 @(private)
 close_store :: proc(s: ^Store) {
-	close_fd(s.lock)
-	close_fd(s.dir)
+	_ = close_store_checked(s)
+}
+
+@(private)
+close_store_checked :: proc(s: ^Store) -> bool {
+	lock := s.lock < 0 || posix.close(posix.FD(s.lock)) == .OK
+	dir := s.dir < 0 || posix.close(posix.FD(s.dir)) == .OK
 	s.lock, s.dir = -1, -1
+	return lock && dir
 }
 
 // present is false only when the store is genuinely absent. A partial or

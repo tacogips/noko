@@ -482,3 +482,110 @@ run_legacy :: proc(argv: []string, streams: Streams, a: mem.Allocator) -> int {
 	if !write_all(streams.out_fd, o.buf[:]) {return legacy_fail(streams, "output-failed", EXIT_FAIL)}
 	return EXIT_OK
 }
+
+// Read-only local-user note inspection. The callback borrows already scrubbed
+// text for one call. Returning false aborts the page. No index is opened.
+Inspect_Note :: struct {
+	id: kn.Note_ID,
+	revision: u64,
+	title, body: string,
+}
+
+Inspect_Note_Read :: proc(user: rawptr, note: Inspect_Note) -> bool
+Inspect_Note_Status :: enum u8 {Failed, Ready, Unconfigured, Refused, Removed, Busy}
+Inspect_Notes_Result :: struct {
+	status: Inspect_Note_Status,
+	device, inode: u64,
+	next: kn.Note_ID,
+}
+
+inspect_notes :: proc(home: string, id, after: kn.Note_ID, revision, device, inode: u64, user: rawptr, emit: Inspect_Note_Read, a: mem.Allocator) -> Inspect_Notes_Result {
+	if emit == nil {return {}}
+	fd, absent, ok := profile.open_notes_read(home)
+	if absent {return {status = .Unconfigured}}
+	if !ok {return {status = .Refused}}
+	facts: posix.stat_t
+	stat_ok := posix.fstat(posix.FD(fd), &facts) == .OK
+	if !stat_ok || (device != 0 || inode != 0) && (device != u64(u32(facts.st_dev)) || inode != u64(facts.st_ino)) {
+		if posix.close(posix.FD(fd)) != .OK {return {}}
+		return {status = .Removed}
+	}
+	st, opened := store.open(fd, a)
+	closed := posix.close(posix.FD(fd)) == .OK
+	if opened != .None {return {status = .Refused}}
+	result: Inspect_Notes_Result
+	if closed {
+		result = inspect_note_snapshot(st, id, after, revision, user, emit, a)
+	}
+	if !store.close_checked(st) {return {}}
+	if result.status == .Ready {
+		again, missing, reopened := profile.open_notes_read(home)
+		if !reopened || missing {return {status = .Removed}}
+		next: posix.stat_t
+		same := posix.fstat(posix.FD(again), &next) == .OK && next.st_dev == facts.st_dev && next.st_ino == facts.st_ino
+		if posix.close(posix.FD(again)) != .OK {return {}}
+		if !same {return {status = .Removed}}
+		result.device, result.inode = u64(u32(facts.st_dev)), u64(facts.st_ino)
+	}
+	return result
+}
+
+@(private)
+inspect_note_snapshot :: proc(st: ^store.Store, id, after: kn.Note_ID, revision: u64, user: rawptr, emit: Inspect_Note_Read, a: mem.Allocator) -> Inspect_Notes_Result {
+	state, loaded := store.snapshot(st, a)
+	if loaded != .None {return {status = .Busy if loaded == .Busy else .Refused}}
+	defer kn.state_release(&state)
+	scopes, ok := owner_scopes(&state, a)
+	if !ok {return {}}
+	defer delete(scopes)
+	grant := user_grant({.List, .Read, .Read_Content}, scopes[:])
+	s := Session{st = st, state = &state, a = a}
+	next: kn.Note_ID
+	if id == 0 {
+		rows, why := kn.list(&state, grant, {}, after, min(kn.MAX_PAGE, 98), a)
+		if why != .None {return {status = .Refused}}
+		defer kn.page_release(&rows, a)
+		next = rows.next
+		for &r in rows.rows {
+			if !inspect_note_emit(user, emit, &r, "", a) {return {}}
+		}
+	} else {
+		row, why := kn.detail(&state, grant, id, a)
+		if why != .None {return {status = .Removed if why == .Missing else .Refused}}
+		defer kn.summary_release(&row, a)
+		if row.revision != revision {return {status = .Removed}}
+		body, failed := note_body(&s, grant, &row)
+		if failed != "" {return {status = .Refused}}
+		defer {
+			if len(body) > 0 {mem.zero_explicit(raw_data(body), len(body))}
+			kn.drop(body, a)
+		}
+		if !inspect_note_emit(user, emit, &row, body, a) {return {}}
+	}
+	if steady_state(&s) != "" {return {status = .Removed}}
+	return {status = .Ready, next = next}
+}
+
+@(private)
+inspect_note_emit :: proc(user: rawptr, emit: Inspect_Note_Read, row: ^kn.Summary, body: string, a: mem.Allocator) -> bool {
+	title, content := out_make(a), out_make(a)
+	defer out_free(&title)
+	defer {
+		if len(content.buf) > 0 {mem.zero_explicit(raw_data(content.buf[:]), len(content.buf))}
+		out_free(&content)
+	}
+	put_quoted(&title, row.title, false)
+	rest := body
+	for rest != "" && !content.failed {
+		end := strings.index_byte(rest, '\n')
+		if end < 0 {
+			put_quoted(&content, rest, false)
+			break
+		}
+		put_quoted(&content, rest[:end], false)
+		put_byte(&content, '\n')
+		rest = rest[end + 1:]
+	}
+	if title.failed || content.failed {return false}
+	return emit(user, {row.id, row.revision, string(title.buf[:]), string(content.buf[:])})
+}

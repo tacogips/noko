@@ -463,6 +463,7 @@ main :: proc() {
 	}
 	if len(args) >= 2 && args[1] == "tui" {
 		if len(args) == 2 { os.exit(tui_runs_main()) }
+		if args[2] == "--inspect" { os.exit(inspect_main(args[3:])) }
 		if tui_desk_claims(args[2]) { os.exit(tui_desk_main(args[2:])) }
 		os.exit(tui.process_main(args[2:]))
 	}

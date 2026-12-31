@@ -226,8 +226,14 @@ visible_catalog_root :: proc(prefix := "noko: workflow: ") -> (Catalog_Access, C
 	return access, .Absent
 }
 
-visible_catalog_open :: proc(access: Catalog_Access, prefix := "noko: workflow: ") -> (catalog.Owner, catalog.Error) {
-	owner, err := catalog_cli_open(access, .Read, prefix)
+visible_catalog_open :: proc(access: Catalog_Access, prefix := "noko: workflow: ", inspection := false) -> (catalog.Owner, catalog.Error) {
+	owner: catalog.Owner
+	err: catalog.Error
+	if inspection {
+		owner, err = catalog.open_reader(access.root, definition_layout = true)
+	} else {
+		owner, err = catalog_cli_open(access, .Read, prefix)
+	}
 	if err == .Missing && access.fallback &&
 	   (!catalog_file_absent(access.root.config_fd, "catalog.authority") ||
 	    !catalog_file_absent(access.root.store_fd, "catalog.sqlite")) {

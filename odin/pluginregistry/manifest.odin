@@ -114,7 +114,7 @@ assignment :: proc(line: string) -> (key, value: string, ok: bool) {
 }
 
 @(private)
-parse_manifest :: proc(text: string) -> (id, version: string, ok: bool) {
+parse_manifest :: proc(text: string, declared_actions: ^[MAX_ACTIONS]string = nil, action_count: ^int = nil) -> (id, version: string, ok: bool) {
 	if !utf8.valid_string(text) {return}
 	name := ""
 	seen_id, seen_name, seen_version := false, false, false
@@ -162,16 +162,19 @@ parse_manifest :: proc(text: string) -> (id, version: string, ok: bool) {
 		}
 	}
 	ok = !unnamed && seen_id && seen_name && seen_version && name != "" && valid_id(id) && valid_semver(version)
+	if ok && declared_actions != nil && action_count != nil {
+		declared_actions^, action_count^ = actions, declared
+	}
 	return
 }
 
 // The returned version views the manifest bytes.
-admit_manifest :: proc(r: ^Record, bytes: []u8) -> (version: string, status: Status) {
+admit_manifest :: proc(r: ^Record, bytes: []u8, actions: ^[MAX_ACTIONS]string = nil, action_count: ^int = nil) -> (version: string, status: Status) {
 	if r.binaries > 0 || len(bytes) > MAX_MANIFEST_BYTES {return "", .Unsupported}
 	when MUTANT != "ignore_mismatch" {
 		if !digest_matches(bytes, r.digest) {return "", .Mismatch}
 	}
-	id, found, ok := parse_manifest(string(bytes))
+	id, found, ok := parse_manifest(string(bytes), actions, action_count)
 	if !ok {return "", .Unsupported}
 	when MUTANT != "ignore_mismatch" {
 		if id != r.id {return "", .Mismatch}
