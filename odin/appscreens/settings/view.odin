@@ -75,6 +75,7 @@ KIND_YES :: u8(9)
 @(private)
 Screen_State :: struct {
 	list:           appshell.List,
+	connections: Connections_Scene,
 	has:            bool, // a selection, by name
 	name:           lc.Profile_Name,
 	index:          int, // of the selection in the latest data, -1 none
@@ -496,10 +497,16 @@ screen_build :: proc(state: rawptr, v: ^appshell.View, f: ^appshell.Frame) {
 	s := (^Screen_State)(state)
 	s.prompt_drawn = 0
 	if appshell.frame_push_above_bar(f, v.area) {
-		draw_body(s, v, f)
+		if data, ok := data_of(v); ok {
+			if s.connections.opened {draw_connections(&s.connections, v, f, data)}
+			else {
+				draw_body(s, v, f)
+				connection_open_draw(s, v, f, data)
+			}
+		} else {draw_body(s, v, f)}
 		appshell.frame_pop_clip(f)
 	}
-	draw_bar(s, v, f)
+	if !s.connections.opened {draw_bar(s, v, f)}
 }
 
 @(private)
@@ -715,6 +722,12 @@ outcome_note :: proc(s: ^Screen_State, verb: u8, code: u8, name: ^lc.Profile_Nam
 @(private)
 screen_event :: proc(state: rawptr, v: ^appshell.View, e: appshell.Event) -> bool {
 	s := (^Screen_State)(state)
+	if s.connections.opened {
+		return connections_event(&s.connections, v, e)
+	}
+	if e.kind == .Click && e.target.kind == CONNECTIONS_OPEN {
+		return connections_event(&s.connections, v, e)
+	}
 	switch e.kind {
 	case .Click:
 		return clicked(s, v, e.target)

@@ -7,10 +7,10 @@ import lw "../localweb"
 import wa "../webauth"
 
 @(private)
-exact_status :: proc(w: ^Wire, g: ^Read_Guard, origin, token, user: string) -> Error {
+exact_status :: proc(w: ^Wire, g: ^Read_Guard, origin, token, user: string, verified: ^bool = nil) -> Error {
 	reply, err := account_exchange(w, g, .Status, "", token, "")
 	if err != .None {return err}
-	return .None if reply.status == 200 && reply.cookies == 0 && decode_account_status(reply.body, origin, user) else .Denied
+	return .None if reply.status == 200 && reply.cookies == 0 && decode_account_status(reply.body, origin, user, verified) else .Denied
 }
 
 @(private)
@@ -35,6 +35,18 @@ device_body :: proc(buf: []u8, d: ^Device_Challenge) -> string {
 }
 
 @(private)
+cancel_device :: proc(w: ^Wire, g: ^Read_Guard, body: string, deadline: time.Tick) {
+	// An explicit cancellation disables installation, but still needs the
+	// original sender's profile, peer and delivery guards.
+	cleanup := g^
+	cleanup.live.cancelled = nil
+	if cleanup.live.enter_cancel != nil {cleanup.live.enter = cleanup.live.enter_cancel}
+	if live_ok(cleanup.live) {
+		_, _ = account_exchange(w, &cleanup, .Cancel, "", "", body, deadline)
+	}
+}
+
+@(private)
 collect_device :: proc(w: ^Wire, g: ^Read_Guard, origin: string, hooks: Enrollment_IO) -> Enroll_Result {
 	deadline := time.tick_add(time.tick_now(), 300 * time.Second)
 	started, err := account_exchange(w, g, .Start, "", "", "{}", deadline)
@@ -51,13 +63,7 @@ collect_device :: proc(w: ^Wire, g: ^Read_Guard, origin: string, hooks: Enrollme
 	next := time.tick_add(time.tick_now(), 5 * time.Second)
 	for {
 		if !live_ok(g.live) {
-			// Cancel cannot install. A profile/form switch invalidates even
-			// this best-effort cancellation through the original ticket.
-			cleanup := g^
-			cleanup.live.cancelled, cleanup.live.enter, cleanup.live.leave = nil, nil, nil
-			if live_ok(cleanup.live) {
-				_, _ = account_exchange(w, &cleanup, .Cancel, "", "", body, deadline)
-			}
+			cancel_device(w, g, body, deadline)
 			return {error = .Stale}
 		}
 		now := time.tick_now()
@@ -68,6 +74,11 @@ collect_device :: proc(w: ^Wire, g: ^Read_Guard, origin: string, hooks: Enrollme
 			continue
 		}
 		reply, fault := account_exchange(w, g, .Poll, "", "", body, deadline)
+		if !live_ok(g.live) {
+			pending := fault == .None && reply.status == 200 && reply.cookies == 0 && status_object(reply.body, "pending")
+			if pending || !reply.attempted {cancel_device(w, g, body, deadline)}
+			return {error = .Stale, cleanup = .Unknown if reply.attempted && !pending else .None}
+		}
 		if fault != .None {return {error = fault, cleanup = .Unknown if reply.attempted else .None}}
 		if reply.status == 410 || reply.status == 401 {return {error = .Denied}}
 		if reply.status == 200 && reply.cookies == 0 && status_object(reply.body, "pending") {
@@ -164,7 +175,7 @@ collect_passkey :: proc(w: ^Wire, g: ^Read_Guard, origin: string, hooks: Enrollm
 	if !fits {return {error = .Usage}}
 	reply, finish_err := account_exchange(w, g, .Finish, origin, "", body, request.deadline)
 	if finish_err != .None {return {error = finish_err, cleanup = .Unknown if reply.attempted else .None}}
-	if reply.status != 200 {return {error = .Denied}}
+	if reply.status != 200 {return {error = .Denied, cleanup = .Unknown if reply.cookies != 0 else .None}}
 	if !decode_issued(reply, origin, true, &g.credentials.human) {return {error = .Denied, cleanup = .Unknown}}
 	return {error = .None}
 }

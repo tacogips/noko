@@ -12,6 +12,7 @@ import appmodel "../../appmodel"
 import appservice "../../appservice"
 import appshell "../../appshell"
 import topics_screen "../../appscreens/topics"
+import settings_screen "../../appscreens/settings"
 
 USAGE :: "usage: noko-app [--help]"
 STOP_MS :: 3000
@@ -60,16 +61,18 @@ run :: proc(args: []string) -> int {
 	listed, fits := appshell.screen_sources(SCREENS[:], &sources)
 	hub: ^appmodel.Hub
 	made := false
-	if fits {hub, made = appmodel.hub_create({home = home, local_work = work, workflow_authoring = true}, listed, context.allocator)}
+	connections := settings_screen.connections_open(home, context.allocator)
+	if fits {hub, made = appmodel.hub_create({home = home, local_work = work, workflow_authoring = true, connections = connections}, listed, context.allocator)}
+	settings_screen.connections_bind(connections, hub)
 	if !made {
-		return undo(supervisor, nil, nil, home, "the screens could not be registered")
+		return undo(supervisor, nil, nil, home, "the screens could not be registered", connections)
 	}
 	shell, created := appshell.shell_create(SCREENS[:], hub, appshell.native_desk(), context.allocator)
 	if !created {
-		return undo(supervisor, nil, hub, home, "the window could not be prepared")
+		return undo(supervisor, nil, hub, home, "the window could not be prepared", connections)
 	}
 	if appservice.spawn(supervisor, appmodel.hub_service(hub)) != .None {
-		return undo(supervisor, shell, hub, home, "the reader could not start")
+		return undo(supervisor, shell, hub, home, "the reader could not start", connections)
 	}
 	result := appshell.shell_run(shell)
 	// Nothing queued starts from here on; a running action may still finish.
@@ -82,15 +85,15 @@ run :: proc(args: []string) -> int {
 		if result.diag_len > 0 {fmt.eprintfln("noko-app: %s", string(result.diag[:result.diag_len]))}
 	}
 	status := 1 if result.failure != .None || abandoned > 0 else 0
-	exit, said := leave(supervisor, shell, hub, home, status, STOP_MS)
+	exit, said := leave(supervisor, shell, hub, home, status, STOP_MS, connections)
 	retain_work = said == NOT_STOPPED
 	return exit
 }
 
 // Creation stopped half way. No worker runs, so there is nothing to join.
-undo :: proc(supervisor: ^appservice.Supervisor, shell: ^appshell.Shell, hub: ^appmodel.Hub, home: string, why: string) -> int {
+undo :: proc(supervisor: ^appservice.Supervisor, shell: ^appshell.Shell, hub: ^appmodel.Hub, home: string, why: string, connections: ^settings_screen.Connections = nil) -> int {
 	fmt.eprintfln("noko-app: %s", why)
-	status, _ := leave(supervisor, shell, hub, home, 1, STOP_MS)
+	status, _ := leave(supervisor, shell, hub, home, 1, STOP_MS, connections)
 	return status
 }
 
@@ -98,13 +101,14 @@ undo :: proc(supervisor: ^appservice.Supervisor, shell: ^appshell.Shell, hub: ^a
 // home, which the caller must not use after a status that is not from
 // NOT_STOPPED. said is the cleanup failure that was printed, "" for none; it
 // makes the exit fail and is not the answer of the join.
-leave :: proc(supervisor: ^appservice.Supervisor, shell: ^appshell.Shell, hub: ^appmodel.Hub, home: string, status, grace_ms: int) -> (exit: int, said: string) {
+leave :: proc(supervisor: ^appservice.Supervisor, shell: ^appshell.Shell, hub: ^appmodel.Hub, home: string, status, grace_ms: int, connections: ^settings_screen.Connections = nil) -> (exit: int, said: string) {
 	joined, released := appservice.shutdown_reported(supervisor, grace_ms)
 	if !joined {
 		// The worker may still use the hub and HOME: free nothing.
 		fmt.eprintfln("noko-app: %s", NOT_STOPPED)
 		return 1, NOT_STOPPED
 	}
+	settings_screen.connections_close(connections)
 	appshell.shell_destroy(shell)
 	appmodel.hub_destroy(hub)
 	delete(home)

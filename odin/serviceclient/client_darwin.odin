@@ -102,14 +102,17 @@ enroll_current :: proc(p: ^Profile, guard: ^Read_Guard) -> Error {
 }
 
 @(private)
-check_guard :: proc(guard: ^Read_Guard) -> Error {
+guard_profile :: proc(p: ^Profile, guard: ^Read_Guard, deadline: time.Tick) -> Error {
+	err := load_profile_until(p, guard.request.profile, false, deadline)
+	if err != .None {return err}
+	return enroll_current(p, guard) if guard.request.verb == .Enroll else status_current(p, guard)
+}
+
+@(private)
+check_guard :: proc(guard: ^Read_Guard, deadline: time.Tick = {}) -> Error {
 	if !live_ok(guard.live) {return .Stale}
 	p: Profile
-	err := load_profile(&p, guard.request.profile, false)
-	if err == .None {
-		err = enroll_current(&p, guard) if guard.request.verb == .Enroll else status_current(&p, guard)
-	}
-	return close_profile(&p, err)
+	return close_profile(&p, guard_profile(&p, guard, deadline))
 }
 
 @(private)
@@ -158,7 +161,13 @@ read_status :: proc(r: Request, result: ^Result, origin := "", user := "", live 
 	t: Ticket
 	if err == .None && expected != nil && !matches_view(expected, &p) {err = .Stale}
 	if err == .None && activate && expected == nil {err = .Stale}
-	if err == .None && origin != "" {err = recover_pending(&p)}
+	if err == .None && origin != "" {
+		if !live_enter(live) {err = .Stale}
+		else {
+			err = recover_pending(&p)
+			live_leave(live)
+		}
+	}
 	if err == .None {t, err = read_initial(&p, r, &credentials)}
 	err = close_profile(&p, err)
 	if err != .None {return err}
@@ -184,6 +193,7 @@ read_status :: proc(r: Request, result: ^Result, origin := "", user := "", live 
 			use := r
 			use.verb = .Use
 			err = manage(&p, use, result)
+			if err == .None {result.facts = confirmed}
 		} else {
 			result^ = {revision = t.revision, count = 1, facts = confirmed}
 			result.entries[0] = entry_view(&t.binding, p.view.selected)
@@ -237,12 +247,13 @@ prepare_enroll :: proc(p: ^Profile, r: Request, delivery: ^Delivery) -> (Ticket,
 }
 
 @(private)
-install_enrollment :: proc(p: ^Profile, g: ^Read_Guard) -> Error {
+install_enrollment :: proc(p: ^Profile, g: ^Read_Guard, began: ^bool = nil) -> Error {
 	err := enroll_current(p, g)
 	if err != .None {return err}
 	b := g.ticket.binding
 	name := session_file(b.direct.reference)
 	if !absent(p.dir, cstring(&name[0])) {return .Conflict}
+	if began != nil {began^ = true}
 	if p.view.incarnation == {} {
 		p.view.version, p.view.profile, p.view.lock = VERSION, p.id, p.lock_id
 		random_bytes(&p.view.incarnation, size_of(p.view.incarnation))

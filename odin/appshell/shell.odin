@@ -25,6 +25,8 @@ MAX_MENU_EVENTS :: 64
 // What the shell needs from the desktop. Production binds native_desk; checks
 // use their own.
 Desk :: struct {
+	connection_input: proc(rawptr, ^window.Window, []Connection_Field) -> bool,
+	passkey: Passkey_Desk,
 	user:   rawptr,
 	attach: proc(user: rawptr, spec: status_item.Spec) -> (status_item.Handle, bool),
 	update: proc(user: rawptr, h: status_item.Handle, spec: status_item.Spec) -> bool,

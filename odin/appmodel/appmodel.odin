@@ -24,6 +24,7 @@ Env :: struct {
 	local_work: rawptr, // optional, owned by the native executable through source shutdown
 	workflow_authoring: bool, // the native app opts in
 	authoring_hub: ^Hub, // set by hub_create, borrowed by the source
+	connections: rawptr, // optional local Settings controller, outlives the hub
 }
 
 Problem :: struct {

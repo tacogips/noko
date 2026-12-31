@@ -13,6 +13,7 @@ Live :: struct {
 	data: rawptr,
 	current, cancelled, enter: proc(rawptr) -> bool,
 	leave: proc(rawptr),
+	enter_cancel: proc(rawptr) -> bool,
 }
 
 @(private)
@@ -164,10 +165,10 @@ Enrollment_IO :: struct {
 }
 
 @(private)
-bound_human_status :: proc(w: ^Wire, g: ^Read_Guard, origin: string) -> Error {
+bound_human_status :: proc(w: ^Wire, g: ^Read_Guard, origin: string, verified: ^bool = nil) -> Error {
 	if origin == "" {return human_status(w, g)}
 	h := &g.credentials.human
-	return exact_status(w, g, origin, string(h.token[:]), human_user(h))
+	return exact_status(w, g, origin, string(h.token[:]), human_user(h), verified)
 }
 
 native_enroll :: proc(r: Request, origin: string, method: Enrollment, live: Live, hooks: Enrollment_IO) -> Enroll_Result {
@@ -207,23 +208,29 @@ native_enroll :: proc(r: Request, origin: string, method: Enrollment, live: Live
 		cleanup = discard_session(&wire, &g, origin)
 		return {error = .Denied, cleanup = cleanup}
 	}
-	err = bound_human_status(&wire, &g, origin)
+	verified: bool
+	err = bound_human_status(&wire, &g, origin, &verified)
 	if err != .None {
-		// A changed or unverified origin ends credential writes.
-		return {error = err, cleanup = .Unknown}
+		if verified {cleanup = discard_session(&wire, &g, origin)}
+		return {error = err, cleanup = cleanup}
 	}
 	facts, managed_err := managed_status(&wire, &g)
 	if managed_err != .None {
 		return {error = managed_err, cleanup = discard_session(&wire, &g, origin)}
 	}
-	err = bound_human_status(&wire, &g, origin)
-	if err != .None {return {error = err, cleanup = .Unknown}}
+	verified = false
+	err = bound_human_status(&wire, &g, origin, &verified)
+	if err != .None {
+		if verified {cleanup = discard_session(&wire, &g, origin)}
+		return {error = err, cleanup = cleanup}
+	}
 	err = load_profile(&p, r.profile, false)
 	result: Result
+	began: bool
 	if err == .None && !live_enter(live) {err = .Stale}
 	if err == .None {
 		// From this call onward a failure could leave a pending publication.
-		err = install_enrollment(&p, &g)
+		err = install_enrollment(&p, &g, &began)
 		if err == .None {
 			result = {count = 1, facts = facts}
 			result.entries[0] = entry_view(&p.view.bindings[p.view.count-1], p.view.selected)
@@ -232,6 +239,9 @@ native_enroll :: proc(r: Request, origin: string, method: Enrollment, live: Live
 		live_leave(live)
 	}
 	err = close_profile(&p, err)
-	if err != .None {return {error = err, cleanup = .Unknown}}
+	if err != .None {
+		if !began {cleanup = discard_session(&wire, &g, origin)}
+		return {error = err, cleanup = cleanup}
+	}
 	return {error = .None, result = result}
 }

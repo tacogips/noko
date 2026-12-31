@@ -227,6 +227,18 @@ hub_refresh :: proc(h: ^Hub) {
 	appservice.signal_notify(&h.signal)
 }
 
+// Request a full read of the one local source that published an effect.
+hub_refresh_source :: proc(h: ^Hub, id: string) {
+	for i in 0..<h.count {
+		if h.sources[i].id != id {continue}
+		sync.mutex_lock(&h.mutex)
+		h.refresh += {i}
+		sync.mutex_unlock(&h.mutex)
+		appservice.signal_notify(&h.signal)
+		return
+	}
+}
+
 hub_set_visible :: proc(h: ^Hub, visible: bool) {
 	sync.mutex_lock(&h.mutex)
 	changed := h.visible != visible
@@ -347,3 +359,6 @@ take_flags :: proc(h: ^Hub) -> (flags: Flags) {
 	h.refresh = {}
 	return
 }
+
+// Immutable composition inputs, borrowed for the lifetime of the hub.
+hub_env :: proc(h: ^Hub) -> Env {return h.env}

@@ -10,7 +10,8 @@ import lw "../localweb"
 no_sigpipe :: proc(fd: posix.FD) -> bool {
 	// Darwin sys/socket.h, SO_NOSIGPIPE.
 	on: i32 = 1
-	return posix.setsockopt(fd, posix.SOL_SOCKET, posix.Sock_Option(0x1022), &on, size_of(on)) == .OK
+	return posix.fcntl(fd, .SETFD, posix.FD_CLOEXEC) == 0 &&
+	       posix.setsockopt(fd, posix.SOL_SOCKET, posix.Sock_Option(0x1022), &on, size_of(on)) == .OK
 }
 
 @(private)
@@ -102,25 +103,21 @@ account_exchange :: proc(w: ^Wire, g: ^Read_Guard, route: Account_Route, origin,
 	reply: Account_Reply
 	err: Error = .Unavailable
 	if no_sigpipe(fd) && connect_peer(fd, b.auth_port, b.auth, deadline) {
-		err = check_guard(g)
+		err = guarded_write(fd, w.request[:n], deadline, b.auth, g, &reply.attempted)
+		if err == .None && route == .Finish {
+			err = guarded_write(fd, transmute([]u8)body, deadline, b.auth, g, &reply.attempted)
+		}
 		if err == .None {
-			err = .Stale
-			if pin_live(b.auth) && time.tick_diff(time.tick_now(), deadline) < 0 && live_enter(g.live) {
-				reply.attempted = true
-				sent := write_deadline(fd, w.request[:n], deadline)
-				if sent && route == .Finish {
-					sent = write_deadline(fd, transmute([]u8)body, deadline)
-				}
-				live_leave(g.live)
-				err = .Unavailable
-				if sent {
-					head_end: int
-					reply.body, err = receive_response(fd, w, deadline, nil, &reply.status, &head_end)
-					if err == .None && reply.status < 200 {err = .Denied}
-					if err == .None {err = check_guard(g)}
-					if err == .None {account_cookies(string(w.reply[:head_end]), &reply)}
-				}
+			head_end: int
+			reply.body, err = receive_response(fd, w, deadline, nil, &reply.status, &head_end)
+			if err == .None && reply.status < 200 {err = .Denied}
+			if err == .None {
+				after := g^
+				if route == .Start || route == .Poll {after.live.cancelled = nil}
+				err = check_guard(&after, deadline)
 			}
+			if err == .None && time.tick_diff(time.tick_now(), deadline) >= 0 {err = .Unavailable}
+			if err == .None {account_cookies(string(w.reply[:head_end]), &reply)}
 		}
 	}
 	if posix.close(fd) != .OK {err = .Unavailable}

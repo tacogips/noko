@@ -69,6 +69,36 @@ write_deadline :: proc(fd: posix.FD, data: []u8, deadline: time.Tick, stop: proc
 	return true
 }
 
+// The generation guard covers each nonblocking write, never polling. The
+// controller can invalidate an in-flight exchange before its next write.
+@(private)
+guarded_write :: proc(fd: posix.FD, data: []u8, deadline: time.Tick, pin: Pin, guard: ^Read_Guard, attempted: ^bool) -> Error {
+	at := 0
+	for at < len(data) {
+		if !live_ok(guard.live) {return .Stale}
+		if !pause_io(fd, {.OUT}, deadline) {return .Unavailable}
+		p: Profile
+		err := guard_profile(&p, guard, deadline)
+		if err == .None && !live_enter(guard.live) {err = .Stale}
+		n: int
+		retry := false
+		if err == .None {
+			if pin_live(pin) && time.tick_diff(time.tick_now(), deadline) < 0 {
+				n = int(posix.write(fd, raw_data(data[at:]), uint(len(data)) - uint(at)))
+				if n < 0 {retry = posix.errno() == .EINTR || posix.errno() == .EAGAIN}
+				if n > 0 {attempted^ = true}
+			}
+			live_leave(guard.live)
+		}
+		err = close_profile(&p, err)
+		if err != .None {return err}
+		if retry {continue}
+		if n <= 0 {return .Unavailable}
+		at += n
+	}
+	return .None
+}
+
 @(private)
 header_name :: proc(s: string) -> bool {
 	if len(s) == 0 {return false}
@@ -217,7 +247,7 @@ exchange :: proc(w: ^Wire, kind: Exchange, port: u16, pin: Pin, generation: u64,
 		err = .None
 		if guard != nil {
 			if budget == nil {
-				err = check_guard(guard)
+				err = check_guard(guard, deadline)
 			} else {
 				p: Profile
 				err = close_profile(&p, submit_guard(&p, guard, budget^))
@@ -225,13 +255,18 @@ exchange :: proc(w: ^Wire, kind: Exchange, port: u16, pin: Pin, generation: u64,
 		}
 		if err == .None {
 			request := build_request(w, kind, port, generation, secret)
-			admitted := guard == nil || live_enter(guard.live)
-			sent := admitted && pin_live(pin) && write_deadline(fd, request, deadline, stop)
-			if admitted && guard != nil {live_leave(guard.live)}
+			sent: bool
+			if guard != nil && guard.live.current != nil {
+				attempted: bool
+				err = guarded_write(fd, request, deadline, pin, guard, &attempted)
+				sent = err == .None
+			} else {
+				sent = pin_live(pin) && write_deadline(fd, request, deadline, stop)
+			}
 			if sent {
 				reply, err = receive_response(fd, w, deadline, stop)
-				if err == .None && guard != nil && guard.live.current != nil {err = check_guard(guard)}
-			} else {
+				if err == .None && guard != nil && guard.live.current != nil {err = check_guard(guard, deadline)}
+			} else if err == .None {
 				err = .Unavailable
 			}
 			mem.zero_explicit(&w.request, size_of(w.request))

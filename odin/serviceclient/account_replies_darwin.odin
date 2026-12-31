@@ -11,27 +11,37 @@ import wa "../webauth"
 import wd "../webdevice"
 
 @(private)
-decode_account_status :: proc(raw, origin, user: string) -> bool {
+decode_account_status :: proc(raw, origin, user: string, verified: ^bool = nil) -> bool {
 	if len(raw) > 2048 || !utf8.valid_string(raw) {return false}
 	t := json.make_tokenizer(raw, .JSON)
 	if !expect_token(&t, .Open_Brace) {return false}
 	left: u32 = 15
 	scratch: [USER_MAX * 6 + 16]u8
 	defer mem.zero_explicit(&scratch, size_of(scratch))
+	status, actual_user: string
+	user_is_null := false
 	for left != 0 {
 		switch member(&t, {"status", "user", "method", "origin"}, &left) {
 		case 0:
-			if plain_token(&t) != ("signed-out" if user == "" else "signed-in") {return false}
+			status = plain_token(&t)
+			if status != "signed-out" && status != "signed-in" {return false}
 		case 1:
-			if user == "" {
-				if !expect_token(&t, .Null) {return false}
-			} else if read_user(&t, scratch[:]) != user {return false}
+			peek := t
+			if expect_token(&peek, .Null) {
+				t = peek
+				user_is_null = true
+			} else {
+				actual_user = read_user(&t, scratch[:])
+				if actual_user == "" {return false}
+			}
 		case 2: if plain_token(&t) != "passkey" {return false}
 		case 3: if plain_token(&t) != origin {return false}
 		case: return false
 		}
 	}
-	return end_object(&t)
+	if !end_object(&t) || user_is_null != (status == "signed-out") {return false}
+	if verified != nil {verified^ = true}
+	return actual_user == user
 }
 
 @(private)

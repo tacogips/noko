@@ -62,6 +62,9 @@ Reader :: struct {
 	pending_create: Create_Attempt,
 	readback: Create_Attempt,
 	session:   webhost.Workers_Session,
+	connections: ^Connections,
+	connections_last: Connection_View,
+	connections_stamp: u64,
 }
 
 reader_open :: proc(store: Store, home: string, a: mem.Allocator) -> (^Reader, bool) {
@@ -226,7 +229,8 @@ reader_read :: proc(r: ^Reader, full: bool, stop: ^appservice.Signal, draft: ^ap
 
 	changed := !r.published || r.next_target != r.target || !part_equal(&r.next, &r.last)
 	readback := fresh && r.pending_create.ticket != 0
-	if r.published && !changed && !readback && workers == r.workers {return .Unchanged}
+	connections := connection_snapshot(r.connections, connection_profile(&r.next, &r.next_target))
+	if r.published && !changed && !readback && workers == r.workers && connections == r.connections_last {return .Unchanged}
 	data, made := appmodel.draft_new(draft, Data)
 	if !made {
 		appmodel.problem_set(problem, "Not enough memory.")
@@ -242,10 +246,18 @@ reader_read :: proc(r: ^Reader, full: bool, stop: ^appservice.Signal, draft: ^ap
 		r.target = r.next_target
 	}
 	r.workers = workers
-	r.published = true
 	data.stamp = r.stamp
 	data.profiles = r.last
 	data.workers = workers
+	if r.connections_stamp == 0 && !r.published {
+		r.connections_stamp = 1
+	} else if connections != r.connections_last && r.connections_stamp != 0 {
+		if r.connections_stamp < screenfence.MAX_STAMP {r.connections_stamp += 1}
+		else {r.connections_stamp = 0}
+	}
+	data.connections, r.connections_last = connections, connections
+	data.connections_stamp = r.connections_stamp
+	r.published = true
 	if readback {
 		r.readback = r.pending_create
 		r.pending_create = {}
@@ -356,6 +368,9 @@ change_workers :: proc(r: ^Reader, verb: u8, key: u64) -> Code {
 }
 
 reader_act :: proc(r: ^Reader, action: appmodel.Action) -> u8 {
+	if action.verb == VERB_CONNECTION {
+		return u8(connection_dispatch(r.connections, action, r.connections_stamp, connection_profile(&r.last, &r.target)))
+	}
 	switch action.verb {
 	case VERB_CREATE:
 		when MUTANT != "drop_create" {

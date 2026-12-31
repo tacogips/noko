@@ -129,6 +129,7 @@ native_store :: proc() -> Store {
 @(private)
 source_open :: proc(env: appmodel.Env, a: mem.Allocator) -> (rawptr, bool) {
 	r, ok := reader_open(native_store(), env.home, a)
+	if ok {r.connections = (^Connections)(env.connections)}
 	return r, ok
 }
 
