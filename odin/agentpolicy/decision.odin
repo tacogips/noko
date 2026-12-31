@@ -123,6 +123,20 @@ decision_permits :: proc(p: Decision_Permission, r: Decision_Request, limits: Li
 
 decision_model_valid :: proc(model: string) -> bool { return valid_model(model) }
 
+@(private)
+decision_loopback_authority_valid :: proc(base_without_path: string) -> bool {
+ prefix :: "http://127.0.0.1:"
+ if len(base_without_path) <= len(prefix) || base_without_path[:len(prefix)] != prefix { return false }
+ port := base_without_path[len(prefix):]
+ if len(port) > 5 || port[0] == '0' { return false }
+ value := 0
+ for i in 0 ..< len(port) {
+  if port[i] < '0' || port[i] > '9' { return false }
+  value = value * 10 + int(port[i] - '0')
+ }
+ return value <= 65535
+}
+
 resolve_decision :: proc(r: Decision_Request, p: Decision_Policy, l: Decision_Launcher, w: Decision_Workspace, limits: Limits) -> (Decision_Route, Decision_Reason) {
  return resolve_decision_bound(r, p, l, w, limits, .Loopback, {})
 }
@@ -159,6 +173,8 @@ resolve_decision_bound :: proc(r: Decision_Request, p: Decision_Policy, l: Decis
      authority.generation != b.ticket.attempt.generation {
    return {}, .Denied
   }
+ } else if !decision_loopback_authority_valid(d.base[:len(d.base)-len(path)]) {
+  return {}, .Invalid
  }
  if b.public_authority != authority { return {}, .Denied }
  if !p.consent || p.revision == 0 || l.id == 0 || l.revision == 0 || w.revision == 0 ||
