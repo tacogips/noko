@@ -99,7 +99,8 @@ attach_owner :: proc(o: ^Desktop_Owner, deadline: time.Tick) -> Desktop_Election
 	held := false
 	request: Rendezvous
 	for {
-		done, election := attach_attempt(o, client, deadline, &held, &request, Owner_Unobserved{})
+		done, election, echo := attach_attempt(o, client, deadline, &held, &request, Owner_Unobserved{})
+		if echo.nonce != {} {return attach_confirm(o, request, echo, Owner_Unobserved{})}
 		if done {return election}
 		time.sleep(15 * time.Millisecond)
 	}
@@ -108,7 +109,7 @@ attach_owner :: proc(o: ^Desktop_Owner, deadline: time.Tick) -> Desktop_Election
 // A continuation is internal to the caller, never a successful election.
 @(private)
 attach_attempt :: proc(o: ^Desktop_Owner, client: posix.FD, deadline: time.Tick,
-	held: ^bool, request: ^Rendezvous, obs: $O) -> (bool, Desktop_Election) {
+	held: ^bool, request: ^Rendezvous, obs: $O) -> (bool, Desktop_Election, Rendezvous) {
 	when O != Owner_Unobserved {
 		obs.duplicate |= obs.client_deadline.entry != 0
 		obs.order += 1
@@ -121,7 +122,7 @@ attach_attempt :: proc(o: ^Desktop_Owner, client: posix.FD, deadline: time.Tick,
 		obs.client_deadline.completed = obs.order
 		obs.client_deadline.value = live
 	}
-	if !live {return true, .Refused}
+	if !live {return true, .Refused, {}}
 	when O != Owner_Unobserved {
 		obs.duplicate |= obs.client_chain.entry != 0
 		obs.order += 1
@@ -133,7 +134,7 @@ attach_attempt :: proc(o: ^Desktop_Owner, client: posix.FD, deadline: time.Tick,
 		obs.client_chain.completed = obs.order
 		obs.client_chain.value = chain
 	}
-	if !chain {return true, .Refused}
+	if !chain {return true, .Refused, {}}
 	when O != Owner_Unobserved {
 		obs.duplicate |= obs.client_app_lock.entry != 0
 		obs.order += 1
@@ -147,8 +148,8 @@ attach_attempt :: proc(o: ^Desktop_Owner, client: posix.FD, deadline: time.Tick,
 		obs.client_app_lock.value = app_lock
 	}
 	when O != Owner_Unobserved {obs.app_contended = busy}
-	if app_lock == 0 {return true, .Elected if request.nonce == {} else .Refused}
-	if !busy {return true, .Refused}
+	if app_lock == 0 {return true, .Elected if request.nonce == {} else .Refused, {}}
+	if !busy {return true, .Refused, {}}
 	if !held^ {
 		when O != Owner_Unobserved {
 			obs.duplicate |= obs.client_serial_lock.entry != 0
@@ -164,9 +165,9 @@ attach_attempt :: proc(o: ^Desktop_Owner, client: posix.FD, deadline: time.Tick,
 			obs.client_serial_lock.value = serial_lock
 		}
 		when O != Owner_Unobserved {obs.serial_contended = serial_busy}
-		if !held^ && !serial_busy {return true, .Refused}
+		if !held^ && !serial_busy {return true, .Refused, {}}
 	}
-	if !held^ {return false, .Refused}
+	if !held^ {return false, .Refused, {}}
 	st: posix.stat_t
 	when O != Owner_Unobserved {
 		obs.duplicate |= obs.client_pin.entry != 0
@@ -179,7 +180,7 @@ attach_attempt :: proc(o: ^Desktop_Owner, client: posix.FD, deadline: time.Tick,
 		obs.client_pin.completed = obs.order
 		obs.client_pin.value = pinned
 	}
-	if !pinned {return true, .Refused}
+	if !pinned {return true, .Refused, {}}
 	when O != Owner_Unobserved {
 		obs.duplicate |= obs.client_ready.entry != 0
 		obs.order += 1
@@ -192,13 +193,13 @@ attach_attempt :: proc(o: ^Desktop_Owner, client: posix.FD, deadline: time.Tick,
 		obs.client_ready.value = ready
 		obs.client_ready.status = status
 	}
-	if status != .Private || ready.stamp.root != o.pin || ready.lock != o.lock_pin {return false, .Refused}
+	if status != .Private || ready.stamp.root != o.pin || ready.lock != o.lock_pin {return false, .Refused, {}}
 	if request.nonce == {} {
 		request^ = ready
 		request.expiry = deadline._nsec
 		crypto.rand_bytes(request.nonce[:])
 		when O != Owner_Unobserved {obs.submission = request^}
-		if request.nonce == {} {return true, .Refused}
+		if request.nonce == {} {return true, .Refused, {}}
 		when O != Owner_Unobserved {
 			obs.duplicate |= obs.client_submit.entry != 0
 			obs.order += 1
@@ -210,10 +211,10 @@ attach_attempt :: proc(o: ^Desktop_Owner, client: posix.FD, deadline: time.Tick,
 			obs.client_submit.completed = obs.order
 			obs.client_submit.value = published
 		}
-		if !published {return true, .Refused}
-		return false, .Refused
+		if !published {return true, .Refused, {}}
+		return false, .Refused, {}
 	}
-	if request.stamp != ready.stamp || request.incarnation != ready.incarnation {return true, .Refused}
+	if request.stamp != ready.stamp || request.incarnation != ready.incarnation {return true, .Refused, {}}
 	when O != Owner_Unobserved {
 		obs.duplicate |= obs.client_reply.entry != 0
 		obs.order += 1
@@ -226,7 +227,7 @@ attach_attempt :: proc(o: ^Desktop_Owner, client: posix.FD, deadline: time.Tick,
 		obs.client_reply.value = reply
 		obs.client_reply.status = got
 	}
-	if got != .Private || reply != request^ {return false, .Refused}
+	if got != .Private || reply != request^ {return false, .Refused, {}}
 	when O != Owner_Unobserved {
 		obs.duplicate |= obs.client_echo_live.entry != 0
 		obs.order += 1
@@ -239,8 +240,8 @@ attach_attempt :: proc(o: ^Desktop_Owner, client: posix.FD, deadline: time.Tick,
 		obs.client_echo_live.completed = obs.order
 		obs.client_echo_live.value = echo_live
 	}
-	if !echo_live {return false, .Refused}
-	return true, attach_confirm(o, request^, reply, obs)
+	if !echo_live {return false, .Refused, {}}
+	return true, .Refused, reply
 }
 
 @(private)
