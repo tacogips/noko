@@ -1,0 +1,66 @@
+{
+  "model": "handoff",
+  "source": "tests/deskproof/handoff.qnt",
+  "commit": "91c35e604fac61e14d2dac62be98555cec6101cc",
+  "sourceHashes": {
+    "tests/deskproof/handoff.qnt": {
+      "resolved": "tests/deskproof/handoff.qnt",
+      "sha256": "102f5d109b1d8d91b0919dd8149f048466b44cbcd60b891f9ffa9d36f3947aea"
+    }
+  },
+  "argv": [
+    "quint",
+    "test",
+    "tests/deskproof/handoff.qnt",
+    "--backend",
+    "rust",
+    "--match",
+    "_run$",
+    "--seed",
+    "12345",
+    "--out-itf",
+    "{traces}/{test}.itf.json"
+  ],
+  "evidenceKey": "9c13eadb53dc4c36ee4b1ef19b72c777e7612481a41b1ff6d2274ec0876fc5fb",
+  "probeSha": "d47228115bbb7cc7742e039b08f03cf43a9b58731f57e0f12794a6a218f883ee",
+  "probeCommit": "e70b2738abf63aeaaf60bc40ce533d56ab5a7afd",
+  "trace": "broken_prepare_run.itf.json",
+  "sha256": "0f8bbc9fd3395e043eed1c3777b3cbd28f3bf2c8fec3b13d9a4f05b3823a6d04",
+  "logSha256": "455cd6302c5e346d529f244ea370721ae3c6b1a859ef57318ad3752878dbbd8e",
+  "field": "spawn.turn",
+  "step": 5,
+  "originalStates": 8,
+  "cases": {
+    "original": {
+      "states": 8,
+      "file": null,
+      "sha256": "0f8bbc9fd3395e043eed1c3777b3cbd28f3bf2c8fec3b13d9a4f05b3823a6d04",
+      "log": "original.log.baseline",
+      "code": 1,
+      "reproduced": true,
+      "exactLogSha256": "2e1e8c08d0ded95f0f460dd765f6249f1c2c04be0a99347c5b6182d6d36edd0a",
+      "portableLogSha256": "750ecb41e143107d064d282ec3fead0b07d11833e0573f30bb1360b5f718d918",
+      "retention": "Exact complete trace retained by the coordinator"
+    },
+    "prefix": {
+      "states": 6,
+      "file": "prefix.itf.json.baseline",
+      "sha256": "37d9af994b3079222d5ef5f383acc8f3dac3d328c697cafdacb9c3c85aa53963",
+      "log": "prefix.log.baseline",
+      "code": 1,
+      "reproduced": true,
+      "exactLogSha256": "fd4b057e00db1679aecc1ff210df2647f0cb202b479ded45e937e8c2557b9b51",
+      "portableLogSha256": "750ecb41e143107d064d282ec3fead0b07d11833e0573f30bb1360b5f718d918"
+    },
+    "preimage": {
+      "states": 5,
+      "file": "preimage.itf.json.baseline",
+      "sha256": "242151cbbc22a72f8780e08ca7fae3492f77c4c842de05a1590a8bd73ba830ea",
+      "log": "preimage.log.baseline",
+      "code": 0,
+      "reproduced": false,
+      "exactLogSha256": "cc9730aca840278bc90e26d27d13fb3c35339e7acfc08a7a5eeeaeb20ed8c78e",
+      "portableLogSha256": "cc9730aca840278bc90e26d27d13fb3c35339e7acfc08a7a5eeeaeb20ed8c78e"
+    }
+  }
+}

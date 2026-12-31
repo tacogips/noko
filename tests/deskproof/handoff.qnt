@@ -11,7 +11,8 @@ module handoff {
                 live: bool, stop: bool, exited: bool, locked: bool, uncertain: bool,
                 blocked: bool, retryable: bool, reaped: bool, orphan: bool, peer: str,
                 reserved: bool, abandoned: bool, mkdir: bool, started: bool,
-                issued: int, winner: str, loss: str, status: str }
+                issued: int, winner: str, loss: str, status: str, physical: bool,
+                takenSerial: int, takenKey: int, hubCounter: int, keyHeld: bool, sendCut: str }
   pure val MAX = 18446744073709551615
   pure val SERIAL_MAX = 72057594037927935
   // The plan and instance digests can differ across bindings for one target.
@@ -23,6 +24,7 @@ module handoff {
 
   var s: Slot
   var last: Event
+  var dispatched: bool
   pure val initial: Slot = {
     phase: "Idle", child: "None", disk: "Idle", durable: "Idle", pending: "None",
     ack: "None", visible: false, premature: false, committed: false, offer: 0, serial: 0, ticket: 0,
@@ -30,9 +32,16 @@ module handoff {
     reviewed: false, owner: true, live: true, stop: false, exited: false, locked: false,
     uncertain: false, blocked: false, retryable: false, reaped: false, orphan: false, peer: "None",
     reserved: false, abandoned: false, mkdir: false, started: false, issued: 0,
-    winner: "None", loss: "None", status: "Idle",
+    winner: "None", loss: "None", status: "Idle", physical: false,
+    takenSerial: 0, takenKey: 0, hubCounter: 0, keyHeld: false, sendCut: "None",
   }
-  action init = all { s' = initial, last' = event("init", "", 0, A, "Idle") }
+  action init = all { s' = initial, dispatched' = true, last' = event("init", "", 0, A, "Idle") }
+  action physicalStart(serialBefore: int, hubBefore: int): bool = all {
+    s' = initial.with("physical", true).with("serial", serialBefore).with("hubCounter", hubBefore),
+    dispatched' = true,
+    last' = event("init", "physical", serialBefore, A, "Idle"),
+  }
+  action physicalInit = physicalStart(0, 0)
 
   pure def canSend(x: Slot): bool = x.owner and x.live and not(x.stop) and not(x.exited)
   pure def dispatchInput(b: Binding, fault: str): Binding =
@@ -48,23 +57,54 @@ module handoff {
   action publish(key: int): bool = {
     val ok = key > s.serial and key <= SERIAL_MAX
     all {
-      s.phase == "Idle", s.ticket == 0,
+      not(s.physical), s.phase == "Idle", s.ticket == 0,
       s' = if (ok) s.with("offer", key).with("serial", key) else s,
+      dispatched' = true,
       last' = event("offerPublish", "", key, A, if (ok) "Published" else "Refused"),
     }
+  }
+
+  action publishSuccessor(key: int): bool = {
+    val nextSerial = s.serial + 1
+    val ok = nextSerial <= SERIAL_MAX
+    all {
+      s.physical, s.phase == "Idle", s.takenSerial == 0,
+      s' = if (ok) s.with("offer", nextSerial).with("serial", nextSerial).with("takenKey", key) else s,
+      dispatched' = true,
+      last' = event("offerSuccessor", "", key, A, if (ok) "Published" else "Refused"),
+    }
+  }
+
+  action takeExact(serial: int, key: int): bool = {
+    val ok = serial != 0 and serial == s.offer and key == s.takenKey
+    all {
+      s.physical, s.phase == "Idle", s.serial != 0,
+      s' = if (ok) s.with("offer", 0).with("takenSerial", serial) else s,
+      dispatched' = true,
+      last' = event("offerTakeExact", "", serial, A.with("stamp", key), if (ok) "Taken" else "Refused"),
+    }
+  }
+
+  action allocateTicket: bool = all {
+    s.physical, s.takenSerial != 0, s.ticket == 0, s.hubCounter < MAX,
+    s' = s.with("ticket", s.hubCounter + 1).with("hubCounter", s.hubCounter + 1),
+    dispatched' = true,
+    last' = event("allocateTicket", "", s.takenKey, A, "Allocated"),
   }
 
   action invalidate(key: int): bool = all {
     key != 0, s.ticket == 0,
     s' = if (key == s.offer) s.with("offer", 0) else s,
+    dispatched' = true,
     last' = event("offerInvalidate", "", key, A, if (key == s.offer) "Invalidated" else "Stale"),
   }
 
   action take(key: int): bool = {
     val ok = key == s.offer and key != 0
     all {
-      s.serial != 0, s.phase == "Idle",
+      not(s.physical), s.serial != 0, s.phase == "Idle",
       s' = if (ok) s.with("offer", 0).with("ticket", key) else s,
+      dispatched' = true,
       last' = event("offerTake", "", key, A, if (ok) "Taken" else "Refused"),
     }
   }
@@ -72,6 +112,7 @@ module handoff {
   action review(input: Binding, mode: str): bool = all {
     s.phase == "Idle", s.status == "Idle", s.ticket != 0, not(s.reviewed),
     s' = s.with("frozen", input).with("actual", input).with("mode", mode).with("reviewed", input.consent),
+    dispatched' = true,
     last' = event("review", mode, s.ticket, input, if (input.consent) "Affirmative" else "Refused"),
   }
 
@@ -79,6 +120,7 @@ module handoff {
     (s.phase == "Idle" and s.status == "Idle" and s.peer == "None")
       or (s.phase == "Exited" and s.peer == "Confirmed" and state == "Settled"),
     s' = s.with("peer", state),
+    dispatched' = true,
     last' = event("peer", state, 2, B, state),
   }
 
@@ -93,6 +135,7 @@ module handoff {
     all {
       s.phase == "Idle", s.status == "Idle",
       s' = if (result == "Pending") nextState.with("phase", "Enqueued").with("status", "Pending") else nextState,
+      dispatched' = true,
       last' = event("launch", mode, key, s.frozen, result),
     }
   }
@@ -100,6 +143,7 @@ module handoff {
   action boundary: bool = all {
     s.phase == "Idle", s.generation == 0,
     s' = s.with("generation", MAX),
+    dispatched' = true,
     last' = event("generationBoundary", "", 0, A, "Max"),
   }
 
@@ -117,6 +161,7 @@ module handoff {
         else if (result == "Indeterminate") s.with("phase", "Blocked").with("status", result).with("blocked", true)
         else s.with("phase", "Active").with("child", "Intent").with("disk", "Intent")
           .with("durable", "Intent").with("generation", s.generation + 1),
+      dispatched' = true,
       last' = event("spawn", s.mode, s.ticket, s.frozen, result),
     }
   }
@@ -127,6 +172,7 @@ module handoff {
     val prep = kind == "Prepare"
     val isReserved = kind == "Reserved"
     val phaseOk = if (prep) instanceMode and s.durable == "Intent" and s.child == "Intent" and canSend(s)
+      and (not(s.physical) or s.keyHeld)
       else if (isReserved) instanceMode and s.durable == "Prepared" and s.child == "Reserved" and s.owner and s.live
       else not(instanceMode) and s.durable == "Intent" and s.child == "Intent" and canSend(s)
     val result = if (key == s.ticket and phaseOk)
@@ -135,6 +181,7 @@ module handoff {
       s.phase == "Active", s.pending == "None", not(s.exited),
       (prep and s.child == "Intent") or (isReserved and s.child == "Reserved") or (kind == "Admitted" and not(instanceMode)),
       s' = if (result == "Refused") s else s.with("pending", result).with("visible", false),
+      dispatched' = true,
       last' = event("frame", kind, key, s.actual, result),
     }
   }
@@ -151,7 +198,33 @@ module handoff {
           .with("committed", p == "Acknowledged").with("status", if (p == "Acknowledged") "Committed" else s.status)
         else s.with("pending", "None").with("stop", true).with("blocked", p != "Prepared" or s.visible)
           .with("status", failure),
+      dispatched' = true,
       last' = event("persist", cut, s.ticket, s.actual, if (cut == "broken") failure else p),
+    }
+  }
+
+  // The ack hook sees the durable predecessor before queueing changes the channel.
+  action beforeQueue(kind: str): bool = {
+    val preparedAck = kind == "Prepared_Ack"
+    val predecessor = if (preparedAck) "Prepared" else "Confirmed"
+    val childPhase = if (preparedAck) "Intent" else "Reserved"
+    all {
+      s.physical, s.phase == "Active", canSend(s), s.ack == "None", s.sendCut == "None",
+      s.disk == predecessor, s.durable == predecessor, s.child == childPhase,
+      s' = s.with("sendCut", kind),
+      dispatched' = true,
+      last' = event("beforeQueue", kind, s.ticket, s.actual, "Observed"),
+    }
+  }
+
+  action enterKey: bool = {
+    val exact = s.nextSession == s.frozen.session
+    all {
+      s.physical, s.phase == "Active", instanceMode, s.child == "Intent",
+      canSend(s), not(s.keyHeld), s.pending == "None", s.durable == "Intent",
+      s' = if (exact) s.with("keyHeld", true) else s.with("stop", true).with("status", "Stale"),
+      dispatched' = true,
+      last' = event("enterKey", "", s.ticket, s.frozen, if (exact) "Locked" else "Stale"),
     }
   }
 
@@ -161,8 +234,11 @@ module handoff {
     val exact = if (first) s.durable == "Prepared" else s.durable == "Confirmed"
     all {
       s.phase == "Active", instanceMode, received, s.ack == "None", canSend(s),
+      not(s.physical) or s.sendCut == kind or bypass,
       exact or (bypass and s.pending == (if (first) "Prepared" else "Confirmed")),
-      s' = s.with("ack", if (first) "PreparedQueued" else "StartQueued").with("premature", s.premature or not(exact)),
+      s' = s.with("ack", if (first) "PreparedQueued" else "StartQueued").with("premature", s.premature or not(exact))
+        .with("sendCut", "None"),
+      dispatched' = true,
       last' = event("queue", kind, s.ticket, s.actual, "Queued"),
     }
   }
@@ -173,6 +249,7 @@ module handoff {
       s.phase == "Active", canSend(s), first or s.ack == "StartQueued",
       s' = s.with("ack", if (first) "PreparedFlushed" else "StartFlushed")
         .with("committed", not(first)).with("status", if (first) s.status else "Committed"),
+      dispatched' = true,
       last' = event("flush", s.ack, s.ticket, s.actual, "Flushed"),
     }
   }
@@ -184,6 +261,7 @@ module handoff {
       s.phase == "Active", first or s.ack == "StartFlushed",
       s' = s.with("ack", "None").with("child", if (ok) (if (first) "PreparedReceived" else "StartReceived") else s.child)
         .with("stop", not(ok) or s.stop),
+      dispatched' = true,
       last' = event("receive", s.ack, key, s.actual, if (ok) "Received" else "Refused"),
     }
   }
@@ -192,25 +270,29 @@ module handoff {
     val exact = s.frozen.session == s.nextSession
     all {
       s.phase == "Active", s.child == "PreparedReceived", canSend(s), not(s.reserved),
-      s' = if (exact) s.with("child", "Reserved").with("reserved", true).with("nextSession", s.nextSession + 1)
+      not(s.physical) or s.keyHeld,
+      s' = if (exact) s.with("child", "Reserved").with("reserved", true).with("nextSession", s.nextSession + 1).with("keyHeld", false)
         else s.with("stop", true).with("status", "Stale"),
+      dispatched' = true,
       last' = event("reserve", "", s.ticket, s.frozen, if (exact) "Reserve" else "Stale"),
     }
   }
 
   action competingReserve: bool = {
     val peerKey = if (s.ticket == 1) 2 else 1
-    val wins = s.nextSession == s.frozen.session
+    val wins = s.nextSession == s.frozen.session and not(s.keyHeld)
     all {
       s.phase == "Active", s.peer == "Confirmed", s.mode == "Concurrent",
       s' = if (wins) s.with("nextSession", s.nextSession + 1).with("peer", "Won") else s,
-      last' = event("competingReserve", "", peerKey, s.frozen, if (wins) "Reserve" else "Stale"),
+      dispatched' = true,
+      last' = event("competingReserve", "", peerKey, s.frozen, if (wins) "Reserve" else if (s.keyHeld) "Blocked" else "Stale"),
     }
   }
 
   action rejectWrite: bool = all {
     s.phase == "Active", s.pending != "None",
     s' = s,
+    dispatched' = true,
     last' = event("persist", "wrongPredecessor", s.ticket, s.actual, "Refused"),
   }
 
@@ -220,6 +302,7 @@ module handoff {
       s.phase == "Active", canSend(s), s.child == (if (mkdir) "StartReceived" else "Directory"),
       s' = s.with("child", if (mkdir) "Directory" else "Started")
         .with("mkdir", true).with("started", not(mkdir)),
+      dispatched' = true,
       last' = event(op, "", s.ticket, s.frozen, if (mkdir) "Created" else "Start"),
     }
   }
@@ -232,6 +315,7 @@ module handoff {
       if (instanceMode) s.started else s.durable == "Acknowledged",
       s' = if (ok) s.with("issued", 1).with("actual", actual)
         else s.with("stop", true).with("status", "Refused"),
+      dispatched' = true,
       last' = event("issue", fault, s.ticket, actual, if (ok) "Issued" else "Refused"),
     }
   }
@@ -241,16 +325,21 @@ module handoff {
     all {
       s.issued == 1,
       s' = if (ok) s.with("winner", winner) else s,
+      dispatched' = true,
       last' = event("finish", winner, key, s.actual, if (ok) winner else "Ignored"),
     }
   }
 
   action stop(key: int): bool = {
-    val ok = key == s.ticket and s.winner == "None" and not(s.exited) and not(s.uncertain)
+    val liveMatch = key == s.ticket and not(s.exited) and not(s.uncertain)
+      and (s.physical or s.winner == "None")
+    val settledMatch = s.physical and key == s.ticket and s.reaped and s.winner != "None"
     all {
-      s.phase == "Active",
-      s' = if (ok) s.with("stop", true).with("status", "Requested") else s,
-      last' = event("stop", "", key, s.actual, if (ok) "Requested" else "Stale"),
+      s.phase == "Active" or (s.physical and Set("Exited", "Reconciled", "Retired").contains(s.phase)),
+      s' = if (liveMatch) s.with("stop", true).with("status", "Requested") else s,
+      dispatched' = true,
+      last' = event("stop", "", key, s.actual,
+        if (liveMatch) "Requested" else if (settledMatch) s.winner else "Stale"),
     }
   }
 
@@ -263,6 +352,7 @@ module handoff {
         .with("stop", true).with("ack", "None")
         .with("loss", if (kind == "socket") (if (first) "Prepared" else "Start") else kind)
         .with("status", if (kind == "socket" and first) "AdmissionInterrupted" else "Indeterminate"),
+      dispatched' = true,
       last' = event("loss", kind, s.ticket, s.actual, if (first) "PreparedLost" else "Interrupted"),
     }
   }
@@ -273,7 +363,9 @@ module handoff {
       s.phase == "Active", s.pending == "None",
       s' = s.with("phase", "Exited").with("exited", exact).with("reaped", proof == "wait")
         .with("orphan", proof == "orphan").with("uncertain", not(exact)).with("stop", true)
-        .with("ack", "None").with("blocked", not(exact) or s.blocked),
+        .with("ack", "None").with("blocked", not(exact) or s.blocked)
+        .with("keyHeld", false).with("sendCut", "None"),
+      dispatched' = true,
       last' = event("exit", proof, s.ticket, s.actual, if (exact) "Exited" else "Indeterminate"),
     }
   }
@@ -292,6 +384,7 @@ module handoff {
       s' = s.with("phase", if (ok) "Reconciled" else "Exited").with("locked", pinned and s.exited)
         .with("abandoned", ok and absence and s.reserved).with("blocked", not(ok))
         .with("retryable", recoverable and evidence == "busy").with("status", result),
+      dispatched' = true,
       last' = event("reconcile", evidence, s.ticket, s.actual, result),
     }
   }
@@ -299,6 +392,7 @@ module handoff {
   action retire: bool = all {
     s.phase == "Reconciled", s.locked, s.exited,
     s' = s.with("phase", "Retired").with("disk", "Idle").with("durable", "Idle").with("ack", "None"),
+    dispatched' = true,
     last' = event("retire", "", s.ticket, s.frozen, "Idle"),
   }
 
@@ -307,11 +401,20 @@ module handoff {
     all {
       s.stop,
       s' = s,
+      dispatched' = true,
       last' = event("signal", "", s.ticket, s.actual, if (ok) "Signalled" else "Suppressed"),
     }
   }
 
+  action stutter: bool = all {
+    Set("Retired", "Blocked", "Rejected").contains(s.phase),
+    s' = s, last' = last, dispatched' = false,
+  }
+
   action step = any {
+    publishSuccessor(1), publishSuccessor(2), takeExact(s.offer, 1), takeExact(s.offer, 2),
+    takeExact(s.serial, 1), allocateTicket, enterKey,
+    beforeQueue("Prepared_Ack"), beforeQueue("Start_Ack"),
     publish(1), publish(2), publish(SERIAL_MAX), publish(SERIAL_MAX + 1),
     invalidate(1), invalidate(2), take(1), take(2), take(SERIAL_MAX), boundary,
     review(A, "Instance"), review(B, "Concurrent"), review(B, "Reload"), review(A, "Catalog"),
@@ -338,7 +441,7 @@ module handoff {
       reconcile(proof)
     },
     retire, signal,
-    all { Set("Retired", "Blocked", "Rejected").contains(s.phase), s' = s, last' = last },
+    stutter,
   }
 
   action skipPrepared = any { step, queue("Prepared_Ack", true) }
@@ -348,6 +451,10 @@ module handoff {
 
   val safe = and {
     not(s.premature),
+    s.physical and s.ticket != 0 implies (s.ticket == s.hubCounter and s.takenSerial != 0 and s.takenKey != 0),
+    s.physical and s.child == "PreparedReceived" and s.phase == "Active" implies s.keyHeld,
+    last.op == "competingReserve" and last.result == "Blocked" implies (s.keyHeld and s.peer == "Confirmed"),
+    last.op == "beforeQueue" implies (s.ack == "None" and s.sendCut == last.arg),
     s.phase == "Enqueued" implies (s.ticket == s.lastTicket and s.status == "Pending" and s.child == "None"
       and s.disk == "Idle" and s.durable == "Idle" and not(s.blocked) and s.issued == 0),
     (last.op == "spawn" and last.result == "Pending") implies
@@ -474,4 +581,38 @@ module handoff {
   run grant_run = started.then(issue("grant", false)).expect(safe and s.issued == 0)
   run stamp_run = started.then(issue("stamp", false)).expect(safe and s.issued == 0)
   run consent_run = started.then(issue("consent", false)).expect(safe and s.issued == 0)
+  action exactTake = physicalInit.then(publishSuccessor(1)).then(takeExact(1, 1)).then(allocateTicket)
+  action exactEnqueue = exactTake.then(review(A, "Instance")).then(launch(1, "Instance"))
+  action exactSpawn = exactEnqueue.then(spawn).then(enterKey)
+  run physical_broken_prepare_run = exactSpawn.then(frame("Prepare", 1)).then(write("broken"))
+    .expect(safe and s.disk == "Intent" and s.durable == "Intent" and s.ack == "None"
+      and s.status == "AdmissionInterrupted" and s.issued == 0)
+  action concurrentSpawn = exactTake.then(peer("Confirmed")).then(review(B, "Concurrent"))
+    .then(launch(1, "Concurrent")).then(spawn)
+  run physical_competitor_before_lock_run = concurrentSpawn.then(competingReserve)
+    .expect(last.result == "Reserve").then(enterKey)
+    .expect(safe and last.result == "Stale" and not(s.keyHeld) and s.durable == "Intent" and s.issued == 0)
+  action lockedPrepare = enterKey.then(frame("Prepare", 1)).then(write("rename")).then(write("directorySync"))
+    .then(beforeQueue("Prepared_Ack")).expect(safe and s.ack == "None")
+    .then(queue("Prepared_Ack", false)).then(flush).then(receive(1))
+  run physical_competitor_while_locked_run = concurrentSpawn.then(lockedPrepare).then(competingReserve)
+    .expect(safe and last.result == "Blocked" and s.nextSession == 1)
+    .then(reserve).then(competingReserve).expect(safe and last.result == "Stale" and s.nextSession == 2)
+  run physical_finish_before_stop_run = concurrentSpawn.then(lockedPrepare).then(reserve)
+    .then(frame("Reserved", 1)).then(write("rename")).then(write("directorySync")).then(beforeQueue("Start_Ack"))
+    .then(queue("Start_Ack", false)).then(flush).expect(safe and s.committed and not(s.mkdir))
+    .then(receive(1)).then(start("mkdir")).then(start("start")).then(issue("exact", false))
+    .then(finish("Completed", 1)).then(stop(1)).expect(safe and last.result == "Requested" and s.winner == "Completed")
+    .then(exit("wait")).then(reconcile("settled")).then(retire).then(stop(1)).expect(last.result == "Completed")
+    .then(finish("Cancelled", 1)).then(finish("Cancelled", 1)).expect(dispatched and last.result == "Ignored")
+    .then(stutter).expect(safe and not(dispatched) and last.result == "Ignored" and s.winner == "Completed")
+  run physical_independent_ticket_run = physicalStart(0, 6).then(publishSuccessor(2))
+    .then(takeExact(1, 1)).expect(last.result == "Refused").then(takeExact(1, 2)).then(allocateTicket)
+    .then(review(B, "Concurrent")).then(peer("Full")).then(launch(7, "Concurrent"))
+    .expect(safe and s.takenSerial == 1 and s.ticket == 7 and s.lastTicket == 7 and last.result == "Busy")
+  run physical_serial_ceiling_run = physicalStart(SERIAL_MAX - 1, 0).then(publishSuccessor(1))
+    .then(publishSuccessor(2)).expect(safe and last.result == "Refused" and s.offer == SERIAL_MAX)
+    .then(takeExact(SERIAL_MAX, 1)).then(allocateTicket)
+    .expect(safe and s.takenSerial == SERIAL_MAX and s.ticket == 1)
+
 }
