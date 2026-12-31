@@ -4,7 +4,6 @@ package main
 
 import sm "../../servicemanifest"
 import "core:os"
-import "core:strings"
 import "core:sys/posix"
 import "core:testing"
 import "core:time"
@@ -40,22 +39,54 @@ service_child_closed_grammar_and_result :: proc(t: ^testing.T) {
 service_child_profile_uses_literal_rules :: proc(t: ^testing.T) {
 	buf: [SC_PROFILE_MAX]byte
 	cpath := `/private/work/quoted"\directory/list`
-	p, ok := service_child_profile(buf[:], cpath)
+	p, ok := service_child_profile_render(buf[:], cpath)
 	if !testing.expect(t, ok) {return}
-	text := string(p)
-	testing.expect(t, strings.has_prefix(text, "(version 1)\n(deny default)\n"))
-	testing.expect(t, strings.contains(text, `(allow process-exec (literal "/private/work/quoted\"\\directory/list"))`))
-	testing.expect_value(t, strings.count(text, "(allow process-exec"), 1)
-	for word in ([?]string{"(deny process-fork)", "(deny network*)", "(deny file-write*)"}) {
-		testing.expect(t, strings.contains(text, word))
+	want :: `(version 1)
+(deny default)
+(deny process-fork)
+(deny network*)
+(deny file-write*)
+(allow file-read-data file-test-existence (literal "/"))
+(deny syscall-unix (syscall-number SYS_getdirentries SYS_getdirentries64 SYS_getattrlistbulk))
+(allow process-exec (literal "/private/work/quoted\"\\directory/list"))
+(allow file-read* file-map-executable (literal "/private/work/quoted\"\\directory/list"))
+(allow file-read-metadata (literal "/"))
+(allow file-read* file-map-executable (literal "/usr/lib/dyld"))
+(allow file-read* file-map-executable (literal "/usr/lib/libSystem.B.dylib"))
+(allow file-read* file-map-executable (literal "/System/Library/dyld/dyld_shared_cache_arm64e"))
+(allow file-read* file-map-executable (literal "/System/Library/dyld/dyld_shared_cache_x86_64"))
+(allow file-read-metadata (literal "/private"))
+(allow file-read-metadata (literal "/private/work"))
+(allow file-read-metadata (literal "/private/work/quoted\"\\directory"))
+(allow file-read-metadata (literal "/usr"))
+(allow file-read-metadata (literal "/usr/lib"))
+(allow file-read-metadata (literal "/usr"))
+(allow file-read-metadata (literal "/usr/lib"))
+(allow file-read-metadata (literal "/System"))
+(allow file-read-metadata (literal "/System/Library"))
+(allow file-read-metadata (literal "/System/Library/dyld"))
+(allow file-read-metadata (literal "/System"))
+(allow file-read-metadata (literal "/System/Library"))
+(allow file-read-metadata (literal "/System/Library/dyld"))
+`
+	testing.expect_value(t, string(p), want)
+	buf[len(want)] = 0xff
+	p, ok = service_child_profile_render(buf[:len(want)+1], cpath)
+	testing.expect(t, ok && p != nil && buf[len(want)] == 0)
+	for size in ([?]int{0, 16, len(want)}) {
+		p, ok = service_child_profile_render(buf[:size], cpath)
+		testing.expect(t, !ok && p == nil)
 	}
-	for word in ([?]string{"subpath", "regex", "mach-lookup", "allow network", "allow process-fork", "allow file-write"}) {
-		testing.expect(t, !strings.contains(text, word))
+	for path in ([?]string{"/private/non\x00literal", "/private/non\nliteral", "/private/non\x7fliteral"}) {
+		p, ok = service_child_profile_render(buf[:], path)
+		testing.expect(t, !ok && p == nil)
 	}
-	_, ok = service_child_profile(buf[:16], cpath)
-	testing.expect(t, !ok)
-	_, ok = service_child_profile(buf[:], "/private/non\x00literal")
-	testing.expect(t, !ok)
+	// Many valid short components generate more than 32 KiB of literal ancestors.
+	deep: [512]byte
+	for i in 0 ..< len(deep) {deep[i] = '/' if i % 2 == 0 else 'a'}
+	large: [2 * SC_PROFILE_MAX]byte
+	p, ok = service_child_profile_render(large[:], string(deep[:]))
+	testing.expect(t, !ok && p == nil)
 }
 
 @(private = "file")
@@ -211,7 +242,17 @@ service_child_native_faults :: proc(t: ^testing.T) {
 	service_child_test_case(t, base, "cleanup", .Cleanup, 1, 1, 1)
 	service_child_test_case(t, base, "copy-swap", .Copy_Swap, 1, 0, 0)
 	service_child_test_case(t, base, "probe-capture", .Probe_Capture, 0, 1, 1)
+	service_child_test_case(t, base, "dyld-bad-profile", .Bad_Profile, 1, 1, 0)
 	service_child_test_case(t, base, "unbound", .Unbound, 1, 0, 0)
 	service_child_test_case(t, base, "stale", .Stale, 1, 0, 0)
 	service_child_test_case(t, base, "denied", .Denied, 1, 0, 0)
+}
+
+@(test)
+service_child_native_unsupported :: proc(t: ^testing.T) {
+	buf: [1025]byte
+	base := os.get_env(buf[:], "NOKO_SERVICE_CHILD_HOST_FIXTURES")
+	if base == "" {return}
+	if !testing.expect(t, service_root_clean_ok(base) && !service_child_profile_supported()) {return}
+	service_child_test_case(t, base, "unsupported", .Baseline, 1, 0, 0)
 }

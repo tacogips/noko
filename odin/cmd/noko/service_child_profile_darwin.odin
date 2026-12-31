@@ -1,8 +1,47 @@
 #+build darwin
 package main
 
+import "core:c"
 import "core:strings"
+import "core:sys/posix"
 import sm "../../servicemanifest"
+
+foreign import service_child_profile_libc "system:System"
+
+@(default_calling_convention = "c")
+foreign service_child_profile_libc {
+	@(private = "file", link_name = "sysctlbyname")
+	sc_profile_sysctl :: proc(name: cstring, out: rawptr, size: ^c.size_t, new_value: rawptr, new_size: c.size_t) -> c.int ---
+}
+
+@(private = "file")
+SC_REVIEWED_HOSTS :: [?]struct {build: string, arch: type_of(ODIN_ARCH)}{
+	// Add a pair only after independent native offline evidence and ABI review.
+}
+
+@(private)
+service_child_profile_supported :: proc() -> bool {
+	when ODIN_ARCH != .arm64 && ODIN_ARCH != .amd64 {
+		return false
+	} else {
+		// Darwin reports ENOENT on systems without the translation sysctl.
+		translated: c.int
+		size := c.size_t(size_of(translated))
+		if sc_profile_sysctl("sysctl.proc_translated", &translated, &size, nil, 0) == 0 {
+			if size != size_of(translated) || translated != 0 {return false}
+		} else if posix.errno() != .ENOENT {
+			return false
+		}
+		build: [64]byte
+		size = len(build)
+		if sc_profile_sysctl("kern.osversion", &build, &size, nil, 0) != 0 ||
+		   size < 2 || size > len(build) || build[size-1] != 0 {return false}
+		for host in SC_REVIEWED_HOSTS {
+			if host.arch == ODIN_ARCH && host.build == string(build[:size-1]) {return true}
+		}
+		return false
+	}
+}
 
 // The closed, literal runtime set for a thin helper linked against libSystem.
 // Darwin may satisfy these from its already mapped dyld shared cache.
@@ -16,6 +55,11 @@ SC_RUNTIME :: [?]string{
 
 @(private = "file")
 SC_PROFILE_HEAD :: "(version 1)\n(deny default)\n(deny process-fork)\n(deny network*)\n(deny file-write*)\n"
+// dyld opens root as a base for openat. The syscall denial applies to the
+// entire helper image, including enumeration through an already opened fd.
+@(private = "file")
+SC_DYLD_ROOT_RULES :: "(allow file-read-data file-test-existence (literal \"/\"))\n" +
+	"(deny syscall-unix (syscall-number SYS_getdirentries SYS_getdirentries64 SYS_getattrlistbulk))\n"
 @(private)
 SC_PROFILE_MAX :: 32 * 1024
 
@@ -47,13 +91,20 @@ service_child_profile_rule :: proc(p: ^Service_Child_Profile, operation, path: s
 	return service_child_profile_put(p, "\"))\n")
 }
 
-// Only called with the host's identity-checked copy path. Buffer length is
-// checked on every write, including escaping and the trailing NUL.
+// The launch path must never hand the dyld rules to an unqualified host.
 @(private)
 service_child_profile :: proc(out: []byte, copy_path: string) -> (cstring, bool) {
+	if !service_child_profile_supported() {return nil, false}
+	return service_child_profile_render(out, copy_path)
+}
+
+// Buffer length is checked on every write, including escapes and the NUL.
+@(private)
+service_child_profile_render :: proc(out: []byte, copy_path: string) -> (cstring, bool) {
 	if !service_root_clean_ok(copy_path) {return nil, false}
-	p := Service_Child_Profile{out, 0}
+	p := Service_Child_Profile{out[:min(len(out), SC_PROFILE_MAX)], 0}
 	if !service_child_profile_put(&p, SC_PROFILE_HEAD) ||
+	   !service_child_profile_put(&p, SC_DYLD_ROOT_RULES) ||
 	   !service_child_profile_rule(&p, "(allow process-exec", copy_path) ||
 	   !service_child_profile_rule(&p, "(allow file-read* file-map-executable", copy_path) ||
 	   !service_child_profile_rule(&p, "(allow file-read-metadata", "/") {return nil, false}

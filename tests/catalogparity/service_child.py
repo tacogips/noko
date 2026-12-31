@@ -302,7 +302,7 @@ def refusals(d, original):
     print("child binding refusals passed", flush=True)
 
 
-def host_fixtures(d, hosted, original, alternate, probe, hanging):
+def host_fixtures(d, hosted, original, alternate, probe, hanging, dyld):
     base = d.base / "host"
     base.mkdir(mode=0o700)
     cases = {
@@ -310,6 +310,7 @@ def host_fixtures(d, hosted, original, alternate, probe, hanging):
         "source-swap": original, "revoke": original, "stop-before": original,
         "stop-running": hanging, "cleanup": original, "copy-swap": original,
         "probe-capture": probe, "unbound": original, "stale": original, "denied": original,
+        "dyld-bad-profile": dyld,
     }
     for case, data in cases.items():
         case_dir = base / case
@@ -360,7 +361,7 @@ def probe_items(control):
             f"read-{outcome}", f"spawn-{outcome}", "stdin-eof", f"write-{outcome}"]
 
 
-def confinement(d, cc, hosted, original, alternate):
+def confinement(d, cc, hosted, original, alternate, dyld):
     sibling = d.base / "otherwise-readable"
     write_file(sibling, b"safe")
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
@@ -401,7 +402,7 @@ def confinement(d, cc, hosted, original, alternate):
             d.refused(d.invoke(fault_root, d.inspect(fault_root)), "unknown")
             d.clean()
 
-        host_fixtures(d, hosted, original, alternate, probe, fixtures[-1])
+        host_fixtures(d, hosted, original, alternate, probe, fixtures[-1], dyld)
         try:
             connection, _ = server.accept()
         except TimeoutError:
@@ -413,11 +414,84 @@ def confinement(d, cc, hosted, original, alternate):
     print("Darwin confinement probes passed", flush=True)
 
 
+def dyld_items(outcome):
+    return [f"directory-{outcome}", "env-empty", f"getattrlistbulk-{outcome}",
+            f"getdirentries-{outcome}", f"getdirentries64-{outcome}", f"readdir-{outcome}",
+            "root-open", f"sibling-{outcome}", "stdin-eof"]
+
+
+def build_dyld_probe(d, cc):
+    directory = d.base / "other-directory"
+    directory.mkdir(mode=0o700)
+    write_file(directory / "entry", b"synthetic")
+    sibling = d.base / "dyld-sibling"
+    write_file(sibling, b"synthetic")
+    path = d.base / "dyld-bin"
+    data = build(cc, path, HERE / "service_child_dyld.c",
+                 "-DSYNTHETIC_DIRECTORY=" + json.dumps(str(directory)),
+                 "-DSYNTHETIC_SIBLING=" + json.dumps(str(sibling)))
+    return path, data
+
+
+def dyld_confinement(d, path, data):
+    control_cwd = d.base / "dyld-control-cwd"
+    control_cwd.mkdir(mode=0o700)
+    assert path.read_bytes() == data
+    control = subprocess.run([str(path), "--fixed"], env={}, cwd=control_cwd,
+                             stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+    expected_control = (compact({"items": dyld_items("allowed")}) + "\n").encode()
+    assert (control.returncode, control.stdout, control.stderr) == (0, expected_control, b""), control
+
+    graph = fixture(data)
+    root = d.base / "dyld-confinement"
+    graph.render(str(root))
+    approve(d.policy, data)
+    row = d.inspect(root)
+    assert row == expected(graph, root, d.origins, data)
+    d.success(root, row, dyld_items("denied"))
+    print("Darwin dyld root open and enumeration controls passed", flush=True)
+
+
+def unsupported_host(d, hosted, data):
+    graph = fixture(data)
+    base = d.base / "host"
+    case = base / "unsupported"
+    case.mkdir(mode=0o700, parents=True)
+    home = case / "home"
+    home.mkdir(mode=0o700)
+    policy = policy_dir(home)
+    approve(policy, data)
+    root = case / "root"
+    graph.render(str(root))
+    row = expected(graph, root, d.origins, data, False)
+    write_file(case / "selection", row["selection"].encode())
+    run = subprocess.run([str(hosted), "-tests:service_child_native_unsupported"],
+                         env={**d.env, "NOKO_SERVICE_CHILD_HOST_FIXTURES": str(base)},
+                         cwd=d.cwd, stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+    assert run.returncode == 0 and b"service_child_native_unsupported" in run.stdout + run.stderr, run
+    assert b"noko: refused: unavailable\n" in run.stderr, run
+    assert not any(line.startswith(b'{"id":') for line in run.stdout.splitlines()), run
+    assert not list(policy.glob("child-*"))
+
+    approve(d.policy, data)
+    assert d.inspect(root) == row
+    d.refused(d.invoke(root, row), "unavailable")
+    d.refused(d.invoke(root, row, auth=False), "denied")
+    write_file(root / "shared/bin/list", data + b"changed", 0o700)
+    d.refused(d.invoke(root, row), "stale_selection")
+    approve(d.policy, None)
+    d.refused(d.invoke(root, row), "denied")
+    d.clean()
+    print("Unsupported Darwin host refused with zero wrapper starts and zero helper entries", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("noko", type=Path)
     parser.add_argument("host_tests", type=Path)
     parser.add_argument("--cc", type=Path, default=Path("/usr/bin/cc"))
+    parser.add_argument("--unsupported", action="store_true",
+                        help="exercise the refusal on a Darwin build/architecture outside the reviewed set")
     args = parser.parse_args()
     if sys.platform != "darwin":
         parser.error("the service-child execution gate requires Darwin")
@@ -425,13 +499,19 @@ def main():
     with tempfile.TemporaryDirectory(prefix="noko-service-child-") as scratch:
         base = Path(scratch).resolve()
         driver = Driver(args.noko.resolve(strict=True), base)
+        hosted = args.host_tests.resolve(strict=True)
+        path, dyld = build_dyld_probe(driver, args.cc)
+        if args.unsupported:
+            unsupported_host(driver, hosted, dyld)
+            return
         original = build(args.cc, base / "shipped-list", SOURCE)
         variant_source = base / "variant.c"
         variant_source.write_text(SOURCE.read_text().replace(r'\"list\"', r'\"next\"'))
         alternate = build(args.cc, base / "alternate-list", variant_source)
         shared_child_launch(driver, original, alternate)
         refusals(driver, original)
-        confinement(driver, args.cc, args.host_tests.resolve(strict=True), original, alternate)
+        dyld_confinement(driver, path, dyld)
+        confinement(driver, args.cc, hosted, original, alternate, dyld)
 
 
 if __name__ == "__main__":

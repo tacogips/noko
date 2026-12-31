@@ -108,6 +108,13 @@ repeatable valueless `verbose` flag descriptor. Invocation sends no optional
 flags and gives the helper EOF on stdin. Seatbelt confines the private
 copy to its fixed read operation.
 
+Darwin support is specific to a native macOS build and architecture pair.
+The list helper reads its compiled operation names. The Seatbelt profile gives
+dyld read-only access to the literal root directory for relative opens and
+explicitly denies the three directory-enumeration syscalls. Each descendant
+still requires its own authorization. An independently verified helper digest
+is required even on a qualified host.
+
 A successful receipt includes the selection, both parent origins, the
 child and entry digests, the handler version and the checked result.
 `result_sha256` hashes the compact JSON result object, without a trailing
@@ -119,3 +126,47 @@ read authorization or owner approval is missing or invalid.
 means the CLI could not establish a successful result after a possible
 start. There is no automatic retry. `cleanup` reports a failure releasing
 the private staging material.
+
+### Maintainer validation for the Darwin list helper
+
+The reviewed host list is empty. Inspection availability and the locked
+admission check still need to consult the host qualification predicate in
+`service_child_profile_darwin.odin`. The renderer currently refuses to
+produce a launch profile on an unqualified host.
+
+Record `/usr/bin/sw_vers -buildVersion` and `/usr/bin/uname -m` on each
+native validation host. Review the kernel's enumeration interfaces for that
+exact build and ABI, including legacy interfaces such as
+`getdirentriesattr`. A successful launch alone does not qualify a host.
+
+After wiring both host checks, use an isolated candidate build with only
+the candidate pair provisionally listed. Build the CLI and host tests with
+the pinned Odin compiler, then run the offline driver in a private scratch
+directory.
+
+```sh
+. scripts/check-modes.sh
+work="$PWD/.raven/dyld-validation"
+mkdir -p "$work"
+odin build odin/cmd/noko $check_plain -vet -vet-nil-deref -vet-uninitialized \
+  -vet-atomic-access -out:"$work/noko"
+odin build odin/cmd/noko -build-mode:test $check_plain -vet -vet-nil-deref \
+  -vet-uninitialized -vet-atomic-access -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true \
+  -define:ODIN_TEST_THREADS=1 -out:"$work/host-tests"
+"$work/host-tests" -tests:service_child_profile_uses_literal_rules
+TMPDIR="$work" python3 -B tests/catalogparity/service_child.py \
+  "$work/noko" "$work/host-tests"
+```
+
+On a native build or architecture outside the reviewed set, run the driver
+with `--unsupported` using binaries for that architecture. The driver
+requires unavailable, preserves denial and stale-selection precedence,
+and observes zero wrapper starts and helper entries. For a candidate pair,
+the default driver requires the original shipped list, rejected-profile
+entry counts, and exact status items from the separate, digest-pinned
+directory probe. It also runs the identical probe bytes with `--fixed`,
+empty environment and EOF under the unconfined test harness. Each control
+must open root and return an entry for each enumeration interface.
+An unsupported interface, incomplete control or uncovered ABI operation
+leaves the pair unqualified. Keep the commands, complete logs, exit
+statuses and reviewed commit with the qualification evidence.
