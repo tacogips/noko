@@ -5,14 +5,17 @@ import json
 import os
 from pathlib import Path
 import signal
+import struct
 import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from publication import BATCH, DRAFT, IDS, INIT, UPDATE, WRIKE, DispatchGate, Replay, blob_name, empty_journal, record_ref, wait_stopped
+from publication import (BATCH, DRAFT, DRAFT_NOW, GMAIL_TEST, IDS, INIT, UPDATE, WRIKE, DispatchGate,
+                         Replay, blob_name, empty_journal, record_ref, wait_stopped)
+from publication_fixtures import Draft, I64_MAX, confirmation, load
 
 
 class PublicationObservationTests(unittest.TestCase):
@@ -164,6 +167,188 @@ class PublicationObservationTests(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             self.replay.check_clock_cleanup()
 
+    def timed_draft(self):
+        fixture = Draft.__new__(Draft)
+        fixture.lib = load("publication_observation_draft", "tests/catalogparity/gmail_draft.py")
+        fixture.case = case = fixture.lib.Scenario.__new__(fixture.lib.Scenario)
+        case.intents = self.root / "nokoapp" / "gmail-draft-intents"
+        case.intents.mkdir(mode=0o700, parents=True)
+        case.intents.parent.chmod(0o700)
+        case.job = SimpleNamespace(runs=self.root)
+        case.gmail = SimpleNamespace(port=1, requests=[])
+        case.google = SimpleNamespace(port=2, requests=[])
+        case.run = SimpleNamespace(pki={host: SimpleNamespace(ca_pem=self.root / host)
+                                        for host in (fixture.lib.gmail.GMAIL, fixture.lib.gmail.GOOGLE)})
+        fixture.env = {DRAFT_NOW: "1"}
+        fixture.cwd = fixture.runs = self.root
+        fixture.binary, fixture.tester = "fixture", "test-fixture"
+        fixture.snapshot, fixture.fds = "snapshot", ()
+        fixture.approval = {"id": "1" * 32, "confirmation": "a" * 64, "expiresAt": 3300}
+        fixture.frozen = b"reviewed fixture body"
+        fixture.claim = case.intents / (fixture.approval["id"] + ".consumed-v1")
+        preview = case.intents / (fixture.approval["id"] + ".preview-v1")
+        body = case.body(fixture.approval)
+        for path, data in ((preview, b"original preview bytes"), (body, fixture.frozen)):
+            path.write_bytes(data)
+            path.chmod(0o600)
+
+        def public_read(label, args, env=None):
+            if label == "journal-B":
+                return 1, b"", b"missing"
+            if label == "family-status":
+                self.assertEqual(env, {})
+                claimed = fixture.claim.exists()
+                self.assertEqual(body.exists(), not claimed)
+                state = "outcome_unknown" if claimed else "ready"
+                return 0, json.dumps(dict(status=state, id=fixture.approval["id"], operation="draft_create",
+                                          account=fixture.lib.ACCOUNT)).encode(), b""
+            return self.public_read(label, args)
+
+        self.replay.call = Mock(side_effect=public_read)
+        with patch("publication.Draft", return_value=fixture), patch("publication.load") as module:
+            module.return_value.gmail.Run.return_value = case.run
+            self.replay.binaries = SimpleNamespace(gmail_driver="driver", noko="fixture")
+            approved = self.replay.step(1, dict(INIT, op="approve", family=DRAFT))
+        self.assertEqual(approved["raw"]["approval"], fixture.approval)
+        self.assertEqual(approved["raw"]["draftApp"], str(case.intents.parent))
+        self.assertIsNone(approved["clock"])
+        return fixture, body
+
+    @staticmethod
+    def draft_runner_log(now, *, consume=False, result=1):
+        start = f"[INFO ] Test #0 {GMAIL_TEST} changed state to Running.\n"
+        log = start + f"{DRAFT_NOW}_APPLIED={now}\n"
+        if consume:
+            log += f"GMAIL_DRAFT_WORKFLOW_CONSUME_NOW={now}\n"
+        if result != 42:
+            log += (f"GMAIL_DRAFT_WORKFLOW_EXIT={result}\n"
+                    f"[INFO ] Test #0 {GMAIL_TEST} changed state to Successful.\n"
+                    "Finished 1 test in 1ms. The test was successful.\n")
+        child = MagicMock(returncode=42 if result == 42 else 0)
+        child.__enter__.return_value = child
+        child.communicate.return_value = b"", log.encode()
+        return child
+
+    def test_draft_invocation_clock_covers_boundaries_and_keeps_local_status_untimed(self):
+        fixture, _ = self.timed_draft()
+        for offset, now in ((-1, 2999), (0, 3000), (299, 3299), (300, 3300)):
+            for op in ("attempt", "resume"):
+                with self.subTest(offset=offset, op=op):
+                    self.replay.raw = {}
+                    inp = dict(INIT, op=op, contender="B", seconds=offset, confirmation="foreign")
+                    child = self.draft_runner_log(now)
+                    with patch("publication.subprocess.Popen", return_value=child) as spawn:
+                        self.replay.runner(inp, "B")
+                    env = spawn.call_args.kwargs["env"]
+                    expected_workflow = fixture.case.run_args(202, confirmation(fixture.approval, False),
+                                                              fixture.snapshot if op == "attempt" else None)
+                    self.assertEqual(env["GMAIL_DRAFT_WORKFLOW_ARGS"], "\n".join(expected_workflow))
+                    self.assertEqual(env[DRAFT_NOW], str(now))
+                    self.assertEqual(self.replay.invocation_result(child, "B"), 1)
+                    self.assertIsNone(self.replay.draft_invocation_receipt(inp))
+                    self.assertEqual(self.replay.raw["launch"]["B"]["clock"], {DRAFT_NOW: str(now)})
+        self.assertEqual(fixture.clock(300), {})
+        fixture.approval["expiresAt"] = I64_MAX
+        self.assertEqual(fixture.invocation_clock(300), {DRAFT_NOW: str(I64_MAX)})
+        fixture.approval["expiresAt"] = 301
+        self.assertEqual(fixture.invocation_clock(0), {DRAFT_NOW: "1"})
+        with self.assertRaisesRegex(ValueError, "offset"):
+            fixture.invocation_clock(-1)
+        for expiry in (True, "3300", 3300.0, 301, I64_MAX + 1):
+            fixture.approval["expiresAt"] = expiry
+            with self.assertRaisesRegex(ValueError, "expiresAt"):
+                fixture.invocation_clock(0)
+
+    def test_draft_time_receipts_reject_clock_owner_argv_and_marker_corruption(self):
+        self.timed_draft()
+        inp = dict(INIT, op="resume", contender="B", seconds=299, confirmation="exact")
+        child = self.draft_runner_log(3299, consume=True)
+        with patch("publication.subprocess.Popen", return_value=child):
+            self.replay.runner(inp, "B")
+        self.replay.invocation_result(child, "B")
+        self.assertEqual(self.replay.draft_invocation_receipt(inp), 3299)
+        record = self.replay.raw["invocation"]["B"]
+        original = record["stderr"]
+        applied = f"{DRAFT_NOW}_APPLIED=3299\n"
+        consumed = "GMAIL_DRAFT_WORKFLOW_CONSUME_NOW=3299\n"
+        for invalid in (original.replace(applied, ""), original.replace(applied, applied * 2),
+                        original.replace(applied, applied.replace("3299", "03299")),
+                        original.replace(applied, applied.replace("\n", "\r\n")),
+                        original.replace(applied, applied.replace("3299", "3300")),
+                        original.replace(applied + consumed, consumed + applied),
+                        original.replace(consumed, consumed * 2),
+                        original.replace(consumed, consumed.replace("3299", "3000")),
+                        original.replace(consumed, "") + consumed.rstrip("\n"),
+                        original.replace(consumed, "") + consumed):
+            with self.subTest(stderr=invalid):
+                record["stderr"] = invalid
+                with self.assertRaises(ValueError):
+                    self.replay.draft_invocation_receipt(inp)
+        record["stderr"] = original
+        record["stdout"] = applied
+        with self.assertRaisesRegex(ValueError, "on stdout"):
+            self.replay.draft_invocation_receipt(inp)
+        record["stdout"] = ""
+        with self.assertRaisesRegex(ValueError, "input contender"):
+            self.replay.draft_invocation_receipt(dict(inp, contender="A"))
+        with self.assertRaisesRegex(ValueError, "selected run and approval"):
+            self.replay.draft_invocation_receipt(dict(inp, confirmation="foreign"))
+        launch = self.replay.raw["launch"]["B"]
+        launch["clock"] = {DRAFT_NOW: "3000"}
+        with self.assertRaisesRegex(ValueError, "launch clock"):
+            self.replay.draft_invocation_receipt(inp)
+        launch["clock"] = {DRAFT_NOW: "3299"}
+        self.replay.raw["unsupportedClock"] = 299
+        with self.assertRaisesRegex(ValueError, "unsupportedClock"):
+            self.replay.draft_invocation_receipt(inp)
+
+    def test_gmail_time_markers_and_override_are_rejected_outside_invocation(self):
+        self.replay.family = WRIKE
+        self.replay.f.lib.TOKEN = "fixture-secret"
+        child = self.draft_runner_log(3000)
+        with self.assertRaisesRegex(ValueError, "outside a draft invocation"):
+            self.replay.invocation_result(child, "A")
+        with self.assertRaisesRegex(ValueError, "non-invocation path"), patch("publication.subprocess.Popen") as spawn:
+            Replay.call(self.replay, "family-status", [], {DRAFT_NOW: "3000"})
+        spawn.assert_not_called()
+
+    def test_draft_expired_resume_then_dial_cut_and_terminal_replay_keep_original_claim_time(self):
+        fixture, body = self.timed_draft()
+        inp = dict(INIT, op="resume", contender="A", confirmation="exact")
+        with patch("publication.subprocess.Popen", return_value=self.draft_runner_log(3300)):
+            denied = self.replay.step(2, dict(inp, seconds=300))
+        self.assertEqual(denied["answer"]["decision"], "denied")
+        self.assertEqual(body.read_bytes(), fixture.frozen)
+        with patch("publication.subprocess.Popen", return_value=self.draft_runner_log(3299, consume=True, result=42)):
+            with self.assertRaisesRegex(ValueError, "first physical claim"):
+                self.replay.step(3, dict(inp, seconds=299, barrier="draft_dial"))
+        device, inode = self.base.stat().st_dev, self.base.stat().st_ino
+        claim = struct.pack(">32sQQQIIII32s", bytes.fromhex(self.view["policy"]), device, inode,
+                            self.rid, *map(int, self.key[:4]), b"x" * 32)
+        fixture.claim.write_bytes(claim)
+        fixture.claim.chmod(0o600)
+        body.unlink()
+        self.view["active"] = [dict(key=self.key, phase="dispatched")]
+        with patch("publication.subprocess.Popen", return_value=self.draft_runner_log(3299, result=42)):
+            with self.assertRaisesRegex(ValueError, "first physical claim"):
+                self.replay.step(3, dict(inp, seconds=299, barrier="draft_dial"))
+        with patch("publication.subprocess.Popen", return_value=self.draft_runner_log(3299, consume=True, result=42)):
+            cut = self.replay.step(3, dict(inp, seconds=299, barrier="draft_dial"))
+        self.assertTrue(cut["raw"]["draftBodyRemoved"])
+        self.assertEqual(cut["st"]["claim"]["seconds"], 299)
+        self.assertEqual(cut["st"]["claim"]["cutAt"], "draft_dial")
+        self.assertEqual(len(cut["raw"]["gmailClaim"]), 10)
+        self.view["active"] = []
+        self.view["receipts"].append(self.receipt(self.key, None, "uncertain"))
+        self.view["terminal"] = dict(cause="ambiguous", decisive=None, sink=None, uncertain=[self.key])
+        with patch("publication.subprocess.Popen", return_value=self.draft_runner_log(3300)):
+            recovered = self.replay.step(4, dict(inp, seconds=300))
+        self.assertEqual(recovered["answer"]["decision"], "ambiguous")
+        with patch("publication.subprocess.Popen", return_value=self.draft_runner_log(2999)):
+            replayed = self.replay.step(5, dict(inp, seconds=-1))
+        self.assertEqual(replayed["st"]["claim"], cut["st"]["claim"])
+        self.assertNotIn("gmailClaim", replayed["raw"])
+
     def test_catalog_descriptors_are_named_only_for_starts(self):
         self.replay.family = WRIKE
         self.replay.f = SimpleNamespace(
@@ -221,6 +406,19 @@ class PublicationObservationTests(unittest.TestCase):
         os.write(gate.child_fds[0], marker)
         with self.assertRaisesRegex(ValueError, "invalid race dispatch gate frame"):
             gate.ready(988)
+        for bad in (b"ready 987 cut_native_prepared dispatch 2 2 6",
+                    b"ready 987 cut_native_prepared dispatch 1 02 6",
+                    b"ready 987 cut_native_prepared dispatch 1 2 0",
+                    b"ready 987 cut_native_prepared dispatch 1 2 18446744073709551616",
+                    b"ready 987 cut_native_prepared dispatch 1 2  6",
+                    b"ready\t987 cut_native_prepared dispatch 1 2 6"):
+            os.write(gate.child_fds[0], bad.ljust(127) + b"\n")
+            with self.subTest(frame=bad), self.assertRaisesRegex(ValueError, "invalid race dispatch gate frame"):
+                gate.ready(987)
+        os.write(gate.child_fds[0], marker[:30])
+        gate.close_child_ends()
+        with self.assertRaisesRegex(ValueError, "exited before"):
+            gate.ready(987)
 
     def test_race_requires_a_real_stop_and_tracks_exit_one(self):
         child = SimpleNamespace(pid=202, returncode=None)
@@ -235,25 +433,54 @@ class PublicationObservationTests(unittest.TestCase):
         run = self.root / f"{self.rid:016x}"
         run.mkdir()
         image = run / "journal"
-        binding = b"b" * 232
+        identity = struct.pack("<Q", self.rid) + bytes.fromhex(self.view["definition"] + self.view["policy"])
+        tail = struct.pack("<IQQQ", 3, 1, 5000, 0)
+
+        def hashed(prefix):
+            return prefix + hashlib.sha256(prefix).digest()
+
+        def header(version):
+            return hashed(b"NOKORUN1" + struct.pack("<HH", version, 1088) + identity + tail)
+
+        binding = hashed(b"NOKONAT1" + header(1) + bytes(48))
         self.write("binding", binding)
 
         def publish(revision):
+            journal = header(4)
+            chain = journal[-32:]
+            for frame_revision in range(2, revision + 1):
+                fields = struct.pack("<QQQB", frame_revision - 1, frame_revision, 1, 1)
+                key = identity + struct.pack("<QIIIIQ", self.rid, 2, 1, 0, 0, 2)
+                body = (identity + fields + key).ljust(1042, b"\0")
+                frame = b"NOKOREC1" + struct.pack("<HHH", 1, 1042, 0) + body
+                chain = hashlib.sha256(chain + frame).digest()
+                journal += frame + chain
+            journal += hashed(b"NOKOEND1" + struct.pack("<Q", revision) + chain)
             prefix = (b"NKORCP01" + binding + revision.to_bytes(8, "little") +
-                      b"d" * 32 + self.rid.to_bytes(8, "little") + bytes(445))
-            self.write("receipt", prefix + hashlib.sha256(prefix).digest())
-            image.write_bytes(bytes([revision]))
+                      chain + self.rid.to_bytes(8, "little") + bytes(445))
+            self.write("receipt", hashed(prefix))
+            image.write_bytes(journal)
             image.chmod(0o600)
+            return journal
 
         publish(1)
         self.replay.race_files("A", 55, "after-create")
-        publish(6)
+        prepared = publish(6)
         with self.assertRaisesRegex(ValueError, "did not advance"):
-            self.replay.race_files("A", 55, "native-prepared", 7)
-        self.replay.race_files("A", 55, "native-prepared", 6)
+            self.replay.race_files("A", 55, "native-prepared", 7, 2)
+        with self.assertRaisesRegex(ValueError, "did not advance"):
+            self.replay.race_files("A", 56, "native-prepared", 6, 2)
+        with self.assertRaisesRegex(ValueError, "attempt differs"):
+            self.replay.race_files("A", 55, "native-prepared", 6, 3)
+        image.write_bytes(prepared[:-1] + bytes([prepared[-1] ^ 1]))
+        with self.assertRaisesRegex(ValueError, "seal differs"):
+            self.replay.race_files("A", 55, "native-prepared", 6, 2)
+        image.write_bytes(prepared)
+        self.replay.race_files("A", 55, "native-prepared", 6, 2)
         raw = self.replay.raw["raceFiles"]["A"]
         self.assertEqual((raw["after-create"]["revision"], raw["native-prepared"]["revision"]), (1, 6))
-        self.assertEqual((self.root / "logs/race-A-native-prepared-journal.bin").read_bytes(), b"\x06")
+        self.assertEqual(raw["native-prepared"]["key"], self.key)
+        self.assertEqual((self.root / "logs/race-A-native-prepared-journal.bin").read_bytes(), prepared)
 
     def test_race_releases_both_dispatched_contenders_in_claim_order(self):
         self.replay.race_ready = True
@@ -263,9 +490,22 @@ class PublicationObservationTests(unittest.TestCase):
         peer = self.root / "peer"
         peer.mkdir(mode=0o700)
         self.replay.stores["B"] = peer
+        for family, first in ((WRIKE, "A"), (WRIKE, "B"), (BATCH, "A"), (BATCH, "B")):
+            with self.subTest(family=family, first=first):
+                self.assert_prepared_race(family, first)
+
+    def assert_prepared_race(self, family, first):
+        self.replay.race_ready = True
+        self.replay.family = family
+        self.replay.raw = {}
+        self.replay.f.frozen = b"reviewed"
+        self.replay.f.requests = []
+        other = "B" if first == "A" else "A"
         events = []
         claim_seen, release = Mock(), Mock()
         children = {owner: Mock(pid=rid) for owner, rid in IDS.items()}
+        for child in children.values():
+            child.poll.return_value = None
         gates = {owner: Mock() for owner in IDS}
 
         def spawn(_, owner, gate):
@@ -277,34 +517,39 @@ class PublicationObservationTests(unittest.TestCase):
             return dict(attempt=2, revision=6)
 
         def first_claim():
-            events.append("claim B")
+            events.append(f"claim {first}")
             self.write("claim", b"claimed")
+            route = "/api/v4/folders/F/tasks" if family == WRIKE else "/emails/batch"
+            self.replay.f.requests.append(("POST", route, self.replay.f.frozen, ""))
+            self.replay.f.on_write()
 
         def result(_, owner):
             events.append(f"finish {owner}")
-            return 0 if owner == "B" else 1
+            return 0 if owner == first else 1
 
         for owner, gate in gates.items():
             gate.ready.side_effect = lambda _, o=owner: dispatch(o)
-        gates["B"].go.side_effect = first_claim
-        gates["A"].go.side_effect = lambda: events.append("release A")
+        gates[first].go.side_effect = first_claim
+        gates[other].go.side_effect = lambda: events.append(f"release {other}")
         claim_seen.is_set.return_value = False
         claim_seen.wait.side_effect = lambda _: self.replay.f.claim.exists()
-        release.set.side_effect = lambda: events.append("release B response")
+        release.set.side_effect = lambda: events.append(f"release {first} response")
         self.replay.runner = Mock(side_effect=spawn)
         self.replay.invocation_result = Mock(side_effect=result)
-        with (patch("publication.DispatchGate", side_effect=[gates["B"], gates["A"]]),
+        with (patch("publication.DispatchGate", side_effect=[gates[first], gates[other]]),
               patch("publication.Event", side_effect=[claim_seen, release]),
               patch("publication.wait_stopped") as stopped, patch("publication.reap"),
               patch.object(self.replay, "race_files") as files):
-            outcome = self.replay.run_race(dict(INIT, contender="B"))
-        self.assertEqual([call.args[0] for call in stopped.call_args_list], [children["B"], children["A"]])
-        self.assertEqual(outcome, (0, "B", {"A": 1}))
+            outcome = self.replay.run_race(dict(INIT, contender=first))
+        self.replay.f.claim.unlink()
+        self.assertEqual([call.args[0] for call in stopped.call_args_list], [children[first], children[other]])
+        self.assertEqual(outcome, (0, first, {other: 1}))
         self.assertEqual([call.args for call in files.call_args_list],
-                         [("B", 202, "after-create"), ("A", 101, "after-create"),
-                          ("B", 202, "native-prepared", 6), ("A", 101, "native-prepared", 6)])
-        self.assertEqual(events, ["dispatch B", "dispatch A", "claim B", "release A", "finish A",
-                                  "release B response", "finish B", "release B response"])
+                         [(first, IDS[first], "after-create"), (other, IDS[other], "after-create"),
+                          (first, IDS[first], "native-prepared", 6, 2), (other, IDS[other], "native-prepared", 6, 2)])
+        self.assertEqual(events, [f"dispatch {first}", f"dispatch {other}", f"claim {first}",
+                                  f"release {other}", f"finish {other}", f"release {first} response",
+                                  f"finish {first}", f"release {first} response"])
 
 
 if __name__ == "__main__":

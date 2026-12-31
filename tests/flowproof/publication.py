@@ -17,7 +17,8 @@ import tempfile
 from threading import Event
 import time
 
-from publication_fixtures import BATCH, DRAFT, UPDATE, WRIKE, Draft, Resend, Wrike, load
+from publication_fixtures import (BATCH, DRAFT, DRAFT_NOW, UPDATE, WRIKE, Draft, Resend, Wrike,
+                                  confirmation, draft_issued, draft_sample, load)
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import native_tests
@@ -27,6 +28,10 @@ from fixture_fds import fd_env
 
 IDS = {"A": 101, "B": 202}
 GMAIL_TEST = "main.gmail_draft_loopback_workflow"
+DRAFT_APPLIED = b"GMAIL_DRAFT_WORKFLOW_NOW_APPLIED"
+DRAFT_CONSUME = b"GMAIL_DRAFT_WORKFLOW_CONSUME_NOW"
+DRAFT_EXIT = b"GMAIL_DRAFT_WORKFLOW_EXIT"
+DRAFT_CLOCK_MARKERS = (DRAFT_NOW.encode(), DRAFT_CONSUME)
 SOURCE = "tests/flowproof/publication.qnt"
 LOOPBACK = """(version 1) (allow default) (deny network*)
 (allow network-bind (local tcp "localhost:*"))
@@ -191,6 +196,55 @@ def read_regular(path):
     return path.read_bytes()
 
 
+def draft_marker(lines, prefix):
+    matches = [(index, line) for index, line in enumerate(lines) if prefix in line]
+    require(len(matches) <= 1, f"duplicate Gmail invocation marker {prefix.decode()}")
+    if not matches:
+        return None
+    index, line = matches[0]
+    digits = rb"[01]" if prefix == DRAFT_EXIT else rb"[1-9][0-9]{0,18}"
+    match = re.fullmatch(re.escape(prefix) + rb"=(" + digits + rb")", line)
+    require(match is not None and index < len(lines) - 1,
+            f"malformed Gmail invocation marker {prefix.decode()}")
+    return index, int(match[1])
+
+
+def race_journal(image, binding, source, rid, revision, chain):
+    # The owner is stopped with its store lock held. Read the V1 command
+    # journal's committed envelope and Dispatch key directly from the snapshot.
+    header, seal = image[:144], image[-80:]
+    require(1 <= revision <= 4096 and len(image) == 224 + (revision - 1) * 1088
+            and header[:12] == b"NOKORUN1" + struct.pack("<HH", 4, 1088)
+            and len(binding) == 232 and binding[:8] == b"NOKONAT1"
+            and binding[8:16] == header[:8] and binding[16:18] == b"\x01\x00"
+            and binding[18:120] == header[10:112]
+            and hashlib.sha256(binding[8:120]).digest() == binding[120:152]
+            and hashlib.sha256(binding[:200]).digest() == binding[200:]
+            and struct.unpack_from("<Q", header, 12)[0] == rid
+            and hashlib.sha256(source).digest() == header[20:52],
+            "race journal header or binding differs from the saved source and run")
+    digest = hashlib.sha256(header[:112]).digest()
+    require(header[112:] == digest, "race journal header checksum")
+    frames = image[144:-80]
+    for offset in range(0, len(frames), 1088):
+        frame = frames[offset:offset + 1088]
+        digest = hashlib.sha256(digest + frame[:1056]).digest()
+        require(frame[:14] == b"NOKOREC1" + struct.pack("<HHH", 1, 1042, 0) and frame[1056:] == digest,
+                "race journal frame checksum or envelope")
+    require(seal[:48] == b"NOKOEND1" + struct.pack("<Q", revision) + digest
+            and seal[48:] == hashlib.sha256(seal[:48]).digest() and digest == chain,
+            "race journal seal differs from the physical receipt")
+    if revision == 1:
+        return None
+    body = frame[14:1056]
+    ticket_run, serial, step, wave, item, attempt = struct.unpack_from("<QIIIIQ", body, 169)
+    require(body[:72] == body[97:169] == header[12:84]
+            and struct.unpack_from("<QQ", body, 72) == (revision - 1, revision)
+            and body[96] == 1 and ticket_run == rid and serial > 0 and step == 1 and attempt > 0,
+            "race journal head is not the contender's native Dispatch")
+    return list(map(str, (serial, step, wave, item, attempt)))
+
+
 class Replay:
     def __init__(self, stack, binaries, root):
         self.stack, self.binaries, self.root = stack, binaries, root
@@ -212,7 +266,7 @@ class Replay:
         self.logs = 0
         (self.root / "logs").mkdir(mode=0o700)
 
-    def capture(self, child, label):
+    def capture(self, child, label, *, draft_invocation=False):
         try:
             out, err = child.communicate(timeout=45)
         except subprocess.TimeoutExpired:
@@ -229,6 +283,9 @@ class Replay:
             require(all(x.encode() not in out + err for x in (self.f.lib.API_KEY, "update-reader-key")),
                     "Resend credential reached process output")
         self.log(label, child.returncode, out, err)
+        if not draft_invocation:
+            require(not any(marker in out or marker in err for marker in DRAFT_CLOCK_MARKERS),
+                    "Gmail time marker outside a draft invocation")
         return child.returncode, out, err
 
     def log(self, label, code, out, err):
@@ -246,6 +303,7 @@ class Replay:
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
     def call(self, label, args, env=None):
+        require(DRAFT_NOW not in (env or {}), "Gmail invocation clock on a non-invocation path")
         with self.child([self.f.binary, *args], env) as child:
             return self.capture(child, label)
 
@@ -267,6 +325,20 @@ class Replay:
             require(approval["expires"] == self.f.workflow.NOW + 300, "Wrike expiry")
         elif self.family in (BATCH, UPDATE):
             require(approval["expires_at"] == self.f.lib.NOW + 300, "Resend expiry")
+        else:
+            draft_issued(approval)
+            require(re.fullmatch("[0-9a-f]{32}", approval["id"]) is not None, "Gmail approval ID")
+            self.draft_app = self.f.case.intents.parent
+            app_info = self.draft_app.lstat()
+            require(self.draft_app.is_absolute() and self.draft_app.resolve().is_relative_to(self.root.resolve())
+                    and stat.S_ISDIR(app_info.st_mode) and stat.S_IMODE(app_info.st_mode) == 0o700
+                    and app_info.st_uid == os.geteuid(), "Gmail approval app is not private to the journey")
+            self.draft_approval = approval.copy()
+            self.draft_preview = self.draft_material()
+            body = self.f.case.body(approval).lstat()
+            self.draft_body_identity = (body.st_dev, body.st_ino)
+            self.check_draft_material(unused=True)
+            self.raw["draftApp"] = str(self.draft_app)
         self.raw["approval"] = approval
         if self.family in (WRIKE, BATCH):
             # owner.lock serializes the whole store, including different run
@@ -284,8 +356,11 @@ class Replay:
         self.journal_views()
         return answer(0, "approved")
 
+    def peer_requests(self):
+        return self.f.observed_requests() if hasattr(self.f, "observed_requests") else list(self.f.requests)
+
     def observe_wire(self, phase, owner=""):
-        ledger = self.f.observed_requests() if hasattr(self.f, "observed_requests") else list(self.f.requests)
+        ledger = self.peer_requests()
         seen = self.wire["requests"] + sum(self.wire[key] for key in ("previewGets", "liveGets", "reconciliationGets"))
         delta = ledger[seen:]
         require(seen <= len(ledger), "peer ledger regressed")
@@ -325,7 +400,8 @@ class Replay:
         if new:
             args += ["--catalog-snapshot", self.f.snapshot]
         args += [str(arg) for arg in self.f.rights(inp["confirmation"] == "exact")]
-        clock = self.f.clock(inp["seconds"])
+        clock = (self.f.invocation_clock(inp["seconds"]) if self.family == DRAFT
+                 else self.f.clock(inp["seconds"]))
         cut = self.f.cut(inp["barrier"])
         env = clock | cut
         fds = self.f.fds if new else ()
@@ -334,18 +410,22 @@ class Replay:
         if gate is not None:
             env.update(gate.env())
             fds += gate.child_fds
-        confirmation = args[args.index("--connector-confirm") + 1]
+        selected = args[args.index("--connector-confirm") + 1]
         offset = 0
-        if clock:
+        if clock and self.family != DRAFT:
             name, now = next(iter(clock.items()))
             offset = int(now) - int(self.f.clock(0)[name])
             require(offset == inp["seconds"], "workflow fixture clock differs from invocation offset")
-        self.launches[owner] = dict(exact=confirmation == self.f.approval["confirmation"], seconds=offset, cut=cut)
+        self.launches[owner] = dict(exact=selected == self.f.approval["confirmation"], seconds=offset, cut=cut)
         if self.family == DRAFT:
             argv, provider = self.f.runner(args)
             env.update(provider)
+            require(env.get("GMAIL_DRAFT_WORKFLOW_ARGS") == "\n".join(args),
+                    "Gmail runner changed its workflow arguments")
         else:
             argv = [self.f.binary, "workflow", *args]
+        require(env.get(DRAFT_NOW) == clock.get(DRAFT_NOW) and (self.family == DRAFT or DRAFT_NOW not in env),
+                "Gmail invocation clock escaped or was replaced")
         launch = dict(argv=list(map(str, argv)), workflowArgs=args, clock=clock, cut=cut, passFds=list(fds))
         launch["driver"] = {name: value for name, value in env.items() if name.startswith(("RH_", "NOKO_CATALOG_"))}
         self.raw.setdefault("launch", {})[owner] = launch
@@ -354,21 +434,50 @@ class Replay:
         return self.child(argv, env, fds)
 
     def invocation_result(self, child, owner):
-        code, out, err = self.capture(child, f"invoke-{owner}")
+        code, out, err = self.capture(child, f"invoke-{owner}", draft_invocation=self.family == DRAFT)
         if self.family == DRAFT:
             log = (out + b"\n" + err).decode(errors="strict")
             starts = re.findall(r"\bTest #\d+ (\S+) changed state to Running\.", log)
-            markers = re.findall(rb"(?m)^GMAIL_DRAFT_WORKFLOW_EXIT=(\d+)$", err)
+            require(DRAFT_EXIT not in out, "Gmail embedded exit on stdout")
+            embedded = draft_marker(err.split(b"\n"), DRAFT_EXIT)
             require(starts == [GMAIL_TEST], "Gmail runner did not start exactly the selected test")
             if code == 42:
-                require(native_tests.results(log) == ([], []) and not markers, "Gmail cut unexpectedly completed")
+                require(native_tests.results(log) == ([], []) and embedded is None, "Gmail cut unexpectedly completed")
             else:
                 native_tests.clean([GMAIL_TEST], code, log)
-                require(len(markers) == 1, "Gmail runner did not report exactly one embedded exit")
-                code = int(markers[0])
+                require(embedded is not None, "Gmail runner did not report exactly one embedded exit")
+                code = embedded[1]
         require(code in (0, 1, 42), f"workflow exit {code}")
         self.raw.setdefault("invocation", {})[owner] = {"exit": code, "stdout": out.decode(), "stderr": err.decode()}
         return code
+
+    def draft_invocation_receipt(self, inp):
+        owner = inp["contender"]
+        launches, invocations = self.raw["launch"], self.raw["invocation"]
+        require(owner in IDS and set(launches) == set(invocations) == {owner},
+                "Gmail invocation requires exactly the input contender")
+        require("unsupportedClock" not in self.raw, "Gmail invocation contains unsupportedClock")
+        launch, invocation = launches[owner], invocations[owner]
+        approval = confirmation(self.draft_approval, inp["confirmation"] == "exact")
+        snapshot = None if inp["op"] == "resume" else self.f.snapshot
+        args = self.f.case.run_args(IDS[owner], approval, snapshot)
+        require(launch["workflowArgs"] == args and launch["argv"] == [str(self.f.tester), "-tests:" + GMAIL_TEST],
+                "Gmail invocation argv differs from selected run and approval")
+        now = draft_sample(self.draft_approval, inp["seconds"])
+        require(launch["clock"] == {DRAFT_NOW: str(now)}, "Gmail launch clock differs from invocation offset")
+        require(not any(marker.decode() in invocation["stdout"] for marker in DRAFT_CLOCK_MARKERS),
+                "Gmail time marker on stdout")
+        lines = invocation["stderr"].encode().split(b"\n")
+        applied = draft_marker(lines, DRAFT_APPLIED)
+        consume = draft_marker(lines, DRAFT_CONSUME)
+        embedded = draft_marker(lines, DRAFT_EXIT)
+        require(sum(DRAFT_NOW.encode() in line for line in lines) == 1 and applied is not None and applied[1] == now,
+                "missing or mismatched Gmail applied time")
+        require(consume is None or (consume[0] > applied[0] and consume[1] == now),
+                "out-of-order or mismatched Gmail consume time")
+        require(embedded is None or embedded[0] > (consume or applied)[0],
+                "Gmail time marker after embedded exit")
+        return consume[1] if consume is not None else None
 
     def key(self, owner, raw):
         require(type(raw) is list and len(raw) == 5 and all(type(n) is str and n.isdecimal() for n in raw),
@@ -533,9 +642,13 @@ class Replay:
         for owner in IDS:
             self.journals[owner] = self.journal(owner)
 
-    def observe_claim(self, owner, cut):
+    def observe_claim(self, owner, cut, consume_now=None):
         marker = self.f.claim
-        if not marker.exists():
+        exists = os.path.lexists(marker)
+        if self.family == DRAFT:
+            require((consume_now is not None) == (exists and self.claim_bytes is None),
+                    "Gmail consume time must accompany exactly the first physical claim")
+        if not exists:
             require(self.claim_bytes is None, "claim disappeared")
             return
         data = read_regular(marker)
@@ -547,11 +660,8 @@ class Replay:
         journal = self.journals[owner]
         key = journal["activeKey"] if journal["activeKey"]["owner"] else journal["receiptKey"]
         require(key["owner"] == owner, "claim exists without observed dispatched key")
-        self.claim_bytes = data
         launch = self.launches[owner]
-        self.claim = dict(owner=owner, key=key, exact=launch["exact"], seconds=launch["seconds"], cutAt=cut)
-        self.checked_family = False
-        self.raw["claim"] = record_ref(data)
+        seconds = launch["seconds"]
         if self.family == WRIKE:
             approval, confirmation, dispatch, tag = struct.unpack(">16s32s32s32s", data)
             require(approval.hex() == self.f.approval["id"] and confirmation.hex() == self.f.approval["confirmation"]
@@ -560,14 +670,20 @@ class Replay:
             dispatch, tag = struct.unpack(">32s32s", data)
             require(any(dispatch) and any(tag), "Resend claim dispatch fields")
         else:
+            seconds = consume_now - draft_issued(self.draft_approval)
+            require(launch["exact"] and 0 <= seconds < 300, "Gmail claim lacks current exact approval")
             policy, device, inode, run, serial, step, wave, item, tag = struct.unpack(">32sQQQIIII32s", data)
             _, expected_policy, expected_device, expected_inode = self.identities[owner]
             require((policy.hex(), device, inode, run) == (expected_policy, expected_device, expected_inode, IDS[owner])
                     and [serial, step, wave, item] == list(map(int, self.serials[owner][:4])) and any(tag),
                     "Gmail claim physical identity")
             self.raw["gmailClaim"] = dict(
-                app=str(self.f.case.intents.parent), id=self.f.approval["id"], policy=policy.hex(),
+                app=str(self.draft_app), id=self.draft_approval["id"], policy=policy.hex(),
                 device=str(device), inode=str(inode), run=str(run), serial=serial, step=step, wave=wave, item=item)
+        self.claim_bytes = data
+        self.claim = dict(owner=owner, key=key, exact=launch["exact"], seconds=seconds, cutAt=cut)
+        self.checked_family = False
+        self.raw["claim"] = record_ref(data)
 
     def observe_cut(self, owner, code, delta):
         cut = self.launches[owner]["cut"]
@@ -605,19 +721,26 @@ class Replay:
         prior = self.journals[owner]
         prior_journals = self.journals.copy()
         prior_views = self.last_views
+        previously_claimed = self.claim_bytes is not None
         self.f.reply, self.f.reader = inp["reply"], inp["reader"]
         if self.family == DRAFT:
-            # CLI journeys use the real clock. The comparison exposes a timed
-            # invocation for which no public fixture clock is available.
-            self.raw["unsupportedClock"] = inp["seconds"] if inp["seconds"] else None
+            self.check_draft_material(self.claim_bytes is None)
+        consume_now = None
         if race:
             code, owner, losers = self.run_race(inp)
         else:
             with self.runner(inp, owner) as child:
                 code = self.invocation_result(child, owner)
             losers = {}
+            if self.family == DRAFT:
+                consume_now = self.draft_invocation_receipt(inp)
         peer_delta = self.observe_wire("invoke", owner)
         self.journal_views()
+        if (not race and not prior["cause"] and not prior["activeKey"]["owner"] and
+                (previously_claimed or inp["confirmation"] != "exact" or not 0 <= inp["seconds"] < 300
+                 or inp["op"] == "resume" and not prior["started"])):
+            require(code == 1 and not peer_delta and self.raw["journal"][owner]["view"] == prior_views[owner],
+                    f"journal{owner}.ineligible first launch changed the run or contacted the provider")
         for contender in (owner, *losers):
             stdout = self.raw["invocation"][contender]["stdout"]
             if stdout:
@@ -627,14 +750,35 @@ class Replay:
             for contender, dispatch in self.raw["raceDispatch"].items():
                 view = self.raw["journal"][contender]["view"]
                 receipts = [receipt for receipt in view["receipts"] if receipt["key"][1] == "1"]
-                require(len(receipts) == 1 and int(receipts[0]["key"][4]) == dispatch["attempt"] and
+                stopped = self.raw["raceFiles"][contender]["native-prepared"]
+                require(len(receipts) == 1 and receipts[0]["key"] == stopped["key"] and
                         int(receipts[0]["revision"]) > dispatch["revision"],
                         f"journal{contender}.race disposition is not for the stopped dispatch")
-        if self.family == DRAFT and self.f.claim.exists():
-            self.observe_draft_cleanup()
+                if contender in losers:
+                    expected = ("internal", "failure") if self.family == WRIKE else ("ambiguous", "uncertain")
+                    journal = self.journals[contender]
+                    require((journal["cause"], journal["disposition"]) == expected and not view["active"]
+                            and receipts[0]["failure"] == ("internal" if self.family == WRIKE else "")
+                            and receipts[0]["output"] is None
+                            and (self.family == WRIKE or journal["uncertainKey"] == journal["receiptKey"])
+                            and not journal["sink"] and not journal["staged"],
+                            f"journal{contender}.race loser did not settle without output")
+        if self.family == DRAFT:
+            claimed = os.path.lexists(self.f.claim)
+            self.check_draft_material(not claimed)
+            if claimed:
+                self.observe_draft_cleanup()
+            # Bind the validated time receipt to custody before local status.
+            # The cut observation below still checks the exact physical stage.
+            self.observe_claim(owner, "", consume_now)
         self.status_evidence = self.family_status(0)[1]
+        if self.family == DRAFT:
+            self.check_draft_material(self.claim_bytes is None)
         cut = self.observe_cut(owner, code, peer_delta)
-        self.observe_claim(owner, cut)
+        if self.family != DRAFT:
+            self.observe_claim(owner, cut)
+        elif not previously_claimed and self.claim_bytes is not None:
+            self.claim["cutAt"] = cut
         if inp["op"] == "resume" and prior["cause"]:
             require(not peer_delta and self.raw["journal"][owner]["view"] == prior_views[owner],
                     f"journal{owner}.terminal resume changed persisted evidence or contacted the provider")
@@ -698,15 +842,35 @@ class Replay:
         require(not os.path.lexists(body), "Gmail consumption retained the frozen body before status")
         self.raw["draftBodyRemoved"] = True
 
+    def draft_material(self):
+        preview = self.f.case.intents / (self.draft_approval["id"] + ".preview-v1")
+        info = preview.lstat()
+        return info.st_dev, info.st_ino, read_regular(preview)
+
+    def check_draft_material(self, unused):
+        require(self.f.approval == self.draft_approval and self.f.case.intents.parent == self.draft_app
+                and self.f.claim == self.f.case.intents / (self.draft_approval["id"] + ".consumed-v1")
+                and self.draft_material() == self.draft_preview, "original Gmail preview or identity changed")
+        if unused:
+            body = self.f.case.body(self.draft_approval)
+            require(os.path.lexists(body), "unused Gmail approval lost its frozen body")
+            info = body.lstat()
+            require((info.st_dev, info.st_ino) == self.draft_body_identity and read_regular(body) == self.f.frozen,
+                    "unused Gmail approval changed its frozen body")
+
     def run_race(self, inp):
         require(self.race_ready, "race_claim without ready barrier")
         require(not self.run_store("A").samefile(self.run_store("B")),
                 "race contenders share a store-wide owner lock")
+        require(not os.path.lexists(self.f.claim) and not self.peer_requests(), "race began with a claim or request")
         winner = inp["contender"]
         loser = "B" if winner == "A" else "A"
         arrived, release = Event(), Event()
+        return_by = 0.0
 
         def hold_response():
+            nonlocal return_by
+            return_by = time.monotonic() + 20
             arrived.set()
             if not release.wait(20):
                 raise TimeoutError("race loser did not finish while winner response was held")
@@ -730,16 +894,21 @@ class Replay:
                     child.send_signal(signal.SIGCONT)
                     dispatch = gates[owner].ready(child.pid)
                     self.raw.setdefault("raceDispatch", {})[owner] = dispatch
-                    self.race_files(owner, child.pid, "native-prepared", dispatch["revision"])
-                require(not self.f.claim.exists() and not arrived.is_set(), "claim before the native dispatch gates")
+                    self.race_files(owner, child.pid, "native-prepared", dispatch["revision"], dispatch["attempt"])
+                require(not os.path.lexists(self.f.claim) and not arrived.is_set() and not self.peer_requests(),
+                        "claim or request before both native dispatch gates")
+                require(all(child.poll() is None for child in active.values()), "race contender exited at its gate")
                 gates[winner].go()
                 require(arrived.wait(15) and self.f.claim.exists(), "no contender reached peer after the durable claim")
+                self.check_race_request()
                 claimed = read_regular(self.f.claim)
                 self.raw["raceClaim"] = record_ref(claimed)
                 gates[loser].go()
                 outcomes = {loser: self.invocation_result(active[loser], loser)}
-                require(outcomes[loser] == 1, "second contender did not lose while reply held")
+                require(outcomes[loser] == 1 and time.monotonic() < return_by and active[winner].poll() is None,
+                        "second contender did not lose while reply held")
                 require(read_regular(self.f.claim) == claimed, "losing contender changed the exclusive claim")
+                self.check_race_request()
                 release.set()
                 outcomes[winner] = self.invocation_result(active[winner], winner)
             except Exception:
@@ -755,12 +924,18 @@ class Replay:
                 release.set()
                 self.f.on_write = lambda: None
         require(sorted(outcomes.values()) == [0, 1], f"race exits {outcomes}")
+        self.check_race_request()
         observed_winner, = [owner for owner, code in outcomes.items() if code == 0]
         observed_loser = "B" if observed_winner == "A" else "A"
         self.race_ready = False
         return outcomes[observed_winner], observed_winner, {observed_loser: outcomes[observed_loser]}
 
-    def race_files(self, owner, pid, phase, revision=None):
+    def check_race_request(self):
+        route = "/api/v4/folders/F/tasks" if self.family == WRIKE else "/emails/batch"
+        require(self.peer_requests() == [("POST", route, self.f.frozen, "")],
+                "race did not issue exactly one POST with the reviewed bytes")
+
+    def race_files(self, owner, pid, phase, revision=None, attempt=None):
         store = self.run_store(owner)
         rid = f"{IDS[owner]:016x}"
         paths = {"source": store / f"h-{rid}" / "source",
@@ -781,15 +956,21 @@ class Replay:
             require(saved_revision == 1, f"race {owner} did not stop at the initial receipt")
         else:
             created = by_phase["after-create"]
-            require(saved_revision == revision and saved_revision > created["revision"]
+            require(pid == created["pid"] and saved_revision == revision and saved_revision > created["revision"]
                     and all(refs[name] == created["files"][name] for name in ("source", "binding"))
                     and refs["journal"] != created["files"]["journal"],
                     f"race {owner} dispatch did not advance its created journal")
+        key = race_journal(files["journal"], files["binding"], files["source"], IDS[owner],
+                           saved_revision, receipt[248:280])
+        if phase == "native-prepared":
+            require(key is not None and key[4] == str(attempt), f"race {owner} dispatch attempt differs from ready frame")
         for name, body in files.items():
             require(body, f"race {owner} {phase} empty {name}")
             with (self.root / "logs" / f"race-{owner}-{phase}-{name}.bin").open("xb") as output:
                 output.write(body)
         snapshot = dict(pid=pid, store=str(store), revision=saved_revision, files=refs)
+        if key is not None:
+            snapshot["key"] = key
         by_phase[phase] = snapshot
         # The coordinator retains .log files even when collection fails later.
         write_raw(self.root / "logs" / f"race-{owner}-{phase}.log",
@@ -893,12 +1074,11 @@ class DispatchGate:
             part = self.events.read(self.frame_size - len(data))
             require(part, f"race contender exited before {'/'.join(self.arm)}")
             data.extend(part)
-        fields = data.decode("ascii").split()
-        require(data.endswith(b"\n") and len(fields) == 7 and
-                fields[:5] == ["ready", str(pid), *self.arm] and
-                all(field.isdecimal() and int(field) > 0 for field in fields[5:]),
+        prefix = " ".join(("ready", str(pid), *self.arm)).encode()
+        match = re.fullmatch(re.escape(prefix) + rb" ([1-9][0-9]{0,19}) ([1-9][0-9]{0,19}) *\n", data)
+        require(pid > 0 and match is not None and all(int(field) < 1 << 64 for field in match.groups()),
                 f"invalid race dispatch gate frame {data!r}")
-        return dict(attempt=int(fields[5]), revision=int(fields[6]))
+        return dict(attempt=int(match[1]), revision=int(match[2]))
 
     def go(self):
         data = " ".join(("go", *self.arm, "-", "-", "1", "0")).encode()

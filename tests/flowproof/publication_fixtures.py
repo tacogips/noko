@@ -9,6 +9,8 @@ WRIKE = "wrike.tasks.create"
 BATCH = "resend.emails.batch"
 UPDATE = "resend.emails.update"
 DRAFT = "gmail.draft_create"
+DRAFT_NOW = "GMAIL_DRAFT_WORKFLOW_NOW"
+I64_MAX = (1 << 63) - 1
 SCHEDULE = {"original": "2027-01-15T08:10:00Z", "changed": "2027-01-15T08:11:00Z"}
 
 
@@ -126,6 +128,14 @@ class Wrike:
     def clock(self, offset):
         return {"NOKO_WRIKE_TEST_NOW": str(self.workflow.NOW + offset)}
 
+    def observed_requests(self):
+        # A race can inspect the ledger while respond is holding the peer's
+        # lock. The request is appended to both lists before that response waits.
+        observed = list(self.requests)
+        if [call[:2] for call in self.peer.calls] != [call[:2] for call in observed]:
+            raise ValueError("Wrike issued a request outside the expected credential or peer")
+        return observed
+
     def cut(self, barrier):
         return {"NOKO_WRIKE_TEST_CUT": barrier} if barrier in ("after_claim", "after_receipt") else host_cut(barrier)
 
@@ -228,6 +238,20 @@ def confirmation(approval, exact):
     return dict(approval, confirmation=("1" if original[0] == "0" else "0") + original[1:])
 
 
+def draft_issued(approval):
+    expiry = approval["expiresAt"]
+    if type(expiry) is not int or not 301 <= expiry <= I64_MAX:
+        raise ValueError("Gmail approval expiresAt outside invocation clock range")
+    return expiry - 300
+
+
+def draft_sample(approval, offset):
+    issued = draft_issued(approval)
+    if type(offset) is not int or offset not in (-1, 0, 299, 300) or issued <= -offset:
+        raise ValueError("Gmail invocation offset outside publication clock range")
+    return issued + offset
+
+
 class Draft:
     def __init__(self, stack, peers, binaries, name):
         self.lib = load("publication_legacy_draft", "tests/catalogparity/gmail_draft.py")
@@ -279,6 +303,9 @@ class Draft:
     @staticmethod
     def clock(offset):
         return {}
+
+    def invocation_clock(self, offset):
+        return {DRAFT_NOW: str(draft_sample(self.approval, offset))}
 
     @staticmethod
     def cut(barrier):
