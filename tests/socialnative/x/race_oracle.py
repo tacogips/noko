@@ -62,6 +62,9 @@ class Fixture:
     no outstanding descriptors from setup, replacement or other writers.
     ticket_count is the final atomic counter. barrier_tickets are independently
     observed parent-side ticket reservations, excluding peer tickets.
+    directory_fd holds the parent pin handles in role order. Their identity
+    is carried in the independently supplied bindings. Child fd arguments
+    are checked within each decoded stream.
     grant_absent is independent evidence from the isolated account fixture
     that the current xw policy lacks create_post.
     """
@@ -384,7 +387,9 @@ class _Process:
         if lock.state == "busy":
             self.decisive = lock
             return Row("busy", U, 0)
-        require(lock.state == "held", "non-contention submission lock failure")
+        if lock.state != "held":
+            failed = lock.flock if lock.flock is not None else lock.opened
+            raise AuditError(f"role {self.role} submission {lock.state} (errno {failed.errno})")
         ready = self.pred(26, scope=self.apply_scope)
         if not self.s.all(2):
             fresh, = self.elapsed("expired")
@@ -825,7 +830,7 @@ def _unique_request(peer, winner, graph):
             and peer.pending == peer.unexpected == 0 and request.authorization_matches is True
             and (request.method, request.authority, request.target, request.content_type, request.status) ==
             ("POST", "api.x.com", "/2/tweets", "application/json", 200)
-            and _json(request.body) == {"text": "Hi"}
+            and request.body == b'{"text":"Hi"}'
             and request.response == b'{"data": {"id": "81", "text": "Hi"}}'
             and winner.f.records[RECEIPT].commitments[6] ==
             commitment(winner.s.binding.nonce, 8, fingerprint(request.response)),
