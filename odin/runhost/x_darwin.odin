@@ -13,8 +13,9 @@ import transport "../connectors/transport"
 x_workflow_command :: proc(view: fp.X_View, grant: ^X_Grant, preview: bool) -> (x.Command, bool) {
 	if !x_workflow_rights(view, grant, preview) {return {}, false}
 	cmd := x.Command{verb = .Read, id = view.operation, account = view.account, origin = .X, credential = .Bearer,
-		reader_account = grant.rights.reader_account, operands = view.operands}
-	if spec.get(view.operation).effect == .Write {
+		reader_account = grant.rights.reader_account, operands = view.operands, primary = grant.primary}
+	if cmd.primary == {} {cmd.primary = spec.operation_right(view.operation)}
+	if spec.needs_approval(&cmd.operands) {
 		if preview {
 			cmd.verb = .Plan
 		} else {

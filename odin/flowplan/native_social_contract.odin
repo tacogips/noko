@@ -42,6 +42,7 @@ X_View :: struct {
 	operation: x.ID,
 	account: string,
 	operands: x.Operands,
+	choices: x.Choices,
 }
 
 YouTube_View :: struct {

@@ -48,6 +48,8 @@ X_Grant :: struct {
 	account: string,
 	rights: Social_Rights,
 	approval: Social_Approval,
+	primary: x.Right,
+	choices: x.Choices,
 }
 
 YouTube_Grant :: struct {

@@ -82,18 +82,19 @@ ID :: enum u16 {
 	upload_media = 72,
 	append_media_upload = 73,
 	append_chat_media_upload = 74,
+	digest = 75,
 }
 
 Role :: enum u8 {Invalid, Reader, Writer}
 Effect :: enum u8 {Unavailable, Read, Write, Upload, Stream, Local_Read, Local_Write}
 Phase :: enum u8 {Invalid, Identity, Request, Init, Append, Finalize, Poll, Metadata, Publish}
 Method :: enum u8 {None, GET, POST, PUT, DELETE}
-Kind :: enum u8 {Invalid, Text, ID, Path, Conversation, Cursor, Bool, Int, IDs, JSON, File}
+Kind :: enum u8 {Invalid, Text, ID, Path, Conversation, Cursor, Bool, Int, IDs, JSON, File, Local_Input, Attachments}
 Parameter :: struct {name: string, kind: Kind, required: bool}
 File_Ref :: struct {path: string, length: u64, sha256: [32]u8}
 Bounds :: struct {input, result: int, fields, depth: int}
 Selection :: struct {
-	fields: [256]string,
+	fields: [MAX_PROJECTION_FIELDS]string,
 	count: u16,
 }
 Row :: struct {
@@ -110,6 +111,11 @@ Row :: struct {
 @(private)
 ROWS := [ID]Row{
 	.Invalid = {},
+	.digest_read_state = {},
+	.digest_normalize_fetched_posts = {},
+	.digest_validate_summary_output = {},
+	.digest_persist_state = {},
+	.digest_no_digest_output = {},
 	.account_me = {.account_me, "account_me", "accountMe", .Reader, .Read, .GET, "/2/users/me", []Parameter{}, []string{"id", "username", "name", "createdAt", "description", "location", "url", "verified", "profileImageUrl", "metrics"}},
 	.posts = {.posts, "posts", "posts", .Reader, .Read, .GET, "/2/tweets", []Parameter{{"ids", .IDs, true}}, []string{"id", "text", "authorId", "createdAt", "lang", "metrics", "author", "urls", "media", "references", "availability", "promotionStatus"}},
 	.search_posts = {.search_posts, "search_posts", "searchPosts", .Reader, .Read, .GET, "/2/tweets/search/recent", []Parameter{{"query", .Text, true}, {"maxResults", .Int, false}, {"sinceId", .ID, false}, {"nextToken", .Cursor, false}, {"startTime", .Text, false}, {"endTime", .Text, false}}, []string{"id", "text", "authorId", "createdAt", "lang", "metrics", "author", "urls", "media", "references", "availability", "promotionStatus"}},
@@ -119,17 +125,12 @@ ROWS := [ID]Row{
 	.lists_posts = {.lists_posts, "lists.posts", "", .Reader, .Unavailable, .GET, "/2/lists/{listId}/tweets", []Parameter{{"listId", .Path, true}}, []string{"id", "text"}},
 	.articles_get = {.articles_get, "articles.get", "", .Reader, .Unavailable, .GET, "", []Parameter{{"articleId", .Path, true}}, []string{"id", "title"}},
 	.users_get = {.users_get, "users.get", "", .Reader, .Unavailable, .GET, "/2/users/{userId}", []Parameter{{"userId", .ID, true}}, []string{"id", "username"}},
-	.collect = {.collect, "collect", "", .Reader, .Local_Write, .None, "", []Parameter{{"input", .JSON, true}}, []string{"payload"}},
-	.digest_read_state = {.digest_read_state, "digest.read-state", "", .Reader, .Local_Read, .None, "", []Parameter{{"input", .JSON, true}}, []string{"payload"}},
-	.digest_normalize_fetched_posts = {.digest_normalize_fetched_posts, "digest.normalize-fetched-posts", "", .Reader, .Local_Read, .None, "", []Parameter{{"input", .JSON, true}}, []string{"payload"}},
-	.digest_validate_summary_output = {.digest_validate_summary_output, "digest.validate-summary-output", "", .Reader, .Local_Read, .None, "", []Parameter{{"input", .JSON, true}}, []string{"payload"}},
-	.digest_persist_state = {.digest_persist_state, "digest.persist-state", "", .Reader, .Local_Write, .None, "", []Parameter{{"input", .JSON, true}}, []string{"payload"}},
-	.digest_no_digest_output = {.digest_no_digest_output, "digest.no-digest-output", "", .Reader, .Local_Read, .None, "", []Parameter{{"input", .JSON, true}}, []string{"payload"}},
+	.collect = {.collect, "collect", "", .Reader, .Local_Write, .None, "", []Parameter{{"input", .Local_Input, true}}, []string{"payload"}},
 	.stream_sample = {.stream_sample, "stream.sample", "", .Reader, .Stream, .GET, "/2/tweets/sample/stream", []Parameter{{"maxEvents", .Int, false}, {"durationSeconds", .Int, false}}, []string{"id", "text", "authorId", "createdAt", "lang", "metrics"}},
 	.stream_filtered = {.stream_filtered, "stream.filtered", "", .Reader, .Stream, .GET, "/2/tweets/search/stream", []Parameter{{"maxEvents", .Int, false}, {"durationSeconds", .Int, false}}, []string{"id", "text", "authorId", "createdAt", "lang", "metrics"}},
-	.create_post = {.create_post, "create_post", "createPost", .Writer, .Write, .POST, "/2/tweets", []Parameter{{"text", .Text, true}}, []string{"id", "text"}},
-	.reply_to_post = {.reply_to_post, "reply_to_post", "replyToPost", .Writer, .Write, .POST, "/2/tweets", []Parameter{{"replyToPostId", .ID, true}, {"text", .Text, true}}, []string{"id", "text"}},
-	.quote_post = {.quote_post, "quote_post", "quotePost", .Writer, .Write, .POST, "/2/tweets", []Parameter{{"quotedPostId", .ID, true}, {"text", .Text, true}}, []string{"id", "text"}},
+	.create_post = {.create_post, "create_post", "createPost", .Writer, .Write, .POST, "/2/tweets", []Parameter{{"text", .Text, true}, {"attachments", .Attachments, false}}, []string{"id", "text"}},
+	.reply_to_post = {.reply_to_post, "reply_to_post", "replyToPost", .Writer, .Write, .POST, "/2/tweets", []Parameter{{"replyToPostId", .ID, true}, {"text", .Text, true}, {"attachments", .Attachments, false}}, []string{"id", "text"}},
+	.quote_post = {.quote_post, "quote_post", "quotePost", .Writer, .Write, .POST, "/2/tweets", []Parameter{{"quotedPostId", .ID, true}, {"text", .Text, true}, {"attachments", .Attachments, false}}, []string{"id", "text"}},
 	.delete_post = {.delete_post, "delete_post", "deletePost", .Writer, .Write, .DELETE, "/2/tweets/{postId}", []Parameter{{"postId", .ID, true}}, []string{"deleted"}},
 	.repost_post = {.repost_post, "repost_post", "repostPost", .Writer, .Write, .POST, "/2/users/{actor}/retweets", []Parameter{{"postId", .ID, true}}, []string{"reposted"}},
 	.unrepost_post = {.unrepost_post, "unrepost_post", "unrepostPost", .Writer, .Write, .DELETE, "/2/users/{actor}/retweets/{postId}", []Parameter{{"postId", .ID, true}}, []string{"reposted"}},
@@ -153,9 +154,9 @@ ROWS := [ID]Row{
 	.update_stream_rules = {.update_stream_rules, "update_stream_rules", "updateStreamRules", .Writer, .Write, .POST, "/2/tweets/search/stream/rules", []Parameter{{"addJSON", .JSON, false}, {"deleteJSON", .JSON, false}, {"dryRun", .Bool, false}, {"deleteAll", .Bool, false}}, []string{"rules", "pageInfo", "sent", "summary", "errors"}},
 	.create_article_draft = {.create_article_draft, "create_article_draft", "createArticleDraft", .Writer, .Write, .POST, "/2/articles/draft", []Parameter{{"title", .Text, true}, {"text", .Text, false}, {"contentStateJSON", .JSON, false}}, []string{"id", "title"}},
 	.publish_article = {.publish_article, "publish_article", "publishArticle", .Writer, .Write, .POST, "/2/articles/{articleId}/publish", []Parameter{{"articleId", .Path, true}}, []string{"postId"}},
-	.create_direct_message = {.create_direct_message, "create_direct_message", "createDirectMessage", .Writer, .Write, .POST, "/2/dm_conversations/with/{participantId}/messages", []Parameter{{"participantId", .ID, true}, {"text", .Text, true}}, []string{"id", "eventType", "text", "createdAt", "conversationId", "senderId", "participantIds", "referencedPostIds", "attachmentMediaKeys", "attachmentCardIds"}},
-	.create_direct_message_in_conversation = {.create_direct_message_in_conversation, "create_direct_message_in_conversation", "createDirectMessageInConversation", .Writer, .Write, .POST, "/2/dm_conversations/{conversationId}/messages", []Parameter{{"conversationId", .Conversation, true}, {"text", .Text, true}}, []string{"id", "eventType", "text", "createdAt", "conversationId", "senderId", "participantIds", "referencedPostIds", "attachmentMediaKeys", "attachmentCardIds"}},
-	.create_direct_message_conversation = {.create_direct_message_conversation, "create_direct_message_conversation", "createDirectMessageConversation", .Writer, .Write, .POST, "/2/dm_conversations", []Parameter{{"participantIds", .IDs, true}, {"text", .Text, true}}, []string{"id", "eventType", "text", "createdAt", "conversationId", "senderId", "participantIds", "referencedPostIds", "attachmentMediaKeys", "attachmentCardIds"}},
+	.create_direct_message = {.create_direct_message, "create_direct_message", "createDirectMessage", .Writer, .Write, .POST, "/2/dm_conversations/with/{participantId}/messages", []Parameter{{"participantId", .ID, true}, {"text", .Text, true}, {"attachments", .Attachments, false}}, []string{"id", "eventType", "text", "createdAt", "conversationId", "senderId", "participantIds", "referencedPostIds", "attachmentMediaKeys", "attachmentCardIds"}},
+	.create_direct_message_in_conversation = {.create_direct_message_in_conversation, "create_direct_message_in_conversation", "createDirectMessageInConversation", .Writer, .Write, .POST, "/2/dm_conversations/{conversationId}/messages", []Parameter{{"conversationId", .Conversation, true}, {"text", .Text, true}, {"attachments", .Attachments, false}}, []string{"id", "eventType", "text", "createdAt", "conversationId", "senderId", "participantIds", "referencedPostIds", "attachmentMediaKeys", "attachmentCardIds"}},
+	.create_direct_message_conversation = {.create_direct_message_conversation, "create_direct_message_conversation", "createDirectMessageConversation", .Writer, .Write, .POST, "/2/dm_conversations", []Parameter{{"participantIds", .IDs, true}, {"text", .Text, true}, {"attachments", .Attachments, false}}, []string{"id", "eventType", "text", "createdAt", "conversationId", "senderId", "participantIds", "referencedPostIds", "attachmentMediaKeys", "attachmentCardIds"}},
 	.delete_direct_message = {.delete_direct_message, "delete_direct_message", "deleteDirectMessage", .Writer, .Write, .DELETE, "/2/dm_events/{eventId}", []Parameter{{"eventId", .ID, true}}, []string{"id", "deleted"}},
 	.hide_reply = {.hide_reply, "hide_reply", "hideReply", .Writer, .Write, .PUT, "/2/tweets/{postId}/hidden", []Parameter{{"postId", .Path, true}, {"hidden", .Bool, true}}, []string{"ok", "payload"}},
 	.block_direct_messages = {.block_direct_messages, "block_direct_messages", "blockDirectMessages", .Writer, .Write, .POST, "/2/users/{userId}/dm/block", []Parameter{{"userId", .Path, true}}, []string{"ok", "payload"}},
@@ -181,9 +182,10 @@ ROWS := [ID]Row{
 	.delete_activity_subscription = {.delete_activity_subscription, "delete_activity_subscription", "deleteActivitySubscription", .Writer, .Write, .DELETE, "/2/activity/subscriptions/{subscriptionId}", []Parameter{{"subscriptionId", .Path, true}}, []string{"ok", "payload"}},
 	.send_encrypted_chat_message = {.send_encrypted_chat_message, "send_encrypted_chat_message", "sendEncryptedChatMessage", .Writer, .Write, .POST, "/2/chat/conversations/{id}/messages", []Parameter{{"id", .Path, true}, {"messageId", .Text, true}, {"encodedMessageCreateEvent", .Text, true}, {"encodedMessageEventSignature", .Text, false}, {"conversationToken", .Text, false}}, []string{"ok", "payload"}},
 	.initialize_chat_group = {.initialize_chat_group, "initialize_chat_group", "initializeChatGroup", .Writer, .Write, .POST, "/2/chat/conversations/group/initialize", []Parameter{}, []string{"ok", "payload"}},
-	.upload_media = {.upload_media, "upload_media", "uploadMedia", .Writer, .Upload, .POST, "/2/media/upload", []Parameter{{"filePath", .File, true}, {"mediaCategory", .Text, true}, {"mediaType", .Text, false}, {"shared", .Bool, false}, {"additionalOwners", .IDs, false}}, []string{"id", "mediaKey"}},
-	.append_media_upload = {.append_media_upload, "append_media_upload", "appendMediaUpload", .Writer, .Upload, .POST, "/2/media/upload/{mediaId}/append", []Parameter{{"filePath", .File, true}, {"mediaId", .Path, true}, {"segmentIndex", .Int, true}}, []string{"id"}},
-	.append_chat_media_upload = {.append_chat_media_upload, "append_chat_media_upload", "appendChatMediaUpload", .Writer, .Upload, .POST, "/2/chat/media/upload/{id}/append", []Parameter{{"filePath", .File, true}, {"id", .Path, true}, {"conversationId", .Text, true}, {"mediaHashKey", .Text, true}, {"segmentIndex", .Int, true}}, []string{"id"}},
+	.upload_media = {.upload_media, "upload_media", "uploadMedia", .Writer, .Upload, .POST, "/2/media/upload", []Parameter{{"filePath", .File, true}, {"mediaCategory", .Text, true}, {"mediaType", .Text, false}, {"shared", .Bool, false}, {"additionalOwners", .IDs, false}}, []string{"id", "mediaKey", "ok", "payload"}},
+	.append_media_upload = {.append_media_upload, "append_media_upload", "appendMediaUpload", .Writer, .Upload, .POST, "/2/media/upload/{mediaId}/append", []Parameter{{"filePath", .File, true}, {"mediaId", .Path, true}, {"segmentIndex", .Int, true}}, []string{"id", "ok", "payload"}},
+	.append_chat_media_upload = {.append_chat_media_upload, "append_chat_media_upload", "appendChatMediaUpload", .Writer, .Upload, .POST, "/2/chat/media/upload/{id}/append", []Parameter{{"filePath", .File, true}, {"id", .Path, true}, {"conversationId", .Text, true}, {"mediaHashKey", .Text, true}, {"segmentIndex", .Int, true}}, []string{"id", "ok", "payload"}},
+	.digest = {.digest, "digest", "", .Reader, .Local_Read, .None, "", []Parameter{{"input", .Local_Input, true}}, []string{"payload"}},
 }
 
 get :: proc "contextless" (id: ID) -> Row {
@@ -208,9 +210,13 @@ resolve_root :: proc "contextless" (name: string) -> ID {
 }
 
 table_valid :: proc "contextless" () -> bool {
+	if !right_table_valid() {return false}
 	for row, index in ROWS {
-		if index == .Invalid {continue}
-		if row.id != index || row.name == "" || row.role == .Invalid {return false}
+		if index == .Invalid || internal_action_id(u16(index)) {
+			if row.id != .Invalid {return false}
+			continue
+		}
+		if row.id != index || row.name == "" || row.role == .Invalid || len(row.parameters) > MAX_ARGS {return false}
 		for j in 0..<int(index) {
 			prior := ROWS[ID(j)]
 			if prior.name == row.name || (row.root != "" && prior.root == row.root) {return false}

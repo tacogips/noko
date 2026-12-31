@@ -18,8 +18,8 @@ x_workflow_row :: proc(id: x.ID) -> Social_Row {
 x_workflow_operands :: proc(id: x.ID, values: [x.MAX_ARGS]x.Value, selection: x.Selection,
                             timeout_ms: u32, correlation: string) -> (x.Operands, bool) {
 	if x_workflow_row(id).id == 0 {return {}, false}
-	o := x.Operands{id, x.arguments(id, values), selection, timeout_ms, correlation}
-	if x.validate(id, o) != .Valid {return {}, false}
+	o := x.Operands{id = id, args = x.arguments(id, values), select_fields = selection, timeout_ms = timeout_ms, correlation = correlation}
+	if !x.v1_operands(&o) {return {}, false}
 	return o, true
 }
 
@@ -86,7 +86,7 @@ x_workflow_decode :: proc(id: x.ID, object: Social_Literal, ids: ^[100]string) -
 					count += 1
 				}
 				values[index] = ids[:count]
-			case .Invalid, .File:
+			case .Invalid, .File, .Local_Input, .Attachments:
 				return {}, false
 			}
 		}

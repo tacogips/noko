@@ -81,7 +81,9 @@ x_connector_help :: proc(args: []string) -> (int, bool) {
 		return help_write("capabilities list prints the native operation names\n"), true
 	}
 	if args[1] == "version" {return help_write("version prints the native X interface version\n"), true}
-	if args[1] == "health" {return help_write("health validates the local X operation table\n"), true}
+	if args[1] == "health" {
+		return help_write("health validates X operation identities and the separate grant catalog locally.\n"), true
+	}
 	return 0, false
 }
 

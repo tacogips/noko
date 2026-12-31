@@ -19,6 +19,9 @@ Command :: struct {
 	credential: sa.Credential_Kind,
 	operands: spec.Operands,
 	approval: soc.Approval,
+	primary: spec.Right,
+	related: []Related_Right,
+	read_grants, create_grants: []string,
 }
 
 // Canonical GraphQL argument names are used in the checked JSON object.
@@ -27,8 +30,8 @@ decode_arguments :: proc(id: spec.ID, arguments_text: string, allocator: mem.All
 	row := spec.get(id)
 	if row.id == .Invalid {return {}, false}
 	if arguments_text == "" {return {}, true}
-	root, result := soc.decode_json(arguments_text, soc.json_bounds(spec.MAX_DOCUMENT), allocator)
-	if result != .Valid || root.kind != .Object || len(root.items) > len(row.parameters) {return {}, false}
+	root, parsed := decode_input_json(arguments_text, allocator)
+	if !parsed || root.kind != .Object || len(root.items) > len(row.parameters) {return {}, false}
 	values: [spec.MAX_ARGS]spec.Value
 	for key, i in root.keys {
 		index := spec.parameter_index(id, key)
@@ -53,12 +56,12 @@ decode_arguments :: proc(id: spec.ID, arguments_text: string, allocator: mem.All
 			}
 			values[index] = list
 		case .JSON:
-			if node.kind != .String {return {}, false}
+			if node.kind != .String || preflight_input_json(node.text, allocator) != .Valid {return {}, false}
 			values[index] = spec.Raw_JSON(node.text)
 		case .Text, .ID, .Path, .Conversation, .Cursor:
 			if node.kind != .String {return {}, false}
 			values[index] = node.text
-		case .File, .Invalid:
+		case .File, .Local_Input, .Attachments, .Invalid:
 			return {}, false
 		}
 	}
@@ -124,24 +127,24 @@ parse :: proc(argv: []string, allocator: mem.Allocator) -> (Command, bool) {
 		}
 		if !found {return {}, false}
 	}
-	if !auth.valid_name(args[.Account]) || args[.Grant] != row.name {return {}, false}
+	if !auth.valid_name(args[.Account]) || args[.Grant] == "" {return {}, false}
 	cmd := Command{id = id, account = args[.Account], reader_account = args[.Reader], target = args[.Target],
 		origin = .X, credential = .Bearer}
-	switch args[.Origin] {
-	case "", "api.x.com":
-	case "api.twitter.com": cmd.origin = .Twitter
-	case: return {}, false
-	}
-	switch args[.Credential] {
-	case "", "bearer":
-	case "oauth1": cmd.credential = .OAuth1
-	case "application":
-		if id != .update_stream_rules {return {}, false}
-		cmd.credential = .Application
-	case: return {}, false
+	cmd.primary = spec.resolve_right(args[.Grant])
+	origin, credential: Maybe(string)
+	if .Origin in seen {origin = args[.Origin]}
+	if .Credential in seen {credential = args[.Credential]}
+	choices, allowed := spec.decode_choices(id, origin, credential)
+	if !allowed {return {}, false}
+	if choices.origin == .Twitter {cmd.origin = .Twitter}
+	switch choices.credential {
+	case .Bearer:
+	case .OAuth1: cmd.credential = .OAuth1
+	case .Application: cmd.credential = .Application
+	case .Invalid: return {}, false
 	}
 	if .Status in seen {
-		if row.effect != .Write || (seen - {.Origin, .Credential}) != {.Account, .Grant, .Status} ||
+		if cmd.primary != spec.operation_right(id) || row.effect != .Write || (seen - {.Origin, .Credential}) != {.Account, .Grant, .Status} ||
 		   !decode_fixed(args[.Status], cmd.approval.id[:]) || cmd.approval.id == {} {return {}, false}
 		cmd.verb = .Status
 		return cmd, true
@@ -152,7 +155,18 @@ parse :: proc(argv: []string, allocator: mem.Allocator) -> (Command, bool) {
 		   args[.Reader_Right] != "account_me" {return {}, false}
 	} else if .Reader in seen || .Reader_Right in seen {return {}, false}
 	if cmd.target != "" && !spec.digits(cmd.target, 19) {return {}, false}
-	if row.effect == .Write {
+	timeout: u64 = 30000
+	if .Timeout in seen {
+		valid: bool
+		timeout, valid = strconv.parse_u64(args[.Timeout], 10)
+		if !valid || timeout > 600000 {return {}, false}
+	}
+	values, args_ok := decode_arguments(id, args[.Args], allocator)
+	selected, select_ok := decode_selection(args[.Select])
+	if !args_ok || !select_ok {return {}, false}
+	cmd.operands = {id = id, args = spec.arguments(id, values), select_fields = selected, timeout_ms = u32(timeout), correlation = args[.Correlation]}
+	if !spec.v1_operands(&cmd.operands) || cmd.primary != spec.primary_right(&cmd.operands) {return {}, false}
+	if spec.needs_approval(&cmd.operands) {
 		if .Plan in seen {
 			if .Apply in seen || .Confirm in seen {return {}, false}
 			cmd.verb = .Plan
@@ -165,17 +179,6 @@ parse :: proc(argv: []string, allocator: mem.Allocator) -> (Command, bool) {
 		if .Plan in seen || .Apply in seen || .Confirm in seen || .Correlation in seen {return {}, false}
 		cmd.verb = .Read
 	}
-	timeout: u64 = 30000
-	if .Timeout in seen {
-		valid: bool
-		timeout, valid = strconv.parse_u64(args[.Timeout], 10)
-		if !valid || timeout > 600000 {return {}, false}
-	}
-	values, args_ok := decode_arguments(id, args[.Args], allocator)
-	selected, select_ok := decode_selection(args[.Select])
-	if !args_ok || !select_ok {return {}, false}
-	cmd.operands = {id, spec.arguments(id, values), selected, u32(timeout), args[.Correlation]}
-	if spec.validate(id, cmd.operands) != .Valid {return {}, false}
 	if spec.single_request(id) {
 		host := spec.ORIGIN if cmd.origin == .X else spec.LEGACY_ORIGIN
 		wire, valid := build_wire(cmd.operands, host, "1" if requires_reader else "", allocator)

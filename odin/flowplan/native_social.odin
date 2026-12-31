@@ -152,7 +152,7 @@ decode_social :: proc(op: Native_Op, row: Social_Row, account: string, literal: 
 	case .X:
 		id := x.ID(row.id)
 		value, ok := x_workflow_decode(id, literal, x_ids)
-		if ok {return X_Record{{SOCIAL_NATIVE_VERSION, id, account, value}}, true}
+		if ok {return X_Record{{version = SOCIAL_NATIVE_VERSION, operation = id, account = account, operands = value}}, true}
 	case .YouTube:
 		id := youtube.ID(row.id)
 		value, ok := youtube_workflow_decode(id, literal)

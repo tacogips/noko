@@ -49,7 +49,8 @@ social_make_grant :: proc(op: fp.Native_Op, row: fp.Social_Row, account: string,
                          approval: Social_Approval, preview: bool) -> (Service_Grant, bool) {
 	if !social_grant_valid({op, row.id, account, rights, approval}, preview) {return nil, false}
 	#partial switch op {
-	case .X: return X_Grant{x.ID(row.id), account, rights, approval}, true
+	case .X: return X_Grant{operation = x.ID(row.id), account = account, rights = rights, approval = approval,
+		primary = x.operation_right(x.ID(row.id))}, true
 	case .YouTube: return YouTube_Grant{youtube.ID(row.id), account, rights, approval}, true
 	case .Thread: return Thread_Grant{thread.ID(row.id), account, rights, approval}, true
 	case .Instagram: return Instagram_Grant{instagram.ID(row.id), account, rights, approval}, true

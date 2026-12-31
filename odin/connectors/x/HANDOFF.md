@@ -13,3 +13,16 @@ The X host owns operand decoding and selection, exact grants, bound provider
 identity, and preparation of each wire and receipt. Shared discovery and the
 saved host consume only the pure spec. The private effect journal and the
 saved host result remain independent authorities.
+
+See the [native X input contract guide](../../../docs/migration/socialnative-x-inputs.md)
+for limits and examples. The spec returns `Valid` for the original flat operand
+shape and `Extended` for structurally valid local, attachment, or nested
+projection carriers. Use `effective` to admit those carriers into a new lane.
+`v1_operands` protects the current paths and their commitments.
+
+`decode_local_input`, `decode_local_arguments`, and `parse_input` are
+foreground, I/O-free input checks. A local source, projection, or typed
+attachment list borrows its input owner. Keep that owner alive through
+validation and dispatch. Decode the semantic plan and recheck the frozen
+mode against the exact bytes before binding. A pinned file also needs the
+host's file identity, digest verification, and exact path grant.

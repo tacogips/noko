@@ -27,9 +27,12 @@ Operands :: struct {
 	select_fields: Selection,
 	timeout_ms: u32,
 	correlation: string,
+	projection: Projection,
+	local: Local_Input,
+	attachments: Attachments,
 }
 
-Diagnostic :: enum u8 {Invalid, Operation, Argument, Projection, Limits, Valid}
+Diagnostic :: enum u8 {Invalid, Operation, Argument, Projection, Limits, Valid, Extended}
 
 arguments :: proc(id: ID, values: [MAX_ARGS]Value) -> Arguments {
 	switch get(id).effect {
@@ -46,10 +49,10 @@ arguments :: proc(id: ID, values: [MAX_ARGS]Value) -> Arguments {
 values_of :: proc(args: Arguments) -> [MAX_ARGS]Value {
 	switch v in args {
 	case Read_Arguments: return v.values
-case Write_Arguments: return v.values
-case Stream_Arguments: return v.values
-case Local_Arguments: return v.values
-case Upload_Arguments: return v.values
+	case Write_Arguments: return v.values
+	case Stream_Arguments: return v.values
+	case Local_Arguments: return v.values
+	case Upload_Arguments: return v.values
 	case nil: return {}
 	}
 	return {}
@@ -100,8 +103,10 @@ arg_valid :: proc(kind: Kind, value: Value) -> bool {
 		return ok
 	case .File:
 		file, ok := value.(File_Ref)
-		return ok && clean(file.path, MAX_PATH_BYTES) && file.length > 0 &&
-		       file.length <= 512 * 1024 * 1024 && file.sha256 != {}
+		return ok && file_ref_valid(file, MAX_FILE_BYTES)
+	case .Local_Input, .Attachments:
+		// Structured operands have dedicated typed carriers.
+		return false
 	case .JSON:
 		raw, ok := value.(Raw_JSON)
 		return ok && len(raw) > 0 && len(raw) <= MAX_DOCUMENT
@@ -191,21 +196,38 @@ validate :: proc(id: ID, input: Operands) -> Diagnostic {
 	case nil:
 	}
 	if !correct_arm {return .Operation}
+	local := row.effect == .Local_Read || row.effect == .Local_Write
+	if local {
+		if !local_input_valid(id, o.local) {return .Argument}
+	} else if o.local.source != nil || o.local.mode != nil {return .Argument}
+	if o.attachments != nil && (parameter_index(id, "attachments") < 0 || !attachments_valid(o.attachments)) {
+		return .Argument
+	}
 	for argument, i in args {
 		if i >= len(row.parameters) {
 			if argument != nil {return .Argument}
 			continue
 		}
 		p := row.parameters[i]
+		if p.kind == .Local_Input || p.kind == .Attachments {
+			if argument != nil {return .Argument}
+			continue
+		}
 		if argument == nil {
 			if p.required {return .Argument}
 		} else if !arg_valid(p.kind, argument) {return .Argument}
 	}
 	if !relation_valid(&o) {return .Argument}
-	if o.correlation != "" && (row.effect != .Write && row.effect != .Upload || !clean(o.correlation, 128)) {
+	mode := operand_effect(&o, row.effect)
+	if mode == .Unavailable {return .Argument}
+	if o.correlation != "" && (!approval_effect(mode) || !clean(o.correlation, 128)) {
 		return .Argument
 	}
 	if o.timeout_ms == 0 || o.timeout_ms > (300000 if row.role == .Writer else 600000) {return .Limits}
+	if o.projection.fields != nil || o.projection.root_alias != "" {
+		if o.select_fields != {} || !projection_valid(id, o.projection) {return .Projection}
+		return .Extended
+	}
 	if o.select_fields.count == 0 || int(o.select_fields.count) > len(o.select_fields.fields) {return .Projection}
 	for field, i in o.select_fields.fields {
 		if i >= int(o.select_fields.count) {
@@ -219,7 +241,9 @@ validate :: proc(id: ID, input: Operands) -> Diagnostic {
 			if field == prior {return .Projection}
 		}
 	}
-	return .Valid
+	// Existing flat wire callers accept only Valid. Extended is admitted
+	// by effective after complete structural validation, for lane consumers.
+	return .Extended if local || o.attachments != nil else .Valid
 }
 
 // Wire coverage is separate from discovery. A route also needs public

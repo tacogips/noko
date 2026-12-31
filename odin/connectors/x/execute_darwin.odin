@@ -18,6 +18,7 @@ Environment :: struct {
 	effects: soc.Context,
 	origin: sa.Origin,
 	credential: sa.Credential_Kind,
+	invocation: ^Invocation,
 }
 
 @(private)
@@ -92,7 +93,8 @@ target_selector :: proc(input: Command, allocator: mem.Allocator) -> (string, bo
 
 @(private)
 right_of :: proc(id: spec.ID) -> sa.Right {
-	return {sa.Operation(id), spec.get(id).name}
+	right := spec.operation_right(id)
+	return {sa.Operation(right.id), right.name}
 }
 
 @(private)
@@ -113,10 +115,16 @@ access :: proc(binding, second: ^sa.Binding, cmd: ^Command) -> soc.Access {
 @(private)
 command_valid :: proc(cmd: ^Command) -> bool {
 	if cmd == nil || !spec.routable(cmd.id) || !auth.valid_name(cmd.account) {return false}
+	if cmd.related != nil || cmd.read_grants != nil || cmd.create_grants != nil ||
+	   (cmd.primary != {} && cmd.primary != spec.operation_right(cmd.id)) {return false}
 	row := spec.get(cmd.id)
 	if cmd.verb == .Status {
 		return row.effect == .Write && cmd.approval.id != {} && cmd.approval.confirm == {} &&
-		       cmd.operands.id == .Invalid && cmd.target == "" && cmd.reader_account == ""
+		       cmd.operands.id == .Invalid && cmd.operands.args == nil && cmd.operands.select_fields == {} &&
+		       cmd.operands.timeout_ms == 0 && cmd.operands.correlation == "" &&
+		       cmd.operands.projection.fields == nil && cmd.operands.projection.root_alias == "" &&
+		       cmd.operands.local.source == nil && cmd.operands.local.mode == nil && cmd.operands.attachments == nil &&
+		       cmd.target == "" && cmd.reader_account == ""
 	}
 	if spec.validate(cmd.id, cmd.operands) != .Valid || (cmd.target != "" && !spec.digits(cmd.target, 19)) {return false}
 	actor_needed := spec.actor_required(cmd.id)
@@ -143,11 +151,18 @@ init_operation :: proc(op: ^Operation, env: ^Environment, command: Command, allo
 		// Dry-run requires separate validate-only authority.
 		return .Denied
 	}
+	if env.invocation != nil || (cmd.verb != .Status && !spec.v1_operands(&cmd.operands)) {return .Invalid}
 	if env.credential == .Application && cmd.target != "" {return .Invalid}
 	if env.credential != .Bearer && env.credential != .OAuth1 && (env.credential != .Application || cmd.id != .update_stream_rules) {
 		return .Denied
 	}
 	// Validate concrete JSON and request shape before inspecting an account.
+	if cmd.verb != .Status {
+		for parameter in spec.get(cmd.id).parameters {
+			if raw, present := spec.value(&cmd.operands, parameter.name).(spec.Raw_JSON); present &&
+			   preflight_input_json(string(raw), allocator) != .Valid {return .Invalid}
+		}
+	}
 	if cmd.verb != .Status && cmd.id != .following_timeline && spec.get(cmd.id).effect != .Stream {
 		wire, valid := build_wire(cmd.operands, authority(env.origin), "1" if spec.actor_required(cmd.id) else "", allocator)
 		if !valid {return .Invalid}
@@ -173,8 +188,10 @@ init_operation :: proc(op: ^Operation, env: ^Environment, command: Command, allo
 		limits.requests = 5 * u32(event_limit + 1)
 		limits.response_bytes = 1024 * 1024 * 1024
 	}
+	grant := right
+	if cmd.primary != {} {grant = {sa.Operation(cmd.primary.id), cmd.primary.name}}
 	need := sa.Need{profile = profile(cmd.id, env.credential), origin = env.origin, credential = env.credential,
-		account = cmd.account, right = right, grant = right, target = policy_target, limits = limits}
+		account = cmd.account, right = right, grant = grant, target = policy_target, limits = limits}
 	status: auth.Status
 	op.main, status = sa.bind(env.account, need, allocator)
 	if status != .Ok {return .Denied}
