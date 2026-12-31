@@ -110,6 +110,11 @@ send_test_launch :: proc(
 	if sink.refuse_stage > 0 {
 		sink.backing = context.temp_allocator
 		context.temp_allocator = {send_test_alloc, sink}
+		// Odin restores context on leaving this block. Keep the launch inside
+		// the allocator scope so the selected frame really fails to allocate.
+		code := launch(q, proposal, send_test_write, sink)
+		testing.expect_value(t, sink.stages, sink.refuse_stage)
+		return code
 	}
 	if sink.cut != "stderr" {return launch(q, proposal, send_test_write, sink)}
 

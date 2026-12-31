@@ -217,7 +217,7 @@ send_result_stderr :: proc(r: dstore.Record, backing: []u8) -> (strings.Builder,
 send_jsonl_result :: proc(output: ^Send_Output, r: dstore.Record, answer: string) -> bool {
 	stderr_buffer: [256]u8
 	err, stderr_ready := send_result_stderr(r, stderr_buffer[:])
-	out := strings.builder_from_bytes(nil)
+	out: strings.Builder
 	writable := send_writable(output)
 	stdout_ready := false
 	if writable {
@@ -232,8 +232,11 @@ send_jsonl_result :: proc(output: ^Send_Output, r: dstore.Record, answer: string
 			}
 		}
 	}
-	// Fixed empty builders discard muted streams and never grow. The failed
+	// A reservation failure returns a zero builder, which would allocate
+	// from the caller's heap on the next write. Discard that stream with
+	// a fixed empty builder, including when stdout was already muted. The failed
 	// state renderer quotes the ended message from the reserved stderr builder.
+	if !stdout_ready {out = strings.builder_from_bytes(nil)}
 	if !stderr_ready {err = strings.builder_from_bytes(nil)}
 	delegate.render_result(&out, &err, r, answer, .Jsonl)
 	stdout_ok := !writable || (stdout_ready && send_frame(output, strings.to_string(out)))
