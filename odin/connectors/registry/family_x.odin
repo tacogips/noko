@@ -136,7 +136,7 @@ register_x_family :: proc() -> bool {
 		if row.effect == .Stream {limits = "At most 1000 events, 86400 seconds and 1 MiB per complete frame."}
 		example2 := ""
 		if id == .update_stream_rules {
-			example2 = `noko connector x update_stream_rules --account xw --grant rules.validate --arguments '{"addJSON":"[{"value":"synthetic"}]","dryRun":true}' --select summary`
+			example2 = `noko connector x update_stream_rules --account xw --grant rules.validate --arguments '{"addJSON":"[{\"value\":\"synthetic\"}]","dryRun":true}' --select summary`
 		}
 		if id == .digest {
 			example2 = `noko connector x digest --account xr --grant digest --related-grant digest.read-state@xr --read-grant /private/x/state.json --select payload --arguments '{"input":{"operation":"read-state"}}'`
