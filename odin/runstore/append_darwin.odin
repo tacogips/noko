@@ -85,7 +85,7 @@ append_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Wo
  watched := current.header.watch != .Off
  if watched != (watch.visit != nil) || binding.plan == nil || binding.plan != owner.plan ||
     (binding.mode == .Window) != (window != nil) ||
-    (watched && (current.header.watch != .Normal || binding.mode != .Normal || binding.contract != .V1)) ||
+    (watched && !watch_binding_matches(current.header, binding)) ||
     (!watched && !format_valid(binding.contract, binding.mode, current.header.monitored, current.header.commands)) {
   result.status.reason = .Invalid; return
  }
@@ -203,7 +203,7 @@ append_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Wo
  installed, refused := install_cursor(owner, token, i32(posix.getpid()), scratch, summary)
  if refused != .None {owner.poisoned = true; invalidate_cursor(owner); result.status.reason = .Unknown_Commit; return}
  owner.plan = binding.plan
- if summary.mode == .Window && summary.terminal.cause == .None {
+ if !watched && summary.mode == .Window && summary.terminal.cause == .None {
   owner.verified = {live = true, stamp = installed, head = scratch, header = header, summary = summary, pin = candidate_pin}
  }
  if summary.terminal.cause != .None {owner.paused_uncertain = false}

@@ -3,6 +3,7 @@ package runstore
 import fc "../flowcore"
 import rs "../runstate"
 import "core:mem"
+import "core:sys/posix"
 
 // The host verifies the selected delta against both scheduler prefixes.
 // Both pointers are borrowed for the callback and must stay unchanged.
@@ -17,6 +18,8 @@ Watch_Replay_State :: struct {
 	visit: Watch_Replay_Visit,
 	visit_ctx: rawptr,
 	reason: Reason,
+	window: Window_Validate,
+	window_ctx: rawptr,
 }
 
 @(private = "file")
@@ -34,6 +37,7 @@ watch_replay_record :: proc(ctx: rawptr, previous, next, evidence: Digest, recor
 
 @(private = "file")
 watch_replay_apply :: proc(c: ^Watch_Replay_State, record: rs.Record) -> Reason {
+	if c.window != nil {return validate_window_transition(c.current, {plan = c.plan, identity = c.current.header.identity, mode = .Window}, record, c.window, c.window_ctx, c.scratch)}
 	ref, needed, shaped := rs.record_payload(c.plan, c.current.header, record)
 	if !shaped {return .Corrupt}
 	if !needed {
@@ -55,9 +59,9 @@ watch_replay_apply :: proc(c: ^Watch_Replay_State, record: rs.Record) -> Reason 
 replay_watch :: proc(owner: ^Owner, token: u64, expected: rs.Header, binding: Binding,
                      a, b: ^rs.Workspace, reader: Result_Reader, reader_ctx: rawptr,
                      visit: Watch_Replay_Visit, visit_ctx: rawptr,
-                     cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil) -> (head: ^rs.Workspace, stamp: Stamp, status: Status) {
-	if owner == nil || expected.watch != .Normal || binding.mode != .Normal || binding.contract != .V1 ||
-	   binding.identity != expected.identity || visit == nil || a == nil || b == nil || a == b ||
+                     cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil,
+                     window: Window_Validate = nil, window_ctx: rawptr = nil) -> (head: ^rs.Workspace, stamp: Stamp, status: Status) {
+	if owner == nil || !watch_binding_matches(expected, binding) || (binding.mode == .Window) != (window != nil) || visit == nil || a == nil || b == nil || a == b ||
 	   a == owner.workspace || b == owner.workspace {
 		return nil, {}, {reason = .Invalid, phase = .Validate}
 	}
@@ -68,7 +72,7 @@ replay_watch :: proc(owner: ^Owner, token: u64, expected: rs.Header, binding: Bi
 	if !rs.create(a, binding.plan, expected) {return nil, {}, {reason = .Invalid, phase = .Validate}}
 	ctx := Watch_Replay_State{
 		current = a, scratch = b, plan = binding.plan, read = reader, read_ctx = reader_ctx,
-		visit = visit, visit_ctx = visit_ctx,
+		visit = visit, visit_ctx = visit_ctx, window = window, window_ctx = window_ctx,
 	}
 	selected, result := inspect_watch(owner, token, expected, watch_replay_record, &ctx, cancel, cancel_ctx)
 	if result.reason != .None {
@@ -76,4 +80,34 @@ replay_watch :: proc(owner: ^Owner, token: u64, expected: rs.Header, binding: Bi
 		return nil, {}, result
 	}
 	return ctx.current, selected, result
+}
+
+// Install a cursor only after the selected evidence and scheduler have both
+// replayed. A nonterminal cursor starts behind the mandatory takeover fence.
+rebuild_watch :: proc(owner: ^Owner, token: u64, expected: rs.Header, binding: Binding,
+                      a, b: ^rs.Workspace, reader: Result_Reader, reader_ctx: rawptr,
+                      visit: Watch_Replay_Visit, visit_ctx: rawptr,
+                      window: Window_Validate = nil, window_ctx: rawptr = nil) -> (^rs.Workspace, Stamp, Status) {
+	if reason := validate_owner_binding(owner, token); reason != .None {
+		return nil, {}, {reason = reason, phase = .Validate}
+	}
+	invalidate_cursor(owner)
+	if owner.cursor == max(u64) {return nil, {}, {reason = .Limit, phase = .Validate}}
+	head, selected, status := replay_watch(owner, token, expected, binding, a, b, reader, reader_ctx,
+	                                      visit, visit_ctx, window = window, window_ctx = window_ctx)
+	if status.reason != .None {return nil, {}, status}
+	summary := Summary{
+		identity = selected.identity, revision = selected.revision, digest = selected.digest,
+		terminal = head.terminal, mode = binding.mode, contract = .V1,
+	}
+	stamp, reason := install_cursor(owner, token, i32(posix.getpid()), head, summary)
+	if reason != .None {
+		mem.zero_explicit(a, size_of(rs.Workspace))
+		mem.zero_explicit(b, size_of(rs.Workspace))
+		return nil, {}, {reason = reason, phase = .Validate}
+	}
+	owner.plan = binding.plan
+	owner.recovery_required = head.terminal.cause == .None
+	owner.paused_uncertain = false
+	return head, stamp, status
 }
