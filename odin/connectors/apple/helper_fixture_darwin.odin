@@ -8,6 +8,14 @@ import "core:time"
 @(private)
 Fixture_Launch_Fault :: enum {None, Peer_Close, Setup, Resume, Interrupted_Wait, Lost_Wait}
 
+// Keep the imports type-checked in builds that omit the fixture branch.
+@(private = "file")
+fixture_launch_imports :: proc() {
+	_ = fmt.bprintf
+	_ = size_of(px.FD)
+	_ = size_of(time.Tick)
+}
+
 when TEST_TRUST {
 	// Opt in via a private fixture file. The observer stays in the host and
 	// its descriptor is never inherited by the signed helper.
