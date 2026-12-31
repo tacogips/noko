@@ -24,4 +24,6 @@ health results are local and which require remote authorization.
 
 The metadata and both callbacks are supplied together after the family has
 all its production paths and refusal coverage. Metadata is immutable after
-init. Registration routes a typed family CLI and never grants execution.
+init. Declare local selector tables at package scope so the registered word
+slices remain valid after the initializer returns. Registration routes a typed
+family CLI and never grants execution.

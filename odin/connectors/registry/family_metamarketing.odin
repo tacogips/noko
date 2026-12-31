@@ -9,7 +9,15 @@ metamarketing_social: [len(meta.ROWS)]Social_Operation
 @(private = "file")
 metamarketing_syntax, metamarketing_examples: [len(meta.ROWS)][1024]u8
 @(private = "file")
-metamarketing_commands: [len(meta.ALIASES)+5]Social_Command
+metamarketing_local_commands := [?]Social_Command{
+    {{"auth"}, ""},
+    {{"broker"}, ""},
+    {{"catalog", "list"}, ""},
+    {{"health"}, ""},
+    {{"version"}, ""},
+}
+@(private = "file")
+metamarketing_commands: [len(meta.ALIASES)+len(metamarketing_local_commands)]Social_Command
 @(private = "file")
 metamarketing_hosts := [?]string{meta.HOST}
 @(private = "file")
@@ -88,12 +96,7 @@ register_metamarketing :: proc "contextless" () {
             }
         }
     }
-    offset := len(meta.ALIASES)
-    metamarketing_commands[offset+0] = {{"auth"}, ""}
-    metamarketing_commands[offset+1] = {{"broker"}, ""}
-    metamarketing_commands[offset+2] = {{"catalog", "list"}, ""}
-    metamarketing_commands[offset+3] = {{"health"}, ""}
-    metamarketing_commands[offset+4] = {{"version"}, ""}
+    copy(metamarketing_commands[len(meta.ALIASES):], metamarketing_local_commands[:])
     add(&metamarketing_family)
 }
 

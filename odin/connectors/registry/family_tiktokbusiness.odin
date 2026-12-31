@@ -29,7 +29,13 @@ tiktok_operations: [len(spec.ROWS)]Operation
 @(private = "file")
 tiktok_metadata: [len(spec.ROWS)]Social_Operation
 @(private = "file")
-tiktok_commands: [len(spec.ROWS)+3]Social_Command
+tiktok_local_commands := [?]Social_Command{
+	{{"auth"}, ""},
+	{{"catalog", "show"}, ""},
+	{{"config", "validate"}, ""},
+}
+@(private = "file")
+tiktok_commands: [len(spec.ROWS)+len(tiktok_local_commands)]Social_Command
 @(private = "file")
 tiktok_syntax: [len(spec.ROWS)][768]u8
 @(private = "file")
@@ -79,9 +85,6 @@ register_tiktokbusiness :: proc "contextless" () {
 		}
 		tiktok_commands[i] = {row.words, row.name}
 	}
-	n := len(spec.ROWS)
-	tiktok_commands[n] = {{"auth"}, ""}
-	tiktok_commands[n+1] = {{"catalog", "show"}, ""}
-	tiktok_commands[n+2] = {{"config", "validate"}, ""}
+	copy(tiktok_commands[len(spec.ROWS):], tiktok_local_commands[:])
 	add(&tiktok_family)
 }

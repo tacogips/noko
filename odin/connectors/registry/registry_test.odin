@@ -6,6 +6,7 @@ import "core:testing"
 @(test)
 shipped_table_is_valid :: proc(t: ^testing.T) {
 	testing.expect_value(t, validate(), Registry_Error.None)
+	shipped_social_inventory_and_selectors(t)
 	f, ok := find("gmail")
 	testing.expect(t, ok)
 	testing.expect_value(t, f.hosts[0], "gmail.googleapis.com")
