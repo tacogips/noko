@@ -1,0 +1,284 @@
+# Overlap 109 · Which Run can publish?
+
+## Invariant and disposition
+
+Under one key lock, every durable Run append requires the exact reviewed
+authority and a successful live decision. It adds exactly the current next
+session, Starting, with the current revision and selected digest pair,
+retains all peers and advances next exactly once. A stale review leaves
+the entire image and authority unchanged and reaches no fit, prepare,
+publication or create. A policy answer alone grants no write. An equal
+Reload leaves the selection, serial and outstanding review unchanged.
+
+Keep both relations. [The base contract](deskproof.md)
+explicitly preserves the historical abstract successor under `init`.
+[The repair](deskproof-repair.md#overlap) requires the physical successor
+under `physicalInit` to follow the writer. The model already distinguishes
+these. There is a specification error **if** the historical successor is
+required to be the durable result of that same frozen request. That is
+exactly the invalid coupling exposed by replay. There is no evidence here
+of a faulty production refusal or a faulty physical transition. Preserve
+the failure. No one-store implementation can satisfy both postconditions.
+This proposal grants no scope change or acceptance.
+
+## Evidence at 710cbed67ab05985f2b86b41ac949b4079597e2f
+
+Local inputs under `.riela/incoming/`, SHA-256, inspected as data only
+
+| Input | Digest |
+| --- | --- |
+| 109.itf.json | 07a98633198cea665b4b8ed4602012f7db933e438e250db689217b45382d5e7a |
+| deskrun8.log | 5df8b89abba0140b7f5f06fa272dc81a97b911605faa3d9a2f3401f5564d47f0 |
+| formal-desk-overlap-fix9.json | 39fff3355c898f20ba23f78416c4cbdd9b46089fd2089c814cbb3bf19ee47cf2 |
+
+The log reports 11 named words (103 rows), then sim/109 step 12,
+`run.abstract_native_correspondence expected=Reserve actual=Stale`.
+The prior report's trace digest agrees. Its log digest
+`4a3b164b083bfc74a63ad33a3727c40aeb9367c15a76589ab5c9e49e7e6911a0`
+differs. Recover both originals and their provenance. The supplied log
+does not establish complete process exits, model identity or a current pass.
+The local model digest is
+`9d4c39914c138b0d56c9413c3728ef5c58fb5013be70a1166caab4d657b3e990`.
+Bind generation to its actual inputs separately. The local regression
+is in 93ca08e2. The earlier report's type check does not establish runtime
+behavior.
+
+The ITF has 61 states indexed from zero. The exact prefix follows, with
+operands in target, arg order.
+
+| Index | Operation | Consequence |
+| --- | --- | --- |
+| 0–2 | init(0,0), probe(1,3), slotProbe(2,0) | A, stale precedence probe, eligible policy with Pending physical slot. No append. |
+| 3 | freezeTwo(1,0) | Save A once, row 1, selectedRev 1, next 1, sessions [], count 0. |
+| 4–6 | Settle(3,2), Cancel(4,0) twice | Missing targets, same store. |
+| 7 | Reload(2,0) | Select B at the same revision. |
+| 8–11 | Reload(2,0), Cancel(4,0), Cancel(2,0), Reload(2,0) | Both equal B reloads return None/None, both targets missing. |
+| 12 | Run(1,1) | Submit the saved A review, still requesting 1. |
+
+State 11's c equals 12's last.before. Both authorized and live are true,
+row, selectedRev and nextId are 1, selected is 2, rows empty, count and
+held zero. Frozen remains 1 with the entire step 3 tuple. lockedWriter,
+fullSeen and raceSeen remain false. At 12 reason None, effect Reserve,
+first false, physical None, policy Reserve, writer Stale, fit, prepare,
+reserved and create all false. The historical c adds
+`(id=1, revision=1, plan=2, instance=12, grant=22, phase=Starting, retired=false, label=0)`,
+count and held 1, nextId 2. The physical store must still equal step 11.
+The diagnostic compares two verdicts to explain this impossible successor.
+It does **not** mean the ITF expected writer Reserve.
+
+## Independent authority and serial evidence
+
+* [Desktop runtime](desktop-runtime.md) lines 355–387 and
+  [local execution](noko-local-instance-execution.md) lines 72–92
+  separate birth, row revision, selection and admission ordinal. Later
+  explicit Reload may replace both digests at unchanged row revision.
+  Equal applied selection returns itself with no effect. Starting blocks
+  even equal Reload. Keep preview, grant, source and access checks.
+* In odin/instanceexecution/decision.odin:121–143 canonical serial
+  `decide` refuses Run and Reload with any held reservation. Preserve
+  `execution_one_reservation_per_key` across Starting, Running and
+  Cancelling and `execution_first_selection_must_match_birth` including
+  equal retry. With no held row the serial sequence freeze A, select B,
+  equal B, Run on live B gives the same eligible B record. Freeze itself
+  consumes no serial. Only explicit modes in overlap.odin:14–49 use the
+  full active fold and permit overlap. Neither pure API takes frozen
+  selection consent. Never clear held to emulate eligibility.
+* odin/instances/execution_darwin.odin:102–168,349–372 reads the global
+  sessions counter under lock, initially next 1, then last + 1 or exhausted
+  zero. Select writes selection only. None and Signal bypass publication.
+  Reserve inserts the execution and advances the counter. Neither active
+  count nor selection revision supplies the serial. Contiguous IDs apply
+  to this isolated one-key history. Keep Reload admission number zero and
+  both original and replacement pairs as in
+  odin/desktopjobs/admission_darwin_test.odin.
+* odin/cmd/noko/instance_execution_darwin.odin:617–624 passes the reviewed
+  binding, next and ordered cohort. odin/instancehost/desktop_darwin.odin:7–56
+  and run_darwin.odin:212–272,380–420 require pinned root and liveness,
+  profile/scope/identity lookup, live birth, row, complete selection
+  (presence, revision, both digests), next, exact sessions and count and
+  consistency. The preliminary default decision cannot bypass that guard.
+  Selection alone differs here. Stale returns an empty Change before the
+  concurrent decision, fit or prepare. On success prepare precedes commit,
+  reserved follows commit before mkdir, then Create, then the pre-Start cut.
+  Keep the earlier Denied and later interruption paths distinct.
+* In tests/deskproof/replay/overlap, store_darwin.odin observes both
+  digests and actual source under lock. `visit_change` uses Future_Reload
+  and `change` checks the returned selection even for an equal retry.
+  This exercises the store and policy boundary only. It cannot certify
+  the whole command's preview. `overlap_recorded_109_same_next_requires_the_live_selection`
+  compares the full live guard to the saved one with only selection
+  substituted **for comparison**, checks both equal decisions, Stale,
+  unchanged bytes/inode and projection, then a separate fresh B success.
+  Require per-reload image checks too. The fresh B request is a control,
+  never a repair of the frozen request.
+
+## Exact separation and proposed amendment
+
+In overlap.qnt:46–107 let H be query on the original requested serial,
+P the live query on current next, and W the guarded decision. H checks
+serial mismatch only after eligibility. W checks the full captured tuple
+first for frozen input, otherwise uses current authority. In the modeled
+valid fixture W is Stale on mismatch and P otherwise. The fixed key, root,
+birth, liveness and digest mapping must be independently checked natively.
+Keep `last.reason/effect` from H even in physical histories.
+
+For review, specify the exact successor law in addition to unchanged
+`safe`. Let append(C) preserve every old row and all unrelated fields,
+add entry(nextId,row,selected,Starting), increment nextId and refold active
+count and held. From the same preimage the historical successor equals
+append(C) iff H is Reserve, otherwise C. The physical successor equals
+append(C) iff W is Reserve in the successful offline fixture, otherwise C.
+Every physical callback bit must independently agree with that success.
+All four historical bits remain false by the original observation scope.
+Check this law independently from the transition's advance variable,
+including exact unchanged frozen data and exact event derivation.
+
+W Reserve implies H Reserve by equality of the requested serial. In
+reachable persistent states freeze is possible only at next 1 with no
+rows. A subsequent append permanently changes next. Thus H Reserve with
+W Stale requires frozen input, unchanged next and a different current
+selection in this domain. Busy at three and stale next after a winner
+give other decision differences without this successor difference.
+Repeated equal Reload cannot create or heal a mismatch. Compare actual
+values on return to A under this guard, without inventing a generation or
+relaxing stronger owner or ticket checks elsewhere.
+
+The smallest semantics-preserving correction is to the correspondence
+claim. Use the existing physical relation for durable advancement and
+retain the historical one in full. Add only independent assertions and
+paired witnesses after review. No change to query, action availability,
+initial values, step, safe, writer precedence or old expectations. Changing
+both successors to follow W would erase reachable historical states.
+Changing W to H transfers consent. Neither is admissible.
+
+In replay_darwin.odin:53–122 `walk` reads the preimage, runs both queries,
+then calls the real writer with the saved guard for arg 1. Its explicit
+failure after image and event checks precedes `compare_step`. Keep that
+strict replay and its negative test executable unchanged. A new comparison
+of abstract policy evolution alone would require separate explicit scope
+approval and an independent native observation of every claimed field.
+It could never discharge the original same-history store gate. Do not
+switch modes on divergence, refresh a guard, insert a compensating Run,
+write synthetic rows, splice stores, accept a prefix, or skip suffixes.
+If identical durable correspondence for all init rows remains mandatory,
+leave that lane blocked pending owner adjudication.
+
+## Regression and history accounting
+
+1. Preserve the complete original 109, failing 0–12 and close passing
+   predecessor 0–11, including the last equal Reload. Require actual
+   reproduction with the frozen consumer and current strict consumer,
+   first field, values and exits. Derive the minimum from edges 3,7,12
+   after init. `freezeTwo(1,0), Reload(2,0), Run(1,1)` fails at edge 3
+   under init. Its two-edge predecessor is unchanged empty B with A frozen.
+   Each edge is necessary to capture, change, then exercise authority.
+   No shorter word can do all three. Confirm by reduction and replay,
+   including all single deletions with disabled inputs distinguished from
+   passing words. The same three edges under physicalInit already form
+   `frozen_selection_writer_run`. Preserve the existing four-state native
+   positive/negative pair at overlap_darwin_test.odin:298–328.
+2. Add an explicit historical minimum and paired exact 12-edge prefix
+   witnesses, keeping both equal reloads. Add controls replacing B by A
+   (equal, frozen A wins), repeating B before refusal, freezing after B,
+   and a **new** arg 0 B request after refusal. Check exact B Starting
+   record and next 2 only on that new success in the refusal history.
+   Mutate each guard component separately, including each digest, next,
+   ordered sessions and count, with valid independent fixtures. Preserve
+   empty and occupied cohorts and evidence of unchanged peers.
+3. Keep the entire old word through 60 and every seeded and directed
+   execution. Replay the full historical model word unchanged. Generate
+   a separate physical execution from the same action choices. At 13 old
+   H is Stale while physical H is Reserve and W still Stale. At 14 old
+   Reload A is Busy while physical selects A. At 15 frozen A can then win
+   physically. Recompute each later preimage and output independently.
+   Distinguish action choice from derived target for fresh Run. Require
+   exact input comparison, log every delta or disabled edge, and keep
+   any unmatchable exact word open. Never relabel regenerated output as
+   the original. Pair all old and proposed executions by start, word,
+   trace digest, step and differing field, including successful histories.
+4. Preserve tests/deskproof/regressions/overlap/ and its receipt for
+   sim/101 step 15, last.reason Busy versus Stale, 61/16/15 states,
+   exits 1/1/0. Keep recorded101 in both modes and freeze, three fresh
+   reserves, frozen Run with H=P=Busy and W=Stale. Archive 109 separately
+   with original, prefix, predecessor, minimum and its predecessor,
+   frozen source, probe, seed, command, hashes, complete and portable logs
+   and actual exits before and after. Keep historical .baseline negatives
+   outside positive discovery. Check in only reviewed replayed minimized
+   regressions under tests with complete inputs and approved routing.
+   A reproduced failure retains its failure status.
+
+## Observable and acceptance ledger
+
+Bind initial mode independently by reviewed inventory and verify it at
+every row. Keep strict schema, canonical decimal bigint widths, unique
+fields and paths, consecutive indices and legal action guards. Dispatch
+only op, target and arg. Compare init and every event including repeats.
+Check fresh target against locked next, frozen target against saved next.
+Rebuild probe inputs independently. Compare last.before and c in full,
+including authorized, live, row, selected, selectedRev, nextId, count,
+held, ordered length and every id, revision, plan, instance, grant, phase,
+retired and label. Compare frozen, frozenAdmission row, selected,
+selectedRev, nextId, ordered sessions and count, lockedWriter, fullSeen
+and raceSeen from observed history. Check first, physical, reason, effect,
+policy, writer and each callback separately. Keep original race tracking
+from historical Stale and full tracking from running A/A/B. Corrupt each
+observation individually and require specific rejection with clean controls.
+
+Compare full native decisions including selection and record payloads.
+Observe actual fit by selected bytes and digest pair, grant via fixture
+mapping at reservation, callback order and counts, committed reread,
+directory absence then private creation, no engine and checked teardown.
+The historical publication cut in run_darwin.odin stops at reserved with
+Indeterminate on owned success. Its false physical bits cannot prove zero
+native callbacks. Retain the independent native counts there. Physical
+success observes the suffix before Start on that same store. Refusal
+requires empty record, zero callbacks, unchanged bytes and inode, reopened
+projection, grants and peers. Require independent slot Pending at two and
+Busy at three. No expected output may drive an observation.
+
+Coordinator only, after independent design review, following
+[the base sequence](deskproof.md) and [repair order](deskproof-repair.md)
+
+1. Freeze originals first. Keep old and proposed model executions separate.
+   Through `python3 -B scripts/migration/formal.py` check, then Rust simulate
+   safe from init and physicalInit separately, 1000 samples and 1000 ITFs
+   each, 60 steps, seed 12345. Rust test all `_run$` with seed 12345.
+   Audit exact regular nonempty inventories before searches. Keep full_run,
+   race_run, cancel_run, precedence_run, invalid_projection_run,
+   physical_slots_run, next_boundary_run, frozen_full_writer_run,
+   frozen_selection_writer_run, abstract_101_policy_run and
+   frozen_101_writer_run. Inventory additions separately.
+2. Require ready Veil, exhaustive definedness and raven quint verify safe
+   for both starts and separately verify added assertions. Retain the
+   under-10,000 state target including observations without truncation.
+   Rust-first raven quint refute noFull and noRace from original init,
+   20000 × 60 seed 42 then automatic Veil if needed. Require actual A/A/B
+   Reserve/Start with B reload and fourth Busy, and frozen winner, stale
+   duplicate and blocked Reload. Keep all old mutants and proof gates.
+   Preserve ids 1–4, three admissions, fresh guard next ≤3 or count 3,
+   both selections, all target arguments, 22 probes and precedence 1–3,
+   malformed counts −1/4, Denied → Not_Found → Stale → Invalid, Unselected,
+   0 and max(i64)−1/max/max+1, full and Starting reloads, first cancel
+   label, repeat Signal, Unavailable, missing session, peer isolation,
+   completion race, equal and conflicting settlements.
+3. Preserve Execution.lean reachable_holds_one, terminal_is_final,
+   cancel_keeps_others and exhausted_is_identity and default replay.
+   No exact algorithm changes. Any such change requires theorem and proof
+   first. Complete formal gates before dependent native edits. Only a
+   separately approved contract editor may amend overlap.qnt. Later
+   adapter scope is tests/deskproof/replay/overlap/ only. No production,
+   routing, tooling or other lane changes authorized.
+4. Require scoped Odin check/vet, changed tests and importer tests as
+   applicable, safety, controls, full current directed and seeded native
+   replay for both starts, historical reruns and independent review.
+   Keep original 61-row named evidence and later 103-row inventory distinct.
+   No substitution across versions. Full project test once at final
+   integration. Keep all other release and integration gates open.
+5. Record actual commit, imports, tools, pin, options, engine, bounds,
+   state counts, traces, row totals, terminal exits and complete log paths.
+   Key current replay separately by consumer, dependencies, fixtures,
+   build and trace hashes. Reuse intact identical passes only. Two heavy
+   jobs globally, long last, 180 seconds per search. Timeout is no verdict,
+   no identical retry. One isolated system-kill retry. Missing engine keeps
+   the gate open. Java only after documented native no verdict for one
+   model with immediate teardown. No verification was run for this design.
