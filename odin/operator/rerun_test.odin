@@ -42,8 +42,8 @@ rerun_and_lineage_are_appended_with_their_own_groups_and_authority :: proc(t: ^t
 	testing.expect_value(t, total(), 181)
 	testing.expect_value(t, count(), 181)
 	// The six hierarchy entries sit just before the workflow reconcile and service tail and move no earlier ordinal.
-	testing.expect_value(t, TREE_BASE, total() - len(SERVICE_REFERENCE) - len(KEY_LIST_REFERENCE) - len(CLIENT_REFERENCE) - len(WORKFLOW_RECONCILE_REFERENCE) - len(TREE_REFERENCE))
-	testing.expect_value(t, WORKFLOW_RECONCILE_BASE, total() - len(SERVICE_REFERENCE) - len(KEY_LIST_REFERENCE) - len(CLIENT_REFERENCE) - 1)
+	testing.expect_value(t, TREE_BASE, prefix_total() - len(SERVICE_REFERENCE) - len(KEY_LIST_REFERENCE) - len(CLIENT_REFERENCE) - len(WORKFLOW_RECONCILE_REFERENCE) - len(TREE_REFERENCE))
+	testing.expect_value(t, WORKFLOW_RECONCILE_BASE, prefix_total() - len(SERVICE_REFERENCE) - len(KEY_LIST_REFERENCE) - len(CLIENT_REFERENCE) - 1)
 	testing.expect_value(t, l.group, Group.Lineage)
 	testing.expect_value(t, l.effect, Effects{.Reads_Store})
 	testing.expect_value(t, l.grant, Grant.None)
