@@ -67,6 +67,11 @@ native_service_grants_select_only_exact_roles_and_rights :: proc(t: ^testing.T) 
 		case DocumentOCR_Grant:
 			testing.expect(t, row.op == .DocumentOCR)
 			if g.storage_account != "" {testing.expect(t, g.storage_grants == OCR_STORAGE_GRANTS)}
+		case Docs_Grant, Sheets_Grant, Drive_Grant, Calendar_Grant,
+		     Gmail_Action_Grant, X_Grant, YouTube_Grant, Thread_Grant,
+		     Instagram_Grant, TikTok_Business_Grant, Google_Marketing_Grant, Google_Analytics_Grant,
+		     Meta_Marketing_Grant:
+			testing.expect(t, false, "unexpected native grant family")
 		case: testing.expect(t, false, "unexpected native grant family")
 		}
 	}

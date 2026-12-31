@@ -41,6 +41,12 @@ native_service_projections_own_source_and_reject_wrong_arms :: proc(t: ^testing.
 		case DocumentOCR_View:
 			s := row.selection
 			testing.expect(t, s.account == "reader" && s.project == "project" && s.location == "us" && s.version == .V1)
+		case Public_Search_View, Public_Page_View, Home_View, Google_Service_View,
+		     Gmail_View, Docs_View, Sheets_View, Drive_View,
+		     Calendar_View, Gmail_Action_View, X_View, YouTube_View,
+		     Thread_View, Instagram_View, TikTok_Business_View, Google_Marketing_View,
+		     Google_Analytics_View, Meta_Marketing_View:
+			testing.expect(t, false, "unexpected native operand family")
 		case:
 			testing.expect(t, false, "unexpected native operand family")
 		}
