@@ -326,11 +326,20 @@ publish_record_sample :: proc(dir: posix.FD, name: cstring, image: []u8, obs: $O
 	}
 	if found == .Unsafe {return false}
 	when O != Owner_Unobserved {owner_note_entry(obs, &slot.moved)}
-	moved = log_renameat(i32(dir), path, i32(dir), name) == 0
+	moved = publish_rename(dir, path, dir, name, obs, slot) == 0
 	when O != Owner_Unobserved {
 		slot.moved.value = moved
 		owner_note_done(obs, &slot.moved)
 	}
 	when O == Owner_Unobserved {return moved && sync_record(dir)}
 	else {return moved && sync_record_sample(dir, obs, &slot.dir_sync)}
+}
+
+@(private)
+publish_rename :: proc(from_dir: posix.FD, from: cstring, to_dir: posix.FD, to: cstring, obs: $O, slot: $S) -> i32 {
+	when O != Owner_Unobserved {
+		slot.rename_from.dir, slot.rename_from.name = from_dir, owner_name_bytes(from)
+		slot.rename_to.dir, slot.rename_to.name = to_dir, owner_name_bytes(to)
+	}
+	return log_renameat(i32(from_dir), from, i32(to_dir), to)
 }

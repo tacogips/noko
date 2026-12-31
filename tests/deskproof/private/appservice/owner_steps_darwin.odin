@@ -60,7 +60,7 @@ Owner_Read :: struct {
 @(private)
 Owner_Write :: struct {
 	entry, completed: u32,
-	operand: Owner_Operand,
+	operand, rename_from, rename_to: Owner_Operand,
 	temp: [42]u8,
 	kind: u8,
 	length, total, attempts: int,
@@ -1312,6 +1312,10 @@ owner_put_write :: proc(cur: ^link.Cursor, site: u16, w: ^Owner_Write) {
 	owner_put_call(cur, site+4, w.closed)
 	owner_put_call(cur, site+5, w.destination)
 	owner_put_call(cur, site+6, w.moved)
+	if w.moved.entry != 0 {
+		owner_put_operand(cur, w.rename_from)
+		owner_put_operand(cur, w.rename_to)
+	}
 	owner_put_call(cur, site+7, w.dir_sync.sync)
 	link.put_be(cur, w.dir_sync.sync_attempts)
 	owner_put_retirement(cur, site+8, &w.cleanup)

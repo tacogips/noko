@@ -252,7 +252,7 @@ Native_Removal :: struct {
 @(private)
 Native_Write :: struct {
 	site: Native_Site,
-	arg: Native_Operand,
+	arg, from, to: Native_Operand,
 	temp: [42]u8,
 	kind: u8,
 	fd, total, attempts: i64,
@@ -509,6 +509,10 @@ native_write :: proc(c: ^link.Cursor, order: ^Native_Order, code: u16, name: str
 	w.close = native_call(c, order, code+4, .Flag)
 	w.destination = native_call(c, order, code+5, .Number)
 	w.moved = native_call(c, order, code+6, .Flag)
+	if w.moved.site != {} {
+		w.from, w.to = native_operand(c), native_operand(c)
+		if w.from.dir != w.arg.dir || w.from.name != w.temp || w.to != w.arg {c.bad = true}
+	}
 	w.dir_sync = native_call(c, order, code+7, .Flag)
 	w.dir_attempts = link.get_be(c, u32)
 	w.cleanup = native_removal(c, order, code+8, string(w.temp[:41]))
