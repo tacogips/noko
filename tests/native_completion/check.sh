@@ -42,3 +42,13 @@ python3 -B tests/attempt_watch/native.py "$cli" "$out/watch" "$run/watch" --clos
 odin build tests/catalog_lifecycle/native_work -vet -vet-nil-deref -vet-atomic-access -vet-uninitialized -o:"$check_tool" -define:NOKO_CATALOG_DURABILITY_PROBE=true -out:"$out/work/driver"
 odin build odin/cmd/noko -vet -vet-packages:main,catalog,taskcommand,workhost -o:"$check_tool" -define:NOKO_CATALOG_DURABILITY_PROBE=true -out:"$out/work/noko"
 python3 -B tests/catalog_lifecycle/native_work.py "$cli" "$out/work/noko" "$out/work/driver" "$out/work/evidence"
+
+# Bind the actual executable under test to the Settings host. The normal
+# Settings tests have no CLI dependency and do not register this journey.
+odin build odin/appscreens/settings -build-mode:test -vet -vet-uninitialized -vet-nil-deref -vet-atomic-access -o:"$check_tool" -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_LOG_STATE_CHANGES=true -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true "-define:NOKO_NATIVE_CONNECTIONS_TEST_CLI=$cli" -out:"$out/settings"
+python3 -B tests/native_tests.py "$out/settings" 1 settings_screen.native_connections_mounted_journey
+
+# Only the fixture host may stop at persistence barriers. The first argument
+# remains the unmodified CLI for registration, grant refusal and recovery.
+odin build tests/catalogparity/gmail_native -vet -vet-nil-deref -vet-atomic-access -vet-uninitialized -o:"$check_tool" -define:RUNHOST_DRIVER=true -out:"$out/mail-host"
+python3 -B tests/catalogparity/gmail_workflow.py --noko "$cli" --native "$out/mail-host" --work "$run/mail"
