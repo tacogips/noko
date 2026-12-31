@@ -129,17 +129,17 @@ the private staging material.
 
 ### Maintainer validation for the Darwin list helper
 
-The reviewed host list is empty. Inspection availability and the locked
-admission check still need to consult the host qualification predicate in
-`service_child_profile_darwin.odin`. The renderer currently refuses to
-produce a launch profile on an unqualified host.
+The Darwin list helper is limited to native arm64 on build `26A425`.
+Inspection, locked admission and profile rendering check the build and
+architecture. Other hosts can inspect the binding, but cannot invoke
+the helper. A new OS build requires its own qualification.
 
 Record `/usr/bin/sw_vers -buildVersion` and `/usr/bin/uname -m` on each
 native validation host. Review the kernel's enumeration interfaces for that
 exact build and ABI, including legacy interfaces such as
 `getdirentriesattr`. A successful launch alone does not qualify a host.
 
-After wiring both host checks, use an isolated candidate build with only
+Use an isolated candidate build with only
 the candidate pair provisionally listed. Build the CLI and host tests with
 the pinned Odin compiler, then run the offline driver in a private scratch
 directory.
@@ -165,8 +165,13 @@ and observes zero wrapper starts and helper entries. For a candidate pair,
 the default driver requires the original shipped list, rejected-profile
 entry counts, and exact status items from the separate, digest-pinned
 directory probe. It also runs the identical probe bytes with `--fixed`,
-empty environment and EOF under the unconfined test harness. Each control
-must open root and return an entry for each enumeration interface.
-An unsupported interface, incomplete control or uncovered ABI operation
+empty environment and EOF under the unconfined test harness. Require a successful root open. The controls for
+`getdirentries`, `getdirentries64`, `getattrlistbulk` and ordinary
+directory iteration must each return at least one entry. The additional
+legacy `getdirentriesattr` control on this build and volume must return
+`ENOTSUP` outside the profile. Inside the profile, every enumeration
+probe, including the legacy call, must return a permission error.
+An unsupported operation never counts as a denial. The profile also
+denies `searchfs`. An incomplete control or uncovered ABI operation
 leaves the pair unqualified. Keep the commands, complete logs, exit
 statuses and reviewed commit with the qualification evidence.

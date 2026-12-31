@@ -16,6 +16,7 @@ foreign service_child_profile_libc {
 
 @(private = "file")
 SC_REVIEWED_HOSTS :: [?]struct {build: string, arch: type_of(ODIN_ARCH)}{
+	{"26A425", .arm64},
 	// Add a pair only after independent native offline evidence and ABI review.
 }
 
@@ -59,7 +60,7 @@ SC_PROFILE_HEAD :: "(version 1)\n(deny default)\n(deny process-fork)\n(deny netw
 // entire helper image, including enumeration through an already opened fd.
 @(private = "file")
 SC_DYLD_ROOT_RULES :: "(allow file-read-data file-test-existence (literal \"/\"))\n" +
-	"(deny syscall-unix (syscall-number SYS_getdirentries SYS_getdirentries64 SYS_getattrlistbulk))\n"
+	"(deny syscall-unix (syscall-number SYS_getdirentries SYS_getdirentries64 SYS_getdirentriesattr SYS_getattrlistbulk SYS_searchfs))\n"
 @(private)
 SC_PROFILE_MAX :: 32 * 1024
 

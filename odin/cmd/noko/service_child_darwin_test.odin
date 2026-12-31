@@ -47,7 +47,7 @@ service_child_profile_uses_literal_rules :: proc(t: ^testing.T) {
 (deny network*)
 (deny file-write*)
 (allow file-read-data file-test-existence (literal "/"))
-(deny syscall-unix (syscall-number SYS_getdirentries SYS_getdirentries64 SYS_getattrlistbulk))
+(deny syscall-unix (syscall-number SYS_getdirentries SYS_getdirentries64 SYS_getdirentriesattr SYS_getattrlistbulk SYS_searchfs))
 (allow process-exec (literal "/private/work/quoted\"\\directory/list"))
 (allow file-read* file-map-executable (literal "/private/work/quoted\"\\directory/list"))
 (allow file-read-metadata (literal "/"))

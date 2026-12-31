@@ -416,7 +416,8 @@ def confinement(d, cc, hosted, original, alternate, dyld):
 
 def dyld_items(outcome):
     return [f"directory-{outcome}", "env-empty", f"getattrlistbulk-{outcome}",
-            f"getdirentries-{outcome}", f"getdirentries64-{outcome}", f"readdir-{outcome}",
+            f"getdirentries-{outcome}", f"getdirentries64-{outcome}", "getdirentriesattr-unsupported" if outcome == "allowed" else f"getdirentriesattr-{outcome}",
+            f"readdir-{outcome}",
             "root-open", f"sibling-{outcome}", "stdin-eof"]
 
 

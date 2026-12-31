@@ -15,8 +15,8 @@ extern int legacy_getdirentries(int, char *, int, long *) __asm("_getdirentries"
 extern ssize_t __getdirentries64(int, char *, size_t, off_t *);
 extern char **environ;
 
-enum outcome { INVALID, CLOSE_FAILED, ALLOWED, DENIED };
-enum enumeration { LEGACY, WIDE, BULK };
+enum outcome { INVALID, CLOSE_FAILED, UNSUPPORTED, ALLOWED, DENIED };
+enum enumeration { LEGACY, WIDE, ATTR, BULK };
 
 static int
 permission_denied(int error)
@@ -54,6 +54,7 @@ check_enumeration(enum enumeration method)
     off_t wide_offset = 0;
     struct attrlist attrs = {.bitmapcount = ATTR_BIT_MAP_COUNT,
                             .commonattr = ATTR_CMN_NAME | ATTR_CMN_RETURNED_ATTRS};
+    unsigned int count = 0, base = 0, state = 0;
     ssize_t result;
     do {
         switch (method) {
@@ -62,6 +63,14 @@ check_enumeration(enum enumeration method)
             break;
         case WIDE:
             result = __getdirentries64(fd, buffer, sizeof(buffer), &wide_offset);
+            break;
+        case ATTR:
+            attrs.commonattr = ATTR_CMN_NAME;
+            count = 8;
+            result = getdirentriesattr(fd, &attrs, buffer, sizeof(buffer),
+                                       &count, &base, &state, 0);
+            if (result >= 0)
+                result = count > 0 ? 1 : 0;
             break;
         case BULK:
             result = getattrlistbulk(fd, &attrs, buffer, sizeof(buffer), 0);
@@ -74,6 +83,10 @@ check_enumeration(enum enumeration method)
     int error = errno;
     if (close(fd) != 0)
         return CLOSE_FAILED;
+    /* On the reviewed APFS volume this legacy call is unsupported. A
+       sandbox denial must still be EPERM or EACCES, never ENOTSUP. */
+    if (method == ATTR && result == -1 && error == ENOTSUP)
+        return UNSUPPORTED;
     if (result > 0)
         return ALLOWED;
     return result == -1 && permission_denied(error) ? DENIED : INVALID;
@@ -86,8 +99,14 @@ check_readdir(void)
     if (fd < 0)
         return INVALID;
     DIR *dir = fdopendir(fd);
-    if (dir == NULL)
-        return close(fd) == 0 ? INVALID : CLOSE_FAILED;
+    if (dir == NULL) {
+        // Darwin can begin iteration inside fdopendir. The independent
+        // open_data above must have succeeded. EOF is never a denial.
+        int error = errno;
+        if (close(fd) != 0)
+            return CLOSE_FAILED;
+        return permission_denied(error) ? DENIED : INVALID;
+    }
     struct dirent *entry;
     do {
         errno = 0;
@@ -106,6 +125,7 @@ static const char *
 label(enum outcome outcome)
 {
     switch (outcome) {
+    case UNSUPPORTED: return "unsupported";
     case ALLOWED: return "allowed";
     case DENIED: return "denied";
     case CLOSE_FAILED: return "close-failed";
@@ -136,18 +156,19 @@ main(int argc, char **argv)
     enum outcome bulk = check_enumeration(BULK);
     enum outcome legacy = check_enumeration(LEGACY);
     enum outcome wide = check_enumeration(WIDE);
+    enum outcome attr = check_enumeration(ATTR);
     enum outcome ordinary = check_readdir();
     enum outcome sibling = check_open(SYNTHETIC_SIBLING, 0);
     if (printf("\"items\":[\"directory-%s\",\"env-empty\",\"getattrlistbulk-%s\","
-               "\"getdirentries-%s\",\"getdirentries64-%s\",\"readdir-%s\","
+               "\"getdirentries-%s\",\"getdirentries64-%s\",\"getdirentriesattr-%s\",\"readdir-%s\","
                "\"root-%s\",\"sibling-%s\",\"stdin-eof\"]}\n",
                label(directory), label(bulk), label(legacy), label(wide),
-               label(ordinary), root == ALLOWED ? "open" : label(root), label(sibling)) < 0 ||
+               label(attr), label(ordinary), root == ALLOWED ? "open" : label(root), label(sibling)) < 0 ||
         fflush(stdout) != 0)
         return 2;
-    enum outcome checks[] = {directory, bulk, legacy, wide, ordinary, sibling};
+    enum outcome checks[] = {directory, bulk, legacy, wide, attr, ordinary, sibling};
     for (size_t i = 0; i < sizeof(checks) / sizeof(checks[0]); i++) {
-        if (checks[i] != ALLOWED && checks[i] != DENIED)
+        if (checks[i] != ALLOWED && checks[i] != DENIED && checks[i] != UNSUPPORTED)
             return 2;
     }
     return root == ALLOWED ? 0 : 2;
