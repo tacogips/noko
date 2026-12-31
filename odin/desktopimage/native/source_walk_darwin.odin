@@ -4,7 +4,6 @@ package imagenative
 import image ".."
 import dd "../../desktopdelivery"
 import local "../../desktopdelivery/local"
-import "core:slice"
 import "core:sys/posix"
 
 // Keep this owner at a fixed address. The host supplies the authenticated
@@ -168,111 +167,30 @@ source_walk_parent :: proc(o: ^Source_Copy_Owner, nodes: ^Source_Walk_Nodes, slo
 	return o._parent if slot == .Candidate else nodes[source_copy_parent_slot(slot)].fd
 }
 
-@(private = "file")
+@(private)
 source_walk_list :: proc(o: ^Source_Copy_Owner, nodes: ^Source_Walk_Nodes, parent: Source_Copy_Slot) -> Engine_Outcome {
 	return source_walk_list_impl(o, nodes, parent, false, nil)
 }
 
-@(private = "file")
+@(private)
 source_walk_edges :: proc(o: ^Source_Copy_Owner, nodes: ^Source_Walk_Nodes) -> dd.Error {
 	return source_walk_edges_impl(o, nodes, false, nil)
 }
 
 @(private = "file")
 source_walk_recheck :: proc(o: ^Source_Copy_Owner, nodes: ^Source_Walk_Nodes) -> Engine_Outcome {
-	if now := source_copy_current(o, .Forward); engine_bad(now) do return now
-	if err := source_walk_edges(o, nodes); err != .None do return source_copy_error(err)
-	if outer := source_copy_list(o, .Candidate, true); engine_bad(outer) do return outer
-	for slot in Source_Copy_Slot {
-		scope := source_copy_scope(o, slot)
-		ticket := source_copy_ticket(o, slot, scope)
-		pin := &o._nodes[slot].creation
-		got, fail := held_metadata_reobserve(nodes[slot].fd, scope, ticket, nil)
-		if fail != {} do return source_copy_error(fail.primary, fail.cleanup)
-		if err := held_metadata_compare(&got, scope, pin.identity.id, .Creation_Pin, pin, ticket, {}); err != .None {
-			return source_copy_error(err)
-		}
-		if scope.kind == .Directory {
-			if out := source_walk_list(o, nodes, slot); engine_bad(out) do return out
-		}
-	}
-	return source_copy_error(source_walk_edges(o, nodes))
+	return source_walk_recheck_impl(o, nodes, false, nil)
 }
 
 @(private = "file")
 source_walk_open_nodes :: proc(o: ^Source_Copy_Owner, nodes: ^Source_Walk_Nodes) -> Engine_Outcome {
-	for slot in Source_Copy_Slot {
-		if now := source_copy_current(o, .Forward); engine_bad(now) do return now
-		captured := &o._nodes[slot]
-		spec := held_tree_spec(source_copy_tree_slot(slot))
-		mode: u16 = 0o700 if slot < .App else spec.mode
-		id := captured.creation.identity.id
-		if !captured.owned || id.device != o._boundary.grant.parent.device || id == o._boundary.grant.parent {
-			return engine_refuse(.Identity)
-		}
-		for i in 0 ..< int(slot) {
-			if held_tree_identity(nodes[Source_Copy_Slot(i)].stat).id == id do return engine_refuse(.Identity)
-		}
-		err := held_tree_open_node(&nodes[slot], source_walk_parent(o, nodes, slot), source_copy_leaf(o, slot),
-		                          source_copy_kind(slot) == .Directory, mode, id, posix.geteuid(), held_tree_limit(spec.kind))
-		if err != .None do return source_copy_error(err)
-		if !held_tree_stable(nodes[slot].stat, captured.stat) ||
-		   held_tree_identity(nodes[slot].stat) != captured.creation.identity {
-			return engine_refuse(.Identity)
-		}
-	}
-	return source_walk_recheck(o, nodes)
+	return source_walk_open_nodes_impl(o, nodes, false, nil)
 }
 
 @(private = "file")
 source_walk_measure :: proc(o: ^Source_Walk_Owner, nodes: ^Source_Walk_Nodes,
                             result: ^Engine_Stage_Copy) -> Engine_Outcome {
-	result.root = held_tree_identity(nodes[.App].stat).id
-	for slot in Source_Copy_Slot {
-		if slot <= .App do continue
-		index := int(slot) - int(Source_Copy_Slot.App) - 1
-		spec := held_tree_spec(source_copy_tree_slot(slot))
-		node := &nodes[slot]
-		member := dd.Member{name = spec.path, role = spec.role, mode = transmute(u16)node.stat.st_mode & 0o777}
-		#partial switch spec.kind {
-		case .Directory: member.kind = .Directory
-		case .Plist: member.kind = .Plist
-		case .Icon: member.kind = .Icon
-		case .Executable: member.kind = .Executable
-		case: return engine_refuse(.Membership)
-		}
-		if member.kind != .Directory {
-			if out := source_walk_recheck(&o._copy, nodes); engine_bad(out) do return out
-			request := source_copy_file_request(&o._copy, slot)
-			if pin, full := request.expected.(Held_File_Pin); !full || pin.id == {} {
-				return engine_refuse(.Pin)
-			}
-			failure: Held_File_Failure
-			got, err := observe_held_file(source_walk_parent(&o._copy, nodes, slot), node.fd, request,
-			                             o._read._allocator, &failure)
-			if err == .Cleanup do return source_copy_error(source_copy_file_error(failure.primary), .IO)
-			if err != .None do return source_copy_error(source_copy_file_error(err))
-			o._files[slot] = got
-			got = {}
-			if out := source_walk_recheck(&o._copy, nodes); engine_bad(out) do return out
-			observed := &o._files[slot]
-			member.length, member.digest = observed.pin.content.length, observed.pin.content.digest
-			bytes := observed.bytes
-			original := o._second.files[index]
-			if len(bytes) != len(original) do return engine_refuse(.Stale)
-			for at := 0; at < len(bytes); {
-				if now := source_copy_current(&o._copy, .Forward); engine_bad(now) do return now
-				end := at + min(SOURCE_COPY_COMPARE_CHUNK, len(bytes) - at)
-				if !slice.equal(bytes[at:end], original[at:end]) do return engine_refuse(.Stale)
-				at = end
-			}
-			if member.kind == .Executable && !local.release_valid_image(bytes) do return engine_refuse(.Image)
-			result.files[index] = bytes
-		}
-		if member != o._read._stage.members[index] do return engine_refuse(.Stale)
-		result.members[index] = member
-	}
-	return source_walk_recheck(&o._copy, nodes)
+	return source_walk_measure_impl(o, nodes, &o._files, result, false, nil)
 }
 
 source_walk_stage_copy :: proc(data: rawptr, b: Engine_Boundary) -> (Engine_Stage_Copy, Engine_Outcome) {
