@@ -338,6 +338,18 @@ def activity_cases(f):
         ui.choose("Run 9")
         ui.shows("Journal and dependencies unavailable")
         ui.quit()
+    frozen = f.home / APP / "runs/1/h-0000000000000001/source"
+    hidden = frozen.with_name("source-away")
+    frozen.rename(hidden)
+    try:
+        with f.session("missing frozen graph does not fall through to current catalog") as ui:
+            ui.open_pane(1, "Activity")
+            ui.choose("HOME run steps")
+            ui.choose("Run 1")
+            ui.shows("Frozen plan unavailable; dependencies unavailable")
+            ui.quit()
+    finally:
+        hidden.rename(frozen)
     receipt = f.home / APP / "runs/1/h-0000000000000001/receipt"
     assert receipt.is_file()
     put(receipt, SENTINEL)

@@ -229,7 +229,10 @@ public_confirm :: proc(
 	defer session_check_release(&check.read)
 
 	n, sr := read_private_file(host, "source", source, 0, device)
-	if sr != .None || n == 0 {return false}
+	if sr != .None || n == 0 {
+		if inspection != nil && sr == .Missing {inspection.plan_absent = true}
+		return false
+	}
 	sfd, sfr := session_open_file(host, "source", device, source[:n])
 	if sfr != .None {return false}
 	defer close_fd(sfd)

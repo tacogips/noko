@@ -22,6 +22,7 @@ Inspection_Projection :: struct {
 	run: ^Public_Session, // borrowed through the sink
 	origin: rs.Identity,
 	model: bool,
+	plan_absent: bool,
 	trace: ^trace.Trace,
 	events: [INSPECTION_EVENTS]Inspection_Event,
 	event_count, event_next: int,
@@ -50,27 +51,29 @@ inspection_observe :: proc(user: rawptr, revision: u64, digest: st.Digest, recor
 	v.event_count = min(INSPECTION_EVENTS, v.event_count + 1)
 }
 
+Inspection_Read :: enum u8 {Failed, Confirmed, Plan_Absent}
+
 // Names, journal records and plan stay borrowed through the sink. No action
-// may be taken on a read that returns false, even if its sink ran.
-run_inspection :: proc(root: string, id: u64, a: mem.Allocator, use: Run_Inspection_Sink, user: rawptr) -> bool {
-	if use == nil || id == 0 {return false}
+// may be taken on a read that does not return Confirmed, even if its sink ran.
+run_inspection :: proc(root: string, id: u64, a: mem.Allocator, use: Run_Inspection_Sink, user: rawptr) -> Inspection_Read {
+	if use == nil || id == 0 {return .Failed}
 	root_fd, device, inode, why := walk_root(root)
-	if why != .None {return false}
-	ok := inspect_run_pinned(root_fd, device, inode, root, id, a, use, user)
-	return (posix.close(posix.FD(root_fd)) == .OK) && ok
+	if why != .None {return .Failed}
+	result := inspect_run_pinned(root_fd, device, inode, root, id, a, use, user)
+	return result if posix.close(posix.FD(root_fd)) == .OK else .Failed
 }
 
 @(private)
-inspect_run_pinned :: proc(root_fd: i32, device, inode: u64, root: string, id: u64, a: mem.Allocator, use: Run_Inspection_Sink, user: rawptr) -> bool {
-	if !st.descriptor_is_local(root_fd) {return false}
+inspect_run_pinned :: proc(root_fd: i32, device, inode: u64, root: string, id: u64, a: mem.Allocator, use: Run_Inspection_Sink, user: rawptr) -> Inspection_Read {
+	if !st.descriptor_is_local(root_fd) {return .Failed}
 	source, err := make([]u8, fr.MAX_INPUT_BYTES, a)
-	if err != nil {return false}
+	if err != nil {return .Failed}
 	defer {
 		mem.zero_explicit(raw_data(source), len(source))
 		delete(source, a)
 	}
 	fold, ferr := new(trace.Trace, a)
-	if ferr != nil {return false}
+	if ferr != nil {return .Failed}
 	defer {
 		mem.zero_explicit(fold, size_of(trace.Trace))
 		free(fold, a)
@@ -79,7 +82,9 @@ inspect_run_pinned :: proc(root_fd: i32, device, inode: u64, root: string, id: u
 	view := Inspection_Projection{run = &run, trace = fold}
 	ok := public_confirm(root_fd, device, root, id, source, a, &run, &view, use, user)
 	if ok {public_session_release(&run)}
-	return ok && public_root_unchanged(root, device, inode)
+	if !public_root_unchanged(root, device, inode) {return .Failed}
+	if ok {return .Confirmed}
+	return .Plan_Absent if view.plan_absent else .Failed
 }
 
 inspection_step_count :: proc(view: ^Inspection_Projection) -> int {

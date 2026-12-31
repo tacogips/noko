@@ -96,12 +96,14 @@ Inspect_Lease_View :: struct {
 	page: ^tui.Inspect_Page,
 	stop: tui.Inspect_Stop,
 	detail: bool,
+	last: wc.Delegation_Inspect_Row,
 }
 
 @(private)
 inspect_lease_row :: proc(user: rawptr, row: wc.Delegation_Inspect_Row) -> bool {
 	v := (^Inspect_Lease_View)(user)
 	if tui.inspect_stopped(v.stop) {return false}
+	v.last = row
 	stored_name := row.name
 	name := wb.name_string(&stored_name)
 	if v.detail {
@@ -122,7 +124,7 @@ inspect_board_drones :: proc(ctx: ^Inspect_Context, stamp: tc.Inspect_Stamp, sto
 	topic, have_topic := wb.topic_make(ctx.cfg.topic)
 	if !valid || !have_topic {return .Refused}
 	key := stamp.subject
-	v := Inspect_Lease_View{page, stop, key.kind == .Board_Drone}
+	v := Inspect_Lease_View{page = page, stop = stop, detail = key.kind == .Board_Drone}
 	req := wc.Delegation_Inspection{user = &v, emit = inspect_lease_row}
 	if v.detail {
 		name, ok := wb.name_make(tc.inspect_id(&key))
@@ -133,13 +135,22 @@ inspect_board_drones :: proc(ctx: ^Inspect_Context, stamp: tc.Inspect_Stamp, sto
 			attempt = key.identity[4], epoch = key.identity[5]}
 		tui.inspect_add(page, "Explicit board drone")
 	}
-	switch wc.inspect_delegation(ctx.cfg.board, ctx.cfg.topics, bot, topic, &req) {
-	case .Ready: return .Ready
+	status := wc.inspect_delegation(ctx.cfg.board, ctx.cfg.topics, bot, topic, &req)
+	switch status {
+	case .Ready, .Truncated:
+		if v.last.task != 0 {
+			if tui.inspect_stopped(stop) {return .Refused}
+			board, board_error := lc.pin_dir(ctx.cfg.board)
+			topics, topics_error := lc.pin_dir(ctx.cfg.topics)
+			if board_error != .None || topics_error != .None ||
+				board.device != v.last.device || board.inode != v.last.inode ||
+				topics.device != v.last.topic_device || topics.inode != v.last.topic_inode {return .Removed}
+		}
+		return .Truncated if status == .Truncated else .Ready
 	case .Busy: return .Busy
 	case .Stale: return .Removed
 	case .Failed: return .Failed
 	case .Refused: return .Refused
-	case .Truncated: return .Truncated
 	}
 	return .Failed
 }
@@ -290,7 +301,13 @@ inspect_run :: proc(ctx: ^Inspect_Context, stamp: tc.Inspect_Stamp, stop: tui.In
 		return .Ready
 	}
 	v := Inspect_Run_View{page = page, stop = stop, selection = key}
-	if !host.run_inspection(root, id, context.allocator, inspect_run_rows, &v) {
+	switch host.run_inspection(root, id, context.allocator, inspect_run_rows, &v) {
+	case .Confirmed:
+	case .Plan_Absent:
+		if key.kind == .Run_Step {return .Removed}
+		tui.inspect_add(page, "Frozen plan unavailable; dependencies unavailable")
+		return .Ready
+	case .Failed:
 		return .Removed if v.removed else .Refused
 	}
 	if v.model && !host.model_inspect_read(root, id, context.allocator, inspect_run_model, &v) {return .Refused}
