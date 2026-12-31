@@ -15,16 +15,20 @@ resend_at :: proc "contextless" (index: int) -> (Entry, bool) {
 	switch row.role {
 	case .Reader:
 		if row.kind == .Download {
+			effect += {.Writes_Store}
 			detail = "reads attachment metadata, streams anonymous bytes and publishes one exclusively created file"
 			condition = "current Resend reader with exact download and metadata grants, pinned origin and exact local create grant"
 		}
 	case .Writer:
-		effect += {.Writes_Store}
+		effect += {.Reads_Local, .Writes_Store}
 		detail = "stores an approval and sends at most one confirmed request"
-		condition = "current Resend writer account, exact operation and local read grants, and paid approval for send and batch"
+		condition = "current Resend writer account, exact operation and local read grants, and explicit paid-send approval"
+		if row.kind == .Update {
+			condition = "current Resend writer account, exact operation and local read grants, and a distinct state reader with emails.get"
+		}
 		limit = "300-second approval, 100 emails and 50 recipients per email maximum"
 	case .Verifier:
-		effect = {.Reads_Store, .Writes_Store}
+		effect = {.Reads_Local, .Reads_Store, .Writes_Store}
 		detail = "verifies a local signed delivery and records its event ID"
 		condition = "current Resend verifier account, exact verify operation and local header and body read grants"
 		limit = "64 KiB headers, 8 MiB body and 300-second clock skew"
@@ -33,7 +37,7 @@ resend_at :: proc "contextless" (index: int) -> (Entry, bool) {
 	return {
 		op = .Connector, id = row.qualified, group = .Connector, label = row.help, syntax = row.syntax,
 		example = resend_examples[row.id], effect = effect, effect_in = detail, grant = .Connector_Operation,
-		grant_text = row.name, condition = condition, offline = "noko connector resend --help",
+		grant_text = row.name, condition = condition, offline = "noko connector resend --help --operations",
 		limit = limit, result = .Json,
 	}, true
 }

@@ -46,15 +46,25 @@ documentocr_at :: proc "contextless" (index: int) -> (Entry, bool) {
 	if row.id == .Invalid {return {}, false}
 	display := ocr_display[row.id]
 	condition := "Dedicated bound Document OCR reader with an exact operation and version policy"
-	if row.role == .Writer {condition = "Dedicated bound Document OCR writer, explicit paid approval and one confirmed intent"}
-	if row.role == .Deleter {condition = "Dedicated bound Document OCR deleter and the entire confirmed revision set"}
+	if row.role == .Writer {condition = "Dedicated bound Document OCR writer, exact operation and version policy, explicit paid approval and one confirmed intent"}
+	if row.role == .Deleter {condition = "Dedicated bound Document OCR deleter, exact operation and version policy, and the entire confirmed revision set"}
+	effect: Effects = {.Reads_Store, .Writes_Store, .Network}
+	detail := "checks private policy, may save a refreshed credential and sends a bounded Google read"
+	if row.role != .Reader {detail = "checks private policy and sends at most one confirmed Google change"}
+	if row.id == .Process || row.id == .Version_Process {
+		effect += {.Reads_Local}
+		condition = "Dedicated bound Document OCR writer, exact operation, version, file and MIME policy, and one paid confirmed intent"
+	}
+	if spec.is_batch(row.id) {
+		condition = "Dedicated bound Document OCR writer, distinct OCR and Storage readers, exact grants, and one paid confirmed intent"
+	}
 	return {
 		op = .Connector, id = display.id, group = .Connector,
 		label = display.label, syntax = display.command, example = display.example,
-		effect = {.Reads_Store, .Writes_Store, .Network},
-		effect_in = "checks the private policy and may send a bounded Google request",
+		effect = effect,
+		effect_in = detail,
 		grant = .Connector_Operation, grant_text = row.operation, condition = condition,
-		offline = OCR_COMMAND + "--help", limit = "16 MiB output; 300-second effect approval",
+		offline = OCR_COMMAND + "--help --operations", limit = "16 MiB output; 300-second effect approval",
 		result = .Json,
 	}, true
 }

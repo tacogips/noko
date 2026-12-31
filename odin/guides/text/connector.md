@@ -1,6 +1,6 @@
 # noko connector
 
-Use local connectors or opt into Google Service. The local host is read-only and offline. It serves
+Use local connectors or opt into a service connector. The local host is read-only and offline. It serves
 the document detect and convert operations and PDF info. Results are untrusted data.
 
 ## Commands
@@ -95,3 +95,25 @@ document CLI with the activated connector form. The comparison shows the shipped
 and the required private-directory grant. The installed invocation still requires its own
 activation for the store ID, release pin, generation, exact file digest, byte caps and expiry.
 The comparison opens no installation and conveys no directory access.
+
+## Wrike, Resend and Google Document OCR
+
+On macOS, list the executable operations with offline help. Each entry shows the
+canonical grant, an example, the effect and required account authority.
+
+```sh
+noko connector wrike --help --operations
+noko connector resend --help --operations
+noko connector google-document-ocr --help --operations
+noko connector wrike tasks.get --help --operation
+noko connector resend emails.send --help --operation
+noko connector google-document-ocr projects.locations.processors.process --help --operation
+```
+
+Use the exact operation suffix shown in the list for operation help. For a
+saved workflow, use `FAMILY.OP` in the node's `native.op` and register the
+definition with `noko workflow register FILE --output json`. Get the snapshot
+with `noko workflow catalog show ID`. Launch authority is supplied separately
+with the exact `--connector-grant FAMILY.OP@ACCOUNT` and the reviewed rights
+for that operation. See `docs/connectors/service-workflow-discovery.md` for
+example definitions and catalog commands.

@@ -66,7 +66,9 @@ register_gmail_connector_cli :: proc "contextless" () {
 connector_family_help :: proc(args: []string) -> (int, bool) {
 	if len(args) == 0 || connector_cli_invalid {return 0, false}
 	for family in connector_cli_families[:connector_cli_count] {
-		if args[0] == family.id {return family.help(args)}
+		if args[0] != family.id {continue}
+		if code, handled := connector_service_help(args); handled {return code, true}
+		return family.help(args)
 	}
 	return 0, false
 }

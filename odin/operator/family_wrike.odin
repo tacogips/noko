@@ -53,7 +53,22 @@ SYNOPSIS := [?]string{
 	PREFIX + "folders.create --account NAME --grant folders.create --parent-folder-id ID --title TITLE --plan",
 	PREFIX + "folders.update --account NAME --grant folders.update --folder-id ID --title TITLE --plan",
 	PREFIX + "groups.delete --account NAME --grant groups.delete --group-id ID --confirm-group-id ID --plan",
+}
 
+@(private = "file", rodata)
+EXAMPLES := [WRIKE_COUNT]string{
+	PREFIX + "tasks.list --account reader --grant tasks.list --folder-id F",
+	PREFIX + "tasks.get --account reader --grant tasks.get --id T --select id",
+	PREFIX + "folders.list --account reader --grant folders.list --folder-id F",
+	PREFIX + "folders.get --account reader --grant folders.get --id F --select id",
+	PREFIX + "attachments.list --account reader --grant attachments.list --task-id T",
+	PREFIX + "attachments.get --account reader --grant attachments.get --id A --select id",
+	PREFIX + "attachments.download --account reader --grant attachments.download --id A --destination /private/attachment.bin --sink-grant /private/attachment.bin",
+	PREFIX + "tasks.create --account writer --grant tasks.create --folder-id F --title Example --plan",
+	PREFIX + "tasks.update --account writer --grant tasks.update --task-id T --title Example --plan",
+	PREFIX + "folders.create --account writer --grant folders.create --parent-folder-id F --title Example --plan",
+	PREFIX + "folders.update --account writer --grant folders.update --folder-id F --title Example --plan",
+	PREFIX + "groups.delete --account admin --grant groups.delete --group-id G --confirm-group-id G --plan",
 }
 
 @(private)
@@ -62,20 +77,23 @@ wrike_at :: proc "contextless" (index: int) -> (Entry, bool) {
 	row := spec.get(spec.ID(index + 1))
 	if row.name != OPS[index] {return {}, false}
 	condition := "current Wrike reader profile and exact named grant"
-	effect := "reads the bound credential and returns selected fields"
-	if row.id == .Attachments_Download {effect = "streams one attachment to an explicitly granted private file"}
+	effect := "reads the bound credential, may save a refresh and returns selected fields"
+	if row.id == .Attachments_Download {
+		condition = "current Wrike reader profile, exact named grant and exact private sink grant"
+		effect = "streams one attachment to an explicitly granted private file"
+	}
 	if row.role == .Writer {
 		condition = "current Wrike writer profile, exact named grant and confirmed intent"
 		effect = "sends at most one confirmed task or folder change"
 	}
 	if row.role == .Admin {
-		condition = "current Wrike admin profile, named group and confirmed deletion intent"
+		condition = "current Wrike admin profile, exact named grant, named group and confirmed deletion intent"
 		effect = "sends at most one confirmed group removal"
 	}
 	return {
 		op = .Connector, id = IDS[index], group = .Connector, label = row.name,
-		syntax = SYNOPSIS[index], example = SYNOPSIS[index], effect = {.Reads_Store, .Writes_Store, .Network},
+		syntax = SYNOPSIS[index], example = EXAMPLES[index], effect = {.Reads_Store, .Writes_Store, .Network},
 		effect_in = effect, grant = .Connector_Operation, grant_text = row.name, condition = condition,
-		offline = PREFIX + "--help", limit = "120 seconds, 10 pages, 16 MiB, 300-second intent", result = .Json,
+		offline = PREFIX + "--help --operations", limit = "120 seconds, 10 pages, 16 MiB, 300-second intent", result = .Json,
 	}, true
 }
