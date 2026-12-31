@@ -3,22 +3,30 @@ import contextlib
 import json
 from pathlib import Path
 import tempfile
+import os
+import tomllib
+from concurrent.futures import ThreadPoolExecutor
 import unittest
 from unittest.mock import patch
 
 import completion_gate
 import formal
+import formal_evidence as evidence
+import formal_group
+import run_checks
 
 
 class EvidenceTests(unittest.TestCase):
     def setUp(self):
         work = tempfile.TemporaryDirectory()
         self.addCleanup(work.cleanup)
-        self.root = Path(work.name)
+        self.root = Path(work.name).resolve()
         self.calls = []
         self.key = lambda: ("abc", {"seconds": 180})
         self.statuses = [0]
         self.trace = None
+        self.search = None
+        self.enterContext(patch.dict(os.environ, ODIN_CHECK_RELEASE="", RAVEN_VERIFY_FRESH="", CI="", GITHUB_ACTIONS=""))
         def run(command, limit, log):
             log.write_text("result")
             if self.trace:
@@ -33,17 +41,20 @@ class EvidenceTests(unittest.TestCase):
         command = ["quint", "test"]
         if self.trace:
             command += ["--out-itf", str(self.trace)]
-        return formal.execute(self.root, self.key, command, 180, traces=self.trace)
+        return formal.execute(self.root, self.key, command, 180, traces=self.trace, search=self.search)
+
+    def pass_attempt(self):
+        return evidence.origin(self.root / "abc.json", self.root)[0]
 
     def test_pass_and_log_integrity(self):
         self.assertEqual(self.invoke(), 0)
         self.assertEqual(self.invoke(), 0)
-        row = json.loads((self.root / "abc.json").read_text())
-        Path(row["log"]).write_text("changed")
+        row = self.pass_attempt()
+        Path(row["streams"]["stdout"]["path"]).write_text("changed")
         self.statuses = [1, 0]
         self.assertEqual(self.invoke(), 1)
         self.assertEqual(self.invoke(), 0)
-        self.assertEqual(self.calls, [False] * 3)
+        self.assertEqual(self.statuses, [])
 
     def test_restore_traces(self):
         self.trace = self.root / "{test}.itf.json"
@@ -52,19 +63,25 @@ class EvidenceTests(unittest.TestCase):
         target.unlink()
         self.assertEqual(self.invoke(), 0)
         self.assertEqual(target.read_text(), "trace")
-        self.assertEqual(self.calls, [False])
+        self.assertEqual(self.statuses, [])
 
     def test_timeout_is_not_a_pass_or_retried(self):
+        self.search = "fixed"
         self.statuses = [124]
         self.assertEqual(self.invoke(), 124)
-        self.assertEqual(self.invoke(), 124)
-        self.assertEqual(json.loads((self.root / "abc.json").read_text())["result"], "no verdict")
+        self.key = lambda: ("changed-wrapper", {"seconds": 180})
+        with patch.dict(os.environ, RAVEN_VERIFY_FRESH="1"):
+            self.assertEqual(self.invoke(), 124)
+        self.assertEqual(evidence.read(self.root / "search-fixed.json")["exit"], 124)
 
     def test_kill_exactly_one_exclusive_retry(self):
+        self.search = "fixed"
         self.statuses = [-9, 137]
         self.assertEqual(self.invoke(), 137)
-        self.assertEqual(self.invoke(), 137)
         self.assertEqual(self.calls, [False, True])
+        self.key = lambda: ("changed-wrapper", {"seconds": 180})
+        self.assertEqual(self.invoke(), 137)
+        self.assertEqual(self.statuses, [])
 
     def test_changed_during_run(self):
         keys = iter(["abc", "abc", "changed"])
@@ -82,6 +99,46 @@ class EvidenceTests(unittest.TestCase):
             before = key()
             c.write_text("second")
             self.assertEqual(len({before, key(), key("other"), key(rev="new"), key(seconds=181)}), 5)
+
+    def test_interrupted_retry_stays_open(self):
+        self.search = "fixed"
+        evidence.write(self.root / "search-fixed.json", {"state": "running", "retry": True})
+        with self.assertRaisesRegex(ValueError, "interrupted"):
+            self.invoke()
+        self.assertEqual(self.statuses, [0])
+
+    def test_wrong_violation_does_not_publish(self):
+        self.assertEqual(formal.execute(self.root, self.key, ["verify"], 180, search="fixed",
+                                        expected=lambda log: formal.verdict(log, "refute", ["safe"])), 1)
+        self.assertFalse((self.root / "abc.json").exists())
+
+    def test_readiness_failure_does_not_start_search(self):
+        def not_ready():
+            raise ValueError("not ready")
+        with self.assertRaisesRegex(ValueError, "not ready"):
+            formal.execute(self.root, self.key, ["verify"], 180, search="fixed", prerequisite=not_ready)
+        self.assertFalse((self.root / "search-fixed.json").exists())
+        self.assertEqual(self.statuses, [0])
+
+    def test_refutation_named_contract_and_default_seed(self):
+        log = self.root / "test.log"
+        log.write_text("violated safe2: Rust, seed 42\n")
+        self.assertFalse(formal.verdict(log, "refute", ["safe"]))
+        self.assertTrue(formal.verdict(log, "refute", ["safe2"]))
+        first = formal.search_arguments("refute", ["safe"])
+        self.assertEqual(first, formal.search_arguments("refute", ["safe", "--seed=42"]))
+        self.assertNotEqual(first, formal.search_arguments("refute", ["safe", "--seed=12345"]))
+
+    def test_corrupt_trace_bundle_reruns_original_producer(self):
+        self.trace = self.root / "{test}.itf.json"
+        target = self.root / "sample.itf.json"
+        self.assertEqual(self.invoke(), 0)
+        target.unlink()
+        Path(self.pass_attempt()["products"][0]["path"]).write_text("truncated")
+        self.statuses = [0]
+        self.assertEqual(self.invoke(), 0)
+        self.assertEqual(self.statuses, [])
+        self.assertEqual(target.read_text(), "trace")
 
     def test_final_nomination(self):
         plan = dict(commit="head", readyForFinal=True, complete=False, slices=[], gaps=[])
@@ -111,3 +168,221 @@ class EvidenceTests(unittest.TestCase):
                 formal.selected_raven()
             link = "merged"
             self.assertEqual(formal.selected_raven()[1], formal.ROOT / "vendor/raven")
+
+
+class GroupTests(unittest.TestCase):
+    alpha = "proof Alpha.lean"
+    beta = "proof Beta.lean"
+    common = "definitions Common.lean"
+    one = "model M.qnt (simulate 10x2)"
+    two = "model M.qnt (simulate 20x2)"
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        self.store = self.root / "evidence"
+        self.raven = self.root / "tools/raven"
+        self.raven.parent.mkdir()
+        self.raven.write_bytes(b"fixture executable")
+        (self.root / "home").mkdir()
+        (self.root / "tmp").mkdir()
+        self.config = {"version": 1}
+        self.save_config()
+        (self.root / "Alpha.lean").write_text("import Common\ntheorem a : True := trivial\n")
+        (self.root / "Beta.lean").write_text("theorem b : True := trivial\n")
+        (self.root / "Common.lean").write_text("def sample := 1\n")
+        (self.root / "M.qnt").write_text("module M {}\n")
+        self.groups = {"alpha": (("proof", "Alpha.lean"),), "beta": (("proof", "Beta.lean"),),
+                       "both": (("proof", "Alpha.lean"), ("proof", "Beta.lean")), "test": (".",),
+                       "model": (("model", "M.qnt"), ("proof", "Alpha.lean"))}
+        self.script = []
+        self.calls = []
+        self.budgets = []
+        environment = dict(HOME=str(self.root / "home"), QUINT_HOME=str(self.root / "home/.quint"),
+                           PATH=str(self.raven.parent), NOKO_FORMAL_CACHE=str(self.store),
+                           NOKO_CHECK_SLOTS=str(self.root / "slots"), TMPDIR=str(self.root / "tmp"),
+                           TMP=str(self.root / "tmp"), TEMP=str(self.root / "tmp"), ODIN_CHECK_RELEASE="",
+                           RAVEN_VERIFY_FRESH="", CI="", GITHUB_ACTIONS="")
+        self.enterContext(patch.dict(os.environ, environment, clear=True))
+        self.enterContext(patch.object(formal, "ROOT", self.root))
+        self.enterContext(patch.object(formal, "selected_raven", lambda: (self.raven, self.root)))
+        self.enterContext(patch.object(formal, "git", lambda *_: "fixture revision"))
+        self.enterContext(patch.object(formal, "budget", lambda alone:
+                                      contextlib.nullcontext(self.budgets.append(alone))))
+        self.enterContext(patch.object(formal, "run", self.run_recording))
+        self.enterContext(patch.object(formal_group, "show", lambda _: None))
+
+    def save_config(self):
+        (self.root / "raven.json").write_text(json.dumps(self.config))
+
+    def run_recording(self, command, seconds, log, **settings):
+        expected, status, result, action = self.script.pop(0)
+        self.assertEqual(command, [str(self.raven), "verify", *expected])
+        self.assertIsNone(seconds)
+        self.assertEqual(settings, dict(cwd=self.root, separate=True))
+        log.write_text(result)
+        log.with_name("stderr.log").write_text("")
+        self.calls.append(expected)
+        if action:
+            action()
+        return status
+
+    def listing(self, operands, parts, *, hits=(), extra=(), unresolved=0):
+        lines = []
+        for part in parts:
+            kind, label = part.split(" ", 1)
+            lines.append(f"{kind:12} {label}" + (" [reuse]" if part in hits else ""))
+        lines += list(extra)
+        lines.append(f"raven verify: {len(parts)} parts, 0 skipped, {unresolved} unresolved")
+        self.script.append((["--list", *operands], bool(unresolved), "\n".join(lines) + "\n", None))
+
+    def execution(self, operands, parts, *, fresh=False, hits=(), count=None, status=0, action=None):
+        lines = [("reused " + label if label in hits else "ok " + label + " (0.1 s)") for label in parts]
+        lines.append(f"raven verify: {len(parts)} passed, 0 failed, 0 blocked, 0 unresolved, 0 skipped")
+        if hits or count is not None:
+            reused = len(hits) if count is None else count
+            lines.append(f"raven verify: {len(parts) - reused} ran, {reused} reused")
+        flags = ["--fresh"] if fresh else []
+        self.script.append(([*flags, "--jobs", "1", *operands], status, "\n".join(lines) + "\n", action))
+
+    def invoke(self, gate):
+        return formal_group.dispatch(formal, gate, self.groups)
+
+    def test_scoped_pass_then_warm_project_reuses_executed_origin(self):
+        self.listing(["Alpha.lean"], [self.alpha, self.common])
+        self.execution(["Alpha.lean"], [self.alpha, self.common])
+        self.assertEqual(self.invoke("alpha"), 0)
+        parts = [self.alpha, self.common]
+        self.listing(["."], parts, hits=parts)
+        self.execution(["."], parts, hits=parts)
+        self.assertEqual(self.invoke("test"), 0)
+        self.assertEqual(self.budgets, [False, False])
+        self.assertEqual(self.script, [])
+
+    def test_lost_origin_repairs_path_with_every_variant_and_dependency(self):
+        variants = [self.one, self.two]
+        parts = [*variants, self.alpha, self.common]
+        self.config["models"] = {"M.qnt": [{"samples": 10}, {"samples": 20}]}
+        self.save_config()
+        self.listing(["."], parts)
+        self.execution(["."], parts)
+        self.assertEqual(self.invoke("test"), 0)
+        origin = next(self.store.glob("group.*/run/stdout.log"))
+        # A separate cold origin, if any, can remain valid after corruption of
+        # the model-only attempt. Here recreate the proof origin in its scope.
+        origin.write_text("truncated")
+        self.listing(["Alpha.lean"], [self.alpha, self.common])
+        self.execution(["Alpha.lean"], [self.alpha, self.common])
+        self.assertEqual(self.invoke("alpha"), 0)
+        self.listing(["."], parts, hits=parts)
+        self.listing(["M.qnt"], variants)
+        self.execution(["M.qnt"], variants, fresh=True)
+        self.listing(["."], parts, hits=parts)
+        self.execution(["."], parts, hits=parts)
+        self.assertEqual(self.invoke("test"), 0)
+        self.assertEqual(self.script, [])
+
+    def test_rejects_late_variant_search_key_and_surprise_search_row(self):
+        self.config["models"] = {"M.qnt": [{}, {"engine": {"name": "tlc"}}]}
+        self.save_config()
+        with self.assertRaisesRegex(ValueError, "only simulation"):
+            self.invoke("test")
+        self.assertEqual(self.calls, [])
+        self.config.pop("models")
+        self.save_config()
+        self.listing(["."], [self.alpha, self.common], extra=["tool         apalache"])
+        with self.assertRaisesRegex(ValueError, "unsupported Raven setup"):
+            self.invoke("test")
+        self.assertEqual(self.calls, [["--list", "."]])
+
+    def test_ambiguous_runtime_hit_stays_open_and_plans_repair_on_next_call(self):
+        parts = [self.alpha, self.common]
+        self.listing(["Alpha.lean"], parts)
+        self.execution(["Alpha.lean"], parts, count=1)
+        with self.assertRaisesRegex(ValueError, "without executed origins"):
+            self.invoke("alpha")
+        self.assertEqual(list(self.store.glob("group-pass-*.json")), [])
+        self.listing(["Alpha.lean"], parts)
+        self.listing(["Alpha.lean"], parts)
+        self.execution(["Alpha.lean"], parts, fresh=True)
+        self.assertEqual(self.invoke("alpha"), 0)
+
+    def test_refuses_unsafe_closure_and_fresh_reuse(self):
+        parts = [self.alpha, self.common, self.beta]
+        self.listing(["."], parts)
+        self.execution(["."], parts, count=1)
+        with self.assertRaisesRegex(ValueError, "without executed origins"):
+            self.invoke("test")
+        self.listing(["."], parts, hits=parts)
+        extra = "model M.qnt (simulate 10x2)"
+        self.listing(["Alpha.lean", "Beta.lean"], [*parts, extra])
+        with self.assertRaisesRegex(ValueError, "outside the reviewed selection"):
+            self.invoke("test")
+        with patch.dict(os.environ, ODIN_CHECK_RELEASE="1"):
+            self.listing(["."], parts, hits=parts)
+            self.execution(["."], parts, fresh=True, hits=[self.beta])
+            with self.assertRaisesRegex(ValueError, "inconsistent Raven reuse"):
+                self.invoke("test")
+
+    def test_drift_and_nonzero_execution_publish_no_pass_index(self):
+        parts = [self.alpha, self.common]
+        self.listing(["Alpha.lean"], parts)
+        self.execution(["Alpha.lean"], parts, action=lambda:
+                       (self.root / "Common.lean").write_text("def sample := 2"))
+        with self.assertRaisesRegex(ValueError, "inputs changed"):
+            self.invoke("alpha")
+        self.assertEqual(list(self.store.glob("group-pass-*.json")), [])
+        self.listing(["Alpha.lean"], parts)
+        self.execution(["Alpha.lean"], parts, status=1)
+        self.assertEqual(self.invoke("alpha"), 1)
+        self.assertEqual(list(self.store.glob("group-pass-*.json")), [])
+
+    def test_duplicate_json_and_duplicate_modes_fail_before_list(self):
+        path = self.root / "raven.json"
+        path.write_text('{"version":1,"models":{"M.qnt":[{"seed":1,"seed":2}]}}')
+        with self.assertRaisesRegex(ValueError, "duplicate JSON key"):
+            self.invoke("test")
+        self.save_config()
+        with patch.dict(os.environ, RAVEN_ODIN_FLAGS="-vet -o:speed"):
+            with self.assertRaisesRegex(ValueError, "already supply"):
+                self.invoke("test")
+        self.assertEqual(self.calls, [])
+
+    def test_two_identical_requests_share_one_origin_under_project_lock(self):
+        parts = [self.alpha, self.common]
+        self.listing(["Alpha.lean"], parts)
+        self.execution(["Alpha.lean"], parts)
+        self.listing(["Alpha.lean"], parts, hits=parts)
+        self.execution(["Alpha.lean"], parts, hits=parts)
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            requests = [executor.submit(self.invoke, "alpha") for _ in range(2)]
+            self.assertEqual([request.result() for request in requests], [0, 0])
+        self.assertEqual(len(list(self.store.glob("group-pass-*.json"))), 2)
+
+
+class CallSiteTests(unittest.TestCase):
+    def test_final_body_and_existing_dependencies(self):
+        table = tomllib.loads((formal.ROOT / "mise.toml").read_text())["tasks"]
+        body = table["test"]["run"]
+        self.assertEqual(body.count("python -B scripts/migration/formal.py group test"), 1)
+        self.assertIn("bin/raven verify --starter", body)
+        self.assertIn("python tests/negative.py", body)
+        self.assertEqual(table["verify"]["run"], "bin/raven verify --starter")
+        builds, checks = run_checks.closure(table, run_checks.complete(table), build_first=True)
+        self.assertLessEqual(set(table["test"]["depends"]), set(builds) | set(checks))
+        for name, task in table.items():
+            if name != "test":
+                self.assertNotIn("formal.py group test\n", task.get("run", ""))
+
+    def test_scoped_requests_at_their_own_call_sites(self):
+        table = tomllib.loads((formal.ROOT / "mise.toml").read_text())["tasks"]
+        for gate in formal_group.GROUPS.keys() - {"test"}:
+            body = table[gate]["run"]
+            self.assertEqual(body.count("scripts/migration/formal.py group " + gate), 1)
+        model = table["model"]["run"]
+        self.assertTrue(model.endswith("quint verify specs/counter.qnt --invariant safe"))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -47,12 +47,12 @@ run = "bin/raven-lean run"
 
 [tasks.verify]
 depends = ["build:cli"]
-run = "bin/raven verify"
+run = "bin/raven verify --starter"
 
 [tasks.test]
 depends = ["verify:completion-journeys", "verify:safety", "verify:document-operator", "verify:anydoc", "verify:protocol-routes", "verify:recovery", "verify:topics", "build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:codex-route", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "verify:cli-matrix", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:usage-route", "test:tui", "verify:knowledge", "verify:knowledge-operator", "verify:search-operator", "verify:retrieval", "test:catalog", "verify:pdf-outline", "verify:discovery", "verify:graphql-runtime", "verify:localconfig", "verify:workboard", "verify:work-operator", "verify:workflow-usage", "verify:graphql-work", "verify:quota-operator", "verify:standalone-profiles", "verify:root-result", "verify:session-events", "verify:session-diff", "verify:local-cursor", "verify:graphql-events", "verify:git-finalize", "verify:windows", "verify:memory-history", "verify:catalog-admission", "verify:graphql-diff", "verify:run-family", "verify:work-handover", "verify:http-turns", "verify:event-delivery", "verify:graphql-control", "verify:rerun-evidence", "verify:graphql-models", "verify:review-persist", "verify:service-manifest", "verify:topic-control", "verify:service-generation", "verify:answer-cross", "verify:graphql-work-detail", "verify:event-occurrence", "verify:graphql-session-views", "verify:service-keys", "verify:topic-delegation", "verify:worker-placement", "verify:rerun-blocker", "verify:graphql-rerun", "verify:graphql-launch", "verify:graphql-operations", "verify:doctor-storage", "verify:instruction-inbox", "verify:memory-records", "verify:agent-hook-events", "verify:research-threads", "verify:auth-users", "verify:record-versions", "verify:plugin-owner-policy", "verify:cache-maintenance", "verify:local-package-contracts", "verify:workflow-copy", "verify:container-registry", "verify:workflow-manifest", "verify:single-step", "verify:node-catalog", "verify:connector-host", "verify:mail-collection", "verify:pdf-inspection", "verify:graphql-work-control", "verify:terminal-input", "verify:derived-finalize", "verify:partial-budget", "verify:graphql-loop-views", "verify:loop-baseline", "verify:loop-cli", "verify:review-targets", "verify:review-skip", "verify:review-joint", "verify:local-plugin-lifecycle", "verify:voice-input-lifecycle", "verify:single-node-execution", "verify:terminal-control", "verify:storage-soko", "verify:event-reconcile", "verify:hook-intake", "verify:search-index", "verify:routines", "verify:prompt-park", "verify:prompt-admission", "verify:prompt-receipt", "verify:prompt-turns", "verify:prompt-route", "verify:prompt-stress", "verify:workflow-http", "verify:graphql-document", "verify:run-reconcile", "verify:run-identity", "verify:catalog-durable", "verify:provider-transport", "verify:progress-cuts", "verify:web-bootstrap", "verify:console-observation", "verify:workflow-instances", "verify:instance-console", "verify:environment-live", "verify:graphql-configuration", "verify:configuration-profiles", "verify:configuration-admin", "verify:configuration-owner", "verify:providers", "verify:model-list", "verify:graphql-session-snapshot", "verify:session-directory", "verify:session-activity", "verify:manager-control", "verify:session-activity-delivery", "verify:serve-selection", "verify:event-schedules", "verify:event-validation", "verify:event-reply-reads", "verify:session-reports", "verify:mesh-local", "verify:default-root", "verify:board-links", "verify:session-handover", "verify:task-handover-packets", "verify:task-attempts", "verify:task-transfer", "verify:claim-transfer", "verify:native-journeys", "verify:workflow-activation", "verify:workflow-consolidation", "verify:definition-edits", "verify:catalog-lifecycle", "verify:workflow-description", "verify:workflow-library", "verify:specialist-catalog", "verify:service-records", "verify:memory-snapshots", "verify:memory-retention", "verify:monitor-usage", "verify:web-console-reads", "verify:web-instance-actions", "verify:web-editor", "verify:worker-settings", "verify:work-deliverables", "verify:work-tree", "verify:gc-sweep", "verify:session-maintenance", "verify:storage-compact", "verify:graphql-session-mutations", "verify:graphql-web-host", "verify:graphql-answer-task", "verify:graphql-catalog-roots", "verify:graphql-definition-contracts", "verify:graphql-runtime-catalog", "verify:graphql-manager", "verify:graphql-console-inventory", "verify:graphql-public-dispatch", "verify:package-lifecycle", "verify:task-reconcile", "verify:topic-repository-policy", "verify:graphql-public-config", "verify:instance-graphql-legacy", "verify:definition-history", "verify:task-command-parity", "verify:board-operations", "verify:knowledge-operations", "verify:noko-build-reuse", "verify:workflow-definition-cli", "verify:graphql-session-manager-cli", "verify:specialist-lifecycle", "verify:session-command-parity", "verify:loop-ops", "verify:events-emit-serve", "verify:mesh-drone-ops", "verify:package-store-sync", "verify:plugin-exec-acquire", "verify:package-publish", "verify:direct-run", "verify:workflow-register", "verify:container-ops", "verify:web-auth-accounts", "verify:web-settings", "verify:web-auth-device", "verify:legacy-workflowcli", "verify:legacy-memory", "verify:legacy-sessioncli", "verify:legacy-profile", "verify:graphql-public-sessions", "verify:graphql-public-catalog", "verify:graphql-public-console", "verify:operator-gaps", "verify:full-access", "verify:model-discovery", "verify:custom-models", "verify:check-modes", "verify:native-raven-paths", "verify:native-raven-bootstrap", "verify:native-raven-dependency", "verify:parallel-checks", "verify:packages", "verify:delegate-agents", "verify:connector-base", "verify:run-defaults", "verify:google-auth", "verify:web-fetch", "verify:public-workflow", "verify:command-steps", "verify:gmail-read", "verify:gmail-write", "verify:gdocs-read", "verify:gdocs-write", "verify:calendar", "verify:notion-read", "verify:notion-write", "verify:apple-read", "verify:apple-write", "verify:apple-effects", "verify:events-agents", "verify:schedules", "verify:specialist-serve", "verify:instance-agents", "verify:sandbox-run", "verify:plugin-catalog", "verify:gc-delete", "verify:device-approve", "verify:workflow-draft", "verify:tui-list", "verify:s3-live", "verify:pdf-write", "verify:office-read", "verify:package-github", "verify:http-models", "verify:workflow-convert", "verify:research-mesh", "verify:help-guides", "verify:cli-package", "verify:matrix", "verify:known-faults-runtime", "verify:known-faults-tools", "verify:tui-topics", "verify:data-steps", "verify:otlp-traces", "verify:app-shell", "verify:container-steps", "verify:media-speech", "verify:dynamic-fanout", "verify:app-runs", "verify:app-instances", "verify:app-workflows", "verify:app-topics", "verify:state-steps", "verify:git-steps", "verify:plugin-steps", "verify:home-assistant", "verify:workflow-calls", "verify:step-combinations", "verify:operation-check", "verify:migration-ledger", "verify:google-service"]
 run = [
-  "bin/raven verify --jobs 1",
+  "bin/raven verify --starter",
   "python tests/build_paths.py",
   "python tests/negative.py",
   "bin/raven-ir extract-quint examples/gate_controller -o .raven/gate.qnt",
@@ -63,6 +63,7 @@ run = [
   "bin/raven-quint check .raven/grid.qnt",
   "bin/raven-ir extract-lean --fragment=advanced examples/fixed_arrays -o .raven/Grid.lean",
   "bin/raven-lean olean .raven/Grid.lean",
+  "python -B scripts/migration/formal.py group test",
 ]
 
 [tasks."test:itf"]
@@ -85,7 +86,7 @@ run = "bin/raven-quint test"
 
 [tasks.model]
 depends = ["build:cli"]
-run = "bin/raven-quint verify specs/counter.qnt --invariant safe"
+run = "python -B scripts/migration/formal.py bin/raven quint verify specs/counter.qnt --invariant safe"
 
 [tasks."verify:lean"]
 depends = ["build:cli"]
@@ -161,7 +162,7 @@ shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
 python odin/agentusage/check.py
-python -B scripts/migration/formal.py .raven/raven lean prove tests/agent_usage_settlement/Settlement.lean
+python -B scripts/migration/formal.py group test:agentusage
 python -B tests/agent_usage_settlement/check.py
 '''
 
@@ -209,7 +210,7 @@ for mode in $check_modes; do
     odin test "odin/$suite" -vet -o:"$mode" -define:NOKO_ADAPTER_FIXTURE="$work/fixture" -define:NOKO_ACP_ROOT="$work/acp" -define:NOKO_PI_ROOT="$work/pi" -define:NOKO_CURSOR_ROOT="$work/cursor" -define:NOKO_ENTRY_TRACES="$work/entry-traces" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/$suite-$mode"
   done
 done
-python -B scripts/migration/formal.py .raven/raven lean prove tests/codex_route/Selection.lean
+python -B scripts/migration/formal.py group test:codex-route
 python -B scripts/migration/formal.py .raven/raven quint check tests/codex_route/Selection.qnt
 RAVEN_RUNNER=tests/codex_route/replay python -B scripts/migration/formal.py .raven/raven quint test tests/codex_route/Selection.qnt directed 100 30 12345
 python -B tests/codex_route/replay.py
@@ -399,7 +400,7 @@ python "$deps" odin/cmd/noko --require odin/operator
 python "$deps" odin/operator/replay --require odin/operator --forbid odin/aicli --forbid odin/adapter --forbid odin/runhost --forbid odin/tui --forbid vendor
 python "$deps" odin/catalog/clispec --forbid odin/aicli --forbid odin/adapter --forbid odin/flowapi --forbid odin/flowrun --forbid odin/runhost --forbid odin/planhost --forbid odin/tui --forbid vendor
 work="$RAVEN_RUN_DIR"
-python -B scripts/migration/formal.py .raven/raven lean prove odin/operator/proofs/Operator.lean
+python -B scripts/migration/formal.py group verify:discovery
 for mode in $check_modes; do
   odin test odin/operator -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/operator-$mode"
   odin test odin/catalog/clispec -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/clispec-$mode"
@@ -2321,9 +2322,7 @@ suite=tests/google_service
 service=odin/connectors/googleservice
 deps=.agents/skills/odin-package-design/scripts/deps.py
 python -B "$deps" "$service/reader" --require "$service/spec" --require "$service/wire" --forbid "$service/writer" --forbid "$service/deleter" --forbid "$service/admin" --forbid odin/connectors/auth --forbid odin/connectors/transport --forbid odin/cmd
-.raven/raven lean prove "$suite/Intent.lean"
-.raven/raven quint check "$suite/intent.qnt"
-quint run "$suite/intent.qnt" --invariant=safety --max-samples=1000 --max-steps=24 --seed=1 --backend rust --verbosity=1
+python -B scripts/migration/formal.py group verify:google-service
 python -B "$suite/check.py" "$RAVEN_RUN_DIR"
 '''
 
@@ -3017,7 +3016,7 @@ if grep -Enw 'sorry|admit|axiom|native_decide|partial|unsafe' "$lean"; then exit
 for theorem in unsure_latched lost_is_unsure refused_is_certain offset_grows offset_inside requests_bounded stalls_bounded admit_bounded run_refused_certain; do
   grep -q "^theorem $theorem" "$lean"
 done
-lean --run "$lean" >"$d/lean.txt"
+python -B scripts/migration/formal.py --stdout lean --run "$lean" >"$d/lean.txt"
 for mode in $check_modes; do
   mkdir "$d/$mode"
   odin build tests/gmail_write/vectors -vet -o:"$mode" -out:"$d/$mode/vectors"
@@ -3754,7 +3753,8 @@ if [ -z "$lean" ]; then
 fi
 mkdir "$work/vectors"
 cat "$proof" odin/runstore/proofs/PromptVectors.lean.in > "$work/vectors/Vectors.lean"
-"$lean" "$work/vectors/Vectors.lean" > "$work/vectors/lean.log" 2>&1 || { cat "$work/vectors/lean.log"; echo "lean vectors failed"; exit 1; }
+python -B scripts/migration/formal.py --input "$proof" --input odin/runstore/proofs/PromptVectors.lean.in \
+  "$lean" "$work/vectors/Vectors.lean" > "$work/vectors/lean.log" 2>&1 || { cat "$work/vectors/lean.log"; echo "lean vectors failed"; exit 1; }
 grep '^V ' "$work/vectors/lean.log" > "$work/vectors/lean.txt"
 odin build odin/runstore/prompt_vectors -vet -o:$check_tool -out:"$work/vectors/odin-vectors"
 "$work/vectors/odin-vectors" > "$work/vectors/odin.txt"
@@ -3841,7 +3841,8 @@ if [ -z "$lean" ]; then
 fi
 mkdir "$work/vectors"
 cat "$proof" odin/runhost/proofs/PromptTurnsVectors.lean.in > "$work/vectors/Vectors.lean"
-"$lean" "$work/vectors/Vectors.lean" > "$work/vectors/lean.log" 2>&1 || { cat "$work/vectors/lean.log"; echo "lean vectors failed"; exit 1; }
+python -B scripts/migration/formal.py --input "$proof" --input odin/runhost/proofs/PromptTurnsVectors.lean.in \
+  "$lean" "$work/vectors/Vectors.lean" > "$work/vectors/lean.log" 2>&1 || { cat "$work/vectors/lean.log"; echo "lean vectors failed"; exit 1; }
 grep '^V ' "$work/vectors/lean.log" > "$work/vectors/lean.txt"
 odin build odin/runhost/prompt_turns_replay -vet -o:$check_tool -out:"$work/vectors/odin-vectors"
 "$work/vectors/odin-vectors" vectors > "$work/vectors/odin.txt"
@@ -6716,7 +6717,7 @@ d="$RAVEN_RUN_DIR"
 suite=tests/media_speech
 python -B "$suite/unit.py" "$d" flowplan stepgrant mediacustody mediatool speechstep configtoml
 python -B "$suite/speech_probe.py" "$d/composition.log" "$d/composition"
-.raven/raven lean prove "$suite/Authority.lean"
+python -B scripts/migration/formal.py group verify:media-speech
 .raven/raven quint check "$suite/authority.qnt"
 mkdir "$d/model"
 quint test "$suite/authority.qnt" --match '_run$' --backend rust --seed=12345 --out-itf "$d/model/{test}.itf.json"

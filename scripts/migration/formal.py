@@ -57,7 +57,8 @@ def tree_inputs(path, suffixes=()):
 
 
 def sources(path, seen):
-    logical = label(path.absolute())
+    path = Path(os.path.abspath(path))
+    logical = label(path)
     if logical in seen:
         return
     seen[logical] = file_input(path)
@@ -270,13 +271,15 @@ def report(row, reused=False):
                 with path.open("rb") as f:
                     shutil.copyfileobj(f, stream.buffer)
                 stream.flush()
-    print(f"formal {'reuse' if reused else 'run'} {row['result']} {row['key']} "
-          f"{row['streams']['stdout']['path']}", file=sys.stderr)
     return row["exit"]
 
 
+def trace_pattern(target):
+    return re.escape(target.name).replace(re.escape("{test}"), ".+").replace(re.escape("{seq}"), "[0-9]+")
+
+
 def trace_files(target):
-    pattern = re.escape(target.name).replace(re.escape("{test}"), ".+").replace(re.escape("{seq}"), "[0-9]+")
+    pattern = trace_pattern(target)
     return sorted(item for item in target.parent.glob("*.itf.json") if re.fullmatch(pattern, item.name))
 
 
@@ -292,7 +295,10 @@ def restore(traces, products, attempt):
         return not products
     if not products or trace_files(traces):
         return False
+    pattern = trace_pattern(traces)
     for entry in products:
+        if not re.fullmatch(pattern, Path(entry["path"]).name):
+            return False
         if not evidence.intact(entry, attempt):
             return False
     names = [Path(item["path"]).name for item in products]
@@ -374,7 +380,7 @@ def execute(folder, fingerprint_fn, argv, limit, reason="", prerequisite=None, t
                 if retry and (not previous or previous["exit"] not in (-9, 137)):
                     retry = False
                     continue
-            if reusable and not fresh:
+            if reusable and not fresh and not retry:
                 origin = direct_origin(folder, index, key, inputs, traces, separate)
                 if origin:
                     return report(origin, True)
@@ -454,6 +460,12 @@ def selected_raven():
     if output and (Path(output) / "raven").is_file():
         return Path(output).resolve() / "raven", vendor
     return ROOT / ".raven/raven", vendor
+
+
+def selected_revision(owner):
+    if owner == ROOT / "vendor/raven":
+        return git(ROOT, "rev-parse", "HEAD:vendor/raven")
+    return git(owner, "rev-parse", "HEAD")
 
 
 def store_path():
@@ -576,7 +588,7 @@ def main(argv=None):
             raise ValueError("pinned Lean executable is unavailable")
 
         def inputs():
-            return fingerprint(cmd, spec, opts.seconds, raven, git(owner, "rev-parse", "HEAD"),
+            return fingerprint(cmd, spec, opts.seconds, raven, selected_revision(owner),
                                opts.input, actual=file_input(Path(executable)), generated=generated,
                                stream="separate" if opts.stdout else "merged")
 
@@ -617,7 +629,7 @@ def main(argv=None):
 
     def inputs():
         return fingerprint(options[1:] if not raw else options, spec, opts.seconds, raven,
-                           git(owner, "rev-parse", "HEAD"), opts.input,
+                           selected_revision(owner), opts.input,
                            stream="separate" if opts.stdout else "merged",
                            actual=tool_input("quint") if raw else file_input(raven))
 
