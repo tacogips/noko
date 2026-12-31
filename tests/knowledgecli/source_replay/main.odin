@@ -232,7 +232,7 @@ execute :: proc(s: ^Replay, input: Input) -> (string, string) {
 
 apply_init :: proc(s: ^Replay, act: Input) -> bool {
 	if act.op != .Init {return false}
-	scratch := posix.getenv("RAVEN_RUN_DIR")
+	scratch := replay_base()
 	if scratch == nil {return false}
 	runs += 1
 	path := fmt.aprintf("%s/source-replay.%d.%d", string(scratch), posix.getpid(), runs)
@@ -378,15 +378,20 @@ main :: proc() {
 		hook := cli.Source_Replay_Hook{&at, crash_at_boundary}
 		os.exit(cli.run_with_source_hook(args[2:], cli.Streams{0, 1, 2}, context.allocator, &hook))
 	}
+	if code := run_replay(replay_main); code != 0 {os.exit(code)}
+}
+
+replay_main :: proc() -> int {
 	driver := q.Driver(Replay, Expected, Input){
 		name = "knowledgecli sources",
 		decode_action = decode_action, decode_expected = decode_expected,
 		apply_init = apply_init, apply_step = apply_step, compare = compare,
 		cleanup = cleanup, action_name = action_name,
 	}
-	if code := q.run_cli(driver); code != 0 {os.exit(code)}
+	if code := q.run_cli(driver); code != 0 {return code}
 	if remaining != 0 {
 		fmt.eprintln("trace ended before the pending read finished")
-		os.exit(1)
+		return 1
 	}
+	return 0
 }

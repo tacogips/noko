@@ -106,7 +106,7 @@ decode_expected :: proc(row: q.Record, a: mem.Allocator) -> (e: Expected, err: q
 User_All :: kn.Operations{.List, .Read, .Read_Content, .Create, .Edit, .Delete, .Attach, .Link}
 
 next_dir :: proc() -> (string, bool) {
-	base := posix.getenv("RAVEN_RUN_DIR")
+	base := replay_base()
 	if base == nil || len(string(base)) == 0 {return "", false}
 	// The operator refuses links, so the resolved directory is used. The
 	// small libc result is deliberately left to process exit.
@@ -424,11 +424,16 @@ cleanup :: proc(s: ^Replay_State) {
 }
 
 main :: proc() {
+	if code := run_replay(replay_main); code != 0 {os.exit(code)}
+}
+
+replay_main :: proc() -> int {
 	driver := q.Driver(Replay_State, Expected, Action){
 		name = "knowledgecli", decode_action = decode_action, decode_expected = decode_expected,
 		apply_init = apply_init, apply_step = apply_step, compare = compare,
 		action_name = action_name, cleanup = cleanup,
 	}
-	if code := q.run_cli(driver); code != 0 {os.exit(code)}
-	if runs == 0 || steps == 0 {os.exit(1)}
+	if code := q.run_cli(driver); code != 0 {return code}
+	if runs == 0 || steps == 0 {return 1}
+	return 0
 }

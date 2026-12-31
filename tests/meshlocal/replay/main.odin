@@ -278,7 +278,7 @@ apply_init :: proc(s: ^State, a: Action) -> bool {
 	if a.op != "start" || s.n != 0 {
 		return false
 	}
-	base := posix.getenv("RAVEN_RUN_DIR")
+	base := replay_base()
 	if base == nil {
 		return false
 	}
@@ -444,6 +444,10 @@ main :: proc() {
 		fmt.eprintln("meshlocal replay needs -define:MESH_FAULTS=true")
 		os.exit(1)
 	}
+	if code := run_replay(replay_main); code != 0 {os.exit(code)}
+}
+
+replay_main :: proc() -> int {
 	driver := q.Driver(State, Expected, Action) {
 		name            = "meshlocal",
 		decode_action   = decode_action,
@@ -455,9 +459,10 @@ main :: proc() {
 		cleanup         = cleanup,
 	}
 	if code := q.run_cli(driver); code != 0 {
-		os.exit(code)
+		return code
 	}
 	if inits == 0 || steps == 0 {
-		os.exit(1)
+		return 1
 	}
+	return 0
 }

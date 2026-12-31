@@ -140,7 +140,7 @@ apply_init :: proc(s: ^Replay_State, a: Action) -> bool {
 	if a.op != "init" {return false}
 	cleanup(s)
 	runs += 1
-	base := posix.getenv("RAVEN_RUN_DIR")
+	base := replay_base()
 	if base == nil {return false}
 	path := fmt.aprintf("%s/sh-replay.%d.%d", string(base), posix.getpid(), runs)
 	defer delete(path)
@@ -309,11 +309,16 @@ cleanup :: proc(s: ^Replay_State) {
 }
 
 main :: proc() {
+	if code := run_replay(replay_main); code != 0 {os.exit(code)}
+}
+
+replay_main :: proc() -> int {
 	driver := q.Driver(Replay_State, Expected, Action){
 		name = "session-handover", decode_action = decode_action, decode_expected = decode_expected,
 		apply_init = apply_init, apply_step = apply_step, compare = compare,
 		action_name = action_name, cleanup = cleanup,
 	}
-	if code := q.run_cli(driver); code != 0 {os.exit(code)}
-	if runs == 0 || steps == 0 {os.exit(1)}
+	if code := q.run_cli(driver); code != 0 {return code}
+	if runs == 0 || steps == 0 {return 1}
+	return 0
 }

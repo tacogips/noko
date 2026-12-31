@@ -233,7 +233,7 @@ clone_obs :: proc(o: Obs, a: mem.Allocator) -> (c: Obs, ok: bool) {
 // Makes the private folder of one run and names its database. Every copy comes
 // from s.alloc and is checked before it is used.
 scratch :: proc(s: ^Replay_State) -> bool {
-	base := posix.getenv("RAVEN_RUN_DIR")
+	base := replay_base()
 	if base == nil || len(string(base)) == 0 {return false}
 	directories += 1
 	pid, number: [20]u8
@@ -479,7 +479,7 @@ setup_test :: proc() -> bool {
 	defer mem.tracking_allocator_destroy(&track)
 	tracked := mem.tracking_allocator(&track)
 	defer free_all(context.temp_allocator)
-	base := string(posix.getenv("RAVEN_RUN_DIR"))
+	base := string(replay_base())
 	for at in 0 ..< 64 {
 		refusal := Refusal{backing = tracked, at = at}
 		context.allocator = mem.Allocator{refusing_alloc, &refusal}
@@ -552,13 +552,17 @@ commit_status_test :: proc() -> bool {
 }
 
 main :: proc() {
+	if code := run_replay(replay_main); code != 0 {os.exit(code)}
+}
+
+replay_main :: proc() -> int {
 	if !setup_test() || !page_test() || !commit_status_test() {
 		fmt.eprintln("gmail replay: the setup check failed (it needs RAVEN_RUN_DIR)")
-		os.exit(1)
+		return 1
 	}
 	if !decoder_test() || !ownership_test() {
 		fmt.eprintln("gmail replay: the ownership check failed (it needs RAVEN_RUN_DIR)")
-		os.exit(1)
+		return 1
 	}
 	// The counts below are of the traces alone.
 	runs, steps = 0, 0
@@ -568,12 +572,13 @@ main :: proc() {
 		apply_init = apply_init, apply_step = apply_step, compare = compare,
 		action_name = action_name, cleanup = cleanup,
 	}
-	if code := q.run_cli(driver); code != 0 {os.exit(code)}
+	if code := q.run_cli(driver); code != 0 {return code}
 	// A trace can hold only its first state: the shrinker probes that prefix.
 	// The gate requires steps, from the counts printed here.
 	if runs == 0 {
 		fmt.eprintln("gmail replay: no trace was replayed")
-		os.exit(1)
+		return 1
 	}
 	fmt.printfln("gmail replay runs=%d steps=%d", runs, steps)
+	return 0
 }
