@@ -26,11 +26,19 @@ from workflow_process import test_build, test_launches, test_run  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
+FORMAL = "scripts/migration/formal.py"
 MODEL = "odin/localweb/web.qnt"
 PROOF = "odin/localweb/proofs/Admission.lean"
 BOOTSTRAP_MODEL = "odin/localweb/bootstrap.qnt"
 BOOTSTRAP_PROOF = "odin/localweb/proofs/Bootstrap.lean"
 BOOTSTRAP_REPLAY = "tests/local_web/bootstrap_replay"
+STEP_MODEL = "odin/localweb/web_step.qnt"
+INDUCTION_PROOF = "odin/localweb/proofs/WebInduction.lean"
+CORRESPONDENCE = "tests/local_web/web_induction.py"
+INDUCTION_DESIGN = "docs/migration/browser-console-induction.md"
+BROWSER_MODEL = "odin/localweb/browser.qnt"
+BROWSER_ASSET = "tests/local_web/browser_asset.py"
+BROWSER_REPLAY = "tests/local_web/browser_replay.py"
 MODES = check_modes.select({"debug": "-debug", "speed": "-o:speed"})
 DRAFT_RECOVERY = ("webhost.editor_draft_launch_recovery", "webhost.editor_draft_save_recovery")
 TESTS = {
@@ -43,7 +51,10 @@ TESTS = {
                  "graphql_needs_json_the_served_profile_and_the_exact_bearer",
                  "graphql_attempt_reads_once_and_stays_refused", "probe_record_needs_one_literal_token",
                  "graphql_composite_spends_each_decision_once",
-                 "graphql_field_authority_names_one_field"],
+                 "graphql_field_authority_names_one_field",
+                 "browser_document_requires_exact_navigation_metadata",
+                 "browser_document_requires_numeric_host_and_optional_exact_origin",
+                 "browser_document_preserves_route_method_and_body_admission"],
     "webconfig": ["granted_reads_follow_each_commit_of_the_shared_owner",
                   "granted_reads_refuse_a_replaced_or_unsafe_root"],
     "webhost": ["head_parsing_rejects_ambiguous_framing", "chunked_bodies_are_capped_before_addition",
@@ -57,9 +68,21 @@ TESTS = {
                 "combined_framing_is_bounded_and_recovers",
                 "reported_capabilities_follow_the_live_mounts",
                 "workers_client_requests", "workers_client_bootstrap", "workers_client_snapshot",
-                "workers_client_faults", "workers_client_bound_send"],
+                "workers_client_faults", "workers_client_bound_send",
+                "native_authoring_copy_conflicts_and_join", "native_authoring_publication_cuts_and_stale_edits",
+                "browser_transport_preserves_admission_and_route_priority",
+                "browser_transport_waits_for_terminal_zero_body",
+                "browser_transport_checks_encoding_capacity",
+                "browser_transport_fails_before_publication_and_recovers",
+                "browser_transport_resumes_partial_send_and_bounds_stalls",
+                "browser_transport_refuses_a_late_terminal_chunk",
+                "browser_public_serve_mount_and_shutdown"],
     "serviceclient": ["accepted_descriptor_matches_only_its_process", "decodes_exact_responses", "poll_request_is_exact",
-                      "ticket_compares_revision_incarnation_and_binding", "index_rename_decides_pending_session_recovery"],
+                      "ticket_compares_revision_incarnation_and_binding", "index_rename_decides_pending_session_recovery",
+                      "native_account_requests_keep_account_and_device_headers_separate",
+                      "native_device_discard_and_pending_faults",
+                      "native_finish_body_accepts_exact_cap_and_refuses_before_writing_overflow",
+                      "native_passkey_options_accept_only_an_unexpired_integer_budget"],
     "webcli": ["host_options_take_separate_or_attached_values", "bad_arguments_are_usage_errors",
                "probes_and_help_are_exact",
                "store_selectors_are_paired", "session_allocation_failures_release_everything",
@@ -82,7 +105,12 @@ TESTS = {
                "definition_read_refuses_a_file_that_changed",
                "reload_keeps_the_old_plan_when_the_definition_grows",
                "definition_read_publishes_nothing_after_a_failed_close",
-               "a_substituted_store_is_refused_before_any_projection"],
+               "a_substituted_store_is_refused_before_any_projection",
+               "quota_serve_help_is_an_exact_effect_free_form",
+               "quota_serve_parser_accepts_only_the_explicit_partition_launch",
+               "quota_serve_parser_refuses_every_other_grant_and_duplicate",
+               "quota_serve_reviewed_synopsis_selects_the_quota_host",
+               "ordinary_host_document_contains_packed_bytes_and_exact_csp_tokens"],
 }
 # The bootstrap replay's own storage and label comparison.
 REPLAY_TESTS = ["replayed_reads_own_no_storage", "a_refused_allocation_observes_no_document",
@@ -130,7 +158,35 @@ LABEL_CONTROLS = {
     "omitted": ["workflows", "workers"],
 }
 RUNS = ["bindFailure", "publicationRollback", "repeatedReads", "inventoryChange", "badAuthority",
-        "oversizedInput", "expiry", "staleCsrf", "refusedProbe", "successorPreservation"]
+        "oversizedInput", "expiry", "staleCsrf", "refusedProbe", "successorPreservation",
+        "consoleEntry", "consoleRefusal", "consoleRestart"]
+WEB_TRACE_ROWS = 90
+STEP_NEGATIVES = (
+    "neverBindFailure", "neverPublishRollback",
+    "neverSendHostPriority", "neverSendMethodPriority", "neverSendSizePriority", "neverSendCsrfPriority",
+    "neverRootHostPriority", "neverRootMethodPriority", "neverRootSizePriority", "neverRootAccepted",
+    "neverStreamFit", "neverStreamRootExcess", "neverExpiryBoundary", "neverInventoryChange",
+    "neverProbeCollision", "neverReplaceCollision", "neverStopCollision", "neverStopBeforeCollision",
+    "neverStopAfterCollision", "neverStopGenerationOne", "neverExitIntoCollision", "neverExitAfterClear",
+    "neverExitAboveRepresentatives",
+)
+BROWSER_NEGATIVES = ("ticketSafe", "blockedSafe")
+CORRESPONDENCE_RECORD = ("web.qnt / WebInduction.lean / web_step.qnt correspondence: "
+                         "12 alternatives, 13 original runs, 2034 canonical non-sentinel rows and 48 finite runs")
+BROWSER_REPLAY_RECORD = ("PASS browser reducer: 14 directed traces (180 rows), 1000 simulations (61000 rows), "
+                         "5 comparator controls, 2 negative witnesses, 2 mutants killed")
+# Pinned to the packed reducer edits documented in tests/local_web/browser_replay.md.
+BROWSER_EDITS = (
+    "--ticket-edit", '"current"!==g', '("complete"!==u&&"current"!==g)',
+    "--revoke-edit", '{...c(s,"blocked","revoked"),detail:n}', '{...c(s,"blocked","revoked"),detail:s.detail}',
+)
+FETCH_METADATA = (
+    '\tmode, _, mode_ok := one(headers, "sec-fetch-mode")\n'
+    '\tdest, _, dest_ok := one(headers, "sec-fetch-dest")\n'
+    '\tsite, _, site_ok := one(headers, "sec-fetch-site")\n'
+    '\treturn mode_ok && mode == "navigate" && dest_ok && dest == "document" &&\n'
+    '\t       site_ok && (site == "none" || site == "same-origin")'
+)
 # name -> (source file, production text, mutated text, witness that must diverge,
 #          first divergent row from zero, field, expected, actual)
 MUTANTS = {
@@ -151,6 +207,10 @@ MUTANTS = {
                              "if !present || !safe || string(current) != string(published) {return .Preserve}",
                              "if !present || !safe || len(published) < 0 {return .Preserve}",
                              "successorPreservation", 4, "record", 99, 0),
+    "unconditional_navigation": ("browser.odin", FETCH_METADATA, "\treturn true",
+                                 "consoleEntry", 3, "status", 404, 200),
+    "refused_navigation": ("browser.odin", FETCH_METADATA, "\treturn false",
+                          "consoleEntry", 4, "status", 200, 404),
 }
 
 
@@ -167,6 +227,11 @@ def diverged(code, text, line):
 def completed(code, text, record):
     """A clean replay prints its whole success record once and nothing else."""
     return code == 0 and text == record + "\n"
+
+
+def ends_with_record(code, text, record):
+    lines = text.split("\n")
+    return code == 0 and lines[-2:] == [record, ""] and lines.count(record) == 1
 
 
 PRIVATE_PROBE = "tests/local_web/probe_private/main.odin"
@@ -305,6 +370,11 @@ def check_judgments():
         (0, "vectors 11\n", "replayed 11"), (0, "replayed 11\n", "vectors 11"),
         (0, "replayed 10\nreplayed 10\n", "replayed 10"), (1, "replayed 10\n", "replayed 10"),
         (-9, "replayed 10\n", "replayed 10"))]
+    accepted.append(ends_with_record(0, f"details\n{BROWSER_REPLAY_RECORD}\n", BROWSER_REPLAY_RECORD))
+    refused += [ends_with_record(code, text, BROWSER_REPLAY_RECORD) for code, text in (
+        (1, BROWSER_REPLAY_RECORD + "\n"), (0, BROWSER_REPLAY_RECORD), (0, BROWSER_REPLAY_RECORD + "\r\n"),
+        (0, (BROWSER_REPLAY_RECORD + "\n") * 2), (0, BROWSER_REPLAY_RECORD + "\nextra\n"),
+        (0, BROWSER_REPLAY_RECORD.replace("61000", "60999") + "\n"))]
     names = ["a.x", "a.y"]
     accepted.append(same_names(["a.y", "a.x"], names))
     refused += [same_names(found, names) for found in (["a.x", "a.z"], ["a.x"], ["a.x", "a.y", "a.z"],
@@ -371,6 +441,99 @@ def omitted(run, label, replay, traces, vectors):
             sys.exit(f"the full verdict accepts an omitted {kind} comparison of {label}")
 
 
+def formal(run, label, command, inputs=()):
+    extra = [arg for path in inputs for arg in ("--input", path)]
+    return run(label, ["python3", "-B", FORMAL, *extra, *command])
+
+
+def audit_induction(text):
+    # The correspondence gate pins the proof's complete list of audit directives.
+    names = re.findall(r"(?m)^#print axioms (\w+)$", Path(INDUCTION_PROOF).read_text())
+    reports = re.findall(
+        r"'WebInduction\.(\w+)' (?:does not depend on any axioms|depends on axioms: \[([^\[\]]+)\])(?=[ \t]*\n)",
+        text)
+    if (not same_names([name for name, _ in reports], names) or len(names) != 26
+            or len(reports) != text.count("depends on axioms:") + text.count("does not depend on any axioms")):
+        sys.exit("Lean induction proof did not report its exact axiom audit inventory")
+    standard = {"propext", "Classical.choice", "Quot.sound"}
+    for name, group in reports:
+        if group and {axiom.strip() for axiom in group.split(",")} - standard:
+            sys.exit(f"Lean induction theorem {name} depends on an unexpected axiom")
+
+
+def named_traces(run, label, model, directory):
+    directory.mkdir()
+    formal(run, label, ["quint", "test", model, f"--main={Path(model).stem}", "--match=_run$",
+                        "--backend", "rust", "--seed=12345", "--out-itf", directory / "{test}.itf.json"])
+
+
+def simulate(run, label, model, invariant, steps, directory=None):
+    command = ["quint", "run", model, f"--main={Path(model).stem}", f"--invariant={invariant}",
+               "--max-samples=1000", f"--max-steps={steps}", "--seed=12345", "--backend", "rust", "--verbosity=1"]
+    if directory is not None:
+        directory.mkdir()
+        command += ["--n-traces=1000", "--out-itf", directory / "{seq}.itf.json"]
+    formal(run, label, command)
+
+
+def trace_inventory(directory, names):
+    paths = [directory / f"{name}.itf.json" for name in names]
+    found = directory.rglob("*.itf.json")
+    if not same_names(list(found), paths) or any(not path.is_file() or path.is_symlink() for path in paths):
+        sys.exit(f"{directory}: witness traces differ from the required set")
+    return paths
+
+
+def count_trace_rows(paths, rows, *, each=None):
+    total = 0
+    for path in paths:
+        states = json.loads(path.read_bytes())["states"]
+        if type(states) is not list or not states or (each is not None and len(states) != each):
+            sys.exit(f"{path}: unexpected ITF state count")
+        total += len(states)
+    if total != rows:
+        sys.exit(f"expected {rows} states across {len(paths)} traces, found {total}")
+    print(f"counted {len(paths)} traces and {total} states in {paths[0].parent}", flush=True)
+
+
+def browser_formal_and_replay(run, work):
+    """Check the additive models and run the current packed reducer in system JSC."""
+    for model, stem, invariant, steps in ((STEP_MODEL, "web-step", "preserved", 30),
+                                           (BROWSER_MODEL, "browser", "safe", 60)):
+        formal(run, stem + "-check", [".raven/raven", "quint", "check", model])
+        simulate(run, stem + "-simulation", model, invariant, steps, work / (stem + "-simulated"))
+        named_traces(run, stem + "-runs", model, work / (stem + "-directed"))
+
+    step_runs = re.findall(r"(?m)^  run (\w+_run) =", Path(STEP_MODEL).read_text())
+    step_negatives = re.findall(r"(?m)^  val (never\w+):", Path(STEP_MODEL).read_text())
+    if len(step_runs) != 48 or not same_names(step_negatives, STEP_NEGATIVES):
+        sys.exit("web_step named runs or refutations differ from the reviewed inventory")
+    count_trace_rows(trace_inventory(work / "web-step-directed", step_runs), 97)
+    count_trace_rows(trace_inventory(work / "web-step-simulated", map(str, range(1000))), 31000, each=31)
+
+    run("veil-ready", [".raven/raven", "veil", "install", "--check"], timeout=180,
+        judged=lambda code, text: code == 0 and len(re.findall(r"(?m)^ready\b.*$", text)) == 1)
+    step_inputs = (MODEL, CORRESPONDENCE, INDUCTION_PROOF)
+    for model, invariant, states, negatives, inputs in (
+        (STEP_MODEL, "preserved", 2035, STEP_NEGATIVES, step_inputs),
+        (BROWSER_MODEL, "safe", 2556, BROWSER_NEGATIVES, ()),
+    ):
+        # formal.py checks cached evidence and the named verdict. Also require the full Veil state count.
+        stem = Path(model).stem
+        text = formal(run, f"verify-{stem}-{invariant}",
+                      [".raven/raven", "quint", "verify", model, "--invariant", invariant], inputs)
+        if f"holds {invariant}: veil, {states} states" not in text.splitlines():
+            sys.exit(f"{model}: expected Veil to exhaust all {states} states")
+        for name in negatives:
+            formal(run, f"refute-{stem}-{name}",
+                   [".raven/raven", "quint", "refute", model, name], inputs)
+
+    # The replay checks both directories, every row, and the pinned first divergences.
+    run("browser-jsc-replay", ["python3", "-B", BROWSER_REPLAY, "--directed", work / "browser-directed",
+                              "--simulated", work / "browser-simulated", *BROWSER_EDITS],
+        judged=lambda code, text: ends_with_record(code, text, BROWSER_REPLAY_RECORD))
+
+
 def main():
     check_judgments()
     if not os.environ.get("RAVEN_RUN_DIR"):
@@ -386,9 +549,12 @@ def main():
     def run(label, command, timeout=1800, expect=(0,), record=None, divergence=None, judged=None):
         counter[0] += 1
         log = logs / f"{counter[0]:02d}-{label}.log"
-        with log.open("x") as output:
-            result = subprocess.run([str(c) for c in command], stdout=output, stderr=subprocess.STDOUT,
-                                    stdin=subprocess.DEVNULL, timeout=timeout, cwd=ROOT)
+        try:
+            with log.open("x") as output:
+                result = subprocess.run([str(c) for c in command], stdout=output, stderr=subprocess.STDOUT,
+                                        stdin=subprocess.DEVNULL, timeout=timeout, cwd=ROOT)
+        except subprocess.TimeoutExpired:
+            sys.exit(f"FAIL {label}: timeout after {timeout}s, no verdict; incomplete log {log}")
         text = read_log(log)
         if judged is not None:
             good = judged(result.returncode, text)
@@ -403,6 +569,14 @@ def main():
             print(text[-6000:])
             sys.exit(1)
         return text
+
+    run("browser-asset", ["python3", "-B", BROWSER_ASSET],
+        judged=lambda code, text: ends_with_record(code, text, "PASS browser asset"))
+    run("browser-asset-controls", ["python3", "-B", BROWSER_ASSET, "--negative"],
+        record="PASS browser asset controls: 41 rejections and exact fit")
+    run("web-correspondence", ["python3", "-B", CORRESPONDENCE], record=CORRESPONDENCE_RECORD)
+    run("web-correspondence-controls", ["python3", "-B", CORRESPONDENCE, "--negative"],
+        record=CORRESPONDENCE_RECORD + "; isolated negative controls rejected")
 
     def deps(label, entry, require=(), forbid=()):
         command = ["python", "-B", DEPS, entry]
@@ -433,11 +607,13 @@ def main():
         judged=lambda code, text: private_refusal(code, text, str(ROOT / PRIVATE_PROBE)))
 
     for label, path in (("lean", PROOF), ("lean-bootstrap", BOOTSTRAP_PROOF)):
-        run(label, [".raven/raven", "lean", "prove", path])
+        formal(run, label, [".raven/raven", "lean", "prove", path])
         proof = re.sub(r"--[^\n]*", "", (ROOT / path).read_text())
         for hole in ("sorry", "admit", "axiom", "native_decide", "unsafe", "implemented_by", "extern"):
             if re.search(rf"\b{hole}\b", proof):
                 sys.exit(f"proof {path} mentions {hole}")
+    audit_induction(formal(run, "lean-web-induction", [".raven/raven", "lean", "prove", INDUCTION_PROOF],
+                           (MODEL, STEP_MODEL, CORRESPONDENCE, INDUCTION_DESIGN)))
 
     suites = [(package, f"odin/{package}", package, names) for package, names in TESTS.items()]
     suites.append(("bootstrap-replay", BOOTSTRAP_REPLAY, "main", REPLAY_TESTS))
@@ -455,15 +631,12 @@ def main():
         run(f"consumer-{mode}", [f"{work}/consumer-{mode}"], record=CONSUMER_RECORD)
 
     traces = work / "traces"
-    traces.mkdir()
-    run("quint-check", [".raven/raven", "quint", "check", MODEL])
-    run("quint-runs", ["quint", "test", MODEL, "--main=web", "--match=_run$", "--backend", "rust", "--seed=12345",
-                       "--out-itf", f"{traces}/{{test}}.itf.json"])
-    run("quint-invariant", ["quint", "run", MODEL, "--main=web", "--invariant=safe", "--max-samples=1000",
-                            "--max-steps=30", "--seed=12345", "--backend", "rust", "--verbosity=1"])
-    witnesses = [traces / f"{name}_run.itf.json" for name in RUNS]
-    if sorted(traces.glob("*.itf.json")) != sorted(witnesses):
-        sys.exit("witness traces differ from the required set")
+    formal(run, "quint-check", [".raven/raven", "quint", "check", MODEL])
+    named_traces(run, "quint-runs", MODEL, traces)
+    simulate(run, "quint-invariant", MODEL, "safe", 30)
+    print("unbounded web.safe remains NO VERDICT (w-veil2.log, exit 124 at 180s)", flush=True)
+    witnesses = trace_inventory(traces, (f"{name}_run" for name in RUNS))
+    count_trace_rows(witnesses, WEB_TRACE_ROWS)
 
     replay = work / "replay"
     run("replay-build", ["odin", "build", "odin/localweb/replay", *check_modes.plain(), "-vet", f"-out:{replay}"])
@@ -491,16 +664,10 @@ def main():
         run(f"mutant-{name}", [exe, trace], divergence=divergence_line(trace, row, field, want, got))
 
     live = work / "bootstrap-traces"
-    live.mkdir()
-    run("bootstrap-quint-check", [".raven/raven", "quint", "check", BOOTSTRAP_MODEL])
-    run("bootstrap-quint-runs", ["quint", "test", BOOTSTRAP_MODEL, "--main=bootstrap", "--match=_run$",
-                                 "--backend", "rust", "--seed=12345", "--out-itf", f"{live}/{{test}}.itf.json"])
-    run("bootstrap-quint-invariant", ["quint", "run", BOOTSTRAP_MODEL, "--main=bootstrap", "--invariant=safe",
-                                      "--max-samples=1000", "--max-steps=30", "--seed=12345", "--backend", "rust",
-                                      "--verbosity=1"])
-    documents = [live / f"{name}_run.itf.json" for name in BOOTSTRAP_RUNS]
-    if sorted(live.glob("*.itf.json")) != sorted(documents):
-        sys.exit("bootstrap witness traces differ from the required set")
+    formal(run, "bootstrap-quint-check", [".raven/raven", "quint", "check", BOOTSTRAP_MODEL])
+    named_traces(run, "bootstrap-quint-runs", BOOTSTRAP_MODEL, live)
+    simulate(run, "bootstrap-quint-invariant", BOOTSTRAP_MODEL, "safe", 30)
+    documents = trace_inventory(live, (f"{name}_run" for name in BOOTSTRAP_RUNS))
     covered = {state["inp"]["op"] for path in documents for state in json.loads(path.read_text())["states"]}
     if covered != BOOTSTRAP_OPS:
         sys.exit(f"bootstrap witnesses cover {sorted(covered)}")
@@ -541,6 +708,8 @@ def main():
         run(f"mutant-build-{name}", ["odin", "build", tree / BOOTSTRAP_REPLAY, *check_modes.plain(), f"-out:{exe}"])
         trace = live / f"{witness}_run.itf.json"
         run(f"mutant-{name}", [exe, trace], divergence=divergence_line(trace, row, field))
+
+    browser_formal_and_replay(run, work)
 
     binaries = []
     for mode, option in MODES.items():
