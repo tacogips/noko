@@ -5,7 +5,7 @@ module handoff {
                    access: int, bytes: int, route: int, level: int, consent: bool }
   type Event = { op: str, arg: str, key: int, input: Binding, result: str }
   type Slot = { phase: str, child: str, disk: str, durable: str, pending: str,
-                ack: str, visible: bool, committed: bool, offer: int, serial: int,
+                ack: str, visible: bool, premature: bool, committed: bool, offer: int, serial: int,
                 ticket: int, generation: int, nextSession: int, mode: str,
                 frozen: Binding, actual: Binding, reviewed: bool, owner: bool,
                 live: bool, stop: bool, exited: bool, locked: bool, uncertain: bool,
@@ -24,7 +24,7 @@ module handoff {
   var last: Event
   pure val initial: Slot = {
     phase: "Idle", child: "None", disk: "Idle", durable: "Idle", pending: "None",
-    ack: "None", visible: false, committed: false, offer: 0, serial: 0, ticket: 0,
+    ack: "None", visible: false, premature: false, committed: false, offer: 0, serial: 0, ticket: 0,
     generation: 0, nextSession: 1, mode: "Instance", frozen: A, actual: A,
     reviewed: false, owner: true, live: true, stop: false, exited: false, locked: false,
     uncertain: false, blocked: false, retryable: false, reaped: false, orphan: false, peer: "None",
@@ -150,7 +150,7 @@ module handoff {
     all {
       s.phase == "Active", instanceMode, received, s.ack == "None", canSend(s),
       exact or (bypass and s.pending == (if (first) "Prepared" else "Confirmed")),
-      s' = s.with("ack", if (first) "PreparedQueued" else "StartQueued"),
+      s' = s.with("ack", if (first) "PreparedQueued" else "StartQueued").with("premature", s.premature or not(exact)),
       last' = event("queue", kind, s.ticket, s.actual, "Queued"),
     }
   }
@@ -335,6 +335,7 @@ module handoff {
   action replaceLevel = any { step, issue("level", true) }
 
   val safe = and {
+    not(s.premature),
     s.issued >= 0 and s.issued <= 1,
     s.issued > 0 implies (s.actual == s.frozen and s.reviewed and (not(instanceMode) or s.started)),
     s.reserved implies s.nextSession == s.frozen.session + 1,

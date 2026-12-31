@@ -120,7 +120,10 @@ module custody {
     if (r.ready.contains(i) and not(r.removed.contains(i)) and i > n) i else n)
   val member = nextRemoval(s.stored)
   val nextIndex = if (member == 0) 9 else member
-  val exact = s.destination == s.stored.node and s.installedSibling == s.stored.sibling
+  pure def observedExact(r: Record, root: Pin, peer: Pin, seen: Set[int], place: str): bool =
+    peer == r.sibling and
+      (if (seen.contains(9)) root == r.node else place == "Retired" and (r.pending == 9 or r.complete))
+  val exact = observedExact(s.stored, s.destination, s.installedSibling, s.exists, s.slot)
 
   action save(kind: str, authority: bool): bool = {
     val update = if (kind == "pending") s.stored.with("pending", nextIndex)
@@ -162,7 +165,8 @@ module custody {
   action reopen(codec: str): bool = {
     val disk = if (s.save == "Renamed") s.staged else s.stored
     val pendingFile = s.save == "PendingFile" or s.save == "FileSynced"
-    val ok = not(pendingFile) and codec == "exact" and s.destination == disk.node and s.installedSibling == disk.sibling
+    val ok = not(pendingFile) and codec == "exact"
+      and observedExact(disk, s.destination, s.installedSibling, s.exists, s.slot)
     val result = if (pendingFile) "Recovery_Required" else if (codec != "exact") "Record"
       else if (not(ok)) "Identity"
       else if (disk.pending != 0 and not(s.exists.contains(disk.pending))) "Partial" else "Reopened"
