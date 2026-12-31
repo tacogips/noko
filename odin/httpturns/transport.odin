@@ -590,6 +590,7 @@ perform_exchange :: proc(ex: ^Exchange, target, media_type, protocol_version: st
 	hreq.decide = decide_proc
 	hreq.user = ex
 	if ex.mode == .Public {
+		if ex.typed != nil { return send_public_decision(ex, hreq) }
 		return finish(ex, send_public(ex, hreq))
 	}
 	resp, fail := http.perform_with(hreq, http.Dialer{user = ex, dial = dial_proc}, ex.alloc)

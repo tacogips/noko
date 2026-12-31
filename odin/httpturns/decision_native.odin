@@ -134,6 +134,9 @@ decode_decision :: proc(
  root, err := wire.json_parse(string(data), a)
  if err == .Memory { return {}, "", .Out_Of_Memory }
  if err != .None { return {}, "", .Invalid_Result }
+ if d.mode == .Public {
+  if _, found := wire.json_get(root, "error"); found { return {}, "", .Invalid_Result }
+ }
  model, answers := member(root, "model"), member(root, "answers")
  if model.kind != .String || model.text != d.model || answers.kind != .Object ||
     len(answers.items) != len(schema.entries.items) { return {}, "", .Invalid_Result }
@@ -158,6 +161,9 @@ decode_decision :: proc(
   if written { put_decision(out, ",") }
   written = true
   decision_key_out(out, key)
+  if d.mode == .Public && tag.text == "box" && !unit_number(member(answer, "confidence")) {
+   return {}, "", .Invalid_Result
+  }
   if !encode_answer(out, tag.text, question, answer, false) {
    return {}, "", .Invalid_Result
   }

@@ -179,7 +179,7 @@ execute_miko_typed :: proc(x: ^Decision_Exchange, schema: Decision_Schema, syste
  // lifetime: the exchange and its source belong to the synchronous decision run.
  opts := httpturn.Typed_Options{
   grant = {operation = operation, provider = provider, base = b.destination.base,
-           class = .Loopback, ctx = x, revoked = typed_revoked},
+           class = decision_class(x.ex), ctx = x, revoked = typed_revoked},
   transport = {ctx = x.ex, send = send_miko_typed},
   clock = {ctx = x, now_ms = typed_clock}, deadline_ms = b.expiry_ms,
   limits = {request_bytes = DECISION_INPUT_CAP, response_bytes = x.ex.response_cap, events = u64(x.route.limits.events)},

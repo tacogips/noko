@@ -19,6 +19,11 @@ Decision_Exchange :: struct {
  framed, closed, close_failed, peer_eof, memory_fault, transport_eof: bool,
  fd: i32,
  socket_budget: time.Duration,
+ reader: Decision_Credential_Reader,
+ credential: [RAW_BUF]u8,
+ credential_len: int,
+ credential_error: Decision_Error,
+ public_wrapped: bool,
 }
 
 @(private)
@@ -81,8 +86,9 @@ decision_receive :: proc(x: ^Decision_Exchange, data: []u8) -> bool {
 send_typed :: proc(ex: ^Exchange, target, media_type: string, body: []u8, control: httpturn.Control, receiver: httpturn.Receiver) -> httpturn.Send_Result {
  x := ex.typed
  d := x.route.request.binding.destination
- if ex.mode != .Loopback || ex.counts.sends != 0 || ex.done || !decision_live(x) ||
-    !decision_target_valid(d) || ex.base != d.base || ex.authority != authority_of(d.base) ||
+ target_valid := decision_public_target_valid(d) if ex.mode == .Public else decision_target_valid(d)
+ if !target_valid || ex.counts.sends != 0 || ex.done || !decision_live(x) ||
+    ex.base != d.base || ex.authority != authority_of(d.base) ||
     target != d.target || media_type != httpturn.JSON_MEDIA_TYPE || len(body) == 0 ||
     len(body) > DECISION_INPUT_CAP || control.deadline_ms != x.route.request.binding.expiry_ms ||
     control.stop == nil || receiver.head == nil || receiver.bytes == nil {
@@ -96,6 +102,8 @@ send_typed :: proc(ex: ^Exchange, target, media_type: string, body: []u8, contro
   ex.control = {deadline_ms = x.route.request.binding.expiry_ms}
   wipe_secrets(ex)
  }
+ if stop_check(ex) { return stop_result(ex) }
+ if ex.mode == .Public && !read_public_decision_credential(x) { return stop_result(ex) }
  if stop_check(ex) || !policy.decision_send(x.run, x.grant, x.route, now_ms(ex), decision_external_stop(x.controls)) {
   return stop_result(ex)
  }
@@ -106,11 +114,16 @@ send_typed :: proc(ex: ^Exchange, target, media_type: string, body: []u8, contro
 }
 
 @(private)
+decision_class :: proc(ex: ^Exchange) -> httpturn.Destination {
+ return .Public if ex.mode == .Public else .Loopback
+}
+
+@(private)
 send_miko_decision :: proc(ctx: rawptr, req: httpturn.Request, control: httpturn.Control, receiver: httpturn.Receiver) -> httpturn.Send_Result {
  ex := (^Exchange)(ctx)
  binding := ex.typed.route.request.binding
  if binding.destination.operation != .Decisions || binding.destination.engine != .OpenRouter ||
-    req.vendor != .OpenRouter || req.provider != "openrouter" || req.destination != .Loopback ||
+    req.vendor != .OpenRouter || req.provider != "openrouter" || req.destination != decision_class(ex) ||
     req.base != binding.destination.base || req.protocol_version != "" {
   set_latch(ex, .Other)
   return stop_result(ex)
@@ -132,7 +145,7 @@ send_miko_typed :: proc(ctx: rawptr, req: httpturn.Typed_Request, control: httpt
  d := ex.typed.route.request.binding.destination
  operation, provider := miko_typed_row(d)
  if operation == .None || req.operation != operation || req.provider != provider ||
-    req.destination != .Loopback || req.base != d.base || req.image_header {
+    req.destination != decision_class(ex) || req.base != d.base || req.image_header {
   set_latch(ex, .Other)
   return stop_result(ex)
  }

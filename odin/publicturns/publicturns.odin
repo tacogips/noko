@@ -20,6 +20,7 @@ enter :: proc() -> (handled: bool, code: int) {
 	}
 	when pt.ADAPTER_READY {
 		_ = httpturns.install_public(perform)
+		_ = httpturns.install_public_decision(perform_decision)
 	}
 	return false, 0
 }
@@ -69,6 +70,8 @@ Turn :: struct {
 	id:    u64, // zero once the gate was given back
 	inner: http.Dialer,
 	dialed: bool, // the inner dial was entered and owns the reservation
+ destination: pt.Destination,
+ wrapper: httpturns.Decision_Connection_Wrapper,
 }
 
 @(private)
@@ -106,10 +109,24 @@ turn_leave :: proc "contextless" (t: ^Turn) {
 @(private)
 turn_dial :: proc(user: rawptr, target: ^http.Target, l: http.Limits) -> (http.Conn, http.Error, http.Phase) {
 	t := (^Turn)(user)
+	if t.wrapper.wrap != nil {
+		if target == nil || t.dialed || pt.target_check(t.destination, target, "") != .None {
+			return {}, .Policy_Denied, .Dial
+		}
+		if t.ctl.cancelled(t.ctl.ctx) || t.ctl.revoked(t.ctl.ctx) { return {}, .Cancelled, .Dial }
+		if t.ctl.now_ms(t.ctl.ctx) >= t.ctl.deadline_ms { return {}, .Timeout, .Dial }
+	}
 	t.dialed = true
 	conn, err, phase := t.inner.dial(t.inner.user, target, l)
 	if err == .None {
 		turn_leave(t)
+		if t.wrapper.wrap != nil {
+			conn = t.wrapper.wrap(t.wrapper.ctx, conn)
+			if conn.read == nil || conn.write == nil || conn.close == nil {
+				if conn.close != nil { conn.close(conn.user) }
+				return {}, .Policy_Denied, .Dial
+			}
+		}
 	}
 	return conn, err, phase
 }
@@ -144,8 +161,12 @@ session_clean :: proc "contextless" (r: pt.Result) -> bool {
 }
 
 @(private)
-perform_ops :: proc(ops: Ops, gate: ^Gate, route: adapter.Route, model: string, ctl: httpturns.Public_Control, req: http.Request, a: mem.Allocator) -> (resp: http.Response, fail: http.Failure, end: httpturns.Public_End) {
-	dest := destination_of(route)
+perform_ops :: proc(ops: Ops, gate: ^Gate, route: adapter.Route, model: string, ctl: httpturns.Public_Control, req: http.Request, a: mem.Allocator) -> (http.Response, http.Failure, httpturns.Public_End) {
+	return perform_destination(ops, gate, destination_of(route), model, ctl, req, {}, a)
+}
+
+@(private)
+perform_destination :: proc(ops: Ops, gate: ^Gate, dest: pt.Destination, model: string, ctl: httpturns.Public_Control, req: http.Request, wrapper: httpturns.Decision_Connection_Wrapper, a: mem.Allocator) -> (resp: http.Response, fail: http.Failure, end: httpturns.Public_End) {
 	if dest == .None || ctl.cancelled == nil || ctl.revoked == nil || ctl.now_ms == nil || ctl.deadline_ms > u64(max(i64)) {
 		return {}, before_dial(.Policy_Denied), {}
 	}
@@ -155,9 +176,13 @@ perform_ops :: proc(ops: Ops, gate: ^Gate, route: adapter.Route, model: string, 
 	case .Expired:             return {}, before_dial(.Timeout), {}
 	case .Cancelled, .Revoked: return {}, before_dial(.Cancelled), {}
 	}
-	turn := Turn{ctl = ctl, gate = gate, id = id}
+	turn := Turn{ctl = ctl, gate = gate, id = id, destination = dest, wrapper = wrapper}
 	defer turn_leave(&turn) // runs after release and supervise below
 
+	if wrapper.wrap != nil {
+		if ctl.cancelled(ctl.ctx) || ctl.revoked(ctl.ctx) { return {}, before_dial(.Cancelled), {} }
+		if ctl.now_ms(ctl.ctx) >= ctl.deadline_ms { return {}, before_dial(.Timeout), {} }
+	}
 	control := pt.Control{ctx = &turn, cancelled = turn_cancelled, revoked = turn_revoked, now_ms = turn_now, end_ms = i64(ctl.deadline_ms)}
 	h, opened := ops.open(dest, model if dest == .Gemini else "", control, a)
 	if opened != .Ok {
