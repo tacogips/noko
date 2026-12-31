@@ -42,8 +42,9 @@ fails. On shutdown stop admission, call `stop`, join entered callers, then
 ## Launch frame
 
 Pass an anonymous read pipe owned by the effective user at descriptor 3 or
-higher. The launcher writes one frame, closes the writer, and starts Noko with
-the read descriptor inherited. Give each process a fresh pipe. Keep the
+higher. The launcher starts Noko with the read descriptor inherited and
+delivers one frame followed by EOF through the write end. Give each process
+a fresh pipe. Keep the
 descriptor distinct from the standard streams and any other launch grants,
 including duplicates of those descriptors. Noko accepts at most 65,536 bytes
 through EOF within one second. A truncated frame, a second frame or a writer
@@ -80,7 +81,8 @@ at most ten seconds and a fresh grant capped by the row expiry. A new
 invocation or service restart with a fresh pipe is required to renew a lease
 or recover after a catalog or path replacement.
 
-Use canonical absolute paths with no symlink, empty or dot components. The
+Use canonical absolute paths of at most 1,023 bytes with no symlink, empty
+or dot components. The
 profile root, CWD and HOME must be owned by the effective user, mode 0700 and
 free of extended ACLs. The regular bridge must be owned and executable by the
 effective user, with no group or world write permission, set-ID bits or
