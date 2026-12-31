@@ -129,7 +129,7 @@ engine_tool :: proc(r: ^Engine_Run, action: Tool_Action, target: Tool_Target, mo
 	}
 	// Execute borrows these bytes only for this synchronous call. Keep the
 	// scratch live through interpretation and retain evidence from inv.
-	allocator := context.allocator
+	allocator := r.input.allocator
 	storage, allocation := make([]u8, total, allocator)
 	if allocation != .None do return engine_refuse(.Allocation)
 	defer delete(storage, allocator)
@@ -164,7 +164,7 @@ engine_tool :: proc(r: ^Engine_Run, action: Tool_Action, target: Tool_Target, mo
 	bound := execution.invocation == inv.id && execution.attempt == inv.authority.attempt &&
 		execution.request_digest == inv.authority.request_digest && execution.intent == inv.intent &&
 		execution.scope == inv.authority.scope
-	not_started := bound && execution.state == .Not_Started && execution.cleanup_clean
+	not_started := unchanged && bound && execution.state == .Not_Started && execution.cleanup_clean
 	started := !not_started
 	process_uncertain := started && (!bound || !execution.reaped || !execution.cleanup_clean ||
 		execution.state < .Exited || execution.state >= .Unknown)

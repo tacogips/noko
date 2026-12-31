@@ -261,26 +261,49 @@ engine_fail_alloc :: proc(_: rawptr, _: mem.Allocator_Mode, _, _: int, _: rawptr
 	return nil, .Out_Of_Memory
 }
 
+Engine_Record_Allocation_Fault :: struct {
+	backing: mem.Allocator,
+	fixture: ^Engine_Test,
+	fail_at: di.Effect,
+	failures: int,
+}
+
+engine_record_fail_alloc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int,
+                                old: rawptr, old_size: int, loc := #caller_location) -> ([]u8, mem.Allocator_Error) {
+	fault := cast(^Engine_Record_Allocation_Fault)data
+	if fault.fixture.step == fault.fail_at && (mode == .Alloc || mode == .Alloc_Non_Zeroed) {
+		fault.failures += 1
+		return nil, .Out_Of_Memory
+	}
+	return fault.backing.procedure(fault.backing.data, mode, size, alignment, old, old_size, loc)
+}
+
 @(test)
 native_engine_allocation_failures_fence_publication :: proc(t: ^testing.T) {
 	f: Engine_Test
 	engine_test_init(&f, context.allocator)
 	fx := engine_test_effects(&f)
-	f.input.allocator = {engine_fail_alloc, nil}
+	// Allow the earlier invocation copies so these faults still reach record generation.
+	fault := Engine_Record_Allocation_Fault{backing = f.input.allocator, fixture = &f, fail_at = .Manifest}
+	f.input.allocator = {engine_record_fail_alloc, &fault}
 	p := engine_produce(&f.input, &fx)
 	testing.expect_value(t, p.outcome.primary, .Allocation)
 	testing.expect_value(t, p.row.s.progress.stopped_at, .Manifest)
 	testing.expect_value(t, p.produced, Engine_Produced{})
+	testing.expect_value(t, fault.failures, 1)
 
 	f = {}
 	engine_test_init(&f, context.allocator)
+	fx = engine_test_effects(&f)
 	if !engine_test_verified(t, &f, &fx) do return
 	engine_test_next(&f, .Handoff, .Copy)
-	f.input.allocator = {engine_fail_alloc, nil}
+	fault = {backing = f.input.allocator, fixture = &f, fail_at = .Cask}
+	f.input.allocator = {engine_record_fail_alloc, &fault}
 	h := engine_handoff(&f.input, &fx, f.verified, f.approval)
 	testing.expect_value(t, h.outcome.primary, .Allocation)
 	testing.expect_value(t, h.row.s.progress.stopped_at, .Cask)
 	testing.expect_value(t, f.moves, 0)
+	testing.expect_value(t, fault.failures, 1)
 }
 
 @(test)

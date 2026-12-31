@@ -5,6 +5,7 @@ package imagenative
 
 import di ".."
 import dd "../../desktopdelivery"
+import "core:mem"
 import "core:testing"
 
 BINDING_CODESIGN :: "/usr/bin/codesign"
@@ -149,7 +150,7 @@ binding_mutate :: proc(m: Binding_Mutation, inv: ^Tool_Invocation, e: ^Tool_Exec
 }
 
 Binding_Fault :: enum {
-	None, Preflight, Reuse_Invocation, No_Start, Wrong_No_Start, Exit, Lost_Reap, Stale_Start, Stale_Input,
+	None, Preflight, Reuse_Invocation, No_Start, Wrong_No_Start, Dirty_No_Start, Exit, Lost_Reap, Stale_Start, Stale_Input,
 	Bad_JSON, Bad_Plist, Reuse_Notary, Late_Refusal, Late_Measurement, Callback, Conflicting_Exit,
 }
 
@@ -186,6 +187,16 @@ binding_measure :: proc(data: rawptr, b: Engine_Boundary, kind: Engine_Measure_K
 	return f, o
 }
 
+binding_no_start :: proc(s: ^Binding_Test, inv: ^Tool_Invocation) -> Tool_Execution {
+	s.fixture.trace[s.fixture.trace_count] = inv.intent
+	s.fixture.trace_count += 1
+	a := s.fixture.tools.authority
+	return {
+		attempt = a.attempt, invocation = inv.id, request_digest = a.request_digest,
+		scope = a.scope, intent = inv.intent, state = .Not_Started, cleanup_clean = s.fault != .Dirty_No_Start,
+	}
+}
+
 binding_execute :: proc(data: rawptr, b: Engine_Boundary, inv: ^Tool_Invocation) -> (Tool_Execution, Tool_Observation, Engine_Outcome) {
 	s := cast(^Binding_Test)data
 	i := s.fixture.trace_count
@@ -196,19 +207,17 @@ binding_execute :: proc(data: rawptr, b: Engine_Boundary, inv: ^Tool_Invocation)
 	testing.expect_value(s.t, inv.intent, expected.intent)
 	testing.expect_value(s.t, inv.id, dd.ID{0 = u8(i+1)})
 	expect_vector(s.t, inv, expected.argv)
-	if i == s.index && (s.fault == .No_Start || s.fault == .Wrong_No_Start) {
-		s.fixture.trace[i] = inv.intent
-		s.fixture.trace_count += 1
-		e := fixture_exec(&s.fixture.tools, inv)
-		e.state, e.reaped = .Not_Started, false
+	if i == s.index && (s.fault == .No_Start || s.fault == .Wrong_No_Start || s.fault == .Dirty_No_Start) {
+		e := binding_no_start(s, inv)
 		if s.fault == .Wrong_No_Start do e.invocation[0] ~= 1
+		binding_mutate(s.mutation, inv, &e)
 		return e, {}, s.outcome
 	}
 	e, observed, o := engine_test_execute(data, b, inv)
 	if i != s.index do return e, observed, o
 	binding_mutate(s.mutation, inv, &e)
 	switch s.fault {
-	case .None, .Preflight, .Reuse_Invocation, .Late_Refusal, .Late_Measurement, .No_Start, .Wrong_No_Start:
+	case .None, .Preflight, .Reuse_Invocation, .Late_Refusal, .Late_Measurement, .No_Start, .Wrong_No_Start, .Dirty_No_Start:
 	case .Exit: e.exit_code = 19
 	case .Lost_Reap: e.reaped = false
 	case .Stale_Start: e.started = inv.start_after-1
@@ -417,7 +426,7 @@ native_engine_binding_preserves_evidence_in_both_submission_slots :: proc(t: ^te
 
 @(test)
 native_engine_binding_attach_pending_custody_needs_bound_no_start :: proc(t: ^testing.T) {
-	for fault in ([?]Binding_Fault{.No_Start, .Wrong_No_Start, .Late_Refusal}) {
+	for fault in ([?]Binding_Fault{.No_Start, .Wrong_No_Start, .Dirty_No_Start, .Late_Refusal}) {
 		s := Binding_Test{t = t, index = 26, fault = fault, outcome = engine_refuse(.Cancelled)}
 		r := binding_run(&s)
 		// The existing model conservatively projects refused Attach to Recovery
@@ -433,50 +442,133 @@ native_engine_binding_attach_pending_custody_needs_bound_no_start :: proc(t: ^te
 }
 
 @(test)
+native_engine_binding_mutation_invalidates_no_start_proof :: proc(t: ^testing.T) {
+	for index in ([?]int{0, 9, 20, 26, 33}) {
+		for refused in ([?]bool{false, true}) {
+			s := Binding_Test{
+				t = t, index = index, mutation = .Word, fault = .No_Start,
+				outcome = engine_refuse(.Cancelled) if refused else engine_ok(),
+			}
+			r := binding_run(&s)
+			binding_stopped(&s, r, {.Unknown, .Cancelled if refused else .Identity, .None},
+				.Invalid if refused else .Identity, index+1)
+
+			dispatches: [2]Engine_Submission_Dispatch
+			receipts: [2]Submission_Receipt
+			hints: [2]dd.ID
+			if index >= 9 do dispatches[0] = binding_dispatch(0)
+			if index >= 20 {
+				dispatches[1] = binding_dispatch(1)
+				receipts[0], hints[0] = binding_receipt(0), FAKE_APP_UUID
+			}
+			if index > 20 do receipts[1], hints[1] = binding_receipt(1), FAKE_DMG_UUID
+			testing.expect_value(t, r.submission_dispatches, dispatches)
+			testing.expect_value(t, r.submissions, receipts)
+			testing.expect_value(t, r.notary_ids, hints)
+			if index == 9 || index == 20 {
+				testing.expect_value(t, r.row.s.reconciliation.submission, di.Effect.App_Accept if index == 9 else .Dmg_Accept)
+				testing.expect_value(t, r.row.s.reconciliation.id, di.Submission_ID.None)
+			}
+			if index >= 26 {
+				c := s.fixture.cleanup_request
+				testing.expect_value(t, c.attach_invocation, dd.ID{0 = 27})
+				testing.expect_value(t, c.attach_subject, Named_Pin{FIXTURE_DMG, {9, 121}, {0 = 63}})
+				testing.expect_value(t, c.mountpoint_id, dd.Root_ID{9, 20})
+				testing.expect_value(t, c.attachment.invocation, dd.ID{0 = 27} if index == 33 else {})
+				testing.expect_value(t, s.fixture.cleanup_was_mounted, index == 33)
+			}
+		}
+	}
+}
+
+@(test)
 native_engine_binding_copy_allocation_failure_stops_before_execute :: proc(t: ^testing.T) {
 	s := Binding_Test{t = t, index = 0}
 	engine_test_init(&s.fixture, context.allocator)
 	fx := engine_test_effects(&s.fixture)
 	fx.execute = binding_execute
-	r: Engine_Result
-	{
-		context.allocator = {engine_fail_alloc, nil}
-		r = engine_produce(&s.fixture.input, &fx)
-	}
+	s.fixture.input.allocator = {engine_fail_alloc, nil}
+	r := engine_produce(&s.fixture.input, &fx)
 	binding_stopped(&s, r, engine_refuse(.Allocation), .Invalid, 0)
 	testing.expect_value(t, s.fixture.invocation, 1)
 	testing.expect_value(t, r.submission_dispatches, [2]Engine_Submission_Dispatch{})
 }
 
 @(test)
-native_engine_binding_keeps_handoff_boundary_leaf_private :: proc(t: ^testing.T) {
+native_engine_binding_uses_explicit_allocator_with_ambient_forbidden :: proc(t: ^testing.T) {
 	f: Engine_Test
 	engine_test_init(&f, context.allocator)
 	fx := engine_test_effects(&f)
-	if !engine_test_verified(t, &f, &fx) do return
-	engine_test_next(&f, .Handoff, .Copy)
-	leaf: [len("handoff")]u8
-	copy(leaf[:], "handoff")
-	f.input.grant.destination.leaf = string(leaf[:])
-	f.approval.binding.destination = f.input.grant.destination
-	fx.execute = proc(data: rawptr, b: Engine_Boundary, inv: ^Tool_Invocation) -> (Tool_Execution, Tool_Observation, Engine_Outcome) {
-		e, observed, o := engine_test_execute(data, b, inv)
-		binding_flip_byte(b.grant.destination.leaf)
-		return e, observed, o
+	p: Engine_Result
+	{
+		context.allocator = mem.panic_allocator()
+		p = engine_produce(&f.input, &fx)
 	}
-	count := f.trace_count
-	r := engine_handoff(&f.input, &fx, f.verified, f.approval)
-	testing.expect_value(t, string(leaf[:]), "handoff")
-	testing.expect_value(t, r.outcome, Engine_Outcome{.Unknown, .Identity, .None})
-	testing.expect_value(t, r.tool, Tool_Error.Identity)
-	testing.expect_value(t, r.row.s.progress.last, di.Effect.Copy_Records)
-	testing.expect_value(t, r.row.s.progress.stopped_at, di.Effect.Copy_Image)
-	testing.expect_value(t, r.row.s.phase, di.Phase.Recovery)
-	testing.expect_value(t, r.row.s.cleanup, di.Cleanup.Contained)
-	testing.expect_value(t, f.trace_count, count+1)
-	testing.expect_value(t, f.trace[count], Tool_Intent{.Validate_Ticket, .DMG, false})
-	testing.expect_value(t, f.cleanup_request.boundary.grant.destination.leaf, "handoff")
-	testing.expect_value(t, f.moves, 0)
-	testing.expect_value(t, r.moved, Engine_Moved{})
-	testing.expect_value(t, r.receipt, Engine_Receipt{})
+	if !testing.expect_value(t, p.outcome, engine_ok()) do return
+	f.produced = p.produced
+	engine_test_next(&f, .Verify, .Candidate)
+	v: Engine_Result
+	{
+		context.allocator = mem.panic_allocator()
+		v = engine_verify(&f.input, &fx, f.produced)
+	}
+	if !testing.expect_value(t, v.outcome, engine_ok()) do return
+	f.verified = v.verified
+	engine_test_next(&f, .Handoff, .Copy)
+	h: Engine_Result
+	{
+		context.allocator = mem.panic_allocator()
+		h = engine_handoff(&f.input, &fx, f.verified, f.approval)
+	}
+	testing.expect_value(t, h.outcome, engine_ok())
+	testing.expect_value(t, h.row.s.progress.last, di.Effect.Durable_Reopen)
+	testing.expect_value(t, f.moves, 1)
+}
+
+@(test)
+native_engine_binding_keeps_handoff_boundary_leaf_private :: proc(t: ^testing.T) {
+	cases := [?]struct {fault: Binding_Fault, outcome: Engine_Outcome}{
+		{.None, engine_ok()},
+		{.No_Start, engine_ok()},
+		{.No_Start, engine_refuse(.Cancelled)},
+	}
+	for c in cases {
+		s := Binding_Test{fault = c.fault, outcome = c.outcome}
+		f := &s.fixture
+		engine_test_init(f, context.allocator)
+		fx := engine_test_effects(f)
+		if !engine_test_verified(t, f, &fx) do return
+		engine_test_next(f, .Handoff, .Copy)
+		leaf: [len("handoff")]u8
+		copy(leaf[:], "handoff")
+		f.input.grant.destination.leaf = string(leaf[:])
+		f.approval.binding.destination = f.input.grant.destination
+		fx.execute = proc(data: rawptr, b: Engine_Boundary, inv: ^Tool_Invocation) -> (Tool_Execution, Tool_Observation, Engine_Outcome) {
+			state := cast(^Binding_Test)data
+			if state.fault == .No_Start {
+				e := binding_no_start(state, inv)
+				binding_flip_byte(b.grant.destination.leaf)
+				return e, {}, state.outcome
+			}
+			e, observed, o := engine_test_execute(data, b, inv)
+			binding_flip_byte(b.grant.destination.leaf)
+			return e, observed, o
+		}
+		count := f.trace_count
+		r := engine_handoff(&f.input, &fx, f.verified, f.approval)
+		refused := c.outcome.status == .Refused
+		testing.expect_value(t, string(leaf[:]), "handoff")
+		testing.expect_value(t, r.outcome, Engine_Outcome{.Unknown, .Cancelled if refused else .Identity, .None})
+		testing.expect_value(t, r.tool, Tool_Error.Invalid if refused else .Identity)
+		testing.expect_value(t, r.row.s.progress.last, di.Effect.Copy_Records)
+		testing.expect_value(t, r.row.s.progress.stopped_at, di.Effect.Copy_Image)
+		testing.expect_value(t, r.row.s.phase, di.Phase.Recovery)
+		testing.expect_value(t, r.row.s.cleanup, di.Cleanup.Contained)
+		testing.expect_value(t, f.trace_count, count+1)
+		testing.expect_value(t, f.trace[count], Tool_Intent{.Validate_Ticket, .DMG, false})
+		testing.expect_value(t, f.cleanup_request.boundary.grant.destination.leaf, "handoff")
+		testing.expect_value(t, f.moves, 0)
+		testing.expect_value(t, r.moved, Engine_Moved{})
+		testing.expect_value(t, r.receipt, Engine_Receipt{})
+	}
 }
