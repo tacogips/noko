@@ -76,12 +76,12 @@ module account_handoff {
     if (c.highTicket < lastTicket) slotLease(c, c.highTicket + 1) else noLease
 
   pure def alternate(value: int): int = if (value == 1) 2 else 1
-  pure def observedLease(lease: Lease, field: str): Lease =
-    if (field == "missing") noLease
-    else if (field == "incarnation") lease.with("incarnation", alternate(lease.incarnation))
-    else if (field == "slotIndex") lease.with("slotIndex", 2)
-    else if (field == "generation") lease.with("generation", alternate(lease.generation))
-    else if (field == "ticket") lease.with("ticket", alternate(lease.ticket))
+  pure def observedLease(lease: Lease, changedField: str): Lease =
+    if (changedField == "missing") noLease
+    else if (changedField == "incarnation") lease.with("incarnation", alternate(lease.incarnation))
+    else if (changedField == "slotIndex") lease.with("slotIndex", 2)
+    else if (changedField == "generation") lease.with("generation", alternate(lease.generation))
+    else if (changedField == "ticket") lease.with("ticket", alternate(lease.ticket))
     else lease
 
   pure def wakeResult(wakeInput: str): str =
@@ -352,7 +352,7 @@ module account_handoff {
 
   // One differing field at a time, plus absence and a real delayed handback.
   pure def leaseObservations(lease: Lease): Set[Lease] =
-    if (lease == noLease) Set(noLease) else leaseCases.map(field => observedLease(lease, field))
+    if (lease == noLease) Set(noLease) else leaseCases.map(changedField => observedLease(lease, changedField))
 
   action step = {
     val old = s
@@ -386,8 +386,8 @@ module account_handoff {
       nondet disposition = returnKinds.oneOf()
       nondet wakeInput = wakeInputs.oneOf()
       handback(old.loan, disposition, wakeInput),
-      nondet field = mismatches.oneOf()
-      handback(observedLease(old.loan, field), "complete", "na"),
+      nondet changedField = mismatches.oneOf()
+      handback(observedLease(old.loan, changedField), "complete", "na"),
       nondet seen = leaseObservations(old.loan).union(Set(old.retired)).oneOf()
       nondet scheduling = schedules.oneOf()
       collect(seen, scheduling),
