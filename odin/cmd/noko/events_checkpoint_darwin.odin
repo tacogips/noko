@@ -301,9 +301,9 @@ ees_source_lock :: proc(fd: i32, mode: i32 = 2 | 4) -> bool {
 ees_checkpoint_shape :: proc(reader: ^Ees_Reader, cp: ^Ees_Checkpoint) -> bool {
 	if reader.mode == .Remote {
 		op := reader.remote.descriptor.operation
-		if !evs.remote_position_valid(op, cp.remote_position) do return false
+		if !evs.remote_position_valid(op, cp.remote_position, reader.binding.id) do return false
 		if cp.batch == "" do return true
-		return evs.remote_advances(op, cp.remote_position, cp.remote_candidate)
+		return evs.remote_advances(op, cp.remote_position, cp.remote_candidate, reader.binding.id)
 	}
 	if !ees_checkpoint_position_valid(reader.binding.adapter, cp.position) do return false
 	if cp.batch == "" do return true

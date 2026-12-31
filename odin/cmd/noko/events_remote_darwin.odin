@@ -23,6 +23,7 @@ Ees_Remote_Driver :: struct {
 	exchange: proc(user: rawptr, request: evs.Remote_Request) -> evs.Remote_Observation,
 	admit: proc(state: rawptr, result: evs.Remote_Observation) -> Ees_Done,
 	settled: proc(state: rawptr, position: evs.Remote_Position) -> bool,
+	notice: proc(state: rawptr) -> string,
 	close: proc(state: rawptr) -> bool,
 }
 
@@ -785,6 +786,11 @@ ees_remote_pass :: proc(server: ^Ees_Server, reader: ^Ees_Reader, cp: ^Ees_Check
 		if job.worker != nil {
 			thread.destroy(job.worker)
 			job.worker = nil
+			if r.driver.notice != nil {
+				if message := r.driver.notice(r.state); message != "" {
+					_ = ees_write(.Err, message)
+				}
+			}
 		}
 		if !ees_remote_controls_current(host, reader, a) do ees_remote_cancel(r)
 		if sync.atomic_load(&job.cancel) == 0 {
@@ -896,9 +902,20 @@ ees_remote_accept :: proc(server: ^Ees_Server, reader: ^Ees_Reader, cp: ^Ees_Che
 			ees_source_disable(reader)
 			return true
 		}
-		#partial switch ees_remote_check_page_log(server, reader, cp, a) {
+		all_indexed := false
+		#partial switch ees_remote_check_page_log(server, reader, cp, a, &all_indexed) {
 		case .Contended, .Busy, .Full: return false
 		case .Ok:
+			if r.descriptor.operation == .Relay_Stream && (all_indexed || unchanged) {
+				// Reconnect has no upstream cursor. Any already settled relay
+				// ID may be replayed, not just the last checkpoint token.
+				if !all_indexed {
+					ees_source_disable(reader)
+				} else {
+					reader.due, r.wait = {}, 0
+				}
+				return true
+			}
 			if unchanged {
 				if !ees_remote_all_seen(reader, cp, a) do ees_source_disable(reader)
 				reader.due, r.wait = time.tick_now(), time.Second
@@ -936,7 +953,7 @@ ees_remote_candidate :: proc(host: ^Ees_Sources, reader: ^Ees_Reader, cp: ^Ees_C
 		return false
 	}
 	cp.remote_candidate = {cp.remote_position.batch+1, result.token}
-	if !unchanged && !evs.remote_advances(op, cp.remote_position, cp.remote_candidate) do return false
+	if !unchanged && !evs.remote_advances(op, cp.remote_position, cp.remote_candidate, reader.binding.id) do return false
 	cp.events = make([dynamic]string, a)
 	n := len(result.events)
 	if reserve(&cp.events, n) != nil do return false

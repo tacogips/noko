@@ -57,3 +57,21 @@ remote_checkpoints_require_contiguous_typed_positions :: proc(t: ^testing.T) {
 		testing.expect(t, !remote_frame_authority(value))
 	}
 }
+
+@(test)
+remote_relay_checkpoints_bind_the_settled_event_identity :: proc(t: ^testing.T) {
+	digest :: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	next_digest :: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdee"
+	first := Remote_Position{1, "relay:" + digest}
+	second := Remote_Position{2, "relay:" + next_digest}
+	for op in ([?]Remote_Operation{.Relay_Stream, .Relay_Verify}) {
+		testing.expect(t, remote_position_valid(op, {1, digest}, "relay"))
+		testing.expect(t, remote_advances(op, {}, first, "relay"))
+		testing.expect(t, remote_advances(op, first, second, "relay"))
+		testing.expect(t, !remote_position_valid(op, {1, ":" + digest}, "relay"))
+		testing.expect(t, !remote_position_valid(op, {1, "relay:" + digest + "a"}, "relay"))
+		testing.expect(t, !remote_position_valid(op, first, "other"))
+		testing.expect(t, !remote_advances(op, first, {2, first.token}, "relay"))
+		testing.expect(t, !remote_advances(op, first, {3, second.token}, "relay"))
+	}
+}

@@ -66,16 +66,12 @@ events_origin_relay_stream :: proc(t: ^testing.T) {
 	if ok do testing.expect_value(t, dials, 2)
 }
 
-@(private = "file")
-origin_relay_open :: proc(user: rawptr, host: ^Ees_Sources, reader: ^Ees_Reader, _: mem.Allocator) -> (rawptr, bool) {
-	return ees_relay_open({
-		descriptor = reader.remote.descriptor,
-		binding = reader.store.binding,
-		base_fd = host.remote.base_fd,
-		store = &reader.store,
-		existing_position = len(reader.store.data) != 0,
-		test = (^transport.Test_Setup)(user),
-	}, host.allocator)
+@(test)
+events_origin_relay_reopen :: proc(t: ^testing.T) {
+	args := []string{"serve", "--source-grants", "--remote-sources",
+	                 "--runtime-environment-channel", "stdin", "--limit", "1"}
+	dials, ok := chat_peer_serve(t, args, relay_stream = true)
+	if ok do testing.expect_value(t, dials, 1)
 }
 
 @(private = "file")
@@ -104,17 +100,9 @@ chat_peer_serve :: proc(t: ^testing.T, args: []string, relay_stream := false) ->
 		ees_chat_test_open = nil
 		chat_peer_setup = {}
 	}
-	exit: int
-	if relay_stream {
-		drivers := ees_remote_drivers()
-		ees_relay_install(&drivers)
-		drivers[.Relay_Stream].open = origin_relay_open
-		// lifetime: ees_command drains the reader before the trust store is destroyed.
-		drivers[.Relay_Stream].user = &chat_peer_setup
-		exit = ees_command(args, drivers)
-	} else {
-		exit = events_main(args)
-	}
+	if relay_stream do ees_relay_test_setup = &chat_peer_setup
+	defer ees_relay_test_setup = nil
+	exit := events_main(args)
 	ok := testing.expect_value(t, exit, expected)
 	return sync.atomic_load(&chat_peer_dials), ok
 }

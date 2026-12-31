@@ -1,6 +1,7 @@
 #+build darwin
 package main
 
+import "base:runtime"
 import "core:c"
 import "core:mem"
 import "core:strings"
@@ -20,9 +21,36 @@ EES_RELAY_HELP :: "  Webhooky remote source operations: relay.stream (authentica
                   "  relay.verify (original signed HTTP frames, private registration required).\n" +
                   "  After a disconnect, upstream redelivery determines whether there is a gap.\n"
 
-ees_relay_install :: proc(drivers: ^Ees_Remote_Drivers) {
-	drivers[.Relay_Stream] = ees_relay_driver()
-	drivers[.Relay_Verify] = ees_relay_driver()
+@(init)
+@(private = "file")
+ees_relay_register_stream :: proc "contextless" () {
+	context = runtime.default_context()
+	driver := ees_relay_driver()
+	driver.open = ees_relay_stream_open
+	ees_remote_register(.Relay_Stream, driver)
+}
+
+when ODIN_TEST {
+	// Only the native loopback probe can supply test trust and routing.
+	ees_relay_test_setup: ^tr.Test_Setup
+}
+
+@(private = "file")
+ees_relay_stream_open :: proc(_: rawptr, host: ^Ees_Sources, reader: ^Ees_Reader, _: mem.Allocator) -> (rawptr, bool) {
+	r := &reader.remote
+	if _, valid := relay.credentials(r.descriptor.binding.endpoint, r.credentials[:r.secret_count]); !valid {
+		return nil, false
+	}
+	options := Ees_Relay_Options{
+		descriptor = r.descriptor,
+		binding = reader.store.binding,
+		base_fd = host.remote.base_fd,
+		store = &reader.store,
+	}
+	// lifetime: the source owner joins exchanges and closes the session
+	// before releasing the reader, store or test transport configuration.
+	when ODIN_TEST {options.test = ees_relay_test_setup}
+	return ees_relay_open(options, host.allocator)
 }
 
 // Used during strict v2 binding, including suppressed runs. Names are the
@@ -298,11 +326,11 @@ ees_relay_notice :: proc(state: rawptr) -> string {
 	s := (^Ees_Relay_State)(state)
 	switch relay.supervisor_notice(&s.session) {
 	case .None: return ""
-	case .Disconnected: return "relay disconnected; an upstream delivery gap is possible"
-	case .Clean_Close: return "relay closed; an upstream delivery gap is possible"
-	case .Deadline: return "relay run deadline reached; an upstream delivery gap is possible"
-	case .Policy: return "relay admission refused"
-	case .Unsafe_Output: return "relay output refused"
+	case .Disconnected: return "noko: events serve: relay disconnected; an upstream delivery gap is possible\n"
+	case .Clean_Close: return "noko: events serve: relay closed; an upstream delivery gap is possible\n"
+	case .Deadline: return "noko: events serve: relay run deadline reached; an upstream delivery gap is possible\n"
+	case .Policy: return "noko: events serve: relay admission refused\n"
+	case .Unsafe_Output: return "noko: events serve: relay output refused\n"
 	}
 	return ""
 }
@@ -311,7 +339,7 @@ ees_relay_notice :: proc(state: rawptr) -> string {
 // and ees_relay_prepare for the two owner-side typed handoffs.
 ees_relay_driver :: proc() -> Ees_Remote_Driver {
 	return {current = ees_relay_current, recover = ees_relay_recover, exchange = ees_relay_exchange,
-		settled = ees_relay_settled, close = ees_relay_close}
+		settled = ees_relay_settled, close = ees_relay_close, notice = ees_relay_notice}
 }
 
 foreign import relay_sql "../../../vendor/hako/.raven/libhako_sqlite.a"

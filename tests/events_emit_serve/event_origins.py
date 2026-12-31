@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import ssl
 import subprocess
 import tempfile
 import threading
@@ -512,34 +513,91 @@ def relay_authority(box):
 class RelayPeer(Server):
     """Send a complete record, lose a partial record, then redeliver both."""
 
+    def __init__(self, *args, reopening=False):
+        self.reopening = reopening
+        self.drained = threading.Event()
+        super().__init__(*args)
+
     @staticmethod
     def wire(record):
         data = json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode()
         assert len(data) < 126
         return bytes((0x82, len(data))) + data
 
+    @classmethod
+    def record(cls, number):
+        return cls.wire({"t": 1, "fetched": False, "payload": {"n": number, "text": "あ"}})
+
     def _answer(self, conn, request):
         with self.lock:
             self.requests.append(request)
             attempt = len(self.requests)
         headers = {name.lower(): value for name, value in request["headers"]}
-        if attempt > 2 or "sec-websocket-key" not in headers:
+        if attempt > (1 if self.reopening else 2) or "sec-websocket-key" not in headers:
             return
         nonce = headers["sec-websocket-key"].encode()
         accept = base64.b64encode(hashlib.sha1(nonce + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest())
         upgrade = (b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                    b"Sec-WebSocket-Accept: " + accept + b"\r\n\r\n")
         first = self.wire({"t": 1, "fetched": False, "payload": {"text": "あ", "n": 9007199254740992}})
-        second = self.wire({"t": 1, "fetched": False, "payload": {"n": 9007199254740993, "text": "あ"}})
-        if attempt == 1:
+        second = self.record(9007199254740993)
+        if self.reopening:
+            # Replay an older settled identity first, then the last settled
+            # identity. Neither can consume a fresh local batch or the limit.
+            conn.sendall(upgrade + first + second + self.record(9007199254740994))
+        elif attempt == 1:
             for byte in upgrade + first + second[:-1]:
                 conn.sendall(bytes([byte]))
+            return
         else:
             overlap = self.wire({"payload": {"n": 9007199254740992, "text": "あ"}, "t": 1, "fetched": False})
             conn.sendall(upgrade + overlap + second)
-            # Keep the subscription alive until the owner reaches its limit.
-            while conn.recv(4096):
-                pass
+        # The socket's existing bound applies while the owner settles the
+        # final head. Only a client shutdown completes the fixture.
+        try:
+            if conn.recv(1):
+                return
+        except (ConnectionResetError, ssl.SSLEOFError):
+            pass
+        self.drained.set()
+
+
+def relay_run(box, pki, data, *, reopening=False):
+    with RelayPeer(*pki.leaves["good"], reopening=reopening) as peer:
+        env = dict(box.env, CHAT_INPUT_CA=str(pki.ca_pem), CHAT_INPUT_PORT=str(peer.port), CHAT_INPUT_EXIT="0")
+        test = "events_origin_relay_reopen" if reopening else "events_origin_relay_stream"
+        with box.serve(([box.test, f"-tests:main.{test}"], env), data) as (child, output):
+            def checked_output():
+                stdout, stderr = output()
+                assert all(secret not in stdout + stderr for secret in (b"fixture-api-key", b"fixture-api-secret"))
+                return stdout, stderr
+
+            try:
+                rc = child.wait(timeout=TIMEOUT)
+            except subprocess.TimeoutExpired as exc:
+                stdout, stderr = checked_output()
+                with peer.lock:
+                    counts = (len(peer.requests), peer.connections)
+                raise AssertionError((counts, stdout[-800:], stderr[-800:])) from exc
+            stdout, stderr = checked_output()
+            assert rc == 0 and b'"stopped":true' in stdout, (rc, stdout[-800:], stderr[-800:])
+            assert b'"ready":true' in stderr
+            gap = b"relay disconnected; an upstream delivery gap is possible"
+            assert stderr.count(gap) == (0 if reopening else 1)
+        with peer.lock:
+            requests = list(peer.requests)
+        expected = 1 if reopening else 2
+        assert len(requests) == expected and peer.connections == expected
+        keys = []
+        for request in requests:
+            headers = {name.lower(): value for name, value in request["headers"]}
+            assert request["method"] == "GET" and request["path"] == "/_ws/fixture" and request["body"] == b""
+            assert headers["authorization"] == "Bearer fixture-api-key:fixture-api-secret"
+            assert headers["upgrade"].lower() == "websocket"
+            assert headers["sec-websocket-version"] == "13"
+            keys.append(base64.b64decode(headers["sec-websocket-key"], validate=True))
+        assert all(len(key) == 16 for key in keys) and len(set(keys)) == expected
+    assert peer.drained.is_set(), "relay subscription did not shut down after settlement"
 
 
 def relay_resume(box, pki):
@@ -554,26 +612,7 @@ def relay_resume(box, pki):
     ]})
     data = frame(dict(WEBHOOKY_BASE_URL=ENDPOINT, WEBHOOKY_API_KEY="fixture-api-key",
                       WEBHOOKY_API_SECRET="fixture-api-secret"))
-    with RelayPeer(*pki.leaves["good"]) as peer:
-        env = dict(box.env, CHAT_INPUT_CA=str(pki.ca_pem), CHAT_INPUT_PORT=str(peer.port), CHAT_INPUT_EXIT="0")
-        native = [box.test, "-tests:main.events_origin_relay_stream"]
-        with box.serve((native, env), data) as (child, output):
-            rc = child.wait(timeout=TIMEOUT)
-            stdout, stderr = output()
-            assert rc == 0 and b'"stopped":true' in stdout, (rc, stdout[-800:], stderr[-800:])
-            assert b'"ready":true' in stderr
-            assert all(secret not in stdout + stderr for secret in (b"fixture-api-key", b"fixture-api-secret"))
-        with peer.lock:
-            requests = list(peer.requests)
-        assert len(requests) == 2 and peer.connections == 2
-        keys = []
-        for request in requests:
-            headers = {name.lower(): value for name, value in request["headers"]}
-            assert request["method"] == "GET" and request["path"] == "/_ws/fixture" and request["body"] == b""
-            assert headers["authorization"] == "Bearer fixture-api-key:fixture-api-secret"
-            assert headers["upgrade"].lower() == "websocket"
-            keys.append(base64.b64decode(headers["sec-websocket-key"], validate=True))
-        assert all(len(key) == 16 for key in keys) and keys[0] != keys[1]
+    relay_run(box, pki, data)
     rows = box.receipts()
     assert [row["envelope"]["payload"] for row in rows] == [
         {"n": 9007199254740992, "text": "あ"}, {"n": 9007199254740993, "text": "あ"}
@@ -585,6 +624,18 @@ def relay_resume(box, pki):
         expected.append("relay:" + digest(canonical))
     assert [r["event_id"] for r in rows] == expected and len({r["receipt_id"] for r in rows}) == 2
     assert state(box.events, "relay")["position"] == {"batch": 2, "token": expected[-1]}
+    assert not box.db.exists()
+
+    before = box.log.read_bytes()
+    relay_run(box, pki, data, reopening=True)
+    assert box.log.read_bytes().startswith(before)
+    old, fresh = box.receipts()[:2], box.receipts()[2:]
+    assert old == rows and len(fresh) == 1
+    third, = fresh
+    next_id = "relay:" + digest('{"n":9007199254740994,"text":"あ"}.1'.encode())
+    assert third["event_id"] == next_id and third["outcome"]["kind"] == "dispatched"
+    assert third["envelope"]["payload"] == {"n": 9007199254740994, "text": "あ"}
+    assert state(box.events, "relay")["position"] == {"batch": 3, "token": next_id}
     assert not box.db.exists()
 
 

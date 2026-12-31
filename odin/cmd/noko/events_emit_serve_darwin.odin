@@ -48,7 +48,7 @@ EES_USAGE_SERVE :: "Usage: noko events serve [--limit N] [--dry-run|--read-only]
 	"Keep the remote event BASE and its private event files and directories ACL-free.\n" +
 	"Above BASE, macOS permits the local account home's standard everyone deny delete ACL.\n" + EES_USAGE_GRANT +
 	"Cron sources fire while the server runs. With --routine-store the active routines of ROOT fire too.\n" +
-	EES_CHAT_HELP
+	EES_CHAT_HELP + EES_RELAY_HELP
 
 @(private = "file")
 EES_MAX_CONFIG :: 1 << 20

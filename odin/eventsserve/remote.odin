@@ -294,7 +294,7 @@ remote_slack_compare :: proc(a, b: string) -> (order: int, ok: bool) {
 	return 0, true
 }
 
-remote_position_valid :: proc(op: Remote_Operation, p: Remote_Position) -> bool {
+remote_position_valid :: proc(op: Remote_Operation, p: Remote_Position, source := "") -> bool {
 	if p.batch == 0 do return p.token == ""
 	if p.batch < 0 || !remote_token(p.token) do return false
 	#partial switch op {
@@ -305,13 +305,18 @@ remote_position_valid :: proc(op: Remote_Operation, p: Remote_Position) -> bool 
 		_, valid := remote_slack_compare(p.token, p.token)
 		return valid
 	case .Relay_Stream, .Relay_Verify:
-		return remote_digest_string(p.token)
+		// The native relay uses the settled event ID as its position.
+		// Keep accepting the original bare-digest checkpoint format.
+		if remote_digest_string(p.token) do return true
+		separator := strings.last_index_byte(p.token, ':')
+		return separator > 0 && (source == "" || p.token[:separator] == source) &&
+			remote_digest_string(p.token[separator+1:])
 	}
 	return op == .Matrix_Sync
 }
 
-remote_advances :: proc(op: Remote_Operation, old, candidate: Remote_Position) -> bool {
-	if !remote_position_valid(op, old) || !remote_position_valid(op, candidate) ||
+remote_advances :: proc(op: Remote_Operation, old, candidate: Remote_Position, source := "") -> bool {
+	if !remote_position_valid(op, old, source) || !remote_position_valid(op, candidate, source) ||
 	   candidate.batch <= old.batch || candidate.batch - old.batch != 1 {
 		return false
 	}

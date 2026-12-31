@@ -331,6 +331,7 @@ ees_sources_bind :: proc(host: ^Ees_Sources, grants: ^evs.Doc, a, scratch: mem.A
 		extra := ees_source_descriptor(&reader, &c.doc, descriptor, a) or_return
 		if live {
 			remote := evs.remote_grant(grants, row, &c.doc, descriptor, reader.binding, reader.names[:], a) or_return
+			if adapter == .Webhooky && !ees_relay_descriptor(&c.doc, descriptor, remote) do return false
 			reader.binding = remote.binding
 			reader.remote.descriptor = remote
 			reader.remote.driver = host.remote.drivers[remote.operation]
@@ -798,6 +799,7 @@ ees_remote_page_valid :: proc(reader: ^Ees_Reader, cp: ^Ees_Checkpoint, a: mem.A
 		return false
 	}
 	descriptor := reader.remote.descriptor
+	if descriptor.operation == .Relay_Stream && len(cp.events) != 1 do return false
 	for text, i in cp.events {
 		d := evs.parse(transmute([]u8)text, a, evs.MAX_CONFIG_DEPTH-1) or_return
 		e := evs.envelope_full(&d) or_return
@@ -814,7 +816,9 @@ ees_remote_page_valid :: proc(reader: ^Ees_Reader, cp: ^Ees_Checkpoint, a: mem.A
 			   evs.source_text(&d, e.payload, "since") != cp.remote_candidate.token {
 				return false
 			}
-		case .Relay_Stream, .Relay_Verify:
+		case .Relay_Stream:
+			if route != {} || e.event_id != cp.remote_candidate.token do return false
+		case .Relay_Verify:
 			if route != {} do return false
 		case .None:
 			return false

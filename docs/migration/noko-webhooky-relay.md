@@ -87,8 +87,11 @@ supply this intact signed frame.
 ## Settlement and reconnects
 
 The serve owner reads one complete candidate at a time, pauses while its
-head is held, and keeps settled identities across reconnects. A verified
-candidate gets a private SQLite replay entry and pending handoff in one
+head is held, and keeps settled identities across reconnects. A stream
+checkpoint records the last committed event ID in
+`<source_id>:<lowercase-sha256>` form. Redelivery of any indexed stream
+event with matching content leaves the batch and dispatch limit unchanged.
+A verified candidate gets a private SQLite replay entry and pending handoff in one
 transaction before checkpoint publication. Pending handoffs survive
 restart and clear only after settlement. Their replay keys are eligible
 for expiry after the handoff clears. Keep the private relay replay
@@ -103,9 +106,10 @@ pending work. The host can discard partially received or uncommitted data.
 
 ## Serve composition
 
-The relay adapter supplies `ees_relay_install`, `ees_relay_descriptor`,
-`ees_relay_registration_id`, `ees_relay_open`, and `ees_relay_prepare`.
-Append `EES_RELAY_HELP` to serve usage. Bind the registration ID into the
+The stock stream driver registers in the production serve composition.
+Serve usage includes the relay operation descriptions. The adapter supplies
+`ees_relay_descriptor`, `ees_relay_registration_id`, `ees_relay_open`,
+and `ees_relay_prepare`. Bind the registration ID into the
 relay tuple and separately pin the registration file digest in the grant.
 At second parse, reject remote webhooky sources with extra grant fields,
 channel overlap, or conflicting cursor and source reservations. For dry

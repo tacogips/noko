@@ -273,7 +273,8 @@ ees_remote_preflight :: proc(run: ^Ees_Run, log: ^Ees_Log, e: evs.Envelope, a: m
 	return .Ok if ees_checkpoint_save(offer.host, &reader.store, cp^, a) else .Uncertain
 }
 
-ees_remote_check_page_log :: proc(server: ^Ees_Server, reader: ^Ees_Reader, cp: ^Ees_Checkpoint, a: mem.Allocator) -> Ees_Done {
+ees_remote_check_page_log :: proc(server: ^Ees_Server, reader: ^Ees_Reader, cp: ^Ees_Checkpoint, a: mem.Allocator,
+	all_indexed: ^bool = nil) -> Ees_Done {
 	guard: Ees_Guard
 	_ = ees_guard_init(&guard, a)
 	log: Ees_Log
@@ -325,7 +326,9 @@ ees_remote_check_page_log :: proc(server: ^Ees_Server, reader: ^Ees_Reader, cp: 
 		}
 	}
 	if rules <= 0 || new_count > (EES_REMOTE_SEEN_MAX - cp.seen_count) / rules do return .Full
-	return .Ok if ees_log_close(&log) else .Uncertain
+	if !ees_log_close(&log) do return .Uncertain
+	if all_indexed != nil do all_indexed^ = new_count == 0
+	return .Ok
 }
 
 @(private = "file")
