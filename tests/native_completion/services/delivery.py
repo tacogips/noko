@@ -127,7 +127,8 @@ class CheckedRun(command.OfflineRun):
             relocated = inspect_root / "Noko.app"
             shutil.copytree(app, relocated)
             shutil.copy2(box / "bundle.record", inspect_root / ("bundle-" + generation))
-            api.inspect_controls(self.setup.stage_driver, self.env, workspace, (generation, digest), relocated)
+            api.inspect_controls(self.setup.stage_driver, self.env, workspace, inspect_root,
+                                 (generation, digest), relocated)
         assert build_pin not in self.staged
         self.staged.add(build_pin)
         if number == 1:
