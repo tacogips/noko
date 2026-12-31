@@ -7,6 +7,12 @@ GROUPS = {
     "test:agentusage": (("proof", "tests/agent_usage_settlement/Settlement.lean"),),
     "test:codex-route": (("proof", "tests/codex_route/Selection.lean"),),
     "verify:discovery": (("proof", "odin/operator/proofs/Operator.lean"),),
+    "verify:flowproof": (
+        ("model", "tests/flowproof/selection.qnt"),
+        ("model", "tests/flowproof/publication.qnt"),
+        ("build", "tests/flowproof/corpus"),
+        ("replay", "tests/flowproof/corpus"),
+    ),
     "verify:google-service": (
         ("proof", "tests/google_service/Intent.lean"),
         ("model", "tests/google_service/intent.qnt"),
@@ -102,6 +108,7 @@ LIBRARY_REASON = "imports quint-odin but is no program; raven verify runs no odi
 # Audited replays that use private files or OS services. Do not declare
 # empty inputs for these. Raven must account for every native reuse decision.
 RUNTIME_REPLAYS = frozenset({
+    "tests/flowproof/corpus",
     "odin/catalog/replay",
     "odin/configgraph/replay",
     "odin/configtoml/replay",
@@ -151,5 +158,8 @@ DIRECT = {
     ),
 }
 
-# This call is inside the existing Python gate, immediately after its source scan.
-PYTHON_GROUPS = {"verify:knowledge-operations": "tests/knowledge_operations/check.py"}
+# These gates request their reviewed groups inside the Python driver.
+PYTHON_GROUPS = {
+    "verify:knowledge-operations": "tests/knowledge_operations/check.py",
+    "verify:flowproof": "tests/flowproof/check.py",
+}

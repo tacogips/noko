@@ -378,6 +378,27 @@ def same_plan(first, second):
     return first.inventory() == second.inventory()
 
 
+def validate_flowproof(config, plan):
+    """Both trace bundles are mandatory, even if Raven can reuse the producers."""
+    recorder = "tests/flowproof/corpus"
+    models = [f"tests/flowproof/{name}.qnt" for name in ("selection", "publication")]
+    if config.get("replays", {}).get(recorder) != {"models": models}:
+        raise ValueError("flowproof needs the runtime recorder for both models")
+    required = [("build", recorder, "")]
+    for path in models:
+        name = Path(path).stem
+        expected = dict(main=name, init="init", step="step", invariant="safe",
+                        runs="_run$", seed=12345, samples=1000, steps=60, traces=100)
+        if config.get("models", {}).get(path) != expected:
+            raise ValueError(f"unexpected flowproof simulation recipe: {path}")
+        required.append(("model", path, f" (simulate 1000x60, runs matching _run$, main {name}, init init, step step)"))
+        required.append(("replay", recorder, f" ({path})"))
+    observed = [(part.kind, part.path, part.detail) for part in plan.parts.values()
+                if not (part.kind == "tool" and part.path == "quint")]
+    if sorted(observed) != sorted(required):
+        raise ValueError("flowproof requires one build, both simulations and both replay labels")
+
+
 def validate_plan(root, config, plan, requirements, selectors, parent=None):
     if parent is not None:
         if not plan.parts.keys() <= parent.parts.keys() or not plan.skipped.items() <= parent.skipped.items():
@@ -386,6 +407,8 @@ def validate_plan(root, config, plan, requirements, selectors, parent=None):
             if any(under(part.path, selector) for selector in selectors) and part.label not in plan.parts:
                 raise ValueError(f"fresh repair omitted sibling variant: {part.label}")
     elif selectors != (".",):
+        if requirements == GROUPS["verify:flowproof"]:
+            validate_flowproof(config, plan)
         for kind, path in requirements:
             if not any(part.kind == kind and part.path == path for part in plan.parts.values()):
                 raise ValueError(f"missing required Raven part: {kind} {path}")

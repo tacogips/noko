@@ -168,6 +168,28 @@
     "tests/agent_usage_settlement/Settlement.qnt": {
       "invariant": "invariant"
     },
+    "tests/flowproof/publication.qnt": {
+      "main": "publication",
+      "init": "init",
+      "step": "step",
+      "invariant": "safe",
+      "runs": "_run$",
+      "seed": 12345,
+      "samples": 1000,
+      "steps": 60,
+      "traces": 100
+    },
+    "tests/flowproof/selection.qnt": {
+      "main": "selection",
+      "init": "init",
+      "step": "step",
+      "invariant": "safe",
+      "runs": "_run$",
+      "seed": 12345,
+      "samples": 1000,
+      "steps": 60,
+      "traces": 100
+    },
     "tests/google_service/intent.qnt": {
       "invariant": "safety",
       "steps": 24,
@@ -1268,6 +1290,12 @@
     },
     "tests/durable_window/replay": {
       "inputs": []
+    },
+    "tests/flowproof/corpus": {
+      "models": [
+        "tests/flowproof/selection.qnt",
+        "tests/flowproof/publication.qnt"
+      ]
     },
     "tests/graphql_catalog_roots/replay": {
       "inputs": []
