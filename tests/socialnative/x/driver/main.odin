@@ -258,12 +258,15 @@ main :: proc() {
 	if path_error != nil {fail("fixture path")}
 	port, port_ok := strconv.parse_u64(os.args[3], 10)
 	if !port_ok || port == 0 || port > u64(max(u16)) {fail("fixture port")}
-	dir := posix.open(path, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
-	if dir < 0 {fail("fixture directory")}
-	defer if posix.close(dir) != .OK {fail("close fixture directory")}
+	path_dir := posix.open(path, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
+	if path_dir < 0 {fail("fixture directory")}
+	defer if posix.close(path_dir) != .OK {fail("close fixture directory")}
+	dir := path_dir
 	when journal.RACE_AUDIT {
-		if race.fds[.Directory] != 0 && !race_pin_matches(race.fds[.Directory], dir) {
-			fail("fixture race directory pin")
+		if pin := race.fds[.Directory]; pin != 0 {
+			if !race_pin_matches(pin, path_dir) {fail("fixture race directory pin")}
+			// Borrow the recorded descriptor through the invocation. Race_Control owns its close.
+			dir = pin
 		}
 		if race_inspection {
 			race_inspect(dir, os.args[5:], a)
@@ -312,7 +315,7 @@ main :: proc() {
 		now = now, gate = {live = live, active = live, deadline = deadline}, provider = {verify = verify}}
 	when journal.RACE_AUDIT {
 		if race_drop_right {
-			if diagnostic := race_drop_create_post_right(&env, race.fds[.Directory], dir); diagnostic != "" {
+			if diagnostic := race_drop_create_post_right(&env, dir, path_dir); diagnostic != "" {
 				fail(diagnostic)
 			}
 			return

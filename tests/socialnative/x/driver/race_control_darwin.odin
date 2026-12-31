@@ -69,6 +69,8 @@ when journal.RACE_AUDIT {
 			for prior in control.fds {
 				if fd == prior {return false}
 			}
+			// Check inheritance before opening any fixture path that could recycle this number.
+			if posix.fcntl(fd, .GETFD) < 0 {return false}
 			control.fds[key] = fd
 		}
 		hold := posix.getenv("NOKO_X_RACE_HOLD")
