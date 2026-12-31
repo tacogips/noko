@@ -56,11 +56,13 @@ def body(value):
 
 def source(name, operation, operands, account=ACCOUNT, version=1):
     return compact({
-        "format": "noko-plan-2", "id": name, "entryStepId": "use",
-        "nodes": [{"id": "node", "kind": "native",
+        "format": "noko-plan-2", "id": name, "entryStepId": "start",
+        "nodes": [{"id": "seed", "kind": "literal", "text": "start"},
+                  {"id": "node", "kind": "native",
                    "native": {"op": f"calendar.{operation}", "version": version,
                               "account": account, "operands": operands}}],
-        "steps": [{"id": "use", "nodeId": "node"}], "transitions": [],
+        "steps": [{"id": "start", "nodeId": "seed"}, {"id": "use", "nodeId": "node"}],
+        "transitions": [{"fromStepId": "start", "target": {"kind": "local", "toStepId": "use"}}],
     })
 
 
@@ -212,9 +214,23 @@ class Case(direct.Case):
                            stdin=subprocess.DEVNULL, capture_output=True, env=self.job.bare_env,
                            cwd=self.job.dir / "cwd", timeout=30)
         private(p)
-        check((p.returncode == 0 and p.stdout == expected) if expected is not None else
-              (p.returncode != 0 and not p.stdout), f"committed result {rid} differs from expected")
-        return p.stdout
+        # The public session exporter permits literal sinks only for native catalog runs.
+        check((p.returncode, p.stdout, p.stderr) == (1, b"", b"noko session: error: result unavailable\n"),
+              "session export refuses the native Calendar sink")
+        view = json.loads(self.cli(["workflow", "status", "--store", str(self.job.runs), "--run-id", str(rid)]))
+        host = self.job.host(rid)
+        blobs = [file.read_bytes() for file in host.glob("r-*")]
+        if expected is None:
+            check(not blobs and (view["terminal"] is None or view["terminal"]["sink"] is None),
+                  f"run {rid} has no Calendar result")
+            return
+        ref = {"size": str(len(expected)), "hash": hashlib.sha256(expected).hexdigest()}
+        terminal = view["terminal"]
+        check(terminal["cause"] == "succeeded" and terminal["decisive"][1] == "1" and terminal["sink"] == ref,
+              "Calendar effect owns the exact terminal result")
+        check([r["key"][1] for r in view["receipts"]] == ["0", "1"] and view["receipts"][1]["output"] == ref,
+              "Calendar result is bound to the effect receipt")
+        check(blobs == [expected], f"committed Calendar bytes differ for run {rid}")
 
     def requests(self):
         return [(r["method"], r["path"], r["body"]) for r in self.api_peer.requests]
@@ -306,6 +322,7 @@ def write_cases(suite, tester):
             c.api_peer = c.serve(direct.API, effect)
             token = c.register(op, operands)
             c.review(op, token, step="missing", ok=False)
+            c.review(op, token, step="start", ok=False)
             c.review(op, token, "--body", "{}", ok=False)
             other = c.register(op, operands, name="other")
             approval, frozen = c.review(op, token)
@@ -471,7 +488,7 @@ def races_and_cuts(suite, tester):
               "a family receipt alone cannot reconstruct the missing host result")
 
     for name, cut, leaves_effect in [
-        ("before-claim", "catalog_after_create", False), ("after-journal-receipt", "after_receipt_commit:1", True),
+        ("before-claim", "catalog_after_create", False), ("after-journal-receipt", "after_receipt_commit:2", True),
     ]:
         with Case(suite, tester, name) as c:
             c.seed(direct.WRITER)
@@ -482,6 +499,8 @@ def races_and_cuts(suite, tester):
             c.workflow("update", 42, token, approval, crash=cut)
             check(len(c.requests()) == int(leaves_effect), "correct cut effect count")
             c.status("update", approval, "Applied" if leaves_effect else "Ready")
+            if leaves_effect:
+                c.result(42, b'{"id":"E"}\n')
             replacement = source("fixture", "update", {**args, "body": body({"summary": "replacement"})})
             check(c.job.update("fixture", replacement, token, params=(), deps=()) != token, "catalog head advanced")
             c.workflow("update", 42, approval=approval)

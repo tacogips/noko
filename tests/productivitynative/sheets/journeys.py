@@ -100,10 +100,13 @@ def hash_bytes(data):
 
 def plan(op, operands, ident="saved-sheets", account=ACCOUNT, version=1):
     value = {
-        "format": "noko-plan-2", "id": ident, "entryStepId": "use",
-        "nodes": [{"id": "sheet", "kind": "native",
-                   "native": {"op": "sheets." + op, "version": version, "account": account, "operands": operands}}],
-        "steps": [{"id": "use", "nodeId": "sheet"}], "transitions": [],
+        "format": "noko-plan-2", "id": ident, "entryStepId": "start",
+        "nodes": [{"id": "seed", "kind": "literal", "text": "start"},
+                  {"id": "sheet", "kind": "native",
+                   "native": {"op": "sheets." + op, "version": version, "account": account,
+                              "operands": operands}}],
+        "steps": [{"id": "start", "nodeId": "seed"}, {"id": "use", "nodeId": "sheet"}],
+        "transitions": [{"fromStepId": "start", "target": {"kind": "local", "toStepId": "use"}}],
     }
     return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
 
@@ -127,12 +130,15 @@ class Scenario(direct.Case):
         finally:
             self.job.close()
 
-    def cli(self, *args, data=None, ok=True, catalog_access=True):
+    def cli(self, *args, data=None, ok=True, catalog_access=True, exit_code=None, stderr=None):
         p = subprocess.run([self.job.binary, *args], input=data, capture_output=True, timeout=30,
                            cwd=self.job.dir / "cwd", env=self.job.env if catalog_access else self.job.bare_env,
                            pass_fds=self.job.fds if catalog_access else ())
-        require((p.returncode == 0) == ok, f"unexpected CLI status {p.returncode} for {args[:3]}")
+        accepted = (p.returncode == 0) == ok if exit_code is None else p.returncode == exit_code
+        require(accepted, f"unexpected CLI status {p.returncode} for {args[:3]}")
         require(b"canary-" not in p.stdout + p.stderr, "credential reached CLI streams")
+        if stderr is not None:
+            require(p.stderr == stderr, f"unexpected CLI error for {args[:3]}")
         return p.stdout
 
     def register(self, source, ident="saved-sheets", ok=True):
@@ -194,7 +200,7 @@ class Scenario(direct.Case):
             argv += ["--connector-apply", approval["id"], "--connector-confirm", approval["confirmation"]]
         return argv
 
-    def workflow(self, argv, *, crash=False, cut_after_claim=False):
+    def workflow(self, argv, *, crash=None, cut_after_claim=False):
         env = dict(self.job.env if argv[0] == "run" else self.job.bare_env, NO_COLOR="1", OTEL_SDK_DISABLED="true",
                    SHEETS_TEST_WORKFLOW="\n".join(argv),
                    SHEETS_TEST_API_PORT=str(self.servers[direct.SHEETS].port),
@@ -204,7 +210,7 @@ class Scenario(direct.Case):
         if cut_after_claim:
             env["SHEETS_TEST_CUT_AFTER_CLAIM"] = "1"
         if crash:
-            env["RH_CRASH_POINT"] = "after_receipt_commit:1"
+            env["RH_CRASH_POINT"] = crash
         p = subprocess.run([str(self.tester), "-tests:main.sheets_saved_loopback_workflow"], capture_output=True,
                            stdin=subprocess.DEVNULL, env=env, timeout=45, cwd=self.job.dir / "cwd",
                            pass_fds=self.job.fds if argv[0] == "run" else ())
@@ -219,8 +225,21 @@ class Scenario(direct.Case):
 
     def result(self, run=11, expected=REPLY):
         reply = self.cli("session", "result", str(run), "--store", str(self.job.runs),
-                         ok=expected is not None, catalog_access=False)
-        require(reply == (expected or b""), "complete committed result differs from direct output")
+                         catalog_access=False, exit_code=1, stderr=b"noko session: error: result unavailable\n")
+        require(reply == b"", "session export refuses the native Sheets sink")
+        view = json.loads(self.cli("workflow", "status", "--store", str(self.job.runs), "--run-id", str(run),
+                                   catalog_access=False))
+        blobs = [file.read_bytes() for file in self.job.host(run).glob("r-*")]
+        terminal = view["terminal"]
+        if expected is None:
+            require(not blobs and (terminal is None or terminal["sink"] is None), "run has no Sheets result")
+            return
+        ref = {"size": str(len(expected)), "hash": hash_bytes(expected)}
+        require(terminal["cause"] == "succeeded" and terminal["decisive"][1] == "1" and terminal["sink"] == ref,
+                "Sheets effect owns the exact terminal result")
+        require([r["key"][1] for r in view["receipts"]] == ["0", "1"] and view["receipts"][1]["output"] == ref,
+                "Sheets result is bound to the effect receipt")
+        require(blobs == [expected], "complete committed result differs from direct output")
 
 
 class Wire:
@@ -352,6 +371,7 @@ def authority_denials(c, row):
     token = c.register(plan(row.op, operands))
     c.preview(row, token, ok=False, rights=[])
     c.preview(row, token, ok=False, step="other")
+    c.preview(row, token, ok=False, step="start")
     c.preview(row, token, ok=False, account="other")
     c.preview(row, token, ok=False, rights=c.path_args(row) * 2)
     approval = c.preview(row, token)
@@ -469,8 +489,19 @@ def cuts(c, row, mode):
         response = direct.reply(body=b'{"reply":"' + b"x" * 65536 + b'"}')
     wire = Wire(row, response)
     c.api = wire.answer
-    code = c.workflow(c.args(row, token, approval), crash=mode == "journal", cut_after_claim=mode == "claim")
+    crash = {"literal": "after_receipt_commit:1", "journal": "after_receipt_commit:2"}.get(mode)
+    code = c.workflow(c.args(row, token, approval), crash=crash, cut_after_claim=mode == "claim")
     require(code != 0, "cut or invalid output reported success")
+    if mode == "literal":
+        require(c.requests() == [] and c.tokens == 0, "the literal receipt cut preceded the Sheets request")
+        c.status(row, approval, "ready")
+        c.result(expected=None)
+        require(c.workflow(c.args(row, None, approval)) == 0, "resume from the literal receipt failed")
+        wire.check(1)
+        require(len(c.requests()) == 1 and c.tokens == 0, "resuming the literal dispatched the reviewed effect once")
+        c.status(row, approval, "applied")
+        c.result()
+        return
     count = int(mode != "claim")
     require(len(c.api_requests) == count, "wrong amount of effect traffic before the cut")
     wire.check(count)
@@ -509,7 +540,7 @@ def main():
     update = next(row for row in ROWS if row.op == "values_update")
     scenario("login", login_swap, update)
     scenario("race", dual_claim, update)
-    for mode in ("claim", "lost", "oversize", "journal"):
+    for mode in ("claim", "lost", "oversize", "journal", "literal"):
         scenario(mode, cuts, update)
 
 

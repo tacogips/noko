@@ -124,7 +124,7 @@ class Journey:
         self.driver_count = 0
         self.call("workflow", "catalog", "init", catalog=True)
 
-    def call(self, *args, catalog=False, expected=0, env=None):
+    def call(self, *args, catalog=False, expected=0, env=None, stderr=None):
         with ExitStack() as stack:
             fds = stack.enter_context(fixture_fds(self.home)) if catalog else ()
             values = self.env | (env or {})
@@ -135,6 +135,8 @@ class Journey:
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             )
         check_private(run.stdout + run.stderr)
+        if stderr is not None:
+            assert run.stderr == stderr, (args, run.stderr)
         if expected == "denied":
             assert run.returncode > 0, (args, run.returncode, run.stdout, run.stderr)
         elif expected == "observe":
@@ -156,22 +158,28 @@ class Journey:
     def login(self, account, scope, expires=NOW + 3600):
         self.driver_call("put", secrets=SECRETS, account=account, scopes=scope, expires_at=expires)
 
-    def register(self, name, native, *, step="effect", replace=False, expected=0, raw=None):
+    def register(self, name, native, *, step="effect", replace=False, expected=0, raw=None, stderr=None):
         source = encoded({
-            "format": "noko-plan-2", "id": name, "entryStepId": step,
-            "nodes": [{"id": "doc", "kind": "native", "native": native}],
-            "steps": [{"id": step, "nodeId": "doc"}], "transitions": [],
+            "format": "noko-plan-2", "id": name, "entryStepId": "start",
+            "nodes": [{"id": "seed", "kind": "literal", "text": "start"},
+                      {"id": "doc", "kind": "native", "native": native}],
+            "steps": [{"id": "start", "nodeId": "seed"}, {"id": step, "nodeId": "doc"}],
+            "transitions": [{"fromStepId": "start", "target": {"kind": "local", "toStepId": step}}],
         }) + b"\n"
         if raw is not None:
             source = raw(source)
         path = private(self.home / "project" / (name + ".json"), source)
         result = self.call("workflow", "register", path.name, "--output", "json",
-                           *(("--overwrite",) if replace else ()), catalog=True, expected=expected)
+                           *(("--overwrite",) if replace else ()), catalog=True, expected=expected, stderr=stderr)
         if expected != 0:
+            if stderr is not None:
+                assert result == b""
             return None
         registration = json.loads(result)
         assert registration["id"] == name and registration["digest"] == digest(source)
         shown = json.loads(self.call("workflow", "catalog", "show", name, catalog=True))
+        assert shown["graph"] == {"entry": 0, "max_issues": 256, "node_steps": [1, 1],
+                                 "step_node": [0, 1], "edges": [[0, 1]]}
         assert self.call("workflow", "catalog", "export", name, catalog=True) == source
         return shown["snapshot"]
 
@@ -222,6 +230,20 @@ def reads(j):
     op = "document_get"
     grant = rights(op, "reader")
     assert b"document_update" in j.call("connector", "docs", "--help", "--operations")
+    operation = selection(op, "reader", **{"document-id": "D1"})
+
+    def native_entry(source):
+        plan = json.loads(source)
+        plan["entryStepId"] = "effect"
+        plan["nodes"] = plan["nodes"][1:]
+        plan["steps"] = plan["steps"][1:]
+        plan["transitions"] = []
+        return encoded(plan) + b"\n"
+
+    before = j.count()
+    j.register("read-1", operation, expected=1, raw=native_entry, stderr=b"Invalid_Input\n")
+    assert j.call("workflow", "catalog", "show", "read-1", catalog=True, expected=1, stderr=b"Missing\n") == b""
+    assert j.count() == before
     for rid, extra in enumerate([(None, None), *[(tabs, mode) for tabs in ("true", "false") for mode in SUGGESTIONS]], 1):
         tabs, mode = extra
         fields = {"document-id": "D1"}
@@ -319,7 +341,8 @@ def denied_writes(j):
     snapshot = j.register("authority", native)
     before, oauth = j.count()
     for right, step, account, extra in (
-        (None, "effect", "writer", ()), (path, "doc", "writer", ()), (path, "effect", "reader", ()),
+        (None, "effect", "writer", ()), (path, "doc", "writer", ()), (path, "start", "writer", ()),
+        (path, "effect", "reader", ()),
         (path, "effect", "writer", ("--connector-read-grant", path)),
         (path, "effect", "writer", ("--json-file", path)), (path, "effect", "writer", ("--step", "effect")),
     ):
@@ -419,7 +442,8 @@ def interruption(j):
     assert j.status(op, approval)["state"] == "applied" and j.count() == (before + 1, oauth)
     j.wire(before, "POST", "/v1/documents", body)
 
-    for rid, cut in ((102, "after_result_sync"), (103, "after_receipt_commit:1")):
+    # The literal completes first and does not sync a result blob.
+    for rid, cut in ((102, "after_result_sync:1"), (103, "after_receipt_commit:2")):
         approval = j.preview(snapshot, op)
         grant = rights(op, "writer", approval)
         before, oauth = j.count()
@@ -427,13 +451,21 @@ def interruption(j):
         j.wire(before, "POST", "/v1/documents", body)
         assert j.status(op, approval)["state"] == "applied"
         staged = json.loads(j.run(rid, [], verb="status"))
-        if cut == "after_result_sync":
+        literal, *effect = staged["receipts"]
+        assert literal["key"][1] == "0" and literal["disposition"] == "success"
+        assert literal["output"] == {"size": "5", "hash": digest(b"start")}
+        if cut == "after_result_sync:1":
+            assert not effect
             assert staged["terminal"] is None
             j.run(rid, grant, verb="resume", expected="observe")
             recovered = json.loads(j.run(rid, [], verb="status"))
             assert recovered["terminal"]["cause"] == "ambiguous"
             assert recovered["terminal"]["sink"] is None
         else:
+            receipt, = effect
+            expected = {"size": str(len(CHANGE_RESULT) + 1), "hash": digest(CHANGE_RESULT + b"\n")}
+            assert receipt["key"][1] == "1" and receipt["disposition"] == "success"
+            assert receipt["output"] == staged["terminal"]["sink"] == expected
             assert staged["terminal"]["cause"] == "succeeded"
             j.run(rid, [], verb="resume", expected="denied")
             resumed = json.loads(j.run(rid, grant, verb="resume").splitlines()[0])

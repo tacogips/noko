@@ -113,9 +113,11 @@ class Journey(fixture.Journey):
     def register(self, op, operands, name="action", *, exit_code=0, native_override=None):
         native = native_override or {"op": "gmail." + op, "version": 1, "account": "reader", "operands": operands}
         definition = {
-            "format": "noko-plan-2", "id": name, "entryStepId": "use",
-            "nodes": [{"id": "gmail", "kind": "native", "native": native}],
-            "steps": [{"id": "use", "nodeId": "gmail"}], "transitions": [],
+            "format": "noko-plan-2", "id": name, "entryStepId": "start",
+            "nodes": [{"id": "seed", "kind": "literal", "text": "start"},
+                      {"id": "gmail", "kind": "native", "native": native}],
+            "steps": [{"id": "start", "nodeId": "seed"}, {"id": "use", "nodeId": "gmail"}],
+            "transitions": [{"fromStepId": "start", "target": {"kind": "local", "toStepId": "use"}}],
         }
         original = json.dumps(definition, ensure_ascii=False, separators=(",", ":")).encode()
         with fixture.fixture_fds(self.home) as fds:
@@ -125,7 +127,10 @@ class Journey(fixture.Journey):
                 return None
             artifact = self.call(name + "-export", "workflow", "catalog", "export", name, fds=fds)
             assert artifact == original
-            return json.loads(self.call(name + "-show", "workflow", "catalog", "show", name, fds=fds))["snapshot"]
+            shown = json.loads(self.call(name + "-show", "workflow", "catalog", "show", name, fds=fds))
+            assert shown["graph"] == {"entry": 0, "max_issues": 256, "node_steps": [1, 1],
+                                     "step_node": [0, 1], "edges": [[0, 1]]}
+            return shown["snapshot"]
 
     def review(self, op, snapshot, flags, input_bytes=None, label="review", exit_code=0, step="use"):
         with fixture.fixture_fds(self.home) as fds:
@@ -155,8 +160,16 @@ class Journey(fixture.Journey):
         folder = self.run_root / f"h-{rid:016x}"
         lines = [path.read_bytes() for path in folder.glob("r-*")]
         results = [line for line in lines if line.startswith(b'{"ok":true,"data":')]
-        assert len(results) == 1, folder
-        return results[0]
+        assert len(lines) == len(results) == 1, folder
+        result, = results
+        view = json.loads(self.call(f"result-{rid}-status", "workflow", "status",
+                                    "--store", self.run_root, "--run-id", rid))
+        ref = {"size": str(len(result)), "hash": hashlib.sha256(result).hexdigest()}
+        assert view["terminal"]["cause"] == "succeeded" and view["terminal"]["decisive"][1] == "1"
+        assert view["terminal"]["sink"] == ref
+        assert [r["key"][1] for r in view["receipts"]] == ["0", "1"]
+        assert view["receipts"][1]["output"] == ref
+        return result
 
 
 class Suite:
@@ -708,6 +721,8 @@ def denials(suite):
         j.run("send_draft", token, ["--allow-send", "--connector-reader-grant", "draft_get"],
               {"id": "1" * 32, "confirmation": "2" * 64}, exit_code=None)
         token = j.register("send_message", {"mailSha256": MAIL_HASH}, name="same-alias")
+        j.review("send_message", token, ["--allow-send", "--mail", "-"], MAIL,
+                 label="literal-is-not-a-review-target", exit_code=3, step="start")
         approval = j.review("send_message", token, ["--allow-send", "--mail", "-"], MAIL)
         j.sign_in("sender", "replace-login")
         j.run("send_message", token, ["--allow-send"], approval, rid=3, label="swap-refused", exit_code=None)

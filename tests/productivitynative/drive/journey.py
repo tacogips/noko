@@ -64,11 +64,13 @@ def operands(options):
 
 def source(name, op, fields):
     return json.dumps({
-        "format": "noko-plan-2", "id": name, "entryStepId": "use",
-        "nodes": [{"id": "native", "kind": "native", "native": {
-            "op": "drive." + op, "version": 1, "account": ACCOUNT, "operands": fields,
-        }}],
-        "steps": [{"id": "use", "nodeId": "native"}], "transitions": [],
+        "format": "noko-plan-2", "id": name, "entryStepId": "start",
+        "nodes": [{"id": "seed", "kind": "literal", "text": "start"},
+                  {"id": "native", "kind": "native", "native": {
+                      "op": "drive." + op, "version": 1, "account": ACCOUNT, "operands": fields,
+                  }}],
+        "steps": [{"id": "start", "nodeId": "seed"}, {"id": "use", "nodeId": "native"}],
+        "transitions": [{"fromStepId": "start", "target": {"kind": "local", "toStepId": "use"}}],
     }, separators=(",", ":")).encode()
 
 
@@ -102,6 +104,10 @@ class Journey(direct.Case):
         require((result.returncode == 0) == ok, f"CLI {args[:3]} exit {result.returncode}")
         require(direct.CANARY not in result.stdout + result.stderr, "no credentials in CLI output")
         return result.stdout
+
+    def put(self, scopes):
+        self.finish(self.start("put", direct.SECRETS, account=ACCOUNT, scopes=" ".join(sorted(scopes)),
+                               state="active", expires_at=int(time.time()) + 3600))
 
     def register(self, op, fields, name="saved-drive"):
         data = source(name, op, fields)
@@ -165,6 +171,11 @@ class Journey(direct.Case):
         require(report["terminal"]["cause"] == "succeeded", "host terminal success")
         expected_ref = {"size": str(len(expected)), "hash": hashlib.sha256(expected).hexdigest()}
         require(report["terminal"]["sink"] == expected_ref, "published result has exact byte length and digest")
+        literal, effect = report["receipts"]
+        require([row["key"][1] for row in (literal, effect)] == ["0", "1"] and
+                all(row["disposition"] == "success" for row in (literal, effect)), "entry and effect each completed")
+        require(literal["output"] == {"size": "5", "hash": hashlib.sha256(b"start").hexdigest()} and
+                effect["output"] == expected_ref, "receipts distinguish literal text from the Drive result")
         return report["receipts"]
 
     def success(self, op, token, rights, expected, wire):
@@ -202,6 +213,7 @@ def change_route(c, words, opts, host, method, target, body):
     op = operation(words)
     token = c.register(op, operands(opts))
     c.review(op, token, ok=False, step="wrong-step")
+    c.review(op, token, ok=False, step="start")
     approval = c.review(op, token)
     c.success(op, token, approval, b'{"ok":1}\n', [(host, method, target, body)])
     c.status(op, approval, b"Applied")
