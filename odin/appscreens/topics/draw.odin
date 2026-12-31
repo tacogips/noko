@@ -356,7 +356,7 @@ draw_bar :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame) {
 }
 
 @(private)
-draw_body :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame) {
+draw_body :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, notice: Work_Notice, work_open_button: bool) {
 	theme := v.theme
 	area := v.area
 	x := area.left + 24
@@ -364,7 +364,12 @@ draw_body :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame) {
 	appshell.frame_label(f, "Topics", .Title, x, area.top + 30, width, theme.ink)
 	data, ok := data_of(v)
 	problem := problem_of(v)
-	if ok {
+	if notice != .None {
+		subtitle := width
+		if work_open_button {subtitle -= WORK_OPEN_WIDTH + 12}
+		appshell.frame_label(f, work_text(notice, subtitle < 260), .Small,
+			x, area.top + 50, subtitle, theme.ink_secondary)
+	} else if ok {
 		sub: [128]u8
 		if text := totals_text(sub[:], data); text != "" {
 			appshell.frame_label(f, text, .Small, x, area.top + 50, width, theme.ink_secondary)
@@ -403,9 +408,10 @@ draw_body :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame) {
 screen_build :: proc(state: rawptr, v: ^appshell.View, f: ^appshell.Frame) {
 	s := (^Screen_State)(state)
 	s.prompt_drawn, s.work_drawn = 0, 0
-	if work_body(s, v, f) {return}
+	work, _ := work_observe(s, v)
+	if work_body(s, v, f, work) {return}
 	if appshell.frame_push_above_bar(f, v.area) {
-		draw_body(s, v, f)
+		draw_body(s, v, f, work_notice(s, v, work), work != nil)
 		appshell.frame_pop_clip(f)
 	}
 	draw_bar(s, v, f)

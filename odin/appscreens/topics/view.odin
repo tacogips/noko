@@ -45,6 +45,7 @@ Screen_State :: struct {
 	disclosed: Detail_State,
 	topics, lines, work_list: appshell.List,
 	work_stamp, work_row, work_prompt, work_drawn, work_shown, work_ticket: u64,
+	work_feedback: Work_Feedback,
 	focus:         Focus,
 	topic:         u64, // key; 0 before the first data
 	topic_index:   int, // -1 when absent; found again on each Data event
@@ -478,7 +479,8 @@ screen_event :: proc(state: rawptr, v: ^appshell.View, e: appshell.Event) -> boo
 	if e.kind == .Click && e.target.kind == u8(Work_Target.Open) {
 		cleared = detail_clear(s, v)
 	}
-	if handled, redraw := work_event(s, v, e); handled {return redraw || cleared}
+	work_handled, work_redraw := work_event(s, v, e)
+	if work_handled {return work_redraw || cleared}
 	switch e.kind {
 	case .Click:
 		if handled, redraw := detail_click(s, v, e.target); handled {return redraw}
@@ -518,11 +520,11 @@ screen_event :: proc(state: rawptr, v: ^appshell.View, e: appshell.Event) -> boo
 	case .Shown:
 		// Changes nothing that is drawn, so it asks for no rebuild.
 		if s.prompt_drawn != 0 {step(s, {kind = .Shown, run = s.prompt_drawn})}
-		return false
+		return work_redraw
 	case .Hidden:
 		hidden := detail_clear(s, v)
 		changed, _ := step(s, {kind = .Back})
-		return changed || hidden
+		return changed || hidden || work_redraw
 	case .Open_Key:
 		return open_agent(s, v, e.open)
 	}
