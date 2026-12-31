@@ -41,11 +41,13 @@ when #config(NOKO_MANAGED_LAUNCH_TESTS, false) {
 		if !testing.expect(t, opened) do return
 		defer testing.expect(t, service.shutdown(supervisor, STOP_MS))
 		runtime := app.Desktop_Runtime{owner = owner, managed = true}
+		table, available := desktop_jobs_start(supervisor, &runtime, owner, nil, context.allocator)
+		if !testing.expect(t, table == nil && !available) do return
 		host: Generation_Host
 		// In Election, the genuine managed constructor refuses before image
 		// resolution. The app must leave the runtime unpublished.
 		if !custody_guard(t, &host, .Refused) do return
-		table, available := desktop_jobs_start(supervisor, &runtime, owner, &host, context.allocator)
+		table, available = desktop_jobs_start(supervisor, &runtime, owner, &host, context.allocator)
 		testing.expect(t, table == nil && !available)
 		testing.expect(t, runtime.managed && runtime.jobs == nil && runtime.launch == nil && runtime.stop == nil)
 		testing.expect(t, runtime.managed_preflight == nil && runtime.managed_select == nil &&

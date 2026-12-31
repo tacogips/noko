@@ -9,6 +9,7 @@ import jobs "../../desktopjobs"
 // The owner, runtime and returned table are retained through the supervisor join.
 desktop_jobs_start :: proc(supervisor: ^service.Supervisor, runtime: ^app.Desktop_Runtime,
 	owner: ^service.Desktop_Owner, host: ^Generation_Host, a: mem.Allocator) -> (^jobs.Jobs, bool) {
+	if runtime == nil || runtime.managed != (host != nil) {return nil, false}
 	if host == nil {return jobs.open_elected(owner, runtime, supervisor, a)}
 	guard, session := generation_handle(host)
 	table, ok := jobs.open_elected_managed(owner, runtime, supervisor, {
@@ -19,7 +20,6 @@ desktop_jobs_start :: proc(supervisor: ^service.Supervisor, runtime: ^app.Deskto
 	// No shell or Source can read the runtime yet. Keep only the managed
 	// admission path and the ordinary stop/recovery callback.
 	runtime.launch = nil
-	runtime.managed = true
 	runtime.managed_preflight = desktop_managed_preflight
 	runtime.managed_select = desktop_managed_select
 	runtime.managed_before_reserve = desktop_managed_before_reserve
