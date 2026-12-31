@@ -9,7 +9,7 @@ watched_open_retains_step_timeout_and_checks_agent_capability :: proc(t: ^testin
 	prefix :: `{"format":"noko-plan-1","id":"w","entryStepId":"s","nodes":[{"id":"seed","kind":"literal","text":"go"},{"id":"agent","kind":"agent"}],"steps":[{"id":"s","nodeId":"seed"},{"id":"a","nodeId":"agent","timeoutMs":`
 	suffix :: `}],"transitions":[{"fromStepId":"s","target":{"kind":"local","toStepId":"a"}}]}`
 	source := transmute([]u8)string(prefix + "1" + suffix)
-	for window in [2]bool{false, true} {
+	for window in ([2]bool{false, true}) {
 		plan, d := open_watched(source, local_caps(true), window, context.allocator)
 		defer fp.release(&plan)
 		testing.expect_value(t, d.code, fp.Code.None)
