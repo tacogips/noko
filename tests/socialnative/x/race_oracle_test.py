@@ -32,7 +32,7 @@ READ_CLOCK = 0x1000104
 READ_RECORD = READ_CLOCK | 2
 OPEN_LOCK = READ_RECORD | 0x200
 CREATE = 0x1000B01
-_CHILD_FDS, _PARENT_FDS = (3, 4), (13, 14)
+_INHERITED_FDS, _OTHER_FDS = (3, 4), (13, 14)
 _DIRECTORY_ID = (9, 12)
 _FILE_FD = 7
 
@@ -150,7 +150,7 @@ class Trace:
         self.slots = []
         self.stack = []
         self.binding = sample.bindings[role - 1]
-        self.directory_fd = _CHILD_FDS[role - 1]
+        self.directory_fd = _INHERITED_FDS[role - 1]
         self.now = _NOW
 
     def slot(self, code, stage, *, result=0, errno=0, args=(), tag=ZERO, fd=0, op=None):
@@ -654,7 +654,7 @@ class Sample:
             win.win(branch, obs)
             if branch == "verified-receipt":
                 obs.observe(branch)
-        self.fixture = Fixture(501, _PARENT_FDS[:len(assertion)], _NOW, _EXPIRES,
+        self.fixture = Fixture(501, _INHERITED_FDS[:len(assertion)], _NOW, _EXPIRES,
                                (now,) * len(assertion), _TICK,
                                self.records, initial, entries, tuple(assertion), self.leaves["clock"],
                                self.leaves["submission"], self.leaves["resource"],
@@ -689,7 +689,7 @@ class Sample:
         else:
             trace.status(branch, chunks=chunks)
         fixture = replace(self.fixture, initial=inventory, final=inventory,
-                          directory_fd=_PARENT_FDS[:1], now=(now,),
+                          directory_fd=_INHERITED_FDS[:1], now=(now,),
                           confirmation=(wire_commitment(4, self.tag(PREVIEW)),),
                           ticket_count=self.counter, barrier_tickets=())
         return trace, fixture
@@ -725,8 +725,23 @@ def mutate(trace, code, stage, *, occurrence=0, field=7, value=None, parent=None
 
 
 class RaceOracleTest(unittest.TestCase):
+    def test_native_pair_rejects_same_inode_with_wrong_inherited_descriptor(self):
+        for winner in (1, 2):
+            sample = Sample(winner=winner)
+            self.assertEqual(sample.audit().winner, winner)
+            for index, trace in enumerate(sample.traces):
+                with self.subTest(winner=winner, role=trace.role):
+                    stream = decode_events(trace.data(), trace.binding)
+                    self.assertEqual((stream.binding.device, stream.binding.inode), _DIRECTORY_ID)
+                    pins = list(sample.fixture.directory_fd)
+                    self.assertEqual(stream.directory_fd, pins[index])
+                    pins[index] = _OTHER_FDS[index]
+                    # Change only this role's expected number. All recorded
+                    # operations still agree on the original number and inode.
+                    with self.assertRaisesRegex(AuditError, rf"^role {trace.role} used a different directory descriptor"):
+                        sample.audit(fixture=replace(sample.fixture, directory_fd=tuple(pins)))
+
     def test_native_files_consume_reservations_with_an_independent_parent_pin(self):
-        # Role-ordered parent handles and child handles use separate numbers.
         # Every directory fstat identifies the same pinned device and inode.
         for branch, fault in (
             ("busy", None), ("stale-missing", None), ("short-consumed", None), ("short-action", None),
@@ -740,9 +755,7 @@ class RaceOracleTest(unittest.TestCase):
                 fixture = sample.fixture
                 for trace, pin in zip(sample.traces, fixture.directory_fd):
                     stream = decode_events(trace.data(), trace.binding)
-                    self.assertEqual(stream.directory_fd, _CHILD_FDS[trace.role - 1])
-                    self.assertEqual(pin, _PARENT_FDS[trace.role - 1])
-                    self.assertNotEqual(stream.directory_fd, pin)
+                    self.assertEqual(stream.directory_fd, pin)
                     files = FileAudit(stream, fixture)
                     files.read_key()
                     for clock in stream.all(24):
@@ -848,9 +861,13 @@ class RaceOracleTest(unittest.TestCase):
         ):
             with self.subTest(branch=branch):
                 status, fixture = sample.reader(branch, baseline)
-                row = audit_status(event_file=status.data(), binding=status.binding,
-                                   fixture=fixture, peer=Peer(4444, (), (), 0, 0))
+                event = status.data()
+                peer = Peer(4444, (), (), 0, 0)
+                row = audit_status(event_file=event, binding=status.binding, fixture=fixture, peer=peer)
                 self.assertEqual((row.cause, row.phase), (expected, phase))
+                with self.assertRaisesRegex(AuditError, "^role 1 used a different directory descriptor"):
+                    audit_status(event_file=event, binding=status.binding, peer=peer,
+                                 fixture=replace(fixture, directory_fd=_OTHER_FDS[:1]))
                 self.assertEqual(status_outcome(branch), (category, phase))
                 terminal = "u1" if branch == "outstanding" else branch
                 verify_terminal(row=row, terminal=Terminal(0, _HEADERS[terminal], b""))
@@ -867,6 +884,9 @@ class RaceOracleTest(unittest.TestCase):
                 row = audit_fault(event_file=trace.data(), binding=trace.binding,
                                   fixture=sample.fixture, peer=sample.peer, fault=fault)
                 self.assertEqual(row, Row(fault, header, 0, frame=frame))
+                with self.assertRaisesRegex(AuditError, "^role 1 used a different directory descriptor"):
+                    audit_fault(event_file=trace.data(), binding=trace.binding, peer=sample.peer, fault=fault,
+                                fixture=replace(sample.fixture, directory_fd=_OTHER_FDS[:1]))
                 raw = _HEADERS["u0" if header == U else "denial"] if frame else b"2 Denied 0 false\n"
                 verify_terminal(row=row, terminal=Terminal(0, raw, b""))
                 wrong = "truncated-consumed" if fault != "truncated-consumed" else "bad-consumed-mac"
@@ -949,14 +969,14 @@ class RaceOracleTest(unittest.TestCase):
         sample.audit()
         observer = sample.traces[1]
         lock_parent = (5, (1,))
-        with self.subTest(evidence="lock operated on the parent handle"):
-            mutate(observer, 8, 1, field=9, value=_PARENT_FDS[1], parent=lock_parent)
+        with self.subTest(evidence="lock operated on a different descriptor"):
+            mutate(observer, 8, 1, field=9, value=_OTHER_FDS[1], parent=lock_parent)
             with self.assertRaisesRegex(AuditError, "^open descriptor lifetime$"):
                 sample.audit()
-            mutate(observer, 8, 1, field=9, value=_CHILD_FDS[1], parent=lock_parent)
+            mutate(observer, 8, 1, field=9, value=_INHERITED_FDS[1], parent=lock_parent)
             sample.audit()
         with self.subTest(evidence="directory fstat reported another inode"):
-            directory = (6, (_CHILD_FDS[1],))
+            directory = (6, (_INHERITED_FDS[1],))
             mutate(observer, 9, 2, field=10, value=_DIRECTORY_ID[1] + 1, parent=directory)
             with self.assertRaisesRegex(AuditError, "^fstat on unpinned directory$"):
                 sample.audit()
@@ -1010,6 +1030,9 @@ class RaceOracleTest(unittest.TestCase):
                 row = audit_status(event_file=trace.data(), binding=trace.binding, fixture=fixture,
                                    peer=peer, reapply=reapply)
                 self.assertEqual(row.cause, cause)
+                with self.assertRaisesRegex(AuditError, "^role 1 used a different directory descriptor"):
+                    audit_status(event_file=trace.data(), binding=trace.binding, peer=peer, reapply=reapply,
+                                 fixture=replace(fixture, directory_fd=_OTHER_FDS[:1]))
                 verify_terminal(row=row, terminal=Terminal(0, _HEADERS["verified-receipt"], b""))
                 if reapply:
                     with self.assertRaisesRegex(AuditError, r"^settled reapply needs the separate \+301 clock$"):

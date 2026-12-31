@@ -19,7 +19,7 @@ class Capture:
     def __init__(self):
         self.rows = []
         self.scope = 0
-        self.fixture = SimpleNamespace(uid=UID, directory_fd=(13,), issued=100, expires=400,
+        self.fixture = SimpleNamespace(uid=UID, directory_fd=(DIRECTORY,), issued=100, expires=400,
                                        initial={}, final={}, records={})
 
     def slot(self, code, stage, args=(), *, op=None, fd=0, result=0, errno=0, tag=ZERO):
@@ -166,12 +166,13 @@ class RaceABITest(unittest.TestCase):
         scope, = stream.all(2)
         return FileAudit(stream, fixture).publish(scope, fixture.records[RECEIPT].leaf)
 
-    def test_pinned_key_uses_child_descriptor_and_parent_inode(self):
+    def test_pinned_key_uses_inherited_descriptor_and_parent_inode(self):
         capture = Capture()
         capture.key()
         capture.call(15, (1, 3, 0), result=3)
         raw = capture.raw()
         stream = decode_events(raw, BINDING)
+        self.assertEqual(stream.directory_fd, capture.fixture.directory_fd[BINDING.role - 1])
         files = FileAudit(stream, capture.fixture)
         self.assertEqual(files.read_key().state, "verified")
         files.driver_output(required=True, expected_size=3)

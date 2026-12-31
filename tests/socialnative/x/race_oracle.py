@@ -62,9 +62,9 @@ class Fixture:
     no outstanding descriptors from setup, replacement or other writers.
     ticket_count is the final atomic counter. barrier_tickets are independently
     observed parent-side ticket reservations, excluding peer tickets.
-    directory_fd holds the parent pin handles in role order. Their identity
-    is carried in the independently supplied bindings. Child fd arguments
-    are checked within each decoded stream.
+    directory_fd holds the descriptor numbers inherited by each role.
+    Each decoded stream must use its role's number. The independently
+    supplied bindings carry the pinned device and inode.
     grant_absent is independent evidence from the isolated account fixture
     that the current xw policy lacks create_post.
     """
@@ -193,9 +193,11 @@ class _Causal:
 
 class _Process:
     def __init__(self, stream, fixture):
+        self.role = stream.binding.role
+        require(stream.directory_fd == fixture.directory_fd[self.role - 1],
+                f"role {self.role} used a different directory descriptor than its inherited pin")
         self.s, self.f = stream, fixture
         self.files = FileAudit(stream, fixture)
-        self.role = stream.binding.role
         self.size = _record_size(fixture)
         self.native = NativeEvidence(stream, fixture, self.files) if self.size == NATIVE_RECORD_SIZE else None
         self.apply_scope = self.status_scope = self.reopen_scope = self.exchange = None
