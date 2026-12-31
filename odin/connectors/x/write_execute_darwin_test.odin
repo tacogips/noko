@@ -32,6 +32,7 @@ x_writer_execute_commits_exact_request_and_fences_reopen :: proc(t: ^testing.T) 
 	dir := posix.open(real, {.DIRECTORY, .CLOEXEC, .NOFOLLOW})
 	if !testing.expect(t, dir >= 0) {return}
 	defer testing.expect(t, posix.close(dir) == .OK)
+	if !testing.expect(t, posix.fchmod(dir, {.IRUSR, .IWUSR, .IXUSR}) == .OK) {return}
 	store_path, joined := strings.concatenate({string(real), "/credentials"}, a)
 	if !testing.expect(t, joined == nil) {return}
 	store, opened := auth.open(store_path, true)
