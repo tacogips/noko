@@ -1,5 +1,6 @@
 package flowplan
 
+import "base:runtime"
 import office "../connectors/googledocs/spec"
 
 @(private)
@@ -23,7 +24,8 @@ Drive_Record :: struct {
 	values: [DRIVE_OPERAND_LIMIT]Span,
 }
 
-drive_operation :: proc(qualified: string) -> office.ID {
+drive_operation :: proc "contextless" (qualified: string) -> office.ID {
+	context = runtime.default_context()
 	id := office.lookup(qualified)
 	if office.identity(id).product != .Drive {return .Invalid}
 	return id
@@ -65,6 +67,7 @@ schema_drive :: proc(s: ^Schema, obj: u32) -> bool {
 			digest_key = k
 			if !literal_text(s, value, 64) {return false}
 			view.input_sha256 = decoded(s, value)
+			if !office.drive_sha256(view.input_sha256) {return reject(s, value, .Invalid_Value)}
 		} else {
 			option := office.drive_option(key)
 			if option == .Invalid {return reject(s, k, .Unsupported)}

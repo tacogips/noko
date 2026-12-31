@@ -6,12 +6,11 @@ import "core:unicode/utf8"
 DRIVE_PATH_LIMIT :: 1023
 DRIVE_VALUE_LIMIT :: 8192
 DRIVE_LARGE_LIMIT :: 8 * 1024 * 1024
-DRIVE_OPTION_COUNT :: int(max(Option)) + 1
 Drive_Option_Set :: bit_set[Option]
 
 Drive_Row :: struct {
-    group, verb: string,
-    required, optional: Drive_Option_Set,
+	group, verb: string,
+	required, optional: Drive_Option_Set,
 }
 
 @(private, rodata)
@@ -116,7 +115,7 @@ drive_flag :: proc(option: Option) -> bool {
 }
 
 drive_value_limit :: proc(option: Option) -> int {
-	switch option {
+	#partial switch option {
 	case .Content, .Name: return DRIVE_LARGE_LIMIT
 	case .Input, .Output: return DRIVE_PATH_LIMIT
 	case: return DRIVE_VALUE_LIMIT
@@ -183,7 +182,7 @@ drive_operand_valid :: proc(arg: Operand, id: ID) -> bool {
 	if drive_flag(arg.option) {return arg.flag && value == ""}
 	if arg.flag || value == "" || len(value) > drive_value_limit(arg.option) ||
 	   strings.index_byte(value, 0) >= 0 || !utf8.valid_string(value) {return false}
-	switch arg.option {
+	#partial switch arg.option {
 	case .File_Id, .Drive_Id, .Permission_Id, .Comment_Id, .Reply_Id, .Revision_Id, .Parent_Id,
 	     .Confirm_File, .Confirm_Permission, .Confirm_Comment, .Confirm_Reply, .Confirm_Revision:
 		return drive_id(value)
@@ -208,10 +207,6 @@ drive_operand_valid :: proc(arg: Operand, id: ID) -> bool {
 		       value == "commenter" || value == "reader"
 	case .Action:
 		return value == "resolve" || value == "reopen"
-	case .Mime_Type:
-		for i in 0..<len(value) {
-			if value[i] < ' ' || value[i] == 127 {return false}
-		}
 	case:
 	}
 	return true
@@ -241,7 +236,7 @@ drive_selection_valid :: proc(selection: Selection) -> bool {
 	}) {
 		if pair[0] in seen && values[pair[0]] != values[pair[1]] {return false}
 	}
-	switch selection.operation {
+	#partial switch selection.operation {
 	case .Files_Move:
 		return .Add_Parents in seen || .Remove_Parents in seen
 	case .Revisions_Update:
@@ -250,7 +245,7 @@ drive_selection_valid :: proc(selection: Selection) -> bool {
 		kind := values[.Type]
 		broad := kind == "domain" || kind == "anyone"
 		return (.Email in seen) == (kind == "user" || kind == "group") &&
-		       (.Domain in seen) == (kind == "domain") && (.Acknowledge_Broad in seen) == broad
+		       (.Domain in seen) == (kind == "domain") && (!broad || .Acknowledge_Broad in seen)
 	case:
 		return true
 	}

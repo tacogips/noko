@@ -38,7 +38,8 @@ drive_grant_valid :: proc(g: Drive_Grant) -> bool {
 drive_rights_match :: proc(g: Drive_Grant, view: fpl.Drive_View) -> bool {
 	if !fpl.drive_view_valid(view) || !drive_grant_valid(g) ||
 	   g.operation != view.operation || g.account != view.account {return false}
-	selection := fpl.drive_selection(&view)
+	selection_view := view
+	selection := fpl.drive_selection(&selection_view)
 	input, output: string
 	overwrite := false
 	for arg in selection.operands {
