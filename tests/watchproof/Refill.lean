@@ -19,8 +19,8 @@ theorem insideGroup (c n i k : Nat) (capacity : c = 1 ∨ c = 2)
     (positive : 0 < k) (inside : k < groupSize c n i) :
     (i + k) % c ≠ 0 ∧ i + k < n := by
   unfold groupSize at inside
-  have kc : k < c := lt_of_lt_of_le inside (Nat.min_le_left _ _)
-  have kn : k < n - i := lt_of_lt_of_le inside (Nat.min_le_right _ _)
+  have kc : k < c := Nat.lt_of_lt_of_le inside (Nat.min_le_left _ _)
+  have kn : k < n - i := Nat.lt_of_lt_of_le inside (Nat.min_le_right _ _)
   obtain hc | hc := capacity
   · omega
   · subst c
@@ -122,7 +122,8 @@ theorem prefixTotals (rows : List Row) (a : Counts) :
 
 theorem prefixRoom (rows : List Row) (limit : Nat) :
     room limit (rows.foldl applyRow zero) = limit - rowsCharge rows := by
-  simp [room, prefixTotals, zero, total]
+  have zeroTotal : total zero = 0 := rfl
+  rw [room, prefixTotals, zeroTotal, Nat.zero_add]
 
 theorem sharedRoom (a : Counts) (limit : Nat) :
     room limit a = (limit - a.issued) - a.nudges - a.replacements := by
@@ -305,13 +306,13 @@ theorem checkedSumResult (ns : List Nat) :
   | cons n ns ih =>
     rw [checkedSum, ih]
     by_cases h : exactSum ns ≤ maxU64
-    · rw [if_pos h]
+    · rw [ite_eq_left h]
       change checkedAdd n (exactSum ns) = (if n + exactSum ns ≤ maxU64 then some (n + exactSum ns) else none)
       by_cases h' : n + exactSum ns ≤ maxU64
       · simp [h', (checkedAddExact n (exactSum ns)).2 h']
       · have ho : maxU64 < n + exactSum ns := by omega
         simp [h', overflowRejects n (exactSum ns) ho]
-    · rw [if_neg h]
+    · rw [ite_eq_right h]
       have h' : ¬ n + exactSum ns ≤ maxU64 := by omega
       change none = (if n + exactSum ns ≤ maxU64 then some (n + exactSum ns) else none)
       simp [h']
