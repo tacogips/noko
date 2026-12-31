@@ -22,6 +22,11 @@ class Reply:
     body: object
     location: str = ""
 
+    def __post_init__(self):
+        if self.status == 204 and self.body is not None:
+            if not isinstance(self.body, bytes) or self.body:
+                raise ValueError("scripted HTTP 204 requires an empty body")
+
 
 class TLS_Server(HTTPServer):
     def __init__(self, tls):
@@ -90,6 +95,9 @@ class Peer(BaseHTTPRequestHandler):
         self.send_response(response.status)
         if response.location:
             self.send_header("Location", response.location)
+        if response.status == 204:
+            self.end_headers()
+            return
         if isinstance(response.body, bytes):
             payload = response.body
         else:
