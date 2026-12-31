@@ -51,6 +51,14 @@ SELECTOR_TESTS = (
     "selection.selection_catalog_binds_and_checks_committed_ticket",
     "selection.selection_itf_compares_entire_initial_state",
     "selection.selection_grant_survives_argv_reuse",
+    "selection.selection_paired_reader_rejects_invalid_blocks",
+    "selection.selection_paired_adapter_preserves_public_and_private_observations",
+)
+DRIVER_TESTS = (
+    "main.flowproof_driver_requires_exact_command_and_absolute_operands",
+    "main.flowproof_driver_selection_compares_last_row_before_reporting_success",
+    "main.flowproof_driver_paired_receipt_requires_complete_stdin_and_last_comparison",
+    "main.flowproof_driver_publication_binds_observation_to_exact_trace",
 )
 RUNHOST_TESTS = (
     "runhost.flowproof_selector_matrix",
@@ -523,13 +531,12 @@ def selection_mutant(stream, blocks, choose, change):
 
 
 def selector_tests():
-    # Register every added test from the checked selection test source, without
-    # relying on the consumer lane's choice of names or on runner discovery.
-    source = (HERE / "replay/selection/selection_darwin_test.odin").read_text()
-    declared = re.findall(r"^@\(test\)\s+([A-Za-z_]\w*)\s*::\s*proc\(", source, re.M)
-    additional = tuple(f"selection.{name}" for name in declared if f"selection.{name}" not in SELECTOR_TESTS)
-    require(additional, "missing paired selection unit tests")
-    return SELECTOR_TESTS + additional
+    tests = []
+    for path in sorted((HERE / "replay/selection").glob("*_test.odin")):
+        names = re.findall(r"^@\(test\)\s+([A-Za-z_]\w*)\s*::\s*proc\(", path.read_text(), re.M)
+        tests.extend("selection." + name for name in names)
+    require(sorted(tests) == sorted(SELECTOR_TESTS), "changed or incomplete selection test inventory")
+    return SELECTOR_TESTS
 
 
 def executable(path):
@@ -681,6 +688,7 @@ class Mode:
         self.record("runhost", self.build("runhost-tests", "odin/runhost", *UNIT,
                                           "-define:NOKO_FLOWPROOF_REPLAY=true"))
         self.record("selection", self.build("selection-tests", HERE / "replay/selection", *UNIT))
+        self.record("driver", self.build("driver-tests", HERE / "replay", *UNIT))
         self.seal("selection")
         self.pairing = {"dispatches": [], "receipts": [], "controls": {},
                         "counts": {"attempted": 0, "completed": 0, "comparisons": 0}}
@@ -688,6 +696,7 @@ class Mode:
         prepared = self.attempt("runhost", lambda: self.produce_selection(product, commit, source))
         tests = self.attempt("selection test registration", selector_tests)
         self.attempt("selection-tests", lambda: self.units("selection", tests or SELECTOR_TESTS))
+        self.attempt("driver-tests", lambda: self.units("driver", DRIVER_TESTS))
         self.attempt("scope-sensitivity", lambda: self.scope_control(product["paths"]["named/scope_run.itf.json"]))
         if prepared is None:
             self.reject("selection pairing", "paired replay requires the completed and validated runhost stream")
@@ -752,9 +761,9 @@ class Mode:
         scope_bytes = stream[scope.offset:scope.end]
         last_row = scope_bytes.rfind(b"\n", 0, -1) + 1
         self.paired_control("swap", run_id, stream, scope, stream[ticket.offset:ticket.end],
-                            {-1}, {"path"})
+                            {-1}, {"pair.path"})
         self.paired_control("truncate", run_id, stream, scope, scope_bytes[:last_row],
-                            {-1, scope.trace.count - 1}, {"row", "rows", "lines", "count", "eof"})
+                            {scope.trace.count - 1}, {"pair.line"})
 
         def selector(inp):
             return inp["op"] == "selector" and inp["variant"] == "exact" and inp["saved"] == inp["selector"]

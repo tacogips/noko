@@ -326,7 +326,9 @@ class PairingTests(unittest.TestCase):
                     patch.object(mode, "units") as units, patch.object(mode, "scope_control") as scope, \
                     patch.object(mode, "run_paired") as replay:
                 mode.selection(self.product, "commit", "model")
-            units.assert_called_once_with("selection", runtime.SELECTOR_TESTS)
+            self.assertEqual(units.call_count, 2)
+            units.assert_any_call("selection", runtime.SELECTOR_TESTS)
+            units.assert_any_call("driver", runtime.DRIVER_TESTS)
             scope.assert_called_once_with(self.product["paths"]["named/scope_run.itf.json"])
             replay.assert_not_called()
             self.assertEqual([item["check"] for item in mode.failures], ["runhost", "selection pairing"])
@@ -395,6 +397,22 @@ class ResultTests(unittest.TestCase):
         self.log.write_bytes(self.log.read_bytes()[:-1])
         with self.assertRaisesRegex(ValueError, "incomplete or changed"):
             runtime.paired_receipt(intact, self.run_id, self.block)
+
+    def test_exact_selector_inventory_includes_the_pair_reader(self):
+        registered = runtime.selector_tests()
+        self.assertEqual(len(registered), 9)
+        self.assertIn("selection.selection_paired_reader_rejects_invalid_blocks", registered)
+        with patch.object(runtime, "SELECTOR_TESTS", registered[:-1]), self.assertRaises(ValueError):
+            runtime.selector_tests()
+
+    def test_truncated_pair_requires_the_missing_final_row(self):
+        prefix = f"flowproof selection {self.block.trace.snapshot} ({runtime.SELECTION_SOURCE}) step ".encode()
+        for tail in (b"2 pair.line", b"3 pair.header", b"-1 pair.count"):
+            with self.subTest(tail=tail), self.assertRaises(ValueError):
+                runtime.check_paired_failure(self.result(prefix + tail + b": invalid\n", code=1),
+                                             self.block.trace.snapshot, {3}, {"pair.line"})
+        runtime.check_paired_failure(self.result(prefix + b"3 pair.line: missing\n", code=1),
+                                     self.block.trace.snapshot, {3}, {"pair.line"})
 
     def test_mutant_must_fail_at_its_first_expected_field_without_a_receipt(self):
         prefix = f"flowproof selection {self.block.trace.snapshot} ({runtime.SELECTION_SOURCE}) step ".encode()
