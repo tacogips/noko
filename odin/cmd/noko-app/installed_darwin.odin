@@ -145,7 +145,7 @@ installed_manifest :: proc(workspace: px.FD, device: u64, pin: dd.Bundle_Pin, a:
 	if pin.generation == {} || pin.digest == {} {return nil, .Pin}
 	leaf: [39]u8
 	copy(leaf[:], "stage-")
-	hex :: "0123456789abcdef"
+	hex := "0123456789abcdef"
 	for b, i in pin.generation {
 		leaf[6 + 2*i], leaf[7 + 2*i] = hex[b >> 4], hex[b & 15]
 	}
@@ -219,7 +219,7 @@ installed_tree :: proc(parent: px.FD, leaf: cstring, device: u64, expected: dd.R
 
 generation_read_at :: proc(fd: px.FD, bytes: []u8, offset: i64) -> bool {
 	for at := 0; at < len(bytes); {
-		n := int(px.pread(fd, raw_data(bytes[at:]), uint(len(bytes)-at), px.off_t(offset+i64(at))))
+		n := int(px.pread(fd, raw_data(bytes[at:]), uint(len(bytes[at:])), px.off_t(offset+i64(at))))
 		if n < 0 && px.errno() == .EINTR {continue}
 		if n <= 0 || n > len(bytes) - at {return false}
 		at += n

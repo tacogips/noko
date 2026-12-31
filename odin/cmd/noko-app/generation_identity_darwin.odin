@@ -307,8 +307,9 @@ generation_bind_names :: proc(h: ^Generation_Host, actual: ^Generation_Path) -> 
 	h.home = home
 	if _, ok := generation_roots(h); !ok {return false}
 	parent := GENERATION_INSTALL
+	modes := GENERATION_MODES
 	for leaf, i in GENERATION_LEAVES {
-		fd, held, opened := generation_open_node(parent, leaf, GENERATION_MODES[i], h.wire.roots.run.device)
+		fd, held, opened := generation_open_node(parent, leaf, modes[i], h.wire.roots.run.device)
 		if opened != .None {return false}
 		h.nodes[i] = fd
 		if i < 3 {
@@ -377,8 +378,9 @@ generation_names_locked :: proc(h: ^Generation_Host, allow_stop: bool) -> (jobs.
 	n, rooted := generation_roots(h)
 	if !rooted {return {}, false}
 	parent := GENERATION_INSTALL
+	modes := GENERATION_MODES
 	for leaf, i in GENERATION_LEAVES {
-		held, named, ok := generation_sample(parent, h.nodes[i], leaf, GENERATION_MODES[i], h.wire.roots.run.device, true)
+		held, named, ok := generation_sample(parent, h.nodes[i], leaf, modes[i], h.wire.roots.run.device, true)
 		if !ok {return {}, false}
 		switch i {
 		case 0: n.tree = held.id

@@ -91,11 +91,11 @@ generation_wire_file :: proc(input: ^[]u8) -> (jobs.Generation_File, bool) {
 	m.links = u32(generation_uint(input, 4))
 	m.flags = u32(generation_uint(input, 4))
 	m.generation = u32(generation_uint(input, 4))
-	m.modified_sec = transmute(i64)generation_uint(input, 8)
+	m.modified_sec = i64(generation_uint(input, 8))
 	m.modified_nsec = i64(generation_uint(input, 4))
-	m.changed_sec = transmute(i64)generation_uint(input, 8)
+	m.changed_sec = i64(generation_uint(input, 8))
 	m.changed_nsec = i64(generation_uint(input, 4))
-	m.born_sec = transmute(i64)generation_uint(input, 8)
+	m.born_sec = i64(generation_uint(input, 8))
 	m.born_nsec = i64(generation_uint(input, 4))
 	return f, m.links == 1 && m.flags == 0 && m.modified_nsec < 1_000_000_000 &&
 		m.changed_nsec < 1_000_000_000 && m.born_nsec < 1_000_000_000
