@@ -86,39 +86,61 @@ native_service_selector :: proc(sel: Native_Selectors, name, account: string) ->
 		if rights != {} || !ocr_workflow_rights(grant) {return nil, false}
 		return grant, true
 	case "docs":
-		if fpl.docs_operation(name) == .Invalid {return nil, false}
+		id := fpl.docs_operation(name)
+		if id == .Invalid {return nil, false}
 		rights.read_grant = ""
 		if rights != {} {return nil, false}
 		grant, ok := docs_selector(sel.services, operation, account, sel.apply, sel.confirm)
-		if !ok {return nil, false}
+		if !ok || grant.operation != id || grant.account != account ||
+		   grant.apply != sel.apply || grant.confirm != sel.confirm ||
+		   grant.read_grant != sel.services.read_grant || grant.has_read != (grant.read_grant != "") {
+			return nil, false
+		}
 		return grant, true
 	case "sheets":
-		if fpl.sheets_operation(name) == .Invalid {return nil, false}
+		id := fpl.sheets_operation(name)
+		if id == .Invalid {return nil, false}
 		rights.read_grant = ""
 		if rights != {} {return nil, false}
 		grant, ok := sheets_selector(sel.services, operation, account, sel.apply, sel.confirm)
-		if !ok {return nil, false}
+		if !ok || grant.operation != id || grant.account != account ||
+		   grant.apply != sel.apply || grant.confirm != sel.confirm ||
+		   grant.read_grant != sel.services.read_grant || grant.has_read != (grant.read_grant != "") {
+			return nil, false
+		}
 		return grant, true
 	case "drive":
-		if fpl.drive_operation(name) == .Invalid {return nil, false}
+		id := fpl.drive_operation(name)
+		if id == .Invalid {return nil, false}
 		rights.read_grant = ""
 		rights.create_grant = ""
 		rights.overwrite_grant = ""
 		if rights != {} {return nil, false}
 		grant, ok := drive_selector(sel.services, operation, account, sel.apply, sel.confirm)
-		if !ok {return nil, false}
+		if !ok || grant.operation != id || grant.account != account ||
+		   grant.apply != sel.apply || grant.confirm != sel.confirm ||
+		   grant.read_grant != sel.services.read_grant || grant.has_read != (grant.read_grant != "") ||
+		   grant.create_grant != sel.services.create_grant || grant.has_create != (grant.create_grant != "") ||
+		   grant.overwrite_grant != sel.services.overwrite_grant || grant.has_overwrite != (grant.overwrite_grant != "") {
+			return nil, false
+		}
 		return grant, true
 	case "calendar":
-		if fpl.calendar_operation(name) == .Invalid {return nil, false}
+		id := fpl.calendar_operation(name)
+		if id == .Invalid {return nil, false}
 		if rights != {} {return nil, false}
 		grant, ok := calendar_selector(sel.services, operation, account, sel.apply, sel.confirm)
-		if !ok {return nil, false}
+		if !ok || grant.operation != id || grant.account != account ||
+		   grant.apply != sel.apply || grant.confirm != sel.confirm {
+			return nil, false
+		}
 		return grant, true
 	case "gmail":
-		if fpl.gmail_action_operation(name) == .Invalid {return nil, false}
 		switch operation {
 		case "collect", "resume", "draft_create", "send": return nil, false
 		}
+		id := fpl.gmail_action_operation(name)
+		if id == .Invalid {return nil, false}
 		rights.create_grant = ""
 		rights.reader_grant = ""
 		rights.target = ""
@@ -126,7 +148,14 @@ native_service_selector :: proc(sel: Native_Selectors, name, account: string) ->
 		rights.allowance = .None
 		if rights != {} {return nil, false}
 		grant, ok := gmail_action_selector(sel.services, operation, account, sel.apply, sel.confirm)
-		if !ok {return nil, false}
+		if !ok || grant.operation != id || grant.account != account ||
+		   grant.apply != sel.apply || grant.confirm != sel.confirm ||
+		   grant.create_grant != sel.services.create_grant || grant.has_create != (grant.create_grant != "") ||
+		   grant.reader_grant != sel.services.reader_grant || grant.has_reader != (grant.reader_grant != "") ||
+		   grant.target != sel.services.target || grant.has_target != (grant.target != "") ||
+		   grant.store_read != sel.services.store_read || grant.allowance != sel.services.allowance {
+			return nil, false
+		}
 		return grant, true
 	}
 	return nil, false
@@ -226,19 +255,32 @@ native_service_grant_matches :: proc(g: ^Service_Grant, op: fpl.Native_Op, view:
 		       s.reader_account == grant.reader_account && s.storage_account == grant.storage_account
 	case Docs_Grant:
 		v, ok := view.(fpl.Docs_View)
-		return ok && op == .Docs && fpl.docs_view_valid(v) && docs_matches(&grant, v)
+		return ok && op == .Docs && grant.operation != .Invalid &&
+		       grant.has_read == (grant.read_grant != "") &&
+		       fpl.docs_view_valid(v) && docs_matches(&g^.(Docs_Grant), v)
 	case Sheets_Grant:
 		v, ok := view.(fpl.Sheets_View)
-		return ok && op == .Sheets && fpl.sheets_view_valid(v) && sheets_matches(&grant, v)
+		return ok && op == .Sheets && grant.operation != .Invalid &&
+		       grant.has_read == (grant.read_grant != "") &&
+		       fpl.sheets_view_valid(v) && sheets_matches(&g^.(Sheets_Grant), v)
 	case Drive_Grant:
 		v, ok := view.(fpl.Drive_View)
-		return ok && op == .Drive && fpl.drive_view_valid(v) && drive_matches(&grant, v)
+		return ok && op == .Drive && grant.operation != .Invalid &&
+		       grant.has_read == (grant.read_grant != "") &&
+		       grant.has_create == (grant.create_grant != "") &&
+		       grant.has_overwrite == (grant.overwrite_grant != "") &&
+		       fpl.drive_view_valid(v) && drive_matches(&g^.(Drive_Grant), v)
 	case Calendar_Grant:
 		v, ok := view.(fpl.Calendar_View)
-		return ok && op == .Calendar && fpl.calendar_view_valid(v) && calendar_matches(&grant, v)
+		return ok && op == .Calendar && grant.operation != .Invalid &&
+		       fpl.calendar_view_valid(v) && calendar_matches(&g^.(Calendar_Grant), v)
 	case Gmail_Action_Grant:
 		v, ok := view.(fpl.Gmail_Action_View)
-		return ok && op == .Gmail_Action && fpl.gmail_action_view_valid(v) && gmail_action_matches(&grant, v)
+		return ok && op == .Gmail_Action && grant.operation != .Invalid &&
+		       grant.has_create == (grant.create_grant != "") &&
+		       grant.has_reader == (grant.reader_grant != "") &&
+		       grant.has_target == (grant.target != "") && grant.allowance <= .Insert &&
+		       fpl.gmail_action_view_valid(v) && gmail_action_matches(&g^.(Gmail_Action_Grant), v)
 	}
 	return false
 }

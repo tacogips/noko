@@ -105,7 +105,7 @@ native_prepare :: proc(s: ^Session, index: int, ticket: fr.Ticket) -> (fr.Comman
 		grant.providers = {}
 	}
 	budget := time.Duration(left-1) * time.Millisecond
-	if is_gmail {budget = min(budget, GMAIL_INVOCATION_LIMIT)}
+	if is_gmail || op == .Gmail_Action {budget = min(budget, GMAIL_INVOCATION_LIMIT)}
 	slot := &s.steps.native[index]
 	slot^ = {adapter = adapter, grant = grant, op = op, view = view, identity = id,
 		deadline = time.tick_add(anchor, budget), connector = connector, gmail = mail}

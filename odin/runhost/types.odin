@@ -75,7 +75,7 @@ HELP_GMAIL_GRANT :: "GMAIL_GRANT: --authorize-launch --connector-grant gmail.col
 	"To continue mail collection, start the saved gmail.resume step in a fresh run.\n" +
 	"Draft: --authorize-launch --connector-grant gmail.draft_create@ACCOUNT --connector-apply ID --connector-confirm DIGEST\n"
 HELP_SERVICE_GRANT :: "Saved connector steps: --authorize-launch --connector-grant F.OP@ACCOUNT\n" +
-	"  For Wrike, Resend or Google Document OCR effects, preview the saved step with\n" +
+	"  For remote changes, preview the saved step with\n" +
 	"  noko connector F OP --account ACCOUNT --grant OP --plan --snapshot TOKEN --step STEP [RIGHTS]\n" +
 	"  Pass --connector-apply ID --connector-confirm DIGEST on run and resume for reviewed effects.\n" +
 	"  Wrike: --connector-create-grant PATH for downloads, or --connector-reader-account NAME --connector-reader-grant OP for correlation.\n" +
@@ -84,7 +84,12 @@ HELP_SERVICE_GRANT :: "Saved connector steps: --authorize-launch --connector-gra
 	"  --connector-idempotency-key KEY for reviewed writers, or --connector-headers-grant PATH --connector-body-grant PATH for webhook verification.\n" +
 	"  Google Document OCR: --connector-version v1beta3 for beta, --allow-paid for processing,\n" +
 	"  --ocr-reader NAME --reader-grant projects.locations.operations.get for an operation reader,\n" +
-	"  --storage-account NAME --storage-grant buckets.get --storage-grant objects.get --storage-grant objects.list for batch.\n"
+	"  --storage-account NAME --storage-grant buckets.get --storage-grant objects.get --storage-grant objects.list for batch.\n" +
+	"  Docs, Sheets and Drive: --connector-read-grant PATH for file input.\n" +
+	"  Drive and Gmail: --connector-create-grant PATH for a file output. Drive replacement also takes --connector-overwrite-grant PATH.\n" +
+	"  Gmail: --connector-store-read for digest, --connector-reader-grant message_get or draft_get for the original, and --allow-send for sends.\n" +
+	"  Gmail mailbox changes: --connector-target TARGET and exactly one of --allow-modify, --allow-delete or --allow-labels.\n" +
+	"  Gmail ingest: --allow-import for import_message or --allow-insert for insert_message.\n"
 HELP_RUN    :: "usage: noko workflow run --store ROOT --run-id ID [--pause-uncertain] [--max-steps N] [--deadline-ms N] [GRANT] FILE\n"
 HELP_STATUS :: "usage: noko workflow status --store ROOT --run-id ID\n"
 HELP_CANCEL :: "usage: noko workflow cancel --store ROOT --run-id ID\n"

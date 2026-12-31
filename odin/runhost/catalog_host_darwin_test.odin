@@ -556,8 +556,14 @@ SERVICE_ACCEPTED :: `{"state":"accepted","id":"synthetic"}`
 service_catalog_dispatch :: proc(ctx: rawptr, d: ^Native_Dispatch, out: []u8, _: mem.Allocator) -> (int, Native_Result) {
 	f := (^Service_Catalog_Fixture)(ctx)
 	if f.selected.releases == 0 || f.launches != 0 || f.fresh_binds < 2 || d.op != f.op ||
-	   !native_service_dispatch_valid(d) || !d.active(d.live_ctx) || !d.live(d.live_ctx) {
+	   !native_service_dispatch_valid(d) || !d.active(d.live_ctx) || !d.live(d.live_ctx) ||
+	   d.service_binding != ([32]u8{0 = 7}) {
 		return 0, .Refused
+	}
+	if fp.native_productivity_operation(d.op) {
+		unbound := d^
+		unbound.service_binding = {}
+		if native_service_dispatch_valid(&unbound) {return 0, .Refused}
 	}
 	f.launches += 1
 	p := d.connector
@@ -576,6 +582,14 @@ native_service_catalog_dispatch_and_terminal_resume_use_the_original_grant :: pr
 			"--connector-apply", SERVICE_TEST_ID, "--connector-confirm", SERVICE_TEST_CONFIRM}},
 		{`{"op":"google-document-ocr.projects.locations.processors.dataset.listDocuments","version":"v1beta3","account":"reader","project":"p","location":"us","processor":"p"}`,
 		 "google-document-ocr.projects.locations.processors.dataset.listDocuments@reader", .DocumentOCR, {"--connector-version", "v1beta3"}},
+		{`{"op":"docs.document_get","version":1,"account":"reader","operands":{"document-id":"D"}}`, "docs.document_get@reader", .Docs, {}},
+		{`{"op":"sheets.values_get","version":1,"account":"reader","operands":{"spreadsheet-id":"S","range":"Tab!A1"}}`,
+		 "sheets.values_get@reader", .Sheets, {}},
+		{`{"op":"drive.files_export","version":1,"account":"reader","operands":{"file-id":"F","mime-type":"application/pdf","output":"/private/out.pdf"}}`,
+		 "drive.files_export@reader", .Drive, {"--connector-create-grant", "/private/out.pdf"}},
+		{`{"op":"calendar.calendars","version":1,"account":"reader","operands":{}}`, "calendar.calendars@reader", .Calendar, {}},
+		{`{"op":"gmail.digest","version":1,"account":"reader","operands":{"q":"in:inbox","first":2}}`,
+		 "gmail.digest@reader", .Gmail_Action, {"--connector-store-read"}},
 	}) {
 		tmpl: [posix.PATH_MAX + 1]u8
 		store := fixture_store(t, &tmpl, "/rh-service-XXXXXX")
@@ -624,6 +638,13 @@ native_service_catalog_dispatch_and_terminal_resume_use_the_original_grant :: pr
 		refused.native.connector = "resend.domains.get@foreign"
 		testing.expect_value(t, execute_catalog(refused, &cat, platform, context.allocator, &out), 1)
 		testing.expect(t, report_code(&out) == "denied" && fixture.fresh_binds == 0 && fixture.launches == 0)
+		if c.op == .Drive {
+			// A well-formed grant for another sink must fail before family binding.
+			swapped := req
+			swapped.native.services.create_grant = "/private/another.pdf"
+			testing.expect_value(t, execute_catalog(swapped, &cat, platform, context.allocator, &out), 1)
+			testing.expect(t, report_code(&out) == "denied" && fixture.fresh_binds == 0 && fixture.launches == 0)
+		}
 		exit := execute_catalog(req, &cat, platform, context.allocator, &out)
 		if !testing.expectf(t, exit == 0 && out.kind == .View_Report && out.view.terminal.cause == .Succeeded &&
 			out.view.receipt_count == 2, "service run %v exit %d code %s", c.op, exit, report_code(&out)) {return}

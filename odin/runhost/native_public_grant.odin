@@ -37,7 +37,7 @@ Native_Dispatch :: struct {
 	active: proc(ctx: rawptr) -> bool, // stop, token and time only; safe under credential locks
 	cancel: ^Native_Cancel,
 	connector: Native_Connector_Dispatch,
-	service_binding: [32]u8, // read-only copy of the physical slot’s sampled binding
+	service_binding: [32]u8, // read-only copy of the physical sample from the physical slot
 }
 
 @(private)

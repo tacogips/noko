@@ -41,7 +41,7 @@ native_selectors :: proc(sel: Native_Selectors) -> (g: Native_Grant, ok: bool) {
 	if !sel.authorized {return {}, false}
 	if sel.connector != "" {
 		name, sep, account := strings.partition(sel.connector, "@")
-		if sep == "" || strings.contains(account, "@") {return {}, false}
+		if name == "" || sep == "" || account == "" || strings.contains(account, "@") {return {}, false}
 		service, valid := native_service_selector(sel, name, account)
 		if valid {
 			if sel.search != "" || sel.page != "" || sel.home != "" {return {}, false}
@@ -148,8 +148,14 @@ native_request_ok :: proc(req: Request) -> bool {
 	   req.progress != {} || req.prompt != {} || req.pause_uncertain || req.durable_window || req.media_grant != "" {
 		return false
 	}
-	_, ok := native_selectors(req.native)
-	return ok
+	grant, ok := native_selectors(req.native)
+	if !ok {return false}
+	#partial switch _ in grant.service {
+	case Docs_Grant, Sheets_Grant, Drive_Grant, Calendar_Grant, Gmail_Action_Grant:
+		return req.links == {} && req.profiles == {} && req.selected == nil &&
+		       req.watch == {} && !req.watch_grant && !req.watch_trusted
+	}
+	return true
 }
 
 @(private)
@@ -164,6 +170,8 @@ native_value_option :: proc(sel: ^Native_Selectors, flag: string) -> ^string {
 	case "--connector-version": return &sel.services.version
 	case "--connector-read-grant": return &sel.services.read_grant
 	case "--connector-create-grant": return &sel.services.create_grant
+	case "--connector-overwrite-grant": return &sel.services.overwrite_grant
+	case "--connector-target": return &sel.services.target
 	case "--connector-headers-grant": return &sel.services.headers_grant
 	case "--connector-body-grant": return &sel.services.body_grant
 	case "--connector-idempotency-key": return &sel.services.key
@@ -178,13 +186,36 @@ native_value_option :: proc(sel: ^Native_Selectors, flag: string) -> ^string {
 	return nil
 }
 
+@(private)
+native_switch_option :: proc(sel: ^Native_Selectors, flag: string) -> ^bool {
+	switch flag {
+	case "--connector-paid-send": return &sel.services.paid_send
+	case "--allow-paid": return &sel.services.ocr_paid
+	case "--connector-store-read": return &sel.services.store_read
+	}
+	return nil
+}
+
+@(private)
+productivity_allowance_option :: proc(flag: string) -> Productivity_Allowance {
+	switch flag {
+	case "--allow-send": return .Send
+	case "--allow-modify": return .Modify
+	case "--allow-delete": return .Delete
+	case "--allow-labels": return .Labels
+	case "--allow-import": return .Import
+	case "--allow-insert": return .Insert
+	}
+	return .None
+}
+
 // Only a tail containing a Native selector takes this grammar.
 @(private)
 strip_native :: proc(req: ^Request, rest: []string, buf: ^[32]string) -> ([]string, bool) {
 	claimed := false
 	for arg in rest {
-		claimed = native_value_option(&req.native, arg) != nil ||
-		          arg == "--connector-paid-send" || arg == "--allow-paid" || arg == "--storage-grant"
+		claimed = native_value_option(&req.native, arg) != nil || native_switch_option(&req.native, arg) != nil ||
+		          productivity_allowance_option(arg) != .None || arg == "--storage-grant"
 		if claimed {break}
 	}
 	if !claimed {return rest, true}
@@ -196,13 +227,17 @@ strip_native :: proc(req: ^Request, rest: []string, buf: ^[32]string) -> ([]stri
 			i += 1
 			continue
 		}
+		if field := native_switch_option(&req.native, rest[i]); field != nil {
+			if field^ {return nil, false}
+			field^ = true
+			continue
+		}
+		if allowance := productivity_allowance_option(rest[i]); allowance != .None {
+			if req.native.services.allowance != .None {return nil, false}
+			req.native.services.allowance = allowance
+			continue
+		}
 		switch rest[i] {
-		case "--connector-paid-send":
-			if req.native.services.paid_send {return nil, false}
-			req.native.services.paid_send = true
-		case "--allow-paid":
-			if req.native.services.ocr_paid {return nil, false}
-			req.native.services.ocr_paid = true
 		case "--storage-grant":
 			i += 1
 			if i >= len(rest) {return nil, false}
