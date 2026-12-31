@@ -1,6 +1,6 @@
 # Desktop image creation evidence across processes
 
-Design against `0acf7c8a63e0f8b52801da027b14349c774ccfab` for the
+Revision of `92818256d52793c23e0f54e1955b54ed62317fac` for the
 `desktop-release` finding in gap-product-parity66.json. This is an open
 integration prerequisite. No host capability or release verdict is claimed.
 
@@ -25,26 +25,19 @@ rendering, installer and downstream verification boundaries.
 
 ## Source of trust and custody
 
-Use the [approval host's](desktop-image-approval.md) independently installed
-mutually authenticated instance facility. Extend its **required external
-contract** with a private synchronous evidence service. A concrete placement
-is an operator-managed Darwin service with a pinned Mach service identity,
-OS-supplied audit tokens checked against installed code requirements and
-process generations in both directions, and a protected per-launch session.
-The foreground launcher's pinned Odin bridge is the sole set creator for
-Noko-owned slots. The service routes creation rendezvous only to that live
-bridge and retains its results under the owner's exclusive lease. The child
-requests the next permitted action, never supplies evidence to store.
-Serialize the bridge's descriptor work with child effects. While servicing a
-request the child is stopped at that synchronous boundary, the launcher
-continues bounded supervision and drains, and the creator checks current
-directly with the owner without reentering the child's outstanding FD 5 call.
-No recursive lock acquisition or unsupervised worker. Deny if this arrangement
-cannot preserve exclusive writer custody and cancellation.
+Keep the [approval](desktop-image-approval.md) division of responsibility.
+The external owner alone authorizes, registers and retains clean issuances.
+The foreground launcher keeps its existing non-reentrant OfflineRun guard,
+roots, locks, supervision, bounded drains and FD 5 duties. Its private bridge
+performs admission, validation and post-exit finish. No launcher set handles
+span a child, and no child calls back into the launcher to create, sync or
+hash files. In each child the single address-stable native operation owner
+in [copy](desktop-image-copy.md) and [tool execution](desktop-image-tool-execution.md)
+owns the authorized local effects, their original evidence and cleanup.
+An authenticated creator can observe its own exclusive creation. This gives
+it no right to issue a grant, certify its own clean exit or approve a set.
 
-The service selects the one outstanding registration by the authenticated
-running instance and actual endpoint. Before accepting Open authenticate the
-owner independently, match the pinned launcher including interpreter, entry,
+Before accepting Open authenticate the owner independently, match the pinned launcher including interpreter, entry,
 imports and invocation, registered child code and spawn generation, both
 endpoint owners, exact inherited socket and argv hash. Bind every delivery
 to host/clock epoch, lease, principal, launcher, child ID and generation,
@@ -54,7 +47,7 @@ current ordered effect. Use the owner's own registration for selection and
 compare claims only afterwards. Require fresh, single-use, ordered responses
 bound to the particular outstanding call, with bounded authenticated framing,
 no concurrent requests, forwarding, wrap, unsolicited data or extra fields.
-No generic lookup by nonce, path or digest. A Mach name or audit token alone
+No generic lookup by nonce, path or digest. A socket credential alone
 cannot prove endpoint custody. Missing independent launch/endpoint binding,
 ambiguous peer, unsupported host, stale response or uncertain delivery fences
 the journey. No reliance on same uid, PID, socketpair credentials, environment,
@@ -104,11 +97,15 @@ cannot extend the overall deadline or restore custody.
   Recheck installation, tool identities, timeouts, keychain custody, signer,
   team, identifiers, entitlements, ticket layout and inert reference mapping
   at use. A rotated policy requires a different journey.
-* Deliver the original independent stage value and both pins directly from
-  this immutable owner entry to each registered instance, including the
-  launcher. Compare exact owner R and Policy bytes with Open, canonical
-  decoding and full registration before calling
-  `approval_project(open, owner.request, owner.policy, &owner.stage, command, decision)`.
+* Each consumer needs the retained independent stage and both pins before
+  projection. The launcher takes request_pin from retained R. In each child
+  use the exact parsed --request only after independent confirmation of
+  the owner-registered argv digest for this spawn, issued from that same
+  R hash. Compare actual argv, G.request and the hash of canonical R.
+  An unauthenticated argument proves nothing. Take policy_pin directly
+  from the independently authenticated host confirmation. Match the owner
+  registration and canonical Open records to those pins. Call
+  `approval_project(open, request_pin, policy_pin, &stage, command, decision)`.
   Require full stage equality, command authority and tool policy validation.
   Use the retained stage for Engine_Input. Only Produce uses
   `approval_source_expected` and the two consumed, locked
@@ -118,214 +115,246 @@ cannot extend the overall deadline or restore custody.
   any scratch creation. Other operations have nil source. Recheck the same
   owner baseline before any forward effect. No stage access via invented FDs.
 
-## Private typed boundary
+The [stage store](../../odin/desktopdelivery/local/stage_metadata_darwin.odin)
+seals nine ID/stamp pairs after the staging rewalk. These are delivery pins.
+They contain neither image issuance bindings nor complete Darwin stats.
+The copy witness must include the separate stable node observations. Preserve
+the additional locked comparison before leaving Private_Copy, the fresh
+first-tool check and the launcher's unchanged-source checks across operations.
 
-Proposed Darwin-only, package-private declarations in `imagenative`. These
-describe the internal validated view, never native struct serialization.
-Keep the existing imports of desktopimage, desktopdelivery and deliverylocal
-as local. No reverse import, public pin constructor, test backend or change
-to the portable contract. Compose only in the closed command and launcher
-bridge. Owner_Session is an opaque, noncopyable live host binding established
-by the independent facility. No caller-set authenticated bit.
+## Local evidence before use
 
-```odin
-Set_Slot :: enum u8 { Invalid, Root, Image, Checksum, Manifest, Casks, Cask }
-Set_Origin :: enum u8 { Invalid, Candidate, Destination }
-Creation_Row :: struct {
-    policy: Held_Metadata_Policy,
-    creation: Held_Metadata_Pin,
-    directory: Held_File_Stamp,
-    tool_origin: Held_Metadata_Identity,
-    revision: Held_File_Pin,
-}
-Creation_Set :: struct {
-    origin: Set_Origin,
-    issuer: Engine_Grant,
-    channel, child: dd.ID,
-    set: Engine_Set,
-    rows: [Set_Slot]Creation_Row,
-}
-Owner_View :: struct {
-    request, policy, argv: dd.Digest,
-    request_bytes, policy_bytes: []u8,
-    stage: dd.Bundle,
-    channel, child: dd.ID,
-    grant: Engine_Grant,
-    produced: Approval_Produced,
-    verified: Approval_Verified,
-    approval: Engine_Approval,
-    candidate: Creation_Set,
-}
-evidence_bind :: proc(s: ^Owner_Session, a: mem.Allocator) -> (^Owner_View, Engine_Outcome)
-evidence_create :: proc(s: ^Owner_Session, b: Engine_Boundary, slot: Set_Slot) -> (Held_Metadata_Pin, Engine_Outcome)
-evidence_image :: proc(s: ^Owner_Session, b: Engine_Boundary) -> (Held_Metadata_Identity, Engine_Outcome)
-evidence_revision :: proc(s: ^Owner_Session, b: Engine_Boundary, slot: Set_Slot) -> (Creation_Row, Engine_Outcome)
-evidence_set :: proc(s: ^Owner_Session, b: Engine_Boundary, at: Engine_Files_At) -> (^Creation_Set, Engine_Outcome)
-evidence_finish :: proc(s: ^Owner_Session, moved: ^Engine_Moved) -> (^Creation_Set, Engine_Outcome)
-evidence_close :: proc(s: ^Owner_Session) -> Engine_Outcome
-```
+Use the independently reviewed held-set design (9b47529e0, supplied as
+`desktop-image-held-set.md`) as the read contract. Its fixed value
+`Held_Set_Evidence` describes **one** authorized read location and revision.
+Keep it private to Darwin imagenative. No new API across processes. Build
+it before calling the reader from the following separately retained facts.
 
-Bind once per process operation. The launcher retains its own Handoff
-binding through finish. Return immutable session borrows only on explicit
-Complete with both errors None. Never accept a caller-built view. Every
-operation rechecks the session registration and exact permitted boundary.
-The owner indexes each immutable version by the full registration above,
-originating grant, creator instance, child, channel, effect, origin, slot and
-revision, keeping those associations outside the value view. Consumer and
-originating grants differ. Compare both against the retained chain. A
-projection without its authenticated association has no use.
+* The operation owner fixes material from the authenticated registration,
+  current grant, engine boundary and approved paths. Compare the originating
+  grant, child, channel, run, attempt, request, policy, principal, epoch,
+  lease, creation effect, role and revision to the retained issuance chain.
+  A later consumer has its own grant and registration. Verify cannot replace
+  the Produce origin. Use original version bytes, euid, parent and location,
+  destination only for Durable, checked lengths and zero unused storage.
+* P is the held release parent under its original host checks. Keep its full
+  stable stat independently, with no invented creation pin. T is the set
+  directory. A is `noko-app-{version}-darwin-arm64.dmg`. Use lowercase hex
+  attempt IDs. Check exact components, engine_leaf, destination disjointness
+  and reserved candidate-, copy- and work- prefixes. Use the
+  [engine constants](../../odin/desktopimage/native/engine_types.odin)
+  everywhere, including write, copy, cleanup and reinspection.
 
-Bind exposes only completed predecessors. Produce has none, Verify has
-Produced and candidate, Handoff adds Verified and Approval. Launcher finish
-also requires exact clean Moved and destination via a separate finish
-lookup, never mutation of the original view. Zero all unused fields.
-For current work the owner holds partial creations separately. Create returns
-only the next original captured value. Set returns only an exact complete
-snapshot for the read phase, including a distinct three-file copy snapshot
-before Cask. Finish returns only the retained destination after independent
-wait. No setter or arbitrary pin submission. The service must deliver bounded
-lossless typed values, including signed seconds and nanoseconds at native
-precision, checked widths, exact counts and canonical zero tails. Reject
-unknown tags, duplicates, truncation, suffixes, out-of-range nanoseconds,
-lossy conversions and missing fields. Reuse approval codecs for their
-records. Service representation and transport remain external review work.
-
-## Creation and revision rules
-
-The launcher derives each path from its own registration. Let P be the held
-release parent, T the captured set directory, A the exact approved versioned
-DMG basename. Use the following order for projection. The proposed private
-manifest leaf is `manifest.bin`, fixed before issue for all participants.
-Require exact spelling, component limits and disjoint approved destination.
-
-| Slot | Binding root | Immediate parent | Original relative slot | Kind |
+| Stamp order | Scope root | Immediate parent | Original slot | Kind |
 | --- | --- | --- | --- | --- |
-| Root | P | P | `candidate-<attempt>` or `copy-<attempt>` with lowercase hex ID | Directory |
+| Root | P | P | `candidate-<attempt>` or `copy-<attempt>` | Directory |
 | Image | T | T | A | File |
-| Checksum | T | T | A followed by `.sha256` | File |
-| Manifest | T | T | `manifest.bin` | File |
+| Checksum | T | T | A plus ENGINE_CHECKSUM_SUFFIX (`.sha256`) | File |
+| Manifest | T | T | ENGINE_MANIFEST_NAME (`image.record`) | File |
 | Casks | T | T | `Casks` | Directory |
-| Cask | T | Casks | `Casks/noko-app.rb` | File |
+| Cask | T | Casks | ENGINE_CASK_PATH (`Casks/noko-app.rb`) | File |
 
-For each Noko creation the bridge itself calls
-`held_metadata_capture_create(root_fd, parent_fd, scope, custody)` at the
-existing authorized effect, with exact run, attempt, request, root, parent,
-slot and kind. Capture candidate Root at the original source-copy creation,
-never again at close. Capture checksum and manifest at their writes. Capture
-copy Root and three fresh files in table order at Copy_Records, then Casks and Cask only at
-Cask. Require exclusive creation, empty 0700 directories or empty single-link
-0600 files before any write, chmod or child, original route, sibling, ACL,
-flags, volume, owner and named/held checks. Store fd and complete pin before
-further fallible work, commit once under the owner before returning, then
-let the child open only that exact edge under 4 and compare before mutation.
-The bridge retains custody, never passes fd numbers as evidence. Keep
-scratch and SOURCE pins under their existing separate contracts. Only
-Produce at Private_Copy can create candidate Root. Verify and launcher
-finish have no create rights. Never dispatch evidence_create for the
-candidate Image.
+Only the child creating a Noko node calls
+[held_metadata_capture_create](../../odin/desktopimage/native/held_metadata_darwin.odin)
+with the held root and parent, exact scope and current custody callback.
+Require exclusive empty 0700 directories or empty single-link 0600 files,
+no-follow named/held agreement, route, sibling, device, euid, flags and ACL
+checks. Record fd and returned pin in fixed storage immediately on success,
+before further fallible work, children, chmod or data. Neither the internal
+inspection helper nor reobserve, compare or a later open can issue that pin.
+Keep the entire zero-padded binding, device/inode, exact u32 generation
+(including zero), birth seconds and nanoseconds and packed stamp immutable.
+Tag 1 has zero digest for proven absence, tag 2 the original nonzero
+provenance digest. Even witnessed absence requires Creation_Pin.
 
-Store the entire zero-padded Held_Metadata_Binding, identity including
-zero-extended device, inode, exact u32 st_gen and both st_birthtimespec
-components, and packed stamp. Preserve observed zero generation exactly,
-never as a wildcard. Require valid tag 1 with zero digest for proven absence
-or tag 2 with original nonzero provenance digest. Keep independent stable
-directory stats excluding atime and exact child tables with the owner.
-Use the stable fields of Held_File_Stamp for directory only, including
-identity, mode, ownership, size, links, times and flags. Compare fields
-individually. For files independently compare expected bytes or streamed measurements
-from the authorized write or invocation, then freeze the full Held_File_Pin
-including binding, leaf, parent, content, stat, provenance and no ticket.
-Directory revision fields and unused rows are zero. Keep each old version.
-Allow only specified write, chmod, child and rename stat deltas at their
-own boundaries. Never update a creation pin from a revision.
+Record the authorized revision separately. Bracket each mutation by current,
+exact named and held stats, metadata, route and child tables. Compare all
+Held_File_Stamp fields except atime, including gid, links, flags, generation,
+birth, mtime and ctime. Apply only the corresponding
+[deliverylocal deltas](../../odin/desktopdelivery/local/metadata_darwin.odin)
+at the mutation itself. Writes permit size, mtime and ctime with exact
+intended contents, chmod only intended mode and ctime, directory entry
+changes only the consequent size, links, mtime and ctime with the exact
+listing delta. Preserve identity and provenance. Keep before and after
+values, including P across work creation/removal and T across SOURCE
+removal. Separate P's current revision from the unchanged child pins.
+For example, a Verify work directory can change P between Candidate reads.
+Carry the bracketed P delta into a separate location snapshot before the
+next read. Likewise account for any authorized work cleanup after durable
+reopen before launcher inspection. Never overwrite the original snapshot.
+No arbitrary resampling at a read. Stop if a parent change between
+uses cannot be accounted for under the same continuous custody.
 
-At the end of each permitted mutation, before yielding the writer,
-evidence_revision lets the bridge measure the retained original handle
-against the named route and the previously captured identity. Check the
-mutation against the engine's write intent, independently derived checksum
-and cask, canonical validated manifest or prior verified copy input as
-applicable. Freeze only after sync and independent readback. Keep the
-bridge's observation separate from the child's required reads and engine
-comparisons. A later call at a read boundary returns only the frozen row.
-No late first measurement, second commit or advancing from an observed
-Engine_Set. Close writer handles before seal and move as required.
+For a Noko file freeze the independent intended bytes or input length and
+digest **before** writing. Write with checked bounded progress, sync,
+compare the held data against that Held_File_Content and the original
+creation pin using [observe_held_file](../../odin/desktopimage/native/held_file_darwin.odin).
+Compare exact record bytes and stream the image. Preserve the complete
+resulting Held_File_Pin including binding, leaf, parent, stat, provenance,
+content and zero ticket value. Check writer close and independent named
+reopen against that full pin. Keep directories' stable stats and exact
+listings after their authorized changes. Sync bottom up and check all closes.
+A failed comparison or release invalidates the result.
 
-**Tool-created candidate image.** Preserve [tool execution](desktop-image-tool-execution.md).
-hdiutil requires an absent sibling. Never precreate it, turn a tool result
-into a creator assertion, or copy it over a new inode to evade continuity.
-For this slot only require independent host observation of the actual create
-and any authorized replacement during the bound tool invocation. One possible
-source is an operator-provisioned trusted filesystem monitor recording kernel
-object identity, generation, birth and exact parent/name at creation and
-tracking the same object through close and any rename under exclusive
-invocation custody. Require lossless coverage including temporary origins,
-actual writer and invocation linkage, no dropped events and an owner barrier
-before accepting output. A pathname event followed by stat is insufficient.
-Only evidence_image at Produce Create_Dmg, Sign_Dmg or Dmg_Staple can
-obtain that invocation's original identity from the owner. Retain it in
-tool_origin, zero elsewhere. Require continuous observation from the
-creation event to acquisition of the bridge's independent handle, including
-identity equality before the first revision read. This facility is
-**unprovided**. No claim that ordinary Darwin notifications
-supply it. Deny if it cannot establish the binding.
+### Produce
 
-Keep the tool exception strictly Absence_Only with nil creation pointer,
-zero creation field and independent full identity from that owner event
-compared separately to the retained revision stat and each live stat.
-Require proven absence at first authorized output observation and every
-subsequent check. Project only that proven absence to stamp 1. It is never
-a synthetic Held_Metadata_Pin. Reject stamped opaque output. Preserve each
-invocation's original identity and measurements through create, sign,
-submission, staple and final checks. In-place mutation keeps identity.
-An authorized replacement requires its own original event before use.
-No absence fallback for a missing creator pin anywhere else, including
-the copied DMG. If full creation evidence beyond this reviewed absence
-exception is required by the host, refuse until supplied.
+At Private_Copy the Produce child alone creates candidate under 4 once in
+copy_source, retains its root pin, then creates SOURCE and the nine-node
+app exactly as in copy. Keep all scratch including later work-<nonce>
+under that child's separate inventory. Preserve the unsigned copy readback,
+signing order, seal, ZIP, distinct submissions, ticket layouts, frozen app,
+mounted comparisons and confirmed detach. Never recreate T at close.
 
-## Read and promotion boundaries
+For the candidate DMG reserve **three distinct immutable revision slots**
+in the operation owner, one each for Create_Dmg, Sign_Dmg and Dmg_Staple.
+Each retains its boundary, exact invocation ID and operand association,
+prior revision reference where applicable, full output Held_File_Pin and
+measurement. Bind Dmg_Accept dispatch and Accepted to the signed slot,
+never the final one. Keep both receipts and all prior revisions. Only the
+stapled slot supplies the final candidate image after all checks.
 
-1. Before consume compare all required prior records, full tables, owner
-   inputs and exact projections. Require Engine_Set identities, limits,
-   distinctness and volumes, each file length and hash, the four candidate
-   or six destination stamps in table order, nested grants, both dispatches
-   and Accepted receipts, and exact review binding. Candidate Casks and Cask
-   are zero. Explicitly compare retained approval records with Open and
-   Terminal where applicable. Keep validate_produced, validate_verified and
-   validate_approval in engine order and the original one-use consume.
-2. At Candidate_Close read Candidate after scratch removal and sync. Retain
-   Produced only after terminal agreement, clean EOF, streams, close, zero
-   exit, exact wait, reap and no descendants. Fresh Verify uses the original
-   Produce table at Candidate_Records and Candidate_Reopen, verifies the
-   actual mounted subject and detach and promotes Verified only on the same
-   clean conditions. No new pins. Require the separate live reviewer.
-3. Handoff reads Candidate first at Copy_Records before any creation, then
-   Copy there and at Copy_Reopen. Require distinct nodes, equal content,
-   fresh destination pins, independent mounted verification and detach.
-   Read Copy_With_Cask at Cask and Sealed at Seal_Set. Freeze all six before
-   Move. Keep exclusive same-volume rename to the approved absent leaf,
-   parent sync and Durable at Durable_Reopen. Only Root changes its named
-   edge under P. Compare that new edge separately to the approved move and
-   original Root identity and binding. Descendant slots and parents stay
-   identical, file `moved` stays false. Never rebind to the destination name.
-4. After clean Handoff exit the launcher alone uses original input and
-   retained Moved in engine_finish. Its validate_moved and waited require
-   the exact issuance, child and nonce. Its reinspect independently opens
-   under its own P with evidence_finish, repeats all six comparisons and
-   returns fresh Engine_Records. Preserve engine_reinspect_records, current,
-   irrevocable single reservation and final private release checks. No child
-   receipt, publication, restart adoption or implicit installation.
+1. In preflight and at spawn require the exact absent sibling for creation,
+   or the prior full pin and live fd for mutation. Preserve exclusive tool
+   custody, current checks, fixed invocation, unaffected siblings and app.
+   Never precreate the output. Keep the old fd through postflight.
+2. Inside execute after clean tool custody, independently open the declared
+   output through the held parent and distinguish in-place modification from
+   permitted replacement against the old handle. Require the exact permitted
+   entry delta, no extras, preserved identity for in-place writes and all
+   unchanged inputs. Sync output and directories. For this unwitnessed
+   candidate slot only, use explicit Absence_Only, nil creation pointer,
+   zero creation storage and proven HELD_METADATA_ABSENT at every observation.
+   A stamped output blocks this path. Absence before spawn and tool success
+   establish no creation witness.
+3. Measure the new authorized bytes from the held descriptor with bounded
+   streaming, full stat and metadata brackets. A nil content expectation
+   here measures only new output. Preserve that invocation's measurement
+   and full pin before an independent reopen and full-pin comparison.
+   Require a distinct digest for each change, exact identity including
+   generation and birth on recheck, and unchanged provenance. Keep the
+   result provisional until execution, interpretation and current checks
+   succeed. The subsequent [engine_tool](../../odin/desktopimage/native/engine_tools.odin)
+   measure callback must independently reread against this pin. Never use
+   that callback to establish its own expectation. Unchanged actions always
+   require the prior full pin. Preserve signature, ticket, assessment,
+   image, mount and Measure_Final checks before admitting final bytes.
+   Only project tag 1 from actual proven absence. No kernel event or
+   synthetic creation pin is required.
 
-At every read and before reuse bracket exact listings, no-follow named and
-held stats, ancestry and metadata. Compare directories with
-held_metadata_reobserve and held_metadata_compare under original scope.
-Use observe_held_file with independent full revision expectation, original
-creation pointer for Creation_Pin, exact policy, euid, approved mode and
-role limit, No_Ticket and No_Value. Stream image with retain false. Preserve
-checked offsets, exact EOF, rereads, flags, ACL, aliases, xattrs, link and
-sibling rules. Rederive checksum, manifest and cask from independent inputs.
-Keep engine_records and engine_compare. Never return cached readings.
-Refuse any other operation, phase, caller, slot, namespace or missing input
-before dependent work. Read-only comparison cannot authorize any effect.
+At Checksum and Manifest capture the respective files in write_record.
+Freeze the exact callback intent while borrowed. Independently derive the
+checksum from final image and version. In
+[engine_produce](../../odin/desktopimage/native/engine_produce.odin) the child
+constructs and encodes the manifest from authority, stage, submissions and
+p.observed. Its encoded bytes pin the write. Produce G.manifest is zero.
+Canonical decoding and comparisons with known request, policy, stage,
+submissions and measurements cannot independently prove those observations.
+At Candidate_Close remove only verified scratch, sync and close writers in
+close_candidate, then read Candidate. Preserve engine_compare against the
+child's original digest, submissions and p.observed. The launcher cannot
+reconstruct p.observed at write time. Independent semantic confirmation
+requires fresh Verify against the externally retained digest.
+
+### Read, copy and move
+
+For every read derive expected Engine_Set from the retained role IDs and
+measurements, compare to any issued set and stamps, and require exact
+agreement with independently supplied material. Validate engine_set_valid,
+distinctness, same volume, positive sizes, nonzero hashes and all role
+bounds. Candidate and Copy have exactly three files and zero cask fields.
+Copy_With_Cask, Sealed and Durable add only Casks and its one file.
+Require two complete held-set passes, input snapshots unchanged through
+cleanup, exact no-follow edges and listings, ACL and dual xattr checks,
+directory reobserve and compare, and full expected pins for every file.
+Use No_Ticket, No_Value, moved false. Stream DMG without retention up to
+the signed and HELD_SHA256_MAX_BYTES bounds. Retain bounded sidecars.
+Keep positional reads, checked offsets, exact EOF, alias checks, fresh
+engine_records and checksum comparison. Never derive expectations from
+either pass. Preserve these [verification](../../odin/desktopimage/native/engine_verify.odin)
+and [handoff](../../odin/desktopimage/native/engine_handoff.odin) boundaries.
+
+* Before consume compare independent predecessors, projections, nested
+  grants, both dispatches and Accepted receipts and exact approval where
+  applicable. Keep validate_produced for Verify, then for Handoff
+  validate_produced, validate_verified and validate_approval in order.
+  Verify reads Candidate at Candidate_Records and Candidate_Reopen using
+  original Produce evidence. Require fresh image and mounted observations,
+  complete equality and clean detach. Require separate authenticated review
+  against the exact verified issuance before Handoff.
+* At Copy_Records Handoff first reads Candidate against Produce pins and
+  Verified.set. Only after equality and current does copy_candidate create
+  `copy-<attempt>` and three fresh files under the
+  Handoff child's sole custody. Copy only the pinned candidate data forks,
+  checking the source through completion. Capture even the destination DMG
+  with Creation_Pin. Require engine_copy_distinct and engine_content_equal.
+  Read Copy there and at Copy_Reopen around independent verification,
+  mounted comparison and detach. Preserve verify_release_handoff.
+* At Cask create Casks then its file, compare exact rederived render_cask
+  bytes, URL and final digest and read Copy_With_Cask. Close all writers
+  before Seal_Set. Verify all four files before sealing, sync bottom up,
+  check closes and read Sealed against the frozen six rows. Keep the
+  engine's independent cask, set and manifest comparisons.
+* In move_exclusive recheck Sealed, P and absent destination immediately
+  before exclusive same-parent rename. Bracket the move with the child's
+  held directory and named checks. Require old edge gone, exact new edge,
+  unchanged descendants, original Root binding and identity. Apply
+  renamed_node_matches semantics to Root only here, allowing only ctime
+  to differ. Check P's exact rename delta separately. Freeze both actual
+  post-move stats including ctime before returning Moved from the callback.
+  Preserve the pre-move values. No descendant changed parent or leaf.
+  Parent_Sync rechecks and syncs P. Durable_Reopen opens afresh at the
+  approved name against these post-move pins, retaining the original
+  `copy-<attempt>` creation slot. Never ignore ctime on a read.
+* Only after clean Handoff does the launcher use original input and retained
+  Moved in engine_finish. Require validate_moved, independent waited child
+  and nonce, clean exit, reap and descendants gone. At Launcher_Reinspect
+  independently reopen Durable under the launcher's own P against the same
+  retained post-move evidence. Preserve engine_reinspect_records, current,
+  irrevocable sole reservation and final private release checks. No child
+  receipt, publication, restart adoption or implicit installation.
+
+## Cross-process continuity remains blocked
+
+The minimum continuity requirement is to keep the original value evidence
+outside the set under launcher custody with the existing issuance. Associate
+the complete candidate snapshot with Produced, reuse it unchanged for
+Verified and Handoff, and associate the separate durable destination snapshot
+with Moved. Preserve original issuance and revision history separately from
+the active view. Compare projections at Terminal and Open wherever carried.
+Terminal is provisional. Require exact exchange, acknowledgement, EOF,
+bounded streams, closes, cleanup, zero exit, exact wait, reap, no descendants
+and confirmed owner retention before any successor or finish. Never use a
+child's claim as independent authority.
+
+The following gaps prevent production binding. Deny before launch when a
+required capability is missing and stop immediately on subsequent loss.
+
+* The approved host confirmation supplies session, channel binding and
+  policy pin. Require independent binding to the registered argv above or
+  the request pin is also missing. The owner retains the inspected stage,
+  but no approved delivery of that full value to each child is specified.
+  Even authenticated request bytes cannot replace the separate stage
+  argument to approval_project. Open cannot supply its own expectations.
+  Verify and Handoff have neither 3 nor 6. The locked copy witness and
+  independent pre-first-read continuity also remain open.
+* No approved path here preserves the creator's full local evidence across
+  child teardown and makes it independently available to the appointed
+  consumer. This blocks Produce to Verify, Produce through Verified to
+  Handoff and Handoff to launcher. Even authenticated v1 stamps plus S
+  omit generation, birth, full stats and parent revisions. Equal bytes,
+  continued exclusion, clean wait or a new stat cannot recover those
+  values. Require lossless original bindings, exact widths, signed times
+  and nanoseconds, counts, zero tails and exact registration on both sides.
+  Refuse missing, duplicated, stale, malformed or misassociated evidence.
+  Local capture alone does not fulfill protected external retention.
+* Current checks must also run during long reads within the existing
+  budgets. The present synchronous held-file hash loop has no owner poll.
+  Entry and exit checks alone do not discharge this integration obligation.
+
+These are required inputs to existing decisions. This design adds no
+transport, rendezvous, inherited handle, launcher worker or owner transition.
+Keep production acquisition, read_set and reinspect wiring blocked pending
+reviewed coverage and the formal gates below.
 
 ## Ownership and failure
 
@@ -353,41 +382,35 @@ uncertain cleanup or move. Preserve engine_stop and recovery even after
 containment. Track owned subsets before any complete set exists. On
 entry_may_exist without a pin fence the entry. Remove only proven owned
 scratch in reverse order under intact custody with exact rechecks and sync.
-Never delete an occupant or uncertain tree. Preserve owned child containment,
+Never delete an occupant or uncertain tree. On child death the launcher
+cannot reconstruct the lost cleanup inventory. Fence unproved entries for
+reconciliation. Occupied is Busy. Once movement is possible any ambiguity
+including sync, close or acknowledgement failure requires quarantine.
+Preserve owned child containment,
 device-specific detach and reconciliation. Keep protected evidence,
 abandonment and non-reuse tombstones across restart. No live permission
 survives loss, expiry, restart or teardown. No retry or second reservation.
 
 ## Evidence required before acceptance
 
-The pending exchange proposal is context only. Preserve its independent
-review requirement and every existing approval and desktopimage obligation,
-bound, negative control and production replay. The new stateful part is
-the creator rendezvous and promotion across processes. Before implementing
-it require a reviewed Quint refinement composed with the exchange, or a
-separate machine with checked correspondence at each shared edge.
+The supplied approval protocol review (8160549ae) permits model authoring
+only. Preserve the reviewed exchange and desktopimage obligations, bounds,
+directed negatives, simulation, exhaustive safety, all guard-removal
+refutations and separate production replay. Require independent review and
+the coordinator's formal gate before stateful implementation. Local fixed
+value comparisons and existing hashes add no state machine or exact algorithm.
+Any later change to exchange state needs separate reviewed modeling before
+code. No protocol verdict follows from this document.
 
-* Model two competing instances and attempts, candidate and destination,
-  one distinguished slot versus its siblings with explicit completeness,
-  original versus substituted stage, policy, identity and revision, and
-  independent live lease and uncertain history. Cover authorize, exclusive
-  create or tool event, retain, acknowledge, first use, revision freeze,
-  clean-exit promotion, read, move, durable reopen, wait, reinspect,
-  reservation, disclosure and containment. Split possible creation from
-  durable retention and reply. Race cancellation, expiry, peer loss,
-  duplicate delivery and restart on both sides of each cut.
-* Check separately that use implies a unique prior matching committed
-  origin under current authority, no partial or unclean promotion, immutable
-  stage and policy, no cross-slot or cross-issuance substitution, no move
-  rebinding, no receipt without clean post-exit equality and no recovery
-  to forward work after uncertainty. Require reachable complete success,
-  directed failures, simulation, exhaustive safety, a reachable violating
-  trace for removing each guard and separate replay through production
-  boundaries. Justify any slot reduction against all concrete rows and
-  preserve existing exchange controls. Host authentication, truthful events,
-  serialization and durable nonrollback remain independent assumptions.
-  Direct field comparisons and existing hashes introduce no new exact
-  algorithm or Lean obligation.
+* Require reachable complete success and failures across competing instances
+  and attempts, issue, burn, dispatch, retention, review, move, wait,
+  reservation and disclosure. Exercise expiry, cancellation, disconnect,
+  duplicate delivery, restart and uncertainty on either side of durable
+  writes. Require current authority and prior matching evidence before use,
+  immutable stage and policy, no partial promotion or cross-issuance reuse,
+  no move rebinding, no receipt without clean post-exit equality and no
+  return to forward work after uncertainty. Preserve independent evidence
+  for host authentication, exclusive custody and durable nonrollback.
 * Use an independent test consumer with its own raw stat, metadata, listing,
   bytes and projection oracle. Start from a passing isolated fixture per
   boundary. Change only generation, birth seconds or birth nanoseconds for
@@ -396,9 +419,13 @@ separate machine with checked correspondence at each shared edge.
   channel, principal, epoch, attempt, nonce, policy pin, stage row, raw pin
   versus tree, metadata generation and store. Include a self-consistent
   substituted Open, missing originals, same-byte replacement, in-place
-  rewrite, stale response, tool event loss, stamped tool output and an
+  rewrite, stale response, missing invocation revision, stamped tool output and an
   absent-stamp downgrade. Exercise Verify, Handoff before copy, sealed and
   durable reads and launcher-only after-exit substitution independently.
+  Exercise authorized replacement and in-place DMG revisions, swapped
+  signed and stapled pins, root ctime change only at rename, later ctime
+  drift, unexplained parent changes and a canonical manifest contradicting
+  fresh mounted evidence. Require the semantic gate even on byte equality.
 * Assert exact rejection boundary and errors, zero subsequent forward calls,
   no reservation or receipt on failed reinspection, unchanged sentinels and
   no leaks. Kill each comparison mutant independently. Exercise lost replies,
@@ -410,8 +437,8 @@ separate machine with checked correspondence at each shared edge.
   independent review of the checked commit. Fixtures cannot confer authority.
 
 Still external are the authenticated host and endpoints, protected store,
-actual creation observation capability, cancellation barriers, approved
+cross-process evidence continuity, cancellation barriers, approved
 export, artwork, toolchain, policy, operator and reviewer decisions and live
-Apple evidence. The launcher, service, command, native effects and proof
+Apple evidence. The launcher, command, native effects and proof
 integration remain open. No implementation, model execution, build or test
 was performed for this design.
