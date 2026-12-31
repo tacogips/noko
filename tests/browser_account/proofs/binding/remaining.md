@@ -254,3 +254,27 @@ Both successful audits reported only propext, Classical.choice and
 Quot.sound. The original binding Veil attempt still has **no verdict**.
 Native comparisons, packed replay, the remaining inventories and
 installed acceptance retain all their independent obligations.
+
+## Directed browser inventory join on 2027-01-01
+
+The five model inventories now share a reviewed diagnostic file.
+Each component was checked against the original receipt and actual
+ITF rows, including the fields at the first changed row for each pair.
+
+| Model | Directed recordings | Rows | Mutation pairs | Local comparison |
+| --- | ---: | ---: | ---: | --- |
+| Selector | 30 | 395 | 8 | `bcws2.log` |
+| View | 33 | 286 | 9 | `bcwv1.log` |
+| Binding | 45 | 495 | 12 | `bcbw1.log` |
+| Handoff | 24 | 225 | 6 | `bcwh1.log` |
+| Publication | 47 | 759 | 11 | `bcwp2.log` |
+
+The join at `1ec4e094a` preserved all 179 recordings and 2,160 rows.
+The ten disabled attempts have no ITF. Local log and trace root
+references were made relative. The original files stayed unchanged.
+The audit (`bcwmerge1.log`) reproduced SHA-256
+`077845d3cf7d7b6182115d3f67b7957b4c9d99947131b7250973c15da405a0b2`.
+The [external case design](../../inventory/external-cases.md) is
+included at `5d98f8db1`. No external family or production correspondence
+is claimed here. The original binding timeout still has no verdict.
+There were no new model runs.
