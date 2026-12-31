@@ -1,0 +1,403 @@
+# Independent Darwin consumer through Private_Copy
+
+Design for [cut 4](../../docs/migration/desktop-image-copy.md) at
+`44c4817c6a2daaef440dab0a494e0fb1b2e2bcad`. Cut 3 is under review.
+Recheck these bindings against its reviewed revision before implementation.
+
+**Invariant.** In one uninterrupted private run the five byte streams from
+each locked read, the independent unsigned walk and both named trees agree
+at the exact eight member paths. The two app roots and all descendants are
+distinct creations. Original identities, sealed evidence and bytes survive
+denial, interruption, the next boundary and delayed observation. Any failed
+sample stays failed. The furthest permitted successful effect is Private_Copy.
+The positive engine test requires a refusal.
+
+## Executable boundary
+
+Proposed files relative to this directory, all test-only.
+
+* `private_copy/driver_darwin_test.odin` in package `private_copy` uses
+  `#+test`, `#+build darwin` and one `@(test) private_copy_case :: proc(t: ^testing.T)`.
+  Import `../../../odin/desktopimage/native` (n), desktopimage (di),
+  desktopdelivery (dd) and desktopdelivery/local (local) at the same depth
+  from odin. Use the existing Odin test runner, no main or shipping command.
+  As in scripts/mutation_unit.py, the coordinator builds with
+  `odin build tests/desktop_image/private_copy -build-mode:test`, repository
+  modes, vets, `-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true` and private
+  `-out:`, then runs the absolute binary with `-tests:private_copy_case`
+  once per case with inherited fixture descriptors. Require one test and
+  the complete case transcript. Missing input fails, never skips.
+* `private_copy_fixture.py` owns setup, foreground child, test expectations
+  and comparison. Expose an importable
+  `run_case(driver: Path, delivery: Path, base: Path, reviewed: check.ReviewedExport, icon: bytes, case: Case) -> None`
+  to `test_private_copy.py` and the coordinator. Case is a closed fixture
+  selection (synthetic/check/release, direct/engine, named fault and index).
+  Use unittest discovery for synthetic cases, explicit coordinator calls
+  for each real case. No fixture selector in production or new public CLI.
+* `private_copy_oracle.py` owns read-only observations with no driver,
+  launcher or fixture-builder imports. Keep check.py and offline_reader_files.py
+  byte-for-byte unchanged. Import those exact local modules unambiguously,
+  avoiding the command consumer's other check.py. check.py is a library,
+  not the proposed CLI in the original release plan.
+
+The [walk](../../odin/desktopimage/native/source_walk_darwin.odin),
+[projection](../../odin/desktopimage/native/approval_records_darwin.odin),
+passive codecs, engine types and engine_produce are accessible from the
+importer. No bridge needed for the functional path. Use public typed
+results, including explicit `n.Engine_Outcome{.Complete, .None, .None}`.
+engine_ok, engine_refuse, engine_input and the walk_fixture_* builders
+are private or file-private. Do not access underscored state, reuse test
+vectors as authority, import a main package, duplicate the reader, copy,
+walk or cleanup, or change visibility. Keep white-box assertions in the
+owning tests. Only if essential for an otherwise unobservable fault, propose
+a separately reviewed package-local `#+test` Darwin test in the owner,
+with private assertions only. It cannot expose file-private symbols from
+another file or create a syscall injection facility by itself.
+
+## Real inputs and lease
+
+Only the coordinator may provision and run these cases on an isolated
+Darwin arm64 host. Resolve the checkout build root per AGENTS before
+changing HOME. Use a private 0700 run directory with spaces, private HOME,
+XDG and TMPDIR/TMP/TEMP, C locale, no inherited loader settings, denied
+network and no personal state. Reject even empty NOKO_PACKAGING_DRY_RUN
+before sanitizing. Exercise empty PATH and a separate recording-decoy PATH
+with zero starts. Use absolute reviewed binaries. Permit only the approved
+offline fixture and delivery build chain. No signing, credentials, keychain
+lookup, Apple release tools, payload launch, relocation, installation or
+release. Never execute the image argv described below.
+
+1. Hold a single non-reentrant outer guard for the entire case. Use
+   `with OfflineRun(delivery, base) as run` from
+   [offline_launcher.py](../../odin/cmd/noko-desktop-delivery/offline_launcher.py).
+   Retain its run_fd flock, workspace_fd, install_fd and both build_fds.
+   Its per-method lock does not serialize an outside child. Exclude all
+   competing operations. Lock a separate private release parent exclusively
+   and nonblocking before build, outside run, inputs, profile and install.
+   Keep both leases through child exit, delayed reread and containment.
+2. Require an independent reviewed offline export manifest with revision
+   provenance, prepared dependencies and SDK/compiler, paths and root IDs,
+   complete snapshot hashes, VERSION, floor and selected positive u64,
+   Soko revision, ordered component digests, template and synthetic artwork
+   pin. Verify before build using check.inspect_export with ExitStack and
+   DarwinMetadata.no_acl plus the external review. Keep all snapshot limits,
+   including the Hako length prefix. No expectations from generated records.
+   Pass canonical paths and lowercase hex strings to
+   `run.configure_build(source, toolchain, source_digest, toolchain_digest, revision, minimum_build_number=floor, release=release, fixture_versions=False)`.
+   Call `run.review_icon(icon, reviewed.icon_digest.hex())` once.
+3. Use `run.invoke(["build","--version",version,"--build-number",str(number)], authorize=True)`,
+   then `run.invoke(["stage","--build",build_pin], authorize=True)`, then
+   `run.invoke(["inspect","--bundle",bundle_pin])`. Each returns
+   (code, stdout, stderr). Require clean zero exit, empty stderr, one LF
+   terminated JSON Output within 256 KiB, exact types and keys per
+   output_darwin.odin, no duplicates, nonfinite numbers or trailing data.
+   Match verb, ok, Allow, primary/cleanup None, no recovery, version and
+   number. Take the nonzero lowercase 32:64 hex build pin from build and
+   bundle pin from stage. Require identical bundle pin and nonzero 64-hex
+   tree from inspect. Keep delivery's own FD map, nonce and grants separate.
+4. At inspection retain the original source baseline below. Before forming
+   R have the test child call `local.workspace_open(fd, id) -> (Workspace, dd.Error)`
+   for workspace and run, `local.workspace_bind_stage_metadata(&ws, &store)`,
+   then `local.inspect_staged(&ws, bundle_pin, allocator) -> (dd.Bundle, dd.Outcome)`.
+   Require Allow, Unchanged, both errors None, build digest, version,
+   number, tree, icon and all eight rows matching independent observations.
+   Delivery JSON omits rows. Check both workspace_close results, workspace
+   first. Keep the inspected bundle through projection and engine, delete
+   its owned version once with that allocator. Do not hold a work lock
+   across the subsequent reads.
+
+Run separate fresh journeys. Default Check must inspect successfully.
+Decode actual mode 1 and vectors with word 13 (zero based) `-o:none`.
+Require check.observe_source to reject specifically at "release build mode"
+before and after. Independently finish the stage, evidence and build
+comparisons using the individual reader functions below because that call
+stops early. Still supply Release expectations to production. Require
+Build_Argv Refused/Pin/None from release_match_build, nil source, no
+keychain, scratch or subsequent work. Only the separate
+`ODIN_CHECK_RELEASE=1` run with release=True, genuine mode 2 and
+`-o:speed` can satisfy real positive coverage. Never patch a record to
+simulate this run.
+
+## Fixture transport and binding
+
+Use a fresh connected local stream pair. Spawn with file actions as in
+OfflineRun._spawn, duplicating sources with CLOEXEC above all destinations
+first. Map private null stdin and bounded separately drained test logs to
+0..2, workspace to 3, locked release parent to 4, test socket to 5 and
+run owner to 6. Close unrelated copies, set CLOEXEC immediately in the
+child, never unlock shared descriptions. Parent retains original descriptors,
+including source and tools. No arbitrary inherited FD proves authority.
+
+Use a test-only outer framing distinct from approval traffic. For example
+`NOKOCPT1 | u32be payload_length | u32be sequence | u8 kind | body`
+with length including sequence and kind, 5..1048576, one synchronous
+request and matching response at a time, monotonically increasing from 1,
+at most 65536 pairs including data, no wrap. Fix kinds in order from 1
+for inspect inputs, inspected rows, projected inputs, consume, current,
+observation, bytes, containment and final result. Child initiates each
+exchange. The first request is empty. Its reply fixes the case, attempt,
+roots and pins before inspection. The child sends inspected rows for
+comparison and requests projected inputs only after agreement. Use the
+[approval widths](../../docs/migration/desktop-image-approval.md)
+for roots, pins, rows, G and times, fixed enum tags for cases, outcomes
+and effects, length-prefixed bounded blobs for Open and words. Include
+attempt and case from that first reply onward. Require exact lengths, counts, order
+and EOF, no ancillary rights. Stream bytes by observation, member index,
+u64 offset and 1..262144 bytes per frame to exact declared length. No raw
+payloads in logs or filesystem mailboxes. Bound total bytes by the three
+observations and role caps. Handle EINTR and short IO, suppress SIGPIPE,
+poll with finite deadlines and drain logs concurrently. Timeout, disconnect,
+extra data, missing final response, cleanup error or abnormal wait fails
+the case. Stop, contain and reap the owned child before releasing custody.
+No retry or resumption.
+
+Python supplies separately retained roots and pins first. After inspected
+rows agree, Python builds the canonical R and Produce Open from the
+published version 1 layouts with independent test Policy bytes and pin.
+Supply the external R and Policy hashes and seven literal command words
+separately from Open. Keep test traffic confined to the fixture, never
+accepted as a real owner exchange. Use the exact inner Release discriminator
+required by approval_request_fields and G, not Fixture, with fresh nonzero
+caller/run (run.caller/run.run), attempt, nonce, channel and child IDs.
+Set Produce network mask 0x1f in both records solely as syntax, zero review,
+manifest and destination, no prior records. No network capability exists.
+Use inert Developer_ID_Plan references, explicit domains=none, matching team,
+bundle ID, policy fields and fixed tool spellings per the approval design.
+Never resolve them. Pin the synthetic policy independently of Open.
+Use finite raw monotonic deadlines with G <= R. No production trust,
+peer authentication, durable burn or approval is inferred.
+
+Use check.expected_vectors on canonical strings, raw generation and version
+bytes. Require App/CLI/Storage counts 15/16/15, every flag including both
+linker flags, literal spaces, historical `.build-<generation>` output,
+CLI-only final version define and darwin_arm64 on build wire and target
+flag. R uses darwin-arm64, emaki/hako-sqlite/http-tls/soko in order,
+raw 40-byte lowercase revisions, original build and bundle pins and
+independently measured Darwin tree. Keep R member widths U/U/W distinct
+from the tree's N/N/N. Hash complete R and Policy including magic. Require
+`produce --build PIN --bundle PIN --request HEX` via di.parse_image_command
+and di.decide_image_command returning Read_Authority. Compare Open.argv to
+SHA-256 of each of these seven words followed by NUL in sequence. These
+are data supplied to the parser, distinct from runner argv.
+
+Decode with `n.approval_decode(n.Approval_Open, bytes)`, compare complete
+grant, IDs and bindings to the fixture owner and require
+`n.approval_project(&open, request_pin, policy_pin, &inspected, command, decision) -> (n.Approval_Projection, dd.Error)`.
+Then `n.approval_source_expected(&p) -> (local.Release_Source_Expected, dd.Error)`.
+Require None throughout. Build n.Engine_Input with p.grant, &p.authority,
+&inspected, &expected, &p.policy, p.signing_text, paths, p.asset and tracked
+allocator. Under the canonical parent derive candidate-<attempt>/SOURCE,
+its Noko.app, sibling noko-app-<version>-darwin-arm64.dmg and
+work-<nonce>/{archive.zip,empty.plist,mount} for source, app, dmg, zip,
+entitlements and mountpoint respectively. IDs are 32 lowercase hex.
+Create none in the harness. Check every derived operand including future
+suffixes against tool, inventory and NUL limits before effects.
+
+## One native call path, two tests
+
+Use one fixed-address session per attempt. In n's types the adapter calls
+
+```odin
+source_walk_open(o: ^Source_Walk_Owner, workspace, store, parent: posix.FD,
+                 projection: ^Approval_Projection, input: ^Engine_Input, data: rawptr,
+                 current: proc(rawptr, Engine_Boundary) -> (Engine_Grant, u64, Engine_Outcome),
+                 containment: proc(rawptr, Engine_Boundary) -> Engine_Outcome) -> Engine_Outcome
+source_walk_read_source(data: rawptr, b: Engine_Boundary, expected: ^local.Release_Source_Expected) -> (^local.Release_Source, Engine_Outcome)
+source_walk_copy_source(data: rawptr, b: Engine_Boundary, s: ^local.Release_Source) -> Engine_Outcome
+source_walk_stage_copy(data: rawptr, b: Engine_Boundary) -> (Engine_Stage_Copy, Engine_Outcome)
+source_walk_contain(o: ^Source_Walk_Owner) -> Engine_Outcome
+source_walk_close(o: ^Source_Walk_Owner) -> Engine_Outcome
+```
+
+Open with 3,6,4 and session data. For the three callbacks forward the
+session's **owner address** as data, preserving the original boundary,
+expected pointer and returned source pointer. Record actual calls and
+results. Consume the exact test grant once. At each current check compare
+the consumed grant and step, owner-held leases, named roots and retained
+originals, cancellation and positive nondecreasing CLOCK_MONOTONIC_RAW
+samples with local-before <= owner <= local-after < G <= R. Use
+offline_launcher.clock_ns() on the Python side. Refuse stale, missing or
+late replies. Keep containment permission independent for the original
+Private_Copy boundary. No recursive reader or new lock inside current.
+
+* Direct case follows the cut 3 prepared test. After consume, call read
+  at Build_Argv and Source_Recheck with the same expected pointer and
+  current checks, then copy at Private_Copy with only the second pointer,
+  current, walk at Private_Copy, current and observe while still held.
+  Require distinct immutable snapshots, local.release_source_same_continuity,
+  fresh walk buffers disjoint from both sources, nil directory slots and
+  observed app root. Contain explicitly before close.
+* Engine case calls `n.engine_produce(&input, &effects) -> n.Engine_Result`.
+  Use n.Engine_Effects.data = session, consume, current, three forwarding
+  callbacks, a counted test-only keychain observation matching the inert
+  signing binding at Explicit_Keychain and cleanup. Populate preflight,
+  execute, measure, walk_app, signature, write_record, read_set and
+  close_candidate with typed counting traps returning empty outputs and
+  Refused/Invalid/None. Trap any other later callback too. No nil required
+  slots. Compare consecutive distinct current steps to Produce_Grant,
+  Build_Argv, Darwin_Stage, Creation_Pins, Source_Custody, Explicit_Keychain,
+  Source_Recheck, Private_Copy, Sign_Storage. Preserve repeated samples and
+  check callback order within each step. At entry to Sign_Storage, after
+  the independent observation, return Refused/Cancelled/None from current
+  before preflight. Require that outcome, row.s.progress.last Private_Copy,
+  consumed 1, one consume, one keychain, two reads, one copy and walk,
+  one cleanup, zero trap calls and empty production, submission, verification,
+  move and receipt evidence. Cleanup checks the actual stopping boundary,
+  zero set and attachment and calls source_walk_contain even with no set.
+  Respect engine_stop's early unconsumed and Recovery cases on negatives.
+
+Do the synchronous oracle comparison inside the forwarding callbacks before
+returning their successful results. A failed comparison fails the test and
+stops forward work. Keep Open storage, projection (argv slices borrow it),
+paths, input, session, allocator and test host alive and stable through
+engine return and close. No escaping temporary strings. Borrow both source
+pointers and walk slices, never free them separately. source_walk_close
+releases owner resources without removing scratch. Check it on every path,
+then release inspection storage, buffers and inherited handles exactly once.
+Check allocation, growth, casts, writes and closes before reporting success.
+Keep first primary and cleanup separately. Unknown creation or lost custody
+leaves unprovable names fenced. Never recursively delete a suspect tree,
+adopt a replacement or repair an input.
+
+## Independent observation
+
+Use `check.observe_source(workspace, metadata_owner, build_pin, bundle_pin, inspected_tree, reviewed) -> check.StageRecord`
+before admission and after child cleanup, and again after a simulated
+review delay under the same lease without extending G. Roots are
+`check.Root(str, (device, inode))`, pins `check.Pin(bytes, bytes)`, tree
+raw digest. Record strings and digests in ReviewedExport use bytes.
+Require identical observations or the precise check-mode rejection above.
+On interrupted or refused work still check preservation where possible.
+This API closes its descriptors and returns neither bytes nor identity
+history. Add these independent Python operations.
+
+1. `hold_source(workspace: check.Root, metadata_owner: check.Root, build_pin: check.Pin, bundle_pin: check.Pin, inspected_tree: bytes, reviewed: check.ReviewedExport) -> ContextManager[Baseline]` retains descriptors,
+   stable stats excluding atime, exact names, raw metadata and sealed
+   bytes from inspection. Reopen every absolute route component from /
+   without following links. Match byte-exact enumerated spellings, Darwin
+   F_GETPATH and independently pinned paths, including spaces. Reject
+   normalization, case or symlink aliases, controls, dot components, empty
+   segments, invalid UTF-8, NUL, components over 255 and paths over 1023
+   bytes. Check named/held pairs, ancestry, device, nonzero inode, euid,
+   private modes, ACLs, flags, disjoint roots except run/workspace on one
+   device. Use fresh directory positions. Do not freeze parent timestamps
+   across expected scratch creation/removal. Check original nodes against
+   the first baseline at every boundary, never roll it forward.
+2. Use offline_reader_files.open_node(private=True), names and bounded
+   reads with exact EOF. Inspect both 0700 boxes, exact build leaves and
+   bundle contents, 0600 records, 0755 images and named 0400
+   stage-metadata-<bundle-generation> in run. Use check.read_build_record,
+   read_stage_record, read_creation and tree_digest on actual bytes and
+   rows. Check raw pin hashes, generations, all build fields and vectors,
+   build-to-stage role bytes, bundle build link and inspected tree. Match
+   sealed magic, size, checksum, workspace and full bundle pin and all
+   nine ordered device/inode/stamp tuples. Preserve evidence inode and
+   bytes even for a valid same-byte replacement.
+3. Define Walk as the returned root ID pair, tuple of eight check.Member
+   values and a single-use iterator of indexed byte chunks. For each
+   source response send its actual pins, revision, target, description,
+   nil bitmap and chunks. Compare each directly to the same pinned stage
+   baseline before acknowledging. For the walk send its actual root,
+   rows, nil bitmap and chunks. No hashes in place of data.
+   `compare_copy(baseline: Baseline, parent: check.Root, attempt: bytes, observed: Walk) -> None`
+   opens the independently derived candidate while the driver waits,
+   first after copy and again after walk (use a separate disk-only read
+   before Walk exists). Require 0700 candidate containing only SOURCE,
+   0700 SOURCE containing only Noko.app. Enumerate the exact unsigned
+   [nine-node table](../../docs/migration/desktop-image-copy.md#create-under-the-release-parent)
+   from a literal oracle inventory including root, with exact kind, mode
+   and role. No signature or ticket slots. Require distinct identities
+   across all originals and scratch, scratch on parent device, regular
+   files single-link. Match actual walk root, eight ordered members,
+   file lengths, SHA-256 and bytes to both reads and both disks. Compare
+   contiguous chunks directly with retained source and fresh copy reads.
+   Reopen from parent independently, repeat listings and named/held checks
+   after the last byte. Require unchanged scratch identities and stats
+   across observations and exact sentinel-only baseline after containment.
+   Reopen demonstrates visibility. Sync ordering and failures need their
+   own controls, and these observations cannot prove crash durability.
+4. Reparse both sides with check.inspect_plist (exact reviewed template,
+   numeric core, number and duplicate-free dictionary), inspect_icon
+   (also require exact independently supplied synthetic bytes and verify
+   PNG chunks, CRCs and bounded decompression for that fixture) and
+   inspect_macho on every executable. Keep full command bounds, alignment,
+   exact consumption, arm64 subtype, executable, macOS version/tool array,
+   signature range, unique dyld, all library paths and closed allowlist.
+   Preserve 256 KiB record/plist, 16 MiB icon and 512 MiB per executable.
+5. Apply the [metadata contract](../../docs/migration/desktop-image-metadata.md)
+   to both trees. Supplement DarwinMetadata's ordinary view in the new
+   module with bounded compression-visible flistxattr, exact set equality,
+   raw fgetxattr probes including unlisted absence and forbidden ticket
+   host, and repeated ACL and value checks. Require ENOATTR or stable
+   1..4096-byte provenance, tag 1/zero or 2/nonzero digest respectively.
+   Never copy, set or strip provenance. Scratch stamps may differ from
+   source. Record genuine absence and OS-stamped cases separately.
+   Python cannot infer empty-creation pins from final metadata. Require
+   owner capture tests and fault evidence separately. Missing Darwin stat
+   precision, metadata access or a real variant leaves that coverage open.
+
+## Negative controls and evidence
+
+Keep disposable synthetic Darwin inputs separate from real builds. Use
+the independent construction precedent in test_offline_source_readers.py
+(host creation before writes, role-distinct Mach-O fixtures, template,
+synthetic icon, full records and resealed creation evidence), exclusive
+run lock and fresh parent. Never substitute SyntheticMetadata for actual
+Darwin observations. Keep Python-only malformed transcript and filesystem
+tests separate from native rejections. For native negatives vary one input
+at a named callback or sample ordinal on disposable trees, recompute
+dependent pins where necessary and retain the independent expectation.
+Record which guard was reached. A setup rejection cannot kill a deeper
+mutant. Test each bound and one beyond, including framing and metadata.
+
+* Change each root, descriptor, lease, grant field, policy, target spelling,
+  dependency/order/count, argv word, output parent, role, mode, tree,
+  template, icon, loader and evidence field. Try portable formats, all
+  nine zero/stale pins and same-byte replacement with valid rewritten
+  evidence between reads, during copy and after walk. Distinguish host
+  detection after walk from the native final locked read. Exercise clock
+  rollback, both deadline equalities, cancellation at every boundary,
+  missing/substituted callbacks, stale first pointer and repeated walk.
+* Change each scratch node, same-inode bytes or stat, membership and
+  canonical spelling. Include alias, hard link, symlink, FIFO, ACL,
+  extra fork, hidden xattr, early seal, both ticket forms, collisions and
+  foreign sentinels. Assert no earlier scratch, no later effects, no
+  partial output, exact verified subset removed or remaining fenced.
+  Require real denial, mid-copy cancellation at a current sample with
+  observed partial creation, next-boundary stop and delayed preservation.
+* Predeclare exact outcomes by injection site. Examples include stale
+  pointer Authority, same-byte replaced evidence Identity at final read,
+  walk mode drift Metadata, returned member mismatch Stale in engine,
+  allocator failure Failed/Allocation and denied containment Unknown.
+  Preserve Busy, Timeout, Cancelled, Bounds, Membership, Pin, IO and
+  independent cleanup precedence. Compare row, primary, cleanup, remaining
+  names and handle counts even on paired failures. Sweep failing allocator
+  indices. Require owner-level independent controls for each create,
+  post-create inspection, short IO, zero progress, EINTR, sync, reopen,
+  enumeration, close and cleanup alone and paired, plus one killed mutant
+  per guard. External callbacks cannot inject every internal syscall or
+  see every private pin. Uncovered sites remain gaps pending separately
+  reviewed test-only controls. No production switches or host interposition.
+
+Coordinator evidence per exact revision includes reviewed input and tool
+pins, OS/arch, mode, isolation and lease observations, separate case IDs,
+expected and actual prefixes, byte counts and digests by member, identity
+and stamp comparisons, stop/cleanup and leak results, mutant and fault
+coverage, zero decoy starts, command, final exit and complete stdout/stderr
+log paths for every check. Keep private binary and trace paths under
+.raven, redact sensitive data and never log raw frames. Preserve the two
+heavy-slot budget, search limits and intact evidence keys. Missing logs,
+timeouts, unavailable fixtures or unreviewed revisions stay open.
+
+Retain type/vet, package and importer checks, fatal bad memory, safety,
+sanitizers, modes, existing reader tests, dry, preflight, compiler identity,
+A/B and child custody journeys, independent review and final integration.
+Keep pre-state equivalence, 62 effects, 107 directed and 1,000 seeded
+traces, exhaustive safe, six refutations and separate current Odin replay.
+This synchronous fixture observes existing calls and compares existing
+encodings. No new state machine or exact algorithm is proposed. Before
+adding arbitration, distributed authority or recovery require separate
+invariant review, Quint simulation, exhaustive checking, negative witnesses
+and replay. A new exact algorithm needs a reviewed Lean theorem and proof
+before code. No implementation, checks, host trust, approval or release
+evidence is supplied by this design.
