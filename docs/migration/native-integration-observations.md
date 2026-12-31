@@ -858,3 +858,26 @@ checks (`ideps76a.log`, `iloc76a.log`), safety (`safety76a.log`) and
 check modes (`modes76a.log`) passed. The direct copy measurement above
 remains scoped to its own revision. Higher level checked release reads,
 the active protocol and final integration still need separate evidence.
+
+## Passive comparisons, release revalidation and W files on 2027-01-01
+
+At `b1a7eb47e`, all eleven files match the reviewed revisions
+(`ival77a.log`). The source checks preserve the validation before copying
+(`7a7e173fd`) and comparisons against the retained snapshot (`0fd7d4844`).
+Release revalidation covers reopening the stage through the held nodes
+(`92e075ade`). The W reader validates a held trace directory against
+the supplied inventory (`15e1e3991`). No new launch or publish path is
+enabled. Binding a trusted W inventory and comparing native observations
+are still open.
+
+Individual results were 223, 225, 99 and 29 tests, respectively
+(`imsrccopyv1.log`, `imsrccompare1.log`, `imrelstage1.log` and
+`imwio1.log`). The delivery and W results carry over with their
+dependencies unchanged (`ireuse77b.log`). On the combined revision,
+230 native tests passed in each of `imjoin77a.log`, `imasan77a.log`
+and `imtsan77a.log`. The isolated child oracle passed and verified 85
+files before and after (`icustor77a.log`). The package dependency,
+safety and check-mode checks passed (`ideps77a.log`, `iloc77a.log`,
+`safety77a.log`, `modes77a.log`). These results cover the passive
+readers only. The locked release read, active session and final
+integration gates remain open.
