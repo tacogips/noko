@@ -54,6 +54,45 @@ LOOKUP = "/2/tweets?ids=42,43" + "".join(
 )
 ITEM = {"id": "42", "text": "unselected"}
 
+# Ordinary Reader with flat operands has its own decoder but the same wire
+# contract. Spell out the expected Reader encoding independently of LOOKUP.
+READER_FLAT_POSTS_FIELDS = (
+    "&tweet.fields=id%2Ctext%2Cauthor_id%2Ccreated_at%2Clang%2Cpublic_metrics%2Centities"
+    "%2Cattachments%2Creferenced_tweets"
+    "&expansions=author_id%2Cattachments.media_keys%2Creferenced_tweets.id%2Creferenced_tweets.id.author_id"
+    "&user.fields=id%2Cname%2Cusername%2Ccreated_at%2Cdescription%2Clocation%2Curl%2Cverified"
+    "%2Cprofile_image_url%2Cpublic_metrics"
+    "&media.fields=media_key%2Ctype%2Curl%2Cpreview_image_url%2Calt_text%2Cwidth%2Cheight%2Cduration_ms"
+)
+
+
+def posts_decoder_cases():
+    second = {"id": "43", "text": "unselected second"}
+    foreign = {"id": "44", "text": "unselected foreign"}
+    error = [{"resource_id": "43", "title": "Not Found"}]
+
+    def page(*rows):
+        return {"data": rows, "meta": {"result_count": len(rows)}}
+
+    for name, ids, reply in (
+        ("full", "42,43", page(ITEM, second)),
+        ("singleton", "42", page(ITEM)),
+        ("historical-clean-omission", "42,43", page(ITEM)),
+        ("only-second", "42,43", page(second)),
+        ("reversed-request", "43,42", page(ITEM)),
+        ("omission-with-error", "42,43", page(ITEM) | {"errors": error}),
+        ("full-with-error", "42,43", page(ITEM, second) | {"errors": error}),
+        ("duplicate-id", "42,43", page(ITEM, ITEM)),
+        ("foreign-id", "42,43", page(ITEM, foreign)),
+        ("malformed-json", "42,43", b'{"data":'),
+        ("nonobject-root", "42,43", [ITEM]),
+        ("nonarray-data", "42,43", {"data": ITEM, "meta": {"result_count": 1}}),
+    ):
+        body = reply if isinstance(reply, bytes) else compact(reply)
+        flat = LOOKUP.replace("ids=42,43", "ids=" + ids, 1)
+        reader = "/2/tweets?ids=" + ids + READER_FLAT_POSTS_FIELDS
+        yield name, [("GET", target, b"", body, "reader") for target in (flat, reader, reader)]
+
 
 COLLECTION_OWNER = "/2/users/me?user.fields=id%2Cname%2Cusername"
 SDK_OWNER = "/2/users/me?user.fields=id%2Cusername%2Cname"
@@ -190,6 +229,15 @@ class Peer(BaseHTTPRequestHandler):
             self.server.errors.append(f"unexpected request {index}: {actual!r}")
             self.send_error(400)
             return
+        if self.server.coverage_row and (
+            self.headers.get_all("Host") != ["api.x.com"]
+            or self.headers.get_all("Authorization") != ["Bearer synthetic-execution-reader"]
+            or self.headers.get_all("Content-Length") not in (None, ["0"])
+            or "Transfer-Encoding" in self.headers
+        ):
+            self.server.errors.append(f"unexpected lookup headers on request {index}")
+            self.send_error(400)
+            return
         if reply is None:
             self.connection.shutdown(socket.SHUT_RDWR)
             return
@@ -205,14 +253,16 @@ class Peer(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
+        self.server.replied += 1
 
     do_GET = do_POST = do_DELETE = exchange
 
 
-def main(case, command):
-    if not command:
-        raise SystemExit("supply the foreground command for the selected native Odin regression")
+def run_case(case, expected, command, *, coverage_row=None):
     with tempfile.TemporaryDirectory(prefix="x-execution-") as temp:
+        if coverage_row is not None:
+            # The credential store walks each path component without symlinks.
+            temp = str(Path(temp).resolve())
         cert, key = Path(temp) / "fixture.pem", Path(temp) / "fixture.key"
         subprocess.run(
             ["openssl", "req", "-x509", "-nodes", "-newkey", "rsa:2048", "-subj", "/CN=api.x.com",
@@ -220,29 +270,64 @@ def main(case, command):
             check=True, capture_output=True, timeout=15,
         )
         with HTTPServer(("127.0.0.1", 0), Peer) as peer:
-            peer.expected, peer.seen, peer.errors = CASES[case], [], []
+            peer.expected, peer.seen, peer.errors = expected, [], []
+            peer.coverage_row, peer.replied = coverage_row, 0
             tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             tls.load_cert_chain(cert, key)
             peer.socket = tls.wrap_socket(peer.socket, server_side=True)
             server = Thread(target=peer.serve_forever)
             server.start()
             try:
-                result = subprocess.run(command, timeout=120, env={
-                    **os.environ, "NOKO_X_EXECUTION_TLS_PORT": str(peer.server_port),
-                    "NOKO_X_EXECUTION_TLS_CA": str(cert),
-                })
+                env = dict(os.environ) if coverage_row is None else {
+                    "HOME": temp, "TMPDIR": temp, "TMP": temp, "TEMP": temp,
+                    "PATH": os.environ.get("PATH", os.defpath), "LC_ALL": "C",
+                    "NOKO_X_POSTS_COVERAGE_ROW": coverage_row,
+                }
+                env.update(NOKO_X_EXECUTION_TLS_PORT=str(peer.server_port), NOKO_X_EXECUTION_TLS_CA=str(cert))
+                status = subprocess.run(command, timeout=120, env=env).returncode
+            except (OSError, subprocess.TimeoutExpired) as error:
+                if coverage_row is None:
+                    raise
+                print(f"{case}: foreground command failed: {error}", file=sys.stderr)
+                status = 1
             finally:
                 peer.shutdown()
                 server.join()
-            if peer.errors or len(peer.seen) != len(peer.expected):
-                print(f"{case}: saw {len(peer.seen)} of {len(peer.expected)} requests", file=sys.stderr)
+            complete = len(peer.seen) == len(expected)
+            if coverage_row is not None:
+                complete = complete and peer.replied == len(expected)
+                print(f"{case}: process exit {status}, requests {len(peer.seen)}, replies {peer.replied}", flush=True)
+                for observed in peer.seen:
+                    print(f"{case}: {observed!r}", flush=True)
+            if peer.errors or not complete:
+                print(f"{case}: saw {len(peer.seen)} of {len(expected)} requests", file=sys.stderr)
                 for error in peer.errors:
                     print(error, file=sys.stderr)
-                raise SystemExit(result.returncode or 1)
-            raise SystemExit(result.returncode)
+                return status or 1
+            return status
+
+
+def main(case, command):
+    if not command:
+        raise SystemExit("supply the foreground command for the selected native Odin regression")
+    if case != "posts-decoder-coverage":
+        raise SystemExit(run_case(case, CASES[case], command))
+    failed = []
+    for row, expected in posts_decoder_cases():
+        name = f"{case}/{row}"
+        try:
+            status = run_case(name, expected, command, coverage_row=row)
+        except (OSError, subprocess.SubprocessError) as error:
+            print(f"{name}: fixture setup failed: {error}", file=sys.stderr)
+            status = 1
+        if status != 0:
+            failed.append(row)
+    if failed:
+        raise SystemExit(f"{case}: failed rows: {', '.join(failed)}")
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 3 or sys.argv[1] not in CASES:
-        raise SystemExit("usage: execution_tls_fixture.py {" + ",".join(CASES) + "} test-command...")
+    choices = (*CASES, "posts-decoder-coverage")
+    if len(sys.argv) < 3 or sys.argv[1] not in choices:
+        raise SystemExit("usage: execution_tls_fixture.py {" + ",".join(choices) + "} test-command...")
     main(sys.argv[1], sys.argv[2:])

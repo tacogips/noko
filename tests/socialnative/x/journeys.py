@@ -479,6 +479,77 @@ def check_live_rule(j, case, correlation, provider, code, category, expected, *,
         assert rule_journal(j) == journal
 
 
+def flat_posts_coverage(j):
+    first = {"id": "42", "text": "unselected"}
+    second = {"id": "43", "text": "unselected second"}
+    problems = [{"resource_id": "43", "title": "Not Found"}]
+    pair, single, reversed_pair = ("42", "43"), ("42",), ("43", "42")
+
+    def page(*rows):
+        return {"data": list(rows), "meta": {"result_count": len(rows)}}
+
+    failures = []
+    for name, ids, reply, header, selected in (
+        ("full", pair, page(first, second), "0 Complete 1 false", pair),
+        ("singleton", single, page(first), "0 Complete 1 false", single),
+        ("historical-clean-omission", pair, page(first), "1 Partial 1 false", single),
+        ("only-second", pair, page(second), "1 Partial 1 false", ("43",)),
+        ("reversed-request", reversed_pair, page(first), "1 Partial 1 false", single),
+        ("omission-with-error", pair, page(first) | {"errors": problems}, "1 Partial 1 false", single),
+        ("full-with-error", pair, page(first, second) | {"errors": problems}, "1 Partial 1 false", pair),
+        ("duplicate-id", pair, page(first, first), "1 Partial 0 false", ()),
+        ("foreign-id", pair, page(first, {"id": "44", "text": "unselected foreign"}), "1 Partial 0 false", ()),
+        ("malformed-json", pair, b'{"data":', "1 Partial 0 false", ()),
+        ("nonobject-root", pair, [first], "1 Partial 0 false", ()),
+        ("nonarray-data", pair, {"data": first, "meta": {"result_count": 1}}, "1 Partial 0 false", ()),
+    ):
+        case = Journey(j.driver, j.session / name, j.cert, j.peer, j.call, j.clock)
+        raw = None
+        try:
+            case.provision("xr", "reader", [(2, "posts")], (framed("noko.x.policy-target.v1", 2, *ids),))
+            case.empty()
+            before = sorted(p.name for p in case.session.iterdir())
+            case.script(reply)
+            raw = case.invoke("posts", "--account", "xr", "--grant", "posts",
+                              "--arguments", compact({"ids": ids}), "--select", "id", raw=True)
+            after = sorted(p.name for p in case.session.iterdir())
+            with case.peer.lock:
+                wire = case.peer.requests[:]
+                pending, unexpected = len(case.peer.script), case.peer.unexpected
+            target = "/2/tweets?ids=" + ",".join(ids) + COLLECTION_PAGE_FIELDS
+            lines = raw.split(b"\n")
+            assert pending == unexpected == 0, (pending, unexpected)
+            assert wire == [("GET", "api.x.com", target, b"", "Bearer synthetic-x")], wire
+            assert before == after == ["credentials"], (before, after)
+            assert lines[-1] == b"" and lines[0] == header.encode(), (raw, header)
+            expected = [{
+                "posts": [{"id": post_id} for post_id in selected],
+                "pageInfo": {"resultCount": len(selected), "nextToken": None, "previousToken": None,
+                             "newestId": None, "oldestId": None},
+                "complete": header == "0 Complete 1 false",
+            }] if selected else []
+            actual = [json.loads(line, object_pairs_hook=unique_object) for line in lines[1:-1]]
+            assert compact_sorted(actual) == compact_sorted(expected), (actual, expected)
+            if name == "historical-clean-omission":
+                # Preserve the exact old category predicate on the original input as a refuted control.
+                assert lines[0].split()[:2] != [b"0", b"Complete"], ("e70b2738", raw)
+            case.take()
+        except Exception as error:
+            error.add_note(f"flat posts coverage row {name}, stdout={raw!r}")
+            failures.append(error)
+            # Preserve the failed transcript in the error before clearing the
+            # script so the next independent synthetic case can still run.
+            with case.peer.lock:
+                error.add_note(f"peer requests={case.peer.requests!r}, "
+                               f"unused replies={case.peer.script!r}, unexpected={case.peer.unexpected}")
+                case.peer.requests.clear()
+                case.peer.content_types.clear()
+                case.peer.script = []
+                case.peer.unexpected = 0
+    if failures:
+        raise ExceptionGroup("flat posts coverage", failures)
+
+
 def read_and_local(j):
     def read(name, args, select="id", **kw):
         return (name, "--account", "xr", "--grant", kw.get("grant", name),
@@ -490,19 +561,16 @@ def read_and_local(j):
                 ("", framed("noko.x.policy-target.v1", 2, "42", "43"),
                  framed("noko.x.policy-target.v1", 2, "42"),
                  framed("noko.x.policy-target.v1", 3, search)))
-    for name, args, path, query in (
-        ("posts", {"ids": ["42", "43"]}, "/2/tweets", {"ids": ["42,43"]}),
-        ("search_posts", {"query": search, "nextToken": "+/="}, "/2/tweets/search/recent",
-         {"query": [search], "max_results": ["10"], "next_token": ["+/="]}),
-    ):
-        j.script({"data": [{"id": "42", "text": "unselected"}], "meta": {"result_count": 1}})
-        selected, = outcome(j.invoke(*read(name, args)), 0, "Complete")
-        assert selected["posts"] == [{"id": "42"}], name
-        method, target, body, _ = j.take()[0]
-        parsed = urlsplit(target)
-        actual = parse_qs(parsed.query, strict_parsing=True)
-        assert (method, parsed.path, body) == ("GET", path, b"")
-        assert {k: actual[k] for k in query} == query, name
+    flat_posts_coverage(j)
+    query = {"query": [search], "max_results": ["10"], "next_token": ["+/="]}
+    j.script({"data": [{"id": "42", "text": "unselected"}], "meta": {"result_count": 1}})
+    selected, = outcome(j.invoke(*read("search_posts", {"query": search, "nextToken": "+/="})), 0, "Complete")
+    assert selected["posts"] == [{"id": "42"}], "search_posts"
+    method, target, body, _ = j.take()[0]
+    parsed = urlsplit(target)
+    actual = parse_qs(parsed.query, strict_parsing=True)
+    assert (method, parsed.path, body) == ("GET", "/2/tweets/search/recent", b"")
+    assert {k: actual[k] for k in query} == query, "search_posts"
 
     digest = ("digest", "--account", "xr", "--grant", "digest", "--select", "payload",
               "--related-grant", "digest.no-digest-output@xr")
