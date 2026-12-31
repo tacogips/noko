@@ -67,7 +67,7 @@ def run(driver, noko, scratch):
     def cli(*args, **opts):
         return invoke(env, noko, args, cwd=base, **opts)
 
-    cli("workflow", "register", file)
+    cli("workflow", "register", file.name)
     require(b"seed" in cli("workflow", "list"), "CLI seed was not listed")
     cli("workflow", "deactivate", "seed")
     seeded = invoke(env, driver, ("catalog-seed", base), cwd=base)
