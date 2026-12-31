@@ -84,10 +84,10 @@ module relay {
   val connected = s.link == "Open" and not(s.needsReopen)
   val pendingPresent = s.pending.key != ""
 
-  action seedQuota(size: str): bool = all {
+  action seedQuota(quotaClass: str): bool = all {
     s.link == "Closed" and s.accepts == 0 and s.quotaRows == 0 and not(s.needsReopen),
-    record("seedQuota", List(size), "Ok", emptyPending,
-      { ...s, quotaRows: if (size == "Full") quota else quota - 1 })
+    record("seedQuota", List(quotaClass), "Ok", emptyPending,
+      { ...s, quotaRows: if (quotaClass == "Full") quota else quota - 1 })
   }
 
   action connect = all {
@@ -298,8 +298,8 @@ module relay {
 
   action step = any {
     {
-      nondet size = Set("Full", "OneFree").oneOf()
-      seedQuota(size)
+      nondet quotaClass = Set("Full", "OneFree").oneOf()
+      seedQuota(quotaClass)
     },
     connect,
     disconnect,
