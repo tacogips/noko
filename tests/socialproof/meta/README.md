@@ -9,7 +9,7 @@ fields are expectations and must never drive actual fixture results.
 
 | Model | Bounds and property |
 | --- | --- |
-| `meta_reconcile.qnt` | One original Plan_Apply, two competing reviewers, two successor intents, two nonzero audit identities and four pending-head cuts. `safe` checks at-most-once wire entry, immutable terminal resolution, provenance, read-only lookup and exclusive successor admission. The lookup count saturates at three for exhaustive search. Directed cases check exact smaller counts. |
+| `meta_reconcile.qnt` | One original Plan_Apply, two competing reviewers, two successor intents, two nonzero audit identities and four pending-head cuts. `safe` checks at-most-once wire entry, zero sends with a pending, anchored or committed direct `Unsent` receipt, immutable terminal resolution, provenance, read-only lookup and exclusive successor admission. The lookup count saturates at three for exhaustive search. Directed cases check exact smaller counts. |
 | `instagram_upload.qnt` | One original upload, two competing tails and one later tail. The random file has eight bytes with independent peer boundaries at three, five and eight. Directed cases also exercise large sizes. `safe` checks strict progress, exact predecessor custody, per-intent wire entry, exclusive predecessor slots and full-receipt publication. |
 | `InstagramRange.lean` | Exact subtraction for the entire admitted range, including (0 < remaining), (offset + remaining = length), a strict tail advance and the native 4 GiB file limit. The Google Docs proof covers acknowledgment order and part counts. The native Instagram suffix calculation uses `writer/execute_darwin.odin`'s upload region. |
 
@@ -36,6 +36,16 @@ record install, local head sync and final CAS. Fixtures may pause or terminate
 the caller at those cuts. `restart` reopens the same private directories in a
 fresh process. A request received by the peer is the independent POST
 observation, including loss of the reply.
+
+Force a refusal before transport entry for `pending_unsent_blocks_wire_run`
+and `anchored_unsent_blocks_wire_run`. Count zero POSTs at each of the four
+receipt cuts, after the anchor and after commit. Confirm the committed direct
+`Unsent` has no resolution or broker lookup. For `wire_blocks_unsent_run`,
+observe one POST at the peer and verify that the attempt cannot record a direct
+`Unsent`. `pending_claim_blocks_dispatch_run` checks that a pending claim
+cannot export, send or start a receipt, and that dispatch proceeds once the
+claim is anchored and exported. `revoked_before_claim_run` and
+`revoked_before_receipt_run` check authority before starting those writes.
 
 Map `install` to `broker-install-decision` under the broker owner and `lookup`
 to the framed `lookupDecision` RPC against the foreground broker. Independently

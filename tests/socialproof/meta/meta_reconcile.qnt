@@ -1,6 +1,7 @@
 // One Plan_Apply intent (1), two exclusive successor candidates (2 and 3).
-// Invariant: an authenticated claim can enter wire once, and neither review
-// nor restart can enter it. Only a published child of the exact claim and
+// Invariant: an authenticated claim can enter wire once. Neither review nor
+// restart can enter it, and a pending, anchored or committed Unsent receipt
+// excludes wire entry. Only a published child of the exact claim and
 // settled independent audit can resolve Unknown; only verifiedNoEffect opens
 // its successor slot. The broker head alone never constitutes a result.
 module meta_reconcile {
@@ -103,10 +104,17 @@ module meta_reconcile {
     journalCut: if (s.journalCut == 1) 0 else s.journalCut
   }
 
+  pure def journalReady(s: State): bool = s.journalCut == 0 and not(s.journalBroken)
+  pure def canEnterWire(s: State): bool =
+    s.running and s.claimAnchor and s.exported and s.sends == 0 and not(s.revoked) and
+    journalReady(s) and s.receiptAnchor == none
+  pure def canCommitReceipt(s: State): bool =
+    s.running and s.receiptAnchor != none and not(s.revoked) and journalReady(s)
+
   pure def eligible(s: State): bool =
     s.consumed and s.actionSlot and s.claim and s.claimAnchor and s.exported and
     s.receiptAnchor == s.receipt and s.receipt.in(Set(none, "Unknown")) and
-    s.resolution == none and not(s.journalBroken) and s.journalCut == 0
+    s.resolution == none and journalReady(s)
 
   // Variants isolate one changed byte field or validation fact from the exact
   // frame; the audit and attempt IDs are opaque nonzero digest representatives.
@@ -179,20 +187,22 @@ module meta_reconcile {
     if (a.op == "apply" and a.intent == 1 and not(s.consumed or s.revoked) and
         a.variant.in(Set("exact", "age900", "saved")))
       { ...s, consumed: true, running: true, report: emptyReport }
-    else if (a.op == "action" and s.running and not(s.actionSlot)) { ...s, actionSlot: true }
-    else if (a.op == "claim" and s.running and s.actionSlot and not(s.claim))
+    else if (a.op == "action" and s.running and not(s.actionSlot or s.revoked)) { ...s, actionSlot: true }
+    else if (a.op == "claim" and s.running and s.actionSlot and not(s.claim or s.revoked) and journalReady(s))
       beginAnchor({ ...s, claim: true }, "claim")
     else if (a.op == "advance_anchor") anchorStep(s, a)
     else if (a.op == "restart") crash(s)
-    else if (a.op == "export" and s.running and s.claimAnchor and a.variant == "exact")
+    else if (a.op == "export" and s.running and s.claimAnchor and not(s.revoked) and
+        journalReady(s) and a.variant == "exact")
       { ...s, exported: true }
-    else if (a.op == "wire" and s.running and s.exported and s.sends == 0 and not(s.revoked))
+    else if (a.op == "wire" and canEnterWire(s))
       { ...s, sends: 1, wireObserved: true }
-    else if (a.op == "prepare_receipt" and s.running and s.exported and s.receiptAnchor == none and
-        s.journalCut == 0 and a.status.in(Set("Complete", "Rejected", "Unknown", "Unsent")) and
+    else if (a.op == "prepare_receipt" and s.running and s.claimAnchor and s.exported and
+        not(s.revoked) and journalReady(s) and s.receiptAnchor == none and
+        a.status.in(Set("Complete", "Rejected", "Unknown", "Unsent")) and
         (if (a.status == "Unsent") s.sends == 0 else s.wireObserved))
       beginAnchor(s, a.status)
-    else if (a.op == "receipt" and s.running and s.receiptAnchor != none and not(s.revoked))
+    else if (a.op == "receipt" and canCommitReceipt(s))
       { ...s, receipt: s.receiptAnchor, running: false, settled: true }
     else if (a.op == "install") install(s, a)
     else if (a.op == "lookup") { ...s, decisionStatus: lookup(s, a, mutation) }
@@ -223,10 +233,12 @@ module meta_reconcile {
   // choices and orderings. No list access, map lookup, division or partial match.
   def planned = if (cur.journalCut != 0) req("advance_anchor")
     else if (not(cur.consumed)) req("apply")
+    else if (cur.running and cur.revoked) req("restart")
     else if (cur.running and not(cur.actionSlot)) req("action")
     else if (cur.running and not(cur.claim)) req("claim")
     else if (cur.running and not(cur.exported)) req("export")
-    else if (cur.running and cur.sends == 0) req("wire")
+    else if (canCommitReceipt(cur)) req("receipt")
+    else if (canEnterWire(cur)) req("wire")
     else if (cur.running) req("restart")
     else if (cur.installed == none) req("install")
     else if (cur.resolution != none) req("reopen")
@@ -273,7 +285,12 @@ module meta_reconcile {
   val noUnpinnedPeer = cur.resolution != none implies cur.exactPeer
   val safe = and {
     defined, noUnmatchedClaim, noUnpinnedPeer,
+    cur.exported implies cur.claimAnchor,
+    cur.wireObserved iff cur.sends == 1,
     cur.sends == 1 implies (cur.claim and cur.claimAnchor and cur.exported and cur.actionSlot and cur.consumed),
+    (cur.journalEvent == "Unsent" or cur.receiptAnchor == "Unsent" or cur.receipt == "Unsent") implies
+      cur.sends == 0,
+    cur.sends != sendsBefore implies (journalReady(cur) and cur.receiptAnchor == none),
     inp.op != "wire" implies cur.sends == sendsBefore,
     inp.op.in(Set("review", "lookup")) implies not(changedHead),
     resolutionBefore != none implies cur.resolution == resolutionBefore,
@@ -304,6 +321,17 @@ module meta_reconcile {
 
   run claim_pending_sync_run = claimed.then(go("restart")).then(go("review"))
     .expect(safe and cur.sends == 0 and not(cur.claimAnchor) and cur.lookups == 0)
+  run pending_claim_blocks_dispatch_run = claimed.then(go("advance_anchor"))
+    .then(go("claim")).then(go("export")).then(go("wire"))
+    .then(act(decision("prepare_receipt", "Unsent", 1), none)).then(go("receipt"))
+    .expect(safe and cur.journalEvent == "claim" and cur.journalCut == 2 and
+      not(cur.claimAnchor or cur.exported) and cur.sends == 0 and cur.receiptAnchor == none and cur.receipt == none)
+    .then(go("advance_anchor")).then(go("advance_anchor")).then(go("advance_anchor"))
+    .then(go("export")).then(go("wire"))
+    .expect(safe and cur.claimAnchor and cur.exported and cur.sends == 1)
+  run revoked_before_claim_run = init.then(go("apply")).then(go("action"))
+    .then(go("revoke")).then(go("claim")).then(go("export")).then(go("wire"))
+    .expect(safe and not(cur.claim or cur.claimAnchor or cur.exported) and cur.journalCut == 0 and cur.sends == 0)
   run claim_cas_run = claimed.then(go("advance_anchor")).then(go("restart"))
     .then(go("advance_anchor")).then(go("advance_anchor")).then(go("advance_anchor"))
     .then(go("review")).expect(safe and cur.claimAnchor and cur.sends == 0 and cur.lookups == 0)
@@ -384,9 +412,35 @@ module meta_reconcile {
     .then(act({ ...req("apply_retry"), intent: 3 }, none))
     .expect(safe and cur.successors == Set(2) and cur.sends == 1)
 
-  run receipt_unsent_anchor = exported.then(act(decision("prepare_receipt", "Unsent", 1), none))
+  run receipt_unsent_pending = exported.then(act(decision("prepare_receipt", "Unsent", 1), none))
+  run receipt_unsent_anchor = receipt_unsent_pending
     .then(go("advance_anchor")).then(go("advance_anchor"))
     .then(go("advance_anchor")).then(go("advance_anchor"))
+  run pending_unsent_blocks_wire_run = receipt_unsent_pending.then(go("wire"))
+    .expect(safe and cur.journalEvent == "Unsent" and cur.journalCut == 1 and cur.sends == 0)
+    .then(go("advance_anchor")).then(go("wire")).then(go("receipt"))
+    .then(act(decision("prepare_receipt", "Unsent", 1), none))
+    .expect(safe and cur.journalEvent == "Unsent" and cur.journalCut == 2 and cur.sends == 0 and cur.receipt == none)
+    .then(go("advance_anchor")).then(go("wire"))
+    .expect(safe and cur.journalCut == 3 and cur.sends == 0)
+    .then(go("advance_anchor")).then(go("wire"))
+    .expect(safe and cur.journalCut == 4 and cur.sends == 0 and cur.receiptAnchor == none)
+    .then(act(planned, none))
+    .expect(safe and inp.op == "advance_anchor" and cur.journalCut == 0 and cur.receiptAnchor == "Unsent")
+  run anchored_unsent_blocks_wire_run = receipt_unsent_anchor.then(go("wire"))
+    .expect(safe and cur.running and cur.receiptAnchor == "Unsent" and cur.receipt == none and cur.sends == 0)
+    .then(act(planned, none))
+    .expect(safe and inp.op == "receipt" and cur.receipt == "Unsent" and not(cur.running))
+    .then(go("wire")).then(go("review"))
+    .expect(safe and cur.receipt == "Unsent" and cur.sends == 0 and not(cur.wireObserved) and cur.lookups == 0 and
+      cur.report == reviewReport("Unsent", 1, true, none, 1))
+  run wire_blocks_unsent_run = exported.then(go("wire"))
+    .then(act(decision("prepare_receipt", "Unsent", 1), none)).then(go("advance_anchor")).then(go("receipt"))
+    .expect(safe and cur.sends == 1 and cur.wireObserved and cur.journalCut == 0 and
+      cur.receiptAnchor == none and cur.receipt == none)
+  run revoked_before_receipt_run = exported.then(go("wire")).then(go("revoke"))
+    .then(act(decision("prepare_receipt", "Complete", 1), none)).then(go("advance_anchor")).then(go("receipt"))
+    .expect(safe and cur.sends == 1 and cur.journalCut == 0 and cur.receiptAnchor == none and cur.receipt == none)
   run direct_unsent_run = receipt_unsent_anchor.then(go("receipt")).then(go("review"))
     .expect(cur.report == reviewReport("Unsent", 1, true, none, 1) and cur.lookups == 0)
     .then(act({ ...req("approve_retry"), intent: 2 }, none))
