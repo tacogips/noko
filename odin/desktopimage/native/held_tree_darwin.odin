@@ -11,19 +11,69 @@ import local "../../desktopdelivery/local"
 
 Held_Tree_Phase :: enum u8 { Invalid, Pre_Ticket, Final }
 
+Held_Tree_Failure :: struct {
+	primary, cleanup: dd.Error,
+}
+
+Held_Tree_Content_Pin :: struct {
+	length: u64,
+	digest: dd.Digest,
+}
+
+Held_Tree_Node_Pin :: struct {
+	policy: Held_Metadata_Policy,
+	identity: Held_Metadata_Identity,
+	creation: Held_Metadata_Pin,
+	content: Held_Tree_Content_Pin,
+}
+
+// Fixed keys are the exact slots of HELD_TREE_LAYOUT. The unused ticket file
+// slot is zero. The independent custody owner retains these entries and the
+// file content pins for the current revision across observations. Only
+// independently identified tool outputs can use Absence_Only.
+Held_Tree_Pins :: struct {
+	root: posix.FD,
+	root_id: dd.Root_ID,
+	enclosing: string,
+	run, attempt: dd.ID,
+	request: dd.Digest,
+	enclosing_pin: Held_Metadata_Pin,
+	members: [Held_Tree_Slot]Held_Tree_Node_Pin,
+	ticket: Held_Metadata_Ticket_Check,
+}
+
+Held_Tree_Mount_Pins :: struct {
+	run, attempt: dd.ID,
+	request, frozen_digest: dd.Digest,
+	root: posix.stat_t,
+	members: [Held_Tree_Slot]posix.stat_t,
+}
+
+Held_Tree_Mount_Request :: struct {
+	run, attempt: dd.ID,
+	request: dd.Digest,
+	prior: ^Held_Tree_Mount_Pins,
+}
+
 // parent is borrowed for the callback only. leaf is one exact component.
-// The file reader must independently open, read, revalidate and close the
-// named file under this parent. ticket_attribute is the only permitted xattr
-// (empty means none); the tree walker measures that metadata itself.
+// The file reader independently opens, reads, revalidates and closes
+// the named file. Metadata scope text and parent are synchronous borrows.
+// content is set for a local walk; a mount is bound by the frozen subject.
 Held_Tree_File_Request :: struct {
 	parent: posix.FD,
 	leaf: cstring,
 	id: dd.Root_ID,
+	identity: Held_Metadata_Identity,
 	kind: image.Inventory_Kind,
 	role: dd.Role,
 	mode: u16,
 	max_bytes: u64,
-	ticket_attribute: string,
+	content: Held_Tree_Content_Pin,
+	scope: Held_Metadata_Scope,
+	policy: Held_Metadata_Policy,
+	creation: Held_Metadata_Pin,
+	ticket: Held_Metadata_Ticket,
+	ticket_check: Held_Metadata_Ticket_Check,
 }
 
 Held_Tree_File_Observation :: struct {
@@ -37,7 +87,7 @@ Held_Tree_File_Observation :: struct {
 // call or until the walk returns, whichever comes first.
 Held_Tree_Observer :: struct {
 	data: rawptr,
-	observe: proc(data: rawptr, request: Held_Tree_File_Request) -> (Held_Tree_File_Observation, dd.Error),
+	observe: proc(data: rawptr, request: Held_Tree_File_Request) -> (Held_Tree_File_Observation, Held_Tree_Failure),
 }
 
 Held_Tree_Member :: struct {
@@ -56,6 +106,7 @@ Held_Tree :: struct {
 	members: [image.MAX_FINAL_MEMBERS]Held_Tree_Member,
 	final: image.Final_Inventory,
 	final_digest: dd.Digest,
+	mount_pins: Held_Tree_Mount_Pins,
 	executables: [dd.Role][]u8,
 	_allocator: mem.Allocator,
 }
@@ -69,30 +120,37 @@ held_tree_destroy :: proc(tree: ^Held_Tree) {
 	tree^ = {}
 }
 
-// The caller owns parent and keeps it pinned under exclusive custody. Noko.app
-// must be the only entry in parent. Keep other work outside this source folder.
-// stage must be the admitted Darwin bundle and remain immutable for the call.
+// The caller owns both descriptors, the immutable expectations, and the
+// exclusive custody lease throughout. Noko.app is the only entry in parent,
+// which is the exact named enclosing directory below pins.root.
 observe_held_app_tree :: proc(
 	parent: posix.FD, parent_id, app_id: dd.Root_ID, stage: ^dd.Bundle,
-	layout: image.Inventory_Layout, phase: Held_Tree_Phase,
+	layout: image.Inventory_Layout, phase: Held_Tree_Phase, pins: ^Held_Tree_Pins,
 	observer: Held_Tree_Observer, allocator: mem.Allocator,
-) -> (Held_Tree, dd.Error) {
-	return held_tree_observe(parent, parent_id, app_id, stage, layout, phase, observer, allocator, {})
+) -> (Held_Tree, Held_Tree_Failure) {
+	if pins == nil do return {}, {primary = .Pin}
+	return held_tree_observe(parent, parent_id, app_id, stage, layout, phase, observer, allocator,
+		{run = pins.run, attempt = pins.attempt, request = pins.request}, pins, {})
 }
 
-// mount is the independently pinned mounted root, held by the caller. This
-// checks the read-only filesystem, exact root contents and frozen app subject.
-// Device/backing image association and Apple verification belong to the caller.
+// mount is the independently pinned read-only mounted root. A later walk of
+// the same attachment takes prior from the first result. The caller checks
+// the backing image, attachment and Apple verification under its lease.
 observe_held_mount_tree :: proc(
 	mount: posix.FD, mount_id, app_id: dd.Root_ID, stage: ^dd.Bundle,
-	layout: image.Inventory_Layout, frozen_digest: dd.Digest,
+	layout: image.Inventory_Layout, frozen_digest: dd.Digest, request: Held_Tree_Mount_Request,
 	observer: Held_Tree_Observer, allocator: mem.Allocator,
-) -> (Held_Tree, dd.Error) {
-	if frozen_digest == (dd.Digest{}) do return {}, .Pin
-	return held_tree_observe(mount, mount_id, app_id, stage, layout, .Final, observer, allocator, frozen_digest)
+) -> (Held_Tree, Held_Tree_Failure) {
+	if frozen_digest == (dd.Digest{}) do return {}, {primary = .Pin}
+	if prior := request.prior; prior != nil &&
+	   (prior.run != request.run || prior.attempt != request.attempt || prior.request != request.request ||
+	    prior.frozen_digest != frozen_digest) {
+		return {}, {primary = .Pin}
+	}
+	return held_tree_observe(mount, mount_id, app_id, stage, layout, .Final, observer, allocator,
+		request, nil, frozen_digest)
 }
 
-@(private)
 Held_Tree_Slot :: enum { App, Contents, Ticket, Plist, MacOS, CLI, Main, Storage, Resources, Icon, Signature, Seal }
 
 @(private)
@@ -135,11 +193,19 @@ Held_Tree_Node :: struct {
 	fd: posix.FD,
 	stat: posix.stat_t,
 	row: image.Inventory_Member,
+	inodes: [Held_Tree_Slot]u64,
 }
 
 @(private)
 Held_Tree_Walk :: struct {
 	nodes: [Held_Tree_Slot]Held_Tree_Node,
+	parent: posix.FD,
+	parent_stat, root_stat: posix.stat_t,
+	enclosing_leaf: [image.MAX_INVENTORY_PATH + 1]u8,
+	pins: ^Held_Tree_Pins,
+	mount: Held_Tree_Mount_Request,
+	ticket_check: Held_Metadata_Ticket_Check,
+	cleanup: dd.Error,
 	include_ticket, has_attribute: bool,
 	attribute_slot: Held_Tree_Slot,
 	attribute_name: string,
@@ -168,7 +234,7 @@ held_tree_layout :: proc(walk: ^Held_Tree_Walk, layout: image.Inventory_Layout) 
 		if layout.attribute_path != "" || layout.attribute_name != "" do return .Unsupported
 		walk.include_ticket = walk.result.phase == .Final
 	case .Attribute:
-		if !held_tree_attribute_name_valid(layout.attribute_name) do return .Unsupported
+		if layout.attribute_name == "" do return .Unsupported
 		for spec, slot in HELD_TREE_LAYOUT {
 			if slot != .Ticket && spec.path == layout.attribute_path {
 				walk.attribute_slot = slot
@@ -185,21 +251,25 @@ held_tree_layout :: proc(walk: ^Held_Tree_Walk, layout: image.Inventory_Layout) 
 }
 
 @(private)
-held_tree_expected_attribute :: proc(walk: ^Held_Tree_Walk, slot: Held_Tree_Slot) -> string {
-	return walk.attribute_name if walk.has_attribute && slot == walk.attribute_slot else ""
-}
-
-@(private)
 held_tree_record_file :: proc(walk: ^Held_Tree_Walk, slot: Held_Tree_Slot, parent: posix.FD) -> dd.Error {
 	node := &walk.nodes[slot]
 	spec := held_tree_spec(slot)
-	id := held_tree_identity(node.stat)
+	identity := held_tree_identity(node.stat)
+	id := identity.id
 	limit := held_tree_limit(spec.kind)
+	path: [image.MAX_INVENTORY_PATH]u8
+	scope := held_tree_scope(walk, slot, &path)
+	ticket, check := held_tree_ticket(walk, slot, scope)
+	pin := held_tree_node_pin(walk, slot)
 	request := Held_Tree_File_Request{
-		parent, spec.leaf, id, spec.kind, spec.role, spec.mode, limit, held_tree_expected_attribute(walk, slot),
+		parent, spec.leaf, id, identity, spec.kind, spec.role, spec.mode, limit,
+		pin.content, scope, pin.policy, pin.creation, ticket, check,
 	}
-	got, err := walk.observer.observe(walk.observer.data, request)
-	if err != .None do return err
+	if err := held_tree_recheck(walk); err != .None || walk.cleanup != .None do return err
+	got, failure := walk.observer.observe(walk.observer.data, request)
+	if failure.cleanup != .None do walk.cleanup = failure.cleanup
+	if failure != {} do return failure.primary
+	if err := held_tree_node_edge(walk, slot); err != .None do return err
 	if got.id != id do return .Identity
 	if got.length == 0 || got.length > limit || got.length != u64(len(got.bytes)) ||
 	   got.length != u64(node.stat.st_size) {
@@ -207,6 +277,9 @@ held_tree_record_file :: proc(walk: ^Held_Tree_Walk, slot: Held_Tree_Slot, paren
 	}
 	digest := held_tree_hash(got.bytes)
 	if got.digest == (dd.Digest{}) || digest != got.digest do return .Pin
+	if walk.pins != nil && pin.content != (Held_Tree_Content_Pin{got.length, digest}) do return .Pin
+	if err := held_tree_match_bytes(node.fd, got.bytes); err != .None do return err
+	if err := held_tree_recheck(walk); err != .None || walk.cleanup != .None do return err
 	if spec.kind == .Executable {
 		if !local.release_valid_image(got.bytes) do return .Image
 		bytes, allocation := slice.clone(got.bytes, walk.result._allocator)
@@ -222,26 +295,29 @@ held_tree_visit :: proc(walk: ^Held_Tree_Walk, slot: Held_Tree_Slot, parent: pos
 	spec := held_tree_spec(slot)
 	node := &walk.nodes[slot]
 	is_dir := spec.kind == .Directory
-	err := held_tree_open_node(node, parent, spec.leaf, is_dir, spec.mode,
-	                           {walk.device, inode}, walk.owner, held_tree_limit(spec.kind))
-	if err != .None do return err
+	if err := held_tree_open_node(node, parent, spec.leaf, is_dir, spec.mode,
+	                             {walk.device, inode}, walk.owner, held_tree_limit(spec.kind)); err != .None {
+		return err
+	}
+	if walk.mount.prior != nil && !held_tree_stable(walk.mount.prior.members[slot], node.stat) do return .Identity
 	for other, other_slot in walk.nodes {
-		if other_slot != slot && other.open && held_tree_identity(other.stat) == held_tree_identity(node.stat) {
+		if other_slot != slot && other.open && held_tree_identity(other.stat).id == held_tree_identity(node.stat).id {
 			return .Identity
 		}
 	}
 	node.row = {path = spec.path, kind = spec.kind, role = spec.role, mode = spec.mode}
-	name := held_tree_expected_attribute(walk, slot)
-	attribute, metadata_err := held_tree_metadata(node.fd, spec.path, name, walk.result._allocator)
-	if metadata_err != .None do return metadata_err
-	if name != "" do walk.attribute = attribute
-	if !is_dir do return held_tree_record_file(walk, slot, parent)
+	if err := held_tree_check_node_metadata(walk, slot); err != .None || walk.cleanup != .None do return err
+	if !is_dir do return .None
 
-	inodes, scan := held_tree_list(node.fd, slot, walk.include_ticket, false)
-	if scan != .None do return scan
+	inodes, scan := held_tree_list(walk, node.fd, slot)
+	if scan != .None || walk.cleanup != .None do return scan
+	node.inodes = inodes
+	if err := held_tree_node_edge(walk, slot); err != .None do return err
 	for child_inode, child in inodes {
 		if child_inode == 0 do continue
-		if visit_err := held_tree_visit(walk, child, node.fd, child_inode); visit_err != .None do return visit_err
+		if visit_err := held_tree_visit(walk, child, node.fd, child_inode); visit_err != .None || walk.cleanup != .None {
+			return visit_err
+		}
 	}
 	return .None
 }
@@ -286,7 +362,7 @@ held_tree_finish :: proc(walk: ^Held_Tree_Walk, stage: ^dd.Bundle, layout: image
 		if !node.open do continue
 		at := walk.result.count
 		rows[at] = node.row
-		walk.result.members[at] = {node.row, held_tree_identity(node.stat)}
+		walk.result.members[at] = {node.row, held_tree_identity(node.stat).id}
 		walk.result.count += 1
 	}
 	if walk.result.phase == .Pre_Ticket do return .None
@@ -312,52 +388,51 @@ held_tree_finish :: proc(walk: ^Held_Tree_Walk, stage: ^dd.Bundle, layout: image
 held_tree_observe :: proc(
 	parent: posix.FD, parent_id, app_id: dd.Root_ID, stage: ^dd.Bundle,
 	layout: image.Inventory_Layout, phase: Held_Tree_Phase, observer: Held_Tree_Observer,
-	allocator: mem.Allocator, frozen_digest: dd.Digest,
-) -> (Held_Tree, dd.Error) {
+	allocator: mem.Allocator, scope: Held_Tree_Mount_Request, pins: ^Held_Tree_Pins, frozen_digest: dd.Digest,
+) -> (Held_Tree, Held_Tree_Failure) {
 	if parent < 0 || observer.observe == nil || stage == nil || allocator.procedure == nil ||
 	   (phase != .Final && phase != .Pre_Ticket) {
-		return {}, .Invalid
+		return {}, {primary = .Invalid}
 	}
 	if parent_id.device == 0 || parent_id.inode == 0 || app_id.inode == 0 ||
-	   app_id.device != parent_id.device || app_id == parent_id {
-		return {}, .Pin
+	   app_id.device != parent_id.device || app_id == parent_id ||
+	   scope.run == {} || scope.attempt == {} || scope.request == {} {
+		return {}, {primary = .Pin}
 	}
 
-	mounted := frozen_digest != (dd.Digest{})
 	walk := Held_Tree_Walk{
-		device = parent_id.device,
-		observer = observer,
+		parent = parent, pins = pins, mount = scope, device = parent_id.device, observer = observer,
 		result = {phase = phase, parent_id = parent_id, app_id = app_id, _allocator = allocator},
 	}
-	if err := held_tree_layout(&walk, layout); err != .None do return {}, err
+	if err := held_tree_layout(&walk, layout); err != .None do return {}, {primary = err}
 
-	before, parent_err := held_tree_check_parent(parent, parent_id, app_id, mounted, allocator)
-	if parent_err != .None do return {}, parent_err
-	walk.owner = posix.geteuid()
-	if mounted {
-		// A mounted volume may preserve root ownership, or map it to the user.
-		app: posix.stat_t
-		if err := held_tree_named(parent, dd.BUNDLE_NAME, &app); err != .None do return {}, err
-		if app.st_uid != 0 && app.st_uid != walk.owner do return {}, .Identity
-		walk.owner = app.st_uid
+	err := held_tree_begin(&walk)
+	if err == .None && walk.cleanup == .None do err = held_tree_visit(&walk, .App, parent, app_id.inode)
+	if err == .None && walk.cleanup == .None {
+		for node, slot in walk.nodes {
+			if !node.open || node.row.kind == .Directory do continue
+			spec := held_tree_spec(slot)
+			err = held_tree_record_file(&walk, slot, walk.nodes[spec.parent].fd)
+			if err != .None || walk.cleanup != .None do break
+		}
 	}
-
-	err := held_tree_visit(&walk, .App, parent, app_id.inode)
-	if err == .None do err = held_tree_finish(&walk, stage, layout, frozen_digest)
-	if err == .None do err = held_tree_recheck(&walk, parent)
-	if err == .None {
-		after, check := held_tree_check_parent(parent, parent_id, app_id, mounted, allocator)
-		err = check
-		if err == .None && !held_tree_stable(before, after) do err = .Identity
+	if err == .None && walk.cleanup == .None do err = held_tree_finish(&walk, stage, layout, frozen_digest)
+	if err == .None && walk.cleanup == .None do err = held_tree_recheck(&walk)
+	if pins == nil && err == .None && walk.cleanup == .None {
+		walk.result.mount_pins = {
+			run = scope.run, attempt = scope.attempt, request = scope.request,
+			frozen_digest = frozen_digest, root = walk.parent_stat,
+		}
+		for node, slot in walk.nodes do walk.result.mount_pins.members[slot] = node.stat
 	}
 
 	for i := len(walk.nodes) - 1; i >= 0; i -= 1 {
 		node := &walk.nodes[Held_Tree_Slot(i)]
-		if node.open && posix.close(node.fd) != .OK do err = .Recovery_Required
+		if node.open && posix.close(node.fd) != .OK && walk.cleanup == .None do walk.cleanup = .IO
 	}
-	if err != .None {
+	if err != .None || walk.cleanup != .None {
 		held_tree_destroy(&walk.result)
-		return {}, err
+		return {}, {err, walk.cleanup}
 	}
-	return walk.result, .None
+	return walk.result, {}
 }
