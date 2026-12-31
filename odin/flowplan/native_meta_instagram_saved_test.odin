@@ -78,12 +78,12 @@ meta_instagram_saved_lookup_keeps_only_canonical_names :: proc(t: ^testing.T) {
 		{"generic.delete", "graph.delete", "graph delete", .Generic_Delete},
 	}) {
 		row := native_social_local_lookup(.Meta_Marketing, fixture.canonical)
-		testing.expect(t, row == (Social_Row{u16(fixture.id), fixture.canonical, true}))
+		testing.expect(t, row == (Social_Row{u16(fixture.id), fixture.canonical, .Required}))
 		testing.expect(t, native_social_row(.Meta_Marketing, u16(fixture.id)) == row)
 		testing.expect(t, native_social_local_lookup(.Meta_Marketing, fixture.alias) == {})
 		testing.expect(t, native_social_local_lookup(.Meta_Marketing, fixture.words) == {})
 	}
-	testing.expect(t, native_social_lookup("instagram.upload") == (Social_Row{41, "upload", true}))
+	testing.expect(t, native_social_lookup("instagram.upload") == (Social_Row{41, "upload", .Required}))
 	testing.expect(t, native_social_lookup("instagram.publish.upload") == {})
 	testing.expect(t, native_social_local_lookup(.Instagram, "publish upload") == {})
 }
