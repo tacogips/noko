@@ -175,8 +175,17 @@ authorize :: proc(user: rawptr, a: soc.Authorization) -> bool {
   return false
  }
  if env.effects.authorize == nil || !env.effects.authorize(env.effects.user, a) {return false}
- return sa.revalidate(env.auth_env, &request.primary) == .Ok &&
-        (!request.auxiliary.valid || sa.revalidate(env.auth_env, &request.auxiliary) == .Ok)
+ return binding_current(env.auth_env, &request.primary) &&
+        (!request.auxiliary.valid || binding_current(env.auth_env, &request.auxiliary))
+}
+
+@(private)
+binding_current :: proc(env: ^sa.Env, original: ^sa.Binding) -> bool {
+ checked, status := sa.bind(env, original.need, original.allocator)
+ defer sa.binding_destroy(&checked)
+ if status != .Ok || sa.binding_snapshot(&checked) != sa.binding_snapshot(original) {return false}
+ expires := checked.summary.expires_at
+ return expires == 0 || expires > env.now(env.clock_ctx)
 }
 
 @(private)
@@ -303,10 +312,16 @@ execute :: proc(env: ^Environment, command: spec.Command, preview, launch: soc.D
   code, outcome := soc.status(&request.effects, request.access, id, nil, scratch)
   return render_receipt(code, outcome, "", out)
  }
- if command.mode != .Preview && !lease(&request) {return {code = 4}}
  switch command.mode {
- case .Read: return read(&request, out, scratch)
- case .Verify: return verify(&request, out, scratch)
+ case .Read:
+  if (command.operation == .OEmbed && !capabilities(&request).oembed) ||
+     !lease(&request) {return {code = 4}}
+  return read(&request, out, scratch)
+ case .Verify:
+  if (command.operation == .Challenge && env.challenge == nil) || !lease(&request) {
+   return {code = 4}
+  }
+  return verify(&request, out, scratch)
  case .Preview, .Apply:
   pinned: soc.Checked_File
   state: writer.Prepared
@@ -321,7 +336,8 @@ execute :: proc(env: ^Environment, command: spec.Command, preview, launch: soc.D
     } else {result = {code = 1, outcome = {category = category}}}
    } else {
     yes, parsed := approval(&request.effects, command)
-    if parsed {
+    if parsed && lease(&request) {
+     state.wire.credential = credential(&request)
      status, outcome := soc.execute(&request.effects, &state.plan, yes, launch, nil, scratch)
      session := ""
      if outcome.category == .Complete && outcome.durable && state.session_len != 0 &&
@@ -349,7 +365,7 @@ execute :: proc(env: ^Environment, command: spec.Command, preview, launch: soc.D
 @(private)
 read :: proc(request: ^Request, out: []u8, allocator: mem.Allocator) -> Result {
  view, ok := request.command.operands.(spec.Read)
- if !ok || (view.id == .OEmbed && !capabilities(request).oembed) {return {code = 4}}
+ if !ok {return {code = 4}}
  store: [soc.MAX_TARGET]u8
  path, built := reader.target(view, store[:])
  if !built {return {code = 2}}

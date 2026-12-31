@@ -93,7 +93,8 @@ instagram_writer_schema_and_scope :: proc(t: ^testing.T) {
 
 @(test)
 instagram_webhook_raw_body_and_unknown_fields :: proc(t: ^testing.T) {
- body := transmute([]u8)(`{"changes":[{"field":"story_insights","value":{"reach":7},"extra":true},{"field":"new_type","value":[1,2],"retry":3}]}`)
+ source: string = `{"changes":[{"field":"story_insights","value":{"reach":7},"extra":true},{"field":"new_type","value":[1,2],"retry":3}]}`
+ body := transmute([]u8)source
  key, made := secret.make_secret("fixture-signing-key")
  if !testing.expect(t, made) {return}
  defer secret.destroy(&key)
