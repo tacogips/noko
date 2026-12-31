@@ -10,12 +10,19 @@ import re
 import stat
 import struct
 
-from race_harness_io import OPEN_FLAGS, RaceFiles, RaceError, require
+from race_harness_io import OPEN_FLAGS, RaceFiles, RaceError, private_directory, require
 from race_oracle_files import Entry, Metadata, Record
 
 RECORDS = ("Preview", "Consumed", "Action", "Claim", "Receipt", "Resolution")
 KINDS = {name: kind for kind, name in enumerate(RECORDS, 1)}
 RECORD_BYTES = 951
+# Packed v1 Record through correlation[512], excluding its final 32-byte tag.
+RECORD_PREFIX = struct.Struct("<8sBBH16s16s" + "32s" * 10 + "qqqIIQBH512s")
+PREVIEW_GENERATION = slice(108, 140)
+PREVIEW_TICK_OFFSET = 380
+JOURNAL_KEY = "x-journal-key"
+PARENTS = {"Consumed": "Preview", "Action": "Consumed", "Claim": "Consumed", "Receipt": "Claim"}
+PARTIAL_KINDS = ("Consumed", "Action", "Claim", "Receipt")
 MAX_FILE = 32768
 EXTRA = {"Clock": "clock", "Submission": "submission", "Resource": "resource",
          "Resolution": "resolution", "Consumed": "fault_consumed"}
@@ -33,8 +40,8 @@ def unique_json(raw):
     return json.loads(raw.decode("utf-8"), object_pairs_hook=unique, parse_constant=invalid_constant)
 
 
-def digest(value):
-    require(type(value) is str and re.fullmatch("[0-9a-f]{64}", value), "invalid inspector digest")
+def digest(value, context="confirmation"):
+    require(type(value) is str and re.fullmatch("[0-9a-f]{64}", value), f"invalid digest at {context}")
     return bytes.fromhex(value)
 
 
@@ -178,12 +185,22 @@ def oracle_inventory(recipe, inventory):
     return {recipe.commit(1, os.fsencode(name)): item.entry for name, item in inventory.items()}
 
 
-def keys(value, expected):
-    require(type(value) is dict and set(value) == set(expected), "inspector field set differs")
+def keys(value, expected, context):
+    require(type(value) is dict and set(value) == set(expected), f"inspector field set differs at {context}")
 
 
-def integers(obj, fields):
-    require(all(type(obj[key]) is int and obj[key] >= 0 for key in fields), "invalid inspector integer")
+def integers(obj, fields, context):
+    for key in fields:
+        require(type(obj[key]) is int and obj[key] >= 0, f"invalid inspector integer at {context}.{key}")
+
+
+def check_digest(value, expected, context):
+    require(hmac.compare_digest(digest(value, context), expected), f"inspector digest differs at {context}")
+
+
+def private_record_metadata(m, identity):
+    return ((m.device, m.mode, m.uid, m.links, m.extended_acl) ==
+            (identity[0], 0o100600, os.geteuid(), 1, False) and m.inode > 0)
 
 
 @dataclass(frozen=True)
@@ -199,110 +216,147 @@ def inspect_snapshot(raw, *, recipe, source, identity, partial=None):
     require(0 < len(raw) <= MAX_FILE and raw.count(b"\n") == 1 and raw.endswith(b"\n"),
             "invalid inspector framing")
     observed = unique_json(raw)
-    keys(observed, ("version", "records", "bindings", "entries"))
+    keys(observed, ("version", "records", "bindings", "entries"), "root")
     require(type(observed["version"]) is int and observed["version"] == 1, "inspector wire version")
     states, bindings, entries = (observed[key] for key in ("records", "bindings", "entries"))
-    keys(states, RECORDS)
-    keys(entries, recipe.names)
+    keys(states, RECORDS, "records")
+    keys(entries, recipe.names, "entries")
+    require(private_directory(source.fd) == identity and not source.acl(source.fd),
+            "independent inspector directory pin differs")
+    require(states["Preview"] == "Verified" and states["Resolution"] == "Missing",
+            "invalid Preview or Resolution state")
+    require(partial is None or (partial in PARTIAL_KINDS and states[partial] == "Partial"
+            and states[RECORDS[KINDS[partial] - 2]] == "Verified"), "invalid partial-record control")
     coords = ("uid", "device", "inode", "issued", "expires", "issued_tick")
-    keys(bindings, (*coords, *EXTRA.values(), "intent", "confirmation"))
-    integers(bindings, coords)
+    keys(bindings, (*coords, *EXTRA.values(), "intent", "confirmation"), "bindings")
+    integers(bindings, coords, "bindings")
     require(tuple(bindings[field] for field in coords[:5])
             == (os.geteuid(), *identity, recipe.issued, recipe.expires)
             and bindings["issued_tick"] > 0, "inspector pin or approval clock differs")
-    require(digest(bindings["intent"]) == recipe.commit(2, recipe.intent)
-            and digest(bindings["confirmation"]) == recipe.commit(4, recipe.confirm),
-            "inspector intent or confirmation differs")
+    check_digest(bindings["intent"], recipe.commit(2, recipe.intent), "bindings.intent")
+    check_digest(bindings["confirmation"], recipe.commit(4, recipe.confirm), "bindings.confirmation")
     for kind, field in EXTRA.items():
-        require(digest(bindings[field]) == recipe.leaves[kind], "inspector bound another leaf")
+        check_digest(bindings[field], recipe.leaves[kind], "bindings." + field)
 
     inventory = source.snapshot()
-    records = {}
     for kind, name in recipe.names.items():
+        context = "entries." + kind
         entry = entries[kind]
-        require(type(entry) is dict, "invalid inspector entry")
+        require(type(entry) is dict, f"invalid inspector entry at {context}")
         state = entry.get("state")
         require(state in ("Missing", "Partial", "Invalid", "Verified")
-                and (kind not in states or states[kind] == state)
-                and digest(entry["leaf"]) == recipe.leaves[kind], "inspector leaf or state differs")
+                and (kind not in states or states[kind] == state), f"inspector state differs at {context}")
         fields = {"leaf", "state"}
         current = inventory.get(name)
-        require((current is None) == (state == "Missing"), "inspector absence differs from independent inventory")
-        if "metadata" in entry:
+        require((current is None) == (state == "Missing"), f"inspector absence differs at {context}")
+        m = current.entry.metadata if current is not None else None
+        has_metadata = m is not None and stat.S_ISREG(m.mode) and not m.extended_acl
+        if has_metadata:
             fields.add("metadata")
-            m = entry["metadata"]
+            projected = entry.get("metadata")
             scalars = ("device", "inode", "mode", "uid", "links", "size")
-            keys(m, (*scalars, "extended_acl"))
-            integers(m, scalars)
-            require(type(m["extended_acl"]) is bool and current is not None
-                    and Metadata(*(m[k] for k in scalars), m["extended_acl"]) == current.entry.metadata,
-                    "inspector stat or ACL differs from independent inventory")
+            keys(projected, (*scalars, "extended_acl"), context + ".metadata")
+            integers(projected, scalars, context + ".metadata")
+            require(projected["extended_acl"] is False and tuple(projected[k] for k in scalars) == m.scalars(),
+                    f"inspector stat or ACL differs at {context}.metadata")
         if state in ("Partial", "Verified"):
-            require("metadata" in fields, "inspector omitted observed inode")
-            m = current.entry.metadata
-            require((m.device, m.mode, m.uid, m.links, m.extended_acl) ==
-                    (identity[0], 0o100600, os.geteuid(), 1, False) and m.inode > 0,
-                    "unsafe inspected inode")
+            require(has_metadata and private_record_metadata(m, identity), f"unsafe inspected inode at {context}")
             if state == "Partial":
-                require(kind == partial and m.size == 0, "partial inode outside exclusive-open hold")
+                require(kind in PARTIAL_KINDS and kind == partial and m.size == 0,
+                        f"partial inode outside exclusive-open hold at {context}")
             else:
                 fields.add("fingerprint")
-                require(digest(entry["fingerprint"]) == current.entry.fingerprint,
-                        "inspector fingerprint differs from independent file")
+                check_digest(entry.get("fingerprint"), current.entry.fingerprint, context + ".fingerprint")
                 if kind in KINDS:
                     fields.update(("commitments", "parent_as_tag", "fields"))
-                    require(m.size == RECORD_BYTES and type(entry["commitments"]) is list
-                            and len(entry["commitments"]) == 11, "wrong packed record or commitment extent")
-                    records[KINDS[kind]] = Record(recipe.leaves[kind],
-                                                  tuple(digest(v) for v in entry["commitments"]),
-                                                  current.entry.fingerprint, digest(entry["parent_as_tag"]))
+                    require(m.size == RECORD_BYTES and type(entry.get("commitments")) is list
+                            and len(entry["commitments"]) == 11, f"wrong record or commitment extent at {context}")
                 else:
                     payload = struct.pack("<qq", recipe.issued, recipe.expires) if kind == "Clock" else b""
                     require(m.size == len(payload) and hashlib.sha256(payload).digest() == current.entry.fingerprint,
-                            "clock bytes or persistent lock differ")
-        keys(entry, fields)
-    require(states["Preview"] == entries["Clock"]["state"] == "Verified", "unauthenticated Preview or clock")
-    check_records(records, entries, inventory, recipe, source, bindings["issued_tick"])
-    return Inspection(states, records, bindings["issued_tick"], inventory,
+                            f"clock or lock bytes differ at {context}")
+        keys(entry, fields, context)
+        check_digest(entry["leaf"], recipe.leaves[kind], context + ".leaf")
+    require(entries["Clock"]["state"] == "Verified", "unauthenticated Clock")
+    records, tick = check_records(states, entries, inventory, recipe, source, identity)
+    require(bindings["issued_tick"] == tick, "inspector integer differs at bindings.issued_tick")
+    return Inspection(states, records, tick, inventory,
                       tuple(entries[kind]["state"] for kind in ("Submission", "Resource")))
 
 
-def check_records(records, entries, inventory, recipe, source, tick):
-    # Generation includes a random synthetic login. Use only that field from the
-    # independently pinned Preview, after matching its authenticated fingerprint.
-    name = recipe.names["Preview"]
-    observed, raw = source.regular(name, os.stat(name, dir_fd=source.fd, follow_symlinks=False))
-    require(observed == inventory[name] and len(raw) == RECORD_BYTES, "Preview changed during recipe check")
-    generation = raw[108:140]
-    require(any(generation), "missing Preview generation")
+def read_fixture_bytes(source, inventory, identity, name, size, context):
+    item = inventory.get(name)
+    require(item is not None and private_record_metadata(item.entry.metadata, identity)
+            and item.entry.metadata.size == size, f"invalid independent fixture file at {context}")
+    info = os.stat(name, dir_fd=source.fd, follow_symlinks=False)
+    require(metadata(info) == item.entry.metadata and drift(info) == item.change,
+            f"independent fixture file changed at {context}")
+    observed, raw = source.regular(name, info)
+    require(observed == item and len(raw) == size, f"independent fixture read differs at {context}")
+    return raw
+
+
+def check_records(states, entries, inventory, recipe, source, identity):
+    key = read_fixture_bytes(source, inventory, identity, JOURNAL_KEY, 32, "journal key")
+    require(any(key), "empty fixture journal key")
+    preview = read_fixture_bytes(source, inventory, identity, recipe.names["Preview"], RECORD_BYTES, "Preview")
+    # The issued tick and random synthetic login generation are the only
+    # coordinates recovered from disk. The previously issued confirmation
+    # authenticates both when the independently assembled Preview is tagged.
+    generation = preview[PREVIEW_GENERATION]
+    tick, = struct.unpack_from("<q", preview, PREVIEW_TICK_OFFSET)
+    require(any(generation) and tick > 0, "missing independently read Preview coordinates")
     plan = recipe.plan(generation)
-    parents = {"Consumed": "Preview", "Action": "Consumed", "Claim": "Consumed", "Receipt": "Claim"}
     c = recipe.commit
     zero = bytes(32)
-    for kind, record in records.items():
-        require(kind < KINDS["Resolution"], "unexpected verified Resolution")
-        name = RECORDS[kind - 1]
-        fields = entries[name]["fields"]
-        numeric = {"kind": kind, "family": 1, "operation": 18, "ordinal": int(name in ("Claim", "Receipt")),
-                   "phases": 1, "issued": recipe.issued, "expires": recipe.expires, "issued_tick": tick,
-                   "category": 5 if name == "Receipt" else 0, "acknowledged": 0}
-        keys(fields, (*numeric, "correlation", "resource", "action"))
-        integers(fields, numeric)
-        require(all(fields[key] == expected for key, expected in numeric.items())
-                and digest(fields["resource"]) == c(15, recipe.resource)
-                and digest(fields["action"]) == c(16, recipe.action)
-                and digest(fields["correlation"]) == c(13, b"81" if name == "Receipt" else b""),
-                "authenticated record coordinates differ from fixture")
-        values = record.commitments
-        compare = {2: recipe.intent, 3: plan, 6: generation, 7: recipe.wire if name in ("Claim", "Receipt") else zero,
-                   8: hashlib.sha256(recipe.response).digest() if name == "Receipt" else zero,
-                   9: zero, 10: recipe.owner, 11: recipe.rights, 12: bytes(16)}
-        require(all(values[domain - 2] == c(domain, value) for domain, value in compare.items()),
-                "authenticated record commitments differ from fixture recipe")
+    previous = bytes(16)
+    tags, records = {}, {}
+    for name in RECORDS:
+        if states[name] != "Verified":
+            continue
+        entry = entries[name]
+        kind = KINDS[name]
+        context = "entries." + name
+        parent = zero
+        if name in PARENTS:
+            parent = tags.get(PARENTS[name])
+            require(parent is not None, f"missing verified parent at {context}")
+        ordinal = int(name in ("Claim", "Receipt"))
+        category = 5 if name == "Receipt" else 0
+        correlation = b"81" if name == "Receipt" else b""
+        wire = recipe.wire if ordinal else zero
+        evidence = hashlib.sha256(recipe.response).digest() if name == "Receipt" else zero
+        prefix = RECORD_PREFIX.pack(b"NOKOSOC\x01", kind, 1, 18, recipe.intent, previous,
+                                    recipe.owner, recipe.rights, generation, recipe.resource, recipe.action,
+                                    plan, zero, parent, wire, evidence, recipe.issued, recipe.expires, tick,
+                                    1, ordinal, 0, category, len(correlation), correlation)
+        tag = hmac.digest(key, prefix, "sha256")
         if name == "Preview":
-            require(values[2] == c(4, recipe.confirm) and values[3] == c(5, zero)
-                    and record.parent_as_tag == c(4, zero), "Preview tag or parent differs")
-        else:
-            parent = records.get(KINDS[parents[name]])
-            require(parent is not None and record.parent_as_tag == parent.commitments[2],
-                    "authenticated record parent differs")
+            require(hmac.compare_digest(tag, recipe.confirm), "reconstructed Preview differs from approval")
+        tags[name] = tag
+
+        fields = entry["fields"]
+        numeric = {"kind": kind, "family": 1, "operation": 18, "ordinal": ordinal, "phases": 1,
+                   "issued": recipe.issued, "expires": recipe.expires, "issued_tick": tick,
+                   "category": category, "acknowledged": 0}
+        projected = {"correlation": c(13, correlation), "resource": c(15, recipe.resource),
+                     "action": c(16, recipe.action), "prefix": c(17, prefix)}
+        keys(fields, (*numeric, *projected), context + ".fields")
+        integers(fields, numeric, context + ".fields")
+        for field, expected in numeric.items():
+            require(fields[field] == expected, f"inspector integer differs at {context}.fields.{field}")
+        for field, expected in projected.items():
+            check_digest(fields[field], expected, f"{context}.fields.{field}")
+
+        values = (recipe.intent, plan, tag, parent, generation, wire, evidence, zero, recipe.owner,
+                  recipe.rights, previous)
+        commitments = tuple(c(domain, value) for domain, value in enumerate(values, 2))
+        for domain, expected in enumerate(commitments, 2):
+            check_digest(entry["commitments"][domain - 2], expected, f"{context}.commitments domain {domain}")
+        parent_as_tag = c(4, parent)
+        check_digest(entry["parent_as_tag"], parent_as_tag, context + ".parent_as_tag")
+        fingerprint = hashlib.sha256(prefix + tag).digest()
+        require(inventory[recipe.names[name]].entry.fingerprint == fingerprint,
+                f"independent file fingerprint differs at {context}")
+        records[kind] = Record(recipe.leaves[name], commitments, fingerprint, parent_as_tag)
+    return records, tick
