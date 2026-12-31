@@ -288,10 +288,11 @@ work_decide :: proc(data: rawptr, proposal: trl.Run_Successor_Proposal, commitme
 	sync.mutex_lock(&w.mutex)
 	defer sync.mutex_unlock(&w.mutex)
 	if w.job != job || job.cancelled || job.epoch != work_epoch(w.local) || job.prompted {return {}}
+	// The prompt borrows its lines from the job arena until the owner joins.
 	job.prompt = {
 		key = job.generation,
 		task = job.row.task, source = source_attempt, destination = destination,
-		next = suffix[0], suffix = suffix, lines = lines, store = job.selection.store, expires = proposal.expires,
+		next = suffix[0], suffix = suffix, lines = lines[:], store = job.selection.store, expires = proposal.expires,
 		budget = tc.MAX_STEP_VISITS - source.prefix_visits,
 	}
 	job.issued, job.tick, job.window = proposal.issued, started, window
@@ -318,7 +319,7 @@ Work_Prompt_Line :: struct {
 
 @(private)
 work_prompt_lines :: proc(task, source, destination: string, suffix: []string, a: mem.Allocator) ->
-	([]Work_Prompt_Line, bool) {
+	([dynamic]Work_Prompt_Line, bool) {
 	lines, allocation := make([dynamic]Work_Prompt_Line, a)
 	if allocation != nil {return nil, false}
 	if !work_prompt_field(&lines, "Task", task) ||
@@ -330,7 +331,7 @@ work_prompt_lines :: proc(task, source, destination: string, suffix: []string, a
 		if !work_prompt_field(&lines, "", step) {return nil, false}
 		lines[first].ordinal = i + 1
 	}
-	return lines[:], true
+	return lines, true
 }
 
 // Quote identifiers with byte escapes for controls and non-ASCII. Long

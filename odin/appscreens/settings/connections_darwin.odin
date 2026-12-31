@@ -429,6 +429,7 @@ connection_dispatch :: proc(c: ^Connections, action: appmodel.Action, stamp: u64
 	if input.op != .List {c.view.index = old_index}
 	c.cancelled, c.detached = false, false
 	c.job = {owner = c, input = input^}
+	// lifetime: c owns the stable job. Reap and close join the worker before clearing it.
 	c.worker = thread.create_and_start_with_poly_data(&c.job, connection_work)
 	if c.worker == nil {
 		mem.zero_explicit(&c.job, size_of(c.job))
