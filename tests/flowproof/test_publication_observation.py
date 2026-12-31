@@ -140,12 +140,12 @@ class PublicationObservationTests(unittest.TestCase):
 
     def test_dispatch_gate_validates_child_and_occurrence(self):
         gate = DispatchGate(self.stack)
-        marker = b"ready 987 cut_after_receipt dispatch 2 2 6".ljust(127) + b"\n"
+        marker = b"ready 987 cut_native_prepared dispatch 1 2 6".ljust(127) + b"\n"
         os.write(gate.child_fds[0], marker)
         self.assertEqual(gate.ready(987), dict(attempt=2, revision=6))
         gate.go()
         self.assertEqual(os.read(gate.child_fds[1], 128).split(),
-                         [b"go", b"cut_after_receipt", b"dispatch", b"2", b"-", b"-", b"1", b"0"])
+                         [b"go", b"cut_native_prepared", b"dispatch", b"1", b"-", b"-", b"1", b"0"])
         os.write(gate.child_fds[0], marker)
         with self.assertRaisesRegex(ValueError, "invalid race dispatch gate frame"):
             gate.ready(988)

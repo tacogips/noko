@@ -654,9 +654,8 @@ class Replay:
                             self.invocation_result(child, owner)
                         raise
                     active[owner] = child
-                # Creation alone precedes the worker's fresh approval check.
-                # Hold both after native dispatch so the second contender
-                # reaches the connector's exclusive claim.
+                # Hold both after the worker's fresh approval check so the
+                # second contender reaches the connector's exclusive claim.
                 for owner, child in active.items():
                     child.send_signal(signal.SIGCONT)
                     try:
@@ -730,9 +729,10 @@ class Replay:
 
 
 class DispatchGate:
-    # The current driver uses fixed-size pipe frames. The literal dispatch
-    # is occurrence one and the connector dispatch is occurrence two.
-    arm = ("cut_after_receipt", "dispatch", "2")
+    # Requires a driver cut after step_worker prepares the native worker and
+    # before effect_pool_begin_command. The published dispatch alone precedes
+    # the final fresh approval check.
+    arm = ("cut_native_prepared", "dispatch", "1")
     frame_size = 128
 
     def __init__(self, stack):
@@ -763,9 +763,9 @@ class DispatchGate:
         while len(data) < self.frame_size:
             left = deadline - time.monotonic()
             if left <= 0 or not select.select([self.events], [], [], left)[0]:
-                raise TimeoutError("race contender did not reach native dispatch")
+                raise TimeoutError(f"race contender did not reach {'/'.join(self.arm)}")
             part = self.events.read(self.frame_size - len(data))
-            require(part, "race contender exited before the native dispatch gate")
+            require(part, f"race contender exited before {'/'.join(self.arm)}")
             data.extend(part)
         fields = data.decode("ascii").split()
         require(data.endswith(b"\n") and len(fields) == 7 and
