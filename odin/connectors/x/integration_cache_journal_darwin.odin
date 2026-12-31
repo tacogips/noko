@@ -206,7 +206,7 @@ collection_cache_plan :: proc(turn: ^Collect_Invocation, cmd: ^Command, needs: C
 collection_cache_summary :: proc(out: []u8, result: soc.Outcome) -> soc.Outcome {
 	r := result
 	if len(out) < 128 {return {category = .Invalid}}
-	text := fmt.bprintf(out, "{\"category\":\"%v\",\"durable\":%v}\n", r.category, r.durable)
+	text := fmt.bprintf(out, "{{\"category\":\"%v\",\"durable\":%v}}\n", r.category, r.durable)
 	r.written = len(text)
 	return r
 }

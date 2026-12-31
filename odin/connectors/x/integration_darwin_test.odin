@@ -68,6 +68,19 @@ integration_test_approval :: proc(t: ^testing.T, env: ^Environment, cmd: Command
 	return workflow_approval(id.text, confirm.text)
 }
 
+@(private)
+integration_expect_status_line :: proc(t: ^testing.T, out: []u8, result: soc.Outcome,
+                                       expected, name: string, a: mem.Allocator) {
+	if !testing.expect_value(t, result.written, len(expected)) {return}
+	raw := string(out[:result.written])
+	if !testing.expect_value(t, raw, expected) {return}
+	doc, valid := decode_input_json(raw, a)
+	if !testing.expect(t, valid && doc.kind == .Object && len(doc.keys) == 2) {return}
+	category, has_category := member_kind(doc, "category", .String)
+	durable, has_durable := member_kind(doc, "durable", .Bool)
+	testing.expect(t, has_category && category.text == name && has_durable && durable.flag == result.durable)
+}
+
 @(test)
 x_integration_local_dispatch_requires_owner_policy :: proc(t: ^testing.T) {
 	arena: mem.Dynamic_Arena
@@ -130,6 +143,67 @@ x_integration_digest_invalid_clock_cannot_plan_persistence :: proc(t: ^testing.T
 		testing.expect(t, code == 2 && result.category == .Denied && result.written == 0)
 		stat: posix.stat_t
 		testing.expect(t, posix.fstatat(root.root, "cursor.json", &stat, {.SYMLINK_NOFOLLOW}) != .OK && posix.errno() == .ENOENT)
+	})
+}
+
+@(test)
+x_integration_digest_status_reports_unsent_and_durable_receipt :: proc(t: ^testing.T) {
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena, context.allocator, context.allocator)
+	defer mem.dynamic_arena_destroy(&arena)
+	digest_test_dir(t, mem.dynamic_arena_allocator(&arena), proc(t: ^testing.T, a: mem.Allocator, root: File_Root) {
+		path, joined := strings.concatenate({root.path, "/cursor.json"}, a)
+		if !testing.expect(t, joined == nil) {return}
+		policy, encoded := strings.concatenate({
+			`{"version":"1","rights":["digest","digest.persist-state"],"root":"`, root.path,
+			`","stateFile":"cursor.json","fileBytes":4096,"inputBytes":4096,"outputBytes":4096,"seconds":30}`}, a)
+		if !testing.expect(t, encoded == nil &&
+			journal.create_once(root.root, "x-local-offline.json", transmute([]u8)policy) == .Durable) {return}
+		key: soc.Digest
+		defer mem.zero_explicit(&key, size_of(key))
+		if !testing.expect(t, open_key(root.root, true, &key)) {return}
+		env := integration_test_env(root.root, &key)
+		replacements := 0
+		// lifetime: execute borrows the counter through the foreground call.
+		env.effects.user = &replacements
+		env.digest_fault = proc(user: rawptr, cut: Digest_Cut) -> bool {
+			if cut == .After_Replace {(cast(^int)user)^ += 1}
+			return false
+		}
+		cmd, parsed := digest_test_command(.Persist_State, DIGEST_TEST_FIRST, path, a)
+		if !testing.expect(t, parsed) {return}
+		approval, valid := integration_test_approval(t, &env, cmd, a)
+		if !valid {return}
+		status := Command{id = .digest, verb = .Status, account = cmd.account, primary = cmd.primary,
+			related = cmd.related, read_grants = cmd.read_grants, approval = {id = approval.id},
+			origin = .Invalid, credential = .Invalid}
+		out: [512]u8
+		code, result := execute(&env, status, out[:511], a)
+		testing.expect(t, code == 2 && result.category == .Invalid && result.written == 0)
+		code, result = execute(&env, status, out[:], a)
+		testing.expect(t, code == 1 && result.category == .Unsent && !result.durable &&
+			result.intent == approval.id && result.evidence == {})
+		integration_expect_status_line(t, out[:], result, "{\"category\":\"Unsent\",\"durable\":false}\n", "Unsent", a)
+		testing.expect_value(t, replacements, 0)
+
+		cmd.verb, cmd.approval = .Apply, approval
+		applied: [4096]u8
+		apply_code, receipt := execute(&env, cmd, applied[:], a)
+		if !testing.expect(t, apply_code == 0 && receipt.category == .Complete && receipt.durable &&
+			receipt.intent == approval.id && receipt.evidence != {} && receipt.written > 0) {return}
+		testing.expect_value(t, replacements, 1)
+		wrong := status
+		wrong.read_grants = nil
+		code, result = execute(&env, wrong, out[:], a)
+		testing.expect(t, code == 2 && result.category == .Denied && result.written == 0)
+		for _ in 0..<2 {
+			code, result = execute(&env, status, out[:], a)
+			testing.expect(t, code == 0 && result.category == .Complete && result.durable &&
+				result.phase == 1 && result.confirmed == 1 &&
+				result.intent == approval.id && result.evidence == receipt.evidence)
+			integration_expect_status_line(t, out[:], result, "{\"category\":\"Complete\",\"durable\":true}\n", "Complete", a)
+		}
+		testing.expect_value(t, replacements, 1)
 	})
 }
 
@@ -322,19 +396,58 @@ x_integration_empty_collection_cache_approval_stays_local :: proc(t: ^testing.T)
 		if !testing.expect(t, parsed) {return}
 		approval, valid := integration_test_approval(t, &env, cmd, a)
 		if !valid {return}
-		cmd.verb, cmd.approval = .Apply, approval
+		status := Command{id = .collect, verb = .Status, account = cmd.account, primary = cmd.primary,
+			related = cmd.related, read_grants = cmd.read_grants, approval = {id = approval.id},
+			origin = .X, credential = .Bearer}
 		out: [4096]u8
-		code, result := execute(&env, cmd, out[:], a)
+		code, result := execute(&env, status, out[:511], a)
+		testing.expect(t, code == 2 && result.category == .Invalid && result.written == 0)
+		code, result = execute(&env, status, out[:512], a)
+		testing.expect(t, code == 1 && result.category == .Unsent && !result.durable &&
+			result.intent == approval.id && result.evidence == {})
+		integration_expect_status_line(t, out[:512], result, "{\"category\":\"Unsent\",\"durable\":false}\n", "Unsent", a)
+
+		cmd.verb, cmd.approval = .Apply, approval
+		code, result = execute(&env, cmd, out[:], a)
 		testing.expect(t, code == 0 && result.durable && result.intent == approval.id)
 		testing.expect(t, strings.contains(string(out[:result.written]), `"author":"empty"`))
+		evidence := result.evidence
+		testing.expect(t, evidence != {})
 		stat: posix.stat_t
 		testing.expect(t, posix.fstatat(root.root, "author.json", &stat, {.SYMLINK_NOFOLLOW}) != .OK && posix.errno() == .ENOENT)
 		code, result = execute(&env, cmd, out[:], a)
 		testing.expect(t, code == 1 && result.category == .Unknown && result.written == 0)
-		cmd.verb, cmd.operands, cmd.create_grants, cmd.approval = .Status, {}, nil, {id = approval.id}
-		code, result = execute(&env, cmd, out[:], a)
-		testing.expect(t, code == 0 && result.category == .Complete && result.durable)
+		wrong := status
+		wrong.read_grants = nil
+		code, result = execute(&env, wrong, out[:512], a)
+		testing.expect(t, code == 2 && result.category == .Denied && result.written == 0)
+		code, result = execute(&env, status, out[:512], a)
+		testing.expect(t, code == 0 && result.category == .Complete && result.durable &&
+			result.intent == approval.id && result.evidence == evidence)
+		integration_expect_status_line(t, out[:512], result, "{\"category\":\"Complete\",\"durable\":true}\n", "Complete", a)
 	})
+}
+
+@(test)
+x_collection_cache_summary_preserves_outcome_at_minimum_buffer :: proc(t: ^testing.T) {
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena, context.allocator, context.allocator)
+	defer mem.dynamic_arena_destroy(&arena)
+	a := mem.dynamic_arena_allocator(&arena)
+	out: [128]u8
+	for row in ([?]struct{category: soc.Category, durable: bool, expected, name: string}{
+		{.Partial, true, "{\"category\":\"Partial\",\"durable\":true}\n", "Partial"},
+		{.Unknown, false, "{\"category\":\"Unknown\",\"durable\":false}\n", "Unknown"},
+	}) {
+		prior := soc.Outcome{category = row.category, durable = row.durable,
+			intent = {0 = 1}, evidence = {0 = 2}, phase = 2, confirmed = 1, written = 17}
+		short := collection_cache_summary(out[:127], prior)
+		testing.expect(t, short == (soc.Outcome{category = .Invalid}))
+		result := collection_cache_summary(out[:], prior)
+		integration_expect_status_line(t, out[:], result, row.expected, row.name, a)
+		prior.written = len(row.expected)
+		testing.expect(t, result == prior)
+	}
 }
 
 @(test)

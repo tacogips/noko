@@ -261,7 +261,7 @@ local_digest_execute :: proc(env: ^Environment, cmd: Command, out: []u8, preview
 		result = digest_status(&t.ctx, cmd, scratch)
 		if result.category != .Denied {
 			text: [96]u8
-			line := fmt.bprintf(text[:], "{\"category\":\"%v\",\"durable\":%v}\n", result.category, result.durable)
+			line := fmt.bprintf(text[:], "{{\"category\":\"%v\",\"durable\":%v}}\n", result.category, result.durable)
 			result.written = copy(out, line)
 		}
 	} else if launch != {} && cmd.verb == .Apply && local_digest_consumed(&t, scratch) {
