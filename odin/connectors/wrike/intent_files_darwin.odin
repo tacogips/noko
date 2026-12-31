@@ -28,9 +28,9 @@ no_acl :: proc(fd: posix.FD) -> bool {
 }
 
 @(private)
-intent_dir :: proc(env: ^Env, create: bool) -> posix.FD {
+intent_dir :: proc(env: ^Env, create: bool, tracker := false) -> posix.FD {
 	if !active(env) {return -1}
-	name :: "wrike-intents-v1"
+	name := cstring("wrike-tracker-intents-v1") if tracker else cstring("wrike-intents-v1")
 	dir := posix.openat(env.root, name, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
 	if dir < 0 && create && posix.errno() == .ENOENT {
 		if posix.mkdirat(env.root, name, {.IRUSR, .IWUSR, .IXUSR}) != .OK && posix.errno() != .EEXIST {
@@ -94,7 +94,7 @@ record_read :: proc(dir: posix.FD, name: cstring, bytes: []u8) -> bool {
 }
 
 @(private)
-record_write :: proc(dir: posix.FD, name: cstring, bytes: []u8) -> bool {
+record_write :: proc(dir: posix.FD, name: cstring, bytes: []u8, simulate_sync_failure := false) -> bool {
 	if name == nil {return false}
 	fd := posix.openat(dir, name, {.WRONLY, .CREAT, .EXCL, .CLOEXEC, .NOFOLLOW}, {.IRUSR, .IWUSR})
 	if fd < 0 {return false}
@@ -110,7 +110,7 @@ record_write :: proc(dir: posix.FD, name: cstring, bytes: []u8) -> bool {
 		at += int(n)
 	}
 	full_sync := transmute(posix.FCNTL_Cmd)i32(51)
-	synced := written && posix.fcntl(fd, full_sync, c.int(0)) == 0
+	synced := written && !simulate_sync_failure && posix.fcntl(fd, full_sync, c.int(0)) == 0
 	held, named: posix.stat_t
 	identified := synced && posix.fstat(fd, &held) == .OK && held.st_nlink == 1 &&
 	              held.st_uid == posix.geteuid() && i64(held.st_size) == i64(len(bytes)) &&
@@ -140,9 +140,12 @@ key_at :: proc(dir: posix.FD, create: bool, key: ^Digest) -> bool {
 Marker :: enum u8 {Unknown, Absent, Consumed}
 
 @(private)
-marker :: proc(dir: posix.FD, id: Intent_ID) -> Marker {
+marker :: proc(dir: posix.FD, id: Intent_ID) -> Marker {return record_presence(dir, id, ".used")}
+
+@(private)
+record_presence :: proc(dir: posix.FD, id: Intent_ID, suffix: string) -> Marker {
 	buffer: [64]u8
-	name := record_name(id, ".used", &buffer)
+	name := record_name(id, suffix, &buffer)
 	if name == nil {return .Unknown}
 	stat: posix.stat_t
 	if posix.fstatat(dir, name, &stat, {.SYMLINK_NOFOLLOW}) == .OK {return .Consumed}

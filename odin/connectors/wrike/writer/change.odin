@@ -44,7 +44,7 @@ valid_correlation :: proc "contextless" (s: string) -> bool {
 	return len(s) <= 64 && spec.identifier(s)
 }
 
-valid :: proc(c: Change) -> bool {
+valid :: proc(c: Change, tracker := false) -> bool {
 	row := spec.get(c.op)
 	if row.role != .Writer || !spec.valid_target(c.op, c.target.kind) || !spec.identifier(c.target.id) ||
 	   !spec.text(c.title, MAX_TITLE) || row.method == .Post && strings.trim_space(c.title) == "" ||
@@ -52,15 +52,16 @@ valid :: proc(c: Change) -> bool {
 	desc, has_desc := c.description.?
 	if has_desc {
 		// Permit ordinary multi-line descriptions. Other control bytes remain invalid.
-		if len(desc) > MAX_DESCRIPTION || strings.contains(desc, MARKER_PREFIX) {return false}
+		if len(desc) > (12000 if tracker else MAX_DESCRIPTION) || strings.contains(desc, MARKER_PREFIX) ||
+		   tracker && strings.contains(desc, "[riela-correlation:") {return false}
 		start := 0
 		for byte, index in transmute([]u8)desc {
 			if byte == '\n' || byte == '\r' || byte == '\t' {
-				if !spec.text(desc[start:index], MAX_DESCRIPTION) {return false}
+				if !spec.text(desc[start:index], 12000 if tracker else MAX_DESCRIPTION) {return false}
 				start = index + 1
 			}
 		}
-		if !spec.text(desc[start:], MAX_DESCRIPTION) {return false}
+		if !spec.text(desc[start:], 12000 if tracker else MAX_DESCRIPTION) {return false}
 	}
 	if c.correlation != "" && (!valid_correlation(c.correlation) || row.method == .Put && !has_desc) {return false}
 	if c.status != "" && c.status != "Active" && c.status != "Completed" &&
@@ -109,8 +110,8 @@ BINDINGS := [Field]string{
 	.Shares = "shareds", .Add_Shares = "addShareds", .Remove_Shares = "removeShareds",
 }
 
-build :: proc(c: Change, a: mem.Allocator) -> (Request, bool) {
-	if !valid(c) {return {}, false}
+build :: proc(c: Change, a: mem.Allocator, tracker := false) -> (Request, bool) {
+	if !valid(c, tracker) {return {}, false}
 	row := spec.get(c.op)
 	path, err := strings.concatenate({
 		"/folders/" if row.method == .Post else "/",
@@ -128,7 +129,9 @@ build :: proc(c: Change, a: mem.Allocator) -> (Request, bool) {
 	if c.correlation != "" {
 		token, valid_marker := marker(c.correlation, a)
 		if !valid_marker {return {}, false}
-		tagged, status := strings.concatenate({desc, "\n" if desc != "" else "", token}, a)
+		parts := [3]string{desc, "\n" if desc != "" else "", token}
+		if tracker {parts = {token, " ", desc}}
+		tagged, status := strings.concatenate(parts[:], a)
 		if status != nil {return {}, false}
 		desc, has_desc = tagged, true
 	}

@@ -177,6 +177,11 @@ Live_Admission :: struct {
 
 Request :: struct {
 	admission: Live_Admission,
+	// Foreground admission can use the caller's thread-confined store. Its
+	// guard polls only the atomic cancellation predicate and the deadline.
+	foreground_admission: bool,
+	interrupted: proc "contextless" () -> bool,
+	before_send: Live_Admission, // optional one-shot gate at the first HTTP write
 	method:          http.Method,
 	url:             string, // https://host/path?query; never put a secret here
 	headers:         []http.Field,
@@ -306,7 +311,11 @@ download :: proc(c: ^Client, r: Request, path: string, replace := false, probe: 
 // State of one exchange; also the dialer's and the client callbacks' user.
 @(private)
 Hop_Ctx :: struct {
-	admission: Live_Admission,
+	admission, before_send: Live_Admission,
+	foreground_admission: bool,
+	interrupted: proc "contextless" () -> bool,
+	send_conn: http.Conn,
+	send_started, send_refused: bool,
 	client:      ^Client,
 	cancel:      ^Cancel,
 	total_end:   i64, // monotonic ns
@@ -346,7 +355,9 @@ admission_live :: proc(a: Live_Admission) -> bool {
 hop_clock :: proc(user: rawptr) -> i64 {
 	c := (^Hop_Ctx)(user)
 	now := now_ns()
-	if is_cancelled(c.cancel) || now >= c.total_end || !admission_live(c.admission) {return max(i64)}
+	if is_cancelled(c.cancel) || now >= c.total_end ||
+	   c.interrupted != nil && c.interrupted() ||
+	   !c.foreground_admission && !admission_live(c.admission) {return max(i64)}
 	return now
 }
 
@@ -546,6 +557,9 @@ run :: proc(c: ^Client, r: Request, file: i32, signed: secret.Secret = nil) -> (
 			return {}, {code = .Invalid_Request}
 		}
 	}
+	if r.before_send.allowed != nil && (!r.foreground_admission || limits.attempts != 1 || limits.redirects != 0) {
+		return {}, {code = .Invalid_Request}
+	}
 	if r.idempotency_key != "" && !valid_value(r.idempotency_key) {return {}, {code = .Invalid_Request}}
 	if is_cancelled(r.cancel) || !admission_live(r.admission) {return {}, {code = .Cancelled}}
 
@@ -567,7 +581,8 @@ run :: proc(c: ^Client, r: Request, file: i32, signed: secret.Secret = nil) -> (
 	ctx.client, ctx.cancel, ctx.limits = c, r.cancel, limits
 	ctx.total_end = now_ns() + i64(limits.total)
 	ctx.gzip, ctx.whole = r.gzip, r.whole
-	ctx.admission = r.admission
+	ctx.admission, ctx.before_send = r.admission, r.before_send
+	ctx.foreground_admission, ctx.interrupted = r.foreground_admission, r.interrupted
 	ctx.file, ctx.stream, ctx.stream_user = file, r.stream, r.stream_user
 	ctx.follow = limits.redirects > 0
 	ctx.repeatable = r.method == .GET || r.method == .HEAD || r.idempotency_key != "" || r.repeatable
@@ -635,6 +650,7 @@ run :: proc(c: ^Client, r: Request, file: i32, signed: secret.Secret = nil) -> (
 			}
 			ctx.refusal, ctx.redirect, ctx.retry, ctx.retry_after = .None, false, {}, -1
 			response, hf := http.perform_with(req, dialer_for(ctx), c.allocator)
+			if ctx.send_refused {return fail(failure, .Cancelled, false)}
 			if hf.status != 0 {failure.status = hf.status}
 			if hf.err != .None && hf.phase > .Handshake {sent = true}
 			if hf.err == .None {

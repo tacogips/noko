@@ -24,6 +24,8 @@ Env :: struct {
 	fixture_cut: proc(string),
 	now: proc(rawptr) -> i64,
 	now_ctx: rawptr,
+	foreground_admission: bool,
+	interrupted: proc "contextless" () -> bool,
 }
 
 owner_of :: proc(fd: posix.FD) -> (Root_Identity, bool) {
@@ -42,6 +44,7 @@ unix_now :: proc(env: ^Env) -> i64 {
 @(private)
 environment_active :: proc(env: ^Env) -> bool {
 	if env == nil || env.store == nil || transport.cancelled(env.cancel) ||
+	   env.interrupted != nil && env.interrupted() ||
 	   time.tick_diff(time.tick_now(), env.deadline) <= 0 {return false}
 	owner, ok := owner_of(env.root)
 	return ok && owner == env.owner
@@ -119,7 +122,8 @@ request :: proc(s: ^Session, method: spec.Method, path, query, body: string, lim
 	                                "?" if query != "" else "", query}, context.temp_allocator)
 	if err != nil {return {}, false}
 	r := transport.Request{
-		url = url, cancel = s.env.cancel,
+		url = url, cancel = s.env.cancel, foreground_admission = s.env.foreground_admission,
+		interrupted = s.env.interrupted,
 		admission = {ctx = s, allowed = session_live} if extra.allowed == nil else extra,
 		credential = transport.Credential{s.binding.policy.host, "Authorization", "Bearer ", s.lease.access},
 		limits = {body = u64(limit), total = time.tick_diff(time.tick_now(), s.env.deadline), attempts = 1},

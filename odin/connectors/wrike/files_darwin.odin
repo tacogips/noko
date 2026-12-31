@@ -17,7 +17,7 @@ part_name :: proc(part: string, buffer: ^[256]u8) -> cstring {
 // Walk every component without following a link. For policy and token files,
 // base is the already checked private app root. Absolute paths are used for
 // explicit query inputs and an approved output path only.
-open_parent :: proc(base: posix.FD, path: string, leaf: ^[256]u8) -> posix.FD {
+open_parent :: proc(base: posix.FD, path: string, leaf: ^[256]u8, private_chain := false) -> posix.FD {
 	if path == "" || len(path) > 1000 {return -1}
 	dir: posix.FD
 	start := 0
@@ -34,6 +34,9 @@ open_parent :: proc(base: posix.FD, path: string, leaf: ^[256]u8) -> posix.FD {
 		if at < len(path) && path[at] != '/' {continue}
 		name := part_name(path[start:at], leaf)
 		if name == nil {posix.close(dir); return -1}
+		if private_chain {
+			if _, owned := owner_of(dir); !owned {posix.close(dir); return -1}
+		}
 		if at == len(path) {return dir}
 		next := posix.openat(dir, name, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
 		closed := posix.close(dir)
@@ -49,11 +52,12 @@ open_parent :: proc(base: posix.FD, path: string, leaf: ^[256]u8) -> posix.FD {
 // Caller owns the bytes in its arena. Sensitive callers wipe them before
 // arena teardown. No prefix is ever returned on failure.
 read_input :: proc(base: posix.FD, path: string, limit: int, private: bool,
-                   allocator: mem.Allocator) -> ([]u8, bool) {
+                   allocator: mem.Allocator, identity: ^posix.stat_t = nil, private_chain := false) -> ([]u8, bool) {
 	leaf: [256]u8
-	dir := open_parent(base, path, &leaf)
+	dir := open_parent(base, path, &leaf, private_chain)
 	if dir < 0 {return nil, false}
-	defer posix.close(dir)
+	dir_open := true
+	defer if dir_open {posix.close(dir)}
 	if private {
 		if _, ok := owner_of(dir); !ok {return nil, false}
 	}
@@ -70,7 +74,7 @@ read_input :: proc(base: posix.FD, path: string, limit: int, private: bool,
 	if err != nil {return nil, false}
 	complete := transport.read_exact(i32(fd), bytes) == .Ok && posix.fstat(fd, &after) == .OK &&
 	            same_input(before, after)
-	reopened := open_parent(base, path, &leaf)
+	reopened := open_parent(base, path, &leaf, private_chain)
 	if reopened < 0 {
 		complete = false
 	} else {
@@ -84,11 +88,14 @@ read_input :: proc(base: posix.FD, path: string, limit: int, private: bool,
 	}
 	closed := posix.close(fd)
 	open = false
-	if !complete || closed != .OK {
+	parent_closed := posix.close(dir)
+	dir_open = false
+	if !complete || closed != .OK || parent_closed != .OK {
 		mem.zero_explicit(raw_data(bytes), len(bytes))
 		delete(bytes, allocator)
 		return nil, false
 	}
+	if identity != nil {identity^ = before}
 	return bytes, true
 }
 

@@ -84,8 +84,8 @@ pinned_host :: proc(host: string) -> string {
 }
 
 @(private)
-directory_live :: proc(env: ^Env, dir: posix.FD) -> bool {
-	now := intent_dir(env, false)
+directory_live :: proc(env: ^Env, dir: posix.FD, tracker := false) -> bool {
+	now := intent_dir(env, false, tracker)
 	if now < 0 {return false}
 	old, ok := owner_of(dir)
 	current, found := owner_of(now)
@@ -295,6 +295,18 @@ apply :: proc(env: ^Env, m: ^Mutation, id: Intent_ID, supplied: Digest,
 	defer transport.response_destroy(&response)
 	if !launch_live(&launch) {return receipt(.Outcome_Unknown)}
 
+	state, provider_id := effect_response(&response, fault, m.effect, w.policy.subject, secret.expose(s.lease.access), a)
+	if state == .Outcome_Unknown || !launch_live(&launch) {return receipt(.Outcome_Unknown)}
+	if state != .Completed {provider_id = ""}
+	if !store_receipt(dir, &key, &saved, state, provider_id) {return receipt(.Outcome_Unknown)}
+	effect_cut(env, "after_receipt")
+	if !launch_live(&launch) {return receipt(.Outcome_Unknown)}
+	return receipt(state, provider_id)
+}
+
+@(private)
+effect_response :: proc(response: ^transport.Response, fault: transport.Failure, effect_value: Effect,
+                        subject, token: string, a: mem.Allocator) -> (Effect_Result, string) {
 	state := Effect_Result.Outcome_Unknown
 	provider_id := ""
 	if fault.code != .None {
@@ -310,23 +322,18 @@ apply :: proc(env: ^Env, m: ^Mutation, id: Intent_ID, supplied: Digest,
 		items, cursor, decoded := wire.envelope(response.body, a)
 		if decoded && cursor == "" && len(items) == 1 {
 			matches := false
-			switch effect in m.effect {
+			switch effect in effect_value {
 			case writer.Change:
 				if obj, object := items[0].(json.Object); object {
-					provider_id, matches = writer.receipt_id(effect, obj, w.policy.subject)
+					provider_id, matches = writer.receipt_id(effect, obj, subject)
 				}
 			case admin.Group_Removal:
-				provider_id, matches = admin.confirmed_id(effect, items[0], w.policy.subject)
+				provider_id, matches = admin.confirmed_id(effect, items[0], subject)
 			}
-			if matches && !strings.contains(provider_id, secret.expose(s.lease.access)) {state = .Completed}
+			if matches && !strings.contains(provider_id, token) {state = .Completed}
 		}
 	}
-	if state == .Outcome_Unknown || !launch_live(&launch) {return receipt(.Outcome_Unknown)}
-	if state != .Completed {provider_id = ""}
-	if !store_receipt(dir, &key, &saved, state, provider_id) {return receipt(.Outcome_Unknown)}
-	effect_cut(env, "after_receipt")
-	if !launch_live(&launch) {return receipt(.Outcome_Unknown)}
-	return receipt(state, provider_id)
+	return state, provider_id
 }
 
 Status_Request :: struct {

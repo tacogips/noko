@@ -104,10 +104,12 @@ Row_Proc :: proc(rawptr, json.Object, string) -> bool
 // unless the caller explicitly requested a single tasks page with a cursor.
 @(private)
 read_rows :: proc(env: ^Env, b: ^Binding, r: reader.Request, visit: Row_Proc, ctx: rawptr,
-                  allocator: mem.Allocator) -> (string, bool) {
+                  allocator: mem.Allocator, tracker := false) -> (string, bool) {
+	if tracker && (r.op != .Tasks_List || r.target.kind != .Folder || r.page_size != 0 || r.cursor != "") {return "", false}
 	if !reader.valid(r) || r.op == .Attachments_Download || visit == nil {return "", false}
 	right, allowed := right_for(&b.policy, r.op, r.target)
 	if !allowed || r.page_size > right.max_items {return "", false}
+	if tracker {right.max_bytes = min(right.max_bytes, TRACKER_MAX_RESULT)}
 	s: Session
 	if !session_open(&s, env, b) {return "", false}
 	defer session_close(&s)
@@ -132,10 +134,16 @@ read_rows :: proc(env: ^Env, b: ^Binding, r: reader.Request, visit: Row_Proc, ct
 		context.temp_allocator = a
 		size := 0
 		if r.op == .Tasks_List {
-			size = r.page_size if r.page_size > 0 else min(100, right.max_items - total)
+			size = 100 if tracker else r.page_size if r.page_size > 0 else min(100, right.max_items - total)
 			if size == 0 {return "", false}
 		}
 		path, params, body, formed := reader.build(r, cursor, size, a)
+		if tracker && formed {
+			fields :: "&fields=%5B%22description%22%2C%22parentIds%22%2C%22customStatusId%22%5D"
+			query, joined := strings.concatenate({params, fields}, a)
+			if joined != nil {return "", false}
+			params = query
+		}
 		request, ready := request(&s, .Get, path, params, body, right.max_bytes - int(pager.bytes))
 		if !formed || !ready || !session_live(&s) || request.limits.body == 0 {return "", false}
 		reply, fault := transport.perform(&s.client, request)

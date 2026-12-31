@@ -596,6 +596,9 @@ darwin_now_ms :: proc(ctx: rawptr) -> u64 { return host_now_ms(ctx) }
 
 darwin_cancelled :: proc(ctx: rawptr) -> bool { return host_cancelled(ctx) }
 
+// The transport deadline guard may poll this from its own thread.
+darwin_signal_requested :: proc "contextless" () -> bool {return intrinsics.atomic_load(&g_signalled) != 0}
+
 darwin_wait :: proc(ctx: rawptr, ms: u64) { host_wait(ctx, ms) }
 
 // One authorized dispatch, decoupled from any concrete bridge: the

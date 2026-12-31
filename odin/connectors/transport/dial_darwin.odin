@@ -217,5 +217,6 @@ dial :: proc(user: rawptr, t: ^http.Target, l: http.Limits) -> (http.Conn, http.
 	// The head budget runs from here.
 	conn.start = now_ns()
 	conn.set_deadline(conn.user, conn.start.? + i64(l.request))
+	if ctx.before_send.allowed != nil {conn = gate_first_write(ctx, conn)}
 	return conn, .None, phase
 }

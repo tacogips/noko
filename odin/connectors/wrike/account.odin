@@ -105,7 +105,7 @@ decode_policy :: proc(source: string, owner: Root_Identity, allocator: mem.Alloc
 		k, target_id := wire.member(target, "kind"), wire.member(target, "id")
 		kind := kind_of(k)
 		if !is_object || !typed || len(target) != 2 || spec.get(id).role != p.role ||
-		   !spec.valid_target(id, kind) || !spec.identifier(target_id) ||
+		   (!spec.valid_target(id, kind) && !(id == .Tasks_Update && kind == .Folder)) || !spec.identifier(target_id) ||
 		   kind == .Account && target_id != p.subject ||
 		   operation < previous_op ||
 		   operation == previous_op && (k < previous_kind || k == previous_kind && target_id <= previous_target) {
