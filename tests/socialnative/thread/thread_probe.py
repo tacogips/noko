@@ -207,7 +207,7 @@ def main():
         root = Path(name)
         ca, key = root / "fixture.pem", root / "fixture.key"
         subprocess.run([
-            "openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+            "openssl", "req", "-x509", "-newkey", "rsa:2048",
             "-nodes", "-days", "1", "-subj", "/CN=threads-fixture",
             "-addext", "subjectAltName=DNS:graph.threads.com", "-keyout", key, "-out", ca,
         ], check=True, capture_output=True, timeout=20)

@@ -49,7 +49,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         for key, text in headers.items():
             self.send_header(key, text)
-        self.send_header("Content-Length", str(len(body)))
+        if code == 204:
+            assert not body
+        else:
+            self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
