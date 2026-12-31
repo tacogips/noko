@@ -128,6 +128,7 @@ class Installer:
 
     def capture(self, argv, env, workspace, seconds):
         deadline = time.monotonic() + seconds
+        ended = None
         proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, cwd=workspace, env=env, process_group=0)
         output = bytearray()
@@ -160,17 +161,41 @@ class Installer:
                 raise subprocess.SubprocessError
             return bytes(output)
         finally:
-            # Keep the leader unreaped until its group receives the signal.
-            # A tool can exit while one of its descendants still has scratch.
             try:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                finally:
-                    proc.wait()
+                self.reap_group(proc, ended)
             finally:
                 proc.stdout.close()
+
+    @staticmethod
+    def reap_group(proc, ended):
+        # Keep the leader waitable until the last destructive signal. A tool
+        # can exit even when a descendant still has the private workspace.
+        try:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                # Darwin returns EPERM for a group containing only its zombie
+                # leader. Accept that case only for an observed exit, and only
+                # after establishing that no members remain below.
+                if ended is None or ended.si_pid != proc.pid:
+                    proc.kill()
+                    raise
+        finally:
+            proc.wait(timeout=5)
+        # The numeric ID can now be reused. Only probe it, never signal it.
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                os.killpg(proc.pid, 0)
+            except ProcessLookupError:
+                return
+            except PermissionError:
+                pass
+            if time.monotonic() >= deadline:
+                raise subprocess.SubprocessError("developer tool group did not drain")
+            time.sleep(0.02)
 
     def developer_tools(self, handles, env, workspace):
         fs = self.fs
