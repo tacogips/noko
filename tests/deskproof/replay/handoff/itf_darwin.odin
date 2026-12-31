@@ -9,6 +9,8 @@ import "core:mem"
 import "core:os"
 import "core:reflect"
 import "core:strconv"
+import "core:sys/posix"
+import link "../../transport/link"
 
 @(private)
 object :: proc(s: Site, name: string, v: json.Value, keys: int) -> (json.Object, bool) {
@@ -300,7 +302,7 @@ decode_row :: proc(s: Site, v: json.Value, schema: Schema) -> (decoded: Row, suc
 }
 
 @(private)
-decode_trace :: proc(s: Site, data: []byte, allocator: mem.Allocator, historical_source := "", historical_status := "", start_out: ^Start = nil) -> (decoded: []Row, success: bool) {
+decode_trace :: proc(s: Site, data: []byte, allocator: mem.Allocator, historical_source := "", historical_status := "", start_out: ^Start = nil, bound: link.Start = {}, bound_schema: link.Schema = {}) -> (decoded: []Row, success: bool) {
 	if bytes.index_byte(data, 0) >= 0 {return nil, fail(s, "JSON", "no NUL bytes", "NUL byte")}
 	value, err := json.parse(data, .JSON, true, allocator)
 	if err != .None {return nil, fail(s, "JSON", json.Error.None, err)}
@@ -321,6 +323,9 @@ decode_trace :: proc(s: Site, data: []byte, allocator: mem.Allocator, historical
 	   !same(s, "#meta.status", historical_status if historical else "ok", string(status)) {return nil, false}
 	vars := member(s, o, "vars", json.Array) or_return
 	schema := trace_schema(s, vars, historical) or_return
+	if bound_schema != {} && !same(s, "vars.schema", bound_schema, link.Schema(int(schema)+1)) {
+		return nil, false
+	}
 	items := member(s, o, "states", json.Array) or_return
 	if len(items) == 0 {return nil, fail(s, "states.length", "at least one state", 0)}
 	rows, allocation := make([]Row, len(items), allocator)
@@ -328,7 +333,7 @@ decode_trace :: proc(s: Site, data: []byte, allocator: mem.Allocator, historical
 	owned := false
 	defer if !owned {delete(rows, allocator)}
 	rows[0] = decode_row(s, items[0], schema) or_return
-	start := trace_start(s, rows[0].event, schema) or_return
+	start := trace_start(s, rows[0].event, schema, bound) or_return
 	for item, i in items {
 		at := Site{s.path, i}
 		if i != 0 {rows[i] = decode_row(at, item, schema) or_return}
@@ -369,13 +374,20 @@ trace_schema :: proc(s: Site, vars: json.Array, historical: bool) -> (Schema, bo
 }
 
 @(private)
-trace_start :: proc(s: Site, event: Event, schema: Schema) -> (Start, bool) {
-	if schema == .Legacy || event.arg == "" {return {}, true}
+trace_start :: proc(s: Site, event: Event, schema: Schema, bound: link.Start = {}) -> (Start, bool) {
+	if schema == .Legacy || event.arg == "" {
+		return {}, same(s, "init.start", true, bound == {} || bound == .Init)
+	}
 	if event.arg != "physical" || (event.key != 0 && event.key != SERIAL_MAX - 1) {
 		return {}, fail(s, "init.operands", "physical start with a legal serial preimage", event)
 	}
 	start := Start{physical = true, serial_before = event.key}
-	if filepath.base(s.path) == "physical_independent_ticket_run.itf.json" {
+	if bound != {} {
+		valid := bound == .Serial && event.key == SERIAL_MAX-1 ||
+			(bound == .Physical || bound == .Independent) && event.key == 0
+		if !valid {return {}, fail(s, "init.start", bound, event)}
+	}
+	if bound == .Independent || bound == {} && filepath.base(s.path) == "physical_independent_ticket_run.itf.json" {
 		if event.key != 0 {return {}, fail(s, "init.serial", u64(0), event.key)}
 		start.hub_before = 6
 	}
@@ -456,5 +468,114 @@ read_trace :: proc(s: Site, f: ^os.File, allocator: mem.Allocator) -> ([]byte, b
 	n, err = os.read(f, extra[:])
 	if n != 0 || err != .EOF {return nil, fail(s, "trace.end", "end of file", err)}
 	owned = true
+	return data, true
+}
+
+@(private)
+FROZEN_PHYSICAL :: #load("../../regressions/handoff/physicalInit/prefix.itf.json.baseline")
+@(private)
+FROZEN_SERIAL :: #load("../../regressions/handoff/physicalSerialInit/prefix.itf.json.baseline")
+
+@(private)
+validate_frozen_bound :: proc(path: string, data: []byte, allocator: mem.Allocator, source, status: string) -> bool {
+	s := Site{path, 0}
+	id, err := link.launch_identity()
+	if err != .None || id.schema != .Frozen_Handoff || status != "violation" ||
+	   !(id.start == .Physical || id.start == .Serial) {
+		return fail(s, "historical.identity", "frozen physical violation", id)
+	}
+	rows := decode_trace(s, data, allocator, source, status, bound = id.start, bound_schema = id.schema) or_return
+	defer delete(rows, allocator)
+	baseline := FROZEN_PHYSICAL if id.start == .Physical else FROZEN_SERIAL
+	return compare_frozen_word(s, rows, baseline, id.start, allocator)
+}
+
+@(private)
+compare_frozen_word :: proc(s: Site, rows: []Row, baseline: []byte, start: link.Start, allocator: mem.Allocator) -> bool {
+	value, err := json.parse(baseline, .JSON, true, allocator)
+	if err != nil {return fail(s, "historical.baseline", json.Error(nil), err)}
+	defer json.destroy_value(value, allocator)
+	obj := object(s, "historical.baseline", value, 3) or_return
+	meta := object(s, "historical.baseline.#meta", obj["#meta"], 6) or_return
+	source := member(s, meta, "source", json.String) or_return
+	status := member(s, meta, "status", json.String) or_return
+	frozen := decode_trace(s, baseline, allocator, source, status, bound = start, bound_schema = .Frozen_Handoff) or_return
+	defer delete(frozen, allocator)
+	if !same(s, "historical.rows", len(frozen), len(rows)) {return false}
+	for row, i in rows {
+		at := Site{s.path, i}
+		if !compare_event(at, "historical.last", frozen[i].event, row.event) ||
+		   !compare_projection(at, "historical.s", frozen[i].after, row.after) ||
+		   !same(at, "historical.dispatched", frozen[i].dispatched, row.dispatched) {return false}
+		agrees := row.after.childResult == .None ||
+			(row.after.physical && row.after.childResult == row.after.childFailure)
+		if !same(at, "historical.child_result_agreement", i < 11, agrees) {return false}
+	}
+	fmt.printfln("handoff historical negative start=%v step=11 field=s.childResult expected=AdmissionInterrupted actual=Indeterminate",
+		start)
+	return true
+}
+
+@(private)
+read_bound_trace :: proc(s: Site, allocator: mem.Allocator) -> ([]byte, bool) {
+	path: [posix.PATH_MAX]u8
+	if len(s.path) < 2 || len(s.path) >= len(path) || s.path[0] != '/' ||
+	   bytes.index_byte(transmute([]u8)s.path, 0) >= 0 {
+		return nil, fail(s, "trace.path", "absolute bounded path", s.path)
+	}
+	copy(path[:], s.path)
+	fd := posix.open(cstring(raw_data(path[:])), {.NOFOLLOW, .CLOEXEC, .NONBLOCK}, {})
+	if fd < 0 {return nil, fail(s, "trace.open", "private pinned ITF", posix.errno())}
+	before: posix.stat_t
+	checked := posix.fstat(fd, &before) == .OK &&
+		posix.S_ISREG(before.st_mode) && transmute(u16)before.st_mode & 0o7777 == 0o400 &&
+		before.st_nlink == 1 && before.st_uid == posix.geteuid() &&
+		before.st_size > 0 && before.st_size < posix.off_t(max(int))
+	data: []byte
+	if checked {
+		data, checked = read_pinned_trace(s, fd, before, allocator)
+	}
+	named: posix.stat_t
+	bound := posix.lstat(cstring(raw_data(path[:])), &named) == .OK && named.st_dev == before.st_dev &&
+		named.st_ino == before.st_ino && named.st_mode == before.st_mode &&
+		named.st_size == before.st_size && named.st_uid == before.st_uid && named.st_nlink == before.st_nlink &&
+		named.st_mtim == before.st_mtim && named.st_ctim == before.st_ctim
+	closed := posix.close(fd)
+	if !checked || !bound || closed != .OK {
+		delete(data, allocator)
+		return nil, fail(s, "trace.pin", "complete read from stable private file", closed)
+	}
+	return data, true
+}
+
+@(private)
+read_pinned_trace :: proc(s: Site, fd: posix.FD, before: posix.stat_t, allocator: mem.Allocator) -> ([]byte, bool) {
+	now, clock_err := link.now_ms()
+	if clock_err != .None {return nil, fail(s, "trace.clock", link.Error.None, clock_err)}
+	end, end_err := link.ordinary_end(now, max(u64))
+	if end_err != .None {return nil, fail(s, "trace.deadline", link.Error.None, end_err)}
+	data, err := make([]byte, int(before.st_size), allocator)
+	if err != nil {return nil, fail(s, "trace.allocate", nil, err)}
+	published := false
+	defer if !published {delete(data, allocator)}
+	at := 0
+	for at < len(data) {
+		now, clock_err = link.now_ms()
+		if clock_err != .None || now >= end {return nil, fail(s, "trace.deadline", end, now)}
+		n := posix.read(fd, raw_data(data[at:]), uint(len(data))-uint(at))
+		if n < 0 && posix.errno() == .EINTR {continue}
+		if n <= 0 {return nil, fail(s, "trace.read", len(data), at)}
+		at += int(n)
+	}
+	extra: u8
+	for {
+		now, clock_err = link.now_ms()
+		if clock_err != .None || now >= end {return nil, fail(s, "trace.end.deadline", end, now)}
+		n := posix.read(fd, &extra, 1)
+		if n < 0 && posix.errno() == .EINTR {continue}
+		if n != 0 {return nil, fail(s, "trace.end", "EOF", n)}
+		break
+	}
+	published = true
 	return data, true
 }

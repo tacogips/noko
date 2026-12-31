@@ -5,6 +5,8 @@ import "core:mem"
 import "core:mem/virtual"
 import "core:os"
 import "core:sys/posix"
+import "core:strings"
+import link "../../transport/link"
 import app "../../../../odin/appmodel"
 import owner "../../../../odin/appservice"
 import jobs "../../../../odin/desktopjobs"
@@ -22,6 +24,17 @@ check_trace :: proc(path: string, allocator: mem.Allocator) -> bool {
 	}
 	defer virtual.arena_destroy(&scratch)
 	context.temp_allocator = virtual.arena_allocator(&scratch)
+	// Direct controls use no launch descriptor. A present malformed
+	// descriptor must fail closed rather than select the standalone path.
+	bound := posix.fcntl(link.RECORD_FD, .GETFD) >= 0
+	if !bound && posix.errno() != .EBADF {return fail(s, "launch.descriptor", "absent or sealed", posix.errno())}
+	if bound {
+		data, read_ok := read_bound_trace(s, allocator)
+		defer delete(data, allocator)
+		checked := read_ok && replay_bound(s, data, allocator)
+		closed := same(s, "launch.record.close", posix.result.OK, posix.close(link.RECORD_FD))
+		return checked && closed
+	}
 	file, err := os.open(path)
 	if err != nil {return fail(s, "trace.open", "readable ITF", err)}
 	data, read_ok := read_trace(s, file, allocator)
@@ -67,8 +80,13 @@ replay :: proc(path: string, rows: []Row, allocator: mem.Allocator, start := Sta
 			s.step = i
 			// Deliberately pass only the action operands to production.
 			// Observed results and advertised post-state remain comparison data.
-			if !dispatch(s, &f, row.dispatched, stimulus(row.event), &last) ||
-			   !compare_event(s, "last", row.event, last) {
+			if i == 0 && start.physical {
+				last = Event{op = .init, arg = "physical", key = start.serial_before, input = PLAN_A, result = .Idle}
+			} else if !dispatch(s, &f, row.dispatched, stimulus(row.event), &last) {
+				passed = false
+				break
+			}
+			if !compare_event(s, "last", row.event, last) {
 				passed = false
 				break
 			}
@@ -204,4 +222,164 @@ observed_binding :: proc(s: Site, f: ^Fixture, stored: Store_View, stamp: app.De
 	binding.stamp = stamp.selection_generation
 	binding.consent = f.approved || f.review.choice.mode == .None
 	return binding, true
+}
+
+@(private)
+replay_bound :: proc(s: Site, data: []u8, allocator: mem.Allocator) -> bool {
+	id, err := link.launch_identity()
+	if err != .None || id.lane != .Handoff {return fail(s, "launch.identity", link.Lane.Handoff, err)}
+	if id.schema == .Frozen_Handoff {
+		_, bind_err := link.bind(s.path, data, .Handoff, id.schema, id.start, id.rows, validate_frozen_bound)
+		if bind_err != .None {return fail(s, "launch.frozen", link.Error.None, bind_err)}
+		return true
+	}
+	start: Start
+	rows := decode_trace(s, data, allocator, start_out = &start, bound = id.start, bound_schema = id.schema) or_return
+	defer delete(rows, allocator)
+	if !same(s, "launch.rows", u64(id.rows), u64(len(rows))) {return false}
+	plan, bind_err := link.bind(s.path, data, .Handoff, id.schema, id.start, id.rows)
+	if bind_err != .None {return fail(s, "launch.bind", link.Error.None, bind_err)}
+	_, private_route, _, _, route_err := link.launch_info(&plan)
+	if route_err != .None {return fail(s, "launch.route", link.Error.None, route_err)}
+	if !private_route {return replay(s.path, rows, allocator, start)}
+	return replay_companion(s, &plan, id, rows, allocator)
+}
+
+@(private)
+replay_companion :: proc(s: Site, plan: ^link.Plan, id: link.Identity, rows: []Row, allocator: mem.Allocator) -> bool {
+	slash := strings.last_index_byte(s.path, '/')
+	if slash <= 0 {return fail(s, "launch.output", "absolute trace directory", s.path)}
+	output := s.path[:slash]
+	now, clock_error := link.now_ms()
+	if clock_error != .None {return fail(s, "launch.clock", link.Error.None, clock_error)}
+	end, deadline_error := link.ordinary_end(now, max(u64))
+	if deadline_error != .None {return fail(s, "launch.deadline", link.Error.None, deadline_error)}
+	logs: link.Diagnostic_Logs
+	fds, err := link.create_diagnostics(&logs, output, end)
+	client: link.Client
+	if err == .None {err = link.open(&client, plan, fds, allocator)}
+	cut: link.First_Cut
+	if err == .None {err = exchange_rows(s, &client, id.schema, rows, &cut)}
+	// The same absolute deadline covers close and final log collection.
+	now, clock_error = link.now_ms()
+	if clock_error == .None {end, clock_error = link.ordinary_end(now, max(u64))}
+	if err == .None {err = clock_error}
+	if err == .None {err = link.finish(&client)}
+	if err != .None {_ = link.abort(&client)}
+	report := link.finish_diagnostics(&logs, &client, id, output, end, err,
+		&cut if cut.field != "" else nil)
+	return same(s, "transport.complete", link.Error.None, report)
+}
+
+@(private)
+exchange_rows :: proc(s: Site, client: ^link.Client, schema: link.Schema, rows: []Row, first: ^link.First_Cut) -> link.Error {
+	prior: Projection
+	prior_cut: Native_Cut
+	for row, i in rows {
+		at := Site{s.path, i}
+		request_buf: [128]u8
+		request, valid := request_body(request_buf[:], row)
+		if !valid {first^ = {row = u32(i), field = "request.operands"}; return .Frame}
+		now, err := link.now_ms()
+		if err != .None {return err}
+		end, er := link.ordinary_end(now, max(u64))
+		if er != .None {return er}
+		body: []u8
+		// This fixture issues only the short, bracketed 3,000 ms worker
+		// deadline. The ordinary budget covers its natural expiry.
+		body, err = link.exchange(client, u32(i), request, end)
+		if err != .None {
+			first^ = {row = u32(i), field = "transport.exchange"}
+			if err == .Remote {
+				c := link.Cursor{data = body}
+				_ = link.take(&c, 36)
+				remote_cut := link.get_be(&c, u16)
+				fields := [?]string{"", "fixture", "spawn", "store", "sync", "ack", "child", "action"}
+				if remote_cut == 0 || int(remote_cut) >= len(fields) {return .Frame}
+				first.field = fields[remote_cut]
+				first.remoteError = link.get_i64(&c)
+				_ = link.get_be(&c, u32)
+				if !link.exact(&c) {return .Frame}
+			}
+			return err
+		}
+		actual: Projection
+		raw: Native_Cut
+		if !decode_reply(at, body, &prior if i != 0 else nil, row, &raw, &actual, schema) ||
+		   !check_native_cut(at, row, actual, &raw, prior_cut) {
+			first^ = {row = u32(i), field = "transport.observation"}
+			return .Frame
+		}
+		prior, prior_cut = actual, raw
+		if err = link.checkpoint(client); err != .None {return err}
+	}
+	return .None
+}
+
+@(private)
+check_native_cut :: proc(s: Site, row: Row, actual: Projection, raw: ^Native_Cut, previous: Native_Cut) -> bool {
+	if !same(s, "native.named", actual.disk, raw.named) ||
+	   !same(s, "native.saved", actual.durable, raw.saved) ||
+	   !same(s, "native.named.present", true, raw.named_image != {}) ||
+	   !same(s, "native.saved.present", true, raw.saved_image != {}) {
+		return false
+	}
+	if !same(s, "native.named.digest", link.digest(raw.named_bytes[:]), raw.named_image) ||
+	   !same(s, "native.saved.digest", link.digest(raw.saved_bytes[:]), raw.saved_image) ||
+	   !check_slot_bytes(s, raw.named_bytes[:], raw.named) ||
+	   !check_slot_bytes(s, raw.saved_bytes[:], raw.saved) ||
+	   !same(s, "native.sync.total", raw.sync_count, previous.sync_count+raw.new_syncs) ||
+	   !same(s, "native.ack.total", raw.ack_count, previous.ack_count+raw.new_acks) {return false}
+	if !row.dispatched {
+		unchanged := previous
+		unchanged.new_syncs, unchanged.new_acks = 0, 0
+		unchanged.syncs, unchanged.acks = {}, {}
+		return same(s, "native.stutter", unchanged, raw^)
+	}
+	#partial switch row.event.op {
+	case .spawn:
+		if actual.phase == .Active {
+			return same(s, "native.spawn.identity", true, raw.pid > 1 && raw.birth != 0 &&
+				raw.ticket == actual.ticket && raw.generation == actual.generation) &&
+				same(s, "native.spawn.deadline", true, raw.before != 0 &&
+					raw.before <= raw.after && raw.after < raw.deadline)
+		}
+	case .frame:
+		if row.event.result == .Prepared || row.event.result == .Confirmed {
+			return same(s, "native.frame.syncs", u32(1), raw.new_syncs) &&
+				same(s, "native.frame.stage", u16(1), raw.syncs[0].stage) &&
+				same(s, "native.frame.unsent", u32(0), raw.new_acks)
+		}
+	case .persist:
+		if row.event.arg == "broken" {
+			return same(s, "native.persist.failed", true, raw.failed) &&
+				same(s, "native.persist.channel_closed", true, raw.channel_closed) &&
+				same(s, "native.persist.saved_predecessor", previous.saved_image, raw.saved_image) &&
+				same(s, "native.persist.no_ack", u32(0), raw.new_acks) &&
+				same(s, "native.persist.restored", raw.fault_installed, raw.fault_restored)
+		}
+	case .enterKey:
+		return same(s, "native.key.lock", row.event.result == .Locked, raw.store_locked)
+	case .childFailure:
+		c := raw.callback
+		return same(s, "native.callback.complete", true, raw.child_exited && c[1] == 1 && c[2] != 0 &&
+			c[3] >= c[2] && c[4] == 0 && c[5] == raw.pid && c[6] == raw.birth &&
+			c[7] == raw.ticket && c[8] == raw.generation && c[9] == raw.deadline)
+	}
+	return true
+}
+
+@(private)
+check_slot_bytes :: proc(s: Site, image: []byte, phase: Disk) -> bool {
+	if len(image) != size_of(wh.Desktop_Slot_Record) {
+		return fail(s, "native.record.size", size_of(wh.Desktop_Slot_Record), len(image))
+	}
+	record: wh.Desktop_Slot_Record
+	copy((cast(^[size_of(record)]u8)&record)[:], image)
+	return same(s, "native.record.magic", wh.DESKTOP_MAGIC, record.magic) &&
+		same(s, "native.record.version", wh.DESKTOP_VERSION, record.version) &&
+		same(s, "native.record.phase", int(phase)+int(wh.Desktop_Slot_Phase.Idle), int(record.phase)) &&
+		same(s, "native.record.slot", true, record.slot < wh.DESKTOP_SLOTS) &&
+		same(s, "native.record.lifetime", true, record.lifetime.inode != 0) &&
+		same(s, "native.record.seal", link.digest(image[:offset_of(wh.Desktop_Slot_Record, checksum)]), record.checksum)
 }
