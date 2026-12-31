@@ -13,7 +13,7 @@ saved_preview :: proc(host: ^Host, cmd: spec.Command, coordinate: fx.Digest,
 	defer call_close(&call)
 	if coordinate == {} || !call_open(&call, host, cmd, allocator) {return 2, {category = .Denied}}
 	if cmd.mode == .Get {return 0, {category = .Complete}}
-	if cmd.mode != .Plan {return 2, {category = .Denied}}
+	if cmd.mode != .Plan || !journal_ready(&call) {return 2, {category = .Denied}}
 	return effect(&call, coordinate, {}, out, allocator)
 }
 
@@ -40,7 +40,7 @@ saved_bind :: proc(host: ^Host, cmd: spec.Command, coordinate: fx.Digest,
 		return commitment({"noko.youtube.saved-read.v1", string(coordinate[:]), string(access.owner[:]),
 			string(access.rights[:]), string(access.generation[:]), string(payload[:])}), true
 	}
-	if cmd.mode != .Apply {return {}, false}
+	if cmd.mode != .Apply || !journal_ready(&call) {return {}, false}
 	approval, record, loaded := load_approval(&call)
 	if !loaded {return {}, false}
 	arena: mem.Dynamic_Arena
@@ -70,6 +70,6 @@ saved_run :: proc(host: ^Host, cmd: spec.Command, coordinate, launch: fx.Digest,
 	if cmd.mode == .Get {return run(host, cmd, out, allocator)}
 	call: Call
 	defer call_close(&call)
-	if cmd.mode != .Apply || !call_open(&call, host, cmd, allocator) {return 2, {category = .Denied}}
+	if cmd.mode != .Apply || !call_open(&call, host, cmd, allocator) || !journal_ready(&call) {return 2, {category = .Denied}}
 	return effect(&call, coordinate, launch, out, allocator)
 }

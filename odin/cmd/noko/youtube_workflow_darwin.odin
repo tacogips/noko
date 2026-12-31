@@ -118,7 +118,7 @@ youtube_workflow_run :: proc(dispatch: ^rh.Native_Dispatch, out: []byte, allocat
 	code, result := youtube.saved_run(&local.host, command, coordinate, launch, out, allocator)
 	closed := youtube.close_local(&local)
 	if !closed || result.category == .Unknown || result.category == .Pending ||
-	   result.category == .Partial && command.mode == .Apply {return 0, .Lost}
+	   (result.category == .Partial || result.durable && code != 0) && command.mode == .Apply {return 0, .Lost}
 	if code == 0 && result.written > 0 && result.category == .Complete &&
 	   (command.mode != .Apply || result.durable) && dispatch.live(dispatch.live_ctx) {
 		return result.written, .Ok

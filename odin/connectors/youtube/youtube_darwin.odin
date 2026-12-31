@@ -18,6 +18,7 @@ Host :: struct {
 	effects: fx.Context,
 	root: posix.FD,
 	root_name: string,
+	prepare_journal: proc(^Host) -> bool,
 }
 
 Call :: struct {
@@ -157,6 +158,14 @@ call_open :: proc(call: ^Call, host: ^Host, cmd: spec.Command, allocator: mem.Al
 		generation = generation(call),
 	}
 	return true
+}
+
+@(private)
+journal_ready :: proc(call: ^Call) -> bool {
+	host := call.host
+	if host.prepare_journal != nil && !host.prepare_journal(host) {return false}
+	call.ctx.dir, call.ctx.key = host.effects.dir, host.effects.key
+	return call.ctx.dir >= 0 && call.ctx.key != nil && call.ctx.key^ != {}
 }
 
 @(private)
@@ -324,12 +333,15 @@ run :: proc(host: ^Host, cmd: spec.Command, out: []u8, allocator: mem.Allocator)
 			n, status := read(&call, 0, cmd.id, query.pairs[:query.count], out, spec.RESPONSE_BYTES, allocator)
 			return 0 if status == .Complete else 1, {category = status, written = n}
 		}
+		if !journal_ready(&call) {return 1, {category = .Unsent}}
 		return collect_file(&call, out, allocator)
 	case .Plan, .Apply:
+		if !journal_ready(&call) {return 1, {category = .Unsent}}
 		return effect(&call, {}, {}, out, allocator)
 	case .Status:
 		id: fx.Intent_ID
 		if !decode_hex(cmd.intent, id[:]) {return 2, {category = .Invalid}}
+		if !journal_ready(&call) {return 1, {category = .Unsent}}
 		code, result := fx.status(&call.ctx, call.access, id, out, allocator)
 		return render_resource(code, result, out)
 	case .Invalid: return 2, {category = .Invalid}

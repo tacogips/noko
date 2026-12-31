@@ -27,6 +27,7 @@ Local :: struct {
 	key: fx.Digest,
 	root, journal: posix.FD,
 	root_open, journal_open, store_open, oauth_open: bool,
+	journal_requested, journal_create: bool,
 	root_path: [approot.MAX_PATH]byte,
 	owner: [32]byte,
 	cancel: ^transport.Cancel,
@@ -50,16 +51,8 @@ open_local :: proc(local: ^Local, home: string, deadline: time.Tick,
 	local.store, var_status = auth.open(credentials, login)
 	if var_status != .Ok {return false}
 	local.store_open = true
-	if journal {
-		name :: cstring("youtube-intents-v1")
-		if create && posix.mkdirat(local.root, name, {.IRUSR, .IWUSR, .IXUSR}) != .OK &&
-		   posix.errno() != .EEXIST {return false}
-		local.journal = posix.openat(local.root, name, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
-		if local.journal < 0 {return false}
-		local.journal_open = true
-		if !intents.private_directory(local.journal) || !journal_key(local, create) ||
-		   create && posix.fsync(local.root) != .OK {return false}
-	}
+	local.journal_requested, local.journal_create = journal, create
+	local.journal = -1
 	local.oauth_hosts[0] = "oauth2.googleapis.com"
 	if transport.client_open(&local.oauth, {hosts = local.oauth_hosts[:]}, allocator) != .None {return false}
 	local.oauth_open = true
@@ -76,7 +69,7 @@ open_local :: proc(local: ^Local, home: string, deadline: time.Tick,
 	local.google_peer = {&local.google_env, &local.accounts.gate}
 	local.accounts.provider = google.social_provider(&local.google_peer)
 	local.host = {
-		accounts = &local.accounts, root = local.root, root_name = root_path,
+		accounts = &local.accounts, root = local.root, root_name = root_path, prepare_journal = open_local_journal,
 		effects = {user = local, dir = local.journal, key = &local.key, cancel = cancel, deadline = deadline,
 			live = local_live, wall_seconds = local_now},
 	}
@@ -91,6 +84,24 @@ close_local :: proc(local: ^Local) -> bool {
 	mem.zero_explicit(&local.key, size_of(local.key))
 	local^ = {}
 	return journal_ok && root_ok
+}
+
+@(private)
+open_local_journal :: proc(host: ^Host) -> bool {
+	local := (^Local)(host.effects.user)
+	if !local.journal_requested || !local_live(local) {return false}
+	if local.journal_open {return host.effects.dir == local.journal}
+	name :: cstring("youtube-intents-v1")
+	create := local.journal_create
+	if create && posix.mkdirat(local.root, name, {.IRUSR, .IWUSR, .IXUSR}) != .OK &&
+	   posix.errno() != .EEXIST {return false}
+	local.journal = posix.openat(local.root, name, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
+	if local.journal < 0 {return false}
+	local.journal_open = true
+	if !intents.private_directory(local.journal) || !journal_key(local, create) ||
+	   create && posix.fsync(local.root) != .OK {return false}
+	host.effects.dir = local.journal
+	return true
 }
 
 @(private)
