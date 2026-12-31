@@ -110,6 +110,7 @@ remove_one :: proc(
 		removal.changed += 1
 		return true
 	}
+	if stopping(r.stop) {return false}
 	if posix.unlinkat(posix.FD(directory), leaf, {}) != .OK {
 		if gcrm_errno()^ == ENOENT {
 			removal.changed += 1

@@ -5,6 +5,15 @@ package gcsweep_remove
 import gs ".."
 import tr "../../taskreconcile"
 
+Stop :: proc() -> bool
+
+Store_Parent :: struct {
+	device, inode: u64,
+}
+
+@(private)
+stopping :: proc(stop: Stop) -> bool {return stop != nil && stop()}
+
 // Borrowed by `run_store` for the duration of the call.
 Store_Request :: struct {
 	database, artifact_root: string, // absolute
@@ -14,6 +23,8 @@ Store_Request :: struct {
 	independent:             bool, // messages have their own policy
 	kept:                    []string,
 	now:                     tr.Instant,
+	stop:                    Stop,
+	parent:                  Maybe(Store_Parent), // automatic reservation binds the database directory
 }
 
 // Borrowed by `remove_logs` for the duration of the call.
@@ -25,6 +36,7 @@ Logs_Request :: struct {
 	limits:  gs.Limits,
 	now_ns:  i128,
 	mode:    gs.Mode,
+	stop:    Stop,
 }
 
 // Sessions of one store. A larger store is refused.
@@ -53,6 +65,12 @@ Fault_Point :: enum u8 {
 	Before_Install, // a record is written and not yet under its name
 	Before_Forget, // the directory is gone and its record is not
 	Before_Skip, // the reason for a kept directory is about to be recorded
+	Automatic_Before_Write,
+	Automatic_Before_Sync,
+	Automatic_After_Close,
+	Automatic_Before_Replace,
+	Automatic_Before_Parent_Sync,
+
 }
 
 // The reads and writes of one file that a test can script.

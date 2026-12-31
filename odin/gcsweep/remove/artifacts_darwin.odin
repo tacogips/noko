@@ -176,7 +176,8 @@ same_directory :: proc(root_fd, directory: i32, id: string) -> bool {
 // Remove everything below `directory` except, at the top level, the marker.
 // The first refusal stops the walk.
 @(private)
-empty_tree :: proc(directory: i32, device: u64, depth: int, budget: ^int, allocator: mem.Allocator) -> bool {
+empty_tree :: proc(directory: i32, device: u64, depth: int, budget: ^int, allocator: mem.Allocator, stop: Stop = nil) -> bool {
+	if stopping(stop) {return false}
 	s, stated := gsl.stat_fd(directory)
 	if !stated {return false}
 	// A sealed directory cannot lose entries.
@@ -188,6 +189,7 @@ empty_tree :: proc(directory: i32, device: u64, depth: int, budget: ^int, alloca
 	if !ok {return false}
 	for name in names {
 		if depth == 0 && name == MARKER_NAME {continue}
+		if stopping(stop) {return false}
 		entry, code := gsl.stat_at(directory, name)
 		if code != 0 || entry.dev != device || entry.uid != u32(posix.geteuid()) {return false}
 		c: gsl.Cname
@@ -201,9 +203,9 @@ empty_tree :: proc(directory: i32, device: u64, depth: int, budget: ^int, alloca
 		if depth + 1 >= MAX_ARTIFACT_DEPTH {return false}
 		child := gsl.open_checked(directory, name, entry)
 		if child < 0 {return false}
-		emptied := empty_tree(child, device, depth + 1, budget, allocator)
+		emptied := empty_tree(child, device, depth + 1, budget, allocator, stop)
 		gsl.close_fd(child)
-		if !emptied || posix.unlinkat(posix.FD(directory), leaf, {.REMOVEDIR}) != .OK {return false}
+		if !emptied || stopping(stop) || posix.unlinkat(posix.FD(directory), leaf, {.REMOVEDIR}) != .OK {return false}
 	}
 	return true
 }
@@ -213,20 +215,21 @@ empty_tree :: proc(directory: i32, device: u64, depth: int, budget: ^int, alloca
 // the default layout in the record afterwards. The name must still be the held
 // directory at each destructive step.
 @(private)
-remove_artifact :: proc(root_fd, directory: i32, device: u64, id, store_dir: string, default_layout: bool, allocator: mem.Allocator) -> bool {
+remove_artifact :: proc(root_fd, directory: i32, device: u64, id, store_dir: string, default_layout: bool, allocator: mem.Allocator, stop: Stop = nil) -> bool {
 	entry_c: gsl.Cname
 	leaf, leaf_ok := gsl.cname(&entry_c, id)
 	held, stated := gsl.stat_fd(directory)
 	if !leaf_ok || !stated {return false}
 	budget := MAX_ARTIFACT_ENTRIES
-	if !empty_tree(directory, device, 0, &budget, allocator) {return false}
+	if !empty_tree(directory, device, 0, &budget, allocator, stop) {return false}
 	if !default_layout && !publish_record(root_fd, directory, held, id, store_dir) {return false}
-	if !proceed(.Before_Marker, id) {return false}
+	if stopping(stop) || !proceed(.Before_Marker, id) {return false}
 	if !same_directory(root_fd, directory, id) {return false}
 	if owner_reason(directory, id, store_dir, default_layout, allocator) != "" {return false}
 	if !default_layout && !proves(read_record(root_fd, id, store_dir), held) {return false}
+	if stopping(stop) {return false}
 	if posix.unlinkat(posix.FD(directory), MARKER_NAME, {}) != .OK && gcrm_errno()^ != ENOENT {return false}
-	if !proceed(.Before_Rmdir, id) {return false}
+	if stopping(stop) || !proceed(.Before_Rmdir, id) {return false}
 	if !same_directory(root_fd, directory, id) {return false}
 	if posix.unlinkat(posix.FD(root_fd), leaf, {.REMOVEDIR}) != .OK {return false}
 	return default_layout || forget_record(root_fd, id, store_dir)
@@ -234,12 +237,12 @@ remove_artifact :: proc(root_fd, directory: i32, device: u64, id, store_dir: str
 
 // Finish a `Recorded` entry. REMOVEDIR refuses a directory that holds anything.
 @(private)
-remove_recorded :: proc(root_fd, directory: i32, id, store_dir: string) -> bool {
+remove_recorded :: proc(root_fd, directory: i32, id, store_dir: string, stop: Stop = nil) -> bool {
 	c: gsl.Cname
 	leaf, leaf_ok := gsl.cname(&c, id)
 	held, stated := gsl.stat_fd(directory)
 	if !leaf_ok || !stated {return false}
-	if !proceed(.Before_Rmdir, id) {return false}
+	if stopping(stop) || !proceed(.Before_Rmdir, id) {return false}
 	if !proves(read_record(root_fd, id, store_dir), held) || !same_directory(root_fd, directory, id) {return false}
 	if posix.unlinkat(posix.FD(root_fd), leaf, {.REMOVEDIR}) != .OK {return false}
 	return forget_record(root_fd, id, store_dir)

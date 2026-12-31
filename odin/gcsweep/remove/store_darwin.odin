@@ -110,7 +110,8 @@ clean_artifact :: proc(p: ^Pass, id: string, allocator: mem.Allocator) -> Cleanu
 	case .Owned, .Recorded:
 	}
 	defer gsl.close_fd(directory)
-	removed := remove_recorded(root, directory, id, p.store_dir) if kind == .Recorded else remove_artifact(root, directory, device, id, p.store_dir, p.r.default_layout, allocator)
+	removed := remove_recorded(root, directory, id, p.store_dir, p.r.stop) if kind == .Recorded else
+	           remove_artifact(root, directory, device, id, p.store_dir, p.r.default_layout, allocator, p.r.stop)
 	if !removed {
 		return .Incomplete if record_skipped(p, id, p.r.artifact_root, INCOMPLETE) else .Unreported
 	}
@@ -216,6 +217,7 @@ resume_pending :: proc(p: ^Pass) -> (attempted: int, ok: bool) {
 	defer pending_end(&walk)
 	alloc := virtual.arena_allocator(p.family)
 	for attempted < gs.FAMILY_WORK_LIMIT {
+		if stopping(p.r.stop) {return attempted, false}
 		id, more := pending_next(p, &walk) or_return
 		if !more {break}
 		if !sc.session_id_ok(id) {continue}
@@ -231,6 +233,7 @@ resume_pending :: proc(p: ^Pass) -> (attempted: int, ok: bool) {
 		if stored != 0 {continue}
 		switch clean_artifact(p, id, alloc) {
 		case .Clean:
+			if stopping(p.r.stop) {return attempted, false}
 			finish_tombstone(p, id) or_return
 			attempted += 1
 		case .Incomplete: attempted += 1
@@ -267,6 +270,7 @@ pending_attempts :: proc(p: ^Pass) -> (attempted: int, ok: bool) {
 	pending_begin(p, &walk) or_return
 	defer pending_end(&walk)
 	for attempted < gs.FAMILY_WORK_LIMIT {
+		if stopping(p.r.stop) {return attempted, false}
 		id, more := pending_next(p, &walk) or_return
 		if !more {break}
 		if !sc.session_id_ok(id) {continue}
@@ -406,7 +410,7 @@ delete_family :: proc(p: ^Pass, planned: []gs.Session, rules: gs.Family_Rules, r
 	locks, lock_state := lock_family(p.w.directory, ids, alloc)
 	if lock_state != .Held {return {}, .Locked}
 	defer unlock_family(&locks)
-	if !proceed(.Before_Begin, ids[0]) {return {}, .Stopped}
+	if stopping(p.r.stop) || !proceed(.Before_Begin, ids[0]) {return {}, .Stopped}
 
 	db := &p.w.db
 	db.code = 0
@@ -452,6 +456,7 @@ delete_family :: proc(p: ^Pass, planned: []gs.Session, rules: gs.Family_Rules, r
 		open = false
 		return {}, .Stopped
 	}
+	if stopping(p.r.stop) {return {}, .Stopped}
 	// A deferred constraint fails here and the transaction stays open.
 	if !run(db, "COMMIT") {return {}, .Changed if veto(db) else .Failed}
 	open = false
@@ -467,15 +472,23 @@ delete_family :: proc(p: ^Pass, planned: []gs.Session, rules: gs.Family_Rules, r
 			if s.orphan {removed.orphans += 1}
 		}
 	}
-	if !proceed(.After_Commit, ids[0]) {
+	if stopping(p.r.stop) || !proceed(.After_Commit, ids[0]) {
 		p.stopped = true
 		return removed, .Committed
 	}
 	if rules.kind == .Results {
 		for id in ids {
+			if stopping(p.r.stop) {
+				p.stopped = true
+				return removed, .Committed
+			}
 			// A directory that cannot go now stays pending.
 			switch clean_artifact(p, id, alloc) {
 			case .Clean:
+				if stopping(p.r.stop) {
+					p.stopped = true
+					return removed, .Committed
+				}
 				if !finish_tombstone(p, id) {return removed, .Committed}
 			case .Incomplete, .Kept:
 			case .Unreported:
@@ -765,6 +778,9 @@ store_pass :: proc(p: ^Pass) -> gs.Store_State {
 	euid := u32(posix.geteuid())
 	dir, dir_ok := gsl.stat_fd(w.directory)
 	if !dir_ok {return .Unsupported}
+	if expected, bound := r.parent.?; bound && (expected.device != dir.dev || expected.inode != dir.ino) {
+		return .Unsupported
+	}
 	file, code := gsl.stat_at(w.directory, leaf)
 	if code == ENOENT {return .Absent}
 	if dir.uid != euid || dir.mode & 0o077 != 0 {return .Unsupported}
@@ -838,7 +854,7 @@ store_pass :: proc(p: ^Pass) -> gs.Store_State {
 		state := category(p, .Messages, gs.FAMILY_WORK_LIMIT)
 		if state != .Done {return state}
 	}
-	if apply && !reclaim(p, file.size, results) {return .Failed}
+	if apply && (stopping(r.stop) || !reclaim(p, file.size, results)) {return .Failed}
 	pending, listed := list_pending(p)
 	if !listed {return .Failed}
 	if results {p.out.results.pending = pending}
@@ -869,6 +885,9 @@ run_store :: proc(r: Store_Request, allocator: mem.Allocator) -> (out: gs.Store_
 	p.skipped.allocator = p.scratch
 	p.retired.allocator = p.scratch
 	state := store_pass(&p)
+	if r.stop != nil && state != .Done && .Tombstones in p.schema.tables {
+		if pending, counted := list_pending(&p); counted {out.results.pending = pending}
+	}
 	// What was committed before a failure is reported.
 	families, families_ok := publish_families(&p, p.results_listed[:])
 	messages, messages_ok := publish_families(&p, p.messages_listed[:])
