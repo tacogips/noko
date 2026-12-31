@@ -107,7 +107,8 @@ approval_terminal2_rejects_wrong_framing_completion_and_inactive_values :: proc(
 		terminal2_test_reject(t, wire[:n])
 		wire[i] ~= 1
 	}
-	for &length in ([6][4]u8{{}, {0, 0, 0, 104}, {0, 0, 0, 105}, {0, 0, 4, 149}, {0, 0, 11, 205}, {255, 255, 255, 255}}) {
+	lengths := [6][4]u8{{}, {0, 0, 0, 104}, {0, 0, 0, 105}, {0, 0, 4, 149}, {0, 0, 11, 205}, {255, 255, 255, 255}}
+	for &length in lengths {
 		copy(wire[8:12], length[:])
 		terminal2_test_reject(t, wire[:n])
 	}
