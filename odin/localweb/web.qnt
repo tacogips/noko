@@ -27,6 +27,8 @@ module web {
     accumulated: int,
     elapsed: int,
     inventory: str,
+    mounted: bool,
+    navigation: bool,
   }
 
   var s: State
@@ -36,17 +38,24 @@ module web {
   pure val noInput: Input = {
     op: "init", requested: 0, assigned: 0, ok: true, method: "GET", path: "/healthz",
     hostPort: 0, token: -1, announced: 0, accumulated: 0, elapsed: 0, inventory: "empty",
+    mounted: false, navigation: false,
   }
+
+  pure def rootRequestPath(path: str): bool =
+    path == "/" or path == "/?x" or path == "/nope"
 
   pure def capOf(path: str): int =
     if (path == "/healthz" or path == "/overview") 0
     else if (path == "/api/v1/auth/status") 65536
+    else if (rootRequestPath(path)) 0
     else 2097152
 
   // token -1 is absent. A browser POST needs the live generation.
   pure def expected(state: State, input: Input): { status: int, code: str } =
     if (input.hostPort != state.port) { status: 403, code: "invalid_host" }
     else if (input.method != "GET" and (input.path == "/healthz" or input.path == "/overview"))
+      { status: 405, code: "method_not_allowed" }
+    else if (rootRequestPath(input.path) and input.method != "GET" and input.method != "HEAD")
       { status: 405, code: "method_not_allowed" }
     else if (input.announced > capOf(input.path)) { status: 413, code: "body_too_large" }
     else if (input.method == "POST" and input.token >= 0 and input.token != state.generation)
@@ -56,6 +65,8 @@ module web {
       (if (state.inventory == "empty") { status: 200, code: "empty" } else { status: 503, code: "unavailable" })
     else if (input.path == "/api/v1/auth/status") { status: 503, code: "service_unavailable" }
     else if (input.path == "/api/v1/bootstrap" and input.method == "GET") { status: 200, code: "bootstrap" }
+    else if (input.path == "/" and input.method == "GET" and input.mounted and input.navigation)
+      { status: 200, code: "console_html" }
     else { status: 404, code: "not_found" }
 
   action init: bool = all {
@@ -97,11 +108,35 @@ module web {
     },
   }
 
+  // Navigation stands for the canonical three Fetch Metadata headers and absent Origin.
+  action send_root(method: str, path: str, hostPort: int, announced: int, mounted: bool, navigation: bool): bool = all {
+    s.phase == "published" or s.phase == "replaced",
+    val input = noInput.with("op", "request").with("method", method).with("path", path)
+      .with("hostPort", hostPort).with("announced", announced)
+      .with("mounted", mounted).with("navigation", navigation)
+    val reply = expected(s, input)
+    all {
+      inp' = input,
+      s' = s.with("status", reply.status).with("code", reply.code),
+    },
+  }
+
   action stream(path: str, accumulated: int, incoming: int): bool = all {
     s.phase == "published",
     inp' = noInput.with("op", "stream").with("path", path).with("accumulated", accumulated).with("announced", incoming),
     s' = s.with("status", if (accumulated + incoming <= capOf(path)) 0 else 413)
       .with("code", if (accumulated + incoming <= capOf(path)) "" else "body_too_large"),
+  }
+
+  action stream_root(incoming: int): bool = all {
+    s.phase == "published",
+    val fits = incoming <= capOf("/")
+    all {
+      inp' = noInput.with("op", "stream").with("method", "GET").with("path", "/")
+        .with("hostPort", s.port).with("announced", incoming),
+      s' = s.with("status", if (fits) 0 else 413)
+        .with("code", if (fits) "" else "body_too_large"),
+    },
   }
 
   action expire(elapsed: int): bool = all {
@@ -159,6 +194,15 @@ module web {
     nondet accumulated = Set(0, 65535, 65536).oneOf()
     nondet incoming = Set(0, 1, 2).oneOf()
     stream("/api/v1/auth/status", accumulated, incoming),
+    nondet method = Set("GET", "HEAD", "POST").oneOf()
+    nondet path = Set("/", "/?x", "/nope").oneOf()
+    nondet offset = Set(0, 1).oneOf()
+    nondet announced = Set(0, 1).oneOf()
+    nondet mounted = Set(false, true).oneOf()
+    nondet navigation = Set(false, true).oneOf()
+    send_root(method, path, s.port + offset, announced, mounted, navigation),
+    nondet incoming = Set(0, 1).oneOf()
+    stream_root(incoming),
     nondet elapsed = Set(0, 14999, 15000).oneOf()
     expire(elapsed),
     nondet found = Set("empty", "present", "unreadable").oneOf()
@@ -173,6 +217,10 @@ module web {
     s.phase == "stopped" or s.port > 0,
     s.status != 200 or s.code != "empty" or s.inventory == "empty",
     s.phase != "published" or s.record == s.generation,
+    ((s.phase == "published" or s.phase == "replaced") and inp.op == "request" and rootRequestPath(inp.path))
+      implies ((s.status == 200 and s.code == "console_html") ==
+        (inp.path == "/" and inp.method == "GET" and inp.hostPort == s.port and inp.announced == 0
+          and inp.mounted and inp.navigation)),
   }
 
   action up: bool = bind(0, 4100, true).then(publish(true))
@@ -232,4 +280,36 @@ module web {
   run successorPreservation_run = init.then(bind(0, 4100, true)).then(publish(true))
     .then(replace).then(stop).then(exit_host).then(probe)
     .expect(s.record == successor)
+
+  run consoleEntry_run = init.then(up)
+    .then(send_root("GET", "/", 4100, 0, true, false))
+    .expect(s.status == 404 and s.code == "not_found")
+    .then(send_root("GET", "/", 4100, 0, true, true))
+    .expect(s.status == 200 and s.code == "console_html")
+    .then(send_root("GET", "/?x", 4100, 0, true, true))
+    .expect(s.status == 404 and s.code == "not_found")
+    .then(send_root("GET", "/nope", 4100, 0, true, true))
+    .expect(s.status == 404 and s.code == "not_found")
+
+  run consoleRefusal_run = init.then(up)
+    .then(send_root("GET", "/", 4100, 0, false, true))
+    .expect(s.status == 404 and s.code == "not_found")
+    .then(send_root("GET", "/", 4101, 0, true, true))
+    .expect(s.status == 403 and s.code == "invalid_host")
+    .then(send_root("HEAD", "/", 4100, 0, true, true))
+    .expect(s.status == 404 and s.code == "not_found")
+    .then(send_root("POST", "/", 4100, 0, true, true))
+    .expect(s.status == 405 and s.code == "method_not_allowed")
+    .then(send_root("GET", "/", 4100, 1, true, true))
+    .expect(s.status == 413 and s.code == "body_too_large")
+    .then(stream_root(1))
+    .expect(s.status == 413 and s.code == "body_too_large")
+
+  run consoleRestart_run = init.then(up)
+    .then(stop).then(exit_host)
+    .then(bind(0, 4101, true)).then(publish(true))
+    .then(send_root("GET", "/", 4100, 0, true, true))
+    .expect(s.status == 403 and s.code == "invalid_host")
+    .then(send_root("GET", "/", 4101, 0, true, true))
+    .expect(s.status == 200 and s.code == "console_html")
 }
