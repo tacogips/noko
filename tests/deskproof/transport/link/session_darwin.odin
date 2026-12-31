@@ -62,6 +62,9 @@ ordinary_end :: proc(start, limit: u64) -> (u64, Error) {
 verify_open_image :: proc(image: ^Image, executable: bool, size: u64, end: u64) -> (px.FD, Error) {
 	fd, st, err := walk(path_text(&image.path), false, end)
 	if err != .None do return -1, err
+	if executable && st.st_size > 1<<30 {
+		return -1, first_error(.Size, close_fd(&fd))
+	}
 	err = check_image(fd, st, image, executable, size, end)
 	if err != .None {
 		return -1, first_error(err, close_fd(&fd))
@@ -86,9 +89,20 @@ running_image :: proc(pid: px.pid_t, image: ^Image, end: u64) -> Error {
 	return verify_image(image, true, 0, end)
 }
 
-// The caller owns fd 9, the decoded ITF bytes and validation of the
-// inventory/row schema. A successful Plan is single-use.
-bind :: proc(path: string, bytes: []u8, lane: Lane, schema: Schema, start: Start, rows: u32) -> (Plan, Error) {
+// Read the sealed identity for start selection. The caller still owns fd 9.
+launch_identity :: proc() -> (Identity, Error) {
+	p, err := read_launch()
+	return p.projection.id, err
+}
+
+launch_info :: proc(plan: ^Plan) -> (Identity, bool, Path, Pin, Error) {
+	private_route, err := plan_route(plan)
+	if err != .None || !identity_valid(plan.projection.id) do return {}, false, {}, {}, first_error(err, .Record)
+	return plan.projection.id, private_route, plan.projection.root.path, plan.projection.root.pin, .None
+}
+
+@(private)
+read_launch :: proc() -> (Plan, Error) {
 	now, err := now_ms()
 	if err != .None do return {}, err
 	end, limit_err := ordinary_end(now, max(u64))
@@ -96,7 +110,17 @@ bind :: proc(path: string, bytes: []u8, lane: Lane, schema: Schema, start: Start
 	buf: [MAX_RECORD]u8
 	raw, record_err := read_record(RECORD_FD, buf[:], end)
 	if record_err != .None do return {}, record_err
-	p, plan_err := decode_plan(raw)
+	return decode_plan(raw)
+}
+
+// The caller owns fd 9, the decoded ITF bytes and validation of the
+// inventory/row schema. A successful Plan is single-use.
+bind :: proc(path: string, bytes: []u8, lane: Lane, schema: Schema, start: Start, rows: u32) -> (Plan, Error) {
+	now, err := now_ms()
+	if err != .None do return {}, err
+	end, limit_err := ordinary_end(now, max(u64))
+	if limit_err != .None do return {}, limit_err
+	p, plan_err := read_launch()
 	if plan_err != .None do return {}, plan_err
 	proj := &p.projection
 	if proj.id.lane != lane || proj.id.schema != schema || proj.id.start != start || proj.id.rows != rows ||
@@ -158,16 +182,22 @@ Client :: struct {
 	pid: px.pid_t,
 	parent: Parent_Fds,
 	parent_armed: bool,
+	projection_consumed: bool,
+	projection_sha: Digest,
+	waits: [dynamic][2]u64,
 }
 
 Server :: struct {
 	wire: Channel,
 	p: Projection,
+	projection_sha: Digest,
 }
 
 client_evidence :: proc(client: ^Client) -> Evidence { return client.wire.evidence }
 server_evidence :: proc(server: ^Server) -> Evidence { return server.wire.evidence }
 server_identity :: proc(server: ^Server) -> Identity { return server.wire.id }
+client_projection_digest :: proc(client: ^Client) -> Digest { return client.projection_sha }
+server_projection_digest :: proc(server: ^Server) -> Digest { return server.projection_sha }
 server_deadline :: proc(server: ^Server) -> u64 { return server.wire.step }
 server_worker :: proc(server: ^Server) -> (Path, Pin, Digest, Error) {
 	ch := &server.wire
@@ -403,7 +433,7 @@ extend :: proc(ch: ^Channel, before, after, lifetime, original: u64) -> Error {
 	return .None
 }
 
-Wait_Window :: struct { before, after, lifetime, original: u64 }
+Wait_Window :: struct { before, after, lifetime, original, generation: u64 }
 
 @(private)
 peek_child :: proc(client: ^Client, end: u64) -> (bool, Error) {
@@ -576,7 +606,7 @@ launch_actions :: proc(client: ^Client, a, attr: ^rawptr, in_fd, out_fd: px.FD, 
 		flags := px.fcntl(fd, .GETFL)
 		if flags < 0 || flags & 3 != 1 || flags & px.O_APPEND == 0 ||
 		   px.fstat(fd, &logs[i]) != {} || !private_mode(logs[i]) ||
-		   !px.S_ISREG(logs[i].st_mode) || logs[i].st_nlink != 1 {
+		   native_pin(logs[i]).mode != 0o100600 || logs[i].st_nlink != 1 {
 			return .Path
 		}
 	}
@@ -634,7 +664,7 @@ launch_actions :: proc(client: ^Client, a, attr: ^rawptr, in_fd, out_fd: px.FD, 
 		if err = close_fd(&fd); err != .None {
 			return err
 		}
-		if !private_mode(st) {
+		if !private_mode(st) || native_pin(st).mode != 0o40700 {
 			return .Path
 		}
 		env[i] = cstring(raw_data(storage[i][:]))
@@ -667,7 +697,10 @@ open :: proc(client: ^Client, plan: ^Plan, parent_fds: Parent_Fds, allocator := 
 	client.parent = parent_fds
 	p := &client.plan.projection
 	ch.end = p.end
-	if !identity_valid(p.id) || !budget_valid(p) do return failed(ch, .Record)
+	private_route, route_err := plan_route(&client.plan)
+	if route_err != .None || !private_route || !identity_valid(p.id) || !budget_valid(p) {
+		return failed(ch, .Record)
+	}
 	now, clock_err := now_ms()
 	if clock_err != .None do return failed(ch, clock_err)
 	end, err := ordinary_end(now, p.end-STEP_MS)
@@ -695,11 +728,14 @@ open_bound :: proc(client: ^Client, end: u64, allocator: mem.Allocator) -> Error
 	if err != .None do return err
 	if err = running_image(px.getpid(), &client.plan.runner, end); err != .None do return err
 	if err = verify_image(&client.plan.trace, false, client.plan.trace_size, end); err != .None do return err
-	got, projection_err := read_projection(PROJECTION_FD, end)
+	got, projection_sha, projection_err := read_projection(PROJECTION_FD, end)
 	if projection_err != .None || !matches_projection(&got, p) do return first_error(projection_err, .Identity)
+	client.projection_consumed = true
+	client.projection_sha = projection_sha
 	projection := PROJECTION_FD
 	defer cleanup(ch, close_fd(&projection))
 	if px.fcntl(projection, .SETFD, c.int(1)) < 0 do return .Record
+	if err = load_wait_ledger(client, end, allocator); err != .None do return err
 	if err = alloc_wire(ch, p, allocator); err != .None do return err
 	return open_channels(client, end)
 }
@@ -743,6 +779,7 @@ exchange_frame :: proc(client: ^Client, index: u32, request: []u8, deadline: u64
 	if err := set_step(ch, deadline); err != .None do return {}, failed(ch, err)
 	ordinary := ch.step
 	if window != nil {
+		if !use_wait(client, window) do return {}, failed(ch, .Timeout)
 		if err := extend(ch, window.before, window.after, window.lifetime, window.original); err != .None {
 			return {}, failed(ch, err)
 		}
@@ -799,6 +836,8 @@ finish :: proc(client: ^Client) -> Error {
 		return err
 	}
 	close_wire(ch)
+	delete(client.waits)
+	client.waits = {}
 	cleanup(ch, close_fd(&client.image))
 	ch.phase = .Done
 	if ch.evidence.cleanup_count != 0 do return failed(ch, .Cleanup)
@@ -847,6 +886,8 @@ abort :: proc(client: ^Client) -> Evidence {
 	if ch.phase == .Fresh || ch.phase == .Done do return ch.evidence
 	if ch.evidence.first == .Invalid do failed(ch, .Cleanup)
 	close_wire(ch)
+	delete(client.waits)
+	client.waits = {}
 	if client.parent_armed {
 		client.parent_armed = false
 		if px.shutdown(client.parent.peer, .RDWR) != {} && px.errno() != .ENOTCONN do cleanup(ch, .Parent)
@@ -916,7 +957,7 @@ accept_projection :: proc(server: ^Server, lane: Lane, allocator: mem.Allocator)
 	if err != .None do return err
 	end, limit_err := ordinary_end(now, max(u64))
 	if limit_err != .None do return limit_err
-	p, record_err := read_projection(RECORD_FD, end)
+	p, projection_sha, record_err := read_projection(RECORD_FD, end)
 	if record_err != .None || p.id.lane != lane do return first_error(record_err, .Identity)
 	end = min(end, p.end-STEP_MS)
 	if pid_path(px.getpid(), raw_data(p.sibling.path[:]), MAX_PATH) <= 0 || p.sibling.path[MAX_PATH-1] != 0 ||
@@ -925,6 +966,7 @@ accept_projection :: proc(server: ^Server, lane: Lane, allocator: mem.Allocator)
 	}
 	if p.worker != (Image{}) do p.worker.path = worker_path(&p.sibling.path)
 	server.p = p
+	server.projection_sha = projection_sha
 	if err = running_image(px.getpid(), &p.sibling, end); err != .None do return err
 	if err = verify_root(&p.root, end); err != .None do return err
 	if p.worker != (Image{}) {

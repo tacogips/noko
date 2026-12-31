@@ -239,6 +239,38 @@ read_image :: proc(cur: ^Cursor) -> Image {
 path_text :: proc(path: ^Path) -> string { return string(cstring(raw_data(path[:]))) }
 
 @(private)
+valid_pin :: proc(pin: Pin, mode: u32) -> bool {
+	return pin.device <= u64(max(u32)) && pin.inode != 0 && pin.mode == mode
+}
+
+@(private)
+valid_image :: proc(image: ^Image) -> bool {
+	return path_text(&image.path) != "" && valid_pin(image.pin, 0o100500) && image.sha != {}
+}
+
+@(private)
+plan_route :: proc(p: ^Plan) -> (bool, Error) {
+	proj := &p.projection
+	private_route := proj.sibling != (Image{})
+	if !valid_image(&p.runner) || !valid_pin(proj.root.pin, 0o40700) ||
+	   !valid_pin(p.trace.pin, 0o100400) || path_text(&proj.root.path) == "" ||
+	   path_text(&p.trace.path) == "" || p.trace_size == 0 || p.trace_size >= u64(max(int)) {
+		return false, .Record
+	}
+	if !private_route {
+		if proj.worker != (Image{}) || proj.wait_budget != 0 do return false, .Record
+		return false, .None
+	}
+	if !valid_image(&proj.sibling) || proj.id.schema == .Frozen_Handoff do return false, .Record
+	if proj.id.lane == .Handoff {
+		if !valid_image(&proj.worker) || proj.worker.path != worker_path(&proj.sibling.path) do return false, .Record
+	} else if proj.worker != (Image{}) || proj.wait_budget != 0 {
+		return false, .Record
+	}
+	return true, .None
+}
+
+@(private)
 read_selectors :: proc(cur: ^Cursor) -> Identity {
 	return {lane = Lane(get_be(cur, u8)), schema = Schema(get_be(cur, u8)),
 	        start = Start(get_be(cur, u8)), rows = get_be(cur, u32)}
@@ -273,6 +305,7 @@ decode_plan :: proc(raw: []u8) -> (Plan, Error) {
 	p.trace_size = get_be(&cur, u64)
 	read_budget(&cur, proj)
 	if !exact(&cur) || !identity_valid(proj.id) || !budget_valid(proj) do return {}, .Record
+	if _, err := plan_route(&p); err != .None do return {}, err
 	return p, .None
 }
 
@@ -344,7 +377,7 @@ walk :: proc(path: string, directory: bool, end: u64) -> (px.FD, px.stat_t, Erro
 		flags := px.O_Flags{.NOFOLLOW, .CLOEXEC, .NONBLOCK}
 		if !last || directory do flags += {.DIRECTORY}
 		parent, opened, named: px.stat_t
-		if last && (px.fstat(dir, &parent) != {} || !private_mode(parent)) {
+		if last && (px.fstat(dir, &parent) != {} || !private_mode(parent) || native_pin(parent).mode != 0o40700) {
 			break
 		}
 		if px.fstatat(dir, name, &named, {.SYMLINK_NOFOLLOW}) != {} ||
@@ -367,6 +400,11 @@ walk :: proc(path: string, directory: bool, end: u64) -> (px.FD, px.stat_t, Erro
 				err = time_err
 				break
 			}
+			actual, ok := fd_path(dir)
+			if !ok || path_text(&actual) != path {
+				err = .Path
+				break
+			}
 			return dir, opened, .None
 		}
 		start = stop+1
@@ -386,7 +424,7 @@ read_record :: proc(fd: px.FD, buf: []u8, end: u64) -> ([]u8, Error) {
 	st: px.stat_t
 	flags := px.fcntl(fd, .GETFL)
 	if flags < 0 || flags & 3 != 0 || px.fstat(fd, &st) != {} || !private_mode(st) ||
-	   !px.S_ISREG(st.st_mode) || st.st_nlink != 1 || st.st_size <= 0 ||
+	   native_pin(st).mode != 0o100400 || st.st_nlink != 1 || st.st_size <= 0 ||
 	   st.st_size > px.off_t(len(buf)) || px.lseek(fd, 0, .CUR) != 0 {
 		return nil, .Record
 	}
@@ -407,12 +445,12 @@ read_record :: proc(fd: px.FD, buf: []u8, end: u64) -> ([]u8, Error) {
 }
 
 @(private)
-read_projection :: proc(fd: px.FD, end: u64) -> (Projection, Error) {
+read_projection :: proc(fd: px.FD, end: u64) -> (Projection, Digest, Error) {
 	buf: [MAX_RECORD]u8
 	raw, err := read_record(fd, buf[:], end)
-	if err != .None do return {}, err
+	if err != .None do return {}, {}, err
 	cur := Cursor{data = raw}
-	if get_be(&cur, u32) != 0x4e445050 || get_be(&cur, u16) != 1 do return {}, .Record
+	if get_be(&cur, u32) != 0x4e445050 || get_be(&cur, u16) != 1 do return {}, {}, .Record
 	p: Projection
 	p.id = read_selectors(&cur)
 	get_identity_tail(&cur, &p.id)
@@ -420,8 +458,17 @@ read_projection :: proc(fd: px.FD, end: u64) -> (Projection, Error) {
 	p.worker = {pin = read_pin(&cur), sha = get_digest(&cur)}
 	p.root.pin = read_pin(&cur)
 	read_budget(&cur, &p)
-	if !exact(&cur) || !identity_valid(p.id) || !budget_valid(&p) do return {}, .Record
-	return p, .None
+	if !exact(&cur) || !identity_valid(p.id) || !budget_valid(&p) do return {}, {}, .Record
+	if p.id.schema == .Frozen_Handoff || !valid_pin(p.root.pin, 0o40700) ||
+	   !valid_pin(p.sibling.pin, 0o100500) || p.sibling.sha == {} {
+		return {}, {}, .Record
+	}
+	if p.id.lane == .Handoff {
+		if !valid_pin(p.worker.pin, 0o100500) || p.worker.sha == {} do return {}, {}, .Record
+	} else if p.worker != (Image{}) || p.wait_budget != 0 {
+		return {}, {}, .Record
+	}
+	return p, digest(raw), .None
 }
 
 @(private)
@@ -527,7 +574,8 @@ file_end :: proc(fd: px.FD, size: int, before: px.stat_t, end: u64) -> Error {
 @(private)
 check_image :: proc(fd: px.FD, st: px.stat_t, image: ^Image, executable: bool, size, end: u64) -> Error {
 	if !private_mode(st) || native_pin(st) != image.pin || st.st_nlink != 1 ||
-	   (executable && transmute(u16)st.st_mode & 0o100 == 0) || st.st_size <= 0 ||
+	   (executable && native_pin(st).mode != 0o100500) ||
+	   (!executable && native_pin(st).mode != 0o100400) || st.st_size <= 0 ||
 	   st.st_size >= px.off_t(max(int)) || (!executable && u64(st.st_size) != size) {
 		return .Path
 	}
@@ -560,7 +608,7 @@ verify_root :: proc(root: ^Image, end: u64) -> Error {
 	fd, st, err := walk(path_text(&root.path), true, end)
 	if err != .None do return err
 	err = close_fd(&fd)
-	if !private_mode(st) || native_pin(st) != root.pin do return first_error(err, .Path)
+	if !private_mode(st) || native_pin(st).mode != 0o40700 || native_pin(st) != root.pin do return first_error(err, .Path)
 	return err
 }
 

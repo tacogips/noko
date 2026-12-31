@@ -207,7 +207,7 @@ class StageTest(unittest.TestCase):
         mark = (1, 2, 3, 0o500)
         runner = stage.File(Path("/runner"), mark, 7, "11" * 32)
         companion = stage.File(Path("/peer"), mark, 9, "22" * 32)
-        trace = stage.File(Path("/trace"), mark, 2, "33" * 32)
+        trace = stage.File(Path("/trace"), (1, 2, 3, 0o400), 2, "33" * 32)
         model = replace(history.model, sha256="44" * 32)
         history = replace(history, model=model, trace=trace)
         case = (4, 5, 6, 0o700)
@@ -215,23 +215,49 @@ class StageTest(unittest.TestCase):
         record, projection = stage.launch_bytes(
             history, nonce=nonce, inventory_sha="55" * 32, entry_sha="66" * 32,
             build_sha="77" * 32, runner=runner, companion=companion, worker=None,
-            case_pin=case, trace=trace, start_ms=1, end_ms=32001)
-        scalars = "000101030100000001"
-        pin = "000000000000000100000000000000020000000300000140"
-        timing = "0000000000000004000000000000000500000006000001c000000000000000010000000000007d01"
+            case_root=Path("/case"), case_pin=case, trace=trace, start_ms=1, end_ms=32001)
+        pin = "000000000000000100000000000000020000000300008140"
+        trace_pin = "000000000000000100000000000000020000000300008100"
+        root_pin = "0000000000000004000000000000000500000006000041c0"
+        timing = "00000000000000010000000000007d010000000000000000"
         hashes = "55" * 32 + "66" * 32 + "44" * 32 + "33" * 32 + "77" * 32
-        worker_absent = "00"
-        runner_file = "01000000072f72756e6e6572" + pin + "0000000000000007" + "11" * 32
-        peer_pin = pin + "0000000000000009" + "22" * 32
-        peer_file = "01000000052f70656572" + peer_pin
-        want_record = bytes.fromhex("4e444c52" + scalars + nonce.hex() + hashes +
-                                    runner_file + peer_file + worker_absent + timing +
-                                    "0000000000000002" + pin)
-        want_peer = bytes.fromhex("4e445049" + scalars + nonce.hex() +
+        runner_file = "000000072f72756e6e6572" + pin + "11" * 32
+        peer_pin = pin + "22" * 32
+        peer_file = "000000052f70656572" + peer_pin
+        root_file = "000000052f63617365" + root_pin
+        trace_file = "000000062f7472616365" + trace_pin + "0000000000000002"
+        want_record = bytes.fromhex("4e44504c000101030100000001" + nonce.hex() + hashes +
+                                    runner_file + peer_file + "00" * 60 + root_file + trace_file + timing)
+        want_peer = bytes.fromhex("4e445050000101030100000001" + nonce.hex() +
                                   hashlib.sha256(want_record).hexdigest() + hashes +
-                                  "01" + peer_pin + worker_absent + timing)
+                                  peer_pin + "00" * 56 + root_pin + timing)
+        self.assertEqual(len(record), 473 + 7 + 5 + 5 + 6)
+        self.assertEqual(len(projection), 397)
         self.assertEqual(record, want_record)
         self.assertEqual(projection, want_peer)
+        public_record, absent = stage.launch_bytes(
+            replace(history, route="public"), nonce=nonce, inventory_sha="55" * 32,
+            entry_sha="66" * 32, build_sha="77" * 32, runner=runner, companion=None, worker=None,
+            case_root=Path("/case"), case_pin=case, trace=trace, start_ms=1, end_ms=32001)
+        self.assertEqual(public_record, bytes.fromhex(
+            "4e44504c000101030100000001" + nonce.hex() + hashes + runner_file + "00" * 120 +
+            root_file + trace_file + timing))
+        self.assertIsNone(absent)
+        worker = stage.File(Path("/noko"), (-1, 2, 3, 0o500), 9, "88" * 32)
+        handoff, handoff_projection = stage.launch_bytes(
+            replace(history, lane="handoff", waits=((1, 1000),)), nonce=nonce,
+            inventory_sha="55" * 32, entry_sha="66" * 32, build_sha="77" * 32, runner=runner,
+            companion=companion, worker=worker, case_root=Path("/case"), case_pin=case,
+            trace=trace, start_ms=1, end_ms=39001)
+        worker_pin = "00000000ffffffff00000000000000020000000300008140" + "88" * 32
+        wait_timing = "000000000000000100000000000098590000000000001b58"
+        want_handoff = bytes.fromhex(
+            "4e44504c000102030100000001" + nonce.hex() + hashes + runner_file + peer_file +
+            "000000052f6e6f6b6f" + worker_pin + root_file + trace_file + wait_timing)
+        self.assertEqual(handoff, want_handoff)
+        self.assertEqual(handoff_projection, bytes.fromhex(
+            "4e445050000102030100000001" + nonce.hex() + hashlib.sha256(want_handoff).hexdigest() +
+            hashes + peer_pin + worker_pin + root_pin + wait_timing))
         record_file = self.file("launch.bin", record)
         projection_file = self.file("projection.bin", projection)
         # An unrelated inheritable descriptor must not escape Popen's closed defaults.
@@ -298,7 +324,7 @@ else:
 import os, sys
 assert len(sys.argv) == 3 and sys.argv[1] == 'owner'
 assert os.path.basename(sys.argv[0]) == 'runner'
-assert os.read(9, 4) == b'NDLR'
+assert os.read(9, 4) == b'NDPL'
 assert open(sys.argv[2], 'rb').read() == b'{}'
 assert os.environ['HOME'].endswith('/home')
 assert os.environ['OTEL_SDK_DISABLED'] == 'true'

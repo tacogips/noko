@@ -192,7 +192,7 @@ control_record :: proc(cur: ^Cursor, p: ^Plan, projection: bool) {
 
 @(private)
 control_file :: proc(path: string, data: []u8) -> bool {
-	return os.write_entire_file(path, data) == nil && os.chmod(path, transmute(os.Permissions)u32(0o600)) == nil
+	return os.write_entire_file(path, data) == nil && os.chmod(path, transmute(os.Permissions)u32(0o400)) == nil
 }
 
 @(private)
@@ -250,7 +250,7 @@ control_parent :: proc(t: ^testing.T, root: string, variant: Control) -> bool {
 	if !testing.expect_value(t, err, .None) do return false
 	sibling := control_path(root, "/peer")
 	if !testing.expect(t, os.copy_file(path_text(&sibling), path_text(&runner)) == nil &&
-	   os.chmod(path_text(&sibling), transmute(os.Permissions)u32(0o700)) == nil) {
+	   os.chmod(path_text(&sibling), transmute(os.Permissions)u32(0o500)) == nil) {
 		return false
 	}
 	p.sibling, err = control_image(sibling, false, end)
@@ -342,6 +342,7 @@ control_parent :: proc(t: ^testing.T, root: string, variant: Control) -> bool {
 	defer abort(&client)
 	if variant == .Bad_Projection do return testing.expect(t, open_err == .Record && client.pid == 0)
 	// Successful projection validation transfers this descriptor to open.
+	if !testing.expect(t, client.projection_consumed) do return false
 	projection_fd = -1
 	if bad_parent {
 		e := client_evidence(&client)
@@ -514,7 +515,7 @@ control_child_directory :: proc(fd: px.FD, leaf: cstring) -> bool {
 control_scenario :: proc() -> (Control, Error) {
 	now, clock_err := now_ms()
 	if clock_err != .None do return {}, clock_err
-	p, err := read_projection(RECORD_FD, now+STEP_MS)
+	p, _, err := read_projection(RECORD_FD, now+STEP_MS)
 	if err != .None || p.id.nonce != test_identity().nonce do return {}, first_error(err, .Record)
 	root: Path
 	st: px.stat_t

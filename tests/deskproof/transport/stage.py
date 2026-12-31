@@ -5,6 +5,7 @@ Snapshots returned here describe observations, and do not approve those observat
 """
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
+import ctypes
 import errno
 import fcntl
 import hashlib
@@ -121,7 +122,7 @@ def directory(path):
 def private_dir(path):
     with directory(path) as fd:
         mark = pin(os.fstat(fd))
-        require(mark[2:] == (os.getuid(), 0o700), f"directory is not private: {path}")
+        require(mark[2:] == (os.getuid(), 0o700) and mark[2] == os.geteuid(), f"directory is not private: {path}")
         return mark
 
 
@@ -148,9 +149,11 @@ def inspect_file(path, *, mode=None, output=None, limit=None):
             opened = os.fstat(fd)
             require(signature(opened) == signature(before), f"file replaced: {path}")
             if mode is not None:
-                require(opened.st_nlink == 1 and pin(opened)[2:] == (os.getuid(), mode),
+                require(opened.st_nlink == 1 and pin(opened)[2:] == (os.getuid(), mode) and
+                        opened.st_uid == os.geteuid(),
                         f"unexpected file mode, owner or link count: {path}")
-            require(limit is None or 0 < opened.st_size <= limit, f"file size outside bound: {path}")
+            require(0 <= opened.st_size < sys.maxsize and
+                    (limit is None or 0 < opened.st_size <= limit), f"file size outside bound: {path}")
             h = hashlib.sha256()
             remaining = opened.st_size
             while remaining:
@@ -320,10 +323,9 @@ def now_ms():
     return time.clock_gettime_ns(time.CLOCK_MONOTONIC) // 1_000_000
 
 
-def budget_end(start, rows, waits):
-    require(type(start) is int and 0 <= start <= MAX_U64 and
-            type(rows) is int and 0 < rows < 1 << 32, "invalid start time or row count")
-    allowance = 8000 * (rows + 3)
+def wait_budget(rows, waits):
+    require(type(rows) is int and 0 < rows < 1 << 32, "invalid row count")
+    allowance = 0
     seen = set()
     for generation, duration_ms in waits:
         require(len(seen) < rows and type(generation) is int and 0 < generation <= MAX_U64 and
@@ -331,6 +333,12 @@ def budget_end(start, rows, waits):
                 type(duration_ms) is int and 1 <= duration_ms <= 86_399_000, "invalid expiry allowance")
         seen.add(generation)
         allowance += duration_ms + 2000 + 4000
+    return allowance
+
+
+def budget_end(start, rows, waits):
+    require(type(start) is int and 0 <= start <= MAX_U64, "invalid start time")
+    allowance = wait_budget(rows, waits) + 8000 * (rows + 3)
     require(allowance <= MAX_U64 - start, "deadline overflow")
     return start + allowance
 
@@ -362,13 +370,12 @@ def _dup(fd):
     return fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 13)
 
 
-def _spawn(argv, cwd, env, records):
-    # The coordinator runs this API synchronously in a dedicated process.
-    # Move both sources and original target slots above the ABI range first.
-    # Popen closes every descriptor except the explicit targets and stdio.
+def _spawn(argv, cwd, env, records, cleanup):
+    # Move both sources and original target slots above the ABI range.
     saved, sources, changed = {}, {}, []
-    require(not records or (threading.current_thread() is threading.main_thread() and
-                            threading.active_count() == 1), "launch requires a dedicated coordinator process")
+    require(set(records) in (set(), {9}, {9, 12}), "unexpected inherited launch descriptors")
+    require(threading.current_thread() is threading.main_thread() and threading.active_count() == 1,
+            "launch requires a dedicated coordinator process")
     try:
         for target, fd in records.items():
             sources[target] = _dup(fd)
@@ -389,90 +396,142 @@ def _spawn(argv, cwd, env, records):
                                 pass_fds=tuple(records), process_group=0, umask=0o077)
     finally:
         for target in reversed(changed):
-            before = saved[target]
-            if before is None:
-                os.close(target)
-            else:
-                os.dup2(before[0], target, inheritable=before[1])
+            try:
+                before = saved[target]
+                if before is None:
+                    os.close(target)
+                else:
+                    os.dup2(before[0], target, inheritable=before[1])
+            except OSError as error:
+                cleanup.append(f"restore fd {target}: {error}")
         for fd in [*sources.values(), *(item[0] for item in saved.values() if item is not None)]:
-            os.close(fd)
+            try:
+                os.close(fd)
+            except OSError as error:
+                cleanup.append(f"close staging fd {fd}: {error}")
 
 
-def supervise(argv, cwd, env, end, out, evidence, records=None):
-    """Own one child through both diagnostic EOFs and its terminal wait."""
+def _other_group_members(pid):
+    if sys.platform == "darwin":
+        libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+        members = (ctypes.c_int * 64)()
+        ctypes.set_errno(0)
+        count = libproc.proc_listpids(2, pid, members, ctypes.sizeof(members))
+        require(0 <= count < ctypes.sizeof(members) and count % ctypes.sizeof(ctypes.c_int) == 0 and
+                (count != 0 or ctypes.get_errno() == 0), "runner group enumeration failed")
+        return any(member not in (0, pid) for member in members)
+    # Non-Darwin staging controls use a direct subprocess without descendants.
+    return False
+
+
+def supervise(argv, cwd, env, end, out, evidence, records=None, *, abort_end=None):
+    """Own the runner group until the exact direct-child wait."""
     evidence.update(argv=list(map(str, argv)), stdout=str(out / "stdout.log"),
-                    stderr=str(out / "stderr.log"), exitStatus=None, eof=[],
-                    forced=False, cleanupErrors=[])
+                    stderr=str(out / "stderr.log"), exitStatus=None, rawStatus=None, eof=[],
+                    forced=False, uncertain=False, reaped=False, cleanupErrors=[])
+    cleanup = evidence["cleanupErrors"]
     proc = None
-    def remaining():
-        seconds = (end - now_ms()) / 1000
+    abort_end = end + 8000 if abort_end is None else abort_end
+
+    def remaining(deadline):
+        seconds = (deadline - now_ms()) / 1000
         require(seconds > 0, "process deadline expired")
         return seconds
 
-    with (out / "stdout.log").open("xb") as stdout, (out / "stderr.log").open("xb") as stderr:
+    def drain(selector, deadline):
+        while selector.get_map():
+            for key, _ in selector.select(remaining(deadline)):
+                label, log = key.data
+                try:
+                    chunk = os.read(key.fd, 65536)
+                except BlockingIOError:
+                    continue
+                if chunk:
+                    require(log.write(chunk) == len(chunk), "short diagnostic log write")
+                else:
+                    selector.unregister(key.fileobj)
+                    evidence["eof"].append(label)
+                remaining(deadline)
+
+    def observe():
         try:
-            remaining()
-            proc = _spawn(evidence["argv"], cwd, env, records or {})
-            with selectors.DefaultSelector() as selector:
+            return os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        except OSError:
+            evidence["uncertain"] = True
+            raise
+
+    def reap(deadline, contain=False):
+        while not (info := observe()) or not info.si_pid:
+            time.sleep(min(0.005, remaining(deadline)))
+        require(info.si_pid == proc.pid, "runner wait returned a different child")
+        others = _other_group_members(proc.pid)
+        require(contain or not others, "runner group still has members")
+        try:
+            pid, status = os.waitpid(proc.pid, os.WNOHANG)
+        except OSError:
+            evidence["uncertain"] = True
+            raise
+        if pid != proc.pid:
+            evidence["uncertain"] = True
+            raise Rejected("runner exact reap failed")
+        proc.returncode = os.waitstatus_to_exitcode(status)
+        evidence.update(reaped=True, rawStatus=status, exitStatus=proc.returncode)
+        require(not others, "forced runner group still has members")
+
+    with (out / "stdout.log").open("xb") as stdout, (out / "stderr.log").open("xb") as stderr:
+        with selectors.DefaultSelector() as selector:
+            try:
+                remaining(end)
+                proc = _spawn(evidence["argv"], cwd, env, records or {}, cleanup)
+                evidence["pid"] = proc.pid
                 for label, stream, log in (("stdout", proc.stdout, stdout), ("stderr", proc.stderr, stderr)):
+                    os.fchmod(log.fileno(), 0o600)
                     os.set_blocking(stream.fileno(), False)
                     selector.register(stream, selectors.EVENT_READ, (label, log))
-                while selector.get_map():
-                    for key, _ in selector.select(remaining()):
-                        label, log = key.data
-                        try:
-                            chunk = os.read(key.fd, 65536)
-                        except BlockingIOError:
-                            continue
-                        if chunk:
-                            require(log.write(chunk) == len(chunk), "short diagnostic log write")
+                require(not cleanup, "launch descriptor restoration failed")
+                drain(selector, end)
+                reap(end)
+                remaining(end)
+            except BaseException as error:
+                evidence["firstError"] = str(error)
+                raise
+            finally:
+                if proc is not None and not evidence["reaped"] and not evidence["uncertain"]:
+                    try:
+                        observe()
+                        if os.getpgid(proc.pid) == proc.pid:
+                            evidence["forced"] = True
+                            os.killpg(proc.pid, signal.SIGKILL)
                         else:
-                            selector.unregister(key.fileobj)
-                            evidence["eof"].append(label)
-                        remaining()
-            evidence["exitStatus"] = proc.wait(timeout=remaining())
-            remaining()
-        finally:
-            if proc is not None:
-                if proc.returncode is None:
-                    # Negative status and incomplete EOFs remain as failure evidence.
-                    # The unreaped direct child still reserves the group identity.
-                    evidence["forced"] = True
-                    try:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
+                            cleanup.append("runner process group lost")
                     except OSError as error:
-                        evidence["cleanupErrors"].append(str(error))
-                    evidence["exitStatus"] = proc.wait()
-                    # Preserve buffered diagnostics after forced termination, without
-                    # waiting again on an unconfirmed descendant holding a writer.
-                    for label, stream, log in (("stdout", proc.stdout, stdout),
-                                               ("stderr", proc.stderr, stderr)):
-                        if label in evidence["eof"]:
-                            continue
-                        os.set_blocking(stream.fileno(), False)
+                        cleanup.append(f"runner containment: {error}")
+                    if not evidence["uncertain"]:
                         try:
-                            chunk = os.read(stream.fileno(), 65536)
-                            if chunk:
-                                if log.write(chunk) != len(chunk):
-                                    evidence["cleanupErrors"].append("short forced diagnostic log write")
-                            else:
-                                evidence["eof"].append(label)
+                            # Preserve data from both streams while containment is still bounded.
+                            drain(selector, min(abort_end, now_ms() + 4000))
+                        except (OSError, Rejected) as error:
+                            cleanup.append(f"forced diagnostic drain: {error}")
+                        try:
+                            reap(abort_end, contain=True)
+                        except (OSError, Rejected) as error:
+                            cleanup.append(f"forced runner wait: {error}")
+                if proc is not None:
+                    for stream in (proc.stdout, proc.stderr):
+                        try:
+                            stream.close()
                         except OSError as error:
-                            evidence["cleanupErrors"].append(str(error))
-                for stream in (proc.stdout, proc.stderr):
+                            cleanup.append(str(error))
+                for label, log in (("stdout", stdout), ("stderr", stderr)):
                     try:
-                        stream.close()
-                    except OSError as error:
-                        evidence["cleanupErrors"].append(str(error))
-            for log in (stdout, stderr):
-                try:
-                    log.flush()
-                    os.fsync(log.fileno())
-                except OSError as error:
-                    evidence["cleanupErrors"].append(str(error))
-    require(not evidence["cleanupErrors"], "diagnostic cleanup failed")
+                        log.flush()
+                        os.fsync(log.fileno())
+                        item = inspect_file(out / (label + ".log"), mode=0o600)
+                        require(item.pin == pin(os.fstat(log.fileno())), "runner diagnostic name replaced")
+                        evidence[label + "File"] = item.record()
+                    except (OSError, Rejected) as error:
+                        cleanup.append(str(error))
+    require(not cleanup, "diagnostic cleanup failed")
     return evidence["exitStatus"]
 
 
@@ -773,19 +832,19 @@ class History:
                 "invalid history identity or route")
         require(len(self.model_revision) in (40, 64) and
                 all(c in "0123456789abcdef" for c in self.model_revision), "invalid model revision")
-        legacy = self.schema == 1 and self.lane in {"handoff", "approval", "custody"}
-        frozen = (self.schema == 2 and self.lane == "handoff" and
-                  self.route == "public" and self.negative)
-        require(type(self.schema) is int and (self.schema == 3 or legacy or frozen),
-                "invalid lane/schema/route")
-        require(self.route != "private" or self.lane in LANES, "no companion for a frozen public lane")
-        require(type(self.start) is int and self.start in (1, 2, 3, 4) and
-                (self.start == 1 or self.lane != "install") and
-                (self.start < 3 or self.lane == "handoff"), "invalid lane/start")
+        require(type(self.schema) is int and type(self.start) is int, "invalid selector types")
+        if self.lane == "handoff":
+            allowed = ((self.schema == 1 and self.start == 1) or
+                       (self.schema in (2, 3) and 1 <= self.start <= 4))
+            require(self.schema != 2 or (self.route == "public" and self.negative),
+                    "frozen handoff requires a public historical negative")
+        else:
+            allowed = self.schema == 3 and self.start in ((1,) if self.lane == "install" else (1, 2))
+        require(allowed and (self.lane in LANES or self.route == "public"), "invalid lane/schema/start/route")
         operands = ((), (), SERIAL_START, (0, 6))[self.start - 1]
         if self.lane == "handoff" and self.start == 2:
             operands = (0, 0)
-        require(self.operands == operands and
+        require(all(type(value) is int for value in self.operands) and self.operands == operands and
                 (self.schema != 1 or self.lane != "handoff" or self.start == 1) and
                 ((self.name == INDEPENDENT) == (self.start == 4 and self.lane == "handoff")),
                 "invalid initial operands or independent ticket identity")
@@ -809,7 +868,7 @@ class History:
                 "real expiry budgets are for private handoff only")
         budget_end(0, self.rows, self.waits)
         limit = 16 * 1024 * 1024 if self.lane == "custody" else sys.maxsize
-        require(0 < self.trace.size <= limit, "trace outside native reader bound")
+        require(type(self.trace.size) is int and 0 < self.trace.size < sys.maxsize and self.trace.size <= limit, "trace outside native reader bound")
         require(len({item.path for item in (self.model, *self.model_imports)}) ==
                 len(self.model_imports) + 1, "model input alias")
 
@@ -858,50 +917,69 @@ class Inventory:
         return item, wanted
 
 
-def _packed_pin(mark):
-    return struct.pack(">QQII", *mark)
+def _packed_pin(mark, kind, mode):
+    dev, ino, uid, perms = mark
+    require(all(type(value) is int for value in mark) and
+            -(1 << 31) <= dev < 1 << 32 and 0 < ino <= MAX_U64 and
+            0 <= uid < 1 << 32 and perms == mode, "invalid launch pin")
+    return struct.pack(">QQII", dev & 0xffffffff, ino, uid, kind | perms)
 
 
 def _path_bytes(path):
-    data = os.fsencode(absolute(path))
-    require(0 < len(data) <= MAX_PATH, "launch path outside bound")
+    data = os.fsencode(path)
+    require(2 <= len(data) <= MAX_PATH and data.startswith(b"/") and b"\0" not in data and
+            all(part not in (b"", b".", b"..") for part in data[1:].split(b"/")),
+            "noncanonical launch path")
     return struct.pack(">I", len(data)) + data
+
+
+def _digest(value):
+    raw = hex32(value)
+    require(any(raw), "zero launch digest")
+    return raw
 
 
 def _projected_file(file):
     if file is None:
-        return b"\0"
-    return b"\1" + _packed_pin(file.pin) + struct.pack(">Q", file.size) + hex32(file.sha256)
+        return bytes(56)
+    require(type(file.size) is int and 0 < file.size < sys.maxsize, "invalid image size")
+    return _packed_pin(file.pin, stat.S_IFREG, 0o500) + _digest(file.sha256)
 
 
 def _named_file(file):
-    return b"\0" if file is None else b"\1" + _path_bytes(file.path) + _projected_file(file)[1:]
+    return bytes(60) if file is None else _path_bytes(file.path) + _projected_file(file)
 
 
 def launch_bytes(history, *, nonce, inventory_sha, entry_sha, build_sha, runner, companion,
-                 worker, case_pin, trace, start_ms, end_ms):
-    """Canonical NDLR/NDPI v1 pair. See this function and test_stage for the wire ABI."""
+                 worker, case_root, case_pin, trace, start_ms, end_ms):
+    """Encode the reviewed NDPL/NDPP v1 pair from the already checked pins."""
     history.validate()
-    require(type(nonce) is bytes and len(nonce) == 32, "invalid invocation nonce")
-    require(end_ms == budget_end(start_ms, history.rows, history.waits), "incorrect launch budget")
+    require(type(nonce) is bytes and len(nonce) == 32 and any(nonce), "invalid invocation nonce")
+    require(type(end_ms) is int and end_ms == budget_end(start_ms, history.rows, history.waits),
+            "incorrect launch budget")
     require((trace.size, trace.sha256) == (history.trace.size, history.trace.sha256),
             "launch trace differs from approved inventory")
-    require((companion is not None) == (history.route == "private") and
-            (worker is None or (history.lane == "handoff" and companion is not None)),
+    private_route = history.route == "private"
+    require(runner is not None and (companion is not None) == private_route and
+            (worker is not None) == (private_route and history.lane == "handoff"),
             "launch executables differ from the reviewed route")
-    # Rollout uses lane codes 1..4 on private frames. Public frozen consumers
-    # never receive these records and have no frame lane codes.
-    require(history.lane in LANES, "no launch ABI for frozen public consumers")
+    if worker is not None:
+        require(worker.path == companion.path.with_name("noko") and worker.size <= MAX_WORKER_BYTES,
+                "invalid handoff worker sibling")
+    require(history.lane in LANES, "no launch ABI for unbound public consumers")
     scalars = struct.pack(">HBBBI", 1, LANES[history.lane], history.schema, history.start, history.rows)
-    hashes = b"".join(map(hex32, (inventory_sha, entry_sha, history.model.sha256,
-                                 trace.sha256, build_sha)))
-    timing = _packed_pin(case_pin) + struct.pack(">QQ", start_ms, end_ms)
-    record = (b"NDLR" + scalars + nonce + hashes + _named_file(runner) + _named_file(companion) +
-              _named_file(worker) + timing + struct.pack(">Q", trace.size) + _packed_pin(trace.pin))
+    hashes = b"".join(map(_digest, (inventory_sha, entry_sha, history.model.sha256,
+                                   trace.sha256, build_sha)))
+    root = _packed_pin(case_pin, stat.S_IFDIR, 0o700)
+    timing = struct.pack(">QQQ", start_ms, end_ms, wait_budget(history.rows, history.waits))
+    record = (b"NDPL" + scalars + nonce + hashes + _named_file(runner) + _named_file(companion) +
+              _named_file(worker) + _path_bytes(case_root) + root + _path_bytes(trace.path) +
+              _packed_pin(trace.pin, stat.S_IFREG, 0o400) + struct.pack(">Q", trace.size) + timing)
     projection = None
-    if companion:
-        projection = (b"NDPI" + scalars + nonce + bytes.fromhex(sha(record)) + hashes +
-                      _projected_file(companion) + _projected_file(worker) + timing)
+    if companion is not None:
+        projection = (b"NDPP" + scalars + nonce + hashlib.sha256(record).digest() + hashes +
+                      _projected_file(companion) + _projected_file(worker) + root + timing)
+    require(len(record) <= 8192, "launch record exceeds reader bound")
     return record, projection
 
 
@@ -912,7 +990,8 @@ def record_fd(file):
         fd = os.open(file.path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
         try:
             st = os.fstat(fd)
-            require(pin(st) == file.pin and st.st_nlink == 1 and st.st_size == file.size and
+            require(stat.S_ISREG(st.st_mode) and pin(st) == file.pin and st.st_nlink == 1 and
+                    0 < st.st_size == file.size <= 8192 and
                     os.path.samestat(st, file.path.lstat()), "launch descriptor differs")
             require(len(data := os.pread(fd, file.size + 1, 0)) == file.size and
                     sha(data) == file.sha256 and signature(st) == signature(os.fstat(fd)),
@@ -929,24 +1008,71 @@ def read_pinned(file):
     return content.getvalue()
 
 
+def _invalid_constant(value):
+    raise Rejected(f"invalid JSON constant: {value}")
+
+
 def _companion_evidence(output, history, record):
-    """Collect the runner's terminal process report and separate diagnostic log."""
-    log = output / "companion.log"
-    item = inspect_file(log, mode=0o600)
-    record["companionLog"] = item.record()
-    result = inspect_file(output / "companion.json", mode=0o600, limit=65536)
-    status = json.loads(read_pinned(result), object_pairs_hook=_unique_object)
-    record["companionProcess"] = result.record()
-    require(isinstance(status, dict) and type(status.get("exitStatus")) is int,
-            "runner did not record the companion wait status")
-    record["companionExitStatus"] = status["exitStatus"]
-    require(status["exitStatus"] == 0 and
-            status.get("readerEOF") is True and status.get("logsComplete") is True,
-            "runner did not report completed companion IO and successful wait")
+    """Preserve each diagnostic independently, even when another is missing."""
+    items, data, errors = {}, {}, []
+    for label, leaf in (("companionLog", "companion.log"),
+                        ("companionStderrLog", "companion.stderr.log"),
+                        ("companionProcess", "companion.json")):
+        try:
+            content = io.BytesIO()
+            item = inspect_file(output / leaf, mode=0o600, output=content,
+                                limit=65536 if label == "companionProcess" else None)
+            items[label], data[label] = item, content.getvalue()
+            record[label] = item.record()
+        except (OSError, ValueError, Rejected) as error:
+            errors.append(str(error))
+    status = None
+    if "companionProcess" in data:
+        try:
+            status = json.loads(data["companionProcess"].decode("utf-8"), object_pairs_hook=_unique_object,
+                                parse_constant=_invalid_constant)
+            require(isinstance(status, dict), "companion report must be an object")
+            record["companionExitStatus"] = status.get("exitStatus")
+        except (ValueError, Rejected) as error:
+            errors.append(str(error))
+    for item in items.values():
+        try:
+            verify(item, mode=0o600)
+        except (OSError, Rejected) as error:
+            errors.append(str(error))
+    record["companionErrors"] = errors
+    require(not errors, "companion evidence: " + "; ".join(errors))
+    require(status.get("launchSha") == record["launch"]["sha256"] and
+            type(status.get("pid")) is int and status["pid"] > 1 and
+            type(status.get("rawStatus")) is int and status["rawStatus"] == 0 and
+            type(status.get("exitStatus")) is int and status["exitStatus"] == 0 and
+            all(status.get(key) is True for key in ("closedFrame", "readerEOF", "reaped", "logsComplete")) and
+            all(status.get(key) is False for key in ("forced", "uncertain")) and
+            "firstError" in status and status["firstError"] is None and
+            type(status.get("cleanupCount")) is int and status["cleanupCount"] == 0 and
+            status.get("cleanupErrors") == [], "runner did not report clean companion completion")
+    stdout, stderr = items["companionLog"], items["companionStderrLog"]
+    require(stdout.pin[:2] != stderr.pin[:2] and
+            canonical(status.get("stdout")) == canonical(stdout.record()) and
+            canonical(status.get("stderr")) == canonical(stderr.record()), "companion diagnostic pins differ")
     if history.lane == "approval":
-        native_tests.exact([APPROVAL_TEST], status["exitStatus"], read_pinned(item).decode(errors="replace"))
-    verify(item, mode=0o600)
-    verify(result, mode=0o600)
+        transcript = data["companionLog"] + b"\n" + data["companionStderrLog"]
+        native_tests.exact([APPROVAL_TEST], status["exitStatus"], transcript.decode("utf-8"))
+
+
+@contextmanager
+def history_workspace(build_root, process, private_route):
+    private_dir(build_root)
+    path = Path(tempfile.mkdtemp(prefix="run.", dir=build_root))
+    process["workspace"] = str(path)
+    try:
+        yield path
+    finally:
+        if ("pid" not in process or
+                (process.get("reaped") is True and not process.get("forced") and
+                 not process.get("uncertain") and not process.get("cleanupErrors") and
+                 (not private_route or process.get("companionComplete") is True))):
+            shutil.rmtree(path)
 
 
 def run_history(inventory, identity, *, runner, output, build_root, build=None,
@@ -976,7 +1102,7 @@ def run_history(inventory, identity, *, runner, output, build_root, build=None,
             require(build.lane == history.lane and build.runner == runner and
                     bool(build.worker) == (history.lane == "handoff"), "build binding mismatch")
             build.check()
-        case_pin = private_dir(output)
+        output_pin = private_dir(output)
         trace = copy(history.trace, output / "trace.itf.json")
         verify(trace, mode=0o400)
         require((public_preflight is not None) == frozen, "wrong frozen public preflight")
@@ -986,9 +1112,26 @@ def run_history(inventory, identity, *, runner, output, build_root, build=None,
         build_receipt = build.receipt if build else runner.receipt
         record.update(inventory=inventory.sha256, entry=entry_sha, generation=inventory.generation.record(),
                       build=build_receipt.record(), trace=trace.record(), runner=runner.executable.record(),
-                      rows=history.rows, lane=history.lane, route=history.route, casePin=case_pin)
-        with workspace(build_root) as scratch:
+                      rows=history.rows, lane=history.lane, route=history.route, outputPin=output_pin)
+        with history_workspace(absolute(build_root), process, history.route == "private") as scratch:
             env = environment(scratch)
+            layout = {}
+            if not frozen:
+                case_root = scratch / "case"
+                case_root.mkdir(mode=0o700)
+                for leaf in ("home", "scratch", "config", "data", "state", "cache"):
+                    child = case_root / leaf
+                    _path_bytes(child)
+                    child.mkdir(mode=0o700)
+                    layout[child] = private_dir(child)
+                case_pin = layout[case_root] = private_dir(case_root)
+                record.update(caseRoot=str(case_root), casePin=case_pin,
+                              caseChildren={path.name: mark for path, mark in layout.items() if path != case_root})
+            entry = None
+            if history.lane == "handoff" and (history.route == "private" or history.schema == 2):
+                entry = write(output / "entry.json", canonical(history.record()))
+                require(entry.sha256 == entry_sha, "sealed entry changed")
+                record["entryFile"] = entry.record()
             started = now_ms()
             end = budget_end(started, history.rows, history.waits)
             record.update(startMs=started, endMs=end)
@@ -999,20 +1142,29 @@ def run_history(inventory, identity, *, runner, output, build_root, build=None,
                     history, nonce=secrets.token_bytes(32), inventory_sha=inventory.sha256,
                     entry_sha=entry_sha, build_sha=build_receipt.sha256, runner=runner.executable,
                     companion=build.executable if build else None, worker=build.worker if build else None,
-                    case_pin=case_pin, trace=trace, start_ms=started, end_ms=end)
+                    case_root=case_root, case_pin=case_pin, trace=trace, start_ms=started, end_ms=end)
                 launch = write(output / "launch.bin", raw)
                 record["launch"] = launch.record()
                 if peer is not None:
                     projection = write(output / "projection.bin", peer)
                     record["projection"] = projection.record()
 
+            def check_layout():
+                require(private_dir(output) == output_pin, "output root replaced")
+                for path, mark in layout.items():
+                    require(private_dir(path) == mark, f"case directory replaced: {path}")
+
             def run(records):
                 runner.check()
                 if build:
                     build.check()
-                require(private_dir(output) == case_pin, "case root replaced")
+                check_layout()
                 verify(trace, mode=0o400)
-                return supervise(argv, output, env, end, output, process, records)
+                for file in (entry, launch, projection):
+                    if file is not None:
+                        verify(file, mode=0o400)
+                require(started <= now_ms() < end - 8000, "launch admission expired")
+                return supervise(argv, output, env, end - 8000, output, process, records, abort_end=end)
 
             try:
                 if launch is None:
@@ -1029,6 +1181,7 @@ def run_history(inventory, identity, *, runner, output, build_root, build=None,
                 if history.route == "private":
                     try:
                         _companion_evidence(output, history, record)
+                        process["companionComplete"] = True
                     except (OSError, ValueError, Rejected, native_tests.Rejected) as error:
                         process["cleanupErrors"] = [*process.get("cleanupErrors", []), str(error)]
                 try:
@@ -1039,10 +1192,10 @@ def run_history(inventory, identity, *, runner, output, build_root, build=None,
                     verify(inventory.generation)
                     verify(history.trace)
                     verify(trace, mode=0o400)
-                    for file in (launch, projection):
+                    for file in (entry, launch, projection):
                         if file is not None:
                             verify(file, mode=0o400)
-                    require(private_dir(output) == case_pin, "case root replaced")
+                    check_layout()
                 except (OSError, Rejected) as error:
                     process["cleanupErrors"] = [*process.get("cleanupErrors", []), str(error)]
             require(not process.get("cleanupErrors"), "post-run evidence or cleanup failed")
