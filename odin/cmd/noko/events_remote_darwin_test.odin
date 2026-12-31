@@ -198,7 +198,8 @@ source_watchdog :: proc(watch: Source_Watchdog) {
 }
 
 @(private = "file")
-source_test_serve :: proc(t: ^testing.T, peer: ^Source_Peer, frame: string, dry := false, wait_ms := 8000) -> int {
+source_test_serve :: proc(t: ^testing.T, peer: ^Source_Peer, frame: string, dry := false, wait_ms := 8000,
+		offline_exchange: Ees_Remote_Driver = {}) -> int {
 	hookintake.stop_clear()
 	defer hookintake.stop_clear()
 	old := posix.dup(posix.FD(0))
@@ -229,6 +230,7 @@ source_test_serve :: proc(t: ^testing.T, peer: ^Source_Peer, frame: string, dry 
 		if !testing.expect(t, written && write_closed && read_closed) do return -1
 		drivers: Ees_Remote_Drivers
 		drivers[.Telegram_Updates] = {user = peer, exchange = source_peer_exchange}
+		if offline_exchange.exchange != nil do drivers[.Telegram_Updates] = offline_exchange
 		if peer.phase == 3 {
 			drivers[.Telegram_Updates].open = source_peer_open
 			drivers[.Telegram_Updates].current = source_peer_cut
@@ -348,6 +350,95 @@ events_remote_owner_revokes_while_a_completion_is_in_flight :: proc(t: ^testing.
 	peer := Source_Peer{phase = 5}
 	if !testing.expect_value(t, source_test_serve(t, &peer, SOURCE_FRAME, wait_ms = 4000), 0) do return
 	testing.expect(t, peer.calls == 2 && !peer.wrong)
+	testing.expect(t, !os.exists(fmt.tprintf("%s/receipts.jsonl", box.events)))
+	cp, err := os.read_entire_file(source_test_checkpoint(&box), context.temp_allocator)
+	testing.expect(t, err == nil && strings.contains(string(cp), `"position":{"batch":1,"token":"10"}`) &&
+		strings.contains(string(cp), `"seen_count":0`))
+}
+
+@(private = "file")
+source_ancestor_acl_refusal :: proc(t: ^testing.T, path: string) {
+	name, err := strings.clone_to_cstring(path, context.temp_allocator)
+	if !testing.expect(t, err == nil) do return
+	fd := posix.open(name, EES_SOURCE_FLAGS, {})
+	if !testing.expect(t, fd >= 0, path) do return
+	defer testing.expect(t, posix.close(fd) == .OK)
+	defer testing.expect(t, ancestor_fixture_set_acl(i32(fd), {}), path)
+	if !testing.expect(t, ancestor_fixture_set_acl(i32(fd), {ANCESTOR_FIXTURE_DENY}), path) do return
+
+	peer := Source_Peer{phase = 1}
+	testing.expect_value(t, source_test_serve(t, &peer, SOURCE_FRAME), 1)
+	testing.expect_value(t, peer.calls, 0)
+	testing.expect_value(t, sync.atomic_load(&peer.timed_out), u32(0))
+}
+
+@(test)
+events_ancestor_serve_refuses_acls_on_private_objects :: proc(t: ^testing.T) {
+	box: Source_Box
+	defer source_box_close(&box)
+	if !source_box_open(t, &box) do return
+	first: Source_Peer
+	if !testing.expect_value(t, source_test_serve(t, &first, SOURCE_FRAME), 0) do return
+	if !testing.expect(t, first.calls == 2 && !first.wrong && sync.atomic_load(&first.timed_out) == 0) do return
+
+	base := box.events[:len(box.events)-len("/events")]
+	state := fmt.tprintf("%s/sources.v1", box.events)
+	checkpoint := source_test_checkpoint(&box)
+	key := evs.digest_text(evs.digest_fields({"inbox"}))
+	reservation := fmt.tprintf("%s/remote-%s", state, string(key[:]))
+	for path in ([]string{base, box.events, fmt.tprintf("%s/events.json", box.events),
+		fmt.tprintf("%s/source-grants.json", box.events), state, reservation, checkpoint}) {
+		source_ancestor_acl_refusal(t, path)
+	}
+
+	grant, err := strings.clone_to_cstring(fmt.tprintf("%s/source-grants.json", box.events), context.temp_allocator)
+	alias, alias_err := strings.clone_to_cstring(fmt.tprintf("%s/alias", box.events), context.temp_allocator)
+	if !testing.expect(t, err == nil && alias_err == nil && posix.link(grant, alias) == .OK) do return
+	denied: Source_Peer
+	testing.expect_value(t, source_test_serve(t, &denied, SOURCE_FRAME), 1)
+	testing.expect_value(t, denied.calls, 0)
+	if !testing.expect(t, posix.unlink(alias) == .OK) do return
+
+	reopened := Source_Peer{phase = 1}
+	testing.expect_value(t, source_test_serve(t, &reopened, SOURCE_FRAME), 0)
+	testing.expect(t, reopened.calls == 1 && !reopened.wrong && sync.atomic_load(&reopened.timed_out) == 0)
+}
+
+@(private = "file")
+Source_Ancestor_Change :: struct {
+	peer: Source_Peer,
+	ancestor: i32,
+	changed, cancelled: bool, // single exchange worker writes, test reads after serve joins
+}
+
+@(private = "file")
+source_ancestor_grant_in_flight :: proc(user: rawptr, request: evs.Remote_Request) -> evs.Remote_Observation {
+	fixture := (^Source_Ancestor_Change)(user)
+	result := source_peer_exchange(&fixture.peer, request)
+	if fixture.peer.calls == 2 && result.result == .Page {
+		fixture.changed = ancestor_fixture_set_acl(fixture.ancestor, {ANCESTOR_FIXTURE_ALLOW})
+		fixture.cancelled = request.cancelled(request.cancel_user)
+	}
+	return result
+}
+
+@(test)
+events_ancestor_serve_fences_grant_added_in_flight :: proc(t: ^testing.T) {
+	box: Source_Box
+	defer source_box_close(&box)
+	if !source_box_open(t, &box) do return
+	parent, found := ees_open_directory(box.path)
+	if !testing.expect_value(t, found, Ees_Found.Ok) do return
+	defer testing.expect(t, posix.close(posix.FD(parent)) == .OK)
+	defer testing.expect(t, ancestor_fixture_set_acl(parent, {}))
+
+	// lifetime: the test owns fixture and its fd until serve joins the worker.
+	fixture := Source_Ancestor_Change{ancestor = parent}
+	driver := Ees_Remote_Driver{user = &fixture, exchange = source_ancestor_grant_in_flight}
+	// The watchdog ends the observation period once the disabled reader stops
+	// producing events. Cancellation and the durable checkpoint carry the verdict.
+	testing.expect_value(t, source_test_serve(t, &fixture.peer, SOURCE_FRAME, wait_ms = 4000, offline_exchange = driver), 0)
+	testing.expect(t, fixture.peer.calls == 2 && !fixture.peer.wrong && fixture.changed && fixture.cancelled)
 	testing.expect(t, !os.exists(fmt.tprintf("%s/receipts.jsonl", box.events)))
 	cp, err := os.read_entire_file(source_test_checkpoint(&box), context.temp_allocator)
 	testing.expect(t, err == nil && strings.contains(string(cp), `"position":{"batch":1,"token":"10"}`) &&

@@ -32,6 +32,14 @@ original decimal timestamp for replies and bounds history pagination before
 advancing. A Matrix sync with a limited timeline after the baseline holds the
 settled position so a gap cannot silently discard events.
 
+Use an owner-private, ACL-free BASE and events directory. Keep the
+configuration, grants, checkpoints and locks ACL-free as well. On macOS, BASE
+can sit below the local account's canonical `/Users/<name>` home when the
+home's ACL consists of the standard `everyone deny delete` entry with no ACL
+or inheritance flags. Leave that home ACL in place. Put BASE in a private
+subdirectory and use its canonical path. Remote serve checks the walk again before polling or
+applying a result, so an ACL change can stop the reader.
+
 Use a version 2 `BASE/events/source-grants.json`. Match each live row to the
 exact source ID, adapter, account, endpoint, operation and channel list.
 Use the lowercase SHA-256 of the exact `events.json` bytes for

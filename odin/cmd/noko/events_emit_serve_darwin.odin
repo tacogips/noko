@@ -44,7 +44,9 @@ EES_USAGE_EMIT :: "Usage: noko events emit <source_id> --event-file PATH [--file
 EES_USAGE_SERVE :: "Usage: noko events serve [--limit N] [--dry-run|--read-only] [--mock-scenario PATH]\n" +
 	"  [--scope project|user|all|auto] [--runtime-environment-channel stdin]\n" +
 	"  [--routine-store ROOT] [--source-grants [--remote-sources [--chat-replies]]]\n" +
-	"Remote sources require a version 2 grant and an initial credential frame on stdin.\n" + EES_USAGE_GRANT +
+	"Remote sources require a version 2 grant and an initial credential frame on stdin.\n" +
+	"Keep the remote event BASE and its private event files and directories ACL-free.\n" +
+	"Above BASE, macOS permits the local account home's standard everyone deny delete ACL.\n" + EES_USAGE_GRANT +
 	"Cron sources fire while the server runs. With --routine-store the active routines of ROOT fire too.\n" +
 	EES_CHAT_HELP
 
@@ -154,12 +156,26 @@ ees_meta :: proc(st: posix.stat_t) -> sch.File_Meta {
 
 // Walks without following links. Every component belongs to the caller or to
 // root and is not writable by others. The caller closes the descriptor.
-ees_open_directory :: proc(path: string, no_acl := false) -> (i32, Ees_Found) {
+ees_open_directory :: proc(path: string) -> (i32, Ees_Found) {
+	return ees_walk_directory(path, nil)
+}
+
+@(private)
+Ees_Directory_Check :: #type proc(fd: i32, st: posix.stat_t, prefix: string, ancestor: bool) -> bool
+
+// A caller supplying a component check must pass a canonical path, so the
+// bytes left after each component determine whether a real child follows it.
+@(private)
+ees_walk_directory :: proc(path: string, check: Ees_Directory_Check) -> (i32, Ees_Found) {
 	if !ees_absolute(path) {
 		return -1, .Unsafe
 	}
 	current := i32(posix.open("/", {.DIRECTORY, .NOFOLLOW, .CLOEXEC}, {}))
 	if current < 0 {
+		return -1, .Unsafe
+	}
+	if check != nil && !ees_walk_component(current, "/", true, check) {
+		_ = posix.close(posix.FD(current))
 		return -1, .Unsafe
 	}
 	rest := path
@@ -175,20 +191,31 @@ ees_open_directory :: proc(path: string, no_acl := false) -> (i32, Ees_Found) {
 		copy(name[:], part)
 		following := i32(posix.openat(posix.FD(current), cstring(&name[0]), {.DIRECTORY, .NOFOLLOW, .CLOEXEC}, {}))
 		why := posix.errno()
-		_ = posix.close(posix.FD(current))
+		closed := posix.close(posix.FD(current))
+		if check != nil && closed != .OK {
+			if following >= 0 do _ = posix.close(posix.FD(following))
+			return -1, .Unsafe
+		}
 		if following < 0 {
 			return -1, .Absent if why == .ENOENT else .Unsafe
 		}
 		current = following
-		st: posix.stat_t
-		mode_ok := posix.fstat(posix.FD(current), &st) == .OK && posix.S_ISDIR(st.st_mode) &&
-			(st.st_uid == posix.geteuid() || st.st_uid == 0) && transmute(u16)st.st_mode & 0o022 == 0
-		if !mode_ok || (no_acl && !ees_remote_no_acl(current)) {
+		end := len(path) - len(rest)
+		if rest != "" do end -= 1 // exclude the separator before the next component
+		if !ees_walk_component(current, path[:end], rest != "", check) {
 			_ = posix.close(posix.FD(current))
 			return -1, .Unsafe
 		}
 	}
 	return current, .Ok
+}
+
+@(private = "file")
+ees_walk_component :: proc(fd: i32, prefix: string, ancestor: bool, check: Ees_Directory_Check) -> bool {
+	st: posix.stat_t
+	return posix.fstat(posix.FD(fd), &st) == .OK && posix.S_ISDIR(st.st_mode) &&
+		(st.st_uid == posix.geteuid() || st.st_uid == 0) && transmute(u16)st.st_mode & 0o022 == 0 &&
+		(check == nil || check(fd, st, prefix, ancestor))
 }
 
 // Reads one whole regular file of at most limit bytes and closes fd.

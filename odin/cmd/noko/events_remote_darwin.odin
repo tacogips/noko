@@ -11,7 +11,6 @@ import "core:time"
 import catalog "../../catalog"
 import sch "../../eventschedules"
 import hookintake "../../hookintake"
-import localconfig "../../localconfig"
 import evs "../../eventsserve"
 
 // Provider state lives until close, after the owner has cancelled and joined
@@ -137,55 +136,6 @@ ees_remote_disjoint :: proc(a, b: evs.Remote_Descriptor) -> bool {
 		}
 	}
 	return true
-}
-
-foreign import event_acl "system:c"
-foreign event_acl {
-	@(private = "file", link_name = "acl_get_fd_np")
-	ees_remote_acl_get :: proc "c" (fd, kind: i32) -> rawptr ---
-	@(private = "file", link_name = "acl_get_entry")
-	ees_remote_acl_entry :: proc "c" (acl: rawptr, id: i32, entry: ^rawptr) -> i32 ---
-	@(private = "file", link_name = "acl_free")
-	ees_remote_acl_free :: proc "c" (acl: rawptr) -> i32 ---
-}
-
-ees_remote_no_acl :: proc(fd: i32) -> bool {
-	ACL_TYPE_EXTENDED :: 0x00000100
-	ACL_FIRST_ENTRY :: 0
-	acl := ees_remote_acl_get(fd, ACL_TYPE_EXTENDED)
-	if acl == nil do return posix.errno() == .ENOENT
-	entry: rawptr
-	missing := ees_remote_acl_entry(acl, ACL_FIRST_ENTRY, &entry) != 0 && posix.errno() == .EINVAL
-	return ees_remote_acl_free(acl) == 0 && missing
-}
-
-ees_remote_pin_base :: proc(host: ^Ees_Sources) -> bool {
-	r := &host.remote
-	root := host.config.root
-	if !strings.has_suffix(root, "/events") || !localconfig.valid_root(root) do return false
-	r.base = root[:len(root)-len("/events")]
-	if !localconfig.valid_root(r.base) do return false
-	r.base_fd, _ = ees_open_directory(r.base, no_acl = true)
-	if r.base_fd < 0 || posix.fstat(posix.FD(r.base_fd), &r.base_info) != .OK ||
-	   !sch.root_admitted(ees_meta(r.base_info)) || !ees_remote_no_acl(r.base_fd) ||
-	   !ees_remote_no_acl(host.config.root_fd) {
-		return false
-	}
-	return ees_remote_base_current(host)
-}
-
-@(private = "file")
-ees_remote_base_current :: proc(host: ^Ees_Sources) -> bool {
-	r := &host.remote
-	fd, found := ees_open_directory(r.base, no_acl = true)
-	if found != .Ok do return false
-	base, named, opened: posix.stat_t
-	ok := posix.fstat(posix.FD(fd), &base) == .OK && ees_same_file(base, r.base_info) &&
-		sch.root_admitted(ees_meta(base)) && ees_remote_no_acl(fd) &&
-		posix.fstatat(posix.FD(fd), "events", &named, {.SYMLINK_NOFOLLOW}) == .OK &&
-		posix.fstat(posix.FD(host.config.root_fd), &opened) == .OK &&
-		ees_same_file(named, opened) && sch.root_admitted(ees_meta(named)) && ees_remote_no_acl(host.config.root_fd)
-	return posix.close(posix.FD(fd)) == .OK && ok
 }
 
 ees_remote_private_named :: proc(dir: i32, name: cstring) -> bool {
