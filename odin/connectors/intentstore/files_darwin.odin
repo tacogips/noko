@@ -21,12 +21,7 @@ private_directory :: proc(dir: posix.FD) -> bool {
 	   u32(transmute(posix._mode_t)info.st_mode) != 0o040700 || info.st_uid != posix.geteuid() {
 		return false
 	}
-	acl := marker_acl_get(dir, 0x100) // ACL_TYPE_EXTENDED
-	if acl != nil {
-		marker_acl_free(acl)
-		return false
-	}
-	return posix.errno() == .ENOENT
+	return no_extended_acl(dir)
 }
 
 publish :: proc(dir: posix.FD, final_name: cstring, data: []u8) -> bool {
@@ -42,7 +37,7 @@ publish :: proc(dir: posix.FD, final_name: cstring, data: []u8) -> bool {
 	leaf := cstring(&temp[0])
 	fd := posix.openat(dir, leaf, {.WRONLY, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC}, {.IRUSR, .IWUSR})
 	if fd < 0 {return false}
-	written := posix.fchmod(fd, {.IRUSR, .IWUSR}) == .OK && write_all(fd, data) && private_payload_ok(fd, len(data))
+	written := posix.fchmod(fd, {.IRUSR, .IWUSR}) == .OK && write_all(fd, data) && private_regular(fd, len(data))
 	full_sync := transmute(posix.FCNTL_Cmd)i32(51) // Darwin F_FULLFSYNC
 	synced := written && posix.fcntl(fd, full_sync, c.int(0)) == 0
 	closed := posix.close(fd)
@@ -51,8 +46,7 @@ publish :: proc(dir: posix.FD, final_name: cstring, data: []u8) -> bool {
 	return published && cleaned && posix.fsync(dir) == .OK
 }
 
-@(private)
-private_payload_ok :: proc(fd: posix.FD, size: int) -> bool {
+private_regular :: proc(fd: posix.FD, size: int) -> bool {
 	info: posix.stat_t
 	if posix.fstat(fd, &info) != .OK || info.st_uid != posix.geteuid() ||
 	   info.st_nlink != 1 || i64(info.st_size) != i64(size) ||
@@ -88,7 +82,7 @@ read :: proc(dir: posix.FD, leaf: cstring, bytes: []u8) -> bool {
 
 // Borrows an already-open file, leaving close and directory sync to its owner.
 read_open :: proc(fd: posix.FD, bytes: []u8) -> bool {
-	return private_payload_ok(fd, len(bytes)) && read_payload(fd, bytes)
+	return private_regular(fd, len(bytes)) && read_payload(fd, bytes)
 }
 
 Publication :: enum {Uncertain, Exists, Durable}
@@ -98,7 +92,7 @@ Publication :: enum {Uncertain, Exists, Durable}
 create_once :: proc(dir: posix.FD, leaf: cstring, bytes: []u8) -> Publication {
 	fd := posix.openat(dir, leaf, {.WRONLY, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC}, {.IRUSR, .IWUSR})
 	if fd < 0 {return .Exists if posix.errno() == .EEXIST else .Uncertain}
-	written := posix.fchmod(fd, {.IRUSR, .IWUSR}) == .OK && write_all(fd, bytes) && private_payload_ok(fd, len(bytes))
+	written := posix.fchmod(fd, {.IRUSR, .IWUSR}) == .OK && write_all(fd, bytes) && private_regular(fd, len(bytes))
 	full_sync := transmute(posix.FCNTL_Cmd)i32(51) // Darwin F_FULLFSYNC
 	synced := written && posix.fcntl(fd, full_sync, c.int(0)) == 0
 	closed := posix.close(fd)
@@ -115,4 +109,13 @@ write_all :: proc(fd: posix.FD, data: []u8) -> bool {
 		written += int(count)
 	}
 	return true
+}
+
+no_extended_acl :: proc(fd: posix.FD) -> bool {
+	acl := marker_acl_get(fd, 0x100) // ACL_TYPE_EXTENDED
+	if acl != nil {
+		marker_acl_free(acl)
+		return false
+	}
+	return posix.errno() == .ENOENT
 }

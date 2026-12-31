@@ -15,7 +15,7 @@ Family :: enum u8 {Invalid, Docs, Sheets, Drive, Calendar, Gmail}
 Subject :: struct {
 	family: Family,
 	operation: string,
-	binding, preview, request: Digest,
+	principal, binding, preview, request: Digest,
 }
 
 Frozen :: struct {
@@ -45,4 +45,20 @@ Approval :: struct {
 	id: ID,
 	confirmation, commitment: Digest,
 	issued, expires: i64,
+}
+
+// The foreground claim checks both predicates immediately before and after
+// the durable fence. Reaching the deadline while syncing spends the approval.
+Claim_Gate :: struct {
+	ctx: rawptr,
+	now: proc(ctx: rawptr) -> i64,
+	active: proc(ctx: rawptr) -> bool,
+}
+
+// A status reader supplies only the selected operation and current authenticated
+// owner/account identity. It cannot use this to recover frozen private input.
+Status_Subject :: struct {
+	family: Family,
+	operation: string,
+	principal: Digest,
 }

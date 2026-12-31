@@ -2,6 +2,7 @@
 // One thread; nothing is kept between two calls.
 package connector_googledocs
 
+import "core:mem"
 import "core:strconv"
 import "core:strings"
 import "core:time"
@@ -10,6 +11,7 @@ import auth "../auth"
 import google "../google"
 import secret "../secret"
 import transport "../transport"
+import http "../../../vendor/odin-http-client/odin/http"
 
 Env :: struct { // borrowed pointers only; one thread
 	google: ^google.Env, // store, token client, clock
@@ -40,6 +42,7 @@ Session :: struct {
 	r:     ^Request,
 	lease: auth.Lease,
 	login: Maybe(auth.Login), // of the first lease; every later one must match
+	saved: ^Saved_Run, // synchronous authority, nil for the direct command
 	fetched: bool, // the first fetch uses the lease acquired by the command
 }
 
@@ -55,7 +58,16 @@ session_destroy :: proc(s: ^Session) {
 @(private)
 session_lease :: proc(s: ^Session, rejected: u64) -> Outcome {
 	auth.lease_destroy(&s.lease)
-	lease, st := google.lease(s.env.google, s.r.values[.Account], COMMANDS[s.r.op].need, rejected, s.login)
+	lease: auth.Lease
+	st: google.Status
+	if s.saved != nil {
+		g := s.saved.guard
+		if !saved_live(g) {return {status = .Cancelled}}
+		lease, st = g.acquire(g.ctx, s.r.values[.Account], COMMANDS[s.r.op].need, rejected)
+		if st == .Ok && (lease.login != g.login || !saved_lease_live(s, &lease)) {st = .Replaced}
+	} else {
+		lease, st = google.lease(s.env.google, s.r.values[.Account], COMMANDS[s.r.op].need, rejected, s.login)
+	}
 	if st != .Ok {
 		auth.lease_destroy(&lease)
 		if st == .Cancelled {return {status = .Cancelled}}
@@ -82,6 +94,7 @@ Kind :: enum u8 {
 	Start, // opens an upload session; creates no file
 	Part, // a part of an upload that is not the last one
 	Last, // the part with the last byte
+	Probe, // status of an unfinished resumable session
 }
 
 @(private)
@@ -94,6 +107,47 @@ Call :: struct {
 }
 
 @(private)
+wire_request :: proc(c: ^Command, call: Call, media: bool, fields: ^[4]http.Field, buf: []u8) -> transport.Request {
+	method := http.Method.GET
+	n := 1
+	fields[0] = {"Accept", "*/*" if media else "application/json"}
+	fields[1] = {"Content-Type", "application/json"}
+	body := call.body
+	switch call.kind {
+	case .Read:
+		if .Post in c.traits {method, n = .POST, 2}
+	case .Write:
+		method, n = .POST, 2
+		#partial switch c.change {
+		case .Put: method = .PUT
+		case .Patch: method = .PATCH
+		case .Delete: method, n, body = .DELETE, 1, nil
+		}
+	case .Start:
+		method, n = .POST, 4
+		fields[1] = {"Content-Type", "application/json; charset=UTF-8"}
+		fields[2] = {"X-Upload-Content-Length", strconv.write_uint(buf, call.total, 10)}
+		fields[3] = {"X-Upload-Content-Type", "application/octet-stream"}
+	case .Part, .Last, .Probe:
+		method, n = .PUT, 2
+		number: [24]u8
+		w := google.Writer{buffer = buf}
+		google.put(&w, "bytes ")
+		if call.kind == .Probe {
+			google.put(&w, "*/")
+		} else {
+			google.put(&w, strconv.write_uint(number[:], call.from, 10))
+			google.put(&w, "-")
+			google.put(&w, strconv.write_uint(number[:], call.from + u64(len(body)) - 1, 10))
+			google.put(&w, "/")
+		}
+		google.put(&w, strconv.write_uint(number[:], call.total, 10))
+		fields[1] = {"Content-Range", string(buf[:w.n])}
+	}
+	return {method = method, url = call.url, headers = fields[:n], body = body}
+}
+
+@(private)
 send_once :: proc(s: ^Session, call: Call) -> (sent: Sent) {
 	c := &COMMANDS[s.r.op]
 	media := call.kind == .Read && .Media in c.traits
@@ -103,110 +157,33 @@ send_once :: proc(s: ^Session, call: Call) -> (sent: Sent) {
 	case .Read:        limits.total = media ? 120 * time.Second : 30 * time.Second
 	case .Write:       limits.total, limits.head = 120 * time.Second, 120 * time.Second
 	case .Start:       limits.total, limits.head = 30 * time.Second, 30 * time.Second
-	case .Part, .Last: limits.total, limits.head = 300 * time.Second, 300 * time.Second
+	case .Part, .Last, .Probe: limits.total, limits.head = 300 * time.Second, 300 * time.Second
 	}
-	credential := transport.Credential {
-		host   = call.host,
-		header = "Authorization",
-		prefix = "Bearer ",
-		value  = s.lease.access, // lifetime: the session, which outlives the call
+	fields: [4]http.Field
+	buffer: [80]u8
+	request := wire_request(c, call, media, &fields, buffer[:])
+	request.credential = transport.Credential{
+		host = call.host, header = "Authorization", prefix = "Bearer ",
+		value = s.lease.access, // lifetime: the session outlives the call
 	}
-	switch call.kind {
-	case .Write:
-		request := transport.Request {
-			method     = .POST,
-			url        = call.url,
-			headers    = {{"Accept", "application/json"}, {"Content-Type", "application/json"}},
-			body       = call.body,
-			credential = credential,
-			limits     = limits,
-			cancel     = s.env.cancel,
-		}
-		#partial switch c.change {
-		case .Put:
-			request.method = .PUT
-		case .Patch:
-			request.method = .PATCH
-		case .Delete:
-			// Neither a body nor its type.
-			request.method, request.body, request.headers = .DELETE, nil, request.headers[:1]
-		}
+	request.limits, request.cancel = limits, s.env.cancel
+	if s.saved != nil {
+		if !saved_lease_live(s, &s.lease) {return {failure = {code = .Cancelled}}}
+		left := time.tick_diff(time.tick_now(), s.saved.guard.deadline)
+		if left <= 0 {return {failure = {code = .Cancelled}}}
+		request.limits.total = min(left, limits.total)
+		request.cancel = s.saved.guard.cancel
+		request.whole = media
+		request.foreground_admission = true
+		request.admission = {s, saved_transport_live}
+		request.before_send = {s, saved_before_send}
+	}
+	if call.path != "" {
+		replace := .Overwrite in s.r.seen
+		when MUTANT == "always_replace" {replace = true}
+		sent.bytes, sent.status, sent.failure = transport.download(s.env.client, request, call.path, replace, s.env.save_probe)
+	} else {
 		sent.response, sent.failure = transport.perform(s.env.client, request)
-	case .Start:
-		number: [24]u8
-		length := strconv.write_uint(number[:], call.total, 10)
-		sent.response, sent.failure = transport.perform(
-			s.env.client,
-			{
-				method = .POST,
-				url = call.url,
-				headers = {
-					{"Accept", "application/json"},
-					{"Content-Type", "application/json; charset=UTF-8"},
-					{"X-Upload-Content-Length", length},
-					{"X-Upload-Content-Type", "application/octet-stream"},
-				},
-				body = call.body,
-				credential = credential,
-				limits = limits,
-				cancel = s.env.cancel,
-			},
-		)
-	case .Part, .Last:
-		buffer: [80]u8
-		number: [24]u8
-		w := google.Writer{buffer = buffer[:]}
-		google.put(&w, "bytes ")
-		google.put(&w, strconv.write_uint(number[:], call.from, 10))
-		google.put(&w, "-")
-		google.put(&w, strconv.write_uint(number[:], call.from + u64(len(call.body)) - 1, 10))
-		google.put(&w, "/")
-		google.put(&w, strconv.write_uint(number[:], call.total, 10))
-		sent.response, sent.failure = transport.perform(
-			s.env.client,
-			{
-				method = .PUT,
-				url = call.url,
-				headers = {{"Accept", "application/json"}, {"Content-Range", string(buffer[:w.n])}},
-				body = call.body,
-				credential = credential,
-				limits = limits,
-				cancel = s.env.cancel,
-			},
-		)
-	case .Read:
-		if .Post in c.traits {
-			sent.response, sent.failure = transport.perform(
-				s.env.client,
-				{
-					method = .POST,
-					url = call.url,
-					headers = {{"Accept", "application/json"}, {"Content-Type", "application/json"}},
-					body = call.body,
-					credential = credential,
-					limits = limits,
-					cancel = s.env.cancel,
-				},
-			)
-		} else if call.path != "" {
-			replace := .Overwrite in s.r.seen
-			when MUTANT == "always_replace" {
-				replace = true
-			}
-			sent.bytes, sent.status, sent.failure = transport.download(
-				s.env.client,
-				{method = .GET, url = call.url, headers = {{"Accept", "*/*"}}, credential = credential, limits = limits, cancel = s.env.cancel},
-				call.path,
-				replace,
-				s.env.save_probe,
-			)
-		} else {
-			accept := media ? "*/*" : "application/json"
-			sent.response, sent.failure = transport.perform(
-				s.env.client,
-				{method = .GET, url = call.url, headers = {{"Accept", accept}}, credential = credential, limits = limits, cancel = s.env.cancel},
-			)
-		}
 	}
 	if sent.failure.code != .None {
 		sent.status = sent.failure.status
@@ -221,7 +198,7 @@ accepts :: proc(kind: Kind, status: int) -> bool {
 	switch kind {
 	case .Read:          return status == 200
 	case .Write, .Start: return status >= 200 && status < 300
-	case .Part, .Last:   return (status >= 200 && status < 300) || status == 308
+	case .Part, .Last, .Probe: return (status >= 200 && status < 300) || status == 308
 	}
 	return false
 }
@@ -240,11 +217,12 @@ outcome_of :: proc(kind: Kind, sent: ^Sent) -> Outcome {
 	}
 	if changes {
 		if f.code == .None && accepts(kind, sent.status) {return {status = .Ok}}
+		if sent.status >= 200 && sent.status < 300 {return {status = .Outcome_Unknown, effect = .Accepted_Unread}}
 		if sent.status >= 400 && sent.status < 500 {
 			body := f.code == .None ? sent.response.body : nil
-			return {status = status_of_http(sent.status, body), http = sent.status}
+			return {status = status_of_http(sent.status, body), http = sent.status, effect = .Rejected}
 		}
-		if f.code == .None || f.delivery != .Not_Sent {return {status = .Outcome_Unknown}}
+		if f.code == .None || f.delivery != .Not_Sent {return {status = .Outcome_Unknown, effect = .Unknown}}
 	}
 	#partial switch f.code {
 	case .None:
@@ -287,12 +265,32 @@ fetch :: proc(s: ^Session, call: Call) -> (Sent, Outcome) {
 	}
 	s.fetched = true
 	renewed := 0
+	current := call
 	for {
-		sent := send_once(s, call)
+		sent := send_once(s, current)
+		if s.saved != nil && current.kind == .Part && sent.failure.delivery == .Unknown &&
+		   sent.status == 0 && saved_transport_live(s) {
+			transport.response_destroy(&sent.response)
+			// A nonfinal part cannot create a file. Probe that same
+			// session and advance only on a validated 308 prefix.
+			current = Call{kind = .Probe, url = call.url, host = call.host, total = call.total}
+			sent = send_once(s, current)
+		}
+		if s.saved != nil && s.saved.claim_denied {
+			transport.response_destroy(&sent.response)
+			return {}, {status = .Admission_Denied}
+		}
 		if sent.status == 401 && renewed < RENEWALS {
 			renewed += 1
 			transport.response_destroy(&sent.response)
-			if o := session_lease(s, s.lease.generation); o.status != .Ok {return {}, o}
+			if o := session_lease(s, s.lease.generation); o.status != .Ok {
+				if call.kind == .Write || call.kind == .Last {
+					failure := o
+					failure.effect = .Rejected
+					return {}, failure
+				}
+				return {}, o
+			}
 			continue
 		}
 		when MUTANT == "retry_write" {
@@ -400,7 +398,10 @@ read_pages :: proc(s: ^Session, url: string, buffer: []u8, out: ^strings.Builder
 	start, opened := envelope_open(out)
 	if !opened {return {status = .Memory}}
 	published := false
-	defer if !published {resize(&out.buf, start)}
+	defer if !published {
+		if s.saved != nil {mem.zero_explicit(raw_data(out.buf[start:]), len(out.buf)-start)}
+		resize(&out.buf, start)
+	}
 	first := true
 	loop: for {
 		sent, o := get(s, {kind = .Read, url = url, host = COMMANDS[s.r.op].host})
@@ -454,15 +455,35 @@ RECEIPT_ROOM :: len(`{"bytes":`) + 20 + len("}\n")
 @(private)
 read_media :: proc(s: ^Session, url: string, out: ^strings.Builder, get: Page_Fetch = fetch) -> Outcome {
 	path := s.r.values[.Output]
+	saved_sink := s.saved != nil && path != ""
 	if path != "" {
 		if len(out.buf) > max(int) - RECEIPT_ROOM || reserve(&out.buf, len(out.buf) + RECEIPT_ROOM) != nil {
 			return {status = .Memory}
 		}
 	}
-	sent, o := get(s, {kind = .Read, url = url, host = COMMANDS[s.r.op].host, path = path})
+	sent, o := get(s, {kind = .Read, url = url, host = COMMANDS[s.r.op].host, path = "" if saved_sink else path})
 	if o.status != .Ok {return o}
 	defer transport.response_destroy(&sent.response)
 	if path != "" {
+		if saved_sink {
+			g := s.saved.guard
+			sink := s.saved.plan.sink
+			token := secret.expose(s.lease.access)
+			if token != "" && strings.contains(string(sent.response.body), token) {
+				return {status = .Redaction_Failure}
+			}
+			found, err := scan(sent.response.body, token, paged = false)
+			if err != nil {return {status = .Memory}}
+			if found.leak {return {status = .Redaction_Failure}}
+			if !saved_transport_live(s) || !g.sink_live(g.ctx, sink) {return {status = .Cancelled}}
+			switch g.sink_commit(g.ctx, sink, sent.response.body) {
+			case .Failed: return {status = .Output_Failed}
+			case .Exists: return {status = .Output_Exists}
+			case .Unsynced: return {status = .Outcome_Unknown, effect = .Unknown}
+			case .Ok: sent.bytes = u64(len(sent.response.body))
+			}
+			s.saved.sink_published = true
+		}
 		number: [24]u8
 		if !emit(out, `{"bytes":`) || !emit(out, strconv.write_uint(number[:], sent.bytes, 10)) || !emit(out, "}\n") {
 			return {status = .Memory}
@@ -509,9 +530,9 @@ load_input :: proc(path: string) -> ([]u8, Outcome) {
 @(private)
 finish_change :: proc(s: ^Session, sent: ^Sent, out: ^strings.Builder, hidden: []string = nil) -> Outcome {
 	body := sent.response.body
-	unusable := Outcome{status = .Outcome_Unknown, detail = UNUSABLE_TEXT}
+	unusable := Outcome{status = .Outcome_Unknown, effect = .Accepted_Unread, detail = UNUSABLE_TEXT}
 	if len(trimmed(body)) == 0 {
-		return emit(out, "{}\n") ? Outcome{status = .Ok} : unusable
+		return emit(out, "{}\n") ? Outcome{status = .Ok, effect = .Applied} : unusable
 	}
 	// No cursor: nothing of the answer is kept, so no copy of it outlives the scan.
 	reply, err := scan(body, secret.expose(s.lease.access), hidden = hidden, paged = false)
@@ -519,12 +540,12 @@ finish_change :: proc(s: ^Session, sent: ^Sent, out: ^strings.Builder, hidden: [
 	#partial switch check_reply(reply) {
 	case .Ok:
 	case .Redaction_Failure:
-		return {status = .Redaction_Failure, detail = reply.leak ? LEAKED_TEXT : ADDRESS_TEXT}
+		return {status = .Redaction_Failure, effect = .Accepted_Unread, detail = reply.leak ? LEAKED_TEXT : ADDRESS_TEXT}
 	case:
 		return unusable
 	}
 	if !emit(out, trimmed(body)) || !emit(out, "\n") {return unusable}
-	return {status = .Ok}
+	return {status = .Ok, effect = .Applied}
 }
 
 @(private)

@@ -163,7 +163,10 @@ run_upload :: proc(s: ^Session, url: string, metadata, data: []u8, out: ^strings
 		if !complete {
 			range, ranges := transport.header_counted(&sent.response, "Range")
 			got, ok := acked_bytes(range, ranges)
-			if !ok {return {status = .Response_Invalid}}
+			if !ok {
+				if s.saved != nil && end == total {return {status = .Outcome_Unknown, effect = .Unknown}}
+				return {status = .Response_Invalid}
+			}
 			acked = got
 			moved, count := transport.header_counted(&sent.response, "Location")
 			if count > 0 {
@@ -175,14 +178,18 @@ run_upload :: proc(s: ^Session, url: string, metadata, data: []u8, out: ^strings
 		next, step := upload_next(u, end, complete, acked)
 		switch step {
 		case .Again:
-			if bad_location {return {status = .Response_Invalid}}
+			if bad_location || s.saved != nil && location != "" && location != address.url {
+				if s.saved != nil && end == total {return {status = .Outcome_Unknown, effect = .Unknown}}
+				return {status = .Response_Invalid}
+			}
 			u = next
 			if location != "" && !address_set(&address, location, host) {return {status = .Memory}}
 		case .Done:
 			return finish_change(s, &sent, out, address.known[:])
 		case .Unknown:
-			return {status = .Outcome_Unknown}
+			return {status = .Outcome_Unknown, effect = .Unknown}
 		case .Invalid:
+			if s.saved != nil && end == total {return {status = .Outcome_Unknown, effect = .Unknown}}
 			return {status = .Response_Invalid}
 		}
 	}

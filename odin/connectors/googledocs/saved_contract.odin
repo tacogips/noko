@@ -29,7 +29,9 @@ Sink :: struct {
 Inputs :: struct {
 	bytes: []u8,
 	input: Input_Identity,
+	input_digest: [32]u8,
 	sink: Sink,
+	ready: bool,
 }
 
 // Borrows the prepared owner. Headers exclude credentials.
@@ -53,7 +55,9 @@ Prepared :: struct {
 	url: string,
 	body, upload: []u8,
 	input: Input_Identity,
+	input_digest: [32]u8,
 	sink: Sink,
+	ready: bool,
 }
 
 // All callbacks run synchronously and borrow ctx through execute_saved.
@@ -69,6 +73,8 @@ Guard :: struct {
 	acquire: proc(ctx: rawptr, account: string, need: google.Need, rejected: u64) -> (auth.Lease, google.Status),
 	lease_live: proc(ctx: rawptr, lease: ^auth.Lease) -> bool,
 	claim: proc(ctx: rawptr, prepared: ^Prepared) -> bool,
+	claimed_live: proc(ctx: rawptr) -> bool,
+	finish: proc(ctx: rawptr, outcome: Outcome, result: []u8) -> bool,
 	sink_live: proc(ctx: rawptr, sink: Sink) -> bool,
 	sink_commit: proc(ctx: rawptr, sink: Sink, bytes: []u8) -> transport.Save_Result,
 }

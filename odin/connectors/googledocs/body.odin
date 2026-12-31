@@ -203,12 +203,14 @@ bad_body :: proc(detail: string) -> Outcome {
 
 // A document from a file or an argument, checked and written into b.
 @(private)
-document_body :: proc(r: ^Request, o: Option, b: ^strings.Builder) -> Outcome {
+document_body :: proc(r: ^Request, o: Option, b: ^strings.Builder, verified: Maybe([]u8) = nil) -> Outcome {
 	c := &COMMANDS[r.op]
 	owned: []u8
 	defer delete(owned)
 	data := transmute([]u8)r.values[o] // lifetime: the arguments, which the caller of run owns
-	if o == .Input_File || o == .Json_File {
+	if input, present := verified.?; present {
+		data = input
+	} else if o == .Input_File || o == .Json_File {
 		read, st := read_input(r.values[o], INPUT_LIMIT)
 		if st == .Invalid_Argument {return bad_body("The input must be a regular file.")}
 		if st != .Ok {return {status = st}}
@@ -255,9 +257,9 @@ document_body :: proc(r: ^Request, o: Option, b: ^strings.Builder) -> Outcome {
 }
 
 @(private)
-compose_body :: proc(r: ^Request, b: ^strings.Builder) -> Outcome {
+compose_body :: proc(r: ^Request, b: ^strings.Builder, verified: Maybe([]u8) = nil) -> Outcome {
 	c := &COMMANDS[r.op]
-	for o in r.seen & DOCUMENTS {return document_body(r, o, b)}
+	for o in r.seen & DOCUMENTS {return document_body(r, o, b, verified)}
 	ok := true
 	if .Text in r.seen {
 		ok = emit(b, `{"requests":[{"insertText":{"text":`) && emit_string(b, r.values[.Text]) && emit(b, `,"endOfSegmentLocation":{}}}]}`)
@@ -286,9 +288,9 @@ compose_body :: proc(r: ^Request, b: ^strings.Builder) -> Outcome {
 
 // Writes the body of a change into b, which the caller owns. A DELETE has none.
 @(private)
-build_body :: proc(r: ^Request, b: ^strings.Builder) -> Outcome {
+build_body :: proc(r: ^Request, b: ^strings.Builder, verified: Maybe([]u8) = nil) -> Outcome {
 	if COMMANDS[r.op].change == .Delete {return {status = .Ok}}
-	o := compose_body(r, b)
+	o := compose_body(r, b, verified)
 	if o.status == .Ok && strings.builder_len(b^) > INPUT_LIMIT {return {status = .Input_Too_Large}}
 	return o
 }

@@ -192,6 +192,7 @@ Status :: enum u8 {
 	Unsupported,
 	Outcome_Unknown, // a change may have happened
 	Command_Unavailable,
+	Admission_Denied,
 }
 
 @(private)
@@ -229,10 +230,14 @@ EXITS := [Status]Exit {
 	.Memory               = {"MEMORY", 1},
 	.Unsupported          = {"UNSUPPORTED", 1},
 	.Outcome_Unknown      = {"OUTCOME_UNKNOWN", 5},
+	.Admission_Denied     = {"ADMISSION_DENIED", 4},
 	.Command_Unavailable  = {"COMMAND_UNAVAILABLE", 5},
 }
 
+Effect_State :: enum u8 {None, Not_Sent, Rejected, Applied, Accepted_Unread, Unknown}
+
 Outcome :: struct {
+	effect: Effect_State,
 	status:  Status,
 	http:    int,
 	code:    transport.Code,
@@ -352,6 +357,8 @@ write_failure :: proc(err: ^strings.Builder, o: Outcome, r: ^Request) -> int {
 		w(&text, transport.code_text(o.code))
 	case .Output_Failed:
 		w(&text, o.detail != "" ? o.detail : "The output file could not be written.")
+	case .Admission_Denied:
+		w(&text, "Saved operation authority could not be verified.")
 	case .Cancelled:
 		w(&text, "Cancelled.")
 	case .Memory:

@@ -124,8 +124,6 @@ Option :: enum u8 {
 	Confirm_Revision,
 	Acknowledge_Delete,
 	Acknowledge_Broad,
-	Expected_Modified,
-	Expected_Role,
 }
 
 Operand :: struct {option: Option, value: string, flag: bool}
@@ -148,7 +146,7 @@ Identity :: struct {
 }
 
 @(private)
-IDENTITIES :: #partial [ID]Identity {
+IDENTITIES := #partial [ID]Identity {
 	.Document_Get = {.Docs, .Reader, .Read, "docs.document_get", "document_get"},
 	.Spreadsheet_Get = {.Sheets, .Reader, .Read, "sheets.spreadsheet_get", "spreadsheet_get"},
 	.Spreadsheet_Filter = {.Sheets, .Reader, .Read, "sheets.spreadsheet_filter", "spreadsheet_filter"},

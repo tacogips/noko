@@ -308,13 +308,17 @@ read_exact :: proc(fd: i32, buffer: []u8, source: Source = {}) -> Exact {
 // Removes an uncommitted part file that is still the created one, its empty
 // staging folder, and closes the descriptors. Idempotent.
 @(private)
-part_abort :: proc(p: ^Part) {
+part_abort :: proc(p: ^Part) -> bool {
 	// The held descriptor reaches the folder even when its name was taken over.
-	if p.present && leads_to(p.stage, PART_BODY, p.file) {posix.unlinkat(posix.FD(p.stage), PART_BODY, {})}
+	removed := true
+	if p.present && leads_to(p.stage, PART_BODY, p.file) {
+		removed = posix.unlinkat(posix.FD(p.stage), PART_BODY, {}) == .OK
+	}
 	p.present = false
 	part_unstage(p)
-	if p.fd >= 0 {posix.close(posix.FD(p.fd))}
-	if p.stage >= 0 {posix.close(posix.FD(p.stage))}
-	if p.dir >= 0 {posix.close(posix.FD(p.dir))}
+	file_closed := p.fd < 0 || posix.close(posix.FD(p.fd)) == .OK
+	stage_closed := p.stage < 0 || posix.close(posix.FD(p.stage)) == .OK
+	dir_closed := p.dir < 0 || posix.close(posix.FD(p.dir)) == .OK
 	p.fd, p.stage, p.dir = -1, -1, -1
+	return removed && file_closed && stage_closed && dir_closed
 }
