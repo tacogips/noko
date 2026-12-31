@@ -12,6 +12,13 @@ from urllib.parse import parse_qs, urlsplit
 
 
 class Peer(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def end_headers(self):
+        self.send_header("Connection", "close")
+        self.close_connection = True
+        super().end_headers()
+
     def exchange(self):
         path = urlsplit(self.path)
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))

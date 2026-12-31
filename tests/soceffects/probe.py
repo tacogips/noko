@@ -39,6 +39,13 @@ MUTATIONS = (
 
 
 class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def end_headers(self):
+        self.send_header("Connection", "close")
+        self.close_connection = True
+        super().end_headers()
+
     def do_POST(self):
         self.exchange()
 

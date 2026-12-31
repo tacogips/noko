@@ -21,6 +21,13 @@ LIST = {"list": [{"advertiser_id": "123", "name": "synthetic-token"},
 
 
 class Peer(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def end_headers(self):
+        self.send_header("Connection", "close")
+        self.close_connection = True
+        super().end_headers()
+
     def exchange(self):
         size = int(self.headers.get("Content-Length", "0"))
         observed = (self.command, self.headers.get("Host"), self.path, self.rfile.read(size),

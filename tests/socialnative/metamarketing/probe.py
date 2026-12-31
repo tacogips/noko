@@ -39,6 +39,13 @@ SECOND_PAGE = "/v25.0/act_123/campaigns?after=two&fields=id%2Cname"
 
 
 class Peer(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def end_headers(self):
+        self.send_header("Connection", "close")
+        self.close_connection = True
+        super().end_headers()
+
     def do_GET(self):
         self.exchange()
 

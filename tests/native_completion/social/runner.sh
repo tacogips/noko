@@ -88,6 +88,7 @@ units() {
         target="$case_name-$mode"
         cwd="$work/$mode"
         mkdir "$cwd" || return 1
+        if [ "$package" = odin/runhost ]; then mkdir "$cwd/.raven" || return 1; fi
         if compile "$target" "$package" "$mode" -build-mode:test \
             -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 \
             -define:ODIN_TEST_LOG_STATE_CHANGES=true "$@"; then

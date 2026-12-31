@@ -17,7 +17,7 @@ OPERANDS :: `{"advertiserId":"123","resourceId":"456","resourceFamily":"MANUAL",
 
 @(test)
 tiktokbusiness_saved_compiler_lowers_and_checks_assertions :: proc(t: ^testing.T) {
-	plan, diagnostic := fp.compile(transmute([]u8)(BEGIN + OPERANDS + END), nil, context.allocator)
+	plan, diagnostic := fp.compile(transmute([]u8)string(BEGIN + OPERANDS + END), nil, context.allocator)
 	defer fp.release(&plan)
 	if !testing.expect_value(t, diagnostic.code, fp.Code.None) {return}
 	step, has_step := fp.step(&plan, 1)
