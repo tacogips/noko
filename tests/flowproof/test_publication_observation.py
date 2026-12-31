@@ -254,7 +254,7 @@ class PublicationObservationTests(unittest.TestCase):
         self.assertEqual(fixture.invocation_clock(0), {DRAFT_NOW: "1"})
         with self.assertRaisesRegex(ValueError, "offset"):
             fixture.invocation_clock(-1)
-        for expiry in (True, "3300", 3300.0, 301, I64_MAX + 1):
+        for expiry in (True, "3300", 3300.0, 300, I64_MAX + 1):
             fixture.approval["expiresAt"] = expiry
             with self.assertRaisesRegex(ValueError, "expiresAt"):
                 fixture.invocation_clock(0)
@@ -325,14 +325,24 @@ class PublicationObservationTests(unittest.TestCase):
         device, inode = self.base.stat().st_dev, self.base.stat().st_ino
         claim = struct.pack(">32sQQQIIII32s", bytes.fromhex(self.view["policy"]), device, inode,
                             self.rid, *map(int, self.key[:4]), b"x" * 32)
-        fixture.claim.write_bytes(claim)
-        fixture.claim.chmod(0o600)
-        body.unlink()
-        self.view["active"] = [dict(key=self.key, phase="dispatched")]
-        with patch("publication.subprocess.Popen", return_value=self.draft_runner_log(3299, result=42)):
+        saved = self.root / "body-before-cut"
+
+        def dial(consume):
+            def start(*args, **kwargs):
+                fixture.claim.write_bytes(claim)
+                fixture.claim.chmod(0o600)
+                body.rename(saved)
+                self.view["active"] = [dict(key=self.key, phase="dispatched")]
+                return self.draft_runner_log(3299, consume=consume, result=42)
+            return start
+
+        with patch("publication.subprocess.Popen", side_effect=dial(False)):
             with self.assertRaisesRegex(ValueError, "first physical claim"):
                 self.replay.step(3, dict(inp, seconds=299, barrier="draft_dial"))
-        with patch("publication.subprocess.Popen", return_value=self.draft_runner_log(3299, consume=True, result=42)):
+        fixture.claim.unlink()
+        saved.rename(body)
+        self.view["active"] = []
+        with patch("publication.subprocess.Popen", side_effect=dial(True)):
             cut = self.replay.step(3, dict(inp, seconds=299, barrier="draft_dial"))
         self.assertTrue(cut["raw"]["draftBodyRemoved"])
         self.assertEqual(cut["st"]["claim"]["seconds"], 299)
