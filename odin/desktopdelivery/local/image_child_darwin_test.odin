@@ -473,7 +473,7 @@ image_child_final_sample_wait_and_group_reuse :: proc(t: ^testing.T) {
 		testing.expect_value(t, result.exit_code, i32(19))
 		testing.expect_value(t, result.group_signal_error, posix.Errno.EPERM)
 		testing.expect_value(t, result.group_absent, !late)
-		testing.expect_value(t, result.primary, dd.Error.Timeout if late else .None)
+		testing.expect_value(t, result.primary, dd.Error.None)
 		testing.expect_value(t, result.cleanup, dd.Error.Recovery_Required if late else .None)
 	}
 	for reaped in ([?]posix.pid_t{IMAGE_TEST_PID+1, -1}) {
@@ -596,7 +596,7 @@ image_child_supervises_positive_pid_after_setup_or_close_failure :: proc(t: ^tes
 		IMAGE_REAP[0], IMAGE_REAP[1], IMAGE_REAP[2],
 	}
 	result := image_run_after_start(t, &f, suffix[:])
-	testing.expect_value(t, result.primary, dd.Error.Recovery_Required)
+	testing.expect_value(t, result.primary, dd.Error.IO)
 	testing.expect_value(t, result.cleanup, dd.Error.Recovery_Required)
 	testing.expect(t, result.exact_reap && result.group_absent)
 }

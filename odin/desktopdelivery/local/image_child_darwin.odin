@@ -331,7 +331,7 @@ run_image_child :: proc(request: Image_Child_Request, checks: Image_Child_Checks
 	result.cleanup = spawn.cleanup
 	result.cleanup = first_error(result.cleanup, image_child_writer_close(&out[1]))
 	result.cleanup = first_error(result.cleanup, image_child_writer_close(&err[1]))
-	result.primary = first_error(result.primary, result.cleanup)
+	if result.primary == .None && result.cleanup != .None do result.primary = .IO
 	if spawn.pid <= 0 {
 		if !spawn.no_spawn do result.cleanup = first_error(result.cleanup, .Recovery_Required)
 		result.cleanup = first_error(result.cleanup, close_pipe(&out))
@@ -360,6 +360,6 @@ run_image_child :: proc(request: Image_Child_Request, checks: Image_Child_Checks
 	}
 	result.finished = image_child_now()
 	finished_error := image_child_time(&run, result.finished)
-	result.primary = first_error(result.primary, finished_error)
+	if result.cleanup == .None do result.primary = first_error(result.primary, finished_error)
 	return result
 }

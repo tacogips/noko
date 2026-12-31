@@ -202,7 +202,8 @@ read_capture :: proc(fd: ^posix.FD, output: []u8, stream: ^Child_Stream_Facts, i
 	if n == 0 {
 		stream.eof = true
 		closed := close_reader(fd)
-		return closed, closed if image else .None
+		if image && closed != .None do return .IO, closed
+		return closed, .None
 	}
 	if n < 0 do return (.None if why == .EAGAIN || why == .EINTR else .IO), .None
 	if n > limit do return .IO, .None
