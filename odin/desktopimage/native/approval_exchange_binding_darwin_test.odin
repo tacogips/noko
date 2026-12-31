@@ -427,22 +427,25 @@ approval_exchange_reply_full_grant_and_borrow :: proc(t: ^testing.T) {
 @(test)
 approval_exchange_terminal_replies_use_inner_v1 :: proc(t: ^testing.T) {
 	terminals := [?]string{approval_vector_terminal, approval_vector_refusal}
-	for vector in terminals {
+	effects := [2]di.Effect{.Candidate_Close, .None}
+	// The retained v1 fixtures encode the same big-endian sequence 0x00000102.
+	sequence :: u32(258)
+	for vector, i in terminals {
 		pending, err := approval_decode(Approval_Call, transmute([]u8)vector)
 		if !testing.expect_value(t, err, .None) do continue
 		grant, ge := approval_decode(Engine_Grant, transmute([]u8)string(approval_vector_grant))
 		if !testing.expect_value(t, ge, .None) do continue
-		effect := di.Effect.Candidate_Close if vector == approval_vector_terminal else .Build_Argv
-		site := Exchange_Original{{0 = 71}, {0 = 72}, grant, 1, effect, .Terminal}
+		effect := effects[i]
+		site := Exchange_Original{{0 = 71}, {0 = 72}, grant, sequence, effect, .Terminal}
 		reply: [73+len(approval_vector_grant)]u8
-		exchange_vector_header(reply[:], 137, 21, 1, effect)
+		exchange_vector_header(reply[:], 137, 21, sequence, effect)
 		reply[62], reply[72] = 1, 38
 		copy(reply[73:], approval_vector_grant)
 		response := string(reply[:])
 		got, re := compare_reply2(response, &site, &pending)
 		testing.expect_value(t, re, .None)
 		testing.expect_value(t, got, Approval_Reply{
-			.Terminal, {0 = 71}, {0 = 72}, {0 = 21}, 1, effect,
+			.Terminal, {0 = 71}, {0 = 72}, {0 = 21}, sequence, effect,
 			{.Complete, .None, .None}, 38, grant,
 		})
 		exchange_expect_call(t, vector, &site, &pending, .Record)
@@ -456,6 +459,59 @@ approval_exchange_terminal_replies_use_inner_v1 :: proc(t: ^testing.T) {
 		bad.sequence += 1
 		exchange_expect_bad_reply(t, response, &site, &bad, .Authority)
 	}
+}
+
+@(test)
+approval_exchange_incomplete_terminal_reply_checks_pending_and_echo :: proc(t: ^testing.T) {
+	// Incomplete Terminal2 has no evidence after its 105-byte inner v1 Call.
+	terminal: [12+len(approval_vector_refusal)]u8
+	copy(terminal[:12], "NOKOIMT2\x00\x00\x00\x69")
+	copy(terminal[12:], approval_vector_refusal)
+	sent, err := decode_terminal2(terminal[:])
+	if !testing.expect_value(t, err, .None) do return
+	grant, ge := approval_decode(Engine_Grant, transmute([]u8)string(approval_vector_grant))
+	if !testing.expect_value(t, ge, .None) do return
+	site := Exchange_Original{{0 = 71}, {0 = 72}, grant, 258, .None, .Terminal}
+	owner := Approval_Reply{
+		.Terminal, {0 = 71}, {0 = 72}, {0 = 21}, 258, .None,
+		{.Refused, .Authority, .None}, 38, grant,
+	}
+	reply: [73+len(approval_vector_grant)]u8
+	exchange_vector_header(reply[:], 137, 21, 258, .None)
+	reply[62], reply[63], reply[72] = 2, u8(dd.Error.Authority), 38
+	copy(reply[73:], approval_vector_grant)
+	payload := string(reply[:])
+
+	// A valid reply matching the site cannot repair a different pending Call.
+	bad := sent.call
+	bad.sequence = 1
+	exchange_expect_bad_reply(t, payload, &site, &bad, .Authority)
+	bad = sent.call
+	bad.effect = .Build_Argv
+	exchange_expect_bad_reply(t, payload, &site, &bad, .Authority)
+
+	// A valid pending Call cannot repair a different reply echo.
+	exchange_vector_header(reply[:], 137, 21, 1, .None)
+	exchange_expect_bad_reply(t, payload, &site, &sent.call, .Authority)
+	exchange_vector_header(reply[:], 137, 21, 258, .Build_Argv)
+	exchange_expect_bad_reply(t, payload, &site, &sent.call, .Authority)
+	exchange_vector_header(reply[:], 137, 21, 258, .None)
+	reply[len(reply)-1] = 2 // Same nonce and changed grant deadline.
+	exchange_expect_bad_reply(t, payload, &site, &sent.call, .Pin)
+	reply[61] = u8(di.Effect.Build_Argv)
+	exchange_expect_bad_reply(t, payload, &site, &sent.call, .Authority)
+	reply[61], reply[len(reply)-1] = 0, 1
+
+	reply[7] = '1'
+	legacy, legacy_error := approval_decode(Approval_Reply, reply[:])
+	testing.expect_value(t, legacy_error, .None)
+	testing.expect_value(t, legacy, owner)
+	exchange_expect_bad_reply(t, payload, &site, &sent.call, .Record)
+	reply[7] = '2'
+	exchange_expect_bad_reply(t, "", &site, &sent.call, .Record)
+	got, re := compare_reply2(payload, &site, &sent.call)
+	testing.expect_value(t, re, .None)
+	testing.expect_value(t, got, owner)
 }
 
 @(test)
