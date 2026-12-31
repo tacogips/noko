@@ -355,7 +355,7 @@ module refill {
     val key = { ...q.joinActive, attempt: q.joinActive.attempt + 1 }
     val x = if (rotate) {
       val reservedState = reserve(q, row("Recover", key, at))
-      { ...next, joinActive: key, joinRevision: reservedState.head.rev }
+      { ...reservedState, joinActive: key, joinRevision: reservedState.head.rev }
     } else q
     val input = blank("Reopen", at)
     val reopened = { ...x, reopens: s.reopens + 1, status: "Reopened", reason: "None" }
