@@ -12,7 +12,8 @@ module owner {
 
   type OwnerState = { stamp: Stamp, ready: Stamp, frozen: Request, wire: Request, claimed: Request, pending: Request,
            accepted: Request, reply: Request, hostAttached: bool, submittedAt: int, expired: bool, accepting: bool,
-           physical: bool, readyBytes: Stamp, ack: Request, fault: bool, retired: bool }
+           physical: bool, readyBytes: Stamp, ack: Request, fault: bool, retired: bool,
+           processBytes: Request, decoded: bool }
   var s: OwnerState
   var last: Event
 
@@ -20,7 +21,7 @@ module owner {
     { stamp: empty.with("lock", 1), ready: empty, frozen: absent, wire: absent,
       claimed: absent, pending: absent, accepted: absent, reply: absent, hostAttached: false,
       submittedAt: 0, expired: false, accepting: true, physical: physical,
-      readyBytes: empty, ack: absent, fault: false, retired: false }
+      readyBytes: empty, ack: absent, fault: false, retired: false, processBytes: absent, decoded: false }
   action init = all { s' = initial(false), last' = event("init", 0, absent, "None", absent) }
   action physicalInit = all { s' = initial(true), last' = event("init", 0, absent, "None", absent) }
 
@@ -44,12 +45,14 @@ module owner {
   }
 
   action publish(who: int, written: bool): bool = {
-    val ok = who == s.stamp.owner and s.hostAttached and s.accepting and s.stamp.generation != 0 and written
+    val ok = who == s.stamp.owner and s.hostAttached and s.accepting and s.stamp.generation != 0
+      and (written or (s.physical and s.readyBytes == s.stamp))
     val writeFailed = s.physical and who == s.stamp.owner and s.hostAttached and s.accepting
-      and s.stamp.generation != 0 and not(written)
+      and s.stamp.generation != 0 and s.readyBytes != s.stamp and not(written)
     val bytesAfter = if (ok) s.stamp else if (who != s.stamp.owner or writeFailed or not(s.accepting)) s.readyBytes else empty
     all {
-      not(s.physical) or (s.accepted == absent and s.claimed == absent),
+      not(s.physical) or (s.accepted == absent and s.claimed == absent and s.processBytes == absent),
+      not(writeFailed) or (s.pending == absent and s.ack == absent),
       s' = s.with("readyBytes", if (s.physical) bytesAfter else empty)
         .with("fault", s.fault or writeFailed).with("accepting", s.accepting and not(writeFailed))
         .with("ready", if (who != s.stamp.owner) s.ready else if (ok) s.stamp else empty),
@@ -68,7 +71,7 @@ module owner {
       else if (fault == 2) s.frozen.with("materialized", false)
       else if (fault == 3) s.frozen.with("live", false) else s.frozen
     all {
-      s.frozen != absent, s.wire == absent, s.claimed == absent, s.pending == absent,
+      s.frozen != absent, s.wire == absent, s.claimed == absent, s.pending == absent, s.processBytes == absent,
       s' = s.with("wire", req).with("submittedAt", s.stamp.epoch),
       last' = event("submit", fault, req, "Submitted", absent),
     }
@@ -85,11 +88,39 @@ module owner {
       and s.wire.stamp.challenge == s.stamp.challenge and s.stamp.challenge == 1
     all {
       s.stamp.owner != 0, s.hostAttached, s.wire != absent, s.claimed == absent,
-      not(s.physical) or (s.accepting and s.ready == s.stamp and s.accepted == absent and s.ack == absent),
+      not(s.physical),
       s' = s.with("wire", absent).with("claimed", if (ok) s.wire else absent),
       last' = event("consume", s.submittedAt, s.wire, if (ok) "Claimed" else "Refused", absent),
     }
   }
+
+  // Atomic poll stages retain the submitted image before rename and the
+  // PROCESS image through reread and retirement. Stop cannot start a claim.
+  action renameOpen: bool = all {
+    s.physical, s.accepting, s.ready == s.stamp, s.hostAttached, s.wire != absent,
+    s.processBytes == absent, s.claimed == absent, s.ack == absent, s.accepted == absent,
+    s' = s.with("processBytes", s.wire).with("wire", absent).with("decoded", false),
+    last' = event("renameOpen", s.submittedAt, s.wire, "Renamed", absent),
+  }
+
+  action readProcess: bool = all {
+    s.physical, s.processBytes != absent, not(s.decoded),
+    s' = s.with("decoded", true),
+    last' = event("readProcess", s.submittedAt, s.processBytes, "Read", absent),
+  }
+
+  action retireProcess: bool = {
+    val req = s.processBytes
+    val ok = s.ready == s.stamp and bound(req, s.stamp, s.expired)
+      and req.stamp.challenge == s.stamp.challenge and s.stamp.challenge == 1
+    all {
+      s.physical, s.processBytes != absent, s.decoded,
+      s' = s.with("processBytes", absent).with("decoded", false).with("claimed", if (ok) req else absent),
+      last' = event("consume", s.submittedAt, req, if (ok) "Claimed" else "Refused", absent),
+    }
+  }
+
+  action physicalClaim = renameOpen.then(readProcess).then(retireProcess)
 
   action rotate(written: bool): bool = {
     val rotated = written and s.accepting and s.ready == s.stamp
@@ -102,7 +133,7 @@ module owner {
           .with("pending", if (queued) s.claimed else absent)
           .with("readyBytes", if (s.physical) nextStamp else empty)
         else s.with("claimed", absent).with("ready", empty).with("accepting", false)
-          .with("fault", s.fault or rotationFault).with("pending", absent).with("accepted", absent),
+          .with("fault", s.fault or rotationFault),
       last' = event("rotate", if (written) 1 else 0, s.claimed, if (queued) "Pending" else "Refused", absent),
     }
   }
@@ -121,7 +152,8 @@ module owner {
 
   // The state-lock transfer precedes READY validation and reply I/O.
   action takeAck: bool = all {
-    s.physical, s.accepting, s.hostAttached, s.accepted != absent, s.ack == absent, s.claimed == absent,
+    s.physical, s.accepting, s.hostAttached, s.accepted != absent, s.ack == absent,
+    s.claimed == absent, s.processBytes == absent,
     s' = s.with("ack", s.accepted).with("accepted", absent),
     last' = event("takeAck", 0, s.accepted, "InFlight", absent),
   }
@@ -170,6 +202,7 @@ module owner {
     val nextStamp = s.stamp.with("profile", profile).with("generation", gen)
     all {
       s.stamp.owner != 0, s.accepting, s.stamp.generation != 0, s.ack == absent,
+      not(s.physical) or (s.processBytes == absent and s.claimed == absent),
       // A/B/A remains distinguishable. Further switches in this finite history
       // use the explicit exhaustion boundary, never a recycled generation.
       not(changed) or s.stamp.generation < 3 or s.stamp.generation == MAX,
@@ -188,6 +221,7 @@ module owner {
 
   action cut(kind: str): bool = all {
     s.stamp.owner != 0,
+    not(s.physical) or kind == "expire" or s.processBytes == absent,
     kind != "replaceLock" or s.stamp.lock == 1,
     s' = if (kind == "expire") s.with("expired", true)
       else if (kind == "stop") s.with("accepting", false).with("ready", empty).with("pending", absent).with("accepted", absent)
@@ -213,10 +247,13 @@ module owner {
     deliver(true), deliver(false), reply, read(1), read(2), changeSelection(1), changeSelection(2), maxGeneration,
     cut("expire"), cut("stop"), cut("crash"), cut("replaceLock"),
     takeAck, publishAck(true), publishAck(false), shutdown(true), shutdown(false),
+    renameOpen, readProcess, retireProcess,
   }
 
   val safe = and {
     s.physical and s.ready != empty implies s.readyBytes == s.ready,
+    s.decoded implies (s.physical and s.processBytes != absent),
+    s.processBytes != absent implies (s.physical and s.wire == absent and s.claimed == absent),
     s.ack != absent implies (s.physical and bound(s.ack, s.stamp, false)),
     s.retired implies (s.ready == empty and not(s.accepting)),
     (last.op == "read" and s.physical) implies s.reply == last.input,
@@ -301,21 +338,21 @@ module owner {
     .then(deliver(true)).expect(safe and last.result == "Refused" and not(last.called) and s.reply == absent)
   action physicalOpened = physicalInit.then(acquire(1)).then(hostAttach(true)).then(publish(1, true)).then(freeze)
   action physicalRequested = physicalOpened.then(submit(0))
-  action physicalDelivered = physicalRequested.then(consume).then(rotate(true)).then(deliver(true))
+  action physicalDelivered = physicalRequested.then(physicalClaim).then(rotate(true)).then(deliver(true))
   run physical_aba_run = physicalRequested.then(changeSelection(2)).then(changeSelection(1))
     .expect(safe and s.ready == empty and s.readyBytes == s.frozen.stamp and s.wire == s.frozen)
     .then(publish(1, true)).expect(safe and s.wire == s.frozen and s.readyBytes == s.stamp)
-    .then(consume).expect(safe and not(noABA) and s.wire == absent and not(last.called))
+    .then(physicalClaim).expect(safe and not(noABA) and s.wire == absent and not(last.called))
   run physical_drain_before_claim_run = physicalDelivered.then(submit(0)).then(takeAck)
     .expect(safe and s.accepted == absent and s.ack == s.frozen and s.wire == s.frozen)
-    .then(publishAck(true)).then(consume)
+    .then(publishAck(true)).then(physicalClaim)
     .expect(safe and last.result == "Refused" and s.ack == absent and s.reply == s.frozen)
     .then(read(2)).expect(safe and last.result == "Waiting" and s.reply == s.frozen)
     .then(read(1)).expect(safe and last.result == "Attached" and s.reply == s.frozen)
   run physical_ack_fault_run = physicalDelivered.then(takeAck).then(publishAck(false))
     .expect(safe and s.fault and s.accepted == absent and s.ack == absent and s.reply == absent and s.readyBytes != empty)
     .then(shutdown(false)).expect(safe and s.fault and not(s.retired) and s.readyBytes != empty)
-  run physical_rotation_fault_run = physicalRequested.then(consume).then(rotate(false))
+  run physical_rotation_fault_run = physicalRequested.then(physicalClaim).then(rotate(false))
     .expect(safe and s.fault and s.readyBytes == s.frozen.stamp and s.pending == absent)
     .then(shutdown(true)).expect(safe and s.fault and s.retired and s.readyBytes == empty)
   run physical_stopped_open_run = physicalRequested.then(cut("stop"))
@@ -326,7 +363,19 @@ module owner {
     .expect(safe and s.stamp.profile == 2 and s.stamp.epoch == 2)
     .then(cut("crash")).then(acquire(1)).expect(safe and last.result == "HistoryLimit" and s.stamp.owner == 0)
   run physical_max_pending_run = physicalInit.then(acquire(1)).then(hostAttach(true)).then(maxGeneration)
-    .then(publish(1, true)).then(freeze).then(submit(0)).then(consume).then(rotate(true))
+    .then(publish(1, true)).then(freeze).then(submit(0)).then(physicalClaim).then(rotate(true))
     .then(changeSelection(2)).expect(safe and s.stamp.generation == 0 and s.pending == absent and s.readyBytes != empty)
+
+  run physical_failed_ready_run = physicalInit.then(acquire(1)).then(hostAttach(true)).then(publish(1, false))
+    .expect(safe and s.fault and not(s.accepting) and s.readyBytes == empty)
+    .then(shutdown(true)).expect(safe and s.retired)
+  run physical_expiry_after_claim_run = physicalRequested.then(physicalClaim).then(cut("expire")).then(rotate(true))
+    .expect(safe and last.result == "Refused" and s.readyBytes.challenge == 2 and s.pending == absent)
+  run physical_detach_after_claim_run = physicalRequested.then(physicalClaim).then(hostAttach(false)).then(rotate(true))
+    .expect(safe and last.result == "Refused" and s.readyBytes.challenge == 2 and s.pending == absent)
+  run physical_max_accepted_run = physicalInit.then(acquire(1)).then(hostAttach(true)).then(maxGeneration)
+    .then(publish(1, true)).then(freeze).then(submit(0)).then(physicalClaim).then(rotate(true)).then(deliver(true))
+    .then(changeSelection(1)).expect(safe and s.accepted == s.frozen and s.stamp.generation == MAX)
+    .then(changeSelection(2)).expect(safe and s.accepted == absent and s.stamp.generation == 0)
 
 }
