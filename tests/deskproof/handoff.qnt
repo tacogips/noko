@@ -6,7 +6,7 @@ module handoff {
   type Event = { op: str, arg: str, key: int, input: Binding, result: str }
   type Slot = { phase: str, child: str, disk: str, durable: str, pending: str,
                 ack: str, visible: bool, premature: bool, committed: bool, offer: int, serial: int,
-                ticket: int, generation: int, nextSession: int, mode: str,
+                ticket: int, lastTicket: int, generation: int, nextSession: int, mode: str,
                 frozen: Binding, actual: Binding, reviewed: bool, owner: bool,
                 live: bool, stop: bool, exited: bool, locked: bool, uncertain: bool,
                 blocked: bool, retryable: bool, reaped: bool, orphan: bool, peer: str,
@@ -14,6 +14,7 @@ module handoff {
                 issued: int, winner: str, loss: str, status: str }
   pure val MAX = 18446744073709551615
   pure val SERIAL_MAX = 72057594037927935
+  // The plan and instance digests can differ across bindings for one target.
   pure val A: Binding = { session: 1, plan: 1, instance: 11, grant: 21, stamp: 1,
                           access: 1, bytes: 1, route: 1, level: 1, consent: true }
   pure val B: Binding = A.with("plan", 2).with("instance", 12).with("grant", 22)
@@ -25,7 +26,7 @@ module handoff {
   pure val initial: Slot = {
     phase: "Idle", child: "None", disk: "Idle", durable: "Idle", pending: "None",
     ack: "None", visible: false, premature: false, committed: false, offer: 0, serial: 0, ticket: 0,
-    generation: 0, nextSession: 1, mode: "Instance", frozen: A, actual: A,
+    lastTicket: 0, generation: 0, nextSession: 1, mode: "Instance", frozen: A, actual: A,
     reviewed: false, owner: true, live: true, stop: false, exited: false, locked: false,
     uncertain: false, blocked: false, retryable: false, reaped: false, orphan: false, peer: "None",
     reserved: false, abandoned: false, mkdir: false, started: false, issued: 0,
@@ -81,17 +82,17 @@ module handoff {
     last' = event("peer", state, 2, B, state),
   }
 
+  // One reviewed admission in a ready service. The peer tags distinguish
+  // physical availability from the persisted same-target checks at spawn.
   action launch(key: int, mode: str): bool = {
-    val overlap = Set("Concurrent", "Reload").contains(mode)
-    val compatible = s.peer == "None" or s.peer == "Confirmed" and overlap
-    val result = if (key != s.ticket or key == 0 or not(s.reviewed) or mode != s.mode) "Refused"
-      else if (s.peer == "Full" or not(compatible)) "Busy"
-      else if (s.generation == MAX) "Indeterminate" else "Pending"
+    val valid = key == s.ticket and key > s.lastTicket and s.reviewed and mode == s.mode
+    val result = if (not(valid)) "Refused"
+      else if (s.peer == "UntargetedBlock") "Indeterminate"
+      else if (s.peer == "Full") "Busy" else "Pending"
+    val next = if (valid) s.with("lastTicket", key) else s
     all {
       s.phase == "Idle", s.status == "Idle",
-      s' = if (result == "Pending") s.with("phase", "Launch").with("status", "Pending")
-        else if (result == "Indeterminate") s.with("phase", "Blocked").with("status", result).with("blocked", true)
-        else s,
+      s' = if (result == "Pending") next.with("phase", "Enqueued").with("status", "Pending") else next,
       last' = event("launch", mode, key, s.frozen, result),
     }
   }
@@ -102,11 +103,22 @@ module handoff {
     last' = event("generationBoundary", "", 0, A, "Max"),
   }
 
-  action intent: bool = all {
-    s.phase == "Launch", s.durable == "Idle", canSend(s),
-    s' = s.with("phase", "Active").with("child", "Intent").with("disk", "Intent")
-      .with("durable", "Intent").with("generation", s.generation + 1),
-    last' = event("intent", "", s.ticket, s.frozen, "Intent"),
+  pure def compatiblePeer(x: Slot): bool =
+    x.peer == "None" or (x.peer == "Confirmed" and Set("Concurrent", "Reload").contains(x.mode))
+
+  // The service consumes the queued admission. A successful turn returns
+  // Pending with a child and durable Intent; either early denial has neither.
+  action spawn: bool = {
+    val result = if (not(compatiblePeer(s))) "Busy"
+      else if (s.generation == MAX) "Indeterminate" else "Pending"
+    all {
+      s.phase == "Enqueued", s.durable == "Idle", canSend(s),
+      s' = if (result == "Busy") s.with("phase", "Rejected").with("status", result)
+        else if (result == "Indeterminate") s.with("phase", "Blocked").with("status", result).with("blocked", true)
+        else s.with("phase", "Active").with("child", "Intent").with("disk", "Intent")
+          .with("durable", "Intent").with("generation", s.generation + 1),
+      last' = event("spawn", s.mode, s.ticket, s.frozen, result),
+    }
   }
 
   val instanceMode = s.mode == "Instance" or s.mode == "Concurrent"
@@ -305,10 +317,10 @@ module handoff {
     review(A, "Instance"), review(B, "Concurrent"), review(B, "Reload"), review(A, "Catalog"),
     review(A.with("consent", false), "Instance"),
     {
-      nondet p = Set("Full", "Confirmed", "Prepared", "AckPending", "Blocked", "Settled").oneOf()
+      nondet p = Set("Full", "UntargetedBlock", "Confirmed", "Prepared", "AckPending", "Blocked", "Settled").oneOf()
       peer(p)
     },
-    launch(s.ticket, s.mode), launch(0, s.mode), intent,
+    launch(s.ticket, s.mode), launch(0, s.mode), spawn,
     frame("Prepare", s.ticket), frame("Reserved", s.ticket), frame("Admitted", s.ticket),
     frame("Prepare", 0), frame("Reserved", 0),
     write("rename"), write("directorySync"), write("broken"), rejectWrite,
@@ -326,7 +338,7 @@ module handoff {
       reconcile(proof)
     },
     retire, signal,
-    all { s.phase == "Retired" or s.phase == "Blocked", s' = s, last' = last },
+    all { Set("Retired", "Blocked", "Rejected").contains(s.phase), s' = s, last' = last },
   }
 
   action skipPrepared = any { step, queue("Prepared_Ack", true) }
@@ -336,6 +348,16 @@ module handoff {
 
   val safe = and {
     not(s.premature),
+    s.phase == "Enqueued" implies (s.ticket == s.lastTicket and s.status == "Pending" and s.child == "None"
+      and s.disk == "Idle" and s.durable == "Idle" and not(s.blocked) and s.issued == 0),
+    (last.op == "spawn" and last.result == "Pending") implies
+      (compatiblePeer(s) and s.phase == "Active" and s.child == "Intent" and s.durable == "Intent"),
+    (last.op == "spawn" and last.result != "Pending") implies
+      (s.child == "None" and s.disk == "Idle" and s.durable == "Idle" and s.issued == 0),
+    (last.op == "spawn" and last.result == "Busy") implies
+      (not(compatiblePeer(s)) and s.phase == "Rejected" and not(s.blocked)),
+    (last.op == "spawn" and last.result == "Indeterminate") implies
+      (compatiblePeer(s) and s.generation == MAX and s.phase == "Blocked" and s.blocked),
     s.issued >= 0 and s.issued <= 1,
     s.issued > 0 implies (s.actual == s.frozen and s.reviewed and (not(instanceMode) or s.started)),
     s.reserved implies s.nextSession == s.frozen.session + 1,
@@ -360,7 +382,9 @@ module handoff {
   val noBlocked = not(s.uncertain and s.blocked and last.result == "Suppressed")
 
   action taken = init.then(publish(1)).then(take(1))
-  action liveInstance = taken.then(review(A, "Instance")).then(launch(1, "Instance")).then(intent)
+  action liveInstance = taken.then(review(A, "Instance")).then(launch(1, "Instance"))
+    .expect(last.result == "Pending" and s.phase == "Enqueued" and s.durable == "Idle")
+    .then(spawn).expect(last.result == "Pending" and s.phase == "Active" and s.durable == "Intent")
   action prepared = liveInstance.then(frame("Prepare", 1)).then(write("rename")).then(write("directorySync"))
   action reserved = prepared.then(queue("Prepared_Ack", false)).then(flush).then(receive(1)).then(reserve)
   action confirmed = reserved.then(frame("Reserved", 1)).then(write("rename")).then(write("directorySync"))
@@ -371,11 +395,11 @@ module handoff {
     .then(stop(1)).expect(last.result == "Stale" and s.issued == 1)
     .then(exit("wait")).then(reconcile("settled")).then(retire).expect(safe and s.reaped and s.issued == 1)
   run prepared_loss_run = taken.then(peer("Confirmed")).then(review(B, "Concurrent"))
-    .then(launch(1, "Concurrent")).then(intent).then(frame("Prepare", 1)).then(write("rename"))
+    .then(launch(1, "Concurrent")).then(spawn).then(frame("Prepare", 1)).then(write("rename"))
     .then(write("directorySync")).then(queue("Prepared_Ack", false)).then(flush).then(loss("socket"))
     .then(exit("wait")).then(reconcile("exact")).then(peer("Settled")).expect(safe and not(noPreparedLoss))
   run competing_reserve_run = taken.then(peer("Confirmed")).then(review(B, "Concurrent"))
-    .then(launch(1, "Concurrent")).then(intent).then(frame("Prepare", 1)).then(rejectWrite)
+    .then(launch(1, "Concurrent")).then(spawn).then(frame("Prepare", 1)).then(rejectWrite)
     .expect(last.result == "Refused" and s.durable == "Intent")
     .then(write("rename")).then(write("directorySync")).then(queue("Prepared_Ack", false))
     .then(flush).then(receive(1)).then(competingReserve).expect(last.result == "Reserve")
@@ -409,21 +433,33 @@ module handoff {
   run offer_run = init.then(publish(1)).then(publish(2)).then(invalidate(1)).expect(s.offer == 2)
     .then(take(2)).then(take(2)).expect(last.result == "Refused").then(review(A, "Instance"))
     .then(launch(1, "Instance")).expect(last.result == "Refused").then(launch(2, "Instance"))
-    .then(intent).then(stop(1)).expect(last.result == "Stale").then(stop(2)).expect(safe and last.result == "Requested")
+    .then(spawn).then(stop(1)).expect(last.result == "Stale").then(stop(2)).expect(safe and last.result == "Requested")
   run full_run = taken.then(peer("Full")).then(review(B, "Concurrent")).then(launch(1, "Concurrent"))
-    .expect(safe and last.result == "Busy")
+    .expect(safe and last.result == "Busy" and s.phase == "Idle" and s.child == "None" and s.lastTicket == 1)
+    .then(launch(1, "Concurrent")).expect(safe and last.result == "Refused")
   run peer_ack_run = taken.then(peer("AckPending")).then(review(B, "Concurrent")).then(launch(1, "Concurrent"))
-    .expect(safe and last.result == "Busy")
+    .expect(safe and last.result == "Pending" and s.phase == "Enqueued")
+    .then(spawn).expect(safe and last.result == "Busy" and s.phase == "Rejected" and s.generation == 0)
   run generation_run = taken.then(boundary).then(review(A, "Instance")).then(launch(1, "Instance"))
-    .expect(safe and s.blocked and s.status == "Indeterminate")
+    .expect(safe and last.result == "Pending" and s.phase == "Enqueued" and s.generation == MAX)
+    .then(spawn).expect(safe and last.result == "Indeterminate" and s.blocked and s.status == "Indeterminate")
+  run spawn_peer_before_generation_run = taken.then(boundary).then(peer("Blocked")).then(review(B, "Concurrent"))
+    .then(launch(1, "Concurrent")).expect(safe and last.result == "Pending" and s.phase == "Enqueued")
+    .then(spawn).expect(safe and last.result == "Busy" and s.phase == "Rejected" and s.generation == MAX)
+  run spawn_peer_mode_run = taken.then(peer("Confirmed")).then(review(A, "Instance"))
+    .then(launch(1, "Instance")).expect(safe and last.result == "Pending" and s.phase == "Enqueued")
+    .then(spawn).expect(safe and last.result == "Busy" and s.phase == "Rejected")
+  run untargeted_block_run = taken.then(peer("UntargetedBlock")).then(review(B, "Concurrent"))
+    .then(launch(1, "Concurrent")).expect(safe and last.result == "Indeterminate" and s.phase == "Idle"
+      and s.child == "None" and s.durable == "Idle" and not(s.blocked))
   run serial_run = init.then(publish(SERIAL_MAX)).then(publish(SERIAL_MAX + 1))
     .expect(safe and s.offer == SERIAL_MAX and last.result == "Refused")
   run reload_run = taken.then(peer("Confirmed")).then(review(B, "Reload")).then(launch(1, "Reload"))
-    .then(intent).then(frame("Admitted", 1)).then(write("rename")).then(write("directorySync"))
+    .then(spawn).then(frame("Admitted", 1)).then(write("rename")).then(write("directorySync"))
     .then(issue("exact", false)).then(finish("Completed", 1)).then(exit("wait")).then(reconcile("settled")).then(retire)
     .expect(safe and not(s.reserved) and not(s.mkdir))
   run catalog_run = taken.then(review(A, "Catalog")).then(launch(1, "Catalog"))
-    .then(intent).then(frame("Admitted", 1)).then(write("rename")).then(write("directorySync"))
+    .then(spawn).then(frame("Admitted", 1)).then(write("rename")).then(write("directorySync"))
     .expect(safe and s.committed and s.durable == "Acknowledged" and s.ack == "None")
   run wrong_birth_run = confirmed.then(exit("orphan")).then(reconcile("wrongBirth")).expect(safe and s.blocked)
   run wrong_pin_run = confirmed.then(exit("orphan")).then(reconcile("wrongPin")).expect(safe and s.blocked)

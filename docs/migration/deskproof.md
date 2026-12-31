@@ -64,14 +64,16 @@ sides. Never truncate exploration.
 
 1. **owner.qnt** models two contenders for one pinned app/run/lock chain,
    one serialized Open, two incarnations and selections A/B. Separate lock,
-   ready, submit, consume and rotate challenge, pending, accept, reply and
-   final read. Only the holder publishes. Require exact stamp, incarnation,
-   challenge, lock, profile pin/materialization and live expiry on consumption.
-   Delivery requires attached, live, current and accepting. Reply echoes the
-   exact nonce/request. Recheck ready stamp, incarnation, chain and expiry
-   before Attached. Change clears pending and accepted. Unchanged selection
-   at max(u64) remains valid, a changed one clears the stamp. Stop suppresses
-   delivery. Refute `noAttach` with Elected then Attached, `noFence` with
+   host attachment, ready, submit, consume and rotate challenge, pending,
+   delivery, reply and final read. Only the attached holder publishes ready.
+   Require exact stamp, incarnation, challenge, lock, profile
+   pin/materialization and live expiry on consumption.
+   Delivery requires an attached, live, current and accepting host and a
+   successful callback. Reply drains accepted and echoes the exact request.
+   Recheck ready stamp, incarnation, chain and expiry before client Attached.
+   Detach, stop and selection change clear pending and accepted. Unchanged
+   selection at max(u64) remains valid, a changed one clears the stamp. Stop
+   suppresses delivery. Refute `noAttach` with Elected then Attached, `noFence` with
    submit → crash → lock acquired after submission → Refused, and
    `noABA` with A/B/A rejecting the old Open. Include pre-submit takeover,
    challenge replay, replaced lock, failed publication and expiry at each cut.
@@ -93,9 +95,9 @@ sides. Never truncate exploration.
    equal terminal retry without effect and conflicting Settled.
 3. **handoff.qnt** follows one distinguished slot, a competing identical
    session and a different ticket. Link to the frozen cohort above. Separate
-   offer serial/key take, affirmative review, launch, Intent, Prepare,
-   durable Prepared, Prepared_Ack queued/flushed/received, Reserve publication,
-   Reserved, durable Confirmed, Start_Ack queued/flushed/received, mkdir,
+   offer serial/key take, affirmative review, launch enqueue, spawn and durable
+   Intent, Prepare, durable Prepared, Prepared_Ack queued/flushed/received,
+   Reserve publication, Reserved, durable Confirmed, Start_Ack queued/flushed/received, mkdir,
    Start, issue, terminal, stop, exit, reconcile and Idle. One service writer
    compares the exact predecessor. Track visible rename separately from
    successful directory sync. Sending requires successful persistence,
@@ -107,9 +109,12 @@ sides. Never truncate exploration.
    is Refused, wrong stop key Stale, exact live stop Requested. No second
    issue after loss, stale report or competing offer. A failed prepare
    yields AdmissionInterrupted, a failed reserved callback Indeterminate.
-   An enqueued launch returns Pending, all three occupied Busy. A same-target
-   nonidle peer requires Confirmed, no pending ack, no block and a newly
-   reviewed concurrent run or reload.
+   Launch returns Pending with an enqueued ticket, Busy if all three slots
+   are unavailable, or Indeterminate for an untargeted block. After enqueue,
+   spawn checks the same-target peer for Confirmed, no pending ack, no block
+   and a newly reviewed concurrent run or reload. Peer refusal is Busy.
+   Generation exhaustion then returns Indeterminate and blocks the slot.
+   Successful spawn returns Pending with a child and durable Intent.
 
    Refute `noPreparedLoss` with lost first ack, no Reserve, Prepared blocked
    even after competitor settles. Refute `noStartLoss` with lost second ack,
@@ -204,7 +209,7 @@ only, compare init and every post-state, refusal, counters and exact effect.
 Use directed traces for every witness plus seeded ITF. Never drive effects
 from expected fields. Use the following production boundaries.
 
-* Call `appservice.desktop_owner_open/observe/select/deliver/stop/close`
+* Call `appservice.desktop_owner_open/observe/select/attached/deliver/stop/close`
   (full `desktop_owner_` prefix), `desktopjobs.offer_publish/take/invalidate`,
   `launch/stop/snapshot`, `instanceexecution.cohort_add/decide_overlap/decide`.
   Use the private Darwin fixtures below only for inaccessible cuts.
@@ -216,6 +221,14 @@ from expected fields. Use the following production boundaries.
   15 ms polling, 3 slots, serial ceiling 2^56−1, recovered display cutoff
   2^53, duration 1..86399000 ms plus 2000 ms allowance, TERM/KILL at
   1000/1900 ms. Use event barriers and real clock units.
+  Map owner `hostAttach` to the shell's attachment notification, `deliver`
+  to the main-thread delivery call and its callback count, `reply` to the
+  service poll that drains accepted, and `read` to the client's exact reply observation.
+  The modeled read finishes the single client observation. It leaves the
+  production reply file to its existing lifecycle. Map handoff `launch` to
+  the public enqueue and `spawn` to the later slot turn calling `slot_spawn`.
+  The `Enqueued` phase has no child or Intent. `Rejected` ends the modeled
+  ticket with the physical slot idle and unblocked.
 * Call `desktopdelivery.decide/capture_recovery` before and after each
   physical cut. Compare full preview, source/destination preimages, intent,
   next IDs/state, transaction, review stability and resolution. Round-trip
