@@ -102,3 +102,27 @@ capture with the old and reviewed upstream main pins. The hygienic check is
 a separate comparison on each pin. Record any divergence as a finding.
 The publication gate remains open, with its original obligations and
 dependent gates governed by the reviewed disposition.
+
+## Observed result on 2027-01-01
+
+The independent comparison of the four original states found only
+`3.event.input` different, with `partial` in Rust and `absent` in
+Veil. The eight raw predicates already disagree before rendering
+(`pubexact1.log`, `pubcmp1.log`). The original violation remains open.
+
+For projection source SHA-256
+`ac7e2a7d61dc7b077ba2c42de2083bbb19100a91d7cb234d155c74880fe13ad0`
+on Raven `9fb5bc05a5e8e5299daec843e15e59b1f72c0258`, the type check,
+ten directed cases and 64 depth-two Rust traces passed (`pfxnom1.json`).
+The independent review confirmed these outcomes from `pfxjud1.summary.json`
+and the three per-action logs.
+
+| Action | Engine | Observation |
+| --- | --- | --- |
+| `stepBadAbsent` | Rust | Expected violation in two states, seed 42 |
+| `step` | Veil | Unexpected violation in two states. The second slot was cleared and the event read `absent`. |
+| `stepHygienic` | Veil | All six reachable states satisfied the invariant |
+
+The comparison isolates capture in the generated binding sequence.
+Passing the renamed diagnostic does not establish the original invariant.
+Keep the original model, its failing action and every publication gate.
