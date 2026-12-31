@@ -82,7 +82,11 @@ for omission in history clean current previous state receipt run workspace insta
   caller parent child frame nonce deadline clock lease channel tree contents macos \
   app_inode app_bytes app_metadata cli_inode cli_bytes cli_metadata members cleanup \
   app_path cli_path seal original_app stamp job_time original_cli classification handoff \
-  sidecar storage icon plist pending_app_inode pending_cli_inode pending_app_metadata +  pending_cli_metadata pending_job_time rollback_state lost_owner fenced_advance fenced_approval +  unjoined_approval unjoined_delivery delivery_drift join_fence join_drift reconcile_review +  reconcile_incumbent reconcile_clean_idle reconcile_unjoined
+  sidecar storage icon plist \
+  pending_app_inode pending_cli_inode pending_app_metadata pending_cli_metadata \
+  pending_job_time rollback_state lost_owner fenced_advance fenced_approval \
+  unjoined_approval unjoined_delivery delivery_drift join_fence join_drift \
+  reconcile_review reconcile_incumbent reconcile_clean_idle reconcile_unjoined
 do
   python3 -B scripts/migration/formal.py raven quint refute "$model" safe --step "omit_$omission" || exit $?
 done
