@@ -106,7 +106,7 @@ native_x_saved_local_and_media_keep_owned_literal_values :: proc(t: ^testing.T) 
 		{`{"op":"x.create_post","version":1,"account":"xw","operands":{"text":"fixture","attachments":[{"kind":"image","filePath":{"path":"/fixture/p.png","length":97,"sha256":"0900000000000000000000000000000000000000000000000000000000000000"}}],"select":"id"}}`, .create_post, true},
 	}
 	for row in fixtures {
-		source, err := strings.clone(NATIVE_BEGIN + row.source + NATIVE_END)
+		source, err := strings.concatenate({NATIVE_BEGIN, row.source, NATIVE_END})
 		if !testing.expect(t, err == nil) {return}
 		defer delete(source)
 		plan, d := compile(transmute([]u8)source, nil, context.allocator)
