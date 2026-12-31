@@ -15,6 +15,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -35,6 +36,7 @@ PUT = f"/api/v4/tasks/{REMOTE}"
 ISSUE = 2_000_000_000
 LIFECYCLE = {"active": "Active", "succeeded": "Completed", "failed": "Deferred", "cancelled": "Cancelled"}
 LEASE = "WHERE name='noko-specialist'"
+CONTROL_LEASE = "noko-specialist-tracker-control"
 
 
 def canary_free(data):
@@ -139,9 +141,14 @@ class Job:
         expected = codes if isinstance(codes, tuple) else (codes,)
         assert result.returncode in expected, (args, result.returncode, result.stdout, result.stderr)
         if result.returncode:
-            assert not result.stdout, (args, result.stdout)
+            assert not result.stdout and result.stderr, (args, result.returncode, result.stdout, result.stderr)
             return result.stderr.decode()
-        return json.loads(result.stdout) if parse else result.stdout
+        if not parse:
+            return result.stdout
+        try:
+            return json.loads(result.stdout)
+        except json.JSONDecodeError as exc:
+            raise AssertionError((args, result.returncode, result.stdout, result.stderr)) from exc
 
     def sql(self, sql, *args):
         with contextlib.closing(sqlite3.connect(self.db)) as db, db:
@@ -388,9 +395,7 @@ def clean_lifecycle(binary):
         first = j.prepare(events[0], "tasks.create", approve=False)
         j.approve(events[0], "tasks.create", dict(first, confirmation="0" * 64), codes=3)
         assert j.serve()["deliveries"] == []
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-            results = list(pool.map(lambda _: j.approve(events[0], "tasks.create", first, codes=(0, 3)), range(2)))
-        assert sum(isinstance(x, dict) for x in results) == 1
+        race_approvals(j, events[0], "tasks.create", (first, first))
         assert j.serve()["deliveries"] == [events[0]["eventId"]]
         assert j.serve()["deliveries"] == []
         for e, state in zip(events[1:], ("Active", "Completed")):
@@ -408,6 +413,88 @@ def clean_lifecycle(binary):
         before = j.peer.count()
         j.serve(codes=1)
         assert j.peer.count() == before
+
+
+def race_approvals(j, event, operation, plans):
+    ready = threading.Barrier(2, timeout=10)
+
+    def apply(plan):
+        ready.wait()
+        return j.approve(event, operation, plan, codes=(0, 3))
+
+    before = j.peer.count()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(apply, plans))
+    success, = [i for i, result in enumerate(results) if isinstance(result, dict)]
+    plan = plans[success]
+    assert results[success] == {"state": "approved", "eventId": event["eventId"], "expires": plan["expires"]}
+    refusal = results[1 - success]
+    assert refusal in {f"noko connector wrike: {reason}\n" for reason in (
+        "tracker event does not accept a new approval",
+        "specialist service lease is held",
+        "delivery fence refused",
+    )}, results
+    assert j.peer.count() == before
+    assert j.sql("SELECT intent,state FROM specialist_tracker_approvals WHERE seq=?", event["sequence"]) == [
+        (plan["id"], "approved")]
+    assert j.sql("SELECT state,intent FROM specialist_tracker_events WHERE seq=?", event["sequence"]) == [
+        ("approved", plan["id"])]
+    assert j.sql("SELECT holder FROM specialist_service_leases WHERE name=?", CONTROL_LEASE) == [(None,)]
+    intents = j.cli.root / "wrike-tracker-intents-v1"
+    assert all(not (intents / (candidate["id"] + ".used")).exists() for candidate in plans)
+
+
+def approval_refusals_and_rollback(binary):
+    with case(binary) as j:
+        head, update, _ = j.ready()
+        plan = j.prepare(head, "tasks.create", approve=False)
+        before = j.peer.count()
+        assert "tracker approval refused" in j.approve(
+            head, "tasks.create", dict(plan, confirmation="0" * 64), codes=3)
+        assert "tracker event is not the unresolved head" in j.approve(update, "tasks.update", plan, codes=3)
+        assert "tracker event cannot use that operation" in j.approve(head, "tasks.update", plan, codes=3)
+
+        path = j.cli.root / "wrike-tracker-intents-v1" / (plan["id"] + ".plan")
+        original = path.read_bytes()
+        private(path, original[:-1])
+        assert "tracker approval refused" in j.approve(head, "tasks.create", plan, codes=3)
+        private(path, original)
+        assert j.peer.count() == before
+        assert not j.sql("SELECT intent FROM specialist_tracker_approvals")
+
+        assert j.sql("""UPDATE specialist_service_leases SET holder='rival',stale_after='9999-01-01T00:00:00Z'
+            WHERE name=? RETURNING holder""", CONTROL_LEASE) == [("rival",)]
+        assert "specialist service lease is held" in j.approve(head, "tasks.create", plan, codes=3)
+        assert j.sql("SELECT holder FROM specialist_service_leases WHERE name=?", CONTROL_LEASE) == [("rival",)]
+        assert not j.sql("SELECT intent FROM specialist_tracker_approvals")
+        j.sql("UPDATE specialist_service_leases SET stale_after='2000-01-01T00:00:00Z' WHERE name=?", CONTROL_LEASE)
+
+        # Abort exactly the lease release write while leaving lease acquisition
+        # and the approval writes eligible. A refusal must roll them back.
+        j.sql(f"""CREATE TRIGGER fixture_fail_approval_release BEFORE UPDATE OF holder ON specialist_service_leases
+            WHEN OLD.name='{CONTROL_LEASE}' AND NEW.holder IS NULL
+            BEGIN SELECT RAISE(ABORT,'fixture release failure'); END""")
+        assert "state store failed" in j.approve(head, "tasks.create", plan, codes=3)
+        assert j.peer.count() == before
+        assert not j.sql("SELECT intent FROM specialist_tracker_approvals")
+        assert j.sql("SELECT state,intent,payload_digest FROM specialist_tracker_events WHERE seq=?", head["sequence"]) == [
+            ("pending", None, None)]
+        assert j.serve()["deliveries"] == [] and not j.remote.writes
+
+        j.sql("DROP TRIGGER fixture_fail_approval_release")
+        j.sql("UPDATE specialist_service_leases SET stale_after='2000-01-01T00:00:00Z' WHERE name=?", CONTROL_LEASE)
+        assert j.approve(head, "tasks.create", plan) == {
+            "state": "approved", "eventId": head["eventId"], "expires": plan["expires"]}
+        assert j.serve()["deliveries"] == [head["eventId"]]
+        assert "tracker event is not the unresolved head" in j.approve(head, "tasks.create", plan, codes=3)
+
+        first = j.prepare(update, "tasks.update", "Active", approve=False)
+        second = j.plan(update, "tasks.update")
+        assert first["id"] != second["id"]
+        race_approvals(j, update, "tasks.update", (first, second))
+        assert j.serve()["deliveries"] == [update["eventId"]]
+        assert j.serve()["deliveries"] == []
+        assert [(x[0], x[1]) for x in j.remote.writes] == [("POST", LIST), ("PUT", PUT)]
 
 
 def expiry_and_first_write(binary):
@@ -433,6 +520,7 @@ def expiry_and_first_write(binary):
             plan = j.prepare(event, "tasks.create")
             with j.live("before-send") as child:
                 assert j.events()[0]["state"] == "delivering"
+                assert "tracker event does not accept a new approval" in j.approve(event, "tasks.create", plan, codes=3)
                 j.set_time(plan["issued"] + delta)
                 child.send_signal(signal.SIGCONT)
                 out, err = child.communicate(timeout=25)
@@ -699,7 +787,7 @@ def main():
         info = path.stat()
         assert info.st_uid in (0, os.geteuid()) and stat.S_IMODE(info.st_mode) & 0o022 == 0, path
     os.environ["NOKO_WRIKE_TMP"] = str(scratch)
-    for check in (policy_denials, clean_lifecycle, expiry_and_first_write, restart_cuts, uncertain_cases,
+    for check in (policy_denials, clean_lifecycle, approval_refusals_and_rollback, expiry_and_first_write, restart_cuts, uncertain_cases,
                   private_schema_and_sync_failure, continuous_and_revocation):
         check(binary)
         print(f"ok {check.__name__}", flush=True)

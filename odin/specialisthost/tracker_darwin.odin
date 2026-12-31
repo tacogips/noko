@@ -147,31 +147,39 @@ tracker_status :: proc(store: ^Store, s: Tracker_Scope) -> ([dynamic]string, Sta
 
 tracker_head :: proc(store: ^Store, s: Tracker_Scope) -> (Tracker_Event, Status) {
 	if status := tracker_scope_status(store, s); status != .Ok {return {}, status}
-	db := store.db
-	head, read := query(db, `SELECT seq,version,generation,event_id,operation,state FROM specialist_tracker_events
-		WHERE task_id=?1 AND state<>'delivered' ORDER BY seq LIMIT 1`, 6, s.task)
-	if !read {return {}, .Store_Failed}
-	if !head.found {return {}, .Ok}
-	seq := head.integers[0]
-	body, loaded := query(db, `SELECT e.lifecycle,e.payload,e.intent,m.remote_id,e.payload_digest
-		FROM specialist_tracker_events e LEFT JOIN specialist_tracker_mappings m
+	// Read the head, mapping, and approval in one SQLite snapshot. A rival
+	// approval or serve may commit between separate SELECTs on this connection.
+	stmt, prepared := prepare(store.db, `SELECT e.seq,e.version,e.generation,a.issued,a.expires,a.approved,a.observed,
+		e.event_id,e.operation,e.state,e.lifecycle,e.payload,e.intent,m.remote_id,a.confirmation,a.fingerprint,e.payload_digest
+		FROM specialist_tracker_events e
+		LEFT JOIN specialist_tracker_mappings m
 		ON m.task_id=e.task_id AND m.host=?2 AND m.tenant=?3 AND m.folder=?4
-		WHERE e.seq=?1 AND e.state=?5 AND e.generation=?6`,
-		5, seq, s.host, s.tenant, s.folder, head.texts[5], head.integers[2])
-	if !loaded || !body.found {return {}, .Conflict}
+		LEFT JOIN specialist_tracker_approvals a ON a.intent=e.intent AND a.seq=e.seq AND a.state=e.state
+		WHERE e.task_id=?1 AND e.state<>'delivered' ORDER BY e.seq LIMIT 1`, {s.task, s.host, s.tenant, s.folder})
+	if !prepared {return {}, .Store_Failed}
+	defer _ = finalize(stmt)
+	rc := sqlite3_step(stmt)
+	if rc == SQLITE_DONE {return {}, .Ok}
+	if rc != SQLITE_ROW {return {}, .Store_Failed}
 	e := Tracker_Event{
-		seq = seq, version = head.integers[1], generation = head.integers[2], id = head.texts[3],
-		operation = head.texts[4], state = head.texts[5], lifecycle = body.texts[0], payload = body.texts[1],
-		intent = body.texts[2], remote = body.texts[3],
+		seq = sqlite3_column_int64(stmt, 0), version = sqlite3_column_int64(stmt, 1), generation = sqlite3_column_int64(stmt, 2),
+		issued = sqlite3_column_int64(stmt, 3), expires = sqlite3_column_int64(stmt, 4),
+		approved = sqlite3_column_int64(stmt, 5), observed = sqlite3_column_int64(stmt, 6),
 	}
-	if !body.null[4] && !same_request(body.texts[4], request_hash("wrike-tracker-payload", e.payload)) {return {}, .Foreign_Store}
-	if e.intent != "" {
-		a, ok := query(db, `SELECT issued,expires,approved,observed,confirmation,fingerprint
-			FROM specialist_tracker_approvals WHERE intent=?1 AND seq=?2 AND state=?3`, 6, e.intent, seq, e.state)
-		if !ok || !a.found {return {}, .Store_Failed}
-		e.issued, e.expires, e.approved, e.observed = a.integers[0], a.integers[1], a.integers[2], a.integers[3]
-		e.confirmation, e.fingerprint = a.texts[4], a.texts[5]
+	for field, i in ([?]^string{&e.id, &e.operation, &e.state, &e.lifecycle, &e.payload,
+	                            &e.intent, &e.remote, &e.confirmation, &e.fingerprint}) {
+		col := i32(i + 7)
+		if sqlite3_column_type(stmt, col) == SQLITE_NULL {continue}
+		value, copied := column_copy(stmt, col)
+		if !copied {return {}, .Store_Failed}
+		field^ = value
 	}
+	if sqlite3_column_type(stmt, 16) != SQLITE_NULL {
+		digest, copied := column_copy(stmt, 16)
+		if !copied {return {}, .Store_Failed}
+		if !same_request(digest, request_hash("wrike-tracker-payload", e.payload)) {return {}, .Foreign_Store}
+	}
+	if e.intent != "" && sqlite3_column_type(stmt, 3) == SQLITE_NULL {return {}, .Store_Failed}
 	return e, .Ok
 }
 
@@ -182,6 +190,8 @@ tracker_same_head :: proc(store: ^Store, scope: Tracker_Scope, expected: Tracker
 	return .Ok if current == expected && expected.seq > 0 else .Delivery_Fence
 }
 
+// A successful approval releases its control lease in the same commit. On
+// failure the caller still owns cleanup of the separately acquired lease.
 tracker_approve :: proc(store: ^Store, lease: Lease_Claim, scope: Tracker_Scope, expected: Tracker_Event, a: Tracker_Approval,
                          data: rawptr, verify_now: proc(rawptr) -> i64) -> Status {
 	if expected.state != "pending" || a.intent == "" || a.confirmation == "" || a.fingerprint == "" ||
@@ -199,7 +209,11 @@ tracker_approve :: proc(store: ^Store, lease: Lease_Claim, scope: Tracker_Scope,
 	payload_digest := request_hash("wrike-tracker-payload", expected.payload)
 	changed, saved := execute(db, "UPDATE specialist_tracker_events SET state='approved',intent=?2,payload_digest=hex(?3) WHERE seq=?1",
 		expected.seq, a.intent, payload_digest[:])
-	return finish(db, .Ok if saved && changed == 1 else .Store_Failed)
+	if !saved || changed != 1 {return finish(db, .Store_Failed)}
+	if status := tracker_lease_status(store, lease); status != .Ok {return finish(db, status)}
+	released, cleared := execute(db, `UPDATE specialist_service_leases SET holder=NULL
+		WHERE name=?1 AND holder=?2 AND generation=?3`, lease.name, lease.holder, lease.generation)
+	return finish(db, .Ok if cleared && released == 1 else .Store_Failed)
 }
 
 @(private)

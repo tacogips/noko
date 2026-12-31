@@ -95,6 +95,11 @@ Use the first unresolved event ID in sequence. The ownership event uses
 the frozen target and description and returns the plan ID, confirmation and
 exclusive expiry. Apply the same event with the returned values. Apply records
 approval and performs no provider call. Serve alone can consume it.
+On success, apply exits 0 and writes a JSON object with `state: "approved"`,
+`eventId` and `expires` to stdout. If two valid applies race for the same
+pending event, one can record approval. The other exits 3 with a diagnostic
+on stderr and empty stdout. A well-formed apply with an expired plan, incorrect
+confirmation or ineligible event produces the same exit status and streams.
 
 ```sh
 noko connector wrike tasks.create --account tracker-writer --grant tasks.create \

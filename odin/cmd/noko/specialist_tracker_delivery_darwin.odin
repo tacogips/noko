@@ -126,9 +126,12 @@ tracker_connector_main :: proc(args: []string) -> int {
 	status = host.tracker_approve(&store, lease, c.scope, e,
 		{opt[.Apply], opt[.Confirm], wrike.hex(proof.fingerprint[:], fingerprint[:]), proof.issued, proof.expires, approved},
 		&c, tracker_verify_now)
-	released := tracker_lease_release(&store, lease)
-	if status != .Ok {return wrike_error(job_status_text(status), 3)}
-	if released != .Ok {return wrike_error(job_status_text(released), 3)}
+	if status != .Ok {
+		if released := tracker_lease_release(&store, lease); released != .Ok && released != .Lease_Held {
+			service_error("noko connector wrike: tracker control lease cleanup failed\n", 3)
+		}
+		return wrike_error(job_status_text(status), 3)
+	}
 	return help_write(fmt.tprintf("{\"state\":\"approved\",\"eventId\":\"%s\",\"expires\":%d}\n", e.id, proof.expires))
 }
 
