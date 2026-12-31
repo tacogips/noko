@@ -79,14 +79,14 @@ header_name :: proc(s: string) -> bool {
 }
 
 @(private)
-parse_head :: proc(head: string) -> (int, Error) {
+parse_head :: proc(head: string, status_out: ^int = nil) -> (int, Error) {
 	fields := head
 	line, _ := strings.split_iterator(&fields, "\r\n")
 	if !strings.has_prefix(line, "HTTP/1.1 ") || len(line) < 13 || line[12] != ' ' {
 		return 0, .Denied
 	}
 	status, good := decimal(line[9:12], 599)
-	if !good || status != 200 {return 0, .Denied}
+	if !good || (status_out == nil && status != 200) {return 0, .Denied}
 	for c in transmute([]u8)line {
 		if c < 32 || c > 126 {return 0, .Denied}
 	}
@@ -116,12 +116,13 @@ parse_head :: proc(head: string) -> (int, Error) {
 		}
 	}
 	if length == -1 || !saw_type {return 0, .Denied}
+	if status_out != nil {status_out^ = int(status)}
 	return length, .None
 }
 
 // The output borrows wire.reply until the owner's next exchange or reset.
 @(private)
-receive_response :: proc(fd: posix.FD, wire: ^Wire, deadline: time.Tick, stop: proc() -> bool = nil) -> (string, Error) {
+receive_response :: proc(fd: posix.FD, wire: ^Wire, deadline: time.Tick, stop: proc() -> bool = nil, status: ^int = nil, head_end: ^int = nil) -> (string, Error) {
 	end, start, used := 0, 0, 0
 	for {
 		if used == len(wire.reply) {return "", .Denied}
@@ -132,6 +133,7 @@ receive_response :: proc(fd: posix.FD, wire: ^Wire, deadline: time.Tick, stop: p
 		if n == 0 {
 			if start == 0 || used != end {return "", .Denied}
 			raw := string(wire.reply[start:end])
+			if head_end != nil {head_end^ = start - 4}
 			return raw, .None
 		}
 		previous := used
@@ -142,7 +144,7 @@ receive_response :: proc(fd: posix.FD, wire: ^Wire, deadline: time.Tick, stop: p
 			if separator >= 0 {
 				start = scan + separator + 4
 				if start > HEADER_MAX {return "", .Denied}
-				length, reason := parse_head(string(wire.reply[:start-4]))
+				length, reason := parse_head(string(wire.reply[:start-4]), status)
 				if reason != .None {return "", reason}
 				end = start + length
 			} else if used >= HEADER_MAX {
@@ -202,6 +204,10 @@ exchange :: proc(w: ^Wire, kind: Exchange, port: u16, pin: Pin, generation: u64,
 	mem.zero_explicit(&w.reply, size_of(w.reply))
 	fd := posix.socket(.INET, .STREAM, posix.Protocol(0))
 	if fd < 0 {return "", .Unavailable}
+	if !no_sigpipe(fd) {
+		_ = posix.close(fd)
+		return "", .Unavailable
+	}
 	reply: string
 	err: Error = .Unavailable
 	deadline := time.tick_add(time.tick_now(), LIMIT)
@@ -219,8 +225,12 @@ exchange :: proc(w: ^Wire, kind: Exchange, port: u16, pin: Pin, generation: u64,
 		}
 		if err == .None {
 			request := build_request(w, kind, port, generation, secret)
-			if pin_live(pin) && write_deadline(fd, request, deadline, stop) {
+			admitted := guard == nil || live_enter(guard.live)
+			sent := admitted && pin_live(pin) && write_deadline(fd, request, deadline, stop)
+			if admitted && guard != nil {live_leave(guard.live)}
+			if sent {
 				reply, err = receive_response(fd, w, deadline, stop)
+				if err == .None && guard != nil && guard.live.current != nil {err = check_guard(guard)}
 			} else {
 				err = .Unavailable
 			}
@@ -232,19 +242,16 @@ exchange :: proc(w: ^Wire, kind: Exchange, port: u16, pin: Pin, generation: u64,
 	return reply, .None
 }
 
-@(private)
 Cause :: enum {
 	Running, Succeeded, Failed, Step_Limit, Timeout, Cancelled, Stalled,
 	Ambiguous, Exhausted, Internal, Out_Of_Memory,
 }
 
-@(private)
 Facts :: struct {
 	run, revision: u64,
 	cause: Cause,
 }
 
-@(private)
 cause_name :: proc(c: Cause) -> string {
 	switch c {
 	case .Running: return ""

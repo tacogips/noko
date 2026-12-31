@@ -19,6 +19,7 @@ Read_Guard :: struct {
 	request: Request,
 	ticket: Ticket,
 	credentials: ^Credentials,
+	live: Live,
 }
 
 @(private)
@@ -102,6 +103,7 @@ enroll_current :: proc(p: ^Profile, guard: ^Read_Guard) -> Error {
 
 @(private)
 check_guard :: proc(guard: ^Read_Guard) -> Error {
+	if !live_ok(guard.live) {return .Stale}
 	p: Profile
 	err := load_profile(&p, guard.request.profile, false)
 	if err == .None {
@@ -144,7 +146,7 @@ human_status :: proc(w: ^Wire, g: ^Read_Guard) -> Error {
 }
 
 @(private)
-status :: proc(r: Request) -> Error {
+read_status :: proc(r: Request, result: ^Result, origin := "", user := "", live := Live{}, activate := false, expected: ^Result = nil) -> Error {
 	credentials: Credentials
 	wire: Wire
 	defer {
@@ -154,17 +156,21 @@ status :: proc(r: Request) -> Error {
 	p: Profile
 	err := load_profile(&p, r.profile, false)
 	t: Ticket
+	if err == .None && expected != nil && !matches_view(expected, &p) {err = .Stale}
+	if err == .None && activate && expected == nil {err = .Stale}
+	if err == .None && origin != "" {err = recover_pending(&p)}
 	if err == .None {t, err = read_initial(&p, r, &credentials)}
 	err = close_profile(&p, err)
 	if err != .None {return err}
 
-	g := Read_Guard{request = r, ticket = t, credentials = &credentials}
+	g := Read_Guard{request = r, ticket = t, credentials = &credentials, live = live}
+	if origin != "" && human_user(&credentials.human) != user {return .Denied}
 	if !pin_live(t.binding.service) || !pin_live(t.binding.auth) {return .Stale}
-	err = human_status(&wire, &g)
+	err = bound_human_status(&wire, &g, origin)
 	if err != .None {return err}
 	candidate, reason := managed_status(&wire, &g)
 	if reason != .None {return reason}
-	err = human_status(&wire, &g)
+	err = bound_human_status(&wire, &g, origin)
 	if err != .None {return err}
 	confirmed, final_reason := managed_status(&wire, &g)
 	if final_reason != .None {return final_reason}
@@ -172,7 +178,19 @@ status :: proc(r: Request) -> Error {
 
 	err = load_profile(&p, r.profile, false)
 	if err == .None {err = status_current(&p, &g)}
-	if err == .None {err = publish_status(&t, confirmed)}
+	if err == .None && !live_enter(live) {err = .Stale}
+	if err == .None {
+		if activate {
+			use := r
+			use.verb = .Use
+			err = manage(&p, use, result)
+		} else {
+			result^ = {revision = t.revision, count = 1, facts = confirmed}
+			result.entries[0] = entry_view(&t.binding, p.view.selected)
+		}
+		if err == .None {take_view(result, &p)}
+		live_leave(live)
+	}
 	return close_profile(&p, err)
 }
 
@@ -254,7 +272,7 @@ install_enrollment :: proc(p: ^Profile, g: ^Read_Guard) -> Error {
 	if err != .None {return err}
 	err = recover_pending(p)
 	if err != .None {return err}
-	return publish_entry(&p.view, &b)
+	return .None
 }
 
 @(private)
@@ -287,13 +305,25 @@ enroll :: proc(r: Request) -> Error {
 
 	err = load_profile(&p, r.profile, false)
 	if err == .None {err = install_enrollment(&p, &g)}
+	if err == .None {
+		entry := &p.view.bindings[p.view.count - 1]
+		err = publish_entry(&p.view, entry)
+	}
 	return close_profile(&p, err)
 }
 
 @(private)
-manage :: proc(p: ^Profile, r: Request) -> Error {
+manage :: proc(p: ^Profile, r: Request, result: ^Result) -> Error {
 	if !profile_current(p) {return .Unsafe}
-	if r.verb == .List {return publish_list(&p.view)}
+	if r.verb == .List {
+		result^ = {revision = p.view.revision}
+		order, count := list_order(&p.view)
+		for i in 0..<count {
+			result.entries[i] = entry_view(&p.view.bindings[order[i]], p.view.selected)
+		}
+		result.count = count
+		return .None
+	}
 	index, err := named_index(&p.view, r.name)
 	if r.verb == .Save {
 		if err == .None {return .Conflict}
@@ -309,7 +339,11 @@ manage :: proc(p: ^Profile, r: Request) -> Error {
 	}
 	if err != .None {return err}
 	entry := p.view.bindings[index]
-	if r.verb == .Show {return publish_entry(&p.view, &entry)}
+	if r.verb == .Show {
+		result^ = {revision = p.view.revision, count = 1}
+		result.entries[0] = entry_view(&entry, p.view.selected)
+		return .None
+	}
 	if p.view.revision == max(u64) {return .Conflict}
 	err = recover_pending(p)
 	if err != .None {return err}
@@ -337,17 +371,27 @@ manage :: proc(p: ^Profile, r: Request) -> Error {
 		err = recover_pending(p)
 		if err != .None {return err}
 	}
-	return publish_entry(&p.view, &entry)
+	result^ = {revision = p.view.revision, count = 1}
+	result.entries[0] = entry_view(&entry, p.view.selected)
+	return .None
 }
 
 execute :: proc(request: Request) -> Error {
+	result: Result
 	switch request.verb {
 	case .Enroll: return enroll(request)
-	case .Status: return status(request)
+	case .Status:
+		err := read_status(request, &result)
+		if err != .None {return err}
+		return publish_status(&result)
 	case .Save, .List, .Show, .Use, .Remove:
 		p: Profile
 		err := load_profile(&p, request.profile, false)
-		if err == .None {err = manage(&p, request)}
+		if err == .None {err = manage(&p, request, &result)}
+		if err == .None {
+			if request.verb == .List {err = publish_list(&result)}
+			else {err = render_entry(result.revision, &result.entries[0])}
+		}
 		return close_profile(&p, err)
 	}
 	return .Invalid
@@ -380,38 +424,43 @@ json_name :: proc(b: ^strings.Builder, name: ^Name) {
 }
 
 @(private)
-entry_json :: proc(b: ^strings.Builder, active: Name, entry: ^Binding) {
+entry_json :: proc(b: ^strings.Builder, entry: ^Entry) {
 	strings.write_string(b, `{"name":`)
 	json_name(b, &entry.name)
-	selected := entry.name != {} && entry.name == active
+	selected := entry.selected
 	strings.write_string(b, `,"selected":`)
 	strings.write_string(b, "true" if selected else "false")
 	strings.write_string(b, `,"endpoint":"http://127.0.0.1:`)
-	number(b, u64(entry.direct.port))
+	number(b, u64(entry.port))
 	strings.write_string(b, `/graphql","instance":"`)
-	strings.write_string(b, string(entry.direct.instance[:]))
+	strings.write_string(b, string(entry.instance[:]))
 	strings.write_string(b, `","generation":"`)
-	number(b, entry.direct.generation)
+	number(b, entry.generation)
 	strings.write_string(b, `","runId":"`)
-	number(b, entry.direct.run)
+	number(b, entry.run)
 	strings.write_string(b, `"}`)
 }
 
 @(private)
 publish_entry :: proc(s: ^Snapshot, entry: ^Binding) -> Error {
+	view := entry_view(entry, s.selected)
+	return render_entry(s.revision, &view)
+}
+
+@(private)
+render_entry :: proc(revision: u64, entry: ^Entry) -> Error {
 	line: [512]u8
 	b := strings.builder_from_bytes(line[:])
 	strings.write_string(&b, `{"viewRevision":"`)
-	number(&b, s.revision)
+	number(&b, revision)
 	strings.write_string(&b, `","entry":`)
-	entry_json(&b, s.selected, entry)
+	entry_json(&b, entry)
 	strings.write_string(&b, "}\n")
 	return stdout_line(&b)
 }
 
 @(private)
-publish_list :: proc(s: ^Snapshot) -> Error {
-	line: [32 * 320 + 64]u8
+list_order :: proc(s: ^Snapshot) -> ([32]u32, int) {
 	order: [32]u32
 	count := 0
 	for i in 0..<s.count {
@@ -424,30 +473,38 @@ publish_list :: proc(s: ^Snapshot) -> Error {
 		order[j] = i
 		count += 1
 	}
+	return order, count
+}
+
+@(private)
+publish_list :: proc(result: ^Result) -> Error {
+	line: [32 * 320 + 64]u8
 	b := strings.builder_from_bytes(line[:])
 	strings.write_string(&b, `{"viewRevision":"`)
-	number(&b, s.revision)
+	number(&b, result.revision)
 	strings.write_string(&b, `","entries":[`)
-	for i in 0..<count {
+	for i in 0..<result.count {
 		if i > 0 {strings.write_byte(&b, ',')}
-		entry_json(&b, s.selected, &s.bindings[order[i]])
+		entry_json(&b, &result.entries[i])
 	}
 	strings.write_string(&b, "]}\n")
 	return stdout_line(&b)
 }
 
 @(private)
-publish_status :: proc(t: ^Ticket, facts: Facts) -> Error {
+publish_status :: proc(result: ^Result) -> Error {
+	entry := &result.entries[0]
+	facts := result.facts
 	line: [512]u8
 	b := strings.builder_from_bytes(line[:])
 	strings.write_string(&b, `{"instance":"`)
-	strings.write_string(&b, string(t.binding.direct.instance[:]))
+	strings.write_string(&b, string(entry.instance[:]))
 	strings.write_string(&b, `","generation":"`)
-	number(&b, t.binding.direct.generation)
+	number(&b, entry.generation)
 	strings.write_string(&b, `","viewRevision":"`)
-	number(&b, t.revision)
+	number(&b, result.revision)
 	strings.write_string(&b, `","name":`)
-	json_name(&b, &t.binding.name)
+	json_name(&b, &entry.name)
 	strings.write_string(&b, `,"sessionStatus":{"sessionId":"`)
 	number(&b, facts.run)
 	strings.write_string(&b, `","revision":"`)

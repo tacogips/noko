@@ -117,6 +117,11 @@ check_client_data :: proc(
 	return .None
 }
 
+// Check the platform's original signed client data before transporting it.
+assertion_client_data :: proc(input: Assertion_Input, allocator: mem.Allocator) -> Error {
+	return check_client_data(input.client_data_json, "webauthn.get", input.origin, input.challenge, allocator)
+}
+
 @(private)
 Auth_Header :: struct {
 	flags:   u8,
@@ -252,7 +257,7 @@ verify_assertion :: proc(
 	if input.id != stored.id {return 0, false, .Unauthorized}
 	owner := stored.user
 	if string(input.user_handle) != string(owner[:]) {return 0, false, .Unauthorized}
-	check_client_data(input.client_data_json, "webauthn.get", input.origin, input.challenge, allocator) or_return
+	assertion_client_data(input, allocator) or_return
 	if len(input.authenticator_data) > MAX_AUTHENTICATOR_BYTES || len(input.signature) > MAX_SIGNATURE_BYTES {
 		return 0, false, .Invalid_Request
 	}
