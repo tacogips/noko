@@ -174,9 +174,23 @@ load_session :: proc(db: ^Db, id: string) -> (out: Session, ok: bool) {
 @(private)
 save_terminal :: proc(db: ^Db, id, status, failure_json, updated, witness: string) -> bool {
 	if updated == "" || len(witness) != 64 {return false}
+	if owned := has_table(db, "workflow_inbound_bindings") or_return; owned {
+		n := one_integer(db, "SELECT count(*) FROM workflow_inbound_bindings WHERE session_id=?1", {id}) or_return
+		if n != 0 {return false}
+	}
 	run(db, "UPDATE workflow_runtime_snapshots SET header_json=json_set(header_json,'$.status',?2,'$.failureKind',json(?3),'$.updatedAt',?4,'$._rielaExecutionWitness',?5) WHERE session_id=?1", {id, status, failure_json, updated, witness}, 1) or_return
 	if inbound := has_table(db, "workflow_inbound_receipt_state") or_return; inbound {
-		run(db, "UPDATE workflow_inbound_receipt_state SET terminal_at=COALESCE(terminal_at, unixepoch()), outcome=CASE WHEN outcome='pending' THEN 'no_effect' ELSE outcome END WHERE session_id=?1", {id}) or_return
+		// A legacy pending row becomes no_effect only if no attempt was
+		// ever recorded. A recorded attempt needs exact evidence to settle.
+		proven := false
+		if proofs := has_table(db, "workflow_attempt_proofs") or_return; proofs {
+			n := one_integer(db, "SELECT count(*) FROM workflow_attempt_proofs WHERE session_id=?1", {id}) or_return
+			proven = n == 0
+		}
+		if proven {
+			run(db, "UPDATE workflow_inbound_receipt_state SET terminal_at=unixepoch(), outcome='no_effect' WHERE session_id=?1 AND outcome='pending' AND terminal_at IS NULL", {id}) or_return
+		}
+		run(db, "UPDATE workflow_inbound_receipt_state SET terminal_at=unixepoch() WHERE session_id=?1 AND outcome<>'pending' AND terminal_at IS NULL", {id}) or_return
 	}
 	if requests := has_table(db, "work_handover_requests") or_return; requests {
 		run(db, "UPDATE work_handover_requests SET consumed=1,payload_json=json_set(payload_json,'$.cancelled',json('true')) WHERE session_id=?1 AND consumed=0", {id}) or_return

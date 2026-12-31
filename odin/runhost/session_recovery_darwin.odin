@@ -74,7 +74,7 @@ EXIT_NOT_CONVERGING :: 3
 @(private = "file")
 EXIT_SUSPENDED :: 5
 
-@(private = "file")
+@(private)
 Recovery_Run :: struct {
 	db:          rawptr,
 	id, root:    string,
@@ -145,13 +145,13 @@ now_stamp :: proc(previous: string, a: mem.Allocator) -> string {
 	return strings.clone(tr.format_rfc3339(now, .Millis, &buf), a)
 }
 
-@(private = "file")
+@(private)
 json_field :: proc(text, key: string, a: mem.Allocator) -> (value: tc.Json, ok: bool) {
 	root := tc.json_parse(text, a) or_return
 	return tc.json_get(root, key)
 }
 
-@(private = "file")
+@(private)
 text_of :: proc(value: tc.Json, key: string) -> string {
 	text, _ := tc.json_string(value, key)
 	return text
@@ -188,13 +188,19 @@ open_writer :: proc(database: string, a: mem.Allocator) -> (db: rawptr, ok: bool
 		if db != nil {_ = sqlite3_close(db)}
 		return nil, false
 	}
-	for pragma in ([]cstring{"PRAGMA busy_timeout=5000", "PRAGMA foreign_keys=ON", "PRAGMA trusted_schema=OFF", "PRAGMA synchronous=FULL", "PRAGMA fullfsync=ON"}) {
-		if !task_write(db, pragma) {
-			_ = sqlite3_close(db)
-			return nil, false
-		}
+	if !writer_pragmas(db, "PRAGMA busy_timeout=5000") {
+		_ = sqlite3_close(db)
+		return nil, false
 	}
 	return db, true
+}
+
+@(private)
+writer_pragmas :: proc(db: rawptr, timeout: cstring) -> bool {
+	for pragma in ([]cstring{timeout, "PRAGMA foreign_keys=ON", "PRAGMA trusted_schema=OFF", "PRAGMA synchronous=FULL", "PRAGMA fullfsync=ON"}) {
+		if !task_write(db, pragma) {return false}
+	}
+	return true
 }
 
 // Updates the header only while its bytes are still the ones this run saw.
@@ -493,7 +499,7 @@ cancel_rows :: proc(run: ^Recovery_Run, failure: string) -> (payloads: []string,
 }
 
 // Loads one verified session into a run that shares this database handle.
-@(private = "file")
+@(private)
 load_run :: proc(db: rawptr, id: string, a: mem.Allocator) -> (run: Recovery_Run, ok: bool) {
 	run = {db = db, id = id, a = a}
 	if history_load(db, id, &run.record, a) != .None || !run.record.found {return run, false}
@@ -503,7 +509,7 @@ load_run :: proc(db: rawptr, id: string, a: mem.Allocator) -> (run: Recovery_Run
 	return run, run.root != ""
 }
 
-@(private = "file")
+@(private)
 status_in :: proc(run: ^Recovery_Run) -> (sc.Status, bool) {
 	value, ok := json_field(run.header, "status", run.a)
 	if !ok {return .Created, false}
@@ -763,15 +769,45 @@ session_native :: proc(req: Native_Request, a: mem.Allocator) -> Recovery_Reply 
 
 // Takes the session lock, reads the facts again, decides once and performs the
 // authorized effect.
+// The generic session commands have no live event head or reply grant.
+// Check custody before opening their writer, which uses a different journal
+// policy. Repeat under the session lock on the actual write connection.
+@(private)
+inbound_generic_custody :: proc(db: rawptr, id: string) -> (owned, ok: bool) {
+	present := history_has_table(db, "workflow_inbound_bindings") or_return
+	if !present {return false, true}
+	n := task_count(db, "SELECT count(*) FROM workflow_inbound_bindings WHERE session_id=?1", {id}) or_return
+	return n != 0, true
+}
+
+@(private)
+inbound_generic_read :: proc(database, id: string, a: mem.Allocator) -> (owned, ok: bool) {
+	name, allocation := strings.clone_to_cstring(database, a)
+	if allocation != nil {return}
+	db: rawptr
+	rc := sqlite3_open_v2(name, &db, 0x1 | 0x01000000, nil)
+	if rc == 0 && task_write(db, "PRAGMA busy_timeout=5000") {
+		owned, ok = inbound_generic_custody(db, id)
+	}
+	if db != nil && sqlite3_close(db) != 0 {return false, false}
+	return
+}
+
 session_recover :: proc(req: Recovery_Request, a: mem.Allocator) -> Recovery_Reply {
 	if !sc.session_id_ok(req.id) || !history_database_ok(req.database, a) {return reply_failure("session store unavailable", a)}
 	fd, held, locked := lock_session(req.database, req.id, a)
 	if !locked {return reply_failure("session store unavailable", a)}
 	if held {return reply_failure(sc.refusal_text(.Refuse_Locked), a)}
 	defer posix.close(fd)
+	owned, checked := inbound_generic_read(req.database, req.id, a)
+	if !checked {return reply_failure("session store unavailable", a)}
+	if owned {return reply_failure("reply sessions recover through events serve", a)}
 	db, opened := open_writer(req.database, a)
 	if !opened {return reply_failure("session store unavailable", a)}
 	defer _ = sqlite3_close(db)
+	owned, checked = inbound_generic_custody(db, req.id)
+	if !checked {return reply_failure("session store unavailable", a)}
+	if owned {return reply_failure("reply sessions recover through events serve", a)}
 	run, loaded := load_run(db, req.id, a)
 	if !loaded {return reply_failure("session history digest mismatch", a)}
 	status, known := status_in(&run)
