@@ -67,12 +67,12 @@ decode_work :: proc(source: []u8, expected_index: u64) -> (decoded: Row, err: dd
 	index := row_natural(string(token), max(u64)) or_return
 	if index != expected_index do return {}, .Invalid
 
-	row := Row{
-		audit = decode_cursor(fields[1]) or_return,
-		input = decode_work_input(fields[2]) or_return,
-		state = decode_cursor(fields[3]) or_return,
-		output = decode_work_output(fields[4]) or_return,
-	}
+	// Keep the named result empty until every field and row check succeeds.
+	audit := decode_cursor(fields[1]) or_return
+	input := decode_work_input(fields[2]) or_return
+	state := decode_cursor(fields[3]) or_return
+	output := decode_work_output(fields[4]) or_return
+	row := Row{audit, input, state, output}
 
 	if index == 0 {
 		if row != (Row{input = {.Init, 0}}) do return {}, .Invalid
@@ -166,12 +166,10 @@ decode_cursor :: proc(value: q.Json_Value) -> (decoded: Cursor, err: dd.Error) {
 	read_row_fields(value, {"operation", "prefix", "phase", "stopped"}, fields[:]) or_return
 	stopped, is_bool := fields[3].(bool)
 	if !is_bool do return {}, .Invalid
-	cursor := Cursor{
-		operation = row_bigint(fields[0], 3) or_return,
-		prefix = row_bigint(fields[1], 4) or_return,
-		phase = row_bigint(fields[2], 8) or_return,
-		stopped = stopped,
-	}
+	operation := row_bigint(fields[0], 3) or_return
+	prefix := row_bigint(fields[1], 4) or_return
+	phase := row_bigint(fields[2], 8) or_return
+	cursor := Cursor{operation, prefix, phase, stopped}
 	if !legal_cursor(cursor) do return {}, .Invalid
 	return cursor, .None
 }
@@ -193,10 +191,9 @@ decode_work_input :: proc(value: q.Json_Value) -> (decoded: Input, err: dd.Error
 decode_work_output :: proc(value: q.Json_Value) -> (decoded: Output, err: dd.Error) {
 	fields: [2]q.Json_Value
 	read_row_fields(value, {"reply", "change"}, fields[:]) or_return
-	return {
-		reply = row_bigint(fields[0], 7) or_return,
-		change = row_bigint(fields[1], 12) or_return,
-	}, .None
+	reply := row_bigint(fields[0], 7) or_return
+	change := row_bigint(fields[1], 12) or_return
+	return {reply, change}, .None
 }
 
 @(private = "file")

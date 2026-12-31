@@ -69,17 +69,35 @@ work_row_literal_bad_initial_sequence :: proc(t: ^testing.T) {
 	}
 }
 
-CURSOR_FORMAT :: `{"operation":{"#bigint":"%d"},"prefix":{"#bigint":"%d"},"phase":{"#bigint":"%d"},"stopped":%v}`
-ROW_FORMAT :: `{"#meta":{"index":%s},"audit":%s,"input":{"op":"%s","sample":%s},"state":%s,"output":{"reply":%s,"change":%s}}`
+// fmt treats braces as format syntax. Double each literal brace in a format.
+CURSOR_FORMAT :: `{{"operation":{{"#bigint":"%d"}},"prefix":{{"#bigint":"%d"}},"phase":{{"#bigint":"%d"}},"stopped":%v}}`
+ROW_FORMAT :: `{{"#meta":{{"index":%s}},"audit":%s,"input":{{"op":"%s","sample":%s}},"state":%s,"output":{{"reply":%s,"change":%s}}}}`
+BIGINT_FORMAT :: `{{"#bigint":"%d"}}`
 BIGINT_ZERO_JSON :: `{"#bigint":"0"}`
 BIGINT_ONE_JSON :: `{"#bigint":"1"}`
+
+@(test)
+work_row_generated_fixture_matches_literal :: proc(t: ^testing.T) {
+	audit_storage, state_storage: [128]u8
+	audit := fmt.bprintf(audit_storage[:], CURSOR_FORMAT, u8(0), u8(0), u8(0), false)
+	state := fmt.bprintf(state_storage[:], CURSOR_FORMAT, u8(1), u8(0), u8(0), true)
+	sample_storage, reply_storage: [24]u8
+	sample := fmt.bprintf(sample_storage[:], BIGINT_FORMAT, u8(3))
+	reply := fmt.bprintf(reply_storage[:], BIGINT_FORMAT, u8(2))
+	source: [512]u8
+	wire := fmt.bprintf(source[:], ROW_FORMAT, "1", audit, "bind", sample, state, reply, BIGINT_ONE_JSON)
+	if !testing.expect_value(t, wire, string(BAD_BIND_ROW_JSON)) do return
+	row, err := decode_work(transmute([]u8)wire, 1)
+	testing.expect_value(t, err, dd.Error.None)
+	testing.expect_value(t, row, Row{{}, {.Bind, 3}, {1, 0, 0, true}, {2, 1}})
+}
 
 decode_test_letters :: proc(audit, state: Cursor, label: string, sample: u8) -> (Row, dd.Error) {
 	audit_storage, state_storage: [128]u8
 	audit_json := fmt.bprintf(audit_storage[:], CURSOR_FORMAT, audit.operation, audit.prefix, audit.phase, audit.stopped)
 	state_json := fmt.bprintf(state_storage[:], CURSOR_FORMAT, state.operation, state.prefix, state.phase, state.stopped)
 	sample_storage: [24]u8
-	code := fmt.bprintf(sample_storage[:], `{"#bigint":"%d"}`, sample)
+	code := fmt.bprintf(sample_storage[:], BIGINT_FORMAT, sample)
 	source: [512]u8
 	wire := fmt.bprintf(source[:], ROW_FORMAT, "1", audit_json, label, code, state_json, BIGINT_ONE_JSON, BIGINT_ZERO_JSON)
 	return decode_work(transmute([]u8)wire, 1)
@@ -227,6 +245,27 @@ work_row_exact_indices_and_integer_forms :: proc(t: ^testing.T) {
 			STOPPED_PRODUCE_JSON, BIGINT_ONE_JSON, BIGINT_ONE_JSON)
 		row, err := decode_work(transmute([]u8)wire, 1)
 		testing.expectf(t, err != .None && row == Row{}, "accepted sample %s", sample)
+	}
+}
+
+@(test)
+work_row_preserves_first_field_error :: proc(t: ^testing.T) {
+	out_of_range_phase :: `{"operation":{"#bigint":"1"},"prefix":{"#bigint":"0"},"phase":{"#bigint":"9"},"stopped":false}`
+	out_of_range_change :: `{"#bigint":"13"}`
+	cases := [?]struct {audit, op, state, reply: string, err: dd.Error}{
+		{out_of_range_phase, "unknown", STOPPED_PRODUCE_JSON, BIGINT_ONE_JSON, .Bounds},
+		{STOPPED_PRODUCE_JSON, "unknown", out_of_range_phase, BIGINT_ONE_JSON, .Invalid},
+		{STOPPED_PRODUCE_JSON, "inspect", out_of_range_phase, "false", .Bounds},
+		{STOPPED_PRODUCE_JSON, "inspect", STOPPED_PRODUCE_JSON, "false", .Invalid},
+		{STOPPED_PRODUCE_JSON, "inspect", STOPPED_PRODUCE_JSON, BIGINT_ONE_JSON, .Bounds},
+	}
+	source: [512]u8
+	for test_case in cases {
+		wire := fmt.bprintf(source[:], ROW_FORMAT, "1", test_case.audit, test_case.op,
+			BIGINT_ZERO_JSON, test_case.state, test_case.reply, out_of_range_change)
+		row, err := decode_work(transmute([]u8)wire, 1)
+		testing.expect_value(t, err, test_case.err)
+		testing.expect_value(t, row, Row{})
 	}
 }
 
