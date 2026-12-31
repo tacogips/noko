@@ -1313,6 +1313,11 @@ dispatch_one :: proc(s: ^Session, key: rs.Key, out: ^Report) -> bool {
 	} else if fr.kind_traits(kind).recorded && kind != .Agent {
 		// The slot keeps the request stable until the job is joined.
 		if w, ready := step_worker(s, slot_idx, kind, key); ready {
+			when RUNHOST_DRIVER {
+				if kind == .Plugin && s.is_native && s.native_grant.service != nil {
+					cut_point("cut_native_prepared", "dispatch", key.attempt, entry.dispatch_revision)
+				}
+			}
 			job, started = fr.effect_pool_begin_command(s.pool, eff, w)
 		}
 	} else {
