@@ -3,6 +3,7 @@ from contextlib import chdir, nullcontext, redirect_stderr, redirect_stdout
 import io
 import json
 import os
+import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -288,7 +289,8 @@ class DirectOriginTests(unittest.TestCase):
         self.enterContext(patch.object(formal, "ensure_ready"))
         self.enterContext(patch.object(formal, "run", side_effect=self.solver))
         self.enterContext(patch.object(formal_origin, "subprocess",
-                                      SimpleNamespace(run=self.wrapper, SubprocessError=RuntimeError)))
+                                      SimpleNamespace(run=self.wrapper, DEVNULL=subprocess.DEVNULL,
+                                                      SubprocessError=RuntimeError)))
         self.children = []
         self.solves = []
         self.statuses = []

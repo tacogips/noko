@@ -407,7 +407,7 @@ def wrapper_call(tail, command_length, invocation_reason, env, directory):
     # Insert at the wrapper boundary, preserving the exact command tail.
     boundary = len(tail) - command_length
     argv = [sys.executable, "-B", str(Path(formal.__file__).resolve()),
-            *tail[:boundary], "--reason", invocation_reason, *cmd]
+            *tail[:boundary], "--reason", invocation_reason, *tail[boundary:]]
     with (directory / "stdout.log").open("xb", buffering=0) as stdout, (
             directory / "stderr.log").open("xb", buffering=0) as stderr:
         result = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
