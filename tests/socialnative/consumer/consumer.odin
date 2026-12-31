@@ -2,6 +2,7 @@ package socialnative_consumer
 
 import "core:strings"
 import "core:testing"
+import ga "../../../odin/connectors/googleanalytics/spec"
 import registry "../../../odin/connectors/registry"
 import guides "../../../odin/guides"
 import operator "../../../odin/operator"
@@ -31,6 +32,7 @@ social_projection_joins_the_production_registry :: proc(t: ^testing.T) {
 	count := registry.all(sorted[:])
 	testing.expect(t, count >= len(expected))
 	index := 0
+	exchanges := 0
 	for fixture in expected {
 		family, found := registry.find(fixture.id)
 		if !found || family.social == nil {
@@ -61,6 +63,18 @@ social_projection_joins_the_production_registry :: proc(t: ^testing.T) {
 				strings.contains(string(block), entry.syntax) && strings.contains(string(block), entry.example) &&
 				strings.contains(string(block), entry.condition) && strings.contains(string(block), entry.limit) &&
 				strings.contains(string(block), "    result:  "))
+			if entry.id == "noko.connector.thread.oauth-exchange" {
+				exchanges += 1
+				testing.expect_value(t, entry.label, "oauth-exchange")
+				testing.expect_value(t, entry.grant_text, "oauth-exchange")
+				testing.expect_value(t, op.scope, "writer")
+				testing.expect(t, entry.effect == {.Reads_Profile, .Writes_Profile, .Network} && entry.result == .Report)
+				testing.expect(t, strings.contains(entry.syntax, "--client-id VALUE --redirect-uri VALUE"))
+				testing.expect(t, strings.contains(string(block), "Approved Threads writer role.") &&
+					strings.contains(string(block), "Protected inputs use the private channel.") &&
+					strings.count(string(block), "    grant:   oauth-exchange\n") == 1 &&
+					strings.contains(string(block), "    result:  report\n"))
+			}
 			size := len(block)
 			exact, exact_ok := operator.render_social(entry.id, storage[:size])
 			testing.expect(t, exact_ok && len(exact) == size)
@@ -71,6 +85,8 @@ social_projection_joins_the_production_registry :: proc(t: ^testing.T) {
 		}
 		testing.expect(t, probe_found)
 	}
+	testing.expect_value(t, exchanges, 1)
+	testing.expect_value(t, index, 499)
 	testing.expect_value(t, operator.social_count(), index)
 	for i in ([?]int{-1, index, max(int)}) {
 		entry, found := operator.social_at(i)
@@ -83,15 +99,45 @@ social_discovery_excludes_aliases_and_schema_only_names :: proc(t: ^testing.T) {
 	for id in ([?]string{
 		"", "noko.connector.x", "noko.connector.x.auth.login", "noko.connector.x.accountMe",
 		"noko.connector.x.account_me ", "noko.connector.x.ACCOUNT_ME", "x.account_me",
-		"noko.connector.tiktok-business.campaigns list", "noko.connector.thread.oauth-exchange",
+		"noko.connector.tiktok-business.campaigns list", "noko.connector.thread.auth.login",
+		"noko.connector.thread.oauth_exchange", "noko.connector.thread.oauth-exchange ",
+		"noko.connector.instagram.publish.upload", "noko.connector.instagram.publish upload",
+		"noko.connector.meta-marketing.ads.campaigns.delete", "noko.connector.meta-marketing.ads campaigns delete",
+		"noko.connector.meta-marketing.ads.ad-sets.delete", "noko.connector.meta-marketing.ads ad-sets delete",
+		"noko.connector.meta-marketing.ads.ads.delete", "noko.connector.meta-marketing.ads ads delete",
+		"noko.connector.meta-marketing.ads.ad-creatives.delete", "noko.connector.meta-marketing.ads ad-creatives delete",
+		"noko.connector.meta-marketing.graph.delete", "noko.connector.meta-marketing.graph delete",
+		"noko.connector.meta-marketing.plan reconcile", "noko.connector.x.rules.validate",
 		"noko.connector.google-analytics.ga_create_property", "noko.connector.google-analytics.gtm_publish_version",
 		"noko.connector.google-analytics.ga_batch_get_account_access_bindings",
 		"noko.connector.google-service.projects.list", "noko.connector.resend.emails.send",
 	}) {
-		entry, found := operator.social_lookup(id)
-		testing.expect(t, !found && entry == {})
-		out: [256]u8
-		block, rendered := operator.render_social(id, out[:])
-		testing.expect(t, !rendered && len(block) == 0)
+		expect_absent(t, id)
 	}
+	analytics_refused := 0
+	for i in 1..=ga.ROW_COUNT {
+		row := ga.get(ga.ID(i))
+		if row.supported {continue}
+		expect_absent(t, row.qualified)
+		analytics_refused += 1
+	}
+	testing.expect_value(t, analytics_refused, 45)
+	other_schema_only := [?]string{
+		"noko.connector.google-marketing.adsense.ad-units", "noko.connector.google-marketing.trends.api",
+		"noko.connector.x.articles.get", "noko.connector.x.lists.get", "noko.connector.x.lists.members",
+		"noko.connector.x.lists.posts", "noko.connector.x.users.get",
+	}
+	for id in other_schema_only {expect_absent(t, id)}
+	testing.expect_value(t, analytics_refused + len(other_schema_only), 52)
+}
+
+expect_absent :: proc(t: ^testing.T, id: string) {
+	entry, found := operator.social_lookup(id)
+	testing.expectf(t, !found && entry == {}, "unexpected operation lookup for %q", id)
+	out: [256]u8
+	block, rendered := operator.render_social(id, out[:])
+	testing.expectf(t, !rendered && len(block) == 0, "unexpected small-buffer render for %q", id)
+	full: [registry.SOCIAL_HELP_BLOCK_CAP]u8
+	wide, fits := operator.render_social(id, full[:])
+	testing.expectf(t, !fits && len(wide) == 0, "unexpected full-buffer render for %q", id)
 }

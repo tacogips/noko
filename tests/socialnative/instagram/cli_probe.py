@@ -74,14 +74,18 @@ def instagram_cli(noko, home):
         cli.call(*FAMILY, *alias.split(), *operands, codes=(1, 3))
         cli.call(*FAMILY, *alias.split(), *replace_flag(operands, "--grant", alias), codes=(2,))
     _, upload = display["upload"]
-    for selector in (("publish.upload",), ("publish", "upload")):
+    cli.call(*FAMILY, "upload", *upload, codes=(1, 3))
+    for selector in (("publish.upload",), ("publish", "upload"), ("publish upload",)):
         cli.call(*FAMILY, *selector, "--help", "--operation", codes=(2,))
         cli.call(*FAMILY, *selector, *upload, codes=(2,))
-        cli.call(*FAMILY, "upload", *replace_flag(upload, "--grant", ".".join(selector)), codes=(2,))
+    for grant in ("publish.upload", "publish upload", "publish.create", "publish.publish"):
+        cli.call(*FAMILY, "upload", *replace_flag(upload, "--grant", grant), codes=(2,))
     explicit = (*FAMILY, "media.list", "--account", "ir", "--grant", "media.list",
                 "--account-id", "123", "--limit", "2")
     cli.call(*explicit, codes=(2,))
     cli.call(*explicit, "--login", "instagram", codes=(1, 3))
+    cli.call(*FAMILY, "media.list", "--account", "ir", "--grant", "media.list",
+             "--target-account", "123", "--limit", "2", "--login", "instagram", codes=(1, 3))
     cli.call(*explicit, "--login", "instagram", "--target-account", "123", codes=(2,))
     assert not any(home.iterdir())
 
@@ -98,10 +102,21 @@ def instagram_cli(noko, home):
             selected = {**read, "operands": {**operands, "login": "instagram"}}
             snapshot = register(cli, f"ig-media-{i}", selected)
             saved_denials(cli, str(i), selected, snapshot, "instagram.media.list@iw")
+            register(cli, f"ig-numeric-target-{i}",
+                     {**read, "operands": {**selected["operands"], spelling: 123}}, accepted=False)
         for i, (left, right) in enumerate(itertools.combinations(spellings, 2), 1):
             register(cli, f"ig-double-target-{i}",
                      {**read, "operands": {"login": "instagram", left: "123", right: "123"}}, accepted=False)
+            register(cli, f"ig-conflicting-target-{i}",
+                     {**read, "operands": {"login": "instagram", left: "123", right: "456"}}, accepted=False)
         valid = {**read, "operands": {"login": "instagram", "accountId": "123"}}
+        register(cli, "ig-escaped-target-duplicate", valid, accepted=False,
+                 edit_bytes=lambda source: source.replace(
+                     b'"accountId":"123"', br'"accountId":"123","account\u0049d":"123"', 1))
+        register(cli, "ig-accountid-outside-media-list", {**valid, "op": "instagram.account.get"},
+                 accepted=False)
+        register(cli, "ig-account-get", {**valid, "op": "instagram.account.get",
+                 "operands": {"login": "instagram", "target-account": "123"}})
         register(cli, "ig-wrong-arm", {**read, "operands": {"apiVersion": "v25.0", "path": "act_123"}},
                  accepted=False)
         register(cli, "ig-wrong-version", {**valid, "version": 2}, accepted=False)
@@ -126,6 +141,10 @@ def instagram_cli(noko, home):
                       "operands": {"login": "instagram", "target-account": "123", **other}}
             snapshot = register(cli, f"ig-effect-{i}", native)
             saved_denials(cli, str(i), native, snapshot, f"instagram.{operation}@ir")
+            if operation == "upload":
+                for j, suffix in enumerate(("publish.upload", "publish upload")):
+                    register(cli, f"ig-upload-alias-{j}", {**native, "op": "instagram." + suffix},
+                             accepted=False)
             preview = (*FAMILY, operation, "--account", "iw", "--grant", operation,
                        "--plan", "--snapshot", snapshot, "--step", "effect")
             cli.call(*preview, "--login", "instagram", codes=(2,))

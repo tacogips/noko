@@ -12,7 +12,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from discovery import CLI, HELP_ID, definition, fixture_fds
 
-from probe import DELETIONS, OPERATIONS, PAUSED
+from probe import DELETIONS, HISTORICAL_OPERATIONS, OPERATIONS, PAUSED
 
 
 FAMILY = ("connector", "meta-marketing")
@@ -37,8 +37,8 @@ def help_parity(cli, family, operations):
         assert HELP_ID.findall(block) == [qualified], block
         assert all(f"    {label}:".encode() in block for label in
                    ("syntax", "example", "effect", "auth", "limit", "grant", "result"))
-        assert next(line.split(b":", 1)[1].strip() for line in block.splitlines()
-                    if line.startswith(b"    grant:")) == name.encode()
+        assert [line.split(b":", 1)[1].strip() for line in block.splitlines()
+                if line.startswith(b"    grant:")] == [name.encode()]
         example = shlex.split(next(line.split(":", 1)[1] for line in block.decode().splitlines()
                                    if line.startswith("    example:")))
         assert example[:4] == ["noko", *family, name]
@@ -60,13 +60,17 @@ def replace_flag(arguments, flag, value):
     return args
 
 
-def register(cli, name, native, *, accepted=True, unused=False, duplicate=False):
+def register(cli, name, native, *, accepted=True, unused=False, duplicate=False, edit_bytes=None):
     source = definition(name, native)
     if unused:
         source["nodes"].append({"id": "unused", "kind": "native", "native": native})
     data = json.dumps(source, separators=(",", ":")).encode() + b"\n"
     if duplicate:
         data = data.replace(b'"version":1', b'"version":1,"version":1', 1)
+    if edit_bytes is not None:
+        changed = edit_bytes(data)
+        assert changed != data
+        data = changed
     path = cli.home / "project" / f"{name}.json"
     path.touch(mode=0o600, exist_ok=False)
     path.write_bytes(data)
@@ -94,18 +98,34 @@ def saved_denials(cli, name, native, snapshot, wrong_right):
 def meta_cli(noko, home):
     cli = CLI(noko, home)
     display = help_parity(cli, FAMILY, OPERATIONS)
+    assert tuple(display)[:29] == HISTORICAL_OPERATIONS
+    assert tuple(display)[29:] == ("plan.reconcile",)
     catalog = json.loads(cli.call(*FAMILY, "catalog", "list"))
     assert [row["qualified"] for row in catalog] == [f"noko.connector.meta-marketing.{name}" for name in OPERATIONS]
     for grant, words, dotted in (*DELETIONS, ("plan.reconcile", ("plan", "reconcile"), None)):
-        _, operands = display[grant]
+        block, operands = display[grant]
+        if dotted is None:
+            operands = REVIEW[1:]
+        wrong_grants = {" ".join(words), words[-1]}
+        if dotted is not None:
+            wrong_grants.add(dotted)
+            wrong_grants.update(other for other, _, _ in DELETIONS if other != grant)
         for alias in (words, (dotted,)) if dotted else (words,):
-            cli.call(*FAMILY, *alias, "--help", "--operation", codes=(2,))
+            assert cli.call(*FAMILY, *alias, "--help", "--operation") == block
+            cli.call(*FAMILY, *alias, "--help", "--operation", "--account", "surplus", codes=(2,))
+            cli.call(*FAMILY, *alias, "surplus", "--help", "--operation", codes=(2,))
             cli.call(*FAMILY, *alias, *operands, codes=(1, 3))
-            cli.call(*FAMILY, *alias, *replace_flag(operands, "--grant", alias[-1]), codes=(2,))
+            for wrong in sorted(wrong_grants):
+                cli.call(*FAMILY, *alias, *replace_flag(operands, "--grant", wrong), codes=(2,))
+        for wrong in sorted(wrong_grants):
+            cli.call(*FAMILY, grant, *replace_flag(operands, "--grant", wrong), codes=(2,))
     for option in ("--verdict", "--broker-socket", "--journal-dir", "--proof", "--previous",
                    "--apply", "--status", "--confirm", "--snapshot", "--step"):
         cli.call(*FAMILY, *REVIEW, option, "synthetic", codes=(2,))
     cli.call(*FAMILY, *REVIEW, "--plan", codes=(2,))
+    for flag in ("--related-grant", "--reader-account", "--reader-grant"):
+        index = REVIEW.index(flag)
+        cli.call(*FAMILY, *REVIEW[:index], *REVIEW[index + 2:], codes=(2,))
     for flag, bad in (("--intent", "0" * 32), ("--related-grant", "plan.apply@other"),
                       ("--read-grant", "other.json"), ("--reader-grant", "graph.collect"),
                       ("--reader-account", "fw")):
@@ -128,12 +148,14 @@ def meta_cli(noko, home):
                  accepted=False)
         register(cli, "meta-review", {**read, "op": "meta-marketing.plan.reconcile", "account": "fw"},
                  accepted=False)
-        for index, (grant, _, dotted) in enumerate(DELETIONS, 2):
+        for index, (grant, words, dotted) in enumerate(DELETIONS, 2):
             operation = {"id": "123"} if dotted != "graph.delete" else read["operands"]
             delete = {**read, "op": f"meta-marketing.{grant}", "account": "fd", "operands": operation}
             snapshot = register(cli, f"meta-delete-{index}", delete)
             saved_denials(cli, str(index), delete, snapshot, f"meta-marketing.{grant}@fw")
             register(cli, f"meta-alias-{index}", {**delete, "op": f"meta-marketing.{dotted}"},
+                     accepted=False)
+            register(cli, f"meta-word-alias-{index}", {**delete, "op": "meta-marketing." + " ".join(words)},
                      accepted=False)
 
         parent = home
@@ -160,6 +182,8 @@ def meta_cli(noko, home):
         file_ref = {"path": plan.name, "length": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
         apply = {**read, "op": "meta-marketing.plan.apply", "account": "fw",
                  "operands": {"targetAccount": "act_123", "apiVersion": "v25.0", "input": file_ref}}
+        for suffix, name in (("plan.reconcile", "meta-review-typed"), ("plan reconcile", "meta-review-alias")):
+            register(cli, name, {**apply, "op": "meta-marketing." + suffix}, accepted=False)
         snapshot = register(cli, "meta-apply", apply)
         saved_denials(cli, "7", apply, snapshot, "meta-marketing.plan.apply@fr")
         cli.call(*FAMILY, "plan.apply", "--account", "fw", "--grant", "plan.apply",

@@ -29,7 +29,8 @@ clock :: proc(_: rawptr) -> i64 {return 1000}
 verify :: proc(_: rawptr, expected: accounts.Identity, kind: accounts.Credential_Kind,
                token: secret.Secret, expires: i64) -> bool {
 	return expected.subject == "100" && expected.client == "fixture-app" && kind == .Bearer &&
-	       (secret.expose(token) == "fixture-reader" || secret.expose(token) == "fixture-writer") &&
+	       (secret.expose(token) == "fixture-reader" || secret.expose(token) == "fixture-writer" ||
+	        secret.expose(token) == "fixture-exchanged") &&
 	       expires == 2000
 }
 authorize :: proc(_: rawptr, request: effects.Authorization) -> bool {
@@ -71,12 +72,17 @@ main :: proc() {
 	credentials, path_error := strings.concatenate({state, "/credentials"})
 	if path_error != nil {fail("fixture path")}
 	defer delete(credentials)
-	store, stored := auth.open(credentials, os.args[4] == "seed")
+	mode := os.args[4]
+	store, stored := auth.open(credentials, mode == "seed" || mode == "seed-oauth")
 	if stored != .Ok {fail(auth.status_text(stored))}
 	defer auth.close(&store)
 	deadline := time.tick_add(time.tick_now(), 15*time.Second)
 	env := accounts.Env{store = &store, owner = "thread-fixture", catalog = native.catalog,
 		now = clock, gate = {nil, live, live, deadline}, provider = {verify = verify}}
+	if mode == "seed-oauth" {
+		seed(&env, "writer", "fixture-writer", .Threads_Writer, {EXCHANGE_RIGHT}, {""})
+		return
+	}
 	if os.args[4] == "seed" {
 		seed(&env, "reader", "fixture-reader", .Threads_Reader,
 			{{accounts.Operation(spec.ID.Container_Status), "container-status"},
@@ -110,6 +116,10 @@ main :: proc() {
 	host := native.Host{&env, &ctx}
 	selection, parsed := spec.parse(os.args[5:])
 	if !parsed {fmt.println("Invalid"); return}
+	if selection.id == .Oauth_Exchange {
+		fmt.println(exchange(&host, selection, mode))
+		return
+	}
 	preview, launch: effects.Digest
 	if os.args[4] == "saved" || os.args[4] == "fresh" || os.args[4] == "resume" {
 		hash.hash_string_to_buffer(.SHA256, "fixture-catalog-snapshot-step", preview[:])
