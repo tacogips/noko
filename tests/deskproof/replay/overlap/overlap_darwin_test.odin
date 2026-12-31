@@ -326,3 +326,64 @@ overlap_selection_drift_replays_physical_history_and_leaves_abstract_difference_
 	states[3].current.next = 2
 	testing.expect(t, !replay("abstract same-next selection drift", states[:]))
 }
+
+@(test)
+overlap_recorded_109_same_next_requires_the_live_selection :: proc(t: ^testing.T) {
+	s := Site{"recorded109 same-next selection drift", 0}
+	buf: [4096]byte
+	root, ok := open_fixture(s, &buf)
+	if !testing.expect(t, ok) {return}
+	defer testing.expect(t, close_fixture(s, root))
+	store: Store
+	if !testing.expect(t, init_store(s, &store, root)) {return}
+	frozen, captured := freeze(s, &store)
+	if !testing.expect(t, captured) {return}
+
+	s.step = 7
+	reload, applied := change(s, &store, {op = .Reload, target = 2})
+	if !testing.expect(t, applied) {return}
+	testing.expect_value(t, reload.effect, x.Effect.Select)
+	for step in ([2]int{8, 11}) {
+		s.step = step
+		equal, handled := change(s, &store, {op = .Reload, target = 2})
+		if !testing.expect(t, handled) {return}
+		testing.expect_value(t, equal.reason, x.Reason.None)
+		testing.expect_value(t, equal.effect, x.Effect.None)
+	}
+
+	s.step = 12
+	before, current, image, read := observe_preimage(s, &store)
+	if !testing.expect(t, read) {return}
+	defer delete(image.bytes)
+	want := Projection{authorized = true, live = true, row = 1, next = 1, selected = 2, selected_rev = 1}
+	testing.expect(t, compare_projection(s, "last.before", want, before))
+	live := admission(store.pin, current)
+	// The selection alone changed. Compare every other field of the guard.
+	want_guard := frozen
+	want_guard.binding.selection = selection(&store, 2, 1)
+	testing.expect_value(t, live, want_guard)
+	testing.expect_value(t, frozen.binding.selection, selection(&store, 1, 1))
+
+	historical, policy := run_queries(current, 1)
+	want_record := x.Record{session = 1, revision = 1, phase = .Starting, selected = store.plans[1]}
+	testing.expect_value(t, historical, x.Decision{effect = .Reserve, record = want_record})
+	testing.expect_value(t, policy, historical)
+	writer, rejected := run(s, &store, {op = .Run, target = 1, arg = 1}, frozen)
+	if !testing.expect(t, rejected) {return}
+	testing.expect_value(t, writer, x.Decision{reason = .Stale})
+	testing.expect(t, unchanged_image(s, &store, image))
+	after, reopened := observe(s, &store)
+	if !testing.expect(t, reopened) {return}
+	testing.expect(t, compare_projection(s, "c", before, after))
+
+	// An independent fresh Run demonstrates that B is eligible at the same next ID.
+	s.step += 1
+	reserved, admitted := run(s, &store, {op = .Run, target = 1}, {})
+	if !testing.expect(t, admitted) {return}
+	testing.expect_value(t, reserved, policy)
+	want.rows[0] = {id = 1, revision = 1, plan = 2, instance = 12, grant = 22, phase = .Starting}
+	want.length, want.count, want.held, want.next = 1, 1, 1, 2
+	after, reopened = observe(s, &store)
+	if !testing.expect(t, reopened) {return}
+	testing.expect(t, compare_projection(s, "c", want, after))
+}
