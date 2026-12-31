@@ -50,7 +50,7 @@ def make_plan(items, window):
     steps = [{"id": "start", "nodeId": "seed"},
              {"id": "each", "nodeId": "work"}]
     target = {"kind": "local", "toStepId": "each"}
-    if items:
+    if items or window:
         nodes.append({"id": "copy", "kind": "pass"})
         steps.append({"id": "end", "nodeId": "copy"})
         declaration = {"items": list(map(str, range(items))), "concurrency": 2}
@@ -223,6 +223,42 @@ def succeeded(case, cli, starts):
     return view
 
 
+def check_fanout(case, view, indices, held_until=None):
+    expected = json.dumps(list(map(str, indices)), separators=(",", ":")).encode()
+    require(view["terminal"]["sink"]["hash"] == hashlib.sha256(expected).hexdigest(),
+            "fanout join departed from source order")
+    workers = [r for r in view["receipts"] if 2 <= int(r["key"][0]) <= len(indices) + 1]
+    require([int(r["key"][3]) for r in workers] == indices and
+            all(r["disposition"] == "success" for r in workers),
+            "fanout lost or duplicated an indexed receipt")
+    if held_until is not None:
+        require(int(workers[1]["revision"]) < int(workers[0]["revision"]) and
+                len(case.milestones(f"item-{held_until}")) == 1,
+                "the first sibling settled before the refill")
+
+
+def cancel_during_refill(case, cli):
+    def refill_started():
+        return any(mark.with_name("started").exists() for mark in case.milestones("item-2"))
+
+    with case.spawn(cli, "run") as proc:
+        try:
+            wait_for(refill_started)
+            case.run(cli, "cancel")
+            rc, view = case.finish(proc, "cancelled-refill")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate(timeout=WAIT)
+    require(rc != 0 and view["terminal"]["cause"] == "cancelled" and
+            view["terminal"]["sink"] is None and view["used"] == "4" and
+            view["watch"]["restarts"] == "0",
+            "cancellation during refill issued more work or published a join")
+    case.check_reopened(cli, view)
+    case.check_exits(3)
+    require(len(case.milestones("interrupted")) == 2, "cancellation did not drain both live siblings")
+
+
 def require_usage(view, launched, pending, unreported):
     require(view["watch"]["usage"] == {
         "launched": str(launched), "pending": str(pending), "reported": "0",
@@ -277,14 +313,24 @@ def main():
     for name, count, window in (("static", 4, False), ("window", 10, True)):
         case = Case(root, name, items=count, window=window)
         view = succeeded(case, args.cli, count)
-        expected = json.dumps(list(map(str, range(count))), separators=(",", ":")).encode()
-        require(view["terminal"]["sink"]["hash"] == hashlib.sha256(expected).hexdigest(),
-                "fanout join departed from source order")
+        check_fanout(case, view, list(range(count)), held_until=8 if window else 2)
+        require_usage(view, count, 0, count)
+        cancel = Case(root, f"{name}-cancel-refill", "cancel-refill", items=count, window=window)
+        cancel_during_refill(cancel, args.cli)
+
+    empty = Case(root, "window-empty", window=True)
+    empty_view = succeeded(empty, args.cli, 0)
+    check_fanout(empty, empty_view, [])
+    require(empty_view["used"] == "2", "empty watch window must issue only the source and join")
 
     replacement = Case(root, "window-replacement", mode="replace-item", items=10, window=True)
-    succeeded(replacement, args.cli, 11)
+    replaced = succeeded(replacement, args.cli, 11)
+    check_fanout(replacement, replaced, list(range(10)))
+    require_usage(replaced, 11, 0, 11)
     require(len(replacement.milestones("item-8")) == 2 and
-            len(replacement.milestones("interrupted")) == 1,
+            len(replacement.milestones("interrupted")) == 1 and
+            len(replacement.milestones("fresh-successor")) == 1 and
+            replaced["watch"]["restarts"] == "1" and replaced["used"] == "12",
             "replacement did not preserve the high window index")
 
     for mode in ("ack-only", "error-ack-only", "foreign-terminal", "tool-drain", "tool-started-drain",

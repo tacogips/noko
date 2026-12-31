@@ -169,7 +169,7 @@ def main():
         else:
             delta("finished")
             done("completed")
-    elif (replacing and not successor) or mode in (
+    elif (replacing and not successor) or (mode == "cancel-refill" and item in ("0", "2")) or mode in (
         "cancel", "ack-only", "error-ack-only", "foreign-terminal", "tool-drain", "tool-started-drain",
         "tool-completed-drain", "home-removal-fault", "home-swapped", "completed-under-cancel",
     ):
