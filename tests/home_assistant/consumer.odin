@@ -33,7 +33,7 @@ main :: proc() {
 		switch operand in view {
 		case fp.Public_Search_View:
 			if index != 0 || operand.query != "desk" {os.exit(3)}
-		case fp.Public_Page_View:
+		case fp.Public_Page_View, fp.Google_Service_View, fp.Gmail_View:
 			os.exit(3)
 		case fp.Home_View:
 			if index == 0 || operand.operation != fp.Home_Operation(index) ||

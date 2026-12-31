@@ -19,17 +19,30 @@ Native_Connector_Dispatch :: struct {
 	ticket: fr.Ticket,
 }
 
-// Both preview and execution use the compiled source and effective instance,
-// never values copied from a caller's connector flags.
+// Google Service and Gmail preview use the same catalog coordinates and
+// keep disjoint operation checks. Callers cannot supply the preview fields.
 native_connector_preview :: proc(plan: ^fpl.Plan, coord: Catalog_Coord, index: fpl.Step_Index) -> (Native_Connector_Preview, bool) {
+	preview, op, view, ok := native_preview(plan, coord, index)
+	if _, google := view.(fpl.Google_Service_View); !ok || op != .Google_Service || !google {return {}, false}
+	return preview, true
+}
+
+native_gmail_preview :: proc(plan: ^fpl.Plan, coord: Catalog_Coord, index: fpl.Step_Index) -> (Native_Connector_Preview, fpl.Gmail_View, bool) {
+	preview, op, view, ok := native_preview(plan, coord, index)
+	mail, typed := view.(fpl.Gmail_View)
+	if !ok || !typed || !fpl.gmail_view_valid(op, mail) {return {}, {}, false}
+	return preview, mail, true
+}
+
+@(private)
+native_preview :: proc(plan: ^fpl.Plan, coord: Catalog_Coord, index: fpl.Step_Index) -> (Native_Connector_Preview, fpl.Native_Op, fpl.Native_View, bool) {
 	sum, valid := fpl.summary(plan)
 	step, found := fpl.step(plan, index)
 	if !valid || !found || sum.id != coord.id || sum.natives != 1 ||
-	   !catalog_coord_valid(coord) || step.role != .Ordinary || step.route == .Fanout {return {}, false}
+	   !catalog_coord_valid(coord) || step.role != .Ordinary || step.route == .Fanout {return {}, .Invalid, nil, false}
 	op, view, typed := fpl.native(plan, step.node)
-	if !typed || op != .Google_Service {return {}, false}
-	if _, connector := view.(fpl.Google_Service_View); !connector {return {}, false}
-	return {coord, sum.revision, sum.instance, step.id}, true
+	if !typed {return {}, .Invalid, nil, false}
+	return {coord, sum.revision, sum.instance, step.id}, op, view, true
 }
 
 @(private)

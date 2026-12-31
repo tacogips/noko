@@ -1,10 +1,10 @@
 package flowplan
 
 // Stable tags shared by the compiler and the explicitly installed host adapter.
-Native_Op :: enum u8 {Invalid, Public_Search, Public_Page, Home_State, Home_States, Home_Config, Home_Service, Google_Service}
+Native_Op :: enum u8 {Invalid, Public_Search, Public_Page, Home_State, Home_States, Home_Config, Home_Service, Google_Service, Gmail_Collect, Gmail_Resume, Gmail_Draft_Create}
 PUBLIC_NATIVE_VERSION :: 1
 
-Native_View :: union {Public_Search_View, Public_Page_View, Home_View, Google_Service_View}
+Native_View :: union {Public_Search_View, Public_Page_View, Home_View, Google_Service_View, Gmail_View}
 
 @(private)
 Native_Record :: struct {
@@ -13,7 +13,7 @@ Native_Record :: struct {
 }
 
 @(private)
-Native_Operands :: union {Public_Record, Home_Record, Google_Service_Record}
+Native_Operands :: union {Public_Record, Home_Record, Google_Service_Record, Gmail_Record}
 
 @(private)
 Native_Descriptor :: struct {
@@ -25,7 +25,7 @@ Native_Descriptor :: struct {
 }
 
 @(private)
-native_descriptors :: proc() -> [6]Native_Descriptor {
+native_descriptors :: proc() -> [9]Native_Descriptor {
 	return {
 		{"public.search", .Public_Search, schema_public_search, lower_public_search, native_search_view},
 		{"public.page", .Public_Page, schema_public_page, lower_public_page, native_page_view},
@@ -33,6 +33,9 @@ native_descriptors :: proc() -> [6]Native_Descriptor {
 		{"homeassistant.states", .Home_States, schema_home, lower_home_native, native_home_view},
 		{"homeassistant.config", .Home_Config, schema_home, lower_home_native, native_home_view},
 		{"homeassistant.service", .Home_Service, schema_home, lower_home_native, native_home_view},
+		{"gmail.collect", .Gmail_Collect, schema_gmail_read, lower_gmail, native_gmail_view},
+		{"gmail.resume", .Gmail_Resume, schema_gmail_read, lower_gmail, native_gmail_view},
+		{"gmail.draft_create", .Gmail_Draft_Create, schema_gmail_draft, lower_gmail, native_gmail_view},
 	}
 }
 
@@ -95,6 +98,7 @@ native :: proc(plan: ^Plan, index: Node_Index) -> (Native_Op, Native_View, bool)
 	if home, typed := view.(Home_View); typed && !native_home_matches(record.op, home.operation) {
 		return .Invalid, nil, false
 	}
+	if mail, typed := view.(Gmail_View); typed && !gmail_view_valid(record.op, mail) {return .Invalid, nil, false}
 	return record.op, view, view != nil
 }
 
@@ -119,7 +123,7 @@ check_native_graph :: proc(p: ^Preparation, b: ^Backing) -> Graph_Error {
 		case .Native:
 			if seen[step.node] || b.natives[step.node].op == .Invalid {return graph_fault(s, .Unsupported, token)}
 			seen[step.node] = true
-			if b.natives[step.node].op == .Google_Service {
+			if b.natives[step.node].op == .Google_Service || gmail_operation(b.natives[step.node].op) {
 				if connector || public {return graph_fault(s, .Unsupported, token)}
 				connector = true
 			} else {
@@ -161,7 +165,7 @@ native_home_matches :: proc(op: Native_Op, operation: Home_Operation) -> bool {
 	case .Home_States: return operation == .States
 	case .Home_Config: return operation == .Config
 	case .Home_Service: return operation == .Service
-	case .Invalid, .Public_Search, .Public_Page, .Google_Service: return false
+	case .Invalid, .Public_Search, .Public_Page, .Google_Service, .Gmail_Collect, .Gmail_Resume, .Gmail_Draft_Create: return false
 	}
 	return false
 }

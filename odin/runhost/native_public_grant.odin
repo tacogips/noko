@@ -12,6 +12,7 @@ import "core:mem"
 // run borrows this dispatch and its output storage for one physical job.
 Native_Adapter :: struct {
 	version: u32,
+	gmail: Native_Gmail_Adapter,
 	ctx: rawptr,
 	identity: proc(ctx: rawptr, op: fpl.Native_Op, view: fpl.Native_View) -> ([32]u8, bool),
 	run: proc(ctx: rawptr, work: ^Native_Dispatch, out: []u8, allocator: mem.Allocator) -> (int, Native_Result),
