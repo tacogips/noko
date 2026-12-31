@@ -336,6 +336,21 @@ class PinnedControls(Control):
                                           use=expected_use, census_index=n, field=field)
                     self.assertEqual(report.family, census._CEREMONY)
 
+    def test_offer_cut_obligations_and_first_ledger_gaps_are_independent(self):
+        launch = self.first.steps[0]
+        occurrence_name = "emptyLaunchReadyAndAnnouncement"
+        self.assertIn(occurrence_name, {gap.obligation for gap in launch.obligations})
+
+        cuts = self.history["cuts"]
+        self.assertIn("launchWitness", cuts[0]["gaps"])
+        census._ledger_cuts(self.history, self.first, self.spans, self.directed)
+        changed = {**cuts[0], "gaps": [
+            occurrence_name if gap == "launchWitness" else gap for gap in cuts[0]["gaps"]
+        ]}
+        altered = {**self.history, "cuts": [changed, *cuts[1:]]}
+        self.rejects("ledgerCut", census._ledger_cuts, altered, self.first, self.spans,
+                     self.directed, position=0, field="gaps", use=self.first.use)
+
     def test_offer_obligations_cover_each_position_and_inherited_use(self):
         total = 0
         related = set()

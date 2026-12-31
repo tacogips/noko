@@ -984,7 +984,7 @@ def _anchor_gap(use, site, kind, name, lines, *, position=None, related=(), vers
 
 # These requirements apply at the identified cut regardless of the offered
 # outcome. Release and consumption are separate even when a model combines them.
-_CUT_GAPS = {
+_OFFER_CUT_GAPS = {
     ("S", "launch"): ("MissingHook", "emptyLaunchReadyAndAnnouncement", (205, 205)),
     ("V", "request"): ("MissingHook", "documentDeliveryAndScrub", (205, 206)),
     ("H", "loan"): ("MissingHook", "parkSubmitTakeAndRealLease", (298, 304)),
@@ -1229,7 +1229,7 @@ def _offer_obligations(c, offers):
         add("OutsideProjection", "perOccurrenceIdentityRefinement", (281, 296),
             site=offer.cut_ref, related=(offer.tuple_site,))
         add("Unresolved", "exactObservationAtItsOwnOccurrence", (305, 312), site=offer.expectation)
-        spec = _CUT_GAPS.get((local.actor, local.cut))
+        spec = _OFFER_CUT_GAPS.get((local.actor, local.cut))
         if spec is not None:
             add(*spec)
         if local.cut == "launch":
