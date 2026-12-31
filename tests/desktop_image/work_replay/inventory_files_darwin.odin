@@ -187,8 +187,9 @@ inventory_read_manifest :: proc(manifest: ^Inventory_Manifest, name: string, byt
 	inventory_record(&result, inventory_issue(inventory_manifest_held(manifest, fd, name), "Open_Manifest"))
 	if result.first.error == .None {
 		allocation: mem.Allocator_Error
-		source, allocation = non_zero_make([]u8, bytes, allocator)
-		if allocation != nil {
+		// Keep the allocator's actual length. non_zero_make uses the requested length.
+		source, allocation = mem.alloc_bytes_non_zeroed(bytes, align_of(u8), allocator)
+		if allocation != nil || len(source) != bytes || raw_data(source) == nil {
 			inventory_record(&result, inventory_issue(.Allocation, "Read_Manifest"))
 		} else {
 			inventory_record(&result, inventory_issue(retained_read_bytes(fd, source), "Read_Manifest"))
@@ -199,7 +200,7 @@ inventory_read_manifest :: proc(manifest: ^Inventory_Manifest, name: string, byt
 		inventory_cleanup(&result, inventory_issue(.IO, "Close_Manifest"))
 	}
 	if result.first.error != .None {
-		if source != nil && delete(source, allocator) != nil {
+		if raw_data(source) != nil && delete(source, allocator) != nil {
 			inventory_cleanup(&result, inventory_issue(.Allocation, "Manifest_Release"))
 		}
 		return nil, result

@@ -126,6 +126,8 @@ work_held_inputs_require_complete_public_inventory :: proc(t: ^testing.T) {
 	}
 	held_input_test_expect(t, validate_retained_inputs(fixture.parent, "corpus", entries[:], .Seeded, context.allocator),
 		.Membership, .Inventory, 0)
+	held_input_test_expect(t, validate_retained_inputs(fixture.parent, "corpus", entries[:], .Seeded, mem.nil_allocator()),
+		.Allocation, .Inventory, -1)
 	entries[1].rows -= 1
 	held_input_test_expect(t, validate_retained_inputs(fixture.parent, "corpus", entries[:], .Seeded, mem.nil_allocator()),
 		.Membership, .Manifest, 1)
@@ -293,19 +295,45 @@ work_held_inputs_bounded_file_reads :: proc(t: ^testing.T) {
 		.Bounds, .Manifest, 0)
 }
 
-@(private = "file")
+@(private)
 Held_Refusal :: struct {
 	backing: mem.Allocator,
 	at, calls: int,
+	fault: enum { Error, Empty, Short, Owned_Error },
+	owned: []u8,
+	frees, freed_bytes: int,
+	fail_release: bool,
 }
 
-@(private = "file")
+@(private)
 held_refuse_allocation :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int,
 	old: rawptr, old_size: int, loc := #caller_location) -> ([]u8, mem.Allocator_Error) {
 	state := (^Held_Refusal)(data)
 	if mode == .Alloc || mode == .Alloc_Non_Zeroed {
 		state.calls += 1
-		if state.calls == state.at do return nil, .Out_Of_Memory
+		if state.calls == state.at {
+			switch state.fault {
+			case .Error:
+				return nil, .Out_Of_Memory
+			case .Empty:
+				return nil, nil
+			case .Short, .Owned_Error:
+				// Keep full backing storage to test the reported extent without an unsafe access.
+				block, err := state.backing.procedure(state.backing.data, mode, size, alignment, old, old_size, loc)
+				if err != nil do return block, err
+				state.owned = block
+				if state.fault == .Short do return block[:size - 1], nil
+				return block, .Out_Of_Memory
+			}
+		}
+	}
+	if mode == .Free && old != nil && old == raw_data(state.owned) {
+		state.frees += 1
+		state.freed_bytes = old_size
+		_, err := state.backing.procedure(state.backing.data, mode, size, alignment, old, len(state.owned), loc)
+		state.owned = nil
+		if err == nil && state.fail_release do return nil, .Invalid_Pointer
+		return nil, err
 	}
 	return state.backing.procedure(state.backing.data, mode, size, alignment, old, old_size, loc)
 }
@@ -336,4 +364,35 @@ work_held_inputs_allocation_refusal_and_first_error :: proc(t: ^testing.T) {
 	retained_cleanup(&result, false, .Close_Directory, -1)
 	testing.expect_value(t, result.first, prior)
 	testing.expect_value(t, result.cleanup, Retained_Input_Issue{.IO, .Close_Trace, 0})
+}
+
+@(test)
+work_held_inputs_require_storage_at_each_read_boundary :: proc(t: ^testing.T) {
+	fixture: Held_Input_Test_Dir
+	opened := held_input_test_open(t, &fixture)
+	defer held_input_test_close(t, &fixture)
+	if !opened || !held_input_test_put(t, fixture.dir, FIRST_LEAF, SMALL_TRACE) do return
+	entries := []Entry{held_input_test_entry(FIRST_LEAF, SMALL_TRACE)}
+	held_input_test_expect(t, observe_retained_inputs(fixture.parent, "corpus", entries, .Directed, {}),
+		.Allocation, .Inventory, -1)
+
+	stages := [?]Retained_Input_Stage{.Inventory, .Read_Trace}
+	lengths := [?]int{size_of(Retained_Stamp), len(SMALL_TRACE)}
+	for stage, position in stages {
+		index := position - 1
+		state := Held_Refusal{backing = context.allocator, at = position + 1, fault = .Empty}
+		// lifetime: the walk releases all of its storage before the allocator state ends.
+		allocator := mem.Allocator{procedure = held_refuse_allocation, data = &state}
+		held_input_test_expect(t, observe_retained_inputs(fixture.parent, "corpus", entries, .Directed, allocator),
+			.Allocation, stage, index)
+		testing.expect_value(t, state.calls, position + 1)
+
+		state.calls, state.fault, state.fail_release = 0, .Short, true
+		result := observe_retained_inputs(fixture.parent, "corpus", entries, .Directed, allocator)
+		testing.expect_value(t, result.first, Retained_Input_Issue{.Allocation, stage, index})
+		testing.expect_value(t, result.cleanup, Retained_Input_Issue{.IO, stage, index})
+		testing.expect_value(t, state.calls, position + 1)
+		testing.expect_value(t, state.frees, 1)
+		testing.expect_value(t, state.freed_bytes, lengths[position] - 1)
+	}
 }

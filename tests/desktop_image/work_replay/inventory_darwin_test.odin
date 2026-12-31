@@ -33,10 +33,12 @@ work_inventory_cli_refuses_dispatch_and_nonexact_pins_before_io :: proc(t: ^test
 		{{"inventory", "directed", pin.digest, "manifest", "corpus\x00"}, {.Invalid, "Arguments", 4}, 2},
 	}
 	for fixture in tests {
-		_, result := inventory_command(fixture.args, dead, mem.nil_allocator())
-		testing.expect_value(t, result.first, fixture.issue)
-		testing.expect_value(t, result.cleanup, Inventory_Issue{})
-		testing.expect_value(t, inventory_exit(result), fixture.status)
+		for allocator in ([?]mem.Allocator{mem.nil_allocator(), {}}) {
+			_, result := inventory_command(fixture.args, dead, allocator)
+			testing.expect_value(t, result.first, fixture.issue)
+			testing.expect_value(t, result.cleanup, Inventory_Issue{})
+			testing.expect_value(t, inventory_exit(result), fixture.status)
+		}
 	}
 	_, result := inventory_command(directed, dead, mem.nil_allocator())
 	testing.expect_value(t, result.first, Inventory_Issue{.IO, "Manifest_Parent", -1})
@@ -397,10 +399,26 @@ work_inventory_fixed_manifest_limit_and_digest_on_cli_path :: proc(t: ^testing.T
 	defer testing.expect_value(t, posix.close(fd), posix.result.OK)
 
 	args := []string{"inventory", "seeded", pin.digest, "manifest", "corpus"}
-	for probe in ([?]struct{length: int, issue: Inventory_Issue}{
-		{pin.manifest_bytes + 1, {.Bounds, "Open_Manifest", -1}},
-		{pin.manifest_bytes - 1, {.Membership, "Open_Manifest", -1}},
-		{pin.manifest_bytes, {.Pin, "Manifest_Digest", -1}},
+	backing := context.allocator
+	refused := Held_Refusal{backing = backing, at = 1}
+	short := Held_Refusal{backing = backing, at = 1, fault = .Short}
+	owned_error := Held_Refusal{backing = backing, at = 1, fault = .Owned_Error, fail_release = true}
+	// lifetime: each command returns only its report and releases the allocation before these states end.
+	for probe in ([?]struct{
+		length: int,
+		allocator: mem.Allocator,
+		issue, cleanup: Inventory_Issue,
+		status: int,
+	}{
+		{pin.manifest_bytes + 1, backing, {.Bounds, "Open_Manifest", -1}, {}, 2},
+		{pin.manifest_bytes - 1, backing, {.Membership, "Open_Manifest", -1}, {}, 2},
+		{pin.manifest_bytes, backing, {.Pin, "Manifest_Digest", -1}, {}, 2},
+		{pin.manifest_bytes, mem.nil_allocator(), {.Allocation, "Read_Manifest", -1}, {}, 3},
+		{pin.manifest_bytes, {}, {.Allocation, "Read_Manifest", -1}, {}, 3},
+		{pin.manifest_bytes, {held_refuse_allocation, &refused}, {.Allocation, "Read_Manifest", -1}, {}, 3},
+		{pin.manifest_bytes, {held_refuse_allocation, &short}, {.Allocation, "Read_Manifest", -1}, {}, 3},
+		{pin.manifest_bytes, {held_refuse_allocation, &owned_error}, {.Allocation, "Read_Manifest", -1},
+			{.Allocation, "Manifest_Release", -1}, 3},
 	}) {
 		if !testing.expect_value(t, posix.ftruncate(fd, posix.off_t(probe.length)), posix.result.OK) do return
 		first, second := posix.dup(fixture.parent), posix.dup(fixture.parent)
@@ -410,14 +428,21 @@ work_inventory_fixed_manifest_limit_and_digest_on_cli_path :: proc(t: ^testing.T
 			testing.expect(t, false, "Could not duplicate fixture parent descriptors")
 			return
 		}
-		corpus, result := inventory_command(args, {first, second}, context.allocator)
+		corpus, result := inventory_command(args, {first, second}, probe.allocator)
 		testing.expect_value(t, corpus, Corpus.Seeded)
 		testing.expect_value(t, result.first, probe.issue)
-		testing.expect_value(t, result.cleanup, Inventory_Issue{})
-		testing.expect_value(t, inventory_exit(result), 2)
+		testing.expect_value(t, result.cleanup, probe.cleanup)
+		testing.expect_value(t, inventory_exit(result), probe.status)
 		for closed in ([?]posix.FD{first, second}) {
 			_, err := retained_stat(closed)
 			testing.expect_value(t, err, dd.Error.IO)
 		}
 	}
+	testing.expect_value(t, refused.calls, 1)
+	testing.expect_value(t, short.calls, 1)
+	testing.expect_value(t, short.frees, 1)
+	testing.expect_value(t, short.freed_bytes, pin.manifest_bytes - 1)
+	testing.expect_value(t, owned_error.calls, 1)
+	testing.expect_value(t, owned_error.frees, 1)
+	testing.expect_value(t, owned_error.freed_bytes, pin.manifest_bytes)
 }

@@ -157,8 +157,17 @@ observe_retained_inputs :: proc(
 retained_walk :: proc(
 	dir: ^Retained_Directory, entries: []Entry, corpus: Corpus, allocator: mem.Allocator,
 ) -> Retained_Input_Result {
-	stamps, allocation := make([]Retained_Stamp, len(entries), allocator)
-	if allocation != nil do return {{.Allocation, .Inventory, -1}, {}}
+	// Preflight bounds the positive entry count. Verify actual storage before casting.
+	bytes := len(entries) * size_of(Retained_Stamp)
+	storage, allocation := mem.alloc_bytes(bytes, align_of(Retained_Stamp), allocator)
+	if allocation != nil || len(storage) != bytes || raw_data(storage) == nil {
+		result := Retained_Input_Result{first = {.Allocation, .Inventory, -1}}
+		if raw_data(storage) != nil {
+			retained_cleanup(&result, delete(storage, allocator) == nil, .Inventory, -1)
+		}
+		return result
+	}
+	stamps := mem.slice_data_cast([]Retained_Stamp, storage)
 
 	result := retained_scan(dir, entries, stamps, corpus, .Inventory)
 	if result.first.error == .None {
@@ -176,7 +185,7 @@ retained_walk :: proc(
 			.Final_Directory, -1)
 	}
 	retained_record(&result, retained_directory_check(dir), .Final_Directory, -1)
-	retained_cleanup(&result, delete(stamps, allocator) == nil, .Inventory, -1)
+	retained_cleanup(&result, delete(storage, allocator) == nil, .Inventory, -1)
 	return result
 }
 
@@ -426,9 +435,10 @@ retained_validate_file :: proc(
 	result: Retained_Input_Result
 	retained_record(&result, retained_file_check(dir, fd, leaf, stamp), .Open_Trace, index)
 	if result.first.error == .None {
-		// Preflight and the matched stat bounded this conversion before allocation.
-		source, allocation := non_zero_make([]u8, int(entry.bytes), allocator)
-		if allocation != nil {
+		// Preflight and the matched stat bounded this positive size.
+		bytes := int(entry.bytes)
+		source, allocation := mem.alloc_bytes_non_zeroed(bytes, align_of(u8), allocator)
+		if allocation != nil || len(source) != bytes || raw_data(source) == nil {
 			retained_record(&result, .Allocation, .Read_Trace, index)
 		} else {
 			retained_record(&result, retained_read_bytes(fd, source), .Read_Trace, index)
@@ -438,6 +448,8 @@ retained_validate_file :: proc(
 				retained_record(&result, validate_trace(source, entry, corpus), .Validate_Trace, index)
 				retained_record(&result, retained_file_check(dir, fd, leaf, stamp), .After_Validation, index)
 			}
+		}
+		if raw_data(source) != nil {
 			retained_cleanup(&result, delete(source, allocator) == nil, .Read_Trace, index)
 		}
 	}
