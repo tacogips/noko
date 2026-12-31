@@ -192,13 +192,13 @@ catalog_workflow_run :: proc(tail: []string, completed: ^bool = nil) -> int {
  }
  req, kind := runhost.parse_request("run", tail)
  if kind != .Ok || !req.has_snapshot { return 2 }
- return catalog_workflow_run_checked(req)
+ return catalog_workflow_run_checked(req, completed = completed)
 }
 
 // Entry for the private child after checking the inherited descriptors and
 // admission envelope. This call acquires and releases the catalog roots.
 catalog_workflow_run_checked :: proc(req: runhost.Request, pair: Maybe(catalog.Digest_Pair) = nil,
- bound: proc(ctx: rawptr) -> bool = nil, ctx: rawptr = nil) -> int {
+ bound: proc(ctx: rawptr) -> bool = nil, ctx: rawptr = nil, completed: ^bool = nil) -> int {
  req := req
  if !req.has_snapshot || (bound == nil) != (pair == nil) { return 2 }
  root, valid := catalog_read_root()
