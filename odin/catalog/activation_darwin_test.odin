@@ -322,15 +322,16 @@ desktop_registration_replacement_checks_activation_at_same_sequence :: proc(t: ^
 	f: Fixture
 	if !fixture_open(t, &f) {return}
 	defer fixture_close(&f)
-	testing.expect(t, change(t, &f, .Import, "demo", PLAIN, 0)) or_return
+	if !testing.expect(t, change(t, &f, .Import, "demo", PLAIN, 0)) {return}
 	before := head_of(t, &f, "demo")
 	_, de := set(&f, {id = "demo", active = false})
-	testing.expect_value(t, de, Error.None) or_return
+	if !testing.expect_value(t, de, Error.None) {return}
 	deactivated := head_of(t, &f, "demo")
 	testing.expect_value(t, deactivated.key.sequence, before.key.sequence)
 	testing.expect(t, deactivated.inactive)
+	REPLACEMENT :: `{"format":"noko-local-v1","id":"demo","entryStepId":"s","nodes":[{"id":"n","kind":"literal","text":"b"}],"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}`
 	item := [1]Change_Item{{id = "demo", expected = before.key, bytes = transmute([]u8)string(REPLACEMENT)}}
-	change := Change{intent = .Update, items = item[:], reason = "checked desktop replacement"}
+	edit := Change{intent = .Update, items = item[:], reason = "checked desktop replacement"}
 	key: Request_ID
 	key[0] = 200
 	receipt, refused := apply_expected_active(&f.owner, AUTHOR, key, edit, true, context.allocator)
@@ -342,7 +343,7 @@ desktop_registration_replacement_checks_activation_at_same_sequence :: proc(t: ^
 	testing.expect(t, current.inactive)
 	accepted, applied := apply_expected_active(&f.owner, AUTHOR, key, edit, false, context.allocator)
 	defer release_receipt(&accepted)
-	testing.expect_value(t, applied, Error.None) or_return
+	if !testing.expect_value(t, applied, Error.None) {return}
 	testing.expect_value(t, accepted.items[0].key.sequence, before.key.sequence+1)
 	testing.expect(t, head_of(t, &f, "demo").inactive)
 }
@@ -357,20 +358,20 @@ desktop_registration_preview_reopens_the_exact_input_bound_revision :: proc(t: ^
 	inputs := host.Inputs{bindings[:], deps[:]}
 	item := [1]Change_Item{{id = "demo", bytes = transmute([]u8)string(TYPED), inputs = inputs}}
 	preview, _, ok := preview_registration(item[0], context.allocator)
-	testing.expect_value(t, ok, Error.None) or_return
+	if !testing.expect_value(t, ok, Error.None) {return}
 	testing.expect_value(t, preview.parameters, u32(1))
 	_, missing, declined := preview_registration({id = "demo", bytes = item[0].bytes}, context.allocator)
-	testing.expect(t, declined != .None && missing.code != .None) or_return
+	if !testing.expect(t, declined != .None && missing.code != .None) {return}
 	key: Request_ID
 	key[0] = 201
 	receipt, written := apply(&f.owner, AUTHOR, key, {intent = .Import, items = item[:], reason = "typed desktop import"}, context.allocator)
 	defer release_receipt(&receipt)
-	testing.expect_value(t, written, Error.None) or_return
+	if !testing.expect_value(t, written, Error.None) {return}
 	token := receipt.items[0].key
 	caller := Caller{principal = "local", read = true, source = true}
 	source, pair, read := registration_source(&f.owner, caller, token, context.allocator)
 	defer release_change_source(&source)
-	testing.expect_value(t, read, Error.None) or_return
+	if !testing.expect_value(t, read, Error.None) {return}
 	testing.expect(t, string(source.bytes) == TYPED)
 	testing.expect_value(t, pair, preview.digests)
 	_, _, denied := registration_source(&f.owner, {principal = "local", read = true}, token, context.allocator)
