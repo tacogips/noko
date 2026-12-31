@@ -735,14 +735,18 @@ def matrix_handoff(binary, driver):
         room = "!tracker:fixture"
         event_id = "$handoff"
         matrix_puts = []
+        cursors = []
 
         def matrix(call):
-            method, path, _, _, auth, authority = call
+            method, path, query, _, auth, authority = call
             assert auth == "Bearer " + MATRIX_TOKEN and authority == HOST
             if method == "GET":
                 assert path == "/_matrix/client/v3/sync"
-                return 200, {"next_batch": "cursor-1", "rooms": {"join": {room: {"timeline": {"events": [{
-                    "type": "m.room.message", "event_id": event_id, "sender": "@owner:fixture",
+                cursors.append(query.get("since"))
+                assert cursors in ([None], [None, ["cursor-1"]])
+                first = len(cursors) == 1
+                return 200, {"next_batch": "cursor-1" if first else "cursor-2", "rooms": {"join": {room: {"timeline": {"events": [{
+                    "type": "m.room.message", "event_id": "$history" if first else event_id, "sender": "@owner:fixture",
                     "content": {"msgtype": "m.text", "body": "explicit handoff"},
                 }]}}}}}
             assert method == "PUT" and path.startswith("/_matrix/client/v3/rooms/%21tracker%3Afixture/send/m.room.message/")
@@ -764,7 +768,12 @@ def matrix_handoff(binary, driver):
                 assert proc.returncode == 0, (proc.stdout, proc.stderr)
                 return json.loads(proc.stdout)
 
+            # A fresh Matrix consumer establishes its position before accepting
+            # new messages. Reopen it with no explicit cursor on both passes.
+            assert drive("once-intake")["accepted"] == []
+            assert not matrix_puts and not j.remote.writes
             assert drive("once-intake")["accepted"] == [event_id]
+            assert cursors == [None, ["cursor-1"]]
             j.name = "matrix-" + hashlib.sha256(event_id.encode()).hexdigest()[:48]
             principal, = j.sql("SELECT principal FROM specialist_tasks WHERE task_id=?", j.name)[0]
             j.authorize(principal=principal)
