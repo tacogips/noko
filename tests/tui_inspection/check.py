@@ -119,9 +119,15 @@ class Inspection_Terminal(Terminal):
     def rows(self):
         return [self.screen.row(i).rstrip() for i in range(self.screen.rows)]
 
-    def shows(self, word):
+    def shows(self, word, *, exact_row=False):
+        def matches(_):
+            if exact_row:
+                return any(row[2:] == word for row in self.rows()
+                           if row.startswith(("> ", "  ")))
+            return any(word in row for row in self.rows())
+
         try:
-            self.until(lambda _: any(word in row for row in self.rows()), word, WAIT)
+            self.until(matches, word, WAIT)
         except AssertionError:
             raise AssertionError(f"missing expected visible text {word!r}") from None
         self.log.write(f"cell matched {word!r}\n")
@@ -191,6 +197,10 @@ def workflow_cases(f, other):
     update(other, "history", "second explicit")
     expected = json.loads(f.call("workflow", "versions", "history", "--output", "json", env=f.catalog()))["snapshots"]
     assert len(expected) == 100 and expected[0]["current"] is True
+    assert expected[-1]["snapshotId"] == "4"
+    older = json.loads(f.call("workflow", "versions", "history", "--before-snapshot", 4,
+                              "--output", "json", env=f.catalog()))["snapshots"]
+    assert [row["snapshotId"] for row in older] == ["3", "2", "1"]
     for a, b, want in ((103, 103, True), (103, 102, False)):
         result = json.loads(f.call("workflow", "version", "diff", "history", a, b,
                                    "--output", "json", env=f.catalog()))
@@ -206,8 +216,12 @@ def workflow_cases(f, other):
         ui.send(b"/no matching version\r")
         ui.shows("More versions")
         ui.send(b"\r")
+        ui.shows("No matching rows")
+        ui.shows("Filter no matching version")
         ui.send(b"/\r")
-        ui.shows("Version 3")
+        for row in older:
+            ui.shows(f'Version {row["snapshotId"]}', exact_row=True)
+        assert all("Filter no matching version" not in row and "More versions" not in row for row in ui.rows())
         ui.send(b"b")
         ui.choose("Compare versions")
         ui.choose("From version 103")
@@ -449,16 +463,21 @@ def plugins_settings_work(f):
         ui.shows("Truncated")
         ui.quit()
 
-    with f.session("plugin withheld malformed log") as ui:
-        ui.open_pane(2, "Plugins")
-        ui.choose("HOME plugins")
-        ui.choose("denied-fixture")
-        ui.shows("Log withheld")
-        ui.quit()
+    for malformed in (False, True):
+        if malformed:
+            denied_log = private(log.parent.parent / "denied-fixture") / "plugin.jsonl"
+            put(denied_log, b"not a JSON object " + SENTINEL + b"\n")
+        with f.session("plugin withheld malformed log" if malformed else "plugin log absent") as ui:
+            ui.open_pane(2, "Plugins")
+            ui.choose("HOME plugins")
+            ui.choose("denied-fixture")
+            ui.shows("Log withheld")
+            ui.quit()
 
     profiles = private(f.base / "profiles")
     f.call("config", "init", "--profile-dir", profiles, "--profile", "default")
-    member = private(profiles / ".g-0000000000000002/second")
+    generation = private(profiles / ".g-0000000000000002")
+    member = private(generation / "second")
     put(member / "settings", "format=1\nrevision=1\n")
     put(profiles / ".profiles", "format=noko-profiles-1\nrevision=3\nactive=second\n"
                                 "profile=default 0000000000000000\nprofile=second 0000000000000002\n")
@@ -534,7 +553,8 @@ def main():
                     ui.shows("Empty")
                     ui.quit()
                 incomplete = Fixture(binary, root / "incomplete", log)
-                partial = private(incomplete.home / APP / "catalog" / "store")
+                app = private(private(incomplete.home / APP.parent) / APP.name)
+                partial = private(private(app / "catalog") / "store")
                 put(partial / "catalog.sqlite", b"partial synthetic catalog")
                 with incomplete.session("incomplete default catalog") as ui:
                     ui.open_pane(5, "Workflows")

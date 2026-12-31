@@ -162,7 +162,9 @@ inspect_turn :: proc(v: ^Inspect_View, effect: input.Effect, key: input.Nav_Key)
 		return .Same
 	}
 	pos := inspect_position(v)
-	if effect == .Find {
+	// Inspection submits an empty filter to show the whole page. The
+	// shared decoder reports empty Enter as a notice for receipt searches.
+	if effect == .Find || (effect == .Redraw && v.keys.notice == .Empty_Find) {
 		pos.filter_len = copy(pos.filter[:], input.draft(&v.keys))
 		v.keys = {}
 		inspect_rows(v)
