@@ -178,11 +178,12 @@ decision_run_checked :: proc(
  report: Decision_Report
  facts: policy.Decision_Facts
  if public {
+  stopped := stop_check(&ex)
   // The session represents the host expiry in signed nanoseconds.
-  if b.expiry_ms > u64(max(i64) / i64(time.Millisecond)) {
-   _ = policy.decision_stop(run, grant, b.ticket, .Timeout)
+  if !stopped && b.expiry_ms > u64(max(i64) / i64(time.Millisecond)) {
+   stopped = policy.decision_stop(run, grant, b.ticket, .Timeout)
   }
-  if stop_check(&ex) {
+  if stopped {
    report.error = .Stopped
   } else {
    schema, report.error = prepare_decision_schema(data, route, scratch)
@@ -202,14 +203,17 @@ decision_run_checked :: proc(
   facts.failure = .Cleanup_Failed
   report.error = .Cleanup
  }
- if run.phase == .Held {
+ if !public && run.phase == .Held {
   _ = policy.decision_stop(run, grant, b.ticket, .Protocol)
  }
  ex.done = true
  final_stop := policy.Stop_Cause.None
  if controls.cancel.requested(controls.cancel.ctx) { final_stop = .Cancelled }
  commit_time := now_ms(&ex)
- if public && policy.decision_sample(run, grant, b.ticket, commit_time, final_stop) != .None { facts.clean = false }
+ if public {
+  if policy.decision_sample(run, grant, b.ticket, commit_time, final_stop) != .None { facts.clean = false }
+  if run.phase == .Held { _ = policy.decision_stop(run, grant, b.ticket, .Protocol) }
+ }
  finished := policy.decision_finish(run, grant, b.ticket, facts, commit_time, final_stop)
  assert(finished)
  report.receipt = run.receipt

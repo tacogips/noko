@@ -19,7 +19,7 @@ Decision_Fixture :: struct {
  deadline: u64,
  now: u64,
  cancel, revoke: bool,
- cancel_at_read, revoke_on_close, cleanup_fault, inspect_fault, no_eof, fail_write: bool,
+ cancel_at_read, revoke_on_close, cancel_on_cleanup, cleanup_fault, inspect_fault, no_eof, fail_write: bool,
  credential_fd: posix.FD,
  credential_close_fault: bool,
  credential_reads, credential_closes, cleanups: int,
@@ -49,6 +49,7 @@ fixture_revoke :: proc(ctx: rawptr) -> bool { return (^Decision_Fixture)(ctx).re
 fixture_cleanup :: proc(ctx: rawptr) -> bool {
  f := (^Decision_Fixture)(ctx)
  f.cleanups += 1
+ if f.cancel_on_cleanup { f.cancel = true }
  if f.credential_fd < 0 { return !f.cleanup_fault }
  fd := f.credential_fd
  f.credential_fd = -1
@@ -182,11 +183,11 @@ perform_decision_fixture :: proc(d: policy.Decision_Destination, ctl: httpturns.
 
 @(private = "file")
 Decision_Case :: enum {
- Unavailable, Success, No_Usage, Empty_Extraction, Reader_Mismatch, Loopback_Entry, Grant_Copy, Body_Digest, Invalid_Schema,
+ Unavailable, Success, No_Usage, Empty_Extraction, Reader_Mismatch, Loopback_Entry, Grant_Copy, Body_Digest, Invalid_Schema, Cancel_Invalid,
  Credential_Empty, Credential_Colon, Credential_Large, Credential_Max, Credential_Close, Credential_Revoked,
  Encoded_Limit, Response_Limit, Result_Limit,
  Status_201, Status_302, Status_401, Status_402, Status_429, Status_503,
- Interim, Chunked, Tail, Truncated, No_Eof, Inspection, Partial_Write, Cancel_Read, Revoke_Close, Cleanup,
+ Interim, Chunked, Tail, Truncated, No_Eof, Inspection, Partial_Write, Cancel_Read, Revoke_Close, Cancel_Cleanup, Cleanup,
  Alias_Model, Usage_Overflow, Error_Envelope, Reflection, Refusal, Invalid_Span, Span_Alias,
 }
 
@@ -268,6 +269,7 @@ run_public_case :: proc(t: ^testing.T, expected_destination: pt.Destination, sce
  control := policy.Control{ticket = ticket}
  f := Decision_Fixture{credential_fd = -1, deadline = 3000, now = 1000, no_eof = scenario == .No_Eof,
                         cancel_at_read = scenario == .Cancel_Read, revoke_on_close = scenario == .Revoke_Close,
+                        cancel_on_cleanup = scenario == .Cancel_Cleanup || scenario == .Cancel_Invalid,
                         cleanup_fault = scenario == .Cleanup, inspect_fault = scenario == .Inspection,
                         fail_write = scenario == .Partial_Write, credential_close_fault = scenario == .Credential_Close,
                         revoke = scenario == .Credential_Revoked}
@@ -307,7 +309,7 @@ run_public_case :: proc(t: ^testing.T, expected_destination: pt.Destination, sce
  case .OpenRouter_Decisions:
  case: testing.expect(t, false, "unexpected fixture row"); return 0
  }
- if scenario == .Invalid_Schema {
+ if scenario == .Invalid_Schema || scenario == .Cancel_Invalid {
   input = fmt.tprintf(`{"model":"%s","state":"context","sta\u0074e":"duplicate","questions":{"answer":{"type":"noul","instructions":"classify"}}}`, model)
  }
  if scenario == .Encoded_Limit {
@@ -375,9 +377,10 @@ run_public_case :: proc(t: ^testing.T, expected_destination: pt.Destination, sce
  case .Unavailable, .Reader_Mismatch, .Loopback_Entry, .Grant_Copy:
   testing.expectf(t, result.line == nil && grant.state == .Fresh && run.phase == .Idle && f.credential_reads == 0 && f.opens == 0, "%s: %v", label, report)
   return alloc.seen
- case .Body_Digest, .Invalid_Schema, .Credential_Revoked:
+ case .Body_Digest, .Invalid_Schema, .Cancel_Invalid, .Credential_Revoked:
   testing.expectf(t, result.line == nil && grant.state == .Spent && f.cleanups == 1 &&
                     f.credential_closes == 1 && f.credential_reads == 0 && f.opens == 0, "%s: %v", label, report)
+  if scenario == .Cancel_Invalid { testing.expect_value(t, report.stop, policy.Stop_Cause.Cancelled) }
   return alloc.seen
  case .Encoded_Limit:
   testing.expectf(t, report.error == .Invalid_Request && result.line == nil &&
@@ -417,10 +420,10 @@ run_public_case :: proc(t: ^testing.T, expected_destination: pt.Destination, sce
   testing.expectf(t, report.error == .Status && report.receipt.status == u16(status), "%s: %v", label, report)
  }
  #partial switch scenario {
- case .Interim, .Tail, .Truncated, .No_Eof, .Inspection, .Partial_Write, .Cancel_Read, .Revoke_Close, .Cleanup, .Response_Limit:
+ case .Interim, .Tail, .Truncated, .No_Eof, .Inspection, .Partial_Write, .Cancel_Read, .Revoke_Close, .Cancel_Cleanup, .Cleanup, .Response_Limit:
   testing.expectf(t, report.receipt.unresolved, "%s: %v", label, report)
  }
- if scenario == .Cancel_Read { testing.expect_value(t, report.stop, policy.Stop_Cause.Cancelled) }
+ if scenario == .Cancel_Read || scenario == .Cancel_Cleanup { testing.expect_value(t, report.stop, policy.Stop_Cause.Cancelled) }
  if scenario == .Revoke_Close { testing.expect_value(t, report.stop, policy.Stop_Cause.Revoked) }
  if scenario == .Inspection { testing.expect_value(t, f.supervises, 1) }
  if scenario == .Refusal { testing.expect(t, report.error == .Refused && report.refusal_len == 0) }
