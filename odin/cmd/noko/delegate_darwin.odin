@@ -16,7 +16,6 @@ import delegateagent "../../delegate/agent"
 import dstore "../../delegate/store"
 import flowrun "../../flowrun"
 import mc "../../modelconfig"
-import pdfcli "../../pdfcli"
 import wb "../../workboard"
 import turn "../../turnproposal"
 import "base:intrinsics"
@@ -51,25 +50,6 @@ Slot :: struct {
 	written:  time.Tick,
 	events:   u64,
 	running:  bool,
-}
-
-@(private)
-out_line :: proc(text: string) -> bool {
-	return pdfcli.write_all(.Out, text)
-}
-
-@(private)
-err_line :: proc(parts: ..string) {
-	for p in parts {_ = pdfcli.write_all(.Err, p)}
-	_ = pdfcli.write_all(.Err, "\n")
-}
-
-@(private = "file")
-emit :: proc(out, err: ^strings.Builder) -> bool {
-	ok := true
-	if strings.builder_len(out^) > 0 {ok = pdfcli.write_all(.Out, strings.to_string(out^))}
-	if strings.builder_len(err^) > 0 {ok = pdfcli.write_all(.Err, strings.to_string(err^)) && ok}
-	return ok
 }
 
 // --- The drone folder, HOME/.noko/nokoapp/drones ---
@@ -159,42 +139,6 @@ look :: proc(s: ^dstore.Store, h: Home, id: string) -> (dstore.Record, dstore.St
 		r, status = dstore.get(s, id)
 	}
 	return r, status
-}
-
-// The stored answer and the result text, and the exit code.
-@(private = "file")
-print_result :: proc(s: ^dstore.Store, r: dstore.Record, format: delegate.Format) -> int {
-	text: string
-	if r.state == .Completed || r.state == .Truncated {
-		got: dstore.Status
-		text, got = dstore.answer(s, r.id)
-		if got != .Ok {
-			err_line("noko: drone ", r.id, ": the answer could not be read")
-			return 1
-		}
-	}
-	out := strings.builder_make(context.temp_allocator)
-	err := strings.builder_make(context.temp_allocator)
-	delegate.render_result(&out, &err, r, text, format)
-	if !emit(&out, &err) {
-		err_line("noko: error: writing the result failed")
-		return 1
-	}
-	return delegate.exit_of(r.state)
-}
-
-@(private = "file")
-print_progress :: proc(r: dstore.Record, format: delegate.Format) {
-	b := strings.builder_make(context.temp_allocator)
-	switch format {
-	case .Text:
-		delegate.render_progress_text(&b, r.state)
-		_ = pdfcli.write_all(.Err, strings.to_string(b))
-	case .Jsonl:
-		delegate.render_progress_frame(&b, r)
-		_ = out_line(strings.to_string(b))
-	case .Json:
-	}
 }
 
 // --- Owning a drone ---
@@ -324,7 +268,7 @@ usage_failure :: proc(message: string) -> int {
 }
 
 delegate_send_main :: proc(args: []string) -> int {
-	flowrun.native_ignore_sigpipe()
+	if !send_ignore_sigpipe() {return 1}
 	if len(args) > 0 && args[0] == "--turn-proposal" {return turn_main(args[1:])}
 	command, usage, unsupported := delegate.parse_send(args)
 	if usage != .None {return usage_failure(usage_message(usage))}
@@ -405,7 +349,18 @@ now_ms :: proc() -> i64 {
 }
 
 @(private)
-launch :: proc(q: delegate.Launch_Request, proposal: ^Turn_Call = nil) -> int {
+launch :: proc(
+	q: delegate.Launch_Request,
+	proposal: ^Turn_Call = nil,
+	write: Send_Write = send_stdout,
+	write_context: rawptr = nil,
+) -> int {
+	output: ^Send_Output
+	stream := Send_Output{write = write, ctx = write_context}
+	if q.format == .Jsonl {
+		if !send_ignore_sigpipe() {return 1}
+		output = &stream
+	}
 	if !adapter.prompt_valid(q.text, "") {return usage_failure("the task text is empty or too long")}
 	route, routed := model_route(q.agent)
 	if !routed {return usage_failure(usage_message(.Unsupported_Agent))}
@@ -496,10 +451,9 @@ launch :: proc(q: delegate.Launch_Request, proposal: ^Turn_Call = nil) -> int {
 	if hosted {mode = .Detached if q.detach else .Hosted}
 	grant, ok := capture_launch_grant(launch_data, working_dir, u64(route), mode)
 	if !ok {return launch_topic_refusal(.Invalid_Grant)}
-	if hosted {
-		return send_hosted(&s, h, q, record, launch_data, grant)
-	}
-	return send_direct(&s, h, q, record, launch_data, grant, proposal)
+	code := send_hosted(&s, h, q, record, launch_data, grant, output) if hosted else
+		send_direct(&s, h, q, record, launch_data, grant, proposal, output)
+	return send_output_status(output, id_text, code)
 }
 
 @(private = "file")
@@ -507,33 +461,6 @@ warn_shared :: proc(shared: []string, folder: string) {
 	for other in shared {
 		err_line("noko: warning: drone ", other, " may also write to ", folder)
 	}
-}
-
-// The line or frame that names the new drone, before anything is waited for.
-@(private = "file")
-announce :: proc(r: dstore.Record, format: delegate.Format) {
-	b := strings.builder_make(context.temp_allocator)
-	if format == .Jsonl {
-		delegate.render_routing_frame(&b, r)
-		_ = out_line(strings.to_string(b))
-		return
-	}
-	delegate.render_drone_line(&b, r.id)
-	_ = pdfcli.write_all(.Err, strings.to_string(b))
-}
-
-@(private = "file")
-interrupted :: proc(id: string, format: delegate.Format) -> int {
-	if format == .Jsonl {
-		b := strings.builder_make(context.temp_allocator)
-		strings.write_string(&b, `{"message":"interrupted; drone `)
-		strings.write_string(&b, id)
-		strings.write_string(&b, `","type":"error"}`)
-		strings.write_byte(&b, '\n')
-		_ = out_line(strings.to_string(b))
-	}
-	err_line("interrupted; drone ", id)
-	return 1
 }
 
 @(private = "file")
@@ -545,6 +472,7 @@ send_direct :: proc(
 	l: dstore.Launch,
 	grant: dstore.Launch_Grant,
 	proposal: ^Turn_Call,
+	output: ^Send_Output,
 ) -> int {
 	slot: Slot
 	buffer: [64]u8
@@ -564,7 +492,7 @@ send_direct :: proc(
 		proposal.admission = turn.Digest(wb.sha256(transmute([]u8)evidence))
 		copy(proposal.drone[:], record.id)
 	}
-	announce(record, q.format)
+	announce(record, q.format, output)
 	warn_shared(shared, record.working_dir)
 	if !flowrun.darwin_arm(nil) {
 		_ = dstore.settle(s, record.id, .Failed_Error, "signals_unavailable", "", "", "", 0)
@@ -577,7 +505,7 @@ send_direct :: proc(
 
 	previous: delegate.State = .Queued
 	if r, got := dstore.get(s, id); got == .Ok {
-		print_progress(r, q.format)
+		print_progress(r, q.format, output)
 		previous = r.state
 	}
 	started := start_slot(s, h, &slot, record, l, evidence, start_guarded) == .Started
@@ -587,7 +515,7 @@ send_direct :: proc(
 		// The row read below shows whether the outcome was recorded.
 		finished, _ := tick_slot(s, &slot, signalled)
 		if r, got := dstore.get(s, id); got == .Ok && r.state != previous {
-			print_progress(r, q.format)
+			print_progress(r, q.format, output)
 			previous = r.state
 		}
 		if finished {break}
@@ -599,24 +527,17 @@ send_direct :: proc(
 		err_line("noko: send: drone ", id, ": the outcome could not be recorded")
 		return 1
 	}
-	if r.state != previous {print_progress(r, q.format)}
-	if signalled {return interrupted(id, q.format)}
+	if r.state != previous {print_progress(r, q.format, output)}
+	if signalled {return interrupted(id, q.format, output)}
 	if proposal != nil && r.state == .Completed {
 		if !started || r.cancel_requested || flowrun.darwin_cancelled(nil) {
 			return turn_failure(.Invalid_Proposal)
 		}
 		turn_with_live(proposal, false)
 		if proposal.err != .None {return turn_failure(proposal.err)}
-		return turn_print(proposal)
+		return send_preview(proposal, output)
 	}
-	return print_result(s, r, q.format)
-}
-
-@(private = "file")
-receipt :: proc(r: dstore.Record, format: delegate.Format) -> int {
-	b := strings.builder_make(context.temp_allocator)
-	delegate.render_receipt(&b, r, format)
-	return out_line(strings.to_string(b)) ? 0 : 1
+	return print_result(s, r, q.format, output)
 }
 
 @(private = "file")
@@ -627,6 +548,7 @@ send_hosted :: proc(
 	record: dstore.Record,
 	l: dstore.Launch,
 	grant: dstore.Launch_Grant,
+	output: ^Send_Output,
 ) -> int {
 	// The signals are armed before the row exists, so an interrupt is never lost.
 	if !flowrun.darwin_arm(nil) {
@@ -644,16 +566,16 @@ send_hosted :: proc(
 	if q.detach {
 		r, got := dstore.get(s, id)
 		if got != .Ok {return unavailable("send")}
-		return receipt(r, q.format)
+		return receipt(r, q.format, output)
 	}
-	announce(record, q.format)
+	announce(record, q.format, output)
 
 	previous := -1
 	for {
 		if flowrun.darwin_cancelled(nil) {
 			r, got := dstore.get(s, id)
 			if got != .Ok {return unavailable("send")}
-			return receipt(r, q.format)
+			return receipt(r, q.format, output)
 		}
 		r, got := look(s, h, id)
 		if got != .Ok {return unavailable("send")}
@@ -664,10 +586,10 @@ send_hosted :: proc(
 			}
 		}
 		if int(r.state) != previous {
-			print_progress(r, q.format)
+			print_progress(r, q.format, output)
 			previous = int(r.state)
 		}
-		if delegate.terminal(r.state) {return print_result(s, r, q.format)}
+		if delegate.terminal(r.state) {return print_result(s, r, q.format, output)}
 		free_all(context.temp_allocator)
 		time.sleep(POLL)
 	}

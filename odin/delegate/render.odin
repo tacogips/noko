@@ -246,15 +246,18 @@ render_result :: proc(out, err: ^strings.Builder, r: Record, answer: string, for
 			strings.write_string(err, " bytes stored\n")
 		}
 	case .Queued, .Starting, .Running, .Failed_Error, .Cancelled, .Unknown:
-		message := strings.builder_make(context.temp_allocator)
-		ended_text(&message, r)
 		if format == .Jsonl {
+			message_start := strings.builder_len(err^)
+			ended_text(err, r)
 			strings.write_string(out, `{"message":`)
-			quoted(out, strings.to_string(message))
+			quoted(out, strings.to_string(err^)[message_start:])
 			strings.write_string(out, `,"type":"error"}`)
 			strings.write_byte(out, '\n')
+		} else {
+			message := strings.builder_make(context.temp_allocator)
+			ended_text(&message, r)
+			strings.write_string(err, strings.to_string(message))
 		}
-		strings.write_string(err, strings.to_string(message))
 		strings.write_byte(err, '\n')
 	}
 }
