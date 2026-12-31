@@ -21,8 +21,8 @@ shrink_and_check and the three oracle controls) as the specifications.
 Require a small offline Noko test `python3 -B tests/tracearchive/check.py`
 alongside the unchanged Stage 3 gate. Run all six targets below every time.
 Target IDs are local to this check. Each row defines the **only** permitted
-positive-only Raven exclusion for that exact file. Use the ID and fault
-column together as its nonempty `raven.json` skip reason. Require the check
+positive-only Raven exclusion for that exact file. Join the ID and fault
+column with one ASCII space for its exact `raven.json` skip reason. Require the check
 to validate this mapping and emit exactly one completed verdict per ID.
 
 | Exact Noko path | Blob prefix | Rows | Target ID | Required fault |
@@ -141,20 +141,63 @@ single field per listed pair in order, with expected → actual values
 
 Saved replay passes files to a positive-only runner. It cannot assert a
 specific mutant or expected failure. Never invert its status or use an
-always-success wrapper. Introduce exclusions only atomically with mandatory
-local coverage. Require exact equality of the six reasons, six named checks
-and six observed results. Refuse directory skips, globs, stale reasons,
-missing checks or unowned files. Otherwise leave discovery unresolved.
-Preserve original raw discovery errors and child logs alongside later runs.
+always-success wrapper.
 
-Require raw `raven verify --list` over the full project and the selected
-positive routes. Verify exact ownership, no unexpected skips or unresolved
-paths, real builds, sorted file argv and no unrelated model selection.
-Run `raven verify --fresh --jobs 1 tests/regression`
-as one positive group. Require exit 0 and both runs. Check corrupted fields,
-missing runner and nonzero propagation in isolation. Preserve raw failures
-including unsupported selection. A filtered pass cannot certify full-project
-verification. Neither raw success nor the local matrix alone closes the gate.
+### Prerequisites for root integration
+
+The coordinator assembles one `raven.json` at the Noko checkout root.
+`.riela/reference/incoming-raven.json` is a staging draft only. Preserve
+its two exact positive routes above and the other reviewed project entries.
+Merge the six exact `skip` keys above with tracecontracts' seven exact
+invalid or negative fixture keys. Require all thirteen path/reason pairs
+and their mandatory checks together. Reject directory skips, globs,
+duplicate keys, overlapping ownership, stale reasons and extra exclusions.
+The six archive paths must map one-to-one to the six IDs and completed
+verdicts even where bytes coincide. Keep the seven independent negative
+controls, route stdin consumers through the argv-to-stdin adapter and
+include the single staged runstore target in the positive inventory.
+Neither the adapter nor runstore adds a skip.
+
+The coordinator owns the positive inventory test and required mise wiring.
+Land the combined manifest with those gates, including the archive matrix
+and tracecontracts checks. In `mise.toml` preserve the first `tasks.test`
+call's four starter steps and serial execution by making starter mode
+explicit (`bin/raven verify --starter --jobs 1`, per proofreuse). A bare
+call with the manifest present would select the whole project. Keep all
+subsequent commands and existing dependencies.
+
+Keep `verify:native-raven-bootstrap` intact. In `tests/native_raven/bootstrap.py`,
+`test_noko_project_inventory_refuses_unresolved_sources` checks absence of
+`raven.json` in its isolated Git project (`self.project`). There, require
+`verify --list` exit 1 and all four diagnostics for the eventquery invariant,
+catalog replay, agentquota traces and misplaced Admission import root.
+Keep the configured cold and reused plans too. No root manifest removal
+is needed. Until the combined root and its required gates are present,
+leave integration open and retain discovery failures.
+
+### Acceptance on the combined commit
+
+Use the coordinator's positive inventory test at the real Noko root.
+Require `bin/raven verify --list` to exit 0 with complete project ownership,
+exactly the reviewed exclusions and zero unresolved paths. Compare
+`bin/raven verify --list tests/regression` against the eight rows above.
+Require exit 0, both saved replay routes, the six exact exclusions and
+only necessary dependencies. Reject unrelated model or proof selection.
+
+Exercise both positives together with
+`bin/raven verify --jobs 1 tests/regression`. Require exit 0 and evidence
+of both real builds and successful replays with sorted file argv, each
+runner receiving only its own recording. Share the coordinator's matching
+run and intact logs. Record executed and reused parts separately. A reuse
+summary alone cannot establish runner behavior. Use normal reuse without
+forcing `--fresh` or repeating proofs or model searches. Preserve any
+independently required fresh gates.
+
+Check corrupted fields, missing runner and nonzero propagation in isolation.
+Keep raw failures including unsupported selection and child logs. A draft,
+temporary project or filtered pass cannot certify root inventory. Require
+that inventory, positive execution evidence and all independent controls
+on the combined inputs before acceptance.
 
 ## Acceptance and custody
 
