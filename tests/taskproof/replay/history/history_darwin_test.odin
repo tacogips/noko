@@ -16,7 +16,7 @@ taskproof_history_first_and_reopened_report :: proc(t: ^testing.T) {
 	s := Site{path = "History/native-first"}
 	w: Replay
 	defer if w.store.dir != "" {testing.expect_value(t, os.remove_all(w.store.dir), nil)}
-	if !testing.expect(t, init_store(&w.store, s, a)) {return}
+	if !testing.expect(t, init_replay(&w, s, a)) {return}
 	if !testing.expect(t, advance(&w, s, {op = "select", fixture = "first"})) {return}
 	if !testing.expect(t, advance(&w, s, {op = "assess"})) {return}
 	testing.expect_value(t, w.result.state, "running")
@@ -47,10 +47,7 @@ taskproof_history_ordered_report_rollback :: proc(t: ^testing.T) {
 	s := Site{path = "History/native-rollback"}
 	w: Replay
 	defer if w.store.dir != "" {testing.expect_value(t, os.remove_all(w.store.dir), nil)}
-	if !testing.expect(t, init_store(&w.store, s, a)) {return}
-	rows, err := make([dynamic]Judgment, 0, 3, a)
-	if !testing.expect_value(t, err, nil) {return}
-	w.rows = rows
+	if !testing.expect(t, init_replay(&w, s, a)) {return}
 	if !testing.expect(t, advance(&w, s, {op = "select", fixture = "order"})) {return}
 	ordered := [3]Judgment{
 		{"g", "e", "review", "rejected", "A"},
@@ -209,7 +206,7 @@ taskproof_history_prior_last_and_binding :: proc(t: ^testing.T) {
 	s := Site{path = "History/native-prior-last"}
 	w: Replay
 	defer if w.store.dir != "" {testing.expect_value(t, os.remove_all(w.store.dir), nil)}
-	if !testing.expect(t, init_store(&w.store, s, a)) {return}
+	if !testing.expect(t, init_replay(&w, s, a)) {return}
 	if !testing.expect(t, advance(&w, s, {op = "select", fixture = "prior_last"})) {return}
 	if !testing.expect(t, advance(&w, s, {op = "assess"})) {return}
 	testing.expect_value(t, w.result.refusal, "Guard_Exhausted")
@@ -239,10 +236,7 @@ taskproof_history_persisted_repeat_and_root_binding :: proc(t: ^testing.T) {
 		s := Site{path = example.name}
 		w: Replay
 		defer if w.store.dir != "" {testing.expect_value(t, os.remove_all(w.store.dir), nil)}
-		if !testing.expect(t, init_store(&w.store, s, a)) {return}
-		rows, err := make([dynamic]Judgment, 0, 3, a)
-		if !testing.expect_value(t, err, nil) {return}
-		w.rows = rows
+		if !testing.expect(t, init_replay(&w, s, a)) {return}
 		if !testing.expect(t, advance(&w, s, {op = "select", fixture = example.name})) {return}
 		for _ in 0 ..< example.judgments {
 			if !testing.expect(t, advance(&w, s, {op = "append", row = {"g", "e", "review", "accepted", ""}})) {return}
