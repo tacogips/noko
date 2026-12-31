@@ -146,7 +146,7 @@ parse :: proc(args: []string) -> (Command, bool) {
  }
  if command.login == .Invalid {return {}, false}
  if command.mode == .Status {
-  if row.effect != .Mutation || planned || !hex_text(command.intent, 32) ||
+  if row.effect != .Mutation || planned || has_version || !hex_text(command.intent, 32) ||
      s.present != {.Target_Account} || !identifier(s.values[.Target_Account]) ||
      command.read_grant != "" || command.body_grant != "" || command.yes ||
      command.confirm != "" || command.issued != 0 || command.expires != 0 ||

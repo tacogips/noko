@@ -29,19 +29,46 @@ Instagram_Local :: struct {
  deadline: time.Tick,
  cancel: transport.Cancel,
  work: ^rh.Native_Dispatch,
- metadata_only: bool,
+ metadata_only, login_enabled: bool,
+ importing: ^Instagram_Import,
+ pins: Instagram_Pins,
+ read_pin: proc(^Instagram_Local, Instagram_Pin, ^soc.Digest) -> bool,
+ challenge_seen: bool,
+ challenge: [4096]u8,
  allocator: mem.Allocator,
 }
 
 @(private)
 instagram_local_open :: proc(work: ^rh.Native_Dispatch, binding: bool, env: ^host.Environment, a: mem.Allocator) -> bool {
+ return instagram_local_open_mode(work, binding, env, a, false)
+}
+
+@(private)
+instagram_local_open_auth :: proc(command: sa.Auth_Command, env: ^host.Environment, a: mem.Allocator) -> bool {
+ return instagram_local_open_mode(nil, false, env, a, command.verb == .Login)
+}
+
+@(private)
+instagram_local_open_mode :: proc(work: ^rh.Native_Dispatch, binding: bool, env: ^host.Environment,
+                                  a: mem.Allocator, login: bool) -> bool {
+ return instagram_local_open_at(os.get_env("HOME", a), work, binding, env, a, login, instagram_trust_read)
+}
+
+// Owns the home string. The standalone executable always uses the fixed trust reader.
+@(private)
+instagram_local_open_at :: proc(home: string, work: ^rh.Native_Dispatch, binding: bool, env: ^host.Environment,
+                                a: mem.Allocator, login: bool,
+                                read_pin: proc(^Instagram_Local, Instagram_Pin, ^soc.Digest) -> bool) -> bool {
  h, err := new(Instagram_Local, a)
- if err != nil {return false}
- h^ = {app = -1, dir = -1, input = -1, work = work, metadata_only = binding, allocator = a}
+ if err != nil {
+  if home != "" {delete(home, a)}
+  return false
+ }
+ h^ = {app = -1, dir = -1, input = -1, work = work, metadata_only = binding, allocator = a, home = home,
+       login_enabled = login, read_pin = read_pin}
  env.user = h
  keep := false
  defer if !keep {_ = instagram_local_close(env)}
- h.home = os.get_env("HOME", a)
  fd, opened := approot.open(h.home, .App, false)
  if opened != .Ready {return false}
  h.app = posix.FD(fd)
@@ -67,24 +94,28 @@ instagram_local_open :: proc(work: ^rh.Native_Dispatch, binding: bool, env: ^hos
   app_stat.st_uid, app_stat.st_dev, app_stat.st_ino), a)
  if clone_err != nil {return false}
  h.auth_env.owner = owner
- h.credentials, _ = auth.open(credentials, false)
+ opened_credentials: auth.Status
+ h.credentials, opened_credentials = auth.open(credentials, login)
+ if opened_credentials != .Ok || !ig.directory_current(h.app, posix.FD(h.credentials.dir), "credentials") {return false}
  h.deadline = time.tick_add(time.tick_now(), 120*time.Second) if work == nil else work.deadline
  h.auth_env = {store = &h.credentials, owner = owner, catalog = ig.catalog, scopes_allow = ig.scopes_allow,
-  now = instagram_local_clock, gate = {ctx = h, live = instagram_local_live, active = instagram_local_active, deadline = h.deadline}}
- if !store.read(h.dir, "signing-v1.key", h.key[:]) {
+  now = instagram_local_clock, provider = {ctx = h, verify = instagram_provider_verify}, gate = {ctx = h, live = instagram_local_live, active = instagram_local_active, deadline = h.deadline}}
+ if !instagram_signing_key(h.dir, &h.key) {
   if binding || work != nil {return false}
   fresh: soc.Digest
   defer mem.zero_explicit(&fresh, size_of(fresh))
   crypto.rand_bytes(fresh[:])
   if fresh == {} {return false}
   _ = store.publish(h.dir, "signing-v1.key", fresh[:])
-  if !store.read(h.dir, "signing-v1.key", h.key[:]) {return false}
+  if !instagram_signing_key(h.dir, &h.key) {return false}
  }
  if h.key == {} {return false}
  h.effects = {user = h, dir = h.dir, key = &h.key, cancel = &h.cancel, deadline = h.deadline,
   live = instagram_local_live, authorize = instagram_local_authorize, wall_seconds = instagram_local_clock}
  env^ = {auth_env = &h.auth_env, effects = &h.effects, root = h.input, root_name = h.root_name,
-  user = h, read_file = instagram_local_payload}
+  user = h, read_file = instagram_local_payload, private_login = instagram_private_login,
+  verify_lease = instagram_lease_verified, features = instagram_local_features,
+  private_challenge = instagram_local_challenge, progress = instagram_local_progress}
  keep = true
  return true
 }
@@ -93,12 +124,13 @@ instagram_local_open :: proc(work: ^rh.Native_Dispatch, binding: bool, env: ^hos
 instagram_local_close :: proc(env: ^host.Environment) -> bool {
  if env.user == nil {return true}
  h := (^Instagram_Local)(env.user)
- auth.close(&h.credentials)
- closed := true
+ closed := !h.credentials.open || posix.close(posix.FD(h.credentials.dir)) == .OK
+ h.credentials = {dir = -1}
  if h.input >= 0 {closed = posix.close(h.input) == .OK && closed}
  if h.dir >= 0 {closed = posix.close(h.dir) == .OK && closed}
  if h.app >= 0 {closed = posix.close(h.app) == .OK && closed}
  mem.zero_explicit(&h.key, size_of(h.key))
+ ig.wipe(h.challenge[:])
  if h.home != "" {delete(h.home, h.allocator)}
  if h.root_name != "" {delete(h.root_name, h.allocator)}
  if h.auth_env.owner != "" {delete(h.auth_env.owner, h.allocator)}
@@ -113,7 +145,7 @@ instagram_local_clock :: proc(_: rawptr) -> i64 {return time.time_to_unix(time.n
 @(private)
 instagram_local_active :: proc(user: rawptr) -> bool {
  h := (^Instagram_Local)(user)
- return time.tick_diff(time.tick_now(), h.deadline) > 0 &&
+ return !transport.cancelled(&h.cancel) && time.tick_diff(time.tick_now(), h.deadline) > 0 &&
         (h.work == nil || h.work.active(h.work.live_ctx))
 }
 
@@ -125,7 +157,9 @@ instagram_local_live :: proc(user: rawptr) -> bool {
  opened, status := approot.open(h.home, .App, false)
  if status != .Ready {return false}
  same := instagram_same_dir(h.app, posix.FD(opened))
- return posix.close(posix.FD(opened)) == .OK && same
+ return posix.close(posix.FD(opened)) == .OK && same &&
+        ig.directory_current(h.app, h.dir, "instagram") &&
+        ig.directory_current(h.app, posix.FD(h.credentials.dir), "credentials")
 }
 
 @(private)
@@ -154,8 +188,7 @@ instagram_local_authorize :: proc(user: rawptr, request: soc.Authorization) -> b
  }
  sealed: soc.Digest
  defer mem.zero_explicit(&sealed, size_of(sealed))
- return store.read(h.dir, "signing-v1.key", sealed[:]) &&
-        crypto.compare_constant_time(sealed[:], h.key[:]) == 1
+ return instagram_signing_key(h.dir, &sealed) && instagram_digest_matches(sealed, h.key)
 }
 
 @(private)
@@ -191,4 +224,10 @@ instagram_local_payload :: proc(_: rawptr, root: posix.FD, ref: soc.File_Ref, ou
   }
   dir, path = next, rest
  }
+}
+
+@(private)
+instagram_signing_key :: proc(dir: posix.FD, key: ^soc.Digest) -> bool {
+ bytes, read := ig.read_private(dir, "signing-v1.key", key[:], true)
+ return read && len(bytes) == len(key) && key^ != {}
 }

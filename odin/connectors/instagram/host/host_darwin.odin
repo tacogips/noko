@@ -17,7 +17,7 @@ import secret "../../secret"
 Read_File :: proc(user: rawptr, root: posix.FD, ref: soc.File_Ref, out: []u8) -> bool
 Prior :: proc(user: rawptr, command: spec.Command, access: soc.Access, generation: soc.Digest,
               intent: soc.Intent_ID) -> (writer.Predecessor, bool)
-Capabilities :: struct {oembed: bool, messaging: writer.Features}
+Capabilities :: struct {oembed: bool, messaging: writer.Features, digest: soc.Digest}
 
 // This context is constructed by the owning host. Callbacks are synchronous.
 // Feature, predecessor and challenge channels must come from independently
@@ -30,8 +30,11 @@ Environment :: struct {
  user: rawptr,
  read_file: Read_File,
  prior: Prior,
+ progress: Progress,
+ verify_lease: proc(rawptr, ^sa.Binding, ^sa.Lease) -> bool,
  features: proc(rawptr, ^sa.Binding) -> Capabilities,
  challenge: proc(rawptr, ^sa.Binding) -> (string, secret.Secret, bool),
+ private_challenge: proc(rawptr, spec.Command, ^sa.Binding) -> (string, secret.Secret, bool),
  private_login: sa.Private_Login,
 }
 
@@ -46,6 +49,15 @@ Request :: struct {
  host, target, input, method: string,
  expected_wire: soc.Digest,
  preview, launch: soc.Digest,
+ feature_required: bool,
+ feature: Capabilities,
+ tail: soc.Intent_ID,
+ tail_file: soc.File_Ref,
+ tail_proof, tail_metadata: soc.Digest,
+ tail_mode: Progress_Mode,
+ upload_state: ^writer.Prepared,
+ upload_intent: soc.Intent_ID,
+ claim: soc.Attempt,
 }
 
 @(private)
@@ -129,6 +141,7 @@ open :: proc(request: ^Request, env: ^Environment, command: spec.Command, previe
  request.effects.wall_seconds = wall_seconds
  request.effects.live = live
  request.effects.fault = fault
+ request.effects.post_claim = post_claim
  request.host = ig.graph_host(login)
  if secondary != nil {
   request.host = "graph.facebook.com" if id == .OEmbed else "rupload.facebook.com"
@@ -166,7 +179,7 @@ fault :: proc(user: rawptr, cut: soc.Fault, ordinal: u32) -> bool {
 }
 
 @(private)
-authorize :: proc(user: rawptr, a: soc.Authorization) -> bool {
+authorize_base :: proc(user: rawptr, a: soc.Authorization) -> bool {
  request := (^Request)(user)
  env := request.env
  if a.access != request.access || (a.file_path != "" && a.file_path != request.input) ||
@@ -175,13 +188,37 @@ authorize :: proc(user: rawptr, a: soc.Authorization) -> bool {
   return false
  }
  if env.effects.authorize == nil || !env.effects.authorize(env.effects.user, a) {return false}
- return binding_current(env.auth_env, &request.primary) &&
-        (!request.auxiliary.valid || binding_current(env.auth_env, &request.auxiliary))
+ if !binding_current(env.auth_env, &request.primary) ||
+    (request.auxiliary.valid && !binding_current(env.auth_env, &request.auxiliary)) {return false}
+ if env.verify_lease != nil {
+  if sa.lease_secret(&request.lease) != nil && !env.verify_lease(env.user, &request.primary, &request.lease) {return false}
+  if sa.lease_secret(&request.extra) != nil && !env.verify_lease(env.user, &request.auxiliary, &request.extra) {return false}
+ }
+ return !request.feature_required || capabilities(request) == request.feature
+}
+
+@(private)
+authorize :: proc(user: rawptr, a: soc.Authorization) -> bool {
+ request := (^Request)(user)
+ if !authorize_base(user, a) {return false}
+ if request.tail != {} && a.point != .Status && request.tail_mode != .Recovery {
+  scratch: mem.Dynamic_Arena
+  mem.dynamic_arena_init(&scratch)
+  defer mem.dynamic_arena_destroy(&scratch)
+  _, checked := inspect_progress(request, request.tail, request.tail_file, request.tail_mode,
+                                 mem.dynamic_arena_allocator(&scratch))
+  if !checked {return false}
+ }
+ if request.claim != (soc.Attempt{}) && a.http_authority != "" &&
+    (a.point == .Before_Send || a.point == .Publish) {
+  return upload_claim_current(request)
+ }
+ return true
 }
 
 @(private)
 binding_current :: proc(env: ^sa.Env, original: ^sa.Binding) -> bool {
- checked, status := sa.bind(env, original.need, original.allocator)
+ checked, status := sa.bind(env, original.need, context.allocator)
  defer sa.binding_destroy(&checked)
  if status != .Ok || sa.binding_snapshot(&checked) != sa.binding_snapshot(original) {return false}
  expires := checked.summary.expires_at
@@ -192,16 +229,22 @@ binding_current :: proc(env: ^sa.Env, original: ^sa.Binding) -> bool {
 lease :: proc(request: ^Request) -> bool {
  st: auth.Status
  request.lease, st = sa.lease(request.env.auth_env, &request.primary)
- if st != .Ok {return false}
+ if st != .Ok || !check_lease(request, &request.primary, &request.lease) {return false}
  if request.auxiliary.valid {
   request.extra, st = sa.lease(request.env.auth_env, &request.auxiliary)
-  if st != .Ok {return false}
+  if st != .Ok || !check_lease(request, &request.auxiliary, &request.extra) {return false}
   primary := secret.expose(sa.lease_secret(&request.lease))
   other := secret.expose(sa.lease_secret(&request.extra))
   if request.command.operation == .OEmbed && len(primary) == len(other) &&
      crypto.compare_constant_time(transmute([]u8)primary, transmute([]u8)other) == 1 {return false}
  }
  return true
+}
+
+@(private)
+check_lease :: proc(request: ^Request, binding: ^sa.Binding, value: ^sa.Lease) -> bool {
+ env := request.env
+ return env.verify_lease == nil || env.verify_lease(env.user, binding, value)
 }
 
 @(private)
@@ -275,20 +318,39 @@ prepare :: proc(request: ^Request, state: ^writer.Prepared, pinned: ^soc.Checked
   token := view.selection.values[.Predecessor]
   id: soc.Intent_ID
   if !writer.decode_hex(id[:], token) {return false}
-  if request.env.prior != nil {
+  if command.operation == .Upload && command.reader_grant == "upload" && request.env.progress != nil {
+   progress, verified := inspect_progress(request, id, ref, request.tail_mode, allocator)
+   if !verified {return false}
+   previous, ok = progress.predecessor, true
+   request.tail, request.tail_file = id, ref
+   request.tail_proof, request.tail_metadata = progress.proof, progress.metadata
+  } else if request.env.prior != nil {
    previous, ok = request.env.prior(request.env.user, command, request.access, request.primary_generation, id)
   } else {
    previous, ok = reopen_prior(request, id, allocator)
   }
   if !ok {return false}
  }
+ caps := capabilities(request)
  input := writer.Input{
   view = view, access = request.access, credential = credential(request), file = ref,
   pinned = pinned if request.input != "" else nil, payload = bytes, predecessor = previous,
-  scopes = sa.binding_identity(&request.primary).scopes, features = capabilities(request).messaging,
+  scopes = sa.binding_identity(&request.primary).scopes, features = caps.messaging,
   preview = request.preview, primary_generation = request.primary_generation,
  }
  if !writer.prepare(state, input, allocator) {return false}
+ if state.required_features != (writer.Features{}) {
+  if caps.digest == {} {return false}
+  request.feature_required, request.feature = true, caps
+  operands := state.plan.operands
+  h: hash.Context
+  hash.init(&h, .SHA256)
+  ig.frame_text(&h, "noko.instagram.feature-operands.v1")
+  ig.frame(&h, operands[:])
+  ig.frame(&h, caps.digest[:])
+  state.plan.operands = ig.finish(&h)
+ }
+ if request.tail != {} {tail_seal(request, state, request.tail)}
  request.target = state.wire.target
  request.expected_wire = state.phases[0].wire
  return true
@@ -314,11 +376,16 @@ execute :: proc(env: ^Environment, command: spec.Command, preview, launch: soc.D
  }
  switch command.mode {
  case .Read:
-  if (command.operation == .OEmbed && !capabilities(&request).oembed) ||
-     !lease(&request) {return {code = 4}}
+  if command.operation == .OEmbed {
+   request.feature = capabilities(&request)
+   request.feature_required = true
+   if !request.feature.oembed {return {code = 4}}
+  }
+  if !lease(&request) {return {code = 4}}
   return read(&request, out, scratch)
  case .Verify:
-  if (command.operation == .Challenge && env.challenge == nil) || !lease(&request) {
+  if (command.operation == .Challenge && (preview != {} || launch != {} ||
+      (env.challenge == nil && env.private_challenge == nil))) || !lease(&request) {
    return {code = 4}
   }
   return verify(&request, out, scratch)
@@ -330,13 +397,17 @@ execute :: proc(env: ^Environment, command: spec.Command, preview, launch: soc.D
   if prepared {
    if command.mode == .Preview {
     yes, category := soc.issue(&request.effects, &state.plan)
-    if category == .Complete && save_times(&request.effects, yes) {
+    metadata_ok := true
+    if category == .Complete && command.operation == .Upload {
+     _, metadata_ok = write_upload_metadata(&request, &state, yes.id, true)
+    }
+    if category == .Complete && metadata_ok && save_times(&request.effects, yes) {
      n, good := render_preview(out, yes, &state)
      result = {code = 0 if good else 1, written = n}
     } else {result = {code = 1, outcome = {category = category}}}
    } else {
     yes, parsed := approval(&request.effects, command)
-    if parsed && lease(&request) {
+    if parsed && admit_apply(&request, &state, yes, scratch) && lease(&request) {
      state.wire.credential = credential(&request)
      status, outcome := soc.execute(&request.effects, &state.plan, yes, launch, nil, scratch)
      session := ""
@@ -363,6 +434,23 @@ execute :: proc(env: ^Environment, command: spec.Command, preview, launch: soc.D
 }
 
 @(private)
+admit_apply :: proc(request: ^Request, state: ^writer.Prepared, yes: soc.Approval,
+                    allocator: mem.Allocator) -> bool {
+ if request.command.operation != .Upload {return true}
+ if _, metadata := write_upload_metadata(request, state, yes.id, false); !metadata {return false}
+ if request.tail != {} {
+  if _, valid := soc.check_approval(&request.effects, &state.plan, yes, request.launch, true); valid {
+   if _, sealed := inspect_progress(request, request.tail, request.tail_file, .Seal, allocator); !sealed {return false}
+  }
+  // An invalid or already consumed approval cannot create a sealed record.
+  // Shared execution still checks the exact ID, confirmation and launch.
+  request.tail_mode = .Sealed
+ }
+ request.upload_state, request.upload_intent = state, yes.id
+ return true
+}
+
+@(private)
 read :: proc(request: ^Request, out: []u8, allocator: mem.Allocator) -> Result {
  view, ok := request.command.operands.(spec.Read)
  if !ok {return {code = 4}}
@@ -385,8 +473,14 @@ verify :: proc(request: ^Request, out: []u8, allocator: mem.Allocator) -> Result
  view, ok := request.command.operands.(spec.Verify)
  if !ok {return {code = 2}}
  if view.id == .Challenge {
-  if request.env.challenge == nil {return {code = 4}}
-  value, supplied, available := request.env.challenge(request.env.user, &request.primary)
+  value: string
+  supplied: secret.Secret
+  available: bool
+  if request.env.private_challenge != nil {
+   value, supplied, available = request.env.private_challenge(request.env.user, request.command, &request.primary)
+  } else if request.env.challenge != nil {
+   value, supplied, available = request.env.challenge(request.env.user, &request.primary)
+  }
   defer secret.destroy(&supplied)
   if !available {return {code = 4}}
   checked, granted := verifier.challenge(request.command.challenge_mode, value, sa.lease_secret(&request.lease), supplied)
@@ -454,6 +548,16 @@ bind_impl :: proc(env: ^Environment, command: spec.Command, preview: soc.Digest,
  pinned: soc.Checked_File
  state: writer.Prepared
  valid := prepare(&request, &state, &pinned, scratch)
+ if !valid && !fresh && command.operation == .Upload && command.reader_grant == "upload" && env.progress != nil {
+  if !soc.file_close(&pinned) {return {}, false}
+  state = {}
+  request.tail, request.tail_proof, request.tail_metadata = {}, {}, {}
+  request.tail_mode = .Recovery
+  valid = prepare(&request, &state, &pinned, scratch)
+ }
+ if valid && command.operation == .Upload {
+  _, valid = write_upload_metadata(&request, &state, yes.id, false)
+ }
  launch: soc.Digest
  if valid {
   h: hash.Context
@@ -469,10 +573,20 @@ bind_impl :: proc(env: ^Environment, command: spec.Command, preview: soc.Digest,
   ig.frame(&h, yes.confirm[:])
   launch = ig.finish(&h)
   if !physical_launch {request.launch = launch}
-  _, valid = soc.check_approval(&request.effects, &state.plan, yes, request.launch, true)
+  valid = false
+  if request.tail_mode != .Recovery {
+   _, valid = soc.check_approval(&request.effects, &state.plan, yes, request.launch, true)
+  }
   if !valid && !fresh {
-   if physical_launch {request.launch = soc.workflow_consumed_launch(&request.effects, &state.plan, yes)}
-   _, valid = soc.check_approval(&request.effects, &state.plan, yes, request.launch, false)
+   recovery := true
+   if request.tail != {} && request.tail_mode != .Recovery {
+    _, recovery = inspect_progress(&request, request.tail, request.tail_file, .Recovery, scratch)
+    request.tail_mode = .Recovery
+   }
+   if recovery {
+    if physical_launch {request.launch = soc.workflow_consumed_launch(&request.effects, &state.plan, yes)}
+    _, valid = soc.check_approval(&request.effects, &state.plan, yes, request.launch, false)
+   }
   }
  }
  closed := soc.file_close(&pinned)

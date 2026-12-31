@@ -66,3 +66,21 @@ frame_binding :: proc(h: ^hash.Context, binding: auth.Policy_Binding) {
  frame_text(h, binding.subject)
  frame_text(h, binding.policy)
 }
+
+binding_digest :: proc(binding: auth.Policy_Binding) -> soc.Digest {
+ if binding == {} {return {}}
+ h: hash.Context
+ hash.init(&h, .SHA256)
+ frame_text(&h, "noko.instagram.binding.v1")
+ frame_binding(&h, binding)
+ return finish(&h)
+}
+
+login_text :: proc(login: spec.Login) -> string {
+ switch login {
+ case .Facebook: return "facebook"
+ case .Instagram: return "instagram"
+ case .Invalid: return ""
+ }
+ return ""
+}

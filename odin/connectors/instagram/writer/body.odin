@@ -8,7 +8,7 @@ import soc "../../soceffects"
 
 // Re-encode the validated operation schema into the caller’s arena.
 body :: proc(view: spec.Write, payload: []u8, scopes: string, features: Features,
-             allocator: mem.Allocator) -> ([]u8, string, bool) {
+             allocator: mem.Allocator, required: ^Features = nil) -> ([]u8, string, bool) {
  if spec.validate(view.id, view) != .Ok || len(payload) > spec.JSON_LIMIT {return nil, "", false}
  if view.id == .Delete || view.id == .Unsubscribe {
   return nil, "", len(payload) == 0
@@ -48,6 +48,11 @@ body :: proc(view: spec.Write, payload: []u8, scopes: string, features: Features
   }
  case .Send:
   if !send_valid(root, view, scopes, features) {return nil, "", false}
+  if required != nil {
+   message, _ := member(root, "message")
+   attachment, _ := member(message, "attachment")
+   required^ = {human_agent = has(root, "tag"), owned_messaging_media = str(attachment, "type") == "MEDIA_SHARE"}
+  }
   sorted_json(&out, root, allocator)
   return out.bytes[:out.used], "application/json", !out.failed
  case .Shopping_Tags: field, wire_field = "tags", "updated_tags"

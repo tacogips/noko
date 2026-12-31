@@ -47,6 +47,7 @@ Prepared :: struct {
  target: [soc.MAX_TARGET]u8,
  offset, length: [32]u8,
  resumable: bool,
+ required_features: Features,
  generation: soc.Digest,
  session: [4096]u8,
  session_len: int,
@@ -99,7 +100,7 @@ prepare :: proc(state: ^Prepared, input: Input, allocator: mem.Allocator) -> boo
   state.wire.correlation = s[.Creation_Id]
  } else {
   ig.graph_path(&dest, row, view.selection)
-  bytes, content_type, ok := body(view, input.payload, input.scopes, input.features, allocator)
+  bytes, content_type, ok := body(view, input.payload, input.scopes, input.features, allocator, &state.required_features)
   if !ok {return false}
   state.wire.body = bytes
   if content_type != "" {state.fields[0] = {"Content-Type", content_type}; state.wire.headers = state.fields[:1]}

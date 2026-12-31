@@ -1,5 +1,6 @@
 package main
 
+import "core:crypto/ed25519"
 import "core:mem"
 import "core:strings"
 import registry "../../connectors/registry"
@@ -25,9 +26,17 @@ instagram_open_host: Instagram_Open_Host = instagram_local_open
 instagram_close_host: Instagram_Close_Host = instagram_local_close
 
 @(private)
+INSTAGRAM_AUTH_HELP :: `noko connector instagram auth login --account ALIAS --role ROLE
+noko connector instagram auth status --account ALIAS --role ROLE
+noko connector instagram auth logout --account ALIAS --role ROLE
+Roles: facebook:reader, facebook:writer, reader, writer, oembed, webhook.
+Login imports the independently attested credential from the private Instagram directory.
+`
+
+@(private)
 instagram_family_help :: proc(args: []string) -> (int, bool) {
  if len(args) < 3 || args[0] != "instagram" {return 0, false}
- if args[1] == "auth" {return help_write(sa.Auth_Help), true}
+ if args[1] == "auth" {return help_write(INSTAGRAM_AUTH_HELP), true}
  if args[1] == "config" {return help_write("noko connector instagram config validate [--account ALIAS --role ROLE]\n"), true}
  if args[1] == "doctor" {return help_write("noko connector instagram doctor --offline\n"), true}
  return 2, true
@@ -40,9 +49,9 @@ instagram_family_run :: proc(args: []string) -> (int, bool) {
  if args[1] == "auth" {
   command, parsed := sa.parse_auth(.Instagram, args[2:])
   if !parsed {return 2, true}
-  if command.verb == .Help {return help_write(sa.Auth_Help), true}
+  if command.verb == .Help {return help_write(INSTAGRAM_AUTH_HELP), true}
   env: host.Environment
-  if !instagram_open(&env, nil, false, context.allocator) {return instagram_unavailable(), true}
+  if !instagram_local_open_auth(command, &env, context.allocator) {return instagram_unavailable(), true}
   buffer: [128]u8
   code, n := sa.run_auth(env.auth_env, .Instagram, args[2:], buffer[:], env.private_login, env.user)
   if !instagram_close_host(&env) {return instagram_unavailable(), true}
@@ -67,6 +76,14 @@ instagram_family_run :: proc(args: []string) -> (int, bool) {
  case .Config, .Doctor:
   if !instagram_local_catalog_valid() {
    return service_error("noko: instagram: local catalog validation failed\n", 1), true
+  }
+  if command.mode == .Doctor {
+   env: host.Environment
+   if !instagram_open(&env, nil, true, context.allocator) {return instagram_unavailable(), true}
+   healthy := instagram_local_diagnose((^Instagram_Local)(env.user))
+   closed := instagram_close_host(&env)
+   if !healthy || !closed {return instagram_unavailable(), true}
+   return help_write("{\"valid\":true,\"check\":\"private host and trust pins\"}\n"), true
   }
   return help_write("{\"valid\":true,\"check\":\"local operation catalog\"}\n"), true
  case .Snapshot: return instagram_snapshot_preview(&command), true
@@ -119,6 +136,17 @@ instagram_local_catalog_valid :: proc() -> bool {
   if split != nil || len(args) <= 3 {return false}
   command, parsed := ig.parse(args[3:])
   if !parsed || command.operation != row.id {return false}
+ }
+ return true
+}
+
+@(private)
+instagram_local_diagnose :: proc(h: ^Instagram_Local) -> bool {
+ if !instagram_local_live(h) {return false}
+ for kind in Instagram_Pin {
+  key: [32]u8
+  public: ed25519.Public_Key
+  if !h.read_pin(h, kind, &key) || !ed25519.public_key_set_bytes(&public, key[:]) {return false}
  }
  return true
 }

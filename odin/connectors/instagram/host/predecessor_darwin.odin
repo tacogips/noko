@@ -8,7 +8,7 @@ import sa "../../socialauth"
 import soc "../../soceffects"
 
 @(private)
-reopen_prior :: proc(request: ^Request, intent: soc.Intent_ID, allocator: mem.Allocator) -> (writer.Predecessor, bool) {
+prior_access :: proc(request: ^Request, allocator: mem.Allocator) -> (soc.Access, bool) {
  command := request.command
  // Standalone status proofs are exact grants on the original alias.
  if command.reader_account != command.account {return {}, false}
@@ -29,6 +29,17 @@ reopen_prior :: proc(request: ^Request, intent: soc.Intent_ID, allocator: mem.Al
  old.operation = u16(previous)
  old.generation = request.primary_generation
  old.rights = ig.digest("noko.instagram.predecessor-status.v1", command.reader_grant, command.reader_account, target)
+ return old, true
+}
+
+@(private)
+reopen_prior :: proc(request: ^Request, intent: soc.Intent_ID, allocator: mem.Allocator) -> (writer.Predecessor, bool) {
+ command := request.command
+ old, bound := prior_access(request, allocator)
+ if !bound {return {}, false}
+ previous := spec.ID(old.operation)
+ _, _, selected, _ := spec.parts(command.operands)
+ target := selected.values[.Target_Account]
  active := request.access
  request.access = old
  _, result := soc.status(&request.effects, old, intent, nil, allocator)
