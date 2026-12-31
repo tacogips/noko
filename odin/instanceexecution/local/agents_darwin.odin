@@ -48,7 +48,7 @@ launch_parse :: proc(rest: []string) -> (req: rh.Request, ok: bool) {
 
 // The backend spelling, grant route and effort rule of one profile. The ACP
 // Cursor profile is not the cursor-cli-agent driver, so it has no spelling.
-@(private = "file")
+@(private)
 instance_profile_route :: proc(id: ms.Profile_ID) -> (backend: string, route: fr.Grant_Route, kind: patch.Grant_Kind, ok: bool) {
 	switch id {
 	case .Claude: return "claude-code-agent", .Claude_Code, .Medium_Profile, true

@@ -8,6 +8,9 @@ import "core:mem"
 import aa "../../agentaccess"
 import app "../../appmodel"
 import fp "../../flowplan"
+import bridge "../../flowplan/local"
+import ph "../../planhost"
+import sg "../../stepgrant"
 import fr "../../flowrun"
 import x ".."
 import host "../../instancehost"
@@ -204,6 +207,7 @@ fit_review :: proc(target: ^Target, view: ^ins.Key_View, record: x.Record, req: 
 	if applied.agents > 0 {
 		if !granted || (req.has_grant && req.grant.model == "") {return "LaunchNotAuthorized"}
 		if problem := launch_fit(view.source, view.configuration, req, arena, every_profile = true); problem != "" {return problem}
+		if problem := engine_fit(view.source, record.selected, req); problem != "" {return problem}
 	}
 	grant, ok := grant_commitment(target.home, &target.binding, req, out)
 	if !ok {return "LaunchRefused: grant paths"}
@@ -215,6 +219,34 @@ fit_review :: proc(target: ^Target, view: ^ins.Key_View, record: x.Record, req: 
 	limits := rh.Request{max_steps = fr.MAX_BUDGET, deadline_ms = fr.DEFAULT_DEADLINE_MS} if !granted else req^
 	out.steps = min(out.steps, limits.max_steps)
 	out.deadline_ms = limits.deadline_ms
+	return ""
+}
+
+// Materialize the same durable plan consumed by the engine, with the
+// instance caller's empty input set and no filesystem or process effects.
+@(private)
+engine_fit :: proc(source: []u8, selected: x.Digests, req: ^rh.Request) -> string {
+	caps := ph.runtime_caps(true, {})
+	plan, diagnostic := ph.open_inputs(source, {}, caps, context.allocator)
+	defer fp.release(&plan)
+	if diagnostic.code != .None {return "DefinitionDenied"}
+	sum, ok := fp.summary(&plan)
+	if !ok || sum.revision != selected.revision || sum.instance != selected.instance {return "Corrupt"}
+	owner, reason := bridge.open_owner(&plan, caps, context.allocator)
+	if reason != .None {return "DefinitionDenied"}
+	defer bridge.release_owner(&owner)
+	durable := bridge.owner_plan(&owner)
+	rh.apply_access_rule(durable, rh.ACCESS_CREATE_RULE)
+	if fr.plan_versioned(durable) || sg.admit_run(rh.plan_needs(durable), rh.request_given(req, false)) != .Granted {
+		return "DefinitionDenied"
+	}
+	if req.has_grant && fr.grant_access_check(durable, &req.grant).refused {return "AccessUnsupported"}
+	if req.profile_mode {
+		for profile in req.profiles[:req.profile_count] {
+			_, route, _, mapped := instance_profile_route(profile.id)
+			if !mapped || fr.grant_access_check(durable, &fr.Grant{route = route}).refused {return "AccessUnsupported"}
+		}
+	}
 	return ""
 }
 
