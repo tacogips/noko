@@ -37,6 +37,7 @@ joined_watch_interruption_checks_the_real_pool_worker_and_retired_identity :: pr
 	defer os.remove_all(dir)
 	name := fmt.ctprintf("%s", dir)
 	path: [posix.PATH_MAX]u8
+	if !testing.expect(t, posix.chmod(name, transmute(posix.mode_t)u16(0o700)) == .OK) {return}
 	canonical := posix.realpath(name, raw_data(path[:]))
 	if !testing.expect(t, canonical != nil) {return}
 	root := string(canonical)

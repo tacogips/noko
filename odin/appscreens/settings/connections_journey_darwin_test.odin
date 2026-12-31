@@ -167,7 +167,7 @@ connection_test_finish_once :: proc(t: ^testing.T, port: u16, owner: au.Id, coun
 	request: [2048]u8
 	defer mem.zero_explicit(&request, size_of(request))
 	payload := fmt.bprintf(request[:],
-		`{"ceremonyID":"%s","credential":{"type":"public-key","id":"%s","rawId":"%s","response":{"clientDataJSON":"%s","authenticatorData":"%s","signature":"%s","userHandle":"%s"}}}`,
+		`{{"ceremonyID":"%s","credential":{{"type":"public-key","id":"%s","rawId":"%s","response":{{"clientDataJSON":"%s","authenticatorData":"%s","signature":"%s","userHandle":"%s"}}}}}}`,
 		ceremony, id_text, id_text, client_text, authenticator_text, signature_text, tag_text)
 	headers := fmt.bprintf(head[:], "%s%d\r\n\r\n%s", origin_header, len(payload), payload)
 	finished, delivered := connection_test_rest(port, "POST /api/v1/auth/login/finish", headers, reply[:])

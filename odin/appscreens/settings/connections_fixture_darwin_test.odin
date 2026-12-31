@@ -174,7 +174,7 @@ connection_test_peer_exchange :: proc(p: ^Connection_Test_Peer, socket: net.TCP_
 		} else {
 			if !strings.contains(head, "\r\nAuthorization: Bearer nk1_") ||
 			   !strings.contains(head, "\r\nX-Noko-Generation: ") {return}
-			reply = fmt.bprintf(payload[:], `{"data":{"sessionStatus":{"sessionId":"7","revision":"1","terminal":{"cause":"%s"}}}}`, p.cause)
+			reply = fmt.bprintf(payload[:], `{{"data":{{"sessionStatus":{{"sessionId":"7","revision":"1","terminal":{{"cause":"%s"}}}}}}}}`, p.cause)
 		}
 		held_until := time.tick_add(time.tick_now(), 6 * time.Second)
 		for intrinsics.atomic_load(&p.hold) && !intrinsics.atomic_load(&p.stopped) &&

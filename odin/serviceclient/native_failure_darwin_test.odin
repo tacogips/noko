@@ -59,12 +59,12 @@ native_script_reply :: proc(p: ^Native_Peer, head, body: string) -> (string, str
 	if strings.has_prefix(head, "POST /api/v1/auth/device/start ") {
 		intrinsics.atomic_add(&p.starts, 1)
 		if has_origin || has_cookie || body != "{}" {intrinsics.atomic_add(&p.violations, 1)}
-		return fmt.tprintf(`{"code":"ABCDEFGH","deviceID":"%s","deviceSecret":"%s","verificationURL":"http://127.0.0.1:%d/#/auth/device/%s"}`,
+		return fmt.tprintf(`{{"code":"ABCDEFGH","deviceID":"%s","deviceSecret":"%s","verificationURL":"http://127.0.0.1:%d/#/auth/device/%s"}}`,
 			SCRIPT_TOKEN, SCRIPT_TOKEN, p.port, SCRIPT_TOKEN), ""
 	}
 	if strings.has_prefix(head, "POST /api/v1/auth/device/poll ") {
 		intrinsics.atomic_add(&p.polls, 1)
-		shape := fmt.tprintf(`{"deviceID":"%s","deviceSecret":"%s"}`, SCRIPT_TOKEN, SCRIPT_TOKEN)
+		shape := fmt.tprintf(`{{"deviceID":"%s","deviceSecret":"%s"}}`, SCRIPT_TOKEN, SCRIPT_TOKEN)
 		if has_origin || has_cookie || body != shape {intrinsics.atomic_add(&p.violations, 1)}
 		if p.mode == .Lost_Poll {return "", ""}
 		if p.mode == .Changed_Delivery {
@@ -74,7 +74,7 @@ native_script_reply :: proc(p: ^Native_Peer, head, body: string) -> (string, str
 			if err != nil || os.rename(stage, target) != nil {intrinsics.atomic_add(&p.violations, 1)}
 		}
 		user := "ada" if p.mode == .Cut else "lin"
-		return fmt.tprintf(`{"status":"authorized","user":"%s","token":"%s"}`, user, SCRIPT_TOKEN), ""
+		return fmt.tprintf(`{{"status":"authorized","user":"%s","token":"%s"}}`, user, SCRIPT_TOKEN), ""
 	}
 	if strings.has_prefix(head, "POST /api/v1/auth/logout ") {
 		intrinsics.atomic_add(&p.logouts, 1)
