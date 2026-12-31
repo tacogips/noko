@@ -166,14 +166,15 @@ confirmation :: proc(value: string) -> string {
 	return value
 }
 
+// The projection borrows the grant strings and the caller's two formatting buffers.
 @(private)
-project_grant :: proc(g: rh.Native_Grant, buf: []byte) -> (out: Grant) {
+project_grant :: proc(g: rh.Native_Grant, operation, payment: []byte) -> (out: Grant) {
 	#partial switch typed in g.service {
 	case rh.Native_Wrike_Grant:
-		out = {arm = "Wrike", operation = qualified("wrike", wrike.get(typed.operation).name, buf), account = typed.account,
+		out = {arm = "Wrike", operation = qualified("wrike", wrike.get(typed.operation).name, operation), account = typed.account,
 			readerAccount = typed.reader_account, readerRight = typed.reader_grant, approvalId = approval_id(typed.apply), confirmation = confirmation(typed.confirm)}
 	case rh.Resend_Grant:
-		out = {arm = "Resend", operation = qualified("resend", resend.get(typed.operation).name, buf), account = typed.account,
+		out = {arm = "Resend", operation = qualified("resend", resend.get(typed.operation).name, operation), account = typed.account,
 			readerAccount = typed.state_account, readerRight = typed.state_grant, approvalId = approval_id(typed.apply), confirmation = confirmation(typed.confirm)}
 		out.readPath = typed.read_grant
 		switch typed.read_grant {
@@ -189,20 +190,43 @@ project_grant :: proc(g: rh.Native_Grant, buf: []byte) -> (out: Grant) {
 		if typed.reader_grant == ocr.OPERATION_GET {out.readerRight = "operations.get"}
 		if typed.paid {out.payment = "ocr-paid"}
 	case rh.Gmail_Action_Grant:
-		out = {arm = "Gmail_Action", operation = qualified("gmail", gmail.get(typed.operation).name, buf), account = typed.account,
+		out = {arm = "Gmail_Action", operation = qualified("gmail", gmail.get(typed.operation).name, operation), account = typed.account,
 			approvalId = approval_id(typed.apply), confirmation = confirmation(typed.confirm)}
-		if typed.allowance != .None {out.payment = fmt.bprintf(buf[len(out.operation)+1:], "%v", typed.allowance)}
+		if typed.allowance != .None {out.payment = fmt.bprintf(payment, "%v", typed.allowance)}
 	case:
 		if g.gmail != .Invalid {
 			return {arm = "Gmail", operation = fp.native_op_name(g.gmail), account = g.account,
 				approvalId = approval_id(g.apply), confirmation = confirmation(g.confirm)}
 		}
 		if g.connector != .Invalid {
-			return {arm = "Google_Service", operation = qualified("google-service", google.get(g.connector).suffix, buf), account = g.account}
+			return {arm = "Google_Service", operation = qualified("google-service", google.get(g.connector).suffix, operation), account = g.account}
 		}
 		out.arm = "None"
 	}
 	return
+}
+
+// Keep the complete projection in the driver through the row comparison.
+// The parsed request and typed grant may still borrow the probe's argv.
+@(private)
+observe_grant :: proc(c: Trace_Context, d: ^Driver, g: rh.Native_Grant) -> bool {
+	operation: [128]byte
+	payment: [32]byte
+	projected := project_grant(g, operation[:], payment[:])
+	remaining := d.grant_text[:]
+	for field in ([?]^string{&projected.arm, &projected.operation, &projected.account,
+		&projected.readerAccount, &projected.readerRight, &projected.readPath, &projected.storageAccount,
+		&projected.bucketRight, &projected.objectRight, &projected.listRight, &projected.payment,
+		&projected.approvalId, &projected.confirmation}) {
+		size := len(field^)
+		if size > len(remaining) {return failure(c, "observed.grant", "projection exceeds fixture storage")}
+		if size == 0 {continue}
+		copy(remaining[:size], field^)
+		field^ = string(remaining[:size])
+		remaining = remaining[size:]
+	}
+	d.state.observed.grant = projected
+	return true
 }
 
 @(private)
@@ -219,15 +243,16 @@ matches :: proc(g: ^rh.Native_Grant, op: fp.Native_Op, view: fp.Native_View) -> 
 }
 
 @(private)
-parse_probe :: proc(d: ^Driver, args: []string, verb: string) -> (rh.Request, rh.Native_Grant, bool) {
+// The returned request and grant borrow args. A grammar refusal is itself
+// an observation; false signals failure to record the observation.
+parse_probe :: proc(c: Trace_Context, d: ^Driver, args: []string, verb: string) -> (rh.Request, rh.Native_Grant, bool) {
 	req, kind := rh.parse_request(verb, args)
 	out := &d.state.observed
 	out.parseKind = fmt.bprintf(d.parse_kind[:], "%v", kind)
-	if kind != .Ok {return req, {}, false}
+	if kind != .Ok {return req, {}, true}
 	grant := typed_grant(req.native)
-	out.grant = project_grant(grant, d.grant_operation[:])
 	out.structural = "Matched" if matches(&grant, d.op, d.view) else "Mismatch"
-	return req, grant, true
+	return req, grant, observe_grant(c, d, grant)
 }
 
 @(private)
@@ -244,6 +269,6 @@ selector_probe :: proc(c: Trace_Context, d: ^Driver, input: Input) -> bool {
 	n := copy(args[:], []string{"--store", "/private/flowproof/unused", "--run-id", "1"})
 	count := selector_args(row, variant, &selector_buf, &tail)
 	n += copy(args[n:], tail[:count])
-	_, _, _ = parse_probe(d, args[:n], "resume")
-	return true
+	_, _, ok := parse_probe(c, d, args[:n], "resume")
+	return ok
 }

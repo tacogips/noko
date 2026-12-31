@@ -25,7 +25,7 @@ guard_probe :: proc(c: Trace_Context, d: ^Driver, input: Input) -> bool {
 	if parsed != .Ok {return failure(c, "observed.grant", "canonical guard grant refused: %v", parsed)}
 	grant := typed_grant(req.native)
 	if grant.service == nil {return failure(c, "observed.grant.arm", "canonical guard grant is empty")}
-	d.state.observed.grant = project_grant(grant, d.grant_operation[:])
+	if !observe_grant(c, d, grant) {return false}
 
 	start := time.tick_now()
 	cancel: rh.Native_Cancel

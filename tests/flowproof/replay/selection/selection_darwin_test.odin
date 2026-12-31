@@ -2,6 +2,7 @@
 package selection
 
 import "core:encoding/json"
+import "core:fmt"
 import "core:testing"
 import fp "../../../../odin/flowplan"
 
@@ -66,6 +67,47 @@ expect_selector :: proc(t: ^testing.T, c: Trace_Context, d: ^Driver, selector, v
 	out := d.state.observed
 	testing.expectf(t, out.parseKind == parse && out.structural == structural && out.workerEntries == 0,
 		"%v expected %s/%s, got %s/%s with %d workers", input, parse, structural, out.parseKind, out.structural, out.workerEntries)
+}
+
+@(test)
+selection_grant_survives_argv_reuse :: proc(t: ^testing.T) {
+	c := Trace_Context{"grant observation lifetime", 1, context.allocator}
+	d: Driver
+	defer fp.release(&d.plan)
+	select := Input{op = "select", saved = UPDATE, location = "native", coordinate = "saved", sequence = 2}
+	if !testing.expect(t, apply(c, &d, select)) {return}
+	for example in ([?]struct{path, projected, match: string}{
+		{INPUT_PATH, "input", "Matched"},
+		{OTHER_PATH, "other-input", "Mismatch"},
+		{"/private/flowproof/input.json.backup", "/private/flowproof/input.json.backup", "Mismatch"},
+	}) {
+		name, path, reader: [128]byte
+		args := [?]string{"--store", "/private/flowproof/unused", "--run-id", "1", "--authorize-launch",
+			"--connector-grant", fmt.bprintf(name[:], "%s@%s", UPDATE, "saved"),
+			"--connector-apply", APPROVAL, "--connector-confirm", CONFIRM,
+			"--connector-state-account", fmt.bprintf(reader[:], "%s", "reader"),
+			"--connector-state-grant", "emails.get", "--connector-read-grant", fmt.bprintf(path[:], "%s", example.path)}
+		_, _, ok := parse_probe(c, &d, args[:], "resume")
+		if !testing.expect(t, ok) {return}
+		// Reuse argv's actual backing bytes before reading the observation.
+		name, path, reader = {}, {}, {}
+		out := d.state.observed
+		testing.expect_value(t, out.parseKind, "Ok")
+		testing.expect_value(t, out.structural, example.match)
+		testing.expect_value(t, out.grant, Grant{arm = "Resend", operation = UPDATE, account = "saved",
+			readerAccount = "reader", readerRight = "emails.get", readPath = example.projected,
+			approvalId = "approved", confirmation = "approved"})
+	}
+	if !testing.expect(t, apply(c, &d, {op = "status", saved = UPDATE})) {return}
+	testing.expect_value(t, d.state.observed, empty_observation())
+	testing.expect_value(t, d.state.preview.sequence, 2)
+	testing.expect_value(t, d.pinned.snapshot.id, "saved")
+	testing.expect_value(t, d.state.lowered, Lowered{tag = "Resend", arm = "Resend_View", operation = UPDATE, account = "saved"})
+	if !testing.expect(t, apply(c, &d, {op = "selector", saved = UPDATE, selector = UPDATE, variant = "exact", sequence = 2})) {return}
+	testing.expect_value(t, d.state.observed.grant.account, "saved")
+	if !testing.expect(t, apply(c, &d, {op = "selector", saved = UPDATE, selector = UPDATE, variant = "wrong_reader_right", sequence = 2})) {return}
+	testing.expect_value(t, d.state.observed, Observation{parseKind = "Usage", grant = {arm = "None"}})
+	testing.expect_value(t, d.state.previousExact, true)
 }
 
 @(test)

@@ -60,7 +60,8 @@ Driver :: struct {
 	source: [2048]byte,
 	operation: [128]byte,
 	tag: [48]byte,
-	grant_operation: [160]byte,
+	grant_text: [2048]byte,
+	coordinate: [rh.CATALOG_TOKEN_MAX]byte,
 	parse_kind: [32]byte,
 	size: int,
 	op: fp.Native_Op,
@@ -145,6 +146,8 @@ view_row :: proc(view: fp.Native_View, buf: []byte) -> (arm, operation, account:
 
 @(private)
 select_saved :: proc(c: Trace_Context, d: ^Driver, input: Input) -> bool {
+	d.op, d.view, d.pinned = .Invalid, nil, {}
+	d.state.lowered, d.state.preview = {}, {}
 	fp.release(&d.plan)
 	source := saved_source(input.saved, REVIEWED_DIGEST, d.source[:])
 	d.size = len(source)
@@ -159,26 +162,25 @@ select_saved :: proc(c: Trace_Context, d: ^Driver, input: Input) -> bool {
 	step, found := fp.step(&d.plan, index)
 	if !found || step.role != .Ordinary {return failure(c, "lowered", "missing ordinary step %d", index)}
 	d.op, d.view, _ = fp.native(&d.plan, step.node)
-	// Save projected strings in the driver until the next selection.
+	// The projection borrows the driver and plan until the next selection.
 	arm, name, account := view_row(d.view, d.operation[:])
 	d.state.lowered = {fmt.bprintf(d.tag[:], "%v", d.op), arm, name, account}
 	if d.op == .Invalid {d.state.lowered.tag = "Invalid"}
 
-	token_buf: [96]byte
-	coord, parsed := rh.catalog_token_parse(fmt.bprintf(token_buf[:], "%s/%s/%d", AUTHORITY, input.coordinate, input.sequence))
-	if !parsed {return failure(c, "inp.coordinate", "invalid concrete catalog token")}
-	// The decoded coordinate ID borrows the token buffer, so rebind that ID to
-	// trace input storage before retaining any production preview.
-	coord.id = input.coordinate
+	coord, parsed := rh.catalog_token_parse(fmt.bprintf(d.coordinate[:], "%s/%s/%d", AUTHORITY, input.coordinate, input.sequence))
+	if !parsed || coord.id != input.coordinate || coord.sequence != i64(input.sequence) {
+		return failure(c, "inp.coordinate", "invalid concrete catalog token")
+	}
 	service, sop, sv, has_service := rh.native_service_preview(&d.plan, coord, index)
 	mail, mv, has_mail := rh.native_gmail_preview(&d.plan, coord, index)
 	project, has_google := rh.native_connector_preview(&d.plan, coord, index)
-	if has_service && (sop != d.op || type_of_view(sv) != arm) {return failure(c, "preview.service", "wrong typed view")}
+	if has_service && (sop != d.op || !service_view_equal(d.view, sv)) {return failure(c, "preview.service", "wrong typed view")}
 	if has_mail && !mail_equal(d.view, mv) {return failure(c, "preview.gmail", "wrong typed view")}
 	d.state.preview = {service = has_service, gmail = has_mail, google = has_google}
-	d.pinned = {}
-	for p in ([3]rh.Native_Connector_Preview{service, mail, project}) {
-		if p == {} {continue}
+	presence := [3]bool{has_service, has_mail, has_google}
+	for p, i in ([3]rh.Native_Connector_Preview{service, mail, project}) {
+		if presence[i] != (p != {}) {return failure(c, "preview", "inconsistent preview presence")}
+		if !presence[i] {continue}
 		if d.pinned != {} || p.snapshot != coord || p.step != step.id || p.source != sum.revision || p.instance != sum.instance {
 			return failure(c, "preview", "unexpected concrete preview %v", p)
 		}
@@ -187,6 +189,23 @@ select_saved :: proc(c: Trace_Context, d: ^Driver, input: Input) -> bool {
 			p.step, "saved-revision", "compiled-instance", int(p.snapshot.sequence)
 	}
 	return true
+}
+
+@(private)
+service_view_equal :: proc(want, got: fp.Native_View) -> bool {
+	#partial switch view in want {
+	case fp.Wrike_View: return typed_view_equal(view, got)
+	case fp.Resend_View: return typed_view_equal(view, got)
+	case fp.DocumentOCR_View: return typed_view_equal(view, got)
+	case fp.Gmail_Action_View: return typed_view_equal(view, got)
+	}
+	return false
+}
+
+@(private)
+typed_view_equal :: proc(want: $T, got: fp.Native_View) -> bool {
+	view, ok := got.(T)
+	return ok && view == want
 }
 
 @(private)
@@ -247,13 +266,6 @@ apply :: proc(c: Trace_Context, d: ^Driver, input: Input) -> bool {
 		return failure(c, "inp.op", "unexpected action %q", input.op)
 	}
 	return true
-}
-
-@(private)
-type_of_view :: proc(view: fp.Native_View) -> string {
-	buf: [128]byte
-	arm, _, _ := view_row(view, buf[:])
-	return arm
 }
 
 @(private)

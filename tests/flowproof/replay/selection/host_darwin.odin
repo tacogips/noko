@@ -35,7 +35,7 @@ Binding_Fixture :: struct {
 	op: fp.Native_Op,
 	allow_fresh_preparation: bool,
 	begins, releases, fresh_binds, accepted_binds, live_binds, workers: int,
-	dispatched: rh.Native_Connector_Dispatch,
+	dispatched: rh.Native_Connector_Dispatch, // preview is cleared before retention
 	worker_valid, grant_drift: bool,
 }
 
@@ -93,8 +93,8 @@ draft_binding :: proc(ctx: rawptr, view: fp.Gmail_View, _: rh.Native_Gmail_Bindi
                       id, confirm: string, fresh: bool) -> ([32]byte, bool) {
 	f := (^Binding_Fixture)(ctx)
 	return fixture_binding(f, pinned, fresh,
-		id == f.parsed_grant.apply && confirm == f.parsed_grant.confirm,
-		view.operation == f.op && input_hash_matches(f, view.mail_sha256) &&
+		view.account == f.parsed_grant.account && id == f.parsed_grant.apply && confirm == f.parsed_grant.confirm,
+		view.operation == f.op && view.account == f.approved_grant.account && input_hash_matches(f, view.mail_sha256) &&
 		id == f.approved_grant.apply && confirm == f.approved_grant.confirm)
 }
 
@@ -110,8 +110,8 @@ observe_worker :: proc(f: ^Binding_Fixture, dispatch: rh.Native_Connector_Dispat
 	sync.mutex_lock(&f.mu)
 	defer sync.mutex_unlock(&f.mu)
 	f.workers += 1
-	f.dispatched = dispatch
 	f.worker_valid = valid && dispatch.preview == f.approved && f.workers == 1 && f.releases == 1 && f.accepted_binds >= 2
+	f.dispatched = {policy = dispatch.policy, device = dispatch.device, inode = dispatch.inode, ticket = dispatch.ticket}
 	return f.worker_valid
 }
 
@@ -154,8 +154,8 @@ native_adapter :: proc(f: ^Binding_Fixture) -> rh.Native_Adapter {
 @(private)
 private_store :: proc(buf: ^[posix.PATH_MAX + 1]byte) -> string {
 	temp: [posix.PATH_MAX + 1]byte
-	path := os.get_env(temp[:len(temp)-1], "TMPDIR")
-	if !strings.has_prefix(path, "/") || len(path) >= len(temp) {return ""}
+	path, err := os.lookup_env(temp[:len(temp)-1], "TMPDIR")
+	if err != nil || !strings.has_prefix(path, "/") {return ""}
 	temp[len(path)] = 0
 	real := posix.realpath(cstring(raw_data(temp[:])), raw_data(buf[:]))
 	if real == nil {return ""}
@@ -213,9 +213,10 @@ host_in_store :: proc(c: Trace_Context, d: ^Driver, input: Input, store: string,
 	n := copy(args[:], []string{"--store", store, "--run-id", "1", "--catalog-snapshot", coord_token, "--deadline-ms", deadline})
 	count := selector_args(input.saved, variant, &name, &tail)
 	n += copy(args[n:], tail[:count])
-	req, parsed_grant, parsed := parse_probe(d, args[:n], "run")
+	req, parsed_grant, ok := parse_probe(c, d, args[:n], "run")
+	if !ok {return false}
 	out := &d.state.observed
-	if !parsed || out.structural != "Matched" {return true}
+	if out.parseKind != "Ok" || out.structural != "Matched" {return true}
 
 	baseline_name: [128]byte
 	baseline_tail: [48]string
@@ -302,7 +303,11 @@ check_receipt :: proc(c: Trace_Context, store: string, dispatched: rh.Native_Con
 			dispatched.ticket, out.view.receipts[1].ticket, out.view.identity.policy)
 	}
 	path: [posix.PATH_MAX + 1]byte
-	name := fmt.bprintf(path[:len(path)-1], "%s/h-0000000000000001", store)
+	suffix :: "/h-0000000000000001"
+	if len(store) > len(path) - len(suffix) - 1 {return failure(c, "receipt.inode", "fixture receipt path too long")}
+	size := copy(path[:], store)
+	size += copy(path[size:], suffix)
+	name := string(path[:size])
 	info: posix.stat_t
 	if posix.stat(cstring(raw_data(path[:])), &info) != .OK ||
 	   dispatched.inode != u64(info.st_ino) || dispatched.device != u64(info.st_dev) {
