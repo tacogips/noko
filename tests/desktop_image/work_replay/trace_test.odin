@@ -180,39 +180,41 @@ work_trace_exact_corpus_caps :: proc(t: ^testing.T) {
 		defer delete(storage, allocator)
 
 		pos := copy(storage, TRACE_TEST_ENVELOPE + INIT_ROW_JSON + "," + BAD_BIND_ROW_JSON)
-		for index in 2..=budget.rows {
-			if index == budget.rows {
-				copy(storage[pos:], "]}")
-				compact_size := pos + 2
-				// Preserve the exact row cap and pad with legal whitespace to
-				// the exact byte cap, then go one byte beyond it.
-				boundary := storage[:budget.bytes]
-				for &byte in storage[compact_size:] do byte = '\n'
-				entry := pinned_trace_test_entry(boundary, u64(budget.rows))
-				testing.expect_value(t, validate_trace(boundary, entry, budget.corpus), dd.Error.None)
-				above_bytes := pinned_trace_test_entry(storage, entry.rows)
-				testing.expect_value(t, validate_trace(storage, above_bytes, budget.corpus), dd.Error.Bounds)
-				testing.expect_value(t, validate_trace(boundary, above_bytes, budget.corpus), dd.Error.Bounds)
-				above_rows := entry
-				above_rows.rows += 1
-				testing.expect_value(t, validate_trace(boundary, above_rows, budget.corpus), dd.Error.Bounds)
-			}
-			storage[pos] = ','
-			pos += 1
+		for index in 2..<budget.rows {
 			index_text: [8]u8
 			ordinal := fmt.bprintf(index_text[:], "%d", index)
 			row_storage: [512]u8
-			row := fmt.bprintf(row_storage[:], ROW_FORMAT, ordinal, STOPPED_PRODUCE_JSON,
-				"inspect", BIGINT_ZERO_JSON, STOPPED_PRODUCE_JSON, BIGINT_ONE_JSON, BIGINT_ZERO_JSON)
-			if !testing.expect(t, len(row) + 2 <= budget.bytes - pos) do return
+			row := fmt.bprintf(row_storage[:], "," + ROW_FORMAT, ordinal, STOPPED_PRODUCE_JSON,
+				"pre", BIGINT_ZERO_JSON, STOPPED_PRODUCE_JSON, `{"#bigint":"2"}`, BIGINT_ZERO_JSON)
+			if !testing.expect(t, len(row) + len("]}") <= budget.bytes - pos) do return
 			pos += copy(storage[pos:], row)
 		}
-		pos += copy(storage[pos:], "]}")
-		extra_row := storage[:pos]
-		entry := pinned_trace_test_entry(extra_row, u64(budget.rows))
+
+		compact_size := pos + copy(storage[pos:], "]}")
+		// Pad only outside the complete envelope, leaving the exact row count.
+		for &byte in storage[compact_size:] do byte = ' '
+		boundary := storage[:budget.bytes]
+		entry := pinned_trace_test_entry(boundary, u64(budget.rows))
+		testing.expect_value(t, validate_trace(boundary, entry, budget.corpus), dd.Error.None)
+
+		above_bytes := pinned_trace_test_entry(storage, entry.rows)
+		testing.expect_value(t, validate_trace(storage, above_bytes, budget.corpus), dd.Error.Bounds)
+		testing.expect_value(t, validate_trace(storage, entry, budget.corpus), dd.Error.Bounds)
+		testing.expect_value(t, validate_trace(boundary, above_bytes, budget.corpus), dd.Error.Bounds)
+		above_rows := entry
+		above_rows.rows += 1
+		testing.expect_value(t, validate_trace(boundary, above_rows, budget.corpus), dd.Error.Bounds)
+
+		// A full extra row would exceed the directed byte cap. Use an empty
+		// object to exercise the array count before allocation or row decoding.
+		extra_suffix :: ",{}]}"
+		if !testing.expect(t, len(extra_suffix) <= budget.bytes - pos) do return
+		extra_size := pos + copy(storage[pos:], extra_suffix)
+		extra_row := storage[:extra_size]
+		extra_entry := pinned_trace_test_entry(extra_row, entry.rows)
 		backing := context.allocator
 		context.allocator = mem.nil_allocator()
-		over_count := validate_trace(extra_row, entry, budget.corpus)
+		over_count := validate_trace(extra_row, extra_entry, budget.corpus)
 		context.allocator = backing
 		testing.expect_value(t, over_count, dd.Error.Bounds)
 	}
