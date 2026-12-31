@@ -375,6 +375,42 @@ timeout_keeps_the_live_owner :: proc(t: ^testing.T) {
 	}
 }
 
+when #config(NOKO_MANAGED_LAUNCH_TESTS, false) {
+	@(test)
+	managed_app_timeout_keeps_launch_custody :: proc(t: ^testing.T) {
+		folder, made := private_home(t)
+		if !made {return}
+		pair: [2]posix.FD
+		if !testing.expect(t, posix.socketpair(.UNIX, .STREAM, posix.Protocol(0), &pair) == .OK) do return
+		defer testing.expect(t, posix.close(pair[1]) == .OK)
+		host, allocated := new(Generation_Host)
+		if !testing.expect(t, allocated == nil && host != nil) {
+			testing.expect(t, posix.close(pair[0]) == .OK)
+			return
+		}
+		host.allocator = context.allocator
+		host.nodes, host.home = {pair[0], -1, -1, -1, -1}, -1
+		defer testing.expect(t, generation_close(&host))
+
+		watch(-1)
+		f: Fixture
+		// lifetime: settle releases and joins the held worker before closing the
+		// generation host or unwinding the service data.
+		held: Held_Service
+		signal: appservice.Signal
+		defer settle(t, &f)
+		if !prepare(t, &f, folder) || !start(t, &f, &held, &signal) {return}
+		if !testing.expect(t, entered(&f, LIMIT)) do return
+		exit, said := leave(f.s, nil, nil, f.home, 0, 20)
+		if !testing.expect_value(t, said, NOT_STOPPED) {
+			consumed(&f)
+			return
+		}
+		testing.expect_value(t, settle_generation(&host, .None, exit, said == NOT_STOPPED), 1)
+		testing.expect(t, host != nil && is_open(pair[0]))
+	}
+}
+
 // The negative control of settle. It does nothing in a normal run: verify:
 // app-shell runs it alone with NOKO_APP_STUCK set and requires the held marker,
 // then the report, exit 1 and no line from the deferred cleanup.

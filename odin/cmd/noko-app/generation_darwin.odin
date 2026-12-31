@@ -4,6 +4,7 @@ package main
 import "core:mem"
 import "core:sync"
 import px "core:sys/posix"
+import service "../../appservice"
 import jobs "../../desktopjobs"
 
 GENERATION_WORKSPACE :: px.FD(3)
@@ -22,6 +23,7 @@ Generation_Terminal :: enum {None, Joined, Attached}
 Generation_Host :: struct {
 	mutex: sync.Mutex,
 	guard: jobs.Generation_Guard,
+	profile_owner: ^service.Desktop_Owner, // lifetime: the elected app holds it through shell exit and physical join
 	allocator: mem.Allocator,
 	wire: Generation_Launch_Frame,
 	run_path: Generation_Path,
@@ -201,6 +203,12 @@ generation_fence :: proc(h: ^Generation_Host) {
 // and released the profile owner cleanly. Attached follows an actual Attached
 // election. A false result requires a failure exit. The caller closes next.
 generation_finish :: proc(h: ^Generation_Host, kind: Generation_Terminal) -> bool {
+	return generation_finish_on(h, kind, generation_full_locked, GENERATION_CHANNEL)
+}
+
+@(private)
+generation_finish_on :: proc(h: ^Generation_Host, kind: Generation_Terminal,
+	observe: proc(^Generation_Host, bool) -> (jobs.Generation_Observation, bool), channel: px.FD) -> bool {
 	if h == nil {return false}
 	sync.mutex_lock(&h.mutex)
 	defer sync.mutex_unlock(&h.mutex)
@@ -217,12 +225,12 @@ generation_finish :: proc(h: ^Generation_Host, kind: Generation_Terminal) -> boo
 	if now == 0 {return false}
 	deadline := now + GENERATION_STOP_NS
 	h.stop_deadline = min(deadline, h.stop_deadline) if h.stop_deadline != 0 else deadline
-	observed, ok := generation_full_locked(h, true)
-	if !ok || !generation_complete_stop(h) {generation_fence(h); return false}
+	observed, ok := observe(h, true)
+	if !ok || !generation_complete_stop(h, channel) {generation_fence(h); return false}
 	if kind == .Joined && jobs.generation_join(&h.guard, view.session, .Clean, &observed).decision != .Joined {return false}
 	h.terminal = true
-	sent := generation_send_record(h, .Joined if kind == .Joined else .Attached, h.binding[:], h.stop_deadline)
-	clean := sent && generation_complete_stop(h)
+	sent := generation_send_record(h, .Joined if kind == .Joined else .Attached, h.binding[:], h.stop_deadline, channel)
+	clean := sent && generation_complete_stop(h, channel)
 	if !clean {generation_fence(h)}
 	return clean
 }

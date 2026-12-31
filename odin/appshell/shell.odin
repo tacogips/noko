@@ -71,6 +71,9 @@ Shell :: struct {
 	active:        int,
 	win:           ^window.Window, // lifetime: set by on_init, cleared by on_close
 	owner:          ^appservice.Desktop_Owner, // lifetime: host owns through shutdown
+	continue_run:   proc(user: rawptr) -> bool,
+	continue_user:  rawptr,
+	stopping:       bool,
 	selection:      appmodel.Desktop_Stamp,
 	passkey_ticket: u64, // owned by the active screen, main thread only
 	painter:       paint.Painter,
@@ -433,8 +436,31 @@ menu_choose :: proc(sh: ^Shell, id: u64) {
 	}
 }
 
-// Runs the status item and the window until the person quits.
+// Bind before shell_run. The host retains user through the last resident turn.
+shell_bind_stop :: proc(sh: ^Shell, user: rawptr, keep_running: proc(user: rawptr) -> bool) {
+	sh.continue_user, sh.continue_run = user, keep_running
+}
+
+@(private)
+shell_must_stop :: proc(sh: ^Shell) -> bool {
+	if sh.continue_run == nil {return false}
+	if sh.stopping {return true}
+	if sh.continue_run(sh.continue_user) {return false}
+	shell_stop(sh)
+	return true
+}
+
+@(private)
+shell_stop :: proc(sh: ^Shell) {
+	sh.stopping = true
+	sh.intents = {}
+	appservice.desktop_owner_stop(sh.owner)
+	hide_passkey(sh)
+}
+
+// Runs the status item and the window until quit or external stop.
 shell_run :: proc(sh: ^Shell) -> window.Result {
+	if shell_must_stop(sh) {return {}}
 	sh.intents.open = true
 	sh.desk_failure = {}
 	menu_build(sh, &sh.candidate)
@@ -514,6 +540,7 @@ shell_turn :: proc(event: window.Resident_Event, user: rawptr) -> window.Residen
 		sh.pressed = ui.NO_ID
 		appmodel.hub_set_visible(sh.model.hub, false)
 	} else {
+		if shell_must_stop(sh) {return {action = .Quit}}
 		wait := 500
 		switch phase {
 		case .Idle: wait = 500
@@ -530,6 +557,7 @@ shell_turn :: proc(event: window.Resident_Event, user: rawptr) -> window.Residen
 			sh.intents.quit = true
 		}
 	}
+	if shell_must_stop(sh) {return {action = .Quit}}
 	_ = shell_selection(sh)
 	if sh.attached {
 		for _ in 0 ..< MAX_MENU_EVENTS {
@@ -582,8 +610,7 @@ shell_turn :: proc(event: window.Resident_Event, user: rawptr) -> window.Residen
 		hide_passkey(sh)
 		return {action = .Close}
 	case .Quit:
-		appservice.desktop_owner_stop(sh.owner)
-		hide_passkey(sh)
+		shell_stop(sh)
 		return {action = .Quit}
 	}
 	return {action = .Wait}

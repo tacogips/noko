@@ -190,12 +190,12 @@ generation_read_record :: proc(h: ^Generation_Host, kind: Generation_Message,
 	return true
 }
 
-generation_send_record :: proc(h: ^Generation_Host, kind: Generation_Message, payload: []u8, deadline: u64) -> bool {
+generation_send_record :: proc(h: ^Generation_Host, kind: Generation_Message, payload: []u8, deadline: u64, fd := GENERATION_CHANNEL) -> bool {
 	if len(payload) > GENERATION_MAX - GENERATION_HEADER {return false}
 	record: [GENERATION_MAX]u8
 	bytes := record[:GENERATION_HEADER+len(payload)]
 	return generation_pack_record(kind, payload, bytes) &&
-		generation_transfer(h, GENERATION_CHANNEL, bytes, deadline, true)
+		generation_transfer(h, fd, bytes, deadline, true)
 }
 
 generation_channel_idle :: proc(fd := GENERATION_CHANNEL) -> bool {
@@ -240,14 +240,14 @@ generation_receive_control :: proc(h: ^Generation_Host, fd := GENERATION_CHANNEL
 
 // When terminal shutdown encounters a partial Stop, finish decoding it
 // within the same grace. No additional time is granted for a short read.
-generation_complete_stop :: proc(h: ^Generation_Host) -> bool {
+generation_complete_stop :: proc(h: ^Generation_Host, fd := GENERATION_CHANNEL) -> bool {
 	for {
-		if !generation_receive_control(h) {return false}
+		if !generation_receive_control(h, fd) {return false}
 		if h.control != .Stop || h.stop_received {return true}
 		now := generation_now(h)
 		if now == 0 || now >= h.stop_deadline {return false}
 		ms := (min(h.stop_deadline - now, u64(100_000_000)) + 999_999) / 1_000_000
-		event := px.pollfd{fd = GENERATION_CHANNEL, events = {.IN}}
+		event := px.pollfd{fd = fd, events = {.IN}}
 		ready := px.poll(&event, 1, i32(ms))
 		if ready < 0 && px.errno() == .EINTR {continue}
 		if ready < 0 || event.revents & {.ERR, .NVAL, .HUP} != {} {return false}
