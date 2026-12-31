@@ -73,7 +73,7 @@ native_authoring_publication_cuts_and_stale_edits :: proc(t: ^testing.T) {
 	f.answer, f.reply = `{"id":"new"}`, true
 	d := author_poll(&s)
 	testing.expect_value(t, d.state, we.Draft_State.Rejected)
-	doc := doc_of("new", "s", GOOD_NODE)
+	doc := `{"format":"noko-local-v1","id":"new","entryStepId":"s","nodes":[{"id":"n","kind":"literal","text":"hi"}],"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}`
 	testing.expect_value(t, author_edit(&s, {}, doc), we.Status.Conflict)
 	testing.expect_value(t, author_edit(&s, d.revision, doc), we.Status.Ok)
 	ready := author_view(&s)
