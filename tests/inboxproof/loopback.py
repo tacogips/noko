@@ -267,12 +267,14 @@ def main(command, replay_mode=False):
             finally:
                 stop.set()
                 worker.join()
-            for error in errors:
-                print(f"inboxproof relay fixture: {error!r}", file=sys.stderr)
+            if errors:
+                for error in errors:
+                    print(f"inboxproof relay fixture: {error!r}", file=sys.stderr)
+                return 2
             if result.returncode:
                 return result.returncode
             expected_connections = bool(connections) if replay_mode else connections == Counter({name: 1 for name in ROOM})
-            if errors or not expected_connections:
+            if not expected_connections:
                 print(f"inboxproof relay fixture: unexpected connection totals {connections}", file=sys.stderr)
                 return 1
     return 0
