@@ -42,6 +42,15 @@ def new_dir(path):
     return path
 
 
+def identity(*fields):
+    digest = hashlib.sha256()
+    for field in fields:
+        data = field.encode("utf-8")
+        digest.update(len(data).to_bytes(8, "big"))
+        digest.update(data)
+    return digest.hexdigest()
+
+
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
