@@ -199,6 +199,78 @@ replay. This does not prove arbitrary byte strings. If the algorithm changes,
 first state and prove decode(encode(valid record)) = record and encoded size
 within its format cap for that change, then compare native vectors.
 
+### Phase 1 · Physical observations and historical regressions
+
+The amendments follow [the reviewed deskproof repair](deskproof-repair.md).
+The default `init` and the original directed names retain the abstract
+obligations. Also check `safe` and definedness from `physicalInit` in each
+amended model and from `physicalSerialInit` in handoff. Use the same `step`,
+full searches and simulation bounds. Check the original negative predicates
+and handoff mutants using their original initial relation. Keep the original
+witnesses in the directed inventory.
+
+| Model | Original | Added | Distinct physical observation |
+| --- | ---: | ---: | --- |
+| owner | 23 | 14 | Effective READY versus named READY bytes, OPEN versus PROCESS, accepted versus in-flight ack, and client wait versus final refusal |
+| overlap | 7 | 4 | Historical query, policy on the live cohort, and the locked writer's result with its frozen binding, selection, next and ordered cohort |
+| handoff | 35 | 10 | Registry serial versus hub ticket, enqueue versus slot turn, pre-send versus queued/flushed/received, and child failure versus parent stop |
+| approval | 30 | 9 | Wire validation versus lock-local decision, outer versus installer lease, separate sampled authorization cuts, attempted nonce versus publication |
+| custody | 16 | 9 | Sealed v3 apply versus converted Status, legacy absence versus live metadata, decoder rejection versus physical read bound, and inverse move versus committed removal |
+
+Keep the old challenge replay with accepted work outstanding. In the
+composed owner poll transfer accepted into an ack and drain it before OPEN
+rename. Selection can invalidate READY authority with the old named record
+still present. Keep the old submitted image until claim. Retain exact and
+wrong nonce reads, and inspect the owner chain and expiry on the live
+native observation. History exhaustion in the finite model and lock
+contention have separate outcomes.
+
+The same overlap prefix can have live policy Busy and writer Stale.
+A changed selection can also yield live policy Reserve and writer Stale
+with the same next session. The physical relation advances durable rows
+only on writer Reserve. Record fit, prepare, reserved and create separately.
+Check their native order, refusal bytes and peer state using the locked
+store. Keep the independent slot capacity control.
+
+The original handoff competitor can win after Prepared receipt in the
+abstract relation. The physical relation observes a winner before the key
+lock or competition blocked while the writer holds it. Keep settlement
+immutable even when an exact live stop returns Requested or a reaped
+ticket returns its terminal outcome. Check handoff, approval and custody
+`dispatched` on each transition, including repeated real actions and
+terminal stutter with a retained event.
+
+Launcher ticket validation uses the ordered argument byte vector and an
+independent digest class. Keep wire refusal before installer acquisition
+distinct from a grant denial under a lease. A competing open description
+can observe Busy while the holder retains custody. Compare snapshot,
+grant, pre-attempt, reply and first effect samples in order. Keep a
+side-effect-free clock probe distinct from an authorization failure.
+A failed post-reply sample aborts before mutation with the nonce spent.
+The command witness still independently checks authorized recovery with
+the nonempty current pin and read-only Complete.
+
+Use independent metadata observations for the control, state, root and
+eight members before accepting occupied legacy Status. A successful v3
+apply and a refused legacy Status may occur in one history. Keep an
+abstract positive-length zero-digest input for malformed stamps. Exercise
+the physical reader with real byte fixtures. A 4097-byte file reaches
+Bounds at the read boundary. The separately retained decoder obligation
+requires Record. Verify that a pending unlink follows committed retirement
+authority and that live absence does not erase the historical pin.
+
+The historical negative pairs live under `tests/deskproof/regressions/`.
+Each model directory stores an exact prefix and its last passing preimage
+as `.baseline` files. The receipt records the frozen probe and source
+identities, original complete trace and log digests, first field and step,
+exit codes, exact prefix digests and separate portable log digests.
+Portable logs replace absolute trace paths with basenames. The complete
+original ITFs remain in the coordinator archive. Baselines are inputs to
+historical reproduction only. They never enter positive trace discovery.
+Any routable positive fixture needs the approved same-history native
+adapter and complete typed inputs. A model witness or a historical
+expected difference leaves native correspondence open.
+
 ## Phase 2 · Only after coordinator acceptance
 
 Use `tests/deskproof/replay/` as an external Odin consumer. Follow
@@ -343,6 +415,12 @@ python3 -B scripts/migration/formal.py raven quint verify MODEL --invariant safe
 python3 -B scripts/migration/formal.py raven quint refute MODEL NAME
 python3 -B scripts/migration/formal.py raven quint refute MODEL safe --step MUTANT
 ```
+
+For the additional initial relations, append `--init physicalInit` (or
+`--init physicalSerialInit` for the handoff ceiling) to the Rust simulation
+and exhaustive verify commands. Use separate trace directories and evidence
+keys for each initial relation. Inspect native observations separately
+from these model verdicts.
 
 Before searches compare the exact witness filenames and 1000 random
 products to the expected inventory, requiring regular nonempty files as
