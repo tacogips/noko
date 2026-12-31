@@ -661,8 +661,13 @@ def reply_refusals():
     before = inventory(root)
     expect("live WAL", args, 1, err=journal)
     check(inventory(root) == before, "a live WAL was touched")
+    check(holder.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0, "fixture WAL checkpoint")
     holder.close()
+    check(not Path(f"{path}-wal").exists() and path.read_bytes()[18:20] == b"\x02\x02",
+          "closed checkpointed database must retain its WAL header")
+    before = inventory(root)
     expect_forms("after WAL checkpoint", "replies", root, [reply("one", "claimed", 2)])
+    check(inventory(root) == before, "reading a closed WAL database changed its inventory")
 
     # A writer that dies inside a spilled transaction leaves a hot journal.
     database(root, [row("o", "one", 1)])
@@ -677,7 +682,17 @@ def reply_refusals():
         "os._exit(0)\n"), str(path)], check=True, timeout=60, env=ENV)
     check(Path(f"{path}-journal").exists(), "hot journal fixture")
     refused("hot journal", journal)
-    Path(f"{path}-journal").unlink()
+    # A writable reopen must roll back the spill before a read can proceed.
+    # Deleting the journal here would bypass the production recovery cut.
+    recovery = sqlite3.connect(path, isolation_level=None)
+    try:
+        check(recovery.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",), "rollback mode")
+        check(recovery.execute("SELECT receipt FROM workflow_inbound_receipt_state").fetchall() == [("one",)],
+              "writable reopen did not roll back the spilled rows")
+    finally:
+        recovery.close()
+    check(not Path(f"{path}-journal").exists(), "recovered rollback journal remains")
+    expect_forms("after hot rollback recovery", "replies", root, [reply("one", "claimed", 1)])
 
     database(root, [row("o", "one", 1)])
     for suffix in ("-journal", "-shm", "-wal"):
