@@ -63,21 +63,20 @@ Install_Run :: struct {
 	attempted: bool,
 	uncertain: bit_set[dd.Slot],
 	cleanup_error: dd.Error,
-	transaction_hint: dd.ID,
+	transaction_hint, active_transaction: dd.ID,
+	recovery_start: dd.Recovery_Start,
 }
 
 @(private)
 install_fail :: proc(run: ^Install_Run, err: dd.Error, decision := dd.Decision.Recovery_Required) -> dd.Outcome {
 	out := dd.Outcome{decision = decision, primary = err, state = run.record.state,
 		publication = .Unchanged, transaction = run.record.journal.transaction, cleanup = run.cleanup_error}
-	if out.transaction == {} do out.transaction = run.record.preparing.transaction
 	if out.transaction == {} && run.attempted do out.transaction = run.transaction_hint
 	for slot in dd.Slot {
 		if run.snapshot.slots[slot] != {} do out.remaining += {slot}
 	}
-	if run.record.preparing != {} && run.record.preparing.candidate != {} do out.remaining += {.Candidate}
 	if run.attempted do out.remaining += run.uncertain
-	if run.attempted || run.record.journal != {} || run.record.preparing != {} ||
+	if run.attempted || run.record.journal != {} ||
 	   decision == .Recovery_Required {
 		out.publication = .Recovery_Required
 	}
@@ -204,14 +203,12 @@ install_locked :: proc(run: ^Install_Run, request: dd.Request, grant: ^dd.Grant)
 		if request.verb == .Install && run.record.state.current != {} && run.record.journal == {} {
 			run.snapshot.profile_compatible = adapter.profile_compatible(adapter.user, run.record.state.current, request.bundle)
 		}
-		if request.verb == .Recover && request.review != {} &&
-		   run.record.recovered_transaction == request.transaction && run.record.recovered_review == request.review &&
-		   run.record.state == request.expect && run.record.journal == {} && run.record.preparing == {} {
+		if request.verb == .Status {
+			if run.record.journal != {} do return {}, install_fail(run, .Recovery_Required)
 			out := install_fail(run, .None, .Allow)
-			out.publication = .Unchanged
-			out.transaction = request.transaction
-			if request.transaction == run.record.receipt_transaction do out.publication = .Committed
-			return {change = {effect = .Complete}, transaction = request.transaction}, out
+			out.transaction = run.record.receipt_transaction
+			if out.transaction != {} do out.publication = .Committed
+			return {change = {effect = .Complete}, transaction = out.transaction}, out
 		}
 		step, decision := adapter.decide(request, run.snapshot, authority)
 		if decision != .Allow {
@@ -226,18 +223,17 @@ install_locked :: proc(run: ^Install_Run, request: dd.Request, grant: ^dd.Grant)
 			out := install_fail(run, .None, .Allow)
 			return step, out
 		case .Complete:
-			if run.record.journal != {} || run.record.preparing != {} {
-				return step, install_fail(run, .Recovery_Required)
-			}
-			if grant != nil && !consumed && (step.transaction != run.record.receipt_transaction ||
-			   run.record.receipt_review != request.review || request.expect.sequence == max(u64) ||
-			   run.record.state.sequence != request.expect.sequence + 1) {
-				return step, install_fail(run, .Stale, .Stale)
-			}
-			if grant != nil && (step.transaction == {} || step.transaction != run.record.receipt_transaction) {
-				// A successful inverse recovery has no new commit receipt.
-				if request.verb != .Recover || !consumed || step.transaction != owned_transaction {
-					return step, install_fail(run, .Recovery_Required)
+			if run.record.journal != {} do return step, install_fail(run, .Recovery_Required)
+			if grant != nil && !consumed {
+				if !install_grant_matches(run, request, authority, step.transaction) {
+					return step, install_fail(run, .Authority, .Unauthorized)
+				}
+				if request.verb == .Recover {
+					if run.snapshot.resolution.transaction != step.transaction do return step, install_fail(run, .Stale, .Stale)
+				} else if step.transaction != run.record.receipt_transaction ||
+				          run.record.receipt_review != request.review || request.expect.sequence == max(u64) ||
+				          run.record.state.sequence != request.expect.sequence + 1 {
+					return step, install_fail(run, .Stale, .Stale)
 				}
 			}
 			out := install_fail(run, .None, .Allow)
@@ -253,18 +249,11 @@ install_locked :: proc(run: ^Install_Run, request: dd.Request, grant: ^dd.Grant)
 		case:
 		}
 		if !consumed {
-			if request.verb != .Recover && (run.record.journal != {} || run.record.preparing != {}) {
+			if request.verb != .Recover && run.record.journal != {} {
 				return step, install_fail(run, .Recovery_Required)
 			}
 			if request.expect != run.record.state do return step, install_fail(run, .Stale, .Stale)
-			now := install_clock(4)
-			if grant == nil || !authority.verified || authority.nonce == {} || authority.review != request.review ||
-			   authority.root != run.record.state.root || authority.caller != adapter.caller ||
-			   authority.run != adapter.run || authority.verb != request.verb ||
-			   authority.sequence != request.expect.sequence || authority.source != request.expect.current ||
-			   authority.desired != request.bundle || (now == 0 || authority.deadline <= now) ||
-			   step.transaction == {} || (authority.transaction != {} && authority.transaction != step.transaction) ||
-			   (request.verb == .Recover && authority.transaction != request.transaction) {
+			if grant == nil || !install_grant_matches(run, request, authority, step.transaction) {
 				return step, install_fail(run, .Authority, .Unauthorized)
 			}
 			err = adapter.consume(adapter.user, authority)
@@ -272,6 +261,14 @@ install_locked :: proc(run: ^Install_Run, request: dd.Request, grant: ^dd.Grant)
 			consumed = true
 			owned_transaction = step.transaction
 			run.transaction_hint = step.transaction
+			if request.verb == .Recover {
+				run.recovery_start = {
+					transaction = step.transaction, slots = run.snapshot.slots,
+					cleanup_started = run.snapshot.journal.cleanup_started,
+					partial_cleanup = run.snapshot.partial_cleanup,
+					incomplete_candidate = run.snapshot.incomplete_candidate,
+				}
+			}
 		}
 		if step.transaction != owned_transaction do return step, install_fail(run, .Identity)
 		if step.change.source != .None do run.uncertain += {step.change.source}
@@ -284,27 +281,49 @@ install_locked :: proc(run: ^Install_Run, request: dd.Request, grant: ^dd.Grant)
 }
 
 @(private)
+install_grant_matches :: proc(run: ^Install_Run, request: dd.Request, grant: dd.Grant, transaction: dd.ID) -> bool {
+	adapter := &run.root.installer
+	now := install_clock(4)
+	desired := request.expect.current if request.verb == .Recover else request.bundle
+	return grant.verified && grant.nonce != {} && grant.review == request.review &&
+		grant.root == run.record.state.root && grant.caller == adapter.caller &&
+		grant.run == adapter.run && grant.verb == request.verb &&
+		grant.sequence == request.expect.sequence && grant.source == request.expect.current &&
+		grant.desired == desired && now != 0 && grant.deadline > now &&
+		transaction != {} && grant.transaction == transaction &&
+		(request.verb != .Recover || transaction == request.transaction)
+}
+
+@(private)
 enact_install :: proc(run: ^Install_Run, request: dd.Request, step: dd.Step) -> dd.Error {
 	change := step.change
 	if !install_roots(run) || !install_record_current(run) do return .Identity
 	switch change.effect {
-	case .Copy_Candidate: return copy_candidate(run, request, step.transaction)
+	case .Copy_Candidate:
+		if change.source != .None || change.destination != .Candidate ||
+		   change.before_source != run.record.journal.candidate || change.before_destination != {} {
+			return .Identity
+		}
+		return copy_candidate(run, request, step.transaction)
 	case .Write_Intent:
 		if run.record.journal != {} do return .Recovery_Required
-		next := run.record
-		if request.verb == .Install {
-			j := run.record.preparing
-			if j.transaction != step.transaction || j.candidate == {} ||
-			   j.candidate != run.snapshot.slots[.Candidate] {
-				return .Identity
-			}
-			next.journal = j
-			next.preparing = {}
-		} else {
-			if request.verb != .Rollback && request.verb != .Uninstall do return .Authority
-			next.journal = make_intent(run, request, step.transaction)
+		intent := step.intent
+		candidate: dd.Tree
+		if request.verb == .Install do candidate.pin = request.bundle
+		if intent.transaction != step.transaction || intent.verb != request.verb ||
+		   intent.before != run.record.state || intent.review != request.review ||
+		   intent.prior_transaction != run.record.receipt_transaction ||
+		   intent.prior_review != run.record.receipt_review ||
+		   intent.old_current != run.record.current || intent.old_previous != run.record.previous ||
+		   intent.cleanup_started != {} ||
+		   intent.candidate != candidate {
+			return .Identity
 		}
-		return save_next(run, next)
+		next := run.record
+		next.journal = intent
+		err := save_next(run, next)
+		if err == .None do run.active_transaction = step.transaction
+		return err
 	case .Move_Exclusive, .Swap:
 		if run.record.journal.transaction != step.transaction do return .Recovery_Required
 		return move_installed(run, change)
@@ -313,7 +332,9 @@ enact_install :: proc(run: ^Install_Run, request: dd.Request, step: dd.Step) -> 
 		   step.next_state.root != run.record.state.root ||
 		   step.next_state.sequence != run.record.state.sequence + 1 ||
 		   step.next_state.current != run.snapshot.slots[.Current].pin ||
-		   step.next_state.previous != run.snapshot.slots[.Previous].pin {
+		   step.next_state.previous != run.snapshot.slots[.Previous].pin ||
+		   step.next_current != run.snapshot.slots[.Current].id ||
+		   step.next_previous != run.snapshot.slots[.Previous].id {
 			return .Identity
 		}
 		next := run.record
@@ -335,29 +356,30 @@ enact_install :: proc(run: ^Install_Run, request: dd.Request, step: dd.Step) -> 
 			return .Identity
 		}
 		next := run.record
-		if active_intent(&run.record).transaction != step.transaction do return .Identity
+		if run.record.journal.transaction != step.transaction do return .Identity
 		next.journal = {}
-		next.preparing = {}
 		if request.verb == .Recover {
-			next.recovered_transaction = request.transaction
-			next.recovered_review = request.review
+			resolution := step.resolution
+			if resolution.transaction != request.transaction || resolution.review != request.review ||
+			   resolution.sequence != run.record.state.sequence ||
+			   resolution.committed != (resolution.transaction == run.record.receipt_transaction) {
+				return .Identity
+			}
+			next.recovered_transaction = resolution.transaction
+			next.recovered_review = resolution.review
 		}
 		for &inv in next.inventory {
 			if inv.tree != next.current && inv.tree != next.previous do inv = {}
 		}
-		return save_next(run, next)
+		err := save_next(run, next)
+		if err == .None {
+			run.active_transaction = {}
+			run.recovery_start = {}
+		}
+		return err
 	case .Invalid, .Preview, .Complete: return .Invalid
 	}
 	return .Invalid
-}
-
-@(private)
-make_intent :: proc(run: ^Install_Run, request: dd.Request, transaction: dd.ID) -> dd.Journal {
-	return {
-		transaction = transaction, verb = request.verb, before = run.record.state,
-		old_current = run.record.current, old_previous = run.record.previous,
-		review = request.review, profile_compatible = run.snapshot.profile_compatible,
-	}
 }
 
 @(private)

@@ -181,10 +181,10 @@ list_install :: proc(fd: posix.FD, permitted: []cstring) -> (u16, dd.Error) {
 			break
 		}
 		name := cstring(rawptr(&entry.d_name[0]))
-		if name == "." || name == ".." do continue
+		if string(name) == "." || string(name) == ".." do continue
 		i := -1
 		for want, j in permitted {
-			if want != nil && want == name {
+			if want != nil && string(want) == string(name) {
 				i = j
 				break
 			}
@@ -253,9 +253,17 @@ slot_matches :: proc(run: ^Install_Run, slot: dd.Slot, tree: dd.Tree) -> bool {
 observe_install :: proc(run: ^Install_Run, recovery: bool) -> dd.Error {
 	run.snapshot = {
 		state = run.record.state, receipt_transaction = run.record.receipt_transaction,
+		receipt_current = run.record.current.id, receipt_previous = run.record.previous.id,
+		active_transaction = run.active_transaction, recovery_start = run.recovery_start,
 		receipt_review = run.record.receipt_review, journal = run.record.journal,
 	}
-	if recovery && run.record.preparing != {} do run.snapshot.journal = run.record.preparing
+	if run.record.recovered_transaction != {} {
+		run.snapshot.resolution = {
+			transaction = run.record.recovered_transaction, review = run.record.recovered_review,
+			sequence = run.record.state.sequence,
+			committed = run.record.recovered_transaction == run.record.receipt_transaction,
+		}
+	}
 	for slot in dd.Slot {
 		if slot == .None do continue
 		named, exists, err := named_install(run.fd, slot_leaf(slot))
@@ -277,22 +285,25 @@ observe_install :: proc(run: ^Install_Run, recovery: bool) -> dd.Error {
 			if other != {} && other.id == inv.tree.id do return .Identity
 		}
 		run.snapshot.slots[slot] = inv.tree
-		partial := inv.ready != INSTALL_ALL_MEMBERS || inv.removed != 0 || run.record.remove_slot == slot
-		if partial {
-			j := run.snapshot.journal
-			if slot not_in j.cleanup_started && !(recovery && slot == .Candidate && run.record.preparing.candidate == inv.tree) {
+		incomplete := inv.ready != INSTALL_ALL_MEMBERS
+		if incomplete {
+			if !recovery || slot != .Candidate || run.record.journal.candidate != inv.tree {
 				return .Recovery_Required
 			}
-			run.snapshot.partial_cleanup += {slot}
+			run.snapshot.incomplete_candidate = true
 		}
+		retiring := slot in run.record.journal.cleanup_started
+		partial := inv.removed != 0 || run.record.remove_slot == slot
+		if partial && !retiring do return .Recovery_Required
+		if partial do run.snapshot.partial_cleanup += {slot}
 		err = verify_inventory(run, slot, inv)
 		if err != .None do return err
-		if !partial {
+		if !partial && !incomplete {
 			err = inspect_installed(run, slot, inv)
 			if err != .None do return err
 		}
 	}
-	if run.snapshot.journal == {} && run.record.preparing == {} &&
+	if run.snapshot.journal == {} &&
 	   (run.snapshot.slots[.Current] != run.record.current || run.snapshot.slots[.Previous] != run.record.previous ||
 	    run.snapshot.slots[.Candidate] != {} || run.snapshot.slots[.Retired_Current] != {} ||
 	    run.snapshot.slots[.Retired_Previous] != {}) {
@@ -372,38 +383,84 @@ stream_member :: proc(run: ^Install_Run, source, destination: posix.FD, st: posi
 
 @(private)
 copy_candidate :: proc(run: ^Install_Run, request: dd.Request, transaction: dd.ID) -> dd.Error {
-	if request.verb != .Install || request.bundle.generation == {} || request.bundle.digest == {} ||
-	   run.record.preparing != {} || run.record.journal != {} || !slot_matches(run, .Candidate, {}) {
+	j := &run.record.journal
+	if request.verb != .Install || run.active_transaction != transaction || j.transaction != transaction ||
+	   j.candidate.pin != request.bundle || j.candidate.id != {} || !slot_matches(run, .Candidate, {}) {
 		return .Identity
 	}
-	if run.record.current != {} && !run.snapshot.profile_compatible do return .Authority
+	if j.old_current != {} && !j.profile_compatible do return .Authority
 	arena: virtual.Arena
 	defer virtual.arena_destroy(&arena)
 	source, bundle, err := run.root.installer.source(run.workspace, request.bundle, virtual.arena_allocator(&arena))
 	if err != .None do return err
 	if source < 0 do return .Identity
-	err = copy_from_stage(run, request, transaction, source, &bundle)
+	err = copy_from_stage(run, request.bundle, source, &bundle)
 	return close_install(run, source, err)
 }
 
+// The kernel pathname selects an entry to re-open from the pinned workspace.
+// Compare the opened and transferred descriptors before using either identity.
 @(private)
-copy_from_stage :: proc(run: ^Install_Run, request: dd.Request, transaction: dd.ID, source: posix.FD, bundle: ^dd.Bundle) -> dd.Error {
+stage_source_current :: proc(w: ^Directory, relative: string, expected: posix.stat_t) -> bool {
+	current := w.fd
+	owned := false
+	rest := relative
+	ok := true
+	for part in strings.split_iterator(&rest, "/") {
+		buffer: [256]u8
+		name := leaf_c(part, &buffer)
+		if name == nil {
+			ok = false
+			break
+		}
+		before, found, err := named_install(current, name)
+		if err != .None || !found || mode_of(before) & TYPE_MASK != DIR_MODE ||
+		   identity(before).device != w.id.device {
+			ok = false
+			break
+		}
+		next := posix.openat(current, name, {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK})
+		if next < 0 {
+			ok = false
+			break
+		}
+		held: posix.stat_t
+		after, still_named, checked := named_install(current, name)
+		ok = checked == .None && still_named && posix.fstat(next, &held) == .OK &&
+			stable(held, before) && stable(held, after)
+		if owned && posix.close(current) != .OK do ok = false
+		current, owned = next, true
+		if !ok do break
+	}
+	last: posix.stat_t
+	ok = ok && owned && posix.fstat(current, &last) == .OK && stable(last, expected) &&
+		directory_current(w)
+	if owned && posix.close(current) != .OK do return false
+	return ok
+}
+
+@(private)
+copy_from_stage :: proc(run: ^Install_Run, pin: dd.Bundle_Pin, source: posix.FD, bundle: ^dd.Bundle) -> dd.Error {
 	source_stat: posix.stat_t
 	if posix.fstat(source, &source_stat) != .OK do return .IO
 	device := run.workspace.directory.id.device
 	path: [PATH_CAP]u8
 	length := fd_path(source, &path)
 	w := &run.workspace.directory
-	if length <= w.length + 1 || length + 1 + INSTALL_LONGEST_MEMBER >= PATH_CAP || path[w.length] != '/' || string(path[:w.length]) != string(w.path[:w.length]) ||
+	if length <= w.length + 1 || length + 1 + INSTALL_LONGEST_MEMBER >= PATH_CAP ||
+	   path[w.length] != '/' || string(path[:w.length]) != string(w.path[:w.length]) ||
 	   !strings.has_suffix(string(path[:length]), "/Noko.app") ||
 	   !private_install_stat(source_stat, DIR_MODE | 0o755, device) || !no_acl(source) ||
-	   install_xattrs(i32(source), nil, 0, 0) != 0 ||
-	   !pin_named_path(string(path[:length]), identity(source_stat)) {
+	   install_xattrs(i32(source), nil, 0, 0) != 0 {
+		return .Identity
+	}
+	relative := string(path[w.length+1:length])
+	if !stage_source_current(w, relative, source_stat) {
 		return .Identity
 	}
 	fdf := posix.fcntl(source, .GETFD)
-	if fdf < 0 || (fdf & 1) == 0 do return .Identity
-	inv, err := bundle_inventory(bundle, request.bundle)
+	if fdf < 0 || (fdf & posix.FD_CLOEXEC) == 0 do return .Identity
+	inv, err := bundle_inventory(bundle, pin)
 	if err != .None do return err
 	index := -1
 	for known, i in run.record.inventory {
@@ -413,16 +470,13 @@ copy_from_stage :: proc(run: ^Install_Run, request: dd.Request, transaction: dd.
 		}
 	}
 	if index < 0 do return .Recovery_Required
-	next := run.record
-	next.preparing = make_intent(run, request, transaction)
-	err = save_next(run, next)
-	if err != .None do return err
 	name := slot_leaf(.Candidate)
 	destination, st, e := create_tree_directory(run.fd, name, run.root.directory.id.device)
 	if e != .None do return e
+	if !install_sync(destination) || !install_sync(run.fd) do return close_install(run, destination, .IO)
 	inv.tree.id = identity(st)
-	next = run.record
-	next.preparing.candidate = inv.tree
+	next := run.record
+	next.journal.candidate = inv.tree
 	next.inventory[index] = inv
 	err = save_next(run, next)
 	if err == .None {
@@ -431,7 +485,7 @@ copy_from_stage :: proc(run: ^Install_Run, request: dd.Request, transaction: dd.
 	if err == .None && (!install_sync(run.fd) || !install_roots(run)) do err = .IO
 	last, ok := verify_install_node(run.fd, name, destination, DIR_MODE | 0o755, inv.tree.id.device)
 	if !ok || identity(last) != inv.tree.id || posix.fstat(source, &last) != .OK ||
-	   !stable(source_stat, last) || !pin_named_path(string(path[:length]), identity(source_stat)) {
+	   !stable(source_stat, last) || !stage_source_current(w, relative, source_stat) {
 		err = .Identity
 	}
 	return close_install(run, destination, err)
@@ -490,6 +544,7 @@ install_copy_member :: proc(run: ^Install_Run, parent, source: posix.FD, source_
 			if !pinned || identity(after) != identity(st) do err = .Identity
 		}
 	}
+	if err == .None && !install_sync(parent) do err = .IO
 	if err == .None {
 		next := run.record
 		next.inventory[index].members[i].id = identity(st)
@@ -532,13 +587,8 @@ compare_copy :: proc(run: ^Install_Run, source, destination: posix.FD, length: u
 }
 
 @(private)
-active_intent :: proc(r: ^Install_Record) -> ^dd.Journal {
-	return &r.preparing if r.journal == {} else &r.journal
-}
-
-@(private)
 recorded_removal_tree :: proc(run: ^Install_Run, slot: dd.Slot) -> dd.Tree {
-	if run.record.remove_slot != slot || slot not_in active_intent(&run.record).cleanup_started do return {}
+	if run.record.remove_slot != slot || slot not_in run.record.journal.cleanup_started do return {}
 	return run.record.remove_tree
 }
 
@@ -546,18 +596,20 @@ recorded_removal_tree :: proc(run: ^Install_Run, slot: dd.Slot) -> dd.Tree {
 cleanup_installed :: proc(run: ^Install_Run, step: dd.Step) -> dd.Error {
 	change := step.change
 	slot := change.source
-	j := active_intent(&run.record)
+	j := &run.record.journal
 	if slot != .Candidate && slot != .Retired_Current && slot != .Retired_Previous do return .Identity
 	tree := change.before_source
 	if j.transaction != step.transaction || tree == {} || run.snapshot.slots[slot] != tree ||
 	   tree == run.record.current || tree == run.record.previous {
 		return .Identity
 	}
-	if run.record.preparing != {} && (slot != .Candidate || tree != j.candidate) do return .Identity
 	if change.effect == .Start_Cleanup {
 		if slot in j.cleanup_started || run.record.removing != 0 do return .Identity
+		intent := j^
+		intent.cleanup_started += {slot}
+		if step.intent != intent do return .Identity
 		next := run.record
-		active_intent(&next).cleanup_started += {slot}
+		next.journal = intent
 		return save_next(run, next)
 	}
 	if slot not_in j.cleanup_started do return .Authority

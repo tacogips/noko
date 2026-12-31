@@ -13,7 +13,9 @@ INSTALL_RECORD :: "state"
 @(private)
 INSTALL_PENDING :: ".pending"
 @(private)
-INSTALL_RECORD_MAGIC :: "NOKO-INSTALL\x00\x01"
+INSTALL_RECORD_MAGIC :: "NOKO-INSTALL\x00\x02"
+@(private)
+INSTALL_RECORD_V1 :: "NOKO-INSTALL\x00\x01"
 @(private)
 INSTALL_RECORD_CAP :: 4096
 
@@ -44,9 +46,6 @@ Install_Record :: struct {
 	recovered_review: dd.Digest,
 	current, previous: dd.Tree,
 	journal: dd.Journal,
-	// Before Write_Intent, copy custody is separate from pure policy. A fresh
-	// recovery request sees it as the only journal and may retire the scratch.
-	preparing: dd.Journal,
 	inventory: [3]Install_Inventory,
 	// 1..member count is an authorized unlink; member count + 1 is rmdir
 	// of the enclosing slot. Zero means there is no outstanding unlink.
@@ -137,7 +136,7 @@ wire_journal :: proc(w: ^Record_Wire, j: ^dd.Journal) {
 }
 
 @(private)
-wire_payload :: proc(w: ^Record_Wire, r: ^Install_Record) {
+wire_payload :: proc(w: ^Record_Wire, r: ^Install_Record, legacy := false) {
 	wire_id(w, &r.control_id)
 	wire_state(w, &r.state)
 	wire_bytes(w, r.receipt_transaction[:])
@@ -147,7 +146,15 @@ wire_payload :: proc(w: ^Record_Wire, r: ^Install_Record) {
 	wire_tree(w, &r.current)
 	wire_tree(w, &r.previous)
 	wire_journal(w, &r.journal)
-	wire_journal(w, &r.preparing)
+	if legacy {
+		preparing: dd.Journal
+		wire_journal(w, &preparing)
+		// A copy-first intent has no production review and cannot authorize recovery.
+		if preparing != {} || r.journal != {} do w.ok = false
+	} else {
+		wire_bytes(w, r.journal.prior_transaction[:])
+		wire_bytes(w, r.journal.prior_review[:])
+	}
 	for &inv in r.inventory {
 		wire_tree(w, &inv.tree)
 		for &m in inv.members {
@@ -201,10 +208,9 @@ encode_install_record :: proc(value: Install_Record, bytes: []u8) -> (int, dd.Er
 decode_install_record :: proc(bytes: []u8) -> (Install_Record, dd.Error) {
 	header :: len(INSTALL_RECORD_MAGIC) + 4
 	digest_size :: len(dd.Digest{})
-	if len(bytes) < header + digest_size || len(bytes) > INSTALL_RECORD_CAP ||
-	   string(bytes[:len(INSTALL_RECORD_MAGIC)]) != INSTALL_RECORD_MAGIC {
-		return {}, .Record
-	}
+	if len(bytes) < header + digest_size || len(bytes) > INSTALL_RECORD_CAP do return {}, .Record
+	magic := string(bytes[:len(INSTALL_RECORD_MAGIC)])
+	if magic != INSTALL_RECORD_MAGIC && magic != INSTALL_RECORD_V1 do return {}, .Record
 	end := len(bytes) - digest_size
 	expected := record_digest(bytes[:end])
 	if string(expected[:]) != string(bytes[end:]) do return {}, .Record
@@ -214,7 +220,7 @@ decode_install_record :: proc(bytes: []u8) -> (Install_Record, dd.Error) {
 	if !h.ok || size != u32(end - header) do return {}, .Record
 	r: Install_Record
 	w := Record_Wire{data = bytes[header:end], reading = true, ok = true}
-	wire_payload(&w, &r)
+	wire_payload(&w, &r, magic == INSTALL_RECORD_V1)
 	if !w.ok || w.offset != len(w.data) || !valid_install_record(&r) do return {}, .Record
 	return r, .None
 }
@@ -227,23 +233,28 @@ valid_install_record :: proc(r: ^Install_Record) -> bool {
 	   (r.receipt_review == {}) != (r.receipt_transaction == {}) ||
 	   (r.recovered_review == {}) != (r.recovered_transaction == {}) ||
 	   r.removing > dd.BUNDLE_MEMBER_COUNT + 1 || (r.removing == 0) != (r.remove_slot == .None) ||
-	   (r.removing == 0) != (r.remove_tree == {}) ||
-	   (r.journal != {} && r.preparing != {}) {
+	   (r.removing == 0) != (r.remove_tree == {}) {
 		return false
 	}
-	for j in ([2]dd.Journal{r.journal, r.preparing}) {
-		if j == {} do continue
+	j := &r.journal
+	if j^ != {} {
 		if j.transaction == {} || j.review == {} || j.before.root != r.state.root ||
 		   j.before.current != j.old_current.pin || j.before.previous != j.old_previous.pin ||
 		   (j.verb != .Install && j.verb != .Rollback && j.verb != .Uninstall) ||
 		   (j.verb != .Install && j.candidate != {}) || j.before.sequence == max(u64) {
 			return false
 		}
-		if r.state.sequence != j.before.sequence &&
-		   (r.state.sequence != j.before.sequence + 1 || r.receipt_transaction != j.transaction ||
-		    r.receipt_review != j.review || r.preparing != {}) {
+		if r.state.sequence == j.before.sequence {
+			if j.prior_transaction != r.receipt_transaction || j.prior_review != r.receipt_review ||
+			   j.old_current != r.current || j.old_previous != r.previous {
+				return false
+			}
+		} else if r.state.sequence != j.before.sequence + 1 || r.receipt_transaction != j.transaction ||
+		          r.receipt_review != j.review {
 			return false
 		}
+		if j.verb == .Install && (j.candidate.pin.generation == {} || j.candidate.pin.digest == {}) do return false
+		if j.candidate.id != {} && find_inventory(r, j.candidate) == nil do return false
 	}
 	for &inv, i in r.inventory {
 		if inv.tree == {} {
@@ -265,10 +276,9 @@ valid_install_record :: proc(r: ^Install_Record) -> bool {
 			}
 		}
 	}
-	for tree in ([5]dd.Tree{r.current, r.previous, r.journal.old_current, r.journal.old_previous, r.journal.candidate}) {
-		if tree != {} && find_inventory(r, tree) == nil do return false
+	for tree in ([4]dd.Tree{r.current, r.previous, r.journal.old_current, r.journal.old_previous}) {
+		if tree != {} && (tree.id == {} || find_inventory(r, tree) == nil) do return false
 	}
-	if r.preparing.candidate != {} && find_inventory(r, r.preparing.candidate) == nil do return false
 	if r.remove_tree != {} && find_inventory(r, r.remove_tree) == nil do return false
 	return true
 }

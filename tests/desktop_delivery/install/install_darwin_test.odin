@@ -15,10 +15,10 @@ PIN_A :: dd.Bundle_Pin{dd.ID{0 = 3}, dd.Digest{0 = 4}}
 PIN_B :: dd.Bundle_Pin{dd.ID{0 = 5}, dd.Digest{0 = 6}}
 
 Fixture :: struct {
-	leased, busy, compatible, cancel_on_copy, cancelled: bool,
+	leased, busy, compatible, cancel_on_copy, cancel_after_receipt, cancel_during_cleanup: bool,
 	seen: [256]bool,
 	watch_fd: posix.FD,
-	stop_after_swap_from: u64,
+	stop_after_swap_from, before_receipt: u64,
 }
 
 mode :: proc(m: u16) -> posix.mode_t {return transmute(posix.mode_t)m}
@@ -137,7 +137,6 @@ fixture_consume :: proc(user: rawptr, grant: dd.Grant) -> dd.Error {
 	n := grant.nonce[0]
 	if !f.leased || f.seen[n] do return .Authority
 	f.seen[n] = true
-	if f.cancel_on_copy do f.cancelled = true
 	return .None
 }
 
@@ -147,82 +146,31 @@ fixture_profile :: proc(user: rawptr, _, _: dd.Bundle_Pin) -> bool {
 
 fixture_cancel :: proc(user: rawptr) -> bool {
 	f := cast(^Fixture)user
-	return f.cancelled || (f.stop_after_swap_from != 0 && file_inode(f.watch_fd, "Noko.app") != f.stop_after_swap_from)
-}
-
-transition :: proc(s: dd.Snapshot, effect: dd.Effect, tx: dd.ID, src := dd.Slot.None, dst := dd.Slot.None) -> dd.Step {
-	return {change = {effect, src, dst, s.slots[src], s.slots[dst]}, transaction = tx}
-}
-
-// The test injects a small policy to exercise the native effects independently.
-// The coordinator's composed run supplies the real transaction policy and image inspector.
-fixture_decide :: proc(r: dd.Request, s: dd.Snapshot, g: dd.Grant) -> (dd.Step, dd.Decision) {
-	if !s.custody do return {}, .Busy
-	if r.verb == .Status do return transition(s, .Complete, s.receipt_transaction), .Allow
-	j := s.journal
-	tx := r.transaction
-	if r.verb != .Recover do tx = dd.ID{0 = u8(r.expect.sequence + 20)}
-	review := dd.Digest{0 = u8(r.verb), 1 = tx[0]}
-	if r.review == {} {
-		if r.expect != s.state do return {}, .Stale
-		return {change = {effect = .Preview}, transaction = tx, review = review,
-			preview = {0 = {effect = .Write_Intent}}, preview_count = 1}, .Allow
-	}
-	if r.review != review || !g.verified do return {}, .Unauthorized
-	if r.verb == .Recover {
-		if j.transaction != tx do return {}, .Recovery_Required
-		if s.slots[.Current] == j.candidate && j.candidate != {} {
-			if j.old_current == {} do return transition(s, .Move_Exclusive, tx, .Current, .Candidate), .Allow
-			if s.slots[.Candidate] == j.old_current do return transition(s, .Swap, tx, .Current, .Candidate), .Allow
-			return {}, .Recovery_Required
+	if f.cancel_on_copy && file_inode(f.watch_fd, ".delivery-candidate") != 0 do return true
+	if f.cancel_after_receipt {
+		// The first metadata replacement after both retirements is the receipt.
+		tree_retired := file_inode(f.watch_fd, ".delivery-retired-current") != 0 &&
+			file_inode(f.watch_fd, ".delivery-retired-previous") != 0
+		if tree_retired {
+			record := file_inode(f.watch_fd, ".delivery-control/state")
+			if f.before_receipt == 0 do f.before_receipt = record
+			return record != f.before_receipt
 		}
-		if s.slots[.Candidate] != {} {
-			e := dd.Effect.Remove_Tree if .Candidate in j.cleanup_started else dd.Effect.Start_Cleanup
-			return transition(s, e, tx, .Candidate), .Allow
-		}
-		return transition(s, .Clear_Intent, tx), .Allow
 	}
-	if j == {} {
-		if s.receipt_transaction == tx && s.receipt_review == review do return transition(s, .Complete, tx), .Allow
-		if s.state != r.expect do return {}, .Stale
-		if r.verb == .Install && s.state.current != {} && !s.profile_compatible do return {}, .Unauthorized
-		if r.verb == .Install && s.slots[.Candidate] == {} do return transition(s, .Copy_Candidate, tx), .Allow
-		return transition(s, .Write_Intent, tx), .Allow
+	if f.cancel_during_cleanup && file_inode(f.watch_fd, ".delivery-retired-current") != 0 &&
+	   file_inode(f.watch_fd, ".delivery-retired-current/Contents/Resources/NokoAppIcon.icns") == 0 {
+		return true
 	}
-	if s.receipt_transaction == tx {
-		for slot in ([2]dd.Slot{.Retired_Current, .Retired_Previous}) {
-			if s.slots[slot] == {} do continue
-			e := dd.Effect.Remove_Tree if slot in j.cleanup_started else dd.Effect.Start_Cleanup
-			return transition(s, e, tx, slot), .Allow
-		}
-		return transition(s, .Clear_Intent, tx), .Allow
-	}
-	#partial switch r.verb {
-	case .Install:
-		if j.old_previous != {} && s.slots[.Previous] == j.old_previous {
-			return transition(s, .Move_Exclusive, tx, .Previous, .Retired_Previous), .Allow
-		}
-		if s.slots[.Current] == {} do return transition(s, .Move_Exclusive, tx, .Candidate, .Current), .Allow
-		if s.slots[.Current] == j.old_current do return transition(s, .Swap, tx, .Candidate, .Current), .Allow
-		if s.slots[.Candidate] != {} do return transition(s, .Move_Exclusive, tx, .Candidate, .Previous), .Allow
-	case .Rollback:
-		if s.slots[.Current] == j.old_current do return transition(s, .Swap, tx, .Current, .Previous), .Allow
-	case .Uninstall:
-		if s.slots[.Current] != {} do return transition(s, .Move_Exclusive, tx, .Current, .Retired_Current), .Allow
-		if s.slots[.Previous] != {} do return transition(s, .Move_Exclusive, tx, .Previous, .Retired_Previous), .Allow
-	case: return {}, .Malformed
-	}
-	step := transition(s, .Publish_Receipt, tx)
-	step.next_state = {s.state.root, s.state.sequence + 1, s.slots[.Current].pin, s.slots[.Previous].pin}
-	return step, .Allow
+	return f.stop_after_swap_from != 0 && file_inode(f.watch_fd, "Noko.app") != f.stop_after_swap_from
 }
 
 fixture_root :: proc(t: ^testing.T, fd: posix.FD, ws: ^local.Workspace, f: ^Fixture) -> local.Root {
 	root, err := local.root_open(fd, id(fd), ws)
 	testing.expect_value(t, err, .None)
+	// lifetime: the caller's Fixture remains live until it closes this Root.
 	err = local.installer_bind(&root, {
 		user = f, caller = CALLER, run = RUN,
-		decide = fixture_decide, inspect = fixture_inspect, source = fixture_source,
+		decide = dd.decide, inspect = fixture_inspect, source = fixture_source,
 		acquire = fixture_acquire, release = fixture_release, consume = fixture_consume,
 		profile_compatible = fixture_profile, cancelled = fixture_cancel,
 	})
@@ -235,9 +183,16 @@ request_grant :: proc(t: ^testing.T, root: ^local.Root, ws: ^local.Workspace, re
 	testing.expect_value(t, preview.primary, .None)
 	testing.expect_value(t, step.change.effect, .Preview)
 	request.review = step.review
+	transaction := step.transaction
+	if request.verb != .Recover {
+		// The production preview leaves forward transaction selection to the launcher.
+		testing.expect_value(t, transaction, dd.ID{})
+		transaction = dd.ID{0 = nonce}
+	}
+	desired := request.expect.current if request.verb == .Recover else request.bundle
 	return {caller = CALLER, run = RUN, nonce = {0 = nonce}, root = request.expect.root,
 		verb = request.verb, sequence = request.expect.sequence, source = request.expect.current,
-		desired = request.bundle, transaction = step.transaction, review = step.review,
+		desired = desired, transaction = transaction, review = step.review,
 		deadline = max(u64), verified = true}
 }
 
@@ -245,6 +200,12 @@ file_inode :: proc(parent: posix.FD, name: cstring) -> u64 {
 	st: posix.stat_t
 	if posix.fstatat(parent, name, &st, {.SYMLINK_NOFOLLOW}) != .OK do return 0
 	return u64(st.st_ino)
+}
+
+entry_mode :: proc(parent: posix.FD, name: cstring) -> u16 {
+	st: posix.stat_t
+	if posix.fstatat(parent, name, &st, {.SYMLINK_NOFOLLOW}) != .OK do return 0
+	return transmute(u16)st.st_mode & 0o7777
 }
 
 file_byte :: proc(parent: posix.FD, name: cstring) -> int {
@@ -290,7 +251,7 @@ native_installer_reopen_swap_rollback_uninstall_and_refusals :: proc(t: ^testing
 	defer testing.expect_value(t, local.workspace_close(&ws), .None)
 	fixture_stage(t, wsfd, PIN_A, "gen a")
 	fixture_stage(t, wsfd, PIN_B, "gen b")
-	f := Fixture{compatible = true}
+	f := Fixture{compatible = true, watch_fd = dst}
 	root := fixture_root(t, dst, &ws, &f)
 	defer testing.expect_value(t, local.root_close(&root), .None)
 	empty := dd.State{root = id(dst)}
@@ -307,9 +268,16 @@ native_installer_reopen_swap_rollback_uninstall_and_refusals :: proc(t: ^testing
 	cancelled := local.apply(&root, &ws, first, &g)
 	testing.expect_value(t, cancelled.primary, .Cancelled)
 	testing.expect_value(t, cancelled.publication, .Recovery_Required)
+	testing.expect_value(t, cancelled.transaction, g.transaction)
+	testing.expect_value(t, cancelled.cleanup, .None)
+	testing.expect(t, .Candidate in cancelled.remaining)
+	testing.expect(t, f.seen[1] && !f.leased)
+	candidate := posix.openat(dst, ".delivery-candidate", {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
+	if !testing.expect(t, candidate >= 0) do return
+	testing.expect_value(t, file_inode(candidate, "Contents"), 0)
+	testing.expect(t, posix.close(candidate) == .OK)
 	testing.expect_value(t, file_inode(dst, "Noko.app"), 0)
 	f.cancel_on_copy = false
-	f.cancelled = false
 	testing.expect_value(t, local.root_close(&root), .None)
 	root = fixture_root(t, dst, &ws, &f)
 	recover := dd.Request{verb = .Recover, expect = empty, transaction = g.transaction}
@@ -323,7 +291,14 @@ native_installer_reopen_swap_rollback_uninstall_and_refusals :: proc(t: ^testing
 	testing.expect_value(t, installed.primary, .None)
 	testing.expect_value(t, installed.publication, .Committed)
 	a := file_inode(dst, "Noko.app")
-	testing.expect(t, a != 0)
+	source_a := file_inode(wsfd, "gen a/Noko.app")
+	testing.expect(t, a != 0 && source_a != 0 && a != source_a)
+	testing.expect_value(t, entry_mode(dst, ".delivery-control"), u16(0o700))
+	testing.expect_value(t, entry_mode(dst, ".delivery-control/state"), u16(0o600))
+	testing.expect_value(t, entry_mode(dst, "Noko.app"), u16(0o755))
+	testing.expect_value(t, entry_mode(dst, "Noko.app/Contents/MacOS/noko"), u16(0o755))
+	testing.expect_value(t, entry_mode(dst, "Noko.app/Contents/Info.plist"), u16(0o644))
+	testing.expect_value(t, file_byte(dst, "Noko.app/Contents/MacOS/noko"), int(fixture_byte(PIN_A, 3)))
 	testing.expect_value(t, local.root_close(&root), .None)
 	root = fixture_root(t, dst, &ws, &f)
 	status := local.apply(&root, &ws, {verb = .Status}, nil)
@@ -347,6 +322,11 @@ native_installer_reopen_swap_rollback_uninstall_and_refusals :: proc(t: ^testing
 	root = fixture_root(t, dst, &ws, &f)
 	inverse := dd.Request{verb = .Recover, expect = status.state, transaction = g.transaction}
 	inverse_grant := request_grant(t, &root, &ws, &inverse, 7)
+	wrong_recovery := inverse_grant
+	wrong_recovery.desired = {}
+	testing.expect_value(t, local.apply(&root, &ws, inverse, &wrong_recovery).primary, .Authority)
+	testing.expect(t, !f.seen[7])
+	testing.expect_value(t, file_inode(dst, ".delivery-candidate"), a)
 	restored := local.apply(&root, &ws, inverse, &inverse_grant)
 	testing.expect_value(t, restored.primary, .None)
 	testing.expect_value(t, restored.state, status.state)
@@ -419,4 +399,110 @@ native_installer_reopen_swap_rollback_uninstall_and_refusals :: proc(t: ^testing
 	testing.expect_value(t, file_byte(profile, "private"), 77)
 	testing.expect_value(t, file_byte(dst, "unrelated"), 88)
 	testing.expect_value(t, file_inode(dst, "unrelated"), unrelated)
+
+	native_refuse_changed_source_mode(t, wsfd, dst, &ws, &root, &f, removed.state)
+	native_recover_committed_retirement(t, dst, &ws, &root, &f, removed.state)
+	testing.expect_value(t, file_inode(profile, "private"), sentinel)
+	testing.expect_value(t, file_byte(profile, "private"), 77)
+	testing.expect_value(t, file_byte(dst, "unrelated"), 88)
+	testing.expect_value(t, file_inode(dst, "unrelated"), unrelated)
+}
+
+// A verified pin still needs an admissible staged descriptor at copy time.
+// Recovery of the written intent cannot claim a candidate that was never opened.
+native_refuse_changed_source_mode :: proc(
+	t: ^testing.T, wsfd, dst: posix.FD, ws: ^local.Workspace, root: ^local.Root, f: ^Fixture, empty: dd.State,
+) {
+	request := dd.Request{verb = .Install, expect = empty, bundle = PIN_A}
+	grant := request_grant(t, root, ws, &request, 14)
+	gen := posix.openat(wsfd, "gen a", {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
+	if !testing.expect(t, gen >= 0) do return
+	defer testing.expect(t, posix.close(gen) == .OK)
+	app := posix.openat(gen, "Noko.app", {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
+	if !testing.expect(t, app >= 0) do return
+	defer testing.expect(t, posix.close(app) == .OK)
+	if !testing.expect(t, posix.fchmod(app, mode(0o700)) == .OK) do return
+	rejected := local.apply(root, ws, request, &grant)
+	testing.expect(t, posix.fchmod(app, mode(0o755)) == .OK)
+	testing.expect_value(t, rejected.primary, .Identity)
+	testing.expect_value(t, rejected.publication, .Recovery_Required)
+	testing.expect_value(t, rejected.transaction, grant.transaction)
+	testing.expect_value(t, rejected.state, empty)
+	testing.expect_value(t, file_inode(dst, "Noko.app"), 0)
+	testing.expect_value(t, file_inode(dst, ".delivery-candidate"), 0)
+	testing.expect_value(t, file_inode(gen, "Noko.app"), id(app).inode)
+
+	testing.expect_value(t, local.root_close(root), .None)
+	root^ = fixture_root(t, dst, ws, f)
+	recover := dd.Request{verb = .Recover, expect = empty, transaction = grant.transaction}
+	recovery_grant := request_grant(t, root, ws, &recover, 15)
+	recovered := local.apply(root, ws, recover, &recovery_grant)
+	testing.expect_value(t, recovered.primary, .None)
+	testing.expect_value(t, recovered.state, empty)
+	testing.expect_value(t, recovered.publication, .Unchanged)
+	testing.expect_value(t, file_inode(dst, ".delivery-candidate"), 0)
+}
+
+// Keep this scenario in the counted installer entry. It exercises a committed
+// recovery across a fresh descriptor owner with both retirements outstanding.
+native_recover_committed_retirement :: proc(
+	t: ^testing.T, dst: posix.FD, ws: ^local.Workspace, root: ^local.Root, f: ^Fixture, empty: dd.State,
+) {
+	first := dd.Request{verb = .Install, expect = empty, bundle = PIN_A}
+	first_grant := request_grant(t, root, ws, &first, 10)
+	a := local.apply(root, ws, first, &first_grant)
+	if !testing.expect_value(t, a.primary, .None) do return
+	a_inode := file_inode(dst, "Noko.app")
+	testing.expect(t, a_inode != 0)
+
+	second := dd.Request{verb = .Install, expect = a.state, bundle = PIN_B}
+	second_grant := request_grant(t, root, ws, &second, 11)
+	b := local.apply(root, ws, second, &second_grant)
+	if !testing.expect_value(t, b.primary, .None) do return
+	b_inode := file_inode(dst, "Noko.app")
+	testing.expect(t, b_inode != 0 && b_inode != a_inode)
+
+	remove := dd.Request{verb = .Uninstall, expect = b.state}
+	remove_grant := request_grant(t, root, ws, &remove, 12)
+	f.cancel_after_receipt = true
+	stopped := local.apply(root, ws, remove, &remove_grant)
+	f.cancel_after_receipt = false
+	if !testing.expect_value(t, stopped.primary, .Cancelled) do return
+	testing.expect_value(t, stopped.publication, .Recovery_Required)
+	testing.expect_value(t, stopped.transaction, remove_grant.transaction)
+	testing.expect_value(t, stopped.state.sequence, b.state.sequence + 1)
+	testing.expect_value(t, stopped.state.current, dd.Bundle_Pin{})
+	testing.expect_value(t, stopped.state.previous, dd.Bundle_Pin{})
+	testing.expect_value(t, file_inode(dst, ".delivery-retired-current"), b_inode)
+	testing.expect_value(t, file_inode(dst, ".delivery-retired-previous"), a_inode)
+	testing.expect_value(t, file_inode(dst, "Noko.app"), 0)
+
+	testing.expect_value(t, local.root_close(root), .None)
+	root^ = fixture_root(t, dst, ws, f)
+	recover := dd.Request{verb = .Recover, expect = stopped.state, transaction = stopped.transaction}
+	recover_grant := request_grant(t, root, ws, &recover, 13)
+	f.cancel_during_cleanup = true
+	partial := local.apply(root, ws, recover, &recover_grant)
+	f.cancel_during_cleanup = false
+	if !testing.expect_value(t, partial.primary, .Cancelled) do return
+	testing.expect_value(t, partial.publication, .Recovery_Required)
+	testing.expect_value(t, partial.state, stopped.state)
+	testing.expect_value(t, file_inode(dst, ".delivery-retired-current"), b_inode)
+	testing.expect_value(t, file_inode(dst, ".delivery-retired-current/Contents/Resources/NokoAppIcon.icns"), 0)
+	testing.expect_value(t, file_inode(dst, ".delivery-retired-previous"), a_inode)
+
+	testing.expect_value(t, local.root_close(root), .None)
+	root^ = fixture_root(t, dst, ws, f)
+	recover.review = {}
+	recover_grant = request_grant(t, root, ws, &recover, 16)
+	for _ in 0..<2 {
+		finished := local.apply(root, ws, recover, &recover_grant)
+		testing.expect_value(t, finished.primary, .None)
+		testing.expect_value(t, finished.publication, .Committed)
+		testing.expect_value(t, finished.state, stopped.state)
+		testing.expect_value(t, finished.transaction, stopped.transaction)
+	}
+	testing.expect_value(t, file_inode(dst, ".delivery-retired-current"), 0)
+	testing.expect_value(t, file_inode(dst, ".delivery-retired-previous"), 0)
+	testing.expect_value(t, file_inode(dst, "Noko.app"), 0)
 }
