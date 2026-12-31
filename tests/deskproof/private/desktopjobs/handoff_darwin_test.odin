@@ -4,13 +4,16 @@ package desktopjobs
 import "core:bytes"
 import "core:crypto/sha2"
 import "core:fmt"
+import "core:mem"
 import "core:mem/virtual"
 import "core:os"
+import "core:sync"
 import "core:sys/posix"
 import "core:testing"
 import "core:thread"
 import app "../appmodel"
 import as "../appservice"
+import fs "../darwinfs"
 import x "../instanceexecution"
 import local "../instanceexecution/local"
 import host "../instancehost"
@@ -81,6 +84,8 @@ Witness :: struct {
 	events_n: int,
 	acks: [16]Ack_Event,
 	acks_n: int,
+	physical: ^Physical_Write,
+	cleanup_ok: bool,
 }
 
 @(private = "file")
@@ -145,11 +150,20 @@ record_path :: proc(f: ^Witness, i: u8, buf: []u8) -> string {
 @(private = "file")
 slot_sync :: proc(user: rawptr, i: u8, phase: wh.Desktop_Slot_Phase, stage: wh.Desktop_Sync_Stage) {
 	f := (^Witness)(user)
-	disk, status := wh.desktop_slot_read(f.resources.run_fd, i)
+	p := f.physical
+	if p != nil && stage == .After_File_Sync {p.file_errno = physical_errno()^}
+	restore_first := p != nil && (stage == .After_File_Sync && p.fault != .Later || stage == .After_Directory_Sync)
+	if restore_first {physical_sync(f, i, phase, stage)}
+	dir := p.run if p != nil else f.resources.run_fd
+	disk, status := wh.desktop_slot_read(dir, i)
 	if f.events_n < len(f.events) {
 		f.events[f.events_n] = {i, phase, stage, status, disk.phase, f.table.slots[i].saved.phase}
 	}
 	f.events_n += 1
+	if p != nil {
+		if !restore_first {physical_sync(f, i, phase, stage)}
+		return
+	}
 	if phase == f.break_write && phase == .Confirmed {
 		// Keep an independent directory descriptor for observation. Redirect
 		// only the service descriptor for the single real fsync call.
@@ -169,7 +183,8 @@ slot_sync :: proc(user: rawptr, i: u8, phase: wh.Desktop_Slot_Phase, stage: wh.D
 @(private = "file")
 slot_ack :: proc(user: rawptr, i: u8, phase: wh.Desktop_Phase, sent: bool) {
 	f := (^Witness)(user)
-	disk, _ := wh.desktop_slot_read(f.resources.run_fd, i)
+	dir := f.physical.run if f.physical != nil else f.resources.run_fd
+	disk, _ := wh.desktop_slot_read(dir, i)
 	if f.acks_n < len(f.acks) {
 		f.acks[f.acks_n] = {i, phase, sent, disk.phase, f.table.slots[i].saved.phase}
 	}
@@ -269,36 +284,39 @@ always :: proc(_: rawptr) -> bool {return true}
 
 @(private = "file")
 cleanup :: proc(f: ^Witness) {
+	f.cleanup_ok = true
 	if f.table != nil {
 		for &slot in f.table.slots {
-			_ = eq(f, "cleanup.channel", true, wh.desktop_channel_close(&slot.channel))
+			f.cleanup_ok = eq(f, "cleanup.channel", true, wh.desktop_channel_close(&slot.channel)) && f.cleanup_ok
 			if slot.pid > 1 && !slot.uncertain {
 				// Only signal a child for which wait still proves ownership.
 				state, _ := wh.desktop_wait(slot.pid)
 				if state == .Running {
-					_ = eq(f, "cleanup.signal", true, wh.desktop_signal(slot.pid, true))
+					f.cleanup_ok = eq(f, "cleanup.signal", true, wh.desktop_signal(slot.pid, true)) && f.cleanup_ok
 					status: i32
 					for {
 						got := posix.waitpid(posix.pid_t(slot.pid), &status, {})
 						if got < 0 && posix.errno() == .EINTR {continue}
-						_ = eq(f, "cleanup.wait", slot.pid, i32(got))
+						f.cleanup_ok = eq(f, "cleanup.wait", slot.pid, i32(got)) && f.cleanup_ok
 						break
 					}
 				}
 			}
 		}
-		for &pending in f.table.pending {_ = eq(f, "cleanup.pending", true, pending_clear(&pending, context.allocator))}
-		_ = eq(f, "cleanup.jobs", true, destroy(f.table))
+		for &pending in f.table.pending {
+			f.cleanup_ok = eq(f, "cleanup.pending", true, pending_clear(&pending, context.allocator)) && f.cleanup_ok
+		}
+		f.cleanup_ok = eq(f, "cleanup.jobs", true, destroy(f.table)) && f.cleanup_ok
 	}
 	if f.owner != nil {
 		as.desktop_owner_stop(f.owner)
 		if f.activation != nil {
 			thread.destroy(f.activation)
-			_ = eq(f, "cleanup.activation", "", f.activation_result)
+			f.cleanup_ok = eq(f, "cleanup.activation", "", f.activation_result) && f.cleanup_ok
 		}
-		_ = eq(f, "cleanup.owner", true, as.desktop_owner_close(f.owner))
+		f.cleanup_ok = eq(f, "cleanup.owner", true, as.desktop_owner_close(f.owner)) && f.cleanup_ok
 	}
-	if f.home != "" {_ = eq(f, "cleanup.home", os.Error(nil), os.remove_all(f.home))}
+	if f.home != "" {f.cleanup_ok = eq(f, "cleanup.home", os.Error(nil), os.remove_all(f.home)) && f.cleanup_ok}
 }
 
 @(private = "file")
@@ -1051,7 +1069,7 @@ competing_cut :: proc(f: ^Witness) -> bool {
 }
 
 @(private = "file")
-timer_peek :: proc(pid: i32) -> (wh.Desktop_Wait, posix.siginfo_t, posix.Errno) {
+timer_peek :: proc(pid: i32, until: u64 = 0) -> (wh.Desktop_Wait, posix.siginfo_t, posix.Errno) {
 	// WNOWAIT leaves the only reap to the production slot wait.
 	for {
 		info: posix.siginfo_t
@@ -1059,7 +1077,7 @@ timer_peek :: proc(pid: i32) -> (wh.Desktop_Wait, posix.siginfo_t, posix.Errno) 
 			return (.Running if info.si_pid == 0 else .Exited), info, .NONE
 		}
 		err := posix.errno()
-		if err != .EINTR {return .Uncertain, {}, err}
+		if err != .EINTR || (until != 0 && wh.now_ms() >= until) {return .Uncertain, {}, err}
 	}
 }
 
@@ -1269,6 +1287,7 @@ deskproof_private_desktopjobs_handoff :: proc(t: ^testing.T) {
 	for cut in Cut.round_trip_run ..= .workerhost {
 		ok := run_cut(t, cut)
 		if cut == .timer {ok = run_cut(t, cut, timer_ignore_term = false) && ok}
+		ok = physical_cases(t, cut) && ok
 		if ok {fmt.printfln("deskproof desktopjobs %v", cut)}
 	}
 }
@@ -1349,4 +1368,728 @@ lifetime_substitution :: proc(f: ^Witness) -> bool {
 		eq(f, "lifetime.substitute.no_writes", 0, f.events_n) &&
 		eq(f, "lifetime.substitute.read", wh.Desktop_Slot_Read.Valid, read) &&
 		eq(f, "lifetime.substitute.image_retained", original, got)
+}
+
+@(private = "file")
+Physical_Fault :: enum {None, Pipe, Duplicate, Wrong_Candidate, Later, Directory}
+
+@(private = "file")
+Physical_Observation :: struct {
+	result_pin, completion_pin: wh.Desktop_File,
+	callback: [11]u64,
+}
+
+@(private = "file")
+Run_Names :: struct {
+	names: [32][256]u8,
+	count: int,
+}
+
+@(private = "file")
+Physical_Write :: struct {
+	fault: Physical_Fault,
+	owner_loss, reserved: bool,
+	run, store, home, candidate, backup, decoy: i32,
+	ends: [2]posix.FD,
+	pipe_error, file_errno, directory_errno: i32,
+	flags: i32,
+	names: Run_Names,
+	temporary: [256]u8,
+	temp_pin, intent_pin, owner_pin, directory_pin, store_pin: wh.Desktop_File,
+	intent, next: wh.Desktop_Slot_Record,
+	observed: Physical_Observation,
+	hook_at, lost_at: u64,
+	installed, restored, rejected, owner_moved, predecessor_moved: bool,
+	error: string,
+}
+
+foreign import physical_libc "system:c"
+
+@(default_calling_convention = "c")
+foreign physical_libc {
+	@(private, link_name = "fsync")
+	physical_fsync :: proc(fd: i32) -> i32 ---
+	@(private, link_name = "__error")
+	physical_errno :: proc() -> ^i32 ---
+	@(private, link_name = "flock")
+	physical_flock :: proc(fd, op: i32) -> i32 ---
+}
+
+@(private = "file")
+dir_names :: proc(parent: i32, out: ^Run_Names) -> bool {
+	out^ = {}
+	fd := posix.openat(posix.FD(parent), ".", {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
+	if fd < 0 {return false}
+	dir := posix.fdopendir(fd)
+	if dir == nil {
+		_ = posix.close(fd)
+		return false
+	}
+	ok := true
+	for {
+		physical_errno()^ = 0
+		entry := posix.readdir(dir)
+		if entry == nil {ok = physical_errno()^ == 0; break}
+		name := string(cstring(&entry.d_name[0]))
+		if name == "." || name == ".." {continue}
+		if out.count == len(out.names) || len(name) >= len(out.names[0]) {ok = false; break}
+		copy(out.names[out.count][:], name)
+		out.count += 1
+	}
+	return posix.closedir(dir) == .OK && ok
+}
+
+@(private = "file")
+find_temporary :: proc(p: ^Physical_Write) -> bool {
+	now: Run_Names
+	if !dir_names(p.run, &now) || now.count != p.names.count + 1 {return false}
+	for entry in p.names.names[:p.names.count] {
+		if !has_name(&now, entry) {return false}
+	}
+	for entry in now.names[:now.count] {
+		if has_name(&p.names, entry) {continue}
+		name := string(cstring(&entry[0]))
+		if len(name) != 33 || name[:9] != ".desktop-" {return false}
+		for c in name[9:] {
+			if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {return false}
+		}
+		p.temporary = entry
+		return true
+	}
+	return false
+}
+
+@(private = "file")
+has_name :: proc(set: ^Run_Names, name: [256]u8) -> bool {
+	for entry in set.names[:set.count] {
+		if entry == name {return true}
+	}
+	return false
+}
+
+@(private = "file")
+read_exact :: proc(dir: i32, name: cstring, output: []u8) -> (wh.Desktop_File, bool) {
+	fd := posix.openat(posix.FD(dir), name, {.NOFOLLOW, .CLOEXEC, .NONBLOCK})
+	if fd < 0 {return {}, false}
+	pin, bound := wh.desktop_file_at(dir, name, i32(fd))
+	at := 0
+	for bound && at < len(output) {
+		n := posix.read(fd, raw_data(output[at:]), uint(len(output)-at))
+		if n < 0 && posix.errno() == .EINTR {continue}
+		if n <= 0 {break}
+		at += n
+	}
+	extra: u8
+	end := false
+	if at == len(output) {
+		for {
+			n := posix.read(fd, &extra, 1)
+			if n < 0 && posix.errno() == .EINTR {continue}
+			end = n == 0
+			break
+		}
+	}
+	after, still_bound := wh.desktop_file_at(dir, name, i32(fd))
+	closed := posix.close(fd) == .OK
+	return pin, bound && still_bound && pin == after && end && closed
+}
+
+@(private = "file")
+check_image :: proc(dir: i32, name: cstring, expected: wh.Desktop_Slot_Record) -> (wh.Desktop_File, bool) {
+	raw: [size_of(wh.Desktop_Slot_Record)]u8
+	pin, ok := read_exact(dir, name, raw[:])
+	return pin, ok && bytes.equal(raw[:], (cast(^[size_of(expected)]u8)&expected)[:])
+}
+
+@(private = "file")
+named_absent :: proc(dir: i32, name: cstring) -> bool {
+	st: posix.stat_t
+	return posix.fstatat(posix.FD(dir), name, &st, {.SYMLINK_NOFOLLOW}) != .OK && posix.errno() == .ENOENT
+}
+
+@(private = "file")
+finished_report :: proc(p: ^Physical_Write, r: ^wh.Desktop_Record) -> (Physical_Observation, bool) {
+	report := "true/Starting/1/Indeterminate" if p.reserved else "false/Starting/0/AdmissionInterrupted"
+	bytes_read: [64]u8
+	got: Physical_Observation
+	result_ok, completion_ok: bool
+	got.result_pin, result_ok = read_exact(p.home, "result", bytes_read[:len(report)])
+	got.completion_pin, completion_ok = read_exact(p.home, "completion", (cast(^[size_of(got.callback)]u8)&got.callback)[:])
+	c := &got.callback
+	// Fixed record published by the sealed offline child after run_desktop.
+	phase := wh.Desktop_Phase.Reserved if p.reserved else .Prepare
+	return got, result_ok && completion_ok && string(bytes_read[:len(report)]) == report &&
+		c[0] == u64(phase) && c[1] == 1 && c[2] != 0 && c[2] <= p.hook_at &&
+		c[3] >= p.lost_at && (c[3] < r.deadline) == p.owner_loss &&
+		c[4] == 0 && c[5] == u64(r.child) && c[6] == r.child_birth &&
+		c[7] == r.ticket && c[8] == r.generation && c[9] == r.deadline &&
+		c[10] == u64(wh.Desktop_Phase.Prepared_Ack if p.reserved else wh.Desktop_Phase.Intent)
+}
+
+@(private = "file")
+observe_finished :: proc(f: ^Witness, p: ^Physical_Write) -> bool {
+	r := &f.table.slots[0].record
+	if p.owner_loss {
+		pin, bound := wh.desktop_file_at(p.run, "app.lock", f.table.owner)
+		if !bound || pin != p.owner_pin ||
+		   !fs.rename_exclusive(p.run, "app.lock", p.run, ".held-app.lock") {return false}
+		p.owner_moved = true
+		moved, intact := wh.desktop_file_at(p.run, ".held-app.lock", f.table.owner)
+		if !intact || moved != pin || owner_bound(f.table) || !named_absent(p.run, "app.lock") {return false}
+		lock := posix.openat(posix.FD(p.run), ".held-app.lock", {.NOFOLLOW, .CLOEXEC, .NONBLOCK})
+		if lock < 0 {return false}
+		held := wh.desktop_lock_held(i32(lock))
+		closed := posix.close(lock) == .OK
+		if !held || !closed {return false}
+		// Sample before the rename so the child's first failing check may race
+		// the return from rename without being classified as an early failure.
+		p.lost_at = p.hook_at
+	} else {
+		p.lost_at = r.deadline
+	}
+	if p.hook_at > max(u64)-8000 {return false}
+	until := p.hook_at + 8000
+	for wh.now_ms() < until {
+		state, info, err := timer_peek(r.child, until)
+		switch state {
+		case .Uncertain: return false
+		case .Running: wh.desktop_sleep()
+		case .Exited:
+			if err != .NONE || i32(info.si_pid) != r.child || info.si_code.chld != .EXITED || info.si_status != 1 ||
+			   (wh.now_ms() < r.deadline) != p.owner_loss {return false}
+			ok: bool
+			p.observed, ok = finished_report(p, r)
+			return ok
+		}
+	}
+	return false
+}
+
+@(private = "file")
+writer_matches :: proc(f: ^Witness, p: ^Physical_Write, fd: i32) -> bool {
+	if fd <= 2 {return false}
+	for retained in ([10]i32{p.run, p.store, p.home, f.table.dir, f.table.owner, f.resources.run_fd,
+		f.resources.lock_fd, f.table.slots[0].channel.fd, i32(p.ends[0]), i32(p.ends[1])}) {
+		if fd == retained {return false}
+	}
+	name := cstring(&p.temporary[0])
+	pin, pinned := wh.desktop_file_at(p.run, name, fd)
+	st: posix.stat_t
+	return pinned && pin == p.temp_pin && posix.fstat(posix.FD(fd), &st) == .OK &&
+		st.st_size == posix.off_t(size_of(p.next)) &&
+		posix.fcntl(posix.FD(fd), .GETFL) & 3 == 1 && // Darwin O_ACCMODE and O_WRONLY.
+		posix.fcntl(posix.FD(fd), .GETFD) == 1 &&
+		posix.lseek(posix.FD(fd), 0, .CUR) == posix.off_t(size_of(p.next))
+}
+
+@(private = "file")
+physical_backup :: proc(p: ^Physical_Write, fd: i32) -> bool {
+	p.flags = posix.fcntl(posix.FD(fd), .GETFD)
+	if p.flags != 1 {return false}
+	p.backup = wh.desktop_dup(fd)
+	return p.backup >= 0
+}
+
+@(private = "file")
+same_pipe :: proc(a, b: i32) -> bool {
+	left, right: posix.stat_t
+	return posix.fstat(posix.FD(a), &left) == .OK && posix.fstat(posix.FD(b), &right) == .OK &&
+		posix.S_ISFIFO(left.st_mode) && left.st_mode == right.st_mode &&
+		left.st_dev == right.st_dev && left.st_ino == right.st_ino
+}
+
+@(private = "file")
+restore_description :: proc(p: ^Physical_Write, fd: i32) {
+	// The After callback is synchronous, before workerhost's next use or
+	// close of this descriptor. There can be no descriptor reuse here.
+	if posix.dup2(posix.FD(p.backup), posix.FD(fd)) != posix.FD(fd) ||
+	   posix.fcntl(posix.FD(fd), .SETFD, p.flags) != 0 {
+		fmt.eprintln("deskproof desktopjobs could not restore its isolated sync descriptor")
+		os.exit(1)
+	}
+	p.restored = true
+}
+
+@(private = "file")
+substitute_description :: proc(p: ^Physical_Write, fd, substitute: i32) -> bool {
+	if p.backup < 0 || posix.dup2(posix.FD(substitute), posix.FD(fd)) != posix.FD(fd) {return false}
+	p.installed = true
+	return true
+}
+
+@(private = "file")
+physical_sync :: proc(f: ^Witness, slot: u8, phase: wh.Desktop_Slot_Phase, stage: wh.Desktop_Sync_Stage) {
+	p := f.physical
+	if stage == .After_File_Sync && p.installed && !p.restored && p.fault != .Directory {
+		restore_description(p, p.candidate)
+		pin, complete := check_image(p.run, cstring(&p.temporary[0]), p.next)
+		if !complete || pin != p.temp_pin || !writer_matches(f, p, p.candidate) {p.error = "restored writer"}
+	}
+	if stage == .After_Directory_Sync && p.installed && !p.restored && p.fault == .Directory {
+		p.directory_errno = physical_errno()^
+		restore_description(p, f.table.dir)
+		pin, bound := wh.desktop_dir_pin(f.table.dir)
+		if !bound || pin != p.directory_pin || posix.fcntl(posix.FD(f.table.dir), .GETFD) != p.flags {
+			p.error = "restored directory"
+		}
+	}
+	if p.error != "" {return}
+	if slot != 0 || phase != p.next.phase {p.error = "unexpected slot sync"; return}
+	switch stage {
+	case .Before_File_Sync:
+		p.hook_at = wh.now_ms()
+		if p.hook_at == 0 || p.hook_at >= f.table.slots[0].record.deadline ||
+		   !find_temporary(p) {
+			p.error = "live hook or unique temporary"
+			return
+		}
+		pin, complete := check_image(p.run, cstring(&p.temporary[0]), p.next)
+		p.temp_pin = pin
+		if !complete || !writer_matches(f, p, p.candidate) {
+			p.error = "writer identity before child observation"
+			return
+		}
+		if (p.fault == .Pipe || p.fault == .Duplicate) && !physical_backup(p, p.candidate) {
+			p.error = "save writer"
+			return
+		}
+		if !observe_finished(f, p) {p.error = "child completion before persistence"; return}
+		after, unchanged := check_image(p.run, cstring(&p.temporary[0]), p.next)
+		if !unchanged || after != pin || !writer_matches(f, p, p.candidate) {
+			p.error = "writer identity after child observation"
+			return
+		}
+		if p.fault == .Wrong_Candidate {
+			p.rejected = !writer_matches(f, p, p.decoy)
+			physical_errno()^ = 0
+			return
+		}
+		if p.fault == .Pipe || p.fault == .Duplicate {
+			if !writer_matches(f, p, p.backup) ||
+			   !substitute_description(p, p.candidate, i32(p.ends[0]) if p.fault == .Pipe else p.backup) {
+				p.error = "install writer substitution"
+				return
+			}
+			valid := same_pipe(p.candidate, i32(p.ends[0])) if p.fault == .Pipe else
+				posix.lseek(posix.FD(p.candidate), 0, .CUR) == posix.off_t(size_of(p.next))
+			if !valid {
+				restore_description(p, p.candidate)
+				p.installed = false
+				p.error = "substituted writer identity"
+				return
+			}
+		}
+		physical_errno()^ = 0
+	case .After_File_Sync:
+		if p.fault == .Later {
+			name: [40]u8
+			leaf := wh.desktop_slot_name(0, "record", &name)
+			p.predecessor_moved = fs.rename_exclusive(p.run, leaf, p.run, ".held-predecessor")
+			moved, exact := check_image(p.run, ".held-predecessor", p.intent)
+			if !p.predecessor_moved || !exact || moved != p.intent_pin || !named_absent(p.run, leaf) {
+				p.error = "move exact predecessor"
+			}
+		}
+	case .Before_Directory_Sync:
+		if p.fault == .Directory {
+			pin, bound := wh.desktop_dir_pin(f.table.dir)
+			if !bound || pin != p.directory_pin || !physical_backup(p, f.table.dir) ||
+			   !substitute_description(p, f.table.dir, i32(p.ends[0])) {
+				p.error = "install directory substitution"
+				return
+			}
+			if !same_pipe(f.table.dir, i32(p.ends[0])) {
+				restore_description(p, f.table.dir)
+				p.installed = false
+				p.error = "substituted directory identity"
+				return
+			}
+			physical_errno()^ = 0
+		}
+	case .After_Directory_Sync:
+	}
+}
+
+@(private = "file")
+reload_physical_selection :: proc(f: ^Witness) -> bool {
+	b := string(cstring(raw_data(f.plan_b[:])))
+	before := f.target.binding
+	tail: [40]string
+	digits: [24]u8
+	args := local.command_tail(&f.target, .Instance_Reload, {b}, &tail, &digits)
+	review: local.Review
+	if !eq(f, "physical.B.preview", "", local.preview(f.target, .Instance_Reload, {b}, args, &review)) ||
+	   !eq(f, "physical.B.reload", "", local.reload_desktop(f.target, args, b, &review.choice, f, always)) ||
+	   !refresh(f) {return false}
+	selected := app.Desktop_Digests{review.selected.revision, review.selected.instance}
+	return eq(f, "physical.B.birth", before.birth, f.target.binding.birth) &&
+		eq(f, "physical.B.selected", selected, f.target.binding.digests) &&
+		eq(f, "physical.B.changed", true, before.digests != selected) &&
+		eq(f, "physical.B.stamp", f.stamp, observe_authority(f)) && check_store(f, 1, 0)
+}
+
+@(private = "file")
+physical_launch :: proc(f: ^Witness, mode: app.Desktop_Mode, serial_seed, ticket_seed: u64) -> bool {
+	f.table.offer_serial = serial_seed
+	if ticket_seed != 0 {
+		f.key.target = 2
+	}
+	view := Offer_View{key = f.key, mode = mode, target = f.target.binding.identity, source = "private job fault"}
+	serial, published := offer_publish(f.table, {view, f, offer_start})
+	if !eq(f, "physical.offer.published", true, published) ||
+	   !eq(f, "physical.offer.serial", serial_seed+1, serial) {return false}
+	if ticket_seed != 0 {
+		wrong := f.key
+		wrong.target = 1
+		_, took := offer_take(f.table, serial, wrong)
+		if !eq(f, "physical.offer.wrong_key", false, took) {return false}
+	}
+	taken, took := offer_take(f.table, serial, f.key)
+	view.serial = serial
+	if !eq(f, "physical.offer.taken", true, took) ||
+	   !eq(f, "physical.offer.view", view, taken.view) ||
+	   !eq(f, "physical.offer.consumed", Offer_View{}, offer_snapshot(f.table, f.stamp)) {return false}
+
+	runtime := app.Desktop_Runtime{owner = f, observe = observe_authority}
+	source := app.Source{
+		id = "private-job-fault",
+		open = proc(_: app.Env, _: mem.Allocator) -> (rawptr, bool) {return nil, true},
+		read = proc(_: rawptr, _: bool, _: ^as.Signal, _: ^app.Draft, _: ^app.Problem) -> app.Read_Status {return .Unchanged},
+		close = proc(_: rawptr) {},
+		desktop_act = proc(_: rawptr, _: app.Action, _: ^as.Signal) -> app.Desktop_Outcome {return {}},
+		visible_ms = app.MIN_PERIOD_MS,
+		hidden_ms = app.MIN_PERIOD_MS,
+	}
+	hub, created := app.hub_create({desktop = &runtime}, {source}, context.allocator)
+	if !eq(f, "physical.hub.created", true, created) {return false}
+	defer app.hub_destroy(hub)
+	hub.next_ticket = ticket_seed
+	ticket, posted := app.hub_post_desktop(hub, 0, taken.view.key)
+	action, begun := app.hub_begin_action(hub)
+	if !eq(f, "physical.hub.post", true, posted) || !eq(f, "physical.hub.begin", true, begun) ||
+	   !eq(f, "physical.hub.ticket", ticket_seed+1, ticket) ||
+	   !eq(f, "physical.action.ticket", ticket, action.ticket) ||
+	   !eq(f, "physical.action.key", f.key, action.desktop) {return false}
+
+	tail: [40]string
+	digits: [24]u8
+	args := local.command_tail(&f.target, mode, nil, &tail, &digits)
+	review: local.Review
+	if !eq(f, "physical.review.preview", "", local.preview(f.target, mode, nil, args, &review)) {return false}
+	operation, valid := wh.desktop_arg_digest(args)
+	if !eq(f, "physical.review.argv", true, valid) ||
+	   !eq(f, "physical.review.operation", operation, review.choice.operation) ||
+	   !eq(f, "physical.review.choice", f.target.binding, review.choice.instance) ||
+	   !eq(f, "physical.review.digests", f.target.binding.digests, app.Desktop_Digests{review.selected.revision, review.selected.instance}) ||
+	   !eq(f, "physical.review.commitments", true, review.choice.preview != {} && review.choice.grant != {}) ||
+	   !eq(f, "physical.review.next", u64(1), review.choice.next_session) ||
+	   !eq(f, "physical.review.cohort", u8(0), review.choice.active_count) ||
+	   !eq(f, "physical.review.active", [3]u64{}, review.choice.active_sessions) {return false}
+	out := launch(f.table, {key = action.desktop, ticket = action.ticket, choice = review.choice, args = args}, nil)
+	app.hub_finish_action(hub, action, 0, out)
+	if !eq(f, "physical.launch.once", app.Desktop_Outcome{key = f.key, state = .Pending}, out) ||
+	   !eq(f, "physical.launch.ticket", ticket, f.table.last_ticket) {return false}
+	pending := &f.table.pending[0]
+	if !eq(f, "physical.launch.argv_copy", true, len(pending.admission.args) == len(args) &&
+	   raw_data(pending.admission.args) != raw_data(args)) {return false}
+	for arg, i in args {
+		if !eq(f, "physical.launch.argv_element", arg, pending.admission.args[i]) ||
+		   !eq(f, "physical.launch.argv_storage", true, raw_data(arg) != raw_data(pending.admission.args[i])) {return false}
+	}
+	return eq(f, "physical.hub.drained", true, hub.queued == 0 && hub.running == 0 && hub.outcome_count == 1)
+}
+
+@(private = "file")
+probe_store_lock :: proc(f: ^Witness, p: ^Physical_Write, expect_held: bool) -> bool {
+	probe := posix.openat(posix.FD(p.store), ".", {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
+	if !eq(f, "physical.store.probe", true, probe >= 0) {return false}
+	pin, bound := wh.desktop_dir_pin(i32(probe))
+	rc := physical_flock(i32(probe), 2 | 4)
+	err := posix.errno()
+	unlocked := rc != 0 || physical_flock(i32(probe), 8) == 0
+	closed := posix.close(probe)
+	return eq(f, "physical.store.probe_pin", true, bound && pin == p.store_pin) &&
+		eq(f, "physical.store.probe_flock", true, (rc == -1 && err == .EWOULDBLOCK) if expect_held else rc == 0) &&
+		eq(f, "physical.store.probe_unlock", true, unlocked) &&
+		eq(f, "physical.store.probe_close", posix.result.OK, closed)
+}
+
+@(private = "file")
+open_physical :: proc(f: ^Witness, p: ^Physical_Write) -> bool {
+	path: [posix.PATH_MAX]u8
+	p.run = wh.open_root(fmt.bprintf(path[:], "%s/.noko/nokoapp/run", f.home))
+	p.store = wh.open_root(f.target.root)
+	p.home = wh.open_root(f.home)
+	run, run_ok := wh.desktop_dir_pin(p.run)
+	given, given_ok := wh.desktop_dir_pin(f.resources.run_fd)
+	store, store_ok := wh.desktop_dir_pin(p.store)
+	owner, owner_ok := wh.desktop_file_at(p.run, "app.lock", f.table.owner)
+	p.directory_pin, p.store_pin, p.owner_pin = run, store, owner
+	return eq(f, "physical.private.run", true, run_ok && given_ok && run == given) &&
+		eq(f, "physical.private.store", true, store_ok && store == (wh.Desktop_File{f.pin.device, f.pin.inode})) &&
+		eq(f, "physical.private.owner", true, owner_ok && owner_bound(f.table)) &&
+		eq(f, "physical.private.home", true, p.home >= 0)
+}
+
+@(private = "file")
+receive_physical :: proc(f: ^Witness, p: ^Physical_Write) -> bool {
+	sync.mutex_lock(&f.owner.selection)
+	defer sync.mutex_unlock(&f.owner.selection)
+	s := &f.table.slots[0]
+	p.intent = s.saved
+	phase := wh.Desktop_Slot_Phase.Confirmed if p.reserved else .Prepared
+	p.next = wh.desktop_slot_record(s.record, phase)
+	seal(&p.next)
+	name: [40]u8
+	leaf := wh.desktop_slot_name(0, "record", &name)
+	intact: bool
+	p.intent_pin, intact = check_image(p.run, leaf, p.intent)
+	if !eq(f, "physical.predecessor.bytes", true, intact) ||
+	   !eq(f, "physical.run.inventory", true, dir_names(p.run, &p.names)) ||
+	   !eq(f, "physical.pipe", posix.result.OK, posix.pipe(&p.ends)) {return false}
+	for fd in p.ends {
+		if !eq(f, "physical.pipe.cloexec", i32(0), posix.fcntl(fd, .SETFD, i32(1))) {return false}
+	}
+	regular := posix.openat(posix.FD(p.run), leaf, {.WRONLY, .NOFOLLOW, .CLOEXEC})
+	if !eq(f, "physical.regular.open", true, regular >= 0) {return false}
+	p.decoy = i32(regular)
+	regular_pin, regular_bound := wh.desktop_file_at(p.run, leaf, p.decoy)
+	if !eq(f, "physical.regular.pin", true, regular_bound && regular_pin == p.intent_pin) ||
+	   !eq(f, "physical.regular.fsync", i32(0), physical_fsync(p.decoy)) {return false}
+	rc := physical_fsync(i32(p.ends[0]))
+	p.pipe_error = physical_errno()^
+	if !eq(f, "physical.pipe.fsync", i32(-1), rc) ||
+	   !eq(f, "physical.pipe.unsupported", i32(posix.Errno.EINVAL), p.pipe_error) {return false}
+
+	n, a := f.events_n, f.acks_n
+	if !eq(f, "physical.event_capacity", true, n <= len(f.events)-4 && a < len(f.acks)) {return false}
+	visible := snapshot(f.table, f.stamp)[0]
+	candidate := posix.openat(posix.FD(p.run), ".", {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
+	if candidate < 0 {return eq(f, "physical.candidate.reserve", true, false)}
+	p.candidate = i32(candidate)
+	closed := posix.close(candidate)
+	if closed != .OK || candidate <= 2 {
+		_ = eq(f, "physical.candidate.release", posix.result.OK, closed)
+		_ = eq(f, "physical.candidate.disjoint_from_streams", true, candidate > 2)
+		return false
+	}
+	f.physical = p
+	slot_messages(f.table, 0, false)
+	f.physical = nil
+
+	// Restore names before test reporting and before letting owner_run poll.
+	owner_restored := !p.owner_moved || fs.rename_exclusive(p.run, ".held-app.lock", p.run, "app.lock")
+	predecessor_restored := !p.predecessor_moved || fs.rename_exclusive(p.run, ".held-predecessor", p.run, leaf)
+	owner_pin, owner_bound_again := wh.desktop_file_at(p.run, "app.lock", f.table.owner)
+	if !eq(f, "physical.owner.restored", true, owner_restored && owner_bound_again && owner_pin == p.owner_pin) ||
+	   !eq(f, "physical.predecessor.restored", true, predecessor_restored) ||
+	   !eq(f, "physical.hook.error", "", p.error) ||
+	   !eq(f, "physical.hook.finished", true, p.observed.completion_pin != {}) {return false}
+	again, complete := finished_report(p, &s.record)
+	if !eq(f, "physical.report.after_write", true, complete && again == p.observed) ||
+	   !eq(f, "physical.channel.closed", i32(-1), s.channel.fd) ||
+	   !eq(f, "physical.ack.empty", wh.Desktop_Phase.Empty, s.ack) ||
+	   !eq(f, "physical.no_queue", false, s.channel.sending) ||
+	   !eq(f, "physical.stop_at", true, s.stop_at >= p.lost_at && s.stop_at != 0) ||
+	   !eq(f, "physical.internal.requested", app.Desktop_State.Requested, s.last.outcome.state) ||
+	   !eq(f, "physical.visible.before_reap", visible, snapshot(f.table, f.stamp)[0]) {return false}
+	broken := p.fault == .Pipe || p.fault == .Later || p.fault == .Directory
+	if !eq(f, "physical.failed", broken, s.failed) ||
+	   !eq(f, "physical.ack.count", a + (0 if broken else 1), f.acks_n) {return false}
+	if p.fault == .Pipe || p.fault == .Later {
+		pin, valid := check_image(p.run, cstring(&p.temporary[0]), p.next)
+		predecessor, prior_valid := check_image(p.run, leaf, p.intent)
+		return eq(f, "physical.file_callbacks", n+2, f.events_n) &&
+			eq(f, "physical.before_file", Sync_Event{0, phase, .Before_File_Sync, .Valid, p.intent.phase, p.intent.phase}, f.events[n]) &&
+			eq(f, "physical.after_file", Sync_Event{0, phase, .After_File_Sync, .Valid, p.intent.phase, p.intent.phase}, f.events[n+1]) &&
+			eq(f, "physical.file_failure", p.fault == .Pipe, p.installed && p.restored && p.file_errno == p.pipe_error) &&
+			eq(f, "physical.file_errno", p.pipe_error if p.fault == .Pipe else i32(0), p.file_errno) &&
+			eq(f, "physical.later_failure", p.fault == .Later, p.predecessor_moved) &&
+			eq(f, "physical.temporary.retained", true, valid && pin == p.temp_pin) &&
+			eq(f, "physical.predecessor.retained", true, prior_valid && predecessor == p.intent_pin) &&
+			eq(f, "physical.saved.retained", p.intent, s.saved)
+	}
+	if !check_sync(f, n, 0, phase, p.intent.phase) ||
+	   !eq(f, "physical.no_file_error", i32(0), p.file_errno) ||
+	   !eq(f, "physical.temporary.renamed", true, named_absent(p.run, cstring(&p.temporary[0]))) {return false}
+	visible_pin, renamed := check_image(p.run, leaf, p.next)
+	if !eq(f, "physical.named.visible", true, renamed && visible_pin == p.temp_pin) ||
+	   !eq(f, "physical.saved", p.intent if broken else p.next, s.saved) {return false}
+	if p.fault == .Directory {
+		return eq(f, "physical.directory_failure", true, p.installed && p.restored && p.directory_errno == p.pipe_error)
+	}
+	if !eq(f, "physical.duplicate", p.fault == .Duplicate, p.installed && p.restored) ||
+	   !eq(f, "physical.mismatch", p.fault == .Wrong_Candidate, p.rejected) {return false}
+	decoy, decoy_intact := wh.desktop_file_at(p.run, leaf, p.decoy)
+	// The control's retained descriptor still points to the old inode, even
+	// after the real writer replaced the name.
+	st: posix.stat_t
+	return eq(f, "physical.control.decoy_retained", true, !decoy_intact && decoy == {} &&
+		posix.fstat(posix.FD(p.decoy), &st) == .OK &&
+		u64(st.st_dev) == p.intent_pin.device && u64(st.st_ino) == p.intent_pin.inode &&
+		posix.fcntl(posix.FD(p.decoy), .GETFD) == 1 &&
+		posix.lseek(posix.FD(p.decoy), 0, .CUR) == 0) &&
+		eq(f, "physical.ack.presend", Ack_Event{0, .Prepared_Ack, false, .Prepared, .Prepared}, f.acks[a])
+}
+
+@(private = "file")
+physical_body :: proc(f: ^Witness, p: ^Physical_Write, mode: app.Desktop_Mode, serial_seed, ticket_seed: u64) -> bool {
+	f.duration = 15000 if p.owner_loss else 1000
+	if !reload_physical_selection(f) || !open_physical(f, p) ||
+	   !arm(f, "physical-report") || !arm(f, "before-prepare") ||
+	   !physical_launch(f, mode, serial_seed, ticket_seed) {return false}
+	if p.reserved && !arm(f, "reserved") {return false}
+	start := wh.now_ms()
+	if !spawn_turn(f, 0, mode, .Pending) {return false}
+	end := wh.now_ms()
+	s := &f.table.slots[0]
+	if !eq(f, "physical.spawn.clock", true, start > 0 && end >= start && end <= max(u64)-f.duration-2000) ||
+	   !eq(f, "physical.spawn.deadline", true, start+f.duration+2000 <= s.record.deadline &&
+		s.record.deadline <= end+f.duration+2000) ||
+	   !eq(f, "physical.spawn.no_ack", 0, f.acks_n) ||
+	   !flush_intent(f) || !wait_flag(f, "before-prepare") ||
+	   !probe_store_lock(f, p, true) {return false}
+
+	// The image may be read while visit_reserve holds its directory flock.
+	// An execution transaction here would compete with the callback.
+	path: [posix.PATH_MAX]u8
+	image_path := fmt.bprintf(path[:], "%s/instances.img", f.target.root)
+	original, err := os.read_entire_file(image_path, context.allocator)
+	defer delete(original)
+	if !eq(f, "physical.store.original", os.Error(nil), err) || !release(f, "before-prepare") {return false}
+	if p.reserved {
+		if !receive_barrier(f, .Prepared) || !flush_ack(f, .Prepared_Ack) ||
+		   !wait_flag(f, "prepared-received") || !wait_flag(f, "reserved") ||
+		   !check_store(f, 2, 1) || !probe_store_lock(f, p, false) {return false}
+	}
+	reservation, reserved_err := os.read_entire_file(image_path, context.allocator)
+	defer delete(reservation)
+	if !eq(f, "physical.store.predecessor", os.Error(nil), reserved_err) ||
+	   !eq(f, "physical.store.reservation_effect", p.reserved, !bytes.equal(original, reservation)) {return false}
+	confirmed_bytes, alloc_err := make([]u8, len(reservation))
+	if !eq(f, "physical.store.readback_storage", true, alloc_err == nil) {return false}
+	defer delete(confirmed_bytes)
+	store_image, store_exact := read_exact(p.store, "instances.img", confirmed_bytes)
+	if !eq(f, "physical.store.pinned_predecessor", true, store_exact && bytes.equal(reservation, confirmed_bytes)) ||
+	   (p.reserved && !release(f, "reserved")) || !frame_ready(f, 0) ||
+	   !receive_physical(f, p) || !probe_store_lock(f, p, false) {return false}
+	no_effects := proc(f: ^Witness, p: ^Physical_Write, image: []u8, pin: wh.Desktop_File, readback: []u8) -> bool {
+		actual, stable := read_exact(p.store, "instances.img", readback)
+		return eq(f, "physical.store.bytes_retained", true, stable && actual == pin && bytes.equal(image, readback)) &&
+			check_store(f, 2 if p.reserved else 1, 1 if p.reserved else 0) &&
+			eq(f, "physical.no_run_directory", true, named_absent(p.store, "run-1")) &&
+			eq(f, "physical.no_prepare_receipt", p.reserved, flag(f, "prepared-received")) &&
+			eq(f, "physical.no_create", false, flag(f, "before-mkdir")) &&
+			eq(f, "physical.no_start", false, flag(f, "before-start")) &&
+			no_dispatch(f)
+	}
+	if !no_effects(f, p, reservation, store_image, confirmed_bytes) ||
+	   !reap(f, 256) || !outcome(f, .Indeterminate, true, true, false) {return false}
+	view := snapshot(f.table, f.stamp)
+	saved := s.saved
+	sync_count, ack_count := f.events_n, f.acks_n
+	slot_recover(f.table, 0, false)
+	reopened, complete := finished_report(p, &s.record)
+	return eq(f, "physical.report.after_reap", true, complete && reopened == p.observed) &&
+		eq(f, "physical.recovery.snapshot", view, snapshot(f.table, f.stamp)) &&
+		eq(f, "physical.recovery.saved", saved, s.saved) &&
+		eq(f, "physical.recovery.no_sync", sync_count, f.events_n) &&
+		eq(f, "physical.recovery.no_ack", ack_count, f.acks_n) &&
+		eq(f, "physical.sync.capacity", true, f.events_n <= len(f.events)) &&
+		eq(f, "physical.ack.capacity", true, f.acks_n <= len(f.acks)) &&
+		check_disk(f, 0, p.next.phase if p.fault == .Directory else saved.phase, 1, check_saved = p.fault != .Directory) &&
+		check_disk(f, 1, .Idle, 0) && check_disk(f, 2, .Idle, 0) &&
+		no_effects(f, p, reservation, store_image, confirmed_bytes)
+}
+
+@(private = "file")
+run_physical :: proc(t: ^testing.T, cut: Cut, mode: app.Desktop_Mode, fault: Physical_Fault,
+	loss_owner := false, reserved := false, serial_seed: u64 = 0, ticket_seed: u64 = 0) -> bool {
+	arena: virtual.Arena
+	f := Witness{t = t, cut = cut}
+	if !eq(&f, "physical.arena", true, virtual.arena_init_growing(&arena) == nil) {return false}
+	defer virtual.arena_destroy(&arena)
+	context.temp_allocator = virtual.arena_allocator(&arena)
+	p := Physical_Write{fault = fault, owner_loss = loss_owner, reserved = reserved,
+		run = -1, store = -1, home = -1, backup = -1, decoy = -1, ends = {-1, -1}}
+	ok := initialize(&f) && physical_body(&f, &p, mode, serial_seed, ticket_seed)
+	if p.installed && !p.restored {
+		fmt.eprintln("deskproof desktopjobs lost its synchronous descriptor restoration callback")
+		os.exit(1)
+	}
+	for fd in ([7]i32{p.backup, p.decoy, i32(p.ends[0]), i32(p.ends[1]), p.run, p.store, p.home}) {
+		if fd >= 0 {ok = eq(&f, "physical.close", posix.result.OK, posix.close(posix.FD(fd))) && ok}
+	}
+	if ok {
+		s := &f.table.slots[0]
+		fmt.printfln("deskproof jobs physical case=%v fault=%v owner_loss=%v phase=%v mode=%v serial=%d ticket=%d generation=%d pid=%d birth=%d hook=%d deadline=%d callback_enter=%d callback_return=%d callback_ok=%v file_errno=%d directory_errno=%d wait=%d recovered=%v",
+			cut, fault, loss_owner, p.next.phase, mode, f.table.offer_serial, s.record.ticket, s.record.generation,
+			s.record.child, s.record.child_birth, p.hook_at, s.record.deadline, p.observed.callback[2],
+			p.observed.callback[3], p.observed.callback[4] != 0, p.file_errno, p.directory_errno,
+			s.last.wait_status, s.last.outcome.state)
+	}
+	cleanup(&f)
+	return ok && f.cleanup_ok
+}
+
+@(private = "file")
+composed_prepare_control :: proc(t: ^testing.T) -> bool {
+	arena: virtual.Arena
+	f := Witness{t = t, cut = .expiry_run}
+	if !eq(&f, "composed.arena", true, virtual.arena_init_growing(&arena) == nil) {return false}
+	defer virtual.arena_destroy(&arena)
+	context.temp_allocator = virtual.arena_allocator(&arena)
+	body := proc(f: ^Witness) -> bool {
+		if !initialize(f) || !reload_physical_selection(f) {return false}
+		f.duration = 15000
+		for name in ([5]string{"before-prepare", "start-received", "before-start", "issued", "before-settle"}) {
+			if !arm(f, name) {return false}
+		}
+		base := store_digest(f) or_return
+		mode := app.Desktop_Mode.Instance_Concurrent
+		if !physical_launch(f, mode, 0, 0) || !spawn_turn(f, 0, mode, .Pending) ||
+		   !flush_intent(f) || !wait_flag(f, "before-prepare") || !release(f, "before-prepare") ||
+		   !frame_ready(f, 0) {return false}
+		n := f.events_n
+		slot_turn(f.table, 0)
+		s := &f.table.slots[0]
+		if !check_sync(f, n, 0, .Prepared, .Intent) || !check_disk(f, 0, .Prepared, 1) ||
+		   !eq(f, "composed.prepare.ack_attempt", 1, f.acks_n) ||
+		   !eq(f, "composed.prepare.ack_event", Ack_Event{0, .Prepared_Ack, false, .Prepared, .Prepared}, f.acks[0]) ||
+		   !eq(f, "composed.prepare.ack_queue", wh.Desktop_Phase.Prepared_Ack, s.ack) ||
+		   !eq(f, "composed.prepare.ack_frame", wh.Desktop_Frame{s.record, .Prepared_Ack}, s.channel.outgoing) ||
+		   !eq(f, "composed.prepare.sending", true, s.channel.sending) ||
+		   !flush_ack(f, .Prepared_Ack) || !wait_flag(f, "prepared-received") ||
+		   !receive_barrier(f, .Confirmed) {return false}
+		reservation := store_digest(f) or_return
+		return eq(f, "composed.reserved.store_changed", true, reservation != base) && completed(f, base, reservation)
+	}
+	ok := body(&f)
+	cleanup(&f)
+	return ok && f.cleanup_ok
+}
+
+@(private = "file")
+physical_cases :: proc(t: ^testing.T, cut: Cut) -> bool {
+	ceiling :: (u64(1)<<56)-1
+	ok := true
+	#partial switch cut {
+	case .broken_prepare_run:
+		ok = run_physical(t, cut, .Instance_Concurrent, .Pipe) && ok
+		ok = run_physical(t, cut, .Instance_Concurrent, .Pipe, serial_seed = ceiling-1) && ok
+		ok = run_physical(t, cut, .Instance_Run, .Pipe) && ok
+		ok = run_physical(t, cut, .Instance_Concurrent, .Later) && ok
+		ok = run_physical(t, cut, .Instance_Concurrent, .Duplicate) && ok
+		ok = run_physical(t, cut, .Instance_Concurrent, .Wrong_Candidate) && ok
+	case .broken_reserved_run:
+		ok = run_physical(t, cut, .Instance_Run, .Directory, reserved = true) && ok
+		ok = run_physical(t, cut, .Instance_Concurrent, .Directory, reserved = true) && ok
+	case .expiry_run:
+		ok = run_physical(t, cut, .Instance_Concurrent, .None) && ok
+		ok = composed_prepare_control(t) && ok
+	case .owner_loss_run:
+		ok = run_physical(t, cut, .Instance_Concurrent, .Pipe, loss_owner = true) && ok
+		ok = run_physical(t, cut, .Instance_Concurrent, .None, loss_owner = true, ticket_seed = 6) && ok
+	}
+	return ok
 }

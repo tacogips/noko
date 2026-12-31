@@ -6,6 +6,7 @@ import "core:os"
 import "core:sys/posix"
 import app "../appmodel"
 import desk "../desktopjobs"
+import fs "../darwinfs"
 import x "../instanceexecution"
 import local "../instanceexecution/local"
 import host "../instancehost"
@@ -17,6 +18,29 @@ import wh "../workerhost"
 // real child handshake, store driver and pinned literal engine own the effects.
 Probe :: struct {
 	child: ^desk.Child,
+	physical: bool,
+	callback: [11]u64,
+}
+
+publish :: proc(dir: i32, temporary, name: cstring, data: []u8) -> bool {
+	fd := posix.openat(posix.FD(dir), temporary, {.WRONLY, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC}, {.IRUSR, .IWUSR})
+	if fd < 0 {return false}
+	at := 0
+	for at < len(data) {
+		n := posix.write(fd, raw_data(data[at:]), uint(len(data)-at))
+		if n < 0 && posix.errno() == .EINTR {continue}
+		if n <= 0 {break}
+		at += n
+	}
+	closed := posix.close(fd) == .OK
+	return closed && at == len(data) && fs.rename_exclusive(dir, temporary, dir, name)
+}
+
+record_callback :: proc(p: ^Probe, phase: wh.Desktop_Phase, session, entered: u64, accepted: bool) {
+	if !p.physical {return}
+	r := &p.child.record
+	p.callback = {u64(phase), session, entered, wh.now_ms(), u64(accepted),
+		u64(r.child), r.child_birth, r.ticket, r.generation, r.deadline, u64(p.child.phase)}
 }
 
 mark :: proc(p: ^Probe, name: string) -> bool {
@@ -68,16 +92,20 @@ alive :: proc(user: rawptr) -> bool {
 
 prepare :: proc(user: rawptr, row: x.Record) -> bool {
 	p := (^Probe)(user)
-	return gate(p, "before-prepare") &&
-		desk.child_prepare(p.child, row.session, row.revision, {row.selected.revision, row.selected.instance}) &&
-		gate(p, "prepared-received") && alive(user)
+	if !gate(p, "before-prepare") {return false}
+	entered := wh.now_ms()
+	accepted := desk.child_prepare(p.child, row.session, row.revision, {row.selected.revision, row.selected.instance})
+	record_callback(p, .Prepare, row.session, entered, accepted)
+	return accepted && gate(p, "prepared-received") && alive(user)
 }
 
 reserved :: proc(user: rawptr, row: x.Record) -> bool {
 	p := (^Probe)(user)
-	return gate(p, "reserved") &&
-		desk.child_start(p.child, row.session, row.revision, {row.selected.revision, row.selected.instance}) &&
-		gate(p, "start-received") && alive(user)
+	if !gate(p, "reserved") {return false}
+	entered := wh.now_ms()
+	accepted := desk.child_start(p.child, row.session, row.revision, {row.selected.revision, row.selected.instance})
+	record_callback(p, .Reserved, row.session, entered, accepted)
+	return accepted && gate(p, "start-received") && alive(user)
 }
 
 before :: proc(user: rawptr, stage: host.Stage) {
@@ -101,7 +129,8 @@ execute_literal :: proc(user: rawptr, store_root, run_root: string, row: x.Recor
 }
 
 run :: proc(child: ^desk.Child, args: []string) -> int {
-	p := Probe{child}
+	p := Probe{child = child}
+	p.physical = held(&p, "physical-report")
 	ignore_term := held(&p, "timer-ignore-term")
 	default_term := held(&p, "timer-default-term")
 	if ignore_term && default_term {return 24}
@@ -138,7 +167,15 @@ run :: proc(child: ^desk.Child, args: []string) -> int {
 	result := host.run_desktop(target, identity, &guard, &p, nil, execute_literal, {ctx = &p, before = before})
 	path, data: [4096]u8
 	report := fmt.bprintf(data[:], "%v/%v/%d/%s", result.owned, result.record.phase, result.record.session, result.failure)
-	if os.write_entire_file(fmt.bprintf(path[:], "%s/result", child.home), report, {.Read_User, .Write_User}) != nil {return 7}
+	if p.physical {
+		dir := wh.open_root(child.home)
+		if dir < 0 {return 7}
+		completion := (cast(^[size_of(p.callback)]u8)&p.callback)[:]
+		written := publish(dir, ".result", "result", transmute([]u8)report) &&
+			publish(dir, ".completion", "completion", completion)
+		closed := posix.close(posix.FD(dir)) == .OK
+		if !written || !closed {return 7}
+	} else if os.write_entire_file(fmt.bprintf(path[:], "%s/result", child.home), report, {.Read_User, .Write_User}) != nil {return 7}
 	if !result.owned && child.phase == .Intent {_ = desk.child_notice(child, .Refused)}
 	if result.failure != "" {return 1}
 	return 0 if desk.child_notice(child, .Finished) && result.record.phase == .Completed else 8
