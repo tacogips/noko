@@ -881,3 +881,37 @@ safety and check-mode checks passed (`ideps77a.log`, `iloc77a.log`,
 `safety77a.log`, `modes77a.log`). These results cover the passive
 readers only. The locked release read, active session and final
 integration gates remain open.
+
+## Independent locked reads and retained W inventory on 2027-01-01
+
+The reviewed changes at `f33673f54` include the independent unsigned walk
+scan (`49a1a581b`), private copy scan (`f77b53500`), locked delivery read
+(`c02123d56`) and standalone W inventory (`c04c1f5e6`). All sixteen
+files matched the reviewed versions (`ival78a.log`, `ival78b.log`).
+The inventory checks evidence only. It consumes inherited directory
+descriptors 3 and 4 for the manifest and corpus parents, respectively.
+Use bare leaf names and the externally pinned digest. Candidate and
+replay remain unavailable. An inventory match leaves `accepted=false`.
+
+The original directed parent is the physical directory from the earlier
+successful run. Its later symlink was refused with Identity, as required
+(`winvexec77.log`). Without changing the executable, `winvexec77b.log`
+records both original inventories and checked row shapes. Directed had
+1,062 files and 16,469 rows. Seeded had 1,000 files and 1,025,000 rows.
+No model execution was needed. These results do not compare native
+behavior. The W field inventory and independent fixture are still open.
+
+The stage refusal test originally omitted the directory inventory
+vector and two owned names. The test now accounts for each allocation
+before Pin refusal (`imrellock1.log`, `imrellock2.log`). The inventory
+reader now checks for missing backing storage even on an allocator's
+empty, error-free return (`imwcli1.log`, `imwcli2.log`).
+
+All 243 native image, 105 local delivery and 36 W package tests passed
+in ordinary, address and thread sanitizer configurations. The release
+child oracle verified 87 files before and after. `ireuse78.log` checks
+the evidence and dependency boundaries across these revisions. See
+`imjoin78a.log`, `imrellock2.log`, `imwcli2.log`, `icustor78a.log`,
+`ideps78a.log`, `iloc78a.log`, `safety78b.log` and `modes78b.log`.
+The remaining higher level consumers, active session, physical checks
+and final integration require separate evidence.
