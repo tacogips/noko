@@ -124,7 +124,7 @@ read_capture :: proc(fd: ^posix.FD, output: []u8, size: ^int, discard := false) 
 	if fd^ < 0 do return .None
 	buf: [4096]u8
 	n := posix.read(fd^, raw_data(buf[:]), len(buf))
-	if n == 0 do return close_end(fd)
+	if n == 0 do return close_reader(fd)
 	if n < 0 {
 		why := posix.errno()
 		return .None if why == .EAGAIN || why == .EINTR else .IO
@@ -136,38 +136,159 @@ read_capture :: proc(fd: ^posix.FD, output: []u8, size: ^int, discard := false) 
 	return .None
 }
 
-@(private)
-waitable :: proc(pid: posix.pid_t) -> (bool, dd.Error) {
-	observed: posix.siginfo_t
-	if posix.waitid(.P_PID, posix.id_t(pid), &observed, {.EXITED, .NOWAIT, .NOHANG}) == 0 {
-		return observed.si_pid == pid, .None
+// Test overrides are scoped to the synchronous caller's thread. Production
+// uses the Darwin calls below, including immediate errno capture.
+when ODIN_TEST {
+	@(private)
+	Child_Test_Hooks :: struct {
+		observe: proc(posix.pid_t) -> (posix.pid_t, posix.Errno),
+		signal: proc(posix.pid_t, posix.Signal) -> posix.Errno,
+		reap: proc(posix.pid_t) -> (posix.pid_t, i32, posix.Errno),
+		tick: proc() -> time.Tick,
+		sleep: proc(time.Duration),
+		close_reader: proc(^posix.FD) -> dd.Error,
+		invocation: proc(^cstring, ^[^]cstring),
 	}
-	return false, .None if posix.errno() == .EINTR else .Recovery_Required
+
+	@(private, thread_local)
+	child_test_hooks: Child_Test_Hooks
 }
 
 @(private)
-kill_group :: proc(pid: posix.pid_t) -> dd.Error {
-	// Use only a group created for this invocation. Its leader is still held
-	// waitable so the numeric process ID cannot have been recycled.
-	if posix.kill(-pid, .SIGKILL) == .OK || posix.errno() == .ESRCH do return .None
-	return .Recovery_Required
+observe_child :: proc(pid: posix.pid_t) -> (posix.pid_t, posix.Errno) {
+	when ODIN_TEST {
+		if child_test_hooks.observe != nil do return child_test_hooks.observe(pid)
+	}
+	info: posix.siginfo_t
+	if posix.waitid(.P_PID, posix.id_t(pid), &info, {.EXITED, .NOWAIT, .NOHANG}) == 0 {
+		return info.si_pid, .NONE
+	}
+	return 0, posix.errno()
+}
+
+@(private)
+signal_child :: proc(pid: posix.pid_t, signal: posix.Signal) -> posix.Errno {
+	when ODIN_TEST {
+		if child_test_hooks.signal != nil do return child_test_hooks.signal(pid, signal)
+	}
+	if posix.kill(pid, signal) == .OK do return .NONE
+	return posix.errno()
+}
+
+@(private)
+reap_child :: proc(pid: posix.pid_t) -> (posix.pid_t, i32, posix.Errno) {
+	when ODIN_TEST {
+		if child_test_hooks.reap != nil do return child_test_hooks.reap(pid)
+	}
+	status: i32
+	reaped := posix.waitpid(pid, &status, {})
+	if reaped < 0 do return reaped, status, posix.errno()
+	return reaped, status, .NONE
+}
+
+@(private)
+group_tick :: proc() -> time.Tick {
+	when ODIN_TEST {
+		if child_test_hooks.tick != nil do return child_test_hooks.tick()
+	}
+	return time.tick_now()
+}
+
+@(private)
+group_sleep :: proc(delay: time.Duration) {
+	when ODIN_TEST {
+		if child_test_hooks.sleep != nil {
+			child_test_hooks.sleep(delay)
+			return
+		}
+	}
+	time.sleep(delay)
+}
+
+@(private)
+GROUP_PROBE_BUDGET :: 5 * time.Second
+@(private)
+GROUP_PROBE_INTERVAL :: 20 * time.Millisecond
+
+@(private = "file")
+verify_group_absent :: proc(pid: posix.pid_t) -> dd.Error {
+	start := group_tick()
+	for {
+		// The leader was reaped. The number may now refer to another group.
+		why := signal_child(-pid, .NONE)
+		#partial switch why {
+		case .ESRCH:
+			return .None if time.tick_diff(start, group_tick()) < GROUP_PROBE_BUDGET else .Recovery_Required
+		case .NONE, .EPERM, .EINTR:
+		case: return .Recovery_Required
+		}
+		remaining := GROUP_PROBE_BUDGET - time.tick_diff(start, group_tick())
+		if remaining <= 0 do return .Recovery_Required
+		group_sleep(min(remaining, GROUP_PROBE_INTERVAL))
+		if time.tick_diff(start, group_tick()) >= GROUP_PROBE_BUDGET do return .Recovery_Required
+	}
+}
+
+@(private = "file")
+finish_child :: proc(pid: posix.pid_t, aborting, exited, lost_custody: bool, capture: ^Child_Streams) -> dd.Error {
+	cleanup: dd.Error
+	owned := !lost_custody && pid > 1
+	if !owned {
+		cleanup = .Recovery_Required
+	} else {
+		// The unreaped leader still pins the private group ID. Darwin can
+		// deny a group kill when only a zombie remains. Require finality below.
+		why := signal_child(-pid, .SIGKILL)
+		if why != .NONE && why != .ESRCH && !(why == .EPERM && exited) do cleanup = .Recovery_Required
+		if aborting && !exited {
+			direct := signal_child(pid, .SIGKILL)
+			if direct != .NONE && direct != .ESRCH do cleanup = .Recovery_Required
+		}
+	}
+	for {
+		reaped, status, why := reap_child(pid)
+		if reaped < 0 && why == .EINTR do continue
+		if why != .NONE || reaped != pid || !(posix.WIFEXITED(status) || posix.WIFSIGNALED(status)) {
+			return .Recovery_Required
+		}
+		if posix.WIFEXITED(status) do capture.code = posix.WEXITSTATUS(status)
+		break
+	}
+	if !owned do return cleanup
+	finality := verify_group_absent(pid)
+	return first_error(cleanup, finality)
+}
+
+@(private = "file")
+close_reader :: proc(fd: ^posix.FD) -> dd.Error {
+	when ODIN_TEST {
+		if child_test_hooks.close_reader != nil do return child_test_hooks.close_reader(fd)
+	}
+	return close_end(fd)
 }
 
 @(private)
 drain_child :: proc(workspace: ^Workspace, pid: posix.pid_t, timeout: time.Duration, descriptors: ^[2]posix.FD, capture: ^Child_Streams, first: dd.Error) -> (dd.Error, dd.Error) {
 	err := first
-	cleanup: dd.Error
+	// Never pass a non-child selector to waitpid, or a reserved selector to kill.
+	if pid <= 0 {
+		_ = close_reader(&descriptors[0])
+		_ = close_reader(&descriptors[1])
+		return first_error(err, .Recovery_Required), .Recovery_Required
+	}
 	start := time.tick_now()
-	lost_custody := false
+	exited, lost_custody := false, false
 	for err == .None {
 		err = read_capture(&descriptors[0], capture.out[:], &capture.nout)
 		err = first_error(err, read_capture(&descriptors[1], capture.err[:], &capture.nerr))
-		done, observed := waitable(pid)
-		if observed != .None {
-			err = observed
+		observed, why := observe_child(pid)
+		if why == .NONE && observed == pid {
+			exited = true
+		} else if (why != .NONE && why != .EINTR) || (why == .NONE && observed != 0) {
+			err = first_error(err, .Recovery_Required)
 			lost_custody = true
 		}
-		if err != .None || (done && descriptors[0] < 0 && descriptors[1] < 0) do break
+		if err != .None || (exited && descriptors[0] < 0 && descriptors[1] < 0) do break
 		if cancelled(workspace) {
 			err = .Cancelled
 		} else if time.tick_since(start) >= timeout {
@@ -177,23 +298,7 @@ drain_child :: proc(workspace: ^Workspace, pid: posix.pid_t, timeout: time.Durat
 			if posix.poll(raw_data(polls[:]), 2, 20) < 0 && posix.errno() != .EINTR do err = .IO
 		}
 	}
-	// A successful leader also must not leave a subprocess in its group.
-	// If waitid lost custody, do not signal a numeric ID.
-	if !lost_custody {
-		cleanup = kill_group(pid)
-		if err != .None && posix.kill(pid, .SIGKILL) != .OK && posix.errno() != .ESRCH do cleanup = .Recovery_Required
-	}
-	wait_status: i32
-	for {
-		reaped := posix.waitpid(pid, &wait_status, {})
-		if reaped == pid {
-			if posix.WIFEXITED(wait_status) do capture.code = posix.WEXITSTATUS(wait_status)
-			break
-		}
-		if reaped < 0 && posix.errno() == .EINTR do continue
-		cleanup = .Recovery_Required
-		break
-	}
+	cleanup := finish_child(pid, err != .None, exited, lost_custody, capture)
 	if err != .None {
 		// Drain what the killed child left. The nonblocking readers have a
 		// fixed byte budget even if an escaped writer is holding one open.
@@ -202,10 +307,10 @@ drain_child :: proc(workspace: ^Workspace, pid: posix.pid_t, timeout: time.Durat
 			cleanup = first_error(cleanup, read_capture(&descriptors[0], nil, nil, true))
 			cleanup = first_error(cleanup, read_capture(&descriptors[1], nil, nil, true))
 		}
-		if descriptors[0] >= 0 || descriptors[1] >= 0 do cleanup = .Recovery_Required
+		if descriptors[0] >= 0 || descriptors[1] >= 0 do cleanup = first_error(cleanup, .Recovery_Required)
 	}
-	cleanup = first_error(cleanup, close_end(&descriptors[0]))
-	cleanup = first_error(cleanup, close_end(&descriptors[1]))
+	cleanup = first_error(cleanup, close_reader(&descriptors[0]))
+	cleanup = first_error(cleanup, close_reader(&descriptors[1]))
 	return err, cleanup
 }
 
@@ -237,7 +342,11 @@ run_child :: proc(workspace: ^Workspace, executable: string, argv, env: []string
 	if err == .None do err = make_pipe(&errors, true)
 	pid: posix.pid_t
 	if err == .None {
-		pid, err = spawn_child(cstring(raw_data(exe[:])), raw_data(args[:]), raw_data(vars[:]), cwd, out[1], errors[1], maps)
+		program, arguments := cstring(raw_data(exe[:])), raw_data(args[:])
+		when ODIN_TEST {
+			if child_test_hooks.invocation != nil do child_test_hooks.invocation(&program, &arguments)
+		}
+		pid, err = spawn_child(program, arguments, raw_data(vars[:]), cwd, out[1], errors[1], maps)
 	}
 	closed := close_end(&out[1])
 	closed = first_error(closed, close_end(&errors[1]))
