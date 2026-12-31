@@ -156,16 +156,32 @@ pinned_terminal :: proc(root: string, run_id: u64, revision, instance: [32]u8) -
 
 // The observer sees each frame of the one confirmed walk, as in session_read.
 @(private)
-pinned_confirm :: proc(root: string, run_id: u64, pin: Plan_Pin, observe: st.Observer, observe_ctx: rawptr) -> Pinned_Terminal {
+pinned_confirm :: proc(root: string, run_id: u64, pin: Plan_Pin, observe: st.Observer, observe_ctx: rawptr, why: ^st.Reason = nil) -> Pinned_Terminal {
+	if why != nil {why^ = .None}
 	exists, uncertain := pinned_journal(root, run_id)
-	if uncertain { return {end = .Unconfirmed} }
-	if !exists { return {end = .Unstarted} }
+	if uncertain {
+		if why != nil {why^ = .IO}
+		return {end = .Unconfirmed}
+	}
+	if !exists {
+		if why != nil {why^ = .Missing}
+		return {end = .Unstarted}
+	}
 	receipt, reason := session_read_observed(root, run_id, observe, observe_ctx)
-	if reason != .None { return {end = .Unconfirmed} }
+	if reason != .None {
+		if why != nil {why^ = .Bad_Result if reason == .Missing else reason}
+		return {end = .Unconfirmed}
+	}
 	info, ok := decode_binding_info(receipt.binding[:])
-	if !ok || !selected_plan_matches(info, run_id, pin) {return {end = .Unconfirmed}}
+	if !ok || !selected_plan_matches(info, run_id, pin) {
+		if why != nil {why^ = .Identity_Mismatch}
+		return {end = .Unconfirmed}
+	}
 	end := pinned_end(receipt.terminal.cause)
-	if end == .Unconfirmed {return {end = .Unconfirmed}}
+	if end == .Unconfirmed {
+		if why != nil {why^ = .Incomplete}
+		return {end = .Unconfirmed}
+	}
 	return {end, receipt.terminal.cause, receipt.revision, receipt.chain}
 }
 

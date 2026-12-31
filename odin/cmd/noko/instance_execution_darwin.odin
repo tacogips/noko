@@ -14,7 +14,7 @@ import "core:fmt"
 import "core:mem"
 import "core:strconv"
 import "core:strings"
-import "core:sys/posix"
+import host "../../instancehost"
 
 INSTANCE_HELP_RELOAD :: `usage: noko instance reload --store ROOT --profile P --scope user|project --identity I --if-revision R --definition FILE
 Select the definition run will execute. FILE is an absolute private file with the
@@ -155,18 +155,6 @@ refusal_names := [x.Reason]string {
 	.Invalid     = "InvalidInput",
 }
 
-// One locked view of the key as the pure decision reads it.
-@(private = "file")
-decision_context :: proc(p: ^ins.Key_View, session: u64) -> (c: x.Context) {
-	c = {authorized = true, live = p.live, row = p.row.revision, selection = p.selection, next = p.next,
-		birth = {p.row.binding.revision, p.row.binding.instance}}
-	for &item in p.history {
-		if x.active(item.record.phase) { c.held = item.record }
-		if session != 0 && item.record.session == session { c.target = item.record }
-	}
-	return
-}
-
 // State carried through one visitor. Everything kept is copied out of the
 // projection before the lock is released.
 @(private = "file")
@@ -175,10 +163,9 @@ Call :: struct {
 	req:       Instance_Execution_Request,
 	request:   x.Request,
 	refusal:   string,
-	record:    x.Record,
 	revision:  u64,
 	workflow:  ins.Text,
-	source:    []u8, // owned copy (Run) or borrowed candidate (Reload)
+	source:    []u8, // borrowed candidate (Reload)
 	applied:   []u8, // Reload: the patched source, freed by reload_instance
 	launch_model: string, // Run: owned copy of the chosen model, freed by run_instance
 	// One more than a listing shows: a reservation without a journal is skipped.
@@ -192,17 +179,6 @@ Call :: struct {
 @(private = "file")
 session_root :: proc(target: ins.Target, session: u64) -> string {
 	return fmt.tprintf("%s/run-%d", target.root, session)
-}
-
-@(private = "file")
-end_phase :: proc(end: rh.Pinned_End) -> (x.Phase, bool) {
-	switch end {
-	case .Completed: return .Completed, true
-	case .Failed:    return .Failed, true
-	case .Cancelled: return .Cancelled, true
-	case .Unstarted, .Unconfirmed:
-	}
-	return .Starting, false
 }
 
 // Apply one decision of the pure package and keep its refusal.
@@ -242,43 +218,31 @@ visit_reload :: proc(ctx: rawptr, p: ^ins.Key_View) -> ins.Change {
 		call.applied = applied.source
 		call.request.candidate, call.request.applied = applied.authored, applied.applied
 	}
-	decision, ok := decide(call, decision_context(p, 0))
+	locked, _ := host.decision_context(p, 0)
+	decision, ok := decide(call, locked)
 	if !ok { return {} }
 	call.revision = decision.selection.revision
 	return {effect = decision.effect, selection = decision.selection, source = call.applied}
 }
 
 @(private = "file")
-visit_run :: proc(ctx: rawptr, p: ^ins.Key_View) -> ins.Change {
+fit_run :: proc(ctx: rawptr, p: ^ins.Key_View, decision: x.Decision) -> string {
 	call := (^Call)(ctx)
-	decision, ok := decide(call, decision_context(p, 0))
-	if !ok { return {} }
-	// Re-apply the settings to the saved bytes before reserving. The authored
-	// digests must be the selected ones and the bytes must not change, so a
-	// selection made without the settings does not run.
 	applied, refusal := instance_apply_settings(p.source, p.configuration, p.row.env.count > 0, context.allocator)
 	defer delete(applied.source)
 	switch {
 	case refusal != "":
-		call.refusal = refusal
+		return refusal
 	case applied.authored != decision.record.selected:
-		call.refusal = "Corrupt"
+		return "Corrupt"
 	case string(applied.source) != string(p.source):
-		call.refusal = refusal_names[.Unselected]
+		return refusal_names[.Unselected]
 	case applied.agents == 0 && call.req.has_launch:
-		call.refusal = "LaunchNotNeeded"
+		return "LaunchNotNeeded"
 	case applied.agents > 0:
-		call.refusal = instance_run_fit(call, p)
+		return instance_run_fit(call, p)
 	}
-	if call.refusal != "" { return {} }
-	buffer, err := make([]u8, len(p.source))
-	if err != nil {
-		call.refusal = "Resource"
-		return {}
-	}
-	copy(buffer, p.source)
-	call.source, call.record = buffer, decision.record
-	return {effect = decision.effect, record = decision.record}
+	return ""
 }
 
 // Fit the grant of this command to the saved plan. A chosen model is copied out
@@ -302,20 +266,11 @@ instance_run_fit :: proc(call: ^Call, p: ^ins.Key_View) -> string {
 	return ""
 }
 
-// Start, Settle and Abandon of the reservation this process owns.
-@(private = "file")
-visit_owned :: proc(ctx: rawptr, p: ^ins.Key_View) -> ins.Change {
-	call := (^Call)(ctx)
-	decision, ok := decide(call, decision_context(p, call.request.session))
-	if !ok { return {} }
-	return {effect = decision.effect, record = decision.record}
-}
-
 // Intent and settlement are serialized by the writer lock held here.
 @(private = "file")
 visit_cancel :: proc(ctx: rawptr, p: ^ins.Key_View) -> ins.Change {
 	call := (^Call)(ctx)
-	c := decision_context(p, call.req.session)
+	c, _ := host.decision_context(p, call.req.session)
 	root := session_root(call.target, call.req.session)
 	call.request.journaled = c.target.session != 0 && rh.pinned_journaled(root, call.req.session)
 	decision, ok := decide(call, c)
@@ -327,7 +282,7 @@ visit_cancel :: proc(ctx: rawptr, p: ^ins.Key_View) -> ins.Change {
 		call.requested, call.status = true, decision.record.phase
 		return change
 	case .Settled:
-		phase, confirmed := end_phase(rh.pinned_observe(root, call.req.session, c.target.selected.revision, c.target.selected.instance))
+		phase, confirmed := host.end_phase(rh.pinned_observe(root, call.req.session, c.target.selected.revision, c.target.selected.instance))
 		if !confirmed {
 			call.refusal = "Indeterminate"
 			return {}
@@ -399,54 +354,27 @@ reload_instance :: proc(call: ^Call, b: ^strings.Builder) -> int {
 	return 0
 }
 
-// Release a reservation only while its journal definitely does not exist.
 @(private = "file")
-abandon :: proc(call: ^Call, pin: ^ins.Root_Pin, why: string) -> int {
-	call.request = {op = .Abandon, session = call.record.session}
-	if transact(call, pin, true, visit_owned) { call.refusal = why }
-	return 1
+drive_agent :: proc(ctx: rawptr, store, root: string, record: x.Record, source: []u8) -> (rh.Pinned_End, string) {
+	call := (^Call)(ctx)
+	return instance_launch_execute(store, root, record.session, source, record.selected, call.req.launch)
 }
 
 @(private = "file")
 run_instance :: proc(call: ^Call, hooks: Instance_Hooks, b: ^strings.Builder) -> int {
-	pin: ins.Root_Pin
-	call.request = {op = .Run, expected = call.req.expected}
-	defer delete(call.source)
 	defer delete(call.launch_model)
-	if !transact(call, &pin, true, visit_run) { return 1 }
-	session := call.record.session
-	root := session_root(call.target, session)
-	croot := strings.clone_to_cstring(root, context.temp_allocator)
-	if posix.mkdir(croot, {.IRUSR, .IWUSR, .IXUSR}) != .OK { return abandon(call, &pin, ins.error_names[.IO]) }
-	call.request = {op = .Start, session = session}
-	if !transact(call, &pin, true, visit_owned) { return abandon(call, &pin, call.refusal) }
-	// The image lock is released while the engine runs.
-	end: rh.Pinned_End
-	why := ins.error_names[.IO]
-	if call.req.has_launch {
-		end, why = instance_launch_execute(call.target.root, root, session, call.source, call.record.selected, call.req.launch)
-	} else {
-		end = rh.pinned_execute({
-			root = root, run_id = session, source = call.source,
-			revision = call.record.selected.revision, instance = call.record.selected.instance,
-			ctx = hooks.ctx, journaled = hooks.journaled,
-		}, context.allocator)
-	}
-	if end == .Unstarted { return abandon(call, &pin, why) }
-	phase, confirmed := end_phase(end)
-	if !confirmed {
-		// The reservation stays until reconciliation against this journal.
-		call.refusal = ins.error_names[.Indeterminate]
-		return 1
-	}
-	call.request = {op = .Settle, session = session, outcome = phase}
-	if !transact(call, &pin, true, visit_owned) { return 1 }
+	agent: host.Drive_Agent = drive_agent if call.req.has_launch else nil
+	result := host.run_fresh(call.target, call.req.identity, call.req.expected, call, fit_run, agent,
+		{ctx = hooks.ctx, journaled = hooks.journaled})
+	call.refusal = result.failure
+	if result.failure != "" {return 1}
+	session, phase := result.record.session, result.record.phase
 	strings.write_string(b, `{"sessionId":"`)
 	write_uint(b, session)
 	strings.write_string(b, `","revision":"`)
-	write_uint(b, call.record.revision)
+	write_uint(b, result.record.revision)
 	strings.write_string(b, `","planInstance":"`)
-	instance_hex(b, call.record.selected.instance)
+	instance_hex(b, result.record.selected.instance)
 	strings.write_string(b, `","status":"`)
 	strings.write_string(b, x.phase_names[phase])
 	strings.write_string(b, "\"}\n")
@@ -475,7 +403,7 @@ observe_row :: proc(root: string, record: x.Record) -> rh.Pinned_End {
 @(private = "file")
 run_evidence :: proc(root: string, record: x.Record) -> (shown, ok: bool) {
 	if !x.active(record.phase) {
-		phase, confirmed := end_phase(observe_row(root, record))
+		phase, confirmed := host.end_phase(observe_row(root, record))
 		return true, confirmed && phase == record.phase
 	}
 	when ODIN_TEST { listing_reads += 1 }
