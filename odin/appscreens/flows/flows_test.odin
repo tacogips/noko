@@ -12,12 +12,15 @@ import "core:sys/posix"
 import "core:testing"
 
 import appmodel "../../appmodel"
+import appservice "../../appservice"
 import appshell "../../appshell"
 import approot "../../approot"
 import catalog "../../catalog"
+import jobs "../../desktopjobs"
 import pkgcli "../../pkgcli"
 import pkglocal "../../pkgstore/local"
 import fp "../../flowplan"
+import runhome "../../runhome"
 import flowcanvas "canvas"
 import paint "../../../vendor/emaki/odin/gekko/scene_paint"
 import ui "../../../vendor/emaki/odin/gekko/ui"
@@ -3702,6 +3705,7 @@ activation_follows_catalog :: proc(t: ^testing.T) {
 	if !switch_withheld(t, &r) {return}
 	f.activation_sequence = 0
 	if !reread_on_fifth(t, &r, 2, 3) {return}
+	catalog_generation_actions(t)
 }
 
 // One read in which the switch is of another version than the drawn steps: no
@@ -4888,4 +4892,211 @@ endpoint_frame :: proc(t: ^testing.T, r: ^Rig, kind: u8, key: u64, text: string,
 		if label.text == text && label.baseline.x == left + 24 && label.baseline.y == y + 27 {labels += 1}
 	}
 	testing.expectf(t, labels == 1, "endpoint %s row label drawn %d times", text, labels)
+}
+
+@(private = "file")
+Catalog_Generation_Cut :: enum {Select_Refused, Selection_Stale, Reserve_Refused, Reserve_Stale, Launch_Refused, Ordinary, Settings}
+
+@(private = "file")
+Catalog_Generation_Probe :: struct {
+	t: ^testing.T, // lifetime: the synchronous test and its Source actions
+	stamp: appmodel.Desktop_Stamp,
+	home: string,
+	cut: Catalog_Generation_Cut,
+	request: appmodel.Desktop_Generation_Request,
+	stop: ^appservice.Signal,
+	ticket: u64,
+	existing_runs: int,
+	previews, selects, commits, reserves, launches, ordinary, abandons: int,
+	in_commit: bool,
+}
+
+@(private = "file")
+catalog_generation_probe :: proc(user: rawptr) -> ^Catalog_Generation_Probe {
+	return (^Catalog_Generation_Probe)((^jobs.Jobs)(user).authority.user)
+}
+
+@(private = "file")
+catalog_generation_seed :: proc(t: ^testing.T, home: string) -> bool {
+	n: Native
+	if !testing.expect(t, native_open(&n, home, context.allocator)) {return false}
+	defer native_close(&n)
+	c: Catalog
+	found, problem := catalog_open(&n, &c, .Desktop, "daily", context.allocator)
+	if !testing.expect(t, found && problem == "", problem) {return false}
+	items := [?]catalog.Change_Item{{id = "daily", bytes = transmute([]u8)string(DAILY)}}
+	r, applied := catalog.apply(&c.owner, {principal = "local", author = true}, {0 = 1},
+		{intent = .Import, items = items[:], reason = "offline generation test"}, context.allocator)
+	closed := catalog_close(&n, &c)
+	catalog.release_receipt(&r)
+	return testing.expect(t, applied == .None && closed == "")
+}
+
+@(private = "file")
+catalog_generation_post :: proc(t: ^testing.T, hub: ^appmodel.Hub, state: rawptr, key: appmodel.Desktop_Key,
+	stop: ^appservice.Signal, offer: jobs.Offer, ticket: ^u64) -> appmodel.Desktop_State {
+	posted: bool
+	if offer.start != nil {
+		// Settings consumes the offer and starts it with the Settings action's ticket.
+		ticket^, posted = appmodel.hub_post(hub, 0, 30, offer.view.serial, key.stamp)
+	} else {
+		ticket^, posted = appmodel.hub_post_desktop(hub, 0, key)
+	}
+	if !testing.expect(t, posted) {return .None}
+	action, queued := appmodel.hub_begin_action(hub)
+	if !testing.expect(t, queued && action.ticket == ticket^) {return .None}
+	out: appmodel.Desktop_Outcome
+	if offer.start != nil {
+		out = offer.start(offer.user, action.ticket, key, stop)
+	} else {
+		out = SCREEN.source.desktop_act(state, action, stop)
+	}
+	appmodel.hub_finish_action(hub, action, appmodel.CODE_UNSUPPORTED, out)
+	model := appmodel.Model{hub = hub}
+	_, _ = appmodel.model_outcome(&model)
+	return out.state
+}
+
+// Keep these cases in the counted Workflows test. Each action goes through
+// the production Source against a real private catalog and runhome.
+@(private = "file")
+catalog_generation_actions :: proc(t: ^testing.T) {
+	home, made := catalog_home(t)
+	if !made || !catalog_generation_seed(t, home) {return}
+	fd, ready := approot.open(home, .App, true)
+	if !testing.expect_value(t, ready, approot.Status.Ready) {return}
+	pin, pinned := fd_pin(fd)
+	closed := posix.close(posix.FD(fd)) == .OK
+	if !testing.expect(t, pinned && closed) {return}
+	stop: appservice.Signal
+	p := Catalog_Generation_Probe{t = t, home = home, stop = &stop,
+		stamp = {owner = {0 = 1}, root = pin, profile_n = 7, selection_generation = 1, member_generation = 1}}
+	copy(p.stamp.profile[:], "default")
+	observe :: proc(user: rawptr) -> appmodel.Desktop_Stamp {return (^Catalog_Generation_Probe)(user).stamp}
+	registry := jobs.Jobs{ready = true, authority = {user = &p, observe = observe}}
+	runtime := appmodel.Desktop_Runtime{owner = &p, jobs = &registry, observe = observe, managed = true,
+		selection = proc(user: rawptr, stamp: appmodel.Desktop_Stamp, ctx: rawptr, commit: appmodel.Desktop_Commit) -> bool {
+			p := (^Catalog_Generation_Probe)(user)
+			p.commits += 1
+			p.in_commit = true
+			defer p.in_commit = false
+			return stamp == p.stamp && commit(ctx)
+		},
+		managed_preflight = proc(user: rawptr, stamp: appmodel.Desktop_Stamp, stop: ^appservice.Signal) -> bool {
+			p := catalog_generation_probe(user)
+			p.previews += 1
+			return !p.in_commit && stamp == p.stamp && stop == p.stop
+		},
+		managed_select = proc(user: rawptr, mode: appmodel.Desktop_Mode, stamp: appmodel.Desktop_Stamp, stop: ^appservice.Signal) -> (appmodel.Desktop_Generation_Request, bool) {
+			p := catalog_generation_probe(user)
+			p.selects += 1
+			testing.expect(p.t, !p.in_commit && p.commits == 0 && mode == .Catalog_Run && stamp == p.stamp && stop == p.stop)
+			if p.cut == .Selection_Stale {p.stamp.selection_generation += 1}
+			return p.request, p.cut != .Select_Refused
+		},
+		managed_before_reserve = proc(user: rawptr, request: appmodel.Desktop_Generation_Request, stop: ^appservice.Signal) -> bool {
+			p := catalog_generation_probe(user)
+			runs, read := runhome.numbers(p.home, context.allocator)
+			defer delete(runs)
+			p.reserves += 1
+			testing.expect(p.t, !p.in_commit && p.commits == 1 && request == p.request && stop == p.stop)
+			testing.expect(p.t, read.reason == .None && len(runs) == p.existing_runs)
+			if p.cut == .Reserve_Stale {p.stamp.selection_generation += 1}
+			return p.cut != .Reserve_Refused
+		},
+		managed_launch = proc(user: rawptr, admission: appmodel.Desktop_Admission, request: appmodel.Desktop_Generation_Request, stop: ^appservice.Signal) -> appmodel.Desktop_Outcome {
+			p := catalog_generation_probe(user)
+			p.launches += 1
+			testing.expect(p.t, !p.in_commit && p.reserves == 1 && request == p.request && stop == p.stop &&
+				admission.ticket == p.ticket && admission.key.stamp == p.stamp && admission.choice.mode == .Catalog_Run &&
+				admission.choice.operation != {} && admission.default_root.inode != 0 &&
+				is_folder(admission.catalog_store_fd) && is_folder(admission.catalog_config_fd))
+			return {state = .Pending if p.cut == .Settings else .Refused}
+		},
+		managed_abandon = proc(user: rawptr, request: appmodel.Desktop_Generation_Request) {
+			p := catalog_generation_probe(user)
+			p.abandons += 1
+			testing.expect(p.t, !p.in_commit && request == p.request)
+		},
+	}
+	hub, made_hub := appmodel.hub_create({home = home, desktop = &runtime}, {SCREEN.source}, context.allocator)
+	if !testing.expect(t, made_hub) {return}
+	defer appmodel.hub_destroy(hub)
+	state, opened := SCREEN.source.open(hub.env, context.allocator)
+	if !testing.expect(t, opened) {return}
+	defer SCREEN.source.close(state)
+	hub.worker_selection = p.stamp
+	snapshot, draft, begun := appmodel.snapshot_begin(hub)
+	if !testing.expect(t, begun) {return}
+	problem: appmodel.Problem
+	status := SCREEN.source.read(state, false, &stop, &draft, &problem)
+	appmodel.read_complete(hub, 0, snapshot, draft, status, problem)
+	s := (^Source_State)(state)
+	target := key_of(s.reader, 'w', "daily")
+	// A managed runtime refuses authorization if any callback disappears,
+	// including one unused by the authorization itself.
+	key := appmodel.Desktop_Key{stamp = p.stamp, section_generation = 1, target = target,
+		expected_revision = 1, verb = u8(Desktop_Verb.Preview_Run)}
+	if !testing.expect_value(t, catalog_generation_post(t, hub, state, key, &stop, {}, &p.ticket), appmodel.Desktop_State.Pending) {return}
+	preflight := runtime.managed_preflight
+	runtime.managed_preflight = nil
+	key.verb = u8(Desktop_Verb.Authorize)
+	testing.expect_value(t, catalog_generation_post(t, hub, state, key, &stop, {}, &p.ticket), appmodel.Desktop_State.Refused)
+	testing.expect(t, p.selects == 0 && s.desktop.choice == {} && jobs.offer_snapshot(&registry, p.stamp).serial == 0)
+	runtime.managed_preflight = preflight
+
+	reservations := 0
+	cases := [?]struct {
+		cut: Catalog_Generation_Cut,
+		want: appmodel.Desktop_State,
+		counts: [5]int, // select, selection commit, before_reserve, managed launch, abandon
+	}{
+		{.Select_Refused, .Refused, {1, 0, 0, 0, 1}},
+		{.Selection_Stale, .Stale, {1, 1, 0, 0, 1}},
+		{.Reserve_Refused, .Refused, {1, 1, 1, 0, 1}},
+		{.Reserve_Stale, .Stale, {1, 1, 1, 0, 1}},
+		{.Ordinary, .Refused, {0, 1, 0, 0, 0}},
+		{.Launch_Refused, .Refused, {1, 1, 1, 1, 1}},
+		{.Settings, .Pending, {1, 1, 1, 1, 1}},
+	}
+	for c, i in cases {
+		p.cut = c.cut
+		p.existing_runs = reservations
+		p.request = {session = {0 = 42}, serial = u64(i+1)}
+		p.previews, p.selects, p.commits, p.reserves, p.launches, p.abandons = 0, 0, 0, 0, 0, 0
+		runtime.managed = c.cut != .Ordinary
+		runtime.launch = proc(user: rawptr, admission: appmodel.Desktop_Admission, stop: ^appservice.Signal) -> appmodel.Desktop_Outcome {
+			p := catalog_generation_probe(user)
+			p.ordinary += 1
+			testing.expect(p.t, p.cut == .Ordinary && !p.in_commit && admission.ticket == p.ticket && stop == p.stop)
+			return {state = .Refused}
+		}
+		if c.cut == .Settings {runtime.launch = nil}
+		key.stamp, key.section_generation, key.verb = p.stamp, u64(i+2), u8(Desktop_Verb.Preview_Run)
+		if !testing.expect_value(t, catalog_generation_post(t, hub, state, key, &stop, {}, &p.ticket), appmodel.Desktop_State.Pending) {return}
+		testing.expect_value(t, p.previews, 1 if runtime.managed else 0)
+		key.verb = u8(Desktop_Verb.Authorize)
+		offer: jobs.Offer
+		if c.cut == .Settings {
+			view := jobs.offer_snapshot(&registry, key.stamp)
+			taken: bool
+			offer, taken = jobs.offer_take(&registry, view.serial, key)
+			if !testing.expect(t, taken) {return}
+		}
+		out := catalog_generation_post(t, hub, state, key, &stop, offer, &p.ticket)
+		testing.expect_value(t, out, c.want)
+		testing.expect_value(t, [5]int{p.selects, p.commits, p.reserves, p.launches, p.abandons}, c.counts)
+		testing.expect(t, s.desktop.choice == {} && s.desktop.grant == nil && s.desktop.offer == 0)
+		if key.stamp == p.stamp {
+			testing.expect_value(t, catalog_generation_post(t, hub, state, key, &stop, offer, &p.ticket), appmodel.Desktop_State.Stale)
+		} else {
+			_, posted := appmodel.hub_post_desktop(hub, 0, key)
+			testing.expect(t, !posted)
+		}
+		if c.cut == .Ordinary || p.launches > 0 {reservations += 1}
+		runs, read := runhome.numbers(home, context.allocator)
+		testing.expect(t, read.reason == .None && len(runs) == reservations)
+		delete(runs)
+	}
+	testing.expect_value(t, p.ordinary, 1)
 }

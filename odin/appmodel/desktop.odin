@@ -108,6 +108,8 @@ Desktop_Admission :: struct {
 Desktop_Launch :: proc(user: rawptr, admission: Desktop_Admission, stop: ^appservice.Signal) -> Desktop_Outcome
 Desktop_Stop :: proc(user: rawptr, ticket: u64, key: Desktop_Key) -> Desktop_Outcome
 
+Desktop_Generation_Request :: struct {session: [32]u8, serial: u64}
+
 // Selection serializes Source-side admission with local profile writes.
 // The callback must be short and cannot call Selection again or wait for UI.
 Desktop_Commit :: appservice.Desktop_Commit
@@ -118,6 +120,34 @@ Desktop_Runtime :: struct {
 	change: proc(owner, user: rawptr, change: Desktop_Commit) -> bool,
 	launch: Desktop_Launch,
 	stop: Desktop_Stop,
+	// Managed callbacks borrow jobs through the synchronous Source action.
+	// Preflight, select and before_reserve may inspect installed state. Call
+	// them outside the selection commit. Abandon releases an unpublished
+	// request and is safe after launch has transferred custody to Jobs.
+	managed: bool,
+	managed_preflight: proc(user: rawptr, stamp: Desktop_Stamp, stop: ^appservice.Signal) -> bool,
+	managed_select: proc(user: rawptr, mode: Desktop_Mode, stamp: Desktop_Stamp, stop: ^appservice.Signal) -> (Desktop_Generation_Request, bool),
+	managed_before_reserve: proc(user: rawptr, request: Desktop_Generation_Request, stop: ^appservice.Signal) -> bool,
+	managed_launch: proc(user: rawptr, admission: Desktop_Admission, request: Desktop_Generation_Request, stop: ^appservice.Signal) -> Desktop_Outcome,
+	managed_abandon: proc(user: rawptr, request: Desktop_Generation_Request),
+}
+
+desktop_managed_ready :: proc(runtime: ^Desktop_Runtime) -> bool {
+	return runtime != nil && runtime.managed && runtime.jobs != nil &&
+	       runtime.managed_preflight != nil && runtime.managed_select != nil &&
+	       runtime.managed_before_reserve != nil && runtime.managed_launch != nil && runtime.managed_abandon != nil
+}
+
+desktop_generation_request_valid :: proc(request: Desktop_Generation_Request) -> bool {
+	return request.session != {} && request.serial != 0
+}
+
+// Preview checks do not obtain a request or grant authority to launch.
+desktop_preview_allowed :: proc(runtime: ^Desktop_Runtime, stamp: Desktop_Stamp, stop: ^appservice.Signal) -> bool {
+	if runtime == nil {return false}
+	if !runtime.managed {return true}
+	return desktop_managed_ready(runtime) && runtime.managed_preflight(runtime.jobs, stamp, stop) &&
+	       desktop_observe(runtime) == stamp && (stop == nil || !appservice.signal_stopped(stop))
 }
 
 desktop_observe :: proc(runtime: ^Desktop_Runtime) -> Desktop_Stamp {

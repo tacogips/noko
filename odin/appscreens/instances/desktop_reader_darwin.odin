@@ -160,6 +160,7 @@ decode_operands :: proc(input: []u8, out: ^[local.GRANT_TOKENS]string) -> ([]str
 Desktop_Launch_Call :: struct {
 	runtime: ^app.Desktop_Runtime,
 	admission: app.Desktop_Admission,
+	request: app.Desktop_Generation_Request,
 	stop: ^service.Signal,
 	out: app.Desktop_Outcome,
 }
@@ -167,7 +168,12 @@ Desktop_Launch_Call :: struct {
 @(private)
 launch_desktop :: proc(user: rawptr) -> bool {
 	call := (^Desktop_Launch_Call)(user)
-	call.out = call.runtime.launch(call.runtime.jobs, call.admission, call.stop)
+	runtime := call.runtime
+	if runtime.managed {
+		call.out = runtime.managed_launch(runtime.jobs, call.admission, call.request, call.stop)
+	} else {
+		call.out = runtime.launch(runtime.jobs, call.admission, call.stop)
+	}
 	return true
 }
 
@@ -208,6 +214,7 @@ source_desktop_act :: proc(state: rawptr, action: app.Action, stopped: ^service.
 		if key.target != shot.generation {return {state = .Stale}}
 		desktop_review_clear(d, r.allocator)
 		d.problem = {}
+		if !app.desktop_preview_allowed(d.runtime, key.stamp, stopped) {return {state = .Refused}}
 		mode := app.Desktop_Mode.Instance_Run
 		if key.verb == DESKTOP_PREVIEW_CONCURRENT {mode = .Instance_Concurrent}
 		if key.verb == DESKTOP_PREVIEW_RELOAD {mode = .Instance_Reload}
@@ -258,9 +265,13 @@ desktop_preview :: proc(r: ^Reader, target: local.Target, mode: app.Desktop_Mode
 @(private)
 desktop_authorize :: proc(r: ^Reader, target: local.Target, action: app.Action, stopped: ^service.Signal) -> app.Desktop_Outcome {
 	d := &r.desktop
+	runtime := d.runtime
 	mode := d.review.choice.mode
 	defer desktop_review_clear(d, r.allocator)
-	if d.runtime == nil || d.runtime.selection == nil || d.runtime.launch == nil {return {state = .Refused}}
+	if runtime == nil || runtime.selection == nil {return {state = .Refused}}
+	if runtime.managed {
+		if !app.desktop_managed_ready(runtime) {return {state = .Refused}}
+	} else if runtime.launch == nil {return {state = .Refused}}
 	slots: [local.GRANT_TOKENS]string
 	operands, decoded := decode_operands(d.payload, &slots)
 	if !decoded {return {state = .Refused}}
@@ -281,11 +292,18 @@ desktop_authorize :: proc(r: ^Reader, target: local.Target, action: app.Action, 
 	}
 	if checked != d.review {return {state = .Stale}}
 	call := Desktop_Launch_Call{
-		runtime = d.runtime, stop = stopped,
+		runtime = runtime, stop = stopped,
 		admission = {ticket = action.ticket, key = action.desktop, choice = checked.choice, args = tail,
 			catalog_config_fd = -1, catalog_store_fd = -1},
 	}
-	if !d.runtime.selection(d.runtime.owner, action.desktop.stamp, &call, launch_desktop) {return {state = .Stale}}
+	defer if call.request != {} {runtime.managed_abandon(runtime.jobs, call.request)}
+	if runtime.managed {
+		selected: bool
+		call.request, selected = runtime.managed_select(runtime.jobs, checked.choice.mode, action.desktop.stamp, stopped)
+		if !selected || !app.desktop_generation_request_valid(call.request) {return {state = .Refused}}
+		if stopped != nil && service.signal_stopped(stopped) {return {state = .Stale}}
+	}
+	if !runtime.selection(runtime.owner, action.desktop.stamp, &call, launch_desktop) {return {state = .Stale}}
 	r.valid = false
 	return call.out
 }

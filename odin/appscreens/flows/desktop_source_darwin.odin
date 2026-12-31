@@ -299,8 +299,13 @@ consume_launch :: proc(user: rawptr) -> bool {
 catalog_run_action :: proc(s: ^Source_State, row: ^Workflow, action: appmodel.Action, input: []u8,
 	stop: ^appservice.Signal, confirmed: bool, a: mem.Allocator) -> appmodel.Desktop_Outcome {
 	d := &s.desktop
+	runtime := s.env.desktop
 	if d.run != 0 && (d.view.launch == .Pending || d.view.launch == .Requested || d.view.launch == .Indeterminate) {
 		return desktop_result(s, .Busy, "Wait for the previous run's durable journal.")
+	}
+	if runtime.managed && (!appmodel.desktop_managed_ready(runtime) ||
+	   (!confirmed && !appmodel.desktop_preview_allowed(runtime, action.desktop.stamp, stop))) {
+		return desktop_result(s, .Refused, "The installed app generation did not authorize this action.")
 	}
 	c: Catalog
 	open, problem := catalog_open(&s.native, &c, .Desktop, row.id, a)
@@ -316,7 +321,6 @@ catalog_run_action :: proc(s: ^Source_State, row: ^Workflow, action: appmodel.Ac
 	}
 	choice, review, ready := catalog_launch_prepare(s, action.desktop, &c, target, grant, args, u64(max(i64)), a)
 	if !ready {
-		if confirmed {desktop_discard(s)}
 		if catalog_close(&s.native, &c) != "" {return desktop_refused(s, .Busy)}
 		return desktop_result(s, .Refused, "This active revision and its exact inputs do not admit the requested launch.")
 	}
@@ -332,16 +336,28 @@ catalog_run_action :: proc(s: ^Source_State, row: ^Workflow, action: appmodel.Ac
 		catalog_offer(s)
 		return desktop_result(s, .Pending, "Review the exact target, inputs and access, then authorize launch once.")
 	}
+	if choice != d.choice {
+		if catalog_close(&s.native, &c) != "" {return desktop_refused(s, .Busy)}
+		return desktop_refused(s, .Conflict)
+	}
+	request: appmodel.Desktop_Generation_Request
+	defer if request != {} {runtime.managed_abandon(runtime.jobs, request)}
+	if runtime.managed {
+		selected: bool
+		request, selected = runtime.managed_select(runtime.jobs, .Catalog_Run, action.desktop.stamp, stop)
+		if !selected || !appmodel.desktop_generation_request_valid(request) {
+			if catalog_close(&s.native, &c) != "" {return desktop_refused(s, .Busy)}
+			return desktop_result(s, .Refused, "The installed app generation did not authorize this run.")
+		}
+	}
 	x := Desktop_Commit_State{source = s, c = &c, key = action.desktop, stop = stop, a = a}
-	if choice != d.choice || !s.env.desktop.selection(s.env.desktop.owner, action.desktop.stamp, &x, consume_launch) {
-		desktop_discard(s)
+	if !runtime.selection(runtime.owner, action.desktop.stamp, &x, consume_launch) {
 		if catalog_close(&s.native, &c) != "" {return desktop_refused(s, .Busy)}
 		return desktop_refused(s, .Conflict)
 	}
 	d.view.kind = .None // Consume before handing off, even on failure.
-	out, number := catalog_launch_send(s, action, &c, choice, grant, stop, a)
+	out, number := catalog_launch_send(s, action, &c, choice, request, grant, stop, a)
 	if c.open && catalog_close(&s.native, &c) != "" {out.state = .Indeterminate}
-	desktop_discard(s)
 	if number == 0 {return desktop_result(s, out.state, "Launch was not admitted.")}
 	d.run, d.run_choice, d.run_stamp, d.run_ticket = number, choice.catalog, action.desktop.stamp, action.ticket
 	d.view.run_stamp = d.run_stamp
@@ -375,6 +391,8 @@ source_desktop_act :: proc(state: rawptr, action: appmodel.Action, stop: ^appser
 	verb := Desktop_Verb(key.verb)
 	guarded := verb == .Publish || verb == .Activate || verb == .Authorize
 	if guarded && (!same_desktop_selection(key, d.view.key) || len(input) != 0) {return {state = .Stale}}
+	consumes_run_review := verb == .Authorize && d.view.kind == .Run
+	defer if consumes_run_review {desktop_discard(s)}
 	if d.unresolved && verb != .Recheck {return {state = .Indeterminate}}
 	if d.stamp != key.stamp {reset_desktop_stamp(s, key.stamp)}
 	d.clock = key.section_generation
@@ -417,7 +435,7 @@ source_desktop_act :: proc(state: rawptr, action: appmodel.Action, stop: ^appser
 		return catalog_activation(s, row, key, stop, verb == .Activate, a)
 	case .Preview_Run, .Authorize:
 		if !current || (verb == .Authorize && d.view.kind != .Run) {return desktop_refused(s, .Conflict)}
-		if verb == .Authorize && !catalog_take_offer(s) {desktop_discard(s); return {state = .Stale}}
+		if verb == .Authorize && !catalog_take_offer(s) {return {state = .Stale}}
 		return catalog_run_action(s, row, action, input, stop, verb == .Authorize, a)
 	case .Discard:
 		return desktop_result(s, .Completed, "Preview discarded.")

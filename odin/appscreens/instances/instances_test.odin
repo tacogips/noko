@@ -15,6 +15,7 @@ import appservice "../../appservice"
 import appshell "../../appshell"
 import barcheck "../../appshell/barcheck"
 import decide "../../appshell/decide"
+import jobs "../../desktopjobs"
 import execution "../../instanceexecution"
 import local "../../instanceexecution/local"
 import instances "../../instances"
@@ -2876,9 +2877,176 @@ desktop_source_case :: proc(user: rawptr, home: string) {
 	testing.expect_value(t, data.desktop.binding.digests.instance, reviewed.instance)
 	testing.expect_value(t, data.desktop.preview_id, 0)
 	testing.expect_value(t, target.root, fmt.tprintf("%s%s", home, FOLDER))
+	instance_generation_actions(t, &r, definition)
 }
 
 @(test)
 desktop_source_picker_preview_and_single_consent :: proc(t: ^testing.T) {
 	testing.expect(t, with_home(context.temp_allocator, t, desktop_source_case))
+}
+
+@(private = "file")
+Instance_Generation_Cut :: enum {Preflight_Refused, Missing, Select_Refused, Bad_Request, Selection_Stale, Stopped, Launch_Refused, Settings, Concurrent, Reload}
+
+@(private = "file")
+Instance_Generation_Probe :: struct {
+	t: ^testing.T, // lifetime: the synchronous test and its Source actions
+	stamp: appmodel.Desktop_Stamp,
+	cut: Instance_Generation_Cut,
+	mode: appmodel.Desktop_Mode,
+	request: appmodel.Desktop_Generation_Request,
+	review: appmodel.Desktop_Choice,
+	ticket: u64,
+	stop: ^appservice.Signal, // lifetime: one posted action and its callbacks
+	previews, selects, commits, launches, abandons: int,
+	in_commit: bool,
+}
+
+@(private = "file")
+instance_generation_probe :: proc(user: rawptr) -> ^Instance_Generation_Probe {
+	return (^Instance_Generation_Probe)((^jobs.Jobs)(user).authority.user)
+}
+
+@(private = "file")
+instance_generation_post :: proc(t: ^testing.T, r: ^Rig, p: ^Instance_Generation_Probe, key: appmodel.Desktop_Key,
+	input: []u8 = nil, offer: jobs.Offer = {}) -> appmodel.Desktop_State {
+	posted: bool
+	if offer.start != nil {
+		p.ticket, posted = appmodel.hub_post(r.hub, 0, 30, offer.view.serial, key.stamp)
+	} else {
+		p.ticket, posted = appmodel.hub_post_desktop(r.hub, 0, key, input = input)
+	}
+	if !testing.expect(t, posted) {return .None}
+	action, queued := appmodel.hub_begin_action(r.hub)
+	if !testing.expect(t, queued && action.ticket == p.ticket) {return .None}
+	out := offer.start(offer.user, action.ticket, key, p.stop) if offer.start != nil else
+		SCREEN.source.desktop_act(r.reader, action, p.stop)
+	appmodel.hub_finish_action(r.hub, action, appmodel.CODE_UNSUPPORTED, out)
+	turn(r)
+	return out.state
+}
+
+// Reuse the real private instance selected by the ordinary desktop test.
+// The offer callback is the same one Settings uses after its review.
+@(private = "file")
+instance_generation_actions :: proc(t: ^testing.T, r: ^Rig, definition: string) {
+	d := &r.reader.desktop
+	runtime := d.runtime
+	saved := runtime^
+	p := Instance_Generation_Probe{t = t, stamp = d.published.stamp, cut = .Preflight_Refused}
+	observe :: proc(user: rawptr) -> appmodel.Desktop_Stamp {return (^Instance_Generation_Probe)(user).stamp}
+	registry := jobs.Jobs{ready = true, authority = {user = &p, observe = observe}}
+	runtime^ = {owner = &p, jobs = &registry, observe = observe, managed = true,
+		selection = proc(user: rawptr, stamp: appmodel.Desktop_Stamp, ctx: rawptr, commit: appmodel.Desktop_Commit) -> bool {
+			p := (^Instance_Generation_Probe)(user)
+			p.commits += 1
+			testing.expect(p.t, p.selects == 1 && stamp == p.stamp)
+			p.in_commit = true
+			defer p.in_commit = false
+			return p.cut != .Selection_Stale && commit(ctx)
+		},
+		launch = proc(user: rawptr, admission: appmodel.Desktop_Admission, stop: ^appservice.Signal) -> appmodel.Desktop_Outcome {
+			testing.expect(instance_generation_probe(user).t, false, "managed launch used the ordinary callback")
+			return {state = .Failed}
+		},
+		managed_preflight = proc(user: rawptr, stamp: appmodel.Desktop_Stamp, stop: ^appservice.Signal) -> bool {
+			p := instance_generation_probe(user)
+			p.previews += 1
+			testing.expect(p.t, !p.in_commit && stamp == p.stamp && stop == p.stop)
+			return p.cut != .Preflight_Refused
+		},
+		managed_select = proc(user: rawptr, mode: appmodel.Desktop_Mode, stamp: appmodel.Desktop_Stamp, stop: ^appservice.Signal) -> (appmodel.Desktop_Generation_Request, bool) {
+			p := instance_generation_probe(user)
+			p.selects += 1
+			testing.expect(p.t, !p.in_commit && p.commits == 0 && mode == p.mode && stamp == p.stamp && stop == p.stop)
+			if p.cut == .Stopped {appservice.signal_stop(stop)}
+			return p.request, p.cut != .Select_Refused
+		},
+		managed_before_reserve = proc(user: rawptr, _: appmodel.Desktop_Generation_Request, _: ^appservice.Signal) -> bool {
+			testing.expect(instance_generation_probe(user).t, false, "Source used the Catalog reservation cut")
+			return false
+		},
+		managed_launch = proc(user: rawptr, admission: appmodel.Desktop_Admission, request: appmodel.Desktop_Generation_Request, stop: ^appservice.Signal) -> appmodel.Desktop_Outcome {
+			p := instance_generation_probe(user)
+			p.launches += 1
+			testing.expect(p.t, p.in_commit && request == p.request && stop == p.stop && admission.ticket == p.ticket &&
+				admission.key.stamp == p.stamp && admission.choice == p.review && admission.choice.mode == p.mode &&
+				admission.catalog_config_fd == -1 && admission.catalog_store_fd == -1 && admission.default_root == {})
+			return {state = .Refused if p.cut == .Launch_Refused else .Pending}
+		},
+		managed_abandon = proc(user: rawptr, request: appmodel.Desktop_Generation_Request) {
+			p := instance_generation_probe(user)
+			p.abandons += 1
+			testing.expect(p.t, !p.in_commit && request == p.request)
+		},
+	}
+	defer {
+		desktop_review_clear(d, r.reader.allocator)
+		runtime^ = saved
+	}
+
+	key := desktop_key(&d.published, DESKTOP_PREVIEW_RUN, d.published.generation, d.published.binding.revision)
+	{
+		stop: appservice.Signal
+		p.stop = &stop
+		testing.expect_value(t, instance_generation_post(t, r, &p, key), appmodel.Desktop_State.Refused)
+		testing.expect(t, p.previews == 1 && p.selects == 0 && d.preview_id == 0)
+		p.stop = nil
+	}
+	cases := [?]struct {
+		cut: Instance_Generation_Cut,
+		want: appmodel.Desktop_State,
+		counts: [4]int, // select, selection commit, managed launch, abandon
+	}{
+		{.Missing, .Refused, {0, 0, 0, 0}},
+		{.Select_Refused, .Refused, {1, 0, 0, 1}},
+		{.Bad_Request, .Refused, {1, 0, 0, 1}},
+		{.Selection_Stale, .Stale, {1, 1, 0, 1}},
+		{.Stopped, .Stale, {1, 0, 0, 1}},
+		{.Launch_Refused, .Refused, {1, 1, 1, 1}},
+		{.Settings, .Pending, {1, 1, 1, 1}},
+		{.Concurrent, .Pending, {1, 1, 1, 1}},
+		{.Reload, .Pending, {1, 1, 1, 1}},
+	}
+	for c, i in cases {
+		stop: appservice.Signal
+		p.stop = &stop
+		defer p.stop = nil
+		p.cut, p.request = c.cut, {session = {0 = 73}, serial = u64(i+1)}
+		if c.cut == .Bad_Request {p.request.serial = 0}
+		p.previews, p.selects, p.commits, p.launches, p.abandons = 0, 0, 0, 0, 0
+		verb := DESKTOP_PREVIEW_RUN
+		p.mode = .Instance_Run
+		input: []u8
+		operands: [posix.PATH_MAX+1]u8
+		if c.cut == .Concurrent {verb, p.mode = DESKTOP_PREVIEW_CONCURRENT, .Instance_Concurrent}
+		if c.cut == .Reload {
+			verb, p.mode = DESKTOP_PREVIEW_RELOAD, .Instance_Reload
+			n := copy(operands[:len(operands)-1], definition)
+			input = operands[:n+1]
+		}
+		key = desktop_key(&d.published, verb, d.published.generation, d.published.binding.revision)
+		if !testing.expect_value(t, instance_generation_post(t, r, &p, key, input), appmodel.Desktop_State.Committed) {return}
+		if !fed(t, r, .Published) {return}
+		testing.expect_value(t, p.previews, 1)
+		key = desktop_key(&d.published, DESKTOP_AUTHORIZE, d.published.preview_id, d.published.binding.revision)
+		p.review = d.published.review.choice
+		offer: jobs.Offer
+		if c.cut == .Settings {
+			seen := jobs.offer_snapshot(&registry, p.stamp)
+			taken: bool
+			offer, taken = jobs.offer_take(&registry, seen.serial, key)
+			if !testing.expect(t, taken) {return}
+		}
+		before_reserve := runtime.managed_before_reserve
+		if c.cut == .Missing {runtime.managed_before_reserve = nil}
+		if c.cut == .Reload {runtime.launch = nil}
+		out := instance_generation_post(t, r, &p, key, offer = offer)
+		runtime.managed_before_reserve = before_reserve
+		testing.expect_value(t, out, c.want)
+		testing.expect_value(t, [4]int{p.selects, p.commits, p.launches, p.abandons}, c.counts)
+		testing.expect(t, d.preview_id == 0 && d.payload == nil && d.offer == 0 && jobs.offer_snapshot(&registry, p.stamp).serial == 0)
+		testing.expect_value(t, instance_generation_post(t, r, &p, key, offer = offer), appmodel.Desktop_State.Stale)
+		if !fed(t, r, .Published) {return}
+	}
 }

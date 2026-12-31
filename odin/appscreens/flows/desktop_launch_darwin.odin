@@ -234,9 +234,9 @@ catalog_launch_prepare :: proc(s: ^Source_State, key: appmodel.Desktop_Key, c: ^
 // with the roots borrowed through launch and the real reserved number.
 @(private)
 catalog_launch_send :: proc(s: ^Source_State, action: appmodel.Action, c: ^Catalog, choice: appmodel.Desktop_Choice,
-	grant: []u8, stop: ^appservice.Signal, a: mem.Allocator) -> (appmodel.Desktop_Outcome, u64) {
+	request: appmodel.Desktop_Generation_Request, grant: []u8, stop: ^appservice.Signal, a: mem.Allocator) -> (appmodel.Desktop_Outcome, u64) {
 	runtime := s.env.desktop
-	if runtime.launch == nil || appservice.signal_stopped(stop) {return {state = .Refused}, 0}
+	if (!runtime.managed && runtime.launch == nil) || appservice.signal_stopped(stop) {return {state = .Refused}, 0}
 	config, store := c.config, c.store
 	// Closing the owner permits the same root to be locked by the child. Keep
 	// duplicates across the handoff, even when cleanup refuses the launch.
@@ -247,7 +247,7 @@ catalog_launch_send :: proc(s: ^Source_State, action: appmodel.Action, c: ^Catal
 		if posix.close(config_copy) != .OK {return {state = .Failed}, 0}
 		return {state = .Refused}, 0
 	}
-	out, number := catalog_launch_borrowed(s, action, c, choice, grant, stop, config_copy, store_copy, a)
+	out, number := catalog_launch_borrowed(s, action, c, choice, request, grant, stop, config_copy, store_copy, a)
 	config_closed := posix.close(config_copy) == .OK
 	store_closed := posix.close(store_copy) == .OK
 	if !config_closed || !store_closed {out.state = .Indeterminate}
@@ -256,11 +256,16 @@ catalog_launch_send :: proc(s: ^Source_State, action: appmodel.Action, c: ^Catal
 
 @(private)
 catalog_launch_borrowed :: proc(s: ^Source_State, action: appmodel.Action, c: ^Catalog, choice: appmodel.Desktop_Choice,
-	grant: []u8, stop: ^appservice.Signal, config_copy, store_copy: posix.FD, a: mem.Allocator) -> (appmodel.Desktop_Outcome, u64) {
+	request: appmodel.Desktop_Generation_Request, grant: []u8, stop: ^appservice.Signal,
+	config_copy, store_copy: posix.FD, a: mem.Allocator) -> (appmodel.Desktop_Outcome, u64) {
 	choice := choice
 	runtime := s.env.desktop
 	if catalog_close(&s.native, c) != "" {return {state = .Failed}, 0}
 	if appmodel.desktop_observe(runtime) != action.desktop.stamp || appservice.signal_stopped(stop) {return {state = .Stale}, 0}
+	if runtime.managed {
+		if !runtime.managed_before_reserve(runtime.jobs, request, stop) {return {state = .Refused}, 0}
+		if appmodel.desktop_observe(runtime) != action.desktop.stamp || appservice.signal_stopped(stop) {return {state = .Stale}, 0}
+	}
 	number, failure := runhome.reserve(s.native.home)
 	if failure.reason != .None {return {state = .Failed}, 0}
 	g, decoded := decode_grant(grant)
@@ -283,6 +288,7 @@ catalog_launch_borrowed :: proc(s: ^Source_State, action: appmodel.Action, c: ^C
 	s.desktop.run_root = pin
 	admission := appmodel.Desktop_Admission{ticket = action.ticket, key = action.desktop, choice = choice, args = args.args[:args.n],
 		catalog_config_fd = i32(config_copy), catalog_store_fd = i32(store_copy), default_root = pin}
+	if runtime.managed {return runtime.managed_launch(runtime.jobs, admission, request, stop), number}
 	return runtime.launch(runtime.jobs, admission, stop), number
 }
 
