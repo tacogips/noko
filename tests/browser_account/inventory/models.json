@@ -1529,13 +1529,55 @@
       },
       "historicalReferences": {
         "directedAndSimulation": {
-          "file": "bcs-nom1.json",
-          "revision": "5f6175aab7a2acec7b11edf26300cf8973857492",
-          "sha256": "91de6bea6c00f8ab845c678f7f41c4b27338faaf4df6d5713176b676bed40f61",
-          "traceCount": 0,
-          "directedExecutionLogsSupplied": false,
-          "checkExit": 1,
-          "laterDirectedLogReferencedByProofReadme": "bcs-nom2.log"
+          "file": "bcs-nom2.json",
+          "revision": "87661724b0f88e55192220c3d9539b25049f263a",
+          "sha256": "11fade1551c2ab6374012b7998bc028163be8891bab80c459960ec6a851a2846",
+          "traceCount": 1030,
+          "directedExecutionLogsSupplied": true,
+          "checkExit": 0,
+          "ledgerSha256": "3c9d4989a62267e77c316c077ab1a24dca3302aad7218d23a7bfa1d76c4ae190",
+          "imports": [
+            {
+              "path": "odin/localweb/account_predicates.qnt",
+              "sha256": "8c1a2f894dc0a32a9a78c837d702b9060af1fec292398e6e6b76f3d12c33f6fa"
+            }
+          ],
+          "mainLog": {
+            "path": ".riela/incoming/bcs-nom2.log",
+            "sha256": "1c09f4d8ad0e6536f40955b9ed426ee9cb7a3787a8fc13d929a3a3711852a6ef"
+          },
+          "executionLogs": {
+            "check": {
+              "path": ".riela/incoming/bcs-nom2-check.log",
+              "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+              "exit": 0,
+              "supplied": true
+            },
+            "nominal": {
+              "path": ".riela/incoming/bcs-nom2-nominal.log",
+              "sha256": "0c8fd4eac9337adfab3d9ededc41cf472d7a3c3ed39f226c27521962dd557cda",
+              "exit": 0,
+              "supplied": true
+            },
+            "disabled": {
+              "path": ".riela/incoming/bcs-nom2-disabled.log",
+              "sha256": "8f10c6df7e1f472e144ee185af54f46da4d5be4f7a55b2d235d490ef6d856a9e",
+              "exit": 0,
+              "supplied": true
+            },
+            "mutant": {
+              "path": ".riela/incoming/bcs-nom2-mutant.log",
+              "sha256": "5086353eeb4748e7e38d0c2b58d926133391724a2052d9c640850193128ba5d1",
+              "exit": 0,
+              "supplied": true
+            },
+            "sim": {
+              "path": ".riela/incoming/bcs-nom2-sim.log",
+              "sha256": "78b0575362dfe019950bcacf6932ac66a6423d23d014bd1eb7daf94ef239e7b6",
+              "exit": 0,
+              "supplied": true
+            }
+          }
         },
         "refutationSummary": "bcs-neg1.summary.json",
         "refutationRevision": "87661724b0f88e55192220c3d9539b25049f263a",
@@ -1544,7 +1586,31 @@
         "verificationRevision": "87661724b0f88e55192220c3d9539b25049f263a",
         "recordedStateCount": 73066,
         "recordedVerdict": "pass",
-        "recordedExit": 0
+        "recordedExit": 0,
+        "supersededDirectedAttempt": {
+          "file": "bcs-nom1.json",
+          "ledgerSha256": "e34fb88da95c63f95cf064b7abab3eef25e8c142856f950c9d05c1143dbb7321",
+          "revision": "5f6175aab7a2acec7b11edf26300cf8973857492",
+          "sha256": "91de6bea6c00f8ab845c678f7f41c4b27338faaf4df6d5713176b676bed40f61",
+          "traceCount": 0,
+          "checkExit": 1,
+          "checkLog": {
+            "path": "/Users/taco/noko-recovery-20261227-0838.1rUWluyB/finish-20261231/bcs-nom1-check.log",
+            "sha256": "adc1084cfd5c75a56a9b44693e4092751c667c231e3c75498389d2224fcde5f6",
+            "exit": 1,
+            "supplied": false
+          }
+        },
+        "verificationSummarySha256": "d6019468da93d1abeba60a50ceecd55d3ffd9b6eabbcaeb63d6173aee7ca2d14",
+        "verificationDriverLog": {
+          "path": ".riela/incoming/bcs-pos1.log",
+          "sha256": "19db5678bd392d9cce0fb680e767715f5fee20d915ecab6ced6ea930d4ce8f7a"
+        },
+        "refutationSummarySha256": "3ba56e88eb118a631f38ae0f1d59b2ff095db22bacbad2d2d7564648d642832b",
+        "refutationDriverLog": {
+          "path": ".riela/incoming/bcs-neg1.log",
+          "sha256": "32cc2590847adbb57231f5d1284873dcf32a00d53a13c2bbb304270e9f03cb67"
+        }
       },
       "operandFields": {
         "init": [],
@@ -3404,7 +3470,46 @@
           "revision": "5f6175aab7a2acec7b11edf26300cf8973857492",
           "sha256": "e4240a53e26c8d516836bfb44d4955f010dd9564888673a37594dea6ac503809",
           "traceCount": 1033,
-          "directedExecutionLogsSupplied": false
+          "directedExecutionLogsSupplied": true,
+          "checkExit": 0,
+          "ledgerSha256": "da2d62255647088737351987928ff29a22b942929f67952262fe3ea6efb76b9a",
+          "imports": [],
+          "mainLog": {
+            "path": ".riela/incoming/bcv-nom1.log",
+            "sha256": "a02f35e1f9974e5348cbeb8e4ab330f20f7e864892fb18c268e6edbf487aef47"
+          },
+          "executionLogs": {
+            "check": {
+              "path": ".riela/incoming/bcv-nom1-check.log",
+              "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+              "exit": 0,
+              "supplied": true
+            },
+            "nominal": {
+              "path": ".riela/incoming/bcv-nom1-nominal.log",
+              "sha256": "0664f12fc3de9f0f69ac52bdf78ac79ad93837f743d54498e03448c617ff6035",
+              "exit": 0,
+              "supplied": true
+            },
+            "disabled": {
+              "path": ".riela/incoming/bcv-nom1-disabled.log",
+              "sha256": "ffb0c82b06c47eb3eb91de2cbea85d5553aff49bffb7595ecb9ff5268181bff4",
+              "exit": 0,
+              "supplied": true
+            },
+            "mutant": {
+              "path": ".riela/incoming/bcv-nom1-mutant.log",
+              "sha256": "16c254ec107c317bd490bea39d8d63125e6ed0422ec77811c14e44f07f8a3efc",
+              "exit": 0,
+              "supplied": true
+            },
+            "sim": {
+              "path": ".riela/incoming/bcv-nom1-sim.log",
+              "sha256": "1825369dcf93033f3d9432ca5bfbbd96d32c8082db6c9dbb5e6d3ede86c51877",
+              "exit": 0,
+              "supplied": true
+            }
+          }
         },
         "refutationSummary": "bcv-neg1.summary.json",
         "refutationRevision": "5f6175aab7a2acec7b11edf26300cf8973857492",
@@ -3413,7 +3518,17 @@
         "verificationRevision": "5f6175aab7a2acec7b11edf26300cf8973857492",
         "recordedStateCount": 22710,
         "recordedVerdict": "pass",
-        "recordedExit": 0
+        "recordedExit": 0,
+        "verificationSummarySha256": "fefc514ee91fc5bffa6af5d4b1869360fd758097650b1ca2faa391c12f5ac375",
+        "verificationDriverLog": {
+          "path": ".riela/incoming/bcv-pos1.log",
+          "sha256": "7706692390e8d6d3fdee66fb79f696dc355a990432c2b7c3ee7d11ff5820902a"
+        },
+        "refutationSummarySha256": "f0c6e712d1a6c185dd8f70eea95b4be7d185e416446416461211d13480c8aecb",
+        "refutationDriverLog": {
+          "path": ".riela/incoming/bcv-neg1.log",
+          "sha256": "3fcdaf890b233d31c02f0e080d71869df4f61a9d52f1d9d1f9f7613b7c8171d2"
+        }
       },
       "operandFields": {
         "init": [],
@@ -4200,7 +4315,46 @@
           "revision": "67743bcffc47b660cb89defb8fb480fa2938030e",
           "sha256": "6cb7a4d89a15a09b356968b693e62fc6e24b0e3999e49d83f5497206d51ebba9",
           "traceCount": 1045,
-          "directedExecutionLogsSupplied": false
+          "directedExecutionLogsSupplied": true,
+          "checkExit": 0,
+          "ledgerSha256": "fa2b8d0d826239e5cce70f01d01edfe98e0cb2f2d6cfc29cf5c14981b527a4df",
+          "imports": [],
+          "mainLog": {
+            "path": ".riela/incoming/bcb-nom2.log",
+            "sha256": "9e31adad7c74d2fd3dfaa994c044b436589025e66f8d93608b528ed0e58456af"
+          },
+          "executionLogs": {
+            "check": {
+              "path": ".riela/incoming/bcb-nom2-check.log",
+              "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+              "exit": 0,
+              "supplied": true
+            },
+            "nominal": {
+              "path": ".riela/incoming/bcb-nom2-nominal.log",
+              "sha256": "b5dd562eb1e7b04ed3c65e09af7fb984ca3e2ea01b03da772b98ddd4f8a23234",
+              "exit": 0,
+              "supplied": true
+            },
+            "disabled": {
+              "path": ".riela/incoming/bcb-nom2-disabled.log",
+              "sha256": "7e203398939e48eb11239883b3e5090e1fba8be3f69dd9607614087bdf8fc312",
+              "exit": 0,
+              "supplied": true
+            },
+            "mutant": {
+              "path": ".riela/incoming/bcb-nom2-mutant.log",
+              "sha256": "efb2858db7587bcc2d3897af8010e8555e96345da0d013cb6e12c8f5d99c44c4",
+              "exit": 0,
+              "supplied": true
+            },
+            "sim": {
+              "path": ".riela/incoming/bcb-nom2-sim.log",
+              "sha256": "25c200b43fdd9c91c3adfb5e2d4dcaa7e18d4a116752f27d3cd2314de6964a97",
+              "exit": 0,
+              "supplied": true
+            }
+          }
         },
         "refutationSummary": "bcb-neg1.summary.json",
         "refutationRevision": "67743bcffc47b660cb89defb8fb480fa2938030e",
@@ -4213,7 +4367,17 @@
         "verificationLog": "bcb-pos1-safe-step.log",
         "verificationLogSha256": "dd7b209ee131b8a41c2ac8ac4f0a32c68420a1fb73ad5245d08eb148cc830285",
         "verificationElapsedSeconds": 180.885,
-        "verificationCleanup": "EPERM; all children reported gone"
+        "verificationCleanup": "EPERM; all children reported gone",
+        "verificationSummarySha256": "648e53e546bdad9f8ac645f17820dc94c47c1e8282840d72791e5ce1c91b85df",
+        "verificationDriverLog": {
+          "path": ".riela/incoming/bcb-pos1.log",
+          "sha256": "f6cab8a46b3249eb82f9245a90a6265dc2da89836705894bff734aaf87273ee9"
+        },
+        "refutationSummarySha256": "aefc47e6ee4b05fbda7b8d6b05143b67c1edd6c20cc7f1bd4d6936369ebe975d",
+        "refutationDriverLog": {
+          "path": ".riela/incoming/bcb-neg1.log",
+          "sha256": "ceb1dc92a42f0a639bd1516b8b3adb1f512a18b13d79b91b340e27c064b411e9"
+        }
       },
       "finiteBounds": {
         "incarnation": [1, 2],
@@ -4913,9 +5077,17 @@
           "revision": "2b9c99f9529593e49620c3ddd8da10fe127340ed",
           "sha256": "54b49834601884d388c5662c7d697e8d6d8e5151b342c7fb40f638f841677378",
           "traceCount": 1024,
-          "directedExecutionLogsSupplied": false,
+          "directedExecutionLogsSupplied": true,
           "supplementalPrefix": {
-            "names": ["opened", "queued", "borrowed", "returned", "drained", "reusedReturned", "logoutPending"],
+            "names": [
+              "opened",
+              "queued",
+              "borrowed",
+              "returned",
+              "drained",
+              "reusedReturned",
+              "logoutPending"
+            ],
             "commandArguments": [
               "quint",
               "test",
@@ -4928,7 +5100,52 @@
               "rust",
               "--seed=12345"
             ],
-            "tracePaths": []
+            "tracePaths": [],
+            "executionLog": {
+              "path": "/Users/taco/noko-recovery-20261227-0838.1rUWluyB/finish-20261231/bch-nom3-prefix.log",
+              "sha256": "76e6665d86472f22027ab389100517d7a9ac7e0570a821ccee964ae3a95f6b30",
+              "exit": 0,
+              "supplied": false
+            }
+          },
+          "checkExit": 0,
+          "ledgerSha256": "b6608ae7090b4ee5abd4549e94524a07bae364d60559a7d9038f5b18ea1c5ac2",
+          "imports": [],
+          "mainLog": {
+            "path": ".riela/incoming/bch-nom3.log",
+            "sha256": "553ae9825c866e13a565827a80cf72d2ce335da7d67553481b3a11fb97fb9e44"
+          },
+          "executionLogs": {
+            "check": {
+              "path": ".riela/incoming/bch-nom3-check.log",
+              "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+              "exit": 0,
+              "supplied": true
+            },
+            "nominal": {
+              "path": ".riela/incoming/bch-nom3-nominal.log",
+              "sha256": "b96a4504158fc966efc55f36a4a0f34d6dc550288c53655cb8d633cdbc812a3c",
+              "exit": 0,
+              "supplied": true
+            },
+            "disabled": {
+              "path": ".riela/incoming/bch-nom3-disabled.log",
+              "sha256": "3d573923167070a3f0c459754f941fef80dbea25d6b2880169c92dd725c2811f",
+              "exit": 0,
+              "supplied": true
+            },
+            "mutant": {
+              "path": ".riela/incoming/bch-nom3-mutant.log",
+              "sha256": "9e673bb7650c04ebc518c23fb2008b59ee9b0788fff1419661dd07e517db3108",
+              "exit": 0,
+              "supplied": true
+            },
+            "sim": {
+              "path": ".riela/incoming/bch-nom3-sim.log",
+              "sha256": "c5ff7eb46971aa7b34e3c4868071a15afa55d9d153faa6dd1da5c22f5fd69a57",
+              "exit": 0,
+              "supplied": true
+            }
           }
         },
         "refutationSummary": "bch-neg1.summary.json",
@@ -4938,7 +5155,17 @@
         "verificationRevision": "2b9c99f9529593e49620c3ddd8da10fe127340ed",
         "recordedStateCount": 2811183,
         "recordedVerdict": "pass",
-        "recordedExit": 0
+        "recordedExit": 0,
+        "verificationSummarySha256": "89088233ad04a9a171cd34228d124614a44eb4055763748220e6ed944905bf89",
+        "verificationDriverLog": {
+          "path": ".riela/incoming/bch-pos1.log",
+          "sha256": "75e8f6a34156f59f64f43714e6d857439ca614aabb8af21e07e3e0f18cd887d3"
+        },
+        "refutationSummarySha256": "366c94db6b2e37761dcd53c922dea3ce5a2a5b02a1ba3fe9bc8d7be4731b0eb6",
+        "refutationDriverLog": {
+          "path": ".riela/incoming/bch-neg1.log",
+          "sha256": "b87bc7648c8c502471354ba8c2f218a025e59f8c9b462d449b49e515b71fe8eb"
+        }
       },
       "operandFields": {
         "init": [],
@@ -5455,7 +5682,46 @@
           "revision": "2b9c99f9529593e49620c3ddd8da10fe127340ed",
           "sha256": "dcd7071918bbb04eb4ef79cbbb087bf20ffcc662d88aae16caeb1479ba4538bc",
           "traceCount": 1047,
-          "directedExecutionLogsSupplied": false
+          "directedExecutionLogsSupplied": true,
+          "checkExit": 0,
+          "ledgerSha256": "1e92f88886cce352b3d4d339812d8a656d26ca4262e3c33cfabc62a8de26c62b",
+          "imports": [],
+          "mainLog": {
+            "path": ".riela/incoming/bcp-nom2.log",
+            "sha256": "edb879cec3cd5115e6c4586e9a56ff087df6f474bb7a31a865f5f37fbf59f5c0"
+          },
+          "executionLogs": {
+            "check": {
+              "path": ".riela/incoming/bcp-nom2-check.log",
+              "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+              "exit": 0,
+              "supplied": true
+            },
+            "nominal": {
+              "path": ".riela/incoming/bcp-nom2-nominal.log",
+              "sha256": "b3f2c70c97f6e57e04aa12882a373cd86105ee244d5a09c83f087f9fd89fd4b2",
+              "exit": 0,
+              "supplied": true
+            },
+            "disabled": {
+              "path": ".riela/incoming/bcp-nom2-disabled.log",
+              "sha256": "b277d55b6f769044e8f8989f5a4bdd86732f08278805d4ce1bd442973c25ec72",
+              "exit": 0,
+              "supplied": true
+            },
+            "mutant": {
+              "path": ".riela/incoming/bcp-nom2-mutant.log",
+              "sha256": "d6b01fc97f07f440125c26638f0682f207cdc97fe26f848a32a410cbfb00dd86",
+              "exit": 0,
+              "supplied": true
+            },
+            "sim": {
+              "path": ".riela/incoming/bcp-nom2-sim.log",
+              "sha256": "119a1c2625856fe4ccd5ca59f5b2f0d2685e66abf642596d427780f7795245e7",
+              "exit": 0,
+              "supplied": true
+            }
+          }
         },
         "refutationSummary": "bcp-neg1.summary.json",
         "refutationRevision": "2b9c99f9529593e49620c3ddd8da10fe127340ed",
@@ -5464,7 +5730,17 @@
         "verificationRevision": "2b9c99f9529593e49620c3ddd8da10fe127340ed",
         "recordedStateCount": 15773073,
         "recordedVerdict": "pass",
-        "recordedExit": 0
+        "recordedExit": 0,
+        "verificationSummarySha256": "0bea6539d84ea948557b593bfe39c64b1b541d1bea494ec6ee0bfb591ccf3d44",
+        "verificationDriverLog": {
+          "path": ".riela/incoming/bcp-pos1.log",
+          "sha256": "6e479482e1ba53b4a6f77292e8b2c066889e9bf2a6cf285f40d4f141e2d1d05a"
+        },
+        "refutationSummarySha256": "b7aba927b0437636ab5e7c676fdc55c1a2bb215c38da5d12c6084db05dcf3961",
+        "refutationDriverLog": {
+          "path": ".riela/incoming/bcp-neg1.log",
+          "sha256": "153763ada6025bcc1712e079292710c64fd565f9bcffba89caf87b8d6c200d2e"
+        }
       },
       "operandFields": {
         "init": [],
@@ -6132,11 +6408,14 @@
     }
   ],
   "reconciliationNotes": [
-    "S: bcs-nom1.json is the failed check at 5f6175aab7a2acec7b11edf26300cf8973857492 (exit 1, zero traces, different model bytes). It supplies intended names only. README cites bcs-nom2.log, which was not supplied. Obtain its complete keyed record before accepting executed Selector name/path coverage.",
-    "H: the historical directed packet includes a separate seven-helper prefix run in addition to the three specified directed filters. Preserve it as supplemental evidence with no ITF; it adds no names to the three canonical arrays.",
-    "The supplied nominal ledgers contain expected-name arrays and log references, with no complete directed execution logs in the packet. Matching trace filenames independently supports nominal and mutant names for V/B/H/P. Disabled execution names and terminal reports require the complete original logs.",
-    "Historical commands include explicit --main, and in simulation explicit --init, --step and --verbosity; the reviewed future commands use the ceremony design forms. Keep each receipt keyed to its actual invocation and options.",
-    "The design requires an ordered comparator but supplies no complete cross-model field order. The inventory proposes the pinned declaration order for independent review before any first-difference freeze.",
+    "S: bcs-nom2.json records a successful run at 87661724b0f88e55192220c3d9539b25049f263a with 1,030 traces. The earlier bcs-nom1.json check failed on different Selector source bytes and is recorded separately.",
+    "All five successful ledgers match the model and transitive-import SHA-256 digests at the pinned 67743bcff revision. The reviewed design and pinned declarations supply the expectations. The ledgers confirm the required trace paths, and the 15 directed execution logs confirm the expected ordered names and counts.",
+    "The current incoming packet supplies all five check, nominal, disabled, mutant and simulation logs with SHA-256 digests matching their ledgers. The check logs are zero-byte originals with exit 0 recorded in the ledgers. All five main directed-run logs are present and agree with the ledger steps and terminal trace counts.",
+    "V: the actual incoming bcv-nom1.json SHA-256 is da2d62255647088737351987928ff29a22b942929f67952262fe3ea6efb76b9a. The independent review lists da2d62255648088737351987928ff29a22b942929f67952262fe3ea6efb76b9a. The packet ledger matches the pinned View source and the supplied execution log digests, names and trace paths. Reconcile the ledger digest in independent re-review.",
+    "H: bch-nom3.json records the successful seven-helper prefix run separately. Its raw log is external to the packet. The prefix run adds neither ITF paths nor names to the canonical directed arrays.",
+    "The packet supplies all five verification and all five refutation driver logs and keyed summaries. The driver logs agree with the summaries. The individual safe-step and named refutation engine logs are external to this packet, with paths, SHA-256 digests and exit codes recorded in the summaries.",
+    "Historical commands include explicit --main, and in simulation explicit --init, --step and --verbosity. Keep each receipt keyed to its actual invocation and options. The reviewed future commands use the ceremony design forms.",
+    "Each explicit comparisonOrder follows pinned variable declarations, then record field declarations at every nesting level. Independent review confirmed the S/V/B/H/P arrays of 47/37/137/55/48 fields.",
     "B: exhaustive binding verification remains no verdict at the original 180 s limit, exit 1 after 180.885 s with cleanup EPERM and all children reported gone. Preserve the original record with no identical retry, reduced search, timeout adjustment or substitute verdict."
   ]
 }
