@@ -2,6 +2,7 @@
 
 import ast
 import json
+import os
 from pathlib import Path
 import shlex
 import shutil
@@ -10,9 +11,13 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+import check_modes  # noqa: E402
+
 SERVICE = Path("tests/native_completion/services")
 PACKAGES = (
     "odin/quotaquery/consumer", "odin/quotaquery/local/consumer",
@@ -233,19 +238,25 @@ class OrdinaryServices(unittest.TestCase):
             self.assertFalse(log.exists(), str(log))
 
     def test_ordinary_modes_keep_all_service_controls_without_delivery(self):
-        for release in ("", "1"):
+        for release in (None, "", "1"):
             with self.subTest(release=release):
-                result, calls = self.invoke(env={**DELIVERY, "ODIN_CHECK_RELEASE": release})
+                selector = {} if release is None else {"ODIN_CHECK_RELEASE": release}
+                with patch.dict(os.environ, {"ODIN_CHECK_RELEASE": release or ""}):
+                    modes = check_modes.select(("none", "speed"))
+                    tool_flag = check_modes.tool()
+                self.assertEqual(tool_flag, f"-o:{modes[-1]}")
+                result, calls = self.invoke(env={**DELIVERY, **selector})
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn("Matched all 26 named offline exporter fixtures.", result.stdout)
                 self.assertIn("Approved delivery remains outstanding.", result.stdout)
                 builds = [args for role, args, _, _ in calls if role == "odin"]
-                modes = ("none", "speed") if release else ("none",)
+                self.assertEqual(len(builds), len(PACKAGES) * (2 if release == "1" else 1) + 2)
                 self.assertEqual([(args[1], args[2]) for args in builds],
-                                 [(package, "-o:" + mode) for mode in modes for package in PACKAGES]
-                                 + [(package, "-o:" + modes[-1]) for package in
+                                 [(package, f"-o:{mode}") for mode in modes for package in PACKAGES]
+                                 + [(package, tool_flag) for package in
                                     ("tests/quotaquery/consumer", "tests/quotaquery/service_fixture")])
                 for args in builds:
+                    self.assertEqual([flag for flag in args if flag.startswith("-o:")], [args[2]])
                     self.assertIn("-debug", args)
                     self.assertTrue({"-vet", "-vet-nil-deref", "-vet-uninitialized", "-vet-atomic-access"}
                                     <= set(args))

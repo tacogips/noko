@@ -8,7 +8,10 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1]))
+sys.path.insert(0, str(HERE.parents[2] / "scripts"))
+import check_modes  # noqa: E402
 from native_tests import Rejected, clean, exact  # noqa: E402
+
 BASE = ["-debug", "-vet", "-vet-nil-deref", "-vet-uninitialized", "-vet-atomic-access",
         "-custom-attribute:raven_checked,raven_wrap"]
 UNITS = ["-build-mode:test", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
@@ -26,7 +29,7 @@ def require(actual, expected, description):
 
 
 def expected(matrix, modes, requested):
-    if modes not in (["none"], ["none", "speed"]):
+    if modes != check_modes.select(["none", "speed"]):
         raise ValueError("invalid social mode matrix")
     if len(set(requested)) != len(requested) or not set(requested) <= matrix.keys():
         raise ValueError("invalid social diagnostic selection")

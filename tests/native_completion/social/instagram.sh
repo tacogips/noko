@@ -1,3 +1,5 @@
+. scripts/check-modes.sh
+
 run_case instagram-units units "$offline" "$suite/instagram" 4 \
     instagram_test.instagram_specs_examples_and_grants,instagram_test.instagram_nested_graph_queries,instagram_test.instagram_writer_schema_and_scope,instagram_test.instagram_webhook_raw_body_and_unknown_fields
 run_case instagram-saved-units units "$offline" "$suite/instagram/workflow" 3 \

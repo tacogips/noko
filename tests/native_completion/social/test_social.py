@@ -19,6 +19,9 @@ from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+import check_modes  # noqa: E402
+
 SUPPORT = HERE.relative_to(ROOT)
 MATRIX = json.loads((HERE / "matrix.json").read_text())
 X_TLS = "odin/connectors/soceffects/processing_tls_fixture.py"
@@ -141,17 +144,18 @@ class BuildControls(unittest.TestCase):
     def test_one_producer_for_exact_recipe_and_distinct_optimization(self):
         self.owner.register("first", self.recipe)
         self.owner.register("second", self.recipe)
-        speed = [*self.recipe[:-1], "-o:speed"]
-        self.owner.register("speed", speed)
+        with patch.dict(os.environ, {"ODIN_CHECK_RELEASE": "1"}):
+            optimized = [*self.recipe[:-1], check_modes.tool()]
+        self.owner.register("optimized", optimized)
         self.owner.seal()
         with patch.object(builds.subprocess, "run", side_effect=self.successful_build) as compiler, contextlib.redirect_stdout(io.StringIO()) as output:
             self.assertEqual(self.owner.use("first", self.recipe), 0)
             self.assertEqual(self.owner.use("second", self.recipe), 0)
-            self.assertEqual(self.owner.use("speed", speed), 0)
+            self.assertEqual(self.owner.use("optimized", optimized), 0)
             self.owner.complete()
         self.assertEqual(compiler.call_count, 2)
         self.assertEqual(output.getvalue().splitlines(), [
-            str(self.root / "bin/first"), str(self.root / "bin/first"), str(self.root / "bin/speed"),
+            str(self.root / "bin/first"), str(self.root / "bin/first"), str(self.root / "bin/optimized"),
         ])
 
     def test_failed_or_partial_producer_is_never_retried(self):
@@ -231,7 +235,7 @@ class LauncherControls(unittest.TestCase):
         self.worker = self.put("pair/noko-storage", "#!/bin/sh\nexit 0\n", executable=True)
         shutil.copytree(HERE, self.root / SUPPORT, ignore=shutil.ignore_patterns("__pycache__"))
         files = ["tests/native_completion/social.sh", "tests/native_tests.py",
-                 "scripts/check-modes.sh", "scripts/odin_paths.py", *MATRIX["sha256"]]
+                 "scripts/check-modes.sh", "scripts/check_modes.py", "scripts/odin_paths.py", *MATRIX["sha256"]]
         for file in files:
             self.put(file, (ROOT / file).read_bytes())
         for entry in MATRIX["cases"].values():
@@ -352,7 +356,8 @@ if output.name == 'googlemarketing-driver':
         outputs = Counter(Path(args[-1].removeprefix("-out:")).name for args in compiled)
         self.assertEqual(outputs["service-fixture"], 1)
         self.assertEqual(outputs["googlemarketing-driver"], 1)
-        self.assertTrue(all("-o:none" in args and "-o:speed" not in args for args in compiled))
+        for args in compiled:
+            self.assertEqual([flag for flag in args if flag.startswith("-o:")], ["-o:none"])
         for _, _, _, env in observed:
             self.assertTrue({"ODIN_TEST_NAMES", "HTTPS_PROXY", "NOKO_INSTAGRAM_TEST_PORT",
                              "PYTHONOPTIMIZE", "PYTHONPATH"}.isdisjoint(env))
@@ -386,22 +391,33 @@ if output.name == 'googlemarketing-driver':
 
     def test_release_diagnostic_modes_add_speed_and_keep_single_strict_driver(self):
         selected = "claims-units x-processing-tls x-reader-units x-reader-probe instagram-tls"
+        with patch.dict(os.environ, {"ODIN_CHECK_RELEASE": "1"}):
+            modes = check_modes.select(["none", "speed"])
+            driver_mode = check_modes.tool()
+        self.assertEqual(driver_mode, f"-o:{modes[-1]}")
         evidence = self.check_exit(self.launch(selected, "1"), 0)
         observed = self.records()
         compiled = [args for kind, args, *_ in observed if kind == "compile"]
+        self.assertEqual(len(compiled), 7)
+        for args in compiled:
+            self.assertEqual(sum(flag.startswith("-o:") for flag in args), 1)
+        expected_flags = Counter({f"-o:{mode}": 3 for mode in modes})
+        expected_flags[driver_mode] += 1
         self.assertEqual(Counter(flag for args in compiled for flag in args if flag.startswith("-o:")),
-                         {"-o:none": 3, "-o:speed": 4})
+                         expected_flags)
         self.assertEqual(sum("-define:NOKO_X_PROCESSING_TLS_TEST=true" in row for row in compiled), 2)
-        self.check_new_invocations(observed, evidence, ["none", "speed"])
+        self.check_new_invocations(observed, evidence, modes)
 
     def test_omitted_case_equal_count_substitution_duplicate_wrong_mode_and_changed_inventory(self):
+        with patch.dict(os.environ, {"ODIN_CHECK_RELEASE": "1"}):
+            wrong_mode = check_modes.tool().removeprefix("-o:")
         cases = [
             (SUPPORT / "x.sh", "run_case x-reader-probe x_reader_probe", ""),
             (SUPPORT / "x.sh", X_TEST, "soc_effects.unrelated"),
             (SUPPORT / "x.sh", "run_case x-reader-probe x_reader_probe",
              "run_case x-reader-probe x_reader_probe\nrun_case x-reader-probe x_reader_probe"),
             (SUPPORT / "x.sh", '"$unit_mode" -define:NOKO_X_PROCESSING_TLS_TEST=true',
-             '"speed" -define:NOKO_X_PROCESSING_TLS_TEST=true'),
+             f'"{wrong_mode}" -define:NOKO_X_PROCESSING_TLS_TEST=true'),
             (SUPPORT / "inventory.json", '"ga_channel_group"', '"wrong_group"'),
         ]
         for file, needle, replacement in cases:
@@ -419,6 +435,33 @@ if output.name == 'googlemarketing-driver':
         for result in (self.launch(worker=other), self.launch(""), self.launch("x-probe x-probe")):
             self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertEqual(self.records(), [])
+
+    def test_invalid_release_mode_refuses_before_dispatch(self):
+        for value in ("0", "true", "yes", "11", " 1"):
+            with self.subTest(value=value):
+                result = self.launch("x-processing-tls instagram-tls", value)
+                evidence = self.check_exit(result, 2)
+                self.assertIn(f"ODIN_CHECK_RELEASE must be 1, or unset or empty, got '{value}'", result.stderr)
+                self.assertEqual(coverage.rows(evidence / "dispatch.tsv"), [])
+                self.assertEqual(self.records(), [])
+                shutil.rmtree(self.evidence)
+
+    def test_release_rejects_shell_mode_matrix_drift_before_dispatch(self):
+        # Change the copied shell helper while coverage uses the Python helper.
+        helper = "scripts/check-modes.sh"
+        original = (self.root / helper).read_text()
+        for override in (
+            'check_modes=${check_modes% *}',
+            'check_modes="$check_modes $check_tool"',
+            'check_modes="$check_tool ${check_modes% *}"',
+        ):
+            with self.subTest(override=override):
+                self.put(helper, f"{original}\n{override}\n")
+                result = self.launch("x-processing-tls instagram-tls", "1")
+                self.check_exit(result, 1)
+                self.assertIn("Social coverage: invalid social mode matrix", result.stderr)
+                self.assertEqual(self.records(), [])
+                shutil.rmtree(self.evidence)
 
     def test_failure_and_signal_are_not_overwritten_by_later_success(self):
         self.peer("tests/socialnative/googlemarketing/probe.py", "os.kill(os.getpid(), signal.SIGTERM)")
