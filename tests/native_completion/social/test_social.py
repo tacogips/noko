@@ -31,8 +31,11 @@ X_SUITE = "tests/socialnative/x"
 X_PROBE = f"{X_SUITE}/probe.py"
 X_DRIVER_CONTROLS = tuple(f"{X_SUITE}/{name}.py" for name in (
     "attached_cases", "probe_framing_test", "writer_workspace_test",
+    "driver_directory_descriptor_test", "race_harness_test",
 ))
-X_ORACLE = f"{X_SUITE}/race_oracle_test.py"
+X_OFFLINE_CONTROLS = tuple(f"{X_SUITE}/{name}.py" for name in (
+    "race_abi_test", "race_oracle_test", "race_bridge_inspection_test",
+))
 X_FLAGS = ("-define:NOKO_X_RACE_AUDIT=true", "-define:NOKO_X_ATTACHED_JOURNAL_FIXTURE=true")
 X_EXECUTION_FLAG = "-define:NOKO_X_EXECUTION_TLS_TEST=true"
 X_SCENARIOS = (
@@ -72,12 +75,20 @@ x_race_report = load("social_x_race_report", HERE / "x_race_report.py")
 x_decoder_tls = load("social_x_decoder_tls", HERE / "x_decoder_tls.py")
 
 
-def race_receipts(digest):
+def race_receipts(digest, *, settlement_stage="settlement-terminals"):
     for sample in ("unrestricted", *(f"{case}-{role}" for case in x_race_report.PAIR_CONTROLS for role in (1, 2))):
         for stage in ("binding", "peer-observation", "prediction", "historical_headers",
-                      "historical_wire", "terminals", "settlement_terminals"):
+                      "historical_wire", "terminals"):
             yield {"sample": sample, "stage": stage, "binary_sha256": digest,
                    "value": {}, "any": True, "passed": True}
+        # RaceCoordinator.settle emits one row for both independently reopened readers.
+        terminal = dict(returncode=0, error=None, header="0 Complete 1 true", stdout_bytes=91, stderr_bytes=0)
+        yield dict(sample=sample, stage=settlement_stage, status=terminal, reapply=terminal,
+                   predictions=[
+                       dict(cause=cause, header=terminal["header"], phase=1,
+                            selected=False, frame=True, issued_overlap=False)
+                       for cause in ("status-verified-receipt", "verified-receipt")
+                   ])
     for sample in x_race_report.FAULTS:
         for stage in ("prediction", "terminal"):
             yield dict(sample=sample, stage=stage, value={})
@@ -122,6 +133,32 @@ class PeerControls(unittest.TestCase):
                         x_race_report.check_report(binary, evidence)
                     else:
                         with self.assertRaises(ValueError):
+                            x_race_report.check_report(binary, evidence)
+
+    def test_x_race_report_requires_one_current_settlement_receipt_after_prediction(self):
+        with tempfile.TemporaryDirectory() as directory:
+            binary, evidence = (Path(directory) / name for name in ("driver", "race.jsonl"))
+            binary.write_bytes(b"recording executable")
+            rows = list(race_receipts(hashlib.sha256(binary.read_bytes()).hexdigest()))
+            position = next(i for i, row in enumerate(rows) if row["stage"] == "settlement-terminals")
+            settlement = rows[position]
+            candidates = {
+                "native": rows,
+                "stale spelling": [*rows[:position], dict(settlement, stage="settlement_terminals"),
+                                   *rows[position + 1:]],
+                "missing": rows[:position] + rows[position + 1:],
+                "duplicate": [*rows, settlement],
+                "before prediction": [settlement, *rows[:position], *rows[position + 1:]],
+            }
+            for name, candidate in candidates.items():
+                with self.subTest(name=name):
+                    evidence.write_text("".join(json.dumps(row) + "\n" for row in candidate))
+                    evidence.chmod(0o600)
+                    if name == "native":
+                        x_race_report.check_report(binary, evidence)
+                    else:
+                        message = "before its prediction" if name == "before prediction" else "coverage differs"
+                        with self.assertRaisesRegex(ValueError, message):
                             x_race_report.check_report(binary, evidence)
 
     def test_reader_redacts_untrusted_child_diagnostics(self):
@@ -266,7 +303,7 @@ class BuildControls(unittest.TestCase):
 
 
 PEERS = (
-    "tests/soceffects/probe.py", X_PROBE, *X_DRIVER_CONTROLS, X_ORACLE, X_EXECUTION_TLS, X_READER,
+    "tests/soceffects/probe.py", X_PROBE, *X_DRIVER_CONTROLS, *X_OFFLINE_CONTROLS, X_EXECUTION_TLS, X_READER,
     "tests/socialnative/youtube/probe.py", "tests/socialnative/thread/thread_probe.py",
     "tests/socialnative/thread/thread_cli.py", str(SUPPORT / "thread_refusals.py"),
     "tests/socialnative/instagram/probe.py", "tests/socialnative/tiktokbusiness/probe.py",
@@ -359,7 +396,7 @@ if output.name == 'googlemarketing-driver':
     {failure or 'pass'}
 """
 
-    def peer(self, peer, suffix=None):
+    def peer(self, peer, suffix=None, *, settlement_stage="settlement-terminals"):
         if suffix is None:
             suffix = ""
             if peer == X_TLS:
@@ -383,7 +420,7 @@ driver = Path(sys.argv[sys.argv.index('--driver') + 1])
 assert Path(sys.argv[sys.argv.index('--work-root') + 1]).is_dir()
 report = Path(sys.argv[sys.argv.index('--race-report') + 1])
 with report.open('x') as stream:
-    for row in {list(race_receipts("DIGEST"))!r}:
+    for row in {list(race_receipts("DIGEST", settlement_stage=settlement_stage))!r}:
         if 'binary_sha256' in row:
             row['binary_sha256'] = hashlib.sha256(driver.read_bytes()).hexdigest()
         stream.write(json.dumps(row) + '\\n')
@@ -473,11 +510,16 @@ with report.open('x') as stream:
         ])
         self.assertTrue(probe_args[4].endswith("/cases/x-probe/tmp"))
         self.assertEqual(Path(probe_cwd), self.root)
+        self.assertIn("X authenticated race report completed.", (evidence / "logs/x-probe.log").read_text())
         controls = [(args, env) for kind, args, _, env in observed if kind in X_DRIVER_CONTROLS]
         self.assertEqual([args[0] for args, _ in controls], list(X_DRIVER_CONTROLS))
         for args, env in controls:
             self.assertEqual(args[1:6], ["--driver", driver, "--openssl", "/usr/bin/openssl", "--work-root"])
-            self.assertIn("TMPDIR", env)
+            self.assertEqual(len(args), 7)
+            self.assertTrue(args[6].endswith("/tmp"))
+            self.assertTrue(all(key in env for key in ("HOME", "TMPDIR")))
+        self.assertEqual([args for kind, args, _, _ in observed if kind in X_OFFLINE_CONTROLS],
+                         [[peer, "-v"] for peer in X_OFFLINE_CONTROLS])
         execution = [(args, cwd) for kind, args, cwd, _ in observed if kind == X_EXECUTION_TLS]
         self.assertEqual([args[1] for args, _ in execution], [name for name, _ in X_SCENARIOS])
         self.assertTrue(all(cwd.endswith("/none") and "/cases/x-" in cwd for _, cwd in execution))
@@ -588,6 +630,16 @@ for row in {x_decoder_tls.ROWS[:-1]!r}:
         log = evidence / "logs/x-posts-decoder-coverage-none.log"
         self.assertIn("incomplete decoder row receipts", log.read_text())
         self.assertTrue(log.read_text().endswith("\nExit status: 1\n"))
+
+    def test_x_probe_rejects_stale_settlement_receipts_from_a_successful_peer(self):
+        self.peer(X_PROBE, settlement_stage="settlement_terminals")
+        evidence = self.check_exit(self.launch("x-probe"), 1)
+        log = evidence / "logs/x-probe.log"
+        self.assertTrue((evidence / "x-race.jsonl").is_file())
+        self.assertIn("X race report rejected (ValueError)", log.read_text())
+        self.assertTrue(log.read_text().endswith("\nExit status: 1\n"))
+        self.assertEqual(coverage.rows(evidence / "cases.tsv"), [["case", "exit"], ["x-probe", "1"]])
+        self.assertIn(["x-probe", "1", str(log)], coverage.rows(evidence / "commands.tsv"))
 
     def test_invalid_release_mode_refuses_before_dispatch(self):
         for value in ("0", "true", "yes", "11", " 1"):

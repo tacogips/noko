@@ -1,4 +1,4 @@
-"""Check custody and coverage of the report emitted by the live race oracle."""
+"""Check custody and coverage of the report emitted by the native race oracle."""
 from collections import Counter
 import hashlib
 import json
@@ -20,6 +20,7 @@ FAULTS = ("current-right", "unused-expiry", "unsafe-lock", "symlink-lock",
 PROHIBITED = (b"synthetic-x", b"synthetic-consumer-secret", b"synthetic-user-token",
               b"synthetic-user-secret", b"provider-only-canary", b"fixture.invalid")
 MAX_REPORT_BYTES = 1024 * 1024
+TERMINAL_STAGES = ("historical_headers", "terminal", "terminals", "settlement-terminals")
 
 
 def unique_fields(pairs):
@@ -33,7 +34,7 @@ def check_report(binary, report):
     pairs = ("unrestricted", *(f"{case}-{role}" for case in PAIR_CONTROLS for role in (1, 2)))
     expected = Counter((sample, stage) for sample in pairs for stage in (
         "binding", "prediction", "historical_headers", "historical_wire", "terminals",
-        "settlement_terminals", "peer-observation",
+        "settlement-terminals", "peer-observation",
     ))
     expected.update((sample, stage) for sample in FAULTS for stage in ("prediction", "terminal"))
     expected.update({("historical-predicates", "control"): 6,
@@ -63,7 +64,7 @@ def check_report(binary, report):
             raise ValueError("race report driver identity differs")
         if key[1] == "prediction" and not isinstance(entry.get("value"), dict):
             raise ValueError("race report prediction is missing")
-        if key[1] in ("historical_headers", "terminal", "terminals") and not seen[key[0], "prediction"]:
+        if key[1] in TERMINAL_STAGES and not seen[key[0], "prediction"]:
             raise ValueError("race report read a terminal before its prediction")
         if key[1] == "historical_headers" and entry.get("any") is not True:
             raise ValueError("race report lacks the historical Complete header")

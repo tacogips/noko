@@ -113,7 +113,25 @@
         "-define:NOKO_X_ATTACHED_JOURNAL_FIXTURE=true"
       ]
     },
+    "x-driver-directory-descriptor": {
+      "driver": "x-driver",
+      "source": "tests/socialnative/x/driver",
+      "flags": [
+        "-define:NOKO_X_RACE_AUDIT=true",
+        "-define:NOKO_X_ATTACHED_JOURNAL_FIXTURE=true"
+      ]
+    },
+    "x-race-harness": {
+      "driver": "x-driver",
+      "source": "tests/socialnative/x/driver",
+      "flags": [
+        "-define:NOKO_X_RACE_AUDIT=true",
+        "-define:NOKO_X_ATTACHED_JOURNAL_FIXTURE=true"
+      ]
+    },
+    "x-race-abi": {},
     "x-race-oracle": {},
+    "x-race-bridge-inspection": {},
     "x-race-units": {
       "source": "tests/socialnative/x/driver",
       "flags": [
@@ -134,8 +152,11 @@
         "main.x_race_control_rejects_wrong_and_duplicate_release",
         "main.x_race_control_requires_read_only_matching_directory",
         "main.x_race_control_waits_after_real_missing_reads",
+        "main.x_race_drop_right_denies_apply_at_current_account_bind",
+        "main.x_race_drop_right_refuses_other_writer_policy",
         "main.x_race_inspector_binds_production_preview_and_claim",
         "main.x_race_inspector_distinguishes_partial_and_rejects_bad_mac",
+        "main.x_race_inspector_reports_json_output_exhaustion",
         "main.x_race_inspector_requires_parent_and_authenticated_clock"
       ]
     },
@@ -390,11 +411,15 @@
     }
   },
   "sha256": {
-    "tests/socialnative/x/probe.py": "7687a05d63dbb13e3a874d6136eeaef75fee2cece37da93b2da4540b01de6b18",
+    "tests/socialnative/x/probe.py": "02cfb40d34d7913562a447f8a57e6cadafaeb5a47749056eb028ebbed76c50f8",
     "tests/socialnative/x/attached_cases.py": "886141bf9f8c6c08c34a6cb9f93ca84d085273328cdee6f01bf3a1e6beac82d6",
     "tests/socialnative/x/probe_framing_test.py": "5a704b68cf98fd24ec3c2d93c953769436f81c4c526431166afd3f67d533db0e",
     "tests/socialnative/x/writer_workspace_test.py": "729a9f0e1ad3c88ec54128d7214df000c5cb202370225de25c129c43590c4614",
-    "tests/socialnative/x/race_oracle_test.py": "b2c6828d9d59be95aee06c7dec604597993c12beaaddfe0cb093453100b635b7",
+    "tests/socialnative/x/race_oracle_test.py": "ed3026feaa4acafaa0a21be612e34a22ab8375067c4f07afbfd2676a3b07244f",
+    "tests/socialnative/x/driver_directory_descriptor_test.py": "b8a05a7e12fb6956b70b65e3e0c727e3ed12b349a885b01192c68f693bce204e",
+    "tests/socialnative/x/race_harness_test.py": "36676dbb1e0d72c9c40845365a77a75e6d8cb6b85806053d8c86e674ad485cca",
+    "tests/socialnative/x/race_abi_test.py": "2092e7b4df2ebe35f7355f5a3d03671ef2002ec7badcfc241108da0a76b62379",
+    "tests/socialnative/x/race_bridge_inspection_test.py": "4211211dfc729fa7f730649d15931719a439e67b5273bb9c9e676a63d4a31668",
     "odin/connectors/x/execution_tls_fixture.py": "fcdb72caaa48df8119d910015f6adf45f808340fa966f02efa472dc41f80966c",
     "tests/native_completion/social/105cbf63.json": "a5d47e8d60a255901db3f9d9296f96c398585890f65ebcb622d75bf047ca6fa4",
     "tests/native_completion/social/inventory.json": "fc1fac38fd85767d73873fef1b6e6be5f10ce945cc2e91320dc145872c566c01",
