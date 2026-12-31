@@ -710,33 +710,31 @@ owner_home :: proc(server: ^link.Server, path: ^link.Path) -> bool {
 
 // Called only by the staged appservice entry. All mutable state belongs to
 // this invocation, including selection across split poll regions.
-deskproof_serve :: proc(allocator := context.allocator) -> int {
-	context.allocator = allocator
+deskproof_serve :: proc() -> bool {
 	server: link.Server
 	defer link.abort_server(&server)
-	if link.accept(&server, .Owner, allocator) != .None {return 1}
+	if link.accept(&server, .Owner) != .None {return false}
 	id := link.server_identity(&server)
 	if id.schema != .Current || (id.start != .Init && id.start != .Physical) ||
-	   server.p.wait_budget != 0 || server.p.worker != {} {return 1}
+	   server.p.wait_budget != 0 || server.p.worker != {} {return false}
 	home: link.Path
-	if !owner_home(&server, &home) {return 1}
+	if !owner_home(&server, &home) {return false}
 	h := owner_history(owner_path_text(&home), id.start == .Physical)
 	cleaned := false
 	defer if !cleaned {_, _ = owner_cleanup(&h)}
 	for {
 		req, err := link.next(&server)
-		if err != .None {return 1}
+		if err != .None {return false}
 		if req.closing {
 			errors, live := owner_cleanup(&h)
 			cleaned = true
-			if link.closed(&server, errors, live) != .None {return 1}
-			return 0
+			return link.closed(&server, errors, live) == .None
 		}
 		op, arg, valid := owner_request(req)
 		if !valid ||
 		   (!h.physical && (op == .Probe_Lock || op == .Rename_Open || op == .Read_Process ||
 		                    op == .Take_Ack || op == .Publish_Ack || op == .Shutdown)) ||
-		   (h.physical && op == .Reply) {return 1}
+		   (h.physical && op == .Reply) {return false}
 		step := Owner_Step{}
 		if op == .Init && !owner_prepare(&h) {
 			step = {status = .Failed, field = .Setup}
@@ -760,7 +758,7 @@ deskproof_serve :: proc(allocator := context.allocator) -> int {
 			link.put_bool(&cur, false)
 			owner_initial_projection(&h, &cur)
 			if owner_init_witness(&h, &cur, step.result) {
-				if link.reply(&server, reply[:cur.offset]) != .None {return 1}
+				if link.reply(&server, reply[:cur.offset]) != .None {return false}
 				continue
 			}
 			step = {status = .Failed, field = .Setup}
@@ -773,8 +771,14 @@ deskproof_serve :: proc(allocator := context.allocator) -> int {
 		errors, _ := owner_cleanup(&h)
 		cleaned = true
 		owner_send_failure(&server, req, step.status, step.field, errors)
-		return 1
+		return false
 	}
+}
+
+@(test)
+deskproof_owner_serve_abi :: proc(t: ^testing.T) {
+	serve: proc() -> bool = deskproof_serve
+	testing.expect(t, serve != nil)
 }
 
 @(private)
