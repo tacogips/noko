@@ -1056,7 +1056,7 @@ theorem kept_inverse (p : Kept) : Kept.ofPredicate p.bit = p := by
 
 theorem kept_sorted (p : Kept) : p.selected.Pairwise (fun a b => a < b) := by
   apply List.Pairwise.filter
-  simp [universeIds, List.pairwise_cons]
+  first | decide | simp [universeIds, List.pairwise_cons, or_imp, forall_and]
 
 -- Coordinates are kept in the original tuple order. Fixed-size records are
 -- used only for shape, so every signed coordinate remains independent.
@@ -1473,7 +1473,7 @@ theorem weak_witness :
     rules.1, rules.2.1, rules.2.2.1, fun h => noHead h.1, fun h => noHead h.2.2.1, ?_⟩
   rintro ⟨t, f, eq⟩
   have same := congrArg (fun r : Bounded => r.row.cur.snap.book) eq
-  exact weak_excluded (same ▸ f)
+  exact weak_excluded (same.symm ▸ f)
 
 -- Filtering retains an ordered subsequence; allocation extends the numbered
 -- prefix by exactly one. Build and restart never restore an earlier list.
