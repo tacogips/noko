@@ -821,6 +821,98 @@ class PinnedControls(Control):
                      self.publication, field="openItemCaseIndices")
         self.assertEqual((scope[0], scope[-1]), (0, 49093))
 
+    def test_parent_inventory_keeps_head_gate_scope_distinct_from_row_indices(self):
+        head = self.cases[census._HEAD]
+        items = head["open_items"]
+        gates = items["gates"]
+        self.assertEqual(gates["affected_ordered_id_indices"], {"tag": "whole_section"})
+        for replacement in ([0], {"tag": "wholeSection"}, {"tag": "whole_section", "index": 0}):
+            with self.subTest(replacement=replacement):
+                edited = {**gates, "affected_ordered_id_indices": replacement}
+                self.rejects("inventoryDeficit", census._head_inventory,
+                             {**head, "open_items": {**items, "gates": edited}}, field="gates")
+        wire = {**items["wire"], "affected_ordered_id_indices": {"tag": "whole_section"}}
+        self.rejects("inventoryDeficit", census._head_inventory,
+                     {**head, "open_items": {**items, "wire": wire}}, field="wire")
+
+    def test_parent_inventory_resolves_installed_join_cut_and_its_observation(self):
+        installed = self.cases[census._INSTALLED]
+        case_id = "installed_matrix/joined/registerOptions/ES256/complete"
+        joins = installed["joins"]
+        join = joins[case_id]
+        first, *rest = join["cuts"]
+        self.assertEqual(first, ["S", "Launch", "open:projectionRows"])
+        other_actor = ["V", *first[1:]]
+        edited = {**installed, "joins": {**joins, case_id: {**join, "cuts": [other_actor, *rest]}}}
+        self.rejects("inventoryJoin", census._installed_inventory, edited,
+                     census_index=198, field="links")
+
+        observations = installed["expectations"]
+        cut_observations = observations["cutObservations"]
+        local = {name: value for name, value in cut_observations[case_id].items() if name != "Launch"}
+        edited = {**installed, "expectations": {**observations, "cutObservations": {
+            **cut_observations, case_id: local,
+        }}}
+        self.rejects("inventoryReference", census._installed_inventory, edited,
+                     census_index=198, position=0, field="cutObservations")
+
+    def test_parent_inventory_checks_shared_send_cut_extent_and_tuple(self):
+        publication = self.cases[census._PUBLICATION]
+        tables = publication["tables"]
+        joins = publication["joins"]
+        coord, row, _, _, _ = self.publication[0]
+        self.assertEqual(row[11], 0)
+        link = joins[0]
+        first, *rest = tables["joinCuts"]
+        self.assertEqual(link["cuts"], 0)
+        size = len(tables["steps"][row[6]][1])
+        cuts = [[*first, ["P", "target", size, "targetSyscall"]], *rest]
+        edited = {**publication, "tables": {**tables, "joinCuts": cuts}}
+        self.rejects("publicationJoinTarget", census._publication_inventory, edited,
+                     self.publication, census_index=0, field="cuts")
+
+        operand = link["tuple"]
+        self.assertEqual(operand[1], 0)
+        edited = {**publication, "joins": [
+            {**link, "tuple": [operand[0], False, *operand[2:]]}, *joins[1:],
+        ]}
+        self.rejects("publicationJoinTarget", census._publication_inventory, edited,
+                     self.publication, census_index=0, field="tuple")
+        for field, marker in (("relatedDesign", "absence-only-variant"),
+                              ("receiptVariant", "validated"), ("priorSendAbort", 7415)):
+            with self.subTest(field=field):
+                self.rejects("publicationJoinMarker", census._publication_link,
+                             self.publication, coord, row, {**link, field: marker}, 0, tables,
+                             False, census_index=0, field=field)
+
+    def test_parent_inventory_checks_inline_operation_cut_and_history_variants(self):
+        publication = self.cases[census._PUBLICATION]
+        tables = publication["tables"]
+        _, row, _, _, _ = self.publication[907]
+        self.assertEqual(row[0], "publication_matrix/enrollFinish/cleanupDelete/after/allocationFailure")
+        joins = publication["joins"]
+        link_index = row[11]
+        link = joins[link_index]
+        cuts = link["cuts"]
+        for position, replacement in (
+            (0, ["S", "setup", True, 0]),
+            (3, ["offer", "operation", len(tables["operationSteps"][row[6]][0]), cuts[3][3]]),
+            (len(cuts) - 1, ["V", "receipt", 1, "independent-browser-event"]),
+        ):
+            with self.subTest(position=position):
+                edited_cut = [*cuts[:position], replacement, *cuts[position + 1:]]
+                edited = {**publication, "joins": [
+                    *joins[:link_index], {**link, "cuts": edited_cut}, *joins[link_index + 1:],
+                ]}
+                self.rejects("publicationJoinTarget", census._publication_inventory, edited,
+                             self.publication, census_index=907, position=position, field="cuts")
+        factors = list(tables["factors"])
+        operand = factors[row[5]]
+        factors[row[5]] = [*operand[:2], "first", *operand[3:]]
+        edited = {**publication, "tables": {**tables, "factors": factors}}
+        self.rejects("publicationFactors", census._publication_inventory, edited,
+                     self.publication, census_index=907)
+
     def test_publication_observation_checks_all_sixteen_columns(self):
         family = "publication_matrix"
         publication = self.cases[family]

@@ -1297,15 +1297,22 @@ def _head_inventory(section):
               and len({tuple(row) for row in candidates}) == len(candidates),
               "inventoryJoin", _HEAD, field="head_candidates")
     _need(len(links) == 7 and sum(map(len, links.values())) == 61, "inventoryJoin", _HEAD)
-    open_counts = {"cleanup": 4462, "closed_census": 2496, "gates": 1, "logout_request": 201,
+    open_counts = {"cleanup": 4462, "closed_census": 2496, "gates": None, "logout_request": 201,
                    "opaque_payloads": 934, "positive_body": 154, "precedence": 2781, "rate_setup": 12,
                    "reachable_setup": 612, "route_literals": 936, "small_caps": 30, "timer": 34,
                    "tuple_join": 74, "wire": 4462}
     items = section["open_items"]
     _need(items.keys() == open_counts.keys(), "inventoryDeficit", _HEAD, field="open_items")
     for field, count in open_counts.items():
-        _inventory_indices(items[field].get("affected_ordered_id_indices"), 4462, _HEAD, field,
-                           count=count)
+        item = items[field]
+        _need(type(item) is dict, "inventoryDeficit", _HEAD, field=field)
+        indices = item.get("affected_ordered_id_indices")
+        if field == "gates":
+            # The head coverage assigns these gates to the whole section.
+            _need(_same(indices, {"tag": "whole_section"}), "inventoryDeficit", _HEAD,
+                  field=field)
+        else:
+            _inventory_indices(indices, 4462, _HEAD, field, count=count)
     _need(_same(section["coverage"].get("review_controls"), [
         "omitted_id", "duplicate_id", "unexpected_id", "reordered_id", "modified_digest",
         "omitted_axis_variant", "dangling_reference", "unreviewed_literal_given_credit",
@@ -1336,9 +1343,24 @@ def _installed_inventory(section):
             _need(_same(row[11], [case_id]) and "projectionRows" in markers,
                   "inventoryJoin", _INSTALLED, n, field="links")
             join = _inventory_join(joins, linked, case_id, row, _INSTALLED, n)
-            _need(all(_same(cut[2:], ["open:projectionRows"]) for cut in join["cuts"]),
-                  "inventoryJoin", _INSTALLED, n, field="links")
-            _inventory_key(expectations["cutObservations"], case_id, _INSTALLED, n, "cutObservations")
+            local_steps = row[6]
+            _need(type(local_steps) is list and all(
+                type(step) is list and len(step) == 9
+                and type(step[0]) is str and type(step[1]) is str for step in local_steps
+            ), "inventoryDictionary", _INSTALLED, n, field="steps")
+            local_cuts = {(step[0], step[1]) for step in local_steps}
+            cuts = join.get("cuts")
+            _need(type(cuts) is list and bool(cuts) and all(
+                type(cut) is list and len(cut) == 3 and _same(cut[2], "open:projectionRows")
+                and type(cut[0]) is str and type(cut[1]) is str and (cut[0], cut[1]) in local_cuts
+                for cut in cuts
+            ), "inventoryJoin", _INSTALLED, n, field="links")
+            cut_observations = _inventory_key(expectations["cutObservations"], case_id,
+                                              _INSTALLED, n, "cutObservations")
+            for position, cut in enumerate(cuts):
+                _need(type(cut_observations) is dict and cut[1] in cut_observations,
+                      "inventoryReference", _INSTALLED, n, position=position,
+                      field="cutObservations")
         else:
             _need(any(_same(row[11], [["na", "joinLedger", reason]]) for reason in
                       ("noLifecyclePublicationJoin", "joinCoveredByIndependentJoinedRows")),
@@ -1410,6 +1432,50 @@ def _publication_dictionaries(section):
                   "inventoryDeficit", _PUBLICATION, n, field=field)
 
 
+def _publication_send_cut_extents(cut_table):
+    # A shared entry may be used with several local sequences. Read its cuts
+    # once, then check each link against the sizes of its own sequences.
+    extents = []
+    for n, cuts in enumerate(cut_table):
+        field = "joinCuts"
+        _need(type(cuts) is list and bool(cuts), "publicationDictionary", _PUBLICATION, n,
+              field=field)
+        sizes = {"setup": 0, "prefix": 0, "target": 0, "cleanup": 0}
+        for position, cut in enumerate(cuts):
+            _need(type(cut) is list and len(cut) >= 2 and type(cut[0]) is str
+                  and type(cut[1]) is str, "publicationDictionary", _PUBLICATION, n,
+                  position=position, field=field)
+            segment = cut[1]
+            if segment == "receipt":
+                _need(_same(cut, ["V", "receipt", 1, "independent-browser-event"]),
+                      "publicationDictionary", _PUBLICATION, n, position=position, field=field)
+                continue
+            setup = segment == "setup"
+            _need(segment in sizes and len(cut) == (5 if setup else 4)
+                  and (not setup or _same(cut[2], 1)), "publicationDictionary",
+                  _PUBLICATION, n, position=position, field=field)
+            offset = cut[3 if setup else 2]
+            _need(type(offset) is int and offset >= 0, "publicationDictionary", _PUBLICATION, n,
+                  position=position, field=field)
+            sizes[segment] = max(sizes[segment], offset + 1)
+        extents.append(tuple(sizes.values()))
+    return extents
+
+
+def _publication_operation_cuts(cuts, setup, steps, n):
+    for position, cut in enumerate(cuts):
+        _need(type(cut) is list and len(cut) >= 2 and type(cut[0]) is str,
+              "publicationJoinTarget", _PUBLICATION, n, position=position, field="cuts")
+        if _same(cut[1], "setup"):
+            valid = len(cut) == 4 and _same(cut[2], 1) and type(cut[3]) is int and 0 <= cut[3] < len(setup)
+        elif _same(cut[1], "operation"):
+            valid = len(cut) == 4 and type(cut[2]) is int and 0 <= cut[2] < len(steps)
+        else:
+            valid = _same(cut, ["V", ["inapplicable", "join",
+                                     "no target response in durable operation observation"]])
+        _need(valid, "publicationJoinTarget", _PUBLICATION, n, position=position, field="cuts")
+
+
 def _publication_link(index, coord, row, link, n, tables, operation):
     # Embedded links address the sorted census, while row[11] addresses joins.
     route, event, side, *tail = coord
@@ -1427,9 +1493,15 @@ def _publication_link(index, coord, row, link, n, tables, operation):
     if absence:
         _need(_same(link.get("relatedDesign"), "absence-only-variant"), "publicationJoinMarker",
               _PUBLICATION, n, field="relatedDesign")
+    else:
+        _need("relatedDesign" not in link, "publicationJoinMarker", _PUBLICATION, n,
+              field="relatedDesign")
     if event.startswith("receipt-"):
         _need(_same(link.get("receiptVariant"), event.split("-")[1]), "publicationJoinMarker",
               _PUBLICATION, n, field="receiptVariant")
+    else:
+        _need("receiptVariant" not in link, "publicationJoinMarker", _PUBLICATION, n,
+              field="receiptVariant")
     operand = link.get("tuple")
     _need(type(operand) is list and len(operand) == (3 if operation else 6)
           and _same(operand[0], row[2]) and (not operation or _same(operand[1], event)),
@@ -1447,6 +1519,8 @@ def _publication_link(index, coord, row, link, n, tables, operation):
                   "publicationJoinMarker", _PUBLICATION, n, field="priorSendAbort")
     else:
         _at(tables["joinCuts"], link.get("cuts"), "publicationJoinTarget", _PUBLICATION, n, field="cuts")
+        _need("priorSendAbort" not in link, "publicationJoinMarker", _PUBLICATION, n,
+              field="priorSendAbort")
     if event.startswith("busy-") and side == "after":
         _need(_same(link.get("reachableBusyBefore"), link["pairedSide"]),
               "publicationJoinTarget", _PUBLICATION, n, field="reachableBusyBefore")
@@ -1458,6 +1532,7 @@ def _publication_link(index, coord, row, link, n, tables, operation):
 def _publication_inventory(section, index):
     _publication_dictionaries(section)
     tables, coverage, joins = (section[key] for key in ("tables", "coverage", "joins"))
+    send_cut_extents = _publication_send_cut_extents(tables["joinCuts"])
     operation_plans = section["axes"]["operationPlans"]
     layers = {name: [] for name in ("absence", "base", "boundary", "busy", "operation", "receipt", "sendExtra")}
     marker_indices = {name: [] for name in section["openItems"]}
@@ -1475,14 +1550,29 @@ def _publication_inventory(section, index):
               and factors[0] in layers and (factors[0] == "operation") == operation
               and len(coord) == (4 if operation else 5) and coord[2] in ("after", "before")
               and _same([factors[1], factors[3], factors[4]], [coord[2], coord[-1], event])
-              and (operation or _same(factors[2], coord[3])),
+              and _same(factors[2], ["inapplicable", "reviewedGrid", "no target send history"]
+                        if operation else coord[3]),
               "publicationFactors", _PUBLICATION, n)
         layers[factors[0]].append(row[0])
-        _publication_link(index, coord, row, joins[row[11]], n, tables, operation)
+        link = joins[row[11]]
+        _publication_link(index, coord, row, link, n, tables, operation)
+        setup = section["setups"][row[3]][1]
         if operation:
-            expectation = tables["operationExpectations"][tables["operationSteps"][row[6]][-1]]
+            steps, expected = tables["operationSteps"][row[6]]
+            _publication_operation_cuts(link["cuts"], setup, steps, n)
+            expectation = tables["operationExpectations"][expected]
         else:
-            expectation = section["expectations"][tables["steps"][row[6]][-1]]
+            prefix_ref, steps, expected = tables["steps"][row[6]]
+            prefix_size = len(tables["prefixes"][prefix_ref])
+            sizes = (len(setup), prefix_size, len(steps), len(tables["cleanup"][row[9]]))
+            _need(all(required <= size for required, size in zip(send_cut_extents[link["cuts"]], sizes)),
+                  "publicationJoinTarget", _PUBLICATION, n, field="cuts")
+            expectation = section["expectations"][expected]
+            fixture = section["fixtures"][row[2]]
+            operand = link["tuple"]
+            _need(_same(operand[1], prefix_size) and _same(operand[2:4], expectation[4])
+                  and _same(operand[4:], [fixture["browserIntent"], fixture["receiptOrdinal"]]),
+                  "publicationJoinTarget", _PUBLICATION, n, field="tuple")
         for marker in expectation[-1]:
             marker_indices[marker].append(n)
         marker_indices["scopeFreeze"].append(n)
