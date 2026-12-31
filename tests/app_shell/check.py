@@ -3,6 +3,7 @@
 usage: check.py model <confirm-replay> <feed-replay> <dir>
        check.py source
        check.py run <driver> <noko-app> <noko> <dir>
+       check.py desktop-owner <driver> <dir>
 
 Expected values are written by hand from the design. Every HOME is new and lies
 below <dir>. No window is shown, noko-app is never started without an argument,
@@ -555,6 +556,12 @@ def run(driver, app, noko, directory):
 
 def main():
     mode, *args = sys.argv[1:]
+    if mode == "desktop-owner":
+        from desktop_owner import owner_journey
+
+        driver, directory = (Path(value).resolve() for value in args)
+        owner_journey(driver, directory)
+        return
     {"model": model, "source": source, "run": run}[mode](*args)
 
 

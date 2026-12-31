@@ -4,7 +4,7 @@
 // shown, no menu is opened and HOME must be a private folder directly in the given
 // scratch folder.
 //
-// usage: driver pixels|native|status|runs|records|session SCRATCH
+// usage: driver pixels|native|status|runs|records|session|owner SCRATCH
 package main
 
 import "core:fmt"
@@ -37,7 +37,7 @@ fail :: proc(why: string) -> int {
 }
 
 run :: proc(args: []string) -> int {
-	if len(args) != 2 {return fail("usage: driver pixels|native|status|runs|records|session SCRATCH")}
+	if len(args) < 2 || len(args) > 3 || (len(args) == 3) != (args[0] == "owner-profile" || args[0] == "owner-models") {return fail("usage: driver pixels|native|status|runs|records|session|owner SCRATCH")}
 	home := string(posix.getenv("HOME"))
 	if why := kit.check_home(home, args[1], context.temp_allocator); why != .None {
 		fmt.eprintfln("driver: HOME refused: %v", why)
@@ -50,6 +50,9 @@ run :: proc(args: []string) -> int {
 	case "runs": return runs(home)
 	case "records": return records()
 	case "session": return kit.session_control({LIVE}, home, args[1])
+	case "owner": return owner_fixture(home)
+	case "owner-profile": return owner_profile(home, args[2])
+	case "owner-models": return owner_models(home, args[2])
 	}
 	return fail("unknown mode")
 }
