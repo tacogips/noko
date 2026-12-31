@@ -226,10 +226,17 @@ module account {
     record(s.with("pins", pinClass(arg)), "pins", arg, "none", "changed", "none"),
   }
 
+  pure val frameSlots = Set("frame_health", "frame_document")
+  pure val sendSlots = Set("send_health", "send_document", "continue_health", "continue_document")
+
   // One slot stands for any admitted public connection. An observation of
   // loss clears it even when detected on another path, such as private control.
   action observe(op: str, lock: str): bool = all {
     s.phase == "live",
+    if (op == "route_lock") s.slot == "empty"
+    else if (op == "frame_lock") frameSlots.contains(s.slot)
+    else if (op == "send_lock") sendSlots.contains(s.slot)
+    else Set("poll", "control").contains(op),
     if (s.pins != "match")
       record(lostAuthority(s), op, lock, "none", "authority_lost", "none")
     else if (lock == "busy")
@@ -264,7 +271,7 @@ module account {
 
   action frame(arg: str): bool = all {
     s.phase == "live",
-    Set("frame_health", "frame_document").contains(s.slot),
+    frameSlots.contains(s.slot),
     if (not(livePublication(s)))
       record(lostAuthority(s), "frame", arg, "none", "authority_lost", "none")
     else if (Set("complete_zero", "complete_empty_chunked").contains(arg))
@@ -276,7 +283,7 @@ module account {
 
   action sendWithStale(arg: str, ignoreStale: bool): bool = all {
     s.phase == "live",
-    Set("send_health", "send_document", "continue_health", "continue_document").contains(s.slot),
+    sendSlots.contains(s.slot),
     if (not(livePublication(s)) and not(ignoreStale))
       record(lostAuthority(s), "send", arg, "none", "authority_lost", "none")
     else if (arg == "timeout" or arg == "send_error")
@@ -427,6 +434,7 @@ module account {
   action refusedRoute(arg: str, host: str): bool =
     route(arg, host).expect(result == "route_refused" and s.slot == "empty" and effect == "none")
 
+  // Keep nominal witness names alphanumeric before _run for ITF replay.
   run publicLaunch_run = init
     .expect(s == cold and inp.op == "init" and result == "initialized" and safe)
     .then(parse("valid")).expect(result == "parsed" and safe)
@@ -536,6 +544,33 @@ module account {
     .expect(effect == "health_bytes" and not(s.lost) and safe)
 
   action queued = serving.then(route("root_absent_origin", "numeric")).then(frame("complete_zero"))
+  run routeLockBusy_run = serving.then(replace("removed")).then(observe("route_lock", "busy"))
+    .expect(result == "busy" and s.slot == "empty" and s.record == "removed" and
+      s.phase == "live" and not(s.lost) and effect == "none" and safe)
+    .then(restore).then(route("health", "localhost")).then(frame("complete_zero")).then(send("complete"))
+    .expect(effect == "health_bytes" and safe)
+
+  run frameLockBusy_run = serving.then(route("health", "localhost"))
+    .then(observe("frame_lock", "busy"))
+    .expect(result == "busy" and s.slot == "empty" and not(s.lost) and effect == "none" and safe)
+    .then(route("root_absent_origin", "numeric")).then(observe("frame_lock", "busy"))
+    .expect(result == "busy" and s.slot == "empty" and not(s.lost) and effect == "none" and safe)
+
+  run sendLockBusy_run = queued.then(observe("send_lock", "busy"))
+    .expect(result == "busy" and s.slot == "empty" and not(s.lost) and effect == "none" and safe)
+    .then(route("health", "numeric")).then(frame("complete_zero")).then(send("partial"))
+    .expect(s.slot == "continue_health" and effect == "health_bytes" and safe)
+    .then(observe("send_lock", "busy"))
+    .expect(result == "busy" and s.slot == "empty" and not(s.lost) and effect == "none" and safe)
+
+  // These checks attempt disabled actions. They do not supply replay events.
+  run routeLockWhileQueued_disabled = queued.then(observe("route_lock", "busy").fail())
+  run frameLockWhileIdle_disabled = serving.then(observe("frame_lock", "busy").fail())
+  run frameLockWhileQueued_disabled = queued.then(observe("frame_lock", "busy").fail())
+  run sendLockWhileIdle_disabled = serving.then(observe("send_lock", "busy").fail())
+  run sendLockWhileFraming_disabled = serving.then(route("health", "numeric"))
+    .then(observe("send_lock", "busy").fail())
+
   run observedRestore_run = queued.then(replace("replaced")).then(observe("control", "checked"))
     .expect(result == "authority_lost" and s.lost and s.slot == "empty" and safe)
     .then(restore).expect(s.record == "ours" and s.phase == "drain" and s.lost and safe)
