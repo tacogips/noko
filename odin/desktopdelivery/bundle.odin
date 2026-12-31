@@ -666,13 +666,14 @@ validate_icon_pixels :: proc(chunks: []u8, compressed_size, pixels, channels: in
 	if pixels < 16 || pixels > 1024 || (channels != 3 && channels != 4) do return .Icon
 	row := 1 + pixels * channels
 	expected := pixels * row
-	raw: [dynamic]u8
+	raw, raw_err := make([dynamic]u8, 0, expected, allocator)
+	if raw_err != nil do return .Allocation
 	defer delete(raw)
 	input := compressed
 	stream := compress.init_context_from_slice(&input, output = &raw)
 	decoded := deflate.decompress_zlib_from_context(&stream, expected, allocator = allocator)
 	if decoded == mem.Allocator_Error.Out_Of_Memory do return .Allocation
-	if decoded != nil || len(input) != 0 || len(raw) != expected do return .Icon
+	if decoded != nil || len(stream.window) != 0 || len(raw) != expected do return .Icon
 	for i in 0 ..< pixels {
 		if raw[i * row] > 4 do return .Icon
 	}
@@ -734,10 +735,30 @@ inspect_executable :: proc(image: []u8) -> Error {
 			} else if !system_path(path[:zero]) {
 				return .Image
 			}
-		case 0x6, 0x7, 0x9, 0xd, 0xf, 0x10, 0x27:
+		case 0x6, 0x7, 0x9, 0xd, 0xf, 0x10, 0x24, 0x25, 0x27, 0x2f, 0x30:
 			// Obsolete loader paths, dylib/dylinker identity and dyld environment.
 			return .Image
 		}
 	}
 	return .None
+}
+
+// The already resolved bundle root must leave room for the longest adjacent
+// executable path and its terminator in the product's Darwin path buffers.
+fits_bundle_path :: proc(resolved_root: string) -> bool {
+	longest_suffix :: "/Contents/MacOS/noko-storage"
+	buffer_bytes :: 1024
+	return len(resolved_root) > 1 && len(resolved_root) < buffer_bytes - len(longest_suffix) &&
+	       resolved_root[0] == '/' && resolved_root[len(resolved_root) - 1] != '/' &&
+	       strings.index_byte(resolved_root, 0) < 0
+}
+
+// Call after decode_build with the external build pin and before launching
+// any image, even a help probe. Inspections of copied bytes use the same rule.
+verify_build_image :: proc(b: ^Build, role: Role, image: []u8) -> Error {
+	if !valid_build(b) || int(role) < int(Role.App) || int(role) > int(Role.Storage) do return .Record
+	if len(image) > MAX_IMAGE_BYTES do return .Bounds
+	expected := b.members[role]
+	if u64(len(image)) != expected.length || digest_bytes(image) != expected.digest do return .Pin
+	return inspect_executable(image)
 }
