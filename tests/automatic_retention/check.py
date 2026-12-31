@@ -51,6 +51,14 @@ def agent_plan(question=False):
     return plan
 
 
+def failure_plan():
+    plan = literal()
+    plan["nodes"].append({"id": "reject", "kind": "fail"})
+    plan["steps"].append({"id": "fail", "nodeId": "reject"})
+    plan["transitions"].append({"fromStepId": "start", "target": {"kind": "local", "toStepId": "fail"}})
+    return plan
+
+
 class Case(gc.Fixture):
     def __init__(self, work, binary, minutes=1):
         super().__init__(work, binary)
@@ -369,6 +377,39 @@ def ownership_and_protections(root, binary):
     c.invoke("gc", "--scope", "project", "--arm-automatic", "--yes", cwd=c.home, code=2)
 
 
+def ambiguous_agent_result(root, binary):
+    c = Case(root / "ambiguous-agent", binary)
+    artifact = c.app / "artifacts/old/result"
+    log = c.app / "logs/expired.log"
+    gc.put(artifact, data=b"retained result")
+    gc.put(log, data=b"retained log", days=100)
+    assert c.arm()["consentMatches"]
+    before = c.state().read_bytes()
+    plan = c.source("agent.json", agent_plan())
+    c.agent_rule("error_result")
+
+    # The provider reported a process failure after launch. Runhost requires
+    # verified turn completion to settle a launched agent (design step 6).
+    result = c.durable(1, plan, *c.grant(), code=1)
+    view = json.loads(result.stdout)
+    seed, lost = view["receipts"]
+    assert seed["disposition"] == "success"
+    assert lost["disposition"] == "uncertain" and lost["failure"] == "none" and lost["output"] is None
+    assert view["terminal"] == {
+        "cause": "ambiguous", "decisive": lost["key"], "sink": None, "uncertain": [lost["key"]],
+    }
+    launches = c.agent / "launches.log"
+    launch_record = launches.read_bytes()
+    launch, = map(json.loads, launch_record.splitlines())
+    assert launch["prompt"] == SINK.decode().strip()
+    assert result.stderr == b""
+    reopened = c.invoke("workflow", "resume", *c.base(1), *c.grant(), code=1)
+    assert reopened.stdout == result.stdout and reopened.stderr == b""
+    assert launches.read_bytes() == launch_record and c.state().read_bytes() == before
+    c.store.expect(deleted=False)
+    assert artifact.read_bytes() == b"retained result" and log.read_bytes() == b"retained log"
+
+
 def routes(root, binary):
     c = Case(root / "routes", binary)
     c.arm()
@@ -438,14 +479,21 @@ def routes(root, binary):
     assert "catalog-standalone" not in c.ids()
 
     c.insert("failed")
-    failing = c.source("fail.json", agent_plan())
-    c.agent_rule("error_result")
-    failed = c.durable(4, failing, *c.grant(), code=1, seconds=c.clock + 360)
-    assert json.loads(failed.stdout)["terminal"]["cause"] == "failed"
+    failing = c.source("fail.json", failure_plan())
+    prior = c.state().read_bytes()
+    failed = c.durable(4, failing, code=1, seconds=c.clock + 360)
+    view = json.loads(failed.stdout)
+    seed, failure = view["receipts"]
+    assert seed["disposition"] == "success"
+    assert failure["disposition"] == "failure" and failure["failure"] == "failed" and failure["output"] is None
+    assert view["terminal"] == {
+        "cause": "failed", "decisive": failure["key"], "sink": None, "uncertain": [],
+    }
     emitted(failed.stderr)
-    assert "failed" not in c.ids()
+    assert "failed" not in c.ids() and c.state().read_bytes() != prior
 
     c.insert("parked")
+    prior = c.state().read_bytes()
     c.agent_rule("reply")
     wait = c.source("wait.json", agent_plan(question=True))
     parked = c.durable(5, wait, *c.grant(), seconds=c.clock + 420)
@@ -454,7 +502,7 @@ def routes(root, binary):
     waiting = c.invoke("workflow", "resume", *c.base(5), *c.grant(), seconds=c.clock + 420)
     assert json.loads(waiting.stdout)["pending_question"]["id"] == question["id"]
     assert b"automatic retention" not in waiting.stderr and "parked" in c.ids()
-    prior = c.state().read_bytes()
+    assert c.state().read_bytes() == prior
     launches = (c.agent / "launches.log").read_bytes()
     stale = c.invoke("workflow", "continue", *c.base(5), "--question-id", question["id"],
                      "--if-revision", int(question["revision"]) + 1, "--answer", "true", *c.grant(),
@@ -470,10 +518,12 @@ def routes(root, binary):
     assert "parked" not in c.ids()
 
     c.insert("cancelled")
+    agent = c.source("agent.json", agent_plan())
+    prior = c.state().read_bytes()
     c.agent_rule("stall", key="cancel")
     # Wait for the synthetic launch marker, then cancel the owning CLI and reap.
     (c.agent / "launches.log").unlink(missing_ok=True)
-    child = c.spawn(("workflow", "run", *c.base(6), *c.grant(), failing),
+    child = c.spawn(("workflow", "run", *c.base(6), *c.grant(), agent),
                     {"NOKO_TEST_GC_SECONDS": str(c.clock + 480)})
     try:
         deadline = time.monotonic() + 20
@@ -484,6 +534,7 @@ def routes(root, binary):
         out, err = child.communicate(timeout=30)
         assert child.returncode == 130 and json.loads(out)["terminal"]["cause"] == "cancelled", (out, err)
         assert b"automatic retention" not in err and "cancelled" in c.ids()
+        assert c.state().read_bytes() == prior
     finally:
         if child.poll() is None:
             child.kill()
@@ -494,7 +545,7 @@ def routes(root, binary):
     c.insert("resumed")
     c.agent_rule("reply")
     prior = c.state().read_bytes()
-    begun = c.durable(7, failing, *c.grant(), code=42, seconds=c.clock + 480,
+    begun = c.durable(7, agent, *c.grant(), code=42, seconds=c.clock + 480,
                       extra={"RH_CRASH_POINT": "after_create"})
     assert b"automatic retention" not in begun.stderr
     assert c.state().read_bytes() == prior and "resumed" in c.ids()
@@ -640,7 +691,7 @@ def main():
         sys.exit(__doc__)
     binary = Path(sys.argv[1]).resolve(strict=True)
     root = Path(tempfile.mkdtemp(prefix="automatic-retention.", dir=os.environ["TMPDIR"])).resolve()
-    for case in (trigger_and_policy, ownership_and_protections, routes, faults, binding_and_races):
+    for case in (trigger_and_policy, ownership_and_protections, ambiguous_agent_result, routes, faults, binding_and_races):
         case(root, binary)
         print(case.__name__, "passed", flush=True)
 
