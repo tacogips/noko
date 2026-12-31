@@ -431,10 +431,10 @@ class Case:
     def listen(self, *args, **pipes):
         return self.launch("listen", "--inbox", str(self.inbox), *args, **pipes)
 
-    def direct(self, *args, **pipes):
+    def direct(self, *args, env=None, **pipes):
         helper = self.preferred / HELPER
         require(digest(helper) == digest(self.fixture), "direct invocation requires the synthetic image")
-        return Child([str(helper), *args], self.cwd, {}, **pipes)
+        return Child([str(helper), *args], self.cwd, {} if env is None else env, **pipes)
 
     def events(self, slot=None):
         path = (slot or self.preferred) / "voice-events"
@@ -454,19 +454,25 @@ class Case:
     def files(self):
         return sorted(self.inbox.iterdir()) if self.inbox.exists() else []
 
-    def observed(self, wanted, *, slot=None, child_pid=None):
+    def observed(self, wanted, *, slot=None, child_pid=None, control_environment=None):
         raw = self.events(slot)
         processes = [line for line in raw if line.startswith("process ")]
         if not wanted:
             require(not raw, f"{self.name}: unexpected fixture observations: {raw!r}")
             return
         require(len(processes) == 1 and raw[0] == processes[0], f"{self.name}: fixture launch count: {raw!r}")
-        _, pid, group, count = processes[0].split()
+        _, pid, group, launch_env, runtime_env = processes[0].split()
         pid, group = int(pid), int(group)
-        require(pid > 1 and pid == group and count == "0", f"{self.name}: bad helper group/environment: {processes}")
+        require(pid > 1 and pid == group, f"{self.name}: bad helper process group: {processes}")
         require(child_pid is None or child_pid == pid, f"{self.name}: fixture is not the direct child")
         require(not present(os.kill, pid) and not present(os.killpg, group),
                 f"{self.name}: fixture process {pid} or group {group} survived")
+        if control_environment is None:
+            require(launch_env == "empty" and runtime_env in ("empty", "corefoundation"),
+                    f"{self.name}: bad helper launch/runtime environment: {launch_env} {runtime_env}")
+        else:
+            require((launch_env, runtime_env) == control_environment,
+                    f"{self.name}: fixture missed intentionally supplied environment")
         require([line for line in raw if not line.startswith("process ")] == wanted,
                 f"{self.name}: observations {raw!r}, expected {wanted!r}")
         mark(f"{self.name} {slot or self.preferred}: {raw!r}")
@@ -490,9 +496,9 @@ def account_after_failure(cases):
     # the CLI to join them. If that failed, wait out the fixture's watchdog.
     # PIDs from evidence are never used to send a signal.
     pids = {
-        int(event.split()[1])
+        int(process.group(1))
         for row in cases for slot in (row.preferred, row.bin) for event in row.events(slot)
-        if re.fullmatch(r"process [1-9]\d+ [1-9]\d+ \d+", event)
+        if (process := re.match(r"process ([1-9][0-9]*) [1-9][0-9]* ", event))
     }
     deadline = time.monotonic() + 30
     while pids:
@@ -582,6 +588,31 @@ def inventory_checks(case):
         result(child, 0, stdout=b"\n")
     both.observed(["inventory"], slot=both.bin)
     both.observed(["inventory"])
+
+
+def environment_checks(case):
+    mark("Checking that the public devices launch strips synthetic ambient variables")
+    encoding = {"__CF_USER_TEXT_ENCODING": "0x7E57:0x0:0x0"}
+    ambient = dict(encoding, NOKO_VOICE_CAPTURE_ENV_CANARY="synthetic-voice-capture")
+    # A correctly shaped entry supplied at exec must still be distinguishable
+    # from a CoreFoundation entry added after an empty launch.
+    for name, env, runtime_kind in (
+        ("encoding-only", encoding, "corefoundation"),
+        ("extra-variable", ambient, "unexpected"),
+    ):
+        control = case(f"environment-direct-{name}")
+        control.install(rows=[])
+        with control.direct("devices", env=env) as child:
+            result(child, 0, stdout=b"[]\n")
+        control.observed(["inventory"], child_pid=child.process.pid,
+                         control_environment=("present", runtime_kind))
+
+    cli = case("environment-cli-isolation")
+    cli.install()
+    cli.env.update(ambient)
+    with cli.launch("devices") as child:
+        result(child, 0, stdout=CLI_ROWS)
+    cli.observed(["inventory"])
 
 
 def selection_checks(case):
@@ -916,6 +947,7 @@ def main():
 
             try:
                 inventory_checks(case)
+                environment_checks(case)
                 selection_checks(case)
                 raw_protocol_checks(case)
                 capture_checks(case)

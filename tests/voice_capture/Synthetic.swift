@@ -1,7 +1,18 @@
 // Offline replacement for Native.swift. The common entry point owns protocol
 // output and stop handling. This endpoint makes only private file observations.
 import Darwin
+import Darwin.crt_externs
 import Foundation
+
+private func runtimeEnvironmentKind() -> String {
+    guard let entries = _NSGetEnviron().pointee, let first = entries[0] else { return "empty" }
+    // CoreFoundation can add its text encoding entry before main. Check the
+    // raw vector so a duplicate key cannot disappear into a dictionary.
+    guard entries[1] == nil, let entry = String(validatingCString: first),
+          entry.range(of: #"\A__CF_USER_TEXT_ENCODING=0x[0-9A-Fa-f]{1,16}:0x[0-9A-Fa-f]{1,16}:0x[0-9A-Fa-f]{1,16}\z"#,
+                      options: .regularExpression) != nil else { return "unexpected" }
+    return "corefoundation"
+}
 
 private struct Scenario: Decodable, Sendable {
     enum Mode: String, Decodable, Sendable {
@@ -68,7 +79,11 @@ final class CaptureEndpoint {
     private var callbacks: CaptureCallbacks?
 
     init() {
-        log.record("process \(getpid()) \(getpgrp()) \(ProcessInfo.processInfo.environment.count)")
+        // Darwin's launch stack places the original envp immediately after
+        // argv's terminating NULL. CoreFoundation's additions to environ
+        // cannot populate an originally empty launch vector.
+        let launch = CommandLine.unsafeArgv[Int(CommandLine.argc) + 1] == nil ? "empty" : "present"
+        log.record("process \(getpid()) \(getpgrp()) \(launch) \(runtimeEnvironmentKind())")
     }
 
     func devices() throws -> [VoiceDevice] {
