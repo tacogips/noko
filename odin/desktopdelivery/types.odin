@@ -11,6 +11,7 @@ BUNDLE_NAME :: "Noko.app"
 BUNDLE_ID :: "com.tacogips.noko.app"
 MINIMUM_OS :: "14.0"
 BUNDLE_MEMBER_COUNT :: 8
+MAX_CHANGES :: 12
 
 Digest :: [32]u8
 ID :: [16]u8
@@ -128,7 +129,9 @@ Journal :: struct {
 	transaction: ID,
 	verb: Verb,
 	before: State,
-	old_current, old_previous, candidate: Tree,
+	prior_transaction: ID,
+	prior_review: Digest,
+	old_current, old_previous, candidate: Tree, // The pin is fixed at intent; the ID is recorded before copy publication.
 	review: Digest, // Digest of the original reviewed changes.
 	// A cleanup bit records durable authorization for that exact slot/tree.
 	// The adapter journals verified per-member cleanup and confirms observed
@@ -136,19 +139,47 @@ Journal :: struct {
 	cleanup_started: bit_set[Slot],
 	profile_compatible: bool, // Durable evidence for a reviewed upgrade.
 }
+Receipt :: struct {
+	state: State,
+	current, previous: Root_ID,
+	transaction: ID,
+	review: Digest,
+	resolution: Resolution, // Last reviewed recovery, retained before clearing intent.
+}
+Resolution :: struct {
+	transaction: ID,
+	review: Digest,
+	sequence: u64,
+	committed: bool,
+}
 Snapshot :: struct {
 	state: State,
+	receipt_current, receipt_previous: Root_ID,
 	receipt_transaction: ID, // Last committed transaction, retained on removal.
 	receipt_review: Digest,
+	resolution: Resolution,
 	journal: Journal,
 	slots: [Slot]Tree, // Only independently inspected trees; {} is confirmed absent.
 	// A partial retirement is reportable only after validating recorded identity
 	// and membership progress. Unknown contents are an observation failure.
 	partial_cleanup: bit_set[Slot],
+	incomplete_candidate: bool, // Adapter has an owned but incompletely copied candidate.
+	active_transaction: ID, // Set only by the invocation that created this intent under lock.
+	recovery_start: Recovery_Start, // In-memory observation held under that same lock.
 	now: u64, // Monotonic clock in the launcher's grant domain.
 	caller, run: ID,
 	profile_compatible: bool, // Independently observed for the requested upgrade.
 	custody: bool, // Adapter holds the lock and exclusive offline lifecycle custody.
+	fenced: bool, // Adapter could not confirm durability or an observation.
+}
+// Capture once after checking a recovery review under the same uninterrupted
+// lock. Leave zero on a new invocation. The policy checks subsequent progress
+// against this starting observation and the original reviewed effects.
+Recovery_Start :: struct {
+	transaction: ID,
+	slots: [Slot]Tree,
+	cleanup_started, partial_cleanup: bit_set[Slot],
+	incomplete_candidate: bool,
 }
 Grant :: struct {
 	caller, run, nonce: ID,
@@ -175,10 +206,13 @@ Change :: struct {
 Step :: struct {
 	change: Change,
 	review: Digest,
-	preview: [8]Change,
+	preview: [MAX_CHANGES]Change,
 	preview_count: int,
 	transaction: ID,
 	next_state: State,
+	next_current, next_previous: Root_ID,
+	intent: Journal,
+	resolution: Resolution,
 }
 Publication :: enum { Invalid, Unchanged, Committed, Recovery_Required }
 Outcome :: struct {
@@ -189,3 +223,21 @@ Outcome :: struct {
 	remaining: bit_set[Slot],
 	state: State,
 }
+
+// Maintainer help is safe to render before opening descriptors or reading HOME.
+USAGE :: `noko-desktop-delivery
+  --help
+  build --version V --build-number N
+  stage --build PIN
+  inspect --bundle PIN
+  status
+  package --bundle PIN --dry-run --signing FILE
+  install --bundle PIN --expect STATE [--apply DIGEST]
+  rollback --previous PIN --expect STATE [--apply DIGEST]
+  uninstall --expect STATE [--apply DIGEST]
+  recover --transaction ID --expect STATE [--apply DIGEST]
+
+Package produces a dry plan. NOKO_PACKAGING_DRY_RUN=1 also enables the dry plan.
+Install, rollback, uninstall and recover preview changes by default. Applying
+changes requires the matching review digest and a fresh offline launcher grant.
+`
