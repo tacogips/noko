@@ -113,6 +113,7 @@ slot_recover :: proc(j: ^Jobs, i: int, initial: bool) {
 	if !slot_write(j, i, idle_record(i, saved.generation, pin)) {slot_block(j, i); return}
 	s.last.outcome.state, s.last.outcome.run = outcome.state, outcome.run
 	s.last.blocked, s.last.busy = false, false
+	managed_forget_slot(j, s)
 	show(j, i)
 }
 
@@ -142,6 +143,15 @@ slot_spawn :: proc(j: ^Jobs, i: int, p: ^Pending, stamp: app.Desktop_Stamp) -> a
 		// Confirmed sessions have immutable bindings. A newly reviewed
 		// concurrent admission or a reload can proceed independently.
 		if ad.choice.mode != .Instance_Concurrent && ad.choice.mode != .Instance_Reload {return .Busy}
+	}
+	if j.managed_mode {
+		if !managed_binding_valid(j.managed) {return .Refused}
+		observed := managed_full(j.managed)
+		bound := owner_bound(j)
+		current := j.authority.observe(j.authority.user)
+		result := generation_job_check_full(j.managed.guard, s.request, .Before_Slot, &observed,
+			current, 0, 0, !bound || is_stopping(j, i))
+		if result.decision != .Accepted {return .Refused}
 	}
 	fd, _ := wh.desktop_slot_open(j.dir, u8(i), false)
 	if fd < 0 {s.failed = true; slot_block(j, i); return .Indeterminate}
@@ -181,11 +191,25 @@ slot_spawn :: proc(j: ^Jobs, i: int, p: ^Pending, stamp: app.Desktop_Stamp) -> a
 		fd_count, env_count = 4, 4
 		env[1], env[2] = "NOKO_CATALOG_CONFIG_FD=5", "NOKO_CATALOG_STORE_FD=6"
 	}
-	now := wh.now_ms()
 	parent := wh.desktop_pid()
 	birth := wh.desktop_birth(parent)
-	if birth == 0 || now == 0 || now > max(u64) - duration - 2000 ||
-	   j.authority.observe(j.authority.user) != stamp || is_stopping(j, i) {return .Stale}
+	observed: Generation_Observation
+	bound := true
+	if j.managed_mode {
+		observed = managed_full(j.managed)
+		bound = owner_bound(j)
+	}
+	current := j.authority.observe(j.authority.user)
+	stopping := !bound || is_stopping(j, i)
+	now := wh.now_ms()
+	deadline: u64
+	if now != 0 && now <= max(u64) - duration - 2000 {deadline = now + duration + 2000}
+	if j.managed_mode {
+		result := generation_job_check_full(j.managed.guard, s.request, .Before_Spawn, &observed,
+			current, now, deadline, stopping)
+		if result.decision != .Accepted {return .Refused}
+	}
+	if birth == 0 || deadline == 0 || current != stamp || stopping {return .Stale}
 	pid, spawned := wh.desktop_spawn(&j.image, argv[:argc+1], env[:env_count], fds[:fd_count])
 	if !spawned {return .Failed}
 	s.pid, s.channel, s.last.pid = pid, ch, pid
@@ -193,7 +217,7 @@ slot_spawn :: proc(j: ^Jobs, i: int, p: ^Pending, stamp: app.Desktop_Stamp) -> a
 	r := wh.Desktop_Record{
 		magic = wh.DESKTOP_MAGIC, version = wh.DESKTOP_WIRE_VERSION, slot = u8(i), parent = parent, child = pid,
 		parent_birth = birth, child_birth = wh.desktop_birth(pid),
-		generation = s.saved.generation + 1, ticket = ad.ticket, deadline = now + duration + 2000,
+		generation = s.saved.generation + 1, ticket = ad.ticket, deadline = deadline,
 		incarnation = j.authority.incarnation, owner = stamp.owner, image = j.image.sha, preview = ad.choice.preview,
 		grant = ad.choice.grant, binding = b,
 	}
@@ -206,9 +230,8 @@ slot_spawn :: proc(j: ^Jobs, i: int, p: ^Pending, stamp: app.Desktop_Stamp) -> a
 	}
 	// Persistence can consume the remaining authority window. Record a
 	// definite denial only while no authority frame could have reached the child.
-	if j.authority.observe(j.authority.user) != stamp || is_stopping(j, i) || wh.now_ms() >= r.deadline ||
-	   !wh.desktop_queue(&s.channel, {r, .Intent}) {
-		s.refused = true // No frame was ever queued.
+	if slot_queue(j, i, .Intent) != .Accepted {
+		s.refused = true // No Intent byte was sent.
 		request_stop(j, s)
 		return .Requested
 	}
@@ -223,15 +246,28 @@ request_stop :: proc(j: ^Jobs, s: ^Slot) {
 }
 
 @(private)
-slot_messages :: proc(j: ^Jobs, i: int, stopping: bool) {
+slot_messages :: proc(j: ^Jobs, i: int, stopping: bool, reaped: bool = false) {
 	s := &j.slots[i]
 	if s.channel.fd < 0 {return}
 	if s.channel.sending {
-		if stopping {request_stop(j, s); return}
-		switch wh.desktop_flush(&s.channel) {
-		case .Waiting: return
-		case .Closed: request_stop(j, s); return
-		case .Ready:
+		switch slot_flush(j, i, stopping, reaped) {
+		case .Partial, .Would_Block:
+			return
+		case .Refused:
+			if j.managed_mode {
+				if s.channel.outgoing.phase == .Intent && s.channel.write_at == 0 {
+					s.refused = true
+				} else {
+					s.last.outcome.state = .Indeterminate
+				}
+			}
+			request_stop(j, s)
+			return
+		case .Indeterminate:
+			s.last.outcome.state = .Indeterminate
+			request_stop(j, s)
+			return
+		case .Accepted:
 			if s.ack != .Empty {
 				if s.ack == .Start_Ack {
 					s.last.outcome.state = .Committed
@@ -239,6 +275,10 @@ slot_messages :: proc(j: ^Jobs, i: int, stopping: bool) {
 				if j.hooks.ack != nil {j.hooks.ack(j.hooks.user, u8(i), s.ack, true)}
 				s.ack = .Empty
 			}
+		case .None, .Approved, .Attached, .Fenced, .Stopping, .Started, .Not_Stopped,
+		     .Joined, .Reconcile_Required, .Reconciled:
+			request_stop(j, s)
+			return
 		}
 	}
 	frame, got := wh.desktop_receive(&s.channel)
@@ -257,7 +297,7 @@ slot_messages :: proc(j: ^Jobs, i: int, stopping: bool) {
 		request_stop(j, s)
 		return
 	}
-	instance_run := s.last.mode == .Instance_Run || s.last.mode == .Instance_Concurrent
+	instance_run := instance_run_mode(s.last.mode)
 	ack: wh.Desktop_Phase
 	#partial switch frame.phase {
 	case .Prepare:
@@ -270,10 +310,12 @@ slot_messages :: proc(j: ^Jobs, i: int, stopping: bool) {
 		ack = .Start_Ack
 	case .Admitted:
 		if instance_run || s.saved.phase != .Intent {request_stop(j, s); return}
+		if !slot_start_observed(j, s, &frame) {request_stop(j, s); return}
 		if !slot_write(j, i, wh.desktop_slot_record(s.record, .Acknowledged)) {request_stop(j, s); return}
 		s.last.outcome.state = .Committed
 	case .Finished:
 		if s.saved.phase != (.Confirmed if instance_run else .Acknowledged) {request_stop(j, s); return}
+		if instance_run && !slot_start_observed(j, s) {request_stop(j, s); return}
 		s.finished = true
 	case .Refused:
 		if s.saved.phase != .Intent {request_stop(j, s); return}
@@ -284,9 +326,13 @@ slot_messages :: proc(j: ^Jobs, i: int, stopping: bool) {
 	}
 	if ack != .Empty {
 		if j.hooks.ack != nil {j.hooks.ack(j.hooks.user, u8(i), ack, false)}
-		if stopping || is_stopping(j, i) || wh.now_ms() >= s.record.deadline ||
-		   j.authority.observe(j.authority.user) != s.key.stamp || !owner_bound(j) ||
-		   !wh.desktop_queue(&s.channel, {s.record, ack}) {
+		if (stopping && !j.managed_mode) || reaped {
+			request_stop(j, s)
+			return
+		}
+		queued := slot_queue(j, i, ack)
+		if queued != .Accepted {
+			if j.managed_mode {s.last.outcome.state = .Indeterminate}
 			request_stop(j, s)
 			return
 		}
@@ -319,13 +365,14 @@ slot_wait :: proc(j: ^Jobs, i: int) {
 	case .Exited:
 		// A child can leave its admission frame between poll and waitpid.
 		// Accept buffered evidence without releasing any further ack.
-		slot_messages(j, i, true)
+		slot_messages(j, i, true, true)
 		if !wh.desktop_channel_close(&s.channel) {j.close_failed = true; s.failed = true}
 		s.pid, s.last.pid, s.last.reaped, s.last.wait_status = 0, 0, true, wait
 		s.last.busy = false
 		if s.failed {slot_block(j, i)}
 		else {slot_recover(j, i, false)}
 		if s.saved.phase == .Idle && !s.failed {
+			managed_forget_slot(j, s)
 			if s.last.outcome.state == .Pending || s.last.outcome.state == .Requested {
 				s.last.outcome.state = .Failed
 			}
@@ -346,7 +393,8 @@ slot_turn :: proc(j: ^Jobs, i: int) {
 		if s.pid != 0 && s.last.outcome.run == {} && s.last.outcome.state == .Committed &&
 		   wh.now_ms() >= s.retry_at {
 			s.retry_at = wh.now_ms() + 100
-			s.last.outcome.run = observe_run(j.home, &s.saved)
+			run := observe_run(j.home, &s.saved)
+			if run != {} && slot_start_observed(j, s) {s.last.outcome.run = run}
 		}
 		show(j, i)
 		return
@@ -361,7 +409,7 @@ slot_turn :: proc(j: ^Jobs, i: int) {
 		return
 	}
 	saved := s.saved
-	s^ = {saved = saved, key = p.admission.key, last = view, channel = {fd = -1}}
+	s^ = {saved = saved, key = p.admission.key, request = p.request, last = view, channel = {fd = -1}}
 	state := app.Desktop_State.Cancelled
 	if !closing && !p.stop {state = slot_spawn(j, i, &p, j.authority.observe(j.authority.user))}
 	if !release_pending(j, &p) {
@@ -373,6 +421,7 @@ slot_turn :: proc(j: ^Jobs, i: int) {
 		state = .Indeterminate
 		if s.pid == 0 {s.last.blocked = true}
 	}
+	if s.pid == 0 {managed_forget_slot(j, s)}
 	s.last.outcome.state = state
 	s.last.busy = s.pid != 0
 	show(j, i)

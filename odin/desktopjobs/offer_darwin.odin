@@ -35,7 +35,7 @@ offer_publish :: proc(j: ^Jobs, candidate: Offer) -> (serial: u64, ok: bool) {
 	   candidate.view.key.stamp != j.authority.observe(j.authority.user) {return 0, false}
 	sync.mutex_lock(&j.mutex)
 	defer sync.mutex_unlock(&j.mutex)
-	if !j.ready || j.draining || j.offer_serial >= (u64(1)<<56)-1 {return 0, false}
+	if !j.ready || j.draining || !managed_live(j) || j.offer_serial >= (u64(1)<<56)-1 {return 0, false}
 	j.offer_serial += 1
 	j.offer = candidate
 	j.offer.view.serial = j.offer_serial
@@ -46,7 +46,7 @@ offer_snapshot :: proc(j: ^Jobs, stamp: app.Desktop_Stamp) -> Offer_View {
 	if j == nil {return {}}
 	sync.mutex_lock(&j.mutex)
 	defer sync.mutex_unlock(&j.mutex)
-	if j.draining || j.offer.view.key.stamp != stamp {return {}}
+	if j.draining || !managed_live(j) || j.offer.view.key.stamp != stamp {return {}}
 	return j.offer.view
 }
 
@@ -59,6 +59,7 @@ offer_take :: proc(j: ^Jobs, serial: u64, key: app.Desktop_Key) -> (Offer, bool)
 	if j.draining || j.offer.view.serial != serial || j.offer.view.key != key {return {}, false}
 	offer := j.offer
 	j.offer = {}
+	if !managed_live(j) {return {}, false}
 	return offer, true
 }
 

@@ -59,7 +59,9 @@ child_open :: proc(args: []string, child: ^Child) -> bool {
 		wh.desktop_sleep()
 	}
 	if child.phase != .Intent {return false}
-	if child.record.binding.mode != u8(app.Desktop_Mode.Catalog_Run) {
+	mode := app.Desktop_Mode(child.record.binding.mode)
+	if mode != .Catalog_Run && mode != .Instance_Reload && !instance_run_mode(mode) {return false}
+	if mode != .Catalog_Run {
 		for fd in posix.FD(5)..=6 {
 			if posix.fcntl(fd, .GETFD) >= 0 || posix.errno() != .EBADF {return false}
 		}
@@ -136,7 +138,9 @@ child_admission_live :: proc(data: rawptr) -> bool {
 }
 
 child_barrier :: proc(child: ^Child, send, expect: wh.Desktop_Phase) -> bool {
-	if !child_admission_live(child) {return false}
+	if !instance_run_mode(app.Desktop_Mode(child.record.binding.mode)) || !child_admission_live(child) {
+		return false
+	}
 	#partial switch send {
 	case .Prepare:
 		if child.phase != .Intent || expect != .Prepared_Ack {return false}
@@ -177,20 +181,45 @@ child_start :: proc(child: ^Child, session, revision: u64, digests: app.Desktop_
 @(private)
 child_matches_run :: proc(child: ^Child, session, revision: u64, digests: app.Desktop_Digests) -> bool {
 	b := &child.record.binding
-	return (b.mode == u8(app.Desktop_Mode.Instance_Run) || b.mode == u8(app.Desktop_Mode.Instance_Concurrent)) &&
+	return instance_run_mode(app.Desktop_Mode(b.mode)) &&
 		session > 0 && session == b.number && revision == b.revision &&
 		digests.revision == b.plan_revision && digests.instance == b.plan_instance
 }
 
+@(private)
+instance_run_mode :: proc(mode: app.Desktop_Mode) -> bool {
+	return mode == .Instance_Run || mode == .Instance_Concurrent
+}
+
 child_notice :: proc(child: ^Child, phase: wh.Desktop_Phase) -> bool {
-	if (phase != .Admitted && phase != .Finished && phase != .Refused) ||
-	   !child_live(child) || !wh.desktop_queue(&child.channel, {child.record, phase}) {return false}
+	mode := app.Desktop_Mode(child.record.binding.mode)
+	switch phase {
+	case .Admitted:
+		if child.phase != .Intent || (mode != .Catalog_Run && mode != .Instance_Reload) {return false}
+	case .Finished:
+		if instance_run_mode(mode) {
+			if child.phase != .Start_Ack {return false}
+		} else if (mode != .Catalog_Run && mode != .Instance_Reload) || child.phase != .Admitted {
+			return false
+		}
+	case .Refused:
+		if child.phase != .Intent {return false}
+	case .Empty, .Intent, .Prepare, .Prepared_Ack, .Reserved, .Start_Ack:
+		return false
+	}
+	if !child_live(child) || !wh.desktop_queue(&child.channel, {record = child.record, phase = phase}) {return false}
 	for child_parent_live(child) {
 		switch wh.desktop_flush(&child.channel) {
-		case .Ready: return true
-		case .Closed: return false
-		case .Waiting: wh.desktop_sleep()
+		case .Ready:
+			child.phase = phase
+			return true
+		case .Closed:
+			child.logical_stop = true
+			return false
+		case .Waiting:
+			wh.desktop_sleep()
 		}
 	}
+	child.logical_stop = true
 	return false
 }

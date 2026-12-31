@@ -58,10 +58,13 @@ Jobs :: struct {
 	app_pin: wh.Desktop_File,
 	image: wh.Image,
 	authority: Authority,
+	managed_mode: bool,
+	managed: Managed_Binding,
 	hooks: Hooks,
 	pulse: as.Signal,
 	mutex: sync.Mutex,
 	ready, draining, started, joined, close_failed: bool,
+	publication_close_failed: bool, // protected by mutex
 	last_ticket: u64,
 	offer_serial: u64,
 	offer: Offer,
@@ -75,6 +78,7 @@ Jobs :: struct {
 Pending :: struct {
 	admission: app.Desktop_Admission,
 	arguments: Arguments,
+	request: Generation_Request,
 	present, stop: bool,
 }
 
@@ -84,11 +88,13 @@ Slot :: struct {
 	record: wh.Desktop_Record,
 	channel: wh.Desktop_Channel,
 	key: app.Desktop_Key,
+	request: Generation_Request,
 	last: Observation,
 	ack: wh.Desktop_Phase,
 	pid: i32,
 	stop_at: u64,
 	term_sent, kill_sent, failed, uncertain, finished, refused: bool,
+	started: bool,
 	retry_at: u64,
 }
 
@@ -99,6 +105,12 @@ open :: proc(home: string, run_dir, owner_lock: i32, authority: Authority,
 	if authority.observe == nil || authority.verify == nil || authority.incarnation == {} {return nil, false}
 	image, trusted := wh.desktop_sibling()
 	if !trusted {return nil, false}
+	return open_pinned(home, run_dir, owner_lock, authority, image, a, hooks)
+}
+
+@(private)
+open_pinned :: proc(home: string, run_dir, owner_lock: i32, authority: Authority,
+	image: wh.Image, a: mem.Allocator, hooks: Hooks) -> (^Jobs, bool) {
 	app_fd, status := ar.open(home, .App, false)
 	if status != .Ready {return nil, false}
 	pin, pinned := wh.desktop_dir_pin(app_fd)
@@ -143,7 +155,8 @@ strings_clone :: proc(s: string, a: mem.Allocator) -> (string, mem.Allocator_Err
 destroy :: proc(j: ^Jobs) -> bool {
 	if j == nil {return true}
 	if j.started && !j.joined {return false}
-	ok := !j.close_failed
+	for &slot in j.slots {managed_forget_slot(j, &slot)}
+	ok := !j.close_failed && !j.publication_close_failed
 	if j.dir >= 0 {ok = (posix.close(posix.FD(j.dir)) == .OK) && ok}
 	if j.owner >= 0 {ok = (posix.close(posix.FD(j.owner)) == .OK) && ok}
 	delete(j.home, j.allocator)
@@ -193,18 +206,36 @@ pending_clear :: proc(p: ^Pending, a: mem.Allocator) -> bool {
 
 launch :: proc(data: rawptr, ad: app.Desktop_Admission, signal: ^as.Signal) -> app.Desktop_Outcome {
 	j := (^Jobs)(data)
+	if j == nil || j.managed_mode {
+		return {key = ad.key, state = .Refused}
+	}
+	return launch_pending(j, ad, {}, signal)
+}
+
+@(private)
+launch_pending :: proc(j: ^Jobs, ad: app.Desktop_Admission, request: Generation_Request,
+	signal: ^as.Signal) -> app.Desktop_Outcome {
 	out := app.Desktop_Outcome{key = ad.key, state = .Refused}
-	if j == nil || ad.ticket == 0 || ad.choice.preview == {} ||
+	if ad.ticket == 0 || ad.choice.preview == {} ||
 	   !as.desktop_stamp_valid(ad.key.stamp) || ad.key.section_generation == 0 ||
-	   (signal != nil && as.signal_stopped(signal)) {return out}
+	   (signal != nil && as.signal_stopped(signal)) {
+		managed_abandon(j, request)
+		return out
+	}
 	digest, valid := wh.desktop_arg_digest(ad.args)
-	if !valid || digest != ad.choice.operation {return out}
+	if !valid || digest != ad.choice.operation {
+		managed_abandon(j, request)
+		return out
+	}
 	// The enclosing Source selection commit may already hold the owner mutex.
 	// The service calls Authority.observe after custody has returned.
 	sync.mutex_lock(&j.mutex)
 	defer sync.mutex_unlock(&j.mutex)
+	defer if j.managed_mode && out.state != .Pending {
+		managed_abandon_locked(j, request)
+	}
 	if j.draining || !j.ready || ad.ticket <= j.last_ticket {return out}
-	j.last_ticket = ad.ticket
+	if !j.managed_mode {j.last_ticket = ad.ticket}
 	for &v in j.visible {
 		if v.blocked && v.target.n == 0 {out.state = .Indeterminate; return out}
 	}
@@ -212,6 +243,17 @@ launch :: proc(data: rawptr, ad: app.Desktop_Admission, signal: ^as.Signal) -> a
 		if p.present || j.visible[i].blocked || j.visible[i].busy {continue}
 		copy, copied := copy_pending(ad, j.allocator)
 		if !copied {return out}
+		if (j.managed_mode && (as.signal_stopped(&j.pulse) ||
+		    (signal != nil && as.signal_stopped(signal)))) ||
+		   !managed_enqueue(j, ad, request) {
+			if !pending_clear(&copy, j.allocator) {
+				j.publication_close_failed = true
+				out.state = .Indeterminate
+			}
+			return out
+		}
+		j.last_ticket = ad.ticket
+		copy.request = request
 		p = copy
 		copy = {}
 		j.visible_binding[i] = {}
@@ -276,6 +318,9 @@ snapshot :: proc(j: ^Jobs, stamp: app.Desktop_Stamp) -> (out: [wh.DESKTOP_SLOTS]
 // service before the shell releases its owner, hub or callback storage.
 drain :: proc(j: ^Jobs) {
 	if j == nil {return}
+	if j.managed_mode && j.managed.guard != nil {
+		_ = generation_drain(j.managed.guard, j.managed.session)
+	}
 	sync.mutex_lock(&j.mutex)
 	j.draining = true
 	j.offer = {}
@@ -297,15 +342,34 @@ jobs_run :: proc(data: rawptr, signal: ^as.Signal) -> string {
 	}
 	defer virtual.arena_destroy(&arena)
 	context.temp_allocator = virtual.arena_allocator(&arena)
-	for i in 0 ..< len(j.slots) {slot_recover(j, i, true)}
+	if j.managed_mode {
+		if !managed_binding_valid(j.managed) {
+			drain(j)
+			j.joined = true
+			return "generation-binding"
+		}
+		observed := managed_full(j.managed)
+		result := generation_preflight(j.managed.guard, j.managed.session, &observed)
+		if result.decision != .Accepted || as.signal_stopped(signal) {
+			drain(j)
+			j.joined = true
+			return ""
+		}
+	}
+	for i in 0 ..< len(j.slots) {
+		if j.managed_mode && (!managed_live(j) || as.signal_stopped(signal)) {break}
+		slot_recover(j, i, true)
+	}
 	sync.mutex_lock(&j.mutex)
 	j.ready = true
 	sync.mutex_unlock(&j.mutex)
 	for {
 		if as.signal_stopped(signal) {drain(j)}
+		managed_poll(j)
 		live := false
 		for i in 0 ..< len(j.slots) {
 			slot_turn(j, i)
+			if j.managed_mode && !managed_live(j) {drain(j)}
 			live = live || j.slots[i].pid != 0
 		}
 		virtual.arena_free_all(&arena)
@@ -316,8 +380,11 @@ jobs_run :: proc(data: rawptr, signal: ^as.Signal) -> string {
 		if closing {wh.desktop_sleep()}
 		else {_ = as.signal_wait(signal, 10)}
 	}
+	sync.mutex_lock(&j.mutex)
+	close_failed := j.close_failed || j.publication_close_failed
+	sync.mutex_unlock(&j.mutex)
 	j.joined = true
-	return "descriptor-close" if j.close_failed else ""
+	return "descriptor-close" if close_failed else ""
 }
 
 @(private)
@@ -331,7 +398,7 @@ publish_visible :: proc(j: ^Jobs, i: int, value: Observation, binding: wh.Deskto
 is_stopping :: proc(j: ^Jobs, i: int) -> bool {
 	sync.mutex_lock(&j.mutex)
 	defer sync.mutex_unlock(&j.mutex)
-	return j.draining || j.pending[i].stop
+	return j.draining || j.pending[i].stop || as.signal_stopped(&j.pulse)
 }
 
 @(private)
@@ -340,7 +407,7 @@ take_pending :: proc(j: ^Jobs, i: int) -> (Pending, Observation, bool) {
 	defer sync.mutex_unlock(&j.mutex)
 	p := j.pending[i]
 	j.pending[i] = {}
-	return p, j.visible[i], j.draining
+	return p, j.visible[i], j.draining || as.signal_stopped(&j.pulse)
 }
 
 @(private)
@@ -354,5 +421,5 @@ ready :: proc(j: ^Jobs) -> bool {
 	if j == nil {return false}
 	sync.mutex_lock(&j.mutex)
 	defer sync.mutex_unlock(&j.mutex)
-	return j.ready && !j.draining
+	return j.ready && !j.draining && managed_live(j)
 }
