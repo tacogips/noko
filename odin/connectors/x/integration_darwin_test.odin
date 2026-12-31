@@ -52,10 +52,11 @@ integration_test_login :: proc(env: ^sa.Env, store: ^auth.Store, effects: ^Envir
 }
 
 @(private)
-integration_test_approval :: proc(t: ^testing.T, env: ^Environment, cmd: Command, a: mem.Allocator) -> (soc.Approval, bool) {
+integration_test_approval :: proc(t: ^testing.T, env: ^Environment, cmd: Command, a: mem.Allocator,
+                                     preview: soc.Digest = {}) -> (soc.Approval, bool) {
 	out: [2048]u8
-	code, planned := execute(env, cmd, out[:], a)
-	if !testing.expect(t, code == 0 && planned.category == .Complete && planned.durable && planned.written > 0) {
+	code, planned := execute(env, cmd, out[:], a, preview)
+	if !testing.expect(t, code == 0 && planned.category == .Complete && planned.confirmed == 0 && planned.durable && planned.written > 0) {
 		return {}, false
 	}
 	line, _, _ := strings.partition(string(out[:planned.written]), "\n")
