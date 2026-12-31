@@ -119,8 +119,8 @@ when #config(WEB_ACCOUNT_PREFLIGHT_TESTS, false) {
 	                              old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
 		swap := (^Preflight_Load_Swap)(data)
 		if (mode == .Alloc || mode == .Alloc_Non_Zeroed) && !swap.taken {
-			swap.taken = posix.rename(swap.path, swap.saved) == .OK &&
-			             posix.rename(swap.replacement, swap.path) == .OK
+			swap.taken = posix.rename(swap.path, swap.saved) == 0 &&
+			             posix.rename(swap.replacement, swap.path) == 0
 		}
 		return swap.allocator.procedure(swap.allocator.data, mode, size, alignment, old, old_size, loc)
 	}
@@ -215,10 +215,10 @@ when #config(WEB_ACCOUNT_PREFLIGHT_TESTS, false) {
 		pin: Account_Preflight
 		if !testing.expect_value(t, account_preflight_open(&pin, string(path), PREFLIGHT_ORIGIN), Account_Preflight_Error.None) {return}
 		defer testing.expect_value(t, account_preflight_close(&pin), Account_Preflight_Error.None)
-		if !testing.expect(t, posix.rename(path, saved) == .OK &&
+		if !testing.expect(t, posix.rename(path, saved) == 0 &&
 		   posix.mkdir(path, transmute(posix.mode_t)u16(0o700)) == .OK) {return}
 		testing.expect_value(t, account_preflight_revalidate(&pin), Account_Preflight_Error.Unsafe_Root)
-		if !testing.expect(t, posix.rmdir(path) == .OK && posix.rename(saved, path) == .OK) {return}
+		if !testing.expect(t, posix.rmdir(path) == .OK && posix.rename(saved, path) == 0) {return}
 		testing.expect_value(t, account_preflight_revalidate(&pin), Account_Preflight_Error.Unsafe_Root)
 		testing.expect_value(t, account_preflight_origin(&pin), "")
 		fresh: Account_Preflight
