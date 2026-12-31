@@ -26,9 +26,12 @@ ARGS = (
     (3, 0), (2, 0), (1, 0), (1, 0), (2, 0), (1, 0), (2, 0), (4, 0),
     (0, 2), (6, 0), (6, 0), (1, 0), (0, 6), (3, 0), (2, 0), (2, 0),
     (1, 2), (4, 0), (1, 0), (0, 0), (1, 0),
+    # Record fields, apply operands, plan, apply/status/reopen, readiness,
+    # publication step and account lease. See race_events.md (37–45).
+    (6, 0), (2, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (1, 0), (1, 0),
 )
-POINT_ONLY = {10, 20, 21, 33, 34, 35}
-SPAN_ONLY = set(range(1, 10)) | set(range(11, 20)) | {22, 23, 24, 32, 36}
+POINT_ONLY = {10, 20, 21, 33, 34, 35, 37, 38, 39, 44}
+SPAN_ONLY = set(range(1, 10)) | set(range(11, 20)) | {22, 23, 24, 32, 36, 40, 41, 42, 43, 45}
 ERRNO_CODES = {8, 9, 11, 12, 13, 14, 15, 16, 17, 18, 19}
 FD_CODES = {7, 9, 11, 13, 14, 15, 16, 17, 18}
 
@@ -134,7 +137,7 @@ def decode_events(raw, binding):
         require((stage != 1 or (slot.result, slot.errno) == (0, 0))
                 and (slot.errno == 0 or code in ERRNO_CODES and 0 < slot.errno <= 106),
                 "raw result or errno encoding")
-        require(code != 21 or (1 <= slot.args[0] <= 12 and slot.result == 0),
+        require(code != 21 or (1 <= slot.args[0] <= 14 and slot.result == 0),
                 "commitment domain")
         table = tails if stage == 2 else heads
         require(slot.op not in table and (slot.op == index if stage != 2 else slot.op < index),
