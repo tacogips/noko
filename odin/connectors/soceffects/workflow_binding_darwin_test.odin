@@ -23,6 +23,8 @@ saved_binding_inspects_unused_and_consumed_approval :: proc(t: ^testing.T) {
 	dir := posix.open(spelling, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
 	if !testing.expect(t, dir >= 0) {return}
 	defer testing.expect(t, posix.close(dir) == .OK)
+	// The intent store accepts only an owner-private directory.
+	if !testing.expect(t, posix.fchmod(dir, transmute(posix.mode_t)u16(0o700)) == .OK) {return}
 	key := Digest{0 = 91}
 	clock: i64 = 1000
 	ctx := Context{

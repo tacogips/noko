@@ -8,8 +8,8 @@ run_case plan-units units "$offline" odin/flowplan 4 \
 run_case host-units units "$offline" odin/runhost 4 \
     runhost.native_social_file_grants_follow_the_selected_family_root,runhost.native_social_catalog_dispatch_resume_and_lost_reply,runhost.native_social_all_family_selectors_use_the_closed_arm,runhost.native_social_selectors_refuse_mixed_and_surplus_argv
 
-run_case claims-units units "$offline" odin/connectors/soceffects 1 \
-    soc_effects.saved_binding_inspects_unused_and_consumed_approval
+run_case claims-units units "$offline" odin/connectors/soceffects 7 \
+    soc_effects.saved_binding_inspects_unused_and_consumed_approval,soc_effects.meta_review_recovers_exact_anchor_and_allows_one_successor,soc_effects.meta_review_never_adjudicates_durable_unsent,soc_effects.instagram_locked_inspection_rejects_invalid_receipt,soc_effects.attempt_projection_matches_independent_framing,soc_effects.meta_review_binds_unknown_receipt_and_reopens_verified_effect,soc_effects.meta_review_preserves_direct_receipt_and_status_format
 run_case claims-probe driver_probe soceffects-driver tests/soceffects/driver \
     tests/soceffects/probe.py "$bin/soceffects-driver" --work-root "$run"
 
