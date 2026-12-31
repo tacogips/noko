@@ -786,3 +786,43 @@ Dependency boundaries (`ideps74a.log`, `iloc74a.log`), safety
 (`safety74a.log`) and check modes (`modes74a.log`) passed. These are
 intermediate checks. The final suite, live host gates, Q, L and acceptance
 of the full chain remain open.
+
+## Checked reads and first synthetic private copy on 2027-01-01
+
+The 19 files at `e139c63c0` match the seven reviewed revisions
+(`ival75a.log`). Held tree traversal (`d3b92eb83`) and its independent
+file observer (`298673893`) accept a borrowed progress check. Staging
+metadata inspection (`c02820652`) and release node inspection (`7ea378293`)
+preserve separate primary and cleanup results. The original calls still
+apply. Checked higher level callers and active approval remain open.
+
+The W manifest and single row decoders (`b892955b4`, `12eb8a6eb`) passed
+16 controls together (`iwjoin75a.log`). Complete retained trace validation
+and comparison against native observations remain open.
+
+The offline driver (`8d7dd93be`) binds each tool path by name, including
+the archive and disk image paths that were reversed in the earlier
+fixture. The five driver controls passed on the joint revision
+(`idirectctrl75a.log`). The earlier 21 Python controls in `idirectpy2.log`
+cover unchanged inputs. Independent wire and custody reviews covered
+the joint sources before the synthetic run.
+
+On Darwin arm64, direct case 1 matched in an isolated sandbox with
+network access disabled, a disposable home and an empty PATH. The
+coordinator compared the whole prefix of 1,090 events, including 560
+worker records. There were 207 matched clock and custody samples, 40
+member comparisons and 5,716 node observations. The descriptor count
+stayed at seven. The driver reported zero leaked bytes and no bad
+memory. See `idcasebuild3.log`, `idirecthost4.log` and
+`idirectcasecheck2.log`. The case JSON SHA-256 is
+`c6c1c740ce3797229f85d6ea275971e5edae3d61c29801ea0da4775126d026d9`.
+This covers one direct synthetic operation. It grants no active approval,
+engine, signing, release or installation credit.
+
+The native image and delivery packages passed 212 and 81 tests each in
+ordinary, AddressSanitizer and ThreadSanitizer modes with Odin nightly
+`709b1cf`. See `imjoin75a.log`, `ilocal75a.log`, `imasan75a.log`,
+`imtsan75a.log`, `ilasan75a.log` and `iltsan75a.log`. The independent
+child oracle covered 79 overlay sources (`icustor75a.log`). Dependency
+checks (`ideps75a.log`, `iloc75a.log`), safety (`safety75a.log`) and
+check modes (`modes75a.log`) passed. Final integration remains open.
