@@ -343,6 +343,13 @@ apple_stage_input :: proc(attempt: ^Apple_Attempt, input: []u8, digest: [32]u8, 
 	attempt.record.ids[5] = dir_id
 	fd := px.openat(dir, "input", {.WRONLY, .EXCL, .CREAT, .CLOEXEC, .NOFOLLOW}, transmute(px.mode_t)u16(0o444))
 	if fd < 0 {return false}
+	// The guest reads the file under its own uid. The private attempt
+	// directory confines the share. A caller's umask may have removed
+	// the guest read bits, so establish and verify them on the fresh fd.
+	if px.fchmod(fd, transmute(px.mode_t)u16(0o444)) != .OK {
+		_ = px.close(fd)
+		return false
+	}
 	file_id, file_ok := apple_owned(fd, 0o100444)
 	if file_ok {attempt.record.ids[6] = file_id}
 	ok := file_ok && apple_write_bytes(fd, input, budget) && apple_sync(fd)

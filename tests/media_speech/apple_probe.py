@@ -17,9 +17,9 @@ import odin_paths
 SUITE = Path(__file__).parent
 
 
-def run(argv, env, log, expected=None):
+def run(argv, env, log, expected=None, *, umask=-1):
     print(*argv, file=log, flush=True)
-    result = subprocess.run(argv, env=env, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT)
+    result = subprocess.run(argv, env=env, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, umask=umask)
     print(f"exit {result.returncode}", file=log, flush=True)
     if expected is not None and result.returncode not in expected:
         raise AssertionError(f"expected {expected}, got {result.returncode}")
@@ -88,7 +88,7 @@ def artifacts(home):
 def verify(binary, scratch, env, log):
     home = scratch / "positive"
     conf, _, _, _ = setup(home)
-    run(argv(binary, home), with_home(env, home), log, (0,))
+    run(argv(binary, home), with_home(env, home), log, (0,), umask=0o077)
     observed = events(home)
     launches = [row["op"] for row in observed if row["kind"] == "started"]
     assert [op for op in launches if op < 6] == [1, 2, 3, 1, 4, 5], launches

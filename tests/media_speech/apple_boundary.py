@@ -57,6 +57,7 @@ def helper():
         assert hashlib.sha256((directory / name).read_bytes()).digest() == hashes[i]
     assert (directory / "input").stat().st_mode & 0o777 == 0o555
     assert [p.name for p in (directory / "input").iterdir()] == ["input"]
+    assert (directory / "input/input").stat().st_mode & 0o777 == 0o444
     content = (directory / "input/input").read_bytes()
     assert size == len(content)
     if op >= 6:
