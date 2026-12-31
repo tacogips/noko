@@ -84,8 +84,11 @@ native_wrike_read :: proc(env: ^wrike.Env, view: fpl.Wrike_View, grant: Native_W
 
 native_wrike_apply :: proc(env: ^wrike.Env, view: fpl.Wrike_View, grant: Native_Wrike_Grant,
                            work: ^Native_Dispatch, a: mem.Allocator) -> (wrike.Receipt, Native_Result) {
-	if work == nil || work.cancel == nil || work.active == nil || work.live == nil ||
-	   work.op != .Wrike {return {}, .Refused}
+	if work == nil || work.grant == nil || work.cancel == nil || work.active == nil ||
+	   work.live == nil || work.op != .Wrike {return {}, .Refused}
+	current, typed := work.view.(fpl.Wrike_View)
+	authority, granted := work.grant.service.(Native_Wrike_Grant)
+	if !typed || !granted || current != view || authority != grant {return {}, .Refused}
 	if !work.active(work.live_ctx) || time.tick_diff(time.tick_now(), work.deadline) <= 0 {return {}, .Stopped}
 	if !work.live(work.live_ctx) {return {}, .Refused}
 	if !native_wrike_grant(grant, view) || spec.get(view.operation).role == .Reader {return {}, .Refused}

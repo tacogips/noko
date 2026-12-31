@@ -185,14 +185,46 @@ and typed operands. For example, use this native node in a stored
 }
 ```
 
-Register the workflow and obtain its catalog snapshot. Preview the exact
-stored step with `noko connector wrike tasks.create --account work-write
---grant tasks.create --snapshot SNAPSHOT --step STEP --plan`. Run that
-snapshot with `--authorize-launch --connector-grant wrike.tasks.create@work-write
---connector-apply INTENT --connector-confirm CONFIRMATION`. Resume uses the
-same authorization. A read uses the explicit named connector grant without
-a mutation plan. The workflow holds operands and account references. The
-private account store supplies credentials at dispatch.
+Use the catalog snapshot and the ID of the step that invokes the native node.
+Register and preview the workflow before authorizing the run.
+
+```sh
+noko workflow register supplier-invoice.json --output json
+noko workflow catalog show supplier-invoice
+noko connector wrike tasks.create --account work-write --grant tasks.create \
+  --plan --snapshot SNAPSHOT --step STEP
+noko workflow run --store /absolute/private/runs --run-id 42 \
+  --catalog-snapshot SNAPSHOT --authorize-launch \
+  --connector-grant wrike.tasks.create@work-write \
+  --connector-apply INTENT --connector-confirm CONFIRMATION
+noko workflow resume --store /absolute/private/runs --run-id 42 \
+  --authorize-launch --connector-grant wrike.tasks.create@work-write \
+  --connector-apply INTENT --connector-confirm CONFIRMATION
+```
+
+A stored read uses its exact operation grant, such as
+`--connector-grant wrike.tasks.get@work-read`. A download requires
+`--connector-create-grant /absolute/private/report.bin` on run and resume.
+The literal `destination` and `sinkGrant` operands must both match that path
+and the reader policy must authorize exclusive creation there.
+
+A correlated effect can declare `correlation`, `readerAccount` and
+`readerGrant` operands. Use a distinct account with the same tenant and pinned
+host. Preview requires the matching `--reader-account` and `--reader-grant`.
+Use `--connector-reader-account` and `--connector-reader-grant` when running
+and resuming. Only these explicit reader rights authorize the preview's
+scoped observation. The workflow supplies all effect operands.
+
+After a run has consumed an approval, that approval can identify the same
+run on resume. If the journal contains a committed result, resume uses that
+result. If submission or publication remains uncertain, inspect the original
+intent with `--status INTENT`. A correlated status lookup requires the
+original reader pair. A confirmed family receipt does not fill a missing
+workflow result. An `accepted_pending` receipt records provider acceptance,
+and completion requires separate evidence.
+
+Use `noko connector wrike --help --operations` for the qualified operation
+index or `noko connector wrike tasks.get --help --operation` for one row.
 
 ## Odin consumer boundary
 

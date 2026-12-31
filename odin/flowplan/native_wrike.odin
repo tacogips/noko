@@ -118,7 +118,10 @@ wrike_selection :: proc(v: Wrike_View) -> (wrike.Selection, bool) {
 		args[n], args[n+1] = wrike.FLAGS[int(option)], v.options[option]
 		n += 2
 	}
-	if row.role != .Reader {args[n] = "--plan"; n += 1}
+	if row.role != .Reader {
+		args[n] = "--plan"
+		n += 1
+	} else if !wrike_fields_valid(v.options[.Select]) {return {}, false}
 	selection, ok := wrike.parse(args[:n])
 	return selection, ok && wrike.operand_options_valid(&selection)
 }
@@ -135,7 +138,7 @@ wrike_view_valid :: proc(view: Wrike_View) -> bool {
 	if selection.mode == .Read {
 		request, parsed := operands.direct_request(&selection)
 		fields := selection.options[.Select]
-		if !parsed || !wrike_fields_valid(fields) {return false}
+		if !parsed {return false}
 		document, variables, built := reader.direct(request, fields, a)
 		return built && reader.validate({
 			document = document, variables = variables, grants = selection.grants, single = true,

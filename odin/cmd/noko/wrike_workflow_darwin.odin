@@ -58,6 +58,7 @@ wrike_snapshot_visit :: proc(ctx: rawptr, pinned: rh.Native_Connector_Preview, o
 	defer wrike_close_host(&host)
 	plan, result := wrike.preview(&host.env, &request)
 	if result != .Planned {return wrike_error("snapshot preview refused", 3)}
+	if !wrike_close_host(&host) {return wrike_error("snapshot account store could not close", 1)}
 	return wrike_print_preview(&plan, &request)
 }
 
@@ -82,7 +83,10 @@ wrike_workflow_bind :: proc(view: fp.Wrike_View, grant: ^rh.Native_Wrike_Grant,
 	defer wrike_close_host(&host)
 	identity, bound := rh.native_wrike_identity(&host.env, view, a)
 	if !bound || identity == {} {return {}, false}
-	if spec.get(view.operation).role == .Reader {return identity, true}
+	if spec.get(view.operation).role == .Reader {
+		if !wrike_close_host(&host) {return {}, false}
+		return identity, true
+	}
 	approval, approved := rh.native_wrike_approval(&host.env, view, grant^, preview, fresh, a)
 	if !approved || approval == {} {return {}, false}
 	current, unchanged := rh.native_wrike_identity(&host.env, view, a)
@@ -95,7 +99,8 @@ wrike_workflow_bind :: proc(view: fp.Wrike_View, grant: ^rh.Native_Wrike_Grant,
 	hash.update(&digest, approval[:])
 	result: [32]u8
 	hash.final(&digest, result[:])
-	return result, result != {}
+	if result == {} || !wrike_close_host(&host) {return {}, false}
+	return result, true
 }
 
 @(private)
@@ -154,7 +159,7 @@ wrike_workflow_run :: proc(dispatch: ^rh.Native_Dispatch, out: []u8,
 		data, result := rh.native_wrike_read(&host.env, view, grant, a)
 		defer if len(data) > 0 {mem.zero_explicit(raw_data(data), len(data))}
 		if result != .Ok {return 0, result}
-		if len(data) == 0 || len(data) > limit || !wrike.active(&host.env) {
+		if len(data) == 0 || len(data) > limit || !wrike.active(&host.env) || !wrike_close_host(&host) {
 			return 0, .Lost if view.operation == .Attachments_Download else .Failed
 		}
 		return copy(out, data), .Ok
@@ -162,6 +167,8 @@ wrike_workflow_run :: proc(dispatch: ^rh.Native_Dispatch, out: []u8,
 	receipt, result := rh.native_wrike_apply(&host.env, view, grant, dispatch, a)
 	if result != .Ok {return 0, result}
 	data := wrike_receipt_text(&receipt)
-	if len(data) == 0 || len(data) > limit || !wrike.active(&host.env) {return 0, .Lost}
+	if len(data) == 0 || len(data) > limit || !wrike.active(&host.env) || !wrike_close_host(&host) {
+		return 0, .Lost
+	}
 	return copy(out, data), .Ok
 }

@@ -287,7 +287,10 @@ apply :: proc(env: ^Env, m: ^Mutation, id: Intent_ID, supplied: Digest,
 		return receipt(.Already_Consumed if use_valid(dir, &key, &saved) else .Outcome_Unknown)
 	}
 	effect_cut(env, "after_claim")
-	if !launch_live(&launch) || !use_valid(dir, &key, &saved) {return receipt(.Outcome_Unknown)}
+	stored_claim, verified := authenticated_use(dir, &key, &saved)
+	if !verified || !same_digest(&stored_claim.dispatch, &used.dispatch) || !launch_live(&launch) {
+		return receipt(.Outcome_Unknown)
+	}
 	response, fault := transport.perform(&s.client, http)
 	defer transport.response_destroy(&response)
 	if !launch_live(&launch) {return receipt(.Outcome_Unknown)}

@@ -131,10 +131,12 @@ wrike_fixture_cut :: proc(point: string) {
 }
 
 @(private)
-wrike_close_host :: proc(h: ^Wrike_Host) {
+wrike_close_host :: proc(h: ^Wrike_Host) -> bool {
+	if h.app < 0 {return true}
 	auth.close(&h.store)
-	posix.close(h.app)
+	closed := posix.close(h.app)
 	h^ = {app = -1}
+	return closed == .OK
 }
 
 @(private)
