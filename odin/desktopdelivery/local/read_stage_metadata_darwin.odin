@@ -62,7 +62,10 @@ load_stage_metadata_impl :: proc(workspace: ^Workspace, pin: dd.Bundle_Pin, clea
 	}
 	store := workspace.metadata_store
 	if store == nil do return {}, .None
-	if !directory_current_impl(store, io, checked) do return {}, read_io_primary(io, checked, .Identity)
+	if !directory_current_impl(store, io, checked) {
+		when checked do return {}, read_io_primary(io, checked)
+		return {}, .Identity
+	}
 	buffer: [64]u8
 	name := pin_name("stage-metadata-", pin.generation, &buffer)
 	when checked {
@@ -96,7 +99,10 @@ load_stage_metadata_impl :: proc(workspace: ^Workspace, pin: dd.Bundle_Pin, clea
 		}
 		if !ok || err != .None do return {}, .Identity
 	}
-	if !directory_current_impl(store, io, checked) do return {}, read_io_primary(io, checked, .Identity)
+	if !directory_current_impl(store, io, checked) {
+		when checked do return {}, read_io_primary(io, checked)
+		return {}, .Identity
+	}
 
 	// The hash, comparisons and decode together process one fixed-size record.
 	if !read_io_tick(io, checked, 1) do return {}, read_io_primary(io, checked)

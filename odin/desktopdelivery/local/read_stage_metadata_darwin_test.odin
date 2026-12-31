@@ -291,6 +291,78 @@ stage_metadata_checked_close_failure_stops_and_unwinds :: proc(t: ^testing.T) {
 }
 
 @(private = "file")
+Stage_Read_Currency_Fault :: struct {
+	io: ^Read_IO_Check,
+	ticks, cut: int,
+	primary, cleanup: dd.Error,
+}
+
+@(private = "file")
+stage_read_currency_fault_tick :: proc(data: rawptr, _: u64, _: bool) -> dd.Error {
+	fault := cast(^Stage_Read_Currency_Fault)data
+	fault.ticks += 1
+	if fault.ticks == fault.cut {
+		read_io_cleanup(fault.io, true, fault.cleanup)
+		return fault.primary
+	}
+	return .None
+}
+
+@(test)
+stage_metadata_checked_preserves_currency_cleanup :: proc(t: ^testing.T) {
+	f: Stage_Read_Fixture
+	defer stage_read_fixture_destroy(t, &f)
+	if !stage_read_fixture(t, &f) do return
+	store := f.workspace.metadata_store
+	legacy, legacy_error := load_stage_metadata(&f.workspace, f.pin, nil)
+	if !testing.expect(t, legacy == f.creation && legacy_error == .None) do return
+
+	trace: Stage_Read_Trace
+	progress := read_progress_begin({&trace, stage_read_tick})
+	io := Read_IO_Check{progress = &progress}
+	current, currency_failure := directory_current_checked(store, &io)
+	if !testing.expect(t, current && currency_failure == {} && trace.ticks > 2) do return
+	currency_ticks := trace.ticks
+	trace = {}
+	progress = read_progress_begin({&trace, stage_read_tick})
+	creation, failure := load_stage_metadata_checked(&f.workspace, f.pin, &io)
+	if !testing.expect(t, creation == legacy && failure == {} && trace.ticks > 2 * currency_ticks + 2) do return
+
+	// Each currency check ends with two held-stat ticks, and the load then
+	// ends with two decode ticks. Inject the close and ACL-release error
+	// values at the last component's named-stat completion, before the
+	// final held stat. The actual descriptor releases still run.
+	for cut in ([?]int{currency_ticks - 2, trace.ticks - 4}) {
+		for cleanup in ([?]dd.Error{.None, .IO, .Recovery_Required}) {
+			for primary in ([?]dd.Error{.Timeout, .None}) {
+				if primary == .None && cleanup == .None do continue
+				row_io: Read_IO_Check
+				fault := Stage_Read_Currency_Fault{io = &row_io, cut = cut, primary = primary, cleanup = cleanup}
+				row_progress := read_progress_begin({&fault, stage_read_currency_fault_tick})
+				row_io.progress = &row_progress
+				rejected, result := load_stage_metadata_checked(&f.workspace, f.pin, &row_io)
+				expected := Read_IO_Failure{primary, cleanup}
+				testing.expect_value(t, rejected, Stage_Creation{})
+				testing.expect_value(t, result, expected)
+				testing.expect_value(t, fault.ticks, cut)
+				_, result = load_stage_metadata_checked(&f.workspace, f.pin, &row_io)
+				testing.expect_value(t, result, expected)
+				testing.expect_value(t, fault.ticks, cut)
+			}
+		}
+	}
+	testing.expect(t, directory_current(store))
+
+	// A stale store still maps to Identity on the legacy path with nil cleanup.
+	saved := store.id
+	store.id.inode += 1
+	legacy, legacy_error = load_stage_metadata(&f.workspace, f.pin, nil)
+	store.id = saved
+	testing.expect_value(t, legacy, Stage_Creation{})
+	testing.expect_value(t, legacy_error, dd.Error.Identity)
+}
+
+@(private = "file")
 Stage_Read_Name_Loss :: struct {
 	parent: posix.FD,
 	leaf: cstring,
