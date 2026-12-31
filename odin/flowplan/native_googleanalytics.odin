@@ -1,6 +1,5 @@
 package flowplan
 
-import "core:strconv"
 import ga "../connectors/googleanalytics/spec"
 
 googleanalytics_workflow_lookup :: proc(local: string) -> Social_Row {
@@ -13,60 +12,36 @@ googleanalytics_workflow_row :: proc(id: ga.ID) -> Social_Row {
 	return {u16(row.id), row.name, row.effect != .Read}
 }
 
-// The compiler installs this accessor over its private checked literal cursor.
-// A returned text value and raw span must borrow the compiled plan. A false
-// return terminates traversal only when the queried index equals the count.
-Google_Analytics_Literal_Access :: struct {
-	kind: proc(Social_Literal) -> Social_Literal_Kind,
-	length: proc(Social_Literal) -> int,
-	member: proc(Social_Literal, int) -> (string, Social_Literal, bool),
-	text: proc(Social_Literal) -> string,
-	raw: proc(Social_Literal) -> string,
-}
-
-@(private)
-googleanalytics_literal_access: Google_Analytics_Literal_Access
-
-// Install once from the shared compiler after the checked cursor is available.
-googleanalytics_workflow_install_literal :: proc(access: Google_Analytics_Literal_Access) {
-	googleanalytics_literal_access = access
-}
-
+// Text and raw operands borrow the compiler's source and decoded string pool.
 googleanalytics_workflow_decode :: proc(id: ga.ID, value: Social_Literal) -> (ga.Operands, bool) {
-	return googleanalytics_workflow_decode_with(id, value, googleanalytics_literal_access)
-}
-
-googleanalytics_workflow_decode_with :: proc(id: ga.ID, value: Social_Literal, access: Google_Analytics_Literal_Access) -> (ga.Operands, bool) {
 	row := ga.get(id)
-	if !row.supported || access.kind == nil || access.length == nil || access.member == nil ||
-	   access.text == nil || access.raw == nil || access.kind(value) != .Object {
-		return nil, false
-	}
-	count := access.length(value)
-	if count < 0 || count > len(row.arguments)+1 do return nil, false
+	if !row.supported || social_literal_kind(value) != .Object do return nil, false
+	if social_literal_len(value) > len(row.arguments)+1 do return nil, false
 	args: ga.Arguments
 	selected := false
-	for i in 0..<count {
-		key, child, valid := access.member(value, i)
-		if !valid do return nil, false
+	member: Social_Literal
+	for {
+		key, child, found := social_literal_next(value, member)
+		if !found do break
+		member = child
 		if key == "select" {
-			if selected || access.kind(child) != .Text do return nil, false
+			text, valid := social_literal_text(child)
+			if selected || !valid || text == "" do return nil, false
 			selected = true
-			args.select = ga.Selection(access.text(child))
-			if args.select == "" do return nil, false
+			args.select = ga.Selection(text)
 			continue
 		}
-		found := false
+		matched := false
 		for desc in row.arguments {
 			if key != desc.name do continue
-			field, ok := googleanalytics_workflow_argument(desc, child, access)
+			field, ok := googleanalytics_workflow_argument(desc, child)
 			if !ok || int(args.count) == len(args.args) do return nil, false
 			args.args[args.count] = {key, field}
 			args.count += 1
-			found = true
+			matched = true
 			break
 		}
-		if !found do return nil, false
+		if !matched do return nil, false
 	}
 	operands := ga.pack(id, args)
 	if ga.validate(id, operands) != .Ok do return nil, false
@@ -74,35 +49,35 @@ googleanalytics_workflow_decode_with :: proc(id: ga.ID, value: Social_Literal, a
 }
 
 @(private)
-googleanalytics_workflow_argument :: proc(arg: ga.Argument, val: Social_Literal, fac: Google_Analytics_Literal_Access) -> (ga.Value, bool) {
-	kind := fac.kind(val)
+googleanalytics_workflow_argument :: proc(arg: ga.Argument, val: Social_Literal) -> (ga.Value, bool) {
+	kind := social_literal_kind(val)
 	switch arg.kind {
 	case .Resource, .Text:
-		if kind == .Text do return fac.text(val), true
+		if text, ok := social_literal_text(val); ok do return text, true
 	case .Flag:
-		if kind == .Boolean do return fac.raw(val) == "true", true
+		if flag, ok := social_literal_bool(val); ok do return flag, true
 	case .Json:
-		if kind == .Object do return ga.JSON(fac.raw(val)), true
+		if kind == .Object do return ga.JSON(social_literal_raw(val)), true
 	case .Texts:
-		if kind == .Array do return ga.Texts(fac.raw(val)), true
+		if kind == .Array do return ga.Texts(social_literal_raw(val)), true
 	case .Page:
 		if kind != .Object do return nil, false
 		page: ga.Page
-		count := fac.length(val)
-		if count < 0 || count > 2 do return nil, false
-		for i in 0..<count {
-			key, child, valid := fac.member(val, i)
-			if !valid do return nil, false
+		if social_literal_len(val) > 2 do return nil, false
+		member: Social_Literal
+		for {
+			key, child, found := social_literal_next(val, member)
+			if !found do break
+			member = child
 			switch key {
 			case "pageSize":
-				if fac.kind(child) != .Number || page.size != 0 do return nil, false
-				n, ok := strconv.parse_u64(fac.raw(child))
-				if !ok || n == 0 || n > u64(max(u16)) do return nil, false
+				n, ok := social_literal_uint(child, u64(max(u16)))
+				if !ok || n == 0 || page.size != 0 do return nil, false
 				page.size = u16(n)
 			case "nextPageToken":
-				if fac.kind(child) != .Text || page.token != "" do return nil, false
-				page.token = fac.text(child)
-				if page.token == "" do return nil, false
+				token, ok := social_literal_text(child)
+				if !ok || token == "" || page.token != "" do return nil, false
+				page.token = token
 			case: return nil, false
 			}
 		}

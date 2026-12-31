@@ -34,12 +34,23 @@ class Peer(BaseHTTPRequestHandler):
         host = self.headers.get("Host")
         credentials = self.headers.get("Authorization")
         self.server.requests.append((self.command, host, self.path, body, credentials))
-        status, reply = self.server.replies.popleft() if self.server.replies else (500, {})
+        fixture = self.server.replies.popleft() if self.server.replies else (500, {})
+        status, reply = fixture[:2]
+        extra_headers = fixture[2] if len(fixture) == 3 else {}
         raw = json.dumps(reply, separators=(",", ":")).encode() if reply is not None else b""
         self.send_response(status)
-        self.send_header("Content-Length", str(len(raw)))
+        if status == 204:
+            # HTTP/1.1 forbids response framing headers on a 204, even for length zero.
+            assert not raw
+        else:
+            self.send_header("Content-Length", str(len(raw)))
+            if reply is not None:
+                self.send_header("Content-Type", "application/json")
+        for name, value in extra_headers.items():
+            self.send_header(name, value)
         self.end_headers()
-        self.wfile.write(raw)
+        if raw:
+            self.wfile.write(raw)
 
     def log_message(self, *_args):
         pass
@@ -71,7 +82,9 @@ def exercise(driver, ca, root, server):
     def requests(*wanted):
         obtained = server.requests[:]
         server.requests.clear()
-        assert obtained == [(*req, "Bearer synthetic-token") for req in wanted], obtained
+        assert all(req[-1] == "Bearer synthetic-token" for req in obtained), "incorrect authorization"
+        actual = [req[:-1] for req in obtained]
+        assert actual == list(wanted), actual
         assert not server.replies
 
     def approve(directory, operation, operands, account, cut="none"):
@@ -180,10 +193,32 @@ def exercise(driver, ca, root, server):
     server.replies.append((204, None))
     status, receipt = invoke(delete_store, delete_op, *delete_args, *apply_args, account="aa")
     assert status == "0 Complete" and receipt["resource"] == PROPERTY and receipt["durable"], receipt
+    assert receipt["phase"] == receipt["confirmed"] == 1 and len(receipt["evidence"]) == 64
     requests(("DELETE", ADMIN, "/v1alpha/properties/123", b""))
     assert invoke(delete_store, delete_op, *delete_args, *apply_args, account="aa") == ("2 Denied", None)
     assert invoke(delete_store, delete_op, "--allow-delete", "--status", intent, account="aa") == (status, receipt)
     requests()
+
+    for name, reply, expected in (
+        ("json-empty", (200, {}), "0 Complete"),
+        ("invalid-framing", (204, None, {"Content-Length": "0"}), "1 Unknown"),
+        ("error-object", (200, {"error": {"message": "synthetic failure"}}), "1 Unknown"),
+    ):
+        directory = private(name)
+        intent, confirm = approve(directory, delete_op, delete_args, "aa")
+        apply_args = ("--apply", intent, "--confirm", confirm, "--confirm-name", PROPERTY)
+        server.replies.append(reply)
+        status, receipt = invoke(directory, delete_op, *delete_args, *apply_args, account="aa")
+        assert status == expected and receipt["phase"] == 1 and receipt["durable"], receipt
+        if expected == "0 Complete":
+            assert receipt["confirmed"] == 1 and receipt["resource"] == PROPERTY
+            assert len(receipt["evidence"]) == 64
+        else:
+            assert receipt["confirmed"] == 0 and "resource" not in receipt and "evidence" not in receipt
+        requests(("DELETE", ADMIN, "/v1alpha/properties/123", b""))
+        assert invoke(directory, delete_op, "--allow-delete", "--status", intent, account="aa") == (status, receipt)
+        assert invoke(directory, delete_op, *delete_args, *apply_args, account="aa") == ("2 Denied", None)
+        requests()
 
     interrupted = private("interrupted")
     intent, confirm = approve(interrupted, delete_op, delete_args, "aa")
