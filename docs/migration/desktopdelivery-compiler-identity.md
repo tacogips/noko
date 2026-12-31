@@ -126,3 +126,40 @@ is needed for this byte comparison.
   probes and all original negative controls. Retain the existing formal,
   replay and final integration gates. Record final exit and complete log
   path for each check. All execution remains pending.
+
+## Addendum at aeeb80a4 — compiler argv[0]
+
+`delivery-use7.log` records the exporter refusal. In `argv.txt` the same
+compiler prints `odin` for a basename invocation and the entire absolute
+argument both directly and under the sandbox. Extend only the two probe
+call sites above. Keep the one-argument generic checkers and their byte
+grammar unchanged.
+
+* In `export.py` bind `P = os.fsencode(exe)` to the same staged
+  `exe = toolchain / "odin"` passed to sandboxed `run_probe`. In Darwin
+  `compiler_invocations` use the bytes of its own descriptor-derived `exe`
+  passed to `run_child` as executable and `version_args[0]`. Each caller
+  uses its own exact spelling, even when two paths name the same file.
+* For complete stdout `B`, first accept the existing generic predicate on
+  `B`. Otherwise require an absolute staged `P` ending in literal `/odin`,
+  free of NUL and LF, and require `B` to start byte-for-byte with all of
+  `P`. Only then apply the same generic predicate to `B[len(P)-4:]`, retaining
+  the verified `odin` and every following byte through EOF. Borrow Darwin
+  slices within the call. This enforces the exact space and version grammar
+  even with spaces in directories. Literal `odin` needs no second case.
+  Never split, resolve aliases, search for a suffix or accept another
+  relative spelling such as `./odin`.
+
+Keep absolute launches, sandbox, status, stderr, bounds, custody, both
+snapshot checks, rechecks and fresh independent approval intact. Add no
+duplicate hash, authority input or formal model change.
+
+In `test_export.py` and `build_darwin_test.odin` rerun all old fixtures
+unchanged. Add offline cases proving generic rejection of absolute lines
+and caller acceptance of the exact spaced path with legacy and nightly
+tails. Exercise sandboxed handoff using the actual compiler argument and
+the Darwin fixture echoing quoted `"$0"`. Assert child or role entry.
+Cross two staged roots with identical compiler bytes. Reject the other
+path, aliases, inserted or missing bytes, extra prefixes, wrong separators,
+malformed nightly tails and extra lines before child or role entry, with
+no pin. Retain the no-probe controls and coordinator acceptance plan above.
