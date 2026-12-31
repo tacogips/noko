@@ -269,17 +269,78 @@ stage_metadata_checked_close_failure_stops_and_unwinds :: proc(t: ^testing.T) {
 			trace.stop_at = first_close_ticks // Final tick before the first close.
 			trace.stop_error = .Timeout
 		}
-		progress = read_progress_begin({&trace, stage_read_tick})
-		err = verify_stage_tree_impl(d.fd, dd.BUNDLE_NAME, d.id.device, &changed, nil, &io, true, stage_read_close_fault)
+		// This row is a separate operation from the failed load and from
+		// every other row. The nested walk borrows this latch until unwind.
+		tree_progress := read_progress_begin({&trace, stage_read_tick})
+		tree_io := Read_IO_Check{progress = &tree_progress}
+		err = verify_stage_tree_impl(d.fd, dd.BUNDLE_NAME, d.id.device, &changed, nil, &tree_io, true, stage_read_close_fault)
 		testing.expect_value(t, err, primary)
-		testing.expect_value(t, read_io_failure(&io), Read_IO_Failure{primary, .IO})
+		testing.expect_value(t, read_io_failure(&tree_io), Read_IO_Failure{primary, .IO})
 		testing.expect_value(t, trace.release_count, 3)
 		for id, i in trace.released[:3] {
 			testing.expect_value(t, id, f.creation.nodes[2-i].id)
 			testing.expect_value(t, trace.release_ticks[i], trace.ticks)
 		}
-		if primary == .None do first_close_ticks = trace.ticks
+		if primary == .None {
+			first_close_ticks = trace.ticks
+			testing.expect(t, first_close_ticks > 0)
+		}
 		if primary == .Identity do testing.expect(t, trace.ticks < first_close_ticks)
 		if primary == .Timeout do testing.expect_value(t, trace.ticks, first_close_ticks)
 	}
+}
+
+@(private = "file")
+Stage_Read_Name_Loss :: struct {
+	parent: posix.FD,
+	leaf: cstring,
+	ticks, remove_at: int,
+	removed: bool,
+}
+
+@(private = "file")
+stage_read_remove_before_recheck :: proc(data: rawptr, _: u64, _: bool) -> dd.Error {
+	loss := cast(^Stage_Read_Name_Loss)data
+	loss.ticks += 1
+	if loss.ticks == loss.remove_at {
+		loss.removed = posix.unlinkat(loss.parent, loss.leaf, {}) == .OK
+	}
+	// If final name loss is ignored, the next tick exposes that error.
+	return .Cancelled if loss.ticks > loss.remove_at else .None
+}
+
+@(test)
+stage_metadata_checked_final_named_loss_precedes_veto :: proc(t: ^testing.T) {
+	f: Stage_Read_Fixture
+	defer stage_read_fixture_destroy(t, &f)
+	if !stage_read_fixture(t, &f) do return
+	d := &f.workspace.directory
+	root := posix.openat(d.fd, dd.BUNDLE_NAME, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
+	if !testing.expect(t, root >= 0) do return
+	defer testing.expect_value(t, posix.close(root), posix.result.OK)
+	contents := posix.openat(root, "Contents", {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
+	if !testing.expect(t, contents >= 0) do return
+	defer testing.expect_value(t, posix.close(contents), posix.result.OK)
+
+	member :: 1 // Info.plist, the first file reached by the recursive walk.
+	part := install_layout[member]
+	trace: Stage_Read_Trace
+	progress := read_progress_begin({&trace, stage_read_tick})
+	io := Read_IO_Check{progress = &progress}
+	fd, node, opened := open_install_node_checked(contents, part.name, part.mode, d.id.device, &io)
+	if !testing.expect(t, fd >= 0) do return
+	closed := close_install_read_checked(fd, &io)
+	if !testing.expect(t, opened == {} && closed == {} && stage_metadata_matches(node, f.creation.nodes[member+1])) do return
+
+	// Let the open and pin comparison pass, then unlink at the first tick
+	// of the final name check while the verifier still holds the file.
+	loss := Stage_Read_Name_Loss{parent = contents, leaf = part.name, remove_at = trace.ticks + 1}
+	loss_progress := read_progress_begin({&loss, stage_read_remove_before_recheck})
+	loss_io := Read_IO_Check{progress = &loss_progress}
+	failure := verify_stage_node_checked(contents, part.name, part.mode, d.id.device, &f.creation, member, &loss_io)
+	testing.expect(t, loss.removed)
+	testing.expect_value(t, failure, Read_IO_Failure{primary = .Identity})
+	testing.expect_value(t, loss.ticks, loss.remove_at)
+	testing.expect_value(t, verify_stage_tree_checked(d.fd, dd.BUNDLE_NAME, d.id.device, &f.creation, &loss_io), failure)
+	testing.expect_value(t, loss.ticks, loss.remove_at)
 }
