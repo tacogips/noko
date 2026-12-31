@@ -656,8 +656,14 @@ poll_ready :: proc(o: ^Desktop_Owner, stamp: Desktop_Stamp, obs: $O) -> (bool, b
 
 @(private)
 poll_drain :: proc(o: ^Desktop_Owner, stamp: Desktop_Stamp, ack: Rendezvous, obs: $O) -> bool {
+	if !poll_ack_eligible(o, stamp, ack, obs) {return true}
+	return poll_ack_publish(o, ack, obs)
+}
+
+@(private)
+poll_ack_eligible :: proc(o: ^Desktop_Owner, stamp: Desktop_Stamp, ack: Rendezvous, obs: $O) -> bool {
 	when O != Owner_Unobserved {obs.draining = ack}
-	if ack.nonce == {} || ack.stamp != stamp {return true}
+	if ack.nonce == {} || ack.stamp != stamp {return false}
 	when O != Owner_Unobserved {
 		obs.duplicate |= obs.ack_live.entry != 0
 		obs.order += 1
@@ -670,7 +676,7 @@ poll_drain :: proc(o: ^Desktop_Owner, stamp: Desktop_Stamp, ack: Rendezvous, obs
 		obs.ack_live.completed = obs.order
 		obs.ack_live.value = live
 	}
-	if !live {return true}
+	if !live {return false}
 	when O != Owner_Unobserved {
 		obs.duplicate |= obs.ack_stopping.entry != 0
 		obs.order += 1
@@ -682,7 +688,11 @@ poll_drain :: proc(o: ^Desktop_Owner, stamp: Desktop_Stamp, ack: Rendezvous, obs
 		obs.ack_stopping.completed = obs.order
 		obs.ack_stopping.value = stopping
 	}
-	if stopping {return true}
+	return !stopping
+}
+
+@(private)
+poll_ack_publish :: proc(o: ^Desktop_Owner, ack: Rendezvous, obs: $O) -> bool {
 	when O != Owner_Unobserved {
 		obs.duplicate |= obs.ack_publish.entry != 0
 		obs.order += 1
