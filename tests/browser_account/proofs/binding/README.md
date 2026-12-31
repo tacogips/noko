@@ -89,3 +89,27 @@ remains open after its timeout and no verdict. Quint engine definedness and
 correspondence with the current Odin consumer are independent obligations.
 The previously specified simulations, directed checks, refutations, consumer
 replay and migration acceptance gates remain in force.
+
+## Companion model evidence on 2027-01-01
+
+This evidence branch is for review of Slice B. The five models are
+unchanged from the formal checkout at `67743bcff`. The coordinator
+checked each model digest and each recorded step and search log against
+its original digest on Raven `9fb5bc05a5e8e5299daec843e15e59b1f72c0258`.
+Every simulation used 1,000 samples at depth 60. All 46 requested
+negative controls gave the expected violations.
+
+| Model | Simulation and directed log | Negative controls | Positive Veil result | Positive log |
+| --- | --- | ---: | --- | --- |
+| Selector | `bcs-nom2.log` | 8 | 73,066 states | `bcs-pos1.log` |
+| View | `bcv-nom1.log` | 9 | 22,710 states | `bcv-pos1.log` |
+| Binding | `bcb-nom2.log` | 12 | No verdict at 180 seconds | `bcb-pos1.log` |
+| Handoff | `bch-nom3.log` | 6 | 2,811,183 states | `bch-pos1.log` |
+| Publication | `bcp-nom2.log` | 11 | 15,773,073 states | `bcp-pos1.log` |
+
+The respective negative transcripts are `bcs-neg1.log`, `bcv-neg1.log`,
+`bcb-neg1.log`, `bch-neg1.log` and `bcp-neg1.log`. The [assembled
+proof](preservation.md#recorded-evidence) covers the translated binding
+relation. Keep the [state-space analysis](../../../../docs/migration/account-binding-census.md),
+the original timeout and the separate consumer obligations. No dependent
+browser operation is authorized by this result.
