@@ -121,10 +121,11 @@ collect_fixture_wait :: proc(user: rawptr, until: tr.Instant) -> soc.Category {
 }
 
 @(private)
-collect_fixture_run :: proc(f: ^Collect_Fixture, raw: string, argv: []string, a: mem.Allocator) -> (soc.JSON_Node, soc.Outcome) {
+collect_fixture_run :: proc(f: ^Collect_Fixture, raw: string, argv: []string, a: mem.Allocator,
+                            read := collect_fixture_read) -> (soc.JSON_Node, soc.Outcome) {
 	cmd, ok := parse_input(argv, transmute([]u8)raw, a)
 	if !testing.expect(f.t, ok) {return {}, {category = .Invalid}}
-	adapter := Collect_Adapter{user = f, admit = collect_fixture_admit, read = collect_fixture_read,
+	adapter := Collect_Adapter{user = f, admit = collect_fixture_admit, read = read,
 		commit = collect_fixture_commit, now = collect_fixture_now, wait = collect_fixture_wait}
 	out: [16*1024]u8
 	_, result := collect_run(cmd, raw, &adapter, out[:], a)
@@ -739,5 +740,268 @@ x_collect_lookup_budget_keeps_oversized_row_pending :: proc(t: ^testing.T) {
 	failures, _ := member_kind(payload, "failures", .Array)
 	if testing.expect_value(t, len(failures.items), 1) {
 		testing.expect_value(t, collect_str(failures.items[0], "code"), "lookup-body-budget")
+	}
+}
+
+@(private = "file")
+collect_provider_fixture_read :: proc(user: rawptr, binding: Collect_Binding, request: Collect_Read_Request,
+                                      a: mem.Allocator) -> (Collect_Read_Report, soc.Category) {
+	f := cast(^Collect_Fixture)user
+	f.reads += 1
+	testing.expect_value(f.t, binding.subject, f.subject)
+	cmd := collection_read_command({}, request)
+	if f.reads == 1 {
+		testing.expect_value(f.t, request.kind, spec.ID.account_me)
+		report, status := reader_decode_report(&cmd.operands, f.subject,
+			`{"data":{"id":"9","username":"Owner"}}`, a)
+		return collection_read_report(request.kind, &report, status, a, {})
+	}
+	i := f.reads - 2
+	if !testing.expect(f.t, i < len(f.pages)) {return {}, .Invalid}
+	page := f.pages[i]
+	if f.ids != nil {
+		testing.expect_value(f.t, request.kind, spec.ID.posts)
+		testing.expect(f.t, slice.equal(request.ids, f.ids))
+	} else {
+		testing.expect_value(f.t, request.kind, spec.ID.search_posts)
+		testing.expect_value(f.t, request.query, page.query)
+		testing.expect_value(f.t, request.start_time, page.start)
+		testing.expect_value(f.t, request.end_time, page.end)
+		testing.expect_value(f.t, request.next_token, page.cursor)
+	}
+	report, status := reader_decode_report(&cmd.operands, f.subject, page.payload, a, soc.MAX_CONTINUATION, page.cursor)
+	report.usage = {1, u64(len(page.payload))}
+	if page.category == .Unsent {
+		// Fail the second row's key allocation after the first row was staged.
+		fault := Collect_Group_Allocator{backing = a, fail_at = 4}
+		result, category := collection_read_report(request.kind, &report, status, {collect_group_test_allocate, &fault}, {})
+		testing.expect_value(f.t, category, soc.Category.Unsent)
+		return result, category
+	}
+	return collection_read_report(request.kind, &report, status, a, {})
+}
+
+@(private = "file")
+COLLECT_PROVIDER_BAD_ROWS :: [?]string{
+	`{"id":"43","text":"missing"}`,
+	`{"id":"43","text":"number","created_at":1767355200}`,
+	`{"id":"43","text":"bad date","created_at":"2026-02-30T12:01:00Z"}`,
+	`{"id":"43","text":"camel only","createdAt":"2026-01-02T12:01:00Z"}`,
+	`{"id":"43","text":"alias","created_at":"2026-01-02T12:01:00Z","createdAt":"2026-01-02T12:01:00Z"}`,
+	`{"id":"43","text":"duplicate","created_at":"2026-01-02T12:01:00Z","created_at":"2026-01-02T12:01:00Z"}`,
+	`{"id":"43","text":"ambiguous","created_at":"2026-01-02T12:01:00Z","author_id":"2","author":{"username":"b"}}`,
+}
+
+@(private = "file")
+collect_provider_expect_failure :: proc(t: ^testing.T, payload: soc.JSON_Node, code: string) {
+	failures, _ := member_kind(payload, "failures", .Array)
+	if !testing.expect_value(t, len(failures.items), 1) {return}
+	testing.expect_value(t, collect_str(failures.items[0], "code"), code)
+	diagnostics, _ := member_kind(failures.items[0], "diagnostics", .Object)
+	attempts, _ := member_kind(diagnostics, "requestAttempts", .Number)
+	testing.expect_value(t, attempts.text, "1")
+}
+
+@(test)
+x_collect_provider_author_rows_keep_accepted_page_on_failure :: proc(t: ^testing.T) {
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	a := mem.dynamic_arena_allocator(&arena)
+	now, _ := tr.parse_rfc3339("2026-01-08T00:00:00Z")
+	f := Collect_Fixture{t = t, now = now, subject = "9", handle = "Owner", allowed = true}
+	begin :: "2026-01-02T00:00:00Z"
+	end :: "2026-01-03T00:00:00Z"
+	query :: "from:a OR from:b"
+	stamp :: "2026-01-02T12:00:00.123400000Z"
+	first :: `{"data":[{"id":"42","text":"keep","created_at":"` + stamp + `","author_id":"1"},
+		{"id":"40","text":"end exclusive","created_at":"2026-01-03T00:00:00Z"}],
+		"includes":{"users":[{"id":"1","username":"a"}]},"meta":{"result_count":2,"next_token":"page+/="}}`
+	raw := collect_author_fixture_input(begin, end, {kind = .Object}, `,"maxPages":2`, a)
+	bad_rows := COLLECT_PROVIDER_BAD_ROWS
+	for i in 0..=len(bad_rows) {
+		bad := `{"id":"43","text":"valid","created_at":"2026-01-02T12:01:00Z"}`
+		if i < len(bad_rows) {bad = bad_rows[i]}
+		second, err := strings.concatenate({`{"data":[{"id":"44","text":"discard","created_at":"2026-01-02T12:02:00Z"},`,
+			bad, `],"includes":{"users":[{"id":"2","username":"b"}]},"meta":{"result_count":2,"next_token":"discard"}}`}, a)
+		if !testing.expect(t, err == nil) {return}
+		collect_fixture_reset(&f, {
+			{payload = first, query = query, start = begin, end = end},
+			{payload = second, query = query, start = begin, end = end, cursor = "page+/=",
+				category = .Unsent if i == len(bad_rows) else .Complete},
+		})
+		payload, outcome := collect_fixture_run(&f, raw, COLLECT_AUTHOR_ARGS, a, collect_provider_fixture_read)
+		testing.expect_value(t, outcome.category, soc.Category.Complete)
+		testing.expect_value(t, f.reads, 3)
+		posts, _ := member_kind(payload, "posts", .Array)
+		if !testing.expect_value(t, len(posts.items), 1) {return}
+		post := posts.items[0]
+		testing.expect_value(t, collect_str(post, "id"), "42")
+		testing.expect_value(t, collect_str(post, "createdAt"), stamp)
+		_, snake := soc.json_member(post, "created_at")
+		testing.expect(t, !snake)
+		author, _ := member_kind(post, "author", .Object)
+		testing.expect_value(t, collect_str(author, "username"), "a")
+		checkpoint, _ := member_kind(payload, "checkpoint", .Object)
+		pages, _ := member_kind(checkpoint, "page_count", .Number)
+		testing.expect_value(t, pages.text, "1")
+		testing.expect_value(t, collect_str(checkpoint, "scan_stop_reason"), "gateway-failure")
+		testing.expect_value(t, collect_str(checkpoint, "since_id"), "")
+		pending, _ := member_kind(checkpoint, "pending_scan", .Object)
+		testing.expect_value(t, collect_str(pending, "next_token"), "page+/=")
+		testing.expect_value(t, collect_str(pending, "max_id"), "42")
+		recent, _ := member_kind(pending, "recent_ids", .Array)
+		if testing.expect_value(t, len(recent.items), 2) {
+			testing.expect_value(t, recent.items[0].text, "42")
+			testing.expect_value(t, recent.items[1].text, "40")
+		}
+		coverage, _ := member_kind(checkpoint, "coverage", .Object)
+		complete, found := member_kind(coverage, "complete", .Bool)
+		testing.expect(t, found && !complete.flag)
+		collect_provider_expect_failure(t, payload, "page-unavailable")
+	}
+}
+
+@(test)
+x_collect_provider_lookup_rows_keep_order_and_refuse_whole_batch :: proc(t: ^testing.T) {
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	a := mem.dynamic_arena_allocator(&arena)
+	now, _ := tr.parse_rfc3339("2026-01-08T00:00:00Z")
+	f := Collect_Fixture{t = t, now = now, subject = "9", handle = "Owner", allowed = true, ids = {"42", "43", "44"}}
+	raw :: `{"options":{"mode":"lookup","expectedHandle":"owner","expectedAccount":"9","ids":["42","43","44","45"],
+		"maxPosts":3,"start":"2026-01-02T00:00:00Z","end":"2026-01-03T00:00:00Z"}}`
+	collect_fixture_reset(&f, {{payload = `{"data":[{"id":"43","text":"first","created_at":"2026-01-02T12:01:00Z"},
+		{"id":"42","text":"second","created_at":"2026-01-02T00:00:00Z"}],"errors":[{}]}`}})
+	payload, outcome := collect_fixture_run(&f, raw, COLLECT_LOOKUP_ARGS, a, collect_provider_fixture_read)
+	testing.expect_value(t, outcome.category, soc.Category.Complete)
+	testing.expect_value(t, f.reads, 2)
+	collect_fixture_id(t, payload, "posts", 0, "43")
+	collect_fixture_id(t, payload, "posts", 1, "42")
+	collect_fixture_id(t, payload, "returnedIds", 0, "42")
+	collect_fixture_id(t, payload, "returnedIds", 1, "43")
+	collect_fixture_id(t, payload, "pendingIds", 0, "44")
+	collect_fixture_id(t, payload, "deferredIds", 0, "45")
+	posts, _ := member_kind(payload, "posts", .Array)
+	if !testing.expect_value(t, len(posts.items), 2) {return}
+	testing.expect_value(t, collect_str(posts.items[1], "createdAt"), "2026-01-02T00:00:00Z")
+	testing.expect_value(t, collect_str(posts.items[1], "_account_id"), "9")
+	testing.expect_value(t, collect_str(posts.items[1], "_fetched_at"), "2026-01-08T00:00:00Z")
+	failures, _ := member_kind(payload, "failures", .Array)
+	testing.expect_value(t, len(failures.items), 0)
+
+	bad_rows := COLLECT_PROVIDER_BAD_ROWS
+	for i in 0..=len(bad_rows)+1 {
+		bad := `{"id":"43","text":"end exclusive","created_at":"2026-01-03T00:00:00Z"}`
+		if i < len(bad_rows) {bad = bad_rows[i]}
+		fail_alloc := i == len(bad_rows)+1
+		if fail_alloc {bad = `{"id":"43","text":"valid","created_at":"2026-01-02T12:01:00Z"}`}
+		body, err := strings.concatenate({`{"data":[{"id":"42","text":"discard","created_at":"2026-01-02T12:00:00Z"},`,
+			bad, `],"includes":{"users":[{"id":"2","username":"b"}]},"errors":[{}]}`}, a)
+		if !testing.expect(t, err == nil) {return}
+		collect_fixture_reset(&f, {{payload = body, category = .Unsent if fail_alloc else .Complete}})
+		payload, outcome = collect_fixture_run(&f, raw, COLLECT_LOOKUP_ARGS, a, collect_provider_fixture_read)
+		testing.expect_value(t, outcome.category, soc.Category.Complete)
+		testing.expect_value(t, f.reads, 2)
+		posts, _ = member_kind(payload, "posts", .Array)
+		returned, _ := member_kind(payload, "returnedIds", .Array)
+		pending, _ := member_kind(payload, "pendingIds", .Array)
+		testing.expect_value(t, len(posts.items), 0)
+		testing.expect_value(t, len(returned.items), 0)
+		if testing.expect_value(t, len(pending.items), 4) {
+			for id, j in ([?]string{"42", "43", "44", "45"}) {
+				testing.expect_value(t, pending.items[j].text, id)
+			}
+		}
+		collect_provider_expect_failure(t, payload, "lookup-unavailable")
+	}
+}
+
+@(test)
+x_collect_provider_staging_preserves_reader_rows_and_usage_on_failure :: proc(t: ^testing.T) {
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	a := mem.dynamic_arena_allocator(&arena)
+	now :: "2026-01-02T12:00:00.000Z"
+	body :: `{"data":[{"id":"42","created_at":"` + now + `","author_id":"1","nested":{"created_at":"nested"}},
+		{"id":"43","created_at":"` + now + `"}],"includes":{"users":[{"id":"1","username":"a"}]},
+		"meta":{"result_count":2,"next_token":"next"}}`
+	cmd := collection_read_command({}, {kind = .search_posts, query = "from:a", page_size = 25})
+	report, status := reader_decode_report(&cmd.operands, "9", body, a)
+	if !testing.expect_value(t, status, soc.Category.Complete) {return}
+	report.usage = {1, 321}
+	for fail_at in ([?]int{0, 3, 4, 5, 6, 7}) {
+		fault := Collect_Group_Allocator{backing = a, fail_at = fail_at}
+		out, category := collection_read_report(.search_posts, &report, status, {collect_group_test_allocate, &fault}, {true, true})
+		testing.expect_value(t, out.attempts, u32(1))
+		testing.expect_value(t, out.usage_observation, "321")
+		reader_post := report.rows[0]
+		testing.expect_value(t, collect_str(reader_post, "created_at"), now)
+		_, renamed := soc.json_member(reader_post, "createdAt")
+		_, joined := soc.json_member(reader_post, "author")
+		testing.expect(t, !renamed && !joined)
+		if fail_at != 0 {
+			testing.expect_value(t, category, soc.Category.Unsent)
+			testing.expect(t, out.posts == nil && out.next_token == "" && out.author_delta == "")
+			continue
+		}
+		testing.expect_value(t, category, soc.Category.Complete)
+		testing.expect_value(t, out.next_token, "next")
+		testing.expect_value(t, out.author_delta, `[{"id":"1","username":"a"}]`)
+		if !testing.expect_value(t, len(out.posts), 2) {return}
+		post := out.posts[0]
+		testing.expect(t, raw_data(out.posts) != raw_data(report.rows) &&
+			raw_data(post.keys) != raw_data(reader_post.keys) && raw_data(post.items) != raw_data(reader_post.items))
+		testing.expect_value(t, collect_str(post, "createdAt"), now)
+		nested, _ := member_kind(post, "nested", .Object)
+		testing.expect_value(t, collect_str(nested, "created_at"), "nested")
+	}
+	ambiguous, decoded := reader_decode_report(&cmd.operands, "9",
+		`{"data":[{"id":"42","created_at":"2026-01-02T12:00:00Z","author_id":"1"}],
+		 "includes":{"users":[{"id":"1","username":"a"},{"id":"1","username":"b"}]},"meta":{"next_token":"next"}}`, a)
+	if !testing.expect_value(t, decoded, soc.Category.Complete) {return}
+	ambiguous.usage = report.usage
+	out, category := collection_read_report(.search_posts, &ambiguous, decoded, a, {true, true})
+	testing.expect_value(t, category, soc.Category.Partial)
+	testing.expect_value(t, out.attempts, u32(1))
+	testing.expect_value(t, out.usage_observation, "321")
+	testing.expect(t, out.posts == nil && out.next_token == "" && out.author_delta == "")
+}
+
+@(test)
+x_collect_provider_sample_counts_only_admitted_rows :: proc(t: ^testing.T) {
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	a := mem.dynamic_arena_allocator(&arena)
+	now, _ := tr.parse_rfc3339("2026-01-08T00:00:00Z")
+	f := Collect_Fixture{t = t, now = now, subject = "9", handle = "Owner", allowed = true}
+	begin :: "2026-01-02T00:00:00Z"
+	end :: "2026-01-03T00:00:00Z"
+	raw := collect_author_fixture_input(begin, end, {kind = .Object}, `,"authorSampling":{"a":1,"b":0}`, a)
+	valid :: `{"id":"42","text":"sample","created_at":"2026-01-02T12:00:00Z","author_id":"1"}`
+	for bad in ([?]bool{false, true}) {
+		body, err := strings.concatenate({`{"data":[`, valid,
+			`,{"id":"43","text":"invalid second row"}` if bad else "",
+			`],"includes":{"users":[{"id":"1","username":"a"}]},"meta":{"next_token":"more"}}`}, a)
+		if !testing.expect(t, err == nil) {return}
+		collect_fixture_reset(&f, {{payload = body, query = "from:a", start = begin, end = end}})
+		payload, outcome := collect_fixture_run(&f, raw, COLLECT_AUTHOR_ARGS, a, collect_provider_fixture_read)
+		testing.expect_value(t, outcome.category, soc.Category.Complete)
+		testing.expect_value(t, f.reads, 2)
+		sampling, _ := member_kind(payload, "sampling", .Object)
+		handles, _ := member_kind(sampling, "handles", .Array)
+		if !testing.expect_value(t, len(handles.items), 2) {return}
+		author := handles.items[0]
+		testing.expect_value(t, collect_str(author, "handle"), "a")
+		count, _ := member_kind(author, "fetchedCount", .Number)
+		testing.expect_value(t, count.text, "0" if bad else "1")
+		truncated, found := member_kind(author, "truncated", .Bool)
+		testing.expect(t, found && truncated.flag == !bad)
+		posts, _ := member_kind(payload, "posts", .Array)
+		testing.expect_value(t, len(posts.items), 0 if bad else 1)
+		if bad {collect_provider_expect_failure(t, payload, "page-unavailable")}
 	}
 }

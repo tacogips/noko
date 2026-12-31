@@ -212,32 +212,71 @@ collection_read :: proc(user: rawptr, binding: Collect_Binding, request: Collect
 	} else {
 		report, status = reader_read(&env, cmd, &turn.budget, a)
 	}
+	return collection_read_report(request.kind, &report, status, a,
+		{turn.caches[0].file.root.root >= 0, turn.caches[1].file.root.root >= 0})
+}
+
+@(private)
+collection_read_report :: proc(kind: spec.ID, report: ^Read_Report, status: soc.Category,
+                               a: mem.Allocator, caches: [2]bool) -> (Collect_Read_Report, soc.Category) {
 	out := Collect_Read_Report{attempts = report.usage.requests}
-	if !collection_cache_observe(&report, &out, a,
-	   {turn.caches[0].file.root.root >= 0, turn.caches[1].file.root.root >= 0}) {return out, .Partial}
-	if status != .Complete && !(request.kind == .posts && report.partial) {return out, status}
-	if request.kind == .account_me {
+	if !collection_cache_observe(report, &out, a, caches) {return out, .Partial}
+	if status != .Complete && !(kind == .posts && report.partial) {return out, status}
+	if kind == .account_me {
 		out.account_id, out.handle = collect_str(report.data, "id"), collect_str(report.data, "username")
 	} else {
-		out.posts, out.next_token = report.rows, report.next
-		for &post in out.posts {
-			author_id := collect_str(post, "author_id")
-			if author_id == "" {continue}
-			for author in report.author_delta {
-				if collect_str(author, "id") != author_id {continue}
-				if _, present := soc.json_member(post, "author"); present {return {}, .Partial}
-				keys, ke := make([]string, len(post.keys)+1, a)
-				items, ie := make([]soc.JSON_Node, len(post.items)+1, a)
-				if ke != nil || ie != nil {return {}, .Unsent}
-				copy(keys, post.keys)
-				copy(items, post.items)
-				keys[len(post.keys)], items[len(post.items)] = "author", author
-				post.keys, post.items = keys, items
-				break
-			}
+		posts, staged := collection_stage_rows(report.rows, report.author_delta, a)
+		if staged != .Complete {
+			out.author_delta = ""
+			return out, staged
 		}
+		out.posts, out.next_token = posts, report.next
 	}
 	return out, .Complete
+}
+
+// Reader has already rejected duplicate JSON keys. The copies and their
+// borrowed values live in the page arena. Admission still checks dates.
+@(private)
+collection_stage_rows :: proc(rows, authors: []soc.JSON_Node,
+                              a: mem.Allocator) -> ([]soc.JSON_Node, soc.Category) {
+	if len(rows) == 0 {return nil, .Complete}
+	if len(rows) > max(int)/size_of(soc.JSON_Node) {return nil, .Unsent}
+	posts, allocation := make([]soc.JSON_Node, len(rows), a)
+	if allocation != nil {return nil, .Unsent}
+	for row, i in rows {
+		if row.kind != .Object || len(row.keys) != len(row.items) {return nil, .Partial}
+		created_at, author_at := -1, -1
+		for key, j in row.keys {
+			switch key {
+			case "createdAt": return nil, .Partial
+			case "created_at": created_at = j
+			case "author": author_at = j
+			}
+		}
+		joined: soc.JSON_Node
+		if author_id := collect_str(row, "author_id"); author_id != "" {
+			for author in authors {
+				if collect_str(author, "id") != author_id {continue}
+				if author_at >= 0 || joined.kind == .Object {return nil, .Partial}
+				joined = author
+			}
+		}
+		count := len(row.keys)
+		if count >= max(int)/max(size_of(string), size_of(soc.JSON_Node)) {return nil, .Unsent}
+		end := count + int(joined.kind == .Object)
+		keys, keys_err := make([]string, end, a)
+		if keys_err != nil {return nil, .Unsent}
+		items, items_err := make([]soc.JSON_Node, end, a)
+		if items_err != nil {return nil, .Unsent}
+		copy(keys, row.keys)
+		copy(items, row.items)
+		if created_at >= 0 {keys[created_at] = "createdAt"}
+		if end != count {keys[count], items[count] = "author", joined}
+		posts[i] = row
+		posts[i].keys, posts[i].items = keys, items
+	}
+	return posts, .Complete
 }
 
 @(private)
