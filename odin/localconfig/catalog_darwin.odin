@@ -91,7 +91,7 @@ root_close :: proc(s: ^Root_Store) {
 }
 
 @(private)
-root_open :: proc(root: string, s: ^Root_Store) -> Catalog_Reason {
+root_open :: proc(root: string, s: ^Root_Store, lock_attempts := 400) -> Catalog_Reason {
 	s.fd = -1
 	s.root = root
 	// The default member must resolve, so this also bounds the ROOT spelling.
@@ -99,7 +99,7 @@ root_open :: proc(root: string, s: ^Root_Store) -> Catalog_Reason {
 	fd, device, walked := walk_private_dir(root)
 	if walked != .None {return .IO}
 	s.fd, s.device = fd, device
-	for _ in 0 ..< 400 {
+	for _ in 0 ..< lock_attempts {
 		if lc_flock(fd, 2 | 4) == 0 {return .None} // LOCK_EX | LOCK_NB
 		err := lc_errno()^
 		if err == EINTR {continue}
@@ -107,7 +107,7 @@ root_open :: proc(root: string, s: ^Root_Store) -> Catalog_Reason {
 			root_close(s)
 			return .IO
 		}
-		lc_usleep(5000)
+		if lock_attempts > 1 {lc_usleep(5000)}
 	}
 	root_close(s)
 	return .Busy
@@ -148,7 +148,7 @@ member_locator :: proc(root: string, m: ^Catalog_Member) -> (loc: Locator, ok: b
 // Open one member's store, take its writer lock and reread its settings. On
 // None the caller owns p and its lock.
 @(private)
-member_open_locked :: proc(s: ^Root_Store, m: ^Catalog_Member, p: ^Profile) -> Catalog_Reason {
+member_open_locked :: proc(s: ^Root_Store, m: ^Catalog_Member, p: ^Profile, lock_attempts := 400) -> Catalog_Reason {
 	p.root, p.dir = -1, -1
 	loc, ok := member_locator(s.root, m)
 	if !ok {return .IO}
@@ -156,7 +156,7 @@ member_open_locked :: proc(s: ^Root_Store, m: ^Catalog_Member, p: ^Profile) -> C
 	reason: Catalog_Reason
 	if p.device != s.device {
 		reason = .IO
-	} else if lr := lock_profile(p); lr != .None {
+	} else if lr := lock_profile(p, lock_attempts); lr != .None {
 		reason = .Busy if lr == .Busy else .IO
 	} else if _, sr := read_settings(p); sr != .None {
 		reason = .IO
@@ -195,11 +195,11 @@ catalog_read_index :: proc(s: ^Root_Store, out: ^Catalog) -> Catalog_Reason {
 
 // Read the authoritative state. Every referenced store must be valid.
 @(private)
-catalog_load :: proc(s: ^Root_Store, out: ^Catalog) -> Catalog_Reason {
+catalog_load :: proc(s: ^Root_Store, out: ^Catalog, lock_attempts := 400) -> Catalog_Reason {
 	if r := catalog_read_index(s, out); r != .None {return r}
 	for i in 0 ..< out.count {
 		p: Profile
-		if r := member_open_locked(s, &out.members[i], &p); r != .None {return r}
+		if r := member_open_locked(s, &out.members[i], &p, lock_attempts); r != .None {return r}
 		profile_close(&p)
 	}
 	return .None

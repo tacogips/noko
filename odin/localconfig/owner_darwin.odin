@@ -87,7 +87,7 @@ digest_hex :: proc(data: []u8, out: ^[DIGEST_HEX]u8) {
 // Bounded private read of one ROOT file. data is heap memory owned by the
 // caller. found false with ok true means the name does not exist.
 @(private)
-owner_read_file :: proc(fd: i32, device: u64, name: string, limit: int) -> (data: []u8, inode: u64, found, ok: bool) {
+owner_read_file :: proc(fd: i32, device: u64, name: string, limit: int, allocation_failed: ^bool = nil) -> (data: []u8, inode: u64, found, ok: bool) {
 	c := cname(name)
 	if !c.ok {return}
 	_, named_ok, present := named_meta(fd, cptr(&c))
@@ -98,15 +98,21 @@ owner_read_file :: proc(fd: i32, device: u64, name: string, limit: int) -> (data
 	defer close_fd(file)
 	m, admitted := file_private(file, device)
 	if !admitted || m.size == 0 || m.size > u64(limit) {return nil, 0, true, false}
-	buf := make([]u8, int(m.size) + 1)
+	buf, err := make([]u8, int(m.size))
+	if err != nil {
+		if allocation_failed != nil {allocation_failed^ = true}
+		return nil, 0, true, false
+	}
 	n, read := read_fd_exact(file, buf)
+	extra: [1]u8
+	excess, at_end := read_fd_exact(file, extra[:])
 	after, after_ok := fd_meta(file)
 	named, again_ok, again := named_meta(fd, cptr(&c))
-	if !read || u64(n) != m.size || !after_ok || after.size != m.size || !again_ok || !again || named.inode != m.inode {
+	if !read || !at_end || excess != 0 || u64(n) != m.size || !after_ok || after.size != m.size || !again_ok || !again || named.inode != m.inode {
 		delete(buf)
 		return nil, 0, true, false
 	}
-	return buf[:n], m.inode, true, true
+	return buf, m.inode, true, true
 }
 
 @(private)
@@ -118,8 +124,8 @@ Marker :: enum u8 {
 }
 
 @(private)
-owner_marker :: proc(fd: i32, device: u64, old, proposed: ^[DIGEST_HEX]u8, old_absent: ^bool) -> Marker {
-	data, _, found, ok := owner_read_file(fd, device, OWNER_MARKER, MARKER_MAX)
+owner_marker :: proc(fd: i32, device: u64, old, proposed: ^[DIGEST_HEX]u8, old_absent: ^bool, allocation_failed: ^bool = nil) -> Marker {
+	data, _, found, ok := owner_read_file(fd, device, OWNER_MARKER, MARKER_MAX, allocation_failed)
 	defer delete(data)
 	if !ok {return .Bad}
 	if !found {return .Absent}
@@ -142,14 +148,19 @@ root_adopted :: proc(root: string) -> bool {
 	fd, device, walked := walk_private_dir(root)
 	if walked != .None {return false}
 	defer close_fd(fd)
+	return root_adopted_at(fd, device)
+}
+
+@(private)
+root_adopted_at :: proc(fd: i32, device: u64, allocation_failed: ^bool = nil) -> bool {
 	old, proposed: [DIGEST_HEX]u8
 	old_absent: bool
-	switch owner_marker(fd, device, &old, &proposed, &old_absent) {
+	switch owner_marker(fd, device, &old, &proposed, &old_absent, allocation_failed) {
 	case .Absent: return false
 	case .Sealed, .Bad: return true
 	case .Pending:
 	}
-	data, _, found, ok := owner_read_file(fd, device, CATALOG_NAME, SHARED_MAX_BYTES)
+	data, _, found, ok := owner_read_file(fd, device, CATALOG_NAME, SHARED_MAX_BYTES, allocation_failed)
 	defer delete(data)
 	if !ok {return true}
 	if !found {return !old_absent}
@@ -168,9 +179,13 @@ owner_end :: proc(txn: ^Owner_Txn) {
 }
 
 @(private)
-owner_parse :: proc(data: []u8, out: ^Shared) -> bool {
+owner_parse :: proc(data: []u8, out: ^Shared, allocation_failed: ^bool = nil) -> bool {
 	if len(data) == 0 {return false}
-	scratch := make([]u8, len(data))
+	scratch, err := make([]u8, len(data))
+	if err != nil {
+		if allocation_failed != nil {allocation_failed^ = true}
+		return false
+	}
 	defer delete(scratch)
 	return parse_shared(data, out, scratch)
 }
@@ -199,24 +214,24 @@ owner_begin :: proc(root: string, txn: ^Owner_Txn, allocator := context.allocato
 }
 
 @(private)
-owner_load :: proc(txn: ^Owner_Txn) -> Owner_Outcome {
+owner_load :: proc(txn: ^Owner_Txn, allow_legacy := true, allocation_failed: ^bool = nil) -> Owner_Outcome {
 	old, proposed: [DIGEST_HEX]u8
 	old_absent: bool
-	marker := owner_marker(txn.fd, txn.device, &old, &proposed, &old_absent)
+	marker := owner_marker(txn.fd, txn.device, &old, &proposed, &old_absent, allocation_failed)
 	if marker == .Bad {return .Io}
-	data, inode, found, ok := owner_read_file(txn.fd, txn.device, CATALOG_NAME, SHARED_MAX_BYTES)
+	data, inode, found, ok := owner_read_file(txn.fd, txn.device, CATALOG_NAME, SHARED_MAX_BYTES, allocation_failed)
 	defer delete(data)
 	if !ok {return .Io}
 	txn.image_present, txn.image_inode = found, inode
 	if found {digest_hex(data, &txn.old_digest)}
 	switch marker {
 	case .Sealed:
-		if !found || !owner_parse(data, txn.state) {return .Io}
+		if !found || !owner_parse(data, txn.state, allocation_failed) {return .Io}
 		txn.adopted = true
 		return .Admit
 	case .Pending:
 		if found && txn.old_digest == proposed {
-			if !owner_parse(data, txn.state) {return .Io}
+			if !owner_parse(data, txn.state, allocation_failed) {return .Io}
 			txn.adopted, txn.pending = true, true
 			return .Admit
 		}
@@ -225,6 +240,7 @@ owner_load :: proc(txn: ^Owner_Txn) -> Owner_Outcome {
 	case .Absent:
 	case .Bad: return .Io
 	}
+	if !allow_legacy {return .Io}
 	return owner_load_older(txn, data, found)
 }
 

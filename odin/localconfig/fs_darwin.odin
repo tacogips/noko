@@ -430,13 +430,13 @@ read_settings_once :: proc(p: ^Profile) -> (s: Settings, r: Reason, moved: bool)
 }
 
 @(private)
-lock_profile :: proc(p: ^Profile) -> Reason {
-	for _ in 0 ..< 400 {
+lock_profile :: proc(p: ^Profile, lock_attempts := 400) -> Reason {
+	for _ in 0 ..< lock_attempts {
 		if lc_flock(p.dir, 2 | 4) == 0 {return .None} // LOCK_EX | LOCK_NB
 		err := lc_errno()^
 		if err == EINTR {continue}
 		if err != EWOULDBLOCK {return .IO}
-		lc_usleep(5000)
+		if lock_attempts > 1 {lc_usleep(5000)}
 	}
 	return .Busy
 }
