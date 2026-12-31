@@ -151,6 +151,127 @@ validated run reference into the existing Open_Key flow. Keep ordinary numeric
 menu opens. Instance references need a separate tagged slot, never a cast to
 a default run number. No new generic request language or remote mount.
 
+## Inputs and consent shared by both Run screens
+
+**Desk and Source.** Extend Desk in appshell/shell.odin with optional
+`choose_file(user, purpose, allocator) -> (string, bool)` for Definition
+and Agent executable. Bind in native_desk like author_folder, with
+NSOpenPanel files only, one local URL, no creation, alias resolution or
+package traversal. Use Definition for Workflows preview and Instances future
+reload. Use separate folder choices through author_folder for workspace WD
+and private agent home H. Add view wrappers like appshell/authoring.odin
+checking view_presented. Reuse author_panel for single text fields and
+final confirmation, and screen rows for choices. Cancel or missing callback
+never posts acceptance. Copy absolute paths under the existing 1024-byte
+picker bound before pool drain. Transfer checked allocator-owned copies
+through the stamped input slot, then release panel results. Only Source
+opens, checks type and pins files and directories without following links.
+Compare named and opened identity, ownership, mode, timestamps and file
+size and hash before and after reads. Reopen and compare at commit.
+Discard a result if the displayed key changed while a panel was open.
+
+**Catalog inputs.** Offer Edit inputs from the selected list row even when
+flows/store_darwin.odin read_detail with empty inputs fails (lines 87–91,
+473–475). Allow ordered Add parameter (separate name and value), Add allowed
+dependency (one ID per explicit approval), remove and review before loading
+detail. Start empty. Provide an explicit Set empty action since author_panel
+rejects zero-length edits. Preserve empty values and embedded equals, distinguish
+omission, reject invalid UTF-8, NUL, duplicate entries and malformed names.
+Use planhost/inputs.odin Input_Set, input_add_binding, input_add_dependency
+and input_view with stable owned backing (64 bindings, 64 IDs, 270336
+binding bytes, existing compiler field limits). Check actual argv capacity
+including environment before spawn. Never truncate. Explain that values
+are public process arguments and accept only nonsecret inputs. Keep values
+out of logs, shared snapshots and slot records. Review exact values in the
+private editor. Send each pair as one K=V operand and each approved ID
+as one operand in the corresponding repeated options below.
+
+Add a separate input-bearing Store read calling catalog.detail_inputs with
+Read, Source, exact key and that view. Preserve rollback, quarantine and
+release handling. Reuse the same inputs for compilation, Change_Item.inputs
+on supported import/update, readback, then independently reviewed Run and
+select_durable. Keep ordinary register restrictions. Require a matching
+stored revision **and resolved instance** (catalog/snapshot_darwin.odin
+load_snapshot and durable_darwin_test.odin:229–256). Missing, surplus,
+denied or differently bound inputs cannot launch. Never infer permissions
+from requires. A new edit invalidates the preview and grant. Instances
+accept neither option.
+
+**Agent choices.** In a shared local adapter odin/desktoplaunch, follow
+appscreens/flows/author_config_darwin.odin author_providers for metadata
+only. Use the stamped active local profile, approot.locate with .Profiles
+as in appscreens/profiles.root, and
+localconfig.catalog_locator, providers/store.load for actor `local`,
+providers.find_view and modelcatalog.observation_selectable. For each
+selectable local driver use providers.descriptor.profile, modelswitch.profile_spec
+and modelconfig.route_parse of providers.driver_id. Load modelconfig/store
+for this HOME (Ready or Absent only), supply valid resolved defaults as in
+author_providers and use modelcatalog.runtime_catalog with the same vendor
+names. Select an exact instance, driver, vendor and model from that group,
+including custom choices. Require runtime_lookup to return that group,
+modelconfig.model_ok and actual grant parser acceptance. Reject missing,
+ambiguous, stale, nonlocal or unmapped choices. Bind provider and model
+revisions, presence and selection. Repeat the reads bracketed by matching
+profile observations at confirmation and in the child before admission.
+No fetch, credential lookup, PATH lookup or model substitution.
+workflow-authoring.conf binds a read-only authoring agent. It supplies
+neither executable nor authority here.
+
+The operator picks EXE, WD and H for this invocation. Require a reviewed
+runnable regular executable, owned workspace and owner-only private
+directory with the existing route path checks. Use the following exact
+alternatives for GRANT, after the catalog inputs or instance --wait.
+Offer the first only for the explicit legacy Claude choice, the second
+for a launch profile with D equal to the descriptor's profile spelling.
+M is the selected concrete model. Never mix forms or infer another route.
+For a set, explicitly add each profile triple with its own --grant-model,
+EXE and private root, keeping one shared WD and one selected default
+member. Enforce the existing one-to-three and token bounds. Review and
+pin every member, including those initially unused.
+
+    --authorize-launch --claude EXE --workdir WD --home H --model M
+    --authorize-launch --workdir WD --default-profile D --profile D EXE H --grant-model M
+
+**Preview before authorization.** Parse a prospective vector as data only
+through runhost.parse and, for instance tails, the shared instance_launch_parse
+(27-token ceiling). Keep both grant forms and limits of the public parsers.
+Factor read-only checks from runhost/launch_catalog_darwin.odin
+catalog_launch_admit and launch_darwin.odin launch_grant_commit so preview
+requires no real run number or store creation. Use exact detail bytes with
+planhost.open_inputs and runtime_caps, verify both digests, apply the create
+access rule and retain version, stepgrant, profile_preflight and every
+grant_access_check. Keep unsupported durable shapes including tag 2 refused.
+
+For Instances leave instances.read_view name-only. Add a Store preview using
+execution_transact(write=false) with Root_Pin and a no-change visitor.
+Share instance_compile, instance_apply_settings, launch parsing, fit and
+their helpers from cmd/noko/instance_agents_darwin.odin in a Darwin adapter
+odin/instanceexecution/local imported by both hosts. Keep execution and
+printing in cmd. Within the borrowed Key_View repeat visit_run's decision,
+reapplication, selected digest and unchanged-byte checks, instance_launch_fit
+including patch.resolve, working directory, backend, model, effort and
+access checks for all profiles. For reload apply the candidate as in
+visit_reload and show its resulting access without issuing a grant.
+Wipe decoded configuration and release plans and applied bytes locally.
+Never project source, environment values or configuration values into
+the screen. Neither adapter imports cmd, appscreens or webhost.
+
+For both plans iterate flowplan.summary.nodes and flowplan.node on the
+effective compiled bytes. Copy every agent ID, agentaccess.name(level)
+and source_name(source) into bounded review rows. Require complete coverage,
+show default full access prominently and preserve stated and inherited
+levels. Keep legacy reopen locked. Reject an unsupported level before
+reservation, directory creation or child spawn. A compute-only plan takes
+no grant. Show the exact target and mode, all rows, approved dependencies,
+effective limits, route, model, effort, executable path and digest, WD and H
+before a separate **Authorize launch once** action. Bind all reviewed
+fields, input order, path pins and runhost grant commitment to the ticket.
+Settings must present the same review. Only affirmative consumption emits
+the authorized vector. Repeat fit and compare commitments before spawn,
+inside child admission and at the existing create and dispatch guards.
+Fail closed on drift, including a different resolved model or executable
+at the same path. No silent refresh of consent.
+
 ## Workflows to a durable run
 
 In odin/appscreens/flows/{view,reader,store_darwin}.odin and new
@@ -321,6 +442,9 @@ cannot be launched in both places.
 
 In odin/cmd/noko-app/jobs_darwin.odin compose a bounded job table with
 the owner and one appservice service with policy Never that polls all slots.
+Put the production table and service constructor in odin/desktopjobs
+so the offscreen hosts can use them without importing main. Keep the
+same trusted sibling resolution and owner checks in every host.
 Reuse its slots across jobs without consuming another service. Use one
 stable slot per admitted child, at most three at once. Refuse excess before
 reservation. Reuse the checked
@@ -338,8 +462,9 @@ desktop_job_darwin.odin add one private parent adapter, entered only by
 Allow only catalog run and instance run/reload. This separation is needed
 because normal instance argv cannot carry a reviewed selection or authorize
 overlap, and concurrent native signal handlers cannot share the UI process.
-Reuse workerhost's bounded framing with a single request and admission
-reply. EOF suffices for stop. All later observations come from stores.
+Reuse workerhost's bounded framing. Send Launch once. Catalog Run and
+Reload have one admission reply. Instance Run in either mode uses the
+two barriers below. EOF requests stop. Later observations come from stores.
 Parse with the original
 parsers, reject trailing or conflicting inputs before opening a target.
 Pass a fixed, versioned, bounded launch record over an inherited private
@@ -359,31 +484,76 @@ drain bounded child output concurrently, discarding raw diagnostics.
    description to the child as in workerhost/controller_darwin.odin. Parent
    drops its duplicate after handoff without unlocking. Pin the slot file
    across generations. Before releasing the child to work persist a bounded
-   intent in a separate atomically replaced slot record. Include generation,
+   Intent in a separate atomically replaced slot record. Include generation,
    ticket, target, expected N or S where relevant and operation digest.
-   Exclude grants and payloads. Check write and sync.
+   Exclude grants and payloads. Only the elected parent's job service
+   writes this record. Serialize transitions per slot in that service,
+   including cancellation and retirement. Pollers and UI only submit
+   events. The child never opens the record or inherits a directory for it.
+   For every transition verify the expected previous phase and generation,
+   encode the entire successor retaining prior binding fields, write a
+   fresh private temporary file relative to the pinned run directory,
+   sync and check close, rename over the checked entry and sync the
+   directory before acknowledging. A failed or uncertain operation blocks
+   the slot. Never roll back by overwriting it with cached state.
    A single send of the launch record commits the local choice. No resend
    after interruption. The child checks owner and cancellation immediately
    before admission, including inside catalog revalidation and the instance
    transaction. In catalog_run_begin_as pass the preview Digest_Pair and
    bound callback, then repeat the owner check at revalidate. In visit_run
-   check next S on both desktop modes. On successful reservation report
-   the exact bound identity on that same channel. For reload confirm by
+   check next S on both desktop modes. For reload confirm by
    reading back the selection, with no run reservation. No grant is
    inferred from a report.
-2. For instance recovery close the gap between reservation and report.
-   Under the instance writer, after checking next S and before publishing
-   Reserve, persist the slot's exact prepared binding. If publication or
-   acknowledgement is ambiguous, an identical S could belong to another
-   writer. Require the child's synced confirmation of successful Reserve
-   before any automatic abandonment or signal. Otherwise retain uncertainty
-   and use the ordinary exact-session observation path. Record confirmed
-   ownership before Start. Use the same check for a failed catalog create.
+2. **Instance Run barriers on fd 3.** Follow the durable go precedent in
+   workerhost/controller_darwin.odin. Every frame checks direction, phase,
+   incarnation, slot generation, ticket, nonce, operation digest and exact
+   binding (root pin, profile, scope, identity, birth, R, selection revision,
+   both digests and S). Each phase occurs once under the original monotonic
+   deadline. No other reader consumes the socket during admission.
+
+   * Child → Prepare → parent → PreparedAck → child. At the end of
+     visit_run with the instance writer held, after all checks and the
+     source copy, send the proposed Reserve record. Parent compares with
+     Intent, persists Prepared and only then sends PreparedAck. This
+     handler uses only the slot and cached intent, never waits for a
+     store, hub, profile observer or another job. Use bounded nonblocking
+     socket IO and continue servicing other slots. Recheck liveness and
+     cancellation before returning Reserve. On failure set a refusal and
+     return no change. This is before db_apply, compaction and publish_db
+     (instances/execution_darwin.odin:153–190). Prepared proves no ownership.
+   * Child → Reserved → parent → StartAck → child. Only after a real
+     Reserve and successful return of the writing transact in run_instance
+     (cmd/noko/instance_execution_darwin.odin:411–425), with writer
+     released, send Reserved for that record and **wait before mkdir**.
+     Parent accepts only the matching Prepared successor, persists Confirmed
+     from this child's report, then checks still live and uncancelled
+     before sending StartAck. On acknowledged confirmation recheck live
+     authority before mkdir and again inside visit_owned before Start.
+     Preserve the existing ownership and selection checks. Neither public
+     CLI execution nor reload enters these barriers.
+   * EOF, timeout, stale or unexpected frame, failed sync, lost ack or
+     cancellation closes the exchange without advancing past that barrier.
+     Never retry a frame. After possible publication and before StartAck
+     exit without Start, abandonment or signal. Only durable Confirmed
+     plus matching store facts can authorize automatic recovery. A parent
+     that receives Reserved after cancellation may record it for recovery
+     but must withhold StartAck. After StartAck the child's existing
+     pre-journal failure path still requires definite absence. For a dead
+     child also require proven exit and exclusive lifetime lock before
+     reconciling under the instance writer. Match the entire reservation
+     and journal, preserving any committed winner. A Prepared-only cut
+     can match another writer's identical S even after successful readback.
+     Leave it indeterminate with ordinary exact-session inspection only.
+     Likewise never infer ownership from N on a failed catalog create.
+
    Treat a torn or missing required record as blocked. Keep unconfirmed
    targets fenced across restarts. At startup scan all three slots before
    accepting launches. Match unresolved intents by target across slots,
    including when the new selection generation differs. Clear by exact
-   reconciliation only.
+   reconciliation only. A successor must acquire the lifetime lock before
+   writing, validate the complete record and re-sync the file and directory
+   before relying on a rename that might have preceded a crash. Never
+   promote Prepared from an observation or delayed frame.
    Do not free a slot until both the exit and record disposition are known.
 3. Poll cancellation, EOF and deadlines through the existing runhost Platform
    stop hooks and launch guard. Before admission this refuses. Afterwards
@@ -409,7 +579,9 @@ drain bounded child output concurrently, discarding raw diagnostics.
    state, checked allocation before transfer, one allocator per owner and
    explicit lifetimes through thread.destroy. Unwind partial starts. Restore
    callback context and retain foreign data through the last call. Do not
-   hold the hub or store mutex while waiting. Preserve STOP_MS and the current
+   hold the hub or store mutex while waiting for shutdown or a join.
+   The bounded PreparedAck exchange above is the only admission wait
+   under the instance writer. Preserve STOP_MS and the current
    nonzero, retain-on-unconfirmed-join path, including owner lock until exit.
    Release matching records and lock last on clean shutdown.
 
@@ -421,14 +593,15 @@ sites, not changes made in this design.
 
 | Owner | Exclusive edits and handoff |
 | --- | --- |
-| Shell | cmd/noko-app/main_darwin.odin, appservice/owner_darwin.odin, appmodel, appshell including Desk, and profile switch invalidation in appscreens/settings/store_darwin.odin. Own activation and the borrowed Env interface. |
+| Shell | cmd/noko-app/main_darwin.odin, appservice/owner_darwin.odin, appmodel, appshell including Desk, desktoplaunch and profile switch invalidation in appscreens/settings/store_darwin.odin. Own activation, shared choice metadata and the borrowed Env interface. |
 | Catalog | appscreens/flows, workflowregister/local, cmd/noko/workflow_register_darwin.odin and catalog_run_darwin.odin. Supply frozen choice, checked selection and readback. |
-| Instance | instanceexecution, instances, cmd/noko/instance_{execution,agents}_darwin.odin and appscreens/instances. Supply guarded visitors and exact session observations. |
+| Instance | instanceexecution including local, instances, cmd/noko/instance_{execution,agents}_darwin.odin and appscreens/instances. Supply guarded visitors, read-only fit, both barrier call sites and exact session observations. |
 | Process | cmd/noko-app/jobs_darwin.odin, cmd/noko/{main,desktop_job_darwin}.odin, workerhost process primitives and new appscreens/settings/local_job_darwin.odin plus reader and view. Own the only child launcher and any necessary runhost stop-hook plumbing. Settings store calls this through the shell owner's single wiring edit. |
 | Observation | appscreens/timeline and runs. Reuse the shell reference and instance observation. Keep Timeline read-only. |
 | Integration | Compose the above through main with the shell owner. Own cross-screen fixtures and public text. Do not modify workflow, scheduling or validation tools. |
 
-Keep the private launch record codec and slot checks shared in
+Process owns desktopjobs, the runhost preflight extraction, slot writer and barrier
+protocol. Keep the private launch record codec and slot checks shared in
 odin/workerhost/desktop_job_darwin.odin. No screen, appmodel, CLI parser or
 vendor dependency enters the pure policies. Do not import one executable
 from another. Use the existing app registrations. Exercise absent handles
@@ -456,6 +629,19 @@ provider, visible desktop or production bypass. Synchronize on observed
 events and bounded barriers. Count fixture starts, dispatch commits,
 terminal receipts, process exits and joins independently.
 
+For the new cases extend tests/app_workflows/driver/main.odin and
+tests/app_instances/driver/main.odin with a live offscreen mode. Use
+app_shell/kit.session_run with production sources, runtime and a single
+shell model consumer. Follow the shell_create pattern in the instance
+driver's profile_create.odin and the Workflows click helper. Drive
+shell_turn and presentation through the offscreen frame before each
+pointer action. Supply a driver-owned Desk.user script of expected
+choose_file purposes, folder calls and panel requests, returning owned
+answers or cancellation. Fail on missing, extra or reordered prompts.
+Inspect review rows and panel content before responding. Never inject an
+approved ticket, synthetic access projection or store result. The existing
+Workflows pixels mode has no live worker and cannot demonstrate launch.
+
 1. **tests/app_shell/check.py and tests/web_settings/journey.py.** Race two
    no-argument launches at lock and publication. Observe one supervisor,
    one desk and one acknowledged activation of a hidden window. Kill only
@@ -480,6 +666,13 @@ terminal receipts, process exits and joins independently.
    `noko workflow activate ID`. Reject damaged replacement and launch the
    prior version again. Cut before commit, after publication and at release,
    lose the reply and check exactly one receipt or a visible unresolved state.
+   Seed a parameterized head through catalog.apply with Change_Item.inputs
+   as in catalog/durable_darwin_test.odin. Start from failed empty detail,
+   resupply the exact binding and dependency through Desk and compare the
+   pinned run against direct argv. Cover omission, explicit empty, embedded
+   equals, duplicate, different value, surplus permission and each input
+   bound and its successor. Cancel both definition pickers and substitute
+   a link or changed bytes after selection. Require no unauthorized write.
 3. **tests/app_instances/gate.py, tests/instance_execution/check.py,
    tests/instance_agents and tests/web_actions/http.py.** Create with
    `noko instance create --store DIR --profile P --scope user --identity I --workflow W --definition FILE --display-name Nightly --if-revision 0`.
@@ -495,6 +688,15 @@ terminal receipts, process exits and joins independently.
    commit completion before Stop and accept Stop before last work settles.
    Delay the reply through reconnect. Compare the displayed winner to
    durable evidence and ensure no newer process was signalled.
+   Across cases 2 and 3 use private provider and model stores with generated
+   custom names and the offline executables of tests/instance_agents.
+   Exercise both grant forms and both instance modes. Compare displayed
+   default, stated and patched agentAccess rows to the compiled plan and
+   observed fixture arguments. Check legacy reopen separately. Withhold
+   consent, remove a Desk callback, change profile, model revision, WD,
+   H or EXE after review, conflict with a node setting, and include an
+   unsupported level on a nondefault route. For preflight refusals assert
+   unchanged counters, no new directory, child, journal or fixture start.
 4. **tests/local_web/workers.py, tests/app_instances/gate.py and
    tests/worker_placement/check.py.** For `noko serve --port 0 --profile team`
    set NOKO_WORKERS_PROFILE and NOKO_WORKERS_WRITE_PROFILE to team.
@@ -519,6 +721,18 @@ terminal receipts, process exits and joins independently.
    spawn, allocation, sync, close, deadline, partial startup and uncertain
    join. No self-check sum, fake winning receipt or whole-group kill
    substitutes for parent loss.
+   Use test-build observation barriers at Prepare, both sides of each
+   record sync and ack, return from publish_db, mkdir and Start. Stall
+   the parent independently at each ack while polling and requesting
+   Stop. Inspect the private slot and reopened instance image. Require
+   only parent writes, no Reserve before durable Prepared and no mkdir,
+   Start or dispatch before durable Confirmed and matching StartAck.
+   Cut either process at each boundary, inject wrong-phase frames and
+   lose each ack. After Prepared but before Reserve kill the child and
+   let an independent ordinary CLI writer win identical S. Recovery
+   must leave its row and journal untouched. Contrast confirmed exit
+   before mkdir with definitive absence against ambiguous journal IO.
+   Observe the former's exact abandonment and the latter's retained row.
 
 Retain all existing gates including verify:app-shell, verify:app-workflows,
 verify:app-instances, verify:app-runs, verify:app-topics,
@@ -544,7 +758,12 @@ handoff, stop, lifetime and recovery cuts. Require unique owner, no action
 on denied or expired authority, immutable admitted bytes, no cross-session
 cancel, one terminal winner, no second issue on lost acknowledgement and
 no reuse before proven stop. Include exhaustion, late report and broken
-publication witnesses and negative controls. Replay through the production
+publication witnesses and negative controls. Model the sole slot writer,
+Prepared before Reserve, Confirmed before StartAck and Start, competing
+identical S and loss of either ack. Require consent for the exact compiled
+access rows, inputs and grant, with zero issues on any mismatch. Include
+mutations skipping each persistence barrier and substituting a reviewed
+route or level. Replay through the production
 decisions. Retain the existing single-flight decision and its witnesses.
 Reuse existing fence, register, activation, runhome, catalog durable,
 runstate, placement and webworker contracts within their actual scopes.
