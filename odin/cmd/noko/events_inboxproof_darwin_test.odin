@@ -38,12 +38,16 @@ when NOKO_INBOXPROOF {
 	}
 
 	@(private = "file")
-	inboxproof_directory :: proc(t: ^testing.T, path: string, entries: []string, kind: os.File_Type, a: mem.Allocator) -> bool {
+	inboxproof_directory :: proc(t: ^testing.T, path: string, entries: []string, kind: os.File_Type, a: mem.Allocator, private_root := false) -> bool {
 		name, valid := inboxproof_path(path, a)
 		if !testing.expectf(t, valid, "unreadable or noncanonical inboxproof directory %s", path) do return false
 		st: posix.stat_t
 		if !testing.expectf(t, posix.lstat(name, &st) == .OK && u32(st.st_uid) == u32(posix.geteuid()) &&
 			u32(transmute(posix._mode_t)st.st_mode) & 0o170000 == 0o040000, "invalid inboxproof directory %s", path) {
+			return false
+		}
+		if private_root && !testing.expectf(t, u32(transmute(posix._mode_t)st.st_mode) & 0o077 == 0,
+			"inboxproof history root is not private: %s", path) {
 			return false
 		}
 		dir, open_error := os.open(path)
@@ -526,5 +530,39 @@ when NOKO_INBOXPROOF {
 			fmt.println("inboxproof inventory", spec.relative, count)
 		}
 		fmt.println("inboxproof inventory complete", len(paths), rows)
+	}
+
+	@(test)
+	inboxproof_history :: proc(t: ^testing.T) {
+		arena: virtual.Arena
+		if !testing.expect(t, virtual.arena_init_growing(&arena) == nil) do return
+		defer virtual.arena_destroy(&arena)
+		a := virtual.arena_allocator(&arena)
+		_, standard := os.lookup_env_alloc("NOKO_INBOXPROOF_ITF", a)
+		_, mutant := os.lookup_env_alloc("NOKO_INBOXPROOF_MUTANT", a)
+		if !testing.expect(t, !standard && !mutant, "inboxproof history requires unset standard replay and mutant selectors") do return
+
+		history := ees_env("NOKO_INBOXPROOF_HISTORY")
+		prefixes := ees_env("NOKO_INBOXPROOF_PREFIXES")
+		if !testing.expect(t, history != prefixes, "inboxproof history requires separate roots") do return
+		names := [?]string{"torn_archived_inputs_test.itf.json", "prune-12.itf.json", "prune-11.itf.json", "torn-21.itf.json", "torn-20.itf.json"}
+		counts := [len(names)]int{61, 12, 11, 21, 20}
+		if !inboxproof_directory(t, history, names[:1], .Regular, a, private_root = true) do return
+		if !inboxproof_directory(t, prefixes, names[1:], .Regular, a, private_root = true) do return
+
+		rows := 0
+		for name, i in names {
+			root := history if i == 0 else prefixes
+			scratch: virtual.Arena
+			if !testing.expect(t, virtual.arena_init_growing(&scratch) == nil) do return
+			defer virtual.arena_destroy(&scratch)
+			n, ok := inboxproof_load_itf(t, root, {"reply", name}, virtual.arena_allocator(&scratch), replay = true)
+			// The reply fixture reports deferred cleanup failures through t.
+			if !ok || testing.failed(t) do return
+			if !testing.expectf(t, n == counts[i], "%s: expected %d history rows, got %d", name, counts[i], n) do return
+			rows += n
+			fmt.println("inboxproof history", name, n)
+		}
+		fmt.println("inboxproof history complete", len(names), rows)
 	}
 }
