@@ -2,6 +2,7 @@
 from collections import Counter
 from contextlib import ExitStack
 from dataclasses import dataclass
+import json
 import os
 from pathlib import Path
 import re
@@ -20,12 +21,17 @@ LIST_TOTAL = re.compile(r"raven verify: (\d+) parts?, (\d+) skipped, (\d+) unres
 RUN_TOTAL = re.compile(r"raven verify: (\d+) passed, (\d+) failed, (\d+) blocked, "
                        r"(\d+) unresolved, (\d+) skipped(?:, (\d+) ran, (\d+) reused)?")
 REUSE_TOTAL = re.compile(r"(?:raven verify: )?(\d+) ran, (\d+) reused")
-SIMULATION = re.compile(r'note: \d+ models? (?:was|were) simulated only; "verify" in raven\.json adds a model checker')
+PREDICTION_TOTAL = re.compile(r"raven verify: (\d+) would run, (\d+) would be reused")
+SIMULATION = re.compile(r'note: (\d+) (model was|models were) simulated only; "verify" in raven\.json adds a model checker')
 PART = re.compile(r"(proof|definitions|model|replay|build|bindings|codegen|extract|extraction|vectors|setup|tool) +(.+)")
-TIME = re.compile(r" \((?:\d+(?:\.\d+)? s|reused)\)$")
+TIME = re.compile(r" \(\d+(?:\.\d+)? s\)$")
 HIT = re.compile(r" (?:\[(?:reuse|reused)\]|\((?:reuse|reused|would reuse)\))$")
 MISS = re.compile(r" +(cannot be reused|would run)(?:: .+)?$")
 SKIPPED = re.compile(r"skipped +(.+?): (.+)")
+OUTSIDE = re.compile(r"not searched +(.+?): another checkout; run raven verify there")
+DOT_SKIP = "formal files in a dot directory"
+INPUT_ADVICE = "  if it reads only its traces, add (otherwise put its files and directories in the list):"
+MISS_REASON = " cannot be reused: "
 SEARCH = re.compile(r"\b(?:tlc|apalache|java|veil|refute|check)\b", re.I)
 LEAN = {"proof", "definitions", "bindings"}
 ODIN = {"build", "replay", "extract", "extraction", "vectors"}
@@ -47,6 +53,8 @@ class Plan:
     parts: dict
     skipped: dict
     hits: set
+    outside: frozenset = frozenset()
+    native: bool = False
 
     def inventory(self):
         return {"parts": sorted(self.parts), "skipped": dict(sorted(self.skipped.items()))}
@@ -93,88 +101,270 @@ def parse_part(line):
         raise ValueError(f"unsupported Raven part: {line}")
     kind, body = match.groups()
     path, sep, detail = body.partition(" (")
-    if sep and not detail.endswith(")"):
+    if (not path or path.strip() != path or any(ord(c) < 32 or ord(c) == 127 for c in body)
+            or (sep and not detail.endswith(")"))):
         raise ValueError(f"invalid Raven part label: {line}")
     if kind in {"tool", "setup"}:
-        if SEARCH.search(body) or body not in {"quint", "worker", "init", "raven init --check"}:
+        allowed = {"quint", "worker", "init"}
+        if kind == "setup":
+            allowed.add("quint-odin")
+        if SEARCH.search(body) or body not in allowed:
             raise ValueError(f"unsupported Raven setup: {line}")
     return Part(kind, path_name(path), " (" + detail if sep else "")
 
 
-def parse_list(log):
-    parts, skipped, hits = {}, {}, set()
-    totals = None
-    for line in log.read_text().splitlines():
-        if not line or SIMULATION.fullmatch(line):
-            continue
+def transcript_lines(log):
+    return [line for line in log.read_text().split("\n") if line]
+
+
+def read_inventory(lines, *, legacy):
+    parts, skipped, hits, outside = {}, {}, set(), set()
+    annotations = False
+    notes = []
+    for line in lines:
         match = LIST_TOTAL.fullmatch(line)
-        if match and totals is None:
-            totals = tuple(map(int, match.groups()))
+        if match:
+            total, exclusions, unresolved = map(int, match.groups())
+            # Findings outside the discovery plan appear in the inventory
+            # but do not contribute to Raven's skipped total.
+            if not parts or unresolved or total != len(parts) or exclusions != sum(
+                    reason != DOT_SKIP for reason in skipped.values()):
+                raise ValueError("empty, unresolved or inconsistent Raven selection")
+            return Plan(parts, skipped, hits, frozenset(outside)), annotations, notes
+        if legacy and SIMULATION.fullmatch(line):
+            notes.append(line)
+            continue
+        match = OUTSIDE.fullmatch(line)
+        if match:
+            path = path_name(match[1])
+            if path in outside or path in skipped:
+                raise ValueError(f"duplicate Raven checkout notice: {path}")
+            outside.add(path)
             continue
         match = SKIPPED.fullmatch(line)
         if match:
             path, reason = match.groups()
-            if path in skipped:
+            path = path_name(path)
+            if path in skipped or path in outside:
                 raise ValueError(f"duplicate Raven skip: {path}")
-            skipped[path_name(path)] = reason
+            skipped[path] = reason
             continue
-        hit = bool(HIT.search(line))
-        part = parse_part(MISS.sub("", HIT.sub("", line)))
+        hit = legacy and HIT.search(line)
+        miss = legacy and MISS.search(line)
+        marker = hit or miss
+        part = parse_part(line[:marker.start()] if marker else line)
+        if marker and (HIT.search(part.label) or MISS.search(part.label)):
+            raise ValueError(f"conflicting Raven list markers: {line}")
+        annotations |= bool(marker)
         if part.label in parts:
             raise ValueError(f"ambiguous Raven part label: {part.label}")
         parts[part.label] = part
         if hit:
             hits.add(part.label)
-    if not parts or totals != (len(parts), len(skipped), 0):
-        raise ValueError("empty, unresolved or inconsistent Raven selection")
-    return Plan(parts, skipped, hits)
+    raise ValueError("missing Raven inventory total")
+
+
+def transcript_labels(plan):
+    """Raven omits details from runtime labels unless kind and path repeat."""
+    counts = Counter((part.kind, part.path) for part in plan.parts.values())
+    labels = dict(plan.parts)
+    for part in plan.parts.values():
+        short = f"{part.kind} {part.path}"
+        if counts[part.kind, part.path] == 1:
+            labels[short] = part
+        elif not part.detail:
+            labels.pop(short)
+            labels[short + " ()"] = part
+    return labels
+
+
+def labeled_reason(line, delimiter, labels):
+    # A variant's detail and a diagnostic reason can both contain colons.
+    rows = []
+    for separator in re.finditer(re.escape(delimiter), line):
+        label = line[:separator.start()]
+        reason = line[separator.end():]
+        if label in labels and reason.strip():
+            rows.append((labels[label], reason))
+    if len(rows) != 1:
+        raise ValueError(f"unknown or ambiguous Raven diagnostic label: {line}")
+    return rows[0]
+
+
+def unique_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate Raven advice key: {key}")
+        result[key] = value
+    return result
+
+
+def input_advice_path(part, reason):
+    if part.kind == "replay" and reason.endswith(
+            f"; list what the replay reads under replays.{part.path}.inputs in raven.json"):
+        return part.path
+    return None
+
+
+def read_input_advice(line, path):
+    if path is None or not line.startswith("  {"):
+        raise ValueError("unexpected Raven replay-input advice")
+    suggestion = json.loads(line, object_pairs_hook=unique_json_object)
+    if (set(suggestion) != {"version", "replays"} or type(suggestion["version"]) is not int
+            or suggestion["version"] != 1 or not isinstance(suggestion["replays"], dict)
+            or set(suggestion["replays"]) != {path}):
+        raise ValueError("invalid Raven replay-input advice")
+    options = suggestion["replays"][path]
+    if (not isinstance(options, dict) or options.keys() - {"inputs", "models", "flags"}
+            or options.get("inputs") != [] or any(
+                not isinstance(values, list) or any(not isinstance(value, str) for value in values)
+                for values in options.values())):
+        raise ValueError("invalid Raven replay-input advice")
+
+
+def check_simulation_note(plan, notes):
+    if not notes:
+        return
+    count = sum(p.kind == "model" and p.detail.startswith(" (simulate ") for p in plan.parts.values())
+    note = SIMULATION.fullmatch(notes[0])
+    if (len(notes) != 1 or not count or int(note[1]) != count
+            or note[2] != ("model was" if count == 1 else "models were")):
+        raise ValueError("inconsistent Raven simulation note")
+
+
+def parse_list(log):
+    lines = iter(transcript_lines(log))
+    plan, annotations, notes = read_inventory(lines, legacy=True)
+    labels = transcript_labels(plan)
+    predictions = {}
+    totals = None
+    advice = None
+    for line in lines:
+        if line == INPUT_ADVICE:
+            read_input_advice(next(lines, ""), advice)
+            advice = None
+            continue
+        advice = None
+        if SIMULATION.fullmatch(line) and (not predictions or totals is not None):
+            notes.append(line)
+            continue
+        match = PREDICTION_TOTAL.fullmatch(line)
+        if match and totals is None:
+            totals = tuple(map(int, match.groups()))
+            continue
+        if totals is not None or notes or annotations:
+            raise ValueError(f"unexpected Raven list record: {line}")
+        match = re.fullmatch(r"would (run|reuse) +(.+)", line)
+        if not match:
+            raise ValueError(f"unsupported Raven list record: {line}")
+        reuse = match[1] == "reuse"
+        if reuse:
+            part = labels.get(match[2])
+            if part is None:
+                raise ValueError(f"unexpected Raven reuse prediction: {line}")
+        else:
+            part, reason = labeled_reason(match[2], ": ", labels)
+            if reason.startswith("cannot be reused: ") and reason.removeprefix("cannot be reused: ").strip():
+                advice = input_advice_path(part, reason)
+            elif (reason not in {"--fresh", "a replay that runs needs it", "no stored pass for these inputs"}
+                  and not re.fullmatch(r"no stored pass for these inputs; changed since the last pass: .+", reason)):
+                raise ValueError(f"unsupported Raven prediction reason: {line}")
+        if part.label in predictions:
+            raise ValueError(f"duplicate Raven prediction: {part.label}")
+        predictions[part.label] = reuse
+    if predictions or totals is not None:
+        hits = {label for label, reused in predictions.items() if reused}
+        if (annotations or predictions.keys() != plan.parts.keys()
+                or totals != (len(predictions) - len(hits), len(hits))):
+            raise ValueError("incomplete or inconsistent Raven predictions")
+        plan.hits.update(hits)
+        plan.native = True
+    check_simulation_note(plan, notes)
+    return plan
 
 
 def parse_run(log, plan, fresh):
+    records = transcript_lines(log)
+    native = plan.native or any(LIST_TOTAL.fullmatch(line) for line in records)
+    lines = iter(records)
+    if native:
+        inventory, _, _ = read_inventory(lines, legacy=False)
+        if inventory.inventory() != plan.inventory() or inventory.outside != plan.outside:
+            raise ValueError("Raven execution inventory differs from the listing")
+    labels = transcript_labels(plan)
     passed, explicit_hits = set(), set()
+    skipped, misses = set(), set()
+    notes = []
     totals = counts = None
-    for line in log.read_text().splitlines():
-        if not line or SIMULATION.fullmatch(line):
+    advice = None
+    for line in lines:
+        if line == INPUT_ADVICE:
+            read_input_advice(next(lines, ""), advice)
+            advice = None
+            continue
+        advice = None
+        if SIMULATION.fullmatch(line) and (not native or counts is not None):
+            notes.append(line)
             continue
         match = RUN_TOTAL.fullmatch(line)
         if match and totals is None:
             totals = tuple(map(int, match.groups()[:5]))
             if match[6] is not None:
-                if counts is not None:
+                if native or counts is not None:
                     raise ValueError("duplicate Raven reuse totals")
                 counts = (int(match[6]), int(match[7]))
             continue
         match = REUSE_TOTAL.fullmatch(line)
-        if match and counts is None:
+        if match and counts is None and (not native or (totals is not None and line.startswith("raven verify: "))):
             counts = tuple(map(int, match.groups()))
             continue
+        if native and totals is not None:
+            raise ValueError(f"unexpected Raven record after verdict totals: {line}")
+        if native and line.startswith("note: ") and MISS_REASON in line:
+            part, reason = labeled_reason(line[len("note: "):], MISS_REASON, labels)
+            if part.label in misses or part.label in passed:
+                raise ValueError(f"duplicate or misplaced Raven reuse diagnostic: {line}")
+            misses.add(part.label)
+            advice = input_advice_path(part, reason)
+            continue
         match = SKIPPED.fullmatch(line)
-        if match and plan.skipped.get(match[1]) == match[2]:
+        if match and not native and match[1] not in skipped and plan.skipped.get(match[1]) == match[2]:
+            skipped.add(match[1])
             continue
         match = re.fullmatch(r"(ok|reuse|reused) +(.+)", line)
         if not match:
             raise ValueError(f"unsupported Raven execution record: {line}")
         body = match[2]
-        reused = match[1] != "ok" or body.endswith(" (reused)") or bool(HIT.search(body))
-        label = parse_part(TIME.sub("", HIT.sub("", body))).label
-        if label in passed or label not in plan.parts:
-            raise ValueError(f"duplicate or unexpected Raven verdict: {label}")
+        reused = match[1] != "ok"
+        if native:
+            if (reused and match[1] != "reused") or (not reused and not TIME.search(body)):
+                raise ValueError(f"unsupported Raven execution record: {line}")
+            body = body if reused else TIME.sub("", body)
+        else:
+            reused = reused or bool(HIT.search(body))
+            body = TIME.sub("", HIT.sub("", body))
+        part = labels.get(parse_part(body).label)
+        if part is None or part.label in passed:
+            raise ValueError(f"duplicate or unexpected Raven verdict: {body}")
+        label = part.label
         passed.add(label)
         if reused:
             explicit_hits.add(label)
-    if totals != (len(plan.parts), 0, 0, 0, len(plan.skipped)):
+    check_simulation_note(plan, notes)
+    if totals != (len(plan.parts), 0, 0, 0, sum(reason != DOT_SKIP for reason in plan.skipped.values())):
         raise ValueError("Raven did not pass every listed part")
     if counts is None:
-        # The pinned CLI omits the ran/reused line when nothing was reused.
-        if explicit_hits or passed != plan.parts.keys():
+        if native or explicit_hits or passed != plan.parts.keys():
             raise ValueError("Raven execution counts are missing")
         counts = (len(passed), 0)
     ran, reused = counts
-    if ran + reused != len(plan.parts) or (fresh and reused) or len(explicit_hits) > reused:
+    if (ran + reused != len(plan.parts) or (fresh and reused) or len(explicit_hits) > reused
+            or not misses <= passed - explicit_hits):
         raise ValueError("inconsistent Raven reuse counts")
     if passed == plan.parts.keys() and len(explicit_hits) == reused:
         return counts, explicit_hits, passed - explicit_hits
-    if passed == plan.parts.keys() or (not explicit_hits and len(passed) == ran):
+    if not native and (passed == plan.parts.keys() or (not explicit_hits and len(passed) == ran)):
         # Aggregate-only counts cannot identify the executed origins.
         return counts, set(plan.parts), set()
     raise ValueError("incomplete Raven execution rows")
