@@ -102,7 +102,7 @@ DIRECT_ROUTES = {
 }
 
 # Raven lists packages with library tests but cannot run odin test for them.
-LIBRARY_ROUTES = {"odin/httpgrant": "verify:http-models", "tests/usage_route/replay": "test:usage-route"}
+LIBRARY_ROUTES = {"odin/cmd/noko": "verify:inboxproof", "odin/httpgrant": "verify:http-models", "tests/usage_route/replay": "test:usage-route"}
 LIBRARY_REASON = "imports quint-odin but is no program; raven verify runs no odin test"
 
 # Audited replays that use private files or OS services. Do not declare
