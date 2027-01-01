@@ -796,6 +796,96 @@ theorem coreObject (fuel depth a : Nat) (z : Bytes) (firstKey close following : 
   simp [coreValue, tokenLook, Tok.stop, readerJoinBindSuccess, readKey, within, body,
     readFollowing]
 
+private theorem readerJoinBindRefuse {α β : Type} (s : Site) (i : Nat)
+    (k : α → Step β) :
+    (Step.refuse s i >>= k) = Step.refuse s i := rfl
+
+theorem wireMemberKeyRefuses (f l n : Nat) (ks : List Bytes)
+    (cur : Look) (s : Site) (i : Nat)
+    (bad : wireKey cur ks = .refuse s i) :
+    wireMembers (f + 1) l n ks cur = .refuse s i := by
+  rewrite [wireMembers]
+  simp only [bad, readerJoinBindRefuse]
+
+theorem wireMoreRefuses (f l n : Nat) (ks : List Bytes)
+    (cur col x sep y : Look) (k : Bytes) (m peak : Nat)
+    (ev : List EntryEvent) (r : C) (s : Site) (i : Nat)
+    (key : wireKey cur ks = .success k)
+    (colon : next cur.after = .success col) (kind : col.token.kind = .colon)
+    (first : next col.after = .success x)
+    (child : wireValue f l n x = .success (⟨m, peak, ev⟩, r))
+    (comma : next r = .success sep) (tag : sep.token.kind = .comma)
+    (following : next sep.after = .success y)
+    (tail : wireMembers f l m (k :: ks) y = .refuse s i) :
+    wireMembers (f + 1) l n ks cur = .refuse s i := by
+  have colonOK : ¬ col.token.kind ≠ .colon := fun wrong => wrong kind
+  have notClose : sep.token.kind ≠ .closeBrace := by
+    rw [tag]
+    decide
+  rewrite [wireMembers]
+  simp only [key, readerJoinBindSuccess, colon, if_neg colonOK, first, child,
+    comma, if_neg notClose, if_pos tag, following, tail, readerJoinBindRefuse]
+
+theorem wireObjectRefuses (f d n a : Nat) (z : Bytes) (cur : Look)
+    (s : Site) (i : Nat) (room : n ≠ 200000) (depth : d ≠ 32)
+    (first : next ⟨a + 1, z⟩ = .success cur)
+    (nonempty : cur.token.kind ≠ .closeBrace)
+    (body : wireMembers f (d + 1) (n + 1) [] cur = .refuse s i) :
+    wireValue (f + 1) d n (tokenLook ⟨.openBrace, [123], a⟩ z) = .refuse s i := by
+  have opener : wireToken (tokenLook ⟨.openBrace, [123], a⟩ z) =
+      .success (tokenLook ⟨.openBrace, [123], a⟩ z) := rfl
+  rewrite [wireValue, opener, readerJoinBindSuccess]
+  simp only [if_neg room, tokenLook, Tok.stop, List.length_cons, List.length_nil,
+    if_neg depth, first, readerJoinBindSuccess, if_neg nonempty, body]
+
+theorem coreMemberInsertRefuses (f l : Nat) (es : List (Bytes × J))
+    (ac : Bool) (cur col x sep : Look) (k : Bytes) (v : J) (p : P)
+    (s : Site) (i : Nat) (str : cur.token.kind = .str)
+    (colon : next cur.after = .success col) (key : coreRead cur.token.raw = some k)
+    (first : next col.after = .success x) (kind : col.token.kind = .colon)
+    (child : coreValue f l x = .success (v, p, sep))
+    (bad : coreInsert k v es sep.token.start = .refuse s i) :
+    coreMembers (f + 1) l es ac cur = .refuse s i := by
+  have notClose : cur.token.kind ≠ .closeBrace := by
+    rw [str]
+    decide
+  have stringKey : ¬ cur.token.kind ≠ .str := fun wrong => wrong str
+  have colonOK : ¬ col.token.kind ≠ .colon := fun wrong => wrong kind
+  rewrite [coreMembers]
+  simp only [if_neg notClose, if_neg stringKey, colon, readerJoinBindSuccess,
+    key, first, if_neg colonOK, child, bad, readerJoinBindRefuse]
+
+theorem coreMoreRefuses (f l : Nat) (es : List (Bytes × J))
+    (ac : Bool) (cur col x sep y : Look) (k : Bytes) (v : J)
+    (d peak : Nat) (ev : List EntryEvent) (ins : List (Bytes × J))
+    (s : Site) (i : Nat) (str : cur.token.kind = .str)
+    (colon : next cur.after = .success col) (key : coreRead cur.token.raw = some k)
+    (first : next col.after = .success x) (kind : col.token.kind = .colon)
+    (child : coreValue f l x = .success (v, ⟨d, peak, ev⟩, sep))
+    (insert : coreInsert k v es sep.token.start = .success ins)
+    (tag : sep.token.kind = .comma) (following : next sep.after = .success y)
+    (tail : coreMembers f d ins true y = .refuse s i) :
+    coreMembers (f + 1) l es ac cur = .refuse s i := by
+  have notClose : cur.token.kind ≠ .closeBrace := by
+    rw [str]
+    decide
+  have stringKey : ¬ cur.token.kind ≠ .str := fun wrong => wrong str
+  have colonOK : ¬ col.token.kind ≠ .colon := fun wrong => wrong kind
+  rewrite [coreMembers]
+  simp only [if_neg notClose, if_neg stringKey, colon, readerJoinBindSuccess,
+    key, first, if_neg colonOK, child, insert, if_pos tag, following, tail,
+    readerJoinBindRefuse]
+
+theorem coreObjectRefuses (f d a : Nat) (z : Bytes) (cur : Look)
+    (s : Site) (i : Nat) (depth : d < 128)
+    (first : next ⟨a + 1, z⟩ = .success cur)
+    (body : coreMembers f (d + 1) [] false cur = .refuse s i) :
+    coreValue (f + 1) d (tokenLook ⟨.openBrace, [123], a⟩ z) = .refuse s i := by
+  have within : ¬ d + 1 > 128 := by omega
+  rewrite [coreValue]
+  simp only [tokenLook, Tok.stop, List.length_cons, List.length_nil, first,
+    readerJoinBindSuccess, if_neg within, body, readerJoinBindRefuse]
+
 -- The prefix uses the same witnesses as the accepted occurrence and
 -- decimal theorems. Both passes obtain the opening brace at byte zero.
 theorem savedObjectPrefix {u : Inputs V} {v : View V}
