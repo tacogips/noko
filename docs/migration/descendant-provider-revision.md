@@ -35,21 +35,36 @@ F is the published integration revision on
 `integration/bounded-query-result-20270101`. Never resolve a moving tip
 as the input. Publication does not establish a merge to main.
 
-## Separating the two provider deltas
+## Provider trees and overlapping deltas
+
+The supplied `.riela/incoming/gchain120b.log` records the following
+provider trees. Its `gchain120-trees.json` manifest has SHA-256
+`60ba2925c90cb26a587968e89324ab39e0c59a8d5bc68541af2812f54cfbb541`.
+The last column tracks the sole overlap, `graphql/implementation.md`
+(mode 100644 throughout).
+
+| Revision | Tree | Paths | Document blob |
+| --- | --- | ---: | --- |
+| O | `2aa5e3522f851565750365e0e80df27432345e8c` | 81 | `e3fffb2c088f4b5626aaa7617df30e56cd7f85aa` |
+| B | `77da3d11ef35f5eea8e562086ddf8122576ae9ea` | 83 | `3ee33c6f9f0f700ffa84ec08eeaac08266920756` |
+| E | `5af2ff11f892526b5c12bfece335acbacd91e4c0` | 84 | `5849bf9c06dc87540f33630f02bdfd7d6320f75e` |
+| F | `934506980132c7666b8f58d88a66af352e7a1d99` | 89 | `5849bf9c06dc87540f33630f02bdfd7d6320f75e` |
+
+The three supplied diffs show 34 paths on O→B (two additions),
+five on B→E (one addition) and five on E→F (all additions).
+B→F therefore changes ten paths, six added. Only the document above
+changes on both O→B and B→F. Its final blob differs from O, so O→F
+contains 34 + 10 − 1 = 43 distinct paths, including eight additions.
 
 The supplied full-index O→F provider-delta.diff has SHA-256
 `bda5cbfc22f92aca5bff074d3aebabf2094d1eb7f55bac0dde4dcc23984cd589`.
-It has 43 paths including eight additions. The B→F provider-from-main.stat
-has SHA-256 `8ee4f93ff9433cb02ed78794578491d92d5a118832329f31404ba62390ffeebc`.
-The ten B→F paths are disjoint from the 33 O→B paths. The independent
-review-provider-combined-boundaries.json covers O, B and F and approves
-F with no P0/P1 findings. Its SHA-256 is
+The B→F provider-from-main.stat has SHA-256
+`8ee4f93ff9433cb02ed78794578491d92d5a118832329f31404ba62390ffeebc`.
+The independent review-provider-combined-boundaries.json covers O, B
+and F and approves F with no P0/P1 findings. Its SHA-256 is
 `6587ba5153f524f6f27ad4f6af4fc6354e53bd4c4bde244739e621b4ee53fc05`.
-I compared the supplied old and integrated graphql trees and the available
-blob identities against the patch. The proposed E graphql tree differs
-from F only by the five added test files below.
 
-**O→B.** The nested 160000 input at
+**O→B (`gchain120-old-base.diff`).** The nested 160000 input at
 `vendor/odin-graphql/vendor/raven` changes from
 `fbc2ff1d6ed7b239a770a9d003f6f9ade0c85839` to
 `9fb5bc05a5e8e5299daec843e15e59b1f72c0258`. B→F retains that pin.
@@ -58,11 +73,14 @@ Noko's separate vendor/raven already has the latter ID throughout.
 The nested change travels inside F. No eleventh Noko gitlink or change
 to the top-level Raven bootstrap, input list or authority follows.
 
-The other 32 paths in this leg are the seven skill/helper files,
+The other 33 paths in this leg are the seven skill/helper files,
 .gitignore, five graphql-server prompts, AGENTS.md, README.md, the
 ravendone migration document, mise.toml, raven.json and these graphql
-inputs. The four O→B graphql documents are design.md, json-object.md,
-list-origin.md and tests.md. The ten remaining files are proofs/Budget.lean
+inputs. The migration document and raven.json are the two additions.
+The five O→B graphql documents are design.md, implementation.md,
+json-object.md, list-origin.md and tests.md. In implementation.md only
+the F8 note changes, generalizing the coordinator's formal verification
+assignment. The ten remaining files are proofs/Budget.lean
 (binding comment), specs/{admission,http_dispatch,json_object,list_origin}.qnt
 (named inputs and witnesses), replay/{http_dispatch,single}/main.odin
 (multiple traces and the object fixture), verify.py and verify_lean/
@@ -71,14 +89,17 @@ with preserved ABI). Preserve the migrated runner, altered-trace controls,
 generated bindings and differential oracle. No engine, internal, transport,
 example or external test source changes in this leg.
 
-**B→F.** Under graphql, coerce.odin, execute.odin and mount.odin change
-in place, implementation.md changes and root-result-depth.md is added.
-Under graphql/tests the additions are bounded_response_adapter_test.odin,
+**B→E (`gchain120-base-impl.diff`).** Under graphql, coerce.odin,
+execute.odin and mount.odin change in place. implementation.md documents
+the result-depth API and retains B's F8 edit. root-result-depth.md is added.
+
+**E→F (`gchain120-impl-final.diff`).** The only changes are additions
+under graphql/tests, namely bounded_response_adapter_test.odin,
 bounded_response_ownership_test.odin, result_depth_admission_test.odin,
-result_depth_output_test.odin and result_depth_test.odin. The stat totals
+result_depth_output_test.odin and result_depth_test.odin. The B→F stat totals
 1,905 insertions and 16 deletions. Preserve the final repaired fixtures,
 including the typed body and Darwin reader. No prior test, transport,
-verification input or nested pin changes on this leg.
+verification input or nested pin changes from B to F.
 
 | Runtime file | O and B blob | E and F blob |
 | --- | --- | --- |
@@ -202,8 +223,14 @@ close gates. Preserve prior failures. No Noko execution verdict here.
 1. Before trusting candidate code, independent custody must bind the
    published ref to F and reproduce full provider trees and ancestry
    O→B→E→F including modes, nested pins and unchanged paths. The local
-   extracts and stat cannot authenticate Git ancestry. Match the review,
-   exact logs, tools, inputs and exits, including five models at steps
+   diffs, manifest and stat cannot authenticate Git ancestry. The chain
+   log ends in `PASS` without a numeric exit and grants no gate credit.
+   Authenticate the existing provider-root symlink `lean-odin` at all four
+   revisions by exact path, mode 120000 and blob
+   `f9fc3115e1ec72f7a49f152f37c1df4e11db81a7`. Compare the link bytes
+   without following it. Reject any new, moved, replaced or retargeted link.
+   Match the review, exact logs, tools, inputs and exits, including
+   five models at steps
    12/8/3/7/5 in raven.json order, all invariants, witnesses and replays,
    four proofs, bindings, nine tamper controls, differential, allocation
    and adapter cases. Keep unproven obligations open.
@@ -212,8 +239,9 @@ close gates. Preserve prior failures. No Noko execution verdict here.
    helpers. Compare complete trees, index and physical inputs including
    sparse paths. Record modes, IDs, lengths and hashes. Require the exact
    projection above after removing only the design addition, then invert
-   to the exact parent. Reject split updates, stale E, extra pins, links,
-   missing files and ambiguous substitutions. Repeat after execution
+   to the exact parent. Reject split updates, stale E, extra pins,
+   unauthorized links, missing files and ambiguous substitutions.
+   Repeat after execution
    against the same checked commit. Drift requires separate review.
 3. Coordinator retains full browser-launch controls, installed checks,
    compiler closures on both architectures, package and importer gates,
@@ -236,5 +264,5 @@ No new state machine or exact algorithm arises from this binding.
 Only a genuinely new machine requires an additional reviewed Quint
 invariant, simulation, model check and production replay, or a new exact
 algorithm a reviewed Lean theorem, proof and controls. Preserve existing
-obligations in either case. This design used read-only input inspection
-and inline byte calculations only.
+obligations in either case. This amendment used read-only inspection of
+the supplied evidence. No adoption or verification was performed.
