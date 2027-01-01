@@ -9,7 +9,6 @@ import "core:net"
 import "core:os"
 import "core:strings"
 import "core:sync"
-import "core:sys/darwin"
 import "core:sys/posix"
 import "core:testing"
 import "core:thread"
@@ -27,6 +26,7 @@ import wa "../../webauth"
 import wd "../../webdevice"
 import devices "../../webdevice/local"
 import screenprofiles "../profiles"
+import "../../../tests/native_completion/testbirth"
 import auth "../../../tests/web_auth_accounts/authenticator"
 
 @(private)
@@ -217,10 +217,8 @@ connection_test_unchanged_index :: proc(t: ^testing.T, profile: string, old: []u
 
 @(private)
 connection_test_submit :: proc(t: ^testing.T, home, profile: string, target: ^sc.Result, launch: ^Connection_Test_Peer) -> bool {
-	pid := posix.getpid()
-	info: darwin.proc_bsdinfo
-	size := darwin.proc_pidinfo(pid, .BSDINFO, 0, &info, size_of(info))
-	if !testing.expect(t, size == size_of(info) && info.pbi_start_tvsec != 0) {return false}
+	birth, observed := testbirth.current()
+	if !testing.expect(t, observed && birth.sec != 0) {return false}
 	binding := &target.entries[0]
 	env := [?]string{fmt.tprintf("HOME=%s", home), fmt.tprintf("TMPDIR=%s", home)}
 	args := [?]string{CONNECTION_TEST_NOKO, "run", "demo", "--profile-dir", profile, "--selected", "--submit-stdin"}
@@ -232,7 +230,7 @@ connection_test_submit :: proc(t: ^testing.T, home, profile: string, target: ^sc
 		defer mem.zero_explicit(&buf, size_of(buf))
 		local := binding.instance
 		lines := fmt.bprintf(buf[:], "execute-v1 demo http://127.0.0.1:%d/graphql %d %d %d 7\nsaved %s %d http://127.0.0.1:%d/graphql %s %d %d\n%s\n",
-			launch.port, pid, info.pbi_start_tvsec, info.pbi_start_tvusec, sc.name_text_native(&binding.name),
+			launch.port, birth.pid, birth.sec, birth.usec, sc.name_text_native(&binding.name),
 			rev, binding.port, string(local[:]), binding.generation, binding.run, TEST_LAUNCH_TOKEN)
 		read_end, write_end, pipe_err := os.pipe()
 		if !testing.expect(t, pipe_err == nil) {return false}
