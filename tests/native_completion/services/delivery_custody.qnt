@@ -1192,7 +1192,8 @@ module delivery_custody {
         "stray", "onwardAttempt", "receiveObject").contains(k._3)) 2
     else if (Set("spawnCount", "reapCount", "childState", "waited", "kernelStatus", "status",
       "waitDebt", "drainDebt", "groupBirth", "drained", "stopSent").contains(k._3)) 3
-    else if (Set("ioObserved", "sendCount", "receiveCount", "stream", "streamSource", "fullWrite", "ready", "readProgress",
+    else if (k._3 == "ioObserved") 8
+    else if (Set("sendCount", "receiveCount", "stream", "streamSource", "fullWrite", "ready", "readProgress",
       "readShape", "receiveSource", "eof", "frameGate", "streamAccepted", "decoded", "decodedSource", "readerReleased",
       "pending").contains(k._3)) 4
     else if (Set("cut", "route", "entry60", "entry61", "setup", "transferDebt").contains(k._3)) 1
