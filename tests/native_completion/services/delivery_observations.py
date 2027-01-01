@@ -4,9 +4,10 @@ The caller brackets each read with its run, executable and input custody
 checks. No returned pin may enter a native argv until its row is validated.
 """
 
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack
 from dataclasses import dataclass
 import fcntl
+from functools import wraps
 from hashlib import sha256
 from importlib.util import module_from_spec, spec_from_file_location
 import json
@@ -332,6 +333,7 @@ class _Readback:
     """One workspace-lock interval. All objects stay open until final rechecks."""
 
     def __init__(self, stack, workspace_fd, prior):
+        _require(_uint(workspace_fd, 0, 2**31 - 1), "invalid workspace descriptor")
         self.stack = stack
         self.deadline = monotonic() + 180
         self.owner = workspace_fd
@@ -397,21 +399,23 @@ class _Readback:
         _require(monotonic() < self.deadline, "workspace observation timed out")
 
 
-@contextmanager
-def _readback(workspace_fd, prior=None):
-    _require(_uint(workspace_fd, 0, 2**31 - 1), "invalid workspace descriptor")
-    try:
-        with ExitStack() as stack:
-            yield _Readback(stack, workspace_fd, prior)
-    except Refused:
-        raise
-    except (OSError, ValueError, OverflowError, struct.error):
-        pass
-    else:
-        return
-    # Raise outside the exception handler so OS diagnostics stay out of the
-    # refusal. ExitStack has already attempted each close, including the lock.
-    raise Refused("workspace observation failed")
+def _read_boundary(read):
+    @wraps(read)
+    def guarded(*args, **kwargs):
+        try:
+            try:
+                return read(*args, **kwargs)
+            except Refused:
+                raise
+            except (OSError, ValueError, OverflowError, struct.error):
+                raise Refused("workspace observation failed") from None
+        except Refused as refusal:
+            # Cleanup has finished. Clear implicit context before the bare
+            # re-raise, including when the caller already handles an error.
+            refusal.__context__ = None
+            raise
+
+    return guarded
 
 
 def _read(fd, size, limit, tick):
@@ -445,23 +449,28 @@ def _record(readback, leaf, name, limit):
                        readback.nodes[(leaf, name)].identity, _read(fd, size, limit, readback.tick))
 
 
+@_read_boundary
 def workspace_start(workspace_fd: int, *, icon_digest: bytes) -> _Workspace:
     """Measure the reviewed fixture icon in an otherwise empty workspace."""
     _require(_nonzero(icon_digest, 32), "invalid reviewed icon digest")
-    with _readback(workspace_fd) as readback:
+    with ExitStack() as stack:
+        readback = _Readback(stack, workspace_fd, None)
         fd, size = readback.open((_ICON,), _PRIVATE_FILE)
         icon = _file_member(fd, size, (_ICON, 4, 0, 0o600), readback.tick)
         _require(icon.digest == icon_digest, "reviewed icon mismatch")
         return readback.finish((icon.length, icon.digest))
 
 
+@_read_boundary
 def recheck(workspace_fd: int, previous: _Workspace) -> None:
     """Check the same stable named objects and inventories before or after inspect."""
     _require(type(previous) is _Workspace, "invalid workspace observation")
-    with _readback(workspace_fd, previous) as readback:
+    with ExitStack() as stack:
+        readback = _Readback(stack, workspace_fd, previous)
         readback.finish(previous.icon)
 
 
+@_read_boundary
 def observe_build(workspace_fd: int, previous: _Workspace, *, version: str,
                   floor: int, number: int, inputs: BuildInputs) -> _Build:
     """Read the unique new build and check all record bytes before returning."""
@@ -469,7 +478,8 @@ def observe_build(workspace_fd: int, previous: _Workspace, *, version: str,
     _require(type(previous) is _Workspace, "invalid workspace observation")
     _require(sum(len(node.path) == 1 for node in previous.nodes) == 2 * number - 1,
              "unexpected build publication order")
-    with _readback(workspace_fd, previous) as readback:
+    with ExitStack() as stack:
+        readback = _Readback(stack, workspace_fd, previous)
         leaf = readback.added_box(b"build")
         readback.open((leaf,), _PRIVATE_DIR)
         publication = _record(readback, leaf, b"build.record", _BUILD_LIMIT)
@@ -497,6 +507,7 @@ def _plist(raw, version, number):
              and info.get("NSHighResolutionCapable") is True, "stage plist mismatch")
 
 
+@_read_boundary
 def observe_stage(workspace_fd: int, build: _Build, *, version: str,
                   floor: int, number: int) -> _Stage:
     """Check the unique new bundle against the held workspace and build."""
@@ -504,7 +515,8 @@ def observe_stage(workspace_fd: int, build: _Build, *, version: str,
     _require(type(build) is _Build, "invalid build observation")
     _require(sum(len(node.path) == 1 for node in build.workspace.nodes) == 2 * number,
              "unexpected stage publication order")
-    with _readback(workspace_fd, build.workspace) as readback:
+    with ExitStack() as stack:
+        readback = _Readback(stack, workspace_fd, build.workspace)
         leaf = readback.added_box(b"stage")
         readback.open((leaf,), _PRIVATE_DIR)
         publication = _record(readback, leaf, b"bundle.record", MAX_RECORD)

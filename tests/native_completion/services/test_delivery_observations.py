@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack
 from dataclasses import replace
+import errno
 import fcntl
 from hashlib import sha256
 import json
@@ -13,6 +14,7 @@ import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "odin/cmd/noko-desktop-delivery"))
 import delivery_observations as obs
@@ -273,6 +275,67 @@ class PublicationTests(unittest.TestCase):
                 obs.recheck(self.fd, self.before)
             self.assertIsNone(caught.exception.__context__)
         obs.recheck(self.fd, self.before)
+        self.assertIsNone(obs.recheck(self.fd, self.before))
+
+    def test_public_reads_close_owned_descriptors_on_read_failure(self):
+        self.build(1)
+        build = self.observe_build()
+        self.stage(build, 1)
+        open_node = obs.darwin.open_node
+        for boundary, read in (
+            ("workspace_start", lambda: obs.workspace_start(self.fd, icon_digest=sha256(ICON).digest())),
+            ("recheck", lambda: obs.recheck(self.fd, self.before)),
+            ("observe_build", self.observe_build),
+            ("observe_stage", lambda: obs.observe_stage(self.fd, build, **fixture_args(1))),
+        ):
+            with self.subTest(boundary=boundary):
+                owned = []
+
+                def fail_after_open(stack, parent, leaf, mode, device):
+                    fd, _ = open_node(stack, parent, leaf, mode, device)
+                    owned.extend((parent, fd))
+                    raise ValueError("SENSITIVE-READ-SENTINEL")
+
+                with patch.object(obs.darwin, "open_node", side_effect=fail_after_open):
+                    with self.assertRaises(obs.Refused) as caught:
+                        read()
+                self.assertEqual(str(caught.exception), "workspace observation failed")
+                self.assertIsNone(caught.exception.__context__)
+                self.assertIsNone(caught.exception.__cause__)
+                self.assertEqual(len(owned), 2)
+                for fd in owned:
+                    with self.assertRaises(OSError) as closed:
+                        os.fstat(fd)
+                    self.assertEqual(closed.exception.errno, errno.EBADF)
+                os.fstat(self.fd)
+
+    def test_cleanup_failure_releases_lock_and_drops_caller_context(self):
+        open_node = obs.darwin.open_node
+        close = os.close
+        icon_fd = None
+
+        def track_icon(*args):
+            nonlocal icon_fd
+            icon_fd, held = open_node(*args)
+            return icon_fd, held
+
+        def close_with_failure(fd):
+            close(fd)
+            if fd == icon_fd:
+                raise OSError(errno.EIO, "SENSITIVE-CLOSE-SENTINEL")
+
+        with (
+            patch.object(obs.darwin, "open_node", side_effect=track_icon),
+            patch.object(obs.os, "close", side_effect=close_with_failure),
+        ):
+            try:
+                raise ValueError("SENSITIVE-CALLER-SENTINEL")
+            except ValueError:
+                with self.assertRaises(obs.Refused) as caught:
+                    obs.workspace_start(self.fd, icon_digest=sha256(ICON).digest())
+        self.assertEqual(str(caught.exception), "workspace observation failed")
+        self.assertIsNone(caught.exception.__context__)
+        self.assertIsNone(caught.exception.__cause__)
         self.assertIsNone(obs.recheck(self.fd, self.before))
 
 
