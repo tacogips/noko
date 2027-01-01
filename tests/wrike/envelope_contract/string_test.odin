@@ -101,8 +101,9 @@ token_expect_array :: proc(t: ^testing.T, label, quoted, decoded: string, paddin
 	spaces :: "       "
 	ending :: ",0]"
 	source: [len(spaces) + 1 + len(token_ascii_quoted) + len(ending)]u8
+	spaces_view := spaces
 	assert(0 <= padding && padding <= len(spaces) && len(quoted) <= len(token_ascii_quoted))
-	copy(source[:padding], spaces[:padding])
+	copy(source[:padding], spaces_view[:padding])
 	source[padding] = '['
 	first := padding + 1
 	after := first + len(quoted)
@@ -159,12 +160,13 @@ token_plain_run_boundaries :: proc(t: ^testing.T) {
 	plain :: "a,{}:[]/b12345678"
 	#assert(len(plain) == 17)
 	quoted: [2+len(plain)]u8
+	plain_view := plain
 	quoted[0] = '"'
 	for padding in 0..<8 {
 		for run in token_run_lengths {
-			copy(quoted[1:1+run], plain[:run])
+			copy(quoted[1:1+run], plain_view[:run])
 			quoted[1+run] = '"'
-			token_expect_array(t, "plain stop at quote", string(quoted[:2+run]), plain[:run], padding)
+			token_expect_array(t, "plain stop at quote", string(quoted[:2+run]), plain_view[:run], padding)
 		}
 	}
 }
@@ -176,20 +178,22 @@ token_escape_run_boundaries :: proc(t: ^testing.T) {
 	escape :: `\"\/\u0041` + "\xc3\xa9"
 	decoded_escape :: "\"/A\xc3\xa9"
 	#assert(len(head) == 17 && len(tail) == 17)
+	head_view := head
+	tail_view := tail
 	for padding in 0..<8 {
 		for prefix_len in token_run_lengths {
 			for tail_len in token_run_lengths {
 				quoted: [2+len(head)+len(escape)+len(tail)]u8
 				quoted[0] = '"'
-				n := 1 + copy(quoted[1:], head[:prefix_len])
+				n := 1 + copy(quoted[1:], head_view[:prefix_len])
 				n += copy(quoted[n:], escape)
-				n += copy(quoted[n:], tail[:tail_len])
+				n += copy(quoted[n:], tail_view[:tail_len])
 				quoted[n] = '"'
 
 				decoded: [len(head)+len(decoded_escape)+len(tail)]u8
-				m := copy(decoded[:], head[:prefix_len])
+				m := copy(decoded[:], head_view[:prefix_len])
 				m += copy(decoded[m:], decoded_escape)
-				m += copy(decoded[m:], tail[:tail_len])
+				m += copy(decoded[m:], tail_view[:tail_len])
 				token_expect_array(t, "adjacent escapes and plain tail",
 					string(quoted[:n+1]), string(decoded[:m]), padding)
 			}
