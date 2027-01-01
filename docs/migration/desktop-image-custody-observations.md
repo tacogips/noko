@@ -27,3 +27,15 @@ See `qs120-verify`, `qv129`, `qcmp122`, `qeq121`, `quagg121` and
 `qdis120` in the local logs. The review covers the module split and
 this evidence. Production correspondence, evidence transfer, replay,
 negative controls and full integration remain separate obligations.
+
+## Offline parent pipe preparation
+
+At `6fc405c9e` the parent can reserve a private nonblocking pipe for either
+return edge, build its descriptor inheritance list and close the descriptors
+it acquired. All 15 offline parent tests passed on Darwin with the project
+Python. They exercise collisions, refusal on uncertain state, isolation
+between owners and cleanup on failed preparation. The independent review
+found no P0 or P1 within this scope. See the local `qpu130` log.
+
+Child adoption, frame transfer, controlled replay and the separate
+foreground rehearsal are still open. This result grants no delivery credit.
