@@ -17,6 +17,7 @@ import formal
 import formal_evidence as evidence
 
 ROOT = Path(__file__).resolve().parents[2]
+MODE_CASES = json.loads(Path(__file__).with_name("formal_mode_cases.json").read_text())
 PROOF = "odin/connectors/googledocs/proofs/Upload.lean"
 THEOREMS = ("done_is_whole", "again_in_order", "again_counts", "parts_bounded", "no_gap")
 REASON = "Preserve Google Docs write_check proofs PROCESS_LIMIT for upload vector evaluation"
@@ -235,7 +236,11 @@ class DocsEvaluation(unittest.TestCase):
                 self.passed(self.dispatch())
                 self.refused(self.dispatch("--reuse-only"), b"no verified evidence")
                 self.passed(self.dispatch())
-        for env in ({"ODIN_CHECK_RELEASE": "speed"}, {"RAVEN_VERIFY_FRESH": "maybe"}):
+        invalid_modes = [value for value, expected in MODE_CASES["expectations"] if expected is None]
+        self.assertTrue(invalid_modes, "formal mode fixture must include an invalid release value")
+        invalid_environments = [{"ODIN_CHECK_RELEASE": value} for value in invalid_modes]
+        invalid_environments.append({"RAVEN_VERIFY_FRESH": "maybe"})
+        for env in invalid_environments:
             with self.subTest(env=env), patch.dict(self.env, env):
                 self.refused(self.dispatch(), b"invalid formal freshness or Odin check mode")
         self.assertEqual(len(self.events()), 10)
