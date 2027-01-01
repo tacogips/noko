@@ -164,8 +164,13 @@ provider_refresh :: proc(user: rawptr, grant: ^auth.Grant, result: ^auth.Refresh
 	defer transport.client_close(&client)
 	reply, failure := provider_get(p, &client, path, string(data[:b.used]))
 	defer transport.response_destroy(&reply)
-	if failure.code != .None || reply.status != 200 {
+	if failure.code != .None {
 		return .Failed if failure.delivery == .Not_Sent else .Rejected
+	}
+	switch reply.status {
+	case 401: return .Rejected
+	case 200:
+	case: return .Failed
 	}
 	// This scratch owns decoded token bytes and is wiped even on invalid JSON.
 	scratch, alloc_err := make([]u8, 512 * 1024)
