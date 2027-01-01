@@ -1754,3 +1754,20 @@ in this change.
 
 These results cover the stored run fix. The remaining importer tests,
 formal gates, combined desktop journey and final suite remain open.
+
+## Desktop and Emaki integration, 2027-01-01
+
+On 9eacf33fd the prepared ordinary CLI and storage pair passed the five
+offline control suites (35, 20, 4, 8 and 2 cases). The desktop launcher
+closed with status zero. All 32 status entries including the final desktop
+result reported zero. This covers simulated local peers, job refusals,
+instance recovery, topic details and local operations. The separate
+delivery custody and installation checks remain open.
+
+At c8588fd96 the Emaki pin advances from 533cc991 to 0d4f3127, including
+the published Odin scroll changes at f8a9924a. Its Gekko pin stays at
+13ea0182. The launch inventory and its digest changed with the gitlink.
+The inventory, task wiring, 14 static source graphs across Darwin arm64
+and amd64, eight browser gate controls and the application type check
+passed. Independent review found no P0 or P1. The desktop result above
+predates this pin. No amd64 execution or complete-suite result is claimed.
