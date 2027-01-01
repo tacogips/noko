@@ -163,3 +163,50 @@ the whole module. If Fixtures, Readers, Variables or Document changes,
 these rows remain evidence only for this revision. Complete module
 checks, generated names, types and dependencies, negative controls,
 replays and integration remain open.
+
+## Seven Controls selections on 2027-01-02
+
+Each row is one isolated run on a selection from
+`WrikeFixtureControls.lean` at `b75cfc7d22876bd159df08085200aac8eb344656`
+with a 180-second limit. Raw, process and final exits were all zero.
+Peak bytes cover the entire process group.
+
+| Selection | Log | Source theorems | Source definitions | Audited theorems | Audited declarations | Seconds | Peak bytes |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| keyCount | `wcd240a.log` | 3 | 1 | 4 | 5 | 63.68 | 1258218304 |
+| seededBudgets | `wcd240b.log` | 11 | 0 | 11 | 11 | 64.51 | 1262658368 |
+| sourceGuards | `wcd240c.log` | 31 | 0 | 31 | 32 | 67.77 | 1262691160 |
+| endAndScalar | `wcd240d.log` | 56 | 0 | 63 | 68 | 63.34 | 1262707544 |
+| distinctEscaped | `wcd240e.log` | 45 | 0 | 45 | 46 | 63.92 | 1258283864 |
+| localKey | `wcd240f.log` | 40 | 0 | 40 | 41 | 59.84 | 1262658392 |
+| reversedDistinct | `wcd240g.log` | 44 | 0 | 44 | 45 | 64.59 | 1262822184 |
+
+Each row below identifies the run, evidence key, SHA-256 of the exact
+selection and SHA-256 of the raw Raven log.
+
+```text
+wcd240a 263bd76974bd734a47f7be0bf53f03c638cc1b9d1f2650d75eec5b7cb9a03069 eab12525d4dd5c7d641b6b1319feb1183ce56962e50b4dd56a0fa2908acd93f3 8cbe6806ef271ff3dc46397b418e61d69b116b77a2f8c63848c8b85d89e5b4f3
+wcd240b 7df61588c92a79519e8fa6b8f0bc52dacc95dd9dc59b4af9198f3e6439e5fd37 c1b6a10cd1b47081f2acf699010bd7d0d00428f0d740cd2b014735b00b9dba9b 580642dad47c932d7b6d6c2249b79e5228037006e2c801c9ed278fa14147040e
+wcd240c 7a3556569e0eefb90f30a3e7130112a206b1d9c99d9928fa65b04ae4ac8a8a99 c35947111df75f0817e9d6b61c89f8433bfdc500322fba757b1d268b45af7d0f 3f2c7b66fc7bb177f3902d08c2a34e93579fa9bb55d3eda983f49e8bd2652cbb
+wcd240d ef11751a944f201ec9dc7e4b3803cc0a508ee2c7c5cbf9421b13859ab3c78640 9ee32418e8b61e47ada85ee007cab0266e38f4ae14014b9a54e21d023fc065d1 606777045cddea9be091e5e662f8ed8f2ee312158e47376adc0cd922f3a792e5
+wcd240e 41796b7e7d7751b67b0d75cac5e485633c7335b945f133610bde11a78865a2c0 0ad4d25647f26e3f4ff8c1e151ad9e39e2a3289ffd0787e1d153335a372648b3 a8fb234cee9f263dcef0853073ad3166b62a740318c69df305eb6fa0348f7be1
+wcd240f 16eb95fad27c3413e0818c7e631362fbf8e91cebcd8940957415aa8f3295bb6a 3e05f2dfa9f56ea44d1a8138451f5977b49176837bd4aadb8cd965b986dcee19 8c0c6278c9b01bbc424417f656d3882433ea87a4fca9b7fda98b819c02c1ecb7
+wcd240g 42c6e0662dbc0809e6586bb2b59e6e2dc1b97a9964f1ae499fab806ab9b1c806 005a0e2aef0aca16e9d266f5794e5cc98414674d7af57f78f01f2bdd2bf13468 03467b507b5c7db9689093ced9a71abaeb9fa7d6fb7091b937c05c47ae603d54
+```
+
+The seven inputs have 230 source theorems and one source definition.
+The audits report 238 theorems in 248 declarations. The net differences
+are one theorem for keyCount, seven theorems and five other declarations
+for endAndScalar, and one other declaration each for sourceGuards,
+distinctEscaped, localKey and reversedDistinct. The logs give counts.
+The names and dependencies remain open. These differences are separate
+from those in the Front selections above.
+
+With the five earlier structural pairs, these selections cover 291 of
+470 source declarations by name against the current Readers. The other
+179 have only historical passes for repeated, escaped duplicate and
+width selections. The ledger still includes six failures and four
+searches with no verdict. This record closes no proof or replay gate.
+Changing a covered part of Controls, Readers, Variables or Document makes
+the affected observation historical. The complete module checks remain
+required.
