@@ -119,3 +119,33 @@ existing localweb tests in each test closure and no additional local
 package. The separate production check excludes tests under odin
 (`btestdep86.log`, `bdeprecheck86.log`). This adds no ceremony, browser
 or selector verdict and resolves no binding or web timeout.
+
+## Destination field correction on 2027-01-01
+
+At `2588063fd` the passive field observer compares the literal five
+bytes `empty` from [Fetch Metadata §2.1](https://www.w3.org/TR/fetch-metadata/#sec-fetch-dest-header).
+A zero-byte field value is wrong, an omitted field is absent and a
+repeated field is duplicate. Only the wire parser removes outer space
+and horizontal tab. No live handler uses these observations.
+
+The [regression](fetch-destination.md) first reproduced three field
+failures at `fa97a52d7` and six discrepancies through the real parser at
+`5b610f06c` (`bdred88.log`, `bdwireold88.log`). The same tests passed
+after changing one literal. All eight compiling one-site changes failed
+at the specified first probe and field (`bdmut88a.log`). The wire test
+covers fourteen valid heads and a rejected malformed name.
+
+Localweb, line, fields, authority, head_inputs and webhost passed 62
+tests in each of the ordinary, address and thread runs
+(`bdgreen88.log`, `bdsan88a.log`, `bdsan88t.log`). Webconfig,
+serviceclient, account replay, webdispatch and webcli passed another
+50 tests (`bdimp88a.log`, `bdimp88b.log`). See `bddeps88.log`,
+`bdte88.log`, `safety88b.log`, `modes88b.log` and `bdval88.log`
+for production and actual test dependency checks, safety, modes
+and the independent review match. The pre-existing large Editor
+stack warning in webhost/bootstrap_test.odin remains.
+
+This covers only the observed field and wire examples. All outstanding
+joins, model verdicts, typed replay, full web and installed acceptance
+obligations in [the design](fetch-destination.md#acceptance-remains-open)
+remain open.
