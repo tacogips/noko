@@ -191,8 +191,8 @@ Inventory_Report_Issue :: struct {
 	entry, row: int,
 }
 
-// Only fixed labels reach the formatter. Future ingestion stages can extend
-// the vocabulary here without treating source strings as report text.
+// Only fixed labels from the request, manifest, retained readers and trace
+// decoder reach the formatter. Match metadata subfields as exact literals.
 @(private = "file")
 inventory_report_issue :: proc(issue: Issue) -> Inventory_Report_Issue {
 	if issue == {} {
@@ -203,7 +203,8 @@ inventory_report_issue :: proc(issue: Issue) -> Inventory_Report_Issue {
 		"Inventory_Pin", "Inventory_Order", "Manifest_Pin", "Manifest", "Manifest_Decode", "Manifest_Order",
 		"Trace_Pin", "Trace_Frame", "Trace_Envelope", "Trace_Output", "Trace_Row", "Trace_Link",
 		"Field_Fixture_Inventory", "Manifest_Parent", "Corpus_Parent", "Open_Manifest", "Read_Manifest",
-		"After_Manifest_Read", "Manifest_Before_Corpus", "Manifest_After_Corpus", "Close_Manifest",
+		"After_Manifest_Read", "Manifest_Before_Corpus", "Manifest_After_Corpus", "Manifest_Final",
+		"Corpus_Parent_Final", "Close_Manifest",
 		"Manifest_Release", "Close_Corpus_Parent", "Close_Manifest_Parent",
 		"Retained_Manifest", "Retained_Directory", "Retained_Inventory", "Retained_Open_Trace",
 		"Retained_Read_Trace", "Retained_After_Read", "Retained_Validate_Trace",
@@ -214,6 +215,10 @@ inventory_report_issue :: proc(issue: Issue) -> Inventory_Report_Issue {
 		"", "pin", "corpus", "revision", "matched", "key", "sha256", "count", "order", "order_bytes",
 		"depth", "manifest_bytes", "trace_bytes", "trace_rows", "limits", "rows", "line", "name",
 		"bytes", "entries", "states", "audit", "#meta", "vars",
+		"#meta.timestamp", "#meta.format", "#meta.status", "#meta.source", "#meta.format-description",
+		"#meta.description",
+		"command", "manifest", "directory", "fd", "identity", "stamp", "held", "named", "stamps",
+		"open", "fdopendir", "readdir", "stat", "inode", "closedir",
 	}
 	view := Inventory_Report_Issue{stage = "Unknown", field = "Unknown", scope = "none",
 		entry = max(-1, issue.entry), row = max(-1, issue.row), error = "Unknown"}

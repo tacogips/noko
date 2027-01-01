@@ -4,6 +4,7 @@
 package main
 
 import "core:encoding/json"
+import "core:fmt"
 import "core:mem"
 import "core:strings"
 import "core:sys/posix"
@@ -143,6 +144,104 @@ approval_inventory_report_failure_attribution :: proc(t: ^testing.T) {
 }
 
 @(test)
+approval_inventory_report_preserves_reader_vocabulary :: proc(t: ^testing.T) {
+	// The integration readers live outside this package revision. Exercise
+	// their fixed Issue vocabulary at the report boundary.
+	cases := [?]struct {
+		first, cleanup: Issue,
+		exit: json.Integer,
+		first_scope: string,
+	}{
+		{manifest_issue(.Invalid, "Arguments", "command", 0), {}, 2, "argument_after_program"},
+		{manifest_issue(.Unsupported, "Field_Fixture_Inventory", "command", 0), {}, 3, "argument_after_program"},
+		{manifest_issue(.Invalid, "Arguments", "manifest", 3), {}, 2, "argument_after_program"},
+		{manifest_issue(.Invalid, "Arguments", "directory", 4), {}, 2, "argument_after_program"},
+		{manifest_issue(.IO, "Manifest_Parent", "fd"), {}, 3, "none"},
+		{manifest_issue(.Identity, "Corpus_Parent", "identity"), {}, 2, "none"},
+		{manifest_issue(.Identity, "Manifest_Final", "held"), {}, 2, "none"},
+		{manifest_issue(.Identity, "Manifest_Final", "named"), manifest_issue(.IO, "Close_Manifest", "fd"), 3, "none"},
+		{manifest_issue(.Identity, "Corpus_Parent_Final", "stamp"), {}, 2, "none"},
+		{manifest_issue(.Allocation, "Retained_Inventory", "stamps"), {}, 3, "none"},
+		{manifest_issue(.Identity, "Retained_Inventory", "directory"), {}, 2, "none"},
+		{manifest_issue(.IO, "Retained_Open_Trace", "open", 2), {}, 3, "manifest_entry"},
+		{manifest_issue(.IO, "Retained_Inventory", "fdopendir"), manifest_issue(.IO, "Retained_Inventory", "fd"), 3, "none"},
+		{manifest_issue(.IO, "Retained_Final_Inventory", "readdir"), manifest_issue(.IO, "Retained_Final_Inventory", "closedir"), 3, "none"},
+		{manifest_issue(.IO, "Retained_Inventory", "stat", 2), {}, 3, "manifest_entry"},
+		{manifest_issue(.Identity, "Retained_Final_Inventory", "inode", 2), {}, 2, "manifest_entry"},
+	}
+	for test in cases {
+		wire: [4096]u8
+		report := read_inventory_report(t, nil, {first = test.first, cleanup = test.cleanup},
+			REPORT_TEST_REVISION, true, wire[:])
+		defer json.destroy_value(report, context.allocator)
+		root, ok := report.(json.Object)
+		if !testing.expect(t, ok) {
+			return
+		}
+		expect_inventory_report_refusal(t, root, test.exit)
+		expect_inventory_report_issue(t, root["first"].(json.Object), test.first, test.first_scope)
+		if test.cleanup != {} {
+			expect_inventory_report_issue(t, root["cleanup"].(json.Object), test.cleanup, "none")
+		}
+	}
+}
+
+@(test)
+approval_inventory_report_preserves_decoded_trace_metadata :: proc(t: ^testing.T) {
+	// The decoder checks metadata before decoding the framed row.
+	trace := `{"#meta":{"format":"ITF","status":"ok","source":"specs/desktopimageapproval.qnt",` +
+		`"format-description":"https://apalache-mc.org/docs/adr/015adr-trace.html",` +
+		`"description":"Created by Quint on Fri Jan 01 2027 06:48:09 GMT+0900 (Japan Standard Time)",` +
+		`"timestamp":1798753689994},"vars":["audit","cursor","edge"],"states":[{}]}`
+	cases := [?]struct {
+		field, from, to: string,
+		err: dd.Error,
+	}{
+		{"#meta.timestamp", "1798753689994", "1798753689993", .Bounds},
+		{"#meta.format", `"ITF"`, `"Q"`, .Invalid},
+		{"#meta.status", `"ok"`, `"fail"`, .Invalid},
+		{"#meta.source", `"specs/desktopimageapproval.qnt"`, `"/private/trace-source\",\"accepted\":true"`, .Invalid},
+		{"#meta.format-description", "adr-trace.html", "bad-trace.html", .Invalid},
+		{"#meta.description", "06:48:09", "6:48:09", .Bounds},
+	}
+	order: [APPROVAL_DIRECTED_COUNT]Expected
+	pin, pin_issue := inventory_pin(.Directed, order[:])
+	if !testing.expect_value(t, pin_issue.err, dd.Error.None) {
+		return
+	}
+	for test in cases {
+		at := strings.index(trace, test.from)
+		input: [1024]u8
+		if !testing.expect(t, at >= 0 && len(trace) - len(test.from) + len(test.to) < len(input)) {
+			continue
+		}
+		source := transmute([]u8)fmt.bprintf(input[:],
+			"%s%s%s", trace[:at], test.to, trace[at + len(test.from):])
+		entry := Entry{name = "test.itf.json", rows = 1, bytes = u64(len(source)), sha256 = dd.digest_bytes(source)}
+		rows: [1]Row
+		count, issue := decode_trace(source, entry, pin.limits, rows[:])
+		testing.expect_value(t, count, 0)
+		expected := Issue{test.err, "Trace_Envelope", test.field, -1, -1}
+		if !testing.expect_value(t, issue, expected) {
+			continue
+		}
+		// Attribute the decoder's Issue to its manifest entry as the walk does.
+		issue.entry = 0
+		expected.entry = 0
+		wire: [4096]u8
+		report := read_inventory_report(t, &pin, {first = issue}, REPORT_TEST_REVISION, true, wire[:])
+		defer json.destroy_value(report, context.allocator)
+		root, ok := report.(json.Object)
+		if !testing.expect(t, ok) {
+			return
+		}
+		expect_inventory_report_refusal(t, root, 2)
+		expect_inventory_report_issue(t, root["first"].(json.Object), expected, "manifest_entry")
+		testing.expect(t, !strings.contains(string(wire[:]), "/private"))
+	}
+}
+
+@(test)
 approval_inventory_report_refuses_unbound_matches :: proc(t: ^testing.T) {
 	order: [APPROVAL_CONTINUATION_COUNT]Expected
 	pin, issue := inventory_pin(.Continuation, order[:])
@@ -207,6 +306,10 @@ approval_inventory_report_redacts_rejected_input :: proc(t: ^testing.T) {
 		stage, scope, field: string,
 	}{
 		{{first = caller}, 2, "Caller_Pin", "argument_after_program", "Unknown"},
+		{{first = manifest_issue(.Invalid, "Trace_Envelope", "#meta.timestamp/private", 2)},
+		 2, "Trace_Envelope", "manifest_entry", "Unknown"},
+		{{first = manifest_issue(.IO, "Manifest_Final/private", "fd/private")},
+		 3, "Unknown", "none", "Unknown"},
 		{{first = cleanup}, 3, "Unknown", "none", "Unknown"},
 		{{}, 3, "Result", "none", "matched"},
 	}
@@ -229,6 +332,17 @@ approval_inventory_report_redacts_rejected_input :: proc(t: ^testing.T) {
 		testing.expect(t, !strings.contains(string(wire[:]), "/private"))
 	}
 	testing.expect(t, !inventory_write_report(-1, nil, {first = caller}, REPORT_TEST_REVISION))
+}
+
+@(private = "file")
+expect_inventory_report_issue :: proc(t: ^testing.T, observed: json.Object, issue: Issue, scope: string) {
+	testing.expect_value(t, observed["stage"].(json.String), issue.stage)
+	testing.expect_value(t, observed["field"].(json.String), issue.field)
+	testing.expect_value(t, observed["index"].(json.Integer), json.Integer(issue.entry))
+	testing.expect_value(t, observed["indexScope"].(json.String), scope)
+	testing.expect_value(t, observed["row"].(json.Integer), json.Integer(issue.row))
+	error_name: [32]u8
+	testing.expect_value(t, observed["error"].(json.String), fmt.bprintf(error_name[:], "%v", issue.err))
 }
 
 @(private = "file")
