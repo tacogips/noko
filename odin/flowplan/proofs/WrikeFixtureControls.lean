@@ -2685,8 +2685,8 @@ private theorem wrJOverKeyWidth (raw : Bytes) (well : wireString raw = true)
   simp [wireKey, tokenLook, well, wide]
 
 theorem wireKeyWidthControls :
-    let good := 34 :: (List.replicate 510 65 ++ [34])
-    let tooWide := 34 :: (List.replicate 511 65 ++ [34])
+    let good : Bytes := 34 :: (List.replicate 510 65 ++ [34])
+    let tooWide : Bytes := 34 :: (List.replicate 511 65 ++ [34])
     wireKey (tokenLook ⟨.str, good, 0⟩ [58]) [] = .success (List.replicate 510 65) ∧
     wireKey (tokenLook ⟨.str, tooWide, 0⟩ [58]) [] = .refuse .keyWidth 0 := by
   have well (n : Nat) : wireString (34 :: (List.replicate n 65 ++ [34])) = true := by
