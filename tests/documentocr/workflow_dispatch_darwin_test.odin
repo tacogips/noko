@@ -7,6 +7,9 @@ import spec "../../odin/connectors/documentocr/spec"
 import fp "../../odin/flowplan"
 import rh "../../odin/runhost"
 
+@(private)
+OCR_EFFECT_STEP :: fp.Step_Index(1)
+
 @(test)
 saved_documentocr_batch_grant_matches_compiled_account_roles :: proc(t: ^testing.T) {
 	source :: OCR_SOURCE_BEGIN +
@@ -15,7 +18,7 @@ saved_documentocr_batch_grant_matches_compiled_account_roles :: proc(t: ^testing
 	plan, diagnostic := fp.compile(transmute([]u8)string(source), nil, context.allocator)
 	defer fp.release(&plan)
 	if !testing.expect_value(t, diagnostic.code, fp.Code.None) {return}
-	op, view, found := fp.native(&plan, 0)
+	op, view, found := fp.native(&plan, OCR_TARGET_NODE)
 	if !testing.expect(t, found && op == .DocumentOCR) {return}
 
 	exact := rh.DocumentOCR_Grant{
@@ -70,9 +73,12 @@ saved_documentocr_dispatch_requires_the_host_selected_view_and_grant :: proc(t: 
 
 	coord, decoded := rh.catalog_token_parse("0123456789abcdef0123456789abcdef/ocr/1")
 	if !testing.expect(t, decoded) {return}
-	preview, op, native, found := rh.native_service_preview(&plan, coord, 0)
+	_, _, _, entry_is_native := rh.native_service_preview(&plan, coord, 0)
+	testing.expect(t, !entry_is_native)
+	preview, op, native, found := rh.native_service_preview(&plan, coord, OCR_EFFECT_STEP)
 	view, typed := native.(fp.DocumentOCR_View)
 	if !testing.expect(t, found && typed && op == .DocumentOCR) {return}
+	testing.expect_value(t, preview.step, "effect")
 	right := rh.DocumentOCR_Grant{operation = .Documents_List, account = "reader", version = .V1beta3}
 	grant := rh.Native_Grant{service = right}
 	cancel: rh.Native_Cancel
@@ -81,13 +87,14 @@ saved_documentocr_dispatch_requires_the_host_selected_view_and_grant :: proc(t: 
 	dispatch := rh.Native_Dispatch{
 		op = op, view = native, grant = &grant, cancel = &cancel,
 		active = allowed, live = allowed, started = started, deadline = time.tick_add(started, 30*time.Second),
-		connector = {preview = preview, inode = 1, ticket = {run_id = 1, serial = 1}},
+		connector = {preview = preview, inode = 1, ticket = {run_id = 1, step = u32(OCR_EFFECT_STEP), serial = 1}},
 	}
 	dispatch.connector.policy[0] = 1
 	calls := 0
 	// lifetime: documentocr_work invokes the boundary synchronously.
 	boundary := rh.DocumentOCR_Boundary{&calls, proc(ctx: rawptr, work: ^rh.DocumentOCR_Work, out: []u8, _: mem.Allocator) -> (int, rh.Native_Result) {
-		if work.view.selection.id != spec.ID.Documents_List || work.preview == {} || work.ticket == {} {return 0, .Refused}
+		if work.view.selection.id != spec.ID.Documents_List || work.preview == {} || work.ticket == {} ||
+		   work.dispatch.connector.ticket.step != u32(OCR_EFFECT_STEP) {return 0, .Refused}
 		(^int)(ctx)^ += 1
 		return copy(out, "{}\n"), .Ok
 	}}
