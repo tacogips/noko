@@ -2,15 +2,17 @@
 
 ## Decision and evidence boundary
 
-Admit a test selection correction first, then a bounded change to the
-Slice A lock. Require independent review between the two commits. The
+Keep the accepted test selection correction. Base the proposed bounded
+Slice A lock change on the integrated single-exit tree. Retain independent
+review between selection and lock admission. The
 invariant is equality of the independently admitted source map, the
 gate's source selection and the compiler's checkout inputs for each
 build on each architecture, with exact direct byte identity and unchanged
 browser dispatch. Follow [CLI selection](cli-test-selection.md),
 [graph review](cli-browser-graph-review.md) and the
 [launch contract](browser-launch-gate.md). This is source inspection
-only. Both changes and all acceptance verdicts remain open.
+only. The amendment adds no runtime obligation. Lock implementation,
+independent review of the actual lock and final gate verdicts remain open.
 
 Freeze B = `b5df3bf862390c9a473caa84331c5072e5693787` and
 H = `3cee27ee01f097afaf4a1402b1674fd50dd66cb9` before this document.
@@ -31,34 +33,63 @@ graphs separately. It has no recorded terminal status here, no B source
 walk and no compiler verdict. It cannot establish the checks after the
 first refusal. Preserve it unchanged.
 
+### Integrated baseline
+
+* T = `c1dba91ad64f7688076c6d56d66d528b645a1bba` is the accepted tag
+  change. Step 1 below records its historical contract. Keep the tag.
+* C = `f54a1f964fb9d44817884caa18b26074d0752964` is the single-exit
+  change in the [dispatch design](named-run-dispatch-ledger.md).
+  Its ledger baseline A is `d04e7a5cc` and its intermediate B is our H.
+  Keep the original browser B distinct.
+* CT = `0c333b6996bb0934d964c5a8f606ef50e7c1d331` integrates both.
+  Against T only the dispatch design and main.odin differ. Against C
+  only this design and the tagged test differ. CT retains both B lock
+  blobs. L denotes CT's product and test inputs with only the proposed
+  manifest and matching pin edits below. Record the actual parent and
+  recheck input identity across intervening documentation commits.
+
+The supplied `.riela/incoming/ngraphT159.json` (SHA-256
+`eeb6fb02367fcb39f738e6f0bb631ac37f132cd5fc4c0da3809205bb1a0f5205`)
+and `ngraphCT161.json` (SHA-256
+`8f431c01fc2bf2da4cf390dc90eec9d24505bc9dc92b3ff3672befdacfad07be`)
+differ only in revision and the observed main length and digest. This
+accounts for the comparison difference in `ngraphCT161.log`. Both
+record B's inventory refusal. Their separate graph observations agree
+on every delta below, including ordered edge fields. The CT log supplies
+no terminal status, linked compiler export or successful gate traversal.
+The H and T observations in `ngtestH159b.log` and `ngtestT159.log`
+report compile and execution status 0, 4,255 checkout test inputs and
+five successes each. Keep those and the historical dependency and tag
+observations scoped to their own trees and recipes.
+
 ### Comparison matrix
 
-Use each row independently on Darwin amd64 and arm64. T is the tagged
-tree and L is T with the reviewed lock and pin. Counts are expectations
+Use each row independently on Darwin amd64 and arm64. Counts are expectations
 for selected checkout files, never substitutes for path and edge equality.
 
-| Build ID | B | H | T and L |
-| --- | ---: | ---: | ---: |
-| odin/localweb:test | 16 | 16 | 16 |
-| odin/webauth/local:test | 22 | 22 | 22 |
-| odin/webhost:test | 720 | 720 | 720 |
-| odin/webcli:test | 1028 | 1028 | 1028 |
-| tests/browser_account/replay:test | 19 | 19 | 19 |
-| tests/browser_account/replay | 14 | 14 | 14 |
-| odin/cmd/noko | 3017 | 3023 | 3022 |
+| Build ID | B | H | T | CT | Proposed L |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| odin/localweb:test | 16 | 16 | 16 | 16 | 16 |
+| odin/webauth/local:test | 22 | 22 | 22 | 22 | 22 |
+| odin/webhost:test | 720 | 720 | 720 | 720 | 720 |
+| odin/webcli:test | 1028 | 1028 | 1028 | 1028 | 1028 |
+| tests/browser_account/replay:test | 19 | 19 | 19 | 19 | 19 |
+| tests/browser_account/replay | 14 | 14 | 14 | 14 | 14 |
+| odin/cmd/noko | 3017 | 3023 | 3022 | 3022 | 3022 |
 
 Before editing, freeze B's sorted unique arrays, exact seven build
 configs per target and exact union of edge keys (3,310 rows). Require
 B's own direct inventory and all 14 graphs to match its lock on a
 complete canonical tree. Reconcile H independently against that same
 base using the literal deltas below. Require zero removals B to H or
-B to T. All twelve non-CLI comparisons have zero differences throughout.
+B to T, CT or L. Require identical selected paths and edges from T
+through CT to L. All twelve non-CLI comparisons have zero differences throughout.
 Keep the ordinary replay separate from its test build. There is no
 locked CLI test build. Missing sparse paths, unprepared dependencies,
 unresolved imports or unexpected baseline drift block admission. Never
 infer a deletion from a sparse view or fold a baseline repair into L.
 
-## Step 1 — isolate one pure test file
+## Step 1 — isolate one pure test file (accepted T)
 
 In `odin/cmd/noko/named_reply_darwin_test.odin` (H blob
 `5f0b6f7fb7d0a3ab7e269389c73fcd01c8e84c15`, introduced in
@@ -131,7 +162,10 @@ Freeze these five new `odinEdges` rows from source before comparing
 discovery. Paths are relative to `odin/`. Each has `loads = []` and
 `links = []`. Insert each full path exactly once in sorted position in
 each ordinary CLI array only, and each edge once globally (3,315 total).
-The table gives the complete ordered imports.
+The table gives the complete imports in the gate's sorted unique order.
+Check source order and aliases separately. For example, in the existing
+edge below, source alias ph precedes pkglocal while the lock sorts
+pkgstore/local before planhost.
 
 | Path | Package | Imports |
 | --- | --- | --- |
@@ -195,24 +229,105 @@ files including final newlines before accepting either side.
 | Tree | Length | SHA-256 |
 | --- | ---: | --- |
 | B | 34571 | `85588e8e772081aebb17377e26ef25094bcd17ba95db3d666f9e9c3685ff2123` |
-| H, T, L | 34648 | `a807cb3103dc2f8e0b04b1eae54d52f406a41e1206d0d337b4b424d48bb66a35` |
+| H, T | 34648 | `a807cb3103dc2f8e0b04b1eae54d52f406a41e1206d0d337b4b424d48bb66a35` |
+| C, CT, proposed L | 34573 | `b4464b320b6ef80ef0e55476a8af8da262b3ec5f9b6b50c49f455d7f4c5b3f93` |
 
-The two hunks in `a229f10ae` correct fallback comments and insert
-`direct_named_alias_main :: proc(args: []string, completed: ^bool) ->
-(int, bool)` as a call on the workflow run tail after store and HTTP
-claims. A claim exits through run_retention_exit, otherwise phcli.run_main
-receives the original tail. The main edge stays identical. Exact top-level
-serve still exits through `webcli.process_main(args[2:])` earlier at
-H lines 413–416. Review guards, arguments and ordering directly because
-main is outside the 23 lexical procedure rows. Preserve cursor and client
-precedence, account refusal and the complete dispatch.entry sequence
-through account_serve_loop. Compare all 23 ordered call lists including
+At H and T, `a229f10ae` had separate claimed and standalone exits.
+Bind L to CT blob `64892cbce43896cb55e8888c7d0980a937487262` (100644).
+C moves the comment to 577–578 and combines those exits. Preserve
+media, durable verbs, child, rerun, model, snapshot scan and ordinary
+store, review-run and HTTP priority. Only the residual tail reaches
+CT 611–614, with the ledger witness ending at 613.
+
+```odin
+	if len(args) >= 3 && args[1] == "workflow" && args[2] == "run" {
+		os.exit(run_retention_exit(direct_named_alias_main(args[3:], &completed) or_else
+			phcli.run_main(args[3:], &completed), &completed))
+	}
+```
+
+Keep these Darwin interfaces and their actual callers.
+
+```odin
+direct_named_alias_main :: proc(args: []string, completed: ^bool) -> (int, bool)
+directrun.parse_named_alias :: proc(args: []string) -> (Run_Options, Refusal, bool)
+phcli.run_main :: proc(tail: []string, completed: ^bool = nil) -> int
+run_retention_exit :: proc(code: int, completed: ^bool) -> int
+direct_run_main :: proc(args: []string, completed: ^bool = nil) -> int
+direct_named_run :: proc(options: ^directrun.Run_Options, completed: ^bool) -> int
+named_run_main :: proc(o: ^directrun.Run_Options, tail: []string, completed: ^bool = nil) -> int
+```
+
+Evaluate the alias once. Output seen at a scanned option boundary
+claims even a refusal (direct diagnostic, 2). Only a valid .Named
+with .Named_JSON executes. Keep any claimed code, including zero.
+Only (0, false) evaluates the standalone arm once on untouched argv,
+through darwin_host and execute_run_windows. Main owns the initially
+false completion bit. Both paths borrow argv and the bit synchronously.
+After delivery, trace close, completion publication and releases,
+run_retention_exit consumes the bit once, clearing true before signal,
+arm and arena checks. Preserve the code and at most one automatic finish.
+Keep fresh terminal and joined standalone rules even on delivery failure.
+Help, refusal and reopened terminals confer no completion.
+
+At 769–774 top-level run still passes args[2:] to direct_run_main
+under retention. parse_run preserves submit priority. Only a selected
+named route with Output consults the alias there, with decline refused.
+Ordinary named and successful explicit selections share direct_named_run,
+which owns the MAX_DELEGATED array through named_run_main. Keep
+workflow-call separate. In default_run_darwin.odin the user named_check
+callback and installed plan check precede reserve at 376. Line 405
+passes o.reply and completed to named_combined_start. The explicit arm
+passes named_json_write and nil context to named_json_main. Its
+named_json_run captures through execute_catalog and named_json_deliver
+confirms before calling the writer, which uses named_reply_write and
+named_reply_deliver with named_reply_fd_write. Preserve the ownership
+and failure rules above.
+
+Exact top-level serve still exits through `webcli.process_main(args[2:])`
+at 413–416 (exit 37). Review guards, arguments and ordering directly
+because main is outside the 23 lexical procedure rows. Keep client
+before --account-console, both quota exclusions and cursor refusals.
+On the account route process_main calls account_main with tail[1:].
+It calls parse_account, handles help and refusals, checks grants and HOME,
+then calls webhost.serve with the default profile and enabled account
+mount. Preserve conflict checks and serve_account → account_start →
+account_elect_and_serve → account_serve_loop. Keep dispatch.entry verbatim,
+including parse_account before account_main in that list despite the
+caller direction. Compare all 23 ordered call lists including
 repeats, nativeObservations against replay.FIELDS, health and numeric_document
 only, and zero lifecycle, account, ordinary_resource, graphql, worker or
 session_database_creation dispatch. Preserve historical witnesses.
 
-The tracked B to H diff intersects no other direct row. Recompute all
-77 unchanged rows, Python roots and resolved edges with every endpoint
+### Relationship to the ledger
+
+The supplied `nlproj160.log`, `nlsel160.log` and
+`review-single-exit-keyed-audit.json` support a separate manual
+reconciliation in `noko-p3-ledger-discrepancies.md`. Relative to ledger
+A, preserve 152 exits and nine retained exits. H/T's 153 exits collapse
+back to 152 at CT. Only slot 105 changes against A (os at 612, lines
+611–613, SHA-256 prefix `1311375c4f62965b`). Keep its predicate and
+prefix and the union of both former routes' roots and immediate callees.
+Keep validation 106/107, S3 serve and S3 127/128, service 141 and
+direct run 147, including the earlier direct_run_main callee changes.
+The selector observation reports 569 commands and 235 matches with no
+lost witnesses. Preserve the full keyed and inverse checks.
+
+That explains exactly three proposed ledger digest cells. The exit
+changes **dispatch**, its reference changes **capabilities** at
+`cli:workflow run` (line 186), and the audit's own source reads change
+**inputs** (16 paths against A). Keep findings and every other cell.
+The dossier is outside the launch inputs. Its review and the unchanged
+ledger audit pair remain independent of browser admission. Neither
+projection authorizes generating or refreshing the other.
+
+The tracked B to H diff intersects no other direct row. T's tag excludes
+only the test. C changes no build guard, import, load, link or package
+in main and touches none of the six edge sites or browser procedures.
+Thus the five insertions per CLI array, five new edges and one import
+edit stand exactly as proposed. Only the proposed direct main identity
+changes from T, so derive the outer pin anew after manual review.
+Recompute all 77 unchanged rows, Python roots and resolved edges with every endpoint
 bound, recursive Quint and Lean inventories, packed browser.html (14,840
 bytes, SHA-256 `d04e3c5e4fba59ba41cfc94a913c278bfd0c0b21f8057cf8c1f6da4f8a7dc047`,
 cap 15,360), asset receipt, trace names, witness membership, operands,
@@ -244,11 +359,12 @@ new direct rows, validator, scheduler, task, model or other pin edits.
    sites, aliases, repeated imports and guards separately. Require L's
    load_manifest, check_inventory, closed_context and check_graphs on
    both targets. The normal invocation covers only the host architecture.
-2. Preserve B-lock rejection of H and T at direct bytes. Separately
-   compare the old graph on T to expose precisely five additions and one
+2. Preserve B-lock rejection of H, T and CT at direct bytes. Separately
+   compare the old graph on T and CT to expose precisely five additions and one
    changed edge on each target. Require L's proposed map to reject H's
    extra test. In isolated controls require stale raw pin failure, stale
-   main with a matching outer pin to fail source identity, omission of
+   main (including H/T bytes against CT) with a matching outer pin to
+   fail source identity even with equal T and CT graphs, omission of
    each product row or the directrun import to fail graph equality,
    and rejection of duplicate, reordered, substituted, one-target-only
    and orphan rows by the exact comparison. Keep a dispatch change with
@@ -279,7 +395,10 @@ new direct rows, validator, scheduler, task, model or other pin edits.
    authority loss and ordered cleanup. Use only isolated offline fixtures.
 5. This selection and lock correction introduces no state machine or
    exact algorithm. No additional model, theorem or unrelated proof run
-   follows. Reuse intact matching formal evidence under existing freshness
+   follows. A future new state machine requires a reviewed Quint invariant,
+   simulation, model check and production replay. A new exact algorithm
+   requires its reviewed Lean theorem and proof. Reuse intact matching
+   formal evidence under existing freshness
    rules. Keep required gate execution, current consumer correspondence
    and installed production evidence distinct. Record reviewed commits,
    inputs, modes, commands, hashes, reports, terminal exit statuses,
@@ -287,3 +406,14 @@ new direct rows, validator, scheduler, task, model or other pin edits.
    Missing evidence, unrelated failure or unavailable independent review
    leaves the affected gate open. The coordinator owns verification and
    the full suite at final integration.
+
+Retain the dispatch design's existing acceptance scope. The supplied
+CT logs are observations only. `nctall160.log` reports 16 cases and
+`ncworkrun160.log` reports worker recovery. Preserve the failure lines
+in `nctaccept160.log` alongside its debug acceptance summary.
+`nchook161b.log` records one finish for both named placements, closed
+output and file, none for help or refusal, then a harness TypeError.
+`nchook161c.log` separately reports no finish on terminal resume.
+Keep the interrupted run distinct. These excerpts and PASS markers
+cannot establish complete gate exits or replace current compiler,
+retention, worker or installed browser evidence.
