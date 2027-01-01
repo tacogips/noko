@@ -1056,10 +1056,12 @@ launch_cleanup_rows :: proc(t: ^testing.T) {
 	inbox := under(dir, "inbox")
 	source := posix.open("/dev/null", {.CLOEXEC}, {})
 	if !testing.expect(t, source > 2) {
-		if source >= 0 {testing.expect_value(t, posix.close(source), posix.Errno.OK)}
+		if source >= 0 {
+			testing.expect_value(t, posix.close(source), posix.result.OK)
+		}
 		return
 	}
-	defer testing.expect_value(t, posix.close(source), posix.Errno.OK)
+	defer testing.expect_value(t, posix.close(source), posix.result.OK)
 	faults := [?]bit_set[Close_Site]{
 		{.Out_Write}, {.Err_Write}, {.Out_Write, .Err_Write},
 		{.Out_Write, .Out_Read}, {.Err_Write, .Err_Read},
@@ -1329,7 +1331,10 @@ inventory_held_stderr :: proc(t: ^testing.T) {
 		if !private_cleanup_pipe(t, &errs) {return}
 		defer close_fixture_fd(t, &errs[0])
 		defer close_fixture_fd(t, &errs[1])
-		if !testing.expect(t, write_all(out[1], transmute([]u8)"[]")) || !close_fixture_fd(t, &out[1]) {return}
+		inventory: string : "[]"
+		if !testing.expect(t, write_all(out[1], transmute([]u8)inventory)) || !close_fixture_fd(t, &out[1]) {
+			return
+		}
 
 		r := Cleanup_Probe{faults = fault, fake = true}
 		p := Process{pid = FAKE_PID, out = out[0], errs = -1,
@@ -1552,9 +1557,10 @@ check_capture_files :: proc(t: ^testing.T, r: ^Cleanup_Probe, inbox, old: string
 			}
 		}
 		testing.expectf(t, first_difference == -1, "first differing WAV sample at %d", first_difference)
-		want, ok := render_line_checked(320, path, peak_db({1000}))
+		allocator := context.allocator
+		want, ok := render_line_checked(320, path, peak_db({1000}), allocator)
 		if testing.expect(t, ok) {
-			defer delete(want)
+			defer delete(want, allocator)
 			testing.expect_value(t, string(r.lines.text[0][:r.lines.len[0]]), want)
 		}
 	}
