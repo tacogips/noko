@@ -51,13 +51,17 @@ proofs, invariants, bounds, negative controls, replays and gates remain.
 
 The local ici108 audit in `.riela/incoming/clean-checkout-initialization-gap.json`
 carries the earlier finding at `410c46607b8de3b1b7292fc0e14229e95c860d10`
-forward to the design baseline. The sibling `cigit109.log` records 26
-pinned paths at that baseline, ten direct and sixteen nested, across
-eleven URLs with anonymous HEAD access. Keep both inputs ignored.
-The log flags a nonstandard sqlite declaration. Inspect that declaration
-in the pinned parent alongside its tree during rehearsal. Count actual
-mode 160000 entries and require each to resolve through Git. Do not infer
-an extra dependency or exempt a missing one from that message.
+forward to the design baseline. The sibling `cigit109.log` enumerates 25
+pinned paths, ten direct and fifteen nested, across eleven `tacogips`
+repositories with anonymous HEAD access. It separately flags the nested
+`vendor/hako/vendor/sqlite` declaration. The follow-up `cigit110.log`
+records SQLite's mode 160000 entry and anonymous HEAD access for
+`sqlite/sqlite`, the twelfth repository. Together the logs account for 26
+gitlinks, ten direct and sixteen nested. Keep all audit inputs ignored.
+During rehearsal, inspect the SQLite declaration alongside the pinned
+parent tree, count the actual mode 160000 entries and require each
+gitlink to resolve through Git. Use the pinned tree to confirm the path
+and report any missing dependency.
 
 * README setup and the migration clone instructions expect recursive
   initialization. The migration merge and local clone helpers do not run
