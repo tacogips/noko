@@ -2,9 +2,9 @@
 package dedicated_cases
 
 import "core:crypto/cert_store"
-import "core:fmt"
 import "core:mem"
 import "core:os"
+import "core:strconv"
 import "core:strings"
 import "core:sys/posix"
 import "core:time"
@@ -265,17 +265,27 @@ store_cases :: proc(peer: ^Peer, dir: posix.FD, path: string) -> bool {
 }
 
 @(private)
-decode_reader :: proc(owner: wrike.Root_Identity, account, credential: string,
+decode_reader :: proc(owner: wrike.Root_Identity, account, credential_json: string,
                       allocator: mem.Allocator) -> (wrike.Policy, bool) {
+	// Both callers supply fixed synthetic account names and credential JSON.
+	uid, device, inode: [20]u8
+	parts := [?]string{
+		`{"version":1,"family":"wrike","owner":{"uid":`, strconv.write_uint(uid[:], owner.uid, 10),
+		`,"device":`, strconv.write_uint(device[:], owner.device, 10),
+		`,"inode":`, strconv.write_uint(inode[:], owner.inode, 10),
+		`},"account":"`, account,
+		`","subject":"fixture-tenant","role":"reader","scope":"wsReadOnly",` +
+		`"origin":"https://www.wrike.com","credential":`, credential_json,
+		`,"rights":[{"operation":"tasks.get","target":{"kind":"task","id":"T"},` +
+		`"maxPages":1,"maxItems":1,"maxBytes":4096}]}`,
+	}
 	buffer: [1024]u8
-	source := fmt.bprintf(buffer[:],
-		`{"version":1,"family":"wrike","owner":{"uid":%d,"device":%d,"inode":%d},` +
-		`"account":"%s","subject":"fixture-tenant","role":"reader","scope":"wsReadOnly",` +
-		`"origin":"https://www.wrike.com","credential":%s,"rights":[{"operation":"tasks.get",` +
-		`"target":{"kind":"task","id":"T"},"maxPages":1,"maxItems":1,"maxBytes":4096}]}`,
-		owner.uid, owner.device, owner.inode, account, credential)
-	if len(source) == len(buffer) {return {}, false}
-	return wrike.decode_policy(source, owner, allocator)
+	used := 0
+	for part in parts {
+		if len(part) >= len(buffer) - used {return {}, false}
+		used += copy(buffer[used:], part)
+	}
+	return wrike.decode_policy(string(buffer[:used]), owner, allocator)
 }
 
 @(private)
