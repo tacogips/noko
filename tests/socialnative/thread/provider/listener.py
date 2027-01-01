@@ -1,5 +1,6 @@
 """Fixed sandboxed listener for the Threads provider fixture."""
 
+import errno
 from pathlib import Path
 import socket
 import ssl
@@ -17,6 +18,38 @@ from confinement import (
 sys.path.pop(0)
 
 
+def listening_port(sock: socket.socket) -> int:
+    host, port = sock.getsockname()
+    require(sock.family == socket.AF_INET and sock.type == socket.SOCK_STREAM and
+            host == "127.0.0.1", "unexpected fixture listening socket")
+    port_number(port)
+    try:
+        accepting = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)
+    except OSError as error:
+        if error.errno != errno.ENOPROTOOPT:
+            raise
+    else:
+        require(accepting == 1, "unexpected fixture listening socket")
+        return port
+
+    # Darwin can reject SO_ACCEPTCONN. Before publishing readiness, an idle
+    # listener must report would-block from accept; any connection is unexpected.
+    timeout = sock.gettimeout()
+    try:
+        sock.setblocking(False)
+        try:
+            conn, _ = sock.accept()
+        except OSError as error:
+            if error.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
+                raise
+        else:
+            conn.close()
+            raise RuntimeError("unexpected connection before fixture readiness")
+    finally:
+        sock.settimeout(timeout)
+    return port
+
+
 def listen(root: Path, ends: tuple[tuple[int, int], ...]) -> None:
     pipes = Pipes()
     pipes.open.update(fd for pair in ends for fd in pair)
@@ -30,11 +63,7 @@ def listen(root: Path, ends: tuple[tuple[int, int], ...]) -> None:
         peer = Peer({"default": tls["peer"], "bad-name": tls["wrong-name"]})
         worker = None
         try:
-            host, port = peer.socket.getsockname()
-            require(peer.socket.family == socket.AF_INET and host == "127.0.0.1" and
-                    peer.socket.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) == 1,
-                    "unexpected fixture listening socket")
-            port_number(port)
+            port = listening_port(peer.socket)
             worker = Thread(target=peer.serve_forever, kwargs={"poll_interval": 0.05})
             worker.start()
             for index, (case, (ready, done)) in enumerate(zip(CASES, ends)):

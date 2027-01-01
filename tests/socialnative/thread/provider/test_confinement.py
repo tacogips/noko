@@ -1,5 +1,6 @@
 """Coordinator-owned Darwin controls for the Threads fixture launch paths."""
 
+import errno
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve(strict=True).parent))
 import confinement
+import listener
 import peer
 
 PROBE = """\
@@ -64,6 +66,10 @@ else:
             assert secured.recv(8192).startswith(b"HTTP/1.1 200 OK\\r\\n")
 print("provider case passed")
 """
+
+
+class ListenerSocket(socket.socket):
+    """Real socket with methods replaceable for option and accept fault injection."""
 
 
 class FixtureControls(unittest.TestCase):
@@ -211,6 +217,121 @@ class FixtureControls(unittest.TestCase):
                                         stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
                 self.assertEqual((result.returncode, result.stdout, result.stderr), (1, b"", expected))
         self.assertEqual(list(scratch.iterdir()), [])
+
+    def test_listener_supported_option_is_authoritative(self):
+        with ListenerSocket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            sock.listen()
+            sock.settimeout(0.5)
+            with patch.object(sock, "getsockopt", return_value=1) as option, \
+                    patch.object(sock, "accept") as accept, \
+                    patch.object(sock, "setblocking", wraps=sock.setblocking) as setblocking:
+                self.assertEqual(listener.listening_port(sock), sock.getsockname()[1])
+                option.assert_called_once_with(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)
+                option.return_value = 0
+                with self.assertRaisesRegex(RuntimeError, "unexpected fixture listening socket"):
+                    listener.listening_port(sock)
+                option.side_effect = PermissionError(errno.EACCES, "option denied")
+                with self.assertRaises(PermissionError) as failure:
+                    listener.listening_port(sock)
+                self.assertEqual(failure.exception.errno, errno.EACCES)
+                accept.assert_not_called()
+                setblocking.assert_not_called()
+            self.assertEqual(sock.gettimeout(), 0.5)
+
+    def test_listener_fallback_observes_native_socket_state_and_restores_mode(self):
+        for listening in (False, True):
+            for timeout in (None, 0.0, 0.5):
+                with self.subTest(listening=listening, timeout=timeout), ListenerSocket() as sock:
+                    sock.bind(("127.0.0.1", 0))
+                    if listening:
+                        sock.listen()
+                    sock.settimeout(timeout)
+                    native_accept = sock.accept
+
+                    def accept_now():
+                        self.assertEqual(sock.gettimeout(), 0.0)
+                        self.assertFalse(os.get_blocking(sock.fileno()))
+                        return native_accept()
+
+                    with patch.object(sock, "getsockopt",
+                                      side_effect=OSError(errno.ENOPROTOOPT, "option unavailable")), \
+                            patch.object(sock, "accept", side_effect=accept_now) as accept:
+                        if listening:
+                            self.assertEqual(listener.listening_port(sock), sock.getsockname()[1])
+                        else:
+                            with self.assertRaises(OSError) as failure:
+                                listener.listening_port(sock)
+                            self.assertEqual(failure.exception.errno, errno.EINVAL)
+                        accept.assert_called_once_with()
+                    self.assertEqual(sock.gettimeout(), timeout)
+                    self.assertEqual(sock.getblocking(), timeout != 0.0)
+                    self.assertEqual(os.get_blocking(sock.fileno()), timeout is None)
+
+    def test_listener_fallback_rejects_other_accept_errno_and_restores_mode(self):
+        with ListenerSocket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            sock.listen()
+            with patch.object(sock, "getsockopt",
+                              side_effect=OSError(errno.ENOPROTOOPT, "option unavailable")), \
+                    patch.object(sock, "accept",
+                                 side_effect=BlockingIOError(errno.EINPROGRESS, "in progress")) as accept:
+                with self.assertRaises(BlockingIOError) as failure:
+                    listener.listening_port(sock)
+                self.assertEqual(failure.exception.errno, errno.EINPROGRESS)
+                accept.assert_called_once_with()
+            self.assertIsNone(sock.gettimeout())
+            self.assertTrue(os.get_blocking(sock.fileno()))
+
+    def test_listener_rejects_pending_connection_and_closes_owned_descriptors(self):
+        with ListenerSocket() as sock, socket.socket() as client:
+            sock.bind(("127.0.0.1", 0))
+            sock.listen()
+            sock.settimeout(0.5)
+            client.settimeout(3)
+            client.connect(sock.getsockname())
+            ready_read, ready_write = self.pipes.pair()
+            done_read, _ = self.pipes.pair()
+            ends = ((ready_write, done_read),)
+            native_accept = sock.accept
+            accepted = []
+
+            def accept_now():
+                self.assertEqual(sock.gettimeout(), 0.0)
+                conn, address = native_accept()
+                accepted.append((conn, conn.fileno()))
+                self.addCleanup(conn.close)
+                return conn, address
+
+            def close_server():
+                self.assertEqual(len(accepted), 1)
+                self.assertEqual(accepted[0][0].fileno(), -1)
+                self.assertEqual(sock.gettimeout(), 0.5)
+                self.assertTrue(sock.getblocking())
+                sock.close()
+
+            with patch.object(listener.ssl, "SSLContext"), patch.object(listener, "Peer") as server, \
+                    patch.object(listener, "Thread") as worker, \
+                    patch.object(sock, "getsockopt",
+                                 side_effect=OSError(errno.ENOPROTOOPT, "option unavailable")), \
+                    patch.object(sock, "accept", side_effect=accept_now):
+                server.return_value.socket = sock
+                server.return_value.server_close.side_effect = close_server
+                # Transfer the listener ends. Retain the launcher ends for the EOF check.
+                self.pipes.open.difference_update(ends[0])
+                with self.assertRaisesRegex(RuntimeError, "unexpected connection before fixture readiness"):
+                    listener.listen(self.root, ends)
+                worker.assert_not_called()
+                server.return_value.begin.assert_not_called()
+                server.return_value.server_close.assert_called_once_with()
+            self.assertEqual(len(accepted), 1)
+            conn, accepted_fd = accepted[0]
+            self.assertEqual((conn.fileno(), sock.fileno()), (-1, -1))
+            for fd in (accepted_fd, ready_write, done_read):
+                with self.assertRaises(OSError) as failure:
+                    os.fstat(fd)
+                self.assertEqual(failure.exception.errno, errno.EBADF)
+            self.assertEqual(os.read(ready_read, 3), b"")
 
     @unittest.skipUnless(sys.platform == "darwin", "requires Darwin Seatbelt")
     def test_live_peer_fixed_port_offline_and_file_confinement(self):
