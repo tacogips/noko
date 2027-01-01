@@ -53,6 +53,14 @@ class CustodyCompareTest(unittest.TestCase):
         correct = replace(actual, value=replace(actual.value, state=row.state))
         self.assertIn("full observation lacks independent whole-machine evidence", compare(row, correct).differences)
 
+    def test_snapshot_rejects_reversed_and_duplicate_event_serials(self):
+        close = Event(1, "X", 7, 1, "close", "T", 61, None, 0, None, None)
+        checked = Event(2, "X", 7, 1, "slotFree", "T", 61, None, None, "EBADF", None)
+        partial = Partial((), None, "local close")
+        for case, events in (("reversed", (checked, close)), ("duplicate", (close, close, checked))):
+            with self.subTest(case=case), self.assertRaisesRegex(ValueError, r"\AInvalid event ordering\.\Z"):
+                Snapshot(partial, events)
+
     def test_missing_none_claim_is_distinct_from_unobserved(self):
         row = make_row(last("dropT", "D", "X", handle="T"), "ok",
                        D__T__life="released", D__T__number="free", D__T__attempted="yes", D__T__closePhase="settled")
@@ -63,15 +71,33 @@ class CustodyCompareTest(unittest.TestCase):
             Event(2, "X", 7, 1, "slotFree", "T", 61, None, None, "EBADF", None),
             Event(3, "X", 7, 1, "spawnedExit", "none", None, None, 0, None, None),
         )
-        base = Snapshot(Partial(tuple(sorted((*cells, (("D", "none", "transferDebt"), ("none",) * 3)))),
-                                "ok", "local close"), events)
-        self.assertEqual(compare(row, base).status, "partial")
+        debt = ("D", "none", "transferDebt")
+        base = Snapshot(Partial(tuple(sorted((*cells, (debt, ("none",) * 3)))), "ok", "local close"), events)
+        observed = compare(row, base)
+        self.assertEqual(observed.status, "partial")
+        self.assertIn(debt, observed.checked)
         missing = replace(base, value=replace(base.value, cells=cells))
-        self.assertEqual(compare(row, missing).status, "mismatch")
-        for changed in (events[::-1], events[:1] + (events[0],) + events[2:],
-                        (events[0], replace(events[1], generation=8), events[2]),
-                        (replace(events[0], error="EIO"), *events[1:]), events + (replace(events[-1], serial=4),)):
-            self.assertEqual(compare(row, replace(base, events=changed)).status, "mismatch")
+        unobserved = compare(row, missing)
+        self.assertEqual(unobserved.status, "mismatch")
+        self.assertNotIn(debt, unobserved.checked)
+        self.assertEqual(unobserved.differences, ("missing or inconsistent measured cells",))
+
+        close, checked, exited = events
+        wrong_operation = "missing, surplus or out-of-order raw operation"
+        for case, changed, reason in (
+            ("reversed operations", tuple(replace(event, serial=i) for i, event in enumerate(reversed(events), 1)),
+             wrong_operation),
+            ("duplicate operation", (close, replace(close, serial=2), replace(checked, serial=3),
+                                     replace(exited, serial=4)), wrong_operation),
+            ("different generation", (close, replace(checked, generation=8), exited), "close and resample identity"),
+            ("failed close", (replace(close, returned=None, error="EIO"), checked, exited),
+             "unexpected raw effect close"),
+            ("surplus exit", (*events, replace(exited, serial=4)), wrong_operation),
+        ):
+            with self.subTest(case=case):
+                report = compare(row, replace(base, events=changed))
+                self.assertEqual(report.status, "mismatch")
+                self.assertEqual(report.differences, (reason,))
 
     def test_support_does_not_turn_failure_into_unsupported(self):
         row, actual = probe_row(), probe_snapshot()

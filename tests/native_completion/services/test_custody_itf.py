@@ -174,9 +174,10 @@ class CustodyItfTest(unittest.TestCase):
     def test_envelope_and_full_row_faults(self):
         cases = (
             ("variables", lambda r: r["vars"].append("other")),
-            ("header", lambda r: r["#meta"].update(pending_diagnostics="")),
-            ("source", lambda r: r["#meta"].update(source=CASES + ".old")),
-            ("header", lambda r: r["#meta"].update(timestamp=True)),
+            (r"\AJSON members format format-description source description status timestamp\Z",
+             lambda r: r["#meta"].update(pending_diagnostics="")),
+            (r"\Atrace header\Z", lambda r: r["#meta"].update(source=CASES + ".old")),
+            (r"\Atrace header\Z", lambda r: r["#meta"].update(timestamp=True)),
             ("state index", lambda r: r["states"][1]["#meta"].update(index=True)),
             ("members", lambda r: r["states"][1]["#meta"].update(diagnostics="[]")),
             ("machine variant", lambda r: r["states"][1]["machine"].update(tag="Local")),
