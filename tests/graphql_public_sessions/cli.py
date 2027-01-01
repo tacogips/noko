@@ -688,22 +688,36 @@ def inline_family(world, runs, baseline):
         return {"fromStepId": name, "target": {"kind": "local", "toStepId": target}}
 
     def plan(identity):
+        # Match tests/graphql_session_snapshot/check.py's family documents.
         return {"format": "noko-local-v1", "id": identity, "entryStepId": "start",
-                "nodes": [{"id": "seed", "kind": "literal", "text": "synthetic"}, {"id": "last", "kind": "pass"}],
+                "nodes": [{"id": "seed", "kind": "literal", "text": "CANARY-SNAPSHOT-PROMPT-51c2"},
+                          {"id": "last", "kind": "pass"}],
                 "steps": [{"id": "start", "nodeId": "seed"}, {"id": "end", "nodeId": "last"}],
                 "transitions": [step("start", "end")]}
 
-    parent, child = plan("inline-parent"), plan("inline-child")
+    parent, child = plan("parent"), plan("child")
     parent["steps"].append({"id": "after", "nodeId": "last"})
     parent["transitions"].append(step("end", "after"))
     child["entryStepId"], child["transitions"] = "end", [step("end", "start")]
-    paths = [private_file(world.base / (doc["id"] + ".json"), compact(doc)) for doc in (parent, child)]
-    done = invoke(world, case, "workflow", "run-child", "--store", inline, "--run-id", FAILED, "--max-steps", 6,
-                  *paths, timeout=120)
-    check(done.returncode == 0, f"{case}: run-child fixture failed")
+    documents = private_dir(world.base / "inline-documents")
+    paths = [private_file(documents / f"{doc['id']}.json", json.dumps(doc)) for doc in (parent, child)]
+    expected = {"parentSessionId": None, "rootSessionId": FAILED, "sessionId": FAILED, "status": "completed"}
+
+    def write_family(store, label):
+        done = invoke(world, label, "workflow", "run-child", "--store", store, "--run-id", FAILED, "--max-steps", 6,
+                      *paths, timeout=120)
+        check(done.returncode == 0, f"{label}: run-child fixture failed with exit {done.returncode}")
+
+    def base_snapshot(store, label):
+        done = invoke(world, label, "graphql", "session", FAILED, "--store", store)
+        cli_result(done, 0, b"", label)
+        check(done.stdout == compact(expected) + b"\n", f"{label}: wrong snapshot bytes")
+
+    write_family(inline, case)
     with unchanged(world, case, runs, inline, mixed), Server(world, base.PUBLIC, "--graphql-runs", inline) as server:
+        base_snapshot(inline, "isolated inline base snapshot")
         snapshot = field(server, "workflowSession", FAILED, case=case)
-        same(snapshot, {"parentSessionId": None, "rootSessionId": FAILED, "sessionId": FAILED, "status": "completed"}, case)
+        same(snapshot, expected, case)
         # Inline runs carry fbind/frcpt rather than the ordinary monitored binding.
         refused_activity(world, inline, (FAILED,), b"SESSION_STORE_ERROR MISSING\n")
         for children in (None, False, True):
@@ -717,8 +731,10 @@ def inline_family(world, runs, baseline):
         listed = data(server.query("{ workflowSessions(limit: 64) }", "mixed store before inline insertion"))
         same(tree(server, PARENT, "mixed store before inline insertion"), baseline["trees"][PARENT], case)
         server.stop()
-    transplant(inline, mixed, FAILED)
+    # A family binding pins its store inode, so write the family in this root.
+    write_family(mixed, "mixed inline family")
     with unchanged(world, case, runs, inline, mixed), Server(world, base.PUBLIC, "--graphql-runs", mixed) as server:
+        base_snapshot(mixed, "mixed inline base snapshot")
         for identity in FAMILY:
             same(field(server, "workflowSession", identity, case=case), baseline["snapshots"][identity], case)
             same(field(server, "sessionProgress", identity, case=case), baseline["digests"][identity], case)
