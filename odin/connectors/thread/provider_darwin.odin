@@ -18,8 +18,28 @@ Provider_Context :: struct {
 	client: string,
 	hook_body: []u8,
 	hook_signature: string,
-	test: ^transport.Test_Setup,
+	opener: ^Provider_Opener,
 	verified_expiry: i64,
+}
+
+// Trusted initializer for the supplied hosts and allocator. It only opens the
+// client in place. The caller closes it even on failure and keeps the binding
+// and its borrowed options alive through close.
+Provider_Opener :: struct {
+	ctx: rawptr,
+	open: proc(ctx: rawptr, client: ^transport.Client, hosts: []string,
+	           allocator: mem.Allocator) -> transport.Code,
+}
+
+@(private)
+provider_client_open :: proc(opener: ^Provider_Opener, client: ^transport.Client,
+                             allocator: mem.Allocator) -> transport.Code {
+	hosts := private_hosts[:]
+	if opener == nil {
+		return transport.client_open(client, {hosts = hosts}, allocator)
+	}
+	if opener.open == nil || opener.ctx == nil {return .Invalid_Request}
+	return opener.open(opener.ctx, client, hosts, allocator)
 }
 
 @(private)
@@ -39,7 +59,7 @@ provider_get :: proc(p: ^Provider_Context, client: ^transport.Client, target, va
 	}
 	defer secret.destroy(&sealed)
 	if !starts_with_path(value, target) {return {}, {code = .Invalid_Request}}
-	if err := transport.client_open(client, {hosts = private_hosts[:], test = p.test}); err != .None {
+	if err := provider_client_open(p.opener, client, context.allocator); err != .None {
 		return {}, {code = err}
 	}
 	left := time.tick_diff(time.tick_now(), p.gate.deadline)
