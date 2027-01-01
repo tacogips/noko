@@ -1534,3 +1534,30 @@ The browser input digest changes cover the count edits only. All eight
 browser controls passed (`hvr136`). This milestone leaves the independent
 Darwin source boundary finding from `gcfix134` open. The full integration,
 desktop and installed browser gates have not been accepted.
+
+## Darwin shell and Settings boundary
+
+The native bindings and the self-process test probe moved at
+`ffe3349f6` relative to `0884e0b97`. Independent implementation review
+found no P0 or P1 issue in this scope. The failing source check from
+`gcfix134` passed on 159 files. The first alias failed to compile in
+`gvet136`. The file-private correction passed in `gvet136b`. The later
+merge added only the reviewed harness test and the previous checkpoint
+note. Production and native test sources were identical.
+
+The ordinary runs covered 20 shell, 23 Settings, 23 Runs, 27 Instances,
+35 Workflows and 6 entry tests, followed by the stuck-process control and
+17 managed entry tests (`gmac137`). The separate CLI-bound Settings
+connection journey passed with a private account host and fake Desk
+(`gjourney137`). No real passkey or user account was exercised.
+The app was linked without opening it. The compiler and symbol reports
+place the five native passkey functions in the app and the self probe
+in the test. Both use the same Gekko checkout. See `gprod137`,
+`gbefore137`, `gdeps134`, `gdep137` and `ginputs137c`. The first
+comparison counted a command heading. The next expected a native
+framework in the fake journey. Inspection of the linked symbols resolved
+both errors. The production source list includes 74 dependency files
+with test suffixes and no Noko test sources. The inspected source
+checks, test tags, safety (4,053 files) and check modes passed in
+`gscan137` and `gsafe137`. Full desktop source custody, distribution
+and integration remain open.
