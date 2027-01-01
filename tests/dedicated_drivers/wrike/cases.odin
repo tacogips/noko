@@ -48,6 +48,7 @@ Peer :: struct {
 	initialized: bool,
 }
 
+// pem is borrowed read-only for the duration of parsing.
 prepare :: proc(p: ^Peer, port: u16, pem: []u8) -> bool {
 	if p == nil || !mem.check_zero_ptr(p, size_of(Peer)) ||
 	   port == 0 || len(pem) == 0 || len(pem) > 64 * 1024 {
@@ -79,7 +80,8 @@ destroy :: proc(p: ^Peer) {
 exercise :: proc() -> bool {
 	peer: Peer
 	defer destroy(&peer)
-	pem := transmute([]u8)ROOT_PEM
+	root_pem: string = ROOT_PEM
+	pem := transmute([]u8)root_pem
 	if !preparation_refusals(pem) || !prepare(&peer, 65535, pem) ||
 	   prepare(&peer, 1, pem) || !client_observations(&peer) {
 		return false
@@ -96,16 +98,18 @@ preparation_refusals :: proc(pem: []u8) -> bool {
 	defer destroy(&fresh)
 	occupied := Peer{port = 17}
 	defer destroy(&occupied)
+	non_certificate: string = "text without a certificate"
 	if prepare(nil, 1, pem) || prepare(&fresh, 0, pem) || prepare(&fresh, 1, nil) ||
 	   prepare(&occupied, 1, pem) || occupied.port != 17 || occupied.initialized ||
-	   prepare(&fresh, 1, transmute([]u8)"text without a certificate") ||
+	   prepare(&fresh, 1, transmute([]u8)non_certificate) ||
 	   !mem.check_zero_ptr(&fresh, size_of(fresh)) {
 		return false
 	}
 
 	// The first block loads before the second one fails. The owner must unwind
 	// both that partial store and its initialization marker.
-	partial := transmute([]u8)(ROOT_PEM + BAD_PEM)
+	partial_pem: string = ROOT_PEM + BAD_PEM
+	partial := transmute([]u8)partial_pem
 	if prepare(&fresh, 1, partial) || !mem.check_zero_ptr(&fresh, size_of(fresh)) {
 		return false
 	}
@@ -151,14 +155,14 @@ client_observations :: proc(peer: ^Peer) -> bool {
 	}
 
 	// The peer has a grant for the other host, but this client does not.
-	response, refused := transport.perform(&client, {method = .GET, url = "https://app-eu.wrike.com/"})
-	transport.response_destroy(&response)
+	refused_response, refused := transport.perform(&client, {method = .GET, url = "https://app-eu.wrike.com/"})
+	transport.response_destroy(&refused_response)
 	cancel: transport.Cancel
 	transport.cancel(&cancel)
-	response, stopped := transport.perform(&client, {
+	stopped_response, stopped := transport.perform(&client, {
 		method = .GET, url = "https://www.wrike.com/", cancel = &cancel,
 	})
-	transport.response_destroy(&response)
+	transport.response_destroy(&stopped_response)
 	return refused.code == .Host_Refused && refused.delivery == .Not_Sent &&
 	       stopped.code == .Cancelled && stopped.delivery == .Not_Sent
 }
