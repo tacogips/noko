@@ -2154,3 +2154,30 @@ dependency through flowplan in workflowdescription. Storage CLI and
 release worker checks, desktop and services completion, the browser
 manifest refresh, upstream formal and release gates and final integration
 remain open.
+
+## Inbox routing and local journeys
+
+At `d1594988c`, the same unoptimized CLI and storage worker passed
+the 80 completion controls (`ncctrl263.log`) and the social, services,
+desktop and productivity launches (`ncsocial264.log`, `ncservices264.log`,
+`ncdesk267.log` and `ncprod267.log`). Each launch reached its terminal
+receipt. A private output directory passed the owner check after the
+external volume failed preflight. The executable hashes did not change.
+Delivery remains outstanding.
+
+The journey suite passed, including the 97 stored Gmail subprocess logs
+(`ncjourney268.log`). Its test sources still emit 18 reference lifetime,
+two large stack and four deprecation warnings. The local Soko suite
+passed all 29 cases (`ncsoko268.log`). This covers the check worker only.
+
+The Inbox route now requires `verify:inboxproof` and records the automatic
+`odin/cmd/noko` owner. Seven route and 21 synthetic transcript tests
+passed at `6dabbeb5a` (`ibtest268.log`, `ibsynth268.log`). The literal
+bootstrap check passed at `f3e977388` (`ibboot269.log`). Independent
+review accepted this wiring. The local record `nceval269.json` binds
+revisions, exits and logs under SHA-256
+`7339b696f99b3f20f4b345b35692de8a6b8434cdbd61ec454e3cde3f62e09ea1`.
+
+The Wrike package boundary still blocks the real Inbox gate. The actual
+listing, separate Inbox negative controls, browser preparation, remaining
+formal work, native delivery, release gates and final suite remain open.
