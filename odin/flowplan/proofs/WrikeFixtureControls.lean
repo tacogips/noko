@@ -804,9 +804,161 @@ private theorem wrJEscapedDuplicateStart :
 private theorem wrControlEscapedDuplicateFuel :
     escapedDuplicateBytes.length + 1 = 21 + 4 := rfl
 
+private theorem wrJDuplicateSuffix1 :
+    escapedDuplicateBytes.drop 1 = [34, 105, 100, 34] ++ (escapedDuplicateBytes.drop 5) := rfl
+
+private theorem wrJDuplicateScan1 :
+    scanQ ([34, 105, 100, 34] ++ (escapedDuplicateBytes.drop 5)) =
+      some ([34, 105, 100, 34], (escapedDuplicateBytes.drop 5)) := rfl
+
+private theorem wrJDuplicateStep1 :
+    next ⟨1, escapedDuplicateBytes.drop 1⟩ =
+      .success (tokenLook ⟨.str, [34, 105, 100, 34], 1⟩ (escapedDuplicateBytes.drop 5)) :=
+  wrJReadAt 1 _ _ _ wrJDuplicateSuffix1
+    (wrJNextQuote 1 [105, 100, 34] (escapedDuplicateBytes.drop 5) wrJDuplicateScan1)
+
+private theorem wrJDuplicateSuffix5 :
+    escapedDuplicateBytes.drop 5 = [58] ++ (escapedDuplicateBytes.drop 6) := rfl
+
+private theorem wrJDuplicateStep5 :
+    next ⟨5, escapedDuplicateBytes.drop 5⟩ =
+      .success (tokenLook ⟨.colon, [58], 5⟩ (escapedDuplicateBytes.drop 6)) :=
+  wrJReadAt 5 _ _ _ wrJDuplicateSuffix5
+    (nextBracesAndSeparators 5 (escapedDuplicateBytes.drop 6)).2.2.1
+
+private theorem wrJDuplicateSuffix6 :
+    escapedDuplicateBytes.drop 6 = [34, 65, 34] ++ (escapedDuplicateBytes.drop 9) := rfl
+
+private theorem wrJDuplicateScan6 :
+    scanQ ([34, 65, 34] ++ (escapedDuplicateBytes.drop 9)) =
+      some ([34, 65, 34], (escapedDuplicateBytes.drop 9)) := rfl
+
+private theorem wrJDuplicateStep6 :
+    next ⟨6, escapedDuplicateBytes.drop 6⟩ =
+      .success (tokenLook ⟨.str, [34, 65, 34], 6⟩ (escapedDuplicateBytes.drop 9)) :=
+  wrJReadAt 6 _ _ _ wrJDuplicateSuffix6
+    (wrJNextQuote 6 [65, 34] (escapedDuplicateBytes.drop 9) wrJDuplicateScan6)
+
+private theorem wrJDuplicateSuffix9 :
+    escapedDuplicateBytes.drop 9 = [44] ++ (escapedDuplicateBytes.drop 10) := rfl
+
+private theorem wrJDuplicateStep9 :
+    next ⟨9, escapedDuplicateBytes.drop 9⟩ =
+      .success (tokenLook ⟨.comma, [44], 9⟩ (escapedDuplicateBytes.drop 10)) :=
+  wrJReadAt 9 _ _ _ wrJDuplicateSuffix9
+    (nextBracesAndSeparators 9 (escapedDuplicateBytes.drop 10)).2.2.2
+
+private theorem wrJDuplicateSuffix10 :
+    escapedDuplicateBytes.drop 10 = [34, 92, 117, 48, 48, 54, 57, 100, 34] ++ (escapedDuplicateBytes.drop 19) := rfl
+
+private theorem wrJDuplicateScan10 :
+    scanQ ([34, 92, 117, 48, 48, 54, 57, 100, 34] ++ (escapedDuplicateBytes.drop 19)) =
+      some ([34, 92, 117, 48, 48, 54, 57, 100, 34], (escapedDuplicateBytes.drop 19)) := rfl
+
+private theorem wrJDuplicateStep10 :
+    next ⟨10, escapedDuplicateBytes.drop 10⟩ =
+      .success (tokenLook ⟨.str, [34, 92, 117, 48, 48, 54, 57, 100, 34], 10⟩ (escapedDuplicateBytes.drop 19)) :=
+  wrJReadAt 10 _ _ _ wrJDuplicateSuffix10
+    (wrJNextQuote 10 [92, 117, 48, 48, 54, 57, 100, 34] (escapedDuplicateBytes.drop 19) wrJDuplicateScan10)
+
+private theorem wrJDuplicateWell1 :
+    wireString [34, 105, 100, 34] = true := rfl
+
+private theorem wrJDuplicateRead1 :
+    coreRead [34, 105, 100, 34] = some [105, 100] := rfl
+
+private theorem wrJDuplicateWell6 :
+    wireString [34, 65, 34] = true := rfl
+
+private theorem wrJDuplicateRead6 :
+    coreRead [34, 65, 34] = some [65] := rfl
+
+private theorem wrJDuplicateWell10 :
+    wireString [34, 92, 117, 48, 48, 54, 57, 100, 34] = true := rfl
+
+private theorem wrJDuplicateRead10 :
+    coreRead [34, 92, 117, 48, 48, 54, 57, 100, 34] = some [105, 100] := rfl
+
+private theorem wrJDuplicateWireKey1 :
+    wireKey (tokenLook ⟨.str, [34, 105, 100, 34], 1⟩ (escapedDuplicateBytes.drop 5)) [] =
+      .success [105, 100] :=
+  wireKeyAccepted 1 [34, 105, 100, 34] [105, 100] (escapedDuplicateBytes.drop 5) []
+    wrJDuplicateWell1 (by decide) (by decide) wrJDuplicateRead1
+    (asciiCanonical [105, 100] rfl) (by decide)
+
+private theorem wrJDuplicateWireKey10 :
+    wireKey (tokenLook ⟨.str, [34, 92, 117, 48, 48, 54, 57, 100, 34], 10⟩
+      (escapedDuplicateBytes.drop 19)) [[105, 100]] = .refuse .duplicate 10 := by
+  let raw : Bytes := [34, 92, 117, 48, 48, 54, 57, 100, 34]
+  let key : Bytes := [105, 100]
+  let keys : List Bytes := [key]
+  have well : wireString raw = true := wrJDuplicateWell10
+  have tokenOK : ¬ ((none : Option TokenError) ≠ none ∨ K.str ≠ .str ∨
+      wireString raw = false) := by
+    rewrite [well]
+    decide
+  have width : ¬ 512 < raw.length :=
+    show ¬ 512 < ([34, 92, 117, 48, 48, 54, 57, 100, 34] : Bytes).length from by decide
+  have room : keys.length ≠ 128 :=
+    show ([[105, 100]] : List Bytes).length ≠ 128 from by decide
+  have read : coreRead raw = some key := wrJDuplicateRead10
+  have valid : frozenUtf8Valid key = true := rfl
+  have duplicate : key ∈ keys := List.mem_cons.mpr (Or.inl rfl)
+  change (if (none : Option TokenError) ≠ none ∨ K.str ≠ .str ∨ wireString raw = false then
+      Step.refuse .key 10
+    else if 512 < raw.length then Step.refuse .keyWidth 10
+    else if keys.length = 128 then Step.refuse .keyCount 10
+    else match coreRead raw with
+      | none => Step.outside
+      | some decoded =>
+        if !frozenUtf8Valid decoded then Step.refuse .keyUtf8 10
+        else if decoded ∈ keys then Step.refuse .duplicate 10
+        else Step.success decoded) = _
+  rewrite [ite_eq_right tokenOK, ite_eq_right width, ite_eq_right room, read]
+  change (if !frozenUtf8Valid key then Step.refuse .keyUtf8 10
+    else if key ∈ keys then Step.refuse .duplicate 10 else Step.success key) = _
+  rewrite [valid]
+  exact ite_eq_left duplicate
+
+private theorem wrJDuplicateAtomCursor6 :
+    (⟨6 + ([34, 65, 34] : Bytes).length, escapedDuplicateBytes.drop 9⟩ : C) =
+      ⟨9, escapedDuplicateBytes.drop 9⟩ := rfl
+
+private theorem wrJDuplicateAtomFollowing6 :
+    next ⟨6 + ([34, 65, 34] : Bytes).length, escapedDuplicateBytes.drop 9⟩ =
+      .success (tokenLook ⟨.comma, [44], 9⟩ (escapedDuplicateBytes.drop 10)) :=
+  (congrArg next wrJDuplicateAtomCursor6).trans wrJDuplicateStep9
+
+private theorem wrJDuplicateWireAtom6 (q : Nat) :
+    wireValue (q + 2) 1 1 (tokenLook ⟨.str, [34, 65, 34], 6⟩ (escapedDuplicateBytes.drop 9)) =
+      .success (⟨2, 1, []⟩, ⟨9, escapedDuplicateBytes.drop 9⟩) :=
+  ((stringPasses (q + 1) 1 1 6 [34, 65, 34] [65] (escapedDuplicateBytes.drop 9)
+    (tokenLook ⟨.comma, [44], 9⟩ (escapedDuplicateBytes.drop 10))
+    (by decide) wrJDuplicateWell6 wrJDuplicateRead6 wrJDuplicateAtomFollowing6).1).trans
+    (congrArg (fun rest => Step.success ((⟨2, 1, []⟩ : W), rest)) wrJDuplicateAtomCursor6)
+
 private theorem wrControlEscapedDuplicateWire (q : Nat) :
     wireValue (q + 4) 0 0 (tokenLook ⟨.openBrace, [123], 0⟩ (escapedDuplicateBytes.drop 1)) =
-      .refuse .duplicate 10 := rfl
+      .refuse .duplicate 10 := by
+  let at1 := tokenLook ⟨.str, [34, 105, 100, 34], 1⟩ (escapedDuplicateBytes.drop 5)
+  let at5 := tokenLook ⟨.colon, [58], 5⟩ (escapedDuplicateBytes.drop 6)
+  let at6 := tokenLook ⟨.str, [34, 65, 34], 6⟩ (escapedDuplicateBytes.drop 9)
+  let at9 := tokenLook ⟨.comma, [44], 9⟩ (escapedDuplicateBytes.drop 10)
+  let at10 := tokenLook ⟨.str, [34, 92, 117, 48, 48, 54, 57, 100, 34], 10⟩ (escapedDuplicateBytes.drop 19)
+  let key : Bytes := [105, 100]
+  let afterA : C := ⟨9, escapedDuplicateBytes.drop 9⟩
+  have colon := (congrArg next (show at1.after = ⟨5, escapedDuplicateBytes.drop 5⟩ from rfl)).trans
+    wrJDuplicateStep5
+  have first := (congrArg next (show at5.after = ⟨6, escapedDuplicateBytes.drop 6⟩ from rfl)).trans
+    wrJDuplicateStep6
+  have following := (congrArg next (show at9.after = ⟨10, escapedDuplicateBytes.drop 10⟩ from rfl)).trans
+    wrJDuplicateStep10
+  have members10 := wireMemberKeyRefuses (q + 1) 1 2 [key] at10 .duplicate 10
+    wrJDuplicateWireKey10
+  have members1 := wireMoreRefuses (q + 2) 1 1 [] at1 at5 at6 at9 at10 key 2 1 [] afterA .duplicate 10
+    wrJDuplicateWireKey1 colon rfl first (wrJDuplicateWireAtom6 q) wrJDuplicateStep9 rfl following members10
+  exact wireObjectRefuses (q + 3) 0 0 0 (escapedDuplicateBytes.drop 1) at1 .duplicate 10
+    (by decide) (by decide) wrJDuplicateStep1 (show K.str ≠ K.closeBrace by decide) members1
 
 private theorem wrJEscapedDuplicateWireWalk :
     wireValue (escapedDuplicateBytes.length + 1) 0 0 (tokenLook ⟨.openBrace, [123], 0⟩ (escapedDuplicateBytes.drop 1)) = .refuse .duplicate 10 := by
@@ -818,9 +970,107 @@ private theorem wrJEscapedDuplicateWire :
   wrJWireRefusal escapedDuplicateBytes _ .duplicate 10 65536 rfl (by decide) rfl rfl
     wrJEscapedDuplicateStart wrJEscapedDuplicateWireWalk
 
+private theorem wrJDuplicateSuffix19 :
+    escapedDuplicateBytes.drop 19 = [58] ++ (escapedDuplicateBytes.drop 20) := rfl
+
+private theorem wrJDuplicateStep19 :
+    next ⟨19, escapedDuplicateBytes.drop 19⟩ =
+      .success (tokenLook ⟨.colon, [58], 19⟩ (escapedDuplicateBytes.drop 20)) :=
+  wrJReadAt 19 _ _ _ wrJDuplicateSuffix19
+    (nextBracesAndSeparators 19 (escapedDuplicateBytes.drop 20)).2.2.1
+
+private theorem wrJDuplicateSuffix20 :
+    escapedDuplicateBytes.drop 20 = [34, 66, 34] ++ (escapedDuplicateBytes.drop 23) := rfl
+
+private theorem wrJDuplicateScan20 :
+    scanQ ([34, 66, 34] ++ (escapedDuplicateBytes.drop 23)) =
+      some ([34, 66, 34], (escapedDuplicateBytes.drop 23)) := rfl
+
+private theorem wrJDuplicateStep20 :
+    next ⟨20, escapedDuplicateBytes.drop 20⟩ =
+      .success (tokenLook ⟨.str, [34, 66, 34], 20⟩ (escapedDuplicateBytes.drop 23)) :=
+  wrJReadAt 20 _ _ _ wrJDuplicateSuffix20
+    (wrJNextQuote 20 [66, 34] (escapedDuplicateBytes.drop 23) wrJDuplicateScan20)
+
+private theorem wrJDuplicateSuffix23 :
+    escapedDuplicateBytes.drop 23 = [125] ++ (escapedDuplicateBytes.drop 24) := rfl
+
+private theorem wrJDuplicateSuffix24 :
+    escapedDuplicateBytes.drop 24 = [] := rfl
+
+private theorem wrJDuplicateStep23 :
+    next ⟨23, escapedDuplicateBytes.drop 23⟩ =
+      .success (tokenLook ⟨.closeBrace, [125], 23⟩ []) :=
+  wrJReadAt 23 _ _ _ (wrJDuplicateSuffix23.trans
+      (congrArg (fun tail : Bytes => [125] ++ tail) wrJDuplicateSuffix24))
+    (nextBracesAndSeparators 23 []).2.1
+
+private theorem wrJDuplicateWell20 :
+    wireString [34, 66, 34] = true := rfl
+
+private theorem wrJDuplicateRead20 :
+    coreRead [34, 66, 34] = some [66] := rfl
+
+private theorem wrJDuplicateCoreInsert9 :
+    coreInsert [105, 100] (.str [65]) [] 9 = .success [([105, 100], .str [65])] := rfl
+
+private theorem wrJDuplicateCoreInsert23 :
+    coreInsert [105, 100] (.str [66]) [([105, 100], .str [65])] 23 =
+      .refuse .duplicate 23 := rfl
+
+private theorem wrJDuplicateCoreAtom6 (q : Nat) :
+    coreValue (q + 2) 1 (tokenLook ⟨.str, [34, 65, 34], 6⟩ (escapedDuplicateBytes.drop 9)) =
+      .success (.str [65], ⟨1, 1, []⟩, tokenLook ⟨.comma, [44], 9⟩ (escapedDuplicateBytes.drop 10)) :=
+  (stringPasses (q + 1) 1 1 6 [34, 65, 34] [65] (escapedDuplicateBytes.drop 9)
+    (tokenLook ⟨.comma, [44], 9⟩ (escapedDuplicateBytes.drop 10))
+    (by decide) wrJDuplicateWell6 wrJDuplicateRead6 wrJDuplicateAtomFollowing6).2
+
+private theorem wrJDuplicateCoreAtom20 (q : Nat) :
+    coreValue (q + 1) 1 (tokenLook ⟨.str, [34, 66, 34], 20⟩ (escapedDuplicateBytes.drop 23)) =
+      .success (.str [66], ⟨1, 1, []⟩, tokenLook ⟨.closeBrace, [125], 23⟩ []) := by
+  have cursor : (⟨20 + ([34, 66, 34] : Bytes).length, escapedDuplicateBytes.drop 23⟩ : C) =
+      ⟨23, escapedDuplicateBytes.drop 23⟩ := rfl
+  have following := (congrArg next cursor).trans wrJDuplicateStep23
+  exact (stringPasses q 1 2 20 [34, 66, 34] [66] (escapedDuplicateBytes.drop 23)
+    (tokenLook ⟨.closeBrace, [125], 23⟩ []) (by decide) wrJDuplicateWell20
+    wrJDuplicateRead20 following).2
+
 private theorem wrControlEscapedDuplicateCore (q : Nat) :
     coreValue (q + 4) 0 (tokenLook ⟨.openBrace, [123], 0⟩ (escapedDuplicateBytes.drop 1)) =
-      .refuse .duplicate 23 := rfl
+      .refuse .duplicate 23 := by
+  let at1 := tokenLook ⟨.str, [34, 105, 100, 34], 1⟩ (escapedDuplicateBytes.drop 5)
+  let at5 := tokenLook ⟨.colon, [58], 5⟩ (escapedDuplicateBytes.drop 6)
+  let at6 := tokenLook ⟨.str, [34, 65, 34], 6⟩ (escapedDuplicateBytes.drop 9)
+  let at9 := tokenLook ⟨.comma, [44], 9⟩ (escapedDuplicateBytes.drop 10)
+  let at10 := tokenLook ⟨.str, [34, 92, 117, 48, 48, 54, 57, 100, 34], 10⟩ (escapedDuplicateBytes.drop 19)
+  let at19 := tokenLook ⟨.colon, [58], 19⟩ (escapedDuplicateBytes.drop 20)
+  let at20 := tokenLook ⟨.str, [34, 66, 34], 20⟩ (escapedDuplicateBytes.drop 23)
+  let at23 := tokenLook ⟨.closeBrace, [125], 23⟩ []
+  let key : Bytes := [105, 100]
+  let entries : List (Bytes × J) := [(key, .str [65])]
+  have colon1 := (congrArg next (show at1.after = ⟨5, escapedDuplicateBytes.drop 5⟩ from rfl)).trans
+    wrJDuplicateStep5
+  have first1 := (congrArg next (show at5.after = ⟨6, escapedDuplicateBytes.drop 6⟩ from rfl)).trans
+    wrJDuplicateStep6
+  have following := (congrArg next (show at9.after = ⟨10, escapedDuplicateBytes.drop 10⟩ from rfl)).trans
+    wrJDuplicateStep10
+  have colon10 := (congrArg next (show at10.after = ⟨19, escapedDuplicateBytes.drop 19⟩ from rfl)).trans
+    wrJDuplicateStep19
+  have first10 := (congrArg next (show at19.after = ⟨20, escapedDuplicateBytes.drop 20⟩ from rfl)).trans
+    wrJDuplicateStep20
+  have insert9 := (congrArg (coreInsert key (.str [65]) [])
+    (show at9.token.start = 9 from rfl)).trans wrJDuplicateCoreInsert9
+  have insert23 := (congrArg (coreInsert key (.str [66]) entries)
+    (show at23.token.start = 23 from rfl)).trans wrJDuplicateCoreInsert23
+  have members10 := coreMemberInsertRefuses (q + 1) 1 entries true
+    at10 at19 at20 at23 key (.str [66]) ⟨1, 1, []⟩ .duplicate 23
+    rfl colon10 wrJDuplicateRead10 first10 rfl (wrJDuplicateCoreAtom20 q) insert23
+  have members1 := coreMoreRefuses (q + 2) 1 [] false
+    at1 at5 at6 at9 at10 key (.str [65]) 1 1 [] entries .duplicate 23
+    rfl colon1 wrJDuplicateRead1 first1 rfl (wrJDuplicateCoreAtom6 q)
+    insert9 rfl following members10
+  exact coreObjectRefuses (q + 3) 0 0 (escapedDuplicateBytes.drop 1) at1 .duplicate 23
+    (by decide) wrJDuplicateStep1 members1
 
 private theorem wrJEscapedDuplicateCoreWalk :
     coreValue (escapedDuplicateBytes.length + 1) 0 (tokenLook ⟨.openBrace, [123], 0⟩ (escapedDuplicateBytes.drop 1)) = .refuse .duplicate 23 := by
