@@ -1,3 +1,4 @@
+#+test
 package resend_account
 
 import "core:testing"

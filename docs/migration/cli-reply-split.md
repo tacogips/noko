@@ -38,7 +38,7 @@ the existing `when` inside `ees_reply_test_cut :: proc(point: string)`:
 ```odin
 _ = cert_store.init
 _ = os.exit
-_ = strconv.parse_u64
+_ = strconv.parse_u64_maybe_prefixed
 ```
 
 These are procedure values, with no calls, environment reads or setup.

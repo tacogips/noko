@@ -1,3 +1,4 @@
+#+test
 package connector_googledocs
 
 import "core:testing"

@@ -1,3 +1,4 @@
+#+test
 package webhooky
 
 import "core:crypto/hmac"

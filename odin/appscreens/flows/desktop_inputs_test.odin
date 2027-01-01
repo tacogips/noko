@@ -1,3 +1,4 @@
+#+test
 #+build darwin
 package flows_screen
 

@@ -1,3 +1,4 @@
+#+test
 package reader_probe
 
 import "core:mem"

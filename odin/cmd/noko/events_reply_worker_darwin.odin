@@ -1,8 +1,11 @@
 #+build darwin
 package main
 
+import "core:crypto/cert_store"
 import "core:mem"
 import "core:mem/virtual"
+import "core:os"
+import "core:strconv"
 import "core:strings"
 import "core:sys/posix"
 import "core:time"
@@ -18,12 +21,45 @@ import task "../../taskcommand"
 @(private)
 EES_REPLY_TEST_CUTS :: #config(EES_REPLY_TEST_CUTS, false)
 
+when EES_REPLY_TEST_CUTS {
+	Ees_Reply_Test_Transport :: struct {
+		roots: cert_store.Store,
+		grants: [1]transport.Test_Grant,
+		setup: transport.Test_Setup,
+	}
+
+	ees_reply_test_transport_open :: proc(f: ^Ees_Reply_Test_Transport) -> bool {
+		port, valid := strconv.parse_u64(ees_env("NOKO_REPLY_TEST_PORT"))
+		if !valid || port == 0 || port > 65535 do return false
+		pem, err := os.read_entire_file(ees_env("NOKO_REPLY_TEST_CA"), context.allocator)
+		if err != nil do return false
+		defer delete(pem)
+		cert_store.init(&f.roots)
+		if cert_store.append_pem(&f.roots, pem) != nil {
+			cert_store.destroy(&f.roots)
+			return false
+		}
+		f.grants[0] = {"api.fixture.test", {127,0,0,1}, u16(port), false}
+		f.setup = {grants = f.grants[:], roots = &f.roots,
+			resolve = proc(_: rawptr, _: string, _: []transport.Address) -> int {return 0}}
+		return true
+	}
+
+	ees_reply_test_transport_close :: proc(f: ^Ees_Reply_Test_Transport) {
+		cert_store.destroy(&f.roots)
+	}
+}
+
 // Compiled out of the production command. The fixture runs the same dispatch,
 // transaction, and connector paths with local TLS peers.
 @(private)
 ees_reply_test_cut :: proc(point: string) {
 	when EES_REPLY_TEST_CUTS {
 		if ees_env("NOKO_REPLY_TEST_CUT") == point do posix._exit(86)
+	} else {
+		_ = cert_store.init
+		_ = os.exit
+		_ = strconv.parse_u64_maybe_prefixed
 	}
 }
 

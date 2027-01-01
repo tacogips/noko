@@ -1,3 +1,4 @@
+#+test
 package googlemarketing
 
 import "core:fmt"

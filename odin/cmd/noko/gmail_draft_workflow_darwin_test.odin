@@ -1,3 +1,4 @@
+#+test
 package main
 
 import "core:crypto/cert_store"

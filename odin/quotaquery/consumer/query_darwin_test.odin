@@ -1,3 +1,4 @@
+#+test
 package quotaquery_consumer
 
 import "core:fmt"

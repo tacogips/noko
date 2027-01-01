@@ -1,3 +1,4 @@
+#+test
 package googleanalytics
 
 import "core:mem"

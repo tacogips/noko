@@ -1,3 +1,4 @@
+#+test
 package resend_model
 
 import "core:encoding/json"
