@@ -1110,3 +1110,56 @@ Source, dependency and build policy checks are recorded in
 `safety86q.log` and `modes86q.log`. The next steps include staging,
 actual engine and authority observations and independent comparison.
 No W or Q transition is credited by these probes.
+
+## Directed approval observations and private fixture checks on 2027-01-01
+
+At `d631c8ef7`, [the approval test](../../tests/desktop_image/approval-consume-observations.md)
+exercises the packet writer, comparator and readers for the specific
+Consume discrepancy in directed 0012. The independent held trace check
+compared 208 scalars and 12 adjacent links with two literal tables.
+It rejected 208 substitutions, four length or order changes and ten
+pin changes (`lpilot87a.log`, `lexec87a.log`). The native side added
+nine tests. Nine compiling one-site changes failed at the expected
+boundary. The first comparator mutation failed to compile and received
+no credit. Its corrected form failed at Compare as required
+(`lmuts88a.log`, `lmuts88b.log`). All thirteen session sites are
+still missing. The comparisons do not certify a native replay.
+
+The [work fixture](../../tests/desktop_image/work-fixture.md) now has
+shared types, descriptor-based listing and spelling checks, independently
+owned file reads, raw metadata checks, record comparisons and seal and
+baseline encoders. The scan, read and metadata files use the shorter
+stems `measure_scan`, `measure_read` and `measure_meta`. The record
+reader is `measure_fixture_check_records`. Independent synthetic vectors
+cover all 558 seal and 7,482 baseline bytes for absent and alternating
+provenance. The initial vector script lacked the template. The corrected
+run is recorded in `wfv87b.log`.
+
+Two tests at `b08c58b7a` expected a fresh object with no provenance
+and assumed a successful attribute write applied the requested bytes.
+A separate probe observed 11 bytes on both a new directory and a file
+(`iwmeta88a.log`, `mprobe90.log`). At `154e2b624` independent raw reads
+matched actual evidence. On this host the original bytes survived
+four reported successful writes. Absence and requested lengths 0, 1,
+4096 and 4097 remain synthetic coverage only (`iwmeta88b.log`).
+
+| Package | Ordinary | AddressSanitizer | ThreadSanitizer |
+| --- | ---: | ---: | ---: |
+| desktopimage/native | 304 | 304 | 304 |
+| approval_replay | 69 | 69 | 69 |
+| work_replay | 97 | 97 | 97 |
+
+See `ialnative87a.log`, `ialext87a.log`, `iwjoin91m.log`,
+`imasan89a.log`, `imtsan89a.log`, `iqasan89a.log`, `iqtsan89a.log`,
+`iwasan91m.log`, `iwtsan91m.log` and `exits91.log`. Reviewed source
+matches are in `ival87f.log`, `ival88c.log`, `ival89a.log`,
+`ival90s.log`, `ival91r.log` and `ival91m.log`. The first reuse
+comparison rejected an older dependency list. The current dependency
+record and unchanged inputs support reuse of the 105 delivery tests
+and child oracle (`ireuse91b.log`). Safety and mode checks passed
+(`safety91m.log`, `modes91m.log`).
+
+The [descriptor ceiling](../../tests/desktop_image/work-census.md) is
+not met on this host. Neither limits nor inheritance changed. Ordinary
+component tests give no standalone startup, work execution, approval,
+signing or release credit.
