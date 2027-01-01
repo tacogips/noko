@@ -391,8 +391,9 @@ task, trace children, use --only/--record or rerun for telemetry.
 with exit 1 (rvveil270). The versioned installation
 `~/.builds/veil/quint-0.35.1-darwin-arm64` is missing, with 0.00 GB. The
 coordinator reports the exit number, and the log itself does not print it.
-The log also does not say whether a lock file, Quint 0.35.1 or its
-evaluator exists. formal.py's ensure_ready refuses every E search in that
+The log also does not say whether a lock file or the evaluator exists.
+The Quint 0.35.1 executable itself is present, as described below. That
+alone does not make Veil ready. formal.py's ensure_ready refuses every E search in that
 environment, and Raven itself gives exit 3 where it needs Veil. Do not
 dispatch an E search, group or gate that needs Veil until the environment
 it uses has the readiness record below. rvstatic270.log records a
@@ -437,15 +438,46 @@ checkout. No project or global setting changes. Either form is sufficient.
 2. An isolated user-local setup on this Mac. It has its own XDG_CONFIG_HOME
    outside every checkout. Its raven/config.toml copies the user's settings
    and changes only `[veil] home` to a separate absolute root. It also has
-   its own QUINT_HOME with the evaluator for 0.35.1 (v0.8.0). formal.py,
-   Raven and run_checks.py already read these settings, so no tool edit is
-   needed. Only E sessions receive them. A keeps its settings and root.
-   HOME and the slot directory stay the same, so both sides share the two
-   heavy slots.
+   its own QUINT_HOME, NOKO_FORMAL_CACHE and NOKO_CHECK_SLOTS directories.
+   formal.py, Raven and run_checks.py already read these settings, so no
+   tool edit is needed. Only E sessions receive them, as absolute paths in
+   their environment. HOME stays the same. A keeps its settings, root,
+   evidence store and slot directory.
 
-A separate account on this Mac would have its own slot directory. Use one
-only if the coordinator counts its work against the same two slots.
+In both forms the separate history and the limit of two heavy jobs follow
+the rules below. A separate account on this Mac follows them too.
 Provisioning the shared root is not part of this plan.
+
+**Quint 0.35.1 and its evaluators.** The executable is already installed in
+`~/.local/share/mise/installs/github-quint-co-quint/0.35.1`. The coordinator
+checked its SHA-256 alongside rvveil270 as
+`f0cb5509e18d40ceefee9e0c093197c91459de730211f093f1e0133df55bd2ba`.
+The supplied log itself does not print the path or the digest. Use this
+installation read-only, and do not install, move or update it. Another
+machine needs the same version with its own recorded path and digest.
+
+* **Direct pin.** Put the absolute path of this directory, without `~`, first
+  in PATH for every E session, ahead of the other tools. Before the first
+  dispatch in a session, the `quint` that PATH selects must be this file with
+  this digest, both directly and inside the E project environment of mise.
+  Stop on any other path or digest. Leave RAVEN_TOOL_QUINT unset in E
+  sessions. tests/browser_account/gate.py refuses it, and Raven would then
+  bypass the scripts/migration/simulation entry in PATH. A sessions keep
+  their PATH, which is part of their search keys.
+* **No automatic installation.** Set MISE_AUTO_INSTALL, MISE_EXEC_AUTO_INSTALL,
+  MISE_TASK_RUN_AUTO_INSTALL and MISE_NOT_FOUND_AUTO_INSTALL to `false` in the
+  E environment, not in a project file. run_checks.py passes them on. First
+  confirm from the settings of the installed mise release that it honors
+  them, and record its version. Otherwise E stays closed. All tools pinned
+  by E's mise.toml must already be present. A missing tool must refuse.
+* **Two evaluators.** `raven veil install` sets QUINT_HOME to the versioned
+  Veil home, so it places the matching Rust evaluator (v0.8.0) there. Raw
+  `quint run` and `quint test` commands read the separate QUINT_HOME of the
+  E session instead, and run_checks.py copies `rust-evaluator-v*` from there
+  into each private home. That directory needs its own complete evaluator
+  v0.8.0, even when Veil reports ready. The operator provides it during
+  setup as a physical copy with the same file digests, never as a link.
+  No project command may download it. Without it raw Rust runs stay closed.
 
 The setup downloads about 5 GB, and its checker cache can grow to the
 configured limit (5 GB by default). It also needs the evaluator download
@@ -460,11 +492,16 @@ check only to produce a new record. Collect only what is missing of
 
 * the environment used and the revision and digest of the Raven executable
   that installed it
-* the resolved standalone Quint 0.35.1 executable with its digest. A
-  missing version must refuse. mise must not install it as a side effect of
-  a project command. A checkouts still resolve 0.35.0
-* the Rust evaluator version and digest, the resolved Veil root and home,
-  and the complete installation log with its numeric exit
+* the absolute and resolved paths of the standalone Quint 0.35.1 executable
+  with its digest, and the mise version and settings that refuse automatic
+  installation. A checkouts still resolve 0.35.0
+* the Rust evaluator in the versioned Veil home, with version and file digests
+* the Rust evaluator in the separate QUINT_HOME of the E session, as its own
+  item with version and file digests
+* the resolved Veil root and home, and the complete installation log with its
+  numeric exit
+* the resolved NOKO_FORMAL_CACHE and NOKO_CHECK_SLOTS directories of the
+  environment, both different from A's for E
 * the ready stamp, which is `0.35.1`, LF, then
   `  moreLeanArgs := #["-DmaxRecDepth=4096"] -- Raven Veil`, LF
 * `raven veil install --check` from the selected E executable in the exact
@@ -479,26 +516,86 @@ owner and stays outside the pin.
 
 **Preserve both evidence stores.** Before the first E run, exclude writers
 and take a retained, read-only copy and digest inventory of A's evidence
-store and of `formal-search` in the slot directory. An intact existing copy
+store and of `formal-search` in A's slot directory. An intact existing copy
 of the same state is sufficient. Record A's fingerprints, namely the root
 listing with types and lock files, the home, stamp, config and evaluator
 identities, the resolved Quint and the veil and evaluator manifest digests
 in existing results. The isolated setup must leave them as those results
-recorded them. Compare once more after the last E run. Any difference in A's installation, settings, fingerprints or store stops
-dispatch and is reported. The only expected difference is in `formal-search`,
-where each changed row must belong to a recorded E attempt. Nobody rewrites
-a key, index or result. Give E its own NOKO_FORMAL_CACHE and keep A's
-store. Retain both stores after activation.
+recorded them. Compare once more after the last E run. Any difference in
+A's installation, settings, fingerprints, store or `formal-search` that
+does not belong to a recorded A attempt stops dispatch and is reported.
+E never causes an expected difference. Nobody rewrites a key, index or
+result. E has its own NOKO_FORMAL_CACHE, and A keeps its store. Retain both
+stores after activation.
 
-The search history stays shared. Its identity has the model, action,
-arguments and limit but neither pin nor tools. A recorded A exit 3 or 124
-therefore closes the same E search without a launch, and that row stays
-open. Do not move, delete or redirect the history to obtain another
-attempt. A completed E search replaces the A record, hence the copy above.
+**Separate search histories.** A search identity has the model, action,
+arguments and limit but neither pin nor tools. formal.py reads the history
+in `NOKO_CHECK_SLOTS/formal-search` before it looks for an intact pass. In a
+shared history, an E search that ends with exit 3 or 124, is killed again
+after its retry or is interrupted would therefore close the same search for
+active A, even with an intact A pass. E thus writes only to the history in
+its own NOKO_CHECK_SLOTS directory. No E result enters A's history, and
+nobody edits, repairs, moves or deletes a row there.
+
+1. **Seed once.** Before the first E search, exclude all writers of A's
+   history and copy the complete `formal-search` directory into E's new,
+   private slot directory (mode 0700). Use physical files with one link
+   each, and no symbolic or hard links. Compare the file list and digests
+   with A's before releasing the writers, and retain that inventory. Copy
+   every row, including passed, failed, open and interrupted ones. An
+   incomplete or different copy keeps E closed. On a separate machine, seed
+   its E directory from the same copy.
+2. **No new attempt for E.** A seeded exit 3 or 124, a used system-kill retry
+   and an interrupted row stay closed in E as they do in A. A seeded kill
+   whose one retry is unused would otherwise allow a retry on each side.
+   That retry belongs to A, so the coordinator does not dispatch the search
+   on E. A seeded row names A's log and gives E no pass.
+3. **Later A rows.** Before each E batch and with A's writers excluded, the
+   coordinator compares A's current history with the seed inventory. If A
+   now has an open, interrupted or killed row, its search gets no launch on
+   E. Copy the row to E only if E has no row for that search. Otherwise keep
+   both rows unchanged and list the conflict as open.
+4. **E outcomes stay in E.** An open E row closes that search for E only. It
+   neither changes an A verdict nor gives A another attempt, and a search
+   that is open for A stays open there. Conflicting A and E results both
+   remain in their original stores and in the comparison. A spent search
+   is not repeated on its side with the same limits.
+5. **Keep E's history.** Later sessions and checkouts on E use the same slot
+   directory and evidence store. Never seed it again, replace it with A's
+   history, start an empty one or drop its open rows, including after
+   activation or a cleanup.
+
+run_checks.py and formal.py fall back to A's default slot directory when
+NOKO_CHECK_SLOTS is unset. Before each E dispatch the coordinator therefore
+checks that NOKO_CHECK_SLOTS and NOKO_FORMAL_CACHE are set and resolve to the
+recorded E directories, and stops otherwise. These settings do not belong in
+a project file. An A session must resolve to A's directories.
+
+**One limit of two heavy jobs.** Separate slot directories also separate
+`0.lock`, `1.lock` and `heavy.lock`. The coordinator keeps one total of two
+heavy jobs across A, E and all other work, including builds, setup and a
+separate machine or account used for this comparison.
+
+* E runs in exclusive windows. Before a window the coordinator lets running
+  A jobs and other heavy work end. It then takes the locks `0.lock` and
+  `1.lock` in A's slot directory, followed by an exclusive lock on A's
+  `heavy.lock`, the order that formal.py uses.
+* It holds all three in the foreground until the last E process of the window
+  has been reaped. Only then can A work start again. If a lock is missing or
+  lost, no further E job starts.
+* Within the window E's own directory allows at most two jobs. formal.py's
+  automatic system-kill retry takes E's `heavy.lock` exclusively. Together
+  with the held A locks it really runs alone.
+* Taking these locks writes nothing to A's `formal-search` or evidence store.
+  The scheduler and the lock files themselves stay unchanged.
+
+Use these windows as long as any A checkout can still run, also after
+activation.
 
 **Activation.** Each environment that will run Noko gates on E needs its
-readiness record first. Later sessions in the same unchanged environment
-use that record. Checkouts on A keep 0.35.0. A missing
+readiness record and its seeded history first. Later sessions in the same
+unchanged environment use that record and continue that history. Checkouts
+on A keep 0.35.0 and A's history. A missing
 or outdated installation stays an open gate. A release, a deadline, a
 return to 0.35.0, Java in place of readiness or upstream CI does not waive it.
 
@@ -523,16 +620,16 @@ return to 0.35.0, Java in place of readiness or upstream CI does not waive it.
    every difference. Distinguish expected refusal, failure, no verdict
    and unreached tails. Reuse intact eligible same-input successes once.
    formal.py binds revision and executable even for raw Quint. Groups
-   also bind cwd and dependencies. No transplant across pins, seeding,
+   also bind cwd and dependencies. No transplant across pins, evidence seeding,
    sibling-path credit or cached model credit for current Odin replay.
-   Keep separate stores, project and part locks, origin pins, drift
+   Keep separate stores and histories, project and part locks, origin pins, drift
    recapture, fresh and reuse-only rules, lost-product repair and relist.
 3. Require the readiness record above, including a ready
    `raven veil install --check`, for the environment of each side. One
    record serves all pairs in the same unchanged environment. No workflow
    installs anything. Coordinator alone uses existing formal.py and group
-   routes, private offline roots, foreground custody, two heavy slots
-   including builds, group jobs 1, -o:none except release. Short first.
+   routes, private offline roots, foreground custody, two heavy slots in
+   total across A and E including builds, group jobs 1, -o:none except release. Short first.
    Rust verify holds and refute required violations. Preserve shorter
    limits and 180 seconds per search unless justified and recorded first.
    Never repeat a timeout at equal limits including implicit retries.
