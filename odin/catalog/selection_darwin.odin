@@ -74,6 +74,28 @@ select_head_plan_inputs :: proc(o: ^Owner, caller: Caller, expected: Snapshot, i
  return select_internal(o, caller, expected, {}, {}, false, inputs, a)
 }
 
+Head_Check :: #type proc(ctx: rawptr, plan: ^fp.Plan) -> bool
+Head_Result :: enum u8 {Invalid, Inspected, Finished, Finish_Failed}
+
+// The caller keeps the live writer-held owner and closes it after return.
+// lifetime: check borrows ctx and the read-only plan synchronously under that
+// writer. Trusted internal callers must not copy, mutate, release, retain or
+// export the plan, reenter catalog, perform I/O, wait or dispatch work.
+// False inspects without pinning. True requires a pin and checked finish.
+// Only the digests leave this call, and Inspected alone cannot allow reservation.
+check_head_inputs :: proc(o: ^Owner, caller: Caller, expected: Snapshot, inputs: host.Inputs, a: mem.Allocator, check: Head_Check, ctx: rawptr) -> (Head_Result, Digest_Pair, Error) {
+ if check == nil || ctx == nil { return .Invalid, {}, .Invalid_Input }
+ load, err := load_head(o, caller, expected, {}, {}, false, inputs, a)
+ if err != .None { return .Invalid, {}, err }
+ defer if load.plan != nil { fp.release(&load.plan) }
+ pair := Digest_Pair{revision = load.revision, instance = load.instance}
+ if !check(ctx, &load.plan) { return .Inspected, pair, .None }
+ selection, pe := pin_head(o, expected, &load)
+ if pe != .None { return .Invalid, {}, pe }
+ if fe := finish(&selection); fe != .None { return .Finish_Failed, {}, fe }
+ return .Finished, pair, .None
+}
+
 // Runtime re-admission of a selected plan with the same inputs and the
 // independent runtime profile. A denial leaves the selection to be finished
 // by the caller, who must not dispatch.
@@ -84,6 +106,18 @@ admit_selection :: proc(s: ^Selection, inputs: host.Inputs, runtime: fp.Capabili
 
 @(private)
 select_internal :: proc(o: ^Owner, caller: Caller, expected: Snapshot, revision, instance: Digest, compare: bool, inputs: host.Inputs, a: mem.Allocator) -> (Selection, Error) {
+ load, err := load_head(o, caller, expected, revision, instance, compare, inputs, a)
+ if err != .None { return {}, err }
+ defer if load.plan != nil { fp.release(&load.plan) }
+ return pin_head(o, expected, &load)
+}
+
+@(private)
+Head_Load :: struct { plan: fp.Plan, ordinal: i64, revision, instance: Digest }
+
+// Requires the live writer-held owner. On success the load owns the plan.
+@(private)
+load_head :: proc(o: ^Owner, caller: Caller, expected: Snapshot, revision, instance: Digest, compare: bool, inputs: host.Inputs, a: mem.Allocator) -> (Head_Load, Error) {
  if o == nil || o.db == nil || o.quarantined || !caller.read { return {}, .Unauthorized }
  if expected.authority != o.root.authority || !valid_id(expected.id) || expected.sequence <= 0 { return {}, .Invalid_Input }
  head, exists, err := query_head(o, expected.id)
@@ -97,12 +131,26 @@ select_internal :: proc(o: ^Owner, caller: Caller, expected: Snapshot, revision,
  snapshot, se := load_snapshot(o, expected, a, &plan, inputs)
  if se != .None { return {}, se }
  defer release_snapshot(&snapshot)
- if compare && (snapshot.revision != revision || snapshot.instance != instance) { fp.release(&plan); return {}, .Conflict }
- if snapshot.tag == 2 { fp.release(&plan); return {}, .Unsupported }
- fd, pe := acquire_pin(o.root.store_fd, File_Identity{device = o.root.device, inode = o.root.inode}, head.ordinal, false)
- if pe != .None { fp.release(&plan); return {}, pe }
- selection := Selection{key = expected, revision = snapshot.revision, instance = snapshot.instance, plan = plan, pin_fd = fd}
+ defer if plan != nil { fp.release(&plan) }
+ if compare && (snapshot.revision != revision || snapshot.instance != instance) { return {}, .Conflict }
+ if snapshot.tag == 2 { return {}, .Unsupported }
+ load := Head_Load{plan = plan, ordinal = head.ordinal, revision = snapshot.revision, instance = snapshot.instance}
+ plan = nil
+ return load, .None
+}
+
+// Uses the same writer-held owner. Registration consumes the load's plan on
+// success. On failure the load still owns the plan.
+@(private)
+pin_head :: proc(o: ^Owner, expected: Snapshot, load: ^Head_Load) -> (Selection, Error) {
+ fd, pe := acquire_pin(o.root.store_fd, File_Identity{device = o.root.device, inode = o.root.inode}, load.ordinal, false)
+ if pe != .None { return {}, pe }
+ selection := Selection{key = expected, revision = load.revision, instance = load.instance, plan = load.plan, pin_fd = fd}
  re := register_selection(&selection)
- if re != .None { fp.release(&plan); _ = posix.close(posix.FD(fd)); return {}, re }
+ if re != .None {
+  if posix.close(posix.FD(fd)) != {} { o.quarantined = true }
+  return {}, re
+ }
+ load.plan = nil
  return selection, .None
 }
