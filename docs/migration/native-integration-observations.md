@@ -1292,3 +1292,34 @@ two offline delivery record helpers and the public webhost selection.
 The Wrike result covers generated document bytes only. The offline
 delivery helpers do not authorize a live handoff. Other inventories,
 formal checks, the full suite and release remain open.
+
+## Instagram TLS and Threads refresh, 2027-01-01
+
+The two reviewed inputs match the 17 changed files in
+`49c25f7cca46b16ab63c6e6e02e351a77040d91e` in contents and modes.
+The independent reviews covered `eff25fe6469d7dc4f923527ffc6493d7f81c3241`
+and `aa70c56f6d333cc7511273bc8858ae8f49db7a46`. The integration safety and compile
+mode gates passed. These were ordinary Darwin checks with
+`dev-2026-12-nightly:709b1cf`. No formal verdict was generated here.
+
+* Instagram preserves the existing TLS fixture boundary and pins the
+  reviewed peer. The focused social invocation recorded four cases, seven
+  successful commands, four unit tests, three saved-workflow tests,
+  the real client probe and six TLS tests. It used the existing pair after
+  rechecking both digests and the production inputs. The peer controls
+  passed 11 tests. The social and inventory controls passed 20 and two.
+  All 16 pinned entries matched. Ten synthetic discovery controls passed.
+* Threads uses a caller-owned opener. An actual completed refresh HTTP
+  401 with the default delivery tag previously reported Failed. It now
+  reports Rejected. Transport and publication behavior retain separate
+  checks. The 21 ordinary cases, the dedicated opener, independent address
+  and thread sanitizer runs and the eight status probes passed. Four
+  one-at-a-time behavioral changes failed their expected observations.
+  Both architecture inventories retained the seven browser graphs.
+
+Local evidence labels are `inreal106`, `inrc106`, `in104control`,
+`ipcmp105`, `inher106`, `inven106`, `th105ordinary` (pre-fix),
+`th106ordinary`, `th106provider`, `th106as`, `th106ts`, `thc106b`,
+`thc106m`, `thg106`, `ivgi107`, `safetygi107` and `modesgi107`.
+No live provider, unfiltered completion, release or full-suite acceptance
+is claimed.
