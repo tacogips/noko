@@ -7,6 +7,9 @@ import importlib.util
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / '.riela/workflows'
+MIGRATION_BUNDLES = tuple(WORKFLOWS / f'noko-{pkg}' for pkg in (
+    'adapter', 'aicli', 'cliargs', 'flowapi', 'flowgraph', 'flowrun', 'pdfcli',
+))
 
 
 class ProofRolesTest(unittest.TestCase):
@@ -62,17 +65,16 @@ class ProofRolesTest(unittest.TestCase):
         self.assertIn('write REQUEST CHANGES alone on the first line', prompt)
 
     def test_each_tracked_workflow_has_revision_entry(self):
-        workflows = sorted(WORKFLOWS.glob('noko-*/workflow.json'))
-        self.assertEqual(len(workflows), 7)
-        for path in workflows:
-            with self.subTest(workflow=path.parent.name):
-                definition = json.loads(path.read_text())
+        for base in MIGRATION_BUNDLES:
+            with self.subTest(workflow=base.name):
+                definition = json.loads((base / 'workflow.json').read_text())
                 steps = {step['id']: step for step in definition['steps']}
                 self.assertTrue('design-revision' in steps, 'missing design-revision step')
                 self.assertEqual([t['toStepId'] for t in steps['design-revision']['transitions']], ['design-review'])
 
     def test_review_does_not_claim_proof_authorship(self):
-        for path in sorted(WORKFLOWS.glob('noko-*/prompts/design-review.md')):
+        for base in MIGRATION_BUNDLES:
+            path = base / 'prompts/design-review.md'
             with self.subTest(workflow=path.parent.parent.name):
                 text = path.read_text().lower()
                 for conflict in ('only design review edits lean', 'no lean, implementation or tests',
@@ -83,14 +85,15 @@ class ProofRolesTest(unittest.TestCase):
     def test_shared_tasks_do_not_assign_proof_to_reviewer(self):
         # Shared task text is embedded in multiple role prompts, so it must not
         # override the role-specific instructions in any of those prompts.
-        prompts = sorted(WORKFLOWS.glob('noko-*/prompts/*.md'))
+        prompts = sorted(path for base in MIGRATION_BUNDLES for path in base.glob('prompts/*.md'))
         self.assertTrue(prompts)
         for path in prompts:
             with self.subTest(prompt=str(path.relative_to(ROOT))):
                 text = path.read_text().lower()
                 self.assertNotIn('design reviewer alone owns proofs/', text)
                 self.assertNotIn('design-revision alone owns proofs/', text)
-        for path in sorted(WORKFLOWS.glob('noko-*/prompts/design.md')):
+        for base in MIGRATION_BUNDLES:
+            path = base / 'prompts/design.md'
             with self.subTest(prompt=str(path.relative_to(ROOT))):
                 self.assertNotIn('no proof or implementation yet', path.read_text().lower())
 
@@ -104,11 +107,11 @@ class ResolvedPolicyTest(unittest.TestCase):
         self.assertEqual(steps['design-revision']['transitions'], [{'toStepId': 'design-review'}])
         for role, (backend, model, arg_key) in [
                 ('design', ('codex-agent', 'gpt-6.3-astra', 'codexAdditionalArgs')),
-                ('design-revision', ('antigravity-agent', 'gemini-4-neon', 'antigravityAdditionalArgs')),
-                ('design-review', ('antigravity-agent', 'gemini-4-neon', 'antigravityAdditionalArgs')),
+                ('design-revision', ('claude-code-agent', 'claude-opus-5-6', 'claudeAdditionalArgs')),
+                ('design-review', ('claude-code-agent', 'claude-opus-5-6', 'claudeAdditionalArgs')),
                 ('implement', ('claude-code-agent', 'claude-sonnet-5-6', 'claudeAdditionalArgs')),
                 ('test', ('claude-code-agent', 'claude-sonnet-5-6', 'claudeAdditionalArgs')),
-                ('review', ('antigravity-agent', 'gemini-4-neon', 'antigravityAdditionalArgs'))]:
+                ('review', ('claude-code-agent', 'claude-opus-5-6', 'claudeAdditionalArgs'))]:
             node = nodes[role]
             self.assertEqual((node['executionBackend'], node['model'], node['effort']), (backend, model, 'medium'))
             self.assertEqual(node[arg_key], [])
@@ -140,10 +143,9 @@ class ResolvedPolicyTest(unittest.TestCase):
     def test_tracked_and_generated_definitions(self):
         import durable
         import tempfile
-        for base in sorted(WORKFLOWS.glob('noko-*')):
-            if (base / 'workflow.json').exists():
-                with self.subTest(bundle=base.name):
-                    self.check_bundle(base, base.name.removeprefix('noko-'))
+        for base in MIGRATION_BUNDLES:
+            with self.subTest(bundle=base.name):
+                self.check_bundle(base, base.name.removeprefix('noko-'))
         temp = tempfile.TemporaryDirectory(prefix='proof-policy-', dir=ROOT / '.raven')
         self.addCleanup(temp.cleanup)
         root = Path(temp.name)

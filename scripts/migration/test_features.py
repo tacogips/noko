@@ -46,8 +46,8 @@ def make_root(tmp, contract=True):
 
 
 def reviewer_record(row, approved):
-    """SYNTHETIC: what a recorded Gemini Neon adapter result looks like. Test-only."""
-    row["adapterOutput"] = {"model": features.REVIEW_MODEL, "provider": "antigravity-agent",
+    """SYNTHETIC: what a recorded Claude Code Opus adapter result looks like."""
+    row["adapterOutput"] = {"model": "claude-opus-5-6", "provider": "claude-code",
                             "when": {"approved": approved}, "synthetic": True}
     row["acceptedOutput"]["when"] = {"approved": approved}
 
@@ -224,15 +224,23 @@ class MaterializeTests(Base):
                 with self.assertRaises(SystemExit):
                     features.validate_bundle("quota-operator", base)
 
-    def test_reviewer_must_be_neon_and_read_only_policy_kept(self):
-        with tempfile.TemporaryDirectory() as out:
-            base = features.materialize("quota-operator", Path(out), Path(out), self.root)
-            path = base / "nodes/node-review.json"
-            node = json.loads(path.read_text())
-            node["executionBackend"] = "claude-code-agent"
-            path.write_text(json.dumps(node))
-            with self.assertRaises(SystemExit):
-                features.validate_bundle("quota-operator", base)
+    def test_reviewer_must_be_opus_and_read_only_policy_kept(self):
+        changes = (
+            ({"executionBackend": "antigravity-agent"}, "review must use"),
+            ({"model": "gemini-4-neon"}, "review must use"),
+            ({"antigravityAdditionalArgs": []}, "foreign argument key"),
+            ({"claudeAdditionalArgs": ["--fast"]}, "requires an empty claudeAdditionalArgs"),
+            ({"agentSandbox": "workspace-write"}, "requires the read-only sandbox"),
+        )
+        for change, message in changes:
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as out:
+                base = features.materialize("quota-operator", Path(out), Path(out), self.root)
+                path = base / "nodes/node-review.json"
+                node = json.loads(path.read_text())
+                node.update(change)
+                path.write_text(json.dumps(node))
+                with self.assertRaisesRegex(SystemExit, message):
+                    features.validate_bundle("quota-operator", base)
         with tempfile.TemporaryDirectory() as out:
             base = features.materialize("quota-operator", Path(out), Path(out), self.root)
             path = base / "prompts/design-review.md"
@@ -316,6 +324,30 @@ class CheckRunTests(Base):
             events = self.session()
             last_row(events, step)["acceptedOutput"]["when"] = {"always": True}
             self.rejects(events)
+
+    def test_rejects_stale_spoofed_or_missing_reviewer_metadata(self):
+        for step in features.REVIEWERS:
+            for changes, message in (
+                ({"model": "gemini-4-neon", "provider": "antigravity"}, "adapter result"),
+                ({"model": "gemini-4-neon"}, "adapter result"),
+                ({"model": "claude-sonnet-5-6"}, "adapter result"),
+                ({"provider": "antigravity"}, "claude-code provider"),
+                ({"provider": "claude-code-agent"}, "claude-code provider"),
+            ):
+                with self.subTest(step=step, changes=changes):
+                    events = self.session()
+                    row = last_row(events, step)
+                    row["adapterOutput"].update(changes)
+                    row["acceptedOutput"]["payload"].update(model="claude-opus-5-6",
+                                                            provider="claude-code")
+                    with self.assertRaisesRegex(ValueError, message):
+                        self.check(events)
+            for missing, message in (("model", "adapter result"), ("provider", "claude-code provider")):
+                with self.subTest(step=step, missing=missing):
+                    events = self.session()
+                    del last_row(events, step)["adapterOutput"][missing]
+                    with self.assertRaisesRegex(ValueError, message):
+                        self.check(events)
 
     def test_rejects_unmatched_duplicate_and_reordered_records(self):
         events = self.session()

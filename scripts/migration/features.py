@@ -30,8 +30,9 @@ GATES = {"proof-gate": "record", "proof-recheck": "recheck", "verify": "verify",
          "proof-handoff": "blocked"}
 LAUNCH = ["mise", "exec", "--"]
 REVIEWERS = ("design-review", "review")
-REVIEW_MODEL = "gemini-4-neon"
-REVIEW_PROVIDER = "antigravity"
+REVIEW_MODEL = "claude-opus-5-6"
+# Riela records the gateway vendor, which differs from the node backend ID.
+REVIEW_PROVIDER = "claude-code"
 SKIP_SOURCES =(b".raven/", b".riela/retention/")
 SAFE = re.compile(r"[A-Za-z0-9._-]+")
 
@@ -301,12 +302,11 @@ def _same_dir(path, root):
 
 
 def _check_reviewer(row, step, payload):
-    """Only a recorded Gemini Neon adapter result can approve. A command cannot."""
+    """Require the recorded Claude Code model and provider for a review verdict."""
     adapter, accepted = row.get("adapterOutput"), row["acceptedOutput"]
     if not isinstance(adapter, dict) or adapter.get("model") != REVIEW_MODEL:
         raise ValueError(f"{step} has no recorded {REVIEW_MODEL} adapter result")
-    provider = adapter.get("provider")
-    if not isinstance(provider, str) or provider.removesuffix("-agent") != REVIEW_PROVIDER:
+    if adapter.get("provider") != REVIEW_PROVIDER:
         raise ValueError(f"{step} was not reviewed by the {REVIEW_PROVIDER} provider")
     approved = payload.get("approved")
     for when in (adapter.get("when"), accepted.get("when")):

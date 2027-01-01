@@ -11,20 +11,20 @@ sh scripts/migration/start.sh
 
 All agent steps use medium reasoning effort and one provider argument vector.
 The first design only is gpt-6.3-astra on codex-agent. design-review and the
-independent final review are gemini-4-neon on antigravity-agent and block only
-on P0/P1 defects. design-revision and its design proof repairs are
-gemini-4-neon on antigravity-agent with workspace-write. It is an editor, not
-an approval step, and a separate review judges its work. implement, test and
-every other edit are claude-sonnet-5-6 on claude-code-agent. A reviewer never edits
-or self-authorizes, and an unavailable reviewer leaves the job open. No silent
-fallback exists. `python3 -B scripts/check-workflow-roles.py` verifies all seven
-checked-in bundles and all ten generated jobs offline.
+independent final review use claude-opus-5-6 on claude-code-agent and block only
+on P0/P1 defects. design-revision and its design proof repairs use the same
+model with workspace-write. A separate review judges the revision. The
+implement and test steps and all other edits use claude-sonnet-5-6 on
+claude-code-agent. A reviewer never edits or self-authorizes, and an unavailable
+reviewer leaves the job open. No silent fallback exists.
+`python3 -B scripts/check-workflow-roles.py` checks the seven migration bundles,
+two completion bundles and ten generated jobs offline.
 
 The queue holds a checkout lock and records one JSONL log per session
 under .raven/durable. Existing designs and rejected drafts go to the
-gemini-4-neon `design-revision` before a separate fresh Neon review. A session
+Opus `design-revision` before a separate fresh Opus review. A session
 retry cannot return to first design. Failed implementations are revised by
-claude-sonnet-5-6 and the resulting code gets a fresh Neon review.
+claude-sonnet-5-6 and the resulting code gets a fresh Opus review.
 Only a completed session with a positive acceptance result advances.
 The queue gives each session its own scratch directory under the
 checkout-hashed run directory. Keep probes in TMPDIR and persistent evidence
@@ -127,9 +127,10 @@ disabled and finite step and loop limits. An existing contract enters at
 
 Reviewers run read-only and return a verdict only. Each proof gate first runs the
 pinned `mise run noko:raven` task. The coordinator accepts only a zero exit whose
-`run_result` session executions match the ordered step events, with Gemini Neon
-reviewer records approving the final design and review, passing proof and
-verification receipts with intact logs, and unchanged contract and source
+`run_result` session executions match the ordered step events, with
+`claude-opus-5-6` reviewer records from the `claude-code` provider approving the
+final design and review, passing proof and verification receipts with intact
+logs, and unchanged contract and source
 digests. A rejected review or failed verification may retry before acceptance. A failed, cancelled or incomplete run is
 kept under its run directory and is never retried. Missing future `verify:*`
 tasks fail verification until implemented. The tool makes no commit, merge or

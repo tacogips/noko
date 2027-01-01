@@ -1595,3 +1595,56 @@ interrupted receipt and do not repeat that search at the same limit.
 Transfer verification remains separate. The converter dependency check
 in `wconv140` still reaches the GraphQL vendor through the Wrike reader.
 No exception was added. Full integration and release remain open.
+
+## Named launch grant preflight
+
+The old CLI reproduced both named-run gaps on 2027-01-01. In `nbase143`
+the two explicit local JSON requests exited 2. A relative work directory
+and an absent absolute one created two `not_recorded` rows without launching
+an agent. The first valid launch then used number 3.
+
+On `5996578dc` the ordinary CLI refused both invalid grants before
+reservation, for a user workflow and a visible package workflow. Neither
+refusal added a run directory, changed the session listing or started
+the fixture. The first valid launch in each fresh home used number 1.
+The separate pause driver caught a directory removed **after** preflight.
+That late denial correctly kept reservation 1 without a journal. The
+following successful launch used number 2. See `ngcli144`, case N,
+with builds `ngb144` and `ngd144`. Both used the December nightly in
+debug mode and reported duplicate library warnings at link time.
+
+Cases I through L, O and P passed in `nga144` and `ngp144`.
+`ngc144` passed the CLI check and safety scan of 4,053 files with
+zero findings. `ngm144` passed the check-mode gate. The design and
+implementation received independent scoped reviews. These results
+cover the preflight change only. Explicit JSON, the complete package
+and catalog gates and final integration remain open.
+
+The separate Veil searches for `workflowcli.qnt` and `transfer.qnt`
+both timed out with **no verdict** after 180 seconds. The original
+records remain interrupted because process cleanup reported EPERM.
+`wtimes143` cross-checks the original transcripts `wfv140` and
+`wtv140` against their input keys
+`bc12319c05e8f6a95d38a847cfae12a56590bc5de0130248e0fa37aa805b5d89`
+and `fbc5206eca4f098ea57eba123d5a812a765f6aa4ecb0da2e2340278b746cfeff`.
+Neither search was repeated or counted as passed.
+
+## Noko workflow roles on 2027-01-01
+
+The role policy at `887a257d6` passed independent P0/P1 review. The
+seven migration bundles now select Claude Opus 5.6 for design review,
+design revision and review. The completion slice selects it for both
+reviews. This accounts for 23 local nodes. The editor still needs an
+independent review. Astra and Sol keep their completion assignments with
+both speed modes disabled. Local Riela definitions stay ignored.
+
+The role checker verified both completion bundles, the seven migration
+bundles and ten generated jobs. The 30 policy and proof-role tests and the
+offline queue checks passed. Of 58 feature tests, 56 passed on the first
+attempt. The two CLI tests refused the scratch checkout's physical output
+directory under the Mac's external output policy. Those two passed with a
+private default config in the same checkout. The shared settings did not
+change. Actual independent reviews of the CLI encoder, this policy and
+Wrike read-back all recorded provider `claude-code`, model
+`claude-opus-5-6` and successful completion. Historical reviewer records
+remain unchanged.

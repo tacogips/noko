@@ -28,13 +28,16 @@ class AgentsGuidance(unittest.TestCase):
         for role, (backend, model) in rows.items():
             self.assertEqual((backend, model), ROWS[role][:2], role)
 
-    def test_reviewers_share_one_profile_and_repairs_share_another(self):
+    def test_reviewers_and_design_revision_use_opus(self):
         p = checker.PROFILES
-        self.assertEqual(p['design-review'], p['review'])
-        self.assertEqual(p['design-revision'], checker.NEON)
+        self.assertEqual(p['design-review'], checker.OPUS)
+        self.assertEqual(p['review'], checker.OPUS)
+        self.assertEqual(p['design-revision'], checker.OPUS)
         for role in ('implement', 'test'):
             self.assertEqual(p[role], checker.SONNET)
-        self.assertEqual(len({v[2] for v in p.values()}), 3)
+        self.assertEqual({v[2] for v in p.values()}, {'codexAdditionalArgs', 'claudeAdditionalArgs'})
+        self.assertEqual(checker.ARG_KEYS, {'codexAdditionalArgs', 'claudeAdditionalArgs',
+                                            'antigravityAdditionalArgs'})
 
 
 if __name__ == '__main__':
