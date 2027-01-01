@@ -384,13 +384,8 @@ run_delete :: proc(owner: ^catalog.Owner, caller: catalog.Caller, request: workf
 }
 
 // args starts at the verb and passed workflowcli.claims.
-workflow_cli_main :: proc(args: []string) -> int {
-	return workflow_cli_main_with_reply(args, nil)
-}
-
 // The override's backing arena and allocator state live through command return.
-@(private)
-workflow_cli_main_with_reply :: proc(args: []string, override_allocator: Maybe(mem.Allocator)) -> int {
+workflow_cli_main :: proc(args: []string, override_allocator: Maybe(mem.Allocator) = nil) -> int {
 	fr.native_ignore_sigpipe()
 	arena: virtual.Arena
 	if virtual.arena_init_growing(&arena) != nil {

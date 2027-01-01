@@ -231,7 +231,7 @@ mutation_child :: proc(f: Mutation_Fixture, root: catalog.Verified_Root, args: [
 	code: int
 	switch mode {
 	case .Workflow:
-		code = workflow_cli_main_with_reply(args, mem.Allocator{mutation_reply_allocator, &probe})
+		code = workflow_cli_main(args, mem.Allocator{mutation_reply_allocator, &probe})
 	case .Package_Init:
 		result := pkgcli.run(args, f.project, f.home)
 		code = result.code
