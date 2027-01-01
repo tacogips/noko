@@ -1,12 +1,44 @@
 # Standalone Wrike validation
 
-## Decision at 9b355246e
+## Decision for review at 56b42f202
 
-**Keep the compiler on the full reader. The four package gates remain open.**
-The smallest useful next review after the builder is a resource counterexample
-and a single-source field layout. Neither licenses a parser change. In particular,
-even a mathematically perfect recognizer of valid field lists can change which
-plans compile when memory is scarce.
+**Specialize only the seven generated saved reads. Keep the compiler on
+the full reader pending approval and proof. All four package gates are open.**
+The coordinator selected one bounded, typed field-selection check shared
+by standalone compilation and saved worker preparation. Its language must
+be exactly the restriction of the pinned decision to the image defined
+below. There is no second generic parser, independent grammar, schema
+replica, document AST API, variable language, interpreter or REST executor.
+
+The distinction matters for three tracked contracts.
+
+* [Flowplan](../../odin/flowplan/design.md) requires headless compilation
+  with the supplied allocator, no ambient allocator or callbacks, bounded
+  storage and first failure. The standalone caller in
+  `native_service_test.odin` must still compile, overwrite, export and
+  recompile. The current read probe's ambient scratch is a discrepancy
+  to remove on that branch. It grants no exception for new code.
+* [Service workflow](serviceworkflow.md) retains the existing CLI alias
+  parser, typed builders before credentials, closed literals and canonical
+  rights. Saved operands cannot supply documents, variables or multiple
+  roots. Preserve the entire accepted selection language, including cases
+  beyond the examples, and all refusals hardened by the containment scan.
+* [Service operations](serviceoperations.md), [integration parity](parity-integrations.md)
+  and the [user guide](../connectors/wrike.md) require the pinned parser
+  and closed schema for translation, expanded grants before dispatch and
+  the same checked executor on run and resume. Every real document still
+  goes through that engine, including live direct reads. Preserve the full
+  dry reference independently too.
+
+This revises the resource and policy proposals reviewed in
+`wrike-standalone-resource-strategy-review.json` using
+`feasible-wrike-validation-options.json`. Explicit review must accept the
+specialization as satisfying the single-parser rule for standalone saved
+validation alone before replacing literal invocation there. Selection for
+review grants no implementation approval. Handwritten bounded evaluation
+and emitted restricted tables have the same proof and correspondence burden.
+Mechanical generation is optional. If literal invocation remains required,
+keep the existing edge open pending an approved shared upstream solution.
 
 The evidence under `.riela/incoming/` has different scopes.
 
@@ -23,7 +55,9 @@ The evidence under `.riela/incoming/` has different scopes.
 * `wrike-pure-decision-review.json` accepts the observation point and
   reference in incoming `wrike-direct-equivalence.md` and conditionally
   approves only the builder move. F-2's source prerequisite is present.
-  The builder is still in reader here. Metadata, reduction, limit reasoning
+  This baseline still defines direct in reader.
+  Builder change `65f5f2095` is separately under test. Assume neither
+  integration nor acceptance. Metadata, reduction, limit reasoning
   and proof/switch sections remain **unapproved**. This proposal does not
   supersede those gates or the single-parser requirement.
 
@@ -38,7 +72,7 @@ from flowplan.
 
 A literal call to this engine needs its implementation. No allowed shared
 implementation of that call was found. Graphdoc also imports vendor. Calendar
-and Google Analytics selection rules differ. A new handwritten recognizer,
+and Google Analytics selection rules differ. An independent recognizer,
 schema replica, precomputed answers, copied or repackaged vendor sources,
 dynamic linkage, build flags or a side process cannot satisfy this contract.
 Nor can mandatory injection preserve standalone callers, or optional
@@ -68,7 +102,7 @@ wrike_node :: proc(plan: ^Plan, index: Node_Index) -> (Wrike_View, bool)
    separate verified-bundle precondition. Keep description rights, origin,
    revision, checked compile and effective-byte recheck in order.
 2. Preserve closed keys, decoded duplicates and related sites, operation,
-   version 1, account, literal and type errors, 4096 decoded bytes per
+   version 1, 64-byte account limit, literal and type errors, 4096 decoded bytes per
    operand and the empty description exception. Keep unseen-value refusal,
    exact flags, synthetic canonical grant, effect plan flag, field containment
    scan, `spec.parse` including host and `operand_options_valid`. Public views
@@ -82,7 +116,8 @@ wrike_node :: proc(plan: ^Plan, index: Node_Index) -> (Wrike_View, bool)
    explicit unresolved reader grant rejection, then `build_effect`, including
    disjoint lists, correlation, distinct matching list/get reader for
    create/update and group confirmation with no reader authority.
-4. Only on read success build the bytes, then validate only if built. Keep
+4. In the reference only on read success build the bytes, then validate
+   only if built. Preserve this short circuit in the specialized decision. Keep
    `.Invalid_Value` at the operands token on false, earlier errors first,
    exact phase, spans, related sites and compiler allocation diagnostics.
    Preserve native graph exclusivity and typed arm checks. Projection and
@@ -104,13 +139,18 @@ execute :: proc(q: ^Query, allocator := context.allocator) -> ([]u8, bool)
 Forward only direct, preserving request validation even for nonsaved callers,
 all formatting, defaults, JSON key order, allocation sequence and failed
 buffer behavior. Ignore both outputs on false. Keep selection, request and
-effect borrows synchronous. Generated strings borrow caller arena storage
-including dynamic capacity. Never delete a shortened slice. Keep the local
-dynamic arena in `wrike_view_valid` with destruction on every exit, nested
-scratch cleanup and response destruction with the original allocator. No
-scratch, callback data or authority escapes. Publish owned source and pool
-once on success, zero owner on failure. Plan views borrow until release.
-Keep overwrite, export, recompile, digest and spans byte exact.
+effect borrows synchronous. The direct pair is for arena use. The caller owns the
+arena through the last use of both strings, including failed partial
+builds and JSON temporaries. The variables string views a dynamic buffer
+whose capacity it cannot convey. Never free it as an exact allocation.
+Keep the existing allocator API and lifetime requirements for other callers.
+In the reference and forwarding change, destroy the local dynamic arena
+in `wrike_view_valid` on every exit. Keep reader scratch local, destroy the
+engine response with its original allocator and preserve the separately
+owned live body copy. The dry probe returns no body. No scratch, callback
+data or authority escapes. Publish owned source and pool once on success,
+zero owner on failure. Plan views borrow until release. Keep overwrite,
+export, recompile, digest and spans byte exact.
 
 ## The actual reference domain and F-1
 
@@ -124,11 +164,12 @@ For D, R builds with r and s.options[.Select] then invokes reader.validate
 with that document and variables, s.grants, single true, empty operation,
 zero result override, s.options[.Sink_Grant] and the same arena. No extra
 predicate belongs inside R. If ever approved, the replacement boundary
-would be a synchronous, non-authorizing operation in a pure Wrike child
+would be a synchronous, non-authorizing operation in the existing pure
+`reader/request` package
 
 ```odin
-validate_saved :: proc(r: req.Request, fields: string, grants: [spec.ID]bool,
-                       sink_grant: string, a: mem.Allocator) -> bool
+validate_saved :: proc(r: Request, fields: string, grants: [spec.ID]bool,
+                       sink_grant: string) -> bool
 ```
 
 Its equivalence domain is exactly the tuples supplied by D. Retain equality
@@ -139,67 +180,123 @@ isolated reader can pass with available memory. The saved constructor refuses
 before building. Test both observations, plus missing, extra, unsafe and
 matching sinks. Never strengthen reader.validate or infer a create grant.
 
-## First independent review after the builder
+## Shared decision and ownership
 
-**Try to falsify resource equivalence first.** Outside all pure closures,
-freeze the pre-move reader and compare the forwarded builder, then record
-allocator requests and releases for the valid tasks.get T with `id title`
-from `native_service_test.odin`. Separate plan allocator, ambient context,
-local arena backing, nested scratch and explicit response allocator. First
-establish success, then fail each observed allocation or resize separately,
-including a mount backing request and the final response copy. Compare
-direct calls, public views and full compilation with identical allocator
-policies. Track subsequent calls on the same budget and cleanup on refusal.
-This is an offline external test proposal, independent of metadata or a
-new algorithm. No production hooks.
+After separate approval, replace only the successful read continuation
+in `flowplan/native_wrike.odin` with `req.validate_saved`. Keep the
+`wrike_selection` and `direct_request` checks there. Remove the parent
+reader import only at the final switch. The proposed checker consumes
+borrowed bytes synchronously and returns only a bool. It uses the seven
+template descriptors, walks the inserted bytes or default under the
+derived object type, and accounts for fixed context and all limits below.
+It may omit physical construction only where proved equivalent.
 
-There is a concrete distinguishing experiment. Reader sets the temporary
-allocator for variables and envelope. The pin's `mount.odin` uses
-`context.allocator` for its own request arena and allocates visit colors
-for the 15 types in the input-cycle loop. A backing OOM there can reject
-a valid document before parsing. `execute_json_policy` separately uses the
-explicit allocator for a sticky-OOM arena (16 KiB blocks, 64 byte out-of-band
-threshold per `ctx.odin`) and copies even the dry response out. Failure of
-the final copy yields Out_Of_Memory even after dispatch. A reducer omitting
-one of these demands can succeed under a policy that denies just that
-request. A fixed stack buffer or arbitrary reservation changes this
-experiment. The compiler's explicit allocator alone need not control those
-failures. Neither unconditional mount success nor identical outcomes under
-all allocators follows from logical bounds.
+At the saved worker in `runhost/wrike_darwin.odin`, after
+`native_wrike_grant`, selection and successful reconstruction, have a
+saved-only reader entry run that same checker over the same tuple before
+calling ordinary `direct` with the worker allocator. Preserve refusal on
+failure, the independently matched `grant.create_grant` in Query_Options,
+full `validate_query` before inspect and query reinspection. Keep the
+worker arena alive through consumption. No permission bit or cached result
+travels with the plan. Never infer saved provenance from `single`.
+Leave `read_identity` rebuilding and validating before inspect and committing
+the actual bytes. Keep CLI direct, query/file, lookup, tracker and arbitrary
+reader callers outside the specialization. Never add an early selection
+check to public direct or put the checker inside the reference oracle.
 
-## Separately reviewable static layout for F-4
+Use fixed, invocation-local scratch with no heap or ambient arena on the
+specialized read path. Keep existing effect arena initialization and
+destruction on the effect path under separate ownership. Use checked byte
+spans, at most eight active set frames and at most 1000 merged field slots
+plus a distinguished parent sentinel. Intern by parent index and complete
+response-key bytes. Retain field identity, type and included order. Reuse
+the same child for repeated objects and parent for inline fragments, even
+under exclusion. Bound lookup work by the fixed occurrence limit and
+charged name bytes. Prove offset mapping through any envelope transformation
+before borrowing original spans. Check capacity, subtraction, addition,
+products and narrowing before use. Prove actual frame sizes, call stack
+and lifetimes on both targets, including default storage and refusal paths.
+No input-sized stack, shared mutable workspace or unchecked growth.
 
-If a shared consumer is viable, move only the ordered output descriptors
-once to `reader/output` (alias `outdef`, imports only spec). Keep reader's
-private input objects, enums, arguments and callbacks. Do not add this
-dependency merely to obtain a second copy of the schema. Proposed value
-API, following the fixed constant arrays in
-`connectors/googleanalytics/spec/googleanalytics_input_data.odin`
+Preserve the 8 MiB Preparation including tape, 2 MiB Backing and
+12,853,248-byte compiler budget excluding overhead, with size assertions.
+If fixed stack use cannot be justified, reopen layout review. A bounded
+scratch member must fit existing Preparation and budget, be wired through
+both `prepare` and `declared_parameters`, and still leave a bounded
+standalone public view and worker solution. No hidden allocator fallback.
+
+## Actual failure contract and offline witness
+
+Compare decisions exactly when storage operations succeed. At every actual
+failure require bounded, leak-free refusal and the existing diagnostic at
+that site. Preserve oversize then empty source before nil allocator
+(Syntax Limit, Invalid_Json, Out_Of_Memory respectively). Preparation or
+Backing allocation failure returns nil Plan and Resolution Out_Of_Memory.
+A compiler schema allocation failure must set `Schema.allocation_failed`
+for both schema callers, including Out_Of_Memory in parameter discovery.
+Ordinary invalid operands and an actual failed reference build or probe
+return false and map to operand Invalid_Value in schema. Never retry into
+success. Preserve earlier diagnostics. Clear sensitive storage, unwind
+partial owners in reverse with original pointers, sizes and allocators,
+zero partial Backing, leave no live allocation or publication and retain
+nil-safe repeated release.
+
+After builder integration only, characterize this offline outside pure
+closures with no production hooks. Compare the frozen pre-move builder
+with forwarding for exact requests, resizes, order, bytes, failures and
+cleanup. Use tasks.get T with `id title` from `native_service_test.odin`
+through direct calls, public views and compilation. Separate supplied
+compiler allocator, ambient context, arena backing, reader scratch and
+explicit response allocator. Measure each successful baseline and fail
+every actual allocation and resize in turn. Keep the compiler sweeps in
+`plan_test.odin`, `native_service_test.odin` and `command_test.odin` and
+every independently asserted count including `native_social_test.odin`.
+
+Mount's visit storage for 15 types uses ambient backing. The engine's
+sticky-OOM request arena and final dry-response copy use the explicit
+allocator. Denying one such request can make the reference refuse where
+fixed scratch succeeds. Record this distinction. Private request ordinals,
+matching remaining allocator budgets and simulated vendor allocations are
+outside the specialization contract. The witness gates forwarding parity
+and actual failure safety only.
+
+## Ordered typed schema and templates, separately gated
+
+Use `reader/request` (alias `req`) for the shared values, retaining its
+spec-only repository dependency. Reader and the proposed direct child
+already need the request type. Avoid a new output package. Keep private
+inputs, enums, argument arrays and callbacks in reader. Proposed value API
 
 ```odin
 Wrap :: enum u8 {Invalid, Plain, Required, List_Required_Items, Required_List_Required_Items}
 Ref :: struct {name: string, wrap: Wrap}
 Field :: struct {name: string, result: Ref}
-Root :: struct {op: spec.ID, result: Ref}
+Form :: enum u8 {Invalid, Get, Scope, Paged_Scope, Download}
+Root :: struct {op: spec.ID, result: Ref, form: Form, defaults: string}
 ```
 
-Export one literal string constant per object and one `[?]Field` constant
-per object in current type order (Task, TaskDates, CustomFieldValue,
-MetadataEntry, Folder, ProjectDetail, Attachment, DownloadedFile,
-TaskConnection, PageInfo), plus `ROOTS :: [7]Root` in query order. Use
-object constants for references. A pure consumer can index these values
-directly. No pointer to constant-array storage is required. Preserve every
-field in order, including String status and importance and list item
-nullability. Keep the spec row as root spelling authority.
+Define one literal name and one fixed constant field array per object in
+type order (Task, TaskDates, CustomFieldValue, MetadataEntry, Folder,
+ProjectDetail, Attachment, DownloadedFile, TaskConnection, PageInfo).
+Keep every field in order, including String status and importance and
+list item nullability. Use object constants for references. Use one
+`ROOTS :: [7]Root` in query order and one template per form for declaration,
+argument references and surrounding spaces and braces. Paged_Scope wraps
+nodes and the fixed pageInfo sibling. Derive the insertion type from
+the result or its nodes field. Index constants by value. Share defaults
+and templates with the direct child in a separate byte-parity change,
+preserving arbitrary selection insertion, variable encoding and allocation
+behavior. Google Analytics `INPUT_DATA :: []Model` is a slice constant.
+It supplies no evidence for fixed-array initialization.
 
 Use private reader adapters with these types
 
 ```odin
-as_ref :: proc "contextless" (r: outdef.Ref) -> gql.Type_Ref
-as_fields :: proc "contextless" (src: [$N]outdef.Field) -> [N]gql.Field_Def
+as_ref :: proc "contextless" (r: req.Ref) -> gql.Type_Ref
+as_fields :: proc "contextless" (src: [$N]req.Field) -> [N]gql.Field_Def
 ```
 
-Map the four forms in order to `gql.ty`, `ty_nn`, `ty_list_nn_items` and
+Map the four valid Wrap values in order to `gql.ty`, `ty_nn`, `ty_list_nn_items` and
 `ty_nn_list_nn_items`. Reject invalid constants in structural checks and
 map invalid to an empty reference refused by mount. Return a **fixed array
 by value**, filling each slot in order. Only literal strings and the pin's
@@ -211,7 +308,9 @@ types too. Bind each query root by constant index to the matching spec
 field and adapted result, retaining the same named argument arrays and
 resolve_query. Require exact positional op checks against the frozen roots.
 
-This distinguishes constant data from package variables. The existing
+Root spellings come from `spec.get(op).field`. `spec.TABLE := [ID]Row`
+is a package variable. Its initialization must precede reader query root
+initialization. Never evaluate that lookup in a constant expression. The existing
 `schema.odin` already initializes variables using contextless gql constructors.
 No runtime calls in constant expressions, procedural enumeration at startup,
 registration, init hook, self-referential returned struct, lazy cache or
@@ -221,8 +320,8 @@ reference for cycles. Keep `row_value` on the same three named arrays and
 `shape_value` on the same types. Storage must outlive mount, callbacks and
 projection, including concurrent callers. Require pinned compiler evidence
 for initialization order, generic array conversion, no extra allocator
-traffic and lifetime on both targets before adoption. If unsupported or
-cyclic, retain the existing schema. A procedure-only catalog is insufficient.
+traffic and lifetime on Darwin arm64 and amd64 before adoption.
+If unsupported or cyclic, retain the existing schema. A procedure-only catalog is insufficient.
 
 Compare every mounted name, kind, wrapper sequence, order, argument,
 default, enum, resolver binding and mount verdict to an independent frozen
@@ -231,14 +330,49 @@ scope matching, connection and download results, allocation failures and
 concurrent first calls. A static data move alone creates no new exact
 algorithm or state machine and leaves the vendor edge intact.
 
-## What would justify a reduction
+Do not implement metadata until the builder has landed and passed its
+own gates, an approved second pure consumer exists and the static layout
+has independent review and pinned compiler evidence. Require independent
+browser source and edge lock reconciliation for each delta even without
+a new package. Neither schema nor template work authorizes a recognizer.
 
-A future route would require a reviewed single authoritative implementation
-shared by the engine and standalone consumer, with genuine vendor-free
-ownership and distribution, or explicit approval of a mechanically derived
-specialization of that same semantics for standalone use. Neither artifact
-nor approval exists here. A second handwritten parser remains excluded.
-Do not start a reduction on the strength of the incoming sketch.
+## First Lean unit and subsequent proof gates
+
+Begin with a byte theorem for the generated document before JSON transport.
+Use two total definitions over lists of UInt8. Reference `buildDoc` follows
+the frozen `reader/query.odin:179–235` request guard and conditional
+concatenation with the original literal spellings. Candidate `image`
+looks up the seven typed descriptors independently and returns a prefix,
+effective insertion, suffix and insertion type. Freeze the reference
+independently of future shared data. For every D with supplied fields f,
+prove under successful storage that the document component is exactly
+`prefix ++ insertion ++ suffix`, with insertion chosen as f when nonempty
+and the specified default otherwise, matching root, insertion depth and
+both delimiter spaces. Prove the designated interval starts at prefix length,
+ends at prefix plus insertion length, and total length fits 65536. Split on
+the seven operations, derive the guard from construction, reduce literal
+concatenations and use the 4096 byte bound. Include malformed byte lists.
+State the first theorem with a successful witness on both sides, so
+agreement by mutual refusal cannot discharge it. In Lean notation with
+`Image` carrying byte lists and the typed context, the intended shape is
+
+```lean
+∀ v s r, D v s r →
+  ∃ i : Image, image r.op (fields s) = some i ∧
+    buildDoc r (fields s) = some (i.pre ++ i.body ++ i.post) ∧
+    i.body = (if fields s = [] then frozenDefault r.op else fields s) ∧
+    (i.pre.length + i.body.length + i.post.length ≤ 65536) ∧
+    frozenContext r.op i
+```
+
+Define `frozenContext` by seven explicit cases fixing both surrounding
+byte lists, object name and depth from the original schema and builder.
+Define D from the upstream operations, independent of either document
+function. No admitted bridge, shared template oracle or new axiom.
+Compare boundary vectors to frozen direct and mutate a wrapper space and
+tasks sibling independently. This unit establishes neither variables
+success nor lexical containment. Next prove variable construction and
+envelope decoding before relating any field walk to the raw insertion.
 
 Before implementing any exact reduction require independent Lean definitions
 of the pinned reference and proposed computation, proofs of the following
@@ -248,8 +382,8 @@ integer widths and allocator semantics. Assume well-formed live Odin storage,
 stable bytes during each borrow, legal allocator behavior and unmodified
 schema throughout. Quantify over arbitrary byte contents of supported
 public views, including malformed selections, and all source/binding/mode
-inputs. Do not assume parser success, UTF-8 identity, mount success or
-resource sufficiency in the final theorem.
+inputs. Derive mount and parsing outcomes. Assume no UTF-8 identity.
+Treat actual allocation failure separately from semantic rejection.
 
 1. **Decision.** For every D(v,s,r), with successful storage operations,
    the candidate on the tuple above terminates and returns true iff R does.
@@ -259,27 +393,28 @@ resource sufficiency in the final theorem.
    first error, limit kind and order, even when reader exposes only false.
    Retain the entire reader error surface for public callers. Any erased
    step needs an unreachability or observational equivalence lemma.
-2. **Resources.** For every D and identical initial resource environment,
-   including fallible allocators, the same observable verdict, failure
-   mapping, cleanup and remaining caller-visible resource state result.
-   Establish this by simulation of demands and returns on each allocator,
-   including order, sizes, alignment, growth, partial failures, sticky OOM,
-   copy and release, or prove indistinguishability for every allowed policy.
-   Include context changes and scratch lifetimes. Bound stack, indices,
-   counters and sizes before arithmetic or narrowing. Prove termination by
-   byte progress and bounded descent. If a policy distinguishes the two,
-   stop. Success with infinite memory and fail-closed behavior on a different
-   set of allocations do not prove this theorem.
-3. **Composition.** For every view, lift through failed selection, failed
-   construction and unchanged effects to identical `wrike_view_valid`.
-   For every enclosing call, preserve ordered diagnostics or identical
-   published bytes, spans, identity, ownership and downstream observations.
-   Include repeated definitions sharing a budget. Verify implementation
+2. **Resources.** Prove byte progress and bounded descent, work, stack,
+   workspace, indices and counters within the bounds above, including
+   malformed prefixes. Prove failure propagation at actual fallible steps.
+   Audit ownership and verify native cleanup and diagnostic mapping with
+   fault injection separately. Existing Flowplan arithmetic proofs do not
+   cover lexing, reader equivalence or allocator unwinding.
+3. **Composition.** With successful storage, lift through failed selection,
+   failed construction and unchanged effects to identical `wrike_view_valid`
+   for every view. Preserve ordered diagnostics or identical published
+   bytes, spans, identity, ownership and downstream observations for every
+   enclosing call. Include repeated definitions. Handle first actual
+   failure separately under the resource contract. Verify implementation
    correspondence separately before switching. No proof by comparing a
    candidate to itself or by assuming its grammar equals the pin.
 
-The decision theorem needs the following specific lemmas if using the
-incoming field-occurrence argument.
+For the merge proof relate the pin's ordered Pnode children in
+`plan.odin:437–589` to occupied candidate slots by a parent-preserving
+bijection after each walk prefix. Prove fresh insertion, compatible reuse
+and conflicting refusal in both directions, including first included
+sequence and argument origin. Require `x:id x:id` to merge and `x:id x:title`
+and `dates { x:start } dates { x:due }` on Task to conflict even when
+one occurrence is skipped. Then discharge the following obligations.
 
 * Prove all seven builder images including JSON variables, wire object
   validation, marshalling and actual decoded envelope bytes or precise
@@ -350,6 +485,29 @@ incoming field-occurrence argument.
 No new persistent, concurrent or recovery transition is introduced. No new
 Quint model for these structural proposals or a synchronous decision.
 Existing proof and replay gates remain independent.
+
+## Order of independent decisions
+
+1. Freeze the original reader and builder outside the pure closures.
+   Review the policy and resource contract separately. Keep builder
+   integration and the post-integration witness independent of Lean work.
+2. Prove the restricted computation against the frozen source before
+   implementing it. Use its concrete descriptor consumer in the review
+   of schema ownership. Demonstrate static adaptation in isolation first.
+   If the second consumer or compiler evidence is missing, leave metadata
+   in reader. Never land a duplicate table to bootstrap the checker.
+3. Require separate approvals for metadata, template adaptation and
+   restricted evaluation. Stage their integration with the approved pure
+   consumer off the compiler path. Compare each increment to the frozen
+   baseline, including independent source correspondence and lock deltas.
+   Keep worker adoption and the final compiler switch separately reviewed.
+   No partial check may replace a full validation. On disagreement retain
+   the original path, minimize the case and reopen the affected proof.
+4. Removing the parent import targets the four vendor paths only. The exact
+   flowplan closure would require separate ownership work across native
+   families, preserving nominal public types and inverting dependencies
+   without cycles. No solution to that or Darwin host composition is
+   assumed here.
 
 ## Coordinator acceptance, still open
 
