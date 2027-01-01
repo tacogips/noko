@@ -6,7 +6,18 @@ VECTOR_SHA = "ace3c6d0bd20ba3d3331b0d9e7a24af50c6f79080343da782fb397d715e1ed99"
 RECORDS = ("diagnostic", "profile", "builds", "rosters", "transcripts", "comparisons")
 BUILD_TARGETS = ("replay", "desktopimageTests", "replayTests")
 LANES = ("directed", "random")
+ORIGINS = ("held", "current")
 VARIABLES = ["input", "op", "reply", "requested", "s"]
+REPLAY_PACKAGE = "/tests/desktop_image/replay"
+IMAGE_PACKAGE = "/odin/desktopimage"
+GUARD_SOURCE = IMAGE_PACKAGE + "/mutants_test.odin"
+FORMAL_COMMANDS = {
+    "directed": ("quint", "test", MODEL, "--backend", "rust", "--match", "_run$",
+                 "--seed", "12345", "--out-itf", "{test}.itf.json"),
+    "random": ("quint", "run", MODEL, "--backend", "rust", "--invariant", "safe",
+               "--max-samples", "1000", "--max-steps", "80", "--seed", "12345",
+               "--n-traces", "1000", "--out-itf", "{seq}.itf.json"),
+}
 REFUSALS = ("malformed-json", "duplicate-key", "trace.states row count", "trace.vars",
             "row.#meta.index", "requested", "row")
 REFUTATIONS = ("outerFirst", "skipAppTicket", "reuseAppAcceptance", "hashBeforeStaple",
@@ -55,6 +66,15 @@ CONTROLS = (
 
 MAX_INTEGER = (1 << 63) - 1
 MAX_LOG = 16 * 1024 * 1024
+MAX_TIMESTAMP = 8_640_000_000_000_000
+# The zone character class excludes ASCII "(" and ")".
+DESCRIPTION = re.compile(
+    r"Created by Quint on (?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) "
+    r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) "
+    r"(?:0[1-9]|[12][0-9]|3[01]) [0-9]{4} "
+    r"(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9] "
+    r"GMT[+-](?:[01][0-9]|2[0-3])[0-5][0-9] \([ -'*-~]+\)"
+)
 EMPTY_SHA = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
 
@@ -148,18 +168,26 @@ class Pins:
         return set(paths)
 
 
-def launch(value, pins, at):
-    fields(value, ("executable", "argv", "cwd", "environmentSha256", "timeoutSeconds",
+def launch(value, lane, pins, at):
+    fields(value, ("executable", "argv", "cwd", "environmentSha256", "attemptTimeoutSeconds",
                    "exit", "stdout", "stderr"), at)
     pins.add(value["executable"], f"{at}.executable")
+    absolute(value["cwd"], f"{at}.cwd")
+    command = FORMAL_COMMANDS[lane]
     argv = value["argv"]
-    array(argv, 1, 4096, f"{at}.argv")
+    argc = 5 + len(command)
+    array(argv, argc, argc, f"{at}.argv")
     for arg in argv:
         text(arg, f"{at}.argv")
     literal(argv[0], value["executable"]["path"], f"{at}.argv[0]")
-    absolute(value["cwd"], f"{at}.cwd")
+    literal(argv[1:4], ["-B", value["cwd"] + "/scripts/migration/formal.py", "--reason"],
+            f"{at}.argv: wrapper")
+    require(re.fullmatch(r"formal-origin:[0-9a-f]{32}", argv[4]), f"{at}.argv: invocation reason")
+    literal(argv[5:-1], list(command[:-1]), f"{at}.argv: {lane} producer command")
+    absolute(argv[-1], f"{at}.argv: output template path")
+    require(argv[-1].endswith("/" + command[-1]), f"{at}.argv: output template name")
     hex_string(value["environmentSha256"], 64, f"{at}.environmentSha256")
-    integer(value["timeoutSeconds"], 1, 180, f"{at}.timeoutSeconds")
+    literal(value["attemptTimeoutSeconds"], 180, f"{at}.attemptTimeoutSeconds")
     integer(value["exit"], 0, 255, f"{at}.exit")
     pins.add(value["stdout"], f"{at}.stdout", stream=True)
     pins.add(value["stderr"], f"{at}.stderr", stream=True)
@@ -221,10 +249,47 @@ def metadata_value(value, at, depth=0):
             text(value, at)
 
 
+def generated_value(key, value, at):
+    if key == "timestamp":
+        integer(value, 1, MAX_TIMESTAMP, at)
+    else:
+        text(value, at, 128)
+        require(DESCRIPTION.fullmatch(value), at)
+
+
+def same_metadata(value, expected, at):
+    require(type(value) is type(expected), at)
+    if type(expected) is dict:
+        fields(value, expected, at)
+        for key, item in expected.items():
+            same_metadata(value[key], item, f"{at}.{key}")
+    elif type(expected) is list:
+        array(value, len(expected), len(expected), at)
+        for index, (item, wanted) in enumerate(zip(value, expected)):
+            same_metadata(item, wanted, f"{at}[{index}]")
+    else:
+        literal(value, expected, at)
+
+
+def trace_metadata(record, meta, *, run, actual_sha256, expected_sha256):
+    """Check metadata against a validated lane and the caller's per-file origin pin."""
+    hex_string(expected_sha256, 64, "trace pin")
+    literal(actual_sha256, expected_sha256, "trace hash differs from its origin pin")
+    stable, generated = record["metadata"], record["generated"]
+    fields(meta, stable.keys() | generated.keys(), "trace.#meta")
+    for key, expected in stable.items():
+        if key == "source" and "{test}" in expected:
+            text(run, "trace declaration")
+            expected = expected.replace("{test}", run, 1)
+        same_metadata(meta[key], expected, f"trace.#meta.{key}")
+    for key in generated:
+        generated_value(key, meta[key], f"trace.#meta.{key}")
+
+
 def profile(value, review, pins):
     literal(value["variables"], VARIABLES, "profile.variables")
     versions = value["versions"]
-    fields(versions, ("held", "current"), "profile.versions")
+    fields(versions, ORIGINS, "profile.versions")
     for origin, tools in versions.items():
         fields(tools, ("raven", "quint", "evaluator"), f"profile.versions.{origin}")
         for tool, version in tools.items():
@@ -232,20 +297,33 @@ def profile(value, review, pins):
                 continue
             text(version, f"profile.versions.{origin}.{tool}")
     fields(value["lanes"], LANES, "profile.lanes")
+    samples = set()
     for lane, record in value["lanes"].items():
         at = f"profile.lanes.{lane}"
-        fields(record, ("metadata", "heldSample", "currentSample"), at)
+        fields(record, ("metadata", "generated", "heldSample", "currentSample"), at)
         meta = record["metadata"]
         require(type(meta) is dict and {"format", "status", "source"} <= meta.keys(), f"{at}.metadata")
         metadata_value(meta, f"{at}.metadata")
         literal(meta["format"], "ITF", f"{at}.metadata.format")
         literal(meta["status"], "ok", f"{at}.metadata.status")
         literal(meta["source"], review["source"][lane], f"{at}.metadata.source")
-        pins.add(record["heldSample"], f"{at}.heldSample")
-        pins.add(record["currentSample"], f"{at}.currentSample")
+        generated = record["generated"]
+        require(type(generated) is dict and generated.keys() <= {"timestamp", "description"}
+                and not generated.keys() & meta.keys(), f"{at}.generated")
+        for sample in ("heldSample", "currentSample"):
+            pins.add(record[sample], f"{at}.{sample}")
+            path = record[sample]["path"]
+            require(path not in samples, f"{at}.{sample}: reused sample path")
+            samples.add(path)
+        for key, observed in generated.items():
+            fields(observed, ORIGINS, f"{at}.generated.{key}")
+            for origin, example in observed.items():
+                generated_value(key, example, f"{at}.generated.{key}.{origin}")
+            if record["heldSample"]["sha256"] == record["currentSample"]["sha256"]:
+                literal(observed["held"], observed["current"], f"{at}.generated.{key}: same sample bytes")
 
 
-def builds(value, modes, review, pins):
+def builds(value, modes, review, guard, pins):
     pins.add(value["compiler"], "builds.compiler")
     literal(value["compiler"]["path"], review["compiler"], "builds.compiler.path")
     require(value["compiler"]["path"].endswith("/odin"), "builds.compiler.path")
@@ -254,6 +332,16 @@ def builds(value, modes, review, pins):
             "builds.compilerVersion")
     paths = pins.group(value["toolchain"], "builds.toolchain", minimum=1)
     require(paths >= review["toolFiles"].keys(), "builds.toolchain roster")
+    checkout = guard["path"].removesuffix(GUARD_SOURCE)
+    require(checkout and checkout != guard["path"], "rosters.guardSource.path")
+    replay_sources = tuple(REPLAY_PACKAGE + "/" + file for file in
+                           ("main.odin", "wire.odin", "compare.odin"))
+    required_sources = {
+        "replay": replay_sources,
+        "desktopimageTests": (GUARD_SOURCE, IMAGE_PACKAGE + "/transition.odin",
+                              IMAGE_PACKAGE + "/types.odin"),
+        "replayTests": (*replay_sources, REPLAY_PACKAGE + "/replay_test.odin"),
+    }
     fields(value["byMode"], modes, "builds.byMode")
     for mode, targets in value["byMode"].items():
         fields(targets, BUILD_TARGETS, f"builds.{mode}")
@@ -261,8 +349,18 @@ def builds(value, modes, review, pins):
             at = f"builds.{mode}.{target}"
             fields(record, ("dependencies", "link"), at)
             dependencies(record["dependencies"], pins, f"{at}.dependencies")
+            sources = record["dependencies"]["source_files"]
+            require(sources.keys() >= {checkout + path for path in required_sources[target]},
+                    f"{at}: missing package source")
             if target == "replay":
                 literal(record["dependencies"], review["dependencies"][mode], f"{at}.dependencies")
+                require(not any(path.startswith((checkout + IMAGE_PACKAGE + "/",
+                                                 checkout + REPLAY_PACKAGE + "/"))
+                                and path.endswith("_test.odin") for path in sources),
+                        f"{at}: test source in runtime closure")
+            elif target == "desktopimageTests":
+                require(not any(path.startswith(checkout + REPLAY_PACKAGE + "/") for path in sources),
+                        f"{at}: replay package source")
             link(record["link"], paths, pins, f"{at}.link")
 
 
@@ -332,7 +430,7 @@ def transcripts(value, pins):
         fields(sample, ("originKey", "origin", "launch"), at)
         hex_string(sample["originKey"], 64, f"{at}.originKey")
         pins.add(sample["origin"], f"{at}.origin")
-        launch(sample["launch"], pins, f"{at}.launch")
+        launch(sample["launch"], lane, pins, f"{at}.launch")
         literal(sample["launch"]["exit"], 0, f"{at}.launch.exit")
         require(sample["launch"]["stdout"]["length"] > 0, f"{at}.launch.stdout")
 
@@ -384,8 +482,8 @@ def validate(index, records, *, modes):
     review = records["diagnostic"]
     diagnostic(review, modes, pins)
     profile(records["profile"], review, pins)
-    builds(records["builds"], modes, review, pins)
     rosters(records["rosters"], modes, pins)
+    builds(records["builds"], modes, review, records["rosters"]["guardSource"], pins)
     transcripts(records["transcripts"], pins)
     comparisons(records["comparisons"], pins)
     require(not pins.absent & pins.by_path.keys(), "pinned path marked absent")

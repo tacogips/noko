@@ -39,6 +39,21 @@ def pin_subordinates(bundle):
         bundle["index"][name]["sha256"] = sha256(raw).hexdigest()
 
 
+def sample_metadata(profile, lane, origin, run):
+    record = profile["lanes"][lane]
+    meta = deepcopy(record["metadata"])
+    if run is not None:
+        meta["source"] = meta["source"].replace("{test}", run, 1)
+    meta.update({key: values[origin] for key, values in record["generated"].items()})
+    return meta
+
+
+def sample_hash(profile, meta):
+    # The row is a placeholder. These examples exercise only metadata and raw hashes.
+    trace = {"#meta": meta, "vars": profile["variables"], "states": [{"#meta": {"index": 0}}]}
+    return sha256(json.dumps(trace, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
 class ReviewSchemaV1Test(unittest.TestCase):
     def setUp(self):
         path = HERE / "fixtures/review-v1-synthetic.json"
@@ -70,6 +85,21 @@ class ReviewSchemaV1Test(unittest.TestCase):
                                     for row in roster])
         self.assertEqual([sum(p.exit == code for p in cases) for code in range(3)], [1, 6, 14])
 
+    def test_wrapper_samples_use_the_complete_planned_producer_commands(self):
+        from check import formal_plan
+        from inventory import expected_inventory
+
+        self.validate(self.bundle)
+        producers = {producer.label: producer for producer in formal_plan(expected_inventory())}
+        samples = self.bundle["records"]["transcripts"]["samples"]
+        for lane, sample in samples.items():
+            with self.subTest(lane=lane):
+                producer = producers[f"image-{lane}"]
+                actual = sample["launch"]["argv"][5:]
+                self.assertIsNone(producer.reason)
+                self.assertEqual(tuple(actual[:-1]), producer.argv[:-1])
+                self.assertEqual("{output}/" + Path(actual[-1]).name, producer.argv[-1])
+
     def test_wire_rules(self):
         self.assertEqual(decode_fixture(b"[-9223372036854775808,0,9223372036854775807]"),
                          [-9223372036854775808, 0, 9223372036854775807])
@@ -77,6 +107,66 @@ class ReviewSchemaV1Test(unittest.TestCase):
                     b"true false", b"NaN", b"Infinity", b"9223372036854775808", b"-9223372036854775809"):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 decode_fixture(bad)
+
+    def test_generated_metadata_varies_across_origins_and_within_lane(self):
+        self.validate(self.bundle)
+        profile = self.bundle["records"]["profile"]
+        for lane, run in (("directed", "release_a_run"), ("random", None)):
+            record = profile["lanes"][lane]
+            for origin in ("held", "current"):
+                meta = sample_metadata(profile, lane, origin, run)
+                schema.trace_metadata(record, meta, run=run, actual_sha256=sample_hash(profile, meta),
+                                      expected_sha256=record[origin + "Sample"]["sha256"])
+
+        record = profile["lanes"]["random"]
+        current = sample_metadata(profile, "random", "current", None)
+        held = sample_metadata(profile, "random", "held", None)
+        self.assertEqual({key for key in current if current[key] != held[key]},
+                         {"description", "timestamp"})
+        # Another independently pinned position in the current lane can have another stamp.
+        next_current = {**current, "timestamp": current["timestamp"] + 1}
+        next_pin = sample_hash(profile, next_current)
+        self.assertNotEqual(next_pin, record["currentSample"]["sha256"])
+        schema.trace_metadata(record, next_current, run=None, actual_sha256=next_pin,
+                              expected_sha256=next_pin)
+        for changed in (held, next_current):
+            with self.subTest(timestamp=changed["timestamp"]), self.assertRaisesRegex(
+                    schema.InvalidSchema, "trace hash differs from its origin pin"):
+                schema.trace_metadata(record, changed, run=None, actual_sha256=sample_hash(profile, changed),
+                                      expected_sha256=record["currentSample"]["sha256"])
+
+    def test_refuse_unreviewed_metadata_even_with_a_matching_file_pin(self):
+        profile = self.bundle["records"]["profile"]
+        record = profile["lanes"]["random"]
+        meta = sample_metadata(profile, "random", "current", None)
+        for changed in (
+            {**meta, "timestamp": True},
+            {**meta, "timestamp": str(meta["timestamp"])},
+            {**meta, "timestamp": 0},
+            {**meta, "timestamp": schema.MAX_TIMESTAMP + 1},
+            {**meta, "description": 1},
+            {**meta, "description": "Created by Quint yesterday"},
+            {**meta, "description": meta["description"].replace("00:00:00", "24:00:00")},
+            {**meta, "description": meta["description"].replace("(Coordinated", "(" + "a" * 128)},
+            {key: value for key, value in meta.items() if key != "timestamp"},
+            {key: value for key, value in meta.items() if key != "description"},
+            {**meta, "unreviewed": 1},
+            {**meta, "format-description": "another literal"},
+            {**meta, "source": "specs/other.qnt"},
+        ):
+            with self.subTest(meta=changed), self.assertRaises(schema.InvalidSchema):
+                pin = sample_hash(profile, changed)
+                schema.trace_metadata(record, changed, run=None, actual_sha256=pin, expected_sha256=pin)
+
+        run = "release_a_run"
+        record = profile["lanes"]["directed"]
+        self.assertEqual(record["generated"], {})
+        original = sample_metadata(profile, "directed", "held", run)
+        for changed in ({**original, "timestamp": original["timestamp"] + 1},
+                        {**original, "source": original["source"].replace(run, "release_b_run")}):
+            with self.subTest(meta=changed), self.assertRaises(schema.InvalidSchema):
+                pin = sample_hash(profile, changed)
+                schema.trace_metadata(record, changed, run=run, actual_sha256=pin, expected_sha256=pin)
 
     def test_refuse_wrong_shape_and_conflicting_pins(self):
         cases = [
@@ -104,8 +194,13 @@ class ReviewSchemaV1Test(unittest.TestCase):
             (("records", "profile", "versions", "current", "quint"), None),
             (("records", "profile", "lanes", "directed", "metadata", "source"), "specs/other.qnt"),
             (("records", "profile", "lanes", "random", "metadata", "status"), True),
-            (("records", "profile", "lanes", "random", "metadata", "reviewSample", "ordinal"), 0.0),
-            (("records", "profile", "lanes", "random", "metadata", "reviewSample", "ordinal"), 1 << 63),
+            (("records", "profile", "lanes", "random", "metadata", "format-description"), {"ordinal": 0.0}),
+            (("records", "profile", "lanes", "random", "metadata", "format-description"), {"ordinal": 1 << 63}),
+            (("records", "profile", "lanes", "random", "metadata", "timestamp"), 1767312000000),
+            (("records", "profile", "lanes", "random", "generated", "source"), {}),
+            (("records", "profile", "lanes", "random", "generated", "timestamp", "held"), True),
+            (("records", "profile", "lanes", "random", "generated", "description", "current"), "yesterday"),
+            (("records", "profile", "lanes", "random", "generated", "timestamp", "extraOrigin"), 1),
             (("records", "builds", "compiler", "sha256"), "0" * 64),
             (("records", "builds", "byMode", "none", "extraTests"), {}),
             (("records", "builds", "byMode", "none", "replay", "link", "objects"), ["../../escape.o"]),
@@ -117,8 +212,14 @@ class ReviewSchemaV1Test(unittest.TestCase):
             (("records", "rosters", "controls", 10, "row"), 1),
             (("records", "rosters", "controls", 20, "field"), "reply"),
             (("records", "rosters", "byMode", "none", "desktopimage"), ["desktopimage.synthetic_test"]),
-            (("records", "transcripts", "samples", "random", "launch", "argv", 0), "/wrong/quint"),
-            (("records", "transcripts", "samples", "random", "launch", "timeoutSeconds"), 181),
+            (("records", "transcripts", "samples", "random", "launch", "argv", 0), "/wrong/python3"),
+            (("records", "transcripts", "samples", "random", "launch", "argv", 2), "/wrong/formal.py"),
+            (("records", "transcripts", "samples", "random", "launch", "argv", 5), "/wrong/quint"),
+            (("records", "transcripts", "samples", "random", "launch", "argv", -3), "999"),
+            (("records", "transcripts", "samples", "random", "launch", "argv", -1), "/wrong/{test}.itf.json"),
+            (("records", "transcripts", "samples", "random", "launch", "argv"),
+             ["/synthetic-image-review/tools/quint", "run", schema.MODEL]),
+            (("records", "transcripts", "samples", "random", "launch", "attemptTimeoutSeconds"), 181),
             (("records", "transcripts", "samples", "random", "launch", "exit"), 1),
             (("records", "transcripts", "samples", "random", "launch", "stdout", "length"), True),
             (("records", "transcripts", "samples", "random", "launch", "stdout", "length"), 1 << 25),
@@ -136,15 +237,23 @@ class ReviewSchemaV1Test(unittest.TestCase):
                     self.validate(bundle)
 
     def test_refuse_missing_subordinate_keys_and_controls(self):
+        records = self.bundle["records"]
+        guard = records["rosters"]["guardSource"]["path"]
+        replay_test = guard.removesuffix(schema.GUARD_SOURCE) + schema.REPLAY_PACKAGE + "/replay_test.odin"
         locations = [
             ("index", "transcripts"),
             ("records", "diagnostic", "refusal", "duplicate-key"),
             ("records", "profile", "lanes", "random", "metadata", "source"),
+            ("records", "profile", "lanes", "random", "generated"),
+            ("records", "profile", "lanes", "random", "generated", "timestamp", "current"),
             ("records", "builds", "byMode", "speed"),
             ("records", "builds", "byMode", "none", "desktopimageTests"),
+            ("records", "builds", "byMode", "none", "desktopimageTests", "dependencies", "source_files", guard),
+            ("records", "builds", "byMode", "speed", "replayTests", "dependencies", "source_files", replay_test),
             ("records", "rosters", "controls", 20),
             ("records", "rosters", "guards", 5),
             ("records", "transcripts", "samples", "random", "launch", "stderr"),
+            ("records", "transcripts", "samples", "random", "launch", "environmentSha256"),
             ("records", "comparisons", "originals", "outerFirst"),
             ("records", "comparisons", "lowering", "imgvariant"),
         ]
@@ -162,9 +271,19 @@ class ReviewSchemaV1Test(unittest.TestCase):
         records = self.bundle["records"]
         launch = records["transcripts"]["samples"]["directed"]["launch"]
         controls = records["rosters"]["controls"]
+        metadata = records["profile"]["lanes"]["random"]
+        builds = records["builds"]["byMode"]["none"]
         for parent, key, value in (
             (self.bundle["index"], "profile", self.bundle["index"]["builds"]),
             (launch, "stderr", launch["stdout"]),
+            (metadata, "currentSample", metadata["heldSample"]),
+            (metadata["currentSample"], "sha256", metadata["heldSample"]["sha256"]),
+            (builds["desktopimageTests"], "dependencies", builds["replay"]["dependencies"]),
+            (builds["desktopimageTests"], "dependencies", {
+                "source_files": {**builds["desktopimageTests"]["dependencies"]["source_files"],
+                                 **builds["replayTests"]["dependencies"]["source_files"]},
+                "load_files": {},
+            }),
             (records["rosters"], "controls", controls[:18] + [controls[19], controls[18], controls[20]]),
             (records["rosters"], "controls", controls[:-1] + [controls[-2]]),
         ):

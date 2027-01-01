@@ -13,11 +13,11 @@
     },
     "profile": {
       "path": "/synthetic-image-review/review/profile.json",
-      "sha256": "68c9891ec11b2b5cf3068c82db4d513fc2a62a2cb5d8d1be9651e9d3e0ffcec1"
+      "sha256": "472ad7586a25c5522ccf81190f5e4d699c352d25dc37030a3e433403adaa6ce0"
     },
     "builds": {
       "path": "/synthetic-image-review/review/builds.json",
-      "sha256": "cf564f7f7172dbb452f4ec3c2c4a4fb92e9f9c4075c4c58de45cc81b1193b5cb"
+      "sha256": "7a5ed0ab234944569cc98a544aba1c91ddb2120b81bbdf243c7bdb231429e9f0"
     },
     "rosters": {
       "path": "/synthetic-image-review/review/rosters.json",
@@ -25,7 +25,7 @@
     },
     "transcripts": {
       "path": "/synthetic-image-review/review/transcripts.json",
-      "sha256": "19d02f6eeb405886fff1373de2324e8fb07dab71f8790f06bcb54398b5c6d614"
+      "sha256": "24f3507075c1c5963417eb245ec0868c38a88ae20b7f8a31ab4534624113956c"
     },
     "comparisons": {
       "path": "/synthetic-image-review/review/comparisons.json",
@@ -102,20 +102,18 @@
             "format": "ITF",
             "status": "ok",
             "source": "specs/desktopimage.qnt::{test}",
-            "reviewSample": {
-              "labels": [
-                "synthetic"
-              ],
-              "ordinal": 0
-            }
+            "format-description": "https://apalache-mc.org/docs/adr/015adr-trace.html",
+            "description": "Created by Quint on Thu Jan 01 2026 00:00:00 GMT+0000 (Coordinated Universal Time)",
+            "timestamp": 1767225600000
           },
+          "generated": {},
           "heldSample": {
-            "path": "/synthetic-image-review/held/directed.itf.json",
-            "sha256": "ea27b2fcaa2edea84960994f6f1ae8dadd39ca2b8780646567535276b6c9ca0d"
+            "path": "/synthetic-image-review/held/directed/release_a_run.itf.json",
+            "sha256": "c8fb7d3f0ab05a20e7c82966e0ac975327888ca231ccdef0da5e08169010d571"
           },
           "currentSample": {
-            "path": "/synthetic-image-review/prior-current/directed.itf.json",
-            "sha256": "cdaed573035e3a828322db03c45669b309012659a7a7b8356bfba7eb3635c182"
+            "path": "/synthetic-image-review/prior-current/directed/release_a_run.itf.json",
+            "sha256": "c8fb7d3f0ab05a20e7c82966e0ac975327888ca231ccdef0da5e08169010d571"
           }
         },
         "random": {
@@ -123,20 +121,25 @@
             "format": "ITF",
             "status": "ok",
             "source": "specs/desktopimage.qnt",
-            "reviewSample": {
-              "labels": [
-                "synthetic"
-              ],
-              "ordinal": 0
+            "format-description": "https://apalache-mc.org/docs/adr/015adr-trace.html"
+          },
+          "generated": {
+            "description": {
+              "held": "Created by Quint on Thu Jan 01 2026 00:00:00 GMT+0000 (Coordinated Universal Time)",
+              "current": "Created by Quint on Fri Jan 02 2026 00:00:00 GMT+0000 (Coordinated Universal Time)"
+            },
+            "timestamp": {
+              "held": 1767225600000,
+              "current": 1767312000000
             }
           },
           "heldSample": {
-            "path": "/synthetic-image-review/held/random.itf.json",
-            "sha256": "fdbbd1eb349441beaaf6aad19d2c915148c17ccfd6cc80368224b7a4204c0558"
+            "path": "/synthetic-image-review/held/random/0.itf.json",
+            "sha256": "87b940953388b0a0a662e587957e7da5f5e9c4cf60a10ed70b607057ca059955"
           },
           "currentSample": {
-            "path": "/synthetic-image-review/prior-current/random.itf.json",
-            "sha256": "488637fca62021b7ef05331e17b54bacf25bd10331455c5c65f908706f92e21f"
+            "path": "/synthetic-image-review/prior-current/random/0.itf.json",
+            "sha256": "de8cde4fb7585165eda404c7e9a04d7d729da0b5e8ba79bb13ccdc80405dc470"
           }
         }
       },
@@ -208,11 +211,9 @@
           "desktopimageTests": {
             "dependencies": {
               "source_files": {
-                "/synthetic-image-review/checkout/tests/desktop_image/replay/main.odin": "51813f255698a8b3c92a320cc8e4e65da03d54473a09d4f654f9e35f22cfa92d",
-                "/synthetic-image-review/checkout/tests/desktop_image/replay/wire.odin": "96606a5ab88b56352738d3e543e095e6ecfc38f90e5e601c143314c66bf3dcf7",
-                "/synthetic-image-review/checkout/tests/desktop_image/replay/compare.odin": "21efec90b05fbfd75a10a4b1b54d38c7b5b68f1d272ca75f7f952675859d7631",
                 "/synthetic-image-review/checkout/odin/desktopimage/transition.odin": "4c399aec31811ce0bc94be93fe13e228a1a5f1397634c6f3f141ab7c25ed37b6",
-                "/synthetic-image-review/checkout/vendor/raven/quint-odin/synthetic.odin": "9ff22e5b1401bce771ae769b4925e910daab76679267a3cd7ab8c3e51da9f7f0"
+                "/synthetic-image-review/checkout/odin/desktopimage/types.odin": "963d81be1c1fa8de5319ff3856700549053ef5704fd6f829312083cf11cfc0f6",
+                "/synthetic-image-review/checkout/odin/desktopimage/mutants_test.odin": "22b4c73243fbc7a73b0da5f0555a53a727407e2f1bd71f218025fdc6b75edf54"
               },
               "load_files": {}
             },
@@ -248,7 +249,8 @@
                 "/synthetic-image-review/checkout/tests/desktop_image/replay/wire.odin": "96606a5ab88b56352738d3e543e095e6ecfc38f90e5e601c143314c66bf3dcf7",
                 "/synthetic-image-review/checkout/tests/desktop_image/replay/compare.odin": "21efec90b05fbfd75a10a4b1b54d38c7b5b68f1d272ca75f7f952675859d7631",
                 "/synthetic-image-review/checkout/odin/desktopimage/transition.odin": "4c399aec31811ce0bc94be93fe13e228a1a5f1397634c6f3f141ab7c25ed37b6",
-                "/synthetic-image-review/checkout/vendor/raven/quint-odin/synthetic.odin": "9ff22e5b1401bce771ae769b4925e910daab76679267a3cd7ab8c3e51da9f7f0"
+                "/synthetic-image-review/checkout/vendor/raven/quint-odin/synthetic.odin": "9ff22e5b1401bce771ae769b4925e910daab76679267a3cd7ab8c3e51da9f7f0",
+                "/synthetic-image-review/checkout/tests/desktop_image/replay/replay_test.odin": "2ddcd4fd275e1dee68576f4cd50db6b3b42f8de8aa9d64f7ec4f014da1962558"
               },
               "load_files": {}
             },
@@ -318,11 +320,9 @@
           "desktopimageTests": {
             "dependencies": {
               "source_files": {
-                "/synthetic-image-review/checkout/tests/desktop_image/replay/main.odin": "51813f255698a8b3c92a320cc8e4e65da03d54473a09d4f654f9e35f22cfa92d",
-                "/synthetic-image-review/checkout/tests/desktop_image/replay/wire.odin": "96606a5ab88b56352738d3e543e095e6ecfc38f90e5e601c143314c66bf3dcf7",
-                "/synthetic-image-review/checkout/tests/desktop_image/replay/compare.odin": "21efec90b05fbfd75a10a4b1b54d38c7b5b68f1d272ca75f7f952675859d7631",
                 "/synthetic-image-review/checkout/odin/desktopimage/transition.odin": "4c399aec31811ce0bc94be93fe13e228a1a5f1397634c6f3f141ab7c25ed37b6",
-                "/synthetic-image-review/checkout/vendor/raven/quint-odin/synthetic.odin": "9ff22e5b1401bce771ae769b4925e910daab76679267a3cd7ab8c3e51da9f7f0"
+                "/synthetic-image-review/checkout/odin/desktopimage/types.odin": "963d81be1c1fa8de5319ff3856700549053ef5704fd6f829312083cf11cfc0f6",
+                "/synthetic-image-review/checkout/odin/desktopimage/mutants_test.odin": "22b4c73243fbc7a73b0da5f0555a53a727407e2f1bd71f218025fdc6b75edf54"
               },
               "load_files": {}
             },
@@ -358,7 +358,8 @@
                 "/synthetic-image-review/checkout/tests/desktop_image/replay/wire.odin": "96606a5ab88b56352738d3e543e095e6ecfc38f90e5e601c143314c66bf3dcf7",
                 "/synthetic-image-review/checkout/tests/desktop_image/replay/compare.odin": "21efec90b05fbfd75a10a4b1b54d38c7b5b68f1d272ca75f7f952675859d7631",
                 "/synthetic-image-review/checkout/odin/desktopimage/transition.odin": "4c399aec31811ce0bc94be93fe13e228a1a5f1397634c6f3f141ab7c25ed37b6",
-                "/synthetic-image-review/checkout/vendor/raven/quint-odin/synthetic.odin": "9ff22e5b1401bce771ae769b4925e910daab76679267a3cd7ab8c3e51da9f7f0"
+                "/synthetic-image-review/checkout/vendor/raven/quint-odin/synthetic.odin": "9ff22e5b1401bce771ae769b4925e910daab76679267a3cd7ab8c3e51da9f7f0",
+                "/synthetic-image-review/checkout/tests/desktop_image/replay/replay_test.odin": "2ddcd4fd275e1dee68576f4cd50db6b3b42f8de8aa9d64f7ec4f014da1962558"
               },
               "load_files": {}
             },
@@ -665,25 +666,38 @@
           },
           "launch": {
             "executable": {
-              "path": "/synthetic-image-review/tools/quint",
-              "sha256": "7c00cf413fdf0a46f0274c19d5093aba810d29aa841bb3718e11066b5b19afd7"
+              "path": "/synthetic-image-review/tools/python3",
+              "sha256": "543653c3873e41cf6a36116e2dd572628ae84b615570d0a48686fc526e666f35"
             },
             "argv": [
-              "/synthetic-image-review/tools/quint",
+              "/synthetic-image-review/tools/python3",
+              "-B",
+              "/synthetic-image-review/checkout/scripts/migration/formal.py",
+              "--reason",
+              "formal-origin:11111111111111111111111111111111",
+              "quint",
               "test",
-              "specs/desktopimage.qnt"
+              "specs/desktopimage.qnt",
+              "--backend",
+              "rust",
+              "--match",
+              "_run$",
+              "--seed",
+              "12345",
+              "--out-itf",
+              "/synthetic-image-review/checkout/.raven/synthetic-run/current/restore/image-directed/{test}.itf.json"
             ],
             "cwd": "/synthetic-image-review/checkout",
             "environmentSha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
-            "timeoutSeconds": 180,
+            "attemptTimeoutSeconds": 180,
             "exit": 0,
             "stdout": {
-              "path": "/synthetic-image-review/logs/directed/stdout",
+              "path": "/synthetic-image-review/logs/directed/stdout.log",
               "sha256": "07f6d00cee85edb3fb2137c0d2502e40104e516b1452a24fd9047b448be4f4de",
               "length": 21
             },
             "stderr": {
-              "path": "/synthetic-image-review/logs/directed/stderr",
+              "path": "/synthetic-image-review/logs/directed/stderr.log",
               "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
               "length": 0
             }
@@ -697,25 +711,44 @@
           },
           "launch": {
             "executable": {
-              "path": "/synthetic-image-review/tools/quint",
-              "sha256": "7c00cf413fdf0a46f0274c19d5093aba810d29aa841bb3718e11066b5b19afd7"
+              "path": "/synthetic-image-review/tools/python3",
+              "sha256": "543653c3873e41cf6a36116e2dd572628ae84b615570d0a48686fc526e666f35"
             },
             "argv": [
-              "/synthetic-image-review/tools/quint",
+              "/synthetic-image-review/tools/python3",
+              "-B",
+              "/synthetic-image-review/checkout/scripts/migration/formal.py",
+              "--reason",
+              "formal-origin:22222222222222222222222222222222",
+              "quint",
               "run",
-              "specs/desktopimage.qnt"
+              "specs/desktopimage.qnt",
+              "--backend",
+              "rust",
+              "--invariant",
+              "safe",
+              "--max-samples",
+              "1000",
+              "--max-steps",
+              "80",
+              "--seed",
+              "12345",
+              "--n-traces",
+              "1000",
+              "--out-itf",
+              "/synthetic-image-review/checkout/.raven/synthetic-run/current/restore/image-random/{seq}.itf.json"
             ],
             "cwd": "/synthetic-image-review/checkout",
             "environmentSha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
-            "timeoutSeconds": 180,
+            "attemptTimeoutSeconds": 180,
             "exit": 0,
             "stdout": {
-              "path": "/synthetic-image-review/logs/random/stdout",
+              "path": "/synthetic-image-review/logs/random/stdout.log",
               "sha256": "07f6d00cee85edb3fb2137c0d2502e40104e516b1452a24fd9047b448be4f4de",
               "length": 21
             },
             "stderr": {
-              "path": "/synthetic-image-review/logs/random/stderr",
+              "path": "/synthetic-image-review/logs/random/stderr.log",
               "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
               "length": 0
             }
