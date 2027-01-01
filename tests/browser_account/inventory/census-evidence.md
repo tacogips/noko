@@ -84,3 +84,38 @@ This preserves the historical citation for inspection. The pinned
 ledger, its sourcePinReview item and every outstanding operation remain
 unchanged. The four observations and these counts grant no execution
 or acceptance credit.
+
+## Additional parsed head observations on 2027-01-01
+
+At `0758df4c8` the two [additional observations](head-facts.md) compare
+Host and Origin independently and preserve the peer flag, announced
+length and Cookie field presence. No admission or authentication uses
+these functions. The original account routes and membership of the
+installed command are unchanged.
+
+The unmodified tests passed. Isolated edits produced precisely these
+first differences (`bauth86a.log`, `binp86a.log`).
+
+| Changed behavior | First probe | Field |
+| --- | --- | --- |
+| Keep the first Host | 19 | host |
+| Match a numeric Origin | 672 | origin |
+| Keep the first Origin | 676 | origin |
+| Force the loopback flag | 23 | peer_loopback |
+| Clear the announced length | 2510 | announced |
+| Require exact Cookie name case | cOoKiE alone | cookie_field_present |
+
+The package and four external tests passed 29 cases normally and with
+address and thread sanitizers (`bcomb86.log`, `bsan86address.log`,
+`bsan86thread.log`). Six importer packages passed 80 cases
+(`bimports86a.log`, `bimports86b.log`). Source, safety and mode evidence
+is in `bval86.log`, `safety86b.log` and `modes86b.log`.
+
+The ordinary dependency export cannot see the two new `#+test`
+entry points (`bdeps86.log`). Both actual test exports succeeded.
+The initial reader incorrectly required that a test compilation exclude
+localweb's own tests. Rechecking those exact exports confirmed the five
+existing localweb tests in each test closure and no additional local
+package. The separate production check excludes tests under odin
+(`btestdep86.log`, `bdeprecheck86.log`). This adds no ceremony, browser
+or selector verdict and resolves no binding or web timeout.
