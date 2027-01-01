@@ -1628,3 +1628,23 @@ records remain interrupted because process cleanup reported EPERM.
 `bc12319c05e8f6a95d38a847cfae12a56590bc5de0130248e0fa37aa805b5d89`
 and `fbc5206eca4f098ea57eba123d5a812a765f6aa4ecb0da2e2340278b746cfeff`.
 Neither search was repeated or counted as passed.
+
+## Noko workflow roles on 2027-01-01
+
+The role policy at `887a257d6` passed independent P0/P1 review. The
+seven migration bundles now select Claude Opus 5.6 for design review,
+design revision and review. The completion slice selects it for both
+reviews. This accounts for 23 local nodes. The editor still needs an
+independent review. Astra and Sol keep their completion assignments with
+both speed modes disabled. Local Riela definitions stay ignored.
+
+The role checker verified both completion bundles, the seven migration
+bundles and ten generated jobs. The 30 policy and proof-role tests and the
+offline queue checks passed. Of 58 feature tests, 56 passed on the first
+attempt. The two CLI tests refused the scratch checkout's physical output
+directory under the Mac's external output policy. Those two passed with a
+private default config in the same checkout. The shared settings did not
+change. Actual independent reviews of the CLI encoder, this policy and
+Wrike read-back all recorded provider `claude-code`, model
+`claude-opus-5-6` and successful completion. Historical reviewer records
+remain unchanged.
