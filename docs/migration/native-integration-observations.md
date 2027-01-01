@@ -2250,3 +2250,18 @@ reviewed changes recovered both original files exactly.
 The older account-binding search without a verdict remains open. This
 inventory gives no credit for the launch gate, authenticated browser
 operations, a new Raven revision or the final suite.
+
+### Desktop image replay preparation
+
+The reviewed staging and aggregate checks are present through ca5c5097f.
+The integration comparison in aj309 found no changes to the tested image
+replay tree or its archive and scheduling inputs. The synthetic cases
+passed in both modes, 136 in each (imsttest298). No image build was
+requested by this comparison.
+
+The archived imex189 and imlink190 observations show 82 object files in
+each build. Their generated names and order differ. A comparison between
+builds cannot establish which objects the linker actually consumed. Keep
+launch disabled until the per-build link evidence, complete inputs,
+receipt review and owner checks are in place. None of the synthetic
+results counts as an image replay, live launch or release result.
