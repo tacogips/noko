@@ -20,6 +20,7 @@ import ui "../../../vendor/emaki/odin/gekko/ui"
 import kit "../../app_shell/kit"
 
 STATE_WAIT_LIMIT :: 42 * time.Second
+WORK_OPEN_TARGET :: u8(16)
 
 Trace :: struct {
 	hold: bool,
@@ -147,13 +148,32 @@ click :: proc(sh: ^appshell.Shell, r: ui.Rect) {
 	appshell.shell_pointer(sh, {kind = .Up, x = x, y = y})
 }
 
+open_timeout :: proc(sh: ^appshell.Shell, phase: string) {
+	data, ok := appmodel.model_data(&sh.model, topics.SCREEN.source.id, topics.Data)
+	presented := appshell.view_presented(&appshell.View{shell = sh})
+	if !ok {
+		fmt.eprintfln("%s timed out (no Topics data, presented=%v)", phase, presented)
+		return
+	}
+	fmt.eprintfln("%s timed out (ready=%v open=%v busy=%v prompt=%v presented=%v result=%v)",
+		phase, data.work.ready, data.work.open, data.work.busy, data.work.prompt.key != 0, presented, data.work.result)
+}
+
 button_wait :: proc(sh: ^appshell.Shell, kind: u8) -> (ui.Rect, u64, bool) {
 	start := time.tick_now()
 	for time.tick_since(start) < 12 * time.Second {
 		if !capture(sh) {return {}, 0, false}
-		if r, key, found := target(sh, kind); found {return r, key, true}
+		if r, key, found := target(sh, kind); found {
+			if kind != WORK_OPEN_TARGET {return r, key, true}
+			// Back can publish a closed panel before the source releases the
+			// cancelled job. Use the target from the settled, presented frame.
+			data, ok := appmodel.model_data(&sh.model, topics.SCREEN.source.id, topics.Data)
+			if ok && data.work.ready && !data.work.open && !data.work.busy && data.work.prompt.key == 0 &&
+			   appshell.view_presented(&appshell.View{shell = sh}) {return r, key, true}
+		}
 		time.sleep(10 * time.Millisecond)
 	}
+	if kind == WORK_OPEN_TARGET {open_timeout(sh, "waiting for the Open target")}
 	return {}, 0, false
 }
 
@@ -180,6 +200,7 @@ state_wait :: proc(sh: ^appshell.Shell, desired: string) -> bool {
 		}
 		time.sleep(10 * time.Millisecond)
 	}
+	if desired == "open" {open_timeout(sh, "waiting for Work to open")}
 	return false
 }
 
@@ -196,7 +217,7 @@ drive :: proc(sh: ^appshell.Shell, trace: ^Trace) -> int {
 		case "release": sync.sema_post(&trace.release)
 		case "refresh":
 			if !refresh_wait(sh) {return 1}
-		case "open": kind = 16
+		case "open": kind = WORK_OPEN_TARGET
 		case "back": kind = 17
 		case "start": kind = 21
 		case "capture start":
@@ -235,7 +256,7 @@ drive :: proc(sh: ^appshell.Shell, trace: ^Trace) -> int {
 				if !capture(sh) {return 1}
 				absent: u8
 				switch name {
-				case "work": absent = 16
+				case "work": absent = WORK_OPEN_TARGET
 				case "start": absent = 21
 				case "request": absent = 23
 				case "allow": absent = 24
