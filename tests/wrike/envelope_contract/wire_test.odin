@@ -484,7 +484,7 @@ envelope_wire_byte_key_and_member_limits :: proc(t: ^testing.T) {
 		if ok {
 			root, object := envelope_object(t, value, "many-key object", count)
 			if object {
-				for key in keys[:count] do envelope_integer(t, root[string(key[:])], string(key[:]), 0)
+				for &key in keys[:count] do envelope_integer(t, root[string(key[:])], string(key[:]), 0)
 			}
 		}
 		members[end] = ','
@@ -513,7 +513,10 @@ envelope_wire_depth_and_value_limits :: proc(t: ^testing.T) {
 	}
 
 	// One root plus 199999/200000 leaves. Give only this test a larger explicit byte limit.
-	source: [400001]u8
+	scratch_allocator := context.allocator
+	source, alloc_err := make([]u8, 400001, scratch_allocator)
+	if !testing.expectf(t, alloc_err == .None, "value-limit scratch allocation failed: %v", alloc_err) do return
+	defer delete(source, scratch_allocator)
 	source[0] = '['
 	for i in 0..<200000 do source[2*i+1], source[2*i+2] = '0', ','
 	for count in 199999..=200000 {
