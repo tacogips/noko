@@ -51,12 +51,22 @@ coverage_hold :: proc(fd: posix.FD, owner: ^Owner, token: ^u64, steps := Coverag
 
 @(private)
 coverage_root :: proc(t: ^testing.T, owner: ^Owner, token: ^u64, prefix: string, saved_path: ^[18]u8 = nil, audit: ^Fixture_Root_Audit = nil) -> (root: posix.FD, meta: Metadata, ok: bool) {
- path := [18]u8{'.','r','a','v','e','n','/',0,0,0,0,0,0,0,0,0,0,0}
- copy(path[7:], prefix)
- copy(path[7+len(prefix):], "XXXXXX")
+ directory :: ".raven/"
+ suffix :: "XXXXXX"
+ overhead :: len(directory) + len(suffix) + 1 // Include the terminator.
+ path: [19]u8
+ if len(prefix) > len(path) - overhead {return -1, {}, false}
+ if saved_path != nil && len(prefix) > len(saved_path^) - overhead {return -1, {}, false}
+ if audit != nil && len(prefix) > len(audit.path) - overhead {return -1, {}, false}
+ suffix_start := len(directory) + len(prefix)
+ path_end := suffix_start + len(suffix)
+ copy(path[:len(directory)], directory)
+ copy(path[len(directory):suffix_start], prefix)
+ copy(path[suffix_start:path_end], suffix)
+ path[path_end] = 0
  if !fixture_stage(audit, .Directory) {return -1, {}, false}
  if posix.mkdtemp(&path[0]) == nil {testing.expect(t, false); return -1, {}, false}
- if audit != nil {audit.path = path}
+ if audit != nil {copy(audit.path[:], path[:len(audit.path)])}
  if !fixture_stage(audit, .Open) {
   audit.removed = posix.rmdir(cstring(&path[0])) == .OK
   return -1, {}, false
@@ -88,7 +98,7 @@ coverage_root :: proc(t: ^testing.T, owner: ^Owner, token: ^u64, prefix: string,
  }
  if saved_path != nil {
   if ok {
-   saved_path^ = path
+   copy(saved_path^[:], path[:len(saved_path^)])
   } else {
    removed := posix.rmdir(cstring(&path[0]))
    if audit != nil {audit.removed = removed == .OK}
@@ -115,6 +125,22 @@ refused_acquire :: proc(owner: ^Owner, root: i32, device, inode: u64) -> (u64, S
 
 @(test)
 a_refused_coverage_root_closes_its_directory :: proc(t: ^testing.T) {
+ {
+  owner: Owner
+  token: u64
+  root, _, ok := coverage_root(t, &owner, &token, "multix")
+  testing.expect(t, !ok && root == -1 && token == 0 && !owner.live, "six bytes exceed the local path capacity")
+
+  saved_path: [18]u8
+  audit := Fixture_Root_Audit{fd = -1, refuse = .Open}
+  root, _, ok = coverage_root(t, &owner, &token, "multi", &saved_path, &audit)
+  testing.expect(t, !ok && root == -1 && token == 0 && !owner.live, "five bytes exceed the saved path capacity")
+  testing.expect(t, audit.last == .None && audit.path == ([18]u8{}) && saved_path == ([18]u8{}))
+
+  root, _, ok = coverage_root(t, &owner, &token, "four", &saved_path, &audit)
+  testing.expect(t, !ok && root == -1 && audit.last == .Open && audit.path[17] == 0 && audit.removed,
+   "four bytes fit the audited path with its terminator")
+ }
  Row :: struct {steps: Coverage_Steps, ok: bool}
  for row, index in ([?]Row{
   {{refused_metadata, acquire, counted_coverage_close}, false},
