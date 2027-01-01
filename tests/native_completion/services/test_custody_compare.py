@@ -2,6 +2,7 @@
 
 import ast
 from dataclasses import replace
+from hashlib import sha256
 import os
 import sys
 from pathlib import Path
@@ -9,10 +10,10 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from custody_compare import _Ledger, _compare, compare, replay, replay_corpus
+from custody_compare import Comparison, _Ledger, _compare, compare, replay, replay_corpus
 from custody_events import INIT, LOCAL, UNSUPPORTED, reconcile_cleanup
-from custody_itf import InvalidEvidence
-from custody_types import Event, Observation, Partial, Snapshot
+from custody_itf import CASES, Entry, InvalidEvidence, decode
+from custody_types import Event, Observation, Partial, Snapshot, Stimulus
 
 from test_custody_events import drop_t_raw, events, probe_raw, validated_rows
 from test_custody_itf import encoded, entry_for, envelope, last, put, repinned
@@ -225,6 +226,76 @@ class CustodyCompareTest(unittest.TestCase):
 
 def replace_namespace(namespace, **changes):
     return SimpleNamespace(**(vars(namespace) | changes))
+
+
+class NominalProbeRegressionTest(unittest.TestCase):
+    setup = ("E", "none", "setup")
+
+    def pinned_rows(self):
+        fixture = Path(__file__).parent / "regressions" / "custody" / "nominal-probe.itf.json"
+        raw = fixture.read_bytes()
+        # Use a test-only directed name that satisfies the decoder grammar.
+        entry = Entry("directed", 0, "part00", "nominal_probe_regression_run.itf.json", 81_634,
+                      bytes.fromhex("53ea92ddefbc8c3c2c4297a84c036d4f65e2222ba69c5f18862475f5cb23d56a"),
+                      6, CASES)
+        self.assertEqual(len(raw), entry.size)
+        self.assertEqual(sha256(raw).digest(), entry.sha256)
+        return decode(raw, entry)
+
+    def probe(self, generation):
+        return Snapshot(Partial(((self.setup, ("free", "none", "none")),), "absent", LOCAL), (
+            Event(1, "parent", generation, 2, "endpoint.prepare.enter", "control", None, None, None, None, None),
+            Event(2, "parent", generation, 2, "endpoint.setupProbe", "control", 60, 1, None, "OSError:9", None),
+        ))
+
+    def test_pinned_nominal_probe_through_public_session(self):
+        import custody_session as api
+
+        rows = self.pinned_rows()
+        n = "none"
+        self.assertEqual(tuple((row.index, row.last, row.result) for row in rows), (
+            (0, Stimulus("init", 0, n, n, n, n, n, n, n, n, n), "skipped"),
+            (1, Stimulus("select", 0, "L", n, n, n, n, "select", "armed", n, n), "ok"),
+            (2, Stimulus("entryProbe", 0, "L", n, n, n, n, "entry60", n, n, "slot60"), "absent"),
+            (3, Stimulus("entryProbe", 0, "L", n, n, n, n, "entry61", n, n, "slot61"), "absent"),
+            (4, Stimulus("freezeL", 0, "L", n, "A", n, n, "freezeL", n, n, n), "ok"),
+            (5, Stimulus("setupProbe", 2, "L", n, n, n, n, "setupProbe", n, n, "slot60"), "absent"),
+        ))
+        for row in rows:
+            self.assertEqual(len(row.state), 197, row.index)
+            self.assertEqual(row.violations, frozenset(), row.index)
+            self.assertIs(row.dispatchError, False, row.index)
+            self.assertEqual(dict(row.state)[self.setup], ("free" if row.index == 5 else n, n, n), row.index)
+
+        ledger = _Ledger(replay=True)
+        with api.start() as session:
+            for row in rows:
+                if row.index:
+                    api.advance(session, row.last)
+                actual = api.snapshot(session)
+                self.assertEqual(api.snapshot(session), actual, row.index)
+                report = _compare(row, actual, ledger)
+                if row.index < 5:
+                    reason = INIT if row.index == 0 else UNSUPPORTED
+                    self.assertEqual(actual, Snapshot(Partial((), None, reason), ()), row.index)
+                    self.assertEqual(report, Comparison("unsupported", (), (reason,)), row.index)
+                else:
+                    self.assertEqual(report, Comparison("partial", (self.setup,), ()), row.index)
+
+        record = api.audit(session)
+        generation = (record.identity << 8) | (2 << 4)
+        self.assertEqual(actual, self.probe(generation))
+        self.assertEqual(record.cleanup, (
+            Event(3, "parent", generation, 2, "teardown.supervisor.wait", "control", None, None, 0, None, None),
+        ))
+        self.assertEqual(record.delivery, ())
+        self.assertEqual(record.export, actual.events + record.cleanup)
+        reconcile_cleanup(ledger.prefix, record.identity, actual.events, record.delivery,
+                          record.export, record.cleanup)
+
+    def test_pinned_nominal_probe_pair_in_isolation(self):
+        row = self.pinned_rows()[5]
+        self.assertEqual(compare(row, self.probe(288)), Comparison("partial", (self.setup,), ()))
 
 
 @unittest.skipUnless(os.environ.get("CUSTODY_TRACE_ROOT") and os.environ.get("CUSTODY_EVIDENCE_ROOT"),
