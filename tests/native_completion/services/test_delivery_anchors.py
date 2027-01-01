@@ -88,6 +88,7 @@ class Fixture:
         fcntl.flock(fds[0], fcntl.LOCK_EX | fcntl.LOCK_NB)
         self.inputs = dict(zip(("run_fd", "workspace_fd", "install_fd", "source_fd", "toolchain_fd"), fds))
         self.inputs.update(caller=caller, run=run, work=os.fsencode(self.work),
+                           run_path=os.fsencode(self.run),
                            source=os.fsencode(self.source), toolchain=os.fsencode(self.toolchain))
 
     def freeze(self, **changes):
@@ -244,6 +245,39 @@ class DeliveryAnchorsTest(unittest.TestCase):
         with patch.object(anchors.darwin, "fd_path", return_value=b"/"):
             self.refused(fixture.freeze)
 
+        original = fixture.inputs["run_path"]
+        work = fixture.inputs["work"]
+        for path in (fixture.run, bytearray(original), b"", b"/", b"relative/run",
+                     original + b"/", original + b"\0", work + b"//run",
+                     work + b"/./run", work + b"/../run",
+                     work + b"/" + b"x" * 256, (b"/" + b"x" * 255) * 4,
+                     os.fsencode(fixture.work.parent / fixture.run.name)):
+            with self.subTest(run_path=path):
+                self.refused(fixture.freeze, run_path=path)
+
+    def test_run_path_pin_refuses_a_separately_locked_sibling(self):
+        fixture = self.fixture
+        sibling = fixture.run.with_name("run.other")
+        paths = sibling, sibling / "workspace", sibling / "install"
+        with ExitStack() as handles:
+            sibling_fds = []
+            for path in paths:
+                path.mkdir(mode=0o700)
+                fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                handles.callback(os.close, fd)
+                sibling_fds.append(fd)
+            fcntl.flock(sibling_fds[0], fcntl.LOCK_EX | fcntl.LOCK_NB)
+            supplied = dict(zip(("run_fd", "workspace_fd", "install_fd"), sibling_fds))
+            sibling_path = os.fsencode(sibling)
+
+            # Establish that the sibling and its two children agree under their own pin.
+            sibling_roots = fixture.freeze(run_path=sibling_path, **supplied)
+            self.assertEqual(sibling_roots.workspace_id, node(paths[1]))
+            self.refused(fixture.freeze, run_path=sibling_path)
+            self.refused(fixture.freeze, **supplied)
+            self.assertEqual(fixture.freeze(run_path=sibling_path, **supplied), sibling_roots)
+        self.assertEqual(fixture.freeze(), self.roots)
+
     def test_named_drift_wrong_inode_alias_and_lock(self):
         fixture = self.fixture
         for path in fixture.paths + (fixture.work,):
@@ -251,15 +285,23 @@ class DeliveryAnchorsTest(unittest.TestCase):
                 old = path.with_name(path.name + ".stale")
                 path.rename(old)
                 try:
-                    self.refused(fixture.freeze)
+                    with self.subTest(state="renamed"):
+                        if path == fixture.run:
+                            moved_paths = (old, old / "workspace", old / "install", *fixture.paths[3:])
+                            self.assertEqual(tuple(anchors.darwin.fd_path(fd) for fd in fixture.fds),
+                                             tuple(map(os.fsencode, moved_paths)))
+                            self.assertEqual(tuple(map(node, moved_paths)), fixture.ids)
+                        self.refused(fixture.freeze)
                     path.symlink_to(old, target_is_directory=True)
                     try:
-                        self.refused(fixture.freeze)
+                        with self.subTest(state="symlink at original path"):
+                            self.refused(fixture.freeze)
                     finally:
                         path.unlink()
                     path.mkdir(mode=0o700)
                     try:
-                        self.refused(fixture.freeze)
+                        with self.subTest(state="directory at original path"):
+                            self.refused(fixture.freeze)
                     finally:
                         path.rmdir()
                 finally:
@@ -300,22 +342,26 @@ class DeliveryAnchorsTest(unittest.TestCase):
                     with patch.object(anchors.os, "fstat", changed):
                         self.refused(fixture.freeze)
 
-        # Rename WORK after the last independent fstat, between the two
-        # current-root checks. The second check must see the changed name.
-        moved = fixture.work.with_name("moved")
+        # Rename WORK or the run after the last independent fstat. In both
+        # cases the second root check must still use the original names.
+        for path in (fixture.work, fixture.run):
+            with self.subTest(renamed_after_measurement=path.name):
+                moved = path.with_name(path.name + ".moved")
 
-        def moving(actual):
-            info = fstat(actual)
-            if actual == fixture.fds[-1]:
-                fixture.work.rename(moved)
-            return info
+                def moving(actual):
+                    info = fstat(actual)
+                    if actual == fixture.fds[-1]:
+                        path.rename(moved)
+                    return info
 
-        try:
-            with patch.object(anchors.os, "fstat", moving):
-                self.refused(fixture.freeze)
-        finally:
-            if moved.exists():
-                moved.rename(fixture.work)
+                try:
+                    with patch.object(anchors.os, "fstat", moving):
+                        self.refused(fixture.freeze)
+                    self.assertTrue(moved.is_dir())
+                finally:
+                    if moved.exists():
+                        moved.rename(path)
+                self.assertEqual(fixture.freeze(), self.roots)
 
     def test_owned_cleanup_and_abort_boundaries(self):
         fixture = self.fixture
