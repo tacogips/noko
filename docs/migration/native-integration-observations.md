@@ -1323,3 +1323,39 @@ Local evidence labels are `inreal106`, `inrc106`, `in104control`,
 `thc106m`, `thg106`, `ivgi107`, `safetygi107` and `modesgi107`.
 No live provider, unfiltered completion, release or full-suite acceptance
 is claimed.
+
+## Saved Wrike variable framing, 2027-01-01
+
+The framing proof and the external Odin oracle are separate reviewed
+increments, at `aedc7690e6693ec73628ba22a825e5792bfa20e2` and
+`ff53871375ae72e24c8e45cfda18dd87a86fe2e8`. Integration
+`a0e03ddfc24b9148610e3234a31339b0b721719d` matches all six reviewed
+files and modes. The integrated safety and check mode gates passed.
+
+The proof is conditional on the scalar observations described in
+[the variable image](wrike-variable-image.md). Raven
+`9fb5bc05a5e8e5299daec843e15e59b1f72c0258` checked the updated theorem
+with a 180-second limit. The final declaration audit counted 534
+declarations and 216 theorems. The content key is
+`9d66ae53e0f25472b925a04ac5f5cf0a8d8df96738b271931526d3eca109b26a`.
+The retained local evidence log is
+`9d66ae53e0f2.k7qczn79/output.log` in the formal evidence store, digest
+`10b07cbe632ca17ae3b813a2065d590a3aa732de8920e71b60b7afa0eb03d535`.
+Eleven distinct one-sided proof edits were rejected. The first proof
+attempt had elaboration errors and receives no credit.
+
+The initial native run exposed an incorrect expected length in the
+external oracle. The cursor literal's prefix and suffix together occupy
+55 bytes. The corrected tests keep the 4095/4096/4097-byte cases and
+verify the entire frame. All 12 tests passed. Eleven independent native
+changes were rejected at the relevant assertion, including the cap,
+scalar failure and sticky buffer behavior. The scratch harness stopped
+after its first three detections on a source anchor typo. The remaining
+eight ran after correcting that anchor. The reviewed production files
+did not change.
+
+Local receipts include `lw105b`, `lvm106s`, `lvm106x`, `iwvt107p`
+(pre-fix), `iwvck107r`, `iwvt107r`, `mutwv107b`, `mutwv107c`,
+`mv107r`, `ivwv108`, `safetywv108` and `modeswv108`. Scalar source
+correspondence, the wire parser, GraphQL validation, later composition
+and final acceptance remain separate.
