@@ -1,5 +1,6 @@
 """Offline tests of the held-directory seed entry point."""
 
+import builtins
 import errno
 from hashlib import sha256
 import os
@@ -22,6 +23,52 @@ PINS = (
     (1756, "78ace65beb6f824721ecbc6c2fbb68ec2be08a95610b8a72c322683e4dba992b"),
     (2534, "d3fe3564f7fdebecf11f6e898b4504a708065f4d44a002be337253ea5ea23f2d"),
 )
+
+
+class WorkMeasureSeedImportTests(unittest.TestCase):
+    def test_frozen_imports_use_exact_paths_and_restore_live_modules(self):
+        import check as live_reader
+        import test_offline_source_readers as live_seed
+
+        frozen = CHECKOUT / "tests/desktop_image_seed_v1"
+        for fixture in (measure.seed, measure._load_frozen_seed()):
+            self.assertEqual(Path(fixture.__file__), frozen / "test_offline_source_readers.py")
+            self.assertEqual(Path(fixture.reader.__file__), frozen / "check.py")
+            self.assertEqual(fixture.TEMPLATE, CHECKOUT / "packaging/desktop/stage-info.plist.in")
+            self.assertIsNot(fixture, live_seed)
+            self.assertIsNot(fixture.reader, live_reader)
+            self.assertIs(fixture.reader.ReaderError, measure.SeedError)
+            self.assertIs(type(fixture.wire_pin(b"generation", b"data")), fixture.reader.Pin)
+            self.assertNotIn(fixture.__name__, sys.modules)
+            self.assertNotIn(fixture.reader.__name__, sys.modules)
+        self.assertIs(sys.modules["check"], live_reader)
+        self.assertIs(sys.modules["test_offline_source_readers"], live_seed)
+
+    def test_failed_frozen_import_restores_check_binding(self):
+        import check as live_reader
+
+        original_import = builtins.__import__
+
+        def fail(name, *args, **kwargs):
+            if name == "check":
+                self.assertEqual(Path(sys.modules["check"].__file__),
+                                 CHECKOUT / "tests/desktop_image_seed_v1/check.py")
+                raise ImportError("injected frozen seed import failure")
+            return original_import(name, *args, **kwargs)
+
+        for present in (False, True):
+            with self.subTest(present=present), patch.dict(sys.modules):
+                if not present:
+                    del sys.modules["check"]
+                with patch.object(builtins, "__import__", side_effect=fail):
+                    with self.assertRaisesRegex(ImportError, "injected frozen seed import failure"):
+                        measure._load_frozen_seed()
+                if present:
+                    self.assertIs(sys.modules["check"], live_reader)
+                else:
+                    self.assertNotIn("check", sys.modules)
+                self.assertNotIn(measure.seed.__name__, sys.modules)
+                self.assertNotIn(measure.seed.reader.__name__, sys.modules)
 
 
 @unittest.skipUnless(sys.platform == "darwin", "requires native Darwin descriptor routes")
@@ -175,12 +222,14 @@ class WorkMeasureSeedTests(unittest.TestCase):
     def test_template_and_helper_drift_rejected_before_write(self):
         checkout = self.copy_reviewed_sources()
         held = self.hold(checkout)
-        for path in ("packaging/desktop/stage-info.plist.in", "tests/desktop_image/test_offline_source_readers.py"):
+        for path in ("packaging/desktop/stage-info.plist.in",
+                     "tests/desktop_image_seed_v1/check.py",
+                     "tests/desktop_image_seed_v1/test_offline_source_readers.py"):
             with self.subTest(path=path):
                 target = checkout / path
                 original = target.read_bytes()
-                target.write_bytes(original[:-1] + b"!")
-                self.assert_preflight_error("seed source pin", held)
+                target.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+                self.assert_preflight_error(f"seed source pin.*{path}", held)
                 target.write_bytes(original)
         target = checkout / "packaging/desktop/stage-info.plist.in"
         target.unlink()

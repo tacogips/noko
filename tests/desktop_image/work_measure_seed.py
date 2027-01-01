@@ -10,25 +10,28 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
 import fcntl
+from importlib.util import module_from_spec, spec_from_file_location
 import os
+from pathlib import Path
 import stat
 import sys
 import zlib
 
 import offline_reader_files as files
-import test_offline_source_readers as seed
 
 # Independently reviewed at 9a3072a4b471795f9fddd29ac992555173fd4770.
 # Pin generator SHA-256: 88aca091ed56253c0208c1d66dc6806edd126594b661709b8b85273ff27edcc9
 _TEMPLATE = b"packaging/desktop/stage-info.plist.in"
 _TEMPLATE_PIN = (1753, "42af56dfddce7798ce8a394abfbc209f829da056e6fa05343c03913b77ce455c")
+_FROZEN_CHECK = b"tests/desktop_image_seed_v1/check.py"
+_FROZEN_SEED = b"tests/desktop_image_seed_v1/test_offline_source_readers.py"
 _SOURCES = (
     (_TEMPLATE, _TEMPLATE_PIN[1]),
-    (b"tests/desktop_image/check.py", "f9d1033e2eab03badcac3b73a058d510374204766f69d57e2ce1ad5d7a9d7927"),
+    (_FROZEN_CHECK, "f9d1033e2eab03badcac3b73a058d510374204766f69d57e2ce1ad5d7a9d7927"),
     (b"tests/desktop_image/offline_final_records.py", "5bd984c71828079e365b5a8e289fb4a175751f0259862e077e493d66d84ec96f"),
     (b"tests/desktop_image/offline_reader_files.py", "ebece1aa2fd7bc8c74f1b0ead0c5deab8a5f173c249ca67df991de38ee19f9d5"),
     (b"tests/desktop_image/private_copy_fixture.py", "483e793964f3a50b62085486bddf285edd9a7a6502bdd5a819f940f4209b3e1e"),
-    (b"tests/desktop_image/test_offline_source_readers.py", "8f994ab0ec8d67ad66875585ecb492995da24ef3753d1b8ad025e9b723d879be"),
+    (_FROZEN_SEED, "8f994ab0ec8d67ad66875585ecb492995da24ef3753d1b8ad025e9b723d879be"),
     (b"tests/desktop_image/work-measure.md", "d39adb2aae31166e0f64fd3ab812340f4e21cf1e21be755ef62537dbafc67430"),
 )
 _SLOTS = (
@@ -54,6 +57,44 @@ _F_GETPATH = 50
 
 SeedError = files.ReaderError
 _need = files.need
+
+
+@contextmanager
+def _module_binding(name, module):
+    missing = object()
+    previous = sys.modules.get(name, missing)
+    sys.modules[name] = module
+    try:
+        yield
+    finally:
+        if previous is missing:
+            sys.modules.pop(name, None)
+        else:
+            sys.modules[name] = previous
+
+
+def _frozen_module(name, relative):
+    path = Path(__file__).resolve().parents[2] / os.fsdecode(relative)
+    with path.open("rb") as source:
+        data = source.read(_LIMIT + 1)
+    _need(len(data) <= _LIMIT and sha256(data).hexdigest() == dict(_SOURCES)[relative],
+          f"seed source pin {relative!r}")
+    # Execute the checked source bytes directly, regardless of any bytecode cache.
+    return module_from_spec(spec_from_file_location(name, path)), compile(data, str(path), "exec")
+
+
+def _load_frozen_seed():
+    reader, reader_code = _frozen_module("_noko_work_measure_check_v1", _FROZEN_CHECK)
+    fixture, fixture_code = _frozen_module("_noko_work_measure_seed_v1", _FROZEN_SEED)
+    # The reader's dataclasses need its private name during execution.
+    with _module_binding(reader.__name__, reader):
+        exec(reader_code, reader.__dict__)
+    with _module_binding(fixture.__name__, fixture), _module_binding("check", reader):
+        exec(fixture_code, fixture.__dict__)
+    return fixture
+
+
+seed = _load_frozen_seed()
 
 
 def _retry(operation, *args):
