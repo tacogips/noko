@@ -13,6 +13,7 @@ import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = ROOT / "tests/loop_baseline"
@@ -175,6 +176,12 @@ def diverges(binary, traces, decode=steps_of):
     return None
 
 
+faults = fault_controls.wanted("verify:loop-baseline", [
+    *((name, "odin/loopbaseline/loopbaseline.odin", old) for name, old, _ in MUTANTS),
+    *((name, "odin/loopbaseline/findings.odin", old) for name, old, _ in FINDING_MUTANTS),
+])
+
+
 def proofs_and_model():
     run("lean", [".raven/raven", "lean", "prove", "odin/loopbaseline/proofs/Baseline.lean"])
     run("quint-check", [".raven/raven", "quint", "check", "odin/loopbaseline/baseline.qnt"])
@@ -196,7 +203,7 @@ def proofs_and_model():
     run("replay-build", ["odin", "build", HERE / "replay", "-vet", check_modes.tool(), f"-out:{clean}"])
     mismatch = diverges(clean, every)
     assert mismatch is None, f"production diverged from the model: {mismatch}"
-    for name, old, new in MUTANTS:
+    for name, old, new in MUTANTS if faults else ():
         binary = mutant(name, "replay", "loopbaseline.odin", old, new)
         assert diverges(binary, witnesses) is not None, f"mutant {name} survived the witnesses"
         print(f"ok   mutant {name} rejected", flush=True)
@@ -241,7 +248,7 @@ def finding_proof_and_model():
     run("findings-replay-build", ["odin", "build", HERE / "findings_replay", "-vet", check_modes.tool(), f"-out:{clean}"])
     mismatch = diverges(clean, every, finding_steps_of)
     assert mismatch is None, f"production diverged from the finding model: {mismatch}"
-    for name, old, new in FINDING_MUTANTS:
+    for name, old, new in FINDING_MUTANTS if faults else ():
         binary = mutant(name, "findings_replay", "findings.odin", old, new)
         caught = diverges(binary, witnesses, finding_steps_of)
         assert caught is not None, f"mutant {name} survived the finding witnesses"

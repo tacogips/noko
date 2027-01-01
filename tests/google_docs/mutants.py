@@ -13,6 +13,9 @@ from urllib.parse import urlencode
 import check
 import evidence
 
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import fault_controls  # noqa: E402
+
 # What each defect must be seen to do: {case: the observation that fails}.
 MUTANTS = {
     "raw_segment": {"routes": "routes/values-get-slash/path"},
@@ -109,7 +112,6 @@ def build(directory, name):
 
 def control(directory, table, cases):
     """A clean run, each mutant of table observed exactly as it states, a clean run."""
-    evidence.self_test()
     directory.mkdir(parents=True, mode=0o700)
     names = ["", *table]
     chosen = [f.__name__ for f in cases if f.__name__ != "shipped"]
@@ -130,7 +132,10 @@ def control(directory, table, cases):
 def main():
     read_stub()
     lifecycle_stub()
-    control(Path(sys.argv[1]).resolve(), MUTANTS, check.CASES)
+    evidence.self_test()
+    if fault_controls.wanted("verify:gdocs-read", fault_controls.defines(
+            "GDOCS_MUTANT", MUTANTS, "odin/connectors/googledocs")):
+        control(Path(sys.argv[1]).resolve(), MUTANTS, check.CASES)
 
 
 if __name__ == "__main__":

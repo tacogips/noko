@@ -24,6 +24,9 @@ from harness import PROCESS_LIMIT, ROOT, close_to, require, run_parts  # noqa: E
 from harness import exact as equal  # noqa: E402
 from held import held_run, launches, strict_object, strict_value  # noqa: E402
 
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import fault_controls  # noqa: E402
+
 # The exit of a replay whose production code differs from a trace.
 MISMATCH_EXIT = 3
 BIGINT = re.compile(r"-?(0|[1-9][0-9]*)")
@@ -296,6 +299,8 @@ def sent_before_display(states):
 
 
 def model(confirm_replay, feed_replay, directory):
+    rule = 'if (x.phase == "Ready") {'
+    faults = fault_controls.wanted("verify:app-shell", [("model rule", ROOT / MODELS["confirm"][0], rule)])
     directory = Path(directory).resolve()
     directory.mkdir(parents=True, mode=0o700)
     mismatch_selftest()
@@ -305,13 +310,13 @@ def model(confirm_replay, feed_replay, directory):
     scarce_feed(feed_replay, directory / "feed")
 
     # A confirmation that also works before the prompt was drawn must be caught.
-    text = (ROOT / MODELS["confirm"][0]).read_text()
-    rule = 'if (x.phase == "Ready") {'
-    equal(text.count(rule), 1, "the rule to replace")
-    mutant = directory / "confirm.qnt"
-    mutant.write_text(text.replace(rule, 'if (x.phase == "Ready" or x.phase == "Armed") {'))
-    seeded(directory, mutant, sent_before_display)
-    print("model: traces replayed and the undrawn confirmation violates safe", flush=True)
+    if faults:
+        text = (ROOT / MODELS["confirm"][0]).read_text()
+        equal(text.count(rule), 1, "the rule to replace")
+        mutant = directory / "confirm.qnt"
+        mutant.write_text(text.replace(rule, 'if (x.phase == "Ready" or x.phase == "Armed") {'))
+        seeded(directory, mutant, sent_before_display)
+        print("model: traces replayed and the undrawn confirmation violates safe", flush=True)
 
 
 def source():

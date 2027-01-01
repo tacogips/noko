@@ -26,6 +26,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -462,13 +463,14 @@ serve_trap :: proc(name: string) -> int {
 '''
 
 
-def instrumented(name, drop=None):
+def stage_probe(name):
     """Build a private copy whose host entries only name themselves."""
     copy = RUN / name
     shutil.copytree(ROOT / "odin", copy / "odin", ignore=shutil.ignore_patterns(".raven"))
     os.symlink(ROOT / "vendor", copy / "vendor")
     main = copy / "odin" / "cmd" / "noko" / "main.odin"
-    text = main.read_text()
+    original = main.read_text()
+    text = original
     start = text.index('if len(args) >= 3 && args[1] == "workflow" && args[2] == "serve" {')
     end = text.index("// Local durable manager messages of one committed run.")
     block, replaced = re.subn(r"os\.exit\(([a-z_]+_main|flowapi\.process_main)\(tail\)\)", r'os.exit(serve_trap("\1"))',
@@ -476,12 +478,22 @@ def instrumented(name, drop=None):
     if replaced != len(set(ENTRY.values())):
         sys.exit(f"instrumentation replaced {replaced} entries, expected {len(set(ENTRY.values()))}")
     text = text[:start] + block + text[end:] + TRAP
-    if drop:
-        line = next((x for x in text.splitlines(keepends=True) if x.startswith(f'\tcase "{drop}":')), None)
-        if line is None or text.count(line) != 1:
-            sys.exit(f"mutant anchor for {drop} not found exactly once")
-        text = text.replace(line, "")
-    main.write_text(text)
+    fault_controls.adapt(main, original, text)
+    return copy
+
+
+SNAPSHOT_CASE = '	case "--session-snapshot": return .Session_Snapshot\n'
+
+
+def drop_snapshot(copy):
+    main = copy / "odin/cmd/noko/main.odin"
+    original = main.read_text()
+    if original.count(SNAPSHOT_CASE) != 1:
+        sys.exit("session snapshot selector must occur exactly once")
+    main.write_text(original.replace(SNAPSHOT_CASE, ""))
+
+
+def build_probe(name, copy):
     binary = RUN / f"{name}.bin"
     # A compile failure stops the run here and never counts as a detection.
     subprocess.run(["odin", "build", str(copy / "odin" / "cmd" / "noko"), *check_modes.plain(), "-vet", "-thread-count:1", "-vet-packages:main",
@@ -571,7 +583,7 @@ def inventory():
     return admitted, help_cases, denied, controls
 
 
-def ledger(modes, admitted, help_cases, denied, controls):
+def ledger(modes, admitted, help_cases, denied, controls, faults):
     def observation(mode, root, family, variant, assertion, *calls):
         return (mode, root, family, variant, assertion), tuple((kind, tuple(argv)) for kind, argv in calls)
 
@@ -602,7 +614,8 @@ def ledger(modes, admitted, help_cases, denied, controls):
         yield observation("trap", root, "denial", variant, "denial", ("run", rooted(template, root)))
     collision = ("run", COLLISION)
     yield observation("mutant", "", "collision", "snapshot", "baseline", collision)
-    yield observation("mutant", "", "collision", "snapshot", "detected", collision, collision)
+    if faults:
+        yield observation("mutant", "", "collision", "snapshot", "detected", collision, collision)
 
 
 def require_execution(planned, observed):
@@ -615,21 +628,27 @@ def require_execution(planned, observed):
 
 
 def main():
+    faults = fault_controls.wanted("verify:serve-selection", [
+        ("snapshot selector", "odin/cmd/noko/main.odin", SNAPSHOT_CASE),
+    ])
     admitted, help_cases, denied, controls = inventory()
     binaries = check_modes.given((("debug", BINARIES[0]), ("speed", BINARIES[1])))
-    planned = list(ledger(check_modes.select(("debug", "speed")), admitted, help_cases, denied, controls))
+    planned = list(ledger(check_modes.select(("debug", "speed")), admitted, help_cases, denied, controls, faults))
     for label, binary in binaries:
         real_binary(binary, label, admitted, help_cases, denied)
         control_session_checks(binary, label, controls)
-    baseline = instrumented("trapped")
+    baseline = build_probe("trapped", stage_probe("trapped"))
     trapped(baseline, admitted, help_cases, denied)
     check(("mutant", "", "collision", "snapshot", "baseline"), late_snapshot_selector_is_refused(baseline),
           "late_snapshot_selector_is_refused")
-    mutant = instrumented("mutant", drop="--session-snapshot")
-    got = run(mutant, COLLISION)
-    check(("mutant", "", "collision", "snapshot", "detected"),
-          not late_snapshot_selector_is_refused(mutant) and got == (77, "", "TRAP catalog_serve_main\n"),
-          f"late_snapshot_selector_is_refused survived the mutant: {got}")
+    if faults:
+        copy = stage_probe("mutant")
+        drop_snapshot(copy)
+        mutant = build_probe("mutant", copy)
+        got = run(mutant, COLLISION)
+        check(("mutant", "", "collision", "snapshot", "detected"),
+              not late_snapshot_selector_is_refused(mutant) and got == (77, "", "TRAP catalog_serve_main\n"),
+              f"late_snapshot_selector_is_refused survived the mutant: {got}")
     require_execution(planned, OBSERVED)
     expected = {}
     for (mode, _, _, _, assertion), _ in planned:
@@ -640,7 +659,7 @@ def main():
     if FAILURES:
         sys.exit(f"{len(FAILURES)} of {sum(COUNTS.values())} checks failed")
     print(f"serve selection: {sum(COUNTS.values())} checks passed, scratch {RUN}")
-    for name in ("trapped", "mutant"):
+    for name in (("trapped", "mutant") if faults else ("trapped",)):
         shutil.rmtree(RUN / name)
 
 

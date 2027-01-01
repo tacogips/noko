@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "tests"))
 import check_modes
+import fault_controls
 from schedules.check import Box, agent_workflow, compact, private, require, routine_create, wait_until
 import services_agent
 
@@ -759,6 +760,9 @@ def exercise(root, binary, driver, parent=None, names=()):
 
 
 def proofs_and_replay(run, work):
+    mutants = (("generation", "stage"), ("second-decision", "choice"))
+    faults = fault_controls.wanted("verify:schedules", fault_controls.defines(
+        "TOPIC_JOBS_MUTANT", (name for name, _ in mutants), "odin/topicjobs"))
     """Replay each recorded operation and reject both seeded defects."""
     package = ROOT / "odin/topicjobs"
     source = package / "jobs.qnt"
@@ -786,7 +790,7 @@ def proofs_and_replay(run, work):
                    for name in ("generation", "second-decision")}
     run("topic-jobs-replay-build", [*build, f"-out:{replay}"])
     run("topic-jobs-replay", [replay, *named, *regressions.values()])
-    for mutant, field in (("generation", "stage"), ("second-decision", "choice")):
+    for mutant, field in mutants if faults else ():
         binary = work / ("topic-jobs-replay-" + mutant)
         trace = regressions[mutant]
         run("topic-jobs-mutant-" + mutant, [*build, f"-define:TOPIC_JOBS_MUTANT={mutant}", f"-out:{binary}"])

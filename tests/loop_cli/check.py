@@ -22,6 +22,7 @@ from noko_simulation import run_dir, simulation_dir  # noqa: E402
 from odin_paths import build_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -48,6 +49,9 @@ MUTANTS = {
     "totals": ("count, gates, counted := lv.totals(sessions, out.selected[:len(sessions)])", "off_page"),
     "pass": ("case .Passed: review, accept = true, true", "pending_pass"),
 }
+faults = fault_controls.wanted("verify:loop-cli", [
+    (name, tuple(sorted(PKG.glob("*.odin"))), f"// {name}\n") for name in MUTANTS
+])
 FAILURES = []
 COUNTER = [0]
 
@@ -144,7 +148,7 @@ if replay:
 # 5. Mutants of private copies of the consumer. A compile error is a failure,
 # never a detection. The shared provider and vendor trees are linked, not copied.
 sources = sorted(PKG.glob("*.odin"))
-for name, (replacement, witness) in MUTANTS.items():
+for name, (replacement, witness) in MUTANTS.items() if faults else ():
     base = RUN / f"mutant-{name}"
     (base / "odin/loopcli").mkdir(parents=True)
     (base / "tests/loop_cli/replay").mkdir(parents=True)

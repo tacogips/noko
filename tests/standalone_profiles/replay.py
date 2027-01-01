@@ -20,6 +20,7 @@ import sys
 from pathlib import Path
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = ROOT / "tests" / "standalone_profiles"
@@ -136,6 +137,10 @@ def tamper(binary, work, trace, name, wanted, edit, field):
 
 
 def main():
+    faults = fault_controls.wanted("verify:standalone-profiles", [
+        (name, ROOT / "odin/flowrun" / file, old, count)
+        for name, (file, old, _, count, _) in MUTANTS.items()
+    ])
     work = Path(os.environ["RAVEN_RUN_DIR"]) / "replay"
     work.mkdir(parents=True, exist_ok=True)
     print(f"Logs: {work}", flush=True)
@@ -196,7 +201,7 @@ def main():
     need(restored.returncode == 0, "restored replay failed")
 
     # Targeted mutants of the production decisions.
-    for name, spec in MUTANTS.items():
+    for name, spec in MUTANTS.items() if faults else ():
         consumer = mutant_tree(work, name, spec)
         mutant_binary = work / f"mutant-{name}"
         build(consumer, mutant_binary, work / f"mutant-{name}.build.log")
@@ -206,7 +211,10 @@ def main():
                  f"mutant {name} was not detected on {witness}: exit {done.returncode}, fields {mismatched(done.text)}")
         clean = run([mutant_binary, by_name["pi_run"], by_name["codex_run"]], work / f"mutant-{name}.control.log")
         need(clean.returncode == 0, f"mutant {name} breaks the control witnesses, so it is not targeted")
-    print(f"Standalone replay passed: {len(WITNESSES)} witnesses, seeds {SEEDS}, {len(MUTANTS)} mutants detected")
+    if faults:
+        print(f"Standalone replay passed: {len(WITNESSES)} witnesses, seeds {SEEDS}, {len(MUTANTS)} mutants detected")
+    else:
+        print(f"Standalone replay passed: {len(WITNESSES)} witnesses, seeds {SEEDS}")
 
 
 if __name__ == "__main__":

@@ -21,6 +21,7 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 sys.path.append(str(ROOT / "tests"))
 import native_tests  # noqa: E402
 
@@ -75,6 +76,9 @@ def load(name, path):
 
 
 def main():
+    faults = fault_controls.wanted("verify:tui-topics", [
+        (name, ROOT / "odin" / file, old) for name, file, old, *_ in [*MODEL_MUTANTS, *TEST_MUTANTS]
+    ])
     os.chdir(ROOT)
     scratch = os.environ.get("RAVEN_RUN_DIR")
     require(scratch, "run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -135,17 +139,20 @@ def main():
         source.write_text(production.replace(old, new))
         return tree
 
-    def consumer():
+    @fault_controls.rehearsal
+    def check_consumer_verdicts():
         native_tests.clean_controls(CONSUMER_TESTS)
         for *_, test in TEST_MUTANTS:
             native_tests.failed_controls("consumer." + test)
+
+    def consumer():
         for mode in check_modes.select(("-o:none", "-o:speed")):
             label = mode.replace(":", "-")
             code, text = execute("consumer" + label, [
                 "odin", "test", HERE / "consumer", "-vet", mode, "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                 "-define:ODIN_TEST_THREADS=1", native_tests.STATE_LOG, f"-out:{work}/consumer{label}"], ROOT)
             judged("consumer" + label, native_tests.clean, CONSUMER_TESTS, code, text)
-        for name, file, old, new, test in TEST_MUTANTS:
+        for name, file, old, new, test in TEST_MUTANTS if faults else ():
             tree = copy_tree(name, "consumer", file, old, new)
             binary = work / ("test-" + name)
             run("mutant-build-" + name, [
@@ -180,7 +187,7 @@ def main():
                              check_modes.tool(), f"-out:{clean}"])
         text = run("replay-clean", [clean, *witnesses, *seeded])
         require(f"Replayed {len(witnesses) + len(seeded)} traces" in text, "replay count changed")
-        for name, file, old, new, witness, field, step, action in MODEL_MUTANTS:
+        for name, file, old, new, witness, field, step, action in MODEL_MUTANTS if faults else ():
             tree = copy_tree(name, "replay", file, old, new)
             binary = work / ("replay-" + name)
             run("mutant-build-" + name, ["odin", "build", tree / "tests/tui_topics/replay", check_modes.tool(),
@@ -243,12 +250,17 @@ def main():
             text = run("cli-pty" + label, [sys.executable, "-B", HERE / "pty_check.py", binary, directory, seed])
             require(f"tui topics PTY cases passed: {PTY_CASES}\n" in text, "PTY case count changed")
 
+    check_consumer_verdicts()
     with ThreadPoolExecutor(max_workers=2) as pool:
         parts = [pool.submit(part) for part in (consumer, model, cli)]
         for part in parts:
             part.result()
-    print(f"tui topics: {len(CONSUMER_TESTS)} consumer tests per mode, {WITNESSES} witnesses, {len(SEEDS)} seeded "
-          f"traces, {len(MODEL_MUTANTS) + len(TEST_MUTANTS)} mutants rejected, {PTY_CASES} PTY cases per mode")
+    if faults:
+        print(f"tui topics: {len(CONSUMER_TESTS)} consumer tests per mode, {WITNESSES} witnesses, {len(SEEDS)} seeded "
+              f"traces, {len(MODEL_MUTANTS) + len(TEST_MUTANTS)} mutants rejected, {PTY_CASES} PTY cases per mode")
+    else:
+        print(f"tui topics: {len(CONSUMER_TESTS)} consumer tests per mode, {WITNESSES} witnesses, {len(SEEDS)} seeded "
+              f"traces, {PTY_CASES} PTY cases per mode")
 
 
 if __name__ == "__main__":

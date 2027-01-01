@@ -36,6 +36,7 @@ from noko_simulation import run_dir, simulation_dir  # noqa: E402
 from test_completion import problem  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 from holes import find_hole  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
@@ -67,6 +68,11 @@ SOURCE_MUTANTS = {
 }
 # Runner mutants built with -define:ST_MUTANT.
 DEFINE_MUTANTS = {"late": "stale_after_renewal_run"}
+
+faults = fault_controls.wanted("verify:storage-soko", [
+    *fault_controls.defines("ST_MUTANT", DEFINE_MUTANTS, PKG / "replay"),
+    *((name, PKG / "storage.odin", old) for name, (old, _, _) in SOURCE_MUTANTS.items()),
+])
 # name: (theorem, binders, the obligation that must fail, tactic)
 LEAN_CONTROLS = {
     "Generation": ("control_generation", "(g : Grant) (r : Req) (h : admitNoGen g r = true)", "g.gen = r.gen",
@@ -1139,32 +1145,33 @@ if exe and all(p.is_file() for p in named):
     replayed("replay-restored", [traces / "put_run.itf.json"])
 
     # Compiled mutants. A build error fails the gate. Each must diverge at its named witness.
-    def expect_divergence(mutant, mexe, witness):
-        diverges(f"mutant-{mutant}-run", mexe, traces / f"{witness}.itf.json", MUTANT_DIVERGENCES[mutant])
+    if faults:
+        def expect_divergence(mutant, mexe, witness):
+            diverges(f"mutant-{mutant}-run", mexe, traces / f"{witness}.itf.json", MUTANT_DIVERGENCES[mutant])
 
-    for mutant, witness in DEFINE_MUTANTS.items():
-        mexe = build(f"mutant-{mutant}", f"-define:ST_MUTANT={mutant}")
-        if mexe:
-            expect_divergence(mutant, mexe, witness)
+        for mutant, witness in DEFINE_MUTANTS.items():
+            mexe = build(f"mutant-{mutant}", f"-define:ST_MUTANT={mutant}")
+            if mexe:
+                expect_divergence(mutant, mexe, witness)
 
-    # Source mutants of the production decision are built from a scratch copy of the package.
-    storage_src = (PKG / "storage.odin").read_text()
-    for mutant, (pattern, replacement, witness) in SOURCE_MUTANTS.items():
-        if not require(storage_src.count(pattern) == 1, f"mutant {mutant}: pattern is not unique in storage.odin"):
-            continue
-        tree = RUN / f"mutant-{mutant}-src" / "storage"
-        (tree / "replay").mkdir(parents=True)
-        (tree / "storage.odin").write_text(storage_src.replace(pattern, replacement))
-        (tree / "wire.odin").write_text((PKG / "wire.odin").read_text())
-        main_src = replay_text
-        imp = 'import q "../../../vendor/raven/quint-odin"'
-        if not require(main_src.count(imp) == 1, "the replay quint import line changed"):
-            continue
-        (tree / "replay" / "main.odin").write_text(main_src.replace(imp, 'import q "raven:quint-odin"'))
-        mexe = build(f"mutant-{mutant}", package=str(tree / "replay"),
-                     extra=(f"-collection:raven={ROOT / 'vendor' / 'raven'}",))
-        if mexe:
-            expect_divergence(mutant, mexe, witness)
+        # Source mutants of the production decision are built from a scratch copy of the package.
+        storage_src = (PKG / "storage.odin").read_text()
+        for mutant, (pattern, replacement, witness) in SOURCE_MUTANTS.items():
+            if not require(storage_src.count(pattern) == 1, f"mutant {mutant}: pattern is not unique in storage.odin"):
+                continue
+            tree = RUN / f"mutant-{mutant}-src" / "storage"
+            (tree / "replay").mkdir(parents=True)
+            (tree / "storage.odin").write_text(storage_src.replace(pattern, replacement))
+            (tree / "wire.odin").write_text((PKG / "wire.odin").read_text())
+            main_src = replay_text
+            imp = 'import q "../../../vendor/raven/quint-odin"'
+            if not require(main_src.count(imp) == 1, "the replay quint import line changed"):
+                continue
+            (tree / "replay" / "main.odin").write_text(main_src.replace(imp, 'import q "raven:quint-odin"'))
+            mexe = build(f"mutant-{mutant}", package=str(tree / "replay"),
+                         extra=(f"-collection:raven={ROOT / 'vendor' / 'raven'}",))
+            if mexe:
+                expect_divergence(mutant, mexe, witness)
 
 if FAILURES:
     print("\nFAILED:\n" + "\n".join(f"  {f}" for f in FAILURES), flush=True)

@@ -45,7 +45,7 @@ def passing_report():
             "baseline": dict(summary),
             "adapter_control": dict(summary),
             "restored": dict(summary),
-            "mutants": {name: {"status": "DETECTED"} for name in evidence.MUTANTS},
+            "mutants": {name: {"status": "DETECTED"} for name in evidence.REPLAY_CONTROL_NAMES},
         }
 
     return {"witnesses": names, "modes": {mode: entry() for mode in evidence.MODES}, "survivors": []}
@@ -86,7 +86,7 @@ def gate_replay(report):
         base = pathlib.Path(tmp)
         (base / "report.json").write_text(json.dumps(report))
         gate = StubGate(base)
-        run.replay(gate, base)
+        run.replay(gate, base, faults=True)
         return gate
 
 
@@ -101,6 +101,20 @@ class DamagedReports(unittest.TestCase):
         for copy, text in damaged:
             self.assertTrue(any(text in p for p in evidence.replay_report(copy)), text)
         self.assertEqual(evidence.replay_report(report), [])
+
+    def test_baseline_only_report(self):
+        full = passing_report()
+        self.assertTrue(evidence.replay_report(full, faults=False))
+        report = dict(full, modes={
+            mode: {"baseline": entry["baseline"]} for mode, entry in full["modes"].items()
+        })
+        self.assertEqual(evidence.replay_report(report, faults=False), [])
+        damaged = evidence.damaged_reports(report, faults=False)
+        self.assertEqual([text for _, text in damaged],
+                         ["modes", "baseline traces", "baseline rows", "steps below",
+                          "duplicate witness", "failing"])
+        for copy, text in damaged:
+            self.assertTrue(any(text in p for p in evidence.replay_report(copy, faults=False)), text)
 
     def test_failed_baseline_without_mutants_is_a_value_error(self):
         report = failed_baseline_report()

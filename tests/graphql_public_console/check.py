@@ -17,6 +17,7 @@ import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
@@ -49,6 +50,9 @@ def declared(path, pattern="*_test.odin"):
 
 
 def main():
+    faults = fault_controls.wanted("verify:graphql-public-console", [
+        (name, SOURCE, old) for name, (old, *_) in MUTANTS.items()
+    ])
     if not os.environ.get("RAVEN_RUN_DIR"):
         sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
     os.chdir(ROOT)
@@ -143,7 +147,7 @@ def main():
     run("replay-build", ["odin", "build", REPLAY, *check_modes.plain(), "-vet", f"-out:{replay}"])
     run("replay", [replay, *witnesses])
 
-    for name, (old, new, witness) in MUTANTS.items():
+    for name, (old, new, witness) in MUTANTS.items() if faults else ():
         tree = work / name
         shutil.copytree(ROOT / "odin/consoleview", tree / "odin/consoleview",
                         ignore=shutil.ignore_patterns("*_test.odin", "replay", "proofs", "__pycache__"))

@@ -22,6 +22,7 @@ import subprocess
 import sys
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -138,6 +139,9 @@ def mismatch(binary, trace, log, work, action, field):
 
 
 def main():
+    faults = fault_controls.wanted("verify:node-catalog", [
+        (name, "odin/nodecatalog/catalog.odin", old) for name, (old, *_) in MUTANTS.items()
+    ])
     work, evidence = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
     traces = [Path(p).resolve() for p in sys.argv[3:]]
     work.mkdir()
@@ -150,7 +154,7 @@ def main():
     if len(directed) != 1:
         raise SystemExit("the boundary controls need exactly one user_scope_run trace")
     boundaries(clean, directed[0], evidence, work)
-    for name, (original, replacement, run, action, field) in MUTANTS.items():
+    for name, (original, replacement, run, action, field) in MUTANTS.items() if faults else ():
         witnesses = [trace for trace in traces if trace.name == f"{run}.itf.json"]
         if len(witnesses) != 1:
             raise SystemExit(f"mutant {name} needs exactly one {run} trace")
@@ -167,11 +171,12 @@ def main():
             raise SystemExit(f"minimized trace of {name} fails the clean build")
         print(f"mutant {name} rejected by {failing.name} at step {found[0]} {action}: {found[1].strip()}",
               flush=True)
-    for trace in traces:
-        full_replay(clean, trace, evidence / f"final-{trace.stem}.log", work)
+    if faults:
+        for trace in traces:
+            full_replay(clean, trace, evidence / f"final-{trace.stem}.log", work)
     if (ROOT / "odin/nodecatalog/catalog.odin").read_bytes() != production:
         raise SystemExit("the production source changed during the mutants")
-    print(f"replayed {len(traces)} traces with {total} transitions, rejected {len(MUTANTS)} mutants")
+    print(f"replayed {len(traces)} traces with {total} transitions, rejected {len(MUTANTS) if faults else 0} mutants")
 
 
 if __name__ == "__main__":

@@ -16,6 +16,7 @@ import sys
 from pathlib import Path
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 WITNESSES = {"ordered_run", "update_run", "denial_run", "refresh_run", "remove_run", "exhaust_run", "private_run"}
@@ -54,6 +55,9 @@ def replay(binary, traces, what):
 
 
 def main():
+    faults = fault_controls.wanted("verify:providers", [
+        (name, ROOT / "odin/providers" / leaf, old) for name, leaf, old, *_ in MUTANTS
+    ])
     binary, model, work = (pathlib.Path(a).resolve() for a in sys.argv[1:4])
     out = work / "itf"
     out.mkdir(parents=True)
@@ -72,7 +76,7 @@ def main():
     replay(binary, traces, "clean")
     print(f"ok: clean replay of {len(traces)} traces")
 
-    for name, leaf, old, new, witness in MUTANTS:
+    for name, leaf, old, new, witness in MUTANTS if faults else ():
         tree = work / "mutant" / name
         (tree / "odin").mkdir(parents=True)
         shutil.copytree(ROOT / "odin" / "providers", tree / "odin" / "providers")
@@ -92,8 +96,9 @@ def main():
             sys.exit(f"mutant {name} was not rejected by a field mismatch\n{output[-4000:]}")
         print(f"ok: mutant {name} rejected by {witness}")
 
-    replay(binary, traces, "clean after mutants")
-    print(f"ok: clean replay again, mutants={len(MUTANTS)}")
+    if faults:
+        replay(binary, traces, "clean after mutants")
+        print(f"ok: clean replay again, mutants={len(MUTANTS)}")
 
 
 main()

@@ -20,6 +20,7 @@ import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / 'odin' / 'partialbudget'
@@ -219,7 +220,11 @@ def main():
                 (tree / name).symlink_to(ROOT / name)
             return tree
 
-        for name, anchor, mutant, witness, op, field in REPLAY_CONTROLS:
+        faults = fault_controls.wanted("verify:partial-budget", [
+            *((name, "odin/partialbudget/budget.odin", old) for name, old, *_ in REPLAY_CONTROLS),
+            *((name, "odin/runhost/partial_budget_darwin.odin", old) for name, old, *_ in HOST_CONTROLS),
+        ])
+        for name, anchor, mutant, witness, op, field in REPLAY_CONTROLS if faults else ():
             tree = copy_tree('replay-' + name, {'partialbudget'})
             source = tree / 'odin' / 'partialbudget' / 'budget.odin'
             original = source.read_text()
@@ -243,7 +248,7 @@ def main():
                  run(f'restored-{name}', [str(restored), str(traces[witness])]).returncode == 0,
                  f'control {name}: restored passes')
 
-        for name, anchor, mutant, test in HOST_CONTROLS:
+        for name, anchor, mutant, test in HOST_CONTROLS if faults else ():
             tree = copy_tree('host-' + name, {'runhost'})
             source = tree / 'odin' / 'runhost' / 'partial_budget_darwin.odin'
             original = source.read_text()

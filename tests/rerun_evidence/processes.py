@@ -31,6 +31,9 @@ if len(sys.argv) != 3 or not all(os.path.isabs(a) for a in sys.argv[1:]):
     sys.exit("usage: processes.py ABS_REAL_NOKO ABS_DRIVER_NOKO")
 BIN, DRIVER = sys.argv[1:]
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 FIX = Path(__file__).resolve().parent / "fixtures"
 sys.path.insert(0, str(ROOT / "odin/runhost"))
 from scratch import active_run  # noqa: E402
@@ -969,30 +972,43 @@ def case_prefix_unrelated_review():
           "accepted review and its physical worker counts are unchanged")
 
 
-def case_prefix_ancestor_mutation():
-    """An unchanged native oracle must catch a production fence omission."""
-    tree = WORK / "prefix-ancestor-mutant"
+PREFIX_PUBLISHER = "odin/runhost/rerun_publish_darwin.odin"
+PREFIX_ANCESTOR_GUARD = "ancestors := prefix_unchanged(w.prefix, w.prefix_req, w.recheck[:])"
+
+
+def prefix_tree(name):
+    tree = WORK / name
     shutil.copytree(ROOT / "odin", tree / "odin", symlinks=True,
                     ignore=shutil.ignore_patterns(".raven", "*.bin", "proofs"))
     for shared in ("vendor", "examples", "tests"):
         (tree / shared).symlink_to(ROOT / shared)
-    target = tree / "odin/runhost/rerun_publish_darwin.odin"
-    text = target.read_text()
-    anchor = "ancestors := prefix_unchanged(w.prefix, w.prefix_req, w.recheck[:])"
-    if not check(text.count(anchor) == 1, "omitted ancestor fence has one production anchor"):
-        return
-    target.write_text(text.replace(anchor,
-        "ancestors := s.host_fd >= 0 || prefix_unchanged(w.prefix, w.prefix_req, w.recheck[:])"))
-    sys.path.insert(0, str(ROOT / "scripts"))
-    import check_modes
+    return tree
+
+
+def case_prefix_ancestor_fence():
+    faults = fault_controls.wanted("verify:rerun-evidence", [
+        ("ancestor publication fence", PREFIX_PUBLISHER, PREFIX_ANCESTOR_GUARD),
+    ])
+    tree = prefix_tree("prefix-ancestor-fence") if faults else WORK / "prefix-ancestor-fence"
+    tree.mkdir(exist_ok=True)
+    if faults:
+        target = tree / "odin/runhost/rerun_publish_darwin.odin"
+        text = target.read_text()
+        anchor = PREFIX_ANCESTOR_GUARD
+        if not check(text.count(anchor) == 1, "omitted ancestor fence has one production anchor"):
+            return
+        target.write_text(text.replace(anchor,
+            "ancestors := s.host_fd >= 0 || prefix_unchanged(w.prefix, w.prefix_req, w.recheck[:])"))
     fixture = tree / "fixture"
     fixture.mkdir()
     (fixture / ".raven").mkdir()
     isolated_home = fixture / "home"
     isolated_home.mkdir()
     witness = "forged_ancestor_zero_dispatch"
-    for label, package, expected in (("faulty", tree / "odin/runhost", 1),
-                                     ("restored", ROOT / "odin/runhost", 0)):
+    variants = [("restored", ROOT / "odin/runhost", 0)]
+    if faults:
+        variants.insert(0, ("faulty", tree / "odin/runhost", 1))
+    for label, package, expected in variants:
         command = ["odin", "test", str(package), *check_modes.plain(), "-debug",
                    "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1",
                    f"-define:ODIN_TEST_NAMES=runhost.{witness}", f"-out:{tree / label}"]
@@ -1009,10 +1025,9 @@ def case_prefix_ancestor_mutation():
                   "the missing fence diverges at the final selection assertion")
 
 
-    # Reuse the isolated copy for an observation-only driver. Install the
-    # restored publisher before recording successful right consumption in the
-    # coordinator, so the trace is independent of its committed journal.
-    target.write_text(text)
+
+def case_prefix_observer():
+    tree = prefix_tree("prefix-start-observer")
     dispatch = tree / "odin/cmd/noko/rerun_session_darwin.odin"
     production = dispatch.read_text()
     import_anchor = 'import tr "../../typedrun"'
@@ -1020,22 +1035,21 @@ def case_prefix_ancestor_mutation():
     if not check(production.count(import_anchor) == 1 and production.count(entry_anchor) == 1,
                  "observer has one typed dispatch envelope"):
         return
-    production = production.replace(import_anchor, import_anchor + '\nimport st "../../runstore"')
-    dispatch.write_text(production.replace(entry_anchor, entry_anchor +
-        "\n\tst.probe_begin()\n\tdefer st.probe_end()"))
+    fault_controls.adapt(dispatch, import_anchor, import_anchor + '\nimport st "../../runstore"')
+    fault_controls.adapt(dispatch, entry_anchor, entry_anchor + "\n\tst.probe_begin()\n\tdefer st.probe_end()")
     coordinator = tree / "odin/runhost/coordinator.odin"
     production = coordinator.read_text()
     anchor = "\tif !fr.kind_traits(kind).recorded {"
     if not check(production.count(anchor) == 1, "one observation site follows successful right consumption"):
         return
-    coordinator.write_text(production.replace(anchor, """
+    fault_controls.adapt(coordinator, anchor, """
 	when RUNHOST_DRIVER {
 		step_index := id_hex(u64(key.ticket.step))
 		label: [17]u8
 		copy(label[:16], step_index[:])
 		st.probe_note("prefix-start", s.host_fd, cstring(&label[0]))
 	}
-""" + anchor))
+""" + anchor)
     observed = tree / "observed"
     command = ["odin", "build", str(tree / "odin/cmd/noko"), *check_modes.plain(), "-debug",
                "-define:RUNHOST_DRIVER=true", f"-out:{observed}"]
@@ -1098,7 +1112,7 @@ def main():
     try:
         for case in (case_probes, case_usage_and_selection, case_join_and_worker, case_equal_and_renamed,
                      case_worker_tamper, case_concurrency_cancel_kill, case_driver, case_faults, case_verified_prefix_cuts,
-                     case_prefix_unrelated_review, case_prefix_ancestor_mutation):
+                     case_prefix_unrelated_review, case_prefix_ancestor_fence, case_prefix_observer):
             print(f"case {case.__name__}", flush=True)
             try:
                 case()

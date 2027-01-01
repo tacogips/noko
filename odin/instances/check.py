@@ -20,6 +20,7 @@ from noko_simulation import run_dir, simulation_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 sys.path.append(str(ROOT / "tests"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 import mutant_tests  # noqa: E402
 import native_tests  # noqa: E402
 
@@ -38,6 +39,10 @@ NAMED = ["lifecycle", "already_exists", "not_found", "stale_denial", "full_store
          "race_fresh_first", "race_stale_first", "tombstone"]
 # Each mutant and the witness that must expose it.
 MUTANTS = {"scope": "isolation", "stale": "stale_denial", "reset": "tombstone", "denied": "stale_denial"}
+
+faults = fault_controls.wanted("verify:workflow-instances", fault_controls.defines(
+    "WI_MUTANT", MUTANTS, "odin/instances/replay"))
+
 HOST_TESTS = ["instance_admitted_requests_dispatch_once", "instance_domain_failures_carry_a_stable_reason",
               "instance_rejected_requests_never_enter_the_domain", "instance_parse_accepts_only_the_documented_order",
               "instance_optional_null_arguments_are_omitted", "instance_historical_inputs_share_the_decoder"]
@@ -180,11 +185,12 @@ if exe:
         files = sorted(simulated.glob("*.itf.json"))
         require(len(files) == 100, f"expected 100 simulated traces, found {len(files)}")
         run("replay-simulated", [exe, *files])
-    for mutant, witness in MUTANTS.items():
-        mutated = build(f"mutant-{mutant}", f"-define:WI_MUTANT={mutant}")
-        if mutated:
-            ok, out = run(f"mutant-{mutant}", [mutated, TRACES / f"{witness}_run.itf.json"], expect=(1,))
-            require(ok and "STATE_MISMATCH" in out, f"mutant {mutant} was not rejected at {witness}")
+    if faults:
+        for mutant, witness in MUTANTS.items():
+            mutated = build(f"mutant-{mutant}", f"-define:WI_MUTANT={mutant}")
+            if mutated:
+                ok, out = run(f"mutant-{mutant}", [mutated, TRACES / f"{witness}_run.itf.json"], expect=(1,))
+                require(ok and "STATE_MISMATCH" in out, f"mutant {mutant} was not rejected at {witness}")
 
 # 6. Real executables over private stores and loopback.
 if require(len(binaries) == len(check_modes.select(("none", "speed"))), "every selected build is required"):

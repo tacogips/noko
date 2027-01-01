@@ -23,7 +23,7 @@ class Placement(unittest.TestCase):
             for i in range(100):
                 (trace / f'{i}.itf.json').touch()
             (root / 'scripts').mkdir()
-            for name in ('check-noko.sh', 'noko_simulation.py', 'check-modes.sh', 'check_modes.py', 'quint_version.py'):
+            for name in ('check-noko.sh', 'noko_simulation.py', 'check-modes.sh', 'check_modes.py', 'fault_controls.py', 'quint_version.py'):
                 shutil.copyfile(source / 'scripts' / name, root / 'scripts' / name)
             shutil.copyfile(source / 'mise.toml', root / 'mise.toml')
             version = pinned_quint_version(root)
@@ -120,7 +120,7 @@ class Placement(unittest.TestCase):
             raven.chmod(0o755)
             source = Path(__file__).resolve().parents[1]
             (root / 'scripts').mkdir()
-            for name in ('noko_simulation.py', 'check_modes.py', 'quint_version.py'):
+            for name in ('noko_simulation.py', 'check_modes.py', 'fault_controls.py', 'quint_version.py'):
                 shutil.copyfile(source / 'scripts' / name, root / 'scripts' / name)
             (root / 'odin/flowapi').mkdir(parents=True)
             check = root / 'odin/flowapi/check.py'

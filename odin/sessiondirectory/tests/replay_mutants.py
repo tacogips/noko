@@ -13,6 +13,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
+import fault_controls  # noqa: E402
+
 work = Path(sys.argv[1])
 
 # mutant, trace, field the mismatch must name
@@ -23,6 +26,10 @@ MUTANTS = [
     ("inclusive", "continuationTest", "result"),
     ("latestworkflow", "latestWorkflowTest", "result"),
 ]
+
+faults = fault_controls.wanted("verify:session-directory", fault_controls.defines(
+    "DIRECTORY_MUTANT", (row[0] for row in MUTANTS), "odin/sessiondirectory"))
+
 CLEAN = [
     "denialTest",
     "staleTailTest",
@@ -52,7 +59,7 @@ for name in CLEAN:
     if code != 0:
         sys.exit(f"The clean replay must accept {trace.name} (exit {code})\n{output}")
 
-for mutant, name, field in MUTANTS:
+for mutant, name, field in MUTANTS if faults else ():
     code, output = replay(f"directory-replay-{mutant}", work / f"{name}.itf.json")
     if code != 1 or "STATE_MISMATCH" not in output or field not in output:
         sys.exit(f"The {mutant} mutant must be rejected on {field} (exit {code})\n{output}")

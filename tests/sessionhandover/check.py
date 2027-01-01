@@ -16,6 +16,7 @@ import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin/sessionhandover"
@@ -337,6 +338,10 @@ def plain(value):
 
 
 def model(g):
+    faults = fault_controls.wanted("verify:session-handover", [
+        *((name, ROOT / "odin/workboard" / filename, old) for name, filename, old, *_ in MUTANTS),
+        *((f"model {name}", MODEL, old) for name, old, _ in MODEL_MUTANTS),
+    ])
     g.run("quint-check", [ROOT / ".raven/raven", "quint", "check", MODEL])
     out = g.run("quint-witnesses", ["quint", "test", MODEL, "--backend", "rust", "--match", "_run$",
                                     "--out-itf", str(g.evidence / "{test}.itf.json")])
@@ -356,7 +361,7 @@ def model(g):
                                      "--out-itf", str(target)])
         traces.append(target)
     text = MODEL.read_text()
-    for name, old, new in MODEL_MUTANTS:
+    for name, old, new in MODEL_MUTANTS if faults else ():
         require(text.count(old) == 1, "model mutant " + name + " no longer matches")
         mutant = g.work / f"session-{name}.qnt"
         mutant.write_text(text.replace(old, new))
@@ -377,7 +382,7 @@ def model(g):
         binaries[mode] = binary
 
     # Production mutants must build and diverge. The first failing prefix is shrunk.
-    for name, filename, old, new, expect in MUTANTS:
+    for name, filename, old, new, expect in MUTANTS if faults else ():
         tree = g.scratch("mutant-" + name)
         shutil.copytree(ROOT / "odin", tree / "odin", ignore=shutil.ignore_patterns("proofs"))
         for name_in_tree in ("vendor", "examples"):

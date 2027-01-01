@@ -86,6 +86,7 @@ from odin_paths import build_dir  # noqa: E402
 from scratch import active_run  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 from quint_version import pinned_quint_version  # noqa: E402
 
 SEEDS = (12345, 20260)
@@ -492,7 +493,7 @@ class Gate:
                        env=dict(self.env, RAVEN_LEAN_SRC=str(ROOT)))
         self.need(re.search(AUDIT, out), "no successful axiom audit line in the StrictClock.lean proof log")
 
-    def stage_clock(self):
+    def stage_clock(self, faults):
         """Clock priority witnesses replayed through public runstate.decide_priority."""
         self.stage("clock priority")
         imports = set(re.findall(r'^import\s+(?:\w+\s+)?"([^"]+)"', (CLOCK_REPLAY / "main.odin").read_text(), re.M))
@@ -515,7 +516,7 @@ class Gate:
             exe = self.build(f"clock-{mode}", CLOCK_REPLAY, mode, self.work)
             text = self.cmd(f"clock-{mode}-replay", [exe, *found.values()])
             self.need(text.splitlines().count(clean) == 1, f"missing clean clock replay line in {mode}")
-        for name, rel, edits, witness in CLOCK_MUTANTS:
+        for name, rel, edits, witness in CLOCK_MUTANTS if faults else ():
             stage = self.work / f"clock-{name}"
             shutil.copytree(ROOT / "odin", stage / "odin",
                             ignore=shutil.ignore_patterns("*_test.odin", ".raven", "*.log"))
@@ -553,9 +554,8 @@ class Gate:
         names = [re.match(r"field (\w+):", x).group(1) for x in fields]
         return lines, fields, names
 
-    def stage_mutants(self):
+    def stage_mutants(self, stage):
         self.stage("mutants")
-        stage = self.make_stage()
         entry = stage / "tests" / "durable_window" / "replay"
         clean = self.build("mutant-clean", entry, "debug", self.work)
         self.cmd("mutant-clean-selfcheck", [clean, *self.directed.values()])
@@ -591,7 +591,6 @@ class Gate:
                     f"fields {names}")
         restored = self.build("mutant-restored", entry, "debug", self.work)
         self.cmd("mutant-restored-replay", [restored, *self.directed.values()])
-        self.stage_consumer(stage)
 
     def stage_consumer(self, stage):
         self.stage("consumer")
@@ -633,6 +632,12 @@ main :: proc() {
     # -- driver ---------------------------------------------------------------
 
     def go(self):
+        faults = fault_controls.wanted("verify:durable-window", [
+            *((f"{name} edit {index}", ROOT / "odin" / file, old)
+              for name, edits, *_ in MUTANTS for index, (file, old, _) in enumerate(edits, 1)),
+            *((f"clock {name} edit {index}", ROOT / "odin" / file, old)
+              for name, file, edits, _ in CLOCK_MUTANTS for index, (old, _) in enumerate(edits, 1)),
+        ])
         self.stage_tools()
         self.hashes = self.baseline()
         self.stage_deps("before")
@@ -640,9 +645,12 @@ main :: proc() {
         self.stage_model()
         self.stage_replay()
         self.stage_negative()
-        self.stage_mutants()
+        stage = self.make_stage()
+        if faults:
+            self.stage_mutants(stage)
+        self.stage_consumer(stage)
         self.stage_strict_proof()
-        self.stage_clock()
+        self.stage_clock(faults)
         self.stage("after")
         self.need(self.baseline() == self.hashes, "a protected file changed during the gate")
         self.stage_deps("after")

@@ -51,6 +51,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run -- python -B tests/hook_intake/proofs/check.py")
@@ -154,6 +155,9 @@ THEOREMS = [
     "exhausted_sequence_allocates_nothing", "exhausted_cursor_creates_no_unsettled_row", "reach_inv",
 ]
 
+faults = fault_controls.wanted("verify:hook-intake", fault_controls.defines(
+    "HOOK_MUTANT", MUTANTS, REPLAY))
+
 # 1. Ownership and boundaries.
 run("deps-policy", ["python", "-B", DEPS, "odin/hookintake/policy", "--forbid", "odin/eventstore", "--forbid", "odin/cmd",
                     "--forbid", "odin/runhost", "--forbid", "odin/operator"])
@@ -167,10 +171,6 @@ for source in sorted(REPLAY.glob("*.odin")):
         require(imp in ("core:fmt", "core:mem", "core:os", "..") or imp.endswith("vendor/raven/quint-odin"),
                 f"replay/{source.name} imports {imp}")
         require(not imp.startswith(("core:net", "core:sys")), f"replay/{source.name} imports {imp}")
-mutant_text = (REPLAY / "mutant.odin").read_text()
-for name in MUTANTS:
-    require(name in mutant_text, f"mutant.odin does not define {name}")
-
 # 2. Lean.
 run("lean", [".raven/raven", "lean", "prove", LEAN])
 lean = (ROOT / LEAN).read_text()
@@ -252,31 +252,32 @@ if built:
 
 # 6. Targeted mutants. Each runner must fail on its witness with a mismatch in
 # the named field and the clean runner must pass the same trace.
-REPORT = []
-if built:
-    for name, (witness, fields) in MUTANTS.items():
-        trace = traces / f"{witness}_run.itf.json"
-        if not trace.is_file():
-            continue
-        mexe = RUN / f"replay-{name}"
-        mb, _ = run(f"mutant-build-{name}", ["odin", "build", "odin/hookintake/policy/replay", *check_modes.plain(), *VET,
-                                             f"-define:HOOK_MUTANT={name}", f"-out:{mexe}"])
-        if not mb:
-            continue
-        rejected, out = run(f"mutant-rejected-{name}", [mexe, trace], expect=(1,))
-        if rejected:
-            shown = set(re.findall(r"^\s+field (\w+):", out, re.M))
-            require(f"{witness}_run" in out, f"mutant {name} failed outside its witness {witness}")
-            require(bool(shown & fields), f"mutant {name} diverged in {sorted(shown)}, not in {sorted(fields)}")
-        restored, _ = run(f"mutant-restored-{name}", [exe, trace])
-        REPORT.append((name, witness, sorted(fields), rejected and restored))
+if faults:
+    REPORT = []
+    if built:
+        for name, (witness, fields) in MUTANTS.items():
+            trace = traces / f"{witness}_run.itf.json"
+            if not trace.is_file():
+                continue
+            mexe = RUN / f"replay-{name}"
+            mb, _ = run(f"mutant-build-{name}", ["odin", "build", "odin/hookintake/policy/replay", *check_modes.plain(), *VET,
+                                                 f"-define:HOOK_MUTANT={name}", f"-out:{mexe}"])
+            if not mb:
+                continue
+            rejected, out = run(f"mutant-rejected-{name}", [mexe, trace], expect=(1,))
+            if rejected:
+                shown = set(re.findall(r"^\s+field (\w+):", out, re.M))
+                require(f"{witness}_run" in out, f"mutant {name} failed outside its witness {witness}")
+                require(bool(shown & fields), f"mutant {name} diverged in {sorted(shown)}, not in {sorted(fields)}")
+            restored, _ = run(f"mutant-restored-{name}", [exe, trace])
+            REPORT.append((name, witness, sorted(fields), rejected and restored))
 
-print("\nmutation controls (build, replay the witness expecting exit 1, replay clean expecting exit 0):")
-for name, witness, fields, good in REPORT:
-    print(f"  {'ok  ' if good else 'FAIL'} {name}: odin build odin/hookintake/policy/replay {' '.join(VET)} "
-          f"-define:HOOK_MUTANT={name} -out:<run>/replay-{name}; <run>/replay-{name} <run>/traces/{witness}_run.itf.json "
-          f"-> mismatch in {fields}")
-require(len(REPORT) == len(MUTANTS), "a mutant did not run")
+    print("\nmutation controls (build, replay the witness expecting exit 1, replay clean expecting exit 0):")
+    for name, witness, fields, good in REPORT:
+        print(f"  {'ok  ' if good else 'FAIL'} {name}: odin build odin/hookintake/policy/replay {' '.join(VET)} "
+              f"-define:HOOK_MUTANT={name} -out:<run>/replay-{name}; <run>/replay-{name} <run>/traces/{witness}_run.itf.json "
+              f"-> mismatch in {fields}")
+    require(len(REPORT) == len(MUTANTS), "a mutant did not run")
 
 if FAILURES:
     print("\nFAILED:", *FAILURES, sep="\n  ")

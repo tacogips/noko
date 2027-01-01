@@ -20,7 +20,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 MODEL = ROOT / "odin" / "localconfig" / "model.qnt"
 PLAIN = {"create_run", "stale_run", "corrupt_run", "rollback_run", "missing_run"}
 FAULTY = {"fault_run"}
-MUTANTS = {"unchecked_counterexample_run", "blind_reload_counterexample_run"}
+REFUSAL_WITNESSES = {"unchecked_counterexample_run", "blind_reload_counterexample_run"}
 
 
 def run(args, cwd=None, **kw):
@@ -39,7 +39,7 @@ def main():
         print(proc.stdout + proc.stderr)
         sys.exit("quint test failed")
     traces = {p.name[: -len(".itf.json")]: p for p in sorted(out.glob("*_run.itf.json"))}
-    missing = (PLAIN | FAULTY | MUTANTS) - set(traces)
+    missing = (PLAIN | FAULTY | REFUSAL_WITNESSES) - set(traces)
     if missing:
         sys.exit(f"missing directed traces {sorted(missing)}")
     failures = 0
@@ -86,7 +86,7 @@ def main():
     doc["states"][2]["inp"]["op"] = "frobnicate"
     controls.append(("unknown-op", doc, None, plain))
     # The mutant traces describe behaviour production must not have: replay fails.
-    for name in sorted(MUTANTS):
+    for name in sorted(REFUSAL_WITNESSES):
         controls.append((name, load(name), None, plain))
     for label, doc, field, binary in controls:
         path = out / f"mutant-{label}.itf.json"

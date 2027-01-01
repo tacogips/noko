@@ -23,6 +23,7 @@ import tempfile
 import threading
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 from workflow_fixture import DEPS, MEMORY, ROOT, Fixture, check_calls  # noqa: E402
 from workflow_process import ANY, Checkout, failures_of, memory_fault, source_line  # noqa: E402
@@ -272,7 +273,8 @@ class Recorder:
     correct mutants would, except for the one fault it is given, or for `other`:
     (mutant, statement or None, message), the one record that mutant prints."""
 
-    def __init__(self, fault=None, other=None, rows=None, quoted=False):
+    def __init__(self, cases, fault=None, other=None, rows=None, quoted=False):
+        self.cases = cases
         self.fault, self.other, self.commands, self.started, self.ended = fault, other, [], 0, 0
         # With `rows`, the failure rows, after a diagnostic that names the test.
         self.rows = rows
@@ -302,7 +304,7 @@ class Recorder:
         if len(cmd) == 1:
             return 0, f"{echo}Finished {unit_count()} tests in 1ms. All tests were successful.\n"
         name = cmd[1].removeprefix("-tests:")
-        case = next(case for case in MUTANTS if name == f"workflowconvert.{case[4]}")
+        case = next(case for case in self.cases if name == f"workflowconvert.{case[4]}")
         file, expected = ASSERTIONS[case[0]]
         statement, message = expected[0][0], SAMPLES[case[0]]
         if self.other and self.other[0] == case[0]:
@@ -349,6 +351,7 @@ def check_import():
     require(not effects, f"importing the shared modules had effects {effects}")
 
 
+@fault_controls.rehearsal
 def check_controls():
     """The mutation gate refuses what it must, before anything is compiled."""
     check_import()
@@ -378,7 +381,7 @@ def check_controls():
         else:
             require(False, f"the inventory accepted a witness with {label}")
 
-    good = Recorder()
+    good = Recorder(MUTANTS)
     mutants(good, RUN / "controls" / "good")
     builds = [c for c in good.commands if c[0] == "odin"]
     runs = [c for c in good.commands if c[0] != "odin"]
@@ -389,15 +392,15 @@ def check_controls():
     check_other_records()
     check_failed_rows()
     # A clean run exits 0 and holds one count; a second count is refused.
-    unit(Recorder(), RUN / "controls" / "unit")
+    unit(Recorder(MUTANTS), RUN / "controls" / "unit")
     try:
-        unit(Recorder("echo"), RUN / "controls" / "unit-echo")
+        unit(Recorder(MUTANTS, "echo"), RUN / "controls" / "unit-echo")
     except SystemExit as error:
         require("did not pass exactly" in str(error), f"a clean run was refused for another reason: {error}")
     else:
         require(False, "a clean run with two counts was accepted")
     for fault in ("count", "name", "compile", "timeout", "summary", "assertion", "memory", "values", "echo"):
-        bad = Recorder(fault)
+        bad = Recorder(MUTANTS, fault)
         try:
             mutants(bad, RUN / "controls" / fault)
         except (SystemExit, subprocess.TimeoutExpired):
@@ -417,10 +420,11 @@ OTHER_RECORDS = (
 )
 
 
+@fault_controls.rehearsal
 def check_other_records():
     """One mutant prints another record while the rest answer correctly."""
     for number, other in enumerate(OTHER_RECORDS):
-        bad = Recorder(other=other)
+        bad = Recorder(MUTANTS, other=other)
         try:
             mutants(bad, RUN / "controls" / f"other-{number}")
         except SystemExit as error:
@@ -430,6 +434,7 @@ def check_other_records():
             require(False, f"mutant {other[0]} got credit for {other[2]!r}")
 
 
+@fault_controls.rehearsal
 def check_failed_rows():
     """Exactly one failure row names the test; the name in a diagnostic is none."""
     for case in MUTANTS:
@@ -439,7 +444,7 @@ def check_failed_rows():
                 ("its row", ("{name}",), False, True), ("another row", ("workflowconvert.other",), False, False),
                 ("no row", (), False, False), ("two rows", ("{name}", "{name}"), False, False),
                 ("its name only inside a diagnostic", (), True, False)):
-            code, out = Recorder(rows=rows, quoted=quoted).answer(command)
+            code, out = Recorder(MUTANTS, rows=rows, quoted=quoted).answer(command)
             require(code == 1, f"mutant {name} with {what} did not fail")
             try:
                 caught(name, test, out)
@@ -667,13 +672,17 @@ def processes(binary):
 
 
 def main():
+    faults = fault_controls.wanted("verify:workflow-convert", [
+        (name, ROOT / PACKAGE / file, old) for name, file, old, *_ in MUTANTS
+    ])
     require(len(sys.argv) == 2, "usage: check.py <noko binary>")
     binary = str(Path(sys.argv[1]).resolve(strict=True))
     os.chdir(ROOT)
     boundaries()
     check_controls()
     unit()
-    mutants()
+    if faults:
+        mutants()
     processes(binary)
     print(f"workflow convert gate ok, logs in {RUN}")
 

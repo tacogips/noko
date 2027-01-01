@@ -13,6 +13,7 @@ import re
 import sys
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path("tests/graphql_public_catalog")
@@ -68,6 +69,8 @@ def proof():
 
 
 def model():
+    faults = fault_controls.wanted("verify:graphql-public-catalog", fault_controls.defines(
+        "PUBLIC_CATALOG_MUTANT", (row[0] for row in MUTANTS), "tests/graphql_public_catalog/replay"))
     spec = str(HERE / "public_catalog.qnt")
     traces = RUN / "public-catalog-traces"
     traces.mkdir()
@@ -98,7 +101,7 @@ def model():
         binary = build(f"replay-{mode}", f"-o:{mode}")
         out = run(f"replay-run-{mode}", [binary, *named, *random])
         require("leaks=0 bad_frees=0" in out, f"replay {mode} did not report clean memory")
-    for mutant, witness, step in MUTANTS:
+    for mutant, witness, step in MUTANTS if faults else ():
         binary = build(f"mutant-{mutant}", *check_modes.plain(), f"-define:PUBLIC_CATALOG_MUTANT={mutant}")
         out = run(f"mutant-run-{mutant}", [binary, traces / f"{witness}.itf.json"], expect=(1,))
         require(re.search(rf"step {step} action \w+ kind STATE_MISMATCH", out),

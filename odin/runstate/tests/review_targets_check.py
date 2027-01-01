@@ -92,6 +92,7 @@ sys.path.insert(0, str(ROOT / "odin/planhost/tests"))
 from review_persist_deps import probe, refused  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 SURFACE = (
     ("reviewpersist", ["target_valid", "target_name", "target_parse", "paired_create", "paired_history",
@@ -223,10 +224,13 @@ MUTANTS = (
      "if review_zero_digest(e.input) || e.gate != s.target {return false}",
      "if review_zero_digest(e.input) {return false}", "foreign"),
 )
+faults = fault_controls.wanted("verify:review-targets", [
+    (name, ROOT / "odin" / path, old) for name, path, old, *_ in MUTANTS
+])
 staged = str(stage / REPLAY)
 pristine = build("stage-pristine", staged, "-o:none")
 if pristine:
-    for name, path, old, new, witness in MUTANTS:
+    for name, path, old, new, witness in MUTANTS if faults else ():
         trace = directed / f"{witness}_run.itf.json"
         run(f"stage-pristine-{name}", [pristine, trace])
         source = stage / "odin" / path

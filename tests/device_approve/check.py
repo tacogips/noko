@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "scripts"))
 sys.path.append(str(ROOT / "tests/launch_profiles"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 from sources import scratch_tree  # noqa: E402
 
 TESTS = "tests/device_approve"
@@ -91,6 +92,10 @@ class Failed(Exception):
 
 
 def main():
+    faults = fault_controls.wanted("verify:device-approve", [
+        ("model violation", MODEL, MODEL_CONTROL[0]),
+        *((name, file, old) for name, (file, old, *_) in MUTANTS.items()),
+    ])
     os.chdir(ROOT)
     work = Path(tempfile.mkdtemp(prefix="device-approve.")).resolve(strict=True)
     (ROOT / ".raven").mkdir(exist_ok=True)
@@ -171,14 +176,15 @@ def main():
         explore = ["--main=device_session", "--invariant=safe", "--max-samples=20000", "--max-steps=30",
                    f"--seed={SEED}", "--backend", "rust", "--verbosity=1"]
         run("quint-invariant", ["quint", "run", MODEL, *explore])
-        text = (ROOT / MODEL).read_text()
-        old, new = MODEL_CONTROL
-        if text.count(old) != 1:
-            raise Failed("the model control no longer names one decision")
-        control = folder("model-control") / "session.qnt"
-        control.write_text(text.replace(old, new))
-        if "violation" not in run("quint-control", ["quint", "run", control, *explore], fails=True).lower():
-            raise Failed("the model control failed without a violation")
+        if faults:
+            text = (ROOT / MODEL).read_text()
+            old, new = MODEL_CONTROL
+            if text.count(old) != 1:
+                raise Failed("the model control no longer names one decision")
+            control = folder("model-control") / "session.qnt"
+            control.write_text(text.replace(old, new))
+            if "violation" not in run("quint-control", ["quint", "run", control, *explore], fails=True).lower():
+                raise Failed("the model control failed without a violation")
         witnesses = [traces / f"{name}_run.itf.json" for name in RUNS]
         if sorted(traces.glob("*.itf.json")) != sorted(witnesses):
             raise Failed("witness traces differ from the required set")
@@ -204,7 +210,7 @@ def main():
         run("journey", ["python", "-B", f"{TESTS}/journey.py", folder("journey"), traced, logs, *binaries])
 
     jobs = [boundaries, model, *[lambda mode=mode: suite(mode) for mode in modes],
-            *[lambda name=name: mutant(name) for name in MUTANTS], journey]
+            *([lambda name=name: mutant(name) for name in MUTANTS] if faults else []), journey]
     failures = []
     with ThreadPoolExecutor(max_workers=WORKERS) as pool:
         for future in [pool.submit(job) for job in jobs]:

@@ -26,6 +26,9 @@ import time
 import traceback
 from urllib.parse import parse_qs, urlsplit
 
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import fault_controls  # noqa: E402
+
 OPTIMIZED = "refusing optimized Python: it strips the assertions of this gate and its fixtures"
 if sys.flags.optimize:  # before any setup; process wide, so the imported fixtures are covered
     sys.exit(OPTIMIZED)
@@ -228,6 +231,8 @@ def model_controls():
 
 def model(clean, mutant, directory):
     model_controls()
+    faults = fault_controls.wanted("verify:matrix", fault_controls.defines(
+        "SPECIALIST_MUTANT", ("blind_position",), "odin/specialist/matrix_replay"))
     directory.mkdir(parents=True)
     source = ROOT / "odin/specialist/matrix.qnt"
     quint = ["quint"]
@@ -247,8 +252,10 @@ def model(clean, mutant, directory):
     require(len(traces) == 50, f"{len(traces)} random traces")
     for trace in traces:
         replayed(clean, trace, len(states_of(trace)))
-    diverged(mutant, directory / "rival_run.itf.json")
-    print("matrix model, replay and mutant passed")
+    if faults:
+        diverged(mutant, directory / "rival_run.itf.json")
+        print("matrix mutant rejected")
+    print("matrix model and replay passed")
 
 
 # Everything below needs the specialist lifecycle helpers, which set up their

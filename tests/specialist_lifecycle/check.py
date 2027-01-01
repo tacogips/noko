@@ -26,6 +26,7 @@ import time
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 import owned  # noqa: E402
 import verdicts  # noqa: E402
 
@@ -731,7 +732,13 @@ def transport_cases(label, binary):
     assert not (f.home / ".noko").exists()
 
 
+REPLAY_MUTANTS = (("intake", "intake"), ("cancel", "racing"), ("version", "replay"), ("receipt", "replay"),
+                          ("stale_finish", "cancel_race"))
+
+
 def main():
+    faults = fault_controls.wanted("verify:specialist-lifecycle", fault_controls.defines(
+        "SPECIALIST_MUTANT", (row[0] for row in REPLAY_MUTANTS), f"{PKG}/replay"))
     for needed in ("quint", "lean", "odin"):
         if not shutil.which(needed):
             sys.exit(f"missing pinned tool {needed}")
@@ -785,8 +792,7 @@ def main():
     run("build-replay", ["odin", "build", f"{PKG}/replay", *check_modes.plain(), "-vet", f"-out:{replay}"])
     for name in names:
         run(f"replay-{name}", [replay, traces / f"{name}_run.itf.json"])
-    for mutant, trace in (("intake", "intake"), ("cancel", "racing"), ("version", "replay"), ("receipt", "replay"),
-                          ("stale_finish", "cancel_race")):
+    for mutant, trace in REPLAY_MUTANTS if faults else ():
         binary = RUN / f"replay-{mutant}"
         run(f"build-{mutant}", ["odin", "build", f"{PKG}/replay", *check_modes.plain(), "-vet", f"-define:SPECIALIST_MUTANT={mutant}",
                                 f"-out:{binary}"])

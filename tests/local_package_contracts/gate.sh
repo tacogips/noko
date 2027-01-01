@@ -25,9 +25,11 @@ python -B scripts/migration/formal.py quint run odin/pkgview/model.qnt --main=mo
 python -B scripts/migration/formal.py quint test odin/pkgview/model.qnt --main=model --match='Test$' --backend rust --seed=12345 --out-itf "$work/{test}.itf.json"
 
 odin build odin/pkgview/replay $check_plain -vet -vet-packages:main,pkgview -out:"$work/replay"
-for mutant in alltags refresh receipt root digest dependency gate earlylimit overwrite lost; do
-  odin build odin/pkgview/replay $check_plain -vet -vet-packages:pkgview -define:PKG_MUTANT="$mutant" -out:"$work/replay-$mutant"
-done
+if [ -n "$check_controls" ]; then
+  for mutant in alltags refresh receipt root digest dependency gate earlylimit overwrite lost; do
+    odin build odin/pkgview/replay $check_plain -vet -vet-packages:pkgview -define:PKG_MUTANT="$mutant" -out:"$work/replay-$mutant"
+  done
+fi
 python -B "$tests/replay.py" "$work"
 
 # The publish decision: proof, model, witnesses, production replay and a
@@ -38,17 +40,21 @@ python -B scripts/migration/formal.py quint run odin/pkgview/publish.qnt --main=
 mkdir "$work/publish"
 python -B scripts/migration/formal.py quint test odin/pkgview/publish.qnt --main=publish --match='Test$' --backend rust --seed=12345 --out-itf "$work/publish/{test}.itf.json"
 odin build tests/package_archive/replay $check_plain -vet -vet-packages:main,pkgview -out:"$work/publish/replay"
-odin build tests/package_archive/replay $check_plain -vet -vet-packages:pkgview -define:PUB_MUTANT=stale -out:"$work/publish/replay-stale"
+if [ -n "$check_controls" ]; then
+  odin build tests/package_archive/replay $check_plain -vet -vet-packages:pkgview -define:PUB_MUTANT=stale -out:"$work/publish/replay-stale"
+fi
 for name in success stale destination cancel check unchanged exists interrupted; do
   test -s "$work/publish/${name}Test.itf.json"
   "$work/publish/replay" "$work/publish/${name}Test.itf.json"
 done
-code=0
-"$work/publish/replay-stale" "$work/publish/staleTest.itf.json" > "$work/publish/stale.log" 2>&1 || code=$?
-cat "$work/publish/stale.log"
-test "$code" -eq 1
-grep -q STATE_MISMATCH "$work/publish/stale.log"
-grep -q reason "$work/publish/stale.log"
+if [ -n "$check_controls" ]; then
+  code=0
+  "$work/publish/replay-stale" "$work/publish/staleTest.itf.json" > "$work/publish/stale.log" 2>&1 || code=$?
+  cat "$work/publish/stale.log"
+  test "$code" -eq 1
+  grep -q STATE_MISMATCH "$work/publish/stale.log"
+  grep -q reason "$work/publish/stale.log"
+fi
 
 vetted=pkgview,pkgcli,pkgarchive,pkgindex,pkgregistry
 for mode in $check_modes; do

@@ -19,6 +19,7 @@ import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[3]
 PKG = ROOT / "odin/workboard"
@@ -142,6 +143,10 @@ def pairs_of(trace):
 
 
 def main():
+    faults = fault_controls.wanted("verify:work-handover", [
+        *((f"model {name}", MODEL, old, total) for name, old, _, _, total in MODEL_MUTANTS),
+        *((f"production {name}", PKG / file, old, total) for name, file, old, _, _, total, _ in MUTANTS),
+    ])
     os.chdir(ROOT)
     scratch_root = os.environ.get("RAVEN_RUN_DIR")
     if not scratch_root:
@@ -213,7 +218,7 @@ def main():
 
     # Model mutants. A mutant must typecheck and then violate `safe` for a seed.
     model_text = MODEL.read_text()
-    for name, old, nth, new, total in MODEL_MUTANTS:
+    for name, old, nth, new, total in MODEL_MUTANTS if faults else ():
         mutant = work / f"handover-{name}.qnt"
         mutant.write_text(replace_nth(model_text, old, nth, new, total, "model mutant " + name))
         run("quint-mutant-typecheck-" + name, ["quint", "typecheck", mutant])
@@ -243,7 +248,7 @@ def main():
 
     # Production mutants. Each must build, diverge in the named way on some
     # trace, shrink to a minimal failing prefix, and that prefix must pass clean.
-    for name, filename, old, nth, new, total, expect in MUTANTS:
+    for name, filename, old, nth, new, total, expect in MUTANTS if faults else ():
         tree = work / ("mutant-" + name)
         shutil.copytree(PKG, tree / "odin/workboard", ignore=shutil.ignore_patterns("proofs", "replay"))
         shutil.copytree(REPLAY, tree / "tests/workhandover/model", ignore=shutil.ignore_patterns("*.py"))
@@ -275,7 +280,8 @@ def main():
         shutil.rmtree(tree)
 
     # The working tree was never touched. Replay the clean build once more.
-    run("replay-clean-final", [clean, *traces], env=replay_env)
+    if faults:
+        run("replay-clean-final", [clean, *traces], env=replay_env)
     (evidence / "summary.json").write_text(json.dumps(summary, indent=2))
     print("work handover model check passed", (evidence / "summary.json").relative_to(ROOT))
 

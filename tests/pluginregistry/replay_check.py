@@ -10,6 +10,9 @@ import pathlib
 import subprocess
 import sys
 
+sys.path.append(str(pathlib.Path(__file__).resolve().parents[2] / "scripts"))
+import fault_controls  # noqa: E402
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 MODEL = ROOT / "odin" / "pluginregistry" / "model.qnt"
 RUNS = {"list_run", "toggle_run", "repeat_run", "scope_run", "hidden_run", "absent_run",
@@ -23,10 +26,12 @@ def run(args, cwd=None):
 
 
 def main():
+    faults = fault_controls.wanted("verify:local-plugin-lifecycle", fault_controls.defines(
+        "PLUGINREGISTRY_MUTANT", MUTANTS, "odin/pluginregistry"))
     work = pathlib.Path(sys.argv[1]).resolve()
     replay = pathlib.Path(sys.argv[2]).resolve()
     mutants = dict(item.split("=", 1) for item in sys.argv[3:])
-    if set(mutants) != set(MUTANTS):
+    if faults and set(mutants) != set(MUTANTS):
         sys.exit(f"expected mutant builds {sorted(MUTANTS)}")
     out = work / "plugin-itf"
     out.mkdir(parents=True, exist_ok=True)
@@ -53,7 +58,7 @@ def main():
         res = run([replay, traces[name]], cwd=work)
         report(res.returncode == 0 and "leaks=0 bad_frees=0" in res.stdout, f"replay {name}",
                res.stdout + res.stderr)
-    for mutant, name in sorted(MUTANTS.items()):
+    for mutant, name in sorted(MUTANTS.items()) if faults else ():
         res = run([pathlib.Path(mutants[mutant]).resolve(), traces[name]], cwd=work)
         text = res.stdout + res.stderr
         report(res.returncode == 1 and "field " in text, f"mutant {mutant} diverges on {name}", text)

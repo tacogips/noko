@@ -24,6 +24,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -40,6 +41,12 @@ NAMED = ["success", "exact_six", "empty", "foreign_principal", "wrong_root", "mu
 # Each isolated mutant and the witness that must expose it.
 MUTANTS = {"foreign": "foreign_principal", "root": "wrong_root", "second_read": "second_read", "seven": "success"}
 
+
+faults = fault_controls.wanted("verify:graphql-work", [
+    *((f"Lean {name}", PKG / "proofs/Work.lean", "end WorkGraph\n")
+      for name in ('Identity', 'Ordered')),
+    *fault_controls.defines("WG_MUTANT", MUTANTS, PKG / "replay"),
+])
 
 def run(label, cmd, expect=(0,), timeout=1800):
     COUNTER[0] += 1
@@ -80,22 +87,23 @@ require(re.search(r"\b(sorry|axiom|admit)\b", proof) is None, "the proof uses so
 
 # 2. Lean, with two negative controls that must fail for the intended theorem.
 run("lean", [".raven/raven", "lean", "prove", "odin/workgraph/proofs/Work.lean"])
-controls = RUN / "lean-controls"
-controls.mkdir()
-base = proof.replace("end WorkGraph\n", "")
-(controls / "Identity.lean").write_text(
-    base + "theorem control_identity (i s q a b : Bool) (d : Nat) (h : grantNoIdentity s q a b d = true) :\n"
-    "    i = true := by\n  simpa [grantNoIdentity] using h\nend WorkGraph\n")
-(controls / "Bound.lean").write_text(
-    base + "theorem control_bound (rows : List Nat) : (emit true rows).length ≤ 5 := by\n"
-    "  simp [emit, limit]\nend WorkGraph\n")
-for name, theorem in (("Identity", "control_identity"), ("Bound", "control_bound")):
-    ok, out = run(f"lean-control-{name.lower()}", [".raven/raven", "lean", "prove", controls / f"{name}.lean"],
-                  expect=(1, 2))
-    text = (controls / f"{name}.lean").read_text()
-    line = text[:text.index(f"theorem {theorem}")].count("\n") + 1
-    hit = theorem in out or any(int(n) >= line for n in re.findall(rf"{name}\.lean:(\d+)", out))
-    require(ok and hit, f"the {name} control did not fail on {theorem}")
+if faults:
+    controls = RUN / "lean-controls"
+    controls.mkdir()
+    base = proof.replace("end WorkGraph\n", "")
+    (controls / "Identity.lean").write_text(
+        base + "theorem control_identity (i s q a b : Bool) (d : Nat) (h : grantNoIdentity s q a b d = true) :\n"
+        "    i = true := by\n  simpa [grantNoIdentity] using h\nend WorkGraph\n")
+    (controls / "Bound.lean").write_text(
+        base + "theorem control_bound (rows : List Nat) : (emit true rows).length ≤ 5 := by\n"
+        "  simp [emit, limit]\nend WorkGraph\n")
+    for name, theorem in (("Identity", "control_identity"), ("Bound", "control_bound")):
+        ok, out = run(f"lean-control-{name.lower()}", [".raven/raven", "lean", "prove", controls / f"{name}.lean"],
+                      expect=(1, 2))
+        text = (controls / f"{name}.lean").read_text()
+        line = text[:text.index(f"theorem {theorem}")].count("\n") + 1
+        hit = theorem in out or any(int(n) >= line for n in re.findall(rf"{name}\.lean:(\d+)", out))
+        require(ok and hit, f"the {name} control did not fail on {theorem}")
 
 # 3. Native tests in both optimization modes with an exact count.
 for mode in check_modes.select(("none", "speed")):
@@ -173,7 +181,7 @@ if exe:
     run("replay-restored", [exe, traces / "success_run.itf.json"])
 
     # Isolated production mutants. Each must diverge at its named witness.
-    for mutant, witness in MUTANTS.items():
+    for mutant, witness in MUTANTS.items() if faults else ():
         mexe = build(f"mutant-{mutant}", f"-define:WG_MUTANT={mutant}")
         if not mexe:
             continue

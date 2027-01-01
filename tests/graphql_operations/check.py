@@ -27,6 +27,7 @@ check = h.check
 from noko_simulation import simulation_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 PAYLOAD = "workflowExecutionId sessionId status exitCode"
 MUTATION = ("mutation($input: ExecuteWorkflowInput!, $options: ExecuteWorkflowOptionsInput) "
@@ -516,6 +517,36 @@ PREFIX_MUTANTS = [
 ]
 
 
+EFFECTIVE_MUTANTS = [
+    ("ignore-missing-launch-control", "case .Missing: f.unbound = true", "case .Missing: break",
+     "effective_missing", "decision"),
+    ("ignore-malformed-launch-control", "case .Invalid: f.bad_object = true", "case .Invalid: break",
+     "effective_invalid", "decision"),
+    ("ignore-launch-mismatch", "case .Different: different = true", "case .Different: break",
+     "effective_mismatch", "decision"),
+]
+
+
+PREFIX_PRODUCT_MUTANTS = [
+    ("seed-only", "runhost/rerun_prefix_darwin.odin",
+     "if decision.mode == .Fresh {",
+     "if decision.mode == .Fresh || intent.facts.preserve {\n\t\tw.prefix_decision.mode = .Fresh",
+     "manifest carries exactly the authenticated source closure records"),
+    ("wrong-family", "runhost/rerun_cli_darwin.odin",
+     'bput_field_u64(b, "family_parent", p.family_parent)',
+     'bput_field_u64(b, "family_parent", p.recovery_root)',
+     "lineage separates family, delivery and imported history"),
+    ("restart-entry", "runstate/derived.odin",
+     "out.scheduler.ready = seed.step",
+     "out.scheduler.ready = plan.entry if seed.version == 2 else seed.step",
+     "only the suffix consumes a dispatch and commits the exact sealed sink"),
+    ("forged-overlay", "runhost/verified_prefix_overlay_darwin.odin",
+     "sha2.final(&ctx, digest[:])",
+     "sha2.final(&ctx, digest[:])\n\tdigest[0] ~= 1",
+     "manifest projection is bound to the ordered local transfers"),
+]
+
+
 def public_boundary():
     """typedrun imports nothing, and its private helpers stay private."""
     package = ROOT / "odin/typedrun"
@@ -537,7 +568,7 @@ def public_boundary():
                 check(f"'{symbol}' is not exported" in out, f"{label}: {symbol} was not refused")
 
 
-def replay_model():
+def replay_model(faults):
     """Replay the model from init through the public decisions, then mutate them."""
     spec = "odin/typedrun/typedrun.qnt"
     package = ROOT / "odin/typedrun"
@@ -571,15 +602,7 @@ def replay_model():
     source = (package / "typedrun.odin").read_text()
     runner = (package / "replay/main.odin").read_text()
     effective = (package / "effective.odin").read_text()
-    effective_mutants = [
-        ("ignore-missing-launch-control", "case .Missing: f.unbound = true", "case .Missing: break",
-         "effective_missing", "decision"),
-        ("ignore-malformed-launch-control", "case .Invalid: f.bad_object = true", "case .Invalid: break",
-         "effective_invalid", "decision"),
-        ("ignore-launch-mismatch", "case .Different: different = true", "case .Different: break",
-         "effective_mismatch", "decision"),
-    ]
-    for label, old, new, witness, *fields in [*MUTANTS, *PREFIX_MUTANTS, *effective_mutants]:
+    for label, old, new, witness, *fields in [*MUTANTS, *PREFIX_MUTANTS, *EFFECTIVE_MUTANTS] if faults else ():
         edit_effective = old in effective
         edited = effective if edit_effective else source
         if not check(edited.count(old) == 1, f"{label}: the mutated text is not unique"):
@@ -597,7 +620,8 @@ def replay_model():
             check("STATE_MISMATCH" in out, f"{label}: no state mismatch")
             for field in fields:
                 check(field in out, f"{label}: divergence did not name {field}")
-    tool("replay-restored", [exe, *named])
+    if faults:
+        tool("replay-restored", [exe, *named])
 
 
 def verified_prefix_regression(binary, suite, name):
@@ -712,25 +736,7 @@ def prefix_history_oracle(binary, suite, name):
 
 
 def prefix_product_controls(binary):
-    cases = [
-        ("seed-only", "runhost/rerun_prefix_darwin.odin",
-         "if decision.mode == .Fresh {",
-         "if decision.mode == .Fresh || intent.facts.preserve {\n\t\tw.prefix_decision.mode = .Fresh",
-         "manifest carries exactly the authenticated source closure records"),
-        ("wrong-family", "runhost/rerun_cli_darwin.odin",
-         'bput_field_u64(b, "family_parent", p.family_parent)',
-         'bput_field_u64(b, "family_parent", p.recovery_root)',
-         "lineage separates family, delivery and imported history"),
-        ("restart-entry", "runstate/derived.odin",
-         "out.scheduler.ready = seed.step",
-         "out.scheduler.ready = plan.entry if seed.version == 2 else seed.step",
-         "only the suffix consumes a dispatch and commits the exact sealed sink"),
-        ("forged-overlay", "runhost/verified_prefix_overlay_darwin.odin",
-         "sha2.final(&ctx, digest[:])",
-         "sha2.final(&ctx, digest[:])\n\tdigest[0] ~= 1",
-         "manifest projection is bound to the ordered local transfers"),
-    ]
-    for label, relative, clean, faulty, observation in cases:
+    for label, relative, clean, faulty, observation in PREFIX_PRODUCT_MUTANTS:
         tree = h.RUN / f"prefix-product-{label}"
         tree.mkdir()
         shutil.copytree(ROOT / "odin", tree / "odin", symlinks=True,
@@ -820,6 +826,14 @@ def launch_value_parity(binary, scratch):
 def run(binaries):
     """Every binary, then the model. Every host is reaped also when a case
     raises; then the streams are scanned and the verdict is given."""
+    sys.path.insert(0, str(ROOT / "tests/launch_values"))
+    from controls import MUTATIONS, controls as launch_value_controls, product_mutants
+
+    faults = fault_controls.wanted("verify:graphql-operations", [
+        *((name, "odin/typedrun/typedrun.odin", old) for name, old, *_ in [*MUTANTS, *PREFIX_MUTANTS]),
+        *((name, "odin/typedrun/effective.odin", old) for name, old, *_ in EFFECTIVE_MUTANTS),
+        *((name, ROOT / "odin" / file, old) for name, file, old, *_ in [*PREFIX_PRODUCT_MUTANTS, *MUTATIONS]),
+    ])
     try:
         for index, binary in enumerate(binaries):
             sub = h.RUN / f"binary{index}"
@@ -835,10 +849,10 @@ def run(binaries):
             object_refusals(binary, sub, name)
             launch_value_parity(binary, sub)
         public_boundary()
-        replay_model()
-        prefix_product_controls(binaries[0])
-        from controls import controls as launch_value_controls
-        launch_value_controls(h.RUN, tool)
+        replay_model(faults)
+        if faults:
+            prefix_product_controls(binaries[0])
+        launch_value_controls(h.RUN, tool, product_mutants if faults else None)
     finally:
         h.one_shot.close_all()
     for secret, text in h.LEAKS:

@@ -35,6 +35,7 @@ from check_server import Server, denied  # noqa: E402
 from fixture_fds import fixture_fds, fd_env  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 
 def source(ident, text):
@@ -535,6 +536,9 @@ def check_bundle_damage(binary):
 
 
 def check_work_host(binary, probe, sanitizers=("", "address", "thread")):
+    faults = fault_controls.wanted("verify:catalog-lifecycle", [
+        (name, "odin/taskcommand/run_custody.odin", old) for name, old, _ in ORPHAN_MUTANTS
+    ])
     """Run counted Work host fixtures beside the real catalog socket."""
     sys.path.insert(0, str(ROOT / "tests" / "task_command"))
     import process as work
@@ -642,7 +646,8 @@ def check_work_host(binary, probe, sanitizers=("", "address", "thread")):
                 check_work_report_cuts(binary, probe, test_binary, evidence)
                 check_work_successor_cuts(binary, test_binary, evidence, job)
                 check_work_successor_cancellation(binary, test_binary, evidence, job)
-                check_work_orphan_mutants(probe, sandbox, evidence)
+                if faults:
+                    check_work_orphan_mutants(probe, sandbox, evidence)
 
 
 def check_work_successor(home, store, binary, evidence, label, source, serve_job):
@@ -947,18 +952,20 @@ def check_work_successor_cuts(cli, reporter, evidence, serve_job):
         assert b"work-successor-sent" not in observer.stdout and work.run_rows(store) == unchanged, log
 
 
+ORPHAN_MUTANTS = (
+    ("overbroad-orphan-refusal", "return f.registration == .Delivered && f.mode == .Foreground",
+     "return f.registration == .Stopped && f.mode == .Foreground"),
+    ("unverified-orphan-release", "f.process == .Absent && f.in_process_tree", "f.in_process_tree"),
+)
+
+
 def check_work_orphan_mutants(probe, source_tree, evidence):
     import process as work
 
     source = source_tree / "odin/taskcommand/run_custody.odin"
     original = source.read_text()
-    variants = (
-        ("overbroad-orphan-refusal", "return f.registration == .Delivered && f.mode == .Foreground",
-         "return f.registration == .Stopped && f.mode == .Foreground"),
-        ("unverified-orphan-release", "f.process == .Absent && f.in_process_tree", "f.in_process_tree"),
-    )
     try:
-        for name, guard, mutant in variants:
+        for name, guard, mutant in ORPHAN_MUTANTS:
             assert original.count(guard) == 1, name
             source.write_text(original.replace(guard, mutant))
             binary = evidence / f"work-mutant-{name}"

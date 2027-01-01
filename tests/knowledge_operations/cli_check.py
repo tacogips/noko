@@ -13,7 +13,8 @@ import os
 import subprocess
 import sys
 
-BIN, FAULT, INSPECT = (os.path.abspath(a) for a in sys.argv[1:4])
+BIN, INSPECT = (os.path.abspath(sys.argv[index]) for index in (1, 3))
+FAULT = os.path.abspath(sys.argv[2]) if sys.argv[2] != "-" else None
 ROOT = os.path.realpath(sys.argv[4])
 MIB = 1024 * 1024
 BODY_LIMIT = 16 * MIB
@@ -312,20 +313,21 @@ def publication():
     check(p.search("rejectedterm") == [], "rejected text never indexed")
     check(p.inspect(*queries) == facts, "version, head and hits unchanged")
 
-    p.add("# Four\nfaultterm")
-    before = p.inspect("faultterm")
-    p.refused(["search", "faultterm"], binary=FAULT)
-    after = p.inspect("faultterm")
-    check(fact(after, "generation") == fact(before, "generation"), "prior generation intact")
-    check(fact(after, "index_version") == fact(before, "index_version") < fact(after, "store_version"), "index stays old")
-    check(hits(after, "Word", "faultterm") == [], "nothing unpublished is visible")
-    check(p.search("faultterm") == [key(4)], "recovers")
+    if FAULT is not None:
+        p.add("# Four\nfaultterm")
+        before = p.inspect("faultterm")
+        p.refused(["search", "faultterm"], binary=FAULT)
+        after = p.inspect("faultterm")
+        check(fact(after, "generation") == fact(before, "generation"), "prior generation intact")
+        check(fact(after, "index_version") == fact(before, "index_version") < fact(after, "store_version"), "index stays old")
+        check(hits(after, "Word", "faultterm") == [], "nothing unpublished is visible")
+        check(p.search("faultterm") == [key(4)], "recovers")
 
-    fresh = Profile("fault-first")
-    fresh.add("# F\nfirstterm")
-    fresh.refused(["search", "firstterm"], binary=FAULT)
-    check("index missing" in fresh.inspect(), "no head after a failed first publication")
-    check(fresh.search("firstterm") == [key(1)], "first publication recovers")
+        fresh = Profile("fault-first")
+        fresh.add("# F\nfirstterm")
+        fresh.refused(["search", "firstterm"], binary=FAULT)
+        check("index missing" in fresh.inspect(), "no head after a failed first publication")
+        check(fresh.search("firstterm") == [key(1)], "first publication recovers")
 
     damaged = 0
     for base, _, files in os.walk(p.index):

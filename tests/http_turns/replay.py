@@ -17,6 +17,7 @@ import sys
 from pathlib import Path
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 MODEL = "tests/http_turns/Turn.qnt"
@@ -203,7 +204,7 @@ def replay_decision(binary, path, log):
     return mismatches
 
 
-def check_decisions(work, binary):
+def check_decisions(work, binary, faults):
     directed = traces_of(work, "decision-directed", ["test", DECISION_MODEL, "--backend", "rust",
         "--match", "_run$", "--seed", str(SEEDS[0]),
         "--out-itf", str(work / "decision-directed/{test}-{seq}.itf.json")])
@@ -219,7 +220,7 @@ def check_decisions(work, binary):
     for path in directed + seeded:
         bad = replay_decision(binary, path, work / f"typed-{path.stem}.log")
         need(not bad, f"{path.name}: {sorted(bad)}")
-    for name, edit in DECISION_MUTANTS.items():
+    for name, edit in DECISION_MUTANTS.items() if faults else ():
         base = mutate(work, name, [edit])
         mbin, built = build(work, f"mut-{name}-bin", base / "tests/http_turns/replay")
         need(built, f"mutant {name} did not build")
@@ -227,13 +228,21 @@ def check_decisions(work, binary):
         for path in directed:
             failures.update(replay_decision(mbin, path, work / f"mut-{name}-{path.stem}.log"))
         need(DECISION_OBSERVATIONS[name] in failures, f"mutant {name} missed its intended observation: {failures}")
-    for path in directed:
-        need(not replay_decision(binary, path, work / f"restored-{path.stem}.log"), "restored decision replay diverged")
-    print(f"Typed decision replay passed: {len(directed)} directed and {len(seeded)} seeded traces, "
-          f"{len(DECISION_MUTANTS)} mutants killed")
+    if faults:
+        for path in directed:
+            need(not replay_decision(binary, path, work / f"restored-{path.stem}.log"), "restored decision replay diverged")
+        print(f"Typed decision replay passed: {len(directed)} directed and {len(seeded)} seeded traces, "
+              f"{len(DECISION_MUTANTS)} mutants killed")
+    else:
+        print(f"Typed decision replay passed: {len(directed)} directed and {len(seeded)} seeded traces")
 
 
 def main():
+    faults = fault_controls.wanted("verify:http-turns", [
+        *((f"{name} edit {index}", file, old)
+          for name, edits in MUTANTS.items() for index, (file, old, _) in enumerate(edits, 1)),
+        *((name, file, old) for name, (file, old, _) in DECISION_MUTANTS.items()),
+    ])
     work = Path(os.environ["RAVEN_RUN_DIR"])
     print(f"Logs: {work}", flush=True)
     binary, ok = build(work, "http-turns-replay", ROOT / "tests/http_turns/replay")
@@ -274,7 +283,7 @@ def main():
 
     # Mutants. Every one must diverge from the model on some directed or seeded trace.
     survivors = []
-    for name, edits in MUTANTS.items():
+    for name, edits in MUTANTS.items() if faults else ():
         base = mutate(work, name, edits)
         mbin, built = build(work, f"mut-{name}-bin", base / "tests/http_turns/replay")
         need(built, f"mutant {name} did not build, see mut-{name}-bin-build.log")
@@ -282,8 +291,11 @@ def main():
         if not diverged:
             survivors.append(name)
     need(not survivors, f"surviving mutants: {survivors}")
-    check_decisions(work, binary)
-    print(f"HTTP turn replay passed: {len(directed)} directed and {len(seeded)} seeded traces, {len(MUTANTS)} mutants killed")
+    check_decisions(work, binary, faults)
+    if faults:
+        print(f"HTTP turn replay passed: {len(directed)} directed and {len(seeded)} seeded traces, {len(MUTANTS)} mutants killed")
+    else:
+        print(f"HTTP turn replay passed: {len(directed)} directed and {len(seeded)} seeded traces")
 
 
 if __name__ == "__main__":

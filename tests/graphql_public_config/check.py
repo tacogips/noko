@@ -16,6 +16,7 @@ import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = "tests/graphql_public_config"
@@ -50,6 +51,9 @@ MUTANT_WITNESS, MUTANT_ROW = "crossedGrant", 1
 
 
 def main():
+    faults = fault_controls.wanted("verify:graphql-public-config", [
+        ("production replay", MUTANT_SOURCE, MUTANT_OLD),
+    ])
     if not os.environ.get("RAVEN_RUN_DIR"):
         sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
     os.chdir(ROOT)
@@ -119,20 +123,21 @@ def main():
     run("replay-build", ["odin", "build", REPLAY, *check_modes.plain(), "-vet", f"-out:{replay}"])
     run("replay", [replay, *witnesses])
 
-    tree = work / "mutant"
-    shutil.copytree(ROOT / "odin/localweb", tree / "odin/localweb", ignore=shutil.ignore_patterns("*_test.odin"))
-    shutil.copytree(ROOT / REPLAY, tree / REPLAY)
-    source = tree / MUTANT_SOURCE
-    text = source.read_text()
-    if text.count(MUTANT_OLD) != 1:
-        sys.exit("the mutant no longer names one production decision")
-    source.write_text(text.replace(MUTANT_OLD, MUTANT_NEW))
-    exe = work / "replay-mutant"
-    run("mutant-build", ["odin", "build", tree / REPLAY, *check_modes.plain(), f"-out:{exe}"])
-    trace = traces / f"{MUTANT_WITNESS}_run.itf.json"
-    output = run("mutant", [exe, trace], fails=True)
-    if f"MISMATCH {trace} row {MUTANT_ROW}:" not in output:
-        sys.exit("the grant comparison mutant did not diverge at its write row")
+    if faults:
+        tree = work / "mutant"
+        shutil.copytree(ROOT / "odin/localweb", tree / "odin/localweb", ignore=shutil.ignore_patterns("*_test.odin"))
+        shutil.copytree(ROOT / REPLAY, tree / REPLAY)
+        source = tree / MUTANT_SOURCE
+        text = source.read_text()
+        if text.count(MUTANT_OLD) != 1:
+            sys.exit("the mutant no longer names one production decision")
+        source.write_text(text.replace(MUTANT_OLD, MUTANT_NEW))
+        exe = work / "replay-mutant"
+        run("mutant-build", ["odin", "build", tree / REPLAY, *check_modes.plain(), f"-out:{exe}"])
+        trace = traces / f"{MUTANT_WITNESS}_run.itf.json"
+        output = run("mutant", [exe, trace], fails=True)
+        if f"MISMATCH {trace} row {MUTANT_ROW}:" not in output:
+            sys.exit("the grant comparison mutant did not diverge at its write row")
 
     (work / "checked").mkdir()
     checked = work / "checked/noko"

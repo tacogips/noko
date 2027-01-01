@@ -355,7 +355,7 @@ class RunnerTests(unittest.TestCase):
                     pass
 
     def test_cli_and_invalid_graphs(self):
-        fake = self.fake(graph(**{"verify:k": (), "test:itf": (), "test:quint": (), "test:release": ()}))
+        fake = self.fake(graph(**{"verify:k": (), "test:itf": (), "test:quint": (), "test:release": (), "test:controls": ()}))
         fake.dirty = "modified"
         status, report = fake.run("--all", "ignored")
         self.assertEqual((status, fake.dispatched()), (0, ["verify:k"]))
@@ -466,7 +466,7 @@ class RunnerTests(unittest.TestCase):
             return visited
 
         def is_check(name):
-            return name.startswith(("test:", "verify:")) and name not in ("verify:packages", "test:release")
+            return name.startswith(("test:", "verify:")) and name not in ("verify:packages", "test:release", "test:controls")
 
         all_roots = [name for name in table if is_check(name) and name not in ("test:itf", "test:quint")]
         known_tasks = closure(known)

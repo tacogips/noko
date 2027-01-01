@@ -25,9 +25,23 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 from odin_paths import build_dir
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 
 def main():
+    mutants = [
+        ('prod-charged', 's.charged = true', 's.charged = false',
+         'charged', "charged", 2, 'dispatch', 'true', 'false'),
+        ('prod-published', 's.published = s.charged && s.verdict == .Ok',
+         's.published = s.charged', 'published', "final-stop-published",
+         3, 'finish_stopped', 'false', 'true'),
+        ('prod-oom', 'if f.result_out_of_memory { return .Out_Of_Memory }',
+         'if false { return .Out_Of_Memory }', 'verdict', "oom-verdict",
+         3, 'finish_oom', 'Out_Of_Memory', 'Ok'),
+    ]
+    faults = fault_controls.wanted("test:agentpolicy", [
+        (name, "odin/agentpolicy/lifecycle.odin", old) for name, old, *_ in mutants
+    ])
     os.chdir(ROOT)
     evidence = ROOT / '.raven' / 'agentpolicy-check'
     evidence.mkdir(parents=True, exist_ok=True)
@@ -289,63 +303,55 @@ def main():
 
         # Production-code mutants: built from a scratch copy so the checkout
         # is never modified. Each mutant must fail at its predicted field.
-        copy_root = Path(scratch) / 'tree'
-        (copy_root / 'odin').mkdir(parents=True)
-        (copy_root / 'vendor' / 'raven').mkdir(parents=True)
-        shutil.copytree(ROOT / 'odin/agentpolicy', copy_root / 'odin/agentpolicy',
-                        symlinks=True)
-        # agentpolicy imports the value-only turnprofile package, so the
-        # scratch tree needs it for the replay production-mutant builds.
-        shutil.copytree(ROOT / 'odin/turnprofile', copy_root / 'odin/turnprofile',
-                        symlinks=True)
-        shutil.copytree(ROOT / 'odin/profilemodels', copy_root / 'odin/profilemodels',
-                        symlinks=True)
-        shutil.copytree(ROOT / 'vendor/miko', copy_root / 'vendor/miko', symlinks=True)
-        shutil.copytree(ROOT / 'vendor/raven/quint-odin',
-                        copy_root / 'vendor/raven/quint-odin', symlinks=True)
-        lifecycle = copy_root / 'odin/agentpolicy/lifecycle.odin'
-        original = lifecycle.read_text()
-        # Each mutant pairs with its own trace: pristine scratch build
-        # passes it, the mutant build fails at the exact predicted
-        # step/action/field, and the restored build (exit verified) passes
-        # the same trace again.
-        mutants = [
-            ('prod-charged', 's.charged = true', 's.charged = false',
-             'charged', traces['charged'], 2, 'dispatch', 'true', 'false'),
-            ('prod-published', 's.published = s.charged && s.verdict == .Ok',
-             's.published = s.charged', 'published', traces['final-stop-published'],
-             3, 'finish_stopped', 'false', 'true'),
-            ('prod-oom', 'if f.result_out_of_memory { return .Out_Of_Memory }',
-             'if false { return .Out_Of_Memory }', 'verdict', traces['oom-verdict'],
-             3, 'finish_oom', 'Out_Of_Memory', 'Ok'),
-        ]
-        for label, anchor, replacement, field, trace, step, action, exp, act in mutants:
-            if anchor not in original:
-                note(False, label + ' (anchor missing)')
-                continue
-            pristine_bin = work / (label + '-pristine-replay')
-            built_p = run(label + '-pristine-build', [
-                'odin', 'build', str(copy_root / 'odin/agentpolicy/replay'), *check_modes.plain(), '-vet',
-                '-out:' + str(pristine_bin)])
-            pre = run(label + '-pristine', [str(pristine_bin), str(trace)])
-            mutant_bin = work / (label + '-replay')
-            lifecycle.write_text(original.replace(anchor, replacement))
-            built_m = run(label + '-build', [
-                'odin', 'build', str(copy_root / 'odin/agentpolicy/replay'), *check_modes.plain(), '-vet',
-                '-out:' + str(mutant_bin)])
-            bad = run(label + '-mutant', [str(mutant_bin), str(trace)])
-            lifecycle.write_text(original)
-            restored_bin = work / (label + '-restored-replay')
-            built_r = run(label + '-restore-build', [
-                'odin', 'build', str(copy_root / 'odin/agentpolicy/replay'), *check_modes.plain(), '-vet',
-                '-out:' + str(restored_bin)])
-            good = run(label + '-restored', [str(restored_bin), str(trace)])
-            exact = (f'step {step} action {action} kind STATE_MISMATCH' in bad.stdout and
-                     f'field {field}: expected {exp} actual {act}' in bad.stdout)
-            note(built_p.returncode == 0 and pre.returncode == 0 and
-                 built_m.returncode == 0 and bad.returncode == 1 and exact and
-                 built_r.returncode == 0 and good.returncode == 0,
-                 'production mutant ' + label)
+        if faults:
+            copy_root = Path(scratch) / 'tree'
+            (copy_root / 'odin').mkdir(parents=True)
+            (copy_root / 'vendor' / 'raven').mkdir(parents=True)
+            shutil.copytree(ROOT / 'odin/agentpolicy', copy_root / 'odin/agentpolicy',
+                            symlinks=True)
+            # agentpolicy imports the value-only turnprofile package, so the
+            # scratch tree needs it for the replay production-mutant builds.
+            shutil.copytree(ROOT / 'odin/turnprofile', copy_root / 'odin/turnprofile',
+                            symlinks=True)
+            shutil.copytree(ROOT / 'odin/profilemodels', copy_root / 'odin/profilemodels',
+                            symlinks=True)
+            shutil.copytree(ROOT / 'vendor/miko', copy_root / 'vendor/miko', symlinks=True)
+            shutil.copytree(ROOT / 'vendor/raven/quint-odin',
+                            copy_root / 'vendor/raven/quint-odin', symlinks=True)
+            lifecycle = copy_root / 'odin/agentpolicy/lifecycle.odin'
+            original = lifecycle.read_text()
+            # Each mutant pairs with its own trace: pristine scratch build
+            # passes it, the mutant build fails at the exact predicted
+            # step/action/field, and the restored build (exit verified) passes
+            # the same trace again.
+            for label, anchor, replacement, field, witness, step, action, exp, act in mutants:
+                trace = traces[witness]
+                if anchor not in original:
+                    note(False, label + ' (anchor missing)')
+                    continue
+                pristine_bin = work / (label + '-pristine-replay')
+                built_p = run(label + '-pristine-build', [
+                    'odin', 'build', str(copy_root / 'odin/agentpolicy/replay'), *check_modes.plain(), '-vet',
+                    '-out:' + str(pristine_bin)])
+                pre = run(label + '-pristine', [str(pristine_bin), str(trace)])
+                mutant_bin = work / (label + '-replay')
+                lifecycle.write_text(original.replace(anchor, replacement))
+                built_m = run(label + '-build', [
+                    'odin', 'build', str(copy_root / 'odin/agentpolicy/replay'), *check_modes.plain(), '-vet',
+                    '-out:' + str(mutant_bin)])
+                bad = run(label + '-mutant', [str(mutant_bin), str(trace)])
+                lifecycle.write_text(original)
+                restored_bin = work / (label + '-restored-replay')
+                built_r = run(label + '-restore-build', [
+                    'odin', 'build', str(copy_root / 'odin/agentpolicy/replay'), *check_modes.plain(), '-vet',
+                    '-out:' + str(restored_bin)])
+                good = run(label + '-restored', [str(restored_bin), str(trace)])
+                exact = (f'step {step} action {action} kind STATE_MISMATCH' in bad.stdout and
+                         f'field {field}: expected {exp} actual {act}' in bad.stdout)
+                note(built_p.returncode == 0 and pre.returncode == 0 and
+                     built_m.returncode == 0 and bad.returncode == 1 and exact and
+                     built_r.returncode == 0 and good.returncode == 0,
+                     'production mutant ' + label)
 
     if failures:
         print('FAIL: ' + ', '.join(failures))

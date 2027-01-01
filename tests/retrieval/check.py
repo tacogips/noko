@@ -22,6 +22,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from local_quint import verify as verify_quint  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 sys.path.append(str(ROOT / "tests"))
 import transcripts  # noqa: E402
 PKG = ROOT / "odin/retrieval"
@@ -126,6 +127,17 @@ def display_controls(run, exit_of_last, require, evidence):
 
 
 def main():
+    faults = fault_controls.wanted("verify:retrieval", [
+        *fault_controls.defines("RETRIEVAL_MUTANT", CONTROLS, PKG),
+        ("decode start", PKG / "session.odin", "return sp.start / CODE_BYTES, (sp.end - sp.start) / CODE_BYTES"),
+        ("shift display window", PKG / "snippet.odin", "from := min(start - min(start, left), total - max_scalars)"),
+        ("old display context", PKG / "snippet.odin",
+         "matched := min(length, max_scalars)\n\tleft := min(max_scalars / 4, max_scalars - matched)\n\t"
+         "from := min(start - min(start, left), total - max_scalars)"),
+        ("old repeated-text test", PKG / "retrieval_test.odin", "\texact_display_windows(t)\n"),
+        ("Lean shift quotient", PKG / "proofs/Retrieval.lean", "let s := offset / 7"),
+        ("Lean old bound", PKG / "proofs/Retrieval.lean", "min (cap / 4) (cap - min length cap)"),
+    ])
     os.chdir(ROOT)
     scratch_root = os.environ.get("RAVEN_RUN_DIR")
     if not scratch_root:
@@ -199,9 +211,10 @@ def main():
     for mode in check_modes.select(("none", "speed")):
         run("unit-" + mode, ["odin", "test", PKG, "-vet", f"-o:{mode}", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                              "-define:ODIN_TEST_THREADS=1", f"-out:{work}/unit-{mode}"])
-    display_controls(run, exit_of_last, require, evidence)
+    if faults:
+        display_controls(run, exit_of_last, require, evidence)
     # Seeded defects make exactly the intended unit test fail.
-    for mutant, (test, _) in CONTROLS.items():
+    for mutant, (test, _) in CONTROLS.items() if faults else ():
         text = run("unit-control-" + mutant,
                    ["odin", "test", PKG, "-vet", "-o:none", f"-define:RETRIEVAL_MUTANT={mutant}",
                     "-define:ODIN_TEST_THREADS=1", f"-out:{work}/unit-{mutant}"], expect_fail=True)
@@ -290,7 +303,7 @@ def main():
     clean = work / "replay-clean"
     run("replay-build-clean", ["odin", "build", PKG / "replay", "-vet", check_modes.tool(), f"-out:{clean}"])
     run("replay-clean", [clean, *traces], env={"RAVEN_RUN_DIR": str(work)})
-    for mutant, (_, field) in CONTROLS.items():
+    for mutant, (_, field) in CONTROLS.items() if faults else ():
         binary = work / ("replay-" + mutant)
         run("replay-build-" + mutant, ["odin", "build", PKG / "replay", "-vet", check_modes.tool(),
                                          f"-define:RETRIEVAL_MUTANT={mutant}", f"-out:{binary}"])

@@ -25,6 +25,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -34,6 +35,21 @@ RUN.mkdir()
 ATTR = "-custom-attribute:raven_checked,raven_wrap"
 DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
 FAILURES = []
+ADMIT = 'g == 7 and p == "Resume" and r == 12 and ok and not(retired) and dispatches == 1 and admissions == 0'
+DISPATCH = "g == 7 and not(retired) and reserved == 1 and dispatches == 0"
+RESERVE = "g == 7 and not(retired) and reserved == 0"
+mutants = {
+    "revision": (ADMIT, ADMIT.replace("r == 12 and ", "")),
+    "retire": (ADMIT, ADMIT.replace("not(retired) and ", "")),
+    "dispatch": (DISPATCH, "g == 7 and not(retired) and reserved == 1 and dispatches < 2"),
+    "rearm": (RESERVE, "g == 7 and reserved < 2"),
+}
+REPLAY_CASES = (("revision", "stale_revision"), ("retire", "retired_before_admit"),
+                        ("dispatch", "duplicate_dispatch"), ("rearm", "duplicate_dispatch"))
+faults = fault_controls.wanted("verify:graphql-control", [
+    *((f"model {name}", PKG / "controlsession.qnt", case[0]) for name, case in mutants.items()),
+    *fault_controls.defines("CS_MUTANT", (row[0] for row in REPLAY_CASES), "odin/controlsession/replay"),
+])
 COUNTER = [0]
 
 
@@ -157,8 +173,7 @@ if built:
     run("replay-restored", [exe, traces / "success_run.itf.json"])
 
     # 6a. Targeted controls on the replay runner. Each mutant must diverge on its trace.
-    for name, trace in (("revision", "stale_revision"), ("retire", "retired_before_admit"),
-                        ("dispatch", "duplicate_dispatch"), ("rearm", "duplicate_dispatch")):
+    for name, trace in REPLAY_CASES if faults else ():
         mutant_exe = RUN / f"replay-mutant-{name}"
         mb, _ = run(f"replay-mutant-build-{name}", ["odin", "build", "odin/controlsession/replay", *check_modes.plain(), "-vet",
                                                     "-vet-packages:main,controlsession", ATTR,
@@ -166,21 +181,13 @@ if built:
         if mb:
             ok, out = run(f"replay-mutant-diverges-{name}", [mutant_exe, traces / f"{trace}_run.itf.json"], expect=(1,))
             require("STATE_MISMATCH" in out, f"the {name} replay mutant did not report a state mismatch")
-    run("replay-restored-again", [exe, traces / "stale_revision_run.itf.json", traces / "duplicate_dispatch_run.itf.json",
-                                  traces / "retired_before_admit_run.itf.json"])
+    if faults:
+        run("replay-restored-again", [exe, traces / "stale_revision_run.itf.json", traces / "duplicate_dispatch_run.itf.json",
+                                      traces / "retired_before_admit_run.itf.json"])
 
 # 6b. Targeted controls on the model: the named runs must fail for each mutated guard.
 text = (PKG / "controlsession.qnt").read_text()
-ADMIT = 'g == 7 and p == "Resume" and r == 12 and ok and not(retired) and dispatches == 1 and admissions == 0'
-DISPATCH = "g == 7 and not(retired) and reserved == 1 and dispatches == 0"
-RESERVE = "g == 7 and not(retired) and reserved == 0"
-mutants = {
-    "revision": (ADMIT, ADMIT.replace("r == 12 and ", "")),
-    "retire": (ADMIT, ADMIT.replace("not(retired) and ", "")),
-    "dispatch": (DISPATCH, "g == 7 and not(retired) and reserved == 1 and dispatches < 2"),
-    "rearm": (RESERVE, "g == 7 and reserved < 2"),
-}
-for name, (old, new) in mutants.items():
+for name, (old, new) in mutants.items() if faults else ():
     if not require(text.count(old) == 1, f"the {name} guard is not unique in the model"):
         continue
     mutant_dir = RUN / f"mutant-{name}"
@@ -189,7 +196,8 @@ for name, (old, new) in mutants.items():
     ok, out = run(f"quint-mutant-fails-{name}", ["quint", "test", mutant_dir / "controlsession.qnt", "--match", "_run$",
                                                  "--backend", "rust", "--seed=12345"], expect=(1,))
     require("fail" in out.lower(), f"the {name} model mutant did not fail a named run")
-run("quint-restored", ["quint", "test", spec, "--match", "_run$", "--backend", "rust", "--seed=12345"])
+if faults:
+    run("quint-restored", ["quint", "test", spec, "--match", "_run$", "--backend", "rust", "--seed=12345"])
 
 if FAILURES:
     print("\nFAILED:", *FAILURES, sep="\n  ")

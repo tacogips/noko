@@ -12,6 +12,7 @@ import tempfile
 import sys
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -117,6 +118,9 @@ def coverage(directory):
 
 
 def verify():
+    faults = fault_controls.wanted("verify:run-reconcile", [
+        (name, ROOT / "odin/runstate" / path, old) for name, (path, old, *_) in MUTANTS.items()
+    ])
     out = Path(tempfile.mkdtemp(prefix="runstate-reconcile.", dir=ROOT / ".raven"))
     print(out, flush=True)
 
@@ -173,7 +177,7 @@ def verify():
 
     regression(out, traces, run, build, baseline)
 
-    for name, (path, old, new, case, step, op, field) in MUTANTS.items():
+    for name, (path, old, new, case, step, op, field) in MUTANTS.items() if faults else ():
         trace = traces[case]
         baseline(name + "-pristine", "none", trace)
         source = stage / path

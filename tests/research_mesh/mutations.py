@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "scripts"))
 sys.path.append(str(ROOT / "tests"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 import clean_tests  # noqa: E402
 import mutant_tests  # noqa: E402
 import verdicts  # noqa: E402
@@ -112,6 +113,11 @@ def one(mutant):
 
 def main():
     global WORK
+    faults = fault_controls.wanted("verify:research-mesh", [
+        *((f"{name} edit {index}", file, old)
+          for name, edits, _ in MUTANTS for index, (file, old, _) in enumerate(edits, 1)),
+        *((name, file, old) for name, file, old, *_ in policy_checks.POLICY_MUTANTS),
+    ])
     broken = mutant_tests.controls()
     if broken:
         sys.exit(f"mutant verdict controls: {broken}")
@@ -126,13 +132,7 @@ def main():
     # model is unique to this private run.
     env = {"NOKO_RESEARCH_TEST_MODEL": WORK.name}
     clean = clean_tests.CleanTests(ROOT, WORK / "control", lambda argv, cwd: run(argv, cwd, env), SUITE)
-    for _, _, controls in MUTANTS:
-        for control in controls:
-            if control[0] == "unit":
-                clean.single(control[1], f"{PACKAGES[control[1]]}.{control[2]}")
-    for name in policy_checks.NATIVE:
-        clean.single("researchcli", f"researchcli.{name}")
-    clean.expect({
+    clean_cases = {
         "research": ["research.rounds_stop_at_three_turns_and_two_drones"],
         "researchcli": ["researchcli.drone_output_is_redacted_before_it_is_cut",
                         "researchcli.source_ownership_is_exact_at_each_allocation",
@@ -142,13 +142,22 @@ def main():
         "meshserve": ["meshserve.a_crash_between_the_stores_never_launches_twice",
                       "meshserve.bearer_is_required_once_and_exact",
                       "meshserve.capacity_refuses_without_a_row"],
-    })
+    }
+    for package, names in clean_cases.items():
+        for name in names:
+            clean.single(package, name)
+    clean.expect(clean_cases)
     witness = policy_checks.proof_and_replay(ROOT, policy, run)
     policy_checks.native_checks(ROOT, policy, run, env)
-    policy_checks.policy_mutations(ROOT, policy, run, SEED, CHECK, witness, env)
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        list(pool.map(one, MUTANTS))
-    print(f"research_mesh mutations: {len(MUTANTS)} killed")
+    if faults:
+        for _, _, cases in MUTANTS:
+            for kind, package, *name in cases:
+                if kind == "unit" and f"{PACKAGES[package]}.{name[0]}" not in clean_cases[package]:
+                    raise ValueError(f"no clean test for {package}.{name[0]}")
+        policy_checks.policy_mutations(ROOT, policy, run, SEED, CHECK, witness, env)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(one, MUTANTS))
+        print(f"research_mesh mutations: {len(MUTANTS)} killed")
 
 
 main()

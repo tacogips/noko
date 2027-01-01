@@ -37,6 +37,7 @@ sys.path.append(str(ROOT / "tests"))
 sys.path.append(str(ROOT / "tests" / "routine"))
 from bound import approve as approve_routine  # noqa: E402
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 import native_tests  # noqa: E402
 import owned  # noqa: E402
 import services_agent  # noqa: E402
@@ -570,7 +571,15 @@ def private_scratch():
     return path
 
 
+SCHEDULE_COMPARISON = "decide (lastChecked < t)"
+
+
 def main():
+    faults = fault_controls.wanted("verify:schedules", [
+        ("Lean clock comparison", PROOF, SCHEDULE_COMPARISON),
+        *fault_controls.defines("SCHEDULES_MUTANT", dict.fromkeys(
+            [*REPLAY_MUTANTS, *UNIT_MUTANTS, "ignore_overlap"]), PKG),
+    ])
     from topic_jobs import check as topic_jobs_check
 
     os.chdir(ROOT)
@@ -614,13 +623,14 @@ def main():
         for used in re.findall(r"depends on axioms: \[([^\]]*)\]", out):
             extra = {a.strip() for a in used.split(",")} - {"propext", "Classical.choice", "Quot.sound"}
             require(not extra, "unexpected axioms", sorted(extra))
-        text = PROOF.read_text()
-        comparison = "decide (lastChecked < t)"
-        require(text.count(comparison) == 1, "the proof failure control lost its target")
-        broken = work / "Broken.lean"
-        broken.write_text(text.replace(comparison, "decide (lastChecked ≤ t)"))
-        out = run("lean-failure-control", [".raven/raven", "lean", "prove", broken], expect_fail=True)
-        require("error" in out, "the failure control failed for another reason")
+        if faults:
+            text = PROOF.read_text()
+            comparison = SCHEDULE_COMPARISON
+            require(text.count(comparison) == 1, "the proof failure control lost its target")
+            broken = work / "Broken.lean"
+            broken.write_text(text.replace(comparison, "decide (lastChecked ≤ t)"))
+            out = run("lean-failure-control", [".raven/raven", "lean", "prove", broken], expect_fail=True)
+            require("error" in out, "the failure control failed for another reason")
 
         traces = work / "traces"
         traces.mkdir()
@@ -636,7 +646,7 @@ def main():
         run("replay-build", ["odin", "build", "odin/schedulefire/replay", check_modes.tool(), "-vet", ATTR,
                              f"-out:{replay}"])
         run("replay-named", [replay, *named.values()])
-        for mutant, (rejected, field) in REPLAY_MUTANTS.items():
+        for mutant, (rejected, field) in REPLAY_MUTANTS.items() if faults else ():
             bad = work / ("replay-" + mutant)
             run("replay-build-" + mutant,
                 ["odin", "build", "odin/schedulefire/replay", check_modes.tool(), "-vet", ATTR,
@@ -662,7 +672,7 @@ def main():
                         "topicjobs_store.codec_refuses_allocation_failures",
                         "topicjobs_store.codec_rejects_scoped_image_changes"])):
                 binaries.select(f"unit-{label}-{mode}", package, flags, names)
-        for mutant, test in UNIT_MUTANTS.items():
+        for mutant, test in UNIT_MUTANTS.items() if faults else ():
             out = run("unit-rejects-" + mutant,
                       ["odin", "test", "odin/schedulefire", check_modes.tool(), ATTR, "-define:ODIN_TEST_THREADS=1",
                        f"-define:SCHEDULES_MUTANT={mutant}", f"-define:ODIN_TEST_NAMES=schedulefire.{test}",
@@ -685,15 +695,16 @@ def main():
                                         "-define:TOPIC_JOB_DRIVER=true", f"-out:{driver}"])
         run("topic-jobs-consumer", [sys.executable, "-B", "tests/topic_jobs/check.py", evidence / "topic-jobs",
                                    binaries[check_modes.last()], driver])
-        mutant = work / "noko-ignore-overlap"
-        run("build-noko-ignore-overlap", ["odin", "build", "odin/cmd/noko", check_modes.tool(), ATTR,
-                                          "-define:SCHEDULES_MUTANT=ignore_overlap", f"-out:{mutant}"])
-        try:
-            run_case(s2_skip_s10_http, private(cases / "mutant"), str(mutant))
-        except ValueError as rejected:
-            require("S2 second agent" in str(rejected), "the mutant failed for another reason", rejected)
-        else:
-            require(False, "S2 did not reject ignore_overlap")
+        if faults:
+            mutant = work / "noko-ignore-overlap"
+            run("build-noko-ignore-overlap", ["odin", "build", "odin/cmd/noko", check_modes.tool(), ATTR,
+                                              "-define:SCHEDULES_MUTANT=ignore_overlap", f"-out:{mutant}"])
+            try:
+                run_case(s2_skip_s10_http, private(cases / "mutant"), str(mutant))
+            except ValueError as rejected:
+                require("S2 second agent" in str(rejected), "the mutant failed for another reason", rejected)
+            else:
+                require(False, "S2 did not reject ignore_overlap")
 
     def minutes():
         built.wait()

@@ -25,6 +25,7 @@ FILES = ("records.sqlite", "records.lock")
 
 sys.path.insert(0, str(ROOT / "scripts"))
 import check_modes
+import fault_controls
 
 
 def instrument(stage, path, anchor, addition, diff):
@@ -33,7 +34,7 @@ def instrument(stage, path, anchor, addition, diff):
     if old.count(anchor) != 1:
         raise AssertionError(f"observer anchor changed in {path}: {anchor!r}")
     new = old.replace(anchor, addition)
-    source.write_text(new)
+    fault_controls.adapt(source, anchor, addition)
     diff.extend(difflib.unified_diff(old.splitlines(True), new.splitlines(True), str(path), str(path)))
 
 
@@ -75,9 +76,11 @@ def stage_driver(scratch, events, base_only):
 
 def install_observer(stage, package_dir, package, events, diff):
     path = package_dir / "observer_darwin.odin"
-    source = (HERE / "observer.odin").read_text().replace("OBSERVER_PACKAGE", package)
-    source = source.replace("OBSERVER_DIRECTORY", json.dumps(str(events)))
-    (stage / path).write_text(source)
+    target = stage / path
+    shutil.copyfile(HERE / "observer.odin", target)
+    fault_controls.adapt(target, "OBSERVER_PACKAGE", package)
+    fault_controls.adapt(target, "OBSERVER_DIRECTORY", json.dumps(str(events)))
+    source = target.read_text()
     diff.extend(difflib.unified_diff([], source.splitlines(True), "/dev/null", str(path)))
 
 

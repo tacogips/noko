@@ -27,6 +27,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -38,6 +39,22 @@ DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
 UNIT_TESTS = 11
 FAILURES = []
 COUNTER = [0]
+
+
+REPLAY_MUTANTS = (("signature", "invalid_proof"), ("revision", "stale_revision"), ("expiry", "expiry_boundary"),
+                        ("spend", "repeat_dispatch"), ("confirmation", "confirm_without_apply"))
+MODEL_MUTANTS = {
+    "signature": ("and e == 1 and sc and pf)", "and e == 1 and sc)"),
+    "revision": ("and r == 3 and e == 1 and sc", "and e == 1 and sc"),
+    "expiry": ('n >= 10)\n      expire("dispatch"', 'n >= 99)\n      expire("dispatch"'),
+    "spend": ("attempts == 1 and dispatches == 0 and a ==", "attempts == 1 and dispatches < 2 and a =="),
+    "confirmation": ("and (not(ok) or applies == 1))", "and true)"),
+}
+faults = fault_controls.wanted("verify:graphql-work-control", [
+    *((f"Lean {name}", PKG / "proofs/WorkControl.lean", "end WorkControl\n") for name in ("Revision", "Spend")),
+    *fault_controls.defines("WC_MUTANT", (name for name, _ in REPLAY_MUTANTS), PKG / "replay"),
+    *((f"model {name}", PKG / "workcontrol.qnt", old) for name, (old, _) in MODEL_MUTANTS.items()),
+])
 
 
 def run(label, cmd, expect=(0,), timeout=1800):
@@ -101,25 +118,26 @@ run("consumer-private-rejected", ["odin", "check", private, "-vet"], expect=(1,)
 proof = (PKG / "proofs/WorkControl.lean").read_text()
 require(re.search(r"\b(sorry|axiom|admit)\b", proof) is None, "the proof uses sorry, axiom or admit")
 run("lean", [".raven/raven", "lean", "prove", "odin/workcontrol/proofs/WorkControl.lean"])
-controls = RUN / "lean-controls"
-controls.mkdir()
-base = proof.replace("end WorkControl\n", "")
-(controls / "Revision.lean").write_text(
-    base + "def Match.okNoRev (m : Match) : Bool :=\n"
-    "  m.live && m.scope && m.proof && m.action && m.version && m.entry && m.fresh\n"
-    "theorem control_revision (m : Match) (h : m.okNoRev = true) : m.revision = true := by\n"
-    "  unfold Match.okNoRev at h\n  simp only [Bool.and_eq_true] at h\n  exact h.1.1.2\nend WorkControl\n")
-(controls / "Spend.lean").write_text(
-    base + "def stepNoSpend (s : St) : St :=\n"
-    "  if s.attempts = 1 then { s with dispatches := s.dispatches + 1 } else s\n"
-    "theorem control_spend (s : St) (h : inv s) : (stepNoSpend s).dispatches ≤ 1 := by\n"
-    "  unfold inv at h\n  unfold stepNoSpend\n  split <;> simp_all <;> omega\nend WorkControl\n")
-for name, theorem in (("Revision", "control_revision"), ("Spend", "control_spend")):
-    ok, out = run(f"lean-control-{name.lower()}", [".raven/raven", "lean", "prove", controls / f"{name}.lean"], expect=(1, 2))
-    text = (controls / f"{name}.lean").read_text()
-    line = text[:text.index(f"theorem {theorem}")].count("\n") + 1
-    hit = theorem in out or any(int(n) >= line for n in re.findall(rf"{name}\.lean:(\d+)", out))
-    require(ok and hit, f"the {name} control did not fail on {theorem}")
+if faults:
+    controls = RUN / "lean-controls"
+    controls.mkdir()
+    base = proof.replace("end WorkControl\n", "")
+    (controls / "Revision.lean").write_text(
+        base + "def Match.okNoRev (m : Match) : Bool :=\n"
+        "  m.live && m.scope && m.proof && m.action && m.version && m.entry && m.fresh\n"
+        "theorem control_revision (m : Match) (h : m.okNoRev = true) : m.revision = true := by\n"
+        "  unfold Match.okNoRev at h\n  simp only [Bool.and_eq_true] at h\n  exact h.1.1.2\nend WorkControl\n")
+    (controls / "Spend.lean").write_text(
+        base + "def stepNoSpend (s : St) : St :=\n"
+        "  if s.attempts = 1 then { s with dispatches := s.dispatches + 1 } else s\n"
+        "theorem control_spend (s : St) (h : inv s) : (stepNoSpend s).dispatches ≤ 1 := by\n"
+        "  unfold inv at h\n  unfold stepNoSpend\n  split <;> simp_all <;> omega\nend WorkControl\n")
+    for name, theorem in (("Revision", "control_revision"), ("Spend", "control_spend")):
+        ok, out = run(f"lean-control-{name.lower()}", [".raven/raven", "lean", "prove", controls / f"{name}.lean"], expect=(1, 2))
+        text = (controls / f"{name}.lean").read_text()
+        line = text[:text.index(f"theorem {theorem}")].count("\n") + 1
+        hit = theorem in out or any(int(n) >= line for n in re.findall(rf"{name}\.lean:(\d+)", out))
+        require(ok and hit, f"the {name} control did not fail on {theorem}")
 
 # 3. Native tests in both optimization modes, with bad memory failing the run and an exact count.
 for mode in check_modes.select(("none", "speed")):
@@ -191,8 +209,7 @@ if built:
     run("replay-restored", [exe, traces / "success_run.itf.json"])
 
     # 5a. Targeted controls on the replay runner. Each mutant must diverge on its witness.
-    for name, trace in (("signature", "invalid_proof"), ("revision", "stale_revision"), ("expiry", "expiry_boundary"),
-                        ("spend", "repeat_dispatch"), ("confirmation", "confirm_without_apply")):
+    for name, trace in REPLAY_MUTANTS if faults else ():
         mutant_exe = RUN / f"replay-mutant-{name}"
         mb, _ = run(f"replay-mutant-build-{name}", ["odin", "build", "odin/workcontrol/replay", *check_modes.plain(), "-vet",
                                                     "-vet-packages:main,workcontrol", ATTR,
@@ -200,20 +217,15 @@ if built:
         if mb:
             ok, out = run(f"replay-mutant-diverges-{name}", [mutant_exe, traces / f"{trace}_run.itf.json"], expect=(1,))
             require("STATE_MISMATCH" in out, f"the {name} replay mutant did not report a state mismatch")
-    run("replay-restored-again", [exe, traces / "invalid_proof_run.itf.json", traces / "stale_revision_run.itf.json",
-                                  traces / "expiry_boundary_run.itf.json", traces / "repeat_dispatch_run.itf.json",
-                                  traces / "confirm_without_apply_run.itf.json"])
+    if faults:
+        run("replay-restored-again", [exe, traces / "invalid_proof_run.itf.json", traces / "stale_revision_run.itf.json",
+                                      traces / "expiry_boundary_run.itf.json", traces / "repeat_dispatch_run.itf.json",
+                                      traces / "confirm_without_apply_run.itf.json"])
 
 # 5b. Targeted controls on the model: the named runs must fail for each mutated guard.
 text = (PKG / "workcontrol.qnt").read_text()
-mutants = {
-    "signature": ("and e == 1 and sc and pf)", "and e == 1 and sc)"),
-    "revision": ("and r == 3 and e == 1 and sc", "and e == 1 and sc"),
-    "expiry": ('n >= 10)\n      expire("dispatch"', 'n >= 99)\n      expire("dispatch"'),
-    "spend": ("attempts == 1 and dispatches == 0 and a ==", "attempts == 1 and dispatches < 2 and a =="),
-    "confirmation": ("and (not(ok) or applies == 1))", "and true)"),
-}
-for name, (old, new) in mutants.items():
+
+for name, (old, new) in MODEL_MUTANTS.items() if faults else ():
     if not require(text.count(old) == 1, f"the {name} guard is not unique in the model"):
         continue
     mutant_dir = RUN / f"mutant-{name}"
@@ -222,7 +234,8 @@ for name, (old, new) in mutants.items():
     ok, out = run(f"quint-mutant-fails-{name}", ["quint", "test", mutant_dir / "workcontrol.qnt", "--match", "_run$",
                                                  "--backend", "rust", "--seed=12345"], expect=(1,))
     require("fail" in out.lower(), f"the {name} model mutant did not fail a named run")
-run("quint-restored", ["quint", "test", spec, "--match", "_run$", "--backend", "rust", "--seed=12345"])
+if faults:
+    run("quint-restored", ["quint", "test", spec, "--match", "_run$", "--backend", "rust", "--seed=12345"])
 
 if FAILURES:
     print("\nFAILED:", *FAILURES, sep="\n  ")

@@ -17,6 +17,7 @@ import evidence
 
 sys.path.append(str(check.ROOT / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 # What each defect must be seen to do: {case: the observation that fails}.
 MUTANTS = {
@@ -30,6 +31,7 @@ MUTANTS = {
 CASES = [f.__name__ for f in check.CASES if f.__name__ != "noko_gmail_denied"]
 
 
+@fault_controls.rehearsal
 def retry_stub():
     """retry_table's own row checks against stubbed wires: only a repeat of the
     lost, unkeyed POST may credit retry_unsafe. No process, file or socket."""
@@ -323,6 +325,7 @@ def stubbed_refresh(**changed):
         check.put, check.acquire_six, check.acquire_values, check.wait_for, check.record_paths, check.time = saved
 
 
+@fault_controls.rehearsal
 def token_stub():
     """single_refresh's own comparisons: stale tokens, wrong forms and a wrong
     waiter fail without credit; only repeated valid requests may credit
@@ -598,6 +601,9 @@ def main():
     token_stub()
     private_stub()
     read_checks()
+    if not fault_controls.wanted("verify:connector-base", fault_controls.defines(
+        "CONNECTOR_MUTANT", MUTANTS, "odin/connectors")):
+        return
     directory = Path(sys.argv[1]).resolve()
     directory.mkdir(parents=True, mode=0o700)
     names = ["", *MUTANTS]

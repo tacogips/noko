@@ -44,7 +44,7 @@ def needs(table, name):
 
 
 def is_check(name):
-    return name.startswith(CHECKS) and name not in SHARED and name != "test:release"
+    return name.startswith(CHECKS) and name not in SHARED and name not in ("test:release", "test:controls")
 
 
 def complete(table):

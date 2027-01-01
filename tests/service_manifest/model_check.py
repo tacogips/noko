@@ -30,6 +30,7 @@ import tempfile
 from pathlib import Path
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 MODEL = ROOT / "odin" / "servicemanifest" / "service_manifest.qnt"
@@ -280,6 +281,8 @@ def tamper(docs, out, binary):
 
 
 def main():
+    faults = fault_controls.wanted("verify:service-manifest", fault_controls.defines(
+        "SERVICE_MUTANT", MUTANTS, "tests/service_manifest/replay"))
     work_root = os.environ.get("RAVEN_RUN_DIR")
     if not work_root or not pathlib.Path(work_root).is_dir():
         sys.exit("RAVEN_RUN_DIR is required: run inside `raven builds run`")
@@ -339,28 +342,29 @@ def main():
 
     tamper(docs, work, binaries["none"])
 
-    for mutant, (target, predicate, field) in MUTANTS.items():
-        step = first_step(docs[target], predicate)
-        if not note(step is not None, f"mutant {mutant} has a divergence point in {target}"):
-            continue
-        binary = work / f"replay-mutant-{mutant}"
-        code, _ = run(["odin", "build", REPLAY, "-vet", "-vet-packages:main", "-o:none",
-                       f"-define:SERVICE_MUTANT={mutant}", f"-out:{binary}"], work, f"build-mutant-{mutant}")
-        if not note(code == 0 and binary.exists(), f"mutant {mutant} builds"):
-            continue
-        proc = subprocess.run([str(binary), str(traces[target])], capture_output=True, text=True, timeout=600)
-        text = proc.stdout + proc.stderr
-        line = FAILURE_LINE.search(text)
-        fields = FIELD_LINE.findall(text)
-        op = docs[target]["states"][step]["inp"]["op"]
-        good = (proc.returncode == 1 and line is not None and int(line.group(1)) == step
-                and line.group(2) == op and line.group(3) == "STATE_MISMATCH" and bool(fields) and fields[0] == field)
-        note(good, f"mutant {mutant} diverges on {target} at step {step} ({op}) field {field}")
-        if not good:
-            print(text[-3000:])
-        # The same mutant must not be a blanket failure: the baseline still passes.
-        base = subprocess.run([str(binaries["none"]), str(traces[target])], capture_output=True, text=True, timeout=600)
-        note(base.returncode == 0, f"baseline passes {target} beside mutant {mutant}")
+    if faults:
+        for mutant, (target, predicate, field) in MUTANTS.items():
+            step = first_step(docs[target], predicate)
+            if not note(step is not None, f"mutant {mutant} has a divergence point in {target}"):
+                continue
+            binary = work / f"replay-mutant-{mutant}"
+            code, _ = run(["odin", "build", REPLAY, "-vet", "-vet-packages:main", "-o:none",
+                           f"-define:SERVICE_MUTANT={mutant}", f"-out:{binary}"], work, f"build-mutant-{mutant}")
+            if not note(code == 0 and binary.exists(), f"mutant {mutant} builds"):
+                continue
+            proc = subprocess.run([str(binary), str(traces[target])], capture_output=True, text=True, timeout=600)
+            text = proc.stdout + proc.stderr
+            line = FAILURE_LINE.search(text)
+            fields = FIELD_LINE.findall(text)
+            op = docs[target]["states"][step]["inp"]["op"]
+            good = (proc.returncode == 1 and line is not None and int(line.group(1)) == step
+                    and line.group(2) == op and line.group(3) == "STATE_MISMATCH" and bool(fields) and fields[0] == field)
+            note(good, f"mutant {mutant} diverges on {target} at step {step} ({op}) field {field}")
+            if not good:
+                print(text[-3000:])
+            # The same mutant must not be a blanket failure: the baseline still passes.
+            base = subprocess.run([str(binaries["none"]), str(traces[target])], capture_output=True, text=True, timeout=600)
+            note(base.returncode == 0, f"baseline passes {target} beside mutant {mutant}")
 
     print(f"checked={checked} failures={failures} seed={SEED}")
     if failures:

@@ -17,6 +17,7 @@ from contextlib import ExitStack
 import sys
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 import native_tests  # noqa: E402
 from package_store.cli import Host, compact, literal, package, write  # noqa: E402
@@ -126,7 +127,10 @@ def mutants(named):
         ("fence", "decide.odin", "request.expected_revision != record.revision", "false",
          "revision_fence", 4, "outcome"),
     )
-    for name, file, clean, broken, witness, step, field in cases:
+    faults = fault_controls.wanted("verify:legacy-workflowcli", [
+        (name, ROOT / "odin/workflowcli" / file, old) for name, file, old, *_ in cases
+    ])
+    for name, file, clean, broken, witness, step, field in cases if faults else ():
         copy = RUN / f"mutant-{name}"
         for part in ("odin/workflowcli", "odin/definitioncli", REPLAY):
             shutil.copytree(ROOT / part, copy / part, ignore=shutil.ignore_patterns("proofs", "*_test.odin"))

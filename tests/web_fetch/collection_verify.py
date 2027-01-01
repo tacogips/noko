@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 from local_quint import verify as verify_quint  # noqa: E402
 
 PROOF = ROOT / "odin/connectors/webcollect/proofs/Collect.lean"
@@ -43,6 +44,8 @@ def build_replay(work, name, define=()):
 
 
 def check_collection(vectors, work):
+    faults = fault_controls.wanted("verify:web-fetch", fault_controls.defines(
+        "WEB_MUTANT", ("collect_late_publication",), "odin/connectors/webcollect"))
     work = Path(work).resolve()
     work.mkdir(mode=0o700, parents=True)
     deps = run(work, "dependencies", ["python", "-B", ROOT / ".agents/skills/odin-package-design/scripts/deps.py",
@@ -85,15 +88,16 @@ def check_collection(vectors, work):
 
     exe = build_replay(work, "replay")
     run(work, "replay-witnesses", [exe, *traces])
-    late = build_replay(work, "replay-late", ["-define:WEB_MUTANT=collect_late_publication"])
     regression = HERE / "replay" / "stopped-publication.itf.json"
     stopped = trace_dir / "stopped_run.itf.json"
-    error = run(work, "late-mutant", [late, stopped], expected=1)
-    if "publish: decision got Ok want Stopped" not in error:
-        raise AssertionError(f"late publication mutant diverged before the stop fence: {error}")
-    error = run(work, "late-reduced-mutant", [late, regression], expected=1)
-    if "publish: decision got Ok want Stopped" not in error:
-        raise AssertionError(f"reduced trace did not isolate the stop fence: {error}")
+    if faults:
+        late = build_replay(work, "replay-late", ["-define:WEB_MUTANT=collect_late_publication"])
+        error = run(work, "late-mutant", [late, stopped], expected=1)
+        if "publish: decision got Ok want Stopped" not in error:
+            raise AssertionError(f"late publication mutant diverged before the stop fence: {error}")
+        error = run(work, "late-reduced-mutant", [late, regression], expected=1)
+        if "publish: decision got Ok want Stopped" not in error:
+            raise AssertionError(f"reduced trace did not isolate the stop fence: {error}")
     run(work, "late-reduced-clean", [exe, regression, stopped])
 
     for package in ("web", "webcollect"):

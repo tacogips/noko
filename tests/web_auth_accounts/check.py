@@ -17,6 +17,7 @@ import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 TESTS = "tests/web_auth_accounts"
@@ -48,6 +49,9 @@ MUTANTS = {
 
 
 def main():
+    faults = fault_controls.wanted("verify:web-auth-accounts", [
+        (name, "odin/webauth/policy.odin", old) for name, (old, *_) in MUTANTS.items()
+    ])
     if not os.environ.get("RAVEN_RUN_DIR"):
         sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
     os.chdir(ROOT)
@@ -130,7 +134,7 @@ def main():
     run("replay-build", ["odin", "build", "odin/webauth/replay", *check_modes.plain(), "-vet", f"-out:{replay}"])
     run("replay", [replay, *witnesses])
 
-    for name, (old, new, witness) in MUTANTS.items():
+    for name, (old, new, witness) in MUTANTS.items() if faults else ():
         tree = work / f"mutant-{name}" / "odin"
         shutil.copytree(ROOT / "odin/authusers", tree / "authusers",
                         ignore=shutil.ignore_patterns("*_test.odin", "local", "replay", "proofs"))

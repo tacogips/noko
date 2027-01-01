@@ -28,6 +28,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 sys.path.append(str(ROOT / "tests" / "web_editor"))
 from judgments import one_summary  # noqa: E402
 
@@ -48,6 +49,12 @@ NAMED = ["unequal", "self", "reversed_mismatch", "foreign_side", "stale_side", "
 MUTANTS = {"identity": "wrong_principal", "spent": "duplicate_dispatch", "ordered": "reversed_mismatch",
            "confirm": "stale_side"}
 
+
+faults = fault_controls.wanted("verify:graphql-diff", [
+    *((f"Lean {name}", PKG / "proofs/Diff.lean", "end DiffGraph\n")
+      for name in ('Identity', 'Ordered')),
+    *fault_controls.defines("DG_MUTANT", MUTANTS, PKG / "replay"),
+])
 
 def run(label, cmd, expect=(0,), timeout=CHILD_ALLOWANCE):
     COUNTER[0] += 1
@@ -127,22 +134,23 @@ require(re.search(r"\b(sorry|axiom|admit)\b", proof) is None, "the proof uses so
 
 # 2. Lean, with two negative controls that must fail for the intended theorem.
 run("lean", [".raven/raven", "lean", "prove", "odin/diffgraph/proofs/Diff.lean"])
-controls = RUN / "lean-controls"
-controls.mkdir()
-base = proof.replace("end DiffGraph\n", "")
-(controls / "Identity.lean").write_text(
-    base + "theorem control_identity (i s q a b : Bool) (d : Nat) (h : grantNoIdentity s q a b d = true) :\n"
-    "    i = true := by\n  simpa [grantNoIdentity] using h\nend DiffGraph\n")
-(controls / "Ordered.lean").write_text(
-    base + "theorem control_ordered (a b : Nat) (h : a ≠ b) : idsMatchUnordered a b b a = false := by\n"
-    "  simp [idsMatchUnordered]\nend DiffGraph\n")
-for name, theorem in (("Identity", "control_identity"), ("Ordered", "control_ordered")):
-    ok, out = run(f"lean-control-{name.lower()}", [".raven/raven", "lean", "prove", controls / f"{name}.lean"],
-                  expect=(1, 2))
-    text = (controls / f"{name}.lean").read_text()
-    line = text[:text.index(f"theorem {theorem}")].count("\n") + 1
-    hit = theorem in out or any(int(n) >= line for n in re.findall(rf"{name}\.lean:(\d+)", out))
-    require(ok and hit, f"the {name} control did not fail on {theorem}")
+if faults:
+    controls = RUN / "lean-controls"
+    controls.mkdir()
+    base = proof.replace("end DiffGraph\n", "")
+    (controls / "Identity.lean").write_text(
+        base + "theorem control_identity (i s q a b : Bool) (d : Nat) (h : grantNoIdentity s q a b d = true) :\n"
+        "    i = true := by\n  simpa [grantNoIdentity] using h\nend DiffGraph\n")
+    (controls / "Ordered.lean").write_text(
+        base + "theorem control_ordered (a b : Nat) (h : a ≠ b) : idsMatchUnordered a b b a = false := by\n"
+        "  simp [idsMatchUnordered]\nend DiffGraph\n")
+    for name, theorem in (("Identity", "control_identity"), ("Ordered", "control_ordered")):
+        ok, out = run(f"lean-control-{name.lower()}", [".raven/raven", "lean", "prove", controls / f"{name}.lean"],
+                      expect=(1, 2))
+        text = (controls / f"{name}.lean").read_text()
+        line = text[:text.index(f"theorem {theorem}")].count("\n") + 1
+        hit = theorem in out or any(int(n) >= line for n in re.findall(rf"{name}\.lean:(\d+)", out))
+        require(ok and hit, f"the {name} control did not fail on {theorem}")
 
 # 3. Native tests in both optimization modes with an exact count.
 for mode in check_modes.select(("none", "speed")):
@@ -240,7 +248,7 @@ if exe:
     run("replay-restored", [exe, traces / "unequal_run.itf.json"])
 
     # Isolated production mutants. Each must diverge at its named witness.
-    for mutant, witness in MUTANTS.items():
+    for mutant, witness in MUTANTS.items() if faults else ():
         mexe = build(f"mutant-{mutant}", f"-define:DG_MUTANT={mutant}")
         if not mexe:
             continue

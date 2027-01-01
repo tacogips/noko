@@ -16,6 +16,7 @@ import tempfile
 from pathlib import Path
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 MODEL = ROOT / 'odin' / 'catalog' / 'activation.qnt'
@@ -54,6 +55,8 @@ def require(ok, label, text=''):
 
 
 def main():
+    faults = fault_controls.wanted("verify:workflow-activation", fault_controls.defines(
+        "ACTIVATION_MUTANT", MUTANTS, "tests/workflow_activation/replay"))
     work_root = os.environ.get('RAVEN_RUN_DIR')
     if not work_root or not Path(work_root).is_dir():
         raise SystemExit('RAVEN_RUN_DIR is required: run inside `raven builds run`')
@@ -98,10 +101,11 @@ def main():
                        {'RAVEN_RUNNER': REPLAY})
     require(status == 0, f'seeded random replay of safe, seed {SEED}, work {work}', text)
 
-    for mutant, target in MUTANTS.items():
-        binary = build(f'mutant-{mutant}', '-o:none', f'-define:ACTIVATION_MUTANT={mutant}')
-        status, text = run([binary, found[target]], f'mutant {mutant}')
-        require(status == 1 and 'STATE_MISMATCH' in text, f'mutant {mutant} diverges on {target}', text)
+    if faults:
+        for mutant, target in MUTANTS.items():
+            binary = build(f'mutant-{mutant}', '-o:none', f'-define:ACTIVATION_MUTANT={mutant}')
+            status, text = run([binary, found[target]], f'mutant {mutant}')
+            require(status == 1 and 'STATE_MISMATCH' in text, f'mutant {mutant} diverges on {target}', text)
     shutil.rmtree(work)
 
 

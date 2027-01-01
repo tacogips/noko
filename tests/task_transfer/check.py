@@ -15,6 +15,7 @@ import subprocess
 import sys
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 MODEL = "tests/task_transfer/TaskTransfer.qnt"
@@ -44,6 +45,11 @@ def need(cond, message):
 
 
 def main():
+    guard = "grant.fence = head.fence ∧ spent = false then"
+    faults = fault_controls.wanted("verify:task-transfer", [
+        ("Lean guard", PROOF, guard),
+        *((name, DECIDE, old, fault_controls.SOME) for name, (old, _) in MUTANTS.items()),
+    ])
     os.chdir(ROOT)
     need(bool(os.environ.get("RAVEN_RUN_DIR")), "run through .raven/raven builds run")
     work = Path(os.environ["RAVEN_RUN_DIR"]) / "task-transfer"
@@ -65,11 +71,11 @@ def main():
 
     run("lean", [".raven/raven", "lean", "prove", PROOF])
     text = (ROOT / PROOF).read_text()
-    guard = "grant.fence = head.fence ∧ spent = false then"
     need(text.count(guard) == 1, "the fence comparison of the proof moved")
-    weak = work / "Weak.lean"
-    weak.write_text(text.replace(guard, "spent = false then"))
-    run("lean-weakened", [".raven/raven", "lean", "prove", weak], expect_fail=True)
+    if faults:
+        weak = work / "Weak.lean"
+        weak.write_text(text.replace(guard, "spent = false then"))
+        run("lean-weakened", [".raven/raven", "lean", "prove", weak], expect_fail=True)
 
     run("quint-check", [".raven/raven", "quint", "check", MODEL])
 
@@ -116,7 +122,7 @@ def main():
             bad = diverges(replay, path)
             need(not bad, bad)
 
-    for name, (old, new) in MUTANTS.items():
+    for name, (old, new) in MUTANTS.items() if faults else ():
         tree = work / f"mutant-{name}"
         shutil.copytree(ROOT / "odin/taskattempt", tree / "odin/taskattempt",
                         ignore=shutil.ignore_patterns("proofs", "*_test.odin"))
@@ -141,7 +147,7 @@ def main():
                                        f"-define:ODIN_TEST_NAMES={test}", f"-out:{work / ('dispatch-' + mode)}"])
         need(re.search(r"Finished 1 test\b", out), f"dispatch {mode} did not run")
 
-    print(f"task transfer passed: {len(directed)} directed and {len(seeded)} seeded traces, {len(MUTANTS)} mutants")
+    print(f"task transfer passed: {len(directed)} directed and {len(seeded)} seeded traces, {len(MUTANTS) if faults else 0} mutants")
 
 
 if __name__ == "__main__":

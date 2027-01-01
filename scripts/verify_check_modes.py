@@ -17,6 +17,8 @@ R6 no command names its mode twice (odin refuses a repeated flag): two of -o:,
 R7 no fixed count of builds: a collection filled from select() or given() is not
    compared with 2, not indexed with 1 outside a len(...) > 1 or release guard,
    and not indexed modulo 2
+R8 deliberate faults are guarded by the shared controls switch
+R9 each test or verify task retains a real command with controls off
 
 R7 does not see argument positions between a parent script and its child; only
 running the default mode proves those.
@@ -30,6 +32,8 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+
+import control_rule
 
 ROOT = Path(__file__).resolve().parents[1]
 SKIPPED = ("vendor", "docs", ".riela", ".agents", ".claude", ".codex")
@@ -486,7 +490,7 @@ def scan_shell(scan, where, text, offset=0, task=False):
             released = any(guards)
             if re.match(r"\. +scripts/check-modes\.sh", words):
                 sourced = True
-            if re.search(r"\$\{?check_(release|modes|flags|tool|plain|noko)\b", words) and not sourced:
+            if re.search(r"\$\{?check_(release|controls|modes|flags|tool|plain|noko)\b", words) and not sourced:
                 scan.report(where, position, "R5", statement)
             if NOKO in words:
                 scan.report(where, position, "R4", statement)
@@ -554,12 +558,12 @@ def scan_tree(root, files):
     return scan
 
 
-def tracked_files():
+def tracked_files(endings=(".py", ".sh", "mise.toml")):
     listed = subprocess.run(["git", "ls-files", "--cached", "--others", "--exclude-standard"],
                             cwd=ROOT, capture_output=True, text=True, check=True).stdout.splitlines()
     return sorted({item for item in listed
                    if item.split("/")[0] not in SKIPPED
-                   and (item.endswith((".py", ".sh")) or item == "mise.toml")})
+                   and item.endswith(endings)})
 
 
 # Whole tree properties
@@ -582,6 +586,12 @@ def task_problems(tasks, environment):
         pending += re.findall(r"mise run (?:--\S+ )*([\w:-]+)", "\n".join(run) if isinstance(run, list) else run)
     if "verify:check-modes" not in tasks.get("test", {}).get("depends", []):
         problems.append("test does not depend on verify:check-modes")
+    if "test:controls" in reached:
+        problems.append("test reaches test:controls")
+    if tasks.get("test:controls", {}).get("env", {}) != {"ODIN_CHECK_CONTROLS": "1"}:
+        problems.append("test:controls must set exactly ODIN_CHECK_CONTROLS=1")
+    if "ODIN_CHECK_CONTROLS" in environment:
+        problems.append("[env] sets ODIN_CHECK_CONTROLS")
     if "test:release" in reached:
         problems.append("test reaches test:release")
     if tasks.get("test:release", {}).get("env", {}).get("ODIN_CHECK_RELEASE") != "1":
@@ -591,6 +601,9 @@ def task_problems(tasks, environment):
     for name, task in tasks.items():
         run = task.get("run", "")
         run = "\n".join(run) if isinstance(run, list) else run
+        if name != "test:controls" and ("ODIN_CHECK_CONTROLS" in task.get("env", {})
+                                        or re.search(r"ODIN_CHECK_CONTROLS=", run)):
+            problems.append(f"{name} sets ODIN_CHECK_CONTROLS")
         if name != "test:release" and ("ODIN_CHECK_RELEASE" in task.get("env", {})
                                        or re.search(r"ODIN_CHECK_RELEASE=", run)):
             problems.append(f"{name} sets ODIN_CHECK_RELEASE")
@@ -613,7 +626,7 @@ def helper_contract():
              "yes": None, "11": None, " 1": None}
     for form, argv in forms.items():
         for value, expected in cases.items():
-            environment = {key: item for key, item in os.environ.items() if key != "ODIN_CHECK_RELEASE"}
+            environment = {key: item for key, item in os.environ.items() if key not in ("ODIN_CHECK_RELEASE", "ODIN_CHECK_CONTROLS")}
             if value is not None:
                 environment["ODIN_CHECK_RELEASE"] = value
             result = subprocess.run(argv, cwd=ROOT, env=environment, capture_output=True, text=True, timeout=1800)
@@ -624,6 +637,30 @@ def helper_contract():
                 good = result.returncode == 0 and result.stdout.split() == expected.split()
             if not good:
                 failures.append(f"{form} with {value!r}: exit {result.returncode}, "
+                                f"out {result.stdout!r}, err {result.stderr!r}")
+    faults = {
+        "python": [sys.executable, "-B", "-c", "import check_modes; print(int(check_modes.controls()))"],
+        "shell": ["/bin/sh", "-eu", "-c", '. scripts/check-modes.sh; echo "${check_controls:-0}"'],
+    }
+    pairs = (
+        ("", "", "0"), ("", "1", "1"), ("1", "", "1"), ("1", "1", "1"),
+        ("0", "", None), ("0", "1", None), ("0", "0", None), ("", "0", None), ("1", "0", None),
+        ("true", "", None), ("11", "", None), (" 1", "", None),
+    )
+    for form, argv in faults.items():
+        for enabled, release, expected in pairs:
+            env = dict(os.environ, ODIN_CHECK_CONTROLS=enabled, ODIN_CHECK_RELEASE=release,
+                       PYTHONPATH=str(ROOT / "scripts"))
+            result = subprocess.run(argv, cwd=ROOT, env=env, capture_output=True, text=True, timeout=1800)
+            if expected is None:
+                name, value = (("ODIN_CHECK_RELEASE", release) if release not in ("", "1")
+                               else ("ODIN_CHECK_CONTROLS", enabled))
+                message = f"{name} must be 1, or unset or empty, got '{value}'"
+                good = result.returncode == 2 and message in result.stderr and not result.stdout
+            else:
+                good = result.returncode == 0 and result.stdout.strip() == expected
+            if not good:
+                failures.append(f"{form} controls with {(enabled, release)!r}: exit {result.returncode}, "
                                 f"out {result.stdout!r}, err {result.stderr!r}")
     sys.path.insert(0, str(ROOT / "scripts"))
     import check_modes
@@ -643,12 +680,13 @@ def helper_contract():
             continue
         if kept != expected:
             failures.append(f"given({entries!r}) kept {kept!r}")
-    return failures, len(forms) * len(cases)
+    return failures, len(forms) * len(cases) + len(faults) * len(pairs)
 
 
 # A2: one bad file for each rule and form, and clean files.
 
 BAD = {
+    "r5_controls.sh": 'if [ -n "$check_controls" ]; then\n  true\nfi\n',
     "r1.py": 'argv = ["odin", "build", "x", "-o:speed"]\n',
     "r1_size.py": 'FLAG = "-o:size"\n',
     "r1_else.py": 'import check_modes\nif check_modes.release():\n    pass\nelse:\n    FLAG = "-o:speed"\n',
@@ -689,6 +727,7 @@ BAD = {
     "mise.toml": '[tasks."verify:x"]\ndepends = ["build:noko"]\nrun = "true"\n',
 }
 BAD_EXPECTED = {
+    ("r5_controls.sh", "R5"),
     ("r1.py", "R1"), ("r1_size.py", "R1"), ("r1_else.py", "R1"), ("r1.sh", "R1"), ("r1_fi.sh", "R1"),
     ("r1_else.sh", "R1"), ("r2.py", "R2"), ("r2_suffix.py", "R2"), ("r2.sh", "R2"), ("r3.py", "R3"),
     ("r3_table.py", "R3"), ("r3_empty.py", "R3"), ("r3_path.py", "R3"), ("r3_splat.py", "R3"), ("r3_call.py", "R3"), ("r3_variable.py", "R3"), ("r3.sh", "R3"), ("r4.py", "R4"), ("r4.sh", "R4"),
@@ -781,6 +820,7 @@ def main():
         failures.append(f"only {scan.commands} compile commands found, expected at least {MINIMUM_COMMANDS}")
     mise = tomllib.loads((ROOT / "mise.toml").read_text())
     failures += task_problems(mise["tasks"], mise.get("env", {}))
+    failures += control_rule.problems(ROOT, tracked_files((".py", ".sh", ".odin")), mise["tasks"])
     if failures:
         print("\n".join(failures))
         print(f"check modes FAILED: {len(failures)} problems", file=sys.stderr)

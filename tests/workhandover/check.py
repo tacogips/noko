@@ -15,6 +15,7 @@ import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin/workboard"
@@ -99,7 +100,11 @@ def main():
         ("version", "handover.odin", "if req.version != expected_version {r.reason = .Stale_Version;return}", ""),
         ("revision", "handover.odin", "if req.revision != t.revision || req.content != task_content(t) {r.reason = .Stale_Revision;return}", ""),
     ]
-    for name, filename, old, new in mutants:
+    faults = fault_controls.wanted("verify:work-handover", [
+        (name, ROOT / "odin/workboard" / filename, old, fault_controls.SOME)
+        for name, filename, old, _ in mutants
+    ])
+    for name, filename, old, new in mutants if faults else ():
         tree = work / ("mutant-" + name)
         shutil.copytree(ROOT / "odin/workboard", tree / "odin/workboard", ignore=shutil.ignore_patterns("proofs"))
         shutil.copytree(ROOT / "odin/taskattempt", tree / "odin/taskattempt", ignore=shutil.ignore_patterns("proofs", "replay"))

@@ -27,6 +27,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "scripts"))
 sys.path.append(str(ROOT / "tests/launch_profiles"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 from sources import scratch_tree  # noqa: E402
 PKG = ROOT / "odin/runhome"
 TESTS = ROOT / "tests/run_defaults"
@@ -45,15 +46,6 @@ ADMISSION = (
     "\t\tad, acode = admit_catalog_source(source_buf[:sn], input_view(&s.req.inputs), true, s.is_native, s.a)"
 )
 DIGEST_READ = "if sha256(source_buf[:sn]) != s.identity.definition {"
-SUMMARY_MUTANTS = {
-    "summary-disabled": (SUMMARY_SOURCE,
-                         "return s.req.summary && s.req.op == .Status && s.is_catalog && s.has_pin &&",
-                         "return false && s.req.summary && s.req.op == .Status && s.is_catalog && s.has_pin &&",
-                         "session show expected completed"),
-    "summary-trusts-source": (REOPEN_SOURCE, DIGEST_READ,
-                              DIGEST_READ.replace("if ", "if !summary_allowed(s) && ", 1),
-                              "damaged source must stay unreadable"),
-}
 PLACEMENT = """	if summary_allowed(s) && inputs_differ(s) {
 		fill_summary(s, out)
 		return
@@ -64,10 +56,19 @@ PLACEMENT = """	if summary_allowed(s) && inputs_differ(s) {
 	}
 """
 BEFORE_PIN, PIN_CHECK = PLACEMENT.split("\tif pr :=")
-SUMMARY_MUTANTS["summary-after-pin"] = (
-    REOPEN_SOURCE, PLACEMENT, "\tif pr :=" + PIN_CHECK + BEFORE_PIN,
-    "overridden-default summary expected completed",
-)
+SUMMARY_MUTANTS = {
+    "summary-disabled": (SUMMARY_SOURCE,
+                         "return s.req.summary && s.req.op == .Status && s.is_catalog && s.has_pin &&",
+                         "return false && s.req.summary && s.req.op == .Status && s.is_catalog && s.has_pin &&",
+                         "session show expected completed"),
+    "summary-trusts-source": (REOPEN_SOURCE, DIGEST_READ,
+                              DIGEST_READ.replace("if ", "if !summary_allowed(s) && ", 1),
+                              "damaged source must stay unreadable"),
+    "summary-after-pin": (
+        REOPEN_SOURCE, PLACEMENT, "\tif pr :=" + PIN_CHECK + BEFORE_PIN,
+        "overridden-default summary expected completed",
+    ),
+}
 LIMIT = 3600
 PRINT = threading.Lock()
 
@@ -116,7 +117,18 @@ def source_rules():
         require(re.search(r"\btheorem " + theorem + r"\b", code), "missing theorem " + theorem)
 
 
+PARK_GUARD = "case .Park: o^ = {true, record.event.key, revision}"
+
+
 def main():
+    faults = fault_controls.wanted("verify:run-defaults", [
+        *fault_controls.defines("RUNHOME_MUTANT", (name for name, (switch, _) in MUTANTS.items()
+                                                  if switch == "RUNHOME_MUTANT"), "odin/runhome"),
+        *fault_controls.defines("APPROOT_MUTANT", (name for name, (switch, _) in MUTANTS.items()
+                                                  if switch == "APPROOT_MUTANT"), "odin/approot"),
+        *((name, source, old) for name, (source, old, *_) in SUMMARY_MUTANTS.items()),
+        ("summary ignores park", SUMMARY_SOURCE, PARK_GUARD),
+    ])
     os.chdir(ROOT)
     scratch = os.environ.get("RAVEN_RUN_DIR")
     if not scratch:
@@ -208,24 +220,25 @@ def main():
         out = cli(name, binary, only=case, expect_fail=True)
         require(f"FAIL case {case}:" in out, f"mutant {name} was not rejected by case {case}\n{out[-2000:]}")
 
-    both([lambda n=n, d=d, c=c: mutant(n, d, c) for n, (d, c) in MUTANTS.items()])
+    if faults:
+        both([lambda n=n, d=d, c=c: mutant(n, d, c) for n, (d, c) in MUTANTS.items()])
 
-    for name, (source, old, new, assertion) in SUMMARY_MUTANTS.items():
-        staged = scratch_tree(work / ("tree-" + name), [(source, old, new)])
-        binary = work / ("noko-" + name)
-        run("build-" + name, ["odin", "build", staged / "odin/cmd/noko", "-debug",
-                              *check_modes.plain(), f"-out:{binary}"])
-        out = cli(name, binary, only="M", expect_fail=True)
-        require("FAIL case M:" in out and assertion in out, f"{name} missed its summary assertion")
+        for name, (source, old, new, assertion) in SUMMARY_MUTANTS.items():
+            staged = scratch_tree(work / ("tree-" + name), [(source, old, new)])
+            binary = work / ("noko-" + name)
+            run("build-" + name, ["odin", "build", staged / "odin/cmd/noko", "-debug",
+                                  *check_modes.plain(), f"-out:{binary}"])
+            out = cli(name, binary, only="M", expect_fail=True)
+            require("FAIL case M:" in out and assertion in out, f"{name} missed its summary assertion")
 
-    ignored = summary_test_binary("summary-ignores-park", [
-        (SUMMARY_SOURCE, "case .Park: o^ = {true, record.event.key, revision}", "case .Park:"),
-    ])
-    out = cli("summary-ignores-park", binaries["debug"], only="M", expect_fail=True, native=ignored)
-    require("FAIL case M:" in out and "journal projection must match the committed Park key and revision" in out,
-            "the observer mutant missed the real Park assertion")
-    require("ok case M" in cli("summary-restored", binaries["debug"], only="M", native=native),
-            "the unmodified summary checks did not pass again")
+        ignored = summary_test_binary("summary-ignores-park", [
+            (SUMMARY_SOURCE, PARK_GUARD, "case .Park:"),
+        ])
+        out = cli("summary-ignores-park", binaries["debug"], only="M", expect_fail=True, native=ignored)
+        require("FAIL case M:" in out and "journal projection must match the committed Park key and revision" in out,
+                "the observer mutant missed the real Park assertion")
+        require("ok case M" in cli("summary-restored", binaries["debug"], only="M", native=native),
+                "the unmodified summary checks did not pass again")
 
     print("run defaults check passed", evidence.relative_to(ROOT))
 

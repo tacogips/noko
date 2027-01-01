@@ -13,6 +13,7 @@ import sys
 from pathlib import Path
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 WORK = Path(sys.argv[1]).resolve()
@@ -89,6 +90,10 @@ def check_staged_peer():
 
 
 def main():
+    if not fault_controls.wanted("verify:custom-models", [
+        (name, file, anchor) for name, _, file, anchor, _, _ in MUTANTS
+        ]):
+        return
     WORK.mkdir(parents=True, exist_ok=True)
     assert not any(WORK.iterdir()), f"scratch is not empty: {WORK}"
     TREE.mkdir()

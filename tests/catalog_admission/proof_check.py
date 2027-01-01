@@ -28,6 +28,7 @@ import tempfile
 from pathlib import Path
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 MODEL = ROOT / "odin" / "catalog" / "admission.qnt"
@@ -212,6 +213,8 @@ def tamper(docs, traces, out, binary):
 
 
 def main():
+    faults = fault_controls.wanted("verify:catalog-admission", fault_controls.defines(
+        "ADMISSION_MUTANT", MUTANTS, "tests/catalog_admission/replay"))
     work_root = os.environ.get("RAVEN_RUN_DIR")
     if not work_root or not pathlib.Path(work_root).is_dir():
         sys.exit("RAVEN_RUN_DIR is required: run inside `raven builds run`")
@@ -274,21 +277,22 @@ def main():
 
     tamper(docs, traces, work, binaries["none"])
 
-    for mutant, target in MUTANTS.items():
-        binary = work / f"replay-mutant-{mutant}"
-        code, _ = run(["odin", "build", REPLAY, "-vet", "-vet-packages:main", "-o:none",
-                       f"-define:ADMISSION_MUTANT={mutant}", f"-out:{binary}"], work, f"build-mutant-{mutant}")
-        if not note(code == 0 and binary.exists(), f"mutant {mutant} builds"):
-            continue
-        proc = subprocess.run([str(binary), str(traces[target])], capture_output=True, text=True, timeout=600)
-        text = proc.stdout + proc.stderr
-        good = proc.returncode == 1 and "STATE_MISMATCH" in text and "status" in text
-        note(good, f"mutant {mutant} diverges on {target}")
-        if not good:
-            print(text[-3000:])
-        # The same mutant must not be a blanket failure: the baseline still passes.
-        base = subprocess.run([str(binaries["none"]), str(traces[target])], capture_output=True, text=True, timeout=600)
-        note(base.returncode == 0, f"baseline passes {target} beside mutant {mutant}")
+    if faults:
+        for mutant, target in MUTANTS.items():
+            binary = work / f"replay-mutant-{mutant}"
+            code, _ = run(["odin", "build", REPLAY, "-vet", "-vet-packages:main", "-o:none",
+                           f"-define:ADMISSION_MUTANT={mutant}", f"-out:{binary}"], work, f"build-mutant-{mutant}")
+            if not note(code == 0 and binary.exists(), f"mutant {mutant} builds"):
+                continue
+            proc = subprocess.run([str(binary), str(traces[target])], capture_output=True, text=True, timeout=600)
+            text = proc.stdout + proc.stderr
+            good = proc.returncode == 1 and "STATE_MISMATCH" in text and "status" in text
+            note(good, f"mutant {mutant} diverges on {target}")
+            if not good:
+                print(text[-3000:])
+            # The same mutant must not be a blanket failure: the baseline still passes.
+            base = subprocess.run([str(binaries["none"]), str(traces[target])], capture_output=True, text=True, timeout=600)
+            note(base.returncode == 0, f"baseline passes {target} beside mutant {mutant}")
 
     print(f"checked={checked} failures={failures} seed={SEED}")
     if failures:

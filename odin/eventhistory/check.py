@@ -25,6 +25,7 @@ from noko_simulation import run_dir, simulation_dir  # noqa: E402
 import check_link  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -39,6 +40,13 @@ CHILD_ENV = dict(os.environ, TMPDIR=str(PRIVATE), TMP=str(PRIVATE), TEMP=str(PRI
 ATTR = "-custom-attribute:raven_checked,raven_wrap"
 DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
 FAILURES = []
+MUTANTS = ["truncate_before_filter", "first_match", "forward_order", "early_publish", "reversed_tie",
+           "wrong_no_effect", "off_by_one"]
+EXACT_MUTANTS = {"first_window": (4, "window"), "partial_publication": (3, "vis")}
+CLEAN_REGRESSIONS = ("first_window", "partial_publication")
+
+faults = fault_controls.wanted("verify:event-reply-reads", fault_controls.defines(
+    "EVENTHISTORY_MUTANT", [*MUTANTS, *EXACT_MUTANTS], 'odin/eventhistory/replay'))
 COUNTER = [0]
 
 
@@ -166,18 +174,15 @@ if ok:
 NAMED = ["missing_log", "invalid_args", "filtered_window", "eviction", "late_corruption", "replacement",
          "missing_schema", "ties", "newer_time", "restored_success", "exact_missing", "exact_older",
          "exact_later", "exact_correction", "exact_conflict", "exact_late_invalid", "exact_replacement"]
-MUTANTS = ["truncate_before_filter", "first_match", "forward_order", "early_publish", "reversed_tie",
-           "wrong_no_effect", "off_by_one"]
-EXACT_MUTANTS = {"first_window": (4, "window"), "partial_publication": (3, "vis")}
 VET = ["-vet", "-vet-packages:main,eventpolicy", ATTR]
 exe = RUN / "replay"
 built, _ = run("replay-build", ["odin", "build", "odin/eventhistory/replay", *check_modes.plain(), *VET, f"-out:{exe}"])
 if built:
     named = [traces / f"{n}_run.itf.json" for n in NAMED]
-    minimized = {name: ROOT / "tests" / "event_reply_reads" / f"{name}.itf.json" for name in EXACT_MUTANTS}
+    minimized = {name: ROOT / "tests" / "event_reply_reads" / f"{name}.itf.json" for name in CLEAN_REGRESSIONS}
     if require(all(p.is_file() for p in [*named, *minimized.values()]), "a replay trace is missing"):
         run("replay-named", [exe, *named, *minimized.values()])
-        for m in [*MUTANTS, *EXACT_MUTANTS]:
+        for m in [*MUTANTS, *EXACT_MUTANTS] if faults else ():
             mexe = RUN / f"replay-{m}"
             mb, _ = run(f"mutant-build-{m}", ["odin", "build", "odin/eventhistory/replay", *check_modes.plain(), *VET,
                                               f"-define:EVENTHISTORY_MUTANT={m}", f"-out:{mexe}"])
@@ -191,7 +196,8 @@ if built:
                             f"{m} did not diverge on {field} at scan step {step}")
             elif mb:
                 run(f"mutant-rejected-{m}", [mexe, *named], expect=(1,))
-        run("replay-restored", [exe, *named, *minimized.values()])
+        if faults:
+            run("replay-restored", [exe, *named, *minimized.values()])
     if simulated:
         files = sorted(simulated.glob("*.itf.json"))
         require(len(files) == 100, f"expected 100 simulated traces, found {len(files)}")
