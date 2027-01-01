@@ -3674,4 +3674,513 @@ private theorem observedSavedPlacement {u : Inputs V} {view : View V}
   rw [atOffset]
   exact scan
 
+-- Split the independent variable image at its framing literals. The colon
+-- belongs to the key piece and the immediate comma or brace to the value
+-- piece. No offsets or token contents are recovered by searching the image.
+private inductive ValueEnd where
+  | comma | brace
+
+private def ValueEnd.byte : ValueEnd → UInt8
+  | .comma => 44
+  | .brace => 125
+
+private inductive FramePiece where
+  | raw (bytes : Bytes)
+  | key (name : String)
+  | value (original : Bytes) (ending : ValueEnd)
+
+private def keyToken (name : String) : Bytes := literal ("\"" ++ name ++ "\"")
+
+private def FramePiece.bytes (t : Ranges) : FramePiece → Bytes
+  | .raw bytes => bytes
+  | .key name => keyToken name ++ [58]
+  | .value original ending => quoted t original ++ [ending.byte]
+
+private def FramePiece.original : FramePiece → Option Bytes
+  | .value x _ => some x
+  | _ => none
+
+private def FramePiece.name : FramePiece → Option String
+  | .key name => some name
+  | _ => none
+
+private def frameBytes (t : Ranges) : List FramePiece → Bytes
+  | [] => []
+  | piece :: rest => FramePiece.bytes t piece ++ frameBytes t rest
+
+private theorem frameBytesAppend (t : Ranges) (p q : List FramePiece) :
+    frameBytes t (p ++ q) = frameBytes t p ++ frameBytes t q := by
+  induction p with
+  | nil => rfl
+  | cons piece rest ih => simp only [List.cons_append, frameBytes, ih, List.append_assoc]
+
+private def pageFrame (r : R) : List FramePiece :=
+  if 0 < r.size then
+    if r.cursor = [] then
+      [.raw [44], .key "page", .raw [123], .key "pageSize", .raw (decimal r.size.toNat),
+        .raw [125]]
+    else
+      [.raw [44], .key "page", .raw [123], .key "pageSize", .raw (decimal r.size.toNat ++ [44]),
+        .key "nextPageToken", .value r.cursor .brace]
+  else if r.cursor = [] then []
+  else [.raw [44], .key "page", .raw [123], .key "nextPageToken", .value r.cursor .brace]
+
+private def savedFrame (op : ReadOp) (r : R) : List FramePiece :=
+  if listing op then
+    [.raw [123], .key "scope", .raw [123], .key ((scopeKey r.kind).getD ""),
+      .value r.id .brace] ++
+      (if op = .tasksList then pageFrame r else []) ++ [.raw [125]]
+  else if op = .attachmentsDownload then
+    [.raw [123], .key "id", .value r.id .comma, .key "destination", .value r.destination .brace]
+  else [.raw [123], .key "id", .value r.id .brace]
+
+section
+private theorem specifiedString (t : Ranges) (x : Bytes) :
+    (specifiedScalar t).str x = some (quoted t x) := rfl
+
+private theorem specifiedNumber (t : Ranges) (n : Int) :
+    (specifiedScalar t).num n =
+      (if 1 ≤ n ∧ n ≤ 1000 then some (decimal n.toNat) else none) := rfl
+
+attribute [local simp] pageFrame savedFrame listImage getImage downloadImage
+  varImage specifiedString specifiedNumber scopeKey listing frameBytes frameBytesAppend FramePiece.bytes
+  ValueEnd.byte keyToken List.append_assoc
+
+section
+attribute [local simp] pageImage
+
+private theorem pageFrameImage (t : Ranges) (r : R) (bounded : r.size ≤ 1000) :
+    pageImage (specifiedScalar t) r = some (frameBytes t (pageFrame r)) := by
+  by_cases size : 0 < r.size
+  · have numeric : 1 ≤ r.size ∧ r.size ≤ 1000 := ⟨by omega, bounded⟩
+    by_cases cursor : r.cursor = [] <;> simp [*] <;> rfl
+  · by_cases cursor : r.cursor = [] <;> simp [*] <;> rfl
+
+end
+
+private theorem savedFrameImage (t : Ranges) (r : Request R) (op : ReadOp)
+    (operation : r.readerOp = some op) (facts : Facts op r.tail) :
+    varImage (specifiedScalar t) r = some (frameBytes t (savedFrame op r.tail)) := by
+  have target := facts.target
+  cases op
+  case tasksList =>
+    have bounded : r.tail.size ≤ 1000 := (show 0 ≤ r.tail.size ∧ r.tail.size ≤ 1000 from
+      facts.page).2
+    have page := pageFrameImage t r.tail bounded
+    cases hk : r.tail.kind <;> simp [validTarget, hk] at target
+    all_goals simp [*] <;> rfl
+  case foldersList =>
+    cases hk : r.tail.kind <;> simp [validTarget, hk] at target
+    all_goals simp [*] <;> rfl
+  case attachmentsList =>
+    cases hk : r.tail.kind <;> simp [validTarget, hk] at target
+    all_goals simp [*] <;> rfl
+  all_goals simp [*] <;> rfl
+
+attribute [local simp] FramePiece.original usedStrings
+
+private theorem savedFrameStrings (r : Request R) (op : ReadOp) (facts : Facts op r.tail) :
+    (savedFrame op r.tail).filterMap FramePiece.original = usedStrings r := by
+  cases op
+  case tasksList =>
+    have dest := noDestination facts (by decide)
+    by_cases size : 0 < r.tail.size <;> by_cases cursor : r.tail.cursor = [] <;>
+      simp [*] <;> rfl
+  all_goals
+    have cursor := (noPage facts (by decide)).2
+    first
+    | have dest := noDestination facts (by decide)
+      simp [*] <;> rfl
+    | have dest := facts.destinationPresent.mpr rfl
+      simp [*] <;> rfl
+end
+
+private def savedKeyOrder (op : ReadOp) (r : R) : List String :=
+  if listing op then
+    ["scope", (scopeKey r.kind).getD ""] ++
+      (if op = .tasksList then
+        if 0 < r.size then
+          ["page", "pageSize"] ++ (if r.cursor = [] then [] else ["nextPageToken"])
+        else if r.cursor = [] then [] else ["page", "nextPageToken"]
+      else [])
+  else if op = .attachmentsDownload then ["id", "destination"] else ["id"]
+
+section
+attribute [local simp] savedFrame savedKeyOrder listing scopeKey pageFrame FramePiece.name
+
+private theorem savedFrameKeys (op : ReadOp) (r : R) :
+    (savedFrame op r).filterMap FramePiece.name = savedKeyOrder op r := by
+  cases op
+  case tasksList =>
+    by_cases size : 0 < r.size <;> by_cases cursor : r.cursor = [] <;>
+      simp [*] <;> rfl
+  all_goals rfl
+
+private def literalKeyNames : List String :=
+  ["id", "destination", "scope", "accountId", "folderId", "projectId", "spaceId", "taskId",
+    "page", "pageSize", "nextPageToken"]
+
+private theorem savedKeyAllowed (op : ReadOp) (r : R) (facts : Facts op r)
+    (name : String) (mem : name ∈ savedKeyOrder op r) : name ∈ literalKeyNames := by
+  have target := facts.target
+  cases op <;> cases hk : r.kind <;> simp [validTarget, hk] at target
+  all_goals
+    by_cases size : 0 < r.size <;> by_cases cursor : r.cursor = [] <;> simp [*] at mem
+  all_goals
+    first
+    | subst name; decide
+    | rcases mem with h | h <;> subst name <;> decide
+    | rcases mem with h | h | h <;> subst name <;> decide
+    | rcases mem with h | h | h | h <;> subst name <;> decide
+    | rcases mem with h | h | h | h | h <;> subst name <;> decide
+end
+
+private structure LocatedPiece where
+  before : Bytes
+  piece : FramePiece
+  after : Bytes
+
+private def locateFrame (t : Ranges) (startBytes : Bytes) : List FramePiece → List LocatedPiece
+  | [] => []
+  | piece :: rest =>
+    ⟨startBytes, piece, frameBytes t rest⟩ :: locateFrame t (startBytes ++ FramePiece.bytes t piece) rest
+
+private def LocatedPiece.stringPlacement (p : LocatedPiece) : Option StringPlacement :=
+  match p.piece with
+  | .value x ending => some ⟨x, p.before, ending.byte :: p.after⟩
+  | _ => none
+
+private theorem locateFrameNames (t : Ranges) (startBytes : Bytes) (pieces : List FramePiece) :
+    (locateFrame t startBytes pieces).filterMap (fun p => p.piece.name) =
+      pieces.filterMap FramePiece.name := by
+  induction pieces generalizing startBytes with
+  | nil => rfl
+  | cons piece rest ih =>
+    cases piece <;> simp only [locateFrame, List.filterMap_cons, FramePiece.name, ih]
+
+private theorem locateFrameStrings (t : Ranges) (startBytes : Bytes) (pieces : List FramePiece) :
+    ((locateFrame t startBytes pieces).filterMap LocatedPiece.stringPlacement).map
+        StringPlacement.original = pieces.filterMap FramePiece.original := by
+  induction pieces generalizing startBytes with
+  | nil => rfl
+  | cons piece rest ih =>
+    cases piece <;>
+      simp only [locateFrame, List.filterMap_cons, LocatedPiece.stringPlacement,
+        FramePiece.original, List.map_cons, ih]
+
+-- Every next piece starts at or after the previous piece's end, including
+-- across the nested scope and page objects.
+private def FrameOffsets (t : Ranges) (start : Nat) : List LocatedPiece → Prop
+  | [] => True
+  | p :: rest =>
+    start ≤ p.before.length ∧ FrameOffsets t (p.before.length + (FramePiece.bytes t p.piece).length) rest
+
+private theorem locateFrameOffsets (t : Ranges) (startBytes : Bytes) (pieces : List FramePiece) :
+    FrameOffsets t startBytes.length (locateFrame t startBytes pieces) := by
+  induction pieces generalizing startBytes with
+  | nil => exact True.intro
+  | cons piece rest ih =>
+    refine ⟨Nat.le_refl _, ?_⟩
+    simpa only [List.length_append] using ih (startBytes ++ FramePiece.bytes t piece)
+
+private def LocatedRead (t : Ranges) (b : Bytes) (p : LocatedPiece) : Prop :=
+  b = p.before ++ FramePiece.bytes t p.piece ++ p.after ∧
+  match p.piece with
+  | .raw _ => True
+  | .key name =>
+    scanQ (b.drop p.before.length) = some (keyToken name, 58 :: p.after) ∧
+      wireString (keyToken name) = true ∧ coreRead (keyToken name) = some (literal name)
+  | .value x ending => ObservedPlacement t b ⟨x, p.before, ending.byte :: p.after⟩
+
+private theorem locateFrameRead {u : Inputs V} {v : View V}
+    {s : Selection Options} {r : Request R} (t : Ranges)
+    (saved : D (upstream u) v s r) (sound : SoundText u) (b startBytes : Bytes)
+    (pieces : List FramePiece) (bytes : b = startBytes ++ frameBytes t pieces)
+    (strings : ∀ x ∈ pieces.filterMap FramePiece.original, x ∈ usedStrings r)
+    (keys : ∀ name ∈ pieces.filterMap FramePiece.name, name ∈ literalKeyNames) :
+    ∀ p ∈ locateFrame t startBytes pieces, LocatedRead t b p := by
+  induction pieces generalizing startBytes with
+  | nil => intro p mem; cases mem
+  | cons piece rest ih =>
+    intro p mem
+    simp only [locateFrame, List.mem_cons] at mem
+    have frame : b = (startBytes ++ FramePiece.bytes t piece) ++ frameBytes t rest := by
+      simpa only [frameBytes, List.append_assoc] using bytes
+    rcases mem with head | tail
+    · subst p
+      refine ⟨frame, ?_⟩
+      cases piece with
+      | raw _ => exact True.intro
+      | key name =>
+        have allowed : name ∈ literalKeyNames := keys name (by
+          exact List.mem_cons.mpr (Or.inl rfl))
+        obtain ⟨scan, wire, copy⟩ := literalKeysRead (frameBytes t rest) name allowed
+        have offset : b.drop startBytes.length = keyToken name ++ (58 :: frameBytes t rest) := by
+          rw [bytes]
+          change (startBytes ++ ((keyToken name ++ [58]) ++ frameBytes t rest)).drop
+            startBytes.length = _
+          rw [dropWrittenPrefix, List.append_assoc] <;> rfl
+        refine ⟨?_, wire, copy⟩
+        rw [offset]
+        exact scan
+      | value x ending =>
+        have used : x ∈ usedStrings r := strings x (by
+          exact List.mem_cons.mpr (Or.inl rfl))
+        apply observedSavedPlacement t saved sound b _ used
+        · simpa only [frameBytes, FramePiece.bytes, (qExact t x).1, List.append_assoc] using bytes
+        · cases ending
+          · exact Or.inl rfl
+          · exact Or.inr rfl
+    · apply ih (startBytes ++ FramePiece.bytes t piece) frame _ _ p tail
+      · intro x used
+        apply strings x
+        cases piece
+        case value => exact List.mem_cons.mpr (Or.inr used)
+        all_goals exact used
+      · intro name used
+        apply keys name
+        cases piece
+        case key => exact List.mem_cons.mpr (Or.inr used)
+        all_goals exact used
+
+private theorem savedOccurrenceReadback {u : Inputs V} {v : View V}
+    {s : Selection Options} {r : Request R} (t : Ranges)
+    (saved : D (upstream u) v s r) (sound : SoundText u) :
+    ∃ op i b, r.readerOp = some op ∧ ByteWitness (upstream u) r s.fields op i ∧
+      buildVars u (scalar t) r = some b ∧ varImage (scalar t) r = some b ∧
+      buildVars u (specifiedScalar t) r = some b ∧ varImage (specifiedScalar t) r = some b ∧
+      0 < b.length ∧ b.length ≤ 65536 ∧
+      let pieces := locateFrame t [] (savedFrame op r.tail)
+      ((pieces.filterMap LocatedPiece.stringPlacement).map StringPlacement.original =
+        usedStrings r) ∧
+      pieces.filterMap (fun p => p.piece.name) = savedKeyOrder op r.tail ∧
+      FrameOffsets t 0 pieces ∧ ∀ p ∈ pieces, LocatedRead t b p := by
+  obtain ⟨op, i, b, operation, doc, built, scalarImage, builtSpec, image, positive, bound⟩ :=
+    savedScalarImage t saved
+  obtain ⟨_, _, _, valid, sink⟩ := savedGuard saved
+  have facts := savedFacts operation valid sink
+  have bytes := Option.some.inj (image.symm.trans (savedFrameImage t r op operation facts))
+  have strings := savedFrameStrings r op facts
+  have keys := savedFrameKeys op r.tail
+  refine ⟨op, i, b, operation, doc, built, scalarImage, builtSpec, image, positive, bound,
+    (locateFrameStrings t [] _).trans strings, (locateFrameNames t [] _).trans keys,
+    locateFrameOffsets t [] _, ?_⟩
+  apply locateFrameRead t saved sound b []
+  · exact bytes
+  · intro x used
+    rwa [strings] at used
+  · intro name mem
+    rw [keys] at mem
+    exact savedKeyAllowed op r.tail facts name mem
+
+-- These literal placements are independent oracles for the computed prefixes
+-- and suffixes. In the repeated fixture both values are P at different offsets.
+private theorem savedFixtureFramePositions (t : Ranges) (f : Fixture) :
+    (locateFrame t [] (savedFrame (fixtureOp f) (fixtureRequest f).tail)).filterMap
+      LocatedPiece.stringPlacement = fixturePlacements f := by
+  cases f <;> rfl
+
+private theorem repeatedFramePositions (t : Ranges) :
+    (locateFrame t [] (savedFrame .tasksList repeatedRequest.tail)).filterMap
+      LocatedPiece.stringPlacement = repeatedPlacements := by
+  rfl
+
+-- A bound on the start of the next string survives dropping raw pieces and
+-- keys. For a value, the complete piece adds one byte beyond the quoted span.
+private def StringOffsets (t : Ranges) (start : Nat) : List StringPlacement → Prop
+  | [] => True
+  | p :: rest =>
+    start ≤ p.before.length ∧
+      StringOffsets t (p.before.length + (qWrites t p.original).flatten.length) rest
+
+private theorem weakenStringOffsets {t : Ranges} {lo hi : Nat} {ps : List StringPlacement}
+    (le : lo ≤ hi) (offsets : StringOffsets t hi ps) : StringOffsets t lo ps := by
+  cases ps with
+  | nil => exact True.intro
+  | cons p rest => exact ⟨Nat.le_trans le offsets.1, offsets.2⟩
+
+private theorem stringOffsetsOfFrame (t : Ranges) (start : Nat) (ps : List LocatedPiece)
+    (offsets : FrameOffsets t start ps) :
+    StringOffsets t start (ps.filterMap LocatedPiece.stringPlacement) := by
+  induction ps generalizing start with
+  | nil => exact True.intro
+  | cons p rest ih =>
+    obtain ⟨first, later⟩ := offsets
+    have tail := ih _ later
+    cases p with
+    | mk before piece after =>
+      cases piece with
+      | raw b =>
+        exact weakenStringOffsets (Nat.le_trans first (Nat.le_add_right before.length _)) tail
+      | key name =>
+        exact weakenStringOffsets (Nat.le_trans first (Nat.le_add_right before.length _)) tail
+      | value x ending =>
+        refine ⟨first, weakenStringOffsets ?_ tail⟩
+        change before.length + (qWrites t x).flatten.length ≤
+          before.length + (quoted t x ++ [ending.byte]).length
+        rw [(qExact t x).1, List.length_append]
+        omega
+
+private theorem orderedStringOffsets (t : Ranges) (start : Nat) (ps : List StringPlacement)
+    (offsets : StringOffsets t start ps) : OrderedPlacements t ps := by
+  induction ps generalizing start with
+  | nil => exact True.intro
+  | cons p rest ih =>
+    have later := offsets.2
+    cases rest with
+    | nil => exact True.intro
+    | cons q qs => exact ⟨later.1, ih _ later⟩
+
+private theorem locatedStringReads {t : Ranges} {b : Bytes} {ps : List LocatedPiece}
+    (reads : ∀ p ∈ ps, LocatedRead t b p) :
+    ∀ q ∈ ps.filterMap LocatedPiece.stringPlacement, ObservedPlacement t b q := by
+  intro q mem
+  obtain ⟨p, present, eq⟩ := List.mem_filterMap.mp mem
+  have observed := (reads p present).2
+  cases hp : p.piece with
+  | raw bytes => simp [LocatedPiece.stringPlacement, hp] at eq
+  | key name => simp [LocatedPiece.stringPlacement, hp] at eq
+  | value x ending =>
+    have loc : some (⟨x, p.before, ending.byte :: p.after⟩ : StringPlacement) = some q := by
+      simpa only [LocatedPiece.stringPlacement, hp] using eq
+    rw [hp] at observed
+    rw [← Option.some.inj loc]
+    exact observed
+
+private theorem savedStringPositions {u : Inputs V} {v : View V}
+    {s : Selection Options} {r : Request R} (t : Ranges)
+    (saved : D (upstream u) v s r) (sound : SoundText u) :
+    ∃ op i b, r.readerOp = some op ∧ ByteWitness (upstream u) r s.fields op i ∧
+      buildVars u (specifiedScalar t) r = some b ∧ varImage (specifiedScalar t) r = some b ∧
+      let ps := locateFrame t [] (savedFrame op r.tail)
+      let strings := ps.filterMap LocatedPiece.stringPlacement
+      strings.map StringPlacement.original = usedStrings r ∧
+      OrderedPlacements t strings ∧ (∀ p ∈ strings, ObservedPlacement t b p) ∧
+      ps.filterMap (fun p => p.piece.name) = savedKeyOrder op r.tail ∧
+      (∀ p ∈ ps, LocatedRead t b p) := by
+  obtain ⟨op, i, b, operation, doc, _, _, built, image, _, _, strings, keys, offsets, reads⟩ :=
+    savedOccurrenceReadback t saved sound
+  exact ⟨op, i, b, operation, doc, built, image, strings,
+    orderedStringOffsets t 0 _ (stringOffsetsOfFrame t 0 _ offsets), locatedStringReads reads,
+    keys, reads⟩
+
+private theorem savedFixtureOccurrenceReadback (t : Ranges) (f : Fixture) :
+    (∀ p ∈ fixturePlacements f, ObservedPlacement t (fixtureBytes f) p) ∧
+    ∀ p ∈ locateFrame t [] (savedFrame (fixtureOp f) (fixtureRequest f).tail),
+      LocatedRead t (fixtureBytes f) p := by
+  obtain ⟨op, _, b, operation, _, _, image, _, _, values, _, reads⟩ :=
+    savedStringPositions t (concreteSaved f) fixtureSoundText
+  have sameOp : fixtureOp f = op := Option.some.inj operation
+  subst op
+  have expected : varImage (specifiedScalar t) (fixtureRequest f) = some (fixtureBytes f) := by
+    rw [← scalarAgrees t]
+    exact scalarFixtureImage t f
+  have sameBytes := Option.some.inj (image.symm.trans expected)
+  subst b
+  rw [savedFixtureFramePositions] at values
+  exact ⟨values, reads⟩
+
+private theorem repeatedOccurrenceReadback (t : Ranges) :
+    let b := literal "{\"scope\":{\"projectId\":\"P\"},\"page\":{\"pageSize\":1000,\"nextPageToken\":\"P\"}}"
+    (∀ p ∈ repeatedPlacements, ObservedPlacement t b p) ∧
+    ∀ p ∈ locateFrame t [] (savedFrame .tasksList repeatedRequest.tail), LocatedRead t b p := by
+  have sound : SoundText repeatedInputs := fixtureSoundText
+  obtain ⟨op, _, b, operation, _, _, image, _, _, values, _, reads⟩ :=
+    savedStringPositions t repeatedSaved sound
+  have sameOp : ReadOp.tasksList = op := Option.some.inj operation
+  subst op
+  have sameBytes := Option.some.inj (image.symm.trans (repeatedStringPlacement t).1)
+  subst b
+  rw [repeatedFramePositions] at values
+  exact ⟨values, reads⟩
+
+-- spec.text calls the frozen validity walk even for empty input. The empty
+-- shortcut in the abstract text guard agrees once its callback is fixed.
+private def frozenSpecText (limit : Nat) (x : Bytes) : Bool :=
+  decide (x.length ≤ limit) && (frozenUtf8Valid x &&
+    x.all (fun c => decide (32 ≤ c.toNat ∧ c.toNat ≠ 127)))
+
+private theorem frozenSpecTextAgrees (limit : Nat) (x : Bytes) :
+    frozenSpecText limit x = text frozenUtf8Valid limit x := by
+  cases x <;> rfl
+
+private theorem utf8ValidityComplete {x : Bytes} (canonical : CanonicalUtf8 x) :
+    ∀ fuel, x.length ≤ fuel → utf8ValidityWalk fuel x = true := by
+  induction canonical with
+  | empty =>
+    intro fuel _
+    cases fuel <;> rfl
+  | @next a rest v k head _ ih =>
+    intro fuel enough
+    cases fuel with
+    | zero => simp at enough
+    | succ fuel =>
+      simp only [List.length_cons] at enough
+      have dropped : (rest.drop k).length = rest.length - k := by simp
+      rw [utf8ValidityWalk, headExact, head]
+      exact ih fuel (by omega)
+
+private theorem frozenUtf8Validity (x : Bytes) :
+    frozenUtf8Valid x = true ↔ CanonicalUtf8 x :=
+  ⟨utf8ValiditySound x.length x, fun canonical =>
+    utf8ValidityComplete canonical x.length (Nat.le_refl _)⟩
+
+private theorem frozenSourceTextSound (u : Inputs V) :
+    SoundText { u with utf8Valid := frozenUtf8Valid } :=
+  frozenTextSound _ rfl
+
+-- get_u4_rune reads the four ASCII digits after an actual backslash-u.
+-- This is its accumulating base-16 computation before any surrogate handling.
+private theorem fourDigitScalar (a b c d : UInt8) (w x y z : Nat)
+    (da : readHexDigit a = some w) (db : readHexDigit b = some x)
+    (dc : readHexDigit c = some y) (dd : readHexDigit d = some z) :
+    let value := 4096 * w + 256 * x + 16 * y + z
+    readHexDigits 4 0 [a, b, c, d] = some (value, []) ∧ value < 65536 := by
+  refine ⟨?_, ?_⟩
+  · exact readFourDigits da db dc dd []
+  · have wa := (readHexDigitBounds da).2.2
+    have xb := (readHexDigitBounds db).2.2
+    have yc := (readHexDigitBounds dc).2.2
+    have zd := (readHexDigitBounds dd).2.2
+    omega
+
+private theorem joinedScalarRange {hi lo : Nat}
+    (upper : highUnit hi = true) (lower : lowUnit lo = true) :
+    65536 ≤ joinUnits hi lo ∧ joinUnits hi lo < 1114112 := by
+  simp only [highUnit, lowUnit, decide_eq_true_eq] at upper lower
+  unfold joinUnits
+  omega
+
+-- In a subtracted byte lane under bit 7, the first input below the threshold
+-- wraps into the high half. Once that lane sets a high bit, later borrows
+-- cannot change the block's nonzero verdict.
+private def subtractLanes (threshold borrow : Nat) : List Nat → Bool
+  | [] => false
+  | x :: xs =>
+    decide (128 ≤ (x + 256 - (threshold + borrow)) % 256) ||
+      subtractLanes threshold (if x < threshold + borrow then 1 else 0) xs
+
+private theorem subtractLanesClear (threshold : Nat) (bound : threshold ≤ 128)
+    (lanes : List Nat) (low : ∀ x ∈ lanes, x < 128) :
+    subtractLanes threshold 0 lanes = !(lanes.all (fun x => decide (threshold ≤ x))) := by
+  induction lanes with
+  | nil => rfl
+  | cons x xs ih =>
+    have small := low x (List.mem_cons.mpr (Or.inl rfl))
+    have next := ih (fun y mem => low y (List.mem_cons.mpr (Or.inr mem)))
+    by_cases stop : x < threshold
+    · have digit : (x + 256 - threshold) % 256 = x + 256 - threshold := by
+        omega
+      have high : 128 ≤ x + 256 - threshold := by omega
+      have reject : ¬ threshold ≤ x := by omega
+      simp only [subtractLanes, Nat.add_zero]
+      rw [digit]
+      simp [*]
+    · have digit : (x + 256 - threshold) % 256 = x - threshold := by omega
+      have high : ¬ 128 ≤ x - threshold := by omega
+      have accept : threshold ≤ x := by omega
+      simp only [subtractLanes, Nat.add_zero]
+      rw [digit]
+      simp [*]
+
 end WrikeVariables
