@@ -142,8 +142,9 @@ open_pair :: proc(peer: ^tr.Dedicated_Peer(2), roots: ^cert_store.Store, ports: 
 	   raw_data(setup.grants) != &peer.grants[0] {
 		return false
 	}
+	expected_names := NAMES
 	for g, i in setup.grants {
-		if g.host != NAMES[i] || g.port != ports[i] || g.plain || g.address != ([4]u8{127, 0, 0, 1}) {
+		if g.host != expected_names[i] || g.port != ports[i] || g.plain || g.address != ([4]u8{127, 0, 0, 1}) {
 			return false
 		}
 	}
