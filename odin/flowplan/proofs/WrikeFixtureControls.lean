@@ -2214,8 +2214,87 @@ private theorem wrJNonAsciiDuplicateWire :
   wrJWireRefusal ([123, 34, 195, 169] ++ literal "\":\"A\",\"\\u00e9\":\"B\"}") _ .duplicate 10 65536 rfl (by decide) rfl rfl
     wrJNonAsciiDuplicateStart wrJNonAsciiDuplicateWireWalk
 
+private theorem wrJNonAsciiDuplicateStep18 :
+    let b : Bytes := [123, 34, 195, 169] ++ literal "\":\"A\",\"\\u00e9\":\"B\"}"
+    next ⟨18, b.drop 18⟩ = .success (tokenLook ⟨.colon, [58], 18⟩ (b.drop 19)) := by
+  let b : Bytes := [123, 34, 195, 169] ++ literal "\":\"A\",\"\\u00e9\":\"B\"}"
+  have suffix : b.drop 18 = 58 :: b.drop 19 := rfl
+  exact wrJReadAt 18 _ _ _ suffix ((nextBracesAndSeparators 18 (b.drop 19)).2.2.1)
+
+private theorem wrJNonAsciiDuplicateStep19 :
+    let b : Bytes := [123, 34, 195, 169] ++ literal "\":\"A\",\"\\u00e9\":\"B\"}"
+    next ⟨19, b.drop 19⟩ = .success (tokenLook ⟨.str, [34, 66, 34], 19⟩ (b.drop 22)) := by
+  let b : Bytes := [123, 34, 195, 169] ++ literal "\":\"A\",\"\\u00e9\":\"B\"}"
+  have suffix : b.drop 19 = [34, 66, 34] ++ b.drop 22 := rfl
+  exact wrJReadAt 19 _ _ _ suffix (wrJNextQuote 19 [66, 34] (b.drop 22) rfl)
+
+private theorem wrJNonAsciiDuplicateStep22 :
+    let b : Bytes := [123, 34, 195, 169] ++ literal "\":\"A\",\"\\u00e9\":\"B\"}"
+    next ⟨22, b.drop 22⟩ = .success (tokenLook ⟨.closeBrace, [125], 22⟩ (b.drop 23)) := by
+  let b : Bytes := [123, 34, 195, 169] ++ literal "\":\"A\",\"\\u00e9\":\"B\"}"
+  have suffix : b.drop 22 = 125 :: b.drop 23 := rfl
+  exact wrJReadAt 22 _ _ _ suffix ((nextBracesAndSeparators 22 (b.drop 23)).2.1)
+
+private theorem wrJNonAsciiDuplicateCoreSymbolic (q : Nat) :
+    coreValue (q + 4) 0
+      (tokenLook ⟨.openBrace, [123], 0⟩ (([123, 34, 195, 169] ++ literal "\":\"A\",\"\\u00e9\":\"B\"}").drop 1)) =
+      .refuse .duplicate 22 := by
+  let b : Bytes := [123, 34, 195, 169] ++ literal "\":\"A\",\"\\u00e9\":\"B\"}"
+  let at1 := tokenLook ⟨.str, [34, 195, 169, 34], 1⟩ (b.drop 5)
+  let at5 := tokenLook ⟨.colon, [58], 5⟩ (b.drop 6)
+  let at6 := tokenLook ⟨.str, [34, 65, 34], 6⟩ (b.drop 9)
+  let at9 := tokenLook ⟨.comma, [44], 9⟩ (b.drop 10)
+  let at10 := tokenLook ⟨.str, [34, 92, 117, 48, 48, 101, 57, 34], 10⟩ (b.drop 18)
+  let at18 := tokenLook ⟨.colon, [58], 18⟩ (b.drop 19)
+  let at19 := tokenLook ⟨.str, [34, 66, 34], 19⟩ (b.drop 22)
+  let at22 := tokenLook ⟨.closeBrace, [125], 22⟩ (b.drop 23)
+  let key : Bytes := [195, 169]
+  let entries : List (Bytes × J) := [(key, .str [65])]
+  have afterKey1 : at1.after = ⟨5, b.drop 5⟩ := rfl
+  have afterColon5 : at5.after = ⟨6, b.drop 6⟩ := rfl
+  have afterComma : at9.after = ⟨10, b.drop 10⟩ := rfl
+  have afterKey10 : at10.after = ⟨18, b.drop 18⟩ := rfl
+  have afterColon18 : at18.after = ⟨19, b.drop 19⟩ := rfl
+  have cursorA : (⟨6 + ([34, 65, 34] : Bytes).length, b.drop 9⟩ : C) = ⟨9, b.drop 9⟩ := rfl
+  have cursorB : (⟨19 + ([34, 66, 34] : Bytes).length, b.drop 22⟩ : C) = ⟨22, b.drop 22⟩ := rfl
+  have colon5 := (congrArg next afterKey1).trans wrJNonAsciiDuplicateStep5
+  have firstA := (congrArg next afterColon5).trans wrJNonAsciiDuplicateStep6
+  have comma := (congrArg next cursorA).trans wrJNonAsciiDuplicateStep9
+  have following := (congrArg next afterComma).trans wrJNonAsciiDuplicateStep10
+  have colon18 := (congrArg next afterKey10).trans wrJNonAsciiDuplicateStep18
+  have firstB := (congrArg next afterColon18).trans wrJNonAsciiDuplicateStep19
+  have close := (congrArg next cursorB).trans wrJNonAsciiDuplicateStep22
+  have decoded1 : coreRead at1.token.raw = some key := rfl
+  have decoded10 : coreRead at10.token.raw = some key := rfl
+  have childA : coreValue (q + 2) 1 at6 = .success (.str [65], ⟨1, 1, []⟩, at9) :=
+    (stringPasses (q + 1) 1 1 6 [34, 65, 34] [65] (b.drop 9) at9
+      (by decide) rfl rfl comma).2
+  have childB : coreValue (q + 1) 1 at19 = .success (.str [66], ⟨1, 1, []⟩, at22) :=
+    (stringPasses q 1 2 19 [34, 66, 34] [66] (b.drop 22) at22
+      (by decide) rfl rfl close).2
+  have commaStart : at9.token.start = 9 := rfl
+  have closeStart : at22.token.start = 22 := rfl
+  have fresh : key ∉ ([] : List (Bytes × J)).map Prod.fst := by decide
+  have duplicate : key ∈ entries.map Prod.fst := by
+    change key ∈ [key]
+    exact List.mem_cons.mpr (Or.inl rfl)
+  have insert : coreInsert key (.str [65]) [] at9.token.start = .success entries := by
+    rw [commaStart, coreInsert, ite_eq_right fresh, List.nil_append]
+  have refuse : coreInsert key (.str [66]) entries at22.token.start = .refuse .duplicate 22 := by
+    rw [closeStart, coreInsert, ite_eq_left duplicate]
+  have tail := coreMemberInsertRefuses (q + 1) 1 entries true
+    at10 at18 at19 at22 key (.str [66]) ⟨1, 1, []⟩ .duplicate 22
+    rfl colon18 decoded10 firstB rfl childB refuse
+  have members := coreMoreRefuses (q + 2) 1 [] false
+    at1 at5 at6 at9 at10 key (.str [65]) 1 1 [] entries .duplicate 22
+    rfl colon5 decoded1 firstA rfl childA insert rfl following tail
+  exact coreObjectRefuses (q + 3) 0 0 (b.drop 1) at1 .duplicate 22
+    (by decide) wrJNonAsciiDuplicateStep1 members
+
 private theorem wrJNonAsciiDuplicateCoreWalk :
-    coreValue (([123, 34, 195, 169] ++ literal "\":\"A\",\"\\u00e9\":\"B\"}").length + 1) 0 (tokenLook ⟨.openBrace, [123], 0⟩ (([123, 34, 195, 169] ++ literal "\":\"A\",\"\\u00e9\":\"B\"}").drop 1)) = .refuse .duplicate 22 := rfl
+    coreValue (([123, 34, 195, 169] ++ literal "\":\"A\",\"\\u00e9\":\"B\"}").length + 1) 0 (tokenLook ⟨.openBrace, [123], 0⟩ (([123, 34, 195, 169] ++ literal "\":\"A\",\"\\u00e9\":\"B\"}").drop 1)) = .refuse .duplicate 22 := by
+  rewrite [wrJNonAsciiDuplicateFuel]
+  exact wrJNonAsciiDuplicateCoreSymbolic 20
 
 private theorem wrJNonAsciiDuplicateCore :
     parseCore ([123, 34, 195, 169] ++ literal "\":\"A\",\"\\u00e9\":\"B\"}") = .refuse .duplicate 22 :=
