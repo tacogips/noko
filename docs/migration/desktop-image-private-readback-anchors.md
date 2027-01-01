@@ -57,8 +57,9 @@ boundary. Keep them private.
 
 ## First independent implementation unit
 
-Add a private Python helper in `services/delivery_anchors.py` and offline
-tests only. It can freeze and compare the following values using owned
+Amend only the private Python helper in `services/delivery_anchors.py` and
+its offline tests in `services/test_delivery_anchors.py` in this unit.
+It can freeze and compare the following values using owned
 synthetic descriptors now. It neither runs a child nor publishes evidence.
 Keep the reader, validator, launcher, scheduling and fixture inventories
 unchanged. Use the following signatures, with each record a frozen, slotted
@@ -111,11 +112,23 @@ class Exported:
 
 def freeze_roots(*, caller: bytes, run: bytes, run_fd: int,
                  workspace_fd: int, install_fd: int, source_fd: int,
-                 toolchain_fd: int, work: bytes, source: bytes,
-                 toolchain: bytes) -> Roots: ...
+                 toolchain_fd: int, work: bytes, run_path: bytes,
+                 source: bytes, toolchain: bytes) -> Roots: ...
 def encode_candidate(approved: Approved, exported: Exported, local: Local, *,
                      sidecars: tuple[bytes, bytes], log_sha256: bytes) -> bytes: ...
 ```
+
+At `37e6f5602bf15c5a9db318337bf483698cbf9cb6`, renaming a leased run
+within WORK preserves all five descriptors, identities and the lock.
+Darwin F_GETPATH follows the rename for the run and its children. Deriving
+the expectation from `darwin.fd_path(run_fd)` therefore accepts the new
+name. Only `freeze_roots` gains a required keyword-only argument.
+`run_path` is the owner's original absolute filesystem bytes under the
+lease. Keep `run` as the independent 16-byte ID. No default, rediscovery,
+late resolution, name pattern, printed path or observed row can supply
+the expectation. Keep this input private to the call and its owner.
+All records, correlation inputs, candidate bytes and wire contracts stay
+unchanged.
 
 `Approved` is a projection made only by the outer ordinary rehearsal owner
 from its verified inputs and held build. Its name confers no trust. Require
@@ -131,6 +144,14 @@ Malformed, ambiguous, changed or failed inputs raise the helper's
 `AnchorRefused(ValueError)` with a fixed diagnostic and no input or
 chained exception. Interruptions and resource exhaustion abort.
 
+* Apply `_path` to the supplied `run_path`, require
+  `run_path.rpartition(b"/")[0] == work` and compare
+  `darwin.fd_path(run_fd) == run_path` byte for byte. Derive and validate
+  `workspace` and `install` only by appending `b"/workspace"` and
+  `b"/install"` to that same pin. Pass these unchanged values to both
+  calls of `_current_roots(run_path, workspace, install, work, source, toolchain, fds)`.
+  Preserve `darwin.named_run(run_path, run_fd)` in each call, including
+  the independent lock probe. Never rebase the pin between checks.
 * Check named and held private roots, exact physical fd paths, disjoint
   source/toolchain/run, direct run child of WORK and exact workspace and
   install children. Use the existing Darwin no-follow, owner, mode, device,
@@ -200,10 +221,24 @@ TOOLCHAIN_SHA256. No new approval field, self-selection or reuse across HEADs.
    distinct inode and full held/named identity. Preserve offline-stage and
    scratch/fail-create with its exact additional Contents create denial.
    Neither can stand in for offline-command. Keep _spawn's separate check.
-3. Immediately after OfflineRun initialization pin caller/run and the
-   three initial root identities privately, before verify_inputs. At
-   configure_build return, before even the denied build, recheck them and
-   freeze_roots with the actual build fds. A private CheckedRun override
+3. In `delivery.py`, `CheckedRun.__init__(self, setup)` calls
+   `super().__init__(setup.command, setup.work)`. OfflineRun keeps the
+   original mkdtemp result in `self.path` and locks `self.run_fd`.
+   First inside the existing cleanup-protected try, before creating
+   api-workspace or calling verify_inputs, pin
+   `self._expected_run_path = os.fsencode(self.path)` alongside caller/run
+   and the three independently measured initial root identities. Check
+   against the original WORK and held roots immediately. At configure_build
+   return, before even the denied build, recheck those pins and call
+   `freeze_roots` with `run_path=self._expected_run_path`. Supply caller,
+   run, run_fd, workspace_fd and install_fd from the same-named instance
+   fields, unpack `source_fd, toolchain_fd = self.build_fds` and encode
+   setup.work, setup.source and setup.toolchain with os.fsencode. Keep comparing
+   `os.fsencode(self.path)` and the held path to the original pin during
+   `_custody` and before close, preserving `_roots_current`. Never refresh
+   the pin from mutable setup or substitute a matching alternate tree.
+   A caller replacing both expectation and handles cannot be detected
+   from those arguments alone. A private CheckedRun override
    must forward the unchanged signature and defaults including keyword-only
    minimum_build_number=1, release=False, fixture_versions=False to super
    once. Require the actual fixture setup 1, Check, true. Independently
@@ -322,6 +357,24 @@ separately. No transcript can approve itself.
 
 ## Offline acceptance plan
 
+* The supplied `ifreeze101.log` reports one failure in 13 tests at
+  `37e6f5602`. In `test_named_drift_wrong_inode_alias_and_lock` the
+  first refusal after moving `run.synthetic` to `run.synthetic.stale`
+  failed. In `Fixture.__init__` save `run_path=os.fsencode(self.run)`
+  in `self.inputs` under the initial lock before any mutation.
+  Keep `Fixture.freeze(self, **changes)` forwarding the merged inputs.
+  Preserve every assertion including rename alone, symlink at the old
+  name, replacement directory, restoration, alias and lock loss.
+  Extend `test_roots_require_exact_inputs_and_descriptor_roles` with
+  wrong type, malformed paths, paths exceeding either limit, wrong parent, an alternate
+  sibling path with original handles and a separately locked sibling
+  run with both child handles substituted under the original pin.
+  Extend `test_each_root_protection_and_bracketed_measurement` with a
+  same-parent run rename after the last fstat alongside the WORK case.
+  Require the same private refusal and cleanup. The coordinator must
+  rerun the entire offline anchor suite including all original cases
+  under the pinned interpreter and retain final status and complete log
+  path. This correction remains unverified.
 * Exercise the helper with independent byte vectors and owned synthetic
   roots, including high device bit, reordered IDs, fresh IDs on identical
   roots, same-device wrong workspace inode, swapped fds, wrong parent,
