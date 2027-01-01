@@ -1788,3 +1788,43 @@ Replacing the peer alone in a disposable copy made both plan and complete
 reject the changed input. Restoring it restored both acceptances.
 Independent review found no P0 or P1. These focused results leave unfiltered
 social and final integration open. Release mode was not run.
+
+## Flowapi recovery and separate staging observations, 2027-01-01
+
+At 6e4706c40 the recovery fixture keeps the project's Odin outside the
+child tool selection. In a physical output directory the shell lookup had
+found the private program, while the real nested mise command had used
+the installed compiler. The fixture exercises the actual invocation,
+a decoy and argument checks. The setting is local to the child.
+
+On the current Raven pin 9fb5bc05a, all four combinations of physical
+or linked output and direct or task environment passed four preflight
+controls each (acph194 and acln194). All ten recovery tests passed in
+52.104 seconds in acrun194. Its external recorder then exited with an
+error because it expected the Flowapi stub in six adapter cases. Only
+those six were repeated in acl194. All six passed with their logs saved.
+acseal195 reconciled the four retained cases with these six, including
+42 gate log receipts and 195 checkout inputs. acpost195 checked the
+recorder hashes and identified the transient inputs retained by digest
+only. Independent review found no open P0 or P1 for this fixture.
+
+With staged Raven ee1d3f79e, the four failing Flowapi cases at a8a268fd2
+passed at 2b37ae356. Their positive audit log lines fell from 77 to 21
+as spurious recovery attempts stopped (cpr191, cprun193 and cpdelta194).
+These are fixture observations. They confer no production proof credit.
+
+Staged diagnostics also remain separate from the current tree.
+
+* The ordinary desktop image replay at b71aef248 consumed 1,107 archived
+  traces and 84,620 rows. The manifest retains accepted=false. Current
+  formal obligations and operational ownership remain open.
+* The Gmail draft fixture at b9543a68d passed its 15 loopback cases. The
+  two historical publication replays passed. The crossed draft rejection
+  belongs to the created_run evidence. The separate pre-dispatch control
+  covers a different condition. The connector stack remains open.
+* The Wrike reader audit passed at 5bdb8f546. At ced7f1363, the guarded
+  escaped duplicate snapshots passed with 39 and 58 audited declarations
+  (wpws195 and wpps195). Both retained the original refusal offsets.
+  Full fixture proofs, negative controls and integration remain open.
+
+No pin change, deployment or complete test is claimed here.
