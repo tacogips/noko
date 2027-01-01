@@ -1896,3 +1896,14 @@ are Darwin arm64 only, with the pinned December compiler and mode none.
   Keep the other route models, replays, watch and browser gates, the
   ACP cleanup failure cases and final integration checks outstanding.
   The watch tests here ran separately from the complete suite.
+
+### Desktop measurement source snapshot
+
+The two historical Python inputs in `tests/desktop_image_seed_v1` match
+the original files at `c6556ba91876ca9a9c5a2d1da9820000d0779b7c` byte
+for byte. The measurement loader keeps the original SHA-256 requirements
+and restores the previous module bindings. Run
+`python -B -m unittest discover -s tests/desktop_image -p test_work_measure_seed.py`
+to check this boundary. All 20 tests passed with network access denied,
+including changed input rejection. The current source readers and the
+dependency paths they inspect have their own verification gates.
