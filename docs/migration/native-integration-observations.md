@@ -1648,3 +1648,30 @@ change. Actual independent reviews of the CLI encoder, this policy and
 Wrike read-back all recorded provider `claude-code`, model
 `claude-opus-5-6` and successful completion. Historical reviewer records
 remain unchanged.
+
+## Named runs and explicit JSON
+
+Two independent Opus reviews at `5cfc8ca49` accepted the product
+composition and process evidence for this increment. The default reply
+stays a run number. Explicit JSON follows the acknowledged terminal
+receipt. The same preflight covers direct and alias invocations, user
+definitions and installed packages. A launch grant on a flow with no
+agents is refused before allocating a number. The previous implementation
+spent one number in each of six fresh homes. The same six requests now
+leave each tree unchanged and start no child (`nzafter156`).
+
+On Darwin with the December nightly, the ordinary and driver executables
+passed CLI cases A through P across `nzmn156` and `nzremain157`, including
+reopen races and a child soft descriptor limit of 48. The named JSON
+portion of direct-run acceptance passed (`nzdir156`). Case M also passed
+its ten native summary invocations before and after the altered Park
+observer failed at the required journal projection assertion
+(`nzms157`, `nzmm157`, `nzmrestore157`). The catalog suite passed 164
+tests. The CLI type check, safety checks, run-defaults source rules and
+check-mode controls passed. The summary builds reported four existing
+deprecated calls and one large test workspace warning.
+
+This checkpoint leaves the complete run-defaults and direct-run gates,
+the independent browser source graph update and the final suite open.
+An exploratory Linux type check of runhost failed on the existing
+Darwin-only receipt type on both the base and candidate.
