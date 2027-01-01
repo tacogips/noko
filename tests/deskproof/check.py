@@ -1,0 +1,595 @@
+"""Plan Desk replay lanes and run the saved handoff preflight."""
+
+import argparse
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+sys.path.insert(0, str(HERE.parent))
+import native_tests
+import proof_dispatch as evidence
+import check_modes
+
+MODEL = "tests/deskproof/handoff.qnt"
+REPLAY = HERE / "replay"
+HANDOFF = REPLAY / "handoff"
+PRODUCER = "handoff-saved"
+TRACE_LIMIT = 16 * 1024
+LOG_LIMIT = 4 * 1024 * 1024
+FILE_LIMIT = 256 * 1024 * 1024
+SQLITE = Path("vendor/hako/lib/libhako_sqlite.a")
+PYTHON_INPUTS = (
+    "tests/deskproof/check.py", "tests/native_tests.py", "tests/proof_dispatch.py",
+    "scripts/check_modes.py",
+)
+FROZEN_LOADS = (
+    "tests/deskproof/regressions/handoff/physicalInit/prefix.itf.json.baseline",
+    "tests/deskproof/regressions/handoff/physicalSerialInit/prefix.itf.json.baseline",
+)
+VET = ("-vet", "-vet-nil-deref", "-vet-uninitialized", "-vet-atomic-access",
+       "-custom-attribute:raven_checked,raven_wrap")
+SERIAL_DIFFERENCE = "step=1 field=offer.publish.requested_serial expected=72057594037927935 actual=1"
+require = evidence._require
+
+
+@dataclass(frozen=True)
+class Case:
+    name: str
+    rows: int
+
+
+CASES = (
+    Case("enqueue.itf.json", 5),
+    Case("full.itf.json", 7),
+    Case("serial-ceiling.itf.json", 2),
+)
+PINS = (
+    "98bcbd5f417bef1c72cbab1ed2701020581273f0719c8beb5fbbebbcd09a1e75",
+    "2b8db5120c48e8be5c5d35ae12de8557d9cb9d6738fb9c5ed1c0ef1833eaef9d",
+    "7019d7b3a77470d0d1c802784d02f3c905f228682a7084c2a7e0c77e0380f2ff",
+)
+CONTROLS = (
+    ("handoff_public_enqueue_and_capacity", ()),
+    ("handoff_rejects_changed_projection_and_serial_divergence", (
+        "step=4 field=s.issued expected=1 actual=0", SERIAL_DIFFERENCE,
+    )),
+    ("handoff_itf_rejects_invalid_final_row", ("step=4 field=state.#meta.index expected=4 actual=3",)),
+    ("handoff_physical_ceiling_uses_a_legal_initial_counter", ()),
+)
+
+
+# Named Rust exports in declaration order. Lengths include init and come
+# from deskproof-transport.md and the five approved overlap additions in
+# deskproof-overlap-counterexample.md. The transport overlap roster is the
+# first eleven entries. Historical 109 witnesses live outside this roster.
+_DIRECTED = {
+    "owner": (
+        ("attach_run", 14),
+        ("fence_run", 11),
+        ("pre_submit_takeover_run", 11),
+        ("aba_run", 10),
+        ("replay_challenge_run", 11),
+        ("failed_rotation_run", 8),
+        ("expired_rotation_run", 9),
+        ("replaced_lock_run", 11),
+        ("publication_run", 6),
+        ("expired_submit_run", 8),
+        ("expired_pending_run", 10),
+        ("expired_accept_run", 11),
+        ("expired_reply_run", 12),
+        ("expired_delivery_run", 10),
+        ("wrong_nonce_run", 11),
+        ("bad_chain_run", 7),
+        ("bad_profile_run", 7),
+        ("generation_max_run", 12),
+        ("unattached_ready_run", 5),
+        ("detached_rotation_run", 10),
+        ("detached_accept_run", 11),
+        ("stopped_pending_run", 10),
+        ("rejected_callback_run", 10),
+        ("physical_aba_run", 12),
+        ("physical_drain_before_claim_run", 19),
+        ("physical_ack_fault_run", 14),
+        ("physical_rotation_fault_run", 11),
+        ("physical_stopped_open_run", 9),
+        ("physical_election_history_run", 10),
+        ("physical_max_pending_run", 12),
+        ("physical_failed_ready_run", 5),
+        ("physical_expiry_after_claim_run", 11),
+        ("physical_detach_after_claim_run", 11),
+        ("physical_max_accepted_run", 14),
+        ("physical_stopped_generation_run", 5),
+        ("physical_post_submit_takeover_run", 13),
+        ("physical_pre_submit_takeover_run", 13),
+        ("physical_election_fault_run", 10),
+        ("physical_election_publish_run", 14),
+        ("physical_election_preserve_run", 22),
+        ("physical_read_current_run", 17),
+        ("physical_read_switch_run", 17),
+        ("physical_read_return_run", 18),
+        ("physical_read_expired_run", 16),
+        ("physical_prior_pin_run", 8),
+        ("physical_prior_records_run", 18),
+        ("physical_prior_missing_run", 16),
+        ("physical_read_unpublished_run", 16),
+        ("physical_read_stop_run", 17),
+        ("physical_read_retired_run", 21),
+        ("physical_read_retire_fault_run", 18),
+        ("physical_read_dead_run", 17),
+    ),
+    "handoff": (
+        ("round_trip_run", 29),
+        ("prepared_loss_run", 16),
+        ("competing_reserve_run", 16),
+        ("start_loss_run", 22),
+        ("uncertain_run", 19),
+        ("stopped_buffer_run", 20),
+        ("intent_only_run", 9),
+        ("broken_prepare_run", 8),
+        ("broken_reserved_run", 16),
+        ("prepared_rename_cut_run", 10),
+        ("confirmed_rename_cut_run", 17),
+        ("owner_loss_run", 22),
+        ("expiry_run", 19),
+        ("stale_receipt_run", 19),
+        ("offer_run", 12),
+        ("full_run", 7),
+        ("peer_ack_run", 7),
+        ("generation_run", 7),
+        ("spawn_peer_before_generation_run", 8),
+        ("spawn_peer_mode_run", 7),
+        ("untargeted_block_run", 6),
+        ("serial_run", 3),
+        ("reload_run", 15),
+        ("catalog_run", 9),
+        ("wrong_birth_run", 18),
+        ("wrong_pin_run", 18),
+        ("damaged_run", 18),
+        ("busy_lifetime_run", 20),
+        ("rows_run", 22),
+        ("bytes_run", 22),
+        ("route_run", 22),
+        ("level_run", 22),
+        ("grant_run", 22),
+        ("stamp_run", 22),
+        ("consent_run", 22),
+        ("physical_broken_prepare_run", 11),
+        ("physical_competitor_before_lock_run", 10),
+        ("physical_competitor_while_locked_run", 20),
+        ("physical_finish_before_stop_run", 38),
+        ("physical_independent_ticket_run", 8),
+        ("physical_serial_ceiling_run", 5),
+        ("physical_ack_queue_failure_run", 16),
+        ("physical_wait_escalation_run", 15),
+        ("physical_untargeted_ticket_run", 8),
+        ("physical_stale_offer_run", 6),
+        ("physical_expiry_pre_sync_regression_run", 12),
+        ("physical_serial_expiry_pre_sync_regression_run", 12),
+        ("physical_owner_pre_sync_run", 12),
+        ("physical_concurrent_broken_after_file_sync_run", 13),
+        ("physical_concurrent_broken_after_rename_run", 14),
+        ("physical_instance_broken_before_file_sync_run", 12),
+        ("physical_instance_broken_before_observation_run", 13),
+        ("physical_instance_broken_after_rename_run", 14),
+        ("physical_prepare_synced_after_observation_run", 14),
+        ("physical_prepare_loss_after_directory_sync_run", 14),
+        ("physical_prepare_loss_before_queue_run", 15),
+        ("physical_prepare_loss_queued_run", 16),
+        ("physical_prepare_loss_flushed_run", 17),
+        ("physical_prepare_socket_loss_run", 17),
+        ("physical_prepare_refused_receipt_run", 16),
+        ("physical_loss_after_prepare_receipt_run", 18),
+        ("physical_stopped_buffered_reserved_run", 25),
+        ("physical_failed_confirmed_run", 24),
+        ("physical_start_queue_failure_run", 24),
+        ("physical_start_socket_loss_run", 26),
+        ("physical_start_receipt_run", 25),
+        ("physical_notice_broken_run", 10),
+        ("physical_notice_synced_after_observation_run", 13),
+        ("physical_settlement_retirement_run", 17),
+    ),
+    "overlap": (
+        ("full_run", 11),
+        ("race_run", 5),
+        ("frozen_full_writer_run", 6),
+        ("frozen_selection_writer_run", 4),
+        ("abstract_101_policy_run", 16),
+        ("frozen_101_writer_run", 16),
+        ("cancel_run", 13),
+        ("precedence_run", 5),
+        ("invalid_projection_run", 17),
+        ("physical_slots_run", 3),
+        ("next_boundary_run", 7),
+        ("physical_109_prefix_run", 13),
+        ("equal_a_run", 4),
+        ("repeated_b_run", 5),
+        ("captured_b_run", 4),
+        ("fresh_b_after_refusal_run", 5),
+    ),
+    "approval": (
+        ("approved_recovery_run", 7),
+        ("lost_reply_run", 7),
+        ("negative_reply_run", 7),
+        ("preview_complete_run", 4),
+        ("clock_zero_run", 3),
+        ("ticket_window_run", 3),
+        ("monotonic_clock_run", 5),
+        ("expiry_minus_one_run", 6),
+        ("expiry_equal_run", 8),
+        ("expiry_plus_one_run", 5),
+        ("expired_fresh_run", 3),
+        ("expired_recovery_run", 3),
+        ("empty_recovery_desired_run", 3),
+        ("argv_binding_run", 4),
+        ("caller_binding_run", 4),
+        ("run_binding_run", 4),
+        ("nonce_binding_run", 4),
+        ("verified_binding_run", 4),
+        ("verb_binding_run", 4),
+        ("source_binding_run", 4),
+        ("transaction_binding_run", 4),
+        ("incompatible_run", 3),
+        ("rollback_pin_run", 3),
+        ("stale_root_run", 6),
+        ("stale_review_run", 4),
+        ("conflict_run", 3),
+        ("interrupted_run", 3),
+        ("fenced_run", 3),
+        ("aliased_run", 3),
+        ("foreign_run", 6),
+        ("physical_argv_binding_run", 5),
+        ("physical_competing_lease_run", 15),
+        ("physical_pre_attempt_regression_run", 7),
+        ("physical_reply_regression_run", 10),
+        ("physical_post_reply_regression_run", 10),
+        ("physical_snapshot_regression_run", 5),
+        ("physical_grant_regression_run", 6),
+        ("physical_expiry_after_reply_run", 9),
+        ("physical_recover_complete_run", 7),
+    ),
+    "custody": (
+        ("resume_unlink_run", 18),
+        ("missing_top_run", 96),
+        ("substituted_inode_run", 9),
+        ("substituted_stamp_run", 9),
+        ("wrong_sibling_run", 9),
+        ("absent_to_present_run", 9),
+        ("present_to_absent_run", 9),
+        ("pending_file_run", 6),
+        ("file_sync_run", 7),
+        ("rename_run", 8),
+        ("legacy_run", 9),
+        ("legacy_drift_run", 5),
+        ("codec_run", 6),
+        ("copy_run", 9),
+        ("stage_seal_run", 10),
+        ("metadata_run", 12),
+        ("physical_absent_to_present_run", 12),
+        ("physical_present_legacy_refusal_run", 3),
+        ("physical_legacy_v1_run", 6),
+        ("physical_record_bounds_run", 6),
+        ("physical_canonical_record_run", 4),
+        ("physical_zero_stamp_run", 3),
+        ("physical_inverse_before_receipt_run", 6),
+        ("physical_retirement_resume_run", 17),
+        ("physical_stage_placement_run", 5),
+    ),
+    "install": (
+        ("undo_run", 35),
+        ("resume_run", 34),
+        ("rollback_run", 18),
+        ("rollback_undo_run", 17),
+        ("single_upgrade_run", 21),
+        ("single_uninstall_run", 21),
+        ("incomplete_run", 19),
+        ("before_effect_run", 4),
+        ("before_sync_run", 9),
+        ("between_syncs_run", 10),
+        ("observation_fences_run", 20),
+        ("sequence_limit_run", 18),
+        ("sequence_exhausted_run", 2),
+    ),
+}
+
+
+_DIRECTED_VARS = {
+    "owner": ("last", "s"),
+    "handoff": ("dispatched", "history", "last", "s"),
+    "overlap": ("c", "frozen", "frozenAdmission", "fullSeen", "last", "lockedWriter", "raceSeen"),
+    "approval": ("dispatched", "last", "s"),
+    "custody": ("dispatched", "last", "s"),
+    "install": ("last", "s"),
+}
+
+
+def directed_cases(model: str) -> tuple[tuple[str, int], ...]:
+    require(type(model) is str and model in _DIRECTED, f"unknown Desk directed model: {model!r}")
+    return _DIRECTED[model]
+
+
+def exact_inventory(lane: Path, names: tuple[str, ...]) -> None:
+    require(lane.is_dir(), f"missing Desk inventory directory: {lane}")
+    evidence._canonical(lane)
+    expected = set(names)
+    found = {item.name for item in lane.iterdir()}
+    require(found == expected,
+            f"wrong Desk inventory at {lane}: missing {sorted(expected - found)}, "
+            f"unexpected {sorted(found - expected)}")
+
+
+def directed_command(binary: Path, lane: Path, model: str, inputs: tuple[evidence.Input, ...],
+                     mode: str) -> evidence.Command:
+    """Plan one positive directed lane using pins from an independent generation receipt."""
+    cases = directed_cases(model)
+    require(mode in ("none", "speed"), "invalid Odin mode")
+    evidence._canonical(binary)
+    names = tuple(f"{name}.itf.json" for name, _ in cases)
+    exact_inventory(lane, names)
+    require(type(inputs) is tuple and
+            all(type(item) is evidence.Input and isinstance(item.path, Path) for item in inputs),
+            "expected ordered Desk directed input pins")
+    missing = sorted({lane / name for name in names} - {item.path for item in inputs})
+    require(not missing, f"missing Desk directed input pins: {', '.join(map(str, missing))}")
+    require(tuple(item.path for item in inputs) == tuple(lane / name for name in names),
+            f"wrong ordered Desk directed input pins: {lane}")
+    limit = 16 * 1024 * 1024 if model == "custody" else sys.maxsize - 1
+    for item, (_, rows) in zip(inputs, cases, strict=True):
+        require(type(item.sha256) is str and re.fullmatch(r"[0-9a-f]{64}", item.sha256),
+                f"invalid Desk directed input pin: {item.path}")
+        entry, data = evidence._read(item.path, data=True, limit=limit)
+        require(entry["sha256"] == item.sha256, f"Desk directed bytes changed: {item.path}")
+        try:
+            evidence._trace(data, f"tests/deskproof/{model}.qnt", None, _DIRECTED_VARS[model], rows, rows)
+        except ValueError as error:
+            raise evidence.Rejected(f"{item.path}: {error}") from error
+    argv = (str(binary), model, *(str(item.path) for item in inputs))
+    return evidence.Command(f"{model}-directed", argv, ROOT, (), (binary, *inputs), 180,
+                            mode=mode, select=r".*", lines=(f"deskproof {model}: {len(cases)} traces passed",))
+
+
+def fixtures(lane, producer, cases):
+    require(producer == PRODUCER and type(cases) is tuple and cases == CASES,
+            "wrong saved handoff producer or ordered case list")
+    exact_inventory(lane, tuple(case.name for case in CASES))
+    inputs = []
+    for case, pin in zip(cases, PINS, strict=True):
+        path = lane / case.name
+        entry, data = evidence._read(path, data=True, limit=TRACE_LIMIT)
+        require(entry["sha256"] == pin, f"saved handoff bytes changed: {path}")
+        evidence._trace(data, MODEL, None, ("last", "s"), case.rows, case.rows)
+        inputs.append(evidence.Input(path, pin))
+    return tuple(inputs)
+
+
+def commands(binary: Path, lane: Path, producer: str, cases: tuple[Case, ...],
+             mode: str) -> tuple[evidence.Command, ...]:
+    inputs = fixtures(lane, producer, cases)
+    evidence._canonical(binary)
+    require(mode in ("none", "speed"), "invalid Odin mode")
+    plan = []
+    for item in inputs:
+        expected_exit = int(item.path.name == "serial-ceiling.itf.json")
+        if expected_exit:
+            lines = (
+                f"handoff trace={json.dumps(str(item.path), ensure_ascii=False)} {SERIAL_DIFFERENCE}",
+                f"deskproof handoff: failed trace 0 at {item.path}",
+            )
+        else:
+            lines = ("deskproof handoff: 1 traces passed",)
+        plan.append(evidence.Command(
+            item.path.name.removesuffix(".itf.json"), (str(binary), "handoff", str(item.path)),
+            ROOT, (), (binary, item), 60, mode=mode, exit=expected_exit, select=r".*", lines=lines,
+        ))
+    return tuple(plan)
+
+
+def replay_verdict(command, status, stdout, stderr):
+    expected = ("\n".join(command.lines) + "\n").encode()
+    streams = (b"", expected) if command.exit else (expected, b"")
+    require((status, stdout, stderr) == (command.exit, *streams),
+            f"unexpected Desk replay exit or streams: {command.label}")
+
+
+def control_verdict(name, differences, scratch, status, stdout, stderr):
+    native_tests.clean((f"handoff.{name}",), status, (stdout + b"\n" + stderr).decode("utf-8"))
+    require(not any(line.startswith(b"handoff trace=") for line in stdout.splitlines()),
+            f"unexpected handoff diagnostic on stdout: {name}")
+    observed = [line for line in stderr.decode("utf-8").splitlines() if line.startswith("handoff trace=")]
+    require(len(observed) == len(differences), f"wrong handoff diagnostic count: {name}")
+    quoted = json.dumps(f"{scratch}/desk-handoff.", ensure_ascii=False)
+    prefix = re.escape("handoff trace=" + quoted[:-1])
+    trace = prefix + r'[A-Za-z0-9]{6}/trace\.itf\.json" '
+    for line, difference in zip(observed, differences, strict=True):
+        require(re.fullmatch(trace + re.escape(difference), line) is not None,
+                f"wrong handoff diagnostic for {name}: {line}")
+
+
+def environment(scratch):
+    home = scratch / "home"
+    config, state, cache = home / ".config", home / ".local/state", home / ".cache"
+    for path in (home, home / ".local", config, state, cache):
+        path.mkdir(mode=0o700)
+    return dict(HOME=str(home), XDG_CONFIG_HOME=str(config), XDG_STATE_HOME=str(state),
+                XDG_CACHE_HOME=str(cache), TMPDIR=str(scratch), TMP=str(scratch), TEMP=str(scratch),
+                OTEL_SDK_DISABLED="true", NO_COLOR="1", LC_ALL="C")
+
+
+def foreground(argv, cwd, env, timeout, log):
+    log.mkdir(mode=0o700)
+    stdout, stderr = log / "stdout.log", log / "stderr.log"
+    record = dict(argv=argv, cwd=str(cwd), env=env, timeout=timeout,
+                  stdout=str(stdout), stderr=str(stderr), exit=None, state="launch-failed")
+    try:
+        with evidence._open_new(stdout) as out, evidence._open_new(stderr) as err:
+            with subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                                  stdout=out, stderr=err, process_group=0) as child:
+                record["state"] = "interrupted"
+                try:
+                    record["exit"] = child.wait(timeout=timeout)
+                    record["state"] = "exited"
+                except subprocess.TimeoutExpired:
+                    record["state"] = "timeout"
+                finally:
+                    if record["state"] != "exited":
+                        try:
+                            os.killpg(child.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        record["exit"] = child.wait()
+            evidence._sync(out)
+            evidence._sync(err)
+    finally:
+        evidence._write(log / "process.json", evidence._json(record))
+    require(record["state"] == "exited", f"no terminal verdict: {log}/process.json")
+    return (record["exit"], *(evidence._read(path, data=True, limit=LOG_LIMIT, empty=True)[1]
+                              for path in (stdout, stderr)))
+
+
+def file_mark(path):
+    try:
+        real = path.resolve(strict=True)
+        return (str(path), evidence._describe(real, limit=FILE_LIMIT, linked=True))
+    except FileNotFoundError as error:
+        raise evidence.Rejected(f"missing preflight input: {path}") from error
+
+
+def check_marks(marks, stage):
+    for path, expected in marks:
+        _, current = file_mark(Path(path))
+        require(current == expected, f"preflight input changed {stage}: {path}")
+
+
+def dependency_closure(graph, expected_sources, expected_loads):
+    document = evidence._decode(evidence._read(graph, data=True, limit=LOG_LIMIT)[1])
+    require(type(document) is dict, f"invalid dependency graph: {graph}")
+    paths = set()
+    for category, required in (("source_files", expected_sources), ("load_files", expected_loads)):
+        items = document.get(category)
+        require(type(items) is list and len(items) <= 10_000, f"invalid {category}: {graph}")
+        require(all(type(item) is str and "\0" not in item and Path(item).is_absolute()
+                    and ".." not in Path(item).parts for item in items), f"invalid dependency path: {graph}")
+        vector = tuple(Path(item) for item in items)
+        missing = sorted(set(required) - set(vector))
+        require(len(set(vector)) == len(vector) and not missing,
+                f"duplicate or missing {category}: {graph}: {', '.join(map(str, missing))}")
+        paths.update(vector)
+    return tuple(file_mark(path) for path in sorted(paths))
+
+
+def build(odin, package, binary, mode, scratch, output, source, loads=(), *, tests=False):
+    graph = output / f"{binary.name}.dependencies.json"
+    flags = ("-build-mode:test", native_tests.STATE_LOG, "-define:ODIN_TEST_THREADS=1",
+             "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true") if tests else ()
+    argv = (str(odin), "build", str(package), *flags, *VET, f"-o:{mode}",
+            f"-out:{binary}", "-export-dependencies:json", f"-export-dependencies-file:{graph}")
+    with tempfile.TemporaryDirectory(prefix="build.", dir=scratch) as work:
+        env = environment(Path(work))
+        env["PATH"] = os.pathsep.join((str(odin.parent), "/usr/bin", "/bin", "/usr/sbin", "/sbin"))
+        status, _, _ = foreground(argv, ROOT, env, 300, output / f"{binary.name}-build")
+        require(status == 0, f"build failed: {output}/{binary.name}-build/process.json")
+    evidence._canonical(binary)
+    require(os.access(binary, os.X_OK), f"build did not produce an executable: {binary}")
+    return dependency_closure(graph, source, loads) + (file_mark(graph), file_mark(binary))
+
+
+def preflight(odin, scratch, output, mode):
+    require(mode in ("none", "speed"), "invalid Odin mode")
+    originals = HANDOFF / "testdata"
+    inputs = fixtures(originals, PRODUCER, CASES)
+    entry, tests = REPLAY / "main_darwin.odin", HANDOFF / "replay_darwin_test.odin"
+    replay_source = HANDOFF / "replay_darwin.odin"
+    frozen = tuple(ROOT / name for name in FROZEN_LOADS)
+    helpers = tuple(ROOT / name for name in PYTHON_INPUTS)
+    fixed = (odin, ROOT / SQLITE, entry, tests, replay_source, ROOT / MODEL, *frozen,
+             *helpers, *(item.path for item in inputs))
+    before = tuple(file_mark(path) for path in fixed)
+    evidence._canonical(ROOT / SQLITE)
+    lane = output / "saved"
+    lane.mkdir(mode=0o700)
+    # snapshot() takes an empty destination, so give each input its own staging directory.
+    for item in inputs:
+        with tempfile.TemporaryDirectory(prefix="snapshot.", dir=output) as stage:
+            evidence.snapshot(item, Path(stage), max_bytes=TRACE_LIMIT)
+            (Path(stage) / item.path.name).rename(lane / item.path.name)
+
+    runner, test_runner = output / "deskproof", output / "handoff-tests"
+    closure = build(odin, REPLAY, runner, mode, scratch, output, (entry, replay_source))
+    check_marks(before, "during replay build")
+    plan = commands(runner, lane, PRODUCER, CASES, mode)
+    closure += tuple(file_mark(item.path) for item in fixtures(lane, PRODUCER, CASES))
+    test_closure = build(odin, HANDOFF, test_runner, mode, scratch, output, (tests, replay_source),
+                         (*frozen, *(item.path for item in inputs)), tests=True)
+    check_marks(before + closure, "during native test build")
+    sealed = before + closure + test_closure
+    evidence._write(output / "inputs.json", evidence._json(sealed))
+
+    def check_inputs():
+        check_marks(sealed, "during saved handoff preflight")
+        evidence._canonical(ROOT / SQLITE)
+        fixtures(originals, PRODUCER, CASES)
+        fixtures(lane, PRODUCER, CASES)
+
+    def invoke(label, argv, cwd, timeout, verdict):
+        check_inputs()
+        with tempfile.TemporaryDirectory(prefix="invoke.", dir=scratch) as work:
+            work = Path(work)
+            env = environment(work)
+            try:
+                result = foreground(argv, cwd, env, timeout, output / label)
+            finally:
+                check_inputs()
+            require(sorted(path.name for path in work.iterdir()) == ["home"],
+                    f"native scratch was not closed: {output}/{label}")
+            verdict(work, *result)
+
+    for command in plan:
+        invoke(command.label, command.argv, command.cwd, command.timeout,
+               lambda work, *result: replay_verdict(command, *result))
+    for name, differences in CONTROLS:
+        invoke(name, (str(test_runner), f"-tests:handoff.{name}"), ROOT, 60,
+               lambda work, *result: control_verdict(name, differences, work, *result))
+    check_inputs()
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("scope", choices=("saved-handoff",))
+    parser.add_argument("--odin", type=Path, required=True, help="resolved pinned Odin executable")
+    parser.add_argument("--scratch-parent", type=Path, required=True, help="resolved odin_paths.py output")
+    parser.add_argument("--output", type=Path, required=True, help="new directory under checkout .raven")
+    options = parser.parse_args(argv)
+    try:
+        require(sys.platform == "darwin", "saved handoff preflight requires Darwin")
+        evidence._canonical(options.odin)
+        require(os.access(options.odin, os.X_OK), "Odin executable is unavailable")
+        evidence._directory(options.scratch_parent)
+        output = options.output
+        evidence._canonical(output.parent)
+        require(output.is_absolute() and ".." not in output.parts
+                and (ROOT / ".raven") in output.parents and output.name not in ("", ".."),
+                "output must be a new directory under checkout .raven")
+        mode = check_modes.tool().removeprefix("-o:")
+        output.mkdir(mode=0o700)
+        with tempfile.TemporaryDirectory(prefix="run.", dir=options.scratch_parent) as scratch:
+            preflight(options.odin, Path(scratch), output, mode)
+        evidence._write(output / "preflight.json", evidence._json({
+            "scope": "saved-handoff", "mode": mode, "exit": 0,
+            "replays": [case.name for case in CASES], "controls": [name for name, _ in CONTROLS],
+        }))
+        print(f"Saved handoff preflight passed. Logs at {output}")
+    except (OSError, ValueError, native_tests.Rejected) as error:
+        print(f"Saved handoff preflight failed ({options.output}): {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
