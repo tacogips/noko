@@ -39,3 +39,24 @@ found no P0 or P1 within this scope. See the local `qpu130` log.
 
 Child adoption, frame transfer, controlled replay and the separate
 foreground rehearsal are still open. This result grants no delivery credit.
+
+## Offline transfer across both private edges
+
+At `c3c01a9dd`, checked registration, adoption, bounded write and read
+operate on owned pipes. On Darwin, both maximum frames (4808 and 5869
+bytes) passed with actual child processes. The eleven transfer tests also
+cover cancellation, an exhausted budget, short writes, a retained writer,
+wrong-child refusal and checked descriptor cleanup. The local `qxt132`
+log records these results. Independent review found no P0 or P1 in this
+offline increment.
+
+The earlier combined discovery at `c2ff74225` passed all 15 parent tests
+but failed to import the new transfer fixture. The only change since
+then was to bind the fixture's fifth saved function, `fcntl.fcntl`.
+Retain the parent results from `qjt132` and the seven codec tests from
+`idret104test` at `133160fb7`. All their implementation and fixture
+inputs remain unchanged since the respective runs.
+
+The consumer of the custody traces, callers, containment guarantee and
+paired physical rehearsal remain open. These unit observations cannot
+authorize the foreground route.
