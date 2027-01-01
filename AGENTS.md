@@ -97,6 +97,17 @@ Noko does not meet this yet. `docs/migration/raven-owner-plan.md` has the order 
 - Take the number and names of tests from the source, never from a fixed count.
 - The commit message of a repair has lines `Problem:`, `Cause:`, `Fix:` and
   `Checked:`, with numbers before and after and with what was not checked.
+- One whole test of a repository at a time on a machine. An agent never starts one
+  to prove its own change, and it leaves no process behind.
+- Before the whole test look for fault controls whose text the change removed. This
+  takes seconds, and the whole test would find them an hour later.
+- Take the number and names of tests from the source. Never write a fixed count
+  that every new test has to change.
+- Run the complete test of a joined branch before the next branch is joined.
+- A whole test reports failures while it runs. Do not call a running test clean
+  because its log shows none yet.
+- The commit message of a repair has lines `Problem:`, `Cause:`, `Fix:` and
+  `Checked:`, with numbers before and after and with what was not checked.
 
 ## Temporary files
 
