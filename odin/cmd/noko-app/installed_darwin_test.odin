@@ -8,6 +8,15 @@ import "core:testing"
 import px "core:sys/posix"
 import dd "../../desktopdelivery"
 
+// These imports are used only by the opt-in test bodies.
+@(private = "file")
+managed_install_test_imports :: proc() {
+	_ = fmt.ctprintf
+	_ = mem.nil_allocator
+	_ = testing.fail
+	_ = dd.digest_bytes
+}
+
 when #config(NOKO_MANAGED_LAUNCH_TESTS, false) {
 	@(test)
 	managed_install_reads_only_the_exact_bounded_stage_sidecar :: proc(t: ^testing.T) {
@@ -93,13 +102,14 @@ when #config(NOKO_MANAGED_LAUNCH_TESTS, false) {
 		testing.expect_value(t, generation_stat_id(st), original.id)
 		testing.expect(t, generation_lease(fd))
 	}
+}
 
-	managed_install_test_file :: proc(dir: px.FD, leaf: cstring, mode: u16, data: []u8) -> px.FD {
-		fd := px.openat(dir, leaf, {.CREAT, .EXCL, .RDWR, .NOFOLLOW, .CLOEXEC}, transmute(px.mode_t)mode)
-		if fd < 0 do return -1
-		if px.fchmod(fd, transmute(px.mode_t)mode) == .OK && managed_launch_test_write(fd, data) do return fd
-		_ = px.close(fd)
-		_ = px.unlinkat(dir, leaf, {})
-		return -1
-	}
+@(private = "file")
+managed_install_test_file :: proc(dir: px.FD, leaf: cstring, mode: u16, data: []u8) -> px.FD {
+	fd := px.openat(dir, leaf, {.CREAT, .EXCL, .RDWR, .NOFOLLOW, .CLOEXEC}, transmute(px.mode_t)mode)
+	if fd < 0 do return -1
+	if px.fchmod(fd, transmute(px.mode_t)mode) == .OK && managed_launch_test_write(fd, data) do return fd
+	_ = px.close(fd)
+	_ = px.unlinkat(dir, leaf, {})
+	return -1
 }

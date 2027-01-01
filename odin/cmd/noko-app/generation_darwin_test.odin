@@ -6,6 +6,12 @@ import "core:testing"
 import px "core:sys/posix"
 import dd "../../desktopdelivery"
 
+// Testing is used only by the opt-in test bodies.
+@(private = "file")
+managed_launch_test_imports :: proc() {
+	_ = testing.fail
+}
+
 when #config(NOKO_MANAGED_LAUNCH_TESTS, false) {
 	@(test)
 	managed_launch_decodes_exact_current_and_previous_frames :: proc(t: ^testing.T) {
@@ -122,63 +128,66 @@ when #config(NOKO_MANAGED_LAUNCH_TESTS, false) {
 		testing.expect(t, generation_process(i32(px.getpid())).birth > 0)
 		if resolved do testing.expect(t, generation_loose_spelling(&actual, &actual))
 	}
+}
 
-	// The fixture emits the wire order from launcher_session.Product._frame.
-	// Canonical state is produced by the public delivery encoder.
-	managed_launch_test_record :: proc(previous: bool) -> (Generation_Record, bool) {
-		state := dd.State{
-			root = {1, 12}, sequence = 9, current = {{0 = 1}, {0 = 2}},
-		}
-		if previous do state.previous = {{0 = 3}, {0 = 4}}
-		state_bytes, err := dd.encode_state(state, context.allocator)
-		if err != .None do return {}, false
-		defer delete(state_bytes)
-		record: Generation_Record
-		// Build the payload separately because the frame encoder copies it.
-		storage: [593]u8
-		out := storage[:446+len(state_bytes)]
-		out[0], out[16], out[32], out[48] = 1, 2, 3, 4
-		at := 64
-		for inode in ([?]u64{10, 11, 12, 13}) {
-			managed_launch_test_number(out, &at, 1, 8)
-			managed_launch_test_number(out, &at, inode, 8)
-		}
-		for value in ([?]u64{501, 100, 101}) {managed_launch_test_number(out, &at, value, 4)}
-		for value in ([?]u64{3_000_001, 4_000_002, 7_000_003}) {managed_launch_test_number(out, &at, value, 8)}
-		managed_launch_test_number(out, &at, u64(len(state_bytes)), 2)
-		copy(out[at:], state_bytes)
-		at += len(state_bytes)
-		for inode in ([?]u64{15, 16, 17}) {
-			managed_launch_test_number(out, &at, 1, 8)
-			managed_launch_test_number(out, &at, inode, 8)
-		}
-		for inode in ([?]u64{18, 19}) {
-			for value in ([?]u64{1, inode, 7}) {managed_launch_test_number(out, &at, value, 8)}
-			for value in ([?]u64{0o100755, 501, 20, 1, 0, 9}) {managed_launch_test_number(out, &at, value, 4)}
-			for value in ([?]u64{max(u64), 0, 1}) {
-				managed_launch_test_number(out, &at, value, 8)
-				managed_launch_test_number(out, &at, 99, 4)
-			}
-			out[at] = u8(inode)
-			at += 32
-		}
-		record.used = GENERATION_HEADER + len(out)
-		packed := at == len(out) && generation_pack_record(.Launch, out, record.bytes[:record.used])
-		return record, packed
+// The fixture emits the wire order from launcher_session.Product._frame.
+// Canonical state is produced by the public delivery encoder.
+@(private = "file")
+managed_launch_test_record :: proc(previous: bool) -> (Generation_Record, bool) {
+	state := dd.State{
+		root = {1, 12}, sequence = 9, current = {{0 = 1}, {0 = 2}},
 	}
+	if previous do state.previous = {{0 = 3}, {0 = 4}}
+	state_bytes, err := dd.encode_state(state, context.allocator)
+	if err != .None do return {}, false
+	defer delete(state_bytes)
+	record: Generation_Record
+	// Build the payload separately because the frame encoder copies it.
+	storage: [593]u8
+	out := storage[:446+len(state_bytes)]
+	out[0], out[16], out[32], out[48] = 1, 2, 3, 4
+	at := 64
+	for inode in ([?]u64{10, 11, 12, 13}) {
+		managed_launch_test_number(out, &at, 1, 8)
+		managed_launch_test_number(out, &at, inode, 8)
+	}
+	for value in ([?]u64{501, 100, 101}) {managed_launch_test_number(out, &at, value, 4)}
+	for value in ([?]u64{3_000_001, 4_000_002, 7_000_003}) {managed_launch_test_number(out, &at, value, 8)}
+	managed_launch_test_number(out, &at, u64(len(state_bytes)), 2)
+	copy(out[at:], state_bytes)
+	at += len(state_bytes)
+	for inode in ([?]u64{15, 16, 17}) {
+		managed_launch_test_number(out, &at, 1, 8)
+		managed_launch_test_number(out, &at, inode, 8)
+	}
+	for inode in ([?]u64{18, 19}) {
+		for value in ([?]u64{1, inode, 7}) {managed_launch_test_number(out, &at, value, 8)}
+		for value in ([?]u64{0o100755, 501, 20, 1, 0, 9}) {managed_launch_test_number(out, &at, value, 4)}
+		for value in ([?]u64{max(u64), 0, 1}) {
+			managed_launch_test_number(out, &at, value, 8)
+			managed_launch_test_number(out, &at, 99, 4)
+		}
+		out[at] = u8(inode)
+		at += 32
+	}
+	record.used = GENERATION_HEADER + len(out)
+	packed := at == len(out) && generation_pack_record(.Launch, out, record.bytes[:record.used])
+	return record, packed
+}
 
-	managed_launch_test_number :: proc(dst: []u8, at: ^int, value: u64, width: int) {
-		for i in 0..<width {dst[at^+i] = u8(value >> uint(8*(width-i-1)))}
-		at^ += width
-	}
+@(private = "file")
+managed_launch_test_number :: proc(dst: []u8, at: ^int, value: u64, width: int) {
+	for i in 0..<width {dst[at^+i] = u8(value >> uint(8*(width-i-1)))}
+	at^ += width
+}
 
-	managed_launch_test_write :: proc(fd: px.FD, bytes: []u8) -> bool {
-		for at := 0; at < len(bytes); {
-			n := int(px.write(fd, raw_data(bytes[at:]), uint(len(bytes[at:]))))
-			if n < 0 && px.errno() == .EINTR do continue
-			if n <= 0 || n > len(bytes)-at do return false
-			at += n
-		}
-		return true
+@(private)
+managed_launch_test_write :: proc(fd: px.FD, bytes: []u8) -> bool {
+	for at := 0; at < len(bytes); {
+		n := int(px.write(fd, raw_data(bytes[at:]), uint(len(bytes[at:]))))
+		if n < 0 && px.errno() == .EINTR do continue
+		if n <= 0 || n > len(bytes)-at do return false
+		at += n
 	}
+	return true
 }

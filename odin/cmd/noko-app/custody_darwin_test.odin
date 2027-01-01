@@ -14,6 +14,13 @@ import root "../../approot"
 import status "../../../vendor/emaki/odin/gekko/status_item"
 import window "../../../vendor/emaki/odin/gekko/window"
 
+// These imports are used only by the opt-in test bodies.
+@(private = "file")
+managed_custody_test_imports :: proc(_: mem.Allocator) {
+	_ = app.hub_create
+	_ = root.open
+}
+
 when #config(NOKO_MANAGED_LAUNCH_TESTS, false) {
 	@(test)
 	managed_app_refuses_before_opening_the_profile :: proc(t: ^testing.T) {
@@ -93,18 +100,6 @@ when #config(NOKO_MANAGED_LAUNCH_TESTS, false) {
 		}
 	}
 
-	@(private = "file")
-	Custody_Stop_Case :: enum {Stop, Launcher_Lost, Profile_Lost, Jobs_Fenced}
-
-	@(private = "file")
-	Custody_Desk :: struct {
-		t: ^testing.T,
-		host: ^Generation_Host,
-		pair: [2]px.FD,
-		cause: Custody_Stop_Case,
-		pumps, polls, detaches: int,
-	}
-
 	@(test)
 	managed_app_stops_offscreen_on_stop_loss_or_jobs_fence :: proc(t: ^testing.T) {
 		for cause in Custody_Stop_Case {
@@ -155,124 +150,136 @@ when #config(NOKO_MANAGED_LAUNCH_TESTS, false) {
 			testing.expect_value(t, view.lost, cause == .Launcher_Lost || cause == .Profile_Lost)
 		}
 	}
+}
 
-	@(private = "file")
-	custody_keep_running :: proc(data: rawptr) -> bool {
-		f := (^Custody_Desk)(data)
-		if !generation_receive_control(f.host, f.pair[0]) {generation_fence(f.host)}
-		return desktop_generation_continue(f.host, f.host.control)
-	}
+@(private = "file")
+Custody_Stop_Case :: enum {Stop, Launcher_Lost, Profile_Lost, Jobs_Fenced}
 
-	@(private = "file")
-	custody_desk :: proc(f: ^Custody_Desk) -> shell.Desk {
-		return {
-			user = f, config = {width = 800, height = 600},
-			attach = proc(rawptr, status.Spec) -> (status.Handle, bool) {return {}, true},
-			detach = proc(data: rawptr, _: status.Handle) {(^Custody_Desk)(data).detaches += 1},
-			poll = proc(data: rawptr, _: status.Handle) -> (u64, bool) {
-				(^Custody_Desk)(data).polls += 1
-				return 0, false
-			},
-			run = proc(data: rawptr, turn: proc(window.Resident_Event, rawptr) -> window.Resident_Request,
-				user: rawptr) -> window.Result {
-				f := (^Custody_Desk)(data)
-				testing.expect_value(f.t, turn({phase = .Idle}, user).action, window.Resident_Action.Quit)
-				_ = turn({phase = .Ended}, user)
-				return {}
-			},
-			pump = proc(data: rawptr, _: int) -> bool {
-				f := (^Custody_Desk)(data)
-				f.pumps += 1
-				switch f.cause {
-				case .Stop:
-					record: [91]u8
-					testing.expect(f.t, generation_pack_record(.Stop, f.host.binding[:], record[:]))
-					testing.expect(f.t, managed_launch_test_write(f.pair[1], record[:4]))
-				case .Launcher_Lost:
-					testing.expect(f.t, px.close(f.pair[1]) == .OK)
-					f.pair[1] = -1
-				case .Profile_Lost:
-					service.desktop_owner_stop(f.host.profile_owner)
-				case .Jobs_Fenced:
-					guard, session := generation_handle(f.host)
-					_, observed := custody_sample()
-					observed.status.receipt.sequence += 1
-					result := jobs.generation_preflight(guard, session, &observed)
-					testing.expect_value(f.t, result.decision, jobs.Generation_Decision.Refused)
-				}
-				return true
-			},
-		}
-	}
+@(private = "file")
+Custody_Desk :: struct {
+	t: ^testing.T,
+	host: ^Generation_Host,
+	pair: [2]px.FD,
+	cause: Custody_Stop_Case,
+	pumps, polls, detaches: int,
+}
 
-	@(private = "file")
-	custody_terminal_observation :: proc(_: ^Generation_Host, allow_stop: bool) -> (jobs.Generation_Observation, bool) {
-		_, observed := custody_sample()
-		return observed, allow_stop
-	}
+@(private = "file")
+custody_keep_running :: proc(data: rawptr) -> bool {
+	f := (^Custody_Desk)(data)
+	if !generation_receive_control(f.host, f.pair[0]) {generation_fence(f.host)}
+	return desktop_generation_continue(f.host, f.host.control)
+}
 
-	// Synthetic installed evidence for the real guard and terminal writer.
-	// The physical installer, parent and executable checks are exercised by
-	// the coordinator's separate OfflineRun acceptance.
-	@(private = "file")
-	custody_sample :: proc() -> (jobs.Generation_Handoff, jobs.Generation_Observation) {
-		handoff := jobs.Generation_Handoff{
-			owner = {{125, 4300}, {0 = 1}, {0 = 2}, u32(px.geteuid())},
-			session = {0 = 9}, issued = 100, deadline = 300,
-		}
-		p := &handoff.pin
-		p.roots = {{1, 10}, {1, 11}, {1, 12}, {1, 13}}
-		p.status = {
-			result = .Clean, cleanup_ok = true, sidecars_ok = true,
-			receipt = {root = p.roots.install, sequence = 1, current = {{0 = 1}, {0 = 2}}, transaction = {0 = 3}},
-			current = {file = {1, 14}, contents = {1, 15}, macos = {1, 16}, digest = {0 = 4}},
-		}
-		for &member, i in p.status.current.members {member = {kind = jobs.Generation_Member_Kind(i + 1), mode = 0o755}}
-		for i in ([?]int{1, 5, 7}) {
-			p.status.current.members[i].digest = {0 = u8(i)}
-			p.status.current.members[i].length = 20
-		}
-		p.status.current.members[1].mode, p.status.current.members[7].mode = 0o644, 0o644
-		p.app.file = {{1, 17}, {size = 20, mode = 0o100755, uid = handoff.owner.uid}}
-		p.cli.file = {{1, 18}, {size = 20, mode = 0o100755, uid = handoff.owner.uid}}
-		p.app.image.path_len = copy(p.app.image.path[:], "/private/managed/Noko.app/Contents/MacOS/noko-app")
-		p.cli.image.path_len = copy(p.cli.image.path[:], "/private/managed/Noko.app/Contents/MacOS/noko")
-		p.app.image.dev, p.app.image.ino, p.app.image.sha = 1, 17, {0 = 10}
-		p.cli.image.dev, p.cli.image.ino, p.cli.image.sha = 1, 18, {0 = 11}
-		p.status.current.members[4].length, p.status.current.members[4].digest = 20, p.app.image.sha
-		p.status.current.members[3].length, p.status.current.members[3].digest = 20, p.cli.image.sha
-		return handoff, {
-			status = p.status, app = p.app.image, cli = p.cli.image,
-			names = {
-				opened = p.roots, named = p.roots, tree = p.status.current.file,
-				contents = p.status.current.contents, macos = p.status.current.macos,
-				app_named = p.app.file, app_held = p.app.file, cli_named = p.cli.file, cli_held = p.cli.file,
-				owner = handoff.owner, lease_contended = true, channel_live = true,
-			},
-		}
+@(private = "file")
+custody_desk :: proc(f: ^Custody_Desk) -> shell.Desk {
+	return {
+		user = f, config = {width = 800, height = 600},
+		attach = proc(rawptr, status.Spec) -> (status.Handle, bool) {return {}, true},
+		detach = proc(data: rawptr, _: status.Handle) {(^Custody_Desk)(data).detaches += 1},
+		poll = proc(data: rawptr, _: status.Handle) -> (u64, bool) {
+			(^Custody_Desk)(data).polls += 1
+			return 0, false
+		},
+		run = proc(data: rawptr, turn: proc(window.Resident_Event, rawptr) -> window.Resident_Request,
+			user: rawptr) -> window.Result {
+			f := (^Custody_Desk)(data)
+			testing.expect_value(f.t, turn({phase = .Idle}, user).action, window.Resident_Action.Quit)
+			_ = turn({phase = .Ended}, user)
+			return {}
+		},
+		pump = proc(data: rawptr, _: int) -> bool {
+			f := (^Custody_Desk)(data)
+			f.pumps += 1
+			switch f.cause {
+			case .Stop:
+				record: [91]u8
+				testing.expect(f.t, generation_pack_record(.Stop, f.host.binding[:], record[:]))
+				testing.expect(f.t, managed_launch_test_write(f.pair[1], record[:4]))
+			case .Launcher_Lost:
+				testing.expect(f.t, px.close(f.pair[1]) == .OK)
+				f.pair[1] = -1
+			case .Profile_Lost:
+				service.desktop_owner_stop(f.host.profile_owner)
+			case .Jobs_Fenced:
+				guard, session := generation_handle(f.host)
+				_, observed := custody_sample()
+				observed.status.receipt.sequence += 1
+				result := jobs.generation_preflight(guard, session, &observed)
+				testing.expect_value(f.t, result.decision, jobs.Generation_Decision.Refused)
+			}
+			return true
+		},
 	}
+}
 
-	@(private = "file")
-	custody_guard :: proc(t: ^testing.T, host: ^Generation_Host, election: service.Desktop_Election) -> bool {
-		handoff, observed := custody_sample()
-		proof := jobs.Generation_Challenge{
-			entry = .Managed, handoff = true, exact_frame = true,
-			frame_session = handoff.session, reply_session = handoff.session,
-			frame_owner = handoff.owner, peer = handoff.owner,
-			frame_child = {126, 4400}, spawned = {126, 4400}, self = {126, 4400},
-			frame_issued = handoff.issued, frame_deadline = handoff.deadline, now = 110,
-			resolved_app = observed.app, names = observed.names, full = &observed,
-		}
-		accepted := jobs.generation_accept_handoff(&host.guard, &handoff, &observed, &proof)
-		if !testing.expect_value(t, accepted.decision, jobs.Generation_Decision.Accepted) do return false
-		host.acknowledged, host.control = true, .Live
-		if election == .Refused {return true}
-		elected := jobs.generation_election(&host.guard, handoff.session, &observed, election, {127, 4500})
-		if election == .Attached {return testing.expect_value(t, elected.decision, jobs.Generation_Decision.Attached)}
-		if !testing.expect_value(t, elected.decision, jobs.Generation_Decision.Accepted) do return false
-		selected := observed.cli
-		copy(selected.path[selected.path_len+1:], "app")
-		bound := jobs.generation_sibling(&host.guard, handoff.session, &observed, &selected, true)
-		return testing.expect_value(t, bound.decision, jobs.Generation_Decision.Accepted)
+@(private = "file")
+custody_terminal_observation :: proc(_: ^Generation_Host, allow_stop: bool) -> (jobs.Generation_Observation, bool) {
+	_, observed := custody_sample()
+	return observed, allow_stop
+}
+
+// Synthetic installed evidence for the real guard and terminal writer.
+// The physical installer, parent and executable checks are exercised by
+// the coordinator's separate OfflineRun acceptance.
+@(private = "file")
+custody_sample :: proc() -> (jobs.Generation_Handoff, jobs.Generation_Observation) {
+	handoff := jobs.Generation_Handoff{
+		owner = {{125, 4300}, {0 = 1}, {0 = 2}, u32(px.geteuid())},
+		session = {0 = 9}, issued = 100, deadline = 300,
 	}
+	p := &handoff.pin
+	p.roots = {{1, 10}, {1, 11}, {1, 12}, {1, 13}}
+	p.status = {
+		result = .Clean, cleanup_ok = true, sidecars_ok = true,
+		receipt = {root = p.roots.install, sequence = 1, current = {{0 = 1}, {0 = 2}}, transaction = {0 = 3}},
+		current = {file = {1, 14}, contents = {1, 15}, macos = {1, 16}, digest = {0 = 4}},
+	}
+	for &member, i in p.status.current.members {member = {kind = jobs.Generation_Member_Kind(i + 1), mode = 0o755}}
+	for i in ([?]int{1, 5, 7}) {
+		p.status.current.members[i].digest = {0 = u8(i)}
+		p.status.current.members[i].length = 20
+	}
+	p.status.current.members[1].mode, p.status.current.members[7].mode = 0o644, 0o644
+	p.app.file = {{1, 17}, {size = 20, mode = 0o100755, uid = handoff.owner.uid}}
+	p.cli.file = {{1, 18}, {size = 20, mode = 0o100755, uid = handoff.owner.uid}}
+	p.app.image.path_len = copy(p.app.image.path[:], "/private/managed/Noko.app/Contents/MacOS/noko-app")
+	p.cli.image.path_len = copy(p.cli.image.path[:], "/private/managed/Noko.app/Contents/MacOS/noko")
+	p.app.image.dev, p.app.image.ino, p.app.image.sha = 1, 17, {0 = 10}
+	p.cli.image.dev, p.cli.image.ino, p.cli.image.sha = 1, 18, {0 = 11}
+	p.status.current.members[4].length, p.status.current.members[4].digest = 20, p.app.image.sha
+	p.status.current.members[3].length, p.status.current.members[3].digest = 20, p.cli.image.sha
+	return handoff, {
+		status = p.status, app = p.app.image, cli = p.cli.image,
+		names = {
+			opened = p.roots, named = p.roots, tree = p.status.current.file,
+			contents = p.status.current.contents, macos = p.status.current.macos,
+			app_named = p.app.file, app_held = p.app.file, cli_named = p.cli.file, cli_held = p.cli.file,
+			owner = handoff.owner, lease_contended = true, channel_live = true,
+		},
+	}
+}
+
+@(private = "file")
+custody_guard :: proc(t: ^testing.T, host: ^Generation_Host, election: service.Desktop_Election) -> bool {
+	handoff, observed := custody_sample()
+	proof := jobs.Generation_Challenge{
+		entry = .Managed, handoff = true, exact_frame = true,
+		frame_session = handoff.session, reply_session = handoff.session,
+		frame_owner = handoff.owner, peer = handoff.owner,
+		frame_child = {126, 4400}, spawned = {126, 4400}, self = {126, 4400},
+		frame_issued = handoff.issued, frame_deadline = handoff.deadline, now = 110,
+		resolved_app = observed.app, names = observed.names, full = &observed,
+	}
+	accepted := jobs.generation_accept_handoff(&host.guard, &handoff, &observed, &proof)
+	if !testing.expect_value(t, accepted.decision, jobs.Generation_Decision.Accepted) do return false
+	host.acknowledged, host.control = true, .Live
+	if election == .Refused {return true}
+	elected := jobs.generation_election(&host.guard, handoff.session, &observed, election, {127, 4500})
+	if election == .Attached {return testing.expect_value(t, elected.decision, jobs.Generation_Decision.Attached)}
+	if !testing.expect_value(t, elected.decision, jobs.Generation_Decision.Accepted) do return false
+	selected := observed.cli
+	copy(selected.path[selected.path_len+1:], "app")
+	bound := jobs.generation_sibling(&host.guard, handoff.session, &observed, &selected, true)
+	return testing.expect_value(t, bound.decision, jobs.Generation_Decision.Accepted)
 }
