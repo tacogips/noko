@@ -997,6 +997,114 @@ def late_grant_denial(explicit=False):
     check(box.listing() == [row(2, ident, "completed"), row(1, None, "not_recorded")], result)
 
 
+def change_before_grant_reopen(box, source, race, args, grant):
+    ident = source["id"]
+    catalog = box.home / APP / "catalog"
+    authority = catalog / "config/catalog.authority"
+    database = catalog / "store/catalog.sqlite"
+    if race in ("root-replaced", "root-absent"):
+        moved = catalog.rename(box.base / "old-catalog")
+        if race == "root-replaced":
+            box.register(source)
+            for name in ("config", "store"):
+                check(not (catalog / name).samefile(moved / name), race, name)
+        else:
+            check(not os.path.lexists(catalog), race)
+    elif race in ("reservation-replaced", "database-replaced"):
+        leaf = authority if race == "reservation-replaced" else database
+        copy = box.base / "same-bytes"
+        shutil.copyfile(leaf, copy)
+        copy.chmod(0o600)
+        check(not copy.samefile(leaf) and copy.read_bytes() == leaf.read_bytes(), race)
+        copy.replace(leaf)
+        if race == "reservation-replaced":
+            # A fresh owner accepts the same binding bytes at the new inode.
+            box.ok("workflow", "show", ident, "--scope", "user")
+    elif race == "owner-absent":
+        for leaf in (authority, database):
+            leaf.rename(box.base / leaf.name)
+            check(not os.path.lexists(leaf), race, leaf)
+    elif race == "head-replaced":
+        updated = dict(source, nodes=[dict(source["nodes"][0], text="changed"), *source["nodes"][1:]])
+        box.write("updated.json", document(updated))
+        result = json.loads(box.ok("workflow", "update", ident, "updated.json", "--output", "json"))
+        check(result["id"] == ident and result["revision"] == 2 and result["active"] is True, race, result)
+    elif race == "head-deactivated":
+        result = json.loads(box.ok("workflow", "deactivate", ident, "--output", "json"))
+        check(result["id"] == ident and result["revision"] == 1 and result["active"] is False, race, result)
+    elif race == "head-deleted":
+        result = json.loads(box.ok("workflow", "delete", ident, "--output", "json"))
+        check(result == {"deleted": True, "id": ident, "workflow_id": ident}, race, result)
+    else:
+        check(race == "package-collision", race)
+        fixture = box.base / "multi"
+        several(fixture, (ident, "other"))
+        box.ok("package", "install", str(fixture))
+        box.exits(1, b"noko: run: ambiguous visible workflow ID\n", *args, *grant)
+
+
+def grant_reopen_races(explicit=False):
+    source = static_after_agent() if explicit else AGENT
+    ident = source["id"]
+    args = ["workflow", "run", ident, "--output=json"] if explicit else ["run", ident]
+    for race, diagnostic in (
+            ("root-replaced", b"Conflict\n"),
+            ("root-absent", b"Conflict\n"),
+            ("reservation-replaced", b"Conflict\n"),
+            ("database-replaced", b"Corrupt\n"),
+            ("owner-absent", b"Missing\n"),
+            ("head-replaced", b"Conflict\n"),
+            ("head-deactivated", b"Inactive\n"),
+            ("head-deleted", b"Missing\n"),
+            ("package-collision", b"noko: workflow run: conflict\n")):
+        box = Box("n-grant-reopen-" + race)
+        box.register(source)
+        agent = Agent(box)
+        catalog = box.home / APP / "catalog"
+        pin = catalog / "store/0001"
+        runs = box.home / RUNS
+        check(not os.path.lexists(pin) and not os.path.lexists(runs), race, "fixture already selected")
+        child = box.spawn([*args, *agent.grant, "--model", MODEL],
+                          binary=DRIVER, RH_PAUSE_POINT="named_grant_reopen")
+        try:
+            wait_stopped(child)
+            check(not os.path.lexists(pin) and not os.path.lexists(runs) and agent.starts() == [],
+                  race, "first grant check selected or started")
+            for lock in ("config/catalog.authority.lock", "store/catalog.lock"):
+                with (catalog / lock).open("rb") as fd:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            change_before_grant_reopen(box, source, race, args, agent.grant)
+            # Deactivation and deletion take the exclusive ordinal fence themselves.
+            pin_before = pin.lstat() if race in ("head-deactivated", "head-deleted") else None
+            check(pin_before is not None or not os.path.lexists(pin), race, "unexpected fixture pin")
+            check(not os.path.lexists(runs) and box.listing() == [] and agent.starts() == [],
+                  race, "competing change reserved or started a run")
+            before = tree(box.base)
+            child.send_signal(signal.SIGCONT)
+            out, err = child.communicate(timeout=TIMEOUT)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+            child.stdout.close()
+            child.stderr.close()
+
+        if race == "package-collision":
+            # The grant reopen checks the user head. Durable selection checks visibility again.
+            diagnostic = (box.started(1, ident) + model_line(1, MODEL) + diagnostic
+                          + b"noko: run 1 was not recorded; no step was started\n")
+        check((child.returncode, out, err) == (1, b"", diagnostic), race, explicit, child.returncode, out, err)
+        check(agent.starts() == [], race, "refusal launched the fixture")
+        if race == "package-collision":
+            check(pin.is_file() and box.runs() == ["1"] and not journal(box, 1).exists(), race, box.runs())
+            check(box.listing() == [row(1, None, "not_recorded")], race, box.listing())
+        else:
+            check(not os.path.lexists(runs) and box.listing() == [], race, "refusal reserved a number")
+            check(tree(box.base) == before, race, "reopen refusal changed the private tree")
+            if pin_before is not None:
+                check(os.path.samestat(pin_before, pin.lstat()), race, "reopen replaced the mutation's fence")
+
+
 def case_n():
     """Agents need a grant; the configured or typed model is named once."""
     box = Box("n")
@@ -1034,8 +1142,11 @@ def case_n():
     print("ok case N ordinary user and package grant preflight", flush=True)
     late_grant_denial()
     print("ok case N driver late grant denial", flush=True)
+    grant_reopen_races()
     named_json_agent()
     late_grant_denial(explicit=True)
+    grant_reopen_races(explicit=True)
+    print("ok case N driver grant reopen races", flush=True)
     named_json_limited_fds()
 
 

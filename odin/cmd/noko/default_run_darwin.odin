@@ -221,6 +221,7 @@ named_user_preflight :: proc(state: ^Named_Preflight_Catalog, caller: catalog.Ca
 	if !runhost.catalog_grant_preflight(preview) {return named_failure(1, "denied")}
 	if !check.reply_ok {return named_failure(1, "result unavailable")}
 
+	catalog_run_pause(CATALOG_RUN_NAMED_GRANT_REOPEN)
 	state.owner, err = visible_catalog_open(state.access, RUN_PREFIX)
 	if err != .None {return 1 if state.access.fallback && err == .Busy else catalog_exit(err)}
 	state.owner_open = true
