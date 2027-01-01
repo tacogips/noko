@@ -223,22 +223,24 @@ def _write_record(path, report, expected_directory):
     return Input(path, pin)
 
 
-def compare_corpora(run: Path, plan: Inventory, mode: str, profile: Input, *, current: dict) -> Input:
+def compare_corpora(run: Path, plan: Inventory, mode: str, profile: Input, *, current: dict,
+                    held_original: Path | None = None) -> Input:
     """Compare private held and current files and create one exclusive mode record.
 
     The caller supplies the reviewed inventory, independently pinned profile,
     and authenticated Dispatch producer records by label. The owner keeps
     custody and revalidates receipts and inputs around use and at closure.
+    With the archive root, a file-level failure keeps both original paths.
     """
     try:
-        return _compare(run, plan, mode, profile, current)
+        return _compare(run, plan, mode, profile, current, held_original)
     except Rejected:
         raise
     except (OSError, ValueError, TypeError, KeyError, RecursionError) as error:
         raise Rejected(f"corpus comparison rejected: {error}") from error
 
 
-def _compare(run, plan, mode, profile, current):
+def _compare(run, plan, mode, profile, current, held_original):
     _require(isinstance(run, Path) and type(plan) is Inventory, "expected a run path and ordered inventory")
     _require(type(mode) is str and mode in check_modes.select(("none", "speed")), "invalid comparison mode")
     _require(type(profile) is Input and isinstance(profile.path, Path), "expected a pinned comparison profile")
@@ -290,11 +292,24 @@ def _compare(run, plan, mode, profile, current):
     for lane in schema.LANES:
         for position, (entry, (pin, original)) in enumerate(zip(getattr(plan, lane), pins[lane], strict=True)):
             name = entry.case.name
-            result, difference = _pair(entry, f"{lane}/{name}", pin, original, held_root / lane / name,
-                                       reviewed["lanes"][lane], lane, position, capture)
+            held_path = held_root / lane / name
+            archive_path = (held_path if held_original is None else
+                            held_original / ("sim" if lane == "random" else lane) / name)
+            try:
+                result, difference = _pair(entry, f"{lane}/{name}", pin, original, held_path,
+                                           reviewed["lanes"][lane], lane, position, capture)
+            except (OSError, ValueError, TypeError, KeyError, RecursionError) as error:
+                if held_original is not None:
+                    failure = dict(report, equal=False, failure=str(error), lane=lane, position=position,
+                                   file=name, heldOriginal=str(archive_path), currentOriginal=original["path"])
+                    _write_record(mode_root / "corpus-comparison.json", failure, before[mode_root])
+                raise
             report["files"].append(result)
             if difference is not None:
                 report["firstDifference"] = {"lane": lane, "position": position, "file": name, **difference}
+                if held_original is not None:
+                    report["firstDifference"].update(heldOriginal=str(archive_path),
+                                                     currentOriginal=original["path"])
                 break
         if report["firstDifference"] is not None:
             break

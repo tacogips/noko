@@ -18,6 +18,7 @@ import proof_dispatch as dispatch
 from derive_inventory import HEX, PINS, canonical, decode, digest, model_runs, origin, reconstruct
 from held import Archive, custody, identity, read, recheck, sync_directory
 import probes
+import alias_capture
 
 
 LOG_LIMIT = 16 * 1024 * 1024
@@ -76,11 +77,14 @@ def check_plan(run: Path, plan: Plan):
             replays.extend(commands(directory / "desktop-image-replay", directory / "snapshots" / lane,
                                     label, cases, mode))
         replays.extend(live_commands(run, frozen, mode))
-    prefixes = tuple(f"{mode}-{label}-" for mode in modes for label in (*HELD, *LIVE))
-    observed = tuple(command for command in plan.commands
-                     if command.products or command.label.startswith(prefixes))
+    observed = tuple(command for command in plan.commands if _corpus_command(command, modes))
     _require(observed == tuple(replays), "wrong ordered replay plan")
     return modes
+
+
+def _corpus_command(command, modes):
+    prefixes = tuple(f"{mode}-{label}-" for mode in modes for label in (*HELD, *LIVE))
+    return bool(command.products) or command.label.startswith(prefixes)
 
 
 def prepare_mode(run: Path, mode: str, mutations_root: Path, fixture: bytes) -> Path:
@@ -120,6 +124,8 @@ class OrderedDispatch(dispatch.Dispatch):
         labels = tuple(command.label for command in plan.commands)
         for label in labels:
             self._order.append(("commands", label))
+        self._alias_mode = modes[0]
+        self._alias_record = None
         self._mutation_starts = {}
         previous_end = 0
         for mutation in plan.mutations:
@@ -133,6 +139,11 @@ class OrderedDispatch(dispatch.Dispatch):
             self._mutation_starts[mutation.label] = phases[0]
             end = self._order.index(("commands", phases[-1]))
             self._order.insert(end + 1, ("mutations", mutation.label))
+        if any(_corpus_command(command, modes) for command in plan.commands):
+            first_replay = next(command.label for command in plan.commands
+                                if _corpus_command(command, modes)
+                                or command.argv[0] == str(run / command.mode / "desktop-image-replay"))
+            self._order.insert(self._order.index(("commands", first_replay)), ("aliases", "aliases"))
 
         super().__init__(run / "current", checkout=ROOT, owner="verify:desktop-image-replay",
                          revision=revision, inputs=inputs, producers=plan.producers,
@@ -157,7 +168,8 @@ class OrderedDispatch(dispatch.Dispatch):
             self._expect(phase, label)
             yield
             ordinal = len(self._entries)
-            entry = {"ordinal": ordinal, "phase": phase, "record": self._done[phase][label]}
+            record = self._alias_record if phase == "aliases" else self._done[phase][label]
+            entry = {"ordinal": ordinal, "phase": phase, "record": record}
             descriptor = dispatch._write(self._journal / f"{ordinal}.json", dispatch._json(entry))
             self._entries.append(descriptor)
         except BaseException:
@@ -176,6 +188,19 @@ class OrderedDispatch(dispatch.Dispatch):
         with self._record("commands", label):
             super().invoke(label)
             self._check_invocation(self._commands[label], self._done["commands"][label])
+
+    def capture_aliases(self, *, archive, profile, raven, sources, historical, historical_root,
+                        interpreter, script):
+        """Compare the first mode and run both aliases at the ordered boundary."""
+        with self._record("aliases", "aliases"):
+            self._current()
+            current = {label: self._done["producers"][label] for label in LIVE}
+            self._alias_record = alias_capture.capture(
+                self.directory.parent, self._alias_mode, archive, profile, revision=self.revision,
+                raven=raven, sources=sources, historical=historical, historical_root=historical_root,
+                interpreter=interpreter, script=script, current=current, foreground=foreground)
+            self._current()
+        return self._alias_record.copy()
 
     def _check_invocation(self, command, record):
         expected = {"label": command.label, "argv": command.argv, "cwd": str(command.cwd),
@@ -235,7 +260,10 @@ class OrderedDispatch(dispatch.Dispatch):
                      f"wrong manifest order: {phase}")
             records[phase] = dict(zip(planned, manifest[phase], strict=True))
         for i, ((phase, label), descriptor) in enumerate(zip(self._order, self._entries, strict=True)):
-            expected = {"ordinal": i, "phase": phase, "record": records[phase][label]}
+            record = self._alias_record if phase == "aliases" else records[phase][label]
+            if phase == "aliases":
+                alias_capture.revalidate(record)
+            expected = {"ordinal": i, "phase": phase, "record": record}
             _require(dispatch._intact(descriptor, private=True, data=True) == dispatch._json(expected),
                      f"journal differs from manifest at {i}: {label}")
 
