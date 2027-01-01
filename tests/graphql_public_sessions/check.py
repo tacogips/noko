@@ -60,7 +60,8 @@ TESTS = {
     "odin/cmd/noko": ("main", "web_sessions_", [
         "web_sessions_filters_by_the_legacy_grammar_before_any_read",
         "web_sessions_project_the_confirmed_snapshot_and_progress", "web_sessions_roll_up_children_in_one_slot",
-        "web_sessions_keep_health_refusal_and_list_bounds"]),
+        "web_sessions_keep_health_refusal_and_list_bounds",
+        "web_sessions_descendant_wire_policy"]),
 }
 
 
