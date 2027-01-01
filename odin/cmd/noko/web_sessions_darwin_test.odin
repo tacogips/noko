@@ -519,7 +519,7 @@ descendant_success :: proc(
 	arena: virtual.Arena
 	if !testing.expect(t, virtual.arena_init_growing(&arena) == nil, loc = loc) { return }
 	defer virtual.arena_destroy(&arena)
-	value, err := json.parse(transmute([]u8)reply, .JSON, true, virtual.arena_allocator(&arena))
+	value, err := descendant_parse_reply(reply, f.edges, fields, virtual.arena_allocator(&arena))
 	if !testing.expect(t, err == .None, "invalid JSON reply", loc = loc) { return }
 	envelope, is_object := value.(json.Object)
 	if !testing.expect(t, is_object && len(envelope) == 1, "expected data only", loc = loc) { return }
@@ -853,4 +853,89 @@ web_sessions_descendant_wire_policy :: proc(t: ^testing.T) {
 	descendant_success(t, reopened, &other, &other_fixture, DESCENDANT_QUERY, 1,
 		{{.Session, 10}, {.Tree, 10}}, {{"sessionProgress", .Tree, 10}})
 	descendant_success(t, a, &cfg, &f, DESCENDANT_QUERY, 1, {{.Session, 10}, {.Tree, 10}}, {{"sessionProgress", .Tree, 10}})
+}
+
+// Parsed values live in the caller's arena. Reply and fields are borrowed for this call.
+@(private = "file")
+descendant_parse_reply :: proc(reply: string, edges: int, fields: []Descendant_Field, a: mem.Allocator) -> (json.Value, json.Error) {
+	for b in transmute([]u8)reply {
+		if b == 0 { return nil, .Unexpected_Token }
+	}
+	value, err := json.parse(reply, .JSON, true, a)
+	if err != .Max_Depth_Exceeded || edges != 64 || len(fields) != 1 || fields[0].kind != .Tree ||
+	   len(reply) == 0 || len(reply) > 45532 {
+		return value, err
+	}
+
+	// The bracket subsequence identifies one matched pair even when keys are reordered.
+	tok := json.make_tokenizer(reply, .JSON, true)
+	opens, closes := 0, 0
+	lo, hi := -1, -1
+	for count in 0 ..= len(reply) {
+		previous := tok.offset
+		token, token_err := json.get_token(&tok)
+		if token.kind == .EOF {
+			if token_err != .EOF || token.offset != len(reply) || tok.offset != len(reply) {
+				return nil, .Unexpected_Token
+			}
+			break
+		}
+		if token_err != .None { return nil, token_err }
+		if token.kind == .Invalid || count == len(reply) || tok.offset <= previous || tok.offset > len(reply) {
+			return nil, .Unexpected_Token
+		}
+		#partial switch token.kind {
+		case .Open_Bracket:
+			if opens == 65 || closes != 0 { return nil, .Unexpected_Token }
+			opens += 1
+			if opens == 33 { lo = token.offset }
+		case .Close_Bracket:
+			if opens != 65 || closes == 65 { return nil, .Unexpected_Token }
+			closes += 1
+			if closes == 33 { hi = token.offset }
+		}
+	}
+	if opens != 65 || closes != 65 || lo < 0 || lo >= hi || hi >= len(reply) ||
+	   reply[lo] != '[' || reply[hi] != ']' {
+		return nil, .Unexpected_Token
+	}
+
+	inner, inner_err := json.parse(reply[lo:hi+1], .JSON, true, a)
+	if inner_err != .None { return nil, inner_err }
+	inner_storage: uintptr
+	{
+		items, is_array := inner.(json.Array)
+		if !is_array || len(items) != 1 { return nil, .Unexpected_Token }
+		inner_storage = uintptr(raw_data(items[:]))
+	}
+	outer_text, alloc_err := strings.concatenate({reply[:lo+1], reply[hi:]}, a)
+	if alloc_err != nil {
+		return nil, .Out_Of_Memory if alloc_err == .Out_Of_Memory else .Invalid_Allocator
+	}
+	outer, outer_err := json.parse(outer_text, .JSON, true, a)
+	if outer_err != .None { return nil, outer_err }
+
+	envelope, is_object := outer.(json.Object)
+	if !is_object { return nil, .Unexpected_Token }
+	data, has_data := envelope["data"].(json.Object)
+	if !has_data { return nil, .Unexpected_Token }
+	wrapper, has_result := data[fields[0].key].(json.Object)
+	if !has_result { return nil, .Unexpected_Token }
+	for _ in 0 ..< 32 {
+		children, is_array := wrapper["children"].(json.Array)
+		if !is_array || len(children) != 1 { return nil, .Unexpected_Token }
+		child, is_wrapper := children[0].(json.Object)
+		if !is_wrapper { return nil, .Unexpected_Token }
+		wrapper = child
+	}
+	// This path consumes all 33 outer arrays, including the retained pair here.
+	empty, is_array := wrapper["children"].(json.Array)
+	if !is_array || len(empty) != 0 { return nil, .Unexpected_Token }
+	wrapper["children"] = inner
+	inner = nil
+	restored, is_restored := wrapper["children"].(json.Array)
+	if !is_restored || len(restored) != 1 || uintptr(raw_data(restored[:])) != inner_storage {
+		return nil, .Unexpected_Token
+	}
+	return outer, .None
 }
