@@ -645,13 +645,13 @@ private theorem savedRawPiecesCanonical (op : ReadOp) (r : R) :
     · have digits : CanonicalUtf8 (decimal r.size.toNat) := decimalCanonical _ (by omega)
       have followed := canonicalAppend digits comma
       by_cases cursor : r.cursor = [] <;>
-        simp [savedFrame, pageFrame, listing, positive, cursor, List.forall_mem_cons,
+        simp [savedFrame, pageFrame, listing, positive, cursor,
           rawPieceCanonical, opening, closing, comma, digits, followed]
     · by_cases cursor : r.cursor = [] <;>
-        simp [savedFrame, pageFrame, listing, positive, cursor, List.forall_mem_cons,
+        simp [savedFrame, pageFrame, listing, positive, cursor,
           rawPieceCanonical, opening, closing, comma]
   all_goals
-    simp [savedFrame, listing, List.forall_mem_cons, rawPieceCanonical, opening, closing]
+    simp [savedFrame, listing, rawPieceCanonical, opening, closing]
 
 private theorem canonicalFrame (t : Ranges) (pieces : List FramePiece)
     (raw : ∀ p ∈ pieces, rawPieceCanonical p)
@@ -703,6 +703,10 @@ private theorem savedObjectStart {u : Inputs V} {v : View V}
   rw [bytes]
   exact savedFrameCanonical t op r.tail facts
 
+-- Reduce the bind emitted by do notation once its reader has succeeded.
+private theorem readerJoinBindSuccess {α β : Type} (value : α) (f : α → Step β) :
+    (Step.success value >>= f) = f value := rfl
+
 -- One member consumes its key and colon, the child's complete source span,
 -- then the closing delimiter. The remaining cursor belongs to the close.
 theorem wireLastMember (fuel level nodes : Nat) (keys : List Bytes)
@@ -715,7 +719,7 @@ theorem wireLastMember (fuel level nodes : Nat) (keys : List Bytes)
     wireMembers (fuel + 1) level nodes keys current =
       .success (⟨child.nodes, child.peak, ⟨level, key, keys.length + 1⟩ :: child.events⟩,
         close.after) := by
-  simp [wireMembers, stepMonad, Step.bind, readKey, readColon, isColon, readFirst,
+  simp [wireMembers, readerJoinBindSuccess, readKey, readColon, isColon, readFirst,
     readChild, readClose, isClose]
 
 -- After a comma the loop keeps the parent's keys and the child's node total.
@@ -732,7 +736,7 @@ theorem wireMoreMembers (fuel level nodes : Nat) (keys : List Bytes)
     wireMembers (fuel + 1) level nodes keys current =
       .success (⟨tail.nodes, max child.peak tail.peak,
         ⟨level, key, keys.length + 1⟩ :: (child.events ++ tail.events)⟩, after) := by
-  simp [wireMembers, stepMonad, Step.bind, readKey, readColon, isColon, readFirst,
+  simp [wireMembers, readerJoinBindSuccess, readKey, readColon, isColon, readFirst,
     readChild, readComma, isComma, readFollowing, readTail]
 
 -- Core already holds the close as the child's lookahead. The body returns
@@ -747,7 +751,7 @@ theorem coreLastMember (fuel level : Nat) (entries : List (Bytes × J)) (afterCo
     coreMembers (fuel + 1) level entries afterComma current =
       .success (entries ++ [(key, value)], child.peak,
         ⟨level, key, entries.length + 1⟩ :: child.events, close, false) := by
-  simp [coreMembers, stepMonad, Step.bind, isKey, readKey, readColon, isColon, readFirst,
+  simp [coreMembers, readerJoinBindSuccess, isKey, readKey, readColon, isColon, readFirst,
     readChild, isClose, coreInsert, fresh]
 
 theorem coreMoreMembers (fuel level : Nat) (entries tail : List (Bytes × J))
@@ -764,7 +768,7 @@ theorem coreMoreMembers (fuel level : Nat) (entries tail : List (Bytes × J))
     coreMembers (fuel + 1) level entries afterComma current =
       .success (tail, max child.peak peak,
         ⟨level, key, entries.length + 1⟩ :: (child.events ++ events), close, trailingComma) := by
-  simp [coreMembers, stepMonad, Step.bind, isKey, readKey, readColon, isColon, readFirst,
+  simp [coreMembers, readerJoinBindSuccess, isKey, readKey, readColon, isColon, readFirst,
     readChild, isComma, coreInsert, fresh, readFollowing, readTail]
 
 theorem wireNonemptyObject (fuel depth nodes a : Nat) (z : Bytes)
@@ -775,8 +779,8 @@ theorem wireNonemptyObject (fuel depth nodes a : Nat) (z : Bytes)
     (body : wireMembers fuel (depth + 1) (nodes + 1) [] firstKey = .success (walk, after)) :
     wireValue (fuel + 1) depth nodes (tokenLook ⟨.openBrace, [123], a⟩ z) =
       .success (walk, after) := by
-  simp [wireValue, wireToken, tokenLook, Tok.stop, stepMonad, Step.bind, nodeRoom, depthRoom,
-    readKey, notClose, body]
+  simp [wireValue, wireToken, tokenLook, Tok.stop, readerJoinBindSuccess, nodeRoom,
+    depthRoom, readKey, notClose, body]
 
 theorem coreObject (fuel depth a : Nat) (z : Bytes) (firstKey close following : Look)
     (entries : List (Bytes × J)) (peak : Nat) (events : List EntryEvent) (depthRoom : depth < 128)
@@ -787,8 +791,10 @@ theorem coreObject (fuel depth a : Nat) (z : Bytes) (firstKey close following : 
     coreValue (fuel + 1) depth (tokenLook ⟨.openBrace, [123], a⟩ z) =
       .success (.obj entries, ⟨depth, peak, events⟩, following) := by
   have within : ¬ depth + 1 > 128 := by omega
-  simp [coreValue, tokenLook, Tok.stop, stepMonad, Step.bind, readKey, within, body,
-    coreClose, isClose, advance]
+  have readFollowing : coreClose close false = .success following := by
+    simpa [coreClose, isClose] using advance
+  simp [coreValue, tokenLook, Tok.stop, readerJoinBindSuccess, readKey, within, body,
+    readFollowing]
 
 -- The prefix uses the same witnesses as the accepted occurrence and
 -- decimal theorems. Both passes obtain the opening brace at byte zero.
@@ -831,7 +837,7 @@ theorem parseFinishFromWalks (b : Bytes) (limit : Nat) (first : Look)
     wireObject limit b = .success (.obj entries) := by
   have pf : preflight limit b = .success (walk, ⟨.eof, [], b.length⟩) := by
     rw [wireGuardPass b limit canonical starts bound]
-    simp [stepMonad, Step.bind, begin, wire, (nextEnd b.length []).1, tokenLook]
+    simp [readerJoinBindSuccess, begin, wire, (nextEnd b.length []).1, tokenLook]
   have start : tokenizerStart b = ⟨0, b⟩ := by
     cases b with
     | nil => cases starts
@@ -840,8 +846,11 @@ theorem parseFinishFromWalks (b : Bytes) (limit : Nat) (first : Look)
       subst head
       rfl
   have suffix : b.drop b.length = [] := by simp
+  have endOfCore : coreAtEnd b (tokenLook ⟨.eof, [], b.length⟩ [] (some .eof)) = true := by
+    change (decide (K.eof = K.eof) && (b.drop b.length).all (· == 0)) = true
+    rw [suffix]
   have pc : parseCore b = .success (.obj entries, core, ⟨.eof, [], b.length⟩) := by
-    simp [parseCore, stepMonad, Step.bind, start, begin, parsed, coreAtEnd, tokenLook, suffix]
-  exact ⟨pf, pc, by simp [wireObject, stepMonad, Step.bind, pf, pc]⟩
+    simp [parseCore, readerJoinBindSuccess, start, begin, parsed, endOfCore]
+  exact ⟨pf, pc, by simp [wireObject, readerJoinBindSuccess, pf, pc]⟩
 
 end WrikeVariables
