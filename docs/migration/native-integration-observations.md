@@ -2065,3 +2065,28 @@ The private checkout contained 26 verified submodule entries
 A painted media-box case remains untested. The browser launch manifest
 still needs the final dependency set. Formal comparison, platform and
 release checks and the complete integration test remain open.
+
+## EPUB reader on 2027-01-02
+
+At Noko `07fed8a824c0e6bed60d82913e160a763fd902ee`, the EPUB gitlink,
+the pin in tests/anydoc/check.py and the reader documentation agree on
+`ebb1c48d429057a24e01fb305e3c107126a36e9c`. The adapter keeps strict
+reading. The shared pin check passed on a clean recursive checkout.
+It rejected an incorrect URL, a regular file in the index, the earlier
+index pin, a mismatched checkout, local dirt and both tracked and
+untracked changes in the reader's Raven submodule. It passed again
+after restoration.
+
+On Darwin with Odin dev-2026-12-nightly 709b1cf and checked mode, the
+adapter, document CLI and connector host passed vetting and 13, 24 and
+44 tests respectively. The focused Anydoc run passed all four dependency
+checks, the vector checks and the real file consumers. It caught the
+permission and early access faults, changed golden output, private
+parser and metadata access, and an invalid mode. The public example
+still checked. Independent review found no P0 or P1 in this pin change.
+
+This checkpoint leaves the complete Anydoc and document operator gates,
+upstream formal evidence comparisons, the separate PDF lifecycle change
+and final integrated test open. The exhaustive upstream demand search
+has no verdict. Regenerate the browser launch manifest after the final
+dependency changes.
