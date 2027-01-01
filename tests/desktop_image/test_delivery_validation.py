@@ -23,8 +23,7 @@ BUNDLE_PIN = "3c" * 16 + ":" + "4d" * 32
 TREE = "5e" * 32
 EXPECTED = launcher.DeliveryExpected(VERSION, 41, 42, BUILD_PIN, BUNDLE_PIN, TREE)
 
-# The provisional nil-slice spelling follows the reviewed schema. The pinned
-# serializer still needs independent raw capture before acceptance.
+# The pinned formatter emits empty arrays for all three empty collections.
 BUILD = (
     b'{"verb":"build","status":"ok","version":"12.0.7-RC.3.alpha-2+fixture.009",'
     b'"build_number":42,"sequence":0,'
@@ -33,7 +32,7 @@ BUILD = (
     b'"bundle_pin":"","current":"","previous":"","state":"","tree_digest":"",'
     b'"phase":"Committed","transaction":"","review":"","provisioning":"unprovisioned",'
     b'"decision":"Allow","primary":"None","cleanup":"None","passkeys_available":false,'
-    b'"recovery_required":false,"remaining":[],"changes":null,'
+    b'"recovery_required":false,"remaining":[],"changes":[],'
     b'"plan":{"artifact":"","entitlements":"","cask":"","actions":[]}}\n'
 )
 STAGE = (
@@ -45,7 +44,7 @@ STAGE = (
     b'"tree_digest":"5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",'
     b'"phase":"Committed","transaction":"","review":"","provisioning":"unprovisioned",'
     b'"decision":"Allow","primary":"None","cleanup":"None","passkeys_available":false,'
-    b'"recovery_required":false,"remaining":[],"changes":null,'
+    b'"recovery_required":false,"remaining":[],"changes":[],'
     b'"plan":{"artifact":"","entitlements":"","cask":"","actions":[]}}\n'
 )
 INSPECT = (
@@ -57,7 +56,7 @@ INSPECT = (
     b'"tree_digest":"5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",'
     b'"phase":"Unchanged","transaction":"","review":"","provisioning":"unprovisioned",'
     b'"decision":"Allow","primary":"None","cleanup":"None","passkeys_available":false,'
-    b'"recovery_required":false,"remaining":[],"changes":null,'
+    b'"recovery_required":false,"remaining":[],"changes":[],'
     b'"plan":{"artifact":"","entitlements":"","cask":"","actions":[]}}\n'
 )
 GOLDEN = {"build": BUILD, "stage": STAGE, "inspect": INSPECT}
@@ -277,6 +276,7 @@ class DeliveryValidationTest(unittest.TestCase):
                 ("current", BUNDLE_PIN), ("previous", BUNDLE_PIN), ("state", "01"),
                 ("sequence", 1), ("transaction", "1a" * 16), ("review", TREE),
                 ("provisioning", "plan-only"), ("remaining", ["Current"]),
+                ("changes", [{}]),
             ):
                 with self.subTest(slot=slot, key=key):
                     self.assert_denied(slot, _with_field(raw, key, value))
@@ -286,6 +286,37 @@ class DeliveryValidationTest(unittest.TestCase):
                     doc = json.loads(raw)
                     doc["plan"][key] = value
                     self.assert_denied(slot, _wire(doc))
+
+    def test_changes_empty_array_only(self):
+        self.assertIs(_matches(), True)
+        field = b'"changes":[],'
+        null_rows = {}
+        for slot, raw in GOLDEN.items():
+            with self.subTest(slot=slot):
+                self.assertEqual(raw.count(b'"changes":[]'), 1)
+                null_row = raw.replace(field, b'"changes":null,')
+                null_rows[slot] = _result(null_row)
+                self.assert_denied(slot, null_row)
+                self.assert_denied(slot, raw.replace(field, b""))
+                self.assert_denied(slot, _with_field(raw, "remaining", None))
+                doc = json.loads(raw)
+                doc["plan"]["actions"] = None
+                self.assert_denied(slot, _wire(doc))
+            for value in (False, 0, "", {}, [{}], [None]):
+                with self.subTest(slot=slot, changes=value):
+                    self.assert_denied(slot, _with_field(raw, "changes", value))
+        self.assertIs(_matches(**null_rows), False)
+
+    def test_duplicate_changes(self):
+        field = b'"changes":[],'
+        for slot, raw in GOLDEN.items():
+            for key in (b'"changes"', b'"\\u0063hanges"'):
+                for value in (b"[]", b"null"):
+                    duplicate = key + b":" + value + b","
+                    for fields in (duplicate + field, field + duplicate):
+                        with self.subTest(slot=slot, fields=fields):
+                            self.assert_denied(slot, raw.replace(field, fields))
+                            self.assertIs(_matches(), True)
 
     def test_each_level_is_closed_and_requires_each_key(self):
         for slot, raw in GOLDEN.items():

@@ -174,7 +174,7 @@ def _body_matches(stdout, expected, verb, phase, build_pin, bundle_pin, tree_dig
         "passkeys_available": False,
         "recovery_required": False,
         "remaining": [],
-        "changes": None,
+        "changes": [],
         "plan": {"artifact": "", "entitlements": "", "cask": "", "actions": []},
     })
 
