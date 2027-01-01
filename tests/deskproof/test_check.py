@@ -1,4 +1,4 @@
-"""Unit controls for the Desk replay plans and saved handoff preflight."""
+"""Unit controls for the Desk replay plans and saved preflights."""
 
 from contextlib import redirect_stderr, redirect_stdout
 import hashlib
@@ -421,6 +421,218 @@ class OutputLocationTests(unittest.TestCase):
         self.assert_refused(self.output)
         self.discover.assert_not_called()
         self.assertFalse(self.output.exists())
+
+
+class SavedOverlap109Tests(unittest.TestCase):
+    TRACES = (
+        ("historical_109_min", 4, 1, 3, "3da7aa1ed85ce5add0c9998de51842c185148feaf1048956383aa2f3a7f559cf"),
+        ("historical_109_min-pre", 3, 0, None, "f5ee4eb9b59e5d1f758a05fc79902c7761e68dcdcd2b85c6ee98042a2b78a0ea"),
+        ("historical_109_prefix", 13, 1, 12, "66ec38f2b82f161ea9c78a83fe6362a82b9d6bfd72b3f43a5ba3d4b132b3f95e"),
+        ("historical_109_prefix-pre", 12, 0, None, "65d43904d3f35557bb8bb03124f54fb271f463390e1d6b7ac45e96f809615cf1"),
+    )
+    CONTROL = "overlap.overlap_strict_109_prefix_and_minimum_keep_historical_failure"
+    DIFFERENCE = "field=run.abstract_native_correspondence expected=Reserve actual=Stale"
+    CONTROL_LOG = (
+        f"Test #0 {CONTROL} changed state to Running.\n"
+        f"overlap trace=native strict mutation step=12 {DIFFERENCE}\n"
+        f"overlap trace=native strict mutation step=3 {DIFFERENCE}\n"
+        "overlap trace=native strict mutation step=2 field=run.frozen expected=captured admission actual=0\n"
+        f"Test #0 {CONTROL} changed state to Successful.\n"
+        "Finished 1 test in 1ms. The test was successful.\n"
+    ).encode()
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        base = Path(temp.name).resolve()
+        self.root = base / "checkout"
+        self.store = base / "physical Raven output"
+        self.scratch = base / "scratch"
+        for path in (self.root, self.store, self.scratch):
+            path.mkdir(mode=0o700)
+        self.replay = self.root / "tests/deskproof/replay"
+        self.overlap = self.replay / "overlap"
+        self.baselines = self.root / check.OVERLAP_109
+        shutil.copytree(check.ROOT / check.OVERLAP_109, self.baselines)
+        self.model = self.root / check.OVERLAP_MODEL
+        shutil.copyfile(check.ROOT / check.OVERLAP_MODEL, self.model)
+        self.odin = base / "odin"
+        self.archive = self.root / "vendor/hako/lib/libhako_sqlite.a"
+        for path in (self.odin, self.archive, self.replay / "main_darwin.odin",
+                     *(self.overlap / name for name in ("wire_darwin.odin", "replay_darwin.odin",
+                                                        "strict_darwin_test.odin")),
+                     *(self.root / name for name in check.PYTHON_INPUTS)):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"synthetic input")
+        self.odin.chmod(0o700)
+        self.receipt = self.baselines / "receipt.baseline"
+        self.calls = []
+        self.alter = lambda label, env, result: result
+        (self.root / ".raven").symlink_to(self.store)
+        self.enterContext(patch.dict(os.environ, {"RAVEN_OUTPUT_DIR": str(self.store)}, clear=True))
+        self.enterContext(patch.multiple(check, ROOT=self.root, REPLAY=self.replay, foreground=self.foreground))
+        self.enterContext(patch.object(check.sys, "platform", "darwin"))
+        self.handoff = self.enterContext(patch.object(check, "preflight"))
+        self.query = self.enterContext(patch.object(check.subprocess, "run",
+                                                    side_effect=AssertionError("unexpected Raven query")))
+
+    def foreground(self, argv, cwd, env, timeout, log):
+        self.calls.append((argv, env, timeout, log.name))
+        self.assertEqual(cwd, self.root)
+        self.assertTrue(Path(env["HOME"]).is_relative_to(self.scratch))
+        self.assertEqual(env["OTEL_SDK_DISABLED"], "true")
+        if argv[1] == "build":
+            binary = next(Path(flag[5:]) for flag in argv if flag.startswith("-out:"))
+            graph = next(Path(flag.split(":", 1)[1]) for flag in argv if flag.startswith("-export-dependencies-file:"))
+            tests = "-build-mode:test" in argv
+            entry = self.overlap / "strict_darwin_test.odin" if tests else self.replay / "main_darwin.odin"
+            graph.write_text(json.dumps({"source_files": list(map(str, (
+                entry, self.overlap / "replay_darwin.odin", self.overlap / "wire_darwin.odin",
+            ))), "load_files": []}))
+            binary.write_bytes(b"synthetic binary")
+            binary.chmod(0o700)
+            result = (0, b"", b"")
+        elif argv[1] == "overlap":
+            self.assertEqual(len(argv), 3)
+            path = Path(argv[2])
+            name, rows, status, step, sha = next(item for item in self.TRACES if item[0] == log.name)
+            self.assertEqual(path.name, f"{name}.itf.json")
+            self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), sha)
+            self.assertEqual(len(json.loads(path.read_bytes())["states"]), rows)
+            result = (status, b"", (
+                f"overlap trace={path} step={step} {self.DIFFERENCE}\n"
+                f"deskproof overlap: failed trace 0 at {path}\n"
+            ).encode()) if status else (0, b"deskproof overlap: 1 traces passed\n", b"")
+        else:
+            self.assertEqual(argv[1:], (f"-tests:{self.CONTROL}",))
+            result = (0, b"", self.CONTROL_LOG)
+        return self.alter(log.name, env, result)
+
+    def run_main(self, expected=0, message=""):
+        output = self.store / f"case-{len(list(self.store.iterdir()))}"
+        self.calls.clear()
+        with redirect_stdout(StringIO()), redirect_stderr(StringIO()) as stderr:
+            status = check.main(["saved-overlap-109", "--odin", str(self.odin), "--scratch-parent",
+                                 str(self.scratch), "--output", str(output)])
+        self.assertEqual(status, expected, stderr.getvalue())
+        self.assertIn(message, stderr.getvalue())
+        self.assertEqual((output / "preflight.json").exists(), expected == 0)
+        self.assertEqual(list(self.scratch.iterdir()), [])
+        self.handoff.assert_not_called()
+        self.query.assert_not_called()
+        return output
+
+    def test_scope_runs_four_exact_traces_and_the_standalone_conservation_control(self):
+        output = self.run_main()
+        argv, envs, timeouts, labels = zip(*self.calls, strict=True)
+        self.assertEqual(labels, ("deskproof-build", "overlap-tests-build", *(case[0] for case in self.TRACES),
+                                  self.CONTROL.split(".")[1]))
+        self.assertEqual(timeouts, (300, 300, 60, 60, 60, 60, 60))
+        self.assertEqual(len({env["HOME"] for env in envs}), 7)
+        self.assertEqual(argv[0][:3], (str(self.odin), "build", str(self.replay)))
+        self.assertEqual(argv[1][:3], (str(self.odin), "build", str(self.overlap)))
+        self.assertIn("-o:none", argv[0])
+        self.assertIn("-o:none", argv[1])
+        self.assertIn("-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", argv[1])
+        self.assertEqual(argv[2:6], tuple((str(output / "deskproof"), "overlap", str(output / "sim" / f"{name}.itf.json"))
+                                         for name, *_ in self.TRACES))
+        self.assertEqual(argv[6], (str(output / "overlap-tests"), f"-tests:{self.CONTROL}"))
+        summary = json.loads((output / "preflight.json").read_bytes())
+        self.assertEqual((summary["scope"], summary["mode"], summary["exit"]), ("saved-overlap-109", "none", 0))
+        self.assertEqual(summary["controls"], [self.CONTROL])
+        self.assertEqual(summary["replays"], [
+            dict(trace=f"{name}.itf.json", rows=rows, exit=status, firstFailure=step, sha256=sha)
+            for name, rows, status, step, sha in self.TRACES
+        ])
+        self.assertEqual(summary["missingOriginals"], [
+            dict(case="original", rows=61, sha256="07a98633198cea665b4b8ed4602012f7db933e438e250db689217b45382d5e7a"),
+            dict(case="current", rows=61, sha256="f658e29a7dd8b4ccd934eed0a6dd42e78ba7de8f114905461a50882b5b012cc4"),
+        ])
+        marks = dict(json.loads((output / "inputs.json").read_bytes()))
+        for path in (self.receipt, self.model, self.archive, *self.baselines.glob("historical*"),
+                     *(output / "sim").iterdir(), output / "deskproof.dependencies.json", output / "overlap-tests"):
+            self.assertEqual(marks[str(path)]["sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
+
+    def test_rejects_changed_witness_model_or_receipt_before_build(self):
+        for path, kind in ((self.baselines / "historical_109_min.baseline", "witness"),
+                           (self.model, "model"), (self.receipt, "receipt")):
+            with self.subTest(path=path):
+                saved = path.read_bytes()
+                path.write_bytes(saved + b" ")
+                self.run_main(1, f"{kind} bytes changed")
+                self.assertEqual(self.calls, [])
+                path.write_bytes(saved)
+
+    def test_rejects_attempt_to_add_unvalidated_full_history(self):
+        (self.baselines / "original.itf.json").write_bytes(b"unvalidated external history")
+        self.run_main(1, "unexpected ['original.itf.json']")
+        self.assertEqual(self.calls, [])
+
+    def test_requires_exact_row_count_even_with_a_matching_input_digest(self):
+        path = self.baselines / "historical_109_min.baseline"
+        doc = json.loads(path.read_bytes())
+        doc["states"].pop()
+        path.write_text(json.dumps(doc))
+        receipt = json.loads(self.receipt.read_bytes())
+        receipt["strict"]["attempts"]["minimum"]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        self.receipt.write_text(json.dumps(receipt))
+        with patch.object(check, "OVERLAP_RECEIPT_SHA", hashlib.sha256(self.receipt.read_bytes()).hexdigest()):
+            self.run_main(1, "invalid ITF row count")
+        self.assertEqual(self.calls, [])
+
+    def test_requires_both_derived_predecessor_digests(self):
+        saved = self.receipt.read_bytes()
+        for key in ("minimum-pre", "prefix-pre"):
+            with self.subTest(key=key):
+                receipt = json.loads(saved)
+                receipt["strict"]["attempts"][key]["sha256"] = "0" * 64
+                self.receipt.write_text(json.dumps(receipt))
+                with patch.object(check, "OVERLAP_RECEIPT_SHA", hashlib.sha256(self.receipt.read_bytes()).hexdigest()):
+                    self.run_main(1, "predecessor bytes changed")
+                self.assertEqual(self.calls, [])
+
+    def test_rejects_wrong_replay_exit_stream_step_field_path_or_extra_line(self):
+        for alter in (
+            lambda code, out, err: (0, out, err),
+            lambda code, out, err: (2, out, err),
+            lambda code, out, err: (code, err, b""),
+            lambda code, out, err: (code, out, err.replace(b"step=3", b"step=2")),
+            lambda code, out, err: (code, out, err.replace(b"run.abstract_native_correspondence", b"run.frozen")),
+            lambda code, out, err: (code, out, err.replace(b".itf.json", b"-pre.itf.json")),
+            lambda code, out, err: (code, out, err + b"extra\n"),
+        ):
+            self.alter = lambda label, env, result: alter(*result) if label == "historical_109_min" else result
+            self.run_main(1, "unexpected Desk replay exit or streams")
+            self.assertEqual(len(self.calls), 3)
+        self.alter = lambda label, env, result: (0, b"", result[1]) if label == "historical_109_min-pre" else result
+        self.run_main(1, "unexpected Desk replay exit or streams: historical_109_min-pre")
+        self.assertEqual(len(self.calls), 4)
+
+    def test_rejects_wrong_native_control_name_or_missing_conservation_diagnostic(self):
+        for bad in (self.CONTROL_LOG.replace(self.CONTROL.encode(), b"overlap.other"),
+                    self.CONTROL_LOG.replace(b"step=2 field=run.frozen", b"step=2 field=other")):
+            self.alter = lambda label, env, result: (0, b"", bad) if label == self.CONTROL.split(".")[1] else result
+            self.run_main(1)
+            self.assertEqual(len(self.calls), 7)
+
+    def test_rejects_drift_and_unclosed_scratch_before_next_replay(self):
+        def dirty_scratch(label, env, result):
+            if label == "historical_109_min":
+                (Path(env["TMPDIR"]) / "desk-overlap.leak").mkdir()
+            return result
+
+        self.alter = dirty_scratch
+        self.run_main(1, "native scratch was not closed")
+        self.assertEqual(len(self.calls), 3)
+
+        def drift(label, env, result):
+            if label == "historical_109_min":
+                self.archive.write_bytes(b"changed during replay")
+            return result
+
+        self.alter = drift
+        self.run_main(1, "preflight input changed during historical_109_min")
+        self.assertEqual(len(self.calls), 3)
 
 
 class DirectedTests(unittest.TestCase):

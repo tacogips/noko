@@ -1,4 +1,4 @@
-"""Plan Desk replay lanes and run the saved handoff preflight."""
+"""Plan Desk replay lanes and run the saved native preflights."""
 
 import argparse
 from dataclasses import dataclass
@@ -64,6 +64,15 @@ CONTROLS = (
     ("handoff_itf_rejects_invalid_final_row", ("step=4 field=state.#meta.index expected=4 actual=3",)),
     ("handoff_physical_ceiling_uses_a_legal_initial_counter", ()),
 )
+
+OVERLAP_MODEL = "tests/deskproof/overlap.qnt"
+OVERLAP_109 = Path("tests/deskproof/regressions/overlap/109")
+OVERLAP_RECEIPT_SHA = "5dbf96af53ceb0b656907c4acfb016eec850ab6eb341805026ff53a004c48559"
+OVERLAP_DIFFERENCE = "field=run.abstract_native_correspondence expected=Reserve actual=Stale"
+OVERLAP_CONTROL = "overlap.overlap_strict_109_prefix_and_minimum_keep_historical_failure"
+# Receipt keys, native operand stems, and counts including initialization.
+OVERLAP_WITNESSES = (("minimum", "historical_109_min", 4), ("prefix", "historical_109_prefix", 13))
+OVERLAP_BASELINES = ("receipt.baseline", *(f"{stem}.baseline" for _, stem, _ in OVERLAP_WITNESSES))
 
 
 # Named Rust exports in declaration order. Lengths include init and come
@@ -559,6 +568,130 @@ def preflight(odin, scratch, output, mode):
     check_inputs()
 
 
+def overlap_lines(path, failure):
+    if failure is None:
+        return ("deskproof overlap: 1 traces passed",)
+    return (f"overlap trace={path} step={failure} {OVERLAP_DIFFERENCE}",
+            f"deskproof overlap: failed trace 0 at {path}")
+
+
+def stage_overlap_witnesses(lane):
+    originals = ROOT / OVERLAP_109
+    exact_inventory(originals, OVERLAP_BASELINES)
+    receipt_path = originals / "receipt.baseline"
+    receipt_mark, data = evidence._read(receipt_path, data=True, limit=LOG_LIMIT)
+    require(receipt_mark["sha256"] == OVERLAP_RECEIPT_SHA, "saved overlap 109 receipt bytes changed")
+    receipt = evidence._decode(data)
+    model = ROOT / OVERLAP_MODEL
+    model_mark = evidence._describe(model, limit=FILE_LIMIT)
+    require(receipt["source"] == OVERLAP_MODEL and model_mark["sha256"] == receipt["sha256"],
+            "saved overlap 109 model bytes changed")
+    fixed = [(str(receipt_path), receipt_mark), (str(model), model_mark)]
+    attempts = receipt["strict"]["attempts"]
+    plan = []
+    evidence._mkdir(lane)
+    for key, stem, rows in OVERLAP_WITNESSES:
+        source = originals / f"{stem}.baseline"
+        mark, witness = evidence._read(source, data=True, limit=TRACE_LIMIT)
+        require(mark["sha256"] == attempts[key]["sha256"], f"saved overlap 109 witness bytes changed: {source}")
+        evidence._trace(witness, OVERLAP_MODEL, None, _DIRECTED_VARS["overlap"], rows, rows)
+        fixed.append((str(source), mark))
+        doc = evidence._decode(witness)
+        doc["states"].pop()
+        # The tracked exports use compact JSON in source key order with no trailing newline.
+        predecessor = json.dumps(doc, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()
+        for name, label, data, count, failure in (
+            (key, stem, witness, rows, rows - 1),
+            (f"{key}-pre", f"{stem}-pre", predecessor, rows - 1, None),
+        ):
+            expected = attempts[name]
+            status = int(failure is not None)
+            require(evidence._digest(data) == expected["sha256"],
+                    f"saved overlap 109 predecessor bytes changed: {label}")
+            require((expected["steps"], expected["exit"], expected["firstFailure"], expected["transcript"])
+                    == (count, status, failure, "\n".join(overlap_lines("<trace>", failure)) + "\n"),
+                    f"wrong saved overlap 109 receipt expectation: {label}")
+            path = lane / f"{label}.itf.json"
+            staged = evidence._write(path, data)
+            require(staged["sha256"] == expected["sha256"], f"saved overlap 109 staged bytes changed: {path}")
+            fixed.append((str(path), staged))
+            plan.append({"trace": path.name, "rows": count, "exit": status,
+                         "firstFailure": failure, "sha256": expected["sha256"]})
+    # The tracked scope has no external custody descriptors or full-history operands.
+    missing = [{"case": name, "rows": attempts[name]["steps"], "sha256": attempts[name]["sha256"]}
+               for name in ("original", "current")]
+    return tuple(fixed), plan, missing
+
+
+def overlap_control_verdict(status, stdout, stderr):
+    native_tests.clean((OVERLAP_CONTROL,), status, (stdout + b"\n" + stderr).decode("utf-8"))
+    require(not any(line.startswith(b"overlap trace=") for line in stdout.splitlines()),
+            "unexpected overlap diagnostic on stdout")
+    expected = (
+        f"overlap trace=native strict mutation step=12 {OVERLAP_DIFFERENCE}",
+        f"overlap trace=native strict mutation step=3 {OVERLAP_DIFFERENCE}",
+        "overlap trace=native strict mutation step=2 field=run.frozen expected=captured admission actual=0",
+    )
+    observed = tuple(line for line in stderr.decode("utf-8").splitlines() if line.startswith("overlap trace="))
+    require(observed == expected, "wrong saved overlap 109 native control diagnostics")
+
+
+def overlap_preflight(odin, scratch, output, mode):
+    require(mode in ("none", "speed"), "invalid Odin mode")
+    # The public consumer explicitly selects historical initialization in a sim lane.
+    lane = output / "sim"
+    trace_marks, plan, missing = stage_overlap_witnesses(lane)
+    overlap = REPLAY / "overlap"
+    entry, replay_source = REPLAY / "main_darwin.odin", overlap / "replay_darwin.odin"
+    wire, tests = overlap / "wire_darwin.odin", overlap / "strict_darwin_test.odin"
+    archive = ROOT / SQLITE
+    evidence._canonical(archive)
+    fixed = (odin, archive, entry, replay_source, wire, tests, *(ROOT / name for name in PYTHON_INPUTS))
+    sealed = tuple(file_mark(path) for path in fixed)
+
+    def check_inputs(stage):
+        check_marks(sealed, stage)
+        evidence._canonical(archive)
+        exact_inventory(ROOT / OVERLAP_109, OVERLAP_BASELINES)
+        evidence._directory(lane, tuple(case["trace"] for case in plan))
+        for path, mark in trace_marks:
+            operand = Path(path)
+            require(evidence._describe(operand, limit=LOG_LIMIT, private=operand.parent == lane) == mark,
+                    f"saved overlap 109 input changed: {path}")
+
+    runner, test_runner = output / "deskproof", output / "overlap-tests"
+    check_inputs("before replay build")
+    sealed += build(odin, REPLAY, runner, mode, scratch, output, (entry, replay_source, wire))
+    check_inputs("during replay build")
+    sealed += build(odin, overlap, test_runner, mode, scratch, output, (tests, replay_source, wire), tests=True)
+    check_inputs("during native test build")
+    evidence._write(output / "inputs.json", evidence._json(trace_marks + sealed))
+
+    def invoke(label, argv, verdict):
+        check_inputs(f"before {label}")
+        with tempfile.TemporaryDirectory(prefix="invoke.", dir=scratch) as work:
+            work = Path(work)
+            env = environment(work)
+            try:
+                result = foreground(argv, ROOT, env, 60, output / label)
+            finally:
+                check_inputs(f"during {label}")
+            require(sorted(path.name for path in work.iterdir()) == ["home"],
+                    f"native scratch was not closed: {output}/{label}")
+            verdict(*result)
+
+    for case in plan:
+        path = lane / case["trace"]
+        label = path.name.removesuffix(".itf.json")
+        command = evidence.Command(label, (str(runner), "overlap", str(path)), ROOT, (),
+                                   (runner, evidence.Input(path, case["sha256"])), 60, mode=mode,
+                                   exit=case["exit"], select=r".*", lines=overlap_lines(path, case["firstFailure"]))
+        invoke(label, command.argv, lambda *result: replay_verdict(command, *result))
+    invoke(OVERLAP_CONTROL.split(".", 1)[1], (str(test_runner), f"-tests:{OVERLAP_CONTROL}"), overlap_control_verdict)
+    check_inputs("after saved overlap 109 preflight")
+    return {"replays": plan, "controls": [OVERLAP_CONTROL], "missingOriginals": missing}
+
+
 def absolute_path(value, label):
     path = Path(value)
     require(path.is_absolute() and path.anchor == "/" and ".." not in path.parts
@@ -591,13 +724,14 @@ def raven_output_root():
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("scope", choices=("saved-handoff",))
+    parser.add_argument("scope", choices=("saved-handoff", "saved-overlap-109"))
     parser.add_argument("--odin", type=Path, required=True, help="resolved pinned Odin executable")
     parser.add_argument("--scratch-parent", type=Path, required=True, help="resolved odin_paths.py output")
     parser.add_argument("--output", required=True, help="new canonical directory under the Raven output root")
     options = parser.parse_args(argv)
+    title = "Saved handoff" if options.scope == "saved-handoff" else "Saved overlap 109"
     try:
-        require(sys.platform == "darwin", "saved handoff preflight requires Darwin")
+        require(sys.platform == "darwin", f"{title.lower()} preflight requires Darwin")
         evidence._canonical(options.odin)
         require(os.access(options.odin, os.X_OK), "Odin executable is unavailable")
         evidence._directory(options.scratch_parent)
@@ -611,14 +745,17 @@ def main(argv=None):
         mode = check_modes.tool().removeprefix("-o:")
         evidence._mkdir(output)
         with tempfile.TemporaryDirectory(prefix="run.", dir=scratch_parent) as scratch:
-            preflight(options.odin, Path(scratch), output, mode)
+            if options.scope == "saved-handoff":
+                preflight(options.odin, Path(scratch), output, mode)
+                results = {"replays": [case.name for case in CASES], "controls": [name for name, _ in CONTROLS]}
+            else:
+                results = overlap_preflight(options.odin, Path(scratch), output, mode)
         evidence._write(output / "preflight.json", evidence._json({
-            "scope": "saved-handoff", "mode": mode, "exit": 0,
-            "replays": [case.name for case in CASES], "controls": [name for name, _ in CONTROLS],
+            "scope": options.scope, "mode": mode, "exit": 0, **results,
         }))
-        print(f"Saved handoff preflight passed. Logs at {output}")
+        print(f"{title} preflight passed. Logs at {output}")
     except (OSError, ValueError, native_tests.Rejected, subprocess.SubprocessError) as error:
-        print(f"Saved handoff preflight failed ({options.output}): {error}", file=sys.stderr)
+        print(f"{title} preflight failed ({options.output}): {error}", file=sys.stderr)
         return 1
     return 0
 
