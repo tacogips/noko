@@ -1864,3 +1864,35 @@ active dependency pins or grant integration credit.
   Readers entry at `7f330fd96` audited 432 declarations and 189 theorems
   (wrd203). The forecast was 431 and 188. Identify the extra declaration
   from the retained modules before accepting the declaration ledger.
+
+## Miko and the two watch models, 2027-01-02
+
+`ea40b0564` advances Miko from `38d7e820f` to `211d5cfd7` and updates
+the browser launch inventory and checksum together. The top-level Raven
+pin remains `9fb5bc05a`. At that commit, all 36 direct importers and
+the CLI passed `odin check` (mikchk216). The offline `test:miko` body
+reported zero mismatches across 44 stream partitions, and the external
+adapter consumer passed 14 cases (mikdr216).
+
+`65e639b39` includes the watch changes. The directed and seeded
+commands select the file that declares each of `driver` and `steer`.
+The eight standalone watch tests and `verify:check-modes` passed
+(wmikft217). Both reverting the selector and reverting just the seeded
+command caused the expected watch assertion to fail at both witness
+counts (wmikn218b). The manifest, all 78 inputs, and the seven source
+graphs per target matched. Eight browser gate controls passed (mkg218).
+These are static graphs for arm64 and amd64. Native results below
+are Darwin arm64 only, with the pinned December compiler and mode none.
+
+* The 17 directed Rust traces for `odin/adapter/entry.qnt` passed
+  (mkent219, key `398f2269072a17df7b31d66fd3adafe4b117f61989cd8f51744391b48d35e2ad`).
+  All 17 trace products matched their receipts (reconcile220b).
+* The Codex route fixtures used those traces. All 81 Codex, 14 cliargs,
+  154 adapter and 77 aicli tests passed. The offline CLI integration
+  check also passed (mkroute220). The ACP package passed 29 tests and
+  its consumer exited successfully using the same peer fixture (macp220).
+* The full tasks remain open. `verify:packages` stopped at the
+  workflowdescription dependency on GraphQL through Wrike (mikst216).
+  Keep the other route models, replays, watch and browser gates, the
+  ACP cleanup failure cases and final integration checks outstanding.
+  The watch tests here ran separately from the complete suite.
