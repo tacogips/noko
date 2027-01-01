@@ -153,15 +153,15 @@ input_check_admission :: proc(probe: ^Input_Check, f: ^Input_Fixture, caller: Ca
  if !expect_input_pin_absent(t, dir) { return }
  probe.eligible = true
 
- foreign := snap
- foreign.authority[0] ~= 1
+ foreign_snapshot := snap
+ foreign_snapshot.authority[0] ~= 1
  stale := snap
  stale.sequence += 1
  missing := snap
  missing.id = "missing"
  expect_input_check(probe, nil, caller, snap, inputs, .Invalid, .Unauthorized, 0)
  expect_input_check(probe, &f.owner, {}, snap, inputs, .Invalid, .Unauthorized, 0)
- expect_input_check(probe, &f.owner, caller, foreign, inputs, .Invalid, .Invalid_Input, 0)
+ expect_input_check(probe, &f.owner, caller, foreign_snapshot, inputs, .Invalid, .Invalid_Input, 0)
  expect_input_check(probe, &f.owner, caller, stale, inputs, .Invalid, .Conflict, 0)
  expect_input_check(probe, &f.owner, caller, missing, inputs, .Invalid, .Missing, 0)
  expect_input_check(probe, &f.owner, caller, snap, inputs, .Invalid, .Invalid_Input, 0, check = nil)
