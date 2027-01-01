@@ -53,11 +53,11 @@ named_reply_deliver :: proc(id: u64, status: Named_Reply_Status, kind: runhost.N
 	defer mem.zero_explicit(raw_data(line[:]), len(line))
 	n := named_reply_line(id, status, kind, value, line[:], a)
 	if n == 0 {
-		_ = named_reply_transfer(transfer, ctx, posix.FD(posix.STDERR_FILENO), transmute([]u8)"noko: run: result unavailable\n")
+		_ = named_reply_transfer(transfer, ctx, posix.FD(posix.STDERR_FILENO), transmute([]u8)string("noko: run: result unavailable\n"))
 		return false
 	}
 	if !named_reply_transfer(transfer, ctx, posix.FD(posix.STDOUT_FILENO), line[:n]) {
-		_ = named_reply_transfer(transfer, ctx, posix.FD(posix.STDERR_FILENO), transmute([]u8)"noko: run: write_failed\n")
+		_ = named_reply_transfer(transfer, ctx, posix.FD(posix.STDERR_FILENO), transmute([]u8)string("noko: run: write_failed\n"))
 		return false
 	}
 	return true
