@@ -32,8 +32,24 @@ OUTSIDE = re.compile(r"not searched +(.+?): another checkout; run raven verify t
 DOT_SKIP = "formal files in a dot directory"
 INPUT_ADVICE = "  if it reads only its traces, add (otherwise put its files and directories in the list):"
 MISS_REASON = " cannot be reused: "
+PASSED_IN = " (passed in "
+CHECKOUT_REASON = "; its pass stays with its checkout: "
+SHARING_NOTE = "note: passes are not shared: "
+LIST_SHARING_REASONS = {
+    "the output directory is outside the build policy",
+    "git is unavailable",
+    "cannot read the git environment",
+    "cannot allocate the git environment",
+    "cannot identify a git worktree",
+    "cannot identify the git common directory",
+    "cannot read the git worktree prefix",
+    "cannot resolve the git common directory",
+    "cannot allocate the project identity",
+    "cannot allocate the shared store path",
+}
 SEARCH = re.compile(r"\b(?:tlc|apalache|java|veil|refute|check)\b", re.I)
 LEAN = {"proof", "definitions", "bindings"}
+SHAREABLE = LEAN | {"model", "codegen"}
 ODIN = {"build", "replay", "extract", "extraction", "vectors"}
 
 
@@ -191,6 +207,73 @@ def labeled_reason(line, delimiter, labels):
     return rows[0]
 
 
+def _has_controls(text: str) -> bool:
+    return any(ord(c) < 32 or ord(c) == 127 for c in text)
+
+
+def _reuse_prediction(body: str, labels: dict[str, Part]) -> Part:
+    readings = [labels[body]] if body in labels else []
+    if body.endswith(")"):
+        for label, part in labels.items():
+            prefix = label + PASSED_IN
+            if part.kind not in SHAREABLE or not body.startswith(prefix):
+                continue
+            path = body[len(prefix):-1]
+            if (path.startswith("/") and not {"", ".", ".."}.intersection(path[1:].split("/"))
+                    and not _has_controls(path) and PASSED_IN not in path and CHECKOUT_REASON not in path):
+                readings.append(part)
+    if len(readings) != 1:
+        raise ValueError(f"unexpected or ambiguous Raven reuse prediction: {body}")
+    return readings[0]
+
+
+def _checkout_reason(part: Part, reason: str, labels: dict[str, Part]) -> bool:
+    need_prefix = "it needs "
+    need = labels.get(reason.removeprefix(need_prefix)) if reason.startswith(need_prefix) else None
+    matches = int(need is not None and need != part and need.kind != "tool")
+    for ending in (" is outside the project", " is behind a symbolic link",
+                   " runs Lean code that can name its file"):
+        if not reason.endswith(ending):
+            continue
+        path = reason.removesuffix(ending)
+        if not path or path.startswith("/") or _has_controls(path):
+            continue
+        outside = ".." in path.split("/")
+        if (ending == " is outside the project" and outside
+                or ending == " is behind a symbolic link" and not outside
+                or ending == " runs Lean code that can name its file" and part.kind in LEAN):
+            matches += 1
+    return matches == 1
+
+
+def _prediction_reason(part: Part, reason: str, labels: dict[str, Part]) -> str:
+    base, marker, locality = reason.partition(CHECKOUT_REASON)
+    if marker and (CHECKOUT_REASON in locality or part.kind not in SHAREABLE
+                   or not _checkout_reason(part, locality, labels)):
+        raise ValueError(f"unsupported Raven checkout reason: {part.label}: {reason}")
+    if base.startswith("cannot be reused: ") and base.removeprefix("cannot be reused: ").strip():
+        return base
+    if (base in {"--fresh", "a replay that runs needs it", "no stored pass for these inputs"}
+            or re.fullmatch(r"no stored pass for these inputs; changed since the last pass: .+", base)):
+        return base
+    raise ValueError(f"unsupported Raven prediction reason: {part.label}: {reason}")
+
+
+def _sharing_note(line: str, *, listing: bool) -> bool:
+    if not line.startswith(SHARING_NOTE):
+        return False
+    reason = line.removeprefix(SHARING_NOTE)
+    if listing and reason in LIST_SHARING_REASONS:
+        return True
+    ending = " is not a private directory"
+    if reason.endswith(ending):
+        path = reason.removesuffix(ending)
+        if (path.startswith("/") and not _has_controls(path)
+                and re.search(r"/shared(?:/[0-9a-f]{64}(?:/v1)?)?\Z", path)):
+            return True
+    raise ValueError(f"unsupported Raven sharing note: {line}")
+
+
 def unique_json_object(pairs):
     result = {}
     for key, value in pairs:
@@ -240,7 +323,13 @@ def parse_list(log):
     predictions = {}
     totals = None
     advice = None
-    for line in lines:
+    unshared = False
+    for position, line in enumerate(lines):
+        if _sharing_note(line, listing=True):
+            if position != 0:
+                raise ValueError(f"misplaced Raven sharing note: {line}")
+            unshared = True
+            continue
         if line == INPUT_ADVICE:
             read_input_advice(next(lines, ""), advice)
             advice = None
@@ -259,21 +348,24 @@ def parse_list(log):
         if not match:
             raise ValueError(f"unsupported Raven list record: {line}")
         reuse = match[1] == "reuse"
+        body = match[2]
         if reuse:
-            part = labels.get(match[2])
-            if part is None:
-                raise ValueError(f"unexpected Raven reuse prediction: {line}")
+            part = _reuse_prediction(body, labels)
+            decorated = body not in labels
+            prefix = "would reuse  "
         else:
-            part, reason = labeled_reason(match[2], ": ", labels)
-            if reason.startswith("cannot be reused: ") and reason.removeprefix("cannot be reused: ").strip():
-                advice = input_advice_path(part, reason)
-            elif (reason not in {"--fresh", "a replay that runs needs it", "no stored pass for these inputs"}
-                  and not re.fullmatch(r"no stored pass for these inputs; changed since the last pass: .+", reason)):
-                raise ValueError(f"unsupported Raven prediction reason: {line}")
+            part, reason = labeled_reason(body, ": ", labels)
+            base = _prediction_reason(part, reason, labels)
+            decorated = base != reason
+            prefix = "would run    "
+            if base.startswith("cannot be reused: "):
+                advice = input_advice_path(part, base)
+        if decorated and (unshared or line != prefix + body):
+            raise ValueError(f"unexpected decorated Raven prediction: {line}")
         if part.label in predictions:
             raise ValueError(f"duplicate Raven prediction: {part.label}")
         predictions[part.label] = reuse
-    if predictions or totals is not None:
+    if unshared or predictions or totals is not None:
         hits = {label for label, reused in predictions.items() if reused}
         if (annotations or predictions.keys() != plan.parts.keys()
                 or totals != (len(predictions) - len(hits), len(hits))):
@@ -298,7 +390,11 @@ def parse_run(log, plan, fresh):
     notes = []
     totals = counts = None
     advice = None
-    for line in lines:
+    for position, line in enumerate(lines):
+        if native and _sharing_note(line, listing=False):
+            if position != 0:
+                raise ValueError(f"misplaced Raven sharing note: {line}")
+            continue
         if line == INPUT_ADVICE:
             read_input_advice(next(lines, ""), advice)
             advice = None
@@ -969,8 +1065,12 @@ def native_replay_refusals(log, plan, *, listing):
     refusals = set()
     for line in transcript_lines(log):
         if listing and line.startswith("would run    ") and ": cannot be reused: " in line:
-            part, _ = labeled_reason(line[len("would run    "):], ": cannot be reused: ", labels)
+            part, reason = labeled_reason(line[len("would run    "):], ": ", labels)
+            if not _prediction_reason(part, reason, labels).startswith("cannot be reused: "):
+                continue
         elif not listing and line.startswith("note: ") and MISS_REASON in line:
+            if _sharing_note(line, listing=False):
+                continue
             part, _ = labeled_reason(line[len("note: "):], MISS_REASON, labels)
         else:
             continue
