@@ -50,7 +50,8 @@ TESTS = {
         "rollup_limit_1000_and_1001"]),
     "odin/runhost": ("runhost", "session_public_", [
         "session_public_read_projects_confirmed_runs", "session_public_list_observes_created_and_running_runs",
-        "session_public_list_filters_and_tree_of_a_root_run"]),
+        "session_public_list_filters_and_tree_of_a_root_run",
+        "session_public_tree_limits_two_and_three"]),
     "odin/workview": ("workview", "public_", [
         "public_children_break_ties_by_update_then_public_identifier",
         "public_select_orders_all_by_identifier_and_children_by_placement",
