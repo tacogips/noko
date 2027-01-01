@@ -1226,8 +1226,11 @@ def change_before_grant_reopen(box, source, race, args, grant):
         check(not copy.samefile(leaf) and copy.read_bytes() == leaf.read_bytes(), race)
         copy.replace(leaf)
         if race == "reservation-replaced":
-            # A fresh owner accepts the same binding bytes at the new inode.
-            box.ok("workflow", "show", ident, "--scope", "user")
+            # The default scope exposes the user-owned head through a fresh owner.
+            shown = json.loads(box.ok("workflow", "show", ident, "--output", "json"))
+            check(shown["id"] == ident and shown["sourceKind"] == "user", race, shown)
+            check(shown["revision"] == 1 and shown["active"] is True and shown["definition"] == source,
+                  race, shown)
     elif race == "owner-absent":
         for leaf in (authority, database):
             leaf.rename(box.base / leaf.name)
