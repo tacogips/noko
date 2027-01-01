@@ -1,5 +1,6 @@
 """Exercise the review reader with local synthetic review documents."""
 from copy import deepcopy
+from dataclasses import replace
 from hashlib import sha256
 import json
 import os
@@ -216,6 +217,43 @@ class ReviewIndexTest(unittest.TestCase):
         with patch("review_index.os.geteuid", return_value=other):
             with self.assertRaisesRegex(ValueError, "review file belongs to another user"):
                 self.load(pin)
+
+    def test_refuses_reused_identity_with_different_path_spellings(self):
+        # Cover the identity guard on filesystems where different spellings
+        # can resolve to one singly linked file.
+        pin = self.write_bundle()
+        checked = self.load(pin)
+        diagnostic, profile = checked.record_marks["diagnostic"], checked.record_marks["profile"]
+        read_record = review_index._read_record
+
+        def reused(ref, name, excluded_roots):
+            mark, body = read_record(ref, name, excluded_roots)
+            return (replace(profile, identity=diagnostic.identity) if name == "profile" else mark), body
+
+        with patch.object(review_index, "_read_record", side_effect=reused):
+            with self.assertRaisesRegex(ValueError, "reused review file identity"):
+                self.load(pin)
+
+    def test_refuses_diagnostic_replaced_between_validation_reads(self):
+        from check import load_review
+
+        pin = self.write_bundle()
+        diagnostic = Path(self.index["diagnostic"]["path"])
+
+        def replace_diagnostic(*args):
+            replacement = diagnostic.with_suffix(".replacement")
+            replacement.write_bytes(diagnostic.read_bytes())
+            replacement.replace(diagnostic)
+            return load_review(*args)
+
+        with patch("check.load_review", side_effect=replace_diagnostic):
+            with self.assertRaisesRegex(ValueError, "file changed between validation reads"):
+                self.load(pin)
+
+    def test_refuses_compiler_version_different_from_checkout_pin(self):
+        self.records["builds"]["compilerVersion"] = "dev-0000-00"
+        with self.assertRaisesRegex(ValueError, "builds.compilerVersion"):
+            self.load(self.write_bundle())
 
     def test_refuses_wrong_archive_vector_and_subordinate_identity(self):
         alternate = self.archive.with_name("alternate")

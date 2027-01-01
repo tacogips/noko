@@ -1,6 +1,7 @@
 """Run the owner protocol with private evidence and in-process child doubles."""
 from copy import deepcopy
 from dataclasses import replace
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,7 @@ import alias_capture
 from alias_evidence import INIT, REQUIRED, VARS
 import check
 from derive_inventory import canonical, digest
+import held
 from held import Archive, read
 import inventory
 from inventory import HERE, MODEL, ROOT, Entry, Input, Inventory, Rejected
@@ -44,10 +46,11 @@ def pin(path, raw=None):
 
 
 class OwnerDispatchTest(unittest.TestCase):
-    def setup_owner(self, *, release=False, full=False):
+    def setup_owner(self, *, release=False, full=False, staged=False):
         scratch = tempfile.TemporaryDirectory(prefix="image-owner-")
         self.addCleanup(scratch.cleanup)
         self.root = Path(scratch.name).resolve()
+        self.checkout, self.here = ROOT, HERE
         self.run = self.root / "run"
         self.archive_root = self.root / "archive"
         self.history_root = self.root / "original"
@@ -60,22 +63,156 @@ class OwnerDispatchTest(unittest.TestCase):
         self.fixture = probes.fixture((HERE / "replay_test.odin").read_text())
         self.controls = {row[0]: row for row in schema.CONTROLS}
         self.refusals = {site: f"synthetic refusal for {site}" for site in check.REFUSALS}
-        for path in (self.run, self.archive_root, self.mutations):
+        self.staged = staged
+        if staged:
+            self.prepare_stage_checkout()
+        for path in (self.archive_root, self.mutations):
             dispatch._mkdir(path)
+        if not staged:
+            dispatch._mkdir(self.run)
 
         self.prepare_corpora(full)
         self.review = self.review_builds()
         self.plan = check.owner_plan(self.run, self.inventory, self.modes, self.review, self.mutations)
         self.producers = iter(self.plan.producers)
-        bound = read(HERE / "replay_test.odin", cap=check.LOG_LIMIT)[0]
-        self.enterContext(patch.object(check, "read_checkout", return_value=((bound,), self.fixture)))
         origin = SimpleNamespace(__file__=__file__, run=self.formal_child, revalidate=self.revalidate_origin)
         self.enterContext(patch.object(dispatch, "_origin", return_value=origin))
         self.enterContext(patch.object(subprocess, "Popen", side_effect=self.child))
+        if staged:
+            self.prepare_stage_reviews()
+            return
+        bound = read(HERE / "replay_test.odin", cap=check.LOG_LIMIT)[0]
+        self.enterContext(patch.object(check, "read_checkout", return_value=((bound,), self.fixture)))
         self.owner = check.OrderedDispatch(
             self.run, revision=REVISION, inputs=(HERE / "inventory-v1.tsv",), plan=self.plan,
             review=self.review, mutations_root=self.mutations,
         )
+
+    def prepare_stage_checkout(self):
+        self.checkout = self.root / "checkout"
+        self.here = self.checkout / schema.REPLAY_PACKAGE[1:]
+        self.run = self.checkout / ".raven/run"
+        self.run.parent.mkdir(parents=True, mode=0o700)
+        self.vendor = self.checkout / "vendor/raven/quint-odin/synthetic.odin"
+        files = (*check.BOUND_FILES, *(schema.IMAGE_PACKAGE[1:] + "/" + filename
+                                       for filename in ("transition.odin", "types.odin", "mutants_test.odin")))
+        self.tracked = [path for path in files if path.endswith(".odin")]
+        for name in files:
+            target = self.checkout / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            # Only the model, version pin and probe fixture need real content.
+            raw = (ROOT / name).read_bytes() if name in (MODEL, "mise.toml") or name.endswith(
+                ("/replay_test.odin", "/probes.py")) else f"synthetic checkout file {name}\n".encode()
+            dispatch._write(target, raw)
+        self.vendor.parent.mkdir(parents=True)
+        dispatch._write(self.vendor, b"inert vendor closure fixture\n")
+        self.enterContext(patch.multiple(check, ROOT=self.checkout, HERE=self.here, git=self.stage_git))
+        self.enterContext(patch.object(inventory, "ROOT", self.checkout))
+        script = self.checkout / alias_capture.SCRIPT.relative_to(ROOT)
+        self.enterContext(patch.multiple(alias_capture, ROOT=self.checkout, SCRIPT=script))
+
+    def stage_git(self, checkout, action, *args):
+        self.assertEqual(checkout, self.checkout)
+        if action == "ls-tree" and args[0] == "-z":
+            self.assertEqual(args, ("-z", REVISION, "--", "vendor/raven"))
+            return f"160000 commit {RAVEN}\tvendor/raven\0".encode()
+        if action == "ls-tree":
+            self.assertEqual(args, ("-rz", "--name-only", REVISION, "--",
+                                    schema.IMAGE_PACKAGE[1:], schema.REPLAY_PACKAGE[1:]))
+            return b"".join(os.fsencode(path) + b"\0" for path in self.tracked)
+        if action == "show":
+            commit, name = args[0].split(":", 1)
+            self.assertEqual(commit, REVISION)
+            return (self.checkout / name).read_bytes()
+        return {
+            ("rev-parse", "--show-toplevel"): os.fsencode(self.checkout) + b"\n",
+            ("rev-parse", "HEAD"): (REVISION + "\n").encode(),
+            ("status", "--porcelain", "--untracked-files=all"): b"",
+        }[(action, *args)]
+
+    def prepare_stage_reviews(self):
+        dispatch._mkdir(self.history_root)
+        history = self.history_root / "imgalias3.json"
+        dispatch._write(history, self.alias_args["historical"].path.read_bytes())
+        self.enterContext(patch.object(check, "historical", return_value=(
+            [read(history)[0]], {"archiveOriginal": str(self.history_root)},
+        )))
+        self.mount_checks = 0
+
+        def mount_status(_):
+            self.mount_checks += 1
+            writable = self.fault == "custody-exit" and self.mount_checks > 3
+            return SimpleNamespace(f_flag=0 if writable else os.ST_RDONLY)
+
+        self.enterContext(patch.object(held.os, "fstatvfs", side_effect=mount_status))
+        records_dir = self.root / "reviews"
+        dispatch._mkdir(records_dir)
+        self.index_path = records_dir / "index.json"
+        self.review["diagnostic"].update(
+            vectorSha256=inventory.VECTOR_SHA, archive=str(self.archive_root), custody=str(self.history_root),
+            source=dict.fromkeys(schema.LANES, MODEL), compiler=str(self.compiler),
+            toolFiles={str(self.compiler): pin(self.compiler)["sha256"]},
+            dependencies={mode: deepcopy(self.review["builds"]["byMode"][mode]["replay"]["dependencies"])
+                          for mode in self.modes},
+        )
+        self.review["rosters"]["guardSource"] = pin(self.checkout / schema.GUARD_SOURCE[1:])
+        self.review["profile"] = json.loads(self.alias_args["profile"].path.read_bytes())
+        executable = self.alias_args["interpreter"].path
+        independent = self.root / "independent"
+        dispatch._mkdir(independent)
+
+        def artifact(name, raw=None, *, stream=False):
+            data = f"synthetic {name}\n".encode() if raw is None else raw
+            path = independent / name
+            dispatch._write(path, data)
+            return pin(path, data) | ({"length": len(data)} if stream else {})
+
+        self.review["transcripts"] = {"model": MODEL, "samples": {
+            lane: {
+                "originKey": digest(lane.encode()), "origin": artifact(f"{lane}-receipt"),
+                "launch": {
+                    "executable": pin(executable),
+                    "argv": [str(executable), "-B", str(self.checkout / "scripts/migration/formal.py"),
+                             "--reason", "formal-origin:" + "a" * 32, *schema.FORMAL_COMMANDS[lane][:-1],
+                             str(independent / schema.FORMAL_COMMANDS[lane][-1])],
+                    "cwd": str(self.checkout), "environmentSha256": digest(b"{}"),
+                    "attemptTimeoutSeconds": 180, "exit": 0,
+                    "stdout": artifact(f"{lane}-stdout", stream=True),
+                    "stderr": artifact(f"{lane}-stderr", b"", stream=True),
+                },
+            } for lane in schema.LANES
+        }}
+        self.review["comparisons"] = {
+            "historicalAlias": pin(history), "grouped": artifact("grouped"),
+            "lowering": {key: artifact(key) for key in schema.LOWERING},
+            "originals": {
+                key: {"originKey": digest(key.encode()), "origin": artifact(f"{key}-origin"),
+                      "record": artifact(f"{key}-inspection")}
+                for key in ("check", "safe", *schema.REFUTATIONS)
+            },
+        }
+        for name, record in self.review.items():
+            record.update(version=1, revision=REVISION)
+            if name != "diagnostic":
+                record["raven"] = RAVEN
+
+    def stage_index(self, *, validate=True, **overrides):
+        index = {"version": 1, "revision": REVISION, "raven": RAVEN, "modes": list(self.modes)}
+        for name, record in self.review.items():
+            path = self.index_path.parent / f"{name}.json"
+            path.write_bytes(canonical(record))
+            index[name] = pin(path)
+        index.update(overrides)
+        if validate:
+            schema.validate(index, self.review, modes=self.modes)
+        self.index_path.write_bytes(canonical(index))
+        return Input(self.index_path, digest(self.index_path.read_bytes()))
+
+    def run_stage(self, pin, **overrides):
+        with patch.object(check, "_stage_authorization"):
+            args = dict(revision=REVISION, archive=self.archive_root, run=self.run,
+                        review=pin, mutations_root=self.mutations)
+            return check.stage(**(args | overrides))
 
     def prepare_corpora(self, full):
         frozen = inventory.expected_inventory()
@@ -121,11 +258,12 @@ class OwnerDispatchTest(unittest.TestCase):
                     }
 
         self.inventory = Inventory(tuple(entries["directed"]), tuple(entries["random"]))
-        self.archive = Archive(self.archive_root, self.inventory)
         sources = dict.fromkeys(entries, MODEL)
-        for mode in self.modes:
-            check.prepare_mode(self.run, mode, self.mutations, self.fixture)
-            self.archive.copy(self.run / mode / "snapshots", self.run / mode / "staging", sources)
+        if not self.staged:
+            self.archive = Archive(self.archive_root, self.inventory)
+            for mode in self.modes:
+                check.prepare_mode(self.run, mode, self.mutations, self.fixture)
+                self.archive.copy(self.run / mode / "snapshots", self.run / mode / "staging", sources)
         for module in (check, inventory, alias_capture):
             self.enterContext(patch.object(module, "expected_inventory", return_value=self.inventory))
 
@@ -139,6 +277,13 @@ class OwnerDispatchTest(unittest.TestCase):
             self.enterContext(patch.object(check, "producers", return_value=(directed, random)))
             self.enterContext(patch.object(alias_capture, "TOTALS", dict.fromkeys(entries, (1, 2))))
 
+        if self.staged:
+            for lane, record in lanes.items():
+                original = Path(record["heldSample"]["path"])
+                copy = self.root / f"{lane}-held-sample" / original.name
+                dispatch._mkdir(copy.parent)
+                dispatch._write(copy, original.read_bytes())
+                record["heldSample"] = pin(copy)
         profile = self.root / "profile.json"
         profile_raw = canonical({
             "version": 1, "revision": REVISION, "raven": RAVEN, "variables": VARS, "lanes": lanes,
@@ -154,7 +299,7 @@ class OwnerDispatchTest(unittest.TestCase):
         dispatch._write(interpreter, b"inert interpreter fixture")
         interpreter.chmod(0o700)
         self.alias_args = {
-            "archive": self.archive, "profile": Input(profile, digest(profile_raw)),
+            "archive": None if self.staged else self.archive, "profile": Input(profile, digest(profile_raw)),
             "raven": RAVEN, "sources": sources, "historical_root": self.history_root,
             "historical": Input(historical, digest(historical_raw)),
             "interpreter": Input(interpreter, digest(interpreter.read_bytes())),
@@ -169,13 +314,18 @@ class OwnerDispatchTest(unittest.TestCase):
         self.compiler.chmod(0o700)
         probe_fixture = self.root / "reviewed-probe.json"
         dispatch._write(probe_fixture, self.fixture)
-        self.version = tomllib.loads((ROOT / "mise.toml").read_text())["tools"]["odin"]
+        self.version = tomllib.loads((self.checkout / "mise.toml").read_text())["tools"]["odin"]
         sources = {
-            "replay": (HERE / "main.odin", HERE / "wire.odin", HERE / "compare.odin"),
-            "desktopimageTests": tuple(ROOT / "odin/desktopimage" / file
+            "replay": (self.here / "main.odin", self.here / "wire.odin", self.here / "compare.odin"),
+            "desktopimageTests": tuple(self.checkout / "odin/desktopimage" / file
                                        for file in ("mutants_test.odin", "transition.odin", "types.odin")),
-            "replayTests": (HERE / "main.odin", HERE / "wire.odin", HERE / "compare.odin", HERE / "replay_test.odin"),
+            "replayTests": (self.here / "main.odin", self.here / "wire.odin", self.here / "compare.odin",
+                            self.here / "replay_test.odin"),
         }
+        if self.staged:
+            runtime = (*sources["desktopimageTests"][1:], self.vendor)
+            for target in ("replay", "replayTests"):
+                sources[target] += runtime
         builds = {
             target: {
                 "dependencies": {
@@ -192,7 +342,7 @@ class OwnerDispatchTest(unittest.TestCase):
             "builds": {"compiler": pin(self.compiler), "toolchain": [pin(self.compiler), pin(linker)],
                        "compilerVersion": self.version, "byMode": dict.fromkeys(self.modes, builds)},
             "rosters": {
-                "probeSource": pin(HERE / "probes.py"), "probeFixture": pin(probe_fixture),
+                "probeSource": pin(self.here / "probes.py"), "probeFixture": pin(probe_fixture),
                 "controls": [dict(zip(("name", "count", "exit", "site", "row", "field"), row, strict=True))
                              for row in schema.CONTROLS],
                 "guards": [dict(zip(("effect", "observation", "afterFailure", "admit", "match", "claim"),
@@ -220,7 +370,7 @@ class OwnerDispatchTest(unittest.TestCase):
         else:
             self.assertIsNone(outputs)
         receipt = {"inputs": {"argv": recipe, "files": {
-            MODEL: {"resolved": MODEL, "sha256": digest((ROOT / MODEL).read_bytes())},
+            MODEL: {"resolved": MODEL, "sha256": digest((self.checkout / MODEL).read_bytes())},
         }}, "products": products}
         self.origins[tuple(recipe)] = deepcopy(receipt)
         return receipt
@@ -255,7 +405,7 @@ class OwnerDispatchTest(unittest.TestCase):
 
     def child(self, argv, *, cwd, env, stdin, stdout, stderr, process_group):
         """Emit child bytes and files while both real foreground loggers run."""
-        self.assertEqual(cwd, ROOT)
+        self.assertEqual(cwd, self.checkout)
         self.assertEqual(stdin, subprocess.DEVNULL)
         self.assertEqual(process_group, 0)
         mode_dir = Path(env["HOME"]).parent
@@ -299,11 +449,17 @@ class OwnerDispatchTest(unittest.TestCase):
             stdout.write(out)
             stderr.write(err)
 
-        def wait(*, timeout):
+        timing_out = self.fault == "replay-timeout" and Path(argv[-1]) in self.operands
+
+        def wait(*, timeout=None):
+            if timing_out:
+                if timeout is not None:
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                return -9
             self.assertEqual(timeout, 30 if argv[1:] == ("version",) else 180)
             return status
 
-        return SimpleNamespace(wait=wait, returncode=status)
+        return SimpleNamespace(wait=wait, returncode=status, pid=42)
 
     def build_child(self, argv, mode):
         compiler, action, package, optimize, *flags = argv
@@ -311,9 +467,9 @@ class OwnerDispatchTest(unittest.TestCase):
         binary = Path(out.removeprefix("-out:"))
         dependencies = Path(graph.removeprefix("-export-dependencies-file:"))
         target, expected_package, graph_name = {
-            "desktop-image-replay": ("replay", HERE, "dependencies.json"),
-            "desktopimage-tests": ("desktopimageTests", ROOT / "odin/desktopimage", "desktopimageTests-dependencies.json"),
-            "desktop-image-replay-tests": ("replayTests", HERE, "replayTests-dependencies.json"),
+            "desktop-image-replay": ("replay", self.here, "dependencies.json"),
+            "desktopimage-tests": ("desktopimageTests", self.checkout / "odin/desktopimage", "desktopimageTests-dependencies.json"),
+            "desktop-image-replay-tests": ("replayTests", self.here, "replayTests-dependencies.json"),
         }[binary.name]
         self.children.append(f"{mode}-build-{target}")
         test_flags = [] if target == "replay" else [
@@ -343,7 +499,10 @@ class OwnerDispatchTest(unittest.TestCase):
             self.children.append((mode, path))
             self.assertEqual(argv[1:], (str(rows), str(path)))
             self.assertEqual(digest(path.read_bytes()), sha)
-            return 0, f"Replayed 1 traces and {rows} rows\n".encode(), b""
+            if self.fault == "replay-status":
+                return 2, b"", b"synthetic replay refusal\n"
+            line = f"Replayed 1 traces and {rows} rows"
+            return 0, (line + ("" if self.fault == "replay-line" else "\n")).encode(), b""
         if path.parent.name == "probes":
             name = path.name.removesuffix(".itf.json")
             self.children.append(f"{mode}-probe-{name}")
@@ -548,6 +707,192 @@ class OwnerDispatchTest(unittest.TestCase):
     def test_full_release_owner_finishes_with_a_comparison_per_mode(self):
         self.assert_complete(release=True)
 
+    def assert_stage_aggregate(self, *, release):
+        self.setup_owner(release=release, staged=True)
+        index = self.stage_index()
+        drive = check._drive_stage
+
+        def locked(owner, plan, inputs):
+            with held.directory(self.archive_root) as fd:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertFalse((self.run / "aggregate.json").exists())
+            drive(owner, plan, inputs)
+
+        with patch.object(check, "_drive_stage", side_effect=locked):
+            result = self.run_stage(index)
+        self.assertEqual(result, self.run / "aggregate.json")
+        self.assertEqual(self.mount_checks, 6)
+        with held.directory(self.archive_root) as fd:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        body = json.loads(result.read_bytes())
+        self.assertIs(body["accepted"], False)
+        self.assertEqual(body["modes"], list(self.modes))
+        self.assertEqual((body["revision"], body["raven"], body["vectorSha256"]),
+                         (REVISION, RAVEN, inventory.VECTOR_SHA))
+        self.assertEqual(body["review"]["index"]["sha256"], index.sha256)
+        self.assertEqual(set(body["review"]["records"]), set(schema.RECORDS))
+        manifest = dispatch.revalidate(body["completion"], checkout=self.checkout,
+                                       owner=body["owner"], revision=REVISION)
+        self.assertIn(str(self.here / "review_index.py"), {item["operand"] for item in manifest["inputs"]})
+        journal = [self.record(entry) for entry in body["journal"]]
+        self.assertEqual([item["ordinal"] for item in journal], list(range(len(journal))))
+        self.assertEqual([item["record"] for item in journal if item["phase"] == "commands"],
+                         manifest["commands"])
+        self.assertEqual([item["record"] for item in journal if item["phase"] == "aliases"], [body["aliases"]])
+        self.assertEqual([item["record"] for item in journal if item["phase"] == "version"],
+                         [body["preflights"][mode] for mode in self.modes])
+        self.assertEqual([item["record"] for item in journal if item["phase"] == "probes"],
+                         [body["probes"][mode] for mode in self.modes])
+        for mode in self.modes:
+            comparison = self.record(body["comparisons"][mode])
+            self.assertTrue(comparison["equal"])
+            self.assertEqual(comparison["mode"], mode)
+            self.assertEqual(len(body["snapshots"][mode]["files"]), 2)
+            self.assertEqual(len(body["probes"][mode]), 21)
+        self.assertEqual(self.record(body["aliases"])["comparison"]["sha256"],
+                         body["comparisons"]["none"]["sha256"])
+        raw = result.read_bytes()
+        with self.assertRaises(FileExistsError):
+            check._publish_stage(self.run, held.identity(self.run.lstat()), body)
+        self.assertEqual(result.read_bytes(), raw)
+
+    def test_stage_aggregates_default_policy(self):
+        self.assert_stage_aggregate(release=False)
+
+    def test_stage_aggregates_release_policy(self):
+        self.assert_stage_aggregate(release=True)
+
+    def test_stage_requires_authorization_even_with_a_valid_index(self):
+        self.setup_owner(staged=True)
+        with self.assertRaisesRegex(Rejected, "no authorized launch"):
+            check.stage(REVISION, self.archive_root, self.run, self.stage_index(), self.mutations)
+        self.assertFalse(self.run.exists())
+        self.assertEqual(self.children, [])
+
+    def test_stage_rejects_invalid_index_and_incomplete_review_before_children(self):
+        self.setup_owner(staged=True)
+        for key, value in (("revision", RAVEN), ("raven", REVISION), ("modes", ["none", "speed"])):
+            with self.subTest(key=key), self.assertRaisesRegex(Rejected, f"index.{key}"):
+                self.run_stage(self.stage_index(validate=False, **{key: value}))
+        records = deepcopy(self.review)
+        cases = (
+            ("archive", lambda: self.review["diagnostic"].update(archive=str(self.history_root))),
+            ("vectorSha256", lambda: self.review["diagnostic"].update(vectorSha256="0" * 64)),
+            ("source_files", lambda: self.review["diagnostic"]["dependencies"]["none"]["source_files"].clear()),
+            ("builds.none.replay", lambda: self.review["builds"]["byMode"]["none"]["replay"].pop("link")),
+        )
+        for pattern, change in cases:
+            self.review = deepcopy(records)
+            change()
+            with self.subTest(pattern=pattern), self.assertRaisesRegex(Rejected, pattern):
+                self.run_stage(self.stage_index(validate=False))
+        self.assertFalse(self.run.exists())
+        self.assertEqual(self.children, [])
+
+    def test_stage_refuses_root_review_and_evidence_overlaps(self):
+        self.setup_owner(staged=True)
+        index = self.stage_index()
+        with self.assertRaisesRegex(Rejected, "overlapping owner roots"):
+            self.run_stage(index, mutations_root=self.archive_root / "mutation")
+        with self.assertRaisesRegex(Rejected, "overlapping owner roots"):
+            self.run_stage(index, archive=self.run)
+        index_raw = index.path.read_bytes()
+        blocked = self.archive_root / "index.json"
+        dispatch._write(blocked, index_raw)
+        with self.assertRaisesRegex(Rejected, "review file overlaps"):
+            self.run_stage(Input(blocked, index.sha256))
+        blocked.unlink()
+        original_grouped = self.review["comparisons"]["grouped"]
+        for root in (self.archive_root, self.run, self.mutations):
+            with self.subTest(root=root), self.assertRaisesRegex(Rejected, "input overlaps an owner root"):
+                self.review["comparisons"]["grouped"] = original_grouped | {"path": str(root / "grouped")}
+                self.run_stage(self.stage_index())
+        build_record = pin(index.path.parent / "builds.json")
+        self.review["comparisons"]["grouped"] = build_record
+        with self.assertRaisesRegex(Rejected, "named evidence overlaps a review file"):
+            self.run_stage(self.stage_index())
+        repeated = self.review["comparisons"]["lowering"]
+        repeated["imgcmp4"] = dict(repeated["imgvariant"])
+        with self.assertRaisesRegex(Rejected, "overlapping named evidence"):
+            self.run_stage(self.stage_index())
+        self.assertFalse(self.run.exists())
+        self.assertEqual(self.children, [])
+
+    def test_stage_rejects_enabled_generated_metadata_before_children(self):
+        self.setup_owner(staged=True)
+        self.review["profile"]["lanes"]["random"]["generated"] = {"timestamp": {"held": 1, "current": 2}}
+        with self.assertRaisesRegex(Rejected, "generated must be empty"):
+            self.run_stage(self.stage_index())
+        self.assertFalse(self.run.exists())
+        self.assertEqual(self.children, [])
+
+    def assert_stage_child_failure(self, fault, message):
+        self.setup_owner(staged=True)
+        self.fault = fault
+        drive = check._drive_stage
+
+        def capture(owner, plan, inputs):
+            self.owner = owner
+            drive(owner, plan, inputs)
+
+        with patch.object(check, "_drive_stage", side_effect=capture), patch.object(dispatch.os, "killpg") as kill:
+            with self.assertRaisesRegex(Rejected, message):
+                self.run_stage(self.stage_index())
+        self.assertEqual(kill.call_count, int(fault == "replay-timeout"))
+        self.assertFalse((self.run / "aggregate.json").exists())
+        self.assert_latched(self.owner.invoke, "none-held-directed-0")
+
+    def test_stage_latches_after_replay_timeout(self):
+        self.assert_stage_child_failure("replay-timeout", "uncompleted child.*timeout")
+
+    def test_stage_latches_after_wrong_replay_exit(self):
+        self.assert_stage_child_failure("replay-status", "unexpected status")
+
+    def test_stage_latches_after_missing_replay_line_terminator(self):
+        self.assert_stage_child_failure("replay-line", "wrong raw replay line")
+
+    def assert_stage_drift(self, relative, message, *, replace_file=False, external=False):
+        self.setup_owner(release=True, staged=True)
+        finish = check.OrderedDispatch.finish
+        path = (self.root if external else self.run) / relative
+
+        def tamper(owner):
+            completion = finish(owner)
+            if replace_file:
+                replacement = path.with_suffix(".replacement")
+                dispatch._write(replacement, path.read_bytes())
+                replacement.replace(path)
+            else:
+                path.write_bytes(path.read_bytes() + b"changed")
+            return completion
+
+        with patch.object(check.OrderedDispatch, "finish", tamper), self.assertRaisesRegex(Rejected, message):
+            self.run_stage(self.stage_index())
+        self.assertTrue((self.run / "current/completion.json").exists())
+        self.assertFalse((self.run / "aggregate.json").exists())
+
+    def test_stage_refuses_changed_speed_comparison(self):
+        self.assert_stage_drift("speed/corpus-comparison.json", "evidence changed")
+
+    def test_stage_refuses_changed_alias_evidence(self):
+        self.assert_stage_drift("none/aliases/alias-evidence.json", "evidence changed")
+
+    def test_stage_refuses_same_byte_current_product_replacement(self):
+        self.assert_stage_drift("current/products/random/0.itf.json", "evidence identity changed", replace_file=True)
+
+    def test_stage_refuses_same_byte_reviewed_sample_replacement(self):
+        self.assert_stage_drift("random-sample/0.itf.json", "evidence identity changed",
+                                replace_file=True, external=True)
+
+    def test_stage_refuses_custody_exit_failure(self):
+        self.setup_owner(staged=True)
+        self.fault = "custody-exit"
+        with self.assertRaisesRegex(Rejected, "archive mount is writable"):
+            self.run_stage(self.stage_index())
+        self.assertTrue((self.run / "current/completion.json").exists())
+        self.assertFalse((self.run / "aggregate.json").exists())
+
     def assert_latched(self, action, label):
         count = len(self.children)
         with self.assertRaisesRegex(Rejected, "unexpected ordered dispatch"):
@@ -569,7 +914,7 @@ class OwnerDispatchTest(unittest.TestCase):
         self.assertEqual(outcome["exit"], 0)
         self.assertIn(b"version dev-0000-00", check.stream(outcome, "stdout"))
         self.assertEqual(check.stream(outcome, "stderr"), b"")
-        self.assert_latched(self.owner.invoke, "none-build-replay")
+        self.assert_latched(self.owner.preflight, "none")
 
     def test_hardlinked_compiler_refuses_preflight_before_child(self):
         self.setup_owner()
@@ -589,7 +934,7 @@ class OwnerDispatchTest(unittest.TestCase):
             self.owner.invoke("none-build-replay")
         graph = self.run / "none/dependencies.json"
         self.assertEqual(json.loads(graph.read_bytes())["load_files"], [])
-        self.assert_latched(self.owner.invoke, "none-build-desktopimageTests")
+        self.assert_latched(self.owner.invoke, "none-build-replay")
 
     def test_same_byte_replacement_of_built_binary_refuses_before_native_child(self):
         self.setup_owner()
@@ -617,7 +962,7 @@ class OwnerDispatchTest(unittest.TestCase):
         self.fault = "native-roster"
         with self.assertRaisesRegex(Rejected, "did not run exactly"):
             self.owner.invoke("none-test-desktopimageTests")
-        self.assert_latched(self.owner.invoke, "none-build-replayTests")
+        self.assert_latched(self.owner.invoke, "none-test-desktopimageTests")
 
     def test_release_replay_before_its_comparison_latches(self):
         self.setup_owner(release=True)
@@ -646,7 +991,7 @@ class OwnerDispatchTest(unittest.TestCase):
             with self.assertRaisesRegex(Rejected, "incomplete auxiliary probe set"):
                 self.owner.probe_mode("none")
         self.assertEqual(self.children[-1], "none-probe-first-of-two")
-        self.assert_latched(self.owner.mutate, "none-fixture")
+        self.assert_latched(self.owner.probe_mode, "none")
 
     def test_closure_refuses_changed_probe_preflight_build_and_journal_evidence(self):
         self.ready_for_probes()
@@ -680,4 +1025,4 @@ class OwnerDispatchTest(unittest.TestCase):
             self.owner.mutate("none-fixture")
         self.assertEqual((self.mutations / "none/fixture.itf.json").read_bytes(), self.fixture)
         self.assertEqual(self.children.count("none-mutation"), 2)
-        self.assert_latched(self.owner.mutate, "none-fixture")
+        self.assert_latched(self.owner.invoke, "none-fixture-mutant")

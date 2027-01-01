@@ -18,9 +18,11 @@ from inventory import (HELD, HERE, LANES, LIVE, MAX_BYTES, MODEL, ROOT, VECTOR, 
 import proof_dispatch as dispatch
 
 from derive_inventory import HEX, PINS, canonical, decode, digest, model_runs, origin, reconstruct
-from held import Archive, custody, identity, read, recheck, sync_directory
+from held import Archive, Mark, custody, directory, identity, read, recheck, sync_directory
 import probes
 import alias_capture
+from corpus_compare import _rows
+from review_index import load_index
 import review_schema_v1 as schema
 
 
@@ -35,11 +37,15 @@ SOURCE_SPELLINGS = {
 }
 BOUND_FILES = (
     MODEL, "mise.toml", "scripts/check_modes.py", "tests/proof_dispatch.py", "tests/native_tests.py",
-    "tests/desktop_delivery/image/alias_evidence.py",
+    "tests/desktop_delivery/image/alias_evidence.py", "tests/parallel/pool.py",
+    *(f"scripts/migration/{name}.py" for name in (
+        "formal_origin", "formal", "formal_evidence", "formal_toolhash", "formal_transcripts",
+        "run_checks", "run_workflow",
+    )),
     *(str(path.relative_to(ROOT)) for path in (
         HERE / "check.py", HERE / "held.py", HERE / "inventory.py", HERE / "derive_inventory.py",
         HERE / "probes.py", HERE / "alias_capture.py", HERE / "corpus_compare.py",
-        HERE / "review_schema_v1.py", VECTOR, HERE / "main.odin", HERE / "wire.odin",
+        HERE / "review_index.py", HERE / "review_schema_v1.py", VECTOR, HERE / "main.odin", HERE / "wire.odin",
         HERE / "compare.odin", HERE / "replay_test.odin",
     )),
 )
@@ -657,6 +663,284 @@ def load_review(path, expected, checkout, revision, archive, mode):
     _require(type(configured) is str and re.fullmatch(r"dev-[0-9]{4}-[0-9]{2}", configured),
              "unrecognized checkout compiler pin")
     return mark, body, compiler, configured, tools, closure
+
+
+def _stage_authorization():
+    # Opening this gate requires reviewed real tool/link capture and separate
+    # coordinator authority. A valid index authenticates inputs only.
+    raise Rejected("ordinary image stage has no authorized launch")
+
+
+def _disjoint_roots(*roots):
+    existing = set()
+    for index, left in enumerate(roots):
+        canonical_operand(left)
+        for right in roots[:index]:
+            _require(not (left.is_relative_to(right) or right.is_relative_to(left)),
+                     f"overlapping owner roots: {left} and {right}")
+        try:
+            info = left.lstat()
+        except FileNotFoundError:
+            continue
+        physical = info.st_dev, info.st_ino
+        _require(physical not in existing, f"aliased owner root: {left}")
+        existing.add(physical)
+
+
+def _stage_checkout(revision):
+    check_revision(ROOT, revision)
+    gitlink = git(ROOT, "ls-tree", "-z", revision, "--", "vendor/raven")
+    match = re.fullmatch(rb"160000 commit ([0-9a-f]{40})\tvendor/raven\0", gitlink)
+    _require(match is not None, "missing reviewed Raven gitlink")
+    tracked = git(ROOT, "ls-tree", "-rz", "--name-only", revision, "--",
+                  schema.IMAGE_PACKAGE[1:], schema.REPLAY_PACKAGE[1:])
+    paths = frozenset(ROOT / os.fsdecode(path) for path in tracked.split(b"\0") if path)
+    return match[1].decode("ascii"), paths
+
+
+def _stage_references(records):
+    """Keep distinct evidence roles while permitting shared build inputs."""
+    review = records["diagnostic"]
+    rosters = records["rosters"]
+    builds = schema.Pins()
+    schema.diagnostic(review, tuple(review["dependencies"]), builds)
+    schema.builds(records["builds"], tuple(review["dependencies"]), review, rosters["guardSource"], builds)
+    for name in ("guardSource", "probeSource"):
+        builds.add(rosters[name], f"rosters.{name}")
+
+    class EvidencePins(schema.Pins):
+        def __init__(self):
+            super().__init__()
+            self.roles = {}
+
+        def add(self, value, at, *, stream=False):
+            # A common executable may have been used by both reviewed samples.
+            role = "transcript interpreter" if at.endswith(".launch.executable") else at
+            path = value["path"]
+            _require(path not in builds.by_path and self.roles.setdefault(path, role) == role,
+                     f"overlapping named evidence: {path}")
+            super().add(value, at, stream=stream)
+
+    evidence = EvidencePins()
+    schema.profile(records["profile"], review, evidence)
+    evidence.add(rosters["probeFixture"], "rosters.probeFixture")
+    schema.transcripts(records["transcripts"], evidence)
+    schema.comparisons(records["comparisons"], evidence)
+    return builds, evidence
+
+
+def _stage_marks(index, records, roots, historical_root, bound):
+    reviews = (index.index_mark, *index.record_marks.values())
+    builds, evidence = _stage_references(records)
+    paths = builds.by_path.keys() | evidence.by_path.keys()
+    review_paths = {str(mark.path) for mark in reviews}
+    sealed_paths = {str(mark.path) for mark in bound}
+    _require(not sealed_paths.intersection(review_paths | evidence.by_path.keys()),
+             "review or named evidence overlaps a sealed helper")
+    historic_alias = Path(records["comparisons"]["historicalAlias"]["path"])
+    for path in map(Path, review_paths | paths):
+        _require(not any(path.is_relative_to(root) for root in roots),
+                 f"input overlaps an owner root: {path}")
+        _require(not path.is_relative_to(historical_root) or
+                 path == historic_alias == historical_root / "imgalias3.json",
+                 f"input overlaps historical custody: {path}")
+    _require(not paths & review_paths, "named evidence overlaps a review file")
+
+    executable_paths = {sample["launch"]["executable"]["path"]
+                        for sample in records["transcripts"]["samples"].values()}
+    marks = {}
+    identities = {mark.identity[:2] for mark in reviews}
+    for value, sha in sorted((builds.by_path | evidence.by_path).items()):
+        path = Path(value)
+        if value in executable_paths:
+            mark = alias_capture._interpreter_mark(path, sha)
+        elif value in builds.by_path:
+            # Build inputs may be large. Use the existing streaming descriptor
+            # with the same single-link rule used by Dispatch.
+            with directory(path.parent):
+                before = identity(path.lstat())
+                checked = dispatch._describe(path)
+                _require(checked["sha256"] == sha and identity(path.lstat()) == before,
+                         f"reviewed build input changed: {path}")
+            mark = Mark(path, before, sha)
+        else:
+            length = evidence.lengths.get(value)
+            cap = length if length is not None else LOG_LIMIT
+            mark, _ = read(path, expected=sha, cap=cap, empty=length == 0)
+            _require(length is None or mark.identity[6] == length, f"wrong reviewed stream length: {path}")
+        _require(mark.identity[:2] not in identities, f"reused input identity: {path}")
+        identities.add(mark.identity[:2])
+        marks[path] = mark
+    return marks
+
+
+def _stage_samples(profile, plan, marks):
+    for lane, record in profile["lanes"].items():
+        schema.literal(record["generated"], {}, f"profile.{lane}.generated must be empty")
+        held, current = (Path(record[key]["path"]) for key in ("heldSample", "currentSample"))
+        entries = {entry.case.name: entry for entry in getattr(plan, lane)}
+        _require(held.name == current.name and held.name in entries,
+                 f"profile.{lane}: sample position differs from the vector")
+        entry = entries[held.name]
+        for path, expected in ((held, entry.file_sha256), (current, marks[current].sha256)):
+            mark, raw = read(path, expected=expected)
+            _require(mark == marks[path], f"sample identity changed: {path}")
+            doc, rows = _rows(raw, entry.case.rows)
+            schema.trace_metadata(record, doc["#meta"], run=held.name.removesuffix(".itf.json"),
+                                  actual_sha256=mark.sha256, expected_sha256=expected)
+            _require(digest(canonical(rows)) == entry.rows_sha256, f"sample rows differ from the vector: {path}")
+
+
+def _drive_stage(owner, plan, alias_inputs):
+    phases = {label for mutation in plan.mutations
+              for label in (*mutation.baseline, *mutation.mutant, *mutation.restored)}
+    actions = {"producers": owner.produce, "commands": owner.invoke, "version": owner.preflight,
+               "comparison": owner.compare_mode, "probes": owner.probe_mode, "mutations": owner.mutate,
+               "aliases": lambda _: owner.capture_aliases(**alias_inputs)}
+    for phase, label in owner._order:
+        if phase != "commands" or label not in phases:
+            actions[phase](label)
+
+
+def _stage_comparisons(owner, modes):
+    auxiliary = owner._auxiliary
+    aliases = auxiliary["aliases", "aliases"]
+    alias_body = dispatch._decode(dispatch._intact(aliases, private=True, data=True))
+    first = alias_body["comparison"]
+    comparisons = {modes[0]: {key: first[key] for key in ("path", "length", "sha256")}}
+    comparisons.update((mode, auxiliary["comparison", mode]) for mode in modes[1:])
+    for descriptor in comparisons.values():
+        body = dispatch._decode(dispatch._intact(descriptor, private=True, data=True))
+        for pair in body["files"]:
+            for name in ("held", "current"):
+                item = pair[name]
+                mark = Mark(Path(item["path"]), tuple(item["identity"]), item["sha256"])
+                recheck(mark, private=True)
+    return aliases, comparisons
+
+
+def _publish_stage(run, expected_directory, evidence):
+    path = run / "aggregate.json"
+    raw = canonical(evidence) + b"\n"
+    with directory(run) as fd:
+        _require(identity(os.fstat(fd)) == expected_directory, "owner run directory changed before publication")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        with os.fdopen(os.open(path.name, flags, 0o600, dir_fd=fd), "wb") as stream:
+            written = os.fstat(stream.fileno())
+            try:
+                _require(stream.write(raw) == len(raw), f"short aggregate write: {path}")
+                dispatch._sync(stream)
+                stream.close()
+                os.fsync(fd)
+                mark, _ = read(path, expected=digest(raw), cap=len(raw), private=True)
+                _require(mark.identity[:2] == (written.st_dev, written.st_ino), "aggregate file replaced")
+            except BaseException:
+                named = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+                if os.path.samestat(written, named):
+                    os.unlink(path.name, dir_fd=fd)
+                    os.fsync(fd)
+                raise
+    return path
+
+
+def stage(revision: str, archive: Path, run: Path, review: Input, mutations_root: Path) -> Path:
+    """Stage the closed owner and publish its aggregate after custody exits."""
+    try:
+        return _stage(revision, archive, run, review, mutations_root)
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
+        raise Rejected(f"{error}; owner evidence: {run}") from error
+
+
+def _stage(revision, archive, run, review, mutations_root):
+    _stage_authorization()
+    _require(type(review) is Input, "expected an independently pinned owner index")
+    roots = (archive, run, mutations_root)
+    _disjoint_roots(*roots)
+    _require(run.parent.is_relative_to(ROOT / ".raven")
+             and not any(path.is_relative_to(ROOT) or ROOT.is_relative_to(path)
+                         for path in (archive, mutations_root)),
+             "expected a checkout .raven run and separate archive and mutation storage")
+    raven, tracked = _stage_checkout(revision)
+    modes = check_modes.select(("none", "speed"))
+    dispatch._directory(run.parent)
+    dispatch._directory(mutations_root, ())
+    bound, fixture = read_checkout(ROOT, revision)
+    plan = expected_inventory()
+
+    with interruptible(), custody(archive):
+        index = load_index(review, checkout=ROOT, revision=revision, raven=raven, modes=modes,
+                           archive=archive, tracked_sources=tracked, excluded_roots=roots)
+        records = index.records
+        history_root = path_value(records["diagnostic"]["custody"])
+        _disjoint_roots(*roots, history_root)
+        marks = _stage_marks(index, records, roots, history_root, bound)
+        _stage_samples(records["profile"], plan, marks)
+        model = next(mark for mark in bound if mark.path == ROOT / MODEL)
+        history, history_report = historical(history_root, read(model.path, expected=model.sha256)[1])
+        history_marks = {mark.path: mark for mark in history}
+        _require(all(mark == history_marks.get(mark.path, mark) for mark in marks.values()),
+                 "historical evidence changed between reads")
+        held = Archive(archive, plan)
+        sources = records["diagnostic"]["source"]
+        owner_commands = owner_plan(run, plan, modes, records, mutations_root)
+        dispatch._mkdir(run)
+        created = run.lstat()
+        sync_directory(run.parent)
+        snapshots = {}
+        for mode in modes:
+            prepare_mode(run, mode, mutations_root, fixture)
+            dest = run / mode / "snapshots"
+            snapshots[mode] = (dest, *held.copy(dest, run / mode / "staging", sources))
+
+        for snapshot in snapshots.values():
+            held.recheck(*snapshot)
+        index.recheck()
+        owner = OrderedDispatch(run, revision=revision, inputs=tuple(Input(mark.path, mark.sha256) for mark in bound),
+                                plan=owner_commands, review=records, mutations_root=mutations_root)
+        _drive_stage(owner, owner_commands, {
+            "archive": held, "profile": Input(index.record_marks["profile"].path, index.record_marks["profile"].sha256),
+            "raven": raven, "sources": sources, "historical_root": Path(history_report["archiveOriginal"]),
+            "historical": _input_ref(records["comparisons"]["historicalAlias"]),
+            "interpreter": _input_ref(records["transcripts"]["samples"]["directed"]["launch"]["executable"]),
+            "script": Input(alias_capture.SCRIPT, next(mark.sha256 for mark in bound if mark.path == alias_capture.SCRIPT)),
+        })
+        completion = owner.finish()
+        manifest = dispatch.revalidate(completion, checkout=ROOT, owner=owner.owner, revision=revision)
+        owner._check_journal(manifest)
+        aliases, comparisons = _stage_comparisons(owner, modes)
+        for snapshot in snapshots.values():
+            held.recheck(*snapshot)
+        dispatch._directory(mutations_root, modes)
+        for mode in modes:
+            dispatch._directory(mutations_root / mode, ("fixture.itf.json",))
+        for mark in (*bound, *history, *marks.values(), *owner._built_marks.values()):
+            recheck(mark)
+        index.recheck()
+        check_revision(ROOT, revision)
+        _require(modes == check_modes.select(("none", "speed")), "mode policy changed at closure")
+        dispatch._directory(run, ("current", *modes))
+        evidence = {
+            "version": 1, "owner": owner.owner, "revision": revision, "raven": raven, "modes": modes,
+            "vectorSha256": VECTOR_SHA, "accepted": False, "completion": completion,
+            "review": {"index": index.index_mark.evidence(),
+                       "records": {name: mark.evidence() for name, mark in index.record_marks.items()}},
+            "inputs": [mark.evidence() for mark in marks.values()],
+            "history": {"report": history_report, "inputs": [mark.evidence() for mark in history]},
+            "archive": {"root": str(archive), "directories": held.directories,
+                        "files": [mark.evidence() for mark in held.files.values()]},
+            "snapshots": {mode: {"directories": directories, "files": [mark.evidence() for mark in copies.values()]}
+                          for mode, (_, directories, copies) in snapshots.items()},
+            "journal": owner._entries, "aliases": aliases, "comparisons": comparisons,
+            "preflights": {mode: owner._auxiliary["version", mode] for mode in modes},
+            "probes": {mode: owner._auxiliary["probes", mode] for mode in modes},
+        }
+        expected_directory = identity(run.lstat())
+        _require(expected_directory[:2] == (created.st_dev, created.st_ino), "owner run directory identity changed")
+    return _publish_stage(run, expected_directory, evidence)
+
+
+def _input_ref(record):
+    return Input(Path(record["path"]), record["sha256"])
 
 
 def file_marks(paths):

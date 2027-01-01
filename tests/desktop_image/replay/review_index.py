@@ -30,9 +30,11 @@ class ReviewIndex:
             recheck(mark)
 
 
-def _read_record(pin: Input, label: str) -> tuple[Mark, dict[str, Any]]:
+def _read_record(pin: Input, label: str, excluded_roots: tuple[Path, ...]) -> tuple[Mark, dict[str, Any]]:
     schema.absolute(str(pin.path), f"{label}.path")
     schema.hex_string(pin.sha256, 64, f"{label}.sha256")
+    schema.require(not any(pin.path.is_relative_to(root) for root in excluded_roots),
+                   f"{label}: review file overlaps a protected root")
     mark, raw = read(pin.path, expected=pin.sha256, cap=schema.MAX_LOG)
     schema.require(mark.identity[4] == os.geteuid(), f"{label}: review file belongs to another user")
     record = _decode(raw)
@@ -67,7 +69,8 @@ def _check_package_sources(records, checkout: Path, tracked_sources: frozenset[P
 
 
 def load_index(index: Input, *, checkout: Path, revision: str, raven: str,
-               modes: tuple[str, ...], archive: Path, tracked_sources: frozenset[Path]) -> ReviewIndex:
+               modes: tuple[str, ...], archive: Path, tracked_sources: frozenset[Path],
+               excluded_roots: tuple[Path, ...] = ()) -> ReviewIndex:
     """Validate review documents against independent pins and checkout inputs.
 
     The caller supplies the checked revision, Raven gitlink, selected modes,
@@ -82,7 +85,7 @@ def load_index(index: Input, *, checkout: Path, revision: str, raven: str,
     schema.literal(modes, check_modes.select(("none", "speed")), "selected modes")
     schema.absolute(str(checkout), "checkout")
     schema.absolute(str(archive), "archive")
-    index_mark, body = _read_record(index, "index")
+    index_mark, body = _read_record(index, "index", excluded_roots)
     schema.fields(body, ("version", "revision", "raven", "modes", *schema.RECORDS), "index")
     for key, expected in (("version", 1), ("revision", revision), ("raven", raven), ("modes", list(modes))):
         schema.literal(body[key], expected, f"index.{key}")
@@ -98,7 +101,7 @@ def load_index(index: Input, *, checkout: Path, revision: str, raven: str,
     identities = {index_mark.identity[:2]}
     for name in schema.RECORDS:
         ref = body[name]
-        mark, records[name] = _read_record(Input(Path(ref["path"]), ref["sha256"]), name)
+        mark, records[name] = _read_record(Input(Path(ref["path"]), ref["sha256"]), name, excluded_roots)
         schema.require(mark.identity[:2] not in identities, f"index.{name}: reused review file identity")
         identities.add(mark.identity[:2])
         marks[name] = mark
