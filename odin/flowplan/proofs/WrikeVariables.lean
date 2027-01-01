@@ -4212,4 +4212,855 @@ private theorem subtractLanesClear (threshold : Nat) (bound : threshold ≤ 128)
       simp only [subtractLanes, Nat.add_zero, List.all_cons]
       simp [high, stop, accept, next]
 
+
+-- Decimal readback for the positive pageSize projection of .JSON.
+private inductive K where
+  | openBrace | closeBrace | colon | comma | str | integer | float | eof
+  deriving DecidableEq
+
+private structure Tok where
+  kind : K
+  raw : Bytes
+  start : Nat
+
+private def Tok.stop (tok : Tok) : Nat :=
+  tok.start + tok.raw.length
+
+private inductive DecScan where
+  | success (tok : Tok) (rest : Bytes)
+  | invalidNumber (tok : Tok) (rest : Bytes)
+  | outside
+
+private inductive J where
+  | str (bytes : Bytes)
+  | integer (value : Int)
+  | obj (entries : List (Bytes × J))
+
+private def decimalByte (c : UInt8) : Prop :=
+  48 ≤ c.toNat ∧ c.toNat ≤ 57
+
+private instance decimalByteDecidable (c : UInt8) : Decidable (decimalByte c) :=
+  inferInstanceAs (Decidable (48 ≤ c.toNat ∧ c.toNat ≤ 57))
+
+private def digitValue (c : UInt8) : Option Nat :=
+  if decimalByte c then some (c.toNat - 48) else none
+
+private theorem decimalDigitByte (d : Nat) (small : d < 10) :
+    (decimalDigit d).toNat = 48 + d ∧ decimalByte (decimalDigit d) := by
+  have repr : (decimalDigit d).toNat = (48 + d) % 256 := by simp [decimalDigit]
+  rw [Nat.mod_eq_of_lt (show 48 + d < 256 by omega)] at repr
+  refine ⟨repr, ?_⟩
+  unfold decimalByte
+  rw [repr]
+  omega
+
+private theorem digitValueInverse (d : Nat) (small : d < 10) :
+    digitValue (decimalDigit d) = some d := by
+  obtain ⟨repr, digit⟩ := decimalDigitByte d small
+  simp [digitValue, digit, repr]
+
+private def decimalFold (value : Nat) : Bytes → Nat
+  | [] => value
+  | c :: rest => decimalFold (value * 10 + (c.toNat - 48)) rest
+
+private theorem decimalFoldAppend (value : Nat) (xs ys : Bytes) :
+    decimalFold value (xs ++ ys) = decimalFold (decimalFold value xs) ys := by
+  induction xs generalizing value with
+  | nil => rfl
+  | cons c rest ih => exact ih _
+
+private theorem decimalFoldGrows (value : Nat) (xs : Bytes) :
+    value ≤ decimalFold value xs := by
+  induction xs generalizing value with
+  | nil => exact Nat.le_refl _
+  | cons c rest ih =>
+    exact Nat.le_trans (by omega : value ≤ value * 10 + (c.toNat - 48)) (ih _)
+
+private theorem decimalLoopValue (fuel n : Nat) (enough : n < fuel) (pos : 0 < n) :
+    let w := decimalLoop fuel n
+    (∀ c ∈ w, decimalByte c) ∧ decimalFold 0 w = n ∧
+    ∃ c rest, w = c :: rest ∧ 48 < c.toNat := by
+  induction fuel generalizing n with
+  | zero => omega
+  | succ fuel ih =>
+    by_cases small : n < 10
+    · obtain ⟨repr, digit⟩ := decimalDigitByte n small
+      simp only [decimalLoop, if_pos small]
+      refine ⟨?_, ?_, decimalDigit n, [], rfl, by omega⟩
+      · intro c mem
+        have eq := List.mem_singleton.mp mem
+        rwa [eq]
+      · simp [decimalFold, repr]
+    · have quotPos : 0 < n / 10 := by omega
+      have quotFuel : n / 10 < fuel := by omega
+      obtain ⟨digits, value, c, rest, first, nonzero⟩ := ih (n / 10) quotFuel quotPos
+      obtain ⟨repr, digit⟩ := decimalDigitByte (n % 10) (by omega)
+      simp only [decimalLoop, if_neg small]
+      refine ⟨?_, ?_, c, rest ++ [decimalDigit (n % 10)], ?_, nonzero⟩
+      · intro b mem
+        rcases List.mem_append.mp mem with mem | mem
+        · exact digits b mem
+        · rwa [List.mem_singleton.mp mem]
+      · rw [decimalFoldAppend, value]
+        simp only [decimalFold, repr]
+        omega
+      · rw [first]
+        rfl
+
+-- digits_end's scalar stop, also used as the specification of its lane scan.
+private def digitsEnd : Bytes → Nat
+  | [] => 0
+  | c :: rest => if decimalByte c then 1 + digitsEnd rest else 0
+
+private theorem digitsEndBound (xs : Bytes) : digitsEnd xs ≤ xs.length := by
+  induction xs with
+  | nil => exact Nat.le_refl _
+  | cons c rest ih =>
+    simp only [digitsEnd, List.length_cons]
+    split <;> omega
+
+private theorem digitsEndAppend (xs ys : Bytes) :
+    digitsEnd (xs ++ ys) =
+      if digitsEnd xs = xs.length then xs.length + digitsEnd ys else digitsEnd xs := by
+  induction xs with
+  | nil => simp [digitsEnd]
+  | cons c rest ih =>
+    by_cases digit : decimalByte c
+    · simp only [List.cons_append, digitsEnd, if_pos digit, List.length_cons]
+      by_cases full : digitsEnd rest = rest.length
+      · have all : 1 + digitsEnd rest = rest.length + 1 := by omega
+        rw [ih, if_pos full, if_pos all]
+        omega
+      · have notAll : 1 + digitsEnd rest ≠ rest.length + 1 := by omega
+        rw [ih, if_neg full, if_neg notAll]
+    · simp [digitsEnd, digit]
+
+private theorem digitsEndBefore (w z : Bytes) (digits : ∀ c ∈ w, decimalByte c)
+    (stop : digitsEnd z = 0) : digitsEnd (w ++ z) = w.length := by
+  induction w with
+  | nil => exact stop
+  | cons c rest ih =>
+    have digit := digits c (List.mem_cons.mpr (Or.inl rfl))
+    have later := ih (fun b mem => digits b (List.mem_cons.mpr (Or.inr mem)))
+    simp only [List.cons_append, digitsEnd, if_pos digit, List.length_cons, later]
+    omega
+
+private theorem digitsEndFirstStop (xs : Bytes) :
+    (∀ c ∈ xs.take (digitsEnd xs), decimalByte c) ∧
+    digitsEnd (xs.drop (digitsEnd xs)) = 0 := by
+  induction xs with
+  | nil => exact ⟨fun _ mem => nomatch mem, rfl⟩
+  | cons a rest ih =>
+    by_cases digit : decimalByte a
+    · have step : digitsEnd (a :: rest) = digitsEnd rest + 1 := by
+        simp only [digitsEnd, if_pos digit]
+        omega
+      rw [step]
+      refine ⟨?_, ih.2⟩
+      intro c mem
+      change c ∈ a :: rest.take (digitsEnd rest) at mem
+      rcases List.mem_cons.mp mem with rfl | later
+      · exact digit
+      · exact ih.1 c later
+    · have stop : digitsEnd (a :: rest) = 0 := if_neg digit
+      rw [stop]
+      exact ⟨fun _ mem => nomatch mem, stop⟩
+
+-- A lane in the guarded u64le load. Masking x with ~0x80 gives x % 128.
+-- These additions are below 256, so neither contributes a carry to the
+-- next lane. Packing, the unaligned load, ctz >> 3 and move_to stay in
+-- the source correspondence audit.
+private def digitLaneMarked (x : Nat) : Bool :=
+  decide (x % 128 + 80 < 128 ∨ 128 ≤ x % 128 + 70 ∨ 128 ≤ x)
+
+private theorem digitLaneArithmetic (x : Nat) :
+    x % 128 + 80 < 256 ∧ x % 128 + 70 < 256 ∧
+    (digitLaneMarked x = false ↔ 48 ≤ x ∧ x ≤ 57) := by
+  have low := Nat.mod_lt x (by decide : 0 < 128)
+  refine ⟨by omega, by omega, ?_⟩
+  simp only [digitLaneMarked, decide_eq_false_iff_not]
+  by_cases high : 128 ≤ x
+  · omega
+  · rw [Nat.mod_eq_of_lt (show x < 128 by omega)]
+    omega
+
+private def firstMarkedLane : Bytes → Nat
+  | [] => 0
+  | c :: rest => if digitLaneMarked c.toNat then 0 else 1 + firstMarkedLane rest
+
+private theorem firstMarkedLaneExact (xs : Bytes) :
+    firstMarkedLane xs = digitsEnd xs := by
+  induction xs with
+  | nil => rfl
+  | cons c rest ih =>
+    have exactLane : digitLaneMarked c.toNat = false ↔ decimalByte c :=
+      (digitLaneArithmetic c.toNat).2.2
+    cases mark : digitLaneMarked c.toNat
+    · have digit := exactLane.mp mark
+      simp [firstMarkedLane, digitsEnd, mark, digit, ih]
+    · have nondigit : ¬ decimalByte c := by
+        intro digit
+        have falseMark := exactLane.mpr digit
+        rw [mark] at falseMark
+        cases falseMark
+      simp [firstMarkedLane, digitsEnd, mark, nondigit]
+
+private theorem digitsEndLoadedBlock (xs : Bytes) (guard : 8 ≤ xs.length) :
+    let mark := firstMarkedLane (xs.take 8)
+    mark ≤ 8 ∧ digitsEnd xs =
+      if mark = 8 then 8 + digitsEnd (xs.drop 8) else mark := by
+  dsimp only
+  rw [firstMarkedLaneExact]
+  have len : (xs.take 8).length = 8 := by
+    simp [Nat.min_eq_left guard]
+  refine ⟨by simpa only [len] using digitsEndBound (xs.take 8), ?_⟩
+  have append := digitsEndAppend (xs.take 8) (xs.drop 8)
+  rw [List.take_append_drop, len] at append
+  exact append
+
+private theorem digitsEndShortTail (w z : Bytes) (digits : ∀ c ∈ w, decimalByte c)
+    (short : w.length < 8) (stop : digitsEnd z = 0) (load : 8 ≤ (w ++ z).length) :
+    firstMarkedLane ((w ++ z).take 8) = w.length := by
+  obtain ⟨_, block⟩ := digitsEndLoadedBlock (w ++ z) load
+  rw [digitsEndBefore w z digits stop] at block
+  by_cases full : firstMarkedLane ((w ++ z).take 8) = 8
+  · rw [if_pos full] at block
+    omega
+  · rw [if_neg full] at block
+    exact block.symm
+
+private def decimalPart (src : Bytes) : Bytes × Bytes :=
+  let width := digitsEnd src
+  (src.take width, src.drop width)
+
+private theorem decimalPartExact (w z : Bytes) (digits : ∀ c ∈ w, decimalByte c)
+    (stop : digitsEnd z = 0) : decimalPart (w ++ z) = (w, z) := by
+  unfold decimalPart
+  rw [digitsEndBefore w z digits stop, takeWrittenPrefix, dropWrittenPrefix]
+
+private def scanFraction : Bytes → Bytes × Bool × Bytes
+  | [] => ([], true, [])
+  | c :: rest =>
+    if c = 46 then
+      let (digits, suffix) := decimalPart rest
+      (c :: digits, !digits.isEmpty, suffix)
+    else ([], true, c :: rest)
+
+private def scanExponent : Bytes → Bytes × Bool × Bytes
+  | [] => ([], true, [])
+  | c :: rest =>
+    if c = 69 ∨ c = 101 then
+      let (sign, afterSign) := match rest with
+        | s :: more => if s = 43 ∨ s = 45 then ([s], more) else ([], rest)
+        | [] => ([], [])
+      let (digits, suffix) := decimalPart afterSign
+      (c :: (sign ++ digits), !digits.isEmpty, suffix)
+    else ([], true, c :: rest)
+
+private def finishDecimal (start : Nat) (first : UInt8) (whole afterWhole : Bytes) : DecScan :=
+  let (frac, fracOK, afterFrac) := scanFraction afterWhole
+  let (expo, expoOK, suffix) := scanExponent afterFrac
+  let kind := if frac.isEmpty && expo.isEmpty then K.integer else K.float
+  let token : Tok := ⟨kind, first :: (whole ++ frac ++ expo), start⟩
+  if (first.toNat ≠ 48 ∨ whole.length + 1 = 1) ∧ fracOK = true ∧ expoOK = true then
+    .success token suffix
+  else .invalidNumber token suffix
+
+-- get_token_or_comment has already reached the first byte at start.
+-- Unsupported starts, including signed tokens, are outside this projection.
+private def scanDec (start : Nat) : Bytes → DecScan
+  | [] => .outside
+  | first :: rest =>
+    if decimalByte first then
+      let (whole, afterWhole) := decimalPart rest
+      finishDecimal start first whole afterWhole
+    else .outside
+
+private def PageNumberEnd (z : Bytes) : Prop :=
+  z = [] ∨ ∃ d tail, (d = 44 ∨ d = 125) ∧ z = d :: tail
+
+private theorem scanDecExact (start : Nat) (first : UInt8) (rest z : Bytes)
+    (head : decimalByte first) (nonzero : 48 < first.toNat)
+    (digits : ∀ c ∈ rest, decimalByte c) (endOfNumber : PageNumberEnd z) :
+    scanDec start ((first :: rest) ++ z) = .success ⟨.integer, first :: rest, start⟩ z := by
+  have validFirst : first.toNat ≠ 48 := by omega
+  have stop : digitsEnd z = 0 := by
+    rcases endOfNumber with rfl | ⟨d, tail, sep, rfl⟩
+    · rfl
+    · rcases sep with rfl | rfl
+      · exact if_neg (by decide : ¬ decimalByte 44)
+      · exact if_neg (by decide : ¬ decimalByte 125)
+  have part := decimalPartExact rest z digits stop
+  simp only [List.cons_append, scanDec, if_pos head, part]
+  have finish (suffix : Bytes) (frac : scanFraction suffix = ([], true, suffix))
+      (expo : scanExponent suffix = ([], true, suffix)) :
+      finishDecimal start first rest suffix = .success ⟨.integer, first :: rest, start⟩ suffix := by
+    simp [finishDecimal, frac, expo, validFirst]
+  rcases endOfNumber with rfl | ⟨d, tail, sep, rfl⟩
+  · exact finish [] rfl rfl
+  · rcases sep with rfl | rfl <;> exact finish _ rfl rfl
+
+private structure DecimalWalk where
+  value : Nat
+  index : Nat
+  digits : Nat
+
+-- Positive base-ten path in strconv. Every accepted digit here is an ASCII
+-- rune of one byte. The source's sign and non-ASCII paths are outside the
+-- claim. Underscores advance the byte index without increasing digits.
+private def checkedDecimal (cut lim : Nat) : Bytes → DecimalWalk → DecimalWalk
+  | [], state => state
+  | c :: rest, state =>
+    if c = 95 then
+      checkedDecimal cut lim rest { state with index := state.index + 1 }
+    else
+      match digitValue c with
+      | none => state
+      | some d =>
+        if cut < state.value ∨ (cut = state.value ∧ lim < d) then state
+        else checkedDecimal cut lim rest
+          ⟨state.value * 10 + d, state.index + 1, state.digits + 1⟩
+
+private theorem checkedDecimalExact (cut lim : Nat) (limDigit : lim < 10)
+    (xs : Bytes) (state : DecimalWalk) (digits : ∀ c ∈ xs, decimalByte c)
+    (fits : decimalFold state.value xs ≤ cut * 10 + lim) :
+    checkedDecimal cut lim xs state =
+      ⟨decimalFold state.value xs, state.index + xs.length, state.digits + xs.length⟩ := by
+  induction xs generalizing state with
+  | nil => simp [checkedDecimal, decimalFold]
+  | cons c rest ih =>
+    have digit := digits c (List.mem_cons.mpr (Or.inl rfl))
+    have ascii := digit
+    unfold decimalByte at ascii
+    have noSeparator : c ≠ 95 := by
+      intro eq
+      subst c
+      exact (by decide : ¬ (95 : UInt8).toNat ≤ 57) ascii.2
+    let next := state.value * 10 + (c.toNat - 48)
+    have bound : decimalFold next rest ≤ cut * 10 + lim := fits
+    have nextBound := Nat.le_trans (decimalFoldGrows next rest) bound
+    have digitBound : c.toNat - 48 < 10 := by omega
+    have stepOK : ¬ (cut < state.value ∨ (cut = state.value ∧ lim < c.toNat - 48)) := by
+      dsimp only [next] at nextBound
+      omega
+    have advance := ih ⟨next, state.index + 1, state.digits + 1⟩
+      (fun b mem => digits b (List.mem_cons.mpr (Or.inr mem))) bound
+    simp only [checkedDecimal, if_neg noSeparator, digitValue, if_pos digit, if_neg stepOK]
+    rw [advance]
+    simp only [decimalFold, List.length_cons, Nat.add_assoc, Nat.add_comm 1, next]
+
+private def i64Max : Nat := 9223372036854775807
+private def u128Max : Nat := 340282366920938463463374607431768211455
+
+private def readI64 (src : Bytes) : Int × Bool × Nat :=
+  let state := checkedDecimal 922337203685477580 7 src ⟨0, 0, 0⟩
+  let remaining := if 0 < state.digits then src.drop state.index else src
+  (Int.ofNat state.value, remaining.isEmpty && decide (0 < state.digits),
+    src.length - remaining.length)
+
+private def wireIntegerOK (width : Nat) (read : Int × Bool × Nat) : Bool :=
+  read.2.1 && decide (read.2.2 = width)
+
+private def wireInteger (src : Bytes) : Bool :=
+  wireIntegerOK src.length (readI64 src)
+
+private def readU128 (src : Bytes) : Nat × Bool :=
+  let state := checkedDecimal (u128Max / 10) (u128Max % 10) src ⟨0, 0, 0⟩
+  let remaining := if 0 < state.digits then src.drop state.index else src
+  (state.value, remaining.isEmpty && decide (0 < state.digits))
+
+-- The signed core reader uses the short u64 loop in unmarshal, independently
+-- of strconv's cut/lim loop. None indicates a path outside this observation.
+private def signByte (c : UInt8) : Prop := c = 43 ∨ c = 45
+
+private instance signByteDecidable (c : UInt8) : Decidable (signByte c) :=
+  inferInstanceAs (Decidable (c = 43 ∨ c = 45))
+
+private def hasNumberSign : Bytes → Bool
+  | [] => false
+  | c :: _ => decide (signByte c)
+
+private def hasHexDigits (src : Bytes) : Bool :=
+  let body := if hasNumberSign src then src.drop 1 else src
+  match body with
+  | zero :: x :: _ :: _ => decide (zero = 48 ∧ (x = 120 ∨ x = 88))
+  | _ => false
+
+private def shortDecimal (value : Nat) : Bytes → Option Nat
+  | [] => some value
+  | c :: rest =>
+    if c.toNat < 48 ∨ 57 < c.toNat then none
+    else shortDecimal (value * 10 + (c.toNat - 48)) rest
+
+private def shortSigned (src : Bytes) : Option Int :=
+  if hasHexDigits src || hasNumberSign src || src.isEmpty then none
+  else if 18 < src.length then none
+  else (shortDecimal 0 src).map Int.ofNat
+
+private def coreUnsigned (src : Bytes) : Nat × Bool :=
+  if hasHexDigits src || hasNumberSign src then (0, false) else readU128 src
+
+private def selectCoreInteger (signed : Int × Bool) (unsigned : Nat × Bool) : Int :=
+  if !signed.2 && unsigned.2 then Int.ofNat unsigned.1 else signed.1
+
+private def coreIntegerReads (src : Bytes) : Option Int × (Nat × Bool) :=
+  (shortSigned src, coreUnsigned src)
+
+-- The caller advances before this conversion. Its lookahead and the cast
+-- outside the proved i64 range are separate observations.
+private def coreInt (src : Bytes) : Option J :=
+  let (signed, unsigned) := coreIntegerReads src
+  match signed with
+  | none => none
+  | some value =>
+    let chosen := selectCoreInteger (value, true) unsigned
+    if -9223372036854775808 ≤ chosen ∧ chosen ≤ Int.ofNat i64Max then
+      some (.integer chosen)
+    else none
+
+private theorem decimalNoSign (xs : Bytes) (digits : ∀ c ∈ xs, decimalByte c) :
+    hasNumberSign xs = false := by
+  cases xs with
+  | nil => rfl
+  | cons c rest =>
+    have digit := digits c (List.mem_cons.mpr (Or.inl rfl))
+    have noSign : ¬ signByte c := by
+      intro sign
+      rcases sign with eq | eq
+      · subst c
+        exact (by decide : ¬ decimalByte 43) digit
+      · subst c
+        exact (by decide : ¬ decimalByte 45) digit
+    simp [hasNumberSign, noSign]
+
+private theorem decimalNoHex (xs : Bytes) (digits : ∀ c ∈ xs, decimalByte c) :
+    hasHexDigits xs = false := by
+  unfold hasHexDigits
+  rw [decimalNoSign xs digits]
+  cases xs with
+  | nil => rfl
+  | cons a rest =>
+    cases rest with
+    | nil => rfl
+    | cons b rest =>
+      cases rest with
+      | nil => rfl
+      | cons c rest =>
+        have digit := digits b (List.mem_cons.mpr (Or.inr (List.mem_cons.mpr (Or.inl rfl))))
+        have noHex : ¬ (b = 120 ∨ b = 88) := by
+          intro hex
+          rcases hex with eq | eq
+          · subst b
+            exact (by decide : ¬ decimalByte 120) digit
+          · subst b
+            exact (by decide : ¬ decimalByte 88) digit
+        simp [noHex]
+
+private theorem shortDecimalExact (xs : Bytes) (value : Nat)
+    (digits : ∀ c ∈ xs, decimalByte c) :
+    shortDecimal value xs = some (decimalFold value xs) := by
+  induction xs generalizing value with
+  | nil => rfl
+  | cons c rest ih =>
+    have digit := digits c (List.mem_cons.mpr (Or.inl rfl))
+    unfold decimalByte at digit
+    have accepted : ¬ (c.toNat < 48 ∨ 57 < c.toNat) := by omega
+    simp only [shortDecimal, decimalFold, if_neg accepted]
+    exact ih _ (fun b mem => digits b (List.mem_cons.mpr (Or.inr mem)))
+
+private theorem readDecimalExact (w : Bytes) (n : Int) (lo : 1 ≤ n) (hi : n ≤ 1000)
+    (width : w.length ≤ 4) (positive : 0 < w.length) (digits : ∀ c ∈ w, decimalByte c)
+    (value : decimalFold 0 w = n.toNat) :
+    readI64 w = (n, true, w.length) ∧ wireInteger w = true ∧
+    shortSigned w = some n ∧ readU128 w = (n.toNat, true) ∧
+    coreUnsigned w = (n.toNat, true) ∧ coreInt w = some (.integer n) := by
+  have signedFits : decimalFold 0 w ≤ 922337203685477580 * 10 + 7 := by omega
+  have unsignedFits : decimalFold 0 w ≤ (u128Max / 10) * 10 + u128Max % 10 := by
+    unfold u128Max
+    omega
+  have signedWalk := checkedDecimalExact 922337203685477580 7 (by decide) w
+    ⟨0, 0, 0⟩ digits signedFits
+  have unsignedWalk := checkedDecimalExact (u128Max / 10) (u128Max % 10)
+    (by decide) w ⟨0, 0, 0⟩ digits unsignedFits
+  simp only [value, Nat.zero_add] at signedWalk unsignedWalk
+  have remaining : w.drop w.length = [] := by
+    simpa only [List.append_nil] using dropWrittenPrefix w []
+  have asInt : Int.ofNat n.toNat = n := by omega
+  have signed : readI64 w = (n, true, w.length) := by
+    simp [readI64, signedWalk, positive, remaining, asInt]
+  have unsigned : readU128 w = (n.toNat, true) := by
+    simp [readU128, unsignedWalk, positive, remaining]
+  have noSign := decimalNoSign w digits
+  have noHex := decimalNoHex w digits
+  have nonempty : w.isEmpty = false := by
+    cases w with
+    | nil => simp at positive
+    | cons => rfl
+  have small : ¬ 18 < w.length := by omega
+  have short : shortSigned w = some n := by
+    simp [shortSigned, noSign, noHex, nonempty, small, shortDecimalExact w 0 digits, value, asInt]
+  have coreU : coreUnsigned w = (n.toNat, true) := by
+    simp [coreUnsigned, noSign, noHex, unsigned]
+  have i64 : -9223372036854775808 ≤ n ∧ n ≤ Int.ofNat i64Max := by
+    unfold i64Max
+    omega
+  exact ⟨signed, by simp [wireInteger, wireIntegerOK, signed], short, unsigned, coreU,
+    by simp [coreInt, coreIntegerReads, short, coreU, selectCoreInteger, i64]⟩
+
+-- All prefixes obey the same accumulator and index bounds as the full
+-- decimal. Each product and sum fits before the short reader widens u64
+-- to i128. The checked readers use their own limits before the addition.
+private theorem decimalPrefixRange (w : Bytes) (n : Nat) (hi : n ≤ 1000)
+    (digits : ∀ c ∈ w, decimalByte c) (value : decimalFold 0 w = n) :
+    (∀ p tail, w = p ++ tail →
+      let acc := decimalFold 0 p
+      acc ≤ n ∧
+      checkedDecimal 922337203685477580 7 p ⟨0, 0, 0⟩ = ⟨acc, p.length, p.length⟩ ∧
+      checkedDecimal (u128Max / 10) (u128Max % 10) p ⟨0, 0, 0⟩ =
+        ⟨acc, p.length, p.length⟩ ∧
+      shortDecimal 0 p = some acc) ∧
+    (∀ p c tail, w = p ++ (c :: tail) →
+      let acc := decimalFold 0 p
+      let d := c.toNat - 48
+      digitValue c = some d ∧ acc * 10 ≤ acc * 10 + d ∧ acc * 10 + d ≤ n ∧
+      acc * 10 + d < 18446744073709551616 ∧ acc * 10 + d < 170141183460469231731687303715884105728) := by
+  constructor
+  · intro p tail splitAt
+    have bound : decimalFold 0 p ≤ n := by
+      have full := value
+      rw [splitAt, decimalFoldAppend] at full
+      rw [← full]
+      exact decimalFoldGrows _ _
+    have prefixDigits : ∀ c ∈ p, decimalByte c := by
+      intro c mem
+      apply digits c
+      rw [splitAt]
+      exact List.mem_append.mpr (Or.inl mem)
+    have fitsSigned : decimalFold 0 p ≤ 922337203685477580 * 10 + 7 := by omega
+    have fitsUnsigned : decimalFold 0 p ≤ (u128Max / 10) * 10 + u128Max % 10 := by
+      unfold u128Max
+      omega
+    refine ⟨bound, ?_, ?_, shortDecimalExact p 0 prefixDigits⟩
+    · simpa only [Nat.zero_add] using
+        checkedDecimalExact 922337203685477580 7 (by decide) p ⟨0, 0, 0⟩ prefixDigits fitsSigned
+    · simpa only [Nat.zero_add] using
+        checkedDecimalExact (u128Max / 10) (u128Max % 10)
+          (by decide) p ⟨0, 0, 0⟩ prefixDigits fitsUnsigned
+  · intro p c tail splitAt
+    have digit : decimalByte c := by
+      apply digits c
+      rw [splitAt]
+      exact List.mem_append.mpr (Or.inr (List.mem_cons.mpr (Or.inl rfl)))
+    have full := value
+    rw [splitAt, decimalFoldAppend, decimalFold] at full
+    have grows := decimalFoldGrows (decimalFold 0 p * 10 + (c.toNat - 48)) tail
+    rw [full] at grows
+    refine ⟨if_pos digit, ?_, grows, ?_, ?_⟩ <;> omega
+
+private def PageNumberRead (n : Int) (tok : Tok) (next : Nat) : Prop :=
+  tok.kind = .integer ∧ tok.stop = next ∧
+  readI64 tok.raw = (n, true, tok.raw.length) ∧ wireInteger tok.raw = true ∧
+  shortSigned tok.raw = some n ∧ readU128 tok.raw = (n.toNat, true) ∧
+  coreUnsigned tok.raw = (n.toNat, true) ∧ coreInt tok.raw = some (.integer n)
+
+private theorem pageNumberWithEnd (n : Int) (lo : 1 ≤ n) (hi : n ≤ 1000)
+    (a : Nat) (z : Bytes) (stop : PageNumberEnd z) :
+    let w := decimal n.toNat
+    nWrites n = some w ∧ 1 ≤ w.length ∧ w.length ≤ 4 ∧
+    scanDec a (w ++ z) = .success ⟨.integer, w, a⟩ z ∧
+    PageNumberRead n ⟨.integer, w, a⟩ (a + w.length) := by
+  obtain ⟨written, minWidth, maxWidth⟩ := nExact n lo hi
+  have facts := decimalLoopValue (n.toNat + 1) n.toNat (by omega) (by omega)
+  change (∀ c ∈ decimal n.toNat, decimalByte c) ∧
+    decimalFold 0 (decimal n.toNat) = n.toNat ∧
+    (∃ c rest, decimal n.toNat = c :: rest ∧ 48 < c.toNat) at facts
+  obtain ⟨digits, value, first, rest, bytes, nonzero⟩ := facts
+  have read := readDecimalExact (decimal n.toNat) n lo hi maxWidth (by omega) digits value
+  have scan : scanDec a (decimal n.toNat ++ z) =
+      .success ⟨.integer, decimal n.toNat, a⟩ z := by
+    have all := digits
+    rw [bytes] at all ⊢
+    exact scanDecExact a first rest z (all first (List.mem_cons.mpr (Or.inl rfl)))
+      nonzero (fun c mem => all c (List.mem_cons.mpr (Or.inr mem))) stop
+  exact ⟨written, minWidth, maxWidth, scan, rfl, rfl, read⟩
+
+private theorem pageNumber (n : Int) (lo : 1 ≤ n) (hi : n ≤ 1000)
+    (a : Nat) (d : UInt8) (sep : d = 44 ∨ d = 125) (z : Bytes) :
+    let w := decimal n.toNat
+    nWrites n = some w ∧ 1 ≤ w.length ∧ w.length ≤ 4 ∧
+    scanDec a (w ++ (d :: z)) = .success ⟨.integer, w, a⟩ (d :: z) ∧
+    PageNumberRead n ⟨.integer, w, a⟩ (a + w.length) :=
+  pageNumberWithEnd n lo hi a (d :: z) (Or.inr ⟨d, z, sep, rfl⟩)
+
+private theorem pageNumberAtEnd (n : Int) (lo : 1 ≤ n) (hi : n ≤ 1000) (a : Nat) :
+    let w := decimal n.toNat
+    nWrites n = some w ∧ 1 ≤ w.length ∧ w.length ≤ 4 ∧
+    scanDec a w = .success ⟨.integer, w, a⟩ [] ∧
+    PageNumberRead n ⟨.integer, w, a⟩ (a + w.length) := by
+  simpa only [List.append_nil] using pageNumberWithEnd n lo hi a [] (Or.inl rfl)
+
+private theorem pageNumberPrefixes (n : Int) (lo : 1 ≤ n) (hi : n ≤ 1000) :
+    let w := decimal n.toNat
+    (∀ p tail, w = p ++ tail →
+      let acc := decimalFold 0 p
+      acc ≤ n.toNat ∧
+      checkedDecimal 922337203685477580 7 p ⟨0, 0, 0⟩ = ⟨acc, p.length, p.length⟩ ∧
+      checkedDecimal (u128Max / 10) (u128Max % 10) p ⟨0, 0, 0⟩ =
+        ⟨acc, p.length, p.length⟩ ∧
+      shortDecimal 0 p = some acc) ∧
+    (∀ p c tail, w = p ++ (c :: tail) →
+      let acc := decimalFold 0 p
+      let d := c.toNat - 48
+      digitValue c = some d ∧ acc * 10 ≤ acc * 10 + d ∧ acc * 10 + d ≤ n.toNat ∧
+      acc * 10 + d < 18446744073709551616 ∧ acc * 10 + d < 170141183460469231731687303715884105728) := by
+  have facts := decimalLoopValue (n.toNat + 1) n.toNat (by omega) (by omega)
+  exact decimalPrefixRange (decimal n.toNat) n.toNat (by omega) facts.1 facts.2.1
+
+private def pageNumberPrefixPieces (r : R) : List FramePiece :=
+  [.raw [123], .key "scope", .raw [123], .key ((scopeKey r.kind).getD ""),
+    .value r.id .brace, .raw [44], .key "page", .raw [123], .key "pageSize"]
+
+private def pageCursorPieces (r : R) : List FramePiece :=
+  [.key "nextPageToken", .value r.cursor .brace, .raw [125]]
+
+private def pageDecimalSuffix (t : Ranges) (r : R) : Bytes :=
+  if r.cursor = [] then [125, 125] else 44 :: frameBytes t (pageCursorPieces r)
+
+private theorem pageDecimalFrame (t : Ranges) (r : R) (positive : 0 < r.size) :
+    frameBytes t (savedFrame .tasksList r) =
+      frameBytes t (pageNumberPrefixPieces r) ++ decimal r.size.toNat ++ pageDecimalSuffix t r := by
+  let p := pageNumberPrefixPieces r
+  have listed : listing .tasksList = true := rfl
+  have task : ReadOp.tasksList = ReadOp.tasksList := rfl
+  by_cases empty : r.cursor = []
+  · have layout : savedFrame .tasksList r =
+        p ++ [.raw (decimal r.size.toNat), .raw [125], .raw [125]] := by
+      simp only [p, savedFrame, if_pos listed, if_pos task, pageFrame, if_pos positive,
+        if_pos empty, pageNumberPrefixPieces] <;> rfl
+    rw [layout, frameBytesAppend]
+    simp only [pageDecimalSuffix, if_pos empty, frameBytes, FramePiece.bytes,
+      List.nil_append, List.append_assoc]
+  · have layout : savedFrame .tasksList r =
+        p ++ (.raw (decimal r.size.toNat ++ [44]) :: pageCursorPieces r) := by
+      simp only [p, savedFrame, if_pos listed, if_pos task, pageFrame, if_pos positive,
+        if_neg empty, pageNumberPrefixPieces, pageCursorPieces] <;> rfl
+    rw [layout, frameBytesAppend]
+    simp only [pageDecimalSuffix, if_neg empty, frameBytes, FramePiece.bytes,
+      List.append_assoc, List.cons_append, List.nil_append]
+
+private def DecimalSpan (n : Int) (b p z : Bytes) : Prop :=
+  let w := decimal n.toNat
+  let tok : Tok := ⟨.integer, w, p.length⟩
+  b = p ++ w ++ z ∧
+  nWrites n = some w ∧ 1 ≤ w.length ∧ w.length ≤ 4 ∧
+  (b.drop p.length).take w.length = w ∧ b.drop tok.stop = z ∧
+  scanDec p.length (b.drop p.length) = .success tok z ∧
+  PageNumberRead n tok (p.length + w.length) ∧
+  p.length < tok.stop ∧ tok.stop ≤ b.length ∧ b.length ≤ 65536 ∧
+  p.length + 1 + 8 ≤ 65545 ∧ tok.stop + 1 ≤ 65537
+
+private theorem dropDecimalSpan (p w z : Bytes) :
+    (p ++ w ++ z).drop (p.length + w.length) = z := by
+  simpa only [List.length_append] using dropWrittenPrefix (p ++ w) z
+
+private theorem readDecimalSpan (n : Int) (lo : 1 ≤ n) (hi : n ≤ 1000)
+    (b p z : Bytes) (bytes : b = p ++ decimal n.toNat ++ z) (bounded : b.length ≤ 65536)
+    (endOfNumber : PageNumberEnd z) : DecimalSpan n b p z := by
+  obtain ⟨written, width, maxWidth, scan, read⟩ := pageNumberWithEnd n lo hi p.length z endOfNumber
+  have offset : b.drop p.length = decimal n.toNat ++ z := by
+    rw [bytes, List.append_assoc]
+    exact dropWrittenPrefix p _
+  have endOffset : b.drop (p.length + (decimal n.toNat).length) = z := by
+    rw [bytes, dropDecimalSpan]
+  have len : b.length = p.length + (decimal n.toNat).length + z.length := by
+    simp only [bytes, List.length_append]
+  refine ⟨bytes, written, width, maxWidth, ?_, endOffset, ?_, read, ?_, ?_, bounded, ?_, ?_⟩
+  · rw [offset, takeWrittenPrefix]
+  · rw [offset]
+    exact scan
+  · change p.length < p.length + (decimal n.toNat).length
+    omega
+  · change p.length + (decimal n.toNat).length ≤ b.length
+    omega
+  · omega
+  · change p.length + (decimal n.toNat).length + 1 ≤ 65537
+    omega
+
+private def SavedPageNumber (t : Ranges) (op : ReadOp) (r : R) (b : Bytes) : Prop :=
+  if op = .tasksList ∧ 0 < r.size then
+    DecimalSpan r.size b (frameBytes t (pageNumberPrefixPieces r)) (pageDecimalSuffix t r)
+  else r.size = 0
+
+-- This consumes the existing image equality for the caller's b, with
+-- no second serialization or search for the byte offset.
+private theorem savedPageNumber (t : Ranges) (op : ReadOp) (r : Request R) (b : Bytes)
+    (operation : r.readerOp = some op) (facts : Facts op r.tail)
+    (image : varImage (specifiedScalar t) r = some b) (bounded : b.length ≤ 65536) :
+    SavedPageNumber t op r.tail b := by
+  by_cases task : op = .tasksList
+  · subst op
+    have range : 0 ≤ r.tail.size ∧ r.tail.size ≤ 1000 := by
+      simpa [paging] using facts.page
+    by_cases positive : 0 < r.tail.size
+    · have framed := Option.some.inj (image.symm.trans (savedFrameImage t r .tasksList operation facts))
+      have bytes := framed.trans (pageDecimalFrame t r.tail positive)
+      have ending : PageNumberEnd (pageDecimalSuffix t r.tail) := by
+        unfold pageDecimalSuffix
+        split
+        · exact Or.inr ⟨125, [125], Or.inr rfl, rfl⟩
+        · exact Or.inr ⟨44, _, Or.inl rfl, rfl⟩
+      rw [SavedPageNumber, if_pos (show ReadOp.tasksList = .tasksList ∧ 0 < r.tail.size from
+        ⟨rfl, positive⟩)]
+      exact readDecimalSpan r.tail.size (by omega) range.2 b _ _ bytes bounded ending
+    · have zero : r.tail.size = 0 := by omega
+      rwa [SavedPageNumber, if_neg (fun h => positive h.2)]
+  · simpa [SavedPageNumber, task] using (noPage facts task).1
+
+private theorem savedOccurrenceWithPageNumber {u : Inputs V} {v : View V}
+    {s : Selection Options} {r : Request R} (t : Ranges)
+    (saved : D (upstream u) v s r) (sound : SoundText u) :
+    ∃ op i b, r.readerOp = some op ∧ ByteWitness (upstream u) r s.fields op i ∧
+      buildVars u (scalar t) r = some b ∧ varImage (scalar t) r = some b ∧
+      buildVars u (specifiedScalar t) r = some b ∧ varImage (specifiedScalar t) r = some b ∧
+      0 < b.length ∧ b.length ≤ 65536 ∧
+      let pieces := locateFrame t [] (savedFrame op r.tail)
+      ((pieces.filterMap LocatedPiece.stringPlacement).map StringPlacement.original =
+        usedStrings r) ∧
+      pieces.filterMap (fun p => p.piece.name) = savedKeyOrder op r.tail ∧
+      FrameOffsets t 0 pieces ∧ (∀ p ∈ pieces, LocatedRead t b p) ∧
+      SavedPageNumber t op r.tail b := by
+  obtain ⟨op, i, b, operation, doc, built, scalarImage, builtSpec, image, positive, bound,
+    strings, keys, offsets, reads⟩ := savedOccurrenceReadback t saved sound
+  obtain ⟨_, _, _, valid, sink⟩ := savedGuard saved
+  exact ⟨op, i, b, operation, doc, built, scalarImage, builtSpec, image, positive, bound,
+    strings, keys, offsets, reads, savedPageNumber t op r b operation
+      (savedFacts operation valid sink) image bound⟩
+
+private theorem savedFixturePageNumbers (t : Ranges) (f : Fixture) :
+    SavedPageNumber t (fixtureOp f) (fixtureRequest f).tail (fixtureBytes f) := by
+  obtain ⟨op, _, b, operation, _, _, _, _, image, _, _, _, _, _, _, decimalRead⟩ :=
+    savedOccurrenceWithPageNumber t (concreteSaved f) fixtureSoundText
+  have sameOp : fixtureOp f = op := Option.some.inj operation
+  subst op
+  have expected : varImage (specifiedScalar t) (fixtureRequest f) = some (fixtureBytes f) := by
+    rw [← scalarAgrees t]
+    exact scalarFixtureImage t f
+  rwa [Option.some.inj (image.symm.trans expected)] at decimalRead
+
+private theorem savedRepeatedPageNumber (t : Ranges) :
+    let b := literal "{\"scope\":{\"projectId\":\"P\"},\"page\":{\"pageSize\":1000,\"nextPageToken\":\"P\"}}"
+    SavedPageNumber t .tasksList repeatedRequest.tail b := by
+  have sound : SoundText repeatedInputs := fixtureSoundText
+  obtain ⟨op, _, b, operation, _, _, _, _, image, _, _, _, _, _, _, decimalRead⟩ :=
+    savedOccurrenceWithPageNumber t repeatedSaved sound
+  have sameOp : ReadOp.tasksList = op := Option.some.inj operation
+  subst op
+  rwa [Option.some.inj (image.symm.trans (repeatedStringPlacement t).1)] at decimalRead
+
+-- Literal oracles for isolated scanner, reader and selection controls.
+private theorem scanDecimalComma109 :
+    scanDec 46 (literal "109,\"nextPageToken\":") =
+      .success ⟨.integer, [49, 48, 57], 46⟩ (literal ",\"nextPageToken\":") := rfl
+
+private theorem scanDecimalBraces1000 :
+    scanDec 45 (literal "1000}}") = .success ⟨.integer, [49, 48, 48, 48], 45⟩ [125, 125] := rfl
+
+private def decimalKindWidth (src : Bytes) : Option (K × Nat) :=
+  match scanDec 0 src with
+  | .success tok _ => some (tok.kind, tok.raw.length)
+  | _ => none
+
+private theorem scanDecimalWidth9 :
+    decimalKindWidth (literal "9}") = some (.integer, 1) := rfl
+private theorem scanDecimalWidth10 :
+    decimalKindWidth (literal "10}") = some (.integer, 2) := rfl
+private theorem scanDecimalWidth99 :
+    decimalKindWidth (literal "99}") = some (.integer, 2) := rfl
+private theorem scanDecimalWidth100 :
+    decimalKindWidth (literal "100}") = some (.integer, 3) := rfl
+private theorem scanDecimalWidth999 :
+    decimalKindWidth (literal "999}") = some (.integer, 3) := rfl
+private theorem scanDecimalWidth1000 :
+    decimalKindWidth (literal "1000}") = some (.integer, 4) := rfl
+
+private theorem scanDecimalInvalidLeadingZero :
+    scanDec 0 (literal "01}") = .invalidNumber ⟨.integer, [48, 49], 0⟩ [125] := rfl
+
+private theorem scanDecimalInvalidDot :
+    scanDec 0 (literal "1.}") = .invalidNumber ⟨.float, [49, 46], 0⟩ [125] := rfl
+
+private theorem scanDecimalInvalidExponent :
+    scanDec 0 (literal "1e}") = .invalidNumber ⟨.float, [49, 101], 0⟩ [125] := rfl
+
+private theorem scanDecimalFraction :
+    scanDec 0 (literal "1.0}") = .success ⟨.float, [49, 46, 48], 0⟩ [125] := rfl
+
+private theorem scanDecimalExponent :
+    scanDec 0 (literal "1e2}") = .success ⟨.float, [49, 101, 50], 0⟩ [125] := rfl
+
+private theorem scanDecimalSignedExponent :
+    scanDec 0 (literal "1E-2}") = .success ⟨.float, [49, 69, 45, 50], 0⟩ [125] := rfl
+
+private theorem scanDecimalOutside :
+    scanDec 0 [125] = .outside := rfl
+
+private theorem decimalMarkedComma :
+    firstMarkedLane [48, 57, 44, 48, 49, 50, 51, 52] = 2 := rfl
+
+private theorem decimalMarkedHighByte :
+    firstMarkedLane [48, 176, 57, 48, 49, 50, 51, 52] = 1 := rfl
+
+private theorem signedDecimal109 :
+    readI64 (literal "109") = (109, true, 3) := rfl
+
+private theorem signedDecimalSuffix :
+    readI64 (literal "109x") = (109, false, 3) := rfl
+
+private theorem signedDecimalOverflow :
+    readI64 (literal "9223372036854775808") = (922337203685477580, false, 18) := rfl
+
+private theorem wireDecimalShortConsumption :
+    wireIntegerOK 3 (109, true, 2) = false := rfl
+
+private theorem wireDecimalFailedConversion :
+    wireIntegerOK 3 (109, false, 3) = false := rfl
+
+private theorem coreShort109 :
+    shortSigned (literal "109") = some 109 := rfl
+
+private theorem coreInteger1000 :
+    coreInt (literal "1000") = some (.integer 1000) := rfl
+
+private theorem decimalConsumption1000 :
+    readI64 (literal "1000") = (1000, true, 4) := rfl
+
+private theorem coreSignedPriority :
+    selectCoreInteger (7, true) (8, true) = 7 := rfl
+
+private theorem coreUnsignedFallback :
+    selectCoreInteger (7, false) (8, true) = 8 := rfl
+
+private theorem jsonIntegerOutsideWriterRange :
+    scanDec 0 (literal "0}") = .success ⟨.integer, [48], 0⟩ [125] ∧
+    coreInt (literal "0") = some (.integer 0) ∧
+    scanDec 0 (literal "1001}") = .success ⟨.integer, [49, 48, 48, 49], 0⟩ [125] ∧
+    coreInt (literal "1001") = some (.integer 1001) := ⟨rfl, rfl, rfl, rfl⟩
+
+private theorem savedSizeOnlyDecimal :
+    let b := fixtureBytes .tasksSize
+    scanDec 45 (b.drop 45) = .success ⟨.integer, [49], 45⟩ [125, 125] ∧
+    (b.drop 45).take 1 = [49] ∧ b.drop 46 = [125, 125] ∧
+    readI64 [49] = (1, true, 1) ∧ coreInt [49] = some (.integer 1) :=
+  ⟨rfl, rfl, rfl, rfl, rfl⟩
+
+private theorem savedRepeatedDecimal :
+    let b := literal "{\"scope\":{\"projectId\":\"P\"},\"page\":{\"pageSize\":1000,\"nextPageToken\":\"P\"}}"
+    scanDec 46 (b.drop 46) =
+      .success ⟨.integer, [49, 48, 48, 48], 46⟩ (literal ",\"nextPageToken\":\"P\"}}") ∧
+    (b.drop 46).take 4 = [49, 48, 48, 48] ∧
+    b.drop 50 = literal ",\"nextPageToken\":\"P\"}}" ∧
+    readI64 [49, 48, 48, 48] = (1000, true, 4) ∧
+    coreInt [49, 48, 48, 48] = some (.integer 1000) :=
+  ⟨rfl, rfl, rfl, rfl, rfl⟩
+
 end WrikeVariables
