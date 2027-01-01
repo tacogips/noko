@@ -97,10 +97,150 @@ named_begin :: proc(ctx: rawptr, out: ^runhost.Catalog_Selected) -> runhost.Cata
 	}
 }
 
+@(private = "file")
+Named_Check :: enum u8 {Invalid, Missing_Grant, Bad_Request, Denied, Check_Grant, Bad_Reply, Pin}
+
+@(private = "file")
+Named_Inspection :: struct {
+	home, token: string,
+	tail: []string,
+	authorized, explicit, reply_ok: bool,
+	decision: Named_Check,
+}
+
+@(private = "file")
+named_check :: proc(ctx: rawptr, plan: ^fp.Plan) -> bool {
+	check := (^Named_Inspection)(ctx)
+	summary, summarized := fp.summary(plan)
+	if !summarized || check.token == "" {return false}
+	check.reply_ok = !check.explicit || named_reply_preflight(plan, context.allocator)
+	if summary.agents > 0 && !check.authorized {
+		check.decision = .Missing_Grant
+		return false
+	}
+	preview, parsed := named_request(check.home, "1", check.token, check.tail)
+	if !parsed {
+		check.decision = .Bad_Request
+		return false
+	}
+	// The supplied-grant predicate probes caller paths. Run it after closing the writer.
+	if preview.has_grant {
+		check.decision = .Check_Grant
+		return false
+	}
+	if !runhost.catalog_grant_preflight(preview) {
+		check.decision = .Denied
+		return false
+	}
+	if !check.reply_ok {
+		check.decision = .Bad_Reply
+		return false
+	}
+	check.decision = .Pin
+	return true
+}
+
+@(private = "file")
+Named_Preflight_Catalog :: struct {
+	access: Catalog_Access,
+	root_open, owner_open: bool,
+	owner: catalog.Owner,
+}
+
+@(private = "file")
+named_close_owner :: proc(state: ^Named_Preflight_Catalog) -> bool {
+	if !state.owner_open {return true}
+	closed, err := catalog.close_checked(&state.owner)
+	state.owner_open = closed == .Retained
+	return closed == .Closed && err == .None
+}
+
+@(private = "file")
+named_catalog_read_failure :: proc() -> int {
+	return named_failure(1, "the workflow catalog could not be read")
+}
+
+@(private = "file")
+named_missing_grant :: proc(name: string) -> int {
+	default_say(RUN_PREFIX, "workflow \"", name,
+	            "\" starts agents; allow it with: --authorize-launch --claude PATH --workdir DIR --home DIR")
+	return 1
+}
+
+@(private = "file")
+named_selection_error :: proc(err: catalog.Error, head: catalog.Snapshot, compare: bool) -> int {
+	#partial switch err {
+	case .Invalid_Input:
+		default_say(RUN_PREFIX, "the variables do not match what workflow \"", head.id, "\" declares")
+		return 2
+	case .Conflict:
+		if !compare {
+			buf: [32]u8
+			default_say(RUN_PREFIX, "a variable differs from the value stored with version ", fmt.bprintf(buf[:], "%d", head.sequence),
+			            " of \"", head.id, "\"")
+			return 1
+		}
+	}
+	return catalog_exit(err)
+}
+
+@(private = "file")
+named_default_root_current :: proc(access: Catalog_Access) -> (same, closed: bool) {
+	if !access.fallback {return true, true}
+	current, found := visible_catalog_root("")
+	if found != .Ready {return false, true}
+	same = current.fallback && current.root.device == access.root.device && current.root.inode == access.root.inode &&
+	       current.root.config_device == access.root.config_device && current.root.config_inode == access.root.config_inode
+	return same, catalog_close_root_checked(current.root)
+}
+
+@(private = "file")
+named_user_preflight :: proc(state: ^Named_Preflight_Catalog, caller: catalog.Caller, head: catalog.Snapshot,
+                             inputs: ph.Inputs, inspection: Named_Inspection) -> int {
+	check := inspection
+	database, reservation := state.owner.identity, state.owner.reservation
+	// lifetime: check and its caller-owned strings are borrowed synchronously;
+	// named_check keeps only its verdict and never retains the borrowed plan.
+	result, pair, err := catalog.check_head_inputs(&state.owner, caller, head, inputs, context.allocator, named_check, &check)
+	closed := named_close_owner(state)
+	if result == .Finish_Failed {return named_catalog_read_failure()}
+	if err != .None {return named_selection_error(err, head, false)}
+	if !closed {return named_catalog_read_failure()}
+	if result == .Finished && check.decision == .Pin {return 0}
+	if result != .Inspected {return named_catalog_read_failure()}
+	switch check.decision {
+	case .Invalid, .Pin: return named_catalog_read_failure()
+	case .Missing_Grant: return named_missing_grant(head.id)
+	case .Bad_Request: return named_failure(2, "invalid arguments")
+	case .Denied: return named_failure(1, "denied")
+	case .Bad_Reply: return named_failure(1, "result unavailable")
+	case .Check_Grant:
+	}
+	preview, parsed := named_request(check.home, "1", check.token, check.tail)
+	if !parsed || !preview.has_grant {return named_failure(2, "invalid arguments")}
+	if !runhost.catalog_grant_preflight(preview) {return named_failure(1, "denied")}
+	if !check.reply_ok {return named_failure(1, "result unavailable")}
+
+	state.owner, err = visible_catalog_open(state.access, RUN_PREFIX)
+	if err != .None {return 1 if state.access.fallback && err == .Busy else catalog_exit(err)}
+	state.owner_open = true
+	if state.owner.root.authority != head.authority || state.owner.identity != database || state.owner.reservation != reservation {
+		return catalog_exit(.Conflict)
+	}
+	same_root, probe_closed := named_default_root_current(state.access)
+	if !probe_closed {return named_catalog_read_failure()}
+	if !same_root {return catalog_exit(.Conflict)}
+	selection, selected := catalog.select_plan_inputs(&state.owner, caller, head, pair.revision, pair.instance, inputs, context.allocator)
+	if selected != .None {return named_selection_error(selected, head, true)}
+	finished := catalog.finish(&selection) == .None
+	closed = named_close_owner(state)
+	if !finished || !closed {return named_catalog_read_failure()}
+	return 0
+}
+
 // Selection and grant preflight can refuse before a number is taken. Release
 // the selection before reservation. Admission can still fail after reservation.
 named_run_main :: proc(o: ^directrun.Run_Options, tail: []string, completed: ^bool = nil) -> int {
-	name := o.positional[0]
 	variables, variables_err := new(Direct_Variables)
 	if variables_err != nil {return direct_memory_failure()}
 	defer free(variables)
@@ -119,27 +259,39 @@ named_run_main :: proc(o: ^directrun.Run_Options, tail: []string, completed: ^bo
 		if !access.fallback {default_say(RUN_PREFIX, "catalog unavailable")}
 		return 1
 	}
-	root_open := found == .Ready
-	defer if root_open {catalog_close_root(access.root)}
-	owner: catalog.Owner
-	owner_open := false
-	if root_open {
+	state := Named_Preflight_Catalog{access = access, root_open = found == .Ready}
+	code := named_run_at_root(o, tail, completed, home, variables, &inputs, &state)
+	// Preserve any earlier diagnostic. Only a retained owner may be retried,
+	// and its root descriptors must stay live until it is consumed.
+	owner_closed := named_close_owner(&state)
+	if state.owner_open {_ = named_close_owner(&state)}
+	root_closed := true
+	if state.root_open && !state.owner_open {root_closed = catalog_close_root_checked(state.access.root)}
+	if code == 0 && (!owner_closed || !root_closed) {return named_catalog_read_failure()}
+	return code
+}
+
+@(private = "file")
+named_run_at_root :: proc(o: ^directrun.Run_Options, tail: []string, completed: ^bool, home: string,
+                          variables: ^Direct_Variables, inputs: ^ph.Input_Set, state: ^Named_Preflight_Catalog) -> int {
+	name := o.positional[0]
+	access := state.access
+	if state.root_open {
 		err: catalog.Error
-		owner, err = visible_catalog_open(access, RUN_PREFIX)
+		state.owner, err = visible_catalog_open(access, RUN_PREFIX)
 		if err != .None && !(access.fallback && err == .Missing) {
 			return 1 if access.fallback && err == .Busy else catalog_exit(err)
 		}
-		owner_open = err == .None
+		state.owner_open = err == .None
 	}
-	catalog_present := owner_open
-	defer if owner_open {_ = catalog.close(&owner)}
+	catalog_present := state.owner_open
 	caller := catalog.Caller{principal = "local", read = true}
 	detail: catalog.Registry_Detail
 	defer catalog.release_registry_detail(&detail, context.allocator)
 	user_present := false
-	if owner_open {
+	if catalog_present {
 		derr: catalog.Error
-		detail, derr = catalog.registry_detail(&owner, caller, name, false, context.allocator)
+		detail, derr = catalog.registry_detail(&state.owner, caller, name, false, context.allocator)
 		if derr != .None && derr != .Missing {return catalog_exit(derr)}
 		user_present = derr == .None
 	}
@@ -166,9 +318,7 @@ named_run_main :: proc(o: ^directrun.Run_Options, tail: []string, completed: ^bo
 	token_buf: [256]u8
 	token: string
 	sequence: i64
-	agents: u32
 	instance: [32]u8
-	reply_ok := true
 	if selected != nil {
 		if !selected.active {
 			default_say(RUN_PREFIX, "workflow \"", name, "\" is deactivated")
@@ -180,8 +330,9 @@ named_run_main :: proc(o: ^directrun.Run_Options, tail: []string, completed: ^bo
 		if !spelled {return named_failure(1, "invalid package workflow coordinate")}
 		req, parsed := named_request(home, "1", token, tail)
 		if !parsed {return named_failure(2, "invalid arguments")}
+		if req.has_grant && !named_close_owner(state) {return named_catalog_read_failure()}
 		if !runhost.catalog_grant_preflight(req) {return named_failure(1, "denied")}
-		plan, diag := ph.open_inputs(selected.source, ph.input_view(&inputs), ph.local_caps(req.has_grant || req.profile_mode), context.allocator)
+		plan, diag := ph.open_inputs(selected.source, ph.input_view(inputs), ph.local_caps(req.has_grant || req.profile_mode), context.allocator)
 		if diag.code != .None {
 			if diag.code == .Denied {return named_failure(1, "denied")}
 			if ph.caller_diagnostic(diag) {return named_failure(2, "invalid input")}
@@ -192,11 +343,14 @@ named_run_main :: proc(o: ^directrun.Run_Options, tail: []string, completed: ^bo
 		if !summarized || summary.id != name || summary.revision != selected.revision {
 			return named_failure(1, "package workflow changed")
 		}
-		agents, instance = summary.agents, summary.instance
-		if o.reply == .Named_JSON {reply_ok = named_reply_preflight(&plan, context.allocator)}
+		instance = summary.instance
+		reply_ok := o.reply != .Named_JSON || named_reply_preflight(&plan, context.allocator)
+		if !named_close_owner(state) {return named_catalog_read_failure()}
+		if summary.agents > 0 && .Authorize_Launch not_in o.present {return named_missing_grant(name)}
+		if !reply_ok {return named_failure(1, "result unavailable")}
 	} else {
 		if !user_present {
-			if owner_open {return named_unknown(&owner, caller, name)}
+			if catalog_present {return named_unknown(&state.owner, caller, name)}
 			default_say(RUN_PREFIX, NO_WORKFLOW_TEXT)
 			return 1
 		}
@@ -205,54 +359,13 @@ named_run_main :: proc(o: ^directrun.Run_Options, tail: []string, completed: ^bo
 			return 1
 		}
 		sequence = detail.head.sequence
-		head := catalog.Snapshot{authority = owner.root.authority, id = name, sequence = sequence}
-		selection, se := catalog.select_head_plan_inputs(&owner, caller, head, ph.input_view(&inputs), context.allocator)
-		#partial switch se {
-		case .None:
-		case .Invalid_Input:
-			default_say(RUN_PREFIX, "the variables do not match what workflow \"", name, "\" declares")
-			return 2
-		case .Conflict:
-			buf: [32]u8
-			default_say(RUN_PREFIX, "a variable differs from the value stored with version ", fmt.bprintf(buf[:], "%d", sequence),
-			            " of \"", name, "\"")
-			return 1
-		case:
-			return catalog_exit(se)
-		}
-		summary, summarized := fp.summary(&selection.plan)
-		agents = summary.agents
-		spelled: bool
-		token, spelled = snapshot_token(token_buf[:], selection.key)
-		// The selection owns the plan. Report the verdict after checked cleanup and grant preflight.
-		if summarized && spelled && o.reply == .Named_JSON {
-			reply_ok = named_reply_preflight(&selection.plan, context.allocator)
-		}
-		finished := catalog.finish(&selection) == .None
-		if !summarized || !spelled || !finished {
-			default_say(RUN_PREFIX, "the workflow catalog could not be read")
-			return 1
-		}
+		head := catalog.Snapshot{authority = state.owner.root.authority, id = name, sequence = sequence}
+		token, _ = snapshot_token(token_buf[:], head)
+		if code := named_user_preflight(state, caller, head, ph.input_view(inputs), Named_Inspection{
+			home = home, token = token, tail = tail,
+			authorized = .Authorize_Launch in o.present, explicit = o.reply == .Named_JSON,
+		}); code != 0 {return code}
 	}
-	if owner_open {
-		close_state, close_error := catalog.close_checked(&owner)
-		owner_open = close_state == .Retained
-		if close_error != .None {
-			default_say(RUN_PREFIX, "the workflow catalog could not be read")
-			return 1
-		}
-	}
-	if agents > 0 && .Authorize_Launch not_in o.present {
-		default_say(RUN_PREFIX, "workflow \"", name,
-		            "\" starts agents; allow it with: --authorize-launch --claude PATH --workdir DIR --home DIR")
-		return 1
-	}
-	if selected == nil {
-		preview, parsed := named_request(home, "1", token, tail)
-		if !parsed {return named_failure(2, "invalid arguments")}
-		if !runhost.catalog_grant_preflight(preview) {return named_failure(1, "denied")}
-	}
-	if !reply_ok {return named_failure(1, "result unavailable")}
 
 	catalog_run_pause(CATALOG_RUN_NAMED_PREFLIGHT)
 	n, failure := runhome.reserve(home)
@@ -280,11 +393,11 @@ named_run_main :: proc(o: ^directrun.Run_Options, tail: []string, completed: ^bo
 	}
 	if code := direct_add_inputs(o, variables, &req.inputs); code != 0 {return code}
 	// lifetime: visible and the preflight observation live through release.
-	state := Named_Run_State{
-		access = access, root_open = root_open, catalog_present = catalog_present,
+	run_state := Named_Run_State{
+		access = access, root_open = state.root_open, catalog_present = catalog_present,
 		visible = &visible, preflight = selected, instance = instance,
 	}
-	code := named_combined_start(&state, &req, completed, o.reply)
+	code := named_combined_start(&run_state, &req, completed, o.reply)
 	if code != 0 {
 		facts, inspected := runhome.inspect(home, n)
 		switch {
