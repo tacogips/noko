@@ -1695,3 +1695,28 @@ observations cover both JSON option orders, a closed output pipe, help,
 refusal and resume. Type, safety and check-mode controls passed.
 The browser launch manifest and full integration suite remain separate
 gates.
+
+## Browser source selection and offline operations, 2027-01-01
+
+The reviewed manifest at 78d270ab1 differs from the prior lock by one
+source identity, five ordinary CLI paths on both targets, five new edges
+and one additional import. Reversing those edits recovers the original
+bytes. All fourteen source comparisons, eight gate tests and sixteen
+refusal controls passed. On Darwin arm64 the seven linked compiler
+reports matched and all 24 selected native tests passed at -o:none.
+Other architecture execution and the complete browser gate remain open.
+
+At 68f5fa739, the checked CLI and storage worker passed nine private
+offline scenarios. Both named commands returned the same typed object.
+The literal stayed text. Reopening from new processes preserved the
+sink hash and size. The installed agent without a grant returns denied
+before the plan summary. The user workflow gives the launch instructions.
+The initial probe expected the user diagnostic for both. The corrected
+package-only probe passed, including exactly one permitted launch.
+Package deactivation used a private database fixture.
+
+The operation-check task body passed all 12 cases and both row-probe
+sanitizers. Its runner used a checkout-local Raven directory and internal
+scratch roots. The separate completion journey passed provider replacement
+and then stopped at the native authoring driver's obsolete View literal.
+No live account, visible desktop or release result is claimed.
