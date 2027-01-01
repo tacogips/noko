@@ -135,6 +135,13 @@ connect_to :: proc(ctx: ^Hop_Ctx, a: Address, port: u16, deadline: i64) -> (net.
 
 @(private)
 dial :: proc(user: rawptr, t: ^http.Target, l: http.Limits) -> (http.Conn, http.Error, http.Phase) {
+	return dial_with_socket(user, t, l, nil)
+}
+
+// The optional socket borrow is valid until the returned connection closes.
+@(private)
+dial_with_socket :: proc(user: rawptr, t: ^http.Target, l: http.Limits,
+                         out_socket: ^net.TCP_Socket) -> (http.Conn, http.Error, http.Phase) {
 	ctx := (^Hop_Ctx)(user)
 	if !admission_live(ctx.admission) {return refuse(ctx, .Cancelled, .Cancelled)}
 	a, aok := authority_of(t.tls, t.host, t.port)
@@ -218,5 +225,6 @@ dial :: proc(user: rawptr, t: ^http.Target, l: http.Limits) -> (http.Conn, http.
 	conn.start = now_ns()
 	conn.set_deadline(conn.user, conn.start.? + i64(l.request))
 	if ctx.before_send.allowed != nil {conn = gate_first_write(ctx, conn)}
+	if out_socket != nil {out_socket^ = sock}
 	return conn, .None, phase
 }

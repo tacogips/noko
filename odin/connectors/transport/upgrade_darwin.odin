@@ -22,6 +22,7 @@ UPGRADE_RUN :: 24 * time.Hour
 // admission bridge until close joins it.
 Upgrade :: struct {
 	conn: http.Conn,
+	socket: net.TCP_Socket, // Borrowed for shutdown while conn owns it.
 	hop: Hop_Ctx,
 	gate: sync.Mutex,
 	admission: Live_Admission,
@@ -57,12 +58,12 @@ upgrade_close :: proc(s: ^Upgrade) {
 	if s.conn.close != nil {
 		// This stream always owns the dialer's TLS connection. Wake its
 		// socket before close joins TLS workers, including after cancellation.
-		tls := (^http.Tls_Conn)(s.conn.user)
-		_ = net.shutdown(tls.tcp.sock, .Both)
+		_ = net.shutdown(s.socket, .Both)
 		s.conn.close(s.conn.user)
 	}
 	mem.zero_explicit(&s.buffer[0], len(s.buffer))
 	s.conn = {}
+	s.socket = {}
 	s.hop = {}
 	s.first, s.end = 0, 0
 	upgrade_admission(s, {})
@@ -183,14 +184,15 @@ upgrade_open :: proc(s: ^Upgrade, c: ^Client, url, authorization: string, admiss
 	defer if !opened {upgrade_close(s)}
 	// lifetime: the stable Upgrade owns hop until its connection's guard joins.
 	context.allocator = c.allocator
-	tls, dial_err, _ := dial(&s.hop, &target, {connect = time.Duration(left), request = time.Duration(left)})
+	conn, dial_err, _ := dial_with_socket(&s.hop, &target,
+		{connect = time.Duration(left), request = time.Duration(left)}, &s.socket)
 	if dial_err != .None {
 		code := s.hop.refusal
 		if !upgrade_live(s) do code = .Cancelled
 		if code == .None do code = map_error(dial_err)
 		return {code = code}
 	}
-	s.conn = tls
+	s.conn = conn
 	nonce: [16]u8
 	crypto.rand_bytes(nonce[:])
 	key_buf: [24]u8
