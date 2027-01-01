@@ -214,22 +214,26 @@ owner_root_privacy_loss_revokes_cursor_permanently :: proc(t: ^testing.T) {
  defer posix.unlinkat(dir, "owner.lock", {})
  meta, ok := fd_metadata(i32(dir))
  if !ok {testing.expect(t, false); return}
+ a := context.allocator
+ workspace, alloc_err := new(rs.Workspace, a)
+ if !testing.expect(t, alloc_err == nil && workspace != nil) {return}
+ // lifetime: the cursor borrows workspace until invalidation or owner close.
+ defer free(workspace, a)
  owner: Owner
  token, status := acquire(&owner, i32(dir), meta.device, meta.inode)
  if !testing.expect(t, status.reason == .None) {return}
  defer close(&owner, token)
- workspace: rs.Workspace
  workspace.revision = 1
  summary := Summary{identity = workspace.header.identity, revision = 1}
- stamp, reason := install_cursor(&owner, token, i32(posix.getpid()), &workspace, summary)
+ stamp, reason := install_cursor(&owner, token, i32(posix.getpid()), workspace, summary)
  if !testing.expect(t, reason == .None) {return}
- testing.expect(t, cursor_valid(&owner, token, i32(posix.getpid()), stamp, &workspace))
+ testing.expect(t, cursor_valid(&owner, token, i32(posix.getpid()), stamp, workspace))
  testing.expect(t, posix.fchmod(dir, transmute(posix.mode_t)u16(0o755)) == .OK)
  testing.expect(t, validate_owner_binding(&owner, token) == .Ownership_Lost)
  testing.expect(t, owner.poisoned && owner.workspace == nil && owner.active_stamp == (Stamp{}))
  testing.expect(t, posix.fchmod(dir, transmute(posix.mode_t)u16(0o700)) == .OK)
  testing.expect(t, validate_owner_binding(&owner, token) == .Ownership_Lost)
- testing.expect(t, !cursor_valid(&owner, token, i32(posix.getpid()), stamp, &workspace))
+ testing.expect(t, !cursor_valid(&owner, token, i32(posix.getpid()), stamp, workspace))
  testing.expect(t, close(&owner, token).reason == .None)
  testing.expect(t, close(&owner, token).reason == .Ownership_Lost)
 }

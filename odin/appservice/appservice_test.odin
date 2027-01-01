@@ -179,6 +179,7 @@ Rig :: struct {
 	s:        ^Supervisor, // nil once a shutdown returned true, which freed it
 	gate:     ^Gate, // lifetime: nil, or borrowed by the threads until settle joined them
 	deaf:     ^Probe, // lifetime: as gate
+	single:   Probe,  // lifetime: borrowed until settle joins the worker
 	started:  int,
 	released: bool,
 	waits:    int, // waits for a slot to finish
@@ -740,10 +741,10 @@ write_file :: proc(t: ^testing.T, path, text: string, mode: u16, size: i64 = -1)
 // return. False when it could not be set up: failures then says nothing.
 @(private = "file")
 run_one :: proc(t: ^testing.T, r: ^Rig, dir: string) -> (failures: u64, done: bool) {
-	p := Probe{hold_from = -1}
+	r.single.hold_from = -1
 	if !rigged(t, r, dir) {return 0, false}
-	defer settle(r) // lifetime: joins the thread that borrows p
-	if !start_in(t, r, service(&p, "one", .Never)) {return 0, false}
+	defer settle(r) // lifetime: joins the thread that borrows r.single
+	if !start_in(t, r, service(&r.single, "one", .Never)) {return 0, false}
 	if !await_slot(t, r, 0) {return 0, false}
 	return log_failures(r.s), true
 }
@@ -1367,11 +1368,11 @@ contend :: proc(t: ^testing.T, dir: string, c: ^Contention) {
 		note_release(c, "unlock")
 	}
 	if c.refuse_logging {return}
-	held := Probe{hold_from = 0}
+	c.rig.single.hold_from = 0
 	if !rigged(t, &c.rig, dir) {return}
-	defer settle(&c.rig) // lifetime: joins the thread that borrows held
-	if !start_in(t, &c.rig, service(&held, "held", .Never)) {return}
-	if !ran(t, &held, 1) {return}
+	defer settle(&c.rig) // lifetime: joins the thread that borrows c.rig.single
+	if !start_in(t, &c.rig, service(&c.rig.single, "held", .Never)) {return}
+	if !ran(t, &c.rig.single, 1) {return}
 	testing.expect(t, disable(c.rig.s, "held"))
 	if !await_slot(t, &c.rig, 0) {return}
 	testing.expect(t, log_failures(c.rig.s) > 0)

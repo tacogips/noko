@@ -3874,6 +3874,7 @@ Released :: struct {
 releases: [64]Released
 @(private = "file")
 release_n: int
+// lifetime: counting_release borrows the current Native through its final close.
 @(private = "file")
 watched: ^Native
 // The folder release, counted from 0, that reports a failure; -1 none. The
@@ -3939,11 +3940,28 @@ released_once :: proc(from: int, fds: [2]i32, opens: int) -> bool {
 }
 
 @(private = "file")
-watched_open :: proc(t: ^testing.T, n: ^Native, home: string) -> bool {
-	if !testing.expect(t, native_open(n, home, context.allocator)) {return false}
+watched_open :: proc(t: ^testing.T, home: string) -> (^Native, bool) {
+	if !testing.expect(t, watched == nil) {return nil, false}
+	a := context.allocator
+	n, err := new(Native, a)
+	if !testing.expect(t, err == nil && n != nil) {return nil, false}
+	opened := false
+	defer if !opened {free(n, a)}
+	if !testing.expect(t, native_open(n, home, a)) {return nil, false}
 	n.close_owner, n.close_folder = refusing_close, counting_release
 	watched = n
-	return true
+	opened = true
+	return n, true
+}
+
+@(private = "file")
+watched_close :: proc(t: ^testing.T, n: ^Native) {
+	refusal = .None
+	native_close(n)
+	released := testing.expect_value(t, n.held, Held.None)
+	watched = nil
+	// A retained catalog still needs its backing and both folders.
+	if released {free(n, n.allocator)}
 }
 
 // A new private folder under TMPDIR.
@@ -4065,11 +4083,11 @@ closed_on_fifth :: proc(t: ^testing.T, n: ^Native, r: ^Reader, loc := #caller_lo
 // A refused close after the steps were read, with nothing else due.
 @(private = "file")
 detail_close_refused :: proc(t: ^testing.T, home: string) -> bool {
-	n: Native
-	if !watched_open(t, &n, home) {return false}
-	defer native_close(&n)
+	n, opened := watched_open(t, home)
+	if !opened {return false}
+	defer watched_close(t, n)
 	defer refusal = .None
-	r, ready := reader_open(quiet_store(&n), context.allocator)
+	r, ready := reader_open(quiet_store(n), context.allocator)
 	if !testing.expect(t, ready) {return false}
 	defer reader_close(r)
 	data, ok := settle(t, r)
@@ -4081,25 +4099,25 @@ detail_close_refused :: proc(t: ^testing.T, home: string) -> bool {
 	if !testing.expect(t, shown != nil) {return false}
 	testing.expect_value(t, shown.graph.problem, GONE_AND_REFUSED)
 	if !testing.expect_value(t, n.held, Held.Refused) {return false}
-	if !refused_again(t, &n, r) {return false}
+	if !refused_again(t, n, r) {return false}
 	// The blocked retry told the same: the retained graph is the first one.
 	if !testing.expect(t, r.graph != nil) {return false}
 	testing.expect_value(t, r.graph.graph.problem, GONE_AND_REFUSED)
-	cleared, closed := closed_on_fifth(t, &n, r)
+	cleared, closed := closed_on_fifth(t, n, r)
 	if !closed {return false}
 	testing.expect_value(t, cleared.graph.problem, "This workflow is no longer registered.")
-	return quiet(t, &n, r, 12)
+	return quiet(t, n, r, 12)
 }
 
 // A refused close after the switch was asked: the list says so until it closes,
 // and the same failure is not cleared and shown again.
 @(private = "file")
 activation_close_refused :: proc(t: ^testing.T, home: string) -> bool {
-	n: Native
-	if !watched_open(t, &n, home) {return false}
-	defer native_close(&n)
+	n, opened := watched_open(t, home)
+	if !opened {return false}
+	defer watched_close(t, n)
 	defer refusal = .None
-	store := quiet_store(&n)
+	store := quiet_store(n)
 	store.definition = daily_definition
 	r, ready := reader_open(store, context.allocator)
 	if !testing.expect(t, ready) {return false}
@@ -4118,21 +4136,21 @@ activation_close_refused :: proc(t: ^testing.T, home: string) -> bool {
 	testing.expect_value(t, len(shown.workflows), 1)
 	testing.expect_value(t, len(shown.graph.steps), 1)
 	if !testing.expect_value(t, n.held, Held.Refused) {return false}
-	if !refused_again(t, &n, r) {return false}
-	cleared, closed := closed_on_fifth(t, &n, r)
+	if !refused_again(t, n, r) {return false}
+	cleared, closed := closed_on_fifth(t, n, r)
 	if !closed {return false}
 	testing.expect_value(t, cleared.notes[.Workflows].problem, "")
-	return quiet(t, &n, r, 12)
+	return quiet(t, n, r, 12)
 }
 
 // Shutting down closes a held owner and then its folders.
 @(private = "file")
 shutdown_closes_held :: proc(t: ^testing.T, home: string) -> bool {
-	n: Native
-	if !watched_open(t, &n, home) {return false}
-	defer native_close(&n)
+	n, opened := watched_open(t, home)
+	if !opened {return false}
+	defer watched_close(t, n)
 	defer refusal = .None
-	store := native_store(&n)
+	store := native_store(n)
 	refusal = .Busy
 	_, problem := store.workflows(store.user, context.temp_allocator)
 	testing.expect_value(t, problem, CLOSE_REFUSED)
@@ -4140,7 +4158,7 @@ shutdown_closes_held :: proc(t: ^testing.T, home: string) -> bool {
 	released, opens := release_n, n.opens
 	fds := [2]i32{n.kept.store, n.kept.config}
 	refusal = .None
-	native_close(&n)
+	native_close(n)
 	testing.expect_value(t, n.held, Held.None)
 	return testing.expect(t, released_once(released, fds, opens), "the folders were not released once")
 }
@@ -4172,30 +4190,30 @@ folder_close_reported :: proc(t: ^testing.T, home: string) -> bool {
 	defer fail_release, refusal = -1, .None
 	// The control, then each folder.
 	for failing in -1 ..< 2 {
-		n: Native
-		if !watched_open(t, &n, home) {return false}
-		defer native_close(&n)
-		store := native_store(&n)
+		n, opened := watched_open(t, home)
+		if !opened {return false}
+		defer watched_close(t, n)
+		store := native_store(n)
 		release_n, refusal = 0, .None
 		fail_release = failing
 		_, problem := store.workflows(store.user, context.temp_allocator)
 		testing.expect_value(t, problem, "" if failing < 0 else FOLDERS_UNCLOSED)
 		testing.expect_value(t, n.held, Held.None)
-		if !both_released(t, 0) || !nothing_again(t, &n) {return false}
+		if !both_released(t, 0) || !nothing_again(t, n) {return false}
 	}
 	// The same when a held owner closes: by itself, and before the next open.
 	for failing in 0 ..< 2 {
-		n: Native
-		if !watched_open(t, &n, home) {return false}
-		defer native_close(&n)
-		store := native_store(&n)
+		n, opened := watched_open(t, home)
+		if !opened {return false}
+		defer watched_close(t, n)
+		store := native_store(n)
 		release_n, refusal, fail_release = 0, .Busy, -1
 		_, problem := store.workflows(store.user, context.temp_allocator)
 		testing.expect_value(t, problem, CLOSE_REFUSED)
 		testing.expect_value(t, release_n, 0)
 		refusal, fail_release = .None, failing
 		if failing == 0 {
-			problem = release_kept(&n)
+			problem = release_kept(n)
 		} else {
 			_, problem = store.workflows(store.user, context.temp_allocator)
 		}
@@ -4203,7 +4221,7 @@ folder_close_reported :: proc(t: ^testing.T, home: string) -> bool {
 		testing.expect_value(t, n.held, Held.None)
 		testing.expect_value(t, n.opens, 1)
 		testing.expect_value(t, [2]i32{n.kept.store, n.kept.config}, [2]i32{-1, -1})
-		if !both_released(t, 0) || !nothing_again(t, &n) {return false}
+		if !both_released(t, 0) || !nothing_again(t, n) {return false}
 	}
 	return testing.expect_value(t, release_errors, 0)
 }
@@ -4223,10 +4241,10 @@ partial_open_reported :: proc(t: ^testing.T) -> bool {
 		folders := i + 1
 		// The control, then each folder that was opened.
 		for failing in -1 ..< folders {
-			n: Native
-			if !watched_open(t, &n, home) {return false}
-			defer native_close(&n)
-			store := native_store(&n)
+			n, opened := watched_open(t, home)
+			if !opened {return false}
+			defer watched_close(t, n)
+			store := native_store(n)
 			release_n, fail_release = 0, failing
 			closes := close_calls
 			found, problem := store.workflows(store.user, context.temp_allocator)
@@ -4237,7 +4255,7 @@ partial_open_reported :: proc(t: ^testing.T) -> bool {
 			if !testing.expect_value(t, release_n, folders) {return false}
 			for released in releases[:folders] {testing.expect(t, released.live)}
 			if folders == 2 {testing.expect(t, releases[0].fd != releases[1].fd)}
-			if !nothing_again(t, &n) {return false}
+			if !nothing_again(t, n) {return false}
 		}
 	}
 	return testing.expect_value(t, release_errors, 0)
@@ -4255,11 +4273,11 @@ diagnosis_keeps_both :: proc(t: ^testing.T, home: string) -> bool {
 	defer fail_release, refusal, probe_answers = -1, .None, {}
 	// A probe that fails: alone, then with each of the two folders.
 	for failing in -1 ..< 2 {
-		n: Native
-		if !watched_open(t, &n, home) {return false}
-		defer native_close(&n)
+		n, opened := watched_open(t, home)
+		if !opened {return false}
+		defer watched_close(t, n)
 		n.probe, probe_answers = answered_probe, {.EIO, .EIO}
-		store := native_store(&n)
+		store := native_store(n)
 		release_n, fail_release, refusal = 0, failing, .None
 		found, problem := store.workflows(store.user, context.temp_allocator)
 		testing.expect_value(t, problem, UNREADABLE if failing < 0 else BOTH)
@@ -4280,10 +4298,10 @@ diagnosis_keeps_both :: proc(t: ^testing.T, home: string) -> bool {
 		testing.expect_value(t, n.opens, 1)
 	}
 	// A missing workflow and a catalog that is busy when it closes.
-	n: Native
-	if !watched_open(t, &n, home) {return false}
-	defer native_close(&n)
-	store := native_store(&n)
+	n, opened := watched_open(t, home)
+	if !opened {return false}
+	defer watched_close(t, n)
+	store := native_store(n)
 	release_n, fail_release, refusal = 0, -1, .Busy
 	def, problem := store.definition(store.user, "missing", context.temp_allocator)
 	testing.expect_value(t, problem, GONE_AND_REFUSED)
@@ -4292,7 +4310,7 @@ diagnosis_keeps_both :: proc(t: ^testing.T, home: string) -> bool {
 	testing.expect_value(t, release_n, 0)
 	fds := [2]i32{n.kept.store, n.kept.config}
 	refusal = .None
-	testing.expect_value(t, release_kept(&n), "")
+	testing.expect_value(t, release_kept(n), "")
 	testing.expect_value(t, release_n, 2)
 	testing.expect(t, released_once(0, fds, n.opens), "the folders were not released once")
 	_, problem = store.definition(store.user, "missing", context.temp_allocator)
@@ -4315,11 +4333,11 @@ unclean_close_reported :: proc(t: ^testing.T, home: string) -> bool {
 	// failing 0: a folder fails too.
 	for failing in -1 ..< 1 {
 		want := OWNER_UNCLOSED if failing < 0 else BOTH_UNCLOSED
-		n: Native
-		if !watched_open(t, &n, home) {return false}
-		defer native_close(&n)
+		n, opened := watched_open(t, home)
+		if !opened {return false}
+		defer watched_close(t, n)
 		n.reads.head = active_head
-		store := native_store(&n)
+		store := native_store(n)
 		release_n, fail_release, refusal, unclean = 0, failing, .None, true
 		closes := close_calls
 		now, problem := store.activation(store.user, "daily", context.temp_allocator)
@@ -4327,28 +4345,28 @@ unclean_close_reported :: proc(t: ^testing.T, home: string) -> bool {
 		testing.expect_value(t, now, Activation{})
 		testing.expect_value(t, n.held, Held.None)
 		testing.expect_value(t, close_calls, closes + 1)
-		if !both_released(t, 0) || !nothing_again(t, &n) {return false}
+		if !both_released(t, 0) || !nothing_again(t, n) {return false}
 	}
 	// The read's own diagnosis stays in front.
 	{
-		n: Native
-		if !watched_open(t, &n, home) {return false}
-		defer native_close(&n)
-		store := native_store(&n)
+		n, opened := watched_open(t, home)
+		if !opened {return false}
+		defer watched_close(t, n)
+		store := native_store(n)
 		release_n, fail_release, refusal, unclean = 0, -1, .None, true
 		def, problem := store.definition(store.user, "missing", context.temp_allocator)
 		testing.expect_value(t, problem, "This workflow is no longer registered. A workflow catalog file could not be closed.")
 		testing.expect_value(t, len(def.bytes), 0)
-		if !both_released(t, 0) || !nothing_again(t, &n) {return false}
+		if !both_released(t, 0) || !nothing_again(t, n) {return false}
 	}
 	// After Busy.
 	for through_read in ([2]bool{false, true}) {
 		for failing in -1 ..< 1 {
 			want := OWNER_UNCLOSED if failing < 0 else BOTH_UNCLOSED
-			n: Native
-			if !watched_open(t, &n, home) {return false}
-			defer native_close(&n)
-			store := native_store(&n)
+			n, opened := watched_open(t, home)
+			if !opened {return false}
+			defer watched_close(t, n)
+			store := native_store(n)
 			release_n, fail_release, refusal, unclean = 0, -1, .Busy, false
 			_, problem := store.workflows(store.user, context.temp_allocator)
 			testing.expect_value(t, problem, CLOSE_REFUSED)
@@ -4358,14 +4376,14 @@ unclean_close_reported :: proc(t: ^testing.T, home: string) -> bool {
 			if through_read {
 				_, problem = store.workflows(store.user, context.temp_allocator)
 			} else {
-				problem = release_kept(&n)
+				problem = release_kept(n)
 			}
 			testing.expect_value(t, problem, want)
 			testing.expect_value(t, n.held, Held.None)
 			testing.expect_value(t, n.opens, 1)
 			testing.expect_value(t, close_calls, closes + 1)
 			testing.expect_value(t, [2]i32{n.kept.store, n.kept.config}, [2]i32{-1, -1})
-			if !both_released(t, 0) || !nothing_again(t, &n) {return false}
+			if !both_released(t, 0) || !nothing_again(t, n) {return false}
 		}
 	}
 	return testing.expect_value(t, release_errors, 0)
@@ -4386,10 +4404,10 @@ still_held :: proc(t: ^testing.T, n: ^Native, problem, want: string, closes, rel
 @(private = "file")
 refusal_is_remembered :: proc(t: ^testing.T, home: string) -> bool {
 	defer fail_release, refusal = -1, .None
-	n: Native
-	if !watched_open(t, &n, home) {return false}
-	defer native_close(&n)
-	store := native_store(&n)
+	n, opened := watched_open(t, home)
+	if !opened {return false}
+	defer watched_close(t, n)
+	store := native_store(n)
 	scratch: virtual.Arena
 	if !testing.expect(t, virtual.arena_init_growing(&scratch) == nil) {return false}
 	defer virtual.arena_destroy(&scratch)
@@ -4406,29 +4424,29 @@ refusal_is_remembered :: proc(t: ^testing.T, home: string) -> bool {
 	closes := close_calls
 	def, problem = store.definition(store.user, "missing", a)
 	testing.expect_value(t, len(def.bytes), 0)
-	if !still_held(t, &n, problem, GONE_AND_REFUSED, closes, 0, opens) {return false}
+	if !still_held(t, n, problem, GONE_AND_REFUSED, closes, 0, opens) {return false}
 
 	// Another workflow, another read and the list hear of the close alone.
 	closes = close_calls
 	_, problem = store.definition(store.user, "other", a)
-	if !still_held(t, &n, problem, CLOSE_REFUSED, closes, 0, opens) {return false}
+	if !still_held(t, n, problem, CLOSE_REFUSED, closes, 0, opens) {return false}
 	closes = close_calls
 	_, problem = store.activation(store.user, "missing", a)
-	if !still_held(t, &n, problem, CLOSE_REFUSED, closes, 0, opens) {return false}
+	if !still_held(t, n, problem, CLOSE_REFUSED, closes, 0, opens) {return false}
 	closes = close_calls
 	_, problem = store.workflows(store.user, a)
-	if !still_held(t, &n, problem, CLOSE_REFUSED, closes, 0, opens) {return false}
+	if !still_held(t, n, problem, CLOSE_REFUSED, closes, 0, opens) {return false}
 	// Without memory for the copy, the static sentence; the record stays.
 	closes = close_calls
 	_, problem = store.definition(store.user, "missing", {procedure = no_memory})
-	if !still_held(t, &n, problem, CLOSE_REFUSED, closes, 0, opens) {return false}
+	if !still_held(t, n, problem, CLOSE_REFUSED, closes, 0, opens) {return false}
 	closes = close_calls
 	_, problem = store.definition(store.user, "missing", a)
-	if !still_held(t, &n, problem, GONE_AND_REFUSED, closes, 0, opens) {return false}
+	if !still_held(t, n, problem, GONE_AND_REFUSED, closes, 0, opens) {return false}
 
 	// Closing forgets it, also when a folder then fails.
 	refusal, fail_release = .None, release_n
-	testing.expect_value(t, release_kept(&n), FOLDERS_UNCLOSED)
+	testing.expect_value(t, release_kept(n), FOLDERS_UNCLOSED)
 	testing.expect_value(t, n.held, Held.None)
 	testing.expect_value(t, n.refused.read, Held_Read.None)
 	// A new owner refused after a good read leaves nothing to repeat.
@@ -4438,7 +4456,7 @@ refusal_is_remembered :: proc(t: ^testing.T, home: string) -> bool {
 	_, problem = store.definition(store.user, "missing", a)
 	testing.expect_value(t, problem, CLOSE_REFUSED)
 	refusal = .None
-	testing.expect_value(t, release_kept(&n), "")
+	testing.expect_value(t, release_kept(n), "")
 
 	// A terminal owner forgets it too and is not closed again.
 	refusal = .Busy
@@ -4518,11 +4536,11 @@ quarantined_missing_detail :: proc(o: ^catalog.Owner, id: string, a: mem.Allocat
 @(private = "file")
 quarantined_reads_refused :: proc(t: ^testing.T, home: string) -> bool {
 	defer refusal = .None
-	n: Native
-	if !watched_open(t, &n, home) {return false}
-	defer native_close(&n)
+	n, opened := watched_open(t, home)
+	if !opened {return false}
+	defer watched_close(t, n)
 	n.reads = {page = quarantined_page, detail = quarantined_detail, head = quarantined_head}
-	store := native_store(&n)
+	store := native_store(n)
 	scratch: virtual.Arena
 	if !testing.expect(t, virtual.arena_init_growing(&scratch) == nil) {return false}
 	defer virtual.arena_destroy(&scratch)
@@ -4569,7 +4587,7 @@ quarantined_reads_refused :: proc(t: ^testing.T, home: string) -> bool {
 				testing.expect_value(t, release_n, released)
 				if !testing.expect_value(t, n.held, Held.Refused) {return false}
 				refusal = .None
-				testing.expect_value(t, release_kept(&n), "")
+				testing.expect_value(t, release_kept(n), "")
 			}
 			testing.expect_value(t, n.held, Held.None)
 			testing.expect_value(t, release_n, released + 2)
@@ -4592,10 +4610,10 @@ catalog_close_is_held :: proc(t: ^testing.T) {
 	if !diagnosis_keeps_both(t, home) || !refusal_is_remembered(t, home) {return}
 	if !quarantined_reads_refused(t, home) || !unclean_close_reported(t, home) {return}
 
-	n: Native
-	if !watched_open(t, &n, home) {return}
-	defer native_close(&n)
-	store := native_store(&n)
+	n, opened := watched_open(t, home)
+	if !opened {return}
+	defer watched_close(t, n)
+	store := native_store(n)
 	scratch: virtual.Arena
 	if !testing.expect(t, virtual.arena_init_growing(&scratch) == nil) {return}
 	defer virtual.arena_destroy(&scratch)
@@ -4633,7 +4651,7 @@ catalog_close_is_held :: proc(t: ^testing.T) {
 	testing.expect_value(t, problem, GONE_AND_REFUSED)
 	testing.expect_value(t, n.opens, 3)
 	refusal = .None
-	testing.expect_value(t, release_kept(&n), "")
+	testing.expect_value(t, release_kept(n), "")
 	testing.expect_value(t, n.held, Held.None)
 
 	// Any other failure keeps it for good: nothing is closed or opened again,
@@ -4647,8 +4665,8 @@ catalog_close_is_held :: proc(t: ^testing.T) {
 	released := release_n
 	_, problem = store.workflows(store.user, a)
 	testing.expect_value(t, problem, CLOSE_FAILED)
-	testing.expect_value(t, release_kept(&n), CLOSE_FAILED)
-	native_close(&n)
+	testing.expect_value(t, release_kept(n), CLOSE_FAILED)
+	native_close(n)
 	testing.expect_value(t, close_calls, calls)
 	testing.expect_value(t, release_n, released)
 	testing.expect_value(t, n.opens, 4)
@@ -4701,11 +4719,11 @@ probe_errors_keep_rows :: proc(t: ^testing.T) {
 		}{{{.EIO, .EIO}, CANNOT}, {{.EIO, .ENOENT}, CANNOT}, {{.ENOENT, .EIO}, CANNOT},
 			{{.EIO, .NONE}, CANNOT}, {{.ENOENT, .ENOENT}, ""}}
 		for c in cases {
-			n: Native
-			if !watched_open(t, &n, home) {return}
-			defer native_close(&n)
+			n, opened := watched_open(t, home)
+			if !opened {return}
+			defer watched_close(t, n)
 			n.probe, probe_answers = answered_probe, c.answers
-			store := native_store(&n)
+			store := native_store(n)
 			release_n = 0
 			found, problem := store.workflows(store.user, context.temp_allocator)
 			testing.expect_value(t, problem, c.problem)
@@ -4718,11 +4736,11 @@ probe_errors_keep_rows :: proc(t: ^testing.T) {
 	// One file reported absent is not an empty catalog: the pair on disk is
 	// opened once, its owner closes over both folders and each is released once.
 	for answers in ([2][2]posix.Errno{{.ENOENT, .NONE}, {.NONE, .ENOENT}}) {
-		n: Native
-		if !watched_open(t, &n, home) {return}
-		defer native_close(&n)
+		n, opened := watched_open(t, home)
+		if !opened {return}
+		defer watched_close(t, n)
 		n.probe, probe_answers = answered_probe, answers
-		store := native_store(&n)
+		store := native_store(n)
 		refusal = .None
 		release_n, fail_release, release_errors = 0, -1, 0
 		closes, bare := close_calls, closed_without_folders
@@ -4741,11 +4759,11 @@ probe_errors_keep_rows :: proc(t: ^testing.T) {
 	}
 
 	// The reader keeps what it showed and recovers.
-	n: Native
-	if !watched_open(t, &n, home) {return}
-	defer native_close(&n)
+	n, opened := watched_open(t, home)
+	if !opened {return}
+	defer watched_close(t, n)
 	n.probe, probe_answers = answered_probe, {}
-	store := quiet_store(&n)
+	store := quiet_store(n)
 	store.workflows, store.definition = probed_row, daily_definition
 	r, ready := reader_open(store, context.allocator)
 	if !testing.expect(t, ready) {return}

@@ -17,8 +17,16 @@ reported_capabilities_follow_the_live_mounts :: proc(t: ^testing.T) {
 	testing.expect_value(t, lw.capabilities_of(reported_mounts(&host)), lw.Capabilities{.Workflows})
 
 	host.writes.handle = unused_write
-	reader := Editor{grant = {profile = "team"}}
-	host.editor = &reader
+	a := context.allocator
+	reader, err := new(Editor, a)
+	if !testing.expect(t, err == nil && reader != nil) {return}
+	defer {
+		host.editor = nil
+		free(reader, a)
+	}
+	reader.grant.profile = "team"
+	// lifetime: mount checks borrow reader until this test clears host.editor.
+	host.editor = reader
 	testing.expect_value(
 		t,
 		lw.capabilities_of(reported_mounts(&host)),

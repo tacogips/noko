@@ -242,7 +242,9 @@ catalog_edges_wrong_grants_refuse_before_any_staging :: proc(t: ^testing.T) {
 		before := f
 		run_id := EDGE_FIRST_RUN + u64(i)
 		id_buf: [24]u8
-		out, code := edge_start(t, &bp, root, strconv.itoa(id_buf[:], int(run_id)), EDGE_TOKEN_W, &f, grant, context.allocator)
+		wrong_text, wrong_formatted := strconv.write_int(id_buf[:], i64(run_id), 10)
+		if !testing.expect(t, wrong_formatted) {return}
+		out, code := edge_start(t, &bp, root, wrong_text, EDGE_TOKEN_W, &f, grant, context.allocator)
 		testing.expect(t, code == 1 && out.kind == .Error)
 		// The adapter was opened once, released once and never asked to revalidate,
 		// so no commit point was reached.
@@ -258,7 +260,9 @@ catalog_edges_wrong_grants_refuse_before_any_staging :: proc(t: ^testing.T) {
 	bp: Bar_Ctx
 	before := f
 	id_buf: [24]u8
-	out, code := edge_start(t, &bp, root, strconv.itoa(id_buf[:], EDGE_FIRST_RUN + len(wrong)), EDGE_TOKEN_W, &f, good_args[:], context.allocator)
+	good_text, good_formatted := strconv.write_int(id_buf[:], i64(EDGE_FIRST_RUN + len(wrong)), 10)
+	if !testing.expect(t, good_formatted) {return}
+	out, code := edge_start(t, &bp, root, good_text, EDGE_TOKEN_W, &f, good_args[:], context.allocator)
 	testing.expect(t, code == 0 && out.kind == .View_Report && out.view.has_terminal)
 	testing.expect_value(t, f.begins - before.begins, 1)
 	testing.expect_value(t, f.revals - before.revals, 1)
@@ -272,7 +276,9 @@ catalog_edges_wrong_grants_refuse_before_any_staging :: proc(t: ^testing.T) {
 		before2 := f
 		mon_id := EDGE_FIRST_RUN + u64(len(wrong)) + 1
 		mon_buf: [24]u8
-		args := [?]string{"--store", root, "--run-id", strconv.itoa(mon_buf[:], int(mon_id)), "--catalog-snapshot", EDGE_TOKEN_W, "--param", "p=v", "--allow-dependency", "db"}
+		mon_text, mon_formatted := strconv.write_int(mon_buf[:], i64(mon_id), 10)
+		if !testing.expect(t, mon_formatted) {return}
+		args := [?]string{"--store", root, "--run-id", mon_text, "--catalog-snapshot", EDGE_TOKEN_W, "--param", "p=v", "--allow-dependency", "db"}
 		req, kind := parse_request("run", args[:])
 		if !testing.expect(t, kind == .Ok && req.has_snapshot) {return}
 		req.progress = Progress_Request{enabled = true, stall_s = 1, replacements = 1}
@@ -455,7 +461,9 @@ catalog_edges_real_store_start_frees_every_allocation_and_releases :: proc(t: ^t
 		a := mem.Allocator{procedure = fail_alloc_rh, data = &fa}
 		bp: Bar_Ctx
 		id_buf: [24]u8
-		out, code := edge_start(t, &bp, root, strconv.itoa(id_buf[:], EDGE_FIRST_RUN + 1000 + at), EDGE_TOKEN_T, &f, nil, a)
+		text, formatted := strconv.write_int(id_buf[:], i64(EDGE_FIRST_RUN + 1000 + at), 10)
+		if !testing.expect(t, formatted) {return}
+		out, code := edge_start(t, &bp, root, text, EDGE_TOKEN_T, &f, nil, a)
 		// Release pairs with begin on every exit, and begin runs at most once.
 		testing.expect(t, f.begins <= 1)
 		testing.expect_value(t, f.releases, f.begins)

@@ -39,8 +39,9 @@ Probe :: struct {
 	menu_calls:  int,
 }
 
+// lifetime: the current rig owns the probe through shell destruction. Tests run one at a time.
 @(private = "file")
-probe: ^Probe // set for the length of one test; tests run one at a time
+probe: ^Probe
 
 @(private = "file")
 probe_create :: proc(a: mem.Allocator) -> (rawptr, bool) {
@@ -205,6 +206,13 @@ Rig :: struct {
 	sh:    ^Shell,
 }
 
+@(private = "file")
+rig_alloc :: proc(t: ^testing.T, a: mem.Allocator) -> ^Rig {
+	r, err := new(Rig, a)
+	if !testing.expect(t, err == nil && r != nil) {return nil}
+	return r
+}
+
 // False with nothing left to close and no test failure recorded.
 @(private = "file")
 rig_make :: proc(r: ^Rig, screens: int, a: mem.Allocator) -> bool {
@@ -221,6 +229,7 @@ rig_make :: proc(r: ^Rig, screens: int, a: mem.Allocator) -> bool {
 		probe = nil
 		return false
 	}
+	// lifetime: Desk.user borrows r.desk until the shell is destroyed.
 	sh, ok := shell_create(all[:screens], hub, fake_desk(&r.desk), a)
 	if !ok {
 		appmodel.hub_destroy(hub)
@@ -248,9 +257,9 @@ queue :: proc(t: ^testing.T, f: ^Fake_Desk, id: u64) -> bool {
 rig_close :: proc(r: ^Rig) {
 	shell_destroy(r.sh)
 	appmodel.hub_destroy(r.hub)
+	probe = nil
 	delete(r.probe.seen)
 	desk_done(&r.desk)
-	probe = nil
 }
 
 @(private = "file")
@@ -328,14 +337,17 @@ refused_setup_stops :: proc(t: ^testing.T) {
 	for n in 0 ..< 64 {
 		// lifetime: the rig, which allocates through it, closes in this iteration.
 		short := Short{backing = context.allocator, left = n}
-		r: Rig
-		if !rig_make(&r, 2, {procedure = short_proc, data = &short}) {
+		a := context.allocator
+		r := rig_alloc(t, a)
+		if r == nil {return}
+		defer free(r, a)
+		if !rig_make(r, 2, {procedure = short_proc, data = &short}) {
 			testing.expect(t, r.hub == nil && r.sh == nil && probe == nil)
 			testing.expect(t, !r.desk.ran)
 			refused += 1
 			continue
 		}
-		rig_close(&r)
+		rig_close(r)
 		break
 	}
 	// The hub and the shell are two allocations at the least; the loop reached a
@@ -351,9 +363,12 @@ refused_history_is_reported :: proc(t: ^testing.T) {
 	for allowed in 0 ..< 2 {
 		// lifetime: short outlives the rig, whose history frees through it.
 		short := Short{backing = context.allocator, left = allowed}
-		r: Rig
-		if !rig_open(t, &r, 2) {return}
-		defer rig_close(&r)
+		a := context.allocator
+		r := rig_alloc(t, a)
+		if r == nil {return}
+		defer free(r, a)
+		if !rig_open(t, r, 2) {return}
+		defer rig_close(r)
 		r.probe.seen.allocator = {procedure = short_proc, data = &short}
 		shell_build(r.sh, 1380, 840)
 		if allowed == 0 {
@@ -380,9 +395,12 @@ refused_history_is_reported :: proc(t: ^testing.T) {
 		testing.expect(t, !counted && !first && !last && !sized)
 	}
 	// A fresh rig records again.
-	r: Rig
-	if !rig_open(t, &r, 2) {return}
-	defer rig_close(&r)
+	a := context.allocator
+	r := rig_alloc(t, a)
+	if r == nil {return}
+	defer free(r, a)
+	if !rig_open(t, r, 2) {return}
+	defer rig_close(r)
 	shell_build(r.sh, 1380, 840)
 	shell_key(r.sh, {kind = .Down, key_code = window.KEY_2, modifiers = {.Command}})
 	if !expect_count(t, &r.probe, .Hidden, 1) {return}
@@ -626,22 +644,27 @@ confirm_only_whole :: proc(t: ^testing.T) {
 
 @(test)
 click_needs_same_target :: proc(t: ^testing.T) {
-	r: Rig
-	if !rig_open(t, &r) {return}
-	defer rig_close(&r)
-	shell_build(r.sh, 1380, 840)
-	press_release(r.sh, 260, 115, 260, 215)
-	if !expect_count(t, &r.probe, .Click, 0) {return}
-	press_release(r.sh, 260, 115, 600, 600)
-	if !expect_count(t, &r.probe, .Click, 0) {return}
-	press_release(r.sh, 260, 215, 262, 217)
-	if !expect_count(t, &r.probe, .Click, 1) {return}
-	clicked, got := expect_last(t, &r.probe)
-	if !got {return}
-	testing.expect_value(t, clicked.target, Target{1, 2})
-	// The sidebar is the shell's own: the screen hears nothing of it.
-	press_release(r.sh, 100, 60, 100, 60)
-	if !expect_count(t, &r.probe, .Click, 1) {return}
+	{
+		a := context.allocator
+		r := rig_alloc(t, a)
+		if r == nil {return}
+		defer free(r, a)
+		if !rig_open(t, r) {return}
+		defer rig_close(r)
+		shell_build(r.sh, 1380, 840)
+		press_release(r.sh, 260, 115, 260, 215)
+		if !expect_count(t, &r.probe, .Click, 0) {return}
+		press_release(r.sh, 260, 115, 600, 600)
+		if !expect_count(t, &r.probe, .Click, 0) {return}
+		press_release(r.sh, 260, 215, 262, 217)
+		if !expect_count(t, &r.probe, .Click, 1) {return}
+		clicked, got := expect_last(t, &r.probe)
+		if !got {return}
+		testing.expect_value(t, clicked.target, Target{1, 2})
+		// The sidebar is the shell's own: the screen hears nothing of it.
+		press_release(r.sh, 100, 60, 100, 60)
+		if !expect_count(t, &r.probe, .Click, 1) {return}
+	}
 	testing.expect_value(t, cross_section_cases(t), 1)
 	theme_keeps_clear(t)
 }
@@ -651,9 +674,12 @@ click_needs_same_target :: proc(t: ^testing.T) {
 // the second.
 @(private = "file")
 theme_keeps_clear :: proc(t: ^testing.T) {
-	r: Rig
-	if !rig_open(t, &r, 2) {return}
-	defer rig_close(&r)
+	a := context.allocator
+	r := rig_alloc(t, a)
+	if r == nil {return}
+	defer free(r, a)
+	if !rig_open(t, r, 2) {return}
+	defer rig_close(r)
 	dark := r.sh.theme.dark
 	Case :: struct {
 		height, y: f64,
@@ -694,9 +720,12 @@ toggles :: proc(sh: ^Shell) -> (n: int) {
 cross_section_cases :: proc(t: ^testing.T) -> int {
 	gap_cases := 0
 	for scenario in 0 ..< 5 {
-		r: Rig
-		if !rig_open(t, &r, 2) {return gap_cases}
-		defer rig_close(&r)
+		a := context.allocator
+		r := rig_alloc(t, a)
+		if r == nil {return gap_cases}
+		defer free(r, a)
+		if !rig_open(t, r, 2) {return gap_cases}
+		defer rig_close(r)
 		shell_build(r.sh, 1380, 840)
 		shell_pointer(r.sh, {kind = .Down, x = 260, y = 115})
 		shell_key(r.sh, {kind = .Down, key_code = window.KEY_2, modifiers = {.Command}})
@@ -758,9 +787,12 @@ cross_section_cases :: proc(t: ^testing.T) -> int {
 
 @(test)
 target_gone_while_pressed :: proc(t: ^testing.T) {
-	r: Rig
-	if !rig_open(t, &r) {return}
-	defer rig_close(&r)
+	a := context.allocator
+	r := rig_alloc(t, a)
+	if r == nil {return}
+	defer free(r, a)
+	if !rig_open(t, r) {return}
+	defer rig_close(r)
 	shell_build(r.sh, 1380, 840)
 	shell_pointer(r.sh, {kind = .Down, x = 260, y = 115})
 	testing.expect(t, r.sh.pressed != ui.NO_ID)
@@ -778,9 +810,12 @@ target_gone_while_pressed :: proc(t: ^testing.T) {
 @(test)
 keys :: proc(t: ^testing.T) {
 	list_reveal_reports_movement(t)
-	r: Rig
-	if !rig_open(t, &r, 2) {return}
-	defer rig_close(&r)
+	a := context.allocator
+	r := rig_alloc(t, a)
+	if r == nil {return}
+	defer free(r, a)
+	if !rig_open(t, r, 2) {return}
+	defer rig_close(r)
 	key :: proc(code: u16, command: bool, kind: window.Key_Kind = .Down) -> window.Key {
 		return {kind = kind, key_code = code, modifiers = command ? window.Modifiers{.Command} : window.Modifiers{}}
 	}
@@ -820,11 +855,14 @@ keys :: proc(t: ^testing.T) {
 
 @(test)
 menu_rows :: proc(t: ^testing.T) {
-	r: Rig
+	a := context.allocator
+	r := rig_alloc(t, a)
+	if r == nil {return}
+	defer free(r, a)
 	r.probe.menu_rows = 7
 	r.probe.badge = 2
-	if !rig_open(t, &r, 2) {return}
-	defer rig_close(&r)
+	if !rig_open(t, r, 2) {return}
+	defer rig_close(r)
 	r.desk.t = t
 	r.desk.script = proc(t: ^testing.T, f: ^Fake_Desk, sh: ^Shell) {
 		testing.expect_value(t, strings.to_string(f.title), "Noko 4")
@@ -887,10 +925,13 @@ publish_number :: proc(hub: ^appmodel.Hub, section: int) -> bool {
 // The menu providers run after a contributor changed and never otherwise.
 @(test)
 menu_is_built_on_change :: proc(t: ^testing.T) {
-	r: Rig
+	a := context.allocator
+	r := rig_alloc(t, a)
+	if r == nil {return}
+	defer free(r, a)
 	r.probe.menu_rows = 2
-	if !rig_open(t, &r, 2) {return}
-	defer rig_close(&r)
+	if !rig_open(t, r, 2) {return}
+	defer rig_close(r)
 	r.sh.screens[1].menu = nil // section 1 contributes nothing
 	r.desk.t = t
 	r.desk.script = proc(t: ^testing.T, f: ^Fake_Desk, sh: ^Shell) {
@@ -954,9 +995,12 @@ diag_of :: proc(result: ^window.Result) -> string {
 
 @(test)
 pump_failure_is_reported :: proc(t: ^testing.T) {
-	r: Rig
-	if !rig_open(t, &r) {return}
-	defer rig_close(&r)
+	a := context.allocator
+	r := rig_alloc(t, a)
+	if r == nil {return}
+	defer free(r, a)
+	if !rig_open(t, r) {return}
+	defer rig_close(r)
 	r.desk.t = t
 	r.desk.fail_pumps = 1
 	r.desk.script = proc(t: ^testing.T, f: ^Fake_Desk, sh: ^Shell) {
@@ -981,25 +1025,33 @@ open_without_memory :: proc(t: ^testing.T, sh: ^Shell) {
 
 @(test)
 painter_failure_is_reported :: proc(t: ^testing.T) {
-	r: Rig
-	if !rig_open(t, &r) {return}
-	defer rig_close(&r)
-	r.desk.t = t
-	r.desk.script = proc(t: ^testing.T, f: ^Fake_Desk, sh: ^Shell) {
-		open_without_memory(t, sh)
-		// No automatic reopen.
-		testing.expect_value(t, shell_turn({phase = .Idle}, sh).action, window.Resident_Action.Wait)
-		if !queue(t, f, ID_QUIT) {return}
-		testing.expect_value(t, shell_turn({phase = .Idle}, sh).action, window.Resident_Action.Quit)
+	{
+		a := context.allocator
+		r := rig_alloc(t, a)
+		if r == nil {return}
+		defer free(r, a)
+		if !rig_open(t, r) {return}
+		defer rig_close(r)
+		r.desk.t = t
+		r.desk.script = proc(t: ^testing.T, f: ^Fake_Desk, sh: ^Shell) {
+			open_without_memory(t, sh)
+			// No automatic reopen.
+			testing.expect_value(t, shell_turn({phase = .Idle}, sh).action, window.Resident_Action.Wait)
+			if !queue(t, f, ID_QUIT) {return}
+			testing.expect_value(t, shell_turn({phase = .Idle}, sh).action, window.Resident_Action.Quit)
+		}
+		result := shell_run(r.sh)
+		testing.expect_value(t, result.failure, window.Failure.Allocation)
+		testing.expect_value(t, diag_of(&result), "painter: Allocation")
 	}
-	result := shell_run(r.sh)
-	testing.expect_value(t, result.failure, window.Failure.Allocation)
-	testing.expect_value(t, diag_of(&result), "painter: Allocation")
 
 	// A later open that works and ends cleanly succeeds.
-	other: Rig
-	if !rig_open(t, &other) {return}
-	defer rig_close(&other)
+	a := context.allocator
+	other := rig_alloc(t, a)
+	if other == nil {return}
+	defer free(other, a)
+	if !rig_open(t, other) {return}
+	defer rig_close(other)
 	other.desk.t = t
 	other.desk.script = proc(t: ^testing.T, f: ^Fake_Desk, sh: ^Shell) {
 		open_without_memory(t, sh)
@@ -1017,9 +1069,12 @@ painter_failure_is_reported :: proc(t: ^testing.T) {
 
 @(test)
 turn_reopens :: proc(t: ^testing.T) {
-	r: Rig
-	if !rig_open(t, &r) {return}
-	defer rig_close(&r)
+	a := context.allocator
+	r := rig_alloc(t, a)
+	if r == nil {return}
+	defer free(r, a)
+	if !rig_open(t, r) {return}
+	defer rig_close(r)
 	r.desk.t = t
 	r.desk.script = proc(t: ^testing.T, f: ^Fake_Desk, sh: ^Shell) {
 		first := shell_turn({phase = .Idle}, sh)
@@ -1055,39 +1110,50 @@ turn_reopens :: proc(t: ^testing.T) {
 
 @(test)
 failure_does_not_loop :: proc(t: ^testing.T) {
-	r: Rig
-	if !rig_open(t, &r) {return}
-	defer rig_close(&r)
-	r.desk.t = t
-	r.desk.script = proc(t: ^testing.T, f: ^Fake_Desk, sh: ^Shell) {
-		testing.expect_value(t, shell_turn({phase = .Idle}, sh).action, window.Resident_Action.Open)
-		_ = shell_turn({phase = .Ended, result = {failure = .Draw_Rejected}}, sh)
-		for _ in 0 ..< 3 {
-			testing.expect_value(t, shell_turn({phase = .Idle}, sh).action, window.Resident_Action.Wait)
+	{
+		a := context.allocator
+		r := rig_alloc(t, a)
+		if r == nil {return}
+		defer free(r, a)
+		if !rig_open(t, r) {return}
+		defer rig_close(r)
+		r.desk.t = t
+		r.desk.script = proc(t: ^testing.T, f: ^Fake_Desk, sh: ^Shell) {
+			testing.expect_value(t, shell_turn({phase = .Idle}, sh).action, window.Resident_Action.Open)
+			_ = shell_turn({phase = .Ended, result = {failure = .Draw_Rejected}}, sh)
+			for _ in 0 ..< 3 {
+				testing.expect_value(t, shell_turn({phase = .Idle}, sh).action, window.Resident_Action.Wait)
+			}
+			testing.expect(t, strings.contains(strings.to_string(f.rows), "4:The window stopped: Draw_Rejected:off;1:Open Noko:on;"))
+			if !queue(t, f, ID_OPEN) {return}
+			testing.expect_value(t, shell_turn({phase = .Idle}, sh).action, window.Resident_Action.Open)
+			_ = shell_turn({phase = .Live}, sh)
+			testing.expect(t, !strings.contains(strings.to_string(f.rows), "The window stopped"))
 		}
-		testing.expect(t, strings.contains(strings.to_string(f.rows), "4:The window stopped: Draw_Rejected:off;1:Open Noko:on;"))
-		if !queue(t, f, ID_OPEN) {return}
-		testing.expect_value(t, shell_turn({phase = .Idle}, sh).action, window.Resident_Action.Open)
-		_ = shell_turn({phase = .Live}, sh)
-		testing.expect(t, !strings.contains(strings.to_string(f.rows), "The window stopped"))
+		// The last window that failed is what shell_run reports.
+		result := shell_run(r.sh)
+		testing.expect_value(t, result.failure, window.Failure.Draw_Rejected)
 	}
-	// The last window that failed is what shell_run reports.
-	result := shell_run(r.sh)
-	testing.expect_value(t, result.failure, window.Failure.Draw_Rejected)
 
-	other: Rig
-	if !rig_open(t, &other) {return}
+	a := context.allocator
+	other := rig_alloc(t, a)
+	if other == nil {return}
+	defer free(other, a)
+	if !rig_open(t, other) {return}
 	other.desk.refuse_attach = true
 	testing.expect_value(t, shell_run(other.sh).failure, window.Failure.Init_Rejected)
 	testing.expect(t, !other.desk.ran)
-	rig_close(&other)
+	rig_close(other)
 }
 
 @(test)
 build_failure_keeps_scene :: proc(t: ^testing.T) {
-	r: Rig
-	if !rig_open(t, &r) {return}
-	defer rig_close(&r)
+	a := context.allocator
+	r := rig_alloc(t, a)
+	if r == nil {return}
+	defer free(r, a)
+	if !rig_open(t, r) {return}
+	defer rig_close(r)
 	shell_build(r.sh, 1380, 840)
 	testing.expect(t, !r.sh.dirty)
 	generation := r.sh.generation
@@ -1169,9 +1235,12 @@ read_without_data :: proc(hub: ^appmodel.Hub, section: int, status: appmodel.Rea
 // menu, but nothing is built, though the handler asks for a redraw.
 @(test)
 other_data_is_not_drawn :: proc(t: ^testing.T) {
-	r: Rig
-	if !rig_open(t, &r, 2) {return}
-	defer rig_close(&r)
+	a := context.allocator
+	r := rig_alloc(t, a)
+	if r == nil {return}
+	defer free(r, a)
+	if !rig_open(t, r, 2) {return}
+	defer rig_close(r)
 	r.probe.redraw, r.probe.menu_rows = true, 1
 	shell_build(r.sh, 1380, 840)
 	builds, generation, labels := r.probe.builds, r.sh.generation, r.sh.frame.label_count
@@ -1232,9 +1301,12 @@ finish_next :: proc(t: ^testing.T, hub: ^appmodel.Hub) -> bool {
 // refused a post that this room now admits.
 @(test)
 outcome_draws_only_for_refusal :: proc(t: ^testing.T) {
-	r: Rig
-	if !rig_open(t, &r, 2) {return}
-	defer rig_close(&r)
+	a := context.allocator
+	r := rig_alloc(t, a)
+	if r == nil {return}
+	defer free(r, a)
+	if !rig_open(t, r, 2) {return}
+	defer rig_close(r)
 	shell_build(r.sh, 1380, 840)
 
 	r.probe.redraw = true
