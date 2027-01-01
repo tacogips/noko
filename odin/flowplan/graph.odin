@@ -42,6 +42,7 @@ Graph_Error :: struct {
 @(private)
 Graph_Node :: struct {
 	kind: Node_Kind,
+	authored_text: bool, // merged literal operand was a text token
 	text: Span,
 }
 
@@ -395,7 +396,9 @@ resolve_graph :: proc(p: ^Preparation, g: ^Graph) -> Graph_Error {
 		if !used[i] {return graph_fault(s,.Unused_Node,lookup_member(s,row.decl.token,"id"))}
 		g.nodes[i].kind = node_kind(s,row.decl.token)
 		if g.nodes[i].kind == .Literal {
-			g.nodes[i].text = resolved_text(p,lookup_member(s,row.decl.token,"text"))
+			text := lookup_member(s,row.decl.token,"text")
+			g.nodes[i].authored_text = s.tape[text].kind == .Text
+			g.nodes[i].text = resolved_text(p,text)
 		}
 	}
 	sources: [256]u32

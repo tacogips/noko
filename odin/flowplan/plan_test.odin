@@ -160,6 +160,7 @@ public_digest_vectors_and_borrowed_inputs :: proc(t: ^testing.T) {
 	mem.zero_slice(value[:])
 	s, ok := summary(&p)
 	testing.expect(t, ok && s.revision == revision && s.instance == bound_instance)
+	testing.expect(t, !authored_literal(&p, 0))
 	exported: [len(ALLOC_SOURCE)]u8
 	n: int
 	n, ok = export_source(&p, exported[:])
@@ -169,12 +170,16 @@ public_digest_vectors_and_borrowed_inputs :: proc(t: ^testing.T) {
 	if !testing.expect(t, e.code == .None) {return}
 	qs, valid := summary(&q)
 	testing.expect(t, valid && qs.revision == revision && qs.instance == default_instance)
+	testing.expect(t, !authored_literal(&q, 0))
 	r, f := compile(exported[:], {{"p", "default"}}, context.allocator)
 	defer release(&r)
 	if !testing.expect(t, f.code == .None) {return}
 	rs: Summary
 	rs, valid = summary(&r)
 	testing.expect(t, valid && rs.revision == revision && rs.instance == default_instance)
+	text, literal_diagnostic := literal(&r, 0)
+	testing.expect(t, literal_diagnostic.code == .None && text == "default")
+	testing.expect(t, !authored_literal(&r, 0))
 }
 
 // Aggregate omissions are resolved in the reviewed order and point to the
@@ -435,9 +440,28 @@ lean_namespace_replacement_vectors :: proc(t: ^testing.T) {
 		testing.expect(t, found && index == c.index)
 		view, ok := node(&p, index)
 		testing.expect(t, ok && view.id == c.id && view.kind == c.kind)
+		testing.expect_value(t, authored_literal(&p, index), c.kind == .Literal)
 	}
 	_, found := find_node(&p, "missing")
 	testing.expect(t, !found)
+	testing.expect(t, !authored_literal(&p, 3))
+	testing.expect(t, !authored_literal(&p, Node_Index(max(u32))))
+	testing.expect(t, !authored_literal(nil, 0))
+	release(&p)
+	testing.expect(t, !authored_literal(&p, 0))
+
+	// A parameter override can produce the same bytes as the base literal.
+	override :: `{"format":"noko-plan-1","id":"root","extends":"base",
+	"parameters":[{"name":"p","type":"text","default":"seed"}],
+	"nodes":[{"id":"seed","kind":"literal","text":{"param":"p"}}],
+	"bases":[{"id":"base","entryStepId":"s","nodes":[{"id":"seed","kind":"literal","text":"seed"}],
+	"steps":[{"id":"s","nodeId":"seed"}]}]}`
+	q, diagnostic := compile(transmute([]u8)string(override), nil, context.allocator)
+	defer release(&q)
+	if !testing.expect_value(t, diagnostic.code, .None) {return}
+	text, literal_diagnostic := literal(&q, 0)
+	testing.expect(t, literal_diagnostic.code == .None && text == "seed")
+	testing.expect(t, !authored_literal(&q, 0))
 }
 
 // Replacing a whole inherited node removes its authority requirements, but

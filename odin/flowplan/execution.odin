@@ -10,6 +10,14 @@ literal :: proc(p: ^Plan, i: Node_Index) -> (string, Diagnostic) {
 	return material(b.pool,n.text), {}
 }
 
+// Reports whether the merged literal operand was authored as text.
+authored_literal :: proc(p: ^Plan, i: Node_Index) -> bool {
+	b := backing(p)
+	if b == nil || u32(i) >= b.graph.n_nodes {return false}
+	n := &b.graph.nodes[i]
+	return n.kind == .Literal && n.authored_text
+}
+
 operand :: proc(p: ^Plan, i: Edge_Index) -> (string, Diagnostic) {
 	b := backing(p)
 	if b == nil {return "", {code=.Internal, phase=.Execution, at=invalid_plan_location()}}
