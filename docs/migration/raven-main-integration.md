@@ -444,7 +444,7 @@ checkout. No project or global setting changes. Either form is sufficient.
    their environment. HOME stays the same. A keeps its settings, root,
    evidence store and slot directory.
 
-In both forms the separate history and the limit of two heavy jobs follow
+In both forms the separate histories and the limit of two heavy jobs follow
 the rules below. A separate account on this Mac follows them too.
 Provisioning the shared root is not part of this plan.
 
@@ -516,8 +516,8 @@ owner and stays outside the pin.
 
 **Preserve both evidence stores.** Before the first E run, exclude writers
 and take a retained, read-only copy and digest inventory of A's evidence
-store and of `formal-search` in A's slot directory. An intact existing copy
-of the same state is sufficient. Record A's fingerprints, namely the root
+store, including `cases/history`, and of `formal-search` in A's slot
+directory. An intact existing copy of the same state is sufficient. Record A's fingerprints, namely the root
 listing with types and lock files, the home, stamp, config and evaluator
 identities, the resolved Quint and the veil and evaluator manifest digests
 in existing results. The isolated setup must leave them as those results
@@ -528,42 +528,95 @@ E never causes an expected difference. Nobody rewrites a key, index or
 result. E has its own NOKO_FORMAL_CACHE, and A keeps its store. Retain both
 stores after activation.
 
-**Separate search histories.** A search identity has the model, action,
-arguments and limit but neither pin nor tools. formal.py reads the history
-in `NOKO_CHECK_SLOTS/formal-search` before it looks for an intact pass. In a
-shared history, an E search that ends with exit 3 or 124, is killed again
-after its retry or is interrupted would therefore close the same search for
-active A, even with an intact A pass. E thus writes only to the history in
-its own NOKO_CHECK_SLOTS directory. No E result enters A's history, and
-nobody edits, repairs, moves or deletes a row there.
+**Separate search histories.** Noko records spent searches in two places.
+Both keep a search closed independently of pin and tools, and every rule
+below applies to both.
 
-1. **Seed once.** Before the first E search, exclude all writers of A's
-   history and copy the complete `formal-search` directory into E's new,
-   private slot directory (mode 0700). Use physical files with one link
-   each, and no symbolic or hard links. Compare the file list and digests
-   with A's before releasing the writers, and retain that inventory. Copy
-   every row, including passed, failed, open and interrupted ones. An
-   incomplete or different copy keeps E closed. On a separate machine, seed
-   its E directory from the same copy.
-2. **No new attempt for E.** A seeded exit 3 or 124, a used system-kill retry
-   and an interrupted row stay closed in E as they do in A. A seeded kill
-   whose one retry is unused would otherwise allow a retry on each side.
-   That retry belongs to A, so the coordinator does not dispatch the search
-   on E. A seeded row names A's log and gives E no pass.
-3. **Later A rows.** Before each E batch and with A's writers excluded, the
-   coordinator compares A's current history with the seed inventory. If A
-   now has an open, interrupted or killed row, its search gets no launch on
-   E. Copy the row to E only if E has no row for that search. Otherwise keep
-   both rows unchanged and list the conflict as open.
-4. **E outcomes stay in E.** An open E row closes that search for E only. It
+| History | Location | Exact key | Interrupted attempt |
+| --- | --- | --- | --- |
+| Direct searches, formal.py | `NOKO_CHECK_SLOTS/formal-search` | search_identity in `search-<key>.json` | state `running` |
+| Bounded cases, formal_cases.py | `formal.store_path()/cases/history` | history_key, the directory name | numbered attempt with intent.json but no result.json |
+
+formal.store_path() is NOKO_FORMAL_CACHE, or `evidence` in the slot directory
+if that is unset. Five programs reach the case history through
+scripts/local_quint.py and are called the bounded gates below. They are
+tests/retrieval/check.py, tests/searchcli/check.py, tests/searchindex/check.py,
+tests/web_fetch/collection_verify.py and the direct overlap run of
+tests/retrieval/test_parallel_quint.py.
+
+In a shared history, an E search that ends without a verdict, is killed again
+after its retry or is interrupted would close the same search for active A,
+even with an intact A pass. In an empty history, E would repeat what A has
+spent. E thus writes only to its own two histories, which start from A's
+attempts. No E result enters A's histories, and nobody edits, repairs, moves
+or deletes a row there.
+
+A key is **closed by A** if its A history shows any of the following. A row
+that cannot be read or classified also closes its key.
+
+* direct search with exit 3 or 124, or bounded case with a started search and
+  a timeout, `no verdict` or exit 3
+* system kill, whether its one retry is used or still unused, and any search
+  whose retry is used
+* interrupted attempt
+
+1. **Seed once.** In the first E window described below, with all its locks
+   held and before any E process starts, copy the complete `formal-search`
+   directory into E's new, private slot directory and the complete
+   `cases/history` directory into E's new, private evidence store (mode 0700).
+   Use physical files with one link each, and no symbolic or hard links.
+   Compare the file lists and digests with A's before releasing the locks, and
+   retain both inventories. Copy every row, including passed, failed, open and
+   interrupted ones. Only the `<key>.lock` files in `cases/history` are left
+   out. Copy nothing else from A's evidence store, in particular no
+   `cases/keys`, index or group receipt. If A has no `cases/history`, record
+   that for its resolved store path. An incomplete, different or unreadable
+   copy keeps E closed. If A sessions used more than one evidence store, a key
+   closed in any of them is closed by A. On a separate machine, seed its E
+   directories from the same copies.
+2. **Attempts only, never evidence.** A seeded row records that A made an
+   attempt. It gives E no pass, product, transcript, index or retry. Its paths
+   name A's store and its inputs name A's executable, so formal_cases.py does
+   not accept it as an origin but still honours its spent attempts. Do not
+   rewrite these paths. E must earn each required verdict itself.
+3. **No new attempt for E.** A key closed by A gets no launch on E. This
+   includes an unused system-kill retry, which belongs to A. formal.py and
+   formal_cases.py can start that retry automatically, so the seed alone is
+   not sufficient. The coordinator withholds the complete gate that contains
+   the search. It does not skip the case, split the gate or select other
+   cases from it. The gate stays open. The seeded rows remain as a second
+   barrier in the tools.
+4. **Exact keys.** Match by the full key in the table. A different label,
+   gate name, tool or wrapper version never releases a key. Suite and step
+   names in a row can only add gates to the withheld ones. An interrupted case
+   may have only its directory name. If the coordinator cannot show from
+   exact keys which gates contain a closed bounded case, all five bounded
+   gates are withheld. For a direct search it withholds every gate that could
+   contain the search. Two kinds of case need more than an equal key.
+   * The key of a Java fallback contains its native attempt and thus differs
+     on E. If A closed the native case or ever started its fallback, E gets no
+     fallback authorization for that case.
+   * The overlap run uses a new random purpose, and thus a new key, each time.
+     If an A overlap attempt is closed, or an interrupted attempt could be
+     one, withhold the overlap run on E.
+5. **Later A rows.** Before each E batch, inside the window and with its locks
+   held, compare both current A histories with the seed inventories and all
+   later additions to them. Apply rules 3 and 4 to every key that A has closed
+   since. Copy a new A row file or key directory physically, and add it to the
+   inventory, only if E has nothing for that key. Otherwise never merge,
+   renumber or replace rows. Keep both sides unchanged and, if A closed the
+   key, withhold the gate on E and list the conflict as open. An unfinished
+   comparison permits no launch. Finish comparison and copy before the first
+   E process of the batch starts.
+6. **E outcomes stay in E.** An open E row closes that search for E only. It
    neither changes an A verdict nor gives A another attempt, and a search
    that is open for A stays open there. Conflicting A and E results both
    remain in their original stores and in the comparison. A spent search
    is not repeated on its side with the same limits.
-5. **Keep E's history.** Later sessions and checkouts on E use the same slot
-   directory and evidence store. Never seed it again, replace it with A's
-   history, start an empty one or drop its open rows, including after
-   activation or a cleanup.
+7. **Keep E's histories.** Later sessions and checkouts on E use the same slot
+   directory and evidence store. Never seed them again, replace either history
+   with A's, start an empty one or drop open rows, including after activation
+   or a cleanup. Rule 5 is the only later addition from A.
 
 run_checks.py and formal.py fall back to A's default slot directory when
 NOKO_CHECK_SLOTS is unset. Before each E dispatch the coordinator therefore
@@ -576,26 +629,39 @@ a project file. An A session must resolve to A's directories.
 heavy jobs across A, E and all other work, including builds, setup and a
 separate machine or account used for this comparison.
 
-* E runs in exclusive windows. Before a window the coordinator lets running
-  A jobs and other heavy work end. It then takes the locks `0.lock` and
-  `1.lock` in A's slot directory, followed by an exclusive lock on A's
-  `heavy.lock`, the order that formal.py uses.
-* It holds all three in the foreground until the last E process of the window
-  has been reaped. Only then can A work start again. If a lock is missing or
-  lost, no further E job starts.
-* Within the window E's own directory allows at most two jobs. formal.py's
-  automatic system-kill retry takes E's `heavy.lock` exclusively. Together
-  with the held A locks it really runs alone.
+* E runs in exclusive windows. Before a window the coordinator first stops
+  every new A dispatch, including direct runs of
+  tests/retrieval/test_parallel_quint.py. It then lets running and waiting A
+  jobs and other heavy work end.
+* Only then does it take four locks in A's slot directory, in this order.
+  `overlap.lock`, `0.lock` and `1.lock` exclusively, then `heavy.lock`
+  exclusively. pair_reservations in scripts/local_quint_native.py uses the
+  same order, and formal.py takes a slot before `heavy.lock`. Each lock is
+  tried without waiting. If one is busy, the coordinator releases all it
+  holds in reverse order, lets the other work end and starts again with
+  `overlap.lock`. It never waits for one lock while holding another.
+* All writers of A's two histories need a slot and `heavy.lock`, so the held
+  locks exclude them while the coordinator copies or compares. It takes none
+  of the internal `<key>.lock` or publication locks of formal.py and
+  formal_cases.py, in either environment. No E process runs during that time.
+* It holds all four in the foreground until the last E process of the window
+  has been reaped, then releases them in reverse order. Only then can A work
+  start again. If a lock is missing or lost, no further E job starts.
+* Within the window E's own directory allows at most two jobs. E's overlap
+  run uses E's own `overlap.lock` and both E slots. The automatic
+  system-kill retry takes E's `heavy.lock` exclusively. Together with the held
+  A locks it really runs alone.
 * Taking these locks writes nothing to A's `formal-search` or evidence store.
-  The scheduler and the lock files themselves stay unchanged.
+  The scheduler stays unchanged. A missing `overlap.lock` may be created as
+  an empty file, as pair_reservations does.
 
 Use these windows as long as any A checkout can still run, also after
 activation.
 
 **Activation.** Each environment that will run Noko gates on E needs its
-readiness record and its seeded history first. Later sessions in the same
-unchanged environment use that record and continue that history. Checkouts
-on A keep 0.35.0 and A's history. A missing
+readiness record and both seeded histories first. Later sessions in the same
+unchanged environment use that record and continue those histories. Checkouts
+on A keep 0.35.0 and A's histories. A missing
 or outdated installation stays an open gate. A release, a deadline, a
 return to 0.35.0, Java in place of readiness or upstream CI does not waive it.
 
@@ -622,6 +688,7 @@ return to 0.35.0, Java in place of readiness or upstream CI does not waive it.
    formal.py binds revision and executable even for raw Quint. Groups
    also bind cwd and dependencies. No transplant across pins, evidence seeding,
    sibling-path credit or cached model credit for current Odin replay.
+   The seeded attempt histories only close searches and are no evidence.
    Keep separate stores and histories, project and part locks, origin pins, drift
    recapture, fresh and reuse-only rules, lost-product repair and relist.
 3. Require the readiness record above, including a ready
