@@ -154,7 +154,7 @@ visit_entry_names :: proc(fd: i32, visit: Entry_Visitor, ctx: rawptr) -> bool {
 	}
 	handle := posix.fdopendir(copy_fd)
 	if handle == nil {
-		_ = posix.close(copy_fd)
+		_ = release_walk_fd(i32(copy_fd))
 		return false
 	}
 	visited := stream_names(handle, visit, ctx)
@@ -394,7 +394,6 @@ visit_source_entry :: proc(ctx: rawptr, text: string) -> bool {
 			note_fault(scan, &name, .Uninspectable)
 			return true
 		}
-		defer _ = posix.close(posix.FD(child))
 		inner, inner_ok := entry_mode(child, BUNDLE_FILE)
 		switch {
 		case !inner_ok:
@@ -411,6 +410,9 @@ visit_source_entry :: proc(ctx: rawptr, text: string) -> bool {
 			case:
 				keep_source(scan, &name, true)
 			}
+		}
+		if !release_walk_fd(child) {
+			note_fault(scan, &name, .Uninspectable)
 		}
 	}
 	return true
@@ -483,7 +485,17 @@ discover :: proc(cwd, argument: string, sources: ^[dynamic]Source, a: mem.Alloca
 	if !opened {
 		return cannot_inspect(path, a)
 	}
-	defer _ = posix.close(posix.FD(parent))
+	first := len(sources^)
+	refused := discover_import_at(parent, leaf, path, sources, a)
+	if !release_walk_fd(parent) && refused == "" {refused = cannot_inspect(path, a)}
+	if refused != "" {
+		_ = resize(sources, first) // shrinking does not allocate
+	}
+	return refused
+}
+
+@(private = "file")
+discover_import_at :: proc(parent: i32, leaf: cstring, path: string, sources: ^[dynamic]Source, a: mem.Allocator) -> string {
 	st: posix.stat_t
 	if posix.fstatat(posix.FD(parent), leaf, &st, {.SYMLINK_NOFOLLOW}) != .OK {
 		return cannot_inspect(path, a)
@@ -504,7 +516,13 @@ discover :: proc(cwd, argument: string, sources: ^[dynamic]Source, a: mem.Alloca
 	if fd < 0 {
 		return cannot_inspect(path, a)
 	}
-	defer _ = posix.close(posix.FD(fd))
+	refused := inspect_import_directory(fd, path, sources, a)
+	if !release_walk_fd(fd) && refused == "" {return cannot_inspect(path, a)}
+	return refused
+}
+
+@(private = "file")
+inspect_import_directory :: proc(fd: i32, path: string, sources: ^[dynamic]Source, a: mem.Allocator) -> string {
 	mode, mode_ok := entry_mode(fd, BUNDLE_FILE)
 	if !mode_ok {
 		return cannot_inspect(path, a)
@@ -567,43 +585,98 @@ refusal_message :: proc(outcome: workflowcli.Import_Outcome, id: string, a: mem.
 	return "invalid workflow command"
 }
 
-// Opens the catalog one import writes to. A nonzero code has been explained.
+// Opens the catalog for one transfer. A nonzero code has been explained.
 @(private)
 Import_Acquire :: #type proc(data: rawptr) -> (access: Catalog_Access, owner: catalog.Owner, code: int)
 
+// lifetime: data is borrowed for the synchronous transfer.
+@(private)
+Transfer_Host :: struct {
+	data:    rawptr,
+	acquire: Import_Acquire,
+	close:   proc(data: rawptr, owner: ^catalog.Owner) -> (catalog.Close_State, catalog.Error),
+	release: proc(fd: i32, data: rawptr) -> bool,
+}
+
+// Strings are literals or backed by the command arena through reporting.
+@(private)
+Transfer_Result :: struct {
+	reply, diagnostic:            string,
+	code:                         int,
+	parent_failed, catalog_failed: bool,
+}
+
 @(private = "file")
-process_catalog :: proc(data: rawptr) -> (access: Catalog_Access, owner: catalog.Owner, code: int) {
-	return catalog_cli_acquire(.Write, "catalog root unavailable\n")
+CATALOG_UNCLEAN :: "catalog did not close cleanly"
+
+@(private = "file")
+transfer_acquire :: proc(host: Transfer_Host, need: Catalog_Need) -> (Catalog_Access, catalog.Owner, int) {
+	if host.acquire != nil {return host.acquire(host.data)}
+	return catalog_cli_acquire(need, "catalog root unavailable\n")
+}
+
+@(private = "file")
+transfer_close_owner :: proc(host: Transfer_Host, owner: ^catalog.Owner) -> (consumed, clean: bool) {
+	quarantined := owner.quarantined
+	state: catalog.Close_State
+	err: catalog.Error
+	if host.close != nil {
+		state, err = host.close(host.data, owner)
+	} else {
+		state, err = catalog.close_checked(owner)
+	}
+	return state == .Closed || state == .Cleanup_Failed, state == .Closed && err == .None && !quarantined
+}
+
+@(private = "file")
+transfer_close_roots :: proc(host: Transfer_Host, root: catalog.Verified_Root) -> bool {
+	release := host.release
+	if release == nil {release = catalog_release_folder}
+	return catalog_close_root_with(root, release, host.data)
+}
+
+@(private)
+transfer_report :: proc(result: Transfer_Result) -> int {
+	if result.diagnostic != "" {_ = workflow_cli_say(result.diagnostic)}
+	if result.parent_failed {_ = workflow_cli_say("export parent close failed")}
+	if result.catalog_failed {_ = workflow_cli_say(CATALOG_UNCLEAN)}
+	if result.code != 0 {return result.code}
+	if result.diagnostic != "" || result.parent_failed || result.catalog_failed || result.reply == "" {return 1}
+	return 0 if pdfcli.write_all(.Out, result.reply) else 1
 }
 
 workflow_import_run :: proc(request: workflowcli.Request, a: mem.Allocator) -> int {
-	reply, diagnostic, code := workflow_import(request, a, process_catalog, nil)
-	if diagnostic != "" {
-		return workflow_cli_say(diagnostic)
-	}
-	if code != 0 {
-		return code
-	}
-	return 0 if pdfcli.write_all(.Out, reply) else 1
+	return transfer_report(workflow_import(request, a, {}))
 }
 
-// One import up to its reply. A refusal has a nonzero code, a diagnostic unless
-// the catalog already printed one, and no reply.
+// Classify an import outcome after consuming the owner and eligible roots.
+// A retained owner and its roots stay fenced until process exit.
 @(private)
-workflow_import :: proc(
-	request: workflowcli.Request,
-	a: mem.Allocator,
-	acquire: Import_Acquire,
-	data: rawptr,
-) -> (reply, diagnostic: string, code: int) {
+finish_import :: proc(host: Transfer_Host, owner: ^catalog.Owner, root: catalog.Verified_Root,
+	refusal: catalog.Import_Refusal, err: catalog.Error, entries: []catalog.Import_Entry, a: mem.Allocator,
+) -> Transfer_Result {
+	consumed, clean := transfer_close_owner(host, owner)
+	if consumed && !transfer_close_roots(host, root) {clean = false}
+	if err == .Unknown {return {diagnostic = UNKNOWN_COMMIT, code = 1, catalog_failed = !clean}}
+	if err != .None {return {code = catalog_exit(err), catalog_failed = !clean}}
+	if refusal.refused {
+		return {diagnostic = refusal_message(refusal.outcome, entries[refusal.at].id, a), code = 1, catalog_failed = !clean}
+	}
+	if !clean {return {diagnostic = "the import was committed but catalog cleanup failed; run noko workflow list", code = 1}}
+	return {}
+}
+
+@(private)
+workflow_import :: proc(request: workflowcli.Request, a: mem.Allocator, host: Transfer_Host) -> Transfer_Result {
 	cwd, have_cwd := current_directory(a)
 	if !have_cwd {
-		return "", "cannot read the working directory", 1
+		return {diagnostic = "cannot read the working directory", code = 1}
 	}
-	sources := make([dynamic]Source, a)
+	sources, sources_error := make([dynamic]Source, a)
+	if sources_error != nil {return {diagnostic = "cannot collect the import sources", code = 1}}
 	for argument in request.paths {
 		if refused := discover(cwd, argument, &sources, a); refused != "" {
-			return "", refused, 1
+			return {diagnostic = refused, code = 1}
 		}
 	}
 	// Every source is read and compiled before any storage is opened.
@@ -611,57 +684,44 @@ workflow_import :: proc(
 	entries, entries_refused := make([]catalog.Import_Entry, len(sources), a)
 	records, records_refused := make([]catalog.Import_Record, len(sources), a)
 	if entries_refused != nil || records_refused != nil {
-		return "", "cannot hold the import sources", 1
+		return {diagnostic = "cannot hold the import sources", code = 1}
 	}
 	total := 0
 	for source, i in sources {
 		entry, reason := load_entry(source, a)
 		if reason != "" {
-			return "", load_failure(source.name, reason, a), 1
+			return {diagnostic = load_failure(source.name, reason, a), code = 1}
 		}
 		total += len(entry.bytes)
 		if total > catalog.default_limits().max_total_bytes {
-			return "", TOO_LARGE, 1
+			return {diagnostic = TOO_LARGE, code = 1}
 		}
 		entries[i] = entry
 	}
 
-	access, owner, acquired := acquire(data)
+	access, owner, acquired := transfer_acquire(host, .Write)
 	if acquired != 0 {
-		return "", "", acquired
+		return {code = acquired}
 	}
-	defer catalog_close_root(access.root)
-	defer _ = catalog.close(&owner)
 	refusal, err := catalog.import_batch(&owner, workflow_cli_caller(request), entries, request.overwrite, records, a)
-	if err == .Unknown {
-		return "", UNKNOWN_COMMIT, 1
-	}
-	if err != .None {
-		return "", "", catalog_exit(err)
-	}
-	if refusal.refused {
-		return "", refusal_message(refusal.outcome, entries[refusal.at].id, a), 1
-	}
-	// Nothing is printed for a store that did not close cleanly.
-	if owner.quarantined || catalog.close(&owner) != .None {
-		return "", "catalog did not close cleanly", 1
-	}
+	result := finish_import(host, &owner, access.root, refusal, err, entries, a)
+	if result.code != 0 {return result}
 	items, items_error := make([]workflowcli.Imported, len(entries), a)
 	if items_error != nil {
-		return "", NOT_PRINTED, 1
+		return {diagnostic = NOT_PRINTED, code = 1}
 	}
 	for record, i in records {
 		digest := workflow_cli_digest_text(record.revision, a)
 		if digest == "" {
-			return "", NOT_PRINTED, 1
+			return {diagnostic = NOT_PRINTED, code = 1}
 		}
 		items[i] = {id = entries[i].id, digest = digest, revision = record.sequence}
 	}
 	text, built := workflowcli.format_imported(items, request.output, a)
 	if !built || text == "" {
-		return "", NOT_PRINTED, 1
+		return {diagnostic = NOT_PRINTED, code = 1}
 	}
-	return text, "", 0
+	return {reply = text}
 }
 
 // Open the directory at an absolute path for writing an export. Missing
@@ -678,7 +738,11 @@ open_destination :: proc(root: catalog.Verified_Root, path: string, a: mem.Alloc
 		if part == "" {
 			continue
 		}
-		name := strings.clone_to_cstring(part, a)
+		name, name_error := strings.clone_to_cstring(part, a)
+		if name_error != nil {
+			_ = release_walk_fd(fd)
+			return -1, false
+		}
 		next := i32(posix.openat(posix.FD(fd), name, {.DIRECTORY, .NOFOLLOW, .CLOEXEC}, {}))
 		if next < 0 && posix.errno() == .ENOENT {
 			// Another process may create it first. The open below still refuses a link.
@@ -687,12 +751,15 @@ open_destination :: proc(root: catalog.Verified_Root, path: string, a: mem.Alloc
 				next = i32(posix.openat(posix.FD(fd), name, {.DIRECTORY, .NOFOLLOW, .CLOEXEC}, {}))
 			}
 		}
-		_ = posix.close(posix.FD(fd))
+		if !release_walk_fd(fd) {
+			if next >= 0 {_ = release_walk_fd(next)}
+			return -1, false
+		}
 		fd = next
 		st: posix.stat_t
 		if fd < 0 || posix.fstat(posix.FD(fd), &st) != .OK || is_catalog_directory(root, st) {
 			if fd >= 0 {
-				_ = posix.close(posix.FD(fd))
+				_ = release_walk_fd(fd)
 			}
 			return -1, false
 		}
@@ -709,7 +776,8 @@ place_export :: proc(
 	bundle: bool,
 	a: mem.Allocator,
 	files: File_Write,
-) -> (diagnostic: string) {
+	parent_failed: ^bool,
+) -> string {
 	directory, leaf_name := destination, BUNDLE_FILE
 	if !bundle {
 		slash := strings.last_index_byte(destination, '/')
@@ -719,24 +787,41 @@ place_export :: proc(
 	if !opened {
 		return "invalid export destination"
 	}
-	defer _ = posix.close(posix.FD(parent))
+	published, diagnostic := place_export_held(parent, directory, leaf_name, text, bundle, a, files)
+	released := release_walk_fd(parent)
+	return export_parent_result(published, diagnostic, released, parent_failed)
+}
+
+// Classifies the final close after the held-parent operation.
+@(private)
+export_parent_result :: proc(published: bool, diagnostic: string, released: bool, parent_failed: ^bool = nil) -> string {
+	if parent_failed != nil {parent_failed^ = !released && diagnostic != ""}
+	if released || diagnostic != "" {return diagnostic}
+	if published {return "the complete export was published, but its parent close failed"}
+	return "invalid export destination"
+}
+
+// Borrows parent through stage cleanup and, after rename, parent sync.
+@(private = "file")
+place_export_held :: proc(parent: i32, directory, leaf_name, text: string, bundle: bool, a: mem.Allocator, files: File_Write) -> (bool, string) {
 	if bundle {
 		st: posix.stat_t
 		if posix.fstat(posix.FD(parent), &st) != .OK || st.st_uid != posix.geteuid() || st.st_mode & {.IRGRP, .IWGRP, .IXGRP, .IROTH, .IWOTH, .IXOTH} != {} {
-			return "export directory must be private"
+			return false, "export directory must be private"
 		}
 	}
-	leaf := strings.clone_to_cstring(leaf_name, a)
+	leaf, leaf_error := strings.clone_to_cstring(leaf_name, a)
+	if leaf_error != nil {return false, "invalid export destination"}
 	current: posix.stat_t
 	exists := posix.fstatat(posix.FD(parent), leaf, &current, {.SYMLINK_NOFOLLOW}) == .OK
 	if !exists && posix.errno() != .ENOENT {
-		return "invalid export destination"
+		return false, "invalid export destination"
 	}
 	if exists && bundle {
-		return "export destination already exists"
+		return false, "export destination already exists"
 	}
 	if exists && !posix.S_ISREG(current.st_mode) {
-		return "unsafe export target"
+		return false, "unsafe export target"
 	}
 	// The replaced file keeps its permissions, set on the held staged file.
 	permissions: Maybe(posix.mode_t)
@@ -745,7 +830,7 @@ place_export :: proc(
 	}
 	holder, holding := private_dir_open(parent, STAGE_PREFIX, files)
 	if !holding {
-		return "export publication failed"
+		return false, "export publication failed"
 	}
 	published := false
 	staged, complete := create_new_file(holder.fd, PRIVATE_STAGE, transmute([]u8)text, files, permissions)
@@ -765,28 +850,53 @@ place_export :: proc(
 		report_left("export staging", directory, &holder)
 	}
 	if !published {
-		return "export publication failed"
+		return false, "export publication failed"
 	}
 	if posix.fsync(posix.FD(parent)) != .OK {
-		return "the complete export was published, but its parent sync failed"
+		return true, "the complete export was published, but its parent sync failed"
 	}
-	return ""
+	return true, ""
 }
 
 workflow_export_run :: proc(request: workflowcli.Request, a: mem.Allocator) -> int {
-	access, owner, code := catalog_cli_acquire(.Read, "catalog root unavailable\n")
+	return transfer_report(workflow_export(request, a, {}))
+}
+
+@(private)
+workflow_export :: proc(request: workflowcli.Request, a: mem.Allocator, host: Transfer_Host) -> Transfer_Result {
+	access, owner, code := transfer_acquire(host, .Read)
 	if code != 0 {
-		return code
+		return {code = code}
 	}
 	root := access.root
-	// The descriptors stay open through placement, which compares identities.
-	defer catalog_close_root(root)
-	defer _ = catalog.close(&owner)
 	caller := workflow_cli_caller(request)
 	found, err := catalog.registry_detail(&owner, caller, request.id, true, a, require_complete_file = true)
-	if err != .None && err != .Missing {
-		return catalog_exit(err)
+	consumed, clean := transfer_close_owner(host, &owner)
+	result: Transfer_Result
+	if err == .None || err == .Missing {
+		result = export_selected(root, request, a, caller, found, err, clean)
 	}
+	// Placement compares both identities while the folders are still held.
+	if consumed && !transfer_close_roots(host, root) {clean = false}
+	if err != .None && err != .Missing {
+		result.code = catalog_exit(err)
+	}
+	if !clean {
+		if result.code != 0 {
+			result.catalog_failed = true
+		} else if result.reply != "" && (request.has_file || request.has_dir) {
+			return {diagnostic = "the complete export was published, but catalog cleanup failed", code = 1}
+		} else {
+			return {diagnostic = CATALOG_UNCLEAN, code = 1}
+		}
+	}
+	return result
+}
+
+@(private = "file")
+export_selected :: proc(root: catalog.Verified_Root, request: workflowcli.Request, a: mem.Allocator,
+	caller: catalog.Caller, found: catalog.Registry_Detail, err: catalog.Error, owner_clean: bool,
+) -> Transfer_Result {
 	record: workflowcli.Record_Meta
 	if err == .None {
 		record = {
@@ -796,24 +906,21 @@ workflow_export_run :: proc(request: workflowcli.Request, a: mem.Allocator) -> i
 	}
 	admission := workflowcli.decide_show(record, request.scope, {read = caller.read, source = caller.source})
 	if admission != .None {
-		return workflow_cli_say(workflow_cli_refusal_message(admission, request.id, "", a))
+		diagnostic := workflow_cli_refusal_message(admission, request.id, "", a)
+		return {diagnostic = diagnostic if diagnostic != "" else NO_MEMORY, code = 1}
 	}
-	if owner.quarantined || catalog.close(&owner) != .None {
-		return workflow_cli_say("catalog did not close cleanly")
-	}
+	if !owner_clean {return {}}
 
 	cwd := ""
 	if request.has_file || request.has_dir {
 		have_cwd: bool
 		if cwd, have_cwd = current_directory(a); !have_cwd {
-			return workflow_cli_say("invalid export destination")
+			return {diagnostic = "invalid export destination", code = 1}
 		}
 	}
-	output, diagnostic := workflow_export_reply(root, cwd, string(found.bytes), request, a)
-	if diagnostic != "" {
-		return workflow_cli_say(diagnostic)
-	}
-	return 0 if pdfcli.write_all(.Out, output) else 1
+	parent_failed := false
+	output, diagnostic := workflow_export_reply(root, cwd, string(found.bytes), request, a, parent_failed = &parent_failed)
+	return {reply = output, diagnostic = diagnostic, code = 1 if diagnostic != "" else 0, parent_failed = parent_failed}
 }
 
 // Everything an export does after its catalog read. The whole reply is built
@@ -826,7 +933,9 @@ workflow_export_reply :: proc(
 	request: workflowcli.Request,
 	a: mem.Allocator,
 	files := File_Write{},
+	parent_failed: ^bool = nil,
 ) -> (output, diagnostic: string) {
+	if parent_failed != nil {parent_failed^ = false}
 	if !request.has_file && !request.has_dir {
 		result, ok := workflowcli.format_exported(request.id, source, request.output, request.compact, a, a)
 		if !ok {
@@ -845,13 +954,15 @@ workflow_export_reply :: proc(
 	}
 	printed := argument
 	if argument[0] != '/' {
-		printed = strings.concatenate({cwd, "/", argument}, a)
+		print_error: mem.Allocator_Error
+		printed, print_error = strings.concatenate({cwd, "/", argument}, a)
+		if print_error != nil {return "", "cannot build the export reply; nothing was written"}
 	}
 	reply, built := workflowcli.format_exported_path(request.id, printed, request.has_dir, request.output, a)
-	if printed == "" || !built {
+	if printed == "" || !built || reply == "" {
 		return "", "cannot build the export reply; nothing was written"
 	}
-	if refused := place_export(root, destination, text, request.has_dir, a, files); refused != "" {
+	if refused := place_export(root, destination, text, request.has_dir, a, files, parent_failed); refused != "" {
 		return "", refused
 	}
 	return reply, ""

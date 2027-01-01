@@ -873,12 +873,12 @@ run_import_case :: proc(t: ^testing.T, directory: string, row: Import_Case) {
 	defer virtual.arena_destroy(&arena)
 	fail := Array_Fail{backing = virtual.arena_allocator(&arena), procedure = row.procedure, refuse = row.refuse}
 	paths := [1]string{row.argument}
-	reply, diagnostic, code := workflow_import(
+	result := workflow_import(
 		{verb = .Import, paths = paths[:], output = .Json},
 		mem.Allocator{procedure = array_fail_proc, data = &fail},
-		acquire_import_root,
-		&root,
+		{acquire = acquire_import_root, data = &root},
 	)
+	reply, diagnostic, code := result.reply, result.diagnostic, result.code
 	testing.expectf(t, row.refuse < 0 || fail.seen > row.refuse, "%s: the fault was not reached", row.name)
 	testing.expectf(t, diagnostic == row.diagnostic, "%s: %q", row.name, diagnostic)
 	if row.diagnostic != "" {
@@ -1104,14 +1104,14 @@ probe_verdict_needs_a_clean_release :: proc(t: ^testing.T) {
 
 // How the fixture releases what a run transferred to it.
 @(private = "file")
-Transfer_Host :: struct {
+Copy_Transfer_Host :: struct {
 	data:    rawptr, // lifetime: owned by the caller of release_transferred
 	close:   proc(data: rawptr, owner: ^catalog.Owner) -> catalog.Close_State,
 	release: proc(fd: i32, data: rawptr) -> bool,
 }
 
 @(private = "file")
-REAL_TRANSFER :: Transfer_Host {
+REAL_TRANSFER :: Copy_Transfer_Host {
 	close = proc(data: rawptr, owner: ^catalog.Owner) -> catalog.Close_State {
 		state, _ := catalog.close_checked(owner)
 		return state
@@ -1123,7 +1123,7 @@ REAL_TRANSFER :: Transfer_Host {
 // everything. Any other close consumes it, so both folders are attempted and
 // nothing is retried. True only when every release succeeded.
 @(private = "file")
-release_transferred :: proc(run: ^Copy_Run, host: Transfer_Host) -> bool {
+release_transferred :: proc(run: ^Copy_Run, host: Copy_Transfer_Host) -> bool {
 	if !run.transferred {return false}
 	state := host.close(host.data, &run.kept)
 	if state == .Retained {return false}
@@ -1161,7 +1161,7 @@ Cleanup_Record :: struct {
 }
 
 @(private = "file")
-recorded_transfer :: proc(record: ^Cleanup_Record) -> Transfer_Host {
+recorded_transfer :: proc(record: ^Cleanup_Record) -> Copy_Transfer_Host {
 	return {
 		data = record,
 		close = proc(data: rawptr, owner: ^catalog.Owner) -> catalog.Close_State {
@@ -1274,7 +1274,8 @@ copy_history_is_proven :: proc(t: ^testing.T) {
 
 	root := Import_Root{config = layout.config, store = layout.store}
 	paths := [1]string{source}
-	_, diagnostic, imported := workflow_import({verb = .Import, paths = paths[:], output = .Json}, a, acquire_import_root, &root)
+	result := workflow_import({verb = .Import, paths = paths[:], output = .Json}, a, {acquire = acquire_import_root, data = &root})
+	diagnostic, imported := result.diagnostic, result.code
 	if !testing.expectf(t, imported == 0, "import: %d %q", imported, diagnostic) {return}
 	{
 		access, owner, opened := open_import_root(&root, .Existing)
@@ -1410,7 +1411,8 @@ workflow_copy_cleanup_failures_are_diagnosed_once :: proc(t: ^testing.T) {
 
 	catalog_root := Import_Root{config = layout.config, store = layout.store}
 	paths := [1]string{source}
-	_, diagnostic, imported := workflow_import({verb = .Import, paths = paths[:], output = .Json}, a, acquire_import_root, &catalog_root)
+	result := workflow_import({verb = .Import, paths = paths[:], output = .Json}, a, {acquire = acquire_import_root, data = &catalog_root})
+	diagnostic, imported := result.diagnostic, result.code
 	if !testing.expectf(t, imported == 0, "import: %d %q", imported, diagnostic) {return}
 
 	ALL := []Copy_Step{.Finish, .Close, .Release_Store, .Release_Config}
@@ -1672,7 +1674,8 @@ walk_and_listing_release_errors_refuse_the_import :: proc(t: ^testing.T) {
 	for fault in ([]Walk_Fault{{close_at = 1}, {streams = true}}) {
 		injected := fault
 		refuse_walk(&injected)
-		reply, diagnostic, code := workflow_import({paths = []string{nested}}, a, acquire_import_root, &root)
+		result := workflow_import({paths = []string{nested}}, a, {acquire = acquire_import_root, data = &root})
+		reply, diagnostic, code := result.reply, result.diagnostic, result.code
 		testing.expect_value(t, code, 1)
 		testing.expect_value(t, reply, "")
 		testing.expect(t, diagnostic != "")
