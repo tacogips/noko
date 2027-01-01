@@ -332,6 +332,9 @@ private theorem fixturePassesTasksAccount :
 
 end
 
+private theorem wrJPageCloseEnd (tail : Bytes) : PageNumberEnd (125 :: tail) :=
+  Or.inr ⟨125, tail, Or.inr rfl, rfl⟩
+
 section
 
 local notation "wrFB" => (fixtureBytes Fixture.tasksSize)
@@ -489,7 +492,7 @@ private theorem wrFSizeDecimal45 :
     next ⟨45, wrFS45⟩ = .success (tokenLook ⟨.integer, [49], 45⟩ wrFS46) ∧
     wireInteger [49] = true ∧ coreInt [49] = some (.integer 1) :=
   nextPageDecimal 1 (by decide) (by decide) 45 wrFS46
-    (Or.inr ⟨125, wrFS47, Or.inr rfl, rfl⟩)
+    (wrJPageCloseEnd wrFS47)
 
 private theorem wrFSize45 : next ⟨45, List.drop 45 wrFB⟩ = .success wrFA45 :=
   wrFStep (suffix := wrFS45) (after := wrFS46) wrFSizeSuffix45 wrFSizeSuffix46
@@ -651,6 +654,18 @@ private theorem fixturePassesTasksSize :
     [((literal "scope"), .obj [((literal "folderId"), .str (literal "F"))]),
         ((literal "page"), .obj [((literal "pageSize"), .integer 1)])]
     wrFSizeHead wrFSizeCanonical wrFSizeBound wrFSize0 wrFSizeWire0 wrFSizeCore0
+
+private theorem wrJSizeTail45 :
+    (fixtureBytes .tasksSize).drop 45 = [49, 125, 125] :=
+  wrFSizeSuffix45
+
+private theorem wrJSizeTail46 :
+    (fixtureBytes .tasksSize).drop 46 = [125, 125] :=
+  wrFSizeSuffix46
+
+private theorem wrJSizeTail47 :
+    (fixtureBytes .tasksSize).drop 47 = [125] :=
+  wrFSizeSuffix47
 
 end
 
@@ -1364,105 +1379,209 @@ private theorem fixturePassesTasksBoth :
 
 end
 
-section
+private theorem wrFrontDropJoin {b raw tail : Bytes} {a s : Nat}
+    (before : b.drop a = raw ++ tail) (following : b.drop s = tail) :
+    b.drop a = raw ++ b.drop s :=
+  before.trans (congrArg (fun suffix : Bytes => raw ++ suffix) following.symm)
 
-local notation "wrFB" => (fixtureBytes Fixture.tasksGet)
-local notation "wrFS10" => ([] : Bytes)
-local notation "wrFS9" => (([125] : Bytes) ++ wrFS10)
-local notation "wrFS6" => (literal "\"T\"" ++ wrFS9)
-local notation "wrFS5" => (([58] : Bytes) ++ wrFS6)
-local notation "wrFS1" => (literal "\"id\"" ++ wrFS5)
-local notation "wrFS0" => (([123] : Bytes) ++ wrFS1)
+private theorem wrFrontReadAfter {tok : Tok} {z : Bytes} {err : Option TokenError}
+    {s : Nat} {look : Look} (stopAt : tok.stop = s)
+    (stepped : next (C.mk s z) = .success look) :
+    next (tokenLook tok z err).after = .success look := by
+  change next (C.mk tok.stop z) = .success look
+  exact (congrArg (fun a : Nat => next (C.mk a z)) stopAt).trans stepped
 
-local notation "wrFA0" => (tokenLook (Tok.mk K.openBrace [123] 0) (List.drop 1 wrFB))
-local notation "wrFA1" => (tokenLook (Tok.mk K.str (literal "\"id\"") 1) (List.drop 5 wrFB))
-local notation "wrFA5" => (tokenLook (Tok.mk K.colon [58] 5) (List.drop 6 wrFB))
-local notation "wrFA6" => (tokenLook (Tok.mk K.str (literal "\"T\"") 6) (List.drop 9 wrFB))
-local notation "wrFA9" => (tokenLook (Tok.mk K.closeBrace [125] 9) [])
-local notation "wrFA10" => (tokenLook (Tok.mk K.eof [] 10) [] (some TokenError.eof))
+private theorem wrFrontFinishAtLength (b : Bytes) (m limit : Nat) (l : Look)
+    (w : W) (p : P) (es : List (Bytes × J)) :
+    b.length = m → b.head? = some 123 → CanonicalUtf8 b → b.length ≤ limit →
+    next ⟨0, b⟩ = .success l →
+    wireValue (m + 1) 0 0 l = .success (w, ⟨m, []⟩) →
+    coreValue (m + 1) 0 l =
+      .success (.obj es, p, tokenLook ⟨.eof, [], m⟩ [] (some .eof)) →
+    preflight limit b = .success (w, ⟨.eof, [], m⟩) ∧
+    parseCore b = .success (.obj es, p, ⟨.eof, [], m⟩) ∧
+    wireObject limit b = .success (.obj es) := by
+  intro length
+  subst m
+  exact parseFinishFromWalks b limit l w p es
 
-private theorem wrFTasksGetSuffix0 : List.drop 0 wrFB = wrFS0 := rfl
+private theorem wrFTasksGetSuffix0 :
+    List.drop 0 (fixtureBytes Fixture.tasksGet) =
+      (([123] : Bytes) ++ (literal "\"id\"" ++ (([58] : Bytes) ++ (literal "\"T\"" ++ (([125] : Bytes) ++ ([] : Bytes)))))) := rfl
 
-private theorem wrFTasksGetSuffix1 : List.drop 1 wrFB = wrFS1 :=
+private theorem wrFTasksGetSuffix1 :
+    List.drop 1 (fixtureBytes Fixture.tasksGet) =
+      (literal "\"id\"" ++ (([58] : Bytes) ++ (literal "\"T\"" ++ (([125] : Bytes) ++ ([] : Bytes))))) :=
   wrFDropChunk (a := 0) (raw := [123]) wrFTasksGetSuffix0 rfl
 
-private theorem wrFTasksGetSuffix5 : List.drop 5 wrFB = wrFS5 :=
+private theorem wrFTasksGetSuffix5 :
+    List.drop 5 (fixtureBytes Fixture.tasksGet) =
+      (([58] : Bytes) ++ (literal "\"T\"" ++ (([125] : Bytes) ++ ([] : Bytes)))) :=
   wrFDropChunk (a := 1) (raw := (literal "\"id\"")) wrFTasksGetSuffix1 rfl
 
-private theorem wrFTasksGetSuffix6 : List.drop 6 wrFB = wrFS6 :=
+private theorem wrFTasksGetSuffix6 :
+    List.drop 6 (fixtureBytes Fixture.tasksGet) =
+      (literal "\"T\"" ++ (([125] : Bytes) ++ ([] : Bytes))) :=
   wrFDropChunk (a := 5) (raw := [58]) wrFTasksGetSuffix5 rfl
 
-private theorem wrFTasksGetSuffix9 : List.drop 9 wrFB = wrFS9 :=
+private theorem wrFTasksGetSuffix9 :
+    List.drop 9 (fixtureBytes Fixture.tasksGet) =
+      (([125] : Bytes) ++ ([] : Bytes)) :=
   wrFDropChunk (a := 6) (raw := (literal "\"T\"")) wrFTasksGetSuffix6 rfl
 
-private theorem wrFTasksGetSuffix10 : List.drop 10 wrFB = wrFS10 :=
+private theorem wrFTasksGetSuffix10 :
+    List.drop 10 (fixtureBytes Fixture.tasksGet) =
+      ([] : Bytes) :=
   wrFDropChunk (a := 9) (raw := [125]) wrFTasksGetSuffix9 rfl
 
-private theorem wrFTasksGet0 : next ⟨0, List.drop 0 wrFB⟩ = .success wrFA0 :=
-  wrFStep (suffix := wrFS0) (after := wrFS1) wrFTasksGetSuffix0 wrFTasksGetSuffix1
-    (nextBracesAndSeparators 0 wrFS1).1
+private theorem wrFrontTasksGetKeyRaw : literal "\"id\"" = keyToken "id" := rfl
 
-private theorem wrFTasksGet1 : next ⟨1, List.drop 1 wrFB⟩ = .success wrFA1 :=
-  wrFStep (suffix := wrFS1) (after := wrFS5) wrFTasksGetSuffix1 wrFTasksGetSuffix5
-    (nextLiteralKey "id" wrFKeyId 1 wrFS6).1
+private theorem wrFrontTasksGetColonTail :
+    List.drop 5 (fixtureBytes Fixture.tasksGet) = 58 :: List.drop 6 (fixtureBytes Fixture.tasksGet) :=
+  wrFTasksGetSuffix5.trans
+    (congrArg (fun z : Bytes => 58 :: z) wrFTasksGetSuffix6.symm)
 
-private theorem wrFTasksGet5 : next ⟨5, List.drop 5 wrFB⟩ = .success wrFA5 :=
-  wrFStep (suffix := wrFS5) (after := wrFS6) wrFTasksGetSuffix5 wrFTasksGetSuffix6
-    (nextBracesAndSeparators 5 wrFS6).2.2.1
+private theorem wrFTasksGet0 :
+    next ⟨0, List.drop 0 (fixtureBytes Fixture.tasksGet)⟩ =
+      .success (tokenLook (Tok.mk K.openBrace [123] 0) (List.drop 1 (fixtureBytes Fixture.tasksGet))) :=
+  wrFStep (wrFrontDropJoin (raw := [123]) wrFTasksGetSuffix0 wrFTasksGetSuffix1)
+    rfl (nextBracesAndSeparators 0 (List.drop 1 (fixtureBytes Fixture.tasksGet))).1
+
+private theorem wrFTasksGet1 :
+    next ⟨1, List.drop 1 (fixtureBytes Fixture.tasksGet)⟩ =
+      .success (tokenLook (Tok.mk K.str (literal "\"id\"") 1) (List.drop 5 (fixtureBytes Fixture.tasksGet))) := by
+  have before : List.drop 1 (fixtureBytes Fixture.tasksGet) =
+      keyToken "id" ++ (58 :: List.drop 6 (fixtureBytes Fixture.tasksGet)) :=
+    calc
+      _ = (literal "\"id\"") ++ List.drop 5 (fixtureBytes Fixture.tasksGet) :=
+        wrFrontDropJoin wrFTasksGetSuffix1 wrFTasksGetSuffix5
+      _ = keyToken "id" ++ List.drop 5 (fixtureBytes Fixture.tasksGet) :=
+        congrArg (fun raw : Bytes => raw ++ List.drop 5 (fixtureBytes Fixture.tasksGet))
+          wrFrontTasksGetKeyRaw
+      _ = _ := congrArg (fun z : Bytes => keyToken "id" ++ z) wrFrontTasksGetColonTail
+  have stepped := wrFStep before wrFrontTasksGetColonTail
+    (nextLiteralKey "id" wrFKeyId 1 (List.drop 6 (fixtureBytes Fixture.tasksGet))).1
+  exact stepped.trans (congrArg (fun raw : Bytes =>
+    Step.success (tokenLook ⟨.str, raw, 1⟩ (List.drop 5 (fixtureBytes Fixture.tasksGet))))
+    wrFrontTasksGetKeyRaw.symm)
+
+private theorem wrFTasksGet5 :
+    next ⟨5, List.drop 5 (fixtureBytes Fixture.tasksGet)⟩ =
+      .success (tokenLook (Tok.mk K.colon [58] 5) (List.drop 6 (fixtureBytes Fixture.tasksGet))) :=
+  wrFStep wrFrontTasksGetColonTail rfl
+    (nextBracesAndSeparators 5 (List.drop 6 (fixtureBytes Fixture.tasksGet))).2.2.1
 
 private theorem wrFTasksGetScan6 :
-    scanQ wrFS6 = some ((literal "\"T\""), wrFS9) := rfl
+    scanQ (literal "\"T\"" ++ (([125] : Bytes) ++ ([] : Bytes))) =
+      some ((literal "\"T\""), (([125] : Bytes) ++ ([] : Bytes))) := rfl
 
-private theorem wrFTasksGet6 : next ⟨6, List.drop 6 wrFB⟩ = .success wrFA6 :=
-  wrFStep (suffix := wrFS6) (after := wrFS9) wrFTasksGetSuffix6 wrFTasksGetSuffix9
-    (wrFQuotedStep 6 ((literal "\"T\"").drop 1) wrFS9 wrFTasksGetScan6)
+private theorem wrFTasksGet6 :
+    next ⟨6, List.drop 6 (fixtureBytes Fixture.tasksGet)⟩ =
+      .success (tokenLook (Tok.mk K.str (literal "\"T\"") 6) (List.drop 9 (fixtureBytes Fixture.tasksGet))) :=
+  wrFStep wrFTasksGetSuffix6 wrFTasksGetSuffix9
+    (wrFQuotedStep 6 ((literal "\"T\"").drop 1) _ wrFTasksGetScan6)
 
-private theorem wrFTasksGet9 : next ⟨9, List.drop 9 wrFB⟩ = .success wrFA9 :=
-  wrFStep (suffix := wrFS9) (after := wrFS10) wrFTasksGetSuffix9 rfl
-    (nextBracesAndSeparators 9 wrFS10).2.1
+private theorem wrFTasksGet9 :
+    next ⟨9, List.drop 9 (fixtureBytes Fixture.tasksGet)⟩ =
+      .success (tokenLook (Tok.mk K.closeBrace [125] 9) []) :=
+  wrFStep wrFTasksGetSuffix9 rfl (nextBracesAndSeparators 9 []).2.1
 
-private theorem wrFTasksGet10 : next ⟨10, List.drop 10 wrFB⟩ = .success wrFA10 :=
-  wrFStep (suffix := wrFS10) (after := wrFS10) wrFTasksGetSuffix10 rfl
-    (nextEnd _ []).1
+private theorem wrFTasksGet10 :
+    next ⟨10, List.drop 10 (fixtureBytes Fixture.tasksGet)⟩ =
+      .success (tokenLook (Tok.mk K.eof [] 10) [] (some TokenError.eof)) :=
+  wrFStep wrFTasksGetSuffix10 rfl (nextEnd 10 []).1
 
-private theorem wrFTasksGetAtom6 :
-    wireValue 9 1 1 wrFA6 = .success
-      (⟨2, 1, []⟩, ⟨9, List.drop 9 wrFB⟩) ∧
-    coreValue 9 1 wrFA6 = .success
-      (.str (literal "T"), ⟨1, 1, []⟩, wrFA9) :=
-  stringPasses 8 1 1 6 (literal "\"T\"") (literal "T") (List.drop 9 wrFB) wrFA9
+private theorem wrFrontTasksGetAtom6 (q : Nat) :
+    wireValue (q + 1) 1 1 (tokenLook (Tok.mk K.str (literal "\"T\"") 6) (List.drop 9 (fixtureBytes Fixture.tasksGet))) =
+      .success (⟨2, 1, []⟩, ⟨9, List.drop 9 (fixtureBytes Fixture.tasksGet)⟩) ∧
+    coreValue (q + 1) 1 (tokenLook (Tok.mk K.str (literal "\"T\"") 6) (List.drop 9 (fixtureBytes Fixture.tasksGet))) =
+      .success (.str (literal "T"), ⟨1, 1, []⟩, (tokenLook (Tok.mk K.closeBrace [125] 9) [])) :=
+  stringPasses q 1 1 6 (literal "\"T\"") (literal "T")
+    (List.drop 9 (fixtureBytes Fixture.tasksGet)) (tokenLook (Tok.mk K.closeBrace [125] 9) [])
     (by decide) wrFStringTWire wrFStringTCore wrFTasksGet9
 
-private theorem wrFTasksGetWire0 :
-    wireValue 11 0 0 wrFA0 = .success
-      (⟨2, 1, [namedEvent 1 "id" 1]⟩, ⟨10, []⟩) := by
-  have key1 : wireKey wrFA1 [] = .success (literal "id") :=
-    wrFKeyAccepted "id" wrFKeyId 1 wrFS6 []
-    (by decide) (by decide)
-  have members1 := wireLastMember 9 1 1 []
-    wrFA1 wrFA5 wrFA6 wrFA9 (literal "id")
-    ⟨2, 1, []⟩ ⟨9, List.drop 9 wrFB⟩
-    key1 wrFTasksGet5 rfl wrFTasksGet6 wrFTasksGetAtom6.1 wrFTasksGet9 rfl
-  exact wireNonemptyObject 10 0 0 0 (List.drop 1 wrFB) wrFA1
+private theorem wrFTasksGetAtom6 :
+    wireValue 9 1 1 (tokenLook (Tok.mk K.str (literal "\"T\"") 6) (List.drop 9 (fixtureBytes Fixture.tasksGet))) =
+      .success (⟨2, 1, []⟩, ⟨9, List.drop 9 (fixtureBytes Fixture.tasksGet)⟩) ∧
+    coreValue 9 1 (tokenLook (Tok.mk K.str (literal "\"T\"") 6) (List.drop 9 (fixtureBytes Fixture.tasksGet))) =
+      .success (.str (literal "T"), ⟨1, 1, []⟩, (tokenLook (Tok.mk K.closeBrace [125] 9) [])) :=
+  wrFrontTasksGetAtom6 8
+
+private theorem wrFrontTasksGetWire0 (q : Nat) :
+    wireValue (q + 3) 0 0 (tokenLook (Tok.mk K.openBrace [123] 0) (List.drop 1 (fixtureBytes Fixture.tasksGet))) =
+      .success (⟨2, 1, [namedEvent 1 "id" 1]⟩, ⟨10, []⟩) := by
+  let current : Look := (tokenLook (Tok.mk K.str (literal "\"id\"") 1) (List.drop 5 (fixtureBytes Fixture.tasksGet)))
+  let colon : Look := (tokenLook (Tok.mk K.colon [58] 5) (List.drop 6 (fixtureBytes Fixture.tasksGet)))
+  let first : Look := (tokenLook (Tok.mk K.str (literal "\"T\"") 6) (List.drop 9 (fixtureBytes Fixture.tasksGet)))
+  let close : Look := (tokenLook (Tok.mk K.closeBrace [125] 9) [])
+  have key : wireKey current [] = .success (literal "id") :=
+    calc
+      _ = wireKey (tokenLook ⟨.str, keyToken "id", 1⟩
+            (List.drop 5 (fixtureBytes Fixture.tasksGet))) [] :=
+        congrArg (fun raw : Bytes => wireKey (tokenLook ⟨.str, raw, 1⟩
+          (List.drop 5 (fixtureBytes Fixture.tasksGet))) []) wrFrontTasksGetKeyRaw
+      _ = wireKey (tokenLook ⟨.str, keyToken "id", 1⟩
+            (58 :: List.drop 6 (fixtureBytes Fixture.tasksGet))) [] :=
+        congrArg (fun z : Bytes => wireKey (tokenLook ⟨.str, keyToken "id", 1⟩ z) [])
+          wrFrontTasksGetColonTail
+      _ = _ :=
+        wrFKeyAccepted "id" wrFKeyId 1 (List.drop 6 (fixtureBytes Fixture.tasksGet)) []
+          (by decide) (by decide)
+  have afterKey : next current.after = .success colon :=
+    wrFrontReadAfter (tok := ⟨.str, literal "\"id\"", 1⟩) (err := none) (s := 5) rfl wrFTasksGet5
+  have afterColon : next colon.after = .success first :=
+    wrFrontReadAfter (tok := ⟨.colon, [58], 5⟩) (err := none) (s := 6) rfl wrFTasksGet6
+  have members := wireLastMember (q + 1) 1 1 [] current colon first close
+    (literal "id") ⟨2, 1, []⟩ ⟨9, List.drop 9 (fixtureBytes Fixture.tasksGet)⟩
+    key afterKey rfl afterColon (wrFrontTasksGetAtom6 q).1 wrFTasksGet9 rfl
+  exact wireNonemptyObject (q + 2) 0 0 0 (List.drop 1 (fixtureBytes Fixture.tasksGet)) current
     ⟨2, 1, [namedEvent 1 "id" 1]⟩ ⟨10, []⟩
-    (by decide) (by decide) wrFTasksGet1 (by decide) members1
+    (by decide) (by decide) wrFTasksGet1 (by decide) members
+
+private theorem wrFTasksGetWire0 :
+    wireValue 11 0 0 (tokenLook (Tok.mk K.openBrace [123] 0) (List.drop 1 (fixtureBytes Fixture.tasksGet))) =
+      .success (⟨2, 1, [namedEvent 1 "id" 1]⟩, ⟨10, []⟩) :=
+  wrFrontTasksGetWire0 8
+
+private theorem wrFrontTasksGetCore0 (q : Nat) :
+    coreValue (q + 3) 0 (tokenLook (Tok.mk K.openBrace [123] 0) (List.drop 1 (fixtureBytes Fixture.tasksGet))) =
+      .success (.obj [((literal "id"), .str (literal "T"))], ⟨0, 1, [namedEvent 1 "id" 1]⟩,
+        (tokenLook (Tok.mk K.eof [] 10) [] (some TokenError.eof))) := by
+  let current : Look := (tokenLook (Tok.mk K.str (literal "\"id\"") 1) (List.drop 5 (fixtureBytes Fixture.tasksGet)))
+  let colon : Look := (tokenLook (Tok.mk K.colon [58] 5) (List.drop 6 (fixtureBytes Fixture.tasksGet)))
+  let first : Look := (tokenLook (Tok.mk K.str (literal "\"T\"") 6) (List.drop 9 (fixtureBytes Fixture.tasksGet)))
+  let close : Look := (tokenLook (Tok.mk K.closeBrace [125] 9) [])
+  let following : Look := (tokenLook (Tok.mk K.eof [] 10) [] (some TokenError.eof))
+  have key : coreRead current.token.raw = some (literal "id") := by
+    change coreRead (literal "\"id\"") = _
+    rw [wrFrontTasksGetKeyRaw]
+    exact (nextLiteralKey "id" wrFKeyId 1 []).2.2
+  have afterKey : next current.after = .success colon :=
+    wrFrontReadAfter (tok := ⟨.str, literal "\"id\"", 1⟩) (err := none) (s := 5) rfl wrFTasksGet5
+  have afterColon : next colon.after = .success first :=
+    wrFrontReadAfter (tok := ⟨.colon, [58], 5⟩) (err := none) (s := 6) rfl wrFTasksGet6
+  have afterClose : next close.after = .success following := by
+    have stepped : next (C.mk 10 ([] : Bytes)) = .success following :=
+      (congrArg (fun z : Bytes => next (C.mk 10 z)) wrFTasksGetSuffix10).symm.trans
+        wrFTasksGet10
+    exact wrFrontReadAfter (tok := ⟨.closeBrace, [125], 9⟩) (err := none) (s := 10) rfl stepped
+  have members := coreLastMember (q + 1) 1 [] false current colon first close
+    (literal "id") (.str (literal "T")) ⟨1, 1, []⟩
+    rfl key afterKey rfl afterColon (wrFrontTasksGetAtom6 q).2 rfl (by decide)
+  exact coreObject (q + 2) 0 0 (List.drop 1 (fixtureBytes Fixture.tasksGet)) current close following
+    [((literal "id"), .str (literal "T"))] 1 [namedEvent 1 "id" 1]
+    (by decide) wrFTasksGet1 members rfl afterClose
 
 private theorem wrFTasksGetCore0 :
-    coreValue 11 0 wrFA0 = .success
-      (.obj [((literal "id"), .str (literal "T"))], ⟨0, 1, [namedEvent 1 "id" 1]⟩, wrFA10) := by
-  have members1 := coreLastMember 9 1 [] false
-    wrFA1 wrFA5 wrFA6 wrFA9 (literal "id") (.str (literal "T"))
-    ⟨1, 1, []⟩
-    rfl (nextLiteralKey "id" wrFKeyId 0 []).2.2 wrFTasksGet5 rfl wrFTasksGet6 wrFTasksGetAtom6.2
-    rfl (by decide)
-  exact coreObject 10 0 0 (List.drop 1 wrFB) wrFA1 wrFA9 wrFA10
-    [((literal "id"), .str (literal "T"))] 1 [namedEvent 1 "id" 1]
-    (by decide) wrFTasksGet1 members1 rfl wrFTasksGet10
+    coreValue 11 0 (tokenLook (Tok.mk K.openBrace [123] 0) (List.drop 1 (fixtureBytes Fixture.tasksGet))) =
+      .success (.obj [((literal "id"), .str (literal "T"))], ⟨0, 1, [namedEvent 1 "id" 1]⟩,
+        (tokenLook (Tok.mk K.eof [] 10) [] (some TokenError.eof))) :=
+  wrFrontTasksGetCore0 8
 
-private theorem wrFTasksGetHead : List.head? wrFB = some 123 := rfl
-private theorem wrFTasksGetLength : List.length wrFB = 10 := rfl
-private theorem wrFTasksGetCanonical : CanonicalUtf8 wrFB := asciiCanonical wrFB rfl
-private theorem wrFTasksGetBound : List.length wrFB ≤ 65536 := by
+private theorem wrFTasksGetHead : List.head? (fixtureBytes Fixture.tasksGet) = some 123 := rfl
+private theorem wrFTasksGetLength : List.length (fixtureBytes Fixture.tasksGet) = 10 := rfl
+private theorem wrFTasksGetCanonical : CanonicalUtf8 (fixtureBytes Fixture.tasksGet) := asciiCanonical (fixtureBytes Fixture.tasksGet) rfl
+private theorem wrFTasksGetBound : List.length (fixtureBytes Fixture.tasksGet) ≤ 65536 := by
   rw [wrFTasksGetLength]
   decide
 
@@ -1473,12 +1592,14 @@ private theorem fixturePassesTasksGet :
     preflight 65536 b = .success (walk, finish) ∧
     parseCore b = .success (fixtureObject .tasksGet, ⟨0, walk.peak, walk.events⟩, finish) ∧
     wireObject 65536 b = .success (fixtureObject .tasksGet) := by
-  exact parseFinishFromWalks wrFB 65536 wrFA0 (fixtureWalk .tasksGet)
-    ⟨0, (fixtureWalk .tasksGet).peak, (fixtureWalk .tasksGet).events⟩
+  let first : Look := (tokenLook (Tok.mk K.openBrace [123] 0)
+    (List.drop 1 (fixtureBytes Fixture.tasksGet)))
+  have passes := wrFrontFinishAtLength (fixtureBytes Fixture.tasksGet) 10 65536 first
+    ⟨2, 1, [namedEvent 1 "id" 1]⟩ ⟨0, 1, [namedEvent 1 "id" 1]⟩
     [((literal "id"), .str (literal "T"))]
-    wrFTasksGetHead wrFTasksGetCanonical wrFTasksGetBound wrFTasksGet0 wrFTasksGetWire0 wrFTasksGetCore0
-
-end
+    wrFTasksGetLength wrFTasksGetHead wrFTasksGetCanonical wrFTasksGetBound
+    wrFTasksGet0 wrFTasksGetWire0 wrFTasksGetCore0
+  exact ⟨passes.1, passes.2.1, passes.2.2⟩
 
 section
 
@@ -2383,2305 +2504,15 @@ private theorem fixtureTypedResult (t : Ranges) (f : Fixture) :
   exact ⟨concreteSaved f, fixtureSoundText, (scalarLiteralFixtures t f).2.1,
     wrJFixtureExpected f, passes.1, passes.2.1, passes.2.2, fixtureMeasurements f⟩
 
-def repeatedBytes : Bytes :=
-  literal "{\"scope\":{\"projectId\":\"P\"},\"page\":{\"pageSize\":1000,\"nextPageToken\":\"P\"}}"
-
-def repeatedObject : J :=
-  .obj [(literal "scope", .obj [(literal "projectId", .str (literal "P"))]),
-    (literal "page", .obj [(literal "pageSize", .integer 1000),
-      (literal "nextPageToken", .str (literal "P"))])]
-
--- The next boundary is the preceding suffix with its first raw chunk removed.
-private theorem wrJDropAppend (raw tail : Bytes) :
-    (raw ++ tail).drop raw.length = tail := by
-  induction raw with
-  | nil => rfl
-  | cons _ _ ih => exact ih
-
-private theorem wrJDropChunk (b raw tail : Bytes) (start stop : Nat)
-    (previous : b.drop start = raw ++ tail) (offset : start + raw.length = stop) :
-    b.drop stop = tail := by
-  have dropped : (b.drop start).drop raw.length = tail := by
-    rw [previous] <;> exact wrJDropAppend raw tail
-  rw [List.drop_drop] at dropped
-  first
-  | simpa only [offset] using dropped
-  | simpa only [Nat.add_comm raw.length start, offset] using dropped
-
-private theorem wrJReadAt (a : Nat) (source suffix : Bytes) (look : Look)
-    (cursor : source = suffix) (step : next ⟨a, suffix⟩ = .success look) :
-    next ⟨a, source⟩ = .success look :=
-  (congrArg (fun rest => next ⟨a, rest⟩) cursor).trans step
-
-private theorem wrJStopTail (a : Nat) (source : Bytes) (tok : Tok) (suffix tail : Bytes)
-    (step : next ⟨a, source⟩ = .success (tokenLook tok suffix))
-    (same : suffix = tail) :
-    next ⟨a, source⟩ = .success (tokenLook tok tail) :=
-  step.trans (congrArg (fun rest => Step.success (tokenLook tok rest)) same)
-
-private theorem wrJNextQuote (a : Nat) (raw tail : Bytes)
-    (scan : scanQ ((34 :: raw) ++ tail) = some (34 :: raw, tail)) :
-    next ⟨a, (34 :: raw) ++ tail⟩ = .success (tokenLook ⟨.str, 34 :: raw, a⟩ tail) := by
-  change (match scanQ ((34 :: raw) ++ tail) with
-    | some (token, rest) => Step.success (tokenLook ⟨.str, token, a⟩ rest)
-    | none => Step.outside) = _
-  rw [scan]
-
-private theorem wrJLiteralWireKey (name : String) (mem : name ∈ literalKeyNames)
-    (a : Nat) (tail : Bytes) (keys : List Bytes)
-    (room : keys.length ≠ 128) (fresh : literal name ∉ keys) :
-    wireKey (tokenLook ⟨.str, keyToken name, a⟩ (58 :: tail)) keys =
-      .success (literal name) := by
-  have bounds := literalKeyBounds name mem
-  have reads := nextLiteralKey name mem a tail
-  exact wireKeyAccepted a (keyToken name) (literal name) (58 :: tail) keys reads.2.1
-    (Nat.le_trans bounds.2.1 (by decide)) room reads.2.2 bounds.2.2.2 fresh
-
-private theorem wrJPageCommaEnd (tail : Bytes) : PageNumberEnd (44 :: tail) :=
-  Or.inr ⟨44, tail, Or.inl rfl, rfl⟩
-
-private theorem wrJPageCloseEnd (tail : Bytes) : PageNumberEnd (125 :: tail) :=
-  Or.inr ⟨125, tail, Or.inr rfl, rfl⟩
-
-private theorem wrJNameScope :
-    "scope" ∈ literalKeyNames := by decide
-
-private theorem wrJNameProjectId :
-    "projectId" ∈ literalKeyNames := by decide
-
-private theorem wrJNamePage :
-    "page" ∈ literalKeyNames := by decide
-
-private theorem wrJNamePageSize :
-    "pageSize" ∈ literalKeyNames := by decide
-
-private theorem wrJNameNextPageToken :
-    "nextPageToken" ∈ literalKeyNames := by decide
-
-private theorem wrJNameId :
-    "id" ∈ literalKeyNames := by decide
-
-private theorem wrJNameDestination :
-    "destination" ∈ literalKeyNames := by decide
-
-private theorem wrJRepeatedSuffix0 :
-    repeatedBytes.drop 0 =
-      [123] ++ (literal "\"scope\"") ++ [58] ++
-        [123] ++ (literal "\"projectId\"") ++ [58] ++
-        (literal "\"P\"") ++ [125] ++ [44] ++
-        (literal "\"page\"") ++ [58] ++ [123] ++
-        (literal "\"pageSize\"") ++ [58] ++ [49, 48, 48, 48] ++
-        [44] ++ (literal "\"nextPageToken\"") ++ [58] ++
-        (literal "\"P\"") ++ [125] ++ [125] ++
-        [] := rfl
-
-private theorem wrJRepeatedSuffix1 :
-    repeatedBytes.drop 1 =
-      (literal "\"scope\"") ++ [58] ++ [123] ++
-        (literal "\"projectId\"") ++ [58] ++ (literal "\"P\"") ++
-        [125] ++ [44] ++ (literal "\"page\"") ++
-        [58] ++ [123] ++ (literal "\"pageSize\"") ++
-        [58] ++ [49, 48, 48, 48] ++ [44] ++
-        (literal "\"nextPageToken\"") ++ [58] ++ (literal "\"P\"") ++
-        [125] ++ [125] ++
-        [] :=
-  wrJDropChunk repeatedBytes [123] _ 0 1
-    wrJRepeatedSuffix0 rfl
-
-private theorem wrJRepeatedSuffix8 :
-    repeatedBytes.drop 8 =
-      [58] ++ [123] ++ (literal "\"projectId\"") ++
-        [58] ++ (literal "\"P\"") ++ [125] ++
-        [44] ++ (literal "\"page\"") ++ [58] ++
-        [123] ++ (literal "\"pageSize\"") ++ [58] ++
-        [49, 48, 48, 48] ++ [44] ++ (literal "\"nextPageToken\"") ++
-        [58] ++ (literal "\"P\"") ++ [125] ++
-        [125] ++
-        [] :=
-  wrJDropChunk repeatedBytes (literal "\"scope\"") _ 1 8
-    wrJRepeatedSuffix1 rfl
-
-private theorem wrJRepeatedSuffix9 :
-    repeatedBytes.drop 9 =
-      [123] ++ (literal "\"projectId\"") ++ [58] ++
-        (literal "\"P\"") ++ [125] ++ [44] ++
-        (literal "\"page\"") ++ [58] ++ [123] ++
-        (literal "\"pageSize\"") ++ [58] ++ [49, 48, 48, 48] ++
-        [44] ++ (literal "\"nextPageToken\"") ++ [58] ++
-        (literal "\"P\"") ++ [125] ++ [125] ++
-        [] :=
-  wrJDropChunk repeatedBytes [58] _ 8 9
-    wrJRepeatedSuffix8 rfl
-
-private theorem wrJRepeatedSuffix10 :
-    repeatedBytes.drop 10 =
-      (literal "\"projectId\"") ++ [58] ++ (literal "\"P\"") ++
-        [125] ++ [44] ++ (literal "\"page\"") ++
-        [58] ++ [123] ++ (literal "\"pageSize\"") ++
-        [58] ++ [49, 48, 48, 48] ++ [44] ++
-        (literal "\"nextPageToken\"") ++ [58] ++ (literal "\"P\"") ++
-        [125] ++ [125] ++
-        [] :=
-  wrJDropChunk repeatedBytes [123] _ 9 10
-    wrJRepeatedSuffix9 rfl
-
-private theorem wrJRepeatedSuffix21 :
-    repeatedBytes.drop 21 =
-      [58] ++ (literal "\"P\"") ++ [125] ++
-        [44] ++ (literal "\"page\"") ++ [58] ++
-        [123] ++ (literal "\"pageSize\"") ++ [58] ++
-        [49, 48, 48, 48] ++ [44] ++ (literal "\"nextPageToken\"") ++
-        [58] ++ (literal "\"P\"") ++ [125] ++
-        [125] ++
-        [] :=
-  wrJDropChunk repeatedBytes (literal "\"projectId\"") _ 10 21
-    wrJRepeatedSuffix10 rfl
-
-private theorem wrJRepeatedSuffix22 :
-    repeatedBytes.drop 22 =
-      (literal "\"P\"") ++ [125] ++ [44] ++
-        (literal "\"page\"") ++ [58] ++ [123] ++
-        (literal "\"pageSize\"") ++ [58] ++ [49, 48, 48, 48] ++
-        [44] ++ (literal "\"nextPageToken\"") ++ [58] ++
-        (literal "\"P\"") ++ [125] ++ [125] ++
-        [] :=
-  wrJDropChunk repeatedBytes [58] _ 21 22
-    wrJRepeatedSuffix21 rfl
-
-private theorem wrJRepeatedSuffix25 :
-    repeatedBytes.drop 25 =
-      [125] ++ [44] ++ (literal "\"page\"") ++
-        [58] ++ [123] ++ (literal "\"pageSize\"") ++
-        [58] ++ [49, 48, 48, 48] ++ [44] ++
-        (literal "\"nextPageToken\"") ++ [58] ++ (literal "\"P\"") ++
-        [125] ++ [125] ++
-        [] :=
-  wrJDropChunk repeatedBytes (literal "\"P\"") _ 22 25
-    wrJRepeatedSuffix22 rfl
-
-private theorem wrJRepeatedSuffix26 :
-    repeatedBytes.drop 26 =
-      [44] ++ (literal "\"page\"") ++ [58] ++
-        [123] ++ (literal "\"pageSize\"") ++ [58] ++
-        [49, 48, 48, 48] ++ [44] ++ (literal "\"nextPageToken\"") ++
-        [58] ++ (literal "\"P\"") ++ [125] ++
-        [125] ++
-        [] :=
-  wrJDropChunk repeatedBytes [125] _ 25 26
-    wrJRepeatedSuffix25 rfl
-
-private theorem wrJRepeatedSuffix27 :
-    repeatedBytes.drop 27 =
-      (literal "\"page\"") ++ [58] ++ [123] ++
-        (literal "\"pageSize\"") ++ [58] ++ [49, 48, 48, 48] ++
-        [44] ++ (literal "\"nextPageToken\"") ++ [58] ++
-        (literal "\"P\"") ++ [125] ++ [125] ++
-        [] :=
-  wrJDropChunk repeatedBytes [44] _ 26 27
-    wrJRepeatedSuffix26 rfl
-
-private theorem wrJRepeatedSuffix33 :
-    repeatedBytes.drop 33 =
-      [58] ++ [123] ++ (literal "\"pageSize\"") ++
-        [58] ++ [49, 48, 48, 48] ++ [44] ++
-        (literal "\"nextPageToken\"") ++ [58] ++ (literal "\"P\"") ++
-        [125] ++ [125] ++
-        [] :=
-  wrJDropChunk repeatedBytes (literal "\"page\"") _ 27 33
-    wrJRepeatedSuffix27 rfl
-
-private theorem wrJRepeatedSuffix34 :
-    repeatedBytes.drop 34 =
-      [123] ++ (literal "\"pageSize\"") ++ [58] ++
-        [49, 48, 48, 48] ++ [44] ++ (literal "\"nextPageToken\"") ++
-        [58] ++ (literal "\"P\"") ++ [125] ++
-        [125] ++
-        [] :=
-  wrJDropChunk repeatedBytes [58] _ 33 34
-    wrJRepeatedSuffix33 rfl
-
-private theorem wrJRepeatedSuffix35 :
-    repeatedBytes.drop 35 =
-      (literal "\"pageSize\"") ++ [58] ++ [49, 48, 48, 48] ++
-        [44] ++ (literal "\"nextPageToken\"") ++ [58] ++
-        (literal "\"P\"") ++ [125] ++ [125] ++
-        [] :=
-  wrJDropChunk repeatedBytes [123] _ 34 35
-    wrJRepeatedSuffix34 rfl
-
-private theorem wrJRepeatedSuffix45 :
-    repeatedBytes.drop 45 =
-      [58] ++ [49, 48, 48, 48] ++ [44] ++
-        (literal "\"nextPageToken\"") ++ [58] ++ (literal "\"P\"") ++
-        [125] ++ [125] ++
-        [] :=
-  wrJDropChunk repeatedBytes (literal "\"pageSize\"") _ 35 45
-    wrJRepeatedSuffix35 rfl
-
-private theorem wrJRepeatedSuffix46 :
-    repeatedBytes.drop 46 =
-      [49, 48, 48, 48] ++ [44] ++ (literal "\"nextPageToken\"") ++
-        [58] ++ (literal "\"P\"") ++ [125] ++
-        [125] ++
-        [] :=
-  wrJDropChunk repeatedBytes [58] _ 45 46
-    wrJRepeatedSuffix45 rfl
-
-private theorem wrJRepeatedSuffix50 :
-    repeatedBytes.drop 50 =
-      [44] ++ (literal "\"nextPageToken\"") ++ [58] ++
-        (literal "\"P\"") ++ [125] ++ [125] ++
-        [] :=
-  wrJDropChunk repeatedBytes [49, 48, 48, 48] _ 46 50
-    wrJRepeatedSuffix46 rfl
-
-private theorem wrJRepeatedSuffix51 :
-    repeatedBytes.drop 51 =
-      (literal "\"nextPageToken\"") ++ [58] ++ (literal "\"P\"") ++
-        [125] ++ [125] ++
-        [] :=
-  wrJDropChunk repeatedBytes [44] _ 50 51
-    wrJRepeatedSuffix50 rfl
-
-private theorem wrJRepeatedSuffix66 :
-    repeatedBytes.drop 66 =
-      [58] ++ (literal "\"P\"") ++ [125] ++
-        [125] ++
-        [] :=
-  wrJDropChunk repeatedBytes (literal "\"nextPageToken\"") _ 51 66
-    wrJRepeatedSuffix51 rfl
-
-private theorem wrJRepeatedSuffix67 :
-    repeatedBytes.drop 67 =
-      (literal "\"P\"") ++ [125] ++ [125] ++
-        [] :=
-  wrJDropChunk repeatedBytes [58] _ 66 67
-    wrJRepeatedSuffix66 rfl
-
-private theorem wrJRepeatedSuffix70 :
-    repeatedBytes.drop 70 =
-      [125] ++ [125] ++
-        [] :=
-  wrJDropChunk repeatedBytes (literal "\"P\"") _ 67 70
-    wrJRepeatedSuffix67 rfl
-
-private theorem wrJRepeatedSuffix71 :
-    repeatedBytes.drop 71 =
-      [125] ++
-        [] :=
-  wrJDropChunk repeatedBytes [125] _ 70 71
-    wrJRepeatedSuffix70 rfl
-
-private theorem wrJRepeatedSuffix72 :
-    repeatedBytes.drop 72 =
-      [] :=
-  wrJDropChunk repeatedBytes [125] _ 71 72
-    wrJRepeatedSuffix71 rfl
-
-private theorem wrJRepeatedStep0 :
-    next ⟨0, repeatedBytes.drop 0⟩ =
-      .success (tokenLook ⟨.openBrace, [123], 0⟩ (repeatedBytes.drop 1)) := by
-  have cursor : repeatedBytes.drop 0 = [123] ++ (repeatedBytes.drop 1) := by
-    rw [wrJRepeatedSuffix0, wrJRepeatedSuffix1] <;> rfl
-  exact wrJReadAt 0 _ _ _ cursor
-    ((nextBracesAndSeparators 0 (repeatedBytes.drop 1)).1)
-
-private theorem wrJRepeatedStep1 :
-    next ⟨1, repeatedBytes.drop 1⟩ =
-      .success (tokenLook ⟨.str, (literal "\"scope\""), 1⟩ (repeatedBytes.drop 8)) := by
-  have cursor : repeatedBytes.drop 1 = (literal "\"scope\"") ++ (58 :: (repeatedBytes.drop 9)) := by
-    rw [wrJRepeatedSuffix1, wrJRepeatedSuffix9] <;> rfl
-  exact wrJReadAt 1 _ _ _ cursor
-    ((nextLiteralKey "scope" wrJNameScope 1 (repeatedBytes.drop 9)).1)
-
-private theorem wrJRepeatedStep8 :
-    next ⟨8, repeatedBytes.drop 8⟩ =
-      .success (tokenLook ⟨.colon, [58], 8⟩ (repeatedBytes.drop 9)) := by
-  have cursor : repeatedBytes.drop 8 = [58] ++ (repeatedBytes.drop 9) := by
-    rw [wrJRepeatedSuffix8, wrJRepeatedSuffix9] <;> rfl
-  exact wrJReadAt 8 _ _ _ cursor
-    ((nextBracesAndSeparators 8 (repeatedBytes.drop 9)).2.2.1)
-
-private theorem wrJRepeatedStep9 :
-    next ⟨9, repeatedBytes.drop 9⟩ =
-      .success (tokenLook ⟨.openBrace, [123], 9⟩ (repeatedBytes.drop 10)) := by
-  have cursor : repeatedBytes.drop 9 = [123] ++ (repeatedBytes.drop 10) := by
-    rw [wrJRepeatedSuffix9, wrJRepeatedSuffix10] <;> rfl
-  exact wrJReadAt 9 _ _ _ cursor
-    ((nextBracesAndSeparators 9 (repeatedBytes.drop 10)).1)
-
-private theorem wrJRepeatedStep10 :
-    next ⟨10, repeatedBytes.drop 10⟩ =
-      .success (tokenLook ⟨.str, (literal "\"projectId\""), 10⟩ (repeatedBytes.drop 21)) := by
-  have cursor : repeatedBytes.drop 10 = (literal "\"projectId\"") ++ (58 :: (repeatedBytes.drop 22)) := by
-    rw [wrJRepeatedSuffix10, wrJRepeatedSuffix22] <;> rfl
-  exact wrJReadAt 10 _ _ _ cursor
-    ((nextLiteralKey "projectId" wrJNameProjectId 10 (repeatedBytes.drop 22)).1)
-
-private theorem wrJRepeatedStep21 :
-    next ⟨21, repeatedBytes.drop 21⟩ =
-      .success (tokenLook ⟨.colon, [58], 21⟩ (repeatedBytes.drop 22)) := by
-  have cursor : repeatedBytes.drop 21 = [58] ++ (repeatedBytes.drop 22) := by
-    rw [wrJRepeatedSuffix21, wrJRepeatedSuffix22] <;> rfl
-  exact wrJReadAt 21 _ _ _ cursor
-    ((nextBracesAndSeparators 21 (repeatedBytes.drop 22)).2.2.1)
-
-private theorem wrJRepeatedScan22 :
-    scanQ ((literal "\"P\"") ++ repeatedBytes.drop 25) =
-      some ((literal "\"P\""), repeatedBytes.drop 25) := rfl
-
-private theorem wrJRepeatedWell22 :
-    wireString (literal "\"P\"") = true := rfl
-
-private theorem wrJRepeatedRead22 :
-    coreRead (literal "\"P\"") = some (literal "P") := rfl
-
-private theorem wrJRepeatedStep22 :
-    next ⟨22, repeatedBytes.drop 22⟩ =
-      .success (tokenLook ⟨.str, (literal "\"P\""), 22⟩ (repeatedBytes.drop 25)) := by
-  have cursor : repeatedBytes.drop 22 = (literal "\"P\"") ++ (repeatedBytes.drop 25) := by
-    rw [wrJRepeatedSuffix22, wrJRepeatedSuffix25] <;> rfl
-  exact wrJReadAt 22 _ _ _ cursor
-    (wrJNextQuote 22 ((literal "\"P\"").drop 1) (repeatedBytes.drop 25) wrJRepeatedScan22)
-
-private theorem wrJRepeatedStep25 :
-    next ⟨25, repeatedBytes.drop 25⟩ =
-      .success (tokenLook ⟨.closeBrace, [125], 25⟩ (repeatedBytes.drop 26)) := by
-  have cursor : repeatedBytes.drop 25 = [125] ++ (repeatedBytes.drop 26) := by
-    rw [wrJRepeatedSuffix25, wrJRepeatedSuffix26] <;> rfl
-  exact wrJReadAt 25 _ _ _ cursor
-    ((nextBracesAndSeparators 25 (repeatedBytes.drop 26)).2.1)
-
-private theorem wrJRepeatedStep26 :
-    next ⟨26, repeatedBytes.drop 26⟩ =
-      .success (tokenLook ⟨.comma, [44], 26⟩ (repeatedBytes.drop 27)) := by
-  have cursor : repeatedBytes.drop 26 = [44] ++ (repeatedBytes.drop 27) := by
-    rw [wrJRepeatedSuffix26, wrJRepeatedSuffix27] <;> rfl
-  exact wrJReadAt 26 _ _ _ cursor
-    ((nextBracesAndSeparators 26 (repeatedBytes.drop 27)).2.2.2)
-
-private theorem wrJRepeatedStep27 :
-    next ⟨27, repeatedBytes.drop 27⟩ =
-      .success (tokenLook ⟨.str, (literal "\"page\""), 27⟩ (repeatedBytes.drop 33)) := by
-  have cursor : repeatedBytes.drop 27 = (literal "\"page\"") ++ (58 :: (repeatedBytes.drop 34)) := by
-    rw [wrJRepeatedSuffix27, wrJRepeatedSuffix34] <;> rfl
-  exact wrJReadAt 27 _ _ _ cursor
-    ((nextLiteralKey "page" wrJNamePage 27 (repeatedBytes.drop 34)).1)
-
-private theorem wrJRepeatedStep33 :
-    next ⟨33, repeatedBytes.drop 33⟩ =
-      .success (tokenLook ⟨.colon, [58], 33⟩ (repeatedBytes.drop 34)) := by
-  have cursor : repeatedBytes.drop 33 = [58] ++ (repeatedBytes.drop 34) := by
-    rw [wrJRepeatedSuffix33, wrJRepeatedSuffix34] <;> rfl
-  exact wrJReadAt 33 _ _ _ cursor
-    ((nextBracesAndSeparators 33 (repeatedBytes.drop 34)).2.2.1)
-
-private theorem wrJRepeatedStep34 :
-    next ⟨34, repeatedBytes.drop 34⟩ =
-      .success (tokenLook ⟨.openBrace, [123], 34⟩ (repeatedBytes.drop 35)) := by
-  have cursor : repeatedBytes.drop 34 = [123] ++ (repeatedBytes.drop 35) := by
-    rw [wrJRepeatedSuffix34, wrJRepeatedSuffix35] <;> rfl
-  exact wrJReadAt 34 _ _ _ cursor
-    ((nextBracesAndSeparators 34 (repeatedBytes.drop 35)).1)
-
-private theorem wrJRepeatedStep35 :
-    next ⟨35, repeatedBytes.drop 35⟩ =
-      .success (tokenLook ⟨.str, (literal "\"pageSize\""), 35⟩ (repeatedBytes.drop 45)) := by
-  have cursor : repeatedBytes.drop 35 = (literal "\"pageSize\"") ++ (58 :: (repeatedBytes.drop 46)) := by
-    rw [wrJRepeatedSuffix35, wrJRepeatedSuffix46] <;> rfl
-  exact wrJReadAt 35 _ _ _ cursor
-    ((nextLiteralKey "pageSize" wrJNamePageSize 35 (repeatedBytes.drop 46)).1)
-
-private theorem wrJRepeatedStep45 :
-    next ⟨45, repeatedBytes.drop 45⟩ =
-      .success (tokenLook ⟨.colon, [58], 45⟩ (repeatedBytes.drop 46)) := by
-  have cursor : repeatedBytes.drop 45 = [58] ++ (repeatedBytes.drop 46) := by
-    rw [wrJRepeatedSuffix45, wrJRepeatedSuffix46] <;> rfl
-  exact wrJReadAt 45 _ _ _ cursor
-    ((nextBracesAndSeparators 45 (repeatedBytes.drop 46)).2.2.1)
-
-private theorem wrJRepeatedNumberEnd46 :
-    PageNumberEnd (repeatedBytes.drop 50) := by
-  rw [wrJRepeatedSuffix50] <;> exact wrJPageCommaEnd _
-
-private theorem wrJRepeatedStep46 :
-    next ⟨46, repeatedBytes.drop 46⟩ =
-      .success (tokenLook ⟨.integer, [49, 48, 48, 48], 46⟩ (repeatedBytes.drop 50)) := by
-  have cursor : repeatedBytes.drop 46 = [49, 48, 48, 48] ++ (repeatedBytes.drop 50) := by
-    rw [wrJRepeatedSuffix46, wrJRepeatedSuffix50] <;> rfl
-  exact wrJReadAt 46 _ _ _ cursor
-    ((nextPageDecimal 1000 (by decide) (by decide) 46
-      (repeatedBytes.drop 50) wrJRepeatedNumberEnd46).1)
-
-private theorem wrJRepeatedStep50 :
-    next ⟨50, repeatedBytes.drop 50⟩ =
-      .success (tokenLook ⟨.comma, [44], 50⟩ (repeatedBytes.drop 51)) := by
-  have cursor : repeatedBytes.drop 50 = [44] ++ (repeatedBytes.drop 51) := by
-    rw [wrJRepeatedSuffix50, wrJRepeatedSuffix51] <;> rfl
-  exact wrJReadAt 50 _ _ _ cursor
-    ((nextBracesAndSeparators 50 (repeatedBytes.drop 51)).2.2.2)
-
-private theorem wrJRepeatedStep51 :
-    next ⟨51, repeatedBytes.drop 51⟩ =
-      .success (tokenLook ⟨.str, (literal "\"nextPageToken\""), 51⟩ (repeatedBytes.drop 66)) := by
-  have cursor : repeatedBytes.drop 51 = (literal "\"nextPageToken\"") ++ (58 :: (repeatedBytes.drop 67)) := by
-    rw [wrJRepeatedSuffix51, wrJRepeatedSuffix67] <;> rfl
-  exact wrJReadAt 51 _ _ _ cursor
-    ((nextLiteralKey "nextPageToken" wrJNameNextPageToken 51 (repeatedBytes.drop 67)).1)
-
-private theorem wrJRepeatedStep66 :
-    next ⟨66, repeatedBytes.drop 66⟩ =
-      .success (tokenLook ⟨.colon, [58], 66⟩ (repeatedBytes.drop 67)) := by
-  have cursor : repeatedBytes.drop 66 = [58] ++ (repeatedBytes.drop 67) := by
-    rw [wrJRepeatedSuffix66, wrJRepeatedSuffix67] <;> rfl
-  exact wrJReadAt 66 _ _ _ cursor
-    ((nextBracesAndSeparators 66 (repeatedBytes.drop 67)).2.2.1)
-
-private theorem wrJRepeatedScan67 :
-    scanQ ((literal "\"P\"") ++ repeatedBytes.drop 70) =
-      some ((literal "\"P\""), repeatedBytes.drop 70) := rfl
-
-private theorem wrJRepeatedStep67 :
-    next ⟨67, repeatedBytes.drop 67⟩ =
-      .success (tokenLook ⟨.str, (literal "\"P\""), 67⟩ (repeatedBytes.drop 70)) := by
-  have cursor : repeatedBytes.drop 67 = (literal "\"P\"") ++ (repeatedBytes.drop 70) := by
-    rw [wrJRepeatedSuffix67, wrJRepeatedSuffix70] <;> rfl
-  exact wrJReadAt 67 _ _ _ cursor
-    (wrJNextQuote 67 ((literal "\"P\"").drop 1) (repeatedBytes.drop 70) wrJRepeatedScan67)
-
-private theorem wrJRepeatedStep70 :
-    next ⟨70, repeatedBytes.drop 70⟩ =
-      .success (tokenLook ⟨.closeBrace, [125], 70⟩ (repeatedBytes.drop 71)) := by
-  have cursor : repeatedBytes.drop 70 = [125] ++ (repeatedBytes.drop 71) := by
-    rw [wrJRepeatedSuffix70, wrJRepeatedSuffix71] <;> rfl
-  exact wrJReadAt 70 _ _ _ cursor
-    ((nextBracesAndSeparators 70 (repeatedBytes.drop 71)).2.1)
-
-private theorem wrJRepeatedStep71 :
-    next ⟨71, repeatedBytes.drop 71⟩ =
-      .success (tokenLook ⟨.closeBrace, [125], 71⟩ []) := by
-  have cursor : repeatedBytes.drop 71 = [125] ++ (repeatedBytes.drop 72) := by
-    rw [wrJRepeatedSuffix71, wrJRepeatedSuffix72] <;> rfl
-  exact wrJReadAt 71 _ _ _ cursor
-    ((nextBracesAndSeparators 71 (repeatedBytes.drop 72)).2.1)
-
-private theorem wrJRepeatedStep72 :
-    next ⟨72, repeatedBytes.drop 72⟩ =
-      .success (tokenLook ⟨.eof, [], 72⟩ [] (some .eof)) := by
-  exact wrJReadAt 72 _ _ _ wrJRepeatedSuffix72
-    ((nextEnd 72 []).1)
-
-private theorem wrJRepeatedAtom22 :
-    wireValue 69 2 2 (tokenLook ⟨.str, (literal "\"P\""), 22⟩ (repeatedBytes.drop 25)) =
-      .success (⟨3, 2, []⟩, ⟨25, (repeatedBytes.drop 25)⟩) ∧
-    coreValue 69 2 (tokenLook ⟨.str, (literal "\"P\""), 22⟩ (repeatedBytes.drop 25)) =
-      .success (J.str (literal "P"), ⟨2, 2, []⟩, tokenLook ⟨.closeBrace, [125], 25⟩ (repeatedBytes.drop 26)) := by
-  exact stringPasses 68 2 2 22 (literal "\"P\"")
-    (literal "P") (repeatedBytes.drop 25) (tokenLook ⟨.closeBrace, [125], 25⟩ (repeatedBytes.drop 26))
-    (by decide) wrJRepeatedWell22 wrJRepeatedRead22 wrJRepeatedStep25
-
-private theorem wrJRepeatedWire9 :
-    wireValue 71 1 1 (tokenLook ⟨.openBrace, [123], 9⟩ (repeatedBytes.drop 10)) =
-      .success (⟨3, 2, [namedEvent 2 "projectId" 1]⟩, ⟨26, (repeatedBytes.drop 26)⟩) := by
-  let at10 := tokenLook ⟨.str, (literal "\"projectId\""), 10⟩ (repeatedBytes.drop 21)
-  let at21 := tokenLook ⟨.colon, [58], 21⟩ (repeatedBytes.drop 22)
-  let at22 := tokenLook ⟨.str, (literal "\"P\""), 22⟩ (repeatedBytes.drop 25)
-  let at25 := tokenLook ⟨.closeBrace, [125], 25⟩ (repeatedBytes.drop 26)
-  have key10 : wireKey at10 [] = .success (literal "projectId") := by
-    exact wrJLiteralWireKey "projectId" wrJNameProjectId 10 (repeatedBytes.drop 22) []
-      (by decide) (by decide)
-  have members10 := wireLastMember 69 2 2 []
-    at10 at21 at22 at25 (literal "projectId") ⟨3, 2, []⟩ ⟨25, (repeatedBytes.drop 25)⟩
-    key10 wrJRepeatedStep21 rfl wrJRepeatedStep22 wrJRepeatedAtom22.1 wrJRepeatedStep25 rfl
-  exact wireNonemptyObject 70 1 1 9 (repeatedBytes.drop 10) at10
-    ⟨3, 2, [namedEvent 2 "projectId" 1]⟩ ⟨26, (repeatedBytes.drop 26)⟩ (by decide) (by decide) wrJRepeatedStep10
-    (show K.str ≠ K.closeBrace by decide) members10
-
-private theorem wrJRepeatedCore9 :
-    coreValue 71 1 (tokenLook ⟨.openBrace, [123], 9⟩ (repeatedBytes.drop 10)) =
-      .success (J.obj [(literal "projectId", J.str (literal "P"))], ⟨1, 2, [namedEvent 2 "projectId" 1]⟩,
-        tokenLook ⟨.comma, [44], 26⟩ (repeatedBytes.drop 27)) := by
-  let at10 := tokenLook ⟨.str, (literal "\"projectId\""), 10⟩ (repeatedBytes.drop 21)
-  let at21 := tokenLook ⟨.colon, [58], 21⟩ (repeatedBytes.drop 22)
-  let at22 := tokenLook ⟨.str, (literal "\"P\""), 22⟩ (repeatedBytes.drop 25)
-  let at25 := tokenLook ⟨.closeBrace, [125], 25⟩ (repeatedBytes.drop 26)
-  let at26 := tokenLook ⟨.comma, [44], 26⟩ (repeatedBytes.drop 27)
-  have members10 := coreLastMember 69 2 [] false
-    at10 at21 at22 at25 (literal "projectId") (J.str (literal "P")) ⟨2, 2, []⟩
-    rfl (nextLiteralKey "projectId" wrJNameProjectId 10 (repeatedBytes.drop 22)).2.2 wrJRepeatedStep21 rfl wrJRepeatedStep22 wrJRepeatedAtom22.2 rfl (by decide)
-  exact coreObject 70 1 9 (repeatedBytes.drop 10) at10 at25 at26
-    [(literal "projectId", J.str (literal "P"))] 2 [namedEvent 2 "projectId" 1]
-    (by decide) wrJRepeatedStep10 members10 rfl wrJRepeatedStep26
-
-private theorem wrJRepeatedAtom46 :
-    wireValue 68 2 4 (tokenLook ⟨.integer, [49, 48, 48, 48], 46⟩ (repeatedBytes.drop 50)) =
-      .success (⟨5, 2, []⟩, ⟨50, (repeatedBytes.drop 50)⟩) ∧
-    coreValue 68 2 (tokenLook ⟨.integer, [49, 48, 48, 48], 46⟩ (repeatedBytes.drop 50)) =
-      .success (J.integer 1000, ⟨2, 2, []⟩, tokenLook ⟨.comma, [44], 50⟩ (repeatedBytes.drop 51)) := by
-  have reads := nextPageDecimal 1000 (by decide) (by decide) 46 (repeatedBytes.drop 50)
-    wrJRepeatedNumberEnd46
-  exact integerPasses 67 2 4 46 [49, 48, 48, 48] (repeatedBytes.drop 50) 1000 (tokenLook ⟨.comma, [44], 50⟩ (repeatedBytes.drop 51))
-    (by decide) reads.2.1 reads.2.2 wrJRepeatedStep50
-
-private theorem wrJRepeatedAtom67 :
-    wireValue 67 2 5 (tokenLook ⟨.str, (literal "\"P\""), 67⟩ (repeatedBytes.drop 70)) =
-      .success (⟨6, 2, []⟩, ⟨70, (repeatedBytes.drop 70)⟩) ∧
-    coreValue 67 2 (tokenLook ⟨.str, (literal "\"P\""), 67⟩ (repeatedBytes.drop 70)) =
-      .success (J.str (literal "P"), ⟨2, 2, []⟩, tokenLook ⟨.closeBrace, [125], 70⟩ (repeatedBytes.drop 71)) := by
-  exact stringPasses 66 2 5 67 (literal "\"P\"")
-    (literal "P") (repeatedBytes.drop 70) (tokenLook ⟨.closeBrace, [125], 70⟩ (repeatedBytes.drop 71))
-    (by decide) wrJRepeatedWell22 wrJRepeatedRead22 wrJRepeatedStep70
-
-private theorem wrJRepeatedWire34 :
-    wireValue 70 1 3 (tokenLook ⟨.openBrace, [123], 34⟩ (repeatedBytes.drop 35)) =
-      .success (⟨6, 2, [namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]⟩, ⟨71, (repeatedBytes.drop 71)⟩) := by
-  let at35 := tokenLook ⟨.str, (literal "\"pageSize\""), 35⟩ (repeatedBytes.drop 45)
-  let at45 := tokenLook ⟨.colon, [58], 45⟩ (repeatedBytes.drop 46)
-  let at46 := tokenLook ⟨.integer, [49, 48, 48, 48], 46⟩ (repeatedBytes.drop 50)
-  let at50 := tokenLook ⟨.comma, [44], 50⟩ (repeatedBytes.drop 51)
-  let at51 := tokenLook ⟨.str, (literal "\"nextPageToken\""), 51⟩ (repeatedBytes.drop 66)
-  let at66 := tokenLook ⟨.colon, [58], 66⟩ (repeatedBytes.drop 67)
-  let at67 := tokenLook ⟨.str, (literal "\"P\""), 67⟩ (repeatedBytes.drop 70)
-  let at70 := tokenLook ⟨.closeBrace, [125], 70⟩ (repeatedBytes.drop 71)
-  have key51 : wireKey at51 [literal "pageSize"] = .success (literal "nextPageToken") := by
-    exact wrJLiteralWireKey "nextPageToken" wrJNameNextPageToken 51 (repeatedBytes.drop 67) [literal "pageSize"]
-      (by decide) (by decide)
-  have members51 := wireLastMember 67 2 5 [literal "pageSize"]
-    at51 at66 at67 at70 (literal "nextPageToken") ⟨6, 2, []⟩ ⟨70, (repeatedBytes.drop 70)⟩
-    key51 wrJRepeatedStep66 rfl wrJRepeatedStep67 wrJRepeatedAtom67.1 wrJRepeatedStep70 rfl
-  have key35 : wireKey at35 [] = .success (literal "pageSize") := by
-    exact wrJLiteralWireKey "pageSize" wrJNamePageSize 35 (repeatedBytes.drop 46) []
-      (by decide) (by decide)
-  have members35 := wireMoreMembers 68 2 4 []
-    at35 at45 at46 at50 at51 (literal "pageSize") ⟨5, 2, []⟩
-    ⟨6, 2, [namedEvent 2 "nextPageToken" 2]⟩ ⟨50, (repeatedBytes.drop 50)⟩ ⟨71, (repeatedBytes.drop 71)⟩
-    key35 wrJRepeatedStep45 rfl wrJRepeatedStep46 wrJRepeatedAtom46.1
-    wrJRepeatedStep50 rfl wrJRepeatedStep51 members51
-  exact wireNonemptyObject 69 1 3 34 (repeatedBytes.drop 35) at35
-    ⟨6, 2, [namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]⟩ ⟨71, (repeatedBytes.drop 71)⟩ (by decide) (by decide) wrJRepeatedStep35
-    (show K.str ≠ K.closeBrace by decide) members35
-
-private theorem wrJRepeatedCore34 :
-    coreValue 70 1 (tokenLook ⟨.openBrace, [123], 34⟩ (repeatedBytes.drop 35)) =
-      .success (J.obj [(literal "pageSize", J.integer 1000), (literal "nextPageToken", J.str (literal "P"))], ⟨1, 2, [namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]⟩,
-        tokenLook ⟨.closeBrace, [125], 71⟩ []) := by
-  let at35 := tokenLook ⟨.str, (literal "\"pageSize\""), 35⟩ (repeatedBytes.drop 45)
-  let at45 := tokenLook ⟨.colon, [58], 45⟩ (repeatedBytes.drop 46)
-  let at46 := tokenLook ⟨.integer, [49, 48, 48, 48], 46⟩ (repeatedBytes.drop 50)
-  let at50 := tokenLook ⟨.comma, [44], 50⟩ (repeatedBytes.drop 51)
-  let at51 := tokenLook ⟨.str, (literal "\"nextPageToken\""), 51⟩ (repeatedBytes.drop 66)
-  let at66 := tokenLook ⟨.colon, [58], 66⟩ (repeatedBytes.drop 67)
-  let at67 := tokenLook ⟨.str, (literal "\"P\""), 67⟩ (repeatedBytes.drop 70)
-  let at70 := tokenLook ⟨.closeBrace, [125], 70⟩ (repeatedBytes.drop 71)
-  let at71 := tokenLook ⟨.closeBrace, [125], 71⟩ []
-  have members51 := coreLastMember 67 2 [(literal "pageSize", J.integer 1000)] true
-    at51 at66 at67 at70 (literal "nextPageToken") (J.str (literal "P")) ⟨2, 2, []⟩
-    rfl (nextLiteralKey "nextPageToken" wrJNameNextPageToken 51 (repeatedBytes.drop 67)).2.2 wrJRepeatedStep66 rfl wrJRepeatedStep67 wrJRepeatedAtom67.2 rfl (by decide)
-  have members35 := coreMoreMembers 68 2 [] [(literal "pageSize", J.integer 1000), (literal "nextPageToken", J.str (literal "P"))] false false
-    at35 at45 at46 at50 at51 at70 (literal "pageSize") (J.integer 1000)
-    ⟨2, 2, []⟩ 2 [namedEvent 2 "nextPageToken" 2]
-    rfl (nextLiteralKey "pageSize" wrJNamePageSize 35 (repeatedBytes.drop 46)).2.2 wrJRepeatedStep45 rfl wrJRepeatedStep46 wrJRepeatedAtom46.2
-    rfl (by decide) wrJRepeatedStep51 members51
-  exact coreObject 69 1 34 (repeatedBytes.drop 35) at35 at70 at71
-    [(literal "pageSize", J.integer 1000), (literal "nextPageToken", J.str (literal "P"))] 2 [namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]
-    (by decide) wrJRepeatedStep35 members35 rfl wrJRepeatedStep71
-
-private theorem wrJRepeatedWire0 :
-    wireValue 73 0 0 (tokenLook ⟨.openBrace, [123], 0⟩ (repeatedBytes.drop 1)) =
-      .success (⟨6, 2, [namedEvent 1 "scope" 1, namedEvent 2 "projectId" 1, namedEvent 1 "page" 2, namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]⟩, ⟨72, []⟩) := by
-  let at1 := tokenLook ⟨.str, (literal "\"scope\""), 1⟩ (repeatedBytes.drop 8)
-  let at8 := tokenLook ⟨.colon, [58], 8⟩ (repeatedBytes.drop 9)
-  let at9 := tokenLook ⟨.openBrace, [123], 9⟩ (repeatedBytes.drop 10)
-  let at26 := tokenLook ⟨.comma, [44], 26⟩ (repeatedBytes.drop 27)
-  let at27 := tokenLook ⟨.str, (literal "\"page\""), 27⟩ (repeatedBytes.drop 33)
-  let at33 := tokenLook ⟨.colon, [58], 33⟩ (repeatedBytes.drop 34)
-  let at34 := tokenLook ⟨.openBrace, [123], 34⟩ (repeatedBytes.drop 35)
-  let at71 := tokenLook ⟨.closeBrace, [125], 71⟩ []
-  have key27 : wireKey at27 [literal "scope"] = .success (literal "page") := by
-    exact wrJLiteralWireKey "page" wrJNamePage 27 (repeatedBytes.drop 34) [literal "scope"]
-      (by decide) (by decide)
-  have members27 := wireLastMember 70 1 3 [literal "scope"]
-    at27 at33 at34 at71 (literal "page") ⟨6, 2, [namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]⟩ ⟨71, (repeatedBytes.drop 71)⟩
-    key27 wrJRepeatedStep33 rfl wrJRepeatedStep34 wrJRepeatedWire34 wrJRepeatedStep71 rfl
-  have key1 : wireKey at1 [] = .success (literal "scope") := by
-    exact wrJLiteralWireKey "scope" wrJNameScope 1 (repeatedBytes.drop 9) []
-      (by decide) (by decide)
-  have members1 := wireMoreMembers 71 1 1 []
-    at1 at8 at9 at26 at27 (literal "scope") ⟨3, 2, [namedEvent 2 "projectId" 1]⟩
-    ⟨6, 2, [namedEvent 1 "page" 2, namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]⟩ ⟨26, (repeatedBytes.drop 26)⟩ ⟨72, []⟩
-    key1 wrJRepeatedStep8 rfl wrJRepeatedStep9 wrJRepeatedWire9
-    wrJRepeatedStep26 rfl wrJRepeatedStep27 members27
-  exact wireNonemptyObject 72 0 0 0 (repeatedBytes.drop 1) at1
-    ⟨6, 2, [namedEvent 1 "scope" 1, namedEvent 2 "projectId" 1, namedEvent 1 "page" 2, namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]⟩ ⟨72, []⟩ (by decide) (by decide) wrJRepeatedStep1
-    (show K.str ≠ K.closeBrace by decide) members1
-
-private theorem wrJRepeatedCore0 :
-    coreValue 73 0 (tokenLook ⟨.openBrace, [123], 0⟩ (repeatedBytes.drop 1)) =
-      .success (J.obj [(literal "scope", J.obj [(literal "projectId", J.str (literal "P"))]), (literal "page", J.obj [(literal "pageSize", J.integer 1000), (literal "nextPageToken", J.str (literal "P"))])], ⟨0, 2, [namedEvent 1 "scope" 1, namedEvent 2 "projectId" 1, namedEvent 1 "page" 2, namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]⟩,
-        tokenLook ⟨.eof, [], 72⟩ [] (some .eof)) := by
-  let at1 := tokenLook ⟨.str, (literal "\"scope\""), 1⟩ (repeatedBytes.drop 8)
-  let at8 := tokenLook ⟨.colon, [58], 8⟩ (repeatedBytes.drop 9)
-  let at9 := tokenLook ⟨.openBrace, [123], 9⟩ (repeatedBytes.drop 10)
-  let at26 := tokenLook ⟨.comma, [44], 26⟩ (repeatedBytes.drop 27)
-  let at27 := tokenLook ⟨.str, (literal "\"page\""), 27⟩ (repeatedBytes.drop 33)
-  let at33 := tokenLook ⟨.colon, [58], 33⟩ (repeatedBytes.drop 34)
-  let at34 := tokenLook ⟨.openBrace, [123], 34⟩ (repeatedBytes.drop 35)
-  let at71 := tokenLook ⟨.closeBrace, [125], 71⟩ []
-  let at72 := tokenLook ⟨.eof, [], 72⟩ [] (some .eof)
-  have members27 := coreLastMember 70 1 [(literal "scope", J.obj [(literal "projectId", J.str (literal "P"))])] true
-    at27 at33 at34 at71 (literal "page") (J.obj [(literal "pageSize", J.integer 1000), (literal "nextPageToken", J.str (literal "P"))]) ⟨1, 2, [namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]⟩
-    rfl (nextLiteralKey "page" wrJNamePage 27 (repeatedBytes.drop 34)).2.2 wrJRepeatedStep33 rfl wrJRepeatedStep34 wrJRepeatedCore34 rfl (by decide)
-  have members1 := coreMoreMembers 71 1 [] [(literal "scope", J.obj [(literal "projectId", J.str (literal "P"))]), (literal "page", J.obj [(literal "pageSize", J.integer 1000), (literal "nextPageToken", J.str (literal "P"))])] false false
-    at1 at8 at9 at26 at27 at71 (literal "scope") (J.obj [(literal "projectId", J.str (literal "P"))])
-    ⟨1, 2, [namedEvent 2 "projectId" 1]⟩ 2 [namedEvent 1 "page" 2, namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]
-    rfl (nextLiteralKey "scope" wrJNameScope 1 (repeatedBytes.drop 9)).2.2 wrJRepeatedStep8 rfl wrJRepeatedStep9 wrJRepeatedCore9
-    rfl (by decide) wrJRepeatedStep27 members27
-  exact coreObject 72 0 0 (repeatedBytes.drop 1) at1 at71 at72
-    [(literal "scope", J.obj [(literal "projectId", J.str (literal "P"))]), (literal "page", J.obj [(literal "pageSize", J.integer 1000), (literal "nextPageToken", J.str (literal "P"))])] 2 [namedEvent 1 "scope" 1, namedEvent 2 "projectId" 1, namedEvent 1 "page" 2, namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]
-    (by decide) wrJRepeatedStep1 members1 rfl wrJRepeatedStep72
-
-private theorem wrJRepeatedHead :
-    repeatedBytes.head? = some 123 := rfl
-
-private theorem wrJRepeatedLength :
-    repeatedBytes.length = 72 := rfl
-
-private theorem wrJRepeatedCanonical :
-    CanonicalUtf8 repeatedBytes := asciiCanonical repeatedBytes rfl
-
-private theorem wrJRepeatedBound :
-    repeatedBytes.length ≤ 65536 := by
-  rw [wrJRepeatedLength] <;> decide
-
-private theorem repeatedPasses :
-    let b := repeatedBytes
-    let walk := ⟨6, 2, [namedEvent 1 "scope" 1, namedEvent 2 "projectId" 1,
-      namedEvent 1 "page" 2, namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]⟩
-    let finish : Tok := ⟨.eof, [], 72⟩
-    preflight 65536 b = .success (walk, finish) ∧
-    parseCore b = .success (repeatedObject, ⟨0, walk.peak, walk.events⟩, finish) ∧
-    wireObject 65536 b = .success (repeatedObject) := by
-  exact parseFinishFromWalks repeatedBytes 65536 (tokenLook ⟨.openBrace, [123], 0⟩ (repeatedBytes.drop 1))
-    ⟨6, 2, [namedEvent 1 "scope" 1, namedEvent 2 "projectId" 1, namedEvent 1 "page" 2, namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]⟩
-    ⟨0, 2, [namedEvent 1 "scope" 1, namedEvent 2 "projectId" 1, namedEvent 1 "page" 2, namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]⟩
-    [(literal "scope", J.obj [(literal "projectId", J.str (literal "P"))]), (literal "page", J.obj [(literal "pageSize", J.integer 1000), (literal "nextPageToken", J.str (literal "P"))])]
-    wrJRepeatedHead wrJRepeatedCanonical wrJRepeatedBound wrJRepeatedStep0
-    wrJRepeatedWire0 wrJRepeatedCore0
-
-private theorem wrJRepeatedExpected :
-    expected .tasksList repeatedRequest.tail = repeatedObject := rfl
-
-private theorem wrJRepeatedMeasured :
-    measureTree 3 0 repeatedObject =
-      some (⟨6, 2, [namedEvent 1 "scope" 1, namedEvent 2 "projectId" 1,
-        namedEvent 1 "page" 2, namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]⟩,
-        [[80], [80]]) := rfl
-
-private theorem repeatedTypedResult (t : Ranges) :
-    D (upstream repeatedInputs) (fixtureView .tasksBoth) repeatedSelection repeatedRequest ∧
-    SoundText repeatedInputs ∧
-    varImage (specifiedScalar t) repeatedRequest = some repeatedBytes ∧
-    expected .tasksList repeatedRequest.tail = repeatedObject ∧
-    let events := [namedEvent 1 "scope" 1, namedEvent 2 "projectId" 1,
-      namedEvent 1 "page" 2, namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]
-    let finish : Tok := ⟨.eof, [], 72⟩
-    preflight 65536 repeatedBytes = .success (⟨6, 2, events⟩, finish) ∧
-    parseCore repeatedBytes = .success (repeatedObject, ⟨0, 2, events⟩, finish) ∧
-    wireObject 65536 repeatedBytes = .success repeatedObject ∧
-    measureTree 3 0 repeatedObject = some (⟨6, 2, events⟩, [[80], [80]]) := by
-  exact ⟨repeatedSaved, fixtureSoundText, (repeatedStringPlacement t).1, wrJRepeatedExpected,
-    repeatedPasses.1, repeatedPasses.2.1, repeatedPasses.2.2, wrJRepeatedMeasured⟩
-
-private theorem wrJRepeatedStopTail25 :
-    repeatedBytes.drop 25 = (literal "},\"page\":{\"pageSize\":1000,\"nextPageToken\":\"P\"}}") := rfl
-
-private theorem wrJRepeatedStopTail50 :
-    repeatedBytes.drop 50 = (literal ",\"nextPageToken\":\"P\"}}") := rfl
-
-private theorem wrJRepeatedStopTail51 :
-    repeatedBytes.drop 51 = (literal "\"nextPageToken\":\"P\"}}") := rfl
-
-private theorem wrJRepeatedStopTail70 :
-    repeatedBytes.drop 70 = [125, 125] := rfl
-
-private theorem wrJRepeatedStopTail71 :
-    repeatedBytes.drop 71 = [125] := rfl
-
-private theorem repeatedTokenStops :
-    next ⟨22, repeatedBytes.drop 22⟩ =
-      .success (tokenLook ⟨.str, [34, 80, 34], 22⟩
-        (literal "},\"page\":{\"pageSize\":1000,\"nextPageToken\":\"P\"}}")) ∧
-    next ⟨46, repeatedBytes.drop 46⟩ =
-      .success (tokenLook ⟨.integer, [49, 48, 48, 48], 46⟩
-        (literal ",\"nextPageToken\":\"P\"}}")) ∧
-    next ⟨50, repeatedBytes.drop 50⟩ =
-      .success (tokenLook ⟨.comma, [44], 50⟩ (literal "\"nextPageToken\":\"P\"}}")) ∧
-    next ⟨67, repeatedBytes.drop 67⟩ = .success (tokenLook ⟨.str, [34, 80, 34], 67⟩ [125, 125]) ∧
-    next ⟨70, repeatedBytes.drop 70⟩ = .success (tokenLook ⟨.closeBrace, [125], 70⟩ [125]) ∧
-    next ⟨71, repeatedBytes.drop 71⟩ = .success (tokenLook ⟨.closeBrace, [125], 71⟩ []) ∧
-    next ⟨72, repeatedBytes.drop 72⟩ = .success (tokenLook ⟨.eof, [], 72⟩ [] (some .eof)) := by
-  exact ⟨wrJStopTail 22 _ _ _ _ wrJRepeatedStep22 wrJRepeatedStopTail25,
-    wrJStopTail 46 _ _ _ _ wrJRepeatedStep46 wrJRepeatedStopTail50,
-    wrJStopTail 50 _ _ _ _ wrJRepeatedStep50 wrJRepeatedStopTail51,
-    wrJStopTail 67 _ _ _ _ wrJRepeatedStep67 wrJRepeatedStopTail70,
-    wrJStopTail 70 _ _ _ _ wrJRepeatedStep70 wrJRepeatedStopTail71,
-    wrJRepeatedStep71, wrJRepeatedStep72⟩
-
-private theorem wrJSizeTail45 :
-    (fixtureBytes .tasksSize).drop 45 = [49, 125, 125] := rfl
-
-private theorem wrJSizeTail46 :
-    (fixtureBytes .tasksSize).drop 46 = [125, 125] := rfl
-
-private theorem wrJSizeTail47 :
-    (fixtureBytes .tasksSize).drop 47 = [125] := rfl
-
 private theorem sizeOnlyTokenStops :
     let b := fixtureBytes .tasksSize
     next ⟨45, b.drop 45⟩ = .success (tokenLook ⟨.integer, [49], 45⟩ [125, 125]) ∧
     next ⟨46, b.drop 46⟩ = .success (tokenLook ⟨.closeBrace, [125], 46⟩ [125]) ∧
     next ⟨47, b.drop 47⟩ = .success (tokenLook ⟨.closeBrace, [125], 47⟩ []) := by
-  exact ⟨wrJReadAt 45 _ _ _ wrJSizeTail45
-      (nextPageDecimal 1 (by decide) (by decide) 45 [125, 125] (wrJPageCloseEnd [125])).1,
-    wrJReadAt 46 _ _ _ wrJSizeTail46 (nextBracesAndSeparators 46 [125]).2.1,
-    wrJReadAt 47 _ _ _ wrJSizeTail47 (nextBracesAndSeparators 47 []).2.1⟩
-
-def escapedDuplicateBytes : Bytes := literal "{\"id\":\"A\",\"\\u0069d\":\"B\"}"
-
-private theorem wrJBindSuccess {α β : Type} (value : α) (f : α → Step β) :
-    (Step.success value >>= f) = f value := rfl
-
-private theorem wrJBindRefuse {α β : Type} (site : Site) (offset : Nat) (f : α → Step β) :
-    (Step.refuse site offset >>= f) = Step.refuse site offset := rfl
-
-private theorem wrJWireRefusal (b : Bytes) (l : Look) (s : Site) (a limit : Nat)
-    (nonempty : b.isEmpty = false) (bound : b.length ≤ limit)
-    (utf8 : frozenUtf8Valid b = true) (noBom : bom b = false)
-    (start : next (tokenizerStart b) = .success l)
-    (walk : wireValue (b.length + 1) 0 0 l = .refuse s a) :
-    preflight limit b = .refuse s a := by
-  simp [preflight, nonempty, Nat.not_lt.mpr bound, utf8, noBom, start, walk,
-    wrJBindSuccess, wrJBindRefuse]
-
-private theorem wrJCoreRefusal (b : Bytes) (l : Look) (s : Site) (a : Nat)
-    (start : next (tokenizerStart b) = .success l)
-    (walk : coreValue (b.length + 1) 0 l = .refuse s a) :
-    parseCore b = .refuse s a := by
-  simp [parseCore, start, walk, wrJBindSuccess, wrJBindRefuse]
-
-private theorem wrJWireFinish (b : Bytes) (limit : Nat) (first last : Look) (w : W) (rest : C)
-    (nonempty : b.isEmpty = false) (bound : b.length ≤ limit)
-    (utf8 : frozenUtf8Valid b = true) (noBom : bom b = false)
-    (start : next (tokenizerStart b) = .success first)
-    (walk : wireValue (b.length + 1) 0 0 first = .success (w, rest))
-    (finish : next rest = .success last) :
-    preflight limit b =
-      (if last.error = some .eof ∧ last.token.start = b.length then
-        .success (w, last.token) else .refuse .finish last.token.start) := by
-  simp [preflight, nonempty, Nat.not_lt.mpr bound, utf8, noBom, start, walk, finish, wrJBindSuccess]
-
-private theorem wrJCoreFinish (b : Bytes) (first last : Look) (j : J) (p : P)
-    (start : next (tokenizerStart b) = .success first)
-    (walk : coreValue (b.length + 1) 0 first = .success (j, p, last)) :
-    parseCore b =
-      (if coreAtEnd b last then .success (j, p, last.token) else .refuse .finish last.token.start) := by
-  simp [parseCore, start, walk, wrJBindSuccess]
-
-private theorem wrJObjectRefusal (b : Bytes) (limit : Nat) (w : W) (p : P)
-    (value : Bytes) (last : Tok)
-    (wire : preflight limit b = .success (w, last))
-    (core : parseCore b = .success (.str value, p, last)) :
-    wireObject limit b = .refuse .object last.start := by
-  simp [wireObject, wire, core, wrJBindSuccess]
-
-private theorem wrJStartObject (b : Bytes) (tail : Bytes) (source : b = 123 :: tail) :
-    next (tokenizerStart b) = .success (tokenLook ⟨.openBrace, [123], 0⟩ tail) := by
-  rw [source] <;> exact (nextBracesAndSeparators 0 tail).1
-
-private theorem wrJEscapedDuplicateStart :
-    next (tokenizerStart escapedDuplicateBytes) =
-      .success (tokenLook ⟨.openBrace, [123], 0⟩ (escapedDuplicateBytes.drop 1)) := wrJStartObject escapedDuplicateBytes (escapedDuplicateBytes.drop 1) rfl
-
-private theorem wrJEscapedDuplicateWireWalk :
-    wireValue (escapedDuplicateBytes.length + 1) 0 0 (tokenLook ⟨.openBrace, [123], 0⟩ (escapedDuplicateBytes.drop 1)) = .refuse .duplicate 10 := rfl
-
-private theorem wrJEscapedDuplicateWire :
-    preflight 65536 escapedDuplicateBytes = .refuse .duplicate 10 :=
-  wrJWireRefusal escapedDuplicateBytes _ .duplicate 10 65536 rfl (by decide) rfl rfl
-    wrJEscapedDuplicateStart wrJEscapedDuplicateWireWalk
-
-private theorem wrJEscapedDuplicateCoreWalk :
-    coreValue (escapedDuplicateBytes.length + 1) 0 (tokenLook ⟨.openBrace, [123], 0⟩ (escapedDuplicateBytes.drop 1)) = .refuse .duplicate 23 := rfl
-
-private theorem wrJEscapedDuplicateCore :
-    parseCore escapedDuplicateBytes = .refuse .duplicate 23 :=
-  wrJCoreRefusal escapedDuplicateBytes _ .duplicate 23 wrJEscapedDuplicateStart wrJEscapedDuplicateCoreWalk
-
-private theorem wireDuplicateControl :
-    preflight 65536 escapedDuplicateBytes = .refuse .duplicate 10 := by
-  exact wrJEscapedDuplicateWire
-
-private theorem coreDuplicateControl :
-    parseCore escapedDuplicateBytes = .refuse .duplicate 23 := by
-  exact wrJEscapedDuplicateCore
-
-private theorem wrJDistinctEscapedSuffix0 :
-    (literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 0 =
-      [123] ++ (literal "\"id\"") ++ [58] ++
-        (literal "\"A\"") ++ [44] ++ (literal "\"\\u0069D\"") ++
-        [58] ++ (literal "\"B\"") ++ [125] ++
-        [] := rfl
-
-private theorem wrJDistinctEscapedSuffix1 :
-    (literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 1 =
-      (literal "\"id\"") ++ [58] ++ (literal "\"A\"") ++
-        [44] ++ (literal "\"\\u0069D\"") ++ [58] ++
-        (literal "\"B\"") ++ [125] ++
-        [] :=
-  wrJDropChunk (literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}") [123] _ 0 1
-    wrJDistinctEscapedSuffix0 rfl
-
-private theorem wrJDistinctEscapedSuffix5 :
-    (literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 5 =
-      [58] ++ (literal "\"A\"") ++ [44] ++
-        (literal "\"\\u0069D\"") ++ [58] ++ (literal "\"B\"") ++
-        [125] ++
-        [] :=
-  wrJDropChunk (literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}") (literal "\"id\"") _ 1 5
-    wrJDistinctEscapedSuffix1 rfl
-
-private theorem wrJDistinctEscapedSuffix6 :
-    (literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 6 =
-      (literal "\"A\"") ++ [44] ++ (literal "\"\\u0069D\"") ++
-        [58] ++ (literal "\"B\"") ++ [125] ++
-        [] :=
-  wrJDropChunk (literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}") [58] _ 5 6
-    wrJDistinctEscapedSuffix5 rfl
-
-private theorem wrJDistinctEscapedSuffix9 :
-    (literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 9 =
-      [44] ++ (literal "\"\\u0069D\"") ++ [58] ++
-        (literal "\"B\"") ++ [125] ++
-        [] :=
-  wrJDropChunk (literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}") (literal "\"A\"") _ 6 9
-    wrJDistinctEscapedSuffix6 rfl
-
-private theorem wrJDistinctEscapedSuffix10 :
-    (literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 10 =
-      (literal "\"\\u0069D\"") ++ [58] ++ (literal "\"B\"") ++
-        [125] ++
-        [] :=
-  wrJDropChunk (literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}") [44] _ 9 10
-    wrJDistinctEscapedSuffix9 rfl
-
-private theorem wrJDistinctEscapedSuffix19 :
-    (literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 19 =
-      [58] ++ (literal "\"B\"") ++ [125] ++
-        [] :=
-  wrJDropChunk (literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}") (literal "\"\\u0069D\"") _ 10 19
-    wrJDistinctEscapedSuffix10 rfl
-
-private theorem wrJDistinctEscapedSuffix20 :
-    (literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 20 =
-      (literal "\"B\"") ++ [125] ++
-        [] :=
-  wrJDropChunk (literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}") [58] _ 19 20
-    wrJDistinctEscapedSuffix19 rfl
-
-private theorem wrJDistinctEscapedSuffix23 :
-    (literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 23 =
-      [125] ++
-        [] :=
-  wrJDropChunk (literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}") (literal "\"B\"") _ 20 23
-    wrJDistinctEscapedSuffix20 rfl
-
-private theorem wrJDistinctEscapedSuffix24 :
-    (literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 24 =
-      [] :=
-  wrJDropChunk (literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}") [125] _ 23 24
-    wrJDistinctEscapedSuffix23 rfl
-
-private theorem wrJDistinctEscapedStep0 :
-    next ⟨0, (literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 0⟩ =
-      .success (tokenLook ⟨.openBrace, [123], 0⟩ ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 1)) := by
-  have cursor : (literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 0 = [123] ++ ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 1) := by
-    rw [wrJDistinctEscapedSuffix0, wrJDistinctEscapedSuffix1] <;> rfl
-  exact wrJReadAt 0 _ _ _ cursor
-    ((nextBracesAndSeparators 0 ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 1)).1)
-
-private theorem wrJDistinctEscapedStep1 :
-    next ⟨1, (literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 1⟩ =
-      .success (tokenLook ⟨.str, (literal "\"id\""), 1⟩ ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 5)) := by
-  have cursor : (literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 1 = (literal "\"id\"") ++ (58 :: ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 6)) := by
-    rw [wrJDistinctEscapedSuffix1, wrJDistinctEscapedSuffix6] <;> rfl
-  exact wrJReadAt 1 _ _ _ cursor
-    ((nextLiteralKey "id" wrJNameId 1 ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 6)).1)
-
-private theorem wrJDistinctEscapedStep5 :
-    next ⟨5, (literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 5⟩ =
-      .success (tokenLook ⟨.colon, [58], 5⟩ ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 6)) := by
-  have cursor : (literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 5 = [58] ++ ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 6) := by
-    rw [wrJDistinctEscapedSuffix5, wrJDistinctEscapedSuffix6] <;> rfl
-  exact wrJReadAt 5 _ _ _ cursor
-    ((nextBracesAndSeparators 5 ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 6)).2.2.1)
-
-private theorem wrJDistinctEscapedScan6 :
-    scanQ ((literal "\"A\"") ++ (literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 9) =
-      some ((literal "\"A\""), (literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 9) := rfl
-
-private theorem wrJDistinctEscapedWell6 :
-    wireString (literal "\"A\"") = true := rfl
-
-private theorem wrJDistinctEscapedRead6 :
-    coreRead (literal "\"A\"") = some (literal "A") := rfl
-
-private theorem wrJDistinctEscapedStep6 :
-    next ⟨6, (literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 6⟩ =
-      .success (tokenLook ⟨.str, (literal "\"A\""), 6⟩ ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 9)) := by
-  have cursor : (literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 6 = (literal "\"A\"") ++ ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 9) := by
-    rw [wrJDistinctEscapedSuffix6, wrJDistinctEscapedSuffix9] <;> rfl
-  exact wrJReadAt 6 _ _ _ cursor
-    (wrJNextQuote 6 ((literal "\"A\"").drop 1) ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 9) wrJDistinctEscapedScan6)
-
-private theorem wrJDistinctEscapedStep9 :
-    next ⟨9, (literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 9⟩ =
-      .success (tokenLook ⟨.comma, [44], 9⟩ ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 10)) := by
-  have cursor : (literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 9 = [44] ++ ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 10) := by
-    rw [wrJDistinctEscapedSuffix9, wrJDistinctEscapedSuffix10] <;> rfl
-  exact wrJReadAt 9 _ _ _ cursor
-    ((nextBracesAndSeparators 9 ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 10)).2.2.2)
-
-private theorem wrJDistinctEscapedScan10 :
-    scanQ ((literal "\"\\u0069D\"") ++ (literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 19) =
-      some ((literal "\"\\u0069D\""), (literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 19) := rfl
-
-private theorem wrJDistinctEscapedWell10 :
-    wireString (literal "\"\\u0069D\"") = true := rfl
-
-private theorem wrJDistinctEscapedRead10 :
-    coreRead (literal "\"\\u0069D\"") = some (literal "iD") := rfl
-
-private theorem wrJDistinctEscapedStep10 :
-    next ⟨10, (literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 10⟩ =
-      .success (tokenLook ⟨.str, (literal "\"\\u0069D\""), 10⟩ ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 19)) := by
-  have cursor : (literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 10 = (literal "\"\\u0069D\"") ++ ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 19) := by
-    rw [wrJDistinctEscapedSuffix10, wrJDistinctEscapedSuffix19] <;> rfl
-  exact wrJReadAt 10 _ _ _ cursor
-    (wrJNextQuote 10 ((literal "\"\\u0069D\"").drop 1) ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 19) wrJDistinctEscapedScan10)
-
-private theorem wrJDistinctEscapedStep19 :
-    next ⟨19, (literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 19⟩ =
-      .success (tokenLook ⟨.colon, [58], 19⟩ ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 20)) := by
-  have cursor : (literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 19 = [58] ++ ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 20) := by
-    rw [wrJDistinctEscapedSuffix19, wrJDistinctEscapedSuffix20] <;> rfl
-  exact wrJReadAt 19 _ _ _ cursor
-    ((nextBracesAndSeparators 19 ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 20)).2.2.1)
-
-private theorem wrJDistinctEscapedScan20 :
-    scanQ ((literal "\"B\"") ++ (literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 23) =
-      some ((literal "\"B\""), (literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 23) := rfl
-
-private theorem wrJDistinctEscapedWell20 :
-    wireString (literal "\"B\"") = true := rfl
-
-private theorem wrJDistinctEscapedRead20 :
-    coreRead (literal "\"B\"") = some (literal "B") := rfl
-
-private theorem wrJDistinctEscapedStep20 :
-    next ⟨20, (literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 20⟩ =
-      .success (tokenLook ⟨.str, (literal "\"B\""), 20⟩ ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 23)) := by
-  have cursor : (literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 20 = (literal "\"B\"") ++ ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 23) := by
-    rw [wrJDistinctEscapedSuffix20, wrJDistinctEscapedSuffix23] <;> rfl
-  exact wrJReadAt 20 _ _ _ cursor
-    (wrJNextQuote 20 ((literal "\"B\"").drop 1) ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 23) wrJDistinctEscapedScan20)
-
-private theorem wrJDistinctEscapedStep23 :
-    next ⟨23, (literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 23⟩ =
-      .success (tokenLook ⟨.closeBrace, [125], 23⟩ []) := by
-  have cursor : (literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 23 = [125] ++ ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 24) := by
-    rw [wrJDistinctEscapedSuffix23, wrJDistinctEscapedSuffix24] <;> rfl
-  exact wrJReadAt 23 _ _ _ cursor
-    ((nextBracesAndSeparators 23 ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 24)).2.1)
-
-private theorem wrJDistinctEscapedStep24 :
-    next ⟨24, (literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 24⟩ =
-      .success (tokenLook ⟨.eof, [], 24⟩ [] (some .eof)) := by
-  exact wrJReadAt 24 _ _ _ wrJDistinctEscapedSuffix24
-    ((nextEnd 24 []).1)
-
-private theorem wrJDistinctEscapedAtom6 :
-    wireValue 23 1 1 (tokenLook ⟨.str, (literal "\"A\""), 6⟩ ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 9)) =
-      .success (⟨2, 1, []⟩, ⟨9, ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 9)⟩) ∧
-    coreValue 23 1 (tokenLook ⟨.str, (literal "\"A\""), 6⟩ ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 9)) =
-      .success (J.str (literal "A"), ⟨1, 1, []⟩, tokenLook ⟨.comma, [44], 9⟩ ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 10)) := by
-  exact stringPasses 22 1 1 6 (literal "\"A\"")
-    (literal "A") ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 9) (tokenLook ⟨.comma, [44], 9⟩ ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 10))
-    (by decide) wrJDistinctEscapedWell6 wrJDistinctEscapedRead6 wrJDistinctEscapedStep9
-
-private theorem wrJDistinctEscapedAtom20 :
-    wireValue 22 1 2 (tokenLook ⟨.str, (literal "\"B\""), 20⟩ ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 23)) =
-      .success (⟨3, 1, []⟩, ⟨23, ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 23)⟩) ∧
-    coreValue 22 1 (tokenLook ⟨.str, (literal "\"B\""), 20⟩ ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 23)) =
-      .success (J.str (literal "B"), ⟨1, 1, []⟩, tokenLook ⟨.closeBrace, [125], 23⟩ []) := by
-  exact stringPasses 21 1 2 20 (literal "\"B\"")
-    (literal "B") ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 23) (tokenLook ⟨.closeBrace, [125], 23⟩ [])
-    (by decide) wrJDistinctEscapedWell20 wrJDistinctEscapedRead20 wrJDistinctEscapedStep23
-
-private theorem wrJDistinctEscapedWire0 :
-    wireValue 25 0 0 (tokenLook ⟨.openBrace, [123], 0⟩ ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 1)) =
-      .success (⟨3, 1, [namedEvent 1 "id" 1, namedEvent 1 "iD" 2]⟩, ⟨24, []⟩) := by
-  let at1 := tokenLook ⟨.str, (literal "\"id\""), 1⟩ ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 5)
-  let at5 := tokenLook ⟨.colon, [58], 5⟩ ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 6)
-  let at6 := tokenLook ⟨.str, (literal "\"A\""), 6⟩ ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 9)
-  let at9 := tokenLook ⟨.comma, [44], 9⟩ ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 10)
-  let at10 := tokenLook ⟨.str, (literal "\"\\u0069D\""), 10⟩ ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 19)
-  let at19 := tokenLook ⟨.colon, [58], 19⟩ ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 20)
-  let at20 := tokenLook ⟨.str, (literal "\"B\""), 20⟩ ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 23)
-  let at23 := tokenLook ⟨.closeBrace, [125], 23⟩ []
-  have key10 : wireKey at10 [literal "id"] = .success (literal "iD") := by
-    exact wireKeyAccepted 10 (literal "\"\\u0069D\"") (literal "iD") ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 19) [literal "id"]
-      wrJDistinctEscapedWell10 (by decide) (by decide) wrJDistinctEscapedRead10
-      (asciiCanonical (literal "iD") rfl) (by decide)
-  have members10 := wireLastMember 22 1 2 [literal "id"]
-    at10 at19 at20 at23 (literal "iD") ⟨3, 1, []⟩ ⟨23, ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 23)⟩
-    key10 wrJDistinctEscapedStep19 rfl wrJDistinctEscapedStep20 wrJDistinctEscapedAtom20.1 wrJDistinctEscapedStep23 rfl
-  have key1 : wireKey at1 [] = .success (literal "id") := by
-    exact wrJLiteralWireKey "id" wrJNameId 1 ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 6) []
-      (by decide) (by decide)
-  have members1 := wireMoreMembers 23 1 1 []
-    at1 at5 at6 at9 at10 (literal "id") ⟨2, 1, []⟩
-    ⟨3, 1, [namedEvent 1 "iD" 2]⟩ ⟨9, ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 9)⟩ ⟨24, []⟩
-    key1 wrJDistinctEscapedStep5 rfl wrJDistinctEscapedStep6 wrJDistinctEscapedAtom6.1
-    wrJDistinctEscapedStep9 rfl wrJDistinctEscapedStep10 members10
-  exact wireNonemptyObject 24 0 0 0 ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 1) at1
-    ⟨3, 1, [namedEvent 1 "id" 1, namedEvent 1 "iD" 2]⟩ ⟨24, []⟩ (by decide) (by decide) wrJDistinctEscapedStep1
-    (show K.str ≠ K.closeBrace by decide) members1
-
-private theorem wrJDistinctEscapedCore0 :
-    coreValue 25 0 (tokenLook ⟨.openBrace, [123], 0⟩ ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 1)) =
-      .success (J.obj [(literal "id", J.str (literal "A")), (literal "iD", J.str (literal "B"))], ⟨0, 1, [namedEvent 1 "id" 1, namedEvent 1 "iD" 2]⟩,
-        tokenLook ⟨.eof, [], 24⟩ [] (some .eof)) := by
-  let at1 := tokenLook ⟨.str, (literal "\"id\""), 1⟩ ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 5)
-  let at5 := tokenLook ⟨.colon, [58], 5⟩ ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 6)
-  let at6 := tokenLook ⟨.str, (literal "\"A\""), 6⟩ ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 9)
-  let at9 := tokenLook ⟨.comma, [44], 9⟩ ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 10)
-  let at10 := tokenLook ⟨.str, (literal "\"\\u0069D\""), 10⟩ ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 19)
-  let at19 := tokenLook ⟨.colon, [58], 19⟩ ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 20)
-  let at20 := tokenLook ⟨.str, (literal "\"B\""), 20⟩ ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 23)
-  let at23 := tokenLook ⟨.closeBrace, [125], 23⟩ []
-  let at24 := tokenLook ⟨.eof, [], 24⟩ [] (some .eof)
-  have members10 := coreLastMember 22 1 [(literal "id", J.str (literal "A"))] true
-    at10 at19 at20 at23 (literal "iD") (J.str (literal "B")) ⟨1, 1, []⟩
-    rfl wrJDistinctEscapedRead10 wrJDistinctEscapedStep19 rfl wrJDistinctEscapedStep20 wrJDistinctEscapedAtom20.2 rfl (by decide)
-  have members1 := coreMoreMembers 23 1 [] [(literal "id", J.str (literal "A")), (literal "iD", J.str (literal "B"))] false false
-    at1 at5 at6 at9 at10 at23 (literal "id") (J.str (literal "A"))
-    ⟨1, 1, []⟩ 1 [namedEvent 1 "iD" 2]
-    rfl (nextLiteralKey "id" wrJNameId 1 ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 6)).2.2 wrJDistinctEscapedStep5 rfl wrJDistinctEscapedStep6 wrJDistinctEscapedAtom6.2
-    rfl (by decide) wrJDistinctEscapedStep10 members10
-  exact coreObject 24 0 0 ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 1) at1 at23 at24
-    [(literal "id", J.str (literal "A")), (literal "iD", J.str (literal "B"))] 1 [namedEvent 1 "id" 1, namedEvent 1 "iD" 2]
-    (by decide) wrJDistinctEscapedStep1 members1 rfl wrJDistinctEscapedStep24
-
-private theorem wrJDistinctEscapedHead :
-    (literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").head? = some 123 := rfl
-
-private theorem wrJDistinctEscapedLength :
-    (literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").length = 24 := rfl
-
-private theorem wrJDistinctEscapedCanonical :
-    CanonicalUtf8 (literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}") := asciiCanonical (literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}") rfl
-
-private theorem wrJDistinctEscapedBound :
-    (literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").length ≤ 65536 := by
-  rw [wrJDistinctEscapedLength] <;> decide
-
-private theorem wrJDistinctEscapedPasses :
-    preflight 65536 (literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}") = .success (⟨3, 1, [namedEvent 1 "id" 1, namedEvent 1 "iD" 2]⟩, ⟨.eof, [], 24⟩) ∧
-    parseCore (literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}") = .success (J.obj [(literal "id", J.str (literal "A")), (literal "iD", J.str (literal "B"))], ⟨0, 1, [namedEvent 1 "id" 1, namedEvent 1 "iD" 2]⟩, ⟨.eof, [], 24⟩) ∧
-    wireObject 65536 (literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}") = .success (J.obj [(literal "id", J.str (literal "A")), (literal "iD", J.str (literal "B"))]) := by
-  exact parseFinishFromWalks (literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}") 65536 (tokenLook ⟨.openBrace, [123], 0⟩ ((literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}").drop 1))
-    ⟨3, 1, [namedEvent 1 "id" 1, namedEvent 1 "iD" 2]⟩
-    ⟨0, 1, [namedEvent 1 "id" 1, namedEvent 1 "iD" 2]⟩
-    [(literal "id", J.str (literal "A")), (literal "iD", J.str (literal "B"))]
-    wrJDistinctEscapedHead wrJDistinctEscapedCanonical wrJDistinctEscapedBound wrJDistinctEscapedStep0
-    wrJDistinctEscapedWire0 wrJDistinctEscapedCore0
-
-private theorem distinctEscapedKeyControl :
-    let b := literal "{\"id\":\"A\",\"\\u0069D\":\"B\"}"
-    let entries : List (Bytes × J) := [(literal "id", .str [65]), (literal "iD", .str [66])]
-    let events := [namedEvent 1 "id" 1, namedEvent 1 "iD" 2]
-    preflight 65536 b = .success (⟨3, 1, events⟩, ⟨.eof, [], 24⟩) ∧
-    parseCore b = .success (.obj entries, ⟨0, 1, events⟩, ⟨.eof, [], 24⟩) := by
-  exact ⟨wrJDistinctEscapedPasses.1, wrJDistinctEscapedPasses.2.1⟩
-
-private theorem wrJLocalKeySuffix0 :
-    (literal "{\"id\":{\"id\":\"A\"}}").drop 0 =
-      [123] ++ (literal "\"id\"") ++ [58] ++
-        [123] ++ (literal "\"id\"") ++ [58] ++
-        (literal "\"A\"") ++ [125] ++ [125] ++
-        [] := rfl
-
-private theorem wrJLocalKeySuffix1 :
-    (literal "{\"id\":{\"id\":\"A\"}}").drop 1 =
-      (literal "\"id\"") ++ [58] ++ [123] ++
-        (literal "\"id\"") ++ [58] ++ (literal "\"A\"") ++
-        [125] ++ [125] ++
-        [] :=
-  wrJDropChunk (literal "{\"id\":{\"id\":\"A\"}}") [123] _ 0 1
-    wrJLocalKeySuffix0 rfl
-
-private theorem wrJLocalKeySuffix5 :
-    (literal "{\"id\":{\"id\":\"A\"}}").drop 5 =
-      [58] ++ [123] ++ (literal "\"id\"") ++
-        [58] ++ (literal "\"A\"") ++ [125] ++
-        [125] ++
-        [] :=
-  wrJDropChunk (literal "{\"id\":{\"id\":\"A\"}}") (literal "\"id\"") _ 1 5
-    wrJLocalKeySuffix1 rfl
-
-private theorem wrJLocalKeySuffix6 :
-    (literal "{\"id\":{\"id\":\"A\"}}").drop 6 =
-      [123] ++ (literal "\"id\"") ++ [58] ++
-        (literal "\"A\"") ++ [125] ++ [125] ++
-        [] :=
-  wrJDropChunk (literal "{\"id\":{\"id\":\"A\"}}") [58] _ 5 6
-    wrJLocalKeySuffix5 rfl
-
-private theorem wrJLocalKeySuffix7 :
-    (literal "{\"id\":{\"id\":\"A\"}}").drop 7 =
-      (literal "\"id\"") ++ [58] ++ (literal "\"A\"") ++
-        [125] ++ [125] ++
-        [] :=
-  wrJDropChunk (literal "{\"id\":{\"id\":\"A\"}}") [123] _ 6 7
-    wrJLocalKeySuffix6 rfl
-
-private theorem wrJLocalKeySuffix11 :
-    (literal "{\"id\":{\"id\":\"A\"}}").drop 11 =
-      [58] ++ (literal "\"A\"") ++ [125] ++
-        [125] ++
-        [] :=
-  wrJDropChunk (literal "{\"id\":{\"id\":\"A\"}}") (literal "\"id\"") _ 7 11
-    wrJLocalKeySuffix7 rfl
-
-private theorem wrJLocalKeySuffix12 :
-    (literal "{\"id\":{\"id\":\"A\"}}").drop 12 =
-      (literal "\"A\"") ++ [125] ++ [125] ++
-        [] :=
-  wrJDropChunk (literal "{\"id\":{\"id\":\"A\"}}") [58] _ 11 12
-    wrJLocalKeySuffix11 rfl
-
-private theorem wrJLocalKeySuffix15 :
-    (literal "{\"id\":{\"id\":\"A\"}}").drop 15 =
-      [125] ++ [125] ++
-        [] :=
-  wrJDropChunk (literal "{\"id\":{\"id\":\"A\"}}") (literal "\"A\"") _ 12 15
-    wrJLocalKeySuffix12 rfl
-
-private theorem wrJLocalKeySuffix16 :
-    (literal "{\"id\":{\"id\":\"A\"}}").drop 16 =
-      [125] ++
-        [] :=
-  wrJDropChunk (literal "{\"id\":{\"id\":\"A\"}}") [125] _ 15 16
-    wrJLocalKeySuffix15 rfl
-
-private theorem wrJLocalKeySuffix17 :
-    (literal "{\"id\":{\"id\":\"A\"}}").drop 17 =
-      [] :=
-  wrJDropChunk (literal "{\"id\":{\"id\":\"A\"}}") [125] _ 16 17
-    wrJLocalKeySuffix16 rfl
-
-private theorem wrJLocalKeyStep0 :
-    next ⟨0, (literal "{\"id\":{\"id\":\"A\"}}").drop 0⟩ =
-      .success (tokenLook ⟨.openBrace, [123], 0⟩ ((literal "{\"id\":{\"id\":\"A\"}}").drop 1)) := by
-  have cursor : (literal "{\"id\":{\"id\":\"A\"}}").drop 0 = [123] ++ ((literal "{\"id\":{\"id\":\"A\"}}").drop 1) := by
-    rw [wrJLocalKeySuffix0, wrJLocalKeySuffix1] <;> rfl
-  exact wrJReadAt 0 _ _ _ cursor
-    ((nextBracesAndSeparators 0 ((literal "{\"id\":{\"id\":\"A\"}}").drop 1)).1)
-
-private theorem wrJLocalKeyStep1 :
-    next ⟨1, (literal "{\"id\":{\"id\":\"A\"}}").drop 1⟩ =
-      .success (tokenLook ⟨.str, (literal "\"id\""), 1⟩ ((literal "{\"id\":{\"id\":\"A\"}}").drop 5)) := by
-  have cursor : (literal "{\"id\":{\"id\":\"A\"}}").drop 1 = (literal "\"id\"") ++ (58 :: ((literal "{\"id\":{\"id\":\"A\"}}").drop 6)) := by
-    rw [wrJLocalKeySuffix1, wrJLocalKeySuffix6] <;> rfl
-  exact wrJReadAt 1 _ _ _ cursor
-    ((nextLiteralKey "id" wrJNameId 1 ((literal "{\"id\":{\"id\":\"A\"}}").drop 6)).1)
-
-private theorem wrJLocalKeyStep5 :
-    next ⟨5, (literal "{\"id\":{\"id\":\"A\"}}").drop 5⟩ =
-      .success (tokenLook ⟨.colon, [58], 5⟩ ((literal "{\"id\":{\"id\":\"A\"}}").drop 6)) := by
-  have cursor : (literal "{\"id\":{\"id\":\"A\"}}").drop 5 = [58] ++ ((literal "{\"id\":{\"id\":\"A\"}}").drop 6) := by
-    rw [wrJLocalKeySuffix5, wrJLocalKeySuffix6] <;> rfl
-  exact wrJReadAt 5 _ _ _ cursor
-    ((nextBracesAndSeparators 5 ((literal "{\"id\":{\"id\":\"A\"}}").drop 6)).2.2.1)
-
-private theorem wrJLocalKeyStep6 :
-    next ⟨6, (literal "{\"id\":{\"id\":\"A\"}}").drop 6⟩ =
-      .success (tokenLook ⟨.openBrace, [123], 6⟩ ((literal "{\"id\":{\"id\":\"A\"}}").drop 7)) := by
-  have cursor : (literal "{\"id\":{\"id\":\"A\"}}").drop 6 = [123] ++ ((literal "{\"id\":{\"id\":\"A\"}}").drop 7) := by
-    rw [wrJLocalKeySuffix6, wrJLocalKeySuffix7] <;> rfl
-  exact wrJReadAt 6 _ _ _ cursor
-    ((nextBracesAndSeparators 6 ((literal "{\"id\":{\"id\":\"A\"}}").drop 7)).1)
-
-private theorem wrJLocalKeyStep7 :
-    next ⟨7, (literal "{\"id\":{\"id\":\"A\"}}").drop 7⟩ =
-      .success (tokenLook ⟨.str, (literal "\"id\""), 7⟩ ((literal "{\"id\":{\"id\":\"A\"}}").drop 11)) := by
-  have cursor : (literal "{\"id\":{\"id\":\"A\"}}").drop 7 = (literal "\"id\"") ++ (58 :: ((literal "{\"id\":{\"id\":\"A\"}}").drop 12)) := by
-    rw [wrJLocalKeySuffix7, wrJLocalKeySuffix12] <;> rfl
-  exact wrJReadAt 7 _ _ _ cursor
-    ((nextLiteralKey "id" wrJNameId 7 ((literal "{\"id\":{\"id\":\"A\"}}").drop 12)).1)
-
-private theorem wrJLocalKeyStep11 :
-    next ⟨11, (literal "{\"id\":{\"id\":\"A\"}}").drop 11⟩ =
-      .success (tokenLook ⟨.colon, [58], 11⟩ ((literal "{\"id\":{\"id\":\"A\"}}").drop 12)) := by
-  have cursor : (literal "{\"id\":{\"id\":\"A\"}}").drop 11 = [58] ++ ((literal "{\"id\":{\"id\":\"A\"}}").drop 12) := by
-    rw [wrJLocalKeySuffix11, wrJLocalKeySuffix12] <;> rfl
-  exact wrJReadAt 11 _ _ _ cursor
-    ((nextBracesAndSeparators 11 ((literal "{\"id\":{\"id\":\"A\"}}").drop 12)).2.2.1)
-
-private theorem wrJLocalKeyScan12 :
-    scanQ ((literal "\"A\"") ++ (literal "{\"id\":{\"id\":\"A\"}}").drop 15) =
-      some ((literal "\"A\""), (literal "{\"id\":{\"id\":\"A\"}}").drop 15) := rfl
-
-private theorem wrJLocalKeyWell12 :
-    wireString (literal "\"A\"") = true := rfl
-
-private theorem wrJLocalKeyRead12 :
-    coreRead (literal "\"A\"") = some (literal "A") := rfl
-
-private theorem wrJLocalKeyStep12 :
-    next ⟨12, (literal "{\"id\":{\"id\":\"A\"}}").drop 12⟩ =
-      .success (tokenLook ⟨.str, (literal "\"A\""), 12⟩ ((literal "{\"id\":{\"id\":\"A\"}}").drop 15)) := by
-  have cursor : (literal "{\"id\":{\"id\":\"A\"}}").drop 12 = (literal "\"A\"") ++ ((literal "{\"id\":{\"id\":\"A\"}}").drop 15) := by
-    rw [wrJLocalKeySuffix12, wrJLocalKeySuffix15] <;> rfl
-  exact wrJReadAt 12 _ _ _ cursor
-    (wrJNextQuote 12 ((literal "\"A\"").drop 1) ((literal "{\"id\":{\"id\":\"A\"}}").drop 15) wrJLocalKeyScan12)
-
-private theorem wrJLocalKeyStep15 :
-    next ⟨15, (literal "{\"id\":{\"id\":\"A\"}}").drop 15⟩ =
-      .success (tokenLook ⟨.closeBrace, [125], 15⟩ ((literal "{\"id\":{\"id\":\"A\"}}").drop 16)) := by
-  have cursor : (literal "{\"id\":{\"id\":\"A\"}}").drop 15 = [125] ++ ((literal "{\"id\":{\"id\":\"A\"}}").drop 16) := by
-    rw [wrJLocalKeySuffix15, wrJLocalKeySuffix16] <;> rfl
-  exact wrJReadAt 15 _ _ _ cursor
-    ((nextBracesAndSeparators 15 ((literal "{\"id\":{\"id\":\"A\"}}").drop 16)).2.1)
-
-private theorem wrJLocalKeyStep16 :
-    next ⟨16, (literal "{\"id\":{\"id\":\"A\"}}").drop 16⟩ =
-      .success (tokenLook ⟨.closeBrace, [125], 16⟩ []) := by
-  have cursor : (literal "{\"id\":{\"id\":\"A\"}}").drop 16 = [125] ++ ((literal "{\"id\":{\"id\":\"A\"}}").drop 17) := by
-    rw [wrJLocalKeySuffix16, wrJLocalKeySuffix17] <;> rfl
-  exact wrJReadAt 16 _ _ _ cursor
-    ((nextBracesAndSeparators 16 ((literal "{\"id\":{\"id\":\"A\"}}").drop 17)).2.1)
-
-private theorem wrJLocalKeyStep17 :
-    next ⟨17, (literal "{\"id\":{\"id\":\"A\"}}").drop 17⟩ =
-      .success (tokenLook ⟨.eof, [], 17⟩ [] (some .eof)) := by
-  exact wrJReadAt 17 _ _ _ wrJLocalKeySuffix17
-    ((nextEnd 17 []).1)
-
-private theorem wrJLocalKeyAtom12 :
-    wireValue 14 2 2 (tokenLook ⟨.str, (literal "\"A\""), 12⟩ ((literal "{\"id\":{\"id\":\"A\"}}").drop 15)) =
-      .success (⟨3, 2, []⟩, ⟨15, ((literal "{\"id\":{\"id\":\"A\"}}").drop 15)⟩) ∧
-    coreValue 14 2 (tokenLook ⟨.str, (literal "\"A\""), 12⟩ ((literal "{\"id\":{\"id\":\"A\"}}").drop 15)) =
-      .success (J.str (literal "A"), ⟨2, 2, []⟩, tokenLook ⟨.closeBrace, [125], 15⟩ ((literal "{\"id\":{\"id\":\"A\"}}").drop 16)) := by
-  exact stringPasses 13 2 2 12 (literal "\"A\"")
-    (literal "A") ((literal "{\"id\":{\"id\":\"A\"}}").drop 15) (tokenLook ⟨.closeBrace, [125], 15⟩ ((literal "{\"id\":{\"id\":\"A\"}}").drop 16))
-    (by decide) wrJLocalKeyWell12 wrJLocalKeyRead12 wrJLocalKeyStep15
-
-private theorem wrJLocalKeyWire6 :
-    wireValue 16 1 1 (tokenLook ⟨.openBrace, [123], 6⟩ ((literal "{\"id\":{\"id\":\"A\"}}").drop 7)) =
-      .success (⟨3, 2, [namedEvent 2 "id" 1]⟩, ⟨16, ((literal "{\"id\":{\"id\":\"A\"}}").drop 16)⟩) := by
-  let at7 := tokenLook ⟨.str, (literal "\"id\""), 7⟩ ((literal "{\"id\":{\"id\":\"A\"}}").drop 11)
-  let at11 := tokenLook ⟨.colon, [58], 11⟩ ((literal "{\"id\":{\"id\":\"A\"}}").drop 12)
-  let at12 := tokenLook ⟨.str, (literal "\"A\""), 12⟩ ((literal "{\"id\":{\"id\":\"A\"}}").drop 15)
-  let at15 := tokenLook ⟨.closeBrace, [125], 15⟩ ((literal "{\"id\":{\"id\":\"A\"}}").drop 16)
-  have key7 : wireKey at7 [] = .success (literal "id") := by
-    exact wrJLiteralWireKey "id" wrJNameId 7 ((literal "{\"id\":{\"id\":\"A\"}}").drop 12) []
-      (by decide) (by decide)
-  have members7 := wireLastMember 14 2 2 []
-    at7 at11 at12 at15 (literal "id") ⟨3, 2, []⟩ ⟨15, ((literal "{\"id\":{\"id\":\"A\"}}").drop 15)⟩
-    key7 wrJLocalKeyStep11 rfl wrJLocalKeyStep12 wrJLocalKeyAtom12.1 wrJLocalKeyStep15 rfl
-  exact wireNonemptyObject 15 1 1 6 ((literal "{\"id\":{\"id\":\"A\"}}").drop 7) at7
-    ⟨3, 2, [namedEvent 2 "id" 1]⟩ ⟨16, ((literal "{\"id\":{\"id\":\"A\"}}").drop 16)⟩ (by decide) (by decide) wrJLocalKeyStep7
-    (show K.str ≠ K.closeBrace by decide) members7
-
-private theorem wrJLocalKeyCore6 :
-    coreValue 16 1 (tokenLook ⟨.openBrace, [123], 6⟩ ((literal "{\"id\":{\"id\":\"A\"}}").drop 7)) =
-      .success (J.obj [(literal "id", J.str (literal "A"))], ⟨1, 2, [namedEvent 2 "id" 1]⟩,
-        tokenLook ⟨.closeBrace, [125], 16⟩ []) := by
-  let at7 := tokenLook ⟨.str, (literal "\"id\""), 7⟩ ((literal "{\"id\":{\"id\":\"A\"}}").drop 11)
-  let at11 := tokenLook ⟨.colon, [58], 11⟩ ((literal "{\"id\":{\"id\":\"A\"}}").drop 12)
-  let at12 := tokenLook ⟨.str, (literal "\"A\""), 12⟩ ((literal "{\"id\":{\"id\":\"A\"}}").drop 15)
-  let at15 := tokenLook ⟨.closeBrace, [125], 15⟩ ((literal "{\"id\":{\"id\":\"A\"}}").drop 16)
-  let at16 := tokenLook ⟨.closeBrace, [125], 16⟩ []
-  have members7 := coreLastMember 14 2 [] false
-    at7 at11 at12 at15 (literal "id") (J.str (literal "A")) ⟨2, 2, []⟩
-    rfl (nextLiteralKey "id" wrJNameId 7 ((literal "{\"id\":{\"id\":\"A\"}}").drop 12)).2.2 wrJLocalKeyStep11 rfl wrJLocalKeyStep12 wrJLocalKeyAtom12.2 rfl (by decide)
-  exact coreObject 15 1 6 ((literal "{\"id\":{\"id\":\"A\"}}").drop 7) at7 at15 at16
-    [(literal "id", J.str (literal "A"))] 2 [namedEvent 2 "id" 1]
-    (by decide) wrJLocalKeyStep7 members7 rfl wrJLocalKeyStep16
-
-private theorem wrJLocalKeyWire0 :
-    wireValue 18 0 0 (tokenLook ⟨.openBrace, [123], 0⟩ ((literal "{\"id\":{\"id\":\"A\"}}").drop 1)) =
-      .success (⟨3, 2, [namedEvent 1 "id" 1, namedEvent 2 "id" 1]⟩, ⟨17, []⟩) := by
-  let at1 := tokenLook ⟨.str, (literal "\"id\""), 1⟩ ((literal "{\"id\":{\"id\":\"A\"}}").drop 5)
-  let at5 := tokenLook ⟨.colon, [58], 5⟩ ((literal "{\"id\":{\"id\":\"A\"}}").drop 6)
-  let at6 := tokenLook ⟨.openBrace, [123], 6⟩ ((literal "{\"id\":{\"id\":\"A\"}}").drop 7)
-  let at16 := tokenLook ⟨.closeBrace, [125], 16⟩ []
-  have key1 : wireKey at1 [] = .success (literal "id") := by
-    exact wrJLiteralWireKey "id" wrJNameId 1 ((literal "{\"id\":{\"id\":\"A\"}}").drop 6) []
-      (by decide) (by decide)
-  have members1 := wireLastMember 16 1 1 []
-    at1 at5 at6 at16 (literal "id") ⟨3, 2, [namedEvent 2 "id" 1]⟩ ⟨16, ((literal "{\"id\":{\"id\":\"A\"}}").drop 16)⟩
-    key1 wrJLocalKeyStep5 rfl wrJLocalKeyStep6 wrJLocalKeyWire6 wrJLocalKeyStep16 rfl
-  exact wireNonemptyObject 17 0 0 0 ((literal "{\"id\":{\"id\":\"A\"}}").drop 1) at1
-    ⟨3, 2, [namedEvent 1 "id" 1, namedEvent 2 "id" 1]⟩ ⟨17, []⟩ (by decide) (by decide) wrJLocalKeyStep1
-    (show K.str ≠ K.closeBrace by decide) members1
-
-private theorem wrJLocalKeyCore0 :
-    coreValue 18 0 (tokenLook ⟨.openBrace, [123], 0⟩ ((literal "{\"id\":{\"id\":\"A\"}}").drop 1)) =
-      .success (J.obj [(literal "id", J.obj [(literal "id", J.str (literal "A"))])], ⟨0, 2, [namedEvent 1 "id" 1, namedEvent 2 "id" 1]⟩,
-        tokenLook ⟨.eof, [], 17⟩ [] (some .eof)) := by
-  let at1 := tokenLook ⟨.str, (literal "\"id\""), 1⟩ ((literal "{\"id\":{\"id\":\"A\"}}").drop 5)
-  let at5 := tokenLook ⟨.colon, [58], 5⟩ ((literal "{\"id\":{\"id\":\"A\"}}").drop 6)
-  let at6 := tokenLook ⟨.openBrace, [123], 6⟩ ((literal "{\"id\":{\"id\":\"A\"}}").drop 7)
-  let at16 := tokenLook ⟨.closeBrace, [125], 16⟩ []
-  let at17 := tokenLook ⟨.eof, [], 17⟩ [] (some .eof)
-  have members1 := coreLastMember 16 1 [] false
-    at1 at5 at6 at16 (literal "id") (J.obj [(literal "id", J.str (literal "A"))]) ⟨1, 2, [namedEvent 2 "id" 1]⟩
-    rfl (nextLiteralKey "id" wrJNameId 1 ((literal "{\"id\":{\"id\":\"A\"}}").drop 6)).2.2 wrJLocalKeyStep5 rfl wrJLocalKeyStep6 wrJLocalKeyCore6 rfl (by decide)
-  exact coreObject 17 0 0 ((literal "{\"id\":{\"id\":\"A\"}}").drop 1) at1 at16 at17
-    [(literal "id", J.obj [(literal "id", J.str (literal "A"))])] 2 [namedEvent 1 "id" 1, namedEvent 2 "id" 1]
-    (by decide) wrJLocalKeyStep1 members1 rfl wrJLocalKeyStep17
-
-private theorem wrJLocalKeyHead :
-    (literal "{\"id\":{\"id\":\"A\"}}").head? = some 123 := rfl
-
-private theorem wrJLocalKeyLength :
-    (literal "{\"id\":{\"id\":\"A\"}}").length = 17 := rfl
-
-private theorem wrJLocalKeyCanonical :
-    CanonicalUtf8 (literal "{\"id\":{\"id\":\"A\"}}") := asciiCanonical (literal "{\"id\":{\"id\":\"A\"}}") rfl
-
-private theorem wrJLocalKeyBound :
-    (literal "{\"id\":{\"id\":\"A\"}}").length ≤ 65536 := by
-  rw [wrJLocalKeyLength] <;> decide
-
-private theorem wrJLocalKeyPasses :
-    preflight 65536 (literal "{\"id\":{\"id\":\"A\"}}") = .success (⟨3, 2, [namedEvent 1 "id" 1, namedEvent 2 "id" 1]⟩, ⟨.eof, [], 17⟩) ∧
-    parseCore (literal "{\"id\":{\"id\":\"A\"}}") = .success (J.obj [(literal "id", J.obj [(literal "id", J.str (literal "A"))])], ⟨0, 2, [namedEvent 1 "id" 1, namedEvent 2 "id" 1]⟩, ⟨.eof, [], 17⟩) ∧
-    wireObject 65536 (literal "{\"id\":{\"id\":\"A\"}}") = .success (J.obj [(literal "id", J.obj [(literal "id", J.str (literal "A"))])]) := by
-  exact parseFinishFromWalks (literal "{\"id\":{\"id\":\"A\"}}") 65536 (tokenLook ⟨.openBrace, [123], 0⟩ ((literal "{\"id\":{\"id\":\"A\"}}").drop 1))
-    ⟨3, 2, [namedEvent 1 "id" 1, namedEvent 2 "id" 1]⟩
-    ⟨0, 2, [namedEvent 1 "id" 1, namedEvent 2 "id" 1]⟩
-    [(literal "id", J.obj [(literal "id", J.str (literal "A"))])]
-    wrJLocalKeyHead wrJLocalKeyCanonical wrJLocalKeyBound wrJLocalKeyStep0
-    wrJLocalKeyWire0 wrJLocalKeyCore0
-
-private theorem localKeyControl :
-    let b := literal "{\"id\":{\"id\":\"A\"}}"
-    let j := J.obj [(literal "id", .obj [(literal "id", .str [65])])]
-    let events := [namedEvent 1 "id" 1, namedEvent 2 "id" 1]
-    preflight 65536 b = .success (⟨3, 2, events⟩, ⟨.eof, [], 17⟩) ∧
-    parseCore b = .success (j, ⟨0, 2, events⟩, ⟨.eof, [], 17⟩) := by
-  exact ⟨wrJLocalKeyPasses.1, wrJLocalKeyPasses.2.1⟩
-
-private theorem wrJNonAsciiDuplicateStart :
-    next (tokenizerStart ([123, 34, 195, 169] ++ literal "\":\"A\",\"\\u00e9\":\"B\"}")) =
-      .success (tokenLook ⟨.openBrace, [123], 0⟩ (([123, 34, 195, 169] ++ literal "\":\"A\",\"\\u00e9\":\"B\"}").drop 1)) := wrJStartObject ([123, 34, 195, 169] ++ literal "\":\"A\",\"\\u00e9\":\"B\"}") (([123, 34, 195, 169] ++ literal "\":\"A\",\"\\u00e9\":\"B\"}").drop 1) rfl
-
-private theorem wrJNonAsciiDuplicateWireWalk :
-    wireValue (([123, 34, 195, 169] ++ literal "\":\"A\",\"\\u00e9\":\"B\"}").length + 1) 0 0 (tokenLook ⟨.openBrace, [123], 0⟩ (([123, 34, 195, 169] ++ literal "\":\"A\",\"\\u00e9\":\"B\"}").drop 1)) = .refuse .duplicate 10 := rfl
-
-private theorem wrJNonAsciiDuplicateWire :
-    preflight 65536 ([123, 34, 195, 169] ++ literal "\":\"A\",\"\\u00e9\":\"B\"}") = .refuse .duplicate 10 :=
-  wrJWireRefusal ([123, 34, 195, 169] ++ literal "\":\"A\",\"\\u00e9\":\"B\"}") _ .duplicate 10 65536 rfl (by decide) rfl rfl
-    wrJNonAsciiDuplicateStart wrJNonAsciiDuplicateWireWalk
-
-private theorem wrJNonAsciiDuplicateCoreWalk :
-    coreValue (([123, 34, 195, 169] ++ literal "\":\"A\",\"\\u00e9\":\"B\"}").length + 1) 0 (tokenLook ⟨.openBrace, [123], 0⟩ (([123, 34, 195, 169] ++ literal "\":\"A\",\"\\u00e9\":\"B\"}").drop 1)) = .refuse .duplicate 22 := rfl
-
-private theorem wrJNonAsciiDuplicateCore :
-    parseCore ([123, 34, 195, 169] ++ literal "\":\"A\",\"\\u00e9\":\"B\"}") = .refuse .duplicate 22 :=
-  wrJCoreRefusal ([123, 34, 195, 169] ++ literal "\":\"A\",\"\\u00e9\":\"B\"}") _ .duplicate 22 wrJNonAsciiDuplicateStart wrJNonAsciiDuplicateCoreWalk
-
-private theorem nonAsciiDuplicateControl :
-    let b := [123, 34, 195, 169] ++ literal "\":\"A\",\"\\u00e9\":\"B\"}"
-    preflight 65536 b = .refuse .duplicate 10 ∧
-    parseCore b = .refuse .duplicate 22 := by
-  exact ⟨wrJNonAsciiDuplicateWire, wrJNonAsciiDuplicateCore⟩
-
-private theorem wrJTrailingCommaStart :
-    next (tokenizerStart (literal "{\"id\":\"A\",}")) =
-      .success (tokenLook ⟨.openBrace, [123], 0⟩ ((literal "{\"id\":\"A\",}").drop 1)) := wrJStartObject (literal "{\"id\":\"A\",}") ((literal "{\"id\":\"A\",}").drop 1) rfl
-
-private theorem wrJTrailingCommaWireWalk :
-    wireValue ((literal "{\"id\":\"A\",}").length + 1) 0 0 (tokenLook ⟨.openBrace, [123], 0⟩ ((literal "{\"id\":\"A\",}").drop 1)) = .refuse .key 10 := rfl
-
-private theorem wrJTrailingCommaWire :
-    preflight 65536 (literal "{\"id\":\"A\",}") = .refuse .key 10 :=
-  wrJWireRefusal (literal "{\"id\":\"A\",}") _ .key 10 65536 rfl (by decide) rfl rfl
-    wrJTrailingCommaStart wrJTrailingCommaWireWalk
-
-private theorem wrJTrailingCommaCoreWalk :
-    coreValue ((literal "{\"id\":\"A\",}").length + 1) 0 (tokenLook ⟨.openBrace, [123], 0⟩ ((literal "{\"id\":\"A\",}").drop 1)) = .refuse .close 10 := rfl
-
-private theorem wrJTrailingCommaCore :
-    parseCore (literal "{\"id\":\"A\",}") = .refuse .close 10 :=
-  wrJCoreRefusal (literal "{\"id\":\"A\",}") _ .close 10 wrJTrailingCommaStart wrJTrailingCommaCoreWalk
-
-private theorem trailingCommaControl :
-    let b := literal "{\"id\":\"A\",}"
-    preflight 65536 b = .refuse .key 10 ∧ parseCore b = .refuse .close 10 := by
-  exact ⟨wrJTrailingCommaWire, wrJTrailingCommaCore⟩
-
-private theorem wrJMissingColonStart :
-    next (tokenizerStart (literal "{\"id\",\"A\"}")) =
-      .success (tokenLook ⟨.openBrace, [123], 0⟩ ((literal "{\"id\",\"A\"}").drop 1)) := wrJStartObject (literal "{\"id\",\"A\"}") ((literal "{\"id\",\"A\"}").drop 1) rfl
-
-private theorem wrJMissingColonWireWalk :
-    wireValue ((literal "{\"id\",\"A\"}").length + 1) 0 0 (tokenLook ⟨.openBrace, [123], 0⟩ ((literal "{\"id\",\"A\"}").drop 1)) = .refuse .colon 5 := rfl
-
-private theorem wrJMissingColonWire :
-    preflight 65536 (literal "{\"id\",\"A\"}") = .refuse .colon 5 :=
-  wrJWireRefusal (literal "{\"id\",\"A\"}") _ .colon 5 65536 rfl (by decide) rfl rfl
-    wrJMissingColonStart wrJMissingColonWireWalk
-
-private theorem wrJMissingColonCoreWalk :
-    coreValue ((literal "{\"id\",\"A\"}").length + 1) 0 (tokenLook ⟨.openBrace, [123], 0⟩ ((literal "{\"id\",\"A\"}").drop 1)) = .refuse .colon 5 := rfl
-
-private theorem wrJMissingColonCore :
-    parseCore (literal "{\"id\",\"A\"}") = .refuse .colon 5 :=
-  wrJCoreRefusal (literal "{\"id\",\"A\"}") _ .colon 5 wrJMissingColonStart wrJMissingColonCoreWalk
-
-private theorem missingColonControl :
-    let b := literal "{\"id\",\"A\"}"
-    preflight 65536 b = .refuse .colon 5 ∧ parseCore b = .refuse .colon 5 := by
-  exact ⟨wrJMissingColonWire, wrJMissingColonCore⟩
-
-private theorem wrJMissingCommaStart :
-    next (tokenizerStart (literal "{\"id\":\"A\"\"k\":\"B\"}")) =
-      .success (tokenLook ⟨.openBrace, [123], 0⟩ ((literal "{\"id\":\"A\"\"k\":\"B\"}").drop 1)) := wrJStartObject (literal "{\"id\":\"A\"\"k\":\"B\"}") ((literal "{\"id\":\"A\"\"k\":\"B\"}").drop 1) rfl
-
-private theorem wrJMissingCommaWireWalk :
-    wireValue ((literal "{\"id\":\"A\"\"k\":\"B\"}").length + 1) 0 0 (tokenLook ⟨.openBrace, [123], 0⟩ ((literal "{\"id\":\"A\"\"k\":\"B\"}").drop 1)) = .refuse .separator 9 := rfl
-
-private theorem wrJMissingCommaWire :
-    preflight 65536 (literal "{\"id\":\"A\"\"k\":\"B\"}") = .refuse .separator 9 :=
-  wrJWireRefusal (literal "{\"id\":\"A\"\"k\":\"B\"}") _ .separator 9 65536 rfl (by decide) rfl rfl
-    wrJMissingCommaStart wrJMissingCommaWireWalk
-
-private theorem wrJMissingCommaCoreWalk :
-    coreValue ((literal "{\"id\":\"A\"\"k\":\"B\"}").length + 1) 0 (tokenLook ⟨.openBrace, [123], 0⟩ ((literal "{\"id\":\"A\"\"k\":\"B\"}").drop 1)) = .refuse .close 9 := rfl
-
-private theorem wrJMissingCommaCore :
-    parseCore (literal "{\"id\":\"A\"\"k\":\"B\"}") = .refuse .close 9 :=
-  wrJCoreRefusal (literal "{\"id\":\"A\"\"k\":\"B\"}") _ .close 9 wrJMissingCommaStart wrJMissingCommaCoreWalk
-
-private theorem missingCommaControl :
-    let b := literal "{\"id\":\"A\"\"k\":\"B\"}"
-    preflight 65536 b = .refuse .separator 9 ∧ parseCore b = .refuse .close 9 := by
-  exact ⟨wrJMissingCommaWire, wrJMissingCommaCore⟩
-
-private theorem wrJMissingCloseStart :
-    next (tokenizerStart (literal "{\"id\":\"A\"")) =
-      .success (tokenLook ⟨.openBrace, [123], 0⟩ ((literal "{\"id\":\"A\"").drop 1)) := wrJStartObject (literal "{\"id\":\"A\"") ((literal "{\"id\":\"A\"").drop 1) rfl
-
-private theorem wrJMissingCloseWireWalk :
-    wireValue ((literal "{\"id\":\"A\"").length + 1) 0 0 (tokenLook ⟨.openBrace, [123], 0⟩ ((literal "{\"id\":\"A\"").drop 1)) = .refuse .separator 9 := rfl
-
-private theorem wrJMissingCloseWire :
-    preflight 65536 (literal "{\"id\":\"A\"") = .refuse .separator 9 :=
-  wrJWireRefusal (literal "{\"id\":\"A\"") _ .separator 9 65536 rfl (by decide) rfl rfl
-    wrJMissingCloseStart wrJMissingCloseWireWalk
-
-private theorem wrJMissingCloseCoreWalk :
-    coreValue ((literal "{\"id\":\"A\"").length + 1) 0 (tokenLook ⟨.openBrace, [123], 0⟩ ((literal "{\"id\":\"A\"").drop 1)) = .refuse .close 9 := rfl
-
-private theorem wrJMissingCloseCore :
-    parseCore (literal "{\"id\":\"A\"") = .refuse .close 9 :=
-  wrJCoreRefusal (literal "{\"id\":\"A\"") _ .close 9 wrJMissingCloseStart wrJMissingCloseCoreWalk
-
-private theorem missingCloseControl :
-    let b := literal "{\"id\":\"A\""
-    preflight 65536 b = .refuse .separator 9 ∧ parseCore b = .refuse .close 9 := by
-  exact ⟨wrJMissingCloseWire, wrJMissingCloseCore⟩
-
-private theorem wrJExactLimitSuffix0 :
-    (literal "{\"id\":\"T\"}").drop 0 =
-      [123] ++ (literal "\"id\"") ++ [58] ++
-        (literal "\"T\"") ++ [125] ++
-        [] := rfl
-
-private theorem wrJExactLimitSuffix1 :
-    (literal "{\"id\":\"T\"}").drop 1 =
-      (literal "\"id\"") ++ [58] ++ (literal "\"T\"") ++
-        [125] ++
-        [] :=
-  wrJDropChunk (literal "{\"id\":\"T\"}") [123] _ 0 1
-    wrJExactLimitSuffix0 rfl
-
-private theorem wrJExactLimitSuffix5 :
-    (literal "{\"id\":\"T\"}").drop 5 =
-      [58] ++ (literal "\"T\"") ++ [125] ++
-        [] :=
-  wrJDropChunk (literal "{\"id\":\"T\"}") (literal "\"id\"") _ 1 5
-    wrJExactLimitSuffix1 rfl
-
-private theorem wrJExactLimitSuffix6 :
-    (literal "{\"id\":\"T\"}").drop 6 =
-      (literal "\"T\"") ++ [125] ++
-        [] :=
-  wrJDropChunk (literal "{\"id\":\"T\"}") [58] _ 5 6
-    wrJExactLimitSuffix5 rfl
-
-private theorem wrJExactLimitSuffix9 :
-    (literal "{\"id\":\"T\"}").drop 9 =
-      [125] ++
-        [] :=
-  wrJDropChunk (literal "{\"id\":\"T\"}") (literal "\"T\"") _ 6 9
-    wrJExactLimitSuffix6 rfl
-
-private theorem wrJExactLimitSuffix10 :
-    (literal "{\"id\":\"T\"}").drop 10 =
-      [] :=
-  wrJDropChunk (literal "{\"id\":\"T\"}") [125] _ 9 10
-    wrJExactLimitSuffix9 rfl
-
-private theorem wrJExactLimitStep0 :
-    next ⟨0, (literal "{\"id\":\"T\"}").drop 0⟩ =
-      .success (tokenLook ⟨.openBrace, [123], 0⟩ ((literal "{\"id\":\"T\"}").drop 1)) := by
-  have cursor : (literal "{\"id\":\"T\"}").drop 0 = [123] ++ ((literal "{\"id\":\"T\"}").drop 1) := by
-    rw [wrJExactLimitSuffix0, wrJExactLimitSuffix1] <;> rfl
-  exact wrJReadAt 0 _ _ _ cursor
-    ((nextBracesAndSeparators 0 ((literal "{\"id\":\"T\"}").drop 1)).1)
-
-private theorem wrJExactLimitStep1 :
-    next ⟨1, (literal "{\"id\":\"T\"}").drop 1⟩ =
-      .success (tokenLook ⟨.str, (literal "\"id\""), 1⟩ ((literal "{\"id\":\"T\"}").drop 5)) := by
-  have cursor : (literal "{\"id\":\"T\"}").drop 1 = (literal "\"id\"") ++ (58 :: ((literal "{\"id\":\"T\"}").drop 6)) := by
-    rw [wrJExactLimitSuffix1, wrJExactLimitSuffix6] <;> rfl
-  exact wrJReadAt 1 _ _ _ cursor
-    ((nextLiteralKey "id" wrJNameId 1 ((literal "{\"id\":\"T\"}").drop 6)).1)
-
-private theorem wrJExactLimitStep5 :
-    next ⟨5, (literal "{\"id\":\"T\"}").drop 5⟩ =
-      .success (tokenLook ⟨.colon, [58], 5⟩ ((literal "{\"id\":\"T\"}").drop 6)) := by
-  have cursor : (literal "{\"id\":\"T\"}").drop 5 = [58] ++ ((literal "{\"id\":\"T\"}").drop 6) := by
-    rw [wrJExactLimitSuffix5, wrJExactLimitSuffix6] <;> rfl
-  exact wrJReadAt 5 _ _ _ cursor
-    ((nextBracesAndSeparators 5 ((literal "{\"id\":\"T\"}").drop 6)).2.2.1)
-
-private theorem wrJExactLimitScan6 :
-    scanQ ((literal "\"T\"") ++ (literal "{\"id\":\"T\"}").drop 9) =
-      some ((literal "\"T\""), (literal "{\"id\":\"T\"}").drop 9) := rfl
-
-private theorem wrJExactLimitWell6 :
-    wireString (literal "\"T\"") = true := rfl
-
-private theorem wrJExactLimitRead6 :
-    coreRead (literal "\"T\"") = some (literal "T") := rfl
-
-private theorem wrJExactLimitStep6 :
-    next ⟨6, (literal "{\"id\":\"T\"}").drop 6⟩ =
-      .success (tokenLook ⟨.str, (literal "\"T\""), 6⟩ ((literal "{\"id\":\"T\"}").drop 9)) := by
-  have cursor : (literal "{\"id\":\"T\"}").drop 6 = (literal "\"T\"") ++ ((literal "{\"id\":\"T\"}").drop 9) := by
-    rw [wrJExactLimitSuffix6, wrJExactLimitSuffix9] <;> rfl
-  exact wrJReadAt 6 _ _ _ cursor
-    (wrJNextQuote 6 ((literal "\"T\"").drop 1) ((literal "{\"id\":\"T\"}").drop 9) wrJExactLimitScan6)
-
-private theorem wrJExactLimitStep9 :
-    next ⟨9, (literal "{\"id\":\"T\"}").drop 9⟩ =
-      .success (tokenLook ⟨.closeBrace, [125], 9⟩ []) := by
-  have cursor : (literal "{\"id\":\"T\"}").drop 9 = [125] ++ ((literal "{\"id\":\"T\"}").drop 10) := by
-    rw [wrJExactLimitSuffix9, wrJExactLimitSuffix10] <;> rfl
-  exact wrJReadAt 9 _ _ _ cursor
-    ((nextBracesAndSeparators 9 ((literal "{\"id\":\"T\"}").drop 10)).2.1)
-
-private theorem wrJExactLimitStep10 :
-    next ⟨10, (literal "{\"id\":\"T\"}").drop 10⟩ =
-      .success (tokenLook ⟨.eof, [], 10⟩ [] (some .eof)) := by
-  exact wrJReadAt 10 _ _ _ wrJExactLimitSuffix10
-    ((nextEnd 10 []).1)
-
-private theorem wrJExactLimitAtom6 :
-    wireValue 9 1 1 (tokenLook ⟨.str, (literal "\"T\""), 6⟩ ((literal "{\"id\":\"T\"}").drop 9)) =
-      .success (⟨2, 1, []⟩, ⟨9, ((literal "{\"id\":\"T\"}").drop 9)⟩) ∧
-    coreValue 9 1 (tokenLook ⟨.str, (literal "\"T\""), 6⟩ ((literal "{\"id\":\"T\"}").drop 9)) =
-      .success (J.str (literal "T"), ⟨1, 1, []⟩, tokenLook ⟨.closeBrace, [125], 9⟩ []) := by
-  exact stringPasses 8 1 1 6 (literal "\"T\"")
-    (literal "T") ((literal "{\"id\":\"T\"}").drop 9) (tokenLook ⟨.closeBrace, [125], 9⟩ [])
-    (by decide) wrJExactLimitWell6 wrJExactLimitRead6 wrJExactLimitStep9
-
-private theorem wrJExactLimitWire0 :
-    wireValue 11 0 0 (tokenLook ⟨.openBrace, [123], 0⟩ ((literal "{\"id\":\"T\"}").drop 1)) =
-      .success (⟨2, 1, [namedEvent 1 "id" 1]⟩, ⟨10, []⟩) := by
-  let at1 := tokenLook ⟨.str, (literal "\"id\""), 1⟩ ((literal "{\"id\":\"T\"}").drop 5)
-  let at5 := tokenLook ⟨.colon, [58], 5⟩ ((literal "{\"id\":\"T\"}").drop 6)
-  let at6 := tokenLook ⟨.str, (literal "\"T\""), 6⟩ ((literal "{\"id\":\"T\"}").drop 9)
-  let at9 := tokenLook ⟨.closeBrace, [125], 9⟩ []
-  have key1 : wireKey at1 [] = .success (literal "id") := by
-    exact wrJLiteralWireKey "id" wrJNameId 1 ((literal "{\"id\":\"T\"}").drop 6) []
-      (by decide) (by decide)
-  have members1 := wireLastMember 9 1 1 []
-    at1 at5 at6 at9 (literal "id") ⟨2, 1, []⟩ ⟨9, ((literal "{\"id\":\"T\"}").drop 9)⟩
-    key1 wrJExactLimitStep5 rfl wrJExactLimitStep6 wrJExactLimitAtom6.1 wrJExactLimitStep9 rfl
-  exact wireNonemptyObject 10 0 0 0 ((literal "{\"id\":\"T\"}").drop 1) at1
-    ⟨2, 1, [namedEvent 1 "id" 1]⟩ ⟨10, []⟩ (by decide) (by decide) wrJExactLimitStep1
-    (show K.str ≠ K.closeBrace by decide) members1
-
-private theorem wrJGuardAtLimit :
-    preflight 10 (literal "{\"id\":\"T\"}") =
-      .success (⟨2, 1, [namedEvent 1 "id" 1]⟩, ⟨.eof, [], 10⟩) := by
-  exact wrJWireFinish (literal "{\"id\":\"T\"}") 10 (tokenLook ⟨.openBrace, [123], 0⟩ ((literal "{\"id\":\"T\"}").drop 1)) (tokenLook ⟨.eof, [], 10⟩ [] (some .eof))
-    ⟨2, 1, [namedEvent 1 "id" 1]⟩ ⟨10, []⟩ rfl (by decide) rfl rfl
-    wrJExactLimitStep0 wrJExactLimitWire0 wrJExactLimitStep10
-
-private theorem wrJGuardEmpty :
-    preflight 65536 [] = .refuse .empty 0 := rfl
-
-private theorem wrJGuardOverLimit :
-    preflight 9 (literal "{\"id\":\"T\"}") = .refuse .limit 0 := rfl
-
-private theorem wrJGuardBom :
-    preflight 65536 ([239, 187, 191] ++ literal "{\"id\":\"T\"}") = .refuse .bom 0 := rfl
-
-private theorem wrJGuardUtf8 :
-    preflight 65536 (literal "{\"id\":\"" ++ [255] ++ literal "\"}") = .refuse .utf8 0 := rfl
-
-private theorem wireSourceGuardControls :
-    let b := literal "{\"id\":\"T\"}"
-    preflight 65536 [] = .refuse .empty 0 ∧
-    preflight 10 b = .success (⟨2, 1, [namedEvent 1 "id" 1]⟩, ⟨.eof, [], 10⟩) ∧
-    preflight 9 b = .refuse .limit 0 ∧
-    preflight 65536 ([239, 187, 191] ++ b) = .refuse .bom 0 ∧
-    preflight 65536 (literal "{\"id\":\"" ++ [255] ++ literal "\"}") = .refuse .utf8 0 := by
-  exact ⟨wrJGuardEmpty, wrJGuardAtLimit, wrJGuardOverLimit, wrJGuardBom, wrJGuardUtf8⟩
-
-private theorem wrJInitialBomStart :
-    next (tokenizerStart ([239, 187, 191] ++ literal "{}")) =
-      .success (tokenLook ⟨.openBrace, [123], 3⟩ (125 :: [])) := (nextBracesAndSeparators 3 (125 :: [])).1
-
-private theorem wrJInitialBomClose :
-    next ⟨4, 125 :: []⟩ = .success (tokenLook ⟨.closeBrace, [125], 4⟩ []) := (nextBracesAndSeparators 4 []).2.1
-
-private theorem wrJInitialBomFinal :
-    next ⟨5, []⟩ = .success (tokenLook ⟨.eof, [], 5⟩ [] (some .eof)) := (nextEnd 5 []).1
-
-private theorem wrJInitialBomCoreWalk :
-    coreValue (([239, 187, 191] ++ literal "{}").length + 1) 0 (tokenLook ⟨.openBrace, [123], 3⟩ (125 :: [])) =
-      .success (.obj [], ⟨0, 1, []⟩, (tokenLook ⟨.eof, [], 5⟩ [] (some .eof))) := by
-  exact coreObject ([239, 187, 191] ++ literal "{}").length 0 3 (125 :: []) (tokenLook ⟨.closeBrace, [125], 4⟩ []) (tokenLook ⟨.closeBrace, [125], 4⟩ []) (tokenLook ⟨.eof, [], 5⟩ [] (some .eof))
-    [] 1 [] (by decide) wrJInitialBomClose rfl rfl wrJInitialBomFinal
-
-private theorem wrJInitialBomAtEnd :
-    coreAtEnd ([239, 187, 191] ++ literal "{}") (tokenLook ⟨.eof, [], 5⟩ [] (some .eof)) = true := rfl
-
-private theorem wrJInitialBomCore :
-    parseCore ([239, 187, 191] ++ literal "{}") = .success (.obj [], ⟨0, 1, []⟩, ⟨.eof, [], 5⟩) := by
-  rw [wrJCoreFinish ([239, 187, 191] ++ literal "{}") (tokenLook ⟨.openBrace, [123], 3⟩ (125 :: [])) (tokenLook ⟨.eof, [], 5⟩ [] (some .eof)) (.obj []) ⟨0, 1, []⟩
-    wrJInitialBomStart wrJInitialBomCoreWalk, wrJInitialBomAtEnd] <;> rfl
-
-private theorem coreInitialBOMControl :
-    parseCore ([239, 187, 191] ++ literal "{}") =
-      .success (.obj [], ⟨0, 1, []⟩, ⟨.eof, [], 5⟩) := by
-  exact wrJInitialBomCore
-
-private theorem wrJWhitespaceStart :
-    next (tokenizerStart [123, 125, 32, 10]) =
-      .success (tokenLook ⟨.openBrace, [123], 0⟩ (125 :: [32, 10])) := (nextBracesAndSeparators 0 (125 :: [32, 10])).1
-
-private theorem wrJWhitespaceClose :
-    next ⟨1, 125 :: [32, 10]⟩ = .success (tokenLook ⟨.closeBrace, [125], 1⟩ [32, 10]) := (nextBracesAndSeparators 1 [32, 10]).2.1
-
-private theorem wrJWhitespaceFinal :
-    next ⟨2, [32, 10]⟩ = .success (tokenLook ⟨.eof, [], 4⟩ [] (some .eof)) := (nextEnd 4 []).1
-
-private theorem wrJWhitespaceWireWalk :
-    wireValue ([123, 125, 32, 10].length + 1) 0 0 (tokenLook ⟨.openBrace, [123], 0⟩ (125 :: [32, 10])) =
-      .success (⟨1, 1, []⟩, ⟨2, [32, 10]⟩) := by
-  simp [wireValue, wireToken, tokenLook, Tok.stop, wrJBindSuccess, wrJWhitespaceClose]
-
-private theorem wrJWhitespaceWire :
-    preflight 65536 [123, 125, 32, 10] = .success (⟨1, 1, []⟩, ⟨.eof, [], 4⟩) := by
-  exact wrJWireFinish [123, 125, 32, 10] 65536 (tokenLook ⟨.openBrace, [123], 0⟩ (125 :: [32, 10])) (tokenLook ⟨.eof, [], 4⟩ [] (some .eof))
-    ⟨1, 1, []⟩ ⟨2, [32, 10]⟩ rfl (by decide) rfl rfl
-    wrJWhitespaceStart wrJWhitespaceWireWalk wrJWhitespaceFinal
-
-private theorem wrJWhitespaceCoreWalk :
-    coreValue ([123, 125, 32, 10].length + 1) 0 (tokenLook ⟨.openBrace, [123], 0⟩ (125 :: [32, 10])) =
-      .success (.obj [], ⟨0, 1, []⟩, (tokenLook ⟨.eof, [], 4⟩ [] (some .eof))) := by
-  exact coreObject [123, 125, 32, 10].length 0 0 (125 :: [32, 10]) (tokenLook ⟨.closeBrace, [125], 1⟩ [32, 10]) (tokenLook ⟨.closeBrace, [125], 1⟩ [32, 10]) (tokenLook ⟨.eof, [], 4⟩ [] (some .eof))
-    [] 1 [] (by decide) wrJWhitespaceClose rfl rfl wrJWhitespaceFinal
-
-private theorem wrJWhitespaceAtEnd :
-    coreAtEnd [123, 125, 32, 10] (tokenLook ⟨.eof, [], 4⟩ [] (some .eof)) = true := rfl
-
-private theorem wrJWhitespaceCore :
-    parseCore [123, 125, 32, 10] = .success (.obj [], ⟨0, 1, []⟩, ⟨.eof, [], 4⟩) := by
-  rw [wrJCoreFinish [123, 125, 32, 10] (tokenLook ⟨.openBrace, [123], 0⟩ (125 :: [32, 10])) (tokenLook ⟨.eof, [], 4⟩ [] (some .eof)) (.obj []) ⟨0, 1, []⟩
-    wrJWhitespaceStart wrJWhitespaceCoreWalk, wrJWhitespaceAtEnd] <;> rfl
-
-private theorem jsonWhitespaceEndControl :
-    preflight 65536 [123, 125, 32, 10] = .success (⟨1, 1, []⟩, ⟨.eof, [], 4⟩) ∧
-    parseCore [123, 125, 32, 10] = .success (.obj [], ⟨0, 1, []⟩, ⟨.eof, [], 4⟩) := by
-  exact ⟨wrJWhitespaceWire, wrJWhitespaceCore⟩
-
-private theorem wrJNulStart :
-    next (tokenizerStart [123, 125, 0]) =
-      .success (tokenLook ⟨.openBrace, [123], 0⟩ (125 :: [0])) := (nextBracesAndSeparators 0 (125 :: [0])).1
-
-private theorem wrJNulClose :
-    next ⟨1, 125 :: [0]⟩ = .success (tokenLook ⟨.closeBrace, [125], 1⟩ [0]) := (nextBracesAndSeparators 1 [0]).2.1
-
-private theorem wrJNulFinal :
-    next ⟨2, [0]⟩ = .success (tokenLook ⟨.eof, [0], 2⟩ [] (some .eof)) := (nextEnd 2 []).2
-
-private theorem wrJNulWireWalk :
-    wireValue ([123, 125, 0].length + 1) 0 0 (tokenLook ⟨.openBrace, [123], 0⟩ (125 :: [0])) =
-      .success (⟨1, 1, []⟩, ⟨2, [0]⟩) := by
-  simp [wireValue, wireToken, tokenLook, Tok.stop, wrJBindSuccess, wrJNulClose]
-
-private theorem wrJNulWire :
-    preflight 65536 [123, 125, 0] = .refuse .finish 2 := by
-  exact wrJWireFinish [123, 125, 0] 65536 (tokenLook ⟨.openBrace, [123], 0⟩ (125 :: [0])) (tokenLook ⟨.eof, [0], 2⟩ [] (some .eof))
-    ⟨1, 1, []⟩ ⟨2, [0]⟩ rfl (by decide) rfl rfl
-    wrJNulStart wrJNulWireWalk wrJNulFinal
-
-private theorem wrJNulCoreWalk :
-    coreValue ([123, 125, 0].length + 1) 0 (tokenLook ⟨.openBrace, [123], 0⟩ (125 :: [0])) =
-      .success (.obj [], ⟨0, 1, []⟩, (tokenLook ⟨.eof, [0], 2⟩ [] (some .eof))) := by
-  exact coreObject [123, 125, 0].length 0 0 (125 :: [0]) (tokenLook ⟨.closeBrace, [125], 1⟩ [0]) (tokenLook ⟨.closeBrace, [125], 1⟩ [0]) (tokenLook ⟨.eof, [0], 2⟩ [] (some .eof))
-    [] 1 [] (by decide) wrJNulClose rfl rfl wrJNulFinal
-
-private theorem wrJNulAtEnd :
-    coreAtEnd [123, 125, 0] (tokenLook ⟨.eof, [0], 2⟩ [] (some .eof)) = true := rfl
-
-private theorem wrJNulCore :
-    parseCore [123, 125, 0] = .success (.obj [], ⟨0, 1, []⟩, ⟨.eof, [0], 2⟩) := by
-  rw [wrJCoreFinish [123, 125, 0] (tokenLook ⟨.openBrace, [123], 0⟩ (125 :: [0])) (tokenLook ⟨.eof, [0], 2⟩ [] (some .eof)) (.obj []) ⟨0, 1, []⟩
-    wrJNulStart wrJNulCoreWalk, wrJNulAtEnd] <;> rfl
-
-private theorem wrJNulWithSuffixStart :
-    next (tokenizerStart [123, 125, 0, 123, 125]) =
-      .success (tokenLook ⟨.openBrace, [123], 0⟩ (125 :: [0, 123, 125])) := (nextBracesAndSeparators 0 (125 :: [0, 123, 125])).1
-
-private theorem wrJNulWithSuffixClose :
-    next ⟨1, 125 :: [0, 123, 125]⟩ = .success (tokenLook ⟨.closeBrace, [125], 1⟩ [0, 123, 125]) := (nextBracesAndSeparators 1 [0, 123, 125]).2.1
-
-private theorem wrJNulWithSuffixFinal :
-    next ⟨2, [0, 123, 125]⟩ = .success (tokenLook ⟨.eof, [0], 2⟩ [123, 125] (some .eof)) := (nextEnd 2 [123, 125]).2
-
-private theorem wrJNulWithSuffixCoreWalk :
-    coreValue ([123, 125, 0, 123, 125].length + 1) 0 (tokenLook ⟨.openBrace, [123], 0⟩ (125 :: [0, 123, 125])) =
-      .success (.obj [], ⟨0, 1, []⟩, (tokenLook ⟨.eof, [0], 2⟩ [123, 125] (some .eof))) := by
-  exact coreObject [123, 125, 0, 123, 125].length 0 0 (125 :: [0, 123, 125]) (tokenLook ⟨.closeBrace, [125], 1⟩ [0, 123, 125]) (tokenLook ⟨.closeBrace, [125], 1⟩ [0, 123, 125]) (tokenLook ⟨.eof, [0], 2⟩ [123, 125] (some .eof))
-    [] 1 [] (by decide) wrJNulWithSuffixClose rfl rfl wrJNulWithSuffixFinal
-
-private theorem wrJNulWithSuffixAtEnd :
-    coreAtEnd [123, 125, 0, 123, 125] (tokenLook ⟨.eof, [0], 2⟩ [123, 125] (some .eof)) = false := rfl
-
-private theorem wrJNulWithSuffixCore :
-    parseCore [123, 125, 0, 123, 125] = .refuse .finish 2 := by
-  rw [wrJCoreFinish [123, 125, 0, 123, 125] (tokenLook ⟨.openBrace, [123], 0⟩ (125 :: [0, 123, 125])) (tokenLook ⟨.eof, [0], 2⟩ [123, 125] (some .eof)) (.obj []) ⟨0, 1, []⟩
-    wrJNulWithSuffixStart wrJNulWithSuffixCoreWalk, wrJNulWithSuffixAtEnd] <;> rfl
-
-private theorem jsonNulEndControl :
-    preflight 65536 [123, 125, 0] = .refuse .finish 2 ∧
-    parseCore [123, 125, 0] = .success (.obj [], ⟨0, 1, []⟩, ⟨.eof, [0], 2⟩) ∧
-    parseCore [123, 125, 0, 123, 125] = .refuse .finish 2 := by
-  exact ⟨wrJNulWire, wrJNulCore, wrJNulWithSuffixCore⟩
-
-private theorem wrJSecondValueStart :
-    next (tokenizerStart (literal "{}{}")) =
-      .success (tokenLook ⟨.openBrace, [123], 0⟩ (125 :: [123, 125])) := (nextBracesAndSeparators 0 (125 :: [123, 125])).1
-
-private theorem wrJSecondValueClose :
-    next ⟨1, 125 :: [123, 125]⟩ = .success (tokenLook ⟨.closeBrace, [125], 1⟩ [123, 125]) := (nextBracesAndSeparators 1 [123, 125]).2.1
-
-private theorem wrJSecondValueFinal :
-    next ⟨2, [123, 125]⟩ = .success (tokenLook ⟨.openBrace, [123], 2⟩ [125]) := (nextBracesAndSeparators 2 [125]).1
-
-private theorem wrJSecondValueWireWalk :
-    wireValue ((literal "{}{}").length + 1) 0 0 (tokenLook ⟨.openBrace, [123], 0⟩ (125 :: [123, 125])) =
-      .success (⟨1, 1, []⟩, ⟨2, [123, 125]⟩) := by
-  simp [wireValue, wireToken, tokenLook, Tok.stop, wrJBindSuccess, wrJSecondValueClose]
-
-private theorem wrJSecondValueWire :
-    preflight 65536 (literal "{}{}") = .refuse .finish 2 := by
-  exact wrJWireFinish (literal "{}{}") 65536 (tokenLook ⟨.openBrace, [123], 0⟩ (125 :: [123, 125])) (tokenLook ⟨.openBrace, [123], 2⟩ [125])
-    ⟨1, 1, []⟩ ⟨2, [123, 125]⟩ rfl (by decide) rfl rfl
-    wrJSecondValueStart wrJSecondValueWireWalk wrJSecondValueFinal
-
-private theorem wrJSecondValueCoreWalk :
-    coreValue ((literal "{}{}").length + 1) 0 (tokenLook ⟨.openBrace, [123], 0⟩ (125 :: [123, 125])) =
-      .success (.obj [], ⟨0, 1, []⟩, (tokenLook ⟨.openBrace, [123], 2⟩ [125])) := by
-  exact coreObject (literal "{}{}").length 0 0 (125 :: [123, 125]) (tokenLook ⟨.closeBrace, [125], 1⟩ [123, 125]) (tokenLook ⟨.closeBrace, [125], 1⟩ [123, 125]) (tokenLook ⟨.openBrace, [123], 2⟩ [125])
-    [] 1 [] (by decide) wrJSecondValueClose rfl rfl wrJSecondValueFinal
-
-private theorem wrJSecondValueAtEnd :
-    coreAtEnd (literal "{}{}") (tokenLook ⟨.openBrace, [123], 2⟩ [125]) = false := rfl
-
-private theorem wrJSecondValueCore :
-    parseCore (literal "{}{}") = .refuse .finish 2 := by
-  rw [wrJCoreFinish (literal "{}{}") (tokenLook ⟨.openBrace, [123], 0⟩ (125 :: [123, 125])) (tokenLook ⟨.openBrace, [123], 2⟩ [125]) (.obj []) ⟨0, 1, []⟩
-    wrJSecondValueStart wrJSecondValueCoreWalk, wrJSecondValueAtEnd] <;> rfl
-
-private theorem jsonSecondValueControl :
-    preflight 65536 (literal "{}{}") = .refuse .finish 2 ∧
-    parseCore (literal "{}{}") = .refuse .finish 2 := by
-  exact ⟨wrJSecondValueWire, wrJSecondValueCore⟩
-
-private theorem wrJScalarScan :
-    scanQ [34, 84, 34] = some ([34, 84, 34], []) := rfl
-
-private theorem wrJScalarStart :
-    next (tokenizerStart (literal "\"T\"")) =
-      .success (tokenLook ⟨.str, [34, 84, 34], 0⟩ []) :=
-  wrJNextQuote 0 [84, 34] [] wrJScalarScan
-
-private theorem wrJScalarFinal :
-    next ⟨3, []⟩ = .success (tokenLook ⟨.eof, [], 3⟩ [] (some .eof)) :=
-  (nextEnd 3 []).1
-
-private theorem wrJScalarWell : wireString [34, 84, 34] = true := rfl
-
-private theorem wrJScalarRead : coreRead [34, 84, 34] = some [84] := rfl
-
-private theorem wrJScalarWalks :
-    wireValue 4 0 0 (tokenLook ⟨.str, [34, 84, 34], 0⟩ []) =
-      .success (⟨1, 0, []⟩, ⟨3, []⟩) ∧
-    coreValue 4 0 (tokenLook ⟨.str, [34, 84, 34], 0⟩ []) =
-      .success (.str [84], ⟨0, 0, []⟩, tokenLook ⟨.eof, [], 3⟩ [] (some .eof)) :=
-  stringPasses 3 0 0 0 [34, 84, 34] [84] [] (tokenLook ⟨.eof, [], 3⟩ [] (some .eof))
-    (by decide) wrJScalarWell wrJScalarRead wrJScalarFinal
-
-private theorem wrJScalarAtEnd :
-    coreAtEnd (literal "\"T\"") (tokenLook ⟨.eof, [], 3⟩ [] (some .eof)) = true := rfl
-
-private theorem wrJScalarWire :
-    preflight 65536 (literal "\"T\"") = .success (⟨1, 0, []⟩, ⟨.eof, [], 3⟩) :=
-  wrJWireFinish (literal "\"T\"") 65536 (tokenLook ⟨.str, [34, 84, 34], 0⟩ [])
-    (tokenLook ⟨.eof, [], 3⟩ [] (some .eof)) ⟨1, 0, []⟩ ⟨3, []⟩
-    rfl (by decide) rfl rfl wrJScalarStart wrJScalarWalks.1 wrJScalarFinal
-
-private theorem wrJScalarCore :
-    parseCore (literal "\"T\"") = .success (.str [84], ⟨0, 0, []⟩, ⟨.eof, [], 3⟩) := by
-  rw [wrJCoreFinish (literal "\"T\"") (tokenLook ⟨.str, [34, 84, 34], 0⟩ [])
-    (tokenLook ⟨.eof, [], 3⟩ [] (some .eof)) (.str [84]) ⟨0, 0, []⟩
-    wrJScalarStart wrJScalarWalks.2, wrJScalarAtEnd] <;> rfl
-
-private theorem wrJScalarObject :
-    wireObject 65536 (literal "\"T\"") = .refuse .object 3 :=
-  wrJObjectRefusal (literal "\"T\"") 65536 ⟨1, 0, []⟩ ⟨0, 0, []⟩ [84] ⟨.eof, [], 3⟩
-    wrJScalarWire wrJScalarCore
-
-private theorem objectAssertionControl :
-    let b := literal "\"T\""
-    preflight 65536 b = .success (⟨1, 0, []⟩, ⟨.eof, [], 3⟩) ∧
-    parseCore b = .success (.str [84], ⟨0, 0, []⟩, ⟨.eof, [], 3⟩) ∧
-    wireObject 65536 b = .refuse .object 3 := by
-  exact ⟨wrJScalarWire, wrJScalarCore, wrJScalarObject⟩
-
-private theorem wrJWireNodesLast :
-    let str := tokenLook ⟨.str, [34, 65, 34], 0⟩ []
-    wireValue 1 0 199999 str = .success (⟨200000, 0, []⟩, ⟨3, []⟩) := rfl
-
-private theorem wrJWireNodesFull :
-    let str := tokenLook ⟨.str, [34, 65, 34], 0⟩ []
-    wireValue 1 0 200000 str = .refuse .nodes 0 := rfl
-
-private theorem wrJWireDepthLast :
-    let obj := tokenLook ⟨.openBrace, [123], 0⟩ [125]
-    wireValue 1 31 0 obj = .success (⟨1, 32, []⟩, ⟨2, []⟩) := rfl
-
-private theorem wrJWireDepthFull :
-    let obj := tokenLook ⟨.openBrace, [123], 0⟩ [125]
-    wireValue 1 32 0 obj = .refuse .depth 0 := rfl
-
-private theorem wrJWireDepthScalar :
-    let str := tokenLook ⟨.str, [34, 65, 34], 0⟩ []
-    wireValue 1 32 0 str = .success (⟨1, 32, []⟩, ⟨3, []⟩) := rfl
-
-private theorem wrJWireFuelEmpty :
-    let str := tokenLook ⟨.str, [34, 65, 34], 0⟩ []
-    wireValue 0 0 0 str = .outside := rfl
-
-private theorem wireSeededBudgetControls :
-    let str := tokenLook ⟨.str, [34, 65, 34], 0⟩ []
-    let obj := tokenLook ⟨.openBrace, [123], 0⟩ [125]
-    wireValue 1 0 199999 str = .success (⟨200000, 0, []⟩, ⟨3, []⟩) ∧
-    wireValue 1 0 200000 str = .refuse .nodes 0 ∧
-    wireValue 1 31 0 obj = .success (⟨1, 32, []⟩, ⟨2, []⟩) ∧
-    wireValue 1 32 0 obj = .refuse .depth 0 ∧
-    wireValue 1 32 0 str = .success (⟨1, 32, []⟩, ⟨3, []⟩) ∧
-    wireValue 0 0 0 str = .outside := by
-  exact ⟨wrJWireNodesLast, wrJWireNodesFull, wrJWireDepthLast, wrJWireDepthFull, wrJWireDepthScalar, wrJWireFuelEmpty⟩
-
-private theorem wrJCoreDepthLast :
-    let obj := tokenLook ⟨.openBrace, [123], 0⟩ [125]
-    coreValue 2 127 obj = .success (.obj [], ⟨127, 128, []⟩,
-      tokenLook ⟨.eof, [], 2⟩ [] (some .eof)) := rfl
-
-private theorem wrJCoreDepthFull :
-    let obj := tokenLook ⟨.openBrace, [123], 0⟩ [125]
-    coreValue 2 128 obj = .refuse .depth 0 := rfl
-
-private theorem wrJCoreFuelShort :
-    let obj := tokenLook ⟨.openBrace, [123], 0⟩ [125]
-    coreValue 1 127 obj = .outside := rfl
-
-private theorem coreSeededBudgetControls :
-    let obj := tokenLook ⟨.openBrace, [123], 0⟩ [125]
-    coreValue 2 127 obj = .success (.obj [], ⟨127, 128, []⟩,
-      tokenLook ⟨.eof, [], 2⟩ [] (some .eof)) ∧
-    coreValue 2 128 obj = .refuse .depth 0 ∧
-    coreValue 1 127 obj = .outside := by
-  exact ⟨wrJCoreDepthLast, wrJCoreDepthFull, wrJCoreFuelShort⟩
-
-def priorKeys (count : Nat) : List Bytes :=
-  (List.range count).map (fun n => List.replicate (n + 1) 66)
-
-private theorem freshSeedKey (count : Nat) : [65] ∉ priorKeys count := by
-  intro mem
-  obtain ⟨n, _, eq⟩ := List.mem_map.mp mem
-  change 66 :: List.replicate n 66 = [65] at eq
-  have first : some (66 : UInt8) = some 65 := congrArg List.head? eq
-  exact (by decide : (66 : UInt8) ≠ 65) (Option.some.inj first)
-
-private theorem wrJFullKeyCount (keys : List Bytes) (full : keys.length = 128) :
-    wireKey (tokenLook ⟨.str, [34, 65, 34], 0⟩ [58]) keys = .refuse .keyCount 0 := by
-  have well : wireString [34, 65, 34] = true := rfl
-  simp [wireKey, tokenLook, well, full]
-
-theorem wireKeyCountControls :
-    let key := tokenLook ⟨.str, [34, 65, 34], 0⟩ [58]
-    wireKey key (priorKeys 127) = .success [65] ∧
-    wireKey key (priorKeys 128) = .refuse .keyCount 0 := by
-  dsimp only
-  constructor
-  · have distinct := freshSeedKey 127
-    have accepts : (priorKeys 127).length ≠ 128 := by simp [priorKeys]
-    have well : wireString [34, 65, 34] = true := rfl
-    have read : coreRead [34, 65, 34] = some [65] := rfl
-    exact wireKeyAccepted 0 [34, 65, 34] [65] [58] (priorKeys 127)
-      well (by decide) accepts read (asciiCanonical [65] rfl) distinct
-  · have full : (priorKeys 128).length = 128 := by simp [priorKeys]
-    exact wrJFullKeyCount (priorKeys 128) full
-
-private theorem repeatedAsciiInterior (n : Nat) :
-    QuotedInterior (List.replicate n 65) (List.replicate n 65) := by
-  induction n with
-  | zero => exact .empty
-  | succ n ih =>
-    have safe : ∀ c ∈ ([65] : Bytes), RawStringByte c := by
-      intro c mem
-      rw [List.mem_singleton.mp mem]
-      change 32 ≤ (65 : UInt8).toNat ∧ (65 : UInt8) ≠ 34 ∧ (65 : UInt8) ≠ 92
-      decide
-    exact .raw (span := []) (v := 65) rfl safe ih
-
-private theorem wrJOverKeyWidth (raw : Bytes) (well : wireString raw = true)
-    (wide : 512 < raw.length) :
-    wireKey (tokenLook ⟨.str, raw, 0⟩ [58]) [] = .refuse .keyWidth 0 := by
-  simp [wireKey, tokenLook, well, wide]
-
-theorem wireKeyWidthControls :
-    let good := 34 :: (List.replicate 510 65 ++ [34])
-    let tooWide := 34 :: (List.replicate 511 65 ++ [34])
-    wireKey (tokenLook ⟨.str, good, 0⟩ [58]) [] = .success (List.replicate 510 65) ∧
-    wireKey (tokenLook ⟨.str, tooWide, 0⟩ [58]) [] = .refuse .keyWidth 0 := by
-  have well (n : Nat) : wireString (34 :: (List.replicate n 65 ++ [34])) = true := by
-    unfold wireString
-    rw [tokenInteriorExact]
-    exact wireInterior (repeatedAsciiInterior n) _ (Nat.le_refl _)
-  refine ⟨wireKeyAccepted 0 _ _ [58] [] (well 510) (by simp) (by decide)
-    (coreReadInterior (repeatedAsciiInterior 510))
-    (quotedInteriorCanonical (repeatedAsciiInterior 510)) (by simp), ?_⟩
-  have wide : 512 < (34 :: (List.replicate 511 65 ++ [34]) : Bytes).length := by simp
-  exact wrJOverKeyWidth _ (well 511) wide
-
-private theorem wrJReversedDistinctSuffix0 :
-    (literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 0 =
-      [123] ++ (literal "\"destination\"") ++ [58] ++
-        (literal "\"/tmp/a\\\"b\\\\c\"") ++ [44] ++ (literal "\"id\"") ++
-        [58] ++ (literal "\"A\"") ++ [125] ++
-        [] := rfl
-
-private theorem wrJReversedDistinctSuffix1 :
-    (literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 1 =
-      (literal "\"destination\"") ++ [58] ++ (literal "\"/tmp/a\\\"b\\\\c\"") ++
-        [44] ++ (literal "\"id\"") ++ [58] ++
-        (literal "\"A\"") ++ [125] ++
-        [] :=
-  wrJDropChunk (literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}") [123] _ 0 1
-    wrJReversedDistinctSuffix0 rfl
-
-private theorem wrJReversedDistinctSuffix14 :
-    (literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 14 =
-      [58] ++ (literal "\"/tmp/a\\\"b\\\\c\"") ++ [44] ++
-        (literal "\"id\"") ++ [58] ++ (literal "\"A\"") ++
-        [125] ++
-        [] :=
-  wrJDropChunk (literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}") (literal "\"destination\"") _ 1 14
-    wrJReversedDistinctSuffix1 rfl
-
-private theorem wrJReversedDistinctSuffix15 :
-    (literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 15 =
-      (literal "\"/tmp/a\\\"b\\\\c\"") ++ [44] ++ (literal "\"id\"") ++
-        [58] ++ (literal "\"A\"") ++ [125] ++
-        [] :=
-  wrJDropChunk (literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}") [58] _ 14 15
-    wrJReversedDistinctSuffix14 rfl
-
-private theorem wrJReversedDistinctSuffix29 :
-    (literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 29 =
-      [44] ++ (literal "\"id\"") ++ [58] ++
-        (literal "\"A\"") ++ [125] ++
-        [] :=
-  wrJDropChunk (literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}") (literal "\"/tmp/a\\\"b\\\\c\"") _ 15 29
-    wrJReversedDistinctSuffix15 rfl
-
-private theorem wrJReversedDistinctSuffix30 :
-    (literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 30 =
-      (literal "\"id\"") ++ [58] ++ (literal "\"A\"") ++
-        [125] ++
-        [] :=
-  wrJDropChunk (literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}") [44] _ 29 30
-    wrJReversedDistinctSuffix29 rfl
-
-private theorem wrJReversedDistinctSuffix34 :
-    (literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 34 =
-      [58] ++ (literal "\"A\"") ++ [125] ++
-        [] :=
-  wrJDropChunk (literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}") (literal "\"id\"") _ 30 34
-    wrJReversedDistinctSuffix30 rfl
-
-private theorem wrJReversedDistinctSuffix35 :
-    (literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 35 =
-      (literal "\"A\"") ++ [125] ++
-        [] :=
-  wrJDropChunk (literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}") [58] _ 34 35
-    wrJReversedDistinctSuffix34 rfl
-
-private theorem wrJReversedDistinctSuffix38 :
-    (literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 38 =
-      [125] ++
-        [] :=
-  wrJDropChunk (literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}") (literal "\"A\"") _ 35 38
-    wrJReversedDistinctSuffix35 rfl
-
-private theorem wrJReversedDistinctSuffix39 :
-    (literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 39 =
-      [] :=
-  wrJDropChunk (literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}") [125] _ 38 39
-    wrJReversedDistinctSuffix38 rfl
-
-private theorem wrJReversedDistinctStep0 :
-    next ⟨0, (literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 0⟩ =
-      .success (tokenLook ⟨.openBrace, [123], 0⟩ ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 1)) := by
-  have cursor : (literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 0 = [123] ++ ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 1) := by
-    rw [wrJReversedDistinctSuffix0, wrJReversedDistinctSuffix1] <;> rfl
-  exact wrJReadAt 0 _ _ _ cursor
-    ((nextBracesAndSeparators 0 ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 1)).1)
-
-private theorem wrJReversedDistinctStep1 :
-    next ⟨1, (literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 1⟩ =
-      .success (tokenLook ⟨.str, (literal "\"destination\""), 1⟩ ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 14)) := by
-  have cursor : (literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 1 = (literal "\"destination\"") ++ (58 :: ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 15)) := by
-    rw [wrJReversedDistinctSuffix1, wrJReversedDistinctSuffix15] <;> rfl
-  exact wrJReadAt 1 _ _ _ cursor
-    ((nextLiteralKey "destination" wrJNameDestination 1 ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 15)).1)
-
-private theorem wrJReversedDistinctStep14 :
-    next ⟨14, (literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 14⟩ =
-      .success (tokenLook ⟨.colon, [58], 14⟩ ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 15)) := by
-  have cursor : (literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 14 = [58] ++ ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 15) := by
-    rw [wrJReversedDistinctSuffix14, wrJReversedDistinctSuffix15] <;> rfl
-  exact wrJReadAt 14 _ _ _ cursor
-    ((nextBracesAndSeparators 14 ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 15)).2.2.1)
-
-private theorem wrJReversedDistinctScan15 :
-    scanQ ((literal "\"/tmp/a\\\"b\\\\c\"") ++ (literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 29) =
-      some ((literal "\"/tmp/a\\\"b\\\\c\""), (literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 29) := rfl
-
-private theorem wrJReversedDistinctWell15 :
-    wireString (literal "\"/tmp/a\\\"b\\\\c\"") = true := rfl
-
-private theorem wrJReversedDistinctRead15 :
-    coreRead (literal "\"/tmp/a\\\"b\\\\c\"") = some (literal "/tmp/a\"b\\c") := rfl
-
-private theorem wrJReversedDistinctStep15 :
-    next ⟨15, (literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 15⟩ =
-      .success (tokenLook ⟨.str, (literal "\"/tmp/a\\\"b\\\\c\""), 15⟩ ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 29)) := by
-  have cursor : (literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 15 = (literal "\"/tmp/a\\\"b\\\\c\"") ++ ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 29) := by
-    rw [wrJReversedDistinctSuffix15, wrJReversedDistinctSuffix29] <;> rfl
-  exact wrJReadAt 15 _ _ _ cursor
-    (wrJNextQuote 15 ((literal "\"/tmp/a\\\"b\\\\c\"").drop 1) ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 29) wrJReversedDistinctScan15)
-
-private theorem wrJReversedDistinctStep29 :
-    next ⟨29, (literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 29⟩ =
-      .success (tokenLook ⟨.comma, [44], 29⟩ ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 30)) := by
-  have cursor : (literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 29 = [44] ++ ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 30) := by
-    rw [wrJReversedDistinctSuffix29, wrJReversedDistinctSuffix30] <;> rfl
-  exact wrJReadAt 29 _ _ _ cursor
-    ((nextBracesAndSeparators 29 ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 30)).2.2.2)
-
-private theorem wrJReversedDistinctStep30 :
-    next ⟨30, (literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 30⟩ =
-      .success (tokenLook ⟨.str, (literal "\"id\""), 30⟩ ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 34)) := by
-  have cursor : (literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 30 = (literal "\"id\"") ++ (58 :: ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 35)) := by
-    rw [wrJReversedDistinctSuffix30, wrJReversedDistinctSuffix35] <;> rfl
-  exact wrJReadAt 30 _ _ _ cursor
-    ((nextLiteralKey "id" wrJNameId 30 ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 35)).1)
-
-private theorem wrJReversedDistinctStep34 :
-    next ⟨34, (literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 34⟩ =
-      .success (tokenLook ⟨.colon, [58], 34⟩ ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 35)) := by
-  have cursor : (literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 34 = [58] ++ ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 35) := by
-    rw [wrJReversedDistinctSuffix34, wrJReversedDistinctSuffix35] <;> rfl
-  exact wrJReadAt 34 _ _ _ cursor
-    ((nextBracesAndSeparators 34 ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 35)).2.2.1)
-
-private theorem wrJReversedDistinctScan35 :
-    scanQ ((literal "\"A\"") ++ (literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 38) =
-      some ((literal "\"A\""), (literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 38) := rfl
-
-private theorem wrJReversedDistinctWell35 :
-    wireString (literal "\"A\"") = true := rfl
-
-private theorem wrJReversedDistinctRead35 :
-    coreRead (literal "\"A\"") = some (literal "A") := rfl
-
-private theorem wrJReversedDistinctStep35 :
-    next ⟨35, (literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 35⟩ =
-      .success (tokenLook ⟨.str, (literal "\"A\""), 35⟩ ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 38)) := by
-  have cursor : (literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 35 = (literal "\"A\"") ++ ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 38) := by
-    rw [wrJReversedDistinctSuffix35, wrJReversedDistinctSuffix38] <;> rfl
-  exact wrJReadAt 35 _ _ _ cursor
-    (wrJNextQuote 35 ((literal "\"A\"").drop 1) ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 38) wrJReversedDistinctScan35)
-
-private theorem wrJReversedDistinctStep38 :
-    next ⟨38, (literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 38⟩ =
-      .success (tokenLook ⟨.closeBrace, [125], 38⟩ []) := by
-  have cursor : (literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 38 = [125] ++ ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 39) := by
-    rw [wrJReversedDistinctSuffix38, wrJReversedDistinctSuffix39] <;> rfl
-  exact wrJReadAt 38 _ _ _ cursor
-    ((nextBracesAndSeparators 38 ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 39)).2.1)
-
-private theorem wrJReversedDistinctStep39 :
-    next ⟨39, (literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 39⟩ =
-      .success (tokenLook ⟨.eof, [], 39⟩ [] (some .eof)) := by
-  exact wrJReadAt 39 _ _ _ wrJReversedDistinctSuffix39
-    ((nextEnd 39 []).1)
-
-private theorem wrJReversedDistinctAtom15 :
-    wireValue 38 1 1 (tokenLook ⟨.str, (literal "\"/tmp/a\\\"b\\\\c\""), 15⟩ ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 29)) =
-      .success (⟨2, 1, []⟩, ⟨29, ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 29)⟩) ∧
-    coreValue 38 1 (tokenLook ⟨.str, (literal "\"/tmp/a\\\"b\\\\c\""), 15⟩ ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 29)) =
-      .success (J.str (literal "/tmp/a\"b\\c"), ⟨1, 1, []⟩, tokenLook ⟨.comma, [44], 29⟩ ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 30)) := by
-  exact stringPasses 37 1 1 15 (literal "\"/tmp/a\\\"b\\\\c\"")
-    (literal "/tmp/a\"b\\c") ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 29) (tokenLook ⟨.comma, [44], 29⟩ ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 30))
-    (by decide) wrJReversedDistinctWell15 wrJReversedDistinctRead15 wrJReversedDistinctStep29
-
-private theorem wrJReversedDistinctAtom35 :
-    wireValue 37 1 2 (tokenLook ⟨.str, (literal "\"A\""), 35⟩ ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 38)) =
-      .success (⟨3, 1, []⟩, ⟨38, ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 38)⟩) ∧
-    coreValue 37 1 (tokenLook ⟨.str, (literal "\"A\""), 35⟩ ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 38)) =
-      .success (J.str (literal "A"), ⟨1, 1, []⟩, tokenLook ⟨.closeBrace, [125], 38⟩ []) := by
-  exact stringPasses 36 1 2 35 (literal "\"A\"")
-    (literal "A") ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 38) (tokenLook ⟨.closeBrace, [125], 38⟩ [])
-    (by decide) wrJReversedDistinctWell35 wrJReversedDistinctRead35 wrJReversedDistinctStep38
-
-private theorem wrJReversedDistinctWire0 :
-    wireValue 40 0 0 (tokenLook ⟨.openBrace, [123], 0⟩ ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 1)) =
-      .success (⟨3, 1, [namedEvent 1 "destination" 1, namedEvent 1 "id" 2]⟩, ⟨39, []⟩) := by
-  let at1 := tokenLook ⟨.str, (literal "\"destination\""), 1⟩ ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 14)
-  let at14 := tokenLook ⟨.colon, [58], 14⟩ ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 15)
-  let at15 := tokenLook ⟨.str, (literal "\"/tmp/a\\\"b\\\\c\""), 15⟩ ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 29)
-  let at29 := tokenLook ⟨.comma, [44], 29⟩ ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 30)
-  let at30 := tokenLook ⟨.str, (literal "\"id\""), 30⟩ ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 34)
-  let at34 := tokenLook ⟨.colon, [58], 34⟩ ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 35)
-  let at35 := tokenLook ⟨.str, (literal "\"A\""), 35⟩ ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 38)
-  let at38 := tokenLook ⟨.closeBrace, [125], 38⟩ []
-  have key30 : wireKey at30 [literal "destination"] = .success (literal "id") := by
-    exact wrJLiteralWireKey "id" wrJNameId 30 ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 35) [literal "destination"]
-      (by decide) (by decide)
-  have members30 := wireLastMember 37 1 2 [literal "destination"]
-    at30 at34 at35 at38 (literal "id") ⟨3, 1, []⟩ ⟨38, ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 38)⟩
-    key30 wrJReversedDistinctStep34 rfl wrJReversedDistinctStep35 wrJReversedDistinctAtom35.1 wrJReversedDistinctStep38 rfl
-  have key1 : wireKey at1 [] = .success (literal "destination") := by
-    exact wrJLiteralWireKey "destination" wrJNameDestination 1 ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 15) []
-      (by decide) (by decide)
-  have members1 := wireMoreMembers 38 1 1 []
-    at1 at14 at15 at29 at30 (literal "destination") ⟨2, 1, []⟩
-    ⟨3, 1, [namedEvent 1 "id" 2]⟩ ⟨29, ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 29)⟩ ⟨39, []⟩
-    key1 wrJReversedDistinctStep14 rfl wrJReversedDistinctStep15 wrJReversedDistinctAtom15.1
-    wrJReversedDistinctStep29 rfl wrJReversedDistinctStep30 members30
-  exact wireNonemptyObject 39 0 0 0 ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 1) at1
-    ⟨3, 1, [namedEvent 1 "destination" 1, namedEvent 1 "id" 2]⟩ ⟨39, []⟩ (by decide) (by decide) wrJReversedDistinctStep1
-    (show K.str ≠ K.closeBrace by decide) members1
-
-private theorem wrJReversedDistinctCore0 :
-    coreValue 40 0 (tokenLook ⟨.openBrace, [123], 0⟩ ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 1)) =
-      .success (J.obj [(literal "destination", J.str (literal "/tmp/a\"b\\c")), (literal "id", J.str (literal "A"))], ⟨0, 1, [namedEvent 1 "destination" 1, namedEvent 1 "id" 2]⟩,
-        tokenLook ⟨.eof, [], 39⟩ [] (some .eof)) := by
-  let at1 := tokenLook ⟨.str, (literal "\"destination\""), 1⟩ ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 14)
-  let at14 := tokenLook ⟨.colon, [58], 14⟩ ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 15)
-  let at15 := tokenLook ⟨.str, (literal "\"/tmp/a\\\"b\\\\c\""), 15⟩ ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 29)
-  let at29 := tokenLook ⟨.comma, [44], 29⟩ ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 30)
-  let at30 := tokenLook ⟨.str, (literal "\"id\""), 30⟩ ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 34)
-  let at34 := tokenLook ⟨.colon, [58], 34⟩ ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 35)
-  let at35 := tokenLook ⟨.str, (literal "\"A\""), 35⟩ ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 38)
-  let at38 := tokenLook ⟨.closeBrace, [125], 38⟩ []
-  let at39 := tokenLook ⟨.eof, [], 39⟩ [] (some .eof)
-  have members30 := coreLastMember 37 1 [(literal "destination", J.str (literal "/tmp/a\"b\\c"))] true
-    at30 at34 at35 at38 (literal "id") (J.str (literal "A")) ⟨1, 1, []⟩
-    rfl (nextLiteralKey "id" wrJNameId 30 ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 35)).2.2 wrJReversedDistinctStep34 rfl wrJReversedDistinctStep35 wrJReversedDistinctAtom35.2 rfl (by decide)
-  have members1 := coreMoreMembers 38 1 [] [(literal "destination", J.str (literal "/tmp/a\"b\\c")), (literal "id", J.str (literal "A"))] false false
-    at1 at14 at15 at29 at30 at38 (literal "destination") (J.str (literal "/tmp/a\"b\\c"))
-    ⟨1, 1, []⟩ 1 [namedEvent 1 "id" 2]
-    rfl (nextLiteralKey "destination" wrJNameDestination 1 ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 15)).2.2 wrJReversedDistinctStep14 rfl wrJReversedDistinctStep15 wrJReversedDistinctAtom15.2
-    rfl (by decide) wrJReversedDistinctStep30 members30
-  exact coreObject 39 0 0 ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 1) at1 at38 at39
-    [(literal "destination", J.str (literal "/tmp/a\"b\\c")), (literal "id", J.str (literal "A"))] 1 [namedEvent 1 "destination" 1, namedEvent 1 "id" 2]
-    (by decide) wrJReversedDistinctStep1 members1 rfl wrJReversedDistinctStep39
-
-private theorem wrJReversedDistinctHead :
-    (literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").head? = some 123 := rfl
-
-private theorem wrJReversedDistinctLength :
-    (literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").length = 39 := rfl
-
-private theorem wrJReversedDistinctCanonical :
-    CanonicalUtf8 (literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}") := asciiCanonical (literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}") rfl
-
-private theorem wrJReversedDistinctBound :
-    (literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").length ≤ 65536 := by
-  rw [wrJReversedDistinctLength] <;> decide
-
-private theorem wrJReversedDistinctPasses :
-    preflight 65536 (literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}") = .success (⟨3, 1, [namedEvent 1 "destination" 1, namedEvent 1 "id" 2]⟩, ⟨.eof, [], 39⟩) ∧
-    parseCore (literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}") = .success (J.obj [(literal "destination", J.str (literal "/tmp/a\"b\\c")), (literal "id", J.str (literal "A"))], ⟨0, 1, [namedEvent 1 "destination" 1, namedEvent 1 "id" 2]⟩, ⟨.eof, [], 39⟩) ∧
-    wireObject 65536 (literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}") = .success (J.obj [(literal "destination", J.str (literal "/tmp/a\"b\\c")), (literal "id", J.str (literal "A"))]) := by
-  exact parseFinishFromWalks (literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}") 65536 (tokenLook ⟨.openBrace, [123], 0⟩ ((literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 1))
-    ⟨3, 1, [namedEvent 1 "destination" 1, namedEvent 1 "id" 2]⟩
-    ⟨0, 1, [namedEvent 1 "destination" 1, namedEvent 1 "id" 2]⟩
-    [(literal "destination", J.str (literal "/tmp/a\"b\\c")), (literal "id", J.str (literal "A"))]
-    wrJReversedDistinctHead wrJReversedDistinctCanonical wrJReversedDistinctBound wrJReversedDistinctStep0
-    wrJReversedDistinctWire0 wrJReversedDistinctCore0
-
-private theorem wrJReversedOrder :
-    ([namedEvent 1 "destination" 1, namedEvent 1 "id" 2]).map EntryEvent.key ≠
-      (savedKeyOrder .attachmentsDownload (fixtureTail .download)).map literal := by decide
-
-private theorem reversedDistinctKeyControl :
-    let b := literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}"
-    let j := J.obj [(literal "destination", .str (literal "/tmp/a\"b\\c")),
-      (literal "id", .str [65])]
-    let events := [namedEvent 1 "destination" 1, namedEvent 1 "id" 2]
-    preflight 65536 b = .success (⟨3, 1, events⟩, ⟨.eof, [], 39⟩) ∧
-    parseCore b = .success (j, ⟨0, 1, events⟩, ⟨.eof, [], 39⟩) ∧
-    events.map EntryEvent.key ≠ (savedKeyOrder .attachmentsDownload (fixtureTail .download)).map literal := by
-  exact ⟨wrJReversedDistinctPasses.1, wrJReversedDistinctPasses.2.1, wrJReversedOrder⟩
+  exact ⟨wrFSize45.trans (congrArg
+      (fun rest : Bytes => Step.success (tokenLook ⟨.integer, [49], 45⟩ rest)) wrJSizeTail46),
+    wrFSize46.trans (congrArg
+      (fun rest : Bytes => Step.success (tokenLook ⟨.closeBrace, [125], 46⟩ rest)) wrJSizeTail47),
+    wrFSize47⟩
 
 end WrikeVariables
