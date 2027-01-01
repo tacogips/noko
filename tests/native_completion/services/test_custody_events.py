@@ -482,15 +482,20 @@ class CustodyEventTest(unittest.TestCase):
             with self.subTest(park=park):
                 self.assertEqual(select_cut(park, prefix), (NO_CUT, prefix))
 
-        for op, site, source, target in (
-            ("join", "join", "A", N), ("discard", "unwind", N, "pendingValue"),
-            ("discard", "unwind", N, "lostCustody"),
+        lost_custody = label("discard", 1, N, site="unwind", target="lostCustody")
+        for stimulus in (
+            label("join", 1, "X", source="A"),
+            label("discard", 1, "X", site="unwind", target="pendingValue"),
+            lost_custody,
         ):
-            with self.subTest(op=op, target=target):
-                reason, updated = select_cut(label(op, 1, "X", source=source, site=site, target=target), prefix)
+            with self.subTest(op=stimulus.op, target=stimulus.target):
+                reason, updated = select_cut(stimulus, prefix)
                 self.assertEqual(reason, NO_CUT)
                 self.assertEqual(updated.delivery, replace(prefix.delivery, blocked=True))
                 self.assertIs(updated.export, prefix.export)
+
+        with self.assertRaisesRegex(InvalidEvidence, r"^stimulus tuple$"):
+            select_cut(replace(lost_custody, actor="X"), prefix)
 
     def test_cleanup_keeps_started_worker_order_across_edges(self):
         prefix, consumed = Prefix(), ()
