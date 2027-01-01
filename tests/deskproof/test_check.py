@@ -1,10 +1,14 @@
 """Unit controls for the Desk replay plans and saved handoff preflight."""
 
+from contextlib import redirect_stderr, redirect_stdout
 import hashlib
+from io import StringIO
 import json
+import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -280,6 +284,143 @@ class InvocationTests(unittest.TestCase):
                                          "load_files": list(map(str, loads))}))
             with self.subTest(sources=sources, loads=loads), self.assertRaisesRegex(ValueError, "duplicate or missing"):
                 check.dependency_closure(graph, (source,), (fixture,))
+
+
+class OutputLocationTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name).resolve()
+        self.root = self.base / "checkout"
+        self.root.mkdir()
+        self.slot = self.root / ".raven"
+        self.raven = self.root / "bin/raven"
+        self.raven.parent.mkdir()
+        self.raven.touch(mode=0o700)
+        self.odin = self.base / "odin"
+        self.odin.touch(mode=0o700)
+        self.store = self.base / "raven output"
+        self.store.mkdir(mode=0o700)
+        self.parent = self.store / "nested"
+        self.parent.mkdir(mode=0o700)
+        self.output = self.parent / "preflight"
+        self.scratch = self.base / "scratch"
+        self.scratch.mkdir(mode=0o700)
+        self.env = {"HOME": str(self.base), "RAVEN_BUILD_ROOT": str(self.store), "IGNORED": "test"}
+
+        self.enterContext(patch.dict(os.environ, self.env, clear=True))
+        self.enterContext(patch.object(check, "ROOT", self.root))
+        self.enterContext(patch.object(check.sys, "platform", "darwin"))
+        self.discover = self.enterContext(patch.object(check.subprocess, "run"))
+        self.discover.return_value.stdout = f"{self.store}\n".encode()
+        self.preflight = self.enterContext(patch.object(check, "preflight", side_effect=self.record_preflight))
+        self.calls = []
+
+    def record_preflight(self, odin, scratch, output, mode):
+        self.assertEqual(odin, self.odin)
+        self.assertEqual(scratch.parent, self.scratch)
+        self.assertEqual(output.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(mode, "none")
+        self.calls.append(output)
+
+    def run_main(self, output, expected=0):
+        with redirect_stdout(StringIO()), redirect_stderr(StringIO()) as stderr:
+            result = check.main(["saved-handoff", "--odin", str(self.odin), "--scratch-parent",
+                                 str(self.scratch), "--output", str(output)])
+        self.assertEqual(result, expected, stderr.getvalue())
+
+    def assert_refused(self, output):
+        self.run_main(output, expected=1)
+        self.preflight.assert_not_called()
+
+    def test_configured_root_admits_nested_output_with_symlinked_dot_raven(self):
+        self.slot.symlink_to(self.store)
+        with patch.dict(os.environ, {"RAVEN_OUTPUT_DIR": str(self.store)}):
+            self.assert_refused(self.slot / "nested/alias")
+            self.run_main(self.output)
+        self.discover.assert_not_called()
+        self.assertTrue(self.slot.is_symlink())
+        self.assertEqual(self.calls, [self.output])
+        self.assertEqual(json.loads((self.output / "preflight.json").read_text()), {
+            "scope": "saved-handoff", "mode": "none", "exit": 0,
+            "replays": [case.name for case in check.CASES],
+            "controls": [name for name, _ in check.CONTROLS],
+        })
+
+    def test_project_query_admits_nested_output_without_dot_raven(self):
+        self.run_main(self.output)
+        self.discover.assert_called_once_with(
+            (str(self.raven), "home", "--project", str(self.root)), cwd=self.root,
+            env={"HOME": str(self.base), "RAVEN_BUILD_ROOT": str(self.store),
+                 "PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, check=True, timeout=30,
+        )
+        self.assertFalse(self.slot.exists())
+        self.assertEqual(self.calls, [self.output])
+
+    def test_project_query_preserves_physical_dot_raven(self):
+        self.slot.mkdir(mode=0o700)
+        self.discover.return_value.stdout = f"{self.slot}\n".encode()
+        output = self.slot / "preflight"
+        self.run_main(output)
+        self.assertEqual(self.calls, [output])
+
+    def test_explicit_empty_relative_aliased_or_overlapping_root_is_refused(self):
+        alias = self.base / "alias"
+        alias.symlink_to(self.store)
+        other_checkout_directory = self.root / "sources"
+        other_checkout_directory.mkdir()
+        for root in ("", "relative", alias, self.base, self.root, other_checkout_directory,
+                     self.odin, str(self.store / "nested/..")):
+            with self.subTest(root=root), patch.dict(os.environ, {"RAVEN_OUTPUT_DIR": str(root)}):
+                self.assert_refused(self.output)
+        self.discover.assert_not_called()
+        self.assertFalse(self.output.exists())
+
+    def test_output_must_be_canonical_new_and_disjoint_from_scratch(self):
+        self.scratch = self.store / "scratch"
+        self.scratch.mkdir(mode=0o700)
+        alias = self.store / "alias"
+        alias.symlink_to(self.parent)
+        escape = self.store / "escape"
+        escape.symlink_to(self.root)
+        existing = self.parent / "existing"
+        existing.mkdir()
+        dangling = self.parent / "dangling"
+        dangling.symlink_to(self.base / "missing")
+        regular = self.parent / "file"
+        regular.touch()
+        with patch.dict(os.environ, {"RAVEN_OUTPUT_DIR": str(self.store)}):
+            for output in (
+                "", "relative", self.store, self.root / "new", self.scratch / "new", self.scratch,
+                self.parent / "../traversal", f"{self.parent}/./dot", alias / "new", escape / "new",
+                self.parent / "missing/new", existing, dangling, regular,
+            ):
+                with self.subTest(output=output):
+                    self.assert_refused(output)
+        self.assertEqual(set(self.parent.iterdir()), {existing, dangling, regular})
+        self.assertEqual(list(self.scratch.iterdir()), [])
+        self.assertFalse((self.root / "new").exists())
+        self.assertFalse((self.store / "traversal").exists())
+
+    def test_failed_or_malformed_project_query_is_refused(self):
+        for reply in (b"", b"relative\n", b"\xff", f"{self.store}\n\n".encode(),
+                      f"{self.store}/nested/..\n".encode()):
+            with self.subTest(reply=reply):
+                self.discover.return_value.stdout = reply
+                self.assert_refused(self.output)
+        for error in (subprocess.CalledProcessError(1, "raven"), subprocess.TimeoutExpired("raven", 30)):
+            with self.subTest(error=error):
+                self.discover.side_effect = error
+                self.assert_refused(self.output)
+        self.assertFalse(self.output.exists())
+
+    def test_project_query_refuses_aliased_executable(self):
+        self.raven.unlink()
+        self.raven.symlink_to(self.odin)
+        self.assert_refused(self.output)
+        self.discover.assert_not_called()
+        self.assertFalse(self.output.exists())
 
 
 class DirectedTests(unittest.TestCase):

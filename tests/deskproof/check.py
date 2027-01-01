@@ -559,33 +559,65 @@ def preflight(odin, scratch, output, mode):
     check_inputs()
 
 
+def absolute_path(value, label):
+    path = Path(value)
+    require(path.is_absolute() and path.anchor == "/" and ".." not in path.parts
+            and value == str(path) and not any(ord(char) < 32 or ord(char) == 127 for char in value),
+            f"expected canonical absolute {label}: {value!r}")
+    return path
+
+
+def raven_output_root():
+    value = os.environ.get("RAVEN_OUTPUT_DIR")
+    if value is None:
+        raven = ROOT / "bin/raven"
+        evidence._canonical(raven)
+        require(raven.is_file() and os.access(raven, os.X_OK), "checkout Raven executable is unavailable")
+        env = {key: os.environ[key] for key in ("HOME", "XDG_CONFIG_HOME", "RAVEN_BUILD_ROOT")
+               if key in os.environ}
+        env.update(PATH="/usr/bin:/bin", LC_ALL="C")
+        result = subprocess.run((str(raven), "home", "--project", str(ROOT)), cwd=ROOT, env=env,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, check=True, timeout=30)
+        value = result.stdout.decode("utf-8").removesuffix("\n")
+    root = absolute_path(value, "Raven output root")
+    evidence._canonical(root)
+    require(root.is_dir(), f"Raven output root is not a directory: {root}")
+    # Preserve the physical in-checkout layout as well as Raven's external layouts.
+    require(root == ROOT / ".raven" or
+            not (root.is_relative_to(ROOT) or ROOT.is_relative_to(root)),
+            f"Raven output root overlaps the checkout: {root}")
+    return root
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("scope", choices=("saved-handoff",))
     parser.add_argument("--odin", type=Path, required=True, help="resolved pinned Odin executable")
     parser.add_argument("--scratch-parent", type=Path, required=True, help="resolved odin_paths.py output")
-    parser.add_argument("--output", type=Path, required=True, help="new directory under checkout .raven")
+    parser.add_argument("--output", required=True, help="new canonical directory under the Raven output root")
     options = parser.parse_args(argv)
     try:
         require(sys.platform == "darwin", "saved handoff preflight requires Darwin")
         evidence._canonical(options.odin)
         require(os.access(options.odin, os.X_OK), "Odin executable is unavailable")
         evidence._directory(options.scratch_parent)
-        output = options.output
+        output = absolute_path(options.output, "output path")
+        root = raven_output_root()
+        require(root in output.parents, f"output must be below the Raven output root: {root}")
+        scratch_parent = options.scratch_parent
+        require(not (output.is_relative_to(scratch_parent) or scratch_parent.is_relative_to(output)),
+                f"output overlaps the scratch parent: {scratch_parent}")
         evidence._canonical(output.parent)
-        require(output.is_absolute() and ".." not in output.parts
-                and (ROOT / ".raven") in output.parents and output.name not in ("", ".."),
-                "output must be a new directory under checkout .raven")
         mode = check_modes.tool().removeprefix("-o:")
-        output.mkdir(mode=0o700)
-        with tempfile.TemporaryDirectory(prefix="run.", dir=options.scratch_parent) as scratch:
+        evidence._mkdir(output)
+        with tempfile.TemporaryDirectory(prefix="run.", dir=scratch_parent) as scratch:
             preflight(options.odin, Path(scratch), output, mode)
         evidence._write(output / "preflight.json", evidence._json({
             "scope": "saved-handoff", "mode": mode, "exit": 0,
             "replays": [case.name for case in CASES], "controls": [name for name, _ in CONTROLS],
         }))
         print(f"Saved handoff preflight passed. Logs at {output}")
-    except (OSError, ValueError, native_tests.Rejected) as error:
+    except (OSError, ValueError, native_tests.Rejected, subprocess.SubprocessError) as error:
         print(f"Saved handoff preflight failed ({options.output}): {error}", file=sys.stderr)
         return 1
     return 0
