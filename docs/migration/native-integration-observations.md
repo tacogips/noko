@@ -2030,3 +2030,38 @@ in `qemflow242.receipt`. The SHA-256 of `qemflow242.log` is
 These observations cover local consumers. The Emaki selection issue,
 full package checks, formal evidence, platform runs and final integration
 are still open.
+
+## Rich lasso in Emaki on 2027-01-02
+
+Noko `0b66e775e` advances Emaki from `24c68221` to `ec115f22`.
+The new Emaki code aligns Rich hit boxes with the painted text and
+keeps a selection live after wheel input that leaves the published
+pixel position unchanged. The first diagnostic exposed an overlapping
+ink sample. The paired readback now isolates the punctuation. A second
+fixture had two panes of one kind, which the workspace rejects. The
+working test uses Code, Rich and Document.
+
+* At `a398f441`, all 12 control strokes used the original ink boxes
+  at 1x and 2x. Removing just the inset selected the following sentence
+  at the first stop (`emoi246.log`, `emneg246b.log`, `emiseal246.log`).
+* At `ec115f22`, all four workspace tests passed. The selection held
+  for seven small wheel steps at 1x and three at 2x. With the old scroll
+  expression, both the frame and text checks failed at the first step
+  at each scale, after the input had been accepted without painting
+  (`emff249.log`, `emfneg249b.log`, `emfseal249b.log`). The first
+  control failed to compile and supplied no runtime evidence.
+* Host tests (165), consumers (95) and the selected editor test passed
+  at `374443b6`. The next change touched only the workspace test
+  fixture. Safety, package boundaries and check planning passed on
+  the final pin (`emfsafe249.log`).
+
+Noko uses the unchanged list navigation code and Gekko through Emaki.
+The two modified production files are in Emaki's workspace host.
+The earlier 49 Noko tests and shell source checks at `80b0611df` still
+cover these consumers. No new Noko test run is claimed for this pin.
+The private checkout contained 26 verified submodule entries
+(`emimpact250c.log`, `verlinks250.log`).
+
+A painted media-box case remains untested. The browser launch manifest
+still needs the final dependency set. Formal comparison, platform and
+release checks and the complete integration test remain open.
