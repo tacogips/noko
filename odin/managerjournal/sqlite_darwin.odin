@@ -7,7 +7,7 @@ package managerjournal
 
 import "core:strings"
 
-foreign import sqlite "../../vendor/hako/.raven/libhako_sqlite.a"
+foreign import sqlite "../../vendor/hako/lib/libhako_sqlite.a"
 @(default_calling_convention = "c")
 foreign sqlite {
 	@(private)

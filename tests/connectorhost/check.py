@@ -27,6 +27,8 @@ VET = "-vet-packages:main,aicli,pdfcli,flowgraph,flowapi,flowrun,operator,docume
 
 UNIT_CONTROLS = {
     # mutant: tests of which at least one must fail
+    "old_pin_unread": ("a_store_with_a_superseded_pin_opens_and_never_runs",),
+    "any_stored_pin": ("a_store_with_a_superseded_pin_opens_and_never_runs",),
     "drop_owner": ("admit_binds_every_field",),
     "drop_pin": ("admit_binds_every_field",),
     "drop_generation": ("admit_binds_every_field",),

@@ -510,7 +510,7 @@ definition_history_audit_upgrade_keeps_rows_and_fails_closed :: proc(t: ^testing
  }
 }
 
-foreign import history_sqlite "../../vendor/hako/.raven/libhako_sqlite.a"
+foreign import history_sqlite "../../vendor/hako/lib/libhako_sqlite.a"
 foreign history_sqlite {
  sqlite3_trace_v2 :: proc "c" (db: rawptr, mask: u32, callback: proc "c" (u32, rawptr, rawptr, rawptr) -> i32, arg: rawptr) -> i32 ---
 }

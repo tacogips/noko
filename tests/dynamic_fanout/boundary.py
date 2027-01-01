@@ -65,14 +65,10 @@ def compiler_graph(tree, entry, work, tests):
     # Vendor is linked in the staged mirrors. Map any physical vendor path
     # back to the same package name as the corresponding relative import.
     vendor = (tree / "vendor").resolve()
-    generated = vendor / "odin-http-client/.raven"
-    tls = generated.resolve()
     odin = Path(subprocess.check_output(["odin", "root"], text=True).strip()).resolve()
 
     def local(path):
         path = path.resolve()
-        if path.is_relative_to(tls):
-            return Path("vendor/odin-http-client/.raven") / path.relative_to(tls)
         if path.is_relative_to(tree):
             return path.relative_to(tree)
         if path.is_relative_to(vendor):

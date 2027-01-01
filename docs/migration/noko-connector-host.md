@@ -80,7 +80,7 @@ The host, catalog registration, tests, Quint model, Lean theorem, replay, oracle
 
 Retry notes for the next attempt:
 
-- `odin/connectors/host/pins.lock` holds placeholder zeros. The gate prints the exact expected lines on its first pins step. Copy them into the lock and rerun. The adapter and handler sources are fingerprint inputs, so any later edit to them needs a new lock.
+- The pins step recomputes and checks `odin/connectors/host/pins.lock`. Changes to fingerprinted adapter or handler sources, or to the PDF revision, require updated pins. Retain a superseded pin as an `old` line so existing stores remain readable and the slot cannot authorize execution.
 - Root discovery in the operator was not extended. `noko connector list` is the only place the three operations appear. The root help check asserts that no connector text leaks into it.
 - The store protocol reimplements the localconfig confined protocol for this package. It does not reuse that code.
 - Gmail, providers and dependency gitlinks are untouched.

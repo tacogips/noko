@@ -177,11 +177,14 @@ set -eu
 . scripts/check-modes.sh
 mkdir -p .raven
 work="$RAVEN_RUN_DIR"
-mkdir "$work/ok" "$work/ignore_term" "$work/effort_medium"
+set -- "$work/ok" "$work/ignore_term" "$work/effort_medium" \
+  "$work/conversation_create" "$work/conversation_resume" "$work/conversation_missing" \
+  "$work/conversation_conflict" "$work/conversation_wrong"
+mkdir "$@"
 odin build vendor/miko/claude/tests/fixture $check_plain -vet -out:"$work/fake claude"
 for mode in $check_modes; do
   odin build vendor/miko/tests/process -vet -o:"$mode" -out:"$work/process"
-  python -c 'import subprocess,sys;subprocess.run(sys.argv[1:],timeout=15,check=True)' "$work/process" "$work/fake claude" "$work/ok" "$work/ignore_term" "$work/effort_medium"
+  python -c 'import subprocess,sys;subprocess.run(sys.argv[1:],timeout=15,check=True)' "$work/process" "$work/fake claude" "$@"
   odin build vendor/miko/tests/stream -vet -o:"$mode" -out:"$work/stream"
   "$work/stream"
 done
@@ -304,6 +307,7 @@ run = [
   "python .agents/skills/odin-package-design/scripts/deps.py odin/flowcore --require odin/flowgraph --forbid odin/flowrun --forbid odin/adapter --forbid odin/httpgrant --forbid odin/httpturns --forbid odin/agentpolicy --forbid odin/runstate --forbid vendor",
   "python .agents/skills/odin-package-design/scripts/deps.py odin/runstate --require odin/flowcore --forbid odin/flowrun --forbid odin/adapter --forbid odin/httpturns --forbid vendor",
   "python .agents/skills/odin-package-design/scripts/deps.py odin/runstore --require odin/flowcore --forbid odin/flowrun --forbid odin/adapter --forbid odin/httpturns --forbid vendor",
+  "python -B scripts/check_vendor_adoption.py",
 ]
 
 [tasks."build:noko"]
@@ -1041,7 +1045,7 @@ python -B tests/localconfig/admission_check.py "$work/admission" "$work/noko-non
 '''
 
 [tasks."build:hako-sqlite"]
-description = "Build Hako's pinned SQLite amalgamation and archive under its .raven"
+description = "Build Hako's pinned SQLite amalgamation and archive under its lib"
 depends = ["builds:prepare"]
 run = "python -B vendor/hako/scripts/sqlite.py"
 
@@ -1385,7 +1389,7 @@ python -B tests/workhandover/check.py
 '''
 
 [tasks."build:http-tls"]
-description = "Prepare the pinned Odin TLS package for the vendored HTTP client under its .raven"
+description = "Prepare the pinned Odin TLS package for the vendored HTTP client under its odin/tls"
 depends = ["builds:prepare"]
 run = "python -B vendor/odin-http-client/scripts/prepare_tls.py"
 
@@ -3474,7 +3478,7 @@ depends = ["builds:prepare"]
 description = "Build the Noko storage worker against the pinned Soko objectfs adapter. Imports are in-tree relative paths, so no collection is needed. The S3 client and its HTTP build stay out"
 run = '''
 set -eu
-test "$(git -C vendor/soko rev-parse HEAD)" = 10d55f2f41fc92ea4d7319364c2d5d9b7e1368f5
+test "$(git -C vendor/soko rev-parse HEAD)" = "$(git ls-files --stage -- vendor/soko | awk '$1 == 160000 {print $2}')"
 mkdir -p .raven/bin
 work=$(mktemp -d .raven/noko-storage-build.XXXXXXXX)
 odin build odin/cmd/noko-storage -vet -vet-packages:main,storage -o:speed -out:"$work/noko-storage"

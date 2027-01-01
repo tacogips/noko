@@ -21,7 +21,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-HAKO = ROOT / "vendor" / "hako" / ".raven"
+HAKO = ROOT / "vendor" / "hako" / "lib"
 PIN = "65ceee7c97b1ec3db2c2e76a78f3c254abc1d473"
 STAMPED = (
     ("sqlite3.c", HAKO / "amalgamation" / "sqlite3.c"),

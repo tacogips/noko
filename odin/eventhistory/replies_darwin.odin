@@ -10,7 +10,7 @@ import "base:runtime"
 import "core:unicode/utf8"
 import policy "policy"
 
-foreign import sqlite "../../vendor/hako/.raven/libhako_sqlite.a"
+foreign import sqlite "../../vendor/hako/lib/libhako_sqlite.a"
 
 @(private)
 foreign sqlite {

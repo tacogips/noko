@@ -9,7 +9,7 @@ import th "../taskhandover"
 import "core:crypto"
 import "core:sys/posix"
 
-foreign import task_sqlite "../../vendor/hako/.raven/libhako_sqlite.a"
+foreign import task_sqlite "../../vendor/hako/lib/libhako_sqlite.a"
 foreign task_sqlite {
 	@(private)
 	sqlite3_open_v2 :: proc "c" (name: cstring, db: ^rawptr, flags: i32, vfs: cstring) -> i32 ---

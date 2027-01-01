@@ -243,7 +243,7 @@ def gate(pool):
 
     transcripts.controls(require)
     judgement_controls(require)
-    require((HAKO / ".raven/libhako_sqlite.a").exists(), "pinned SQLite archive missing (build:hako-sqlite)")
+    require((HAKO / "lib/libhako_sqlite.a").exists(), "pinned SQLite archive missing (build:hako-sqlite)")
 
     run("parallel-quint-supervisor", [sys.executable, "-B", ROOT / "tests/retrieval/test_parallel_quint.py"])
 

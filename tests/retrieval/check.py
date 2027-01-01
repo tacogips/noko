@@ -163,7 +163,7 @@ def main():
 
     # Reusable pinned SQLite for Hako, built under .raven by Hako's own script.
     run("hako-sqlite", [sys.executable, "-B", HAKO / "scripts/sqlite.py"])
-    archive = HAKO / ".raven/libhako_sqlite.a"
+    archive = HAKO / "lib/libhako_sqlite.a"
     require(archive.exists(), "pinned SQLite archive missing")
 
     # Package boundaries, including everything reachable transitively.

@@ -7,7 +7,7 @@ import "base:runtime"
 // mise task build:hako-sqlite. No system SQLite, no extension loading. Every
 // statement is prepared with bound values and finalized on every exit.
 
-foreign import sqlite "../../../vendor/hako/.raven/libhako_sqlite.a"
+foreign import sqlite "../../../vendor/hako/lib/libhako_sqlite.a"
 foreign import libc "system:c"
 
 @(private)

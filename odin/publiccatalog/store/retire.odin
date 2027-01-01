@@ -17,7 +17,7 @@ import catalog "../../catalog"
 import fp "../../flowplan"
 import host "../../planhost"
 
-foreign import sqlite "../../../vendor/hako/.raven/libhako_sqlite.a"
+foreign import sqlite "../../../vendor/hako/lib/libhako_sqlite.a"
 foreign sqlite {
  sqlite3_prepare_v2 :: proc "c" (db: rawptr, sql: cstring, n: i32, stmt: ^rawptr, tail: ^cstring) -> i32 ---
  sqlite3_step :: proc "c" (stmt: rawptr) -> i32 ---

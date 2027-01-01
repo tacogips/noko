@@ -145,7 +145,7 @@ def main():
     if not scratch_root:
         sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
     scratch_root = Path(os.path.realpath(scratch_root))
-    for prerequisite in (ROOT / ".raven/raven", ROOT / "vendor/hako/.raven/libhako_sqlite.a"):
+    for prerequisite in (ROOT / ".raven/raven", ROOT / "vendor/hako/lib/libhako_sqlite.a"):
         if not prerequisite.exists():
             sys.exit(f"missing prerequisite {prerequisite.relative_to(ROOT)}, run its mise task first")
     evidence = Path(tempfile.mkdtemp(prefix="research-check.", dir=ROOT / ".raven"))

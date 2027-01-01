@@ -543,6 +543,8 @@ if name in {"python", "python3"}:
         os.execv(str(tree / "bin/odin"), args[4:])
     if args[0] != "-B":
         unexpected()
+    if args[:3] == ["-B", "scripts/migration/formal.py", ".raven/raven"]:
+        os.execv(str(tree / args[2]), args[2:])
     if script == ".agents/skills/odin-package-design/scripts/deps.py" and len(args) >= 5:
         if args[2] == "odin/pkgstore/local":
             print(tree / "odin/connectors/secret")
@@ -587,7 +589,9 @@ if name == "raven":
         for directory in ("lean-control", "lean-mutant"):
             if args == ["lean", "prove", str(run / directory / Path(source).name)]:
                 record(kind="proof")
-                sys.exit(int(directory == "lean-mutant"))
+                if directory == "lean-mutant":
+                    sys.exit("error: seeded proof rejected")
+                sys.exit(0)
     unexpected()
 
 if name == "storage-s3" and config["task"] == "storage-soko" and not args:

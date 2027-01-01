@@ -7,7 +7,7 @@ import "core:strings"
 import "core:sys/posix"
 import store "../../pkgstore"
 
-foreign import sqlite "../../../vendor/hako/.raven/libhako_sqlite.a"
+foreign import sqlite "../../../vendor/hako/lib/libhako_sqlite.a"
 foreign sqlite {
  sqlite3_open :: proc "c" (name: cstring, db: ^rawptr) -> i32 ---
  sqlite3_open_v2 :: proc "c" (name: cstring, db: ^rawptr, flags: i32, vfs: cstring) -> i32 ---

@@ -10,7 +10,7 @@ import "../sqlitefile"
 import "core:strings"
 import "core:sys/posix"
 
-foreign import serve_sqlite "../../vendor/hako/.raven/libhako_sqlite.a"
+foreign import serve_sqlite "../../vendor/hako/lib/libhako_sqlite.a"
 
 @(default_calling_convention = "c")
 foreign serve_sqlite {

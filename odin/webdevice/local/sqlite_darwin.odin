@@ -5,7 +5,7 @@ package devicelocal
 // mise task build:hako-sqlite. No system SQLite and no extension loading.
 // Every statement binds its values and is finalized on every exit.
 
-foreign import sqlite "../../../vendor/hako/.raven/libhako_sqlite.a"
+foreign import sqlite "../../../vendor/hako/lib/libhako_sqlite.a"
 
 @(private)
 foreign sqlite {

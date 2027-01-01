@@ -4,7 +4,7 @@ package gcsweep_remove
 import "core:mem"
 import "core:strings"
 
-foreign import gcrm_sqlite "../../../vendor/hako/.raven/libhako_sqlite.a"
+foreign import gcrm_sqlite "../../../vendor/hako/lib/libhako_sqlite.a"
 foreign gcrm_sqlite {
 	@(private)
 	sqlite3_open_v2 :: proc "c" (name: cstring, db: ^rawptr, flags: i32, vfs: cstring) -> i32 ---

@@ -7,7 +7,7 @@ import "core:sys/posix"
 // creates, repairs, syncs or writes a store. See
 // docs/migration/noko-specialist-catalog.md.
 
-foreign import reader_sqlite "../../vendor/hako/.raven/libhako_sqlite.a"
+foreign import reader_sqlite "../../vendor/hako/lib/libhako_sqlite.a"
 foreign reader_sqlite {
  @(link_name="sqlite3_open_v2") reader_sqlite_open :: proc "c" (name: cstring, db: ^rawptr, flags: i32, vfs: cstring) -> i32 ---
 }

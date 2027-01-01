@@ -180,7 +180,7 @@ manifest_of :: proc(r: catalog.Registration, vendor: string, cache: ^Pin_Cache) 
 	return h_final(&h)
 }
 
-// Lock lines are `pin ID RELEASE HEX64` and `vendor odin-pdf HEX40`.
+// The lock also carries `old ID RELEASE HEX64` lines for store decoding.
 locked_vendor :: proc() -> string {
 	rest := PINS_LOCK
 	for len(rest) > 0 {
@@ -207,6 +207,22 @@ locked_pin_in :: proc(lock, id: string, release: u32) -> (d: Digest, ok: bool) {
 		return hex_decode(f[3])
 	}
 	return {}, false
+}
+
+// A superseded pin can be read from disk. Admission uses verified_pin.
+@(private)
+superseded_pin :: proc(id: string, release: u32, pin: Digest) -> bool {
+	rest := PINS_LOCK
+	for len(rest) > 0 {
+		line := next_line(&rest)
+		f, n := split_fields(line)
+		if n != 4 || f[0] != "old" || f[1] != id {continue}
+		rel, rok := parse_u32(f[2])
+		if !rok || rel != release {continue}
+		old, ok := hex_decode(f[3])
+		if ok && old == pin {return true}
+	}
+	return false
 }
 
 // Pin recomputed from the linked sources for the exact ID and release.

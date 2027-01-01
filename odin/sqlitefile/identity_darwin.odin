@@ -10,7 +10,7 @@ package sqlitefile
 
 import "core:sys/posix"
 
-foreign import sqlite "../../vendor/hako/.raven/libhako_sqlite.a"
+foreign import sqlite "../../vendor/hako/lib/libhako_sqlite.a"
 
 @(private)
 foreign sqlite {

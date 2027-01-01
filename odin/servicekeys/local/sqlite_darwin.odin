@@ -4,7 +4,7 @@ package keylocal
 // Private statements over Hako's pinned SQLite archive, produced by the locked
 // mise task build:hako-sqlite. The system library is never linked.
 
-foreign import sqlite "../../../vendor/hako/.raven/libhako_sqlite.a"
+foreign import sqlite "../../../vendor/hako/lib/libhako_sqlite.a"
 foreign sqlite {
 	@(private)
 	sqlite3_open_v2 :: proc "c" (name: cstring, db: ^rawptr, flags: i32, vfs: cstring) -> i32 ---

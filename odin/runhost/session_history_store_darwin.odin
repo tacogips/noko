@@ -12,7 +12,7 @@ import "core:mem"
 import "core:strings"
 import "core:sys/posix"
 
-foreign import history_sqlite "../../vendor/hako/.raven/libhako_sqlite.a"
+foreign import history_sqlite "../../vendor/hako/lib/libhako_sqlite.a"
 foreign history_sqlite {
 	@(private = "file", link_name = "sqlite3_busy_timeout")
 	history_busy_timeout :: proc "c" (db: rawptr, ms: i32) -> i32 ---

@@ -15,7 +15,7 @@ import "core:sys/posix"
 
 // Hako's pinned amalgamation archive, built by build:hako-sqlite. Signatures
 // match the other users of the same archive.
-foreign import sqlite "../../../vendor/hako/.raven/libhako_sqlite.a"
+foreign import sqlite "../../../vendor/hako/lib/libhako_sqlite.a"
 foreign sqlite {
 	@(private)
 	sqlite3_open_v2 :: proc "c" (name: cstring, db: ^rawptr, flags: i32, vfs: cstring) -> i32 ---

@@ -5,7 +5,7 @@ package eventstore
 // by the locked mise task build:hako-sqlite. The system libsqlite3 is never
 // linked. Every column is copied before the statement steps or finalizes.
 
-foreign import sqlite "../../vendor/hako/.raven/libhako_sqlite.a"
+foreign import sqlite "../../vendor/hako/lib/libhako_sqlite.a"
 foreign sqlite {
 	@(private)
 	sqlite3_open_v2 :: proc "c" (name: cstring, db: ^rawptr, flags: i32, vfs: cstring) -> i32 ---

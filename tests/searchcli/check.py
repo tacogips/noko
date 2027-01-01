@@ -81,7 +81,7 @@ def main():
         if not ok:
             raise ValueError(detail)
 
-    archive = HAKO / ".raven/libhako_sqlite.a"
+    archive = HAKO / "lib/libhako_sqlite.a"
     require(archive.exists(), "pinned SQLite archive missing (build:hako-sqlite)")
 
     # --- package boundaries ------------------------------------------------------------

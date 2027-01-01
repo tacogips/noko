@@ -75,7 +75,7 @@ def replay_manifest(report):
             if path.is_relative_to(ROOT):
                 require(path.is_file(), f"missing replay input {path}")
                 paths.add(path.relative_to(ROOT))
-    archive = Path("vendor/hako/.raven/libhako_sqlite.a")
+    archive = Path("vendor/hako/lib/libhako_sqlite.a")
     require((ROOT / archive).is_file(), f"missing replay link input {archive}")
     paths.add(archive)
     required = {Path("odin") / file for _, file, *_ in MUTANTS}

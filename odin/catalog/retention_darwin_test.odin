@@ -481,7 +481,7 @@ retention_damaged_history_fails_closed :: proc(t: ^testing.T) {
  testing.expect_value(t, sql_scalar(s.owner.db, "SELECT count(*) FROM sqlite_master WHERE name='retention_requests'", 0), Error.None)
 }
 
-foreign import retention_sqlite "../../vendor/hako/.raven/libhako_sqlite.a"
+foreign import retention_sqlite "../../vendor/hako/lib/libhako_sqlite.a"
 foreign retention_sqlite {
  sqlite3_set_authorizer :: proc "c" (db: rawptr, callback: proc "c" (rawptr, i32, cstring, cstring, cstring, cstring) -> i32, arg: rawptr) -> i32 ---
 }

@@ -3,10 +3,14 @@
 # tests/connectorhost/check.py. A mismatch refuses every operation. Update a line only
 # after reviewing the changed source. The gate prints the expected replacement lines.
 # The vendor line is checked against the gitlink revision of vendor/odin-pdf.
-vendor odin-pdf 06a826fcb491092f7c7994f50ca960277d7234d1
+# An old line keeps a stored slot readable. It cannot authorize execution.
+# When updating a pin line, retain the previous pin as an old line.
+vendor odin-pdf 1fb796f79c3dc1d9101b585b6c5ce612f493744e
 pin noko.document.detect 1 e5330ac8516ef3f34a87018c4d325c19aeea972f6437e5596f8fc74f944775b1
 pin noko.document.detect 2 843844b4c7d9742cc943a631cb01748e762698dd0de630210eba53225772b31e
 pin noko.document.convert 1 79a260eb969ed27b0403f434b9deee10d4917249a1dcbc370c7a5cf027547838
 pin noko.document.convert 2 8b0bac43d72088477702c7911b10c9681c29af0555a5662497fc99df9b0015fb
-pin noko.pdf.info 1 c3b2be1e2e4474cfac536f61907de80286fad04cfe5912784075760cbf3b7eca
-pin noko.pdf.info 2 cf9b3845f145524ac499524c6cbd8f4f6931745219165d35410f4801c956b448
+pin noko.pdf.info 1 b081d171ec99ad44ed41bad53013fce8175b0d1bc64b6d16d740d98509fbf088
+pin noko.pdf.info 2 7f654fb954ef816b3954da3a682d553fe5393ef5d8047f83225bf931dc303a93
+old noko.pdf.info 1 c3b2be1e2e4474cfac536f61907de80286fad04cfe5912784075760cbf3b7eca
+old noko.pdf.info 2 cf9b3845f145524ac499524c6cbd8f4f6931745219165d35410f4801c956b448

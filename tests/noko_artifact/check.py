@@ -286,7 +286,7 @@ def tampering(scratch):
     def moved_pin(fixture, state):
         fixture.pins = "moved pins"
 
-    tls_tree, sqlite_tree = "vendor/odin-http-client/.raven/tls", "vendor/hako/.raven"
+    tls_tree, sqlite_tree = "vendor/odin-http-client/odin/tls", "vendor/hako/lib"
     require({tls_tree, sqlite_tree} <= set(artifact.PREPARED_TREES), "a prepared tree is not fingerprinted")
     for name, damage in (("master", rewrite_master), ("hardlink", link_master),
                          ("symlink", swapped_master), ("source", same_size_source),
@@ -446,7 +446,7 @@ def unreadable_inputs(scratch):
     """A tree that cannot be listed completely has no identity."""
     for late in (False, True):
         fixture = Fixture(scratch, f"unreadable-{late}")
-        prepared = fixture.root / "vendor" / "hako" / ".raven"
+        prepared = fixture.root / "vendor" / "hako" / "lib"
         prepared.mkdir(parents=True)
         library = prepared / "libhako_sqlite.a"
         library.write_text("first")
@@ -483,7 +483,7 @@ def unreadable_inputs(scratch):
         said = raises(artifact.Rejected, lambda: artifact.tree_identity(fixture.root), "an ancestor cycle")
         require("cycle" in said, f"cycle reported as {said}")
         loop.unlink()
-    placed = fixture.root / "vendor" / "hako" / ".raven"
+    placed = fixture.root / "vendor" / "hako" / "lib"
     placed.parent.mkdir(parents=True)
     placed.symlink_to(fixture.base / "nowhere")
     raises(artifact.Rejected, lambda: artifact.tree_identity(fixture.root), "a dangling placed tree")

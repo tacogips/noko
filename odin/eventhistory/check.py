@@ -83,7 +83,7 @@ for source in sorted(PKG.glob("*.odin")):
         require(imp == "policy" or imp.startswith("base:") or imp in ("core:c", "core:sys/posix", "core:strconv", "core:unicode/utf8"),
                 f"{source.name} imports {imp}")
     for lib in re.findall(r'foreign import\s+\w+\s+"([^"]+)"', text):
-        require(lib == "system:c" or lib.endswith("vendor/hako/.raven/libhako_sqlite.a"), f"{source.name} links {lib}")
+        require(lib == "system:c" or lib.endswith("vendor/hako/lib/libhako_sqlite.a"), f"{source.name} links {lib}")
     for constant in ("EVENTHISTORY_TEST_ROOT", "SECRET", "/tmp", "/Users/", "/home/"):
         require(constant not in text, f"{source.name} mentions {constant}")
 FORBID = []

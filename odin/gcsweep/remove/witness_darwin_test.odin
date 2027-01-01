@@ -9,7 +9,7 @@ import "core:strings"
 import "core:sys/posix"
 import "core:testing"
 
-foreign import witness_sqlite "../../../vendor/hako/.raven/libhako_sqlite.a"
+foreign import witness_sqlite "../../../vendor/hako/lib/libhako_sqlite.a"
 foreign witness_sqlite {
 	@(private = "file")
 	sqlite3_get_autocommit :: proc "c" (db: rawptr) -> i32 ---
