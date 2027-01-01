@@ -1020,3 +1020,39 @@ both locations, rechecked metadata, streams, exits and cleanup
 (`aqfreeze80.log`, `aqbind81b.log`). Full frame ingestion and actual
 consumer replay remain separate. These comparisons create no authority,
 perform no exchange and cannot close an operator or release gate.
+
+## First three retained approval traces on 2027-01-01
+
+At `2c997b686` the approval reader binds three independent inventory
+keys, limits, digests, names and lengths. The declaration and sequence
+tables match all 2,244 entries (`aqorder82.log`). The initial pilot expected
+a plain program counter in edge.next. The model's frame law also includes
+318 times the lane. The corrected independent reader used that full value.
+The first test compilation lacked a packaging import in the isolated
+test tree. With the original packaging files present, the pilot compared
+every scalar against a separate JSON reading of three pinned originals
+(`aqpilot82b.log`, `aqpilot82c.log`, consumer `e72877a04`).
+
+| Corpus and position | Rows | Scalars | Additional check |
+| --- | ---: | ---: | --- |
+| Directed 11 | 13 | 208 | Complete literal 0012 Consume table |
+| Continuation 0 | 25 | 400 | Retained right at 23 and spend at 24 |
+| Seeded 0 | 1,025 | 16,400 | Final row and all adjacent links |
+
+These observations establish wire agreement on three inputs only.
+The held directory and file checks also passed. The first allocation
+sweep counted two arena teardown attempts as required allocations.
+The revised probe distinguishes the allocator's immediate free on
+pooling failure and checks the decoded row and balanced ownership.
+Required acquisitions still have to refuse (`iqheld82a.log`,
+`iqheld83b.log`). All 38 integrated Q tests passed normally and with
+address and thread sanitizers (`iqjoin83i.log`, `iqasan83i.log`,
+`iqtsan83i.log`).
+
+The five-file seed suite passed 18 tests and the reviewed W measurement
+plan passed 42 package tests including six plan controls
+(`iwseed81.log`, `iwplan82a.log`). Source comparisons are in
+`ival82a.log`, `ival82p.log`, `ival83i.log`. The dependency, safety and
+mode checks passed (`iwdeps83i.log`, `iqdeps83i.log`, `safety83i.log`,
+`modes83i.log`). The full command, actual paired observations, projection
+and operator acceptance remain separate obligations.
