@@ -30,7 +30,9 @@ loopback_pair :: proc(t: ^testing.T) -> (posix.FD, posix.FD, bool) {
 	defer testing.expect_value(t, posix.close(posix.FD(listener)), posix.result.OK)
 	bound, bound_err := net.bound_endpoint(listener)
 	if !testing.expect(t, bound_err == nil && bound.port > 0 && bound.port <= 65535 &&
-	                   net.set_blocking(listener, false) == nil, "local listener") do return -1, -1, false
+	                   net.set_blocking(listener, false) == nil, "local listener") {
+		return -1, -1, false
+	}
 
 	fd := posix.socket(.INET, .STREAM, posix.Protocol(0))
 	if !testing.expect(t, fd >= 0, "TCP socket") do return -1, -1, false
@@ -48,7 +50,9 @@ loopback_pair :: proc(t: ^testing.T) -> (posix.FD, posix.FD, bool) {
 		status: c.int
 		length := posix.socklen_t(size_of(status))
 		if !testing.expect(t, posix.getsockopt(fd, posix.SOL_SOCKET, .ERROR, &status, &length) == .OK &&
-		                   status == 0, "connect status") do return -1, -1, false
+		                   status == 0, "connect status") {
+			return -1, -1, false
+		}
 	}
 
 	if !testing.expect(t, ready(posix.FD(listener), {.IN}), "loopback connection queued") do return -1, -1, false
