@@ -121,6 +121,9 @@ setup_allocation_faults_launch_nothing :: proc(t: ^testing.T) {
 
 @(test)
 healthy_launches_get_the_exact_arguments :: proc(t: ^testing.T) {
+	verification_cleanup_rows(t)
+	failed_real_close_is_consumed(t)
+	launch_cleanup_rows(t)
 	s: Script
 	body := `printf '%s\n' "$0" "$@" > '{D}/argv'
 case $1 in
@@ -303,6 +306,7 @@ timed_collect :: proc(data: rawptr, pid: i32, status: ^i32) -> Collected {
 
 @(test)
 inventory_budget_holds_at_the_last_observation :: proc(t: ^testing.T) {
+	inventory_cleanup_rows(t)
 	Case :: struct {
 		script:         Timed,
 		output, reason: string,
@@ -677,9 +681,10 @@ race_observe :: proc(data: rawptr, pid: i32) -> Leader {
 // delivered and left unfinished, so any flush publishes exactly 320 samples.
 @(test)
 a_failure_seen_before_cancellation_publishes_nothing :: proc(t: ^testing.T) {
+	HEADER :: `{"protocol":1,"sampleRate":16000,"channels":1,"format":"s16le"}` + "\n"
+	capture_cleanup_rows(t, HEADER)
 	root: Script
 	if !script_helper(t, "exit 0\n", &root) {return}
-	HEADER :: `{"protocol":1,"sampleRate":16000,"channels":1,"format":"s16le"}` + "\n"
 	FAILED :: "voice helper failed"
 	TRUNCATED :: "truncated voice frame"
 	Case :: struct {
@@ -778,6 +783,779 @@ a_failure_seen_before_cancellation_publishes_nothing :: proc(t: ^testing.T) {
 				wav, wav_err := os.read_entire_file(under(inbox, names[0]), context.temp_allocator)
 				testing.expect(t, wav_err == nil && len(wav) == 44 + 640)
 			}
+		}
+	}
+}
+
+@(private = "file")
+CLOSE_FAILURE :: "voice helper close failed"
+
+@(private = "file")
+SHUTDOWN_FAILURE :: "voice helper shutdown failed"
+
+@(private = "file")
+ANNOUNCEMENT_FAILURE :: "writing the result failed after publication, committed files remain"
+
+@(private = "file")
+Close_Event :: struct {
+	site: Close_Site,
+	fd: i32,
+	was_closed: bool,
+}
+
+@(private = "file")
+Cleanup_Probe :: struct {
+	faults: bit_set[Close_Site],
+	events: [8]Close_Event,
+	count, hits: int,
+	waits, reaps, signals, looks: int,
+	pid: i32,
+	fake: bool,
+	status: i32,
+	attempts: int,
+	lines: Lines,
+	refuse: bool,
+	process: ^Process,
+	released_at_emit: bool,
+	samples_at_emit: [2]int,
+	unverified: ^Helper,
+	published_at_close: bool,
+	race: Race,
+	now, final_ms, give_up: u64,
+	stop, final_stop, late: bool,
+	late_stops, late_clocks, closes_at_stop, closes_at_clock, reaps_at_out_close: int,
+	render: ^Render_Tracking,
+}
+
+// All hooks are synchronous. The case frame owns the probe and everything it
+// borrows until the last cleanup and emit have returned.
+@(private = "file")
+cleanup_after_close :: proc(data: rawptr, site: Close_Site, fd: i32) -> bool {
+	r := (^Cleanup_Probe)(data)
+	if r.count < len(r.events) {
+		was_closed := fd > 2 && closed(fd) && posix.errno() == .EBADF
+		r.events[r.count] = {site, fd, was_closed}
+	}
+	r.count += 1
+	if r.unverified != nil && r.unverified.id != (Identity{}) {r.published_at_close = true}
+	if site == .Out_Read {
+		r.reaps_at_out_close = r.reaps
+		r.late = true
+		r.now, r.stop = r.final_ms, r.final_stop
+		if r.render != nil && r.render.limited.live == 1 {
+			for block in r.render.limited.blocks {
+				if block.ptr != nil && block.size == r.render.wanted_size {
+					r.render.result = block.ptr
+				}
+			}
+		}
+	}
+	inject := site in r.faults
+	if inject {r.hits += 1}
+	return inject
+}
+
+@(private = "file")
+cleanup_observe :: proc(data: rawptr, pid: i32) -> Leader {
+	r := (^Cleanup_Probe)(data)
+	r.looks += 1
+	r.pid = pid
+	if r.fake {return .Exited}
+	return observe_child(pid)
+}
+
+@(private = "file")
+cleanup_signal :: proc(data: rawptr, target, sig: i32) {
+	r := (^Cleanup_Probe)(data)
+	r.signals += 1
+	// Only forward signals for the actual leader just observed and its group.
+	if !r.fake && r.pid > 1 && (target == r.pid || target == -r.pid) {
+		_ = c_kill(target, sig)
+	}
+}
+
+@(private = "file")
+cleanup_collect :: proc(data: rawptr, pid: i32, status: ^i32) -> Collected {
+	r := (^Cleanup_Probe)(data)
+	r.waits += 1
+	if r.fake {
+		status^ = r.status
+	} else {
+		if pid <= 1 || pid != r.pid {return .Lost}
+		got := c_waitpid(pid, status, WNOHANG)
+		if got == 0 {return .Pending}
+		if got != pid {return got < 0 && posix.errno() == .EINTR ? .Interrupted : .Lost}
+	}
+	r.reaps += 1
+	return .Reaped
+}
+
+@(private = "file")
+cleanup_emit :: proc(data: rawptr, line: string) -> bool {
+	r := (^Cleanup_Probe)(data)
+	r.attempts += 1
+	r.samples_at_emit = {r.late_stops, r.late_clocks}
+	if r.process != nil {
+		p := r.process
+		r.released_at_emit = p.out == -1 && p.errs == -1 && card(release_plan(p.own)) == 0 && p.own.reaped
+	}
+	return record_line(&r.lines, line) && !r.refuse
+}
+
+@(private = "file")
+cleanup_ops :: proc(r: ^Cleanup_Probe) -> Child_Ops {
+	return {data = r, after_close = cleanup_after_close, emit = cleanup_emit,
+		observe = cleanup_observe, signal = cleanup_signal, collect = cleanup_collect}
+}
+
+@(private = "file")
+expect_cleanup_closes :: proc(t: ^testing.T, r: ^Cleanup_Probe, sites: bit_set[Close_Site]) {
+	seen: bit_set[Close_Site]
+	testing.expect_value(t, r.hits, card(r.faults))
+	for e, i in r.events[:min(r.count, len(r.events))] {
+		testing.expectf(t, !(e.site in seen) && e.was_closed, "close event %d: %v fd %d", i, e.site, e.fd)
+		seen += {e.site}
+	}
+	testing.expect_value(t, r.count, card(sites))
+	testing.expect_value(t, seen, sites)
+}
+
+@(private = "file")
+expect_released :: proc(t: ^testing.T, p: ^Process, r: ^Cleanup_Probe, ok: bool) {
+	testing.expect(t, p.out == -1 && p.errs == -1 && p.own.reaped && card(release_plan(p.own)) == 0)
+	before := [5]int{r.count, r.waits, r.reaps, r.signals, r.looks}
+	testing.expect_value(t, close_helper(p), ok)
+	testing.expect_value(t, [5]int{r.count, r.waits, r.reaps, r.signals, r.looks}, before)
+	testing.expect_value(t, r.reaps, 1)
+}
+
+// Create a private layout, including canonical paths for the inbox path walk.
+@(private = "file")
+cleanup_layout :: proc(t: ^testing.T) -> (string, bool) {
+	dir, err := os.make_directory_temp("", "voice-cleanup-*", context.temp_allocator)
+	if !testing.expect(t, err == nil) {return "", false}
+	absolute: Path
+	cdir, clone_err := strings.clone_to_cstring(dir, context.temp_allocator)
+	if clone_err == nil && path_resolve(cdir, &absolute) {
+		canonical, canonical_err := strings.clone(path_string(&absolute), context.temp_allocator)
+		if testing.expect(t, canonical_err == nil) {return canonical, true}
+	} else {
+		testing.expect(t, false, "cannot resolve private voice fixture")
+	}
+	testing.expect(t, os.remove_all(dir) == nil)
+	return "", false
+}
+
+@(private = "file")
+cleanup_fixture :: proc(t: ^testing.T, h: ^Helper, name, contents: string, seed_identity: bool) -> bool {
+	if !testing.expect(t, path_set(&h.path, name)) {return false}
+	if !testing.expect(t, os.write_entire_file(name, transmute([]u8)contents) == nil) {return false}
+	if !testing.expect(t, posix.chmod(path_c(&h.path), {.IRUSR, .IWUSR, .IXUSR}) == .OK) {return false}
+	if seed_identity {
+		st: posix.stat_t
+		if !testing.expect(t, posix.lstat(path_c(&h.path), &st) == .OK) {return false}
+		h.id = identity_of(&st)
+	}
+	return true
+}
+
+@(private = "file")
+verification_cleanup_rows :: proc(t: ^testing.T) {
+	// SHA-256 was computed independently over these literal script bytes.
+	FIXTURE :: `#!/bin/sh
+printf "%s\n" "$@" > "$0.argv"
+printf "[]"
+`
+	DIGEST :: "504191d5c24fefa7db3659ab5d7628d1726ec321a71d2ce4feedf082961b6f63\n"
+	Case :: struct {
+		faults: bit_set[Close_Site],
+		bad_token, missing_binary: bool,
+		reason: string,
+	}
+	for row in ([]Case{
+		{{}, false, false, ""},
+		{{.Binary}, false, false, CLOSE_FAILURE},
+		{{.Digest}, false, false, CLOSE_FAILURE},
+		{{.Binary, .Digest}, false, false, CLOSE_FAILURE},
+		{{.Binary, .Digest}, true, false, "voice helper digest mismatch"},
+		{{.Digest}, false, true, "voice helper digest is unavailable"},
+	}) {
+		dir, ok := cleanup_layout(t)
+		if !ok {return}
+		defer testing.expect(t, os.remove_all(dir) == nil)
+		name := under(dir, "helper")
+		marker := under(dir, "helper.argv")
+		h: Helper
+		if row.missing_binary {
+			if !testing.expect(t, path_set(&h.path, name)) {return}
+		} else if !cleanup_fixture(t, &h, name, FIXTURE, false) {return}
+		token := row.bad_token ? "wrong\n" : DIGEST
+		if !testing.expect(t, os.write_entire_file(under(dir, "helper.sha256"), transmute([]u8)token) == nil) {return}
+
+		r := Cleanup_Probe{faults = row.faults, unverified = &h}
+		reason := verify_helper(&h, cleanup_ops(&r))
+		testing.expect_value(t, reason, row.reason)
+		testing.expect(t, !r.published_at_close)
+		testing.expect_value(t, r.events[0].site, row.missing_binary ? Close_Site.Digest : Close_Site.Binary)
+		if !row.missing_binary {
+			testing.expect_value(t, r.events[1].site, Close_Site.Digest)
+			testing.expect(t, r.events[0].fd != r.events[1].fd)
+		}
+		sites: bit_set[Close_Site] = {.Digest}
+		if !row.missing_binary {sites += {.Binary}}
+		expect_cleanup_closes(t, &r, sites)
+
+		// Mirror run_platform's discover/verify guard with this private path.
+		// Only a successful verification grants the caller authority to launch.
+		launched := Cleanup_Probe{}
+		if reason == "" {
+			st: posix.stat_t
+			testing.expect(t, posix.lstat(path_c(&h.path), &st) == .OK)
+			testing.expect(t, h.id != (Identity{}) && h.id == identity_of(&st))
+			testing.expect_value(t, run_helper(&h, Request{op = .Devices}, cleanup_ops(&launched)), 0)
+		}
+		if row.reason == "" {
+			argv, err := os.read_entire_file(marker, context.temp_allocator)
+			testing.expect(t, err == nil && string(argv) == "devices\n")
+			expect_cleanup_closes(t, &launched, {.Out_Write, .Err_Write, .Out_Read, .Err_Read})
+			testing.expect_value(t, launched.reaps, 1)
+			testing.expect_value(t, launched.attempts, 1)
+		} else {
+			testing.expect(t, h.id == (Identity{}) && !present(marker))
+			testing.expect(t, launched.count == 0 && launched.waits == 0 && launched.signals == 0 && launched.attempts == 0)
+		}
+	}
+}
+
+// Use an intentionally closed private number with no intervening FD
+// acquisition. This makes EBADF deterministic without touching standard FDs.
+@(private = "file")
+failed_real_close_is_consumed :: proc(t: ^testing.T) {
+	pair: [2]i32
+	if !private_cleanup_pipe(t, &pair) {return}
+	defer close_fixture_fd(t, &pair[1])
+	fd := pair[0]
+	if !close_fixture_fd(t, &pair[0]) {return}
+	r := Cleanup_Probe{}
+	slot := fd
+	testing.expect(t, !close_fd(&slot, .Out_Read, cleanup_ops(&r)))
+	testing.expect_value(t, slot, i32(-1))
+	testing.expect_value(t, r.events[0].fd, fd)
+	expect_cleanup_closes(t, &r, {.Out_Read})
+}
+
+@(private = "file")
+launch_cleanup_rows :: proc(t: ^testing.T) {
+	dir, ok := cleanup_layout(t)
+	if !ok {return}
+	defer testing.expect(t, os.remove_all(dir) == nil)
+	h: Helper
+	if !cleanup_fixture(t, &h, under(dir, "helper"), "#!/bin/sh\nexit 0\n", true) {return}
+	invalid: Helper
+	if !cleanup_fixture(t, &invalid, under(dir, "invalid"), "not an executable\n", true) {return}
+	inbox := under(dir, "inbox")
+	source := posix.open("/dev/null", {.CLOEXEC}, {})
+	if !testing.expect(t, source > 2) {
+		if source >= 0 {testing.expect_value(t, posix.close(source), posix.Errno.OK)}
+		return
+	}
+	defer testing.expect_value(t, posix.close(source), posix.Errno.OK)
+	faults := [?]bit_set[Close_Site]{
+		{.Out_Write}, {.Err_Write}, {.Out_Write, .Err_Write},
+		{.Out_Write, .Out_Read}, {.Err_Write, .Err_Read},
+		{.Out_Write, .Err_Write, .Out_Read, .Err_Read},
+	}
+	for req in ([]Request{
+		{op = .Devices},
+		{op = .Listen, config = default_config(), inbox = inbox, voice_processing = true},
+	}) {
+		argv: Argv
+		if !testing.expect(t, helper_argv(&argv, path_c(&h.path), req)) {return}
+		for sites in faults {
+			r := Cleanup_Probe{faults = sites}
+			p: Process
+			reason := spawn_helper(&h, &argv, &p, cleanup_ops(&r))
+			defer close_helper(&p)
+			testing.expect_value(t, reason, SHUTDOWN_FAILURE)
+			expect_cleanup_closes(t, &r, {.Out_Write, .Err_Write, .Out_Read, .Err_Read})
+			testing.expect_value(t, r.events[0].site, Close_Site.Out_Write)
+			testing.expect_value(t, r.events[1].site, Close_Site.Err_Write)
+			testing.expect_value(t, r.attempts, 0)
+			testing.expect(t, p.close_failed && !p.lost && p.own.spawned)
+			if !testing.expect(t, p.own.reaped && p.out == -1 && p.errs == -1) {return}
+
+			// Occupy exactly the just-released private number without replacing
+			// an open descriptor. A stale retry would close this caller-owned fd.
+			released: i32 = -1
+			for e in r.events[:min(r.count, len(r.events))] {
+				if e.site == .Out_Read {released = e.fd}
+			}
+			if !testing.expect(t, released > 2 && closed(released)) {return}
+			reused := posix.fcntl(source, .DUPFD_CLOEXEC, released)
+			defer if reused >= 0 {testing.expect_value(t, c_close(reused), i32(0))}
+			if !testing.expect_value(t, reused, released) {return}
+			expect_released(t, &p, &r, false)
+			testing.expect(t, !closed(reused), "cleanup closed the caller's reused fd")
+
+			command := Cleanup_Probe{faults = sites}
+			testing.expect_value(t, run_helper(&h, req, cleanup_ops(&command)), 1)
+			expect_cleanup_closes(t, &command, {.Out_Write, .Err_Write, .Out_Read, .Err_Read})
+			testing.expect(t, command.reaps == 1 && command.attempts == 0 && !present(inbox))
+		}
+
+		bad_argv: Argv
+		if !testing.expect(t, helper_argv(&bad_argv, path_c(&invalid.path), req)) {return}
+		rollback := Cleanup_Probe{faults = {.Out_Write, .Err_Write, .Out_Read, .Err_Read}}
+		p: Process
+		reason := spawn_helper(&invalid, &bad_argv, &p, cleanup_ops(&rollback))
+		defer close_helper(&p)
+		testing.expect_value(t, reason, "cannot start the voice helper")
+		expect_cleanup_closes(t, &rollback, rollback.faults)
+		testing.expect(t, p.out == -1 && p.errs == -1 && p.own == (Ownership{}))
+		testing.expect(t, rollback.looks == 0 && rollback.waits == 0 && rollback.signals == 0 && rollback.attempts == 0)
+	}
+}
+
+// Limited tracks all live blocks and their sizes. The close probe identifies
+// the sole survivor of run_devices; the allocator counts release of that
+// exact pointer, including on every veto and on a refused emit.
+@(private = "file")
+Render_Tracking :: struct {
+	limited: Limited,
+	wanted_size: int,
+	result: rawptr,
+	frees: int,
+}
+
+@(private = "file")
+render_tracking_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]u8, mem.Allocator_Error) {
+	a := (^Render_Tracking)(data)
+	if mode == .Free && old_memory != nil && old_memory == a.result {
+		a.frees += 1
+		// Keep a double-free regression reportable without freeing twice.
+		if a.frees > 1 {return nil, nil}
+	}
+	return limited_proc(&a.limited, mode, size, alignment, old_memory, old_size, loc)
+}
+
+@(private = "file")
+cleanup_now :: proc(data: rawptr) -> u64 {
+	r := (^Cleanup_Probe)(data)
+	if r.late {
+		r.late_clocks += 1
+		r.closes_at_clock = r.count
+	}
+	if r.give_up != 0 && now_ms() > r.give_up {return max(u64)}
+	return r.now
+}
+
+@(private = "file")
+cleanup_stop :: proc(data: rawptr) -> bool {
+	r := (^Cleanup_Probe)(data)
+	if r.late {
+		r.late_stops += 1
+		r.closes_at_stop = r.count
+	}
+	return r.stop
+}
+
+@(private = "file")
+Inventory_Cleanup_Case :: struct {
+	ms: u64,
+	stop, refuse: bool,
+	faults: bit_set[Close_Site],
+	reason: string,
+	status, calls: int,
+}
+
+@(private = "file")
+check_inventory_finish :: proc(t: ^testing.T, p: ^Process, r: ^Cleanup_Probe, row: Inventory_Cleanup_Case, want: string, sites: bit_set[Close_Site]) {
+	track := Render_Tracking{limited = {backing = context.allocator, left = 128}, wanted_size = len(want)}
+	r.render = &track // lifetime: only while finish_devices is on the stack
+	r.process = p
+	defer {
+		r.render = nil
+		r.process = nil
+	}
+	r.now, r.final_ms, r.final_stop = 9999, row.ms, row.stop
+	r.give_up = now_ms() + 30_000
+	deadline := Deadline{now = cleanup_now, stop = cleanup_stop, data = r, at = 10_000, limited = true}
+	reason: string
+	{
+		context.allocator = mem.Allocator{render_tracking_proc, &track}
+		reason = finish_devices(p, deadline)
+	}
+	testing.expectf(t, reason == row.reason, "inventory ms=%d stop=%v faults=%v refuse=%v: got %q, want %q",
+		row.ms, row.stop, row.faults, row.refuse, reason, row.reason)
+	testing.expect_value(t, helper_status(p, .Devices, reason), row.status)
+	expect_cleanup_closes(t, r, sites)
+	testing.expect_value(t, p.close_failed, card(row.faults) != 0)
+	expect_released(t, p, r, card(row.faults) == 0)
+	testing.expect_value(t, r.reaps_at_out_close, 1)
+	testing.expect_value(t, track.limited.live, 0)
+	testing.expect_value(t, track.limited.mismatched, 0)
+	testing.expect_value(t, track.result != nil, len(want) > 0)
+	testing.expect_value(t, track.frees, len(want) > 0 ? 1 : 0)
+	eligible := card(row.faults) == 0 && len(want) > 0
+	testing.expect_value(t, r.late_stops, eligible ? 1 : 0)
+	testing.expect_value(t, r.late_clocks, eligible && !row.stop ? 1 : 0)
+	if eligible {
+		testing.expect_value(t, r.closes_at_stop, r.count)
+		if !row.stop {testing.expect_value(t, r.closes_at_clock, r.count)}
+	}
+	testing.expect_value(t, r.attempts, row.calls)
+	testing.expect_value(t, r.lines.count, row.calls)
+	if row.calls > 0 {
+		testing.expect(t, r.released_at_emit)
+		testing.expect_value(t, r.samples_at_emit, [2]int{1, 1})
+		testing.expect_value(t, string(r.lines.text[0][:r.lines.len[0]]), want)
+	}
+}
+
+@(private = "file")
+await_fixture_output :: proc(t: ^testing.T, fd: i32) -> bool {
+	poll := Pollfd{fd = fd, events = POLLIN}
+	at := now_ms() + 10_000
+	for now_ms() < at {
+		n := c_poll(&poll, 1, 100)
+		if n > 0 {return true}
+		if n < 0 && posix.errno() != .EINTR {break}
+	}
+	return testing.expect(t, false, "offline script did not make stdout ready")
+}
+
+@(private = "file")
+inventory_cleanup_rows :: proc(t: ^testing.T) {
+	TIMEOUT :: "voice device list timed out"
+	ALL_PIPES :: bit_set[Close_Site]{.Out_Write, .Err_Write, .Out_Read, .Err_Read}
+	dir, ok := cleanup_layout(t)
+	if !ok {return}
+	defer testing.expect(t, os.remove_all(dir) == nil)
+
+	Source :: struct {input, output: string}
+	for source, i in ([]Source{
+		{"[]", "\n"},
+		{`[{"uid":"b","name":"Second","default":false},{"name":"First","default":true,"uid":"a"}]`,
+		 `{"isDefault":false,"name":"Second","uid":"b"}` + "\n" + `{"isDefault":true,"name":"First","uid":"a"}` + "\n"},
+		{"[", ""},
+	}) {
+		h: Helper
+		body := fmt.tprintf("#!/bin/sh\nexec 2>&-\nprintf '%%s' '%s'\n", source.input)
+		if !cleanup_fixture(t, &h, fmt.tprintf("%s/inventory-%d", dir, i), body, true) {return}
+		argv: Argv
+		req := Request{op = .Devices}
+		if !testing.expect(t, helper_argv(&argv, path_c(&h.path), req)) {return}
+
+		cases := [?]Inventory_Cleanup_Case{
+			{9999, false, false, {}, "", 0, 1},
+			{10000, false, false, {}, TIMEOUT, 1, 0},
+			{10001, false, false, {}, TIMEOUT, 1, 0},
+			{9999, true, false, {}, "cancelled", 1, 0},
+			{10000, true, false, {}, "cancelled", 1, 0},
+			{9999, false, true, {}, "writing the result failed", 1, 1},
+		}
+		for row in cases {
+			if source.output == "" {break}
+			inventory_script_finish(t, &h, &argv, row, source.output, ALL_PIPES)
+		}
+		faults := [?]bit_set[Close_Site]{{.Out_Read}, {.Err_Read}, {.Out_Read, .Err_Read}}
+		for fault in faults {
+			if source.output == "" {
+				row := Inventory_Cleanup_Case{10000, true, false, fault, "invalid voice device list", 1, 0}
+				inventory_script_finish(t, &h, &argv, row, "", ALL_PIPES)
+				continue
+			}
+			for ms in ([?]u64{9999, 10000}) {
+				for stop in ([?]bool{false, true}) {
+					row := Inventory_Cleanup_Case{ms, stop, false, fault, SHUTDOWN_FAILURE, 1, 0}
+					inventory_script_finish(t, &h, &argv, row, source.output, ALL_PIPES)
+				}
+			}
+		}
+		if source.output == "" {continue}
+		for fault in ([?]bit_set[Close_Site]{{}, {.Out_Read}, {.Err_Read}, {.Out_Read, .Err_Read}}) {
+			r := Cleanup_Probe{faults = fault}
+			clean := card(fault) == 0
+			testing.expect_value(t, run_helper(&h, req, cleanup_ops(&r)), clean ? 0 : 1)
+			expect_cleanup_closes(t, &r, ALL_PIPES)
+			testing.expect_value(t, r.reaps, 1)
+			testing.expect_value(t, r.attempts, clean ? 1 : 0)
+			if clean {testing.expect_value(t, string(r.lines.text[0][:r.lines.len[0]]), source.output)}
+		}
+	}
+	inventory_held_stderr(t)
+}
+
+@(private = "file")
+inventory_script_finish :: proc(t: ^testing.T, helper: ^Helper, argv: ^Argv, row: Inventory_Cleanup_Case, want: string, sites: bit_set[Close_Site]) {
+	r := Cleanup_Probe{faults = row.faults}
+	p: Process
+	reason := spawn_helper(helper, argv, &p, cleanup_ops(&r))
+	defer close_helper(&p)
+	if !testing.expect_value(t, reason, "") || !await_fixture_output(t, p.out) {return}
+	// The script closes stderr before making stdout ready. Consume that EOF
+	// before the read loop so an error has to survive the cleared ownership.
+	if !testing.expect(t, pump_stderr(&p, 0)) {return}
+	testing.expect(t, !p.own.stderr_open && p.errs == -1)
+	testing.expect_value(t, p.close_failed, .Err_Read in row.faults)
+	testing.expect_value(t, r.count, 3)
+	testing.expect_value(t, r.events[2].site, Close_Site.Err_Read)
+	check_inventory_finish(t, &p, &r, row, want, sites)
+}
+
+@(private = "file")
+private_cleanup_pipe :: proc(t: ^testing.T, fds: ^[2]i32) -> bool {
+	if !testing.expect(t, c_pipe(fds) == 0) {return false}
+	if testing.expect(t, fds[0] > 2 && fds[1] > 2) {return true}
+	for fd in fds^ {testing.expect_value(t, c_close(fd), i32(0))}
+	return false
+}
+
+@(private = "file")
+close_fixture_fd :: proc(t: ^testing.T, slot: ^i32) -> bool {
+	if slot^ < 0 {return true}
+	fd := slot^
+	slot^ = -1
+	return testing.expect_value(t, c_close(fd), i32(0))
+}
+
+@(private = "file")
+inventory_held_stderr :: proc(t: ^testing.T) {
+	for fault in ([?]bit_set[Close_Site]{{}, {.Err_Read}, {.Out_Read, .Err_Read}}) {
+		out, errs: [2]i32
+		if !private_cleanup_pipe(t, &out) {return}
+		defer close_fixture_fd(t, &out[0])
+		defer close_fixture_fd(t, &out[1])
+		if !private_cleanup_pipe(t, &errs) {return}
+		defer close_fixture_fd(t, &errs[0])
+		defer close_fixture_fd(t, &errs[1])
+		if !testing.expect(t, write_all(out[1], transmute([]u8)"[]")) || !close_fixture_fd(t, &out[1]) {return}
+
+		r := Cleanup_Probe{faults = fault, fake = true}
+		p := Process{pid = FAKE_PID, out = out[0], errs = -1,
+			own = {spawned = true, stdout_open = true}, ops = cleanup_ops(&r)}
+		out[0] = -1
+		defer close_helper(&p)
+		// Script an already collected leader, with a separately owned
+		// diagnostic pipe. Attaching the reader after the scripted collection
+		// lets final drain see a genuinely open writer without waiting out TERM.
+		if !testing.expect(t, end_helper(&p) && r.reaps == 1 && r.signals == 2) {return}
+		p.errs, p.own.stderr_open, errs[0] = errs[0], true, -1
+		testing.expect(t, !pump_stderr(&p, 0))
+		clean := card(fault) == 0
+		row := Inventory_Cleanup_Case{9999, false, false, fault, clean ? "" : SHUTDOWN_FAILURE, clean ? 0 : 1, clean ? 1 : 0}
+		check_inventory_finish(t, &p, &r, row, "\n", {.Out_Read, .Err_Read})
+		testing.expect(t, !closed(errs[1]), "cleanup consumed the test's writer")
+		testing.expect_value(t, r.events[0].site, Close_Site.Out_Read)
+		testing.expect_value(t, r.events[1].site, Close_Site.Err_Read)
+	}
+}
+
+@(private = "file")
+capture_cleanup_read :: proc(data: rawptr, n: ^int, failure: ^posix.Errno) {
+	r := (^Cleanup_Probe)(data)
+	race_read(&r.race, n, failure)
+}
+
+@(private = "file")
+Capture_Cleanup_Case :: struct {
+	cancel, truncated: bool,
+	exit_status: i32,
+	faults: bit_set[Close_Site],
+	refuse, published: bool,
+	operation_reason, final_reason: string,
+	status: int,
+}
+
+@(private = "file")
+capture_wire :: proc(out: []u8, header: string, truncated: bool) -> int {
+	used := copy(out, header)
+	prefix := [4]u8{0x80, 0x02, 0, 0}
+	used += copy(out[used:], prefix[:])
+	sample := [2]u8{0xe8, 0x03}
+	for _ in 0 ..< 320 {used += copy(out[used:], sample[:])}
+	if truncated {
+		out[used] = 2
+		used += 1
+	}
+	return used
+}
+
+@(private = "file")
+capture_cleanup_rows :: proc(t: ^testing.T, header: string) {
+	FAILED :: "voice helper failed"
+	TRUNCATED :: "truncated voice frame"
+	dir, ok := cleanup_layout(t)
+	if !ok {return}
+	defer testing.expect(t, os.remove_all(dir) == nil)
+	defer intrinsics.atomic_store(&cancel_flag, 0)
+
+	config := Config{threshold_db = -45, min_speech_ms = 10, silence_ms = 10, max_ms = 2000}
+	unlimited_capture_read(t)
+	for row, i in ([]Capture_Cleanup_Case{
+		{false, false, 0, {}, false, true, "", "", 0},
+		{false, false, 0, {.Out_Read}, false, true, "", SHUTDOWN_FAILURE, 1},
+		{false, false, 0, {.Err_Read}, false, true, "", SHUTDOWN_FAILURE, 1},
+		{false, false, 0, {.Out_Read, .Err_Read}, false, true, "", SHUTDOWN_FAILURE, 1},
+		{true,  false, 0, {}, false, true, "", "", 0},
+		{true,  false, 0, {.Out_Read}, false, true, "", SHUTDOWN_FAILURE, 1},
+		{true,  false, 0, {.Err_Read}, false, true, "", SHUTDOWN_FAILURE, 1},
+		{true,  false, 0, {.Out_Read, .Err_Read}, false, true, "", SHUTDOWN_FAILURE, 1},
+		{false, false, 0, {.Out_Read, .Err_Read}, true, true, ANNOUNCEMENT_FAILURE, ANNOUNCEMENT_FAILURE, 1},
+		{false, true,  0, {.Out_Read, .Err_Read}, false, false, TRUNCATED, TRUNCATED, 1},
+		{false, false, 4, {.Out_Read, .Err_Read}, false, false, FAILED, FAILED, 1},
+	}) {
+		wire: [1024]u8
+		used := capture_wire(wire[:], header, row.truncated)
+		inbox := fmt.tprintf("%s/direct-%d", dir, i)
+		capture_pipe_finish(t, wire[:used], inbox, config, row)
+		if !row.cancel {
+			capture_script_finish(t, wire[:used], fmt.tprintf("%s/command-%d", dir, i), config, row)
+		}
+	}
+}
+
+// Exercise the same read boundary used by run_capture with an injected clock
+// beyond the inventory limit. An unlimited deadline doesn't consult it.
+@(private = "file")
+unlimited_capture_read :: proc(t: ^testing.T) {
+	pair: [2]i32
+	if !private_cleanup_pipe(t, &pair) {return}
+	defer close_fixture_fd(t, &pair[0])
+	defer close_fixture_fd(t, &pair[1])
+	byte := [1]u8{42}
+	if !testing.expect(t, write_all(pair[1], byte[:])) {return}
+	r := Cleanup_Probe{now = 10_001, late = true}
+	p := Process{out = pair[0], errs = -1, own = {stdout_open = true}}
+	got: [1]u8
+	n, result := read_stdout(&p, got[:], Deadline{now = cleanup_now, data = &r}, .Observed_First)
+	testing.expect(t, n == 1 && result == .Data && got == byte)
+	testing.expect_value(t, r.late_clocks, 0)
+}
+
+@(private = "file")
+capture_pipe_finish :: proc(t: ^testing.T, wire: []u8, inbox: string, config: Config, row: Capture_Cleanup_Case) {
+	intrinsics.atomic_store(&cancel_flag, 0)
+	defer intrinsics.atomic_store(&cancel_flag, 0)
+	out, errs: [2]i32
+	if !private_cleanup_pipe(t, &out) {return}
+	defer close_fixture_fd(t, &out[0])
+	defer close_fixture_fd(t, &out[1])
+	if !private_cleanup_pipe(t, &errs) {return}
+	defer close_fixture_fd(t, &errs[0])
+	defer close_fixture_fd(t, &errs[1])
+	if !testing.expect(t, write_all(out[1], wire)) || !close_fixture_fd(t, &errs[1]) {return}
+	if !row.cancel && !close_fixture_fd(t, &out[1]) {return}
+
+	r := Cleanup_Probe{faults = row.faults, fake = true, status = row.exit_status << 8, refuse = row.refuse,
+		race = {at = row.cancel ? Raise.At_Live_Data : Raise.Never, writer = out[1]}}
+	p := Process{pid = FAKE_PID, out = out[0], errs = errs[0],
+		own = {spawned = true, stdout_open = true, stderr_open = true}, ops = cleanup_ops(&r)}
+	out[0], errs[0] = -1, -1
+	p.ops.read = capture_cleanup_read
+	defer close_helper(&p)
+	if !testing.expect(t, pump_stderr(&p, 0)) {return}
+	testing.expect(t, !p.own.stderr_open && p.errs == -1)
+	testing.expect_value(t, p.close_failed, .Err_Read in row.faults)
+	testing.expect_value(t, r.count, 1)
+	testing.expect_value(t, r.events[0].site, Close_Site.Err_Read)
+
+	old, saved, seeded := seed_capture_inbox(t, inbox)
+	if !seeded {return}
+	stream: Stream
+	if !testing.expect(t, stream_init(&stream)) {return}
+	defer stream_destroy(&stream)
+	d: Detector
+	if !testing.expect(t, detector_init(&d, config)) {return}
+	defer detector_destroy(&d)
+	pub := Publisher{box = {path = inbox, retention = retention_of(0)}, emit = cleanup_emit, data = &r}
+	reason := run_capture(&p, &stream, &d, &pub)
+	testing.expectf(t, reason == row.operation_reason, "capture exit=%d cancel=%v truncate=%v faults=%v refuse=%v: got %q, want %q",
+		row.exit_status, row.cancel, row.truncated, row.faults, row.refuse, reason, row.operation_reason)
+	testing.expect_value(t, r.race.fired, row.cancel)
+	testing.expect_value(t, pub.sequence, row.published ? u64(1) : u64(0))
+	intrinsics.atomic_store(&cancel_flag, 0)
+	clean := close_helper(&p)
+		testing.expect_value(t, clean, card(row.faults) == 0)
+	testing.expect_value(t, p.close_failed, card(row.faults) != 0)
+	if !clean && reason == "" {reason = SHUTDOWN_FAILURE}
+	testing.expect_value(t, reason, row.final_reason)
+	testing.expect_value(t, helper_status(&p, .Listen, reason), row.status)
+	expect_cleanup_closes(t, &r, {.Out_Read, .Err_Read})
+	expect_released(t, &p, &r, clean)
+	check_capture_files(t, &r, inbox, old, saved, row.published)
+}
+
+@(private = "file")
+capture_script_finish :: proc(t: ^testing.T, wire: []u8, base: string, config: Config, row: Capture_Cleanup_Case) {
+	h: Helper
+	body := fmt.tprintf("#!/bin/sh\nexec 2>&-\n/bin/cat \"$0.wire\"\nexit %d\n", row.exit_status)
+	if !cleanup_fixture(t, &h, base, body, true) {return}
+	if !testing.expect(t, os.write_entire_file(fmt.tprintf("%s.wire", base), wire) == nil) {return}
+	inbox := fmt.tprintf("%s-inbox", base)
+	old, saved, seeded := seed_capture_inbox(t, inbox)
+	if !seeded {return}
+	r := Cleanup_Probe{faults = row.faults, refuse = row.refuse}
+	req := Request{op = .Listen, inbox = inbox, config = config, voice_processing = true}
+	testing.expect_value(t, run_helper(&h, req, cleanup_ops(&r)), row.status)
+	expect_cleanup_closes(t, &r, {.Out_Write, .Err_Write, .Out_Read, .Err_Read})
+	testing.expect_value(t, r.reaps, 1)
+	check_capture_files(t, &r, inbox, old, saved, row.published)
+}
+
+@(private = "file")
+seed_capture_inbox :: proc(t: ^testing.T, inbox: string) -> (string, []u8, bool) {
+	OLD :: "voice-0-0.wav"
+	box := Inbox{path = inbox, retention = retention_of(0)}
+	final: Path
+	if !testing.expect_value(t, inbox_commit(&box, OLD, {7}, &final), Inbox_Error.None) {return "", nil, false}
+	old := under(inbox, OLD)
+	saved, err := os.read_entire_file(old, context.temp_allocator)
+	if !testing.expect(t, err == nil) {return "", nil, false}
+	// An existing final name is a collision even though the staged bytes
+	// differ. Keep the original as a canary through the capture and cleanup.
+	if !testing.expect_value(t, inbox_commit(&box, OLD, {8}, &final), Inbox_Error.Collision) {return "", nil, false}
+	return old, saved, true
+}
+
+@(private = "file")
+check_capture_files :: proc(t: ^testing.T, r: ^Cleanup_Probe, inbox, old: string, saved: []u8, published: bool) {
+	expect_calls := published ? 1 : 0
+	testing.expect_value(t, r.attempts, expect_calls)
+	testing.expect_value(t, r.lines.count, expect_calls)
+	after, after_err := os.read_entire_file(old, context.temp_allocator)
+	testing.expect(t, after_err == nil && string(after) == string(saved), "the older segment changed")
+	names, listed := segments(inbox)
+	testing.expect(t, listed)
+	testing.expect_value(t, len(names), 1 + expect_calls)
+	if !published || len(names) != 2 {return}
+
+	for name in names {
+		path := under(inbox, name)
+		if path == old {continue}
+		testing.expect(t, strings.has_suffix(name, "-1.wav"))
+		data, err := os.read_entire_file(path, context.temp_allocator)
+		if !testing.expect(t, err == nil && len(data) == 684) {return}
+		wav := [44]u8{
+			'R', 'I', 'F', 'F', 0xa4, 0x02, 0, 0,
+			'W', 'A', 'V', 'E', 'f', 'm', 't', ' ', 16, 0, 0, 0,
+			1, 0, 1, 0, 0x80, 0x3e, 0, 0, 0x00, 0x7d, 0, 0, 2, 0, 16, 0,
+			'd', 'a', 't', 'a', 0x80, 0x02, 0, 0,
+		}
+		testing.expect_value(t, string(data[:44]), string(wav[:]))
+		first_difference := -1
+		for sample in 0 ..< 320 {
+			offset := 44 + 2 * sample
+			if data[offset] != 0xe8 || data[offset + 1] != 0x03 {
+				first_difference = sample
+				break
+			}
+		}
+		testing.expectf(t, first_difference == -1, "first differing WAV sample at %d", first_difference)
+		want, ok := render_line_checked(320, path, peak_db({1000}))
+		if testing.expect(t, ok) {
+			defer delete(want)
+			testing.expect_value(t, string(r.lines.text[0][:r.lines.len[0]]), want)
 		}
 	}
 }
