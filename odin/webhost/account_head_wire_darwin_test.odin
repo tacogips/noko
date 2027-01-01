@@ -320,9 +320,9 @@ account_head_wire :: proc(t: ^testing.T) {
 	authority := lw.Account_Authority_Fields{host = .exact, origin = .absent}
 	fetch := lw.Account_Fields{site = .exact, mode = .exact, dest = .exact, authorization = false, riela = false}
 	inputs := lw.Account_Head_Inputs{peer_loopback = true, announced = 0, cookie_field_present = false}
-	observe := Account_Wire_Calls{.frame = 1, .parse = 1, .line = 1, .authority = 1, .fetch = 1, .inputs = 1}
-	no_head := Account_Wire_Calls{.frame = 1, .skip = 1}
-	refused := Account_Wire_Calls{.frame = 1, .parse = 1, .skip = 1}
+	observe := Account_Wire_Calls{.frame = 1, .parse = 1, .line = 1, .authority = 1, .fetch = 1, .inputs = 1, .skip = 0}
+	no_head := Account_Wire_Calls{.frame = 1, .parse = 0, .line = 0, .authority = 0, .fetch = 0, .inputs = 0, .skip = 1}
+	refused := Account_Wire_Calls{.frame = 1, .parse = 1, .line = 0, .authority = 0, .fetch = 0, .inputs = 0, .skip = 1}
 
 	probes := [?]Account_Wire_Probe{
 		// Head row 2326/input 17. Base alone compares forward to ceremony
