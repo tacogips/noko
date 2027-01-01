@@ -2794,4 +2794,876 @@ private theorem literalKeysRead (suffix : Bytes) (name : String)
   rcases mem with h | h | h | h | h | h | h | h | h | h | h <;> subst name <;>
     exact ⟨rfl, rfl, rfl⟩
 
+-- The interior relation retains each writer span and the bytes it should
+-- produce. It has no assumptions about how any reader advances.
+private def RawStringByte (c : UInt8) : Prop :=
+  32 ≤ c.toNat ∧ c ≠ 34 ∧ c ≠ 92
+
+private inductive QuotedInterior : Bytes → Bytes → Prop where
+  | empty : QuotedInterior [] []
+  | raw {a : UInt8} {span body out : Bytes} {v : Nat}
+      (head : canonicalHead a span = some (v, span.length))
+      (safe : ∀ c ∈ a :: span, RawStringByte c)
+      (tail : QuotedInterior body out) :
+      QuotedInterior ((a :: span) ++ body) ((a :: span) ++ out)
+  | short {e b : UInt8} {body out : Bytes}
+      (code : shortEscape e = some b) (ascii : e.toNat < 128)
+      (notUnit : e ≠ 117) (notCR : e ≠ 13) (notSingle : e ≠ 39)
+      (tail : QuotedInterior body out) :
+      QuotedInterior (92 :: e :: body) (b :: out)
+  | unit {v : Nat} {body out : Bytes}
+      (fits : v < 65536) (scalar : v < 55296 ∨ 57344 ≤ v)
+      (tail : QuotedInterior body out) :
+      QuotedInterior (hexUnit v ++ body) (utf8Bytes v ++ out)
+  | pair {hi lo : Nat} {body out : Bytes}
+      (upper : highUnit hi = true) (lower : lowUnit lo = true)
+      (tail : QuotedInterior body out) :
+      QuotedInterior (hexUnit hi ++ (hexUnit lo ++ body)) (utf8Bytes (joinUnits hi lo) ++ out)
+
+private theorem rawNonAscii {c : UInt8} (large : 128 ≤ c.toNat) : RawStringByte c := by
+  refine ⟨by omega, ?_, ?_⟩
+  · intro eq
+    subst c
+    exact (by decide : ¬ 128 ≤ (34 : UInt8).toNat) large
+  · intro eq
+    subst c
+    exact (by decide : ¬ 128 ≤ (92 : UInt8).toNat) large
+
+private theorem rawContinuation (v : Nat) : RawStringByte (UInt8.ofNat (128 + v % 64)) := by
+  apply rawNonAscii
+  have small : 128 + v % 64 < 256 := by omega
+  have value : (UInt8.ofNat (128 + v % 64)).toNat = (128 + v % 64) % 256 := by simp
+  rw [value, Nat.mod_eq_of_lt small]
+  omega
+
+private theorem encodedTailSafe (v : Nat) :
+    ∀ c ∈ (utf8Bytes v).tail, RawStringByte c := by
+  unfold utf8Bytes utf8Digits
+  split
+  · change ∀ c ∈ ([] : Bytes), RawStringByte c
+    simp
+  split
+  · change ∀ c ∈ [UInt8.ofNat (128 + v % 64)], RawStringByte c
+    simp only [List.mem_cons, List.not_mem_nil, or_false]
+    intro c eq
+    subst c
+    apply rawContinuation
+  split
+  · change ∀ c ∈ [UInt8.ofNat (128 + (v / 64) % 64), UInt8.ofNat (128 + v % 64)],
+      RawStringByte c
+    simp only [List.mem_cons, List.not_mem_nil, or_false]
+    intro c mem
+    rcases mem with eq | eq <;> subst c <;> apply rawContinuation
+  · change ∀ c ∈ [UInt8.ofNat (128 + (v / 4096) % 64), UInt8.ofNat (128 + (v / 64) % 64),
+      UInt8.ofNat (128 + v % 64)], RawStringByte c
+    simp only [List.mem_cons, List.not_mem_nil, or_false]
+    intro c mem
+    rcases mem with eq | eq | eq <;> subst c <;> apply rawContinuation
+
+private theorem printableHeadSafe (t : Ranges) {a : UInt8} {rest : Bytes} {v k : Nat}
+    (head : canonicalHead a rest = some (v, k)) (print : printable t v = true)
+    (quote : v ≠ 34) (slash : v ≠ 92) : RawStringByte a := by
+  by_cases ascii : a.toNat < 128
+  · have step : some (a.toNat, 0) = some (v, k) := by
+      simpa only [canonicalHead, ite_eq_left ascii] using head
+    have value : a.toNat = v := congrArg (fun r : Option (Nat × Nat) => (r.getD (0, 0)).1) step
+    have latin : v ≤ 255 := by omega
+    simp only [printable, ite_eq_left latin, decide_eq_true_eq] at print
+    refine ⟨by omega, ?_, ?_⟩
+    · intro eq
+      subst a
+      exact quote value.symm
+    · intro eq
+      subst a
+      exact slash value.symm
+  · exact rawNonAscii (by omega)
+
+private theorem rawInterior {a : UInt8} {rest body out : Bytes} {v k : Nat}
+    (head : canonicalHead a rest = some (v, k)) (safe : RawStringByte a)
+    (tail : QuotedInterior body out) :
+    QuotedInterior ((a :: rest.take k) ++ body) ((a :: rest.take k) ++ out) := by
+  obtain ⟨fits, _, _, _, inverse⟩ := headInverse head
+  have width : (rest.take k).length = k := by simp [Nat.min_eq_left fits]
+  refine QuotedInterior.raw (by rw [width]; simpa only [List.append_nil] using canonicalHeadSuffix head []) ?_ tail
+  intro c mem
+  rcases List.mem_cons.mp mem with eq | member
+  · rwa [eq]
+  · have tailEq : (utf8Bytes v).tail = rest.take k := congrArg List.tail inverse
+    exact encodedTailSafe v c (by rwa [tailEq])
+
+private theorem interiorControl {v : Nat} {body out : Bytes} (small : v < 32)
+    (tail : QuotedInterior body out) :
+    QuotedInterior (controlBytes v ++ body) (utf8Bytes v ++ out) := by
+  unfold controlBytes
+  split
+  · rename_i eq
+    subst v
+    exact .short (by rfl) (by decide) (by decide) (by decide) (by decide) tail
+  split
+  · rename_i eq
+    subst v
+    exact .short (by rfl) (by decide) (by decide) (by decide) (by decide) tail
+  split
+  · rename_i eq
+    subst v
+    exact .short (by rfl) (by decide) (by decide) (by decide) (by decide) tail
+  split
+  · rename_i eq
+    subst v
+    exact .short (by rfl) (by decide) (by decide) (by decide) (by decide) tail
+  split
+  · rename_i eq
+    subst v
+    exact .short (by rfl) (by decide) (by decide) (by decide) (by decide) tail
+  · exact .unit (by omega) (Or.inl (by omega)) tail
+
+private theorem quotedSpanInterior (t : Ranges) {a : UInt8} {rest body out : Bytes}
+    {v k : Nat} (head : canonicalHead a rest = some (v, k))
+    (tail : QuotedInterior body out) :
+    QuotedInterior (quoteSpan t v (a :: rest.take k) ++ body)
+      ((a :: rest.take k) ++ out) := by
+  obtain ⟨_, _, fits, scalar, inverse⟩ := headInverse head
+  unfold quoteSpan
+  split
+  · rename_i eq
+    subst v
+    rw [← inverse]
+    exact .short (by rfl) (by decide) (by decide) (by decide) (by decide) tail
+  split
+  · rename_i eq
+    subst v
+    rw [← inverse]
+    exact .short (by rfl) (by decide) (by decide) (by decide) (by decide) tail
+  split
+  · exact rawInterior head (printableHeadSafe t head (by assumption) (by assumption)
+      (by assumption)) tail
+  rw [← inverse]
+  split
+  · exact interiorControl (by assumption) tail
+  split
+  · exact .unit (by assumption) scalar tail
+  · obtain ⟨upper, lower, joined⟩ := surrogatePayload v (by omega) fits
+    rw [List.append_assoc]
+    simpa only [joined] using QuotedInterior.pair upper lower tail
+
+private theorem quoteBodyInterior (t : Ranges) (fuel : Nat) (x : Bytes) :
+    QuotedInterior (quoteBody t fuel x) (repairLoop fuel x) := by
+  induction fuel generalizing x with
+  | zero =>
+    cases x <;> exact .empty
+  | succ fuel ih =>
+    cases x with
+    | nil => exact .empty
+    | cons a rest =>
+      simp only [quoteBody, repairLoop]
+      cases head : canonicalHead a rest with
+      | none =>
+        exact rawInterior (a := 239) (rest := [191, 189]) (v := 65533) (k := 2)
+          rfl (rawNonAscii (by decide)) (ih rest)
+      | some step =>
+        obtain ⟨v, k⟩ := step
+        exact quotedSpanInterior t head (ih (rest.drop k))
+
+private theorem takeWrittenPrefix (p z : Bytes) : (p ++ z).take p.length = p := by
+  induction p with
+  | nil => rfl
+  | cons c rest ih =>
+    change c :: (rest ++ z).take rest.length = c :: rest
+    rw [ih]
+
+private theorem dropWrittenPrefix (p z : Bytes) : (p ++ z).drop p.length = z := by
+  induction p with
+  | nil => rfl
+  | cons c rest ih => exact ih
+
+private theorem takeWholeSpan (p : Bytes) : p.take p.length = p := by
+  simpa only [List.append_nil] using takeWrittenPrefix p []
+
+private theorem decodeRawSpan {a : UInt8} {span : Bytes} {v : Nat}
+    (head : canonicalHead a span = some (v, span.length)) (tail : Bytes) :
+    decodeHead a (span ++ tail) = some (v, span.length) := by
+  rw [headExact]
+  simpa only [takeWholeSpan] using canonicalHeadSuffix head tail
+
+private theorem rawGuards {c : UInt8} (safe : RawStringByte c) :
+    (c == 10) = false ∧ (c == 34) = false ∧ (c == 92) = false ∧ ¬ c.toNat < 32 := by
+  have notLF : c ≠ 10 := by
+    intro eq
+    subst c
+    exact (by decide : ¬ 32 ≤ (10 : UInt8).toNat) safe.1
+  exact ⟨beq_eq_false_iff_ne.mpr notLF, beq_eq_false_iff_ne.mpr safe.2.1,
+    beq_eq_false_iff_ne.mpr safe.2.2, by have h := safe.1; omega⟩
+
+private theorem scanPassRaw {c : UInt8} (safe : RawStringByte c) (fuel : Nat)
+    (tail : Bytes) (escaped invalid : Bool)
+    (pass : c.toNat < 128 ∨ escaped = true) :
+    scanCandidate (fuel + 1) (c :: tail) escaped invalid =
+      scanCandidate fuel tail escaped invalid := by
+  obtain ⟨lf, quote, slash, control⟩ := rawGuards safe
+  have asciiOrEscape : (decide (c.toNat < 128) || escaped) = true := by
+    rcases pass with ascii | seen
+    · simp [ascii]
+    · simp [seen]
+  simp [scanCandidate, lf, quote, slash, control, asciiOrEscape]
+
+-- After an escape the tokenizer advances bytewise. Literal validation and
+-- the copy loop still decode each raw multibyte span as a whole.
+private theorem scanEscapedRaw (p tail : Bytes) (fuel : Nat) (invalid : Bool)
+    (safe : ∀ c ∈ p, RawStringByte c) :
+    scanCandidate (fuel + p.length) (p ++ tail) true invalid =
+      scanCandidate fuel tail true invalid := by
+  induction p with
+  | nil => rfl
+  | cons c rest ih =>
+    change scanCandidate ((fuel + rest.length) + 1) (c :: (rest ++ tail)) true invalid = _
+    rw [scanPassRaw (safe c (List.mem_cons.mpr (Or.inl rfl))) _ _ _ _ (Or.inr rfl)]
+    exact ih (fun b mem => safe b (List.mem_cons.mpr (Or.inr mem)))
+
+private theorem scanRawSpan {a : UInt8} {span : Bytes} {v : Nat}
+    (head : canonicalHead a span = some (v, span.length))
+    (safe : ∀ c ∈ a :: span, RawStringByte c) (fuel : Nat) (tail : Bytes) :
+    scanCandidate (fuel + 1) (a :: (span ++ tail)) false false =
+      scanCandidate fuel tail false false := by
+  have first := safe a (List.mem_cons.mpr (Or.inl rfl))
+  by_cases ascii : a.toNat < 128
+  · have step : some (a.toNat, 0) = some (v, span.length) := by
+      simpa only [canonicalHead, ite_eq_left ascii] using head
+    have len : span.length = 0 :=
+      (congrArg (fun r : Option (Nat × Nat) => (r.getD (0, 0)).2) step).symm
+    cases span with
+    | nil => exact scanPassRaw first fuel tail false false (Or.inl ascii)
+    | cons b rest => simp at len
+  · obtain ⟨lf, quote, slash, control⟩ := rawGuards first
+    simp [scanCandidate, lf, quote, slash, control, ascii,
+      decodeRawSpan head tail, dropWrittenPrefix]
+
+private theorem scanShortStep {e : UInt8} (ascii : e.toNat < 128)
+    (notUnit : e ≠ 117) (notCR : e ≠ 13) (fuel : Nat) (tail : Bytes) (escaped : Bool) :
+    scanCandidate (fuel + 1) (92 :: e :: tail) escaped false =
+      scanCandidate fuel tail true false := by
+  have unit : (e == 117) = false := beq_eq_false_iff_ne.mpr notUnit
+  have cr : (e == 13) = false := beq_eq_false_iff_ne.mpr notCR
+  change scanCandidate fuel (scanEscapeTail (e :: tail)) true false = _
+  simp only [scanEscapeTail, unit, cr, ite_false, Bool.false_and,
+    runeTail, decodeHead, ite_eq_left ascii, List.drop_zero] <;> rfl
+
+private theorem hexByteRaw (n : Nat) (digit : n < 16) : RawStringByte (hexDigit n) := by
+  have read := readHexDigitInverse n digit
+  have bounds := readHexDigitBounds read
+  refine ⟨by omega, ?_, ?_⟩
+  · intro eq
+    rw [eq] at read
+    cases read
+  · intro eq
+    rw [eq] at read
+    cases read
+
+-- The unicode scan leaves its fourth digit current. One more iteration
+-- advances past that digit; the literal check later validates all four.
+private theorem scanHexStep (v fuel : Nat) (tail : Bytes) (escaped : Bool) :
+    scanCandidate (fuel + 2) (hexUnit v ++ tail) escaped false =
+      scanCandidate fuel tail true false := by
+  let a := (v / 16 / 16 / 16) % 16
+  let b := (v / 16 / 16) % 16
+  let c := (v / 16) % 16
+  let d := v % 16
+  have da := readHexDigitInverse a (Nat.mod_lt _ (by decide : 0 < 16))
+  have db := readHexDigitInverse b (Nat.mod_lt _ (by decide : 0 < 16))
+  have dc := readHexDigitInverse c (Nat.mod_lt _ (by decide : 0 < 16))
+  have safe := hexByteRaw d (Nat.mod_lt _ (by decide : 0 < 16))
+  change scanCandidate (fuel + 1)
+    (skipHexForScan 4 (hexDigit a :: hexDigit b :: hexDigit c :: hexDigit d :: tail))
+      true false = _
+  have advance : skipHexForScan 4 (hexDigit a :: hexDigit b :: hexDigit c :: hexDigit d :: tail) =
+      hexDigit d :: tail := by simp [skipHexForScan, da, db, dc]
+  rw [advance]
+  exact scanPassRaw safe fuel tail true false (Or.inr rfl)
+
+private theorem hexUnitLength (v : Nat) : (hexUnit v).length = 6 := rfl
+
+private theorem scanInterior {body out : Bytes} (interior : QuotedInterior body out)
+    (fuel : Nat) (enough : body.length < fuel) (suffix : Bytes) (escaped : Bool) :
+    ∃ seen, scanCandidate fuel (body ++ (34 :: suffix)) escaped false =
+      ⟨suffix, true, seen, false⟩ := by
+  induction interior generalizing fuel escaped with
+  | empty =>
+    cases fuel with
+    | zero => simp at enough
+    | succ n => exact ⟨escaped, rfl⟩
+  | @raw a span body out v head safe valid ih =>
+    have room : span.length + body.length + 1 < fuel := by
+      simp only [List.length_append, List.length_cons] at enough
+      omega
+    rw [List.append_assoc]
+    cases escaped with
+    | false =>
+      cases fuel with
+      | zero => omega
+      | succ n =>
+        change ∃ seen, scanCandidate (n + 1) (a :: (span ++ (body ++ (34 :: suffix))))
+          false false = _
+        rw [scanRawSpan head safe]
+        exact ih n (by omega) false
+    | true =>
+      rw [← List.append_assoc]
+      let n := fuel - (a :: span).length
+      have restFuel : body.length < n := by
+        dsimp [n]
+        simp only [List.length_cons]
+        omega
+      have splitFuel : fuel = n + (a :: span).length := by
+        dsimp [n]
+        simp only [List.length_cons]
+        omega
+      rw [splitFuel, scanEscapedRaw _ _ _ _ safe]
+      exact ih n restFuel true
+  | @short e b body out code ascii notUnit notCR notSingle valid ih =>
+    simp only [List.length_cons] at enough
+    cases fuel with
+    | zero => omega
+    | succ n =>
+      change ∃ seen, scanCandidate (n + 1) (92 :: e :: (body ++ (34 :: suffix))) escaped false = _
+      rw [scanShortStep ascii notUnit notCR]
+      exact ih n (by omega) true
+  | @unit v body out fits scalar valid ih =>
+    have room : body.length + 6 < fuel := by
+      simp only [List.length_append, hexUnitLength] at enough
+      omega
+    have splitFuel : fuel = (fuel - 2) + 2 := by omega
+    rw [List.append_assoc, splitFuel, scanHexStep]
+    exact ih (fuel - 2) (by omega) true
+  | @pair hi lo body out upper lower valid ih =>
+    have room : body.length + 12 < fuel := by
+      simp only [List.length_append, hexUnitLength] at enough
+      omega
+    have splitFuel : fuel = ((fuel - 4) + 2) + 2 := by omega
+    simp only [List.append_assoc]
+    rw [splitFuel, scanHexStep, scanHexStep]
+    exact ih (fuel - 4) (by omega) true
+
+private theorem tokenInteriorExact (body : Bytes) :
+    tokenInterior (34 :: (body ++ [34])) = some body := by
+  have last : (body ++ [34 : UInt8]).getLast? = some 34 := by
+    induction body with
+    | nil => rfl
+    | cons c rest ih =>
+      cases rest with
+      | nil => rfl
+      | cons b rest => exact ih
+  have len : (body ++ [34 : UInt8]).length - 1 = body.length := by simp
+  simp only [tokenInterior, last, len, takeWrittenPrefix] <;> rfl
+
+private theorem literalHexStep (v fuel : Nat) (body : Bytes) (fits : v < 65536) :
+    literalBodyOK (fuel + 1) (hexUnit v ++ body) = literalBodyOK fuel body := by
+  change (match readHexDigits 4 0 ((hexUnit v).drop 2 ++ body) with
+    | none => false
+    | some (_, tail) => literalBodyOK fuel tail) = _
+  rw [readHexUnit v fits] <;> rfl
+
+private theorem highUnitBounds {v : Nat} (high : highUnit v = true) :
+    55296 ≤ v ∧ v < 56320 := by simpa [highUnit] using high
+
+private theorem lowUnitBounds {v : Nat} (low : lowUnit v = true) :
+    56320 ≤ v ∧ v < 57344 := by simpa [lowUnit] using low
+
+private theorem scalarUnitFlags {v : Nat} (scalar : v < 55296 ∨ 57344 ≤ v) :
+    highUnit v = false ∧ lowUnit v = false := by
+  have notHigh : ¬ (55296 ≤ v ∧ v < 56320) := by omega
+  have notLow : ¬ (56320 ≤ v ∧ v < 57344) := by omega
+  simp [highUnit, lowUnit, notHigh, notLow]
+
+private theorem coreScalarBytes {v : Nat} (scalar : v < 55296 ∨ 57344 ≤ v) :
+    coreRuneBytes v = utf8Bytes v := by
+  have nonsurrogate : ¬ (55296 ≤ v ∧ v < 57344) := by omega
+  simp [coreRuneBytes, nonsurrogate]
+
+private theorem literalInterior {body out : Bytes} (interior : QuotedInterior body out)
+    (fuel : Nat) (enough : body.length ≤ fuel) : literalBodyOK fuel body = true := by
+  induction interior generalizing fuel with
+  | empty =>
+    cases fuel <;> rfl
+  | @raw a span body out v head safe valid ih =>
+    simp only [List.length_append, List.length_cons] at enough
+    cases fuel with
+    | zero => omega
+    | succ n =>
+      obtain ⟨_, quote, slash, control⟩ := rawGuards (safe a (List.mem_cons.mpr (Or.inl rfl)))
+      change literalBodyOK (n + 1) (a :: (span ++ body)) = true
+      simp [literalBodyOK, quote, slash, control, decodeRawSpan head body, dropWrittenPrefix,
+        ih n (by omega)]
+  | @short e b body out code ascii notUnit notCR notSingle valid ih =>
+    simp only [List.length_cons] at enough
+    cases fuel with
+    | zero => omega
+    | succ n =>
+      have unit := beq_eq_false_iff_ne.mpr notUnit
+      have cr := beq_eq_false_iff_ne.mpr notCR
+      change literalBodyOK (n + 1) (92 :: e :: body) = true
+      simpa [literalBodyOK, unit, cr, code] using ih n (by omega)
+  | @unit v body out fits scalar valid ih =>
+    have room : body.length + 6 ≤ fuel := by
+      simp only [List.length_append, hexUnitLength] at enough
+      omega
+    cases fuel with
+    | zero => omega
+    | succ n =>
+      rw [literalHexStep v n body fits]
+      exact ih n (by omega)
+  | @pair hi lo body out upper lower valid ih =>
+    have highFits : hi < 65536 := by have h := highUnitBounds upper; omega
+    have lowFits : lo < 65536 := by have h := lowUnitBounds lower; omega
+    have room : body.length + 12 ≤ fuel := by
+      simp only [List.length_append, hexUnitLength] at enough
+      omega
+    have splitFuel : fuel = ((fuel - 2) + 1) + 1 := by omega
+    rw [splitFuel, literalHexStep hi _ _ highFits, literalHexStep lo _ _ lowFits]
+    exact ih (fuel - 2) (by omega)
+
+private theorem followingHexUnit (v : Nat) (body : Bytes) (fits : v < 65536) :
+    followingUnit (hexUnit v ++ body) = some (v, body) := by
+  change readHexDigits 4 0 ((hexUnit v).drop 2 ++ body) = _
+  exact readHexUnit v fits body
+
+private theorem wireRawAdvance (p body : Bytes) (fuel : Nat)
+    (safe : ∀ c ∈ p, RawStringByte c) :
+    wireBodyOK (fuel + p.length) (p ++ body) = wireBodyOK fuel body := by
+  induction p with
+  | nil => rfl
+  | cons c rest ih =>
+    have first := safe c (List.mem_cons.mpr (Or.inl rfl))
+    have slash := beq_eq_false_iff_ne.mpr first.2.2
+    change wireBodyOK ((fuel + rest.length) + 1) (c :: (rest ++ body)) = _
+    simp [wireBodyOK, slash, first.1, ih (fun b mem => safe b (List.mem_cons.mpr (Or.inr mem)))]
+
+private theorem wireHexStep (v fuel : Nat) (body : Bytes) (fits : v < 65536)
+    (scalar : v < 55296 ∨ 57344 ≤ v) :
+    wireBodyOK (fuel + 1) (hexUnit v ++ body) = wireBodyOK fuel body := by
+  change (match readHexDigits 4 0 ((hexUnit v).drop 2 ++ body) with
+    | none => false
+    | some (word, z) =>
+      if lowUnit word then false
+      else if highUnit word then
+        match followingUnit z with
+        | none => false
+        | some (low, rest) => lowUnit low && wireBodyOK fuel rest
+      else wireBodyOK fuel z) = _
+  obtain ⟨hi, lo⟩ := scalarUnitFlags scalar
+  simp [readHexUnit v fits, hi, lo]
+
+private theorem wirePairStep (hi lo fuel : Nat) (body : Bytes)
+    (upper : highUnit hi = true) (lower : lowUnit lo = true) :
+    wireBodyOK (fuel + 1) (hexUnit hi ++ (hexUnit lo ++ body)) = wireBodyOK fuel body := by
+  have bounds := highUnitBounds upper
+  have highFits : hi < 65536 := by omega
+  have lowFits : lo < 65536 := by have h := lowUnitBounds lower; omega
+  have notLow : lowUnit hi = false := by
+    have below : ¬ 56320 ≤ hi := by omega
+    simp [lowUnit, below]
+  change (match readHexDigits 4 0 ((hexUnit hi).drop 2 ++ (hexUnit lo ++ body)) with
+    | none => false
+    | some (word, z) =>
+      if lowUnit word then false
+      else if highUnit word then
+        match followingUnit z with
+        | none => false
+        | some (low, rest) => lowUnit low && wireBodyOK fuel rest
+      else wireBodyOK fuel z) = _
+  simp [readHexUnit hi highFits, notLow, upper, followingHexUnit lo body lowFits, lower]
+
+private theorem wireInterior {body out : Bytes} (interior : QuotedInterior body out)
+    (fuel : Nat) (enough : body.length ≤ fuel) : wireBodyOK fuel body = true := by
+  induction interior generalizing fuel with
+  | empty => cases fuel <;> rfl
+  | @raw a span body out v head safe valid ih =>
+    have room : (a :: span).length + body.length ≤ fuel := by
+      simpa only [List.length_append] using enough
+    let n := fuel - (a :: span).length
+    have splitFuel : fuel = n + (a :: span).length := by dsimp [n]; omega
+    rw [splitFuel, wireRawAdvance _ _ _ safe]
+    exact ih n (by dsimp [n]; omega)
+  | @short e b body out code ascii notUnit notCR notSingle valid ih =>
+    simp only [List.length_cons] at enough
+    cases fuel with
+    | zero => omega
+    | succ n =>
+      have unit := beq_eq_false_iff_ne.mpr notUnit
+      simpa [wireBodyOK, unit, code] using ih n (by omega)
+  | @unit v body out fits scalar valid ih =>
+    have room : body.length + 6 ≤ fuel := by
+      simp only [List.length_append, hexUnitLength] at enough
+      omega
+    cases fuel with
+    | zero => omega
+    | succ n =>
+      rw [wireHexStep v n body fits scalar]
+      exact ih n (by omega)
+  | @pair hi lo body out upper lower valid ih =>
+    have room : body.length + 12 ≤ fuel := by
+      simp only [List.length_append, hexUnitLength] at enough
+      omega
+    cases fuel with
+    | zero => omega
+    | succ n =>
+      rw [wirePairStep hi lo n body upper lower]
+      exact ih n (by omega)
+
+private theorem coreRawStep {a : UInt8} {span : Bytes} {v : Nat}
+    (head : canonicalHead a span = some (v, span.length)) (safe : RawStringByte a)
+    (body : Bytes) : coreCopyStep (a :: (span ++ body)) = some (a :: span, body) := by
+  obtain ⟨_, quote, slash, control⟩ := rawGuards safe
+  have encoded := (headInverse head).2.2.2.2
+  have spanBytes : utf8Bytes v = a :: span := by simpa only [takeWholeSpan] using encoded
+  simp [coreCopyStep, quote, slash, control, decodeRawSpan head body,
+    dropWrittenPrefix, spanBytes]
+
+private theorem coreShortStep {e b : UInt8} (code : shortEscape e = some b)
+    (notUnit : e ≠ 117) (notSingle : e ≠ 39) (body : Bytes) :
+    coreCopyStep (92 :: e :: body) = some ([b], body) := by
+  have unit := beq_eq_false_iff_ne.mpr notUnit
+  have single := beq_eq_false_iff_ne.mpr notSingle
+  simp [coreCopyStep, unit, single, code] <;> rfl
+
+private theorem coreHexStep (v : Nat) (body : Bytes) (fits : v < 65536)
+    (scalar : v < 55296 ∨ 57344 ≤ v) :
+    coreCopyStep (hexUnit v ++ body) = some (utf8Bytes v, body) := by
+  change (do
+    let (word, z) ← readHexDigits 4 0 ((hexUnit v).drop 2 ++ body)
+    some (readCoreUnit word z)) = _
+  rw [readHexUnit v fits]
+  change some (readCoreUnit v body) = _
+  simp [readCoreUnit, (scalarUnitFlags scalar).1, coreScalarBytes scalar]
+
+private theorem corePairStep (hi lo : Nat) (body : Bytes)
+    (upper : highUnit hi = true) (lower : lowUnit lo = true) :
+    coreCopyStep (hexUnit hi ++ (hexUnit lo ++ body)) =
+      some (utf8Bytes (joinUnits hi lo), body) := by
+  have highFits : hi < 65536 := by have h := highUnitBounds upper; omega
+  have lowFits : lo < 65536 := by have h := lowUnitBounds lower; omega
+  have nonSurrogate : 57344 ≤ joinUnits hi lo := by unfold joinUnits; omega
+  change (do
+    let (word, z) ← readHexDigits 4 0 ((hexUnit hi).drop 2 ++ (hexUnit lo ++ body))
+    some (readCoreUnit word z)) = _
+  rw [readHexUnit hi highFits]
+  change some (readCoreUnit hi (hexUnit lo ++ body)) = _
+  simp [readCoreUnit, upper, followingHexUnit lo body lowFits, lower,
+    coreScalarBytes (Or.inr nonSurrogate)]
+
+private theorem coreCopyCons {a : UInt8} {bytes written suffix out : Bytes} (fuel : Nat)
+    (step : coreCopyStep (a :: bytes) = some (written, suffix))
+    (tail : coreCopy fuel suffix = some out) :
+    coreCopy (fuel + 1) (a :: bytes) = some (written ++ out) := by
+  rw [coreCopy, step]
+  change (do
+    let rest ← coreCopy fuel suffix
+    some (written ++ rest)) = _
+  rw [tail] <;> rfl
+
+private theorem coreCopyInterior {body out : Bytes} (interior : QuotedInterior body out)
+    (fuel : Nat) (enough : body.length ≤ fuel) : coreCopy fuel body = some out := by
+  induction interior generalizing fuel with
+  | empty =>
+    cases fuel <;> rfl
+  | @raw a span body out v head safe valid ih =>
+    simp only [List.length_append, List.length_cons] at enough
+    cases fuel with
+    | zero => omega
+    | succ n =>
+      exact coreCopyCons n (coreRawStep head (safe a (List.mem_cons.mpr (Or.inl rfl))) body)
+        (ih n (by omega))
+  | @short e b body out code ascii notUnit notCR notSingle valid ih =>
+    simp only [List.length_cons] at enough
+    cases fuel with
+    | zero => omega
+    | succ n => exact coreCopyCons n (coreShortStep code notUnit notSingle body) (ih n (by omega))
+  | @unit v body out fits scalar valid ih =>
+    have room : body.length + 6 ≤ fuel := by
+      simp only [List.length_append, hexUnitLength] at enough
+      omega
+    cases fuel with
+    | zero => omega
+    | succ n =>
+      exact coreCopyCons n (coreHexStep v body fits scalar) (ih n (by omega))
+  | @pair hi lo body out upper lower valid ih =>
+    have room : body.length + 12 ≤ fuel := by
+      simp only [List.length_append, hexUnitLength] at enough
+      omega
+    cases fuel with
+    | zero => omega
+    | succ n =>
+      exact coreCopyCons n (corePairStep hi lo body upper lower) (ih n (by omega))
+
+private theorem cloneRawStep {a : UInt8} {span : Bytes} {v : Nat}
+    (head : canonicalHead a span = some (v, span.length)) (safe : RawStringByte a)
+    (fuel : Nat) (body : Bytes) :
+    clonePrefix (fuel + 1) ((a :: span) ++ body) =
+      let (copied, suffix) := clonePrefix fuel body
+      ((a :: span) ++ copied, suffix) := by
+  obtain ⟨_, quote, slash, control⟩ := rawGuards safe
+  change clonePrefix (fuel + 1) (a :: (span ++ body)) = _
+  simp [clonePrefix, quote, slash, control, decodeRawSpan head body,
+    takeWrittenPrefix, dropWrittenPrefix]
+
+private theorem cloneInterior {body out : Bytes} (interior : QuotedInterior body out)
+    (fuel : Nat) (enough : body.length ≤ fuel) :
+    ∃ p z w, clonePrefix fuel body = (p, z) ∧
+      body = p ++ z ∧ QuotedInterior z w ∧ out = p ++ w := by
+  induction fuel generalizing body out with
+  | zero =>
+    cases body with
+    | nil => exact ⟨[], [], out, rfl, rfl, interior, rfl⟩
+    | cons c rest => simp at enough
+  | succ n ih =>
+    cases interior with
+    | empty => exact ⟨[], [], [], rfl, rfl, .empty, rfl⟩
+    | @raw a span body out v head safe valid =>
+      simp only [List.length_append, List.length_cons] at enough
+      obtain ⟨p, z, w, clone, input, remaining, output⟩ := ih valid (by omega)
+      have first := safe a (List.mem_cons.mpr (Or.inl rfl))
+      refine ⟨(a :: span) ++ p, z, w, ?_, ?_, remaining, ?_⟩
+      · rw [cloneRawStep head first, clone]
+      · rw [List.append_assoc, ← input]
+      · rw [List.append_assoc, ← output]
+    | short code ascii notUnit notCR notSingle valid =>
+      exact ⟨[], _, _, rfl, rfl, .short code ascii notUnit notCR notSingle valid, rfl⟩
+    | unit fits scalar valid =>
+      exact ⟨[], _, _, rfl, rfl, .unit fits scalar valid, rfl⟩
+    | pair upper lower valid =>
+      exact ⟨[], _, _, rfl, rfl, .pair upper lower valid, rfl⟩
+
+private theorem coreReadInterior {body out : Bytes} (interior : QuotedInterior body out) :
+    coreRead (34 :: (body ++ [34])) = some out := by
+  obtain ⟨p, z, w, clone, _, remaining, output⟩ :=
+    cloneInterior interior body.length (Nat.le_refl _)
+  unfold coreRead
+  rw [tokenInteriorExact]
+  change (let (copied, suffix) := clonePrefix body.length body
+    match suffix with
+    | [] => some copied
+    | _ => (coreCopy suffix.length suffix).map (copied ++ ·)) = _
+  rw [clone, output]
+  cases z with
+  | nil =>
+    cases remaining
+    rfl
+  | cons a rest =>
+    change (coreCopy (a :: rest).length (a :: rest)).map (p ++ ·) = some (p ++ w)
+    rw [coreCopyInterior remaining _ (Nat.le_refl _)] <;> rfl
+
+private theorem utf8BytesBound (v : Nat) : (utf8Bytes v).length ≤ 4 := by
+  simp only [utf8Bytes, List.length_map, utf8Digits]
+  split
+  · decide
+  split
+  · decide
+  split <;> decide
+
+private theorem interiorWrittenBound {body out : Bytes} (interior : QuotedInterior body out) :
+    out.length ≤ body.length := by
+  induction interior with
+  | empty => exact Nat.le_refl _
+  | raw head safe valid ih => simp only [List.length_append]; omega
+  | short code ascii notUnit notCR notSingle valid ih => simp only [List.length_cons]; omega
+  | @unit v body out fits scalar valid ih =>
+    have width := utf8BytesBound v
+    simp only [List.length_append, hexUnitLength]
+    omega
+  | @pair hi lo body out upper lower valid ih =>
+    have width := utf8BytesBound (joinUnits hi lo)
+    simp only [List.length_append, hexUnitLength]
+    omega
+
+private theorem takeWithoutSuffix (p z : Bytes) :
+    (p ++ z).take ((p ++ z).length - z.length) = p := by
+  have offset : (p ++ z).length - z.length = p.length := by
+    simp only [List.length_append]
+    omega
+  rw [offset, takeWrittenPrefix]
+
+private theorem scanSlowExact (body suffix : Bytes) (escaped : Bool)
+    (position : scanCandidate (body ++ (34 :: suffix)).length
+      (body ++ (34 :: suffix)) false false = ⟨suffix, true, escaped, false⟩)
+    (valid : literalBodyOK body.length body = true) :
+    scanSlow (34 :: (body ++ (34 :: suffix))) (body ++ (34 :: suffix)) =
+      some (34 :: (body ++ [34]), suffix) := by
+  have source : 34 :: (body ++ (34 :: suffix)) = (34 :: (body ++ [34])) ++ suffix := by
+    simp only [List.cons_append, List.append_assoc] <;> rfl
+  have slice : (34 :: (body ++ (34 :: suffix))).take
+      ((34 :: (body ++ (34 :: suffix))).length - suffix.length) = 34 :: (body ++ [34]) := by
+    rw [source, takeWithoutSuffix]
+  unfold scanSlow
+  dsimp only
+  rw [position]
+  cases escaped
+  · change some ((34 :: (body ++ (34 :: suffix))).take
+      ((34 :: (body ++ (34 :: suffix))).length - suffix.length), suffix) = _
+    rw [slice]
+  · change (do
+      let interior ← tokenInterior ((34 :: (body ++ (34 :: suffix))).take
+        ((34 :: (body ++ (34 :: suffix))).length - suffix.length))
+      if literalBodyOK interior.length interior then
+        some ((34 :: (body ++ (34 :: suffix))).take
+          ((34 :: (body ++ (34 :: suffix))).length - suffix.length), suffix)
+      else none) = _
+    rw [slice, tokenInteriorExact]
+    change (if literalBodyOK body.length body then some (34 :: (body ++ [34]), suffix)
+      else none) = _
+    rw [valid] <;> rfl
+
+private theorem asciiRunPartition (bytes : Bytes) :
+    bytes = (asciiRun bytes).1 ++ (asciiRun bytes).2 ∧
+      (asciiRun bytes).1.all asciiRunByte = true := by
+  induction bytes with
+  | nil => exact ⟨rfl, rfl⟩
+  | cons c rest ih =>
+    cases pass : asciiRunByte c with
+    | false =>
+      simp only [asciiRun, pass] <;> exact ⟨rfl, rfl⟩
+    | true =>
+      cases run : asciiRun rest with
+      | mk p z =>
+        simp only [run] at ih
+        simp only [asciiRun, pass, run]
+        change c :: rest = c :: (p ++ z) ∧ (c :: p).all asciiRunByte = true
+        exact ⟨congrArg (List.cons c) ih.1, by simp [pass, ih.2]⟩
+
+private theorem scanAsciiClose (p z : Bytes) (plain : p.all asciiRunByte = true)
+    (fuel : Nat) (room : p.length < fuel) :
+    scanCandidate fuel (p ++ (34 :: z)) false false = ⟨z, true, false, false⟩ := by
+  induction p generalizing fuel with
+  | nil =>
+    cases fuel with
+    | zero => simp at room
+    | succ n => rfl
+  | cons c rest ih =>
+    simp only [List.all_cons, Bool.and_eq_true] at plain
+    simp only [List.length_cons] at room
+    have byte := plain.1
+    simp only [asciiRunByte, decide_eq_true_eq] at byte
+    have safe : RawStringByte c := ⟨byte.1, byte.2.2.1, byte.2.2.2⟩
+    cases fuel with
+    | zero => omega
+    | succ n =>
+      change scanCandidate (n + 1) (c :: (rest ++ (34 :: z))) false false = _
+      rw [scanPassRaw safe n _ false false (Or.inl byte.2.1)]
+      exact ih plain.2 n (by omega)
+
+private theorem scanQInterior {body out : Bytes} (interior : QuotedInterior body out)
+    (suffix : Bytes) :
+    scanQ (34 :: (body ++ (34 :: suffix))) = some (34 :: (body ++ [34]), suffix) := by
+  let rest := body ++ (34 :: suffix)
+  have room : body.length < rest.length := by
+    dsimp [rest]
+    simp only [List.length_append, List.length_cons]
+    omega
+  obtain ⟨seen, endScan⟩ := scanInterior interior rest.length room suffix false
+  have slow : scanSlow (34 :: rest) rest = some (34 :: (body ++ [34]), suffix) :=
+    scanSlowExact body suffix seen endScan (literalInterior interior _ (Nat.le_refl _))
+  have partition := asciiRunPartition rest
+  change (let (p, tail) := asciiRun rest
+    match tail with
+    | [] => scanSlow (34 :: rest) rest
+    | e :: z =>
+      if e == 34 then some (34 :: (p ++ [e]), z)
+      else scanSlow (34 :: rest) rest) = _
+  cases run : asciiRun rest with
+  | mk p tail =>
+    simp only [run] at partition
+    try rw [run]
+    cases tail with
+    | nil => exact slow
+    | cons e z =>
+      by_cases quote : e = 34
+      · subst e
+        have parts : rest = p ++ (34 :: z) := partition.1
+        have fastRoom : p.length < rest.length := by
+          rw [parts]
+          simp only [List.length_append, List.length_cons]
+          omega
+        have fastEnd : scanCandidate rest.length rest false false = ⟨z, true, false, false⟩ := by
+          have fast := scanAsciiClose p z partition.2 rest.length fastRoom
+          simpa only [← parts] using fast
+        have sameSuffix : z = suffix := congrArg QuoteCandidate.suffix (fastEnd.symm.trans endScan)
+        subst z
+        have fastSource : 34 :: rest = (34 :: (p ++ [34])) ++ suffix := by
+          rw [parts]
+          simp only [List.cons_append, List.append_assoc] <;> rfl
+        have exactSource : 34 :: rest = (34 :: (body ++ [34])) ++ suffix := by
+          simp only [rest, List.cons_append, List.append_assoc] <;> rfl
+        have token : (34 :: (p ++ [34])) = 34 :: (body ++ [34]) := by
+          calc
+            _ = (34 :: rest).take ((34 :: rest).length - suffix.length) := by
+              rw [fastSource, takeWithoutSuffix]
+            _ = _ := by rw [exactSource, takeWithoutSuffix]
+        change some (34 :: (p ++ [34]), suffix) = _
+        rw [token]
+      · have different := beq_eq_false_iff_ne.mpr quote
+        simpa only [different, Bool.false_eq_true, ite_false] using slow
+
+private theorem readQuoted (t : Ranges) (x z : Bytes) :
+    let q := (qWrites t x).flatten
+    scanQ (q ++ z) = some (q, z) ∧ wireString q = true ∧
+    coreRead q = some (repair x) ∧ CanonicalUtf8 (repair x) ∧
+    (repair x).length ≤ 3 * x.length := by
+  dsimp only
+  rw [(qExact t x).1]
+  let body := quoteBody t x.length x
+  have interior : QuotedInterior body (repair x) := quoteBodyInterior t x.length x
+  change scanQ (34 :: ((body ++ [34]) ++ z)) = some (34 :: (body ++ [34]), z) ∧
+    wireString (34 :: (body ++ [34])) = true ∧
+    coreRead (34 :: (body ++ [34])) = some (repair x) ∧
+    CanonicalUtf8 (repair x) ∧ (repair x).length ≤ 3 * x.length
+  refine ⟨?_, ?_, coreReadInterior interior, repairProperties x⟩
+  · rw [List.append_assoc]
+    exact scanQInterior interior z
+  · unfold wireString
+    rw [tokenInteriorExact]
+    exact wireInterior interior body.length (Nat.le_refl _)
+
+private theorem savedRead {u : Inputs V} {v : View V} {s : Selection Options} {r : Request R}
+    (t : Ranges) (saved : D (upstream u) v s r) (sound : SoundText u) :
+    ∀ x ∈ usedStrings r, ∀ z : Bytes,
+      let q := (qWrites t x).flatten
+      scanQ (q ++ z) = some (q, z) ∧ wireString q = true ∧ coreRead q = some x := by
+  intro x mem z
+  obtain ⟨scan, wire, copy, _⟩ := readQuoted t x z
+  rw [savedRepairIdentity saved sound x mem] at copy
+  exact ⟨scan, wire, copy⟩
+
+-- These are byte offsets relative to the opening quote and the start of
+-- the interior. The suffix is arbitrary, so it can also be a malformed frame.
+private theorem quotedReadOffsets (t : Ranges) (x z : Bytes) :
+    let q := (qWrites t x).flatten
+    let source := q ++ z
+    let endOffset := source.length - z.length
+    endOffset = q.length ∧ source.take endOffset = q ∧ source.drop endOffset = z ∧
+    2 ≤ endOffset ∧ (repair x).length ≤ endOffset - 2 := by
+  dsimp only
+  let q := (qWrites t x).flatten
+  have offset : (q ++ z).length - z.length = q.length := by
+    simp only [List.length_append]
+    omega
+  have bounds : 2 ≤ q.length ∧ (repair x).length ≤ q.length - 2 := by
+    have output := interiorWrittenBound (quoteBodyInterior t x.length x)
+    change (repair x).length ≤ (quoteBody t x.length x).length at output
+    simp only [q, (qExact t x).1, quoted, List.length_append, List.length_cons, List.length_nil]
+    omega
+  rw [offset]
+  exact ⟨rfl, takeWrittenPrefix q z, dropWrittenPrefix q z, bounds⟩
+
+private theorem observedSavedPlacement {u : Inputs V} {view : View V}
+    {s : Selection Options} {r : Request R} (t : Ranges)
+    (saved : D (upstream u) view s r) (sound : SoundText u) (b : Bytes) (p : StringPlacement)
+    (used : p.original ∈ usedStrings r)
+    (frame : b = p.before ++ (qWrites t p.original).flatten ++ p.suffix)
+    (separator : p.suffix.head? = some 44 ∨ p.suffix.head? = some 125) :
+    ObservedPlacement t b p := by
+  obtain ⟨scan, wire, copy⟩ := savedRead t saved sound p.original used p.suffix
+  have atOffset : b.drop p.before.length = (qWrites t p.original).flatten ++ p.suffix := by
+    rw [frame]
+    simpa only [List.append_assoc] using
+      dropWrittenPrefix p.before ((qWrites t p.original).flatten ++ p.suffix)
+  refine ⟨frame, ?_, wire, copy, separator⟩
+  rw [atOffset]
+  exact scan
+
 end WrikeVariables
