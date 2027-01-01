@@ -1514,3 +1514,23 @@ records and their open dispositions. The commit-specific result and its
 digest are recorded in `ldcd130`. This checkpoint covers the debug
 comparisons and projections above. Full GraphQL, installed browser,
 remaining consumer and final integration gates are still open.
+
+## App checks on the integrated Gekko and Emaki pins
+
+On top of `db4168778`, the normal inventory now counts 13 appmodel,
+20 shell, 35 Workflows and 27 Instances tests. The command has six
+ordinary tests and a separate 17-test managed launch configuration.
+The native runs include the stuck-process control. The private scratch
+fallback for the Workflows catalog preserves the worker host's directory
+checks. The first run on a group-writable volume failed. The same retained
+binary passed all 35 tests with private scratch (`gflow135b`, `gfheld135`).
+See `gcntapp134`, `gcmd134` and `gft135` for the package and harness runs.
+
+The symlinked scratch regression failed in both modes in `hfail136`.
+At `0651d0529`, 38 harness cases passed in `ht137`. The missing sparse
+mutant helpers were then included and the remaining case passed in
+both modes in `ht137b`. The independent review approved that commit.
+The browser input digest changes cover the count edits only. All eight
+browser controls passed (`hvr136`). This milestone leaves the independent
+Darwin source boundary finding from `gcfix134` open. The full integration,
+desktop and installed browser gates have not been accepted.
