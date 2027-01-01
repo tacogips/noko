@@ -173,3 +173,19 @@ observer sources were unchanged. See `bhcheck93.log`, `safety93b.log`,
 
 This leaves the accepted design's interpretation limits intact. No
 new model verdict, ceremony, full head, dispatch or acceptance follows.
+
+## Encoding observations on 2027-01-01
+
+The reviewed test at `723d160c2` compared 14 ordered literal rows to
+the existing credential and challenge code. Six independent changes
+to the encoder or decoder triggered the intended failures. The length
+control reused its earlier matching run. The final control log
+`ivect98e.log` identifies the source and binary digests, with run
+ledger SHA-256
+`ef371148b180720178754ce9b4ed440b7ef9ae6a3fcdd194b33276f9f2ae02f2`.
+The safety check reported zero findings in 3,762 files and the check
+mode policy passed on the same commit (`bsafe122.log`).
+
+This is partial coverage. The complete repeated encoding rows, byte
+vectors, credential limit, binding model, production replay and
+installed enrollment and revocation still need their own evidence.
