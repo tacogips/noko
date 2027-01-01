@@ -14,7 +14,7 @@ import stat
 from types import MappingProxyType
 
 from custody_itf import (
-    CASES, CONTROL, CONTROL_SCRIPTS, CORE, DISPOSITION, EDGE_NAME, PARTS,
+    CASES, CONTROL, CORE, DISPOSITION, EDGE_NAME, PARTS,
     SAMPLED_SOURCE, Entry, Expected, InvalidEvidence, decode, require, strict_json, wire_label,
 )
 
@@ -53,6 +53,13 @@ LABELS = ("sampled", *PART_KEYS)
 LOG_LIMIT = 67_108_864
 LINE_LIMIT = 4_194_304
 METADATA_LIMIT = 16_777_216
+_CONTROL_TWINS = MappingProxyType({
+    "origin_effect_control.itf.json": "origin_twin_run.itf.json",
+    "cloexec_effect_control.itf.json": "cloexec_twin_run.itf.json",
+    "wait_effect_control.itf.json": "wait_twin_run.itf.json",
+    "veto_effect_control.itf.json": "veto_twin_run.itf.json",
+    "eof_publication_control.itf.json": "eof_twin_run.itf.json",
+})
 
 
 def _hex(value):
@@ -492,23 +499,28 @@ class _Inventory:
     def _preflight(self):
         for directory, names in self.listings:
             directory.listing(names)
+        cuts = {stem + ".itf.json": bounds[0] for stem, bounds in CONTROL.items()}
+        twin_controls = {twin: control for control, twin in _CONTROL_TWINS.items()}
+        require(_CONTROL_TWINS.keys() == cuts.keys() and len(twin_controls) == len(cuts),
+                "control twin bindings")
         twins = {}
         controls = {}
         for entry in self.entries:
             rows = self._read(entry)
-            name = entry.name.removesuffix(".itf.json")
-            family = name.split("_")[0]
+            name = entry.name
             if entry.corpus == "control":
-                first = CONTROL[name][0]
-                controls[family] = _prefix(rows, first), rows[first].last
-            elif family in CONTROL_SCRIPTS and name == family + "_twin_run":
-                stem = ("eof_publication" if family == "eof" else family) + "_effect_control"
-                first = CONTROL[stem][0]
+                require(name in cuts and name not in controls, "control twin identity")
+                first = cuts[name]
+                controls[name] = _prefix(rows, first), rows[first].last
+            elif entry.corpus == "directed" and name in twin_controls:
+                control = twin_controls[name]
+                require(control not in twins, "duplicate directed twin")
+                first = cuts[control]
                 require(len(rows) == first + 33 and rows[first].result == "refused"
                         and dict(rows[-1].state)[DISPOSITION][0] in ("refused", "unavailable"), "twin cleanup/refusal")
-                twins[family] = _prefix(rows, first), rows[first].last
+                twins[control] = _prefix(rows, first), rows[first].last
             del rows
-        require(controls.keys() == twins.keys() == CONTROL_SCRIPTS.keys() and controls == twins, "twin prefixes")
+        require(controls.keys() == twins.keys() == cuts.keys() and controls == twins, "twin prefixes")
         self.recheck()
         self.ready = True
 

@@ -1,6 +1,7 @@
 """Local clones exercise held input checks without access to original evidence."""
 
 from contextlib import ExitStack
+from dataclasses import replace
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -9,10 +10,39 @@ import unittest
 from unittest.mock import patch
 
 from custody_inventory import (
-    CORE_HASH, CASES_HASH, _description, _directed_stdout, _file, _managed_fd, _names,
-    _products, _root, _sample_pin, inventory, read_trace,
+    CORE_HASH, CASES_HASH, _Inventory, _description, _directed_stdout, _file, _managed_fd,
+    _names, _products, _root, _sample_pin, inventory, read_trace,
 )
-from custody_itf import InvalidEvidence
+from custody_itf import (
+    CASES, CONTROL_SCRIPTS, DISPOSITION, EDGE, INITIAL, Entry, Expected, InvalidEvidence, label,
+)
+from custody_types import Stimulus
+
+
+CONTROL_PAIRS = {
+    "origin": ("origin_effect_control.itf.json", "origin_twin_run.itf.json", 32, 33, 65),
+    "cloexec": ("cloexec_effect_control.itf.json", "cloexec_twin_run.itf.json", 13, 14, 46),
+    "wait": ("wait_effect_control.itf.json", "wait_twin_run.itf.json", 29, 30, 62),
+    "veto": ("veto_effect_control.itf.json", "veto_twin_run.itf.json", 61, 62, 94),
+    "eof": ("eof_publication_control.itf.json", "eof_twin_run.itf.json", 34, 37, 67),
+}
+
+
+def _pair_traces():
+    # Stand in for authenticated, decoded products at the preflight boundary.
+    terminal = tuple((tag, ("refused", "none", "none") if tag == DISPOSITION else cell)
+                     for tag, cell in INITIAL)
+    idle = Stimulus("idle", 0, *label("idle", site="terminal")[2:])
+    traces = {}
+    for family, (control, twin, first, _, twin_size) in CONTROL_PAIRS.items():
+        rows = tuple(Expected(i, INITIAL, Stimulus(op, EDGE[edge], *rest),
+                              "ok" if i else "skipped", frozenset(), False)
+                     for i, (op, edge, *rest) in enumerate(CONTROL_SCRIPTS[family]))
+        traces[control] = rows
+        tail = tuple(Expected(i, terminal, idle, "skipped", frozenset(), False)
+                     for i in range(first + 1, twin_size))
+        traces[twin] = rows[:first] + (replace(rows[first], result="refused"),) + tail
+    return traces
 
 
 class CustodyInventoryTest(unittest.TestCase):
@@ -145,9 +175,64 @@ class CustodyInventoryTest(unittest.TestCase):
         self.assertEqual(runs[:4], ("nominal_run", "legacy_run", "uncontrolled_run", "origin_twin_run"))
         self.assertEqual(len(parts["part00"]), 55)
         self.assertEqual(parts["part01"][0], "legacy_run")
-        self.assertEqual(len(parts["controls"]), 5)
+        self.assertEqual(tuple(name + ".itf.json" for name in parts["controls"]),
+                         tuple(pair[0] for pair in CONTROL_PAIRS.values()))
+        self.assertEqual({name + ".itf.json" for name in runs if name.endswith("_twin_run")},
+                         {pair[1] for pair in CONTROL_PAIRS.values()})
         with self.assertRaisesRegex(InvalidEvidence, "import closure"):
             _names(core, cases.replace(b'"./delivery_custody"', b'"elsewhere"'))
+
+    def _preflight_pairs(self, traces):
+        held = object.__new__(_Inventory)
+        held.ready = False
+        held.listings = []
+        # The corpus encounters ordinary twins before the matching controls.
+        names = sorted(traces, key=lambda name: name.endswith("_control.itf.json"))
+        entries = []
+        for i, name in enumerate(names):
+            control = name.endswith("_control.itf.json")
+            entries.append(Entry("control" if control else "directed", i, "controls" if control else "part00",
+                                 name, 1, b"\0" * 32, len(traces[name]), CASES))
+        held.entries = tuple(entries)
+        with (patch.object(held, "_read", side_effect=lambda entry: traces[entry.name]) as read,
+              patch.object(held, "recheck") as recheck):
+            held._preflight()
+        self.assertEqual([call.args[0] for call in read.call_args_list], list(held.entries))
+        recheck.assert_called_once_with()
+        self.assertTrue(held.ready)
+
+    def test_preflight_pairs_exact_control_and_twin_names_at_first_effect(self):
+        traces = _pair_traces()
+        self._preflight_pairs(traces)
+        for control, twin, first, control_size, twin_size in CONTROL_PAIRS.values():
+            with self.subTest(twin=twin):
+                self.assertEqual((len(traces[control]), len(traces[twin])), (control_size, twin_size))
+                rows = traces[twin]
+                # The preceding row cannot be substituted for the challenge, even
+                # when the replacement is still a valid stimulus.
+                altered = replace(rows[first], last=rows[first - 1].last)
+                with self.assertRaisesRegex(InvalidEvidence, "twin prefixes"):
+                    self._preflight_pairs(traces | {twin: rows[:first] + (altered,) + rows[first + 1:]})
+
+    def test_preflight_rejects_near_name_and_mismatched_eof_twin(self):
+        traces = _pair_traces()
+        _, twin, first, _, _ = CONTROL_PAIRS["eof"]
+        rows = traces[twin]
+        renamed = dict(traces)
+        renamed["eof_publication_twin_run.itf.json"] = renamed.pop(twin)
+        with self.assertRaisesRegex(InvalidEvidence, "twin prefixes"):
+            self._preflight_pairs(renamed)
+        altered = replace(rows[first - 1], result="unavailable")
+        with self.assertRaisesRegex(InvalidEvidence, "twin prefixes"):
+            self._preflight_pairs(traces | {twin: rows[:first - 1] + (altered,) + rows[first:]})
+        for fault, bad in (
+            ("short tail", rows[:-1]),
+            ("successful challenge", rows[:first] + (replace(rows[first], result="ok"),) + rows[first + 1:]),
+            ("unsealed terminal", rows[:-1] + (replace(rows[-1], state=INITIAL),)),
+        ):
+            with self.subTest(fault=fault):
+                with self.assertRaisesRegex(InvalidEvidence, "twin cleanup/refusal"):
+                    self._preflight_pairs(traces | {twin: bad})
 
     def test_missing_pins_leave_inventory_unavailable(self):
         trace_root = self.root / "traces"
