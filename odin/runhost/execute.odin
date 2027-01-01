@@ -15,6 +15,13 @@ import sg "../stepgrant"
 import "core:mem"
 import "core:sync"
 
+// Value-only identity of this call's acknowledged terminal receipt.
+@(private)
+Named_Commit :: struct {
+	valid:    bool,
+	expected: Receipt_Data,
+}
+
 @(private)
 Session :: struct {
 	fresh_terminal: bool, // set only by an acknowledged live terminal transition
@@ -310,16 +317,21 @@ execute_with :: proc(
 // Typed entry for a catalog start. The adapter must be complete and the
 // request must name a snapshot. The adapter and request are borrowed for the
 // call. No other route reaches the catalog alternative.
+// lifetime: capture is optional caller-owned storage borrowed through return.
 @(private)
-execute_catalog :: proc(req: Request, host: ^Catalog_Host, platform: Platform, a: mem.Allocator, out: ^Report) -> int {
+execute_catalog :: proc(
+	req: Request, host: ^Catalog_Host, platform: Platform, a: mem.Allocator, out: ^Report,
+	capture: ^Named_Commit = nil,
+) -> int {
 	if !catalog_host_complete(host) {
+		if capture != nil {capture^ = {}}
 		out^ = {}
 		out.verb = req.verb
 		out.op = req.op
 		report_error(out, "usage")
 		return 2
 	}
-	return execute_with_host(req, platform, host, a, out, nil)
+	return execute_with_host(req, platform, host, a, out, nil, capture = capture)
 }
 
 @(private)
@@ -330,7 +342,9 @@ execute_with_host :: proc(
 	instance_parent: Instance_Root_Pin = {},
 	desktop_cancel: ^Desktop_Catalog_Pin = nil,
 	request_cancel_only := false,
+	capture: ^Named_Commit = nil,
 ) -> int {
+	if capture != nil {capture^ = {}}
 	out^ = {}
 	out.kind = .None
 	out.verb = req.verb
@@ -365,17 +379,19 @@ execute_with_host :: proc(
 	s.host_fd = -1
 	s.lock_fd = -1
 	s.clock_ctx = {platform = platform}
-	execute_session(s, out)
+	pending: Named_Commit
+	execute_session(s, out, &pending if capture != nil else nil)
 	// Joins the workers first. The exit is decided only after every release.
 	fresh := s.fresh_terminal && (req.op == .Run || req.op == .Resume || req.op == .Continue) &&
 	         out.kind == .View_Report && !out.has_unknown
 	if !cleanup_session(s) {out.cleanup_failed = true}
 	out.fresh_terminal = fresh && !out.cleanup_failed
+	if capture != nil && !out.cleanup_failed {capture^ = pending}
 	return exit_for_report(out)
 }
 
 @(private)
-execute_session :: proc(s: ^Session, out: ^Report) {
+execute_session :: proc(s: ^Session, out: ^Report, capture: ^Named_Commit) {
 	a, req := s.a, s.req
 	serr: mem.Allocator_Error
 	s.ws_a, serr = new(rs.Workspace, a)
@@ -396,7 +412,7 @@ execute_session :: proc(s: ^Session, out: ^Report) {
 	s.result_ctx.host_fd = -1
 	switch req.op {
 	case .Run:
-		execute_run(s, out)
+		execute_run(s, out, capture)
 	case .Status, .Cancel, .Resume, .Continue, .Reconcile:
 		execute_reopen(s, out)
 		if s.guard != nil { control_confirm(s, out) }
@@ -611,7 +627,7 @@ reserve_create :: proc(s: ^Session, out: ^Report, now: u64) -> bool {
 }
 
 @(private)
-execute_run :: proc(s: ^Session, out: ^Report) {
+execute_run :: proc(s: ^Session, out: ^Report, capture: ^Named_Commit) {
 	req := s.req
 	// A file is snapshotted once. A catalog start reads no file.
 	if !req.has_snapshot {
@@ -1125,6 +1141,34 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	}
 	hit_barrier(s, .After_Create)
 	drive(s, out)
+	if capture != nil {capture^ = named_commit(s, out)}
+}
+
+// Reached only after definite create, successful catalog release and initial
+// receipt publication. drive reports a terminal view only after the append's
+// receipt was acknowledged. Match that view to the still-owned live head.
+@(private = "file")
+named_commit :: proc(s: ^Session, out: ^Report) -> Named_Commit {
+	if !s.is_catalog || s.is_native || s.cat_live || !s.owner_live || s.head == nil ||
+	   out.kind != .View_Report || out.has_unknown || !out.view.has_terminal {
+		return {}
+	}
+	kind := catalog_binding_kind(s.binding_bytes[:])
+	if kind != .Ordinary && kind != .Model {return {}}
+	run_id, terminal, viewed := receipt_view(s)
+	stamp := s.stamp
+	if !viewed || run_id != s.req.run_id || terminal.cause == .None ||
+	   stamp.identity != s.head.header.identity || stamp.identity != s.identity ||
+	   stamp.identity != out.view.identity || stamp.identity != terminal.identity ||
+	   stamp.revision != s.head.revision || stamp.revision != out.view.revision ||
+	   stamp.revision != terminal.revision || stamp.digest != out.view.digest ||
+	   terminal != out.view.terminal {
+		return {}
+	}
+	return {valid = true, expected = {
+		binding = s.binding_bytes, revision = stamp.revision, chain = stamp.digest,
+		run_id = run_id, terminal = terminal,
+	}}
 }
 
 @(private)
