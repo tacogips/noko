@@ -366,19 +366,31 @@ run = '''
 set -eu
 . scripts/check-modes.sh
 d="$RAVEN_RUN_DIR"
+root="$(pwd -P)"
+reader="$root/scripts/test_completion.py"
 deps=.agents/skills/odin-package-design/scripts/deps.py
 python -B "$deps" odin/guides --forbid odin/operator --forbid odin/cmd --forbid odin/pdfcli --forbid vendor
 python -B "$deps" odin/cmd/noko --require odin/guides --require odin/flowgraph --require odin/operator
 python -B tests/help_guides/check.py source
 names=main.guides_match_the_dispatch,main.guides_name_every_registered_operation,main.guide_branch_precedes_the_model_defaults,main.model_help_selects_its_text,main.model_help_names_every_route_and_source
 count() {
+  package="${2##*/}"
   want=$1; shift
-  out=$(odin test "$@" -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 2>&1) || { echo "$out"; exit 1; }
-  echo "$out"
-  echo "$out" | grep -Eq "Finished $want tests"
+  if [ "$package" = noko ]; then package=main; fi
+  log=$(mktemp "$d/unit.XXXXXXXX") || exit 1
+  status=0
+  odin test "$@" -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_LOG_STATE_CHANGES=true >"$log" 2>&1 || status=$?
+  cat "$log" || { echo "failed, complete log $log" >&2; exit 1; }
+  decision=0
+  python3 -B "$reader" "$want" "$status" <"$log" || decision=$?
+  if [ "$status" -ne 0 ] || [ "$decision" -ne 0 ] || ! grep -Eq "Finished $want tests" "$log" ||
+     ! python3 -B "$root/tests/cli_selection_counts.py" "$package" "$want" "$status" <"$log"; then
+    echo "failed, complete log $log" >&2
+    exit 1
+  fi
 }
 for mode in $check_modes; do
-  count 8 odin/guides -o:"$mode" -out:"$d/guides-$mode"
+  count 9 odin/guides -o:"$mode" -out:"$d/guides-$mode"
   count 5 odin/cmd/noko -vet-packages:main -o:"$mode" -define:ODIN_TEST_NAMES="$names" -out:"$d/noko-help-$mode"
 done
 odin test odin/flowgraph -vet -o:none -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/flowgraph"
@@ -2348,16 +2360,17 @@ python -B "$deps" odin/connectors/registry --forbid odin/connectors/googledocs -
 python -B "$deps" odin/cmd/noko --require odin/connectors/googledocs
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in googledocs:26 registry:2; do
+  for row in googledocs:28 registry:2; do
     package="${row%:*}"; count="${row#*:}"
     fixture=$(mktemp -d "$d/$mode/$package-fixture.XXXXXXXX")
     log=$(mktemp "$d/unit.XXXXXXXX") || exit 1
     status=0
-    (cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$package-tests") >"$log" 2>&1 || status=$?
-    cat "$log" || exit 1
+    (cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_LOG_STATE_CHANGES=true -out:"$d/$mode/$package-tests") >"$log" 2>&1 || status=$?
+    cat "$log" || { echo "failed, complete log $log" >&2; exit 1; }
     decision=0
     python3 -B "$reader" "$count" "$status" <"$log" || decision=$?
-    if [ "$status" -ne 0 ] || [ "$decision" -ne 0 ]; then
+    if [ "$status" -ne 0 ] || [ "$decision" -ne 0 ] ||
+       ! python3 -B "$root/tests/cli_selection_counts.py" "$package" "$count" "$status" <"$log"; then
       echo "failed, complete log $log" >&2
       exit 1
     fi
@@ -2389,16 +2402,17 @@ odin build "$suite/vectors" -vet -o:none -out:"$d/vectors"
 python -B "$suite/write_check.py" proofs "$d/vectors" "$d/proofs"
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in googledocs:26 registry:2; do
+  for row in googledocs:28 registry:2; do
     package="${row%:*}"; count="${row#*:}"
     fixture=$(mktemp -d "$d/$mode/$package-fixture.XXXXXXXX")
     log=$(mktemp "$d/unit.XXXXXXXX") || exit 1
     status=0
-    (cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$package-tests") >"$log" 2>&1 || status=$?
-    cat "$log" || exit 1
+    (cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_LOG_STATE_CHANGES=true -out:"$d/$mode/$package-tests") >"$log" 2>&1 || status=$?
+    cat "$log" || { echo "failed, complete log $log" >&2; exit 1; }
     decision=0
     python3 -B "$reader" "$count" "$status" <"$log" || decision=$?
-    if [ "$status" -ne 0 ] || [ "$decision" -ne 0 ]; then
+    if [ "$status" -ne 0 ] || [ "$decision" -ne 0 ] ||
+       ! python3 -B "$root/tests/cli_selection_counts.py" "$package" "$count" "$status" <"$log"; then
       echo "failed, complete log $log" >&2
       exit 1
     fi
@@ -6319,7 +6333,7 @@ for mode in $check_modes; do
   counted tests/graphql_public_catalog/consumer "$work/public-consumer-$mode.log" $flags -out:"$work/public-consumer-$mode"
   counted odin/webdispatch "$work/public-dispatch-$mode.log" $linked -out:"$work/public-dispatch-$mode"
   counted odin/webhost "$work/public-webhost-$mode.log" $linked -out:"$work/public-webhost-$mode"
-  counted odin/webcli "$work/public-webcli-$mode.log" $linked -out:"$work/public-webcli-$mode"
+  counted odin/webcli "$work/public-webcli-$mode.log" $linked -define:WEB_ACCOUNT_CLI_TESTS=true -out:"$work/public-webcli-$mode"
   # One checker thread, as other noko gates use.
   counted odin/cmd/noko "$work/public-cmd-$mode.log" $linked -thread-count:1 -vet-packages:main -out:"$work/public-cmd-$mode"
   mkdir "$work/$mode"

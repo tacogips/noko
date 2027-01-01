@@ -4,15 +4,15 @@ import "core:mem"
 import "core:strconv"
 import "core:strings"
 import "../admin"
-import "../reader"
+import req "../reader/request"
 import "../spec"
 import "../writer"
 
 Effect :: union {writer.Change, admin.Group_Removal}
 
-direct_request :: proc(s: ^spec.Selection) -> (reader.Request, bool) {
+direct_request :: proc(s: ^spec.Selection) -> (req.Request, bool) {
 	if s == nil || s.mode != .Read {return {}, false}
-	r := reader.Request{op = s.op}
+	r := req.Request{op = s.op}
 	if spec.listing(s.op) {
 		for option in ([?]spec.Option{.Tenant, .Folder, .Project, .Space, .Task}) {
 			if !s.seen[option] {continue}
@@ -46,7 +46,7 @@ direct_request :: proc(s: ^spec.Selection) -> (reader.Request, bool) {
 		r.page_size = int(value)
 	}
 	r.cursor, r.destination = s.options[.Cursor], s.options[.Destination]
-	return r, reader.valid(r) && (r.destination != "") == s.seen[.Sink_Grant] &&
+	return r, req.valid(r) && (r.destination != "") == s.seen[.Sink_Grant] &&
 	       (r.destination == "" || r.destination == s.options[.Sink_Grant] && spec.safe_path(r.destination))
 }
 
@@ -100,7 +100,7 @@ effect_from :: proc(s: ^spec.Selection, allocator: mem.Allocator) -> (Effect, bo
 }
 
 // The exact independently granted route required for an uncertain effect.
-lookup_request :: proc(op: spec.ID, target: spec.Target) -> (reader.Request, bool) {
+lookup_request :: proc(op: spec.ID, target: spec.Target) -> (req.Request, bool) {
 	read: spec.ID
 	#partial switch op {
 	case .Tasks_Create: read = .Tasks_List
@@ -109,8 +109,8 @@ lookup_request :: proc(op: spec.ID, target: spec.Target) -> (reader.Request, boo
 	case .Folders_Update: read = .Folders_Get
 	case: return {}, false
 	}
-	r := reader.Request{op = read, target = target}
-	return r, reader.valid(r)
+	r := req.Request{op = read, target = target}
+	return r, req.valid(r)
 }
 
 Effect_Request :: struct {
@@ -118,7 +118,7 @@ Effect_Request :: struct {
 	target: spec.Target,
 	path, body, correlation: string,
 	facts: writer.Facts,
-	lookup: reader.Request,
+	lookup: req.Request,
 }
 
 build_effect :: proc(effect: Effect, account, reader_account: string, reader_grant: spec.ID, a: mem.Allocator) -> (Effect_Request, bool) {

@@ -302,6 +302,10 @@ def run(noko, work):
 
 
 def controls(work):
+    sys.path.insert(0, str(ROOT / "tests"))
+    import native_tests
+    from cli_selection_counts import check_transitions, plain_log
+
     work = pathlib.Path(work).resolve()
     work.mkdir(mode=0o700, parents=True, exist_ok=True)
 
@@ -309,38 +313,59 @@ def controls(work):
         out = work / f"guides-{mutant or 'clean'}"
         argv = ["odin", "test", "odin/guides", "-vet", check_modes.tool(),
                 "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", f"-define:ODIN_TEST_NAMES={names}",
-                f"-out:{out}"]
+                f"-out:{out}", native_tests.STATE_LOG]
         if mutant:
             # odin test removes -out: after its run unless told to keep it; the seeded run needs it.
             argv.extend(["-keep-executable", f"-define:GUIDES_MUTANT={mutant}"])
-        result = subprocess.run(argv, cwd=ROOT, capture_output=True, text=True, timeout=LIMIT)
+        result = subprocess.run(argv, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=LIMIT)
         return out, result
 
     # The runner exits 0 when no name matches, so every run must also report its test count.
     def ran(output, count):
         return f"Finished {count} test{'' if count == 1 else 's'} in" in output
 
+    def verdict(result, names, label, *, failed=False):
+        try:
+            output = plain_log(result.stdout.decode("utf-8"))
+            if failed:
+                native_tests.failed_only(names[0], result.returncode, output)
+            else:
+                native_tests.clean(names, result.returncode, output)
+            check_transitions(names, output, terminal="Failed" if failed else "Successful")
+        except (UnicodeError, native_tests.Rejected) as error:
+            check(False, label, str(error))
+        else:
+            check(True, label)
+
     # Seeded defect, the test that must fail, the test that must still pass.
     mutants = (("skill_anywhere", "guides.skill_is_exact", "guides.help_words_route"),
                ("publish_short", "guides.render_refuses_one_byte_short", "guides.render_writes_front_matter"))
+    clean_names = tuple(name for row in mutants for name in row[1:])
+    native_tests.clean_controls(clean_names)
+    for _, failing, passing in mutants:
+        native_tests.clean_controls((passing,))
+        native_tests.failed_controls(failing)
     with concurrent.futures.ThreadPoolExecutor(max_workers=WORKERS) as pool:
-        clean = pool.submit(build, "", ",".join(name for row in mutants for name in row[1:]))
+        clean = pool.submit(build, "", ",".join(clean_names))
         built = [pool.submit(build, mutant, passing) for mutant, _, passing in mutants]
         _, result = clean.result()
-        output = result.stdout + result.stderr
+        output = result.stdout.decode("utf-8", "replace")
         check(result.returncode == 0 and ran(output, 4), "clean run of the four named tests", output)
+        verdict(result, clean_names, "exact clean run of the four named tests")
         for (mutant, failing, passing), future in zip(mutants, built):
             binary, result = future.result()
-            output = result.stdout + result.stderr
+            output = result.stdout.decode("utf-8", "replace")
             check(result.returncode == 0 and ran(output, 1), f"{mutant}: {passing} still passes", output)
+            verdict(result, (passing,), f"{mutant}: exact survivor")
             if not binary.exists():
                 check(False, f"{mutant}: the test binary was built")
                 continue
-            seeded = subprocess.run([str(binary), f"-tests:{failing}"], cwd=ROOT, capture_output=True,
-                                    text=True, timeout=LIMIT)
-            output = seeded.stdout + seeded.stderr
+            seeded = subprocess.run([str(binary), f"-tests:{failing}"], cwd=ROOT, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, timeout=LIMIT)
+            output = seeded.stdout.decode("utf-8", "replace")
             check(seeded.returncode != 0 and failing.split(".")[1] in output and ran(output, 1),
                   f"{mutant}: {failing} fails", output)
+            verdict(seeded, (failing,), f"{mutant}: exact seeded failure", failed=True)
 
     main_text, texts = MAIN.read_text(), guide_texts()
     check(not dispatch_problems(main_text, texts), "the unchanged main.odin agrees")
