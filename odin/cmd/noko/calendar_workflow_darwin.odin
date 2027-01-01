@@ -238,18 +238,26 @@ calendar_workflow_claim :: proc(ctx: rawptr) -> bool {
 }
 
 @(private)
+Workflow_Client_Open :: proc(ctx: rawptr, client: ^transport.Client, hosts: []string, allocator: mem.Allocator) -> transport.Code
+
+@(private)
+workflow_client_open :: proc(_: rawptr, client: ^transport.Client, hosts: []string, allocator: mem.Allocator) -> transport.Code {
+	return transport.client_open(client, {hosts = hosts}, allocator)
+}
+
+@(private)
 calendar_workflow_run :: proc(d: ^rh.Native_Dispatch, dst: []u8, a: mem.Allocator) -> (int, rh.Native_Result) {
 	home, present := os.lookup_env_alloc("HOME", context.allocator)
 	if !present {return 0, .Refused}
 	defer delete(home)
-	return calendar_dispatch_at(home, d, dst, a, nil)
+	return calendar_dispatch_at(home, d, dst, a, workflow_client_open, nil)
 }
 
-// The only optional fixture input is an in-process transport grant. No argv,
-// environment option, or saved source can use it to supply a dial target.
+// The dispatcher owns both stationary clients and chooses their hosts and allocator.
+// The synchronous opener may borrow configuration that lives through both closes.
 @(private)
 calendar_dispatch_at :: proc(home: string, d: ^rh.Native_Dispatch, dst: []u8, a: mem.Allocator,
-                             fixture: ^transport.Test_Setup) -> (int, rh.Native_Result) {
+                             open_client: Workflow_Client_Open, open_ctx: rawptr) -> (int, rh.Native_Result) {
 	if !rh.native_service_dispatch_valid(d) || d.op != .Calendar || len(dst) == 0 {return 0, .Refused}
 	v := d.view.(fp.Calendar_View)
 	g := &d.grant.service.(rh.Calendar_Grant)
@@ -299,8 +307,9 @@ calendar_dispatch_at :: proc(home: string, d: ^rh.Native_Dispatch, dst: []u8, a:
 	oauth_client, api: transport.Client
 	defer transport.client_close(&oauth_client)
 	defer transport.client_close(&api)
-	if transport.client_open(&oauth_client, {hosts = oauth.hosts, test = fixture}) != .None ||
-	   transport.client_open(&api, {hosts = family.hosts, test = fixture}) != .None {return 0, .Failed}
+	if open_client == nil ||
+	   open_client(open_ctx, &oauth_client, oauth.hosts, context.allocator) != .None ||
+	   open_client(open_ctx, &api, family.hosts, context.allocator) != .None {return 0, .Failed}
 	sign_in := google.Env{store = &store.credentials, client = &oauth_client, now = gmail_workflow_now,
 		cancel = (^transport.Cancel)(d.cancel), deadline = deadline, refresh_exact_scope_set = true}
 	t := d.connector.ticket
