@@ -3,7 +3,6 @@ package runhost
 
 import "core:mem"
 import fr "../flowrun"
-import rs "../runstate"
 
 Named_Status :: enum u8 {Invalid, Completed, Failed, Cancelled, Timed_Out}
 
