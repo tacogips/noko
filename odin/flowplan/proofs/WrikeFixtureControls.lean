@@ -2367,8 +2367,76 @@ private theorem wrJMissingCloseStart :
     next (tokenizerStart (literal "{\"id\":\"A\"")) =
       .success (tokenLook ⟨.openBrace, [123], 0⟩ ((literal "{\"id\":\"A\"").drop 1)) := wrJStartObject (literal "{\"id\":\"A\"") ((literal "{\"id\":\"A\"").drop 1) rfl
 
+private theorem wrJMissingCloseFuel :
+    (literal "{\"id\":\"A\"").length + 1 = 7 + 3 := rfl
+
+private theorem wrJMissingCloseStep1 :
+    next ⟨1, (literal "{\"id\":\"A\"").drop 1⟩ =
+      .success (tokenLook ⟨.str, [34, 105, 100, 34], 1⟩ ((literal "{\"id\":\"A\"").drop 5)) := by
+  have suffix : (literal "{\"id\":\"A\"").drop 1 =
+      [34, 105, 100, 34] ++ (literal "{\"id\":\"A\"").drop 5 := rfl
+  exact wrJReadAt 1 _ _ _ suffix
+    (wrJNextQuote 1 [105, 100, 34] ((literal "{\"id\":\"A\"").drop 5) rfl)
+
+private theorem wrJMissingCloseStep5 :
+    next ⟨5, (literal "{\"id\":\"A\"").drop 5⟩ =
+      .success (tokenLook ⟨.colon, [58], 5⟩ ((literal "{\"id\":\"A\"").drop 6)) := by
+  have suffix : (literal "{\"id\":\"A\"").drop 5 =
+      [58] ++ (literal "{\"id\":\"A\"").drop 6 := rfl
+  exact wrJReadAt 5 _ _ _ suffix
+    (nextBracesAndSeparators 5 ((literal "{\"id\":\"A\"").drop 6)).2.2.1
+
+private theorem wrJMissingCloseStep6 :
+    next ⟨6, (literal "{\"id\":\"A\"").drop 6⟩ =
+      .success (tokenLook ⟨.str, [34, 65, 34], 6⟩ ((literal "{\"id\":\"A\"").drop 9)) := by
+  have suffix : (literal "{\"id\":\"A\"").drop 6 =
+      [34, 65, 34] ++ (literal "{\"id\":\"A\"").drop 9 := rfl
+  exact wrJReadAt 6 _ _ _ suffix
+    (wrJNextQuote 6 [65, 34] ((literal "{\"id\":\"A\"").drop 9) rfl)
+
+private theorem wrJMissingCloseStep9 :
+    next ⟨9, (literal "{\"id\":\"A\"").drop 9⟩ =
+      .success (tokenLook ⟨.eof, [], 9⟩ [] (some .eof)) := by
+  have suffix : (literal "{\"id\":\"A\"").drop 9 = [] := rfl
+  exact wrJReadAt 9 _ _ _ suffix (nextEnd 9 []).1
+
+private theorem wrJMissingCloseWireKey :
+    wireKey (tokenLook ⟨.str, [34, 105, 100, 34], 1⟩ ((literal "{\"id\":\"A\"").drop 5)) [] =
+      .success [105, 100] :=
+  wireKeyAccepted 1 [34, 105, 100, 34] [105, 100] ((literal "{\"id\":\"A\"").drop 5) []
+    rfl (by decide) (by decide) rfl (asciiCanonical [105, 100] rfl) (by decide)
+
+private theorem wrJMissingCloseWireSymbolic (q : Nat) :
+    wireValue (q + 3) 0 0
+      (tokenLook ⟨.openBrace, [123], 0⟩ ((literal "{\"id\":\"A\"").drop 1)) =
+      .refuse .separator 9 := by
+  let b := literal "{\"id\":\"A\""
+  let at1 := tokenLook ⟨.str, [34, 105, 100, 34], 1⟩ (b.drop 5)
+  let at5 := tokenLook ⟨.colon, [58], 5⟩ (b.drop 6)
+  let at6 := tokenLook ⟨.str, [34, 65, 34], 6⟩ (b.drop 9)
+  let at9 := tokenLook ⟨.eof, [], 9⟩ [] (some .eof)
+  have afterKey : at1.after = ⟨5, b.drop 5⟩ := rfl
+  have afterColon : at5.after = ⟨6, b.drop 6⟩ := rfl
+  have atomCursor : (⟨6 + ([34, 65, 34] : Bytes).length, b.drop 9⟩ : C) = ⟨9, b.drop 9⟩ := rfl
+  have separatorStart : at9.token.start = 9 := rfl
+  have colon := (congrArg next afterKey).trans wrJMissingCloseStep5
+  have first := (congrArg next afterColon).trans wrJMissingCloseStep6
+  have following := (congrArg next atomCursor).trans wrJMissingCloseStep9
+  have child : wireValue (q + 1) 1 1 at6 = .success (⟨2, 1, []⟩, ⟨9, b.drop 9⟩) :=
+    (stringPasses q 1 1 6 [34, 65, 34] [65] (b.drop 9) at9
+      (by decide) rfl rfl following).1.trans
+        (congrArg (fun rest => Step.success ((⟨2, 1, []⟩ : W), rest)) atomCursor)
+  have members := wireSeparatorRefuses (q + 1) 1 1 [] at1 at5 at6 at9 [105, 100]
+    ⟨2, 1, []⟩ ⟨9, b.drop 9⟩ wrJMissingCloseWireKey colon rfl first child wrJMissingCloseStep9
+    (show K.eof ≠ K.closeBrace from by decide) (show K.eof ≠ K.comma from by decide)
+  rw [separatorStart] at members
+  exact wireObjectRefuses (q + 2) 0 0 0 (b.drop 1) at1 .separator 9
+    (by decide) (by decide) wrJMissingCloseStep1 (show K.str ≠ K.closeBrace from by decide) members
+
 private theorem wrJMissingCloseWireWalk :
-    wireValue ((literal "{\"id\":\"A\"").length + 1) 0 0 (tokenLook ⟨.openBrace, [123], 0⟩ ((literal "{\"id\":\"A\"").drop 1)) = .refuse .separator 9 := rfl
+    wireValue ((literal "{\"id\":\"A\"").length + 1) 0 0 (tokenLook ⟨.openBrace, [123], 0⟩ ((literal "{\"id\":\"A\"").drop 1)) = .refuse .separator 9 := by
+  rewrite [wrJMissingCloseFuel]
+  exact wrJMissingCloseWireSymbolic 7
 
 private theorem wrJMissingCloseWire :
     preflight 65536 (literal "{\"id\":\"A\"") = .refuse .separator 9 :=
