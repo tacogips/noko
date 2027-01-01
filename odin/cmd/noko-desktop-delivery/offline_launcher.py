@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import ExitStack
+from dataclasses import dataclass
 import fcntl
 from functools import wraps
 import hashlib
@@ -11,6 +12,7 @@ from pathlib import Path
 import re
 import select
 import secrets
+import shlex
 import signal
 import socket
 import stat
@@ -25,10 +27,13 @@ from launcher_receipt import (
     MAX_RECORD, MUTATIONS, Receipt, State, Transition, checked_hex,
     command_receipt, decode_json, pin_bytes,
 )
-from launcher_session import POLL_NS, STOP_NS, Clock, Product
+from launcher_session import MAX_VERSION, POLL_NS, STOP_NS, VERSION, Clock, Product
 
 MAGIC = b"NOKODLV1"
 FRAME_BYTES = 474
+_FRAME_ARGV_OFFSET = struct.calcsize(">8s6Q64sQ")
+_TICKET_TRANSFER_NS = 5_000_000_000
+_OFFLINE_PROFILE = "(version 1) (allow default) (deny network*)"
 MAX_ICON = 16 * 1024 * 1024
 MAX_CONTROL = 6 * MAX_RECORD + 1024
 DIR_FLAGS = darwin.DIR_FLAGS
@@ -74,6 +79,102 @@ def exclusive(operation):
         finally:
             self._operation.release()
     return call
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _Waited:
+    argv: tuple[bytes, ...]
+    argv_sha256: bytes
+    parent: int
+    pid: int
+    group: int
+    birth_us: int
+    image: bytes
+    waited_pid: int
+    wait_status: int
+    issued_before: int
+    issued_after: int
+    consumed_before: int
+    consumed_after: int
+    challenge_accepted: bool
+    channel_eof: bool
+    result: tuple[int, bytes, bytes]
+
+
+def _check_observed_request(args, authorize, image):
+    if not image.startswith(b"/") or len(image) >= darwin.PATH_CAP or b"\0" in image:
+        raise ValueError("invalid observation request")
+    if authorize and len(args) == 5 and args[:2] == ("build", "--version") and args[3] == "--build-number":
+        version = os.fsencode(args[2])
+        number = args[4]
+        match = VERSION.fullmatch(version) if len(version) <= MAX_VERSION else None
+        if (match is not None and not any(
+                len(part) > 1 and part.startswith(b"0") and part.isdigit()
+                for part in (match[1] or b"").split(b".")) and
+                re.fullmatch(r"[1-9][0-9]{0,19}", number) and int(number) < 2**64):
+            return
+    if ((authorize and args[:2] == ("stage", "--build")) or
+            (not authorize and args[:2] == ("inspect", "--bundle"))) and len(args) == 3:
+        pin_bytes(args[2])
+        return
+    raise ValueError("invalid observation arguments")
+
+
+def _open_observed_executable(stack, path, mode=None):
+    directory, leaf = os.path.split(path)
+    parent = os.open(directory, DIR_FLAGS)
+    stack.callback(os.close, parent)
+    before = darwin.sample(parent, leaf)
+    if mode is None:
+        mode = before.mode
+        if not stat.S_ISREG(mode) or not mode & 0o100 or mode & 0o7022:
+            raise ValueError("unsafe observation executable")
+    fd, held = darwin.open_node(stack, parent, leaf, mode, before.device)
+    frozen = held.stable()
+    if frozen != before.stable():
+        raise ValueError("observation executable changed while opening")
+
+    def current():
+        if darwin.fd_path(parent) != directory or darwin.fd_path(fd) != path:
+            raise ValueError("observation executable path changed")
+        darwin.checked_node(parent, leaf, fd, mode, before.device, frozen)
+    current()
+    return fd, held.size, current
+
+
+def _observed_child(pid, parent, group, argv0, image, image_current, clock, deadline):
+    if any(type(value) is not int or not 1 < value < 2**31 for value in (pid, parent, group)):
+        raise ValueError("invalid observation process")
+    startup = (argv0, b"/bin/sh", b"/usr/bin/sandbox-exec")
+    previous = None
+    while clock.now() < deadline:
+        before = darwin.process(pid)
+        path = darwin.process_path(pid)
+        after = darwin.process(pid)
+        if (before != after or (previous is not None and previous != before) or
+                before[:2] != (parent, group) or
+                not 0 < before[2] < 2**64):
+            raise ValueError("observation process identity changed")
+        previous = before
+        if path == image:
+            image_current()
+            if clock.now() < deadline:
+                return before[2]
+            break
+        if path not in startup:
+            raise ValueError("unexpected observation process image")
+        remaining = deadline - clock.now()
+        if remaining > 0:
+            time.sleep(min(POLL_NS, remaining) / 1_000_000_000)
+    raise ValueError("observation startup deadline expired")
+
+
+def _observed_output(stream, data, before, limit):
+    fd = stream.fileno()
+    if (not stat.S_ISREG(before.mode) or not 0 <= before.size <= limit or
+            len(data) != before.size or os.pread(fd, 1, len(data)) != b"" or
+            darwin.sample(fd).stable() != before.stable()):
+        raise ValueError("incomplete observation output")
 
 
 class OfflineRun:
@@ -386,11 +487,29 @@ class OfflineRun:
 
     @exclusive
     def invoke(self, args, *, authorize=False, compatible=None, dry_setting=None):
+        return self._invoke_exclusive(args, authorize=authorize, compatible=compatible,
+                                      dry_setting=dry_setting)
+
+    def _invoke_observed(self, args: tuple[str, ...], *, authorize: bool, image: bytes) -> _Waited:
+        """Return the direct child's clean wait and private delivery exchange."""
+        try:
+            if (type(image) is not bytes or type(args) is not tuple or len(args) > 5 or
+                    any(type(arg) is not str for arg in args)):
+                raise ValueError("invalid observation types")
+            return self._invoke_exclusive(args, authorize=authorize, image=image)
+        except (OSError, ValueError):
+            pass
+        raise ValueError("offline delivery observation refused")
+
+    @exclusive
+    def _invoke_exclusive(self, args, *, authorize, compatible=None, dry_setting=None, image=None):
         if self._in_flight or self._product is not None:
             raise ValueError("launcher already owns a running child")
-        return self._invoke(args, authorize=authorize, compatible=compatible, dry_setting=dry_setting)
+        return self._invoke(args, authorize=authorize, compatible=compatible,
+                            dry_setting=dry_setting, image=image)
 
-    def _invoke(self, args, *, authorize=False, compatible=None, dry_setting=None, strict_status=False):
+    def _invoke(self, args, *, authorize=False, compatible=None, dry_setting=None,
+                strict_status=False, image=None):
         if (not isinstance(args, (tuple, list)) or len(args) > 7 or
                 any(not isinstance(arg, str) or "\0" in arg or len(arg.encode()) > 512 for arg in args)):
             raise ValueError("invalid command arguments")
@@ -402,6 +521,17 @@ class OfflineRun:
             raise ValueError("authorization requires a write request")
         if authorize and (self._fenced or self._idle_drift):
             raise ValueError("launcher requires owner reconciliation")
+        observation = None
+        if image is not None:
+            if (strict_status or compatible is not None or dry_setting is not None or
+                    "NOKO_PACKAGING_DRY_RUN" in self.env):
+                raise ValueError("invalid observation options")
+            _check_observed_request(args, authorize, image)
+            self._roots_current()
+            if (type(self._issued) is not int or type(self._consumed) is not int or
+                    not 0 <= self._consumed <= self._issued < 2**64):
+                raise ValueError("invalid observation grant counters")
+            observation = (image, self._issued, self._consumed)
         if authorize and verb in MUTATIONS:
             if self._pending is not None:
                 raise ValueError("an earlier installer transaction requires recovery")
@@ -436,7 +566,12 @@ class OfflineRun:
             transition = self._reviewed_transition(verb, args, transaction) if authorize else None
             serial = self._issued
             try:
-                result = self._spawn(args, env, frame, nonce, deadline, strict_status)
+                if observation is not None:
+                    result = self._spawn(args, env, frame, nonce, deadline, observation=observation)
+                elif strict_status:
+                    result = self._spawn(args, env, frame, nonce, deadline, strict_status=True)
+                else:
+                    result = self._spawn(args, env, frame, nonce, deadline)
             finally:
                 # A lost result after the native consume cut still retains
                 # the exact original reviewed transition for recovery.
@@ -450,14 +585,54 @@ class OfflineRun:
             self._in_flight = False
         if authorize and verb == "recover" and self._pending is not None and self._consumed == serial:
             self._complete_recovery(result, transaction.hex())
+        if observation is not None:
+            self._roots_current()
         return result
 
-    def _spawn(self, args, env, frame, nonce, deadline, strict_status):
+    def _spawn(self, args, env, frame, nonce, deadline, strict_status=False, *, observation=None):
         scratch = self.path / "scratch"
         with ExitStack() as stack:
+            if observation is not None:
+                image, issued_before, consumed_before = observation
+                command = os.fsencode(self.command)
+                argv = (command, *(os.fsencode(arg) for arg in args))
+                argv_hash = frame[_FRAME_ARGV_OFFSET:_FRAME_ARGV_OFFSET + 32]
+                if argv_hash != hashlib.sha256(b"".join(word + b"\0" for word in argv[1:])).digest():
+                    raise ValueError("observation argument digest changed")
+                if (command != os.fsencode(self.path.parent / "offline-command") or
+                        image in (command, b"/bin/sh", b"/usr/bin/sandbox-exec")):
+                    raise ValueError("unexpected observation command")
+                script = os.fsencode("#!/bin/sh\nexec " + shlex.join(
+                    ["/usr/bin/sandbox-exec", "-p", _OFFLINE_PROFILE, os.fsdecode(image)]) + ' "$@"\n')
+                script_fd, script_size, script_current = _open_observed_executable(
+                    stack, command, stat.S_IFREG | 0o700)
+                image_fd, image_size, image_current = _open_observed_executable(stack, image)
+                clock = Clock(clock_ns)
+
+                def tick():
+                    if clock.now() >= deadline:
+                        raise ValueError("observation deadline expired")
+
+                def command_digest(check_budget):
+                    script_current()
+                    if (script_size != len(script) or
+                            os.pread(script_fd, len(script) + 1, 0) != script):
+                        raise ValueError("observation command script changed")
+                    image_current()
+                    digest = darwin.image_digest(image_fd, image_size, check_budget)
+                    image_current()
+                    script_current()
+                    return digest
+
+                image_digest = command_digest(tick)
+                owner, group = os.getpid(), os.getpgrp()
+            # The outer stack owns setup failures. Closing either inner stack
+            # early releases its socket exactly once.
+            parent_handle = stack.enter_context(ExitStack())
+            child_handle = stack.enter_context(ExitStack())
             parent, child = socket.socketpair()
-            stack.enter_context(parent)
-            stack.enter_context(child)
+            parent_handle.enter_context(parent)
+            child_handle.enter_context(child)
             output = stack.enter_context(tempfile.TemporaryFile(dir=scratch))
             diagnostics = stack.enter_context(tempfile.TemporaryFile(dir=scratch))
             devnull = os.open(os.devnull, os.O_RDONLY | os.O_CLOEXEC)
@@ -479,15 +654,28 @@ class OfflineRun:
                         owned = fcntl.fcntl(source, fcntl.F_DUPFD_CLOEXEC, 20)
                         copies.callback(os.close, owned)
                         actions.append((os.POSIX_SPAWN_DUP2, owned, destination))
-                    pid = os.posix_spawn(self.command, [str(self.command), *args], env, file_actions=actions)
-                child.close()
+                    if observation is None:
+                        pid = os.posix_spawn(self.command, [str(self.command), *args], env,
+                                             file_actions=actions)
+                    else:
+                        image_current()
+                        script_current()
+                        # Start before spawn so the native ticket reader gets
+                        # at most its existing transfer budget for observation.
+                        startup_deadline = min(deadline, clock.now() + _TICKET_TRANSFER_NS)
+                        tick()
+                        pid = os.posix_spawn(command, argv, env, file_actions=actions)
+                child_handle.close()
                 if strict_status:
                     wait = self._wait_status(pid, parent, frame, deadline)
                 else:
-                    self._delivery_exchange(parent, frame, nonce, deadline)
+                    if observation is not None:
+                        birth = _observed_child(pid, owner, group, command, image, image_current,
+                                                clock, startup_deadline)
+                    exchange = self._delivery_exchange(parent, frame, nonce, deadline)
             finally:
                 try:
-                    parent.close()
+                    parent_handle.close()
                 finally:
                     if pid and wait is None:
                         if strict_status:
@@ -497,13 +685,39 @@ class OfflineRun:
                                 os.kill(pid, signal.SIGKILL)
                             except ProcessLookupError:
                                 pass
-                        _, wait = os.waitpid(pid, 0)
+                        waited_pid, wait = os.waitpid(pid, 0)
+            if observation is not None:
+                output_before = darwin.sample(output.fileno())
+                diagnostics_before = darwin.sample(diagnostics.fileno())
             output.seek(0)
             diagnostics.seek(0)
             stdout, stderr = output.read(MAX_RECORD + 1), diagnostics.read(8193)
             if len(stdout) > MAX_RECORD or len(stderr) > 8192:
                 raise ValueError("delivery output exceeds limits")
-            return os.waitstatus_to_exitcode(wait), stdout, stderr
+            result = os.waitstatus_to_exitcode(wait), stdout, stderr
+            if observation is None:
+                return result
+            _observed_output(output, stdout, output_before, MAX_RECORD)
+            _observed_output(diagnostics, stderr, diagnostics_before, 8192)
+            if (type(waited_pid) is not int or waited_pid != pid or
+                    type(wait) is not int or not 0 <= wait < 2**16 or
+                    not os.WIFEXITED(wait) or os.WEXITSTATUS(wait) != 0 or
+                    type(result[0]) is not int or result[0] != 0 or
+                    len(stdout) < 2 or not stdout.endswith(b"\n") or stderr):
+                raise ValueError("unclean observation wait or result")
+            challenged, accepted, eof = exchange
+            issued_after, consumed_after = self._issued, self._consumed
+            write = any(nonce)
+            if (not eof or challenged != write or accepted != write or
+                    type(issued_after) is not int or type(consumed_after) is not int or
+                    issued_after != issued_before + write or
+                    consumed_after != (issued_after if write else consumed_before)):
+                raise ValueError("incomplete observation exchange")
+            if command_digest(lambda: None) != image_digest:
+                raise ValueError("observation image bytes changed")
+            return _Waited(argv, argv_hash, owner, pid, group, birth, image, waited_pid, wait,
+                           issued_before, issued_after, consumed_before, consumed_after,
+                           accepted, eof, result)
 
     def _delivery_exchange(self, parent, frame, nonce, deadline):
         try:
@@ -516,10 +730,13 @@ class OfflineRun:
                 if accept:
                     self._consumed = serial
                 parent.sendall(b"\x01" if accept else b"\x00")
-                if parent.recv(1) != b"":
+                eof = parent.recv(1) == b""
+                if not eof:
                     parent.shutdown(socket.SHUT_RDWR)
+                return True, accept, eof
+            return False, False, True
         except (BrokenPipeError, ConnectionResetError):
-            pass
+            return False, False, False
 
     def _wait_status(self, pid, parent, frame, deadline):
         clock = Clock(clock_ns)
