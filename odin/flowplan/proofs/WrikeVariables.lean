@@ -2161,6 +2161,8 @@ private def skipHexForScan : Nat → Bytes → Bytes
     if (readHexDigit c).isSome && decide (0 < fuel) then skipHexForScan fuel rest
     else c :: rest
 
+-- scan_escape advances past CR and an optional LF even in .JSON.
+-- The scanner uses that advance and checks validity separately.
 private def scanEscapeTail : Bytes → Bytes
   | [] => []
   | c :: rest =>
@@ -2195,8 +2197,8 @@ private def tokenInterior : Bytes → Option Bytes
   | c :: rest =>
     if c == 34 && rest.getLast? == some 34 then some (rest.take (rest.length - 1)) else none
 
--- check_string_literal checks the escape syntax and raw UTF-8 separately
--- from the scan. It admits escaped CR (with optional LF) in this source.
+-- In .JSON, check_string_literal rejects a backslash followed by CR,
+-- including CR followed by LF. The ASCII escape letters r and n are valid.
 private def literalBodyOK : Nat → Bytes → Bool
   | _, [] => true
   | 0, _ => false
@@ -2209,8 +2211,7 @@ private def literalBodyOK : Nat → Bytes → Bool
           match readHexDigits 4 0 tail with
           | none => false
           | some (_, z) => literalBodyOK fuel z
-        else if e == 13 then
-          literalBodyOK fuel (if tail.head? == some 10 then tail.drop 1 else tail)
+        else if e == 13 then false
         else (shortEscape e).isSome && literalBodyOK fuel tail
     else if c == 34 || decide (c.toNat < 32) then false
     else
@@ -2356,6 +2357,28 @@ private theorem tokenLiteralWitnesses :
     coreRead [34, 92, 117, 48, 48, 48, 48, 239, 191, 189, 34] =
       some [0, 239, 191, 189] :=
   ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+private theorem rejectBackslashCR :
+    scanCandidate 3 [92, 13, 34] false false = ⟨[], true, true, false⟩ ∧
+    scanQ [34, 92, 13, 34] = none :=
+  ⟨rfl, rfl⟩
+
+private theorem rejectBackslashCRLF :
+    scanCandidate 4 [92, 13, 10, 34] false false = ⟨[], true, true, false⟩ ∧
+    scanQ [34, 92, 13, 10, 34] = none :=
+  ⟨rfl, rfl⟩
+
+private theorem readEscapedR :
+    scanQ [34, 92, 114, 34] = some ([34, 92, 114, 34], []) ∧
+    wireString [34, 92, 114, 34] = true ∧
+    coreRead [34, 92, 114, 34] = some [13] :=
+  ⟨rfl, rfl, rfl⟩
+
+private theorem readEscapedN :
+    scanQ [34, 92, 110, 34] = some ([34, 92, 110, 34], []) ∧
+    wireString [34, 92, 110, 34] = true ∧
+    coreRead [34, 92, 110, 34] = some [10] :=
+  ⟨rfl, rfl, rfl⟩
 
 private theorem readHexDigitBounds {c : UInt8} {n : Nat}
     (digit : readHexDigit c = some n) : 48 ≤ c.toNat ∧ c.toNat ≤ 102 ∧ n < 16 := by
