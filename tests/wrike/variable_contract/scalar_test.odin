@@ -39,15 +39,24 @@ saved_cursor_escape_spelling :: proc(t: ^testing.T) {
 }
 
 cursor_image :: proc(t: ^testing.T, cursor, encoded_literal: string, byte_count: int, sweep := false) {
-	expected: [8246]u8
-	n := copy(expected[:], `{"scope":{"accountId":"X"},"page":{"nextPageToken":"`)
-	n += copy(expected[n:], encoded_literal)
-	n += copy(expected[n:], `"}}`)
+	prefix :: `{"scope":{"accountId":"X"},"page":{"nextPageToken":"`
+	suffix :: `"}}`
+	#assert(len(prefix) == 52 && len(suffix) == 3)
+	// The boundary fixture has at most 4096 quotes, each encoded as two bytes.
+	expected: [len(prefix) + 2*4096 + len(suffix)]u8
+	prefix_bytes := copy(expected[:], prefix)
+	if !testing.expect(t, prefix_bytes == len(prefix), "incomplete cursor prefix") do return
+	payload_bytes := copy(expected[prefix_bytes:], encoded_literal)
+	if !testing.expect(t, payload_bytes == len(encoded_literal), "incomplete encoded cursor") do return
+	payload_end := prefix_bytes + payload_bytes
+	suffix_bytes := copy(expected[payload_end:], suffix)
+	if !testing.expect(t, suffix_bytes == len(suffix), "incomplete cursor suffix") do return
+	literal := string(expected[:payload_end+suffix_bytes])
 	request, fields, ok := saved_request(t, saved(.Tasks_List, {.Tenant, "X"}, {.Cursor, cursor}),
 		{op = .Tasks_List, target = {.Account, "X"}, cursor = cursor})
 	if !ok do return
-	expect_image(t, request, fields, string(expected[:n]), byte_count)
-	if sweep do testing.expect(t, sweep_direct(t, request, fields, string(expected[:n])) > 0)
+	expect_image(t, request, fields, literal, byte_count)
+	if sweep do testing.expect(t, sweep_direct(t, request, fields, literal) > 0)
 }
 
 @(test)
@@ -58,8 +67,8 @@ saved_cursor_byte_guards :: proc(t: ^testing.T) {
 	for i in 0..<4096 {
 		escaped_quotes[2*i], escaped_quotes[2*i+1] = '\\', '"'
 	}
-	cursor_image(t, string(quotes[:4095]), string(escaped_quotes[:8190]), 8244)
-	cursor_image(t, string(quotes[:4096]), string(escaped_quotes[:]), 8246, sweep = true)
+	cursor_image(t, string(quotes[:4095]), string(escaped_quotes[:8190]), 8245)
+	cursor_image(t, string(quotes[:4096]), string(escaped_quotes[:]), 8247, sweep = true)
 	expect_selection_refusal(t, "4097-byte cursor", saved(.Tasks_List, {.Tenant, "X"}, {.Cursor, string(quotes[:])}))
 
 	multibyte: [4097]u8
@@ -67,8 +76,9 @@ saved_cursor_byte_guards :: proc(t: ^testing.T) {
 	multibyte[4094], multibyte[4095] = 0xc3, 0xa9
 	encoded_multibyte: [4096]u8
 	for &b in encoded_multibyte do b = 'x'
-	copy(encoded_multibyte[4094:], "é")
-	cursor_image(t, string(multibyte[:4096]), string(encoded_multibyte[:]), 4150)
+	if testing.expect(t, copy(encoded_multibyte[4094:], "é") == 2, "incomplete UTF-8 cursor ending") {
+		cursor_image(t, string(multibyte[:4096]), string(encoded_multibyte[:]), 4151)
+	}
 	expect_request_refusal(t, "partial UTF-8 at 4095 bytes",
 		saved(.Tasks_List, {.Tenant, "X"}, {.Cursor, string(multibyte[:4095])}))
 	expect_selection_refusal(t, "4097-byte valid UTF-8",
