@@ -69,6 +69,14 @@ read_request :: proc(buf: []u8) -> (Request, bool) {
 }
 
 frame :: proc(sh: ^appshell.Shell, v: ^appshell.View) -> (appmodel.Outcome, bool) {
+	v^ = appshell.View{
+		shell = sh,
+		section = 0,
+		area = {200, 0, 1180, 840},
+		theme = &sh.theme,
+		selection = sh.selection,
+		generation = sh.generation,
+	}
 	if appmodel.model_take(&sh.model) != {} {
 		_ = flows.SCREEN.event(sh.states[0], v, {kind = .Data})
 		sh.dirty = true
@@ -95,7 +103,7 @@ drive :: proc(s: ^kit.Session, user: rawptr) -> int {
 	shell, opened := appshell.shell_create({flows.SCREEN}, s.hub, desk, context.allocator)
 	if !opened {return 2}
 	defer appshell.shell_destroy(shell)
-	view := appshell.View{shell, 0, {200, 0, 1180, 840}, &shell.theme}
+	view: appshell.View
 	bytes, err := make([]u8, 6 * 524_288 + 1024)
 	if err != nil {return 2}
 	defer delete(bytes)
