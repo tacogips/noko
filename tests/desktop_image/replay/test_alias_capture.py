@@ -1,5 +1,7 @@
 """Exercise the ordered alias boundary with private files and fake children."""
 from copy import deepcopy
+from dataclasses import asdict
+from hashlib import file_digest
 import json
 from pathlib import Path
 import sys
@@ -204,6 +206,106 @@ class AliasCaptureTest(unittest.TestCase):
         with self.assertRaisesRegex(Rejected, "evidence changed"):
             alias_capture.revalidate(descriptor)
 
+    def test_large_pinned_interpreter_uses_physical_argv_and_revalidates(self):
+        self.setup_plan()
+        self.produce()
+        interpreter = self.root / "physical Python"
+        with interpreter.open("wb") as stream:
+            stream.seek(17_593_391)
+            stream.write(b"x")
+        interpreter.chmod(0o700)
+        caller = self.root / "python"
+        caller.symlink_to(interpreter)
+        with caller.open("rb") as stream:
+            pin = file_digest(stream, "sha256").hexdigest()
+        args = dict(self.arguments(), interpreter=Input(caller.resolve(strict=True), pin))
+
+        def foreground(command, folder, _records):
+            self.assertEqual(command.argv[0], str(interpreter))
+            root = Path(command.argv[4]).parent
+            report = self.report(root, live=folder.name == "current")
+            check.dispatch._mkdir(folder)
+            stdout = (json.dumps(report, indent=2, sort_keys=True) + "\n").encode()
+            outcome = {"command": check.evidence_value(asdict(command)), "state": "exited",
+                       "exit": 0, "complete": True, "stderr": self.write(folder / "stderr", b""),
+                       "stdout": self.write(folder / "stdout", stdout)}
+            self.write(folder / "outcome.json", canonical(outcome))
+            return outcome
+
+        with patch.object(check, "foreground", side_effect=foreground) as child:
+            descriptor = self.owner.capture_aliases(**args)
+            self.assertEqual(child.call_count, 2)
+        evidence = json.loads(Path(descriptor["path"]).read_bytes())
+        mark = evidence["interpreter"]
+        self.assertEqual((mark["path"], mark["length"], mark["sha256"]), (str(interpreter), 17_593_392, pin))
+        alias_capture.revalidate(descriptor)
+        replacement = interpreter.with_suffix(".replacement")
+        replacement.write_bytes(interpreter.read_bytes())
+        replacement.chmod(0o700)
+        replacement.replace(interpreter)
+        with self.assertRaisesRegex(Rejected, "interpreter identity changed"):
+            alias_capture.revalidate(descriptor)
+
+    def test_interpreter_replacement_during_failed_launch_refuses(self):
+        self.setup_plan()
+        self.produce()
+        interpreter = self.root / "python"
+        raw = b"fixture executable"
+        interpreter.write_bytes(raw)
+        interpreter.chmod(0o700)
+
+        def replace_during_launch(command, _folder, _records):
+            self.assertEqual(command.argv[0], str(interpreter))
+            replacement = interpreter.with_suffix(".replacement")
+            replacement.write_bytes(raw)
+            replacement.chmod(0o700)
+            replacement.replace(interpreter)
+            raise Rejected("synthetic child failure")
+
+        args = dict(self.arguments(), interpreter=Input(interpreter, digest(raw)))
+        with patch.object(check, "foreground", side_effect=replace_during_launch) as child:
+            with self.assertRaisesRegex(Rejected, "interpreter identity changed"):
+                self.owner.capture_aliases(**args)
+            child.assert_called_once()
+        self.assertFalse((self.mode_dir / "aliases" / "alias-evidence.json").exists())
+
+    def test_hardlinked_interpreter_refuses_even_with_exact_digest(self):
+        self.setup_plan()
+        self.produce()
+        interpreter = self.root / "python"
+        raw = b"fixture executable"
+        interpreter.write_bytes(raw)
+        interpreter.chmod(0o700)
+        (self.root / "second-link").hardlink_to(interpreter)
+        args = dict(self.arguments(), interpreter=Input(interpreter, digest(raw)))
+        with patch.object(check, "foreground") as child:
+            with self.assertRaisesRegex(Rejected, "invalid single-link interpreter executable"):
+                self.owner.capture_aliases(**args)
+            child.assert_not_called()
+
+    def test_wrong_interpreter_digest_refuses_before_either_child(self):
+        self.setup_plan()
+        self.produce()
+        args = self.arguments()
+        args["interpreter"] = Input(args["interpreter"].path, "a" * 64)
+        with patch.object(check, "foreground") as child:
+            with self.assertRaisesRegex(Rejected, "pinned interpreter changed"):
+                self.owner.capture_aliases(**args)
+            child.assert_not_called()
+
+    def test_interpreter_pin_requires_the_physical_path(self):
+        self.setup_plan()
+        self.produce()
+        args = self.arguments()
+        physical = args["interpreter"]
+        caller = self.root / "python"
+        caller.symlink_to(physical.path)
+        args["interpreter"] = Input(caller, physical.sha256)
+        with patch.object(check, "foreground") as child:
+            with self.assertRaisesRegex(Rejected, "expected a canonical absolute operand"):
+                self.owner.capture_aliases(**args)
+            child.assert_not_called()
+
     def test_aliases_refuse_before_both_producers(self):
         self.setup_plan()
         self.owner.produce("image-directed")
@@ -289,6 +391,26 @@ class AliasCaptureTest(unittest.TestCase):
         self.assertEqual(record["seed"], 12345)
         self.assertEqual(record["heldOriginal"], str(self.archive_path / "sim" / "0.itf.json"))
         self.assertEqual(record["currentOriginal"], str(self.run / "current/restore/image-random/0.itf.json"))
+        self.assertEqual(record["failure"], "random/0.itf.json: current: states[1].s.origInstall")
+
+    def test_comparison_readback_refuses_forged_product_with_fresh_report_digest(self):
+        self.setup_plan()
+        self.produce()
+        compare = alias_capture.compare_corpora
+
+        def forge(*args, **kwargs):
+            saved = compare(*args, **kwargs)
+            report = json.loads(saved.path.read_bytes())
+            report["files"][1]["current"]["sha256"] = report["files"][1]["held"]["sha256"]
+            raw = canonical(report)
+            saved.path.write_bytes(raw)
+            return Input(saved.path, digest(raw))
+
+        with (patch.object(alias_capture, "compare_corpora", side_effect=forge),
+              patch.object(check, "foreground") as child):
+            with self.assertRaisesRegex(Rejected, r"comparison readback differs at random/0\.itf\.json"):
+                self.owner.capture_aliases(**self.arguments())
+            child.assert_not_called()
 
     def test_current_witness_payload_must_agree_exactly(self):
         self.setup_plan()

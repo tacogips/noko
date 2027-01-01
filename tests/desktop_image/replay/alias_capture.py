@@ -1,12 +1,14 @@
 """Bind the two source alias reports to the exact compared corpora."""
 from copy import deepcopy
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import stat
 
-from inventory import (ROOT, VECTOR_SHA, Command, Input, Rejected, _require, environment,
-                       expected_inventory)
-from held import Archive, Mark, directory, identity, read, recheck, sync_directory
+from inventory import (ROOT, VECTOR_SHA, Command, Input, Rejected, _require, canonical_operand,
+                       environment, expected_inventory)
+from held import Archive, Mark, READ_FLAGS, directory, identity, read, recheck, sync_directory
 from corpus_compare import SEED, _current_pins, _decode, _listing, _profile, compare_corpora
 from alias_evidence import REQUIRED
 from derive_inventory import PINS, absolute, canonical, digest
@@ -18,11 +20,43 @@ SCRIPT = ROOT / "tests/desktop_delivery/image/alias_evidence.py"
 LANES = (("directed", "directed"), ("random", "sim"))
 TOTALS = {"directed": (107, 3620), "random": (1000, 81000)}
 REPORT_LIMIT = 16 * 1024 * 1024
+INTERPRETER_CHUNK = 256 * 1024
 
 
 def _equal(value, expected, message):
     # JSON equality retains the distinction between booleans and integers.
     _require(canonical(value) == canonical(expected), message)
+
+
+def _interpreter_mark(path, expected, *, prior=None):
+    """Hash the independently pinned physical executable by its opened extent."""
+    canonical_operand(path)
+    with directory(path.parent) as parent:
+        named = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+        _require(stat.S_ISREG(named.st_mode) and named.st_nlink == 1 and named.st_size > 0
+                 and named.st_mode & 0o111, f"invalid single-link interpreter executable: {path}")
+        mark = identity(named)
+        _require(prior is None or mark == prior, f"interpreter identity changed: {path}")
+        with os.fdopen(os.open(path.name, READ_FLAGS, dir_fd=parent), "rb", buffering=0) as stream:
+            _require(identity(os.fstat(stream.fileno())) == mark, f"interpreter replaced at open: {path}")
+            remaining = named.st_size
+            hasher = sha256()
+            while remaining:
+                chunk = stream.read(min(remaining, INTERPRETER_CHUNK))
+                _require(chunk, f"short interpreter read: {path}")
+                hasher.update(chunk)
+                remaining -= len(chunk)
+            _require(not stream.read(1), f"interpreter grew during read: {path}")
+            _require(mark == identity(os.fstat(stream.fileno()))
+                     == identity(os.stat(path.name, dir_fd=parent, follow_symlinks=False)),
+                     f"interpreter changed during read: {path}")
+    actual = hasher.hexdigest()
+    _require(actual == expected, f"pinned interpreter changed: {path}")
+    return Mark(path, mark, actual)
+
+
+def _recheck_interpreter(mark):
+    _interpreter_mark(mark.path, mark.sha256, prior=mark.identity)
 
 
 def _bind_profile(profile, revision, raven, sources, entries, pins):
@@ -195,7 +229,11 @@ def _launch(foreground, root, folder, mode_dir, mode, interpreter, script):
         "environment": {key: digest(value.encode()) for key, value in command.env},
         "interpreter": interpreter.evidence(), "script": script.evidence(),
     }) + b"\n")
-    result = foreground(command, folder, records)
+    _recheck_interpreter(interpreter)
+    try:
+        result = foreground(command, folder, records)
+    finally:
+        _recheck_interpreter(interpreter)
     outcome, raw = read(folder / "outcome.json", cap=REPORT_LIMIT, private=True)
     body = _decode(raw)
     schema.fields(body, ("command", "state", "exit", "complete", "stdout", "stderr"), "alias outcome")
@@ -270,7 +308,7 @@ def _capture(run, mode, archive, profile, revision, raven, sources, historical,
     profile_mark, samples = _bind_profile(profile, revision, raven, sources, entries, pins)
     ledger, raw = read(historical.path, expected=historical.sha256, cap=REPORT_LIMIT)
     baseline = _decode(raw)
-    executable, _ = read(interpreter.path, expected=interpreter.sha256, cap=REPORT_LIMIT)
+    executable = _interpreter_mark(interpreter.path, interpreter.sha256)
     script_mark, _ = read(script.path, expected=script.sha256)
     saved = compare_corpora(run, plan, mode, profile, current=current, held_original=archive.root)
     live, inputs = _bind_comparison(run, mode, archive, entries, pins, profile_mark, revision, raven, saved)
@@ -292,7 +330,7 @@ def _capture(run, mode, archive, profile, revision, raven, sources, historical,
     view_marks = {path: _listing(path, names) for path, names in directory_specs.items()}
     _require(all(item.identity[0] == view_marks[view][0] for item in copies)
              and all(mark[0] == view_marks[view][0] for mark in view_marks.values()), "alias view crosses devices")
-    inputs.extend((profile_mark, *samples, ledger, executable, script_mark, *copies))
+    inputs.extend((profile_mark, *samples, ledger, script_mark, *copies))
 
     def revalidate_inputs():
         _require(archive.closed_listings(archive.root, ("directed", "sim")) == archive.directories,
@@ -311,6 +349,7 @@ def _capture(run, mode, archive, profile, revision, raven, sources, historical,
         _equal(report, _relocate(baseline, root, entries, marks), f"{generation} alias payload differs")
         revalidate_inputs()
 
+    _recheck_interpreter(executable)
     evidence = {"version": 1, "seed": SEED, "mode": mode, "vectorSha256": VECTOR_SHA,
                 "comparison": inputs[0].evidence(), "historical": ledger.evidence(),
                 "interpreter": executable.evidence(), "script": script_mark.evidence(),
@@ -329,9 +368,11 @@ def _capture(run, mode, archive, profile, revision, raven, sources, historical,
 def revalidate(descriptor):
     """Recheck the journal's alias links before closing the dispatch."""
     body = _decode(dispatch._intact(descriptor, private=True, data=True))
-    for field in ("comparison", "historical", "interpreter", "script"):
+    for field in ("comparison", "historical", "script"):
         item = body[field]
         recheck(Mark(Path(item["path"]), tuple(item["identity"]), item["sha256"]), private=field == "comparison")
+    item = body["interpreter"]
+    _recheck_interpreter(Mark(Path(item["path"]), tuple(item["identity"]), item["sha256"]))
     for item in body["view"]["files"]:
         recheck(Mark(Path(item["path"]), tuple(item["identity"]), item["sha256"]), private=True)
     for item in body["view"]["directories"]:
