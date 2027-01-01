@@ -204,9 +204,12 @@ Arguments :: struct {
 // store apply.
 Route :: enum u8 {Standalone, Durable, Catalog, Named, Submit}
 
+Run_Reply :: enum u8 {Default, Named_JSON}
+
 Run_Options :: struct {
 	using args: Arguments,
 	route:      Route,
+	reply:      Run_Reply,
 	snapshot:   Snapshot_Key,
 }
 
@@ -236,7 +239,7 @@ refusal_text :: proc "contextless" (code: Code) -> string {
 Findings :: struct {
 	facts:                                                                Argv_Facts,
 	conflict, unsupported, missing, partial_grant, out_of_range, selection: string,
-	legacy_unsupported, submit_unsupported: string,
+	legacy_unsupported, named_unsupported, submit_unsupported: string,
 }
 
 @(private)
@@ -310,15 +313,18 @@ scan :: proc(args: []string, allowed: bit_set[Option], a: ^Arguments, f: ^Findin
 			if prefixed == "" {return {.Unknown, ""}}
 			note(&f.facts.unsupported, &f.unsupported, prefixed)
 			if run && f.legacy_unsupported == "" {f.legacy_unsupported = prefixed}
+			if run && f.named_unsupported == "" {f.named_unsupported = prefixed}
 			if run && f.submit_unsupported == "" {f.submit_unsupported = prefixed}
 			if !attached && i + 1 < len(args) && len(args[i + 1]) > 0 && args[i + 1][0] != '-' {i += 1}
 			continue
 		}
 		label := OPTION_NAMES[option]
-		if run && option not_in RUN_OPTIONS && f.legacy_unsupported == "" {f.legacy_unsupported = label}
+		if run && option not_in RUN_OPTIONS {
+			if f.legacy_unsupported == "" {f.legacy_unsupported = label}
+			if option != .Output && f.named_unsupported == "" {f.named_unsupported = label}
+		}
 		if run && option not_in SUBMIT_OPTIONS && f.submit_unsupported == "" {f.submit_unsupported = label}
-		// Endpoint and output remain historical refusals unless this scan
-		// actually finds an explicit remote route.
+		// Defer missing Endpoint and Output values until the route is known.
 		remote_only := run && option in SUBMIT_OPTIONS && option not_in allowed
 		honored := option in allowed || remote_only
 		if option in FLAG_OPTIONS {
@@ -474,7 +480,25 @@ effective_numbers :: proc(a: ^Arguments, f: ^Findings) {
 	_ = bounded_value(a, f, .Default_Timeout_Ms, MAX_TIMEOUT_MS)
 }
 
-parse_run :: proc(args: []string) -> (o: Run_Options, refusal: Refusal) {
+parse_run :: proc(args: []string) -> (Run_Options, Refusal) {
+	// Enable local JSON here when the top-level consumer can deliver that reply.
+	return parse_run_options(args, false)
+}
+
+// Claims Output at a scanned option boundary, even when parsing then fails.
+// On decline the standalone consumer keeps its original argv and grammar.
+// Returned strings borrow argv or are literals.
+parse_named_alias :: proc(args: []string) -> (Run_Options, Refusal, bool) {
+	o, refusal := parse_run_options(args, true)
+	if .Output not_in o.present {return {}, {}, false}
+	if refusal.code == .None && (o.route != .Named || o.reply != .Named_JSON) {
+		refusal = {.Unsupported, "--output"}
+	}
+	return o, refusal, true
+}
+
+@(private)
+parse_run_options :: proc(args: []string, allow_named_json: bool) -> (o: Run_Options, refusal: Refusal) {
 	if help_requested(args) {
 		o.help = true
 		return o, {}
@@ -488,12 +512,13 @@ parse_run :: proc(args: []string) -> (o: Run_Options, refusal: Refusal) {
 		o.route = .Submit
 		return o, submit_admission(&o.args, &f)
 	}
-	f.unsupported = f.legacy_unsupported
-	f.facts.unsupported = f.unsupported != ""
 	o.route = .Catalog if .Catalog_Snapshot in p else .Durable if .Store in p else .Standalone
 	if o.route == .Standalone && .Run_Id not_in p && o.n_positional == 1 && names_workflow(o.positional[0]) {
 		o.route = .Named
 	}
+	named_json := allow_named_json && o.route == .Named && .Output in p
+	f.unsupported = f.named_unsupported if named_json else f.legacy_unsupported
+	f.facts.unsupported = f.unsupported != ""
 
 	if (.Store in p) != (.Run_Id in p) {note(&f.facts.missing, &f.missing, "--store and --run-id")}
 	if o.route == .Catalog && (.Store not_in p || .Run_Id not_in p) {
@@ -544,7 +569,15 @@ parse_run :: proc(args: []string) -> (o: Run_Options, refusal: Refusal) {
 		}
 		o.snapshot = key
 	}
-	return o, refuse(f)
+	if named_json && o.values[.Output] != "" && o.values[.Output] != "json" {
+		note(&f.facts.bad_snapshot, &f.selection, "--output")
+	}
+	refusal = refuse(f)
+	if refusal.code == .None && named_json {
+		if o.values[.Output] == "" {return o, {.Missing_Value, "--output"}}
+		o.reply = .Named_JSON
+	}
+	return o, refusal
 }
 
 parse_workflow_call :: proc(args: []string) -> (o: Call_Options, refusal: Refusal) {

@@ -56,6 +56,22 @@ run_routes_and_delegation :: proc(t: ^testing.T) {
 	testing.expect_value(t, catalog.snapshot.sequence, i64(2))
 	tail = delegated_tail(&catalog, &buf)
 	testing.expect_value(t, tail[len(tail) - 1], A + "/w/2")
+
+	for argv in ([?][]string{
+		{"daily", "--endpoint", "url", "--submit-stdin", "--output", "json"},
+		{"--output=json", "--profile-dir", "/p", "--remote", "alias", "--submit-stdin", "daily"},
+		{"daily", "--profile-dir=/p", "--selected", "--submit-stdin", "--output=json"},
+	}) {
+		submit, sr := parse_run(argv)
+		testing.expect(t, sr.code == .None && submit.route == .Submit && submit.reply == .Default)
+		testing.expect_value(t, submit.values[.Output], "json")
+		alias, ar, claimed := parse_named_alias(argv)
+		testing.expect(t, claimed && alias.route == .Submit && alias.reply == .Default)
+		testing.expect_value(t, ar, Refusal{.Unsupported, "--output"})
+	}
+
+	file, fr := parse_run({"--codex", "/c", "--workdir", "/w", "--authorize-launch", "w.json"})
+	testing.expect(t, fr.code == .None && file.route == .Standalone && file.reply == .Default)
 }
 
 @(test)
@@ -84,6 +100,49 @@ run_refusals :: proc(t: ^testing.T) {
 	testing.expect_value(t, run_code("w.json", "--store", "/s", "--run-id", "01"), Code.Out_Of_Range)
 	testing.expect_value(t, run_code("x", "--store", "/s", "--run-id", "1", "--catalog-snapshot", A + "/w/2"), Code.Invalid_Selection)
 	testing.expect_value(t, run_code("--store", "/s", "--run-id", "1", "--catalog-snapshot", A + "/w/02"), Code.Invalid_Selection)
+
+	// Non-named routes retain the first legacy label, even with valid JSON.
+	legacy := [?]struct {argv: []string, route: Route, label: string} {
+		{{"w.json", "--output=json", "--mock-scenario=m"}, .Standalone, "--output"},
+		{{"./daily", "--mock-scenario=m", "--output=json"}, .Standalone, "--mock-scenario"},
+		{{"a..b", "--output=json"}, .Standalone, "--output"},
+		{{"w.json", "--store=/s", "--run-id=1", "--output=json"}, .Durable, "--output"},
+		{{"daily", "--store=/s", "--run-id=1", "--output=json"}, .Durable, "--output"},
+		{{"daily", "--store=/s", "--run-id=1", "--catalog-snapshot=" + A + "/daily/2", "--output=json"}, .Catalog, "--output"},
+	}
+	for row in legacy {
+		o, r := parse_run(row.argv)
+		alias, ar, claimed := parse_named_alias(row.argv)
+		testing.expect(t, o.route == row.route && o.reply == .Default)
+		testing.expect(t, claimed && alias.route == row.route && alias.reply == .Default)
+		testing.expect_value(t, r, Refusal{.Unsupported, row.label})
+		testing.expect_value(t, ar, r)
+	}
+
+	submit := [?]struct {argv: []string, refusal: Refusal} {
+		{{"daily", "--endpoint", "url", "--output=json"}, {.Unsupported, "--endpoint"}},
+		{{"daily", "--output=json", "--endpoint", "url"}, {.Unsupported, "--output"}},
+		{{"daily", "--output=json", "--profile-dir=/p"}, {.Missing_Required, "remote selection"}},
+		{{"daily", "--output=json", "--submit-stdin"}, {.Missing_Required, "remote selection"}},
+		{{"daily", "--output=json", "--selected", "--submit-stdin"}, {.Missing_Required, "--profile-dir"}},
+		{{"daily", "--profile-dir=/p", "--remote=alias", "--output=json"}, {.Missing_Required, "--submit-stdin"}},
+		{{"daily", "--endpoint=url", "--profile-dir=/p", "--submit-stdin", "--output=json"}, {.Conflict, "remote selection"}},
+		{{"daily", "--endpoint=url", "--selected", "--submit-stdin", "--output=json"}, {.Conflict, "remote selection"}},
+		{{"daily", "--endpoint=url", "--submit-stdin", "--output=jsonl"}, {.Invalid_Selection, "--output"}},
+		{{"daily", "--endpoint=url", "--submit-stdin", "--output"}, {.Invalid_Selection, "--output"}},
+		{{"daily", "--endpoint=url", "--submit-stdin", "--output="}, {.Invalid_Selection, "--output"}},
+		{{"daily", "--endpoint=url", "--submit-stdin", "--output=json", "--output=json"}, {.Conflict, "--output"}},
+		{{"daily", "--endpoint", "--submit-stdin", "--output=json"}, {.Missing_Value, "--endpoint"}},
+		{{"daily", "--endpoint=url", "--submit-stdin", "--output=json", "--mock-scenario=m"}, {.Unsupported, "--mock-scenario"}},
+	}
+	for row in submit {
+		o, r := parse_run(row.argv)
+		alias, ar, claimed := parse_named_alias(row.argv)
+		testing.expect(t, o.route == .Submit && o.reply == .Default)
+		testing.expect(t, claimed && alias.route == .Submit && alias.reply == .Default)
+		testing.expect_value(t, r, row.refusal)
+		testing.expect_value(t, ar, r)
+	}
 }
 
 @(test)
@@ -118,6 +177,98 @@ named_route_takes_a_plain_workflow_id :: proc(t: ^testing.T) {
 	                  "--model", "m", "--authorize-launch"}
 	testing.expect_value(t, len(tail), len(want))
 	for v, i in want {if i < len(tail) {testing.expect_value(t, tail[i], v)}}
+
+	for argv in ([?][]string{
+		{"daily", "--output", "json"}, {"daily", "--output=json"},
+		{"--output", "json", "daily"}, {"--output=json", "daily"},
+	}) {
+		alias, ar, claimed := parse_named_alias(argv)
+		testing.expect(t, claimed && ar.code == .None && alias.route == .Named && alias.reply == .Named_JSON)
+		testing.expect_value(t, alias.positional[0], "daily")
+		testing.expect_value(t, alias.values[.Output], "json")
+		testing.expect_value(t, len(delegated_tail(&alias, &buf)), 0)
+		// The current top-level CLI must stay closed until it handles Named_JSON.
+		staged, refused := parse_run(argv)
+		testing.expect(t, staged.route == .Named && staged.reply == .Default)
+		testing.expect_value(t, refused, Refusal{.Unsupported, "--output"})
+	}
+
+	alias, ar, claimed := parse_named_alias({
+		"--variables=@vars.json", "--var", "a=--output=json", "--variables-file", "other.json", "--output=json",
+		"--var=a=2", "--allow-dependency", "d", "--allow-dependency=e", "--max-steps=4", "--deadline-ms=+9",
+		"--authorize-launch", "--claude", "/c", "--workdir", "/w", "--home", "/h", "--model", "m", "daily",
+	})
+	testing.expect(t, claimed && ar.code == .None && alias.route == .Named && alias.reply == .Named_JSON)
+	testing.expect_value(t, alias.values[.Variables], "@vars.json")
+	testing.expect_value(t, alias.values[.Variables_File], "other.json")
+	testing.expect_value(t, alias.n_vars, 2)
+	testing.expect_value(t, alias.vars[0], "a=--output=json")
+	testing.expect_value(t, alias.vars[1], "a=2")
+	testing.expect_value(t, alias.n_dependencies, 2)
+	testing.expect_value(t, alias.dependencies[0], "d")
+	testing.expect_value(t, alias.dependencies[1], "e")
+	tail = delegated_tail(&alias, &buf)
+	testing.expect_value(t, len(tail), len(want))
+	for v, i in want {if i < len(tail) {testing.expect_value(t, tail[i], v)}}
+
+	for argv in ([?][]string{
+		{}, {"--help"}, {"-h"}, {"daily"}, {"./daily"}, {"daily.json"},
+		{"--max-steps", "4", "daily"},
+		{"--codex", "/c", "--workdir", "/w", "--authorize-launch", "daily"},
+		{"daily", "--variables=--output"}, {"daily", "--variables=--output=json"},
+		{"daily", "--variables={\"flag\":\"--output=json\"}"},
+		{"daily", "--variables", "{\"flag\":\"--output=json\"}"},
+		{"--output-file", "daily"}, {"daily", "--bogus", "--output=json"},
+		{"daily", "--variables", "--output=json"},
+	}) {
+		_, _, took := parse_named_alias(argv)
+		testing.expect(t, !took)
+	}
+
+	bad := [?]struct {argv: []string, refusal: Refusal} {
+		{{"daily", "--output"}, {.Missing_Value, "--output"}},
+		{{"daily", "--output="}, {.Missing_Value, "--output"}},
+		{{"daily", "--output", ""}, {.Missing_Value, "--output"}},
+		{{"daily", "--output=jsonl"}, {.Invalid_Selection, "--output"}},
+		{{"daily", "--output", "text"}, {.Invalid_Selection, "--output"}},
+		{{"daily", "--output=JSON"}, {.Invalid_Selection, "--output"}},
+		{{"daily", "--output", "json", "--output=json"}, {.Conflict, "--output"}},
+		{{"daily", "--output", "--output=json"}, {.Conflict, "--output"}},
+		{{"--output=json"}, {.Unsupported, "--output"}},
+		{{"daily", "--output=json", "other"}, {.Invalid_Argument, ""}},
+		{{"daily", "other", "third", "--output=json"}, {.Invalid_Argument, ""}},
+		{{"daily", "--output=json", "--bogus"}, {.Unknown, ""}},
+		{{"daily", "--output=json", "--authorize-launch=true"}, {.Invalid_Argument, "--authorize-launch"}},
+		{{"daily", "--output=json", "--timeout-ms"}, {.Missing_Value, "--timeout-ms"}},
+		{{"daily", "--output", "--max-steps=4"}, {.Missing_Value, "--output"}},
+		{{"daily", "--output=json", "--mock-scenario=m", "--stall-timeout-ms=1"}, {.Unsupported, "--mock-scenario"}},
+		{{"daily", "--mock-scenario=m", "--output=json", "--stall-timeout-ms=1"}, {.Unsupported, "--mock-scenario"}},
+		{{"daily", "--output=json", "--stall-timeout-ms", "1", "--mock-scenario=m"}, {.Unsupported, "--stall-"}},
+		{{"daily", "--agent-silence-timeout=1", "--output=json"}, {.Unsupported, "--agent-silence-"}},
+		{{"daily", "--output=jsonl", "--entry-step=a"}, {.Unsupported, "--entry-step"}},
+		{{"daily", "--output=json", "--codex=/c", "--workdir=/w", "--authorize-launch"}, {.Unsupported, "--codex"}},
+		{{"daily", "--output=json", "--trusted-profile"}, {.Unsupported, "--trusted-profile"}},
+		{{"daily", "--output=json", "--allow-git-push"}, {.Conflict, "--allow-git-push without --allow-git-commit"}},
+		{{"daily", "--output=json", "--timeout-ms=1", "--deadline-ms=1", "--mock-scenario=m"}, {.Conflict, "--timeout-ms and --deadline-ms"}},
+		{{"daily", "--output=json", "--allow-dependency=d", "--allow-dependency=d"}, {.Conflict, "--allow-dependency"}},
+		{{"daily", "--output=json", "--authorize-launch", "--claude=/c"}, {.Partial_Grant, "--authorize-launch"}},
+		{{"daily", "--output=json", "--max-steps=257"}, {.Out_Of_Range, "--max-steps"}},
+	}
+	for row in bad {
+		options, r, took := parse_named_alias(row.argv)
+		testing.expect(t, took && options.reply == .Default)
+		testing.expect_value(t, r, row.refusal)
+	}
+
+	for option in Option {
+		if option not_in (EFFECTIVE_ONLY + STANDALONE_GRANT) {continue}
+		label := OPTION_NAMES[option]
+		argv := [?]string{"daily", "--output=json", label, "value"}
+		n := len(argv) - 1 if option in FLAG_OPTIONS else len(argv)
+		options, r, took := parse_named_alias(argv[:n])
+		testing.expect(t, took && options.reply == .Default)
+		testing.expect_value(t, r, Refusal{.Unsupported, label})
+	}
 }
 
 @(test)
@@ -157,6 +308,10 @@ call_refusals :: proc(t: ^testing.T) {
 		testing.expect_value(t, call_code({"a", "b", "--mock-scenario=m", resume, "x"}), Code.Conflict)
 	}
 	testing.expect_value(t, call_code({"a", "b", "--var", "k=v"}), Code.Unsupported)
+	for argv in ([?][]string{{"a", "b", "--output", "json"}, {"a", "--output=json", "b"}, {"a", "b", "--output"}}) {
+		_, r := parse_workflow_call(argv)
+		testing.expect_value(t, r, Refusal{.Unsupported, "--output"})
+	}
 	testing.expect_value(t, call_code({"a", "b"}), Code.Missing_Required)
 }
 
