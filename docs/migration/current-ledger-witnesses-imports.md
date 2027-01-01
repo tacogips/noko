@@ -52,7 +52,7 @@ indicated **original** line. Each literal includes one trailing LF.
 
 The concatenated six lines are 179 bytes,
 `a65cf3f81b84fbed9302780d93e8c342d573f755c3842aa3b3063fa627857172`.
-Require the resulting 240 lines (8047 bytes,
+For historical D S, require the resulting 240 lines (8047 bytes,
 `1e62c7e66569bdc398e986ed58a64a8e903327b4ea493f25108b839d708cdfc4`)
 followed by exactly the reviewed D S lines 241–856 including the leading
 blank line (616 lines, 31413 bytes,
@@ -63,6 +63,35 @@ lines at their D positions. Concatenate D 1–4, 6, 9, 11, 13–18 and 20–240.
 I obtained the C S length and SHA-256 above. Require exact equality to C S.
 Reject generic import stripping, subsequence matching, moved or duplicated
 lines, alias changes, formatting changes and any extra bytes.
+
+For the descendant reply reader, retain historical D S as the exact preimage.
+The canonical test revision `9858620f740b90eb4f3bc7ac7f2a562d336af160`
+has parent `fd9a01dc6db49e696d8cceaa1bff055fd99d9d7c`, whose S is
+byte-identical to historical D S. Against that parent the revision changes
+only S. Apply the independently reviewed pins from idread130r.
+
+| S bytes at the canonical test revision | Lines | Bytes | SHA-256 |
+| --- | ---: | ---: | --- |
+| Full file | 941 | 42728 | `4dd2d32323fca633a1bddc298f824462d29bd54956caa297e3841312a894634b` |
+| Suffix 241–941, including the leading blank line | 701 | 34681 | `cdfbc194beb73b0c6d48a0579e8ef5bb922e01c9dde5fdbbeab3107d58539f9e` |
+| Helper append 857–941 | 85 | 3267 | `5be68b27c117581ec3158d847411f54c7108914dc09cebbb58ec8f08f2d6aaaa` |
+
+Require mode 100644 and full Git blob ID
+`6b639bcef989bceb6116cfc4bc43b4a130515e8c`. Use this pinned object as the
+independent source of exact suffix and helper bytes through the final LF.
+Require the unchanged 8047-byte prefix through line 240, followed by that
+exact suffix. For the forward comparison with historical D S, replace only
+the RHS of line 522, from
+`json.parse(transmute([]u8)reply, .JSON, true, virtual.arena_allocator(&arena))`
+to `descendant_parse_reply(reply, f.edges, fields, virtual.arena_allocator(&arena))`,
+and append the exact helper after line 856. Compare the full result byte for
+byte to the pinned blob and the candidate. In reverse, verify and remove
+exactly lines 857–941 and restore the historical RHS at line 522. Require
+byte equality to historical D S (`0fa66ec68c28f28825b9aa1cba28b18812788ff7`).
+To invert the canonical S directly to C S, verify and remove exactly the
+pinned lines 241–941 and the same six exact import lines at 5, 7, 8, 10,
+12 and 19. Concatenate lines 1–4, 6, 9, 11, 13–18 and 20–240 and require
+byte equality to C S (`b9255f7e763205d2bdc7d995dae0a236b39e82b9`).
 
 For T require C T verbatim followed by pinned D T 216–1073 (858 lines,
 39469 bytes, `d2ccf63f7185679ce685731f5051aa6a6c3afd3ec1ec14d543c70ee4640571da`).
