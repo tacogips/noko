@@ -64,3 +64,52 @@ These records resolve the declaration count for this entry. The next
 fixture is the wire reader's missing colon at byte 5. The paired core
 case, remaining structural fixtures, full proofs, negative controls and
 native integration remain open.
+
+## Structural refusal fixtures on 2027-01-02
+
+The wire reader and the pair of wire and core readers now have separate
+checked proofs for five malformed inputs. For example, in the last input
+the same key appears twice, once as UTF-8 and once as an escape. Preflight
+with bound 65536 reports a duplicate at byte 10. The core reader reports
+the duplicate at byte 22.
+
+Each row is an isolated selection from `WrikeFixtureControls.lean` at
+the named revision. All ten ran once with the existing limits and Raven
+`9fb5bc05a`. The raw and final exit codes were zero. Each log passed its
+independent review, and `wrec231.log` reconciles the entries with the
+original evidence and process records. Counts overlap between rows.
+
+| Selection | Source | Log | Source theorems | Audited theorems | Audited declarations |
+| --- | --- | --- | ---: | ---: | ---: |
+| missingColonWire | `6398d4a7b` | `wmcw209.log` | 14 | 14 | 15 |
+| missingColonPair | `85df0ff5a` | `wmcp211.log` | 20 | 20 | 21 |
+| missingCommaWire | `7a581fd2b` | `wcom213.log` | 16 | 16 | 17 |
+| missingCommaPair | `315c0a0f9` | `wcomp216.log` | 22 | 22 | 23 |
+| missingCloseWire | `c08df402d` | `wclose217.log` | 16 | 16 | 17 |
+| missingClosePair | `3a8f8873e` | `wclosep218.log` | 22 | 22 | 23 |
+| trailingCommaWire | `d2ca9640c` | `wtrailf221.log` | 18 | 20 | 22 |
+| trailingCommaPair | `5adfd15e1` | `wtrailp223.log` | 23 | 25 | 27 |
+| nonAsciiDuplicateWire | `6448cf6f0` | `wnawf226b.log` | 18 | 18 | 20 |
+| nonAsciiDuplicatePair | `fa6a432fe` | `wnap228.log` | 26 | 26 | 28 |
+
+The evidence keys and raw log SHA-256 values below are in table order.
+
+```text
+wmcw209    ae95a05d6dfb7aa676bdabd8a90bfd28ce164b26f24de61be5774e859afc2249 67df2b8d8d4f2550aca3a82be3d5b6bcbc373e6bebc6abb3e662f3b4143065ed
+wmcp211    92430863115d6ee0bfe3b13b029be8af5cd559bec3d55be755c12a67b71479e0 a18711efdee095394d2950bd0b08853f0acb3a910cd6fbd32e2566917ed0e384
+wcom213    2bcdb7fbc9190d34fae3d7da65ea07ca6310a3ce6e737dded6a67a5a00cc1d31 dbc00e6ad8f4545576416b61c973d35e3f487b01cacc6501e764e556a80b7fed
+wcomp216   8264636f9624b3cd70b02972fce6b3cd1ef8a6a42ca90373b9a99f1231bf2dae ecade8a7d2b50c7d06a2885547a33178c9696e303ce80a5485222a5d565de5d5
+wclose217  585b202fd3e06146664fb4dbabdeb983b51222b33f9258b5dd63c4023744a4a9 c9c4d8bbeb2c28d92db4b52df19d85b2398cb0e81660e09c0c6c80a17d2f25f8
+wclosep218 194646e3c7a7d1f84f1f5c7bfb2ca5397444cc13480a0580a856c47a19e0adc2 918f8147403bbf7185ce2e93941b04dd0b7bbbeca89330a3410e7a218d961289
+wtrailf221 1cb869eb45645ae590d829ef801bb979998f1bb1f02110f71f9b815434b3e4c8 8945f73a6e165a9f344323b6fa626a44381d0e4d7b859c346c2c9c90586ac5f1
+wtrailp223 9c8271f7009741fbd4a2dd7b7b58fb7e144ec83e0d5656fc4f98339e227b4847 f58bfbb4e3522c8d42a65525a73fac278ece35e0c7d24c1a48bde2e8c58351b4
+wnawf226b  75d3f26dc680a25383d39b5e07b4452865b569d852d3784a51756f6f176515fc 8e468dd02c0a980797e10d630f55b0c88ac22ae866a866d7769c128b477dfe5a
+wnap228    991b9574b488d757ba9d65b7ff66d83130306c76d28720bc48c6e64aa719f085 1197a3512c8707b11ee79c9f8f0f3e9cc10edd2ee1e3a1bf58ab210ef643699d
+```
+
+The earlier failed missing-comma and duplicate attempts remain in
+`wcomp215.log` and `wnaw224.log`. The corrected proofs use different
+keys. The trailing-comma audits each report two more theorems than the
+source count. Their generated names, types and dependencies still need
+to be mapped in the complete module. The Front cases, complete proof
+files, negative controls, replay and integration gates remain open.
