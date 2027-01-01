@@ -1,7 +1,7 @@
 """Run the ordinary desktop image retained-corpus diagnostic under custody."""
 import argparse
 from contextlib import contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 import os
 from pathlib import Path
 import re
@@ -10,11 +10,12 @@ import subprocess
 import sys
 import tomllib
 
-from inventory import (HELD, HERE, MODEL, ROOT, VECTOR, VECTOR_SHA, Command, Input, Rejected,
-                       _require, canonical_operand, check_modes, commands, environment, inventory)
+from inventory import (HELD, HERE, LANES, LIVE, MODEL, ROOT, VECTOR, VECTOR_SHA, Command, Input,
+                       Inventory, Rejected, _require, canonical_operand, check_modes, commands,
+                       environment, expected_inventory, inventory, live_commands, producers)
 import proof_dispatch as dispatch
 
-from derive_inventory import HEX, PINS, canonical, decode, digest, model_runs, origin
+from derive_inventory import HEX, PINS, canonical, decode, digest, model_runs, origin, reconstruct
 from held import Archive, custody, identity, read, recheck, sync_directory
 import probes
 
@@ -37,6 +38,214 @@ BOUND_FILES = (
         HERE / "compare.odin", HERE / "replay_test.odin",
     )),
 )
+
+
+@dataclass(frozen=True)
+class Plan:
+    producers: tuple[dispatch.Producer, ...]
+    commands: tuple[Command, ...]
+    mutations: tuple[dispatch.Mutation, ...]
+
+
+def formal_plan(plan: Inventory) -> tuple[dispatch.Producer, ...]:
+    return (
+        dispatch.Producer("image-check", ("raven", "quint", "check", MODEL)),
+        *producers(plan),
+        dispatch.Producer("image-safe", ("raven", "quint", "verify", MODEL, "--invariant", "safe")),
+        *(dispatch.Producer(step, ("raven", "quint", "refute", MODEL, "safe", "--step", step))
+          for step in ("outerFirst", "skipAppTicket", "reuseAppAcceptance", "hashBeforeStaple",
+                       "acceptForeignManifest", "publishAfterFailure")),
+    )
+
+
+def check_plan(run: Path, plan: Plan):
+    frozen = expected_inventory()
+    _require(type(plan) is Plan and type(plan.commands) is tuple and type(plan.mutations) is tuple,
+             "expected an immutable owner plan")
+    _require(plan.producers == formal_plan(frozen), "wrong formal producer plan")
+    modes = check_modes.select(("none", "speed"))
+    _require(tuple(command.mode for command in plan.commands)
+             == tuple(mode for mode in modes for command in plan.commands if command.mode == mode),
+             "commands are outside the selected mode order")
+    replays = []
+    for mode in modes:
+        directory = run / mode
+        for label in HELD:
+            lane = LANES[label]
+            cases = tuple(entry.case for entry in getattr(frozen, lane))
+            replays.extend(commands(directory / "desktop-image-replay", directory / "snapshots" / lane,
+                                    label, cases, mode))
+        replays.extend(live_commands(run, frozen, mode))
+    prefixes = tuple(f"{mode}-{label}-" for mode in modes for label in (*HELD, *LIVE))
+    observed = tuple(command for command in plan.commands
+                     if command.products or command.label.startswith(prefixes))
+    _require(observed == tuple(replays), "wrong ordered replay plan")
+    return modes
+
+
+def prepare_mode(run: Path, mode: str, mutations_root: Path, fixture: bytes) -> Path:
+    _require(mode in check_modes.select(("none", "speed")), "unknown preparation mode")
+    canonical_operand(run)
+    canonical_operand(mutations_root)
+    _require(not mutations_root.is_relative_to(ROOT) and not mutations_root.is_relative_to(run)
+             and not run.is_relative_to(mutations_root), "mutation storage overlaps owner evidence")
+    dispatch._directory(run)
+    dispatch._directory(mutations_root)
+    target = mutations_root / mode
+    directory = run / mode
+    dispatch._mkdir(directory)
+    for child in ("home", "tmp", "logs", "home/config", "home/data", "home/cache", "home/state"):
+        dispatch._mkdir(directory / child)
+    dispatch._mkdir(target)
+    source = target / "fixture.itf.json"
+    dispatch._write(source, fixture)
+    return source
+
+
+class OrderedDispatch(dispatch.Dispatch):
+    """Record calls in execution order alongside Dispatch's keyed receipts."""
+
+    def __init__(self, run: Path, *, revision: str, inputs, plan: Plan):
+        modes = check_plan(run, plan)
+        dispatch._directory(run)
+        for mode in modes:
+            dispatch._directory(run / mode)
+        for mutation in plan.mutations:
+            _require(mutation.source is not None and not mutation.source.is_relative_to(run),
+                     f"mutation must use a private source outside the run: {mutation.label}")
+            dispatch._directory(mutation.source.parent)
+            dispatch._read(mutation.source, private=True)
+
+        self._order = [("producers", producer.label) for producer in plan.producers]
+        labels = tuple(command.label for command in plan.commands)
+        for label in labels:
+            self._order.append(("commands", label))
+        self._mutation_starts = {}
+        previous_end = 0
+        for mutation in plan.mutations:
+            phases = (*mutation.baseline, *mutation.mutant, *mutation.restored)
+            _require(all((mutation.baseline, mutation.mutant, mutation.restored)) and phases[0] in labels,
+                     f"missing ordered mutation phases: {mutation.label}")
+            start = labels.index(phases[0])
+            _require(start >= previous_end and labels[start:start + len(phases)] == phases,
+                     f"out-of-order or noncontiguous mutation: {mutation.label}")
+            previous_end = start + len(phases)
+            self._mutation_starts[mutation.label] = phases[0]
+            end = self._order.index(("commands", phases[-1]))
+            self._order.insert(end + 1, ("mutations", mutation.label))
+
+        super().__init__(run / "current", checkout=ROOT, owner="verify:desktop-image-replay",
+                         revision=revision, inputs=inputs, producers=plan.producers,
+                         commands=plan.commands, mutations=plan.mutations)
+        for label in LIVE:
+            _require(self.product_dir(label) == run / "current" / "products" / LANES[label],
+                     f"wrong Dispatch product directory: {label}")
+        self._journal = self.directory / "journal"
+        dispatch._mkdir(self._journal)
+        self._entries = []
+        self._failed = False
+        self._binary_marks = {}
+
+    def _expect(self, phase, label):
+        ordinal = len(self._entries)
+        _require(not self._closed and not self._failed and self._order[ordinal:ordinal + 1] == [(phase, label)],
+                 f"unexpected ordered dispatch at {ordinal}: {phase}/{label}")
+
+    @contextmanager
+    def _record(self, phase, label):
+        try:
+            self._expect(phase, label)
+            yield
+            ordinal = len(self._entries)
+            entry = {"ordinal": ordinal, "phase": phase, "record": self._done[phase][label]}
+            descriptor = dispatch._write(self._journal / f"{ordinal}.json", dispatch._json(entry))
+            self._entries.append(descriptor)
+        except BaseException:
+            self._failed = True
+            raise
+
+    def produce(self, label):
+        with self._record("producers", label):
+            super().produce(label)
+            producer = self._producers[label]
+            argv = [arg.replace("{output}", str(self.directory / "restore" / label))
+                    for arg in producer.argv]
+            _require(self._done["producers"][label]["argv"] == argv, f"wrong producer argv: {label}")
+
+    def invoke(self, label):
+        with self._record("commands", label):
+            super().invoke(label)
+            self._check_invocation(self._commands[label], self._done["commands"][label])
+
+    def _check_invocation(self, command, record):
+        expected = {"label": command.label, "argv": command.argv, "cwd": str(command.cwd),
+                    "environment": {key: digest(value.encode()) for key, value in command.env},
+                    "mode": command.mode, "timeout": command.timeout, "expectedExit": command.exit,
+                    "tests": command.tests, "unfiltered": command.unfiltered, "select": command.select,
+                    "lines": command.lines, "state": "exited", "exit": command.exit}
+        _require(type(record["exit"]) is int and all(record[key] == value for key, value in expected.items()),
+                 f"invocation differs from plan: {command.label}")
+        executable, *inputs = record["inputs"]
+        _require(len(inputs) == len(command.inputs)
+                 and all(item["operand"] == str(dispatch._operand(pinned))
+                         and (type(pinned) is not Input or item["pinned"] is True
+                              and item["file"]["sha256"] == pinned.sha256)
+                         for item, pinned in zip(inputs, command.inputs, strict=True)),
+                 f"invocation inputs differ from plan: {command.label}")
+        products = [entry["file"] for use in command.products
+                    for name in use.names for entry in self._done["producers"][use.producer]["products"]
+                    if entry["name"] == name]
+        _require(record["products"] == products and len(products) == sum(len(use.names) for use in command.products),
+                 f"invocation products differ from plan: {command.label}")
+        _require([entry["path"] for entry in record["outputs"]] == list(map(str, command.outputs)),
+                 f"invocation outputs differ from plan: {command.label}")
+        binary = self.directory.parent / command.mode / "desktop-image-replay"
+        if command.argv[0] == str(binary):
+            _require(executable["operand"] == executable["file"]["path"] == str(binary)
+                     and executable == self._binary_marks.setdefault(command.mode, executable),
+                     f"wrong mode executable: {command.label}")
+            raw = dispatch._intact(record["log"], private=True, data=True)
+            if command.exit == 0:
+                _require(raw == (command.lines[0] + "\n").encode(), f"wrong raw replay line: {command.label}")
+            else:
+                probe = probes.Probe("refused-request", b"", exit=1, row=2, field="requested")
+                probes.verify(probe, Path(command.argv[-1]), b"", raw, {})
+
+    def mutate(self, label):
+        try:
+            _require(label in self._mutation_starts, f"unknown mutation: {label}")
+            self._expect("commands", self._mutation_starts[label])
+            super().mutate(label)
+            with self._record("mutations", label):
+                pass
+        except BaseException:
+            self._failed = True
+            raise
+
+    def _check_journal(self, manifest):
+        _require(not self._failed and len(self._entries) == len(self._order), "incomplete ordered dispatch")
+        dispatch._directory(self._journal, (f"{i}.json" for i in range(len(self._order))))
+        dispatch._directory(self.directory / "restore", self._producers)
+        dispatch._directory(self.directory / "native", self._commands)
+        records = {}
+        for phase in ("producers", "commands", "mutations"):
+            planned = [label for kind, label in self._order if kind == phase]
+            _require(manifest["plan"][phase] == planned
+                     and [record["label"] for record in manifest[phase]] == planned,
+                     f"wrong manifest order: {phase}")
+            records[phase] = dict(zip(planned, manifest[phase], strict=True))
+        for i, ((phase, label), descriptor) in enumerate(zip(self._order, self._entries, strict=True)):
+            expected = {"ordinal": i, "phase": phase, "record": records[phase][label]}
+            _require(dispatch._intact(descriptor, private=True, data=True) == dispatch._json(expected),
+                     f"journal differs from manifest at {i}: {label}")
+
+    def finish(self):
+        _require(not self._failed and len(self._entries) == len(self._order), "incomplete ordered dispatch")
+        planned = {phase: [label for kind, label in self._order if kind == phase] for phase in self._done}
+        self._check_journal({"plan": planned, **{phase: list(done.values()) for phase, done in self._done.items()}})
+        manifest = super().finish()
+        self._check_journal(dispatch._decode(dispatch._intact(manifest, private=True, data=True)))
+        return manifest
 
 
 def git(checkout, *args):
@@ -72,9 +281,15 @@ def historical(custody_directory, model_raw):
     for name, expected in PINS.items():
         mark, files[name] = read(custody_directory / name, expected=expected)
         marks.append(mark)
-    source = decode(files["image3.json"])
-    batch = decode(files["imrun2-inventory.json"])
-    original = origin(source, batch, model_runs(model_raw))
+    try:
+        rebuilt = reconstruct(model_raw, files)
+        vector, frozen = read(VECTOR, expected=VECTOR_SHA)
+        _require(rebuilt == frozen, "historical reconstruction differs from the frozen vector")
+        source = decode(files["image3.json"])
+        batch = decode(files["imrun2-inventory.json"])
+        original = origin(source, batch, model_runs(model_raw))
+    except (ValueError, KeyError, TypeError, RecursionError) as error:
+        raise Rejected(f"historical join rejected: {error}") from error
     for stream, record in source["steps"].items():
         mark, _ = read(custody_directory / f"image3-{stream}.log", expected=record["sha256"],
                        empty=stream == "check", cap=LOG_LIMIT)
@@ -86,6 +301,7 @@ def historical(custody_directory, model_raw):
             marks.append(mark)
     return marks, {
         "archiveOriginal": str(original),
+        "vector": vector.evidence(),
         "historicalSource": source,
         "historicalBatch": batch,
         "provenanceGaps": [

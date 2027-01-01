@@ -1,6 +1,7 @@
 """Admission and transcript rejections for the local image diagnostic."""
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr
 from dataclasses import asdict, replace
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -14,7 +15,8 @@ import unittest
 from unittest.mock import patch
 
 import check
-from derive_inventory import MODEL, digest, model_runs
+from derive_inventory import (BATCH_SHA, CONSUMER_REVISION, HISTORICAL_PIN, HISTORICAL_RAVEN_SHA,
+                              MODEL, MODEL_SHA, PINS, SOURCE_REVISION, digest, model_runs)
 from held import Archive, custody, decode_snapshot, read, recheck
 from inventory import (HERE, MAX_BYTES, ROOT, VECTOR, VECTOR_SHA, Case, Entry, Input, Inventory, Rejected,
                        commands, expected_inventory, inventory, parse_vector, producers)
@@ -295,6 +297,312 @@ class PlanTest(ScratchTest):
         self.assertEqual(planned[1].traces.cases, ((None, 81),) * 1000)
         with self.assertRaises(Rejected):
             producers(replace(self.plan, random=self.plan.random[:-1]))
+
+
+class OwnerPlanTest(ScratchTest):
+    def setUp(self):
+        super().setUp()
+        self.plan = expected_inventory()
+
+    def owner_plan(self, modes=("none",), run=None):
+        run = self.root if run is None else run
+        roster = []
+        for mode in modes:
+            binary = run / mode / "desktop-image-replay"
+            for stream in ("directed", "random"):
+                entries = getattr(self.plan, stream)
+                roster.extend(commands(binary, binary.parent / "snapshots" / stream,
+                                       f"held-{stream}", tuple(entry.case for entry in entries), mode))
+            roster.extend(check.live_commands(run, self.plan, mode))
+        return check.Plan(check.formal_plan(self.plan), tuple(roster), ())
+
+    def test_exact_formal_argv_and_labels(self):
+        planned = check.formal_plan(self.plan)
+        self.assertEqual(tuple((entry.label, entry.argv) for entry in planned), (
+            ("image-check", ("raven", "quint", "check", MODEL)),
+            ("image-directed", ("quint", "test", MODEL, "--backend", "rust", "--match",
+                                "_run$", "--seed", "12345", "--out-itf", "{output}/{test}.itf.json")),
+            ("image-random", ("quint", "run", MODEL, "--backend", "rust", "--invariant", "safe",
+                              "--max-samples", "1000", "--max-steps", "80", "--seed", "12345",
+                              "--n-traces", "1000", "--out-itf", "{output}/{seq}.itf.json")),
+            ("image-safe", ("raven", "quint", "verify", MODEL, "--invariant", "safe")),
+            *((step, ("raven", "quint", "refute", MODEL, "safe", "--step", step))
+              for step in ("outerFirst", "skipAppTicket", "reuseAppAcceptance", "hashBeforeStaple",
+                           "acceptForeignManifest", "publishAfterFailure")),
+        ))
+        self.assertEqual(planned[1:3], producers(self.plan))
+        self.assertTrue(all(entry.destination is None and entry.traces is None
+                            for entry in (*planned[:1], *planned[3:])))
+
+    def test_live_paths_and_environments_in_both_modes(self):
+        with patch.dict(os.environ, ODIN_CHECK_RELEASE="1"):
+            plan = self.owner_plan(("none", "speed"))
+            self.assertEqual(check.check_plan(self.root, plan), ("none", "speed"))
+        for i, mode in enumerate(("none", "speed")):
+            held, live = (plan.commands[start:start + 1107] for start in (2214 * i, 2214 * i + 1107))
+            self.assertEqual(sum(int(command.argv[1]) for command in live), 84620)
+            self.assertEqual(len(live), 1107)
+            for previous, command, entry in zip(held, live, (*self.plan.directed, *self.plan.random), strict=True):
+                stream = Path(previous.argv[2]).parent.name
+                label = f"image-{stream}"
+                self.assertEqual(command.argv, (previous.argv[0], str(entry.case.rows),
+                                 str(self.root / "current/products" / stream / entry.case.name)))
+                self.assertEqual(command.env, previous.env)
+                self.assertEqual(command.mode, mode)
+                self.assertEqual(command.inputs, ())
+                self.assertEqual(command.products, (check.dispatch.Use(label, (entry.case.name,)),))
+
+    def test_plan_refuses_changed_formal_or_replay_positions(self):
+        with patch.dict(os.environ, ODIN_CHECK_RELEASE=""):
+            plan = self.owner_plan()
+            roster = plan.commands
+            for selected in (
+                roster[:-1], roster + roster[:1], roster[1:2] + roster[:1] + roster[2:],
+                roster[:1107] + roster[1214:] + roster[1107:1214],
+                roster[:-1] + (replace(roster[-1], mode="speed"),),
+                roster[:-1] + (replace(roster[-1], argv=(*roster[-1].argv[:2], roster[-2].argv[-1])),),
+            ):
+                with self.assertRaises(Rejected):
+                    check.check_plan(self.root, replace(plan, commands=selected))
+            for first in (replace(plan.producers[0], label="other"),
+                          replace(plan.producers[0], argv=("check", MODEL))):
+                with self.assertRaisesRegex(Rejected, "wrong formal producer plan"):
+                    check.check_plan(self.root, replace(plan, producers=(first, *plan.producers[1:])))
+            with self.assertRaises(Rejected):
+                check.live_commands(self.root, self.plan, "speed")
+        with patch.dict(os.environ, ODIN_CHECK_RELEASE="1"), self.assertRaises(Rejected):
+            check.check_plan(self.root, plan)
+
+    def test_live_rejects_changed_inventory_relative_and_aliased_roots(self):
+        for bad in (replace(self.plan, random=self.plan.random[:-1]),
+                    replace(self.plan, directed=self.plan.directed[::-1]),
+                    replace(self.plan, directed=self.plan.random)):
+            with self.assertRaises(Rejected):
+                check.live_commands(self.root, bad, "none")
+        with self.assertRaises(Rejected):
+            check.live_commands(Path("relative"), self.plan, "none")
+        alias = self.root / "elsewhere"
+        alias.mkdir()
+        (self.root / "current").symlink_to(alias, target_is_directory=True)
+        with self.assertRaises(Rejected):
+            check.live_commands(self.root, self.plan, "none")
+
+    def test_ordinary_cli_refuses_before_opening_a_run(self):
+        for args in ([], ["--revision", "0" * 40],
+                     ["--revision", "0" * 40, "--archive", str(self.root)]):
+            with (patch.object(sys, "argv", ["check.py", *args]), redirect_stderr(StringIO()),
+                  patch.object(check.dispatch, "_mkdir") as mkdir, patch.object(check, "replay_only") as replay):
+                with self.assertRaises(SystemExit) as outcome:
+                    check.main()
+                self.assertEqual(outcome.exception.code, 2)
+                mkdir.assert_not_called()
+                replay.assert_not_called()
+
+    def test_direct_dispatch_requires_prepared_mode_and_private_fixture(self):
+        with tempfile.TemporaryDirectory(dir=self.root.parent) as scratch:
+            mutations = Path(scratch).resolve()
+            with patch.dict(os.environ, ODIN_CHECK_RELEASE=""):
+                plan = self.owner_plan()
+                source = mutations / "none/fixture.itf.json"
+                phases = tuple(check.Command(f"mutation-{i}", ("/fake/replay", "4", str(source)), ROOT,
+                                             (), (source,), 180, exit=status, select=".*", lines=("fake",))
+                               for i, status in enumerate((0, 1, 0)))
+                labels = [(command.label,) for command in phases]
+                mutation = check.dispatch.Mutation("fixture", *labels, source=source, before=b"1", after=b"0")
+                plan = replace(plan, commands=plan.commands + phases, mutations=(mutation,))
+
+                def construct():
+                    return check.OrderedDispatch(self.root, revision="synthetic", inputs=(VECTOR,), plan=plan)
+
+                with self.assertRaises((OSError, Rejected)):
+                    construct()
+                self.assertFalse((self.root / "current").exists())
+                self.assertEqual(check.prepare_mode(self.root, "none", mutations, b"1"), source)
+                source.chmod(0o644)
+                with self.assertRaises(Rejected):
+                    construct()
+                self.assertFalse((self.root / "current").exists())
+                source.chmod(0o600)
+                owner = construct()
+                self.assertEqual(owner.product_dir("image-directed"), self.root / "current/products/directed")
+                self.assertEqual(owner.product_dir("image-random"), self.root / "current/products/random")
+
+    def test_journal_rejects_skips_repeats_and_crossed_operations(self):
+        def fake_produce(owner, label):
+            owner._done["producers"][label] = {"label": label, "argv": list(owner._producers[label].argv)}
+
+        with patch.dict(os.environ, ODIN_CHECK_RELEASE=""), patch.object(check.dispatch.Dispatch, "produce", fake_produce):
+            for wrong in (("produce", "image-check"), ("produce", "image-random"),
+                          ("invoke", "none-held-directed-0"), ("mutate", "fixture")):
+                run = self.root / wrong[1]
+                check.dispatch._mkdir(run)
+                plan = self.owner_plan(run=run)
+                check.dispatch._mkdir(run / "none")
+                owner = check.OrderedDispatch(run, revision="synthetic", inputs=(VECTOR,), plan=plan)
+                owner.produce("image-check")
+                self.assertTrue((run / "current/journal/0.json").exists())
+                with self.assertRaises(Rejected):
+                    getattr(owner, wrong[0])(wrong[1])
+                with self.assertRaises(Rejected):
+                    owner.finish()
+                self.assertEqual(len(list((run / "current/journal").iterdir())), 1)
+                self.assertFalse((run / "current/completion.json").exists())
+
+    def test_journal_includes_nested_mutation_calls_and_checks_manifest(self):
+        dispatch = check.dispatch
+        run = self.root / "run"
+        mutations = self.root / "mutations"
+        for directory in (run, mutations):
+            dispatch._mkdir(directory)
+        api = dispatch._record_check
+
+        def fake_record_check(record, mutable=()):
+            if record["label"] != "image-check":
+                api(record, mutable)
+
+        def fake_produce(owner, label):
+            dispatch._mkdir(owner.directory / "restore" / label)
+            owner._done["producers"][label] = {"label": label, "argv": list(owner._producers[label].argv),
+                                                "products": []}
+
+        def fake_foreground(command, directory):
+            self.assertEqual(source.read_bytes(), b"0" if command.exit else b"1")
+            first, = command.lines
+            raw = first + "\n"
+            if command.exit:
+                raw += "expected 0\nactual   1\n"
+            log = dispatch._write(directory / "child.log", raw.encode())
+            record = {"exit": command.exit, "state": "exited", "log": log}
+            dispatch._write(directory / "outcome.json", dispatch._json(record))
+            return record
+
+        with patch.dict(os.environ, ODIN_CHECK_RELEASE=""):
+            source = check.prepare_mode(run, "none", mutations, b"1")
+            binary = run / "none/desktop-image-replay"
+            dispatch._write(binary, b"fixture executable marker")
+            binary.chmod(0o700)
+            head = json.dumps(str(source), ensure_ascii=False) + " row 2: divergence at requested"
+            phases = tuple(check.Command(label, (str(binary), "4", str(source)), ROOT, (), (source,),
+                                         180, exit=status, select=selection, lines=(line,))
+                           for label, status, selection, line in (
+                               ("baseline", 0, ".*", "Replayed 1 traces and 4 rows"),
+                               ("mutant", 1, ".*divergence at requested", head),
+                               ("restored", 0, ".*", "Replayed 1 traces and 4 rows")))
+            mutation = dispatch.Mutation("fixture", ("baseline",), ("mutant",), ("restored",),
+                                         source=source, before=b"1", after=b"0")
+            plan = check.Plan(check.formal_plan(self.plan)[:1], phases, (mutation,))
+            # Exercise real Dispatch invoke, mutate and finish with fake producer and process boundaries.
+            with (patch.object(check, "check_plan", return_value=("none",)),
+                  patch.object(dispatch.Dispatch, "_plan_products"),
+                  patch.object(dispatch.Dispatch, "product_dir", side_effect=lambda label:
+                               run / "current/products" / check.LANES[label]),
+                  patch.object(dispatch.Dispatch, "produce", fake_produce),
+                  patch.object(dispatch, "_record_check", fake_record_check),
+                  patch.object(dispatch, "_foreground", fake_foreground)):
+                owner = check.OrderedDispatch(run, revision="synthetic", inputs=(VECTOR,), plan=plan)
+                owner.produce("image-check")
+                owner.mutate("fixture")
+                result = owner.finish()
+                manifest = json.loads(Path(result["path"]).read_bytes())
+                self.assertEqual(source.read_bytes(), b"1")
+                self.assertEqual([entry["label"] for entry in manifest["commands"]],
+                                 ["baseline", "mutant", "restored"])
+                self.assertEqual([json.loads((run / "current/journal" / f"{i}.json").read_bytes())["phase"]
+                                  for i in range(5)], ["producers", "commands", "commands", "commands", "mutations"])
+                manifest["commands"][1]["exit"] = 0
+                with self.assertRaisesRegex(Rejected, "journal differs from manifest"):
+                    owner._check_journal(manifest)
+
+
+class HistoricalTest(ScratchTest):
+    def records(self):
+        plan = expected_inventory()
+        runs = tuple(entry.case.name.removesuffix(".itf.json") for entry in plan.directed)
+        archive = "/historical/image"
+        streams = {
+            "image3-check.log": b"", "image3-directed.log": b"directed\n", "image3-sim.log": b"sim\n",
+            "directed.out": b"Replayed 107 traces and 3620 rows\n", "directed.err": b"",
+            "sim.out": b"Replayed 1000 traces and 81000 rows\n", "sim.err": b"",
+        }
+        source = dict(commit=SOURCE_REVISION, pin=HISTORICAL_PIN, raven=HISTORICAL_RAVEN_SHA,
+                      module="desktopimage", model=MODEL, modelSha256=MODEL_SHA, imports=[],
+                      expected={"directed": list(runs)}, logdir=archive, traces={},
+                      commands={
+                          "check": ["raven", "quint", "check", MODEL],
+                          "directed": ["quint", "test", MODEL, "--main", "desktopimage", "--match", "_run$",
+                                       "--backend", "rust", "--seed=12345", "--out-itf",
+                                       f"{archive}/directed/{{test}}.itf.json"],
+                          "sim": ["quint", "run", MODEL, "--main", "desktopimage", "--init", "init", "--step",
+                                  "step", "--invariant", "safe", "--max-samples=1000", "--max-steps=80",
+                                  "--backend", "rust", "--seed=12345", "--verbosity=1", "--n-traces=1000",
+                                  "--out-itf", f"{archive}/sim/{{seq}}.itf.json"],
+                      },
+                      steps={lane: {"log": f"/historical/image3-{lane}.log", "exit": 0, "status": "passed",
+                                    "sha256": digest(streams[f"image3-{lane}.log"])}
+                             for lane in ("check", "directed", "sim")})
+        alias = {"corpora": {}, "errors": []}
+        batch = dict(revision=CONSUMER_REVISION, consumer=BATCH_SHA, pin=HISTORICAL_PIN,
+                     model=MODEL_SHA, executions=[], inventory={})
+        lexical = []
+        for lane, logical in (("directed", "directed"), ("sim", "random")):
+            directory = f"{archive}/{lane}"
+            entries = getattr(plan, logical)
+            rows = sum(entry.case.rows for entry in entries)
+            files = {entry.case.name: dict(rows=entry.case.rows, fileSha256=entry.file_sha256,
+                                          rowsSha256=entry.rows_sha256) for entry in entries}
+            alias["corpora"][lane] = dict(directory=directory, files=files, traceCount=len(files),
+                                          validatedTraces=len(files), rows=rows, edges=rows - len(files),
+                                          **{key: digest(canonical({name: item[key] for name, item in files.items()}))
+                                             for key in ("fileSha256", "rowsSha256")})
+            batch["inventory"][lane] = {f"{directory}/{name}": item["rows"] for name, item in files.items()}
+            batch["executions"].append(dict(suite=lane, exit=0, stdout=f"/historical/{lane}.out",
+                                            stderr=f"/historical/{lane}.err",
+                                            stdoutSha256=digest(streams[f"{lane}.out"]),
+                                            stderrSha256=digest(streams[f"{lane}.err"])))
+            for name, item in sorted(files.items()):
+                source["traces"][f"{lane}/{name}"] = item["fileSha256"]
+                lexical.append(f"{logical}\t{name}\t{item['rows']}\t{item['fileSha256']}\t{item['rowsSha256']}\n")
+        return source, alias, batch, "".join(lexical).encode(), streams
+
+    def test_historical_join_refuses_inconsistent_pinned_ledgers(self):
+        model = (ROOT / MODEL).read_bytes()
+        for case in ("good", "raven", "bool", "path", "lexical", "duplicate", "frozen", "log"):
+            with self.subTest(case=case):
+                source, alias, batch, lexical, streams = self.records()
+                if case == "raven":
+                    source["raven"] = "0" * 64
+                if case == "bool":
+                    alias["corpora"]["sim"]["files"]["0.itf.json"]["rows"] = True
+                if case == "path":
+                    alias["corpora"]["sim"]["directory"] += "/."
+                if case == "lexical":
+                    lexical = VECTOR.read_bytes()
+                if case == "frozen":
+                    name = "0.itf.json"
+                    files = alias["corpora"]["sim"]["files"]
+                    files[name]["fileSha256"] = source["traces"][f"sim/{name}"] = "0" * 64
+                    alias["corpora"]["sim"]["fileSha256"] = digest(canonical({
+                        path: entry["fileSha256"] for path, entry in files.items()}))
+                    lexical = lexical.replace(expected_inventory().random[0].file_sha256.encode(), b"0" * 64)
+                source_raw, alias_raw = canonical(source), canonical(alias)
+                if case == "duplicate":
+                    alias_raw = b'{"errors":[],' + alias_raw[1:]
+                batch.update(sourceLedger=digest(source_raw), rowLedger=digest(alias_raw))
+                ledgers = {"image3.json": source_raw, "imgalias3.json": alias_raw,
+                           "imrun2-inventory.json": canonical(batch), "imcust182.tsv": lexical}
+                if case == "log":
+                    streams["sim.err"] = b"unexpected"
+                for name, raw in (ledgers | streams).items():
+                    (self.root / name).write_bytes(raw)
+                with patch.dict(PINS, {name: digest(raw) for name, raw in ledgers.items()}):
+                    if case == "good":
+                        marks, report = check.historical(self.root, model)
+                        self.assertEqual(len(marks), 11)
+                        self.assertEqual(len(report["provenanceGaps"]), 3)
+                        self.assertEqual(report["vector"]["sha256"], VECTOR_SHA)
+                    else:
+                        with self.assertRaises(Rejected):
+                            check.historical(self.root, model)
 
 
 class AdmissionTest(ScratchTest):

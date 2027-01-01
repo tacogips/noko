@@ -132,13 +132,38 @@ def commands(binary: Path, lane: Path, producer: str,
     entries = getattr(expected_inventory(), stream)
     _require(type(cases) is tuple and all(type(case) is Case for case in cases)
              and cases == tuple(entry.case for entry in entries), f"wrong ordered case roster: {producer}")
+    return _commands(binary, lane, producer, entries, mode)
+
+
+def live_commands(run: Path, plan: Inventory, mode: str) -> tuple[Command, ...]:
+    _require(type(mode) is str and mode in check_modes.select(("none", "speed")), f"unknown mode: {mode!r}")
+    _require(type(plan) is Inventory and plan == expected_inventory(), "unrecognized live inventory")
+    try:
+        canonical_operand(run)
+        binary = run / mode / "desktop-image-replay"
+        canonical_operand(binary)
+        roster = []
+        for producer in LIVE:
+            stream = LANES[producer]
+            lane = run / "current" / "products" / stream
+            canonical_operand(lane)
+            for entry in getattr(plan, stream):
+                canonical_operand(lane / entry.case.name)
+            roster.extend(_commands(binary, lane, producer, getattr(plan, stream), mode))
+        return tuple(roster)
+    except (OSError, RuntimeError) as error:
+        raise Rejected(f"invalid live replay path: {error}") from error
+
+
+def _commands(binary, lane, producer, entries, mode):
     result = []
+    held = producer in HELD
+    env = environment(binary.parent)
     for ordinal, entry in enumerate(entries):
         path = lane / entry.case.name
-        held = producer in HELD
         result.append(Command(
             f"{mode}-{producer}-{ordinal}", (str(binary), str(entry.case.rows), str(path)),
-            ROOT, environment(mode_directory), (Input(path, entry.file_sha256),) if held else (),
+            ROOT, env, (Input(path, entry.file_sha256),) if held else (),
             180, products=() if held else (Use(producer, (entry.case.name,)),),
             mode=mode, select=".*", lines=(f"Replayed 1 traces and {entry.case.rows} rows",),
         ))

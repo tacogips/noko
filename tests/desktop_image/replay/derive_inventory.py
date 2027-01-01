@@ -13,6 +13,7 @@ import re
 MODEL = "specs/desktopimage.qnt"
 MODEL_SHA = "4f2993a5ef06cce2c64e75e5fc595324dd49f75c682a7d339f827b07f75ae203"
 HISTORICAL_PIN = "9fb5bc05a5e8e5299daec843e15e59b1f72c0258"
+HISTORICAL_RAVEN_SHA = "6dfcb23778358a2fa3c8edbe7ee96b3638016df957f896de544fe1acbafffbd9"
 SOURCE_REVISION = "7cff006fd22c8359d1e158f2c720bb19b33e2467"
 CONSUMER_REVISION = "4dd6eede84ddd036803efde21e5c25a908268012"
 PINS = {
@@ -86,7 +87,7 @@ def absolute(value):
 
 def origin(source, batch, runs):
     require(source["commit"] == SOURCE_REVISION and source["pin"] == HISTORICAL_PIN
-            and type(source["raven"]) is str and HEX.fullmatch(source["raven"])
+            and source["raven"] == HISTORICAL_RAVEN_SHA
             and source["module"] == "desktopimage" and source["model"] == MODEL
             and source["modelSha256"] == MODEL_SHA and source["imports"] == []
             and source["expected"] == {"directed": list(runs)}, "historical source provenance drift")
