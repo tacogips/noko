@@ -4,6 +4,7 @@ reader of driver records and the end of a child with pipes.
 tests/app_shell/harness_test.py and checks_test.py hold its controls.
 """
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import re
@@ -11,6 +12,7 @@ import select
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -298,17 +300,79 @@ def read_summary(stdout, stderr, returncode, name, total, label):
     return sorted(failed)
 
 
-def captured(run, command, directory):
-    """command run in `directory`, which is also its TMPDIR: (stdout, stderr,
-    exit status). The streams are read as bytes, so that no newline is
-    translated."""
-    r = run(command, cwd=directory, env={**os.environ, "TMPDIR": str(directory)}, capture_output=True,
-            timeout=PROCESS_LIMIT)
+def _unsafe_catalog_ancestor(directory):
+    """Check the resolved directories above a future private root as workerhost.open_root does."""
+    for path in (directory, *directory.parents):
+        if path == path.parent:
+            break  # open_root starts from / and checks the components below it.
+        info = path.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, os.geteuid())
+                or info.st_mode & 0o022):
+            return path
+    return None
+
+
+def _catalog_build_dir():
+    """Select the checkout's hashed build directory under the Darwin user's temp directory."""
+    user_tmp = subprocess.run(["getconf", "DARWIN_USER_TEMP_DIR"], check=True, stdout=subprocess.PIPE,
+                              stdin=subprocess.DEVNULL, timeout=30)
+    user_dir = Path(os.fsdecode(user_tmp.stdout).rstrip("\n"))
+    require(user_dir.is_absolute(), "no absolute Darwin user temporary directory")
+    user_dir = user_dir.resolve(strict=True)
+    bad = _unsafe_catalog_ancestor(user_dir)
+    require(bad is None, f"unsafe catalog fixture ancestor: {bad}")
+    build_root = user_dir / "odin"
+    build_root.mkdir(mode=0o700, exist_ok=True)
+    build_root = build_root.resolve(strict=True)
+    bad = _unsafe_catalog_ancestor(build_root)
+    require(bad is None, f"unsafe catalog fixture ancestor: {bad}")
+    found = subprocess.run([sys.executable, "-B", str(ROOT / "scripts" / "odin_paths.py")],
+                           check=True, cwd=ROOT, env={**os.environ, "ODIN_BUILD_ROOT": str(build_root)},
+                           stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, timeout=60)
+    checkout_dir = Path(os.fsdecode(found.stdout).rstrip("\n"))
+    require(checkout_dir.is_absolute(), "no absolute catalog fixture build directory")
+    return checkout_dir.resolve(strict=True)
+
+
+@contextmanager
+def _catalog_tmp(directory):
+    """Reuse a safe fixture directory or own one checked allocation for this run."""
+    preferred = Path(directory).resolve(strict=True)
+    if _unsafe_catalog_ancestor(preferred) is None:
+        yield preferred
+        return
+    base = _catalog_build_dir()
+    bad = _unsafe_catalog_ancestor(base)
+    require(bad is None, f"unsafe catalog fixture ancestor: {bad}")
+    with tempfile.TemporaryDirectory(prefix="run.", dir=base) as allocated:
+        path = Path(allocated)
+        bad = _unsafe_catalog_ancestor(path)
+        require(bad is None, f"unsafe catalog fixture ancestor: {bad}")
+        info = path.lstat()
+        require(info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o700,
+                f"catalog fixture allocation is not private: {path}")
+        yield path
+
+
+def captured(run, command, directory, *, package=None):
+    """Run in `directory` and capture stdout and stderr as bytes before decoding.
+
+    Workflows needs private ancestry for the catalog it creates in temp space.
+    Its three temp variables name the checked directory for the life of the run.
+    """
+    env = {**os.environ, "TMPDIR": str(directory)}
+    options = dict(cwd=directory, capture_output=True, timeout=PROCESS_LIMIT)
+    if package == "appscreens/flows":
+        with _catalog_tmp(directory) as scratch:
+            env.update(TMPDIR=str(scratch), TMP=str(scratch), TEMP=str(scratch))
+            r = run(command, env=env, **options)
+    else:
+        r = run(command, env=env, **options)
     return r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace"), r.returncode
 
 
 def _finish(command, work, label, package, run):
-    return read_summary(*captured(run, command, work), package_name(package), COUNTS[package], label)
+    return read_summary(*captured(run, command, work, package=package), package_name(package), COUNTS[package], label)
 
 
 def failed_tests(directory, label, package, define, run=subprocess.run):
@@ -326,7 +390,7 @@ def first_run(package, count, directory, command, run=subprocess.run):
     empty folder `directory`. Passes on one complete report of exactly `count`
     successful tests; both streams are printed whatever happens."""
     equal(COUNTS.get(package), count, f"the declared number of tests of {package}")
-    stdout, stderr, returncode = captured(run, command, directory)
+    stdout, stderr, returncode = captured(run, command, directory, package=package)
     sys.stdout.write(stdout)
     sys.stderr.write(stderr)
     sys.stdout.flush()

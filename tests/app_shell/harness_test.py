@@ -1,14 +1,17 @@
-"""Controls of harness.py and of how the five app suites use it. Nothing here
-compiles or starts an Odin program: every run is a recorded fake.
+"""Controls of harness.py and of how the five app suites use it. The catalog
+fixture controls also use real directories and an offline Python child.
 
 usage: harness_test.py
 """
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
+from hashlib import sha256
 import importlib.util
 import io
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -408,7 +411,8 @@ class Kept(unittest.TestCase):
                     recorder = Recorder()
                     work = self.base / f"{mode}-{suite}"
                     work.mkdir()
-                    with redirect_stdout(io.StringIO()):
+                    with (redirect_stdout(io.StringIO()),
+                          mock.patch.object(harness, "_unsafe_catalog_ancestor", return_value=None)):
                         for when in ("before", "after"):
                             harness.clean(binaries, work, when, packages, recorder)
                     want = sorted([str((binaries / f"{p.replace('/', '-')}-tests").resolve())]
@@ -583,6 +587,181 @@ class FirstRun(unittest.TestCase):
                 with self.subTest(what, out=out[:20]), self.assertRaises(AssertionError):
                     self.first(out, err)
         self.first("note: Finished 17 tests in \n", clean)
+
+
+class CatalogFixture(unittest.TestCase):
+    PACKAGE = "appscreens/flows"
+    TOTAL = COUNTS[PACKAGE]
+    NAME = "flows_screen"
+
+    def first(self, directory, command, run):
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            harness.first_run(self.PACKAGE, self.TOTAL, directory, command, run)
+
+    def test_first_kept_and_seeded_use_private_temp_with_original_paths(self):
+        with tempfile.TemporaryDirectory() as owned:
+            base = Path(owned).resolve()
+            work = base / "evidence"
+            work.mkdir()
+            fallback = base / "hashed-build"
+            fallback.mkdir()
+            binaries = base / "none"
+            binaries.mkdir()
+            kept = binaries / "appscreens-flows-tests"
+            kept.write_bytes(b"kept")
+            kept.chmod(0o700)
+            seen = []
+
+            def run(command, cwd, env, **options):
+                binary(self, options)
+                tmp = Path(env["TMPDIR"])
+                self.assertEqual([env["TMP"], env["TEMP"]], [str(tmp)] * 2)
+                self.assertEqual(tmp.parent, fallback)
+                self.assertEqual(stat.S_IMODE(tmp.stat().st_mode), 0o700)
+                seen.append((command, cwd, tmp))
+                (tmp / "child-output").write_text("scratch")
+                failed = ["activation_follows_catalog"] if command[-1] == "-define:X=y" else []
+                return subprocess.CompletedProcess(command, int(bool(failed)), b"",
+                                                   output(self.TOTAL, failed, name=self.NAME).encode())
+
+            def unsafe(path):
+                return work if path == work or work in path.parents else None
+
+            with (mock.patch.object(harness, "_unsafe_catalog_ancestor", side_effect=unsafe),
+                  mock.patch.object(harness, "_catalog_build_dir", return_value=fallback),
+                  mock.patch.dict(os.environ, {"ODIN_CHECK_RELEASE": "", "TMP": "old", "TEMP": "old"})):
+                initial = ["suite", f"-out:{kept}", "-keep-executable"]
+                self.first(work, initial, run)
+                harness.kept_tests(binaries, work, "kept", self.PACKAGE, run)
+                self.assertEqual(harness.failed_tests(work, "seeded", self.PACKAGE, "-define:X=y", run),
+                                 ["activation_follows_catalog"])
+                self.assertEqual(os.environ["TMP"], "old")
+                self.assertEqual(os.environ["TEMP"], "old")
+            self.assertEqual([(command, cwd) for command, cwd, _ in seen], [
+                (initial, work),
+                ([str(kept)], work / "kept"),
+                (["odin", "test", str(ROOT / "odin" / self.PACKAGE), "-vet", "-o:none",
+                  "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
+                  f"-out:{work / 'seeded' / 'tests'}", "-define:X=y"], work / "seeded"),
+            ])
+            self.assertEqual(list(fallback.iterdir()), [])
+            self.assertEqual(kept.read_bytes(), b"kept")
+            self.assertEqual(sorted(p.name for p in work.iterdir()), ["kept", "seeded"])
+
+    def test_parallel_fallbacks_are_separate_and_clean_up_on_timeout(self):
+        with tempfile.TemporaryDirectory() as owned:
+            work = Path(owned).resolve()
+            fallback = work / "fallback"
+            fallback.mkdir()
+            barrier = threading.Barrier(2, timeout=5)
+            observed = []
+
+            def run(command, cwd, env, **options):
+                tmp = Path(env["TMPDIR"])
+                (tmp / command[0]).touch()
+                barrier.wait()
+                observed.append((tmp, sorted(p.name for p in tmp.iterdir())))
+                barrier.wait()
+                raise subprocess.TimeoutExpired(command, options["timeout"])
+
+            with (mock.patch.object(harness, "_unsafe_catalog_ancestor",
+                                    side_effect=lambda path: work if path == work else None),
+                  mock.patch.object(harness, "_catalog_build_dir", return_value=fallback),
+                  ThreadPoolExecutor(max_workers=2) as jobs):
+                pending = [jobs.submit(harness.captured, run, [name], work, package=self.PACKAGE)
+                           for name in ("one", "two")]
+                for job in pending:
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        job.result()
+            self.assertEqual(len({path for path, _ in observed}), 2)
+            self.assertEqual(sorted(names for _, names in observed), [["one"], ["two"]])
+            self.assertEqual(list(fallback.iterdir()), [])
+
+    def test_ancestor_rule_accepts_root_owner_but_refuses_shared_or_foreign(self):
+        leaf = Path("/volume/work")
+        for uid, mode in ((0, 0o755), (23, 0o755), (0, 0o775), (23, 0o777), (24, 0o700)):
+            with self.subTest(uid=uid, mode=oct(mode)):
+                def info(path):
+                    owner, permissions = (uid, mode) if path == leaf.parent else (23, 0o700)
+                    return os.stat_result((stat.S_IFDIR | permissions, 0, 0, 0, owner, 0, 0, 0, 0, 0))
+
+                with mock.patch.object(Path, "lstat", info), mock.patch.object(os, "geteuid", return_value=23):
+                    allowed = uid in (0, 23) and mode == 0o755
+                    self.assertEqual(harness._unsafe_catalog_ancestor(leaf), None if allowed else leaf.parent)
+
+    def test_canvas_keeps_its_temp_environment(self):
+        package = "appscreens/flows/canvas"
+        run = mock.Mock(return_value=subprocess.CompletedProcess(
+            ["canvas"], 0, b"", output(COUNTS[package], name="flowcanvas").encode()))
+        with (mock.patch.object(harness, "_unsafe_catalog_ancestor") as ancestry,
+              mock.patch.dict(os.environ, {"TMP": "original-tmp", "TEMP": "original-temp"}),
+              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO())):
+            harness.first_run(package, COUNTS[package], "/canvas-work", ["canvas"], run)
+        ancestry.assert_not_called()
+        options = run.call_args.kwargs
+        self.assertEqual(options["cwd"], "/canvas-work")
+        self.assertEqual([options["env"][key] for key in ("TMPDIR", "TMP", "TEMP")],
+                         ["/canvas-work", "original-tmp", "original-temp"])
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires the Darwin per-user temp directory")
+    def test_real_resolved_ancestry_and_fallback_refusal(self):
+        real_run = subprocess.run
+        query = ["getconf", "DARWIN_USER_TEMP_DIR"]
+        system_tmp = Path(os.fsdecode(real_run(query, check=True, capture_output=True, timeout=30).stdout)
+                          .rstrip("\n")).resolve(strict=True)
+        with tempfile.TemporaryDirectory(dir=system_tmp) as owned:
+            base = Path(owned)
+            private = base / "private"
+            private.mkdir(mode=0o700)
+            shared = base / "shared"
+            shared.mkdir()
+            shared.chmod(0o775)
+            work = shared / "work"
+            work.mkdir(mode=0o700)
+            linked = base / "linked"
+            linked.symlink_to(work, target_is_directory=True)
+            found = private / "odin" / f"{ROOT.name}-{sha256(os.fsencode(ROOT)).hexdigest()[:12]}"
+            child = """
+import os, sys
+from pathlib import Path
+cwd, scratch, prefix, report = sys.argv[1:]
+assert Path.cwd() == Path(cwd)
+tmp = Path(os.environ["TMPDIR"])
+assert tmp == Path(os.environ["TMP"]) == Path(os.environ["TEMP"])
+if prefix:
+    assert tmp.parent == Path(scratch) and tmp.name.startswith(prefix)
+else:
+    assert tmp == Path(scratch)
+(tmp / "marker").touch()
+print(report, end="")
+"""
+            report = output(self.TOTAL, name=self.NAME)
+
+            def command(cwd, scratch, prefix=""):
+                return [sys.executable, "-IBS", "-c", child, str(cwd), str(scratch), prefix, report]
+
+            def lookup(argv, **options):
+                if argv == query:
+                    return subprocess.CompletedProcess(argv, 0, os.fsencode(private) + b"\n")
+                return real_run(argv, **options)
+
+            with mock.patch.object(harness.subprocess, "run", side_effect=lookup) as tools:
+                self.first(private, command(private, private), real_run)
+                tools.assert_not_called()
+                self.assertTrue((private / "marker").is_file())
+                self.first(linked, command(work, found, "run."), real_run)
+                self.assertTrue(found.is_dir())
+                self.assertEqual(list(found.iterdir()), [])
+                self.assertEqual(list(work.iterdir()), [])
+                found.chmod(0o775)
+                attempted = mock.Mock()
+                with self.assertRaisesRegex(AssertionError, "unsafe catalog fixture ancestor"):
+                    self.first(linked, ["not-started"], attempted)
+                attempted.assert_not_called()
+                self.assertEqual(list(found.iterdir()), [])
+            self.assertTrue((private / "marker").is_file())
+            self.assertEqual(stat.S_IMODE(shared.stat().st_mode), 0o775)
+            self.assertEqual(stat.S_IMODE(found.stat().st_mode), 0o775)
 
 
 class ForcedExit(unittest.TestCase):
