@@ -1,0 +1,860 @@
+{
+  "index": {
+    "version": 1,
+    "revision": "1111111111111111111111111111111111111111",
+    "raven": "2222222222222222222222222222222222222222",
+    "modes": [
+      "none",
+      "speed"
+    ],
+    "diagnostic": {
+      "path": "/synthetic-image-review/review/diagnostic.json",
+      "sha256": "ece293c6e8872a579ed24e04ec037086b11b41f5341a01b7b08ed6552df13781"
+    },
+    "profile": {
+      "path": "/synthetic-image-review/review/profile.json",
+      "sha256": "68c9891ec11b2b5cf3068c82db4d513fc2a62a2cb5d8d1be9651e9d3e0ffcec1"
+    },
+    "builds": {
+      "path": "/synthetic-image-review/review/builds.json",
+      "sha256": "cf564f7f7172dbb452f4ec3c2c4a4fb92e9f9c4075c4c58de45cc81b1193b5cb"
+    },
+    "rosters": {
+      "path": "/synthetic-image-review/review/rosters.json",
+      "sha256": "c78763bf0e36187dcd44ee1efd5d1cd3f167bbf7326cb079bf65273db565cb68"
+    },
+    "transcripts": {
+      "path": "/synthetic-image-review/review/transcripts.json",
+      "sha256": "19d02f6eeb405886fff1373de2324e8fb07dab71f8790f06bcb54398b5c6d614"
+    },
+    "comparisons": {
+      "path": "/synthetic-image-review/review/comparisons.json",
+      "sha256": "86e2a790a2cb0c790b7ae733ac96199fd6e04adfa5ef2a183fcb90cd13ffa36b"
+    }
+  },
+  "records": {
+    "diagnostic": {
+      "version": 1,
+      "revision": "1111111111111111111111111111111111111111",
+      "vectorSha256": "ace3c6d0bd20ba3d3331b0d9e7a24af50c6f79080343da782fb397d715e1ed99",
+      "archive": "/synthetic-image-review/held/archive",
+      "custody": "/synthetic-image-review/held/custody",
+      "source": {
+        "directed": "specs/desktopimage.qnt::{test}",
+        "random": "specs/desktopimage.qnt"
+      },
+      "refusal": {
+        "malformed-json": "Synthetic decoder text for malformed-json",
+        "duplicate-key": "Synthetic decoder text for duplicate-key",
+        "trace.states row count": "Synthetic decoder text for trace.states row count",
+        "trace.vars": "Synthetic decoder text for trace.vars",
+        "row.#meta.index": "Synthetic decoder text for row.#meta.index",
+        "requested": "Synthetic decoder text for requested",
+        "row": "Synthetic decoder text for row"
+      },
+      "compiler": "/synthetic-image-review/tools/odin",
+      "toolFiles": {
+        "/synthetic-image-review/tools/odin": "d989f5465057437434b815a740979e53094633d1c53a0af932d0f69e69838b65",
+        "/synthetic-image-review/tools/ld": "2f4f89444c6cb9aa1f2f09463ae62c10d5fabcff67724dfb13f94dcdd1156d0f"
+      },
+      "dependencies": {
+        "none": {
+          "source_files": {
+            "/synthetic-image-review/checkout/tests/desktop_image/replay/main.odin": "51813f255698a8b3c92a320cc8e4e65da03d54473a09d4f654f9e35f22cfa92d",
+            "/synthetic-image-review/checkout/tests/desktop_image/replay/wire.odin": "96606a5ab88b56352738d3e543e095e6ecfc38f90e5e601c143314c66bf3dcf7",
+            "/synthetic-image-review/checkout/tests/desktop_image/replay/compare.odin": "21efec90b05fbfd75a10a4b1b54d38c7b5b68f1d272ca75f7f952675859d7631",
+            "/synthetic-image-review/checkout/odin/desktopimage/transition.odin": "4c399aec31811ce0bc94be93fe13e228a1a5f1397634c6f3f141ab7c25ed37b6",
+            "/synthetic-image-review/checkout/vendor/raven/quint-odin/synthetic.odin": "9ff22e5b1401bce771ae769b4925e910daab76679267a3cd7ab8c3e51da9f7f0"
+          },
+          "load_files": {}
+        },
+        "speed": {
+          "source_files": {
+            "/synthetic-image-review/checkout/tests/desktop_image/replay/main.odin": "51813f255698a8b3c92a320cc8e4e65da03d54473a09d4f654f9e35f22cfa92d",
+            "/synthetic-image-review/checkout/tests/desktop_image/replay/wire.odin": "96606a5ab88b56352738d3e543e095e6ecfc38f90e5e601c143314c66bf3dcf7",
+            "/synthetic-image-review/checkout/tests/desktop_image/replay/compare.odin": "21efec90b05fbfd75a10a4b1b54d38c7b5b68f1d272ca75f7f952675859d7631",
+            "/synthetic-image-review/checkout/odin/desktopimage/transition.odin": "4c399aec31811ce0bc94be93fe13e228a1a5f1397634c6f3f141ab7c25ed37b6",
+            "/synthetic-image-review/checkout/vendor/raven/quint-odin/synthetic.odin": "9ff22e5b1401bce771ae769b4925e910daab76679267a3cd7ab8c3e51da9f7f0"
+          },
+          "load_files": {}
+        }
+      }
+    },
+    "profile": {
+      "version": 1,
+      "revision": "1111111111111111111111111111111111111111",
+      "raven": "2222222222222222222222222222222222222222",
+      "versions": {
+        "held": {
+          "raven": "synthetic-held",
+          "quint": null,
+          "evaluator": null
+        },
+        "current": {
+          "raven": "synthetic-current",
+          "quint": "synthetic-quint",
+          "evaluator": "synthetic-evaluator"
+        }
+      },
+      "lanes": {
+        "directed": {
+          "metadata": {
+            "format": "ITF",
+            "status": "ok",
+            "source": "specs/desktopimage.qnt::{test}",
+            "reviewSample": {
+              "labels": [
+                "synthetic"
+              ],
+              "ordinal": 0
+            }
+          },
+          "heldSample": {
+            "path": "/synthetic-image-review/held/directed.itf.json",
+            "sha256": "ea27b2fcaa2edea84960994f6f1ae8dadd39ca2b8780646567535276b6c9ca0d"
+          },
+          "currentSample": {
+            "path": "/synthetic-image-review/prior-current/directed.itf.json",
+            "sha256": "cdaed573035e3a828322db03c45669b309012659a7a7b8356bfba7eb3635c182"
+          }
+        },
+        "random": {
+          "metadata": {
+            "format": "ITF",
+            "status": "ok",
+            "source": "specs/desktopimage.qnt",
+            "reviewSample": {
+              "labels": [
+                "synthetic"
+              ],
+              "ordinal": 0
+            }
+          },
+          "heldSample": {
+            "path": "/synthetic-image-review/held/random.itf.json",
+            "sha256": "fdbbd1eb349441beaaf6aad19d2c915148c17ccfd6cc80368224b7a4204c0558"
+          },
+          "currentSample": {
+            "path": "/synthetic-image-review/prior-current/random.itf.json",
+            "sha256": "488637fca62021b7ef05331e17b54bacf25bd10331455c5c65f908706f92e21f"
+          }
+        }
+      },
+      "variables": [
+        "input",
+        "op",
+        "reply",
+        "requested",
+        "s"
+      ]
+    },
+    "builds": {
+      "version": 1,
+      "revision": "1111111111111111111111111111111111111111",
+      "raven": "2222222222222222222222222222222222222222",
+      "compiler": {
+        "path": "/synthetic-image-review/tools/odin",
+        "sha256": "d989f5465057437434b815a740979e53094633d1c53a0af932d0f69e69838b65"
+      },
+      "compilerVersion": "dev-2026-01",
+      "toolchain": [
+        {
+          "path": "/synthetic-image-review/tools/odin",
+          "sha256": "d989f5465057437434b815a740979e53094633d1c53a0af932d0f69e69838b65"
+        },
+        {
+          "path": "/synthetic-image-review/tools/ld",
+          "sha256": "2f4f89444c6cb9aa1f2f09463ae62c10d5fabcff67724dfb13f94dcdd1156d0f"
+        }
+      ],
+      "byMode": {
+        "none": {
+          "replay": {
+            "dependencies": {
+              "source_files": {
+                "/synthetic-image-review/checkout/tests/desktop_image/replay/main.odin": "51813f255698a8b3c92a320cc8e4e65da03d54473a09d4f654f9e35f22cfa92d",
+                "/synthetic-image-review/checkout/tests/desktop_image/replay/wire.odin": "96606a5ab88b56352738d3e543e095e6ecfc38f90e5e601c143314c66bf3dcf7",
+                "/synthetic-image-review/checkout/tests/desktop_image/replay/compare.odin": "21efec90b05fbfd75a10a4b1b54d38c7b5b68f1d272ca75f7f952675859d7631",
+                "/synthetic-image-review/checkout/odin/desktopimage/transition.odin": "4c399aec31811ce0bc94be93fe13e228a1a5f1397634c6f3f141ab7c25ed37b6",
+                "/synthetic-image-review/checkout/vendor/raven/quint-odin/synthetic.odin": "9ff22e5b1401bce771ae769b4925e910daab76679267a3cd7ab8c3e51da9f7f0"
+              },
+              "load_files": {}
+            },
+            "link": {
+              "linker": {
+                "path": "/synthetic-image-review/tools/ld",
+                "sha256": "2f4f89444c6cb9aa1f2f09463ae62c10d5fabcff67724dfb13f94dcdd1156d0f"
+              },
+              "sdkAliases": {
+                "/synthetic-image-review/sdk/Current": "/synthetic-image-review/sdk/Test.sdk"
+              },
+              "librarySearch": [
+                "/synthetic-image-review/sdk/Test.sdk/usr/lib"
+              ],
+              "absent": [
+                "/synthetic-image-review/sdk/Test.sdk/usr/lib/absent.o"
+              ],
+              "objects": [
+                "objects/main.o"
+              ],
+              "inputs": [
+                {
+                  "path": "/synthetic-image-review/sdk/Test.sdk/usr/lib/libSynthetic.tbd",
+                  "sha256": "7f989d2c4c115e556c296e8e69b64adb0ed17e36db928cd6799d48aca746088b"
+                }
+              ]
+            }
+          },
+          "desktopimageTests": {
+            "dependencies": {
+              "source_files": {
+                "/synthetic-image-review/checkout/tests/desktop_image/replay/main.odin": "51813f255698a8b3c92a320cc8e4e65da03d54473a09d4f654f9e35f22cfa92d",
+                "/synthetic-image-review/checkout/tests/desktop_image/replay/wire.odin": "96606a5ab88b56352738d3e543e095e6ecfc38f90e5e601c143314c66bf3dcf7",
+                "/synthetic-image-review/checkout/tests/desktop_image/replay/compare.odin": "21efec90b05fbfd75a10a4b1b54d38c7b5b68f1d272ca75f7f952675859d7631",
+                "/synthetic-image-review/checkout/odin/desktopimage/transition.odin": "4c399aec31811ce0bc94be93fe13e228a1a5f1397634c6f3f141ab7c25ed37b6",
+                "/synthetic-image-review/checkout/vendor/raven/quint-odin/synthetic.odin": "9ff22e5b1401bce771ae769b4925e910daab76679267a3cd7ab8c3e51da9f7f0"
+              },
+              "load_files": {}
+            },
+            "link": {
+              "linker": {
+                "path": "/synthetic-image-review/tools/ld",
+                "sha256": "2f4f89444c6cb9aa1f2f09463ae62c10d5fabcff67724dfb13f94dcdd1156d0f"
+              },
+              "sdkAliases": {
+                "/synthetic-image-review/sdk/Current": "/synthetic-image-review/sdk/Test.sdk"
+              },
+              "librarySearch": [
+                "/synthetic-image-review/sdk/Test.sdk/usr/lib"
+              ],
+              "absent": [
+                "/synthetic-image-review/sdk/Test.sdk/usr/lib/absent.o"
+              ],
+              "objects": [
+                "objects/main.o"
+              ],
+              "inputs": [
+                {
+                  "path": "/synthetic-image-review/sdk/Test.sdk/usr/lib/libSynthetic.tbd",
+                  "sha256": "7f989d2c4c115e556c296e8e69b64adb0ed17e36db928cd6799d48aca746088b"
+                }
+              ]
+            }
+          },
+          "replayTests": {
+            "dependencies": {
+              "source_files": {
+                "/synthetic-image-review/checkout/tests/desktop_image/replay/main.odin": "51813f255698a8b3c92a320cc8e4e65da03d54473a09d4f654f9e35f22cfa92d",
+                "/synthetic-image-review/checkout/tests/desktop_image/replay/wire.odin": "96606a5ab88b56352738d3e543e095e6ecfc38f90e5e601c143314c66bf3dcf7",
+                "/synthetic-image-review/checkout/tests/desktop_image/replay/compare.odin": "21efec90b05fbfd75a10a4b1b54d38c7b5b68f1d272ca75f7f952675859d7631",
+                "/synthetic-image-review/checkout/odin/desktopimage/transition.odin": "4c399aec31811ce0bc94be93fe13e228a1a5f1397634c6f3f141ab7c25ed37b6",
+                "/synthetic-image-review/checkout/vendor/raven/quint-odin/synthetic.odin": "9ff22e5b1401bce771ae769b4925e910daab76679267a3cd7ab8c3e51da9f7f0"
+              },
+              "load_files": {}
+            },
+            "link": {
+              "linker": {
+                "path": "/synthetic-image-review/tools/ld",
+                "sha256": "2f4f89444c6cb9aa1f2f09463ae62c10d5fabcff67724dfb13f94dcdd1156d0f"
+              },
+              "sdkAliases": {
+                "/synthetic-image-review/sdk/Current": "/synthetic-image-review/sdk/Test.sdk"
+              },
+              "librarySearch": [
+                "/synthetic-image-review/sdk/Test.sdk/usr/lib"
+              ],
+              "absent": [
+                "/synthetic-image-review/sdk/Test.sdk/usr/lib/absent.o"
+              ],
+              "objects": [
+                "objects/main.o"
+              ],
+              "inputs": [
+                {
+                  "path": "/synthetic-image-review/sdk/Test.sdk/usr/lib/libSynthetic.tbd",
+                  "sha256": "7f989d2c4c115e556c296e8e69b64adb0ed17e36db928cd6799d48aca746088b"
+                }
+              ]
+            }
+          }
+        },
+        "speed": {
+          "replay": {
+            "dependencies": {
+              "source_files": {
+                "/synthetic-image-review/checkout/tests/desktop_image/replay/main.odin": "51813f255698a8b3c92a320cc8e4e65da03d54473a09d4f654f9e35f22cfa92d",
+                "/synthetic-image-review/checkout/tests/desktop_image/replay/wire.odin": "96606a5ab88b56352738d3e543e095e6ecfc38f90e5e601c143314c66bf3dcf7",
+                "/synthetic-image-review/checkout/tests/desktop_image/replay/compare.odin": "21efec90b05fbfd75a10a4b1b54d38c7b5b68f1d272ca75f7f952675859d7631",
+                "/synthetic-image-review/checkout/odin/desktopimage/transition.odin": "4c399aec31811ce0bc94be93fe13e228a1a5f1397634c6f3f141ab7c25ed37b6",
+                "/synthetic-image-review/checkout/vendor/raven/quint-odin/synthetic.odin": "9ff22e5b1401bce771ae769b4925e910daab76679267a3cd7ab8c3e51da9f7f0"
+              },
+              "load_files": {}
+            },
+            "link": {
+              "linker": {
+                "path": "/synthetic-image-review/tools/ld",
+                "sha256": "2f4f89444c6cb9aa1f2f09463ae62c10d5fabcff67724dfb13f94dcdd1156d0f"
+              },
+              "sdkAliases": {
+                "/synthetic-image-review/sdk/Current": "/synthetic-image-review/sdk/Test.sdk"
+              },
+              "librarySearch": [
+                "/synthetic-image-review/sdk/Test.sdk/usr/lib"
+              ],
+              "absent": [
+                "/synthetic-image-review/sdk/Test.sdk/usr/lib/absent.o"
+              ],
+              "objects": [
+                "objects/main.o"
+              ],
+              "inputs": [
+                {
+                  "path": "/synthetic-image-review/sdk/Test.sdk/usr/lib/libSynthetic.tbd",
+                  "sha256": "7f989d2c4c115e556c296e8e69b64adb0ed17e36db928cd6799d48aca746088b"
+                }
+              ]
+            }
+          },
+          "desktopimageTests": {
+            "dependencies": {
+              "source_files": {
+                "/synthetic-image-review/checkout/tests/desktop_image/replay/main.odin": "51813f255698a8b3c92a320cc8e4e65da03d54473a09d4f654f9e35f22cfa92d",
+                "/synthetic-image-review/checkout/tests/desktop_image/replay/wire.odin": "96606a5ab88b56352738d3e543e095e6ecfc38f90e5e601c143314c66bf3dcf7",
+                "/synthetic-image-review/checkout/tests/desktop_image/replay/compare.odin": "21efec90b05fbfd75a10a4b1b54d38c7b5b68f1d272ca75f7f952675859d7631",
+                "/synthetic-image-review/checkout/odin/desktopimage/transition.odin": "4c399aec31811ce0bc94be93fe13e228a1a5f1397634c6f3f141ab7c25ed37b6",
+                "/synthetic-image-review/checkout/vendor/raven/quint-odin/synthetic.odin": "9ff22e5b1401bce771ae769b4925e910daab76679267a3cd7ab8c3e51da9f7f0"
+              },
+              "load_files": {}
+            },
+            "link": {
+              "linker": {
+                "path": "/synthetic-image-review/tools/ld",
+                "sha256": "2f4f89444c6cb9aa1f2f09463ae62c10d5fabcff67724dfb13f94dcdd1156d0f"
+              },
+              "sdkAliases": {
+                "/synthetic-image-review/sdk/Current": "/synthetic-image-review/sdk/Test.sdk"
+              },
+              "librarySearch": [
+                "/synthetic-image-review/sdk/Test.sdk/usr/lib"
+              ],
+              "absent": [
+                "/synthetic-image-review/sdk/Test.sdk/usr/lib/absent.o"
+              ],
+              "objects": [
+                "objects/main.o"
+              ],
+              "inputs": [
+                {
+                  "path": "/synthetic-image-review/sdk/Test.sdk/usr/lib/libSynthetic.tbd",
+                  "sha256": "7f989d2c4c115e556c296e8e69b64adb0ed17e36db928cd6799d48aca746088b"
+                }
+              ]
+            }
+          },
+          "replayTests": {
+            "dependencies": {
+              "source_files": {
+                "/synthetic-image-review/checkout/tests/desktop_image/replay/main.odin": "51813f255698a8b3c92a320cc8e4e65da03d54473a09d4f654f9e35f22cfa92d",
+                "/synthetic-image-review/checkout/tests/desktop_image/replay/wire.odin": "96606a5ab88b56352738d3e543e095e6ecfc38f90e5e601c143314c66bf3dcf7",
+                "/synthetic-image-review/checkout/tests/desktop_image/replay/compare.odin": "21efec90b05fbfd75a10a4b1b54d38c7b5b68f1d272ca75f7f952675859d7631",
+                "/synthetic-image-review/checkout/odin/desktopimage/transition.odin": "4c399aec31811ce0bc94be93fe13e228a1a5f1397634c6f3f141ab7c25ed37b6",
+                "/synthetic-image-review/checkout/vendor/raven/quint-odin/synthetic.odin": "9ff22e5b1401bce771ae769b4925e910daab76679267a3cd7ab8c3e51da9f7f0"
+              },
+              "load_files": {}
+            },
+            "link": {
+              "linker": {
+                "path": "/synthetic-image-review/tools/ld",
+                "sha256": "2f4f89444c6cb9aa1f2f09463ae62c10d5fabcff67724dfb13f94dcdd1156d0f"
+              },
+              "sdkAliases": {
+                "/synthetic-image-review/sdk/Current": "/synthetic-image-review/sdk/Test.sdk"
+              },
+              "librarySearch": [
+                "/synthetic-image-review/sdk/Test.sdk/usr/lib"
+              ],
+              "absent": [
+                "/synthetic-image-review/sdk/Test.sdk/usr/lib/absent.o"
+              ],
+              "objects": [
+                "objects/main.o"
+              ],
+              "inputs": [
+                {
+                  "path": "/synthetic-image-review/sdk/Test.sdk/usr/lib/libSynthetic.tbd",
+                  "sha256": "7f989d2c4c115e556c296e8e69b64adb0ed17e36db928cd6799d48aca746088b"
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    "rosters": {
+      "version": 1,
+      "revision": "1111111111111111111111111111111111111111",
+      "raven": "2222222222222222222222222222222222222222",
+      "guardSource": {
+        "path": "/synthetic-image-review/checkout/odin/desktopimage/mutants_test.odin",
+        "sha256": "22b4c73243fbc7a73b0da5f0555a53a727407e2f1bd71f218025fdc6b75edf54"
+      },
+      "probeSource": {
+        "path": "/synthetic-image-review/checkout/tests/desktop_image/replay/probes.py",
+        "sha256": "1d860acf379fc832d4d0af0225d6d5807e927a7d73062d2e3460552769d96711"
+      },
+      "probeFixture": {
+        "path": "/synthetic-image-review/fixture/four-rows",
+        "sha256": "e47e9b6469956f01b51728bd1a8575783e4be6ad3eb91c4d3b1d357712aa4e74"
+      },
+      "guards": [
+        {
+          "effect": "Sign_Outer",
+          "observation": "Absent",
+          "afterFailure": false,
+          "admit": "mutant_outer_first",
+          "match": "observation_matches",
+          "claim": "ordered_prefix"
+        },
+        {
+          "effect": "Create_Dmg",
+          "observation": "Absent",
+          "afterFailure": false,
+          "admit": "mutant_skip_app_ticket",
+          "match": "observation_matches",
+          "claim": "ordered_prefix"
+        },
+        {
+          "effect": "Dmg_Accept",
+          "observation": "A",
+          "afterFailure": false,
+          "admit": "eligible",
+          "match": "mutant_reuse_app_acceptance",
+          "claim": "distinct_submission_ids"
+        },
+        {
+          "effect": "Measure_Final",
+          "observation": "Signed_Image",
+          "afterFailure": false,
+          "admit": "eligible",
+          "match": "mutant_hash_before_staple",
+          "claim": "final_measurement"
+        },
+        {
+          "effect": "Review_Approval",
+          "observation": "B",
+          "afterFailure": false,
+          "admit": "eligible",
+          "match": "mutant_accept_foreign_manifest",
+          "claim": "matching_approval"
+        },
+        {
+          "effect": "Move",
+          "observation": "Absent",
+          "afterFailure": true,
+          "admit": "mutant_publish_after_failure",
+          "match": "observation_matches",
+          "claim": "ordered_prefix"
+        }
+      ],
+      "controls": [
+        {
+          "name": "clean",
+          "count": "4",
+          "exit": 0,
+          "site": null,
+          "row": null,
+          "field": null
+        },
+        {
+          "name": "drop-row-3",
+          "count": "4",
+          "exit": 2,
+          "site": "trace.states row count",
+          "row": null,
+          "field": null
+        },
+        {
+          "name": "valid-short-prefix",
+          "count": "4",
+          "exit": 2,
+          "site": "trace.states row count",
+          "row": null,
+          "field": null
+        },
+        {
+          "name": "extra-row",
+          "count": "4",
+          "exit": 2,
+          "site": "trace.states row count",
+          "row": null,
+          "field": null
+        },
+        {
+          "name": "leading-zero-count",
+          "count": "04",
+          "exit": 2,
+          "site": "invalid expected row count",
+          "row": null,
+          "field": null
+        },
+        {
+          "name": "zero-count",
+          "count": "0",
+          "exit": 2,
+          "site": "invalid expected row count",
+          "row": null,
+          "field": null
+        },
+        {
+          "name": "over-cap-count",
+          "count": "82",
+          "exit": 2,
+          "site": "invalid expected row count",
+          "row": null,
+          "field": null
+        },
+        {
+          "name": "malformed-json",
+          "count": "4",
+          "exit": 2,
+          "site": "malformed-json",
+          "row": null,
+          "field": null
+        },
+        {
+          "name": "duplicate-key",
+          "count": "4",
+          "exit": 2,
+          "site": "duplicate-key",
+          "row": null,
+          "field": null
+        },
+        {
+          "name": "wrong-vars",
+          "count": "4",
+          "exit": 2,
+          "site": "trace.vars",
+          "row": null,
+          "field": null
+        },
+        {
+          "name": "wrong-index",
+          "count": "4",
+          "exit": 2,
+          "site": "row.#meta.index",
+          "row": 2,
+          "field": null
+        },
+        {
+          "name": "noncanonical-bigint",
+          "count": "4",
+          "exit": 2,
+          "site": "requested",
+          "row": 2,
+          "field": null
+        },
+        {
+          "name": "over-cap-bigint",
+          "count": "4",
+          "exit": 2,
+          "site": "requested",
+          "row": 2,
+          "field": null
+        },
+        {
+          "name": "unknown-row-field",
+          "count": "4",
+          "exit": 2,
+          "site": "row",
+          "row": 2,
+          "field": null
+        },
+        {
+          "name": "invalid-operand",
+          "count": "4",
+          "exit": 2,
+          "site": "invalid operation or operands",
+          "row": 2,
+          "field": null
+        },
+        {
+          "name": "init-op",
+          "count": "4",
+          "exit": 1,
+          "site": null,
+          "row": 0,
+          "field": "op"
+        },
+        {
+          "name": "init-reply",
+          "count": "4",
+          "exit": 1,
+          "site": null,
+          "row": 0,
+          "field": "reply"
+        },
+        {
+          "name": "init-input",
+          "count": "4",
+          "exit": 1,
+          "site": null,
+          "row": 0,
+          "field": "input.observed"
+        },
+        {
+          "name": "init-state",
+          "count": "4",
+          "exit": 1,
+          "site": null,
+          "row": 0,
+          "field": "s.origStage"
+        },
+        {
+          "name": "refused-request",
+          "count": "4",
+          "exit": 1,
+          "site": null,
+          "row": 2,
+          "field": "requested"
+        },
+        {
+          "name": "first-of-two",
+          "count": "4",
+          "exit": 1,
+          "site": null,
+          "row": 2,
+          "field": "requested"
+        }
+      ],
+      "byMode": {
+        "none": {
+          "desktopimage": [
+            "desktopimage.six_negative_controls_break_independent_claims",
+            "desktopimage.synthetic_test"
+          ],
+          "replay": [
+            "main.complete_trace_includes_initial_refusal_and_successor",
+            "main.every_coordinate_detects_divergence",
+            "main.strict_itf_rejects_extra_duplicate_missing_and_mistyped_fields"
+          ]
+        },
+        "speed": {
+          "desktopimage": [
+            "desktopimage.six_negative_controls_break_independent_claims",
+            "desktopimage.synthetic_test"
+          ],
+          "replay": [
+            "main.complete_trace_includes_initial_refusal_and_successor",
+            "main.every_coordinate_detects_divergence",
+            "main.strict_itf_rejects_extra_duplicate_missing_and_mistyped_fields"
+          ]
+        }
+      }
+    },
+    "transcripts": {
+      "version": 1,
+      "revision": "1111111111111111111111111111111111111111",
+      "raven": "2222222222222222222222222222222222222222",
+      "model": "specs/desktopimage.qnt",
+      "samples": {
+        "directed": {
+          "originKey": "84096292a781ba86b07bb7f1bb257484709c1e31586885537d949a84a9d51a56",
+          "origin": {
+            "path": "/synthetic-image-review/origins/directed.json",
+            "sha256": "41556fa905039055284a89431f2ffc73f6909eda890fff0023a0176fffc7a6ba"
+          },
+          "launch": {
+            "executable": {
+              "path": "/synthetic-image-review/tools/quint",
+              "sha256": "7c00cf413fdf0a46f0274c19d5093aba810d29aa841bb3718e11066b5b19afd7"
+            },
+            "argv": [
+              "/synthetic-image-review/tools/quint",
+              "test",
+              "specs/desktopimage.qnt"
+            ],
+            "cwd": "/synthetic-image-review/checkout",
+            "environmentSha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+            "timeoutSeconds": 180,
+            "exit": 0,
+            "stdout": {
+              "path": "/synthetic-image-review/logs/directed/stdout",
+              "sha256": "07f6d00cee85edb3fb2137c0d2502e40104e516b1452a24fd9047b448be4f4de",
+              "length": 21
+            },
+            "stderr": {
+              "path": "/synthetic-image-review/logs/directed/stderr",
+              "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+              "length": 0
+            }
+          }
+        },
+        "random": {
+          "originKey": "a441b15fe9a3cf56661190a0b93b9dec7d04127288cc87250967cf3b52894d11",
+          "origin": {
+            "path": "/synthetic-image-review/origins/random.json",
+            "sha256": "41dd847b8fad70f4623804980e672b8f580f45a4a4483d04efe2bfc08ab0d460"
+          },
+          "launch": {
+            "executable": {
+              "path": "/synthetic-image-review/tools/quint",
+              "sha256": "7c00cf413fdf0a46f0274c19d5093aba810d29aa841bb3718e11066b5b19afd7"
+            },
+            "argv": [
+              "/synthetic-image-review/tools/quint",
+              "run",
+              "specs/desktopimage.qnt"
+            ],
+            "cwd": "/synthetic-image-review/checkout",
+            "environmentSha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+            "timeoutSeconds": 180,
+            "exit": 0,
+            "stdout": {
+              "path": "/synthetic-image-review/logs/random/stdout",
+              "sha256": "07f6d00cee85edb3fb2137c0d2502e40104e516b1452a24fd9047b448be4f4de",
+              "length": 21
+            },
+            "stderr": {
+              "path": "/synthetic-image-review/logs/random/stderr",
+              "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+              "length": 0
+            }
+          }
+        }
+      }
+    },
+    "comparisons": {
+      "version": 1,
+      "revision": "1111111111111111111111111111111111111111",
+      "raven": "2222222222222222222222222222222222222222",
+      "historicalAlias": {
+        "path": "/synthetic-image-review/priors/imgalias3.json",
+        "sha256": "a76f463b915d00a32c6476461c9e44f0c62f621cb20ad6de2034873d234dda86"
+      },
+      "grouped": {
+        "path": "/synthetic-image-review/priors/grouped.json",
+        "sha256": "7a27a508a899249226f661d9c36d973ae2465367692484994216edcfe3ade902"
+      },
+      "lowering": {
+        "image-pos1": {
+          "path": "/synthetic-image-review/priors/image-pos1.json",
+          "sha256": "4a3811a3d8007e787b331576ca086263c39d9709642b6b754af6cd64eca4ec3e"
+        },
+        "image-pos2": {
+          "path": "/synthetic-image-review/priors/image-pos2.json",
+          "sha256": "5d28965bbd2efc504ac93014c9846582789def4088cdac666e58883e4f4d25e0"
+        },
+        "image-cmp1": {
+          "path": "/synthetic-image-review/priors/image-cmp1.json",
+          "sha256": "dde6672fd227dc702f88c82bdf62ab87fad90c1897a9d9737022bfe42b7f4acf"
+        },
+        "image-negcmp1": {
+          "path": "/synthetic-image-review/priors/image-negcmp1.json",
+          "sha256": "355e841bd6c768d41b11aef6ca760661eea97969c0a3828daa28eee566dd9a2b"
+        },
+        "img-lowering": {
+          "path": "/synthetic-image-review/priors/img-lowering.json",
+          "sha256": "a6d5df1ffc6605c987ac668145b496c1ff0a4fb8cb8a609c0d0f05980e73123e"
+        },
+        "imgcmp4": {
+          "path": "/synthetic-image-review/priors/imgcmp4.json",
+          "sha256": "1b4cd8d8187fb5a753384cfdc03ad8ae8fc33c2aa56c07f72af8015789fe1f73"
+        },
+        "imgvariant": {
+          "path": "/synthetic-image-review/priors/imgvariant.json",
+          "sha256": "67fb20938eb8bd39688a6823060b8e3a89012b46749eaa2872bdf9bc383dfe4f"
+        }
+      },
+      "originals": {
+        "check": {
+          "originKey": "20f65c28671b40937c5bf23acc7c6f37e5a5ec0622e347b57685725df5ba9e50",
+          "origin": {
+            "path": "/synthetic-image-review/origins/check.json",
+            "sha256": "ecc2bc159f2a494d41f61742a7357b757f2b4521900ab52ba79a4501aa3bd1d2"
+          },
+          "record": {
+            "path": "/synthetic-image-review/priors/check.json",
+            "sha256": "3f92ce4d74c634f12d45bdc59c0c6e4b1b77ad728da5420dac2221a8ba98156b"
+          }
+        },
+        "safe": {
+          "originKey": "8b3369944dd2a3fab39e32d1aeb1f763946a458ae3e6368a46432adc8f3a0860",
+          "origin": {
+            "path": "/synthetic-image-review/origins/safe.json",
+            "sha256": "d70f28b4a99d25897a29435d688041eeb4b76c854f88edf5720c51dfb3352a40"
+          },
+          "record": {
+            "path": "/synthetic-image-review/priors/safe.json",
+            "sha256": "4648f88e08339ff5fe96aab55f35e5984bc9085dae47571be46659f38c188a78"
+          }
+        },
+        "outerFirst": {
+          "originKey": "d429a8b8b813e23faa68a58ba313ca818ffb76ad33d7f5db8d0dc1613090abba",
+          "origin": {
+            "path": "/synthetic-image-review/origins/outerFirst.json",
+            "sha256": "c2e97d670bfd08bf2059b3078e1af477e25b75748f6c9b65a982b8c1f8619c9d"
+          },
+          "record": {
+            "path": "/synthetic-image-review/priors/outerFirst.json",
+            "sha256": "70874a6f9cb96eda9f632ab043764369b831d0179d59cb3d481a46d10fc212d2"
+          }
+        },
+        "skipAppTicket": {
+          "originKey": "3e1e4e96339a28e1b3f76e4cfc1de889c7c820d34f062afdd4b32bfa9df2b0ca",
+          "origin": {
+            "path": "/synthetic-image-review/origins/skipAppTicket.json",
+            "sha256": "c630d7fc53cd922278e821945583bd091c44c675b38156467313d6d91045a778"
+          },
+          "record": {
+            "path": "/synthetic-image-review/priors/skipAppTicket.json",
+            "sha256": "458615afec23e0a8ce1561566b2ac436b49a38618afceb9df5413c9fc08cd5f0"
+          }
+        },
+        "reuseAppAcceptance": {
+          "originKey": "69225665faaf0652a866e5ee893e85bb9671f1eb8342cc8468aa77a8097e5147",
+          "origin": {
+            "path": "/synthetic-image-review/origins/reuseAppAcceptance.json",
+            "sha256": "05bf9c643056c90b10af853ad08294483c54286484a58536b5fccc4fdd2a3661"
+          },
+          "record": {
+            "path": "/synthetic-image-review/priors/reuseAppAcceptance.json",
+            "sha256": "c9826a037771cc026d52e71e89f1c88752c0809c0a0a594c33a516fad956802b"
+          }
+        },
+        "hashBeforeStaple": {
+          "originKey": "f8e84136a1a818590949c7f64c9c64711f80f65e31f65d8c1dde681058187a50",
+          "origin": {
+            "path": "/synthetic-image-review/origins/hashBeforeStaple.json",
+            "sha256": "201c2ac9e0aef2b72c6144e650fafa588c2f6456957101f8161c5f8378298759"
+          },
+          "record": {
+            "path": "/synthetic-image-review/priors/hashBeforeStaple.json",
+            "sha256": "6819e64e1aaccf79f97c0fdff6447fa76909c7db3b749b691e860411bd1f9fd3"
+          }
+        },
+        "acceptForeignManifest": {
+          "originKey": "b70b9756850c9c15ef7b11ce05e687343d1d6d75e84c1e8440f8951b175eea00",
+          "origin": {
+            "path": "/synthetic-image-review/origins/acceptForeignManifest.json",
+            "sha256": "9a9c2e25368f4d6a16882932a02cd4bf02d92429faff1ab2538b4fd4bec59062"
+          },
+          "record": {
+            "path": "/synthetic-image-review/priors/acceptForeignManifest.json",
+            "sha256": "c6e9b3126ab932a7248bfbfc816a37128944737aa97bc50f82804eea1899e37c"
+          }
+        },
+        "publishAfterFailure": {
+          "originKey": "05c1568b6ee907576285e241378edccbecc9714d4366ddf34389599aa20198ea",
+          "origin": {
+            "path": "/synthetic-image-review/origins/publishAfterFailure.json",
+            "sha256": "f81d72c4d61adb42e95b58eb434c433d91bd4101f183e7932e4608dd0f76d345"
+          },
+          "record": {
+            "path": "/synthetic-image-review/priors/publishAfterFailure.json",
+            "sha256": "8739d8908262597605fc0b5c5cf4dbfd0bb540d01297fdda1509dd2cbd44f5a5"
+          }
+        }
+      }
+    }
+  }
+}
