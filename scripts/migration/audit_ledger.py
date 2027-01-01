@@ -1246,7 +1246,7 @@ WITNESSES = {
         'select listed cursor and build exclusive page'),
     'cursor-serve': LineWitness('odin/webcli/webcli_darwin.odin', 173, 187, '6bae7dff183bda88',
         'serve refuses the cursor option'),
-    'cursor-entry': LineWitness('odin/webcli/webcli_darwin.odin', 703, 711, '1fe7540b8f2401cd',
+    'cursor-entry': LineWitness('odin/webcli/webcli_darwin.odin', 712, 724, 'b122d72e19332a9c',
         'serve client and ordinary serve report cursor usage before execution'),
     'cursor-page': LineWitness('tests/definition_cli/check.py', 180, 181, '3da5673cd74a1707',
         'next page and empty oldest page'),

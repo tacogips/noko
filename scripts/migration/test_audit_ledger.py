@@ -580,8 +580,15 @@ class AuditControls(unittest.TestCase):
             (' || (len(arg) >= 18 && arg[:18] == "--before-snapshot=")', "", "serve refuses the cursor option"),
             ('if message != "" {return report(message, 2)}', 'if message != "" {return report(message, 1)}',
              "serve client and ordinary serve report cursor usage before execution"),
-            ("if client_before_snapshot(tail) {return report(BEFORE_SNAPSHOT_ERROR, 2)}",
-             "if false {return report(BEFORE_SNAPSHOT_ERROR, 2)}",
+            ("if client_before_snapshot(tail) {return report(BEFORE_SNAPSHOT_ERROR, 2)}\n"
+             "\t\treturn client_main(tail[1:])",
+             "if false {return report(BEFORE_SNAPSHOT_ERROR, 2)}\n"
+             "\t\treturn client_main(tail[1:])",
+             "serve client and ordinary serve report cursor usage before execution"),
+            ("if client_before_snapshot(tail) {return report(BEFORE_SNAPSHOT_ERROR, 2)}\n"
+             "\t\treturn account_main(tail[1:])",
+             "if false {return report(BEFORE_SNAPSHOT_ERROR, 2)}\n"
+             "\t\treturn account_main(tail[1:])",
              "serve client and ordinary serve report cursor usage before execution"),
         ):
             with self.subTest(changed=old):
@@ -618,7 +625,7 @@ class AuditControls(unittest.TestCase):
         self.assertEqual(cursor["handlers"][-2:], [
             "serve refuses the cursor option at odin/webcli/webcli_darwin.odin:173–187 #6bae7dff183bda88",
             "serve client and ordinary serve report cursor usage before execution at "
-            "odin/webcli/webcli_darwin.odin:703–711 #1fe7540b8f2401cd",
+            "odin/webcli/webcli_darwin.odin:712–724 #b122d72e19332a9c",
         ])
         for key in ("cursor-serve", "cursor-entry"):
             witness = self.report["witnesses"][key]
