@@ -574,6 +574,11 @@ class OfflineSourceReaderTests(OfflineSourceFixture):
             self.observe()
 
     def test_export_version_snapshot_and_release_mode(self):
+        self.assertEqual(self.observe().tree, self.tree)
+        stale = replace(self.review, soko_revision=b"2596ef557673c1391ce557dfe8f5ee01d1c991be")
+        with self.assertRaisesRegex(reader.ReaderError, r"^reviewed Soko revision$"):
+            self.observe(review=stale)
+
         version = self.source / "VERSION"
         write(version, b"2.4.7\n", 0o644)
         with self.assertRaisesRegex(reader.ReaderError, "export VERSION"):

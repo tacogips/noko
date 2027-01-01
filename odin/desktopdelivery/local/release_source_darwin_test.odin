@@ -367,6 +367,10 @@ release_source_reads_held_darwin_snapshot :: proc(t: ^testing.T) {
 	stage_names := STAGE_NAMES
 	testing.expect_value(t, exact_names(f.build_fd, build_names[:]), dd.Error.None)
 	testing.expect_value(t, exact_names(f.stage_fd, stage_names[:]), dd.Error.None)
+
+	stale := f.expected
+	stale.soko_revision = "2596ef557673c1391ce557dfe8f5ee01d1c991be"
+	release_expect_denial(t, &f, stale, .Authority)
 }
 
 @(test)

@@ -186,6 +186,14 @@ approval_records_request_bounds_roles_tree_and_fixture :: proc(t: ^testing.T) {
 	for &byte in buf[role_at+1:role_at+5] do byte = 255
 	_, err = approval_decode(Approval_Request, buf[:len(approval_vector_request)])
 	testing.expect_value(t, err, .Record)
+
+	// Restore the positive vector and replace only its fixed-width Soko revision.
+	copy(buf[:], transmute([]u8)string(approval_vector_request))
+	soko := buf[468:508]
+	if !testing.expect_value(t, string(soko), r.soko_revision) do return
+	copy(soko, "2596ef557673c1391ce557dfe8f5ee01d1c991be")
+	_, err = approval_decode(Approval_Request, buf[:len(approval_vector_request)])
+	testing.expect_value(t, err, .Record)
 }
 
 @(test)

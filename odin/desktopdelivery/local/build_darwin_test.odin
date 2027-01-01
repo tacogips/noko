@@ -157,6 +157,9 @@ exit 19
 	   !testing.expect_value(t, toolchain_error, dd.Error.None) {return}
 	inputs.source_digest, inputs.toolchain_digest = source_pin, toolchain_pin
 	if !testing.expect_value(t, workspace_build_inputs(&workspace, inputs), dd.Error.None) do return
+	stale_inputs := inputs
+	copy(stale_inputs.soko_revision[:], "2596ef557673c1391ce557dfe8f5ee01d1c991be")
+	if !testing.expect_value(t, workspace_build_inputs(&workspace, stale_inputs), dd.Error.Authority) do return
 	request := dd.Build_Request{version = "1.2.3", build_number = 1}
 	grant := Compiler_Test_Grant{root = ids[0], request = {verb = .Build, build_request = request}}
 	// lifetime: build consumes the borrowed grant synchronously before it goes out of scope.
