@@ -97,8 +97,8 @@ named_begin :: proc(ctx: rawptr, out: ^runhost.Catalog_Selected) -> runhost.Cata
 	}
 }
 
-// Everything that can refuse happens before a number is taken. The selection
-// is released before the number is reserved, so no catalog lock is held.
+// Selection and grant preflight can refuse before a number is taken. Release
+// the selection before reservation. Admission can still fail after reservation.
 named_run_main :: proc(o: ^directrun.Run_Options, tail: []string, completed: ^bool = nil) -> int {
 	name := o.positional[0]
 	variables, variables_err := new(Direct_Variables)
@@ -240,6 +240,11 @@ named_run_main :: proc(o: ^directrun.Run_Options, tail: []string, completed: ^bo
 		default_say(RUN_PREFIX, "workflow \"", name,
 		            "\" starts agents; allow it with: --authorize-launch --claude PATH --workdir DIR --home DIR")
 		return 1
+	}
+	if selected == nil {
+		preview, parsed := named_request(home, "1", token, tail)
+		if !parsed {return named_failure(2, "invalid arguments")}
+		if !runhost.catalog_grant_preflight(preview) {return named_failure(1, "denied")}
 	}
 
 	catalog_run_pause(CATALOG_RUN_NAMED_PREFLIGHT)

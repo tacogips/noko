@@ -11,7 +11,7 @@ output, modes and paths are literals from the design. The first failure prints
 "FAIL case X: ...".
 """
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 import fcntl
 import hashlib
 import json
@@ -30,7 +30,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests"))
-from package_store.cli import compact, literal, several  # noqa: E402
+from package_store.cli import AGENT as PACKAGE_AGENT, compact, literal, package, several  # noqa: E402
 NOKO = sys.argv[1]
 DRIVER = sys.argv[2]
 SCRATCH = Path(sys.argv[3]).resolve()
@@ -730,6 +730,111 @@ def model_line(number, model):
     return f"noko: run {number} uses model {model}; resume it with the same grant and --model\n".encode()
 
 
+def check_grant_refusals(box, ident, agent):
+    root = box.home / RUNS
+    listing, numbers = box.listing(), box.runs()
+    root_present = os.path.lexists(root)
+    before = tree(root, metadata=root_present)
+    check(listing == [] and numbers == [] and agent.starts() == [], box.base, listing, numbers)
+    missing = box.base / "missing-work"
+    for workdir, code, stderr in (
+            ("relative", 2, b"noko: run: invalid arguments\n"),
+            (str(missing), 1, b"noko: run: denied\n")):
+        grant = agent.grant.copy()
+        grant[grant.index("--workdir") + 1] = workdir
+        box.exits(code, stderr, "run", ident, *grant)
+        check(agent.starts() == [] and not os.path.lexists(missing), box.base, workdir)
+        check(box.listing() == listing and box.runs() == numbers, "refusal reserved a number", box.base, workdir)
+        check(os.path.lexists(root) == root_present and tree(root, metadata=root_present) == before,
+              "refusal changed the runs tree", box.base, workdir)
+
+
+def check_first_granted_run(box, ident, agent, result):
+    view = json.loads(result.stdout)
+    check(view["id"] == "1" and view["terminal"]["cause"] == "succeeded", view)
+    check(len(agent.starts()) == 1, "expected one fixture launch", box.base)
+    check(box.runs() == ["1"] and journal(box, 1).is_file(), box.runs(), result)
+    check(box.listing() == [row(1, ident, "completed")], box.base, result)
+    return view
+
+
+def package_grant_preflight():
+    box = Box("n-package")
+    ident = PACKAGE_AGENT["id"]
+    source = box.base / ident
+    package(source, ident, PACKAGE_AGENT)
+    private(box.home / ".noko")
+    private(box.home / APP)
+    box.ok("package", "install", str(source))
+    box.ok("package", "sync", "--scope", "project")
+    agent = Agent(box)
+
+    db_path = box.home / ".noko/noko.db"
+    with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as db:
+        installed = db.execute(
+            "SELECT w.store_scope, w.store_root, w.package_name, w.package_version, w.relative_path, "
+            "s.lock_digest, w.content_digest, s.generation, w.active "
+            "FROM package_workflows AS w JOIN package_sync_state AS s USING (store_scope, store_root) "
+            "WHERE w.workflow_id=?", (ident,)).fetchall()
+    check(len(installed) == 1, installed)
+    scope, root, name, version, path, lock_digest, digest, generation, active = installed[0]
+    check((scope, root, name, version, active) ==
+          ("project", str(box.cwd / ".noko/packages"), ident, "1.0.0", 1), installed)
+    check(digest == hashlib.sha256(compact(PACKAGE_AGENT).encode()).hexdigest(), installed)
+    # A package snapshot binds the installed source and lockfile to this scope and generation.
+    authority = hashlib.sha256(b"noko-package-workflow-authority-v1\x00")
+    for part in (scope, root, name, version, path, lock_digest, digest):
+        encoded = part.encode()
+        authority.update(len(encoded).to_bytes(8, "big"))
+        authority.update(encoded)
+    snapshot = f"{authority.hexdigest()[:32]}/{ident}/{generation}"
+
+    check_grant_refusals(box, ident, agent)
+    result = box.run("run", ident, *agent.grant)
+    check(result.returncode == 0 and result.stderr == box.started(1, ident, generation) + model_line(1, MODEL), result)
+    view = check_first_granted_run(box, ident, agent, result)
+    check(view["snapshot"] == snapshot and view["definition"] == digest and view["planRevision"] == digest, view)
+    argv = agent.starts()[0]["argv"]
+    check(argv[argv.index("--model") + 1] == MODEL, argv)
+
+
+def late_grant_denial():
+    box = Box("n-late-grant")
+    box.register(AGENT)
+    ident = AGENT["id"]
+    agent = Agent(box)
+    workdir = Path(agent.grant[agent.grant.index("--workdir") + 1])
+    moved = box.base / "moved-work"
+    child = box.spawn(["run", ident, *agent.grant], binary=DRIVER, RH_PAUSE_POINT="named_preflight_selected")
+    try:
+        wait_stopped(child)
+        check(box.runs() == [] and box.listing() == [] and agent.starts() == [], "preflight reserved a number")
+        check(not os.path.lexists(box.home / RUNS), "preflight created the runs root")
+        workdir.rename(moved)
+        child.send_signal(signal.SIGCONT)
+        out, err = child.communicate(timeout=TIMEOUT)
+        check(child.returncode == 1 and out == b"", child.returncode, out, err)
+        check(err == box.started(1, ident) + model_line(1, MODEL) + b"noko: workflow run: denied\n"
+              + b"noko: run 1 was not recorded; no step was started\n", err)
+        check(agent.starts() == [], "late denial launched the agent")
+        check(box.runs() == ["1"] and not journal(box, 1).exists(), box.runs())
+        listed = box.listing()
+        check(listed == [row(1, None, "not_recorded")], listed)
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+        child.stdout.close()
+        child.stderr.close()
+        if moved.exists():
+            moved.rename(workdir)
+
+    result = box.run_named(2, ident, *agent.grant)
+    check(json.loads(result.stdout)["terminal"]["cause"] == "succeeded", result)
+    check(len(agent.starts()) == 1 and box.runs() == ["1", "2"] and journal(box, 2).is_file(), result)
+    check(box.listing() == [row(2, ident, "completed"), row(1, None, "not_recorded")], result)
+
+
 def case_n():
     """Agents need a grant; the configured or typed model is named once."""
     box = Box("n")
@@ -738,9 +843,11 @@ def case_n():
                  b"--authorize-launch --claude PATH --workdir DIR --home DIR\n", "run", "ask")
     check(box.runs() == [], "a refusal took a number", box.runs())
     agent = Agent(box)
+    check_grant_refusals(box, "ask", agent)
 
     r = box.run("run", "ask", *agent.grant)
     check(r.returncode == 0 and r.stderr == box.started(1, "ask") + model_line(1, MODEL), r)
+    check_first_granted_run(box, "ask", agent, r)
     started = agent.starts()
     check(len(started) == 1 and started[0]["prompt"] == "ASK:q", started)
     argv = started[0]["argv"]
@@ -761,6 +868,10 @@ def case_n():
     box.register()
     r = box.run("run", "daily")
     check(r.returncode == 0 and b"uses model" not in r.stderr, r)
+    package_grant_preflight()
+    print("ok case N ordinary user and package grant preflight", flush=True)
+    late_grant_denial()
+    print("ok case N driver late grant denial", flush=True)
 
 
 def case_o():
