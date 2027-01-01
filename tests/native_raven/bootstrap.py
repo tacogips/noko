@@ -23,6 +23,13 @@ ALIASES = ("raven-ir", "raven-lean", "raven-quint")
 IR_PACKAGE = "examples/gate_controller"
 IR_SUMMARY = ("ok examples/gate_controller: package gate_controller, "
               "2 enums, 1 structs, 3 consts, 11 procs, 3 obligations\n")
+INBOX_PACKAGE = "odin/cmd/noko"
+LIBRARY_OWNERS = {
+    "odin/cmd/noko": "verify:inboxproof",
+    "odin/httpgrant": "verify:http-models",
+    "tests/usage_route/replay": "test:usage-route",
+}
+AUTOMATIC_LIBRARY_REASON = "imports quint-odin but is no program; raven verify runs no odin test"
 
 sys.path.insert(0, str(ROOT / "scripts"))
 import check_modes
@@ -918,6 +925,22 @@ assert not (blocked / '.raven').is_symlink()
         ):
             self.assertIn(f"unresolved   {finding}", listed.stdout.splitlines())
 
+    def test_noko_automatic_library_routes_are_literal(self):
+        with self.temporary_migration_path():
+            import formal_group
+            from formal_gates import DIRECT_ROUTES, LIBRARY_REASON, LIBRARY_ROUTES, RUNTIME_REPLAYS
+
+            self.assertEqual(LIBRARY_ROUTES, LIBRARY_OWNERS)
+            self.assertEqual(LIBRARY_REASON, AUTOMATIC_LIBRARY_REASON)
+            self.assertNotIn(INBOX_PACKAGE, DIRECT_ROUTES)
+            self.assertNotIn(INBOX_PACKAGE, RUNTIME_REPLAYS)
+            config = formal_group.config_at(ROOT, True)
+            self.assertNotIn(INBOX_PACKAGE, config.get("skip", {}))
+            self.assertNotIn(INBOX_PACKAGE, config.get("replays", {}))
+            traces = config.get("traces", {})
+            self.assertNotIn(INBOX_PACKAGE, traces)
+            self.assertNotIn(INBOX_PACKAGE, traces.values())
+
     def test_noko_configured_inventory_covers_the_repository(self):
         # A list is routing evidence, never a proof verdict. Exercise the
         # real manifest alongside the unconfigured negative control above.
@@ -935,6 +958,10 @@ assert not (blocked / '.raven').is_symlink()
             self.assertTrue(plan.native)
             self.assertEqual(set(plan.skipped), DIRECT_ROUTES.keys() | LIBRARY_ROUTES.keys())
             self.assertEqual(set(config["skip"]), DIRECT_ROUTES.keys())
+            self.assertEqual({path: plan.skipped.get(path) for path in LIBRARY_OWNERS},
+                             dict.fromkeys(LIBRARY_OWNERS, AUTOMATIC_LIBRARY_REASON))
+            self.assertEqual([part.label for part in plan.parts.values()
+                              if part.path == INBOX_PACKAGE and part.kind in {"build", "replay"}], [])
             sources = self.command("git", "ls-files", "-z", "*.lean", "*.qnt", cwd=ROOT, env=env)
             tracked = set(sources.stdout.rstrip("\0").split("\0"))
             found = {part.path for part in plan.parts.values() if part.kind in {"proof", "definitions", "model"}}
