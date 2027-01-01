@@ -149,3 +149,27 @@ This covers only the observed field and wire examples. All outstanding
 joins, model verdicts, typed replay, full web and installed acceptance
 obligations in [the design](fetch-destination.md#acceptance-remains-open)
 remain open.
+
+## Four observations from one request on 2027-01-01
+
+At `6e9eb40eb` a [wire comparison](head-wire.md) passed eleven probes
+including the first delimiter, a missing delimiter, surplus bytes,
+conflicting framing and a field overflow. Ten heads reached the real
+parser. Eight supplied the very same ordered fields to the four
+observers. Three probes made no observation calls. Peer and port were
+test inputs. The comparison established no peer identity.
+
+The incomplete enum literals in the first attempt failed compilation
+(`bcheck92a.log`). The corrected package passed 32 tests. The first
+attempt to select the tests individually then exited 127 because
+`odin test` had removed its executable. With a retained executable both
+named tests passed together and separately, one test per selection
+(`bcheck92b.log`, `bcheck92c.log`). Both sanitizer runs passed all
+32 tests (`bwasan93a.log`, `bwtsan93a.log`). All eight isolated edits
+failed at the predicted first probe and field (`bm93a.log`).
+Test source closures matched across modes. The production and external
+observer sources were unchanged. See `bhcheck93.log`, `safety93b.log`,
+`modes93b.log` and `bval93.log`.
+
+This leaves the accepted design's interpretation limits intact. No
+new model verdict, ceremony, full head, dispatch or acceptance follows.
