@@ -1359,3 +1359,23 @@ Local receipts include `lw105b`, `lvm106s`, `lvm106x`, `iwvt107p`
 `mv107r`, `ivwv108`, `safetywv108` and `modeswv108`. Scalar source
 correspondence, the wire parser, GraphQL validation, later composition
 and final acceptance remain separate.
+
+## Prepared output in the native launcher
+
+The reviewed launcher at `e81a6305f` resolved the physical output supplied
+by Raven. It ran the ordinary, unfiltered `verify:completion-productivity`
+task with the two prepared binaries from `cde6007dd`. Only launcher code,
+its controls and the design had changed. The binaries matched the saved
+SHA-256 values. All 32 steps including the Gmail actions ended with zero.
+The private receipt recorded matching entry and exit revisions, tool and
+input identities and terminal exit zero. Its SHA-256 was
+`7d0db7296b6b04bdfa2ffb2cfc393f6e7b231a6e2bc8be9e239855f406aad7ce`.
+
+The first 69 controls passed before the mode checker found an obsolete
+path literal in the mismatch test. The corrected launcher group passed
+all 35 controls and the mode check. After integration at `83ceba266`,
+the four files matched the reviewed contents and modes. Safety and
+check modes passed. Local logs include `lpctrl107`, `lpctrl107b`,
+`lpprod108`, `lpevid109b`, `ilpcheck109`, `safetylp109` and `modeslp109`.
+The earlier direct script receipt remains separate. The other launcher
+tasks, the complete suite and any installed or live claim remain open.
