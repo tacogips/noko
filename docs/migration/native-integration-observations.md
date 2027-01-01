@@ -1561,3 +1561,37 @@ with test suffixes and no Noko test sources. The inspected source
 checks, test tags, safety (4,053 files) and check modes passed in
 `gscan137` and `gsafe137`. Full desktop source custody, distribution
 and integration remain open.
+
+## Workflow replies, transfers and the migration ledger
+
+At `49c9831b7` the allocator probe reproduced incomplete success replies.
+The same probe on the repair returned an empty reply on all 14 allocation
+failures. A failed reply or closed stdout leaves an already committed
+mutation in place. Import and export now check cleanup results before
+claiming success. Local logs include `wmred138b`, `wmre140`, `wmcmd140b`,
+`wtgate138` and `wtop140`. All 12 selected command tests and the directory
+walk case passed, along with 164 catalog tests in `wcat140b`. The first
+package visibility run used a symlinked source path. The no-follow check
+refused it. Using the physical Raven directory and the same executable,
+`wmpkg140b` passed the remaining visibility and flag checks.
+
+An additional command wrapper at `a2c15f8e3` hid 50 catalog and 13 local
+package inputs and the selector for `cli:workflow package`. Moving the
+parser back to the command entry restored all 996 inputs and the original
+candidate. Only the input digest changed. The independent projection and
+the audit at `d04e7a5cc` agree on every row. All 31 ledger tests passed,
+all 2,315 records retain their prior open status, and the safety check
+found no issues in 4,053 files. See `wlproj140b`, `wlcheck140`,
+`wlconfirm140` and `wsafe140`.
+
+The two existing model simulations each used 1,000 samples, 12 steps
+and seed 12345. The 12 witnesses replayed against the consumers and the
+eight designated mutations diverged. Both Lean proofs and the axiom
+checks for 11 theorems passed. Logs `wfm140`, `wtm140`, `wfl140` and
+`wtl140` record the keys and original transcripts. The separate
+workflowcli safe search in `wfv140` reached 180 seconds and process
+cleanup raised a permission error. It has no verdict. Preserve the
+interrupted receipt and do not repeat that search at the same limit.
+Transfer verification remains separate. The converter dependency check
+in `wconv140` still reaches the GraphQL vendor through the Wrike reader.
+No exception was added. Full integration and release remain open.
