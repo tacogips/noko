@@ -2211,8 +2211,46 @@ private theorem wrJTrailingCommaWire :
   wrJWireRefusal (literal "{\"id\":\"A\",}") _ .key 10 65536 rfl (by decide) rfl rfl
     wrJTrailingCommaStart wrJTrailingCommaWireWalk
 
+private theorem wrJTrailingCommaCoreSymbolic (q : Nat) :
+    coreValue (q + 4) 0
+      (tokenLook ⟨.openBrace, [123], 0⟩ ((literal "{\"id\":\"A\",}").drop 1)) =
+      .refuse .close 10 := by
+  let b := literal "{\"id\":\"A\",}"
+  let at1 := tokenLook ⟨.str, [34, 105, 100, 34], 1⟩ (b.drop 5)
+  let at5 := tokenLook ⟨.colon, [58], 5⟩ (b.drop 6)
+  let at6 := tokenLook ⟨.str, [34, 65, 34], 6⟩ (b.drop 9)
+  let at9 := tokenLook ⟨.comma, [44], 9⟩ (b.drop 10)
+  let at10 := tokenLook ⟨.closeBrace, [125], 10⟩ (b.drop 11)
+  let key : Bytes := [105, 100]
+  let entries : List (Bytes × J) := [(key, .str [65])]
+  have afterKey : at1.after = ⟨5, b.drop 5⟩ := rfl
+  have afterColon : at5.after = ⟨6, b.drop 6⟩ := rfl
+  have afterComma : at9.after = ⟨10, b.drop 10⟩ := rfl
+  have atomCursor : (⟨6 + ([34, 65, 34] : Bytes).length, b.drop 9⟩ : C) = ⟨9, b.drop 9⟩ := rfl
+  have closeStart : at10.token.start = 10 := rfl
+  have colon := (congrArg next afterKey).trans wrJTrailingCommaStep5
+  have first := (congrArg next afterColon).trans wrJTrailingCommaStep6
+  have comma := (congrArg next atomCursor).trans wrJTrailingCommaStep9
+  have following := (congrArg next afterComma).trans wrJTrailingCommaStep10
+  have decoded : coreRead at1.token.raw = some key := rfl
+  have child : coreValue (q + 2) 1 at6 = .success (.str [65], ⟨1, 1, []⟩, at9) :=
+    (stringPasses (q + 1) 1 1 6 [34, 65, 34] [65] (b.drop 9) at9
+      (by decide) rfl rfl comma).2
+  have fresh : key ∉ ([] : List (Bytes × J)).map Prod.fst := by decide
+  have members := coreMoreMembers (q + 2) 1 [] entries false true at1 at5 at6 at9 at10 at10
+    key (.str [65]) ⟨1, 1, []⟩ 1 [] rfl decoded colon rfl first child rfl fresh following rfl
+  have badClose : coreClose at10 true = .refuse .close at10.token.start := by
+    unfold coreClose
+    exact ite_eq_left rfl
+  have refused := coreObjectCloseRefuses (q + 3) 0 0 (b.drop 1) at1 at10
+    entries 1 [⟨1, key, 1⟩] true (by decide) wrJTrailingCommaStep1 members badClose
+  rw [closeStart] at refused
+  exact refused
+
 private theorem wrJTrailingCommaCoreWalk :
-    coreValue ((literal "{\"id\":\"A\",}").length + 1) 0 (tokenLook ⟨.openBrace, [123], 0⟩ ((literal "{\"id\":\"A\",}").drop 1)) = .refuse .close 10 := rfl
+    coreValue ((literal "{\"id\":\"A\",}").length + 1) 0 (tokenLook ⟨.openBrace, [123], 0⟩ ((literal "{\"id\":\"A\",}").drop 1)) = .refuse .close 10 := by
+  rewrite [wrJTrailingCommaFuel]
+  exact wrJTrailingCommaCoreSymbolic 8
 
 private theorem wrJTrailingCommaCore :
     parseCore (literal "{\"id\":\"A\",}") = .refuse .close 10 :=
