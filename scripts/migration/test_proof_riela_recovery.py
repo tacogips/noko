@@ -10,6 +10,8 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -21,6 +23,16 @@ ROOT = Path(__file__).resolve().parents[2]
 _spec = importlib.util.spec_from_file_location('riela_recovery_coordinator', ROOT / 'scripts/migration/run_workflow.py')
 coordinator = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(coordinator)
+
+ODIN_ARGS: tuple[str, ...] = (
+    'test',
+    'odin/flowapi',
+    '-vet',
+    '-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true',
+    '-custom-attribute:raven_checked,raven_wrap',
+    '-out:.raven/noko-flowapi-native',
+)
+ODIN_MARKER = 'flowapi fixture odin: exact argument vector'
 
 WORKER = r'''import hashlib, json, os, sys
 from pathlib import Path
@@ -119,7 +131,7 @@ if scenario == 'audit-fail' and count == 0:
 class RielaRecoveryTest(unittest.TestCase):
     setUp = proof_real.RealProofVerifierTest.setUp
 
-    def prepare(self, workflow, scenario):
+    def prepare(self, workflow: str, scenario: str) -> str:
         package = workflow.removeprefix('noko-')
         work = self.work
         bundle = work / '.riela/workflows' / workflow
@@ -135,9 +147,6 @@ class RielaRecoveryTest(unittest.TestCase):
         if package == 'flowapi':
             (work / 'odin/flowapi').mkdir(parents=True)
             (work / 'odin/flowapi/check.py').write_text(CHECK)
-            shim = work / 'bin/odin'
-            shim.write_text('#!/bin/sh\nexit 0\n')
-            shim.chmod(0o755)
         env = dict(self.env)
         env.pop('RIELA_WORKFLOW_EXECUTION_ID')
         real = Path.home()
@@ -152,8 +161,131 @@ class RielaRecoveryTest(unittest.TestCase):
         env.update(HOME=str(base), XDG_CONFIG_HOME=str(base / 'config'),
                    XDG_DATA_HOME=str(base / 'data'), XDG_CACHE_HOME=str(base / 'cache'),
                    TMPDIR=str(base), TMP=str(base), TEMP=str(base), MISE_JOBS='1')
+        if package == 'flowapi':
+            self._prepare_odin(env)
         self.env = env
         return package
+
+    def _prepare_odin(self, env: dict[str, str]) -> None:
+        shim = self.work / 'bin/odin'
+        with shim.open('x') as out:
+            print('#!/bin/sh', file=out)
+            print(f'[ "$#" -eq {len(ODIN_ARGS)} ] || exit 1', file=out)
+            for index, arg in enumerate(ODIN_ARGS, 1):
+                print(f'[ "${index}" = {shlex.quote(arg)} ] || exit 1', file=out)
+            print(f"printf '%s\\n' {shlex.quote(ODIN_MARKER)}", file=out)
+            os.fchmod(out.fileno(), 0o755)
+            self._odin_stat = os.fstat(out.fileno())
+
+        # A checkout physically below the project inherits its mise tools.
+        # Direct mise exec can select its Odin even when shell lookup finds ours.
+        excluded = env.get('MISE_DISABLE_TOOLS', '')
+        if 'odin' not in excluded.split(','):
+            env['MISE_DISABLE_TOOLS'] = excluded + ',odin' if excluded else 'odin'
+        bin_dir = str(shim.parent)
+        if env['PATH'].split(os.pathsep, 1)[0] != bin_dir:
+            env['PATH'] = bin_dir + os.pathsep + env['PATH']
+
+        decoy = self.work / 'odin-decoy/odin'
+        decoy.parent.mkdir()
+        decoy.write_text('#!/bin/sh\nexit 1\n')
+        decoy.chmod(0o755)
+        decoy_env = dict(env, PATH=str(decoy.parent) + os.pathsep + env['PATH'])
+        mismatch = f'private Odin lookup mismatch: selected {str(decoy)!r}, expected {str(shim)!r}'
+        with self.assertRaisesRegex(AssertionError, r'\A' + re.escape(mismatch) + r'\n'):
+            self._assert_odin_resolution(decoy_env)
+        self._assert_odin_resolution(env)
+
+        # Exercise the actual launch form before starting the recovery workflow.
+        for argv, status, output in (
+            (['mise', 'exec', '--', 'odin', *ODIN_ARGS], 0, ODIN_MARKER + '\n'),
+            ([str(shim), *ODIN_ARGS[:-1], ODIN_ARGS[-1] + '.wrong'], 1, ''),
+        ):
+            result = subprocess.run(argv, cwd=self.work, env=env, text=True, capture_output=True,
+                                    stdin=subprocess.DEVNULL, timeout=30)
+            diagnostics = f'{argv!r}: status={result.returncode}, stdout={result.stdout!r}, stderr={result.stderr!r}'
+            self.assertEqual(result.returncode, status, diagnostics)
+            self.assertEqual(result.stdout, output, diagnostics)
+            self.assertNotIn(ODIN_MARKER, result.stderr, diagnostics)
+
+    def _assert_odin_resolution(self, env: dict[str, str]) -> None:
+        result = subprocess.run(['mise', 'exec', '--', 'sh', '-c', 'command -v odin'],
+                                cwd=self.work, env=env, text=True, capture_output=True,
+                                stdin=subprocess.DEVNULL, timeout=30)
+        diagnostics = f'lookup status={result.returncode}, stdout={result.stdout!r}, stderr={result.stderr!r}'
+        self.assertEqual(result.returncode, 0, diagnostics)
+        lines = result.stdout.splitlines()
+        self.assertEqual(len(lines), 1, diagnostics)
+        selected = Path(lines[0])
+        self.assertTrue(selected.is_absolute(), diagnostics)
+        shim = self.work / 'bin/odin'
+        self.assertFalse(shim.is_symlink(), diagnostics)
+        self.assertTrue(shim.is_file() and os.access(shim, os.X_OK), diagnostics)
+        self.assertTrue(os.path.samestat(shim.stat(), self._odin_stat), diagnostics)
+        try:
+            resolved = selected.resolve(strict=True)
+        except (OSError, RuntimeError) as error:
+            self.fail(f'{diagnostics}\n{error}')
+        if resolved != shim:
+            self.fail(f'private Odin lookup mismatch: selected {lines[0]!r}, expected {str(shim)!r}\n{diagnostics}')
+
+    def _assert_odin_calls(self, scenario: str) -> None:
+        expected = {'unsealed-repair': (3,), 'recheck-fail': (0, 1), 'audit-fail': (1, 1)}[scenario]
+        sessions = self.sessions()
+        self.assertEqual(len(sessions), len(expected))
+        calls = dict.fromkeys(sessions, 0)
+        package_failures = dict.fromkeys(sessions, 0)
+        audit_failures = dict.fromkeys(sessions, 0)
+        verify_ids = set()
+        odin_command = '$ mise exec -- odin ' + ' '.join(ODIN_ARGS)
+        python_command = '$ mise exec -- python -B odin/flowapi/check.py'
+        audit_argv = ['mise', 'exec', '--', 'sh', 'scripts/verify-design.sh', 'flowapi', 'recheck']
+        audit_command = '$ ' + ' '.join(audit_argv)
+        for path in (self.work / '.raven').glob('noko-flowapi-verify-*.log'):
+            match = re.fullmatch(r'noko-flowapi-verify-(.+)-([0-9a-f]{32})\.log', path.name)
+            self.assertIsNotNone(match, str(path))
+            session, verify_id = match.groups()
+            self.assertIn(session, calls, str(path))
+            self.assertNotIn(verify_id, verify_ids, str(path))
+            verify_ids.add(verify_id)
+            calls[session] += 1
+
+            log = path.read_text()
+            lines = log.splitlines()
+            diagnostics = f'{path}\n{log}'
+            commands = [i for i, line in enumerate(lines) if line.startswith('$ mise ')]
+            self.assertIn(len(commands), (2, 3), diagnostics)
+            odin, python = commands[:2]
+            self.assertEqual(odin, 0, diagnostics)
+            self.assertEqual(lines[odin], odin_command, diagnostics)
+            self.assertEqual(lines[python], python_command, diagnostics)
+            self.assertEqual(lines[python - 1], 'exit 0', diagnostics)
+            self.assertEqual(lines.count(ODIN_MARKER), 1, diagnostics)
+            self.assertIn(ODIN_MARKER, lines[odin + 1:python - 1], diagnostics)
+
+            if len(commands) == 2:
+                self.assertEqual(lines[-1], 'exit 1', diagnostics)
+                package_failures[session] += 1
+                continue
+            audit = commands[2]
+            self.assertEqual(lines[audit], audit_command, diagnostics)
+            self.assertEqual(lines[audit - 1], 'exit 0', diagnostics)
+            if lines[-1] != 'exit 0':
+                marker = json.loads(lines[-1])
+                status = marker['exitCode']
+                self.assertIs(type(status), int, diagnostics)
+                self.assertNotEqual(status, 0, diagnostics)
+                self.assertEqual(lines[-2], f'exit {status}', diagnostics)
+                self.assertEqual(marker, dict(package='flowapi', workflowExecutionId=session,
+                                              gate='verify', command=audit_argv, exitCode=status), diagnostics)
+                audit_failures[session] += 1
+
+        self.assertEqual(tuple(calls.values()), expected)
+        self.assertEqual(tuple(package_failures.values()), (1,) if scenario == 'unsealed-repair' else (0, 0))
+        self.assertEqual(tuple(audit_failures.values()), {
+            'unsealed-repair': (0,), 'recheck-fail': (0, 0), 'audit-fail': (1, 0),
+        }[scenario])
+        self.assertEqual((self.work / 'checks.txt').read_text(), 'x' * sum(calls.values()))
 
     def coordinate(self, workflow):
         result = subprocess.run([sys.executable, '-B', 'scripts/migration/run_workflow.py', workflow],
@@ -218,6 +350,7 @@ class RielaRecoveryTest(unittest.TestCase):
     def test_real_branched_trace_matches_the_acceptance_model(self):
         self.prepare('noko-flowapi', 'unsealed-repair')
         self.accepted('noko-flowapi')
+        self._assert_odin_calls('unsealed-repair')
         self.assert_real_trace('noko-flowapi', ['proof-recheck', 'verify', 'accepted'])
 
     def test_worker_nodes_still_receive_json_on_stdin(self):
@@ -280,6 +413,7 @@ class RielaRecoveryTest(unittest.TestCase):
     def test_flowapi_unsealed_repair_package_failure_and_rejected_review_retries(self):
         package = self.prepare('noko-flowapi', 'unsealed-repair')
         self.accepted('noko-flowapi')
+        self._assert_odin_calls('unsealed-repair')
         self.assertEqual(len(self.sessions()), 1)
         sid = self.sessions()[0]
         self.assertEqual(self.steps(0), [
@@ -294,6 +428,7 @@ class RielaRecoveryTest(unittest.TestCase):
     def test_flowapi_sealed_recheck_failure_hands_off_to_fresh_session(self):
         package = self.prepare('noko-flowapi', 'recheck-fail')
         self.accepted('noko-flowapi')
+        self._assert_odin_calls('recheck-fail')
         first, second = self.sessions()
         self.assertEqual(self.steps(0), ['design', 'design-review', 'implement', 'test'])
         self.assertEqual(self.steps(1), ['design-revision', 'design-review', 'implement', 'test', 'review'])
@@ -304,6 +439,7 @@ class RielaRecoveryTest(unittest.TestCase):
     def test_flowapi_audit_failure_after_passing_recheck_hands_off_to_fresh_session(self):
         package = self.prepare('noko-flowapi', 'audit-fail')
         self.accepted('noko-flowapi')
+        self._assert_odin_calls('audit-fail')
         first, second = self.sessions()
         self.assertEqual(self.steps(0), ['design', 'design-review', 'implement', 'test'])
         self.assertEqual(self.steps(1), ['design-revision', 'design-review', 'implement', 'test', 'review'])
