@@ -359,7 +359,7 @@ depth_repeat :: proc(s: string, count: int) -> string {
 // Generate distinct GraphQL names and JSON keys within the fixture bounds.
 @(private = "file")
 depth_numbered :: proc(prefix: string, index: int) -> string {
-	digits :: "0123456789abcdef"
+	digits := "0123456789abcdef"
 	assert(index >= 0 && index < 256)
 	hi, lo := index / 16, index % 16
 	return depth_join({prefix, digits[hi:hi+1], digits[lo:lo+1]})
