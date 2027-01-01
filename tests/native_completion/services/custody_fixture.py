@@ -1,6 +1,6 @@
 """Private, bounded process drivers for the existing return-pipe endpoints."""
 
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 import errno
 import fcntl
 from hashlib import sha256
@@ -692,7 +692,7 @@ class Parent(Rig):
         if hasattr(select, "kqueue"):
             # Register before releasing the blocked child. NOTE_EXIT observes
             # this process without collecting its wait status.
-            with select.kqueue() as observer:
+            with closing(select.kqueue()) as observer:
                 arm = select.kevent(pid, filter=select.KQ_FILTER_PROC,
                                     flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
                                     fflags=select.KQ_NOTE_EXIT)
