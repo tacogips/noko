@@ -2137,8 +2137,50 @@ private theorem wrJMissingColonStart :
     next (tokenizerStart (literal "{\"id\",\"A\"}")) =
       .success (tokenLook ⟨.openBrace, [123], 0⟩ ((literal "{\"id\",\"A\"}").drop 1)) := wrJStartObject (literal "{\"id\",\"A\"}") ((literal "{\"id\",\"A\"}").drop 1) rfl
 
+private theorem wrJMissingColonFuel :
+    (literal "{\"id\",\"A\"}").length + 1 = 9 + 2 := rfl
+
+private theorem wrJMissingColonStep1 :
+    next ⟨1, (literal "{\"id\",\"A\"}").drop 1⟩ =
+      .success (tokenLook ⟨.str, [34, 105, 100, 34], 1⟩ ((literal "{\"id\",\"A\"}").drop 5)) := by
+  have suffix : (literal "{\"id\",\"A\"}").drop 1 =
+      [34, 105, 100, 34] ++ (literal "{\"id\",\"A\"}").drop 5 := rfl
+  exact wrJReadAt 1 _ _ _ suffix
+    (wrJNextQuote 1 [105, 100, 34] ((literal "{\"id\",\"A\"}").drop 5) rfl)
+
+private theorem wrJMissingColonStep5 :
+    next ⟨5, (literal "{\"id\",\"A\"}").drop 5⟩ =
+      .success (tokenLook ⟨.comma, [44], 5⟩ ((literal "{\"id\",\"A\"}").drop 6)) := by
+  have suffix : (literal "{\"id\",\"A\"}").drop 5 =
+      [44] ++ (literal "{\"id\",\"A\"}").drop 6 := rfl
+  exact wrJReadAt 5 _ _ _ suffix
+    (nextBracesAndSeparators 5 ((literal "{\"id\",\"A\"}").drop 6)).2.2.2
+
+private theorem wrJMissingColonWireKey :
+    wireKey (tokenLook ⟨.str, [34, 105, 100, 34], 1⟩ ((literal "{\"id\",\"A\"}").drop 5)) [] =
+      .success [105, 100] :=
+  wireKeyAccepted 1 [34, 105, 100, 34] [105, 100] ((literal "{\"id\",\"A\"}").drop 5) []
+    rfl (by decide) (by decide) rfl (asciiCanonical [105, 100] rfl) (by decide)
+
+private theorem wrJMissingColonWireSymbolic (q : Nat) :
+    wireValue (q + 2) 0 0
+      (tokenLook ⟨.openBrace, [123], 0⟩ ((literal "{\"id\",\"A\"}").drop 1)) =
+      .refuse .colon 5 := by
+  let at1 := tokenLook ⟨.str, [34, 105, 100, 34], 1⟩ ((literal "{\"id\",\"A\"}").drop 5)
+  let at5 := tokenLook ⟨.comma, [44], 5⟩ ((literal "{\"id\",\"A\"}").drop 6)
+  have afterKey : at1.after = ⟨5, (literal "{\"id\",\"A\"}").drop 5⟩ := rfl
+  have commaStart : at5.token.start = 5 := rfl
+  have comma := (congrArg next afterKey).trans wrJMissingColonStep5
+  have members := wireColonRefuses q 1 1 [] at1 at5 [105, 100]
+    wrJMissingColonWireKey comma (show K.comma ≠ K.colon from by decide)
+  rw [commaStart] at members
+  exact wireObjectRefuses (q + 1) 0 0 0 ((literal "{\"id\",\"A\"}").drop 1) at1 .colon 5
+    (by decide) (by decide) wrJMissingColonStep1 (show K.str ≠ K.closeBrace from by decide) members
+
 private theorem wrJMissingColonWireWalk :
-    wireValue ((literal "{\"id\",\"A\"}").length + 1) 0 0 (tokenLook ⟨.openBrace, [123], 0⟩ ((literal "{\"id\",\"A\"}").drop 1)) = .refuse .colon 5 := rfl
+    wireValue ((literal "{\"id\",\"A\"}").length + 1) 0 0 (tokenLook ⟨.openBrace, [123], 0⟩ ((literal "{\"id\",\"A\"}").drop 1)) = .refuse .colon 5 := by
+  rewrite [wrJMissingColonFuel]
+  exact wrJMissingColonWireSymbolic 9
 
 private theorem wrJMissingColonWire :
     preflight 65536 (literal "{\"id\",\"A\"}") = .refuse .colon 5 :=
