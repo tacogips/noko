@@ -918,7 +918,7 @@ private theorem wrJDuplicateWireKey10 :
   change (if !frozenUtf8Valid key then Step.refuse .keyUtf8 10
     else if key ∈ keys then Step.refuse .duplicate 10 else Step.success key) = _
   rewrite [valid]
-  exact ite_eq_left duplicate
+  rw [ite_eq_right (show ¬ ((!true) = true) from by decide), ite_eq_left duplicate]
 
 private theorem wrJDuplicateAtomCursor6 :
     (⟨6 + ([34, 65, 34] : Bytes).length, escapedDuplicateBytes.drop 9⟩ : C) =
