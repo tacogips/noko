@@ -585,6 +585,11 @@ def _check_control(rows, stem):
         require(dict(rows[35].state)[("D", N, "decoded")][0] == "yes"
                 and dict(rows[36].state)[("D", N, "pending")][0] == "A"
                 and dict(rows[36].state)[("D", N, "readerReleased")][0] == "yes", "EOF control suffix")
+    elif family == "veto":
+        before = dict(rows[first - 1].state)
+        require(rows[first - 1].result == "refused" and before[("L", N, "cancelled")][0] == "yes"
+                and before[("global", N, "veto")][0] == "yes"
+                and before[DISPOSITION][0] == "pending", "veto control precondition")
     for row in rows[:first]:
         require(not row.violations, "early control violation")
 

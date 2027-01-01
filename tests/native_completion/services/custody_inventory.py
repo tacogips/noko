@@ -30,6 +30,7 @@ DIRECTED_TABLE = "67dd49556ac398cdf684b5e92a1a4a7c358adadc148b8c58283f174d8faf69
 EVIDENCE_INDEX = "f9728c36c73853f75b78db8287bd08fddbec28d267a35d328fea934b6ac9d911"
 ORIGIN = "335b79525bccba0942424e5908f2afa908463be0"
 RAVEN = "9fb5bc05a5e8e5299daec843e15e59b1f72c0258"
+RAVEN_BINARY = "54ee7edf2373eb30b157ca1b2b048d63782bb40e3af587c65224176c3cba7985"
 QUINT = "1d4a83e1a13d6b13a35a8b51a952ab16419e372ee7c3507b69e869abd1b0d7aa"
 EVALUATOR = "c11e59471b5759354943f675824f03522649fd798a9357677d8a31bf5d5c8cde"
 PART_KEYS = MappingProxyType(dict(zip((*PARTS, "controls"), (
@@ -233,11 +234,15 @@ def _result(raw, key, part):
             and type(result["exit"]) is int and result["exit"] == 0
             and type(result["processExit"]) is int and result["processExit"] == 0, "original verdict")
     inputs = result["inputs"]
-    require(_key(inputs) == key and inputs["raven"] == RAVEN, "original input fingerprint")
+    require(_key(inputs) == key and inputs["raven"] == RAVEN and inputs["version"] == 3
+            and inputs["stdin"] == "devnull", "original input fingerprint")
     require(inputs["files"][CORE]["sha256"] == CORE_HASH, "original C digest")
     if part != "sampled":
         require(inputs["files"][CASES]["sha256"] == CASES_HASH, "original T digest")
-    require(inputs["tools"]["quint"]["sha256"] == QUINT, "original Quint")
+    require(inputs["tools"]["quint"]["sha256"] == QUINT
+            and inputs["tools"]["raven"]["sha256"] == RAVEN_BINARY, "original tools")
+    require(all(type(result[k]) in (int, float) for k in ("started", "finished"))
+            and 0 < result["started"] < result["finished"], "original attempt times")
     argv, canon = result["argv"], inputs["argv"]
     require(type(argv) is list and type(canon) is list and all(type(v) is str for v in argv + canon),
             "original argv")
@@ -407,6 +412,7 @@ class _Inventory:
                                    "--step", "step", "--inv", "safe", "--seed", "12345",
                                    "--max-samples", "1000", "--max-steps", "96", "--n-traces", "1000"],
                 "sample command")
+        require(result["inputs"]["files"][argv[3]]["sha256"] == EVALUATOR, "sample evaluator binary")
         names = tuple(f"out_{i}.itf.json" for i in range(1000))
         products = _products(result["products"], set(names), parent)
         require(result["streams"].keys() == {"stdout", "stderr"}, "sample stream set")
@@ -437,6 +443,7 @@ class _Inventory:
             v = verdicts[part]
             require(v.keys() == {"key", "passed", "rows", "bytes", "seconds", "log"}
                     and v["key"] == PART_KEYS[part] and v["passed"] == len(names)
+                    and v["seconds"] == round(result["finished"] - result["started"], 3)
                     and result["streams"] == {"stdout": v["log"]}, "directed part evidence")
             _directed_stdout(self._stream(part, v["log"], parent, "output.log"), names)
             self.listings.append((self.traces[part], leaves))
