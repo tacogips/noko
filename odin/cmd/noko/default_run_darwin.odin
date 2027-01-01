@@ -168,6 +168,7 @@ named_run_main :: proc(o: ^directrun.Run_Options, tail: []string, completed: ^bo
 	sequence: i64
 	agents: u32
 	instance: [32]u8
+	reply_ok := true
 	if selected != nil {
 		if !selected.active {
 			default_say(RUN_PREFIX, "workflow \"", name, "\" is deactivated")
@@ -192,6 +193,7 @@ named_run_main :: proc(o: ^directrun.Run_Options, tail: []string, completed: ^bo
 			return named_failure(1, "package workflow changed")
 		}
 		agents, instance = summary.agents, summary.instance
+		if o.reply == .Named_JSON {reply_ok = named_reply_preflight(&plan, context.allocator)}
 	} else {
 		if !user_present {
 			if owner_open {return named_unknown(&owner, caller, name)}
@@ -222,6 +224,10 @@ named_run_main :: proc(o: ^directrun.Run_Options, tail: []string, completed: ^bo
 		agents = summary.agents
 		spelled: bool
 		token, spelled = snapshot_token(token_buf[:], selection.key)
+		// The selection owns the plan. Report the verdict after checked cleanup and grant preflight.
+		if summarized && spelled && o.reply == .Named_JSON {
+			reply_ok = named_reply_preflight(&selection.plan, context.allocator)
+		}
 		finished := catalog.finish(&selection) == .None
 		if !summarized || !spelled || !finished {
 			default_say(RUN_PREFIX, "the workflow catalog could not be read")
@@ -246,6 +252,7 @@ named_run_main :: proc(o: ^directrun.Run_Options, tail: []string, completed: ^bo
 		if !parsed {return named_failure(2, "invalid arguments")}
 		if !runhost.catalog_grant_preflight(preview) {return named_failure(1, "denied")}
 	}
+	if !reply_ok {return named_failure(1, "result unavailable")}
 
 	catalog_run_pause(CATALOG_RUN_NAMED_PREFLIGHT)
 	n, failure := runhome.reserve(home)
