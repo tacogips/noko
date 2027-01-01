@@ -31,7 +31,8 @@ TESTS = {
                                          "webdispatch_reads_spend_one_slot_per_included_field",
                                          "webdispatch_mutation_is_sized_then_written_once",
                                          "webdispatch_refusals_change_nothing",
-                                         "webdispatch_allocation_failure_releases_and_recovers"]),
+                                         "webdispatch_allocation_failure_releases_and_recovers",
+                                         "webdispatch_result_depth_is_field_local"]),
     "odin/localweb": ("localweb", ["graphql_composite_spends_each_decision_once"]),
     # This test also checks the public GraphQL options.
     "odin/webcli": ("webcli", ["host_options_take_separate_or_attached_values"]),
