@@ -126,3 +126,45 @@ and the three per-action logs.
 The comparison isolates capture in the generated binding sequence.
 Passing the renamed diagnostic does not establish the original invariant.
 Keep the original model, its failing action and every publication gate.
+
+## Isolated compiler comparison on 2027-01-01
+
+The original publication input is unchanged. The published Raven result
+remains a violation at state 4. An independent review confirmed the
+following observations using a local Quint checkout based on
+`2cc1e378af2d6099e952de647182488c54e7d4be` with changes through
+`66e972604ef3ee73414d56dc17f4d614711667ba`. The local compiler binds all
+actual arguments in the caller's scope before introducing callee names.
+A separate fix retains the original hypothesis in the single-premise
+steps proof. The seven upstream Lean test files passed on this revision.
+
+| Input | Original observation | Local interpreted comparison |
+| --- | --- | --- |
+| Projection step | Violation at state 2 | 10 states, no violation |
+| Hygienic step | 6 states, no violation | 6 states, no violation |
+| Exact publication input | Violation at state 4 | 60,007 states, no violation in 12.90 s |
+
+The generated checker input has SHA-256
+`7f66d738cf3cebc277257398e7d4d6e2bfed54c47363318e80f2f5846268e735`.
+The same three-state prefix yielded 17 raw successors. Exactly one
+matched the complete next Rust state. It recorded `partial` and removed
+the scratch. No successor matched the prior captured state. Raw and
+displayed states agreed and all eight predicates held on every successor.
+The exhaustive check retained all eight predicates and the generated
+definedness condition.
+
+Local records include `qverify81.log`, `qproj82.log`, `qpub82e.log` and
+`qfull82.log`. The initial import attempts failed without matching IR
+signatures. All 13 signatures came from byte-identical object and IR
+sets. The initial result summary used a shadowed path for the Rust
+digest. Reject that summary. The corrected `results.verified.json`
+(SHA-256 `ee2b2d0a0f4637ff2afec25c3014eb87e1b9b89673d44aea6ea81c4b792c0e2c`)
+reuses the same logs and pins the original Rust witness above. The raw
+frontier and exhaustive diagnostic keys respectively are
+`f9c54bff26fd8ec4e4cf161bbe413495a5a689237831e2da5629c2c46273ed35` and
+`bf1a39878a018d33192e786e5d373e582ef4a08a67de01a4b87b6d5e2ce37949`.
+
+This is a compiler diagnosis. The patch is local. Keep the published
+Raven verdict, required refutations, current Odin replay and the
+[publication decision](../../../docs/migration/companion-cleanup-counterexample.md)
+open until a reviewed upstream release is integrated and compared.
