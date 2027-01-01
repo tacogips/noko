@@ -2193,3 +2193,34 @@ tests with SHA-256
 The plan, journal and 21 probes are preparation. The full entry still
 refuses. Closed schemas, corpus comparison, aliases, real build and test
 rosters, mutations, approvals and execution remain open.
+
+## Test fixture ownership and Runstore paths
+
+At `b29ef5c83`, the six strict package checks and the safety check passed.
+The ordinary package results were 20 appshell, 18 appservice, 35 flows,
+295 runstore, 30 webhost and 647 runhost tests. The 24 warning sites from
+the original journeys and the 17 additional flow fixture sites no longer
+reported the warnings. A separate LLVM size warning remains in
+`runhost/flowproof_darwin_test.odin` at the large case initializer.
+
+The thread sanitizer exposed an unterminated temporary path. The prefix
+`multi` left no space in 18 bytes for the trailing zero after
+`.raven/multiXXXXXX`. The fixture at `d84efd151` reserves the terminator
+and refuses oversize prefixes before it starts filesystem work. All 295
+Runstore tests then passed in ordinary, address and thread modes. The
+strict check and safety passed again. Across the five packages that use
+borrowed or manually managed test fixtures, both sanitizers passed 398
+tests each. Independent review accepted the source and the run records.
+
+The local logs are `nwchk272`, `nwsafe272`, `nwtest272`, `nwrunh272`,
+`nwts273`, `nwas274`, `nwas275`, `nwfchk275`, `nwfmain275`, `nwfts275`
+and `nwfas275` with the .log suffix. They retain the first failure.
+The address checks used private source copies with the Darwin version
+marker described in the safety guide or the existing shared test marker.
+The first link failure and incomplete fixture copies have no test credit.
+
+Separately, `ncops270.log` at `d1594988c` covers all 12 ordinary offline
+operation cases including PTY, loopback and offscreen pixels, plus both
+row probe sanitizers. This was the task body with prepared binaries.
+The prerequisite package, delivery, release and integration gates remain
+open.
