@@ -765,8 +765,8 @@ envelope_wire_array_allocation_and_resize :: proc(t: ^testing.T) {
 
 @(test)
 envelope_wire_plain_spans_and_delimiters :: proc(t: ^testing.T) {
-	plain :: "abcdefghijklmnopq"
-	tail :: "ABCDEFGHIJKLMNOPQ"
+	plain := "abcdefghijklmnopq"
+	tail := "ABCDEFGHIJKLMNOPQ"
 	for padding in 0..<8 {
 		for span in ([?]int{0, 1, 7, 8, 9, 15, 16, 17}) {
 			// Move both the content start and the stop at an escape or a quote.
@@ -789,7 +789,9 @@ envelope_wire_plain_spans_and_delimiters :: proc(t: ^testing.T) {
 				defer mem.dynamic_arena_destroy(&arena)
 				value, parsed := wire.parse(string(source[:at]), 65536, mem.dynamic_arena_allocator(&arena))
 				if !testing.expectf(t, parsed, "plain span %d, alignment offset %d, escaped=%v: wire refused",
-					span, padding, escaped) do continue
+					span, padding, escaped) {
+					continue
+				}
 				root, object := envelope_object(t, value, "delimiter witness", 2)
 				if object {
 					envelope_string(t, root, "id", string(expected[:n]))
