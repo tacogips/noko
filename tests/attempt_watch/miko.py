@@ -27,10 +27,9 @@ def verify_miko(root, scratch, run, note):
         return r
 
     raven = root / '.raven' / 'raven'
-    model = codex / 'driver.qnt'
     proof = checked('lean', [raven, 'lean', 'prove', codex / 'proofs' / 'Codex.lean'])
     note('axiom audit ok:' in proof.stdout, 'watch Miko proof audit')
-    checked('quint-types', [raven, 'quint', 'check', model])
+    checked('quint-types', [raven, 'quint', 'check', codex / 'driver.qnt'])
 
     fixture = work / 'codex-fixture'
     consumer = work / 'consumer'
@@ -49,6 +48,7 @@ def verify_miko(root, scratch, run, note):
 
     for module, minimum, source in (('driver', 24, codex / 'replay'),
                                     ('steer', 5, codex / 'replay' / 'steer')):
+        model = codex / f'{module}.qnt'
         traces = work / module
         traces.mkdir()
         tools = ['quint', 'test', model, '--main', module, '--backend', 'typescript',
