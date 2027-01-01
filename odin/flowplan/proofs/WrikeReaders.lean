@@ -945,4 +945,66 @@ theorem parseFinishFromWalks (b : Bytes) (limit : Nat) (first : Look)
     rfl
   exact ⟨pf, pc, by simp [wireObject, readerJoinBindSuccess, pf, pc]⟩
 
+theorem wireColonRefuses (f l n : Nat) (ks : List Bytes) (cur col : Look) (k : Bytes)
+    (key : wireKey cur ks = .success k)
+    (colon : next cur.after = .success col) (notColon : col.token.kind ≠ .colon) :
+    wireMembers (f + 1) l n ks cur = .refuse .colon col.token.start := by
+  rewrite [wireMembers]
+  simp only [key, readerJoinBindSuccess, colon, ite_eq_left notColon]
+
+theorem coreColonRefuses (f l : Nat) (es : List (Bytes × J)) (ac : Bool)
+    (cur col x : Look) (k : Bytes) (str : cur.token.kind = .str)
+    (colon : next cur.after = .success col) (key : coreRead cur.token.raw = some k)
+    (first : next col.after = .success x) (notColon : col.token.kind ≠ .colon) :
+    coreMembers (f + 1) l es ac cur = .refuse .colon col.token.start := by
+  have notClose : cur.token.kind ≠ .closeBrace := by
+    rw [str]
+    decide
+  have stringKey : ¬ cur.token.kind ≠ .str := fun wrong => wrong str
+  rewrite [coreMembers]
+  simp only [ite_eq_right notClose, ite_eq_right stringKey, colon, readerJoinBindSuccess,
+    key, first, ite_eq_left notColon]
+
+theorem wireSeparatorRefuses (f l n : Nat) (ks : List Bytes) (cur col x sep : Look)
+    (k : Bytes) (w : W) (r : C)
+    (key : wireKey cur ks = .success k) (colon : next cur.after = .success col)
+    (kind : col.token.kind = .colon) (first : next col.after = .success x)
+    (child : wireValue f l n x = .success (w, r)) (separator : next r = .success sep)
+    (notClose : sep.token.kind ≠ .closeBrace) (notComma : sep.token.kind ≠ .comma) :
+    wireMembers (f + 1) l n ks cur = .refuse .separator sep.token.start := by
+  have colonOK : ¬ col.token.kind ≠ .colon := fun wrong => wrong kind
+  rewrite [wireMembers]
+  simp only [key, readerJoinBindSuccess, colon, ite_eq_right colonOK, first, child,
+    separator, ite_eq_right notClose, ite_eq_right notComma]
+
+theorem coreNonCommaMember (f l : Nat) (es ins : List (Bytes × J)) (ac : Bool)
+    (cur col x sep : Look) (k : Bytes) (v : J) (p : P) (str : cur.token.kind = .str)
+    (colon : next cur.after = .success col) (key : coreRead cur.token.raw = some k)
+    (first : next col.after = .success x) (kind : col.token.kind = .colon)
+    (child : coreValue f l x = .success (v, p, sep))
+    (insert : coreInsert k v es sep.token.start = .success ins)
+    (notComma : sep.token.kind ≠ .comma) :
+    coreMembers (f + 1) l es ac cur =
+      .success (ins, p.peak, ⟨l, k, es.length + 1⟩ :: p.events, sep, false) := by
+  have notClose : cur.token.kind ≠ .closeBrace := by
+    rw [str]
+    decide
+  have stringKey : ¬ cur.token.kind ≠ .str := fun wrong => wrong str
+  have colonOK : ¬ col.token.kind ≠ .colon := fun wrong => wrong kind
+  rewrite [coreMembers]
+  simp only [ite_eq_right notClose, ite_eq_right stringKey, colon, readerJoinBindSuccess,
+    key, first, ite_eq_right colonOK, child, insert, ite_eq_right notComma]
+
+theorem coreObjectCloseRefuses (f d a : Nat) (z : Bytes) (cur close : Look)
+    (es : List (Bytes × J)) (peak : Nat) (ev : List EntryEvent) (ac : Bool)
+    (depth : d < 128) (first : next ⟨a + 1, z⟩ = .success cur)
+    (body : coreMembers f (d + 1) [] false cur = .success (es, peak, ev, close, ac))
+    (badClose : coreClose close ac = .refuse .close close.token.start) :
+    coreValue (f + 1) d (tokenLook ⟨.openBrace, [123], a⟩ z) =
+      .refuse .close close.token.start := by
+  have within : ¬ d + 1 > 128 := by omega
+  rewrite [coreValue]
+  simp only [tokenLook, Tok.stop, List.length_cons, List.length_nil, first,
+    readerJoinBindSuccess, ite_eq_right within, body, badClose, readerJoinBindRefuse]
+
 end WrikeVariables
