@@ -2250,3 +2250,35 @@ reviewed changes recovered both original files exactly.
 The older account-binding search without a verdict remains open. This
 inventory gives no credit for the launch gate, authenticated browser
 operations, a new Raven revision or the final suite.
+
+## Staged Raven update at 4d3902b17
+
+The separate integration branch holds the reviewed pin for Raven
+9c689bf12b316b184138447ec91661d797d20ef4 on main. The active migration
+branch remains on the control version during the comparison. The local
+Quint 0.35.1 installation used for this candidate reported ready, with
+the existing installation and configuration left in place. Both paths
+to the candidate Raven executable had SHA-256
+891c581a2774a74fd99aaceb7cfaf5e8fb9f61b47f8323815515274e6269b76c.
+
+At 71293b6c3, the compiler export matched 216 embedded inputs including
+six entries supplied through directories. The 143 formal harness tests,
+23 Inbox checks and five native completion prerequisites (81 tests)
+passed. The configured repository inventory still failed. Five other
+bootstrap checks passed. The list reported 1,154 parts and four unresolved
+entries, for saved Desk handoff, ordinary desktop image, Task and Watch.
+They need working owners before registration. The listing confers no
+model or replay credit.
+
+The two-file update at 4d3902b17 reverses to the reviewed browser baseline.
+We checked all 3,395 file identities and all 14 retained compiler exports
+against the candidate on both Darwin architectures. The changed gitlink
+and two Python source records leave the exported source graphs unchanged.
+All eight browser gate unit tests passed. Actual linked launch, formal
+verdict comparisons, independent helper observations, replay ownership,
+safety, package checks and the final integrated suite remain open.
+
+Coordinator records include estage290, expc291, etrtest288, epct291,
+eboot292, breag290, breac294 and bret295. The manifest comparison record
+has SHA-256 db0719ab12745191613d1a3c5b04dc0870583e05792754f4661f83b618c14334.
+The pre-existing timeouts and interrupted searches stay recorded.
