@@ -1828,3 +1828,39 @@ Staged diagnostics also remain separate from the current tree.
   Full fixture proofs, negative controls and integration remain open.
 
 No pin change, deployment or complete test is claimed here.
+
+## Linked inputs, call ordering and negative controls · 2027-01-01
+
+These results belong to the listed staged revisions. They do not update the
+active dependency pins or grant integration credit.
+
+* **Chat.** The paired change at `02db20e31` passed the offline provider,
+  input, origin and reply journeys (che199, chi199, cho199 and chr199).
+  The disposable probe at `a8a93f99e` ran five denials and one normal
+  serve case in chpi203. The direct denial trace shows one selected open
+  in each of the five exchanges and no resolution, dial or connection.
+  Explicit settings took priority. A rejected open did not fall back.
+  The traced command exited 0. Its outer wrapper failed looking for a
+  completion file that this driver did not emit. chgrade204 checked the
+  original trace separately (SHA-256
+  `aa4226e491ee13fee12f783d8660337f3545328f7ce8b8ffb707831a4d8c85e3`).
+  Both controls exited 0 but the call order rejected reversed precedence
+  in rows 4 and 5 and retry after failure in row 5 (chg1204 and chg2204).
+  Both restored the worker bytes. Exclude both probe commits from landing.
+* **Browser.** The linked build at `03352b543` was refused by the original
+  graph check. Odin exported nine logical TLS paths in each of the webhost
+  and webcli test builds and the ordinary CLI on arm64 (stls203).
+  The isolated change at `921cc5b79` passed eight controls and all seven
+  source graphs per target on those same linked slots (stt205, stg205).
+  The unbound check still refused both targets. Reading those three earlier
+  exports establishes no amd64 execution or complete browser verdict.
+* **Work.** All 36 mutation cases at `276adedb1` were rejected, 22 in
+  the refusal group and 14 in the ordinary group. wma198 compared the
+  54 recorded differences. The native file limit refusal remains a
+  refusal. The positive census still needs a supported environment.
+* **Raven.** cft199 exercised just the repaired FIFO tail at `97031e11c`.
+  The complete dependency gate remains open. The Wrike proof checkpoint
+  is on `integration/wrike-envelope-20270101` at `2a7e3c0a5`. The later
+  Readers entry at `7f330fd96` audited 432 declarations and 189 theorems
+  (wrd203). The forecast was 431 and 188. Identify the extra declaration
+  from the retained modules before accepting the declaration ledger.
