@@ -2310,8 +2310,49 @@ private theorem wrJMissingCommaWire :
   wrJWireRefusal (literal "{\"id\":\"A\"\"k\":\"B\"}") _ .separator 9 65536 rfl (by decide) rfl rfl
     wrJMissingCommaStart wrJMissingCommaWireWalk
 
+private theorem wrJCoreCloseWrongKind (look : Look) (wrongKind : look.token.kind ≠ .closeBrace) :
+    coreClose look false = .refuse .close look.token.start := by
+  unfold coreClose
+  exact ite_eq_left (by simpa only [Bool.false_or] using decide_eq_true wrongKind)
+
+private theorem wrJMissingCommaCoreSymbolic (q : Nat) :
+    coreValue (q + 3) 0
+      (tokenLook ⟨.openBrace, [123], 0⟩ ((literal "{\"id\":\"A\"\"k\":\"B\"}").drop 1)) =
+      .refuse .close 9 := by
+  let b := literal "{\"id\":\"A\"\"k\":\"B\"}"
+  let at1 := tokenLook ⟨.str, [34, 105, 100, 34], 1⟩ (b.drop 5)
+  let at5 := tokenLook ⟨.colon, [58], 5⟩ (b.drop 6)
+  let at6 := tokenLook ⟨.str, [34, 65, 34], 6⟩ (b.drop 9)
+  let at9 := tokenLook ⟨.str, [34, 107, 34], 9⟩ (b.drop 12)
+  let key : Bytes := [105, 100]
+  let entries : List (Bytes × J) := [(key, .str [65])]
+  have afterKey : at1.after = ⟨5, b.drop 5⟩ := rfl
+  have afterColon : at5.after = ⟨6, b.drop 6⟩ := rfl
+  have atomCursor : (⟨6 + ([34, 65, 34] : Bytes).length, b.drop 9⟩ : C) = ⟨9, b.drop 9⟩ := rfl
+  have closeStart : at9.token.start = 9 := rfl
+  have colon := (congrArg next afterKey).trans wrJMissingCommaStep5
+  have first := (congrArg next afterColon).trans wrJMissingCommaStep6
+  have following := (congrArg next atomCursor).trans wrJMissingCommaStep9
+  have decoded : coreRead at1.token.raw = some key := rfl
+  have child : coreValue (q + 1) 1 at6 = .success (.str [65], ⟨1, 1, []⟩, at9) :=
+    (stringPasses q 1 1 6 [34, 65, 34] [65] (b.drop 9) at9
+      (by decide) rfl rfl following).2
+  have fresh : key ∉ ([] : List (Bytes × J)).map Prod.fst := by decide
+  have insert : coreInsert key (.str [65]) [] at9.token.start = .success entries := by
+    rw [closeStart, coreInsert, ite_eq_right fresh, List.nil_append]
+  have members := coreNonCommaMember (q + 1) 1 [] entries false at1 at5 at6 at9 key
+    (.str [65]) ⟨1, 1, []⟩ rfl colon decoded first rfl child insert
+    (show K.str ≠ K.comma from by decide)
+  have badClose := wrJCoreCloseWrongKind at9 (show K.str ≠ K.closeBrace from by decide)
+  have refused := coreObjectCloseRefuses (q + 2) 0 0 (b.drop 1) at1 at9
+    entries 1 [⟨1, key, 1⟩] false (by decide) wrJMissingCommaStep1 members badClose
+  rw [closeStart] at refused
+  exact refused
+
 private theorem wrJMissingCommaCoreWalk :
-    coreValue ((literal "{\"id\":\"A\"\"k\":\"B\"}").length + 1) 0 (tokenLook ⟨.openBrace, [123], 0⟩ ((literal "{\"id\":\"A\"\"k\":\"B\"}").drop 1)) = .refuse .close 9 := rfl
+    coreValue ((literal "{\"id\":\"A\"\"k\":\"B\"}").length + 1) 0 (tokenLook ⟨.openBrace, [123], 0⟩ ((literal "{\"id\":\"A\"\"k\":\"B\"}").drop 1)) = .refuse .close 9 := by
+  rewrite [wrJMissingCommaFuel]
+  exact wrJMissingCommaCoreSymbolic 15
 
 private theorem wrJMissingCommaCore :
     parseCore (literal "{\"id\":\"A\"\"k\":\"B\"}") = .refuse .close 9 :=
