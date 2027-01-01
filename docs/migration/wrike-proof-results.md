@@ -113,3 +113,53 @@ keys. The trailing-comma audits each report two more theorems than the
 source count. Their generated names, types and dependencies still need
 to be mapped in the complete module. The Front cases, complete proof
 files, negative controls, replay and integration gates remain open.
+
+## Eight Front selections on 2027-01-02
+
+These diagnostics cover separate selections from `WrikeFixtures.lean`
+at `b75cfc7d22876bd159df08085200aac8eb344656`. Each ran once under
+Raven `9fb5bc05a` with a 180-second limit. Every row has raw, process
+and final exits of zero. The source and audited theorem counts agree.
+The declaration total in each row also includes three source definitions
+and three generated declarations still awaiting identification. Peak
+memory covers the process group.
+
+| Selection | Log | Theorems | Audited declarations | Seconds | Peak bytes |
+| --- | --- | ---: | ---: | ---: | ---: |
+| TasksAccount | `wfd234a.log` | 56 | 62 | 62.56 | 1262691160 |
+| TasksSize | `wfd234b.log` | 95 | 101 | 68.17 | 1258349424 |
+| TasksCursor | `wfd234c.log` | 93 | 99 | 69.28 | 1262723904 |
+| FoldersSpace | `wfd234d.log` | 54 | 60 | 71.59 | 1258267456 |
+| FoldersGet | `wfd234e.log` | 39 | 45 | 70.04 | 1262707568 |
+| AttachmentsTask | `wfd234f.log` | 54 | 60 | 71.32 | 1258267480 |
+| AttachmentsGet | `wfd234g.log` | 39 | 45 | 71.36 | 1258300248 |
+| Download | `wfd234h.log` | 55 | 61 | 59.78 | 1262658368 |
+
+Each row below identifies the run, evidence key, SHA-256 of the exact
+selection and SHA-256 of the raw Raven log.
+
+```text
+wfd234a d74a7a1841663e626f83e8bab1d8cc938ecd90a32359ab6c9ecc9b8755e4b908 ae5480ca0ace9ca94f8118cafe4cda21f4bfb025c7cbd03a87b5a8b093d14ca5 f655f28e6fd546cff1e30af5825da5d146af85a1c8031f6df2661a4b93e4b65b
+wfd234b fe681947802696742441ce1142f9bc6d2c51d893395271c70189816be9e7aeeb 5777b5be62ded39da23938bb116b272ceac269f631c5614bc6db894244bdd488 dde5a671fa373b613e4c1f4d30176a09e230ff262c9a509accdf66c2c7041760
+wfd234c 0851119a429709a04427356fcdd2728e0f37e161c3451f2ea042037413eac442 8b5b9cf83e1a064605e6ea180d9c84b872387fd3a178189426f4c5cd9feb468b 5ae8ca54d3ddc7a4b17964a44a155bf893f2c245d809689a2844e29ec8e9a471
+wfd234d 5b3d00dfc9c8a55014a7dd65e5d7ecb562ad9b86d332cb3f75bf3b18b09c2722 78537d71081ad8e1c2fdd198643deeb5eb6c0b5ab83e2a5370be87b62d626ea0 ec5b8657971752878ce2d7500cf86a29699cf493da83b0ac13183407bda8aa42
+wfd234e 789c9281570127a57a45a6b40ef07dbdfe7163bff0e6b3f4d89e3691dec228ab bf30d103bc2bb2f536b509f2a3dd5137673702d08ae02fe5aea4b1e0dfe52ef6 568d02976fa18bf6bceb7f026e17f46cf947a169afb6affacd14b708beca89ac
+wfd234f de1c7042c1cc0583ca40b8fc6a79e62f9e941b7932177482b5d00da6cc021b13 006bb95a3597481149a8ac84baeaa7d700152a85874066c8a0bf22a8403ec61f 82e17df6a44b3211dda8974603baaf3beb241a01f9352a04fe74ae72b8480291
+wfd234g 352915ea7364609b4cb6bb36ebd68167747f4c232513dabec46ad90c4f42db7d 36f615e9cdce3894702e186061d159834964158ba21b8a9282529a3beb761891 bce306441f230fb79d6056ff45349f5e99e389fb62e8c9183fca6207c73358b1
+wfd234h f8769876745f329cff815b19029908e02ae6a871bf49803afaf51807aa772d25 9d3e012ad1c8536c19be63e907c4233e1f11d89d3ce2579620eb1185aea9b889 9ecc7748d3c2ed3cab5072f508611f81742937ff7a01f47050829843526d8cae
+```
+
+The original evidence retains six failures (`wlayF180`, `wpwr194`,
+`wbt196`, `ww201`, `wcomp215`, `wnaw224`) and four runs without a verdict
+(`wlayF181`, `wlayF182a`, `wpw187`, `wps189`). The classifications
+in `reconcile236.log` and `retain236.log` are unchanged.
+
+The complete module still needs to cover `fixturePassesTasksBoth`
+and `fixturePassesTasksGet` with the current Readers. It must also
+cover `fixtureMeasurements`, the ten `wrJExpected` theorems,
+`wrJFixtureExpected`, `wrJFixturePasses`, `fixtureTypedResult` and
+`sizeOnlyTokenStops`. Separate runs cannot establish resource use for
+the whole module. If Fixtures, Readers, Variables or Document changes,
+these rows remain evidence only for this revision. Complete module
+checks, generated names, types and dependencies, negative controls,
+replays and integration remain open.
