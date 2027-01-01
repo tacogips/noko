@@ -288,6 +288,7 @@ named_confirm_read :: proc(req: Request, report: ^Report, capture: ^Named_Commit
 	}
 	trace.inner = {host_fd = host, device = device, identity = info.header.identity}
 	trace.probe = hooks.probe
+	raise_result_pin_limit()
 	head, reason := root_result_replay(root, info.header, plan, receipt, .V1, trace, first, second, named_read_final, &read)
 	if reason != .None || trace.overflow {return false}
 	kind, text := named_replayed_value(head, &ad, receipt)
