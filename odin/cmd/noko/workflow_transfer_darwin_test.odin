@@ -2124,7 +2124,8 @@ checked_walk_close :: proc(data: rawptr, fd: i32) -> bool {
 	if trace.attempted < trace.planned {role = trace.events[trace.attempted].role}
 	switch role {
 	case .Ancestor, .Parent, .Outer, .Child:
-	case: trace.bad = true
+	case .Acquire, .Owner, .Store, .Config, .Inner_Stream, .Outer_Stream, .Read_End:
+		trace.bad = true
 	}
 	event, expected := checked_next(trace, role, fd)
 	if trace.root.store_fd >= 3 && (checked_dead(trace.root.store_fd) || checked_dead(trace.root.config_fd)) {
@@ -2309,7 +2310,7 @@ Checked_Fixture :: struct {
 }
 
 @(private = "file")
-checked_fixture_dir :: proc(base, name: string, a: mem.Allocator) -> (string, bool) {
+checked_fixture_dir :: proc(base, name: string, a: mem.Allocator) -> (directory: string, ok: bool) {
 	path := child_of(base, name, a) or_return
 	name_c := c_of(path, a) or_return
 	return path, setup_mkdir({}, name_c)
@@ -2366,10 +2367,11 @@ checked_fixture :: proc(f: ^Checked_Fixture, base: string, a: mem.Allocator) -> 
 		discovered_text := "{" if f.row.shape == .Malformed || f.row.shape == .Invalid_Json else IMPORT_SECOND
 		if f.row.shape == .Malformed {leaf = child_of(f.scan, "a.yaml", a) or_return}
 		if !setup_write({}, leaf, discovered_text) {return false}
-		switch f.row.shape {
-		case .Selected, .Ignored, .Inner, .Malformed, .Ninth:
-			name := "z" if f.row.shape == .Malformed || f.row.shape == .Ninth else "bundle"
-			f.child = checked_fixture_dir(f.scan, name, a) or_return
+		shape := f.row.shape
+		switch {
+		case shape == .Selected || shape == .Ignored || shape == .Inner || shape == .Malformed || shape == .Ninth:
+			child_name := "z" if shape == .Malformed || shape == .Ninth else "bundle"
+			f.child = checked_fixture_dir(f.scan, child_name, a) or_return
 			if f.row.shape == .Selected || f.row.shape == .Inner {
 				definition := child_of(f.child, "workflow.json", a) or_return
 				if !setup_write({}, definition, IMPORT_SOURCE) {return false}
@@ -2380,14 +2382,13 @@ checked_fixture :: proc(f: ^Checked_Fixture, base: string, a: mem.Allocator) -> 
 					if !setup_write({}, file, IMPORT_SECOND) {return false}
 				}
 			}
-		case .Unreadable:
+		case shape == .Unreadable:
 			file := c_of(leaf, a) or_return
 			fd := posix.open(file, {.WRONLY, .NOFOLLOW, .CLOEXEC})
 			if fd < 0 {return false}
 			sized := posix.ftruncate(fd, posix.off_t(catalog.default_limits().max_item_bytes) + 1) == .OK
 			closed := posix.close(fd) == .OK
 			if !sized || !closed {return false}
-		case:
 		}
 	}
 	return true
@@ -2670,9 +2671,9 @@ checked_child_body :: proc(data: rawptr) {
 	case .Default_Import, .Default_Export, .Default_Broken_Output, .Default_Usage:
 		if f.phase == .Default_Broken_Output && (posix.close(1) != .OK || !checked_dead(1)) {posix._exit(126)}
 		before := checked_descriptors()
-		switch f.phase {
-		case .Default_Import: code = workflow_cli_main({"import", "a.json"})
-		case .Default_Usage: code = workflow_cli_main({"export"})
+		switch {
+		case f.phase == .Default_Import: code = workflow_cli_main({"import", "a.json"})
+		case f.phase == .Default_Usage: code = workflow_cli_main({"export"})
 		case: code = workflow_cli_main({"export", "demo", "--compact"})
 		}
 		if checked_descriptors() != before {code = 123}
@@ -2807,7 +2808,7 @@ checked_placement :: proc(t: ^testing.T, f: ^Checked_Fixture, old_inode: u64, a:
 	entries, list_error := os.read_all_directory_by_path(parent, a)
 	if !testing.expectf(t, list_error == nil, "%s: could not read destination parent", row.name) {return}
 	for entry in entries {
-		testing.expectf(t, !strings.has_prefix(entry.name, STAGE_PREFIX), "%s: stage left at %q", row.name, entry.name)
+		testing.expectf(t, !strings.has_prefix(entry.name, ".noko-export-"), "%s: stage left at %q", row.name, entry.name)
 	}
 	published := (row.shape == .File || row.shape == .Bundle || row.shape == .New_Bundle || row.shape == .Sync_Classifier) &&
 		.Owner not_in row.failures && !row.retained
