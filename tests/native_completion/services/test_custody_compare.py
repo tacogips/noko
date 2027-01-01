@@ -2,17 +2,19 @@
 
 import ast
 from dataclasses import replace
-from hashlib import sha256
 import os
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from custody_compare import _Ledger, _compare, compare, replay, replay_corpus
+from custody_events import INIT, LOCAL, UNSUPPORTED, reconcile_cleanup
 from custody_itf import InvalidEvidence
 from custody_types import Event, Observation, Partial, Snapshot
 
+from test_custody_events import drop_t_raw, events, probe_raw, validated_rows
 from test_custody_itf import encoded, entry_for, envelope, last, put, repinned
 
 
@@ -28,8 +30,8 @@ def probe_row():
 
 
 def probe_snapshot():
-    return Snapshot(Partial(((("D", "none", "setup"), ("free", "none", "none")),), "absent", "local probe"),
-                    (Event(1, "X", 1, 1, "probe", "none", 61, None, None, "EBADF", None),))
+    return Snapshot(Partial(((("D", "none", "setup"), ("free", "none", "none")),), "absent", LOCAL),
+                    events(probe_raw(61)))
 
 
 class CustodyCompareTest(unittest.TestCase):
@@ -38,8 +40,11 @@ class CustodyCompareTest(unittest.TestCase):
         self.assertEqual(compare(expected, actual).status, "partial")
         state = tuple((tag, ("occupied", "none", "none") if tag == ("D", "none", "setup") else cell)
                       for tag, cell in expected.state)
-        for changed in (replace(expected, state=state), replace(expected, result="refused")):
-            self.assertEqual(compare(changed, actual).status, "mismatch")
+        for changed, difference in ((replace(expected, state=state), "cell D/none/setup"),
+                                    (replace(expected, result="refused"), "result")):
+            report = compare(changed, actual)
+            self.assertEqual(report.status, "mismatch")
+            self.assertEqual(report.differences, (difference,))
         self.assertEqual(compare(expected, actual).checked, (("D", "none", "setup"),))
 
     def test_full_observations_check_stable_claims_and_require_independent_evidence(self):
@@ -54,25 +59,20 @@ class CustodyCompareTest(unittest.TestCase):
         self.assertIn("full observation lacks independent whole-machine evidence", compare(row, correct).differences)
 
     def test_snapshot_rejects_reversed_and_duplicate_event_serials(self):
-        close = Event(1, "X", 7, 1, "close", "T", 61, None, 0, None, None)
-        checked = Event(2, "X", 7, 1, "slotFree", "T", 61, None, None, "EBADF", None)
+        close, checked = events(drop_t_raw(61, 303))[7:9]
         partial = Partial((), None, "local close")
-        for case, events in (("reversed", (checked, close)), ("duplicate", (close, close, checked))):
+        for case, batch in (("reversed", (checked, close)), ("duplicate", (close, close, checked))):
             with self.subTest(case=case), self.assertRaisesRegex(ValueError, r"\AInvalid event ordering\.\Z"):
-                Snapshot(partial, events)
+                Snapshot(partial, batch)
 
     def test_missing_none_claim_is_distinct_from_unobserved(self):
         row = make_row(last("dropT", "D", "X", handle="T"), "ok",
                        D__T__life="released", D__T__number="free", D__T__attempted="yes", D__T__closePhase="settled")
         tags = {"life", "number", "nonblocking", "cloexec", "attempted", "closePhase"}
         cells = tuple((tag, cell) for tag, cell in row.state if tag[:2] == ("D", "T") and tag[2] in tags)
-        events = (
-            Event(1, "X", 7, 1, "close", "T", 61, None, 0, None, None),
-            Event(2, "X", 7, 1, "slotFree", "T", 61, None, None, "EBADF", None),
-            Event(3, "X", 7, 1, "spawnedExit", "none", None, None, 0, None, None),
-        )
+        batch = events(drop_t_raw(61, 303))
         debt = ("D", "none", "transferDebt")
-        base = Snapshot(Partial(tuple(sorted((*cells, (debt, ("none",) * 3)))), "ok", "local close"), events)
+        base = Snapshot(Partial(tuple(sorted((*cells, (debt, ("none",) * 3)))), "ok", LOCAL), batch)
         observed = compare(row, base)
         self.assertEqual(observed.status, "partial")
         self.assertIn(debt, observed.checked)
@@ -82,17 +82,19 @@ class CustodyCompareTest(unittest.TestCase):
         self.assertNotIn(debt, unobserved.checked)
         self.assertEqual(unobserved.differences, ("missing or inconsistent measured cells",))
 
-        close, checked, exited = events
-        wrong_operation = "missing, surplus or out-of-order raw operation"
+        def renumber(stream):
+            return tuple(replace(event, serial=serial) for serial, event in enumerate(stream, 1))
+
         for case, changed, reason in (
-            ("reversed operations", tuple(replace(event, serial=i) for i, event in enumerate(reversed(events), 1)),
-             wrong_operation),
-            ("duplicate operation", (close, replace(close, serial=2), replace(checked, serial=3),
-                                     replace(exited, serial=4)), wrong_operation),
-            ("different generation", (close, replace(checked, generation=8), exited), "close and resample identity"),
-            ("failed close", (replace(close, returned=None, error="EIO"), checked, exited),
-             "unexpected raw effect close"),
-            ("surplus exit", (*events, replace(exited, serial=4)), wrong_operation),
+            ("reversed operations", renumber((*batch[:6], batch[8], batch[7], batch[6], *batch[9:])),
+             "missing, surplus or out-of-order raw operation endpoint.close.attempt"),
+            ("duplicate operation", renumber((*batch[:7], batch[6], *batch[7:])),
+             "missing, surplus or out-of-order raw operation endpoint.close"),
+            ("different generation", (*batch[:8], replace(batch[8], generation=8 << 8 | 16 | 3), *batch[9:]),
+             "foreign event generation"),
+            ("failed close", (*batch[:7], replace(batch[7], returned=None, error="OSError:5"), *batch[8:]),
+             "unexpected raw effect endpoint.close"),
+            ("surplus exit", renumber((*batch, batch[-2])), "surplus raw evidence"),
         ):
             with self.subTest(case=case):
                 report = compare(row, replace(base, events=changed))
@@ -104,39 +106,72 @@ class CustodyCompareTest(unittest.TestCase):
         self.assertEqual(compare(row, replace(actual, events=())).status, "mismatch")
         self.assertEqual(compare(row, Snapshot(Partial((), None, "unsupported"), ())).status, "mismatch")
         init = repinned(envelope())[0]
-        self.assertEqual(compare(init, Snapshot(Partial((), None, "unobserved init"), ())).status, "unsupported")
-        self.assertEqual(compare(init, Snapshot(Partial((), "skipped", "unobserved init"), ())).status, "mismatch")
+        self.assertEqual(compare(init, Snapshot(Partial((), None, INIT), ())).status, "unsupported")
+        self.assertEqual(compare(init, Snapshot(Partial((), "skipped", INIT), ())).status, "mismatch")
 
     def test_positive_read_extent_and_fresh_object(self):
-        row = make_row(last("read", "D", "X", handle="R", source="A", shape="maximum", progress="complete"),
-                       "ok", D__none__readProgress="complete", D__none__readShape="maximum",
-                       D__none__receiveObject="A", D__none__receiveSource="A", D__none__receiveCount="1",
-                       D__none__ioObserved="yes")
-        keys = {"readProgress", "readShape", "receiveObject", "receiveSource", "receiveCount", "ioObserved"}
-        cells = tuple((tag, value) for tag, value in row.state if tag[:2] == ("D", "none") and tag[2] in keys)
-        content_pin = sha256(b"reader unit vector").digest()
-        events = (
-            Event(12, "X", 2, 1, "receiveEnter", "R", 9, 5, 5, None, None),
-            Event(13, "X", 2, 1, "read", "R", 9, 4809, 4808, None, content_pin),
-        )
-        actual = Snapshot(Partial(cells, "ok", "local read"), events)
-        self.assertEqual(compare(row, actual).status, "partial")
-        for change in ({"returned": 17}, {"requested": 0}, {"edge": 2}, {"owner": "Y"}, {"digest": None}):
-            got = replace(actual, events=(events[0], replace(events[1], **change)))
-            self.assertEqual(compare(row, got).status, "mismatch")
-        wrong = replace(actual, events=(replace(events[0], returned=8), events[1]))
-        self.assertEqual(compare(row, wrong).status, "mismatch")
         ledger = _Ledger(replay=True)
-        ledger.serial = 11
-        lane = ledger.edges[1]
-        lane.stage = "wait"
-        lane.waited = True
-        lane.child_generation = 5
-        lane.descriptors["R"] = (9, "X", 2)
-        lane.written = (4808, content_pin)
+        for row, actual in validated_rows():
+            if row.last.op == "read":
+                break
+            self.assertEqual(_compare(row, actual, ledger).status, "partial")
+        self.assertEqual(compare(row, actual).status, "partial")
+        batch = actual.events
+        for change, reason in (
+            ({"returned": 17}, "unexpected read extent"),
+            ({"requested": 0}, "unexpected raw effect endpoint.read.exit"),
+            ({"edge": 2}, "cross-edge event"),
+            ({"owner": "child"}, "raw event owner"),
+            ({"digest": None}, "unexpected raw effect endpoint.read.exit"),
+        ):
+            changed = replace(batch[4], **change)
+            got = replace(actual, events=(*batch[:4], changed, *batch[5:]))
+            self.assertEqual(compare(row, got).differences, (reason,))
+        wrong = replace(actual, events=(replace(batch[0], returned=8), *batch[1:]))
+        self.assertEqual(_compare(row, wrong, ledger).differences, ("unexpected raw effect endpoint.receive.enter",))
         self.assertEqual(_compare(row, actual, ledger).status, "partial")
-        stale = replace(actual, events=(replace(events[0], serial=14), replace(events[1], serial=15)))
-        self.assertEqual(_compare(row, stale, ledger).status, "mismatch")
+        stale = replace(actual, events=tuple(replace(event, serial=event.serial + len(batch)) for event in batch))
+        self.assertEqual(_compare(row, stale, ledger).differences, ("claims at unsupported cut",))
+
+    def test_nominal_probe_final_pair(self):
+        row = make_row(last("setupProbe", "E", "L", target="slot60"), "absent", E__none__setup="free")
+        actual = Snapshot(Partial(((("E", "none", "setup"), ("free", "none", "none")),), "absent", LOCAL), (
+            Event(1, "parent", 288, 2, "endpoint.prepare.enter", "control", None, None, None, None, None),
+            Event(2, "parent", 288, 2, "endpoint.setupProbe", "control", 60, 1, None, "OSError:9", None),
+        ))
+        self.assertEqual(compare(row, actual).checked, (("E", "none", "setup"),))
+        self.assertEqual(compare(row, actual).status, "partial")
+        shifted = replace(actual, events=tuple(replace(event, serial=event.serial - 1) for event in actual.events))
+        self.assertEqual(compare(row, shifted).differences, ("nonpositive event serial",))
+
+    def test_real_six_cut_probe_and_checked_cleanup(self):
+        # Exercise the first six stimuli against real endpoints in an isolated session.
+        import custody_session as api
+
+        fixture = envelope(
+            (last("select", actor="L", selection="armed"), "ok"),
+            (last("entryProbe", actor="L", site="entry60", target="slot60"), "absent"),
+            (last("entryProbe", actor="L", site="entry61", target="slot61"), "absent"),
+            (last("freezeL", actor="L", source="A"), "ok"),
+            (last("setupProbe", "E", "L", target="slot60"), "absent"),
+        )
+        put(fixture, 5, ("E", "none", "setup"), "free")
+        rows = repinned(fixture)
+        ledger = _Ledger(replay=True)
+        with api.start() as session:
+            for row in rows:
+                if row.index:
+                    api.advance(session, row.last)
+                actual = api.snapshot(session)
+                self.assertEqual(api.snapshot(session), actual)
+                report = _compare(row, actual, ledger)
+                if row.index < 5:
+                    self.assertEqual((report.status, actual.events), ("unsupported", ()))
+                else:
+                    self.assertEqual((report.status, report.checked), ("partial", (("E", "none", "setup"),)))
+        record = api.audit(session)
+        reconcile_cleanup(ledger.prefix, record.identity, actual.events, record.delivery,
+                          record.export, record.cleanup)
 
     def test_replay_driver_passes_one_label_only_and_retains_failures(self):
         root = envelope((last("select", actor="L", selection="armed"), "ok"))
@@ -149,27 +184,41 @@ class CustodyCompareTest(unittest.TestCase):
             self.assertIs(session, owner)
             calls.append(("advance", stimulus))
 
+        snapshots = iter((INIT, UNSUPPORTED))
+
+        def snapshot(token):
+            calls.append(("snapshot", token))
+            return Snapshot(Partial((), None, next(snapshots)), ())
+
+        def audit(token):
+            calls.append(("audit", token))
+            return SimpleNamespace(identity=7, delivery=(), export=(), cleanup=())
+
         session = SimpleNamespace(
-            start=lambda: owner,
-            snapshot=lambda token: calls.append(("snapshot", token)) or Snapshot(Partial((), None, "outer"), ()),
-            advance=advance,
-            close=lambda token: calls.append(("close", token)),
+            start=lambda: owner, snapshot=snapshot, advance=advance,
+            close=lambda token: calls.append(("close", token)), audit=audit, Audit=SimpleNamespace,
         )
         with patch.dict("sys.modules", {"custody_session": session}), patch("custody_compare.read_trace", return_value=rows):
             reports = replay(Path("."), entry)
         self.assertEqual([r.status for r in reports], ["unsupported", "unsupported"])
-        self.assertEqual(calls, [("snapshot", owner), ("advance", rows[1].last), ("snapshot", owner), ("close", owner)])
+        self.assertEqual(calls, [("snapshot", owner), ("advance", rows[1].last), ("snapshot", owner), ("close", owner), ("audit", owner)])
         with patch.dict("sys.modules", {
             "custody_session": replace_namespace(session, snapshot=lambda _: (_ for _ in ()).throw(ValueError("cut")),
                                                  close=lambda _: (_ for _ in ()).throw(OSError("cleanup"))),
         }), patch("custody_compare.read_trace", return_value=rows), self.assertRaises(ExceptionGroup) as group:
             replay(Path("."), entry)
         self.assertEqual(tuple(type(e) for e in group.exception.exceptions), (ValueError, OSError))
+        self.assertEqual(group.exception.custody_audit.identity, 7)
+        self.assertEqual(calls[-1], ("audit", owner))
 
     def test_replay_rejects_control_before_read_or_session_import(self):
         raw = b"unused"
         entry = entry_for(raw, 33, control="origin_effect_control")
-        with patch("custody_compare.read_trace") as reader, self.assertRaisesRegex(InvalidEvidence, "control"):
+        with (
+            patch.dict("sys.modules", {"custody_session": None}),
+            patch("custody_compare.read_trace") as reader,
+            self.assertRaisesRegex(InvalidEvidence, "control"),
+        ):
             replay(Path("."), entry)
         reader.assert_not_called()
 
@@ -198,11 +247,21 @@ class CustodyIntegrationTest(unittest.TestCase):
             "wait_twin_run": {1},
         }
         measurements = set()
+        indexed = {name: [] for name in relevant}
+        cut_counts = {name: 0 for name in relevant}
+        read_extents = {name: [] for name in relevant}
+        terminal_probe = []
 
         def consume(entry, row, actual, report):
             name = entry.name.removesuffix(".itf.json")
-            if name in relevant and report.status == "partial":
+            if entry.corpus == "directed" and name in relevant and report.status == "partial":
                 measurements.add((name, row.last.edge, row.last.op, row.last.cause, row.last.site))
+                indexed[name].append((row.index, row.last.edge, row.last.op))
+                cut_counts[name] += len(actual.events)
+                read_extents[name].extend((row.index, event.edge, event.requested, event.returned)
+                                          for event in actual.events if event.operation == "endpoint.read.exit")
+            if entry.corpus == "directed" and name == "nominal_run" and row.index == entry.rows - 1:
+                terminal_probe.append((row.index, row.last.op, row.last.site, report.status, actual.events))
             self.assertNotEqual(report.status, "complete")
             self.assertTrue(report.status == "partial" or report.differences)
             if row.index == 0:
@@ -237,10 +296,60 @@ class CustodyIntegrationTest(unittest.TestCase):
         for name, edge in (("E_live_wait_challenge_run", 2), ("D_live_wait_challenge_run", 1), ("wait_twin_run", 1)):
             self.assertIn((name, edge, "read", "none", "exit"), measurements)
 
+        setup = ("setupProbe", "allocate", "configure", "lift", "dropW", "spawn", "dropT", "adopt")
+        writer = ("send", "dropC", "exit", "wait")
+        reader = ("read", "eof", "decode", "dropR")
+
+        def points(first, edge, operations):
+            return [(first + offset, edge, op) for offset, op in enumerate(operations)]
+
+        pre_e = points(5, 2, setup)
+        pre_d = pre_e + points(15, 1, setup)
+        d_writer = pre_d + points(27, 1, writer)
+        d_done = d_writer + points(32, 1, reader)
+        both_done = d_done + points(41, 2, writer) + points(46, 2, reader)
+        split = ("read", *reader)
+        exact = {
+            "nominal_run": both_done,
+            "maximum_complete_run": both_done,
+            "maximum_split_run": d_writer + points(32, 1, split) + points(42, 2, writer) + points(47, 2, split),
+            "setup60_collision_run": [(5, 2, "setupProbe")],
+            "setup60_error_run": [(5, 2, "setupProbe")],
+            "setup61_collision_run": pre_e + [(15, 1, "setupProbe")],
+            "setup61_error_run": pre_e + [(15, 1, "setupProbe")],
+            "E_wrongObject_run": d_done + points(41, 2, writer) + [(46, 2, "read")],
+            "D_wrongObject_run": d_writer + [(32, 1, "read")],
+            "origin_twin_run": d_writer + [(32, 1, "read")],
+            "E_live_wait_challenge_run": d_done + points(41, 2, writer[:2]) + [(43, 2, "read")],
+            "D_live_wait_challenge_run": pre_d + points(27, 1, writer[:2]) + [(29, 1, "read")],
+            "wait_twin_run": pre_d + points(27, 1, writer[:2]) + [(29, 1, "read")],
+        }
+        self.assertEqual(indexed, exact)
+        if sys.platform == "darwin":
+            self.assertEqual(cut_counts, dict(zip(exact, (234, 234, 244, 5, 4, 75, 74, 224,
+                                                          177, 177, 214, 167, 167), strict=True)))
+        self.assertEqual(read_extents["nominal_run"], [
+            (32, 1, 4809, 726), (33, 1, 4083, 0), (46, 2, 5870, 768), (47, 2, 5102, 0),
+        ])
+        self.assertEqual(read_extents["maximum_complete_run"], [
+            (32, 1, 4809, 4808), (33, 1, 1, 0), (46, 2, 5870, 5869), (47, 2, 1, 0),
+        ])
+        self.assertEqual(read_extents["maximum_split_run"], [
+            (32, 1, 17, 17), (33, 1, 4792, 4791), (34, 1, 1, 0),
+            (47, 2, 17, 17), (48, 2, 5853, 5852), (49, 2, 1, 0),
+        ])
+        self.assertEqual(terminal_probe, [(61, "decisionProbe", "terminal", "unsupported", ())])
+        self.assertEqual(sum(count for _, count in totals["terminalCuts"]), 1715)
+        self.assertEqual({gap for (gap, _, _), _ in totals["twinGaps"]}, {"cloexec", "EOF", "veto"})
+        self.assertTrue(totals["cleanupEffects"])
+        self.assertEqual(sum(count for _, count in totals["effectsByEmitterAndPhase"]),
+                         sum(count for _, count in totals["observedEffects"])
+                         + sum(count for _, count in totals["cleanupEffects"]))
+
     def test_endpoint_import_boundary(self):
         service = Path(__file__).parent
         reader_names = {"custody_itf", "custody_inventory", "custody_compare", "test_custody_itf",
-                        "test_custody_inventory", "test_custody_compare"}
+                        "test_custody_inventory", "test_custody_compare", "custody_events", "test_custody_events"}
         for filename in ("custody_session.py", "custody_fixture.py", "delivery_pipe.py", "delivery_return.py"):
             tree = ast.parse((service / filename).read_bytes())
             imports = set()
