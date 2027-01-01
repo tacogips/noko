@@ -2282,3 +2282,23 @@ Coordinator records include estage290, expc291, etrtest288, epct291,
 eboot292, breag290, breac294 and bret295. The manifest comparison record
 has SHA-256 db0719ab12745191613d1a3c5b04dc0870583e05792754f4661f83b618c14334.
 The pre-existing timeouts and interrupted searches stay recorded.
+
+### Saved replays and observation readers on the Raven candidate
+
+The Desk preflight ran nine native processes on the candidate. Eight
+returned success. The serial ceiling example returned the expected exit
+code 1 at step 1 on `offer.publish.requested_serial`. This covers the saved
+handoff cases only. The archive inventory covers 214 traces and 2,569 rows.
+It gives no result for an unexecuted row.
+
+The Task preflight validates emission before replay. The Watch inventory
+includes 161 directed cases with 19 Take cases. The two native observation
+readers validate identity and content separately. Unit tests passed for
+Desk (28), Task (26), Watch (14) and the readers (13 and 8). The first Task
+fixture run failed on generated indentation. The replacement fixture passed.
+The integrated files match the individually reviewed trees in full.
+
+The coordinator retained edut302, eds303, etpt305, etpt306, ewut301,
+ehtest290, ehct292 and ej307. All four unresolved routes remain open.
+These results do not certify overlap replay, private transport, live
+helpers, release behavior, formal equivalence or final integration.
