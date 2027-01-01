@@ -318,7 +318,7 @@ run_show :: proc(owner: ^catalog.Owner, caller: catalog.Caller, host: ^Visible_W
 }
 
 @(private = "file")
-run_update :: proc(owner: ^catalog.Owner, caller: catalog.Caller, request: workflowcli.Request, source: []u8, authored: string, a: mem.Allocator) -> (output: string, code: int) {
+run_update :: proc(owner: ^catalog.Owner, caller: catalog.Caller, request: workflowcli.Request, source: []u8, authored: string, a: mem.Allocator, reply: mem.Allocator) -> (output: string, code: int) {
 	record, err := current_record(owner, caller, request.id, a)
 	if err != .None {
 		return "", storage_refuse(err, request.id, a)
@@ -346,12 +346,20 @@ run_update :: proc(owner: ^catalog.Owner, caller: catalog.Caller, request: workf
 		return "", storage_refuse(publish_error, request.id, a)
 	}
 	record.revision = result.revision
-	item := workflowcli.Item{meta = record, digest = workflow_cli_digest_text(result.digest, a)}
-	return workflowcli.format_updated(item, request.output, a), 0
+	item := workflowcli.Item{meta = record}
+	digest_buffer: [64]u8
+	if request.output == .Json {
+		item.digest = hex_digest(digest_buffer[:], result.digest)
+	}
+	text, ok := workflowcli.format_updated_checked(item, request.output, reply)
+	if !ok || text == "" {
+		return "", workflow_cli_say("workflow update committed but reply unavailable. Check noko workflow show before retrying.")
+	}
+	return text, 0
 }
 
 @(private = "file")
-run_delete :: proc(owner: ^catalog.Owner, caller: catalog.Caller, request: workflowcli.Request, a: mem.Allocator) -> (output: string, code: int) {
+run_delete :: proc(owner: ^catalog.Owner, caller: catalog.Caller, request: workflowcli.Request, a: mem.Allocator, reply: mem.Allocator) -> (output: string, code: int) {
 	record, err := current_record(owner, caller, request.id, a)
 	if err != .None {
 		return "", storage_refuse(err, request.id, a)
@@ -368,11 +376,21 @@ run_delete :: proc(owner: ^catalog.Owner, caller: catalog.Caller, request: workf
 		return "", storage_refuse(apply_error, request.id, a)
 	}
 	catalog.release_receipt(&receipt)
-	return workflowcli.format_deleted(request.id, request.output, a), 0
+	text, ok := workflowcli.format_deleted_checked(request.id, request.output, reply)
+	if !ok || text == "" {
+		return "", workflow_cli_say("workflow delete committed but reply unavailable. Check noko workflow list before retrying.")
+	}
+	return text, 0
 }
 
 // args starts at the verb and passed workflowcli.claims.
 workflow_cli_main :: proc(args: []string) -> int {
+	return workflow_cli_main_with_reply(args, nil)
+}
+
+// The override's backing arena and allocator state live through command return.
+@(private)
+workflow_cli_main_with_reply :: proc(args: []string, override_allocator: Maybe(mem.Allocator)) -> int {
 	fr.native_ignore_sigpipe()
 	arena: virtual.Arena
 	if virtual.arena_init_growing(&arena) != nil {
@@ -380,6 +398,7 @@ workflow_cli_main :: proc(args: []string) -> int {
 	}
 	defer virtual.arena_destroy(&arena)
 	a := virtual.arena_allocator(&arena)
+	reply := override_allocator.? or_else a
 
 	request, refusal, diagnostic := workflowcli.parse(args, a)
 	if refusal != .None {
@@ -446,9 +465,9 @@ workflow_cli_main :: proc(args: []string) -> int {
 		if p != nil {return refuse(.Ownership, request.id, authored, a)}
 		if current == nil {return workflow_cli_say("noko: workflow: " + NO_WORKFLOW_TEXT)}
 		if request.verb == .Update {
-			output, code = run_update(current, caller, request, source, authored, a)
+			output, code = run_update(current, caller, request, source, authored, a, reply)
 		} else {
-			output, code = run_delete(current, caller, request, a)
+			output, code = run_delete(current, caller, request, a, reply)
 		}
 	case .Import, .Export:
 	}

@@ -166,37 +166,59 @@ format_show :: proc(item: Item, source: string, output: Output, compact: bool, s
 }
 
 format_updated :: proc(item: Item, output: Output, a: mem.Allocator) -> string {
-	out := strings.builder_make(a)
-	if output != .Json {
+	text, _ := format_updated_checked(item, output, a)
+	return text
+}
+
+// The caller owns the successful result and releases it with release_output.
+format_updated_checked :: proc(item: Item, output: Output, a: mem.Allocator) -> (string, bool) {
+	latch := Latch{parent = a}
+	out := strings.builder_make(latch_allocator(&latch))
+	defer strings.builder_destroy(&out)
+	if output == .Json {
+		strings.write_string(&out, `{"active":`)
+		write_bool(&out, item.meta.active)
+		strings.write_string(&out, `,"digest":`)
+		write_string(&out, item.digest)
+		strings.write_string(&out, `,"id":`)
+		write_string(&out, item.meta.id)
+		strings.write_string(&out, `,"revision":`)
+		strings.write_i64(&out, item.meta.revision)
+		strings.write_string(&out, `,"workflow_id":`)
+		write_string(&out, item.meta.id)
+		strings.write_byte(&out, '}')
+	} else {
 		strings.write_string(&out, item.meta.id)
-		strings.write_byte(&out, '\n')
-		return strings.to_string(out)
 	}
-	strings.write_string(&out, `{"active":`)
-	write_bool(&out, item.meta.active)
-	strings.write_string(&out, `,"digest":`)
-	write_string(&out, item.digest)
-	strings.write_string(&out, `,"id":`)
-	write_string(&out, item.meta.id)
-	strings.write_string(&out, `,"revision":`)
-	strings.write_i64(&out, item.meta.revision)
-	strings.write_string(&out, `,"workflow_id":`)
-	write_string(&out, item.meta.id)
-	strings.write_string(&out, "}\n")
-	return strings.to_string(out)
+	strings.write_byte(&out, '\n')
+	if latch.failed {return "", false}
+	text, err := strings.clone(strings.to_string(out), a)
+	if err != nil {return "", false}
+	return text, true
 }
 
 format_deleted :: proc(id: string, output: Output, a: mem.Allocator) -> string {
-	out := strings.builder_make(a)
-	if output != .Json {
+	text, _ := format_deleted_checked(id, output, a)
+	return text
+}
+
+// The caller owns the successful result and releases it with release_output.
+format_deleted_checked :: proc(id: string, output: Output, a: mem.Allocator) -> (string, bool) {
+	latch := Latch{parent = a}
+	out := strings.builder_make(latch_allocator(&latch))
+	defer strings.builder_destroy(&out)
+	if output == .Json {
+		strings.write_string(&out, `{"deleted":true,"id":`)
+		write_string(&out, id)
+		strings.write_string(&out, `,"workflow_id":`)
+		write_string(&out, id)
+		strings.write_byte(&out, '}')
+	} else {
 		strings.write_string(&out, id)
-		strings.write_byte(&out, '\n')
-		return strings.to_string(out)
 	}
-	strings.write_string(&out, `{"deleted":true,"id":`)
-	write_string(&out, id)
-	strings.write_string(&out, `,"workflow_id":`)
-	write_string(&out, id)
-	strings.write_string(&out, "}\n")
-	return strings.to_string(out)
+	strings.write_byte(&out, '\n')
+	if latch.failed {return "", false}
+	text, err := strings.clone(strings.to_string(out), a)
+	if err != nil {return "", false}
+	return text, true
 }
