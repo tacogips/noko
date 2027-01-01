@@ -574,6 +574,8 @@ main :: proc() {
 	}
 	// Durable verbs branch before the workflow fallback: status/cancel/
 	// resume always, and run only with a leading --store.
+	// An explicit named reply can claim this tail after the store and HTTP routes.
+	// Unclaimed tails go to standalone admission in their original order.
 	if len(args) >= 3 && args[1] == "workflow" &&
 	   (args[2] == "status" || args[2] == "cancel" || args[2] == "resume" || args[2] == "continue" || args[2] == "reconcile") {
 		os.exit(run_retention_exit(public_workflow_process_main(args[2], args[3:], &completed), &completed))
@@ -606,13 +608,9 @@ main :: proc() {
 	if len(args) >= 3 && args[1] == "workflow" && args[2] == "run" && workflowhttp.claims(args[3:]) {
 		os.exit(run_retention_exit(workflowhttp.process_main(args[3:], &completed), &completed))
 	}
-	// An explicit named reply can claim this tail after the store and HTTP routes.
-	// Unclaimed tails go to standalone admission in their original order.
 	if len(args) >= 3 && args[1] == "workflow" && args[2] == "run" {
-		if code, claimed := direct_named_alias_main(args[3:], &completed); claimed {
-			os.exit(run_retention_exit(code, &completed))
-		}
-		os.exit(run_retention_exit(phcli.run_main(args[3:], &completed), &completed))
+		os.exit(run_retention_exit(direct_named_alias_main(args[3:], &completed) or_else
+			phcli.run_main(args[3:], &completed), &completed))
 	}
 	// Definition validation and the legacy file digest forms.
 	if len(args) >= 3 && args[1] == "workflow" && args[2] == "validate" {
