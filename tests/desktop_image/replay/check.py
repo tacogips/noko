@@ -12,7 +12,7 @@ import subprocess
 import sys
 import tomllib
 
-from inventory import (HELD, HERE, LANES, LIVE, MODEL, ROOT, VECTOR, VECTOR_SHA, Command, Input,
+from inventory import (HELD, HERE, LANES, LIVE, MAX_BYTES, MODEL, ROOT, VECTOR, VECTOR_SHA, Command, Input,
                        Inventory, Rejected, _require, canonical_operand, check_modes, commands,
                        environment, expected_inventory, inventory, live_commands, producers)
 import proof_dispatch as dispatch
@@ -199,14 +199,23 @@ def check_plan(run: Path, plan: Plan, *, review, mutations_root):
     _require(type(plan) is Plan and all(type(group) is tuple for group in (
         plan.producers, plan.commands, plan.mutations, plan.preflights, plan.probe_modes)),
         "expected an immutable owner plan")
+    # Derive the complete roster from the frozen inventory and independent
+    # review inputs. Candidate commands supply neither positions nor operands.
     expected = owner_plan(run, expected_inventory(), modes, review, mutations_root)
-    _require(plan.producers == expected.producers, "wrong formal producer plan")
-    _require(plan.commands == expected.commands
-             and all(type(command.exit) is int and type(command.timeout) is int
-                     and type(command.unfiltered) is bool for command in plan.commands),
-             "wrong ordered owner command plan")
+    _require(len(plan.producers) == len(expected.producers), "wrong formal producer plan length")
+    for position, (actual, required) in enumerate(zip(plan.producers, expected.producers, strict=True)):
+        _require(type(actual) is dispatch.Producer and actual == required,
+                 f"wrong formal producer plan at {position}: {required.label}")
+    _require(len(plan.commands) == len(expected.commands), "wrong ordered owner command plan length")
+    for position, (actual, required) in enumerate(zip(plan.commands, expected.commands, strict=True)):
+        _require(type(actual) is Command and actual == required
+                 and type(actual.exit) is int and type(actual.timeout) is int
+                 and type(actual.unfiltered) is bool,
+                 f"wrong ordered owner command plan at {position}: {required.label}")
     _require(plan.mutations == expected.mutations, "wrong ordered owner mutation plan")
-    _require(plan.preflights == expected.preflights and plan.probe_modes == expected.probe_modes,
+    _require(plan.preflights == expected.preflights and plan.probe_modes == expected.probe_modes
+             and all(type(command.exit) is int and type(command.timeout) is int
+                     and type(command.unfiltered) is bool for command in plan.preflights),
              "wrong ordered owner auxiliary plan")
     return modes
 

@@ -363,10 +363,18 @@ class OwnerPlanTest(ScratchTest):
                 (f"{mode}-{prefix}-directed-", f"{mode}-{prefix}-random-"))) for prefix in ("held", "image"))
             self.assertEqual(sum(int(command.argv[1]) for command in live), 84620)
             self.assertEqual(len(live), 1107)
-            for previous, command, entry in zip(held, live, (*self.plan.directed, *self.plan.random), strict=True):
-                stream = Path(previous.argv[2]).parent.name
+            expected = ((stream, ordinal, entry)
+                        for stream, entries in (("directed", self.plan.directed), ("random", self.plan.random))
+                        for ordinal, entry in enumerate(entries))
+            binary = str(self.root / mode / "desktop-image-replay")
+            for previous, command, (stream, ordinal, entry) in zip(held, live, expected, strict=True):
                 label = f"image-{stream}"
-                self.assertEqual(command.argv, (previous.argv[0], str(entry.case.rows),
+                snapshot = self.root / mode / "snapshots" / stream / entry.case.name
+                self.assertEqual(previous.label, f"{mode}-held-{stream}-{ordinal}")
+                self.assertEqual(previous.argv, (binary, str(entry.case.rows), str(snapshot)))
+                self.assertEqual(previous.inputs, (Input(snapshot, entry.file_sha256),))
+                self.assertEqual(command.label, f"{mode}-{label}-{ordinal}")
+                self.assertEqual(command.argv, (binary, str(entry.case.rows),
                                  str(self.root / "current/products" / stream / entry.case.name)))
                 self.assertEqual(command.env, previous.env)
                 self.assertEqual(command.mode, mode)
@@ -374,25 +382,44 @@ class OwnerPlanTest(ScratchTest):
                 self.assertEqual(command.products, (check.dispatch.Use(label, (entry.case.name,)),))
 
     def test_plan_refuses_changed_formal_or_replay_positions(self):
+        for release, modes in (("", ("none",)), ("1", ("none", "speed"))):
+            with patch.dict(os.environ, ODIN_CHECK_RELEASE=release):
+                plan = self.owner_plan(modes)
+                self.assertEqual(self.check_plan(plan), modes)
+                roster = plan.commands
+                positions = {command.label: index for index, command in enumerate(roster)}
+                mode = modes[-1]
+                directed = positions[f"{mode}-image-directed-0"]
+                random = positions[f"{mode}-image-random-0"]
+                last = roster[-1]
+                other_mode = "speed" if mode == "none" else "none"
+                wrong_source = roster[directed].argv[-1]
+                for name, selected in (
+                    ("omitted", roster[:-1]),
+                    ("surplus", roster + roster[:1]),
+                    ("build order", roster[1:2] + roster[:1] + roster[2:]),
+                    ("replay order", roster[:directed] + roster[random:] + roster[directed:random]),
+                    ("wrong mode", roster[:-1] + (replace(last, mode=other_mode),)),
+                    ("wrong operand", roster[:-1] + (replace(last, argv=(*last.argv[:2], wrong_source)),)),
+                ):
+                    with self.subTest(modes=modes, change=name):
+                        self.assertNotEqual(roster, selected)
+                        with self.assertRaisesRegex(Rejected, "wrong ordered owner command plan"):
+                            self.check_plan(replace(plan, commands=selected))
+                for index, producer in enumerate(plan.producers):
+                    for changed in (replace(producer, label="other"),
+                                    replace(producer, argv=("check", MODEL))):
+                        with (self.subTest(modes=modes, producer=producer.label, changed=changed),
+                              self.assertRaisesRegex(Rejected, f"wrong formal producer plan at {index}:")):
+                            self.check_plan(replace(plan, producers=(
+                                *plan.producers[:index], changed, *plan.producers[index + 1:],
+                            )))
         with patch.dict(os.environ, ODIN_CHECK_RELEASE=""):
-            plan = self.owner_plan()
-            roster = plan.commands
-            for selected in (
-                roster[:-1], roster + roster[:1], roster[1:2] + roster[:1] + roster[2:],
-                roster[:1107] + roster[1214:] + roster[1107:1214],
-                roster[:-1] + (replace(roster[-1], mode="speed"),),
-                roster[:-1] + (replace(roster[-1], argv=(*roster[-1].argv[:2], roster[-2].argv[-1])),),
-            ):
-                with self.assertRaises(Rejected):
-                    self.check_plan(replace(plan, commands=selected))
-            for first in (replace(plan.producers[0], label="other"),
-                          replace(plan.producers[0], argv=("check", MODEL))):
-                with self.assertRaisesRegex(Rejected, "wrong formal producer plan"):
-                    self.check_plan(replace(plan, producers=(first, *plan.producers[1:])))
+            default_plan = self.owner_plan()
             with self.assertRaises(Rejected):
                 check.live_commands(self.root, self.plan, "speed")
         with patch.dict(os.environ, ODIN_CHECK_RELEASE="1"), self.assertRaises(Rejected):
-            self.check_plan(plan)
+            self.check_plan(default_plan)
 
     def test_live_rejects_changed_inventory_relative_and_aliased_roots(self):
         for bad in (replace(self.plan, random=self.plan.random[:-1]),
@@ -494,6 +521,10 @@ class OwnerPlanTest(ScratchTest):
                 construct()
             self.assertFalse((self.root / "current").exists())
             source.chmod(0o600)
+            source.write_bytes(b"x" * (MAX_BYTES + 1))
+            with self.assertRaisesRegex(Rejected, "invalid evidence file"):
+                construct()
+            self.assertFalse((self.root / "current").exists())
             source.write_bytes(b"wrong clean bytes")
             with self.assertRaisesRegex(Rejected, "differs from the clean fixture"):
                 construct()
