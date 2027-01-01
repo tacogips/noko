@@ -75,16 +75,51 @@ Use the existing record's active bit (including false), the target ID
 and the publication result's revision and digest. Never predict the
 revision, substitute a history version or reread a possibly newer head.
 
-In `odin/cmd/noko/workflow_cli_darwin.odin` keep
-`workflow_cli_main :: proc(args: []string) -> int` as the production entry.
-For deterministic host testing let it delegate with nil to a package-private
-`workflow_cli_main_with_reply :: proc(args: []string, override_allocator: Maybe(mem.Allocator)) -> int`.
-Keep arena creation and cleanup in that body. Resolve the optional allocator
-to the command arena by default. Append `reply: mem.Allocator` after
+### Amendment to preserve workflow selector coverage
+
+At `a2c15f8e3` the supplied `wlproj139.py` projection expected only the
+`inputs` cell to differ. The reported reconciliation in `wlcap139.txt`
+also lost 63 checkout inputs and the `cli:workflow package` candidate.
+`Selectors.downstream` in `scripts/migration/audit_ledger.py` follows
+the route predicate and exit to their entry procedures and then only
+their direct calls. The forwarding entry spends the second hop on
+`workflow_cli_main_with_reply`. This hides both the parser's case label
+and package files read while resolving calls in the real body.
+
+In `odin/cmd/noko/workflow_cli_darwin.odin` replace the forwarding entry
+and private helper header with one declaration at the entry's existing
+visibility. Keep the helper body intact under it, including the direct
+`workflowcli.parse(args, a)` call.
+
+```odin
+workflow_cli_main :: proc(args: []string, override_allocator: Maybe(mem.Allocator) = nil) -> int
+```
+
+The tracked Odin sources at that revision have one production caller,
+`main.odin:659–660`. Freeze the entire main blob
+`334b5d526290870b6107732cf66dd548da1599dd`, all 152 ordered exits,
+`workflowcli.claims(args[2:])` and `os.exit(workflow_cli_main(args[2:]))`
+between convert and checkout/create. Preserve all imports including
+`import workflowcli "../../workflowcli"` in both host files. The default
+preserves the call syntax. The procedure type gains a second parameter.
+Neither symbol is used as a procedure value, callback or table entry.
+Recheck all references on the implementation revision and stop for review
+if a one-argument procedure type is required. See
+`catalog_run_darwin.odin:202` for a defaulted Maybe in this package.
+
+The only other caller of the helper besides the forwarder is the same-package
+`mutation_child` in `workflow_cli_darwin_test.odin:234`. Change only its
+`.Workflow` call to
+`workflow_cli_main(args, mem.Allocator{mutation_reply_allocator, &probe})`.
+Remove the helper entirely. No alternate entry, duplicate parse or synthetic
+edge. Borrow argv synchronously. Keep the command's own growing arena and
+`reply := override_allocator.? or_else a`. Keep `reply: mem.Allocator` after
 `a: mem.Allocator` in the file-private `run_update` and `run_delete`,
 keeping their `(output: string, code: int)` returns. Only post-success
 reply construction uses this allocator. The test owns its backing arena
-and failure counter through command return. No global switch, environment
+and stationary failure counter through command return including close and
+write, reports the probe and destroys its separate arena once. No allocator
+state or output escapes. No global switch, environment
 hook, generic writer or mock publication.
 
 * For update JSON, use a local `[64]u8` and borrow
@@ -118,6 +153,38 @@ sequence snapshot and pin fence. No changes to catalog, shared sinks,
 traversal, visibility, transfer, parser, imports or model code.
 
 ## Required evidence before acceptance
+
+For this amendment the coordinator must retain the original failing
+witness and rerun that same comparison on the sealed repair. Use complete
+tracked trees for discovery. Sparse directory globs omit real inputs.
+Follow the reversible comparison in `current-ledger-witnesses.md`.
+
+* Independently project from the reviewed ledger tree (`b49fe5582`)
+  through all intervening changes to the repaired tree. Inventory every
+  added, removed and modified blob from Git, including test changes, and
+  distinguish scanned siblings from explicitly cited inputs. Derive the
+  expected maps and ordered candidates independently of the new audit
+  output. Compare the broken revision separately to account for all 63
+  paths by identity and the missing candidate. Require the original
+  `parse case label, source odin/workflowcli/workflowcli.odin:269–269 #475a38b49188d5d4`
+  at its original position. This is the `--source package` spelling.
+  Keep the same two-hop rule, aliases, sibling exclusions and raw spans.
+* Compare repeat full unmodified `audit_ledger.reconcile()` results with
+  the forward projection byte for byte. Invert only the reviewed changes
+  and recover the entire original artifact and baseline. Include checkout
+  and pinned Rust maps, all records, references, selector lists, reverse
+  links, counts, every group and findings prefix. Keep `mise.toml` in the
+  artifact with its existing baseline exclusion. Expect only the reviewed
+  `inputs` digest to differ from the pinned table. Any unexplained delta,
+  missing witness or incomplete reconstruction blocks acceptance. Even
+  inputs-only staleness leaves the ledger gate open pending separate review.
+  No report, pin, scanner, gate or expectation edits here.
+* Rerun the original failure case and the full selected suites below on
+  the repair, including `workflow_mutation_replies(t)` under the counted
+  command test and real one-argument CLI dispatch. Retain all existing
+  positive and negative controls. Bind projections, artifacts and complete
+  log paths with final exit statuses to their revisions. Earlier runs and
+  source inspection cannot establish a pass.
 
 1. Extend `refused_allocations_never_shorten_a_rendering` in
    `odin/workflowcli/latch_test.odin`. Sweep each real allocation and resize
