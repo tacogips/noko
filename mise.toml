@@ -6332,7 +6332,9 @@ for mode in $check_modes; do
   counted odin/publiccatalog/store "$work/public-store-$mode.log" $linked -out:"$work/public-store-$mode"
   counted tests/graphql_public_catalog/consumer "$work/public-consumer-$mode.log" $flags -out:"$work/public-consumer-$mode"
   counted odin/webdispatch "$work/public-dispatch-$mode.log" $linked -out:"$work/public-dispatch-$mode"
-  counted odin/webhost "$work/public-webhost-$mode.log" $linked -out:"$work/public-webhost-$mode"
+  mkdir -m 700 "$scratch/custody-$mode"
+  custody=$(cd -P "$scratch/custody-$mode" && /bin/pwd -P)
+  counted odin/webhost "$work/public-webhost-$mode.log" $linked -define:WEB_ACCOUNT_HOST_TESTS=true -define:WEB_ACCOUNT_HOST_TEST_ROOT="$custody" -out:"$work/public-webhost-$mode"
   counted odin/webcli "$work/public-webcli-$mode.log" $linked -define:WEB_ACCOUNT_CLI_TESTS=true -out:"$work/public-webcli-$mode"
   # One checker thread, as other noko gates use.
   counted odin/cmd/noko "$work/public-cmd-$mode.log" $linked -thread-count:1 -vet-packages:main -out:"$work/public-cmd-$mode"
