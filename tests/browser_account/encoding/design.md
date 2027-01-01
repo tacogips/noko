@@ -221,3 +221,183 @@ replay from init, packed V in both engines, independent receipt, joins,
 effects, assets and installed acceptance. No B qualification or replay
 credit. Keep all disabled and live refusals, no live admission, session
 activation, C reads or dispatch. No hosts, credentials, store or network.
+
+## Independent offline extension at d03b5323b48c3119267b188869a2731994cb4867
+
+Design for independent review before implementation. The earlier 14/8/6/6
+counts describe the reviewed subset at `723d160c23f4678c28d51d14618a06e232ec7a71`.
+Preserve that source SHA-256
+`5514783aeb74db61f1a93b3ead7923f9b35c86198b23e42cfe2452a229184d65`,
+ivect98a–e including failed drivers and the reused length receipt,
+the ivect98e.log ledger digest in [census-evidence.md](../inventory/census-evidence.md#encoding-observations-on-2027-01-01)
+and bsafe122.log as history only. Reuse the two SHA-256 pins under
+Authority and review. Freeze these additional Git blobs at the design base.
+
+| Source | Blob |
+|---|---|
+|odin/webauth/encoding.odin|82f4fc07fae8486a63db61f3d84ac020253a222d|
+|odin/webauth/verify.odin|48e2eaa519507c77cde261e818f6b18cfed6dff6|
+|odin/webauth/policy.odin|550dec82b50d80fe85668bb74173f9725e074222|
+|odin/authusers/authusers.odin|ffa6dfa8810d3b239bd999e1ab5be33a7f90d472|
+|odin/webauth/proofs/AccountBoundsVectors.lean|4b37159f17b879ed503612ca97872d0b4531d8b0|
+|tests/browser_account/inventory/theorems.json|7fef0754d319b5d15d66b776afd64275b74056a3|
+
+### Complete the existing traversal once
+
+Only `tests/browser_account/encoding/encoding_test.odin` changes at implementation.
+In `account_bounds_encoding_vectors` expand the prefix in place. Keep the six
+literal anchors 0000, 0001, 0002, 0016, 0032 and 1023 at their numeric
+positions. Insert 0003–0015 (13), 0017–0031 (15) and 0033–1022 (990),
+1,018 additions. Use fixed typed Probe literals, in bounded batches if
+needed, with one cursor and one set of counts across batches. Require
+the full `encoding.` prefix and four consecutive decimal digits matching
+the next input index from 0 through 1023, then exactly the eight named
+encodingBytes rows above in order. No companion smoke traversal, generated
+oracle, arithmetic-derived answers, round trip or runtime inventory access.
+
+Independently compare the actual literals position by position to
+vectors.json:76–175,1012–2037 before accepting execution. Check the exact
+nine column names, types and values in order, including ID, null only at
+zero (absent Short with capacity zero), every present short capacity,
+underscore count and literal suffix. Check the fixed byte rules, omitted
+fields and fieldWidths references 16→22, 32→43 and 1023→1364. Match
+each ID and operand to the 1,024 encodingLengthMatches guards and the
+applicable width guards at AccountBoundsVectors.lean:354–2427. Preserve
+the stream equations, capacity inequalities and 4094 ceiling above.
+Neither stream counts nor numerator are native observations. Reject even
+count-preserving substitution, duplication, gaps, reordering or type drift.
+
+Keep the file-private compare_encoding and compare_encode, shape checks,
+disjoint fixed scratch, borrowed lifetimes and field order under Calls and
+first difference. For repeated 255 require 1,024 length and exact matches
+(including zero), seed 165, check success, returned length and each literal
+run and suffix independently in text and destination before reuse. Require
+1,023 reseeded short refusals with false, empty text and every offered byte
+unchanged. Preserve mixed AP_vAQ at six and unchanged refusal at five,
+the two exact counts and byte prefixes for _w and __8, and false alone
+for _w==, __8=, _x and __9 with the capacities above. Beyond remains a
+generic success at 1366 with 1365 underscores and w, numerator 4098 outside
+4094, no short. Increment only after a full match. Assert completed = 1032,
+exacts = 1026 length/encode pairs, shorts = 1024 and decodes = 6. Stop
+both selections on their own first difference with only case ID and static
+field via testing.expectf. Never print fixture contents.
+
+### Distinguish ID refusal from downstream refusal
+
+Add a separate `@(test) account_credential_id_boundaries :: proc(t: ^testing.T)`
+in the same file. Add `au "noko:authusers"` alongside wa and core:testing.
+Use the following existing public signatures (mem denotes core:mem in the
+supplier). Keep any new row type or helper file-private.
+
+```odin
+// au
+valid_credential_id :: proc "contextless" (text: string) -> bool
+// wa
+verify_registration :: proc(input: Registration_Input, allocator: mem.Allocator) -> (out: au.Credential, err: Error)
+verify_assertion :: proc(input: Assertion_Input, stored: au.Credential, allocator: mem.Allocator) -> (sign_count: u32, backup_eligible: bool, err: Error)
+```
+
+First require au.MAX_CREDENTIAL_ID_BYTES == 1023, au.MAX_CREDENTIAL_ID_TEXT
+== 1364 and wa.MAX_CLIENT_DATA_BYTES == 16384 independently of fixture
+construction. Use ordered literal cases with string case ID, int raw size,
+string text and type, bool syntax and wa.Error expected on each path.
+Use public-key except for wrongType where type is public-key-x. All raw
+bytes are 255. U(k) below denotes exactly k literal underscore bytes.
+
+| Case | Raw size | Text | Syntax | Registration and assertion |
+|---|---:|---|---|---|
+|empty|0|`""`|false|.Unauthorized|
+|one|1|`_w`|true|.Invalid_Request|
+|max|1023|U(1364)|true|.Invalid_Request|
+|over|1024|U(1365) then `w`|false|.Unauthorized|
+|single|1|`_`|false|.Unauthorized|
+|padding|1|`_w==`|false|.Unauthorized|
+|spare|1|`_x`|false|.Unauthorized|
+|alphabet|1|`/w`|false|.Unauthorized|
+|mismatch|1|`AA`|true|.Unauthorized|
+|wrongType|1|`_w`|true|.Unauthorized|
+
+The test owns local [1024]u8 raw, [1366]u8 text (1365 underscores then
+w), zero [16385]u8 client data and a synthetic au.Id with bytes 1 through
+16. Check bounds before slicing. Borrow the fixed text prefix or whole
+buffer as string, otherwise use literals. Never use codec output here.
+For each row call au.valid_credential_id first, then directly call both
+verifiers in registration, assertion order even for invalid syntax on a
+matching observation. Supply wa.Registration_Input and wa.Assertion_Input
+with type and id strings, raw_id and client_data_json byte slices.
+For assertion set stored to au.Credential with id equal to the offered
+text even on mismatch or empty, user equal to the synthetic ID, and pass
+the identical 16 bytes as user_handle. Zero all other fields. Pass
+context.allocator to each call. These paths return before parsing or
+allocation. Keep inputs alive and immutable through both comparisons,
+consume any borrowed ID immediately, retain nothing and publish nothing.
+No heap fixtures, shared state, signature work, key material or store.
+
+Compare in order syntax, registration.err, registration.credential
+(all fields equal au.Credential{}), assertion.err, assertion.sign_count
+(zero), assertion.backup_eligible (false). Require 10 completed rows,
+10 syntax checks (4 true, 6 false), 10 calls per verifier (2 Invalid_Request,
+8 Unauthorized each), 10 zero credentials and 10 zero/false pairs.
+AA is canonical for a different byte and type is invisible to syntax.
+At verify.odin:87–103,201–204,247–261 the two legal matching pairs
+reach the oversized client-data refusal one byte above policy.odin:21.
+Matching stored fields prevent an intervening assertion refusal. Every
+other pair must refuse earlier. Generic encoding success at 1024 coexists
+with verifier refusal. The internal 1364-byte buffer can mask removal of
+the raw upper guard alone. No branch coverage, HTTP result, authentication
+success or B admission follows from these observations.
+
+### Frozen native controls and evidence
+
+Use separate exact selections `-tests:account_bounds_encoding_vectors`
+and `-tests:account_credential_id_boundaries` in package encoding.
+Retain all six exact substitutions and deltas above for the first selection,
+including the corrected spare-bit guard. Their respective first differences
+remain 0001 length, 0000 exact.ok, 0001 exact.text, 0001 short.bytes,
+rejectPaddingOne decode.ok and rejectSpareFour decode.ok with full IDs.
+Freeze five further single-site edits independently.
+
+| Selection | Unique edit within named procedure | First case / field | Clean → changed |
+|---|---|---|---|
+|vectors|encoding.odin:9 base64url_length insert `if n == 3 {return 5}` immediately before return|encoding.0003 / length|4 → 5|
+|boundaries|verify.odin:88 check_credential_id change `len(raw_id) > au.MAX_CREDENTIAL_ID_BYTES` to `len(raw_id) >= au.MAX_CREDENTIAL_ID_BYTES`|max / registration.err|.Invalid_Request → .Unauthorized|
+|boundaries|verify.odin:202 verify_registration delete only `check_credential_id(input.type, input.id, input.raw_id) or_return`|empty / registration.err|.Unauthorized → .Invalid_Request|
+|boundaries|verify.odin:256 verify_assertion delete only that same call in this procedure|empty / assertion.err|.Unauthorized → .Invalid_Request|
+|boundaries|authusers.odin:207 valid_credential_id change `len(text) > MAX_CREDENTIAL_ID_TEXT` to `len(text) >= MAX_CREDENTIAL_ID_TEXT`|max / syntax|true → false|
+
+The n=3 edit escapes the old subset. The assertion bypass must still
+match empty registration and its zero result. Scope each deletion by
+procedure because the line occurs twice. Require independent review of
+these predictions and the implementation. Coordinator alone freezes the
+exact new test and all clean and edited source hashes, rekeys binaries
+and all eleven controls, and executes in isolated copies with tracked
+production unchanged. Require named clean completions with exit 0, then
+successful builds and exit 1 for precisely the predicted assertion after
+identical preceding matches on each edited selection. Apply all failure
+rules above. Record commit, source closure, tool versions, full flags,
+selection, edit and binary hashes, counts or first difference, final exit,
+cleanup, complete log path and digest per invocation. Reject missing,
+extra, reordered, stale, unsafe, corrupt or truncated evidence.
+
+Check actual test exports separately from production across modes.
+The direct au import reaches an existing transitive dependency. Expect
+the same 11 local test-build files including authusers_test.odin and
+webauth_test.odin and unchanged production dependencies. Preserve the
+coordinator plan above including debug -o:none, bounds, nil-deref,
+uninitialized and atomic-access vets, fatal bad memory, address and thread
+sanitizers, supplier and importer suites, safety, packages, check modes,
+migration ledger, default and release web gates and full integration once.
+
+All Reuse and limits obligations remain open. Preserve both proof entries,
+the original prefix, guard set, Std closure and 104/58 and 113/58 audits.
+No new state machine or exact algorithm arises here, hence no additional
+formal execution. Keep the existing prerequisites for any future such
+change. No manifest, gate, workflow, census, join, asset or ledger refresh.
+Even a complete native sweep remains provisional until exact sections,
+both proof receipts, external digest and immutable ledger are sealed and
+ceremony.py bounds consumes ceremony.json alone in place of literals.
+Preserve binding and independent ownership/race gates, A reconciliation,
+all replay and negative controls, the numeric installer boundary and
+relocated offline installed witnesses. Enrollment, revocation and the
+separate grant-scoped reader journey remain open. No C reads, writes or
+instance dispatch. This section records source inspection only.
