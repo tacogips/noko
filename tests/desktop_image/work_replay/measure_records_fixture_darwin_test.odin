@@ -31,8 +31,10 @@ MEASURE_RECORD_KAT_0 :: Measure_Record_KAT{
 
 @(private = "file")
 MEASURE_RECORD_KAT_1 :: Measure_Record_KAT{
-	7702, 751, "49efe9e6dfdaca44715d74eac068a3af8763a406050e518302584bcffdf4e243",
-	"53166d40301d5da71f245bcfac70df57975bb1983abb5110b18dc48637332f3e",
+	// Python fixture_vectors with 939 workspace bytes and 1018 toolchain
+	// bytes, each with a slash at zero-based multiples of 200.
+	7702, 751, "1f7615dccb6d4f1c2ca871ac1c3a6ff9bd31b345f4f3eb081c96cccd469c518f",
+	"f1b792bdf59dac907ab185ce36a0a2a71c1a08aac135866aeb89ad12dffffa60",
 	"b7a36d97a9ac46651bedcaa77d8b82b8cd3250d6c4c6415e2b72171bd461d174",
 }
 
@@ -216,6 +218,15 @@ work_measure_records_known_answers :: proc(t: ^testing.T) {
 			dd.ID{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67})
 		testing.expect_value(t, got.bundle.generation,
 			dd.ID{0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88})
+		if i == 1 {
+			// Python's first argv[0] has 1023 bytes, with its second
+			// slash at word offset 200. Pin the word before its digest.
+			testing.expect_value(t, string(build[379:384]), "\x00\x00\x03\xff/")
+			testing.expect_value(t, string(build[582:585]), "t/t")
+			testing.expect_value(t, string(build[1401:1406]), "/odin")
+		}
+		// The bundle first depends on the build at wire offset 42.
+		testing.expect_value(t, string(bundle[42:74]), string(got.build.digest[:]))
 		measure_record_test_hash(t, got.build.digest, kat.build_sha256)
 		measure_record_test_hash(t, got.bundle.digest, kat.bundle_sha256)
 		measure_record_test_hash(t, got.tree, kat.tree_sha256)
