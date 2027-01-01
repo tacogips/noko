@@ -168,7 +168,15 @@ identical. Never edit the tracked codec. Predictions for review follow.
 |ALPHABET final `0123456789-_` → `0123456789-/`|encoding.0001 / exact.text|first byte 95 → 47|
 |encoder guard body `{return "", false}` → `{if len(dst) > 0 {dst[0] = 0}; return "", false}`|encoding.0001 / short.bytes|byte 0, 165 → 0|
 |digit_of `case '_':` → `case '_', '=':` with the same return 63|encoding.rejectPaddingOne / decode.ok|false → true|
-|final decode guard `bits > 0 &&` → `bits > 6 &&`|encoding.rejectSpareFour / decode.ok|false → true|
+|final decode guard `value & ((1 << u32(bits)) - 1) != 0` → `bits > 6 && value & ((1 << u32(bits)) - 1) != 0`|encoding.rejectSpareFour / decode.ok|false → true|
+
+Each original occurs once in the pinned body, on lines 9, 14, 6, 14,
+45 and 67 respectively. Controls 2 and 4 edit different parts of the
+same line in separate copies. For control 6, `_w` and `__8` have zero
+spare bits in value, and both padded inputs fail in `digit_of` before
+the guard. For `_x`, one byte fits and the four remaining bits are
+`0001`. The clean guard rejects them. With `bits == 4`, the added
+condition skips rejection and the decoder returns true.
 
 Require successful compilation, identical preceding matches and exactly
 the indicated first assertion failure with normal test failure exit.
