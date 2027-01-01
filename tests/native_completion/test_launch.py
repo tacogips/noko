@@ -797,7 +797,9 @@ class LaunchFixture(unittest.TestCase):
     def test_mode_shell_replies_are_exact(self):
         script = self.root / "scripts/check-modes.sh"
         source = script.read_text()
-        for extra in ("check_noko=.raven/bin/noko", "check_tool=speed",
+        with patch.dict(os.environ, {MODE: "1"}, clear=True):
+            wrong_mode_path = check_modes.noko().relative_to(ROOT)
+        for extra in (f"check_noko={wrong_mode_path}", "check_tool=speed",
                       "check_noko=.raven/check/../check/noko", "printf '\\n'"):
             with self.subTest(extra=extra):
                 script.write_text(source + "\n" + extra + "\n")
