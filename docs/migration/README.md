@@ -244,9 +244,9 @@ mise exec -- python -B scripts/migration_inventory.py --riela ../riela
 
 ## Approval and integration
 
-Use gpt-6.3-astra (codex-agent) only for the initial design. gemini-4-neon
-(antigravity-agent) reviews the design and proofs and performs the final
-review, blocking only on P0/P1 defects. A separate gemini-4-neon
+Use gpt-6.3-astra (codex-agent) only for the initial design. claude-opus-5-6
+(claude-code-agent) reviews the design and proofs and performs the final
+review, blocking only on P0/P1 defects. A separate claude-opus-5-6
 design-revision step revises rejected designs and repairs their proofs; it
 never approves its own work. claude-sonnet-5-6 (claude-code-agent)
 implements, tests and corrects rejected implementations. All use medium effort.

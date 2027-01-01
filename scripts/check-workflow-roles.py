@@ -10,24 +10,27 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 CODEX = ("codex-agent", "gpt-6.3-astra", "codexAdditionalArgs")
-NEON = ("antigravity-agent", "gemini-4-neon", "antigravityAdditionalArgs")
+OPUS = ("claude-code-agent", "claude-opus-5-6", "claudeAdditionalArgs")
 SONNET = ("claude-code-agent", "claude-sonnet-5-6", "claudeAdditionalArgs")
 PROFILES = {
     "design": CODEX,
-    "design-review": NEON,
-    "review": NEON,
+    "design-review": OPUS,
+    "review": OPUS,
     # An editor, not an approval step: a separate review still judges its work.
-    "design-revision": NEON,
+    "design-revision": OPUS,
     "implement": SONNET,
     "test": SONNET,
 }
-ARG_KEYS = {profile[2] for profile in PROFILES.values()}
+# Include inactive providers so their argument keys are still rejected.
+ARG_KEYS = {"codexAdditionalArgs", "claudeAdditionalArgs", "antigravityAdditionalArgs"}
 # Speed, effort or fallback controls must never be carried by a node.
 FOREIGN_KEYS = {"speed", "speedMode", "serviceTier", "fast", "fastMode",
                 "reasoningEffort", "modelReasoningEffort", "fallbackModel",
                 "fallbackBackend", "fallback"}
 REVIEWERS = ("design-review", "review")
-STALE_TEXT = re.compile(r"\b(?:Sol|Terra)\b|gpt-6\.[12]-|Sonnet 5\.5 for|sol-6|terra-6", re.I)
+STALE_REVIEW = re.compile(r"\bneon\b|\bantigravity-agent\b", re.I)
+STALE_TEXT = re.compile(
+    STALE_REVIEW.pattern + r"|\b(?:Sol|Terra)\b|gpt-6\.[12]-|Sonnet 5\.5 for|sol-6|terra-6", re.I)
 CHECKED_IN = ("adapter", "aicli", "cliargs", "flowapi", "flowgraph", "flowrun", "pdfcli")
 LINEAR = ("adapter", "cliargs", "aicli", "pdfcli", "flowgraph")
 BRANCHING = ("flowapi", "flowrun")
@@ -80,6 +83,8 @@ def check_profile(label, role, node):
     require(not extra, f"{label} {role} carries foreign argument key {sorted(extra)}")
     banned = FOREIGN_KEYS & set(node)
     require(not banned, f"{label} {role} carries override {sorted(banned)}")
+    misplaced = (ARG_KEYS | FOREIGN_KEYS) & set(node.get("variables") or {})
+    require(not misplaced, f"{label} {role} carries arguments or overrides in variables {sorted(misplaced)}")
 
 
 def check_profiles(label, base, review_sandbox="workspace-write"):
@@ -94,6 +99,7 @@ def check_profiles(label, base, review_sandbox="workspace-write"):
         node = nodes[step["nodeId"]]
         if node.get("nodeType") == "command":
             stray = ({"executionBackend", "model", "effort"} | ARG_KEYS) & set(node)
+            stray |= ARG_KEYS & set(node.get("variables") or {})
             require(not stray, f"{label} command {step_id} carries agent keys")
             continue
         require(step_id in PROFILES and node.get("id") == step_id,
@@ -238,8 +244,8 @@ def check(pkg, workflows=Path(".riela/workflows")):
 COMPLETION_CODEX_ARGS = ["--disable", "fast_mode", "--disable", "ultrafast_mode"]
 COMPLETION = {
     "noko-completion-plan": {"plan": "gpt-6.3-astra"},
-    "noko-completion-slice": {"design": "gpt-6.3-astra", "design-review": NEON[1],
-                              "implement": "gpt-6.2-sol", "implementation-review": NEON[1]},
+    "noko-completion-slice": {"design": "gpt-6.3-astra", "design-review": OPUS[1],
+                              "implement": "gpt-6.2-sol", "implementation-review": OPUS[1]},
 }
 COMPLETION_ROUTES = {
     "noko-completion-plan": {"plan": [("plan-check", None)], "plan-check": [("plan", "!(passed)")]},
@@ -264,8 +270,8 @@ def check_completion(label, workflows):
     require({n: node["model"] for n, node in agents.items()} == COMPLETION[label], f"{label} invalid models")
     for name, node in agents.items():
         codex = node["model"].startswith("gpt-")
-        key = "codexAdditionalArgs" if codex else NEON[2]
-        require(node["executionBackend"] == ("codex-agent" if codex else NEON[0]), f"{label} {name} backend")
+        backend, _, key = CODEX if codex else OPUS
+        require(node["executionBackend"] == backend, f"{label} {name} backend")
         variables = node.get("variables", {})
         expected = COMPLETION_CODEX_ARGS if codex else []
         require(node["effort"] == "medium" and variables.get(key) == expected,
@@ -275,6 +281,7 @@ def check_completion(label, workflows):
         if name.endswith("review"):
             prompt = (workflows / label / node["promptTemplateFile"]).read_text()
             require("Review only." in prompt and "P0/P1" in prompt, f"{label} {name} lacks the review policy")
+            require(not STALE_REVIEW.search(prompt), f"{label} {name} prompt names a stale role or model")
     print(f"{label} roles and routing verified")
 
 

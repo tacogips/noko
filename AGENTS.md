@@ -102,15 +102,15 @@ attempt. Keep the reviewed design, proofs and independent gates intact.
 ## Workflow roles
 
 All migration agents use medium effort and exactly one provider argument
-vector for their own backend (`codexAdditionalArgs`, `antigravityAdditionalArgs`
-or `claudeAdditionalArgs`), empty unless a reviewed policy says otherwise.
+vector for their own backend (`codexAdditionalArgs` or `claudeAdditionalArgs`),
+empty unless a reviewed policy says otherwise.
 Never carry another provider's flags, speed modes or high/fast overrides.
 
 | Role | Backend | Model |
 | --- | --- | --- |
 | First design only | codex-agent | gpt-6.3-astra |
-| design-review and independent final review (P0/P1 only) | antigravity-agent | gemini-4-neon |
-| design-revision and its design proof repairs (editor, never approver) | antigravity-agent | gemini-4-neon |
+| design-review and independent final review (P0/P1 only) | claude-code-agent | claude-opus-5-6 |
+| design-revision and its design proof repairs (editor, never approver) | claude-code-agent | claude-opus-5-6 |
 | implement, test and any other edit | claude-code-agent | claude-sonnet-5-6 |
 
 design-revision edits with workspace-write and never approves its own work;
@@ -121,19 +121,18 @@ Reviewers write their report and verdict only. They never edit work, repair
 proofs, waive a gate or authorize their own acceptance, and an unavailable
 reviewer leaves the stage open with no silent fallback. Keep the proof and
 verification commands in the workflow. `scripts/check-workflow-roles.py`
-checks the seven `.riela/workflows/noko-*` bundles and every generated job.
+checks the seven migration bundles, the two completion bundles and every generated job.
 
 ## Completion workflows
 
-The owner set these roles on 2026-12-27 for the bundles `noko-completion-plan` and
-`noko-completion-slice`, which finish the migration. They replace the table above
-for these two bundles only. All use medium effort. Disable both Fast and
-Ultrafast for every Codex step, including resumed work.
+The bundles `noko-completion-plan` and `noko-completion-slice` finish the
+migration and use the roles below. All use medium effort. Disable both Fast
+and Ultrafast for every Codex step, including resumed work.
 
 | Completion role | Agent | Model name |
 | --- | --- | --- |
 | plan and gap judgement, design | codex-agent | gpt-6.3-astra |
-| design-review, implementation-review | antigravity-agent | gemini-4-neon |
+| design-review, implementation-review | claude-code-agent | claude-opus-5-6 |
 | implement | codex-agent | gpt-6.2-sol |
 
 Run `mise exec -- python -B scripts/migration/completion.py` from a clean checkout.

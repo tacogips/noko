@@ -135,11 +135,11 @@ ROLES = {
     resource bounds, ownership and integration tests. Author proofs/TITLE.lean with
     meaningful general theorems and no postulates, admissions or placeholders.
     Do not edit production code or tests.""",
-    "design-revision": """gemini-4-neon on antigravity-agent, as an editor and never an approver. Revision and every design proof repair belong here, never to the first design: create missing proofs or revise the current design.md and its proofs in response
+    "design-revision": """claude-opus-5-6 on claude-code-agent, as an editor and never an approver. Revision and every design proof repair belong here, never to the first design: create missing proofs or revise the current design.md and its proofs in response
     to the latest review or verification failures. Retain correct decisions and proofs. Do not
     change production code, tests or approvals. A separate review step judges your revision.
     Return a summary of the corrections.""",
-    "design-review": """gemini-4-neon on antigravity-agent, P0/P1 only. You cannot edit work, repair proofs, waive
+    "design-review": """claude-opus-5-6 on claude-code-agent, P0/P1 only. You cannot edit work, repair proofs, waive
     verification or issue acceptance records; only the command gates accept. If this review
     is unavailable the stage stays open. Independently review design, write design-review.md starting
     APPROVED only on acceptance. Independently inspect proofs/TITLE.lean and its evidence.
@@ -172,7 +172,7 @@ ROLES = {
     strict exit status and tests.md. check.py must run Lean/Odin differential cases,
     allocation failures and pristine-mutant-restored controls. Keep proofs fixed.
     Riela command nodes run both Odin modes, Raven, replay and check.py.""",
-    "review": """gemini-4-neon on antigravity-agent, P0/P1 only; you cannot edit code, repair proofs,
+    "review": """claude-opus-5-6 on claude-code-agent, P0/P1 only; you cannot edit code, repair proofs,
     waive checks or authorize your own review. An unavailable review leaves the job open. Inspect full sources, design and reference behavior. Inspect only
     the log in the current direct verify message payload, using the current Riela input
     metadata to identify that message; reject if its identity or log cannot be verified.
