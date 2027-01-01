@@ -1056,3 +1056,57 @@ plan passed 42 package tests including six plan controls
 mode checks passed (`iwdeps83i.log`, `iqdeps83i.log`, `safety83i.log`,
 `modes83i.log`). The full command, actual paired observations, projection
 and operator acceptance remain separate obligations.
+
+## Full passive approval inventory and private work probes on 2027-01-01
+
+The Darwin command at `8706df8c7` consumed the held original manifest
+and corpus parents. All three commands exited 0 with `inventoryMatched`
+true, `accepted` false and zero native comparisons. The reviewed Q source
+is `70305988e`, with Raven `9fb5bc05a`. The combined tree at `60b3d79af`
+contains the same consumer sources. The report identity is the actual
+compiled revision, not the model revision.
+
+| Corpus | Files | Rows | ITF bytes | Seconds |
+| --- | ---: | ---: | ---: | ---: |
+| Directed | 1,184 | 162,512 | 72,872,851 | 3.278 |
+| Continuation | 60 | 7,966 | 3,571,695 | 0.171 |
+| Seeded | 1,000 | 1,025,000 | 459,331,356 | 19.528 |
+
+The first run refused directed entry 7, row 9 (zero based). Q's
+`siteOperand` uses the operation itself at exactly 29 sites. The independent
+scan counted 29, 3 and 7 occurrences of the equal pairs in the three
+corpora. The decoder now admits exactly these additional pairs. It keeps
+the primitive, packed and symbolic checks. No model, witness or limit
+changed. See `aqrun85a.log`, `qscan85.log`, `iqbuild85b.log`,
+`iqmix85a.log` and `aqrun85b.log`. Wrong pin, traversal, aliased parents,
+truncation, drift, symlinks and missing members failed. Broken output
+and both unsupported commands exited 3. The full pipe test now compares
+exact flags immediately before and after the command, after filling the
+pipe changes the Darwin flags (`iqmain85a.log`, `iqmain85b.log`).
+
+The work selector now retains the pinned name after checking complete
+entry equality while the manifest bytes are still live. At `9948c0ae3`
+an isolated probe checked the 1,062 directed inputs on both sides of
+selection, every expected row of 0293, five seed files and cleanup.
+The first probe used an unsupported test argument. The corrected
+`-tests:` invocation and disabled control are in `wpilot85b.log`
+and `wexec85b.log`.
+
+The long-path record control initially used two stale hashes. Both pairs
+of hashes were independently reproduced using the literal Python vectors
+and record layouts (`iwrecords85a.log`, `wref85.log`, `iwrecords85b.log`).
+A separate network-denied probe at `60b3d79af` checked 21 distinct
+identities and all private export, directory and sentinel contents and
+modes. Both snapshot hashes, the 2,728-byte build and 751-byte bundle
+hashes and the tree hash matched the Python calculations on the actual
+private paths (`wpilot86a.log`, `wexec86a.log`). No tool vector ran.
+
+The 65 approval and 64 work package tests passed, including address and
+thread sanitizer runs. See `iqmix85a.log`, `iwjoin86r.log`,
+`iqasan86q.log`, `iqtsan86q.log`, `iwasan86q.log`, `iwtsan86q.log`.
+Source, dependency and build policy checks are recorded in
+`ival84a.log`, `ival84r.log`, `ival85w.log`, `ival85j.log`,
+`ival86r.log`, `ival86q.log`, `iqdeps86q.log`, `iwdeps86q.log`,
+`safety86q.log` and `modes86q.log`. The next steps include staging,
+actual engine and authority observations and independent comparison.
+No W or Q transition is credited by these probes.
