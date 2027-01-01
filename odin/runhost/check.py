@@ -39,6 +39,7 @@ sys.path.append(str(ROOT / "tests"))
 import check_modes  # noqa: E402
 import native_tests  # noqa: E402
 import pool  # noqa: E402
+from quint_version import pinned_quint_version  # noqa: E402
 
 results = []
 # The rows of the stage group that runs in this thread, joined in plan order later.
@@ -77,7 +78,8 @@ def note(stage_name, ok, what):
 
 
 def find_quint():
-    """A standalone Mach-O quint 0.35.0 ahead of any Node shim."""
+    """A standalone Mach-O quint matching mise.toml ahead of any Node shim."""
+    version = pinned_quint_version(ROOT)
     magics = {b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"}
     for entry in ENV.get("PATH", "").split(os.pathsep):
         path = Path(entry) / "quint"
@@ -92,11 +94,11 @@ def find_quint():
         if head not in magics:
             continue
         try:
-            out = subprocess.run([str(real), "--version"], capture_output=True,
-                                 text=True, timeout=60).stdout
+            result = subprocess.run([str(real), "--version"], capture_output=True,
+                                    text=True, timeout=60)
         except (OSError, subprocess.TimeoutExpired):
             continue
-        if "0.35.0" in out:
+        if result.returncode == 0 and result.stdout.strip() == version:
             return real
     return None
 
@@ -104,7 +106,7 @@ def find_quint():
 def stage_tools():
     quint = find_quint()
     if quint is None:
-        return note("tools", False, "no standalone Mach-O quint 0.35.0 on PATH")
+        return note("tools", False, "no standalone Mach-O quint on PATH matching mise.toml")
     ENV["PATH"] = str(quint.parent) + os.pathsep + ENV.get("PATH", "")
     state["quint"] = quint
     ok = note("tools", True, f"quint {quint}")

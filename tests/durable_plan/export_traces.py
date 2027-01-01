@@ -2,7 +2,7 @@
 
 Usage: python -I -B tests/durable_plan/export_traces.py QUINT OUT_DIR [SEED]
 
-QUINT is the pinned quint 0.35.0 binary. OUT_DIR must be a new or empty
+QUINT is the Quint binary pinned in mise.toml. OUT_DIR must be a new or empty
 private directory under the checkout .raven or a run directory. The script
 typechecks odin/runhost/durable_plan.qnt, runs every directed `_run` with a
 fixed seed, writes one `NAME.itf.json` per witness, then checks the

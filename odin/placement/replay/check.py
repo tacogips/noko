@@ -12,7 +12,7 @@ exit 1. Only a complete run exits 0. It claims nothing beyond the checks below.
 Process acceptance and the store and host suites have their own gate commands.
 
 Stages
-  tools      pinned quint 0.35.0 (standalone), raven, odin and the source files
+  tools      pinned quint (standalone), raven, odin and the source files
   deps       placement imports nothing, placementstore imports only placement,
              workerhost stays free of runhost, providers and the terminal UI
   proof      compiled Placement.lean with axiom audit and no sorry or admit
@@ -54,6 +54,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from odin_paths import build_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
 import check_modes  # noqa: E402
+from quint_version import pinned_quint_version  # noqa: E402
 
 SEEDS = (12345, 20260)
 RANDOM_TRACES = 200
@@ -218,6 +219,7 @@ class Gate:
     # -- stages ---------------------------------------------------------------
 
     def find_quint(self):
+        version = pinned_quint_version(ROOT)
         magics = {b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"}
         for entry in self.env.get("PATH", "").split(os.pathsep):
             path = Path(entry) / "quint"
@@ -232,17 +234,17 @@ class Gate:
             if head not in magics:
                 continue  # a script or shim, possibly Node
             try:
-                out = subprocess.run([str(real), "--version"], capture_output=True, text=True, timeout=60).stdout
+                result = subprocess.run([str(real), "--version"], capture_output=True, text=True, timeout=60)
             except (OSError, subprocess.TimeoutExpired):
                 continue
-            if "0.35.0" in out:
+            if result.returncode == 0 and result.stdout.strip() == version:
                 return real
         return None
 
     def stage_tools(self):
         self.stage("tools")
         self.quint = self.find_quint()
-        self.need(self.quint is not None, "no standalone quint 0.35.0 on PATH (a missing tool is a failure)")
+        self.need(self.quint is not None, "no standalone quint on PATH matching mise.toml (a missing tool is a failure)")
         self.env["PATH"] = str(self.quint.parent) + os.pathsep + self.env.get("PATH", "")
         raven = ROOT / ".raven" / "raven"
         self.need(raven.is_file() and os.access(raven, os.X_OK), f"missing pinned {raven}")

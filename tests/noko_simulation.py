@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+import shlex
 import sys
 import subprocess
 import shutil
@@ -8,6 +9,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from noko_simulation import run_dir, simulation_dir
+from quint_version import pinned_quint_version
 
 
 class Placement(unittest.TestCase):
@@ -21,10 +23,16 @@ class Placement(unittest.TestCase):
             for i in range(100):
                 (trace / f'{i}.itf.json').touch()
             (root / 'scripts').mkdir()
-            for name in ('check-noko.sh', 'noko_simulation.py', 'check-modes.sh', 'check_modes.py'):
+            for name in ('check-noko.sh', 'noko_simulation.py', 'check-modes.sh', 'check_modes.py', 'quint_version.py'):
                 shutil.copyfile(source / 'scripts' / name, root / 'scripts' / name)
+            shutil.copyfile(source / 'mise.toml', root / 'mise.toml')
+            version = pinned_quint_version(root)
             (root / 'scripts/verify-design.sh').write_text('exit 0\n')
             (root / 'scripts/check-replay-mutation.py').write_text('')
+            (root / 'scripts/migration').mkdir()
+            (root / 'scripts/migration/formal.py').write_text(
+                'import os, sys\nos.execvp(sys.argv[1], sys.argv[1:])\n'
+            )
             (root / 'odin/flowapi').mkdir(parents=True)
             shutil.copyfile(source / 'odin/flowapi/check.py', root / 'odin/flowapi/check.py')
             raven = root / '.raven/raven'
@@ -37,7 +45,7 @@ class Placement(unittest.TestCase):
             for name, body in {
                 'mise': 'shift 2\nexec "$@"',
                 'odin': 'for arg do case "$arg" in -out:*) p=${arg#-out:}; printf \'#!/bin/sh\\nprintf "%%s\\n" "$@" >> "$REPLAY_INPUTS"\\nexit 0\\n\' > "$p"; chmod +x "$p";; esac; done',
-                'quint': 'if test "$1" = --version; then echo 0.35.0; fi\n'
+                'quint': f'if test "$1" = --version; then echo {shlex.quote(version)}; fi\n'
                          'if test "$1" = test; then for arg do case "$arg" in *"{test}"*) for name in fixture success denied double_close; do p=$(printf "%s" "$arg" | sed "s/{test}/${name}_run/"); echo \'{"states":[{}, {}, {}, {"accepted":true}]}\' > "$p"; done;; esac; done; fi',
             }.items():
                 path = bin_dir / name
@@ -71,6 +79,19 @@ class Placement(unittest.TestCase):
             self.assertIn('expected 100 simulated traces, found 0', summary)
             self.assertFalse(list(run.glob('check.*/*replay-simulated.log')))
             self.assertNotIn('replay-simulated:', flow.stdout)
+            mismatch = 'FAIL quint version does not match mise.toml'
+            self.assertNotIn(mismatch, flow.stdout)
+
+            # Even output containing the full pin must be refused if it has a suffix.
+            for wrong_version in ('not-a-version', f'{version}-fixture'):
+                with self.subTest(wrong_version=wrong_version):
+                    (bin_dir / 'quint').write_text(f'#!/bin/sh\necho {shlex.quote(wrong_version)}\n')
+                    rejected = subprocess.run(
+                        [sys.executable, '-B', 'odin/flowapi/check.py', '--stage', 'model'],
+                        cwd=root, env=env, capture_output=True, text=True,
+                    )
+                    self.assertEqual(rejected.returncode, 1, rejected.stdout + rejected.stderr)
+                    self.assertIn(mismatch, rejected.stdout)
 
     def test_each_entry_starts_managed_run(self):
         with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as tmp:
@@ -99,8 +120,8 @@ class Placement(unittest.TestCase):
             raven.chmod(0o755)
             source = Path(__file__).resolve().parents[1]
             (root / 'scripts').mkdir()
-            shutil.copyfile(source / 'scripts/noko_simulation.py', root / 'scripts/noko_simulation.py')
-            shutil.copyfile(source / 'scripts/check_modes.py', root / 'scripts/check_modes.py')
+            for name in ('noko_simulation.py', 'check_modes.py', 'quint_version.py'):
+                shutil.copyfile(source / 'scripts' / name, root / 'scripts' / name)
             (root / 'odin/flowapi').mkdir(parents=True)
             check = root / 'odin/flowapi/check.py'
             shutil.copyfile(source / 'odin/flowapi/check.py', check)

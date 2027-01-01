@@ -37,6 +37,7 @@ import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+from quint_version import pinned_quint_version  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin" / "httpgrant"
@@ -206,9 +207,8 @@ def load_itf(path):
 
 def pins():
     text = (ROOT / "mise.toml").read_text()
-    quint = re.search(r'\[tools\."github:quint-co/quint"\]\s*\nversion = "([^"]+)"', text)
     odin = re.search(r'^odin = "([^"]+)"', text, re.M)
-    return (quint.group(1) if quint else None, odin.group(1) if odin else None)
+    return (pinned_quint_version(ROOT), odin.group(1) if odin else None)
 
 
 def parse_results(text):
@@ -292,9 +292,9 @@ def stages(gate, scratch, evidence, summary):
 
     # 1. Pins.
     want_quint, want_odin = pins()
-    gate.note(want_quint is not None and want_odin is not None, "mise.toml pins quint and odin")
+    gate.note(want_odin is not None, "mise.toml pins quint and odin")
     code, out = gate.run("quint-version", ["quint", "--version"])
-    gate.note(code == 0 and want_quint is not None and want_quint in out, f"quint matches the pin {want_quint}")
+    gate.note(code == 0 and out.strip() == want_quint, "quint matches the mise.toml pin")
     code, out = gate.run("odin-version", ["odin", "version"])
     gate.note(code == 0 and want_odin is not None and want_odin in out, f"odin matches the pin {want_odin}")
     gate.note((ROOT / ".raven" / "raven").exists(), ".raven/raven is built")
