@@ -1438,3 +1438,24 @@ comparison or a child launch. See `edriver110`, `drv110v`, `ob110`,
 and `modesio112`. This observation grants no delivery approval. The
 combined snapshot changes again after integration. Other connector
 boundaries, full journeys and platform gates remain open.
+
+## Google Docs and Wrike after composition
+
+The reviewed Docs composition at `71dc2b717` matched the seven source
+blobs and two derived files. The archived projections recovered both
+parents byte for byte. All seven source graphs per Darwin architecture
+matched, with 3,310 distinct source keys across both. The complete
+checkout resolved the path failure in a preparatory checkout that used
+linked dependencies. Both stale helper combinations and the stale task
+and graph baselines were refused. See `fdj113`, `fcga114`, `fcgm114` and
+`fgraph114`. This covers source selection. Installed execution, real Lean
+evaluation and the complete consumer gates still require their own logs.
+
+The reviewed Wrike scalar tests at `646c157e4` passed all 20 cases
+again after composition at `f75608f9f`. The safety check reported no
+findings in 4,043 files. The mode policy flagged an invalid release value
+written literally in the Docs test. A separate follow-up reads the same
+invalid case from the existing fixture and requires a nonempty negative
+set. All 17 Docs fixtures and the mode check passed on the tree shared
+by `3878221d0` and `b44300bfa`. Local logs include `isw114`, `icfd114`,
+`safetyi111`, `modesi111`, `fmfix114` and `icm115`.
