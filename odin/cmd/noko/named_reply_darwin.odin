@@ -35,6 +35,20 @@ named_reply_write :: proc(id: u64, status: Named_Reply_Status, kind: runhost.Nam
 	return named_reply_deliver(id, status, kind, value, a, named_reply_fd_write, nil)
 }
 
+// lifetime: value borrows the host's confirmed bytes through this call only.
+@(private)
+named_json_write :: proc(_: rawptr, id: u64, status: runhost.Named_Status, kind: runhost.Named_Value, value: []u8) -> bool {
+	reply_status := Named_Reply_Status.Invalid
+	switch status {
+	case .Invalid:
+	case .Completed: reply_status = .Completed
+	case .Failed: reply_status = .Failed
+	case .Cancelled: reply_status = .Cancelled
+	case .Timed_Out: reply_status = .Timed_Out
+	}
+	return named_reply_write(id, reply_status, kind, value, context.allocator)
+}
+
 @(private)
 Named_Reply_Transfer :: #type proc(ctx: rawptr, fd: posix.FD, data: []u8) -> (int, posix.Errno)
 

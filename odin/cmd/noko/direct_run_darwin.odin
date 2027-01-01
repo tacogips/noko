@@ -218,14 +218,45 @@ direct_catalog_run :: proc(o: ^directrun.Run_Options, tail: []string, completed:
 	return direct_catalog_start(access.root, &req, catalog_run_begin, completed)
 }
 
+@(private = "file")
+NAMED_JSON_HELP :: "Local named JSON: noko run <workflow-id> --output json\n" +
+	"                  noko workflow run <workflow-id> --output json\n" +
+	"An authored final literal returns a string. A two-step authored literal-to-pass workflow returns a JSON object. A confirmed failure, cancellation, or timeout returns null.\n"
+
+@(private = "file")
+direct_named_run :: proc(options: ^directrun.Run_Options, completed: ^bool) -> int {
+	buf: [directrun.MAX_DELEGATED]string
+	tail := directrun.delegated_tail(options, &buf)
+	return named_run_main(options, tail, completed)
+}
+
+// The workflow spelling claims only explicit output at an option boundary.
+direct_named_alias_main :: proc(args: []string, completed: ^bool) -> (int, bool) {
+	options, refusal, claimed := directrun.parse_named_alias(args)
+	if !claimed {return 0, false}
+	if refusal.code != .None {return fail_direct(2, RUN_COMMAND, directrun.refusal_text(refusal.code), refusal.name), true}
+	if options.route != .Named || options.reply != .Named_JSON {
+		return fail_direct(2, RUN_COMMAND, directrun.refusal_text(.Unsupported), "--output"), true
+	}
+	return direct_named_run(&options, completed), true
+}
+
 direct_run_main :: proc(args: []string, completed: ^bool = nil) -> int {
 	options, refusal := directrun.parse_run(args)
+	// The legacy parser selects submit before named admission. Consult the
+	// explicit parser only for an output option on a selected named route.
+	if options.route == .Named && .Output in options.present {
+		code, claimed := direct_named_alias_main(args, completed)
+		if claimed {return code}
+		return fail_direct(2, RUN_COMMAND, directrun.refusal_text(.Unsupported), "--output")
+	}
 	if refusal.code != .None {return fail_direct(2, RUN_COMMAND, directrun.refusal_text(refusal.code), refusal.name)}
 	if options.help {
 		fr.native_ignore_sigpipe()
-		return 0 if pdfcli.write_all(.Out, directrun.RUN_HELP_TEXT) else 1
+		return 0 if pdfcli.write_all(.Out, directrun.RUN_HELP_TEXT + NAMED_JSON_HELP) else 1
 	}
 	if options.route == .Submit {return submit_run(&options)}
+	if options.route == .Named {return direct_named_run(&options, completed)}
 	buf: [directrun.MAX_DELEGATED]string
 	tail := directrun.delegated_tail(&options, &buf)
 	switch options.route {
@@ -234,8 +265,7 @@ direct_run_main :: proc(args: []string, completed: ^bool = nil) -> int {
 		if options.present & directrun.EFFECTIVE_OPTIONS != {} {return direct_effective_run(&options, tail, completed)}
 		return runhost.process_main(RUN_COMMAND, tail, completed = completed)
 	case .Catalog: return direct_catalog_run(&options, tail, completed)
-	case .Named: return named_run_main(&options, tail, completed)
-	case .Submit: return 2
+	case .Named, .Submit: return 2
 	}
 	return 2
 }

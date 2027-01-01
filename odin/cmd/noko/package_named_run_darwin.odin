@@ -2,6 +2,7 @@
 package main
 
 import catalog "../../catalog"
+import directrun "../../directrun"
 import ph "../../planhost"
 import pkglocal "../../pkgstore/local"
 import runhost "../../runhost"
@@ -156,7 +157,8 @@ named_storage_apart :: proc(st: ^Named_Run_State, path: string) -> bool {
 	return db == "" || !catalog_run_nested(resolved, db)
 }
 
-named_combined_start :: proc(st: ^Named_Run_State, req: ^runhost.Request, completed: ^bool = nil) -> int {
+named_combined_start :: proc(st: ^Named_Run_State, req: ^runhost.Request, completed: ^bool = nil,
+                             reply: directrun.Run_Reply = .Default) -> int {
 	if !named_storage_apart(st, req.root) {return named_failure(1, "store root refused")}
 	st.catalog_state = {
 		root = st.access.root,
@@ -164,7 +166,12 @@ named_combined_start :: proc(st: ^Named_Run_State, req: ^runhost.Request, comple
 		inputs = ph.input_view(&req.inputs),
 	}
 	host := runhost.Catalog_Host{ctx = st, begin = named_combined_begin, revalidate = named_combined_revalidate, release = named_combined_release}
-	code := runhost.catalog_main(req^, &host, completed = completed)
+	// lifetime: req and host borrow caller storage through the synchronous start.
+	code: int
+	switch reply {
+	case .Default: code = runhost.catalog_main(req^, &host, completed = completed)
+	case .Named_JSON: code = runhost.named_json_main(req^, &host, named_json_write, nil, completed)
+	}
 	if !named_combined_release(st) && code == 0 {code = 1}
 	if st.catalog_state.retained {_ = catalog_run_close_owner(&st.catalog_state)}
 	return code

@@ -284,7 +284,7 @@ named_run_main :: proc(o: ^directrun.Run_Options, tail: []string, completed: ^bo
 		access = access, root_open = root_open, catalog_present = catalog_present,
 		visible = &visible, preflight = selected, instance = instance,
 	}
-	code := named_combined_start(&state, &req, completed)
+	code := named_combined_start(&state, &req, completed, o.reply)
 	if code != 0 {
 		facts, inspected := runhome.inspect(home, n)
 		switch {
