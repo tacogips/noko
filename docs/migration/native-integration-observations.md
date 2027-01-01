@@ -1720,3 +1720,21 @@ sanitizers. Its runner used a checkout-local Raven directory and internal
 scratch roots. The separate completion journey passed provider replacement
 and then stopped at the native authoring driver's obsolete View literal.
 No live account, visible desktop or release result is claimed.
+
+## Native interaction checks, 2027-01-01
+
+The authoring driver at d90d7f60d uses the shell's current view. Provider
+replacement, both authoring runs, S3, Gather and the interrupted-attempt
+journey passed before the Work refresh check stopped that run.
+
+At f69a256bb the Work driver waits for a Topics read after refresh and
+checks the presented frame. The stale-action checks passed. Closing a
+prompt and immediately requesting Open exposed a second race. At 6e22ee2ce
+the driver waits for a presented, ready, closed and idle frame without
+a prompt before sending one Open click. The original Python journey
+passed with the checked CLI, probe and new driver. The timeout limits and
+negative assertions are unchanged. The safety and check-mode checks passed.
+
+The mounted Settings journey passed. The separate Gmail workflow stopped
+because stored run help lacked Gmail selectors. These are results from
+individual stages. The combined task and final integration suite remain open.
