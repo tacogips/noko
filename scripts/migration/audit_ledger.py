@@ -2045,7 +2045,7 @@ def capability_consumer(identifier, owner, sources, registry_index, routes, spec
                               "Require evidence at its service or installed-client boundary.")
     if identifier == "subsystem:RielaGraphQL":
         return dict(interface="HTTP service library candidate", handlers=[
-                        sources.span("odin/webdispatch/registry.odin", 198, 229),
+                        sources.span("odin/webdispatch/registry.odin", 205, 241),
                         sources.span("odin/webdispatch/dispatch.odin", 168, 192)],
                     positive=[sources.span("odin/webdispatch/dispatch_test.odin", 122, 137)],
                     refusal=[sources.span("odin/webdispatch/dispatch_test.odin", 162, 180)],
