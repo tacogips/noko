@@ -58,11 +58,13 @@ searches caches, parses a volume naming convention or runs a verifier.
    .raven/raven, preview override, loose helper or fallback on failure.
 3. Use the query interface of `scripts/raven-setup.py:query,placement`.
    Run `[SANDBOX, "-p", OFFLINE, str(ROOT/"bin/raven"), "home", "--project", str(ROOT)]`
-   once in ROOT. For an external selection use the same command replacing
-   `"home"` with `"builds", "path"` once. At this pin active home can
-   follow an existing link, so matching home alone could endorse the very
-   substitution being checked. The second answer independently checks
-   configured placement. Never use it as a fallback destination.
+   once in ROOT, then repeat once with `"builds", "path"` in place of
+   `"home"` for **every** layout. At this pin `active_home` calls
+   `find_output`, which follows an existing slot without consulting policy.
+   Only the second query always calls `policy_dir`. It validates local
+   policy and independently checks external placement even when home
+   followed a forged link. Never use it as a fallback destination.
+   Neither `home --create` nor `builds prepare` is read-only.
 4. Construct the query environment from original absolute HOME,
    PATH=/usr/bin:/bin, LC_ALL=C and only the original XDG_CONFIG_HOME and
    RAVEN_BUILD_ROOT when configured. Preserve runner policy before scope
@@ -81,23 +83,69 @@ searches caches, parses a volume naming convention or runs a verifier.
 5. Use closed stdin, separate stdout and stderr, zero exit and exactly one
    absolute path line. Remove only its final LF. Preserve spaces, reject
    empty, undecodable, control-bearing, multiline, dot traversal and
-   noncanonical replies. Require an existing physical directory. Do not
-   resolve a returned link into acceptability. Apply the following rules
-   to the original slot and recheck immediately after opening the result.
+   noncanonical replies. Home must be an existing physical directory.
+   Require the configured destination to be physical and disjoint from
+   ROOT as in setup's placement checks, including existing ancestor and
+   alias checks. Only for implicit local output may that unused destination
+   be missing. Never follow a returned link into acceptability or create
+   missing components. Apply the following rules to the original slot and
+   recheck immediately after opening the result.
 
 | ROOT/.raven at entry | Required relation |
 | --- | --- |
-| Physical directory | Home is exactly that directory with matching identity. Preserve the implicit local exception of setup and tests/build_paths.py only without explicit build policy. Check nonempty RAVEN_BUILD_ROOT and the original XDG or HOME Raven config's build.build-dir as in explicit_policy(). Fail closed on policy read or parse errors. The default configured destination can legitimately differ. |
+| Physical directory | Home is exactly that directory with matching identity. Preserve setup's implicit local exception only after successful policy validation and the absence check below. The default configured destination can legitimately differ. |
 | Relative or absolute symlink | Home equals configured physical path outside and disjoint from ROOT. Record link identity and raw readlink bytes. Interpret relative text from ROOT, including legitimate parent steps. Require a direct target with no additional symlink hops, strict physical destination equality and followed stat matching the held root. Reject dangling, looping, chained, obstructed and mismatched entries. |
 | Absent | Require the same external home and configured agreement with an existing prepared tree. Keep the slot absent throughout. Never create it or require a paired scratch link to discover output. |
 | Anything else | Refuse before creating evidence or launching a scope. |
 
-For external output require a private effective-user-owned 0700 root.
-Preserve safe physical local directories with owner access and no group
-or world writes. Require protected ancestors using the existing sticky
-ancestor rule, and no extended ACL on the output or prepared directory
-that could grant another writer. Keep owner-created directories 0700.
-Do not chmod a preexisting input. Leave paired-slot enforcement to setup.
+### Local policy presence
+
+`builds path` prints only `Policy.target`. An explicit setting can name
+the default destination, so comparing paths cannot establish that
+`Policy.explicit` is false. Leave all path expansion, template handling,
+checkout naming and value validation to Raven. For a physical local slot
+only, determine presence from the same frozen query mapping and ROOT cwd.
+Do not call setup's `explicit_policy()`, reread process environment or
+use `Path.home()`.
+
+* A nonempty `RAVEN_BUILD_ROOT` selects explicit policy before config
+  lookup. Refuse local output even if the target looks like the default.
+  Preserve this precedence for external output without inspecting ignored
+  config.
+* Otherwise use nonempty `XDG_CONFIG_HOME` or the query's `HOME/.config`,
+  then `raven/config.toml`. For local admission require genuine absence
+  or a readable regular file decoded as strict UTF-8 and parsed with
+  `tomllib`. Only a missing `build` or a table lacking `build-dir` permits
+  implicit policy. Refuse a non-table, any present key regardless of
+  value, dangling config links, ambiguous lookup, read, decode or parse
+  errors and any CLI failure. Do not infer absence from a failed read.
+  Snapshot absence or file identity and SHA-256 before the queries.
+  Compare after the queries and at binding rechecks. Keep this snapshot
+  in memory only. Refuse observable drift without switching roots.
+
+### Prepared directories and private leaves
+
+Raven's `make_parents`, `link_output` and `create_output` use ordinary
+mkdir for missing parents and the output leaf. Noko's producers use
+`mkdir -p` for `check` and `bin`. With umask 0022 these can all be 0755.
+The launcher's later umask 0077 cannot establish their creation mode.
+
+* For either local or external output and its selected prepared directory
+  require physical directories with `st_uid == os.geteuid()`,
+  `(st_mode & 0o700) == 0o700` and `(st_mode & 0o022) == 0`.
+  Apply `protected_path` including its sticky exception only on ancestors,
+  and `no_extended_acl` on both held directories. Reapply protections and
+  compare original directory identities through unwind. Even a change
+  between two admissible modes fails. Never chmod a preexisting input.
+* Keep exact effective-user-owned 0700 for fresh `completion-SCOPE.*`,
+  `bin.*` and `run.*`. The resolved Odin build parent may also be 0755.
+  Its hashed placement child from `scripts/odin_paths.py` and the approvals
+  directory still require private 0700. Preserve all approval checks,
+  including the owner-only 0600 single-link regular manifest, size limit,
+  ACL, digest and identity. Directory admission grants no exception to
+  executable, alias, fingerprint or driver checks.
+
+Leave paired-slot enforcement to setup.
 The current `placement(prepare=True, local=True)` expects managed links
 for external output and rejects an occupied unlinked destination.
 The current producers also publish via .raven/check and .raven/bin.
@@ -115,7 +163,8 @@ error mapping. No partial object is returned on failure.
 ```python
 HeldDir(path: Path, fd: int, info: os.stat_result)
 Slot(info: os.stat_result | None, target: bytes | None)
-Output(checkout: HeldDir, slot: Slot, root: HeldDir)
+LocalConfig(path: Path, snapshot: tuple[os.stat_result, str] | None)
+Output(checkout: HeldDir, slot: Slot, root: HeldDir, local_config: LocalConfig | None)
 Mode(folder: Literal["check", "bin"], tool: str)
 Pair(parent: HeldDir, cli: HeldFile, worker: HeldFile,
      digests: tuple[str, str])
@@ -242,6 +291,21 @@ signal reap, export failures and mandatory control suite counts.
   alternate tree, no leaked environment and disjoint concurrent receipts.
   Cover empty/default and release modes, approved release and rehearsal
   via doubles only. Mutate shell replies, tool label, folder and line count.
+* Model existing 0755 parents, output leaves and check/bin directories
+  alongside 0700 and 0750 variants. Assert unchanged input modes and
+  exact 0700 private leaves. Refuse wrong owners, missing owner access,
+  group or world writes, unsafe ancestors, extended ACLs and 0755 private
+  leaves. Change 0755 to 0700 after admission and require drift refusal.
+  Retain approval mode, file alias and executable mutation controls.
+* Require home then builds path even for local output. Exercise absent
+  config, empty XDG fallback, a relocated XDG overriding conflicting HOME
+  config, unrelated build keys and an unused missing default destination.
+  Refuse non-table build, invalid UTF-8 or TOML, unreadable or changing
+  config, non-string, blank, relative or malformed build-dir, explicit
+  default-equivalent policy and failed builds path despite valid home.
+  Exercise a nonempty build root overriding invalid config externally
+  and conflicting locally. Assert policy refusals precede evidence and
+  scope creation. Keep config cases inside isolated fixtures.
 * Refuse missing, linked, stale or changed resolver or receipt, decoy PATH
   and output tools, failed or noisy path replies, invalid encoding,
   relative, blank, multiline, NUL, traversal, missing or unsafe root,
