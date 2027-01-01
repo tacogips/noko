@@ -203,26 +203,42 @@ ocr_now :: proc(_: rawptr) -> i64 {
 	return time.time_to_unix(time.now())
 }
 
-@(private)
-OCR_Client_Options :: struct {
-	hosts: [1]string,
-	test: transport.Test_Setup,
-	grant: transport.Test_Grant,
-	roots: cert_store.Store,
-	has_roots: bool,
+when OCR_OFFLINE_FIXTURE {
+	// lifetime: callers keep options stationary and hosts live until the
+	// client closes, after its last request and any cancellation and join.
+	@(private)
+	OCR_Client_Options :: struct {
+		hosts: [1]string,
+		roots: cert_store.Store,
+		has_roots: bool,
+		route: transport.Dedicated_Peer(1),
+	}
+} else {
+	@(private)
+	OCR_Client_Options :: struct {
+		hosts: [1]string,
+		roots: cert_store.Store,
+		has_roots: bool,
+	}
 }
 
 @(private)
 ocr_transport_close :: proc(options: ^OCR_Client_Options) {
 	if options.has_roots {
 		cert_store.destroy(&options.roots)
-		options.has_roots = false
 	}
+	options^ = {}
 }
 
 @(private)
 ocr_transport_open :: proc(client: ^transport.Client, options: ^OCR_Client_Options) -> bool {
 	when OCR_OFFLINE_FIXTURE {
+		if client == nil || options == nil || options.has_roots ||
+		   !mem.check_zero_ptr(client, size_of(client^)) ||
+		   !mem.check_zero_ptr(&options.roots, size_of(options.roots)) ||
+		   !mem.check_zero_ptr(&options.route, size_of(options.route)) {
+			return false
+		}
 		host := options.hosts[0]
 		name, root_name := "NOKO_OCR_TEST_API_PORT", "NOKO_OCR_TEST_API_CA"
 		if host == gcs.HOST {name, root_name = "NOKO_OCR_TEST_STORAGE_PORT", "NOKO_OCR_TEST_STORAGE_CA"}
@@ -232,16 +248,16 @@ ocr_transport_open :: proc(client: ^transport.Client, options: ^OCR_Client_Optio
 		ca_path := os.get_env(root_name, context.temp_allocator)
 		pem, err := os.read_entire_file(ca_path, context.allocator)
 		if err != nil {return false}
-		defer delete(pem)
+		defer delete(pem, context.allocator)
+		// The caller has already registered cleanup for partial acquisition.
 		cert_store.init(&options.roots)
 		options.has_roots = true
 		if cert_store.append_pem(&options.roots, pem) != nil {return false}
-		options.grant = {host, {127, 0, 0, 1}, u16(port), false}
-		options.test = {grants = mem.slice_ptr(&options.grant, 1), roots = &options.roots,
-		                resolve = proc(_: rawptr, _: string, _: []transport.Address) -> int {return 0}}
-		return transport.client_open(client, {hosts = options.hosts[:], test = &options.test}) == .None
+		return transport.dedicated_single(&options.route, host, u16(port), &options.roots) &&
+		       transport.dedicated_open(&options.route, client, options.hosts[:], context.allocator) == .None
+	} else {
+		return transport.client_open(client, {hosts = options.hosts[:]}) == .None
 	}
-	return transport.client_open(client, {hosts = options.hosts[:]}) == .None
 }
 
 @(private)
