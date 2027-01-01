@@ -1,0 +1,29 @@
+# Delivery custody observations on 2027-01-01
+
+This branch preserves the model and offline work at `335b79525`.
+The downstream module holds directed cases. The proof core contains
+the same production definitions. Discovery lists both files, with no
+skip and no unresolved row. The proposed command and import checks
+passed at Raven `9fb5bc05a5e8e5299daec843e15e59b1f72c0258`.
+
+The previous 180-second search had no verdict. It was not run again.
+After the split, `proofInit` and `proofStep` satisfied `safe` across 827
+states using Veil in 45.777 seconds. This is a local proof. It does not
+cover the unrestricted `init` and `step` machine.
+
+The changed inputs have their own evidence. All ten Rust-first refutations
+produced byte-identical output to the prior controls. The two selections
+of each fault visited 33, 14, 35, 30 and 62 states respectively, for 348
+states in total. The 1,000 traces at seed 12345 matched after decoding,
+including all 97,000 sampled states. The 720 directed cases ran in
+batches. The single-batch gate remains open.
+
+The coordinator retained keys, options, stream paths and digests in
+`qv129.json` (SHA-256
+`f9728c36c73853f75b78db8287bd08fddbec28d267a35d328fea934b6ac9d911`).
+The local proof key is
+`83d94a16bf464c9a17e53bb368621ad004410e42669055d28b70e6dd0216839f`.
+See `qs120-verify`, `qv129`, `qcmp122`, `qeq121`, `quagg121` and
+`qdis120` in the local logs. The review covers the module split and
+this evidence. Production correspondence, evidence transfer, replay,
+negative controls and full integration remain separate obligations.
