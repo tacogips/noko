@@ -10,6 +10,9 @@ import sys
 import tempfile
 import threading
 from collections import Counter
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlsplit
 
@@ -23,6 +26,16 @@ OFFLINE_TESTS = (
     "main.instagram_private_upload_continuation",
     "main.instagram_private_upload_range_boundaries",
 )
+_SOCKET_TIMEOUT = 5
+_EXPECTED_AUDIT = b"0 8 8 abc settled\n3 8 5 de settled\n5 8 3 fgh complete\n"
+
+
+@dataclass(frozen=True)
+class _InstagramPeer:
+    root: Path
+    pem: Path
+    port: int
+    audit: Path
 
 
 class Peer(BaseHTTPRequestHandler):
@@ -30,6 +43,12 @@ class Peer(BaseHTTPRequestHandler):
 
     def log_message(self, *_args):
         pass
+
+    def log_error(self, format, *args):
+        # BaseHTTPRequestHandler catches read timeouts and only logs them.
+        if args and isinstance(args[0], TimeoutError):
+            self.server.errors.append(args[0])
+        super().log_error(format, *args)
 
     def answer(self, reply):
         data = json.dumps(reply).encode()
@@ -151,9 +170,10 @@ class Peer(BaseHTTPRequestHandler):
 
 
 class Fixture(HTTPServer):
-    def __init__(self, root):
+    def __init__(self, audit, tls):
         super().__init__(("127.0.0.1", 0), Peer)
-        self.audit = root / "audit"
+        self.audit = audit
+        self.tls = tls
         self.calls = []
         self.errors = []
         self.prefixes = [(0, 3), (3, 2), (5, 3)]
@@ -162,15 +182,23 @@ class Fixture(HTTPServer):
         self.errors.append(sys.exc_info()[1])
         super().handle_error(request, client_address)
 
+    def process_request(self, request, client_address):
+        # Accept on the plain listener so a stalled TLS handshake reaches
+        # handle_error just like a stalled HTTP read.
+        request.settimeout(_SOCKET_TIMEOUT)
+        with self.tls.wrap_socket(request, server_side=True, do_handshake_on_connect=False) as connection:
+            connection.do_handshake()
+            super().process_request(connection, client_address)
 
-def main():
-    if len(sys.argv) < 3:
-        raise SystemExit("usage: offline.py PRIVATE_RUN_ROOT PINNED_ODIN [MODE_FLAGS...]")
-    run_root = Path(sys.argv[1]).resolve(strict=True)
-    odin = Path(sys.argv[2]).resolve(strict=True)
-    mode = sys.argv[3:] or ["-debug", "-o:none"]
+
+@contextmanager
+def _instagram_peer(run_root: Path) -> Iterator[_InstagramPeer]:
+    if not __debug__:
+        raise RuntimeError("Instagram fixture requires Python assertions")
+    if run_root.resolve(strict=True) != run_root or not run_root.is_dir():
+        raise ValueError("Instagram fixture requires a canonical run directory")
     with tempfile.TemporaryDirectory(prefix="instagram-tls-", dir=run_root) as tmp:
-        root = Path(tmp).resolve()
+        root = Path(tmp)
         key, cert = root / "peer.key", root / "peer.pem"
         subprocess.run(
             [
@@ -184,48 +212,33 @@ def main():
             stderr=subprocess.PIPE,
             timeout=30,
         )
+        audit = root / "audit"
+        assert not os.path.lexists(audit), "Instagram audit already exists"
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         tls.load_cert_chain(cert, key)
-        with Fixture(root) as server:
-            server.socket = tls.wrap_socket(server.socket, server_side=True)
-            thread = threading.Thread(target=server.serve_forever)
+        with Fixture(audit, tls) as server:
+            def serve():
+                try:
+                    server.serve_forever()
+                except BaseException as error:
+                    server.errors.append(error)
+
+            thread = threading.Thread(target=serve)
             thread.start()
             try:
-                env = {
-                    **os.environ,
-                    "HOME": str(root),
-                    "TMPDIR": str(root),
-                    "TMP": str(root),
-                    "TEMP": str(root),
-                    "NOKO_INSTAGRAM_TEST_PEM": str(cert),
-                    "NOKO_INSTAGRAM_TEST_PORT": str(server.server_port),
-                    "NOKO_INSTAGRAM_TEST_AUDIT": str(server.audit),
-                }
-                result = subprocess.run(
-                    [
-                        odin, "test", "odin/cmd/noko", *mode, "-vet", "-vet-nil-deref",
-                        "-vet-uninitialized", "-vet-atomic-access",
-                        "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1",
-                        "-define:NOKO_INSTAGRAM_TLS_TEST=true",
-                        "-define:ODIN_TEST_NAMES=" + ",".join(OFFLINE_TESTS),
-                        "-out:" + str(root / "instagram-tests"),
-                    ],
-                    timeout=180, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                )
-                for sentinel in (
-                    b"fixture-reader", b"fixture-facebook", b"fixture-app", b"fixture-messaging", b"fixture-writer",
-                    b"fixture-upload", b"fixture-challenge-secret", b"fixture-signature-secret",
-                ):
-                    if sentinel in result.stdout or sentinel in result.stderr:
-                        raise AssertionError("native output exposed a synthetic credential")
-                sys.stdout.buffer.write(result.stdout)
-                sys.stderr.buffer.write(result.stderr)
-                result.check_returncode()
+                yield _InstagramPeer(root, cert, server.server_port, audit)
             finally:
-                server.shutdown()
-                thread.join()
-            assert not server.errors, server.errors
-            assert not server.prefixes, server.prefixes
+                # Keep the body failure in the exception chain if teardown
+                # also fails, and join even when shutdown raises.
+                try:
+                    try:
+                        if thread.is_alive():
+                            server.shutdown()
+                    finally:
+                        thread.join()
+                finally:
+                    assert not server.errors, server.errors
+            assert not server.prefixes, f"unconsumed upload prefixes: {server.prefixes}"
             assert Counter(server.calls) == {
                 ("graph.instagram.com", "GET", "/v26.0/123/media"): 1,
                 ("graph.facebook.com", "GET", "/v26.0/instagram_oembed"): 1,
@@ -240,7 +253,54 @@ def main():
                 ("graph.instagram.com", "POST", "/v26.0/123/media_publish"): 2,
                 ("graph.instagram.com", "POST", "/v26.0/123/subscribed_apps"): 1,
                 ("graph.instagram.com", "DELETE", "/v26.0/123/subscribed_apps"): 1,
-            }, server.calls
+            }, f"unexpected Instagram requests: {server.calls}"
+            assert audit.is_file() and audit.read_bytes() == _EXPECTED_AUDIT, "unexpected Instagram audit"
+
+
+def _instagram_env(peer: _InstagramPeer) -> dict[str, str]:
+    return {
+        "NOKO_INSTAGRAM_TEST_PEM": str(peer.pem),
+        "NOKO_INSTAGRAM_TEST_PORT": str(peer.port),
+        "NOKO_INSTAGRAM_TEST_AUDIT": str(peer.audit),
+    }
+
+
+def _check_instagram_output(stdout: bytes, stderr: bytes) -> None:
+    for sentinel in (
+        b"fixture-reader", b"fixture-facebook", b"fixture-app", b"fixture-messaging", b"fixture-writer",
+        b"fixture-upload", b"fixture-challenge-secret", b"fixture-signature-secret",
+    ):
+        if sentinel in stdout or sentinel in stderr:
+            raise AssertionError("native output exposed a synthetic credential")
+
+
+def main():
+    if len(sys.argv) < 3:
+        raise SystemExit("usage: offline.py PRIVATE_RUN_ROOT PINNED_ODIN [MODE_FLAGS...]")
+    run_root = Path(sys.argv[1]).resolve(strict=True)
+    odin = Path(sys.argv[2]).resolve(strict=True)
+    mode = sys.argv[3:] or ["-debug", "-o:none"]
+    with _instagram_peer(run_root) as peer:
+        env = {
+            **os.environ,
+            **dict.fromkeys(("HOME", "TMPDIR", "TMP", "TEMP"), str(peer.root)),
+            **_instagram_env(peer),
+        }
+        result = subprocess.run(
+            [
+                odin, "test", "odin/cmd/noko", *mode, "-vet", "-vet-nil-deref",
+                "-vet-uninitialized", "-vet-atomic-access",
+                "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1",
+                "-define:NOKO_INSTAGRAM_TLS_TEST=true",
+                "-define:ODIN_TEST_NAMES=" + ",".join(OFFLINE_TESTS),
+                "-out:" + str(peer.root / "instagram-tests"),
+            ],
+            timeout=180, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        _check_instagram_output(result.stdout, result.stderr)
+        sys.stdout.buffer.write(result.stdout)
+        sys.stderr.buffer.write(result.stderr)
+        result.check_returncode()
 
 
 if __name__ == "__main__":
