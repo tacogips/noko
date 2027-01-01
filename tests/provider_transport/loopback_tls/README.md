@@ -140,7 +140,9 @@ peer behaves as specified.
 
 `python -B tests/provider_transport/loopback_tls/check.py` (repository root, no
 arguments) drives the real `http.new_request`, `pt.dialer` and
-`http.perform_with` against this fixture in both `-o:none` and `-o:speed`.
+`http.perform_with` against this fixture. The driver requires exactly 33 cases
+per mode. The default run uses `-o:none` for 33 cells. `ODIN_CHECK_RELEASE=1`
+runs `-o:none` and `-o:speed` for 66 cells.
 Design, frozen case table and the complete list of test-only substitutions
 (S0-S6): [adapter-design.md](adapter-design.md), [cases.json](cases.json).
 
@@ -159,10 +161,14 @@ Design, frozen case table and the complete list of test-only substitutions
 * Fixture additions used here: `Pki.generate(..., domain=)` and
   `Fixture(..., deny_sni=)`; defaults are unchanged.
 
-`typed-cases.json` supplies three typed destination entries and nine offline
-cases for coordinator registration. Append them to `dests` and `cases` in
-the frozen table and reconcile the exact case-count assertion during the
-independent fixture review. Review the changed transport and host inputs
-before refreshing the adapter manifest. The positive cases preserve the
-canonical Host, SNI and POST path while connecting to the isolated peer.
-The wrong SAN and unknown CA cases require zero application writes.
+The frozen table includes the three typed destinations and nine cases from
+[`typed-cases.json`](typed-cases.json). Each case runs in every enabled mode.
+The positive cases require a 200 stream with the exact SNI, Host and POST
+origin. The wrong SAN and unknown CA cases require `Tls_Validation` in
+`Handshake` and zero application writes.
+
+| SNI and Host | Configured origin | Successful stream | Wrong SAN | Unknown CA |
+| --- | --- | --- | --- | --- |
+| `openrouter.ai` | `/api/alpha/decisions` | `valid_openrouter_decisions` | `wrong_san_openrouter_decisions` | `unknown_ca_openrouter_decisions` |
+| `openrouter.ai` | `/api/alpha/extractions` | `valid_openrouter_extractions` | `wrong_san_openrouter_extractions` | `unknown_ca_openrouter_extractions` |
+| `api.typesafe.ai` | `/v1/systemone` | `valid_typesafe_systemone` | `wrong_san_typesafe_systemone` | `unknown_ca_typesafe_systemone` |

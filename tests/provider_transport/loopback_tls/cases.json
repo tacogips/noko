@@ -13,7 +13,10 @@
     "anthropic": {"authority": "api.anthropic.com", "origin": "/v1/messages"},
     "gemini": {"authority": "generativelanguage.googleapis.com", "origin": "/v1beta/models/{model}:streamGenerateContent?alt=sse"},
     "openrouter": {"authority": "openrouter.ai", "origin": "/api/v1/chat/completions"},
-    "cursor": {"authority": "api.cursor.com", "origin": "/v0/agents"}
+    "cursor": {"authority": "api.cursor.com", "origin": "/v0/agents"},
+    "openrouter-decisions": {"authority": "openrouter.ai", "origin": "/api/alpha/decisions"},
+    "openrouter-extractions": {"authority": "openrouter.ai", "origin": "/api/alpha/extractions"},
+    "typesafe-systemone": {"authority": "api.typesafe.ai", "origin": "/v1/systemone"}
   },
   "defaults": {
     "dest": "openai",
@@ -71,6 +74,15 @@
     {"name": "selection_mismatch", "scenario": "ok_stream", "check": "no_connection", "script_a": "wrong_selection", "err": "Connect", "phase": "Dial", "fault": "Connect", "writes": "none"},
     {"name": "peer_wrong_address", "scenario": "ok_stream", "check": "logical_peer", "peer": "wrong_address", "err": "Policy_Denied", "phase": "Dial", "fault": "Peer", "writes": "none"},
     {"name": "peer_wrong_port", "scenario": "ok_stream", "check": "logical_peer", "peer": "wrong_port", "err": "Policy_Denied", "phase": "Dial", "fault": "Peer", "writes": "none"},
-    {"name": "physical_peer_mismatch", "scenario": "ok_stream", "check": "decoy_peer", "peer": "decoy", "err": "Policy_Denied", "phase": "Dial", "fault": "Peer", "writes": "none"}
+    {"name": "physical_peer_mismatch", "scenario": "ok_stream", "check": "decoy_peer", "peer": "decoy", "err": "Policy_Denied", "phase": "Dial", "fault": "Peer", "writes": "none"},
+    {"name": "valid_openrouter_decisions", "scenario": "ok_stream", "dest": "openrouter-decisions", "resp_status": 200},
+    {"name": "valid_openrouter_extractions", "scenario": "ok_stream", "dest": "openrouter-extractions", "resp_status": 200},
+    {"name": "valid_typesafe_systemone", "scenario": "ok_stream", "dest": "typesafe-systemone", "resp_status": 200},
+    {"name": "wrong_san_openrouter_decisions", "scenario": "wrong_san", "dest": "openrouter-decisions", "check": "refused", "err": "Tls_Validation", "phase": "Handshake", "fault": "Tls_Validation", "writes": "none"},
+    {"name": "wrong_san_openrouter_extractions", "scenario": "wrong_san", "dest": "openrouter-extractions", "check": "refused", "err": "Tls_Validation", "phase": "Handshake", "fault": "Tls_Validation", "writes": "none"},
+    {"name": "wrong_san_typesafe_systemone", "scenario": "wrong_san", "dest": "typesafe-systemone", "check": "refused", "err": "Tls_Validation", "phase": "Handshake", "fault": "Tls_Validation", "writes": "none"},
+    {"name": "unknown_ca_openrouter_decisions", "scenario": "unknown_ca", "dest": "openrouter-decisions", "check": "refused", "err": "Tls_Validation", "phase": "Handshake", "fault": "Tls_Validation", "writes": "none"},
+    {"name": "unknown_ca_openrouter_extractions", "scenario": "unknown_ca", "dest": "openrouter-extractions", "check": "refused", "err": "Tls_Validation", "phase": "Handshake", "fault": "Tls_Validation", "writes": "none"},
+    {"name": "unknown_ca_typesafe_systemone", "scenario": "unknown_ca", "dest": "typesafe-systemone", "check": "refused", "err": "Tls_Validation", "phase": "Handshake", "fault": "Tls_Validation", "writes": "none"}
   ]
 }

@@ -59,7 +59,7 @@ VENDOR_COLLECTION_REL = "vendor/odin-http-client/odin"
 COLLECTION_NAME = "nkhttp"
 RUN_PREFIX = "loopback_adapter_"
 EXPECTED_FILE_COUNT = 16
-EXPECTED_CASE_COUNT = 24
+EXPECTED_CASE_COUNT = 33
 TEMPLATE_NAMES = ("harness_resolve.odin", "harness_net.odin", "harness_anchor.odin", "host_main.odin")
 STAGED_TEMPLATES = {
     "harness_resolve.odin": "harness_resolve.odin",

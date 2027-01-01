@@ -60,12 +60,14 @@ Production keeps every authority, SNI and comparison. `trust_evaluate` keeps
 leaf valid for the real authority name. The adapter therefore issues, per run,
 one disposable PKI per approved authority (F1 with `domain` equal to
 `host_of` of that row: `api.openai.com`, `api.anthropic.com`,
-`generativelanguage.googleapis.com`, `openrouter.ai`, `api.cursor.com`). Each
+`generativelanguage.googleapis.com`, `openrouter.ai`, `api.cursor.com`,
+`api.typesafe.ai`). Each
 CA key and leaf key stays `0600` in a `0700` directory under the run, is never
 installed, is trusted only through the per-case anchor file below and is removed
 with the run. The leaves are never served to anything but the loopback fixture.
-No hostname check is relaxed or substituted. Negative TLS cases reuse one
-authority (OpenAI) with the fixture's wrong-SAN, expired and unknown-CA leaves.
+No hostname check is relaxed or substituted. The original certificate refusal
+rows use the OpenAI authority. The typed refusal rows use their own authority's
+fixture PKI with its wrong-SAN or unknown-CA leaf.
 
 Per case the driver builds `Expect` directly (`fixture` imported, no CLI):
 `sni=<authority>`, `method="POST"`, `path=<origin>` (the exact sealed origin,
@@ -209,12 +211,26 @@ asserts that, not a `Done` phase. `writes` and `possible_write` come from `pt.in
 | `peer_wrong_address` | `ok_stream` | Physical check passes; logical tuple differs in address bytes from the pin. Policy_Denied, Dial, Peer; app 0; no TLS bytes sent | accepted 1, `handshake_bytes_in` 0 |
 | `peer_wrong_port` | `ok_stream` | Logical tuple differs only in port. Policy_Denied, Dial, Peer; app 0 | same |
 | `physical_peer_mismatch` | `ok_stream` | S3 maps the connect to a driver-owned decoy listener, so the S5 physical check fails and no tuple is produced. Policy_Denied, Dial, Peer; app 0; `Result.connects == 1` (connected to the decoy) | fixture accepted 0; the decoy accepted exactly 1 and read 0 bytes |
+| `valid_openrouter_decisions` | `ok_stream` | None, Validate, None. Status 200, exact ordered stream chunks, clean end | SNI and Host `openrouter.ai`, POST origin `/api/alpha/decisions`, exact body SHA/length, `request_complete`, `close_notify`, accepted 1 |
+| `valid_openrouter_extractions` | `ok_stream` | None, Validate, None. Status 200, exact ordered stream chunks, clean end | SNI and Host `openrouter.ai`, POST origin `/api/alpha/extractions`, exact body SHA/length, `request_complete`, `close_notify`, accepted 1 |
+| `valid_typesafe_systemone` | `ok_stream` | None, Validate, None. Status 200, exact ordered stream chunks, clean end | SNI and Host `api.typesafe.ai`, POST origin `/v1/systemone`, exact body SHA/length, `request_complete`, `close_notify`, accepted 1 |
+| `wrong_san_openrouter_decisions` | `wrong_san` | Tls_Validation, Handshake, Tls_Validation. App 0 | SNI `openrouter.ai`, `handshake_completed` false, app 0. Configured origin `/api/alpha/decisions` |
+| `wrong_san_openrouter_extractions` | `wrong_san` | Tls_Validation, Handshake, Tls_Validation. App 0 | SNI `openrouter.ai`, `handshake_completed` false, app 0. Configured origin `/api/alpha/extractions` |
+| `wrong_san_typesafe_systemone` | `wrong_san` | Tls_Validation, Handshake, Tls_Validation. App 0 | SNI `api.typesafe.ai`, `handshake_completed` false, app 0. Configured origin `/v1/systemone` |
+| `unknown_ca_openrouter_decisions` | `unknown_ca` | Tls_Validation, Handshake, Tls_Validation. App 0 | SNI `openrouter.ai`, `handshake_completed` false, app 0. Configured origin `/api/alpha/decisions` |
+| `unknown_ca_openrouter_extractions` | `unknown_ca` | Tls_Validation, Handshake, Tls_Validation. App 0 | SNI `openrouter.ai`, `handshake_completed` false, app 0. Configured origin `/api/alpha/extractions` |
+| `unknown_ca_typesafe_systemone` | `unknown_ca` | Tls_Validation, Handshake, Tls_Validation. App 0 | SNI `api.typesafe.ai`, `handshake_completed` false, app 0. Configured origin `/v1/systemone` |
 
 Each Odin enum value above is read from `dialer.odin` (`dial_fail`, the
 `session_*` fault mapping) and the pinned `vendor/odin-http-client/odin/http/types.odin`.
 Every row is frozen at review time from the local sources and `cases.json`
 copies it verbatim; nothing may be learned from a run. A mismatch between a run
 and the frozen row fails the run; it is never adapted around.
+
+The current matrix requires exactly 33 cases per mode. The default run uses
+`-o:none` for 33 cells. `ODIN_CHECK_RELEASE=1` runs all 33 cases in both
+`-o:none` and `-o:speed` for 66 cells. The final nine rows register the three
+destinations and nine cases from `typed-cases.json`.
 
 ## Telemetry, ownership and cleanup
 
@@ -325,5 +341,5 @@ without case-name matching, and without adding any substitution beyond `S0`–`S
 * **Manifest receipt**: `adapter-manifest.json` stays untouched during
   implementation, tests, verification, and review. After independent approval,
   a separate coordinator workflow reviews the changed inputs, refreshes only
-  those fingerprints in `adapter-manifest.json`, and verifies the full 48-cell
-  `check.py` matrix.
+  those fingerprints in `adapter-manifest.json`, and verifies the 48-cell
+  `check.py` release matrix specified by revision 5 before typed registration.
