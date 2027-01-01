@@ -31,10 +31,10 @@ import formal_transcripts as transcripts
 
 
 PINS = {
-    "formal.py": "c5cd11c608680a24197db6fcac58b567ca8030ee073b627877c37e4da45318f1",
+    "formal.py": "cec84cad4e71b1d42fae3dc265cf670af9e7bb36131783c7455d8d610a3745d0",
     "formal_evidence.py": "4c0cb948242ae2e3409add6e5ea904b633ffa84252f92bd0fc50fee8d3aaaed2",
     "formal_toolhash.py": "34806574147625e533bb623e858cf7f5ab4579271ff21869547b6d08c7fba074",
-    "formal_transcripts.py": "9126a19a1cf4c7d1d9870584bd8815896fe5a05b6075b9053a98871e0f2ed333",
+    "formal_transcripts.py": "7a727d4e5c63b141c5e14a78eb396b8cb3b7060afd490179d6c8d4d53a7e9f49",
 }
 KILLS = (-9, 137)
 TOKEN = re.compile(r"(?:^|\n)formal-origin:[0-9a-f]{32}\Z")

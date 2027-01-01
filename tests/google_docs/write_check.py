@@ -14,6 +14,7 @@ from collections import Counter
 import hashlib
 import os
 from pathlib import Path
+import signal
 import socket
 import subprocess
 import sys
@@ -674,21 +675,43 @@ CASES = [changes, guards, bodies, outcomes, renewed, switched_sign_in, upload, u
          upload_due_replaced, upload_due_refused, upload_due_401, upload_due_two_401s]
 
 
-def proofs(vectors, directory):
+def _upload_model(directory: Path) -> bytes:
+    source = ROOT / "odin/connectors/googledocs/proofs/Upload.lean"
+    argv = [
+        sys.executable, "-B", str(ROOT / "scripts/migration/formal.py"),
+        "--stdout", "--seconds", str(PROCESS_LIMIT),
+        "--reason", "Preserve Google Docs write_check proofs PROCESS_LIMIT for upload vector evaluation",
+        "lean", "--run", str(source),
+    ]
+    with subprocess.Popen(argv, cwd=directory, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+        try:
+            stdout, stderr = child.communicate(timeout=PROCESS_LIMIT)
+        except BaseException:
+            # The wrapper handles SIGTERM and reaps Lean's process group.
+            child.terminate()
+            child.communicate()
+            raise
+        result = subprocess.CompletedProcess(argv, child.returncode, stdout, stderr)
+        result.check_returncode()
+        return result.stdout
+
+
+def proofs(vectors: str, directory: str) -> None:
     directory = Path(directory).resolve()
     directory.mkdir(parents=True, mode=0o700)
     source = ROOT / "odin/connectors/googledocs/proofs/Upload.lean"
     text = source.read_text()
     for theorem in ("done_is_whole", "again_in_order", "again_counts", "parts_bounded", "no_gap"):
         require(f"theorem {theorem}" in text, f"the theorem {theorem} is missing")
-    model = subprocess.run(["lean", "--run", str(source)], cwd=directory, check=True, capture_output=True,
-                           timeout=PROCESS_LIMIT).stdout
+    model = _upload_model(directory)
     real = subprocess.run([str(Path(vectors).resolve())], cwd=directory, check=True, capture_output=True,
                           timeout=PROCESS_LIMIT).stdout
-    equal(len(model.splitlines()), 360, "rows of the model")
-    equal(len(real.splitlines()), 360, "rows of the program")
-    for row, (want, got) in enumerate(zip(model.splitlines(), real.splitlines())):
-        equal(got, want, f"row {row}")
+    want = model.splitlines()
+    got = real.splitlines()
+    equal(len(want), 360, "rows of the model")
+    equal(len(got), 360, "rows of the program")
+    for row in range(360):
+        equal(got[row], want[row], f"row {row}")
     equal(real, model, "the tables")
     print("360 vectors agree")
 
@@ -698,6 +721,12 @@ def main():
     if sys.argv[1:2] == ["proofs"]:
         if len(sys.argv) != 4:
             sys.exit(__doc__)
+
+        def stop(number, _frame):
+            raise SystemExit(128 + number)
+
+        signal.signal(signal.SIGTERM, stop)
+        signal.signal(signal.SIGHUP, stop)
         proofs(*sys.argv[2:])
         return
     driver, noko, directory, names = check.arguments(sys.argv[1:], __doc__)

@@ -11,7 +11,7 @@ import sys
 import formal_evidence as evidence
 
 OLD_DRIVER = "2e1d00eb5ab76a5a92fa828e01d04b06a5beb582700bbc664d7e36f19d7ccda7"
-CURRENT_DRIVER = "c5cd11c608680a24197db6fcac58b567ca8030ee073b627877c37e4da45318f1"
+CURRENT_DRIVER = "cec84cad4e71b1d42fae3dc265cf670af9e7bb36131783c7455d8d610a3745d0"
 
 
 def prior_inputs(inputs):
@@ -19,6 +19,12 @@ def prior_inputs(inputs):
     if inputs.get("version") != 3 or drivers.get("formal.py") != CURRENT_DRIVER:
         return None
     if drivers.pop("formal_transcripts.py", None) != evidence.digest(Path(__file__)):
+        return None
+    argv = inputs.get("argv")
+    if (isinstance(argv, list) and len(argv) == 3 and argv[:2] == ["lean", "--run"]
+            and isinstance(argv[2], str)
+            and argv[2].endswith("/odin/connectors/googledocs/proofs/Upload.lean")):
+        # Neither historic driver admitted this producer.
         return None
     drivers["formal.py"] = OLD_DRIVER
     return dict(inputs, drivers=drivers)

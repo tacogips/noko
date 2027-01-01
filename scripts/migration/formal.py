@@ -27,6 +27,15 @@ import formal_toolhash as toolhash  # noqa: E402
 import formal_transcripts as transcripts  # noqa: E402
 from formal_evidence import digest  # noqa: E402
 
+DOCS_UPLOAD = "odin/connectors/googledocs/proofs/Upload.lean"
+DOCS_SECONDS = 1800
+DOCS_REASON = "Preserve Google Docs write_check proofs PROCESS_LIMIT for upload vector evaluation"
+
+
+def docs_eval(cmd):
+    return cmd == ["lean", "--run", str(ROOT / DOCS_UPLOAD)]
+
+
 def label(path):
     return str(path.relative_to(ROOT) if path.is_relative_to(ROOT) else path)
 
@@ -208,6 +217,7 @@ def git(directory, *args):
 def fingerprint(argv, spec, timeout, raven, revision, extra=(), *, stream="merged", roots=(),
                 actual=None, generated=False, bounded_veil=False):
     lean = spec.suffix == ".lean"
+    docs = docs_eval(argv)
     search = argv[:2] in (["quint", "verify"], ["quint", "refute"])
     files = source_inputs(spec, roots)
     for item in extra:
@@ -215,7 +225,17 @@ def fingerprint(argv, spec, timeout, raven, revision, extra=(), *, stream="merge
         if not item.exists():
             raise ValueError(f"missing formal input: {item}")
     opts = environment(("LEAN_", "ELAN_", "RAVEN_LEAN_") if lean else ("QUINT_",))
-    tools = {"raven": file_input(raven), "lean" if lean else "quint": tool_input("lean" if lean else "quint")}
+    tools = {"raven": file_input(raven)}
+    if docs:
+        path_tool = tool_input("lean", override="lean")
+        configured_tool = tool_input("lean")
+        if (not path_tool or not configured_tool
+                or actual != {name: path_tool[name] for name in ("resolved", "sha256")}
+                or any(configured_tool[name] != path_tool[name] for name in ("resolved", "sha256"))):
+            raise ValueError("configured Lean differs from the PATH executable")
+        tools["lean"] = path_tool
+    else:
+        tools["lean" if lean else "quint"] = tool_input("lean" if lean else "quint")
     distributions = {}
     settings = raven_settings("veil") if search or bounded_veil else raven_settings("lean") if lean else {}
     if lean:
@@ -228,7 +248,14 @@ def fingerprint(argv, spec, timeout, raven, revision, extra=(), *, stream="merge
             binary = Path(lean_tool["resolved"])
             if not binary.is_absolute():
                 binary = ROOT / binary
-            distributions["lean"] = installed_tree_input("lean", binary.parents[1] / "lib/lean", LEAN_INPUTS)
+            library = binary.parents[1] / "lib/lean"
+            if docs and not library.is_dir():
+                raise ValueError("installed library for the PATH Lean executable is unavailable")
+            if docs and os.environ.get("LEAN_SYSROOT"):
+                sysroot = Path(os.environ["LEAN_SYSROOT"]).resolve()
+                if (sysroot / "lib/lean").resolve() != library.resolve():
+                    raise ValueError("LEAN_SYSROOT differs from the PATH Lean distribution")
+            distributions["lean"] = installed_tree_input("lean", library, LEAN_INPUTS)
     else:
         opts.pop("QUINT_HOME", None)
         tools.update(node=tool_input("node"), evaluator=evaluator_inputs())
@@ -249,8 +276,12 @@ def fingerprint(argv, spec, timeout, raven, revision, extra=(), *, stream="merge
                   raven=revision, tools=tools, env=opts, stream=stream, stdin="devnull",
                   cwd=str(Path.cwd().resolve()), settings=settings, distributions=distributions,
                   drivers=drivers())
+    if docs:
+        # Bind inherited settings outside the usual formal allowlist without
+        # copying arbitrary environment values into the evidence store.
+        record["environmentSha256"] = evidence.key(dict(os.environ))
     run_dir = os.environ.get("RAVEN_RUN_DIR")
-    if run_dir and lean:
+    if run_dir and lean and not docs:
         capture = (Path(run_dir) / "capture").resolve()
         physical = spec.resolve()
         if physical.is_relative_to(capture):
@@ -429,6 +460,17 @@ def direct_origin(folder, index, key, inputs, traces, separate):
             return None
         if set(row["streams"]) != ({"stdout", "stderr"} if separate else {"stdout"}):
             return None
+        if docs_eval(inputs.get("argv")):
+            ref = evidence.read_index(index)
+            if (not ref or ref["manifest"]["path"] != str(attempt / "result.json")
+                    or type(row["exit"]) is not int
+                    or type(row["processExit"]) is not int or row["processExit"] != 0
+                    or row["cleanup"] != "complete" or row["reason"] != DOCS_REASON
+                    or row["argv"] != [inputs["tools"]["lean"]["invocation"], *inputs["argv"][1:]]
+                    or row["products"] != []
+                    or row["streams"]["stdout"]["path"] != str(attempt / "output.log")
+                    or row["streams"]["stderr"]["path"] != str(attempt / "stderr.log")):
+                return None
         if not all(evidence.intact(entry, attempt) for entry in row["streams"].values()):
             return None
         if restore(traces, row["products"], attempt):
@@ -619,7 +661,18 @@ def store_path():
 
 
 def eval_command(cmd, extra):
-    """Only the three reviewed evaluation commands use this entry point."""
+    """Only reviewed vector producers use this entry point."""
+    if docs_eval(cmd) and not extra:
+        spec = Path(cmd[-1])
+        if spec.resolve() != spec or not spec.is_file():
+            raise ValueError("expected the regular checkout Google Docs upload source")
+        cwd = Path.cwd().resolve()
+        work = os.environ.get("RAVEN_RUN_DIR")
+        info = cwd.stat()
+        if (cwd == ROOT or info.st_mode & 0o077 or info.st_uid != os.geteuid()
+                or (work is not None and cwd != (Path(work) / "proofs").resolve())):
+            raise ValueError("Google Docs upload evaluation requires its private proofs directory")
+        return spec, shutil.which("lean"), False
     if cmd == ["lean", "--run", "odin/connectors/gmailwrite/proofs/Upload.lean"] and not extra:
         spec = Path(cmd[-1])
         executable = shutil.which("lean")
@@ -753,8 +806,17 @@ def main(argv=None):
         spec, executable, generated = eval_command(cmd, opts.input)
         if executable is None:
             raise ValueError("pinned Lean executable is unavailable")
+        docs = docs_eval(cmd)
+        if docs:
+            if not opts.stdout or opts.seconds != DOCS_SECONDS or opts.reason != DOCS_REASON:
+                parser.error("Google Docs upload evaluation requires its reviewed streams, limit and reason")
+            executable = str(Path(executable).absolute())
 
         def inputs():
+            if docs:
+                _, current, _ = eval_command(cmd, opts.input)
+                if current is None or str(Path(current).absolute()) != executable:
+                    raise ValueError("PATH Lean executable changed")
             return fingerprint(cmd, spec, opts.seconds, raven, selected_revision(owner),
                                opts.input, actual=file_input(Path(executable)), generated=generated,
                                stream="separate" if opts.stdout else "merged")

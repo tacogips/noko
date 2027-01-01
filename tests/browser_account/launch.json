@@ -254,8 +254,8 @@
     },
     {
       "path": "scripts/migration/formal.py",
-      "length": 36773,
-      "sha256": "c5cd11c608680a24197db6fcac58b567ca8030ee073b627877c37e4da45318f1"
+      "length": 40172,
+      "sha256": "cec84cad4e71b1d42fae3dc265cf670af9e7bb36131783c7455d8d610a3745d0"
     },
     {
       "path": "scripts/migration/formal_cases.py",
@@ -269,8 +269,8 @@
     },
     {
       "path": "scripts/migration/formal_gates.py",
-      "length": 9110,
-      "sha256": "135c5b77ae3038fc60b38f12b157282e52771661776e91918f2a28a40cbdf5c3"
+      "length": 9346,
+      "sha256": "0a88a0f790c6a9defc87397c63a6d480bbfcc314278f86c8f11be0a2d7240d97"
     },
     {
       "path": "scripts/migration/formal_group.py",
@@ -284,8 +284,8 @@
     },
     {
       "path": "scripts/migration/formal_transcripts.py",
-      "length": 3577,
-      "sha256": "9126a19a1cf4c7d1d9870584bd8815896fe5a05b6075b9053a98871e0f2ed333"
+      "length": 3895,
+      "sha256": "7a727d4e5c63b141c5e14a78eb396b8cb3b7060afd490179d6c8d4d53a7e9f49"
     },
     {
       "path": "scripts/migration/run_checks.py",

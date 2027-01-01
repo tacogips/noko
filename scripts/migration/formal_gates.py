@@ -141,6 +141,10 @@ DIRECT = {
     "model": (
         ("bin/raven-quint verify specs/counter.qnt --invariant safe", "holds safe", ()),
     ),
+    "verify:gdocs-write": (
+        ("lean --run <absolute checkout>/odin/connectors/googledocs/proofs/Upload.lean",
+         "literal argv in private proofs cwd, separate streams, exit 0 and exact 360-row byte comparison", ()),
+    ),
     "verify:gmail-write": (
         ("lean --run odin/connectors/gmailwrite/proofs/Upload.lean",
          "exit 0 and exact native comparison, 352 rows per selected Odin mode", ("lean.txt",)),
