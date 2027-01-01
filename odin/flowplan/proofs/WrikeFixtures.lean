@@ -986,399 +986,6 @@ private theorem fixturePassesTasksCursor :
 
 end
 
-section
-
-local notation "wrFB" => (fixtureBytes Fixture.tasksBoth)
-local notation "wrFS79" => ([] : Bytes)
-local notation "wrFS78" => (([125] : Bytes) ++ wrFS79)
-local notation "wrFS77" => (([125] : Bytes) ++ wrFS78)
-local notation "wrFS67" => (literal "\"next+? x\"" ++ wrFS77)
-local notation "wrFS66" => (([58] : Bytes) ++ wrFS67)
-local notation "wrFS51" => (literal "\"nextPageToken\"" ++ wrFS66)
-local notation "wrFS50" => (([44] : Bytes) ++ wrFS51)
-local notation "wrFS46" => (([49, 48, 48, 48] : Bytes) ++ wrFS50)
-local notation "wrFS45" => (([58] : Bytes) ++ wrFS46)
-local notation "wrFS35" => (literal "\"pageSize\"" ++ wrFS45)
-local notation "wrFS34" => (([123] : Bytes) ++ wrFS35)
-local notation "wrFS33" => (([58] : Bytes) ++ wrFS34)
-local notation "wrFS27" => (literal "\"page\"" ++ wrFS33)
-local notation "wrFS26" => (([44] : Bytes) ++ wrFS27)
-local notation "wrFS25" => (([125] : Bytes) ++ wrFS26)
-local notation "wrFS22" => (literal "\"P\"" ++ wrFS25)
-local notation "wrFS21" => (([58] : Bytes) ++ wrFS22)
-local notation "wrFS10" => (literal "\"projectId\"" ++ wrFS21)
-local notation "wrFS9" => (([123] : Bytes) ++ wrFS10)
-local notation "wrFS8" => (([58] : Bytes) ++ wrFS9)
-local notation "wrFS1" => (literal "\"scope\"" ++ wrFS8)
-local notation "wrFS0" => (([123] : Bytes) ++ wrFS1)
-
-local notation "wrFA0" => (tokenLook (Tok.mk K.openBrace [123] 0) (List.drop 1 wrFB))
-local notation "wrFA1" => (tokenLook (Tok.mk K.str (literal "\"scope\"") 1) (List.drop 8 wrFB))
-local notation "wrFA8" => (tokenLook (Tok.mk K.colon [58] 8) (List.drop 9 wrFB))
-local notation "wrFA9" => (tokenLook (Tok.mk K.openBrace [123] 9) (List.drop 10 wrFB))
-local notation "wrFA10" => (tokenLook (Tok.mk K.str (literal "\"projectId\"") 10) (List.drop 21 wrFB))
-local notation "wrFA21" => (tokenLook (Tok.mk K.colon [58] 21) (List.drop 22 wrFB))
-local notation "wrFA22" => (tokenLook (Tok.mk K.str (literal "\"P\"") 22) (List.drop 25 wrFB))
-local notation "wrFA25" => (tokenLook (Tok.mk K.closeBrace [125] 25) (List.drop 26 wrFB))
-local notation "wrFA26" => (tokenLook (Tok.mk K.comma [44] 26) (List.drop 27 wrFB))
-local notation "wrFA27" => (tokenLook (Tok.mk K.str (literal "\"page\"") 27) (List.drop 33 wrFB))
-local notation "wrFA33" => (tokenLook (Tok.mk K.colon [58] 33) (List.drop 34 wrFB))
-local notation "wrFA34" => (tokenLook (Tok.mk K.openBrace [123] 34) (List.drop 35 wrFB))
-local notation "wrFA35" => (tokenLook (Tok.mk K.str (literal "\"pageSize\"") 35) (List.drop 45 wrFB))
-local notation "wrFA45" => (tokenLook (Tok.mk K.colon [58] 45) (List.drop 46 wrFB))
-local notation "wrFA46" => (tokenLook (Tok.mk K.integer [49, 48, 48, 48] 46) (List.drop 50 wrFB))
-local notation "wrFA50" => (tokenLook (Tok.mk K.comma [44] 50) (List.drop 51 wrFB))
-local notation "wrFA51" => (tokenLook (Tok.mk K.str (literal "\"nextPageToken\"") 51) (List.drop 66 wrFB))
-local notation "wrFA66" => (tokenLook (Tok.mk K.colon [58] 66) (List.drop 67 wrFB))
-local notation "wrFA67" => (tokenLook (Tok.mk K.str (literal "\"next+? x\"") 67) (List.drop 77 wrFB))
-local notation "wrFA77" => (tokenLook (Tok.mk K.closeBrace [125] 77) (List.drop 78 wrFB))
-local notation "wrFA78" => (tokenLook (Tok.mk K.closeBrace [125] 78) [])
-local notation "wrFA79" => (tokenLook (Tok.mk K.eof [] 79) [] (some TokenError.eof))
-
-private theorem wrFBothSuffix0 : List.drop 0 wrFB = wrFS0 := rfl
-
-private theorem wrFBothSuffix1 : List.drop 1 wrFB = wrFS1 :=
-  wrFDropChunk (a := 0) (raw := [123]) wrFBothSuffix0 rfl
-
-private theorem wrFBothSuffix8 : List.drop 8 wrFB = wrFS8 :=
-  wrFDropChunk (a := 1) (raw := (literal "\"scope\"")) wrFBothSuffix1 rfl
-
-private theorem wrFBothSuffix9 : List.drop 9 wrFB = wrFS9 :=
-  wrFDropChunk (a := 8) (raw := [58]) wrFBothSuffix8 rfl
-
-private theorem wrFBothSuffix10 : List.drop 10 wrFB = wrFS10 :=
-  wrFDropChunk (a := 9) (raw := [123]) wrFBothSuffix9 rfl
-
-private theorem wrFBothSuffix21 : List.drop 21 wrFB = wrFS21 :=
-  wrFDropChunk (a := 10) (raw := (literal "\"projectId\"")) wrFBothSuffix10 rfl
-
-private theorem wrFBothSuffix22 : List.drop 22 wrFB = wrFS22 :=
-  wrFDropChunk (a := 21) (raw := [58]) wrFBothSuffix21 rfl
-
-private theorem wrFBothSuffix25 : List.drop 25 wrFB = wrFS25 :=
-  wrFDropChunk (a := 22) (raw := (literal "\"P\"")) wrFBothSuffix22 rfl
-
-private theorem wrFBothSuffix26 : List.drop 26 wrFB = wrFS26 :=
-  wrFDropChunk (a := 25) (raw := [125]) wrFBothSuffix25 rfl
-
-private theorem wrFBothSuffix27 : List.drop 27 wrFB = wrFS27 :=
-  wrFDropChunk (a := 26) (raw := [44]) wrFBothSuffix26 rfl
-
-private theorem wrFBothSuffix33 : List.drop 33 wrFB = wrFS33 :=
-  wrFDropChunk (a := 27) (raw := (literal "\"page\"")) wrFBothSuffix27 rfl
-
-private theorem wrFBothSuffix34 : List.drop 34 wrFB = wrFS34 :=
-  wrFDropChunk (a := 33) (raw := [58]) wrFBothSuffix33 rfl
-
-private theorem wrFBothSuffix35 : List.drop 35 wrFB = wrFS35 :=
-  wrFDropChunk (a := 34) (raw := [123]) wrFBothSuffix34 rfl
-
-private theorem wrFBothSuffix45 : List.drop 45 wrFB = wrFS45 :=
-  wrFDropChunk (a := 35) (raw := (literal "\"pageSize\"")) wrFBothSuffix35 rfl
-
-private theorem wrFBothSuffix46 : List.drop 46 wrFB = wrFS46 :=
-  wrFDropChunk (a := 45) (raw := [58]) wrFBothSuffix45 rfl
-
-private theorem wrFBothSuffix50 : List.drop 50 wrFB = wrFS50 :=
-  wrFDropChunk (a := 46) (raw := [49, 48, 48, 48]) wrFBothSuffix46 rfl
-
-private theorem wrFBothSuffix51 : List.drop 51 wrFB = wrFS51 :=
-  wrFDropChunk (a := 50) (raw := [44]) wrFBothSuffix50 rfl
-
-private theorem wrFBothSuffix66 : List.drop 66 wrFB = wrFS66 :=
-  wrFDropChunk (a := 51) (raw := (literal "\"nextPageToken\"")) wrFBothSuffix51 rfl
-
-private theorem wrFBothSuffix67 : List.drop 67 wrFB = wrFS67 :=
-  wrFDropChunk (a := 66) (raw := [58]) wrFBothSuffix66 rfl
-
-private theorem wrFBothSuffix77 : List.drop 77 wrFB = wrFS77 :=
-  wrFDropChunk (a := 67) (raw := (literal "\"next+? x\"")) wrFBothSuffix67 rfl
-
-private theorem wrFBothSuffix78 : List.drop 78 wrFB = wrFS78 :=
-  wrFDropChunk (a := 77) (raw := [125]) wrFBothSuffix77 rfl
-
-private theorem wrFBothSuffix79 : List.drop 79 wrFB = wrFS79 :=
-  wrFDropChunk (a := 78) (raw := [125]) wrFBothSuffix78 rfl
-
-private theorem wrFBoth0 : next ⟨0, List.drop 0 wrFB⟩ = .success wrFA0 :=
-  wrFStep (suffix := wrFS0) (after := wrFS1) wrFBothSuffix0 wrFBothSuffix1
-    (nextBracesAndSeparators 0 wrFS1).1
-
-private theorem wrFBoth1 : next ⟨1, List.drop 1 wrFB⟩ = .success wrFA1 :=
-  wrFStep (suffix := wrFS1) (after := wrFS8) wrFBothSuffix1 wrFBothSuffix8
-    (nextLiteralKey "scope" wrFKeyScope 1 wrFS9).1
-
-private theorem wrFBoth8 : next ⟨8, List.drop 8 wrFB⟩ = .success wrFA8 :=
-  wrFStep (suffix := wrFS8) (after := wrFS9) wrFBothSuffix8 wrFBothSuffix9
-    (nextBracesAndSeparators 8 wrFS9).2.2.1
-
-private theorem wrFBoth9 : next ⟨9, List.drop 9 wrFB⟩ = .success wrFA9 :=
-  wrFStep (suffix := wrFS9) (after := wrFS10) wrFBothSuffix9 wrFBothSuffix10
-    (nextBracesAndSeparators 9 wrFS10).1
-
-private theorem wrFBoth10 : next ⟨10, List.drop 10 wrFB⟩ = .success wrFA10 :=
-  wrFStep (suffix := wrFS10) (after := wrFS21) wrFBothSuffix10 wrFBothSuffix21
-    (nextLiteralKey "projectId" wrFKeyProjectId 10 wrFS22).1
-
-private theorem wrFBoth21 : next ⟨21, List.drop 21 wrFB⟩ = .success wrFA21 :=
-  wrFStep (suffix := wrFS21) (after := wrFS22) wrFBothSuffix21 wrFBothSuffix22
-    (nextBracesAndSeparators 21 wrFS22).2.2.1
-
-private theorem wrFBothScan22 :
-    scanQ wrFS22 = some ((literal "\"P\""), wrFS25) := rfl
-
-private theorem wrFBoth22 : next ⟨22, List.drop 22 wrFB⟩ = .success wrFA22 :=
-  wrFStep (suffix := wrFS22) (after := wrFS25) wrFBothSuffix22 wrFBothSuffix25
-    (wrFQuotedStep 22 ((literal "\"P\"").drop 1) wrFS25 wrFBothScan22)
-
-private theorem wrFBoth25 : next ⟨25, List.drop 25 wrFB⟩ = .success wrFA25 :=
-  wrFStep (suffix := wrFS25) (after := wrFS26) wrFBothSuffix25 wrFBothSuffix26
-    (nextBracesAndSeparators 25 wrFS26).2.1
-
-private theorem wrFBoth26 : next ⟨26, List.drop 26 wrFB⟩ = .success wrFA26 :=
-  wrFStep (suffix := wrFS26) (after := wrFS27) wrFBothSuffix26 wrFBothSuffix27
-    (nextBracesAndSeparators 26 wrFS27).2.2.2
-
-private theorem wrFBoth27 : next ⟨27, List.drop 27 wrFB⟩ = .success wrFA27 :=
-  wrFStep (suffix := wrFS27) (after := wrFS33) wrFBothSuffix27 wrFBothSuffix33
-    (nextLiteralKey "page" wrFKeyPage 27 wrFS34).1
-
-private theorem wrFBoth33 : next ⟨33, List.drop 33 wrFB⟩ = .success wrFA33 :=
-  wrFStep (suffix := wrFS33) (after := wrFS34) wrFBothSuffix33 wrFBothSuffix34
-    (nextBracesAndSeparators 33 wrFS34).2.2.1
-
-private theorem wrFBoth34 : next ⟨34, List.drop 34 wrFB⟩ = .success wrFA34 :=
-  wrFStep (suffix := wrFS34) (after := wrFS35) wrFBothSuffix34 wrFBothSuffix35
-    (nextBracesAndSeparators 34 wrFS35).1
-
-private theorem wrFBoth35 : next ⟨35, List.drop 35 wrFB⟩ = .success wrFA35 :=
-  wrFStep (suffix := wrFS35) (after := wrFS45) wrFBothSuffix35 wrFBothSuffix45
-    (nextLiteralKey "pageSize" wrFKeyPageSize 35 wrFS46).1
-
-private theorem wrFBoth45 : next ⟨45, List.drop 45 wrFB⟩ = .success wrFA45 :=
-  wrFStep (suffix := wrFS45) (after := wrFS46) wrFBothSuffix45 wrFBothSuffix46
-    (nextBracesAndSeparators 45 wrFS46).2.2.1
-
-private theorem wrFBothDecimal46 :
-    next ⟨46, wrFS46⟩ = .success (tokenLook ⟨.integer, [49, 48, 48, 48], 46⟩ wrFS50) ∧
-    wireInteger [49, 48, 48, 48] = true ∧ coreInt [49, 48, 48, 48] = some (.integer 1000) :=
-  nextPageDecimal 1000 (by decide) (by decide) 46 wrFS50
-    (Or.inr ⟨44, wrFS51, Or.inl rfl, rfl⟩)
-
-private theorem wrFBoth46 : next ⟨46, List.drop 46 wrFB⟩ = .success wrFA46 :=
-  wrFStep (suffix := wrFS46) (after := wrFS50) wrFBothSuffix46 wrFBothSuffix50
-    wrFBothDecimal46.1
-
-private theorem wrFBoth50 : next ⟨50, List.drop 50 wrFB⟩ = .success wrFA50 :=
-  wrFStep (suffix := wrFS50) (after := wrFS51) wrFBothSuffix50 wrFBothSuffix51
-    (nextBracesAndSeparators 50 wrFS51).2.2.2
-
-private theorem wrFBoth51 : next ⟨51, List.drop 51 wrFB⟩ = .success wrFA51 :=
-  wrFStep (suffix := wrFS51) (after := wrFS66) wrFBothSuffix51 wrFBothSuffix66
-    (nextLiteralKey "nextPageToken" wrFKeyNextPageToken 51 wrFS67).1
-
-private theorem wrFBoth66 : next ⟨66, List.drop 66 wrFB⟩ = .success wrFA66 :=
-  wrFStep (suffix := wrFS66) (after := wrFS67) wrFBothSuffix66 wrFBothSuffix67
-    (nextBracesAndSeparators 66 wrFS67).2.2.1
-
-private theorem wrFBothScan67 :
-    scanQ wrFS67 = some ((literal "\"next+? x\""), wrFS77) := rfl
-
-private theorem wrFBoth67 : next ⟨67, List.drop 67 wrFB⟩ = .success wrFA67 :=
-  wrFStep (suffix := wrFS67) (after := wrFS77) wrFBothSuffix67 wrFBothSuffix77
-    (wrFQuotedStep 67 ((literal "\"next+? x\"").drop 1) wrFS77 wrFBothScan67)
-
-private theorem wrFBoth77 : next ⟨77, List.drop 77 wrFB⟩ = .success wrFA77 :=
-  wrFStep (suffix := wrFS77) (after := wrFS78) wrFBothSuffix77 wrFBothSuffix78
-    (nextBracesAndSeparators 77 wrFS78).2.1
-
-private theorem wrFBoth78 : next ⟨78, List.drop 78 wrFB⟩ = .success wrFA78 :=
-  wrFStep (suffix := wrFS78) (after := wrFS79) wrFBothSuffix78 rfl
-    (nextBracesAndSeparators 78 wrFS79).2.1
-
-private theorem wrFBoth79 : next ⟨79, List.drop 79 wrFB⟩ = .success wrFA79 :=
-  wrFStep (suffix := wrFS79) (after := wrFS79) wrFBothSuffix79 rfl
-    (nextEnd _ []).1
-
-private theorem wrFBothAtom22 :
-    wireValue 76 2 2 wrFA22 = .success
-      (⟨3, 2, []⟩, ⟨25, List.drop 25 wrFB⟩) ∧
-    coreValue 76 2 wrFA22 = .success
-      (.str (literal "P"), ⟨2, 2, []⟩, wrFA25) :=
-  stringPasses 75 2 2 22 (literal "\"P\"") (literal "P") (List.drop 25 wrFB) wrFA25
-    (by decide) wrFStringPWire wrFStringPCore wrFBoth25
-
-private theorem wrFBothWire9 :
-    wireValue 78 1 1 wrFA9 = .success
-      (⟨3, 2, [namedEvent 2 "projectId" 1]⟩, ⟨26, List.drop 26 wrFB⟩) := by
-  have key10 : wireKey wrFA10 [] = .success (literal "projectId") :=
-    wrFKeyAccepted "projectId" wrFKeyProjectId 10 wrFS22 []
-    (by decide) (by decide)
-  have members10 := wireLastMember 76 2 2 []
-    wrFA10 wrFA21 wrFA22 wrFA25 (literal "projectId")
-    ⟨3, 2, []⟩ ⟨25, List.drop 25 wrFB⟩
-    key10 wrFBoth21 rfl wrFBoth22 wrFBothAtom22.1 wrFBoth25 rfl
-  exact wireNonemptyObject 77 1 1 9 (List.drop 10 wrFB) wrFA10
-    ⟨3, 2, [namedEvent 2 "projectId" 1]⟩ ⟨26, List.drop 26 wrFB⟩
-    (by decide) (by decide) wrFBoth10 (by decide) members10
-
-private theorem wrFBothCore9 :
-    coreValue 78 1 wrFA9 = .success
-      (.obj [((literal "projectId"), .str (literal "P"))], ⟨1, 2, [namedEvent 2 "projectId" 1]⟩, wrFA26) := by
-  have members10 := coreLastMember 76 2 [] false
-    wrFA10 wrFA21 wrFA22 wrFA25 (literal "projectId") (.str (literal "P"))
-    ⟨2, 2, []⟩
-    rfl (nextLiteralKey "projectId" wrFKeyProjectId 0 []).2.2 wrFBoth21 rfl wrFBoth22 wrFBothAtom22.2
-    rfl (by decide)
-  exact coreObject 77 1 9 (List.drop 10 wrFB) wrFA10 wrFA25 wrFA26
-    [((literal "projectId"), .str (literal "P"))] 2 [namedEvent 2 "projectId" 1]
-    (by decide) wrFBoth10 members10 rfl wrFBoth26
-
-private theorem wrFBothAtom46 :
-    wireValue 75 2 4 wrFA46 = .success
-      (⟨5, 2, []⟩, ⟨50, List.drop 50 wrFB⟩) ∧
-    coreValue 75 2 wrFA46 = .success
-      (.integer 1000, ⟨2, 2, []⟩, wrFA50) :=
-  integerPasses 74 2 4 46 [49, 48, 48, 48] (List.drop 50 wrFB) 1000 wrFA50
-    (by decide) wrFBothDecimal46.2.1 wrFBothDecimal46.2.2 wrFBoth50
-
-private theorem wrFBothAtom67 :
-    wireValue 74 2 5 wrFA67 = .success
-      (⟨6, 2, []⟩, ⟨77, List.drop 77 wrFB⟩) ∧
-    coreValue 74 2 wrFA67 = .success
-      (.str (literal "next+? x"), ⟨2, 2, []⟩, wrFA77) :=
-  stringPasses 73 2 5 67 (literal "\"next+? x\"") (literal "next+? x") (List.drop 77 wrFB) wrFA77
-    (by decide) wrFStringNextWire wrFStringNextCore wrFBoth77
-
-private theorem wrFBothWire34 :
-    wireValue 77 1 3 wrFA34 = .success
-      (⟨6, 2, [namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]⟩, ⟨78, List.drop 78 wrFB⟩) := by
-  have key51 : wireKey wrFA51 [(literal "pageSize")] = .success (literal "nextPageToken") :=
-    wrFKeyAccepted "nextPageToken" wrFKeyNextPageToken 51 wrFS67 [(literal "pageSize")]
-    (by decide) (by decide)
-  have members51 := wireLastMember 74 2 5 [(literal "pageSize")]
-    wrFA51 wrFA66 wrFA67 wrFA77 (literal "nextPageToken")
-    ⟨6, 2, []⟩ ⟨77, List.drop 77 wrFB⟩
-    key51 wrFBoth66 rfl wrFBoth67 wrFBothAtom67.1 wrFBoth77 rfl
-  have key35 : wireKey wrFA35 [] = .success (literal "pageSize") :=
-    wrFKeyAccepted "pageSize" wrFKeyPageSize 35 wrFS46 []
-    (by decide) (by decide)
-  have members35 := wireMoreMembers 75 2 4 []
-    wrFA35 wrFA45 wrFA46 wrFA50 wrFA51 (literal "pageSize")
-    ⟨5, 2, []⟩ ⟨6, 2, [namedEvent 2 "nextPageToken" 2]⟩
-    ⟨50, List.drop 50 wrFB⟩ ⟨78, List.drop 78 wrFB⟩
-    key35 wrFBoth45 rfl wrFBoth46 wrFBothAtom46.1 wrFBoth50 rfl
-    wrFBoth51 members51
-  exact wireNonemptyObject 76 1 3 34 (List.drop 35 wrFB) wrFA35
-    ⟨6, 2, [namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]⟩ ⟨78, List.drop 78 wrFB⟩
-    (by decide) (by decide) wrFBoth35 (by decide) members35
-
-private theorem wrFBothCore34 :
-    coreValue 77 1 wrFA34 = .success
-      (.obj [((literal "pageSize"), .integer 1000),
-        ((literal "nextPageToken"), .str (literal "next+? x"))], ⟨1, 2, [namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]⟩, wrFA78) := by
-  have members51 := coreLastMember 74 2 [((literal "pageSize"), .integer 1000)] true
-    wrFA51 wrFA66 wrFA67 wrFA77 (literal "nextPageToken") (.str (literal "next+? x"))
-    ⟨2, 2, []⟩
-    rfl (nextLiteralKey "nextPageToken" wrFKeyNextPageToken 0 []).2.2 wrFBoth66 rfl wrFBoth67 wrFBothAtom67.2
-    rfl (by decide)
-  have members35 := coreMoreMembers 75 2 [] [((literal "pageSize"), .integer 1000),
-        ((literal "nextPageToken"), .str (literal "next+? x"))] false false
-    wrFA35 wrFA45 wrFA46 wrFA50 wrFA51 wrFA77
-    (literal "pageSize") (.integer 1000) ⟨2, 2, []⟩ 2 [namedEvent 2 "nextPageToken" 2]
-    rfl (nextLiteralKey "pageSize" wrFKeyPageSize 0 []).2.2 wrFBoth45 rfl wrFBoth46 wrFBothAtom46.2
-    rfl (by decide) wrFBoth51 members51
-  exact coreObject 76 1 34 (List.drop 35 wrFB) wrFA35 wrFA77 wrFA78
-    [((literal "pageSize"), .integer 1000),
-        ((literal "nextPageToken"), .str (literal "next+? x"))] 2 [namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]
-    (by decide) wrFBoth35 members35 rfl wrFBoth78
-
-private theorem wrFBothWire0 :
-    wireValue 80 0 0 wrFA0 = .success
-      (⟨6, 2, [namedEvent 1 "scope" 1,
-        namedEvent 2 "projectId" 1,
-        namedEvent 1 "page" 2,
-        namedEvent 2 "pageSize" 1,
-        namedEvent 2 "nextPageToken" 2]⟩, ⟨79, []⟩) := by
-  have key27 : wireKey wrFA27 [(literal "scope")] = .success (literal "page") :=
-    wrFKeyAccepted "page" wrFKeyPage 27 wrFS34 [(literal "scope")]
-    (by decide) (by decide)
-  have members27 := wireLastMember 77 1 3 [(literal "scope")]
-    wrFA27 wrFA33 wrFA34 wrFA78 (literal "page")
-    ⟨6, 2, [namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]⟩ ⟨78, List.drop 78 wrFB⟩
-    key27 wrFBoth33 rfl wrFBoth34 wrFBothWire34 wrFBoth78 rfl
-  have key1 : wireKey wrFA1 [] = .success (literal "scope") :=
-    wrFKeyAccepted "scope" wrFKeyScope 1 wrFS9 []
-    (by decide) (by decide)
-  have members1 := wireMoreMembers 78 1 1 []
-    wrFA1 wrFA8 wrFA9 wrFA26 wrFA27 (literal "scope")
-    ⟨3, 2, [namedEvent 2 "projectId" 1]⟩ ⟨6, 2, [namedEvent 1 "page" 2, namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]⟩
-    ⟨26, List.drop 26 wrFB⟩ ⟨79, []⟩
-    key1 wrFBoth8 rfl wrFBoth9 wrFBothWire9 wrFBoth26 rfl
-    wrFBoth27 members27
-  exact wireNonemptyObject 79 0 0 0 (List.drop 1 wrFB) wrFA1
-    ⟨6, 2, [namedEvent 1 "scope" 1,
-        namedEvent 2 "projectId" 1,
-        namedEvent 1 "page" 2,
-        namedEvent 2 "pageSize" 1,
-        namedEvent 2 "nextPageToken" 2]⟩ ⟨79, []⟩
-    (by decide) (by decide) wrFBoth1 (by decide) members1
-
-private theorem wrFBothCore0 :
-    coreValue 80 0 wrFA0 = .success
-      (.obj [((literal "scope"), .obj [((literal "projectId"), .str (literal "P"))]),
-        ((literal "page"), .obj [((literal "pageSize"), .integer 1000),
-        ((literal "nextPageToken"), .str (literal "next+? x"))])], ⟨0, 2, [namedEvent 1 "scope" 1,
-        namedEvent 2 "projectId" 1,
-        namedEvent 1 "page" 2,
-        namedEvent 2 "pageSize" 1,
-        namedEvent 2 "nextPageToken" 2]⟩, wrFA79) := by
-  have members27 := coreLastMember 77 1 [((literal "scope"), .obj [((literal "projectId"), .str (literal "P"))])] true
-    wrFA27 wrFA33 wrFA34 wrFA78 (literal "page") (.obj [((literal "pageSize"), .integer 1000),
-        ((literal "nextPageToken"), .str (literal "next+? x"))])
-    ⟨1, 2, [namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]⟩
-    rfl (nextLiteralKey "page" wrFKeyPage 0 []).2.2 wrFBoth33 rfl wrFBoth34 wrFBothCore34
-    rfl (by decide)
-  have members1 := coreMoreMembers 78 1 [] [((literal "scope"), .obj [((literal "projectId"), .str (literal "P"))]),
-        ((literal "page"), .obj [((literal "pageSize"), .integer 1000),
-        ((literal "nextPageToken"), .str (literal "next+? x"))])] false false
-    wrFA1 wrFA8 wrFA9 wrFA26 wrFA27 wrFA78
-    (literal "scope") (.obj [((literal "projectId"), .str (literal "P"))]) ⟨1, 2, [namedEvent 2 "projectId" 1]⟩ 2 [namedEvent 1 "page" 2, namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]
-    rfl (nextLiteralKey "scope" wrFKeyScope 0 []).2.2 wrFBoth8 rfl wrFBoth9 wrFBothCore9
-    rfl (by decide) wrFBoth27 members27
-  exact coreObject 79 0 0 (List.drop 1 wrFB) wrFA1 wrFA78 wrFA79
-    [((literal "scope"), .obj [((literal "projectId"), .str (literal "P"))]),
-        ((literal "page"), .obj [((literal "pageSize"), .integer 1000),
-        ((literal "nextPageToken"), .str (literal "next+? x"))])] 2 [namedEvent 1 "scope" 1,
-        namedEvent 2 "projectId" 1,
-        namedEvent 1 "page" 2,
-        namedEvent 2 "pageSize" 1,
-        namedEvent 2 "nextPageToken" 2]
-    (by decide) wrFBoth1 members1 rfl wrFBoth79
-
-private theorem wrFBothHead : List.head? wrFB = some 123 := rfl
-private theorem wrFBothLength : List.length wrFB = 79 := rfl
-private theorem wrFBothCanonical : CanonicalUtf8 wrFB := asciiCanonical wrFB rfl
-private theorem wrFBothBound : List.length wrFB ≤ 65536 := by
-  rw [wrFBothLength]
-  decide
-
-private theorem fixturePassesTasksBoth :
-    let b := fixtureBytes .tasksBoth
-    let walk := fixtureWalk .tasksBoth
-    let finish : Tok := ⟨.eof, [], fixtureEOF .tasksBoth⟩
-    preflight 65536 b = .success (walk, finish) ∧
-    parseCore b = .success (fixtureObject .tasksBoth, ⟨0, walk.peak, walk.events⟩, finish) ∧
-    wireObject 65536 b = .success (fixtureObject .tasksBoth) := by
-  exact parseFinishFromWalks wrFB 65536 wrFA0 (fixtureWalk .tasksBoth)
-    ⟨0, (fixtureWalk .tasksBoth).peak, (fixtureWalk .tasksBoth).events⟩
-    [((literal "scope"), .obj [((literal "projectId"), .str (literal "P"))]),
-        ((literal "page"), .obj [((literal "pageSize"), .integer 1000),
-        ((literal "nextPageToken"), .str (literal "next+? x"))])]
-    wrFBothHead wrFBothCanonical wrFBothBound wrFBoth0 wrFBothWire0 wrFBothCore0
-
-end
-
 private theorem wrFrontDropJoin {b raw tail : Bytes} {a s : Nat}
     (before : b.drop a = raw ++ tail) (following : b.drop s = tail) :
     b.drop a = raw ++ b.drop s :=
@@ -1404,6 +1011,807 @@ private theorem wrFrontFinishAtLength (b : Bytes) (m limit : Nat) (l : Look)
   intro length
   subst m
   exact parseFinishFromWalks b limit l w p es
+
+section
+
+private theorem wrFBothSuffix0 :
+    List.drop 0 (fixtureBytes Fixture.tasksBoth) =
+      (([123] : Bytes) ++
+      (literal "\"scope\"" ++ (([58] : Bytes) ++ (([123] : Bytes) ++ (literal "\"projectId\"" ++
+      (([58] : Bytes) ++ (literal "\"P\"" ++ (([125] : Bytes) ++ (([44] : Bytes) ++ (literal "\"page\"" ++
+      (([58] : Bytes) ++ (([123] : Bytes) ++ (literal "\"pageSize\"" ++ (([58] : Bytes) ++
+      (([49, 48, 48, 48] : Bytes) ++ (([44] : Bytes) ++ (literal "\"nextPageToken\"" ++ (([58] : Bytes) ++
+      (literal "\"next+? x\"" ++ (([125] : Bytes) ++ (([125] : Bytes) ++
+      ([] : Bytes)))))))))))))))))))))) := rfl
+
+private theorem wrFBothSuffix1 :
+    List.drop 1 (fixtureBytes Fixture.tasksBoth) =
+      (literal "\"scope\"" ++
+      (([58] : Bytes) ++ (([123] : Bytes) ++ (literal "\"projectId\"" ++ (([58] : Bytes) ++ (literal "\"P\"" ++
+      (([125] : Bytes) ++ (([44] : Bytes) ++ (literal "\"page\"" ++ (([58] : Bytes) ++ (([123] : Bytes) ++
+      (literal "\"pageSize\"" ++ (([58] : Bytes) ++ (([49, 48, 48, 48] : Bytes) ++ (([44] : Bytes) ++
+      (literal "\"nextPageToken\"" ++ (([58] : Bytes) ++ (literal "\"next+? x\"" ++ (([125] : Bytes) ++
+      (([125] : Bytes) ++ ([] : Bytes))))))))))))))))))))) :=
+  wrFDropChunk (a := 0) (raw := [123]) wrFBothSuffix0 rfl
+
+private theorem wrFBothSuffix8 :
+    List.drop 8 (fixtureBytes Fixture.tasksBoth) =
+      (([58] : Bytes) ++
+      (([123] : Bytes) ++ (literal "\"projectId\"" ++ (([58] : Bytes) ++ (literal "\"P\"" ++
+      (([125] : Bytes) ++ (([44] : Bytes) ++ (literal "\"page\"" ++ (([58] : Bytes) ++ (([123] : Bytes) ++
+      (literal "\"pageSize\"" ++ (([58] : Bytes) ++ (([49, 48, 48, 48] : Bytes) ++ (([44] : Bytes) ++
+      (literal "\"nextPageToken\"" ++ (([58] : Bytes) ++ (literal "\"next+? x\"" ++ (([125] : Bytes) ++
+      (([125] : Bytes) ++ ([] : Bytes)))))))))))))))))))) :=
+  wrFDropChunk (a := 1) (raw := (literal "\"scope\"")) wrFBothSuffix1 rfl
+
+private theorem wrFBothSuffix9 :
+    List.drop 9 (fixtureBytes Fixture.tasksBoth) =
+      (([123] : Bytes) ++
+      (literal "\"projectId\"" ++ (([58] : Bytes) ++ (literal "\"P\"" ++ (([125] : Bytes) ++ (([44] : Bytes) ++
+      (literal "\"page\"" ++ (([58] : Bytes) ++ (([123] : Bytes) ++ (literal "\"pageSize\"" ++
+      (([58] : Bytes) ++ (([49, 48, 48, 48] : Bytes) ++ (([44] : Bytes) ++ (literal "\"nextPageToken\"" ++
+      (([58] : Bytes) ++ (literal "\"next+? x\"" ++ (([125] : Bytes) ++ (([125] : Bytes) ++
+      ([] : Bytes))))))))))))))))))) :=
+  wrFDropChunk (a := 8) (raw := [58]) wrFBothSuffix8 rfl
+
+private theorem wrFBothSuffix10 :
+    List.drop 10 (fixtureBytes Fixture.tasksBoth) =
+      (literal "\"projectId\"" ++
+      (([58] : Bytes) ++ (literal "\"P\"" ++ (([125] : Bytes) ++ (([44] : Bytes) ++ (literal "\"page\"" ++
+      (([58] : Bytes) ++ (([123] : Bytes) ++ (literal "\"pageSize\"" ++ (([58] : Bytes) ++
+      (([49, 48, 48, 48] : Bytes) ++ (([44] : Bytes) ++ (literal "\"nextPageToken\"" ++ (([58] : Bytes) ++
+      (literal "\"next+? x\"" ++ (([125] : Bytes) ++ (([125] : Bytes) ++ ([] : Bytes)))))))))))))))))) :=
+  wrFDropChunk (a := 9) (raw := [123]) wrFBothSuffix9 rfl
+
+private theorem wrFBothSuffix21 :
+    List.drop 21 (fixtureBytes Fixture.tasksBoth) =
+      (([58] : Bytes) ++
+      (literal "\"P\"" ++ (([125] : Bytes) ++ (([44] : Bytes) ++ (literal "\"page\"" ++ (([58] : Bytes) ++
+      (([123] : Bytes) ++ (literal "\"pageSize\"" ++ (([58] : Bytes) ++ (([49, 48, 48, 48] : Bytes) ++
+      (([44] : Bytes) ++ (literal "\"nextPageToken\"" ++ (([58] : Bytes) ++ (literal "\"next+? x\"" ++
+      (([125] : Bytes) ++ (([125] : Bytes) ++ ([] : Bytes))))))))))))))))) :=
+  wrFDropChunk (a := 10) (raw := (literal "\"projectId\"")) wrFBothSuffix10 rfl
+
+private theorem wrFBothSuffix22 :
+    List.drop 22 (fixtureBytes Fixture.tasksBoth) =
+      (literal "\"P\"" ++
+      (([125] : Bytes) ++ (([44] : Bytes) ++ (literal "\"page\"" ++ (([58] : Bytes) ++ (([123] : Bytes) ++
+      (literal "\"pageSize\"" ++ (([58] : Bytes) ++ (([49, 48, 48, 48] : Bytes) ++ (([44] : Bytes) ++
+      (literal "\"nextPageToken\"" ++ (([58] : Bytes) ++ (literal "\"next+? x\"" ++ (([125] : Bytes) ++
+      (([125] : Bytes) ++ ([] : Bytes)))))))))))))))) :=
+  wrFDropChunk (a := 21) (raw := [58]) wrFBothSuffix21 rfl
+
+private theorem wrFBothSuffix25 :
+    List.drop 25 (fixtureBytes Fixture.tasksBoth) =
+      (([125] : Bytes) ++
+      (([44] : Bytes) ++ (literal "\"page\"" ++ (([58] : Bytes) ++ (([123] : Bytes) ++
+      (literal "\"pageSize\"" ++ (([58] : Bytes) ++ (([49, 48, 48, 48] : Bytes) ++ (([44] : Bytes) ++
+      (literal "\"nextPageToken\"" ++ (([58] : Bytes) ++ (literal "\"next+? x\"" ++ (([125] : Bytes) ++
+      (([125] : Bytes) ++ ([] : Bytes))))))))))))))) :=
+  wrFDropChunk (a := 22) (raw := (literal "\"P\"")) wrFBothSuffix22 rfl
+
+private theorem wrFBothSuffix26 :
+    List.drop 26 (fixtureBytes Fixture.tasksBoth) =
+      (([44] : Bytes) ++
+      (literal "\"page\"" ++ (([58] : Bytes) ++ (([123] : Bytes) ++ (literal "\"pageSize\"" ++
+      (([58] : Bytes) ++ (([49, 48, 48, 48] : Bytes) ++ (([44] : Bytes) ++ (literal "\"nextPageToken\"" ++
+      (([58] : Bytes) ++ (literal "\"next+? x\"" ++ (([125] : Bytes) ++ (([125] : Bytes) ++
+      ([] : Bytes)))))))))))))) :=
+  wrFDropChunk (a := 25) (raw := [125]) wrFBothSuffix25 rfl
+
+private theorem wrFBothSuffix27 :
+    List.drop 27 (fixtureBytes Fixture.tasksBoth) =
+      (literal "\"page\"" ++
+      (([58] : Bytes) ++ (([123] : Bytes) ++ (literal "\"pageSize\"" ++ (([58] : Bytes) ++
+      (([49, 48, 48, 48] : Bytes) ++ (([44] : Bytes) ++ (literal "\"nextPageToken\"" ++ (([58] : Bytes) ++
+      (literal "\"next+? x\"" ++ (([125] : Bytes) ++ (([125] : Bytes) ++ ([] : Bytes))))))))))))) :=
+  wrFDropChunk (a := 26) (raw := [44]) wrFBothSuffix26 rfl
+
+private theorem wrFBothSuffix33 :
+    List.drop 33 (fixtureBytes Fixture.tasksBoth) =
+      (([58] : Bytes) ++
+      (([123] : Bytes) ++ (literal "\"pageSize\"" ++ (([58] : Bytes) ++ (([49, 48, 48, 48] : Bytes) ++
+      (([44] : Bytes) ++ (literal "\"nextPageToken\"" ++ (([58] : Bytes) ++ (literal "\"next+? x\"" ++
+      (([125] : Bytes) ++ (([125] : Bytes) ++ ([] : Bytes)))))))))))) :=
+  wrFDropChunk (a := 27) (raw := (literal "\"page\"")) wrFBothSuffix27 rfl
+
+private theorem wrFBothSuffix34 :
+    List.drop 34 (fixtureBytes Fixture.tasksBoth) =
+      (([123] : Bytes) ++
+      (literal "\"pageSize\"" ++ (([58] : Bytes) ++ (([49, 48, 48, 48] : Bytes) ++ (([44] : Bytes) ++
+      (literal "\"nextPageToken\"" ++ (([58] : Bytes) ++ (literal "\"next+? x\"" ++ (([125] : Bytes) ++
+      (([125] : Bytes) ++ ([] : Bytes))))))))))) :=
+  wrFDropChunk (a := 33) (raw := [58]) wrFBothSuffix33 rfl
+
+private theorem wrFBothSuffix35 :
+    List.drop 35 (fixtureBytes Fixture.tasksBoth) =
+      (literal "\"pageSize\"" ++
+      (([58] : Bytes) ++ (([49, 48, 48, 48] : Bytes) ++ (([44] : Bytes) ++ (literal "\"nextPageToken\"" ++
+      (([58] : Bytes) ++ (literal "\"next+? x\"" ++ (([125] : Bytes) ++ (([125] : Bytes) ++
+      ([] : Bytes)))))))))) :=
+  wrFDropChunk (a := 34) (raw := [123]) wrFBothSuffix34 rfl
+
+private theorem wrFBothSuffix45 :
+    List.drop 45 (fixtureBytes Fixture.tasksBoth) =
+      (([58] : Bytes) ++
+      (([49, 48, 48, 48] : Bytes) ++ (([44] : Bytes) ++ (literal "\"nextPageToken\"" ++ (([58] : Bytes) ++
+      (literal "\"next+? x\"" ++ (([125] : Bytes) ++ (([125] : Bytes) ++ ([] : Bytes))))))))) :=
+  wrFDropChunk (a := 35) (raw := (literal "\"pageSize\"")) wrFBothSuffix35 rfl
+
+private theorem wrFBothSuffix46 :
+    List.drop 46 (fixtureBytes Fixture.tasksBoth) =
+      (([49, 48, 48, 48] : Bytes) ++
+      (([44] : Bytes) ++ (literal "\"nextPageToken\"" ++ (([58] : Bytes) ++ (literal "\"next+? x\"" ++
+      (([125] : Bytes) ++ (([125] : Bytes) ++ ([] : Bytes)))))))) :=
+  wrFDropChunk (a := 45) (raw := [58]) wrFBothSuffix45 rfl
+
+private theorem wrFBothSuffix50 :
+    List.drop 50 (fixtureBytes Fixture.tasksBoth) =
+      (([44] : Bytes) ++
+      (literal "\"nextPageToken\"" ++ (([58] : Bytes) ++ (literal "\"next+? x\"" ++ (([125] : Bytes) ++
+      (([125] : Bytes) ++ ([] : Bytes))))))) :=
+  wrFDropChunk (a := 46) (raw := [49, 48, 48, 48]) wrFBothSuffix46 rfl
+
+private theorem wrFBothSuffix51 :
+    List.drop 51 (fixtureBytes Fixture.tasksBoth) =
+      (literal "\"nextPageToken\"" ++
+      (([58] : Bytes) ++ (literal "\"next+? x\"" ++ (([125] : Bytes) ++ (([125] : Bytes) ++
+      ([] : Bytes)))))) :=
+  wrFDropChunk (a := 50) (raw := [44]) wrFBothSuffix50 rfl
+
+private theorem wrFBothSuffix66 :
+    List.drop 66 (fixtureBytes Fixture.tasksBoth) =
+      (([58] : Bytes) ++
+      (literal "\"next+? x\"" ++ (([125] : Bytes) ++ (([125] : Bytes) ++ ([] : Bytes))))) :=
+  wrFDropChunk (a := 51) (raw := (literal "\"nextPageToken\"")) wrFBothSuffix51 rfl
+
+private theorem wrFBothSuffix67 :
+    List.drop 67 (fixtureBytes Fixture.tasksBoth) =
+      (literal "\"next+? x\"" ++
+      (([125] : Bytes) ++ (([125] : Bytes) ++ ([] : Bytes)))) :=
+  wrFDropChunk (a := 66) (raw := [58]) wrFBothSuffix66 rfl
+
+private theorem wrFBothSuffix77 :
+    List.drop 77 (fixtureBytes Fixture.tasksBoth) =
+      (([125] : Bytes) ++
+      (([125] : Bytes) ++ ([] : Bytes))) :=
+  wrFDropChunk (a := 67) (raw := (literal "\"next+? x\"")) wrFBothSuffix67 rfl
+
+private theorem wrFBothSuffix78 :
+    List.drop 78 (fixtureBytes Fixture.tasksBoth) =
+      (([125] : Bytes) ++
+      ([] : Bytes)) :=
+  wrFDropChunk (a := 77) (raw := [125]) wrFBothSuffix77 rfl
+
+private theorem wrFBothSuffix79 :
+    List.drop 79 (fixtureBytes Fixture.tasksBoth) =
+      ([] : Bytes) :=
+  wrFDropChunk (a := 78) (raw := [125]) wrFBothSuffix78 rfl
+
+-- Match the punctuation and key reads against cursor drops throughout the walks.
+private theorem wrFrontBothKeyStep {b raw : Bytes} {a colon first : Nat}
+    (name : String) (mem : name ∈ literalKeyNames)
+    (rawMatches : raw = keyToken name)
+    (before : b.drop a = raw ++ b.drop colon)
+    (colonTail : b.drop colon = 58 :: b.drop first) :
+    next ⟨a, b.drop a⟩ = .success (tokenLook ⟨.str, raw, a⟩ (b.drop colon)) := by
+  cases rawMatches
+  have suffix : b.drop a = keyToken name ++ (58 :: b.drop first) :=
+    before.trans (congrArg (fun z : Bytes => keyToken name ++ z) colonTail)
+  exact wrFStep suffix colonTail (nextLiteralKey name mem a (b.drop first)).1
+
+private theorem wrFrontBothWireKey {raw suffix z : Bytes} {a : Nat}
+    (name : String) (mem : name ∈ literalKeyNames) (keys : List Bytes)
+    (rawMatches : raw = keyToken name) (colonTail : suffix = 58 :: z)
+    (room : keys.length ≠ 128) (fresh : literal name ∉ keys) :
+    wireKey (tokenLook ⟨.str, raw, a⟩ suffix) keys = .success (literal name) := by
+  cases rawMatches
+  cases colonTail
+  exact wrFKeyAccepted name mem a z keys room fresh
+
+private theorem wrFrontBothKeyRaw1 : literal "\"scope\"" = keyToken "scope" := rfl
+
+private theorem wrFrontBothColonTail8 :
+    List.drop 8 (fixtureBytes Fixture.tasksBoth) = 58 :: (List.drop 9 (fixtureBytes Fixture.tasksBoth)) :=
+  wrFrontDropJoin (raw := [58]) wrFBothSuffix8 wrFBothSuffix9
+
+private theorem wrFrontBothKeyRaw10 : literal "\"projectId\"" = keyToken "projectId" := rfl
+
+private theorem wrFrontBothColonTail21 :
+    List.drop 21 (fixtureBytes Fixture.tasksBoth) = 58 :: (List.drop 22 (fixtureBytes Fixture.tasksBoth)) :=
+  wrFrontDropJoin (raw := [58]) wrFBothSuffix21 wrFBothSuffix22
+
+private theorem wrFrontBothKeyRaw27 : literal "\"page\"" = keyToken "page" := rfl
+
+private theorem wrFrontBothColonTail33 :
+    List.drop 33 (fixtureBytes Fixture.tasksBoth) = 58 :: (List.drop 34 (fixtureBytes Fixture.tasksBoth)) :=
+  wrFrontDropJoin (raw := [58]) wrFBothSuffix33 wrFBothSuffix34
+
+private theorem wrFrontBothKeyRaw35 : literal "\"pageSize\"" = keyToken "pageSize" := rfl
+
+private theorem wrFrontBothColonTail45 :
+    List.drop 45 (fixtureBytes Fixture.tasksBoth) = 58 :: (List.drop 46 (fixtureBytes Fixture.tasksBoth)) :=
+  wrFrontDropJoin (raw := [58]) wrFBothSuffix45 wrFBothSuffix46
+
+private theorem wrFrontBothKeyRaw51 : literal "\"nextPageToken\"" = keyToken "nextPageToken" := rfl
+
+private theorem wrFrontBothColonTail66 :
+    List.drop 66 (fixtureBytes Fixture.tasksBoth) = 58 :: (List.drop 67 (fixtureBytes Fixture.tasksBoth)) :=
+  wrFrontDropJoin (raw := [58]) wrFBothSuffix66 wrFBothSuffix67
+
+private theorem wrFBoth0 :
+    next ⟨0, List.drop 0 (fixtureBytes Fixture.tasksBoth)⟩ =
+      .success (tokenLook (Tok.mk K.openBrace [123] 0) (List.drop 1 (fixtureBytes Fixture.tasksBoth))) :=
+  wrFStep (wrFrontDropJoin (raw := [123]) wrFBothSuffix0 wrFBothSuffix1) rfl
+    (nextBracesAndSeparators 0 (List.drop 1 (fixtureBytes Fixture.tasksBoth))).1
+
+private theorem wrFBoth1 :
+    next ⟨1, List.drop 1 (fixtureBytes Fixture.tasksBoth)⟩ =
+      .success (tokenLook (Tok.mk K.str (literal "\"scope\"") 1) (List.drop 8 (fixtureBytes Fixture.tasksBoth))) :=
+  wrFrontBothKeyStep "scope" wrFKeyScope wrFrontBothKeyRaw1
+    (wrFrontDropJoin wrFBothSuffix1 wrFBothSuffix8) wrFrontBothColonTail8
+
+private theorem wrFBoth8 :
+    next ⟨8, List.drop 8 (fixtureBytes Fixture.tasksBoth)⟩ =
+      .success (tokenLook (Tok.mk K.colon [58] 8) (List.drop 9 (fixtureBytes Fixture.tasksBoth))) :=
+  wrFStep wrFrontBothColonTail8 rfl
+    (nextBracesAndSeparators 8 (List.drop 9 (fixtureBytes Fixture.tasksBoth))).2.2.1
+
+private theorem wrFBoth9 :
+    next ⟨9, List.drop 9 (fixtureBytes Fixture.tasksBoth)⟩ =
+      .success (tokenLook (Tok.mk K.openBrace [123] 9) (List.drop 10 (fixtureBytes Fixture.tasksBoth))) :=
+  wrFStep (wrFrontDropJoin (raw := [123]) wrFBothSuffix9 wrFBothSuffix10) rfl
+    (nextBracesAndSeparators 9 (List.drop 10 (fixtureBytes Fixture.tasksBoth))).1
+
+private theorem wrFBoth10 :
+    next ⟨10, List.drop 10 (fixtureBytes Fixture.tasksBoth)⟩ =
+      .success (tokenLook (Tok.mk K.str (literal "\"projectId\"") 10) (List.drop 21 (fixtureBytes Fixture.tasksBoth))) :=
+  wrFrontBothKeyStep "projectId" wrFKeyProjectId wrFrontBothKeyRaw10
+    (wrFrontDropJoin wrFBothSuffix10 wrFBothSuffix21) wrFrontBothColonTail21
+
+private theorem wrFBoth21 :
+    next ⟨21, List.drop 21 (fixtureBytes Fixture.tasksBoth)⟩ =
+      .success (tokenLook (Tok.mk K.colon [58] 21) (List.drop 22 (fixtureBytes Fixture.tasksBoth))) :=
+  wrFStep wrFrontBothColonTail21 rfl
+    (nextBracesAndSeparators 21 (List.drop 22 (fixtureBytes Fixture.tasksBoth))).2.2.1
+
+private theorem wrFBothScan22 :
+    scanQ (literal "\"P\"" ++ (([125] : Bytes) ++ (([44] : Bytes) ++ (literal "\"page\"" ++ (([58] : Bytes) ++
+      (([123] : Bytes) ++ (literal "\"pageSize\"" ++ (([58] : Bytes) ++ (([49, 48, 48, 48] : Bytes) ++
+      (([44] : Bytes) ++ (literal "\"nextPageToken\"" ++ (([58] : Bytes) ++ (literal "\"next+? x\"" ++
+      (([125] : Bytes) ++ (([125] : Bytes) ++
+      ([] : Bytes)))))))))))))))) = some ((literal "\"P\""), (([125] : Bytes) ++ (([44] : Bytes) ++
+      (literal "\"page\"" ++ (([58] : Bytes) ++ (([123] : Bytes) ++ (literal "\"pageSize\"" ++
+      (([58] : Bytes) ++ (([49, 48, 48, 48] : Bytes) ++ (([44] : Bytes) ++ (literal "\"nextPageToken\"" ++
+      (([58] : Bytes) ++ (literal "\"next+? x\"" ++ (([125] : Bytes) ++ (([125] : Bytes) ++
+      ([] : Bytes)))))))))))))))) := rfl
+
+private theorem wrFBoth22 :
+    next ⟨22, List.drop 22 (fixtureBytes Fixture.tasksBoth)⟩ =
+      .success (tokenLook (Tok.mk K.str (literal "\"P\"") 22) (List.drop 25 (fixtureBytes Fixture.tasksBoth))) :=
+  wrFStep wrFBothSuffix22 wrFBothSuffix25
+    (wrFQuotedStep 22 ((literal "\"P\"").drop 1) _ wrFBothScan22)
+
+private theorem wrFBoth25 :
+    next ⟨25, List.drop 25 (fixtureBytes Fixture.tasksBoth)⟩ =
+      .success (tokenLook (Tok.mk K.closeBrace [125] 25) (List.drop 26 (fixtureBytes Fixture.tasksBoth))) :=
+  wrFStep (wrFrontDropJoin (raw := [125]) wrFBothSuffix25 wrFBothSuffix26) rfl
+    (nextBracesAndSeparators 25 (List.drop 26 (fixtureBytes Fixture.tasksBoth))).2.1
+
+private theorem wrFBoth26 :
+    next ⟨26, List.drop 26 (fixtureBytes Fixture.tasksBoth)⟩ =
+      .success (tokenLook (Tok.mk K.comma [44] 26) (List.drop 27 (fixtureBytes Fixture.tasksBoth))) :=
+  wrFStep (wrFrontDropJoin (raw := [44]) wrFBothSuffix26 wrFBothSuffix27) rfl
+    (nextBracesAndSeparators 26 (List.drop 27 (fixtureBytes Fixture.tasksBoth))).2.2.2
+
+private theorem wrFBoth27 :
+    next ⟨27, List.drop 27 (fixtureBytes Fixture.tasksBoth)⟩ =
+      .success (tokenLook (Tok.mk K.str (literal "\"page\"") 27) (List.drop 33 (fixtureBytes Fixture.tasksBoth))) :=
+  wrFrontBothKeyStep "page" wrFKeyPage wrFrontBothKeyRaw27
+    (wrFrontDropJoin wrFBothSuffix27 wrFBothSuffix33) wrFrontBothColonTail33
+
+private theorem wrFBoth33 :
+    next ⟨33, List.drop 33 (fixtureBytes Fixture.tasksBoth)⟩ =
+      .success (tokenLook (Tok.mk K.colon [58] 33) (List.drop 34 (fixtureBytes Fixture.tasksBoth))) :=
+  wrFStep wrFrontBothColonTail33 rfl
+    (nextBracesAndSeparators 33 (List.drop 34 (fixtureBytes Fixture.tasksBoth))).2.2.1
+
+private theorem wrFBoth34 :
+    next ⟨34, List.drop 34 (fixtureBytes Fixture.tasksBoth)⟩ =
+      .success (tokenLook (Tok.mk K.openBrace [123] 34) (List.drop 35 (fixtureBytes Fixture.tasksBoth))) :=
+  wrFStep (wrFrontDropJoin (raw := [123]) wrFBothSuffix34 wrFBothSuffix35) rfl
+    (nextBracesAndSeparators 34 (List.drop 35 (fixtureBytes Fixture.tasksBoth))).1
+
+private theorem wrFBoth35 :
+    next ⟨35, List.drop 35 (fixtureBytes Fixture.tasksBoth)⟩ =
+      .success (tokenLook (Tok.mk K.str (literal "\"pageSize\"") 35) (List.drop 45 (fixtureBytes Fixture.tasksBoth))) :=
+  wrFrontBothKeyStep "pageSize" wrFKeyPageSize wrFrontBothKeyRaw35
+    (wrFrontDropJoin wrFBothSuffix35 wrFBothSuffix45) wrFrontBothColonTail45
+
+private theorem wrFBoth45 :
+    next ⟨45, List.drop 45 (fixtureBytes Fixture.tasksBoth)⟩ =
+      .success (tokenLook (Tok.mk K.colon [58] 45) (List.drop 46 (fixtureBytes Fixture.tasksBoth))) :=
+  wrFStep wrFrontBothColonTail45 rfl
+    (nextBracesAndSeparators 45 (List.drop 46 (fixtureBytes Fixture.tasksBoth))).2.2.1
+
+private theorem wrFBothDecimal46 :
+    next ⟨46, (([49, 48, 48, 48] : Bytes) ++ (([44] : Bytes) ++ (literal "\"nextPageToken\"" ++
+      (([58] : Bytes) ++ (literal "\"next+? x\"" ++ (([125] : Bytes) ++ (([125] : Bytes) ++
+      ([] : Bytes))))))))⟩ = .success (tokenLook ⟨.integer, [49, 48, 48, 48], 46⟩ (([44] : Bytes) ++
+      (literal "\"nextPageToken\"" ++ (([58] : Bytes) ++ (literal "\"next+? x\"" ++ (([125] : Bytes) ++
+      (([125] : Bytes) ++ ([] : Bytes)))))))) ∧
+    wireInteger [49, 48, 48, 48] = true ∧ coreInt [49, 48, 48, 48] = some (.integer 1000) :=
+  nextPageDecimal 1000 (by decide) (by decide) 46 (([44] : Bytes) ++ (literal "\"nextPageToken\"" ++
+      (([58] : Bytes) ++ (literal "\"next+? x\"" ++ (([125] : Bytes) ++ (([125] : Bytes) ++
+      ([] : Bytes)))))))
+    (Or.inr ⟨44, (literal "\"nextPageToken\"" ++ (([58] : Bytes) ++ (literal "\"next+? x\"" ++
+      (([125] : Bytes) ++ (([125] : Bytes) ++ ([] : Bytes)))))), Or.inl rfl, rfl⟩)
+
+private theorem wrFBoth46 :
+    next ⟨46, List.drop 46 (fixtureBytes Fixture.tasksBoth)⟩ =
+      .success (tokenLook (Tok.mk K.integer [49, 48, 48, 48] 46) (List.drop 50 (fixtureBytes Fixture.tasksBoth))) :=
+  wrFStep wrFBothSuffix46 wrFBothSuffix50 wrFBothDecimal46.1
+
+private theorem wrFBoth50 :
+    next ⟨50, List.drop 50 (fixtureBytes Fixture.tasksBoth)⟩ =
+      .success (tokenLook (Tok.mk K.comma [44] 50) (List.drop 51 (fixtureBytes Fixture.tasksBoth))) :=
+  wrFStep (wrFrontDropJoin (raw := [44]) wrFBothSuffix50 wrFBothSuffix51) rfl
+    (nextBracesAndSeparators 50 (List.drop 51 (fixtureBytes Fixture.tasksBoth))).2.2.2
+
+private theorem wrFBoth51 :
+    next ⟨51, List.drop 51 (fixtureBytes Fixture.tasksBoth)⟩ =
+      .success (tokenLook (Tok.mk K.str (literal "\"nextPageToken\"") 51) (List.drop 66 (fixtureBytes Fixture.tasksBoth))) :=
+  wrFrontBothKeyStep "nextPageToken" wrFKeyNextPageToken wrFrontBothKeyRaw51
+    (wrFrontDropJoin wrFBothSuffix51 wrFBothSuffix66) wrFrontBothColonTail66
+
+private theorem wrFBoth66 :
+    next ⟨66, List.drop 66 (fixtureBytes Fixture.tasksBoth)⟩ =
+      .success (tokenLook (Tok.mk K.colon [58] 66) (List.drop 67 (fixtureBytes Fixture.tasksBoth))) :=
+  wrFStep wrFrontBothColonTail66 rfl
+    (nextBracesAndSeparators 66 (List.drop 67 (fixtureBytes Fixture.tasksBoth))).2.2.1
+
+private theorem wrFBothScan67 :
+    scanQ (literal "\"next+? x\"" ++ (([125] : Bytes) ++ (([125] : Bytes) ++
+      ([] : Bytes)))) = some ((literal "\"next+? x\""), (([125] : Bytes) ++ (([125] : Bytes) ++
+      ([] : Bytes)))) := rfl
+
+private theorem wrFBoth67 :
+    next ⟨67, List.drop 67 (fixtureBytes Fixture.tasksBoth)⟩ =
+      .success (tokenLook (Tok.mk K.str (literal "\"next+? x\"") 67) (List.drop 77 (fixtureBytes Fixture.tasksBoth))) :=
+  wrFStep wrFBothSuffix67 wrFBothSuffix77
+    (wrFQuotedStep 67 ((literal "\"next+? x\"").drop 1) _ wrFBothScan67)
+
+private theorem wrFBoth77 :
+    next ⟨77, List.drop 77 (fixtureBytes Fixture.tasksBoth)⟩ =
+      .success (tokenLook (Tok.mk K.closeBrace [125] 77) (List.drop 78 (fixtureBytes Fixture.tasksBoth))) :=
+  wrFStep (wrFrontDropJoin (raw := [125]) wrFBothSuffix77 wrFBothSuffix78) rfl
+    (nextBracesAndSeparators 77 (List.drop 78 (fixtureBytes Fixture.tasksBoth))).2.1
+
+private theorem wrFBoth78 :
+    next ⟨78, List.drop 78 (fixtureBytes Fixture.tasksBoth)⟩ =
+      .success (tokenLook (Tok.mk K.closeBrace [125] 78) []) :=
+  wrFStep wrFBothSuffix78 rfl (nextBracesAndSeparators 78 []).2.1
+
+private theorem wrFBoth79 :
+    next ⟨79, List.drop 79 (fixtureBytes Fixture.tasksBoth)⟩ =
+      .success (tokenLook (Tok.mk K.eof [] 79) [] (some TokenError.eof)) :=
+  wrFStep wrFBothSuffix79 rfl (nextEnd 79 []).1
+
+-- The join lemmas consume only the displayed successors of q.
+private theorem wrFrontBothAtom22 (q : Nat) :
+    wireValue (q + 1) 2 2
+      (tokenLook (Tok.mk K.str (literal "\"P\"") 22) (List.drop 25 (fixtureBytes Fixture.tasksBoth))) = .success
+      (⟨3, 2, []⟩, ⟨25, List.drop 25 (fixtureBytes Fixture.tasksBoth)⟩) ∧
+    coreValue (q + 1) 2
+      (tokenLook (Tok.mk K.str (literal "\"P\"") 22) (List.drop 25 (fixtureBytes Fixture.tasksBoth))) = .success
+      (.str (literal "P"), ⟨2, 2, []⟩,
+        (tokenLook (Tok.mk K.closeBrace [125] 25) (List.drop 26 (fixtureBytes Fixture.tasksBoth)))) :=
+  stringPasses q 2 2 22 (literal "\"P\"") (literal "P") (List.drop 25 (fixtureBytes Fixture.tasksBoth))
+    (tokenLook (Tok.mk K.closeBrace [125] 25) (List.drop 26 (fixtureBytes Fixture.tasksBoth)))
+    (by decide) wrFStringPWire wrFStringPCore wrFBoth25
+
+private theorem wrFBothAtom22 :
+    wireValue 76 2 2
+      (tokenLook (Tok.mk K.str (literal "\"P\"") 22) (List.drop 25 (fixtureBytes Fixture.tasksBoth))) = .success
+      (⟨3, 2, []⟩, ⟨25, List.drop 25 (fixtureBytes Fixture.tasksBoth)⟩) ∧
+    coreValue 76 2
+      (tokenLook (Tok.mk K.str (literal "\"P\"") 22) (List.drop 25 (fixtureBytes Fixture.tasksBoth))) = .success
+      (.str (literal "P"), ⟨2, 2, []⟩,
+        (tokenLook (Tok.mk K.closeBrace [125] 25) (List.drop 26 (fixtureBytes Fixture.tasksBoth)))) :=
+  wrFrontBothAtom22 75
+
+private theorem wrFrontBothWire9 (q : Nat) :
+    wireValue (q + 3) 1 1
+      (tokenLook (Tok.mk K.openBrace [123] 9) (List.drop 10 (fixtureBytes Fixture.tasksBoth))) = .success
+      (⟨3, 2, [namedEvent 2 "projectId" 1]⟩, ⟨26, List.drop 26 (fixtureBytes Fixture.tasksBoth)⟩) := by
+  let at10 : Look := tokenLook (Tok.mk K.str (literal "\"projectId\"") 10)
+    (List.drop 21 (fixtureBytes Fixture.tasksBoth))
+  let at21 : Look := tokenLook (Tok.mk K.colon [58] 21) (List.drop 22 (fixtureBytes Fixture.tasksBoth))
+  let at22 : Look := tokenLook (Tok.mk K.str (literal "\"P\"") 22)
+    (List.drop 25 (fixtureBytes Fixture.tasksBoth))
+  let at25 : Look := tokenLook (Tok.mk K.closeBrace [125] 25)
+    (List.drop 26 (fixtureBytes Fixture.tasksBoth))
+  have after10 : next at10.after = .success at21 :=
+    wrFrontReadAfter (tok := ⟨.str, (literal "\"projectId\""), 10⟩) (err := none) (s := 21) rfl wrFBoth21
+  have after21 : next at21.after = .success at22 :=
+    wrFrontReadAfter (tok := ⟨.colon, [58], 21⟩) (err := none) (s := 22) rfl wrFBoth22
+  have key10 : wireKey at10 [] = .success (literal "projectId") :=
+    wrFrontBothWireKey "projectId" wrFKeyProjectId []
+      wrFrontBothKeyRaw10 wrFrontBothColonTail21 (by decide) (by decide)
+  have members10 := wireLastMember (q + 1) 2 2 []
+    at10 at21 at22 at25 (literal "projectId")
+    ⟨3, 2, []⟩ ⟨25, List.drop 25 (fixtureBytes Fixture.tasksBoth)⟩
+    key10 after10 rfl after21 (wrFrontBothAtom22 q).1 wrFBoth25 rfl
+  exact wireNonemptyObject (q + 2) 1 1 9 (List.drop 10 (fixtureBytes Fixture.tasksBoth)) at10
+    ⟨3, 2, [namedEvent 2 "projectId" 1]⟩ ⟨26, List.drop 26 (fixtureBytes Fixture.tasksBoth)⟩
+    (by decide) (by decide) wrFBoth10 (by decide) members10
+
+private theorem wrFBothWire9 :
+    wireValue 78 1 1
+      (tokenLook (Tok.mk K.openBrace [123] 9) (List.drop 10 (fixtureBytes Fixture.tasksBoth))) = .success
+      (⟨3, 2, [namedEvent 2 "projectId" 1]⟩, ⟨26, List.drop 26 (fixtureBytes Fixture.tasksBoth)⟩) :=
+  wrFrontBothWire9 75
+
+private theorem wrFrontBothCore9 (q : Nat) :
+    coreValue (q + 3) 1
+      (tokenLook (Tok.mk K.openBrace [123] 9) (List.drop 10 (fixtureBytes Fixture.tasksBoth))) = .success
+      (.obj [((literal "projectId"), .str (literal "P"))], ⟨1, 2, [namedEvent 2 "projectId" 1]⟩, (tokenLook (Tok.mk K.comma [44] 26) (List.drop 27 (fixtureBytes Fixture.tasksBoth)))) := by
+  let at10 : Look := tokenLook (Tok.mk K.str (literal "\"projectId\"") 10)
+    (List.drop 21 (fixtureBytes Fixture.tasksBoth))
+  let at21 : Look := tokenLook (Tok.mk K.colon [58] 21) (List.drop 22 (fixtureBytes Fixture.tasksBoth))
+  let at22 : Look := tokenLook (Tok.mk K.str (literal "\"P\"") 22)
+    (List.drop 25 (fixtureBytes Fixture.tasksBoth))
+  let at25 : Look := tokenLook (Tok.mk K.closeBrace [125] 25)
+    (List.drop 26 (fixtureBytes Fixture.tasksBoth))
+  let at26 : Look := tokenLook (Tok.mk K.comma [44] 26) (List.drop 27 (fixtureBytes Fixture.tasksBoth))
+  have after10 : next at10.after = .success at21 :=
+    wrFrontReadAfter (tok := ⟨.str, (literal "\"projectId\""), 10⟩) (err := none) (s := 21) rfl wrFBoth21
+  have after21 : next at21.after = .success at22 :=
+    wrFrontReadAfter (tok := ⟨.colon, [58], 21⟩) (err := none) (s := 22) rfl wrFBoth22
+  have after25 : next at25.after = .success at26 :=
+    wrFrontReadAfter (tok := ⟨.closeBrace, [125], 25⟩) (err := none) (s := 26) rfl wrFBoth26
+  have key10 : coreRead at10.token.raw = some (literal "projectId") :=
+    (congrArg coreRead wrFrontBothKeyRaw10).trans
+      (nextLiteralKey "projectId" wrFKeyProjectId 10 (List.drop 22 (fixtureBytes Fixture.tasksBoth))).2.2
+  have members10 := coreLastMember (q + 1) 2 [] false
+    at10 at21 at22 at25 (literal "projectId") (.str (literal "P"))
+    ⟨2, 2, []⟩
+    rfl key10 after10 rfl after21 (wrFrontBothAtom22 q).2
+    rfl (by decide)
+  exact coreObject (q + 2) 1 9 (List.drop 10 (fixtureBytes Fixture.tasksBoth)) at10 at25 at26
+    [((literal "projectId"), .str (literal "P"))] 2 [namedEvent 2 "projectId" 1]
+    (by decide) wrFBoth10 members10 rfl after25
+
+private theorem wrFBothCore9 :
+    coreValue 78 1
+      (tokenLook (Tok.mk K.openBrace [123] 9) (List.drop 10 (fixtureBytes Fixture.tasksBoth))) = .success
+      (.obj [((literal "projectId"), .str (literal "P"))], ⟨1, 2, [namedEvent 2 "projectId" 1]⟩, (tokenLook (Tok.mk K.comma [44] 26) (List.drop 27 (fixtureBytes Fixture.tasksBoth)))) :=
+  wrFrontBothCore9 75
+
+private theorem wrFrontBothAtom46 (q : Nat) :
+    wireValue (q + 1) 2 4
+      (tokenLook (Tok.mk K.integer [49, 48, 48, 48] 46) (List.drop 50 (fixtureBytes Fixture.tasksBoth))) = .success
+      (⟨5, 2, []⟩, ⟨50, List.drop 50 (fixtureBytes Fixture.tasksBoth)⟩) ∧
+    coreValue (q + 1) 2
+      (tokenLook (Tok.mk K.integer [49, 48, 48, 48] 46) (List.drop 50 (fixtureBytes Fixture.tasksBoth))) = .success
+      (.integer 1000, ⟨2, 2, []⟩,
+        (tokenLook (Tok.mk K.comma [44] 50) (List.drop 51 (fixtureBytes Fixture.tasksBoth)))) :=
+  integerPasses q 2 4 46 [49, 48, 48, 48] (List.drop 50 (fixtureBytes Fixture.tasksBoth)) 1000
+    (tokenLook (Tok.mk K.comma [44] 50) (List.drop 51 (fixtureBytes Fixture.tasksBoth)))
+    (by decide) wrFBothDecimal46.2.1 wrFBothDecimal46.2.2 wrFBoth50
+
+private theorem wrFBothAtom46 :
+    wireValue 75 2 4
+      (tokenLook (Tok.mk K.integer [49, 48, 48, 48] 46) (List.drop 50 (fixtureBytes Fixture.tasksBoth))) = .success
+      (⟨5, 2, []⟩, ⟨50, List.drop 50 (fixtureBytes Fixture.tasksBoth)⟩) ∧
+    coreValue 75 2
+      (tokenLook (Tok.mk K.integer [49, 48, 48, 48] 46) (List.drop 50 (fixtureBytes Fixture.tasksBoth))) = .success
+      (.integer 1000, ⟨2, 2, []⟩,
+        (tokenLook (Tok.mk K.comma [44] 50) (List.drop 51 (fixtureBytes Fixture.tasksBoth)))) :=
+  wrFrontBothAtom46 74
+
+private theorem wrFrontBothAtom67 (q : Nat) :
+    wireValue (q + 1) 2 5
+      (tokenLook (Tok.mk K.str (literal "\"next+? x\"") 67) (List.drop 77 (fixtureBytes Fixture.tasksBoth))) = .success
+      (⟨6, 2, []⟩, ⟨77, List.drop 77 (fixtureBytes Fixture.tasksBoth)⟩) ∧
+    coreValue (q + 1) 2
+      (tokenLook (Tok.mk K.str (literal "\"next+? x\"") 67) (List.drop 77 (fixtureBytes Fixture.tasksBoth))) = .success
+      (.str (literal "next+? x"), ⟨2, 2, []⟩,
+        (tokenLook (Tok.mk K.closeBrace [125] 77) (List.drop 78 (fixtureBytes Fixture.tasksBoth)))) :=
+  stringPasses q 2 5 67 (literal "\"next+? x\"") (literal "next+? x") (List.drop 77 (fixtureBytes Fixture.tasksBoth))
+    (tokenLook (Tok.mk K.closeBrace [125] 77) (List.drop 78 (fixtureBytes Fixture.tasksBoth)))
+    (by decide) wrFStringNextWire wrFStringNextCore wrFBoth77
+
+private theorem wrFBothAtom67 :
+    wireValue 74 2 5
+      (tokenLook (Tok.mk K.str (literal "\"next+? x\"") 67) (List.drop 77 (fixtureBytes Fixture.tasksBoth))) = .success
+      (⟨6, 2, []⟩, ⟨77, List.drop 77 (fixtureBytes Fixture.tasksBoth)⟩) ∧
+    coreValue 74 2
+      (tokenLook (Tok.mk K.str (literal "\"next+? x\"") 67) (List.drop 77 (fixtureBytes Fixture.tasksBoth))) = .success
+      (.str (literal "next+? x"), ⟨2, 2, []⟩,
+        (tokenLook (Tok.mk K.closeBrace [125] 77) (List.drop 78 (fixtureBytes Fixture.tasksBoth)))) :=
+  wrFrontBothAtom67 73
+
+private theorem wrFrontBothWire34 (q : Nat) :
+    wireValue (q + 4) 1 3
+      (tokenLook (Tok.mk K.openBrace [123] 34) (List.drop 35 (fixtureBytes Fixture.tasksBoth))) = .success
+      (⟨6, 2, [namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]⟩, ⟨78, List.drop 78 (fixtureBytes Fixture.tasksBoth)⟩) := by
+  let at35 : Look := tokenLook (Tok.mk K.str (literal "\"pageSize\"") 35)
+    (List.drop 45 (fixtureBytes Fixture.tasksBoth))
+  let at45 : Look := tokenLook (Tok.mk K.colon [58] 45) (List.drop 46 (fixtureBytes Fixture.tasksBoth))
+  let at46 : Look := tokenLook (Tok.mk K.integer [49, 48, 48, 48] 46)
+    (List.drop 50 (fixtureBytes Fixture.tasksBoth))
+  let at50 : Look := tokenLook (Tok.mk K.comma [44] 50) (List.drop 51 (fixtureBytes Fixture.tasksBoth))
+  let at51 : Look := tokenLook (Tok.mk K.str (literal "\"nextPageToken\"") 51)
+    (List.drop 66 (fixtureBytes Fixture.tasksBoth))
+  let at66 : Look := tokenLook (Tok.mk K.colon [58] 66) (List.drop 67 (fixtureBytes Fixture.tasksBoth))
+  let at67 : Look := tokenLook (Tok.mk K.str (literal "\"next+? x\"") 67)
+    (List.drop 77 (fixtureBytes Fixture.tasksBoth))
+  let at77 : Look := tokenLook (Tok.mk K.closeBrace [125] 77)
+    (List.drop 78 (fixtureBytes Fixture.tasksBoth))
+  have after35 : next at35.after = .success at45 :=
+    wrFrontReadAfter (tok := ⟨.str, (literal "\"pageSize\""), 35⟩) (err := none) (s := 45) rfl wrFBoth45
+  have after45 : next at45.after = .success at46 :=
+    wrFrontReadAfter (tok := ⟨.colon, [58], 45⟩) (err := none) (s := 46) rfl wrFBoth46
+  have after50 : next at50.after = .success at51 :=
+    wrFrontReadAfter (tok := ⟨.comma, [44], 50⟩) (err := none) (s := 51) rfl wrFBoth51
+  have after51 : next at51.after = .success at66 :=
+    wrFrontReadAfter (tok := ⟨.str, (literal "\"nextPageToken\""), 51⟩) (err := none) (s := 66) rfl wrFBoth66
+  have after66 : next at66.after = .success at67 :=
+    wrFrontReadAfter (tok := ⟨.colon, [58], 66⟩) (err := none) (s := 67) rfl wrFBoth67
+  have key51 : wireKey at51 [(literal "pageSize")] = .success (literal "nextPageToken") :=
+    wrFrontBothWireKey "nextPageToken" wrFKeyNextPageToken [(literal "pageSize")]
+      wrFrontBothKeyRaw51 wrFrontBothColonTail66 (by decide) (by decide)
+  have members51 := wireLastMember (q + 1) 2 5 [(literal "pageSize")]
+    at51 at66 at67 at77 (literal "nextPageToken")
+    ⟨6, 2, []⟩ ⟨77, List.drop 77 (fixtureBytes Fixture.tasksBoth)⟩
+    key51 after51 rfl after66 (wrFrontBothAtom67 q).1 wrFBoth77 rfl
+  have key35 : wireKey at35 [] = .success (literal "pageSize") :=
+    wrFrontBothWireKey "pageSize" wrFKeyPageSize []
+      wrFrontBothKeyRaw35 wrFrontBothColonTail45 (by decide) (by decide)
+  have members35 := wireMoreMembers (q + 2) 2 4 []
+    at35 at45 at46 at50 at51 (literal "pageSize")
+    ⟨5, 2, []⟩ ⟨6, 2, [namedEvent 2 "nextPageToken" 2]⟩
+    ⟨50, List.drop 50 (fixtureBytes Fixture.tasksBoth)⟩ ⟨78, List.drop 78 (fixtureBytes Fixture.tasksBoth)⟩
+    key35 after35 rfl after45 (wrFrontBothAtom46 (q + 1)).1 wrFBoth50 rfl
+    after50 members51
+  exact wireNonemptyObject (q + 3) 1 3 34 (List.drop 35 (fixtureBytes Fixture.tasksBoth)) at35
+    ⟨6, 2, [namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]⟩ ⟨78, List.drop 78 (fixtureBytes Fixture.tasksBoth)⟩
+    (by decide) (by decide) wrFBoth35 (by decide) members35
+
+private theorem wrFBothWire34 :
+    wireValue 77 1 3
+      (tokenLook (Tok.mk K.openBrace [123] 34) (List.drop 35 (fixtureBytes Fixture.tasksBoth))) = .success
+      (⟨6, 2, [namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]⟩, ⟨78, List.drop 78 (fixtureBytes Fixture.tasksBoth)⟩) :=
+  wrFrontBothWire34 73
+
+private theorem wrFrontBothCore34 (q : Nat) :
+    coreValue (q + 4) 1
+      (tokenLook (Tok.mk K.openBrace [123] 34) (List.drop 35 (fixtureBytes Fixture.tasksBoth))) = .success
+      (.obj [((literal "pageSize"), .integer 1000),
+        ((literal "nextPageToken"), .str (literal "next+? x"))], ⟨1, 2, [namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]⟩, (tokenLook (Tok.mk K.closeBrace [125] 78) [])) := by
+  let at35 : Look := tokenLook (Tok.mk K.str (literal "\"pageSize\"") 35)
+    (List.drop 45 (fixtureBytes Fixture.tasksBoth))
+  let at45 : Look := tokenLook (Tok.mk K.colon [58] 45) (List.drop 46 (fixtureBytes Fixture.tasksBoth))
+  let at46 : Look := tokenLook (Tok.mk K.integer [49, 48, 48, 48] 46)
+    (List.drop 50 (fixtureBytes Fixture.tasksBoth))
+  let at50 : Look := tokenLook (Tok.mk K.comma [44] 50) (List.drop 51 (fixtureBytes Fixture.tasksBoth))
+  let at51 : Look := tokenLook (Tok.mk K.str (literal "\"nextPageToken\"") 51)
+    (List.drop 66 (fixtureBytes Fixture.tasksBoth))
+  let at66 : Look := tokenLook (Tok.mk K.colon [58] 66) (List.drop 67 (fixtureBytes Fixture.tasksBoth))
+  let at67 : Look := tokenLook (Tok.mk K.str (literal "\"next+? x\"") 67)
+    (List.drop 77 (fixtureBytes Fixture.tasksBoth))
+  let at77 : Look := tokenLook (Tok.mk K.closeBrace [125] 77)
+    (List.drop 78 (fixtureBytes Fixture.tasksBoth))
+  let at78 : Look := tokenLook (Tok.mk K.closeBrace [125] 78) []
+  have after35 : next at35.after = .success at45 :=
+    wrFrontReadAfter (tok := ⟨.str, (literal "\"pageSize\""), 35⟩) (err := none) (s := 45) rfl wrFBoth45
+  have after45 : next at45.after = .success at46 :=
+    wrFrontReadAfter (tok := ⟨.colon, [58], 45⟩) (err := none) (s := 46) rfl wrFBoth46
+  have after50 : next at50.after = .success at51 :=
+    wrFrontReadAfter (tok := ⟨.comma, [44], 50⟩) (err := none) (s := 51) rfl wrFBoth51
+  have after51 : next at51.after = .success at66 :=
+    wrFrontReadAfter (tok := ⟨.str, (literal "\"nextPageToken\""), 51⟩) (err := none) (s := 66) rfl wrFBoth66
+  have after66 : next at66.after = .success at67 :=
+    wrFrontReadAfter (tok := ⟨.colon, [58], 66⟩) (err := none) (s := 67) rfl wrFBoth67
+  have after77 : next at77.after = .success at78 :=
+    wrFrontReadAfter (tok := ⟨.closeBrace, [125], 77⟩) (err := none) (s := 78) rfl wrFBoth78
+  have key51 : coreRead at51.token.raw = some (literal "nextPageToken") :=
+    (congrArg coreRead wrFrontBothKeyRaw51).trans
+      (nextLiteralKey "nextPageToken" wrFKeyNextPageToken 51 (List.drop 67 (fixtureBytes Fixture.tasksBoth))).2.2
+  have key35 : coreRead at35.token.raw = some (literal "pageSize") :=
+    (congrArg coreRead wrFrontBothKeyRaw35).trans
+      (nextLiteralKey "pageSize" wrFKeyPageSize 35 (List.drop 46 (fixtureBytes Fixture.tasksBoth))).2.2
+  have members51 := coreLastMember (q + 1) 2 [((literal "pageSize"), .integer 1000)] true
+    at51 at66 at67 at77 (literal "nextPageToken") (.str (literal "next+? x"))
+    ⟨2, 2, []⟩
+    rfl key51 after51 rfl after66 (wrFrontBothAtom67 q).2
+    rfl (by decide)
+  have members35 := coreMoreMembers (q + 2) 2 [] [((literal "pageSize"), .integer 1000),
+        ((literal "nextPageToken"), .str (literal "next+? x"))] false false
+    at35 at45 at46 at50 at51 at77
+    (literal "pageSize") (.integer 1000) ⟨2, 2, []⟩ 2 [namedEvent 2 "nextPageToken" 2]
+    rfl key35 after35 rfl after45 (wrFrontBothAtom46 (q + 1)).2
+    rfl (by decide) after50 members51
+  exact coreObject (q + 3) 1 34 (List.drop 35 (fixtureBytes Fixture.tasksBoth)) at35 at77 at78
+    [((literal "pageSize"), .integer 1000),
+        ((literal "nextPageToken"), .str (literal "next+? x"))] 2 [namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]
+    (by decide) wrFBoth35 members35 rfl after77
+
+private theorem wrFBothCore34 :
+    coreValue 77 1
+      (tokenLook (Tok.mk K.openBrace [123] 34) (List.drop 35 (fixtureBytes Fixture.tasksBoth))) = .success
+      (.obj [((literal "pageSize"), .integer 1000),
+        ((literal "nextPageToken"), .str (literal "next+? x"))], ⟨1, 2, [namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]⟩, (tokenLook (Tok.mk K.closeBrace [125] 78) [])) :=
+  wrFrontBothCore34 73
+
+private theorem wrFrontBothWire0 (q : Nat) :
+    wireValue (q + 7) 0 0
+      (tokenLook (Tok.mk K.openBrace [123] 0) (List.drop 1 (fixtureBytes Fixture.tasksBoth))) = .success
+      (⟨6, 2, [namedEvent 1 "scope" 1,
+        namedEvent 2 "projectId" 1,
+        namedEvent 1 "page" 2,
+        namedEvent 2 "pageSize" 1,
+        namedEvent 2 "nextPageToken" 2]⟩, ⟨79, []⟩) := by
+  let at1 : Look := tokenLook (Tok.mk K.str (literal "\"scope\"") 1)
+    (List.drop 8 (fixtureBytes Fixture.tasksBoth))
+  let at8 : Look := tokenLook (Tok.mk K.colon [58] 8) (List.drop 9 (fixtureBytes Fixture.tasksBoth))
+  let at9 : Look := tokenLook (Tok.mk K.openBrace [123] 9) (List.drop 10 (fixtureBytes Fixture.tasksBoth))
+  let at26 : Look := tokenLook (Tok.mk K.comma [44] 26) (List.drop 27 (fixtureBytes Fixture.tasksBoth))
+  let at27 : Look := tokenLook (Tok.mk K.str (literal "\"page\"") 27)
+    (List.drop 33 (fixtureBytes Fixture.tasksBoth))
+  let at33 : Look := tokenLook (Tok.mk K.colon [58] 33) (List.drop 34 (fixtureBytes Fixture.tasksBoth))
+  let at34 : Look := tokenLook (Tok.mk K.openBrace [123] 34) (List.drop 35 (fixtureBytes Fixture.tasksBoth))
+  let at78 : Look := tokenLook (Tok.mk K.closeBrace [125] 78) []
+  have after1 : next at1.after = .success at8 :=
+    wrFrontReadAfter (tok := ⟨.str, (literal "\"scope\""), 1⟩) (err := none) (s := 8) rfl wrFBoth8
+  have after8 : next at8.after = .success at9 :=
+    wrFrontReadAfter (tok := ⟨.colon, [58], 8⟩) (err := none) (s := 9) rfl wrFBoth9
+  have after26 : next at26.after = .success at27 :=
+    wrFrontReadAfter (tok := ⟨.comma, [44], 26⟩) (err := none) (s := 27) rfl wrFBoth27
+  have after27 : next at27.after = .success at33 :=
+    wrFrontReadAfter (tok := ⟨.str, (literal "\"page\""), 27⟩) (err := none) (s := 33) rfl wrFBoth33
+  have after33 : next at33.after = .success at34 :=
+    wrFrontReadAfter (tok := ⟨.colon, [58], 33⟩) (err := none) (s := 34) rfl wrFBoth34
+  have key27 : wireKey at27 [(literal "scope")] = .success (literal "page") :=
+    wrFrontBothWireKey "page" wrFKeyPage [(literal "scope")]
+      wrFrontBothKeyRaw27 wrFrontBothColonTail33 (by decide) (by decide)
+  have members27 := wireLastMember (q + 4) 1 3 [(literal "scope")]
+    at27 at33 at34 at78 (literal "page")
+    ⟨6, 2, [namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]⟩ ⟨78, List.drop 78 (fixtureBytes Fixture.tasksBoth)⟩
+    key27 after27 rfl after33 (wrFrontBothWire34 q) wrFBoth78 rfl
+  have key1 : wireKey at1 [] = .success (literal "scope") :=
+    wrFrontBothWireKey "scope" wrFKeyScope []
+      wrFrontBothKeyRaw1 wrFrontBothColonTail8 (by decide) (by decide)
+  have members1 := wireMoreMembers (q + 5) 1 1 []
+    at1 at8 at9 at26 at27 (literal "scope")
+    ⟨3, 2, [namedEvent 2 "projectId" 1]⟩ ⟨6, 2, [namedEvent 1 "page" 2, namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]⟩
+    ⟨26, List.drop 26 (fixtureBytes Fixture.tasksBoth)⟩ ⟨79, []⟩
+    key1 after1 rfl after8 (wrFrontBothWire9 (q + 2)) wrFBoth26 rfl
+    after26 members27
+  exact wireNonemptyObject (q + 6) 0 0 0 (List.drop 1 (fixtureBytes Fixture.tasksBoth)) at1
+    ⟨6, 2, [namedEvent 1 "scope" 1,
+        namedEvent 2 "projectId" 1,
+        namedEvent 1 "page" 2,
+        namedEvent 2 "pageSize" 1,
+        namedEvent 2 "nextPageToken" 2]⟩ ⟨79, []⟩
+    (by decide) (by decide) wrFBoth1 (by decide) members1
+
+private theorem wrFBothWire0 :
+    wireValue 80 0 0
+      (tokenLook (Tok.mk K.openBrace [123] 0) (List.drop 1 (fixtureBytes Fixture.tasksBoth))) = .success
+      (⟨6, 2, [namedEvent 1 "scope" 1,
+        namedEvent 2 "projectId" 1,
+        namedEvent 1 "page" 2,
+        namedEvent 2 "pageSize" 1,
+        namedEvent 2 "nextPageToken" 2]⟩, ⟨79, []⟩) :=
+  wrFrontBothWire0 73
+
+private theorem wrFrontBothCore0 (q : Nat) :
+    coreValue (q + 7) 0
+      (tokenLook (Tok.mk K.openBrace [123] 0) (List.drop 1 (fixtureBytes Fixture.tasksBoth))) = .success
+      (.obj [((literal "scope"), .obj [((literal "projectId"), .str (literal "P"))]),
+        ((literal "page"), .obj [((literal "pageSize"), .integer 1000),
+        ((literal "nextPageToken"), .str (literal "next+? x"))])], ⟨0, 2, [namedEvent 1 "scope" 1,
+        namedEvent 2 "projectId" 1,
+        namedEvent 1 "page" 2,
+        namedEvent 2 "pageSize" 1,
+        namedEvent 2 "nextPageToken" 2]⟩, (tokenLook (Tok.mk K.eof [] 79) [] (some TokenError.eof))) := by
+  let at1 : Look := tokenLook (Tok.mk K.str (literal "\"scope\"") 1)
+    (List.drop 8 (fixtureBytes Fixture.tasksBoth))
+  let at8 : Look := tokenLook (Tok.mk K.colon [58] 8) (List.drop 9 (fixtureBytes Fixture.tasksBoth))
+  let at9 : Look := tokenLook (Tok.mk K.openBrace [123] 9) (List.drop 10 (fixtureBytes Fixture.tasksBoth))
+  let at26 : Look := tokenLook (Tok.mk K.comma [44] 26) (List.drop 27 (fixtureBytes Fixture.tasksBoth))
+  let at27 : Look := tokenLook (Tok.mk K.str (literal "\"page\"") 27)
+    (List.drop 33 (fixtureBytes Fixture.tasksBoth))
+  let at33 : Look := tokenLook (Tok.mk K.colon [58] 33) (List.drop 34 (fixtureBytes Fixture.tasksBoth))
+  let at34 : Look := tokenLook (Tok.mk K.openBrace [123] 34) (List.drop 35 (fixtureBytes Fixture.tasksBoth))
+  let at78 : Look := tokenLook (Tok.mk K.closeBrace [125] 78) []
+  let at79 : Look := tokenLook (Tok.mk K.eof [] 79) [] (some TokenError.eof)
+  have after1 : next at1.after = .success at8 :=
+    wrFrontReadAfter (tok := ⟨.str, (literal "\"scope\""), 1⟩) (err := none) (s := 8) rfl wrFBoth8
+  have after8 : next at8.after = .success at9 :=
+    wrFrontReadAfter (tok := ⟨.colon, [58], 8⟩) (err := none) (s := 9) rfl wrFBoth9
+  have after26 : next at26.after = .success at27 :=
+    wrFrontReadAfter (tok := ⟨.comma, [44], 26⟩) (err := none) (s := 27) rfl wrFBoth27
+  have after27 : next at27.after = .success at33 :=
+    wrFrontReadAfter (tok := ⟨.str, (literal "\"page\""), 27⟩) (err := none) (s := 33) rfl wrFBoth33
+  have after33 : next at33.after = .success at34 :=
+    wrFrontReadAfter (tok := ⟨.colon, [58], 33⟩) (err := none) (s := 34) rfl wrFBoth34
+  have after78 : next at78.after = .success at79 := by
+    have stepped : next (C.mk 79 ([] : Bytes)) = .success at79 :=
+      (congrArg (fun z : Bytes => next (C.mk 79 z)) wrFBothSuffix79).symm.trans
+        wrFBoth79
+    exact wrFrontReadAfter (tok := ⟨.closeBrace, [125], 78⟩) (err := none) (s := 79) rfl stepped
+  have key27 : coreRead at27.token.raw = some (literal "page") :=
+    (congrArg coreRead wrFrontBothKeyRaw27).trans
+      (nextLiteralKey "page" wrFKeyPage 27 (List.drop 34 (fixtureBytes Fixture.tasksBoth))).2.2
+  have key1 : coreRead at1.token.raw = some (literal "scope") :=
+    (congrArg coreRead wrFrontBothKeyRaw1).trans
+      (nextLiteralKey "scope" wrFKeyScope 1 (List.drop 9 (fixtureBytes Fixture.tasksBoth))).2.2
+  have members27 := coreLastMember (q + 4) 1 [((literal "scope"), .obj [((literal "projectId"), .str (literal "P"))])] true
+    at27 at33 at34 at78 (literal "page") (.obj [((literal "pageSize"), .integer 1000),
+        ((literal "nextPageToken"), .str (literal "next+? x"))])
+    ⟨1, 2, [namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]⟩
+    rfl key27 after27 rfl after33 (wrFrontBothCore34 q)
+    rfl (by decide)
+  have members1 := coreMoreMembers (q + 5) 1 [] [((literal "scope"), .obj [((literal "projectId"), .str (literal "P"))]),
+        ((literal "page"), .obj [((literal "pageSize"), .integer 1000),
+        ((literal "nextPageToken"), .str (literal "next+? x"))])] false false
+    at1 at8 at9 at26 at27 at78
+    (literal "scope") (.obj [((literal "projectId"), .str (literal "P"))]) ⟨1, 2, [namedEvent 2 "projectId" 1]⟩ 2 [namedEvent 1 "page" 2, namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]
+    rfl key1 after1 rfl after8 (wrFrontBothCore9 (q + 2))
+    rfl (by decide) after26 members27
+  exact coreObject (q + 6) 0 0 (List.drop 1 (fixtureBytes Fixture.tasksBoth)) at1 at78 at79
+    [((literal "scope"), .obj [((literal "projectId"), .str (literal "P"))]),
+        ((literal "page"), .obj [((literal "pageSize"), .integer 1000),
+        ((literal "nextPageToken"), .str (literal "next+? x"))])] 2 [namedEvent 1 "scope" 1,
+        namedEvent 2 "projectId" 1,
+        namedEvent 1 "page" 2,
+        namedEvent 2 "pageSize" 1,
+        namedEvent 2 "nextPageToken" 2]
+    (by decide) wrFBoth1 members1 rfl after78
+
+private theorem wrFBothCore0 :
+    coreValue 80 0
+      (tokenLook (Tok.mk K.openBrace [123] 0) (List.drop 1 (fixtureBytes Fixture.tasksBoth))) = .success
+      (.obj [((literal "scope"), .obj [((literal "projectId"), .str (literal "P"))]),
+        ((literal "page"), .obj [((literal "pageSize"), .integer 1000),
+        ((literal "nextPageToken"), .str (literal "next+? x"))])], ⟨0, 2, [namedEvent 1 "scope" 1,
+        namedEvent 2 "projectId" 1,
+        namedEvent 1 "page" 2,
+        namedEvent 2 "pageSize" 1,
+        namedEvent 2 "nextPageToken" 2]⟩, (tokenLook (Tok.mk K.eof [] 79) [] (some TokenError.eof))) :=
+  wrFrontBothCore0 73
+
+private theorem wrFBothHead : List.head? (fixtureBytes Fixture.tasksBoth) = some 123 := rfl
+
+private theorem wrFBothLength : List.length (fixtureBytes Fixture.tasksBoth) = 79 := rfl
+
+private theorem wrFBothCanonical : CanonicalUtf8 (fixtureBytes Fixture.tasksBoth) :=
+  asciiCanonical (fixtureBytes Fixture.tasksBoth) rfl
+
+private theorem wrFBothBound : List.length (fixtureBytes Fixture.tasksBoth) ≤ 65536 := by
+  rw [wrFBothLength]
+  decide
+
+private theorem fixturePassesTasksBoth :
+    let b := fixtureBytes .tasksBoth
+    let walk := fixtureWalk .tasksBoth
+    let finish : Tok := ⟨.eof, [], fixtureEOF .tasksBoth⟩
+    preflight 65536 b = .success (walk, finish) ∧
+    parseCore b = .success (fixtureObject .tasksBoth, ⟨0, walk.peak, walk.events⟩, finish) ∧
+    wireObject 65536 b = .success (fixtureObject .tasksBoth) := by
+  let first : Look := tokenLook (Tok.mk K.openBrace [123] 0) (List.drop 1 (fixtureBytes Fixture.tasksBoth))
+  have passes := wrFrontFinishAtLength (fixtureBytes Fixture.tasksBoth) 79 65536 first (fixtureWalk .tasksBoth)
+    ⟨0, (fixtureWalk .tasksBoth).peak, (fixtureWalk .tasksBoth).events⟩
+    [((literal "scope"), .obj [((literal "projectId"), .str (literal "P"))]),
+        ((literal "page"), .obj [((literal "pageSize"), .integer 1000),
+        ((literal "nextPageToken"), .str (literal "next+? x"))])]
+    wrFBothLength wrFBothHead wrFBothCanonical wrFBothBound wrFBoth0 wrFBothWire0 wrFBothCore0
+  exact ⟨passes.1, passes.2.1, passes.2.2⟩
+
+end
 
 private theorem wrFTasksGetSuffix0 :
     List.drop 0 (fixtureBytes Fixture.tasksGet) =
