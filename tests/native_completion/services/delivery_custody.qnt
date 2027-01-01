@@ -1003,8 +1003,8 @@ module delivery_custody {
   // includes the selected case and all its literal votes, independent of
   // result (e.g. a reap reported as interrupted still has a reap edit).
   pure def requests(deletion: str): List[Request] =
-    lanes.foldl(entryRows().concat(childFacts()).concat(postRows())
-      .concat(decisionRows(deletion)).concat(boundaryRows()).concat(cleanupGlobal()), (rows, e) =>
+    lanes.foldl(entryRows.concat(childFacts).concat(postRows)
+      .concat(decisionRows(deletion)).concat(boundaryRows).concat(cleanupGlobal), (rows, e) =>
       rows.concat(allocationRows(e)).concat(spawnRows(e)).concat(adoptionRows(e, deletion))
         .concat(writerRows(e)).concat(waitRows(e)).concat(receiveRows(e, deletion))
         .concat(joinRows(e)).concat(interferenceRows(e)).concat(cleanupRows(e)))
