@@ -6412,8 +6412,13 @@ private theorem keyTokenPositive (name : String) (known : name ∈ literalKeyNam
   | nil => simp [eq] at head
   | cons => simp
 
--- Rows describe the action on a fetched token. Core prefetches the next
--- row as lookahead; at a separator its insertion has already completed.
+-- Rows describe semantic actions with a token as their anchor. Core's
+-- expect_token fetches the first key before make(Object), and the colon
+-- before unquoting a key. Consuming a scalar or a nested close fetches
+-- the parent's separator as lookahead. The parent inserts after the
+-- value returns, before acting on that separator. A close row combines
+-- that object's last insertion and depth restoration before consuming
+-- its already fetched close.
 private structure WireTransition where
   token : Tok
   nodesBefore : Nat
@@ -7537,8 +7542,7 @@ private theorem savedUnquoteBounds (tok : Tok) (string : SavedStringToken tok)
       simpa only [Nat.sub_zero, ← split] using
         (copyContiguousUnquoteRun _ 0 first second prefixRoom).1
 
--- Storage region arithmetic at the successful map_entry boundary. The
--- runtime's actual region sizes and slot choice are supplied by its ABI.
+-- Relative storage arithmetic at the successful allocation boundary.
 private theorem mapSlotExtent (base stride capacity slot allocation : Nat)
     (indexed : slot < capacity) (storage : base + capacity * stride ≤ allocation)
     (machine : allocation < 9223372036854775808) :
@@ -7548,6 +7552,200 @@ private theorem mapSlotExtent (base stride capacity slot allocation : Nat)
   have room := Nat.mul_le_mul_right stride (show slot + 1 ≤ capacity by omega)
   rw [Nat.add_mul, Nat.one_mul] at room
   omega
+
+-- base/runtime/core.odin and wabi165.odin, darwin_arm64, Odin 709b1cf.
+-- These are the element size and Map_Cell packing used by Map_Info for
+-- string, json.Value, and Map_Hash. Hashes fill the cache line (64 / 8).
+private structure SavedMapCell where
+  width : Nat
+  perCell : Nat
+  bytes : Nat
+
+private def mapLine : Nat := 64
+private def mapKeyCell : SavedMapCell := ⟨16, 4, mapLine⟩
+private def mapValueCell : SavedMapCell := ⟨48, 1, mapLine⟩
+private def mapHashCell : SavedMapCell := ⟨8, mapLine / 8, mapLine⟩
+
+private def SavedMapCell.stride (cell : SavedMapCell) : Nat :=
+  if cell.perCell = 1 then cell.bytes else cell.width
+
+private def SavedMapCell.padding (cell : SavedMapCell) : Nat :=
+  cell.bytes - cell.perCell * cell.stride
+
+-- map_cell_index_dynamic omits the reciprocal computation for all three
+-- cells: padding is zero with the stride choice above, including for Value.
+private def mapCellEnd (base count : Nat) (cell : SavedMapCell) : Nat :=
+  base + count * cell.stride
+
+-- The darwin_arm64 Wide guard in map_total_allocation_size_fits (u128).
+private def mapWideCells (count : Nat) (cell : SavedMapCell) : Nat :=
+  count * cell.stride + (count / cell.perCell + 1) * cell.padding + mapLine
+
+private def mapWideSize (capacity : Nat) : Nat :=
+  mapWideCells capacity mapKeyCell + mapWideCells capacity mapValueCell +
+    mapWideCells capacity mapHashCell + mapWideCells 2 mapKeyCell + mapWideCells 2 mapValueCell
+
+-- (value + CACHE_MASK) &~ CACHE_MASK rounds down to a multiple of the
+-- cache line after adding the mask. The caller proves the addition fits.
+private def mapRoundInput (value : Nat) : Nat := value + (mapLine - 1)
+private def mapRound (value : Nat) : Nat := mapRoundInput value / mapLine * mapLine
+
+private structure SavedMapLayout where
+  values : Nat
+  hashes : Nat
+  scratchKeys : Nat
+  scratchValues : Nat
+  extent : Nat
+
+-- map_kvh_data_dynamic uses identity. map_total_allocation_size rounds
+-- at every step, including after the two scratch keys and scratch values.
+private def mapLayout (finish : Nat → Nat) (capacity : Nat) : SavedMapLayout :=
+  let values := finish (mapCellEnd 0 capacity mapKeyCell)
+  let hashes := finish (mapCellEnd values capacity mapValueCell)
+  let scratchKeys := finish (mapCellEnd hashes capacity mapHashCell)
+  let scratchValues := finish (mapCellEnd scratchKeys 2 mapKeyCell)
+  ⟨values, hashes, scratchKeys, scratchValues, finish (mapCellEnd scratchValues 2 mapValueCell)⟩
+
+-- make_map sets the allocator on zero storage and leaves both len and
+-- data zero. The two components below are len and map_log2_cap(data).
+private def mapObjectMake : Nat × Nat := (0, 0)
+private def mapMinLog2 : Nat := 3
+private def mapLoadPercent : Nat := 75
+
+private def mapGrowLog2 (log2 : Nat) : Nat :=
+  max (log2 + 1) mapMinLog2
+
+-- map_grow_dynamic requests 1 << log2; __ceil_log2 of this power of two
+-- is exactly log2. map_reserve_dynamic and map_alloc_dynamic clamp again.
+private def mapReserveLog2 (growLog2 : Nat) : Nat :=
+  max (max mapMinLog2 growLog2) mapMinLog2
+
+private def mapFirstLog2 : Nat := mapReserveLog2 (mapGrowLog2 mapObjectMake.2)
+
+private def mapEntryLog2Before (entries : Nat) : Nat :=
+  if entries = mapObjectMake.1 then mapObjectMake.2 else mapFirstLog2
+
+-- map_cap checks for zero data separately from decoding the exponent.
+private def mapEntryCapacityBefore (entries : Nat) : Nat :=
+  if entries = mapObjectMake.1 then 0 else 2 ^ mapEntryLog2Before entries
+
+private def mapEntryThreshold (entries : Nat) : Nat :=
+  2 ^ mapEntryLog2Before entries * mapLoadPercent / 100
+
+private def mapEntryGrows (entries : Nat) : Bool :=
+  decide (mapEntryThreshold entries ≤ entries)
+
+-- The growth arm represents the capacity available after a successful
+-- reserve. In the reuse arm the earlier successful reserve still owns it.
+private def mapEntryLog2 (entries : Nat) : Nat :=
+  if mapEntryGrows entries then mapReserveLog2 (mapGrowLog2 (mapEntryLog2Before entries))
+  else mapEntryLog2Before entries
+
+private def mapEntryCapacity (entries : Nat) : Nat := 2 ^ mapEntryLog2 entries
+
+-- Each input to mask clearing, as evaluated using the preceding rounded
+-- region ends, fits before the uintptr additions and the signed int cast.
+private def SavedMapAllocation (capacity : Nat) : Prop :=
+  let layout := mapLayout mapRound capacity
+  mapWideSize capacity ≤ 9223372036854775807 ∧
+  mapRoundInput (mapCellEnd 0 capacity mapKeyCell) < 9223372036854775808 ∧
+  mapRoundInput (mapCellEnd layout.values capacity mapValueCell) < 9223372036854775808 ∧
+  mapRoundInput (mapCellEnd layout.hashes capacity mapHashCell) < 9223372036854775808 ∧
+  mapRoundInput (mapCellEnd layout.scratchKeys 2 mapKeyCell) < 9223372036854775808 ∧
+  mapRoundInput (mapCellEnd layout.scratchValues 2 mapValueCell) < 9223372036854775808 ∧
+  0 < layout.extent ∧ layout.extent ≤ mapWideSize capacity ∧ layout.extent % mapLine = 0
+
+-- At the actual aligned, nonnull allocation, relative offsets suffice.
+-- A stride bound accounts for the entire slot including Value padding;
+-- stores and copies themselves only use width bytes.
+private def SavedMapSlot (base : Nat) (cell : SavedMapCell) (slot finish : Nat) : Prop :=
+  (base + slot * cell.stride) % 8 = 0 ∧
+  base + slot * cell.stride + cell.width ≤ finish ∧
+  base + slot * cell.stride + cell.stride ≤ finish ∧
+  base + slot * cell.stride + cell.stride < 9223372036854775808
+
+private theorem savedMapSlot (base capacity slot finish : Nat) (cell : SavedMapCell)
+    (indexed : slot < capacity) (storage : base + capacity * cell.stride ≤ finish)
+    (machine : finish < 9223372036854775808) (width : cell.width ≤ cell.stride)
+    (alignedBase : base % 8 = 0) (alignedStride : cell.stride % 8 = 0) :
+    SavedMapSlot base cell slot finish := by
+  obtain ⟨_, room, limit⟩ := mapSlotExtent base cell.stride capacity slot finish indexed storage machine
+  refine ⟨?_, ?_, room, limit⟩
+  · rw [Nat.add_mod, Nat.mul_mod, alignedBase, alignedStride] <;> simp
+  · have fits := Nat.add_le_add_left width (base + slot * cell.stride)
+    exact Nat.le_trans fits room
+
+private def SavedMapCell.packed (cell : SavedMapCell) : Prop :=
+  0 < cell.perCell ∧ cell.perCell * cell.stride = cell.bytes ∧ cell.padding = 0
+
+private def SavedMapRegions (capacity : Nat) : Prop :=
+  let layout := mapLayout id capacity
+  let allocation := (mapLayout mapRound capacity).extent
+  mapKeyCell.packed ∧ mapValueCell.packed ∧ mapHashCell.packed ∧
+  -- map_clear_dynamic zeros the contiguous hashes before any insertion.
+  layout.hashes + capacity * mapHashCell.width = layout.scratchKeys ∧
+  layout.extent ≤ allocation ∧
+  -- map_desired_position and the probe advance mask by capacity - 1.
+  -- For this power of two the mask selects the residue modulo capacity.
+  (∀ index : Nat, index % capacity < capacity) ∧
+  (∀ slot < capacity,
+    SavedMapSlot 0 mapKeyCell slot layout.values ∧
+    SavedMapSlot layout.values mapValueCell slot layout.hashes ∧
+    SavedMapSlot layout.hashes mapHashCell slot layout.scratchKeys) ∧
+  (∀ slot < 2,
+    SavedMapSlot layout.scratchKeys mapKeyCell slot layout.scratchValues ∧
+    SavedMapSlot layout.scratchValues mapValueCell slot allocation)
+
+private theorem savedMapRegions : SavedMapRegions 8 := by
+  refine ⟨⟨by decide, rfl, rfl⟩, ⟨by decide, rfl, rfl⟩, ⟨by decide, rfl, rfl⟩,
+    rfl, by decide, fun index => Nat.mod_lt index (by decide), ?_, ?_⟩
+  · intro slot indexed
+    exact ⟨savedMapSlot 0 8 slot 128 mapKeyCell indexed (by decide) (by decide)
+        (by decide) (by decide) (by decide),
+      savedMapSlot 128 8 slot 640 mapValueCell indexed (by decide) (by decide)
+        (by decide) (by decide) (by decide),
+      savedMapSlot 640 8 slot 704 mapHashCell indexed (by decide) (by decide)
+        (by decide) (by decide) (by decide)⟩
+  · intro slot indexed
+    exact ⟨savedMapSlot 704 2 slot 736 mapKeyCell indexed (by decide) (by decide)
+        (by decide) (by decide) (by decide),
+      savedMapSlot 736 2 slot 896 mapValueCell indexed (by decide) (by decide)
+        (by decide) (by decide) (by decide)⟩
+
+-- Only distinct-key insertions reach these branches on the saved walk.
+-- The zero-length lookup touches no slots. The first grow reserves from
+-- zero (no rehash), clears the hashes and recomputes the hash with the new
+-- seed. The second lookup and insertion use the same block. This gives
+-- arithmetic through the call to mem_alloc_non_zeroed, and extents for its
+-- usable result. Allocation, nonnullness, alignment and faithful stores
+-- remain at the existing successful native storage boundary.
+private def SavedMapEntry (before : Nat) : Prop :=
+  (before = 0 → mapEntryCapacityBefore before = 0 ∧ mapEntryLog2Before before = 0 ∧
+    mapEntryGrows before = true ∧
+    mapEntryCapacityBefore before < 2 ^ mapGrowLog2 (mapEntryLog2Before before) ∧
+    2 ^ mapGrowLog2 (mapEntryLog2Before before) = 8 ∧
+    0 < mapEntryLog2 before ∧ mapEntryLog2 before < 8 * 8 ∧ mapEntryLog2 before < mapLine ∧
+    SavedMapAllocation (mapEntryCapacity before)) ∧
+  (before = 1 → mapEntryLog2Before before = mapEntryLog2 before ∧
+    mapEntryCapacityBefore before = mapEntryCapacity before ∧ mapEntryGrows before = false) ∧
+  mapEntryCapacity before = 8 ∧ mapLine = 64 ∧ SavedMapRegions (mapEntryCapacity before)
+
+private theorem savedMapEntry (before : Nat) (small : before < 2) : SavedMapEntry before := by
+  have paths : before = 0 ∨ before = 1 := by omega
+  have capacity : mapEntryCapacity before = 8 := by
+    rcases paths with h | h <;> subst before <;> rfl
+  refine ⟨?_, ?_, capacity, rfl, ?_⟩
+  · intro empty
+    subst before
+    refine ⟨rfl, rfl, rfl, by decide, rfl, by decide, by decide, by decide, ?_⟩
+    change SavedMapAllocation 8
+    unfold SavedMapAllocation
+    decide
+  · intro one
+    subst before
+    exact ⟨rfl, rfl, rfl⟩
+  · rw [capacity]
+    exact savedMapRegions
 
 private def SavedTransitionBounds (b : Bytes) (shape : WalkShape)
     (tokens : List Tok) : Prop :=
@@ -7560,11 +7758,12 @@ private def SavedTransitionBounds (b : Bytes) (shape : WalkShape)
     (∀ row ∈ wire, row.bounded 6 2) ∧
     (∀ row ∈ core, row.bounded 2 ∧
       (row.entriesBefore < row.entriesAfter → row.entriesBefore + 1 = row.entriesAfter) ∧
-      ∀ base stride capacity slot allocation : Nat,
+      (∀ base stride capacity slot allocation : Nat,
         slot < capacity → base + capacity * stride ≤ allocation →
         allocation < 9223372036854775808 →
         base + slot * stride + stride ≤ allocation ∧
         base + slot * stride + stride < 9223372036854775808) ∧
+      (row.entriesBefore < row.entriesAfter → SavedMapEntry row.entriesBefore)) ∧
     (∀ tok ∈ tokens ++ [finish],
       tokenPosition tok 1 0 = ⟨tok.start, 1, 0, tok.start + 1⟩ ∧
       tokenPositionAfter tok 1 0 = ⟨tok.stop, 1, 0, tok.stop + 1⟩ ∧
@@ -7596,12 +7795,15 @@ private theorem savedTransitionBounds (b : Bytes) (shape : WalkShape)
       · have eq := List.mem_singleton.mp finish
         subst row
         decide
-    refine ⟨count, ?_, ?_⟩
+    refine ⟨count, ?_, ?_, ?_⟩
     · intro inserted
       have increment := count.2.2.2.1
       omega
     · intro base stride capacity slot allocation indexed storage machine
       exact (mapSlotExtent base stride capacity slot allocation indexed storage machine).2
+    · intro inserted
+      have bound := count.2.2.2.2
+      exact savedMapEntry row.entriesBefore (by omega)
   · intro tok mem
     rcases List.mem_append.mp mem with inside | finish
     · obtain ⟨_, _, _, _, _, stop⟩ := slices tok inside
@@ -7733,6 +7935,35 @@ private theorem escapedAllocationControl :
     escapedAllocation 6 0 = 14 ∧ escapedAllocation 6 1 = 16 :=
   ⟨rfl, rfl⟩
 
+private theorem mapEntryPathControl :
+    (mapObjectMake, mapEntryCapacityBefore 0, mapEntryThreshold 0, mapEntryGrows 0,
+      mapReserveLog2 (mapGrowLog2 0), mapEntryCapacity 0) = ((0, 0), 0, 0, true, 3, 8) ∧
+    (mapEntryCapacityBefore 1, mapEntryThreshold 1, mapEntryGrows 1, mapEntryCapacity 1) =
+      (8, 6, false, 8) :=
+  ⟨rfl, rfl⟩
+
+private theorem mapCellABIControl :
+    (mapKeyCell.width, mapKeyCell.perCell, mapKeyCell.stride, mapKeyCell.padding) =
+      (16, 4, 16, 0) ∧
+    (mapValueCell.width, mapValueCell.perCell, mapValueCell.stride, mapValueCell.padding) =
+      (48, 1, 64, 0) ∧
+    (mapHashCell.width, mapHashCell.perCell, mapHashCell.stride, mapHashCell.padding) =
+      (8, 8, 8, 0) :=
+  ⟨rfl, rfl, rfl⟩
+
+private theorem mapLayoutControl :
+    mapLayout id 8 = ⟨128, 640, 704, 736, 864⟩ ∧
+    mapLayout mapRound 8 = ⟨128, 640, 704, 768, 896⟩ ∧
+    mapRoundInput 896 = 959 ∧ mapLine = 64 ∧ mapWideSize 8 = 1184 :=
+  ⟨rfl, rfl, rfl, rfl, rfl⟩
+
+private theorem repeatedMapEntryControl :
+    ((repeatedTransitionTrace.core 0).filterMap fun row =>
+      if row.entriesBefore < row.entriesAfter then
+        some (row.token.start, mapEntryGrows row.entriesBefore, mapEntryCapacity row.entriesBefore)
+      else none) = [(25, true, 8), (26, true, 8), (50, true, 8), (70, false, 8), (71, false, 8)] :=
+  rfl
+
 #print axioms wireTransitionTokens
 #print axioms coreTransitionTokens
 #print axioms savedTokenizerStep
@@ -7740,6 +7971,12 @@ private theorem escapedAllocationControl :
 #print axioms copyContiguousUnquoteRun
 #print axioms savedUnquoteBounds
 #print axioms mapSlotExtent
+#print axioms savedMapRegions
+#print axioms savedMapEntry
+#print axioms mapEntryPathControl
+#print axioms mapCellABIControl
+#print axioms mapLayoutControl
+#print axioms repeatedMapEntryControl
 #print axioms savedTransitionBounds
 #print axioms savedObjectWalks
 
@@ -7790,6 +8027,20 @@ repeatedCoreTransitionControl independently move insertion to the key
 row and suppress the close's depth restoration. In tokenizerColumnControl
 omit the final column increment, and in escapedAllocationControl vary
 both the fixed slack and the malformed-byte multiplier independently.
+
+Use mapEntryPathControl to isolate the zero arm in mapEntryCapacityBefore
+(0 → 2 ^ mapFirstLog2), the minimum growth exponent 3 → 4, and the grow
+comparison ≤ → < at length zero.
+Mutate mapLoadPercent 75 → 50 in the second equality independently.
+Use mapCellABIControl to isolate key width 16 → 8, value width 48 → 64,
+value stride using width in the one-per-cell branch, and hash width 8 → 4.
+Use mapLayoutControl to isolate scratch key and scratch value counts 2 → 1
+in each mapLayout step, rounding the actual scratch value base, skipping the
+allocation round between scratch regions, mapRoundInput's mask 63 → 62,
+mapLine 64 → 32 in the alignment equality, and removal of the + mapLine
+guard term in mapWideCells. Keep repeatedMapEntryControl as the nested
+comparison for fresh first reserves and second-entry reuse. Change each
+expression on its own and retain the literal right sides.
 
 Retain and recompose all 33 earlier controls, including consumed 3 for
 1000. Include scanFraction and scanExponent in the renamed closure for a
