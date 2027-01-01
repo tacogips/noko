@@ -875,7 +875,7 @@ def named_routes(fx):
                 (["plain", "--output=json", "--mock-scenario", "SENTINEL"], b"unsupported option: --mock-scenario"),
                 (["plain", "--output=json", "--trusted-profile"], b"unsupported option: --trusted-profile"),
                 (["plain", "--output=json", "--entry-step", "a"], b"unsupported option: --entry-step"),
-                (["plain", "--output=json", "--scope", "user"], b"unknown option"),
+                (["plain", "--output=json", "--scope", "user"], b"unsupported option: --scope\n"),
                 (["agent", "--output=json", "--authorize-launch"], b"incomplete launch grant"),
                 (["--output=json", "plain.json"], b"unsupported option: --output"),
                 (["--output=json", "./plain"], b"unsupported option: --output"),

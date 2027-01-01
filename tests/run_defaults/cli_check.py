@@ -1175,7 +1175,8 @@ def case_p():
 
 
 def package_named_replacement(explicit=False):
-    box = Box("package-replacement")
+    # Session metadata includes the store path. Keep the payload out of it.
+    box = Box("package-update")
     source = box.base / "multi"
     several(source, ("alpha", "beta"))
     box.ok("package", "install", str(source))
