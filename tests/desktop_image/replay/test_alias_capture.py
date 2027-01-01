@@ -3,6 +3,7 @@ from copy import deepcopy
 from dataclasses import asdict
 from hashlib import file_digest
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -44,7 +45,7 @@ class AliasCaptureTest(unittest.TestCase):
     def write(self, path, raw):
         return check.dispatch._write(path, raw)
 
-    def setup_plan(self, *, malformed=False):
+    def setup_plan(self, *, malformed=False, release=False):
         profile = {"version": 1, "revision": self.REVISION, "raven": self.RAVEN, "variables": VARS,
                    "versions": {"held": {"raven": "held", "quint": None, "evaluator": None},
                                 "current": {"raven": "live", "quint": "fixture", "evaluator": "fixture"}},
@@ -94,6 +95,19 @@ class AliasCaptureTest(unittest.TestCase):
         self.inventory = Inventory(entries["directed"], entries["random"])
         self.archive = Archive(self.archive_path, self.inventory)
         self.profile_body = profile
+        modes = ("none", "speed") if release else ("none",)
+        if release:
+            patcher = patch.dict(os.environ, ODIN_CHECK_RELEASE="1")
+            patcher.start()
+            self.addCleanup(patcher.stop)
+            speed = self.run / "speed"
+            for path in (speed, speed / "snapshots", *(speed / "snapshots" / lane for lane in self.files)):
+                check.dispatch._mkdir(path)
+            for lane, name in self.files.items():
+                relative = Path("snapshots") / lane / name
+                self.write(speed / relative, (self.mode_dir / relative).read_bytes())
+                roster.extend(_commands(speed / "desktop-image-replay", speed / "snapshots" / lane,
+                                        f"held-{lane}", entries[lane], "speed"))
         self.plan = check.Plan(tuple(producers), tuple(roster), ())
         self.fake_runs = []
 
@@ -108,7 +122,8 @@ class AliasCaptureTest(unittest.TestCase):
 
         self.adapter = SimpleNamespace(__file__=__file__, run=fake_run, revalidate=lambda receipt: None)
         for target, name, value in (
-            (check, "check_plan", ("none",)),
+            (check, "check_plan", modes),
+            (check, "read_checkout", ((), b"fixture")),
             (check.dispatch, "_origin", self.adapter),
             (check.dispatch, "_formal_files", []),
             (alias_capture, "expected_inventory", self.inventory),
@@ -121,7 +136,8 @@ class AliasCaptureTest(unittest.TestCase):
             patcher = patch.object(alias_capture, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
-        self.owner = check.OrderedDispatch(self.run, revision=self.REVISION, inputs=(VECTOR,), plan=self.plan)
+        self.owner = check.OrderedDispatch(self.run, revision=self.REVISION, inputs=(VECTOR,), plan=self.plan,
+                                           review={}, mutations_root=self.root / "mutations")
 
     def produce(self):
         self.owner.produce("image-directed")
@@ -205,6 +221,64 @@ class AliasCaptureTest(unittest.TestCase):
         (root / "current" / "stderr").write_bytes(b"late drift")
         with self.assertRaisesRegex(Rejected, "evidence changed"):
             alias_capture.revalidate(descriptor)
+
+    def release_boundary(self):
+        self.setup_plan(release=True)
+        self.produce()
+        self.owner.capture_aliases(**self.arguments())
+
+        def invoke(owner, label):
+            owner._done["commands"][label] = {"label": label}
+
+        runner = patch.object(check.dispatch.Dispatch, "invoke", autospec=True, side_effect=invoke)
+        verifier = patch.object(check.OrderedDispatch, "_check_invocation")
+        child = runner.start()
+        self.addCleanup(runner.stop)
+        verifier.start()
+        self.addCleanup(verifier.stop)
+        for command in self.plan.commands:
+            if command.mode == "none":
+                self.owner.invoke(command.label)
+        child.reset_mock()
+        return child
+
+    def test_release_replay_requires_its_own_comparison_after_aliases(self):
+        child = self.release_boundary()
+        with self.assertRaisesRegex(Rejected, "unexpected ordered dispatch"):
+            self.owner.invoke("speed-held-directed-0")
+        child.assert_not_called()
+        with self.assertRaisesRegex(Rejected, "incomplete ordered dispatch"):
+            self.owner.finish()
+
+    def test_release_comparison_binds_its_snapshot_before_replay(self):
+        child = self.release_boundary()
+        descriptor = self.owner.compare_mode("speed")
+        report = json.loads(Path(descriptor["path"]).read_bytes())
+        self.assertIs(report["equal"], True)
+        self.assertEqual(report["mode"], "speed")
+        self.assertEqual(report["files"][0]["held"]["path"],
+                         str(self.run / "speed/snapshots/directed" / self.files["directed"]))
+        self.assertEqual(report["files"][0]["current"]["path"],
+                         str(self.run / "current/products/directed" / self.files["directed"]))
+        ordinal = len(self.owner._entries) - 1
+        entry = json.loads((self.owner._journal / f"{ordinal}.json").read_bytes())
+        self.assertEqual(entry, {"ordinal": ordinal, "phase": "comparison", "record": descriptor})
+        self.owner.invoke("speed-held-directed-0")
+        child.assert_called_once_with(self.owner, "speed-held-directed-0")
+        self.assertEqual(self.fake_runs, ["image-directed", "image-random"])
+
+    def test_release_snapshot_drift_blocks_replay_even_after_a_good_default_comparison(self):
+        child = self.release_boundary()
+        snapshot = self.run / "speed/snapshots/random" / self.files["random"]
+        snapshot.write_bytes(b"wrong bytes")
+        with self.assertRaises(Rejected):
+            self.owner.compare_mode("speed")
+        with self.assertRaisesRegex(Rejected, "unexpected ordered dispatch"):
+            self.owner.invoke("speed-held-directed-0")
+        child.assert_not_called()
+        report = json.loads((self.run / "speed/corpus-comparison.json").read_bytes())
+        self.assertIs(report["equal"], False)
+        self.assertEqual(report["file"], self.files["random"])
 
     def test_large_pinned_interpreter_uses_physical_argv_and_revalidates(self):
         self.setup_plan()

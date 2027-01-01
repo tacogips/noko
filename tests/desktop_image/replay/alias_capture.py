@@ -282,11 +282,9 @@ def capture(run, mode, archive, profile, *, revision, raven, sources, historical
         raise Rejected(f"alias capture rejected: {error}. Evidence at {folder}") from error
 
 
-def _capture(run, mode, archive, profile, revision, raven, sources, historical,
-             historical_root, interpreter, script, current, foreground, folder):
+def _compare_mode(run, mode, archive, profile, revision, raven, sources, current):
     plan = expected_inventory()
     _require(type(archive) is Archive and archive.plan == plan, "archive does not bind the frozen alias inventory")
-    absolute(str(historical_root))
     schema.fields(current, ("image-directed", "image-random"), "alias producer roster")
     entries = {lane: getattr(plan, lane) for lane, _ in LANES}
     pins = {}
@@ -299,21 +297,42 @@ def _capture(run, mode, archive, profile, revision, raven, sources, historical,
         pins[lane] = tuple(_current_pins(run / "current", entries[lane], lane, record))
     _require(archive.files.keys() == {(lane, item.case.name) for lane in entries for item in entries[lane]},
              "archive marks do not match the alias inventory")
-
-    for item in (profile, historical, interpreter, script):
-        _require(type(item) is Input, "alias input requires an independent pin")
-        schema.hex_string(item.sha256, 64, "alias input digest")
-    _require(script.path == SCRIPT and historical.sha256 == PINS["imgalias3.json"],
-             "unrecognized alias script path or historical report pin")
+    _require(type(profile) is Input, "alias input requires an independent pin")
+    schema.hex_string(profile.sha256, 64, "alias input digest")
     profile_mark, samples = _bind_profile(profile, revision, raven, sources, entries, pins)
-    ledger, raw = read(historical.path, expected=historical.sha256, cap=REPORT_LIMIT)
-    baseline = _decode(raw)
-    executable = _interpreter_mark(interpreter.path, interpreter.sha256)
-    script_mark, _ = read(script.path, expected=script.sha256)
     saved = compare_corpora(run, plan, mode, profile, current=current, held_original=archive.root)
     live, inputs = _bind_comparison(run, mode, archive, entries, pins, profile_mark, revision, raven, saved)
     for record in current.values():
         dispatch._record_check(record)
+    return entries, live, [*inputs, profile_mark, *samples]
+
+
+def compare_mode(run, mode, archive, profile, *, revision, raven, sources, current):
+    """Check this mode's held snapshot against the original Dispatch product."""
+    _, _, inputs = _compare_mode(run, mode, archive, profile, revision, raven, sources, current)
+    _require(archive.closed_listings(archive.root, ("directed", "sim")) == archive.directories,
+             "archive inventory changed during mode comparison")
+    for mark in inputs:
+        recheck(mark)
+    report = inputs[0]
+    return {
+        "path": str(report.path), "length": report.identity[6], "sha256": report.sha256,
+    }
+
+
+def _capture(run, mode, archive, profile, revision, raven, sources, historical,
+             historical_root, interpreter, script, current, foreground, folder):
+    for item in (historical, interpreter, script):
+        _require(type(item) is Input, "alias input requires an independent pin")
+        schema.hex_string(item.sha256, 64, "alias input digest")
+    absolute(str(historical_root))
+    _require(script.path == SCRIPT and historical.sha256 == PINS["imgalias3.json"],
+             "unrecognized alias script path or historical report pin")
+    ledger, raw = read(historical.path, expected=historical.sha256, cap=REPORT_LIMIT)
+    baseline = _decode(raw)
+    executable = _interpreter_mark(interpreter.path, interpreter.sha256)
+    script_mark, _ = read(script.path, expected=script.sha256)
+    entries, live, inputs = _compare_mode(run, mode, archive, profile, revision, raven, sources, current)
     held = {lane: {entry.case.name: archive.files[lane, entry.case.name] for entry in entries[lane]}
             for lane, _ in LANES}
     _report_corpora(baseline, entries, held, historical_root)
@@ -330,7 +349,7 @@ def _capture(run, mode, archive, profile, revision, raven, sources, historical,
     view_marks = {path: _listing(path, names) for path, names in directory_specs.items()}
     _require(all(item.identity[0] == view_marks[view][0] for item in copies)
              and all(mark[0] == view_marks[view][0] for mark in view_marks.values()), "alias view crosses devices")
-    inputs.extend((profile_mark, *samples, ledger, script_mark, *copies))
+    inputs.extend((ledger, script_mark, *copies))
 
     def revalidate_inputs():
         _require(archive.closed_listings(archive.root, ("directed", "sim")) == archive.directories,

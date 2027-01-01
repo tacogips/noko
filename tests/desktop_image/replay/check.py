@@ -1,7 +1,9 @@
 """Run the ordinary desktop image retained-corpus diagnostic under custody."""
 import argparse
 from contextlib import contextmanager
+from copy import deepcopy
 from dataclasses import asdict, dataclass
+import json
 import os
 from pathlib import Path
 import re
@@ -19,6 +21,7 @@ from derive_inventory import HEX, PINS, canonical, decode, digest, model_runs, o
 from held import Archive, custody, identity, read, recheck, sync_directory
 import probes
 import alias_capture
+import review_schema_v1 as schema
 
 
 LOG_LIMIT = 16 * 1024 * 1024
@@ -35,9 +38,41 @@ BOUND_FILES = (
     "tests/desktop_delivery/image/alias_evidence.py",
     *(str(path.relative_to(ROOT)) for path in (
         HERE / "check.py", HERE / "held.py", HERE / "inventory.py", HERE / "derive_inventory.py",
-        HERE / "probes.py", VECTOR, HERE / "main.odin", HERE / "wire.odin",
+        HERE / "probes.py", HERE / "alias_capture.py", HERE / "corpus_compare.py",
+        HERE / "review_schema_v1.py", VECTOR, HERE / "main.odin", HERE / "wire.odin",
         HERE / "compare.odin", HERE / "replay_test.odin",
     )),
+)
+
+# Qualified roster of the current odin/desktopimage package.
+IMAGE_TESTS = (
+    "desktopimage.image_command_output_complete_goldens",
+    "desktopimage.image_command_output_denial_help_and_presence",
+    "desktopimage.image_command_output_preserves_partial_recovery_and_missing_evidence",
+    "desktopimage.image_command_output_rejects_malformed_projections",
+    "desktopimage.image_command_output_completion_and_exit_precedence",
+    "desktopimage.image_command_output_bad_manifest_width_takes_usage_precedence",
+    "desktopimage.image_command_accepts_only_the_documented_forms",
+    "desktopimage.image_command_refuses_malformed_words_and_pins",
+    "desktopimage.image_command_denies_present_dry_run_and_requires_matching_completion",
+    "desktopimage.image_command_matches_grant_fields_and_signing_syntax",
+    "desktopimage.image_command_refuses_foreign_authority_and_fixture_namespace",
+    "desktopimage.image_command_produce_refuses_substituted_pins_and_signing",
+    "desktopimage.image_inventory_exact_paths_bytes_and_modes",
+    "desktopimage.image_inventory_exact_ticket_representation",
+    "desktopimage.image_manifest_canonical_release_and_attribute_layout",
+    "desktopimage.image_manifest_rejects_rehashed_wire_corruption",
+    "desktopimage.image_manifest_rejects_foreign_authority_and_evidence",
+    "desktopimage.image_manifest_binds_handoff_and_refuses_fixture_namespace",
+    "desktopimage.image_manifest_allocation_failure_returns_no_candidate",
+    "desktopimage.six_negative_controls_break_independent_claims",
+    "desktopimage.release_receipts",
+    "desktopimage.invalid_commands_are_disabled",
+    "desktopimage.disabled_completions_record_refusals",
+    "desktopimage.every_boundary_fences_failed_and_uncertain_invocations",
+    "desktopimage.source_and_keychain_disagreements_stop_before_later_effects",
+    "desktopimage.mount_recovery_and_move_quarantine",
+    "desktopimage.post_staple_bytes_and_review_remain_bound",
 )
 
 
@@ -46,6 +81,8 @@ class Plan:
     producers: tuple[dispatch.Producer, ...]
     commands: tuple[Command, ...]
     mutations: tuple[dispatch.Mutation, ...]
+    preflights: tuple[Command, ...] = ()
+    probe_modes: tuple[str, ...] = ()
 
 
 def formal_plan(plan: Inventory) -> tuple[dispatch.Producer, ...]:
@@ -59,32 +96,119 @@ def formal_plan(plan: Inventory) -> tuple[dispatch.Producer, ...]:
     )
 
 
-def check_plan(run: Path, plan: Plan):
-    frozen = expected_inventory()
-    _require(type(plan) is Plan and type(plan.commands) is tuple and type(plan.mutations) is tuple,
-             "expected an immutable owner plan")
-    _require(plan.producers == formal_plan(frozen), "wrong formal producer plan")
-    modes = check_modes.select(("none", "speed"))
-    _require(tuple(command.mode for command in plan.commands)
-             == tuple(mode for mode in modes for command in plan.commands if command.mode == mode),
-             "commands are outside the selected mode order")
-    replays = []
+def owner_plan(run: Path, plan: Inventory, modes: tuple[str, ...],
+               review: dict, mutations_root: Path) -> Plan:
+    """Expand independently validated build, roster and diagnostic records."""
+    _require(modes == check_modes.select(("none", "speed")), "wrong selected owner modes")
+    canonical_operand(run)
+    canonical_operand(mutations_root)
+    _require(not mutations_root.is_relative_to(ROOT) and not mutations_root.is_relative_to(run)
+             and not run.is_relative_to(mutations_root), "mutation storage overlaps owner evidence")
+    formal = formal_plan(plan)
+    builds, rosters, diagnostic = (review[name] for name in ("builds", "rosters", "diagnostic"))
+    schema.Pins().group(builds["toolchain"], "builds.toolchain", minimum=1)
+    compiler = path_value(builds["compiler"]["path"])
+    toolchain = pins({entry["path"]: entry["sha256"] for entry in builds["toolchain"]})
+    _require(compiler.name == "odin" and toolchain.get(compiler) == builds["compiler"]["sha256"]
+             and compiler in toolchain, "compiler missing from reviewed toolchain")
+    version = builds["compilerVersion"]
+    configured = tomllib.loads((ROOT / "mise.toml").read_text())["tools"]["odin"]
+    _require(version == configured and re.fullmatch(r"dev-[0-9]{4}-[0-9]{2}", version),
+             "compiler version differs from checkout pin")
+    _require(set(builds["byMode"]) == set(rosters["byMode"]) == set(modes),
+             "review must cover each selected mode")
+    probe_source = rosters["probeSource"]
+    _require(probe_source["path"] == str(HERE / "probes.py"), "wrong probe source")
+    read(HERE / "probes.py", expected=probe_source["sha256"], cap=LOG_LIMIT)
+    _, raw = read(HERE / "replay_test.odin", cap=LOG_LIMIT)
+    fixture = probes.fixture(raw.decode("utf-8"))
+    pinned_fixture = rosters["probeFixture"]
+    _, reviewed_fixture = read(path_value(pinned_fixture["path"]), expected=pinned_fixture["sha256"])
+    _require(fixture == reviewed_fixture, "wrong clean fixture pin")
+    schema.literals(rosters["controls"], ("name", "count", "exit", "site", "row", "field"),
+                    schema.CONTROLS, "rosters.controls")
+    schema.literals(rosters["guards"], ("effect", "observation", "afterFailure", "admit", "match", "claim"),
+                    schema.GUARDS, "rosters.guards")
+    refusals = diagnostic["refusal"]
+    _require(type(refusals) is dict and refusals.keys() == REFUSALS
+             and all(type(value) is str and value and not any(c in value for c in "\r\n\0")
+                     for value in refusals.values()), "missing reviewed exact native refusal diagnostics")
+    roster, mutations, preflights = [], [], []
     for mode in modes:
         directory = run / mode
+        binary = directory / "desktop-image-replay"
+        env = environment(directory)
+        preflights.append(Command(f"{mode}-version", (str(compiler), "version"), ROOT, env,
+                                  (Input(compiler, toolchain[compiler]),), 30, mode=mode))
+        reviewed_names = rosters["byMode"][mode]
+        for target, package, output in (
+            ("replay", HERE, binary),
+            ("desktopimageTests", ROOT / "odin/desktopimage", directory / "desktopimage-tests"),
+            ("replayTests", HERE, directory / "desktop-image-replay-tests"),
+        ):
+            closure = builds["byMode"][mode][target]["dependencies"]
+            graph = directory / ("dependencies.json" if target == "replay" else f"{target}-dependencies.json")
+            bindings = {}
+            for group in (toolchain, *(pins(closure[key]) for key in ("source_files", "load_files"))):
+                for path, sha in group.items():
+                    _require(bindings.setdefault(path, sha) == sha, f"conflicting build input pin: {path}")
+            linked = target == "replay"
+            flags = () if linked else ("-build-mode:test", "-define:ODIN_TEST_THREADS=1",
+                "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", dispatch.native_tests.STATE_LOG)
+            inputs = tuple(Input(path, sha) for path, sha in sorted(bindings.items()))
+            roster.append(Command(
+                f"{mode}-build-{target}", _build_argv(compiler, package, mode, output, graph, flags),
+                ROOT, env, inputs, 180, outputs=(output, graph), mode=mode))
+            if not linked:
+                key, expected = (("desktopimage", IMAGE_TESTS) if target == "desktopimageTests"
+                                 else ("replay", schema.REPLAY_TESTS))
+                names = tuple(reviewed_names[key])
+                _require(len(names) == len(expected) and set(names) == set(expected),
+                         f"wrong reviewed native roster: {mode}/{key}")
+                roster.append(Command(f"{mode}-test-{target}", (str(output),), ROOT, env,
+                                      (output,), 180, mode=mode, tests=names, unfiltered=True))
         for label in HELD:
             lane = LANES[label]
-            cases = tuple(entry.case for entry in getattr(frozen, lane))
-            replays.extend(commands(directory / "desktop-image-replay", directory / "snapshots" / lane,
-                                    label, cases, mode))
-        replays.extend(live_commands(run, frozen, mode))
-    observed = tuple(command for command in plan.commands if _corpus_command(command, modes))
-    _require(observed == tuple(replays), "wrong ordered replay plan")
+            cases = tuple(entry.case for entry in getattr(plan, lane))
+            roster.extend(commands(binary, directory / "snapshots" / lane, label, cases, mode))
+        roster.extend(live_commands(run, plan, mode))
+        source = mutations_root / mode / "fixture.itf.json"
+        phases, mutation = _mutation_plan(binary, source, fixture, mode)
+        roster.extend(phases)
+        mutations.append(mutation)
+    return Plan(formal, tuple(roster), tuple(mutations), tuple(preflights), modes)
+
+
+def _mutation_plan(binary, source, fixture, mode):
+    canonical_operand(source)
+    prefix = b'{"#meta":{"index":2},"op":"complete","reply":"refused","requested":{"#bigint":'
+    before, after = prefix + b'"1"}', prefix + b'"0"}'
+    _require(fixture.count(before) == 1, "mutation anchor is not unique")
+    first = json.dumps(str(source), ensure_ascii=False) + " row 2: divergence at requested"
+    phases = tuple(Command(
+        f"{mode}-fixture-{phase}", (str(binary), "4", str(source)), ROOT, environment(binary.parent),
+        (source,), 180, mode=mode, exit=status, select=re.escape(first) if status else ".*",
+        lines=(first if status else "Replayed 1 traces and 4 rows",),
+    ) for phase, status in (("baseline", 0), ("mutant", 1), ("restored", 0)))
+    return phases, dispatch.Mutation(f"{mode}-fixture", *((command.label,) for command in phases),
+                                     source=source, before=before, after=after)
+
+
+def check_plan(run: Path, plan: Plan, *, review, mutations_root):
+    modes = check_modes.select(("none", "speed"))
+    _require(type(plan) is Plan and all(type(group) is tuple for group in (
+        plan.producers, plan.commands, plan.mutations, plan.preflights, plan.probe_modes)),
+        "expected an immutable owner plan")
+    expected = owner_plan(run, expected_inventory(), modes, review, mutations_root)
+    _require(plan.producers == expected.producers, "wrong formal producer plan")
+    _require(plan.commands == expected.commands
+             and all(type(command.exit) is int and type(command.timeout) is int
+                     and type(command.unfiltered) is bool for command in plan.commands),
+             "wrong ordered owner command plan")
+    _require(plan.mutations == expected.mutations, "wrong ordered owner mutation plan")
+    _require(plan.preflights == expected.preflights and plan.probe_modes == expected.probe_modes,
+             "wrong ordered owner auxiliary plan")
     return modes
-
-
-def _corpus_command(command, modes):
-    prefixes = tuple(f"{mode}-{label}-" for mode in modes for label in (*HELD, *LIVE))
-    return bool(command.products) or command.label.startswith(prefixes)
 
 
 def prepare_mode(run: Path, mode: str, mutations_root: Path, fixture: bytes) -> Path:
@@ -109,23 +233,31 @@ def prepare_mode(run: Path, mode: str, mutations_root: Path, fixture: bytes) -> 
 class OrderedDispatch(dispatch.Dispatch):
     """Record calls in execution order alongside Dispatch's keyed receipts."""
 
-    def __init__(self, run: Path, *, revision: str, inputs, plan: Plan):
-        modes = check_plan(run, plan)
+    def __init__(self, run: Path, *, revision: str, inputs, plan: Plan, review, mutations_root):
+        modes = check_plan(run, plan, review=review, mutations_root=mutations_root)
         dispatch._directory(run)
         for mode in modes:
             dispatch._directory(run / mode)
+        self._bound, self._fixture = read_checkout(ROOT, revision)
+        self._preflights = {command.mode: command for command in plan.preflights}
+        if self._preflights:
+            dispatch._directory(mutations_root)
+        self._review = deepcopy(review)
         for mutation in plan.mutations:
             _require(mutation.source is not None and not mutation.source.is_relative_to(run),
                      f"mutation must use a private source outside the run: {mutation.label}")
             dispatch._directory(mutation.source.parent)
-            dispatch._read(mutation.source, private=True)
+            _, raw = dispatch._read(mutation.source, data=True, private=True, limit=MAX_BYTES)
+            if plan.preflights:
+                _require(raw == self._fixture, "mutation source differs from the clean fixture")
 
         self._order = [("producers", producer.label) for producer in plan.producers]
         labels = tuple(command.label for command in plan.commands)
         for label in labels:
             self._order.append(("commands", label))
         self._alias_mode = modes[0]
-        self._alias_record = None
+        self._auxiliary = {}
+        self._comparison_inputs = None
         self._mutation_starts = {}
         previous_end = 0
         for mutation in plan.mutations:
@@ -139,14 +271,27 @@ class OrderedDispatch(dispatch.Dispatch):
             self._mutation_starts[mutation.label] = phases[0]
             end = self._order.index(("commands", phases[-1]))
             self._order.insert(end + 1, ("mutations", mutation.label))
-        if any(_corpus_command(command, modes) for command in plan.commands):
-            first_replay = next(command.label for command in plan.commands
-                                if _corpus_command(command, modes)
-                                or command.argv[0] == str(run / command.mode / "desktop-image-replay"))
-            self._order.insert(self._order.index(("commands", first_replay)), ("aliases", "aliases"))
+        for mode in modes:
+            mode_commands = [command for command in plan.commands if command.mode == mode]
+            if mode in self._preflights:
+                index = self._order.index(("commands", mode_commands[0].label))
+                self._order.insert(index, ("version", mode))
+            corpus = [command for command in mode_commands
+                      if command.products or command.label.startswith(
+                          tuple(f"{mode}-{lane}-" for lane in HELD))]
+            if corpus:
+                binary = str(run / mode / "desktop-image-replay")
+                first = next(command.label for command in mode_commands if command.argv[0] == binary)
+                index = self._order.index(("commands", first))
+                boundary = ("aliases", "aliases") if mode == self._alias_mode else ("comparison", mode)
+                self._order.insert(index, boundary)
+            if mode in plan.probe_modes:
+                index = self._order.index(("commands", self._mutation_starts[f"{mode}-fixture"]))
+                self._order.insert(index, ("probes", mode))
 
+        shared = tuple(dict.fromkeys((*inputs, *(Input(mark.path, mark.sha256) for mark in self._bound))))
         super().__init__(run / "current", checkout=ROOT, owner="verify:desktop-image-replay",
-                         revision=revision, inputs=inputs, producers=plan.producers,
+                         revision=revision, inputs=shared, producers=plan.producers,
                          commands=plan.commands, mutations=plan.mutations)
         for label in LIVE:
             _require(self.product_dir(label) == run / "current" / "products" / LANES[label],
@@ -156,6 +301,7 @@ class OrderedDispatch(dispatch.Dispatch):
         self._entries = []
         self._failed = False
         self._binary_marks = {}
+        self._built_marks = {}
 
     def _expect(self, phase, label):
         ordinal = len(self._entries)
@@ -168,7 +314,7 @@ class OrderedDispatch(dispatch.Dispatch):
             self._expect(phase, label)
             yield
             ordinal = len(self._entries)
-            record = self._alias_record if phase == "aliases" else self._done[phase][label]
+            record = self._done[phase][label] if phase in self._done else self._auxiliary[phase, label]
             entry = {"ordinal": ordinal, "phase": phase, "record": record}
             descriptor = dispatch._write(self._journal / f"{ordinal}.json", dispatch._json(entry))
             self._entries.append(descriptor)
@@ -186,8 +332,11 @@ class OrderedDispatch(dispatch.Dispatch):
 
     def invoke(self, label):
         with self._record("commands", label):
+            command = self._commands[label]
+            if self._preflights:
+                self._recheck_consumer_binary(command)
             super().invoke(label)
-            self._check_invocation(self._commands[label], self._done["commands"][label])
+            self._check_invocation(command, self._done["commands"][label])
 
     def capture_aliases(self, *, archive, profile, raven, sources, historical, historical_root,
                         interpreter, script):
@@ -195,12 +344,79 @@ class OrderedDispatch(dispatch.Dispatch):
         with self._record("aliases", "aliases"):
             self._current()
             current = {label: self._done["producers"][label] for label in LIVE}
-            self._alias_record = alias_capture.capture(
+            record = alias_capture.capture(
                 self.directory.parent, self._alias_mode, archive, profile, revision=self.revision,
                 raven=raven, sources=sources, historical=historical, historical_root=historical_root,
                 interpreter=interpreter, script=script, current=current, foreground=foreground)
             self._current()
-        return self._alias_record.copy()
+            self._comparison_inputs = (archive, profile, raven, dict(sources))
+            self._auxiliary["aliases", "aliases"] = record
+        return record.copy()
+
+    def compare_mode(self, mode):
+        with self._record("comparison", mode):
+            self._current()
+            archive, profile, raven, sources = self._comparison_inputs
+            current = {label: self._done["producers"][label] for label in LIVE}
+            record = alias_capture.compare_mode(
+                self.directory.parent, mode, archive, profile, revision=self.revision,
+                raven=raven, sources=sources, current=current)
+            self._current()
+            self._auxiliary["comparison", mode] = record
+        return record.copy()
+
+    def preflight(self, mode):
+        with self._record("version", mode):
+            self._current()
+            command = self._preflights[mode]
+            before = [dispatch._resolved(item) for item in command.inputs]
+            folder = self.directory.parent / mode / "version"
+            outcome = foreground(command, folder, [])
+            verify_version(command, self._review["builds"]["compilerVersion"], outcome)
+            for entry in before:
+                dispatch._check_input(entry)
+            self._current()
+            self._auxiliary["version", mode] = {
+                "inputs": before, "outcome": foreground_outcome(folder, outcome),
+                "streams": [outcome[key] for key in ("stdout", "stderr")],
+            }
+
+    def probe_mode(self, mode):
+        with self._record("probes", mode):
+            self._current()
+            directory = self.directory.parent / mode
+            path = directory / "desktop-image-replay"
+            mark, _ = read(path, cap=256 * 1024 * 1024)
+            self._check_built_executable(path, mark.sha256)
+            records = []
+            run_probes(self._fixture, ROOT, mark, mode, directory, self._review["diagnostic"]["refusal"], records)
+            cases = probes.probes(self._fixture)
+            _require(len(records) == len(cases) == 21, "incomplete auxiliary probe set")
+            self._current()
+            evidence = []
+            for record, probe in zip(records, cases, strict=True):
+                label = f"{mode}-probe-{probe.name}"
+                path = directory / "probes" / f"{probe.name}.itf.json"
+                _require(record["command"]["label"] == label, "wrong auxiliary probe order")
+                fixture, _ = read(path, expected=digest(probe.raw), private=True)
+                evidence.append({
+                    "outcome": foreground_outcome(directory / "logs" / label, record),
+                    "streams": [record[key] for key in ("stdout", "stderr")],
+                    "fixture": {"path": str(path), "sha256": fixture.sha256, "length": fixture.identity[6]},
+                })
+            self._auxiliary["probes", mode] = evidence
+
+    def _recheck_consumer_binary(self, command):
+        path = Path(command.argv[0])
+        if command.tests or path == self.directory.parent / command.mode / "desktop-image-replay":
+            _require(path in self._built_marks, f"missing build for executable: {path}")
+            mark = self._built_marks[path]
+            _require(identity(path.lstat()) == mark.identity, f"built executable identity changed: {path}")
+
+    def _check_built_executable(self, path, sha):
+        mark = self._built_marks[path]
+        _require(mark.sha256 == sha and identity(path.lstat()) == mark.identity,
+                 f"executable differs from its mode build: {path}")
 
     def _check_invocation(self, command, record):
         expected = {"label": command.label, "argv": command.argv, "cwd": str(command.cwd),
@@ -224,8 +440,23 @@ class OrderedDispatch(dispatch.Dispatch):
                  f"invocation products differ from plan: {command.label}")
         _require([entry["path"] for entry in record["outputs"]] == list(map(str, command.outputs)),
                  f"invocation outputs differ from plan: {command.label}")
-        binary = self.directory.parent / command.mode / "desktop-image-replay"
+        mode = command.mode
+        if command.label.startswith(f"{mode}-build-"):
+            target = command.label.removeprefix(f"{mode}-build-")
+            reviewed = self._review["builds"]["byMode"][mode][target]["dependencies"]
+            binary_output, graph = record["outputs"]
+            _require(graph["length"] <= LOG_LIMIT, "oversized compiler dependency report")
+            verify_dependencies(dispatch._intact(graph, data=True), reviewed)
+            path = command.outputs[0]
+            _require(os.access(path, os.X_OK), "missing executable build output")
+            mark, _ = read(path, expected=binary_output["sha256"], cap=256 * 1024 * 1024)
+            self._built_marks[path] = mark
+        elif command.tests:
+            self._check_built_executable(Path(command.argv[0]), executable["file"]["sha256"])
+        binary = self.directory.parent / mode / "desktop-image-replay"
         if command.argv[0] == str(binary):
+            if self._preflights:
+                self._check_built_executable(binary, executable["file"]["sha256"])
             _require(executable["operand"] == executable["file"]["path"] == str(binary)
                      and executable == self._binary_marks.setdefault(command.mode, executable),
                      f"wrong mode executable: {command.label}")
@@ -240,9 +471,17 @@ class OrderedDispatch(dispatch.Dispatch):
         try:
             _require(label in self._mutation_starts, f"unknown mutation: {label}")
             self._expect("commands", self._mutation_starts[label])
+            mutation = self._mutations[label]
+            if self._preflights:
+                read(mutation.source, expected=digest(self._fixture), private=True)
             super().mutate(label)
             with self._record("mutations", label):
-                pass
+                if self._preflights:
+                    result = self._done["mutations"][label]
+                    changed = self._fixture.replace(mutation.before, mutation.after, 1)
+                    _require(result["source"]["sha256"] == digest(self._fixture)
+                             and result["changed"]["sha256"] == digest(changed),
+                             "mutation digests differ from the approved one-byte edit")
         except BaseException:
             self._failed = True
             raise
@@ -260,9 +499,20 @@ class OrderedDispatch(dispatch.Dispatch):
                      f"wrong manifest order: {phase}")
             records[phase] = dict(zip(planned, manifest[phase], strict=True))
         for i, ((phase, label), descriptor) in enumerate(zip(self._order, self._entries, strict=True)):
-            record = self._alias_record if phase == "aliases" else records[phase][label]
+            record = records[phase][label] if phase in records else self._auxiliary[phase, label]
             if phase == "aliases":
                 alias_capture.revalidate(record)
+            elif phase == "comparison":
+                dispatch._intact(record, private=True)
+            elif phase == "version":
+                for item in record["inputs"]:
+                    dispatch._check_input(item)
+                for item in (record["outcome"], *record["streams"]):
+                    dispatch._intact(item, private=True)
+            elif phase == "probes":
+                for item in record:
+                    for entry in (item["fixture"], item["outcome"], *item["streams"]):
+                        dispatch._intact(entry, private=True)
             expected = {"ordinal": i, "phase": phase, "record": record}
             _require(dispatch._intact(descriptor, private=True, data=True) == dispatch._json(expected),
                      f"journal differs from manifest at {i}: {label}")
@@ -271,6 +521,8 @@ class OrderedDispatch(dispatch.Dispatch):
         _require(not self._failed and len(self._entries) == len(self._order), "incomplete ordered dispatch")
         planned = {phase: [label for kind, label in self._order if kind == phase] for phase in self._done}
         self._check_journal({"plan": planned, **{phase: list(done.values()) for phase, done in self._done.items()}})
+        for mark in (*self._bound, *self._built_marks.values()):
+            recheck(mark)
         manifest = super().finish()
         self._check_journal(dispatch._decode(dispatch._intact(manifest, private=True, data=True)))
         return manifest
@@ -413,6 +665,13 @@ def log_record(path):
     return dispatch._describe(path, private=True, empty=True)
 
 
+def foreground_outcome(folder, record):
+    descriptor = log_record(folder / "outcome.json")
+    _require(dispatch._intact(descriptor, private=True, data=True) == dispatch._json(evidence_value(record)),
+             f"foreground outcome differs from the completed child: {folder}")
+    return descriptor
+
+
 def foreground(command, folder, records):
     """Log separate complete streams and reap the group leader before returning."""
     dispatch._mkdir(folder)
@@ -472,6 +731,31 @@ def stream(record, name):
     return dispatch._intact(entry, private=True, data=True)
 
 
+def verify_version(command, compiler_version, output):
+    invoked = os.fsencode(command.argv[0])
+    expected = (re.escape(invoked) + rb" version " + compiler_version.encode()
+                + rb"(?:[: ][^\r\n\0]*|-nightly(?::[0-9a-f]{7,40})?)?\n")
+    _require(invoked.startswith(b"/") and invoked.endswith(b"/odin")
+             and re.fullmatch(expected, stream(output, "stdout")) and not stream(output, "stderr"),
+             "compiler version differs from checkout pin")
+
+
+def _build_argv(compiler, package, mode, executable, dependencies, flags=()):
+    return (str(compiler), "build", str(package), f"-o:{mode}", "-vet", "-vet-nil-deref",
+            "-vet-uninitialized", "-vet-atomic-access", *flags, f"-out:{executable}",
+            "-export-dependencies:json", f"-export-dependencies-file:{dependencies}")
+
+
+def verify_dependencies(raw, closure):
+    actual = decode(raw)
+    _require(type(actual) is dict and actual.keys() == closure.keys(), "unexpected Odin dependency categories")
+    for key, names in actual.items():
+        _require(type(names) is list, f"invalid compiled dependency list: {key}")
+        paths = [path_value(value) for value in names]
+        _require(len(paths) == len(set(paths)) and set(paths) == {Path(value) for value in closure[key]},
+                 f"compiled dependency closure differs from review: {key}")
+
+
 def build(checkout, directory, mode, compiler, compiler_version, tools, closure, report):
     executable = directory / "desktop-image-replay"
     dependencies = directory / "dependencies.json"
@@ -489,28 +773,13 @@ def build(checkout, directory, mode, compiler, compiler_version, tools, closure,
     report["buildInputs"] = list(before.values())
     version = Command(f"{mode}-version", (str(compiler), "version"), checkout, env, (), 30, mode=mode)
     output = foreground(version, directory / "version", records)
-    invoked = os.fsencode(version.argv[0])
-    expected = (re.escape(invoked) + rb" version " + compiler_version.encode()
-                + rb"(?:[: ][^\r\n\0]*|-nightly(?::[0-9a-f]{7,40})?)?\n")
-    _require(invoked.startswith(b"/") and invoked.endswith(b"/odin")
-             and re.fullmatch(expected, stream(output, "stdout")) and not stream(output, "stderr"),
-             "compiler version differs from checkout pin")
+    verify_version(version, compiler_version, output)
 
-    command = Command(
-        f"{mode}-build", (str(compiler), "build", str(HERE), f"-o:{mode}", "-vet", "-vet-nil-deref",
-                          "-vet-uninitialized", "-vet-atomic-access", f"-out:{executable}",
-                          "-export-dependencies:json", f"-export-dependencies-file:{dependencies}"),
-        checkout, env, (), 180, outputs=(executable, dependencies), mode=mode,
-    )
+    command = Command(f"{mode}-build", _build_argv(compiler, HERE, mode, executable, dependencies),
+                      checkout, env, (), 180, outputs=(executable, dependencies), mode=mode)
     foreground(command, directory / "build", records)
     graph, raw = read(dependencies, cap=LOG_LIMIT)
-    actual = decode(raw)
-    _require(type(actual) is dict and actual.keys() == closure.keys(), "unexpected Odin dependency categories")
-    for key, names in actual.items():
-        _require(type(names) is list, f"invalid compiled dependency list: {key}")
-        paths = [path_value(value) for value in names]
-        _require(len(paths) == len(set(paths)) and set(paths) == closure[key].keys(),
-                 f"compiled dependency closure differs from review: {key}")
+    verify_dependencies(raw, closure)
     _require(file_marks(bindings) == before, "build inputs drifted")
     binary, _ = read(executable, cap=256 * 1024 * 1024)
     _require(os.access(executable, os.X_OK), "missing executable replay binary")

@@ -303,18 +303,38 @@ class OwnerPlanTest(ScratchTest):
     def setUp(self):
         super().setUp()
         self.plan = expected_inventory()
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.mutations = Path(scratch.name).resolve()
+        self.fixture = probes.fixture((HERE / "replay_test.odin").read_text())
+        fixture = self.mutations / "reviewed-fixture"
+        fixture.write_bytes(self.fixture)
+        compiler = {"path": str(self.mutations / "odin"), "sha256": "a" * 64}
+        self.review = {
+            "builds": {"compiler": compiler, "toolchain": [compiler], "compilerVersion": "dev-2026-12"},
+            "rosters": {
+                "probeSource": {"path": str(HERE / "probes.py"), "sha256": digest((HERE / "probes.py").read_bytes())},
+                "probeFixture": {"path": str(fixture), "sha256": digest(self.fixture)},
+                "guards": [dict(zip(("effect", "observation", "afterFailure", "admit", "match", "claim"), row))
+                           for row in check.schema.GUARDS],
+                "controls": [dict(zip(("name", "count", "exit", "site", "row", "field"), row))
+                             for row in check.schema.CONTROLS],
+            },
+            "diagnostic": {"refusal": {site: site for site in check.REFUSALS}},
+        }
 
     def owner_plan(self, modes=("none",), run=None):
         run = self.root if run is None else run
-        roster = []
-        for mode in modes:
-            binary = run / mode / "desktop-image-replay"
-            for stream in ("directed", "random"):
-                entries = getattr(self.plan, stream)
-                roster.extend(commands(binary, binary.parent / "snapshots" / stream,
-                                       f"held-{stream}", tuple(entry.case for entry in entries), mode))
-            roster.extend(check.live_commands(run, self.plan, mode))
-        return check.Plan(check.formal_plan(self.plan), tuple(roster), ())
+        self.review["builds"]["byMode"] = {
+            mode: {target: {"dependencies": {"source_files": {}, "load_files": {}}}
+                   for target in check.schema.BUILD_TARGETS} for mode in modes}
+        self.review["rosters"]["byMode"] = {
+            mode: {"desktopimage": list(check.IMAGE_TESTS), "replay": list(check.schema.REPLAY_TESTS)}
+            for mode in modes}
+        return check.owner_plan(run, self.plan, modes, self.review, self.mutations)
+
+    def check_plan(self, plan):
+        return check.check_plan(self.root, plan, review=self.review, mutations_root=self.mutations)
 
     def test_exact_formal_argv_and_labels(self):
         planned = check.formal_plan(self.plan)
@@ -337,9 +357,10 @@ class OwnerPlanTest(ScratchTest):
     def test_live_paths_and_environments_in_both_modes(self):
         with patch.dict(os.environ, ODIN_CHECK_RELEASE="1"):
             plan = self.owner_plan(("none", "speed"))
-            self.assertEqual(check.check_plan(self.root, plan), ("none", "speed"))
-        for i, mode in enumerate(("none", "speed")):
-            held, live = (plan.commands[start:start + 1107] for start in (2214 * i, 2214 * i + 1107))
+            self.assertEqual(self.check_plan(plan), ("none", "speed"))
+        for mode in ("none", "speed"):
+            held, live = (tuple(command for command in plan.commands if command.label.startswith(
+                (f"{mode}-{prefix}-directed-", f"{mode}-{prefix}-random-"))) for prefix in ("held", "image"))
             self.assertEqual(sum(int(command.argv[1]) for command in live), 84620)
             self.assertEqual(len(live), 1107)
             for previous, command, entry in zip(held, live, (*self.plan.directed, *self.plan.random), strict=True):
@@ -363,15 +384,15 @@ class OwnerPlanTest(ScratchTest):
                 roster[:-1] + (replace(roster[-1], argv=(*roster[-1].argv[:2], roster[-2].argv[-1])),),
             ):
                 with self.assertRaises(Rejected):
-                    check.check_plan(self.root, replace(plan, commands=selected))
+                    self.check_plan(replace(plan, commands=selected))
             for first in (replace(plan.producers[0], label="other"),
                           replace(plan.producers[0], argv=("check", MODEL))):
                 with self.assertRaisesRegex(Rejected, "wrong formal producer plan"):
-                    check.check_plan(self.root, replace(plan, producers=(first, *plan.producers[1:])))
+                    self.check_plan(replace(plan, producers=(first, *plan.producers[1:])))
             with self.assertRaises(Rejected):
                 check.live_commands(self.root, self.plan, "speed")
         with patch.dict(os.environ, ODIN_CHECK_RELEASE="1"), self.assertRaises(Rejected):
-            check.check_plan(self.root, plan)
+            self.check_plan(plan)
 
     def test_live_rejects_changed_inventory_relative_and_aliased_roots(self):
         for bad in (replace(self.plan, random=self.plan.random[:-1]),
@@ -398,47 +419,139 @@ class OwnerPlanTest(ScratchTest):
                 mkdir.assert_not_called()
                 replay.assert_not_called()
 
-    def test_direct_dispatch_requires_prepared_mode_and_private_fixture(self):
-        with tempfile.TemporaryDirectory(dir=self.root.parent) as scratch:
-            mutations = Path(scratch).resolve()
-            with patch.dict(os.environ, ODIN_CHECK_RELEASE=""):
-                plan = self.owner_plan()
-                source = mutations / "none/fixture.itf.json"
-                phases = tuple(check.Command(f"mutation-{i}", ("/fake/replay", "4", str(source)), ROOT,
-                                             (), (source,), 180, exit=status, select=".*", lines=("fake",))
-                               for i, status in enumerate((0, 1, 0)))
-                labels = [(command.label,) for command in phases]
-                mutation = check.dispatch.Mutation("fixture", *labels, source=source, before=b"1", after=b"0")
-                plan = replace(plan, commands=plan.commands + phases, mutations=(mutation,))
-
-                def construct():
-                    return check.OrderedDispatch(self.root, revision="synthetic", inputs=(VECTOR,), plan=plan)
-
-                with self.assertRaises((OSError, Rejected)):
-                    construct()
-                self.assertFalse((self.root / "current").exists())
-                self.assertEqual(check.prepare_mode(self.root, "none", mutations, b"1"), source)
-                source.chmod(0o644)
+    def test_entire_plan_has_builds_rosters_probes_and_one_byte_mutation_per_mode(self):
+        with patch.dict(os.environ, ODIN_CHECK_RELEASE="1"):
+            plan = self.owner_plan(("none", "speed"))
+            self.assertEqual(plan.probe_modes, ("none", "speed"))
+            self.assertEqual(tuple(command.mode for command in plan.preflights), plan.probe_modes)
+            for mode, mutation in zip(plan.probe_modes, plan.mutations, strict=True):
+                commands = [command for command in plan.commands if command.mode == mode]
+                self.assertEqual([command.label for command in commands[:5]],
+                                 [f"{mode}-{step}" for step in ("build-replay", "build-desktopimageTests",
+                                    "test-desktopimageTests", "build-replayTests", "test-replayTests")])
+                for build in (commands[0], commands[1], commands[3]):
+                    self.assertIn(f"-o:{mode}", build.argv)
+                    self.assertIn("-export-dependencies:json", build.argv)
+                    self.assertEqual(len(build.outputs), 2)
+                for build, native, names in ((commands[1], commands[2], check.IMAGE_TESTS),
+                                             (commands[3], commands[4], check.schema.REPLAY_TESTS)):
+                    self.assertIn("-build-mode:test", build.argv)
+                    self.assertIn("-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", build.argv)
+                    self.assertTrue(native.unfiltered)
+                    self.assertEqual(native.argv, (str(build.outputs[0]),))
+                    self.assertEqual(native.tests, names)
+                phases = commands[-3:]
+                self.assertEqual([command.exit for command in phases], [0, 1, 0])
+                self.assertTrue(all(command.inputs == (mutation.source,) and command.argv[1] == "4"
+                                    and command.argv == phases[0].argv and not command.products for command in phases))
+                edit = self.fixture.replace(mutation.before, mutation.after, 1)
+                before, after = json.loads(self.fixture), json.loads(edit)
+                before["states"][2]["requested"]["#bigint"] = "0"
+                self.assertEqual(before, after)
+                self.assertEqual(sum(a != b for a, b in zip(self.fixture, edit, strict=True)), 1)
+            for label in ("none-build-replay", "none-test-desktopimageTests", "speed-test-replayTests",
+                          "speed-fixture-restored"):
+                with self.subTest(omitted=label), self.assertRaisesRegex(Rejected, "ordered owner command"):
+                    self.check_plan(replace(plan, commands=tuple(c for c in plan.commands if c.label != label)))
+            for bad in (replace(plan, commands=plan.commands + plan.commands[:1]),
+                        replace(plan, commands=(*plan.commands[1:6], plan.commands[0], *plan.commands[6:])),
+                        replace(plan, mutations=plan.mutations[:1]), replace(plan, probe_modes=("none",)),
+                        replace(plan, preflights=plan.preflights[:1])):
                 with self.assertRaises(Rejected):
-                    construct()
-                self.assertFalse((self.root / "current").exists())
-                source.chmod(0o600)
-                owner = construct()
-                self.assertEqual(owner.product_dir("image-directed"), self.root / "current/products/directed")
-                self.assertEqual(owner.product_dir("image-random"), self.root / "current/products/random")
+                    self.check_plan(bad)
+
+    def test_shortened_or_substituted_native_roster_refuses(self):
+        with patch.dict(os.environ, ODIN_CHECK_RELEASE=""):
+            self.owner_plan()
+            roster = self.review["rosters"]["byMode"]["none"]["desktopimage"]
+            for names in (roster[:-1], [*roster[:-1], "desktopimage.wrong"]):
+                self.review["rosters"]["byMode"]["none"]["desktopimage"] = names
+                with self.assertRaisesRegex(Rejected, "wrong reviewed native roster"):
+                    check.owner_plan(self.root, self.plan, ("none",), self.review, self.mutations)
+
+    def test_duplicate_mutation_anchor_refuses(self):
+        source = self.mutations / "none/fixture.itf.json"
+        binary = self.root / "none/desktop-image-replay"
+        with self.assertRaisesRegex(Rejected, "anchor is not unique"):
+            check._mutation_plan(binary, source, self.fixture + self.fixture, "none")
+
+    def test_direct_dispatch_requires_prepared_mode_and_private_fixture(self):
+        with (patch.dict(os.environ, ODIN_CHECK_RELEASE=""),
+              patch.object(check, "read_checkout", return_value=((), self.fixture))):
+            plan = self.owner_plan()
+            source = self.mutations / "none/fixture.itf.json"
+
+            def construct():
+                return check.OrderedDispatch(self.root, revision="synthetic", inputs=(VECTOR,), plan=plan,
+                                             review=self.review, mutations_root=self.mutations)
+
+            with self.assertRaises((OSError, Rejected)):
+                construct()
+            self.assertFalse((self.root / "current").exists())
+            self.assertEqual(check.prepare_mode(self.root, "none", self.mutations, self.fixture), source)
+            source.chmod(0o644)
+            with self.assertRaises(Rejected):
+                construct()
+            self.assertFalse((self.root / "current").exists())
+            source.chmod(0o600)
+            source.write_bytes(b"wrong clean bytes")
+            with self.assertRaisesRegex(Rejected, "differs from the clean fixture"):
+                construct()
+            source.write_bytes(self.fixture)
+            owner = construct()
+            self.assertEqual(owner.product_dir("image-directed"), self.root / "current/products/directed")
+            self.assertEqual(owner.product_dir("image-random"), self.root / "current/products/random")
+            order = owner._order
+            self.assertLess(order.index(("version", "none")), order.index(("commands", "none-build-replay")))
+            self.assertLess(order.index(("aliases", "aliases")), order.index(("commands", "none-held-directed-0")))
+            self.assertLess(order.index(("commands", "none-image-random-999")), order.index(("probes", "none")))
+            self.assertEqual(order[order.index(("probes", "none")) + 1], ("commands", "none-fixture-baseline"))
+
+    def test_bound_imports_are_revision_checked_and_passed_as_pinned_dispatch_inputs(self):
+        imports = [HERE / name for name in ("alias_capture.py", "corpus_compare.py", "review_schema_v1.py")]
+        files = tuple(str(path.relative_to(ROOT)) for path in (*imports, HERE / "replay_test.odin"))
+        self.assertTrue(set(files) <= set(check.BOUND_FILES))
+        revision = "1" * 40
+
+        def git_show(checkout, action, spec):
+            self.assertEqual((checkout, action), (ROOT, "show"))
+            commit, path = spec.split(":", 1)
+            self.assertEqual(commit, revision)
+            return (ROOT / path).read_bytes()
+
+        with (patch.dict(os.environ, ODIN_CHECK_RELEASE=""), patch.object(check, "BOUND_FILES", files),
+              patch.object(check, "git", side_effect=git_show)):
+            plan = self.owner_plan()
+            check.prepare_mode(self.root, "none", self.mutations, self.fixture)
+            owner = check.OrderedDispatch(self.root, revision=revision, inputs=(VECTOR,), plan=plan,
+                                          review=self.review, mutations_root=self.mutations)
+            actual = {item["operand"]: item for item in owner._inputs}
+            for path in imports:
+                self.assertIs(actual[str(path)]["pinned"], True)
+                self.assertEqual(actual[str(path)]["file"]["sha256"], digest(path.read_bytes()))
+            with (patch.object(check, "git", side_effect=lambda root, action, spec:
+                              b"changed" if spec.endswith("corpus_compare.py") else git_show(root, action, spec)),
+                  self.assertRaisesRegex(Rejected, "checked source drift")):
+                check.read_checkout(ROOT, revision)
 
     def test_journal_rejects_skips_repeats_and_crossed_operations(self):
         def fake_produce(owner, label):
             owner._done["producers"][label] = {"label": label, "argv": list(owner._producers[label].argv)}
 
-        with patch.dict(os.environ, ODIN_CHECK_RELEASE=""), patch.object(check.dispatch.Dispatch, "produce", fake_produce):
-            for wrong in (("produce", "image-check"), ("produce", "image-random"),
-                          ("invoke", "none-held-directed-0"), ("mutate", "fixture")):
+        with (patch.dict(os.environ, ODIN_CHECK_RELEASE=""),
+              patch.object(check, "read_checkout", return_value=((), self.fixture)),
+              patch.object(check.dispatch.Dispatch, "produce", fake_produce)):
+            storage = self.mutations
+            for i, wrong in enumerate((("produce", "image-check"), ("produce", "image-random"),
+                          ("invoke", "none-held-directed-0"), ("mutate", "fixture"))):
                 run = self.root / wrong[1]
                 check.dispatch._mkdir(run)
+                self.mutations = storage / f"case-{i}"
+                check.dispatch._mkdir(self.mutations)
                 plan = self.owner_plan(run=run)
-                check.dispatch._mkdir(run / "none")
-                owner = check.OrderedDispatch(run, revision="synthetic", inputs=(VECTOR,), plan=plan)
+                check.prepare_mode(run, "none", self.mutations, self.fixture)
+                owner = check.OrderedDispatch(run, revision="synthetic", inputs=(VECTOR,), plan=plan,
+                                              review=self.review, mutations_root=self.mutations)
                 owner.produce("image-check")
                 self.assertTrue((run / "current/journal/0.json").exists())
                 with self.assertRaises(Rejected):
@@ -493,13 +606,15 @@ class OwnerPlanTest(ScratchTest):
             plan = check.Plan(check.formal_plan(self.plan)[:1], phases, (mutation,))
             # Exercise real Dispatch invoke, mutate and finish with fake producer and process boundaries.
             with (patch.object(check, "check_plan", return_value=("none",)),
+                  patch.object(check, "read_checkout", return_value=((), b"1")),
                   patch.object(dispatch.Dispatch, "_plan_products"),
                   patch.object(dispatch.Dispatch, "product_dir", side_effect=lambda label:
                                run / "current/products" / check.LANES[label]),
                   patch.object(dispatch.Dispatch, "produce", fake_produce),
                   patch.object(dispatch, "_record_check", fake_record_check),
                   patch.object(dispatch, "_foreground", fake_foreground)):
-                owner = check.OrderedDispatch(run, revision="synthetic", inputs=(VECTOR,), plan=plan)
+                owner = check.OrderedDispatch(run, revision="synthetic", inputs=(VECTOR,), plan=plan,
+                                              review={}, mutations_root=mutations)
                 owner.produce("image-check")
                 owner.mutate("fixture")
                 result = owner.finish()
