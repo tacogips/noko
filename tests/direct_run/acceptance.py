@@ -916,28 +916,57 @@ def explicit_reply(value, number):
     return b'{"output":' + encoded + b',"rootOutput":' + encoded + suffix.encode()
 
 
-def static_result(value):
-    return workflow("public", [literal("seed", {"param": "p"}), ASK, literal("final", value)],
+def static_result(value, *, ident="public", **extra):
+    return workflow(ident, [literal("seed", {"param": "p"}), ASK, literal("final", value)],
                     [step("a", "seed"), ASK_STEP, step("z", "final")], [local("a", "q"), local("q", "z")],
-                    parameters=[{"name": "p", "type": "text"}])
+                    parameters=[{"name": "p", "type": "text"}], **extra)
+
+
+def unrequired_dependency_refusals(fx, variable, permissions):
+    def private_files():
+        return {path.relative_to(fx.job): (path.lstat().st_mode, path.read_bytes() if path.is_file() else None)
+                for root in ("home", "config", "store") for path in (fx.job / root).rglob("*")}
+
+    before = named_state(fx)
+    files = private_files()
+    starts = fx.starts()
+    inputs = [variable, *permissions]
+    for argv in (["run", "public", *inputs], ["run", "--output=json", "public", *inputs],
+                 ["workflow", "run", "--output=json", *inputs, "public"]):
+        result = fx.process([*argv, *fx.grant(model=True)])
+        assert (result.returncode, result.stdout, result.stderr) == (1, b"", b"Unauthorized\n"), result
+        assert fx.starts() == starts, ("unrequired dependencies launched an agent", argv)
+        assert private_files() == files, ("unrequired dependencies changed private files", argv)
+        assert named_state(fx) == before, ("unrequired dependencies changed state", argv)
 
 
 def named_inputs(fx):
     secret = "SENTINEL-variable"
     fx.publish("public", static_result("public end"), "--param", "p=" + secret)
     fx.write("project", "vars.json", json.dumps({"p": secret}).encode())
+    variable = "--var=p=" + secret
+    dependencies = ["plain", "two"]
+    permissions = ["--allow-dependency=" + ident for ident in dependencies]
+    unrequired_dependency_refusals(fx, variable, permissions)
     start_count = len(fx.starts())
-    for number, variables in enumerate((
-            ["--variables", json.dumps({"p": secret})], ["--variables", "@vars.json"],
-            ["--variables-file", "vars.json"],
-            ["--variables", '{"p":"unused"}', "--variables-file", "vars.json"],
-            ["--var", "p=unused", "--var", "p=" + secret],
-            ["--var=p=" + secret, "--allow-dependency=plain", "--allow-dependency=two"]), start=2):
-        argv = (["workflow", "run", "--output=json", *variables, "public"] if number % 2
-                else ["run", "public", *variables, "--output", "json"])
+    import_permissions = [arg for ident in dependencies for arg in ("--allow-dependency", ident)]
+    fx.publish("public-required", static_result("public end", ident="public-required", requires=dependencies),
+               "--param", "p=" + secret, *import_permissions)
+    assert len(fx.starts()) == start_count, fx.starts()
+
+    cases = [("public", options) for options in (
+        ["--variables", json.dumps({"p": secret})], ["--variables", "@vars.json"],
+        ["--variables-file", "vars.json"],
+        ["--variables", '{"p":"unused"}', "--variables-file", "vars.json"],
+        ["--var", "p=unused", "--var", "p=" + secret], [variable],
+    )]
+    cases.append(("public-required", [variable, *permissions]))
+    for number, (ident, options) in enumerate(cases, start=2):
+        argv = (["workflow", "run", "--output=json", *options, ident] if number % 2
+                else ["run", ident, *options, "--output", "json"])
         result = fx.process([*argv, *fx.grant(model=True)])
         assert (result.returncode, result.stdout) == (0, explicit_reply("public end", number)), result
-        err = (f"noko: run {number}: starting public version 1\n"
+        err = (f"noko: run {number}: starting {ident} version 1\n"
                f"noko: see it again with: noko session show {number}\n"
                f"noko: run {number} uses model {MODEL}; resume it with the same grant and --model\n").encode()
         assert result.stderr == err, result
@@ -949,7 +978,7 @@ def named_inputs(fx):
         store = fx.job / "home/.noko/nokoapp/runs" / str(number)
         shown = fx.process(["session", "show", str(number), "--output", "json"])
         assert shown.returncode == 0 and json.loads(shown.stdout) == {
-            "sessionId": str(number), "workflowId": "public", "version": "1", "status": "completed", "store": str(store),
+            "sessionId": str(number), "workflowId": ident, "version": "1", "status": "completed", "store": str(store),
         }, shown
         status = fx.process(["workflow", "status", "--store", str(store), "--run-id", str(number)])
         assert status.returncode == 1 and status.stdout == b"" and b"invalid_input" in status.stderr, status
