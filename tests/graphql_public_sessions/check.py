@@ -46,7 +46,8 @@ TESTS = {
     PKG: ("publicsessions", None, [
         "lifecycle_follows_cause_revision_and_wait", "filters_accept_only_the_legacy_spellings",
         "selection_filters_orders_and_cuts", "trail_tracks_replacement_wait_and_terminal_attempts",
-        "root_resolution_refuses_cycles_gaps_and_depth", "rollup_orders_children_and_cuts_cycles_and_caps"]),
+        "root_resolution_refuses_cycles_gaps_and_depth", "rollup_orders_children_and_cuts_cycles_and_caps",
+        "rollup_limit_1000_and_1001"]),
     "odin/runhost": ("runhost", "session_public_", [
         "session_public_read_projects_confirmed_runs", "session_public_list_observes_created_and_running_runs",
         "session_public_list_filters_and_tree_of_a_root_run"]),

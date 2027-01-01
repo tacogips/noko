@@ -161,3 +161,39 @@ rollup_orders_children_and_cuts_cycles_and_caps :: proc(t: ^testing.T) {
 	testing.expect(t, walked.count == ROLLUP_MAX_DEPTH + 1 && walked.truncated)
 	testing.expect(t, deep[ROLLUP_MAX_DEPTH].truncated_children)
 }
+
+@(test)
+rollup_limit_1000_and_1001 :: proc(t: ^testing.T) {
+	limit :: 1000
+	for fixture in ([]struct {
+		last_id: u64,
+		duplicates: bool,
+		truncated: bool,
+	}{
+		{last_id = 1000},
+		{last_id = 1001, truncated = true},
+		{last_id = 1000, duplicates = true},
+	}) {
+		nodes: [1001]Child
+		child_count := int(fixture.last_id) - 1
+		// Keep boot and start_ms tied so sorting has to break ties by ID.
+		for i in 0 ..< child_count {
+			nodes[i] = {id = fixture.last_id - u64(i), parent = 1}
+		}
+		if fixture.duplicates {
+			// After sorting, one duplicate is seen before capacity and one at capacity.
+			nodes[child_count] = {id = fixture.last_id, parent = 1}
+			nodes[child_count + 1] = {id = 500, parent = 1}
+			child_count += 2
+		}
+
+		out: [limit]Entry
+		result, ok := rollup(nodes[:child_count], 1, limit, out[:])
+		testing.expect(t, ok)
+		testing.expect_value(t, result, Rollup{count = limit, truncated = fixture.truncated})
+		testing.expect_value(t, out[0], Entry{id = 1, above = -1, truncated_children = fixture.truncated})
+		for i in 1 ..< len(out) {
+			testing.expect_value(t, out[i], Entry{id = u64(i + 1), above = 0, depth = 1})
+		}
+	}
+}
