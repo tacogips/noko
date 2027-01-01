@@ -162,7 +162,7 @@ prepared toolchain and default check mode. Run the shared check once per
 changed input and the corresponding external test independently.
 
 ```sh
-odin check odin/localweb -no-entry-point -o:none -vet-nil-deref -vet-uninitialized -vet-atomic-access
+odin check odin/localweb -no-entry-point -vet-nil-deref -vet-uninitialized -vet-atomic-access
 odin test tests/browser_account/line -collection:noko=odin -debug -o:none -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$D/line"
 odin test tests/browser_account/fields -collection:noko=odin -debug -o:none -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$D/fields"
 ```
