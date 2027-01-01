@@ -105,6 +105,7 @@ Named_Inspection :: struct {
 	home, token: string,
 	tail: []string,
 	authorized, explicit, reply_ok: bool,
+	needs_agent: bool,
 	decision: Named_Check,
 }
 
@@ -113,8 +114,9 @@ named_check :: proc(ctx: rawptr, plan: ^fp.Plan) -> bool {
 	check := (^Named_Inspection)(ctx)
 	summary, summarized := fp.summary(plan)
 	if !summarized || check.token == "" {return false}
+	check.needs_agent = summary.agents > 0
 	check.reply_ok = !check.explicit || named_reply_preflight(plan, context.allocator)
-	if summary.agents > 0 && !check.authorized {
+	if check.needs_agent && !check.authorized {
 		check.decision = .Missing_Grant
 		return false
 	}
@@ -219,6 +221,7 @@ named_user_preflight :: proc(state: ^Named_Preflight_Catalog, caller: catalog.Ca
 	preview, parsed := named_request(check.home, "1", check.token, check.tail)
 	if !parsed || !preview.has_grant {return named_failure(2, "invalid arguments")}
 	if !runhost.catalog_grant_preflight(preview) {return named_failure(1, "denied")}
+	if !check.needs_agent {return named_failure(1, "denied")}
 	if !check.reply_ok {return named_failure(1, "result unavailable")}
 
 	catalog_run_pause(CATALOG_RUN_NAMED_GRANT_REOPEN)
@@ -348,6 +351,7 @@ named_run_at_root :: proc(o: ^directrun.Run_Options, tail: []string, completed: 
 		reply_ok := o.reply != .Named_JSON || named_reply_preflight(&plan, context.allocator)
 		if !named_close_owner(state) {return named_catalog_read_failure()}
 		if summary.agents > 0 && .Authorize_Launch not_in o.present {return named_missing_grant(name)}
+		if req.has_grant && summary.agents == 0 {return named_failure(1, "denied")}
 		if !reply_ok {return named_failure(1, "result unavailable")}
 	} else {
 		if !user_present {
