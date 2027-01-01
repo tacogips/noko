@@ -34,24 +34,113 @@ These split streams establish neither merged grammar nor retention, tool
 identities or current pins. The earlier 45 external spellings for 44 targets
 (libm.tbd and libSystem.tbd) and 61 pins remain leads.
 
+Each build links one `builtin` object whose package the export does not list:
+
+| Evidence | First build (imex189) | Second build (imlink190) |
+| --- | --- | --- |
+| Object | `preflight-builtin-16e5086b0.o` | `link-closure-builtin-12638f910.o` |
+| Driver object operand | 73 of 82 | 73 of 82, also in the ld command |
+| ld trace and link.d | Not captured | Trace line 82 and one link.d record |
+
+The equal operand position is seen in two samples only and is not a rule. The
+430 sources have 79 distinct parents, none named builtin. base/runtime holds
+core_builtin.odin, which has its own object `runtime-core_builtin` in both
+builds. Nothing therefore supports assigning builtin to base/runtime. Why
+the compiler emits it is not established here.
+
+Comparing the other 81 literal modules with the listed paths by reading gives
+this inventory. It is a lead for review: the core, base and vendor package
+declarations were not read, and a name alone proves no mapping.
+
+| Literal module form | Objects | Listed source that could explain it |
+| --- | --- | --- |
+| No hyphen, such as `main`, `sysinfo`, `quint_odin` | 30 | One package directory each |
+| `runtime-STEM`, including `entry_unix` and `procs` | 20 | base/runtime/STEM.odin |
+| Other `NAME-STEM` | 20 | STEM.odin in the directory for NAME |
+| `NAME-STEM$N` | 11 | The same STEM.odin, whose unsuffixed module is also present |
+
+The suffixed modules are `runtime-internal$1`, `strconv-zmij$1` and `$2`,
+`compress_lzma-common$1` and `$2`, and `compress_deflate-deflate$1` to `$6`.
+What the compiler places in them is unknown. Stems do not name every file:
+fmt has doc and fmt_os modules but none for fmt.odin. Many listed packages,
+such as core/encoding/json and core/sync, have no evident object. The startup
+and runtime units seen here thus have a source candidate, and builtin is the
+only module without one. No other target and no speed build was observed.
+
 ## Proposed review format and correspondence
 
 Keep the literal v1 validator, fixtures and refusal behavior. Submit a
-separately reviewed strict v2 index selecting builds v2 and the other five
-unchanged v1 records, with the same pins, revision, gitlink and policy checks.
-No fallback or mixing within builds. Only replace link.objects in v2 with
-objectGroups, a nonempty array of exact rows
-`{packageDir, packageName, module, count}`. Use a canonical absolute physical
-package directory, exact declared name, literal complete emitted module part
-(including hyphens, underscores and any `$1` etc.), and positive integer
-count. Require unique group keys, sum 1..4096 per mode/target, exact per-package
-subtotals and total. Bind each package to its reviewed source_files subset
-by parent and declaration under the pinned checkout, vendor or toolchain.
-Review the module correspondence independently against those sources and
-compiler evidence. Never infer package identity by splitting a module name
-or assume every imported package emits one object. Ambiguous mappings,
-including a module shared by indistinguishable packages, block that profile.
-Keep raw sample names with sample evidence. No future name or digest is a pin.
+separately reviewed strict v2 format with the same pins, revision, gitlink
+and policy checks. The minimal correction is an explicit kind per object
+group, a list of exported packages and an exact version join.
+
+**Version join.** A v2 index has version 2. Under it builds must have version 2
+and diagnostic, profile, rosters, transcripts and comparisons version 1. Any
+other combination refuses, including v2 builds under a v1 index. Add separate
+v2 validate and load_index entry points. Leave validate(), builds(), link()
+and load_index() for v1 unchanged, and give v2 every check that they make.
+The caller selects the version explicitly and every consumer, including
+_stage_references, uses the same one. No fallback or retry as v1.
+
+**Package list.** In v2 links replace objects with packages and objectGroups.
+packages is a nonempty array of exact `{packageDir, packageName}` rows, one
+for each distinct parent of source_files and no others, whether or not it
+emits an object. Use canonical absolute physical directories under the pinned
+checkout, vendor or toolchain and the exact declared names, reviewed against
+the pinned source bytes. This list exposes equal names in two directories
+and listed packages without objects.
+
+**Object groups.** objectGroups is a nonempty array of two exact row shapes:
+
+| kind | Exact fields | Identity |
+| --- | --- | --- |
+| `package` | `{kind, packageDir, packageName, module, count}` | One packages row and its nonempty source_files subset |
+| `compiler` | `{kind, module, count}` | The compiler digest and version, mode and target of this build |
+
+module is the literal complete emitted part, including hyphens, underscores
+and any `$1`. count is a positive integer. The counts of both kinds together
+sum to 1..4096 per mode and target, with exact subtotals per package and for
+the compiler kind. A driver path reveals only the module, so each module
+occurs in exactly one row across both kinds. A module that two packages
+could explain blocks the profile.
+
+Each package row needs independent review of its module against those sources
+and compiler evidence of how that module is emitted. This includes every `$N`
+module, which gets its own row and no derived owner. The row binds the whole
+source subset of the package and claims no single file. Never infer identity
+by splitting a module name or assume every imported package emits one object.
+
+Compiler rows must equal, in both directions, a literal COMPILER_MODULES
+entry in the reviewed bound v2 schema source. Its key is the compiler SHA-256,
+compilerVersion, mode and target, its value the exact modules and counts.
+The full version line of capture step 1 is still required before the build.
+An absent key blocks that profile, even if the record has no compiler rows.
+A key reviewed to have no such modules is present with an empty value.
+The table starts without keys. The only candidate from the samples is builtin
+with count 1 for none/replay. Assume nothing for the test targets, speed or
+another compiler.
+
+Adding an entry needs both of these, reviewed independently of the record
+that uses it and of the owner build being judged:
+
+1. The compiler source at the revision reported by the pinned binary, showing
+   where a module without package source is created, its literal name and the
+   condition for it. Record how that source is tied to the binary digest.
+2. An authentic capture for that exact key with the object retained, so its
+   bytes, digest and one-to-one records can be inspected.
+
+The two retained builds supply only names and counts for this purpose. The
+supplied files hold no object bytes and predate the current pins. If either
+item is missing or they disagree, the profile stays closed. An unexplained
+module is never a compiler row.
+
+Refuse a compiler row whose module equals any listed packageName, the last
+component of any packageDir or any package row's module. Refuse a package
+row without a packages entry and exported sources. Assigning builtin to
+base/runtime therefore fails: it repeats the module or omits the required
+compiler row. Keep raw sample names with sample evidence. No future object
+name or digest is a pin. Both kinds follow every path, order, single-use and
+custody rule below without exception.
 
 Within the reviewed object operand block only, match each canonical absolute
 driver path against the entire approved layout. The observed candidate is
@@ -59,8 +148,9 @@ driver path against the entire approved layout. The observed candidate is
 with one common fresh parent and a nonempty lowercase hex token. Freeze
 actual bounds and placement from retained-output samples before use. Validate
 raw spelling before Path conversion. Reject aliases, escapes, extra components,
-wrong prefix, ambiguous parses and repeated paths. Compare counts by full
-group key to review. Number occurrences within a group in actual driver
+wrong prefix, ambiguous parses and repeated paths. Look up each literal module
+in its one reviewed row. Refuse a module without a row and compare the count
+of every row, used or not. Number occurrences within a group in actual driver
 order. Require ld to repeat the exact object vector in order. Join each
 occurrence to exactly one trace line, one D input and one retained file by
 the **whole identical path**, including parent and token. Consume every
@@ -129,13 +219,16 @@ Never reorder argv, search precedence or surrounding options to get a match.
 Private link_capture.py, added to BOUND_FILES. Frozen value signatures below
 use T* for tuple[T, ...], Pair for (Path, Path), ID for held.identity's tuple,
 and Row for (int offset, int tag, bytes payload). Link projects validated
-v2 fields. Errors raise Rejected before publication of usable results.
+v2 fields. Group.package is None exactly for kind compiler. Errors raise
+Rejected before publication of usable results. Slices 0 and 1 use neither
+Package, Group nor Link and do not wait for the v2 review.
 
 ~~~
 Slot = (root: Path, binary: Path, graph: Path, dep: Path)
-Group = (packageDir: Path, packageName: str, module: str, count: int)
-Link = (linker: Input, sdkAliases: Pair*, librarySearch: Path*,
-        absent: Path*, objectGroups: Group*, inputs: Input*)
+Package = (packageDir: Path, packageName: str)
+Group = (kind: str, package: Package | None, module: str, count: int)
+Link = (linker: Input, sdkAliases: Pair*, librarySearch: Path*, absent: Path*,
+        packages: Package*, objectGroups: Group*, inputs: Input*)
 Load = (offset: int, path: Path, member: bytes | None)
 Trace = (driver: bytes*, ld: bytes*, rows: Row*, loaded: Load*)
 Object = (group: Group, occurrence: int, driverIndex: int, ldIndex: int,
@@ -174,6 +267,7 @@ compare(cmd: Command, slot: Slot, link: Link, trace: Trace,
    record with accepted=false and return its path on diagnostic success.
    Leave the collector closed until separately authorized. It can collect
    raw evidence for the proposed format without accepting v2 inputs.
+   Keep every object path raw and classify no module, including builtin.
    Retain failure evidence before propagating errors, including interruption,
    timeout, nonzero exit, missing or empty products, unexpected slot entries
    and overflow. Limit log, D and graph separately to 16 MiB, never truncate
@@ -257,7 +351,26 @@ compare(cmd: Command, slot: Slot, link: Link, trace: Trace,
 
 Test each slice independently. Cover unchanged plans, all prelaunch refusals
 and synthetic child outcomes above, including success with accepted=false.
-Require separate schema review before implementing v2. Gate readers, comparison
+Require separate schema review before implementing v2. Beside a passing
+synthetic record with one compiler row, each of these must refuse for the
+intended reason:
+
+- builtin missing from the driver, ld, trace, D or retained files, each alone;
+- a second builtin object, and a duplicate builtin replacing a package object
+  at the same total;
+- builtin as a package row of base/runtime, with and without the compiler row;
+- a compiler row for an unexplained module, `runtime-entry_unix`, a `$N` module
+  or a listed package that emits no object;
+- a compiler row missing, surplus or with another count than COMPILER_MODULES;
+- an absent table key, including one that differs only in compiler digest,
+  version, mode or target;
+- a listed builtin package directory or declaration beside the compiler row;
+- a package row without sources, a packages row missing or surplus, and one
+  module in two rows of the same or different kinds;
+- missing, extra or null fields and an unknown kind in either row shape;
+- every wrong combination of index and record versions.
+
+The v1 fixtures, results and refusals stay unchanged. Gate readers, comparison
 and owner join on independent authentic readback for the applicable pins,
 mode and target, including merged bytes, D, package mapping, shim identities,
 slot contents and retention. Exercise reordered object enumeration with
