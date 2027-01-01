@@ -1,37 +1,20 @@
 #+build darwin
-package appshell
+package macdesk
 
 import "base:intrinsics"
 import "core:strings"
 import NS "core:sys/darwin/Foundation"
-import ObjC "core:sys/darwin/ObjectiveC"
 import window "../../vendor/emaki/odin/gekko/window"
 
-foreign import desk_system "system:System"
-
-@(private)
-foreign desk_system {
-	@(link_name = "pthread_main_np")
-	desk_main_thread :: proc "c" () -> i32 ---
+// Form cells hold only operator-supplied public fields. The Desk borrows
+// labels and the edit buffer for one main-thread call.
+Connection_Field :: struct {
+	label: string,
+	bytes: [267]u8,
+	n: int,
 }
 
-@(private)
-Desk_Object :: ^NS.Object
-
-@(private)
-desk_class :: proc "contextless" (name: cstring) -> Desk_Object {
-	return Desk_Object(ObjC.objc_getClass(name))
-}
-
-@(private)
-desk_string :: proc "contextless" (text: string) -> Desk_Object {
-	obj := intrinsics.objc_send(Desk_Object, desk_class("NSString"), "alloc")
-	ptr := raw_data(text)
-	if len(text) == 0 {ptr = raw_data(string(" "))}
-	return intrinsics.objc_send(Desk_Object, obj, "initWithBytes:length:encoding:", ptr, uint(len(text)), uint(4))
-}
-
-@(private)
+@(private = "file")
 desk_set_text :: proc "contextless" (obj: Desk_Object, selector: cstring, text: string) -> bool {
 	value := desk_string(text)
 	if value == nil {return false}
@@ -45,11 +28,10 @@ desk_set_text :: proc "contextless" (obj: Desk_Object, selector: cstring, text: 
 	return true
 }
 
-@(private)
+@(private = "file")
 desk_form_active: bool // main thread only, including during the modal input turn
 
-@(private)
-native_connection_input :: proc(data: rawptr, w: ^window.Window, fields: []Connection_Field) -> bool {
+connection_input :: proc(user: rawptr, w: ^window.Window, fields: []Connection_Field) -> bool {
 	if desk_main_thread() != 1 || w == nil || window.native_window(w) == nil || desk_form_active || len(fields) == 0 || len(fields) > 11 {return false}
 	desk_form_active = true
 	defer desk_form_active = false

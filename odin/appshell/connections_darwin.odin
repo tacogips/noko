@@ -2,16 +2,11 @@
 package appshell
 
 import appmodel "../appmodel"
+import macdesk "../macdesk"
 import sc "../serviceclient"
 import window "../../vendor/emaki/odin/gekko/window"
 
-// Form cells hold only operator-supplied public fields. The Desk borrows
-// labels and the edit buffer for one main-thread call.
-Connection_Field :: struct {
-	label: string,
-	bytes: [267]u8,
-	n: int,
-}
+Connection_Field :: macdesk.Connection_Field
 
 connection_input :: proc(v: ^View, fields: []Connection_Field) -> bool {
 	d := &v.shell.desk

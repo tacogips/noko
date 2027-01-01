@@ -3,12 +3,9 @@ package appshell
 
 import "core:mem"
 import appmodel "../appmodel"
+import macdesk "../macdesk"
 
-Author_Panel :: struct {
-	title, message, accept, text: string,
-	limit: int, // zero for a confirmation without a text view
-	editable: bool,
-}
+Author_Panel :: macdesk.Author_Panel
 
 view_authoring_enabled :: proc(v: ^View) -> bool {
 	return appmodel.hub_authoring(v.shell.model.hub)
