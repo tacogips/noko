@@ -1907,3 +1907,33 @@ and restores the previous module bindings. Run
 to check this boundary. All 20 tests passed with network access denied,
 including changed input rejection. The current source readers and the
 dependency paths they inspect have their own verification gates.
+
+### Hako archive path on 2027-01-02
+
+At `d293bbb80`, Noko reads the archive, amalgamation and preparation
+record in `vendor/hako/lib`. Hako is at `6ba83548a` with SQLite
+`65ceee7c9`. A fresh checkout verified 26 direct and nested pins.
+
+* Before preparation the linker rejected the missing archive. The prepared
+  in-memory FTS5, Japanese search and transaction checks passed. With a
+  bad archive under the old path the linker still used the current one.
+  Removing the current archive then stopped the link. The compiler export
+  lists only source and load files, so the linker command is the archive
+  evidence (`dphneg231.log`, `dphod231.log`, `dphbad231.log`).
+* The first CLI attempt lacked TLS because the launcher passed the TLS
+  task as an argument to the SQLite producer. Running TLS preparation
+  separately resolved that error. The CLI passed `odin/catalog/check_link.py`
+  and the ordinary artifact gate, including the stamp and retired-path
+  controls (`dphcli231b.log`). Release consumers remain open.
+* Type checks covered 46 changed packages (`dpk232.log` and
+  `dphod231.log`). The safety gate and all 113 desktop input and native
+  launch control tests passed (`dphsafe231.log` and `dphpy231.log`).
+  With 12 test threads, three delivery tests failed on child status,
+  process descriptor counts and allocation refusal during concurrent work.
+  The single-thread configuration used by the desktop proof runner passed
+  all 106 delivery and three SQLite file tests (`dphod231b.log`).
+  The parallel failures remain recorded.
+
+This checkpoint covers the path transition. Package runtime coverage,
+installed binaries, the HTTP transition, browser identity regeneration,
+replay, formal checks and final integration are still separate obligations.
