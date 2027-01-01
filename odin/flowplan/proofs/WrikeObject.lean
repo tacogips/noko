@@ -189,12 +189,12 @@ private theorem savedFrameNoLF (t : Ranges) (op : ReadOp) (r : R) (facts : Facts
       · have digits : (10 : UInt8) ∉ decimal r.size.toNat := decimalNoLF _ (by omega)
         have followed := appendNoLF digits comma
         by_cases cursor : r.cursor = [] <;>
-          simp [savedFrame, pageFrame, listing, positive, cursor, List.forall_mem_cons,
+          simp [savedFrame, pageFrame, listing, positive, cursor,
             rawNoLF, opening, closing, comma, digits, followed]
       · by_cases cursor : r.cursor = [] <;>
-          simp [savedFrame, pageFrame, listing, positive, cursor, List.forall_mem_cons,
+          simp [savedFrame, pageFrame, listing, positive, cursor,
             rawNoLF, opening, closing, comma]
-    all_goals simp [savedFrame, listing, List.forall_mem_cons, rawNoLF, opening, closing]
+    all_goals simp [savedFrame, listing, rawNoLF, opening, closing]
   · intro name mem
     rw [savedFrameKeys] at mem
     exact savedKeyAllowed op r facts name mem
@@ -400,7 +400,7 @@ private theorem wireTransitionBounds {shape : WalkShape} (trace : SavedTransitio
     change row ∈ [_] at mem
     have eq := List.mem_singleton.mp mem
     subst row
-    simp [SavedTransitions.wire, WireTransition.bounded, atomShape] <;> omega
+    simp [WireTransition.bounded, atomShape] <;> omega
   | @single name known start stop child value ih =>
     intro row mem
     simp only [SavedTransitions.wire, List.mem_append, List.mem_cons, List.not_mem_nil,
@@ -409,7 +409,7 @@ private theorem wireTransitionBounds {shape : WalkShape} (trace : SavedTransitio
     · subst row; simp [WireTransition.bounded, singleShape] <;> omega
     · subst row; simp [WireTransition.bounded, singleShape] <;> omega
     · subst row; simp [WireTransition.bounded, singleShape] <;> omega
-    · exact (ih (depth + 1) (nodes + 1) row h).weaken
+    · exact WireTransition.weaken (ih (depth + 1) (nodes + 1) row h)
         (by simp only [singleShape]; omega) (by simp only [singleShape]; omega)
     · subst row; simp [WireTransition.bounded, singleShape] <;> omega
   | @pair n₁ n₂ k₁ k₂ start mid stop one two left right ih₁ ih₂ =>
@@ -422,12 +422,12 @@ private theorem wireTransitionBounds {shape : WalkShape} (trace : SavedTransitio
     · subst row; simp [WireTransition.bounded, pairShape] <;> omega
     · subst row; simp [WireTransition.bounded, pairShape] <;> omega
     · subst row; simp [WireTransition.bounded, pairShape] <;> omega
-    · exact (ih₁ (depth + 1) (nodes + 1) row h).weaken
+    · exact WireTransition.weaken (ih₁ (depth + 1) (nodes + 1) row h)
         (by simp only [pairShape]; omega) (by simp only [pairShape]; omega)
     · subst row; simp [WireTransition.bounded, pairShape] <;> omega
     · subst row; simp [WireTransition.bounded, pairShape] <;> omega
     · subst row; simp [WireTransition.bounded, pairShape] <;> omega
-    · exact (ih₂ (depth + 1) (nodes + 1 + one.nodes) row h).weaken
+    · exact WireTransition.weaken (ih₂ (depth + 1) (nodes + 1 + one.nodes) row h)
         (by simp only [pairShape]; omega) (by simp only [pairShape]; omega)
     · subst row; simp [WireTransition.bounded, pairShape] <;> omega
 
@@ -439,7 +439,7 @@ private theorem coreTransitionBounds {shape : WalkShape} (trace : SavedTransitio
     change row ∈ [_] at mem
     have eq := List.mem_singleton.mp mem
     subst row
-    simp [SavedTransitions.core, CoreTransition.bounded, atomShape] <;> omega
+    simp [CoreTransition.bounded, atomShape] <;> omega
   | @single name known start stop child value ih =>
     intro row mem
     simp only [SavedTransitions.core, List.mem_append, List.mem_cons, List.not_mem_nil,
@@ -448,7 +448,7 @@ private theorem coreTransitionBounds {shape : WalkShape} (trace : SavedTransitio
     · subst row; simp [CoreTransition.bounded, singleShape] <;> omega
     · subst row; simp [CoreTransition.bounded, singleShape] <;> omega
     · subst row; simp [CoreTransition.bounded, singleShape] <;> omega
-    · exact (ih (depth + 1) row h).weaken (by simp only [singleShape]; omega)
+    · exact CoreTransition.weaken (ih (depth + 1) row h) (by simp only [singleShape]; omega)
     · subst row; simp [CoreTransition.bounded, singleShape] <;> omega
   | @pair n₁ n₂ k₁ k₂ start mid stop one two left right ih₁ ih₂ =>
     intro row mem
@@ -460,11 +460,11 @@ private theorem coreTransitionBounds {shape : WalkShape} (trace : SavedTransitio
     · subst row; simp [CoreTransition.bounded, pairShape] <;> omega
     · subst row; simp [CoreTransition.bounded, pairShape] <;> omega
     · subst row; simp [CoreTransition.bounded, pairShape] <;> omega
-    · exact (ih₁ (depth + 1) row h).weaken (by simp only [pairShape]; omega)
+    · exact CoreTransition.weaken (ih₁ (depth + 1) row h) (by simp only [pairShape]; omega)
     · subst row; simp [CoreTransition.bounded, pairShape] <;> omega
     · subst row; simp [CoreTransition.bounded, pairShape] <;> omega
     · subst row; simp [CoreTransition.bounded, pairShape] <;> omega
-    · exact (ih₂ (depth + 1) row h).weaken (by simp only [pairShape]; omega)
+    · exact CoreTransition.weaken (ih₂ (depth + 1) row h) (by simp only [pairShape]; omega)
     · subst row; simp [CoreTransition.bounded, pairShape] <;> omega
 
 private theorem transitionStringInterior {shape : WalkShape} (trace : SavedTransitions shape) :
@@ -543,7 +543,12 @@ private theorem savedStringWalk {u : Inputs V} {v : View V}
         change nodes + 1 ≤ 200000 at budget
         omega
       refine ⟨_, read, ?_, ?_⟩
-      · simp [atomShape, wireValue, wireToken, tokenLook, Tok.stop, stepMonad, Step.bind, room, wire]
+      · rw [wireValue]
+        change (if nodes = 200000 then Step.refuse .nodes a
+          else if wireString (quoted t x) then
+            Step.success (W.mk (nodes + 1) depth [], C.mk (a + (quoted t x).length) z)
+          else Step.refuse .token a) = _
+        rw [ite_eq_right room, ite_eq_left wire] <;> rfl
       · intro following advance
         exact (stringPasses k depth nodes a _ x z following room wire core advance).2
 
@@ -552,8 +557,11 @@ private theorem savedIntegerWalk (n : Int) (lo : 1 ≤ n) (hi : n ≤ 1000) :
   refine ⟨by decide, (pageNumberAtEnd n lo hi 0).2.1, ?_, ?_⟩
   · intro a z ending
     have width := (pageNumberAtEnd n lo hi 0).2.1
-    exact ⟨.atom ⟨.integer, decimal n.toNat, a⟩ (by intro h; cases h),
-      .step a _ z .integer _ [] width (nextPageDecimal n lo hi a z ending).1 (.done _)⟩
+    let tok : Tok := ⟨.integer, decimal n.toNat, a⟩
+    let trace : SavedTransitions atomShape := .atom tok (by intro h; cases h)
+    refine ⟨trace, ?_⟩
+    change TokenChain ⟨a, decimal n.toNat ++ z⟩ ⟨a + (decimal n.toNat).length, z⟩ [tok]
+    exact .step a _ z .integer _ [] width (nextPageDecimal n lo hi a z ending).1 (.done _)
   · intro fuel depth nodes a z enough _ budget ending
     cases fuel with
     | zero => simp [atomShape] at enough
@@ -563,7 +571,12 @@ private theorem savedIntegerWalk (n : Int) (lo : 1 ≤ n) (hi : n ≤ 1000) :
         change nodes + 1 ≤ 200000 at budget
         omega
       refine ⟨_, read, ?_, ?_⟩
-      · simp [atomShape, wireValue, wireToken, tokenLook, Tok.stop, stepMonad, Step.bind, room, wire]
+      · rw [wireValue]
+        change (if nodes = 200000 then Step.refuse .nodes a
+          else if wireInteger (decimal n.toNat) then
+            Step.success (W.mk (nodes + 1) depth [], C.mk (a + (decimal n.toNat).length) z)
+          else Step.refuse .token a) = _
+        rw [ite_eq_right room, ite_eq_left wire] <;> rfl
       · intro following advance
         exact (integerPasses k depth nodes a _ z n following room wire core advance).2
 
@@ -629,8 +642,10 @@ private theorem singleWalk (name : String) (known : name ∈ literalKeyNames)
       simp only [singletonBytes, memberBytes, stop, start, memberValueStart,
         List.length_append, List.length_cons, List.length_nil]
       omega
-    exact ⟨.single name known a stop valueTokens, by simpa only [endAt, singletonBytes, memberBytes, List.cons_append,
-      List.append_assoc, List.nil_append] using opened⟩
+    refine ⟨.single name known a stop valueTokens, ?_⟩
+    rw [endAt]
+    simpa only [singletonBytes, memberBytes, List.cons_append, List.append_assoc,
+      List.nil_append] using opened
   · intro fuel depth nodes a z enough depths budget _
     change child.need + 2 ≤ fuel at enough
     change depth + (child.peak + 1) ≤ 32 at depths
@@ -668,8 +683,12 @@ private theorem singleWalk (name : String) (known : name ∈ literalKeyNames)
           have result := wireNonemptyObject (k + 1) depth nodes a (memberBytes name rest)
             _ _ _ (by omega) (by omega) readKey (show K.str ≠ K.closeBrace by decide) body
           rw [endAt]
-          simpa [first, singleShape, namedEvent, tokenLook, Tok.stop, close,
-            Nat.add_assoc, Nat.add_comm, Nat.add_left_comm] using result
+          change wireValue (k + 2) depth nodes first =
+            .success (⟨nodes + (child.nodes + 1), depth + (child.peak + 1),
+              namedEvent (depth + 1) name 1 :: child.events (depth + 1)⟩, close.after)
+          rw [show nodes + (child.nodes + 1) = nodes + 1 + child.nodes by omega,
+            show depth + (child.peak + 1) = depth + 1 + child.peak by omega]
+          exact result
         · intro following advance
           have afterClose : next close.after = .success following := by
             rw [endAt] at advance
@@ -679,8 +698,11 @@ private theorem singleWalk (name : String) (known : name ∈ literalKeyNames)
             rfl (by simp)
           have result := coreObject (k + 1) depth a (memberBytes name rest) _ close following
             _ _ _ (by omega) readKey body rfl afterClose
-          simpa [first, singleShape, namedEvent, Nat.add_assoc, Nat.add_comm, Nat.add_left_comm]
-            using result
+          change coreValue (k + 2) depth first =
+            .success (.obj [(literal name, value)], ⟨depth, depth + (child.peak + 1),
+              namedEvent (depth + 1) name 1 :: child.events (depth + 1)⟩, following)
+          rw [show depth + (child.peak + 1) = depth + 1 + child.peak by omega]
+          exact result
 
 private theorem pairWalk (name₁ name₂ : String)
     (known₁ : name₁ ∈ literalKeyNames) (known₂ : name₂ ∈ literalKeyNames)
@@ -729,9 +751,10 @@ private theorem pairWalk (name₁ name₂ : String)
       simp only [pairBytes, memberBytes, stop₂, stop₁, start₂, start₁, memberValueStart,
         List.length_append, List.length_cons, List.length_nil]
       omega
-    exact ⟨.pair name₁ name₂ known₁ known₂ a stop₁ stop₂ leftTrace rightTrace,
-      by simpa only [endAt, head, tail, pairBytes, memberBytes, List.cons_append,
-      List.append_assoc, List.nil_append] using opened⟩
+    refine ⟨.pair name₁ name₂ known₁ known₂ a stop₁ stop₂ leftTrace rightTrace, ?_⟩
+    rw [endAt]
+    simpa only [head, tail, pairBytes, memberBytes, List.cons_append,
+      List.append_assoc, List.nil_append] using opened
   · intro fuel depth nodes a z enough depths budget _
     change max (one.need + 2) (two.need + 3) ≤ fuel at enough
     change depth + (max one.peak two.peak + 1) ≤ 32 at depths
@@ -766,7 +789,7 @@ private theorem pairWalk (name₁ name₂ : String)
             memberPrefix (a + 1) name₁ known₁ rest₁ [] (by decide) (by simp)
           obtain ⟨tailKey, tailWire, tailCore, tailColon, tailAfter⟩ :=
             memberPrefix (stop₁ + 1) name₂ known₂ rest₂ [literal name₁]
-              (by decide) (by simpa using distinct)
+              (by change (1 : Nat) ≠ 128; decide) (by simpa using distinct)
           obtain ⟨firstValue, readFirstValue, leftWire, leftCore⟩ :=
             left.runs (k + 1) (depth + 1) (nodes + 1) start₁ midBytes
               (by omega) (by omega) (by omega) (Or.inr ⟨44, tail, Or.inl rfl, rfl⟩)
@@ -804,9 +827,13 @@ private theorem pairWalk (name₁ name₂ : String)
             have result := wireNonemptyObject (k + 2) depth nodes a head _ _ _
               (by omega) (by omega) headKey (show K.str ≠ K.closeBrace by decide) body
             rw [endAt]
-            rw [peakEq] at result
-            simpa [first, pairShape, namedEvent, tokenLook, Tok.stop, close,
-              Nat.add_assoc, Nat.add_comm, Nat.add_left_comm] using result
+            change wireValue (k + 3) depth nodes first =
+              .success (⟨nodes + (1 + one.nodes + two.nodes),
+                depth + (max one.peak two.peak + 1), (pairShape name₁ name₂ one two).events depth⟩,
+                close.after)
+            rw [← peakEq,
+              show nodes + (1 + one.nodes + two.nodes) = nodes + 1 + one.nodes + two.nodes by omega]
+            exact result
           · intro following advance
             have afterClose : next close.after = .success following := by
               rw [endAt] at advance
@@ -822,8 +849,12 @@ private theorem pairWalk (name₁ name₂ : String)
               (by simp) tailKey last
             have result := coreObject (k + 2) depth a head _ close following _ _ _
               (by omega) headKey body rfl afterClose
-            rw [peakEq] at result
-            simpa [first, pairShape, namedEvent] using result
+            change coreValue (k + 3) depth first =
+              .success (.obj [(literal name₁, j₁), (literal name₂, j₂)],
+                ⟨depth, depth + (max one.peak two.peak + 1),
+                  (pairShape name₁ name₂ one two).events depth⟩, following)
+            rw [← peakEq]
+            exact result
 
 private def savedTotals (op : ReadOp) (r : R) : Nat × Nat :=
   if listing op then
@@ -871,65 +902,85 @@ private theorem savedLayouts {u : Inputs V} {v : View V}
         by_cases cursor : r.tail.cursor = []
         · have page := singleWalk "pageSize" (by decide) sizeWalk
           have full := pairWalk "scope" "page" (by decide) (by decide) (by decide) scopeWalk page
-          refine ⟨_, _, ⟨?_, ?_, ?_, ?_, ?_, ?_⟩⟩
-          · simpa [savedFrame, listing, scope, pageFrame, size, cursor, if_pos, frameBytes,
+          refine ⟨[(literal "scope", .obj [(literal name, .str r.tail.id)]),
+            (literal "page", .obj [(literal "pageSize", .integer r.tail.size)])],
+            pairShape "scope" "page" (singleShape name atomShape) (singleShape "pageSize" atomShape),
+            ⟨?_, ?_, ?_, ?_, ?_, ?_⟩⟩
+          · simpa [savedFrame, listing, scope, pageFrame, size, cursor, frameBytes,
               FramePiece.bytes, ValueEnd.byte, pairBytes, singletonBytes, memberBytes,
-              List.cons_append, List.nil_append, List.append_assoc] using full
+              List.append_assoc] using full
           · simp [expected, scopeExpected, size, cursor]
-          · simp [savedTotals, listing, size, cursor, pairShape, singleShape, atomShape]
-          · simp [pairShape, singleShape, atomShape]
-          · simp [usedStrings, cursor, noDest, if_true, List.append_nil] <;> rfl
-          · simp [savedKeyOrder, listing, scope, Option.getD, size, cursor, if_true] <;> rfl
+          · change (5, 2) = savedTotals .tasksList r.tail
+            simp [savedTotals, listing, size, cursor]
+          · change (5 : Nat) ≤ 6 ∧ (2 : Nat) ≤ 2
+            decide
+          · rw [usedStrings, ite_eq_left cursor, ite_eq_left noDest] <;> rfl
+          · simp [savedKeyOrder, listing, scope, size, cursor] <;> rfl
         · have cursorUsed : r.tail.cursor ∈ usedStrings r := by simp [usedStrings, cursor]
           have cursorWalk := savedStringWalk t saved sound r.tail.cursor cursorUsed
           have page := pairWalk "pageSize" "nextPageToken" (by decide) (by decide) (by decide)
             sizeWalk cursorWalk
           have full := pairWalk "scope" "page" (by decide) (by decide) (by decide) scopeWalk page
-          refine ⟨_, _, ⟨?_, ?_, ?_, ?_, ?_, ?_⟩⟩
-          · simpa [savedFrame, listing, scope, pageFrame, size, if_neg cursor, if_pos,
-              frameBytes, FramePiece.bytes, ValueEnd.byte, pairBytes, singletonBytes, memberBytes,
-              List.cons_append, List.nil_append, List.append_assoc] using full
+          refine ⟨[(literal "scope", .obj [(literal name, .str r.tail.id)]),
+            (literal "page", .obj [(literal "pageSize", .integer r.tail.size),
+              (literal "nextPageToken", .str r.tail.cursor)])],
+            pairShape "scope" "page" (singleShape name atomShape)
+              (pairShape "pageSize" "nextPageToken" atomShape atomShape), ⟨?_, ?_, ?_, ?_, ?_, ?_⟩⟩
+          · simpa [savedFrame, listing, scope, pageFrame, size, cursor, frameBytes,
+              FramePiece.bytes, ValueEnd.byte, pairBytes, singletonBytes, memberBytes,
+              List.append_assoc] using full
           · simp [expected, scopeExpected, size, cursor]
-          · simp [savedTotals, listing, size, cursor, pairShape, singleShape, atomShape]
-          · simp [pairShape, singleShape, atomShape]
-          · simp [usedStrings, if_neg cursor, noDest, if_true, List.append_nil] <;> rfl
-          · simp [savedKeyOrder, listing, scope, Option.getD, size, if_neg cursor, if_true] <;> rfl
+          · change (6, 2) = savedTotals .tasksList r.tail
+            simp [savedTotals, listing, size, cursor]
+          · change (6 : Nat) ≤ 6 ∧ (2 : Nat) ≤ 2
+            decide
+          · rw [usedStrings, ite_eq_right cursor, ite_eq_left noDest] <;> rfl
+          · simp [savedKeyOrder, listing, scope, size, cursor] <;> rfl
       · by_cases cursor : r.tail.cursor = []
-        · refine ⟨_, _, ⟨?_, ?_, ?_, ?_, ?_, ?_⟩⟩
-          · simpa [savedFrame, listing, scope, pageFrame, if_neg size, cursor, if_pos,
-              frameBytes, FramePiece.bytes, ValueEnd.byte, singletonBytes, memberBytes,
-              List.cons_append, List.nil_append, List.append_assoc] using plain
+        · refine ⟨[(literal "scope", .obj [(literal name, .str r.tail.id)])],
+            singleShape "scope" (singleShape name atomShape), ⟨?_, ?_, ?_, ?_, ?_, ?_⟩⟩
+          · simpa [savedFrame, listing, scope, pageFrame, size, cursor, frameBytes,
+              FramePiece.bytes, ValueEnd.byte, singletonBytes, memberBytes,
+              List.append_assoc] using plain
           · simp [expected, scopeExpected, size, cursor]
-          · simp [savedTotals, listing, size, cursor, singleShape, atomShape]
-          · simp [pairShape, singleShape, atomShape]
-          · simp [usedStrings, cursor, noDest, if_true, List.append_nil] <;> rfl
-          · simp [savedKeyOrder, listing, scope, Option.getD, if_neg size, cursor, if_true] <;> rfl
+          · change (3, 2) = savedTotals .tasksList r.tail
+            simp [savedTotals, listing, size, cursor]
+          · change (3 : Nat) ≤ 6 ∧ (2 : Nat) ≤ 2
+            decide
+          · rw [usedStrings, ite_eq_left cursor, ite_eq_left noDest] <;> rfl
+          · simp [savedKeyOrder, listing, scope, size, cursor] <;> rfl
         · have cursorUsed : r.tail.cursor ∈ usedStrings r := by simp [usedStrings, cursor]
           have cursorWalk := savedStringWalk t saved sound r.tail.cursor cursorUsed
           have page := singleWalk "nextPageToken" (by decide) cursorWalk
           have full := pairWalk "scope" "page" (by decide) (by decide) (by decide) scopeWalk page
-          refine ⟨_, _, ⟨?_, ?_, ?_, ?_, ?_, ?_⟩⟩
-          · simpa [savedFrame, listing, scope, pageFrame, if_neg size, if_neg cursor, if_pos,
-              frameBytes, FramePiece.bytes, ValueEnd.byte, pairBytes, singletonBytes, memberBytes,
-              List.cons_append, List.nil_append, List.append_assoc] using full
+          refine ⟨[(literal "scope", .obj [(literal name, .str r.tail.id)]),
+            (literal "page", .obj [(literal "nextPageToken", .str r.tail.cursor)])],
+            pairShape "scope" "page" (singleShape name atomShape)
+              (singleShape "nextPageToken" atomShape), ⟨?_, ?_, ?_, ?_, ?_, ?_⟩⟩
+          · simpa [savedFrame, listing, scope, pageFrame, size, cursor, frameBytes,
+              FramePiece.bytes, ValueEnd.byte, pairBytes, singletonBytes, memberBytes,
+              List.append_assoc] using full
           · simp [expected, scopeExpected, size, cursor]
-          · simp [savedTotals, listing, size, cursor, pairShape, singleShape, atomShape]
-          · simp [pairShape, singleShape, atomShape]
-          · simp [usedStrings, if_neg cursor, noDest, if_true, List.append_nil] <;> rfl
-          · simp [savedKeyOrder, listing, scope, Option.getD, if_neg size, if_neg cursor,
-              if_true] <;> rfl
+          · change (5, 2) = savedTotals .tasksList r.tail
+            simp [savedTotals, listing, size, cursor]
+          · change (5 : Nat) ≤ 6 ∧ (2 : Nat) ≤ 2
+            decide
+          · rw [usedStrings, ite_eq_right cursor, ite_eq_left noDest] <;> rfl
+          · simp [savedKeyOrder, listing, scope, size, cursor] <;> rfl
     · have cursor := (noPage facts task).2
       cases op <;> simp [listing] at listOp
       all_goals try exact False.elim (task rfl)
       all_goals
-        refine ⟨_, _, ⟨?_, ?_, ?_, ?_, ?_, ?_⟩⟩
+        refine ⟨[(literal "scope", .obj [(literal name, .str r.tail.id)])],
+          singleShape "scope" (singleShape name atomShape), ⟨?_, ?_, ?_, ?_, ?_, ?_⟩⟩
         · simpa [savedFrame, listing, scope, frameBytes, FramePiece.bytes, ValueEnd.byte,
             singletonBytes, memberBytes, List.append_assoc] using plain
         · simp [expected, scopeExpected]
         · rfl
-        · simp [pairShape, singleShape, atomShape]
-        · simp [usedStrings, cursor, noDest, if_true, List.append_nil] <;> rfl
-        · simp [savedKeyOrder, listing, scope, singleShape, atomShape, namedEvent]
+        · change (3 : Nat) ≤ 6 ∧ (2 : Nat) ≤ 2
+          decide
+        · rw [usedStrings, ite_eq_left cursor, ite_eq_left noDest] <;> rfl
+        · simp [savedKeyOrder, listing, scope] <;> rfl
   · by_cases download : op = .attachmentsDownload
     · subst op
       have present := facts.destinationPresent.mpr rfl
@@ -937,25 +988,30 @@ private theorem savedLayouts {u : Inputs V} {v : View V}
       have used : r.tail.destination ∈ usedStrings r := by simp [usedStrings, present]
       have destination := savedStringWalk t saved sound r.tail.destination used
       have full := pairWalk "id" "destination" (by decide) (by decide) (by decide) id destination
-      refine ⟨_, _, ⟨?_, ?_, ?_, ?_, ?_, ?_⟩⟩
+      refine ⟨[(literal "id", .str r.tail.id), (literal "destination", .str r.tail.destination)],
+        pairShape "id" "destination" atomShape atomShape, ⟨?_, ?_, ?_, ?_, ?_, ?_⟩⟩
       · simpa [savedFrame, listing, frameBytes, FramePiece.bytes, ValueEnd.byte, pairBytes,
           memberBytes, List.append_assoc] using full
       · rfl
       · rfl
-      · simp [pairShape, singleShape, atomShape]
-      · simp [usedStrings, cursor, if_true, if_neg present, List.append_nil] <;> rfl
+      · change (3 : Nat) ≤ 6 ∧ (1 : Nat) ≤ 2
+        decide
+      · rw [usedStrings, ite_eq_left cursor, ite_eq_right present] <;> rfl
       · rfl
     · have noDest := noDestination facts download
       have cursor := (noPage facts (by intro eq; subst op; exact listOp rfl)).2
-      cases op <;> simp [listing] at listOp <;> try contradiction
+      cases op <;> simp [listing] at listOp
+      all_goals try exact False.elim (download rfl)
       all_goals
-        refine ⟨_, _, ⟨?_, ?_, ?_, ?_, ?_, ?_⟩⟩
+        refine ⟨[(literal "id", .str r.tail.id)], singleShape "id" atomShape,
+          ⟨?_, ?_, ?_, ?_, ?_, ?_⟩⟩
         · simpa [savedFrame, listing, frameBytes, FramePiece.bytes, ValueEnd.byte,
             singletonBytes, memberBytes, List.append_assoc] using getWalk
         · rfl
         · rfl
-        · simp [pairShape, singleShape, atomShape]
-        · simp [usedStrings, cursor, noDest, if_true, List.append_nil] <;> rfl
+        · change (2 : Nat) ≤ 6 ∧ (1 : Nat) ≤ 2
+          decide
+        · rw [usedStrings, ite_eq_left cursor, ite_eq_left noDest] <;> rfl
         · rfl
 
 private theorem finishSavedSpan (b : Bytes) (entries : List (Bytes × J)) (shape : WalkShape)
@@ -1000,7 +1056,7 @@ private theorem lookupEntryMissing (entries : List (Bytes × J))
     rcases pair with ⟨name, child⟩
     by_cases same : key = name
     · simp [lookupEntry, same]
-    · simp only [lookupEntry, if_neg same, List.map_cons, List.mem_cons, not_or]
+    · simp only [lookupEntry, ite_eq_right same, List.map_cons, List.mem_cons, not_or]
       intro read
       exact ⟨same, ih read⟩
 
@@ -1150,7 +1206,7 @@ private theorem scanLinesWithoutLF (raw : Bytes) (noLF : (10 : UInt8) ∉ raw)
       exact noLF (List.mem_cons.mpr (Or.inl eq.symm))
     have tail : (10 : UInt8) ∉ rest := fun mem =>
       noLF (List.mem_cons.mpr (Or.inr mem))
-    rw [scanLines, if_neg head]
+    rw [scanLines, ite_eq_right head]
     exact ih tail _ _ _
 
 private def moveTokenizer (pos : TokenizerPosition) (offset : Nat) : TokenizerPosition :=
@@ -1268,8 +1324,9 @@ private theorem boundedUnquoteInterior {body out : Bytes} (form : QuotedInterior
     apply boundedUnquoteStep (coreShortStep code notUnit notSingle body)
       (by simp only [List.length_cons]; omega) room
     apply ih
-    simpa only [List.cons_append, List.nil_append, List.length_cons, List.length_nil,
-      Nat.add_assoc, Nat.zero_add] using room
+    change written + 1 + out.length ≤ capacity
+    simp only [List.length_cons] at room
+    omega
   | @unit v body out fits scalar tail ih =>
     apply boundedUnquoteStep (coreHexStep v body fits scalar)
       (by simp only [List.length_append, hexUnitLength]; omega) room
@@ -1296,10 +1353,10 @@ private theorem copyContiguousUnquoteRun (capacity written : Nat) (first second 
     List.length_append]
 
 private def SavedUnquote (tok : Tok) : Prop :=
-  ∃ body out prefix suffix copied,
+  ∃ body out copiedPrefix suffix copied,
     tok.raw = 34 :: (body ++ [34]) ∧
-    clonePrefix body.length body = (prefix, suffix) ∧
-    body = prefix ++ suffix ∧ out = prefix ++ copied ∧ coreRead tok.raw = some out ∧
+    clonePrefix body.length body = (copiedPrefix, suffix) ∧
+    body = copiedPrefix ++ suffix ∧ out = copiedPrefix ++ copied ∧ coreRead tok.raw = some out ∧
     (if body.isEmpty then
       out = []
     else if suffix.isEmpty then
@@ -1307,11 +1364,11 @@ private def SavedUnquote (tok : Tok) : Prop :=
     else
       UnquoteSizeScan suffix 0 ∧
       let capacity := escapedAllocation body.length 0
-      capacity ≤ 196616 ∧ min capacity prefix.length = prefix.length ∧
-      BoundedUnquoteCopy capacity prefix.length prefix.length suffix copied ∧
+      capacity ≤ 196616 ∧ min capacity copiedPrefix.length = copiedPrefix.length ∧
+      BoundedUnquoteCopy capacity copiedPrefix.length copiedPrefix.length suffix copied ∧
       out.length ≤ capacity ∧
-      ∀ first second : Bytes, prefix = first ++ second →
-        (first ++ second).take capacity = prefix)
+      ∀ first second : Bytes, copiedPrefix = first ++ second →
+        (first ++ second).take capacity = copiedPrefix)
 
 private theorem savedUnquoteBounds (tok : Tok) (string : SavedStringToken tok)
     (width : tok.raw.length ≤ 65536) : SavedUnquote tok := by
@@ -1325,17 +1382,15 @@ private theorem savedUnquoteBounds (tok : Tok) (string : SavedStringToken tok)
   have decoded : coreRead tok.raw = some out := by rw [raw]; exact coreReadInterior interior
   refine ⟨body, out, p, z, w, raw, clone, parts, output, decoded, ?_⟩
   have outputFits := interiorWrittenBound interior
-  cases empty : body.isEmpty with
-  | true =>
-    simp only [empty, if_true]
+  by_cases empty : body.isEmpty = true
+  · rw [ite_eq_left empty]
     have bodyEmpty : body = [] := by cases body <;> simp_all
     cases out with
     | nil => rfl
     | cons c rest =>
       rw [bodyEmpty] at outputFits
       simp at outputFits
-  | false =>
-    simp only [empty, Bool.false_eq_true, ite_false]
+  · rw [ite_eq_right empty]
     cases z with
     | nil =>
       change body.length + 1 ≤ 65537 ∧ min (body.length + 1) body.length = body.length
@@ -1400,7 +1455,7 @@ private theorem savedTransitionBounds (b : Bytes) (shape : WalkShape)
   · simp [coreTransitionTokens]
   · intro row mem
     rcases List.mem_append.mp mem with inside | finish
-    · exact (wireTransitionBounds trace 0 0 row inside).weaken (by simpa using nodes)
+    · exact WireTransition.weaken (wireTransitionBounds trace 0 0 row inside) (by simpa using nodes)
         (by simpa using peak)
     · have eq := List.mem_singleton.mp finish
       subst row
@@ -1408,9 +1463,11 @@ private theorem savedTransitionBounds (b : Bytes) (shape : WalkShape)
   · intro row mem
     have count : row.bounded 2 := by
       rcases List.mem_append.mp mem with inside | finish
-      · exact (coreTransitionBounds trace 0 row inside).weaken (by simpa using peak)
+      · exact CoreTransition.weaken (coreTransitionBounds trace 0 row inside) (by simpa using peak)
       · have eq := List.mem_singleton.mp finish
         subst row
+        change 0 ≤ (2 : Nat) ∧ 0 ≤ (2 : Nat) ∧
+          0 ≤ (0 : Nat) ∧ 0 ≤ (0 : Nat) + 1 ∧ 0 ≤ (2 : Nat)
         decide
     refine ⟨count, ?_, ?_, ?_⟩
     · intro inserted
