@@ -1675,3 +1675,23 @@ This checkpoint leaves the complete run-defaults and direct-run gates,
 the independent browser source graph update and the final suite open.
 An exploratory Linux type check of runhost failed on the existing
 Darwin-only receipt type on both the base and candidate.
+
+## Named dispatch and Darwin test isolation, 2027-01-01
+
+The reviewed tree at 6dafa1a7e uses one retention exit for both the named
+alias and the lazy ordinary dispatch. The selector comparison found all
+569 commands and 235 literal matches intact. The ledger check passed its
+31 tests with 2,315 records still open. The full reconciliation matched
+the independently predicted artifact after three digest edits.
+
+The Darwin dependency export excludes tests in production. The five
+named-reply cases passed on both sides of the build-tag change. The
+source inventory retains the previous 741 ordered test names and adds
+five. That count includes conditional tests and is not an execution total.
+
+Combined debug runs passed cases A through P, direct-run acceptance,
+the reply-worker cut points and automatic retention. The retention
+observations cover both JSON option orders, a closed output pipe, help,
+refusal and resume. Type, safety and check-mode controls passed.
+The browser launch manifest and full integration suite remain separate
+gates.
