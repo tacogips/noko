@@ -40,8 +40,9 @@ loopback_pair_open :: proc(p: ^Loopback_Pair, client: ^Client, hosts: []string, 
 	   p.setup.roots == nil || p.setup.ctx == nil || p.setup.resolve != loopback_pair_refuse_resolution ||
 	   p.setup.sleep != nil || p.setup.wall != nil {return .Invalid_Request}
 	if p.grants[0].host == p.grants[1].host {return .Invalid_Request}
+	loopback := [4]u8{127, 0, 0, 1}
 	for grant in p.grants {
-		if grant.host == "" || grant.address != ([4]u8){127, 0, 0, 1} ||
+		if grant.host == "" || grant.address != loopback ||
 		   grant.plain || grant.port == 0 {return .Invalid_Request}
 	}
 	if hosts[0] != p.grants[0].host && hosts[0] != p.grants[1].host {return .Invalid_Request}
