@@ -985,4 +985,815 @@ theorem imageLiteralFixtures (f : Fixture) :
     varImage fixtureCodec (fixtureRequest f) = some (fixtureBytes f) := by
   cases f <;> rfl
 
+/-!
+Successful scalar writes from the reviewed dev-2026-12-nightly:709b1cf
+core sources in docs/migration/wrike-scalar-correspondence.md.
+
+The source interpretation requires the recorded source hashes, the actual
+upstream checks, correctly reflected boxed string and signed int, zero JSON
+options, no custom marshaler, and the recorded Darwin arm64/amd64 widths.
+For successful storage it requires a usable empty builder with the intended
+allocator, full successful writes that append exactly their payloads, an
+exact copy into the integer buffer, and a view of the resulting bytes.
+The model stops at the return from direct. It makes no claim about allocation
+failures, partial publication, or subsequent reader validation.
+
+For scalars above FF, the supplied intervals must agree pointwise with the
+pinned core print predicate (including Other_Lowercase and Other_Uppercase).
+The fixed decoder-error write also requires the audited printable FFFD entry.
+Neither assumption follows from an arbitrary model table or from D.
+-/
+
+private abbrev Ranges := List (Nat × Nat)
+
+private def printable (t : Ranges) (c : Nat) : Bool :=
+  if c ≤ 255 then
+    decide ((32 ≤ c ∧ c ≤ 126) ∨ (161 ≤ c ∧ c ≤ 172) ∨ (174 ≤ c ∧ c ≤ 255))
+  else t.any (fun p => decide (p.1 ≤ c ∧ c ≤ p.2))
+
+private def continuation (b : Nat) : Prop := 128 ≤ b ∧ b < 192
+private instance (b : Nat) : Decidable (continuation b) := by
+  unfold continuation
+  infer_instance
+
+-- Low-bit masks are residues modulo the indicated power of two. The fields
+-- in the decoder are disjoint, so the shifted ORs are the sums below.
+private def decodeTwo (a b : Nat) : Option Nat :=
+  if 194 ≤ a ∧ a < 224 ∧ continuation b then
+    some (a % 32 * 64 + b % 64)
+  else none
+
+private def decodeThree (a b c : Nat) : Option Nat :=
+  if 224 ≤ a ∧ a < 240 ∧ continuation b ∧ continuation c ∧
+      (a = 224 → 160 ≤ b) ∧ (a = 237 → b < 160) then
+    some ((a % 16 * 64 + b % 64) * 64 + c % 64)
+  else none
+
+private def decodeFour (a b c d : Nat) : Option Nat :=
+  if 240 ≤ a ∧ a < 245 ∧ continuation b ∧ continuation c ∧ continuation d ∧
+      (a = 240 → 144 ≤ b) ∧ (a = 244 → b < 144) then
+    some (((a % 8 * 64 + b % 64) * 64 + c % 64) * 64 + d % 64)
+  else none
+
+-- The reference checks scalar ranges after base-64 reconstruction. In each
+-- candidate, the leading tag is subtracted before reading the payload.
+private def valueTwo (a b : Nat) : Nat :=
+  (a - 192) * 64 + (b - 128)
+
+private def valueThree (a b c : Nat) : Nat :=
+  (a - 224) * 4096 + (b - 128) * 64 + (c - 128)
+
+private def valueFour (a b c d : Nat) : Nat :=
+  (a - 240) * 262144 + (b - 128) * 4096 + (c - 128) * 64 + (d - 128)
+
+private def canonicalTwo (a b : Nat) : Option Nat :=
+  let v := valueTwo a b
+  if 192 ≤ a ∧ a < 224 ∧ continuation b ∧ 128 ≤ v then some v else none
+
+private def canonicalThree (a b c : Nat) : Option Nat :=
+  let v := valueThree a b c
+  if 224 ≤ a ∧ a < 240 ∧ continuation b ∧ continuation c ∧
+      2048 ≤ v ∧ (v < 55296 ∨ 57344 ≤ v) then some v else none
+
+private def canonicalFour (a b c d : Nat) : Option Nat :=
+  let v := valueFour a b c d
+  if 240 ≤ a ∧ a < 248 ∧ continuation b ∧ continuation c ∧ continuation d ∧
+      65536 ≤ v ∧ v < 1114112 then some v else none
+
+private theorem twoGuard (a b : Nat) :
+    (194 ≤ a ∧ a < 224 ∧ continuation b) ↔
+      (192 ≤ a ∧ a < 224 ∧ continuation b ∧ 128 ≤ valueTwo a b) := by
+  simp only [continuation, valueTwo]
+  omega
+
+private theorem threeGuard (a b c : Nat) :
+    (224 ≤ a ∧ a < 240 ∧ continuation b ∧ continuation c ∧
+      (a = 224 → 160 ≤ b) ∧ (a = 237 → b < 160)) ↔
+    (224 ≤ a ∧ a < 240 ∧ continuation b ∧ continuation c ∧
+      2048 ≤ valueThree a b c ∧
+      (valueThree a b c < 55296 ∨ 57344 ≤ valueThree a b c)) := by
+  simp only [continuation, valueThree]
+  by_cases h0 : a = 224 <;> by_cases hd : a = 237 <;> omega
+
+private theorem fourGuard (a b c d : Nat) :
+    (240 ≤ a ∧ a < 245 ∧ continuation b ∧ continuation c ∧ continuation d ∧
+      (a = 240 → 144 ≤ b) ∧ (a = 244 → b < 144)) ↔
+    (240 ≤ a ∧ a < 248 ∧ continuation b ∧ continuation c ∧ continuation d ∧
+      65536 ≤ valueFour a b c d ∧ valueFour a b c d < 1114112) := by
+  simp only [continuation, valueFour]
+  by_cases h0 : a = 240 <;> by_cases h4 : a = 244 <;> omega
+
+private theorem decodeTwoExact (a b : Nat) : decodeTwo a b = canonicalTwo a b := by
+  simp only [decodeTwo, canonicalTwo, ← twoGuard]
+  split
+  · rename_i h
+    rcases h with ⟨lo, hi, cont⟩
+    unfold continuation at cont
+    have payload : a % 32 * 64 + b % 64 = valueTwo a b := by
+      unfold valueTwo
+      omega
+    rw [payload]
+  · rfl
+
+private theorem decodeThreeExact (a b c : Nat) : decodeThree a b c = canonicalThree a b c := by
+  simp only [decodeThree, canonicalThree, ← threeGuard]
+  split
+  · rename_i h
+    rcases h with ⟨lo, hi, cb, cc, _⟩
+    unfold continuation at cb cc
+    have payload : (a % 16 * 64 + b % 64) * 64 + c % 64 = valueThree a b c := by
+      unfold valueThree
+      omega
+    rw [payload]
+  · rfl
+
+private theorem decodeFourExact (a b c d : Nat) :
+    decodeFour a b c d = canonicalFour a b c d := by
+  simp only [decodeFour, canonicalFour, ← fourGuard]
+  split
+  · rename_i h
+    rcases h with ⟨lo, hi, cb, cc, cd, _⟩
+    unfold continuation at cb cc cd
+    have payload :
+        ((a % 8 * 64 + b % 64) * 64 + c % 64) * 64 + d % 64 = valueFour a b c d := by
+      unfold valueFour
+      omega
+    rw [payload]
+  · rfl
+
+-- The second component counts continuation bytes. The initial byte has
+-- already been removed, even on rejection. Truncation matches no candidate.
+private def decodeHead (a : UInt8) (rest : Bytes) : Option (Nat × Nat) :=
+  if a.toNat < 128 then some (a.toNat, 0)
+  else if a.toNat < 224 then
+    match rest with
+    | b :: _ => (decodeTwo a.toNat b.toNat).map (fun v => (v, 1))
+    | _ => none
+  else if a.toNat < 240 then
+    match rest with
+    | b :: c :: _ => (decodeThree a.toNat b.toNat c.toNat).map (fun v => (v, 2))
+    | _ => none
+  else
+    match rest with
+    | b :: c :: d :: _ => (decodeFour a.toNat b.toNat c.toNat d.toNat).map (fun v => (v, 3))
+    | _ => none
+
+-- Lead tags are disjoint, so each width can be tried in increasing order.
+-- A failed candidate cannot hide a canonical prefix of another width.
+private def canonicalHead (a : UInt8) (rest : Bytes) : Option (Nat × Nat) :=
+  if a.toNat < 128 then some (a.toNat, 0)
+  else if a.toNat < 224 then
+    match rest with
+    | b :: _ => (canonicalTwo a.toNat b.toNat).map (fun v => (v, 1))
+    | _ => none
+  else if a.toNat < 240 then
+    match rest with
+    | b :: c :: _ => (canonicalThree a.toNat b.toNat c.toNat).map (fun v => (v, 2))
+    | _ => none
+  else
+    match rest with
+    | b :: c :: d :: _ => (canonicalFour a.toNat b.toNat c.toNat d.toNat).map (fun v => (v, 3))
+    | _ => none
+
+private theorem headExact (a : UInt8) (rest : Bytes) :
+    decodeHead a rest = canonicalHead a rest := by
+  simp only [decodeHead, canonicalHead, decodeTwoExact, decodeThreeExact, decodeFourExact]
+
+-- Re-encoding takes the disjoint base-64 fields of the scalar. The source
+-- invalid-rune guard is unreachable for values from an accepted prefix.
+private def utf8Digits (v : Nat) : List Nat :=
+  if v < 128 then [v]
+  else if v < 2048 then [192 + v / 64, 128 + v % 64]
+  else if v < 65536 then [224 + v / 4096, 128 + (v / 64) % 64, 128 + v % 64]
+  else [240 + v / 262144, 128 + (v / 4096) % 64, 128 + (v / 64) % 64, 128 + v % 64]
+
+private def utf8Bytes (v : Nat) : Bytes :=
+  (utf8Digits v).map UInt8.ofNat
+
+private theorem byteRoundTrip (a : UInt8) : UInt8.ofNat a.toNat = a := by
+  apply UInt8.toNat_inj.mp
+  have h : a.toNat < UInt8.size := a.toBitVec.toFin.isLt
+  simp [UInt8.toNat_ofNat, Nat.mod_eq_of_lt h]
+
+private theorem twoInverse {a b v : Nat} (h : canonicalTwo a b = some v) :
+    v < 2048 ∧ utf8Digits v = [a, b] := by
+  simp only [canonicalTwo] at h
+  split at h
+  · rename_i good
+    have eq : valueTwo a b = v := Option.some.inj h
+    rcases good with ⟨lo, hi, cb, min⟩
+    unfold continuation at cb
+    unfold valueTwo at eq min
+    have low : ¬ v < 128 := by omega
+    have high : v < 2048 := by omega
+    have lead : 192 + v / 64 = a := by omega
+    have next : 128 + v % 64 = b := by omega
+    exact ⟨high, by simp only [utf8Digits, if_neg low, if_pos high, lead, next]⟩
+  · cases h
+
+private theorem threeInverse {a b c v : Nat} (h : canonicalThree a b c = some v) :
+    v < 65536 ∧ (v < 55296 ∨ 57344 ≤ v) ∧ utf8Digits v = [a, b, c] := by
+  simp only [canonicalThree] at h
+  split at h
+  · rename_i good
+    have eq : valueThree a b c = v := Option.some.inj h
+    rcases good with ⟨lo, hi, cb, cc, min, nonsurrogate⟩
+    unfold continuation at cb cc
+    unfold valueThree at eq min
+    have low : ¬ v < 128 := by omega
+    have medium : ¬ v < 2048 := by omega
+    have high : v < 65536 := by omega
+    have lead : 224 + v / 4096 = a := by omega
+    have second : 128 + (v / 64) % 64 = b := by omega
+    have third : 128 + v % 64 = c := by omega
+    exact ⟨high, by rwa [← eq], by
+      simp only [utf8Digits, if_neg low, if_neg medium, if_pos high, lead, second, third]⟩
+  · cases h
+
+private theorem fourInverse {a b c d v : Nat} (h : canonicalFour a b c d = some v) :
+    65536 ≤ v ∧ v < 1114112 ∧ utf8Digits v = [a, b, c, d] := by
+  simp only [canonicalFour] at h
+  split at h
+  · rename_i good
+    have eq : valueFour a b c d = v := Option.some.inj h
+    rcases good with ⟨lo, hi, cb, cc, cd, min, max⟩
+    unfold continuation at cb cc cd
+    unfold valueFour at eq min max
+    have small : ¬ v < 128 := by omega
+    have medium : ¬ v < 2048 := by omega
+    have bmp : ¬ v < 65536 := by omega
+    have lead : 240 + v / 262144 = a := by omega
+    have second : 128 + (v / 4096) % 64 = b := by omega
+    have third : 128 + (v / 64) % 64 = c := by omega
+    have fourth : 128 + v % 64 = d := by omega
+    exact ⟨by omega, by omega, by
+      simp only [utf8Digits, if_neg small, if_neg medium, if_neg bmp, lead, second, third, fourth]⟩
+  · cases h
+
+private theorem headInverse {a : UInt8} {rest : Bytes} {v k : Nat}
+    (h : canonicalHead a rest = some (v, k)) :
+    k ≤ rest.length ∧ (k < 3 → v < 65536) ∧ v < 1114112 ∧
+      (v < 55296 ∨ 57344 ≤ v) ∧ utf8Bytes v = a :: rest.take k := by
+  unfold canonicalHead at h
+  split at h
+  · rename_i ascii
+    cases h
+    refine ⟨by omega, by omega, by omega, Or.inl (by omega), ?_⟩
+    simp [utf8Bytes, utf8Digits, ascii, byteRoundTrip]
+  · split at h
+    · cases rest with
+      | nil => cases h
+      | cons b rest =>
+        cases candidate : canonicalTwo a.toNat b.toNat with
+        | none => simp [candidate] at h
+        | some n =>
+          have fields : (n, 1) = (v, k) := by simpa [candidate] using h
+          have scalarEq : n = v := congrArg Prod.fst fields
+          have widthEq : 1 = k := congrArg Prod.snd fields
+          subst n
+          subst k
+          obtain ⟨small, bytes⟩ := twoInverse candidate
+          exact ⟨by simp only [List.length_cons]; omega, by omega, by omega, Or.inl (by omega), by
+            simp [utf8Bytes, bytes, byteRoundTrip, List.take]⟩
+    · split at h
+      · cases rest with
+        | nil => cases h
+        | cons b rest =>
+          cases rest with
+          | nil => cases h
+          | cons c rest =>
+            cases candidate : canonicalThree a.toNat b.toNat c.toNat with
+            | none => simp [candidate] at h
+            | some n =>
+              have fields : (n, 2) = (v, k) := by simpa [candidate] using h
+              have scalarEq : n = v := congrArg Prod.fst fields
+              have widthEq : 2 = k := congrArg Prod.snd fields
+              subst n
+              subst k
+              obtain ⟨small, nonsurrogate, bytes⟩ := threeInverse candidate
+              exact ⟨by simp only [List.length_cons]; omega, fun _ => small, by omega,
+                nonsurrogate, by simp [utf8Bytes, bytes, byteRoundTrip, List.take]⟩
+      · cases rest with
+        | nil => cases h
+        | cons b rest =>
+          cases rest with
+          | nil => cases h
+          | cons c rest =>
+            cases rest with
+            | nil => cases h
+            | cons d rest =>
+              cases candidate : canonicalFour a.toNat b.toNat c.toNat d.toNat with
+              | none => simp [candidate] at h
+              | some n =>
+                have fields : (n, 3) = (v, k) := by simpa [candidate] using h
+                have scalarEq : n = v := congrArg Prod.fst fields
+                have widthEq : 3 = k := congrArg Prod.snd fields
+                subst n
+                subst k
+                obtain ⟨min, max, bytes⟩ := fourInverse candidate
+                exact ⟨by simp only [List.length_cons]; omega, by omega, max, Or.inr (by omega), by
+                  simp [utf8Bytes, bytes, byteRoundTrip, List.take]⟩
+
+private def writeHexDigit (d : Nat) : UInt8 :=
+  (literal "0123456789abcdef").getD d 0
+
+private def hexDigit (d : Nat) : UInt8 :=
+  UInt8.ofNat (if d < 10 then 48 + d else 87 + d)
+
+private theorem hexDigitExact (d : Nat) (h : d < 16) : writeHexDigit d = hexDigit d := by
+  have index : d = 0 ∨ d = 1 ∨ d = 2 ∨ d = 3 ∨ d = 4 ∨ d = 5 ∨ d = 6 ∨ d = 7 ∨
+      d = 8 ∨ d = 9 ∨ d = 10 ∨ d = 11 ∨ d = 12 ∨ d = 13 ∨ d = 14 ∨ d = 15 := by omega
+  rcases index with h0 | h1 | h2 | h3 | h4 | h5 | h6 | h7 |
+      h8 | h9 | h10 | h11 | h12 | h13 | h14 | h15 <;> subst d <;> rfl
+
+private theorem nibbleExact (n : Nat) :
+    writeHexDigit (n % 16) = hexDigit (n % 16) :=
+  hexDigitExact _ (Nat.mod_lt _ (by decide))
+
+-- Shifting right by 12, 8, 4 or 0 and masking with F gives these
+-- four quotient residues. The writer emits the prefix and each byte separately.
+private def unitWrites (u : Nat) : List Bytes :=
+  [[92, 117], [writeHexDigit ((u / 4096) % 16)], [writeHexDigit ((u / 256) % 16)],
+    [writeHexDigit ((u / 16) % 16)], [writeHexDigit (u % 16)]]
+
+private def hexUnit (u : Nat) : Bytes :=
+  let q := u / 16
+  let p := q / 16
+  [92, 117, hexDigit ((p / 16) % 16), hexDigit (p % 16), hexDigit (q % 16), hexDigit (u % 16)]
+
+private theorem unitExact (u : Nat) : (unitWrites u).flatten = hexUnit u := by
+  have h1 : ((u / 16) / 16) = u / 256 := by omega
+  have h2 : (u / 256) / 16 = u / 4096 := by omega
+  simp only [unitWrites, hexUnit, h1, h2, nibbleExact] <;> rfl
+
+private def controlWrites (v : Nat) : List Bytes :=
+  if v = 8 then [[92, 98]]
+  else if v = 12 then [[92, 102]]
+  else if v = 10 then [[92, 110]]
+  else if v = 13 then [[92, 114]]
+  else if v = 9 then [[92, 116]]
+  else [[92, 117, 48, 48], [writeHexDigit ((v / 16) % 16)], [writeHexDigit (v % 16)]]
+
+private def controlBytes (v : Nat) : Bytes :=
+  if v = 8 then [92, 98]
+  else if v = 12 then [92, 102]
+  else if v = 10 then [92, 110]
+  else if v = 13 then [92, 114]
+  else if v = 9 then [92, 116]
+  else hexUnit v
+
+private theorem controlExact (v : Nat) (small : v < 32) :
+    (controlWrites v).flatten = controlBytes v := by
+  unfold controlWrites controlBytes
+  split <;> try rfl
+  split <;> try rfl
+  split <;> try rfl
+  split <;> try rfl
+  split <;> try rfl
+  have zero : (v / 16) / 16 = 0 := by omega
+  simp only [hexUnit, zero, nibbleExact] <;> rfl
+
+private def runeWrites (t : Ranges) (v : Nat) : List Bytes :=
+  if v = 34 ∨ v = 92 then [[92], [UInt8.ofNat v]]
+  else if printable t v then [utf8Bytes v]
+  else if v < 32 then controlWrites v
+  else if v < 65536 then unitWrites v
+  else
+    let d := v - 65536
+    unitWrites (55296 + (d / 1024) % 1024) ++ unitWrites (56320 + d % 1024)
+
+private def quoteSpan (t : Ranges) (v : Nat) (span : Bytes) : Bytes :=
+  if v = 34 then [92, 34]
+  else if v = 92 then [92, 92]
+  else if printable t v then span
+  else if v < 32 then controlBytes v
+  else if v < 65536 then hexUnit v
+  else hexUnit (55296 + (v - 65536) / 1024) ++ hexUnit (56320 + (v - 65536) % 1024)
+
+private theorem spanExact (t : Ranges) (v : Nat) (span : Bytes) (fits : v < 1114112)
+    (encoded : utf8Bytes v = span) : (runeWrites t v).flatten = quoteSpan t v span := by
+  by_cases quote : v = 34
+  · subst v
+    rfl
+  by_cases slash : v = 92
+  · subst v
+    rfl
+  simp only [runeWrites, quoteSpan, quote, slash, false_or, if_false]
+  split
+  · change utf8Bytes v ++ [] = span
+    simpa only [List.append_nil] using encoded
+  · split
+    · exact controlExact v (by assumption)
+    · split
+      · exact unitExact v
+      · have high : ((v - 65536) / 1024) % 1024 = (v - 65536) / 1024 := by omega
+        rw [high, List.flatten_append, unitExact, unitExact]
+
+private theorem controlBound (v : Nat) : (controlBytes v).length ≤ 6 := by
+  unfold controlBytes
+  split <;> try decide
+  split <;> try decide
+  split <;> try decide
+  split <;> try decide
+  split <;> decide
+
+private theorem spanBound (t : Ranges) (v : Nat) (span : Bytes) (width : span.length ≤ 4) :
+    (quoteSpan t v span).length ≤ (if v < 65536 then 6 else 12) := by
+  by_cases quote : v = 34
+  · subst v
+    decide
+  by_cases slash : v = 92
+  · subst v
+    decide
+  by_cases bmp : v < 65536
+  · simp only [quoteSpan, quote, slash, if_false, if_pos bmp]
+    split
+    · omega
+    · split
+      · exact controlBound v
+      · simp [hexUnit]
+  · simp only [quoteSpan, quote, slash, if_false, if_neg bmp]
+    split
+    · omega
+    · have large : ¬ v < 32 := by omega
+      simp [large, hexUnit, List.length_append]
+
+private def replacement : Bytes := [239, 191, 189]
+
+-- Length is a fuel for the number of iterations, not an input limit.
+-- A step consumes one byte plus its accepted continuation count.
+private def qBody (t : Ranges) : Nat → Bytes → List Bytes
+  | 0, _ | _, [] => []
+  | fuel + 1, a :: rest =>
+    match decodeHead a rest with
+    | none => replacement :: qBody t fuel rest
+    | some (v, k) => runeWrites t v ++ qBody t fuel (rest.drop k)
+
+private def quoteBody (t : Ranges) : Nat → Bytes → Bytes
+  | 0, _ | _, [] => []
+  | fuel + 1, a :: rest =>
+    match canonicalHead a rest with
+    | none => [239, 191, 189] ++ quoteBody t fuel rest
+    | some (v, k) => quoteSpan t v (a :: rest.take k) ++ quoteBody t fuel (rest.drop k)
+
+private def qWrites (t : Ranges) (x : Bytes) : List Bytes :=
+  [[34]] ++ qBody t x.length x ++ [[34]]
+
+private def quoted (t : Ranges) (x : Bytes) : Bytes :=
+  [34] ++ quoteBody t x.length x ++ [34]
+
+private theorem bodyExact (t : Ranges) (fuel : Nat) (x : Bytes) (enough : x.length ≤ fuel) :
+    (qBody t fuel x).flatten = quoteBody t fuel x ∧
+      (quoteBody t fuel x).length ≤ 6 * x.length := by
+  induction fuel generalizing x with
+  | zero =>
+    cases x with
+    | nil => exact ⟨rfl, by decide⟩
+    | cons a rest => simp at enough
+  | succ fuel ih =>
+    cases x with
+    | nil => exact ⟨rfl, by decide⟩
+    | cons a rest =>
+      simp only [List.length_cons] at enough
+      have restFuel : rest.length ≤ fuel := by omega
+      simp only [qBody, quoteBody, headExact]
+      cases step : canonicalHead a rest with
+      | none =>
+        obtain ⟨equal, bound⟩ := ih rest restFuel
+        refine ⟨?_, ?_⟩
+        · change replacement ++ (qBody t fuel rest).flatten =
+            [239, 191, 189] ++ quoteBody t fuel rest
+          rw [equal]
+        · simp only [List.length_append, List.length_cons, List.length_nil]
+          omega
+      | some p =>
+        obtain ⟨v, k⟩ := p
+        obtain ⟨hasBytes, small, fits, _, inverse⟩ := headInverse step
+        have suffixLength : (rest.drop k).length = rest.length - k := by simp
+        have suffixFuel : (rest.drop k).length ≤ fuel := by omega
+        obtain ⟨equal, bound⟩ := ih (rest.drop k) suffixFuel
+        have spanWidth : (a :: rest.take k).length ≤ 4 := by
+          rw [← inverse]
+          unfold utf8Bytes utf8Digits
+          split <;> try decide
+          split <;> try decide
+          split <;> decide
+        have cost := spanBound t v (a :: rest.take k) spanWidth
+        have charge : (quoteSpan t v (a :: rest.take k)).length ≤ 6 * (k + 1) := by
+          by_cases short : k < 3
+          · rw [if_pos (small short)] at cost
+            omega
+          · split at cost <;> omega
+        refine ⟨?_, ?_⟩
+        · rw [List.flatten_append, spanExact t v _ fits inverse, equal]
+        · simp only [List.length_append, List.length_cons]
+          omega
+
+private theorem qExact (t : Ranges) (x : Bytes) :
+    (qWrites t x).flatten = quoted t x ∧ (quoted t x).length ≤ 2 + 6 * x.length := by
+  obtain ⟨equal, bound⟩ := bodyExact t x.length x (Nat.le_refl _)
+  constructor
+  · simp [qWrites, quoted, List.flatten_append, equal]
+  · simp only [quoted, List.length_append, List.length_cons, List.length_nil]
+    omega
+
+private theorem identifierBody (t : Ranges) (fuel : Nat) (x : Bytes)
+    (enough : x.length ≤ fuel) (id : x.all idByte = true) : quoteBody t fuel x = x := by
+  induction fuel generalizing x with
+  | zero =>
+    cases x with
+    | nil => rfl
+    | cons a rest => simp at enough
+  | succ fuel ih =>
+    cases x with
+    | nil => rfl
+    | cons a rest =>
+      simp only [List.all_cons, Bool.and_eq_true] at id
+      have good := id.1
+      simp only [idByte, decide_eq_true_eq] at good
+      have ascii : a.toNat < 128 := by omega
+      have latin : a.toNat ≤ 255 := by omega
+      have quote : a.toNat ≠ 34 := by omega
+      have slash : a.toNat ≠ 92 := by omega
+      have print : printable t a.toNat = true := by
+        simp only [printable, if_pos latin, decide_eq_true_eq]
+        exact Or.inl ⟨by omega, by omega⟩
+      have restFuel : rest.length ≤ fuel := by
+        simp only [List.length_cons] at enough
+        omega
+      simp [quoteBody, canonicalHead, ascii, quoteSpan, quote, slash, print,
+        ih rest restFuel id.2]
+
+private theorem identifierQuoted (t : Ranges) (x : Bytes) (id : identifier x = true) :
+    (qWrites t x).flatten = [34] ++ x ++ [34] := by
+  simp only [identifier, Bool.and_eq_true] at id
+  rw [(qExact t x).1, quoted, identifierBody t x.length x (Nat.le_refl _) id.2]
+
+-- Actual utf8.valid_string success corresponds to this predicate through
+-- the accepted prefix ranges above. Inputs.utf8Valid remains abstract in D.
+private inductive CanonicalUtf8 : Bytes → Prop where
+  | empty : CanonicalUtf8 []
+  | next {a rest v k} : canonicalHead a rest = some (v, k) →
+      CanonicalUtf8 (rest.drop k) → CanonicalUtf8 (a :: rest)
+
+-- A certificate for a wholly canonical input gives a successful decode at
+-- each step of the native-style scan, including a literal U+FFFD at width 3.
+private inductive DecodesWithoutReplacement : Bytes → Prop where
+  | empty : DecodesWithoutReplacement []
+  | next {a rest v k} : decodeHead a rest = some (v, k) →
+      DecodesWithoutReplacement (rest.drop k) → DecodesWithoutReplacement (a :: rest)
+
+private theorem validUtf8Decodes {x : Bytes} (valid : CanonicalUtf8 x) :
+    DecodesWithoutReplacement x := by
+  induction valid with
+  | empty => exact .empty
+  | next head _ ih => exact .next ((headExact _ _).trans head) ih
+
+private def writeDecimalDigit (d : Nat) : UInt8 :=
+  (literal "0123456789").getD d 0
+
+private def decimalDigit (d : Nat) : UInt8 :=
+  UInt8.ofNat (48 + d)
+
+private theorem decimalDigitExact (d : Nat) (h : d < 10) :
+    writeDecimalDigit d = decimalDigit d := by
+  have index : d = 0 ∨ d = 1 ∨ d = 2 ∨ d = 3 ∨ d = 4 ∨
+      d = 5 ∨ d = 6 ∨ d = 7 ∨ d = 8 ∨ d = 9 := by omega
+  rcases index with h0 | h1 | h2 | h3 | h4 | h5 | h6 | h7 | h8 | h9 <;> subst d <;> rfl
+
+private def pairDigits (n : Nat) : Bytes :=
+  [writeDecimalDigit (n / 10), writeDecimalDigit (n % 10)]
+
+private def leadingDigits (n : Nat) : Bytes :=
+  if 10 ≤ n then pairDigits n else [writeDecimalDigit n]
+
+-- The base-100 loop prepends the leading group to the suffix pair. With
+-- 1 ≤ n ≤ 1000 the loop has at most one iteration and the final group fits
+-- in two slots. These are the populated bytes at the end of the scratch.
+private def integerSuffix (n : Nat) : Bytes :=
+  if 100 ≤ n then leadingDigits (n / 100) ++ pairDigits (n % 100)
+  else leadingDigits n
+
+private def nWrites (n : Int) : Option Bytes :=
+  if 1 ≤ n ∧ n ≤ 1000 then some ((integerSuffix n.toNat).take 40) else none
+
+-- Independent decimal specification. Divide by ten until the leading
+-- digit, emitting remainders in reverse order of discovery.
+private def decimalLoop : Nat → Nat → Bytes
+  | 0, _ => []
+  | fuel + 1, n =>
+    if n < 10 then [decimalDigit n]
+    else decimalLoop fuel (n / 10) ++ [decimalDigit (n % 10)]
+
+private def decimal (n : Nat) : Bytes :=
+  decimalLoop (n + 1) n
+
+private theorem leadingExact (fuel n : Nat) (h : n < 100) :
+    leadingDigits n = decimalLoop (fuel + 2) n := by
+  by_cases small : n < 10
+  · have first : ¬ 10 ≤ n := by omega
+    simp only [leadingDigits, if_neg first, decimalLoop, if_pos small, decimalDigitExact n small]
+  · have first : 10 ≤ n := by omega
+    have tens : n / 10 < 10 := by omega
+    have ones : n % 10 < 10 := by omega
+    simp only [leadingDigits, if_pos first, pairDigits, decimalLoop, if_neg small, if_pos tens,
+      decimalDigitExact _ tens, decimalDigitExact _ ones] <;> rfl
+
+private theorem lastPair (fuel n : Nat) (h : 100 ≤ n) :
+    decimalLoop (fuel + 2) n =
+      decimalLoop fuel (n / 100) ++
+        [decimalDigit ((n % 100) / 10), decimalDigit ((n % 100) % 10)] := by
+  have first : ¬ n < 10 := by omega
+  have second : ¬ n / 10 < 10 := by omega
+  have q : (n / 10) / 10 = n / 100 := by omega
+  have tens : (n / 10) % 10 = (n % 100) / 10 := by omega
+  have ones : n % 10 = (n % 100) % 10 := by omega
+  simp only [decimalLoop, if_neg first, if_neg second, q, tens, ones, List.append_assoc] <;> rfl
+
+private theorem suffixExact (n : Nat) (lo : 1 ≤ n) (hi : n ≤ 1000) :
+    integerSuffix n = decimal n := by
+  by_cases paired : 100 ≤ n
+  · have fuel : n + 1 = (n - 3 + 2) + 2 := by omega
+    have lead : n / 100 < 100 := by omega
+    have tens : (n % 100) / 10 < 10 := by omega
+    have ones : (n % 100) % 10 < 10 := by omega
+    rw [integerSuffix, if_pos paired, decimal, fuel, lastPair _ _ paired,
+      ← leadingExact (n - 3) _ lead]
+    simp only [pairDigits, decimalDigitExact _ tens, decimalDigitExact _ ones]
+  · have fuel : n + 1 = (n - 1) + 2 := by omega
+    have lead : n < 100 := by omega
+    rw [integerSuffix, if_neg paired, decimal, fuel]
+    exact leadingExact _ _ lead
+
+private theorem leadingLength (n : Nat) :
+    1 ≤ (leadingDigits n).length ∧ (leadingDigits n).length ≤ 2 := by
+  unfold leadingDigits
+  split <;> decide
+
+private theorem suffixLength (n : Nat) :
+    1 ≤ (integerSuffix n).length ∧ (integerSuffix n).length ≤ 4 := by
+  unfold integerSuffix
+  split
+  · obtain ⟨lo, hi⟩ := leadingLength (n / 100)
+    simp only [List.length_append, pairDigits, List.length_cons, List.length_nil]
+    constructor <;> omega
+  · obtain ⟨lo, hi⟩ := leadingLength n
+    exact ⟨lo, by omega⟩
+
+-- Write indices are in 136..139, and the exact populated suffix fits the
+-- 40-byte copy target. There is no sign, prefix, or terminator in the view.
+private theorem integerStorage (n : Nat) :
+    136 ≤ 140 - (integerSuffix n).length ∧
+      140 - (integerSuffix n).length ≤ 139 ∧
+      1 ≤ (integerSuffix n).length ∧ (integerSuffix n).length ≤ 4 := by
+  obtain ⟨lo, hi⟩ := suffixLength n
+  exact ⟨by omega, by omega, lo, hi⟩
+
+private theorem copyWhole (xs : Bytes) (room : Nat) (fits : xs.length ≤ room) :
+    xs.take room = xs := by
+  induction xs generalizing room with
+  | nil => cases room <;> rfl
+  | cons a xs ih =>
+    cases room with
+    | zero => simp at fits
+    | succ room =>
+      have enough : xs.length ≤ room := by
+        simp only [List.length_cons] at fits
+        omega
+      change a :: xs.take room = a :: xs
+      rw [ih room enough]
+
+private theorem nExact (n : Int) (lo : 1 ≤ n) (hi : n ≤ 1000) :
+    nWrites n = some (decimal n.toNat) ∧
+      1 ≤ (decimal n.toNat).length ∧ (decimal n.toNat).length ≤ 4 := by
+  have natLo : 1 ≤ n.toNat := by omega
+  have natHi : n.toNat ≤ 1000 := by omega
+  obtain ⟨_, _, lenLo, lenHi⟩ := integerStorage n.toNat
+  have copyFits : (integerSuffix n.toNat).length ≤ 40 := by omega
+  have copy := copyWhole (integerSuffix n.toNat) 40 copyFits
+  have exactSuffix := suffixExact n.toNat natLo natHi
+  refine ⟨by rw [nWrites, if_pos ⟨lo, hi⟩, copy, exactSuffix], ?_⟩
+  rw [← exactSuffix]
+  exact ⟨lenLo, lenHi⟩
+
+private def scalar (t : Ranges) : Codec :=
+  ⟨fun x => some (qWrites t x).flatten, nWrites⟩
+
+private def specifiedScalar (t : Ranges) : Codec :=
+  ⟨fun x => some (quoted t x),
+    fun n => if 1 ≤ n ∧ n ≤ 1000 then some (decimal n.toNat) else none⟩
+
+private theorem scalarAgrees (t : Ranges) : scalar t = specifiedScalar t := by
+  have str : (fun x => some (qWrites t x).flatten) = fun x => some (quoted t x) := by
+    funext x
+    rw [(qExact t x).1]
+  have num : nWrites =
+      fun n => if 1 ≤ n ∧ n ≤ 1000 then some (decimal n.toNat) else none := by
+    funext n
+    by_cases guard : 1 ≤ n ∧ n ≤ 1000
+    · rw [if_pos guard]
+      exact (nExact n guard.1 guard.2).1
+    · simp [nWrites, guard]
+  unfold scalar specifiedScalar
+  rw [str, num]
+
+private theorem savedAtoms {V : Type} {u : Inputs V} {v : View V}
+    {s : Selection Options} {r : Request R} (t : Ranges)
+    (saved : D (upstream u) v s r) : AtomsOK (scalar t) r := by
+  obtain ⟨op, _, operation, valid, sink⟩ := savedGuard saved
+  have facts := savedFacts operation valid sink
+  have string (x : Bytes) : StringOK (scalar t) x := by
+    obtain ⟨equal, bound⟩ := qExact t x
+    exact ⟨quoted t x, congrArg some equal, bound⟩
+  refine ⟨string r.tail.id, ?_, fun _ => string r.tail.cursor,
+    fun _ => string r.tail.destination⟩
+  intro positive
+  have limit : r.tail.size ≤ 1000 := by
+    by_cases tasks : op = .tasksList
+    · have page : 0 ≤ r.tail.size ∧ r.tail.size ≤ 1000 := by
+        simpa only [paging, if_pos tasks] using facts.page
+      exact page.2
+    · have noSize := (noPage facts tasks).1
+      omega
+  have lo : 1 ≤ r.tail.size := by omega
+  exact ⟨decimal r.tail.size.toNat, (nExact r.tail.size lo limit).1,
+    (nExact r.tail.size lo limit).2⟩
+
+private theorem savedScalarImage {V : Type} {u : Inputs V} {v : View V}
+    {s : Selection Options} {r : Request R} (t : Ranges)
+    (saved : D (upstream u) v s r) :
+    ∃ op i b, r.readerOp = some op ∧ ByteWitness (upstream u) r s.fields op i ∧
+      buildVars u (scalar t) r = some b ∧ varImage (scalar t) r = some b ∧
+      buildVars u (specifiedScalar t) r = some b ∧ varImage (specifiedScalar t) r = some b ∧
+      0 < b.length ∧ b.length ≤ 65536 := by
+  obtain ⟨op, i, b, operation, doc, built, image, positive, bounded⟩ :=
+    generatedDocumentAndVariables saved (savedAtoms t saved)
+  have eq := scalarAgrees t
+  refine ⟨op, i, b, operation, doc, built, image, ?_, ?_, positive, bounded⟩
+  · rwa [← eq]
+  · rwa [← eq]
+
+-- Same reviewed saved domain and hand-authored image literals. No fixture
+-- scalar substitutions are used. These ASCII cases are uniform in t.
+private theorem scalarLiteralFixtures (t : Ranges) (f : Fixture) :
+    D (upstream fixtureInputs) (fixtureView f) (fixtureSelection f) (fixtureRequest f) ∧
+      buildVars fixtureInputs (scalar t) (fixtureRequest f) = some (fixtureBytes f) ∧
+      varImage (scalar t) (fixtureRequest f) = some (fixtureBytes f) := by
+  refine ⟨concreteSaved f, ?_, ?_⟩ <;> cases f <;> rfl
+
+-- The abstract validity predicate in D can admit a malformed cursor.
+-- A production text check rejects it, but the Q lemma still models its bytes.
+private def malformedOptions : Options :=
+  { fixtureOptions .tasksCursor with
+    value := fun k => if k = .cursor then [255] else (fixtureOptions .tasksCursor).value k }
+
+private def malformedSelection : Selection Options :=
+  { fixtureSelection .tasksCursor with
+    parsed := { fixtureParsed .tasksCursor with tail := malformedOptions } }
+
+private def malformedInputs : Inputs Fixture :=
+  { fixtureInputs with selectRest := fun _ => some malformedSelection.parsed,
+    utf8Valid := fun _ => true }
+
+private def malformedRequest : Request R :=
+  ⟨some .tasksList, { fixtureTail .tasksCursor with cursor := [255] }⟩
+
+private theorem malformedSaved (t : Ranges) :
+    D (upstream malformedInputs) (fixtureView .tasksCursor) malformedSelection malformedRequest ∧
+    (scalar t).str malformedRequest.tail.cursor = some [34, 239, 191, 189, 34] :=
+  ⟨⟨rfl, rfl, rfl⟩, rfl⟩
+
+-- Literal controls for both encodings. This small table is a mathematical
+-- witness only. It does not stand in for the complete audited print table.
+private def witnessRanges : Ranges :=
+  [(233, 233), (837, 837), (65533, 65533), (128512, 128512)]
+
+private theorem quoteLiteralWitnesses :
+    (qWrites witnessRanges [34, 92, 47, 39, 32, 60, 62, 38]).flatten =
+      literal "\"\\\"\\\\/' <>&\"" ∧
+    (qWrites witnessRanges [8, 12, 10, 13, 9, 31, 127]).flatten =
+      literal "\"\\b\\f\\n\\r\\t\\u001f\\u007f\"" ∧
+    (qWrites witnessRanges [194, 160, 195, 169, 204, 128, 205, 133, 226, 128, 168,
+      226, 128, 169, 239, 187, 191]).flatten =
+      literal "\"\\u00a0" ++ [195, 169] ++ literal "\\u0300" ++ [205, 133] ++
+        literal "\\u2028\\u2029\\ufeff\"" ∧
+    (qWrites witnessRanges [240, 159, 152, 128, 244, 143, 191, 191]).flatten =
+      [34, 240, 159, 152, 128] ++ literal "\\udbff\\udfff\"" ∧
+    (qWrites witnessRanges [237, 160, 128, 239, 191, 189, 194, 65, 244, 144, 128, 128]).flatten =
+      [34, 239, 191, 189, 239, 191, 189, 239, 191, 189, 239, 191, 189, 239, 191, 189,
+        65, 239, 191, 189, 239, 191, 189, 239, 191, 189, 239, 191, 189, 34] ∧
+    (qWrites [] [239, 191, 189, 255, 240, 159]).flatten =
+      literal "\"\\ufffd" ++ [239, 191, 189, 239, 191, 189, 239, 191, 189, 34] :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+private theorem numberLiteralWitnesses :
+    nWrites (-1) = none ∧ nWrites 0 = none ∧ nWrites 1 = some (literal "1") ∧
+    nWrites 9 = some (literal "9") ∧ nWrites 10 = some (literal "10") ∧
+    nWrites 42 = some (literal "42") ∧ nWrites 99 = some (literal "99") ∧
+    nWrites 100 = some (literal "100") ∧ nWrites 101 = some (literal "101") ∧
+    nWrites 109 = some (literal "109") ∧ nWrites 110 = some (literal "110") ∧
+    nWrites 999 = some (literal "999") ∧ nWrites 1000 = some (literal "1000") ∧
+    nWrites 1001 = none :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
 end WrikeVariables
