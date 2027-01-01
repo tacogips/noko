@@ -2209,7 +2209,8 @@ class ShellTaskBodies(unittest.TestCase):
         for task in VECTOR_ROWS:
             script = tasks[f"verify:{task}"]["run"]
             modes = MODES if task == "gmail-write" else (None,)
-            for mode in modes:
+            for position, mode in enumerate(modes):
+                earlier_grids = tuple(f"{earlier_mode}/odin.txt" for earlier_mode in modes[:position])
                 native = ('name == "odin-vectors"' if mode is None
                           else f'invoked == str(run / "{mode}/vectors")')
                 native_file = "vectors/odin.txt" if mode is None else f"{mode}/odin.txt"
@@ -2225,13 +2226,15 @@ class ShellTaskBodies(unittest.TestCase):
                     with self.subTest(task=task, mode=mode, mutation=case):
                         old = '        print(f"{prefix} {i}")'
                         new = f"        if {condition}:\n            {body}\n{old}"
-                        delayed_wrapper_mutation = mode == "speed" and case == "wrapper value"
+                        delayed_wrapper_mutation = position > 0 and case == "wrapper value"
                         if delayed_wrapper_mutation:
-                            # Gmail emits one wrapper grid before the loop. Let none compare it first.
+                            # Gmail shares one wrapper grid. Let the earlier modes compare it first.
                             old = "    emit_grid(task)"
                             new = (f"    if {native}:\n"
                                    f"        wrapper = run / {wrapper_file!r}\n"
-                                   "        original = (run / 'none/odin.txt').read_bytes()\n"
+                                   f"        original = (run / {earlier_grids[0]!r}).read_bytes()\n"
+                                   f"        for earlier_grid in {earlier_grids[1:]!r}:\n"
+                                   "            expect_product(run / earlier_grid, original)\n"
                                    "        expect_product(wrapper, original)\n"
                                    f"        wrapper.write_bytes(original.replace({first!r}, {second!r}, 1))\n"
                                    f"{old}")
@@ -2252,7 +2255,8 @@ class ShellTaskBodies(unittest.TestCase):
                             self.assertEqual(logs.products[wrapper_file], altered if case == "wrapper value" else grid)
                             self.assertIn(path, done.stdout + done.stderr)
                             if delayed_wrapper_mutation:
-                                self.assertEqual(logs.products["none/odin.txt"], grid)
+                                for earlier_grid in earlier_grids:
+                                    self.assertEqual(logs.products[earlier_grid], grid)
 
     def test_docs_helper_path_cannot_change(self):
         tasks = tomllib.loads((ROOT / "mise.toml").read_text())["tasks"]
