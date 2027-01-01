@@ -1180,6 +1180,7 @@ check_inventory_finish :: proc(t: ^testing.T, p: ^Process, r: ^Cleanup_Probe, ro
 		r.process = nil
 	}
 	r.now, r.final_ms, r.final_stop = 9999, row.ms, row.stop
+	r.refuse = row.refuse
 	r.give_up = now_ms() + 30_000
 	deadline := Deadline{now = cleanup_now, stop = cleanup_stop, data = r, at = 10_000, limited = true}
 	reason: string
