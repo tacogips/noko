@@ -66,14 +66,14 @@ a nonblank text state, and either keyed questions or text and text-list fields.
 
 The parent issues a private anonymous read pipe for the authorized destination,
 method, model, workspace and generation. Pass its decimal descriptor number
-twice and keep credentials out of argv and the environment. Write 1–4096
+twice and keep credentials out of argv and the environment. Write 1-4096
 visible ASCII bytes excluding colon, then close the writer so the command can
 observe EOF. The CLI treats the matching arguments as the local operator's
 authorization. Remote account identity is determined by the provider.
 
 The optional revocation descriptor is a separate private anonymous read pipe.
 Writing any data or closing its writer revokes the invocation. Both descriptor
-numbers must be in 3–65535 and their pipes must be distinct from stdio and each
+numbers must be in 3-65535 and their pipes must be distinct from stdio and each
 other. The deadline is 60000 ms by default and at most 60000 ms, covering input
 through publication.
 

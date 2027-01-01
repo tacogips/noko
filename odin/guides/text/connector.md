@@ -46,7 +46,7 @@ Choose one role per account. Pass the operation name unchanged as `--grant`.
 | deleter | `projects.delete`, `projects.restore`, `keys.delete`, `keys.restore`, `overrides.delete` |
 | admin | `billing.get`, `billing.link`, `billing.unlink` |
 
-Sign in with the role you need. For example, use one of these commands.
+Sign in for your role.
 
 ```sh
 noko google auth login --account cloud-read --service google-service:reader --no-browser --timeout 300
@@ -56,9 +56,9 @@ noko google auth login --account cloud-write --service google-service:writer --n
 Finish in the running command. If it expires, rerun login and use the fresh sign-in link.
 Never paste a callback URL.
 
-`services.list` lists enabled services only, using a project number. Use independently
-granted `projects.get` to find the number in `projects/N`. Use `services.get` to check a
-named service, including disabled state. A missing list entry does not prove it is disabled.
+`services.list` takes a project number and lists enabled services only.
+Get the number in `projects/N` via separately granted `projects.get`.
+Check a service with `services.get`. Absence from the list does not prove it is disabled.
 
 Preview each change with `--plan`. Review the target and effect before confirming it.
 
@@ -69,13 +69,12 @@ noko connector google-service services.enable --account cloud-write --grant serv
 noko connector google-service keys.create --account cloud-write --grant keys.create --project 123456789 --service api.example --plan
 ```
 
-Use the ID and digest from the reviewed preview and keep the same account and target.
-Status takes the ID and uses the saved target. Workflow planning uses `--plan --snapshot SNAPSHOT --step STEP`.
+Apply the reviewed preview ID and digest to the same account and target.
+Status uses the ID and saved target. Plan workflows with `--plan --snapshot SNAPSHOT --step STEP`.
 
-For a stored workflow, put the operation, account and typed operands in its native
-step. Register the workflow and copy the snapshot from `noko workflow catalog show`.
-Preview the named step with that exact snapshot. Supply the returned ID and confirmation
-as launch arguments. The approval expires after five minutes.
+Register a workflow with operation, account and typed operands in its native step.
+Copy the exact snapshot from `noko workflow catalog show`, preview that step
+and launch with its ID and confirmation within five minutes of approval.
 
 ```sh
 noko connector google-service services.enable --account cloud-write --grant services.enable --plan --snapshot "$SNAPSHOT" --step enable
@@ -84,10 +83,9 @@ noko workflow resume --store "$RUNSTORE" --run-id 1 --authorize-launch --connect
 noko connector google-service services.enable --account cloud-write --grant services.enable --status "$ID"
 ```
 
-Resume uses the saved snapshot and never repeats a started change. Use the connector
-status command to check the effect after an interruption. Status can continue polling
-a saved operation after the approval expires. If the service reply was lost before Noko
-could save an operation identifier, status reports `outcome_unknown`.
+Resume uses the saved snapshot and never repeats a started change.
+After interruption, status can poll saved operations even after approval expires.
+If the reply was lost before Noko saved the operation ID, status reports `outcome_unknown`.
 
 
 Use `noko service effects --profile reader --id noko.document.detect` to compare the direct
@@ -98,8 +96,8 @@ The comparison opens no installation and conveys no directory access.
 
 ## Wrike, Resend and Google Document OCR
 
-On macOS, list the executable operations with offline help. Each entry shows the
-canonical grant, an example, the effect and required account authority.
+On macOS, offline lists show each executable operation's canonical grant,
+example, effect and required account authority.
 
 ```sh
 noko connector wrike --help --operations
@@ -110,9 +108,8 @@ noko connector resend emails.send --help --operation
 noko connector google-document-ocr projects.locations.processors.process --help --operation
 ```
 
-Use the exact operation suffix shown in the list for operation help. For a
-saved workflow, use `FAMILY.OP` in the node's `native.op` and register the
-definition with `noko workflow register FILE --output json`. Get the snapshot
+Use the exact listed suffix for operation help. Set `native.op` to `FAMILY.OP`.
+Register with `noko workflow register FILE --output json` and get the snapshot
 with `noko workflow catalog show ID`. Launch authority is supplied separately
 with the exact `--connector-grant FAMILY.OP@ACCOUNT` and the reviewed rights
 for that operation. See `docs/connectors/service-workflow-discovery.md` for
