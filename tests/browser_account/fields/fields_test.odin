@@ -31,7 +31,7 @@ input_difference :: proc(headers, literals: []lw.Header, bytes: []Header_Bytes) 
 		if name != literal.name || headers[i].name != literal.name ||
 		   raw_data(headers[i].name) != raw_data(name) {return "input.name"}
 		if value != literal.value || headers[i].value != literal.value ||
-		   (len(value) != 0 && raw_data(headers[i].value) != raw_data(value)) {return "input.value"}
+		   raw_data(headers[i].value) != raw_data(value) {return "input.value"}
 	}
 	return ""
 }
@@ -72,7 +72,8 @@ observe_fetch_probe :: proc(probe: Fetch_Probe) -> (actual: lw.Account_Fields, f
 account_fetch_observations :: proc(t: ^testing.T) {
 	site := lw.Header{"Sec-Fetch-Site", "same-origin"}
 	mode := lw.Header{"Sec-Fetch-Mode", "same-origin"}
-	dest := lw.Header{"Sec-Fetch-Dest", ""}
+	dest := lw.Header{"Sec-Fetch-Dest", "empty"}
+	legacy_dest := lw.Header{"Sec-Fetch-Dest", ""}
 
 	probes := [?]Fetch_Probe{
 		// Partial input comparison only. Ceremony 1222/2, input 1047, uses
@@ -86,7 +87,7 @@ account_fetch_observations :: proc(t: ^testing.T) {
 		// The first-wins control must first differ at duplicate-site, field site.
 		{"duplicate-site", {site, mode, dest, {"sEc-FeTcH-sItE", "same-origin"}}, {.duplicate, .exact, .exact, false, false}},
 		{"duplicate-mode", {site, mode, dest, {"sEc-FeTcH-mOdE", "same-origin"}}, {.exact, .duplicate, .exact, false, false}},
-		{"duplicate-dest", {site, mode, dest, {"sEc-FeTcH-dEsT", ""}}, {.exact, .exact, .duplicate, false, false}},
+		{"duplicate-dest", {site, mode, dest, {"sEc-FeTcH-dEsT", "empty"}}, {.exact, .exact, .duplicate, false, false}},
 		{"wrong-then-exact", {{"Sec-Fetch-Site", "cross-site"}, mode, dest, site}, {.duplicate, .exact, .exact, false, false}},
 		{"exact-then-wrong", {site, mode, dest, {"Sec-Fetch-Site", "cross-site"}}, {.duplicate, .exact, .exact, false, false}},
 		{"third-occurrence", {site, mode, dest, {"Sec-Fetch-Site", "cross-site"}, site}, {.duplicate, .exact, .exact, false, false}},
@@ -109,6 +110,50 @@ account_fetch_observations :: proc(t: ^testing.T) {
 		{"x-RiElA-cSrF", {site, mode, dest, {"x-RiElA-cSrF", ""}}, {.exact, .exact, .exact, false, true}},
 		{"x-RiElA-Synthetic", {site, mode, dest, {"x-RiElA-Synthetic", ""}}, {.exact, .exact, .exact, false, true}},
 		{"forbidden-after-duplicate", {site, mode, dest, site, {"aUtHoRiZaTiOn", ""}, {"X-Riela-Profile", ""}}, {.duplicate, .exact, .exact, true, true}},
+
+		// Displaced zero-length inputs, in their original relative order.
+		{"legacy-ceremony-1222-fetch", {site, mode, legacy_dest}, {.exact, .exact, .wrong, false, false}},
+		{"legacy-absent-site", {mode, legacy_dest}, {.absent, .exact, .wrong, false, false}},
+		{"legacy-absent-mode", {site, legacy_dest}, {.exact, .absent, .wrong, false, false}},
+		{"legacy-duplicate-site", {site, mode, legacy_dest, {"sEc-FeTcH-sItE", "same-origin"}}, {.duplicate, .exact, .wrong, false, false}},
+		{"legacy-duplicate-mode", {site, mode, legacy_dest, {"sEc-FeTcH-mOdE", "same-origin"}}, {.exact, .duplicate, .wrong, false, false}},
+		{"legacy-duplicate-dest", {site, mode, legacy_dest, {"sEc-FeTcH-dEsT", ""}}, {.exact, .exact, .duplicate, false, false}},
+		{"legacy-wrong-then-exact", {{"Sec-Fetch-Site", "cross-site"}, mode, legacy_dest, site}, {.duplicate, .exact, .wrong, false, false}},
+		{"legacy-exact-then-wrong", {site, mode, legacy_dest, {"Sec-Fetch-Site", "cross-site"}}, {.duplicate, .exact, .wrong, false, false}},
+		{"legacy-third-occurrence", {site, mode, legacy_dest, {"Sec-Fetch-Site", "cross-site"}, site}, {.duplicate, .exact, .wrong, false, false}},
+		{"legacy-cross-site", {{"Sec-Fetch-Site", "cross-site"}, mode, legacy_dest}, {.wrong, .exact, .wrong, false, false}},
+		{"legacy-navigate", {site, {"Sec-Fetch-Mode", "navigate"}, legacy_dest}, {.exact, .wrong, .wrong, false, false}},
+		{"legacy-empty-site", {{"Sec-Fetch-Site", ""}, mode, legacy_dest}, {.wrong, .exact, .wrong, false, false}},
+		{"legacy-Same-Origin", {{"Sec-Fetch-Site", "Same-Origin"}, mode, legacy_dest}, {.wrong, .exact, .wrong, false, false}},
+		{"legacy-comma-list", {site, {"Sec-Fetch-Mode", "same-origin, same-origin"}, legacy_dest}, {.exact, .wrong, .wrong, false, false}},
+		{"legacy-trailing-space", {site, {"Sec-Fetch-Mode", "same-origin "}, legacy_dest}, {.exact, .wrong, .wrong, false, false}},
+		{"legacy-X-Riela", {site, mode, legacy_dest, {"X-Riela", ""}}, {.exact, .exact, .wrong, false, false}},
+		{"legacy-Authorization-X", {site, mode, legacy_dest, {"Authorization-X", ""}}, {.exact, .exact, .wrong, false, false}},
+		{"legacy-Authorization", {site, mode, legacy_dest, {"Authorization", ""}}, {.exact, .exact, .wrong, true, false}},
+		{"legacy-X-Riela-Profile", {site, mode, legacy_dest, {"X-Riela-Profile", ""}}, {.exact, .exact, .wrong, false, true}},
+		{"legacy-x-RiElA-cSrF", {site, mode, legacy_dest, {"x-RiElA-cSrF", ""}}, {.exact, .exact, .wrong, false, true}},
+		{"legacy-x-RiElA-Synthetic", {site, mode, legacy_dest, {"x-RiElA-Synthetic", ""}}, {.exact, .exact, .wrong, false, true}},
+		{"legacy-forbidden-after-duplicate", {site, mode, legacy_dest, site, {"aUtHoRiZaTiOn", ""}, {"X-Riela-Profile", ""}}, {.duplicate, .exact, .wrong, true, true}},
+
+		{"dest-name", {site, mode, {"sEc-FeTcH-dEsT", "empty"}}, {.exact, .exact, .exact, false, false}},
+		{"dest-value-case", {site, mode, {"Sec-Fetch-Dest", "Empty"}}, {.exact, .exact, .wrong, false, false}},
+		{"dest-leading-sp", {site, mode, {"Sec-Fetch-Dest", " empty"}}, {.exact, .exact, .wrong, false, false}},
+		{"dest-trailing-sp", {site, mode, {"Sec-Fetch-Dest", "empty "}}, {.exact, .exact, .wrong, false, false}},
+		{"dest-leading-tab", {site, mode, {"Sec-Fetch-Dest", "\tempty"}}, {.exact, .exact, .wrong, false, false}},
+		{"dest-trailing-tab", {site, mode, {"Sec-Fetch-Dest", "empty\t"}}, {.exact, .exact, .wrong, false, false}},
+		{"dest-ows-only", {site, mode, {"Sec-Fetch-Dest", " \t"}}, {.exact, .exact, .wrong, false, false}},
+		{"dest-interior", {site, mode, {"Sec-Fetch-Dest", "em pty"}}, {.exact, .exact, .wrong, false, false}},
+		{"dest-quoted", {site, mode, {"Sec-Fetch-Dest", "\"empty\""}}, {.exact, .exact, .wrong, false, false}},
+		{"dest-list", {site, mode, {"Sec-Fetch-Dest", "empty, empty"}}, {.exact, .exact, .wrong, false, false}},
+		{"dest-iframe", {site, mode, {"Sec-Fetch-Dest", "iframe"}}, {.exact, .exact, .wrong, false, false}},
+		{"dest-suffix", {site, mode, {"Sec-Fetch-Dest-X", "empty"}}, {.exact, .exact, .absent, false, false}},
+		{"dest-equal", {site, mode, {"Sec-Fetch-Dest", "empty"}, {"Sec-Fetch-Dest", "empty"}}, {.exact, .exact, .duplicate, false, false}},
+		{"dest-zero-pair", {site, mode, {"Sec-Fetch-Dest", ""}, {"Sec-Fetch-Dest", ""}}, {.exact, .exact, .duplicate, false, false}},
+		{"dest-zero-first", {site, mode, {"Sec-Fetch-Dest", ""}, {"Sec-Fetch-Dest", "empty"}}, {.exact, .exact, .duplicate, false, false}},
+		{"dest-zero-last", {site, mode, {"Sec-Fetch-Dest", "empty"}, {"Sec-Fetch-Dest", ""}}, {.exact, .exact, .duplicate, false, false}},
+		{"dest-wrong-first", {site, mode, {"Sec-Fetch-Dest", "document"}, {"Sec-Fetch-Dest", "empty"}}, {.exact, .exact, .duplicate, false, false}},
+		{"dest-wrong-last", {site, mode, {"Sec-Fetch-Dest", "empty"}, {"Sec-Fetch-Dest", "document"}}, {.exact, .exact, .duplicate, false, false}},
+		{"dest-third", {site, mode, {"Sec-Fetch-Dest", "empty"}, {"Sec-Fetch-Dest", ""}, {"Sec-Fetch-Dest", "empty"}}, {.exact, .exact, .duplicate, false, false}},
 	}
 
 	first_probe, first_field := "", ""
@@ -130,4 +175,26 @@ account_fetch_observations :: proc(t: ^testing.T) {
 		first_probe, first_field = "zero", zero_field
 	}
 	testing.expectf(t, first_field == "", "%s: %s", first_probe, first_field)
+}
+
+@(test)
+account_dest_token :: proc(t: ^testing.T) {
+	probe := Fetch_Probe{
+		"account_dest_token",
+		{{"Sec-Fetch-Site", "same-origin"}, {"Sec-Fetch-Mode", "same-origin"}, {"Sec-Fetch-Dest", "empty"}},
+		{.exact, .exact, .exact, false, false},
+	}
+	_, field := observe_fetch_probe(probe)
+	testing.expectf(t, field == "", "%s: %s", probe.id, field)
+}
+
+@(test)
+account_dest_zero_bytes :: proc(t: ^testing.T) {
+	probe := Fetch_Probe{
+		"account_dest_zero_bytes",
+		{{"Sec-Fetch-Site", "same-origin"}, {"Sec-Fetch-Mode", "same-origin"}, {"Sec-Fetch-Dest", ""}},
+		{.exact, .exact, .wrong, false, false},
+	}
+	_, field := observe_fetch_probe(probe)
+	testing.expectf(t, field == "", "%s: %s", probe.id, field)
 }
