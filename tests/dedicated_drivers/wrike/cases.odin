@@ -95,6 +95,7 @@ preparation_refusals :: proc(pem: []u8) -> bool {
 	fresh: Peer
 	defer destroy(&fresh)
 	occupied := Peer{port = 17}
+	defer destroy(&occupied)
 	if prepare(nil, 1, pem) || prepare(&fresh, 0, pem) || prepare(&fresh, 1, nil) ||
 	   prepare(&occupied, 1, pem) || occupied.port != 17 || occupied.initialized ||
 	   prepare(&fresh, 1, transmute([]u8)"text without a certificate") ||
@@ -168,13 +169,13 @@ private_store_cases :: proc(peer: ^Peer) -> bool {
 	// required by auth.open, which rejects symlinked path components.
 	tmp := posix.getenv("TMPDIR")
 	resolved, pattern: [posix.PATH_MAX]u8
-	if tmp == nil || posix.realpath(tmp, &resolved[0]) == nil {return false}
-	base := string(cstring(&resolved[0]))
+	if tmp == nil || posix.realpath(tmp, raw_data(resolved[:])) == nil {return false}
+	base := string(cstring(raw_data(resolved[:])))
 	suffix :: "/wrike-offline.XXXXXXXX"
 	if len(base) + len(suffix) >= len(pattern) {return false}
 	copy(pattern[:], base)
 	copy(pattern[len(base):], suffix)
-	path := posix.mkdtemp(&pattern[0])
+	path := posix.mkdtemp(raw_data(pattern[:]))
 	if path == nil {return false}
 
 	dir := posix.open(path, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
@@ -224,10 +225,10 @@ store_cases :: proc(peer: ^Peer, dir: posix.FD, path: string) -> bool {
 
 	generation, logged := wrike.login(&env, {policy = &policy, token = "synthetic-access"})
 	reader, reader_active, inspected := wrike.inspect(&env, policy.account, HOST, a)
-	_, _, foreign := wrike.inspect(&env, policy.account, "app-eu.wrike.com", a)
+	_, _, other_host_status := wrike.inspect(&env, policy.account, "app-eu.wrike.com", a)
 	_, _, unowned := wrike.inspect(&wrong_owner, policy.account, HOST, a)
 	if generation != 1 || logged != .Ok || !matches_reader(&reader, reader_active, inspected, &policy) ||
-	   foreign != .Conflict || unowned != .Invalid {
+	   other_host_status != .Conflict || unowned != .Invalid {
 		return false
 	}
 
@@ -299,14 +300,14 @@ seed_oauth :: proc(store: ^auth.Store, p: ^wrike.Policy) -> bool {
 @(private)
 Refusal_Observation :: struct {
 	resolutions, dials: int,
-	foreign: bool,
+	unexpected_host: bool,
 }
 
 @(private)
 refuse_resolution :: proc(ctx: rawptr, host: string, _: []transport.Address) -> int {
 	seen := (^Refusal_Observation)(ctx)
 	seen.resolutions += 1
-	seen.foreign |= host != HOST
+	seen.unexpected_host |= host != HOST
 	return 0
 }
 
@@ -330,7 +331,7 @@ query_refusals :: proc(env: ^wrike.Env, reader: ^wrike.Binding, observed: ^Refus
 		return false
 	}
 	return query_unavailable(env, reader, options, allocator) &&
-	       observed.resolutions == 1 && observed.dials == 0 && !observed.foreign
+	       observed.resolutions == 1 && observed.dials == 0 && !observed.unexpected_host
 }
 
 @(private)
@@ -351,5 +352,5 @@ refresh_refusals :: proc(env: ^wrike.Env, binding: ^wrike.Binding, observed: ^Re
 	}
 	generation, refreshed = wrike.refresh_profile(env, binding)
 	return !refreshed && generation == 0 &&
-	       observed.resolutions == 2 && observed.dials == 0 && !observed.foreign
+	       observed.resolutions == 2 && observed.dials == 0 && !observed.unexpected_host
 }
