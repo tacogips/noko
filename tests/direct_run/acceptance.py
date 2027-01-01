@@ -150,14 +150,14 @@ def retire(fx, child, before, token, seconds, result):
         result.error = error
 
 
-def driven(fx, argv, body, seconds, result=None):
+def driven(fx, argv, body, seconds, result=None, *, spawn=None):
     """body(child, starts before) over a driver that is owned from its start."""
     result = Cleanup() if result is None else result
     before = len(fx.starts())
     token = fx.new_launch()
     child, passed = None, False
     try:
-        child = fx.spawn(argv)
+        child = fx.spawn(argv) if spawn is None else spawn(argv)
         fx.ready(child)
         value = body(child, before)
         passed = True
@@ -169,13 +169,13 @@ def driven(fx, argv, body, seconds, result=None):
     return value
 
 
-def completed(fx, argv, seconds, result=None):
+def completed(fx, argv, seconds, result=None, *, spawn=None):
     """A launch that ends by itself."""
     def body(child, _):
         out, err = child.communicate(timeout=seconds)
         return subprocess.CompletedProcess(child.args, child.returncode, out, err)
 
-    return driven(fx, argv, body, seconds, result)
+    return driven(fx, argv, body, seconds, result, spawn=spawn)
 
 
 def one_start(starts):
@@ -241,9 +241,9 @@ class Fixture(Launches):
     def process(self, argv, result=None):
         return completed(self, argv, 60, result)
 
-    def spawn(self, argv):
+    def spawn(self, argv, *, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE):
         return subprocess.Popen([self.binary, *argv], cwd=self.job / "cwd", env=self.env, pass_fds=self.fds,
-                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                                stdin=stdin, stdout=stdout, stderr=subprocess.PIPE)
 
     def catalog(self, *args):
         done = self.process(["workflow", "catalog", *args])
@@ -804,6 +804,234 @@ def package_grant_refusal(binary, job):
     assert host.state() == before and not (host.home / ".noko/nokoapp/runs").exists(), result
 
 
+def named_state(fx):
+    runs = fx.job / "home/.noko/nokoapp/runs"
+    listing = fx.process(["session", "list", "--output", "json"])
+    assert listing.returncode == 0, listing
+    files = {p.relative_to(runs): p.read_bytes() if p.is_file() else None for p in runs.rglob("*")}
+    return runs.exists(), files, listing.stdout, fx.effects()
+
+
+def named_refusals(fx, cases):
+    before = named_state(fx)
+    for argv, diagnostic in cases:
+        # With an open writer and no bytes, any attempt to read stdin to EOF stalls.
+        # Socket/profile submission must be refused without opening a live endpoint.
+        read_fd, write_fd = os.pipe()
+        try:
+            result = completed(fx, argv, 5, spawn=lambda args: fx.spawn(args, stdin=read_fd))
+        finally:
+            os.close(read_fd)
+            os.close(write_fd)
+        assert (result.returncode, result.stdout) == (2, b""), (argv, result)
+        assert (result.stderr.startswith(diagnostic) if diagnostic else result.stderr == b""), (argv, result)
+        assert b"SENTINEL" not in result.stderr and str(fx.job).encode() not in result.stderr, result
+        assert named_state(fx) == before, ("usage refusal changed state", argv)
+
+
+def named_routes(fx):
+    plain = workflow("plain", [literal("n", "standalone file")], [step("a", "n")], [])
+    fx.write("cwd", "plain.json", plain)
+    before = named_state(fx)
+    alias = ["workflow", "run"]
+    direct = b"noko: run "
+    legacy = b"noko: workflow run: "
+    help_text = (b"usage: noko workflow run [--max-steps N] [--deadline-ms N] "
+                 b"[--authorize-launch --claude PATH --workdir DIR --home DIR [--model NAME]] FILE\n")
+    result = fx.process([*alias, "--help"])
+    assert (result.returncode, result.stdout, result.stderr) == (0, help_text, b""), result
+    result = fx.process([*alias, "plain"])
+    assert result.returncode == 1 and result.stdout == b"" and result.stderr.startswith(legacy), result
+    fx.write("cwd", "plain", plain)
+    for argv in ([*alias, "plain"], [*alias, "--max-steps", "4", "plain"], [*alias, "./plain"],
+                 [*alias, "plain.json"], ["run", "./plain"], ["run", "plain.json"]):
+        result = fx.process(argv)
+        assert (result.returncode, result.stdout, result.stderr) == (0, b"standalone file\n", b""), result
+    assert named_state(fx) == before, "standalone used the named run store"
+
+    store = fx.durable()
+    snapshot = ["--catalog-snapshot", fx.heads["plain"]]
+    cases = [(fx.call("plain", "--output", "json"), b"noko: workflow-call unsupported option: --output\n")]
+    for tail in ([*store, "plain.json"], [*store, "--media-grant", "offline", "plain.json"]):
+        cases.append(([*alias, *tail, "--output=json"], legacy))
+    cases.append(([*alias, *store, *snapshot, "--output=json"], b""))
+    cases.append(([*alias, "--http", "--output=json", "plain.json"], legacy + b"usage"))
+    for command in (["run"], alias):
+        for tail, kind in (
+                (["plain", "--output"], b"missing value: --output"),
+                (["plain", "--output="], b"missing value: --output"),
+                (["plain", "--output", "jsonl"], b"invalid selection: --output"),
+                (["plain", "--output", "text"], b"invalid selection: --output"),
+                (["--output=JSON", "plain"], b"invalid selection: --output"),
+                (["plain", "--output=json", "--output", "json"], b"conflicting options: --output"),
+                (["plain", "--output", "--output=json"], b"conflicting options: --output"),
+                (["plain", "--output=json", "other"], b"invalid arguments"),
+                (["plain", "--output=json", "--unknown-sentinel"], b"unknown option"),
+                (["plain", "--output=json", "--variables-file", "absent", "--unknown-sentinel"], b"unknown option"),
+                (["plain", "--output=json", "--timeout-ms", "9", "--deadline-ms", "9"], b"conflicting options"),
+                (["plain", "--output=json", "--allow-dependency", "two", "--allow-dependency=two"],
+                 b"conflicting options: --allow-dependency"),
+                (["plain", "--output=json", "--stall-timeout-ms", "1"], b"unsupported option: --stall-"),
+                (["plain", "--output=json", "--mock-scenario", "SENTINEL"], b"unsupported option: --mock-scenario"),
+                (["plain", "--output=json", "--trusted-profile"], b"unsupported option: --trusted-profile"),
+                (["plain", "--output=json", "--entry-step", "a"], b"unsupported option: --entry-step"),
+                (["plain", "--output=json", "--scope", "user"], b"unknown option"),
+                (["agent", "--output=json", "--authorize-launch"], b"incomplete launch grant"),
+                (["--output=json", "plain.json"], b"unsupported option: --output"),
+                (["--output=json", "./plain"], b"unsupported option: --output"),
+                (["--output=json", "bad!id"], b"unsupported option: --output"),
+                (["plain", "--output=json", *store, *snapshot], b"unsupported option: --output"),
+                (["plain", "--output=json", "--variables-file", "absent"], b"invalid input: unreadable or unsafe file")):
+            cases.append(([*command, *tail], direct + kind))
+        # Selector errors take precedence over local admission and stdin.
+        for selector, kind in (
+                (["--submit-stdin"], b"missing required option: remote selection"),
+                (["--endpoint", "--submit-stdin"], b"missing value: --endpoint"),
+                (["--selected", "--profile-dir", "absent", "--endpoint", "unused", "--submit-stdin"],
+                 b"conflicting options: remote selection")):
+            cases.append(([*command, "plain", "--output=json", *selector], direct + kind))
+    for selector in (["--endpoint", "unused"], ["--profile-dir", "absent", "--selected"],
+                     ["--profile-dir", "absent", "--remote", "offline"]):
+        cases.append(([*alias, "plain", *selector, "--submit-stdin", "--output=json"],
+                      direct + b"unsupported option: --output"))
+    cases += [
+        ([*alias, "--unknown-sentinel", "--output=json", "plain"], legacy + b"usage"),
+        ([*alias, "--variables={\"p\":\"--output=json\"}", "plain"], legacy + b"usage"),
+        ([*alias, "--output-file=json", "plain"], legacy + b"usage"),
+    ]
+    named_refusals(fx, cases)
+
+    for argv in ([*alias, *store, "plain.json"], [*alias, *fx.durable(), *snapshot]):
+        result = fx.process(argv)
+        assert result.returncode == 0 and json.loads(result.stdout)["terminal"]["cause"] == "succeeded", result
+    result = fx.process(["run", "plain"])
+    assert result.returncode == 0 and json.loads(result.stdout)["id"] == "1", result
+    assert "sessionId" not in json.loads(result.stdout), result
+    assert not fx.starts(), fx.starts()
+
+
+def explicit_reply(value, number):
+    encoded = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
+    suffix = f',"session":{{"sessionId":"{number}"}},"sessionId":"{number}","status":"completed"}}\n'
+    return b'{"output":' + encoded + b',"rootOutput":' + encoded + suffix.encode()
+
+
+def static_result(value):
+    return workflow("public", [literal("seed", {"param": "p"}), ASK, literal("final", value)],
+                    [step("a", "seed"), ASK_STEP, step("z", "final")], [local("a", "q"), local("q", "z")],
+                    parameters=[{"name": "p", "type": "text"}])
+
+
+def named_inputs(fx):
+    secret = "SENTINEL-variable"
+    fx.publish("public", static_result("public end"), "--param", "p=" + secret)
+    fx.write("project", "vars.json", json.dumps({"p": secret}).encode())
+    start_count = len(fx.starts())
+    for number, variables in enumerate((
+            ["--variables", json.dumps({"p": secret})], ["--variables", "@vars.json"],
+            ["--variables-file", "vars.json"],
+            ["--variables", '{"p":"unused"}', "--variables-file", "vars.json"],
+            ["--var", "p=unused", "--var", "p=" + secret],
+            ["--var=p=" + secret, "--allow-dependency=plain", "--allow-dependency=two"]), start=2):
+        argv = (["workflow", "run", "--output=json", *variables, "public"] if number % 2
+                else ["run", "public", *variables, "--output", "json"])
+        result = fx.process([*argv, *fx.grant(model=True)])
+        assert (result.returncode, result.stdout) == (0, explicit_reply("public end", number)), result
+        err = (f"noko: run {number}: starting public version 1\n"
+               f"noko: see it again with: noko session show {number}\n"
+               f"noko: run {number} uses model {MODEL}; resume it with the same grant and --model\n").encode()
+        assert result.stderr == err, result
+        started = fx.starts()[start_count:]
+        one_start(started)
+        assert started[0]["prompt"] == "ASK:" + secret, started
+        assert started[0]["argv"][started[0]["argv"].index("--model") + 1] == MODEL, started
+        start_count += 1
+        store = fx.job / "home/.noko/nokoapp/runs" / str(number)
+        shown = fx.process(["session", "show", str(number), "--output", "json"])
+        assert shown.returncode == 0 and json.loads(shown.stdout) == {
+            "sessionId": str(number), "workflowId": "public", "version": "1", "status": "completed", "store": str(store),
+        }, shown
+        status = fx.process(["workflow", "status", "--store", str(store), "--run-id", str(number)])
+        assert status.returncode == 1 and status.stdout == b"" and b"invalid_input" in status.stderr, status
+        assert secret.encode() not in shown.stdout + shown.stderr + status.stderr, (shown, status)
+        assert len(fx.starts()) == start_count, fx.starts()
+
+
+def named_write_failure(fx, partial):
+    # This run uses a nonblank 4096-byte literal with an envelope larger than PIPE_BUF.
+    value = "\n" * 4095 + "x"
+    fx.publish("public", static_result(value), "--param", "p=SENTINEL-prompt")
+    argv = ["run", "public", "--output=json", "--var", "p=SENTINEL-prompt", *fx.grant()]
+    read_fd, write_fd = os.pipe()
+    fill = 0
+    block = 4096
+    marker = b"!" * block
+    with ExitStack() as descriptors:
+        if partial:
+            descriptors.callback(os.close, read_fd)
+            os.set_blocking(write_fd, False)
+        else:
+            os.close(read_fd)
+        with contextlib.closing(os.fdopen(write_fd, "wb", buffering=0)) as writer:
+            if partial:
+                while True:
+                    try:
+                        count = os.write(write_fd, marker)
+                    except BlockingIOError:
+                        break
+                    assert count == block, count
+                    fill += count
+                # Leave exactly one block available. Keep the reader open and idle
+                # so the first write can make progress and its continuation fails.
+                assert fill >= block and os.read(read_fd, block) == marker, fill
+                fill -= block
+            result = completed(fx, argv, 60, spawn=lambda args: fx.spawn(args, stdout=writer))
+        if partial:
+            data = bytearray()
+            while True:
+                chunk = os.read(read_fd, 8192)
+                if not chunk:
+                    break
+                data.extend(chunk)
+            prefix = bytes(data[fill:])
+            assert data[:fill] == b"!" * fill, data[:fill]
+            line = explicit_reply(value, 1)
+            assert 0 < len(prefix) < len(line) and prefix == line[:len(prefix)], repr(prefix)
+    assert result.returncode == 1 and result.stdout is None, result
+    assert result.stderr.endswith(b"noko: run: write_failed\n") and result.stderr.count(b"write_failed") == 1, result
+    assert result.stderr.count(b"starting public version 1\n") == 1 and b"SENTINEL" not in result.stderr, result
+    one_start(fx.starts())
+    runs = fx.job / "home/.noko/nokoapp/runs"
+    store = runs / "1"
+    assert list(runs.iterdir()) == [store] and list(store.rglob("journal")) == [store / "0000000000000001/journal"]
+    shown = fx.process(["session", "show", "1", "--output", "json"])
+    assert shown.returncode == 0 and json.loads(shown.stdout) == {
+        "sessionId": "1", "workflowId": "public", "version": "1", "status": "completed", "store": str(store),
+    }, shown
+    status = fx.process(["workflow", "status", "--store", str(store), "--run-id", "1"])
+    assert status.returncode == 1 and b"invalid_input" in status.stderr, status
+    one_start(fx.starts())
+
+
+def named_json_acceptance(binary, scratch):
+    job = Path(tempfile.mkdtemp(prefix="named-json.", dir=scratch))
+    with ExitStack() as stack:
+        fx = Fixture(str(binary), job, stack)
+        fx.catalog("init")
+        fx.publish("caller", CALLER)
+        fx.publish("plain", PLAIN)
+        fx.publish("two", TWO)
+        fx.publish("agent", AGENT)
+        named_routes(fx)
+        named_inputs(fx)
+    for partial in (False, True):
+        job = Path(tempfile.mkdtemp(prefix="named-json-write.", dir=scratch))
+        with ExitStack() as stack:
+            fx = Fixture(str(binary), job, stack)
+            fx.catalog("init")
+            named_write_failure(fx, partial)
+
+
 def launch_values_acceptance(binary, scratch):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "launch_values"))
     from cases import direct_cases, independent_step_clocks, timeout_cases, width_cases
@@ -837,6 +1065,7 @@ def verify(label, binary, scratch):
         assert fx.effects() == before, "remote submit changed a local run or catalog"
     package_grant_refusal(binary, job / "package-grant")
     launch_values_acceptance(binary, scratch)
+    named_json_acceptance(binary, scratch)
     print(f"direct run {label}: acceptance passed with {fx.run_id} run IDs and {len(fx.starts())} fixture starts")
 
 

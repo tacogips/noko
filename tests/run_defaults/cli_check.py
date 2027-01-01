@@ -58,6 +58,10 @@ PARAM = {"format": "noko-plan-1", "id": "param", "entryStepId": "seed", "paramet
          "steps": [{"id": "seed", "nodeId": "seed"}, {"id": "a", "nodeId": "n"}],
          "transitions": [{"fromStepId": "seed", "target": {"kind": "local", "toStepId": "a"}}]}
 
+OBJECT_SEED = '{"z":[false,null,{"y":2,"a":1}],"value":42}'
+OBJECT_REPLY = b'{"value":42,"z":[false,null,{"a":1,"y":2}]}'
+PRIVATE_SEED = "SENTINEL-private-seed"
+
 
 def check(ok, *detail):
     if not ok:
@@ -206,6 +210,85 @@ def case_a():
     view = json.loads(r.stdout)
     check(view["id"] == "1" and view["terminal"]["cause"] == "succeeded", view)
     check(journal(box, 1).is_file(), tree(box.home).keys())
+    for label, command in (("top", ("run",)), ("alias", ("workflow", "run"))):
+        for name, seed, expected in (
+            ("object", OBJECT_SEED, OBJECT_REPLY),
+            ("numbers", r'{"z":[true,null,{"é":-0,"a":[1.2300e+02,9E-2]}],"\u0061":0}',
+             '{"a":0,"z":[true,null,{"a":[1.2300e+02,9E-2],"é":-0}]}'.encode()),
+        ):
+            explicit = Box(f"a-json-{label}-{name}")
+            explicit.register(pass_plan(seed))
+            agent = Agent(explicit)
+            result = explicit.run(*command, "fixture", "--output", "json")
+            expect_named_json(result, expected, stderr=explicit.started(1, "fixture"))
+            view = reopen_named_json(explicit, "fixture", expected_sink=seed)
+            check([receipt["disposition"] for receipt in view["receipts"]] == ["success", "success"], view)
+            check(all(receipt["output"] == view["terminal"]["sink"] for receipt in view["receipts"]), view)
+            check(agent.starts() == [], explicit.base)
+
+    for name, value in (("json-looking", OBJECT_SEED), ("escaped", 'quote " slash \\ LF\n雪'),
+                        ("max", "雪" * 1365 + "!")):
+        box = Box("a-json-" + name)
+        box.register(dict(DAILY, nodes=[{"id": "seed", "kind": "literal", "text": value}]))
+        result = box.run("workflow", "run", "--output=json", "daily")
+        expect_named_json(result, quoted(value), stderr=box.started(1))
+        view = reopen_named_json(box, "daily", expected_sink=value)
+        check([receipt["disposition"] for receipt in view["receipts"]] == ["success"], view)
+
+
+def pass_plan(seed):
+    return {
+        "format": "noko-plan-1", "id": "fixture", "entryStepId": "a",
+        "nodes": [{"id": "seed", "kind": "literal", "text": seed}, {"id": "copy", "kind": "pass"}],
+        "steps": [{"id": "a", "nodeId": "seed"}, {"id": "b", "nodeId": "copy"}],
+        "transitions": [{"fromStepId": "a", "target": {"kind": "local", "toStepId": "b"}}],
+    }
+
+
+def quoted(text):
+    return json.dumps(text, ensure_ascii=False).encode()
+
+
+def named_line(value, status="completed", number=1):
+    suffix = f',"session":{{"sessionId":"{number}"}},"sessionId":"{number}","status":"{status}"}}\n'
+    return b'{"output":' + value + b',"rootOutput":' + value + suffix.encode()
+
+
+def expect_named_json(result, value, *, code=0, status="completed", stderr):
+    check((result.returncode, result.stdout, result.stderr) == (code, named_line(value, status), stderr), result)
+
+
+def reopen_named_json(box, ident, *, version="1", number=1, summary="completed", cause="succeeded",
+                      expected_sink=None, private_values=(), only_run=True):
+    root = box.home / RUNS
+    store = root / str(number)
+    before = tree(box.base, metadata=True)
+    if only_run:
+        check(box.runs() == [str(number)], box.runs())
+    check(sorted(store.rglob("journal")) == [journal(box, number)] and journal(box, number).is_file(), store)
+    commands = (("session", "list", "--output", "json"),
+                ("session", "show", str(number), "--output", "json"),
+                ("workflow", "status", "--store", str(store), "--run-id", str(number)))
+    views = []
+    for args in commands:
+        result = box.run(*args)
+        check(result.returncode == 0, args, result)
+        for value in (*private_values, expected_sink if expected_sink != ident else None):
+            if value is not None:
+                # A short literal can occur inside an unrelated metadata key.
+                encoded = quoted(value) if len(value) < 4 else quoted(value)[1:-1]
+                check(encoded not in result.stdout + result.stderr, "metadata disclosed content", args)
+        views.append(json.loads(result.stdout))
+    listed, shown, status = views
+    entry = row(number, ident, summary)
+    check((listed == [entry] if only_run else entry in listed)
+          and shown == dict(entry, version=version, store=str(store)), listed, shown)
+    check(status["id"] == str(number) and status["snapshot"].rsplit("/", 2)[1:] == [ident, version], status)
+    sink = None if expected_sink is None else {
+        "hash": hashlib.sha256(expected_sink.encode()).hexdigest(), "size": str(len(expected_sink.encode()))}
+    check(status["terminal"]["cause"] == cause and status["terminal"]["sink"] == sink, status)
+    check(tree(box.base, metadata=True) == before, "reopen changed the private tree", box.base)
+    return status
 
 
 def case_b():
@@ -233,6 +316,9 @@ def case_c():
     check(box.ok("session", "latest", "--output", "json") == b"null\n", "latest json")
     box.exits(1, b"noko session: there is no run 1\n", "session", "show", "1")
     check(tree(box.home) == {}, "a read created entries", sorted(tree(box.home)))
+    for command in (("run",), ("workflow", "run")):
+        refused_named_json(box, 1, b"noko: run: no workflow is registered yet; add one with: noko workflow register FILE\n",
+                           *command, "fixture")
 
 
 def case_d():
@@ -466,11 +552,18 @@ def case_i():
 
 def case_j():
     """Crash cuts around the journal selection."""
+    for reply in ((), ("--output=json",)):
+        crash_selection(reply)
+
+
+def crash_selection(reply):
     for point, state in (("create_before_select", "not_recorded"), ("create_after_select", "nonterminal")):
         box = Box("j")
         box.register()
-        r = box.run("run", "daily", binary=DRIVER, RH_CRASH_POINT=point)
+        r = box.run("run", "daily", *reply, binary=DRIVER, RH_CRASH_POINT=point)
         check(r.returncode == 42, point, r)
+        if reply:
+            check(r.stdout == b"", "a crashed run published", point, r)
         check(box.listing() == [row(1, "daily", state)], point, box.listing())
         if state == "nonterminal":
             shown = box.ok("session", "show", "1")
@@ -532,6 +625,28 @@ def case_l():
     box.exits(1, b'noko: run: workflow "daily" is deactivated; turn it on with: noko workflow activate daily\n',
               "run", "daily")
     check(box.runs() == [], "a refusal took a number", box.runs())
+    command = ("workflow", "run")
+    refused_named_json(box, 1, lambda e: e.startswith(b'noko: run: there is no workflow "dialy"; registered: '),
+                       *command, "dialy")
+    refused_named_json(box, 1, b'noko: run: workflow "daily" is deactivated; turn it on with: noko workflow activate daily\n',
+                       *command, "daily")
+    box.ok("workflow", "activate", "daily")
+    result = box.run(*command, "daily", "--output=json")
+    expect_named_json(result, b'"q"', stderr=box.started(1))
+    reopen_named_json(box, "daily", expected_sink="q")
+
+
+def refused_named_json(box, code, stderr, *args, agent=None, extra=()):
+    listing, numbers = box.listing(), box.runs()
+    before = tree(box.base)
+    starts = agent.starts() if agent else []
+    box.exits(code, stderr, *args, "--output=json", *extra)
+    check(box.listing() == listing and box.runs() == numbers, "refusal consumed a run", args)
+    check(tree(box.base) == before and (not agent or agent.starts() == starts), "refusal changed private state", args)
+
+
+def rejected_projection(box, ident, *extra, agent=None):
+    refused_named_json(box, 1, b"noko: run: result unavailable\n", "run", ident, extra=extra, agent=agent)
 
 
 def case_m():
@@ -575,6 +690,45 @@ def case_m():
 
     cancelled_summary()
     parked_summary()
+    named_json_denials()
+
+
+def named_json_denials():
+    box = Box("m-json")
+    box.ok("workflow", "catalog", "init")
+    listed = box.ok("workflow", "list")
+    for index, text in enumerate(("", " \n\t", "bad\0text", "x" * 4097)):
+        name = f"invalid{index}"
+        box.write(name + ".json", document(dict(DAILY, nodes=[{"id": "seed", "kind": "literal", "text": text}]), name))
+        result = box.run("workflow", "register", name + ".json")
+        check(result.returncode == 1 and result.stdout == b"" and result.stderr, name, result)
+        check(box.ok("workflow", "list") == listed and box.runs() == [] and box.listing() == [], name)
+
+    for index, seed in enumerate((
+            '{"private":', '{"private":true,"\\u0070rivate":false}', '[{"private":true}]', '"private"', '42',
+            '{"private":' + '[' * 65 + 'null' + ']' * 65 + '}', '{"private":true} false')):
+        ident = f"badpass{index}"
+        box.register(pass_plan(seed), ident)
+        rejected_projection(box, ident)
+    box.run_named(1, "badpass0")
+
+    # A default or an explicit parameter equal to authored bytes carries no provenance.
+    parameter = dict(DAILY, parameters=[{"name": "p", "type": "text", "default": OBJECT_SEED}],
+                     nodes=[{"id": "seed", "kind": "literal", "text": {"param": "p"}}])
+    box.register(parameter, "bound")
+    rejected_projection(box, "bound")
+    rejected_projection(box, "bound", "--variables", json.dumps({"p": OBJECT_SEED}))
+
+    chain = pass_plan(OBJECT_SEED)
+    chain["steps"].append({"id": "c", "nodeId": "copy"})
+    chain["transitions"].append({"fromStepId": "b", "target": {"kind": "local", "toStepId": "c"}})
+    box.register(chain, "chain")
+    rejected_projection(box, "chain")
+    parameter_pass = pass_plan({"param": "p"})
+    parameter_pass["parameters"] = parameter["parameters"]
+    box.register(parameter_pass, "boundpass")
+    rejected_projection(box, "boundpass")
+    box.run_named(2, "boundpass")
 
 
 def import_summary_plan(box, source, *args):
@@ -798,14 +952,15 @@ def package_grant_preflight():
     check(argv[argv.index("--model") + 1] == MODEL, argv)
 
 
-def late_grant_denial():
+def late_grant_denial(explicit=False):
     box = Box("n-late-grant")
-    box.register(AGENT)
+    box.register(static_after_agent() if explicit else AGENT)
     ident = AGENT["id"]
     agent = Agent(box)
     workdir = Path(agent.grant[agent.grant.index("--workdir") + 1])
     moved = box.base / "moved-work"
-    child = box.spawn(["run", ident, *agent.grant], binary=DRIVER, RH_PAUSE_POINT="named_preflight_selected")
+    args = ["workflow", "run", ident, "--output=json"] if explicit else ["run", ident]
+    child = box.spawn([*args, *agent.grant], binary=DRIVER, RH_PAUSE_POINT="named_preflight_selected")
     try:
         wait_stopped(child)
         check(box.runs() == [] and box.listing() == [] and agent.starts() == [], "preflight reserved a number")
@@ -829,8 +984,14 @@ def late_grant_denial():
         if moved.exists():
             moved.rename(workdir)
 
-    result = box.run_named(2, ident, *agent.grant)
-    check(json.loads(result.stdout)["terminal"]["cause"] == "succeeded", result)
+    if explicit:
+        result = box.run(*args, *agent.grant)
+        check((result.returncode, result.stdout, result.stderr) ==
+              (0, named_line(b'"public final"', number=2), box.started(2, ident) + model_line(2, MODEL)), result)
+        reopen_named_json(box, ident, number=2, expected_sink="public final", only_run=False)
+    else:
+        result = box.run_named(2, ident, *agent.grant)
+        check(json.loads(result.stdout)["terminal"]["cause"] == "succeeded", result)
     check(len(agent.starts()) == 1 and box.runs() == ["1", "2"] and journal(box, 2).is_file(), result)
     check(box.listing() == [row(2, ident, "completed"), row(1, None, "not_recorded")], result)
 
@@ -872,6 +1033,53 @@ def case_n():
     print("ok case N ordinary user and package grant preflight", flush=True)
     late_grant_denial()
     print("ok case N driver late grant denial", flush=True)
+    named_json_agent()
+    late_grant_denial(explicit=True)
+
+
+def static_after_agent(seed=PRIVATE_SEED):
+    source = dict(AGENT)
+    source["nodes"] = [dict(AGENT["nodes"][0], text=seed), AGENT["nodes"][1],
+                       {"id": "final", "kind": "literal", "text": "public final"}]
+    source["steps"] = [*AGENT["steps"], {"id": "end", "nodeId": "final"}]
+    source["transitions"] = [*AGENT["transitions"], {
+        "fromStepId": "q", "target": {"kind": "local", "toStepId": "end"}}]
+    return source
+
+
+def named_json_agent():
+    box = Box("n-json-agent")
+    box.register(AGENT)
+    agent = Agent(box)
+    missing = (b'noko: run: workflow "ask" starts agents; allow it with: '
+               b'--authorize-launch --claude PATH --workdir DIR --home DIR\n')
+    refused_named_json(box, 1, missing, "workflow", "run", "ask", agent=agent)
+    rejected_projection(box, "ask", *agent.grant, agent=agent)
+
+    source = static_after_agent({"param": "p"})
+    source["parameters"] = [{"name": "p", "type": "text", "default": PRIVATE_SEED}]
+    box.register(source, "public")
+    r = box.run("workflow", "run", "public", "--output=json", "--var", "p=" + PRIVATE_SEED, *agent.grant)
+    expect_named_json(r, b'"public final"', stderr=box.started(1, "public") + model_line(1, MODEL))
+    starts = agent.starts()
+    check(len(starts) == 1 and starts[0]["prompt"] == "ASK:" + PRIVATE_SEED, starts)
+    argv = starts[0]["argv"]
+    check(argv[argv.index("--model") + 1] == MODEL, argv)
+    private_values = (PRIVATE_SEED, "answer", *(arg for arg in agent.grant if arg.startswith("/")))
+    check(all(value.encode() not in r.stdout + r.stderr for value in private_values), "agent data escaped")
+    view = reopen_named_json(box, "public", expected_sink="public final", private_values=private_values)
+    check([receipt["disposition"] for receipt in view["receipts"]] == ["success"] * 3, view)
+
+    crashed = box.run("run", "public", "--output=json", *agent.grant,
+                      binary=DRIVER, RH_CRASH_POINT="create_after_select")
+    check(crashed.returncode == 42 and crashed.stdout == b"" and crashed.stderr.count(model_line(2, MODEL)) == 1, crashed)
+    check(journal(box, 2).is_file() and agent.starts() == starts, crashed)
+    refused = box.run("session", "resume", "2", *agent.grant)
+    check(refused.returncode != 0 and refused.stdout == b"" and agent.starts() == starts, refused)
+    resumed = box.run("session", "resume", "2", *agent.grant, "--model", MODEL)
+    check(resumed.returncode == 0 and json.loads(resumed.stdout)["terminal"]["cause"] == "succeeded", resumed)
+    check(len(agent.starts()) == 2 and agent.starts()[0] == starts[0], box.base)
+    reopen_named_json(box, "public", number=2, expected_sink="public final", private_values=private_values, only_run=False)
 
 
 def case_o():
@@ -897,6 +1105,50 @@ def case_o():
             held.wait()
     check(held.returncode == 130, held.returncode)
     check(box.listing()[1] == row(1, "ask", "cancelled"), box.listing())
+    named_json_outcomes()
+
+
+def named_json_outcomes():
+    for label, terminal_node, extra, cause in (
+            ("failed", {"id": "copy", "kind": "fail"}, (), "failed"),
+            ("limit", {"id": "copy", "kind": "literal", "text": "never reached"}, ("--max-steps", "1"), "step_limit")):
+        box = Box("o-json-" + label)
+        source = pass_plan(PRIVATE_SEED)
+        source["nodes"][1] = terminal_node
+        box.register(source)
+        result = box.run("run", "fixture", "--output=json", *extra)
+        expect_named_json(result, b"null", code=1, status="failed", stderr=box.started(1, "fixture"))
+        reopen_named_json(box, "fixture", summary="failed", cause=cause, private_values=(PRIVATE_SEED,))
+
+    for label in ("cancelled", "timed_out"):
+        box = Box("o-json-" + label)
+        box.register(static_after_agent())
+        agent = Agent(box)
+        (agent.record / "mode").write_text("hold")
+        args = ["workflow", "run", "ask", "--output=json", *agent.grant]
+        if label == "cancelled":
+            child = box.spawn(args)
+            try:
+                deadline = time.monotonic() + 20
+                while not (agent.starts() and box.listing() == [row(1, "ask", "running")]):
+                    check(child.poll() is None and time.monotonic() < deadline, "agent never reached the live barrier")
+                    time.sleep(0.05)
+                child.send_signal(signal.SIGINT)
+                out, err = child.communicate(timeout=TIMEOUT)
+                result = subprocess.CompletedProcess(args, child.returncode, out, err)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait()
+                child.stdout.close()
+                child.stderr.close()
+            code, summary, cause = 130, "cancelled", "cancelled"
+        else:
+            result = box.run(*args, "--deadline-ms", "5000")
+            code, summary, cause = 124, "failed", "timeout"
+        expect_named_json(result, b"null", code=code, status=label, stderr=box.started(1, "ask") + model_line(1, MODEL))
+        check(len(agent.starts()) == 1 and agent.starts()[0]["prompt"] == "ASK:" + PRIVATE_SEED, box.base)
+        reopen_named_json(box, "ask", summary=summary, cause=cause, private_values=(PRIVATE_SEED, "public final"))
 
 
 def case_p():
@@ -917,9 +1169,12 @@ def case_p():
 
     package_named_replacement()
     package_named_races()
+    package_named_replacement(explicit=True)
+    package_named_races(explicit=True)
+    named_json_package_collision()
 
 
-def package_named_replacement():
+def package_named_replacement(explicit=False):
     box = Box("package-replacement")
     source = box.base / "multi"
     several(source, ("alpha", "beta"))
@@ -927,7 +1182,20 @@ def package_named_replacement():
     box.ok("package", "sync", "--scope", "project")
 
     def run(ident, text):
-        result = json.loads(box.ok("run", ident))
+        if explicit:
+            number = len(box.runs()) + 1
+            db_path = box.home / ".noko/noko.db"
+            with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as db:
+                [(generation,)] = db.execute(
+                    "SELECT generation FROM package_sync_state WHERE store_scope='project' AND store_root=?",
+                    (str(box.cwd / ".noko/packages"),)).fetchall()
+            reply = box.run("workflow", "run", ident, "--output=json")
+            check((reply.returncode, reply.stdout, reply.stderr) ==
+                  (0, named_line(quoted(text), number=number), box.started(number, ident, generation)), reply)
+            result = reopen_named_json(box, ident, version=str(generation), number=number,
+                                       expected_sink=text, only_run=False)
+        else:
+            result = json.loads(box.ok("run", ident))
         digest = hashlib.sha256(compact(literal(ident, text)).encode()).hexdigest()
         sink = {"hash": hashlib.sha256(text.encode()).hexdigest(), "size": str(len(text))}
         check(result["terminal"]["cause"] == "succeeded" and result["terminal"]["sink"] == sink
@@ -941,6 +1209,19 @@ def package_named_replacement():
         return (box.ok("session", "show", number), (record / "journal").read_bytes(),
                 *((frozen / name).read_bytes() for name in ("source", "binding", "snapshot")))
 
+    def absent(ident):
+        if explicit:
+            refused_named_json(box, 1, lambda e: b"no workflow" in e, "workflow", "run", ident)
+        else:
+            box.exits(1, lambda e: b"no workflow" in e, "run", ident)
+
+    if explicit:
+        project = box.cwd
+        box.cwd = private(box.base / "another-project")
+        try:
+            absent("alpha")
+        finally:
+            box.cwd = project
     alpha = run("alpha", "alpha")
     beta = run("beta", "beta")
     original = [evidence(alpha), evidence(beta)]
@@ -948,15 +1229,15 @@ def package_named_replacement():
     box.ok("package", "install", str(source), "--overwrite")
     newer = run("alpha", "replacement")
     check(alpha["snapshot"].split("/")[0] != newer["snapshot"].split("/")[0], alpha, newer)
-    box.exits(1, lambda e: b"no workflow" in e, "run", "beta")
+    absent("beta")
     check(original == [evidence(alpha), evidence(beta)], "replacement rewrote a pinned run")
     box.ok("package", "remove", "multi")
     for ident in ("alpha", "beta"):
-        box.exits(1, lambda e: b"no workflow" in e, "run", ident)
+        absent(ident)
     check(original == [evidence(alpha), evidence(beta)], "removal rewrote a pinned run")
 
 
-def package_named_races():
+def package_named_races(explicit=False):
     cases = (("replace", "named_preflight_selected"),
              ("deactivate", "catalog_begin_selected"),
              ("user-collision", "named_preflight_selected"))
@@ -968,7 +1249,8 @@ def package_named_races():
             box.register(ident="alpha")
         else:
             box.ok("package", "install", str(source))
-        child = box.spawn(["run", "alpha"], binary=DRIVER, RH_PAUSE_POINT=point)
+        args = ["workflow", "run", "alpha", "--output=json"] if explicit else ["run", "alpha"]
+        child = box.spawn(args, binary=DRIVER, RH_PAUSE_POINT=point)
         guard = box.cwd / ".noko/packages/.packages.lock"
         try:
             wait_stopped(child)
@@ -1006,6 +1288,34 @@ def package_named_races():
         if race == "deactivate":
             box.exits(1, lambda e: b"deactivated" in e, "run", "alpha")
             check(box.runs() == ["1"], "inactive selection reserved a number")
+            if explicit:
+                refused_named_json(box, 1, b'noko: run: workflow "alpha" is deactivated\n',
+                                   "workflow", "run", "alpha")
+
+
+def named_json_package_collision():
+    box = Box("p-json-collision")
+    box.register(ident="alpha")
+    source = box.base / "multi"
+    several(source, ("alpha", "beta"))
+    box.ok("package", "install", str(source))
+    for command in (("run",), ("workflow", "run")):
+        refused_named_json(box, 1, b"noko: run: ambiguous visible workflow ID\n", *command, "alpha")
+
+    # The package owner uses the same pre-reservation object validation.
+    bad = box.base / "fixture"
+    package(bad, "fixture", pass_plan('{"secret":1,"secret":2}'))
+    box.ok("package", "install", str(bad))
+    rejected_projection(box, "fixture")
+
+    reviewer = static_after_agent()
+    reviewer["id"] = "reviewer"
+    reviewer["nodes"][1] = dict(reviewer["nodes"][1], role="reviewer")
+    source = box.base / "reviewer"
+    package(source, "reviewer", reviewer)
+    box.ok("package", "install", str(source))
+    agent = Agent(box)
+    refused_named_json(box, 1, b"noko: run: denied\n", "run", "reviewer", extra=agent.grant, agent=agent)
 
 
 CASES = [case_a, case_b, case_c, case_d, case_e, case_f, case_g, case_h, case_i, case_j, case_k, case_l, case_m,
