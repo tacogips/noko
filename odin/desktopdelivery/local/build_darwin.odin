@@ -21,7 +21,7 @@ Build_Inputs :: struct {
 	allow_test_version: bool,
 }
 
-SOKO_BUILD_REVISION :: "2596ef557673c1391ce557dfe8f5ee01d1c991be"
+SOKO_BUILD_REVISION :: "bdf5564c83d254c8b08849526b59288dcd7d8454"
 @(private)
 ODIN_BUILD_VERSION :: "odin version dev-2026-12"
 @(private)

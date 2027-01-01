@@ -9,7 +9,7 @@ import "core:strings"
 import "core:testing"
 
 @(private = "file")
-open2_request_hex :: "14ea476e655f70e90efe62bbb79f8e086d121c1beb3d47fce8ab46b53a4fd37e"
+open2_request_hex :: "bc7b98a3b651aaf20225819c2a1b6cf823a65953d45b711c514dd485029a2b15"
 @(private = "file")
 open2_manifest_hex :: "3c00000000000000000000000000000000000000000000000000000000000000"
 @(private = "file")
@@ -73,17 +73,17 @@ open2_fixture :: proc(t: ^testing.T, f: ^Open2_Fixture, op: Engine_Operation) ->
 		f.argv = {open2_executable, "produce", "--build", open2_build_hex,
 		          "--bundle", open2_bundle_hex, "--request", open2_request_hex}
 		argc = 8
-		digest = "\xc9\x25\xfd\x5c\x14\x52\x47\xab\x50\xed\xea\x06\x6f\xe9\x82\x45\xb8\x6a\xd1\x55\xbc\x9f\x59\xe8\x43\x66\x15\xdd\x4c\xd9\x71\xd2"
+		digest = "\xd6\x15\xe9\x22\x47\x24\xae\xc7\x1e\xff\x29\xe4\x29\x80\xb4\x46\x7a\xd8\x16\xc1\x9e\x05\x63\x44\xbe\x85\xd1\xc9\x69\x5d\xbd\xd6"
 	case .Verify:
 		grant_bytes, vector = approval_vector_verify_grant, approval_vector_open_verify
 		f.argv = {open2_executable, "verify", "--manifest", open2_manifest_hex, "--request", open2_request_hex, "", ""}
 		argc = 6
-		digest = "\x99\x2a\x83\x3d\x57\xcf\x41\x7b\x75\x39\xa1\x8e\x90\x40\x88\x8d\x4e\x15\xd8\xa8\x4e\x33\x8e\xbb\xaf\xc8\xb8\x0a\xf1\xa5\x55\x41"
+		digest = "\x6f\xb8\x13\x68\x84\xfe\xea\xf4\x11\x88\x30\x10\xee\x3e\x66\xd0\xc4\x5d\x1a\xa8\xfe\xc7\xcc\x04\xd0\xf4\x02\x44\x18\x86\x38\x80"
 	case .Handoff:
 		grant_bytes, vector = approval_vector_handoff_grant, approval_vector_open_handoff
 		f.argv = {open2_executable, "handoff", "--manifest", open2_manifest_hex, "--request", open2_request_hex, "", ""}
 		argc = 6
-		digest = "\xf2\x81\x7a\x7a\x98\x09\x5a\xfb\x72\x81\x69\xce\x0c\x31\xa0\x82\xc3\x7a\xa8\x2b\x19\x19\xae\xb0\x07\xcf\xf8\x85\xf3\x75\xc9\xdb"
+		digest = "\xbb\x20\xe3\x14\x17\x20\x82\x31\x41\x53\x14\x8c\x9f\x4f\x2b\xf8\x57\xb0\xdf\xd7\x08\xf0\x6b\x4f\x5f\x26\xcc\x84\x13\x59\x7a\xb6"
 	case .Invalid:
 		return false
 	}
@@ -256,7 +256,7 @@ approval_open2_rejects_argv_and_dry_presence_before_reading_payload :: proc(t: ^
 		actual = f.argv
 		actual[argc-1] = "0000000000000000000000000000000000000000000000000000000000000000"
 		open2_expect_error(t, payload, actual[:argc], o, .Invalid)
-		actual[argc-1] = "14EA" + open2_request_hex[4:]
+		actual[argc-1] = "BC7B" + open2_request_hex[4:]
 		open2_expect_error(t, payload, actual[:argc], o, .Invalid)
 	}
 }

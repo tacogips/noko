@@ -29,7 +29,7 @@ BUNDLE_FORMAT = b"noko-desktop-bundle/v1"
 TREE_FORMAT = b"noko-desktop-tree/v1"
 CREATION_MAGIC = b"NOKO-STAGE-METADATA\0\x01"
 CREATION_SIZE = len(CREATION_MAGIC) + 16 + 48 + 9 * 49 + 32
-SOKO_REVISION = b"2596ef557673c1391ce557dfe8f5ee01d1c991be"
+SOKO_REVISION = b"bdf5564c83d254c8b08849526b59288dcd7d8454"
 COMPONENTS = (
     (b"emaki", b"vendor/emaki", False),
     (b"hako-sqlite", b"vendor/hako/lib/libhako_sqlite.a", True),

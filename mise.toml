@@ -3510,7 +3510,7 @@ depends = ["builds:prepare"]
 description = "Build the Noko storage worker against the pinned Soko objectfs adapter. Imports are in-tree relative paths, so no collection is needed. The S3 client and its HTTP build stay out"
 run = '''
 set -eu
-test "$(git -C vendor/soko rev-parse HEAD)" = 2596ef557673c1391ce557dfe8f5ee01d1c991be
+test "$(git -C vendor/soko rev-parse HEAD)" = bdf5564c83d254c8b08849526b59288dcd7d8454
 mkdir -p .raven/bin
 work=$(mktemp -d .raven/noko-storage-build.XXXXXXXX)
 odin build odin/cmd/noko-storage -vet -vet-packages:main,storage -o:speed -out:"$work/noko-storage"

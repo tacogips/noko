@@ -35,7 +35,7 @@ content digests.
 The source export contains the reviewed tracked tree, its vendored source and
 the prepared Hako SQLite archive at `vendor/hako/lib/libhako_sqlite.a` and
 the HTTP TLS package at `vendor/odin-http-client/odin/tls`. Export Soko at
-`2596ef557673c1391ce557dfe8f5ee01d1c991be`, the revision required by the
+`bdf5564c83d254c8b08849526b59288dcd7d8454`, the revision required by the
 reviewed delivery contract and the existing storage build task. A checkout
 whose gitlink differs needs an explicitly approved prepared input before it
 can supply the acceptance build. The trusted launcher verifies the source

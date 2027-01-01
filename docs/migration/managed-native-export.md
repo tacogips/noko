@@ -118,7 +118,7 @@ against the following inputs before authorizing execution.
 
 * `export.py:186–264,275–465` verifies committed blobs, selected submodule
   HEADs and cleanliness, including Soko
-  `2596ef557673c1391ce557dfe8f5ee01d1c991be`. Follow the three production
+  `bdf5564c83d254c8b08849526b59288dcd7d8454`. Follow the three production
   roots, literal imports, foreign inputs and loads including the plist
   template, VERSION, prepared Hako SQLite archive and generated HTTP TLS
   package. Check their provenance, membership and hashes separately from
