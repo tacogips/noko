@@ -118,9 +118,9 @@ It takes well under a second and needs no built archive.
 6. `odin/connectors/host/pins.lock`: set these lines, and say in the head comment that an `old` line makes a stored slot
    readable, never runnable, and that an update of a `pin` line keeps the previous one as `old`.
    ```text
-   vendor odin-pdf 1fb796f79c3dc1d9101b585b6c5ce612f493744e
-   pin noko.pdf.info 1 b081d171ec99ad44ed41bad53013fce8175b0d1bc64b6d16d740d98509fbf088
-   pin noko.pdf.info 2 7f654fb954ef816b3954da3a682d553fe5393ef5d8047f83225bf931dc303a93
+   vendor odin-pdf 23e50903416eb4a8b8ac2c85f95e26b5d1266c2e
+   pin noko.pdf.info 1 f80ca7ba4f298ff788ec3f3a15366290589e6a40b46cabdd46a054a0a9863afb
+   pin noko.pdf.info 2 56d5019253de8ec117d6297ae47a694e76fd0bd7a7f170ffc09d0eef9ff49979
    old noko.pdf.info 1 c3b2be1e2e4474cfac536f61907de80286fad04cfe5912784075760cbf3b7eca
    old noko.pdf.info 2 cf9b3845f145524ac499524c6cbd8f4f6931745219165d35410f4801c956b448
    ```

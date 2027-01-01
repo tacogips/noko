@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 import check_modes
 
-PIN = "e0851f18809aa5d31da3bed1ff44919a016f90e5"
+PIN = "40265ee922404ec183cc7a00f14429223c9e3fe4"
 REFERENCE = "32b596f656173dc72175adc26c713a25de70b11a"
 
 

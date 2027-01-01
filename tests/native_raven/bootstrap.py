@@ -17,7 +17,7 @@ import tomllib
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
-PIN = "e0851f18809aa5d31da3bed1ff44919a016f90e5"
+PIN = "40265ee922404ec183cc7a00f14429223c9e3fe4"
 PREVIOUS_PIN = "34e8ab5e986db8e4a9298800ff6e6e4bdcc8a4a8"
 OLD = "15dfed5a8bc4a1f932357a1de2b3c5ca445a7133"
 ALIASES = ("raven-ir", "raven-lean", "raven-quint")

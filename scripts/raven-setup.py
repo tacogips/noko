@@ -18,7 +18,7 @@ import check_modes
 
 ROOT = Path(__file__).resolve().parents[1]
 RAVEN = Path("vendor/raven")
-INITIAL_REVISION = "e0851f18809aa5d31da3bed1ff44919a016f90e5"
+INITIAL_REVISION = "40265ee922404ec183cc7a00f14429223c9e3fe4"
 LINKS = (Path("ir"), Path("quint-odin"), Path("lean-odin/Audit.lean"), Path("lean-odin/runtime.c"))
 OBSOLETE = (Path("lean-odin/audit_axioms.py"), Path("lean-odin/bindings.py"))
 VERIFIER_ALIASES = ("raven-lean", "raven-quint")
