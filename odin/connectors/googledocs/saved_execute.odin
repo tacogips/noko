@@ -8,7 +8,7 @@ import auth "../auth"
 import review "../productivityreview"
 import transport "../transport"
 import spec "spec"
-import flowcore "../../flowcore"
+import fr "../../flowcore/result"
 import http "../../../vendor/odin-http-client/odin/http"
 
 @(private)
@@ -158,8 +158,8 @@ execute_saved :: proc(env: ^Env, plan: ^Prepared, guard: ^Guard, out: ^strings.B
 	o := saved_execute_inner(&session, plan, out)
 	result := out.buf[start:]
 	if o.status == .Ok {
-		if !flowcore.result_valid(.Plugin, 0, result) {
-			o.status = .Response_Invalid if len(result) <= flowcore.MAX_RESULT_BYTES else .Response_Limit
+		if !fr.text_ok(result, fr.PLUGIN_LIMIT) {
+			o.status = .Response_Invalid if len(result) <= fr.MAX_RESULT_BYTES else .Response_Limit
 		} else if !saved_transport_live(&session) {
 			o.status = .Cancelled
 		}

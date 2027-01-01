@@ -1,5 +1,7 @@
 package flowcore
 
+import fr "result"
+
 // The run rules of node kinds (docs/migration/noko-data-steps.md section 4).
 // The switch is exhaustive on purpose: the compiler reports a kind without a row.
 
@@ -14,7 +16,7 @@ Kind_Traits :: struct {
 	limit:     int, // result bytes outside a fan-out wave
 }
 
-MAX_RESULT_BYTES :: 65536
+MAX_RESULT_BYTES :: fr.MAX_RESULT_BYTES
 
 kind_traits :: proc "contextless" (k: Node_Kind) -> Kind_Traits {
 	switch k {
@@ -27,7 +29,7 @@ kind_traits :: proc "contextless" (k: Node_Kind) -> Kind_Traits {
 	case .Records: return {input = true, recorded = true, evidence = true, versioned = true, repeat = .Declared, limit = MAX_RESULT_BYTES}
 	// Declared, not Always: it has outside effects and repeats only because it reconciles.
 	case .Git:     return {input = true, recorded = true, evidence = true, versioned = true, repeat = .Declared, limit = MAX_RESULT_BYTES}
-	case .Plugin:  return {input = true, recorded = true, evidence = true, versioned = true, repeat = .Declared, limit = MAX_RESULT_BYTES}
+	case .Plugin:  return {input = true, recorded = true, evidence = true, versioned = true, repeat = .Declared, limit = fr.PLUGIN_LIMIT}
 	case .Workflow: return {input = true, recorded = true, evidence = true, versioned = true, repeat = .Always, limit = MAX_RESULT_BYTES}
 	}
 	return {}
