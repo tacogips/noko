@@ -1022,7 +1022,34 @@ private theorem wrFBothSuffix0 :
       (([58] : Bytes) ++ (([123] : Bytes) ++ (literal "\"pageSize\"" ++ (([58] : Bytes) ++
       (([49, 48, 48, 48] : Bytes) ++ (([44] : Bytes) ++ (literal "\"nextPageToken\"" ++ (([58] : Bytes) ++
       (literal "\"next+? x\"" ++ (([125] : Bytes) ++ (([125] : Bytes) ++
-      ([] : Bytes)))))))))))))))))))))) := rfl
+      ([] : Bytes)))))))))))))))))))))) := by
+  let flatScope (tail : Bytes) : Bytes :=
+    [123, 34, 115, 99, 111, 112, 101, 34, 58, 123, 34, 112, 114, 111,
+      106, 101, 99, 116, 73, 100, 34, 58, 34, 80, 34, 125, 44] ++ tail
+  let flatPage (tail : Bytes) : Bytes :=
+    [34, 112, 97, 103, 101, 34, 58, 123, 34, 112, 97, 103, 101, 83,
+      105, 122, 101, 34, 58, 49, 48, 48, 48, 44] ++ tail
+  let flatCursor (tail : Bytes) : Bytes :=
+    [34, 110, 101, 120, 116, 80, 97, 103, 101, 84, 111, 107, 101, 110,
+      34, 58, 34, 110, 101, 120, 116, 43, 63, 32, 120, 34, 125, 125] ++ tail
+  let scope (tail : Bytes) : Bytes :=
+    [123] ++ (literal "\"scope\"" ++ ([58] ++ ([123] ++ (literal "\"projectId\"" ++
+      ([58] ++ (literal "\"P\"" ++ ([125] ++ ([44] ++ tail))))))))
+  let page (tail : Bytes) : Bytes :=
+    literal "\"page\"" ++ ([58] ++ ([123] ++ (literal "\"pageSize\"" ++
+      ([58] ++ ([49, 48, 48, 48] ++ ([44] ++ tail))))))
+  let cursor (tail : Bytes) : Bytes :=
+    literal "\"nextPageToken\"" ++ ([58] ++ (literal "\"next+? x\"" ++
+      ([125] ++ ([125] ++ tail))))
+  have source : List.drop 0 (fixtureBytes Fixture.tasksBoth) =
+      flatScope (flatPage (flatCursor [])) := rfl
+  have scopeBytes (tail : Bytes) : flatScope tail = scope tail := rfl
+  have pageBytes (tail : Bytes) : flatPage tail = page tail := rfl
+  have cursorBytes (tail : Bytes) : flatCursor tail = cursor tail := rfl
+  have expanded : flatScope (flatPage (flatCursor [])) = scope (page (cursor [])) :=
+    (scopeBytes (flatPage (flatCursor []))).trans
+      (congrArg scope ((pageBytes (flatCursor [])).trans (congrArg page (cursorBytes []))))
+  exact Eq.trans source expanded
 
 private theorem wrFBothSuffix1 :
     List.drop 1 (fixtureBytes Fixture.tasksBoth) =
