@@ -26,7 +26,7 @@ import delivery_return
 
 
 EDGES = ((1, 61, 4808), (2, 60, 5869))
-CLOSE, PIPE, READ, WRITE, FCNTL = os.close, os.pipe, os.read, os.write
+CLOSE, PIPE, READ, WRITE, FCNTL = os.close, os.pipe, os.read, os.write, fcntl.fcntl
 OWNED_FIXTURE = False
 
 
