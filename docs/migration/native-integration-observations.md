@@ -2004,3 +2004,29 @@ passed, including resize, scroll, refresh, both exits and unchanged status
 
 These focused runs leave the full adapter suite, package boundary checks,
 formal obligations, platform tests and final integration open.
+
+## GraphQL and Emaki on 2027-01-02
+
+The two pins at `80b0611df` and their nested dependencies were fetched
+from the published branches. The clean checkout matched all 26 gitlinks
+(`remote240.log`, `qemcl240.log`). The top-level Raven stayed at
+`9fb5bc05a`. The initial shallow checkout lacked the old GraphQL commit.
+Full-history mirrors confirmed both pins and the same `graphql/` tree
+`6d0b4b7fc` at both revisions (`qemst241.log`, `qemst241b.log`).
+
+| Dependency | Pin | Consumer evidence |
+| --- | --- | --- |
+| odin-graphql | `cea88b7a` | 34 tests across seven native packages passed in `qemql241.log` |
+| Emaki | `24c68221` | 20 shell, 23 runs-screen and 6 app command tests passed in `qemapp241.log` |
+
+Emaki brings in Gekko `c6714c1b`. The shell source check covered 159
+files. The other source checks passed 39 and 104 cases. The separate
+FlowAPI run exited 0 after 60 successful tests in checked mode with
+fatal bad-memory tracking. Its log omitted the command. The coordinator
+recorded the invocation and exit from the running session separately
+in `qemflow242.receipt`. The SHA-256 of `qemflow242.log` is
+`e063ecc135a48fe373db001903d1a3d686c708e4fbb2baa76fae9f00a55427db`.
+
+These observations cover local consumers. The Emaki selection issue,
+full package checks, formal evidence, platform runs and final integration
+are still open.
