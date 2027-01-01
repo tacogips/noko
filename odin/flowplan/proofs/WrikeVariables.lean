@@ -3856,7 +3856,10 @@ private theorem locateFrameNames (t : Ranges) (startBytes : Bytes) (pieces : Lis
   induction pieces generalizing startBytes with
   | nil => rfl
   | cons piece rest ih =>
-    cases piece <;> simp only [locateFrame, List.filterMap_cons, FramePiece.name, ih]
+    cases piece <;> simp only [locateFrame, List.filterMap_cons, FramePiece.name]
+    case raw => exact ih _
+    case key name => exact congrArg (List.cons name) (ih _)
+    case value => exact ih _
 
 private theorem locateFrameStrings (t : Ranges) (startBytes : Bytes) (pieces : List FramePiece) :
     ((locateFrame t startBytes pieces).filterMap LocatedPiece.stringPlacement).map
@@ -3927,7 +3930,8 @@ private theorem locateFrameRead {u : Inputs V} {v : View V}
         have used : x ∈ usedStrings r := strings x (by
           exact List.mem_cons.mpr (Or.inl rfl))
         apply observedSavedPlacement t saved sound b _ used
-        · simpa only [frameBytes, FramePiece.bytes, (qExact t x).1, List.append_assoc] using bytes
+        · simpa only [frameBytes, FramePiece.bytes, (qExact t x).1, List.append_assoc,
+            List.cons_append, List.nil_append] using bytes
         · cases ending
           · exact Or.inl rfl
           · exact Or.inr rfl
@@ -4171,16 +4175,18 @@ private theorem subtractLanesClear (threshold : Nat) (bound : threshold ≤ 128)
     by_cases stop : x < threshold
     · have digit : (x + 256 - threshold) % 256 = x + 256 - threshold := by
         omega
-      have high : 128 ≤ x + 256 - threshold := by omega
+      have high : 128 ≤ (x + 256 - threshold) % 256 := by
+        rw [digit]
+        omega
       have reject : ¬ threshold ≤ x := by omega
-      simp only [subtractLanes, Nat.add_zero]
-      rw [digit]
-      simp [*]
+      simp only [subtractLanes, Nat.add_zero, List.all_cons]
+      simp [high, reject]
     · have digit : (x + 256 - threshold) % 256 = x - threshold := by omega
-      have high : ¬ 128 ≤ x - threshold := by omega
+      have high : ¬ 128 ≤ (x + 256 - threshold) % 256 := by
+        rw [digit]
+        omega
       have accept : threshold ≤ x := by omega
-      simp only [subtractLanes, Nat.add_zero]
-      rw [digit]
-      simp [*]
+      simp only [subtractLanes, Nat.add_zero, List.all_cons]
+      simp [high, stop, accept, next]
 
 end WrikeVariables
