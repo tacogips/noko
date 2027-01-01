@@ -189,3 +189,33 @@ mode policy passed on the same commit (`bsafe122.log`).
 This is partial coverage. The complete repeated encoding rows, byte
 vectors, credential limit, binding model, production replay and
 installed enrollment and revocation still need their own evidence.
+
+## Expanded offline checks on 2027-01-01
+
+At `75d6a0619`, the reviewed external encoding test passed a package
+check and both exact test selections on Darwin arm64. The compiler
+was `dev-2026-12-nightly:709b1cf` in debug mode with `-o:none`, vet,
+one thread, fatal bad memory and state logging. Eleven local inputs
+matched the tracked files and the exported dependencies. The encoding
+test SHA-256 was
+`b97e4c5d16bf97b64e3e72542e519c72776d59d452e274c9c43c1559dccf457e`.
+Both names used one binary. The first covered 1,032 rows including the
+eight anchors. The second checked ten synthetic ID boundaries including
+the syntax counts, refusal classifications and empty results.
+
+The six original encoding controls and the new length-three control
+failed at their predicted fields. The stricter maximum raw and text
+length controls failed at the expected registration and syntax fields.
+Two additional wrong-expectation fixtures independently detected the
+empty case's registration and assertion error fields. These fixtures
+do not discharge the two distinct verifier-site controls in the design.
+No live credentials or registration were used.
+
+Local coordinator logs `ivect128` and `ivb128` record the two private
+runs. Their invocation indexes hash to
+`5d355a857d3e1526354d0e648310cc25f05a7a938a343b48a27928552ca08cf6`
+and `93997a403703cbe2804a97eba0ee73b9455f636b0e16cec7e4951fbe251a40ba`.
+A sparse checkout omitted mode fixtures. The populated tree passed both
+safety and mode checks (`bsafe128b`). This result does not settle the
+remaining proof binding, ledger, other configurations, integrated browser
+gates, or operator journeys.
