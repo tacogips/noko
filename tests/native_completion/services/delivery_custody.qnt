@@ -36,10 +36,10 @@ module delivery_custody {
   pure val shapes = ["one", "maximum", "prefix", "extra", "malformed", "other-kind", "foreign-valid"]
   pure val bounds = { E: { kind: 2, slot: 60, cap: 5869 }, D: { kind: 1, slot: 61, cap: 4808 },
     log: 67108864, line: 4194304, candidate: 16384, ioSeconds: 1 }
-  pure def g(field: str): Tag = ("global", n, field)
-  pure def own(actor: str, field: str): Tag = (actor, n, field)
-  pure def ed(e: Lane, field: str): Tag = (e.edge, n, field)
-  pure def h(e: Lane, handle: str, field: str): Tag = (e.edge, handle, field)
+  pure def g(tagField: str): Tag = ("global", n, tagField)
+  pure def own(actor: str, tagField: str): Tag = (actor, n, tagField)
+  pure def ed(e: Lane, tagField: str): Tag = (e.edge, n, tagField)
+  pure def h(e: Lane, handle: str, tagField: str): Tag = (e.edge, handle, tagField)
   pure def cell(value: str): Cell = (value, n, n)
   pure def stim(op: str, e: str, actor: str, site: str): Stimulus = {
     op: op, edge: e, actor: actor, handle: n, source: n, cause: n,
@@ -54,7 +54,7 @@ module delivery_custody {
   pure def holds(row: Cell, p: Test): bool = p.values.contains(row._1) == p.positive
   pure def tests(s: Store, ps: List[Test]): bool =
     ps.indices().forall(i => holds(s.get(ps[i].tag), ps[i]))
-  pure def put(k: Tag, v: str): Edit = { tag: k, mode: "put", value: cell(v) }
+  pure def writeEdit(k: Tag, v: str): Edit = { tag: k, mode: "put", value: cell(v) }
   pure def bump(k: Tag): Edit = { tag: k, mode: "bump", value: cell(n) }
   pure def tick(v: str): str = if (v == "0") "1" else "2"
   pure def update(old: Cell, a: Edit): Cell =
@@ -65,20 +65,20 @@ module delivery_custody {
     es.foldl(s, (old, a) => old.put(a.tag, update(old.get(a.tag), a)))
   pure def at(actor: str, site: str): List[Test] =
     [is(own(actor, "cut"), site), is(own(actor, "failed"), n), is(own(actor, "stopping"), n)]
-  pure def advance(actor: str, next: str): Edit = put(own(actor, "cut"), next)
+  pure def advance(actor: str, nextCut: str): Edit = writeEdit(own(actor, "cut"), nextCut)
   pure def markFailure(i: Stimulus, cause: str): List[Edit] = [
-    put(g("veto"), yes), put(own(i.actor, "failed"), yes),
+    writeEdit(g("veto"), yes), writeEdit(own(i.actor, "failed"), yes),
     { tag: g("firstFailure"), mode: "first", value: ("failed", i.site, cause) }
   ]
   pure def branch(votes: List[Test], edits: List[Edit], audit: List[Test], result: str): Case =
     { votes: votes, edits: edits, audit: audit, post: [], result: result }
   pure def fixed(i: Stimulus, offered: List[Test], edits: List[Edit], outcome: str): Request =
     { input: i, offered: offered, cases: [branch([], edits, [], outcome)] }
-  pure def fail(i: Stimulus, offered: List[Test], edits: List[Edit], outcome: str): Request =
+  pure def failureRequest(i: Stimulus, offered: List[Test], edits: List[Edit], outcome: str): Request =
     fixed(i, offered, edits.concat(markFailure(i, i.cause))
-      .concat(if (outcome == unavailable) [put(g("unavailable"), yes)] else [])
+      .concat(if (outcome == unavailable) [writeEdit(g("unavailable"), yes)] else [])
       .concat(if (i.cause == "cleanupError" or i.cause == "closeError" or i.cause == "closeInterrupted")
-        [put(g("cleanupError"), yes)] else []), outcome)
+        [writeEdit(g("cleanupError"), yes)] else []), outcome)
 
   // The complement is partitioned by the first false vote in declaration order.
   // Instrument only after resolving the effect vocabulary, including errors.
@@ -101,15 +101,15 @@ module delivery_custody {
     [is(h(e, ref, "life"), "owned"), is(h(e, ref, "number"), "original")]
   pure def flagged(e: Lane, ref: str, flag: str): Test = is(h(e, ref, flag), yes)
   pure def acquire(e: Lane, ref: str, nb: str, clo: str): List[Edit] = [
-    put(h(e, ref, "life"), "owned"), put(h(e, ref, "number"), "original"),
-    put(h(e, ref, "nonblocking"), nb), put(h(e, ref, "cloexec"), clo)
+    writeEdit(h(e, ref, "life"), "owned"), writeEdit(h(e, ref, "number"), "original"),
+    writeEdit(h(e, ref, "nonblocking"), nb), writeEdit(h(e, ref, "cloexec"), clo)
   ]
   pure def closeRef(e: Lane, ref: str, cause: str): List[Edit] = [
-    put(h(e, ref, "life"), if (cause == n) "released" else "close-uncertain"),
-    put(h(e, ref, "number"), if (cause == n) "free" else "original"),
-    put(h(e, ref, "nonblocking"), n), put(h(e, ref, "cloexec"), n),
-    put(h(e, ref, "attempted"), yes),
-    put(h(e, ref, "closePhase"), if (cause == n) "settled" else "uncertain")
+    writeEdit(h(e, ref, "life"), if (cause == n) "released" else "close-uncertain"),
+    writeEdit(h(e, ref, "number"), if (cause == n) "free" else "original"),
+    writeEdit(h(e, ref, "nonblocking"), n), writeEdit(h(e, ref, "cloexec"), n),
+    writeEdit(h(e, ref, "attempted"), yes),
+    writeEdit(h(e, ref, "closePhase"), if (cause == n) "settled" else "uncertain")
   ]
   pure def closeAudit(e: Lane, ref: str): List[Test] =
     live(e, ref).append(is(h(e, ref, "attempted"), n))
@@ -120,14 +120,14 @@ module delivery_custody {
       val j = i.with("cause", cause)
       val es = closeRef(e, ref, cause).concat(afterClose)
       val result = if (cause == n) ok else refused
-      val extra = if (cause == n) [] else markFailure(j, cause).append(put(g("cleanupError"), yes))
+      val extra = if (cause == n) [] else markFailure(j, cause).append(writeEdit(g("cleanupError"), yes))
       rows.append(fixed(j, offered.concat(canClose), es.concat(extra), result))
     })
   }
-  pure def probe(i: Stimulus, offered: List[Test], pin: Tag, occupied: str, next: str): List[Request] = [
-    fixed(i, offered.append(is(pin, n)), [put(pin, "free"), advance(i.actor, next)], absent),
-    fail(i.with("cause", occupied), offered.append(is(pin, n)), [put(pin, "occupied")], refused),
-    fail(i.with("cause", "probeError"), offered.append(is(pin, n)), [put(pin, "error")], refused)
+  pure def probe(i: Stimulus, offered: List[Test], pin: Tag, occupied: str, nextCut: str): List[Request] = [
+    fixed(i, offered.append(is(pin, n)), [writeEdit(pin, "free"), advance(i.actor, nextCut)], absent),
+    failureRequest(i.with("cause", occupied), offered.append(is(pin, n)), [writeEdit(pin, "occupied")], refused),
+    failureRequest(i.with("cause", "probeError"), offered.append(is(pin, n)), [writeEdit(pin, "error")], refused)
   ]
   // Each fault uses the exact named fact as target. These lists are the
   // closed subcheck alphabet for those cuts, in observation order.
@@ -148,27 +148,27 @@ module delivery_custody {
   pure def factFaults(i: Stimulus, offered: List[Test], facts: List[str], causes: List[str],
                       edits: List[Edit]): List[Request] =
     facts.foldl([], (allRows, fact) => causes.foldl(allRows, (rows, cause) =>
-      rows.append(fail(i.with("cause", cause).with("target", fact)
+      rows.append(failureRequest(i.with("cause", cause).with("target", fact)
         .with("source", if (cause == "mismatch") "B" else i.source),
-        offered, if (cause == "lostContainment") edits.append(put(g("containment"), "lost")) else edits,
+        offered, if (cause == "lostContainment") edits.append(writeEdit(g("containment"), "lost")) else edits,
         if (cause == "readerUnavailable" or cause == "lostContainment") unavailable else refused))))
   pure def facts(i: Stimulus, offered: List[Test], ps: List[Test], es: List[Edit],
                  names: List[str], alternatives: List[str]): List[Request] =
     [ordinary(i, offered, ps, es)].concat(factFaults(i, offered, names, alternatives, []))
 
   pure def entryRows(): List[Request] = {
-    val select = lone("select", "L")
+    val routeInput = lone("select", "L")
     val freeze = lone("freezeL", "L").with("source", "A")
     ["armed", "legacy", "uncontrolled"].foldl([], (rows, route) =>
-      rows.append(fixed(select.with("selection", route), at("L", "select").concat([is(g("route"), n), is(g("matches"), "0"), is(g("veto"), n)]),
-        [put(g("route"), route), advance("L", if (route == "legacy") "terminal" else "entry60")]
-          .concat(if (route == "legacy") [put(g("disposition"), "legacy")] else []), ok)))
+      rows.append(fixed(routeInput.with("selection", route), at("L", "select").concat([is(g("route"), n), is(g("matches"), "0"), is(g("veto"), n)]),
+        [writeEdit(g("route"), route), advance("L", if (route == "legacy") "terminal" else "entry60")]
+          .concat(if (route == "legacy") [writeEdit(g("disposition"), "legacy")] else []), ok)))
     .concat(probe(lone("entryProbe", "L").with("site", "entry60").with("target", "slot60"),
       at("L", "entry60"), g("entry60"), "occupied60", "entry61"))
     .concat(probe(lone("entryProbe", "L").with("site", "entry61").with("target", "slot61"),
       at("L", "entry61"), g("entry61"), "occupied61", "freezeL"))
     .concat(facts(freeze, at("L", "freezeL"), [is(g("entry60"), "free"), is(g("entry61"), "free"),
-      is(g("approval"), n)], [put(g("approval"), "A"), put(own("L", "inputs"), yes),
+      is(g("approval"), n)], [writeEdit(g("approval"), "A"), writeEdit(own("L", "inputs"), yes),
       advance("L", "setupProbe")], freezeLFacts, ["mismatch", "checkError"]))
   }
 
@@ -181,21 +181,21 @@ module delivery_custody {
     val allocation = [fixed(allocate, at(p, "allocate").concat(allocationAudit),
       acquired.append(advance(p, "configure")), ok)]
       .concat(["limit", "pipeError", "interruptedBefore"].foldl([], (rows, cause) =>
-        rows.append(fail(allocate.with("cause", cause).with("target", "pipe/before"),
+        rows.append(failureRequest(allocate.with("cause", cause).with("target", "pipe/before"),
           at(p, "allocate"), [], refused))))
-      .append(fail(allocate.with("cause", "interruptedAfter").with("target", "pipe/after"),
+      .append(failureRequest(allocate.with("cause", "interruptedAfter").with("target", "pipe/after"),
         at(p, "allocate").concat(allocationAudit), acquired, refused))
       .concat(["R", "W"].foldl([], (rows, ref) =>
-        ["slot60", "slot61"].foldl(rows, (rs, slot) => rs.append(fail(
+        ["slot60", "slot61"].foldl(rows, (rs, slot) => rs.append(failureRequest(
           allocate.with("cause", "reservedEnd").with("handle", ref).with("target", slot),
-          at(p, "allocate").concat(allocationAudit), acquired.append(put(h(e, ref, "landing"), slot)), refused)))))
-    val configured = [put(h(e, "R", "nonblocking"), yes), put(h(e, "W", "nonblocking"), yes)]
+          at(p, "allocate").concat(allocationAudit), acquired.append(writeEdit(h(e, ref, "landing"), slot)), refused)))))
+    val configured = [writeEdit(h(e, "R", "nonblocking"), yes), writeEdit(h(e, "W", "nonblocking"), yes)]
     val configure = cut("configure", e, p)
     val cfg = [ordinary(configure, at(p, "configure"), live(e, "R").concat(live(e, "W")),
       configured.append(advance(p, "lift")))]
       .concat(["R", "W"].foldl([], (rows, ref) =>
         ["setNonblocking", "verifyNonblocking", "verifyCloexec"].foldl(rows, (rs, target) =>
-          rs.append(fail(configure.with("cause", "flagsError").with("handle", ref).with("target", target),
+          rs.append(failureRequest(configure.with("cause", "flagsError").with("handle", ref).with("target", target),
             at(p, "configure").concat(live(e, "R")).concat(live(e, "W")), if (ref == "W" and target == "setNonblocking") [configured[0]]
               else if (ref == "W") configured else if (target == "setNonblocking") [] else [configured[0]],
             refused)))))
@@ -206,11 +206,11 @@ module delivery_custody {
     val liftRows = [ordinary(lift, at(p, "lift"), liftSource,
         lifted.append(advance(p, "dropW")))]
       .concat(["liftError", "limit", "interruptedBefore"].foldl([], (rows, cause) =>
-        rows.append(fail(lift.with("cause", cause).with("target", "duplicate/before"),
+        rows.append(failureRequest(lift.with("cause", cause).with("target", "duplicate/before"),
           at(p, "lift"), [], refused))))
-      .append(fail(lift.with("cause", "wrongLift").with("target", "duplicate/differentNumber"),
-        at(p, "lift").concat(liftSource), lifted.append(put(h(e, "T", "landing"), "differentNumber")), refused))
-      .append(fail(lift.with("cause", "interruptedAfter").with("target", "duplicate/after"),
+      .append(failureRequest(lift.with("cause", "wrongLift").with("target", "duplicate/differentNumber"),
+        at(p, "lift").concat(liftSource), lifted.append(writeEdit(h(e, "T", "landing"), "differentNumber")), refused))
+      .append(failureRequest(lift.with("cause", "interruptedAfter").with("target", "duplicate/after"),
         at(p, "lift").concat(liftSource), lifted, refused))
     probe(cut("setupProbe", e, p).with("target", e.slot), at(p, "setupProbe"),
       ed(e, "setup"), e.occupied, "allocate")
@@ -229,15 +229,15 @@ module delivery_custody {
       is(h(e, "T", "landing"), n), is(h(e, "W", "life"), "released"),
       is(ed(e, "childState"), n), is(ed(e, "spawnCount"), "0")])
     val created = acquire(e, "C", yes, n).concat([
-      put(ed(e, "creator"), "A"), put(ed(e, "childBirth"), "A"),
-      put(ed(e, "popen"), "A"), put(ed(e, "pipe"), "A"),
-      put(ed(e, "spawnPass"), "sole"), put(ed(e, "groupBirth"), "A"), bump(ed(e, "spawnCount")),
-      put(ed(e, "childState"), "registered"), put(ed(e, "drainDebt"), yes), put(ed(e, "transferDebt"), yes),
+      writeEdit(ed(e, "creator"), "A"), writeEdit(ed(e, "childBirth"), "A"),
+      writeEdit(ed(e, "popen"), "A"), writeEdit(ed(e, "pipe"), "A"),
+      writeEdit(ed(e, "spawnPass"), "sole"), writeEdit(ed(e, "groupBirth"), "A"), bump(ed(e, "spawnCount")),
+      writeEdit(ed(e, "childState"), "registered"), writeEdit(ed(e, "drainDebt"), yes), writeEdit(ed(e, "transferDebt"), yes),
       advance(c, "adopt"), advance(p, "wait")])
     val samples = ["childBirth", "childGroup", "childParent", "physicalInterpreter", "argv", "env", "cwd", "log"]
-    [ordinary(i, offered, custody, created)]
+    List(ordinary(i, offered, custody, created))
       .concat(["spawnError", "interruptedBefore"].foldl([], (rows, cause) => rows.append(
-        fail(i.with("cause", cause).with("source", n).with("target", "creation/before"), offered, [], refused))))
+        failureRequest(i.with("cause", cause).with("source", n).with("target", "creation/before"), offered, [], refused))))
       .append(fixed(i.with("cause", "interruptedAfter").with("target", "creation/after"),
         offered.concat(custody), created.concat(markFailure(i, "interruptedAfter")), refused))
       .concat(samples.foldl([], (rows, target) => {
@@ -245,18 +245,18 @@ module delivery_custody {
           if (target == "childGroup") "changedGroup" else if (target == "childParent") "wrongParent" else "checkError")
           .with("source", "B").with("target", target)
         rows.append(fixed(bad, offered.concat(custody), created
-          .append(put(ed(e, "spawnSample"), "B")).concat(markFailure(bad, bad.cause)), refused))
+          .append(writeEdit(ed(e, "spawnSample"), "B")).concat(markFailure(bad, bad.cause)), refused))
       }))
       .concat(closeRows(e, cut("dropT", e, p).with("handle", "T"),
-        [is(ed(e, "transferDebt"), yes), is(own(p, "dead"), n)], [put(ed(e, "transferDebt"), n)]))
+        [is(ed(e, "transferDebt"), yes), is(own(p, "dead"), n)], [writeEdit(ed(e, "transferDebt"), n)]))
   }
 
   pure def adoptionRows(e: Lane, deletion: str): List[Request] = {
     val c = e.child
     val i = cut("adopt", e, c).with("handle", "C").with("source", "A")
     val offered = at(c, "adopt")
-    val adopt = [put(ed(e, "adopted"), yes), put(ed(e, "writerOrigin"), "A"),
-      put(ed(e, "adoptParent"), "A"), advance(c, "execCheck")]
+    val adopt = [writeEdit(ed(e, "adopted"), yes), writeEdit(ed(e, "writerOrigin"), "A"),
+      writeEdit(ed(e, "adoptParent"), "A"), advance(c, "execCheck")]
     val identityFaults = [
       ("badFlags", "writeOnly"), ("badFlags", "nonblocking"), ("badType", "fifo"),
       ("badScript", "script"), ("badScript", "physicalInterpreter"),
@@ -267,38 +267,38 @@ module delivery_custody {
     val exec = cut("execCheck", e, c).with("handle", "C")
     val protection = flagged(e, "C", "cloexec")
     val execConditions = live(e, "C").append(is(ed(e, "adopted"), yes))
-    val dispatch = [put(ed(e, "execProtected"), yes),
+    val dispatch = [writeEdit(ed(e, "execProtected"), yes),
       advance(c, if (e.edge == "E") "freezeX" else "measure")]
     val execRow = guarded(exec, at(c, "execCheck"),
       execConditions.foldl([("Cloexec", protection)], (vs, test) => vs.append((n, test))),
       dispatch, deletion)
-    [ordinary(i, offered, live(e, "C"), adopt.append(put(h(e, "C", "cloexec"), yes))),
+    [ordinary(i, offered, live(e, "C"), adopt.append(writeEdit(h(e, "C", "cloexec"), yes))),
      fixed(i.with("cause", "missingCloexec").with("target", "verifyCloexec"),
        offered.concat(live(e, "C")), adopt, ok),
      fixed(i.with("cause", "missing").with("source", n).with("target", e.slot),
        offered.concat(live(e, "C")), [
-         put(h(e, "C", "life"), "released"), put(h(e, "C", "number"), "free"),
-         put(h(e, "C", "nonblocking"), n), put(h(e, "C", "cloexec"), n),
+         writeEdit(h(e, "C", "life"), "released"), writeEdit(h(e, "C", "number"), "free"),
+         writeEdit(h(e, "C", "nonblocking"), n), writeEdit(h(e, "C", "cloexec"), n),
          advance(c, "exit")], absent),
      execRow,
-     fail(exec.with("cause", "onward").with("target", "passSet"),
-       at(c, "execCheck"), [put(ed(e, "onwardAttempt"), yes)], refused)]
-    .concat(identityFaults.foldl([], (rows, pair) => rows.append(fail(
+     failureRequest(exec.with("cause", "onward").with("target", "passSet"),
+       at(c, "execCheck"), [writeEdit(ed(e, "onwardAttempt"), yes)], refused)]
+    .concat(identityFaults.foldl([], (rows, pair) => rows.append(failureRequest(
       i.with("cause", pair._1).with("source", "B").with("target", pair._2), offered,
-      [put(ed(e, if (pair._1 == "wrongPipe") "writerOrigin" else "adoptSample"), "B")], refused))))
+      [writeEdit(ed(e, if (pair._1 == "wrongPipe") "writerOrigin" else "adoptSample"), "B")], refused))))
   }
 
   pure def childFacts(): List[Request] =
     facts(lone("freezeX", "X").with("source", "A"), at("X", "freezeX"),
       [is(g("exportRoots"), n)], [
-        put(g("exportRoots"), "A"), put(own("X", "inputs"), yes), advance("X", "setupProbe")],
+        writeEdit(g("exportRoots"), "A"), writeEdit(own("X", "inputs"), yes), advance("X", "setupProbe")],
       freezeXFacts, ["mismatch", "checkError"])
     .concat(facts(lone("measure", "Y").with("source", "A"), at("Y", "measure"),
-      [is(g("measurement"), n)], [put(g("measurement"), "A"), put(own("Y", "inputs"), yes),
+      [is(g("measurement"), n)], [writeEdit(g("measurement"), "A"), writeEdit(own("Y", "inputs"), yes),
         advance("Y", "finishY")], measureFacts, ["mismatch", "checkError", "syncError"]))
     .concat(facts(lone("finishY", "Y").with("source", "A"), at("Y", "finishY"),
-      [is(g("measurement"), "A")], [put(g("finishY"), yes), put(ed(D, "ready"), yes),
-        put(own("Y", "inputs"), n), advance("Y", "parentCheck")], finishFacts,
+      [is(g("measurement"), "A")], [writeEdit(g("finishY"), yes), writeEdit(ed(D, "ready"), yes),
+        writeEdit(own("Y", "inputs"), n), advance("Y", "parentCheck")], finishFacts,
       ["mismatch", "checkError", "cleanupError", "syncError"]))
 
   pure def writerRows(e: Lane): List[Request] = {
@@ -319,30 +319,30 @@ module delivery_custody {
     val exitRows = statuses.foldl([], (rows, outcome) => rows.append(fixed(
       cut("exit", e, c).with("source", "A").with("target", outcome),
       at(c, "exit").append(is(ed(e, "kernelStatus"), n)).append(is(ed(e, "childState"), "registered")).append(is(ed(e, "spawnCount"), "1")),
-      [put(ed(e, "childState"), "exited"), put(ed(e, "kernelStatus"), outcome), advance(c, "done")], ok)))
-    [ordinary(parent, at(c, "parentCheck"), live(e, "C"),
-      [put(ed(e, "parentSample"), "A"), advance(c, "send")])]
+      [writeEdit(ed(e, "childState"), "exited"), writeEdit(ed(e, "kernelStatus"), outcome), advance(c, "done")], ok)))
+    List(ordinary(parent, at(c, "parentCheck"), live(e, "C"),
+      [writeEdit(ed(e, "parentSample"), "A"), advance(c, "send")]))
       .concat([("wrongParent", "immediateParent"), ("changedBirth", "birth"),
         ("changedGroup", "group"), ("badScript", "physicalInterpreter")].foldl([], (rows, pair) =>
-        rows.append(fail(parent.with("cause", pair._1).with("source", "B").with("target", pair._2),
-          at(c, "parentCheck"), [put(ed(e, "parentSample"), "B")], refused))))
+        rows.append(failureRequest(parent.with("cause", pair._1).with("source", "B").with("target", pair._2),
+          at(c, "parentCheck"), [writeEdit(ed(e, "parentSample"), "B")], refused))))
       .concat(["one", "maximum"].foldl([], (rows, shape) => rows.append(
         ordinary(send.with("shape", shape), at(c, "send"), canSend.concat(readiness)
           .concat(if (e.edge == "D") [] else [is(g("forwarded"), "A")]),
-          attempt.concat([put(ed(e, "fullWrite"), yes), put(ed(e, "stream"), shape),
-            put(ed(e, "streamSource"), "A")])))))
+          attempt.concat([writeEdit(ed(e, "fullWrite"), yes), writeEdit(ed(e, "stream"), shape),
+            writeEdit(ed(e, "streamSource"), "A")])))))
       .concat(if (e.edge == "D") [] else [
         ordinary(send.with("shape", "foreign-valid"), at(c, "send"),
           canSend.concat(readiness).append(is(g("forwarded"), "B")),
-          attempt.concat([put(ed(e, "fullWrite"), yes), put(ed(e, "stream"), "foreign-valid"),
-            put(ed(e, "streamSource"), "B")]))])
+          attempt.concat([writeEdit(ed(e, "fullWrite"), yes), writeEdit(ed(e, "stream"), "foreign-valid"),
+            writeEdit(ed(e, "streamSource"), "B")]))])
       .concat(faults.foldl([], (rows, pair) => {
         val i = send.with("cause", pair._1).with("target", pair._2)
           .with("shape", if (pair._2 == "before") n else "one")
         val output = if (pair._2 == "before") []
-          else attempt.concat(if (pair._1 == "shortWrite") [put(ed(e, "stream"), "prefix"), put(ed(e, "streamSource"), "A")]
-            else if (pair._2 == "after") [put(ed(e, "fullWrite"), yes), put(ed(e, "stream"), "one"),
-              put(ed(e, "streamSource"), "A")] else [])
+          else attempt.concat(if (pair._1 == "shortWrite") [writeEdit(ed(e, "stream"), "prefix"), writeEdit(ed(e, "streamSource"), "A")]
+            else if (pair._2 == "after") [writeEdit(ed(e, "fullWrite"), yes), writeEdit(ed(e, "stream"), "one"),
+              writeEdit(ed(e, "streamSource"), "A")] else [])
         rows.append(fixed(i, at(c, "send").concat(canSend).concat(readiness),
           output.concat(markFailure(i, i.cause)), refused))
       }))
@@ -355,8 +355,8 @@ module delivery_custody {
     val offered = at(p, "wait").append(is(ed(e, "transferDebt"), n))
     val canReap = [is(ed(e, "status"), n), is(ed(e, "childState"), "exited"), is(ed(e, "popen"), "A"),
       is(ed(e, "reapCount"), "0"), is(ed(e, "spawnCount"), "1")]
-    val reap = [bump(ed(e, "reapCount")), put(ed(e, "childState"), "reaped"),
-      put(ed(e, "waited"), "A")]
+    val reap = [bump(ed(e, "reapCount")), writeEdit(ed(e, "childState"), "reaped"),
+      writeEdit(ed(e, "waited"), "A")]
     val group = cut("group", e, p).with("source", "A")
     // The target records actual returncode class and the independent
     // containment/group-lifetime observation. Wait alone cannot set drain.
@@ -368,25 +368,25 @@ module delivery_custody {
       val settleOffer = offered.concat([is(ed(e, "waitDebt"), yes), is(ed(e, "kernelStatus"), returned),
         is(ed(e, "reapCount"), "1"), is(ed(e, "status"), n)])
       rows.append(fixed(i.with("target", returned), waitOffer,
-        reap.concat([put(ed(e, "status"), returned), advance(p, "group")]), ok))
+        reap.concat([writeEdit(ed(e, "status"), returned), advance(p, "group")]), ok))
       .append(fixed(i.with("cause", "waitGap").with("target", returned), waitOffer,
-        reap.append(put(ed(e, "waitDebt"), yes)), skipped))
+        reap.append(writeEdit(ed(e, "waitDebt"), yes)), skipped))
       .append(fixed(i.with("target", if (returned == "zero") "publish/zero"
           else if (returned == "nonzero") "publish/nonzero" else "publish/signal"), settleOffer,
-        [put(ed(e, "waitDebt"), n), put(ed(e, "status"), returned), advance(p, "group")], ok))
+        [writeEdit(ed(e, "waitDebt"), n), writeEdit(ed(e, "status"), returned), advance(p, "group")], ok))
       .append(fixed(group.with("target", if (returned == "zero") "zero/assured"
           else if (returned == "nonzero") "nonzero/assured" else "signal/assured"), groupOffer.append(is(ed(e, "status"), returned))
           .concat(groupAudit).append(isnt(g("containment"), "lost")),
-        [put(ed(e, "drained"), yes), put(ed(e, "drainDebt"), n), put(g("containment"), "assured"),
+        [writeEdit(ed(e, "drained"), yes), writeEdit(ed(e, "drainDebt"), n), writeEdit(g("containment"), "assured"),
           advance(p, if (returned == "zero") "read" else if (e.edge == "D") "manifest" else "exitChecks")]
           .concat(if (returned == "zero") [] else markFailure(group, returned)), if (returned == "zero") ok else refused))
     })
-    .concat(["interruptedWait", "waitError"].foldl([], (rows, cause) => rows.append(fail(
+    .concat(["interruptedWait", "waitError"].foldl([], (rows, cause) => rows.append(failureRequest(
       i.with("cause", cause).with("target", "before"), offered.append(is(ed(e, "waitDebt"), n)),
       [], if (cause == "waitError") unavailable else refused))))
-    .concat(["groupAlive", "reusedPid", "lostContainment"].foldl([], (rows, cause) => rows.append(fail(
+    .concat(["groupAlive", "reusedPid", "lostContainment"].foldl([], (rows, cause) => rows.append(failureRequest(
       group.with("cause", cause).with("source", if (cause == "reusedPid") "B" else "A").with("target", "groupLifetime"),
-      groupOffer, [put(g("containment"), "lost")], unavailable))))
+      groupOffer, [writeEdit(g("containment"), "lost")], unavailable))))
   }
 
   pure def consumed(e: Lane): List[Test] =
@@ -395,16 +395,16 @@ module delivery_custody {
     val generation = is(ed(e, "popen"), i.source)
     val actualWait = consumed(e)
     val liveReader = live(e, "R")
-    val progress = if (i.progress == n) [] else [put(ed(e, "readProgress"), i.progress),
-      put(ed(e, "readShape"), i.shape), put(ed(e, "receiveSource"), if (i.shape == "foreign-valid") "B" else "A")]
-    val attempt = if (first) [bump(ed(e, "receiveCount")), put(ed(e, "receiveObject"), i.source)] else []
-    val next = if (i.progress == "partial") "read" else "eof"
+    val progress = if (i.progress == n) [] else [writeEdit(ed(e, "readProgress"), i.progress),
+      writeEdit(ed(e, "readShape"), i.shape), writeEdit(ed(e, "receiveSource"), if (i.shape == "foreign-valid") "B" else "A")]
+    val attempt = if (first) [bump(ed(e, "receiveCount")), writeEdit(ed(e, "receiveObject"), i.source)] else []
+    val nextCut = if (i.progress == "partial") "read" else "eof"
     val failedIO = i.progress == "overflow" or i.cause == "readError" or i.cause == "wouldBlock"
       or i.cause == "interruptedIO" or (i.cause == "expired" and i.target == "after")
     val beforeIO = i.cause == "expired" and i.target == "before"
-    val effects = if (beforeIO) markFailure(i, i.cause) else attempt.append(put(ed(e, "ioObserved"), yes)).concat(progress)
+    val effects = if (beforeIO) markFailure(i, i.cause) else attempt.append(writeEdit(ed(e, "ioObserved"), yes)).concat(progress)
       .concat(if (failedIO) markFailure(i, if (i.cause == n) "badFrame" else i.cause)
-        else [advance(e.parent, next)])
+        else [advance(e.parent, nextCut)])
     val selected = guarded(i, offered,
       [( "Origin", generation )].concat(actualWait.foldl([], (vs, test) => vs.append(("Wait", test))))
         .concat(liveReader.foldl([], (vs, test) => vs.append((n, test)))),
@@ -455,19 +455,19 @@ module delivery_custody {
     val eofOffer = at(p, "eof")
     val noWriters = [is(ed(e, "transferDebt"), n), isnt(ed(e, "stray"), "open"),
       isnt(h(e, "C", "life"), "owned")]
-    val observedZero = [put(ed(e, "eof"), yes), put(ed(e, "frameGate"), "real")]
-    val accepted = [put(ed(e, "streamAccepted"), yes), advance(p, "decode")]
+    val observedZero = [writeEdit(ed(e, "eof"), yes), writeEdit(ed(e, "frameGate"), "real")]
+    val accepted = [writeEdit(ed(e, "streamAccepted"), yes), advance(p, "decode")]
     // Zero comes from the scheduled syscall result. The exact-frame guard
     // has a separate vote. A stray affects that syscall, never local policy.
     val missing = guarded(eof.with("cause", "wouldBlock").with("target", "positiveRead"),
       eofOffer.concat([is(ed(e, "stray"), "open"), is(ed(e, "eof"), n)]),
       [("Eof", is(ed(e, "eof"), yes))],
-      accepted.append(put(ed(e, "frameGate"), "withoutEOF")), deletion)
+      accepted.append(writeEdit(ed(e, "frameGate"), "withoutEOF")), deletion)
     val decode = cut("decode", e, p).with("handle", "R")
     val decoded = [("one", "A"), ("maximum", "A"), ("foreign-valid", "B")].foldl([], (rows, pair) =>
       rows.append(ordinary(decode.with("shape", pair._1), at(p, "decode").append(is(ed(e, "readShape"), pair._1)),
         [is(ed(e, "streamAccepted"), yes), is(ed(e, "receiveSource"), pair._2), is(ed(e, "decodedSource"), n)],
-        [put(ed(e, "decoded"), yes), put(ed(e, "decodedSource"), pair._2), advance(p, "dropR")])))
+        [writeEdit(ed(e, "decoded"), yes), writeEdit(ed(e, "decodedSource"), pair._2), advance(p, "dropR")])))
     val drop = cut("dropR", e, p).with("handle", "R")
     val published = generations.foldl([], (rows, source) => {
       val canPublish = closeAudit(e, "R").concat(consumed(e)).concat([
@@ -476,7 +476,7 @@ module delivery_custody {
 
       rows.append(fixed(drop, at(p, "dropR").concat(canPublish).concat([
         inValues(ed(e, "frameGate"), Set("real", "withoutEOF")), is(ed(e, "streamAccepted"), yes)]),
-        closeRef(e, "R", n).concat([put(ed(e, "readerReleased"), yes), put(ed(e, "pending"), source),
+        closeRef(e, "R", n).concat([writeEdit(ed(e, "readerReleased"), yes), writeEdit(ed(e, "pending"), source),
           advance(p, if (e.edge == "E") "log" else "join")]), ok))
     })
     positives.concat(forwardedForeign).concat(overflows).concat(errorRows).concat(challengeOrigin).concat(challengeWait)
@@ -484,15 +484,15 @@ module delivery_custody {
         fixed(eof.with("target", "positiveRead"), eofOffer.concat(noWriters).concat(live(e, "R")).concat(consumed(e)),
           observedZero.concat(accepted), ok),
         missing,
-        fail(eof.with("cause", "missingEOF").with("target", "positiveRead"), eofOffer, [], refused),
+        failureRequest(eof.with("cause", "missingEOF").with("target", "positiveRead"), eofOffer, [], refused),
         fixed(eof.with("site", "read").with("target", "positiveRead"), first.concat(noWriters)
           .append(is(ed(e, "stream"), n)).append(is(ed(e, "popen"), "A")).concat(consumed(e)).concat(live(e, "R")),
-          observedZero.concat(accepted).concat([bump(ed(e, "receiveCount")), put(ed(e, "receiveObject"), "A"),
-            put(ed(e, "readShape"), "empty")]), ok)
+          observedZero.concat(accepted).concat([bump(ed(e, "receiveCount")), writeEdit(ed(e, "receiveObject"), "A"),
+            writeEdit(ed(e, "readShape"), "empty")]), ok)
       ])
       .concat(decoded)
       .concat(["empty", "prefix", "extra", "malformed", "other-kind"].foldl([], (rows, shape) =>
-        rows.append(fail(decode.with("cause", "badFrame").with("shape", shape).with("target", "exactFrame"),
+        rows.append(failureRequest(decode.with("cause", "badFrame").with("shape", shape).with("target", "exactFrame"),
           at(p, "decode").append(is(ed(e, "readShape"), shape)), [], refused))))
       .concat(published)
       .concat(closeRows(e, drop, at(p, "dropR"), []).select(row => row.input.cause != n))
@@ -506,16 +506,16 @@ module delivery_custody {
       else [is(g("approval"), "A"), is(g("log"), "A"), inValues(g("forwarded"), Set("A", "B"))]
     val local = consumed(e).concat(original).concat([
       is(ed(e, "decoded"), yes), is(ed(e, "readerReleased"), yes), is(ed(e, "joinedSource"), n), is(ed(e, "joinCount"), "0")])
-    val effects = [bump(ed(e, "joinCount")), put(ed(e, "joined"), yes), put(ed(e, "joinedSource"), "A"),
-      put(ed(e, "pending"), n), advance(p, if (e.edge == "D") "manifest" else "exitChecks")]
+    val effects = [bump(ed(e, "joinCount")), writeEdit(ed(e, "joined"), yes), writeEdit(ed(e, "joinedSource"), "A"),
+      writeEdit(ed(e, "pending"), n), advance(p, if (e.edge == "D") "manifest" else "exitChecks")]
     val names = if (e.edge == "D") deliveryJoinFacts else launchJoinFacts
     // A valid substituted record is decoded before this owner compares its
     // independently retained facts. No read guard tests the wire value class.
     [ordinary(i, offered.append(is(ed(e, "pending"), "A")), local, effects),
      ordinary(i.with("source", "B").with("target", "locallyEqual"),
        offered.append(is(ed(e, "pending"), "B")), local,
-       effects.replaceAt(2, put(ed(e, "joinedSource"), "B"))),
-     fail(i.with("source", "B").with("cause", "substituted").with("target", "heldFacts"),
+       effects.replaceAt(2, writeEdit(ed(e, "joinedSource"), "B"))),
+     failureRequest(i.with("source", "B").with("cause", "substituted").with("target", "heldFacts"),
        offered.append(is(ed(e, "pending"), "B")), [], refused)]
        .concat(factFaults(i, offered, names, ["mismatch", "checkError"], []))
   }
@@ -531,56 +531,56 @@ module delivery_custody {
     val safeX = [is(g("forwarded"), n), is(ed(D, "drained"), yes), is(ed(D, "joined"), yes), is(g("after"), yes),
       is(g("manifest"), yes), isnt(g("containment"), "lost")]
     val closeProof = [is(g("stack"), yes), is(ed(E, "drained"), yes), isnt(g("containment"), "lost")]
-    [fixed(m, mOffer, [put(g("manifest"), yes), advance("X", "after")], ok),
+    [fixed(m, mOffer, [writeEdit(g("manifest"), yes), advance("X", "after")], ok),
      fixed(m.with("target", "cleanup/zero"), mUnwind.append(is(dStatus, "zero")),
-       [put(g("manifest"), yes)], ok),
+       [writeEdit(g("manifest"), yes)], ok),
      fixed(m.with("target", "cleanup/nonzero"), mUnwind.append(is(dStatus, "nonzero")),
-       [put(g("manifest"), yes)], ok),
+       [writeEdit(g("manifest"), yes)], ok),
      fixed(lone("after", "X").with("source", "A").with("target", "cleanup/zero"),
        [is(own("X", "failed"), yes), inValues(g("manifest"), Set(yes, "failed")), is(g("after"), n), is(dStatus, "zero"),
-         is(ed(D, "drained"), yes)], [put(g("after"), yes)], ok)]
-    .concat(factFaults(m, mOffer, ["appleManifest"], ["mismatch", "checkError"], [put(g("manifest"), "failed")]))
+         is(ed(D, "drained"), yes)], [writeEdit(g("after"), yes)], ok)]
+    .concat(factFaults(m, mOffer, ["appleManifest"], ["mismatch", "checkError"], [writeEdit(g("manifest"), "failed")]))
     .concat(facts(lone("after", "X").with("source", "A"), at("X", "after"),
-      [is(dStatus, "zero"), is(g("manifest"), yes)], [put(g("after"), yes), advance("X", "removeX")],
+      [is(dStatus, "zero"), is(g("manifest"), yes)], [writeEdit(g("after"), yes), advance("X", "removeX")],
       afterFacts, []))
     .concat(factFaults(lone("after", "X").with("source", "A"), at("X", "after"),
-      afterFacts, ["mismatch", "checkError"], [put(g("after"), "failed")]))
+      afterFacts, ["mismatch", "checkError"], [writeEdit(g("after"), "failed")]))
     .concat(generations.foldl([], (rows, source) => {
       val operand = safeX.append(is(ed(D, "joinedSource"), source))
       rows.append(ordinary(if (source == "A") removeX else removeX.with("source", "B"),
         at("X", "removeX").append(is(ed(D, "joinedSource"), source)), operand,
-        [put(g("removedX"), yes), put(own("X", "inputs"), n), put(g("forwarded"), source),
-          put(ed(E, "ready"), yes), advance("X", "parentCheck")]))
+        [writeEdit(g("removedX"), yes), writeEdit(own("X", "inputs"), n), writeEdit(g("forwarded"), source),
+          writeEdit(ed(E, "ready"), yes), advance("X", "parentCheck")]))
     }))
     .concat(factFaults(removeX, at("X", "removeX"), ["heldCloses", "temporaryDirectory"],
       ["cleanupError", "checkError"], []))
     .concat(facts(lone("log", "L").with("source", "A"), at("L", "log"),
-      [is(ed(E, "drained"), yes), is(g("log"), n)], [put(g("log"), "A"), put(g("logDrain"), yes),
+      [is(ed(E, "drained"), yes), is(g("log"), n)], [writeEdit(g("log"), "A"), writeEdit(g("logDrain"), yes),
         advance("L", "join")], logFacts, ["mismatch", "checkError", "syncError", "closeError"]))
     .concat(facts(lone("exitChecks", "L"), at("L", "exitChecks"),
-      [], [put(g("exitChecks"), yes), advance("L", "stack")],
+      [], [writeEdit(g("exitChecks"), yes), advance("L", "stack")],
       ["exitHead", "aliases", "signal", "heldInputs"], ["mismatch", "checkError"]))
     .concat(facts(lone("stack", "L"), at("L", "stack"), [is(g("exitChecks"), yes)],
-      [put(g("stack"), yes), advance("L", "removeL")],
+      [writeEdit(g("stack"), yes), advance("L", "removeL")],
       ["rechecks", "releaseOrder"], ["cleanupError", "checkError", "closeError", "closeInterrupted"]))
     .concat(facts(lone("removeL", "L"), at("L", "removeL"), closeProof,
-      [put(g("removedL"), yes), put(own("L", "inputs"), n), advance("L", "retain")],
+      [writeEdit(g("removedL"), yes), writeEdit(own("L", "inputs"), n), advance("L", "retain")],
       ["scratch", "exportScratch", "bin"], ["cleanupError", "checkError"]))
     .concat(facts(lone("retain", "L").with("source", "A"), at("L", "retain"),
       [is(g("removedL"), yes), is(ed(E, "joined"), yes)],
-      [put(g("retained"), "A"), put(g("retention"), yes), advance("L", "receipt")],
+      [writeEdit(g("retained"), "A"), writeEdit(g("retention"), yes), advance("L", "receipt")],
       ["exclusive", "writes", "sync", "close", "readback", "candidateCap"],
       ["mismatch", "checkError", "syncError", "closeError"]))
     .concat(facts(lone("receipt", "L"), at("L", "receipt"),
-      [is(g("retained"), "A")], [put(g("receipt"), yes), advance("L", "outer")],
+      [is(g("retained"), "A")], [writeEdit(g("receipt"), yes), advance("L", "outer")],
       ["receipt", "logs"], ["incomplete", "mismatch", "checkError"]))
     .concat(facts(lone("outer", "L"), at("L", "outer"), [],
-      [put(g("outer"), yes), advance("L", "pins")], ["exit"], ["nonzero", "signal", "checkError"]))
+      [writeEdit(g("outer"), yes), advance("L", "pins")], ["exit"], ["nonzero", "signal", "checkError"]))
     .concat(facts(lone("pins", "L").with("source", "A"), at("L", "pins"),
-      [is(g("outer"), yes), is(g("retained"), "A")], [put(g("pins"), yes), advance("L", "reader")],
+      [is(g("outer"), yes), is(g("retained"), "A")], [writeEdit(g("pins"), yes), advance("L", "reader")],
       ["coordinatorPins", "teardown"], ["mismatch", "checkError", "lostContainment"]))
     .concat(facts(lone("reader", "L"), at("L", "reader"), [is(g("pins"), yes)],
-      [put(g("reader"), yes), advance("L", "decide")], ["LOG", "ANCHORS"],
+      [writeEdit(g("reader"), yes), advance("L", "decide")], ["LOG", "ANCHORS"],
       ["readerRefusal", "readerUnavailable", "mismatch", "checkError"]))
   }
 
@@ -596,15 +596,15 @@ module delivery_custody {
     lanes.foldl([isnt(g("containment"), "lost"), is(g("cleanupError"), n)], (ps, e) =>
       handles.foldl(ps, (qs, ref) => qs.append(inValues(h(e, ref, "life"), Set(n, "owned", "released")))))
   pure def finish(i: Stimulus, disposition: str): List[Edit] =
-    [put(g("disposition"), disposition), advance(i.actor, "terminal")]
+    [writeEdit(g("disposition"), disposition), advance(i.actor, "terminal")]
   pure def eligibleEdge(e: Lane): List[Test] =
     ["creator", "childBirth", "popen", "pipe", "writerOrigin", "adoptParent",
       "parentSample", "waited", "receiveObject", "receiveSource", "decodedSource",
-      "groupBirth", "joinedSource"].foldl([], (ps, field) => ps.append(is(ed(e, field), "A")))
+      "groupBirth", "joinedSource"].foldl([], (ps, tagField) => ps.append(is(ed(e, tagField), "A")))
     .concat(["adopted", "execProtected", "ready", "fullWrite", "eof", "decoded",
-      "readerReleased", "joined", "drained"].foldl([], (ps, field) => ps.append(is(ed(e, field), yes))))
+      "readerReleased", "joined", "drained"].foldl([], (ps, tagField) => ps.append(is(ed(e, tagField), yes))))
     .concat(["spawnCount", "sendCount", "reapCount", "receiveCount", "joinCount"].foldl([],
-      (ps, field) => ps.append(is(ed(e, field), "1"))))
+      (ps, tagField) => ps.append(is(ed(e, tagField), "1"))))
     .concat([is(ed(e, "spawnPass"), "sole"), is(ed(e, "status"), "zero"),
       is(ed(e, "stray"), n), is(ed(e, "onwardAttempt"), n), is(ed(e, "spawnSample"), n),
       is(ed(e, "pending"), n), is(ed(e, "streamSource"), "A"), is(ed(e, "setup"), "free"),
@@ -619,9 +619,9 @@ module delivery_custody {
     val offer = [is(own("L", "cut"), "decide"), is(g("disposition"), "pending")]
     val prior = ["finishY", "manifest", "after", "removedX", "logDrain", "exitChecks", "stack",
       "removedL", "retention", "receipt", "outer", "pins", "reader"].foldl([],
-      (ps, field) => ps.append(is(g(field), yes)))
+      (ps, tagField) => ps.append(is(g(tagField), yes)))
     val facts = ["approval", "exportRoots", "measurement", "forwarded", "log", "retained"].foldl(
-      prior, (ps, field) => ps.append(is(g(field), "A")))
+      prior, (ps, tagField) => ps.append(is(g(tagField), "A")))
     val prerequisites = facts.concat(eligibleEdge(E)).concat(eligibleEdge(D))
       .concat(noDebt()).concat(certain()).append(is(g("unavailable"), n))
       .concat([is(g("entry60"), "free"), is(g("entry61"), "free"), is(g("route"), "armed"), is(g("containment"), "assured"), is(g("matches"), "0")])
@@ -632,7 +632,7 @@ module delivery_custody {
       finish(i, "match").append(bump(g("matches"))), deletion)
     val reject = selection.cases.slice(1, selection.cases.length()).foldl([], (rows, row) =>
       rows.append(row.with("edits", row.edits.append(advance("L", "unwind")))))
-    [selection.with("cases", [selection.cases[0]].concat(reject))]
+    List(selection.with("cases", [selection.cases[0]].concat(reject)))
   }
 
   pure def causesAt(site: str): List[(str, str)] =
@@ -640,8 +640,8 @@ module delivery_custody {
     else [("cancelled", "signal"), ("death", "process"), ("lostContainment", "boundary")]
   pure def processLost(e: Lane, refs: List[str]): List[Edit] =
     refs.foldl([], (es, ref) => es.concat([
-      put(h(e, ref, "life"), "process-lost"), put(h(e, ref, "nonblocking"), n),
-      put(h(e, ref, "cloexec"), n)]))
+      writeEdit(h(e, ref, "life"), "process-lost"), writeEdit(h(e, ref, "nonblocking"), n),
+      writeEdit(h(e, ref, "cloexec"), n)]))
   pure val launchCuts = ["select", "entry60", "entry61", "freezeL", "setupProbe", "allocate", "configure",
     "lift", "dropW", "spawn", "wait", "group", "read", "eof", "decode", "dropR", "log", "join",
     "exitChecks", "stack", "removeL", "retain", "receipt", "outer", "pins", "reader", "decide", "unwind"]
@@ -658,10 +658,10 @@ module delivery_custody {
           val op = if (pair._1 == "cancelled") "cancel" else if (pair._1 == "death") "die" else "lose"
           val input = stim(op, n, actor, site).with("cause", pair._1).with("target", pair._2)
           val offered = [is(own(actor, "cut"), site), is(own(actor, "dead"), n)]
-          val edits = if (op == "cancel") [put(own(actor, "cancelled"), yes)]
-            else if (op == "die") [put(own(actor, "dead"), yes), put(g("containment"), "lost")]
-            else [put(g("containment"), "lost")]
-          rs.append(fail(input, offered, edits, if (op == "cancel") refused else unavailable))
+          val edits = if (op == "cancel") [writeEdit(own(actor, "cancelled"), yes)]
+            else if (op == "die") [writeEdit(own(actor, "dead"), yes), writeEdit(g("containment"), "lost")]
+            else [writeEdit(g("containment"), "lost")]
+          rs.append(failureRequest(input, offered, edits, if (op == "cancel") refused else unavailable))
         }))
     })
 
@@ -673,21 +673,21 @@ module delivery_custody {
     val leaks = [
       fixed(leak.with("cause", "strayOpen").with("target", "writer"),
         at(c, "dropC").concat(sent).append(is(ed(e, "stray"), n)),
-        [put(ed(e, "stray"), "open")], ok),
+        [writeEdit(ed(e, "stray"), "open")], ok),
       fixed(leak.with("cause", "strayGone").with("target", "writer"),
         [is(ed(e, "stray"), "open"), is(own(c, "cut"), "dropC")],
-        [put(ed(e, "stray"), "gone")], ok)]
+        [writeEdit(ed(e, "stray"), "gone")], ok)]
     val reused = handles.foldl([], (rows, ref) => {
       val actor = if (ref == "C") c else p
       val i = stim("reuse", e.edge, actor, "release").with("handle", ref)
         .with("source", "B").with("cause", "reusedNumber").with("target", "number")
       val stale = i.with("op", "repeat").with("cause", "staleUse")
       rows.append(fixed(i, [is(h(e, ref, "life"), "released"), is(h(e, ref, "number"), "free")],
-        [put(h(e, ref, "number"), "replacement")], ok))
-      .append(fail(stale, [is(h(e, ref, "number"), "replacement")], [], refused))
+        [writeEdit(h(e, ref, "number"), "replacement")], ok))
+      .append(failureRequest(stale, [is(h(e, ref, "number"), "replacement")], [], refused))
     })
     val repeats = [("spawn", "spawnCount"), ("send", "sendCount"), ("wait", "reapCount"),
-      ("read", "receiveCount"), ("join", "joinCount")].foldl([], (rows, pair) => rows.append(fail(
+      ("read", "receiveCount"), ("join", "joinCount")].foldl([], (rows, pair) => rows.append(failureRequest(
         stim("repeat", e.edge, if (pair._1 == "send") c else p, pair._1)
           .with("cause", "duplicate").with("source", "A"),
         [is(ed(e, pair._2), "1")], [], refused)))
@@ -706,10 +706,10 @@ module delivery_custody {
       .with("cause", "cancelled").with("target", if (e.edge == "E") "delivered/TERM" else "delivered/KILL")
     // Sending a signal does not freeze the child before delivery.
     val stopRows = [fixed(stop, failed.concat(stopAudit),
-      [put(ed(e, "stopSent"), yes)], ok),
-      fail(delivered, [is(ed(e, "stopSent"), yes), is(ed(e, "childState"), "registered"),
+      [writeEdit(ed(e, "stopSent"), yes)], ok),
+      failureRequest(delivered, [is(ed(e, "stopSent"), yes), is(ed(e, "childState"), "registered"),
         is(own(c, "stopping"), n), is(own(c, "dead"), n)],
-        [put(own(c, "cancelled"), yes), put(own(c, "stopping"), yes)], refused)]
+        [writeEdit(own(c, "cancelled"), yes), writeEdit(own(c, "stopping"), yes)], refused)]
     val dying = owners.foldl([], (rows, actor) => {
       val refs = if (actor == p) ["R", "W", "T"] else if (actor == c) ["C"] else []
       refs.foldl(rows, (rs, ref) => rs.append(fixed(
@@ -742,19 +742,19 @@ module delivery_custody {
         .concat(if (why == "stopping") [is(own(c, "cancelled"), yes)] else [])
         .concat(if (why == "failed") [is(own(c, "stopping"), n)] else [])
         .append(isnt(h(e, "C", "life"), "owned")).append(is(ed(e, "spawnCount"), "1")), [
-          put(ed(e, "childState"), "exited"), put(ed(e, "kernelStatus"), if (why == "stopping") "signal" else "nonzero"),
+          writeEdit(ed(e, "childState"), "exited"), writeEdit(ed(e, "kernelStatus"), if (why == "stopping") "signal" else "nonzero"),
           advance(c, "done")], ok))))
     val actual = [is(ed(e, "popen"), "A"), is(ed(e, "spawnCount"), "1")]
     val wait = stim("reap", e.edge, p, "unwind").with("source", "A")
     val reaps = statuses.foldl([], (rows, outcome) => {
       val kernel = [is(ed(e, "childState"), "exited"), is(ed(e, "reapCount"), "0")]
       val publication = [is(ed(e, "waitDebt"), yes), is(ed(e, "reapCount"), "1")]
-      val es = [put(ed(e, "waited"), "A"), put(ed(e, "status"), outcome), put(ed(e, "waitDebt"), n)]
+      val es = [writeEdit(ed(e, "waited"), "A"), writeEdit(ed(e, "status"), outcome), writeEdit(ed(e, "waitDebt"), n)]
       val common = failed.append(is(ed(e, "status"), n)).concat(actual).append(is(ed(e, "transferDebt"), n)).append(is(ed(e, "kernelStatus"), outcome))
       rows.append(fixed(wait.with("target", outcome), common.concat(kernel),
-        es.concat([put(ed(e, "childState"), "reaped"), bump(ed(e, "reapCount"))]), ok))
+        es.concat([writeEdit(ed(e, "childState"), "reaped"), bump(ed(e, "reapCount"))]), ok))
       .append(fixed(wait.with("cause", "waitGap").with("target", outcome), common.concat(kernel),
-        [put(ed(e, "waited"), "A"), put(ed(e, "childState"), "reaped"), put(ed(e, "waitDebt"), yes),
+        [writeEdit(ed(e, "waited"), "A"), writeEdit(ed(e, "childState"), "reaped"), writeEdit(ed(e, "waitDebt"), yes),
           bump(ed(e, "reapCount"))], skipped))
       .append(fixed(wait.with("target", if (outcome == "zero") "publish/zero" else
         if (outcome == "nonzero") "publish/nonzero" else "publish/signal"),
@@ -765,11 +765,11 @@ module delivery_custody {
       is(ed(e, "groupBirth"), "A"), isnt(g("containment"), "lost")]
     val drains = [fixed(drain, failed.concat(drainAudit)
        .concat([is(ed(e, "drained"), n), is(ed(e, "waitDebt"), n)]),
-       [put(ed(e, "drained"), yes), put(ed(e, "drainDebt"), n), put(g("containment"), "assured")], ok)]
-    val unknown = [fail(stim("reap", e.edge, p, "unwind").with("source", "B")
+       [writeEdit(ed(e, "drained"), yes), writeEdit(ed(e, "drainDebt"), n), writeEdit(g("containment"), "assured")], ok)]
+    val unknown = [failureRequest(stim("reap", e.edge, p, "unwind").with("source", "B")
       .with("cause", "waitError").with("target", "ownerUnavailable"),
       failed.append(is(g("containment"), "lost")).append(is(ed(e, "childState"), "registered")),
-      [put(ed(e, "childState"), "unknown")], unavailable)]
+      [writeEdit(ed(e, "childState"), "unknown")], unavailable)]
     stopRows.concat(dying).concat(releases).concat(interruptedExit).concat(reaps).concat(drains).concat(unknown)
   }
 
@@ -784,11 +784,11 @@ module delivery_custody {
           inValues(g("after"), Set(yes, "failed", "skipped"))]
       val settled = base.append(is(ed(edge, "drainDebt"), n))
       val normal = if (actor == "Y")
-        [fixed(i, base, [put(own(actor, "inputs"), n)], ok)]
+        [fixed(i, base, [writeEdit(own(actor, "inputs"), n)], ok)]
       else [
-        fixed(i, settled.append(is(ed(edge, "spawnCount"), "0")), [put(own(actor, "inputs"), n)], ok),
+        fixed(i, settled.append(is(ed(edge, "spawnCount"), "0")), [writeEdit(own(actor, "inputs"), n)], ok),
         fixed(i, settled.append(is(ed(edge, "spawnCount"), "1")).concat(post).append(is(ed(edge, "drained"), yes)),
-          [put(own(actor, "inputs"), n)], ok)]
+          [writeEdit(own(actor, "inputs"), n)], ok)]
       rows.concat(normal)
     })
     val skipPost = statuses.foldl([], (rows, outcome) => {
@@ -796,18 +796,18 @@ module delivery_custody {
         is(ed(D, "drained"), yes)]
       if (outcome == "zero") rows else rows.append(fixed(
         stim("after", n, "X", "unwind").with("target", outcome), offer.append(is(g("after"), n)),
-        [put(g("after"), "skipped")], "skipped"))
+        [writeEdit(g("after"), "skipped")], "skipped"))
     }).append(fixed(stim("manifest", n, "X", "unwind").with("target", "signal"),
       [is(own("X", "failed"), yes), is(ed(D, "status"), "signal"), is(g("manifest"), n)],
-      [put(g("manifest"), "skipped")], "skipped"))
+      [writeEdit(g("manifest"), "skipped")], "skipped"))
     val discard = lanes.foldl([], (rows, e) => rows.append(fixed(
       stim("discard", e.edge, e.parent, "unwind").with("target", "pendingValue"),
       [is(own(e.parent, "failed"), yes), is(g("veto"), yes), isnt(ed(e, "pending"), n),
-        isnt(own("L", "cut"), "decide")], [put(ed(e, "pending"), n)], ok)))
+        isnt(own("L", "cut"), "decide")], [writeEdit(ed(e, "pending"), n)], ok)))
     val revoke = lanes.foldl([], (rows, e) => rows.append(fixed(
       stim("discard", e.edge, n, "unwind").with("target", "lostCustody"),
       [is(g("containment"), "lost"), isnt(ed(e, "pending"), n)],
-      [put(ed(e, "pending"), n)], ok)))
+      [writeEdit(ed(e, "pending"), n)], ok)))
     val settle = stim("decide", n, "L", "unwind")
     val seal = [is(g("matches"), "0"), is(g("veto"), yes), isnt(own("L", "cut"), "decide"),
       is(ed(E, "pending"), n), is(ed(D, "pending"), n)]
@@ -832,8 +832,8 @@ module delivery_custody {
   pure def wrote(es: List[Edit], k: Tag): bool = es.indices().exists(j => es[j].tag == k)
   pure def assigns(es: List[Edit], k: Tag, v: str): bool =
     es.indices().exists(j => es[j].tag == k and es[j].value._1 == v)
-  pure def valuesAt(keys: List[Tag], v: str): List[Test] =
-    keys.foldl([], (ps, k) => ps.append(is(k, v)))
+  pure def valuesAt(tags: List[Tag], v: str): List[Test] =
+    tags.foldl([], (ps, k) => ps.append(is(k, v)))
   pure def chain(e: Lane): List[Test] =
     ["pipe", "popen", "creator", "childBirth", "groupBirth", "adoptParent", "parentSample",
       "writerOrigin", "waited", "receiveSource", "receiveObject", "decodedSource", "joinedSource",
@@ -908,7 +908,7 @@ module delivery_custody {
     val running = if (external) [] else [is(own(i.actor, "dead"), n)]
       .concat(if (i.actor == "L") [] else [is(ed(owner, "childState"), "registered")])
     val failures = if (wrote(es, g("firstFailure"))) [is(g("veto"), yes), is(own(i.actor, "failed"), yes)] else []
-    [rule("actor", running, failures)]
+    List(rule("actor", running, failures))
     .concat(if (d == "pending") [] else [rule("seal", [is(g("disposition"), "pending")],
       terminalHistory(d))])
     .concat(if (assigns(es, g("containment"), "lost") or i.cause == "lostContainment" or i.op == "die")
@@ -1236,9 +1236,9 @@ module delivery_custody {
         // Exact whitelist. A reported I/O failure in case zero may have
         // consumed, but a guard denial cannot even write a handle or count.
         denied.votes == allow.slice(0, j).append(opposite) and denied.result == refused
-          and denied.edits == [put(g("veto"), yes), put(own(i.actor, "failed"), yes),
+          and denied.edits == [writeEdit(g("veto"), yes), writeEdit(own(i.actor, "failed"), yes),
             { tag: g("firstFailure"), mode: "first", value: ("failed", i.site, cause) }]
-            .concat(if (i.op == "decide") [put(own("L", "cut"), "unwind")] else [])
+            .concat(if (i.op == "decide") [writeEdit(own("L", "cut"), "unwind")] else [])
       })
     }
   }
@@ -1322,8 +1322,8 @@ module delivery_custody {
       val limit = if (local.tag == g("firstFailure") and local.row._1 == n) 16385 else 32
       if (successors.size() > limit) machine' = Local({ tag: proofError, row: cell(n), error: true })
       else {
-        nondet next = successors.oneOf()
-        machine' = Local(next)
+        nondet successor = successors.oneOf()
+        machine' = Local(successor)
       }
     }
   // Cache immutable mutant tables, never mutate the ordinary offer set.
@@ -1404,8 +1404,8 @@ module delivery_custody {
   pure def preference(previous: Stimulus, journey: List[Stimulus]): Stimulus =
     if (previous.op == "init") journey[0]
     else {
-      val next = journey.indices().filter(j => j + 1 < journey.length() and journey[j] == previous)
-      if (next.size() == 1) journey[next.fold(0, (acc, j) => j + 1)]
+      val followingIndices = journey.indices().filter(j => j + 1 < journey.length() and journey[j] == previous)
+      if (followingIndices.size() == 1) journey[followingIndices.fold(0, (acc, j) => j + 1)]
       else stim("idle", n, n, "terminal")
     }
   action randomDriver(guide: str): bool = {
