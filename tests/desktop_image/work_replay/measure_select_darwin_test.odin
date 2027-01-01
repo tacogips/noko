@@ -234,9 +234,13 @@ measure_manifest_entry :: proc(request: Inventory_Request, pin: Inventory_Pin, i
 	if raw_data(source) != nil && delete(source, allocator) != nil {
 		inventory_cleanup(&result, inventory_issue(.Allocation, "Selection_Manifest_Release"))
 	}
+	if result.first.error != .None {
+		return {}, result
+	}
 	return entry, result
 }
 
+// Returns an entry with a static name after authenticating the whole manifest.
 @(private)
 measure_decode_entry :: proc(request: Inventory_Request, pin: Inventory_Pin, source: []u8) -> (Entry, Inventory_Issue) {
 	digest, err := inventory_binary_digest(pin)
@@ -247,11 +251,19 @@ measure_decode_entry :: proc(request: Inventory_Request, pin: Inventory_Pin, sou
 	entries: [DIRECTED_ENTRIES]Entry
 	issue = inventory_decode(source, digest, entries[:], .Directed, directed[:])
 	if issue.error != .None do return {}, issue
-	entry := entries[MEASURE_W_INDEX]
+	return measure_pin_entry(request, pin, entries[MEASURE_W_INDEX])
+}
+
+// The measured name borrows the caller's bytes through the full pin match.
+// On success the returned name is backed by the equal static pin.
+@(private)
+measure_pin_entry :: proc(request: Inventory_Request, pin: Inventory_Pin, measured: Entry) -> (Entry, Inventory_Issue) {
 	if !measure_plan_pins_match(request, pin, inventory_pin(.Seeded), INVENTORY_REVISION,
-		INVENTORY_RAVEN_REVISION, MEASURE_W_INDEX, entry) {
+		INVENTORY_RAVEN_REVISION, MEASURE_W_INDEX, measured) {
 		return {}, inventory_issue(.Pin, "Selection_Entry_Pin", MEASURE_W_INDEX)
 	}
+	entry := measured
+	entry.name = MEASURE_W_ENTRY.name
 	return entry, {}
 }
 

@@ -135,6 +135,37 @@ work_measure_select_allocator_refusal_keeps_rows_empty :: proc(t: ^testing.T) {
 }
 
 @(test)
+work_measure_select_pinned_entry_outlives_manifest_name :: proc(t: ^testing.T) {
+	name_buffer: [len(MEASURE_W_ENTRY.name)]u8
+	copy(name_buffer[:], MEASURE_W_ENTRY.name)
+	measured := MEASURE_W_ENTRY
+	measured.name = string(name_buffer[:])
+	testing.expect(t, raw_data(measured.name) == raw_data(name_buffer[:]))
+
+	entry, issue := measure_pin_entry(MEASURE_DIRECTED, MEASURE_DIRECTED_PIN, measured)
+	if !testing.expect_value(t, issue, Inventory_Issue{}) {
+		return
+	}
+	testing.expect(t, raw_data(entry.name) != raw_data(measured.name))
+	for &byte in name_buffer {
+		byte = 'x'
+	}
+	testing.expect_value(t, entry, MEASURE_W_ENTRY)
+
+	wrong_rows := MEASURE_W_ENTRY
+	wrong_rows.rows -= 1
+	wrong_bytes := MEASURE_W_ENTRY
+	wrong_bytes.bytes += 1
+	wrong_digest := MEASURE_W_ENTRY
+	wrong_digest.sha256[0] ~= 1
+	for drift in ([?]Entry{measured, wrong_rows, wrong_bytes, wrong_digest}) {
+		refused, refusal := measure_pin_entry(MEASURE_DIRECTED, MEASURE_DIRECTED_PIN, drift)
+		testing.expect_value(t, refusal, Inventory_Issue{.Pin, "Selection_Entry_Pin", MEASURE_W_INDEX})
+		testing.expect_value(t, refused, Entry{})
+	}
+}
+
+@(test)
 work_measure_select_rejects_wrong_request_and_rolls_back :: proc(t: ^testing.T) {
 	allocator := context.allocator
 	for request in ([?]Inventory_Request{
