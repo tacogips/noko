@@ -1410,7 +1410,7 @@ private theorem savedUnquoteBounds (tok : Tok) (string : SavedStringToken tok)
       have capacityFloor := cap.1
       have written := congrArg List.length output
       simp only [List.length_append] at written
-      exact ⟨scan, cap.2, Nat.min_eq_right (by omega),
+      refine ⟨scan, cap.2, Nat.min_eq_right (by omega),
         boundedUnquoteInterior suffix _ _ _ (by omega), by omega, ?_⟩
       intro first second split
       have prefixRoom : 0 + (first ++ second).length ≤ escapedAllocation body.length 0 := by
