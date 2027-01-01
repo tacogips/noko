@@ -181,27 +181,26 @@ def _measure_directory(fd):
 
 def freeze_roots(*, caller: bytes, run: bytes, run_fd: int,
                  workspace_fd: int, install_fd: int, source_fd: int,
-                 toolchain_fd: int, work: bytes, source: bytes,
-                 toolchain: bytes) -> Roots:
-    """Borrow the owner's five descriptors under its already-held run lease."""
+                 toolchain_fd: int, work: bytes, run_path: bytes,
+                 source: bytes, toolchain: bytes) -> Roots:
+    """Check the owner's original run path while borrowing its leased descriptors."""
     with _refusal_boundary():
         for raw in (caller, run):
             _nonzero_bytes(raw, 16)
-        for path in (work, source, toolchain):
+        for path in (work, run_path, source, toolchain):
             _path(path)
         fds = run_fd, workspace_fd, install_fd, source_fd, toolchain_fd
         for fd in fds:
             _integer(fd, 0, _PID_MAX)
         _require(len(set(fds)) == len(fds))
 
-        run_path = darwin.fd_path(run_fd)
-        _path(run_path)
         workspace, install = run_path + b"/workspace", run_path + b"/install"
         for path in (workspace, install):
             _path(path)
         _require(run_path.rpartition(b"/")[0] == work
                  and _disjoint(source, toolchain) and _disjoint(source, run_path)
                  and _disjoint(toolchain, run_path))
+        _require(darwin.fd_path(run_fd) == run_path)
 
         before = _current_roots(run_path, workspace, install, work, source, toolchain, fds)
         ids = tuple(_measure_directory(fd) for fd in fds)
