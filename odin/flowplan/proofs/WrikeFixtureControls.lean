@@ -2187,8 +2187,37 @@ private theorem wrJMissingColonWire :
   wrJWireRefusal (literal "{\"id\",\"A\"}") _ .colon 5 65536 rfl (by decide) rfl rfl
     wrJMissingColonStart wrJMissingColonWireWalk
 
+private theorem wrJMissingColonStep6 :
+    next ⟨6, (literal "{\"id\",\"A\"}").drop 6⟩ =
+      .success (tokenLook ⟨.str, [34, 65, 34], 6⟩ ((literal "{\"id\",\"A\"}").drop 9)) := by
+  have suffix : (literal "{\"id\",\"A\"}").drop 6 =
+      [34, 65, 34] ++ (literal "{\"id\",\"A\"}").drop 9 := rfl
+  exact wrJReadAt 6 _ _ _ suffix
+    (wrJNextQuote 6 [65, 34] ((literal "{\"id\",\"A\"}").drop 9) rfl)
+
+private theorem wrJMissingColonCoreSymbolic (q : Nat) :
+    coreValue (q + 2) 0
+      (tokenLook ⟨.openBrace, [123], 0⟩ ((literal "{\"id\",\"A\"}").drop 1)) =
+      .refuse .colon 5 := by
+  let at1 := tokenLook ⟨.str, [34, 105, 100, 34], 1⟩ ((literal "{\"id\",\"A\"}").drop 5)
+  let at5 := tokenLook ⟨.comma, [44], 5⟩ ((literal "{\"id\",\"A\"}").drop 6)
+  let at6 := tokenLook ⟨.str, [34, 65, 34], 6⟩ ((literal "{\"id\",\"A\"}").drop 9)
+  have afterKey : at1.after = ⟨5, (literal "{\"id\",\"A\"}").drop 5⟩ := rfl
+  have afterComma : at5.after = ⟨6, (literal "{\"id\",\"A\"}").drop 6⟩ := rfl
+  have commaStart : at5.token.start = 5 := rfl
+  have comma := (congrArg next afterKey).trans wrJMissingColonStep5
+  have key : coreRead at1.token.raw = some [105, 100] := rfl
+  have first := (congrArg next afterComma).trans wrJMissingColonStep6
+  have members := coreColonRefuses q 1 [] false at1 at5 at6 [105, 100]
+    rfl comma key first (show K.comma ≠ K.colon from by decide)
+  rw [commaStart] at members
+  exact coreObjectRefuses (q + 1) 0 0 ((literal "{\"id\",\"A\"}").drop 1) at1 .colon 5
+    (by decide) wrJMissingColonStep1 members
+
 private theorem wrJMissingColonCoreWalk :
-    coreValue ((literal "{\"id\",\"A\"}").length + 1) 0 (tokenLook ⟨.openBrace, [123], 0⟩ ((literal "{\"id\",\"A\"}").drop 1)) = .refuse .colon 5 := rfl
+    coreValue ((literal "{\"id\",\"A\"}").length + 1) 0 (tokenLook ⟨.openBrace, [123], 0⟩ ((literal "{\"id\",\"A\"}").drop 1)) = .refuse .colon 5 := by
+  rewrite [wrJMissingColonFuel]
+  exact wrJMissingColonCoreSymbolic 9
 
 private theorem wrJMissingColonCore :
     parseCore (literal "{\"id\",\"A\"}") = .refuse .colon 5 :=
