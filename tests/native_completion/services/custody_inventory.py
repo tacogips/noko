@@ -321,15 +321,19 @@ class _FilePin:
     directory: _Directory
     name: str
     stamp: tuple
+    fd: int | None = None
 
     def check(self):
         now = os.stat(self.name, dir_fd=self.directory.fd, follow_symlinks=False)
         require(_stamp(now) == self.stamp, "preflight file identity drift")
+        if self.fd is not None:
+            require(_stamp(os.fstat(self.fd)) == self.stamp, "held manifest or stream drift")
 
 
 class _Inventory:
     def __init__(self, stack, root, evidence):
         self.root = root.absolute()
+        self.stack = stack
         original, self.ancestors = _root(stack, root)
         receipts, parents = _root(stack, evidence)
         self.ancestors.extend(parents)
@@ -364,18 +368,21 @@ class _Inventory:
         self.pins = {(pin.entry.part, pin.entry.name): pin for pin in (*expect, *directed)}
         self._preflight()
 
-    def _record_file(self, directory, name, stamp):
+    def _record_file(self, directory, name, stamp, fd=None):
         key = (directory.fd, name)
         if key in self.files:
             require(self.files[key].stamp == stamp, "held input changed since preflight")
         else:
             require(not self.ready and stamp[:2] not in self.identities, "replaced or aliased evidence file")
             self.identities.add(stamp[:2])
-            self.files[key] = _FilePin(directory, name, stamp)
+            self.files[key] = _FilePin(directory, name, stamp, fd)
 
     def _meta(self, directory, name, digest, *, length=None, limit=METADATA_LIMIT):
         raw, stamp = _file(directory, name, length=length, digest=_hex(digest) if digest else None, limit=limit)
-        self._record_file(directory, name, stamp)
+        fd = self.stack.enter_context(_managed_fd(os.open(
+            _leaf(name), os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory.fd)))
+        self._record_file(directory, name, stamp, fd)
+        self.files[directory.fd, name].check()
         return raw
 
     def _manifest(self, part):
