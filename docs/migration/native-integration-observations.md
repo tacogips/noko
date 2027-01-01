@@ -1233,3 +1233,29 @@ The package gate still rejects the Wrike dependency on vendor sources.
 Connector source restrictions, selection-count routing, wider importer
 checks, formal evidence and final integration remain open. These local
 fixtures establish no live account, release or installation result.
+
+### CLI task selection and connector edges
+
+The combined change at `a3cea6ababd8fff6282b5c0c364d95889247f30b`
+passed the independent P0/P1 composition review against `d79448de5`.
+It includes registry routing, the first Wrike request extraction, the
+public webcli selection and counted CLI selections with the shell matrix.
+The last change repairs one check-mode test after its first refusal.
+
+* The coordinator checked the four task deltas, 28 cumulative lock
+  controls, all 14 compiler inventories and 20 independent drift controls.
+  The ordinary CLI selects 3,015 sources on each Darwin target.
+  arm64 was linked. amd64 was compiled to objects only.
+* The help task passed with 343 command cases and 23 negative cases.
+  Package safety passed for the unchanged Odin bytes. Mode checks passed
+  after the repair across 1,149 files. The saved checks are scoped to
+  their recorded inputs.
+* The Docs and registry subgroup passed with 28 and 2 tests.
+  Both Google Docs task runs stopped at the package boundary before
+  completion. The saved execution path still reaches Gmail indirectly.
+  The public catalog webhost run refused 30 of 34 selected tests.
+  An isolated fixture-enabled run reached all 34 and webcli reached 33.
+  The checked task still needs its own per-mode selection and cleanup.
+  The enabled run cannot stand in for that task.
+
+This checkpoint has no full-suite, proof, signing or release verdict.
