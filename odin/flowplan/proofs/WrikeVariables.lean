@@ -6412,11 +6412,274 @@ private theorem keyTokenPositive (name : String) (known : name ∈ literalKeyNam
   | nil => simp [eq] at head
   | cons => simp
 
+-- Rows describe the action on a fetched token. Core prefetches the next
+-- row as lookahead; at a separator its insertion has already completed.
+private structure WireTransition where
+  token : Tok
+  nodesBefore : Nat
+  nodesAfter : Nat
+  depthBefore : Nat
+  depthAfter : Nat
+  keysBefore : Nat
+  keysAfter : Nat
+
+private structure CoreTransition where
+  token : Tok
+  depthBefore : Nat
+  depthAfter : Nat
+  entriesBefore : Nat
+  entriesAfter : Nat
+
+private def SavedStringToken (tok : Tok) : Prop :=
+  ∃ body out, tok.raw = 34 :: (body ++ [34]) ∧ QuotedInterior body out
+
+private theorem savedKeyInterior (name : String) (known : name ∈ literalKeyNames) :
+    SavedStringToken ⟨.str, keyToken name, a⟩ := by
+  have ascii (bs : Bytes) (safe : bs.all (fun c =>
+      decide (c.toNat < 128 ∧ 32 ≤ c.toNat ∧ c ≠ 34 ∧ c ≠ 92)) = true) : QuotedInterior bs bs := by
+    induction bs with
+    | nil => exact .empty
+    | cons c rest ih =>
+      simp only [List.all_cons, Bool.and_eq_true, decide_eq_true_eq] at safe
+      exact .raw (span := []) (v := c.toNat) (by simp [canonicalHead, safe.1.1])
+        (by simpa [RawStringByte] using safe.1.2) (ih safe.2)
+  refine ⟨literal name, literal name, ?_, ascii _ ?_⟩
+  all_goals
+    simp only [literalKeyNames, List.mem_cons, List.not_mem_nil, or_false] at known
+    rcases known with h | h | h | h | h | h | h | h | h | h | h <;> subst name
+  all_goals first | rfl | decide
+
+private inductive SavedTransitions : WalkShape → Type where
+  | atom (tok : Tok) (string : tok.kind = .str → SavedStringToken tok) :
+      SavedTransitions atomShape
+  | single (name : String) (known : name ∈ literalKeyNames) (openAt closeAt : Nat)
+      {child : WalkShape} (value : SavedTransitions child) :
+      SavedTransitions (singleShape name child)
+  | pair (name₁ name₂ : String) (known₁ : name₁ ∈ literalKeyNames)
+      (known₂ : name₂ ∈ literalKeyNames) (openAt commaAt closeAt : Nat)
+      {one two : WalkShape} (left : SavedTransitions one) (right : SavedTransitions two) :
+      SavedTransitions (pairShape name₁ name₂ one two)
+
+private def opening (atByte : Nat) : Tok := ⟨.openBrace, [123], atByte⟩
+private def closing (atByte : Nat) : Tok := ⟨.closeBrace, [125], atByte⟩
+private def commaAt (atByte : Nat) : Tok := ⟨.comma, [44], atByte⟩
+private def memberKey (name : String) (previous : Tok) : Tok :=
+  ⟨.str, keyToken name, previous.stop⟩
+private def memberColon (name : String) (previous : Tok) : Tok :=
+  ⟨.colon, [58], (memberKey name previous).stop⟩
+
+private def SavedTransitions.tokens : {shape : WalkShape} → SavedTransitions shape → List Tok
+  | _, .atom tok _ => [tok]
+  | _, .single name _ start stop value =>
+    [opening start, memberKey name (opening start), memberColon name (opening start)] ++
+      value.tokens ++ [closing stop]
+  | _, .pair n₁ n₂ _ _ start mid stop left right =>
+    [opening start, memberKey n₁ (opening start), memberColon n₁ (opening start)] ++
+      left.tokens ++ [commaAt mid, memberKey n₂ (commaAt mid), memberColon n₂ (commaAt mid)] ++
+      right.tokens ++ [closing stop]
+
+private def SavedTransitions.wire : {shape : WalkShape} → SavedTransitions shape →
+    Nat → Nat → List WireTransition
+  | _, .atom tok _, depth, nodes => [⟨tok, nodes, nodes + 1, depth, depth, 0, 0⟩]
+  | _, @SavedTransitions.single name _ start stop child value, depth, nodes =>
+    let level := depth + 1
+    let root := opening start
+    let total := nodes + 1 + child.nodes
+    [⟨root, nodes, nodes + 1, depth, level, 0, 0⟩,
+     ⟨memberKey name root, nodes + 1, nodes + 1, level, level, 0, 1⟩,
+     ⟨memberColon name root, nodes + 1, nodes + 1, level, level, 1, 1⟩] ++
+      value.wire level (nodes + 1) ++ [⟨closing stop, total, total, level, depth, 1, 1⟩]
+  | _, @SavedTransitions.pair n₁ n₂ _ _ start mid stop one two left right, depth, nodes =>
+    let level := depth + 1
+    let root := opening start
+    let sep := commaAt mid
+    let afterLeft := nodes + 1 + one.nodes
+    let total := afterLeft + two.nodes
+    [⟨root, nodes, nodes + 1, depth, level, 0, 0⟩,
+     ⟨memberKey n₁ root, nodes + 1, nodes + 1, level, level, 0, 1⟩,
+     ⟨memberColon n₁ root, nodes + 1, nodes + 1, level, level, 1, 1⟩] ++
+      left.wire level (nodes + 1) ++
+      [⟨sep, afterLeft, afterLeft, level, level, 1, 1⟩,
+       ⟨memberKey n₂ sep, afterLeft, afterLeft, level, level, 1, 2⟩,
+       ⟨memberColon n₂ sep, afterLeft, afterLeft, level, level, 2, 2⟩] ++
+      right.wire level afterLeft ++ [⟨closing stop, total, total, level, depth, 2, 2⟩]
+
+private def SavedTransitions.core : {shape : WalkShape} → SavedTransitions shape →
+    Nat → List CoreTransition
+  | _, .atom tok _, depth => [⟨tok, depth, depth, 0, 0⟩]
+  | _, .single name _ start stop value, depth =>
+    let level := depth + 1
+    let root := opening start
+    [⟨root, depth, level, 0, 0⟩, ⟨memberKey name root, level, level, 0, 0⟩,
+     ⟨memberColon name root, level, level, 0, 0⟩] ++ value.core level ++
+      [⟨closing stop, level, depth, 0, 1⟩]
+  | _, .pair n₁ n₂ _ _ start mid stop left right, depth =>
+    let level := depth + 1
+    let root := opening start
+    let sep := commaAt mid
+    [⟨root, depth, level, 0, 0⟩, ⟨memberKey n₁ root, level, level, 0, 0⟩,
+     ⟨memberColon n₁ root, level, level, 0, 0⟩] ++ left.core level ++
+      [⟨sep, level, level, 0, 1⟩, ⟨memberKey n₂ sep, level, level, 1, 1⟩,
+       ⟨memberColon n₂ sep, level, level, 1, 1⟩] ++ right.core level ++
+      [⟨closing stop, level, depth, 1, 2⟩]
+
+private theorem wireTransitionTokens {shape : WalkShape} (trace : SavedTransitions shape)
+    (depth nodes : Nat) : (trace.wire depth nodes).map WireTransition.token = trace.tokens := by
+  induction trace generalizing depth nodes with
+  | atom => rfl
+  | single _ _ _ _ _ ih =>
+    simp only [SavedTransitions.wire, SavedTransitions.tokens, List.map_append, List.map_cons,
+      List.map_nil, ih]
+  | pair _ _ _ _ _ _ _ _ _ left right =>
+    simp only [SavedTransitions.wire, SavedTransitions.tokens, List.map_append, List.map_cons,
+      List.map_nil, left, right]
+
+private theorem coreTransitionTokens {shape : WalkShape} (trace : SavedTransitions shape)
+    (depth : Nat) : (trace.core depth).map CoreTransition.token = trace.tokens := by
+  induction trace generalizing depth with
+  | atom => rfl
+  | single _ _ _ _ _ ih =>
+    simp only [SavedTransitions.core, SavedTransitions.tokens, List.map_append, List.map_cons,
+      List.map_nil, ih]
+  | pair _ _ _ _ _ _ _ _ _ left right =>
+    simp only [SavedTransitions.core, SavedTransitions.tokens, List.map_append, List.map_cons,
+      List.map_nil, left, right]
+
+private def WireTransition.bounded (row : WireTransition) (nodes depth : Nat) : Prop :=
+  row.nodesBefore ≤ row.nodesAfter ∧ row.nodesAfter ≤ row.nodesBefore + 1 ∧
+  row.nodesAfter ≤ nodes ∧ row.depthBefore ≤ depth ∧ row.depthAfter ≤ depth ∧
+  row.keysBefore ≤ row.keysAfter ∧ row.keysAfter ≤ row.keysBefore + 1 ∧ row.keysAfter ≤ 2
+
+private def CoreTransition.bounded (row : CoreTransition) (depth : Nat) : Prop :=
+  row.depthBefore ≤ depth ∧ row.depthAfter ≤ depth ∧
+  row.entriesBefore ≤ row.entriesAfter ∧ row.entriesAfter ≤ row.entriesBefore + 1 ∧
+  row.entriesAfter ≤ 2
+
+private theorem WireTransition.weaken {row : WireTransition} {n d n' d' : Nat}
+    (h : row.bounded n d) (nodes : n ≤ n') (depth : d ≤ d') : row.bounded n' d' :=
+  ⟨h.1, h.2.1, Nat.le_trans h.2.2.1 nodes, Nat.le_trans h.2.2.2.1 depth,
+    Nat.le_trans h.2.2.2.2.1 depth, h.2.2.2.2.2⟩
+
+private theorem CoreTransition.weaken {row : CoreTransition} {d d' : Nat}
+    (h : row.bounded d) (depth : d ≤ d') : row.bounded d' :=
+  ⟨Nat.le_trans h.1 depth, Nat.le_trans h.2.1 depth, h.2.2⟩
+
+private theorem wireTransitionBounds {shape : WalkShape} (trace : SavedTransitions shape)
+    (depth nodes : Nat) :
+    ∀ row ∈ trace.wire depth nodes, row.bounded (nodes + shape.nodes) (depth + shape.peak) := by
+  induction trace generalizing depth nodes with
+  | atom tok _ =>
+    intro row mem
+    change row ∈ [_] at mem
+    have eq := List.mem_singleton.mp mem
+    subst row
+    simp [SavedTransitions.wire, WireTransition.bounded, atomShape] <;> omega
+  | @single name known start stop child value ih =>
+    intro row mem
+    simp only [SavedTransitions.wire, List.mem_append, List.mem_cons, List.not_mem_nil,
+      or_false, or_assoc] at mem
+    rcases mem with h | h | h | h | h
+    · subst row; simp [WireTransition.bounded, singleShape] <;> omega
+    · subst row; simp [WireTransition.bounded, singleShape] <;> omega
+    · subst row; simp [WireTransition.bounded, singleShape] <;> omega
+    · exact (ih (depth + 1) (nodes + 1) row h).weaken
+        (by simp only [singleShape]; omega) (by simp only [singleShape]; omega)
+    · subst row; simp [WireTransition.bounded, singleShape] <;> omega
+  | @pair n₁ n₂ k₁ k₂ start mid stop one two left right ih₁ ih₂ =>
+    intro row mem
+    have d₁ := Nat.le_max_left one.peak two.peak
+    have d₂ := Nat.le_max_right one.peak two.peak
+    simp only [SavedTransitions.wire, List.mem_append, List.mem_cons, List.not_mem_nil,
+      or_false, or_assoc] at mem
+    rcases mem with h | h | h | h | h | h | h | h | h
+    · subst row; simp [WireTransition.bounded, pairShape] <;> omega
+    · subst row; simp [WireTransition.bounded, pairShape] <;> omega
+    · subst row; simp [WireTransition.bounded, pairShape] <;> omega
+    · exact (ih₁ (depth + 1) (nodes + 1) row h).weaken
+        (by simp only [pairShape]; omega) (by simp only [pairShape]; omega)
+    · subst row; simp [WireTransition.bounded, pairShape] <;> omega
+    · subst row; simp [WireTransition.bounded, pairShape] <;> omega
+    · subst row; simp [WireTransition.bounded, pairShape] <;> omega
+    · exact (ih₂ (depth + 1) (nodes + 1 + one.nodes) row h).weaken
+        (by simp only [pairShape]; omega) (by simp only [pairShape]; omega)
+    · subst row; simp [WireTransition.bounded, pairShape] <;> omega
+
+private theorem coreTransitionBounds {shape : WalkShape} (trace : SavedTransitions shape)
+    (depth : Nat) : ∀ row ∈ trace.core depth, row.bounded (depth + shape.peak) := by
+  induction trace generalizing depth with
+  | atom tok _ =>
+    intro row mem
+    change row ∈ [_] at mem
+    have eq := List.mem_singleton.mp mem
+    subst row
+    simp [SavedTransitions.core, CoreTransition.bounded, atomShape] <;> omega
+  | @single name known start stop child value ih =>
+    intro row mem
+    simp only [SavedTransitions.core, List.mem_append, List.mem_cons, List.not_mem_nil,
+      or_false, or_assoc] at mem
+    rcases mem with h | h | h | h | h
+    · subst row; simp [CoreTransition.bounded, singleShape] <;> omega
+    · subst row; simp [CoreTransition.bounded, singleShape] <;> omega
+    · subst row; simp [CoreTransition.bounded, singleShape] <;> omega
+    · exact (ih (depth + 1) row h).weaken (by simp only [singleShape]; omega)
+    · subst row; simp [CoreTransition.bounded, singleShape] <;> omega
+  | @pair n₁ n₂ k₁ k₂ start mid stop one two left right ih₁ ih₂ =>
+    intro row mem
+    have d₁ := Nat.le_max_left one.peak two.peak
+    have d₂ := Nat.le_max_right one.peak two.peak
+    simp only [SavedTransitions.core, List.mem_append, List.mem_cons, List.not_mem_nil,
+      or_false, or_assoc] at mem
+    rcases mem with h | h | h | h | h | h | h | h | h
+    · subst row; simp [CoreTransition.bounded, pairShape] <;> omega
+    · subst row; simp [CoreTransition.bounded, pairShape] <;> omega
+    · subst row; simp [CoreTransition.bounded, pairShape] <;> omega
+    · exact (ih₁ (depth + 1) row h).weaken (by simp only [pairShape]; omega)
+    · subst row; simp [CoreTransition.bounded, pairShape] <;> omega
+    · subst row; simp [CoreTransition.bounded, pairShape] <;> omega
+    · subst row; simp [CoreTransition.bounded, pairShape] <;> omega
+    · exact (ih₂ (depth + 1) row h).weaken (by simp only [pairShape]; omega)
+    · subst row; simp [CoreTransition.bounded, pairShape] <;> omega
+
+private theorem transitionStringInterior {shape : WalkShape} (trace : SavedTransitions shape) :
+    ∀ tok ∈ trace.tokens, tok.kind = .str → SavedStringToken tok := by
+  induction trace with
+  | atom tok string =>
+    intro row mem
+    change row ∈ [tok] at mem
+    have eq := List.mem_singleton.mp mem
+    subst row
+    exact string
+  | single name known start stop value ih =>
+    intro tok mem str
+    simp only [SavedTransitions.tokens, List.mem_append, List.mem_cons, List.not_mem_nil,
+      or_false, or_assoc] at mem
+    rcases mem with h | h | h | h | h
+    · subst tok; cases str
+    · subst tok; exact savedKeyInterior name known
+    · subst tok; cases str
+    · exact ih _ h str
+    · subst tok; cases str
+  | pair n₁ n₂ k₁ k₂ start mid stop left right ih₁ ih₂ =>
+    intro tok mem str
+    simp only [SavedTransitions.tokens, List.mem_append, List.mem_cons, List.not_mem_nil,
+      or_false, or_assoc] at mem
+    rcases mem with h | h | h | h | h | h | h | h | h
+    · subst tok; cases str
+    · subst tok; exact savedKeyInterior n₁ k₁
+    · subst tok; cases str
+    · exact ih₁ _ h str
+    · subst tok; cases str
+    · subst tok; exact savedKeyInterior n₂ k₂
+    · subst tok; cases str
+    · exact ih₂ _ h str
+    · subst tok; cases str
+
 private structure WalkSpan (raw : Bytes) (value : J) (shape : WalkShape) : Prop where
   positive : 0 < shape.nodes
   fuelBound : shape.need ≤ raw.length
   partition : ∀ (a : Nat) (z : Bytes), PageNumberEnd z →
-    ∃ tokens, TokenChain ⟨a, raw ++ z⟩ ⟨a + raw.length, z⟩ tokens
+    ∃ trace : SavedTransitions shape,
+      TokenChain ⟨a, raw ++ z⟩ ⟨a + raw.length, z⟩ trace.tokens
   runs : ∀ (fuel depth nodes a : Nat) (z : Bytes),
     shape.need ≤ fuel → depth + shape.peak ≤ 32 → nodes + shape.nodes ≤ 200000 →
     PageNumberEnd z →
@@ -6439,8 +6702,11 @@ private theorem savedStringWalk {u : Inputs V} {v : View V}
     have width : 0 < (quoted t x).length := by
       simp only [quoted, List.length_append, List.length_cons, List.length_nil]
       omega
-    exact ⟨_, .step a _ z .str _ [] width (nextSavedQuote t saved sound x used z a).1
-      (.done _)⟩
+    let tok : Tok := ⟨.str, quoted t x, a⟩
+    have string : SavedStringToken tok :=
+      ⟨_, _, rfl, quoteBodyInterior t x.length x⟩
+    exact ⟨.atom tok (fun _ => string),
+      .step a _ z .str _ [] width (nextSavedQuote t saved sound x used z a).1 (.done _)⟩
   · intro fuel depth nodes a z enough _ budget _
     cases fuel with
     | zero => simp [atomShape] at enough
@@ -6459,7 +6725,8 @@ private theorem savedIntegerWalk (n : Int) (lo : 1 ≤ n) (hi : n ≤ 1000) :
   refine ⟨by decide, (pageNumberAtEnd n lo hi 0).2.1, ?_, ?_⟩
   · intro a z ending
     have width := (pageNumberAtEnd n lo hi 0).2.1
-    exact ⟨_, .step a _ z .integer _ [] width (nextPageDecimal n lo hi a z ending).1 (.done _)⟩
+    exact ⟨.atom ⟨.integer, decimal n.toNat, a⟩ (by intro h; cases h),
+      .step a _ z .integer _ [] width (nextPageDecimal n lo hi a z ending).1 (.done _)⟩
   · intro fuel depth nodes a z enough _ budget ending
     cases fuel with
     | zero => simp [atomShape] at enough
@@ -6482,11 +6749,12 @@ private def memberValueStart (a : Nat) (name : String) : Nat :=
 private theorem prependMemberTokens (a : Nat) (name : String) (known : name ∈ literalKeyNames)
     {raw : Bytes} {last : C} {tokens : List Tok}
     (tail : TokenChain ⟨memberValueStart a name, raw⟩ last tokens) :
-    ∃ keys, TokenChain ⟨a, memberBytes name raw⟩ last keys := by
+    TokenChain ⟨a, memberBytes name raw⟩ last
+      (⟨.str, keyToken name, a⟩ :: ⟨.colon, [58], a + (keyToken name).length⟩ :: tokens) := by
   have key := (nextLiteralKey name known a raw).1
   have colon := (nextBracesAndSeparators (a + (keyToken name).length) raw).2.2.1
-  exact ⟨_, .step a _ _ .str last _ (keyTokenPositive name known) key
-    (.step _ [58] raw .colon last _ (by decide) colon tail)⟩
+  exact .step a _ _ .str last _ (keyTokenPositive name known) key
+    (.step _ [58] raw .colon last _ (by decide) colon tail)
 
 private theorem memberPrefix (a : Nat) (name : String) (known : name ∈ literalKeyNames)
     (z : Bytes) (keys : List Bytes) (room : keys.length ≠ 128) (fresh : literal name ∉ keys) :
@@ -6526,16 +6794,15 @@ private theorem singleWalk (name : String) (known : name ∈ literalKeyNames)
         [⟨.closeBrace, [125], stop⟩] :=
       .step stop [125] z .closeBrace _ [] (by decide)
         (nextBracesAndSeparators stop z).2.1 (.done _)
-    obtain ⟨tokens, members⟩ :=
-      prependMemberTokens (a + 1) name known (appendTokenChains valueChain closed)
+    have members := prependMemberTokens (a + 1) name known (appendTokenChains valueChain closed)
     have opened : TokenChain ⟨a, 123 :: memberBytes name (raw ++ 125 :: z)⟩
-        ⟨stop + 1, z⟩ (⟨.openBrace, [123], a⟩ :: tokens) :=
-      .step a [123] _ .openBrace _ tokens (by decide) (nextBracesAndSeparators a _).1 members
+        ⟨stop + 1, z⟩ (SavedTransitions.single name known a stop valueTokens).tokens :=
+      .step a [123] _ .openBrace _ _ (by decide) (nextBracesAndSeparators a _).1 members
     have endAt : a + (singletonBytes name raw).length = stop + 1 := by
       simp only [singletonBytes, memberBytes, stop, start, memberValueStart,
         List.length_append, List.length_cons, List.length_nil]
       omega
-    exact ⟨_, by simpa only [endAt, singletonBytes, memberBytes, List.cons_append,
+    exact ⟨.single name known a stop valueTokens, by simpa only [endAt, singletonBytes, memberBytes, List.cons_append,
       List.append_assoc, List.nil_append] using opened⟩
   · intro fuel depth nodes a z enough depths budget _
     change child.need + 2 ≤ fuel at enough
@@ -6611,28 +6878,32 @@ private theorem pairWalk (name₁ name₂ : String)
     let stop₁ := start₁ + raw₁.length
     let start₂ := memberValueStart (stop₁ + 1) name₂
     let stop₂ := start₂ + raw₂.length
-    obtain ⟨_, value₁⟩ := left.partition start₁ (44 :: tail) (Or.inr ⟨44, tail, Or.inl rfl, rfl⟩)
-    obtain ⟨_, value₂⟩ := right.partition start₂ (125 :: z) (Or.inr ⟨125, z, Or.inr rfl, rfl⟩)
+    obtain ⟨leftTrace, value₁⟩ := left.partition start₁ (44 :: tail) (Or.inr ⟨44, tail, Or.inl rfl, rfl⟩)
+    obtain ⟨rightTrace, value₂⟩ := right.partition start₂ (125 :: z) (Or.inr ⟨125, z, Or.inr rfl, rfl⟩)
     have closed : TokenChain ⟨stop₂, 125 :: z⟩ ⟨stop₂ + 1, z⟩
         [⟨.closeBrace, [125], stop₂⟩] :=
       .step stop₂ [125] z .closeBrace _ [] (by decide)
         (nextBracesAndSeparators stop₂ z).2.1 (.done _)
-    obtain ⟨lastTokens, lastMember⟩ :=
+    have lastMember :=
       prependMemberTokens (stop₁ + 1) name₂ known₂ (appendTokenChains value₂ closed)
     have comma : TokenChain ⟨stop₁, 44 :: tail⟩ ⟨stop₂ + 1, z⟩
-        (⟨.comma, [44], stop₁⟩ :: lastTokens) :=
-      .step stop₁ [44] tail .comma _ lastTokens (by decide)
+        (⟨.comma, [44], stop₁⟩ :: _) :=
+      .step stop₁ [44] tail .comma _ _ (by decide)
         (nextBracesAndSeparators stop₁ tail).2.2.2 lastMember
-    obtain ⟨tokens, members⟩ :=
-      prependMemberTokens (a + 1) name₁ known₁ (appendTokenChains value₁ comma)
+    have members := prependMemberTokens (a + 1) name₁ known₁ (appendTokenChains value₁ comma)
     have opened : TokenChain ⟨a, 123 :: head⟩ ⟨stop₂ + 1, z⟩
-        (⟨.openBrace, [123], a⟩ :: tokens) :=
-      .step a [123] head .openBrace _ tokens (by decide) (nextBracesAndSeparators a head).1 members
+        (SavedTransitions.pair name₁ name₂ known₁ known₂ a stop₁ stop₂ leftTrace rightTrace).tokens := by
+      have source := TokenChain.step a [123] head .openBrace _ _ (by decide)
+        (nextBracesAndSeparators a head).1 members
+      simpa only [SavedTransitions.tokens, opening, closing, commaAt, memberKey, memberColon,
+        Tok.stop, List.length_cons, List.length_nil, List.cons_append, List.nil_append,
+        List.append_assoc] using source
     have endAt : a + (pairBytes name₁ name₂ raw₁ raw₂).length = stop₂ + 1 := by
       simp only [pairBytes, memberBytes, stop₂, stop₁, start₂, start₁, memberValueStart,
         List.length_append, List.length_cons, List.length_nil]
       omega
-    exact ⟨_, by simpa only [endAt, head, tail, pairBytes, memberBytes, List.cons_append,
+    exact ⟨.pair name₁ name₂ known₁ known₂ a stop₁ stop₂ leftTrace rightTrace,
+      by simpa only [endAt, head, tail, pairBytes, memberBytes, List.cons_append,
       List.append_assoc, List.nil_append] using opened⟩
   · intro fuel depth nodes a z enough depths budget _
     change max (one.need + 2) (two.need + 3) ≤ fuel at enough
@@ -7028,6 +7299,322 @@ private theorem expectedExact (op : ReadOp) (r : R) (facts : Facts op r) :
         (by decide) (.text r.id) (.text r.destination)⟩
     all_goals exact ⟨_, rfl, rfl, exactSingle (literal "id") _ (.text r.id)⟩
 
+private structure TokenizerPosition where
+  offset : Nat
+  line : Nat
+  lineOffset : Nat
+  column : Nat
+
+-- get_token_or_comment and scan_string derive line updates from input LF
+-- bytes. This also covers scan_string's data[i-1] check after scan_escape.
+private def scanLines : Bytes → Nat → Nat → Nat → Nat × Nat
+  | [], _, line, base => (line, base)
+  | c :: rest, offset, line, base =>
+    if c = 10 then scanLines rest (offset + 1) (line + 1) (offset + 1)
+    else scanLines rest (offset + 1) line base
+
+private theorem scanLinesWithoutLF (raw : Bytes) (noLF : (10 : UInt8) ∉ raw)
+    (offset line base : Nat) : scanLines raw offset line base = (line, base) := by
+  induction raw generalizing offset line base with
+  | nil => rfl
+  | cons c rest ih =>
+    have head : c ≠ 10 := by
+      intro eq
+      exact noLF (List.mem_cons.mpr (Or.inl eq.symm))
+    have tail : (10 : UInt8) ∉ rest := fun mem =>
+      noLF (List.mem_cons.mpr (Or.inr mem))
+    rw [scanLines, if_neg head]
+    exact ih tail _ _ _
+
+private def moveTokenizer (pos : TokenizerPosition) (offset : Nat) : TokenizerPosition :=
+  ⟨offset, pos.line, pos.lineOffset, offset - pos.lineOffset + 1⟩
+
+private def tokenPosition (tok : Tok) (line base : Nat) : TokenizerPosition :=
+  ⟨tok.start, line, base, tok.start - base + 1⟩
+
+private def tokenPositionAfter (tok : Tok) (line base : Nat) : TokenizerPosition :=
+  let (line', base') := scanLines tok.raw tok.start line base
+  moveTokenizer ⟨tok.start, line', base', tok.start - base + 1⟩ tok.stop
+
+private theorem savedTokenizerStep (tok : Tok) (noLF : (10 : UInt8) ∉ tok.raw)
+    (room : tok.stop ≤ 65536) :
+    tokenPosition tok 1 0 = ⟨tok.start, 1, 0, tok.start + 1⟩ ∧
+    tokenPositionAfter tok 1 0 = ⟨tok.stop, 1, 0, tok.stop + 1⟩ ∧
+    ∀ i, tok.start ≤ i → i ≤ tok.stop →
+      (moveTokenizer (tokenPosition tok 1 0) i).column = i + 1 ∧
+      i + 1 ≤ 65537 ∧ i + 8 ≤ 65544 := by
+  refine ⟨rfl, ?_, ?_⟩
+  · simp [tokenPositionAfter, scanLinesWithoutLF tok.raw noLF, moveTokenizer]
+  · intro i _ le
+    exact ⟨rfl, by omega, by omega⟩
+
+private theorem tokenChainNoLF {first last : C} {tokens : List Tok}
+    (chain : TokenChain first last tokens) (noLF : (10 : UInt8) ∉ first.rest) :
+    ∀ tok ∈ tokens, (10 : UInt8) ∉ tok.raw := by
+  induction chain with
+  | done => simp
+  | step a raw z kind last tokens width lexed tail ih =>
+    intro tok mem
+    change (10 : UInt8) ∉ raw ++ z at noLF
+    rcases List.mem_cons.mp mem with head | later
+    · subst tok
+      exact fun lf => noLF (List.mem_append.mpr (Or.inl lf))
+    · exact ih (fun lf => noLF (List.mem_append.mpr (Or.inr lf))) tok later
+
+-- unquote_size walks one byte for ASCII, a whole UTF-8 span for success,
+-- and one byte plus two replacement bytes on a failed decode.
+private inductive UnquoteSizeScan : Bytes → Nat → Prop where
+  | done : UnquoteSizeScan [] 0
+  | rune {c rest value k malformed} (head : decodeHead c rest = some (value, k))
+      (tail : UnquoteSizeScan (rest.drop k) malformed) :
+      UnquoteSizeScan (c :: rest) malformed
+  | malformed {c rest count} (head : decodeHead c rest = none)
+      (tail : UnquoteSizeScan rest count) : UnquoteSizeScan (c :: rest) (count + 1)
+
+private theorem unquoteSizeCount {body : Bytes} {count : Nat}
+    (scan : UnquoteSizeScan body count) : count ≤ body.length := by
+  induction scan with
+  | done => decide
+  | @rune c rest value k malformed head tail ih =>
+    simp only [List.length_drop] at ih
+    simp only [List.length_cons]
+    omega
+  | malformed _ _ ih => simpa using Nat.succ_le_succ ih
+
+private theorem canonicalUnquoteSize {body : Bytes} (valid : CanonicalUtf8 body) :
+    UnquoteSizeScan body 0 := by
+  induction valid with
+  | empty => exact .done
+  | next head _ ih => exact .rune ((headExact _ _).trans head) ih
+
+private def escapedAllocation (bodyLength malformed : Nat) : Nat :=
+  bodyLength + 2 * 4 + 2 * malformed
+
+private theorem escapedAllocationBound {body suffix : Bytes} {malformed : Nat}
+    (scan : UnquoteSizeScan suffix malformed) (remaining : suffix.length ≤ body.length)
+    (length : body.length ≤ 65536) :
+    body.length ≤ escapedAllocation body.length malformed ∧
+    escapedAllocation body.length malformed ≤ 196616 := by
+  have count := unquoteSizeCount scan
+  unfold escapedAllocation
+  omega
+
+-- Copy either writes one short escape, copies a raw span, or encodes a
+-- unit/pair. Capacity is measured before the native copy or store.
+private inductive BoundedUnquoteCopy (capacity : Nat) :
+    Nat → Nat → Bytes → Bytes → Prop where
+  | done (read written : Nat) (room : written ≤ capacity) :
+      BoundedUnquoteCopy capacity read written [] []
+  | step {read written : Nat} {body part suffix out : Bytes}
+      (step : coreCopyStep body = some (part, suffix))
+      (progress : suffix.length < body.length)
+      (room : written + part.length ≤ capacity)
+      (copyWhole : min (capacity - written) part.length = part.length)
+      (endPreserved : read + (body.length - suffix.length) + suffix.length =
+        read + body.length)
+      (tail : BoundedUnquoteCopy capacity (read + (body.length - suffix.length))
+        (written + part.length) suffix out) :
+      BoundedUnquoteCopy capacity read written body (part ++ out)
+
+private theorem boundedUnquoteStep {capacity read written : Nat} {body part suffix out : Bytes}
+    (step : coreCopyStep body = some (part, suffix))
+    (progress : suffix.length < body.length)
+    (fits : written + (part ++ out).length ≤ capacity)
+    (tail : BoundedUnquoteCopy capacity (read + (body.length - suffix.length))
+      (written + part.length) suffix out) :
+    BoundedUnquoteCopy capacity read written body (part ++ out) := by
+  simp only [List.length_append] at fits
+  exact .step step progress (by omega) (Nat.min_eq_right (by omega)) (by omega) tail
+
+private theorem boundedUnquoteInterior {body out : Bytes} (form : QuotedInterior body out)
+    (capacity read written : Nat) (room : written + out.length ≤ capacity) :
+    BoundedUnquoteCopy capacity read written body out := by
+  induction form generalizing read written with
+  | empty => exact .done read written (by simpa using room)
+  | @raw a span body out v head safe tail ih =>
+    apply boundedUnquoteStep
+      (coreRawStep head (safe a (List.mem_cons.mpr (Or.inl rfl))) body)
+      (by simp only [List.length_cons, List.length_append]; omega) room
+    apply ih
+    simpa only [List.length_append, Nat.add_assoc] using room
+  | @short e b body out code ascii notUnit notCR notSingle tail ih =>
+    apply boundedUnquoteStep (coreShortStep code notUnit notSingle body)
+      (by simp only [List.length_cons]; omega) room
+    apply ih
+    simpa only [List.cons_append, List.nil_append, List.length_cons, List.length_nil,
+      Nat.add_assoc, Nat.zero_add] using room
+  | @unit v body out fits scalar tail ih =>
+    apply boundedUnquoteStep (coreHexStep v body fits scalar)
+      (by simp only [List.length_append, hexUnitLength]; omega) room
+    apply ih
+    simpa only [List.length_append, Nat.add_assoc] using room
+  | @pair hi lo body out upper lower tail ih =>
+    apply boundedUnquoteStep (corePairStep hi lo body upper lower)
+      (by simp only [List.length_append, hexUnitLength]; omega) room
+    apply ih
+    simpa only [List.length_append, Nat.add_assoc] using room
+
+private theorem copyContiguousUnquoteRun (capacity written : Nat) (first second : Bytes)
+    (room : written + (first ++ second).length ≤ capacity) :
+    (first ++ second).take (capacity - written) = first ++ second ∧
+    min (capacity - written) (first ++ second).length =
+      min (capacity - written) first.length +
+        min (capacity - (written + first.length)) second.length := by
+  have all : (first ++ second).length ≤ capacity - written := by omega
+  have widths : first.length + second.length ≤ capacity - written := by
+    simpa only [List.length_append] using all
+  refine ⟨copyWhole _ _ all, ?_⟩
+  rw [Nat.min_eq_right all, Nat.min_eq_right (show first.length ≤ capacity - written by omega),
+    Nat.min_eq_right (show second.length ≤ capacity - (written + first.length) by omega),
+    List.length_append]
+
+private def SavedUnquote (tok : Tok) : Prop :=
+  ∃ body out prefix suffix copied,
+    tok.raw = 34 :: (body ++ [34]) ∧
+    clonePrefix body.length body = (prefix, suffix) ∧
+    body = prefix ++ suffix ∧ out = prefix ++ copied ∧ coreRead tok.raw = some out ∧
+    (if body.isEmpty then
+      out = []
+    else if suffix.isEmpty then
+      body.length + 1 ≤ 65537 ∧ min (body.length + 1) body.length = body.length
+    else
+      UnquoteSizeScan suffix 0 ∧
+      let capacity := escapedAllocation body.length 0
+      capacity ≤ 196616 ∧ min capacity prefix.length = prefix.length ∧
+      BoundedUnquoteCopy capacity prefix.length prefix.length suffix copied ∧
+      out.length ≤ capacity ∧
+      ∀ first second : Bytes, prefix = first ++ second →
+        (first ++ second).take capacity = prefix)
+
+private theorem savedUnquoteBounds (tok : Tok) (string : SavedStringToken tok)
+    (width : tok.raw.length ≤ 65536) : SavedUnquote tok := by
+  obtain ⟨body, out, raw, interior⟩ := string
+  obtain ⟨p, z, w, clone, parts, suffix, output⟩ :=
+    cloneInterior interior body.length (Nat.le_refl _)
+  have bodyLength : body.length ≤ 65536 := by
+    rw [raw] at width
+    simp only [List.length_cons, List.length_append, List.length_nil] at width
+    omega
+  have decoded : coreRead tok.raw = some out := by rw [raw]; exact coreReadInterior interior
+  refine ⟨body, out, p, z, w, raw, clone, parts, output, decoded, ?_⟩
+  have outputFits := interiorWrittenBound interior
+  cases empty : body.isEmpty with
+  | true =>
+    simp only [empty, if_true]
+    have bodyEmpty : body = [] := by cases body <;> simp_all
+    cases out with
+    | nil => rfl
+    | cons c rest =>
+      rw [bodyEmpty] at outputFits
+      simp at outputFits
+  | false =>
+    simp only [empty, Bool.false_eq_true, ite_false]
+    cases z with
+    | nil =>
+      change body.length + 1 ≤ 65537 ∧ min (body.length + 1) body.length = body.length
+      exact ⟨by omega, Nat.min_eq_right (by omega)⟩
+    | cons c z =>
+      change UnquoteSizeScan (c :: z) 0 ∧
+        escapedAllocation body.length 0 ≤ 196616 ∧
+        min (escapedAllocation body.length 0) p.length = p.length ∧
+        BoundedUnquoteCopy (escapedAllocation body.length 0) p.length p.length (c :: z) w ∧
+        out.length ≤ escapedAllocation body.length 0 ∧
+        ∀ first second : Bytes, p = first ++ second →
+          (first ++ second).take (escapedAllocation body.length 0) = p
+      have scan := canonicalUnquoteSize (quotedInteriorCanonical suffix)
+      have sizes := congrArg List.length parts
+      simp only [List.length_append] at sizes
+      have cap := escapedAllocationBound scan (by omega : (c :: z).length ≤ body.length) bodyLength
+      have capacityFloor := cap.1
+      have written := congrArg List.length output
+      simp only [List.length_append] at written
+      exact ⟨scan, cap.2, Nat.min_eq_right (by omega),
+        boundedUnquoteInterior suffix _ _ _ (by omega), by omega, ?_⟩
+      intro first second split
+      have prefixRoom : 0 + (first ++ second).length ≤ escapedAllocation body.length 0 := by
+        rw [← split]
+        omega
+      simpa only [Nat.sub_zero, ← split] using
+        (copyContiguousUnquoteRun _ 0 first second prefixRoom).1
+
+-- Storage region arithmetic at the successful map_entry boundary. The
+-- runtime's actual region sizes and slot choice are supplied by its ABI.
+private theorem mapSlotExtent (base stride capacity slot allocation : Nat)
+    (indexed : slot < capacity) (storage : base + capacity * stride ≤ allocation)
+    (machine : allocation < 9223372036854775808) :
+    base + slot * stride ≤ base + slot * stride + stride ∧
+    base + slot * stride + stride ≤ allocation ∧
+    base + slot * stride + stride < 9223372036854775808 := by
+  have room := Nat.mul_le_mul_right stride (show slot + 1 ≤ capacity by omega)
+  rw [Nat.add_mul, Nat.one_mul] at room
+  omega
+
+private def SavedTransitionBounds (b : Bytes) (shape : WalkShape)
+    (tokens : List Tok) : Prop :=
+  ∃ trace : SavedTransitions shape, trace.tokens = tokens ∧
+    let finish : Tok := ⟨.eof, [], b.length⟩
+    let wire := trace.wire 0 0 ++ [⟨finish, shape.nodes, shape.nodes, 0, 0, 0, 0⟩]
+    let core := trace.core 0 ++ [⟨finish, 0, 0, 0, 0⟩]
+    wire.map WireTransition.token = tokens ++ [finish] ∧
+    core.map CoreTransition.token = tokens ++ [finish] ∧
+    (∀ row ∈ wire, row.bounded 6 2) ∧
+    (∀ row ∈ core, row.bounded 2 ∧
+      (row.entriesBefore < row.entriesAfter → row.entriesBefore + 1 = row.entriesAfter) ∧
+      ∀ base stride capacity slot allocation : Nat,
+        slot < capacity → base + capacity * stride ≤ allocation →
+        allocation < 9223372036854775808 →
+        base + slot * stride + stride ≤ allocation ∧
+        base + slot * stride + stride < 9223372036854775808) ∧
+    (∀ tok ∈ tokens ++ [finish],
+      tokenPosition tok 1 0 = ⟨tok.start, 1, 0, tok.start + 1⟩ ∧
+      tokenPositionAfter tok 1 0 = ⟨tok.stop, 1, 0, tok.stop + 1⟩ ∧
+      ∀ i, tok.start ≤ i → i ≤ tok.stop →
+        (moveTokenizer (tokenPosition tok 1 0) i).column = i + 1 ∧
+        i + 1 ≤ 65537 ∧ i + 8 ≤ 65544) ∧
+    (∀ tok ∈ tokens, tok.kind = .str → SavedUnquote tok)
+
+private theorem savedTransitionBounds (b : Bytes) (shape : WalkShape)
+    (trace : SavedTransitions shape) (noLF : (10 : UInt8) ∉ b) (limit : b.length ≤ 65536)
+    (nodes : shape.nodes ≤ 6) (peak : shape.peak ≤ 2)
+    (chain : TokenChain ⟨0, b⟩ ⟨b.length, []⟩ trace.tokens) :
+    SavedTransitionBounds b shape trace.tokens := by
+  obtain ⟨_, _, slices⟩ := tokenChainSource chain b [] rfl rfl
+  refine ⟨trace, rfl, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · simp [wireTransitionTokens]
+  · simp [coreTransitionTokens]
+  · intro row mem
+    rcases List.mem_append.mp mem with inside | finish
+    · exact (wireTransitionBounds trace 0 0 row inside).weaken (by simpa using nodes)
+        (by simpa using peak)
+    · have eq := List.mem_singleton.mp finish
+      subst row
+      simp [WireTransition.bounded, nodes] <;> omega
+  · intro row mem
+    have count : row.bounded 2 := by
+      rcases List.mem_append.mp mem with inside | finish
+      · exact (coreTransitionBounds trace 0 row inside).weaken (by simpa using peak)
+      · have eq := List.mem_singleton.mp finish
+        subst row
+        decide
+    refine ⟨count, ?_, ?_⟩
+    · intro inserted
+      have increment := count.2.2.2.1
+      omega
+    · intro base stride capacity slot allocation indexed storage machine
+      exact (mapSlotExtent base stride capacity slot allocation indexed storage machine).2
+  · intro tok mem
+    rcases List.mem_append.mp mem with inside | finish
+    · obtain ⟨_, _, _, _, _, stop⟩ := slices tok inside
+      exact savedTokenizerStep tok (tokenChainNoLF chain noLF tok inside) (by omega)
+    · have eq := List.mem_singleton.mp finish
+      subst tok
+      exact savedTokenizerStep _ (by simp) (by simpa [Tok.stop] using limit)
+  · intro tok mem str
+    obtain ⟨_, _, _, _, _, stop⟩ := slices tok mem
+    apply savedUnquoteBounds tok (transitionStringInterior trace tok mem str)
+    unfold Tok.stop at stop
+    omega
+
 private theorem savedObjectWalks {u : Inputs V} {v : View V}
     {s : Selection Options} {r : Request R} (t : Ranges)
     (saved : D (upstream u) v s r) (sound : SoundText u) :
@@ -7043,11 +7630,12 @@ private theorem savedObjectWalks {u : Inputs V} {v : View V}
       SavedPageNumber t op r.tail b ∧ CanonicalUtf8 b ∧ b.head? = some 123 ∧
       (10 : UInt8) ∉ b ∧
       (∃ tokens, TokenChain ⟨0, b⟩ ⟨b.length, []⟩ tokens ∧
-        (tokens.map Tok.raw).flatten = b ∧ ∀ tok ∈ tokens, TokenSlice b tok ∧
+        (tokens.map Tok.raw).flatten = b ∧ (∀ tok ∈ tokens, TokenSlice b tok ∧
           tok.start + 1 ≤ 65537 ∧ tok.stop + 1 ≤ 65537 ∧
           tok.start + 8 ≤ 65544 ∧ tok.stop + 8 ≤ 65544 ∧
           (∀ malformed : Nat, malformed ≤ tok.raw.length - 2 →
             (tok.raw.length - 2) + 8 + 2 * malformed ≤ 196616)) ∧
+        SavedTransitionBounds b shape tokens) ∧
       let j := expected op r.tail
       WalkSpan b j shape ∧
       let finish : Tok := ⟨.eof, [], b.length⟩
@@ -7070,13 +7658,15 @@ private theorem savedObjectWalks {u : Inputs V} {v : View V}
   have run : WalkSpan b (.obj entries) shape := by
     rw [bytes]
     exact layout.span
-  obtain ⟨tokens, chain⟩ := run.partition 0 [] (Or.inl rfl)
-  have gapless : TokenChain ⟨0, b⟩ ⟨b.length, []⟩ tokens := by simpa using chain
-  obtain ⟨joined, slices⟩ := wholeTokenPartition b bound tokens gapless
+  obtain ⟨trace, chain⟩ := run.partition 0 [] (Or.inl rfl)
+  have gapless : TokenChain ⟨0, b⟩ ⟨b.length, []⟩ trace.tokens := by simpa using chain
+  obtain ⟨joined, slices⟩ := wholeTokenPartition b bound trace.tokens gapless
   obtain ⟨wire, core, result⟩ := finishSavedSpan b entries shape run
     layout.headroom.1 layout.headroom.2 starts canonical bound
   refine ⟨op, i, b, shape, operation, doc, built, scalarImage, builtSpec, image, positive, bound,
-    strings, names, offsets, reads, number, canonical, starts, noLF, ⟨tokens, gapless, joined, slices⟩,
+    strings, names, offsets, reads, number, canonical, starts, noLF,
+    ⟨trace.tokens, gapless, joined, slices,
+      savedTransitionBounds b shape trace noLF bound layout.headroom.1 layout.headroom.2 gapless⟩,
     ?_, wire, ?_, ?_, layout.totals, ?_, layout.keys, expectedExact op r.tail facts⟩
   · rw [← layout.tree]
     exact run
@@ -7096,6 +7686,62 @@ private theorem reversedDistinctKeyControl :
     parseCore b = .success (j, ⟨0, 1, events⟩, ⟨.eof, [], 39⟩) ∧
     events.map EntryEvent.key ≠ (savedKeyOrder .attachmentsDownload (fixtureTail .download)).map literal :=
   ⟨rfl, rfl, by decide⟩
+
+private def repeatedTransitionTrace :
+    SavedTransitions (pairShape "scope" "page" (singleShape "projectId" atomShape)
+      (pairShape "pageSize" "nextPageToken" atomShape atomShape)) :=
+  let p (offset : Nat) : SavedTransitions atomShape :=
+    .atom ⟨.str, [34, 80, 34], offset⟩ (fun _ =>
+      ⟨[80], [80], rfl, .raw (span := []) (v := 80) rfl (by
+        intro c mem
+        rw [List.mem_singleton.mp mem]
+        unfold RawStringByte
+        decide) .empty⟩)
+  let n : SavedTransitions atomShape :=
+    .atom ⟨.integer, [49, 48, 48, 48], 46⟩ (by intro h; cases h)
+  .pair "scope" "page" (by decide) (by decide) 0 26 71
+    (.single "projectId" (by decide) 9 25 (p 22))
+    (.pair "pageSize" "nextPageToken" (by decide) (by decide) 34 50 70 n (p 67))
+
+private theorem repeatedWireTransitionControl :
+    ((repeatedTransitionTrace.wire 0 0).filterMap fun row =>
+      if row.nodesBefore < row.nodesAfter then
+        some (row.token.start, row.nodesBefore, row.nodesAfter)
+      else none) = [(0, 0, 1), (9, 1, 2), (22, 2, 3), (34, 3, 4), (46, 4, 5), (67, 5, 6)] ∧
+    ((repeatedTransitionTrace.wire 0 0).filterMap fun row =>
+      if row.keysBefore < row.keysAfter then
+        some (row.token.start, row.depthAfter, row.keysAfter)
+      else none) = [(1, 1, 1), (10, 2, 1), (27, 1, 2), (35, 2, 1), (51, 2, 2)] :=
+  ⟨rfl, rfl⟩
+
+private theorem repeatedCoreTransitionControl :
+    ((repeatedTransitionTrace.core 0).filterMap fun row =>
+      if row.entriesBefore < row.entriesAfter then
+        some (row.token.start, row.entriesBefore, row.entriesAfter)
+      else none) = [(25, 0, 1), (26, 0, 1), (50, 0, 1), (70, 1, 2), (71, 1, 2)] ∧
+    ((repeatedTransitionTrace.core 0).filterMap fun row =>
+      if row.depthAfter < row.depthBefore then
+        some (row.token.start, row.depthBefore, row.depthAfter)
+      else none) = [(25, 2, 1), (70, 2, 1), (71, 1, 0)] :=
+  ⟨rfl, rfl⟩
+
+private theorem tokenizerColumnControl :
+    tokenPositionAfter ⟨.integer, [49, 48, 48, 48], 46⟩ 1 0 = ⟨50, 1, 0, 51⟩ :=
+  rfl
+
+private theorem escapedAllocationControl :
+    escapedAllocation 6 0 = 14 ∧ escapedAllocation 6 1 = 16 :=
+  ⟨rfl, rfl⟩
+
+#print axioms wireTransitionTokens
+#print axioms coreTransitionTokens
+#print axioms savedTokenizerStep
+#print axioms boundedUnquoteInterior
+#print axioms copyContiguousUnquoteRun
+#print axioms savedUnquoteBounds
+#print axioms mapSlotExtent
+#print axioms savedTransitionBounds
+#print axioms savedObjectWalks
 
 /-!
 Coordinator negative-copy plan. Use the named equalities and their literal
@@ -7137,6 +7783,13 @@ the observer. The two parser passes must never be mutated together.
   nodes as an independent wrong oracle on the clean repeated walk.
   Keep fixtureTypedResult/download and reversedDistinctKeyControl as
   independent typed and order comparisons.
+
+In repeatedWireTransitionControl isolate charging a key as a node and
+leaking the first child's key count into the second child. In
+repeatedCoreTransitionControl independently move insertion to the key
+row and suppress the close's depth restoration. In tokenizerColumnControl
+omit the final column increment, and in escapedAllocationControl vary
+both the fixed slack and the malformed-byte multiplier independently.
 
 Retain and recompose all 33 earlier controls, including consumed 3 for
 1000. Include scanFraction and scanExponent in the renamed closure for a
