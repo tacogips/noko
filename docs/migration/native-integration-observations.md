@@ -1771,3 +1771,20 @@ The inventory, task wiring, 14 static source graphs across Darwin arm64
 and amd64, eight browser gate controls and the application type check
 passed. Independent review found no P0 or P1. The desktop result above
 predates this pin. No amd64 execution or complete-suite result is claimed.
+
+## X reader oversized response, 2027-01-01
+
+At 9eacf33fd the ordinary social run passed 52 of 53 cases. The oversized
+sample in x-reader-probe reached the eight-second deadline. On the same
+reader driver the old peer returned 1 0 Cancelled at 8.0097 and 8.0075
+seconds. At 0f13153ea the peer batches writes for that response, preserving
+the one-byte HTTP chunks, payload and deadline. Three private loopback
+trials returned the required 1 0 Invalid in 0.4445, 0.4331 and 0.4508
+seconds. Each trial ran the original probe assertions.
+
+All 76 shared offline controls passed. Both focused ordinary cases,
+x-reader-units and x-reader-probe, passed through the social runner.
+Replacing the peer alone in a disposable copy made both plan and complete
+reject the changed input. Restoring it restored both acceptances.
+Independent review found no P0 or P1. These focused results leave unfiltered
+social and final integration open. Release mode was not run.
