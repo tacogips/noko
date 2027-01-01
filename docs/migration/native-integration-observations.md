@@ -1595,3 +1595,22 @@ interrupted receipt and do not repeat that search at the same limit.
 Transfer verification remains separate. The converter dependency check
 in `wconv140` still reaches the GraphQL vendor through the Wrike reader.
 No exception was added. Full integration and release remain open.
+
+## Offline Wrike fixture observations
+
+The three independent fixture files in `470a9420e` received a scoped
+P0/P1 review. The default compile, explicit false and explicit true each
+exercised the ordinary driver and the separately tagged single test
+under a network denial. All six succeeded. `bwgt142b` and `bwgt142c`
+were captured at `31d5f9990`. The connector sources, vendors and those
+three test files were identical. The later `bws145` check on the scoped
+commit verified that identity and reported no findings in 4,056 files.
+
+The standalone Darwin network journey is outside this change. Its worker
+stopped before starting the TLS peer because the wildcard bind control
+failed (`bwloop142`). A disposable control with three fixed ports denied
+port zero but permitted a wildcard bind at the first allowed port
+(`bwbind143`). That control never listened or sent any data. The
+restriction remains required. Neither fixture proves the real journey.
+Production admission, the binding of the independent driver to the gate
+and the integrated suite remain open.
