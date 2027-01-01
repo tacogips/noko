@@ -33,7 +33,7 @@ SOKO_REVISION = b"2596ef557673c1391ce557dfe8f5ee01d1c991be"
 COMPONENTS = (
     (b"emaki", b"vendor/emaki", False),
     (b"hako-sqlite", b"vendor/hako/lib/libhako_sqlite.a", True),
-    (b"http-tls", b"vendor/odin-http-client/.raven/tls", False),
+    (b"http-tls", b"vendor/odin-http-client/odin/tls", False),
     (b"soko", b"vendor/soko", False),
 )
 ROLES = (b"noko-app", b"noko", b"noko-storage")

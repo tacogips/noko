@@ -289,7 +289,7 @@ def tampering(scratch):
     def changed_sqlite_stamp(fixture, state):
         (fixture.root / sqlite_tree / "sqlite-build.json").write_text('{"stamp": "changed"}')
 
-    tls_tree, sqlite_tree = "vendor/odin-http-client/.raven/tls", "vendor/hako/lib"
+    tls_tree, sqlite_tree = "vendor/odin-http-client/odin/tls", "vendor/hako/lib"
     require({tls_tree, sqlite_tree} <= set(artifact.PREPARED_TREES), "a prepared tree is not fingerprinted")
     for name, damage in (("master", rewrite_master), ("hardlink", link_master),
                          ("symlink", swapped_master), ("source", same_size_source),
@@ -323,6 +323,20 @@ def retired_hako_fingerprint(scratch):
     require(artifact.tree_identity(fixture.root) == original, "retired Hako archive affected identity")
     current.write_bytes(b"changed archive")
     require(artifact.tree_identity(fixture.root) != original, "prepared Hako archive did not affect identity")
+
+
+def retired_tls_fingerprint(scratch):
+    fixture = Fixture(scratch, "retired-tls")
+    current = fixture.root / "vendor/odin-http-client/odin/tls/fixture.odin"
+    retired = fixture.root / "vendor/odin-http-client/.raven/tls/fixture.odin"
+    for source in (current, retired):
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b"package tls\n// initial\n")
+    original = artifact.tree_identity(fixture.root)
+    retired.write_bytes(b"package tls\n// changed\n")
+    require(artifact.tree_identity(fixture.root) == original, "retired TLS source affected identity")
+    current.write_bytes(b"package tls\n// changed\n")
+    require(artifact.tree_identity(fixture.root) != original, "prepared TLS source did not affect identity")
 
 
 def failures(scratch):
@@ -2037,7 +2051,8 @@ def main():
     saved = {name: os.environ.pop(name) for name in SESSION_VARIABLES if name in os.environ}
     with tempfile.TemporaryDirectory(dir=build_dir(ROOT), prefix="run.") as temporary:
         scratch = Path(temporary).resolve()
-        for case in (reuse_and_isolation, unsupported_recipes, forged_sessions, tampering, retired_hako_fingerprint, loaded_data,
+        for case in (reuse_and_isolation, unsupported_recipes, forged_sessions, tampering,
+                     retired_hako_fingerprint, retired_tls_fingerprint, loaded_data,
                      independent_owners, failures, standalone, owner_status, cleanup_failure, child_lifetime,
                      acquisition_failures, exact_compiler_argv, missing_product, traversing_session, producer_close_decides, toolchain_binding, gitlink_binding,
                      routed_commands, release_dispatch, relocated_root, unreadable_inputs, unconfirmed_delivery,

@@ -42,7 +42,7 @@ SOURCE_FILES = {
     "VERSION": b"2.4.7-rc.3+offline\n",
     "vendor/emaki/input": b"emaki fixture",
     "vendor/hako/lib/libhako_sqlite.a": b"sqlite archive fixture",
-    "vendor/odin-http-client/.raven/tls/input": b"TLS fixture",
+    "vendor/odin-http-client/odin/tls/input": b"TLS fixture",
     "vendor/soko/input": b"soko fixture",
 }
 TOOL_FILES = {"odin": b"inert compiler fixture"}
@@ -100,7 +100,7 @@ def fixture_components():
     return (
         (b"emaki", fixture_snapshot({"input": SOURCE_FILES["vendor/emaki/input"]})),
         (b"hako-sqlite", digest(struct.pack(">Q", len(archive)) + archive)),
-        (b"http-tls", fixture_snapshot({"input": SOURCE_FILES["vendor/odin-http-client/.raven/tls/input"]})),
+        (b"http-tls", fixture_snapshot({"input": SOURCE_FILES["vendor/odin-http-client/odin/tls/input"]})),
         (b"soko", fixture_snapshot({"input": SOURCE_FILES["vendor/soko/input"]})),
     )
 
@@ -598,6 +598,17 @@ class OfflineSourceReaderTests(OfflineSourceFixture):
         with self.assertRaises(FileNotFoundError) as refused:
             self.observe(review=review)
         self.assertEqual(refused.exception.filename, b"lib")
+
+    def test_export_refuses_retired_tls(self):
+        tls = "vendor/odin-http-client/odin/tls/input"
+        retired = "vendor/odin-http-client/.raven/tls/input"
+        (self.source / tls).parent.parent.rename((self.source / retired).parent.parent)
+        files = dict(SOURCE_FILES)
+        files[retired] = files.pop(tls)
+        review = replace(self.review, source_digest=fixture_snapshot(files))
+        with self.assertRaises(FileNotFoundError) as refused:
+            self.observe(review=review)
+        self.assertEqual(refused.exception.filename, b"odin")
 
     def test_resealed_stage_cannot_substitute_another_build_role(self):
         cli = self.app / "Contents/MacOS/noko"

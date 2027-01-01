@@ -1393,7 +1393,7 @@ python -B tests/workhandover/check.py
 '''
 
 [tasks."build:http-tls"]
-description = "Prepare the pinned Odin TLS package for the vendored HTTP client under its .raven"
+description = "Prepare the pinned Odin TLS package for the vendored HTTP client in its ignored odin/tls"
 depends = ["builds:prepare"]
 run = "python -B vendor/odin-http-client/scripts/prepare_tls.py"
 

@@ -512,7 +512,7 @@ class LauncherControls(unittest.TestCase):
             if "source" in entry:
                 (self.root / entry["source"]).mkdir(parents=True, exist_ok=True)
         self.put("vendor/hako/lib/libhako_sqlite.a", "synthetic SQLite")
-        self.put("vendor/odin-http-client/.raven/tls/http.odin", "synthetic TLS")
+        self.put("vendor/odin-http-client/odin/tls/http.odin", "synthetic TLS")
         (self.root / "toolchain/core").mkdir(parents=True)
         self.put("pinned tools/odin", self.fake_odin(), executable=True)
         for peer in PEERS:
@@ -834,6 +834,17 @@ for row in {x_decoder_tls.ROWS[:-1]!r}:
         self.check_exit(result, 1)
         self.assertIn("Social build plan:", result.stderr)
         self.assertIn("vendor/hako/lib/libhako_sqlite.a", result.stderr)
+        self.assertEqual(self.records(), [])
+
+    def test_snapshot_refuses_retired_tls_before_compile(self):
+        tls = self.root / "vendor/odin-http-client/odin/tls"
+        retired = self.root / "vendor/odin-http-client/.raven/tls"
+        retired.parent.mkdir()
+        tls.rename(retired)
+        result = self.launch("googlemarketing-probe")
+        self.check_exit(result, 1)
+        self.assertIn("Social build plan:", result.stderr)
+        self.assertIn("vendor/odin-http-client/odin/tls", result.stderr)
         self.assertEqual(self.records(), [])
 
     def test_release_rejects_shell_mode_matrix_drift_before_dispatch(self):

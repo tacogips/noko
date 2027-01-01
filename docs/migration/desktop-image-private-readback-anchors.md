@@ -248,7 +248,7 @@ TOOLCHAIN_SHA256. No new approval field, self-selection or reuse across HEADs.
    denied call. At _prepare_inputs before first authorized dispatch freeze
    the independent component measurements directly at the measurement
    sites, before BuildInputs or record comparison. Use native snapshots
-   of vendor/emaki, vendor/odin-http-client/.raven/tls and vendor/soko.
+   of vendor/emaki, vendor/odin-http-client/odin/tls and vendor/soko.
    For vendor/hako/lib/libhako_sqlite.a use SHA-256 of big-endian u64
    size followed by exact bytes. Order emaki, hako-sqlite, http-tls, soko.
    Preserve all snapshot, size, deadline and frame checks. These are input

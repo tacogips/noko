@@ -37,7 +37,7 @@ ROLE_VET :: [dd.Role]string{
 }
 @(private)
 DEP_PATHS :: [?]string{
-	"vendor/emaki", "vendor/hako/lib/libhako_sqlite.a", "vendor/odin-http-client/.raven/tls", "vendor/soko",
+	"vendor/emaki", "vendor/hako/lib/libhako_sqlite.a", "vendor/odin-http-client/odin/tls", "vendor/soko",
 }
 @(private)
 DEP_KINDS :: [?]u16{DIR_MODE, FILE_MODE, DIR_MODE, DIR_MODE}

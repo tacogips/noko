@@ -445,7 +445,7 @@ class LaunchFixture(unittest.TestCase):
         archive = self.root / "vendor/hako/lib/libhako_sqlite.a"
         archive.parent.mkdir(parents=True)
         archive.write_bytes(b"!<arch>\n")
-        tls = self.root / "vendor/odin-http-client/.raven/tls"
+        tls = self.root / "vendor/odin-http-client/odin/tls"
         tls.mkdir(parents=True)
         (tls / "fixture.odin").write_text("package fixture\n")
         self.driver = self.root / "coordinator inputs/reviewed driver"
@@ -1089,7 +1089,7 @@ class LaunchFixture(unittest.TestCase):
     def test_rehearsal_refuses_missing_prepared_hako_or_tls(self):
         digest, _ = self.pin()
         for path in (self.root / "vendor/hako/lib/libhako_sqlite.a",
-                     self.root / "vendor/odin-http-client/.raven/tls/fixture.odin"):
+                     self.root / "vendor/odin-http-client/odin/tls/fixture.odin"):
             raw = path.read_bytes()
             path.unlink()
             self.assertNotEqual(self.invoke("rehearsal", **{SELECTOR: digest}).returncode, 0)
@@ -1106,6 +1106,18 @@ class LaunchFixture(unittest.TestCase):
         result = self.invoke("rehearsal", **{SELECTOR: digest})
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn(os.fsencode(archive), result.stdout)
+        self.assertFalse(self.records("build"))
+        self.assertFalse(self.records("export"))
+
+    def test_rehearsal_refuses_retired_tls(self):
+        digest, _ = self.pin()
+        tls = self.root / "vendor/odin-http-client/odin/tls"
+        retired = self.root / "vendor/odin-http-client/.raven/tls"
+        retired.parent.mkdir()
+        tls.rename(retired)
+        result = self.invoke("rehearsal", **{SELECTOR: digest})
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn(os.fsencode(tls), result.stdout)
         self.assertFalse(self.records("build"))
         self.assertFalse(self.records("export"))
 

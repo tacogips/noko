@@ -223,7 +223,7 @@ No PATH tricks, global tool changes, persistent lookup or command rewriting.
   checkouts and clean dependency sources. Include untracked inputs. HEAD
   alone misses joined changes. Verify Hako's SQLite pin, build stamp,
   amalgamation C and header and `vendor/hako/lib/libhako_sqlite.a`.
-  Hash the prepared `vendor/odin-http-client/.raven/tls` tree explicitly.
+  Hash the prepared `vendor/odin-http-client/odin/tls` tree explicitly.
   TLS preparation patches Odin sources. Do not assume a TLS archive.
   Bind compiler path, bytes, version, Odin root and imported toolchain
   collections, native target and CPU, SDK, linker, libraries and effective

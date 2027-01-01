@@ -145,7 +145,7 @@ check_delivery_recovery :: proc(t: ^testing.T, at_stage: bool) {
 	defer delete(root)
 	defer testing.expect_value(t, os.remove_all(root), nil)
 	for relative in ([?]string{"workspace", "metadata", "source/vendor/emaki", "source/vendor/hako/lib",
-	                           "source/vendor/odin-http-client/.raven/tls", "source/vendor/soko",
+	                           "source/vendor/odin-http-client/odin/tls", "source/vendor/soko",
 	                           "toolchain/base", "toolchain/core", "toolchain/sdk", "toolchain/bin"}) {
 		if !testing.expect_value(t, os.make_directory_all(fmt.tprintf("%s/%s", root, relative), os.perm(0o700)), nil) do return
 	}

@@ -85,20 +85,26 @@ consume_compiler_test_grant :: proc(user: rawptr, root: dd.Root_ID, request: dd.
 
 @(private = "file")
 check_compiler_probe :: proc(t: ^testing.T, response: string, role_allowed: bool,
-                             root_pattern := "delivery-compiler-*", crossed_root := false, retired_hako := false) {
+                             root_pattern := "delivery-compiler-*", crossed_root := false,
+                             retired_hako := false, retired_tls := false) {
 	root, made := os.make_directory_temp("", root_pattern, context.allocator)
 	if !testing.expect_value(t, made, nil) do return
 	defer delete(root)
 	defer testing.expect_value(t, os.remove_all(root), nil)
 	private_mode := os.perm(0o700)
 	hako_directory := "source/vendor/hako/.raven" if retired_hako else "source/vendor/hako/lib"
+	tls_directory := "source/vendor/odin-http-client/.raven/tls" if retired_tls else "source/vendor/odin-http-client/odin/tls"
 	for relative in ([?]string{"workspace", "source/vendor/emaki", hako_directory,
-	                            "source/vendor/odin-http-client/.raven/tls", "source/vendor/soko"}) {
+	                            tls_directory, "source/vendor/soko"}) {
 		if !testing.expect_value(t, os.make_directory_all(fmt.tprintf("%s/%s", root, relative), private_mode), nil) do return
 	}
 	if !testing.expect_value(t, os.write_entire_file(fmt.tprintf("%s/source/VERSION", root), "1.2.3\n"), nil) do return
 	archive := fmt.tprintf("%s/%s/libhako_sqlite.a", root, hako_directory)
 	if !testing.expect_value(t, os.write_entire_file(archive, "fixture"), nil) do return
+	if retired_tls {
+		tls_file := fmt.tprintf("%s/%s/fixture.odin", root, tls_directory)
+		if !testing.expect_value(t, os.write_entire_file(tls_file, "package tls\n"), nil) do return
+	}
 	script := fmt.tprintf(`#!/bin/sh
 [ -n "$ODIN_ROOT" ] || exit 99
 if [ "$#" -eq 1 ] && [ "$1" = version ]; then
@@ -162,8 +168,8 @@ exit 19
 	testing.expect_value(t, outcome.cleanup, dd.Error.None)
 	testing.expect(t, outcome.publication == .Unchanged)
 	testing.expect_value(t, exact_names(posix.FD(os.fd(files[0])), nil), dd.Error.None)
-	if retired_hako {
-		// open_node reports IO when fstatat cannot find the lib directory.
+	if retired_hako || retired_tls {
+		// open_node reports IO when fstatat cannot find the prepared path.
 		testing.expect_value(t, outcome.primary, dd.Error.IO)
 		testing.expect(t, !grant.used)
 		testing.expect(t, !os.exists(fmt.tprintf("%s/version-probed", root)))
@@ -180,6 +186,11 @@ when ODIN_ARCH == .arm64 {
 	@(test)
 	build_refuses_retired_hako_archive_before_grant_and_compiler :: proc(t: ^testing.T) {
 		check_compiler_probe(t, `printf 'odin version dev-2026-12-nightly\n'`, false, retired_hako = true)
+	}
+
+	@(test)
+	build_refuses_retired_tls_before_grant_and_compiler :: proc(t: ^testing.T) {
+		check_compiler_probe(t, `printf 'odin version dev-2026-12-nightly\n'`, false, retired_tls = true)
 	}
 
 	@(test)

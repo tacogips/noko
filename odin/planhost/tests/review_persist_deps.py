@@ -93,11 +93,11 @@ def planhost_leaks(dirs, allow_pure):
 
 
 # Vendored packages that the runner under runhost reaches. The list is exact. Any
-# other vendored directory is refused. The last two are the HTTP client of the
-# granted HTTP turns.
+# other vendored directory is refused. The final entries cover granted HTTP
+# turns, the HTTP client and its prepared TLS package.
 RUNHOST_VENDOR = {"vendor/miko/acp", "vendor/miko/agent", "vendor/miko/claude", "vendor/miko/codex",
                   "vendor/miko/cursor", "vendor/miko/pi_rpc", "vendor/miko/process", "vendor/miko/wire",
-                  "vendor/miko/httpturn", "vendor/odin-http-client/odin/http"}
+                  "vendor/miko/httpturn", "vendor/odin-http-client/odin/http", "vendor/odin-http-client/odin/tls"}
 # Runner, adapter, HTTP, agent and process packages that state and store must
 # never reach. Neither of them may reach any vendored directory.
 HOST_PACKAGES = ("odin/flowrun", "odin/adapter", "odin/httpgrant", "odin/httpturns", "odin/agentpolicy",
