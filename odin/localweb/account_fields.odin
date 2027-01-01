@@ -24,7 +24,7 @@ account_fetch_fields :: proc(headers: []Header) -> Account_Fields {
 		} else if eq_fold(header.name, "Sec-Fetch-Mode") {
 			fields.mode = account_fetch_field(fields.mode, header.value, "same-origin")
 		} else if eq_fold(header.name, "Sec-Fetch-Dest") {
-			fields.dest = account_fetch_field(fields.dest, header.value, "")
+			fields.dest = account_fetch_field(fields.dest, header.value, "empty")
 		} else if eq_fold(header.name, "Authorization") {
 			fields.authorization = true
 		} else if len(header.name) >= len(RIELA_PREFIX) &&
