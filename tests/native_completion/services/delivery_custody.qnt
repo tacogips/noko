@@ -623,7 +623,7 @@ module delivery_custody {
     val facts = ["approval", "exportRoots", "measurement", "forwarded", "log", "retained"].foldl(
       prior, (ps, tagField) => ps.append(is(g(tagField), "A")))
     val prerequisites = facts.concat(eligibleEdge(E)).concat(eligibleEdge(D))
-      .concat(noDebt()).concat(certain()).append(is(g("unavailable"), n))
+      .concat(noDebt).concat(certain).append(is(g("unavailable"), n))
       .concat([is(g("entry60"), "free"), is(g("entry61"), "free"), is(g("route"), "armed"), is(g("containment"), "assured"), is(g("matches"), "0")])
     val vetoAudit = owners.foldl([is(g("veto"), n)], (ps, actor) => ps.append(is(own(actor, "cancelled"), n)))
     val selection = guarded(i, offer,
@@ -814,13 +814,13 @@ module delivery_custody {
     val sealed = [isnt(g("disposition"), "pending")]
     closeInputs.concat(skipPost).concat(discard).concat(revoke)
       .concat([
-        fixed(settle.with("target", "confirmed"), seal.concat(noDebt()).concat(certain()).append(is(g("unavailable"), n)),
+        fixed(settle.with("target", "confirmed"), seal.concat(noDebt).concat(certain).append(is(g("unavailable"), n)),
           finish(settle, "refused"), refused),
         fixed(settle.with("target", "lost"), seal.append(is(g("containment"), "lost")),
           finish(settle, "unavailable"), unavailable),
-        fixed(settle.with("target", "unavailable"), seal.concat(noDebt()).append(is(g("unavailable"), yes)),
+        fixed(settle.with("target", "unavailable"), seal.concat(noDebt).append(is(g("unavailable"), yes)),
           finish(settle, "unavailable"), unavailable),
-        fixed(settle.with("target", "cleanupError"), seal.concat(noDebt()).append(is(g("cleanupError"), yes)),
+        fixed(settle.with("target", "cleanupError"), seal.concat(noDebt).append(is(g("cleanupError"), yes)),
           finish(settle, "unavailable"), unavailable),
         fixed(stim("idle", n, n, "terminal"), sealed, [], "skipped"),
         fixed(stim("decisionProbe", n, "L", "terminal"), sealed, [], ok)
