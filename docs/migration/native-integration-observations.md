@@ -1259,3 +1259,36 @@ The last change repairs one check-mode test after its first refusal.
   The enabled run cannot stand in for that task.
 
 This checkpoint has no full-suite, proof, signing or release verdict.
+
+## Connector ownership and native journeys on 2027-01-01
+
+The changes at `cde6007ddd8fcbf49a205cbd4ceca7dae6545bd6` combine seven
+independently reviewed changes. The 31 paths matched their reviewed blob
+and mode exactly. The comparison covers the connector socket owner,
+Calendar and Sheets, the Docs pair, Wrike document vectors and theorem,
+two offline delivery record helpers and the public webhost selection.
+
+* The integrated Odin safety scan covered 4,024 files with no findings.
+  Mode checks passed on 1,153 files. All 14 browser inventory comparisons
+  agreed. The remaining fixture references affect 18 connector-base
+  files, 9 plugin files and 28 lines of the separate matrix scan.
+  These counts measure source locations. They do not certify closure.
+* The Docs importing probes passed 16 isolated executions. In seven
+  other selections the frontend and the unit compiler both refused
+  all three dedicated symbols. The original unfiltered webhost selection
+  refused 30 of 34 tests. The new selection executed 34, with the same
+  original 30 and four reviewed account cases. The missing-root,
+  collision, cleanup and linked-root controls passed.
+* The ordinary pair built on this revision. The completion launcher
+  rejected the prepared compatibility symlink in its path check before
+  dispatch. The coordinator verified both executable hashes and ran
+  `tests/native_completion/productivity.sh` directly using the matching
+  physical directory from `bin/raven home`. All 32 stage logs and the
+  final status reported zero. Stages included Docs, Sheets, Drive,
+  Calendar, consumer journeys and Gmail draft, collection, digest and
+  action cases. This is a result for the scoped script. The official
+  launcher still needs a fix and its own acceptance run.
+
+The Wrike result covers generated document bytes only. The offline
+delivery helpers do not authorize a live handoff. Other inventories,
+formal checks, the full suite and release remain open.
