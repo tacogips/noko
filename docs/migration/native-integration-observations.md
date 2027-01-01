@@ -2181,3 +2181,15 @@ revisions, exits and logs under SHA-256
 The Wrike package boundary still blocks the real Inbox gate. The actual
 listing, separate Inbox negative controls, browser preparation, remaining
 formal work, native delivery, release gates and final suite remain open.
+
+## Desktop image replay preparation
+
+The join at `bb894b49a` preserves the reviewed image sources from
+`faf5119d7` byte for byte. The inventory includes 1,107 lengths and
+84,620 rows. The local record `imgt268.log` binds 45 passing synthetic
+tests with SHA-256
+`6d6c17794382b72c5c86649d8ec187868b1a65a4abbcefb7c16a819735cc80a9`.
+
+The plan, journal and 21 probes are preparation. The full entry still
+refuses. Closed schemas, corpus comparison, aliases, real build and test
+rosters, mutations, approvals and execution remain open.
