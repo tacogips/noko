@@ -104,4 +104,139 @@ refused_allocations_never_shorten_a_rendering :: proc(t: ^testing.T) {
 	// The duplicate rule holds when nothing is refused.
 	_, ok := render_definition(`{"題":{"あ":1,"あ":2}}`, true, context.temp_allocator, context.temp_allocator)
 	testing.expect(t, !ok)
+	sweep_mutation_replies(t)
+}
+
+@(private = "file")
+Mutation_Allocation :: struct {
+	bytes: rawptr,
+	size:  int,
+}
+
+@(private = "file")
+Mutation_Allocator :: struct {
+	backing:        mem.Allocator,
+	live:           [8]Mutation_Allocation,
+	last_allocated: rawptr,
+	fail_at, seen, refused, recovered, resizes, wrong: int,
+}
+
+@(private = "file")
+mutation_allocator_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	f := (^Mutation_Allocator)(data)
+	allocating := mode == .Alloc || mode == .Alloc_Non_Zeroed || mode == .Resize || mode == .Resize_Non_Zeroed
+	if allocating {
+		f.seen += 1
+		if f.seen == f.fail_at {
+			f.refused += 1
+			return nil, .Out_Of_Memory
+		}
+	}
+	if !allocating && mode != .Free {
+		if mode == .Free_All {
+			f.wrong += 1
+			return nil, .Mode_Not_Implemented
+		}
+		return f.backing.procedure(f.backing.data, mode, size, alignment, old, old_size, loc)
+	}
+	slot := -1
+	for entry, i in f.live {
+		if entry.bytes == old {
+			slot = i
+			break
+		}
+	}
+	if slot < 0 || (old != nil && f.live[slot].size != old_size) {
+		f.wrong += 1
+		return nil, .Invalid_Argument
+	}
+	out, err := f.backing.procedure(f.backing.data, mode, size, alignment, old, old_size, loc)
+	if err != nil {return nil, err}
+	f.live[slot] = {}
+	if allocating {
+		f.last_allocated = raw_data(out)
+		if old != nil && size > old_size {f.resizes += 1}
+		if f.refused != 0 {f.recovered += 1}
+		if len(out) != 0 {f.live[slot] = {raw_data(out), size}}
+	}
+	return out, nil
+}
+
+@(private = "file")
+Mutation_Reply_Case :: struct {
+	name, expected: string,
+	item: Item,
+	mode: Output,
+	updated: bool,
+}
+
+@(private = "file")
+mutation_reply_attempt :: proc(t: ^testing.T, row: Mutation_Reply_Case, wrapper: bool, fail_at: int) -> (seen, refused, recovered, resizes: int) {
+	f := Mutation_Allocator{backing = context.allocator, fail_at = fail_at}
+	a := mem.Allocator{mutation_allocator_proc, &f}
+	out: string
+	ok: bool
+	if wrapper {
+		out = format_updated(row.item, row.mode, a) if row.updated else format_deleted(row.item.meta.id, row.mode, a)
+		ok = out != ""
+	} else if row.updated {
+		out, ok = format_updated_checked(row.item, row.mode, a)
+	} else {
+		out, ok = format_deleted_checked(row.item.meta.id, row.mode, a)
+	}
+	if f.refused != 0 {
+		testing.expectf(t, !ok && out == "", "%s wrapper=%v refusal %d exposed %q", row.name, wrapper, fail_at, out)
+	} else {
+		testing.expectf(t, ok && out == row.expected, "%s wrapper=%v clean ordinal %d gave %q", row.name, wrapper, fail_at, out)
+		testing.expectf(t, rawptr(raw_data(out)) == f.last_allocated, "%s wrapper=%v did not publish the final allocation", row.name, wrapper)
+	}
+	if out != "" {release_output(out, a)}
+	testing.expectf(t, f.wrong == 0, "%s wrapper=%v ordinal %d used the wrong allocation size", row.name, wrapper, fail_at)
+	for entry in f.live {
+		if entry.bytes != nil {
+			testing.expectf(t, false, "%s wrapper=%v ordinal %d leaked %d bytes", row.name, wrapper, fail_at, entry.size)
+			_ = mem.free_with_size(entry.bytes, entry.size, f.backing)
+		}
+	}
+	return f.seen, f.refused, f.recovered, f.resizes
+}
+
+@(private = "file")
+sweep_mutation_replies :: proc(t: ^testing.T) {
+	CHUNK :: "題\"\\\n\r\t\b\f\x01日本語0123456789"
+	ESCAPED :: `題\"\\\n\r\t\b\f\u0001日本語0123456789`
+	ID_PART :: CHUNK + CHUNK + CHUNK + CHUNK
+	ESCAPED_PART :: ESCAPED + ESCAPED + ESCAPED + ESCAPED
+	ID :: ID_PART + ID_PART + ID_PART + ID_PART
+	JSON_ID :: ESCAPED_PART + ESCAPED_PART + ESCAPED_PART + ESCAPED_PART
+	DIGEST :: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	UPDATE_TAIL :: `,"digest":"` + DIGEST + `","id":"` + JSON_ID + `","revision":12345,"workflow_id":"` + JSON_ID + `"}` + "\n"
+	active := Item{meta = {id = ID, active = true, revision = 12345}, digest = DIGEST}
+	inactive := active
+	inactive.meta.active = false
+	for row in ([]Mutation_Reply_Case{
+		{"update text", ID + "\n", active, .Text, true},
+		{"update active JSON", `{"active":true` + UPDATE_TAIL, active, .Json, true},
+		{"update inactive JSON", `{"active":false` + UPDATE_TAIL, inactive, .Json, true},
+		{"delete text", ID + "\n", {meta = {id = ID}}, .Text, false},
+		{"delete JSON", `{"deleted":true,"id":"` + JSON_ID + `","workflow_id":"` + JSON_ID + `"}` + "\n", {meta = {id = ID}}, .Json, false},
+	}) {
+		for wrapper in ([]bool{false, true}) {
+			reached_clean, recovered_middle := false, false
+			for fail_at in 1 ..= 4096 {
+				seen, refused, recovered, resizes := mutation_reply_attempt(t, row, wrapper, fail_at)
+				if refused == 0 {
+					reached_clean = true
+					testing.expectf(t, seen == fail_at - 1 && seen >= 2, "%s wrapper=%v omitted builder or clone allocations", row.name, wrapper)
+					if row.mode == .Json {
+						testing.expectf(t, resizes >= 2 && recovered_middle, "%s wrapper=%v did not exercise growth and recovery after a middle refusal", row.name, wrapper)
+					}
+					break
+				}
+				testing.expect_value(t, refused, 1)
+				if fail_at > 1 && recovered > 0 {recovered_middle = true}
+			}
+			testing.expectf(t, reached_clean, "%s wrapper=%v never reached a clean run", row.name, wrapper)
+		}
+	}
 }
