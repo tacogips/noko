@@ -114,7 +114,7 @@ run("deps-store", ["python", "-B", DEPS, "odin/eventstore", "--require", "odin/e
 run("deps-host", ["python", "-B", DEPS, "odin/cmd/noko", "--require", "odin/eventstore", "--require", "odin/occurrence", "--require", "odin/operator"])
 for source in sorted(STORE.glob("*.odin")):
     for lib in re.findall(r'foreign import\s+\w+\s+"([^"]+)"', source.read_text()):
-        require(lib == "system:c" or lib.endswith("vendor/hako/.raven/libhako_sqlite.a"), f"{source.name} links {lib}")
+        require(lib == "system:c" or lib.endswith("vendor/hako/lib/libhako_sqlite.a"), f"{source.name} links {lib}")
         require("sqlite" not in lib or lib.endswith("libhako_sqlite.a"), f"{source.name} links a system SQLite")
 
 # 2. Public import probes. Private names must be refused, public names accepted.

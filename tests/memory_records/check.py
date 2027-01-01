@@ -23,7 +23,7 @@ PKG = ROOT / "odin/memoryrecords"
 STORE = PKG / "store"
 CLI = ROOT / "odin/memoryrecordcli"
 TESTS = ROOT / "tests/memory_records"
-ARCHIVE = ROOT / "vendor/hako/.raven/libhako_sqlite.a"
+ARCHIVE = ROOT / "vendor/hako/lib/libhako_sqlite.a"
 UNIT_COUNTS = {"records": (PKG, 11), "cli": (CLI, 7)}
 WITNESSES = ["success_run", "owner_run", "link_run", "missing_run", "keep_files_run", "clear_files_run",
              "high_water_run", "tie_run", "filtered_budget_run", "rows_budget_run", "early_stop_run", "rollback_run"]

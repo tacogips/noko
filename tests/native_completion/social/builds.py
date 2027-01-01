@@ -16,7 +16,7 @@ import tempfile
 # Scratch trees are excluded except the two prepared native dependencies.
 TREES = ("odin", "tests", "vendor", "platform", "packaging", "docs", "src",
          "examples", "scripts", "proofs", "specs", "replay", "counter", "lean-odin")
-PREPARED = ("vendor/hako/.raven/libhako_sqlite.a", "vendor/odin-http-client/.raven/tls")
+PREPARED = ("vendor/hako/lib/libhako_sqlite.a", "vendor/odin-http-client/.raven/tls")
 SKIP = {".git", ".raven", ".riela", ".lake", "__pycache__", ".DS_Store"}
 
 

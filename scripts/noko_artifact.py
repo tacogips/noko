@@ -58,7 +58,7 @@ REJECTED = 3
 SOURCE_TREES = ("odin", "vendor")
 SKIPPED_DIRECTORIES = {".git", ".lake", ".raven", "__pycache__"}
 INPUT_SUFFIXES = {".odin", ".a", ".o", ".dylib", ".c", ".h", ".s", ".asm", ".lock"}
-PREPARED_TREES = ("vendor/hako/.raven", "vendor/odin-http-client/.raven/tls")
+PREPARED_TREES = ("vendor/hako/lib", "vendor/odin-http-client/.raven/tls")
 ENVIRONMENT_PREFIXES = ("ODIN_", "DYLD_", "LD_", "MACOSX_", "SDK")
 ENVIRONMENT_NAMES = {
     "DEVELOPER_DIR", "LIBRARY_PATH", "CPATH", "C_INCLUDE_PATH", "CC", "CFLAGS",

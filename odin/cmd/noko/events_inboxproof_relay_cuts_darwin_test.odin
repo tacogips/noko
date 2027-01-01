@@ -18,7 +18,7 @@ when NOKO_INBOXPROOF {
 	@(private = "file", thread_local)
 	relay_proof_active_cut: ^Relay_Proof_Cut
 
-	foreign import relay_cut_sql "../../../vendor/hako/.raven/libhako_sqlite.a"
+	foreign import relay_cut_sql "../../../vendor/hako/lib/libhako_sqlite.a"
 	foreign relay_cut_sql {
 		@(private = "file", link_name = "sqlite3_auto_extension")
 		relay_cut_register :: proc "c" (entry: proc "c" (rawptr, ^cstring, rawptr) -> i32) -> i32 ---

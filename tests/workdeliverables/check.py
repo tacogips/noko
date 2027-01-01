@@ -16,7 +16,7 @@ import check_modes  # noqa: E402
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin/workdeliverables"
 TESTS = ROOT / "tests/workdeliverables"
-HAKO = ROOT / "vendor/hako/.raven/libhako_sqlite.a"
+HAKO = ROOT / "vendor/hako/lib/libhako_sqlite.a"
 
 
 def main():

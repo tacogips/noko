@@ -6,7 +6,7 @@ package memorystore
 // statement is prepared with bound values and finalized on every exit.
 // Nothing here is visible outside the package.
 
-foreign import sqlite "../../../vendor/hako/.raven/libhako_sqlite.a"
+foreign import sqlite "../../../vendor/hako/lib/libhako_sqlite.a"
 
 @(private)
 foreign sqlite {

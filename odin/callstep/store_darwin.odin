@@ -10,7 +10,7 @@ import "core:mem"
 import "core:sys/posix"
 import "decide"
 
-foreign import sqlite "../../vendor/hako/.raven/libhako_sqlite.a"
+foreign import sqlite "../../vendor/hako/lib/libhako_sqlite.a"
 foreign sqlite {
 	@(private)
 	sqlite3_open_v2 :: proc "c" (name: cstring, db: ^rawptr, flags: i32, vfs: cstring) -> i32 ---

@@ -123,7 +123,7 @@ def layout_copy(tree):
         for item in sorted((ROOT / "odin" / package).glob("*.odin")):
             if package == "catalog" or not item.name.endswith("_test.odin"):
                 shutil.copyfile(item, tree / "odin" / package / item.name)
-    library = Path("vendor/hako/.raven/libhako_sqlite.a")
+    library = Path("vendor/hako/lib/libhako_sqlite.a")
     (tree / library).parent.mkdir(parents=True)
     shutil.copyfile(ROOT / library, tree / library)
 

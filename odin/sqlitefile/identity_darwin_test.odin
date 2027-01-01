@@ -7,7 +7,7 @@ import "core:strings"
 import "core:sys/posix"
 import "core:testing"
 
-foreign import test_sqlite "../../vendor/hako/.raven/libhako_sqlite.a"
+foreign import test_sqlite "../../vendor/hako/lib/libhako_sqlite.a"
 
 @(private = "file")
 foreign test_sqlite {

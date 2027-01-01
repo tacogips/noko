@@ -41,7 +41,7 @@ STAGE_ROWS = (
 SOURCE_FILES = {
     "VERSION": b"2.4.7-rc.3+offline\n",
     "vendor/emaki/input": b"emaki fixture",
-    "vendor/hako/.raven/libhako_sqlite.a": b"sqlite archive fixture",
+    "vendor/hako/lib/libhako_sqlite.a": b"sqlite archive fixture",
     "vendor/odin-http-client/.raven/tls/input": b"TLS fixture",
     "vendor/soko/input": b"soko fixture",
 }
@@ -96,7 +96,7 @@ def fixture_snapshot(files):
 
 
 def fixture_components():
-    archive = SOURCE_FILES["vendor/hako/.raven/libhako_sqlite.a"]
+    archive = SOURCE_FILES["vendor/hako/lib/libhako_sqlite.a"]
     return (
         (b"emaki", fixture_snapshot({"input": SOURCE_FILES["vendor/emaki/input"]})),
         (b"hako-sqlite", digest(struct.pack(">Q", len(archive)) + archive)),
@@ -587,6 +587,17 @@ class OfflineSourceReaderTests(OfflineSourceFixture):
         write(self.build / "build.record", data, 0o600)
         with self.assertRaisesRegex(reader.ReaderError, "release build mode"):
             self.observe(build_pin=wire_pin(BUILD_ID, data))
+
+    def test_export_refuses_retired_hako_archive(self):
+        archive = "vendor/hako/lib/libhako_sqlite.a"
+        retired = "vendor/hako/.raven/libhako_sqlite.a"
+        (self.source / archive).parent.rename((self.source / retired).parent)
+        files = dict(SOURCE_FILES)
+        files[retired] = files.pop(archive)
+        review = replace(self.review, source_digest=fixture_snapshot(files))
+        with self.assertRaises(FileNotFoundError) as refused:
+            self.observe(review=review)
+        self.assertEqual(refused.exception.filename, b"lib")
 
     def test_resealed_stage_cannot_substitute_another_build_role(self):
         cli = self.app / "Contents/MacOS/noko"

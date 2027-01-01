@@ -222,9 +222,9 @@ def fixture_case(driver, env, parent, release, icon, observer):
     source, toolchain, workspace = (private / name for name in ("source tree", "toolchain tree", "build workspace"))
     for directory in (source, toolchain, workspace):
         directory.mkdir(mode=0o700, parents=True)
-    for directory in ("vendor/emaki", "vendor/hako/.raven", "vendor/odin-http-client/.raven/tls", "vendor/soko"):
+    for directory in ("vendor/emaki", "vendor/hako/lib", "vendor/odin-http-client/.raven/tls", "vendor/soko"):
         (source / directory).mkdir(mode=0o700, parents=True)
-    (source / "vendor/hako/.raven/libhako_sqlite.a").write_bytes(b"fixture")
+    (source / "vendor/hako/lib/libhako_sqlite.a").write_bytes(b"fixture")
     (source / "VERSION").write_text(VERSION + "\n", encoding="ascii")
     for directory in ("base", "core", "sdk", "bin"):
         (toolchain / directory).mkdir(mode=0o700)

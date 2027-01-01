@@ -5,7 +5,7 @@ package catalog
 // The archive is Hako's pinned SQLite amalgamation (superseding D39's system
 // libsqlite3 link, see impl-plans/noko-consolidated/design.md). It is produced
 // by the locked mise task build:hako-sqlite before any linking task.
-foreign import sqlite "../../vendor/hako/.raven/libhako_sqlite.a"
+foreign import sqlite "../../vendor/hako/lib/libhako_sqlite.a"
 foreign sqlite {
  sqlite3_commit_hook :: proc "c" (db: rawptr, callback: proc "c" (rawptr) -> i32, arg: rawptr) -> rawptr ---
  sqlite3_progress_handler :: proc "c" (db: rawptr, count: i32, callback: proc "c" (rawptr) -> i32, arg: rawptr) ---

@@ -144,13 +144,13 @@ check_delivery_recovery :: proc(t: ^testing.T, at_stage: bool) {
 	if !testing.expect_value(t, made, nil) do return
 	defer delete(root)
 	defer testing.expect_value(t, os.remove_all(root), nil)
-	for relative in ([?]string{"workspace", "metadata", "source/vendor/emaki", "source/vendor/hako/.raven",
+	for relative in ([?]string{"workspace", "metadata", "source/vendor/emaki", "source/vendor/hako/lib",
 	                           "source/vendor/odin-http-client/.raven/tls", "source/vendor/soko",
 	                           "toolchain/base", "toolchain/core", "toolchain/sdk", "toolchain/bin"}) {
 		if !testing.expect_value(t, os.make_directory_all(fmt.tprintf("%s/%s", root, relative), os.perm(0o700)), nil) do return
 	}
 	if !testing.expect_value(t, os.write_entire_file(fmt.tprintf("%s/source/VERSION", root), "1.2.3\n"), nil) ||
-	   !testing.expect_value(t, os.write_entire_file(fmt.tprintf("%s/source/vendor/hako/.raven/libhako_sqlite.a", root), "fixture"), nil) {return}
+	   !testing.expect_value(t, os.write_entire_file(fmt.tprintf("%s/source/vendor/hako/lib/libhako_sqlite.a", root), "fixture"), nil) {return}
 	compiler := fmt.tprintf("%s/toolchain/odin", root)
 	image := CUSTODY_MACHO
 	image_bytes := mem.slice_to_bytes(image[:])

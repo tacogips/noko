@@ -51,7 +51,7 @@ package test
 import tcp "core:net"
 import "base:runtime"
 foreign import frameworks {"system:AppKit.framework", "system:c"}
-foreign import archive "../../../vendor/hako/.raven/libhako_sqlite.a"
+foreign import archive "../../../vendor/hako/lib/libhako_sqlite.a"
 text :: `import "wrong/raw"`
 escaped :: "import \\"wrong/interpreted\\""
 asset :: #load("assets/hello world.txt", string)
@@ -61,7 +61,7 @@ asset :: #load("assets/hello world.txt", string)
             ("package", "base:runtime"),
             ("foreign", "system:AppKit.framework"),
             ("foreign", "system:c"),
-            ("foreign", "../../../vendor/hako/.raven/libhako_sqlite.a"),
+            ("foreign", "../../../vendor/hako/lib/libhako_sqlite.a"),
             ("file", "assets/hello world.txt"),
         ])
         with self.assertRaisesRegex(export.ExportError, "literal"):

@@ -286,13 +286,21 @@ def tampering(scratch):
     def moved_pin(fixture, state):
         fixture.pins = "moved pins"
 
-    tls_tree, sqlite_tree = "vendor/odin-http-client/.raven/tls", "vendor/hako/.raven"
+    def changed_sqlite_stamp(fixture, state):
+        (fixture.root / sqlite_tree / "sqlite-build.json").write_text('{"stamp": "changed"}')
+
+    tls_tree, sqlite_tree = "vendor/odin-http-client/.raven/tls", "vendor/hako/lib"
     require({tls_tree, sqlite_tree} <= set(artifact.PREPARED_TREES), "a prepared tree is not fingerprinted")
     for name, damage in (("master", rewrite_master), ("hardlink", link_master),
                          ("symlink", swapped_master), ("source", same_size_source),
                          ("embedded", embedded_data), ("tls", prepared(tls_tree, "patched.odin")),
-                         ("sqlite", prepared(sqlite_tree, "libhako_sqlite.a")), ("pin", moved_pin)):
+                         ("sqlite", prepared(sqlite_tree, "libhako_sqlite.a")),
+                         ("sqlite-stamp", changed_sqlite_stamp), ("pin", moved_pin)):
         fixture = Fixture(scratch, f"tamper-{name}")
+        if name == "sqlite-stamp":
+            folder = fixture.root / sqlite_tree
+            folder.mkdir(parents=True)
+            (folder / "sqlite-build.json").write_text('{"stamp": "initial"}')
         with fixture.session() as (state, environment, errors):
             require(fixture.acquire(environment, fixture.base / "first") == 0, "producer")
             damage(fixture, state)
@@ -301,6 +309,20 @@ def tampering(scratch):
             require(not output.exists(), f"{name} delivered")
             require(fixture.calls().count("build") == 1, f"{name} rebuilt as a hit")
         require(not errors and not state.exists(), f"{name} residue")
+
+
+def retired_hako_fingerprint(scratch):
+    fixture = Fixture(scratch, "retired-hako")
+    current = fixture.root / "vendor/hako/lib/libhako_sqlite.a"
+    retired = fixture.root / "vendor/hako/.raven/libhako_sqlite.a"
+    for archive in (current, retired):
+        archive.parent.mkdir(parents=True)
+        archive.write_bytes(b"initial archive")
+    original = artifact.tree_identity(fixture.root)
+    retired.write_bytes(b"changed archive")
+    require(artifact.tree_identity(fixture.root) == original, "retired Hako archive affected identity")
+    current.write_bytes(b"changed archive")
+    require(artifact.tree_identity(fixture.root) != original, "prepared Hako archive did not affect identity")
 
 
 def failures(scratch):
@@ -446,7 +468,7 @@ def unreadable_inputs(scratch):
     """A tree that cannot be listed completely has no identity."""
     for late in (False, True):
         fixture = Fixture(scratch, f"unreadable-{late}")
-        prepared = fixture.root / "vendor" / "hako" / ".raven"
+        prepared = fixture.root / "vendor" / "hako" / "lib"
         prepared.mkdir(parents=True)
         library = prepared / "libhako_sqlite.a"
         library.write_text("first")
@@ -483,7 +505,7 @@ def unreadable_inputs(scratch):
         said = raises(artifact.Rejected, lambda: artifact.tree_identity(fixture.root), "an ancestor cycle")
         require("cycle" in said, f"cycle reported as {said}")
         loop.unlink()
-    placed = fixture.root / "vendor" / "hako" / ".raven"
+    placed = fixture.root / "vendor" / "hako" / "lib"
     placed.parent.mkdir(parents=True)
     placed.symlink_to(fixture.base / "nowhere")
     raises(artifact.Rejected, lambda: artifact.tree_identity(fixture.root), "a dangling placed tree")
@@ -2015,7 +2037,7 @@ def main():
     saved = {name: os.environ.pop(name) for name in SESSION_VARIABLES if name in os.environ}
     with tempfile.TemporaryDirectory(dir=build_dir(ROOT), prefix="run.") as temporary:
         scratch = Path(temporary).resolve()
-        for case in (reuse_and_isolation, unsupported_recipes, forged_sessions, tampering, loaded_data,
+        for case in (reuse_and_isolation, unsupported_recipes, forged_sessions, tampering, retired_hako_fingerprint, loaded_data,
                      independent_owners, failures, standalone, owner_status, cleanup_failure, child_lifetime,
                      acquisition_failures, exact_compiler_argv, missing_product, traversing_session, producer_close_decides, toolchain_binding, gitlink_binding,
                      routed_commands, release_dispatch, relocated_root, unreadable_inputs, unconfirmed_delivery,

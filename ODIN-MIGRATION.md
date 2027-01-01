@@ -381,7 +381,7 @@ cannot drift. Listing a verb grants nothing.
 SQLite: the D39 catalog design proposed the macOS system `libsqlite3`. In the
 assembled product the Hako submodule already pins a SQLite amalgamation for
 retrieval, so the catalog's private C interface now links
-`vendor/hako/.raven/libhako_sqlite.a`, built by the locked, warm-cache-safe
+`vendor/hako/lib/libhako_sqlite.a`, built by the locked, warm-cache-safe
 `mise run build:hako-sqlite`. This supersedes only the link choice (the
 frozen design files are unchanged); handles, flags, journal, locking and
 ownership are as before. Every noko build and test task orders that build

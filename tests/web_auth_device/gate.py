@@ -38,7 +38,7 @@ MUTANTS = {
     "inclusive_expiry": ("return now < expires_at", "return now <= expires_at", "expiry", 3),
 }
 PRIVATE = ("observe", "begin", "new_token", "device_open")
-HAKO = "../../../vendor/hako/.raven/libhako_sqlite.a"
+HAKO = "../../../vendor/hako/lib/libhako_sqlite.a"
 
 
 def main():

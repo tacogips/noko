@@ -442,7 +442,7 @@ class LaunchFixture(unittest.TestCase):
         self.sdk.mkdir(parents=True)
         for name in ("SDKSettings.json", "SDKSettings.plist"):
             (self.sdk / name).touch()
-        archive = self.root / "vendor/hako/.raven/libhako_sqlite.a"
+        archive = self.root / "vendor/hako/lib/libhako_sqlite.a"
         archive.parent.mkdir(parents=True)
         archive.write_bytes(b"!<arch>\n")
         tls = self.root / "vendor/odin-http-client/.raven/tls"
@@ -1088,12 +1088,24 @@ class LaunchFixture(unittest.TestCase):
 
     def test_rehearsal_refuses_missing_prepared_hako_or_tls(self):
         digest, _ = self.pin()
-        for path in (self.root / "vendor/hako/.raven/libhako_sqlite.a",
+        for path in (self.root / "vendor/hako/lib/libhako_sqlite.a",
                      self.root / "vendor/odin-http-client/.raven/tls/fixture.odin"):
             raw = path.read_bytes()
             path.unlink()
             self.assertNotEqual(self.invoke("rehearsal", **{SELECTOR: digest}).returncode, 0)
             path.write_bytes(raw)
+        self.assertFalse(self.records("build"))
+        self.assertFalse(self.records("export"))
+
+    def test_rehearsal_refuses_retired_hako_archive(self):
+        digest, _ = self.pin()
+        archive = self.root / "vendor/hako/lib/libhako_sqlite.a"
+        retired = self.root / "vendor/hako/.raven/libhako_sqlite.a"
+        retired.parent.mkdir()
+        archive.rename(retired)
+        result = self.invoke("rehearsal", **{SELECTOR: digest})
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn(os.fsencode(archive), result.stdout)
         self.assertFalse(self.records("build"))
         self.assertFalse(self.records("export"))
 

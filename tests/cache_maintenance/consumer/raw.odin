@@ -9,7 +9,7 @@ import "core:os"
 import "core:strings"
 import cache "../../../odin/cache"
 
-foreign import sqlite "../../../vendor/hako/.raven/libhako_sqlite.a"
+foreign import sqlite "../../../vendor/hako/lib/libhako_sqlite.a"
 
 foreign sqlite {
 	sqlite3_sourceid :: proc "c" () -> cstring ---

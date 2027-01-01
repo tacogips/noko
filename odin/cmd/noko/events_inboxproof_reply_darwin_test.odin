@@ -14,7 +14,7 @@ import rh "../../runhost"
 import sc "../../sessioncli"
 import tr "../../taskreconcile"
 
-foreign import inboxproof_sql "../../../vendor/hako/.raven/libhako_sqlite.a"
+foreign import inboxproof_sql "../../../vendor/hako/lib/libhako_sqlite.a"
 foreign inboxproof_sql {
 	@(private, link_name = "sqlite3_open_v2")
 	inboxproof_sql_open :: proc "c" (path: cstring, db: ^rawptr, flags: i32, vfs: cstring) -> i32 ---

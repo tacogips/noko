@@ -249,7 +249,7 @@ TOOLCHAIN_SHA256. No new approval field, self-selection or reuse across HEADs.
    the independent component measurements directly at the measurement
    sites, before BuildInputs or record comparison. Use native snapshots
    of vendor/emaki, vendor/odin-http-client/.raven/tls and vendor/soko.
-   For vendor/hako/.raven/libhako_sqlite.a use SHA-256 of big-endian u64
+   For vendor/hako/lib/libhako_sqlite.a use SHA-256 of big-endian u64
    size followed by exact bytes. Order emaki, hako-sqlite, http-tls, soko.
    Preserve all snapshot, size, deadline and frame checks. These are input
    observations bound by the approved whole-tree snapshots. If separate

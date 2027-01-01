@@ -1,7 +1,7 @@
 """Assert a built executable embeds Hako's pinned SQLite and no system library.
 
 Every binary that links the catalog must carry the one SQLite implementation
-from vendor/hako/.raven/libhako_sqlite.a: the pinned source ID is present in
+from vendor/hako/lib/libhako_sqlite.a: the pinned source ID is present in
 its bytes, sqlite3_open is defined in it, no SQLite symbol is left unresolved
 and otool lists no SQLite dynamic library. Nothing here runs the binary.
 """
@@ -11,7 +11,7 @@ import subprocess
 
 
 def pinned_source_id(root):
-    header = (Path(root) / 'vendor/hako/.raven/amalgamation/sqlite3.h').read_text()
+    header = (Path(root) / 'vendor/hako/lib/amalgamation/sqlite3.h').read_text()
     match = re.search(r'#define\s+SQLITE_SOURCE_ID\s+"([^"]+)"', header)
     assert match, 'pinned amalgamation header has no SQLITE_SOURCE_ID'
     return match.group(1).encode()

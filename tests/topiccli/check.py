@@ -55,7 +55,7 @@ def main():
         sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
     scratch_root = os.path.realpath(scratch_root)
     raven = ROOT / ".raven/raven"
-    archive = ROOT / "vendor/hako/.raven/libhako_sqlite.a"
+    archive = ROOT / "vendor/hako/lib/libhako_sqlite.a"
     for prerequisite in (raven, archive):
         if not prerequisite.exists():
             sys.exit(f"missing prerequisite {prerequisite.relative_to(ROOT)}, run its mise task first")

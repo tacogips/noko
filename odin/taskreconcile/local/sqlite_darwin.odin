@@ -6,7 +6,7 @@ import "core:slice"
 import "core:strings"
 import "core:sys/posix"
 
-foreign import reconcile_sqlite "../../../vendor/hako/.raven/libhako_sqlite.a"
+foreign import reconcile_sqlite "../../../vendor/hako/lib/libhako_sqlite.a"
 foreign reconcile_sqlite {
 	@(private)
 	sqlite3_open_v2 :: proc "c" (name: cstring, db: ^rawptr, flags: i32, vfs: cstring) -> i32 ---

@@ -228,7 +228,7 @@ when NOKO_INBOXPROOF {
 		return true, inboxproof_sql_step(stmt) == 101
 	}
 
-	foreign import relay_proof_sql "../../../vendor/hako/.raven/libhako_sqlite.a"
+	foreign import relay_proof_sql "../../../vendor/hako/lib/libhako_sqlite.a"
 	foreign relay_proof_sql {
 		@(private = "file", link_name = "sqlite3_column_text")
 		relay_proof_sql_text :: proc "c" (stmt: rawptr, index: i32) -> rawptr ---

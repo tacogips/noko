@@ -60,7 +60,7 @@ def main():
     require(os.environ.get("RAVEN_RUN_DIR"), "run through .raven/raven builds run")
     scratch = Path(os.environ["RAVEN_RUN_DIR"]).resolve()
     raven = ROOT / ".raven/raven"
-    archive = ROOT / "vendor/hako/.raven/libhako_sqlite.a"
+    archive = ROOT / "vendor/hako/lib/libhako_sqlite.a"
     for prerequisite in (raven, archive):
         require(prerequisite.exists(), f"missing prerequisite {prerequisite}")
     evidence = Path(tempfile.mkdtemp(prefix="meshlocal-check.", dir=ROOT / ".raven"))
@@ -153,8 +153,8 @@ def main():
         for source in (ROOT / relative).glob("*.odin"):
             if not source.name.endswith("_test.odin"):
                 shutil.copyfile(source, stage / relative / source.name)
-    (stage / "vendor/hako/.raven").mkdir(parents=True)
-    shutil.copyfile(archive, stage / "vendor/hako/.raven/libhako_sqlite.a")
+    (stage / "vendor/hako/lib").mkdir(parents=True)
+    shutil.copyfile(archive, stage / "vendor/hako/lib/libhako_sqlite.a")
     baseline = replay("stage-baseline", stage / "tests/meshlocal/replay", check_modes.plain())
     run("stage-baseline", [baseline, *traces])
     for name, (source, old, new, witness) in MUTANTS.items():

@@ -17,7 +17,7 @@ import "core:strings"
 import "core:sys/posix"
 import "core:testing"
 
-foreign import gcrm_test_sqlite "../../../vendor/hako/.raven/libhako_sqlite.a"
+foreign import gcrm_test_sqlite "../../../vendor/hako/lib/libhako_sqlite.a"
 foreign gcrm_test_sqlite {
 	@(private = "file")
 	sqlite3_exec :: proc "c" (db: rawptr, sql: cstring, callback, arg: rawptr, error: ^cstring) -> i32 ---

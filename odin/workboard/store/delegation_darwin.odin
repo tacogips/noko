@@ -24,7 +24,7 @@ foreign proposal_libc {
 }
 
 // Hako's pinned archive, built by the locked mise task build:hako-sqlite.
-foreign import proposal_sqlite "../../../vendor/hako/.raven/libhako_sqlite.a"
+foreign import proposal_sqlite "../../../vendor/hako/lib/libhako_sqlite.a"
 
 @(default_calling_convention = "c")
 foreign proposal_sqlite {

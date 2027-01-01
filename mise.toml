@@ -1051,7 +1051,7 @@ python -B tests/localconfig/admission_check.py "$work/admission" "$work/noko-non
 '''
 
 [tasks."build:hako-sqlite"]
-description = "Build Hako's pinned SQLite amalgamation and archive under its .raven"
+description = "Build Hako's pinned SQLite amalgamation and archive in its ignored lib/"
 depends = ["builds:prepare"]
 run = "python -B vendor/hako/scripts/sqlite.py"
 

@@ -22,7 +22,7 @@ PKG = ROOT / "odin/workdeliverables"
 BOARD = ROOT / "odin/workboard"
 MODEL = PKG / "deliverables.qnt"
 REPLAY = ROOT / "tests/workdeliverables/model"
-HAKO = ROOT / "vendor/hako/.raven/libhako_sqlite.a"
+HAKO = ROOT / "vendor/hako/lib/libhako_sqlite.a"
 SEEDS = 30
 STEPS = 40
 MUTANT_SEEDS = 12
@@ -208,8 +208,8 @@ def main():
                             ignore=shutil.ignore_patterns("proofs", "replay"))
         shutil.copytree(REPLAY, tree / "tests/workdeliverables/model", ignore=shutil.ignore_patterns("*.py"))
         shutil.copytree(ROOT / "vendor/raven/quint-odin", tree / "vendor/raven/quint-odin")
-        (tree / "vendor/hako/.raven").mkdir(parents=True)
-        shutil.copy2(HAKO, tree / "vendor/hako/.raven/libhako_sqlite.a")
+        (tree / "vendor/hako/lib").mkdir(parents=True)
+        shutil.copy2(HAKO, tree / "vendor/hako/lib/libhako_sqlite.a")
         target = tree / "odin/workdeliverables" / filename
         target.write_text(replace_nth(target.read_text(), old, nth, new, total, "mutant " + name))
         binary = tree / "replay"

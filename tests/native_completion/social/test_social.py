@@ -511,7 +511,7 @@ class LauncherControls(unittest.TestCase):
         for entry in MATRIX["cases"].values():
             if "source" in entry:
                 (self.root / entry["source"]).mkdir(parents=True, exist_ok=True)
-        self.put("vendor/hako/.raven/libhako_sqlite.a", "synthetic SQLite")
+        self.put("vendor/hako/lib/libhako_sqlite.a", "synthetic SQLite")
         self.put("vendor/odin-http-client/.raven/tls/http.odin", "synthetic TLS")
         (self.root / "toolchain/core").mkdir(parents=True)
         self.put("pinned tools/odin", self.fake_odin(), executable=True)
@@ -824,6 +824,17 @@ for row in {x_decoder_tls.ROWS[:-1]!r}:
                 self.assertEqual(coverage.rows(evidence / "dispatch.tsv"), [])
                 self.assertEqual(self.records(), [])
                 shutil.rmtree(self.evidence)
+
+    def test_snapshot_refuses_retired_hako_archive_before_compile(self):
+        archive = self.root / "vendor/hako/lib/libhako_sqlite.a"
+        retired = self.root / "vendor/hako/.raven/libhako_sqlite.a"
+        retired.parent.mkdir()
+        archive.rename(retired)
+        result = self.launch("googlemarketing-probe")
+        self.check_exit(result, 1)
+        self.assertIn("Social build plan:", result.stderr)
+        self.assertIn("vendor/hako/lib/libhako_sqlite.a", result.stderr)
+        self.assertEqual(self.records(), [])
 
     def test_release_rejects_shell_mode_matrix_drift_before_dispatch(self):
         # Change the copied shell helper while coverage uses the Python helper.

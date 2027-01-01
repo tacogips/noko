@@ -9,7 +9,7 @@ import wd "../../webdevice"
 
 // Observe counts only in the temporary stores owned by the mounted test. Use
 // the same pinned SQLite as the server and never read challenge/session bytes.
-foreign import fixture_sqlite "../../../vendor/hako/.raven/libhako_sqlite.a"
+foreign import fixture_sqlite "../../../vendor/hako/lib/libhako_sqlite.a"
 
 @(private)
 foreign fixture_sqlite {

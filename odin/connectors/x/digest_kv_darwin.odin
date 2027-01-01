@@ -3,7 +3,7 @@ package x
 import "core:mem"
 import "core:strings"
 
-foreign import digest_sqlite "../../../vendor/hako/.raven/libhako_sqlite.a"
+foreign import digest_sqlite "../../../vendor/hako/lib/libhako_sqlite.a"
 
 foreign digest_sqlite {
 	@(private, link_name = "sqlite3_open_v2")

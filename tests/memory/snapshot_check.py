@@ -31,7 +31,7 @@ PKG = ROOT / "odin/memory"
 STORE = PKG / "store"
 CLI = ROOT / "odin/memorycli"
 TESTS = ROOT / "tests/memory"
-ARCHIVE = ROOT / "vendor/hako/.raven/libhako_sqlite.a"
+ARCHIVE = ROOT / "vendor/hako/lib/libhako_sqlite.a"
 CONTROLS = {
     # mutant: unit test that must fail
     "stale_epoch_accept": "stale_restore_conflicts",

@@ -117,7 +117,7 @@ for source in sorted(PKG.glob("*.odin")):
 # No system SQLite and no other library than libc and the pinned archive.
 for source in sorted(PKG.glob("*.odin")):
     for lib in re.findall(r'foreign import\s+\w+\s+"([^"]+)"', source.read_text()):
-        require(lib == "system:c" or lib.endswith("vendor/hako/.raven/libhako_sqlite.a"), f"{source.name} links {lib}")
+        require(lib == "system:c" or lib.endswith("vendor/hako/lib/libhako_sqlite.a"), f"{source.name} links {lib}")
         require("sqlite" not in lib or lib.endswith("libhako_sqlite.a"), f"{source.name} links a system SQLite")
 
 # 2. Public import probes. Private names must be refused, public names accepted.

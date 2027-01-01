@@ -21,7 +21,7 @@ fail_after :: proc(writes: int) {
 	when store.FAULTS {store.fail_after_writes = writes}
 }
 
-foreign import sqlite "../../../vendor/hako/.raven/libhako_sqlite.a"
+foreign import sqlite "../../../vendor/hako/lib/libhako_sqlite.a"
 
 @(private)
 foreign sqlite {

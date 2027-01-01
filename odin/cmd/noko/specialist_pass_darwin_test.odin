@@ -725,7 +725,7 @@ specialist_matrix_does_nothing_after_a_fatal_job :: proc(t: ^testing.T) {
 	failed_diagnostic_cut(t, true)
 }
 
-foreign import pass_sqlite "../../../vendor/hako/.raven/libhako_sqlite.a"
+foreign import pass_sqlite "../../../vendor/hako/lib/libhako_sqlite.a"
 foreign pass_sqlite {
 	@(private = "file", link_name = "sqlite3_prepare_v2")
 	pass_sql_prepare :: proc "c" (db: rawptr, sql: cstring, count: i32, stmt: ^rawptr, tail: ^cstring) -> i32 ---

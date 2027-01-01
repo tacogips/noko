@@ -9,7 +9,7 @@ import "core:testing"
 import tc "../taskcommand"
 import trl "../taskreconcile/local"
 
-foreign import fixture_sqlite "../../vendor/hako/.raven/libhako_sqlite.a"
+foreign import fixture_sqlite "../../vendor/hako/lib/libhako_sqlite.a"
 foreign fixture_sqlite {
 	@(link_name = "sqlite3_open_v2", private)
 	fixture_open_sqlite :: proc "c" (path: cstring, handle: ^rawptr, flags: i32, vfs: cstring) -> i32 ---

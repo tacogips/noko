@@ -326,7 +326,7 @@ INBOUND_VALIDATION := [?]cstring{
 		WHERE p.owner IS NOT 'local:owner' OR p.settled IS NOT (a.result<>'uncertain') OR a.generation<>'1' OR NOT json_valid(a.input) OR NOT json_valid(a.output)`,
 }
 
-foreign import inbound_sqlite "../../vendor/hako/.raven/libhako_sqlite.a"
+foreign import inbound_sqlite "../../vendor/hako/lib/libhako_sqlite.a"
 foreign inbound_sqlite {
 	@(private)
 	sqlite3_errcode :: proc "c" (db: rawptr) -> i32 ---

@@ -277,7 +277,7 @@ def build_closure(output):
                    "events_inboxproof_relay_replay_darwin_test.odin", "events_relay_darwin.odin"):
         require((ODIN_ROOT / source).resolve() in resolved,
                 f"missing required compiler input: {source}")
-    paths.add(ROOT / "vendor/hako/.raven/libhako_sqlite.a")
+    paths.add(ROOT / "vendor/hako/lib/libhako_sqlite.a")
     return [dispatch._resolved(path) for path in sorted(paths)]
 
 

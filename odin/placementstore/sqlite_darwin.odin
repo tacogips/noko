@@ -5,7 +5,7 @@ package placementstore
 // build:hako-sqlite, the same one odin/catalog links. Handles never leave the
 // package. A statement is always finalized by its caller on every exit.
 
-foreign import sqlite "../../vendor/hako/.raven/libhako_sqlite.a"
+foreign import sqlite "../../vendor/hako/lib/libhako_sqlite.a"
 foreign sqlite {
 	sqlite3_open_v2 :: proc "c" (name: cstring, db: ^rawptr, flags: i32, vfs: cstring) -> i32 ---
 	sqlite3_close :: proc "c" (db: rawptr) -> i32 ---

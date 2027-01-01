@@ -12,7 +12,7 @@ import ds "../../../odin/doctorstorage"
 import sc"../../../odin/storagecompact"
 import local "../../../odin/storagecompact/local"
 
-foreign import sqlite "../../../vendor/hako/.raven/libhako_sqlite.a"
+foreign import sqlite "../../../vendor/hako/lib/libhako_sqlite.a"
 
 @(private = "file")
 foreign sqlite {

@@ -8,7 +8,7 @@ import tc "../../../../odin/taskcommand"
 import tr "../../../../odin/taskreconcile"
 import local "../../../../odin/taskreconcile/local"
 
-foreign import sqlite "../../../../vendor/hako/.raven/libhako_sqlite.a"
+foreign import sqlite "../../../../vendor/hako/lib/libhako_sqlite.a"
 
 @(private = "file")
 foreign sqlite {
