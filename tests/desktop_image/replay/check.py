@@ -21,6 +21,7 @@ from derive_inventory import HEX, PINS, canonical, decode, digest, model_runs, o
 from held import Archive, Mark, custody, directory, identity, read, recheck, sync_directory
 import probes
 import alias_capture
+import link_capture
 from corpus_compare import _rows
 from review_index import load_index
 import review_schema_v1 as schema
@@ -44,7 +45,7 @@ BOUND_FILES = (
     )),
     *(str(path.relative_to(ROOT)) for path in (
         HERE / "check.py", HERE / "held.py", HERE / "inventory.py", HERE / "derive_inventory.py",
-        HERE / "probes.py", HERE / "alias_capture.py", HERE / "corpus_compare.py",
+        HERE / "probes.py", HERE / "alias_capture.py", HERE / "corpus_compare.py", HERE / "link_capture.py",
         HERE / "review_index.py", HERE / "review_schema_v1.py", VECTOR, HERE / "main.odin", HERE / "wire.odin",
         HERE / "compare.odin", HERE / "replay_test.odin",
     )),
@@ -102,6 +103,41 @@ def formal_plan(plan: Inventory) -> tuple[dispatch.Producer, ...]:
     )
 
 
+def _build_target(target):
+    targets = {
+        "replay": (HERE, "desktop-image-replay", "dependencies.json"),
+        "desktopimageTests": (ROOT / "odin/desktopimage", "desktopimage-tests", "desktopimageTests-dependencies.json"),
+        "replayTests": (HERE, "desktop-image-replay-tests", "replayTests-dependencies.json"),
+    }
+    _require(type(target) is str and target in targets, f"unknown image build target: {target!r}")
+    return targets[target]
+
+
+def _build_slot(directory, target, *, capture=False):
+    package, binary, graph = _build_target(target)
+    root = directory / "slots" / target if capture else directory / "tmp"
+    return package, link_capture.Slot(root, directory / binary, directory / graph, root / "link.d")
+
+
+def build_command(compiler: Path, package: Path, mode: str, target: str,
+                  slot: link_capture.Slot, inputs: tuple[Input, ...], extra: tuple[str, ...] = ()) -> Command:
+    _require(mode in ("none", "speed") and slot.binary.parent.name == mode,
+             f"wrong image build mode or directory: {mode!r}")
+    expected_package, expected_slot = _build_slot(slot.binary.parent, target, capture=bool(extra))
+    _require(package == expected_package and slot == expected_slot, "wrong image build package or slot")
+    flags = () if target == "replay" else ("-build-mode:test", "-define:ODIN_TEST_THREADS=1",
+        "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", dispatch.native_tests.STATE_LOG)
+    env = environment(slot.binary.parent)
+    outputs = (slot.binary, slot.graph)
+    if extra:
+        _require(extra == link_capture.capture_flags(slot), "unexpected capture flags")
+        env = tuple((key, str(slot.root) if key in ("TMPDIR", "TMP", "TEMP") else value) for key, value in env)
+        outputs += (slot.dep,)
+    return Command(f"{mode}-build-{target}",
+                   (*_build_argv(compiler, package, mode, slot.binary, slot.graph, flags), *extra),
+                   ROOT, env, inputs, 180, outputs=outputs, mode=mode)
+
+
 def owner_plan(run: Path, plan: Inventory, modes: tuple[str, ...],
                review: dict, mutations_root: Path) -> Plan:
     """Expand independently validated build, roster and diagnostic records."""
@@ -147,25 +183,17 @@ def owner_plan(run: Path, plan: Inventory, modes: tuple[str, ...],
         preflights.append(Command(f"{mode}-version", (str(compiler), "version"), ROOT, env,
                                   (Input(compiler, toolchain[compiler]),), 30, mode=mode))
         reviewed_names = rosters["byMode"][mode]
-        for target, package, output in (
-            ("replay", HERE, binary),
-            ("desktopimageTests", ROOT / "odin/desktopimage", directory / "desktopimage-tests"),
-            ("replayTests", HERE, directory / "desktop-image-replay-tests"),
-        ):
+        for target in ("replay", "desktopimageTests", "replayTests"):
+            package, slot = _build_slot(directory, target)
             closure = builds["byMode"][mode][target]["dependencies"]
-            graph = directory / ("dependencies.json" if target == "replay" else f"{target}-dependencies.json")
             bindings = {}
             for group in (toolchain, *(pins(closure[key]) for key in ("source_files", "load_files"))):
                 for path, sha in group.items():
                     _require(bindings.setdefault(path, sha) == sha, f"conflicting build input pin: {path}")
-            linked = target == "replay"
-            flags = () if linked else ("-build-mode:test", "-define:ODIN_TEST_THREADS=1",
-                "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", dispatch.native_tests.STATE_LOG)
             inputs = tuple(Input(path, sha) for path, sha in sorted(bindings.items()))
-            roster.append(Command(
-                f"{mode}-build-{target}", _build_argv(compiler, package, mode, output, graph, flags),
-                ROOT, env, inputs, 180, outputs=(output, graph), mode=mode))
-            if not linked:
+            roster.append(build_command(compiler, package, mode, target, slot, inputs))
+            if target != "replay":
+                output = slot.binary
                 key, expected = (("desktopimage", IMAGE_TESTS) if target == "desktopimageTests"
                                  else ("replay", schema.REPLAY_TESTS))
                 names = tuple(reviewed_names[key])
@@ -1047,6 +1075,148 @@ def verify_dependencies(raw, closure):
         paths = [path_value(value) for value in names]
         _require(len(paths) == len(set(paths)) and set(paths) == {Path(value) for value in closure[key]},
                  f"compiled dependency closure differs from review: {key}")
+
+
+def collect(run: Path, revision: str, mode: str, target: str, compiler: Path,
+            tools: tuple[Path, ...], mutations_root: Path, fixture: bytes) -> Path:
+    raise Rejected("image link capture has no authorized launch")
+
+
+def _collect(run, revision, mode, target, compiler, tools, mutations_root, fixture, *, foreground):
+    """Exercise the diagnostic protocol with an explicitly supplied child runner."""
+    modes = check_modes.select(("none", "speed"))
+    _require(mode in modes, f"unknown capture mode: {mode!r}")
+    package, slot = _build_slot(run / mode, target, capture=True)
+    flags = link_capture.capture_flags(slot)
+    _disjoint_roots(run, mutations_root)
+    _require(run.parent.is_relative_to(ROOT / ".raven"), "capture run must be under this checkout's .raven")
+    _require(not mutations_root.is_relative_to(ROOT), "capture mutation storage overlaps checkout")
+    for path in (compiler, *tools):
+        canonical_operand(path)
+        _require(not path.is_relative_to(run) and not path.is_relative_to(mutations_root),
+                 f"capture tool overlaps work storage: {path}")
+
+    raven, _ = _stage_checkout(revision)
+    dispatch._directory(run.parent)
+    dispatch._directory(mutations_root)
+    for output in (slot.binary, slot.graph, slot.dep):
+        link_capture.require_absent(output, "capture output")
+    link_capture.require_absent(slot.root, "capture slot")
+    link_capture.require_absent(run, "capture run")
+    link_capture.require_absent(mutations_root / mode, "capture mutation slot")
+    tool_paths = (compiler, *(path for path in tools if path != compiler))
+    marks = link_capture.observed_tools(tool_paths)
+    _require(compiler.name == "odin" and marks[0].identity[2] & 0o111, "invalid capture compiler executable")
+
+    # These observations are evidence, not independent pins for a future owner.
+    command = build_command(compiler, package, mode, target, slot, (), flags)
+    dispatch._mkdir(run)
+    prepare_mode(run, mode, mutations_root, fixture)
+    dispatch._mkdir(slot.root.parent)
+    dispatch._mkdir(slot.root)
+    dispatch._directory(slot.root, ())
+    folder = run / mode / "logs" / "link-capture"
+    dispatch._mkdir(folder)
+    manifest = folder / "link-diagnostic.json"
+    issues = []
+    before = link_capture.slot_inventory(slot, issues)
+    _require(not issues and not before["entries"], f"capture slot is not fresh: {slot.root}")
+    for output in command.outputs:
+        link_capture.require_absent(output, "capture output")
+    request_path = folder / "request.json"
+    written = dispatch._write(request_path, dispatch._json(evidence_value({
+        "kind": "link-diagnostic", "accepted": False, "revision": revision, "raven": raven,
+        "modes": modes, "mode": mode, "target": target, "command": asdict(command),
+        "toolsObserved": [mark.evidence() for mark in marks],
+        "slotBefore": before, "absentOutputs": command.outputs,
+    })))
+    request = link_capture.file_mark(request_path, private=True)
+    _require(request.sha256 == written["sha256"] and request.identity[6] == written["length"],
+             "capture request changed before launch")
+    report = {"kind": "link-diagnostic", "accepted": False, "result": "failed", "mode": mode,
+              "target": target, "request": request.evidence(), "issues": issues}
+    failure = None
+    returned = None
+    try:
+        returned = foreground(command, folder)
+    except BaseException as error:
+        failure = error
+    finally:
+        try:
+            _capture_evidence(folder, slot, before, returned, report)
+            _require(link_capture.file_mark(request_path, private=True) == request,
+                     "capture request changed during launch")
+            _require(link_capture.observed_tools(tool_paths) == marks, "observed capture tools changed")
+            check_revision(ROOT, revision)
+        except BaseException as error:
+            if failure is None:
+                failure = error
+            else:
+                issues.append(str(error) or type(error).__name__)
+        if failure is not None:
+            report["failure"] = str(failure) or type(failure).__name__
+        elif not issues:
+            report["result"] = "complete"
+        dispatch._write(manifest, dispatch._json(evidence_value(report)))
+    if failure is not None or issues:
+        reason = report.get("failure") or "; ".join(issues)
+        raise Rejected(f"{reason}; evidence: {manifest}") from failure
+    return manifest
+
+
+def _capture_evidence(folder, slot, before, returned, report):
+    issues = report["issues"]
+    log = link_capture.inspected_file(folder / "child.log", issues, cap=LOG_LIMIT, empty=True, private=True)
+    outcome = link_capture.inspected_file(folder / "outcome.json", issues, cap=LOG_LIMIT, private=True)
+    report["log"] = log.evidence() if log else None
+    report["outcomeFile"] = outcome.evidence() if outcome else None
+    report["exit"] = None
+    report["logComplete"] = False
+    if outcome:
+        try:
+            raw = link_capture.marked_bytes(outcome, LOG_LIMIT, private=True)
+            record = dispatch._decode(raw)
+            report["outcome"] = record
+            _require(type(record) is dict and record.keys() == {"state", "exit", "log"},
+                     "invalid capture foreground outcome")
+            code = record["exit"]
+            report["exit"] = code if type(code) is int else None
+            _require(log is not None and dispatch._json(record["log"]) == dispatch._json({
+                "path": str(log.path), "length": log.identity[6], "sha256": log.sha256,
+            }),
+                     "capture log differs from foreground outcome")
+            report["logComplete"] = True
+            _require(record["state"] == "exited" and type(code) is int and code == 0,
+                     f"unexpected capture child result ({record['state']}, {code})")
+            _require(returned == record, "returned capture outcome differs from persisted outcome")
+        except (OSError, ValueError, RuntimeError) as error:
+            issues.append(str(error))
+
+    report["slotAfter"] = link_capture.slot_inventory(slot, issues)
+    if report["slotAfter"].get("identity", ())[:2] != before["identity"][:2]:
+        issues.append("capture slot identity changed")
+    products = {}
+    dep_entry = next((entry for entry in report["slotAfter"]["entries"] if entry["path"] == str(slot.dep)), None)
+    for name, path, cap in (("binary", slot.binary, None), ("graph", slot.graph, LOG_LIMIT),
+                            ("dependencyInfo", slot.dep, LOG_LIMIT)):
+        mark = link_capture.inspected_file(path, issues, cap=cap)
+        products[name] = mark.evidence() if mark else None
+        if name == "dependencyInfo" and mark and (
+            dep_entry is None or any(dep_entry[key] != value for key, value in products[name].items())
+        ):
+            issues.append(f"dependency information changed after slot inventory: {path}")
+        if name == "binary" and mark and not mark.identity[2] & 0o111:
+            issues.append(f"capture binary has no executable bit: {path}")
+        if name == "graph" and mark:
+            try:
+                exported = decode(link_capture.marked_bytes(mark, LOG_LIMIT))
+                _require(type(exported) is dict and exported.keys() == {"source_files", "load_files"}
+                         and all(type(paths) is list and all(type(path) is str for path in paths)
+                                 and len(paths) == len(set(paths)) for paths in exported.values()),
+                         "invalid capture compiler dependency export")
+            except (OSError, ValueError, RuntimeError) as error:
+                issues.append(str(error))
+    report["products"] = products
 
 
 def build(checkout, directory, mode, compiler, compiler_version, tools, closure, report):

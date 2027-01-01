@@ -1,0 +1,412 @@
+"""Check the closed link diagnostic with inert files and a synthetic Popen."""
+from contextlib import redirect_stderr
+from dataclasses import asdict
+from io import StringIO
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import tempfile
+import tomllib
+import unittest
+from unittest.mock import patch
+
+import check
+from derive_inventory import digest
+from inventory import Command, Input, Rejected
+import link_capture
+import review_schema_v1 as schema
+
+
+REVISION = "1" * 40
+RAVEN = "2" * 40
+LOG = b"synthetic driver\nsynthetic linker\n"
+GRAPH = b'{"source_files":[],"load_files":[]}\n'
+DEP = b"\x00synthetic dependency bytes\x00"
+TARGETS = {
+    "replay": ("tests/desktop_image/replay", "desktop-image-replay", "dependencies.json"),
+    "desktopimageTests": ("odin/desktopimage", "desktopimage-tests", "desktopimageTests-dependencies.json"),
+    "replayTests": ("tests/desktop_image/replay", "desktop-image-replay-tests", "replayTests-dependencies.json"),
+}
+TEST_FLAGS = ("-build-mode:test", "-define:ODIN_TEST_THREADS=1",
+              "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_LOG_STATE_CHANGES=true")
+
+
+def original_build(root, compiler, directory, mode, target, inputs):
+    package, executable, graph = TARGETS[target]
+    binary, graph = directory / executable, directory / graph
+    flags = () if target == "replay" else TEST_FLAGS
+    home, tmp = directory / "home", directory / "tmp"
+    env = (("HOME", str(home)), ("TMPDIR", str(tmp)), ("TMP", str(tmp)), ("TEMP", str(tmp)),
+           ("PATH", os.defpath), ("LC_ALL", "C"), ("NO_COLOR", "1"),
+           ("XDG_CONFIG_HOME", str(home / "config")), ("XDG_DATA_HOME", str(home / "data")),
+           ("XDG_CACHE_HOME", str(home / "cache")), ("XDG_STATE_HOME", str(home / "state")))
+    return Command(f"{mode}-build-{target}",
+                   (str(compiler), "build", str(root / package), f"-o:{mode}", "-vet", "-vet-nil-deref",
+                    "-vet-uninitialized", "-vet-atomic-access", *flags, f"-out:{binary}",
+                    "-export-dependencies:json", f"-export-dependencies-file:{graph}"),
+                   root, env, inputs, 180, outputs=(binary, graph), mode=mode)
+
+
+def pin(path):
+    return {"path": str(path), "sha256": digest(path.read_bytes())}
+
+
+class OwnerCommandTests(unittest.TestCase):
+    def test_owner_plan_matches_original_commands_in_both_policies(self):
+        with tempfile.TemporaryDirectory(prefix="image-command-") as scratch:
+            work = Path(scratch).resolve()
+            run, mutations = work / "run", work / "mutations"
+            compiler = work / "odin"
+            compiler.write_bytes(b"inert compiler")
+            compiler_pin = pin(compiler)
+            probe_file = check.HERE / "probes.py"
+            fixture = work / "fixture"
+            fixture.write_bytes(check.probes.fixture((check.HERE / "replay_test.odin").read_text()))
+            version = tomllib.loads((check.ROOT / "mise.toml").read_text())["tools"]["odin"]
+            source = check.HERE / "main.odin"
+            inputs = tuple(sorted((Input(compiler, compiler_pin["sha256"]), Input(source, pin(source)["sha256"])),
+                                  key=lambda item: item.path))
+            closure = {"source_files": {str(source): pin(source)["sha256"]}, "load_files": {}}
+            roster = {"desktopimage": check.IMAGE_TESTS, "replay": schema.REPLAY_TESTS}
+            inventory = check.expected_inventory()
+
+            def old_factory(compiler, package, mode, target, slot, inputs):
+                return original_build(check.ROOT, compiler, slot.binary.parent, mode, target, inputs)
+
+            for release, modes in (("", ("none",)), ("1", ("none", "speed"))):
+                with self.subTest(release=release), patch.dict(os.environ, ODIN_CHECK_RELEASE=release):
+                    review = {
+                        "builds": {"compiler": compiler_pin, "toolchain": [compiler_pin],
+                                   "compilerVersion": version, "byMode": {
+                                       mode: {target: {"dependencies": closure} for target in TARGETS}
+                                       for mode in modes}},
+                        "rosters": {
+                            "probeSource": pin(probe_file), "probeFixture": pin(fixture),
+                            "byMode": dict.fromkeys(modes, roster),
+                            "controls": [dict(zip(("name", "count", "exit", "site", "row", "field"), row,
+                                                  strict=True)) for row in schema.CONTROLS],
+                            "guards": [dict(zip(("effect", "observation", "afterFailure", "admit",
+                                                "match", "claim"), row, strict=True)) for row in schema.GUARDS],
+                        },
+                        "diagnostic": {"refusal": dict.fromkeys(check.REFUSALS, "synthetic refusal")},
+                    }
+                    with patch.object(check, "build_command", side_effect=old_factory):
+                        original = check.owner_plan(run, inventory, modes, review, mutations)
+                    actual = check.owner_plan(run, inventory, modes, review, mutations)
+                    self.assertEqual(actual, original)
+                    self.assertEqual(tuple(cmd for cmd in actual.commands if "-build-" in cmd.label),
+                                     tuple(original_build(check.ROOT, compiler, run / mode, mode, target, inputs)
+                                           for mode in modes for target in TARGETS))
+        path = str((check.HERE / "link_capture.py").relative_to(check.ROOT))
+        self.assertEqual(check.BOUND_FILES.count(path), 1)
+
+
+class CaptureTests(unittest.TestCase):
+    def setUp(self):
+        scratch = self.enterContext(tempfile.TemporaryDirectory(prefix="image-link-"))
+        self.work = Path(scratch).resolve()
+        self.checkout = self.work / "checkout"
+        self.here = self.checkout / TARGETS["replay"][0]
+        self.here.mkdir(parents=True)
+        (self.checkout / TARGETS["desktopimageTests"][0]).mkdir(parents=True)
+        self.managed = self.checkout / ".raven"
+        check.dispatch._mkdir(self.managed)
+        self.compiler, self.linker = self.work / "odin", self.work / "ld"
+        for path in (self.compiler, self.linker):
+            path.write_bytes(b"inert tool")
+            path.chmod(0o700)
+        self.count = 0
+        self.dirty = False
+        self.enterContext(patch.multiple(check, ROOT=self.checkout, HERE=self.here, git=self.git))
+        self.popen = self.enterContext(patch.object(subprocess, "Popen", side_effect=self.child))
+        self.kill = self.enterContext(patch.object(os, "killpg"))
+        self.enterContext(patch.dict(os.environ, ODIN_CHECK_RELEASE=""))
+        self.new_capture()
+
+    def new_capture(self, *, mode="none", target="replay", fault=None):
+        self.count += 1
+        self.run = self.managed / f"run-{self.count}"
+        self.mutations = self.work / f"mutations-{self.count}"
+        check.dispatch._mkdir(self.mutations)
+        self.mode, self.target, self.fault = mode, target, fault
+        self.folder = self.run / mode / "logs/link-capture"
+        self.manifest = self.folder / "link-diagnostic.json"
+        self.slot = self.run / mode / "slots" / target
+        self.popen.reset_mock()
+        self.kill.reset_mock()
+
+    def git(self, checkout, *args):
+        self.assertEqual(checkout, self.checkout)
+        return {
+            ("rev-parse", "--show-toplevel"): os.fsencode(self.checkout) + b"\n",
+            ("rev-parse", "HEAD"): REVISION.encode() + b"\n",
+            ("status", "--porcelain", "--untracked-files=all"): b" M dirty\n" if self.dirty else b"",
+            ("ls-tree", "-z", REVISION, "--", "vendor/raven"):
+                f"160000 commit {RAVEN}\tvendor/raven\0".encode(),
+            ("ls-tree", "-rz", "--name-only", REVISION, "--", schema.IMAGE_PACKAGE[1:],
+             schema.REPLAY_PACKAGE[1:]): b"",
+        }[args]
+
+    def args(self):
+        return (self.run, REVISION, self.mode, self.target, self.compiler, (self.linker,),
+                self.mutations, b"synthetic fixture\n")
+
+    def capture(self):
+        # This is the real foreground protocol. Popen and group signals are
+        # intercepted for the entire test, including unexpected paths.
+        return check._collect(*self.args(), foreground=check.dispatch._foreground)
+
+    def child(self, argv, *, cwd, env, stdin, stdout, stderr, process_group):
+        dep = self.slot / "link.d"
+        expected = original_build(self.checkout, self.compiler, self.run / self.mode, self.mode, self.target, ())
+        extra = ("-show-system-calls", f"-extra-linker-flags:-v -Wl,-t,-dependency_info,{dep}")
+        expected_env = dict(expected.env) | dict.fromkeys(("TMPDIR", "TMP", "TEMP"), str(self.slot))
+        self.assertEqual((argv, cwd, env, stdin, stderr, process_group),
+                         ((*expected.argv, *extra), self.checkout, expected_env,
+                          subprocess.DEVNULL, subprocess.STDOUT, 0))
+        self.assertEqual(sorted(self.slot.iterdir()), [])
+        self.assertEqual(self.slot.stat().st_mode & 0o777, 0o700)
+        request = json.loads((self.folder / "request.json").read_bytes())
+        self.assertFalse(request["accepted"])
+        self.assertEqual((request["revision"], request["raven"]), (REVISION, RAVEN))
+        self.assertEqual(request["modes"], list(check.check_modes.select(("none", "speed"))))
+        self.assertEqual(request["slotBefore"]["entries"], [])
+        self.assertEqual(request["absentOutputs"], [str(path) for path in (*expected.outputs, dep)])
+        command = asdict(expected) | {"argv": argv, "env": tuple(expected_env.items()),
+                                      "outputs": (*expected.outputs, dep)}
+        self.assertEqual(request["command"], check.evidence_value(command))
+        self.assertEqual(request["toolsObserved"], [
+            {"path": str(path), "length": len(b"inert tool"), "sha256": digest(b"inert tool"),
+             "identity": list(check.identity(path.stat()))} for path in (self.compiler, self.linker)
+        ])
+        self.assertEqual((self.mutations / self.mode / "fixture.itf.json").read_bytes(), b"synthetic fixture\n")
+        self.assertFalse(self.manifest.exists())
+        if self.fault == "spawn-error":
+            raise OSError("synthetic spawn failure")
+
+        log = b"x" * (check.LOG_LIMIT + 1) if self.fault == "large-log" else LOG
+        stdout.write(log)
+        binary, graph = expected.outputs
+        for name, path, data in (("binary", binary, b"inert binary"), ("graph", graph, GRAPH), ("dep", dep, DEP)):
+            if self.fault == f"missing-{name}":
+                continue
+            if self.fault == f"empty-{name}":
+                data = b""
+            elif self.fault == f"large-{name}":
+                data = b"x" * (check.LOG_LIMIT + 1)
+            elif self.fault == "bad-graph" and name == "graph":
+                data = b'{"source_files":[],"source_files":[],"load_files":[]}\n'
+            path.write_bytes(data)
+        if binary.exists():
+            binary.chmod(0o700)
+        if self.fault in ("retained", "deleted", "empty-object-dir", "two-object-dirs"):
+            objects = self.slot / "odin-Ab12"
+            objects.mkdir()
+            obj = objects / "runtime-name$1.o"
+            obj.write_bytes(b"inert object")
+            if self.fault in ("deleted", "empty-object-dir"):
+                obj.unlink()
+            if self.fault == "deleted":
+                objects.rmdir()
+            if self.fault == "two-object-dirs":
+                (self.slot / "odin-De34").mkdir()
+        if self.fault == "unreviewed":
+            (self.slot / "unexpected").write_bytes(b"unreviewed leftover")
+        if self.fault == "symlink":
+            (self.slot / "unexpected").symlink_to(self.compiler)
+        if self.fault == "hardlink":
+            os.link(dep, self.slot / "unexpected")
+        if self.fault == "fifo":
+            os.mkfifo(self.slot / "unexpected")
+        return SyntheticChild(self.fault)
+
+    def evidence(self, status, code, *, success):
+        report = json.loads(self.manifest.read_bytes())
+        self.assertEqual((report["accepted"], report["result"], report["exit"]),
+                         (False, "complete" if success else "failed", code))
+        outcome = json.loads((self.folder / "outcome.json").read_bytes())
+        self.assertEqual((outcome["state"], outcome["exit"]), (status, code))
+        self.assertEqual(report["outcome"], outcome)
+        self.assertTrue(report["logComplete"])
+        for key in ("request", "log", "outcomeFile"):
+            entry = report[key]
+            raw = Path(entry["path"]).read_bytes()
+            self.assertEqual((entry["length"], entry["sha256"]), (len(raw), digest(raw)))
+        if self.fault == "large-log":
+            self.assertEqual(Path(report["log"]["path"]).read_bytes(), b"x" * (check.LOG_LIMIT + 1))
+        elif self.fault == "spawn-error":
+            self.assertEqual(Path(report["log"]["path"]).read_bytes(), b"\nsynthetic spawn failure\n")
+        else:
+            self.assertEqual(Path(report["log"]["path"]).read_bytes(), LOG)
+        self.assertEqual(report["slotAfter"]["path"], str(self.slot))
+        for entry in report["products"].values():
+            if entry is not None:
+                path = Path(entry["path"])
+                raw = path.read_bytes()
+                self.assertEqual((entry["length"], entry["sha256"]), (len(raw), digest(raw)))
+                self.assertEqual(entry["identity"], list(check.identity(path.stat())))
+        self.popen.assert_called_once()
+        return report
+
+    def test_public_entry_refuses_before_any_work_and_cli_has_no_route(self):
+        with patch.object(check, "_collect", side_effect=AssertionError("opened collector")):
+            with self.assertRaisesRegex(Rejected, "no authorized launch"):
+                check.collect(*self.args())
+            stderr = StringIO()
+            with patch.object(sys, "argv", ["check.py", "--collect"]), redirect_stderr(stderr), \
+                 self.assertRaises(SystemExit) as error:
+                check.main()
+            self.assertEqual(error.exception.code, 2)
+            self.assertIn("unrecognized arguments: --collect", stderr.getvalue())
+        self.popen.assert_not_called()
+        self.assertFalse(self.run.exists())
+
+    def test_refuses_invalid_capture_before_launch(self):
+        with self.assertRaisesRegex(Rejected, "clean"):
+            self.dirty = True
+            self.capture()
+        self.dirty = False
+        for mode in ("unknown", "speed"):
+            self.new_capture(mode=mode)
+            with self.assertRaisesRegex(Rejected, "unknown capture mode"):
+                self.capture()
+        self.new_capture(target="../other")
+        with self.assertRaisesRegex(Rejected, "unknown image build target"):
+            self.capture()
+        self.new_capture()
+        self.run = self.managed / "bad, slot"
+        with self.assertRaisesRegex(Rejected, "unsafe capture slot"):
+            self.capture()
+        self.new_capture()
+        self.run.symlink_to(self.mutations, target_is_directory=True)
+        with self.assertRaisesRegex(Rejected, "canonical absolute operand"):
+            self.capture()
+        self.new_capture()
+        self.slot.mkdir(parents=True)
+        with self.assertRaisesRegex(Rejected, "existing capture slot"):
+            self.capture()
+        self.new_capture()
+        self.slot.parent.mkdir(parents=True)
+        existing = self.run / self.mode / "desktop-image-replay"
+        existing.write_bytes(b"existing")
+        with self.assertRaisesRegex(Rejected, "existing capture output"):
+            self.capture()
+        self.assertEqual(existing.read_bytes(), b"existing")
+        self.new_capture()
+        self.run.mkdir()
+        with self.assertRaisesRegex(Rejected, "existing capture run"):
+            self.capture()
+        self.popen.assert_not_called()
+
+    def test_arbitrary_capture_flags_refuse(self):
+        package, slot = check._build_slot(self.run / "none", self.target, capture=True)
+        extra = (*link_capture.capture_flags(slot), "-unreviewed-capture-flag")
+        with self.assertRaisesRegex(Rejected, "unexpected capture flags"):
+            check.build_command(self.compiler, package, "none", self.target, slot, (), extra)
+        self.popen.assert_not_called()
+
+    def test_default_policy_accepts_empty_temporary_object_directory(self):
+        self.new_capture(fault="empty-object-dir")
+        self.assertEqual(self.capture(), self.manifest)
+        report = self.evidence("exited", 0, success=True)
+        self.assertEqual(report["issues"], [])
+        entries = report["slotAfter"]["entries"]
+        self.assertEqual([(Path(entry["path"]).name, entry["kind"], entry["expected"])
+                          for entry in entries], [("link.d", "file", True), ("odin-Ab12", "directory", True)])
+
+    def test_success_all_targets_and_modes_and_raw_retention(self):
+        with patch.dict(os.environ, ODIN_CHECK_RELEASE="1"):
+            for mode in ("none", "speed"):
+                for target, fault in zip(TARGETS, (None, "retained", "deleted"), strict=True):
+                    with self.subTest(mode=mode, target=target):
+                        self.new_capture(mode=mode, target=target, fault=fault)
+                        self.assertEqual(self.capture(), self.manifest)
+                        report = self.evidence("exited", 0, success=True)
+                        self.assertEqual(report["issues"], [])
+                        entries = report["slotAfter"]["entries"]
+                        self.assertEqual([Path(entry["path"]).relative_to(self.slot).as_posix()
+                                          for entry in entries],
+                                         ["link.d", "odin-Ab12", "odin-Ab12/runtime-name$1.o"]
+                                         if fault == "retained" else ["link.d"])
+                        if fault == "retained":
+                            self.assertEqual(entries[-1]["sha256"], digest(b"inert object"))
+                            self.assertTrue(entries[-1]["expected"])
+                        self.assertEqual((self.slot / "link.d").read_bytes(), DEP)
+                        self.kill.assert_not_called()
+                        with self.assertRaisesRegex(Rejected, "existing capture output"):
+                            self.capture()
+                        self.popen.assert_called_once()
+
+    def test_nonzero_timeout_and_interruption_keep_numeric_exit_and_evidence(self):
+        for fault, state, code in (("nonzero", "exited", 17), ("timeout", "timeout", -signal.SIGKILL),
+                                   ("interrupted", "interrupted", -signal.SIGKILL)):
+            with self.subTest(fault=fault):
+                self.new_capture(fault=fault)
+                with self.assertRaisesRegex(Rejected, "evidence:"):
+                    self.capture()
+                report = self.evidence(state, code, success=False)
+                self.assertIn("failure" if fault != "nonzero" else "issues", report)
+                if fault == "nonzero":
+                    self.kill.assert_not_called()
+                else:
+                    self.kill.assert_called_once_with(SyntheticChild.pid, signal.SIGKILL)
+
+    def test_spawn_error_has_log_and_outcome_without_an_invented_exit(self):
+        self.new_capture(fault="spawn-error")
+        with self.assertRaisesRegex(Rejected, "evidence:"):
+            self.capture()
+        report = self.evidence("interrupted", None, success=False)
+        self.assertEqual(report["products"], dict.fromkeys(("binary", "graph", "dependencyInfo")))
+        self.kill.assert_not_called()
+
+    def test_rejected_files_leave_all_available_products_and_raw_slot_entries(self):
+        controls = {
+            "unreviewed": "unreviewed capture slot entry",
+            "two-object-dirs": "multiple temporary object directories",
+            "symlink": "unsafe capture slot entry",
+            "hardlink": "invalid evidence file",
+            "fifo": "unsafe capture slot entry",
+            "bad-graph": "duplicate",
+            **{f"missing-{name}": "invalid capture file" for name in ("binary", "graph", "dep")},
+            **{f"empty-{name}": "empty capture file" for name in ("binary", "graph", "dep")},
+            **{f"large-{name}": "oversized capture file" for name in ("log", "graph", "dep")},
+        }
+        for fault, issue in controls.items():
+            with self.subTest(fault=fault):
+                self.new_capture(fault=fault)
+                with self.assertRaisesRegex(Rejected, "evidence:"):
+                    self.capture()
+                report = self.evidence("exited", 0, success=False)
+                self.assertTrue(any(issue in item for item in report["issues"]), report)
+                if fault == "unreviewed":
+                    entry = report["slotAfter"]["entries"][-1]
+                    self.assertFalse(entry["expected"])
+                    self.assertEqual(entry["sha256"], digest(b"unreviewed leftover"))
+                if fault.startswith("large-") and fault != "large-log":
+                    name = "dependencyInfo" if fault == "large-dep" else "graph"
+                    self.assertEqual(report["products"][name]["length"], check.LOG_LIMIT + 1)
+
+
+class SyntheticChild:
+    pid = 98765
+
+    def __init__(self, fault):
+        self.fault = fault
+
+    def wait(self, timeout=None):
+        if timeout is None:
+            return -signal.SIGKILL
+        if timeout != 180:
+            raise AssertionError(f"wrong child timeout: {timeout}")
+        if self.fault == "interrupted":
+            raise KeyboardInterrupt
+        if self.fault == "timeout":
+            raise subprocess.TimeoutExpired("synthetic", timeout)
+        return 17 if self.fault == "nonzero" else 0
+
+
+if __name__ == "__main__":
+    unittest.main()
