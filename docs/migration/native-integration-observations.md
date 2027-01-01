@@ -1163,3 +1163,41 @@ The [descriptor ceiling](../../tests/desktop_image/work-census.md) is
 not met on this host. Neither limits nor inheritance changed. Ordinary
 component tests give no standalone startup, work execution, approval,
 signing or release credit.
+
+## Helper cleanup and offline comparisons on 2027-01-01
+
+Darwin voice now retains shutdown failures and checks cancellation and
+the device deadline after cleanup, before publishing the inventory. A
+late error must leave earlier capture segments intact. At `ed483d52a`
+all 31 package cases passed normally and under both sanitizers
+(`ivunit94c.log`, `ivsan95a.log`, `ivsan95t.log`). Earlier fixture
+errors and the unwired refusal case are in `ivunit94a.log` and
+`ivunit94b.log`. The debug command passed 64 offline cases including
+helper discovery and teardown. The ordinary check binaries passed the
+synthetic endpoint and relocated artifact exercises. See `ivjs95a.log`
+and `ivcap95.log`. No device, live provider or distribution identity
+was used. The independent review noted that an early parent writer
+close failure reports the launch reason without forwarding buffered
+helper diagnostics.
+
+All five dependency checks passed for voice with its test-source ban
+(`ivdep95b.log`). The physical checkout also exposed 16 vendor directories
+omitted by the earlier linked checkout. The stricter whole-CLI check on
+the parent found 37 test suffixes. The mandatory tag scan found 48 files.
+Keep both failures open separately (`ivdeps92a.log`, `ivtags93p.log`).
+
+The private delivery comparison requires the empty changes array emitted
+by the Odin command. A formatter probe with synthetic inputs caught the
+earlier null assumption (`dout94a.log`). At `c02a3d642` all 19 cases
+passed and the three independent literals matched the preserved output
+including newlines (`idlc95a.log`). Actual build, stage and inspect
+observations remain required. The comparator has no launch authority.
+
+At `c7c4bf3de` the offline work fixture package passed 109 tests in each
+of the three modes (`iwjoin93p.log`, `iwsa95a.log`, `iwst95t.log`).
+All 16 census guard edits were detected (`wcmut92a.log`). This covers
+bounded census components and the fixture plan. The descriptor ceiling
+and full physical route qualification remain open. See `ival92z.log`,
+`ival93p.log` and `ivdv96.log` for comparisons to reviewed files.
+Safety and mode checks passed (`safetydv96.log`, `modesdv96.log`).
+The integration suite remains pending.
