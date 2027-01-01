@@ -1414,3 +1414,27 @@ Local receipts are `icjdc111`, `safetyjdc111` and `modesjdc111`.
   and three historical Raven references were available. See
   `cireh110`, `cireh110b` and `cireh110c`. The hosted job and final
   suite still require their own results.
+
+## Document OCR on the shared transport
+
+Three independent reviews covered the source at `19d4d0d4c`, its staged
+consumers and the offline snapshot binding. The nine integrated files
+at `c0fb20822` matched the reviewed contents and modes. The transport
+tests passed. The saved OCR tests initially used an invalid entry.
+The repaired fixture passed all eight cases and retains the invalid
+graph as a refusal. Thirteen selector vectors had separate command and
+test observations. All 14 browser source graphs retained their paths
+and imports. Local logs include `ocx107`, `ocpin108`, `ocgraph107`,
+`ocpkg108`, `ocfix108t`, `ocfocus107`, `ocdj108` and `ocmut108`.
+
+The independent arm64 observation used a reviewed executable with 450
+compiler inputs. The combined source had 3,231 files. The CLI consumed
+both changed production files and the app consumed only the transport
+change. Storage and the TLS root consumed neither. The initial negative
+probe stopped on an invalid all-zero argument. With a syntactically valid
+unused sentinel, the old source digest was rejected before toolchain
+comparison or a child launch. See `edriver110`, `drv110v`, `ob110`,
+`obr111`, `obng111`, `obng111b`, `iochk112`, `safetyio112`
+and `modesio112`. This observation grants no delivery approval. The
+combined snapshot changes again after integration. Other connector
+boundaries, full journeys and platform gates remain open.
