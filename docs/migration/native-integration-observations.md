@@ -2126,3 +2126,31 @@ in either direction stopped the host at the typed target check.
 Independent review found no P0 or P1 in this registration. The full
 provider transport gate, the other HTTP consumers and formal obligations,
 the two-mode 66-case release check and final integration stay open.
+
+## Soko pin and desktop approval data
+
+The Soko pin in `ae0182851` is `bdf5564c83d254c8b08849526b59288dcd7d8454`.
+The storage build, delivery and image readers, launcher, exporter and
+live approval records use the same revision. An independent derivation
+reproduced the old payloads and matched all 29 updated wire constants.
+The version 1 measurement seed and historical records are unchanged.
+
+The strict checks for delivery, native image and the storage worker
+passed. The local results include 107 delivery tests, 304 native image
+tests, 30 storage worker tests, 36 reader and seed tests, 26 exporter
+tests, ten matching signed requests to the local S3 fixture and the
+safety check. The four assertions in `8feb8f1c4` change only the Soko
+revision after a positive control. Build input, release source, approval
+request and Python reader each refused the old revision. The two Odin
+packages, 16 current reader tests and safety passed with those assertions.
+
+The two changes were tested on the preceding HTTP checkpoint. The only
+differences from this parent are the separate typed TLS registration
+and observations. Independent review of the joined source found no P0
+or P1 from this adoption.
+
+The package check still rejects the Wrike reader's transitive GraphQL
+dependency through flowplan in workflowdescription. Storage CLI and
+release worker checks, desktop and services completion, the browser
+manifest refresh, upstream formal and release gates and final integration
+remain open.
