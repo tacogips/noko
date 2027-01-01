@@ -60,3 +60,41 @@ inputs remain unchanged since the respective runs.
 The consumer of the custody traces, callers, containment guarantee and
 paired physical rehearsal remain open. These unit observations cannot
 authorize the foreground route.
+
+## Independent replay and its limits
+
+The reader now retains the original inputs through the final custody
+check. The endpoint records observed actions and teardown without access
+to expected results. The comparator checks only the effects and fields
+in its current scope. It rejects divergence and requires a separate audit
+after close. These are test fixtures. They do not establish deployment
+readiness.
+
+Local integration log `qcor140` at `d4ae70ced` records two passing tests
+in 691.457 seconds against the original evidence. The driver returned
+1,000 sampled and 715 directed traces and closed 1,715 sessions. It
+made 141,158 advances over 142,873 rows. The five controls belong to
+inventory admission alone. No formal search was repeated.
+
+| Observation | Rows |
+| --- | ---: |
+| Partial local return-pipe effects | 13,419 |
+| Unsupported initialization | 1,715 |
+| Unsupported following an earlier gap | 2,949 |
+| No local endpoint observation for the stimulus | 124,790 |
+| Complete | 0 |
+
+No trace is fully covered. The report retains 201 open fields, 77 twin
+gaps and `accepted=false`. Coverage outside the two private endpoints,
+the full delivery chain and the installed product remain open.
+
+The initial replay had diverged on nominal row 5. The regression at
+`54eec7f24` contains the exact six original states through that cut.
+The unrelated negative example for a lost-custody discard now checks
+the original alphabet's absent actor and rejects the invalid X actor.
+The new regression uses a test-only entry with its own size and digest.
+It cannot satisfy inventory admission. `qorig141` records the extraction,
+`qu140b` the ten event tests and `qr141` both regression tests, unchanged
+integration test bodies and matching source hashes. The final dependency,
+fixture and comparator reviews covered these bytes or their unchanged
+predecessors. No final migration or release verdict is implied.
