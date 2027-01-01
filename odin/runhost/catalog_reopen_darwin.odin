@@ -15,8 +15,8 @@ SNAPSHOT_FILE_NAME :: "snapshot"
 // Reads the private snapshot file. Missing or oversize is corrupt, never a
 // downgrade to a plan or legacy binding.
 @(private)
-read_snapshot_file :: proc(host_fd: i32, device: u64, buf: ^[CATALOG_SNAPSHOT_MAX]u8) -> (n: int, r: st.Reason) {
-	got, rr := read_private_file(host_fd, SNAPSHOT_FILE_NAME, buf[:], 0, device)
+read_snapshot_file :: proc(host_fd: i32, device: u64, buf: ^[CATALOG_SNAPSHOT_MAX]u8, checked_close := false) -> (n: int, r: st.Reason) {
+	got, rr := read_private_file(host_fd, SNAPSHOT_FILE_NAME, buf[:], 0, device, checked_close)
 	if rr == .Missing || rr == .Bad_Result {
 		return 0, .Corrupt
 	}
@@ -30,7 +30,7 @@ read_snapshot_file :: proc(host_fd: i32, device: u64, buf: ^[CATALOG_SNAPSHOT_MA
 // and recomputes the committed policy. Binding_Info carries the Plan_1 pin
 // semantics, so the shared pin and ceiling checks apply unchanged.
 @(private)
-read_catalog_binding :: proc(host_fd: i32, device: u64, bytes: []u8, snap: ^[CATALOG_SNAPSHOT_MAX]u8) -> (info: Binding_Info, pin: [32]u8, n: int, r: st.Reason) {
+read_catalog_binding :: proc(host_fd: i32, device: u64, bytes: []u8, snap: ^[CATALOG_SNAPSHOT_MAX]u8, checked_close := false) -> (info: Binding_Info, pin: [32]u8, n: int, r: st.Reason) {
 	kind := catalog_binding_kind(bytes)
 	if kind == .Invalid {
 		return {}, {}, 0, .Corrupt
@@ -39,11 +39,11 @@ read_catalog_binding :: proc(host_fd: i32, device: u64, bytes: []u8, snap: ^[CAT
 	if !ok {
 		return {}, {}, 0, .Corrupt
 	}
-	instance, pr := read_instance_pin(host_fd, device)
+	instance, pr := read_instance_pin(host_fd, device, checked_close)
 	if pr != .None {
 		return {}, {}, 0, pr
 	}
-	used, sr := read_snapshot_file(host_fd, device, snap)
+	used, sr := read_snapshot_file(host_fd, device, snap, checked_close)
 	if sr != .None {
 		return {}, {}, 0, sr
 	}

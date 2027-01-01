@@ -691,11 +691,11 @@ write_immutable :: proc(dir: i32, name: string, data: []u8, device: u64) -> st.R
 // up to max_bytes). Missing and malformed are distinguished by Reason.
 @(private)
 read_private_file :: proc(
-	dir: i32, name: string, dst: []u8, want_size: int, device: u64,
+	dir: i32, name: string, dst: []u8, want_size: int, device: u64, checked_close := false,
 ) -> (n: int, reason: st.Reason) {
 	fd: i32
 	fd, n, reason = open_private_file(dir, name, dst, want_size, device)
-	close_fd(fd)
+	if !release_slot({}, &fd) && checked_close {return 0, .IO}
 	return
 }
 

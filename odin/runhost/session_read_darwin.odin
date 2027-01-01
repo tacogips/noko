@@ -39,12 +39,12 @@ Session_Read_Check :: struct {
 
 // Rechecks the Plan_1 instance pin by descriptor and by name.
 @(private)
-instance_pin_final_ok :: proc(host, pin_fd: i32, device: u64, want: [32]u8) -> bool {
+instance_pin_final_ok :: proc(host, pin_fd: i32, device: u64, want: [32]u8, checked_close := false) -> bool {
  _, _, _, ps, _, _, pok := fd_meta(pin_fd)
  got: [32]u8
  fd, r := session_open_file(host, INSTANCE_PIN_NAME, device, got[:])
- if fd >= 0 {close_fd(fd)}
- return pok && ps == 32 && r == .None && got == want &&
+ closed := release_slot({}, &fd)
+ return (!checked_close || closed) && pok && ps == 32 && r == .None && got == want &&
   file_binding_size_ok(host, INSTANCE_PIN_NAME, pin_fd, device, 32)
 }
 
@@ -73,17 +73,22 @@ session_catalog_material_unchanged :: proc(c: ^Session_Read_Check) -> bool {
 session_read_final_check :: proc "contextless" (ctx: rawptr) -> bool {
  context = runtime.default_context()
  c := (^Session_Read_Check)(ctx)
+ return session_read_final(c)
+}
+
+@(private)
+session_read_final :: proc(c: ^Session_Read_Check, checked_close := false) -> bool {
  if c == nil {return false}
  _, _, _, bs, _, _, bok := fd_meta(c.binding)
  _, _, _, rs, _, _, rok := fd_meta(c.receipt)
  binding: [BINDING_BYTES]u8
  receipt: [RECEIPT_BYTES]u8
  bfd, br := session_open_file(c.host, "binding", c.device, binding[:])
- if bfd >= 0 {close_fd(bfd)}
+ binding_closed := release_slot({}, &bfd)
  rfd, rr := session_open_file(c.host, "receipt", c.device, receipt[:])
- if rfd >= 0 {close_fd(rfd)}
- pin_ok := !c.has_pin || instance_pin_final_ok(c.host, c.pin_fd, c.device, c.pin_bytes)
- return pin_ok && session_catalog_material_unchanged(c) && bok && rok && bs == c.binding_size && rs == c.receipt_size &&
+ receipt_closed := release_slot({}, &rfd)
+ pin_ok := !c.has_pin || instance_pin_final_ok(c.host, c.pin_fd, c.device, c.pin_bytes, checked_close)
+ return (!checked_close || (binding_closed && receipt_closed)) && pin_ok && session_catalog_material_unchanged(c) && bok && rok && bs == c.binding_size && rs == c.receipt_size &&
   br == .None && rr == .None &&
   binding == c.binding_bytes && receipt == c.receipt_bytes &&
   getpath_equals(c.root, c.root_path) && host_dir_ok(c.root, c.host, c.host_name, c.device) &&
@@ -143,7 +148,7 @@ session_status :: proc(receipt: Receipt_Data) -> Session_Status {
 //    Legacy bindings never touch the pin and never have a manifest.
 // Callers release both with session_check_release.
 @(private)
-session_pair_verified :: proc(host: i32, device: u64, check: ^Session_Read_Check, id: u64, allow_catalog := false) -> (receipt: Receipt_Data, info: Binding_Info, reason: st.Reason) {
+session_pair_verified :: proc(host: i32, device: u64, check: ^Session_Read_Check, id: u64, allow_catalog := false, checked_close := false) -> (receipt: Receipt_Data, info: Binding_Info, reason: st.Reason) {
  if binding_is_derived(check.binding_bytes[:]) {
   if mr := derived_manifest_open(host, device, &check.binding_bytes, &check.manifest); mr != .None {return {}, {}, mr}
   decoded, header, boot, fingerprint, value, ok := session_pair_valid(&check.binding_bytes, &check.receipt_bytes, derived_manifest_slice(&check.manifest), id)
@@ -159,7 +164,7 @@ session_pair_verified :: proc(host: i32, device: u64, check: ^Session_Read_Check
  binfo: Binding_Info
  pin: Maybe([32]u8)
  if allow_catalog && catalog_binding_kind(check.binding_bytes[:]) != .Invalid {
-  bound, instance, n, vr := read_catalog_binding(host, device, check.binding_bytes[:], &check.catalog_snapshot)
+  bound, instance, n, vr := read_catalog_binding(host, device, check.binding_bytes[:], &check.catalog_snapshot, checked_close)
   if vr != .None {return {}, {}, vr}
   binfo, pin = bound, instance
   check.catalog_n, check.catalog_revision = n, bound.header.identity.definition

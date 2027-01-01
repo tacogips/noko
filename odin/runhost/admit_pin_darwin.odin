@@ -20,9 +20,9 @@ write_instance_pin :: proc(host_fd: i32, device: u64, ad: ^Admitted) -> st.Reaso
 
 // A required pin that is missing, short or long is corrupt, never legacy.
 @(private)
-read_instance_pin :: proc(host_fd: i32, device: u64) -> (pin: [32]u8, r: st.Reason) {
+read_instance_pin :: proc(host_fd: i32, device: u64, checked_close := false) -> (pin: [32]u8, r: st.Reason) {
 	buf: [32]u8
-	n, rr := read_private_file(host_fd, INSTANCE_PIN_NAME, buf[:], 32, device)
+	n, rr := read_private_file(host_fd, INSTANCE_PIN_NAME, buf[:], 32, device, checked_close)
 	if rr == .Missing {
 		return {}, .Corrupt
 	}

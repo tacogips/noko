@@ -52,6 +52,7 @@ Result_Trace :: struct {
 	inner:     Result_Ctx,
 	n:         int,
 	overflow:  bool,
+	close_failed: bool,
 	verifying: bool,
 	seen:      int, // reads matched by the verifying replay
 	reads:     int, // result files read by both replays
@@ -91,9 +92,9 @@ result_pin_allowed :: proc(p: ^Result_Probe) -> bool {
 
 // Closes every pinned descriptor once and forgets the records.
 @(private)
-result_trace_release :: proc(t: ^Result_Trace) {
+result_trace_release :: proc(t: ^Result_Trace, probe: st.Release_Probe = {}) {
 	for fd in t.pins[:t.n] {
-		close_fd(fd)
+		if fd >= 0 && !release_fd(probe, fd) {t.close_failed = true}
 		if t.probe != nil && fd >= 0 {t.probe.released += 1}
 	}
 	if t.probe != nil {t.probe.reads = t.reads}
@@ -132,7 +133,7 @@ trace_reader :: proc(ctx: rawptr, key: rs.Key, ref: rs.Ref, dst: []u8) -> (int, 
 	if reason != .None {return n, reason}
 	// This read's descriptor is closed here unless it becomes a pin.
 	pinned := false
-	defer if !pinned {close_fd(fd)}
+	defer if !pinned && !release_fd({}, fd) {t.close_failed = true}
 	refused := st.Reason.Bad_Result
 	if id, identified := result_identity(fd); identified {
 		t.reads += 1
@@ -309,9 +310,8 @@ root_result_stage :: proc(root: string, id: u64, a: mem.Allocator, expected: ^Re
 		seed = &derived.seed
 	}
 
-	head, summary, status := st.committed_replay(root_fd, header, plan, receipt.revision, receipt.chain, trace_reader, trace, ws_a, ws_b, session_read_final_check, &check, seed)
-	if status.reason != .None {return {}, status.reason}
-	if summary.identity != header.identity || summary.revision != receipt.revision || summary.digest != receipt.chain || summary.terminal != receipt.terminal || summary.contract != contract || summary.mode != .Normal {return {}, .Bad_Result}
+	head, replay_reason := root_result_replay(root_fd, header, plan, receipt, contract, trace, ws_a, ws_b, session_read_final_check, &check, seed)
+	if replay_reason != .None {return {}, replay_reason}
 	terminal, text, ok := rs.terminal_result(head)
 	if !ok || terminal != receipt.terminal || trace.overflow ||
 		(native_literal && !root_result_literal(head, header, plan, terminal, text)) {return {}, .Bad_Result}
@@ -409,13 +409,26 @@ root_result_rereplay :: proc(check: ^Session_Read_Check, root_fd: i32, header: r
 	mem.zero_explicit(ws_b, size_of(rs.Workspace))
 	trace.inner = {host_fd = check.host, device = check.device, identity = header.identity}
 	result_trace_verify(trace)
-	head, summary, status := st.committed_replay(root_fd, header, plan, receipt.revision, receipt.chain, trace_reader, trace, ws_a, ws_b, session_read_final_check, check, seed)
-	if status.reason != .None || head == nil {return false}
-	if summary.identity != header.identity || summary.revision != receipt.revision || summary.digest != receipt.chain || summary.terminal != receipt.terminal || summary.contract != contract || summary.mode != .Normal {return false}
+	head, replay_reason := root_result_replay(root_fd, header, plan, receipt, contract, trace, ws_a, ws_b, session_read_final_check, check, seed)
+	if replay_reason != .None {return false}
 	terminal, text, ok := rs.terminal_result(head)
 	if !ok || terminal != receipt.terminal || !result_trace_complete(trace) || len(text) != len(want) {return false}
 	if native_literal && !root_result_literal(head, header, plan, terminal, text) {return false}
 	return mem.compare(transmute([]u8)text, want) == 0
+}
+
+// Both readers require the exact checkpoint and normal replay summary.
+@(private)
+root_result_replay :: proc(root_fd: i32, header: rs.Header, plan: ^fr.Plan, receipt: Receipt_Data,
+	contract: st.Contract, trace: ^Result_Trace, ws_a, ws_b: ^rs.Workspace,
+	final_check: st.Cancel_Check, ctx: rawptr, seed: ^rs.Seed = nil) -> (^rs.Workspace, st.Reason) {
+	head, summary, status := st.committed_replay(root_fd, header, plan, receipt.revision, receipt.chain,
+		trace_reader, trace, ws_a, ws_b, final_check, ctx, seed)
+	if status.reason != .None {return nil, status.reason}
+	if head == nil || summary.identity != header.identity || summary.revision != receipt.revision ||
+	   summary.digest != receipt.chain || summary.terminal != receipt.terminal ||
+	   summary.contract != contract || summary.mode != .Normal {return nil, .Bad_Result}
+	return head, .None
 }
 
 Result_Outcome :: enum u8 {Written, Empty, Unavailable, Write_Failed}
