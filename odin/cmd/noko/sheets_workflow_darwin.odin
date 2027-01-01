@@ -138,14 +138,14 @@ sheets_finish :: proc(ctx: rawptr, outcome: office.Outcome, bytes: []u8) -> bool
 
 @(private)
 sheets_workflow_run :: proc(work: ^rh.Native_Dispatch, out: []u8, a: mem.Allocator) -> (int, rh.Native_Result) {
-	return sheets_workflow_dispatch(work, out, a, nil)
+	return sheets_workflow_dispatch(work, out, a, workflow_client_open, nil)
 }
 
-// The production CLI passes nil. The native test supplies loopback-only TLS
-// grants to the same owned clients. No shipping CLI input can select a peer.
+// The dispatcher owns both stationary clients. The private opener
+// initializes them synchronously for the admitted hosts.
 @(private)
 sheets_workflow_dispatch :: proc(work: ^rh.Native_Dispatch, out: []u8, a: mem.Allocator,
-                                 test: ^transport.Test_Setup) -> (int, rh.Native_Result) {
+                                 open_client: Workflow_Client_Open, open_ctx: rawptr) -> (int, rh.Native_Result) {
 	if len(out) == 0 || !rh.native_service_dispatch_valid(work) || work.op != .Sheets {return 0, .Refused}
 	view, typed := work.view.(fp.Sheets_View)
 	g, granted := work.grant.service.(rh.Sheets_Grant)
@@ -198,8 +198,10 @@ sheets_workflow_dispatch :: proc(work: ^rh.Native_Dispatch, out: []u8, a: mem.Al
 	state.approval, state.subject = approval, subject
 	if !sheets_guard_live(&state) {return 0, .Stopped if !sheets_guard_active(&state) else .Refused}
 	token_route, registered := registry.find(google.SERVICE)
-	if !registered || transport.client_open(&token_client, {hosts = token_route.hosts, test = test}) != .None ||
-	   transport.client_open(&sheet_client, {hosts = {spec.SHEETS_HOST}, test = test}) != .None {return 0, .Failed}
+	sheet_hosts := [1]string{spec.SHEETS_HOST}
+	if !registered || open_client == nil ||
+	   open_client(open_ctx, &token_client, token_route.hosts, context.allocator) != .None ||
+	   open_client(open_ctx, &sheet_client, sheet_hosts[:], context.allocator) != .None {return 0, .Failed}
 	env := office.Env{google = &token_env, client = &sheet_client, cancel = cancel}
 	guard := office.Guard{
 		ctx = &state, deadline = deadline, cancel = cancel, login = auth.Login(account.store.binding.login),
