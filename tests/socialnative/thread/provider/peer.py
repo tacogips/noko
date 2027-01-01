@@ -385,6 +385,8 @@ def main():
     private_directory(Path.cwd())
     home = private_directory(Path(os.environ["HOME"]))
     tmp = private_directory(Path(os.environ["TMPDIR"]))
+    # Darwin may inject this metadata even when the exec environment is exact.
+    os.environ.pop("__CF_USER_TEXT_ENCODING", None)
     require(os.environ == clean_env(home, tmp),
             "Threads provider launcher requires a clean private environment")
     with TemporaryDirectory(prefix="threads-provider-", dir=private_directory(args.work_root)) as work:

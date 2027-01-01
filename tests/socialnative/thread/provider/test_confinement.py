@@ -4,7 +4,9 @@ import json
 import os
 from pathlib import Path
 import pwd
+from shlex import quote
 import socket
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import time
@@ -25,8 +27,9 @@ import stat
 import sys
 
 trust, port, case = sys.argv[1:]
+assert sys.flags.isolated and sys.flags.dont_write_bytecode and not sys.flags.optimize
 assert Path.cwd() == Path(os.environ["HOME"]) == Path(os.environ["TMPDIR"])
-assert not ({"HTTPS_PROXY", "PYTHONPATH", "PYTHONOPTIMIZE"} & os.environ.keys())
+assert not ({{"HTTPS_PROXY", "PYTHONPATH", "PYTHONOPTIMIZE"}} & os.environ.keys())
 for fd in range(3, 256):
     try:
         mode = os.fstat(fd).st_mode
@@ -188,18 +191,47 @@ class FixtureControls(unittest.TestCase):
             self.assertEqual(spawn.call_args.kwargs["port"], 43123)
 
     @unittest.skipUnless(sys.platform == "darwin", "requires Darwin Seatbelt")
+    def test_launcher_clean_environment_preflight(self):
+        python = Path(sys.executable).resolve(strict=True)
+        scratch = self.parent / "nonprivate"
+        scratch.mkdir()
+        scratch.chmod(0o755)
+        # Reaching the deliberately invalid work root proves preflight passed.
+        cmd = (python, "-IB", peer.FIXTURE / "peer.py", "/usr/bin/true", "--work-root", scratch)
+        clean = confinement.clean_env(self.root, self.root)
+        for extras, expected in (
+            ({}, b"fixture directory must be owned and mode 0700\n"),
+            ({"NOKO_UNEXPECTED": "synthetic"},
+             b"Threads provider launcher requires a clean private environment\n"),
+            ({"__CF_USER_TEXT_ENCODING_EXTRA": "synthetic"},
+             b"Threads provider launcher requires a clean private environment\n"),
+        ):
+            with self.subTest(extras=extras):
+                result = subprocess.run(cmd, cwd=self.root, env=clean | extras,
+                                        stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (1, b"", expected))
+        self.assertEqual(list(scratch.iterdir()), [])
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires Darwin Seatbelt")
     def test_live_peer_fixed_port_offline_and_file_confinement(self):
         with socket.socket() as other:
             other.bind(("127.0.0.1", 0))
             other.listen()
             driver = self.parent / "driver"
+            probe = self.parent / "driver probe.py"
             python = Path(sys.executable).resolve(strict=True)
-            driver.write_text(f"#!{python} -I\n" + PROBE.format(
+            probe.write_text(PROBE.format(
                 other_port=other.getsockname()[1], outside=repr(str(self.parent / "outside")),
                 request=b"GET " + peer.DEBUG_APP + b" HTTP/1.1\r\nHost: graph.threads.com\r\n\r\n",
             ))
+            # The interpreter path can contain spaces. Keep the same child PID and argv tail.
+            driver.write_text(
+                "#!/bin/sh\nunset __CF_USER_TEXT_ENCODING\n"
+                f'exec {quote(str(python))} -IB {quote(str(probe))} "$@"\n'
+            )
             driver.chmod(0o700)
             run = self.run_owner(driver)
+            run.inputs[probe] = False, confinement.identity(probe)
             peer.certificates(Path("/usr/bin/openssl"), self.root, run)
             rows = self.listener(run)
             ready, _, _, done = rows[0]
