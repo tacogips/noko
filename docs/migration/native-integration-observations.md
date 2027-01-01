@@ -1379,3 +1379,38 @@ check modes passed. Local logs include `lpctrl107`, `lpctrl107b`,
 `lpprod108`, `lpevid109b`, `ilpcheck109`, `safetylp109` and `modeslp109`.
 The earlier direct script receipt remains separate. The other launcher
 tasks, the complete suite and any installed or live claim remain open.
+
+## Wrike and Google Docs contracts, checkout prerequisites
+
+At `1da166135` all 19 files from the three reviews matched in mode
+and contents. The safety scan covered 4,036 files without findings,
+its seven host tests passed and the mode check covered 1,592 commands.
+Local receipts are `icjdc111`, `safetyjdc111` and `modesjdc111`.
+
+* The scalar proof at `7ebbf8186` passed after the recorded first
+  elaboration failures. The audit counted 838 declarations and 432
+  theorems. A single negative Lean invocation checked eight isolated
+  copies of changed writers against their original literals. Each gave
+  a failed equality and a corresponding diagnostic at the proof term.
+  The first parser expected only the latter. Both diagnostics were
+  checked against the saved output without a rerun. See `ls109`,
+  `lsmut109d`, `lsmr109` and `sc110ev`. Native correspondence and
+  allocation behavior remain distinct gates.
+* The reviewed combination at `2af3232e6` matched 12 donor files
+  and all four source projections. The graph matrix covered 224
+  comparisons on the two Darwin targets. The CLI reports agreed on
+  3,017 checkout sources. Arm64 linked. AMD64 only compiled objects.
+  The 28 Wrike and result tests passed. See `dgraw107b`, `dgproj107`,
+  `dgmatrix107`, `dgguard108`, `dgexe108`, `dgg108` and `dgt109`.
+  The launch checks on matching hosts and all independent restrictions
+  remain in force.
+* A disposable Git rehearsal at `2871b59a9` used local fixtures and
+  denied network access. The initial harness expected a trailing
+  description on an uninitialized module and an extra Odin directory
+  in Gekko. The corrected harness used the exact module path and its
+  tracked color source. It showed the missing inputs with a shallow
+  history, absent submodules and missing nested checkouts. With full
+  recursive checkout all 26 gitlinks matched. The legacy writer archive
+  and three historical Raven references were available. See
+  `cireh110`, `cireh110b` and `cireh110c`. The hosted job and final
+  suite still require their own results.
