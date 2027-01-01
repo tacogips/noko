@@ -4682,13 +4682,21 @@ private theorem shortDecimalExact (xs : Bytes) (value : Nat)
   | nil => rfl
   | cons c rest ih =>
     have digit : decimalByte c := digits c (List.mem_cons.mpr (Or.inl rfl))
-    have lower : 48 ≤ c.toNat := digit.1
-    have upper : c.toNat ≤ 57 := digit.2
-    have accepted : ¬ (c.toNat < 48 ∨ 57 < c.toNat) := by omega
+    have accepted : ¬ (c.toNat < 48 ∨ 57 < c.toNat) := by
+      intro rejected
+      rcases rejected with tooSmall | tooLarge
+      · exact (Nat.not_lt.mpr digit.1) tooSmall
+      · exact (Nat.not_lt.mpr digit.2) tooLarge
     have later : ∀ b ∈ rest, decimalByte b := fun b mem =>
       digits b (List.mem_cons.mpr (Or.inr mem))
-    rw [shortDecimal, ite_eq_right accepted, decimalFold]
-    exact ih (value * 10 + (c.toNat - 48)) later
+    let next := value * 10 + (c.toNat - 48)
+    have shortStep : shortDecimal value (c :: rest) = shortDecimal next rest := by
+      simp only [shortDecimal, ite_eq_right accepted, next]
+    have foldStep : decimalFold value (c :: rest) = decimalFold next rest := rfl
+    calc
+      shortDecimal value (c :: rest) = shortDecimal next rest := shortStep
+      _ = some (decimalFold next rest) := ih next later
+      _ = some (decimalFold value (c :: rest)) := congrArg some foldStep.symm
 
 private theorem readDecimalExact (w : Bytes) (n : Int) (lo : 1 ≤ n) (hi : n ≤ 1000)
     (width : w.length ≤ 4) (positive : 0 < w.length) (digits : ∀ c ∈ w, decimalByte c)
