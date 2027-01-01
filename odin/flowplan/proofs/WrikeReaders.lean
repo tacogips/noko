@@ -266,11 +266,15 @@ private theorem splitSpaceExact (b : Bytes) :
       | mk ws suffix =>
         rw [h] at ih
         obtain ⟨parts, all, stop⟩ := ih
-        simp only [splitSpace, if_pos white, h, List.cons_append, List.all_cons,
-          white, Bool.true_and]
-        exact ⟨congrArg (List.cons c) parts, all, stop⟩
+        have split : splitSpace (c :: rest) = (c :: ws, suffix) := by
+          rw [splitSpace, ite_eq_left white, h]
+        rw [split]
+        refine ⟨congrArg (List.cons c) parts, ?_, stop⟩
+        change (jsonSpace c && ws.all jsonSpace) = true
+        rw [white]
+        exact all
     · have stop : jsonSpace c = false := Bool.eq_false_iff.mpr white
-      simp only [splitSpace, if_neg white]
+      rw [splitSpace, ite_eq_right white]
       refine ⟨rfl, rfl, ?_⟩
       intro a tail eq
       cases eq
@@ -330,8 +334,8 @@ private theorem nextDigits (a : Nat) (c : UInt8) (rest z : Bytes)
   have n58 := different 58 (Or.inr (by decide))
   have n44 := different 44 (Or.inl (by decide))
   have n34 := different 34 (Or.inl (by decide))
-  simp only [nextBare, if_neg n0, if_neg n123, if_neg n125, if_neg n58,
-    if_neg n44, if_neg n34]
+  rw [nextBare, ite_eq_right n0, ite_eq_right n123, ite_eq_right n125,
+    ite_eq_right n58, ite_eq_right n44, ite_eq_right n34]
   change (match scanDec a ((c :: rest) ++ z) with
     | .success tok tail => Step.success (tokenLook tok tail)
     | .invalidNumber _ _ | .outside => Step.outside) = _
@@ -340,18 +344,20 @@ private theorem nextDigits (a : Nat) (c : UInt8) (rest z : Bytes)
 -- Exact source slice at a cursor already known to be following the prefix.
 -- The caller supplies the observed raw token, never an expected key or value
 -- to the reader.
-private theorem tokenLookSlice (prefix raw suffix : Bytes) (kind : K)
+private theorem tokenLookSlice (written raw suffix : Bytes) (kind : K)
     (err : Option TokenError) :
-    let b := prefix ++ raw ++ suffix
-    let look := tokenLook ⟨kind, raw, prefix.length⟩ suffix err
-    (b.drop prefix.length).take look.token.raw.length = look.token.raw ∧
+    let b := written ++ raw ++ suffix
+    let look := tokenLook ⟨kind, raw, written.length⟩ suffix err
+    (b.drop written.length).take look.token.raw.length = look.token.raw ∧
     b.drop look.after.offset = look.after.rest ∧
     look.after.offset = look.token.stop ∧
     look.after.offset ≤ b.length := by
   dsimp [tokenLook, Tok.stop]
   refine ⟨?_, ?_, rfl, ?_⟩
-  · rw [List.append_assoc, dropWrittenPrefix, takeWrittenPrefix]
-  · rw [← List.length_append, dropWrittenPrefix]
+  · rw [List.append_assoc, dropWrittenPrefix written (raw ++ suffix), takeWrittenPrefix]
+  · have offset : written.length + raw.length = (written ++ raw).length := by
+      simp only [List.length_append]
+    rw [offset, dropWrittenPrefix]
   · simp only [List.length_append]
     omega
 
@@ -399,8 +405,9 @@ theorem quotedInteriorCanonical {body decoded : Bytes}
   | @pair hi lo body out _ _ _ ih =>
     exact canonicalAppend (hexUnitCanonical hi) (canonicalAppend (hexUnitCanonical lo) ih)
 
-private theorem quotedCanonical (t : Ranges) (x : Bytes) : CanonicalUtf8 (quoted t x) :=
-  canonicalAppend (asciiCanonical [34] rfl)
+private theorem quotedCanonical (t : Ranges) (x : Bytes) : CanonicalUtf8 (quoted t x) := by
+  rw [quoted, List.append_assoc]
+  exact canonicalAppend (asciiCanonical [34] rfl)
     (canonicalAppend (quotedInteriorCanonical (quoteBodyInterior t x.length x))
       (asciiCanonical [34] rfl))
 
@@ -429,7 +436,8 @@ private theorem wireGuardPass (b : Bytes) (limit : Nat) (canonical : CanonicalUt
     subst c
     have valid := (frozenUtf8Validity (123 :: rest)).2 canonical
     have noBOM : bom (123 :: rest) = false := rfl
-    simp [preflight, tokenizerStart, valid, noBOM, Nat.not_lt.mpr bound]
+    have within : ¬limit < rest.length + 1 := Nat.not_lt.mpr bound
+    simp [preflight, tokenizerStart, valid, noBOM, within]
 
 theorem nextSavedQuote {u : Inputs V} {v : View V}
     {s : Selection Options} {r : Request R} (t : Ranges)
@@ -468,8 +476,17 @@ theorem stringPasses (fuel depth nodes a : Nat) (raw value z : Bytes) (look : Lo
     coreValue (fuel + 1) depth (tokenLook ⟨.str, raw, a⟩ z) =
       .success (.str value, ⟨depth, depth, []⟩, look) := by
   constructor
-  · simp [wireValue, wireToken, tokenLook, Tok.stop, stepMonad, Step.bind, room, wire]
-  · simp [coreValue, tokenLook, Tok.stop, stepMonad, Step.bind, following, read]
+  · rw [wireValue]
+    change (if nodes = 200000 then Step.refuse .nodes a
+      else if wireString raw then Step.success (W.mk (nodes + 1) depth [], C.mk (a + raw.length) z)
+      else Step.refuse .token a) = _
+    rw [ite_eq_right room, ite_eq_left wire]
+  · rw [coreValue]
+    change Step.bind (next ⟨a + raw.length, z⟩) (fun followingLook =>
+      match coreRead raw with
+      | some text => Step.success (J.str text, P.mk depth depth [], followingLook)
+      | none => Step.outside) = _
+    rw [following, read] <;> rfl
 
 theorem integerPasses (fuel depth nodes a : Nat) (raw z : Bytes) (n : Int) (look : Look)
     (room : nodes ≠ 200000) (wire : wireInteger raw = true)
@@ -480,8 +497,17 @@ theorem integerPasses (fuel depth nodes a : Nat) (raw z : Bytes) (n : Int) (look
     coreValue (fuel + 1) depth (tokenLook ⟨.integer, raw, a⟩ z) =
       .success (.integer n, ⟨depth, depth, []⟩, look) := by
   constructor
-  · simp [wireValue, wireToken, tokenLook, Tok.stop, stepMonad, Step.bind, room, wire]
-  · simp [coreValue, tokenLook, Tok.stop, stepMonad, Step.bind, following, read]
+  · rw [wireValue]
+    change (if nodes = 200000 then Step.refuse .nodes a
+      else if wireInteger raw then Step.success (W.mk (nodes + 1) depth [], C.mk (a + raw.length) z)
+      else Step.refuse .token a) = _
+    rw [ite_eq_right room, ite_eq_left wire]
+  · rw [coreValue]
+    change Step.bind (next ⟨a + raw.length, z⟩) (fun followingLook =>
+      match coreInt raw with
+      | some value => Step.success (value, P.mk depth depth [], followingLook)
+      | none => Step.outside) = _
+    rw [following, read] <;> rfl
 
 private def expectedScopeKey : ReadOp → Kind → Option Bytes
   | .tasksList, .account | .foldersList, .account | .attachmentsList, .account =>
