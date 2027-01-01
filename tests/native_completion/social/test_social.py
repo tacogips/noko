@@ -1,5 +1,5 @@
 """Offline controls for the social matrix, build custody and peer dispatch."""
-from collections import Counter
+from collections import Counter, deque
 import contextlib
 import hashlib
 import importlib.util
@@ -9,12 +9,14 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import ssl
 import subprocess
 import sys
 import tempfile
+from threading import Lock
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 
 HERE = Path(__file__).resolve().parent
@@ -26,6 +28,7 @@ SUPPORT = HERE.relative_to(ROOT)
 MATRIX = json.loads((HERE / "matrix.json").read_text())
 X_TLS = "odin/connectors/soceffects/processing_tls_fixture.py"
 X_READER = "odin/connectors/x/reader_probe/probe.py"
+OLD_X_READER_SHA256 = "947283af9f6f69b753d56353b2b36bf4dd953b2a0e83b184ea119015fffb69e7"
 X_EXECUTION_TLS = "odin/connectors/x/execution_tls_fixture.py"
 X_SUITE = "tests/socialnative/x"
 X_PROBE = f"{X_SUITE}/probe.py"
@@ -110,6 +113,177 @@ class PeerControls(unittest.TestCase):
         for name, digest in MATRIX["sha256"].items():
             with self.subTest(name=name):
                 self.assertEqual(hashlib.sha256((ROOT / name).read_bytes()).hexdigest(), digest)
+
+    def reader_request(self, payload, write, *, status=200):
+        peer = object.__new__(reader.Peer)
+        peer.server = SimpleNamespace(lock=Lock(), seen=[], replies=deque([(status, payload)]))
+        peer.command = "GET"
+        peer.path = "/2/tweets/sample/stream"
+        peer.headers = {"Host": "api.x.com", "Authorization": "Bearer synthetic-reader"}
+        peer.wfile = SimpleNamespace(write=write)
+        peer.send_response = Mock()
+        peer.send_header = Mock()
+        peer.end_headers = Mock()
+        return peer
+
+    def check_reader_response(self, peer, status, body_header):
+        self.assertEqual(peer.protocol_version, "HTTP/1.1")
+        self.assertTrue(peer.close_connection)
+        self.assertFalse(peer.server.replies)
+        self.assertEqual(peer.server.seen, [
+            ("GET", "api.x.com", "/2/tweets/sample/stream", "Bearer synthetic-reader"),
+        ])
+        peer.send_response.assert_called_once_with(status)
+        self.assertEqual(peer.send_header.call_args_list, [call("Connection", "close"), call(*body_header)])
+        peer.end_headers.assert_called_once_with()
+
+    def check_reader_chunks(self, payload, expected, chunks_per_write):
+        offset = writes = encoded_bytes = 0
+        sizes = Counter()
+        ended = False
+
+        def write(data):
+            nonlocal offset, writes, encoded_bytes, ended
+            if ended:
+                self.fail("output after the chunk terminator")
+            if offset == len(expected):
+                self.assertEqual(data, b"0\r\n\r\n")
+                ended = True
+            else:
+                count = min(chunks_per_write, len(expected) - offset)
+                if (len(data) != 6 * count
+                        or data[0::6] != b"1" * count
+                        or data[1::6] != b"\r" * count
+                        or data[2::6] != b"\n" * count
+                        or data[3::6] != expected[offset:offset + count]
+                        or data[4::6] != b"\r" * count
+                        or data[5::6] != b"\n" * count):
+                    self.fail(f"unexpected chunk encoding or write boundary at byte {offset}")
+                offset += count
+            writes += 1
+            encoded_bytes += len(data)
+            sizes[len(data)] += 1
+            return len(data)
+
+        peer = self.reader_request(payload, write)
+        peer.do_GET()
+        self.check_reader_response(peer, 200, ("Transfer-Encoding", "chunked"))
+        self.assertEqual(offset, len(expected))
+        self.assertTrue(ended)
+        return writes, encoded_bytes, sizes
+
+    def test_reader_batches_only_the_oversized_fixture_with_exact_one_byte_chunks(self):
+        expected = b'{"data":{"id":"99","text":"' + b"x" * (1 << 20) + b'"}}\n'
+        self.assertEqual(len(expected), 1048607)
+        self.assertEqual(reader._OVERSIZED_LINE, expected)
+        self.assertEqual(self.check_reader_chunks(reader._OVERSIZED_LINE, expected, 1024),
+                         (1026, 6291647, {6144: 1024, 186: 1, 5: 1}))
+
+        equal_copy = bytes(bytearray(expected))
+        self.assertIsNot(equal_copy, reader._OVERSIZED_LINE)
+        self.assertEqual(self.check_reader_chunks(equal_copy, expected, 1),
+                         (1048608, 6291647, {6: 1048607, 5: 1}))
+
+    def test_reader_keeps_small_stream_writes_separate(self):
+        selected = '{"data":{"id":"43","text":"é","hidden":"private"}}'.encode()
+        for name, payload in (
+            ("fragment", b'{"data":{"id":"42","text":"'),
+            ("CRLF selection", b"\r\n" + selected + b"\r\n"),
+            ("closed", selected + b"\n"),
+            ("cancelled", (selected + b"\n") * 2),
+            ("blank", b"\n"),
+            ("saved", selected + b"\n"),
+        ):
+            with self.subTest(name=name):
+                count = len(payload)
+                self.assertEqual(self.check_reader_chunks(payload, payload, 1),
+                                 (count + 1, 6 * count + 5, {6: count, 5: 1}))
+
+    def test_reader_keeps_nonbytes_json_and_content_length(self):
+        data = b'{"title": "not authorized"}'
+        write = Mock(return_value=len(data))
+        peer = self.reader_request({"title": "not authorized"}, write, status=403)
+        peer.do_GET()
+        self.check_reader_response(peer, 403, ("Content-Length", str(len(data))))
+        write.assert_called_once_with(data)
+
+    def test_reader_disconnects_stop_output_in_both_paths(self):
+        for payload, size in ((reader._OVERSIZED_LINE, 6144), (b"abc", 6)):
+            for disconnect in (BrokenPipeError, ConnectionResetError, ssl.SSLError):
+                with self.subTest(size=size, disconnect=disconnect):
+                    write = Mock(side_effect=[size, disconnect("fixture disconnect")])
+                    peer = self.reader_request(payload, write)
+                    peer.do_GET()
+                    self.check_reader_response(peer, 200, ("Transfer-Encoding", "chunked"))
+                    self.assertEqual([len(args[0]) for args, _ in write.call_args_list], [size, size])
+
+    def test_reader_grouped_short_writes_and_unrelated_errors_escape(self):
+        for outcome in (6143, OSError("fixture writer failure")):
+            with self.subTest(outcome=outcome):
+                write = Mock(side_effect=[6144, outcome])
+                peer = self.reader_request(reader._OVERSIZED_LINE, write)
+                with self.assertRaises(OSError) as caught:
+                    peer.do_GET()
+                self.assertIs(type(caught.exception), OSError)
+                if isinstance(outcome, OSError):
+                    self.assertIs(caught.exception, outcome)
+                self.assertEqual([len(args[0]) for args, _ in write.call_args_list], [6144, 6144])
+
+    def test_reader_pin_rejects_stale_matrix_and_one_byte_drift_at_plan_and_complete(self):
+        with tempfile.TemporaryDirectory(prefix="social-reader-pin-") as directory:
+            root = Path(directory)
+            support = root / SUPPORT
+            for name in (*MATRIX["sha256"], SUPPORT / "coverage.py", SUPPORT / "matrix.json",
+                         "tests/native_tests.py", "scripts/check_modes.py"):
+                target = root / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(ROOT / name, target)
+
+            evidence = root / "evidence"
+            logs = evidence / "logs"
+            logs.mkdir(parents=True)
+            log = logs / "frozen-discovery.log"
+            log.write_text("offline fixture\n\nExit status: 0\n")
+            for name, contents in {
+                "planned-cases": "frozen-discovery\n",
+                "dispatch.tsv": "frozen-discovery\tfrozen-discovery\n",
+                "planned-selections.tsv": "",
+                "build-plan.json": '{"labels": {}, "builds": {}}',
+                "cases.tsv": "case\texit\nfrozen-discovery\t0\n",
+                "selections.tsv": "",
+                "commands.tsv": f"command\texit\tlog\nfrozen-discovery\t0\t{log}\n",
+            }.items():
+                (evidence / name).write_text(contents)
+
+            def check_coverage(status, stderr=""):
+                for stage in ("plan", "complete"):
+                    with self.subTest(stage=stage):
+                        result = subprocess.run(
+                            [sys.executable, "-IB", support / "coverage.py",
+                             stage, evidence, "none", "frozen-discovery"],
+                            cwd=root, env={"LC_ALL": "C"}, stdin=subprocess.DEVNULL,
+                            capture_output=True, text=True, timeout=15, check=False,
+                        )
+                        self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                         (status, "", stderr))
+
+            matrix = support / "matrix.json"
+            current_matrix = matrix.read_bytes()
+            digest = MATRIX["sha256"][X_READER].encode("ascii")
+            self.assertNotEqual(digest, OLD_X_READER_SHA256.encode("ascii"))
+            self.assertEqual(current_matrix.count(digest), 1)
+            probe = root / X_READER
+            current_probe = probe.read_bytes()
+            self.assertTrue(current_probe.endswith(b"\n"))
+            diagnostic = f"Social coverage: social control input differs: {X_READER}\n"
+            check_coverage(0)
+            matrix.write_bytes(current_matrix.replace(digest, OLD_X_READER_SHA256.encode("ascii"), 1))
+            check_coverage(1, diagnostic)
+            matrix.write_bytes(current_matrix)
+            probe.write_bytes(current_probe[:-1] + b" ")
+            check_coverage(1, diagnostic)
+            probe.write_bytes(current_probe)
+            check_coverage(0)
 
     def test_x_race_report_rejects_leaks_wrong_image_and_missing_or_late_prediction(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -683,6 +857,26 @@ for row in {x_decoder_tls.ROWS[:-1]!r}:
         self.assertEqual([kind for kind, *_ in self.records()], ["compile"])
         log = evidence / "logs/googlemarketing-driver-build.log"
         self.assertTrue(log.read_text().endswith("\nExit status: 19\n"))
+
+    def test_reader_pin_refuses_frozen_discovery_before_dispatch(self):
+        probe = (ROOT / X_READER).read_bytes()
+        self.put(X_READER, probe)
+        matrix = self.root / SUPPORT / "matrix.json"
+        data = json.loads(matrix.read_text())
+        data["sha256"][X_READER] = MATRIX["sha256"][X_READER]
+        matrix.write_text(json.dumps(data))
+        self.check_exit(self.launch("frozen-discovery"), 0)
+        observed = self.records()
+        self.assertEqual([kind for kind, *_ in observed], [str(SUPPORT / "frozen.py")])
+        shutil.rmtree(self.evidence)
+
+        self.put(X_READER, probe[:-1] + b" ")
+        result = self.launch("frozen-discovery")
+        evidence = self.check_exit(result, 1)
+        self.assertIn(f"Social coverage: social control input differs: {X_READER}", result.stderr)
+        self.assertEqual(coverage.rows(evidence / "cases.tsv"), [["case", "exit"]])
+        self.assertEqual(coverage.rows(evidence / "commands.tsv"), [["command", "exit", "log"]])
+        self.assertEqual(self.records(), observed)
 
     def test_peer_drift_and_forged_empty_instagram_success_refuse(self):
         self.peer(IG_TLS, "pass")

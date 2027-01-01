@@ -3,6 +3,7 @@
 
 import argparse
 from collections import deque
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 from pathlib import Path
@@ -11,6 +12,17 @@ import ssl
 import subprocess
 import tempfile
 from threading import Lock, Thread
+
+
+_OVERSIZED_LINE: bytes = b'{"data":{"id":"99","text":"' + b"x" * 1048576 + b'"}}\n'
+
+
+def _write_oversized(write: Callable[[bytes], int]) -> None:
+    for offset in range(0, len(_OVERSIZED_LINE), 1024):
+        batch = _OVERSIZED_LINE[offset:offset + 1024]
+        written = write(b"".join(b"1\r\n" + bytes((byte,)) + b"\r\n" for byte in batch))
+        if written != 6 * len(batch):
+            raise OSError("short oversized fixture write")
 
 
 class Peer(BaseHTTPRequestHandler):
@@ -32,8 +44,11 @@ class Peer(BaseHTTPRequestHandler):
             self.send_header("Transfer-Encoding", "chunked")
             self.end_headers()
             try:
-                for byte in payload:
-                    self.wfile.write(b"1\r\n" + bytes((byte,)) + b"\r\n")
+                if payload is _OVERSIZED_LINE:
+                    _write_oversized(self.wfile.write)
+                else:
+                    for byte in payload:
+                        self.wfile.write(b"1\r\n" + bytes((byte,)) + b"\r\n")
                 self.wfile.write(b"0\r\n\r\n")
             except (BrokenPipeError, ConnectionResetError, ssl.SSLError):
                 pass
@@ -187,7 +202,7 @@ def exercise(driver, private, cert, peer):
     assert len(cancelled) == 2 and cancelled[-1] == "1 1 Cancelled", cancelled
     assert len(wire()) == 1
 
-    replies((200, b'{"data":{"id":"99","text":"' + b"x" * 1048576 + b'"}}\n'))
+    replies((200, _OVERSIZED_LINE))
     assert invoke(*sample) == ["1 0 Invalid"]
     assert len(wire()) == 1
 
