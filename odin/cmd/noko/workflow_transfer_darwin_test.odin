@@ -2292,7 +2292,7 @@ Checked_Row :: struct {
 	name: string,
 	shape: Checked_Shape,
 	failures: bit_set[Checked_Role],
-	alias, retained, quarantine: bool,
+	alias, retained, quarantine, catalog_store: bool,
 }
 
 @(private = "file")
@@ -2338,7 +2338,7 @@ checked_fixture :: proc(f: ^Checked_Fixture, base: string, a: mem.Allocator) -> 
 			parent_c := c_of(parent, a) or_return
 			if !setup_mkdir({}, parent_c) {return false}
 		}
-		if f.row.shape == .Catalog {parent = string(f.disk.config)}
+		if f.row.shape == .Catalog {parent = string(f.disk.store if f.row.catalog_store else f.disk.config)}
 		f.destination = parent
 		if f.row.shape == .Bundle || f.row.shape == .New_Bundle || f.row.shape == .Public {
 			f.target = child_of(parent, "workflow.json", a) or_return
@@ -2936,7 +2936,8 @@ checked_transfers :: proc(t: ^testing.T, directory: string) {
 		{name = "new private bundle cleanup", shape = .New_Bundle, failures = {.Parent, .Store}},
 		{name = "missing workflow", shape = .Missing, failures = {.Store}},
 		{name = "public bundle close", shape = .Public, failures = {.Parent, .Config}},
-		{name = "catalog directory", shape = .Catalog, failures = {.Parent, .Store}},
+		{name = "catalog config directory", shape = .Catalog, failures = {.Parent, .Store}},
+		{name = "catalog store directory", shape = .Catalog, failures = {.Parent, .Config}, catalog_store = true},
 		{name = "symlink target", shape = .Link, failures = {.Parent, .Store}},
 		{name = "parent sync classifier", shape = .Sync_Classifier, failures = {.Parent}},
 		{name = "direct source parent", shape = .Direct, failures = {.Parent}},
