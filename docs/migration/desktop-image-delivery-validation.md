@@ -4,7 +4,7 @@ Design against `b3a41081556cb72e0e0ce1b00e2d5e1e68c36df1`. Take only the supplie
 
 ## Private interface
 
-Add only a standard-library comparison in `odin/cmd/noko-desktop-image/release_launcher.py` and an independent consumer in `tests/desktop_image/test_delivery_validation.py` in the implementation slice. No entry point, import-time work beyond definitions, launcher imports, Odin dependency changes, environment access, file or process operations, logging or callbacks. Python checks the envelope. Odin retains every product, admission and receipt decision.
+Keep the standard-library comparison in `odin/cmd/noko-desktop-image/release_launcher.py` and its independent consumer in `tests/desktop_image/test_delivery_validation.py`. No entry point, import-time work beyond definitions, launcher imports, Odin dependency changes, environment access, file or process operations, logging or callbacks. Python checks the envelope. Odin retains every product, admission and receipt decision.
 
 ```python
 @dataclass(frozen=True, slots=True)
@@ -37,7 +37,7 @@ The independent caller supplies the full reviewed VERSION and floor and selected
 Use this closed JSON schema by example for all three bodies. Replace V and the five table variables with their string contents, and the example 42 with N as an unquoted decimal integer. Empty cells shown as `""` mean a present empty string. Require every key exactly once and no other keys at either level.
 
 ```json
-{"verb":"OP","status":"ok","version":"V","build_number":42,"sequence":0,"build_pin":"BP","bundle_pin":"SP","current":"","previous":"","state":"","tree_digest":"TREE","phase":"PH","transaction":"","review":"","provisioning":"unprovisioned","decision":"Allow","primary":"None","cleanup":"None","passkeys_available":false,"recovery_required":false,"remaining":[],"changes":null,"plan":{"artifact":"","entitlements":"","cask":"","actions":[]}}
+{"verb":"OP","status":"ok","version":"V","build_number":42,"sequence":0,"build_pin":"BP","bundle_pin":"SP","current":"","previous":"","state":"","tree_digest":"TREE","phase":"PH","transaction":"","review":"","provisioning":"unprovisioned","decision":"Allow","primary":"None","cleanup":"None","passkeys_available":false,"recovery_required":false,"remaining":[],"changes":[],"plan":{"artifact":"","entitlements":"","cask":"","actions":[]}}
 ```
 
 | Supplied slot and intended delivery argv | OP | BP | SP | TREE | PH |
@@ -48,7 +48,21 @@ Use this closed JSON schema by example for all three bodies. Replace V and the f
 
 In particular the stage output has **no build pin value**. Reject an echoed B there. Both later rows must independently match S and T. The state root is absent, so state_text returns the empty string. Installer receipt parsing would require a root. The image command's string-only 4096-byte result, delivery package plan and abbreviated encoding-failure body are also different protocols.
 
-One serializer detail needs independent confirmation. Output assigns backed zero-length slices to remaining and plan.actions and leaves changes nil outside preview. The schema shows the expected nil spelling `null`. [launcher_receipt.py](../../odin/cmd/noko-desktop-delivery/launcher_receipt.py) permits either null or [] for changes and the managed launcher fixture uses null. Neither establishes the pinned core:encoding/json bytes. Before accepting the implementation, require raw successful delivery captures for all three from the pinned command, including the empty fields and LF. Freeze the observed spelling in the independent vectors and validator. If different, keep acceptance open for review of the precise correction. Do not silently accept both, omit keys or change the emitter. The comparison and synthetic controls can be developed independently of that evidence.
+## Serializer correction and evidence
+
+The reviewed design at `e6d84f6c7794e33022ea3e1f560637f462d1f823` inferred `null` from a nil slice. At `de45db4acd87f0d6979cf6ddba2f8c32bf141f9c` the validator and its three literals shared that assumption. Preserve the original review, `native-image-delivery-validation.json` and `idlv93a.log` under the supplied `.riela/incoming` evidence. The 17 green tests only established agreement with those fixtures.
+
+Retain `dout94a.py`, `dout94a.log`, raw `command.out` and `command.err` unchanged alongside that evidence. At the same implementation revision with Odin `dev-2026-12-nightly:709b1cf`, a test-only overlay called the unmodified `report :: proc(request: dd.Request, result: Result, allocator: mem.Allocator) -> int` on three synthetic success values. The probe owned the arena through all calls and destroyed it once. Outside preview, `Output.changes` stays nil while `remaining` and `plan.actions` have backed zero-length slices. All three fields serialized as empty arrays in every row.
+
+| Formatter row including LF | Bytes | SHA-256 |
+| --- | ---: | --- |
+| build | 567 | `b5cc1f188d609f519971a4065bb8b59fe6123a5e18ec915ea7c84c17ef2107b2` |
+| stage | 631 | `36084547c84c1292858829b42ee0ef168f824f32f9ede0e03266f5842d2b780c` |
+| inspect | 633 | `59f467f9c353682dd46c366c979cb593d9cafd896d610cb8ff04aa4aee5999a6` |
+
+Each report returned zero and the Odin test exited zero. The outer comparison logged three literal mismatches, `accepted False` and a final `AssertionError`. Keep that failure. The 1831 stdout bytes belong to one test process with 656 bytes of runner diagnostics. Its synthetic per-row zero exits and empty stderr are comparison inputs only. It never executed the three delivery operations.
+
+Limit the implementation correction to the two private files above. In `_body_matches` change only the expected `"changes": None` to `"changes": []`. Existing `_matches` requires exact type and equality, so only an empty list qualifies. In each hand-authored `BUILD`, `STAGE` and `INSPECT` literal replace the sole `"changes":null` with `"changes":[]` and update the provisional comment. That substitution alone gives byte equality including LF. Never rewrite incoming bytes, default a missing field, accept both spellings or use truthiness. Leave the emitter, actual launchers, unrelated consumers and fixtures untouched. In particular [launcher_receipt.py](../../odin/cmd/noko-desktop-delivery/launcher_receipt.py) keeps its existing tolerance for both forms and its managed fixture keeps null.
 
 ## Bounded rejection
 
@@ -70,4 +84,13 @@ The coordinator can run `python3 -B -m unittest discover -s tests/desktop_image 
 * Swap slots, repeat a verb, substitute package or image output, change phase, status, decision, either error, either flag, state, sequence, transaction, review, provisioning, inventory or plan. Remove each key, inject members, duplicate equal or conflicting keys including escaped aliases in plan, and substitute null, bool, number, string, array and object across types.
 * Cover absent tuples, wrong arity, mutable buffers, False or missing exit, negative signal, nonzero exit and one diagnostic byte through overflow. Reject every truncation, BOM, invalid UTF-8, CRLF, missing or extra LF, space after the object, NUL, concatenation, long integers, exponents, NaN, deep nesting and excess bytes. Pad inside a valid object to exactly 262144 with spaces, then add one. A later clean call must be independent of a rejection.
 
-This is bounded decoding and equality only. No new state machine or exact algorithm, hence no additional Quint or Lean obligation. Preserve all existing proof, model, replay, refutation, mutation, dry golden, command journey, custody, safety, package, importer, mode, sanitizer and integration gates. The coordinator retains those checks, independent review and final default and release suites. Require the exact checked revision, complete logs and terminal exit statuses. No tests, builds or formal checks ran for this design.
+Keep all 17 tests. Add these controls in `DeliveryValidationTest` with the other two slots clean for each single-row mutation.
+
+* `test_changes_empty_array_only` requires exactly one literal `"changes":[]` per golden and a matching triple. Reject the original null spelling in each slot separately and in all three together. Reject missing changes, `false`, `0`, `""`, `{}`, `[{}]` and `[null]`. Include a nonempty changes list in `test_wrong_values_of_the_right_type`. Keep the cross-type sweep and independently reject null and nonempty values for remaining and plan.actions.
+* `test_duplicate_changes` rejects a second changes key with either `[]` or `null`, before and after the original, including the escaped key `"\u0063hanges"`. Require a clean triple to pass again after refusal.
+
+Separately, the coordinator must compare the three preserved stdout lines in order, retaining LF, against the corrected independent literals byte for byte and require the synthetic triple to match `EXPECTED`. Keep this evidence comparison outside the unit suite and production code. Object order and spacing remain flexible in the validator.
+
+**Acceptance remains open.** Require independent review of the amendment and corrected implementation, plus real offline receipts from the pinned, unmodified delivery command for build, stage and inspect under the reviewed custody rules. Record exact argv, independent expectations, child identity, completed wait, converted zero exit, complete raw stdout including LF and empty stderr for each, with cleanup evidence. Check every field against the table and the actual independent run observations, including all three empty arrays. Synthetic hashes apply only to the formatter fixture. Missing independent inputs, unavailable command evidence or any discrepancy leaves the gate open for review. No probe, fixture or comparison grants authority or replaces the sole launcher receipt.
+
+This is bounded decoding and equality only. No new state machine or exact algorithm, hence no additional Quint or Lean obligation. Preserve all existing proof, model, replay, refutation, mutation, dry golden, command journey, custody, safety, package, importer, mode, sanitizer and integration gates. The coordinator retains those checks, independent review and final default and release suites. Require the exact checked revision, complete log paths and terminal exit statuses. No tests, builds or formal checks ran for this design.
