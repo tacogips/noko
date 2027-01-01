@@ -2224,3 +2224,29 @@ operation cases including PTY, loopback and offscreen pixels, plus both
 row probe sanitizers. This was the task body with prepared binaries.
 The prerequisite package, delivery, release and integration gates remain
 open.
+
+## Browser launch baseline before the Raven update
+
+At `08109ebd2` the current Raven remains `9fb5bc05`. The launch manifest
+now records ten current gitlinks, the two prepared library directories,
+the Inbox task and source changes and the current Odin dependency graphs.
+Only the raw manifest digest changed in the gate. Independent review
+accepted the baseline for the separate Raven comparison.
+
+The local inventory includes 3,395 files. Three data files loaded by name
+were added to the inventory before confirming the last six exports.
+The verified compiler reports cover all seven entries on both Darwin
+architectures. The Intel test links that needed SQLite used a supplemental
+x86_64 archive from the same amalgamation and flags. The earlier link
+failure remains in the record. Object exports do not show application
+execution. All eight browser gate controls passed and reversing the
+reviewed changes recovered both original files exactly.
+
+* `bracc281.log` has SHA-256
+  `c439aea85872cc01380af44aae123fe3cbdcc26796fcaba7813bbacde5cfdee6`.
+* `bratest283.log` has SHA-256
+  `349c666e46bfd24e553c05469e77e88a7dc3c958b4be3a5c2252ea62694cee96`.
+
+The older account-binding search without a verdict remains open. This
+inventory gives no credit for the launch gate, authenticated browser
+operations, a new Raven revision or the final suite.
