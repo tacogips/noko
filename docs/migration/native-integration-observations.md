@@ -1485,3 +1485,32 @@ inventories matched, the safety scan found no issues in 4,045 files and
 the mode checks passed. See `dp118`, `dt118`, `dt119`, `dj119b`, `sdj118`
 and `vc119`. These observations leave D55 open for the provider pin,
 mounted results, CLI comparisons and the unchanged aggregate gates.
+
+## Descendant progress on 2027-01-01
+
+The provider reference is `5d798bf55b7e1a75a92e1d21e7cb6690c3e83d3f`
+on odin-graphql's `integration/bounded-query-result-20270101` branch.
+At `9f6193715`, the process comparison passed the 64/65-edge and
+256/257-entry boundaries, restart and recovery, isolation, inline
+families, sibling order and damaged stores. Both debug executables
+selected 3,017 checkout files. The native compiler report and the
+Darwin AMD64 object report each matched their expected file sets.
+Only the ARM64 binaries ran. Logs include `ddriv129`, `ddrun129`,
+`dobj129`, `dgraph129` and `dtweb125` for the six dispatch tests.
+
+The first native run in `dm126` failed on three deep response reads in
+one test. The standard JSON reader stops at 128 nested containers. The
+fixture repair at `9858620f7` changed only that test source. The same ten
+selected tests passed with fatal memory checks in `dm129`. The private
+controls in `drctrl130b` accepted four equivalent representations,
+rejected eight malformed inputs and caught eight changes to observed
+values or relationships. The host limits and the expected trees stand.
+Eight browser gate controls passed. The safety scan found no issues in
+4,049 files. Mode checks passed. See `dgate130` and `dsafe130`.
+
+The independent stage projections and actual ledger agree at
+`fcb65bcb9`. The 31 tests passed. The audit retained all 2,315 historical
+records and their open dispositions. The commit-specific result and its
+digest are recorded in `ldcd130`. This checkpoint covers the debug
+comparisons and projections above. Full GraphQL, installed browser,
+remaining consumer and final integration gates are still open.
