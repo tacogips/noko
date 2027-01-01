@@ -3295,165 +3295,333 @@ private theorem fixturePassesTasksGet :
 
 section
 
-local notation "wrFB" => (fixtureBytes Fixture.foldersSpace)
-local notation "wrFS25" => ([] : Bytes)
-local notation "wrFS24" => (([125] : Bytes) ++ wrFS25)
-local notation "wrFS23" => (([125] : Bytes) ++ wrFS24)
-local notation "wrFS20" => (literal "\"S\"" ++ wrFS23)
-local notation "wrFS19" => (([58] : Bytes) ++ wrFS20)
-local notation "wrFS10" => (literal "\"spaceId\"" ++ wrFS19)
-local notation "wrFS9" => (([123] : Bytes) ++ wrFS10)
-local notation "wrFS8" => (([58] : Bytes) ++ wrFS9)
-local notation "wrFS1" => (literal "\"scope\"" ++ wrFS8)
-local notation "wrFS0" => (([123] : Bytes) ++ wrFS1)
+private theorem wrFFoldersSpaceSuffix0 :
+    List.drop 0 (fixtureBytes Fixture.foldersSpace) =
+      (([123] : Bytes) ++ (literal "\"scope\"" ++ (([58] : Bytes) ++ (([123] : Bytes) ++
+      (literal "\"spaceId\"" ++ (([58] : Bytes) ++ (literal "\"S\"" ++ (([125] : Bytes) ++
+      (([125] : Bytes) ++ ([] : Bytes)))))))))) := by
+  let flat1 (tail : Bytes) : Bytes :=
+    [123, 34, 115, 99, 111, 112, 101, 34, 58] ++ tail
+  let flat2 (tail : Bytes) : Bytes :=
+    [123, 34, 115, 112, 97, 99, 101, 73, 100, 34, 58, 34, 83, 34, 125, 125] ++ tail
+  let chunks1 (tail : Bytes) : Bytes :=
+    [123] ++ ((literal "\"scope\"") ++ ([58] ++ tail))
+  let chunks2 (tail : Bytes) : Bytes :=
+    [123] ++ ((literal "\"spaceId\"") ++ ([58] ++ ((literal "\"S\"") ++ ([125] ++ ([125] ++
+      tail)))))
+  have source : List.drop 0 (fixtureBytes Fixture.foldersSpace) = (flat1 (flat2 [])) := rfl
+  have chunkBytes1 (tail : Bytes) : flat1 tail = chunks1 tail := rfl
+  have chunkBytes2 (tail : Bytes) : flat2 tail = chunks2 tail := rfl
+  have expanded : (flat1 (flat2 [])) = (chunks1 (chunks2 [])) :=
+    (chunkBytes1 (flat2 [])).trans (congrArg chunks1 (chunkBytes2 []))
+  exact source.trans expanded
 
-local notation "wrFA0" => (tokenLook (Tok.mk K.openBrace [123] 0) (List.drop 1 wrFB))
-local notation "wrFA1" => (tokenLook (Tok.mk K.str (literal "\"scope\"") 1) (List.drop 8 wrFB))
-local notation "wrFA8" => (tokenLook (Tok.mk K.colon [58] 8) (List.drop 9 wrFB))
-local notation "wrFA9" => (tokenLook (Tok.mk K.openBrace [123] 9) (List.drop 10 wrFB))
-local notation "wrFA10" => (tokenLook (Tok.mk K.str (literal "\"spaceId\"") 10) (List.drop 19 wrFB))
-local notation "wrFA19" => (tokenLook (Tok.mk K.colon [58] 19) (List.drop 20 wrFB))
-local notation "wrFA20" => (tokenLook (Tok.mk K.str (literal "\"S\"") 20) (List.drop 23 wrFB))
-local notation "wrFA23" => (tokenLook (Tok.mk K.closeBrace [125] 23) (List.drop 24 wrFB))
-local notation "wrFA24" => (tokenLook (Tok.mk K.closeBrace [125] 24) [])
-local notation "wrFA25" => (tokenLook (Tok.mk K.eof [] 25) [] (some TokenError.eof))
-
-private theorem wrFFoldersSpaceSuffix0 : List.drop 0 wrFB = wrFS0 := rfl
-
-private theorem wrFFoldersSpaceSuffix1 : List.drop 1 wrFB = wrFS1 :=
+private theorem wrFFoldersSpaceSuffix1 :
+    List.drop 1 (fixtureBytes Fixture.foldersSpace) =
+      (literal "\"scope\"" ++ (([58] : Bytes) ++ (([123] : Bytes) ++ (literal "\"spaceId\"" ++
+      (([58] : Bytes) ++ (literal "\"S\"" ++ (([125] : Bytes) ++ (([125] : Bytes) ++
+      ([] : Bytes))))))))) :=
   wrFDropChunk (a := 0) (raw := [123]) wrFFoldersSpaceSuffix0 rfl
 
-private theorem wrFFoldersSpaceSuffix8 : List.drop 8 wrFB = wrFS8 :=
+private theorem wrFFoldersSpaceSuffix8 :
+    List.drop 8 (fixtureBytes Fixture.foldersSpace) =
+      (([58] : Bytes) ++ (([123] : Bytes) ++ (literal "\"spaceId\"" ++ (([58] : Bytes) ++
+      (literal "\"S\"" ++ (([125] : Bytes) ++ (([125] : Bytes) ++ ([] : Bytes)))))))) :=
   wrFDropChunk (a := 1) (raw := (literal "\"scope\"")) wrFFoldersSpaceSuffix1 rfl
 
-private theorem wrFFoldersSpaceSuffix9 : List.drop 9 wrFB = wrFS9 :=
+private theorem wrFFoldersSpaceSuffix9 :
+    List.drop 9 (fixtureBytes Fixture.foldersSpace) =
+      (([123] : Bytes) ++ (literal "\"spaceId\"" ++ (([58] : Bytes) ++ (literal "\"S\"" ++
+      (([125] : Bytes) ++ (([125] : Bytes) ++ ([] : Bytes))))))) :=
   wrFDropChunk (a := 8) (raw := [58]) wrFFoldersSpaceSuffix8 rfl
 
-private theorem wrFFoldersSpaceSuffix10 : List.drop 10 wrFB = wrFS10 :=
+private theorem wrFFoldersSpaceSuffix10 :
+    List.drop 10 (fixtureBytes Fixture.foldersSpace) =
+      (literal "\"spaceId\"" ++ (([58] : Bytes) ++ (literal "\"S\"" ++ (([125] : Bytes) ++
+      (([125] : Bytes) ++ ([] : Bytes)))))) :=
   wrFDropChunk (a := 9) (raw := [123]) wrFFoldersSpaceSuffix9 rfl
 
-private theorem wrFFoldersSpaceSuffix19 : List.drop 19 wrFB = wrFS19 :=
+private theorem wrFFoldersSpaceSuffix19 :
+    List.drop 19 (fixtureBytes Fixture.foldersSpace) =
+      (([58] : Bytes) ++ (literal "\"S\"" ++ (([125] : Bytes) ++ (([125] : Bytes) ++
+      ([] : Bytes))))) :=
   wrFDropChunk (a := 10) (raw := (literal "\"spaceId\"")) wrFFoldersSpaceSuffix10 rfl
 
-private theorem wrFFoldersSpaceSuffix20 : List.drop 20 wrFB = wrFS20 :=
+private theorem wrFFoldersSpaceSuffix20 :
+    List.drop 20 (fixtureBytes Fixture.foldersSpace) =
+      (literal "\"S\"" ++ (([125] : Bytes) ++ (([125] : Bytes) ++ ([] : Bytes)))) :=
   wrFDropChunk (a := 19) (raw := [58]) wrFFoldersSpaceSuffix19 rfl
 
-private theorem wrFFoldersSpaceSuffix23 : List.drop 23 wrFB = wrFS23 :=
+private theorem wrFFoldersSpaceSuffix23 :
+    List.drop 23 (fixtureBytes Fixture.foldersSpace) =
+      (([125] : Bytes) ++ (([125] : Bytes) ++ ([] : Bytes))) :=
   wrFDropChunk (a := 20) (raw := (literal "\"S\"")) wrFFoldersSpaceSuffix20 rfl
 
-private theorem wrFFoldersSpaceSuffix24 : List.drop 24 wrFB = wrFS24 :=
+private theorem wrFFoldersSpaceSuffix24 :
+    List.drop 24 (fixtureBytes Fixture.foldersSpace) =
+      (([125] : Bytes) ++ ([] : Bytes)) :=
   wrFDropChunk (a := 23) (raw := [125]) wrFFoldersSpaceSuffix23 rfl
 
-private theorem wrFFoldersSpaceSuffix25 : List.drop 25 wrFB = wrFS25 :=
+private theorem wrFFoldersSpaceSuffix25 :
+    List.drop 25 (fixtureBytes Fixture.foldersSpace) =
+      ([] : Bytes) :=
   wrFDropChunk (a := 24) (raw := [125]) wrFFoldersSpaceSuffix24 rfl
 
-private theorem wrFFoldersSpace0 : next ⟨0, List.drop 0 wrFB⟩ = .success wrFA0 :=
-  wrFStep (suffix := wrFS0) (after := wrFS1) wrFFoldersSpaceSuffix0 wrFFoldersSpaceSuffix1
-    (nextBracesAndSeparators 0 wrFS1).1
+private theorem wrFrontFoldersSpaceKeyRaw1 : literal "\"scope\"" = keyToken "scope" := rfl
 
-private theorem wrFFoldersSpace1 : next ⟨1, List.drop 1 wrFB⟩ = .success wrFA1 :=
-  wrFStep (suffix := wrFS1) (after := wrFS8) wrFFoldersSpaceSuffix1 wrFFoldersSpaceSuffix8
-    (nextLiteralKey "scope" wrFKeyScope 1 wrFS9).1
+private theorem wrFrontFoldersSpaceColonTail8 :
+    List.drop 8 (fixtureBytes Fixture.foldersSpace) = 58 :: (List.drop 9 (fixtureBytes Fixture.foldersSpace)) :=
+  wrFrontDropJoin (raw := [58]) wrFFoldersSpaceSuffix8 wrFFoldersSpaceSuffix9
 
-private theorem wrFFoldersSpace8 : next ⟨8, List.drop 8 wrFB⟩ = .success wrFA8 :=
-  wrFStep (suffix := wrFS8) (after := wrFS9) wrFFoldersSpaceSuffix8 wrFFoldersSpaceSuffix9
-    (nextBracesAndSeparators 8 wrFS9).2.2.1
+private theorem wrFrontFoldersSpaceKeyRaw10 : literal "\"spaceId\"" = keyToken "spaceId" := rfl
 
-private theorem wrFFoldersSpace9 : next ⟨9, List.drop 9 wrFB⟩ = .success wrFA9 :=
-  wrFStep (suffix := wrFS9) (after := wrFS10) wrFFoldersSpaceSuffix9 wrFFoldersSpaceSuffix10
-    (nextBracesAndSeparators 9 wrFS10).1
+private theorem wrFrontFoldersSpaceColonTail19 :
+    List.drop 19 (fixtureBytes Fixture.foldersSpace) = 58 :: (List.drop 20 (fixtureBytes Fixture.foldersSpace)) :=
+  wrFrontDropJoin (raw := [58]) wrFFoldersSpaceSuffix19 wrFFoldersSpaceSuffix20
 
-private theorem wrFFoldersSpace10 : next ⟨10, List.drop 10 wrFB⟩ = .success wrFA10 :=
-  wrFStep (suffix := wrFS10) (after := wrFS19) wrFFoldersSpaceSuffix10 wrFFoldersSpaceSuffix19
-    (nextLiteralKey "spaceId" wrFKeySpaceId 10 wrFS20).1
+private theorem wrFFoldersSpace0 :
+    next ⟨0, List.drop 0 (fixtureBytes Fixture.foldersSpace)⟩ =
+      .success (tokenLook (Tok.mk K.openBrace [123] 0)
+        (List.drop 1 (fixtureBytes Fixture.foldersSpace))) :=
+  wrFStep (wrFrontDropJoin (raw := [123]) wrFFoldersSpaceSuffix0 wrFFoldersSpaceSuffix1) rfl
+    (nextBracesAndSeparators 0 (List.drop 1 (fixtureBytes Fixture.foldersSpace))).1
 
-private theorem wrFFoldersSpace19 : next ⟨19, List.drop 19 wrFB⟩ = .success wrFA19 :=
-  wrFStep (suffix := wrFS19) (after := wrFS20) wrFFoldersSpaceSuffix19 wrFFoldersSpaceSuffix20
-    (nextBracesAndSeparators 19 wrFS20).2.2.1
+private theorem wrFFoldersSpace1 :
+    next ⟨1, List.drop 1 (fixtureBytes Fixture.foldersSpace)⟩ =
+      .success (tokenLook (Tok.mk K.str (literal "\"scope\"") 1)
+        (List.drop 8 (fixtureBytes Fixture.foldersSpace))) :=
+  wrFrontBothKeyStep "scope" wrFKeyScope wrFrontFoldersSpaceKeyRaw1
+    (wrFrontDropJoin wrFFoldersSpaceSuffix1 wrFFoldersSpaceSuffix8) wrFrontFoldersSpaceColonTail8
+
+private theorem wrFFoldersSpace8 :
+    next ⟨8, List.drop 8 (fixtureBytes Fixture.foldersSpace)⟩ =
+      .success (tokenLook (Tok.mk K.colon [58] 8)
+        (List.drop 9 (fixtureBytes Fixture.foldersSpace))) :=
+  wrFStep wrFrontFoldersSpaceColonTail8 rfl
+    (nextBracesAndSeparators 8 (List.drop 9 (fixtureBytes Fixture.foldersSpace))).2.2.1
+
+private theorem wrFFoldersSpace9 :
+    next ⟨9, List.drop 9 (fixtureBytes Fixture.foldersSpace)⟩ =
+      .success (tokenLook (Tok.mk K.openBrace [123] 9)
+        (List.drop 10 (fixtureBytes Fixture.foldersSpace))) :=
+  wrFStep (wrFrontDropJoin (raw := [123]) wrFFoldersSpaceSuffix9 wrFFoldersSpaceSuffix10) rfl
+    (nextBracesAndSeparators 9 (List.drop 10 (fixtureBytes Fixture.foldersSpace))).1
+
+private theorem wrFFoldersSpace10 :
+    next ⟨10, List.drop 10 (fixtureBytes Fixture.foldersSpace)⟩ =
+      .success (tokenLook (Tok.mk K.str (literal "\"spaceId\"") 10)
+        (List.drop 19 (fixtureBytes Fixture.foldersSpace))) :=
+  wrFrontBothKeyStep "spaceId" wrFKeySpaceId wrFrontFoldersSpaceKeyRaw10
+    (wrFrontDropJoin wrFFoldersSpaceSuffix10 wrFFoldersSpaceSuffix19) wrFrontFoldersSpaceColonTail19
+
+private theorem wrFFoldersSpace19 :
+    next ⟨19, List.drop 19 (fixtureBytes Fixture.foldersSpace)⟩ =
+      .success (tokenLook (Tok.mk K.colon [58] 19)
+        (List.drop 20 (fixtureBytes Fixture.foldersSpace))) :=
+  wrFStep wrFrontFoldersSpaceColonTail19 rfl
+    (nextBracesAndSeparators 19 (List.drop 20 (fixtureBytes Fixture.foldersSpace))).2.2.1
 
 private theorem wrFFoldersSpaceScan20 :
-    scanQ wrFS20 = some ((literal "\"S\""), wrFS23) := rfl
+    scanQ (literal "\"S\"" ++ (([125] : Bytes) ++ (([125] : Bytes) ++ ([] : Bytes)))) =
+      some ((literal "\"S\""), (([125] : Bytes) ++ (([125] : Bytes) ++ ([] : Bytes)))) := rfl
 
-private theorem wrFFoldersSpace20 : next ⟨20, List.drop 20 wrFB⟩ = .success wrFA20 :=
-  wrFStep (suffix := wrFS20) (after := wrFS23) wrFFoldersSpaceSuffix20 wrFFoldersSpaceSuffix23
-    (wrFQuotedStep 20 ((literal "\"S\"").drop 1) wrFS23 wrFFoldersSpaceScan20)
+private theorem wrFFoldersSpace20 :
+    next ⟨20, List.drop 20 (fixtureBytes Fixture.foldersSpace)⟩ =
+      .success (tokenLook (Tok.mk K.str (literal "\"S\"") 20)
+        (List.drop 23 (fixtureBytes Fixture.foldersSpace))) :=
+  wrFStep wrFFoldersSpaceSuffix20 wrFFoldersSpaceSuffix23
+    (wrFQuotedStep 20 ((literal "\"S\"").drop 1) _ wrFFoldersSpaceScan20)
 
-private theorem wrFFoldersSpace23 : next ⟨23, List.drop 23 wrFB⟩ = .success wrFA23 :=
-  wrFStep (suffix := wrFS23) (after := wrFS24) wrFFoldersSpaceSuffix23 wrFFoldersSpaceSuffix24
-    (nextBracesAndSeparators 23 wrFS24).2.1
+private theorem wrFFoldersSpace23 :
+    next ⟨23, List.drop 23 (fixtureBytes Fixture.foldersSpace)⟩ =
+      .success (tokenLook (Tok.mk K.closeBrace [125] 23)
+        (List.drop 24 (fixtureBytes Fixture.foldersSpace))) :=
+  wrFStep (wrFrontDropJoin (raw := [125]) wrFFoldersSpaceSuffix23 wrFFoldersSpaceSuffix24) rfl
+    (nextBracesAndSeparators 23 (List.drop 24 (fixtureBytes Fixture.foldersSpace))).2.1
 
-private theorem wrFFoldersSpace24 : next ⟨24, List.drop 24 wrFB⟩ = .success wrFA24 :=
-  wrFStep (suffix := wrFS24) (after := wrFS25) wrFFoldersSpaceSuffix24 rfl
-    (nextBracesAndSeparators 24 wrFS25).2.1
+private theorem wrFFoldersSpace24 :
+    next ⟨24, List.drop 24 (fixtureBytes Fixture.foldersSpace)⟩ =
+      .success (tokenLook (Tok.mk K.closeBrace [125] 24) []) :=
+  wrFStep wrFFoldersSpaceSuffix24 rfl (nextBracesAndSeparators 24 []).2.1
 
-private theorem wrFFoldersSpace25 : next ⟨25, List.drop 25 wrFB⟩ = .success wrFA25 :=
-  wrFStep (suffix := wrFS25) (after := wrFS25) wrFFoldersSpaceSuffix25 rfl
-    (nextEnd _ []).1
+private theorem wrFFoldersSpace25 :
+    next ⟨25, List.drop 25 (fixtureBytes Fixture.foldersSpace)⟩ =
+      .success (tokenLook (Tok.mk K.eof [] 25) [] (some TokenError.eof)) :=
+  wrFStep wrFFoldersSpaceSuffix25 rfl (nextEnd 25 []).1
 
-private theorem wrFFoldersSpaceAtom20 :
-    wireValue 22 2 2 wrFA20 = .success
-      (⟨3, 2, []⟩, ⟨23, List.drop 23 wrFB⟩) ∧
-    coreValue 22 2 wrFA20 = .success
-      (.str (literal "S"), ⟨2, 2, []⟩, wrFA23) :=
-  stringPasses 21 2 2 20 (literal "\"S\"") (literal "S") (List.drop 23 wrFB) wrFA23
+private theorem wrFrontFoldersSpaceAtom20 (q : Nat) :
+    wireValue (q + 1) 2 2
+      (tokenLook (Tok.mk K.str (literal "\"S\"") 20) (List.drop 23 (fixtureBytes Fixture.foldersSpace))) = .success
+      (⟨3, 2, []⟩, ⟨23, List.drop 23 (fixtureBytes Fixture.foldersSpace)⟩) ∧
+    coreValue (q + 1) 2
+      (tokenLook (Tok.mk K.str (literal "\"S\"") 20) (List.drop 23 (fixtureBytes Fixture.foldersSpace))) = .success
+      (.str (literal "S"), ⟨2, 2, []⟩,
+        (tokenLook (Tok.mk K.closeBrace [125] 23) (List.drop 24 (fixtureBytes Fixture.foldersSpace)))) :=
+  stringPasses q 2 2 20 (literal "\"S\"") (literal "S") (List.drop 23 (fixtureBytes Fixture.foldersSpace)) (tokenLook (Tok.mk K.closeBrace [125] 23) (List.drop 24 (fixtureBytes Fixture.foldersSpace)))
     (by decide) wrFStringSWire wrFStringSCore wrFFoldersSpace23
 
-private theorem wrFFoldersSpaceWire9 :
-    wireValue 24 1 1 wrFA9 = .success
-      (⟨3, 2, [namedEvent 2 "spaceId" 1]⟩, ⟨24, List.drop 24 wrFB⟩) := by
-  have key10 : wireKey wrFA10 [] = .success (literal "spaceId") :=
-    wrFKeyAccepted "spaceId" wrFKeySpaceId 10 wrFS20 []
-    (by decide) (by decide)
-  have members10 := wireLastMember 22 2 2 []
-    wrFA10 wrFA19 wrFA20 wrFA23 (literal "spaceId")
-    ⟨3, 2, []⟩ ⟨23, List.drop 23 wrFB⟩
-    key10 wrFFoldersSpace19 rfl wrFFoldersSpace20 wrFFoldersSpaceAtom20.1 wrFFoldersSpace23 rfl
-  exact wireNonemptyObject 23 1 1 9 (List.drop 10 wrFB) wrFA10
-    ⟨3, 2, [namedEvent 2 "spaceId" 1]⟩ ⟨24, List.drop 24 wrFB⟩
+private theorem wrFFoldersSpaceAtom20 :
+    wireValue 22 2 2
+      (tokenLook (Tok.mk K.str (literal "\"S\"") 20) (List.drop 23 (fixtureBytes Fixture.foldersSpace))) = .success
+      (⟨3, 2, []⟩, ⟨23, List.drop 23 (fixtureBytes Fixture.foldersSpace)⟩) ∧
+    coreValue 22 2
+      (tokenLook (Tok.mk K.str (literal "\"S\"") 20) (List.drop 23 (fixtureBytes Fixture.foldersSpace))) = .success
+      (.str (literal "S"), ⟨2, 2, []⟩,
+        (tokenLook (Tok.mk K.closeBrace [125] 23) (List.drop 24 (fixtureBytes Fixture.foldersSpace)))) :=
+  wrFrontFoldersSpaceAtom20 21
+
+private theorem wrFrontFoldersSpaceWire9 (q : Nat) :
+    wireValue (q + 3) 1 1
+      (tokenLook (Tok.mk K.openBrace [123] 9) (List.drop 10 (fixtureBytes Fixture.foldersSpace))) = .success
+      (⟨3, 2, [namedEvent 2 "spaceId" 1]⟩, ⟨24, List.drop 24 (fixtureBytes Fixture.foldersSpace)⟩) := by
+  let at10 : Look := tokenLook (Tok.mk K.str (literal "\"spaceId\"") 10)
+    (List.drop 19 (fixtureBytes Fixture.foldersSpace))
+  let at19 : Look := tokenLook (Tok.mk K.colon [58] 19)
+    (List.drop 20 (fixtureBytes Fixture.foldersSpace))
+  let at20 : Look := tokenLook (Tok.mk K.str (literal "\"S\"") 20)
+    (List.drop 23 (fixtureBytes Fixture.foldersSpace))
+  let at23 : Look := tokenLook (Tok.mk K.closeBrace [125] 23)
+    (List.drop 24 (fixtureBytes Fixture.foldersSpace))
+  have after10 : next at10.after = .success at19 :=
+    wrFrontReadAfter (tok := ⟨.str, (literal "\"spaceId\""), 10⟩) (err := none) (s := 19) rfl wrFFoldersSpace19
+  have after19 : next at19.after = .success at20 :=
+    wrFrontReadAfter (tok := ⟨.colon, [58], 19⟩) (err := none) (s := 20) rfl wrFFoldersSpace20
+  have key10 : wireKey at10 [] = .success (literal "spaceId") :=
+    wrFrontBothWireKey "spaceId" wrFKeySpaceId []
+      wrFrontFoldersSpaceKeyRaw10 wrFrontFoldersSpaceColonTail19 (by decide) (by decide)
+  have members10 := wireLastMember (q + 1) 2 2 []
+    at10 at19 at20 at23 (literal "spaceId")
+    ⟨3, 2, []⟩ ⟨23, List.drop 23 (fixtureBytes Fixture.foldersSpace)⟩
+    key10 after10 rfl after19 (wrFrontFoldersSpaceAtom20 q).1 wrFFoldersSpace23 rfl
+  exact wireNonemptyObject (q + 2) 1 1 9 (List.drop 10 (fixtureBytes Fixture.foldersSpace)) at10
+    ⟨3, 2, [namedEvent 2 "spaceId" 1]⟩ ⟨24, List.drop 24 (fixtureBytes Fixture.foldersSpace)⟩
     (by decide) (by decide) wrFFoldersSpace10 (by decide) members10
 
-private theorem wrFFoldersSpaceCore9 :
-    coreValue 24 1 wrFA9 = .success
-      (.obj [((literal "spaceId"), .str (literal "S"))], ⟨1, 2, [namedEvent 2 "spaceId" 1]⟩, wrFA24) := by
-  have members10 := coreLastMember 22 2 [] false
-    wrFA10 wrFA19 wrFA20 wrFA23 (literal "spaceId") (.str (literal "S"))
-    ⟨2, 2, []⟩
-    rfl (nextLiteralKey "spaceId" wrFKeySpaceId 0 []).2.2 wrFFoldersSpace19 rfl wrFFoldersSpace20 wrFFoldersSpaceAtom20.2
-    rfl (by decide)
-  exact coreObject 23 1 9 (List.drop 10 wrFB) wrFA10 wrFA23 wrFA24
-    [((literal "spaceId"), .str (literal "S"))] 2 [namedEvent 2 "spaceId" 1]
-    (by decide) wrFFoldersSpace10 members10 rfl wrFFoldersSpace24
+private theorem wrFFoldersSpaceWire9 :
+    wireValue 24 1 1
+      (tokenLook (Tok.mk K.openBrace [123] 9) (List.drop 10 (fixtureBytes Fixture.foldersSpace))) = .success
+      (⟨3, 2, [namedEvent 2 "spaceId" 1]⟩, ⟨24, List.drop 24 (fixtureBytes Fixture.foldersSpace)⟩) :=
+  wrFrontFoldersSpaceWire9 21
 
-private theorem wrFFoldersSpaceWire0 :
-    wireValue 26 0 0 wrFA0 = .success
+private theorem wrFrontFoldersSpaceCore9 (q : Nat) :
+    coreValue (q + 3) 1
+      (tokenLook (Tok.mk K.openBrace [123] 9) (List.drop 10 (fixtureBytes Fixture.foldersSpace))) = .success
+      (.obj [((literal "spaceId"), .str (literal "S"))], ⟨1, 2, [namedEvent 2 "spaceId" 1]⟩,
+        (tokenLook (Tok.mk K.closeBrace [125] 24) [])) := by
+  let at10 : Look := tokenLook (Tok.mk K.str (literal "\"spaceId\"") 10)
+    (List.drop 19 (fixtureBytes Fixture.foldersSpace))
+  let at19 : Look := tokenLook (Tok.mk K.colon [58] 19)
+    (List.drop 20 (fixtureBytes Fixture.foldersSpace))
+  let at20 : Look := tokenLook (Tok.mk K.str (literal "\"S\"") 20)
+    (List.drop 23 (fixtureBytes Fixture.foldersSpace))
+  let at23 : Look := tokenLook (Tok.mk K.closeBrace [125] 23)
+    (List.drop 24 (fixtureBytes Fixture.foldersSpace))
+  let at24 : Look := tokenLook (Tok.mk K.closeBrace [125] 24) []
+  have after10 : next at10.after = .success at19 :=
+    wrFrontReadAfter (tok := ⟨.str, (literal "\"spaceId\""), 10⟩) (err := none) (s := 19) rfl wrFFoldersSpace19
+  have after19 : next at19.after = .success at20 :=
+    wrFrontReadAfter (tok := ⟨.colon, [58], 19⟩) (err := none) (s := 20) rfl wrFFoldersSpace20
+  have after23 : next at23.after = .success at24 :=
+    wrFrontReadAfter (tok := ⟨.closeBrace, [125], 23⟩) (err := none) (s := 24) rfl wrFFoldersSpace24
+  have key10 : coreRead at10.token.raw = some (literal "spaceId") :=
+    (congrArg coreRead wrFrontFoldersSpaceKeyRaw10).trans
+      (nextLiteralKey "spaceId" wrFKeySpaceId 10 (List.drop 20 (fixtureBytes Fixture.foldersSpace))).2.2
+  have members10 := coreLastMember (q + 1) 2 [] false
+    at10 at19 at20 at23 (literal "spaceId") (.str (literal "S"))
+    ⟨2, 2, []⟩
+    rfl key10 after10 rfl after19 (wrFrontFoldersSpaceAtom20 q).2
+    rfl (by decide)
+  exact coreObject (q + 2) 1 9 (List.drop 10 (fixtureBytes Fixture.foldersSpace)) at10 at23 at24
+    [((literal "spaceId"), .str (literal "S"))] 2 [namedEvent 2 "spaceId" 1]
+    (by decide) wrFFoldersSpace10 members10 rfl after23
+
+private theorem wrFFoldersSpaceCore9 :
+    coreValue 24 1
+      (tokenLook (Tok.mk K.openBrace [123] 9) (List.drop 10 (fixtureBytes Fixture.foldersSpace))) = .success
+      (.obj [((literal "spaceId"), .str (literal "S"))], ⟨1, 2, [namedEvent 2 "spaceId" 1]⟩,
+        (tokenLook (Tok.mk K.closeBrace [125] 24) [])) :=
+  wrFrontFoldersSpaceCore9 21
+
+private theorem wrFrontFoldersSpaceWire0 (q : Nat) :
+    wireValue (q + 5) 0 0
+      (tokenLook (Tok.mk K.openBrace [123] 0) (List.drop 1 (fixtureBytes Fixture.foldersSpace))) = .success
       (⟨3, 2, [namedEvent 1 "scope" 1, namedEvent 2 "spaceId" 1]⟩, ⟨25, []⟩) := by
-  have key1 : wireKey wrFA1 [] = .success (literal "scope") :=
-    wrFKeyAccepted "scope" wrFKeyScope 1 wrFS9 []
-    (by decide) (by decide)
-  have members1 := wireLastMember 24 1 1 []
-    wrFA1 wrFA8 wrFA9 wrFA24 (literal "scope")
-    ⟨3, 2, [namedEvent 2 "spaceId" 1]⟩ ⟨24, List.drop 24 wrFB⟩
-    key1 wrFFoldersSpace8 rfl wrFFoldersSpace9 wrFFoldersSpaceWire9 wrFFoldersSpace24 rfl
-  exact wireNonemptyObject 25 0 0 0 (List.drop 1 wrFB) wrFA1
+  let at1 : Look := tokenLook (Tok.mk K.str (literal "\"scope\"") 1)
+    (List.drop 8 (fixtureBytes Fixture.foldersSpace))
+  let at8 : Look := tokenLook (Tok.mk K.colon [58] 8)
+    (List.drop 9 (fixtureBytes Fixture.foldersSpace))
+  let at9 : Look := tokenLook (Tok.mk K.openBrace [123] 9)
+    (List.drop 10 (fixtureBytes Fixture.foldersSpace))
+  let at24 : Look := tokenLook (Tok.mk K.closeBrace [125] 24) []
+  have after1 : next at1.after = .success at8 :=
+    wrFrontReadAfter (tok := ⟨.str, (literal "\"scope\""), 1⟩) (err := none) (s := 8) rfl wrFFoldersSpace8
+  have after8 : next at8.after = .success at9 :=
+    wrFrontReadAfter (tok := ⟨.colon, [58], 8⟩) (err := none) (s := 9) rfl wrFFoldersSpace9
+  have key1 : wireKey at1 [] = .success (literal "scope") :=
+    wrFrontBothWireKey "scope" wrFKeyScope []
+      wrFrontFoldersSpaceKeyRaw1 wrFrontFoldersSpaceColonTail8 (by decide) (by decide)
+  have members1 := wireLastMember (q + 3) 1 1 []
+    at1 at8 at9 at24 (literal "scope")
+    ⟨3, 2, [namedEvent 2 "spaceId" 1]⟩ ⟨24, List.drop 24 (fixtureBytes Fixture.foldersSpace)⟩
+    key1 after1 rfl after8 (wrFrontFoldersSpaceWire9 q) wrFFoldersSpace24 rfl
+  exact wireNonemptyObject (q + 4) 0 0 0 (List.drop 1 (fixtureBytes Fixture.foldersSpace)) at1
     ⟨3, 2, [namedEvent 1 "scope" 1, namedEvent 2 "spaceId" 1]⟩ ⟨25, []⟩
     (by decide) (by decide) wrFFoldersSpace1 (by decide) members1
 
-private theorem wrFFoldersSpaceCore0 :
-    coreValue 26 0 wrFA0 = .success
-      (.obj [((literal "scope"), .obj [((literal "spaceId"), .str (literal "S"))])], ⟨0, 2, [namedEvent 1 "scope" 1, namedEvent 2 "spaceId" 1]⟩, wrFA25) := by
-  have members1 := coreLastMember 24 1 [] false
-    wrFA1 wrFA8 wrFA9 wrFA24 (literal "scope") (.obj [((literal "spaceId"), .str (literal "S"))])
-    ⟨1, 2, [namedEvent 2 "spaceId" 1]⟩
-    rfl (nextLiteralKey "scope" wrFKeyScope 0 []).2.2 wrFFoldersSpace8 rfl wrFFoldersSpace9 wrFFoldersSpaceCore9
-    rfl (by decide)
-  exact coreObject 25 0 0 (List.drop 1 wrFB) wrFA1 wrFA24 wrFA25
-    [((literal "scope"), .obj [((literal "spaceId"), .str (literal "S"))])] 2 [namedEvent 1 "scope" 1, namedEvent 2 "spaceId" 1]
-    (by decide) wrFFoldersSpace1 members1 rfl wrFFoldersSpace25
+private theorem wrFFoldersSpaceWire0 :
+    wireValue 26 0 0
+      (tokenLook (Tok.mk K.openBrace [123] 0) (List.drop 1 (fixtureBytes Fixture.foldersSpace))) = .success
+      (⟨3, 2, [namedEvent 1 "scope" 1, namedEvent 2 "spaceId" 1]⟩, ⟨25, []⟩) :=
+  wrFrontFoldersSpaceWire0 21
 
-private theorem wrFFoldersSpaceHead : List.head? wrFB = some 123 := rfl
-private theorem wrFFoldersSpaceLength : List.length wrFB = 25 := rfl
-private theorem wrFFoldersSpaceCanonical : CanonicalUtf8 wrFB := asciiCanonical wrFB rfl
-private theorem wrFFoldersSpaceBound : List.length wrFB ≤ 65536 := by
+private theorem wrFrontFoldersSpaceCore0 (q : Nat) :
+    coreValue (q + 5) 0
+      (tokenLook (Tok.mk K.openBrace [123] 0) (List.drop 1 (fixtureBytes Fixture.foldersSpace))) = .success
+      (.obj [((literal "scope"), .obj [((literal "spaceId"), .str (literal "S"))])], ⟨0, 2, [namedEvent 1 "scope" 1, namedEvent 2 "spaceId" 1]⟩,
+        (tokenLook (Tok.mk K.eof [] 25) [] (some TokenError.eof))) := by
+  let at1 : Look := tokenLook (Tok.mk K.str (literal "\"scope\"") 1)
+    (List.drop 8 (fixtureBytes Fixture.foldersSpace))
+  let at8 : Look := tokenLook (Tok.mk K.colon [58] 8)
+    (List.drop 9 (fixtureBytes Fixture.foldersSpace))
+  let at9 : Look := tokenLook (Tok.mk K.openBrace [123] 9)
+    (List.drop 10 (fixtureBytes Fixture.foldersSpace))
+  let at24 : Look := tokenLook (Tok.mk K.closeBrace [125] 24) []
+  let at25 : Look := tokenLook (Tok.mk K.eof [] 25) [] (some TokenError.eof)
+  have after1 : next at1.after = .success at8 :=
+    wrFrontReadAfter (tok := ⟨.str, (literal "\"scope\""), 1⟩) (err := none) (s := 8) rfl wrFFoldersSpace8
+  have after8 : next at8.after = .success at9 :=
+    wrFrontReadAfter (tok := ⟨.colon, [58], 8⟩) (err := none) (s := 9) rfl wrFFoldersSpace9
+  have after24 : next at24.after = .success at25 := by
+    have stepped : next (C.mk 25 ([] : Bytes)) = .success at25 :=
+      (congrArg (fun z : Bytes => next (C.mk 25 z)) wrFFoldersSpaceSuffix25).symm.trans
+        wrFFoldersSpace25
+    exact wrFrontReadAfter (tok := ⟨.closeBrace, [125], 24⟩) (err := none) (s := 25) rfl stepped
+  have key1 : coreRead at1.token.raw = some (literal "scope") :=
+    (congrArg coreRead wrFrontFoldersSpaceKeyRaw1).trans
+      (nextLiteralKey "scope" wrFKeyScope 1 (List.drop 9 (fixtureBytes Fixture.foldersSpace))).2.2
+  have members1 := coreLastMember (q + 3) 1 [] false
+    at1 at8 at9 at24 (literal "scope") (.obj [((literal "spaceId"), .str (literal "S"))])
+    ⟨1, 2, [namedEvent 2 "spaceId" 1]⟩
+    rfl key1 after1 rfl after8 (wrFrontFoldersSpaceCore9 q)
+    rfl (by decide)
+  exact coreObject (q + 4) 0 0 (List.drop 1 (fixtureBytes Fixture.foldersSpace)) at1 at24 at25
+    [((literal "scope"), .obj [((literal "spaceId"), .str (literal "S"))])] 2 [namedEvent 1 "scope" 1, namedEvent 2 "spaceId" 1]
+    (by decide) wrFFoldersSpace1 members1 rfl after24
+
+private theorem wrFFoldersSpaceCore0 :
+    coreValue 26 0
+      (tokenLook (Tok.mk K.openBrace [123] 0) (List.drop 1 (fixtureBytes Fixture.foldersSpace))) = .success
+      (.obj [((literal "scope"), .obj [((literal "spaceId"), .str (literal "S"))])], ⟨0, 2, [namedEvent 1 "scope" 1, namedEvent 2 "spaceId" 1]⟩,
+        (tokenLook (Tok.mk K.eof [] 25) [] (some TokenError.eof))) :=
+  wrFrontFoldersSpaceCore0 21
+
+private theorem wrFFoldersSpaceHead : List.head? (fixtureBytes Fixture.foldersSpace) = some 123 := rfl
+
+private theorem wrFFoldersSpaceLength : List.length (fixtureBytes Fixture.foldersSpace) = 25 := rfl
+
+private theorem wrFFoldersSpaceCanonical : CanonicalUtf8 (fixtureBytes Fixture.foldersSpace) := asciiCanonical (fixtureBytes Fixture.foldersSpace) rfl
+
+private theorem wrFFoldersSpaceBound : List.length (fixtureBytes Fixture.foldersSpace) ≤ 65536 := by
   rw [wrFFoldersSpaceLength]
   decide
 
@@ -3464,112 +3632,208 @@ private theorem fixturePassesFoldersSpace :
     preflight 65536 b = .success (walk, finish) ∧
     parseCore b = .success (fixtureObject .foldersSpace, ⟨0, walk.peak, walk.events⟩, finish) ∧
     wireObject 65536 b = .success (fixtureObject .foldersSpace) := by
-  exact parseFinishFromWalks wrFB 65536 wrFA0 (fixtureWalk .foldersSpace)
-    ⟨0, (fixtureWalk .foldersSpace).peak, (fixtureWalk .foldersSpace).events⟩
+  let first : Look := tokenLook (Tok.mk K.openBrace [123] 0) (List.drop 1 (fixtureBytes Fixture.foldersSpace))
+  have passes := wrFrontFinishAtLength (fixtureBytes Fixture.foldersSpace) 25 65536 first
+    ⟨3, 2, [namedEvent 1 "scope" 1, namedEvent 2 "spaceId" 1]⟩
+    ⟨0, 2, [namedEvent 1 "scope" 1, namedEvent 2 "spaceId" 1]⟩
     [((literal "scope"), .obj [((literal "spaceId"), .str (literal "S"))])]
-    wrFFoldersSpaceHead wrFFoldersSpaceCanonical wrFFoldersSpaceBound wrFFoldersSpace0 wrFFoldersSpaceWire0 wrFFoldersSpaceCore0
+    wrFFoldersSpaceLength wrFFoldersSpaceHead wrFFoldersSpaceCanonical wrFFoldersSpaceBound
+    wrFFoldersSpace0 wrFFoldersSpaceWire0 wrFFoldersSpaceCore0
+  exact ⟨passes.1, passes.2.1, passes.2.2⟩
 
 end
 
 section
 
-local notation "wrFB" => (fixtureBytes Fixture.foldersGet)
-local notation "wrFS10" => ([] : Bytes)
-local notation "wrFS9" => (([125] : Bytes) ++ wrFS10)
-local notation "wrFS6" => (literal "\"F\"" ++ wrFS9)
-local notation "wrFS5" => (([58] : Bytes) ++ wrFS6)
-local notation "wrFS1" => (literal "\"id\"" ++ wrFS5)
-local notation "wrFS0" => (([123] : Bytes) ++ wrFS1)
+private theorem wrFFoldersGetSuffix0 :
+    List.drop 0 (fixtureBytes Fixture.foldersGet) =
+      (([123] : Bytes) ++ (literal "\"id\"" ++ (([58] : Bytes) ++ (literal "\"F\"" ++
+      (([125] : Bytes) ++ ([] : Bytes)))))) := by
+  let flat1 (tail : Bytes) : Bytes :=
+    [123, 34, 105, 100, 34, 58, 34, 70, 34, 125] ++ tail
+  let chunks1 (tail : Bytes) : Bytes :=
+    [123] ++ ((literal "\"id\"") ++ ([58] ++ ((literal "\"F\"") ++ ([125] ++ tail))))
+  have source : List.drop 0 (fixtureBytes Fixture.foldersGet) = (flat1 []) := rfl
+  have chunkBytes1 (tail : Bytes) : flat1 tail = chunks1 tail := rfl
+  have expanded : (flat1 []) = (chunks1 []) :=
+    chunkBytes1 []
+  exact source.trans expanded
 
-local notation "wrFA0" => (tokenLook (Tok.mk K.openBrace [123] 0) (List.drop 1 wrFB))
-local notation "wrFA1" => (tokenLook (Tok.mk K.str (literal "\"id\"") 1) (List.drop 5 wrFB))
-local notation "wrFA5" => (tokenLook (Tok.mk K.colon [58] 5) (List.drop 6 wrFB))
-local notation "wrFA6" => (tokenLook (Tok.mk K.str (literal "\"F\"") 6) (List.drop 9 wrFB))
-local notation "wrFA9" => (tokenLook (Tok.mk K.closeBrace [125] 9) [])
-local notation "wrFA10" => (tokenLook (Tok.mk K.eof [] 10) [] (some TokenError.eof))
-
-private theorem wrFFoldersGetSuffix0 : List.drop 0 wrFB = wrFS0 := rfl
-
-private theorem wrFFoldersGetSuffix1 : List.drop 1 wrFB = wrFS1 :=
+private theorem wrFFoldersGetSuffix1 :
+    List.drop 1 (fixtureBytes Fixture.foldersGet) =
+      (literal "\"id\"" ++ (([58] : Bytes) ++ (literal "\"F\"" ++ (([125] : Bytes) ++
+      ([] : Bytes))))) :=
   wrFDropChunk (a := 0) (raw := [123]) wrFFoldersGetSuffix0 rfl
 
-private theorem wrFFoldersGetSuffix5 : List.drop 5 wrFB = wrFS5 :=
+private theorem wrFFoldersGetSuffix5 :
+    List.drop 5 (fixtureBytes Fixture.foldersGet) =
+      (([58] : Bytes) ++ (literal "\"F\"" ++ (([125] : Bytes) ++ ([] : Bytes)))) :=
   wrFDropChunk (a := 1) (raw := (literal "\"id\"")) wrFFoldersGetSuffix1 rfl
 
-private theorem wrFFoldersGetSuffix6 : List.drop 6 wrFB = wrFS6 :=
+private theorem wrFFoldersGetSuffix6 :
+    List.drop 6 (fixtureBytes Fixture.foldersGet) =
+      (literal "\"F\"" ++ (([125] : Bytes) ++ ([] : Bytes))) :=
   wrFDropChunk (a := 5) (raw := [58]) wrFFoldersGetSuffix5 rfl
 
-private theorem wrFFoldersGetSuffix9 : List.drop 9 wrFB = wrFS9 :=
+private theorem wrFFoldersGetSuffix9 :
+    List.drop 9 (fixtureBytes Fixture.foldersGet) =
+      (([125] : Bytes) ++ ([] : Bytes)) :=
   wrFDropChunk (a := 6) (raw := (literal "\"F\"")) wrFFoldersGetSuffix6 rfl
 
-private theorem wrFFoldersGetSuffix10 : List.drop 10 wrFB = wrFS10 :=
+private theorem wrFFoldersGetSuffix10 :
+    List.drop 10 (fixtureBytes Fixture.foldersGet) =
+      ([] : Bytes) :=
   wrFDropChunk (a := 9) (raw := [125]) wrFFoldersGetSuffix9 rfl
 
-private theorem wrFFoldersGet0 : next ⟨0, List.drop 0 wrFB⟩ = .success wrFA0 :=
-  wrFStep (suffix := wrFS0) (after := wrFS1) wrFFoldersGetSuffix0 wrFFoldersGetSuffix1
-    (nextBracesAndSeparators 0 wrFS1).1
+private theorem wrFrontFoldersGetKeyRaw1 : literal "\"id\"" = keyToken "id" := rfl
 
-private theorem wrFFoldersGet1 : next ⟨1, List.drop 1 wrFB⟩ = .success wrFA1 :=
-  wrFStep (suffix := wrFS1) (after := wrFS5) wrFFoldersGetSuffix1 wrFFoldersGetSuffix5
-    (nextLiteralKey "id" wrFKeyId 1 wrFS6).1
+private theorem wrFrontFoldersGetColonTail5 :
+    List.drop 5 (fixtureBytes Fixture.foldersGet) = 58 :: (List.drop 6 (fixtureBytes Fixture.foldersGet)) :=
+  wrFrontDropJoin (raw := [58]) wrFFoldersGetSuffix5 wrFFoldersGetSuffix6
 
-private theorem wrFFoldersGet5 : next ⟨5, List.drop 5 wrFB⟩ = .success wrFA5 :=
-  wrFStep (suffix := wrFS5) (after := wrFS6) wrFFoldersGetSuffix5 wrFFoldersGetSuffix6
-    (nextBracesAndSeparators 5 wrFS6).2.2.1
+private theorem wrFFoldersGet0 :
+    next ⟨0, List.drop 0 (fixtureBytes Fixture.foldersGet)⟩ =
+      .success (tokenLook (Tok.mk K.openBrace [123] 0)
+        (List.drop 1 (fixtureBytes Fixture.foldersGet))) :=
+  wrFStep (wrFrontDropJoin (raw := [123]) wrFFoldersGetSuffix0 wrFFoldersGetSuffix1) rfl
+    (nextBracesAndSeparators 0 (List.drop 1 (fixtureBytes Fixture.foldersGet))).1
+
+private theorem wrFFoldersGet1 :
+    next ⟨1, List.drop 1 (fixtureBytes Fixture.foldersGet)⟩ =
+      .success (tokenLook (Tok.mk K.str (literal "\"id\"") 1)
+        (List.drop 5 (fixtureBytes Fixture.foldersGet))) :=
+  wrFrontBothKeyStep "id" wrFKeyId wrFrontFoldersGetKeyRaw1
+    (wrFrontDropJoin wrFFoldersGetSuffix1 wrFFoldersGetSuffix5) wrFrontFoldersGetColonTail5
+
+private theorem wrFFoldersGet5 :
+    next ⟨5, List.drop 5 (fixtureBytes Fixture.foldersGet)⟩ =
+      .success (tokenLook (Tok.mk K.colon [58] 5)
+        (List.drop 6 (fixtureBytes Fixture.foldersGet))) :=
+  wrFStep wrFrontFoldersGetColonTail5 rfl
+    (nextBracesAndSeparators 5 (List.drop 6 (fixtureBytes Fixture.foldersGet))).2.2.1
 
 private theorem wrFFoldersGetScan6 :
-    scanQ wrFS6 = some ((literal "\"F\""), wrFS9) := rfl
+    scanQ (literal "\"F\"" ++ (([125] : Bytes) ++ ([] : Bytes))) =
+      some ((literal "\"F\""), (([125] : Bytes) ++ ([] : Bytes))) := rfl
 
-private theorem wrFFoldersGet6 : next ⟨6, List.drop 6 wrFB⟩ = .success wrFA6 :=
-  wrFStep (suffix := wrFS6) (after := wrFS9) wrFFoldersGetSuffix6 wrFFoldersGetSuffix9
-    (wrFQuotedStep 6 ((literal "\"F\"").drop 1) wrFS9 wrFFoldersGetScan6)
+private theorem wrFFoldersGet6 :
+    next ⟨6, List.drop 6 (fixtureBytes Fixture.foldersGet)⟩ =
+      .success (tokenLook (Tok.mk K.str (literal "\"F\"") 6)
+        (List.drop 9 (fixtureBytes Fixture.foldersGet))) :=
+  wrFStep wrFFoldersGetSuffix6 wrFFoldersGetSuffix9
+    (wrFQuotedStep 6 ((literal "\"F\"").drop 1) _ wrFFoldersGetScan6)
 
-private theorem wrFFoldersGet9 : next ⟨9, List.drop 9 wrFB⟩ = .success wrFA9 :=
-  wrFStep (suffix := wrFS9) (after := wrFS10) wrFFoldersGetSuffix9 rfl
-    (nextBracesAndSeparators 9 wrFS10).2.1
+private theorem wrFFoldersGet9 :
+    next ⟨9, List.drop 9 (fixtureBytes Fixture.foldersGet)⟩ =
+      .success (tokenLook (Tok.mk K.closeBrace [125] 9) []) :=
+  wrFStep wrFFoldersGetSuffix9 rfl (nextBracesAndSeparators 9 []).2.1
 
-private theorem wrFFoldersGet10 : next ⟨10, List.drop 10 wrFB⟩ = .success wrFA10 :=
-  wrFStep (suffix := wrFS10) (after := wrFS10) wrFFoldersGetSuffix10 rfl
-    (nextEnd _ []).1
+private theorem wrFFoldersGet10 :
+    next ⟨10, List.drop 10 (fixtureBytes Fixture.foldersGet)⟩ =
+      .success (tokenLook (Tok.mk K.eof [] 10) [] (some TokenError.eof)) :=
+  wrFStep wrFFoldersGetSuffix10 rfl (nextEnd 10 []).1
 
-private theorem wrFFoldersGetAtom6 :
-    wireValue 9 1 1 wrFA6 = .success
-      (⟨2, 1, []⟩, ⟨9, List.drop 9 wrFB⟩) ∧
-    coreValue 9 1 wrFA6 = .success
-      (.str (literal "F"), ⟨1, 1, []⟩, wrFA9) :=
-  stringPasses 8 1 1 6 (literal "\"F\"") (literal "F") (List.drop 9 wrFB) wrFA9
+private theorem wrFrontFoldersGetAtom6 (q : Nat) :
+    wireValue (q + 1) 1 1
+      (tokenLook (Tok.mk K.str (literal "\"F\"") 6) (List.drop 9 (fixtureBytes Fixture.foldersGet))) = .success
+      (⟨2, 1, []⟩, ⟨9, List.drop 9 (fixtureBytes Fixture.foldersGet)⟩) ∧
+    coreValue (q + 1) 1
+      (tokenLook (Tok.mk K.str (literal "\"F\"") 6) (List.drop 9 (fixtureBytes Fixture.foldersGet))) = .success
+      (.str (literal "F"), ⟨1, 1, []⟩,
+        (tokenLook (Tok.mk K.closeBrace [125] 9) [])) :=
+  stringPasses q 1 1 6 (literal "\"F\"") (literal "F") (List.drop 9 (fixtureBytes Fixture.foldersGet)) (tokenLook (Tok.mk K.closeBrace [125] 9) [])
     (by decide) wrFStringFWire wrFStringFCore wrFFoldersGet9
 
-private theorem wrFFoldersGetWire0 :
-    wireValue 11 0 0 wrFA0 = .success
+private theorem wrFFoldersGetAtom6 :
+    wireValue 9 1 1
+      (tokenLook (Tok.mk K.str (literal "\"F\"") 6) (List.drop 9 (fixtureBytes Fixture.foldersGet))) = .success
+      (⟨2, 1, []⟩, ⟨9, List.drop 9 (fixtureBytes Fixture.foldersGet)⟩) ∧
+    coreValue 9 1
+      (tokenLook (Tok.mk K.str (literal "\"F\"") 6) (List.drop 9 (fixtureBytes Fixture.foldersGet))) = .success
+      (.str (literal "F"), ⟨1, 1, []⟩,
+        (tokenLook (Tok.mk K.closeBrace [125] 9) [])) :=
+  wrFrontFoldersGetAtom6 8
+
+private theorem wrFrontFoldersGetWire0 (q : Nat) :
+    wireValue (q + 3) 0 0
+      (tokenLook (Tok.mk K.openBrace [123] 0) (List.drop 1 (fixtureBytes Fixture.foldersGet))) = .success
       (⟨2, 1, [namedEvent 1 "id" 1]⟩, ⟨10, []⟩) := by
-  have key1 : wireKey wrFA1 [] = .success (literal "id") :=
-    wrFKeyAccepted "id" wrFKeyId 1 wrFS6 []
-    (by decide) (by decide)
-  have members1 := wireLastMember 9 1 1 []
-    wrFA1 wrFA5 wrFA6 wrFA9 (literal "id")
-    ⟨2, 1, []⟩ ⟨9, List.drop 9 wrFB⟩
-    key1 wrFFoldersGet5 rfl wrFFoldersGet6 wrFFoldersGetAtom6.1 wrFFoldersGet9 rfl
-  exact wireNonemptyObject 10 0 0 0 (List.drop 1 wrFB) wrFA1
+  let at1 : Look := tokenLook (Tok.mk K.str (literal "\"id\"") 1)
+    (List.drop 5 (fixtureBytes Fixture.foldersGet))
+  let at5 : Look := tokenLook (Tok.mk K.colon [58] 5)
+    (List.drop 6 (fixtureBytes Fixture.foldersGet))
+  let at6 : Look := tokenLook (Tok.mk K.str (literal "\"F\"") 6)
+    (List.drop 9 (fixtureBytes Fixture.foldersGet))
+  let at9 : Look := tokenLook (Tok.mk K.closeBrace [125] 9) []
+  have after1 : next at1.after = .success at5 :=
+    wrFrontReadAfter (tok := ⟨.str, (literal "\"id\""), 1⟩) (err := none) (s := 5) rfl wrFFoldersGet5
+  have after5 : next at5.after = .success at6 :=
+    wrFrontReadAfter (tok := ⟨.colon, [58], 5⟩) (err := none) (s := 6) rfl wrFFoldersGet6
+  have key1 : wireKey at1 [] = .success (literal "id") :=
+    wrFrontBothWireKey "id" wrFKeyId []
+      wrFrontFoldersGetKeyRaw1 wrFrontFoldersGetColonTail5 (by decide) (by decide)
+  have members1 := wireLastMember (q + 1) 1 1 []
+    at1 at5 at6 at9 (literal "id")
+    ⟨2, 1, []⟩ ⟨9, List.drop 9 (fixtureBytes Fixture.foldersGet)⟩
+    key1 after1 rfl after5 (wrFrontFoldersGetAtom6 q).1 wrFFoldersGet9 rfl
+  exact wireNonemptyObject (q + 2) 0 0 0 (List.drop 1 (fixtureBytes Fixture.foldersGet)) at1
     ⟨2, 1, [namedEvent 1 "id" 1]⟩ ⟨10, []⟩
     (by decide) (by decide) wrFFoldersGet1 (by decide) members1
 
-private theorem wrFFoldersGetCore0 :
-    coreValue 11 0 wrFA0 = .success
-      (.obj [((literal "id"), .str (literal "F"))], ⟨0, 1, [namedEvent 1 "id" 1]⟩, wrFA10) := by
-  have members1 := coreLastMember 9 1 [] false
-    wrFA1 wrFA5 wrFA6 wrFA9 (literal "id") (.str (literal "F"))
-    ⟨1, 1, []⟩
-    rfl (nextLiteralKey "id" wrFKeyId 0 []).2.2 wrFFoldersGet5 rfl wrFFoldersGet6 wrFFoldersGetAtom6.2
-    rfl (by decide)
-  exact coreObject 10 0 0 (List.drop 1 wrFB) wrFA1 wrFA9 wrFA10
-    [((literal "id"), .str (literal "F"))] 1 [namedEvent 1 "id" 1]
-    (by decide) wrFFoldersGet1 members1 rfl wrFFoldersGet10
+private theorem wrFFoldersGetWire0 :
+    wireValue 11 0 0
+      (tokenLook (Tok.mk K.openBrace [123] 0) (List.drop 1 (fixtureBytes Fixture.foldersGet))) = .success
+      (⟨2, 1, [namedEvent 1 "id" 1]⟩, ⟨10, []⟩) :=
+  wrFrontFoldersGetWire0 8
 
-private theorem wrFFoldersGetHead : List.head? wrFB = some 123 := rfl
-private theorem wrFFoldersGetLength : List.length wrFB = 10 := rfl
-private theorem wrFFoldersGetCanonical : CanonicalUtf8 wrFB := asciiCanonical wrFB rfl
-private theorem wrFFoldersGetBound : List.length wrFB ≤ 65536 := by
+private theorem wrFrontFoldersGetCore0 (q : Nat) :
+    coreValue (q + 3) 0
+      (tokenLook (Tok.mk K.openBrace [123] 0) (List.drop 1 (fixtureBytes Fixture.foldersGet))) = .success
+      (.obj [((literal "id"), .str (literal "F"))], ⟨0, 1, [namedEvent 1 "id" 1]⟩,
+        (tokenLook (Tok.mk K.eof [] 10) [] (some TokenError.eof))) := by
+  let at1 : Look := tokenLook (Tok.mk K.str (literal "\"id\"") 1)
+    (List.drop 5 (fixtureBytes Fixture.foldersGet))
+  let at5 : Look := tokenLook (Tok.mk K.colon [58] 5)
+    (List.drop 6 (fixtureBytes Fixture.foldersGet))
+  let at6 : Look := tokenLook (Tok.mk K.str (literal "\"F\"") 6)
+    (List.drop 9 (fixtureBytes Fixture.foldersGet))
+  let at9 : Look := tokenLook (Tok.mk K.closeBrace [125] 9) []
+  let at10 : Look := tokenLook (Tok.mk K.eof [] 10) [] (some TokenError.eof)
+  have after1 : next at1.after = .success at5 :=
+    wrFrontReadAfter (tok := ⟨.str, (literal "\"id\""), 1⟩) (err := none) (s := 5) rfl wrFFoldersGet5
+  have after5 : next at5.after = .success at6 :=
+    wrFrontReadAfter (tok := ⟨.colon, [58], 5⟩) (err := none) (s := 6) rfl wrFFoldersGet6
+  have after9 : next at9.after = .success at10 := by
+    have stepped : next (C.mk 10 ([] : Bytes)) = .success at10 :=
+      (congrArg (fun z : Bytes => next (C.mk 10 z)) wrFFoldersGetSuffix10).symm.trans
+        wrFFoldersGet10
+    exact wrFrontReadAfter (tok := ⟨.closeBrace, [125], 9⟩) (err := none) (s := 10) rfl stepped
+  have key1 : coreRead at1.token.raw = some (literal "id") :=
+    (congrArg coreRead wrFrontFoldersGetKeyRaw1).trans
+      (nextLiteralKey "id" wrFKeyId 1 (List.drop 6 (fixtureBytes Fixture.foldersGet))).2.2
+  have members1 := coreLastMember (q + 1) 1 [] false
+    at1 at5 at6 at9 (literal "id") (.str (literal "F"))
+    ⟨1, 1, []⟩
+    rfl key1 after1 rfl after5 (wrFrontFoldersGetAtom6 q).2
+    rfl (by decide)
+  exact coreObject (q + 2) 0 0 (List.drop 1 (fixtureBytes Fixture.foldersGet)) at1 at9 at10
+    [((literal "id"), .str (literal "F"))] 1 [namedEvent 1 "id" 1]
+    (by decide) wrFFoldersGet1 members1 rfl after9
+
+private theorem wrFFoldersGetCore0 :
+    coreValue 11 0
+      (tokenLook (Tok.mk K.openBrace [123] 0) (List.drop 1 (fixtureBytes Fixture.foldersGet))) = .success
+      (.obj [((literal "id"), .str (literal "F"))], ⟨0, 1, [namedEvent 1 "id" 1]⟩,
+        (tokenLook (Tok.mk K.eof [] 10) [] (some TokenError.eof))) :=
+  wrFrontFoldersGetCore0 8
+
+private theorem wrFFoldersGetHead : List.head? (fixtureBytes Fixture.foldersGet) = some 123 := rfl
+
+private theorem wrFFoldersGetLength : List.length (fixtureBytes Fixture.foldersGet) = 10 := rfl
+
+private theorem wrFFoldersGetCanonical : CanonicalUtf8 (fixtureBytes Fixture.foldersGet) := asciiCanonical (fixtureBytes Fixture.foldersGet) rfl
+
+private theorem wrFFoldersGetBound : List.length (fixtureBytes Fixture.foldersGet) ≤ 65536 := by
   rw [wrFFoldersGetLength]
   decide
 
@@ -3580,174 +3844,346 @@ private theorem fixturePassesFoldersGet :
     preflight 65536 b = .success (walk, finish) ∧
     parseCore b = .success (fixtureObject .foldersGet, ⟨0, walk.peak, walk.events⟩, finish) ∧
     wireObject 65536 b = .success (fixtureObject .foldersGet) := by
-  exact parseFinishFromWalks wrFB 65536 wrFA0 (fixtureWalk .foldersGet)
-    ⟨0, (fixtureWalk .foldersGet).peak, (fixtureWalk .foldersGet).events⟩
+  let first : Look := tokenLook (Tok.mk K.openBrace [123] 0) (List.drop 1 (fixtureBytes Fixture.foldersGet))
+  have passes := wrFrontFinishAtLength (fixtureBytes Fixture.foldersGet) 10 65536 first
+    ⟨2, 1, [namedEvent 1 "id" 1]⟩
+    ⟨0, 1, [namedEvent 1 "id" 1]⟩
     [((literal "id"), .str (literal "F"))]
-    wrFFoldersGetHead wrFFoldersGetCanonical wrFFoldersGetBound wrFFoldersGet0 wrFFoldersGetWire0 wrFFoldersGetCore0
+    wrFFoldersGetLength wrFFoldersGetHead wrFFoldersGetCanonical wrFFoldersGetBound
+    wrFFoldersGet0 wrFFoldersGetWire0 wrFFoldersGetCore0
+  exact ⟨passes.1, passes.2.1, passes.2.2⟩
 
 end
 
 section
 
-local notation "wrFB" => (fixtureBytes Fixture.attachmentsTask)
-local notation "wrFS24" => ([] : Bytes)
-local notation "wrFS23" => (([125] : Bytes) ++ wrFS24)
-local notation "wrFS22" => (([125] : Bytes) ++ wrFS23)
-local notation "wrFS19" => (literal "\"T\"" ++ wrFS22)
-local notation "wrFS18" => (([58] : Bytes) ++ wrFS19)
-local notation "wrFS10" => (literal "\"taskId\"" ++ wrFS18)
-local notation "wrFS9" => (([123] : Bytes) ++ wrFS10)
-local notation "wrFS8" => (([58] : Bytes) ++ wrFS9)
-local notation "wrFS1" => (literal "\"scope\"" ++ wrFS8)
-local notation "wrFS0" => (([123] : Bytes) ++ wrFS1)
+private theorem wrFAttachmentsTaskSuffix0 :
+    List.drop 0 (fixtureBytes Fixture.attachmentsTask) =
+      (([123] : Bytes) ++ (literal "\"scope\"" ++ (([58] : Bytes) ++ (([123] : Bytes) ++
+      (literal "\"taskId\"" ++ (([58] : Bytes) ++ (literal "\"T\"" ++ (([125] : Bytes) ++
+      (([125] : Bytes) ++ ([] : Bytes)))))))))) := by
+  let flat1 (tail : Bytes) : Bytes :=
+    [123, 34, 115, 99, 111, 112, 101, 34, 58] ++ tail
+  let flat2 (tail : Bytes) : Bytes :=
+    [123, 34, 116, 97, 115, 107, 73, 100, 34, 58, 34, 84, 34, 125, 125] ++ tail
+  let chunks1 (tail : Bytes) : Bytes :=
+    [123] ++ ((literal "\"scope\"") ++ ([58] ++ tail))
+  let chunks2 (tail : Bytes) : Bytes :=
+    [123] ++ ((literal "\"taskId\"") ++ ([58] ++ ((literal "\"T\"") ++ ([125] ++ ([125] ++
+      tail)))))
+  have source : List.drop 0 (fixtureBytes Fixture.attachmentsTask) = (flat1 (flat2 [])) := rfl
+  have chunkBytes1 (tail : Bytes) : flat1 tail = chunks1 tail := rfl
+  have chunkBytes2 (tail : Bytes) : flat2 tail = chunks2 tail := rfl
+  have expanded : (flat1 (flat2 [])) = (chunks1 (chunks2 [])) :=
+    (chunkBytes1 (flat2 [])).trans (congrArg chunks1 (chunkBytes2 []))
+  exact source.trans expanded
 
-local notation "wrFA0" => (tokenLook (Tok.mk K.openBrace [123] 0) (List.drop 1 wrFB))
-local notation "wrFA1" => (tokenLook (Tok.mk K.str (literal "\"scope\"") 1) (List.drop 8 wrFB))
-local notation "wrFA8" => (tokenLook (Tok.mk K.colon [58] 8) (List.drop 9 wrFB))
-local notation "wrFA9" => (tokenLook (Tok.mk K.openBrace [123] 9) (List.drop 10 wrFB))
-local notation "wrFA10" => (tokenLook (Tok.mk K.str (literal "\"taskId\"") 10) (List.drop 18 wrFB))
-local notation "wrFA18" => (tokenLook (Tok.mk K.colon [58] 18) (List.drop 19 wrFB))
-local notation "wrFA19" => (tokenLook (Tok.mk K.str (literal "\"T\"") 19) (List.drop 22 wrFB))
-local notation "wrFA22" => (tokenLook (Tok.mk K.closeBrace [125] 22) (List.drop 23 wrFB))
-local notation "wrFA23" => (tokenLook (Tok.mk K.closeBrace [125] 23) [])
-local notation "wrFA24" => (tokenLook (Tok.mk K.eof [] 24) [] (some TokenError.eof))
-
-private theorem wrFAttachmentsTaskSuffix0 : List.drop 0 wrFB = wrFS0 := rfl
-
-private theorem wrFAttachmentsTaskSuffix1 : List.drop 1 wrFB = wrFS1 :=
+private theorem wrFAttachmentsTaskSuffix1 :
+    List.drop 1 (fixtureBytes Fixture.attachmentsTask) =
+      (literal "\"scope\"" ++ (([58] : Bytes) ++ (([123] : Bytes) ++ (literal "\"taskId\"" ++
+      (([58] : Bytes) ++ (literal "\"T\"" ++ (([125] : Bytes) ++ (([125] : Bytes) ++
+      ([] : Bytes))))))))) :=
   wrFDropChunk (a := 0) (raw := [123]) wrFAttachmentsTaskSuffix0 rfl
 
-private theorem wrFAttachmentsTaskSuffix8 : List.drop 8 wrFB = wrFS8 :=
+private theorem wrFAttachmentsTaskSuffix8 :
+    List.drop 8 (fixtureBytes Fixture.attachmentsTask) =
+      (([58] : Bytes) ++ (([123] : Bytes) ++ (literal "\"taskId\"" ++ (([58] : Bytes) ++
+      (literal "\"T\"" ++ (([125] : Bytes) ++ (([125] : Bytes) ++ ([] : Bytes)))))))) :=
   wrFDropChunk (a := 1) (raw := (literal "\"scope\"")) wrFAttachmentsTaskSuffix1 rfl
 
-private theorem wrFAttachmentsTaskSuffix9 : List.drop 9 wrFB = wrFS9 :=
+private theorem wrFAttachmentsTaskSuffix9 :
+    List.drop 9 (fixtureBytes Fixture.attachmentsTask) =
+      (([123] : Bytes) ++ (literal "\"taskId\"" ++ (([58] : Bytes) ++ (literal "\"T\"" ++
+      (([125] : Bytes) ++ (([125] : Bytes) ++ ([] : Bytes))))))) :=
   wrFDropChunk (a := 8) (raw := [58]) wrFAttachmentsTaskSuffix8 rfl
 
-private theorem wrFAttachmentsTaskSuffix10 : List.drop 10 wrFB = wrFS10 :=
+private theorem wrFAttachmentsTaskSuffix10 :
+    List.drop 10 (fixtureBytes Fixture.attachmentsTask) =
+      (literal "\"taskId\"" ++ (([58] : Bytes) ++ (literal "\"T\"" ++ (([125] : Bytes) ++
+      (([125] : Bytes) ++ ([] : Bytes)))))) :=
   wrFDropChunk (a := 9) (raw := [123]) wrFAttachmentsTaskSuffix9 rfl
 
-private theorem wrFAttachmentsTaskSuffix18 : List.drop 18 wrFB = wrFS18 :=
+private theorem wrFAttachmentsTaskSuffix18 :
+    List.drop 18 (fixtureBytes Fixture.attachmentsTask) =
+      (([58] : Bytes) ++ (literal "\"T\"" ++ (([125] : Bytes) ++ (([125] : Bytes) ++
+      ([] : Bytes))))) :=
   wrFDropChunk (a := 10) (raw := (literal "\"taskId\"")) wrFAttachmentsTaskSuffix10 rfl
 
-private theorem wrFAttachmentsTaskSuffix19 : List.drop 19 wrFB = wrFS19 :=
+private theorem wrFAttachmentsTaskSuffix19 :
+    List.drop 19 (fixtureBytes Fixture.attachmentsTask) =
+      (literal "\"T\"" ++ (([125] : Bytes) ++ (([125] : Bytes) ++ ([] : Bytes)))) :=
   wrFDropChunk (a := 18) (raw := [58]) wrFAttachmentsTaskSuffix18 rfl
 
-private theorem wrFAttachmentsTaskSuffix22 : List.drop 22 wrFB = wrFS22 :=
+private theorem wrFAttachmentsTaskSuffix22 :
+    List.drop 22 (fixtureBytes Fixture.attachmentsTask) =
+      (([125] : Bytes) ++ (([125] : Bytes) ++ ([] : Bytes))) :=
   wrFDropChunk (a := 19) (raw := (literal "\"T\"")) wrFAttachmentsTaskSuffix19 rfl
 
-private theorem wrFAttachmentsTaskSuffix23 : List.drop 23 wrFB = wrFS23 :=
+private theorem wrFAttachmentsTaskSuffix23 :
+    List.drop 23 (fixtureBytes Fixture.attachmentsTask) =
+      (([125] : Bytes) ++ ([] : Bytes)) :=
   wrFDropChunk (a := 22) (raw := [125]) wrFAttachmentsTaskSuffix22 rfl
 
-private theorem wrFAttachmentsTaskSuffix24 : List.drop 24 wrFB = wrFS24 :=
+private theorem wrFAttachmentsTaskSuffix24 :
+    List.drop 24 (fixtureBytes Fixture.attachmentsTask) =
+      ([] : Bytes) :=
   wrFDropChunk (a := 23) (raw := [125]) wrFAttachmentsTaskSuffix23 rfl
 
-private theorem wrFAttachmentsTask0 : next ⟨0, List.drop 0 wrFB⟩ = .success wrFA0 :=
-  wrFStep (suffix := wrFS0) (after := wrFS1) wrFAttachmentsTaskSuffix0 wrFAttachmentsTaskSuffix1
-    (nextBracesAndSeparators 0 wrFS1).1
+private theorem wrFrontAttachmentsTaskKeyRaw1 : literal "\"scope\"" = keyToken "scope" := rfl
 
-private theorem wrFAttachmentsTask1 : next ⟨1, List.drop 1 wrFB⟩ = .success wrFA1 :=
-  wrFStep (suffix := wrFS1) (after := wrFS8) wrFAttachmentsTaskSuffix1 wrFAttachmentsTaskSuffix8
-    (nextLiteralKey "scope" wrFKeyScope 1 wrFS9).1
+private theorem wrFrontAttachmentsTaskColonTail8 :
+    List.drop 8 (fixtureBytes Fixture.attachmentsTask) = 58 :: (List.drop 9 (fixtureBytes Fixture.attachmentsTask)) :=
+  wrFrontDropJoin (raw := [58]) wrFAttachmentsTaskSuffix8 wrFAttachmentsTaskSuffix9
 
-private theorem wrFAttachmentsTask8 : next ⟨8, List.drop 8 wrFB⟩ = .success wrFA8 :=
-  wrFStep (suffix := wrFS8) (after := wrFS9) wrFAttachmentsTaskSuffix8 wrFAttachmentsTaskSuffix9
-    (nextBracesAndSeparators 8 wrFS9).2.2.1
+private theorem wrFrontAttachmentsTaskKeyRaw10 : literal "\"taskId\"" = keyToken "taskId" := rfl
 
-private theorem wrFAttachmentsTask9 : next ⟨9, List.drop 9 wrFB⟩ = .success wrFA9 :=
-  wrFStep (suffix := wrFS9) (after := wrFS10) wrFAttachmentsTaskSuffix9 wrFAttachmentsTaskSuffix10
-    (nextBracesAndSeparators 9 wrFS10).1
+private theorem wrFrontAttachmentsTaskColonTail18 :
+    List.drop 18 (fixtureBytes Fixture.attachmentsTask) = 58 :: (List.drop 19 (fixtureBytes Fixture.attachmentsTask)) :=
+  wrFrontDropJoin (raw := [58]) wrFAttachmentsTaskSuffix18 wrFAttachmentsTaskSuffix19
 
-private theorem wrFAttachmentsTask10 : next ⟨10, List.drop 10 wrFB⟩ = .success wrFA10 :=
-  wrFStep (suffix := wrFS10) (after := wrFS18) wrFAttachmentsTaskSuffix10 wrFAttachmentsTaskSuffix18
-    (nextLiteralKey "taskId" wrFKeyTaskId 10 wrFS19).1
+private theorem wrFAttachmentsTask0 :
+    next ⟨0, List.drop 0 (fixtureBytes Fixture.attachmentsTask)⟩ =
+      .success (tokenLook (Tok.mk K.openBrace [123] 0)
+        (List.drop 1 (fixtureBytes Fixture.attachmentsTask))) :=
+  wrFStep (wrFrontDropJoin (raw := [123]) wrFAttachmentsTaskSuffix0 wrFAttachmentsTaskSuffix1) rfl
+    (nextBracesAndSeparators 0 (List.drop 1 (fixtureBytes Fixture.attachmentsTask))).1
 
-private theorem wrFAttachmentsTask18 : next ⟨18, List.drop 18 wrFB⟩ = .success wrFA18 :=
-  wrFStep (suffix := wrFS18) (after := wrFS19) wrFAttachmentsTaskSuffix18 wrFAttachmentsTaskSuffix19
-    (nextBracesAndSeparators 18 wrFS19).2.2.1
+private theorem wrFAttachmentsTask1 :
+    next ⟨1, List.drop 1 (fixtureBytes Fixture.attachmentsTask)⟩ =
+      .success (tokenLook (Tok.mk K.str (literal "\"scope\"") 1)
+        (List.drop 8 (fixtureBytes Fixture.attachmentsTask))) :=
+  wrFrontBothKeyStep "scope" wrFKeyScope wrFrontAttachmentsTaskKeyRaw1
+    (wrFrontDropJoin wrFAttachmentsTaskSuffix1 wrFAttachmentsTaskSuffix8) wrFrontAttachmentsTaskColonTail8
+
+private theorem wrFAttachmentsTask8 :
+    next ⟨8, List.drop 8 (fixtureBytes Fixture.attachmentsTask)⟩ =
+      .success (tokenLook (Tok.mk K.colon [58] 8)
+        (List.drop 9 (fixtureBytes Fixture.attachmentsTask))) :=
+  wrFStep wrFrontAttachmentsTaskColonTail8 rfl
+    (nextBracesAndSeparators 8 (List.drop 9 (fixtureBytes Fixture.attachmentsTask))).2.2.1
+
+private theorem wrFAttachmentsTask9 :
+    next ⟨9, List.drop 9 (fixtureBytes Fixture.attachmentsTask)⟩ =
+      .success (tokenLook (Tok.mk K.openBrace [123] 9)
+        (List.drop 10 (fixtureBytes Fixture.attachmentsTask))) :=
+  wrFStep (wrFrontDropJoin (raw := [123]) wrFAttachmentsTaskSuffix9 wrFAttachmentsTaskSuffix10) rfl
+    (nextBracesAndSeparators 9 (List.drop 10 (fixtureBytes Fixture.attachmentsTask))).1
+
+private theorem wrFAttachmentsTask10 :
+    next ⟨10, List.drop 10 (fixtureBytes Fixture.attachmentsTask)⟩ =
+      .success (tokenLook (Tok.mk K.str (literal "\"taskId\"") 10)
+        (List.drop 18 (fixtureBytes Fixture.attachmentsTask))) :=
+  wrFrontBothKeyStep "taskId" wrFKeyTaskId wrFrontAttachmentsTaskKeyRaw10
+    (wrFrontDropJoin wrFAttachmentsTaskSuffix10 wrFAttachmentsTaskSuffix18) wrFrontAttachmentsTaskColonTail18
+
+private theorem wrFAttachmentsTask18 :
+    next ⟨18, List.drop 18 (fixtureBytes Fixture.attachmentsTask)⟩ =
+      .success (tokenLook (Tok.mk K.colon [58] 18)
+        (List.drop 19 (fixtureBytes Fixture.attachmentsTask))) :=
+  wrFStep wrFrontAttachmentsTaskColonTail18 rfl
+    (nextBracesAndSeparators 18 (List.drop 19 (fixtureBytes Fixture.attachmentsTask))).2.2.1
 
 private theorem wrFAttachmentsTaskScan19 :
-    scanQ wrFS19 = some ((literal "\"T\""), wrFS22) := rfl
+    scanQ (literal "\"T\"" ++ (([125] : Bytes) ++ (([125] : Bytes) ++ ([] : Bytes)))) =
+      some ((literal "\"T\""), (([125] : Bytes) ++ (([125] : Bytes) ++ ([] : Bytes)))) := rfl
 
-private theorem wrFAttachmentsTask19 : next ⟨19, List.drop 19 wrFB⟩ = .success wrFA19 :=
-  wrFStep (suffix := wrFS19) (after := wrFS22) wrFAttachmentsTaskSuffix19 wrFAttachmentsTaskSuffix22
-    (wrFQuotedStep 19 ((literal "\"T\"").drop 1) wrFS22 wrFAttachmentsTaskScan19)
+private theorem wrFAttachmentsTask19 :
+    next ⟨19, List.drop 19 (fixtureBytes Fixture.attachmentsTask)⟩ =
+      .success (tokenLook (Tok.mk K.str (literal "\"T\"") 19)
+        (List.drop 22 (fixtureBytes Fixture.attachmentsTask))) :=
+  wrFStep wrFAttachmentsTaskSuffix19 wrFAttachmentsTaskSuffix22
+    (wrFQuotedStep 19 ((literal "\"T\"").drop 1) _ wrFAttachmentsTaskScan19)
 
-private theorem wrFAttachmentsTask22 : next ⟨22, List.drop 22 wrFB⟩ = .success wrFA22 :=
-  wrFStep (suffix := wrFS22) (after := wrFS23) wrFAttachmentsTaskSuffix22 wrFAttachmentsTaskSuffix23
-    (nextBracesAndSeparators 22 wrFS23).2.1
+private theorem wrFAttachmentsTask22 :
+    next ⟨22, List.drop 22 (fixtureBytes Fixture.attachmentsTask)⟩ =
+      .success (tokenLook (Tok.mk K.closeBrace [125] 22)
+        (List.drop 23 (fixtureBytes Fixture.attachmentsTask))) :=
+  wrFStep (wrFrontDropJoin (raw := [125]) wrFAttachmentsTaskSuffix22 wrFAttachmentsTaskSuffix23) rfl
+    (nextBracesAndSeparators 22 (List.drop 23 (fixtureBytes Fixture.attachmentsTask))).2.1
 
-private theorem wrFAttachmentsTask23 : next ⟨23, List.drop 23 wrFB⟩ = .success wrFA23 :=
-  wrFStep (suffix := wrFS23) (after := wrFS24) wrFAttachmentsTaskSuffix23 rfl
-    (nextBracesAndSeparators 23 wrFS24).2.1
+private theorem wrFAttachmentsTask23 :
+    next ⟨23, List.drop 23 (fixtureBytes Fixture.attachmentsTask)⟩ =
+      .success (tokenLook (Tok.mk K.closeBrace [125] 23) []) :=
+  wrFStep wrFAttachmentsTaskSuffix23 rfl (nextBracesAndSeparators 23 []).2.1
 
-private theorem wrFAttachmentsTask24 : next ⟨24, List.drop 24 wrFB⟩ = .success wrFA24 :=
-  wrFStep (suffix := wrFS24) (after := wrFS24) wrFAttachmentsTaskSuffix24 rfl
-    (nextEnd _ []).1
+private theorem wrFAttachmentsTask24 :
+    next ⟨24, List.drop 24 (fixtureBytes Fixture.attachmentsTask)⟩ =
+      .success (tokenLook (Tok.mk K.eof [] 24) [] (some TokenError.eof)) :=
+  wrFStep wrFAttachmentsTaskSuffix24 rfl (nextEnd 24 []).1
 
-private theorem wrFAttachmentsTaskAtom19 :
-    wireValue 21 2 2 wrFA19 = .success
-      (⟨3, 2, []⟩, ⟨22, List.drop 22 wrFB⟩) ∧
-    coreValue 21 2 wrFA19 = .success
-      (.str (literal "T"), ⟨2, 2, []⟩, wrFA22) :=
-  stringPasses 20 2 2 19 (literal "\"T\"") (literal "T") (List.drop 22 wrFB) wrFA22
+private theorem wrFrontAttachmentsTaskAtom19 (q : Nat) :
+    wireValue (q + 1) 2 2
+      (tokenLook (Tok.mk K.str (literal "\"T\"") 19) (List.drop 22 (fixtureBytes Fixture.attachmentsTask))) = .success
+      (⟨3, 2, []⟩, ⟨22, List.drop 22 (fixtureBytes Fixture.attachmentsTask)⟩) ∧
+    coreValue (q + 1) 2
+      (tokenLook (Tok.mk K.str (literal "\"T\"") 19) (List.drop 22 (fixtureBytes Fixture.attachmentsTask))) = .success
+      (.str (literal "T"), ⟨2, 2, []⟩,
+        (tokenLook (Tok.mk K.closeBrace [125] 22) (List.drop 23 (fixtureBytes Fixture.attachmentsTask)))) :=
+  stringPasses q 2 2 19 (literal "\"T\"") (literal "T") (List.drop 22 (fixtureBytes Fixture.attachmentsTask)) (tokenLook (Tok.mk K.closeBrace [125] 22) (List.drop 23 (fixtureBytes Fixture.attachmentsTask)))
     (by decide) wrFStringTWire wrFStringTCore wrFAttachmentsTask22
 
-private theorem wrFAttachmentsTaskWire9 :
-    wireValue 23 1 1 wrFA9 = .success
-      (⟨3, 2, [namedEvent 2 "taskId" 1]⟩, ⟨23, List.drop 23 wrFB⟩) := by
-  have key10 : wireKey wrFA10 [] = .success (literal "taskId") :=
-    wrFKeyAccepted "taskId" wrFKeyTaskId 10 wrFS19 []
-    (by decide) (by decide)
-  have members10 := wireLastMember 21 2 2 []
-    wrFA10 wrFA18 wrFA19 wrFA22 (literal "taskId")
-    ⟨3, 2, []⟩ ⟨22, List.drop 22 wrFB⟩
-    key10 wrFAttachmentsTask18 rfl wrFAttachmentsTask19 wrFAttachmentsTaskAtom19.1 wrFAttachmentsTask22 rfl
-  exact wireNonemptyObject 22 1 1 9 (List.drop 10 wrFB) wrFA10
-    ⟨3, 2, [namedEvent 2 "taskId" 1]⟩ ⟨23, List.drop 23 wrFB⟩
+private theorem wrFAttachmentsTaskAtom19 :
+    wireValue 21 2 2
+      (tokenLook (Tok.mk K.str (literal "\"T\"") 19) (List.drop 22 (fixtureBytes Fixture.attachmentsTask))) = .success
+      (⟨3, 2, []⟩, ⟨22, List.drop 22 (fixtureBytes Fixture.attachmentsTask)⟩) ∧
+    coreValue 21 2
+      (tokenLook (Tok.mk K.str (literal "\"T\"") 19) (List.drop 22 (fixtureBytes Fixture.attachmentsTask))) = .success
+      (.str (literal "T"), ⟨2, 2, []⟩,
+        (tokenLook (Tok.mk K.closeBrace [125] 22) (List.drop 23 (fixtureBytes Fixture.attachmentsTask)))) :=
+  wrFrontAttachmentsTaskAtom19 20
+
+private theorem wrFrontAttachmentsTaskWire9 (q : Nat) :
+    wireValue (q + 3) 1 1
+      (tokenLook (Tok.mk K.openBrace [123] 9) (List.drop 10 (fixtureBytes Fixture.attachmentsTask))) = .success
+      (⟨3, 2, [namedEvent 2 "taskId" 1]⟩, ⟨23, List.drop 23 (fixtureBytes Fixture.attachmentsTask)⟩) := by
+  let at10 : Look := tokenLook (Tok.mk K.str (literal "\"taskId\"") 10)
+    (List.drop 18 (fixtureBytes Fixture.attachmentsTask))
+  let at18 : Look := tokenLook (Tok.mk K.colon [58] 18)
+    (List.drop 19 (fixtureBytes Fixture.attachmentsTask))
+  let at19 : Look := tokenLook (Tok.mk K.str (literal "\"T\"") 19)
+    (List.drop 22 (fixtureBytes Fixture.attachmentsTask))
+  let at22 : Look := tokenLook (Tok.mk K.closeBrace [125] 22)
+    (List.drop 23 (fixtureBytes Fixture.attachmentsTask))
+  have after10 : next at10.after = .success at18 :=
+    wrFrontReadAfter (tok := ⟨.str, (literal "\"taskId\""), 10⟩) (err := none) (s := 18) rfl wrFAttachmentsTask18
+  have after18 : next at18.after = .success at19 :=
+    wrFrontReadAfter (tok := ⟨.colon, [58], 18⟩) (err := none) (s := 19) rfl wrFAttachmentsTask19
+  have key10 : wireKey at10 [] = .success (literal "taskId") :=
+    wrFrontBothWireKey "taskId" wrFKeyTaskId []
+      wrFrontAttachmentsTaskKeyRaw10 wrFrontAttachmentsTaskColonTail18 (by decide) (by decide)
+  have members10 := wireLastMember (q + 1) 2 2 []
+    at10 at18 at19 at22 (literal "taskId")
+    ⟨3, 2, []⟩ ⟨22, List.drop 22 (fixtureBytes Fixture.attachmentsTask)⟩
+    key10 after10 rfl after18 (wrFrontAttachmentsTaskAtom19 q).1 wrFAttachmentsTask22 rfl
+  exact wireNonemptyObject (q + 2) 1 1 9 (List.drop 10 (fixtureBytes Fixture.attachmentsTask)) at10
+    ⟨3, 2, [namedEvent 2 "taskId" 1]⟩ ⟨23, List.drop 23 (fixtureBytes Fixture.attachmentsTask)⟩
     (by decide) (by decide) wrFAttachmentsTask10 (by decide) members10
 
-private theorem wrFAttachmentsTaskCore9 :
-    coreValue 23 1 wrFA9 = .success
-      (.obj [((literal "taskId"), .str (literal "T"))], ⟨1, 2, [namedEvent 2 "taskId" 1]⟩, wrFA23) := by
-  have members10 := coreLastMember 21 2 [] false
-    wrFA10 wrFA18 wrFA19 wrFA22 (literal "taskId") (.str (literal "T"))
-    ⟨2, 2, []⟩
-    rfl (nextLiteralKey "taskId" wrFKeyTaskId 0 []).2.2 wrFAttachmentsTask18 rfl wrFAttachmentsTask19 wrFAttachmentsTaskAtom19.2
-    rfl (by decide)
-  exact coreObject 22 1 9 (List.drop 10 wrFB) wrFA10 wrFA22 wrFA23
-    [((literal "taskId"), .str (literal "T"))] 2 [namedEvent 2 "taskId" 1]
-    (by decide) wrFAttachmentsTask10 members10 rfl wrFAttachmentsTask23
+private theorem wrFAttachmentsTaskWire9 :
+    wireValue 23 1 1
+      (tokenLook (Tok.mk K.openBrace [123] 9) (List.drop 10 (fixtureBytes Fixture.attachmentsTask))) = .success
+      (⟨3, 2, [namedEvent 2 "taskId" 1]⟩, ⟨23, List.drop 23 (fixtureBytes Fixture.attachmentsTask)⟩) :=
+  wrFrontAttachmentsTaskWire9 20
 
-private theorem wrFAttachmentsTaskWire0 :
-    wireValue 25 0 0 wrFA0 = .success
+private theorem wrFrontAttachmentsTaskCore9 (q : Nat) :
+    coreValue (q + 3) 1
+      (tokenLook (Tok.mk K.openBrace [123] 9) (List.drop 10 (fixtureBytes Fixture.attachmentsTask))) = .success
+      (.obj [((literal "taskId"), .str (literal "T"))], ⟨1, 2, [namedEvent 2 "taskId" 1]⟩,
+        (tokenLook (Tok.mk K.closeBrace [125] 23) [])) := by
+  let at10 : Look := tokenLook (Tok.mk K.str (literal "\"taskId\"") 10)
+    (List.drop 18 (fixtureBytes Fixture.attachmentsTask))
+  let at18 : Look := tokenLook (Tok.mk K.colon [58] 18)
+    (List.drop 19 (fixtureBytes Fixture.attachmentsTask))
+  let at19 : Look := tokenLook (Tok.mk K.str (literal "\"T\"") 19)
+    (List.drop 22 (fixtureBytes Fixture.attachmentsTask))
+  let at22 : Look := tokenLook (Tok.mk K.closeBrace [125] 22)
+    (List.drop 23 (fixtureBytes Fixture.attachmentsTask))
+  let at23 : Look := tokenLook (Tok.mk K.closeBrace [125] 23) []
+  have after10 : next at10.after = .success at18 :=
+    wrFrontReadAfter (tok := ⟨.str, (literal "\"taskId\""), 10⟩) (err := none) (s := 18) rfl wrFAttachmentsTask18
+  have after18 : next at18.after = .success at19 :=
+    wrFrontReadAfter (tok := ⟨.colon, [58], 18⟩) (err := none) (s := 19) rfl wrFAttachmentsTask19
+  have after22 : next at22.after = .success at23 :=
+    wrFrontReadAfter (tok := ⟨.closeBrace, [125], 22⟩) (err := none) (s := 23) rfl wrFAttachmentsTask23
+  have key10 : coreRead at10.token.raw = some (literal "taskId") :=
+    (congrArg coreRead wrFrontAttachmentsTaskKeyRaw10).trans
+      (nextLiteralKey "taskId" wrFKeyTaskId 10 (List.drop 19 (fixtureBytes Fixture.attachmentsTask))).2.2
+  have members10 := coreLastMember (q + 1) 2 [] false
+    at10 at18 at19 at22 (literal "taskId") (.str (literal "T"))
+    ⟨2, 2, []⟩
+    rfl key10 after10 rfl after18 (wrFrontAttachmentsTaskAtom19 q).2
+    rfl (by decide)
+  exact coreObject (q + 2) 1 9 (List.drop 10 (fixtureBytes Fixture.attachmentsTask)) at10 at22 at23
+    [((literal "taskId"), .str (literal "T"))] 2 [namedEvent 2 "taskId" 1]
+    (by decide) wrFAttachmentsTask10 members10 rfl after22
+
+private theorem wrFAttachmentsTaskCore9 :
+    coreValue 23 1
+      (tokenLook (Tok.mk K.openBrace [123] 9) (List.drop 10 (fixtureBytes Fixture.attachmentsTask))) = .success
+      (.obj [((literal "taskId"), .str (literal "T"))], ⟨1, 2, [namedEvent 2 "taskId" 1]⟩,
+        (tokenLook (Tok.mk K.closeBrace [125] 23) [])) :=
+  wrFrontAttachmentsTaskCore9 20
+
+private theorem wrFrontAttachmentsTaskWire0 (q : Nat) :
+    wireValue (q + 5) 0 0
+      (tokenLook (Tok.mk K.openBrace [123] 0) (List.drop 1 (fixtureBytes Fixture.attachmentsTask))) = .success
       (⟨3, 2, [namedEvent 1 "scope" 1, namedEvent 2 "taskId" 1]⟩, ⟨24, []⟩) := by
-  have key1 : wireKey wrFA1 [] = .success (literal "scope") :=
-    wrFKeyAccepted "scope" wrFKeyScope 1 wrFS9 []
-    (by decide) (by decide)
-  have members1 := wireLastMember 23 1 1 []
-    wrFA1 wrFA8 wrFA9 wrFA23 (literal "scope")
-    ⟨3, 2, [namedEvent 2 "taskId" 1]⟩ ⟨23, List.drop 23 wrFB⟩
-    key1 wrFAttachmentsTask8 rfl wrFAttachmentsTask9 wrFAttachmentsTaskWire9 wrFAttachmentsTask23 rfl
-  exact wireNonemptyObject 24 0 0 0 (List.drop 1 wrFB) wrFA1
+  let at1 : Look := tokenLook (Tok.mk K.str (literal "\"scope\"") 1)
+    (List.drop 8 (fixtureBytes Fixture.attachmentsTask))
+  let at8 : Look := tokenLook (Tok.mk K.colon [58] 8)
+    (List.drop 9 (fixtureBytes Fixture.attachmentsTask))
+  let at9 : Look := tokenLook (Tok.mk K.openBrace [123] 9)
+    (List.drop 10 (fixtureBytes Fixture.attachmentsTask))
+  let at23 : Look := tokenLook (Tok.mk K.closeBrace [125] 23) []
+  have after1 : next at1.after = .success at8 :=
+    wrFrontReadAfter (tok := ⟨.str, (literal "\"scope\""), 1⟩) (err := none) (s := 8) rfl wrFAttachmentsTask8
+  have after8 : next at8.after = .success at9 :=
+    wrFrontReadAfter (tok := ⟨.colon, [58], 8⟩) (err := none) (s := 9) rfl wrFAttachmentsTask9
+  have key1 : wireKey at1 [] = .success (literal "scope") :=
+    wrFrontBothWireKey "scope" wrFKeyScope []
+      wrFrontAttachmentsTaskKeyRaw1 wrFrontAttachmentsTaskColonTail8 (by decide) (by decide)
+  have members1 := wireLastMember (q + 3) 1 1 []
+    at1 at8 at9 at23 (literal "scope")
+    ⟨3, 2, [namedEvent 2 "taskId" 1]⟩ ⟨23, List.drop 23 (fixtureBytes Fixture.attachmentsTask)⟩
+    key1 after1 rfl after8 (wrFrontAttachmentsTaskWire9 q) wrFAttachmentsTask23 rfl
+  exact wireNonemptyObject (q + 4) 0 0 0 (List.drop 1 (fixtureBytes Fixture.attachmentsTask)) at1
     ⟨3, 2, [namedEvent 1 "scope" 1, namedEvent 2 "taskId" 1]⟩ ⟨24, []⟩
     (by decide) (by decide) wrFAttachmentsTask1 (by decide) members1
 
-private theorem wrFAttachmentsTaskCore0 :
-    coreValue 25 0 wrFA0 = .success
-      (.obj [((literal "scope"), .obj [((literal "taskId"), .str (literal "T"))])], ⟨0, 2, [namedEvent 1 "scope" 1, namedEvent 2 "taskId" 1]⟩, wrFA24) := by
-  have members1 := coreLastMember 23 1 [] false
-    wrFA1 wrFA8 wrFA9 wrFA23 (literal "scope") (.obj [((literal "taskId"), .str (literal "T"))])
-    ⟨1, 2, [namedEvent 2 "taskId" 1]⟩
-    rfl (nextLiteralKey "scope" wrFKeyScope 0 []).2.2 wrFAttachmentsTask8 rfl wrFAttachmentsTask9 wrFAttachmentsTaskCore9
-    rfl (by decide)
-  exact coreObject 24 0 0 (List.drop 1 wrFB) wrFA1 wrFA23 wrFA24
-    [((literal "scope"), .obj [((literal "taskId"), .str (literal "T"))])] 2 [namedEvent 1 "scope" 1, namedEvent 2 "taskId" 1]
-    (by decide) wrFAttachmentsTask1 members1 rfl wrFAttachmentsTask24
+private theorem wrFAttachmentsTaskWire0 :
+    wireValue 25 0 0
+      (tokenLook (Tok.mk K.openBrace [123] 0) (List.drop 1 (fixtureBytes Fixture.attachmentsTask))) = .success
+      (⟨3, 2, [namedEvent 1 "scope" 1, namedEvent 2 "taskId" 1]⟩, ⟨24, []⟩) :=
+  wrFrontAttachmentsTaskWire0 20
 
-private theorem wrFAttachmentsTaskHead : List.head? wrFB = some 123 := rfl
-private theorem wrFAttachmentsTaskLength : List.length wrFB = 24 := rfl
-private theorem wrFAttachmentsTaskCanonical : CanonicalUtf8 wrFB := asciiCanonical wrFB rfl
-private theorem wrFAttachmentsTaskBound : List.length wrFB ≤ 65536 := by
+private theorem wrFrontAttachmentsTaskCore0 (q : Nat) :
+    coreValue (q + 5) 0
+      (tokenLook (Tok.mk K.openBrace [123] 0) (List.drop 1 (fixtureBytes Fixture.attachmentsTask))) = .success
+      (.obj [((literal "scope"), .obj [((literal "taskId"), .str (literal "T"))])], ⟨0, 2, [namedEvent 1 "scope" 1, namedEvent 2 "taskId" 1]⟩,
+        (tokenLook (Tok.mk K.eof [] 24) [] (some TokenError.eof))) := by
+  let at1 : Look := tokenLook (Tok.mk K.str (literal "\"scope\"") 1)
+    (List.drop 8 (fixtureBytes Fixture.attachmentsTask))
+  let at8 : Look := tokenLook (Tok.mk K.colon [58] 8)
+    (List.drop 9 (fixtureBytes Fixture.attachmentsTask))
+  let at9 : Look := tokenLook (Tok.mk K.openBrace [123] 9)
+    (List.drop 10 (fixtureBytes Fixture.attachmentsTask))
+  let at23 : Look := tokenLook (Tok.mk K.closeBrace [125] 23) []
+  let at24 : Look := tokenLook (Tok.mk K.eof [] 24) [] (some TokenError.eof)
+  have after1 : next at1.after = .success at8 :=
+    wrFrontReadAfter (tok := ⟨.str, (literal "\"scope\""), 1⟩) (err := none) (s := 8) rfl wrFAttachmentsTask8
+  have after8 : next at8.after = .success at9 :=
+    wrFrontReadAfter (tok := ⟨.colon, [58], 8⟩) (err := none) (s := 9) rfl wrFAttachmentsTask9
+  have after23 : next at23.after = .success at24 := by
+    have stepped : next (C.mk 24 ([] : Bytes)) = .success at24 :=
+      (congrArg (fun z : Bytes => next (C.mk 24 z)) wrFAttachmentsTaskSuffix24).symm.trans
+        wrFAttachmentsTask24
+    exact wrFrontReadAfter (tok := ⟨.closeBrace, [125], 23⟩) (err := none) (s := 24) rfl stepped
+  have key1 : coreRead at1.token.raw = some (literal "scope") :=
+    (congrArg coreRead wrFrontAttachmentsTaskKeyRaw1).trans
+      (nextLiteralKey "scope" wrFKeyScope 1 (List.drop 9 (fixtureBytes Fixture.attachmentsTask))).2.2
+  have members1 := coreLastMember (q + 3) 1 [] false
+    at1 at8 at9 at23 (literal "scope") (.obj [((literal "taskId"), .str (literal "T"))])
+    ⟨1, 2, [namedEvent 2 "taskId" 1]⟩
+    rfl key1 after1 rfl after8 (wrFrontAttachmentsTaskCore9 q)
+    rfl (by decide)
+  exact coreObject (q + 4) 0 0 (List.drop 1 (fixtureBytes Fixture.attachmentsTask)) at1 at23 at24
+    [((literal "scope"), .obj [((literal "taskId"), .str (literal "T"))])] 2 [namedEvent 1 "scope" 1, namedEvent 2 "taskId" 1]
+    (by decide) wrFAttachmentsTask1 members1 rfl after23
+
+private theorem wrFAttachmentsTaskCore0 :
+    coreValue 25 0
+      (tokenLook (Tok.mk K.openBrace [123] 0) (List.drop 1 (fixtureBytes Fixture.attachmentsTask))) = .success
+      (.obj [((literal "scope"), .obj [((literal "taskId"), .str (literal "T"))])], ⟨0, 2, [namedEvent 1 "scope" 1, namedEvent 2 "taskId" 1]⟩,
+        (tokenLook (Tok.mk K.eof [] 24) [] (some TokenError.eof))) :=
+  wrFrontAttachmentsTaskCore0 20
+
+private theorem wrFAttachmentsTaskHead : List.head? (fixtureBytes Fixture.attachmentsTask) = some 123 := rfl
+
+private theorem wrFAttachmentsTaskLength : List.length (fixtureBytes Fixture.attachmentsTask) = 24 := rfl
+
+private theorem wrFAttachmentsTaskCanonical : CanonicalUtf8 (fixtureBytes Fixture.attachmentsTask) := asciiCanonical (fixtureBytes Fixture.attachmentsTask) rfl
+
+private theorem wrFAttachmentsTaskBound : List.length (fixtureBytes Fixture.attachmentsTask) ≤ 65536 := by
   rw [wrFAttachmentsTaskLength]
   decide
 
@@ -3758,112 +4194,208 @@ private theorem fixturePassesAttachmentsTask :
     preflight 65536 b = .success (walk, finish) ∧
     parseCore b = .success (fixtureObject .attachmentsTask, ⟨0, walk.peak, walk.events⟩, finish) ∧
     wireObject 65536 b = .success (fixtureObject .attachmentsTask) := by
-  exact parseFinishFromWalks wrFB 65536 wrFA0 (fixtureWalk .attachmentsTask)
-    ⟨0, (fixtureWalk .attachmentsTask).peak, (fixtureWalk .attachmentsTask).events⟩
+  let first : Look := tokenLook (Tok.mk K.openBrace [123] 0) (List.drop 1 (fixtureBytes Fixture.attachmentsTask))
+  have passes := wrFrontFinishAtLength (fixtureBytes Fixture.attachmentsTask) 24 65536 first
+    ⟨3, 2, [namedEvent 1 "scope" 1, namedEvent 2 "taskId" 1]⟩
+    ⟨0, 2, [namedEvent 1 "scope" 1, namedEvent 2 "taskId" 1]⟩
     [((literal "scope"), .obj [((literal "taskId"), .str (literal "T"))])]
-    wrFAttachmentsTaskHead wrFAttachmentsTaskCanonical wrFAttachmentsTaskBound wrFAttachmentsTask0 wrFAttachmentsTaskWire0 wrFAttachmentsTaskCore0
+    wrFAttachmentsTaskLength wrFAttachmentsTaskHead wrFAttachmentsTaskCanonical wrFAttachmentsTaskBound
+    wrFAttachmentsTask0 wrFAttachmentsTaskWire0 wrFAttachmentsTaskCore0
+  exact ⟨passes.1, passes.2.1, passes.2.2⟩
 
 end
 
 section
 
-local notation "wrFB" => (fixtureBytes Fixture.attachmentsGet)
-local notation "wrFS10" => ([] : Bytes)
-local notation "wrFS9" => (([125] : Bytes) ++ wrFS10)
-local notation "wrFS6" => (literal "\"A\"" ++ wrFS9)
-local notation "wrFS5" => (([58] : Bytes) ++ wrFS6)
-local notation "wrFS1" => (literal "\"id\"" ++ wrFS5)
-local notation "wrFS0" => (([123] : Bytes) ++ wrFS1)
+private theorem wrFAttachmentsGetSuffix0 :
+    List.drop 0 (fixtureBytes Fixture.attachmentsGet) =
+      (([123] : Bytes) ++ (literal "\"id\"" ++ (([58] : Bytes) ++ (literal "\"A\"" ++
+      (([125] : Bytes) ++ ([] : Bytes)))))) := by
+  let flat1 (tail : Bytes) : Bytes :=
+    [123, 34, 105, 100, 34, 58, 34, 65, 34, 125] ++ tail
+  let chunks1 (tail : Bytes) : Bytes :=
+    [123] ++ ((literal "\"id\"") ++ ([58] ++ ((literal "\"A\"") ++ ([125] ++ tail))))
+  have source : List.drop 0 (fixtureBytes Fixture.attachmentsGet) = (flat1 []) := rfl
+  have chunkBytes1 (tail : Bytes) : flat1 tail = chunks1 tail := rfl
+  have expanded : (flat1 []) = (chunks1 []) :=
+    chunkBytes1 []
+  exact source.trans expanded
 
-local notation "wrFA0" => (tokenLook (Tok.mk K.openBrace [123] 0) (List.drop 1 wrFB))
-local notation "wrFA1" => (tokenLook (Tok.mk K.str (literal "\"id\"") 1) (List.drop 5 wrFB))
-local notation "wrFA5" => (tokenLook (Tok.mk K.colon [58] 5) (List.drop 6 wrFB))
-local notation "wrFA6" => (tokenLook (Tok.mk K.str (literal "\"A\"") 6) (List.drop 9 wrFB))
-local notation "wrFA9" => (tokenLook (Tok.mk K.closeBrace [125] 9) [])
-local notation "wrFA10" => (tokenLook (Tok.mk K.eof [] 10) [] (some TokenError.eof))
-
-private theorem wrFAttachmentsGetSuffix0 : List.drop 0 wrFB = wrFS0 := rfl
-
-private theorem wrFAttachmentsGetSuffix1 : List.drop 1 wrFB = wrFS1 :=
+private theorem wrFAttachmentsGetSuffix1 :
+    List.drop 1 (fixtureBytes Fixture.attachmentsGet) =
+      (literal "\"id\"" ++ (([58] : Bytes) ++ (literal "\"A\"" ++ (([125] : Bytes) ++
+      ([] : Bytes))))) :=
   wrFDropChunk (a := 0) (raw := [123]) wrFAttachmentsGetSuffix0 rfl
 
-private theorem wrFAttachmentsGetSuffix5 : List.drop 5 wrFB = wrFS5 :=
+private theorem wrFAttachmentsGetSuffix5 :
+    List.drop 5 (fixtureBytes Fixture.attachmentsGet) =
+      (([58] : Bytes) ++ (literal "\"A\"" ++ (([125] : Bytes) ++ ([] : Bytes)))) :=
   wrFDropChunk (a := 1) (raw := (literal "\"id\"")) wrFAttachmentsGetSuffix1 rfl
 
-private theorem wrFAttachmentsGetSuffix6 : List.drop 6 wrFB = wrFS6 :=
+private theorem wrFAttachmentsGetSuffix6 :
+    List.drop 6 (fixtureBytes Fixture.attachmentsGet) =
+      (literal "\"A\"" ++ (([125] : Bytes) ++ ([] : Bytes))) :=
   wrFDropChunk (a := 5) (raw := [58]) wrFAttachmentsGetSuffix5 rfl
 
-private theorem wrFAttachmentsGetSuffix9 : List.drop 9 wrFB = wrFS9 :=
+private theorem wrFAttachmentsGetSuffix9 :
+    List.drop 9 (fixtureBytes Fixture.attachmentsGet) =
+      (([125] : Bytes) ++ ([] : Bytes)) :=
   wrFDropChunk (a := 6) (raw := (literal "\"A\"")) wrFAttachmentsGetSuffix6 rfl
 
-private theorem wrFAttachmentsGetSuffix10 : List.drop 10 wrFB = wrFS10 :=
+private theorem wrFAttachmentsGetSuffix10 :
+    List.drop 10 (fixtureBytes Fixture.attachmentsGet) =
+      ([] : Bytes) :=
   wrFDropChunk (a := 9) (raw := [125]) wrFAttachmentsGetSuffix9 rfl
 
-private theorem wrFAttachmentsGet0 : next ⟨0, List.drop 0 wrFB⟩ = .success wrFA0 :=
-  wrFStep (suffix := wrFS0) (after := wrFS1) wrFAttachmentsGetSuffix0 wrFAttachmentsGetSuffix1
-    (nextBracesAndSeparators 0 wrFS1).1
+private theorem wrFrontAttachmentsGetKeyRaw1 : literal "\"id\"" = keyToken "id" := rfl
 
-private theorem wrFAttachmentsGet1 : next ⟨1, List.drop 1 wrFB⟩ = .success wrFA1 :=
-  wrFStep (suffix := wrFS1) (after := wrFS5) wrFAttachmentsGetSuffix1 wrFAttachmentsGetSuffix5
-    (nextLiteralKey "id" wrFKeyId 1 wrFS6).1
+private theorem wrFrontAttachmentsGetColonTail5 :
+    List.drop 5 (fixtureBytes Fixture.attachmentsGet) = 58 :: (List.drop 6 (fixtureBytes Fixture.attachmentsGet)) :=
+  wrFrontDropJoin (raw := [58]) wrFAttachmentsGetSuffix5 wrFAttachmentsGetSuffix6
 
-private theorem wrFAttachmentsGet5 : next ⟨5, List.drop 5 wrFB⟩ = .success wrFA5 :=
-  wrFStep (suffix := wrFS5) (after := wrFS6) wrFAttachmentsGetSuffix5 wrFAttachmentsGetSuffix6
-    (nextBracesAndSeparators 5 wrFS6).2.2.1
+private theorem wrFAttachmentsGet0 :
+    next ⟨0, List.drop 0 (fixtureBytes Fixture.attachmentsGet)⟩ =
+      .success (tokenLook (Tok.mk K.openBrace [123] 0)
+        (List.drop 1 (fixtureBytes Fixture.attachmentsGet))) :=
+  wrFStep (wrFrontDropJoin (raw := [123]) wrFAttachmentsGetSuffix0 wrFAttachmentsGetSuffix1) rfl
+    (nextBracesAndSeparators 0 (List.drop 1 (fixtureBytes Fixture.attachmentsGet))).1
+
+private theorem wrFAttachmentsGet1 :
+    next ⟨1, List.drop 1 (fixtureBytes Fixture.attachmentsGet)⟩ =
+      .success (tokenLook (Tok.mk K.str (literal "\"id\"") 1)
+        (List.drop 5 (fixtureBytes Fixture.attachmentsGet))) :=
+  wrFrontBothKeyStep "id" wrFKeyId wrFrontAttachmentsGetKeyRaw1
+    (wrFrontDropJoin wrFAttachmentsGetSuffix1 wrFAttachmentsGetSuffix5) wrFrontAttachmentsGetColonTail5
+
+private theorem wrFAttachmentsGet5 :
+    next ⟨5, List.drop 5 (fixtureBytes Fixture.attachmentsGet)⟩ =
+      .success (tokenLook (Tok.mk K.colon [58] 5)
+        (List.drop 6 (fixtureBytes Fixture.attachmentsGet))) :=
+  wrFStep wrFrontAttachmentsGetColonTail5 rfl
+    (nextBracesAndSeparators 5 (List.drop 6 (fixtureBytes Fixture.attachmentsGet))).2.2.1
 
 private theorem wrFAttachmentsGetScan6 :
-    scanQ wrFS6 = some ((literal "\"A\""), wrFS9) := rfl
+    scanQ (literal "\"A\"" ++ (([125] : Bytes) ++ ([] : Bytes))) =
+      some ((literal "\"A\""), (([125] : Bytes) ++ ([] : Bytes))) := rfl
 
-private theorem wrFAttachmentsGet6 : next ⟨6, List.drop 6 wrFB⟩ = .success wrFA6 :=
-  wrFStep (suffix := wrFS6) (after := wrFS9) wrFAttachmentsGetSuffix6 wrFAttachmentsGetSuffix9
-    (wrFQuotedStep 6 ((literal "\"A\"").drop 1) wrFS9 wrFAttachmentsGetScan6)
+private theorem wrFAttachmentsGet6 :
+    next ⟨6, List.drop 6 (fixtureBytes Fixture.attachmentsGet)⟩ =
+      .success (tokenLook (Tok.mk K.str (literal "\"A\"") 6)
+        (List.drop 9 (fixtureBytes Fixture.attachmentsGet))) :=
+  wrFStep wrFAttachmentsGetSuffix6 wrFAttachmentsGetSuffix9
+    (wrFQuotedStep 6 ((literal "\"A\"").drop 1) _ wrFAttachmentsGetScan6)
 
-private theorem wrFAttachmentsGet9 : next ⟨9, List.drop 9 wrFB⟩ = .success wrFA9 :=
-  wrFStep (suffix := wrFS9) (after := wrFS10) wrFAttachmentsGetSuffix9 rfl
-    (nextBracesAndSeparators 9 wrFS10).2.1
+private theorem wrFAttachmentsGet9 :
+    next ⟨9, List.drop 9 (fixtureBytes Fixture.attachmentsGet)⟩ =
+      .success (tokenLook (Tok.mk K.closeBrace [125] 9) []) :=
+  wrFStep wrFAttachmentsGetSuffix9 rfl (nextBracesAndSeparators 9 []).2.1
 
-private theorem wrFAttachmentsGet10 : next ⟨10, List.drop 10 wrFB⟩ = .success wrFA10 :=
-  wrFStep (suffix := wrFS10) (after := wrFS10) wrFAttachmentsGetSuffix10 rfl
-    (nextEnd _ []).1
+private theorem wrFAttachmentsGet10 :
+    next ⟨10, List.drop 10 (fixtureBytes Fixture.attachmentsGet)⟩ =
+      .success (tokenLook (Tok.mk K.eof [] 10) [] (some TokenError.eof)) :=
+  wrFStep wrFAttachmentsGetSuffix10 rfl (nextEnd 10 []).1
 
-private theorem wrFAttachmentsGetAtom6 :
-    wireValue 9 1 1 wrFA6 = .success
-      (⟨2, 1, []⟩, ⟨9, List.drop 9 wrFB⟩) ∧
-    coreValue 9 1 wrFA6 = .success
-      (.str (literal "A"), ⟨1, 1, []⟩, wrFA9) :=
-  stringPasses 8 1 1 6 (literal "\"A\"") (literal "A") (List.drop 9 wrFB) wrFA9
+private theorem wrFrontAttachmentsGetAtom6 (q : Nat) :
+    wireValue (q + 1) 1 1
+      (tokenLook (Tok.mk K.str (literal "\"A\"") 6) (List.drop 9 (fixtureBytes Fixture.attachmentsGet))) = .success
+      (⟨2, 1, []⟩, ⟨9, List.drop 9 (fixtureBytes Fixture.attachmentsGet)⟩) ∧
+    coreValue (q + 1) 1
+      (tokenLook (Tok.mk K.str (literal "\"A\"") 6) (List.drop 9 (fixtureBytes Fixture.attachmentsGet))) = .success
+      (.str (literal "A"), ⟨1, 1, []⟩,
+        (tokenLook (Tok.mk K.closeBrace [125] 9) [])) :=
+  stringPasses q 1 1 6 (literal "\"A\"") (literal "A") (List.drop 9 (fixtureBytes Fixture.attachmentsGet)) (tokenLook (Tok.mk K.closeBrace [125] 9) [])
     (by decide) wrFStringAWire wrFStringACore wrFAttachmentsGet9
 
-private theorem wrFAttachmentsGetWire0 :
-    wireValue 11 0 0 wrFA0 = .success
+private theorem wrFAttachmentsGetAtom6 :
+    wireValue 9 1 1
+      (tokenLook (Tok.mk K.str (literal "\"A\"") 6) (List.drop 9 (fixtureBytes Fixture.attachmentsGet))) = .success
+      (⟨2, 1, []⟩, ⟨9, List.drop 9 (fixtureBytes Fixture.attachmentsGet)⟩) ∧
+    coreValue 9 1
+      (tokenLook (Tok.mk K.str (literal "\"A\"") 6) (List.drop 9 (fixtureBytes Fixture.attachmentsGet))) = .success
+      (.str (literal "A"), ⟨1, 1, []⟩,
+        (tokenLook (Tok.mk K.closeBrace [125] 9) [])) :=
+  wrFrontAttachmentsGetAtom6 8
+
+private theorem wrFrontAttachmentsGetWire0 (q : Nat) :
+    wireValue (q + 3) 0 0
+      (tokenLook (Tok.mk K.openBrace [123] 0) (List.drop 1 (fixtureBytes Fixture.attachmentsGet))) = .success
       (⟨2, 1, [namedEvent 1 "id" 1]⟩, ⟨10, []⟩) := by
-  have key1 : wireKey wrFA1 [] = .success (literal "id") :=
-    wrFKeyAccepted "id" wrFKeyId 1 wrFS6 []
-    (by decide) (by decide)
-  have members1 := wireLastMember 9 1 1 []
-    wrFA1 wrFA5 wrFA6 wrFA9 (literal "id")
-    ⟨2, 1, []⟩ ⟨9, List.drop 9 wrFB⟩
-    key1 wrFAttachmentsGet5 rfl wrFAttachmentsGet6 wrFAttachmentsGetAtom6.1 wrFAttachmentsGet9 rfl
-  exact wireNonemptyObject 10 0 0 0 (List.drop 1 wrFB) wrFA1
+  let at1 : Look := tokenLook (Tok.mk K.str (literal "\"id\"") 1)
+    (List.drop 5 (fixtureBytes Fixture.attachmentsGet))
+  let at5 : Look := tokenLook (Tok.mk K.colon [58] 5)
+    (List.drop 6 (fixtureBytes Fixture.attachmentsGet))
+  let at6 : Look := tokenLook (Tok.mk K.str (literal "\"A\"") 6)
+    (List.drop 9 (fixtureBytes Fixture.attachmentsGet))
+  let at9 : Look := tokenLook (Tok.mk K.closeBrace [125] 9) []
+  have after1 : next at1.after = .success at5 :=
+    wrFrontReadAfter (tok := ⟨.str, (literal "\"id\""), 1⟩) (err := none) (s := 5) rfl wrFAttachmentsGet5
+  have after5 : next at5.after = .success at6 :=
+    wrFrontReadAfter (tok := ⟨.colon, [58], 5⟩) (err := none) (s := 6) rfl wrFAttachmentsGet6
+  have key1 : wireKey at1 [] = .success (literal "id") :=
+    wrFrontBothWireKey "id" wrFKeyId []
+      wrFrontAttachmentsGetKeyRaw1 wrFrontAttachmentsGetColonTail5 (by decide) (by decide)
+  have members1 := wireLastMember (q + 1) 1 1 []
+    at1 at5 at6 at9 (literal "id")
+    ⟨2, 1, []⟩ ⟨9, List.drop 9 (fixtureBytes Fixture.attachmentsGet)⟩
+    key1 after1 rfl after5 (wrFrontAttachmentsGetAtom6 q).1 wrFAttachmentsGet9 rfl
+  exact wireNonemptyObject (q + 2) 0 0 0 (List.drop 1 (fixtureBytes Fixture.attachmentsGet)) at1
     ⟨2, 1, [namedEvent 1 "id" 1]⟩ ⟨10, []⟩
     (by decide) (by decide) wrFAttachmentsGet1 (by decide) members1
 
-private theorem wrFAttachmentsGetCore0 :
-    coreValue 11 0 wrFA0 = .success
-      (.obj [((literal "id"), .str (literal "A"))], ⟨0, 1, [namedEvent 1 "id" 1]⟩, wrFA10) := by
-  have members1 := coreLastMember 9 1 [] false
-    wrFA1 wrFA5 wrFA6 wrFA9 (literal "id") (.str (literal "A"))
-    ⟨1, 1, []⟩
-    rfl (nextLiteralKey "id" wrFKeyId 0 []).2.2 wrFAttachmentsGet5 rfl wrFAttachmentsGet6 wrFAttachmentsGetAtom6.2
-    rfl (by decide)
-  exact coreObject 10 0 0 (List.drop 1 wrFB) wrFA1 wrFA9 wrFA10
-    [((literal "id"), .str (literal "A"))] 1 [namedEvent 1 "id" 1]
-    (by decide) wrFAttachmentsGet1 members1 rfl wrFAttachmentsGet10
+private theorem wrFAttachmentsGetWire0 :
+    wireValue 11 0 0
+      (tokenLook (Tok.mk K.openBrace [123] 0) (List.drop 1 (fixtureBytes Fixture.attachmentsGet))) = .success
+      (⟨2, 1, [namedEvent 1 "id" 1]⟩, ⟨10, []⟩) :=
+  wrFrontAttachmentsGetWire0 8
 
-private theorem wrFAttachmentsGetHead : List.head? wrFB = some 123 := rfl
-private theorem wrFAttachmentsGetLength : List.length wrFB = 10 := rfl
-private theorem wrFAttachmentsGetCanonical : CanonicalUtf8 wrFB := asciiCanonical wrFB rfl
-private theorem wrFAttachmentsGetBound : List.length wrFB ≤ 65536 := by
+private theorem wrFrontAttachmentsGetCore0 (q : Nat) :
+    coreValue (q + 3) 0
+      (tokenLook (Tok.mk K.openBrace [123] 0) (List.drop 1 (fixtureBytes Fixture.attachmentsGet))) = .success
+      (.obj [((literal "id"), .str (literal "A"))], ⟨0, 1, [namedEvent 1 "id" 1]⟩,
+        (tokenLook (Tok.mk K.eof [] 10) [] (some TokenError.eof))) := by
+  let at1 : Look := tokenLook (Tok.mk K.str (literal "\"id\"") 1)
+    (List.drop 5 (fixtureBytes Fixture.attachmentsGet))
+  let at5 : Look := tokenLook (Tok.mk K.colon [58] 5)
+    (List.drop 6 (fixtureBytes Fixture.attachmentsGet))
+  let at6 : Look := tokenLook (Tok.mk K.str (literal "\"A\"") 6)
+    (List.drop 9 (fixtureBytes Fixture.attachmentsGet))
+  let at9 : Look := tokenLook (Tok.mk K.closeBrace [125] 9) []
+  let at10 : Look := tokenLook (Tok.mk K.eof [] 10) [] (some TokenError.eof)
+  have after1 : next at1.after = .success at5 :=
+    wrFrontReadAfter (tok := ⟨.str, (literal "\"id\""), 1⟩) (err := none) (s := 5) rfl wrFAttachmentsGet5
+  have after5 : next at5.after = .success at6 :=
+    wrFrontReadAfter (tok := ⟨.colon, [58], 5⟩) (err := none) (s := 6) rfl wrFAttachmentsGet6
+  have after9 : next at9.after = .success at10 := by
+    have stepped : next (C.mk 10 ([] : Bytes)) = .success at10 :=
+      (congrArg (fun z : Bytes => next (C.mk 10 z)) wrFAttachmentsGetSuffix10).symm.trans
+        wrFAttachmentsGet10
+    exact wrFrontReadAfter (tok := ⟨.closeBrace, [125], 9⟩) (err := none) (s := 10) rfl stepped
+  have key1 : coreRead at1.token.raw = some (literal "id") :=
+    (congrArg coreRead wrFrontAttachmentsGetKeyRaw1).trans
+      (nextLiteralKey "id" wrFKeyId 1 (List.drop 6 (fixtureBytes Fixture.attachmentsGet))).2.2
+  have members1 := coreLastMember (q + 1) 1 [] false
+    at1 at5 at6 at9 (literal "id") (.str (literal "A"))
+    ⟨1, 1, []⟩
+    rfl key1 after1 rfl after5 (wrFrontAttachmentsGetAtom6 q).2
+    rfl (by decide)
+  exact coreObject (q + 2) 0 0 (List.drop 1 (fixtureBytes Fixture.attachmentsGet)) at1 at9 at10
+    [((literal "id"), .str (literal "A"))] 1 [namedEvent 1 "id" 1]
+    (by decide) wrFAttachmentsGet1 members1 rfl after9
+
+private theorem wrFAttachmentsGetCore0 :
+    coreValue 11 0
+      (tokenLook (Tok.mk K.openBrace [123] 0) (List.drop 1 (fixtureBytes Fixture.attachmentsGet))) = .success
+      (.obj [((literal "id"), .str (literal "A"))], ⟨0, 1, [namedEvent 1 "id" 1]⟩,
+        (tokenLook (Tok.mk K.eof [] 10) [] (some TokenError.eof))) :=
+  wrFrontAttachmentsGetCore0 8
+
+private theorem wrFAttachmentsGetHead : List.head? (fixtureBytes Fixture.attachmentsGet) = some 123 := rfl
+
+private theorem wrFAttachmentsGetLength : List.length (fixtureBytes Fixture.attachmentsGet) = 10 := rfl
+
+private theorem wrFAttachmentsGetCanonical : CanonicalUtf8 (fixtureBytes Fixture.attachmentsGet) := asciiCanonical (fixtureBytes Fixture.attachmentsGet) rfl
+
+private theorem wrFAttachmentsGetBound : List.length (fixtureBytes Fixture.attachmentsGet) ≤ 65536 := by
   rw [wrFAttachmentsGetLength]
   decide
 
@@ -3874,176 +4406,353 @@ private theorem fixturePassesAttachmentsGet :
     preflight 65536 b = .success (walk, finish) ∧
     parseCore b = .success (fixtureObject .attachmentsGet, ⟨0, walk.peak, walk.events⟩, finish) ∧
     wireObject 65536 b = .success (fixtureObject .attachmentsGet) := by
-  exact parseFinishFromWalks wrFB 65536 wrFA0 (fixtureWalk .attachmentsGet)
-    ⟨0, (fixtureWalk .attachmentsGet).peak, (fixtureWalk .attachmentsGet).events⟩
+  let first : Look := tokenLook (Tok.mk K.openBrace [123] 0) (List.drop 1 (fixtureBytes Fixture.attachmentsGet))
+  have passes := wrFrontFinishAtLength (fixtureBytes Fixture.attachmentsGet) 10 65536 first
+    ⟨2, 1, [namedEvent 1 "id" 1]⟩
+    ⟨0, 1, [namedEvent 1 "id" 1]⟩
     [((literal "id"), .str (literal "A"))]
-    wrFAttachmentsGetHead wrFAttachmentsGetCanonical wrFAttachmentsGetBound wrFAttachmentsGet0 wrFAttachmentsGetWire0 wrFAttachmentsGetCore0
+    wrFAttachmentsGetLength wrFAttachmentsGetHead wrFAttachmentsGetCanonical wrFAttachmentsGetBound
+    wrFAttachmentsGet0 wrFAttachmentsGetWire0 wrFAttachmentsGetCore0
+  exact ⟨passes.1, passes.2.1, passes.2.2⟩
 
 end
 
 section
 
-local notation "wrFB" => (fixtureBytes Fixture.download)
-local notation "wrFS39" => ([] : Bytes)
-local notation "wrFS38" => (([125] : Bytes) ++ wrFS39)
-local notation "wrFS24" => (literal "\"/tmp/a\\\"b\\\\c\"" ++ wrFS38)
-local notation "wrFS23" => (([58] : Bytes) ++ wrFS24)
-local notation "wrFS10" => (literal "\"destination\"" ++ wrFS23)
-local notation "wrFS9" => (([44] : Bytes) ++ wrFS10)
-local notation "wrFS6" => (literal "\"A\"" ++ wrFS9)
-local notation "wrFS5" => (([58] : Bytes) ++ wrFS6)
-local notation "wrFS1" => (literal "\"id\"" ++ wrFS5)
-local notation "wrFS0" => (([123] : Bytes) ++ wrFS1)
+private theorem wrFDownloadSuffix0 :
+    List.drop 0 (fixtureBytes Fixture.download) =
+      (([123] : Bytes) ++ (literal "\"id\"" ++ (([58] : Bytes) ++ (literal "\"A\"" ++
+      (([44] : Bytes) ++ (literal "\"destination\"" ++ (([58] : Bytes) ++
+      (literal "\"/tmp/a\\\"b\\\\c\"" ++ (([125] : Bytes) ++ ([] : Bytes)))))))))) := by
+  let flat1 (tail : Bytes) : Bytes :=
+    [123, 34, 105, 100, 34, 58, 34, 65, 34] ++ tail
+  let flat2 (tail : Bytes) : Bytes :=
+    [44, 34, 100, 101, 115, 116, 105, 110, 97, 116, 105, 111, 110, 34, 58] ++ tail
+  let flat3 (tail : Bytes) : Bytes :=
+    [34, 47, 116, 109, 112, 47, 97, 92, 34, 98, 92, 92, 99, 34, 125] ++ tail
+  let chunks1 (tail : Bytes) : Bytes :=
+    [123] ++ ((literal "\"id\"") ++ ([58] ++ ((literal "\"A\"") ++ tail)))
+  let chunks2 (tail : Bytes) : Bytes :=
+    [44] ++ ((literal "\"destination\"") ++ ([58] ++ tail))
+  let chunks3 (tail : Bytes) : Bytes :=
+    (literal "\"/tmp/a\\\"b\\\\c\"") ++ ([125] ++ tail)
+  have source : List.drop 0 (fixtureBytes Fixture.download) = (flat1 (flat2 (flat3 []))) := rfl
+  have chunkBytes1 (tail : Bytes) : flat1 tail = chunks1 tail := rfl
+  have chunkBytes2 (tail : Bytes) : flat2 tail = chunks2 tail := rfl
+  have chunkBytes3 (tail : Bytes) : flat3 tail = chunks3 tail := rfl
+  have expanded : (flat1 (flat2 (flat3 []))) = (chunks1 (chunks2 (chunks3 []))) :=
+    (chunkBytes1 (flat2 (flat3 []))).trans (congrArg chunks1 ((chunkBytes2 (flat3 [])).trans (congrArg chunks2 (chunkBytes3 []))))
+  exact source.trans expanded
 
-local notation "wrFA0" => (tokenLook (Tok.mk K.openBrace [123] 0) (List.drop 1 wrFB))
-local notation "wrFA1" => (tokenLook (Tok.mk K.str (literal "\"id\"") 1) (List.drop 5 wrFB))
-local notation "wrFA5" => (tokenLook (Tok.mk K.colon [58] 5) (List.drop 6 wrFB))
-local notation "wrFA6" => (tokenLook (Tok.mk K.str (literal "\"A\"") 6) (List.drop 9 wrFB))
-local notation "wrFA9" => (tokenLook (Tok.mk K.comma [44] 9) (List.drop 10 wrFB))
-local notation "wrFA10" => (tokenLook (Tok.mk K.str (literal "\"destination\"") 10) (List.drop 23 wrFB))
-local notation "wrFA23" => (tokenLook (Tok.mk K.colon [58] 23) (List.drop 24 wrFB))
-local notation "wrFA24" => (tokenLook (Tok.mk K.str (literal "\"/tmp/a\\\"b\\\\c\"") 24) (List.drop 38 wrFB))
-local notation "wrFA38" => (tokenLook (Tok.mk K.closeBrace [125] 38) [])
-local notation "wrFA39" => (tokenLook (Tok.mk K.eof [] 39) [] (some TokenError.eof))
-
-private theorem wrFDownloadSuffix0 : List.drop 0 wrFB = wrFS0 := rfl
-
-private theorem wrFDownloadSuffix1 : List.drop 1 wrFB = wrFS1 :=
+private theorem wrFDownloadSuffix1 :
+    List.drop 1 (fixtureBytes Fixture.download) =
+      (literal "\"id\"" ++ (([58] : Bytes) ++ (literal "\"A\"" ++ (([44] : Bytes) ++
+      (literal "\"destination\"" ++ (([58] : Bytes) ++ (literal "\"/tmp/a\\\"b\\\\c\"" ++
+      (([125] : Bytes) ++ ([] : Bytes))))))))) :=
   wrFDropChunk (a := 0) (raw := [123]) wrFDownloadSuffix0 rfl
 
-private theorem wrFDownloadSuffix5 : List.drop 5 wrFB = wrFS5 :=
+private theorem wrFDownloadSuffix5 :
+    List.drop 5 (fixtureBytes Fixture.download) =
+      (([58] : Bytes) ++ (literal "\"A\"" ++ (([44] : Bytes) ++ (literal "\"destination\"" ++
+      (([58] : Bytes) ++ (literal "\"/tmp/a\\\"b\\\\c\"" ++ (([125] : Bytes) ++
+      ([] : Bytes)))))))) :=
   wrFDropChunk (a := 1) (raw := (literal "\"id\"")) wrFDownloadSuffix1 rfl
 
-private theorem wrFDownloadSuffix6 : List.drop 6 wrFB = wrFS6 :=
+private theorem wrFDownloadSuffix6 :
+    List.drop 6 (fixtureBytes Fixture.download) =
+      (literal "\"A\"" ++ (([44] : Bytes) ++ (literal "\"destination\"" ++ (([58] : Bytes) ++
+      (literal "\"/tmp/a\\\"b\\\\c\"" ++ (([125] : Bytes) ++ ([] : Bytes))))))) :=
   wrFDropChunk (a := 5) (raw := [58]) wrFDownloadSuffix5 rfl
 
-private theorem wrFDownloadSuffix9 : List.drop 9 wrFB = wrFS9 :=
+private theorem wrFDownloadSuffix9 :
+    List.drop 9 (fixtureBytes Fixture.download) =
+      (([44] : Bytes) ++ (literal "\"destination\"" ++ (([58] : Bytes) ++
+      (literal "\"/tmp/a\\\"b\\\\c\"" ++ (([125] : Bytes) ++ ([] : Bytes)))))) :=
   wrFDropChunk (a := 6) (raw := (literal "\"A\"")) wrFDownloadSuffix6 rfl
 
-private theorem wrFDownloadSuffix10 : List.drop 10 wrFB = wrFS10 :=
+private theorem wrFDownloadSuffix10 :
+    List.drop 10 (fixtureBytes Fixture.download) =
+      (literal "\"destination\"" ++ (([58] : Bytes) ++ (literal "\"/tmp/a\\\"b\\\\c\"" ++
+      (([125] : Bytes) ++ ([] : Bytes))))) :=
   wrFDropChunk (a := 9) (raw := [44]) wrFDownloadSuffix9 rfl
 
-private theorem wrFDownloadSuffix23 : List.drop 23 wrFB = wrFS23 :=
+private theorem wrFDownloadSuffix23 :
+    List.drop 23 (fixtureBytes Fixture.download) =
+      (([58] : Bytes) ++ (literal "\"/tmp/a\\\"b\\\\c\"" ++ (([125] : Bytes) ++ ([] : Bytes)))) :=
   wrFDropChunk (a := 10) (raw := (literal "\"destination\"")) wrFDownloadSuffix10 rfl
 
-private theorem wrFDownloadSuffix24 : List.drop 24 wrFB = wrFS24 :=
+private theorem wrFDownloadSuffix24 :
+    List.drop 24 (fixtureBytes Fixture.download) =
+      (literal "\"/tmp/a\\\"b\\\\c\"" ++ (([125] : Bytes) ++ ([] : Bytes))) :=
   wrFDropChunk (a := 23) (raw := [58]) wrFDownloadSuffix23 rfl
 
-private theorem wrFDownloadSuffix38 : List.drop 38 wrFB = wrFS38 :=
+private theorem wrFDownloadSuffix38 :
+    List.drop 38 (fixtureBytes Fixture.download) =
+      (([125] : Bytes) ++ ([] : Bytes)) :=
   wrFDropChunk (a := 24) (raw := (literal "\"/tmp/a\\\"b\\\\c\"")) wrFDownloadSuffix24 rfl
 
-private theorem wrFDownloadSuffix39 : List.drop 39 wrFB = wrFS39 :=
+private theorem wrFDownloadSuffix39 :
+    List.drop 39 (fixtureBytes Fixture.download) =
+      ([] : Bytes) :=
   wrFDropChunk (a := 38) (raw := [125]) wrFDownloadSuffix38 rfl
 
-private theorem wrFDownload0 : next ⟨0, List.drop 0 wrFB⟩ = .success wrFA0 :=
-  wrFStep (suffix := wrFS0) (after := wrFS1) wrFDownloadSuffix0 wrFDownloadSuffix1
-    (nextBracesAndSeparators 0 wrFS1).1
+private theorem wrFrontDownloadKeyRaw1 : literal "\"id\"" = keyToken "id" := rfl
 
-private theorem wrFDownload1 : next ⟨1, List.drop 1 wrFB⟩ = .success wrFA1 :=
-  wrFStep (suffix := wrFS1) (after := wrFS5) wrFDownloadSuffix1 wrFDownloadSuffix5
-    (nextLiteralKey "id" wrFKeyId 1 wrFS6).1
+private theorem wrFrontDownloadColonTail5 :
+    List.drop 5 (fixtureBytes Fixture.download) = 58 :: (List.drop 6 (fixtureBytes Fixture.download)) :=
+  wrFrontDropJoin (raw := [58]) wrFDownloadSuffix5 wrFDownloadSuffix6
 
-private theorem wrFDownload5 : next ⟨5, List.drop 5 wrFB⟩ = .success wrFA5 :=
-  wrFStep (suffix := wrFS5) (after := wrFS6) wrFDownloadSuffix5 wrFDownloadSuffix6
-    (nextBracesAndSeparators 5 wrFS6).2.2.1
+private theorem wrFrontDownloadKeyRaw10 : literal "\"destination\"" = keyToken "destination" := rfl
+
+private theorem wrFrontDownloadColonTail23 :
+    List.drop 23 (fixtureBytes Fixture.download) = 58 :: (List.drop 24 (fixtureBytes Fixture.download)) :=
+  wrFrontDropJoin (raw := [58]) wrFDownloadSuffix23 wrFDownloadSuffix24
+
+private theorem wrFDownload0 :
+    next ⟨0, List.drop 0 (fixtureBytes Fixture.download)⟩ =
+      .success (tokenLook (Tok.mk K.openBrace [123] 0)
+        (List.drop 1 (fixtureBytes Fixture.download))) :=
+  wrFStep (wrFrontDropJoin (raw := [123]) wrFDownloadSuffix0 wrFDownloadSuffix1) rfl
+    (nextBracesAndSeparators 0 (List.drop 1 (fixtureBytes Fixture.download))).1
+
+private theorem wrFDownload1 :
+    next ⟨1, List.drop 1 (fixtureBytes Fixture.download)⟩ =
+      .success (tokenLook (Tok.mk K.str (literal "\"id\"") 1)
+        (List.drop 5 (fixtureBytes Fixture.download))) :=
+  wrFrontBothKeyStep "id" wrFKeyId wrFrontDownloadKeyRaw1
+    (wrFrontDropJoin wrFDownloadSuffix1 wrFDownloadSuffix5) wrFrontDownloadColonTail5
+
+private theorem wrFDownload5 :
+    next ⟨5, List.drop 5 (fixtureBytes Fixture.download)⟩ =
+      .success (tokenLook (Tok.mk K.colon [58] 5)
+        (List.drop 6 (fixtureBytes Fixture.download))) :=
+  wrFStep wrFrontDownloadColonTail5 rfl
+    (nextBracesAndSeparators 5 (List.drop 6 (fixtureBytes Fixture.download))).2.2.1
 
 private theorem wrFDownloadScan6 :
-    scanQ wrFS6 = some ((literal "\"A\""), wrFS9) := rfl
+    scanQ (literal "\"A\"" ++ (([44] : Bytes) ++ (literal "\"destination\"" ++ (([58] : Bytes) ++ (literal "\"/tmp/a\\\"b\\\\c\"" ++ (([125] : Bytes) ++ ([] : Bytes))))))) =
+      some ((literal "\"A\""), (([44] : Bytes) ++ (literal "\"destination\"" ++ (([58] : Bytes) ++ (literal "\"/tmp/a\\\"b\\\\c\"" ++ (([125] : Bytes) ++ ([] : Bytes))))))) := rfl
 
-private theorem wrFDownload6 : next ⟨6, List.drop 6 wrFB⟩ = .success wrFA6 :=
-  wrFStep (suffix := wrFS6) (after := wrFS9) wrFDownloadSuffix6 wrFDownloadSuffix9
-    (wrFQuotedStep 6 ((literal "\"A\"").drop 1) wrFS9 wrFDownloadScan6)
+private theorem wrFDownload6 :
+    next ⟨6, List.drop 6 (fixtureBytes Fixture.download)⟩ =
+      .success (tokenLook (Tok.mk K.str (literal "\"A\"") 6)
+        (List.drop 9 (fixtureBytes Fixture.download))) :=
+  wrFStep wrFDownloadSuffix6 wrFDownloadSuffix9
+    (wrFQuotedStep 6 ((literal "\"A\"").drop 1) _ wrFDownloadScan6)
 
-private theorem wrFDownload9 : next ⟨9, List.drop 9 wrFB⟩ = .success wrFA9 :=
-  wrFStep (suffix := wrFS9) (after := wrFS10) wrFDownloadSuffix9 wrFDownloadSuffix10
-    (nextBracesAndSeparators 9 wrFS10).2.2.2
+private theorem wrFDownload9 :
+    next ⟨9, List.drop 9 (fixtureBytes Fixture.download)⟩ =
+      .success (tokenLook (Tok.mk K.comma [44] 9)
+        (List.drop 10 (fixtureBytes Fixture.download))) :=
+  wrFStep (wrFrontDropJoin (raw := [44]) wrFDownloadSuffix9 wrFDownloadSuffix10) rfl
+    (nextBracesAndSeparators 9 (List.drop 10 (fixtureBytes Fixture.download))).2.2.2
 
-private theorem wrFDownload10 : next ⟨10, List.drop 10 wrFB⟩ = .success wrFA10 :=
-  wrFStep (suffix := wrFS10) (after := wrFS23) wrFDownloadSuffix10 wrFDownloadSuffix23
-    (nextLiteralKey "destination" wrFKeyDestination 10 wrFS24).1
+private theorem wrFDownload10 :
+    next ⟨10, List.drop 10 (fixtureBytes Fixture.download)⟩ =
+      .success (tokenLook (Tok.mk K.str (literal "\"destination\"") 10)
+        (List.drop 23 (fixtureBytes Fixture.download))) :=
+  wrFrontBothKeyStep "destination" wrFKeyDestination wrFrontDownloadKeyRaw10
+    (wrFrontDropJoin wrFDownloadSuffix10 wrFDownloadSuffix23) wrFrontDownloadColonTail23
 
-private theorem wrFDownload23 : next ⟨23, List.drop 23 wrFB⟩ = .success wrFA23 :=
-  wrFStep (suffix := wrFS23) (after := wrFS24) wrFDownloadSuffix23 wrFDownloadSuffix24
-    (nextBracesAndSeparators 23 wrFS24).2.2.1
+private theorem wrFDownload23 :
+    next ⟨23, List.drop 23 (fixtureBytes Fixture.download)⟩ =
+      .success (tokenLook (Tok.mk K.colon [58] 23)
+        (List.drop 24 (fixtureBytes Fixture.download))) :=
+  wrFStep wrFrontDownloadColonTail23 rfl
+    (nextBracesAndSeparators 23 (List.drop 24 (fixtureBytes Fixture.download))).2.2.1
 
 private theorem wrFDownloadScan24 :
-    scanQ wrFS24 = some ((literal "\"/tmp/a\\\"b\\\\c\""), wrFS38) := rfl
+    scanQ (literal "\"/tmp/a\\\"b\\\\c\"" ++ (([125] : Bytes) ++ ([] : Bytes))) =
+      some ((literal "\"/tmp/a\\\"b\\\\c\""), (([125] : Bytes) ++ ([] : Bytes))) := rfl
 
-private theorem wrFDownload24 : next ⟨24, List.drop 24 wrFB⟩ = .success wrFA24 :=
-  wrFStep (suffix := wrFS24) (after := wrFS38) wrFDownloadSuffix24 wrFDownloadSuffix38
-    (wrFQuotedStep 24 ((literal "\"/tmp/a\\\"b\\\\c\"").drop 1) wrFS38 wrFDownloadScan24)
+private theorem wrFDownload24 :
+    next ⟨24, List.drop 24 (fixtureBytes Fixture.download)⟩ =
+      .success (tokenLook (Tok.mk K.str (literal "\"/tmp/a\\\"b\\\\c\"") 24)
+        (List.drop 38 (fixtureBytes Fixture.download))) :=
+  wrFStep wrFDownloadSuffix24 wrFDownloadSuffix38
+    (wrFQuotedStep 24 ((literal "\"/tmp/a\\\"b\\\\c\"").drop 1) _ wrFDownloadScan24)
 
-private theorem wrFDownload38 : next ⟨38, List.drop 38 wrFB⟩ = .success wrFA38 :=
-  wrFStep (suffix := wrFS38) (after := wrFS39) wrFDownloadSuffix38 rfl
-    (nextBracesAndSeparators 38 wrFS39).2.1
+private theorem wrFDownload38 :
+    next ⟨38, List.drop 38 (fixtureBytes Fixture.download)⟩ =
+      .success (tokenLook (Tok.mk K.closeBrace [125] 38) []) :=
+  wrFStep wrFDownloadSuffix38 rfl (nextBracesAndSeparators 38 []).2.1
 
-private theorem wrFDownload39 : next ⟨39, List.drop 39 wrFB⟩ = .success wrFA39 :=
-  wrFStep (suffix := wrFS39) (after := wrFS39) wrFDownloadSuffix39 rfl
-    (nextEnd _ []).1
+private theorem wrFDownload39 :
+    next ⟨39, List.drop 39 (fixtureBytes Fixture.download)⟩ =
+      .success (tokenLook (Tok.mk K.eof [] 39) [] (some TokenError.eof)) :=
+  wrFStep wrFDownloadSuffix39 rfl (nextEnd 39 []).1
 
-private theorem wrFDownloadAtom6 :
-    wireValue 38 1 1 wrFA6 = .success
-      (⟨2, 1, []⟩, ⟨9, List.drop 9 wrFB⟩) ∧
-    coreValue 38 1 wrFA6 = .success
-      (.str (literal "A"), ⟨1, 1, []⟩, wrFA9) :=
-  stringPasses 37 1 1 6 (literal "\"A\"") (literal "A") (List.drop 9 wrFB) wrFA9
+private theorem wrFrontDownloadAtom6 (q : Nat) :
+    wireValue (q + 1) 1 1
+      (tokenLook (Tok.mk K.str (literal "\"A\"") 6) (List.drop 9 (fixtureBytes Fixture.download))) = .success
+      (⟨2, 1, []⟩, ⟨9, List.drop 9 (fixtureBytes Fixture.download)⟩) ∧
+    coreValue (q + 1) 1
+      (tokenLook (Tok.mk K.str (literal "\"A\"") 6) (List.drop 9 (fixtureBytes Fixture.download))) = .success
+      (.str (literal "A"), ⟨1, 1, []⟩,
+        (tokenLook (Tok.mk K.comma [44] 9) (List.drop 10 (fixtureBytes Fixture.download)))) :=
+  stringPasses q 1 1 6 (literal "\"A\"") (literal "A") (List.drop 9 (fixtureBytes Fixture.download)) (tokenLook (Tok.mk K.comma [44] 9) (List.drop 10 (fixtureBytes Fixture.download)))
     (by decide) wrFStringAWire wrFStringACore wrFDownload9
 
-private theorem wrFDownloadAtom24 :
-    wireValue 37 1 2 wrFA24 = .success
-      (⟨3, 1, []⟩, ⟨38, List.drop 38 wrFB⟩) ∧
-    coreValue 37 1 wrFA24 = .success
-      (.str (literal "/tmp/a\"b\\c"), ⟨1, 1, []⟩, wrFA38) :=
-  stringPasses 36 1 2 24 (literal "\"/tmp/a\\\"b\\\\c\"") (literal "/tmp/a\"b\\c") (List.drop 38 wrFB) wrFA38
+private theorem wrFDownloadAtom6 :
+    wireValue 38 1 1
+      (tokenLook (Tok.mk K.str (literal "\"A\"") 6) (List.drop 9 (fixtureBytes Fixture.download))) = .success
+      (⟨2, 1, []⟩, ⟨9, List.drop 9 (fixtureBytes Fixture.download)⟩) ∧
+    coreValue 38 1
+      (tokenLook (Tok.mk K.str (literal "\"A\"") 6) (List.drop 9 (fixtureBytes Fixture.download))) = .success
+      (.str (literal "A"), ⟨1, 1, []⟩,
+        (tokenLook (Tok.mk K.comma [44] 9) (List.drop 10 (fixtureBytes Fixture.download)))) :=
+  wrFrontDownloadAtom6 37
+
+private theorem wrFrontDownloadAtom24 (q : Nat) :
+    wireValue (q + 1) 1 2
+      (tokenLook (Tok.mk K.str (literal "\"/tmp/a\\\"b\\\\c\"") 24) (List.drop 38 (fixtureBytes Fixture.download))) = .success
+      (⟨3, 1, []⟩, ⟨38, List.drop 38 (fixtureBytes Fixture.download)⟩) ∧
+    coreValue (q + 1) 1
+      (tokenLook (Tok.mk K.str (literal "\"/tmp/a\\\"b\\\\c\"") 24) (List.drop 38 (fixtureBytes Fixture.download))) = .success
+      (.str (literal "/tmp/a\"b\\c"), ⟨1, 1, []⟩,
+        (tokenLook (Tok.mk K.closeBrace [125] 38) [])) :=
+  stringPasses q 1 2 24 (literal "\"/tmp/a\\\"b\\\\c\"") (literal "/tmp/a\"b\\c") (List.drop 38 (fixtureBytes Fixture.download)) (tokenLook (Tok.mk K.closeBrace [125] 38) [])
     (by decide) wrFStringDestinationWire wrFStringDestinationCore wrFDownload38
 
-private theorem wrFDownloadWire0 :
-    wireValue 40 0 0 wrFA0 = .success
+private theorem wrFDownloadAtom24 :
+    wireValue 37 1 2
+      (tokenLook (Tok.mk K.str (literal "\"/tmp/a\\\"b\\\\c\"") 24) (List.drop 38 (fixtureBytes Fixture.download))) = .success
+      (⟨3, 1, []⟩, ⟨38, List.drop 38 (fixtureBytes Fixture.download)⟩) ∧
+    coreValue 37 1
+      (tokenLook (Tok.mk K.str (literal "\"/tmp/a\\\"b\\\\c\"") 24) (List.drop 38 (fixtureBytes Fixture.download))) = .success
+      (.str (literal "/tmp/a\"b\\c"), ⟨1, 1, []⟩,
+        (tokenLook (Tok.mk K.closeBrace [125] 38) [])) :=
+  wrFrontDownloadAtom24 36
+
+private theorem wrFrontDownloadWire0 (q : Nat) :
+    wireValue (q + 4) 0 0
+      (tokenLook (Tok.mk K.openBrace [123] 0) (List.drop 1 (fixtureBytes Fixture.download))) = .success
       (⟨3, 1, [namedEvent 1 "id" 1, namedEvent 1 "destination" 2]⟩, ⟨39, []⟩) := by
-  have key10 : wireKey wrFA10 [(literal "id")] = .success (literal "destination") :=
-    wrFKeyAccepted "destination" wrFKeyDestination 10 wrFS24 [(literal "id")]
-    (by decide) (by decide)
-  have members10 := wireLastMember 37 1 2 [(literal "id")]
-    wrFA10 wrFA23 wrFA24 wrFA38 (literal "destination")
-    ⟨3, 1, []⟩ ⟨38, List.drop 38 wrFB⟩
-    key10 wrFDownload23 rfl wrFDownload24 wrFDownloadAtom24.1 wrFDownload38 rfl
-  have key1 : wireKey wrFA1 [] = .success (literal "id") :=
-    wrFKeyAccepted "id" wrFKeyId 1 wrFS6 []
-    (by decide) (by decide)
-  have members1 := wireMoreMembers 38 1 1 []
-    wrFA1 wrFA5 wrFA6 wrFA9 wrFA10 (literal "id")
+  let at1 : Look := tokenLook (Tok.mk K.str (literal "\"id\"") 1)
+    (List.drop 5 (fixtureBytes Fixture.download))
+  let at5 : Look := tokenLook (Tok.mk K.colon [58] 5)
+    (List.drop 6 (fixtureBytes Fixture.download))
+  let at6 : Look := tokenLook (Tok.mk K.str (literal "\"A\"") 6)
+    (List.drop 9 (fixtureBytes Fixture.download))
+  let at9 : Look := tokenLook (Tok.mk K.comma [44] 9)
+    (List.drop 10 (fixtureBytes Fixture.download))
+  let at10 : Look := tokenLook (Tok.mk K.str (literal "\"destination\"") 10)
+    (List.drop 23 (fixtureBytes Fixture.download))
+  let at23 : Look := tokenLook (Tok.mk K.colon [58] 23)
+    (List.drop 24 (fixtureBytes Fixture.download))
+  let at24 : Look := tokenLook (Tok.mk K.str (literal "\"/tmp/a\\\"b\\\\c\"") 24)
+    (List.drop 38 (fixtureBytes Fixture.download))
+  let at38 : Look := tokenLook (Tok.mk K.closeBrace [125] 38) []
+  have after1 : next at1.after = .success at5 :=
+    wrFrontReadAfter (tok := ⟨.str, (literal "\"id\""), 1⟩) (err := none) (s := 5) rfl wrFDownload5
+  have after5 : next at5.after = .success at6 :=
+    wrFrontReadAfter (tok := ⟨.colon, [58], 5⟩) (err := none) (s := 6) rfl wrFDownload6
+  have after9 : next at9.after = .success at10 :=
+    wrFrontReadAfter (tok := ⟨.comma, [44], 9⟩) (err := none) (s := 10) rfl wrFDownload10
+  have after10 : next at10.after = .success at23 :=
+    wrFrontReadAfter (tok := ⟨.str, (literal "\"destination\""), 10⟩) (err := none) (s := 23) rfl wrFDownload23
+  have after23 : next at23.after = .success at24 :=
+    wrFrontReadAfter (tok := ⟨.colon, [58], 23⟩) (err := none) (s := 24) rfl wrFDownload24
+  have key10 : wireKey at10 [(literal "id")] = .success (literal "destination") :=
+    wrFrontBothWireKey "destination" wrFKeyDestination [(literal "id")]
+      wrFrontDownloadKeyRaw10 wrFrontDownloadColonTail23 (by decide) (by decide)
+  have members10 := wireLastMember (q + 1) 1 2 [(literal "id")]
+    at10 at23 at24 at38 (literal "destination")
+    ⟨3, 1, []⟩ ⟨38, List.drop 38 (fixtureBytes Fixture.download)⟩
+    key10 after10 rfl after23 (wrFrontDownloadAtom24 q).1 wrFDownload38 rfl
+  have key1 : wireKey at1 [] = .success (literal "id") :=
+    wrFrontBothWireKey "id" wrFKeyId []
+      wrFrontDownloadKeyRaw1 wrFrontDownloadColonTail5 (by decide) (by decide)
+  have members1 := wireMoreMembers (q + 2) 1 1 []
+    at1 at5 at6 at9 at10 (literal "id")
     ⟨2, 1, []⟩ ⟨3, 1, [namedEvent 1 "destination" 2]⟩
-    ⟨9, List.drop 9 wrFB⟩ ⟨39, []⟩
-    key1 wrFDownload5 rfl wrFDownload6 wrFDownloadAtom6.1 wrFDownload9 rfl
-    wrFDownload10 members10
-  exact wireNonemptyObject 39 0 0 0 (List.drop 1 wrFB) wrFA1
+    ⟨9, List.drop 9 (fixtureBytes Fixture.download)⟩ ⟨39, []⟩
+    key1 after1 rfl after5 (wrFrontDownloadAtom6 (q + 1)).1 wrFDownload9 rfl
+    after9 members10
+  exact wireNonemptyObject (q + 3) 0 0 0 (List.drop 1 (fixtureBytes Fixture.download)) at1
     ⟨3, 1, [namedEvent 1 "id" 1, namedEvent 1 "destination" 2]⟩ ⟨39, []⟩
     (by decide) (by decide) wrFDownload1 (by decide) members1
 
-private theorem wrFDownloadCore0 :
-    coreValue 40 0 wrFA0 = .success
+private theorem wrFDownloadWire0 :
+    wireValue 40 0 0
+      (tokenLook (Tok.mk K.openBrace [123] 0) (List.drop 1 (fixtureBytes Fixture.download))) = .success
+      (⟨3, 1, [namedEvent 1 "id" 1, namedEvent 1 "destination" 2]⟩, ⟨39, []⟩) :=
+  wrFrontDownloadWire0 36
+
+private theorem wrFrontDownloadCore0 (q : Nat) :
+    coreValue (q + 4) 0
+      (tokenLook (Tok.mk K.openBrace [123] 0) (List.drop 1 (fixtureBytes Fixture.download))) = .success
       (.obj [((literal "id"), .str (literal "A")),
-        ((literal "destination"), .str (literal "/tmp/a\"b\\c"))], ⟨0, 1, [namedEvent 1 "id" 1, namedEvent 1 "destination" 2]⟩, wrFA39) := by
-  have members10 := coreLastMember 37 1 [((literal "id"), .str (literal "A"))] true
-    wrFA10 wrFA23 wrFA24 wrFA38 (literal "destination") (.str (literal "/tmp/a\"b\\c"))
+        ((literal "destination"), .str (literal "/tmp/a\"b\\c"))], ⟨0, 1, [namedEvent 1 "id" 1, namedEvent 1 "destination" 2]⟩,
+        (tokenLook (Tok.mk K.eof [] 39) [] (some TokenError.eof))) := by
+  let at1 : Look := tokenLook (Tok.mk K.str (literal "\"id\"") 1)
+    (List.drop 5 (fixtureBytes Fixture.download))
+  let at5 : Look := tokenLook (Tok.mk K.colon [58] 5)
+    (List.drop 6 (fixtureBytes Fixture.download))
+  let at6 : Look := tokenLook (Tok.mk K.str (literal "\"A\"") 6)
+    (List.drop 9 (fixtureBytes Fixture.download))
+  let at9 : Look := tokenLook (Tok.mk K.comma [44] 9)
+    (List.drop 10 (fixtureBytes Fixture.download))
+  let at10 : Look := tokenLook (Tok.mk K.str (literal "\"destination\"") 10)
+    (List.drop 23 (fixtureBytes Fixture.download))
+  let at23 : Look := tokenLook (Tok.mk K.colon [58] 23)
+    (List.drop 24 (fixtureBytes Fixture.download))
+  let at24 : Look := tokenLook (Tok.mk K.str (literal "\"/tmp/a\\\"b\\\\c\"") 24)
+    (List.drop 38 (fixtureBytes Fixture.download))
+  let at38 : Look := tokenLook (Tok.mk K.closeBrace [125] 38) []
+  let at39 : Look := tokenLook (Tok.mk K.eof [] 39) [] (some TokenError.eof)
+  have after1 : next at1.after = .success at5 :=
+    wrFrontReadAfter (tok := ⟨.str, (literal "\"id\""), 1⟩) (err := none) (s := 5) rfl wrFDownload5
+  have after5 : next at5.after = .success at6 :=
+    wrFrontReadAfter (tok := ⟨.colon, [58], 5⟩) (err := none) (s := 6) rfl wrFDownload6
+  have after9 : next at9.after = .success at10 :=
+    wrFrontReadAfter (tok := ⟨.comma, [44], 9⟩) (err := none) (s := 10) rfl wrFDownload10
+  have after10 : next at10.after = .success at23 :=
+    wrFrontReadAfter (tok := ⟨.str, (literal "\"destination\""), 10⟩) (err := none) (s := 23) rfl wrFDownload23
+  have after23 : next at23.after = .success at24 :=
+    wrFrontReadAfter (tok := ⟨.colon, [58], 23⟩) (err := none) (s := 24) rfl wrFDownload24
+  have after38 : next at38.after = .success at39 := by
+    have stepped : next (C.mk 39 ([] : Bytes)) = .success at39 :=
+      (congrArg (fun z : Bytes => next (C.mk 39 z)) wrFDownloadSuffix39).symm.trans
+        wrFDownload39
+    exact wrFrontReadAfter (tok := ⟨.closeBrace, [125], 38⟩) (err := none) (s := 39) rfl stepped
+  have key1 : coreRead at1.token.raw = some (literal "id") :=
+    (congrArg coreRead wrFrontDownloadKeyRaw1).trans
+      (nextLiteralKey "id" wrFKeyId 1 (List.drop 6 (fixtureBytes Fixture.download))).2.2
+  have key10 : coreRead at10.token.raw = some (literal "destination") :=
+    (congrArg coreRead wrFrontDownloadKeyRaw10).trans
+      (nextLiteralKey "destination" wrFKeyDestination 10 (List.drop 24 (fixtureBytes Fixture.download))).2.2
+  have members10 := coreLastMember (q + 1) 1 [((literal "id"), .str (literal "A"))] true
+    at10 at23 at24 at38 (literal "destination") (.str (literal "/tmp/a\"b\\c"))
     ⟨1, 1, []⟩
-    rfl (nextLiteralKey "destination" wrFKeyDestination 0 []).2.2 wrFDownload23 rfl wrFDownload24 wrFDownloadAtom24.2
+    rfl key10 after10 rfl after23 (wrFrontDownloadAtom24 q).2
     rfl (by decide)
-  have members1 := coreMoreMembers 38 1 [] [((literal "id"), .str (literal "A")),
+  have members1 := coreMoreMembers (q + 2) 1 [] [((literal "id"), .str (literal "A")),
         ((literal "destination"), .str (literal "/tmp/a\"b\\c"))] false false
-    wrFA1 wrFA5 wrFA6 wrFA9 wrFA10 wrFA38
+    at1 at5 at6 at9 at10 at38
     (literal "id") (.str (literal "A")) ⟨1, 1, []⟩ 1 [namedEvent 1 "destination" 2]
-    rfl (nextLiteralKey "id" wrFKeyId 0 []).2.2 wrFDownload5 rfl wrFDownload6 wrFDownloadAtom6.2
-    rfl (by decide) wrFDownload10 members10
-  exact coreObject 39 0 0 (List.drop 1 wrFB) wrFA1 wrFA38 wrFA39
+    rfl key1 after1 rfl after5 (wrFrontDownloadAtom6 (q + 1)).2
+    rfl (by decide) after9 members10
+  exact coreObject (q + 3) 0 0 (List.drop 1 (fixtureBytes Fixture.download)) at1 at38 at39
     [((literal "id"), .str (literal "A")),
         ((literal "destination"), .str (literal "/tmp/a\"b\\c"))] 1 [namedEvent 1 "id" 1, namedEvent 1 "destination" 2]
-    (by decide) wrFDownload1 members1 rfl wrFDownload39
+    (by decide) wrFDownload1 members1 rfl after38
 
-private theorem wrFDownloadHead : List.head? wrFB = some 123 := rfl
-private theorem wrFDownloadLength : List.length wrFB = 39 := rfl
-private theorem wrFDownloadCanonical : CanonicalUtf8 wrFB := asciiCanonical wrFB rfl
-private theorem wrFDownloadBound : List.length wrFB ≤ 65536 := by
+private theorem wrFDownloadCore0 :
+    coreValue 40 0
+      (tokenLook (Tok.mk K.openBrace [123] 0) (List.drop 1 (fixtureBytes Fixture.download))) = .success
+      (.obj [((literal "id"), .str (literal "A")),
+        ((literal "destination"), .str (literal "/tmp/a\"b\\c"))], ⟨0, 1, [namedEvent 1 "id" 1, namedEvent 1 "destination" 2]⟩,
+        (tokenLook (Tok.mk K.eof [] 39) [] (some TokenError.eof))) :=
+  wrFrontDownloadCore0 36
+
+private theorem wrFDownloadHead : List.head? (fixtureBytes Fixture.download) = some 123 := rfl
+
+private theorem wrFDownloadLength : List.length (fixtureBytes Fixture.download) = 39 := rfl
+
+private theorem wrFDownloadCanonical : CanonicalUtf8 (fixtureBytes Fixture.download) := asciiCanonical (fixtureBytes Fixture.download) rfl
+
+private theorem wrFDownloadBound : List.length (fixtureBytes Fixture.download) ≤ 65536 := by
   rw [wrFDownloadLength]
   decide
 
@@ -4054,11 +4763,15 @@ private theorem fixturePassesDownload :
     preflight 65536 b = .success (walk, finish) ∧
     parseCore b = .success (fixtureObject .download, ⟨0, walk.peak, walk.events⟩, finish) ∧
     wireObject 65536 b = .success (fixtureObject .download) := by
-  exact parseFinishFromWalks wrFB 65536 wrFA0 (fixtureWalk .download)
-    ⟨0, (fixtureWalk .download).peak, (fixtureWalk .download).events⟩
+  let first : Look := tokenLook (Tok.mk K.openBrace [123] 0) (List.drop 1 (fixtureBytes Fixture.download))
+  have passes := wrFrontFinishAtLength (fixtureBytes Fixture.download) 39 65536 first
+    ⟨3, 1, [namedEvent 1 "id" 1, namedEvent 1 "destination" 2]⟩
+    ⟨0, 1, [namedEvent 1 "id" 1, namedEvent 1 "destination" 2]⟩
     [((literal "id"), .str (literal "A")),
         ((literal "destination"), .str (literal "/tmp/a\"b\\c"))]
-    wrFDownloadHead wrFDownloadCanonical wrFDownloadBound wrFDownload0 wrFDownloadWire0 wrFDownloadCore0
+    wrFDownloadLength wrFDownloadHead wrFDownloadCanonical wrFDownloadBound
+    wrFDownload0 wrFDownloadWire0 wrFDownloadCore0
+  exact ⟨passes.1, passes.2.1, passes.2.2⟩
 
 end
 
