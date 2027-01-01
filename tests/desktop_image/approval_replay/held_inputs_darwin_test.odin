@@ -7,6 +7,7 @@ package main
 
 import "core:fmt"
 import "core:mem"
+import "core:strings"
 import "core:sys/posix"
 import "core:testing"
 import dd "../../../odin/desktopdelivery"
@@ -158,6 +159,159 @@ held_expect :: proc(t: ^testing.T, result: Result, first: Issue, cleanup: Issue 
 	testing.expect_value(t, result.first, first)
 	testing.expect_value(t, result.cleanup, cleanup)
 	testing.expect_value(t, result.matched, first.err == .None && cleanup.err == .None)
+}
+
+@(private = "file")
+Held_Allocation_Request :: struct {
+	mode: mem.Allocator_Mode,
+	size, alignment, old_size: int,
+	procedure: string,
+	pool: bool,
+}
+
+@(private = "file")
+Held_Allocation_Probe :: struct {
+	backing: mem.Allocator,
+	requests: [32]Held_Allocation_Request,
+	calls, fail_at, injected: int,
+	block, fallback: rawptr,
+	fallback_freed, source_checked, row_checked, allocator_error: bool,
+}
+
+@(private = "file")
+held_probe_allocation :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int,
+	old: rawptr, old_size: int, loc := #caller_location) -> ([]u8, mem.Allocator_Error) {
+	probe := (^Held_Allocation_Probe)(data)
+	core_arena := strings.has_suffix(loc.file_path, "/core/mem/allocators.odin")
+	from_reset := core_arena && loc.procedure == "dynamic_arena_free_all"
+	// Pinned core:mem dynamic_arena_destroy calls free_all, which calls reset.
+	// Reset forwards THAT caller location to append(&unused_blocks) and to
+	// the immediate free on append failure. The fresh list's first capacity
+	// is eight pointers. Block acquisition and used-list growth during
+	// parsing have other call sites, even if they request the same size.
+	pool := from_reset && mode == .Alloc && size == 8 * size_of(rawptr) &&
+	        alignment == align_of(rawptr) && old == nil && old_size == 0
+	if probe.fallback != nil && !(from_reset && mode == .Free && old == probe.fallback && old_size == 0) {
+		probe.allocator_error = true
+	}
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		if probe.calls < len(probe.requests) {
+			probe.requests[probe.calls] = {mode, size, alignment, old_size, loc.procedure, pool}
+		} else {
+			probe.allocator_error = true
+		}
+		probe.calls += 1
+		if probe.calls == probe.fail_at {
+			probe.injected += 1
+			if pool {
+				probe.fallback = probe.block
+				if probe.fallback == nil do probe.allocator_error = true
+			}
+			return nil, .Out_Of_Memory
+		}
+	case .Free:
+		if old != nil && (probe.fail_at == 0 || probe.fallback_freed) {
+			// The direct releases share retained_release's caller location.
+			// The complete source and the typed row have distinct exact sizes.
+			if loc.procedure == "retained_release" && old_size == len(HELD_TRACE) {
+				probe.source_checked = string(mem.byte_slice(old, old_size)) == HELD_TRACE
+			}
+			if loc.procedure == "retained_release" && old_size == size_of(Row) {
+				initial :: Cursor{1, 0, 0, 0, 0}
+				probe.row_checked = (^Row)(old)^ == Row{initial, initial, {0, 0, 0, 0, 0, 1}}
+			}
+		}
+	case .Free_All:
+		// The walk owns individual releases. Do not let bulk free clear the tracker.
+		probe.allocator_error = true
+		return nil, .Mode_Not_Implemented
+	}
+
+	block, err := probe.backing.procedure(probe.backing.data, mode, size, alignment, old, old_size, loc)
+	if err != nil do probe.allocator_error = true
+	if mode == .Alloc && core_arena && loc.procedure == "_dynamic_arena_cycle_new_block" {
+		probe.block = raw_data(block)
+	}
+	if mode == .Free && old != nil {
+		if old == probe.fallback {
+			probe.fallback_freed = from_reset && old_size == 0 && err == nil
+			probe.fallback = nil
+		}
+		if old == probe.block do probe.block = nil
+	}
+	return block, err
+}
+
+@(private = "file")
+held_check_allocation_sweep :: proc(t: ^testing.T, parent: posix.FD, entries: []Entry, direct_failures: []Issue) {
+	backing := context.allocator
+	tracker: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&tracker, backing, backing)
+	defer mem.tracking_allocator_destroy(&tracker)
+	tracked := mem.tracking_allocator(&tracker)
+	probe := Held_Allocation_Probe{backing = tracked}
+	// lifetime: the held walk releases its buffers and both arenas before returning.
+	allocator := mem.Allocator{procedure = held_probe_allocation, data = &probe}
+	held_expect(t, observe_retained_inputs(parent, "corpus", entries, HELD_LIMITS, allocator), {})
+	testing.expect(t, probe.source_checked && probe.row_checked)
+	testing.expect(t, !probe.allocator_error && probe.block == nil)
+	if !testing.expect_value(t, len(tracker.allocation_map), 0) do return
+	count := probe.calls
+	if !testing.expect(t, count >= 7 && count < len(probe.requests)) do return
+	requests := probe.requests
+	// The held file has one whole trace and one initial row. The first
+	// three requests are stamps, exact read bytes, and typed output.
+	// The compact envelope uses one arena block, acquired parsing its
+	// first key. All parser acquisitions between the two destroy calls
+	// belong to row zero (including any used-block bookkeeping).
+	testing.expect_value(t, requests[0], {.Alloc_Non_Zeroed, size_of(Retained_Stamp), align_of(Retained_Stamp), 0, "retained_walk", false})
+	testing.expect_value(t, requests[1], {.Alloc_Non_Zeroed, len(HELD_TRACE), align_of(u8), 0, "retained_decode_file", false})
+	testing.expect_value(t, requests[2], {.Alloc_Non_Zeroed, size_of(Row), align_of(Row), 0, "retained_decode_rows", false})
+	testing.expect(t, requests[3].procedure == "_dynamic_arena_cycle_new_block" && requests[3].size == 4096)
+	if !testing.expect(t, requests[4].pool && requests[count - 1].pool) do return
+
+	pools, blocks := 0, 0
+	for request, index in requests[:count] {
+		if request.procedure == "_dynamic_arena_cycle_new_block" do blocks += 1
+		at := index + 1
+		probe = {backing = tracked, fail_at = at}
+		result := observe_retained_inputs(parent, "corpus", entries, HELD_LIMITS, allocator)
+		testing.expectf(t, probe.injected == 1, "request %d did not reach its recorded fault", at)
+		for recorded, position in requests[:at] {
+			testing.expect_value(t, probe.requests[position], recorded)
+		}
+		testing.expectf(t, !probe.allocator_error && probe.block == nil && probe.fallback == nil,
+			"invalid allocator protocol at request %d", at)
+		testing.expect_value(t, tracker.current_memory_allocated, 0)
+		if !testing.expect_value(t, len(tracker.allocation_map), 0) do return
+		if request.pool {
+			pools += 1
+			// A match requires the specific fallback free, all the normal
+			// acquisitions, and the complete fixture bytes and expected row.
+			testing.expect(t, probe.fallback_freed && probe.source_checked && probe.row_checked)
+			// After freeing the current block, reset retries the empty pool
+			// append for the first used block, if this arena grew.
+			retry := 0
+			if blocks > 1 {
+				retry = 1
+				testing.expect_value(t, probe.requests[at], request)
+			}
+			testing.expect_value(t, probe.calls, count + retry)
+			for position in at ..< count {
+				testing.expect_value(t, probe.requests[position + retry], requests[position])
+			}
+			blocks = 0
+			held_expect(t, result, {})
+		} else if index < len(direct_failures) {
+			held_expect(t, result, direct_failures[index])
+		} else if index == 3 {
+			held_expect(t, result, {.Allocation, "Trace_Envelope", "key", 0, -1})
+		} else {
+			held_expect(t, result, {.Allocation, "Trace_Row", "states", 0, 0})
+		}
+	}
+	testing.expect_value(t, pools, 2)
 }
 
 // A full-sized synthetic manifest exercises the production entry point.
@@ -428,25 +582,11 @@ approval_held_storage_and_cleanup_fail_closed :: proc(t: ^testing.T) {
 	}
 	lengths := [?]int{size_of(Retained_Stamp), len(HELD_TRACE), size_of(Row)}
 	held_expect(t, observe_retained_inputs(fixture.parent, "corpus", entries, HELD_LIMITS, {}), failures[0])
+	held_check_allocation_sweep(t, fixture.parent, entries, failures[:])
 
 	state := Held_Refusal{backing = context.allocator}
 	// lifetime: the walk destroys every buffer and parser arena before state ends.
 	allocator := mem.Allocator{procedure = held_refuse_allocation, data = &state}
-	held_expect(t, observe_retained_inputs(fixture.parent, "corpus", entries, HELD_LIMITS, allocator), {})
-	allocation_count := state.calls
-	if !testing.expect(t, allocation_count > len(failures)) do return
-	for at in 1 ..= allocation_count {
-		state.calls, state.at = 0, at
-		result := observe_retained_inputs(fixture.parent, "corpus", entries, HELD_LIMITS, allocator)
-		if at <= len(failures) {
-			held_expect(t, result, failures[at - 1])
-		} else {
-			testing.expect(t, !result.matched)
-			testing.expect_value(t, result.first.err, dd.Error.Allocation)
-			testing.expect_value(t, result.first.entry, 0)
-			testing.expect_value(t, result.cleanup, Issue{})
-		}
-	}
 	for failure, position in failures {
 		for fault in ([?]type_of(state.fault){.Empty, .Short, .Owned_Error}) {
 			state.calls, state.at, state.frees = 0, position + 1, 0
