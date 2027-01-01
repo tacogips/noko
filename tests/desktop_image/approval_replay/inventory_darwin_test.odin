@@ -212,9 +212,17 @@ approval_inventory_main_refuses_full_report_pipe_and_restores_flags :: proc(t: ^
 	}
 	if !testing.expect(t, full) do return
 	if !testing.expect_value(t, posix.fcntl(pipe[1], .SETFL, flags), 0) do return
+	// Darwin can expose additional status bits after the pipe fills.
+	before_command := posix.fcntl(pipe[1], .GETFL)
+	access_mask :: posix.O_EXEC | posix.O_RDWR | posix.O_WRONLY
+	if !testing.expect(t, before_command >= 0) ||
+	   !testing.expect_value(t, before_command & access_mask, flags & access_mask) ||
+	   !testing.expect_value(t, before_command & posix.O_NONBLOCK, 0) {
+		return
+	}
 	// Invalid arguments would return 2 if the report had completed.
 	testing.expect_value(t, inventory_command(nil, -1, -1, pipe[1], mem.nil_allocator(), REPORT_TEST_REVISION), 3)
-	testing.expect_value(t, posix.fcntl(pipe[1], .GETFL), flags)
+	testing.expect_value(t, posix.fcntl(pipe[1], .GETFL), before_command)
 }
 
 @(private = "file")
