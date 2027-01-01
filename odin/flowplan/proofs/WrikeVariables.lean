@@ -51,11 +51,21 @@ private def listing : ReadOp → Bool
   | _ => false
 
 private def validTarget : ReadOp → Kind → Bool
-  | .tasksList, (.folder | .project | .space | .account) => true
-  | .foldersList, (.folder | .space | .account) => true
-  | .attachmentsList, (.folder | .project | .task | .account) => true
-  | .tasksGet, .task | .foldersGet, .folder => true
-  | (.attachmentsGet | .attachmentsDownload), .attachment => true
+  | .tasksList, .folder => true
+  | .tasksList, .project => true
+  | .tasksList, .space => true
+  | .tasksList, .account => true
+  | .foldersList, .folder => true
+  | .foldersList, .space => true
+  | .foldersList, .account => true
+  | .attachmentsList, .folder => true
+  | .attachmentsList, .project => true
+  | .attachmentsList, .task => true
+  | .attachmentsList, .account => true
+  | .tasksGet, .task => true
+  | .foldersGet, .folder => true
+  | .attachmentsGet, .attachment => true
+  | .attachmentsDownload, .attachment => true
   | _, _ => false
 
 private def scopeOptions : List (Operand × Kind) :=
@@ -270,6 +280,11 @@ private def run (e : Codec) (appendOK : Append) (b : Buffer) : List Write → Op
       | .str _ _ _ => run e appendOK {b with failed := true} ws
       | _ => none
 
+private theorem runParts (e : Codec) (appendOK : Append) (b : Buffer)
+    (w : Write) (ws : List Write) (ps : List Bytes) (encoded : parts e w = some ps) :
+    run e appendOK b (w :: ws) = run e appendOK (putParts appendOK b ps) ws := by
+  cases w <;> simp only [run, encoded] <;> rfl
+
 -- None encodes the early empty pair and false. Some preserves the actual
 -- document and available buffer view even if the final success bit is false.
 def directRun (u : Inputs V) (e : Codec) (appendOK : Append) (r : Request R)
@@ -305,10 +320,10 @@ private def pageImage (e : Codec) (t : R) : Option Bytes :=
     let c ← e.str t.cursor
     some (literal ",\"page\":{\"nextPageToken\":" ++ c ++ literal "}")
 
-private def listImage (e : Codec) (t : R) (prefix : Bytes) (page : Option Bytes) : Option Bytes := do
+private def listImage (e : Codec) (t : R) (opening : Bytes) (page : Option Bytes) : Option Bytes := do
   let i ← e.str t.id
   let p ← page
-  some (prefix ++ i ++ literal "}" ++ p ++ literal "}")
+  some (opening ++ i ++ literal "}" ++ p ++ literal "}")
 
 private def getImage (e : Codec) (t : R) : Option Bytes := do
   let i ← e.str t.id
@@ -415,8 +430,8 @@ private theorem cleanRun (e : Codec) (ws : List Write) (start out : Bytes)
         have rest : (start ++ concatParts ps).length + tail.length ≤ cap := by
           simp only [List.length_append]
           omega
-        rw [run, hp, cleanParts start ps front, ih (start ++ concatParts ps) tail ht rest] <;>
-          simp only [List.append_assoc]
+        rw [runParts e storageOK _ w ws ps hp, cleanParts start ps front,
+          ih (start ++ concatParts ps) tail ht rest] <;> simp only [List.append_assoc]
 
 private theorem failedParts (appendOK : Append) (b : Buffer) (ps : List Bytes)
     (failed : b.failed = true) : putParts appendOK b ps = b := by
@@ -431,7 +446,7 @@ private theorem failedRun (e : Codec) (appendOK : Append) (ws : List Write) (b :
   | cons w ws ih =>
     cases hp : parts e w with
     | some ps =>
-      rw [run, hp, failedParts appendOK b ps failed]
+      rw [runParts e appendOK b w ws ps hp, failedParts appendOK b ps failed]
       exact ih b failed
     | none =>
       cases w <;> simp only [run, hp, bufferResult]
@@ -452,7 +467,7 @@ private theorem missingRun (e : Codec) (appendOK : Append) (ws : List Write) (b 
         cases ht : materialize e ws with
         | none => rfl
         | some tail => simp [materialize, hp, ht] at missing
-      rw [run, hp]
+      rw [runParts e appendOK b w ws ps hp]
       exact ih (putParts appendOK b ps) tail
 
 -- A successful upstream gives the real guard and sink check on the very
@@ -488,7 +503,7 @@ private theorem savedGuard {u : Inputs V} {v : View V} {s : Selection Options} {
             change (if requestValidRest u.utf8Valid candidate then candidate.readerOp else none) =
               some op at guard
             simpa [valid] using guard
-          exact ⟨op, guard, opEq, valid, sink⟩
+          exact ⟨op, guard, opEq, rfl, sink⟩
 
 private structure Facts (op : ReadOp) (t : R) : Prop where
   target : validTarget op t.kind = true
@@ -505,7 +520,7 @@ private theorem savedFacts {u : Inputs V} {s : Selection Options} {r : Request R
   have checked : validTarget op r.tail.kind = true ∧ identifier r.tail.id = true ∧
       (r.tail.destination ≠ [] ↔ op = .attachmentsDownload) ∧
       text u.utf8Valid 4096 r.tail.cursor = true ∧ paging op r.tail := by
-    simpa [requestValidRest, operation] using valid
+    simpa only [requestValidRest, operation, decide_eq_true_eq] using valid
   obtain ⟨target, id, destination, cursor, page⟩ := checked
   have idFacts : r.tail.id ≠ [] ∧ r.tail.id.length ≤ 512 := by
     simp only [identifier, Bool.and_eq_true, decide_eq_true_eq] at id
@@ -521,7 +536,9 @@ private theorem savedFacts {u : Inputs V} {s : Selection Options} {r : Request R
           safePath u.utf8Valid (c :: rest)) = true := by
         simp only [sinkValid, Bool.and_eq_true] at sink
         simpa [bytes] using sink.2
-      have path := (Bool.and_eq_true.mp matchesPath).2
+      have path : safePath u.utf8Valid (c :: rest) = true := by
+        simp only [Bool.and_eq_true] at matchesPath
+        exact matchesPath.2
       simp only [safePath, text, Bool.and_eq_true, decide_eq_true_eq] at path
       exact path.2.1.1
   exact ⟨target, idFacts.1, idFacts.2, cursorBound, destBound, destination, page⟩
@@ -540,17 +557,17 @@ private theorem pageAgrees (e : Codec) (t : R) :
     materialize e (pageWrites t) = pageImage e t := by
   by_cases size : 0 < t.size <;> by_cases cursor : t.cursor = [] <;>
     cases n : e.num t.size <;> cases c : e.str t.cursor <;>
-    simp [pageWrites, pageImage, size, cursor, materializeAppend, materialize, parts,
+    simp [pageWrites, pageImage, size, cursor, materialize, parts,
       concatParts, n, c, List.append_assoc] <;> rfl
 
 private theorem listingAgrees (e : Codec) (op : ReadOp) (t : R) (key : String)
-    (prefix : Bytes) (page : Option Bytes)
+    (opening : Bytes) (page : Option Bytes)
     (listed : listing op = true) (kind : scopeKey t.kind = some key)
     (layout : literal "{" ++ literal "\"scope\":{" ++ literal "\"" ++ literal key ++
-      literal "\":" = prefix)
+      literal "\":" = opening)
     (pageBytes : materialize e (pageWrites t) = page) :
-    materialize e (program op t) = listImage e t prefix page := by
-  subst prefix
+    materialize e (program op t) = listImage e t opening page := by
+  subst opening
   cases id : e.str t.id <;> cases page <;>
     simp [program, listed, kind, materializeAppend, materialize, parts, concatParts, id,
       pageBytes, listImage, List.append_assoc] <;> rfl
@@ -559,13 +576,13 @@ private theorem getAgrees (e : Codec) (op : ReadOp) (t : R)
     (listed : listing op = false) (destination : t.destination = []) :
     materialize e (program op t) = getImage e t := by
   cases id : e.str t.id <;>
-    simp [program, listed, destination, materializeAppend, materialize, parts,
+    simp [program, listed, destination, materialize, parts,
       concatParts, id, getImage, List.append_assoc] <;> rfl
 
 private theorem downloadAgrees (e : Codec) (t : R) (destination : t.destination ≠ []) :
     materialize e (program .attachmentsDownload t) = downloadImage e t := by
   cases id : e.str t.id <;> cases d : e.str t.destination <;>
-    simp [program, listing, destination, materializeAppend, materialize, parts,
+    simp [program, listing, destination, materialize, parts,
       concatParts, id, d, downloadImage, List.append_assoc] <;> rfl
 
 private theorem programAgrees (e : Codec) (r : Request R) (op : ReadOp)
@@ -646,15 +663,15 @@ private theorem boundedPage (e : Codec) (t : R)
       simp only [List.length_append]
       omega
 
-private theorem boundedList (e : Codec) (t : R) (prefix : Bytes) (page : Option Bytes)
-    (positive : 0 < prefix.length) (frame : prefix.length + 2 ≤ 64)
+private theorem boundedList (e : Codec) (t : R) (opening : Bytes) (page : Option Bytes)
+    (positive : 0 < opening.length) (frame : opening.length + 2 ≤ 64)
     (id : StringOK e t.id) (idBound : t.id.length ≤ 512) (cursorBound : t.cursor.length ≤ 4096)
     (pageBound : ∃ p, page = some p ∧ p.length ≤ 64 + 4 + (2 + 6 * t.cursor.length)) :
-    BoundedImage (listImage e t prefix page) := by
+    BoundedImage (listImage e t opening page) := by
   obtain ⟨i, hi, ib⟩ := id
   obtain ⟨p, hp, pb⟩ := pageBound
   have close : (literal "}").length = 1 := rfl
-  refine ⟨prefix ++ i ++ literal "}" ++ p ++ literal "}", by simp [listImage, hi, hp], ?_, ?_⟩
+  refine ⟨opening ++ i ++ literal "}" ++ p ++ literal "}", by simp [listImage, hi, hp], ?_, ?_⟩
   · simp only [List.length_append, close]
     omega
   · simp only [List.length_append, close, outputBound]
