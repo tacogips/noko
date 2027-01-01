@@ -650,6 +650,56 @@ def rejected_projection(box, ident, *extra, agent=None):
     refused_named_json(box, 1, b"noko: run: result unavailable\n", "run", ident, extra=extra, agent=agent)
 
 
+NAMED_COMMANDS = (("run",), ("workflow", "run"))
+BAD_REPLY = b"noko: run: result unavailable\n"
+DENIED_GRANT = b"noko: run: denied\n"
+
+
+def ordinal_leaf(box, ordinal):
+    return box.home / APP / "catalog" / "store" / f"{ordinal:04d}"
+
+
+def entry_metadata(path):
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_mode, st.st_nlink, st.st_uid, st.st_gid,
+            st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def normal_pin(pin):
+    st = pin.lstat()
+    check(stat.S_ISREG(st.st_mode) and stat.S_IMODE(st.st_mode) == 0o600
+          and st.st_uid == os.geteuid() and st.st_nlink == 1 and st.st_size == 0, pin, st)
+    return entry_metadata(pin)
+
+
+def preflight_refusal(box, pin, code, stderr, *args, existing=None, agent=None):
+    root = box.home / RUNS
+    check(box.listing() == [] and box.runs() == [], "fixture already has runs", box.base)
+    check(entry_metadata(pin) == existing, "unexpected fixture ordinal", pin, existing)
+    root_metadata = entry_metadata(root)
+    before = tree(box.base)
+    check(agent is None or agent.starts() == [], "fixture already launched", box.base)
+    # Keep an empty stdin pipe open so a blocking read cannot return EOF.
+    reader, writer = os.pipe()
+    try:
+        result = subprocess.run([NOKO, *args], cwd=box.cwd, env=box.env(), stdin=reader,
+                                capture_output=True, timeout=10)
+    finally:
+        os.close(reader)
+        os.close(writer)
+    check((result.returncode, result.stdout, result.stderr) == (code, b"", stderr), args, result)
+    after = tree(box.base)
+    check(after == before, "refusal changed private state", args,
+          [path for path in sorted(before.keys() | after.keys()) if before.get(path) != after.get(path)])
+    check(entry_metadata(pin) == existing, "refusal changed ordinal metadata", args, pin)
+    check(entry_metadata(root) == root_metadata, "refusal changed runs root metadata", args, root)
+    check(box.listing() == [] and box.runs() == [], "refusal consumed a run", args)
+    check(agent is None or agent.starts() == [], "refusal launched child", args)
+
+
 def case_m():
     """Variables are judged against the stored version before a number is taken."""
     box = Box("m")
@@ -695,8 +745,15 @@ def case_m():
 
 
 def named_json_denials():
-    box = Box("m-json")
+    for command in NAMED_COMMANDS:
+        named_json_projection_denials(command)
+
+
+def named_json_projection_denials(command):
+    box = Box("m-json-" + "-".join(command))
     box.ok("workflow", "catalog", "init")
+    if command[0] == "workflow":
+        private(box.home / RUNS)
     listed = box.ok("workflow", "list")
     for index, text in enumerate(("", " \n\t", "bad\0text", "x" * 4097)):
         name = f"invalid{index}"
@@ -710,26 +767,36 @@ def named_json_denials():
             '{"private":' + '[' * 65 + 'null' + ']' * 65 + '}', '{"private":true} false')):
         ident = f"badpass{index}"
         box.register(pass_plan(seed), ident)
-        rejected_projection(box, ident)
-    box.run_named(1, "badpass0")
+        pin = ordinal_leaf(box, index + 1)
+        preflight_refusal(box, pin, 1, BAD_REPLY, *command, ident, "--output=json")
+
+    # Activating an already active head acquires its exclusive fence without a run.
+    pin = ordinal_leaf(box, 7)
+    check(box.ok("workflow", "activate", "badpass6") == b"badpass6\n", box.base)
+    preflight_refusal(box, pin, 1, BAD_REPLY, *command, "badpass6", "--output=json", existing=normal_pin(pin))
 
     # A default or an explicit parameter equal to authored bytes carries no provenance.
     parameter = dict(DAILY, parameters=[{"name": "p", "type": "text", "default": OBJECT_SEED}],
                      nodes=[{"id": "seed", "kind": "literal", "text": {"param": "p"}}])
     box.register(parameter, "bound")
-    rejected_projection(box, "bound")
-    rejected_projection(box, "bound", "--variables", json.dumps({"p": OBJECT_SEED}))
+    pin = ordinal_leaf(box, 8)
+    preflight_refusal(box, pin, 1, BAD_REPLY, *command, "bound", "--output=json")
+    preflight_refusal(box, pin, 1, BAD_REPLY, *command, "bound", "--output=json",
+                      "--variables", json.dumps({"p": OBJECT_SEED}))
 
     chain = pass_plan(OBJECT_SEED)
     chain["steps"].append({"id": "c", "nodeId": "copy"})
     chain["transitions"].append({"fromStepId": "b", "target": {"kind": "local", "toStepId": "c"}})
     box.register(chain, "chain")
-    rejected_projection(box, "chain")
+    preflight_refusal(box, ordinal_leaf(box, 9), 1, BAD_REPLY, *command, "chain", "--output=json")
     parameter_pass = pass_plan({"param": "p"})
     parameter_pass["parameters"] = parameter["parameters"]
     box.register(parameter_pass, "boundpass")
-    rejected_projection(box, "boundpass")
+    preflight_refusal(box, ordinal_leaf(box, 10), 1, BAD_REPLY, *command, "boundpass", "--output=json")
+    box.run_named(1, "badpass0")
+    normal_pin(ordinal_leaf(box, 1))
     box.run_named(2, "boundpass")
+    normal_pin(ordinal_leaf(box, 10))
 
 
 def import_summary_plan(box, source, *args):
@@ -883,6 +950,147 @@ def parked_summary():
 
 def model_line(number, model):
     return f"noko: run {number} uses model {model}; resume it with the same grant and --model\n".encode()
+
+
+def missing_launch_grant(ident):
+    return (f'noko: run: workflow "{ident}" starts agents; allow it with: '
+            "--authorize-launch --claude PATH --workdir DIR --home DIR\n").encode()
+
+
+def variable_mismatch(ident):
+    return f'noko: run: the variables do not match what workflow "{ident}" declares\n'.encode()
+
+
+def changed_grant(agent, option, value):
+    grant = agent.grant.copy()
+    grant[grant.index(option) + 1] = str(value)
+    return grant
+
+
+def named_grant_refusals(command):
+    box = Box("n-grant-" + "-".join(command))
+    box.register(AGENT)
+    agent = Agent(box)
+    link = box.base / "claude-link"
+    link.symlink_to(agent.claude)
+    args = (*command, "ask", "--output=json")
+    pin = ordinal_leaf(box, 1)
+    link_grant = changed_grant(agent, "--claude", link)
+    invalid_arguments = b"noko: run: invalid arguments\n"
+    for code, stderr, grant in (
+            (1, missing_launch_grant("ask"), ()),
+            (2, b"noko: run incomplete launch grant: --authorize-launch\n", ("--authorize-launch",)),
+            (2, invalid_arguments, changed_grant(agent, "--workdir", "relative")),
+            (2, invalid_arguments, changed_grant(agent, "--claude", "claude")),
+            (1, DENIED_GRANT, changed_grant(agent, "--workdir", box.base / "missing-work")),
+            (1, DENIED_GRANT, changed_grant(agent, "--claude", box.base / "missing-claude")),
+            (1, DENIED_GRANT, link_grant),
+            (1, BAD_REPLY, agent.grant)):
+        preflight_refusal(box, pin, code, stderr, *args, *grant, agent=agent)
+    check(box.ok("workflow", "activate", "ask") == b"ask\n", box.base)
+    existing = normal_pin(pin)
+    for stderr, grant in ((missing_launch_grant("ask"), ()), (DENIED_GRANT, link_grant), (BAD_REPLY, agent.grant)):
+        preflight_refusal(box, pin, 1, stderr, *args, *grant, existing=existing, agent=agent)
+
+    ident = "boundask"
+    source = dict(AGENT, id=ident, parameters=[{"name": "p", "type": "text"}],
+                  nodes=[dict(AGENT["nodes"][0], text={"param": "p"}), AGENT["nodes"][1]])
+    import_summary_plan(box, source, "--param", "p=x")
+    args = (*command, ident, "--output=json")
+    pin = ordinal_leaf(box, 2)
+    conflict = b'noko: run: a variable differs from the value stored with version 1 of "boundask"\n'
+    for grant in ((), agent.grant):
+        preflight_refusal(box, pin, 2, variable_mismatch(ident), *args, *grant, agent=agent)
+        preflight_refusal(box, pin, 1, conflict, *args, "--var", "p=y", *grant, agent=agent)
+    preflight_refusal(box, pin, 1, missing_launch_grant(ident), *args, "--var", "p=x", agent=agent)
+    preflight_refusal(box, pin, 1, BAD_REPLY, *args, "--var", "p=x", *agent.grant, agent=agent)
+
+    box.register(static_after_agent(), "public")
+    pin = ordinal_leaf(box, 3)
+    check(entry_metadata(pin) is None, pin)
+    result = box.run(*command, "public", "--output=json", *agent.grant)
+    expect_named_json(result, b'"public final"', stderr=box.started(1, "public") + model_line(1, MODEL))
+    normal_pin(pin)
+    starts = agent.starts()
+    check(len(starts) == 1 and starts[0]["prompt"] == "ASK:" + PRIVATE_SEED, starts)
+    argv = starts[0]["argv"]
+    check(argv[argv.index("--model") + 1] == MODEL, argv)
+    reopen_named_json(box, "public", expected_sink="public final", private_values=(PRIVATE_SEED,))
+
+
+def literal_grant_preflight(command):
+    box = Box("n-literal-" + "-".join(command))
+    box.ok("workflow", "catalog", "init")
+    source = dict(PARAM, id="daily", requires=["db"],
+                  nodes=[dict(PARAM["nodes"][0], text={"param": "p"}), dict(PARAM["nodes"][1], text="q")])
+    permissions = ("--allow-dependency", "db")
+    version = import_summary_plan(box, source, "--param", "p=x", *permissions)
+    agent = Agent(box)
+    args = (*command, "daily", "--output=json", "--var", "p=x")
+    pin = ordinal_leaf(box, 1)
+    invalid_grant = changed_grant(agent, "--claude", box.base / "missing-claude")
+    preflight_refusal(box, pin, 1, b"Unauthorized\n", *args, *invalid_grant, agent=agent)
+    preflight_refusal(box, pin, 1, b"Unauthorized\n", *args, *permissions, "--allow-dependency", "extra",
+                      *agent.grant, agent=agent)
+    preflight_refusal(box, pin, 1, DENIED_GRANT, *args, *permissions, *invalid_grant, agent=agent)
+    result = box.run(*args, *permissions, *agent.grant)
+    expect_named_json(result, b'"q"', stderr=box.started(1) + model_line(1, MODEL))
+    normal_pin(pin)
+    check(agent.starts() == [], "literal run launched child", box.base)
+    check(box.runs() == ["1"] and sorted((box.home / RUNS).rglob("journal")) == [journal(box, 1)]
+          and journal(box, 1).is_file(), box.base)
+    expect_summary(box, 1, "daily", version, "completed", newest=True)
+
+
+def unusable_ordinal_refusals(command):
+    # Each fixture has a single damaged ordinal. The sentinel is wholly inside the Box.
+    for kind in ("symlink", "dangling", "directory", "mode", "hardlink"):
+        box = Box("n-pin-" + "-".join(command) + "-" + kind)
+        box.register()
+        pin = ordinal_leaf(box, 1)
+        check(entry_metadata(pin) is None, pin)
+        sentinel = box.base / "sentinel"
+        sentinel.write_bytes(b"ordinal target\n")
+        sentinel.chmod(0o600)
+        if kind == "symlink":
+            pin.symlink_to(sentinel)
+        elif kind == "dangling":
+            pin.symlink_to(box.base / "missing-target")
+        elif kind == "directory":
+            private(pin)
+        elif kind == "mode":
+            pin.touch()
+            pin.chmod(0o640)
+        else:
+            os.link(sentinel, pin)
+        args = (*command, "daily", "--output=json")
+        existing = entry_metadata(pin)
+        target = entry_metadata(sentinel)
+        if kind in ("symlink", "dangling", "directory"):
+            # Both open attempts fail. The first selection maps Invalid_Input to the variables diagnostic.
+            preflight_refusal(box, pin, 2, variable_mismatch("daily"), *args, existing=existing)
+        else:
+            preflight_refusal(box, pin, 1, b"Corrupt\n", *args, existing=existing)
+        if kind == "mode":
+            agent = Agent(box)
+            invalid_grant = changed_grant(agent, "--claude", box.base / "missing-claude")
+            preflight_refusal(box, pin, 1, DENIED_GRANT, *args, *invalid_grant, existing=existing, agent=agent)
+            preflight_refusal(box, pin, 1, b"Corrupt\n", *args, *agent.grant, existing=existing, agent=agent)
+        check(entry_metadata(sentinel) == target, "refusal changed ordinal target metadata", kind)
+
+    box = Box("n-held-pin-" + "-".join(command))
+    box.register()
+    pin = ordinal_leaf(box, 1)
+    check(entry_metadata(pin) is None, pin)
+    check(box.ok("workflow", "activate", "daily") == b"daily\n", box.base)
+    existing = normal_pin(pin)
+    args = (*command, "daily", "--output=json")
+    with pin.open("r+b") as held:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        preflight_refusal(box, pin, 1, b"In_Use\n", *args, existing=existing)
+    expect_named_json(box.run(*args), b'"q"', stderr=box.started(1))
+    check(normal_pin(pin) == existing, "eligible retry replaced the ordinal", pin)
+    reopen_named_json(box, "daily", expected_sink="q")
 
 
 def check_grant_refusals(box, ident, agent):
@@ -1109,15 +1317,20 @@ def case_n():
     """Agents need a grant; the configured or typed model is named once."""
     box = Box("n")
     box.register(AGENT)
-    box.exits(1, b'noko: run: workflow "ask" starts agents; allow it with: '
-                 b"--authorize-launch --claude PATH --workdir DIR --home DIR\n", "run", "ask")
-    check(box.runs() == [], "a refusal took a number", box.runs())
     agent = Agent(box)
-    check_grant_refusals(box, "ask", agent)
+    pin = ordinal_leaf(box, 1)
+    preflight_refusal(box, pin, 1, missing_launch_grant("ask"), "run", "ask", agent=agent)
+    missing_work = box.base / "missing-work"
+    check(not os.path.lexists(missing_work), missing_work)
+    for workdir, code, stderr in (("relative", 2, b"noko: run: invalid arguments\n"),
+                                  (missing_work, 1, DENIED_GRANT)):
+        grant = changed_grant(agent, "--workdir", workdir)
+        preflight_refusal(box, pin, code, stderr, "run", "ask", *grant, agent=agent)
 
     r = box.run("run", "ask", *agent.grant)
     check(r.returncode == 0 and r.stderr == box.started(1, "ask") + model_line(1, MODEL), r)
     check_first_granted_run(box, "ask", agent, r)
+    normal_pin(pin)
     started = agent.starts()
     check(len(started) == 1 and started[0]["prompt"] == "ASK:q", started)
     argv = started[0]["argv"]
@@ -1126,6 +1339,12 @@ def case_n():
 
     r = box.run("run", "ask", *agent.grant, "--model", "typed-model")
     check(r.stderr.count(b"uses model") == 1 and model_line(2, "typed-model") in r.stderr, r)
+
+    for command in NAMED_COMMANDS:
+        named_grant_refusals(command)
+        literal_grant_preflight(command)
+        unusable_ordinal_refusals(command)
+    print("ok case N ordinary named refusal and ordinal evidence", flush=True)
 
     r = box.run("run", "ask", *agent.grant, binary=DRIVER, RH_CRASH_POINT="create_after_select")
     check(r.returncode == 42 and r.stderr.count(model_line(3, MODEL)) == 1, r)
