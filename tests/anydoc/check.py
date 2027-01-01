@@ -139,7 +139,7 @@ FALSE_PROPOSITION = "Anydoc.charge 10 0 11 = some 11"
 ALLOWED_PURE_IMPORTS = {"base:runtime", "core:unicode/utf8"}
 EPUB_VENDOR = "vendor/odin-epub"
 EPUB_URL = "https://github.com/tacogips/odin-epub.git"
-EPUB_PIN = "3771251e21abf2e8ad1adf0c0260ea1951fbcd30"
+EPUB_PIN = "ebb1c48d429057a24e01fb305e3c107126a36e9c"
 
 
 def require(ok, detail):
