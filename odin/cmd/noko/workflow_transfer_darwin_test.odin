@@ -159,6 +159,7 @@ workflow_export_refuses_before_placement :: proc(t: ^testing.T) {
 	export_write_faults(t, directory)
 	captured_child_owns_every_handle(t)
 	refused_imports_change_nothing(t, directory)
+	checked_transfers(t, directory)
 }
 
 // What the write steps of one export do, and what another writer puts inside the
@@ -1627,6 +1628,7 @@ walk_and_listing_release_errors_refuse_the_import :: proc(t: ^testing.T) {
 	tmp := os.get_env_alloc("TMPDIR", a)
 	home, made := private_fixture_dir(tmp, "noko-walk.XXXXXX", a)
 	if !testing.expect(t, made) {return}
+	defer testing.expect(t, os.remove_all(home) == nil)
 	unsafe_walk_paths_write_nothing(t, tmp, home[:strings.last_index_byte(home, '/')])
 	walk, prepared := prepare_walk(home, a)
 	if !testing.expect(t, prepared) {return}
@@ -2020,4 +2022,938 @@ import_discovery_takes_eight_sources_and_refuses_nine :: proc(t: ^testing.T) {
 	testing.expect_value(t, first, "")
 	testing.expect_value(t, second, TOO_MANY)
 	testing.expect_value(t, len(sources), 5)
+}
+
+// The transfer hooks borrow this plan only during the command call. An event's
+// position identifies the acquisition generation even when Darwin reuses an fd.
+@(private = "file")
+Checked_Role :: enum {Acquire, Owner, Store, Config, Ancestor, Parent, Outer, Child, Inner_Stream, Outer_Stream, Read_End}
+
+@(private = "file")
+Checked_Event :: struct {
+	role: Checked_Role,
+	device, inode: u64,
+	created_path: cstring,
+	inject: bool,
+}
+
+@(private = "file")
+Checked_Trace :: struct {
+	events: [96]Checked_Event,
+	planned, attempted, released, injected: int,
+	bad, retained, quarantine, read_fault: bool,
+	root: catalog.Verified_Root,
+	owner_fds: [3]i32,
+	acquired_fds: Checked_Descriptors,
+	disk: Import_Root,
+}
+
+@(private = "file")
+checked_stat :: proc(fd: posix.FD, path: cstring = nil) -> (st: posix.stat_t, ok: bool) {
+	if path == nil {ok = posix.fstat(fd, &st) == .OK}
+	else {ok = posix.stat(path, &st) == .OK}
+	return
+}
+
+@(private = "file")
+checked_event :: proc(trace: ^Checked_Trace, role: Checked_Role, path: string, a: mem.Allocator, inject := false) -> bool {
+	if trace.planned == len(trace.events) {return false}
+	event := Checked_Event{role = role, inject = inject}
+	if path != "" {
+		name := c_of(path, a) or_return
+		st := checked_stat(-1, name) or_return
+		event.device, event.inode = u64(st.st_dev), u64(st.st_ino)
+	}
+	trace.events[trace.planned] = event
+	trace.planned += 1
+	return true
+}
+
+@(private = "file")
+checked_next :: proc(trace: ^Checked_Trace, role: Checked_Role, fd: i32 = -1) -> (event: Checked_Event, ok: bool) {
+	n := trace.attempted
+	trace.attempted += 1
+	if n >= trace.planned || trace.events[n].role != role {
+		trace.bad = true
+		return
+	}
+	event = trace.events[n]
+	if event.inode != 0 {
+		st, live := checked_stat(posix.FD(fd))
+		if !live || event.inode != u64(st.st_ino) || event.device != u64(st.st_dev) {
+			trace.bad = true
+			return event, false
+		}
+	}
+	if event.created_path != nil {
+		st, held := checked_stat(posix.FD(fd))
+		named, exists := checked_stat(-1, event.created_path)
+		if !held || !exists || st.st_dev != named.st_dev || st.st_ino != named.st_ino ||
+		   !posix.S_ISDIR(st.st_mode) || transmute(u16)st.st_mode & 0o7777 != 0o700 {
+			trace.bad = true
+			return event, false
+		}
+	}
+	out, readable := checked_stat(1)
+	trace.bad = trace.bad || !readable || out.st_size != 0
+	return event, true
+}
+
+@(private = "file")
+checked_dead :: proc(fd: i32) -> bool {
+	return posix.fcntl(posix.FD(fd), .GETFD) == -1 && posix.errno() == .EBADF
+}
+
+@(private = "file")
+checked_release_result :: proc(trace: ^Checked_Trace, fd: i32, closed, inject: bool) -> bool {
+	if !closed || !checked_dead(fd) {
+		trace.bad = true
+		return false
+	}
+	trace.released += 1
+	if inject {trace.injected += 1}
+	return !inject
+}
+
+@(private = "file")
+checked_walk_close :: proc(data: rawptr, fd: i32) -> bool {
+	trace := (^Checked_Trace)(data)
+	// A directory can recur as a predecessor, as a stream's backing directory,
+	// or as the final parent. The plan verifies its identity at this position.
+	role := Checked_Role.Ancestor
+	if trace.attempted < trace.planned {role = trace.events[trace.attempted].role}
+	switch role {
+	case .Ancestor, .Parent, .Outer, .Child:
+	case: trace.bad = true
+	}
+	event, expected := checked_next(trace, role, fd)
+	if trace.root.store_fd >= 3 && (checked_dead(trace.root.store_fd) || checked_dead(trace.root.config_fd)) {
+		trace.bad = true
+	}
+	if expected && role == .Ancestor && event.inject {
+		// The next planned release belongs to the successor of this
+		// predecessor. Prove that both are already open at the fault.
+		trace.bad = trace.bad || !checked_successor(trace, fd)
+	}
+	closed := posix.close(posix.FD(fd)) == .OK
+	return checked_release_result(trace, fd, closed, expected && event.inject) && expected
+}
+
+@(private = "file")
+checked_successor :: proc(trace: ^Checked_Trace, predecessor: i32) -> bool {
+	if trace.attempted >= trace.planned {return false}
+	successor := trace.events[trace.attempted]
+	for fd in 3 ..< len(Checked_Descriptors{}) {
+		if i32(fd) == predecessor {continue}
+		st, live := checked_stat(posix.FD(fd))
+		if live && successor.inode == u64(st.st_ino) && successor.device == u64(st.st_dev) {return true}
+	}
+	return false
+}
+
+@(private = "file")
+checked_stream_close :: proc(data: rawptr, handle: posix.DIR) -> bool {
+	trace := (^Checked_Trace)(data)
+	fd := i32(posix.dirfd(handle))
+	role := Checked_Role.Outer_Stream
+	if trace.attempted < trace.planned && trace.events[trace.attempted].role == .Inner_Stream {
+		role = .Inner_Stream
+	}
+	event, expected := checked_next(trace, role, fd)
+	closed := posix.closedir(handle) == .OK
+	return checked_release_result(trace, fd, closed, expected && event.inject) && expected
+}
+
+@(private = "file")
+checked_read_end :: proc(data: rawptr) -> bool {
+	trace := (^Checked_Trace)(data)
+	_, expected := checked_next(trace, .Read_End)
+	if trace.read_fault && expected {trace.injected += 1}
+	return trace.read_fault && expected
+}
+
+@(private = "file")
+checked_root :: proc(disk: Import_Root) -> (root: catalog.Verified_Root, ok: bool) {
+	if string(disk.config) != string(disk.store) {return verified_import_root(disk)}
+	fd := i32(posix.open(disk.store, {.DIRECTORY, .NOFOLLOW, .CLOEXEC}))
+	if fd < 0 {return}
+	st, live := checked_stat(posix.FD(fd))
+	if !live {
+		_ = posix.close(posix.FD(fd))
+		return
+	}
+	return {store_fd = fd, config_fd = fd, device = u64(st.st_dev), inode = u64(st.st_ino),
+		config_device = u64(st.st_dev), config_inode = u64(st.st_ino)}, true
+}
+
+@(private = "file")
+checked_acquire :: proc(data: rawptr) -> (Catalog_Access, catalog.Owner, int) {
+	trace := (^Checked_Trace)(data)
+	if _, expected := checked_next(trace, .Acquire); !expected {return {}, {}, 124}
+	root, opened := checked_root(trace.disk)
+	if !opened {return {}, {}, 124}
+	owner, err := catalog.open(root, .Existing, context.allocator)
+	if err != .None {
+		_ = catalog_close_root_checked(root)
+		trace.bad = true
+		return {}, {}, 124
+	}
+	trace.root = root
+	trace.owner_fds = {owner.candidate_fd, owner.writer_fd, owner.config_lock_fd}
+	owner.quarantined = trace.quarantine
+	if trace.retained {trace.acquired_fds = checked_descriptors()}
+	return {root = root}, owner, 0
+}
+
+@(private = "file")
+checked_owner_close :: proc(data: rawptr, owner: ^catalog.Owner) -> (catalog.Close_State, catalog.Error) {
+	trace := (^Checked_Trace)(data)
+	event, expected := checked_next(trace, .Owner)
+	if owner.db == nil {trace.bad = true}
+	if trace.retained {
+		// Keep SQLite, the locks and the borrowed root live. Never retry this
+		// close, even if the fence probe fails. The child owns them until exit.
+		if owner.candidate_fd != trace.owner_fds[0] || owner.writer_fd != trace.owner_fds[1] ||
+		   owner.config_lock_fd != trace.owner_fds[2] {trace.bad = true}
+		return .Retained, .Busy
+	}
+	state, err := catalog.close_checked(owner)
+	if state != .Closed || err != .None {
+		trace.bad = true
+		return state, err
+	}
+	for fd in trace.owner_fds {
+		if !checked_dead(fd) {trace.bad = true}
+	}
+	trace.released += 1
+	if expected && event.inject {
+		trace.injected += 1
+		return .Cleanup_Failed, .Write_Failed
+	}
+	return state, err
+}
+
+@(private = "file")
+checked_folder_close :: proc(fd: i32, data: rawptr) -> bool {
+	trace := (^Checked_Trace)(data)
+	role := Checked_Role.Store if fd == trace.root.store_fd else Checked_Role.Config
+	if fd != trace.root.store_fd && fd != trace.root.config_fd {trace.bad = true}
+	event, expected := checked_next(trace, role, fd)
+	closed := posix.close(posix.FD(fd)) == .OK
+	return checked_release_result(trace, fd, closed, expected && event.inject) && expected
+}
+
+@(private = "file")
+Checked_Descriptors :: [1024]bool
+
+@(private = "file")
+checked_descriptors :: proc() -> (open: Checked_Descriptors) {
+	for &held, fd in open {held = !checked_dead(i32(fd))}
+	return
+}
+
+@(private = "file")
+checked_probe :: proc(trace: ^Checked_Trace) -> bool {
+	for fd in trace.owner_fds {
+		if checked_dead(fd) {return false}
+	}
+	if checked_dead(trace.root.store_fd) || checked_dead(trace.root.config_fd) {return false}
+	before := checked_descriptors()
+	if before != trace.acquired_fds {return false}
+	second, opened := checked_root(trace.disk)
+	if !opened {return false}
+	owner, err := catalog.open(second, .Existing, context.allocator)
+	if err == .None {
+		state, _ := catalog.close_checked(&owner)
+		if state != .Retained {_ = catalog_close_root_checked(second)}
+		return false
+	}
+	probe: Checked_Trace
+	probe.root = second
+	probe.events[0] = {role = .Store, device = second.device, inode = second.inode}
+	probe.planned = 1
+	if second.store_fd != second.config_fd {
+		probe.events[1] = {role = .Config, device = second.config_device, inode = second.config_inode}
+		probe.planned = 2
+	}
+	return probe_refused(second, err, checked_folder_close, &probe) && !probe.bad &&
+		probe.attempted == probe.planned && probe.released == probe.planned && checked_descriptors() == before
+}
+
+@(private = "file")
+Checked_Shape :: enum {
+	Create, Mixed, Refused, Unknown_Old, Unknown_New,
+	Stdout, File, Bundle, New_Bundle, Missing, Public, Catalog, Link, Predecessor, Sync_Classifier,
+	Direct, Direct_Malformed, Walk_Predecessor, Outer, Selected, Ignored, Inner, Outer_Stream, Malformed, Ninth, Read, Allocation, Unreadable, Invalid_Json,
+}
+
+@(private = "file")
+Checked_Row :: struct {
+	name: string,
+	shape: Checked_Shape,
+	failures: bit_set[Checked_Role],
+	alias, retained, quarantine: bool,
+}
+
+@(private = "file")
+Checked_Fixture :: struct {
+	row: Checked_Row,
+	disk: Import_Root,
+	home, cwd, temp: string,
+	source, second, scan, child, destination, target, out, err: string,
+	captures: [2]posix.FD,
+	capture_closed: [2]bool,
+	open_count: int,
+	capture_bad: bool,
+	phase: enum {Command, Inspect, Default_Import, Default_Export, Default_Broken_Output, Default_Usage},
+}
+
+@(private = "file")
+checked_fixture_dir :: proc(base, name: string, a: mem.Allocator) -> (string, bool) {
+	path := child_of(base, name, a) or_return
+	name_c := c_of(path, a) or_return
+	return path, setup_mkdir({}, name_c)
+}
+
+@(private = "file")
+checked_fixture :: proc(f: ^Checked_Fixture, base: string, a: mem.Allocator) -> bool {
+	f.home = checked_fixture_dir(base, "home", a) or_return
+	f.cwd = checked_fixture_dir(base, "cwd", a) or_return
+	f.temp = checked_fixture_dir(base, "temp", a) or_return
+	layout := prepare_case(base, "transfer", a) or_return
+	f.disk = {config = layout.config, store = layout.config if f.row.alias else layout.store}
+	f.out = child_of(base, "stdout", a) or_return
+	f.err = child_of(base, "stderr", a) or_return
+	f.source = child_of(f.cwd, "a.json", a) or_return
+	f.second = child_of(f.cwd, "b.json", a) or_return
+	content := IMPORT_SECOND_REVISION if f.row.shape == .Mixed || f.row.shape == .Refused || f.row.shape == .Unknown_New else IMPORT_SOURCE
+	if f.row.shape == .Direct_Malformed {content = "{"}
+	if !setup_write({}, f.source, content) || !setup_write({}, f.second, IMPORT_SECOND) {return false}
+
+	switch f.row.shape {
+	case .Create, .Mixed, .Refused, .Unknown_Old, .Unknown_New, .Stdout, .Missing, .Direct, .Direct_Malformed, .Walk_Predecessor:
+	case .File, .Bundle, .New_Bundle, .Public, .Catalog, .Link, .Predecessor, .Sync_Classifier:
+		parent := child_of(f.cwd, "out", a) or_return
+		if f.row.shape != .New_Bundle && f.row.shape != .Catalog {
+			parent_c := c_of(parent, a) or_return
+			if !setup_mkdir({}, parent_c) {return false}
+		}
+		if f.row.shape == .Catalog {parent = string(f.disk.config)}
+		f.destination = parent
+		if f.row.shape == .Bundle || f.row.shape == .New_Bundle || f.row.shape == .Public {
+			f.target = child_of(parent, "workflow.json", a) or_return
+			if f.row.shape == .Public {
+				parent_c := c_of(parent, a) or_return
+				if posix.chmod(parent_c, transmute(posix.mode_t)u16(0o755)) != .OK {return false}
+			}
+		} else {
+			f.target = child_of(parent, "result.json", a) or_return
+			f.destination = f.target
+			if f.row.shape == .Link {
+				target := c_of(f.target, a) or_return
+				source := c_of(f.source, a) or_return
+				return setup_link({}, source, target)
+			}
+			if f.row.shape != .Catalog {
+				if !setup_write({}, f.target, "old") {return false}
+				target := c_of(f.target, a) or_return
+				if posix.chmod(target, transmute(posix.mode_t)u16(0o640)) != .OK {return false}
+			}
+		}
+	case .Outer, .Selected, .Ignored, .Inner, .Outer_Stream, .Malformed, .Ninth, .Read, .Allocation, .Unreadable, .Invalid_Json:
+		f.scan = checked_fixture_dir(f.cwd, "scan", a) or_return
+		leaf := child_of(f.scan, "a.json", a) or_return
+		discovered_text := "{" if f.row.shape == .Malformed || f.row.shape == .Invalid_Json else IMPORT_SECOND
+		if f.row.shape == .Malformed {leaf = child_of(f.scan, "a.yaml", a) or_return}
+		if !setup_write({}, leaf, discovered_text) {return false}
+		switch f.row.shape {
+		case .Selected, .Ignored, .Inner, .Malformed, .Ninth:
+			name := "z" if f.row.shape == .Malformed || f.row.shape == .Ninth else "bundle"
+			f.child = checked_fixture_dir(f.scan, name, a) or_return
+			if f.row.shape == .Selected || f.row.shape == .Inner {
+				definition := child_of(f.child, "workflow.json", a) or_return
+				if !setup_write({}, definition, IMPORT_SOURCE) {return false}
+			}
+			if f.row.shape == .Ninth {
+				for name in ([7]string{"b.json", "c.json", "d.json", "e.json", "f.json", "g.json", "h.json"}) {
+					file := child_of(f.scan, name, a) or_return
+					if !setup_write({}, file, IMPORT_SECOND) {return false}
+				}
+			}
+		case .Unreadable:
+			file := c_of(leaf, a) or_return
+			fd := posix.open(file, {.WRONLY, .NOFOLLOW, .CLOEXEC})
+			if fd < 0 {return false}
+			sized := posix.ftruncate(fd, posix.off_t(catalog.default_limits().max_item_bytes) + 1) == .OK
+			closed := posix.close(fd) == .OK
+			if !sized || !closed {return false}
+		case:
+		}
+	}
+	return true
+}
+
+@(private = "file")
+checked_export_shape :: proc(shape: Checked_Shape) -> bool {
+	return shape >= .Stdout && shape <= .Sync_Classifier
+}
+
+@(private = "file")
+checked_components :: proc(trace: ^Checked_Trace, parent: string, a: mem.Allocator, fail_first := false) -> bool {
+	// The opened successor is already live at each predecessor release.
+	// If the first predecessor fails, the production walk must close that
+	// successor immediately, without proceeding to any later component.
+	if !checked_event(trace, .Ancestor, "/", a, fail_first) {return false}
+	for i in 1 ..< len(parent) {
+		if parent[i] != '/' {continue}
+		if !checked_event(trace, .Ancestor, parent[:i], a) {return false}
+		if fail_first {return true}
+	}
+	return !fail_first
+}
+
+@(private = "file")
+checked_plan :: proc(f: ^Checked_Fixture, trace: ^Checked_Trace, a: mem.Allocator) -> bool {
+	row := f.row
+	shape := row.shape
+	exporting := checked_export_shape(shape)
+	classify := shape == .Unknown_Old || shape == .Unknown_New
+	if !exporting && !classify {
+		if !checked_components(trace, f.cwd, a, shape == .Walk_Predecessor) {return false}
+		if shape == .Walk_Predecessor {return true}
+		if f.scan != "" {
+			if !checked_event(trace, .Parent, f.cwd, a) || !checked_components(trace, f.cwd, a) {return false}
+			if shape == .Selected || shape == .Inner {
+				if !checked_event(trace, .Read_End, "", a) ||
+				   !checked_event(trace, .Inner_Stream, f.child, a, .Inner_Stream in row.failures) {return false}
+			}
+			if f.child != "" && !checked_event(trace, .Child, f.child, a, .Child in row.failures) {return false}
+			if shape != .Allocation &&
+			   (!checked_event(trace, .Read_End, "", a) ||
+			    !checked_event(trace, .Outer_Stream, f.scan, a, .Outer_Stream in row.failures)) {return false}
+			if !checked_event(trace, .Outer, f.scan, a, .Outer in row.failures) {return false}
+		}
+		if !checked_event(trace, .Parent, f.cwd, a, .Parent in row.failures) {return false}
+		if shape >= .Direct {return true}
+		if !checked_components(trace, f.cwd, a) || !checked_event(trace, .Parent, f.cwd, a) {return false}
+	}
+	if !checked_event(trace, .Acquire, "", a) ||
+	   !checked_event(trace, .Owner, "", a, .Owner in row.failures) {return false}
+
+	if exporting && f.destination != "" && !row.retained && !row.quarantine && .Owner not_in row.failures {
+		parent := f.target[:strings.last_index_byte(f.target, '/')]
+		predecessor := shape == .Predecessor
+		if !checked_components(trace, parent, a, predecessor) {return false}
+		if !predecessor {
+			existing := "" if shape == .New_Bundle else parent
+			if !checked_event(trace, .Parent, existing, a, .Parent in row.failures) {return false}
+			if shape == .New_Bundle {
+				trace.events[trace.planned-1].created_path = c_of(parent, a) or_return
+			}
+		}
+	}
+	if row.retained {return true}
+	return checked_event(trace, .Store, string(f.disk.store), a, .Store in row.failures) &&
+		(row.alias || checked_event(trace, .Config, string(f.disk.config), a, .Config in row.failures))
+}
+
+@(private = "file")
+checked_close_fixture :: proc(owner: ^catalog.Owner, root: catalog.Verified_Root) -> bool {
+	state, err := catalog.close_checked(owner)
+	if state == .Retained {return false}
+	folders := catalog_close_root_checked(root)
+	return folders && state == .Closed && err == .None
+}
+
+@(private = "file")
+checked_seed :: proc(f: ^Checked_Fixture, a: mem.Allocator) -> bool {
+	root := checked_root(f.disk) or_return
+	owner, err := catalog.open(root, .Init, context.allocator)
+	if err != .None {
+		_ = catalog_close_root_checked(root)
+		return false
+	}
+	shape := f.row.shape
+	good := true
+	if shape != .Create {
+		caller := workflow_cli_caller({verb = .Import})
+		entry := catalog.Import_Entry{id = "demo", bytes = transmute([]u8)string(IMPORT_SOURCE)}
+		records: [1]catalog.Import_Record
+		refusal, imported := catalog.import_batch(&owner, caller, {entry}, false, records[:], a)
+		good = imported == .None && !refusal.refused && records[0].sequence == 1
+		if good && shape == .Unknown_New {
+			entries := []catalog.Import_Entry{
+				{id = "demo", bytes = transmute([]u8)string(IMPORT_SECOND_REVISION)},
+				{id = "demo2", bytes = transmute([]u8)string(IMPORT_SECOND)},
+			}
+			committed: [2]catalog.Import_Record
+			denial, applied := catalog.import_batch(&owner, caller, entries, true, committed[:], a)
+			good = applied == .None && !denial.refused && committed[0].sequence == 2 && committed[1].sequence == 1
+		}
+		if good && (shape == .Mixed || shape == .Refused) {
+			caller.read, caller.deactivate = true, true
+			activation, changed := catalog.set_activation(&owner, caller, {id = "demo", active = false}, a)
+			good = changed == .None && activation.changed && !activation.active
+		}
+	}
+	return checked_close_fixture(&owner, root) && good
+}
+
+@(private = "file")
+checked_environment :: proc(f: ^Checked_Fixture) -> bool {
+	// Only the forked child changes its environment. Require every inherited
+	// entry to be gone before setting the paths that the command may use.
+	os.clear_env()
+	if posix.environ != nil && posix.environ[0] != nil {return false}
+	return os.set_env("HOME", f.home) == nil && os.set_env("TMPDIR", f.temp) == nil &&
+		os.set_env("TMP", f.temp) == nil && os.set_env("TEMP", f.temp) == nil &&
+		os.set_env("SQLITE_TMPDIR", f.temp) == nil &&
+		os.set_working_directory(f.cwd) == nil
+}
+
+@(private = "file")
+CHECKED_COMPACT :: `{"entryStepId":"s","format":"noko-local-v1","id":"demo","nodes":[{"id":"n","kind":"literal","text":"one"}],"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}`
+
+@(private = "file")
+CHECKED_SYNC :: "the complete export was published, but its parent sync failed"
+@(private = "file")
+CHECKED_PARENT :: "the complete export was published, but its parent close failed"
+@(private = "file")
+CHECKED_PUBLISHED :: "the complete export was published, but catalog cleanup failed"
+@(private = "file")
+CHECKED_UNCLEAN :: "catalog did not close cleanly"
+@(private = "file")
+CHECKED_COMMITTED :: "the import was committed but catalog cleanup failed; run noko workflow list"
+
+// Post-publication verification runs after the command child has exited.
+// Read history through the real version reader and each retained source again.
+@(private = "file")
+checked_revision :: proc(owner: ^catalog.Owner, id: string, active: bool, versions: []string, a: mem.Allocator) -> bool {
+	caller := workflow_cli_caller({verb = .Export})
+	current, err := catalog.registry_detail(owner, caller, id, true, a)
+	defer catalog.release_registry_detail(&current, a)
+	if len(versions) == 0 {
+		history, missing := catalog.definition_cli_history(owner, caller, id, a)
+		catalog.release_definition_cli_history(&history)
+		return err == .Missing && missing == .Missing
+	}
+	sequence := i64(len(versions))
+	if err != .None || current.head.id != id || current.head.sequence != sequence ||
+	   current.head.active != active || current.head.claimed || string(current.bytes) != versions[len(versions)-1] {return false}
+	history, history_error := catalog.definition_cli_history(owner, caller, id, a)
+	defer catalog.release_definition_cli_history(&history)
+	if history_error != .None || history.cursor != sequence || history.revision != sequence ||
+	   len(history.rows) != len(versions) {return false}
+	for contents, i in versions {
+		row := history.rows[i]
+		if row.owner != id || row.sequence != i64(i+1) || !row.listed {return false}
+		bytes, digest, read_error := catalog.definition_content(owner, caller, id, i64(i+1), a)
+		matches := read_error == .None && string(bytes) == contents && (i64(i+1) != sequence || digest == current.revision)
+		delete(bytes, a)
+		if !matches {return false}
+	}
+	return true
+}
+
+@(private = "file")
+checked_reopen :: proc(f: ^Checked_Fixture, a: mem.Allocator) -> bool {
+	before := checked_descriptors()
+	root := checked_root(f.disk) or_return
+	owner, err := catalog.open(root, .Existing, context.allocator)
+	if err != .None {
+		_ = catalog_close_root_checked(root)
+		return false
+	}
+	first := []string{IMPORT_SOURCE}
+	second: []string
+	shape := f.row.shape
+	if shape == .Mixed || shape == .Unknown_New {first = {IMPORT_SOURCE, IMPORT_SECOND_REVISION}}
+	if shape == .Create || shape == .Mixed || shape == .Unknown_New {second = {IMPORT_SECOND}}
+	good := checked_revision(&owner, "demo", shape != .Mixed && shape != .Refused, first, a) &&
+		checked_revision(&owner, "demo2", true, second, a)
+	return checked_close_fixture(&owner, root) && good && checked_descriptors() == before
+}
+
+@(private = "file")
+checked_command :: proc(f: ^Checked_Fixture, a: mem.Allocator) -> int {
+	setup_fds := checked_descriptors()
+	if !checked_seed(f, a) || checked_descriptors() != setup_fds {return 121}
+	row := f.row
+	shape := row.shape
+	database := child_of(string(f.disk.store), "catalog.sqlite", a) or_else ""
+	if database == "" {return 121}
+	unchanged := shape != .Mixed && shape != .Create
+	baseline: []byte
+	if unchanged {
+		read_error: os.Error
+		baseline, read_error = os.read_entire_file(database, a)
+		if read_error != nil || len(baseline) == 0 {return 121}
+	}
+	trace := Checked_Trace{disk = f.disk, retained = row.retained, quarantine = row.quarantine}
+	if !checked_plan(f, &trace, a) {return 122}
+	trace.read_fault = shape == .Read
+	host := Transfer_Host{data = &trace, acquire = checked_acquire, close = checked_owner_close, release = checked_folder_close}
+	before := checked_descriptors()
+	result: Transfer_Result
+	allocation := Array_Fail{backing = a, procedure = "scan_directory", refuse = 0}
+	{
+		// lifetime: trace lives until after the command and reporter return.
+		walk_release = {&trace, checked_walk_close, checked_stream_close, checked_read_end}
+		defer walk_release = {}
+		switch {
+		case checked_export_shape(shape):
+			bundle := shape == .Bundle || shape == .New_Bundle || shape == .Public
+			request := workflowcli.Request{verb = .Export, id = "demo", compact = true}
+			if shape == .Missing {request.id = "missing"}
+			if bundle {request.has_dir, request.dir = true, f.destination}
+			else if f.destination != "" {request.has_file, request.file = true, f.destination}
+			result = workflow_export(request, a, host)
+		case shape == .Unknown_Old || shape == .Unknown_New:
+			// Classifier only. The fixture already holds the intended old or
+			// committed state, and the acquired owner is real.
+			access, owner, code := checked_acquire(&trace)
+			if code != 0 {return 121}
+			result = finish_import(host, &owner, access.root, {}, .Unknown, nil, a)
+		case:
+			paths := [2]string{f.source, f.second}
+			count := 2
+			if shape >= .Direct {count = 1}
+			if f.scan != "" {paths, count = {f.second, f.scan}, 2}
+			command_allocator := a
+			if shape == .Allocation {command_allocator = {procedure = array_fail_proc, data = &allocation}}
+			result = workflow_import({verb = .Import, paths = paths[:count], output = .Json, overwrite = shape == .Mixed}, command_allocator, host)
+		}
+	}
+	if row.retained && !checked_probe(&trace) {return 123}
+
+	releases, hits := 0, 0
+	for event in trace.events[:trace.planned] {
+		if event.role != .Acquire && event.role != .Read_End && !(row.retained && event.role == .Owner) {releases += 1}
+		if event.inject {hits += 1}
+	}
+	if shape == .Read {hits += 1}
+	if trace.bad || trace.attempted != trace.planned || trace.released != releases || trace.injected != hits ||
+	   (!row.retained && checked_descriptors() != before) || (shape == .Allocation && allocation.seen != 1) {
+		message: [384]u8
+		_ = workflow_cli_say(fmt.bprintf(message[:], "trace %d/%d, released %d/%d, injected %d/%d, invalid %v, allocation %d",
+			trace.attempted, trace.planned, trace.released, releases, trace.injected, hits, trace.bad, allocation.seen))
+		return 123
+	}
+	if unchanged {
+		held, read_error := os.read_entire_file(database, a)
+		if read_error != nil || string(held) != string(baseline) {return 123}
+	}
+	if shape == .Sync_Classifier {
+		// The real placement already renamed, synced and hit the real final
+		// close injection. Supply only the earlier sync failure to exercise
+		// the separate classification contract.
+		if result.code != 1 || result.diagnostic != CHECKED_PARENT || result.parent_failed || result.reply != "" {return 123}
+		result.diagnostic = export_parent_result(true, CHECKED_SYNC, false, &result.parent_failed)
+	}
+	return transfer_report(result)
+}
+
+@(private = "file")
+checked_child_body :: proc(data: rawptr) {
+	f := (^Checked_Fixture)(data)
+	for fd in f.captures {
+		if fd <= 2 || posix.close(fd) != .OK {posix._exit(126)}
+	}
+	if !checked_environment(f) {posix._exit(120)}
+	arena: virtual.Arena
+	if virtual.arena_init_growing(&arena) != nil {posix._exit(120)}
+	a := virtual.arena_allocator(&arena)
+	code: int
+	switch f.phase {
+	case .Command: code = checked_command(f, a)
+	case .Inspect: code = 0 if checked_reopen(f, a) else 123
+	case .Default_Import, .Default_Export, .Default_Broken_Output, .Default_Usage:
+		if f.phase == .Default_Broken_Output && (posix.close(1) != .OK || !checked_dead(1)) {posix._exit(126)}
+		before := checked_descriptors()
+		switch f.phase {
+		case .Default_Import: code = workflow_cli_main({"import", "a.json"})
+		case .Default_Usage: code = workflow_cli_main({"export"})
+		case: code = workflow_cli_main({"export", "demo", "--compact"})
+		}
+		if checked_descriptors() != before {code = 123}
+	}
+	virtual.arena_destroy(&arena)
+	posix._exit(c.int(code))
+}
+
+@(private = "file")
+checked_capture :: proc(t: ^testing.T, f: ^Checked_Fixture, expected: int, out, err: string, a: mem.Allocator) -> bool {
+	out_path, out_copied := c_of(f.out, a)
+	err_path, err_copied := c_of(f.err, a)
+	if !testing.expect(t, out_copied && err_copied) {return false}
+	f.open_count, f.capture_bad, f.capture_closed = 0, false, {}
+	host := Child_Host{
+		data = f,
+		open = proc(data: rawptr, path: cstring) -> posix.FD {
+			f := (^Checked_Fixture)(data)
+			if f.open_count >= len(f.captures) {return -1}
+			fd := posix.open(path, {.WRONLY, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC}, {.IRUSR, .IWUSR})
+			f.captures[f.open_count] = fd
+			f.open_count += 1
+			return fd
+		},
+		close = proc(data: rawptr, fd: posix.FD) {
+			f := (^Checked_Fixture)(data)
+			// The parent runner may have other tests opening descriptors.
+			// Check our own close results here and the bitmap in each child.
+			index := 0 if fd == f.captures[0] else 1
+			closed := posix.close(fd) == .OK
+			if !closed || fd != f.captures[index] || f.capture_closed[index] {f.capture_bad = true}
+			f.capture_closed[index] = closed
+		},
+	}
+	status, reaped := captured_child(host, out_path, err_path, checked_child_body, f)
+	if !testing.expectf(t, reaped && !f.capture_bad && f.open_count == 2 && f.capture_closed == ([2]bool{true, true}),
+		"%s %v: capture failed (status %d)", f.row.name, f.phase, status) {return false}
+	stdout, out_error := os.read_entire_file(f.out, a)
+	stderr, err_error := os.read_entire_file(f.err, a)
+	if !testing.expectf(t, out_error == nil && err_error == nil, "%s %v: cannot read capture", f.row.name, f.phase) {return false}
+	testing.expectf(t, status == c.int(expected << 8) && string(stdout) == out && string(stderr) == err,
+		"%s %v: status %d, stdout %q, stderr %q", f.row.name, f.phase, status, string(stdout), string(stderr))
+	out_removed := os.remove(f.out) == nil
+	err_removed := os.remove(f.err) == nil
+	return testing.expect(t, out_removed && err_removed)
+}
+
+// Build the expected diagnostic without the production message constructors.
+@(private = "file")
+checked_output :: proc(f: ^Checked_Fixture, a: mem.Allocator) -> (code: int, out, err: string, ok: bool) {
+	row := f.row
+	shape := row.shape
+	code = 1
+	root_failed := .Store in row.failures || .Config in row.failures
+	blocked := .Owner in row.failures || row.retained
+	cleanup := CHECKED_UNCLEAN + "\n"
+	path := f.scan
+	switch shape {
+	case .Create, .Mixed:
+		if row.failures == {} && !row.retained {
+			CREATE :: `{"digest":"c7820a76aaf3002aed4350d36188a53786550105f9ce2a741a59e17e216ece32","id":"demo","revision":1}`
+			OVERWRITE :: `{"digest":"a118a4f2c57ad7df9b559245357f62f143b96a6def7c55d37dfec9bee9f005e6","id":"demo","revision":2}`
+			SECOND :: `{"digest":"87aa0750d595fa389fda8c2d9a844a7cbfa58335b002cdfb9487087994fe85b1","id":"demo2","revision":1}`
+			out = exact_join({`{"count":2,"imported":[`, OVERWRITE if shape == .Mixed else CREATE, ",", SECOND, "]}\n"}, a) or_return
+			return 0, out, "", true
+		}
+		err = CHECKED_COMMITTED + "\n"
+	case .Refused:
+		err = "workflow 'demo' already exists\n"
+		if row.failures != {} || row.retained {
+			err = exact_join({err, cleanup}, a) or_return
+		}
+	case .Unknown_Old, .Unknown_New:
+		err = "commit outcome unknown; run noko workflow list before retrying\n" + CHECKED_UNCLEAN + "\n"
+	case .Stdout:
+		if !root_failed && !blocked && !row.quarantine {return 0, CHECKED_COMPACT + "\n", "", true}
+		err = cleanup
+		if row.quarantine {err = "Invalid_Input\n" + CHECKED_UNCLEAN + "\n"}
+	case .File, .Bundle, .New_Bundle:
+		switch {
+		case blocked: err = cleanup
+		case .Parent in row.failures:
+			err = CHECKED_PARENT + "\n"
+			if root_failed {err = CHECKED_PARENT + "\n" + CHECKED_UNCLEAN + "\n"}
+		case root_failed: err = CHECKED_PUBLISHED + "\n"
+		case:
+			out = exact_join({f.destination, "\n"}, a) or_return
+			return 0, out, "", true
+		}
+	case .Missing:
+		err = "unknown workflow 'missing'\n"
+		if root_failed || blocked {err = "unknown workflow 'missing'\n" + CHECKED_UNCLEAN + "\n"}
+	case .Public:
+		err = "export directory must be private\n"
+		if .Parent in row.failures {err = "export directory must be private\nexport parent close failed\n"}
+		if root_failed {err = exact_join({err, cleanup}, a) or_return}
+	case .Catalog, .Predecessor:
+		err = "invalid export destination\n"
+		if root_failed {err = exact_join({err, cleanup}, a) or_return}
+	case .Link:
+		err = "unsafe export target\n"
+		if .Parent in row.failures {err = "unsafe export target\nexport parent close failed\n"}
+		if root_failed {err = exact_join({err, cleanup}, a) or_return}
+	case .Sync_Classifier:
+		err = CHECKED_SYNC + "\nexport parent close failed\n"
+		if root_failed {err = CHECKED_SYNC + "\nexport parent close failed\n" + CHECKED_UNCLEAN + "\n"}
+	case .Direct, .Direct_Malformed, .Walk_Predecessor:
+		path = f.source
+	case .Selected, .Ignored, .Inner:
+		path = f.child
+	case .Outer, .Outer_Stream, .Read:
+	case .Malformed:
+		err = exact_join({"failed importing '", f.scan, "/a.yaml': only JSON workflow definitions are supported\n"}, a) or_return
+	case .Ninth:
+		err = "workflow import accepts at most 8 workflows in one batch\n"
+	case .Allocation:
+		err = "not enough memory to import\n"
+	case .Unreadable:
+		err = exact_join({"failed importing '", f.scan, "/a.json': cannot read input file\n"}, a) or_return
+	case .Invalid_Json:
+		err = exact_join({"failed importing '", f.scan, "/a.json': invalid workflow definition\n"}, a) or_return
+	}
+	if err == "" {err = exact_join({"cannot inspect '", path, "'\n"}, a) or_return}
+	return code, out, err, true
+}
+
+@(private = "file")
+checked_placement :: proc(t: ^testing.T, f: ^Checked_Fixture, old_inode: u64, a: mem.Allocator) {
+	if f.target == "" {return}
+	row := f.row
+	parent := f.target[:strings.last_index_byte(f.target, '/')]
+	entries, list_error := os.read_all_directory_by_path(parent, a)
+	if !testing.expectf(t, list_error == nil, "%s: could not read destination parent", row.name) {return}
+	for entry in entries {
+		testing.expectf(t, !strings.has_prefix(entry.name, STAGE_PREFIX), "%s: stage left at %q", row.name, entry.name)
+	}
+	published := (row.shape == .File || row.shape == .Bundle || row.shape == .New_Bundle || row.shape == .Sync_Classifier) &&
+		.Owner not_in row.failures && !row.retained
+	if published {
+		target, copied := c_of(f.target, a)
+		if !testing.expect(t, copied) {return}
+		st, found := checked_stat(-1, target)
+		held, read_error := os.read_entire_file(f.target, a)
+		mode := u16(0o600 if row.shape == .Bundle || row.shape == .New_Bundle else 0o640)
+		testing.expectf(t, found && posix.S_ISREG(st.st_mode) && transmute(u16)st.st_mode & 0o7777 == mode &&
+			read_error == nil && string(held) == CHECKED_COMPACT && u64(st.st_ino) != old_inode,
+			"%s: published file has the wrong mode, identity or bytes", row.name)
+	} else if row.shape == .Link {
+		after, read_error := os.lstat(f.target, a)
+		held, content_error := os.read_entire_file(f.source, a)
+		testing.expectf(t, read_error == nil && u64(after.inode) == old_inode &&
+			content_error == nil && string(held) == IMPORT_SOURCE, "%s: link or source changed", row.name)
+	} else if old_inode != 0 {
+		target, copied := c_of(f.target, a)
+		if !testing.expect(t, copied) {return}
+		st, held := checked_stat(-1, target)
+		testing.expectf(t, held && transmute(u16)st.st_mode & 0o7777 == 0o640 &&
+			survives(f.target, old_inode, "old"), "%s: prior target changed", row.name)
+	} else {
+		target, copied := c_of(f.target, a)
+		st: posix.stat_t
+		testing.expectf(t, copied && posix.lstat(target, &st) != .OK && posix.errno() == .ENOENT,
+			"%s: refused target appeared", row.name)
+	}
+}
+
+@(private = "file")
+checked_transfer_row :: proc(t: ^testing.T, directory: string, row: Checked_Row) {
+	arena: virtual.Arena
+	if !testing.expect(t, virtual.arena_init_growing(&arena) == nil) {return}
+	defer virtual.arena_destroy(&arena)
+	a := virtual.arena_allocator(&arena)
+	base, made := private_fixture_dir(directory, "checked.XXXXXX", a)
+	if !testing.expectf(t, made, "%s: private run directory", row.name) {return}
+	defer testing.expect(t, os.remove_all(base) == nil)
+	f := Checked_Fixture{row = row}
+	if !testing.expectf(t, checked_fixture(&f, base, a), "%s: fixture setup", row.name) {return}
+	old_inode: u64
+	if f.target != "" {
+		target, copied := c_of(f.target, a)
+		if !testing.expect(t, copied) {return}
+		original: posix.stat_t
+		looked := posix.lstat(target, &original) == .OK
+		if !testing.expect(t, looked || posix.errno() == .ENOENT) {return}
+		if looked {old_inode = u64(original.st_ino)}
+		if row.shape == .File || row.shape == .Link || row.shape == .Predecessor || row.shape == .Sync_Classifier {
+			if !testing.expect(t, old_inode != 0) {return}
+		}
+	}
+	code, out, err, built := checked_output(&f, a)
+	if !testing.expectf(t, built, "%s: expected output", row.name) {return}
+	if !checked_capture(t, &f, code, out, err, a) {return}
+	checked_placement(t, &f, old_inode, a)
+	f.phase = .Inspect
+	_ = checked_capture(t, &f, 0, "", "", a)
+}
+
+@(private = "file")
+checked_default_transfer :: proc(t: ^testing.T, directory: string) {
+	arena: virtual.Arena
+	if !testing.expect(t, virtual.arena_init_growing(&arena) == nil) {return}
+	defer virtual.arena_destroy(&arena)
+	a := virtual.arena_allocator(&arena)
+	base, made := private_fixture_dir(directory, "default.XXXXXX", a)
+	if !testing.expect(t, made) {return}
+	defer testing.expect(t, os.remove_all(base) == nil)
+	f := Checked_Fixture{row = {name = "default host", shape = .Create}}
+	if !testing.expect(t, checked_fixture(&f, base, a)) {return}
+	f.phase = .Default_Import
+	if !checked_capture(t, &f, 0, "demo\n", "", a) {return}
+	f.phase = .Default_Export
+	if !checked_capture(t, &f, 0, CHECKED_COMPACT + "\n", "", a) {return}
+	f.phase = .Default_Broken_Output
+	if !checked_capture(t, &f, 1, "", "", a) {return}
+	f.phase = .Default_Usage
+	_ = checked_capture(t, &f, 2, "", "missing workflow id\n", a)
+}
+
+@(private = "file")
+checked_transfers :: proc(t: ^testing.T, directory: string) {
+	checked_default_transfer(t, directory)
+	for row in ([]Checked_Row{
+		{name = "create clean", shape = .Create},
+		{name = "create owner", shape = .Create, failures = {.Owner}},
+		{name = "create store", shape = .Create, failures = {.Store}},
+		{name = "create config", shape = .Create, failures = {.Config}},
+		{name = "create both", shape = .Create, failures = {.Store, .Config}},
+		{name = "create owner and both", shape = .Create, failures = {.Owner, .Store, .Config}},
+		{name = "create alias", shape = .Create, failures = {.Store}, alias = true},
+		{name = "create retained", shape = .Create, retained = true},
+		{name = "mixed clean", shape = .Mixed},
+		{name = "mixed owner", shape = .Mixed, failures = {.Owner}},
+		{name = "mixed store", shape = .Mixed, failures = {.Store}},
+		{name = "mixed config", shape = .Mixed, failures = {.Config}},
+		{name = "mixed both", shape = .Mixed, failures = {.Store, .Config}},
+		{name = "mixed owner and both", shape = .Mixed, failures = {.Owner, .Store, .Config}},
+		{name = "mixed retained alias", shape = .Mixed, retained = true, alias = true},
+		{name = "import refusal", shape = .Refused},
+		{name = "import refusal and cleanup", shape = .Refused, failures = {.Owner, .Store, .Config}},
+		{name = "unknown classification, unchanged", shape = .Unknown_Old, failures = {.Owner}},
+		{name = "unknown classification, committed with quarantine", shape = .Unknown_New, failures = {.Store}, quarantine = true},
+		{name = "stdout clean", shape = .Stdout},
+		{name = "stdout alias clean", shape = .Stdout, alias = true},
+		{name = "stdout store", shape = .Stdout, failures = {.Store}},
+		{name = "stdout config", shape = .Stdout, failures = {.Config}},
+		{name = "stdout both", shape = .Stdout, failures = {.Store, .Config}},
+		{name = "stdout quarantined", shape = .Stdout, quarantine = true, failures = {.Owner, .Store, .Config}},
+		{name = "file clean", shape = .File},
+		{name = "file owner", shape = .File, failures = {.Owner}},
+		{name = "file owner and both", shape = .File, failures = {.Owner, .Store, .Config}},
+		{name = "file retained", shape = .File, retained = true},
+		{name = "file predecessor", shape = .Predecessor, failures = {.Store}},
+		{name = "file parent", shape = .File, failures = {.Parent}},
+		{name = "file parent and both", shape = .File, failures = {.Parent, .Store, .Config}},
+		{name = "file store", shape = .File, failures = {.Store}},
+		{name = "file config", shape = .File, failures = {.Config}},
+		{name = "file aliased release", shape = .File, alias = true, failures = {.Store}},
+		{name = "bundle clean", shape = .Bundle},
+		{name = "bundle parent", shape = .Bundle, failures = {.Parent}},
+		{name = "bundle cleanup", shape = .Bundle, failures = {.Store, .Config}},
+		{name = "new private bundle cleanup", shape = .New_Bundle, failures = {.Parent, .Store}},
+		{name = "missing workflow", shape = .Missing, failures = {.Store}},
+		{name = "public bundle close", shape = .Public, failures = {.Parent, .Config}},
+		{name = "catalog directory", shape = .Catalog, failures = {.Parent, .Store}},
+		{name = "symlink target", shape = .Link, failures = {.Parent, .Store}},
+		{name = "parent sync classifier", shape = .Sync_Classifier, failures = {.Parent}},
+		{name = "direct source parent", shape = .Direct, failures = {.Parent}},
+		{name = "direct malformed bytes and parent", shape = .Direct_Malformed, failures = {.Parent}},
+		{name = "discovery predecessor", shape = .Walk_Predecessor},
+		{name = "outer source directory", shape = .Outer, failures = {.Outer}},
+		{name = "selected child", shape = .Selected, failures = {.Child}},
+		{name = "ignored child", shape = .Ignored, failures = {.Child}},
+		{name = "inner stream", shape = .Inner, failures = {.Inner_Stream}},
+		{name = "outer stream", shape = .Outer_Stream, failures = {.Outer_Stream}},
+		{name = "earlier unsupported input", shape = .Malformed, failures = {.Child, .Outer, .Parent}},
+		{name = "ninth source precedes late child", shape = .Ninth, failures = {.Child, .Outer, .Parent}},
+		{name = "read and close", shape = .Read, failures = {.Outer_Stream, .Outer, .Parent}},
+		{name = "allocation and close", shape = .Allocation, failures = {.Outer, .Parent}},
+		{name = "source read refusal", shape = .Unreadable},
+		{name = "invalid source JSON", shape = .Invalid_Json},
+	}) {
+		checked_transfer_row(t, directory, row)
+	}
 }
