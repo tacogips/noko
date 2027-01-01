@@ -318,6 +318,59 @@ def _same_entry(parent, name, info):
     return _stat_key(os.stat(name, dir_fd=parent, follow_symlinks=False)) == _stat_key(info)
 
 
+def _directory_key(fd):
+    # Contents may change during the run. The bound directory and its
+    # ownership and mode must stay the same.
+    info = os.fstat(fd)
+    return (info.st_dev, info.st_ino, info.st_uid, info.st_mode)
+
+
+def _disjoint(left, right):
+    return not left.is_relative_to(right) and not right.is_relative_to(left)
+
+
+def _explicit_output(root, build_root):
+    _require(build_root.is_relative_to(root.parent) and build_root != root.parent and
+             _disjoint(root, build_root), "expected explicit build root within private staging directory")
+    # E's checkout_dir uses an ASCII slug and the first eight digest bytes
+    # of the physical checkout path. The supplied build root is already physical.
+    slug = re.sub(rb"[^a-zA-Z0-9_.-]+", b"-", os.fsencode(root.name))[:64].strip(b".-") or b"project"
+    digest = hashlib.sha256(os.fsencode(root)).hexdigest()[:16]
+    return build_root / f"{slug.decode('ascii')}-{digest}"
+
+
+@contextmanager
+def _bind_output(root, output, *, linked):
+    with _directory(root) as checkout_fd, _directory(output) as output_fd:
+        checkout_key = _directory_key(checkout_fd)
+        output_key = _directory_key(output_fd)
+        _require(output_key[2] == os.geteuid(), "expected owned physical output directory")
+        slot = ".raven"
+        link_key = None
+        if linked:
+            link_key = _stat_key(os.stat(slot, dir_fd=checkout_fd, follow_symlinks=False))
+
+        def check_output():
+            if linked:
+                with _directory(root.parent) as staging:
+                    info = os.fstat(staging)
+                    _require(info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o700,
+                             "expected owned 0700 staging directory")
+            with _directory(root) as checkout, _directory(output) as current:
+                _require(_directory_key(checkout) == checkout_key and _directory_key(current) == output_key,
+                         "checkout or physical output directory changed")
+                if linked:
+                    _require(slot in os.listdir(checkout), "output slot spelling differs")
+                    link = os.stat(slot, dir_fd=checkout, follow_symlinks=False)
+                    _require(stat.S_ISLNK(link.st_mode) and link.st_uid == os.geteuid() and
+                             _stat_key(link) == link_key, "output symlink changed or is invalid")
+                    _require(os.readlink(slot, dir_fd=checkout) == str(output) and
+                             _same_entry(checkout, slot, link), "output symlink target differs")
+
+        check_output()
+        yield check_output
+
+
 @contextmanager
 def _regular(parent, name):
     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
@@ -378,7 +431,7 @@ def _validate_snapshots(row, expected):
     _reported_files(row["result"]["files"], outputs)
 
 
-def _validate_row(row, expected, plan, root, binary):
+def _validate_row(row, expected, plan, root, binary, output):
     _fields(row, "case_id ordinal input_digest argv cwd work base projects tool_paths inputs "
                  "raw_files exit stdout stderr result", "row")
     _require(row["case_id"] == expected.case_id and type(row["ordinal"]) is int and
@@ -386,7 +439,7 @@ def _validate_row(row, expected, plan, root, binary):
              "case ID, ordinal or input digest differs")
     work = _absolute(row["work"])
     scratch = work.parent
-    _require(scratch.parent == root / ".raven" and SCRATCH.fullmatch(scratch.name) and
+    _require(scratch.parent == output and SCRATCH.fullmatch(scratch.name) and
              WORK.fullmatch(work.name), "unexpected scratch or work path")
     cwd = root if expected.cwd == "<ROOT>" else work / expected.cwd
     _require(row["cwd"] == str(cwd) and row["base"] == str(scratch / "base"), "cwd or BASE differs")
@@ -427,13 +480,15 @@ def _validate_row(row, expected, plan, root, binary):
 
 
 class _Launch:
-    def __init__(self, sink, fd, identity, root, plan, binary):
+    def __init__(self, sink, fd, identity, root, plan, binary, output, check_output):
         self.sink = sink
         self.fd = fd
         self.identity = identity
         self.root = root
         self.plan = plan
         self.binary = binary
+        self.output = output
+        self._check_output = check_output
 
     def _check_sink(self):
         _require(self.fd is not None, "observation launch context has closed")
@@ -455,6 +510,7 @@ class _Launch:
 
     def _read(self):
         directory = self._check_sink()
+        self._check_output()
         _require(os.listdir(self.fd) == [FILENAME], "expected sole observation file")
         with _regular(self.fd, FILENAME) as (stream, info):
             _require(stat.S_IMODE(info.st_mode) == 0o600 and
@@ -480,7 +536,7 @@ class _Launch:
         binary = self.root / "bin/raven"
         for row, expected in zip(rows, self.plan.rows, strict=True):
             try:
-                work = _validate_row(row, expected, self.plan, self.root, binary)
+                work = _validate_row(row, expected, self.plan, self.root, binary, self.output)
                 _require(scratch is None or work.parent == scratch, "rows use different scratch directories")
                 _require(work not in work_paths, "aliased row work path")
             except ObservationError as error:
@@ -488,23 +544,31 @@ class _Launch:
             scratch = work.parent
             work_paths.add(work)
         _require(_binary_identity(binary) == self.binary, "staged binary changed")
+        self._check_output()
         _require(os.listdir(self.fd) == [FILENAME] and _same_entry(self.fd, FILENAME, info) and
                  self._check_sink() == directory, "observation changed during validation")
         return Readback(document, tuple(rows))
 
 
 @contextmanager
-def open_launch(sink: Path, *, root: Path, plan: SealedPlan):
-    """Bind the empty private sink, independent plan and installed CLI before launch."""
+def open_launch(sink: Path, *, root: Path, plan: SealedPlan, build_root: Path | None = None):
+    """Bind the sink, plan, CLI and physical output before launch.
+
+    Supply the coordinator's physical RAVEN_BUILD_ROOT for the prepared E
+    layout. Omitting it requires a physical checkout-local .raven directory.
+    """
     _check_plan(plan)
     sink, root = _absolute(os.fspath(sink)), _absolute(os.fspath(root))
-    _require(not sink.is_relative_to(root) and not root.is_relative_to(sink), "sink overlaps checkout or scratch")
-    with _directory(sink) as fd:
+    linked = build_root is not None
+    output = (_explicit_output(root, _absolute(os.fspath(build_root))) if linked else root / ".raven")
+    _require(_disjoint(sink, root) and _disjoint(sink, output), "sink overlaps checkout or physical output")
+    with _bind_output(root, output, linked=linked) as check_output, _directory(sink) as fd:
         info = os.fstat(fd)
         _require(info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o700 and
                  not os.listdir(fd), "expected an empty owned 0700 sink")
         binary = _binary_identity(root / "bin/raven")
-        launch = _Launch(sink, fd, (info.st_dev, info.st_ino, info.st_uid, info.st_mode), root, plan, binary)
+        identity = (info.st_dev, info.st_ino, info.st_uid, info.st_mode)
+        launch = _Launch(sink, fd, identity, root, plan, binary, output, check_output)
         try:
             yield launch
         finally:

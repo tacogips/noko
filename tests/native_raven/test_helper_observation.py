@@ -38,6 +38,8 @@ class HelperObservationTest(unittest.TestCase):
         self.binary.parent.mkdir(parents=True)
         self.binary.write_bytes(b"synthetic installed executable\n")
         self.binary.chmod(0o755)
+        self.slot = self.root / ".raven"
+        self.slot.mkdir()
         self.sink = parent / "unique observation token"
         self.sink.mkdir(mode=0o700)
         self.path = self.sink / FILENAME
@@ -93,12 +95,12 @@ class HelperObservationTest(unittest.TestCase):
         return SealedPlan(tuple(rows), 17, "/synthetic tools/lean", "/synthetic tools/quint",
                           counts, 2_000_000)
 
-    def make_payload(self):
+    def make_payload(self, output=None):
         info = self.binary.stat()
         identity = dict(path=str(self.binary), device=info.st_dev, inode=info.st_ino, mode=info.st_mode,
                         links=info.st_nlink, length=info.st_size, mtime_ns=info.st_mtime_ns,
                         ctime_ns=info.st_ctime_ns, sha256=sha(self.binary.read_bytes()))
-        scratch = self.root / ".raven/native helpers abcdef01"
+        scratch = (self.slot if output is None else output) / "native helpers abcdef01"
         rows = []
         for index, item in enumerate(self.plan.rows):
             work = scratch / f"w.{index:08d}"
@@ -143,6 +145,14 @@ class HelperObservationTest(unittest.TestCase):
         self.path.write_bytes(data)
         self.path.chmod(0o600)
         self.addCleanup(self.path.unlink, missing_ok=True)
+
+    def prepare_linked_output(self):
+        build_root = self.root.parent / "outputs"
+        output = build_root / f"staged-checkout-{sha(os.fsencode(self.root))[:16]}"
+        output.mkdir(parents=True)
+        self.slot.rmdir()
+        self.slot.symlink_to(output, target_is_directory=True)
+        return build_root, output
 
     def test_accepts_document_and_preserves_exact_raw_bytes_and_signed_exits(self):
         document = self.document()
@@ -303,6 +313,104 @@ class HelperObservationTest(unittest.TestCase):
         with open_launch(self.sink, root=self.root, plan=replace(self.plan, max_document_bytes=64)) as launch:
             self.put(self.document())
             with self.assertRaisesRegex(ObservationError, "mode or size"):
+                launch.read()
+
+    def test_accepts_physical_rows_from_declared_linked_output(self):
+        build_root, output = self.prepare_linked_output()
+        scratch = self.slot / "native helpers abcdef01"
+        with open_launch(self.sink, root=self.root, plan=self.plan, build_root=build_root) as launch:
+            scratch.mkdir()
+            self.assertEqual(scratch.resolve().parent, output)
+            document = self.document(self.make_payload(scratch.resolve().parent))
+            self.put(document)
+            scratch.rmdir()
+            observed = launch.read()
+            self.assertEqual(observed.document, document)
+            self.assertEqual(observed.rows[0]["work"], str(output / scratch.name / "w.00000000"))
+
+    def test_refuses_unattested_aliases_and_escapes_in_rows(self):
+        build_root, output = self.prepare_linked_output()
+        paths = {
+            "logical slot alias": self.slot,
+            "simulated case alias": output.with_name(output.name.upper()),
+            "different output for same build root": build_root / "staged-checkout-0000000000000000",
+            "outside the explicit build root": self.root.parent / output.name,
+            "traversal within the explicit build root": build_root / ".." / "outputs" / output.name,
+        }
+        with open_launch(self.sink, root=self.root, plan=self.plan, build_root=build_root) as launch:
+            for name, wrong_output in paths.items():
+                with self.subTest(name=name), self.assertRaisesRegex(ObservationError, "scratch or work|canonical"):
+                    self.put(self.document(self.make_payload(wrong_output)))
+                    launch.read()
+
+    def test_refuses_wrong_link_target_before_launch(self):
+        build_root, output = self.prepare_linked_output()
+        with self.assertRaises(OSError):
+            with open_launch(self.sink, root=self.root, plan=self.plan):
+                self.fail("bound linked output without an explicit plan")
+        alias = build_root / "alias"
+        alias.symlink_to(output, target_is_directory=True)
+        wrong = build_root / "different-output"
+        wrong.mkdir()
+        for target in (alias, wrong, Path(os.path.relpath(output, self.root))):
+            with self.subTest(target=target):
+                self.slot.unlink()
+                self.slot.symlink_to(target, target_is_directory=True)
+                with self.assertRaisesRegex(ObservationError, "output symlink target differs"):
+                    with open_launch(self.sink, root=self.root, plan=self.plan, build_root=build_root):
+                        self.fail("bound a link with a different target")
+        self.slot.unlink()
+        self.slot.mkdir()
+        with self.assertRaisesRegex(ObservationError, "output symlink changed or is invalid"):
+            with open_launch(self.sink, root=self.root, plan=self.plan, build_root=build_root):
+                self.fail("bound a local slot with an explicit build root")
+
+    def test_refuses_invalid_build_root_and_sink_overlap(self):
+        build_root, output = self.prepare_linked_output()
+        nested_sink = output / "sink"
+        nested_sink.mkdir(mode=0o700)
+        for sink in (nested_sink, output, build_root):
+            with self.subTest(sink=sink), self.assertRaisesRegex(ObservationError, "physical output"):
+                with open_launch(sink, root=self.root, plan=self.plan, build_root=build_root):
+                    self.fail("bound an overlapping sink")
+        with self.assertRaisesRegex(ObservationError, "private staging"):
+            with open_launch(self.sink, root=self.root, plan=self.plan, build_root=self.root.parent.parent):
+                self.fail("bound an output plan outside private staging")
+        alias = build_root.with_name("outputs alias")
+        alias.symlink_to(build_root, target_is_directory=True)
+        with self.assertRaises(OSError):
+            with open_launch(self.sink, root=self.root, plan=self.plan, build_root=alias):
+                self.fail("bound an aliased explicit build root")
+        self.root.parent.chmod(0o755)
+        with self.assertRaisesRegex(ObservationError, "owned 0700 staging"):
+            with open_launch(self.sink, root=self.root, plan=self.plan, build_root=build_root):
+                self.fail("bound output in a nonprivate staging directory")
+
+    def test_refuses_retargeted_or_replaced_slot_during_readback(self):
+        build_root, output = self.prepare_linked_output()
+        other = build_root / "other"
+        other.mkdir()
+        document = self.document(self.make_payload(output))
+        for target in (other, output):
+            with self.subTest(target=target):
+                with open_launch(self.sink, root=self.root, plan=self.plan, build_root=build_root) as launch:
+                    self.put(document)
+                    original = self.slot.with_name(".raven original")
+                    self.slot.rename(original)
+                    self.slot.symlink_to(target, target_is_directory=True)
+                    with self.assertRaisesRegex(ObservationError, "output symlink changed"):
+                        launch.read()
+                    self.slot.unlink()
+                    original.rename(self.slot)
+                self.path.unlink()
+
+    def test_refuses_replaced_physical_output_during_readback(self):
+        build_root, output = self.prepare_linked_output()
+        with open_launch(self.sink, root=self.root, plan=self.plan, build_root=build_root) as launch:
+            self.put(self.document(self.make_payload(output)))
+            output.rename(output.with_name("original output"))
+            output.mkdir()
+            with self.assertRaisesRegex(ObservationError, "physical output directory changed"):
                 launch.read()
 
 
