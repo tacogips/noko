@@ -1943,4 +1943,845 @@ private theorem numberLiteralWitnesses :
     nWrites 1001 = none :=
   ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
+-- Read-back reference. The input to repair is the original byte stream.
+private def repairLoop : Nat → Bytes → Bytes
+  | 0, _ | _, [] => []
+  | fuel + 1, a :: rest =>
+    match canonicalHead a rest with
+    | none => replacement ++ repairLoop fuel rest
+    | some (_, k) => (a :: rest.take k) ++ repairLoop fuel (rest.drop k)
+
+private def repair (x : Bytes) : Bytes := repairLoop x.length x
+
+-- A successful head depends only on the bytes it consumed. This is used
+-- when the following bytes have been repaired, and also at a token boundary.
+private theorem canonicalHeadSuffix {a : UInt8} {rest : Bytes} {v k : Nat}
+    (head : canonicalHead a rest = some (v, k)) (suffix : Bytes) :
+    canonicalHead a (rest.take k ++ suffix) = some (v, k) := by
+  unfold canonicalHead at head ⊢
+  split at head
+  · rename_i ascii
+    cases head
+    simp [ascii]
+  · rename_i nonAscii
+    split at head
+    · rename_i two
+      cases rest with
+      | nil => cases head
+      | cons b rest =>
+        cases word : canonicalTwo a.toNat b.toNat with
+        | none => simp [word] at head
+        | some n =>
+          have eq : (n, 1) = (v, k) := by simpa [word] using head
+          have value := congrArg Prod.fst eq
+          have width := congrArg Prod.snd eq
+          subst v
+          subst k
+          simp [nonAscii, two, word]
+    · rename_i notTwo
+      split at head
+      · rename_i three
+        cases rest with
+        | nil => cases head
+        | cons b rest =>
+          cases rest with
+          | nil => cases head
+          | cons c rest =>
+            cases word : canonicalThree a.toNat b.toNat c.toNat with
+            | none => simp [word] at head
+            | some n =>
+              have eq : (n, 2) = (v, k) := by simpa [word] using head
+              have value := congrArg Prod.fst eq
+              have width := congrArg Prod.snd eq
+              subst v
+              subst k
+              simp [nonAscii, notTwo, three, word]
+      · rename_i notThree
+        cases rest with
+        | nil => cases head
+        | cons b rest =>
+          cases rest with
+          | nil => cases head
+          | cons c rest =>
+            cases rest with
+            | nil => cases head
+            | cons d rest =>
+              cases word : canonicalFour a.toNat b.toNat c.toNat d.toNat with
+              | none => simp [word] at head
+              | some n =>
+                have eq : (n, 3) = (v, k) := by simpa [word] using head
+                have value := congrArg Prod.fst eq
+                have width := congrArg Prod.snd eq
+                subst v
+                subst k
+                simp [nonAscii, notTwo, notThree, word]
+
+private theorem dropTakenPrefix (rest suffix : Bytes) (k : Nat)
+    (fits : k ≤ rest.length) : (rest.take k ++ suffix).drop k = suffix := by
+  induction k generalizing rest with
+  | zero => simp
+  | succ k ih =>
+    cases rest with
+    | nil => simp at fits
+    | cons a rest =>
+      exact ih rest (by simp only [List.length_cons] at fits; omega)
+
+private theorem canonicalPrepend {a : UInt8} {rest suffix : Bytes} {v k : Nat}
+    (head : canonicalHead a rest = some (v, k)) (tail : CanonicalUtf8 suffix) :
+    CanonicalUtf8 ((a :: rest.take k) ++ suffix) := by
+  apply CanonicalUtf8.next (canonicalHeadSuffix head suffix)
+  rwa [dropTakenPrefix rest suffix k (headInverse head).1]
+
+private theorem canonicalReplacement (suffix : Bytes) (tail : CanonicalUtf8 suffix) :
+    CanonicalUtf8 (replacement ++ suffix) :=
+  canonicalPrepend (a := 239) (rest := [191, 189]) (v := 65533) (k := 2) rfl tail
+
+private theorem repairLoopProperties (fuel : Nat) (x : Bytes) (enough : x.length ≤ fuel) :
+    CanonicalUtf8 (repairLoop fuel x) ∧ (repairLoop fuel x).length ≤ 3 * x.length := by
+  induction fuel generalizing x with
+  | zero =>
+    cases x with
+    | nil => exact ⟨.empty, by decide⟩
+    | cons a rest => simp at enough
+  | succ fuel ih =>
+    cases x with
+    | nil => exact ⟨.empty, by decide⟩
+    | cons a rest =>
+      simp only [List.length_cons] at enough
+      have restFuel : rest.length ≤ fuel := by omega
+      simp only [repairLoop]
+      cases head : canonicalHead a rest with
+      | none =>
+        obtain ⟨valid, bound⟩ := ih rest restFuel
+        refine ⟨canonicalReplacement _ valid, ?_⟩
+        simp only [List.length_append, replacement, List.length_cons, List.length_nil]
+        omega
+      | some step =>
+        obtain ⟨v, k⟩ := step
+        have fits := (headInverse head).1
+        have dropped : (rest.drop k).length = rest.length - k := by simp
+        have taken : (rest.take k).length = k := by
+          simp [Nat.min_eq_left fits]
+        obtain ⟨valid, bound⟩ := ih (rest.drop k) (by omega)
+        refine ⟨canonicalPrepend head valid, ?_⟩
+        simp only [List.length_append, List.length_cons, taken]
+        omega
+
+private theorem repairProperties (x : Bytes) :
+    CanonicalUtf8 (repair x) ∧ (repair x).length ≤ 3 * x.length :=
+  repairLoopProperties x.length x (Nat.le_refl _)
+
+private theorem repairLoopIdentity {x : Bytes} (valid : CanonicalUtf8 x) :
+    ∀ fuel, x.length ≤ fuel → repairLoop fuel x = x := by
+  induction valid with
+  | empty =>
+    intro fuel _
+    cases fuel <;> rfl
+  | @next a rest v k head _ ih =>
+    intro fuel enough
+    cases fuel with
+    | zero => simp at enough
+    | succ fuel =>
+      simp only [List.length_cons] at enough
+      have dropped : (rest.drop k).length = rest.length - k := by simp
+      rw [repairLoop, head, ih fuel (by omega)]
+      change a :: (rest.take k ++ rest.drop k) = a :: rest
+      rw [List.take_append_drop]
+
+private theorem repairIdentity {x : Bytes} (valid : CanonicalUtf8 x) : repair x = x :=
+  repairLoopIdentity valid x.length (Nat.le_refl _)
+
+private theorem repairLiteralWitnesses :
+    repair [255] = replacement ∧
+    repair [237, 160, 128] = replacement ++ replacement ++ replacement ∧
+    repair [194, 65, 240, 159] = replacement ++ [65] ++ replacement ++ replacement ∧
+    repair [239, 191, 189] = [239, 191, 189] :=
+  ⟨rfl, rfl, rfl, rfl⟩
+
+-- Consumers classify bytes and accumulate a positional value independently
+-- of the encoder's digit table and bit masks.
+private def readHexDigit (c : UInt8) : Option Nat :=
+  let n := c.toNat
+  if 48 ≤ n ∧ n ≤ 57 then some (n - 48)
+  else if 65 ≤ n ∧ n ≤ 70 then some (n - 65 + 10)
+  else if 97 ≤ n ∧ n ≤ 102 then some (n - 97 + 10)
+  else none
+
+private def readHexDigits : Nat → Nat → Bytes → Option (Nat × Bytes)
+  | 0, word, bytes => some (word, bytes)
+  | _ + 1, _, [] => none
+  | fuel + 1, word, c :: rest => do
+    let digit ← readHexDigit c
+    readHexDigits fuel (word * 16 + digit) rest
+
+private def shortEscape (c : UInt8) : Option UInt8 :=
+  match c.toNat with
+  | 34 => some 34
+  | 92 => some 92
+  | 47 => some 47
+  | 98 => some 8
+  | 102 => some 12
+  | 110 => some 10
+  | 114 => some 13
+  | 116 => some 9
+  | _ => none
+
+private def asciiRunByte (c : UInt8) : Bool :=
+  decide (32 ≤ c.toNat ∧ c.toNat < 128 ∧ c ≠ 34 ∧ c ≠ 92)
+
+-- Scalar specification of plain_run_end. The unaligned eight-byte shortcut
+-- still requires refinement against these stopping conditions.
+private def asciiRun : Bytes → Bytes × Bytes
+  | [] => ([], [])
+  | c :: rest =>
+    if asciiRunByte c then
+      let (p, z) := asciiRun rest
+      (c :: p, z)
+    else ([], c :: rest)
+
+private def runeTail (c : UInt8) (rest : Bytes) : Bytes :=
+  match decodeHead c rest with
+  | none => rest
+  | some (_, k) => rest.drop k
+
+-- A rejected digit stays current. On success the fourth digit also stays
+-- current and the plain run sees it. The scanner discards the escape verdict.
+private def skipHexForScan : Nat → Bytes → Bytes
+  | 0, bytes => bytes
+  | _ + 1, [] => []
+  | fuel + 1, c :: rest =>
+    if (readHexDigit c).isSome && decide (0 < fuel) then skipHexForScan fuel rest
+    else c :: rest
+
+private def scanEscapeTail : Bytes → Bytes
+  | [] => []
+  | c :: rest =>
+    if c == 117 then skipHexForScan 4 rest
+    else if c == 13 && rest.head? == some 10 then rest.drop 1
+    else runeTail c rest
+
+private structure QuoteCandidate where
+  suffix : Bytes
+  closed : Bool
+  escaped : Bool
+  invalid : Bool
+
+-- One iteration of the scalar loop consumes a byte, an escape's scanned
+-- prefix or a UTF-8 span. Fuel is derived from the remaining source length.
+private def scanCandidate : Nat → Bytes → Bool → Bool → QuoteCandidate
+  | 0, bytes, escaped, invalid => ⟨bytes, false, escaped, invalid⟩
+  | _, [], escaped, invalid => ⟨[], false, escaped, invalid⟩
+  | fuel + 1, c :: rest, escaped, invalid =>
+    if c == 10 then ⟨c :: rest, false, escaped, invalid⟩
+    else if c == 34 then ⟨rest, true, escaped, invalid⟩
+    else if c == 92 then scanCandidate fuel (scanEscapeTail rest) true invalid
+    else if c.toNat < 32 then scanCandidate fuel rest escaped true
+    else if decide (c.toNat < 128) || escaped then scanCandidate fuel rest escaped invalid
+    else
+      match decodeHead c rest with
+      | none => scanCandidate fuel rest escaped true
+      | some (_, k) => scanCandidate fuel (rest.drop k) escaped invalid
+
+private def tokenInterior : Bytes → Option Bytes
+  | [] => none
+  | c :: rest =>
+    if c == 34 && rest.getLast? == some 34 then some (rest.take (rest.length - 1)) else none
+
+-- check_string_literal checks the escape syntax and raw UTF-8 separately
+-- from the scan. It admits escaped CR (with optional LF) in this source.
+private def literalBodyOK : Nat → Bytes → Bool
+  | _, [] => true
+  | 0, _ => false
+  | fuel + 1, c :: rest =>
+    if c == 92 then
+      match rest with
+      | [] => false
+      | e :: tail =>
+        if e == 117 then
+          match readHexDigits 4 0 tail with
+          | none => false
+          | some (_, z) => literalBodyOK fuel z
+        else if e == 13 then
+          literalBodyOK fuel (if tail.head? == some 10 then tail.drop 1 else tail)
+        else (shortEscape e).isSome && literalBodyOK fuel tail
+    else if c == 34 || decide (c.toNat < 32) then false
+    else
+      match decodeHead c rest with
+      | none => false
+      | some (_, k) => literalBodyOK fuel (rest.drop k)
+
+private def scanSlow (source rest : Bytes) : Option (Bytes × Bytes) :=
+  let candidate := scanCandidate rest.length rest false false
+  let token := source.take (source.length - candidate.suffix.length)
+  if !candidate.closed || candidate.escaped then do
+    let body ← tokenInterior token
+    if literalBodyOK body.length body then some (token, candidate.suffix) else none
+  else if candidate.invalid then none
+  else some (token, candidate.suffix)
+
+private def scanQ (source : Bytes) : Option (Bytes × Bytes) :=
+  match source with
+  | [] => none
+  | c :: rest =>
+    if c == 34 then
+      let (plain, tail) := asciiRun rest
+      match tail with
+      | [] => scanSlow source rest
+      | e :: z =>
+        if e == 34 then some (c :: (plain ++ [e]), z)
+        else scanSlow source rest
+    else none
+
+private def highUnit (word : Nat) : Bool := decide (55296 ≤ word ∧ word < 56320)
+
+private def lowUnit (word : Nat) : Bool := decide (56320 ≤ word ∧ word < 57344)
+
+private def followingUnit : Bytes → Option (Nat × Bytes)
+  | slash :: u :: rest =>
+    if slash == 92 && u == 117 then readHexDigits 4 0 rest else none
+  | _ => none
+
+-- This is the wire walk over a String token. Whole-source UTF-8 and EOF
+-- checks sit outside this observer. Only literal backslash-u starts a unit.
+private def wireBodyOK : Nat → Bytes → Bool
+  | _, [] => true
+  | 0, _ => false
+  | fuel + 1, c :: rest =>
+    if c == 92 then
+      match rest with
+      | [] => false
+      | e :: tail =>
+        if e == 117 then
+          match readHexDigits 4 0 tail with
+          | none => false
+          | some (word, z) =>
+            if lowUnit word then false
+            else if highUnit word then
+              match followingUnit z with
+              | none => false
+              | some (low, suffix) => lowUnit low && wireBodyOK fuel suffix
+            else wireBodyOK fuel z
+        else (shortEscape e).isSome && wireBodyOK fuel tail
+    else decide (32 ≤ c.toNat) && wireBodyOK fuel rest
+
+private def wireString (token : Bytes) : Bool :=
+  match tokenInterior token with
+  | none => false
+  | some body => wireBodyOK body.length body
+
+-- unquote_plain_end copies whole canonical spans before the first escape.
+private def clonePrefix : Nat → Bytes → Bytes × Bytes
+  | 0, bytes => ([], bytes)
+  | _ + 1, [] => ([], [])
+  | fuel + 1, c :: rest =>
+    if c == 34 || c == 92 || decide (c.toNat < 32) then ([], c :: rest)
+    else
+      match decodeHead c rest with
+      | none => ([], c :: rest)
+      | some (_, k) =>
+        let (copied, suffix) := clonePrefix fuel (rest.drop k)
+        ((c :: rest.take k) ++ copied, suffix)
+
+private def joinUnits (hi lo : Nat) : Nat :=
+  65536 + 1024 * (hi - 55296) + (lo - 56320)
+
+private def coreRuneBytes (r : Nat) : Bytes :=
+  if 55296 ≤ r ∧ r < 57344 then replacement else utf8Bytes r
+
+private def readCoreUnit (word : Nat) (rest : Bytes) : Bytes × Bytes :=
+  if highUnit word then
+    match followingUnit rest with
+    | some (low, z) =>
+      if lowUnit low then (coreRuneBytes (joinUnits word low), z)
+      else (replacement, rest)
+    | none => (replacement, rest)
+  else (coreRuneBytes word, rest)
+
+-- Each step returns exactly what the copy loop writes and where it resumes.
+-- A stopped copy projects to none here. This does not model a native error.
+private def coreCopyStep : Bytes → Option (Bytes × Bytes)
+  | [] => none
+  | c :: rest =>
+    if c == 92 then
+      match rest with
+      | [] => none
+      | e :: tail =>
+        if e == 117 then do
+          let (word, z) ← readHexDigits 4 0 tail
+          some (readCoreUnit word z)
+        else if e == 39 then some ([39], tail)
+        else do
+          let b ← shortEscape e
+          some ([b], tail)
+    else if c == 34 || decide (c.toNat < 32) then none
+    else
+      match decodeHead c rest with
+      | none => some (replacement, rest)
+      | some (r, k) => some (utf8Bytes r, rest.drop k)
+
+private def coreCopy : Nat → Bytes → Option Bytes
+  | _, [] => some []
+  | 0, _ => none
+  | fuel + 1, c :: rest => do
+    let (written, suffix) ← coreCopyStep (c :: rest)
+    let tail ← coreCopy fuel suffix
+    some (written ++ tail)
+
+private def coreRead (token : Bytes) : Option Bytes := do
+  let body ← tokenInterior token
+  let (copied, suffix) := clonePrefix body.length body
+  match suffix with
+  | [] => some copied
+  | _ => (coreCopy suffix.length suffix).map (copied ++ ·)
+
+private theorem tokenLiteralWitnesses :
+    scanQ (literal "\"\\uD800\\uDC00\"") =
+      some (literal "\"\\uD800\\uDC00\"", []) ∧
+    wireString (literal "\"\\uD800\\uDC00\"") = true ∧
+    coreRead (literal "\"\\uD800\\uDC00\"") = some [240, 144, 128, 128] ∧
+    scanQ (literal "\"\\\\ud800\"") = some (literal "\"\\\\ud800\"", []) ∧
+    wireString (literal "\"\\\\ud800\"") = true ∧
+    coreRead (literal "\"\\\\ud800\"") = some (literal "\\ud800") ∧
+    scanQ (literal "\"\\u00g1\"") = none ∧
+    scanQ [34, 92, 34] = none ∧
+    scanQ [34, 65, 34, 255] = some ([34, 65, 34], [255]) ∧
+    coreRead [34, 92, 117, 48, 48, 48, 48, 239, 191, 189, 34] =
+      some [0, 239, 191, 189] :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+private theorem readHexDigitBounds {c : UInt8} {n : Nat}
+    (digit : readHexDigit c = some n) : 48 ≤ c.toNat ∧ c.toNat ≤ 102 ∧ n < 16 := by
+  unfold readHexDigit at digit
+  split at digit
+  · cases digit
+    omega
+  split at digit
+  · cases digit
+    omega
+  split at digit
+  · cases digit
+    omega
+  · cases digit
+
+private theorem readHexDigitInverse (d : Nat) (fits : d < 16) :
+    readHexDigit (hexDigit d) = some d := by
+  have index : d = 0 ∨ d = 1 ∨ d = 2 ∨ d = 3 ∨ d = 4 ∨ d = 5 ∨ d = 6 ∨ d = 7 ∨
+      d = 8 ∨ d = 9 ∨ d = 10 ∨ d = 11 ∨ d = 12 ∨ d = 13 ∨ d = 14 ∨ d = 15 := by omega
+  rcases index with h0 | h1 | h2 | h3 | h4 | h5 | h6 | h7 |
+    h8 | h9 | h10 | h11 | h12 | h13 | h14 | h15 <;> subst d <;> rfl
+
+private theorem readHexCons (fuel word : Nat) {c : UInt8} {digit : Nat}
+    (valid : readHexDigit c = some digit) (rest : Bytes) :
+    readHexDigits (fuel + 1) word (c :: rest) = readHexDigits fuel (word * 16 + digit) rest := by
+  rw [readHexDigits, valid] <;> rfl
+
+private theorem readFourDigits {a b c d : UInt8} {w x y z : Nat}
+    (da : readHexDigit a = some w) (db : readHexDigit b = some x)
+    (dc : readHexDigit c = some y) (dd : readHexDigit d = some z) (suffix : Bytes) :
+    readHexDigits 4 0 ([a, b, c, d] ++ suffix) =
+      some (4096 * w + 256 * x + 16 * y + z, suffix) := by
+  have place : (((0 * 16 + w) * 16 + x) * 16 + y) * 16 + z =
+      4096 * w + 256 * x + 16 * y + z := by omega
+  change readHexDigits 4 0 (a :: b :: c :: d :: suffix) = _
+  rw [readHexCons 3 0 da, readHexCons 2 _ db, readHexCons 1 _ dc, readHexCons 0 _ dd]
+  change some ((((0 * 16 + w) * 16 + x) * 16 + y) * 16 + z, suffix) = _
+  rw [place]
+
+private theorem readHexUnit (word : Nat) (fits : word < 65536) (suffix : Bytes) :
+    readHexDigits 4 0 ((hexUnit word).drop 2 ++ suffix) = some (word, suffix) := by
+  let w := (word / 16 / 16 / 16) % 16
+  let x := (word / 16 / 16) % 16
+  let y := (word / 16) % 16
+  let z := word % 16
+  have place : 4096 * w + 256 * x + 16 * y + z = word := by
+    dsimp [w, x, y, z]
+    omega
+  change readHexDigits 4 0 ([hexDigit w, hexDigit x, hexDigit y, hexDigit z] ++ suffix) = _
+  rw [readFourDigits (readHexDigitInverse w (Nat.mod_lt _ (by decide)))
+    (readHexDigitInverse x (Nat.mod_lt _ (by decide)))
+    (readHexDigitInverse y (Nat.mod_lt _ (by decide)))
+    (readHexDigitInverse z (Nat.mod_lt _ (by decide))) suffix, place]
+
+private theorem surrogatePayload (r : Nat) (lo : 65536 ≤ r) (hi : r < 1114112) :
+    let d := r - 65536
+    let upper := 55296 + d / 1024
+    let lower := 56320 + d % 1024
+    highUnit upper = true ∧ lowUnit lower = true ∧ joinUnits upper lower = r := by
+  dsimp [highUnit, lowUnit, joinUnits]
+  simp only [decide_eq_true_eq]
+  omega
+
+private def loneUnitToken (a b c d : UInt8) : Bytes := [34, 92, 117, a, b, c, d, 34]
+
+private theorem scanLoneUnit {a b c d : UInt8} {w x y z : Nat}
+    (da : readHexDigit a = some w) (db : readHexDigit b = some x)
+    (dc : readHexDigit c = some y) (dd : readHexDigit d = some z) :
+    scanQ (loneUnitToken a b c d) = some (loneUnitToken a b c d, []) := by
+  have bounds := readHexDigitBounds dd
+  have lf : (d == 10) = false := by
+    have diff : d ≠ 10 := by
+      intro eq
+      subst d
+      exact (by decide : ¬ 48 ≤ (10 : UInt8).toNat) bounds.1
+    exact beq_eq_false_iff_ne.mpr diff
+  have quote : (d == 34) = false := by
+    have diff : d ≠ 34 := by
+      intro eq
+      subst d
+      exact (by decide : ¬ 48 ≤ (34 : UInt8).toNat) bounds.1
+    exact beq_eq_false_iff_ne.mpr diff
+  have slash : (d == 92) = false := by
+    have diff : d ≠ 92 := by
+      intro eq
+      subst d
+      cases dd
+    exact beq_eq_false_iff_ne.mpr diff
+  have ascii : d.toNat < 128 := by omega
+  have control : ¬ d.toNat < 32 := by omega
+  have hexTail : skipHexForScan 4 [a, b, c, d, 34] = [d, 34] := by
+    simp [skipHexForScan, da, db, dc]
+  have endScan : scanCandidate 7 [92, 117, a, b, c, d, 34] false false =
+      ⟨[], true, true, false⟩ := by
+    change scanCandidate 6 (skipHexForScan 4 [a, b, c, d, 34]) true false = _
+    rw [hexTail]
+    simp [scanCandidate, lf, quote, slash, ascii, control] <;> rfl
+  have digits : readHexDigits 4 0 [a, b, c, d] =
+      some (4096 * w + 256 * x + 16 * y + z, []) := by
+    simpa using readFourDigits da db dc dd []
+  have body : literalBodyOK 6 [92, 117, a, b, c, d] = true := by
+    change (match readHexDigits 4 0 [a, b, c, d] with
+      | none => false
+      | some (_, suffix) => literalBodyOK 5 suffix) = true
+    rw [digits] <;> rfl
+  have fastStop : asciiRun [92, 117, a, b, c, d, 34] =
+      ([], [92, 117, a, b, c, d, 34]) := rfl
+  have slow : scanQ (loneUnitToken a b c d) =
+      scanSlow (loneUnitToken a b c d) [92, 117, a, b, c, d, 34] := by
+    unfold loneUnitToken scanQ
+    rw [fastStop] <;> rfl
+  rw [slow]
+  change
+    (let candidate := scanCandidate 7 [92, 117, a, b, c, d, 34] false false
+     let token := [34, 92, 117, a, b, c, d, 34].take (8 - candidate.suffix.length)
+     if !candidate.closed || candidate.escaped then do
+       let interior ← tokenInterior token
+       if literalBodyOK interior.length interior then some (token, candidate.suffix) else none
+     else if candidate.invalid then none
+     else some (token, candidate.suffix)) = _
+  rw [endScan]
+  change (if literalBodyOK 6 [92, 117, a, b, c, d] then
+    some ([34, 92, 117, a, b, c, d, 34], []) else none) = _
+  simp [body]
+
+private theorem rejectLoneUnit {a b c d : UInt8} {w x y z : Nat}
+    (da : readHexDigit a = some w) (db : readHexDigit b = some x)
+    (dc : readHexDigit c = some y) (dd : readHexDigit d = some z)
+    (lo : 55296 ≤ 4096 * w + 256 * x + 16 * y + z)
+    (hi : 4096 * w + 256 * x + 16 * y + z < 57344) :
+    scanQ (loneUnitToken a b c d) = some (loneUnitToken a b c d, []) ∧
+    wireString (loneUnitToken a b c d) = false := by
+  refine ⟨scanLoneUnit da db dc dd, ?_⟩
+  change wireBodyOK 6 [92, 117, a, b, c, d] = false
+  have digits : readHexDigits 4 0 [a, b, c, d] =
+      some (4096 * w + 256 * x + 16 * y + z, []) := by
+    simpa using readFourDigits da db dc dd []
+  change (match readHexDigits 4 0 [a, b, c, d] with
+    | none => false
+    | some (word, tail) =>
+      if lowUnit word then false
+      else if highUnit word then
+        match followingUnit tail with
+        | none => false
+        | some (low, rest) => lowUnit low && wireBodyOK 5 rest
+      else wireBodyOK 5 tail) = false
+  rw [digits]
+  by_cases low : 56320 ≤ 4096 * w + 256 * x + 16 * y + z
+  · simp [lowUnit, low, hi]
+  · simp [lowUnit, highUnit, low, lo, Nat.lt_of_not_ge low]
+
+private def usedStrings (r : Request R) : List Bytes :=
+  ([r.tail.id] ++ (if r.tail.cursor = [] then [] else [r.tail.cursor])) ++
+    (if r.tail.destination = [] then [] else [r.tail.destination])
+
+private def SoundText (u : Inputs V) : Prop :=
+  ∀ x, u.utf8Valid x = true → CanonicalUtf8 x
+
+-- Byte projection of the frozen UTF-8 validity walk. A width-one decode
+-- error refuses the text, whereas a literal replacement rune advances three.
+private def utf8ValidityWalk : Nat → Bytes → Bool
+  | _, [] => true
+  | 0, _ => false
+  | fuel + 1, c :: rest =>
+    match decodeHead c rest with
+    | none => false
+    | some (_, k) => utf8ValidityWalk fuel (rest.drop k)
+
+private def frozenUtf8Valid (x : Bytes) : Bool := utf8ValidityWalk x.length x
+
+private theorem utf8ValiditySound (fuel : Nat) (x : Bytes)
+    (valid : utf8ValidityWalk fuel x = true) : CanonicalUtf8 x := by
+  induction fuel generalizing x with
+  | zero =>
+    cases x with
+    | nil => exact .empty
+    | cons a rest => cases valid
+  | succ fuel ih =>
+    cases x with
+    | nil => exact .empty
+    | cons a rest =>
+      simp only [utf8ValidityWalk, headExact] at valid
+      cases head : canonicalHead a rest with
+      | none => simp [head] at valid
+      | some step =>
+        obtain ⟨v, k⟩ := step
+        have continues : utf8ValidityWalk fuel (rest.drop k) = true := by
+          simpa [head] using valid
+        exact .next head (ih _ continues)
+
+private theorem frozenTextSound (u : Inputs V)
+    (usesFrozenCheck : u.utf8Valid = frozenUtf8Valid) : SoundText u := by
+  intro x valid
+  rw [usesFrozenCheck] at valid
+  exact utf8ValiditySound x.length x valid
+
+private theorem asciiCanonical (x : Bytes)
+    (ascii : x.all (fun c => decide (c.toNat < 128)) = true) : CanonicalUtf8 x := by
+  induction x with
+  | nil => exact .empty
+  | cons c rest ih =>
+    simp only [List.all_cons, Bool.and_eq_true, decide_eq_true_eq] at ascii
+    have head : canonicalHead c rest = some (c.toNat, 0) := by
+      simp [canonicalHead, ascii.1]
+    exact .next head (ih ascii.2)
+
+private theorem identifierCanonical {x : Bytes} (id : identifier x = true) :
+    CanonicalUtf8 x := by
+  apply asciiCanonical
+  simp only [identifier, Bool.and_eq_true] at id
+  have all := id.2
+  clear id
+  induction x with
+  | nil => rfl
+  | cons c rest ih =>
+    simp only [List.all_cons, Bool.and_eq_true, idByte, decide_eq_true_eq] at all ⊢
+    exact ⟨by omega, ih all.2⟩
+
+private theorem textCanonical {u : Inputs V} (sound : SoundText u) {limit : Nat}
+    {x : Bytes} (ok : text u.utf8Valid limit x = true) : CanonicalUtf8 x := by
+  cases x with
+  | nil => exact .empty
+  | cons a rest =>
+    apply sound
+    change (decide ((a :: rest).length ≤ limit) && (u.utf8Valid (a :: rest) &&
+      (a :: rest).all (fun c => decide (32 ≤ c.toNat ∧ c.toNat ≠ 127)))) = true at ok
+    simp only [Bool.and_eq_true] at ok
+    exact ok.2.1
+
+private theorem savedStringsCanonical {u : Inputs V} {v : View V}
+    {s : Selection Options} {r : Request R} (saved : D (upstream u) v s r)
+    (sound : SoundText u) : ∀ x ∈ usedStrings r, CanonicalUtf8 x := by
+  obtain ⟨op, _, operation, valid, sink⟩ := savedGuard saved
+  simp only [requestValidRest, operation, decide_eq_true_eq] at valid
+  obtain ⟨_, id, _, cursor, _⟩ := valid
+  have dest : CanonicalUtf8 r.tail.destination := by
+    cases bytes : r.tail.destination with
+    | nil => exact .empty
+    | cons a rest =>
+      simp only [sinkValid, Bool.and_eq_true] at sink
+      have matchesPath : (decide ((a :: rest) = s.parsed.tail.value .sinkGrant) &&
+          safePath u.utf8Valid (a :: rest)) = true := by
+        simpa [bytes] using sink.2
+      simp only [Bool.and_eq_true] at matchesPath
+      have path := matchesPath.2
+      simp only [safePath, Bool.and_eq_true] at path
+      exact textCanonical sound path.2.1
+  intro x mem
+  unfold usedStrings at mem
+  rcases List.mem_append.mp mem with earlier | last
+  · rcases List.mem_append.mp earlier with first | middle
+    · have eq : x = r.tail.id := by simpa using first
+      rw [eq]
+      exact identifierCanonical id
+    · split at middle
+      · simp at middle
+      · have eq : x = r.tail.cursor := by simpa using middle
+        rw [eq]
+        exact textCanonical sound cursor
+  · split at last
+    · simp at last
+    · have eq : x = r.tail.destination := by simpa using last
+      rwa [eq]
+
+private theorem fixtureSoundText : SoundText fixtureInputs :=
+  fun x valid => asciiCanonical x valid
+
+private theorem malformedSavedRepair (t : Ranges) :
+    D (upstream malformedInputs) (fixtureView .tasksCursor) malformedSelection malformedRequest ∧
+    (scalar t).str malformedRequest.tail.cursor = some [34, 239, 191, 189, 34] ∧
+    repair malformedRequest.tail.cursor ≠ malformedRequest.tail.cursor :=
+  ⟨(malformedSaved t).1, (malformedSaved t).2, by decide⟩
+
+private theorem savedRepairIdentity {u : Inputs V} {v : View V}
+    {s : Selection Options} {r : Request R} (saved : D (upstream u) v s r)
+    (sound : SoundText u) : ∀ x ∈ usedStrings r, repair x = x :=
+  fun x mem => repairIdentity (savedStringsCanonical saved sound x mem)
+
+private theorem asciiRunQuoted (x z : Bytes) (plain : x.all asciiRunByte = true) :
+    asciiRun (x ++ (34 :: z)) = (x, 34 :: z) := by
+  induction x with
+  | nil => rfl
+  | cons c rest ih =>
+    simp only [List.all_cons, Bool.and_eq_true] at plain
+    rw [List.cons_append, asciiRun, if_pos plain.1, ih plain.2]
+
+private theorem scanPlainQuoted (x z : Bytes) (plain : x.all asciiRunByte = true) :
+    scanQ (34 :: (x ++ (34 :: z))) = some (34 :: (x ++ [34]), z) := by
+  unfold scanQ
+  rw [if_pos (rfl : ((34 : UInt8) == 34) = true), asciiRunQuoted x z plain] <;> rfl
+
+private theorem identifierPlain {x : Bytes} (id : identifier x = true) :
+    x.all asciiRunByte = true := by
+  simp only [identifier, Bool.and_eq_true] at id
+  have all := id.2
+  clear id
+  induction x with
+  | nil => rfl
+  | cons c rest ih =>
+    simp only [List.all_cons, Bool.and_eq_true] at all ⊢
+    refine ⟨?_, ih all.2⟩
+    have good := all.1
+    simp only [idByte, decide_eq_true_eq] at good
+    simp only [asciiRunByte, decide_eq_true_eq]
+    refine ⟨by omega, by omega, ?_, ?_⟩
+    · intro eq
+      subst c
+      have value : (34 : UInt8).toNat = 34 := rfl
+      omega
+    · intro eq
+      subst c
+      have value : (92 : UInt8).toNat = 92 := rfl
+      omega
+
+private theorem scanQuotedIdentifier (t : Ranges) (x z : Bytes) (id : identifier x = true) :
+    let q := (qWrites t x).flatten
+    scanQ (q ++ z) = some (q, z) := by
+  dsimp only
+  rw [identifierQuoted t x id]
+  change scanQ (34 :: ((x ++ [34]) ++ z)) = some (34 :: (x ++ [34]), z)
+  rw [List.append_assoc]
+  exact scanPlainQuoted x z (identifierPlain id)
+
+-- Placement witnesses for the concrete frames. These prefixes follow the
+-- framing writes, so equal contents in two fields give two distinct offsets.
+private structure StringPlacement where
+  original : Bytes
+  before : Bytes
+  suffix : Bytes
+
+private def placedString (x p z : String) : StringPlacement :=
+  ⟨literal x, literal p, literal z⟩
+
+private def fixturePlacements : Fixture → List StringPlacement
+  | .tasksAccount => [placedString "X" "{\"scope\":{\"accountId\":" "}}"]
+  | .tasksSize => [placedString "F" "{\"scope\":{\"folderId\":" "},\"page\":{\"pageSize\":1}}"]
+  | .tasksCursor =>
+    [placedString "S" "{\"scope\":{\"spaceId\":" "},\"page\":{\"nextPageToken\":\"a\\\"b\\\\c\"}}",
+     placedString "a\"b\\c" "{\"scope\":{\"spaceId\":\"S\"},\"page\":{\"nextPageToken\":" "}}"]
+  | .tasksBoth =>
+    [placedString "P" "{\"scope\":{\"projectId\":"
+        "},\"page\":{\"pageSize\":1000,\"nextPageToken\":\"next+? x\"}}",
+     placedString "next+? x" "{\"scope\":{\"projectId\":\"P\"},\"page\":{\"pageSize\":1000,\"nextPageToken\":" "}}"]
+  | .tasksGet => [placedString "T" "{\"id\":" "}"]
+  | .foldersSpace => [placedString "S" "{\"scope\":{\"spaceId\":" "}}"]
+  | .foldersGet => [placedString "F" "{\"id\":" "}"]
+  | .attachmentsTask => [placedString "T" "{\"scope\":{\"taskId\":" "}}"]
+  | .attachmentsGet => [placedString "A" "{\"id\":" "}"]
+  | .download =>
+    [placedString "A" "{\"id\":" ",\"destination\":\"/tmp/a\\\"b\\\\c\"}",
+     placedString "/tmp/a\"b\\c" "{\"id\":\"A\",\"destination\":" "}"]
+
+private def ObservedPlacement (t : Ranges) (b : Bytes) (p : StringPlacement) : Prop :=
+  let q := (qWrites t p.original).flatten
+  b = p.before ++ q ++ p.suffix ∧
+  scanQ (b.drop p.before.length) = some (q, p.suffix) ∧
+  wireString q = true ∧ coreRead q = some p.original ∧
+  (p.suffix.head? = some 44 ∨ p.suffix.head? = some 125)
+
+private def OrderedPlacements (t : Ranges) : List StringPlacement → Prop
+  | [] => True
+  | p :: rest =>
+    match rest with
+    | [] => True
+    | q :: _ =>
+      p.before.length + (qWrites t p.original).flatten.length ≤ q.before.length ∧
+        OrderedPlacements t rest
+
+private theorem fixturePlacementOrder (t : Ranges) (f : Fixture) :
+    (fixturePlacements f).map StringPlacement.original = usedStrings (fixtureRequest f) ∧
+      OrderedPlacements t (fixturePlacements f) := by
+  cases f <;> constructor
+  all_goals
+    first
+    | rfl
+    | exact True.intro
+    | exact ⟨(by decide : 23 ≤ 49), True.intro⟩
+    | exact ⟨(by decide : 25 ≤ 67), True.intro⟩
+    | exact ⟨(by decide : 9 ≤ 24), True.intro⟩
+
+private theorem observedFixturePlacements (t : Ranges) (f : Fixture) :
+    ∃ b, varImage (specifiedScalar t) (fixtureRequest f) = some b ∧
+      ∀ p ∈ fixturePlacements f, ObservedPlacement t b p := by
+  refine ⟨fixtureBytes f, ?_, ?_⟩
+  · simpa only [scalarAgrees t] using scalarFixtureImage t f
+  · intro p mem
+    cases f <;> simp only [fixturePlacements, List.mem_cons, List.not_mem_nil, or_false] at mem
+    all_goals first | subst p | rcases mem with h | h <;> subst p
+    all_goals refine ⟨rfl, rfl, rfl, rfl, ?_⟩
+    all_goals first | exact Or.inl rfl | exact Or.inr rfl
+
+private def repeatedPlacements : List StringPlacement :=
+  [placedString "P" "{\"scope\":{\"projectId\":" "},\"page\":{\"pageSize\":1000,\"nextPageToken\":\"P\"}}",
+   placedString "P" "{\"scope\":{\"projectId\":\"P\"},\"page\":{\"pageSize\":1000,\"nextPageToken\":" "}}"]
+
+private def repeatedOptions : Options :=
+  { fixtureOptions .tasksBoth with
+    value := fun k => if k = .cursor then literal "P" else (fixtureOptions .tasksBoth).value k }
+
+private def repeatedSelection : Selection Options :=
+  { fixtureSelection .tasksBoth with
+    parsed := { fixtureParsed .tasksBoth with tail := repeatedOptions } }
+
+private def repeatedInputs : Inputs Fixture :=
+  { fixtureInputs with selectRest := fun _ => some repeatedSelection.parsed }
+
+private def repeatedRequest : Request R :=
+  ⟨some .tasksList, { fixtureTail .tasksBoth with cursor := literal "P" }⟩
+
+private theorem repeatedSaved :
+    D (upstream repeatedInputs) (fixtureView .tasksBoth) repeatedSelection repeatedRequest :=
+  ⟨rfl, rfl, rfl⟩
+
+private theorem repeatedStringPlacement (t : Ranges) :
+    let b := literal "{\"scope\":{\"projectId\":\"P\"},\"page\":{\"pageSize\":1000,\"nextPageToken\":\"P\"}}"
+    varImage (specifiedScalar t) repeatedRequest = some b ∧
+    repeatedPlacements.map StringPlacement.original = usedStrings repeatedRequest ∧
+    OrderedPlacements t repeatedPlacements ∧
+    ∀ p ∈ repeatedPlacements, ObservedPlacement t b p := by
+  refine ⟨rfl, rfl, ⟨(by decide : 25 ≤ 67), True.intro⟩, ?_⟩
+  intro p mem
+  simp only [repeatedPlacements, List.mem_cons, List.not_mem_nil, or_false] at mem
+  rcases mem with h | h <;> subst p <;> exact ⟨rfl, rfl, rfl, rfl, Or.inr rfl⟩
+
+private def KeyRead (name : String) (suffix : Bytes) : Prop :=
+  let key := literal ("\"" ++ name ++ "\"")
+  scanQ (key ++ (58 :: suffix)) = some (key, 58 :: suffix) ∧
+    wireString key = true ∧ coreRead key = some (literal name)
+
+private theorem literalKeysRead (suffix : Bytes) (name : String)
+    (mem : name ∈ ["id", "destination", "scope", "accountId", "folderId", "projectId",
+      "spaceId", "taskId", "page", "pageSize", "nextPageToken"]) : KeyRead name suffix := by
+  simp only [List.mem_cons, List.not_mem_nil, or_false] at mem
+  rcases mem with h | h | h | h | h | h | h | h | h | h | h <;> subst name <;>
+    exact ⟨rfl, rfl, rfl⟩
+
 end WrikeVariables
