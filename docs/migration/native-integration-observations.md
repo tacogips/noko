@@ -2112,3 +2112,17 @@ The nine additional typed TLS cases still need registration and execution.
 The full transport gate, remaining HTTP consumers, formal checks and
 replays, release mode, browser launch refresh and final integrated suite
 remain open.
+
+## Typed TLS registration
+
+Commit `d659ef995` registered the nine existing decisions, extractions
+and TypeSafe cases after the original 24. The exact 33-case matrix
+passed with `-o:none`. Each successful stream used its configured SNI,
+Host and origin. Wrong names and unknown authorities stopped at the TLS
+handshake with no application write. Removing a case or its design entry
+failed the table check. Swapping the decisions and extractions origins
+in either direction stopped the host at the typed target check.
+
+Independent review found no P0 or P1 in this registration. The full
+provider transport gate, the other HTTP consumers and formal obligations,
+the two-mode 66-case release check and final integration stay open.
