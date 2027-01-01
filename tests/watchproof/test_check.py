@@ -66,7 +66,7 @@ class WatchPlanTests(unittest.TestCase):
                                                "80", "--n-traces", "80", "--max-steps", "24",
                                                "--seed", "12345"))
             self.assertEqual(sum(p.label.startswith(f"{stem}-never") for p in self.plan.producers), refutes)
-        self.assertEqual(ledger.DELIVERY[64], ("Clock_claim_after_run", 18))
+        self.assertEqual(ledger.DELIVERY[65], ("Clock_claim_after_run", 18))
         self.assertEqual(ledger.REFILL[31], ("Pair_aggregate_overflow_run", 16))
         self.assertEqual(ledger.REFILL[-2:], (("Refill_static_maximum_drain_run", 40),
                                              ("Refill_window_maximum_drain_run", 1024)))
