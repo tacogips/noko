@@ -823,8 +823,8 @@ theorem wireMoreRefuses (f l n : Nat) (ks : List Bytes)
     rw [tag]
     decide
   rewrite [wireMembers]
-  simp only [key, readerJoinBindSuccess, colon, if_neg colonOK, first, child,
-    comma, if_neg notClose, if_pos tag, following, tail, readerJoinBindRefuse]
+  simp only [key, readerJoinBindSuccess, colon, ite_eq_right colonOK, first, child,
+    comma, ite_eq_right notClose, ite_eq_left tag, following, tail, readerJoinBindRefuse]
 
 theorem wireObjectRefuses (f d n a : Nat) (z : Bytes) (cur : Look)
     (s : Site) (i : Nat) (room : n ≠ 200000) (depth : d ≠ 32)
@@ -835,8 +835,8 @@ theorem wireObjectRefuses (f d n a : Nat) (z : Bytes) (cur : Look)
   have opener : wireToken (tokenLook ⟨.openBrace, [123], a⟩ z) =
       .success (tokenLook ⟨.openBrace, [123], a⟩ z) := rfl
   rewrite [wireValue, opener, readerJoinBindSuccess]
-  simp only [if_neg room, tokenLook, Tok.stop, List.length_cons, List.length_nil,
-    if_neg depth, first, readerJoinBindSuccess, if_neg nonempty, body]
+  simp only [ite_eq_right room, tokenLook, Tok.stop, List.length_cons, List.length_nil,
+    ite_eq_right depth, first, readerJoinBindSuccess, ite_eq_right nonempty, body]
 
 theorem coreMemberInsertRefuses (f l : Nat) (es : List (Bytes × J))
     (ac : Bool) (cur col x sep : Look) (k : Bytes) (v : J) (p : P)
@@ -852,8 +852,8 @@ theorem coreMemberInsertRefuses (f l : Nat) (es : List (Bytes × J))
   have stringKey : ¬ cur.token.kind ≠ .str := fun wrong => wrong str
   have colonOK : ¬ col.token.kind ≠ .colon := fun wrong => wrong kind
   rewrite [coreMembers]
-  simp only [if_neg notClose, if_neg stringKey, colon, readerJoinBindSuccess,
-    key, first, if_neg colonOK, child, bad, readerJoinBindRefuse]
+  simp only [ite_eq_right notClose, ite_eq_right stringKey, colon, readerJoinBindSuccess,
+    key, first, ite_eq_right colonOK, child, bad, readerJoinBindRefuse]
 
 theorem coreMoreRefuses (f l : Nat) (es : List (Bytes × J))
     (ac : Bool) (cur col x sep y : Look) (k : Bytes) (v : J)
@@ -872,8 +872,8 @@ theorem coreMoreRefuses (f l : Nat) (es : List (Bytes × J))
   have stringKey : ¬ cur.token.kind ≠ .str := fun wrong => wrong str
   have colonOK : ¬ col.token.kind ≠ .colon := fun wrong => wrong kind
   rewrite [coreMembers]
-  simp only [if_neg notClose, if_neg stringKey, colon, readerJoinBindSuccess,
-    key, first, if_neg colonOK, child, insert, if_pos tag, following, tail,
+  simp only [ite_eq_right notClose, ite_eq_right stringKey, colon, readerJoinBindSuccess,
+    key, first, ite_eq_right colonOK, child, insert, ite_eq_left tag, following, tail,
     readerJoinBindRefuse]
 
 theorem coreObjectRefuses (f d a : Nat) (z : Bytes) (cur : Look)
@@ -884,7 +884,7 @@ theorem coreObjectRefuses (f d a : Nat) (z : Bytes) (cur : Look)
   have within : ¬ d + 1 > 128 := by omega
   rewrite [coreValue]
   simp only [tokenLook, Tok.stop, List.length_cons, List.length_nil, first,
-    readerJoinBindSuccess, if_neg within, body, readerJoinBindRefuse]
+    readerJoinBindSuccess, ite_eq_right within, body, readerJoinBindRefuse]
 
 -- The prefix uses the same witnesses as the accepted occurrence and
 -- decimal theorems. Both passes obtain the opening brace at byte zero.
