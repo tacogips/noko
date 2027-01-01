@@ -1459,3 +1459,29 @@ invalid case from the existing fixture and requires a nonempty negative
 set. All 17 Docs fixtures and the mode check passed on the tree shared
 by `3878221d0` and `b44300bfa`. Local logs include `isw114`, `icfd114`,
 `safetyi111`, `modesi111`, `fmfix114` and `icm115`.
+
+## Docs execution and two public session boundaries
+
+At `a2e7add7c`, the Docs write task passed with the prepared CLI and
+storage binaries. The axiom audit counted 90 declarations and 31 theorems.
+All 360 computed rows matched Odin. The two stored Lean results have keys
+`f5239d35ba2448ed591c1f7b4612350c15a97554f9b2df54405f260c074916a0`
+(proof) and
+`dbee731f602e865336039330478d00586004ca8e984b5cfde8e4fbca9a486c55`
+(vector evaluation). Their indexes retain the full streams and input
+digests. The read-specific checks reused the identical package boundary
+and 28 Docs and two registry test results after comparing both task
+bodies. The read driver, CLI cases and six mutation controls passed.
+The write task detected its seven mutants. Local logs are `cgwrite116`,
+`cgr118` and `lr119`. This covers offline and loopback behavior.
+
+The two additions at `c6f23b15f` test the exact 1,000-entry rollup and
+the overflow at 1,001, plus confirmed reads from the same stored chain
+with limits two and three. The seven public session cases passed on
+one binary. The runhost binary included the changed public session test
+source, so its earlier singleton result could not cover the composition.
+All four selected runhost cases passed on the composed source. The source
+inventories matched, the safety scan found no issues in 4,045 files and
+the mode checks passed. See `dp118`, `dt118`, `dt119`, `dj119b`, `sdj118`
+and `vc119`. These observations leave D55 open for the provider pin,
+mounted results, CLI comparisons and the unchanged aggregate gates.
