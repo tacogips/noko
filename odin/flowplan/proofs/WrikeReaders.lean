@@ -849,8 +849,10 @@ theorem parseFinishFromWalks (b : Bytes) (limit : Nat) (first : Look)
   have endOfCore : coreAtEnd b (tokenLook ⟨.eof, [], b.length⟩ [] (some .eof)) = true := by
     change (decide (K.eof = K.eof) && (b.drop b.length).all (· == 0)) = true
     rw [suffix]
+    rfl
   have pc : parseCore b = .success (.obj entries, core, ⟨.eof, [], b.length⟩) := by
     simp [parseCore, readerJoinBindSuccess, start, begin, parsed, endOfCore]
+    rfl
   exact ⟨pf, pc, by simp [wireObject, readerJoinBindSuccess, pf, pc]⟩
 
 end WrikeVariables
