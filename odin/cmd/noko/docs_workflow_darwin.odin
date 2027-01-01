@@ -49,38 +49,61 @@ docs_fixture_cut :: proc(point: string) {
 	}
 }
 
-@(private)
-Docs_Fixture_Peer :: struct {
-	roots: cert_store.Store,
-	grants: [2]tr.Test_Grant,
-	setup: tr.Test_Setup,
-	open: bool,
+when DOCS_FIXTURE {
+	@(private)
+	Docs_Fixture_Peer :: struct {
+		roots: cert_store.Store,
+		open: bool,
+		route: tr.Dedicated_Peer(2),
+	}
+} else {
+	@(private)
+	Docs_Fixture_Peer :: struct {
+		roots: cert_store.Store,
+		open: bool,
+	}
 }
 
 @(private)
-docs_fixture_peer :: proc(peer: ^Docs_Fixture_Peer, home: string) -> (^tr.Test_Setup, bool) {
-	if DOCS_FIXTURE {
-		if !docs_fixture_home(home) || docs_now(nil) == 0 {return nil, false}
+docs_fixture_peer_destroy :: proc(peer: ^Docs_Fixture_Peer) {
+	if peer.open {
+		cert_store.destroy(&peer.roots)
+		peer^ = {}
+	}
+}
+
+@(private)
+docs_fixture_peer :: proc(peer: ^Docs_Fixture_Peer, home: string) -> bool {
+	if peer == nil || !mem.check_zero_ptr(peer, size_of(peer^)) {return false}
+	when DOCS_FIXTURE {
+		if !docs_fixture_home(home) || docs_now(nil) == 0 {return false}
 		token_port, token_ok := strconv.parse_u64(string(posix.getenv("NOKO_DOCS_FIXTURE_OAUTH_PORT")))
 		docs_port, docs_ok := strconv.parse_u64(string(posix.getenv("NOKO_DOCS_FIXTURE_API_PORT")))
 		if !token_ok || !docs_ok || token_port == 0 || docs_port == 0 ||
-		   token_port > u64(max(u16)) || docs_port > u64(max(u16)) {return nil, false}
+		   token_port > u64(max(u16)) || docs_port > u64(max(u16)) {return false}
 		cert_store.init(&peer.roots)
 		peer.open = true
 		ca := string(posix.getenv("NOKO_DOCS_FIXTURE_CA"))
-		if !resend_fixture_ca(&peer.roots, ca, home) {return nil, false}
-		peer.grants = {{DOCS_OAUTH_HOST, {127, 0, 0, 1}, u16(token_port), false},
-		               {spec.DOCS_HOST, {127, 0, 0, 1}, u16(docs_port), false}}
-		peer.setup = {
-			grants = peer.grants[:], roots = &peer.roots,
-			resolve = proc(_: rawptr, _: string, out: []tr.Address) -> int {
-				out[0] = tr.ipv4(127, 0, 0, 1)
-				return 1
-			},
+		if !resend_fixture_ca(&peer.roots, ca, home) ||
+		   !tr.dedicated_pair(&peer.route, {DOCS_OAUTH_HOST, spec.DOCS_HOST},
+		                      {u16(token_port), u16(docs_port)}, &peer.roots) {
+			docs_fixture_peer_destroy(peer)
+			return false
 		}
-		return &peer.setup, true
+		return true
 	} else {
-		return nil, true
+		return true
+	}
+}
+
+@(private)
+docs_client_open :: proc(peer: ^Docs_Fixture_Peer, client: ^tr.Client,
+                         hosts: []string, allocator: mem.Allocator) -> tr.Code {
+	when DOCS_FIXTURE {
+		if peer == nil || !peer.open {return .Invalid_Request}
+		return tr.dedicated_open(&peer.route, client, hosts, allocator)
+	} else {
+		return tr.client_open(client, {hosts = hosts}, allocator)
 	}
 }
 
@@ -295,16 +318,17 @@ docs_run_open :: proc(initial: Docs_Work, view: fp.Docs_View, grant: rh.Docs_Gra
 	if docs_slot_digest(subject, commitment) != work.dispatch.service_binding || !docs_work_live(work) {
 		return 0, .Refused
 	}
+	// lifetime: the stationary peer and its roots outlive both clients,
+	// including cancellation and worker join within synchronous requests.
 	peer: Docs_Fixture_Peer
-	defer if peer.open {cert_store.destroy(&peer.roots)}
-	routing, fixture_ok := docs_fixture_peer(&peer, work.home)
-	if !fixture_ok {return 0, .Refused}
+	defer docs_fixture_peer_destroy(&peer)
+	if !docs_fixture_peer(&peer, work.home) {return 0, .Refused}
 	oauth_hosts := [1]string{DOCS_OAUTH_HOST}
 	api_hosts := [1]string{spec.DOCS_HOST}
 	oauth_client, api_client: tr.Client
-	if tr.client_open(&oauth_client, {hosts = oauth_hosts[:], test = routing}) != .None {return 0, .Failed}
+	if docs_client_open(&peer, &oauth_client, oauth_hosts[:], context.allocator) != .None {return 0, .Failed}
 	defer tr.client_close(&oauth_client)
-	if tr.client_open(&api_client, {hosts = api_hosts[:], test = routing}) != .None {return 0, .Failed}
+	if docs_client_open(&peer, &api_client, api_hosts[:], context.allocator) != .None {return 0, .Failed}
 	defer tr.client_close(&api_client)
 	// lifetime: work, OAuth environment, clients and reviews outlive all
 	// synchronous hooks and are released only after execute_saved returns.
