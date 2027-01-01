@@ -2,38 +2,41 @@
 
 ## Decision
 
-Prepend exactly the bytes `#+test\n` to each of the 37 files below. There is
-no Odin exception. This is sufficient for the source selection change.
-**It cannot by itself preserve a passing browser launch gate.** That gate
-pins the old production graph. Keep integration open for independent review
-of that dependency change and the existing discrepancies below.
+The scope is exactly the 48 paths in `.riela/incoming/ivtags93p.log` at
+`b3a41081556cb72e0e0ce1b00e2d5e1e68c36df1`. Both supplied parent checks
+failed (exit 1 each, statuses supplied by the coordinator). The strict
+dependency query in `.riela/incoming/ivdeps92a.log` reports 37 CLI test
+suffixes in the order of `.riela/incoming/ivtestpaths92.txt`. Its
+`--forbid-tests-under odin` is additional to the voice root requirement.
+The mandatory `scripts/check-test-tags.py` check in `verify:packages`
+also covers files importing `core:testing`. Its supplemental log adds
+nine suffixes outside the CLI graph and two nonsuffix files. Neither
+failure is candidate evidence. The reported compiler was
+`dev-2026-12-nightly:709b1cf`.
 
-At `b3a41081556cb72e0e0ce1b00e2d5e1e68c36df1` the 37 diagnostics at the
-end of `.riela/incoming/ivdeps92a.log` match
-`.riela/incoming/ivtestpaths92.txt` in order. The reported compiler was
-`dev-2026-12-nightly:709b1cf`. The log prints the root require line and
-the diagnostics, without a final process status. Treat it as supplied
-source-selection evidence only. The additional `--forbid-tests-under odin`
-probe is distinct from `tests/voice/check.py`'s root `--require odin/voice`.
-No voice change, new task, validation change or repository-wide cleanup.
+Prepend exactly `#+test\n` to 47 files. **Hold the reply fixture for
+the declaration split below.** A prefix alone there would remove a
+worker dependency. The global gate stays open until that case is resolved.
+No other source, voice, task, validation or manifest edits are authorized.
 
-For each path, target and existing define set, candidate selection must
-equal old selection AND test build mode. All other selection rules stay
-fixed. The suffix alone did not exclude these files from a production
+For each pure test file, target and existing define set, candidate
+selection must equal old selection AND test build mode. All other
+selection rules stay fixed, including the worker's cuts-enabled transport.
+The suffix alone did not exclude these files from a production
 compile. Presence in a compiler report does not establish execution or
 linked code size. Follow `4dd6eede8` (deliverylocal metadata). Place the
 new directive first, before any `#+build darwin`, comment or package.
-Leave every subsequent byte, filename, mode and directory unchanged.
+For the 47 pure files leave every subsequent byte, filename, mode and directory unchanged.
 
 ## Edit partitions and declaration inventory
 
-Each row belongs to one independent edit partition. Paths are relative to
-`odin/`. Append `_test.odin` to each stem, including stems ending in
-`_darwin`. A star marks an existing explicit `#+build darwin` and is
-not part of the stem. Keep all 10 explicit constraints, the other 20
-Darwin suffixes and the seven unsuffixed stems exactly as found. Do not
-infer a new platform constraint from the inspection host. Counts cover
-only these files on Darwin, before any runner filter.
+Paths are relative to `odin/`. Append `_test.odin` to each stem except
+the two complete filenames shown with `.odin`. A star marks an existing
+explicit `#+build darwin` and is not part of the name. Preserve all 15
+explicit constraints and every filename suffix. Infer no platform
+constraint from the inspection host. Counts are Darwin declarations
+before runner filters. A–E are the original 37 paths. F–H add ten
+outside the CLI root. I is the remaining CLI source.
 
 | Partition | Directory | Odin package | Stems | Test declarations |
 |---|---|---|---|---:|
@@ -50,24 +53,93 @@ only these files on Darwin, before any runner filter.
 | E | desktopjobs | desktopjobs | admission_darwin★, generation_darwin★, managed_darwin★ | 26 |
 | E | runhost | runhost | desktop_preflight_darwin★, resend_darwin, x_contract_darwin | 8 |
 | E | workerhost | workerhost | desktop_job_darwin★ | 4 |
+| F | appscreens/flows | flows_screen | desktop_inputs★ | 2 |
+| F | connectors/x/reader_probe | reader_probe | fixture_darwin | 1 |
+| G | cmd/noko/subscriptionargs/consumer | subscriptionargs_consumer | args | 2 |
+| G | quotaquery/consumer | quotaquery_consumer | fence_darwin, fixture_darwin, process_darwin, query_darwin | 10 |
+| H | quotaquery/local/consumer | quota_local_consumer | authority_darwin★, fixtures_darwin.odin★, query_darwin★ | 10 |
+| I | cmd/noko | main | events_reply_fixture_darwin.odin★ | 1 conditional |
 
-Keep each package together. Edits can proceed independently. Combine them
-before measuring the CLI graph or reviewing any manifest delta. Never
-merge evidence from different partial trees.
+Keep packages together, including A and I for CLI acceptance. Compare one
+combined candidate with one parent. Never merge partial-tree evidence.
 
 ## API and fixture ownership
 
-No new typed API. Preserve all 163 `@(test)` declarations of type
-`proc(t: ^testing.T)`, their names, visibility and order, including the
-seven indented declarations gated by `#config(NOKO_X_EXECUTION_TLS_TEST, false)`.
-The default inventory here is 156. No production caller was found for a
-declaration supplied by these files. The relay and collect package variables
-are fixture data. Google Marketing's `prepare_acl_libc` foreign block serves
-the ACL tests. No production initializer or dispatch hook needs extraction.
+Preserve the names, visibility, order and signatures of all 189
+`@(test)` declarations (`proc(t: ^testing.T)`). The original 156 default
+plus 25 additional default cases give 181. Seven more require
+`NOKO_X_EXECUTION_TLS_TEST` and one requires `EES_REPLY_TEST_CUTS`, both
+default false. These totals describe the listed files only. They are
+neither a single runner selection nor a reason to combine defines.
+
+### Mixed reply source (I)
+
+`events_reply_worker_darwin.odin` owns the config and `ees_reply_test_cut`.
+With cuts off, `ees_reply_send_once` passes nil to `ees_reply_exchange`.
+With cuts on, even an ordinary build references `Ees_Reply_Test_Transport`,
+`ees_reply_test_transport_open` and `ees_reply_test_transport_close` from
+I. Preserve that branch independently of test mode. Do not tag the
+worker, change the config, force test mode or silently fall back to nil.
+
+Separate review is needed to move exactly those three declarations
+unchanged under the same Darwin and cuts guards into a non-test sibling
+in main, specifically `events_reply_worker_darwin.odin`, with only
+the required cert_store, os and strconv imports added. That worker
+is outside the 48. Keep those imports used for vet with cuts off
+without executing any fixture code. Keep its existing path so staged
+worker copies carry their dependencies.
+Then tag I, keeping its import-use helper, reader state and callbacks,
+and `main.events_reply_process_fixture` with their original conditions.
+Keep vet clean for both settings. No duplication, exported API addition
+or other extraction. Preserve the port range 1–65535, private CA, single
+loopback grant, resolver, credential checks, client-before-store cleanup
+and synchronous lifetime of setup, roots and grants.
+
+Compare ordinary and test builds with cuts off and on separately.
+Only the cuts-enabled test selection adds the named process fixture.
+Preserve private HOME, TLS peer, stdin channel, limit one, serve and
+preview (0), refused and preview-refused (1), and exit 86 at witnessed,
+admitted, activated, fenced, response and projected with existing recovery
+observations. Empty mode returns immediately and proves no journey.
+The process harness is not present in this checkout subset. Its staged
+file list and define use remain unconfirmed. Any staging that copies
+worker sources must retain the guarded declarations when required.
+A missing source or a script needing a test-only symbol in ordinary
+mode leaves that gate open for separate review.
+
+### Other consumers
+
+The relay and collect variables are fixture data. Google Marketing's
+`prepare_acl_libc` foreign block serves ACL tests. No production use of
+the remaining test declarations was identified in the inspected sources.
 Keep package APIs, allocator and descriptor ownership, borrowed argument
 lifetimes, callback contexts, worker joins and cleanup unchanged. Existing
 harnesses own their private roots, children and synthetic peers.
 
+* In G the helper-only `fixture_darwin_test.odin` supplies the clock,
+  synthetic executables, bindings, polls, fences and reaping checks to
+  fence/process/query (5/2/3). Keep the executable-relative private
+  directory and leave `asan_darwin.odin` untouched. H's nonsuffix
+  `fixtures_darwin.odin` imports testing but declares no tests. Its
+  private Fixture, bridge, file, pipe, frame, expiry, marker and cleanup
+  helpers serve authority and query (5 each). Tag it with both callers.
+  Neither helper belongs to the production quota packages. Preserve
+  allocator failures, exhaustion, cancellation, join, descriptor,
+  deadline, output and authority controls.
+* Keep `tests/native_completion/services.sh` and `services/odin-tests.txt`
+  exact selections (10, 10, 2, 4 main subscription, 4 webcli and all
+  remaining rows), ordinary plan controls and test-mode builds. Separate
+  ordinary `tests/quotaquery/consumer` and `tests/quotaquery/service_fixture`
+  supply discovery and the immutable CLI/serve catalog. They are distinct
+  from G/H. Their bodies are absent here, so staged dependencies remain
+  open for confirmation. Do not add dummy sources to test-only consumers.
+* F retains both editor tests including exact order, empty values, bad
+  encodings, maxima, successor refusals and truncation. Preserve
+  `verify:app-workflows` first-run counts (flows 33, canvas 10), driver,
+  app and mutants. Report any parent count conflict separately. Keep
+  `social/x.sh`'s one `reader_probe.reader_probe_installs_and_binds_reader_policy`
+  test and separate ordinary reader driver and peer. The test calls
+  `fixture_env` and `setup` in main. Both stay there for the driver.
 * Calendar, Sheets and the already tagged Drive test call Gmail's
   `gmail_draft_fixture_main :: proc(args: []string, adapter: rh.Native_Adapter) -> int`.
   Keep the whole main test package. `tests/native_completion/productivity.sh`
@@ -92,14 +164,21 @@ harnesses own their private roots, children and synthetic peers.
   `DESKTOP_ADMISSION_FIXTURE` build. Deskproof private and transport
   staging exclude test suffixes and supply their own entries.
   `tests/native_completion/services/export.py:platform_file` already
-  excludes trailing test stems. Keep snapshot validation. Preserve
+  excludes trailing test stems but follows Darwin nonsuffix sources
+  without interpreting `#+test`. It can still copy I and follow its
+  imports. Preserve snapshot validation and separately review any changed
+  digest. Staged bytes and compiler selection are different evidence. Preserve
   `tests/runhost_native.py`'s ordinary roster minus specialized names,
   flush policy and separate driver cases. Do not enable all defines
   together or strip tags in staged copies.
 
 ## Acceptance hazards
 
-* **Production graph pin.** The tracked path search found all 37 in
+The browser, Inbox and productivity staging sources referenced below
+are not all present in this checkout subset. Retain the prior design's
+findings as review inputs. Do not infer compatibility from missing files.
+
+* **Production graph pin.** The prior inventory found A–E in
   `tests/browser_account/launch.json` under both Darwin amd64 and arm64
   `odin/cmd/noko` graphs (`test: false`) and in `odinEdges`. These are
   selection and import records. No individual raw SHA-256 pin for the
@@ -108,10 +187,17 @@ harnesses own their private roots, children and synthetic peers.
   `odin_graph` results in `check_graphs`, then checks the actual compiler
   closure. Its test graphs select tagged imports too. The old production
   expectation must disagree after insertion even if other drift exists.
+  Include I in both Darwin production comparisons (38 expected removals
+  among the 48). Confirm its parent membership from the full graph,
+  since suffix diagnostics cannot establish it. Account separately for
+  the changed worker import edges if reviewed, including test graphs. F–H are not
+  CLI removals. The parent lists quotaquery, quotaquery/local and
+  subscriptionargs, not their consumer subdirectories. Retain those
+  production packages and the worker's chat, transport and events paths.
   Separately review both graph deltas under `browser-launch-gate.md`
   against the same parent and candidate. Account for any imports reachable
   only through tests, retain edges still used by any graph and preserve
-  all test graphs, witness rows and controls. An authorized manifest
+  all test selections, witness rows and controls. An authorized manifest
   revision and matching digest pin require separate scope. No automatic
   refresh, bypass or gate edit here.
 * **Existing counts.** `verify:help-guides` counts eight unfiltered
@@ -125,38 +211,44 @@ harnesses own their private roots, children and synthetic peers.
   help cases, registry count, seeded guide controls and Docs mutants.
   Report any count conflict separately for owner resolution. Never hide
   tests to fit the old totals or change a count here.
-* **Global scan.** `verify:packages` already calls
-  `scripts/check-test-tags.py`. Nine other untagged suffix files remain
-  outside this list in appscreens/flows, cmd/noko/subscriptionargs/consumer,
-  connectors/x/reader_probe and the two quotaquery consumer directories.
-  The strict CLI result cannot certify that scan. Keep unrelated failures
-  visible, including prerequisites that prevent a downstream task running.
+* **Global scan.** Require zero findings from the unchanged tag checker
+  including its controls for plain and target suffixes, aliased testing
+  import, late tag, valid pre-package tag and plain source. A clean
+  strict root query cannot substitute for it. Retain prerequisite failures.
 
 ## Minimum evidence for the coordinator
 
 1. Compare the exact candidate to the parent inventory. Require precisely
-   those 37 Odin additions and byte equality after removing one initial
-   directive. Freeze ordered file and package-qualified test names from
+   the 47 prefix-only changes with byte equality after removing the first
+   directive. Reconcile I only against a separately reviewed split and
+   verify identical declaration bodies and guards. No other delta.
+   Freeze ordered file and package-qualified test names from
    the parent, including unaffected siblings and conditional branches.
    Use the same pinned compiler, target, prepared libraries, collections,
    attributes, defines and private fixture layout on both sides.
-2. Use `odin check PKG -o:none -vet -vet-nil-deref -vet-uninitialized -vet-atomic-access`
+2. Use `odin check PKG -vet -vet-nil-deref -vet-uninitialized -vet-atomic-access`
    with existing package flags and `-no-entry-point` for libraries.
-   For production use the existing helper
+   The pinned compiler rejects optimization flags on `odin check`.
+   Omit them there. Use `-o:none` for ordinary builds and tests, retaining
+   the existing release-only mode. Check test-only packages through
+   their test builds. For production use the existing helper
    `python -B .agents/skills/odin-package-design/scripts/deps.py odin/cmd/noko --require odin/voice --forbid-tests-under odin`.
    Preserve the separate runhost requirement and Raven exclusion in
    `verify:packages`. Retain the source report via the equivalent
    `odin build odin/cmd/noko -o:none -build-mode:obj -no-entry-point -out:OBJ -export-dependencies:json -export-dependencies-file:REPORT`
    if needed since the helper uses temporary output. Check a nonempty
-   checkout-rooted closure, all 37 absent, zero local test suffixes and
+   checkout-rooted closure, all 48 absent, zero local test suffixes and
    every other loss explained by a removed test edge. Preserve the real
-   linked CLI and offline dispatch checks.
+   linked CLI and offline dispatch checks. Compare flows and noko-app
+   without desktop_inputs and the ordinary X probe without its fixture.
+   Retain all required imports in each graph.
 3. Reuse one test build per package and flag set. Use
    `odin build PKG -build-mode:test -o:none -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_LOG_STATE_CHANGES=true -out:BIN -export-dependencies:json -export-dependencies-file:REPORT`
    with the corresponding suite flags. Compare normalized selected source
-   paths to the parent for that target, including exact membership of
-   each row in its owning package and the 37 in the Darwin CLI test
-   closure. Check both X configurations. Compare the full applicable
+   paths to the parent for that target, accounting only for the reviewed
+   split. Require each row in its owning test package and A–E plus I
+   in the Darwin CLI test closure. Check both X configurations and
+   the separate reply configurations. Compare the full applicable
    package rosters and exact qualified terminal successes per selection
    using `tests/native_tests.py BIN COUNT CSV` or the existing fixture
    verdict. Reject unknown, substituted, duplicate, missing or failed
