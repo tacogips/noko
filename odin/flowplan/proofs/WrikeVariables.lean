@@ -1973,11 +1973,13 @@ private theorem canonicalHeadSuffix {a : UInt8} {rest : Bytes} {v k : Nat}
         | none => simp [word] at head
         | some n =>
           have eq : (n, 1) = (v, k) := by simpa [word] using head
-          have value := congrArg Prod.fst eq
-          have width := congrArg Prod.snd eq
+          have value : n = v := congrArg Prod.fst eq
+          have width : 1 = k := congrArg Prod.snd eq
           subst v
           subst k
-          simp [nonAscii, two, word]
+          simp only [ite_eq_right nonAscii, ite_eq_left two]
+          change Option.map (fun m => (m, 1)) (canonicalTwo a.toNat b.toNat) = some (n, 1)
+          rw [word] <;> rfl
     · rename_i notTwo
       split at head
       · rename_i three
@@ -1991,11 +1993,14 @@ private theorem canonicalHeadSuffix {a : UInt8} {rest : Bytes} {v k : Nat}
             | none => simp [word] at head
             | some n =>
               have eq : (n, 2) = (v, k) := by simpa [word] using head
-              have value := congrArg Prod.fst eq
-              have width := congrArg Prod.snd eq
+              have value : n = v := congrArg Prod.fst eq
+              have width : 2 = k := congrArg Prod.snd eq
               subst v
               subst k
-              simp [nonAscii, notTwo, three, word]
+              simp only [ite_eq_right nonAscii, ite_eq_right notTwo, ite_eq_left three]
+              change Option.map (fun m => (m, 2)) (canonicalThree a.toNat b.toNat c.toNat) =
+                some (n, 2)
+              rw [word] <;> rfl
       · rename_i notThree
         cases rest with
         | nil => cases head
@@ -2010,11 +2015,14 @@ private theorem canonicalHeadSuffix {a : UInt8} {rest : Bytes} {v k : Nat}
               | none => simp [word] at head
               | some n =>
                 have eq : (n, 3) = (v, k) := by simpa [word] using head
-                have value := congrArg Prod.fst eq
-                have width := congrArg Prod.snd eq
+                have value : n = v := congrArg Prod.fst eq
+                have width : 3 = k := congrArg Prod.snd eq
                 subst v
                 subst k
-                simp [nonAscii, notTwo, notThree, word]
+                simp only [ite_eq_right nonAscii, ite_eq_right notTwo, ite_eq_right notThree]
+                change Option.map (fun m => (m, 3)) (canonicalFour a.toNat b.toNat c.toNat d.toNat) =
+                  some (n, 3)
+                rw [word] <;> rfl
 
 private theorem dropTakenPrefix (rest suffix : Bytes) (k : Nat)
     (fits : k ≤ rest.length) : (rest.take k ++ suffix).drop k = suffix := by
@@ -2045,7 +2053,7 @@ private theorem repairLoopProperties (fuel : Nat) (x : Bytes) (enough : x.length
     | cons a rest => simp at enough
   | succ fuel ih =>
     cases x with
-    | nil => exact ⟨.empty, by decide⟩
+    | nil => exact ⟨.empty, Nat.le_refl 0⟩
     | cons a rest =>
       simp only [List.length_cons] at enough
       have restFuel : rest.length ≤ fuel := by omega
@@ -2084,9 +2092,9 @@ private theorem repairLoopIdentity {x : Bytes} (valid : CanonicalUtf8 x) :
     | succ fuel =>
       simp only [List.length_cons] at enough
       have dropped : (rest.drop k).length = rest.length - k := by simp
-      rw [repairLoop, head, ih fuel (by omega)]
-      change a :: (rest.take k ++ rest.drop k) = a :: rest
-      rw [List.take_append_drop]
+      rw [repairLoop, head]
+      change a :: (rest.take k ++ repairLoop fuel (rest.drop k)) = a :: rest
+      rw [ih fuel (by omega), List.take_append_drop]
 
 private theorem repairIdentity {x : Bytes} (valid : CanonicalUtf8 x) : repair x = x :=
   repairLoopIdentity valid x.length (Nat.le_refl _)
@@ -2352,6 +2360,7 @@ private theorem tokenLiteralWitnesses :
 private theorem readHexDigitBounds {c : UInt8} {n : Nat}
     (digit : readHexDigit c = some n) : 48 ≤ c.toNat ∧ c.toNat ≤ 102 ∧ n < 16 := by
   unfold readHexDigit at digit
+  dsimp only at digit
   split at digit
   · cases digit
     omega
@@ -2453,12 +2462,8 @@ private theorem scanLoneUnit {a b c d : UInt8} {w x y z : Nat}
       | none => false
       | some (_, suffix) => literalBodyOK 5 suffix) = true
     rw [digits] <;> rfl
-  have fastStop : asciiRun [92, 117, a, b, c, d, 34] =
-      ([], [92, 117, a, b, c, d, 34]) := rfl
   have slow : scanQ (loneUnitToken a b c d) =
-      scanSlow (loneUnitToken a b c d) [92, 117, a, b, c, d, 34] := by
-    unfold loneUnitToken scanQ
-    rw [fastStop] <;> rfl
+      scanSlow (loneUnitToken a b c d) [92, 117, a, b, c, d, 34] := rfl
   rw [slow]
   change
     (let candidate := scanCandidate 7 [92, 117, a, b, c, d, 34] false false
@@ -2471,7 +2476,7 @@ private theorem scanLoneUnit {a b c d : UInt8} {w x y z : Nat}
   rw [endScan]
   change (if literalBodyOK 6 [92, 117, a, b, c, d] then
     some ([34, 92, 117, a, b, c, d, 34], []) else none) = _
-  simp [body]
+  rw [body] <;> rfl
 
 private theorem rejectLoneUnit {a b c d : UInt8} {w x y z : Nat}
     (da : readHexDigit a = some w) (db : readHexDigit b = some x)
@@ -2497,7 +2502,7 @@ private theorem rejectLoneUnit {a b c d : UInt8} {w x y z : Nat}
   rw [digits]
   by_cases low : 56320 ≤ 4096 * w + 256 * x + 16 * y + z
   · simp [lowUnit, low, hi]
-  · simp [lowUnit, highUnit, low, lo, Nat.lt_of_not_ge low]
+  · simp [lowUnit, highUnit, low, lo, Nat.lt_of_not_ge low, followingUnit]
 
 private def usedStrings (r : Request R) : List Bytes :=
   ([r.tail.id] ++ (if r.tail.cursor = [] then [] else [r.tail.cursor])) ++
@@ -2632,12 +2637,17 @@ private theorem asciiRunQuoted (x z : Bytes) (plain : x.all asciiRunByte = true)
   | nil => rfl
   | cons c rest ih =>
     simp only [List.all_cons, Bool.and_eq_true] at plain
-    rw [List.cons_append, asciiRun, if_pos plain.1, ih plain.2]
+    rw [List.cons_append, asciiRun, ite_eq_left plain.1, ih plain.2]
 
 private theorem scanPlainQuoted (x z : Bytes) (plain : x.all asciiRunByte = true) :
     scanQ (34 :: (x ++ (34 :: z))) = some (34 :: (x ++ [34]), z) := by
-  unfold scanQ
-  rw [if_pos (rfl : ((34 : UInt8) == 34) = true), asciiRunQuoted x z plain] <;> rfl
+  change (let (plainBytes, tail) := asciiRun (x ++ (34 :: z))
+          match tail with
+          | [] => scanSlow (34 :: (x ++ (34 :: z))) (x ++ (34 :: z))
+          | e :: suffix =>
+            if e == 34 then some (34 :: (plainBytes ++ [e]), suffix)
+            else scanSlow (34 :: (x ++ (34 :: z))) (x ++ (34 :: z))) = _
+  rw [asciiRunQuoted x z plain] <;> rfl
 
 private theorem identifierPlain {x : Bytes} (id : identifier x = true) :
     x.all asciiRunByte = true := by
