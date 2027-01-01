@@ -507,10 +507,12 @@ class TaskRouteTests(unittest.TestCase):
         with self.assertRaisesRegex(dispatch.Rejected, "extra host product"):
             pair.interrupt_replay(emit)
 
-    def program(self, build, body):
+    def program(self, build, body, *, tail=""):
+        source = f"{dedent(body).rstrip()}\n{tail}\n"
+        compile(source, str(build.binary.path), "exec", dont_inherit=True)
         # The shell only execs the interpreter that is already running this
         # test, even when its path contains spaces or PATH is absent.
-        launcher = f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -I -B -c {shlex.quote(dedent(body))} "$@"\n'
+        launcher = f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -I -B -c {shlex.quote(source)} "$@"\n'
         return replace(build, binary=self.write(build.binary.path, launcher.encode(), 0o700))
 
     def foreground_pair(self, lane, *, emitter_tail="", label="join",
@@ -546,7 +548,7 @@ class TaskRouteTests(unittest.TestCase):
                 traces=1, rows=len(rows))))
             os.write(1, {EMITTER_LOG.splitlines(keepends=True)[0]!r})
             os.write(2, {EMITTER_LOG.splitlines(keepends=True)[1]!r})
-        """ + "\n".join(f"            {line}" for line in emitter_tail.splitlines()))
+        """, tail=emitter_tail)
         replay = self.program(route.replay, f"""
             import hashlib, json, os, sys
             from pathlib import Path
@@ -585,8 +587,10 @@ class TaskRouteTests(unittest.TestCase):
                 pair = self.foreground_pair(lane, emitter_tail=f"sys.exit({status})", label=label)
                 with self.assertRaisesRegex(dispatch.Rejected, f"expected exit 0, got {status}"):
                     check.run_pair(pair, self.out)
-                receipt = json.loads((self.out / f"none-{label}-emit/outcome.json").read_bytes())
+                evidence = self.out / f"none-{label}-emit"
+                receipt = json.loads((evidence / "outcome.json").read_bytes())
                 self.assertEqual((receipt["state"], receipt["exit"], receipt["logsClosed"]), ("exited", status, True))
+                self.assertEqual((evidence / "stdout.log").read_bytes(), EMITTER_LOG)
                 self.assertFalse((self.out / f"none-{label}-replay").exists())
                 self.assertFalse((self.out / label / "consumed").exists())
 
