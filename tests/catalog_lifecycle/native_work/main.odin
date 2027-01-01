@@ -19,6 +19,8 @@ import paint "../../../vendor/emaki/odin/gekko/scene_paint"
 import ui "../../../vendor/emaki/odin/gekko/ui"
 import kit "../../app_shell/kit"
 
+STATE_WAIT_LIMIT :: 42 * time.Second
+
 Trace :: struct {
 	hold: bool,
 	release: sync.Sema,
@@ -107,6 +109,27 @@ capture :: proc(sh: ^appshell.Shell) -> bool {
 	return true
 }
 
+refresh_wait :: proc(sh: ^appshell.Shell) -> bool {
+	start := time.tick_now()
+	hub := sh.model.hub
+	source := topics.SCREEN.source.id
+	appmodel.hub_refresh(hub)
+	// Topics refuses verb zero without an effect. The hub schedules a read
+	// after the action and records its ticket in health, even on .Unchanged.
+	// A pending snapshot or a read already in flight cannot meet this fence.
+	ticket, posted := appmodel.hub_post(hub, 0, 0, 0)
+	if !posted {return false}
+	for time.tick_since(start) < STATE_WAIT_LIMIT {
+		if !capture(sh) {return false}
+		health, found := appmodel.model_health(&sh.model, source)
+		if found && !health.failed && health.acted >= ticket &&
+		   appmodel.model_revision(&sh.model, source) != 0 &&
+		   appshell.view_presented(&appshell.View{shell = sh}) {return true}
+	}
+	fmt.eprintln("refresh timed out waiting for a presented Topics read")
+	return false
+}
+
 // Kinds correspond to Topics' own target grammar. Coordinates always come
 // from the frame. The test never guesses a task ID from a board row.
 target :: proc(sh: ^appshell.Shell, kind: u8) -> (ui.Rect, u64, bool) {
@@ -136,7 +159,7 @@ button_wait :: proc(sh: ^appshell.Shell, kind: u8) -> (ui.Rect, u64, bool) {
 
 state_wait :: proc(sh: ^appshell.Shell, desired: string) -> bool {
 	start := time.tick_now()
-	for time.tick_since(start) < 42 * time.Second {
+	for time.tick_since(start) < STATE_WAIT_LIMIT {
 		if !capture(sh) {return false}
 		data, ok := appmodel.model_data(&sh.model, topics.SCREEN.source.id, topics.Data)
 		if ok {
@@ -171,7 +194,8 @@ drive :: proc(sh: ^appshell.Shell, trace: ^Trace) -> int {
 		switch command {
 		case "quit": return 0
 		case "release": sync.sema_post(&trace.release)
-		case "refresh": appmodel.hub_refresh(sh.model.hub)
+		case "refresh":
+			if !refresh_wait(sh) {return 1}
 		case "open": kind = 16
 		case "back": kind = 17
 		case "start": kind = 21
