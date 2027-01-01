@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import resource
 import select
 import shlex
 import shutil
@@ -1035,6 +1036,46 @@ def case_n():
     print("ok case N driver late grant denial", flush=True)
     named_json_agent()
     late_grant_denial(explicit=True)
+    named_json_limited_fds()
+
+
+def named_json_limited_fds():
+    # Private confirmation must keep all 41 recorded agent results pinned during replay.
+    agent_count = 41
+    issues = agent_count + 2
+    steps = [{"id": "s0", "nodeId": "seed"},
+             *[dict(AGENT["steps"][1], id=f"s{i}") for i in range(1, issues - 1)],
+             {"id": f"s{issues - 1}", "nodeId": "seed"}]
+    transitions = [{"fromStepId": step["id"], "target": {"kind": "local", "toStepId": following["id"]}}
+                   for step, following in zip(steps, steps[1:])]
+    ident = "longer"
+    box = Box("n-json-limited-fds")
+    box.register(dict(AGENT, id=ident, entryStepId="s0", steps=steps, transitions=transitions, maxIssues=issues))
+    agent = Agent(box)
+
+    soft_limit = 48
+    parent_limits = resource.getrlimit(resource.RLIMIT_NOFILE)
+    hard_limit = parent_limits[1]
+    check(hard_limit == resource.RLIM_INFINITY or hard_limit > soft_limit,
+          "NOFILE hard limit must exceed the child soft limit", parent_limits)
+    args = ["run", ident, "--max-steps", str(issues), "--output", "json", *agent.grant]
+    # exec preserves the child-only soft limit and gives the CLI the shell's PID.
+    with box.spawn(["-c", 'ulimit -Sn "$1" || exit 125; shift; exec "$@"',
+                    "noko-limited-fds", str(soft_limit), NOKO, *args], binary="/bin/sh") as child:
+        try:
+            out, err = child.communicate(timeout=75)
+        finally:
+            if child.poll() is None:
+                child.kill()
+    check(child.stdout.closed and child.stderr.closed, "limited run left capture descriptors open")
+    check(resource.getrlimit(resource.RLIMIT_NOFILE) == parent_limits, "limited run changed parent NOFILE")
+    result = subprocess.CompletedProcess(args, child.returncode, out, err)
+    expect_named_json(result, b'"q"', stderr=box.started(1, ident) + model_line(1, MODEL))
+    check(box.runs() == ["1"] and journal(box, 1).is_file(), "expected one committed run", box.runs())
+    check(box.listing() == [row(1, ident, "completed")], "limited run did not commit completion", result)
+    starts = agent.starts()
+    check(len(starts) == agent_count, "unexpected number of fixture launches", len(starts), agent_count)
+    print("ok case N named JSON under NOFILE soft limit 48", flush=True)
 
 
 def static_after_agent(seed=PRIVATE_SEED):
