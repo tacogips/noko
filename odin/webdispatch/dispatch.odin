@@ -227,7 +227,7 @@ execute :: proc(d: ^Dispatcher, admission: Admission, body: []u8, allocator: mem
 		delete(request.record, allocator)
 		free(request, allocator)
 	}
-	first, first_err := gql.execute_json(&d.server, rawptr(request), body, d.limits, allocator)
+	first, first_err := gql.execute_json_with_result_depths(&d.server, rawptr(request), body, d.limits, allocator)
 	if request.failed {
 		gql.destroy_response(&first, allocator)
 		return request.failure, true
@@ -237,7 +237,7 @@ execute :: proc(d: ^Dispatcher, admission: Admission, body: []u8, allocator: mem
 	// Sizing output is never published.
 	gql.destroy_response(&first, allocator)
 	request.writing, request.sized, request.mutations = true, true, 0
-	second, second_err := gql.execute_json(&d.server, rawptr(request), body, d.limits, allocator)
+	second, second_err := gql.execute_json_with_result_depths(&d.server, rawptr(request), body, d.limits, allocator)
 	if request.failed {
 		gql.destroy_response(&second, allocator)
 		return request.failure, true

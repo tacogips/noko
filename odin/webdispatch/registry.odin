@@ -27,6 +27,7 @@ Root :: struct {
 	// Present when the launch granted this field separately. It then replaces
 	// the authority of the request principal for this field only.
 	authority: Maybe(lw.Graphql_Authority),
+	result_depth: Maybe(gql.Root_Result_Depth),
 }
 
 // Slices are borrowed for the life of the dispatcher.
@@ -48,6 +49,7 @@ Register_Error :: enum u8 {
 	Reserved_Type,
 	Missing_Callback,
 	Capacity,
+	Invalid_Result_Depth,
 }
 
 @(private)
@@ -75,7 +77,9 @@ Dispatcher :: struct {
 	type_count:  int,
 	tables:      [gql.Op_Kind]Table,
 	limits:      gql.Limits,
-	server:      gql.Server,
+	rules:       [ROOTS_MAX]gql.Root_Result_Depth,
+	rule_count:  int,
+	server:      gql.Result_Depth_Server,
 	frozen:      bool,
 	active:      ^Request, // the one principal that is live
 }
@@ -170,6 +174,9 @@ check :: proc(d: ^Dispatcher, domain: Domain) -> Register_Error {
 			for earlier in list[:i] {
 				if earlier.root.name == root.root.name { return .Duplicate_Field }
 			}
+			if rule, present := root.result_depth.?; present {
+				if kind != .Query || rule.field != root.root.name { return .Invalid_Result_Depth }
+			}
 		}
 	}
 	return .None
@@ -213,6 +220,11 @@ register :: proc(d: ^Dispatcher, domain: Domain) -> Register_Error {
 			table.roots[table.count].resolve = dispatch_resolve
 			table.entries[table.count] = {at, root.scope, root.granted, root.root.resolve, root.authority}
 			table.count += 1
+			// The whole-domain check permits at most one rule per query.
+			if rule, present := root.result_depth.?; present {
+				d.rules[d.rule_count] = rule
+				d.rule_count += 1
+			}
 		}
 	}
 	d.limits = widest(d.limits, domain.limits)
@@ -228,7 +240,7 @@ mount :: proc(d: ^Dispatcher) -> gql.Config_Error {
 		queries   = d.tables[.Query].roots[:d.tables[.Query].count],
 		mutations = d.tables[.Mutation].roots[:d.tables[.Mutation].count],
 	}
-	server, err := gql.mount(schema, dispatch_authorize, rawptr(d), d.limits)
+	server, err := gql.mount_with_result_depths(schema, dispatch_authorize, rawptr(d), d.limits, d.rules[:d.rule_count])
 	if err != .None { return err }
 	d.server, d.frozen = server, true
 	return .None

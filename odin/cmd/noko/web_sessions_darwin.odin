@@ -20,6 +20,10 @@ import sv "../../sessionview"
 import "../../webdispatch"
 import gql "../../../vendor/odin-graphql/graphql"
 
+@(private = "file")
+WEB_PROGRESS_RESULT_DEPTH :: 2 * ps.ROLLUP_MAX_DEPTH + 3
+#assert(WEB_PROGRESS_RESULT_DEPTH >= 1 && WEB_PROGRESS_RESULT_DEPTH <= gql.MAX_DEPTH_LIMIT)
+
 // The confirmed family read, injected like the other three.
 Web_Family_Read_Proc :: #type proc(ctx: rawptr, root: string, id: u64) -> (runhost.Session_View, sv.Code)
 
@@ -85,6 +89,8 @@ web_sessions_granted :: proc(ctx: rawptr) -> bool {
 }
 
 web_sessions_init :: proc(w: ^Web_Sessions, root: string, reads: Web_Session_Reads) -> bool {
+	PROGRESS_FIELD :: "sessionProgress"
+	INCLUDE_CHILDREN :: "includeChildren"
 	w^ = {}
 	if !runhost.root_spelling_ok(root) || reads.directory == nil || reads.snapshot == nil ||
 	   reads.activity == nil || reads.family == nil {
@@ -99,17 +105,24 @@ web_sessions_init :: proc(w: ^Web_Sessions, root: string, reads: Web_Session_Rea
 	w.id_args = {{name = "sessionId", type = gql.ty_nn("String")}}
 	w.progress_args = {
 		{name = "sessionId", type = gql.ty_nn("String")},
-		{name = "includeChildren", type = gql.ty_nn("Boolean"), default = gql.v_bool(false), has_default = true},
+		{name = INCLUDE_CHILDREN, type = gql.ty_nn("Boolean"), default = gql.v_bool(false), has_default = true},
 	}
 	roots := [4]gql.Root {
 		{name = DIRECTORY_ROOT_FIELD, args = w.list_args[:], resolve = web_session_list},
 		{name = "workflowSession", args = w.id_args[:], resolve = web_session_snapshot},
-		{name = "sessionProgress", args = w.progress_args[:], resolve = web_session_progress},
+		{name = PROGRESS_FIELD, args = w.progress_args[:], resolve = web_session_progress},
 		{name = "sessionHealth", args = w.id_args[:], resolve = web_session_health},
 	}
 	for root_field, i in roots {
 		w.queries[i] = {root = root_field, scope = .Read, granted = web_sessions_granted}
 		w.queries[i].root.result = gql.ty_nn("JSON")
+		if root_field.name == PROGRESS_FIELD {
+			w.queries[i].result_depth = gql.Root_Result_Depth{
+				field    = root_field.name,
+				argument = INCLUDE_CHILDREN,
+				depth    = WEB_PROGRESS_RESULT_DEPTH,
+			}
+		}
 	}
 	return true
 }
