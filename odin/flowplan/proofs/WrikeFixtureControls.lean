@@ -82,6 +82,41 @@ private theorem wrJNameId :
 private theorem wrJNameDestination :
     "destination" ∈ literalKeyNames := by decide
 
+private theorem wrJRepeatedRight0 :
+    repeatedBytes.drop 0 =
+      [123] ++ (literal "\"scope\"" ++ ([58] ++
+      ([123] ++ (literal "\"projectId\"" ++ ([58] ++
+      (literal "\"P\"" ++ ([125] ++ ([44] ++
+      (literal "\"page\"" ++ ([58] ++ ([123] ++
+      (literal "\"pageSize\"" ++ ([58] ++ ([49, 48, 48, 48] ++
+      ([44] ++ (literal "\"nextPageToken\"" ++ ([58] ++
+      (literal "\"P\"" ++ ([125] ++ ([125] ++ [])))))))))))))))))))) := by
+  let flatScope (tail : Bytes) : Bytes :=
+    [123, 34, 115, 99, 111, 112, 101, 34, 58, 123, 34, 112, 114, 111,
+      106, 101, 99, 116, 73, 100, 34, 58, 34, 80, 34, 125, 44] ++ tail
+  let flatPage (tail : Bytes) : Bytes :=
+    [34, 112, 97, 103, 101, 34, 58, 123, 34, 112, 97, 103, 101, 83,
+      105, 122, 101, 34, 58, 49, 48, 48, 48, 44] ++ tail
+  let flatCursor (tail : Bytes) : Bytes :=
+    [34, 110, 101, 120, 116, 80, 97, 103, 101, 84, 111, 107, 101,
+      110, 34, 58, 34, 80, 34, 125, 125] ++ tail
+  let scope (tail : Bytes) : Bytes :=
+    [123] ++ (literal "\"scope\"" ++ ([58] ++ ([123] ++ (literal "\"projectId\"" ++
+      ([58] ++ (literal "\"P\"" ++ ([125] ++ ([44] ++ tail))))))))
+  let page (tail : Bytes) : Bytes :=
+    literal "\"page\"" ++ ([58] ++ ([123] ++ (literal "\"pageSize\"" ++
+      ([58] ++ ([49, 48, 48, 48] ++ ([44] ++ tail))))))
+  let cursor (tail : Bytes) : Bytes :=
+    literal "\"nextPageToken\"" ++ ([58] ++ (literal "\"P\"" ++ ([125] ++ ([125] ++ tail))))
+  have source : repeatedBytes.drop 0 = flatScope (flatPage (flatCursor [])) := rfl
+  have scopeBytes (tail : Bytes) : flatScope tail = scope tail := rfl
+  have pageBytes (tail : Bytes) : flatPage tail = page tail := rfl
+  have cursorBytes (tail : Bytes) : flatCursor tail = cursor tail := rfl
+  have expanded : flatScope (flatPage (flatCursor [])) = scope (page (cursor [])) :=
+    (scopeBytes (flatPage (flatCursor []))).trans
+      (congrArg scope ((pageBytes (flatCursor [])).trans (congrArg page (cursorBytes []))))
+  exact source.trans expanded
+
 private theorem wrJRepeatedSuffix0 :
     repeatedBytes.drop 0 =
       [123] ++ (literal "\"scope\"") ++ [58] ++
@@ -91,7 +126,20 @@ private theorem wrJRepeatedSuffix0 :
         (literal "\"pageSize\"") ++ [58] ++ [49, 48, 48, 48] ++
         [44] ++ (literal "\"nextPageToken\"") ++ [58] ++
         (literal "\"P\"") ++ [125] ++ [125] ++
-        [] := rfl
+        [] := by
+  simpa only [List.append_assoc] using wrJRepeatedRight0
+
+private theorem wrJRepeatedRight1 :
+    repeatedBytes.drop 1 =
+      literal "\"scope\"" ++ ([58] ++ ([123] ++
+      (literal "\"projectId\"" ++ ([58] ++ (literal "\"P\"" ++
+      ([125] ++ ([44] ++ (literal "\"page\"" ++
+      ([58] ++ ([123] ++ (literal "\"pageSize\"" ++
+      ([58] ++ ([49, 48, 48, 48] ++ ([44] ++
+      (literal "\"nextPageToken\"" ++ ([58] ++ (literal "\"P\"" ++
+      ([125] ++ ([125] ++ []))))))))))))))))))) :=
+  wrJDropChunk repeatedBytes [123] _ 0 1
+    wrJRepeatedRight0 rfl
 
 private theorem wrJRepeatedSuffix1 :
     repeatedBytes.drop 1 =
@@ -102,9 +150,20 @@ private theorem wrJRepeatedSuffix1 :
         [58] ++ [49, 48, 48, 48] ++ [44] ++
         (literal "\"nextPageToken\"") ++ [58] ++ (literal "\"P\"") ++
         [125] ++ [125] ++
-        [] :=
-  wrJDropChunk repeatedBytes [123] _ 0 1
-    wrJRepeatedSuffix0 rfl
+        [] := by
+  simpa only [List.append_assoc] using wrJRepeatedRight1
+
+private theorem wrJRepeatedRight8 :
+    repeatedBytes.drop 8 =
+      [58] ++ ([123] ++ (literal "\"projectId\"" ++
+      ([58] ++ (literal "\"P\"" ++ ([125] ++
+      ([44] ++ (literal "\"page\"" ++ ([58] ++
+      ([123] ++ (literal "\"pageSize\"" ++ ([58] ++
+      ([49, 48, 48, 48] ++ ([44] ++ (literal "\"nextPageToken\"" ++
+      ([58] ++ (literal "\"P\"" ++ ([125] ++
+      ([125] ++ [])))))))))))))))))) :=
+  wrJDropChunk repeatedBytes (literal "\"scope\"") _ 1 8
+    wrJRepeatedRight1 rfl
 
 private theorem wrJRepeatedSuffix8 :
     repeatedBytes.drop 8 =
@@ -115,9 +174,19 @@ private theorem wrJRepeatedSuffix8 :
         [49, 48, 48, 48] ++ [44] ++ (literal "\"nextPageToken\"") ++
         [58] ++ (literal "\"P\"") ++ [125] ++
         [125] ++
-        [] :=
-  wrJDropChunk repeatedBytes (literal "\"scope\"") _ 1 8
-    wrJRepeatedSuffix1 rfl
+        [] := by
+  simpa only [List.append_assoc] using wrJRepeatedRight8
+
+private theorem wrJRepeatedRight9 :
+    repeatedBytes.drop 9 =
+      [123] ++ (literal "\"projectId\"" ++ ([58] ++
+      (literal "\"P\"" ++ ([125] ++ ([44] ++
+      (literal "\"page\"" ++ ([58] ++ ([123] ++
+      (literal "\"pageSize\"" ++ ([58] ++ ([49, 48, 48, 48] ++
+      ([44] ++ (literal "\"nextPageToken\"" ++ ([58] ++
+      (literal "\"P\"" ++ ([125] ++ ([125] ++ []))))))))))))))))) :=
+  wrJDropChunk repeatedBytes [58] _ 8 9
+    wrJRepeatedRight8 rfl
 
 private theorem wrJRepeatedSuffix9 :
     repeatedBytes.drop 9 =
@@ -127,9 +196,19 @@ private theorem wrJRepeatedSuffix9 :
         (literal "\"pageSize\"") ++ [58] ++ [49, 48, 48, 48] ++
         [44] ++ (literal "\"nextPageToken\"") ++ [58] ++
         (literal "\"P\"") ++ [125] ++ [125] ++
-        [] :=
-  wrJDropChunk repeatedBytes [58] _ 8 9
-    wrJRepeatedSuffix8 rfl
+        [] := by
+  simpa only [List.append_assoc] using wrJRepeatedRight9
+
+private theorem wrJRepeatedRight10 :
+    repeatedBytes.drop 10 =
+      literal "\"projectId\"" ++ ([58] ++ (literal "\"P\"" ++
+      ([125] ++ ([44] ++ (literal "\"page\"" ++
+      ([58] ++ ([123] ++ (literal "\"pageSize\"" ++
+      ([58] ++ ([49, 48, 48, 48] ++ ([44] ++
+      (literal "\"nextPageToken\"" ++ ([58] ++ (literal "\"P\"" ++
+      ([125] ++ ([125] ++ [])))))))))))))))) :=
+  wrJDropChunk repeatedBytes [123] _ 9 10
+    wrJRepeatedRight9 rfl
 
 private theorem wrJRepeatedSuffix10 :
     repeatedBytes.drop 10 =
@@ -139,9 +218,19 @@ private theorem wrJRepeatedSuffix10 :
         [58] ++ [49, 48, 48, 48] ++ [44] ++
         (literal "\"nextPageToken\"") ++ [58] ++ (literal "\"P\"") ++
         [125] ++ [125] ++
-        [] :=
-  wrJDropChunk repeatedBytes [123] _ 9 10
-    wrJRepeatedSuffix9 rfl
+        [] := by
+  simpa only [List.append_assoc] using wrJRepeatedRight10
+
+private theorem wrJRepeatedRight21 :
+    repeatedBytes.drop 21 =
+      [58] ++ (literal "\"P\"" ++ ([125] ++
+      ([44] ++ (literal "\"page\"" ++ ([58] ++
+      ([123] ++ (literal "\"pageSize\"" ++ ([58] ++
+      ([49, 48, 48, 48] ++ ([44] ++ (literal "\"nextPageToken\"" ++
+      ([58] ++ (literal "\"P\"" ++ ([125] ++
+      ([125] ++ []))))))))))))))) :=
+  wrJDropChunk repeatedBytes (literal "\"projectId\"") _ 10 21
+    wrJRepeatedRight10 rfl
 
 private theorem wrJRepeatedSuffix21 :
     repeatedBytes.drop 21 =
@@ -151,9 +240,18 @@ private theorem wrJRepeatedSuffix21 :
         [49, 48, 48, 48] ++ [44] ++ (literal "\"nextPageToken\"") ++
         [58] ++ (literal "\"P\"") ++ [125] ++
         [125] ++
-        [] :=
-  wrJDropChunk repeatedBytes (literal "\"projectId\"") _ 10 21
-    wrJRepeatedSuffix10 rfl
+        [] := by
+  simpa only [List.append_assoc] using wrJRepeatedRight21
+
+private theorem wrJRepeatedRight22 :
+    repeatedBytes.drop 22 =
+      literal "\"P\"" ++ ([125] ++ ([44] ++
+      (literal "\"page\"" ++ ([58] ++ ([123] ++
+      (literal "\"pageSize\"" ++ ([58] ++ ([49, 48, 48, 48] ++
+      ([44] ++ (literal "\"nextPageToken\"" ++ ([58] ++
+      (literal "\"P\"" ++ ([125] ++ ([125] ++ [])))))))))))))) :=
+  wrJDropChunk repeatedBytes [58] _ 21 22
+    wrJRepeatedRight21 rfl
 
 private theorem wrJRepeatedSuffix22 :
     repeatedBytes.drop 22 =
@@ -162,9 +260,18 @@ private theorem wrJRepeatedSuffix22 :
         (literal "\"pageSize\"") ++ [58] ++ [49, 48, 48, 48] ++
         [44] ++ (literal "\"nextPageToken\"") ++ [58] ++
         (literal "\"P\"") ++ [125] ++ [125] ++
-        [] :=
-  wrJDropChunk repeatedBytes [58] _ 21 22
-    wrJRepeatedSuffix21 rfl
+        [] := by
+  simpa only [List.append_assoc] using wrJRepeatedRight22
+
+private theorem wrJRepeatedRight25 :
+    repeatedBytes.drop 25 =
+      [125] ++ ([44] ++ (literal "\"page\"" ++
+      ([58] ++ ([123] ++ (literal "\"pageSize\"" ++
+      ([58] ++ ([49, 48, 48, 48] ++ ([44] ++
+      (literal "\"nextPageToken\"" ++ ([58] ++ (literal "\"P\"" ++
+      ([125] ++ ([125] ++ []))))))))))))) :=
+  wrJDropChunk repeatedBytes (literal "\"P\"") _ 22 25
+    wrJRepeatedRight22 rfl
 
 private theorem wrJRepeatedSuffix25 :
     repeatedBytes.drop 25 =
@@ -173,9 +280,18 @@ private theorem wrJRepeatedSuffix25 :
         [58] ++ [49, 48, 48, 48] ++ [44] ++
         (literal "\"nextPageToken\"") ++ [58] ++ (literal "\"P\"") ++
         [125] ++ [125] ++
-        [] :=
-  wrJDropChunk repeatedBytes (literal "\"P\"") _ 22 25
-    wrJRepeatedSuffix22 rfl
+        [] := by
+  simpa only [List.append_assoc] using wrJRepeatedRight25
+
+private theorem wrJRepeatedRight26 :
+    repeatedBytes.drop 26 =
+      [44] ++ (literal "\"page\"" ++ ([58] ++
+      ([123] ++ (literal "\"pageSize\"" ++ ([58] ++
+      ([49, 48, 48, 48] ++ ([44] ++ (literal "\"nextPageToken\"" ++
+      ([58] ++ (literal "\"P\"" ++ ([125] ++
+      ([125] ++ [])))))))))))) :=
+  wrJDropChunk repeatedBytes [125] _ 25 26
+    wrJRepeatedRight25 rfl
 
 private theorem wrJRepeatedSuffix26 :
     repeatedBytes.drop 26 =
@@ -184,9 +300,17 @@ private theorem wrJRepeatedSuffix26 :
         [49, 48, 48, 48] ++ [44] ++ (literal "\"nextPageToken\"") ++
         [58] ++ (literal "\"P\"") ++ [125] ++
         [125] ++
-        [] :=
-  wrJDropChunk repeatedBytes [125] _ 25 26
-    wrJRepeatedSuffix25 rfl
+        [] := by
+  simpa only [List.append_assoc] using wrJRepeatedRight26
+
+private theorem wrJRepeatedRight27 :
+    repeatedBytes.drop 27 =
+      literal "\"page\"" ++ ([58] ++ ([123] ++
+      (literal "\"pageSize\"" ++ ([58] ++ ([49, 48, 48, 48] ++
+      ([44] ++ (literal "\"nextPageToken\"" ++ ([58] ++
+      (literal "\"P\"" ++ ([125] ++ ([125] ++ []))))))))))) :=
+  wrJDropChunk repeatedBytes [44] _ 26 27
+    wrJRepeatedRight26 rfl
 
 private theorem wrJRepeatedSuffix27 :
     repeatedBytes.drop 27 =
@@ -194,9 +318,17 @@ private theorem wrJRepeatedSuffix27 :
         (literal "\"pageSize\"") ++ [58] ++ [49, 48, 48, 48] ++
         [44] ++ (literal "\"nextPageToken\"") ++ [58] ++
         (literal "\"P\"") ++ [125] ++ [125] ++
-        [] :=
-  wrJDropChunk repeatedBytes [44] _ 26 27
-    wrJRepeatedSuffix26 rfl
+        [] := by
+  simpa only [List.append_assoc] using wrJRepeatedRight27
+
+private theorem wrJRepeatedRight33 :
+    repeatedBytes.drop 33 =
+      [58] ++ ([123] ++ (literal "\"pageSize\"" ++
+      ([58] ++ ([49, 48, 48, 48] ++ ([44] ++
+      (literal "\"nextPageToken\"" ++ ([58] ++ (literal "\"P\"" ++
+      ([125] ++ ([125] ++ [])))))))))) :=
+  wrJDropChunk repeatedBytes (literal "\"page\"") _ 27 33
+    wrJRepeatedRight27 rfl
 
 private theorem wrJRepeatedSuffix33 :
     repeatedBytes.drop 33 =
@@ -204,9 +336,17 @@ private theorem wrJRepeatedSuffix33 :
         [58] ++ [49, 48, 48, 48] ++ [44] ++
         (literal "\"nextPageToken\"") ++ [58] ++ (literal "\"P\"") ++
         [125] ++ [125] ++
-        [] :=
-  wrJDropChunk repeatedBytes (literal "\"page\"") _ 27 33
-    wrJRepeatedSuffix27 rfl
+        [] := by
+  simpa only [List.append_assoc] using wrJRepeatedRight33
+
+private theorem wrJRepeatedRight34 :
+    repeatedBytes.drop 34 =
+      [123] ++ (literal "\"pageSize\"" ++ ([58] ++
+      ([49, 48, 48, 48] ++ ([44] ++ (literal "\"nextPageToken\"" ++
+      ([58] ++ (literal "\"P\"" ++ ([125] ++
+      ([125] ++ []))))))))) :=
+  wrJDropChunk repeatedBytes [58] _ 33 34
+    wrJRepeatedRight33 rfl
 
 private theorem wrJRepeatedSuffix34 :
     repeatedBytes.drop 34 =
@@ -214,133 +354,260 @@ private theorem wrJRepeatedSuffix34 :
         [49, 48, 48, 48] ++ [44] ++ (literal "\"nextPageToken\"") ++
         [58] ++ (literal "\"P\"") ++ [125] ++
         [125] ++
-        [] :=
-  wrJDropChunk repeatedBytes [58] _ 33 34
-    wrJRepeatedSuffix33 rfl
+        [] := by
+  simpa only [List.append_assoc] using wrJRepeatedRight34
+
+private theorem wrJRepeatedRight35 :
+    repeatedBytes.drop 35 =
+      literal "\"pageSize\"" ++ ([58] ++ ([49, 48, 48, 48] ++
+      ([44] ++ (literal "\"nextPageToken\"" ++ ([58] ++
+      (literal "\"P\"" ++ ([125] ++ ([125] ++ [])))))))) :=
+  wrJDropChunk repeatedBytes [123] _ 34 35
+    wrJRepeatedRight34 rfl
 
 private theorem wrJRepeatedSuffix35 :
     repeatedBytes.drop 35 =
       (literal "\"pageSize\"") ++ [58] ++ [49, 48, 48, 48] ++
         [44] ++ (literal "\"nextPageToken\"") ++ [58] ++
         (literal "\"P\"") ++ [125] ++ [125] ++
-        [] :=
-  wrJDropChunk repeatedBytes [123] _ 34 35
-    wrJRepeatedSuffix34 rfl
+        [] := by
+  simpa only [List.append_assoc] using wrJRepeatedRight35
+
+private theorem wrJRepeatedRight45 :
+    repeatedBytes.drop 45 =
+      [58] ++ ([49, 48, 48, 48] ++ ([44] ++
+      (literal "\"nextPageToken\"" ++ ([58] ++ (literal "\"P\"" ++
+      ([125] ++ ([125] ++ []))))))) :=
+  wrJDropChunk repeatedBytes (literal "\"pageSize\"") _ 35 45
+    wrJRepeatedRight35 rfl
 
 private theorem wrJRepeatedSuffix45 :
     repeatedBytes.drop 45 =
       [58] ++ [49, 48, 48, 48] ++ [44] ++
         (literal "\"nextPageToken\"") ++ [58] ++ (literal "\"P\"") ++
         [125] ++ [125] ++
-        [] :=
-  wrJDropChunk repeatedBytes (literal "\"pageSize\"") _ 35 45
-    wrJRepeatedSuffix35 rfl
+        [] := by
+  simpa only [List.append_assoc] using wrJRepeatedRight45
+
+private theorem wrJRepeatedRight46 :
+    repeatedBytes.drop 46 =
+      [49, 48, 48, 48] ++ ([44] ++ (literal "\"nextPageToken\"" ++
+      ([58] ++ (literal "\"P\"" ++ ([125] ++
+      ([125] ++ [])))))) :=
+  wrJDropChunk repeatedBytes [58] _ 45 46
+    wrJRepeatedRight45 rfl
 
 private theorem wrJRepeatedSuffix46 :
     repeatedBytes.drop 46 =
       [49, 48, 48, 48] ++ [44] ++ (literal "\"nextPageToken\"") ++
         [58] ++ (literal "\"P\"") ++ [125] ++
         [125] ++
-        [] :=
-  wrJDropChunk repeatedBytes [58] _ 45 46
-    wrJRepeatedSuffix45 rfl
+        [] := by
+  simpa only [List.append_assoc] using wrJRepeatedRight46
+
+private theorem wrJRepeatedRight50 :
+    repeatedBytes.drop 50 =
+      [44] ++ (literal "\"nextPageToken\"" ++ ([58] ++
+      (literal "\"P\"" ++ ([125] ++ ([125] ++ []))))) :=
+  wrJDropChunk repeatedBytes [49, 48, 48, 48] _ 46 50
+    wrJRepeatedRight46 rfl
 
 private theorem wrJRepeatedSuffix50 :
     repeatedBytes.drop 50 =
       [44] ++ (literal "\"nextPageToken\"") ++ [58] ++
         (literal "\"P\"") ++ [125] ++ [125] ++
-        [] :=
-  wrJDropChunk repeatedBytes [49, 48, 48, 48] _ 46 50
-    wrJRepeatedSuffix46 rfl
+        [] := by
+  simpa only [List.append_assoc] using wrJRepeatedRight50
+
+private theorem wrJRepeatedRight51 :
+    repeatedBytes.drop 51 =
+      literal "\"nextPageToken\"" ++ ([58] ++ (literal "\"P\"" ++
+      ([125] ++ ([125] ++ [])))) :=
+  wrJDropChunk repeatedBytes [44] _ 50 51
+    wrJRepeatedRight50 rfl
 
 private theorem wrJRepeatedSuffix51 :
     repeatedBytes.drop 51 =
       (literal "\"nextPageToken\"") ++ [58] ++ (literal "\"P\"") ++
         [125] ++ [125] ++
-        [] :=
-  wrJDropChunk repeatedBytes [44] _ 50 51
-    wrJRepeatedSuffix50 rfl
+        [] := by
+  simpa only [List.append_assoc] using wrJRepeatedRight51
+
+private theorem wrJRepeatedRight66 :
+    repeatedBytes.drop 66 =
+      [58] ++ (literal "\"P\"" ++ ([125] ++
+      ([125] ++ []))) :=
+  wrJDropChunk repeatedBytes (literal "\"nextPageToken\"") _ 51 66
+    wrJRepeatedRight51 rfl
 
 private theorem wrJRepeatedSuffix66 :
     repeatedBytes.drop 66 =
       [58] ++ (literal "\"P\"") ++ [125] ++
         [125] ++
-        [] :=
-  wrJDropChunk repeatedBytes (literal "\"nextPageToken\"") _ 51 66
-    wrJRepeatedSuffix51 rfl
+        [] := by
+  simpa only [List.append_assoc] using wrJRepeatedRight66
+
+private theorem wrJRepeatedRight67 :
+    repeatedBytes.drop 67 =
+      literal "\"P\"" ++ ([125] ++ ([125] ++ [])) :=
+  wrJDropChunk repeatedBytes [58] _ 66 67
+    wrJRepeatedRight66 rfl
 
 private theorem wrJRepeatedSuffix67 :
     repeatedBytes.drop 67 =
       (literal "\"P\"") ++ [125] ++ [125] ++
-        [] :=
-  wrJDropChunk repeatedBytes [58] _ 66 67
-    wrJRepeatedSuffix66 rfl
+        [] := by
+  simpa only [List.append_assoc] using wrJRepeatedRight67
+
+private theorem wrJRepeatedRight70 :
+    repeatedBytes.drop 70 =
+      [125] ++ ([125] ++ []) :=
+  wrJDropChunk repeatedBytes (literal "\"P\"") _ 67 70
+    wrJRepeatedRight67 rfl
 
 private theorem wrJRepeatedSuffix70 :
     repeatedBytes.drop 70 =
       [125] ++ [125] ++
-        [] :=
-  wrJDropChunk repeatedBytes (literal "\"P\"") _ 67 70
-    wrJRepeatedSuffix67 rfl
+        [] := by
+  simpa only [List.append_assoc] using wrJRepeatedRight70
+
+private theorem wrJRepeatedRight71 :
+    repeatedBytes.drop 71 =
+      [125] ++ [] :=
+  wrJDropChunk repeatedBytes [125] _ 70 71
+    wrJRepeatedRight70 rfl
 
 private theorem wrJRepeatedSuffix71 :
     repeatedBytes.drop 71 =
       [125] ++
         [] :=
-  wrJDropChunk repeatedBytes [125] _ 70 71
-    wrJRepeatedSuffix70 rfl
+  wrJRepeatedRight71
+
+private theorem wrJRepeatedRight72 :
+    repeatedBytes.drop 72 =
+      [] :=
+  wrJDropChunk repeatedBytes [125] _ 71 72
+    wrJRepeatedRight71 rfl
 
 private theorem wrJRepeatedSuffix72 :
     repeatedBytes.drop 72 =
       [] :=
-  wrJDropChunk repeatedBytes [125] _ 71 72
-    wrJRepeatedSuffix71 rfl
+  wrJRepeatedRight72
+
+private theorem wrJRepeatedDropJoin {b raw tail : Bytes} {a s : Nat}
+    (before : b.drop a = raw ++ tail) (following : b.drop s = tail) :
+    b.drop a = raw ++ b.drop s :=
+  before.trans (congrArg (fun suffix : Bytes => raw ++ suffix) following.symm)
+
+private theorem wrJRepeatedKeyStep {b raw : Bytes} {a colon first : Nat}
+    (name : String) (mem : name ∈ literalKeyNames)
+    (rawMatches : raw = keyToken name)
+    (before : b.drop a = raw ++ b.drop colon)
+    (colonTail : b.drop colon = 58 :: b.drop first) :
+    next ⟨a, b.drop a⟩ = .success (tokenLook ⟨.str, raw, a⟩ (b.drop colon)) := by
+  cases rawMatches
+  have cursor : b.drop a = keyToken name ++ (58 :: b.drop first) :=
+    before.trans (congrArg (fun suffix : Bytes => keyToken name ++ suffix) colonTail)
+  have read := (nextLiteralKey name mem a (b.drop first)).1
+  exact wrJReadAt a _ _ _ cursor
+    (read.trans (congrArg
+      (fun suffix : Bytes => Step.success (tokenLook ⟨.str, keyToken name, a⟩ suffix))
+      colonTail.symm))
+
+private theorem wrJRepeatedWireKey {raw suffix tail : Bytes} {a : Nat}
+    (name : String) (mem : name ∈ literalKeyNames) (keys : List Bytes)
+    (rawMatches : raw = keyToken name) (colonTail : suffix = 58 :: tail)
+    (room : keys.length ≠ 128) (fresh : literal name ∉ keys) :
+    wireKey (tokenLook ⟨.str, raw, a⟩ suffix) keys = .success (literal name) := by
+  cases rawMatches
+  cases colonTail
+  exact wrJLiteralWireKey name mem a tail keys room fresh
+
+private theorem wrJRepeatedReadAfter {tok : Tok} {z : Bytes} {err : Option TokenError}
+    {s : Nat} {look : Look} (stopAt : tok.stop = s)
+    (stepped : next (C.mk s z) = .success look) :
+    next (tokenLook tok z err).after = .success look := by
+  change next (C.mk tok.stop z) = .success look
+  exact (congrArg (fun a : Nat => next (C.mk a z)) stopAt).trans stepped
+
+private theorem wrJRepeatedKeyRaw1 :
+    literal "\"scope\"" = keyToken "scope" := rfl
+
+private theorem wrJRepeatedColonTail8 :
+    repeatedBytes.drop 8 = 58 :: repeatedBytes.drop 9 :=
+  wrJRepeatedDropJoin (raw := [58]) wrJRepeatedRight8 wrJRepeatedRight9
+
+private theorem wrJRepeatedKeyRaw10 :
+    literal "\"projectId\"" = keyToken "projectId" := rfl
+
+private theorem wrJRepeatedColonTail21 :
+    repeatedBytes.drop 21 = 58 :: repeatedBytes.drop 22 :=
+  wrJRepeatedDropJoin (raw := [58]) wrJRepeatedRight21 wrJRepeatedRight22
+
+private theorem wrJRepeatedKeyRaw27 :
+    literal "\"page\"" = keyToken "page" := rfl
+
+private theorem wrJRepeatedColonTail33 :
+    repeatedBytes.drop 33 = 58 :: repeatedBytes.drop 34 :=
+  wrJRepeatedDropJoin (raw := [58]) wrJRepeatedRight33 wrJRepeatedRight34
+
+private theorem wrJRepeatedKeyRaw35 :
+    literal "\"pageSize\"" = keyToken "pageSize" := rfl
+
+private theorem wrJRepeatedColonTail45 :
+    repeatedBytes.drop 45 = 58 :: repeatedBytes.drop 46 :=
+  wrJRepeatedDropJoin (raw := [58]) wrJRepeatedRight45 wrJRepeatedRight46
+
+private theorem wrJRepeatedKeyRaw51 :
+    literal "\"nextPageToken\"" = keyToken "nextPageToken" := rfl
+
+private theorem wrJRepeatedColonTail66 :
+    repeatedBytes.drop 66 = 58 :: repeatedBytes.drop 67 :=
+  wrJRepeatedDropJoin (raw := [58]) wrJRepeatedRight66 wrJRepeatedRight67
 
 private theorem wrJRepeatedStep0 :
     next ⟨0, repeatedBytes.drop 0⟩ =
       .success (tokenLook ⟨.openBrace, [123], 0⟩ (repeatedBytes.drop 1)) := by
-  have cursor : repeatedBytes.drop 0 = [123] ++ (repeatedBytes.drop 1) := by
-    rw [wrJRepeatedSuffix0, wrJRepeatedSuffix1] <;> rfl
+  have cursor : repeatedBytes.drop 0 = [123] ++ (repeatedBytes.drop 1) :=
+    wrJRepeatedDropJoin (raw := [123]) wrJRepeatedRight0 wrJRepeatedRight1
   exact wrJReadAt 0 _ _ _ cursor
     ((nextBracesAndSeparators 0 (repeatedBytes.drop 1)).1)
 
 private theorem wrJRepeatedStep1 :
     next ⟨1, repeatedBytes.drop 1⟩ =
-      .success (tokenLook ⟨.str, (literal "\"scope\""), 1⟩ (repeatedBytes.drop 8)) := by
-  have cursor : repeatedBytes.drop 1 = (literal "\"scope\"") ++ (58 :: (repeatedBytes.drop 9)) := by
-    rw [wrJRepeatedSuffix1, wrJRepeatedSuffix9] <;> rfl
-  exact wrJReadAt 1 _ _ _ cursor
-    ((nextLiteralKey "scope" wrJNameScope 1 (repeatedBytes.drop 9)).1)
+      .success (tokenLook ⟨.str, (literal "\"scope\""), 1⟩ (repeatedBytes.drop 8)) :=
+  wrJRepeatedKeyStep "scope" wrJNameScope wrJRepeatedKeyRaw1
+    (wrJRepeatedDropJoin (raw := (literal "\"scope\"")) wrJRepeatedRight1 wrJRepeatedRight8)
+    wrJRepeatedColonTail8
 
 private theorem wrJRepeatedStep8 :
     next ⟨8, repeatedBytes.drop 8⟩ =
       .success (tokenLook ⟨.colon, [58], 8⟩ (repeatedBytes.drop 9)) := by
-  have cursor : repeatedBytes.drop 8 = [58] ++ (repeatedBytes.drop 9) := by
-    rw [wrJRepeatedSuffix8, wrJRepeatedSuffix9] <;> rfl
+  have cursor : repeatedBytes.drop 8 = [58] ++ (repeatedBytes.drop 9) :=
+    wrJRepeatedColonTail8
   exact wrJReadAt 8 _ _ _ cursor
     ((nextBracesAndSeparators 8 (repeatedBytes.drop 9)).2.2.1)
 
 private theorem wrJRepeatedStep9 :
     next ⟨9, repeatedBytes.drop 9⟩ =
       .success (tokenLook ⟨.openBrace, [123], 9⟩ (repeatedBytes.drop 10)) := by
-  have cursor : repeatedBytes.drop 9 = [123] ++ (repeatedBytes.drop 10) := by
-    rw [wrJRepeatedSuffix9, wrJRepeatedSuffix10] <;> rfl
+  have cursor : repeatedBytes.drop 9 = [123] ++ (repeatedBytes.drop 10) :=
+    wrJRepeatedDropJoin (raw := [123]) wrJRepeatedRight9 wrJRepeatedRight10
   exact wrJReadAt 9 _ _ _ cursor
     ((nextBracesAndSeparators 9 (repeatedBytes.drop 10)).1)
 
 private theorem wrJRepeatedStep10 :
     next ⟨10, repeatedBytes.drop 10⟩ =
-      .success (tokenLook ⟨.str, (literal "\"projectId\""), 10⟩ (repeatedBytes.drop 21)) := by
-  have cursor : repeatedBytes.drop 10 = (literal "\"projectId\"") ++ (58 :: (repeatedBytes.drop 22)) := by
-    rw [wrJRepeatedSuffix10, wrJRepeatedSuffix22] <;> rfl
-  exact wrJReadAt 10 _ _ _ cursor
-    ((nextLiteralKey "projectId" wrJNameProjectId 10 (repeatedBytes.drop 22)).1)
+      .success (tokenLook ⟨.str, (literal "\"projectId\""), 10⟩ (repeatedBytes.drop 21)) :=
+  wrJRepeatedKeyStep "projectId" wrJNameProjectId wrJRepeatedKeyRaw10
+    (wrJRepeatedDropJoin (raw := (literal "\"projectId\"")) wrJRepeatedRight10 wrJRepeatedRight21)
+    wrJRepeatedColonTail21
 
 private theorem wrJRepeatedStep21 :
     next ⟨21, repeatedBytes.drop 21⟩ =
       .success (tokenLook ⟨.colon, [58], 21⟩ (repeatedBytes.drop 22)) := by
-  have cursor : repeatedBytes.drop 21 = [58] ++ (repeatedBytes.drop 22) := by
-    rw [wrJRepeatedSuffix21, wrJRepeatedSuffix22] <;> rfl
+  have cursor : repeatedBytes.drop 21 = [58] ++ (repeatedBytes.drop 22) :=
+    wrJRepeatedColonTail21
   exact wrJReadAt 21 _ _ _ cursor
     ((nextBracesAndSeparators 21 (repeatedBytes.drop 22)).2.2.1)
 
@@ -357,76 +624,75 @@ private theorem wrJRepeatedRead22 :
 private theorem wrJRepeatedStep22 :
     next ⟨22, repeatedBytes.drop 22⟩ =
       .success (tokenLook ⟨.str, (literal "\"P\""), 22⟩ (repeatedBytes.drop 25)) := by
-  have cursor : repeatedBytes.drop 22 = (literal "\"P\"") ++ (repeatedBytes.drop 25) := by
-    rw [wrJRepeatedSuffix22, wrJRepeatedSuffix25] <;> rfl
+  have cursor : repeatedBytes.drop 22 = (literal "\"P\"") ++ (repeatedBytes.drop 25) :=
+    wrJRepeatedDropJoin (raw := (literal "\"P\"")) wrJRepeatedRight22 wrJRepeatedRight25
   exact wrJReadAt 22 _ _ _ cursor
     (wrJNextQuote 22 ((literal "\"P\"").drop 1) (repeatedBytes.drop 25) wrJRepeatedScan22)
 
 private theorem wrJRepeatedStep25 :
     next ⟨25, repeatedBytes.drop 25⟩ =
       .success (tokenLook ⟨.closeBrace, [125], 25⟩ (repeatedBytes.drop 26)) := by
-  have cursor : repeatedBytes.drop 25 = [125] ++ (repeatedBytes.drop 26) := by
-    rw [wrJRepeatedSuffix25, wrJRepeatedSuffix26] <;> rfl
+  have cursor : repeatedBytes.drop 25 = [125] ++ (repeatedBytes.drop 26) :=
+    wrJRepeatedDropJoin (raw := [125]) wrJRepeatedRight25 wrJRepeatedRight26
   exact wrJReadAt 25 _ _ _ cursor
     ((nextBracesAndSeparators 25 (repeatedBytes.drop 26)).2.1)
 
 private theorem wrJRepeatedStep26 :
     next ⟨26, repeatedBytes.drop 26⟩ =
       .success (tokenLook ⟨.comma, [44], 26⟩ (repeatedBytes.drop 27)) := by
-  have cursor : repeatedBytes.drop 26 = [44] ++ (repeatedBytes.drop 27) := by
-    rw [wrJRepeatedSuffix26, wrJRepeatedSuffix27] <;> rfl
+  have cursor : repeatedBytes.drop 26 = [44] ++ (repeatedBytes.drop 27) :=
+    wrJRepeatedDropJoin (raw := [44]) wrJRepeatedRight26 wrJRepeatedRight27
   exact wrJReadAt 26 _ _ _ cursor
     ((nextBracesAndSeparators 26 (repeatedBytes.drop 27)).2.2.2)
 
 private theorem wrJRepeatedStep27 :
     next ⟨27, repeatedBytes.drop 27⟩ =
-      .success (tokenLook ⟨.str, (literal "\"page\""), 27⟩ (repeatedBytes.drop 33)) := by
-  have cursor : repeatedBytes.drop 27 = (literal "\"page\"") ++ (58 :: (repeatedBytes.drop 34)) := by
-    rw [wrJRepeatedSuffix27, wrJRepeatedSuffix34] <;> rfl
-  exact wrJReadAt 27 _ _ _ cursor
-    ((nextLiteralKey "page" wrJNamePage 27 (repeatedBytes.drop 34)).1)
+      .success (tokenLook ⟨.str, (literal "\"page\""), 27⟩ (repeatedBytes.drop 33)) :=
+  wrJRepeatedKeyStep "page" wrJNamePage wrJRepeatedKeyRaw27
+    (wrJRepeatedDropJoin (raw := (literal "\"page\"")) wrJRepeatedRight27 wrJRepeatedRight33)
+    wrJRepeatedColonTail33
 
 private theorem wrJRepeatedStep33 :
     next ⟨33, repeatedBytes.drop 33⟩ =
       .success (tokenLook ⟨.colon, [58], 33⟩ (repeatedBytes.drop 34)) := by
-  have cursor : repeatedBytes.drop 33 = [58] ++ (repeatedBytes.drop 34) := by
-    rw [wrJRepeatedSuffix33, wrJRepeatedSuffix34] <;> rfl
+  have cursor : repeatedBytes.drop 33 = [58] ++ (repeatedBytes.drop 34) :=
+    wrJRepeatedColonTail33
   exact wrJReadAt 33 _ _ _ cursor
     ((nextBracesAndSeparators 33 (repeatedBytes.drop 34)).2.2.1)
 
 private theorem wrJRepeatedStep34 :
     next ⟨34, repeatedBytes.drop 34⟩ =
       .success (tokenLook ⟨.openBrace, [123], 34⟩ (repeatedBytes.drop 35)) := by
-  have cursor : repeatedBytes.drop 34 = [123] ++ (repeatedBytes.drop 35) := by
-    rw [wrJRepeatedSuffix34, wrJRepeatedSuffix35] <;> rfl
+  have cursor : repeatedBytes.drop 34 = [123] ++ (repeatedBytes.drop 35) :=
+    wrJRepeatedDropJoin (raw := [123]) wrJRepeatedRight34 wrJRepeatedRight35
   exact wrJReadAt 34 _ _ _ cursor
     ((nextBracesAndSeparators 34 (repeatedBytes.drop 35)).1)
 
 private theorem wrJRepeatedStep35 :
     next ⟨35, repeatedBytes.drop 35⟩ =
-      .success (tokenLook ⟨.str, (literal "\"pageSize\""), 35⟩ (repeatedBytes.drop 45)) := by
-  have cursor : repeatedBytes.drop 35 = (literal "\"pageSize\"") ++ (58 :: (repeatedBytes.drop 46)) := by
-    rw [wrJRepeatedSuffix35, wrJRepeatedSuffix46] <;> rfl
-  exact wrJReadAt 35 _ _ _ cursor
-    ((nextLiteralKey "pageSize" wrJNamePageSize 35 (repeatedBytes.drop 46)).1)
+      .success (tokenLook ⟨.str, (literal "\"pageSize\""), 35⟩ (repeatedBytes.drop 45)) :=
+  wrJRepeatedKeyStep "pageSize" wrJNamePageSize wrJRepeatedKeyRaw35
+    (wrJRepeatedDropJoin (raw := (literal "\"pageSize\"")) wrJRepeatedRight35 wrJRepeatedRight45)
+    wrJRepeatedColonTail45
 
 private theorem wrJRepeatedStep45 :
     next ⟨45, repeatedBytes.drop 45⟩ =
       .success (tokenLook ⟨.colon, [58], 45⟩ (repeatedBytes.drop 46)) := by
-  have cursor : repeatedBytes.drop 45 = [58] ++ (repeatedBytes.drop 46) := by
-    rw [wrJRepeatedSuffix45, wrJRepeatedSuffix46] <;> rfl
+  have cursor : repeatedBytes.drop 45 = [58] ++ (repeatedBytes.drop 46) :=
+    wrJRepeatedColonTail45
   exact wrJReadAt 45 _ _ _ cursor
     ((nextBracesAndSeparators 45 (repeatedBytes.drop 46)).2.2.1)
 
 private theorem wrJRepeatedNumberEnd46 :
-    PageNumberEnd (repeatedBytes.drop 50) := by
-  rw [wrJRepeatedSuffix50] <;> exact wrJPageCommaEnd _
+    PageNumberEnd (repeatedBytes.drop 50) :=
+  (congrArg PageNumberEnd (wrJRepeatedDropJoin (raw := [44]) wrJRepeatedRight50 wrJRepeatedRight51)).mpr
+    (wrJPageCommaEnd (repeatedBytes.drop 51))
 
 private theorem wrJRepeatedStep46 :
     next ⟨46, repeatedBytes.drop 46⟩ =
       .success (tokenLook ⟨.integer, [49, 48, 48, 48], 46⟩ (repeatedBytes.drop 50)) := by
-  have cursor : repeatedBytes.drop 46 = [49, 48, 48, 48] ++ (repeatedBytes.drop 50) := by
-    rw [wrJRepeatedSuffix46, wrJRepeatedSuffix50] <;> rfl
+  have cursor : repeatedBytes.drop 46 = [49, 48, 48, 48] ++ (repeatedBytes.drop 50) :=
+    wrJRepeatedDropJoin (raw := [49, 48, 48, 48]) wrJRepeatedRight46 wrJRepeatedRight50
   exact wrJReadAt 46 _ _ _ cursor
     ((nextPageDecimal 1000 (by decide) (by decide) 46
       (repeatedBytes.drop 50) wrJRepeatedNumberEnd46).1)
@@ -434,24 +700,23 @@ private theorem wrJRepeatedStep46 :
 private theorem wrJRepeatedStep50 :
     next ⟨50, repeatedBytes.drop 50⟩ =
       .success (tokenLook ⟨.comma, [44], 50⟩ (repeatedBytes.drop 51)) := by
-  have cursor : repeatedBytes.drop 50 = [44] ++ (repeatedBytes.drop 51) := by
-    rw [wrJRepeatedSuffix50, wrJRepeatedSuffix51] <;> rfl
+  have cursor : repeatedBytes.drop 50 = [44] ++ (repeatedBytes.drop 51) :=
+    wrJRepeatedDropJoin (raw := [44]) wrJRepeatedRight50 wrJRepeatedRight51
   exact wrJReadAt 50 _ _ _ cursor
     ((nextBracesAndSeparators 50 (repeatedBytes.drop 51)).2.2.2)
 
 private theorem wrJRepeatedStep51 :
     next ⟨51, repeatedBytes.drop 51⟩ =
-      .success (tokenLook ⟨.str, (literal "\"nextPageToken\""), 51⟩ (repeatedBytes.drop 66)) := by
-  have cursor : repeatedBytes.drop 51 = (literal "\"nextPageToken\"") ++ (58 :: (repeatedBytes.drop 67)) := by
-    rw [wrJRepeatedSuffix51, wrJRepeatedSuffix67] <;> rfl
-  exact wrJReadAt 51 _ _ _ cursor
-    ((nextLiteralKey "nextPageToken" wrJNameNextPageToken 51 (repeatedBytes.drop 67)).1)
+      .success (tokenLook ⟨.str, (literal "\"nextPageToken\""), 51⟩ (repeatedBytes.drop 66)) :=
+  wrJRepeatedKeyStep "nextPageToken" wrJNameNextPageToken wrJRepeatedKeyRaw51
+    (wrJRepeatedDropJoin (raw := (literal "\"nextPageToken\"")) wrJRepeatedRight51 wrJRepeatedRight66)
+    wrJRepeatedColonTail66
 
 private theorem wrJRepeatedStep66 :
     next ⟨66, repeatedBytes.drop 66⟩ =
       .success (tokenLook ⟨.colon, [58], 66⟩ (repeatedBytes.drop 67)) := by
-  have cursor : repeatedBytes.drop 66 = [58] ++ (repeatedBytes.drop 67) := by
-    rw [wrJRepeatedSuffix66, wrJRepeatedSuffix67] <;> rfl
+  have cursor : repeatedBytes.drop 66 = [58] ++ (repeatedBytes.drop 67) :=
+    wrJRepeatedColonTail66
   exact wrJReadAt 66 _ _ _ cursor
     ((nextBracesAndSeparators 66 (repeatedBytes.drop 67)).2.2.1)
 
@@ -462,26 +727,23 @@ private theorem wrJRepeatedScan67 :
 private theorem wrJRepeatedStep67 :
     next ⟨67, repeatedBytes.drop 67⟩ =
       .success (tokenLook ⟨.str, (literal "\"P\""), 67⟩ (repeatedBytes.drop 70)) := by
-  have cursor : repeatedBytes.drop 67 = (literal "\"P\"") ++ (repeatedBytes.drop 70) := by
-    rw [wrJRepeatedSuffix67, wrJRepeatedSuffix70] <;> rfl
+  have cursor : repeatedBytes.drop 67 = (literal "\"P\"") ++ (repeatedBytes.drop 70) :=
+    wrJRepeatedDropJoin (raw := (literal "\"P\"")) wrJRepeatedRight67 wrJRepeatedRight70
   exact wrJReadAt 67 _ _ _ cursor
     (wrJNextQuote 67 ((literal "\"P\"").drop 1) (repeatedBytes.drop 70) wrJRepeatedScan67)
 
 private theorem wrJRepeatedStep70 :
     next ⟨70, repeatedBytes.drop 70⟩ =
       .success (tokenLook ⟨.closeBrace, [125], 70⟩ (repeatedBytes.drop 71)) := by
-  have cursor : repeatedBytes.drop 70 = [125] ++ (repeatedBytes.drop 71) := by
-    rw [wrJRepeatedSuffix70, wrJRepeatedSuffix71] <;> rfl
+  have cursor : repeatedBytes.drop 70 = [125] ++ (repeatedBytes.drop 71) :=
+    wrJRepeatedDropJoin (raw := [125]) wrJRepeatedRight70 wrJRepeatedRight71
   exact wrJReadAt 70 _ _ _ cursor
     ((nextBracesAndSeparators 70 (repeatedBytes.drop 71)).2.1)
 
 private theorem wrJRepeatedStep71 :
     next ⟨71, repeatedBytes.drop 71⟩ =
-      .success (tokenLook ⟨.closeBrace, [125], 71⟩ []) := by
-  have cursor : repeatedBytes.drop 71 = [125] ++ (repeatedBytes.drop 72) := by
-    rw [wrJRepeatedSuffix71, wrJRepeatedSuffix72] <;> rfl
-  exact wrJReadAt 71 _ _ _ cursor
-    ((nextBracesAndSeparators 71 (repeatedBytes.drop 72)).2.1)
+      .success (tokenLook ⟨.closeBrace, [125], 71⟩ []) :=
+  wrJReadAt 71 _ _ _ wrJRepeatedRight71 (nextBracesAndSeparators 71 []).2.1
 
 private theorem wrJRepeatedStep72 :
     next ⟨72, repeatedBytes.drop 72⟩ =
@@ -489,174 +751,327 @@ private theorem wrJRepeatedStep72 :
   exact wrJReadAt 72 _ _ _ wrJRepeatedSuffix72
     ((nextEnd 72 []).1)
 
+private theorem wrJRepeatedAtom22At (q : Nat) :
+    wireValue (q + 1) 2 2 (tokenLook ⟨.str, (literal "\"P\""), 22⟩ (repeatedBytes.drop 25)) =
+      .success (⟨3, 2, []⟩, ⟨25, (repeatedBytes.drop 25)⟩) ∧
+    coreValue (q + 1) 2 (tokenLook ⟨.str, (literal "\"P\""), 22⟩ (repeatedBytes.drop 25)) =
+      .success (J.str (literal "P"), ⟨2, 2, []⟩, tokenLook ⟨.closeBrace, [125], 25⟩ (repeatedBytes.drop 26)) := by
+  exact stringPasses q 2 2 22 (literal "\"P\"")
+    (literal "P") (repeatedBytes.drop 25) (tokenLook ⟨.closeBrace, [125], 25⟩ (repeatedBytes.drop 26))
+    (by decide) wrJRepeatedWell22 wrJRepeatedRead22 wrJRepeatedStep25
+
 private theorem wrJRepeatedAtom22 :
     wireValue 69 2 2 (tokenLook ⟨.str, (literal "\"P\""), 22⟩ (repeatedBytes.drop 25)) =
       .success (⟨3, 2, []⟩, ⟨25, (repeatedBytes.drop 25)⟩) ∧
     coreValue 69 2 (tokenLook ⟨.str, (literal "\"P\""), 22⟩ (repeatedBytes.drop 25)) =
-      .success (J.str (literal "P"), ⟨2, 2, []⟩, tokenLook ⟨.closeBrace, [125], 25⟩ (repeatedBytes.drop 26)) := by
-  exact stringPasses 68 2 2 22 (literal "\"P\"")
-    (literal "P") (repeatedBytes.drop 25) (tokenLook ⟨.closeBrace, [125], 25⟩ (repeatedBytes.drop 26))
-    (by decide) wrJRepeatedWell22 wrJRepeatedRead22 wrJRepeatedStep25
+      .success (J.str (literal "P"), ⟨2, 2, []⟩, tokenLook ⟨.closeBrace, [125], 25⟩ (repeatedBytes.drop 26)) :=
+  wrJRepeatedAtom22At 68
+
+private theorem wrJRepeatedWire9At (q : Nat) :
+    wireValue (q + 3) 1 1 (tokenLook ⟨.openBrace, [123], 9⟩ (repeatedBytes.drop 10)) =
+      .success (⟨3, 2, [namedEvent 2 "projectId" 1]⟩, ⟨26, (repeatedBytes.drop 26)⟩) := by
+  let at10 : Look := tokenLook ⟨.str, (literal "\"projectId\""), 10⟩ (repeatedBytes.drop 21)
+  let at21 : Look := tokenLook ⟨.colon, [58], 21⟩ (repeatedBytes.drop 22)
+  let at22 : Look := tokenLook ⟨.str, (literal "\"P\""), 22⟩ (repeatedBytes.drop 25)
+  let at25 : Look := tokenLook ⟨.closeBrace, [125], 25⟩ (repeatedBytes.drop 26)
+  have after10 : next at10.after = .success at21 :=
+    wrJRepeatedReadAfter (tok := ⟨.str, (literal "\"projectId\""), 10⟩)
+      (err := none) (s := 21) rfl wrJRepeatedStep21
+  have after21 : next at21.after = .success at22 :=
+    wrJRepeatedReadAfter (tok := ⟨.colon, [58], 21⟩)
+      (err := none) (s := 22) rfl wrJRepeatedStep22
+  have key10 : wireKey at10 [] = .success (literal "projectId") :=
+    wrJRepeatedWireKey "projectId" wrJNameProjectId []
+      wrJRepeatedKeyRaw10 wrJRepeatedColonTail21 (by decide) (by decide)
+  have members10 := wireLastMember (q + 1) 2 2 []
+    at10 at21 at22 at25 (literal "projectId") ⟨3, 2, []⟩ ⟨25, (repeatedBytes.drop 25)⟩
+    key10 after10 rfl after21 (wrJRepeatedAtom22At q).1 wrJRepeatedStep25 rfl
+  exact wireNonemptyObject (q + 2) 1 1 9 (repeatedBytes.drop 10) at10
+    ⟨3, 2, [namedEvent 2 "projectId" 1]⟩ ⟨26, (repeatedBytes.drop 26)⟩ (by decide) (by decide) wrJRepeatedStep10
+    (show K.str ≠ K.closeBrace by decide) members10
 
 private theorem wrJRepeatedWire9 :
     wireValue 71 1 1 (tokenLook ⟨.openBrace, [123], 9⟩ (repeatedBytes.drop 10)) =
-      .success (⟨3, 2, [namedEvent 2 "projectId" 1]⟩, ⟨26, (repeatedBytes.drop 26)⟩) := by
-  let at10 := tokenLook ⟨.str, (literal "\"projectId\""), 10⟩ (repeatedBytes.drop 21)
-  let at21 := tokenLook ⟨.colon, [58], 21⟩ (repeatedBytes.drop 22)
-  let at22 := tokenLook ⟨.str, (literal "\"P\""), 22⟩ (repeatedBytes.drop 25)
-  let at25 := tokenLook ⟨.closeBrace, [125], 25⟩ (repeatedBytes.drop 26)
-  have key10 : wireKey at10 [] = .success (literal "projectId") := by
-    exact wrJLiteralWireKey "projectId" wrJNameProjectId 10 (repeatedBytes.drop 22) []
-      (by decide) (by decide)
-  have members10 := wireLastMember 69 2 2 []
-    at10 at21 at22 at25 (literal "projectId") ⟨3, 2, []⟩ ⟨25, (repeatedBytes.drop 25)⟩
-    key10 wrJRepeatedStep21 rfl wrJRepeatedStep22 wrJRepeatedAtom22.1 wrJRepeatedStep25 rfl
-  exact wireNonemptyObject 70 1 1 9 (repeatedBytes.drop 10) at10
-    ⟨3, 2, [namedEvent 2 "projectId" 1]⟩ ⟨26, (repeatedBytes.drop 26)⟩ (by decide) (by decide) wrJRepeatedStep10
-    (show K.str ≠ K.closeBrace by decide) members10
+      .success (⟨3, 2, [namedEvent 2 "projectId" 1]⟩, ⟨26, (repeatedBytes.drop 26)⟩) :=
+  wrJRepeatedWire9At 68
+
+private theorem wrJRepeatedCore9At (q : Nat) :
+    coreValue (q + 3) 1 (tokenLook ⟨.openBrace, [123], 9⟩ (repeatedBytes.drop 10)) =
+      .success (J.obj [(literal "projectId", J.str (literal "P"))], ⟨1, 2, [namedEvent 2 "projectId" 1]⟩,
+        tokenLook ⟨.comma, [44], 26⟩ (repeatedBytes.drop 27)) := by
+  let at10 : Look := tokenLook ⟨.str, (literal "\"projectId\""), 10⟩ (repeatedBytes.drop 21)
+  let at21 : Look := tokenLook ⟨.colon, [58], 21⟩ (repeatedBytes.drop 22)
+  let at22 : Look := tokenLook ⟨.str, (literal "\"P\""), 22⟩ (repeatedBytes.drop 25)
+  let at25 : Look := tokenLook ⟨.closeBrace, [125], 25⟩ (repeatedBytes.drop 26)
+  let at26 : Look := tokenLook ⟨.comma, [44], 26⟩ (repeatedBytes.drop 27)
+  have after10 : next at10.after = .success at21 :=
+    wrJRepeatedReadAfter (tok := ⟨.str, (literal "\"projectId\""), 10⟩)
+      (err := none) (s := 21) rfl wrJRepeatedStep21
+  have after21 : next at21.after = .success at22 :=
+    wrJRepeatedReadAfter (tok := ⟨.colon, [58], 21⟩)
+      (err := none) (s := 22) rfl wrJRepeatedStep22
+  have after25 : next at25.after = .success at26 :=
+    wrJRepeatedReadAfter (tok := ⟨.closeBrace, [125], 25⟩)
+      (err := none) (s := 26) rfl wrJRepeatedStep26
+  have key10 : coreRead at10.token.raw = some (literal "projectId") :=
+    (congrArg coreRead wrJRepeatedKeyRaw10).trans
+      (nextLiteralKey "projectId" wrJNameProjectId 10 (repeatedBytes.drop 22)).2.2
+  have members10 := coreLastMember (q + 1) 2 [] false
+    at10 at21 at22 at25 (literal "projectId") (J.str (literal "P")) ⟨2, 2, []⟩
+    rfl key10 after10 rfl after21 (wrJRepeatedAtom22At q).2 rfl (by decide)
+  exact coreObject (q + 2) 1 9 (repeatedBytes.drop 10) at10 at25 at26
+    [(literal "projectId", J.str (literal "P"))] 2 [namedEvent 2 "projectId" 1]
+    (by decide) wrJRepeatedStep10 members10 rfl after25
 
 private theorem wrJRepeatedCore9 :
     coreValue 71 1 (tokenLook ⟨.openBrace, [123], 9⟩ (repeatedBytes.drop 10)) =
       .success (J.obj [(literal "projectId", J.str (literal "P"))], ⟨1, 2, [namedEvent 2 "projectId" 1]⟩,
-        tokenLook ⟨.comma, [44], 26⟩ (repeatedBytes.drop 27)) := by
-  let at10 := tokenLook ⟨.str, (literal "\"projectId\""), 10⟩ (repeatedBytes.drop 21)
-  let at21 := tokenLook ⟨.colon, [58], 21⟩ (repeatedBytes.drop 22)
-  let at22 := tokenLook ⟨.str, (literal "\"P\""), 22⟩ (repeatedBytes.drop 25)
-  let at25 := tokenLook ⟨.closeBrace, [125], 25⟩ (repeatedBytes.drop 26)
-  let at26 := tokenLook ⟨.comma, [44], 26⟩ (repeatedBytes.drop 27)
-  have members10 := coreLastMember 69 2 [] false
-    at10 at21 at22 at25 (literal "projectId") (J.str (literal "P")) ⟨2, 2, []⟩
-    rfl (nextLiteralKey "projectId" wrJNameProjectId 10 (repeatedBytes.drop 22)).2.2 wrJRepeatedStep21 rfl wrJRepeatedStep22 wrJRepeatedAtom22.2 rfl (by decide)
-  exact coreObject 70 1 9 (repeatedBytes.drop 10) at10 at25 at26
-    [(literal "projectId", J.str (literal "P"))] 2 [namedEvent 2 "projectId" 1]
-    (by decide) wrJRepeatedStep10 members10 rfl wrJRepeatedStep26
+        tokenLook ⟨.comma, [44], 26⟩ (repeatedBytes.drop 27)) :=
+  wrJRepeatedCore9At 68
+
+private theorem wrJRepeatedAtom46At (q : Nat) :
+    wireValue (q + 1) 2 4 (tokenLook ⟨.integer, [49, 48, 48, 48], 46⟩ (repeatedBytes.drop 50)) =
+      .success (⟨5, 2, []⟩, ⟨50, (repeatedBytes.drop 50)⟩) ∧
+    coreValue (q + 1) 2 (tokenLook ⟨.integer, [49, 48, 48, 48], 46⟩ (repeatedBytes.drop 50)) =
+      .success (J.integer 1000, ⟨2, 2, []⟩, tokenLook ⟨.comma, [44], 50⟩ (repeatedBytes.drop 51)) := by
+  have reads := nextPageDecimal 1000 (by decide) (by decide) 46 (repeatedBytes.drop 50)
+    wrJRepeatedNumberEnd46
+  exact integerPasses q 2 4 46 [49, 48, 48, 48] (repeatedBytes.drop 50) 1000 (tokenLook ⟨.comma, [44], 50⟩ (repeatedBytes.drop 51))
+    (by decide) reads.2.1 reads.2.2 wrJRepeatedStep50
 
 private theorem wrJRepeatedAtom46 :
     wireValue 68 2 4 (tokenLook ⟨.integer, [49, 48, 48, 48], 46⟩ (repeatedBytes.drop 50)) =
       .success (⟨5, 2, []⟩, ⟨50, (repeatedBytes.drop 50)⟩) ∧
     coreValue 68 2 (tokenLook ⟨.integer, [49, 48, 48, 48], 46⟩ (repeatedBytes.drop 50)) =
-      .success (J.integer 1000, ⟨2, 2, []⟩, tokenLook ⟨.comma, [44], 50⟩ (repeatedBytes.drop 51)) := by
-  have reads := nextPageDecimal 1000 (by decide) (by decide) 46 (repeatedBytes.drop 50)
-    wrJRepeatedNumberEnd46
-  exact integerPasses 67 2 4 46 [49, 48, 48, 48] (repeatedBytes.drop 50) 1000 (tokenLook ⟨.comma, [44], 50⟩ (repeatedBytes.drop 51))
-    (by decide) reads.2.1 reads.2.2 wrJRepeatedStep50
+      .success (J.integer 1000, ⟨2, 2, []⟩, tokenLook ⟨.comma, [44], 50⟩ (repeatedBytes.drop 51)) :=
+  wrJRepeatedAtom46At 67
+
+private theorem wrJRepeatedAtom67At (q : Nat) :
+    wireValue (q + 1) 2 5 (tokenLook ⟨.str, (literal "\"P\""), 67⟩ (repeatedBytes.drop 70)) =
+      .success (⟨6, 2, []⟩, ⟨70, (repeatedBytes.drop 70)⟩) ∧
+    coreValue (q + 1) 2 (tokenLook ⟨.str, (literal "\"P\""), 67⟩ (repeatedBytes.drop 70)) =
+      .success (J.str (literal "P"), ⟨2, 2, []⟩, tokenLook ⟨.closeBrace, [125], 70⟩ (repeatedBytes.drop 71)) := by
+  exact stringPasses q 2 5 67 (literal "\"P\"")
+    (literal "P") (repeatedBytes.drop 70) (tokenLook ⟨.closeBrace, [125], 70⟩ (repeatedBytes.drop 71))
+    (by decide) wrJRepeatedWell22 wrJRepeatedRead22 wrJRepeatedStep70
 
 private theorem wrJRepeatedAtom67 :
     wireValue 67 2 5 (tokenLook ⟨.str, (literal "\"P\""), 67⟩ (repeatedBytes.drop 70)) =
       .success (⟨6, 2, []⟩, ⟨70, (repeatedBytes.drop 70)⟩) ∧
     coreValue 67 2 (tokenLook ⟨.str, (literal "\"P\""), 67⟩ (repeatedBytes.drop 70)) =
-      .success (J.str (literal "P"), ⟨2, 2, []⟩, tokenLook ⟨.closeBrace, [125], 70⟩ (repeatedBytes.drop 71)) := by
-  exact stringPasses 66 2 5 67 (literal "\"P\"")
-    (literal "P") (repeatedBytes.drop 70) (tokenLook ⟨.closeBrace, [125], 70⟩ (repeatedBytes.drop 71))
-    (by decide) wrJRepeatedWell22 wrJRepeatedRead22 wrJRepeatedStep70
+      .success (J.str (literal "P"), ⟨2, 2, []⟩, tokenLook ⟨.closeBrace, [125], 70⟩ (repeatedBytes.drop 71)) :=
+  wrJRepeatedAtom67At 66
+
+private theorem wrJRepeatedWire34At (q : Nat) :
+    wireValue (q + 4) 1 3 (tokenLook ⟨.openBrace, [123], 34⟩ (repeatedBytes.drop 35)) =
+      .success (⟨6, 2, [namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]⟩, ⟨71, (repeatedBytes.drop 71)⟩) := by
+  let at35 : Look := tokenLook ⟨.str, (literal "\"pageSize\""), 35⟩ (repeatedBytes.drop 45)
+  let at45 : Look := tokenLook ⟨.colon, [58], 45⟩ (repeatedBytes.drop 46)
+  let at46 : Look := tokenLook ⟨.integer, [49, 48, 48, 48], 46⟩ (repeatedBytes.drop 50)
+  let at50 : Look := tokenLook ⟨.comma, [44], 50⟩ (repeatedBytes.drop 51)
+  let at51 : Look := tokenLook ⟨.str, (literal "\"nextPageToken\""), 51⟩ (repeatedBytes.drop 66)
+  let at66 : Look := tokenLook ⟨.colon, [58], 66⟩ (repeatedBytes.drop 67)
+  let at67 : Look := tokenLook ⟨.str, (literal "\"P\""), 67⟩ (repeatedBytes.drop 70)
+  let at70 : Look := tokenLook ⟨.closeBrace, [125], 70⟩ (repeatedBytes.drop 71)
+  have after35 : next at35.after = .success at45 :=
+    wrJRepeatedReadAfter (tok := ⟨.str, (literal "\"pageSize\""), 35⟩)
+      (err := none) (s := 45) rfl wrJRepeatedStep45
+  have after45 : next at45.after = .success at46 :=
+    wrJRepeatedReadAfter (tok := ⟨.colon, [58], 45⟩)
+      (err := none) (s := 46) rfl wrJRepeatedStep46
+  have after50 : next at50.after = .success at51 :=
+    wrJRepeatedReadAfter (tok := ⟨.comma, [44], 50⟩)
+      (err := none) (s := 51) rfl wrJRepeatedStep51
+  have after51 : next at51.after = .success at66 :=
+    wrJRepeatedReadAfter (tok := ⟨.str, (literal "\"nextPageToken\""), 51⟩)
+      (err := none) (s := 66) rfl wrJRepeatedStep66
+  have after66 : next at66.after = .success at67 :=
+    wrJRepeatedReadAfter (tok := ⟨.colon, [58], 66⟩)
+      (err := none) (s := 67) rfl wrJRepeatedStep67
+  have key51 : wireKey at51 [literal "pageSize"] = .success (literal "nextPageToken") :=
+    wrJRepeatedWireKey "nextPageToken" wrJNameNextPageToken [literal "pageSize"]
+      wrJRepeatedKeyRaw51 wrJRepeatedColonTail66 (by decide) (by decide)
+  have members51 := wireLastMember (q + 1) 2 5 [literal "pageSize"]
+    at51 at66 at67 at70 (literal "nextPageToken") ⟨6, 2, []⟩ ⟨70, (repeatedBytes.drop 70)⟩
+    key51 after51 rfl after66 (wrJRepeatedAtom67At q).1 wrJRepeatedStep70 rfl
+  have key35 : wireKey at35 [] = .success (literal "pageSize") :=
+    wrJRepeatedWireKey "pageSize" wrJNamePageSize []
+      wrJRepeatedKeyRaw35 wrJRepeatedColonTail45 (by decide) (by decide)
+  have members35 := wireMoreMembers (q + 2) 2 4 []
+    at35 at45 at46 at50 at51 (literal "pageSize") ⟨5, 2, []⟩
+    ⟨6, 2, [namedEvent 2 "nextPageToken" 2]⟩ ⟨50, (repeatedBytes.drop 50)⟩ ⟨71, (repeatedBytes.drop 71)⟩
+    key35 after35 rfl after45 (wrJRepeatedAtom46At (q + 1)).1
+    wrJRepeatedStep50 rfl after50 members51
+  exact wireNonemptyObject (q + 3) 1 3 34 (repeatedBytes.drop 35) at35
+    ⟨6, 2, [namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]⟩ ⟨71, (repeatedBytes.drop 71)⟩ (by decide) (by decide) wrJRepeatedStep35
+    (show K.str ≠ K.closeBrace by decide) members35
 
 private theorem wrJRepeatedWire34 :
     wireValue 70 1 3 (tokenLook ⟨.openBrace, [123], 34⟩ (repeatedBytes.drop 35)) =
-      .success (⟨6, 2, [namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]⟩, ⟨71, (repeatedBytes.drop 71)⟩) := by
-  let at35 := tokenLook ⟨.str, (literal "\"pageSize\""), 35⟩ (repeatedBytes.drop 45)
-  let at45 := tokenLook ⟨.colon, [58], 45⟩ (repeatedBytes.drop 46)
-  let at46 := tokenLook ⟨.integer, [49, 48, 48, 48], 46⟩ (repeatedBytes.drop 50)
-  let at50 := tokenLook ⟨.comma, [44], 50⟩ (repeatedBytes.drop 51)
-  let at51 := tokenLook ⟨.str, (literal "\"nextPageToken\""), 51⟩ (repeatedBytes.drop 66)
-  let at66 := tokenLook ⟨.colon, [58], 66⟩ (repeatedBytes.drop 67)
-  let at67 := tokenLook ⟨.str, (literal "\"P\""), 67⟩ (repeatedBytes.drop 70)
-  let at70 := tokenLook ⟨.closeBrace, [125], 70⟩ (repeatedBytes.drop 71)
-  have key51 : wireKey at51 [literal "pageSize"] = .success (literal "nextPageToken") := by
-    exact wrJLiteralWireKey "nextPageToken" wrJNameNextPageToken 51 (repeatedBytes.drop 67) [literal "pageSize"]
-      (by decide) (by decide)
-  have members51 := wireLastMember 67 2 5 [literal "pageSize"]
-    at51 at66 at67 at70 (literal "nextPageToken") ⟨6, 2, []⟩ ⟨70, (repeatedBytes.drop 70)⟩
-    key51 wrJRepeatedStep66 rfl wrJRepeatedStep67 wrJRepeatedAtom67.1 wrJRepeatedStep70 rfl
-  have key35 : wireKey at35 [] = .success (literal "pageSize") := by
-    exact wrJLiteralWireKey "pageSize" wrJNamePageSize 35 (repeatedBytes.drop 46) []
-      (by decide) (by decide)
-  have members35 := wireMoreMembers 68 2 4 []
-    at35 at45 at46 at50 at51 (literal "pageSize") ⟨5, 2, []⟩
-    ⟨6, 2, [namedEvent 2 "nextPageToken" 2]⟩ ⟨50, (repeatedBytes.drop 50)⟩ ⟨71, (repeatedBytes.drop 71)⟩
-    key35 wrJRepeatedStep45 rfl wrJRepeatedStep46 wrJRepeatedAtom46.1
-    wrJRepeatedStep50 rfl wrJRepeatedStep51 members51
-  exact wireNonemptyObject 69 1 3 34 (repeatedBytes.drop 35) at35
-    ⟨6, 2, [namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]⟩ ⟨71, (repeatedBytes.drop 71)⟩ (by decide) (by decide) wrJRepeatedStep35
-    (show K.str ≠ K.closeBrace by decide) members35
+      .success (⟨6, 2, [namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]⟩, ⟨71, (repeatedBytes.drop 71)⟩) :=
+  wrJRepeatedWire34At 66
+
+private theorem wrJRepeatedCore34At (q : Nat) :
+    coreValue (q + 4) 1 (tokenLook ⟨.openBrace, [123], 34⟩ (repeatedBytes.drop 35)) =
+      .success (J.obj [(literal "pageSize", J.integer 1000), (literal "nextPageToken", J.str (literal "P"))], ⟨1, 2, [namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]⟩,
+        tokenLook ⟨.closeBrace, [125], 71⟩ []) := by
+  let at35 : Look := tokenLook ⟨.str, (literal "\"pageSize\""), 35⟩ (repeatedBytes.drop 45)
+  let at45 : Look := tokenLook ⟨.colon, [58], 45⟩ (repeatedBytes.drop 46)
+  let at46 : Look := tokenLook ⟨.integer, [49, 48, 48, 48], 46⟩ (repeatedBytes.drop 50)
+  let at50 : Look := tokenLook ⟨.comma, [44], 50⟩ (repeatedBytes.drop 51)
+  let at51 : Look := tokenLook ⟨.str, (literal "\"nextPageToken\""), 51⟩ (repeatedBytes.drop 66)
+  let at66 : Look := tokenLook ⟨.colon, [58], 66⟩ (repeatedBytes.drop 67)
+  let at67 : Look := tokenLook ⟨.str, (literal "\"P\""), 67⟩ (repeatedBytes.drop 70)
+  let at70 : Look := tokenLook ⟨.closeBrace, [125], 70⟩ (repeatedBytes.drop 71)
+  let at71 : Look := tokenLook ⟨.closeBrace, [125], 71⟩ []
+  have after35 : next at35.after = .success at45 :=
+    wrJRepeatedReadAfter (tok := ⟨.str, (literal "\"pageSize\""), 35⟩)
+      (err := none) (s := 45) rfl wrJRepeatedStep45
+  have after45 : next at45.after = .success at46 :=
+    wrJRepeatedReadAfter (tok := ⟨.colon, [58], 45⟩)
+      (err := none) (s := 46) rfl wrJRepeatedStep46
+  have after50 : next at50.after = .success at51 :=
+    wrJRepeatedReadAfter (tok := ⟨.comma, [44], 50⟩)
+      (err := none) (s := 51) rfl wrJRepeatedStep51
+  have after51 : next at51.after = .success at66 :=
+    wrJRepeatedReadAfter (tok := ⟨.str, (literal "\"nextPageToken\""), 51⟩)
+      (err := none) (s := 66) rfl wrJRepeatedStep66
+  have after66 : next at66.after = .success at67 :=
+    wrJRepeatedReadAfter (tok := ⟨.colon, [58], 66⟩)
+      (err := none) (s := 67) rfl wrJRepeatedStep67
+  have after70 : next at70.after = .success at71 :=
+    wrJRepeatedReadAfter (tok := ⟨.closeBrace, [125], 70⟩)
+      (err := none) (s := 71) rfl wrJRepeatedStep71
+  have key51 : coreRead at51.token.raw = some (literal "nextPageToken") :=
+    (congrArg coreRead wrJRepeatedKeyRaw51).trans
+      (nextLiteralKey "nextPageToken" wrJNameNextPageToken 51 (repeatedBytes.drop 67)).2.2
+  have key35 : coreRead at35.token.raw = some (literal "pageSize") :=
+    (congrArg coreRead wrJRepeatedKeyRaw35).trans
+      (nextLiteralKey "pageSize" wrJNamePageSize 35 (repeatedBytes.drop 46)).2.2
+  have members51 := coreLastMember (q + 1) 2 [(literal "pageSize", J.integer 1000)] true
+    at51 at66 at67 at70 (literal "nextPageToken") (J.str (literal "P")) ⟨2, 2, []⟩
+    rfl key51 after51 rfl after66 (wrJRepeatedAtom67At q).2 rfl (by decide)
+  have members35 := coreMoreMembers (q + 2) 2 [] [(literal "pageSize", J.integer 1000), (literal "nextPageToken", J.str (literal "P"))] false false
+    at35 at45 at46 at50 at51 at70 (literal "pageSize") (J.integer 1000)
+    ⟨2, 2, []⟩ 2 [namedEvent 2 "nextPageToken" 2]
+    rfl key35 after35 rfl after45 (wrJRepeatedAtom46At (q + 1)).2
+    rfl (by decide) after50 members51
+  exact coreObject (q + 3) 1 34 (repeatedBytes.drop 35) at35 at70 at71
+    [(literal "pageSize", J.integer 1000), (literal "nextPageToken", J.str (literal "P"))] 2 [namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]
+    (by decide) wrJRepeatedStep35 members35 rfl after70
 
 private theorem wrJRepeatedCore34 :
     coreValue 70 1 (tokenLook ⟨.openBrace, [123], 34⟩ (repeatedBytes.drop 35)) =
       .success (J.obj [(literal "pageSize", J.integer 1000), (literal "nextPageToken", J.str (literal "P"))], ⟨1, 2, [namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]⟩,
-        tokenLook ⟨.closeBrace, [125], 71⟩ []) := by
-  let at35 := tokenLook ⟨.str, (literal "\"pageSize\""), 35⟩ (repeatedBytes.drop 45)
-  let at45 := tokenLook ⟨.colon, [58], 45⟩ (repeatedBytes.drop 46)
-  let at46 := tokenLook ⟨.integer, [49, 48, 48, 48], 46⟩ (repeatedBytes.drop 50)
-  let at50 := tokenLook ⟨.comma, [44], 50⟩ (repeatedBytes.drop 51)
-  let at51 := tokenLook ⟨.str, (literal "\"nextPageToken\""), 51⟩ (repeatedBytes.drop 66)
-  let at66 := tokenLook ⟨.colon, [58], 66⟩ (repeatedBytes.drop 67)
-  let at67 := tokenLook ⟨.str, (literal "\"P\""), 67⟩ (repeatedBytes.drop 70)
-  let at70 := tokenLook ⟨.closeBrace, [125], 70⟩ (repeatedBytes.drop 71)
-  let at71 := tokenLook ⟨.closeBrace, [125], 71⟩ []
-  have members51 := coreLastMember 67 2 [(literal "pageSize", J.integer 1000)] true
-    at51 at66 at67 at70 (literal "nextPageToken") (J.str (literal "P")) ⟨2, 2, []⟩
-    rfl (nextLiteralKey "nextPageToken" wrJNameNextPageToken 51 (repeatedBytes.drop 67)).2.2 wrJRepeatedStep66 rfl wrJRepeatedStep67 wrJRepeatedAtom67.2 rfl (by decide)
-  have members35 := coreMoreMembers 68 2 [] [(literal "pageSize", J.integer 1000), (literal "nextPageToken", J.str (literal "P"))] false false
-    at35 at45 at46 at50 at51 at70 (literal "pageSize") (J.integer 1000)
-    ⟨2, 2, []⟩ 2 [namedEvent 2 "nextPageToken" 2]
-    rfl (nextLiteralKey "pageSize" wrJNamePageSize 35 (repeatedBytes.drop 46)).2.2 wrJRepeatedStep45 rfl wrJRepeatedStep46 wrJRepeatedAtom46.2
-    rfl (by decide) wrJRepeatedStep51 members51
-  exact coreObject 69 1 34 (repeatedBytes.drop 35) at35 at70 at71
-    [(literal "pageSize", J.integer 1000), (literal "nextPageToken", J.str (literal "P"))] 2 [namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]
-    (by decide) wrJRepeatedStep35 members35 rfl wrJRepeatedStep71
+        tokenLook ⟨.closeBrace, [125], 71⟩ []) :=
+  wrJRepeatedCore34At 66
+
+private theorem wrJRepeatedWire0At (q : Nat) :
+    wireValue (q + 7) 0 0 (tokenLook ⟨.openBrace, [123], 0⟩ (repeatedBytes.drop 1)) =
+      .success (⟨6, 2, [namedEvent 1 "scope" 1, namedEvent 2 "projectId" 1, namedEvent 1 "page" 2, namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]⟩, ⟨72, []⟩) := by
+  let at1 : Look := tokenLook ⟨.str, (literal "\"scope\""), 1⟩ (repeatedBytes.drop 8)
+  let at8 : Look := tokenLook ⟨.colon, [58], 8⟩ (repeatedBytes.drop 9)
+  let at9 : Look := tokenLook ⟨.openBrace, [123], 9⟩ (repeatedBytes.drop 10)
+  let at26 : Look := tokenLook ⟨.comma, [44], 26⟩ (repeatedBytes.drop 27)
+  let at27 : Look := tokenLook ⟨.str, (literal "\"page\""), 27⟩ (repeatedBytes.drop 33)
+  let at33 : Look := tokenLook ⟨.colon, [58], 33⟩ (repeatedBytes.drop 34)
+  let at34 : Look := tokenLook ⟨.openBrace, [123], 34⟩ (repeatedBytes.drop 35)
+  let at71 : Look := tokenLook ⟨.closeBrace, [125], 71⟩ []
+  have after1 : next at1.after = .success at8 :=
+    wrJRepeatedReadAfter (tok := ⟨.str, (literal "\"scope\""), 1⟩)
+      (err := none) (s := 8) rfl wrJRepeatedStep8
+  have after8 : next at8.after = .success at9 :=
+    wrJRepeatedReadAfter (tok := ⟨.colon, [58], 8⟩)
+      (err := none) (s := 9) rfl wrJRepeatedStep9
+  have after26 : next at26.after = .success at27 :=
+    wrJRepeatedReadAfter (tok := ⟨.comma, [44], 26⟩)
+      (err := none) (s := 27) rfl wrJRepeatedStep27
+  have after27 : next at27.after = .success at33 :=
+    wrJRepeatedReadAfter (tok := ⟨.str, (literal "\"page\""), 27⟩)
+      (err := none) (s := 33) rfl wrJRepeatedStep33
+  have after33 : next at33.after = .success at34 :=
+    wrJRepeatedReadAfter (tok := ⟨.colon, [58], 33⟩)
+      (err := none) (s := 34) rfl wrJRepeatedStep34
+  have key27 : wireKey at27 [literal "scope"] = .success (literal "page") :=
+    wrJRepeatedWireKey "page" wrJNamePage [literal "scope"]
+      wrJRepeatedKeyRaw27 wrJRepeatedColonTail33 (by decide) (by decide)
+  have members27 := wireLastMember (q + 4) 1 3 [literal "scope"]
+    at27 at33 at34 at71 (literal "page") ⟨6, 2, [namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]⟩ ⟨71, (repeatedBytes.drop 71)⟩
+    key27 after27 rfl after33 (wrJRepeatedWire34At q) wrJRepeatedStep71 rfl
+  have key1 : wireKey at1 [] = .success (literal "scope") :=
+    wrJRepeatedWireKey "scope" wrJNameScope []
+      wrJRepeatedKeyRaw1 wrJRepeatedColonTail8 (by decide) (by decide)
+  have members1 := wireMoreMembers (q + 5) 1 1 []
+    at1 at8 at9 at26 at27 (literal "scope") ⟨3, 2, [namedEvent 2 "projectId" 1]⟩
+    ⟨6, 2, [namedEvent 1 "page" 2, namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]⟩ ⟨26, (repeatedBytes.drop 26)⟩ ⟨72, []⟩
+    key1 after1 rfl after8 (wrJRepeatedWire9At (q + 2))
+    wrJRepeatedStep26 rfl after26 members27
+  exact wireNonemptyObject (q + 6) 0 0 0 (repeatedBytes.drop 1) at1
+    ⟨6, 2, [namedEvent 1 "scope" 1, namedEvent 2 "projectId" 1, namedEvent 1 "page" 2, namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]⟩ ⟨72, []⟩ (by decide) (by decide) wrJRepeatedStep1
+    (show K.str ≠ K.closeBrace by decide) members1
 
 private theorem wrJRepeatedWire0 :
     wireValue 73 0 0 (tokenLook ⟨.openBrace, [123], 0⟩ (repeatedBytes.drop 1)) =
-      .success (⟨6, 2, [namedEvent 1 "scope" 1, namedEvent 2 "projectId" 1, namedEvent 1 "page" 2, namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]⟩, ⟨72, []⟩) := by
-  let at1 := tokenLook ⟨.str, (literal "\"scope\""), 1⟩ (repeatedBytes.drop 8)
-  let at8 := tokenLook ⟨.colon, [58], 8⟩ (repeatedBytes.drop 9)
-  let at9 := tokenLook ⟨.openBrace, [123], 9⟩ (repeatedBytes.drop 10)
-  let at26 := tokenLook ⟨.comma, [44], 26⟩ (repeatedBytes.drop 27)
-  let at27 := tokenLook ⟨.str, (literal "\"page\""), 27⟩ (repeatedBytes.drop 33)
-  let at33 := tokenLook ⟨.colon, [58], 33⟩ (repeatedBytes.drop 34)
-  let at34 := tokenLook ⟨.openBrace, [123], 34⟩ (repeatedBytes.drop 35)
-  let at71 := tokenLook ⟨.closeBrace, [125], 71⟩ []
-  have key27 : wireKey at27 [literal "scope"] = .success (literal "page") := by
-    exact wrJLiteralWireKey "page" wrJNamePage 27 (repeatedBytes.drop 34) [literal "scope"]
-      (by decide) (by decide)
-  have members27 := wireLastMember 70 1 3 [literal "scope"]
-    at27 at33 at34 at71 (literal "page") ⟨6, 2, [namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]⟩ ⟨71, (repeatedBytes.drop 71)⟩
-    key27 wrJRepeatedStep33 rfl wrJRepeatedStep34 wrJRepeatedWire34 wrJRepeatedStep71 rfl
-  have key1 : wireKey at1 [] = .success (literal "scope") := by
-    exact wrJLiteralWireKey "scope" wrJNameScope 1 (repeatedBytes.drop 9) []
-      (by decide) (by decide)
-  have members1 := wireMoreMembers 71 1 1 []
-    at1 at8 at9 at26 at27 (literal "scope") ⟨3, 2, [namedEvent 2 "projectId" 1]⟩
-    ⟨6, 2, [namedEvent 1 "page" 2, namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]⟩ ⟨26, (repeatedBytes.drop 26)⟩ ⟨72, []⟩
-    key1 wrJRepeatedStep8 rfl wrJRepeatedStep9 wrJRepeatedWire9
-    wrJRepeatedStep26 rfl wrJRepeatedStep27 members27
-  exact wireNonemptyObject 72 0 0 0 (repeatedBytes.drop 1) at1
-    ⟨6, 2, [namedEvent 1 "scope" 1, namedEvent 2 "projectId" 1, namedEvent 1 "page" 2, namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]⟩ ⟨72, []⟩ (by decide) (by decide) wrJRepeatedStep1
-    (show K.str ≠ K.closeBrace by decide) members1
+      .success (⟨6, 2, [namedEvent 1 "scope" 1, namedEvent 2 "projectId" 1, namedEvent 1 "page" 2, namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]⟩, ⟨72, []⟩) :=
+  wrJRepeatedWire0At 66
+
+private theorem wrJRepeatedCore0At (q : Nat) :
+    coreValue (q + 7) 0 (tokenLook ⟨.openBrace, [123], 0⟩ (repeatedBytes.drop 1)) =
+      .success (J.obj [(literal "scope", J.obj [(literal "projectId", J.str (literal "P"))]), (literal "page", J.obj [(literal "pageSize", J.integer 1000), (literal "nextPageToken", J.str (literal "P"))])], ⟨0, 2, [namedEvent 1 "scope" 1, namedEvent 2 "projectId" 1, namedEvent 1 "page" 2, namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]⟩,
+        tokenLook ⟨.eof, [], 72⟩ [] (some .eof)) := by
+  let at1 : Look := tokenLook ⟨.str, (literal "\"scope\""), 1⟩ (repeatedBytes.drop 8)
+  let at8 : Look := tokenLook ⟨.colon, [58], 8⟩ (repeatedBytes.drop 9)
+  let at9 : Look := tokenLook ⟨.openBrace, [123], 9⟩ (repeatedBytes.drop 10)
+  let at26 : Look := tokenLook ⟨.comma, [44], 26⟩ (repeatedBytes.drop 27)
+  let at27 : Look := tokenLook ⟨.str, (literal "\"page\""), 27⟩ (repeatedBytes.drop 33)
+  let at33 : Look := tokenLook ⟨.colon, [58], 33⟩ (repeatedBytes.drop 34)
+  let at34 : Look := tokenLook ⟨.openBrace, [123], 34⟩ (repeatedBytes.drop 35)
+  let at71 : Look := tokenLook ⟨.closeBrace, [125], 71⟩ []
+  let at72 : Look := tokenLook ⟨.eof, [], 72⟩ [] (some .eof)
+  have after1 : next at1.after = .success at8 :=
+    wrJRepeatedReadAfter (tok := ⟨.str, (literal "\"scope\""), 1⟩)
+      (err := none) (s := 8) rfl wrJRepeatedStep8
+  have after8 : next at8.after = .success at9 :=
+    wrJRepeatedReadAfter (tok := ⟨.colon, [58], 8⟩)
+      (err := none) (s := 9) rfl wrJRepeatedStep9
+  have after26 : next at26.after = .success at27 :=
+    wrJRepeatedReadAfter (tok := ⟨.comma, [44], 26⟩)
+      (err := none) (s := 27) rfl wrJRepeatedStep27
+  have after27 : next at27.after = .success at33 :=
+    wrJRepeatedReadAfter (tok := ⟨.str, (literal "\"page\""), 27⟩)
+      (err := none) (s := 33) rfl wrJRepeatedStep33
+  have after33 : next at33.after = .success at34 :=
+    wrJRepeatedReadAfter (tok := ⟨.colon, [58], 33⟩)
+      (err := none) (s := 34) rfl wrJRepeatedStep34
+  have after71 : next at71.after = .success at72 := by
+    have stepped : next (C.mk 72 ([] : Bytes)) = .success at72 :=
+      (congrArg (fun suffix : Bytes => next (C.mk 72 suffix))
+        wrJRepeatedSuffix72).symm.trans wrJRepeatedStep72
+    exact wrJRepeatedReadAfter (tok := ⟨.closeBrace, [125], 71⟩)
+      (err := none) (s := 72) rfl stepped
+  have key27 : coreRead at27.token.raw = some (literal "page") :=
+    (congrArg coreRead wrJRepeatedKeyRaw27).trans
+      (nextLiteralKey "page" wrJNamePage 27 (repeatedBytes.drop 34)).2.2
+  have key1 : coreRead at1.token.raw = some (literal "scope") :=
+    (congrArg coreRead wrJRepeatedKeyRaw1).trans
+      (nextLiteralKey "scope" wrJNameScope 1 (repeatedBytes.drop 9)).2.2
+  have members27 := coreLastMember (q + 4) 1 [(literal "scope", J.obj [(literal "projectId", J.str (literal "P"))])] true
+    at27 at33 at34 at71 (literal "page") (J.obj [(literal "pageSize", J.integer 1000), (literal "nextPageToken", J.str (literal "P"))]) ⟨1, 2, [namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]⟩
+    rfl key27 after27 rfl after33 (wrJRepeatedCore34At q) rfl (by decide)
+  have members1 := coreMoreMembers (q + 5) 1 [] [(literal "scope", J.obj [(literal "projectId", J.str (literal "P"))]), (literal "page", J.obj [(literal "pageSize", J.integer 1000), (literal "nextPageToken", J.str (literal "P"))])] false false
+    at1 at8 at9 at26 at27 at71 (literal "scope") (J.obj [(literal "projectId", J.str (literal "P"))])
+    ⟨1, 2, [namedEvent 2 "projectId" 1]⟩ 2 [namedEvent 1 "page" 2, namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]
+    rfl key1 after1 rfl after8 (wrJRepeatedCore9At (q + 2))
+    rfl (by decide) after26 members27
+  exact coreObject (q + 6) 0 0 (repeatedBytes.drop 1) at1 at71 at72
+    [(literal "scope", J.obj [(literal "projectId", J.str (literal "P"))]), (literal "page", J.obj [(literal "pageSize", J.integer 1000), (literal "nextPageToken", J.str (literal "P"))])] 2 [namedEvent 1 "scope" 1, namedEvent 2 "projectId" 1, namedEvent 1 "page" 2, namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]
+    (by decide) wrJRepeatedStep1 members1 rfl after71
 
 private theorem wrJRepeatedCore0 :
     coreValue 73 0 (tokenLook ⟨.openBrace, [123], 0⟩ (repeatedBytes.drop 1)) =
       .success (J.obj [(literal "scope", J.obj [(literal "projectId", J.str (literal "P"))]), (literal "page", J.obj [(literal "pageSize", J.integer 1000), (literal "nextPageToken", J.str (literal "P"))])], ⟨0, 2, [namedEvent 1 "scope" 1, namedEvent 2 "projectId" 1, namedEvent 1 "page" 2, namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]⟩,
-        tokenLook ⟨.eof, [], 72⟩ [] (some .eof)) := by
-  let at1 := tokenLook ⟨.str, (literal "\"scope\""), 1⟩ (repeatedBytes.drop 8)
-  let at8 := tokenLook ⟨.colon, [58], 8⟩ (repeatedBytes.drop 9)
-  let at9 := tokenLook ⟨.openBrace, [123], 9⟩ (repeatedBytes.drop 10)
-  let at26 := tokenLook ⟨.comma, [44], 26⟩ (repeatedBytes.drop 27)
-  let at27 := tokenLook ⟨.str, (literal "\"page\""), 27⟩ (repeatedBytes.drop 33)
-  let at33 := tokenLook ⟨.colon, [58], 33⟩ (repeatedBytes.drop 34)
-  let at34 := tokenLook ⟨.openBrace, [123], 34⟩ (repeatedBytes.drop 35)
-  let at71 := tokenLook ⟨.closeBrace, [125], 71⟩ []
-  let at72 := tokenLook ⟨.eof, [], 72⟩ [] (some .eof)
-  have members27 := coreLastMember 70 1 [(literal "scope", J.obj [(literal "projectId", J.str (literal "P"))])] true
-    at27 at33 at34 at71 (literal "page") (J.obj [(literal "pageSize", J.integer 1000), (literal "nextPageToken", J.str (literal "P"))]) ⟨1, 2, [namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]⟩
-    rfl (nextLiteralKey "page" wrJNamePage 27 (repeatedBytes.drop 34)).2.2 wrJRepeatedStep33 rfl wrJRepeatedStep34 wrJRepeatedCore34 rfl (by decide)
-  have members1 := coreMoreMembers 71 1 [] [(literal "scope", J.obj [(literal "projectId", J.str (literal "P"))]), (literal "page", J.obj [(literal "pageSize", J.integer 1000), (literal "nextPageToken", J.str (literal "P"))])] false false
-    at1 at8 at9 at26 at27 at71 (literal "scope") (J.obj [(literal "projectId", J.str (literal "P"))])
-    ⟨1, 2, [namedEvent 2 "projectId" 1]⟩ 2 [namedEvent 1 "page" 2, namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]
-    rfl (nextLiteralKey "scope" wrJNameScope 1 (repeatedBytes.drop 9)).2.2 wrJRepeatedStep8 rfl wrJRepeatedStep9 wrJRepeatedCore9
-    rfl (by decide) wrJRepeatedStep27 members27
-  exact coreObject 72 0 0 (repeatedBytes.drop 1) at1 at71 at72
-    [(literal "scope", J.obj [(literal "projectId", J.str (literal "P"))]), (literal "page", J.obj [(literal "pageSize", J.integer 1000), (literal "nextPageToken", J.str (literal "P"))])] 2 [namedEvent 1 "scope" 1, namedEvent 2 "projectId" 1, namedEvent 1 "page" 2, namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]
-    (by decide) wrJRepeatedStep1 members1 rfl wrJRepeatedStep72
+        tokenLook ⟨.eof, [], 72⟩ [] (some .eof)) :=
+  wrJRepeatedCore0At 66
 
 private theorem wrJRepeatedHead :
     repeatedBytes.head? = some 123 := rfl
@@ -671,6 +1086,20 @@ private theorem wrJRepeatedBound :
     repeatedBytes.length ≤ 65536 := by
   rw [wrJRepeatedLength] <;> decide
 
+private theorem wrJRepeatedFinishAtLength (b : Bytes) (m limit : Nat) (l : Look)
+    (w : W) (p : P) (es : List (Bytes × J)) :
+    b.length = m → b.head? = some 123 → CanonicalUtf8 b → b.length ≤ limit →
+    next ⟨0, b⟩ = .success l →
+    wireValue (m + 1) 0 0 l = .success (w, ⟨m, []⟩) →
+    coreValue (m + 1) 0 l =
+      .success (.obj es, p, tokenLook ⟨.eof, [], m⟩ [] (some .eof)) →
+    preflight limit b = .success (w, ⟨.eof, [], m⟩) ∧
+    parseCore b = .success (.obj es, p, ⟨.eof, [], m⟩) ∧
+    wireObject limit b = .success (.obj es) := by
+  intro length
+  subst m
+  exact parseFinishFromWalks b limit l w p es
+
 private theorem repeatedPasses :
     let b := repeatedBytes
     let walk := ⟨6, 2, [namedEvent 1 "scope" 1, namedEvent 2 "projectId" 1,
@@ -679,12 +1108,13 @@ private theorem repeatedPasses :
     preflight 65536 b = .success (walk, finish) ∧
     parseCore b = .success (repeatedObject, ⟨0, walk.peak, walk.events⟩, finish) ∧
     wireObject 65536 b = .success (repeatedObject) := by
-  exact parseFinishFromWalks repeatedBytes 65536 (tokenLook ⟨.openBrace, [123], 0⟩ (repeatedBytes.drop 1))
+  have passes := wrJRepeatedFinishAtLength repeatedBytes 72 65536 (tokenLook ⟨.openBrace, [123], 0⟩ (repeatedBytes.drop 1))
     ⟨6, 2, [namedEvent 1 "scope" 1, namedEvent 2 "projectId" 1, namedEvent 1 "page" 2, namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]⟩
     ⟨0, 2, [namedEvent 1 "scope" 1, namedEvent 2 "projectId" 1, namedEvent 1 "page" 2, namedEvent 2 "pageSize" 1, namedEvent 2 "nextPageToken" 2]⟩
     [(literal "scope", J.obj [(literal "projectId", J.str (literal "P"))]), (literal "page", J.obj [(literal "pageSize", J.integer 1000), (literal "nextPageToken", J.str (literal "P"))])]
-    wrJRepeatedHead wrJRepeatedCanonical wrJRepeatedBound wrJRepeatedStep0
+    wrJRepeatedLength wrJRepeatedHead wrJRepeatedCanonical wrJRepeatedBound wrJRepeatedStep0
     wrJRepeatedWire0 wrJRepeatedCore0
+  exact ⟨passes.1, passes.2.1, passes.2.2⟩
 
 private theorem wrJRepeatedExpected :
     expected .tasksList repeatedRequest.tail = repeatedObject := rfl
@@ -711,19 +1141,24 @@ private theorem repeatedTypedResult (t : Ranges) :
     repeatedPasses.1, repeatedPasses.2.1, repeatedPasses.2.2, wrJRepeatedMeasured⟩
 
 private theorem wrJRepeatedStopTail25 :
-    repeatedBytes.drop 25 = (literal "},\"page\":{\"pageSize\":1000,\"nextPageToken\":\"P\"}}") := rfl
+    repeatedBytes.drop 25 = (literal "},\"page\":{\"pageSize\":1000,\"nextPageToken\":\"P\"}}") :=
+  wrJRepeatedRight25.trans rfl
 
 private theorem wrJRepeatedStopTail50 :
-    repeatedBytes.drop 50 = (literal ",\"nextPageToken\":\"P\"}}") := rfl
+    repeatedBytes.drop 50 = (literal ",\"nextPageToken\":\"P\"}}") :=
+  wrJRepeatedRight50.trans rfl
 
 private theorem wrJRepeatedStopTail51 :
-    repeatedBytes.drop 51 = (literal "\"nextPageToken\":\"P\"}}") := rfl
+    repeatedBytes.drop 51 = (literal "\"nextPageToken\":\"P\"}}") :=
+  wrJRepeatedRight51.trans rfl
 
 private theorem wrJRepeatedStopTail70 :
-    repeatedBytes.drop 70 = [125, 125] := rfl
+    repeatedBytes.drop 70 = [125, 125] :=
+  wrJRepeatedRight70.trans rfl
 
 private theorem wrJRepeatedStopTail71 :
-    repeatedBytes.drop 71 = [125] := rfl
+    repeatedBytes.drop 71 = [125] :=
+  wrJRepeatedRight71.trans rfl
 
 private theorem repeatedTokenStops :
     next ⟨22, repeatedBytes.drop 22⟩ =
