@@ -6924,7 +6924,7 @@ python -B tests/app_shell/checks_test.py
 python -B tests/app_shell/check.py source
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in appservice:18 appmodel:11 appshell/decide:8 appshell:19 appscreens/runs:23 cmd/noko-app:6; do
+  for row in appservice:18 appmodel:13 appshell/decide:8 appshell:20 appscreens/runs:23 cmd/noko-app:6; do
     package="${row%:*}"; count="${row#*:}"; label=$(echo "$package" | tr / -)
     fixture=$(mktemp -d "$d/$mode/$label.XXXXXXXX")
     # The mutation controls, and appservice below, run the kept binary again.
@@ -7070,7 +7070,7 @@ python -B scripts/migration/formal.py .raven/raven lean prove "$proof"
 python -B tests/app_workflows/check.py source
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in appscreens/flows/canvas:10 appscreens/flows:33; do
+  for row in appscreens/flows/canvas:10 appscreens/flows:35; do
     package="${row%:*}"; count="${row#*:}"; label=$(echo "$package" | tr / -)
     fixture=$(mktemp -d "$d/$mode/$label.XXXXXXXX")
     python -B tests/app_shell/harness.py first-run "$package" "$count" "$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" -keep-executable
@@ -7108,7 +7108,7 @@ python -B tests/app_instances/gate.py source
 python -B tests/app_instances/webhost_client_test.py
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in appscreens/fence:6 appscreens/instances:26 appscreens/settings:23; do
+  for row in appscreens/fence:6 appscreens/instances:27 appscreens/settings:23; do
     package="${row%:*}"; count="${row#*:}"; label=$(echo "$package" | tr / -)
     fixture=$(mktemp -d "$d/$mode/$label.XXXXXXXX")
     python -B tests/app_shell/harness.py first-run "$package" "$count" "$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" -keep-executable
