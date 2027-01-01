@@ -261,6 +261,90 @@ rendering_is_sorted_and_all_or_nothing :: proc(t: ^testing.T) {
 		n, failure = render(.Completed, .Pass, 1, false, transmute([]u8)text, dst[:], context.allocator)
 		testing.expect(t, n == 0 && failure == .Execution)
 	}
+	named_reply_values(t)
+}
+
+@(private = "file")
+named_reply_values :: proc(t: ^testing.T) {
+	for c in ([?]struct{kind: Reply_Value, src, want: string}{
+		{.Absent, "", "null"},
+		{.Text, `{"x":1}`, "\"{\\\"x\\\":1}\""},
+		{.Text, " \n\r\t\b\f\x01\"\\雪😀� ", `" \n\r\t\b\f\u0001\"\\雪😀� "`},
+		{.Object, " \r\n { } \t ", "{}"},
+		{.Object,
+			`{"雪":"雪","z":[false,null,{"y":-0,"a":1.50E+009}],"\u0061":123456789012345678901234567890,"é":true}`,
+			`{"a":123456789012345678901234567890,"z":[false,null,{"a":1.50E+009,"y":-0}],"é":true,"雪":"雪"}`},
+		{.Object, `{"\uD83D\uDE00":"\/","\u0000":"\u0000","\uFFFD":"\ufffd"}`,
+			`{"\u0000":"\u0000","�":"�","😀":"/"}`},
+	}) {
+		dst: [256]u8
+		n, failure := encode_reply_value(c.kind, transmute([]u8)c.src, dst[:len(c.want)], context.allocator)
+		testing.expect_value(t, failure, Failure.None)
+		testing.expect_value(t, n, len(c.want))
+		testing.expect_value(t, string(dst[:n]), c.want)
+		named_reply_refused(t, c.kind, c.src, dst[:len(c.want) - 1])
+	}
+
+	dst: [MAX_REPLY_VALUE_BYTES]u8
+	named_reply_refused(t, .Invalid, "{}", dst[:])
+	named_reply_refused(t, .Absent, "null", dst[:])
+	named_reply_refused(t, .Absent, "", nil)
+	for src in ([?]string{"", " \t\n\u3000", "a\x00b", "\xff", "\xc0\xaf", "\xed\xa0\x80"}) {
+		named_reply_refused(t, .Text, src, dst[:])
+	}
+	for src in ([?]string{
+		"", "null", "true", "42", `"text"`, "[]", "{", "{}{}", "{}\x00", "{}x",
+		"{\"x\":\"\x00\"}", "{\"x\":\"\t\"}", "{\"x\":\"\xff\"}",
+		`{"a":1,}`, `{"n":01}`, `{"n":1.}`, `{"n":1e+}`,
+		`{"a":1,"a":2}`, `{"z":[{"a":1,"\u0061":2}]}`, `{"😀":1,"\uD83D\uDE00":2}`,
+		`{"x":"\x"}`, `{"x":"\u00xz"}`, `{"x":"\ud800"}`, `{"x":"\udc00"}`, `{"x":"\ud800\u0041"}`,
+	}) {
+		named_reply_refused(t, .Object, src, dst[:])
+	}
+
+	for arrays in MAX_DEPTH - 1 ..= MAX_DEPTH {
+		open := strings.repeat("[", arrays, context.temp_allocator)
+		close := strings.repeat("]", arrays, context.temp_allocator)
+		src := strings.concatenate({`{"x":`, open, close, "}"}, context.temp_allocator)
+		if arrays == MAX_DEPTH {
+			named_reply_refused(t, .Object, src, dst[:])
+		} else {
+			n, failure := encode_reply_value(.Object, transmute([]u8)src, dst[:], context.allocator)
+			testing.expect_value(t, failure, Failure.None)
+			testing.expect_value(t, string(dst[:n]), src)
+		}
+	}
+
+	boundary: [MAX_LITERAL_BYTES + 1]u8
+	for &b in boundary do b = 1
+	n, failure := encode_reply_value(.Text, boundary[:MAX_LITERAL_BYTES], dst[:], context.allocator)
+	testing.expect_value(t, failure, Failure.None)
+	testing.expect_value(t, n, len(dst))
+	want := strings.repeat(`\u0001`, MAX_LITERAL_BYTES, context.temp_allocator)
+	testing.expect_value(t, string(dst[:n]), strings.concatenate({"\"", want, "\""}, context.temp_allocator))
+	named_reply_refused(t, .Text, string(boundary[:MAX_LITERAL_BYTES]), dst[:len(dst) - 1])
+	named_reply_refused(t, .Text, string(boundary[:]), dst[:])
+
+	for &b in boundary do b = ' '
+	boundary[0], boundary[1] = '{', '}'
+	n, failure = encode_reply_value(.Object, boundary[:MAX_LITERAL_BYTES], dst[:], context.allocator)
+	testing.expect_value(t, failure, Failure.None)
+	testing.expect_value(t, string(dst[:n]), "{}")
+	named_reply_refused(t, .Object, string(boundary[:]), dst[:])
+}
+
+@(private = "file")
+named_reply_refused :: proc(t: ^testing.T, kind: Reply_Value, src: string, dst: []u8) {
+	for &b in dst do b = 0xA5
+	n, failure := encode_reply_value(kind, transmute([]u8)src, dst, context.allocator)
+	testing.expect_value(t, n, 0)
+	testing.expect_value(t, failure, Failure.Execution)
+	for b in dst {
+		if b != 0 {
+			testing.expect(t, false, "refused reply left bytes in dst")
+			break
+		}
+	}
 }
 
 @(private = "file")
@@ -303,11 +387,34 @@ every_allocation_failure_is_reported_and_released :: proc(t: ^testing.T) {
 		if failure == .None {
 			testing.expect(t, limit > 0)
 			plugin_allocations(t)
+			named_reply_allocations(t)
 			return
 		}
 		testing.expect_value(t, failure, Failure.Out_Of_Memory)
 	}
 	testing.expect(t, false, "allocation failure sweep did not finish")
+}
+
+@(private = "file")
+named_reply_allocations :: proc(t: ^testing.T) {
+	// The nested array grows both the node table and the member table.
+	src := `{"b":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17],"a":{"x":"雪"}}`
+	want := `{"a":{"x":"雪"},"b":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17]}`
+	for limit in 0 ..< 100 {
+		f := Failing{context.allocator, limit}
+		dst: [128]u8
+		for &b in dst do b = 0xA5
+		n, failure := encode_reply_value(.Object, transmute([]u8)src, dst[:], {failing_proc, &f})
+		if failure == .None {
+			testing.expect(t, limit > 0)
+			testing.expect_value(t, string(dst[:n]), want)
+			return
+		}
+		testing.expect_value(t, failure, Failure.Out_Of_Memory)
+		testing.expect_value(t, n, 0)
+		testing.expect(t, dst == [128]u8{})
+	}
+	testing.expect(t, false, "named reply allocation failure sweep did not finish")
 }
 
 @(private = "file")
