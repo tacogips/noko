@@ -64,7 +64,9 @@ saved_selection_guards :: proc(t: ^testing.T) {
 		{"download without destination or sink", saved(.Attachments_Download, {.ID, "A"})},
 		{"extra sink", saved(.Attachments_Get, {.ID, "A"}, {.Sink_Grant, "/a"})},
 		{"extra destination and sink", saved(.Attachments_Get, {.ID, "A"}, {.Destination, "/a"}, {.Sink_Grant, "/a"})},
-	}) do expect_selection_refusal(t, row.label, row.view)
+	}) {
+		expect_selection_refusal(t, row.label, row.view)
+	}
 }
 
 @(test)

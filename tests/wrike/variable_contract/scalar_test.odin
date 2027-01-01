@@ -19,7 +19,9 @@ saved_page_size_spelling :: proc(t: ^testing.T) {
 	for bad in ([?]string{
 		"0", "1001", "-1", "+", "_", "+_", "_+1", " 1", "1 ", "1x", "0x1", "1.0",
 		"١", "1\x00", "18446744073709551615", "18446744073709551617",
-	}) do expect_request_refusal(t, bad, saved(.Tasks_List, {.Tenant, "X"}, {.Page_Size, bad}))
+	}) {
+		expect_request_refusal(t, bad, saved(.Tasks_List, {.Tenant, "X"}, {.Page_Size, bad}))
+	}
 }
 
 @(test)
