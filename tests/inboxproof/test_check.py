@@ -10,13 +10,20 @@ import sys
 from subprocess import CompletedProcess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import patch, sentinel
 
 import check
 import history
 import inventory as ledger
 import native_tests
 import proof_dispatch as dispatch
+
+
+INTERMEDIATE_RAVEN_PINS = (
+    "ee1d3f79ef077415b4bff008fcad095c751739e8",
+    "e0851f18809aa5d31da3bed1ff44919a016f90e5",
+    "a93bc4b941bea01f0fa07d0e991bad1aad8beb4e",
+)
 
 
 def report(test, failed=False):
@@ -90,6 +97,32 @@ def captured_negative(selector):
 
 
 class InboxPlan(unittest.TestCase):
+    def test_stage_admits_only_current_raven_before_compiler_lookup(self):
+        with (
+            patch.object(check.sys, "platform", "darwin"),
+            patch.object(check.os, "chdir"),
+            patch.object(check, "git", side_effect=["", "f" * 40] * 5),
+            patch.object(check, "check_declarations"),
+            patch.object(dispatch, "_origin") as origin,
+            patch.object(check.shutil, "which", return_value=None) as which,
+        ):
+            formal = origin.return_value.formal
+            formal.selected_raven.return_value = (sentinel.raven, sentinel.owner)
+            for revision in (ledger.RAVEN_PIN, *INTERMEDIATE_RAVEN_PINS):
+                with self.subTest(revision=revision):
+                    formal.selected_revision.return_value = revision
+                    with self.assertRaisesRegex(dispatch.Rejected, "Inbox requires the reviewed Raven revision"):
+                        check.stage()
+                    formal.selected_revision.assert_called_once_with(sentinel.owner)
+                    formal.selected_revision.reset_mock()
+                    which.assert_not_called()
+
+            formal.selected_revision.return_value = ledger.CURRENT_RAVEN_PIN
+            with self.assertRaisesRegex(dispatch.Rejected, "prepared Odin compiler is unavailable"):
+                check.stage()
+            formal.selected_revision.assert_called_once_with(sentinel.owner)
+            which.assert_called_once_with("odin")
+
     def test_checkout_declarations_and_frozen_totals(self):
         check.check_declarations(check.ROOT)
         rows = ledger.trace_rows()
@@ -421,6 +454,21 @@ class InboxTranscripts(unittest.TestCase):
 
 
 class InboxHistory(unittest.TestCase):
+    def test_archived_origins_admit_only_archive_raven_including_archived_current(self):
+        raw = (check.HERE / "regressions/v1/manifest.json").read_bytes()
+        manifest = history.canonical_document(raw)
+        for case, entry in {**manifest["cases"], "current": manifest["current"]}.items():
+            origins = entry["origins"]
+            commits = {lane: origin["commit"] for lane, origin in origins.items()}
+            history.origin_table(origins, commits)
+            for revision in (*INTERMEDIATE_RAVEN_PINS, ledger.CURRENT_RAVEN_PIN):
+                with self.subTest(case=case, revision=revision):
+                    changed = deepcopy(origins)
+                    changed["reply/named"]["raven"] = revision
+                    with self.assertRaisesRegex(dispatch.Rejected,
+                                                "wrong Inbox history archived generator identity"):
+                        history.origin_table(changed, commits)
+
     def audit_fixture(self):
         return {
             "version": 1, "manifestSha256": ledger.MANIFEST_SHA256,

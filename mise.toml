@@ -5,7 +5,7 @@ python = "3.13.18"
 odin = "dev-2026-12"
 
 [tools."github:quint-co/quint"]
-version = "0.35.0"
+version = "0.35.1"
 format = "raw"
 bin = "quint"
 
@@ -106,8 +106,9 @@ sources = [
   "vendor/raven/ir/args/*.odin",
   "vendor/raven/cli/raven-builds.md",
   "vendor/raven/support/*.odin",
+  "vendor/raven/support/build_raven.py",
   "vendor/raven/formal/*.odin",
-  "vendor/raven/formal/veil_fixture.json",
+  "vendor/raven/formal/veil_fixture*.json",
   "vendor/raven/formal/veil_testdata/*.json",
   "vendor/raven/reuse/*.odin",
   "vendor/raven/reuse/rule/*.odin",

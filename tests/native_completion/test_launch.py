@@ -29,6 +29,7 @@ MODE = check_modes.VARIABLE
 HEAD = "a" * 40
 RAVEN_PIN = re.search(r'^INITIAL_REVISION = "([0-9a-f]{40})"$',
                       (ROOT / "scripts/raven-setup.py").read_text(), re.M)[1]
+PREVIOUS_RAVEN_PIN = "9fb5bc05a5e8e5299daec843e15e59b1f72c0258"
 QUERY_LABELS = ["raven-home", "raven-builds-path"]
 SYSTEM = "/usr/bin:/bin"
 ARM64 = b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01" + bytes(24)
@@ -740,6 +741,17 @@ class LaunchFixture(unittest.TestCase):
         self.fault("resolve-receipt-drift")
         self.assert_before_evidence(self.invoke("desktop"))
         self.assertEqual([row["argv"][0] for row in self.records("resolver")], ["home"])
+
+    def test_resolver_rejects_previous_raven_pin_before_query(self):
+        self.fault("policy-query-failure")
+        self.assert_before_evidence(self.invoke("desktop"), 48)
+        queries = self.records("resolver")
+        self.assertEqual([row["argv"][0] for row in queries], ["home", "builds"])
+
+        receipt = json.loads(self.bootstrap_receipt.read_bytes())
+        self.bootstrap_receipt.write_text(json.dumps(dict(receipt, pin=PREVIOUS_RAVEN_PIN)))
+        self.assert_before_evidence(self.invoke("desktop"))
+        self.assertEqual(self.records("resolver"), queries)
 
     def test_resolver_refusals_leave_no_evidence_and_report_exact_status(self):
         self.layout("absent")

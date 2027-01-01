@@ -37,7 +37,7 @@ class Placement(unittest.TestCase):
             for name, body in {
                 'mise': 'shift 2\nexec "$@"',
                 'odin': 'for arg do case "$arg" in -out:*) p=${arg#-out:}; printf \'#!/bin/sh\\nprintf "%%s\\n" "$@" >> "$REPLAY_INPUTS"\\nexit 0\\n\' > "$p"; chmod +x "$p";; esac; done',
-                'quint': 'if test "$1" = --version; then echo 0.35.0; fi\n'
+                'quint': 'if test "$1" = --version; then echo 0.35.1; fi\n'
                          'if test "$1" = test; then for arg do case "$arg" in *"{test}"*) for name in fixture success denied double_close; do p=$(printf "%s" "$arg" | sed "s/{test}/${name}_run/"); echo \'{"states":[{}, {}, {}, {"accepted":true}]}\' > "$p"; done;; esac; done; fi',
             }.items():
                 path = bin_dir / name

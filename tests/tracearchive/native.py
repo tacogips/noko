@@ -21,7 +21,7 @@ from evidence import InputFiles, Receipts, Result, key_for, restore, write_json
 
 ROOT = Path(__file__).resolve().parents[2]
 VENDOR = ROOT / "vendor/raven"
-PIN = "9fb5bc05a5e8e5299daec843e15e59b1f72c0258"
+PIN = "9c689bf12b316b184138447ec91661d797d20ef4"
 GATE = "examples/gate_controller"
 RATE = "examples/rate_limiter"
 GATE_SPEC = "specs/gate_controller_spec.qnt"

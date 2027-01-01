@@ -523,7 +523,8 @@ def stage():
     require(history.hex_id(ledger.AUDIT_SHA256), "independent Inbox history audit is not pinned")
     formal = dispatch._origin().formal
     raven, owner = formal.selected_raven()
-    require(formal.selected_revision(owner) == ledger.RAVEN_PIN, "Inbox requires the reviewed Raven revision")
+    require(formal.selected_revision(owner) == ledger.CURRENT_RAVEN_PIN,
+            "Inbox requires the reviewed Raven revision")
     odin = shutil.which("odin")
     require(odin is not None, "prepared Odin compiler is unavailable")
     openssl = shutil.which("openssl", path=os.defpath)

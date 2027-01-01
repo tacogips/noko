@@ -12,7 +12,7 @@ proof and model checks listed here. CLI process acceptance, flowplan, local and
 planhost suites are owned by their own gate commands.
 
 Stages
-  tools        pinned quint 0.35.0 (standalone), raven, odin, source files
+  tools        pinned quint 0.35.1 (standalone), raven, odin, source files
   baseline     hashes of the protected design, model, proof and production files
   deps         flowplan stays free of flowrun, the kernel has no imports,
                the replay package imports only public flowrun names
@@ -244,14 +244,14 @@ class Gate:
                 out = subprocess.run([str(real), "--version"], capture_output=True, text=True, timeout=60).stdout
             except (OSError, subprocess.TimeoutExpired):
                 continue
-            if "0.35.0" in out:
+            if "0.35.1" in out:
                 return real
         return None
 
     def stage_tools(self):
         self.stage("tools")
         self.quint = self.find_quint()
-        self.need(self.quint is not None, "no standalone quint 0.35.0 on PATH (a missing tool is a failure)")
+        self.need(self.quint is not None, "no standalone quint 0.35.1 on PATH (a missing tool is a failure)")
         self.env["PATH"] = str(self.quint.parent) + os.pathsep + self.env.get("PATH", "")
         raven = ROOT / ".raven" / "raven"
         self.need(raven.is_file() and os.access(raven, os.X_OK), f"missing pinned {raven}")

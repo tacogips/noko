@@ -12,7 +12,7 @@ exit 1. Only a complete run exits 0. It claims nothing beyond the checks below.
 Process acceptance and the store and host suites have their own gate commands.
 
 Stages
-  tools      pinned quint 0.35.0 (standalone), raven, odin and the source files
+  tools      pinned quint 0.35.1 (standalone), raven, odin and the source files
   deps       placement imports nothing, placementstore imports only placement,
              workerhost stays free of runhost, providers and the terminal UI
   proof      compiled Placement.lean with axiom audit and no sorry or admit
@@ -235,14 +235,14 @@ class Gate:
                 out = subprocess.run([str(real), "--version"], capture_output=True, text=True, timeout=60).stdout
             except (OSError, subprocess.TimeoutExpired):
                 continue
-            if "0.35.0" in out:
+            if "0.35.1" in out:
                 return real
         return None
 
     def stage_tools(self):
         self.stage("tools")
         self.quint = self.find_quint()
-        self.need(self.quint is not None, "no standalone quint 0.35.0 on PATH (a missing tool is a failure)")
+        self.need(self.quint is not None, "no standalone quint 0.35.1 on PATH (a missing tool is a failure)")
         self.env["PATH"] = str(self.quint.parent) + os.pathsep + self.env.get("PATH", "")
         raven = ROOT / ".raven" / "raven"
         self.need(raven.is_file() and os.access(raven, os.X_OK), f"missing pinned {raven}")

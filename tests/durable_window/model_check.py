@@ -20,7 +20,7 @@ This gate does not exercise prepare, the runstore image, runhost consume_start,
 the driver or the CLI. Those stages do not exist yet and are not claimed.
 
 Stages
-  tools        pinned quint 0.35.0 (standalone), raven, odin, source files
+  tools        pinned quint 0.35.1 (standalone), raven, odin, source files
   baseline     hashes of the protected production, model and design files
   deps         runstate keeps its boundary, the consumer imports only the
                allowed public packages and uses only public production names
@@ -285,14 +285,14 @@ class Gate:
                 out = subprocess.run([str(real), "--version"], capture_output=True, text=True, timeout=60).stdout
             except (OSError, subprocess.TimeoutExpired):
                 continue
-            if "0.35.0" in out:
+            if "0.35.1" in out:
                 return real
         return None
 
     def stage_tools(self):
         self.stage("tools")
         self.quint = self.find_quint()
-        self.need(self.quint is not None, "no standalone quint 0.35.0 on PATH (a missing tool is a failure)")
+        self.need(self.quint is not None, "no standalone quint 0.35.1 on PATH (a missing tool is a failure)")
         self.env["PATH"] = str(self.quint.parent) + os.pathsep + self.env.get("PATH", "")
         raven = ROOT / ".raven" / "raven"
         self.need(raven.is_file() and os.access(raven, os.X_OK), f"missing pinned {raven}")

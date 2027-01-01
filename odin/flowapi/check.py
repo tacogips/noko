@@ -212,7 +212,7 @@ def stage_consumer():
 
 
 def stage_model():
-    """Quint 0.35.0 (Rust backend): typecheck, named traces, invariant, simulation."""
+    """Quint 0.35.1 (Rust backend): typecheck, named traces, invariant, simulation."""
     spec = "odin/flowapi/flowapi.qnt"
     traces = RUN / "traces"
     traces.mkdir()
@@ -229,9 +229,9 @@ def stage_model():
     for name, cmd in steps:
         ok, out = run(name, cmd)
         good = good and ok
-        if name == "quint-version" and "0.35.0" not in out:
+        if name == "quint-version" and "0.35.1" not in out:
             good = False
-            say("  FAIL quint is not 0.35.0")
+            say("  FAIL quint is not 0.35.1")
         if name == "raven-simulate":
             if not ok:
                 say(out)

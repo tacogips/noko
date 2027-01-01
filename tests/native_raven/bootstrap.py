@@ -1,6 +1,7 @@
 """Offline integration controls for Noko's pinned Raven bootstrap."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from fnmatch import fnmatchcase
 import hashlib
 import json
 import os
@@ -16,9 +17,46 @@ import tomllib
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
-PIN = "9fb5bc05a5e8e5299daec843e15e59b1f72c0258"
-PREVIOUS_PIN = "34e8ab5e986db8e4a9298800ff6e6e4bdcc8a4a8"
+PIN = "9c689bf12b316b184138447ec91661d797d20ef4"
+PREVIOUS_PIN = "9fb5bc05a5e8e5299daec843e15e59b1f72c0258"
+STALE_PINS = (
+    PREVIOUS_PIN,
+    "34e8ab5e986db8e4a9298800ff6e6e4bdcc8a4a8",
+    "ee1d3f79ef077415b4bff008fcad095c751739e8",
+    "e0851f18809aa5d31da3bed1ff44919a016f90e5",
+    "a93bc4b941bea01f0fa07d0e991bad1aad8beb4e",
+)
 OLD = "15dfed5a8bc4a1f932357a1de2b3c5ca445a7133"
+FORMAL_PATTERNS = {
+    "formal/*.odin": 34,
+    "formal/veil_fixture*.json": 2,
+    "formal/veil_testdata/*.json": 13,
+}
+COMPILER_PATTERNS = (
+    "cli/*.odin",
+    "ir/args/*.odin",
+    "cli/raven-builds.md",
+    "support/*.odin",
+    "support/build_raven.py",
+    *FORMAL_PATTERNS,
+    "reuse/*.odin",
+    "reuse/rule/*.odin",
+    "ir/*.odin",
+    "ir/cmd/*.odin",
+    "ir/kernel/*.odin",
+    "quint-odin/*.odin",
+    "lean-odin/Audit.lean",
+    "lean-odin/runtime.c",
+    "tests/parity_native/spec/*.odin",
+)
+EMBEDDED_ONLY = {
+    "formal/veil_testdata/README.md": "43ae13022336e4f7248bd944846f9d16679e3369",
+    "formal/veil_testdata/coverage.qnt.txt": "7d8f7abc6bf0e29205f6a6075cb3659e79be4d66",
+    "formal/veil_testdata/definedness.qnt.txt": "73c0f1367df356b1231764fe572cf3862fa3d40b",
+    "formal/veil_testdata/reviewed.qnt.txt": "904efa4e02b33a628a28688a4157c4c3928eb32f",
+    "formal/veil_testdata/simulated.qnt.txt": "bb4d11d389cc166daee7f2755feaee70491b68e6",
+    "lean-odin/lean.odin": "3643a0259ad11a77cb003124900491fe154ccdac",
+}
 ALIASES = ("raven-ir", "raven-lean", "raven-quint")
 IR_PACKAGE = "examples/gate_controller"
 IR_SUMMARY = ("ok examples/gate_controller: package gate_controller, "
@@ -71,10 +109,10 @@ class NativeBootstrap(unittest.TestCase):
         self.bin = self.project / "bin"
         self.receipt = self.bin / ".raven-bootstrap.json"
 
-    def command(self, *args, code=0, env=None, cwd=None, log=False):
+    def command(self, *args, code=0, env=None, cwd=None, log=False, text=True):
         cwd = cwd or self.project
         result = subprocess.run(args, cwd=cwd, env=self.env if env is None else env,
-                                text=True, capture_output=True, timeout=180)
+                                text=text, capture_output=True, timeout=180)
         if log:
             print(f"{cwd}: {shlex.join(map(str, args))}\nexit {result.returncode}\n"
                   f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}", flush=True)
@@ -144,12 +182,46 @@ run = "echo should-not-run"
         self.assertEqual(self.command("git", "rev-parse", "HEAD", cwd=self.project / "vendor/raven").stdout.strip(), PIN)
         self.assertEqual(self.command("git", "status", "--porcelain", cwd=self.project / "vendor/raven").stdout, "")
         vendor = self.project / "vendor/raven"
-        formal = self.command("git", "ls-files", "-z", "--", "formal/*.odin", cwd=vendor).stdout
-        tracked_formal = {name: digest(vendor / name) for name in formal.split("\0") if name}
-        self.assertTrue(tracked_formal)
+        declared = tomllib.loads((self.project / "mise.toml").read_text())["tasks"]["build:raven"]["sources"]
+        self.assertEqual(declared, [f"vendor/raven/{pattern}" for pattern in COMPILER_PATTERNS])
+        tree = self.command("git", "ls-tree", "-rz", "--name-only", PIN, cwd=vendor).stdout
+        paths = [name.rpartition("/") for name in tree.rstrip("\0").split("\0")]
+        tracked_sources = {}
+        tracked_formal = {}
+        # Match each leaf only within its exact tree directory.
+        for pattern in COMPILER_PATTERNS:
+            directory, _, leaf = pattern.rpartition("/")
+            matches = [f"{parent}/{name}" for parent, _, name in paths
+                       if parent == directory and fnmatchcase(name, leaf)]
+            self.assertTrue(matches, pattern)
+            names = {}
+            for name in matches:
+                blob = self.command("git", "cat-file", "blob", f"{PIN}:{name}", cwd=vendor, text=False).stdout
+                names[name] = hashlib.sha256(blob).hexdigest()
+            tracked_sources.update(names)
+            if pattern in FORMAL_PATTERNS:
+                self.assertEqual(len(matches), FORMAL_PATTERNS[pattern], pattern)
+                tracked_formal.update(names)
+        self.assertEqual(len(tracked_sources), 210)
+        self.assertEqual(len(tracked_formal), 49)
         receipt_formal = {name: sha for name, sha in receipt["sources"].items()
                           if name.startswith("formal/")}
         self.assertEqual(receipt_formal, tracked_formal)
+        self.assertEqual(receipt["sources"], tracked_sources)
+        self.assertTrue(tracked_sources.keys().isdisjoint(EMBEDDED_ONLY))
+        for name, object_id in EMBEDDED_ONLY.items():
+            self.assertEqual(self.command("git", "rev-parse", f"{PIN}:{name}", cwd=vendor).stdout.strip(),
+                             object_id)
+            blob = self.command("git", "cat-file", "blob", object_id, cwd=vendor, text=False).stdout
+            self.assertEqual((vendor / name).read_bytes(), blob)
+        identity = self.command("git", "show", f"{PIN}:cli/reuse_identity.odin", cwd=vendor).stdout
+        loaded = set(re.findall(r'\{"(cli/[^"]+)", #load\("[^"]+"\)\}', identity))
+        directories = set(re.findall(r'#load_directory\("\.\./([^"]+)"\)', identity))
+        self.assertEqual(len(loaded), 95)
+        self.assertEqual(len(directories), 12)
+        loaded.update(f"{parent}/{leaf}" for parent, _, leaf in paths if parent in directories)
+        self.assertEqual(len(loaded), 216)
+        self.assertEqual(loaded, tracked_sources.keys() | EMBEDDED_ONLY.keys())
         for alias in ALIASES:
             self.assertEqual(os.readlink(self.bin / alias), "raven")
             self.assertEqual(digest(self.bin / alias), receipt["executable"])
@@ -437,13 +509,33 @@ os.execv({str(real)!r}, [{str(real)!r}, *args])
         original = manifest(self.bin)
         task_file = self.project / "mise.toml"
         declared = task_file.read_text()
-        formal_glob = '"vendor/raven/formal/*.odin", '
-        self.assertIn(formal_glob, declared)
-        task_file.write_text(declared.replace(formal_glob, "", 1))
-        omitted = self.setup("build", code=1)
-        self.assertIn("Noko build:raven sources differ from pinned Raven", omitted.stderr)
-        self.assertEqual(manifest(self.bin), original)
-        self.assertEqual(record.read_text().splitlines(), ["build"])
+        for warm in (True, False):
+            saved = self.base / "saved-bin"
+            if not warm:
+                self.bin.rename(saved)
+            try:
+                ordered = [f"vendor/raven/{pattern}" for pattern in COMPILER_PATTERNS]
+                changed_lists = {
+                    pattern: [name for name in ordered if name != f"vendor/raven/{pattern}"]
+                    for pattern in ("support/build_raven.py", *FORMAL_PATTERNS)
+                }
+                changed_lists["reordered"] = [ordered[1], ordered[0], *ordered[2:]]
+                original_line = f"sources = {json.dumps(ordered)}"
+                self.assertIn(original_line, declared)
+                for change, sources in changed_lists.items():
+                    with self.subTest(sources=change, warm=warm):
+                        task_file.write_text(declared.replace(original_line, f"sources = {json.dumps(sources)}", 1))
+                        refused = self.setup("build", code=1)
+                        self.assertIn("Noko build:raven sources differ from pinned Raven", refused.stderr)
+                        if warm:
+                            self.assertEqual(manifest(self.bin), original)
+                        else:
+                            self.assertEqual(list(self.bin.iterdir()), [])
+                        self.assertEqual(record.read_text().splitlines(), ["build"])
+            finally:
+                if not warm:
+                    self.bin.rmdir()
+                    saved.rename(self.bin)
         task_file.write_text(declared)
         self.setup("build")
         self.assertEqual(manifest(self.bin), original)
@@ -470,14 +562,109 @@ os.execv({str(real)!r}, [{str(real)!r}, *args])
         print("bootstrap fixture: one initial compile, zero on reuse, one failed attempt, "
               "one stale rebuild and one explicit development compile", flush=True)
 
-        # A matching executable and newer mtimes cannot make an old pin reusable.
-        receipt = json.loads(self.receipt.read_text())
-        self.receipt.write_text(json.dumps(dict(receipt, pin=PREVIOUS_PIN)))
-        for path in (raven, self.receipt):
-            os.utime(path, (2100000000, 2100000000))
+        builds = 4
+        for revision in STALE_PINS:
+            with self.subTest(stale_pin=revision):
+                receipt = json.loads(self.receipt.read_text())
+                self.receipt.write_text(json.dumps(dict(receipt, pin=revision)))
+                for path in (raven, self.receipt):
+                    os.utime(path, (2100000000, 2100000000))
+                stale = manifest(self.bin)
+                failed = self.setup("build", env=dict(self.env, FAIL_THE_BUILD="1"), code=1)
+                self.assertIn("73", failed.stderr)
+                self.assertEqual(manifest(self.bin), stale)
+                builds += 1
+                self.assertEqual(record.read_text().splitlines(), ["build"] * builds)
+                self.setup("build")
+                builds += 1
+                self.assert_pinned()
+                repaired = manifest(self.bin)
+                self.setup("build")
+                self.assertEqual(manifest(self.bin), repaired)
+                self.assertEqual(record.read_text().splitlines(), ["build"] * builds)
+
+        pinned_receipt = self.receipt.read_bytes()
+        receipt = json.loads(pinned_receipt)
+        for path in (
+            "cli/apple_tools.odin",
+            "cli/apple_tools_test.odin",
+            "cli/verify_shared.odin",
+            "cli/verify_shared_test.odin",
+            "reuse/program_scan.odin",
+            "reuse/rule/program.odin",
+            "cli/refute_together.odin",
+            "support/build_raven.py",
+            "support/build_script_body.gen.odin",
+            "formal/together.odin",
+            "formal/together_model.odin",
+            "formal/together_test.odin",
+            "formal/veil_fixture.json",
+            "formal/veil_fixture_typecheck.json",
+            "formal/veil_testdata/joined-0.35.0.json",
+            "formal/veil_testdata/joined-0.35.1.json",
+            "formal/veil_testdata/joined-typecheck-0.35.1.json",
+        ):
+            with self.subTest(stale=path):
+                sources = receipt["sources"]
+                self.assertIn(path, sources)
+                altered = {**sources, path: "0" * 64}
+                self.receipt.write_text(json.dumps(dict(receipt, sources=altered)))
+                stale = manifest(self.bin)
+                failed = self.setup("build", env=dict(self.env, FAIL_THE_BUILD="1"), code=1)
+                self.assertIn("73", failed.stderr)
+                self.assertEqual(manifest(self.bin), stale)
+                builds += 1
+                self.assertEqual(record.read_text().splitlines(), ["build"] * builds)
+        self.receipt.write_bytes(pinned_receipt)
         self.setup("build")
-        self.assertEqual(record.read_text().splitlines(), ["build"] * 5)
+        self.assertEqual(record.read_text().splitlines(), ["build"] * builds)
+
+    def test_embedded_inventory_refuses_hidden_changes_before_compile_or_reuse(self):
+        self.fixture()
+        record = self.record_compiles()
+        self.setup("build")
         self.assert_pinned()
+        vendor = self.project / "vendor/raven"
+        publication = manifest(self.bin)
+        excludes = self.base / "raven-excludes"
+        excludes.write_text("*.extra\n")
+        self.command("git", "config", "core.excludesFile", str(excludes), cwd=vendor)
+        for name in EMBEDDED_ONLY:
+            path = vendor / name
+            original = path.read_bytes()
+            sibling = path.with_name(f"{path.name}.extra")
+            self.command("git", "update-index", "--assume-unchanged", "--", name, cwd=vendor)
+            try:
+                for mutation, reason in (
+                    ("remove", "Raven embedded directory differs"),
+                    ("replace", "Raven compiler input does not match the pinned tree"),
+                    ("add-sibling", "Raven embedded directory differs"),
+                ):
+                    with self.subTest(path=name, mutation=mutation):
+                        if mutation == "remove":
+                            path.unlink()
+                        elif mutation == "replace":
+                            path.write_bytes(original + b"\nchanged\n")
+                        else:
+                            sibling.write_bytes(b"ignored extra input\n")
+                        try:
+                            self.assertEqual(self.command("git", "status", "--porcelain",
+                                                          "--untracked-files=all", cwd=vendor).stdout, "")
+                            for action in ("build", "verifier"):
+                                failed = self.setup(action, code=1)
+                                self.assertIn(reason, failed.stderr)
+                                self.assertEqual(manifest(self.bin), publication)
+                                self.assertEqual(record.read_text().splitlines(), ["build"])
+                        finally:
+                            if mutation == "add-sibling":
+                                sibling.unlink()
+                            else:
+                                path.write_bytes(original)
+            finally:
+                self.command("git", "update-index", "--no-assume-unchanged", "--", name, cwd=vendor)
+        self.setup("build")
+        self.assertEqual(manifest(self.bin), publication)
+        self.assertEqual(record.read_text().splitlines(), ["build"])
 
     def test_refuses_foreign_executable_aliases_and_receipt(self):
         self.fixture()
