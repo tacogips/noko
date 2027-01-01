@@ -2689,15 +2689,20 @@ theorem wireKeyWidthControls :
     let tooWide : Bytes := 34 :: (List.replicate 511 65 ++ [34])
     wireKey (tokenLook ⟨.str, good, 0⟩ [58]) [] = .success (List.replicate 510 65) ∧
     wireKey (tokenLook ⟨.str, tooWide, 0⟩ [58]) [] = .refuse .keyWidth 0 := by
+  have rawLength (n : Nat) : (34 :: (List.replicate n 65 ++ [34]) : Bytes).length = n + 2 := by
+    simp only [List.length_cons, List.length_append, List.length_replicate, List.length_nil]
   have well (n : Nat) : wireString (34 :: (List.replicate n 65 ++ [34])) = true := by
     unfold wireString
     rw [tokenInteriorExact]
     exact wireInterior (repeatedAsciiInterior n) _ (Nat.le_refl _)
-  refine ⟨wireKeyAccepted 0 _ _ [58] [] (well 510) (by simp) (by decide)
+  have fits : (34 :: (List.replicate 510 65 ++ [34]) : Bytes).length ≤ 512 :=
+    Eq.mpr (congrArg (fun len => Nat.le len 512) (rawLength 510)) (Nat.le_refl 512)
+  have wide : 512 < (34 :: (List.replicate 511 65 ++ [34]) : Bytes).length :=
+    Eq.mpr (congrArg (fun len : Nat => 512 < len) (rawLength 511)) (Nat.lt_succ_self 512)
+  exact ⟨wireKeyAccepted 0 _ _ [58] [] (well 510) fits (by decide)
     (coreReadInterior (repeatedAsciiInterior 510))
-    (quotedInteriorCanonical (repeatedAsciiInterior 510)) (by simp), ?_⟩
-  have wide : 512 < (34 :: (List.replicate 511 65 ++ [34]) : Bytes).length := by simp
-  exact wrJOverKeyWidth _ (well 511) wide
+    (quotedInteriorCanonical (repeatedAsciiInterior 510)) (by simp),
+    wrJOverKeyWidth _ (well 511) wide⟩
 
 private theorem wrJReversedDistinctSuffix0 :
     (literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}").drop 0 =
