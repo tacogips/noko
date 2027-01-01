@@ -88,12 +88,51 @@ parse_durable_prefix :: proc(t: ^testing.T) {
 	testing.expect(t, kind == .Help)
 	_, kind = parse_request("cancel", {"--help"})
 	testing.expect(t, kind == .Help)
-	_, kind = parse_request("resume", {"--help"})
+	read_line :: "GMAIL_GRANT: --authorize-launch --connector-grant gmail.collect@ACCOUNT or gmail.resume@ACCOUNT\n"
+	draft_line :: "Draft: --authorize-launch --connector-grant gmail.draft_create@ACCOUNT --connector-apply ID --connector-confirm DIGEST\n"
+	detailed_gmail_help :: read_line +
+		"Reads require the exact gmail:reader sign-in and authorize a private checkpoint.\n" +
+		"To continue mail collection, start the saved gmail.resume step in a fresh run.\n" + draft_line
+	stored_run_help :: "usage: noko workflow run --store ROOT --run-id ID [--pause-uncertain] [--max-steps N] [--deadline-ms N] [GRANT] FILE\n" +
+		"       noko workflow run --store ROOT --run-id ID --catalog-snapshot TOKEN [--max-steps N] [--deadline-ms N] GMAIL_GRANT\n" +
+		read_line + draft_line
+
+	req, kind = parse_request("resume", {"--help"})
 	testing.expect(t, kind == .Help)
-	_, kind = parse_request("run", {"--store", "--help"})
+	testing.expect(t, req.op == .Resume && req.verb == "resume")
+	testing.expect(t, req.root == "" && req.file == "" && req.run_id == 0)
+	testing.expect(t, !req.has_snapshot && req.snapshot == {} && req.native == {} && !req.has_grant)
+	testing.expect(t, strings.has_suffix(help_text(req.op),
+		"For stored Gmail workflows, use the original GMAIL_GRANT. Resume uses the saved snapshot.\n" +
+		detailed_gmail_help + "For stored service workflows, repeat the original grant and rights using the saved snapshot.\n" +
+		HELP_SERVICE_GRANT))
+	testing.expect(t, strings.has_suffix(HELP_RUN_CATALOG, "\n" + detailed_gmail_help + HELP_SERVICE_GRANT))
+
+	req, kind = parse_request("run", {"--store", "--help"})
 	testing.expect(t, kind == .Help)
+	testing.expect(t, req.op == .Run && req.verb == "run")
+	testing.expect(t, req.root == "" && req.file == "" && req.run_id == 0)
+	testing.expect(t, !req.has_snapshot && req.snapshot == {} && req.native == {} && !req.has_grant)
+	testing.expect_value(t, help_text(req.op), stored_run_help)
 	// run --help after the durable prefix is usage, not help
 	_, kind = parse_request("run", {"--store", "/tmp/store-x", "--run-id", "1", "--help"})
+	testing.expect(t, kind == .Usage)
+	// The catalog help selector belongs to the CLI adapter.
+	for tail in ([][]string{
+		{"--store", "-h"},
+		{"--store", "--help", "extra"},
+		{"--store", "/private/r", "--run-id", "1", "--help"},
+		{"--store", "--catalog-snapshot", "--help"},
+		{"--store", "--catalog-snapshot"},
+		{"--store", "--catalog-snapshot", "--help", "extra"},
+		{"--store", "--help", "--catalog-snapshot"},
+	}) {
+		_, kind = parse_request("run", tail)
+		testing.expectf(t, kind == .Usage, "run %v should be usage", tail)
+	}
+	_, kind = parse_request("resume", {"--store", "--help"})
+	testing.expect(t, kind == .Usage)
+	_, kind = parse_request("resume", {"--catalog-snapshot", "--help"})
 	testing.expect(t, kind == .Usage)
 	// leading-zero run id rejected
 	_, kind = parse_request("status", {"--store", "/tmp/store-x", "--run-id", "01"})
@@ -133,6 +172,53 @@ parse_durable_prefix :: proc(t: ^testing.T) {
 	_, kind = parse_request("run", {"--store", "/tmp/store-x", "--run-id", "9", "--max-steps", "0", "wf.json"})
 	testing.expect(t, kind == .Usage)
 	_, kind = parse_request("run", {"--store", "/tmp/store-x", "--run-id", "9", "wf.json", "extra"})
+	testing.expect(t, kind == .Usage)
+
+	apply :: "0123456789abcdef0123456789abcdef"
+	confirm :: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	for verb in ([2]string{"run", "resume"}) {
+		catalog_run := verb == "run"
+		argv := [13]string{"--store", "/private/r", "--run-id", "1"}
+		prefix_len := 4
+		if catalog_run {
+			argv[4], argv[5] = "--catalog-snapshot", "00000000000000000000000000000001/mail/1"
+			prefix_len = 6
+		}
+		argv[prefix_len], argv[prefix_len + 1] = "--authorize-launch", "--connector-grant"
+		prefix_len += 2
+		for fixture in ([]struct {
+			args: []string,
+			op: type_of(Native_Grant{}.gmail),
+			apply, confirm: string,
+		}{
+			{{"gmail.collect@saved"}, .Gmail_Collect, "", ""},
+			{{"gmail.resume@saved"}, .Gmail_Resume, "", ""},
+			{{"gmail.draft_create@saved", "--connector-apply", apply, "--connector-confirm", confirm},
+				.Gmail_Draft_Create, apply, confirm},
+		}) {
+			copy(argv[prefix_len:], fixture.args)
+			req, kind = parse_request(verb, argv[:prefix_len + len(fixture.args)])
+			testing.expectf(t, kind == .Ok, "%s %v should parse", verb, fixture.args)
+			testing.expect(t, req.has_snapshot == catalog_run && req.file == "")
+			testing.expect(t, req.native == Native_Selectors{
+				authorized = true, connector = fixture.args[0], apply = fixture.apply, confirm = fixture.confirm,
+			})
+			grant, ok := native_selectors(req.native)
+			testing.expect(t, ok && grant.gmail == fixture.op && grant.account == "saved")
+			testing.expect(t, grant.apply == fixture.apply && grant.confirm == fixture.confirm)
+		}
+		for args in ([][]string{
+			{"gmail.draft_create@saved", "--connector-apply", apply},
+			{"gmail.draft_create@saved", "--connector-confirm", confirm},
+			{"gmail.collect@saved", "--connector-confirm", confirm},
+		}) {
+			copy(argv[prefix_len:], args)
+			_, kind = parse_request(verb, argv[:prefix_len + len(args)])
+			testing.expectf(t, kind == .Usage, "%s %v should be usage", verb, args)
+		}
+	}
+	_, kind = parse_request("run", {"--store", "/private/r", "--run-id", "1",
+		"--authorize-launch", "--connector-grant", "gmail.collect@saved", "wf.json"})
 	testing.expect(t, kind == .Usage)
 }
 

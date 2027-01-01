@@ -70,10 +70,14 @@ HELP_MODEL_SET :: "usage: noko workflow model set --store ROOT --run-id ID --if-
 	"limits:  at most 3 profiles, 64 successful requests and 128 step indices per run; a request applies only to dispatches\n" +
 	"         committed after its anchor, never to work already dispatched.\n"
 
-HELP_GMAIL_GRANT :: "GMAIL_GRANT: --authorize-launch --connector-grant gmail.collect@ACCOUNT or gmail.resume@ACCOUNT\n" +
+@(private)
+HELP_GMAIL_READ_LINE :: "GMAIL_GRANT: --authorize-launch --connector-grant gmail.collect@ACCOUNT or gmail.resume@ACCOUNT\n"
+@(private)
+HELP_GMAIL_DRAFT_LINE :: "Draft: --authorize-launch --connector-grant gmail.draft_create@ACCOUNT --connector-apply ID --connector-confirm DIGEST\n"
+HELP_GMAIL_GRANT :: HELP_GMAIL_READ_LINE +
 	"Reads require the exact gmail:reader sign-in and authorize a private checkpoint.\n" +
 	"To continue mail collection, start the saved gmail.resume step in a fresh run.\n" +
-	"Draft: --authorize-launch --connector-grant gmail.draft_create@ACCOUNT --connector-apply ID --connector-confirm DIGEST\n"
+	HELP_GMAIL_DRAFT_LINE
 HELP_SERVICE_GRANT :: "Saved connector steps: --authorize-launch --connector-grant F.OP@ACCOUNT\n" +
 	"  For remote changes, preview the saved step with\n" +
 	"  noko connector F OP --account ACCOUNT --grant OP --plan --snapshot TOKEN --step STEP [RIGHTS]\n" +
@@ -96,7 +100,9 @@ HELP_SOCIAL_GRANT :: "  For installed social, video, advertising and analytics e
 	"  Instagram media.list requires a literal login and one of target-account, account-id or accountId. Instagram changes require --connector-yes.\n" +
 	"  Use canonical Meta Marketing operation names in saved steps and grants. Run plan.reconcile through the standalone connector.\n" +
 	"  Pass --allow-paid and the connector-prefixed confirmations required by the operation. Resume requires the original rights and store.\n"
-HELP_RUN    :: "usage: noko workflow run --store ROOT --run-id ID [--pause-uncertain] [--max-steps N] [--deadline-ms N] [GRANT] FILE\n"
+HELP_RUN    :: "usage: noko workflow run --store ROOT --run-id ID [--pause-uncertain] [--max-steps N] [--deadline-ms N] [GRANT] FILE\n" +
+	"       noko workflow run --store ROOT --run-id ID --catalog-snapshot TOKEN [--max-steps N] [--deadline-ms N] GMAIL_GRANT\n" +
+	HELP_GMAIL_READ_LINE + HELP_GMAIL_DRAFT_LINE
 HELP_STATUS :: "usage: noko workflow status --store ROOT --run-id ID\n"
 HELP_CANCEL :: "usage: noko workflow cancel --store ROOT --run-id ID\n"
 HELP_RESUME :: "usage: noko workflow resume --store ROOT --run-id ID [GRANT]\n" +
