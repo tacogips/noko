@@ -173,6 +173,149 @@ join and reap on failure as well as success.
    [graph review](cli-browser-graph-review.md) and exact pin review.
    Reconcile changed service source snapshot bytes independently.
 
+### A only — launch the provider fixture on Darwin
+
+At `20c1ce4df` the reported offline pass leaves the physical peer open.
+With the social loopback wrapper around `thread/provider/peer.py`, the
+first `certificate` call to X's `isolated_run` failed applying the second
+Seatbelt policy (`sandbox_apply: Operation not permitted`). No certificate
+or provider verdict follows. Moving only OpenSSL outside would leave the
+same nesting at every driver call. Retain that failure and its original log.
+
+Use the fixed foreground dispatch of `tests/native_completion/social/x.sh`
+(`run_x_probe`, `clean_env`) for the **launcher only**. Run the existing
+peer command once with pinned Python, clean private environment and cwd,
+umask 077 and assertions enabled, outside the outer wrapper. The ordinary
+launcher never creates, inherits or handles a network socket, loads TLS
+keys, serves requests or runs provider code. Move the entire listener side
+of `exercise` into one independently sandboxed Python child. This is the
+confined peer parent of the existing server thread. OpenSSL and each Odin
+invocation are its siblings. Each real role enters its own policy once,
+before executing role code. No child launches another sandbox. If that
+topology is unavailable, fail closed.
+
+**Smallest unit.** Change only the private Python fixture under
+`tests/socialnative/thread/provider` and add focused fixture controls there.
+Keep `peer.py DRIVER --work-root ROOT [--openssl TOOL]`, the ordinary Odin
+binary, all its arguments and observations, and the final success line.
+Use a fixed sibling `listener.py` importing the same immutable `CASES` and
+`Peer` from the reviewed fixture directory. Use isolated Python with
+explicit trusted imports, no cwd search. Remove the fixture's dependency
+on X's launch function. Leave X, social dispatch, validators, profiles,
+production, tagged tests and build recipes untouched. The acceptance
+coordinator supplies only the verified absolute build output, private
+work root and pinned tool (default `/usr/bin/openssl`). Check identities
+against the trusted run inputs before launch. Keep tools and sources
+outside child-writable directories. Reject substitutions, symlink escapes
+and nonprivate roots. No shell, ambient flags, profile argument, command
+channel, caller-selected case or fallback.
+
+Private Python interfaces (raise on failure, no optional success value):
+
+```python
+def exercise(driver: Path, root: Path, openssl: Path) -> None: ...
+def certificates(openssl: Path, root: Path) -> None: ...
+def start_listener(root: Path, ends: tuple[tuple[int, int], ...]) -> subprocess.Popen[bytes]: ...
+def listen(root: Path, ends: tuple[tuple[int, int], ...]) -> None: ...
+def run_case(driver: Path, root: Path, port: int, case: Case) -> None: ...
+```
+
+* Construct policies locally from fixed rules. Start **each** with the
+  complete `social/runner.sh:sandbox_profile` denials using the account
+  database's login home, JSON-quoted canonical paths, both Keychain
+  locations, real .noko, mDNSResponder, mDNSResponderHelper, networkd,
+  securityd, securityd.xpc and secd. Preserve deny-network by default.
+  X's `tests/socialnative/x/probe.py:isolated_run` alone omits the DNS and
+  networkd lookups previously denied by inheritance. Match its deny-write
+  and sole private subtree exception for each tool and driver, disjoint
+  from protected paths. Give only the listener the existing `social.sh`
+  loopback profile, further restricting writes to its own scratch. Keep
+  private HOME/TMPDIR/TMP/TEMP, clean XDG paths, fixed PATH and locale,
+  empty stdin and closed unrelated descriptors. Use absolute
+  `/usr/bin/sandbox-exec -p` with one complete policy per invocation.
+* Generate the same three fresh pairs sequentially offline in private
+  certificate storage, with unchanged req arguments, subjects, SANs,
+  key size, validity and file checks. Reap each before continuing.
+  The listener loads and validates all three chains, serves peer by
+  default and wrong-name only for bad-name. Keep wrong-ca trust only
+  for bad-ca and wrong-name trust for bad-name. No case can write the
+  certificates, listener scratch or another case's home.
+* Keep the single ephemeral bind inside `Peer`. Only the fixed listener
+  knows the kernel-assigned port and when its observations are armed.
+  Avoid a launch RPC or shared mutable case record. Both processes iterate
+  the same 21 rows in order. Use one pair of anonymous one-shot pipes per
+  row, allocated before spawn. Pass only the ordered (ready writer, done
+  reader) descriptors to the fixed listener via `pass_fds` and matching
+  decimal descriptor arguments. Validate exact count, distinct open pipe
+  ends and directions. No paths or launch choices in these arguments.
+  Derive root from the private listener cwd's fixed layout. Close opposite
+  copies immediately. No tool or driver inherits any pipe or listener.
+* Before starting the worker, check AF_INET, 127.0.0.1 and listening
+  status and capture the port from `getsockname()`. Start the worker once.
+  After each `begin(case)`, send `b"R"` followed on the first row only by
+  that port as two big-endian bytes. Close the row's ready writer.
+  Require exact length, tag and EOF from that
+  dedicated trusted writer. Pin the decoded port once. No port from
+  stdout, files, client traffic or later rows. Refuse anything except
+  `type(port) is int` in 1–65535 before interpolation. Never probe the
+  listener with a readiness connection.
+* Only after readiness and a live listener check, launch exactly
+  `(driver, trust, str(port), case.name)` in the fresh 0700 case home.
+  Add only X's outbound TCP `localhost:<port>` rule for `case.dial`.
+  Webhook, mismatched-client, missing-app, refresh-wrong-client and
+  missing-grant still receive the real numeric argument with **no**
+  network permission. Preserve the 20 s child timeout, zero status,
+  exact `b"provider case passed\n"`, empty stderr and all raw and encoded
+  secret checks. Only after reaping and validating this child write
+  `b"D"` and close. The listener requires that byte and EOF, drains and
+  finishes this exact case before the next begin. Keep all accept, SNI,
+  handshake, wire, reply, failure and inter-case checks in that process.
+  No observation is reconstructed from exit status. After the last drain,
+  shut down, join, close and recheck failure before listener exit zero.
+  Only after all rows, clean listener exit, empty listener output and
+  successful cleanup print `Threads provider peer observed 21 cases`.
+
+**Ownership and limits.** The launcher owns the temporary tree, every
+direct child and all untransferred ends from acquisition, including partial
+setup. Use monotonic deadlines, exact short-I/O loops handling EINTR and
+bounded concurrent capture (fail on overflow, never echo arbitrary bytes).
+Keep 20 s per OpenSSL and driver, 5 s socket timeout, 8192-byte header,
+0.05 s poll and 8 s drain. Bound initial readiness and each next readiness
+by 20 s, done by 25 s and final exit by 20 s, all clipped to any shorter
+enclosing deadline. Monitor peer exit during driver execution. On any
+failure, cancellation, extra byte, premature EOF or timeout stop launching,
+close outstanding ends to wake the peer, stop and reap the active driver
+or tool. The listener always attempts drain, shutdown, worker join and
+socket close in cleanup, including failed startup (never wait for an
+unstarted worker). Allow at most 20 s for graceful teardown, then terminate,
+kill after 2 s if necessary and wait for every owned PID before removing
+only this run's tree. Forced exit, failed close, unconfirmed reap or
+incomplete log cannot pass. Keep bounded redacted role, row and status
+receipts separate from success output.
+
+**Evidence still required.** Compare effective rules to both source
+profiles. Adapt `tests/native_completion/social/test_x_sandbox.py` controls
+to the actual launch paths in separate synthetic runs. Require physical
+Darwin TLS success at the assigned port, permission denial at a second
+live loopback listener, offline denial even at the assigned port, in-root
+write success and outside-write denial. Check listener confinement and
+all protected path and service rules without accessing real data or live
+services. Refuse unavailable Seatbelt at each role, malformed ports
+including bool, wrong or extra pipe bytes, early death, stalled worker,
+partial spawn, leaked descriptors, unexpected connections, altered
+receipts and secret output. Verify bounded cleanup and no later launch
+on failure. Run the unchanged real 21-case sequence separately, including
+both TLS refusals, cancellation and zero-dial cases. Retain every A control
+above and the full acceptance ledger below. Record exact inputs, revision,
+terminal status and complete log path separately for each coordinator run.
+
+The one-shot barriers preserve the existing synchronous begin/run/drain/
+finish order. No independent case selection, retry, recovery, shared
+transition state or exact calculation is added. Ordinary fixture and
+failure tests suffice. A reusable asynchronous launch protocol, concurrent
+case ownership or recovery would require separate invariant and Quint
+review before implementation. No new Lean obligation here.
+
 ## B. Shared consumers and the X reader
 
 For the next multi-package use, put the same two-member struct in
