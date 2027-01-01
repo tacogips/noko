@@ -165,6 +165,58 @@ approval_row_offer_sample_and_disposition_alphabets :: proc(t: ^testing.T) {
 }
 
 @(test)
+approval_row_directed_trustclaim_site_operand :: proc(t: ^testing.T) {
+	// Directed manifest entry 7, row 9 of trustclaim_twin_0008. Q takes
+	// prefix(8), then refuses otherPeerOpen with fenceOld + presented.
+	wire := `{"#meta":{"index":9},"audit":{"pc":{"#bigint":"9"},"lane":{"#bigint":"0"},"number":{"#bigint":"0"},"carry":{"#bigint":"0"},"scope":{"#bigint":"1"}},` +
+		`"cursor":{"pc":{"#bigint":"313"},"lane":{"#bigint":"0"},"number":{"#bigint":"0"},"carry":{"#bigint":"0"},"scope":{"#bigint":"0"}},` +
+		`"edge":{"offer":{"#bigint":"108"},"sample":{"#bigint":"108"},"disposition":{"#bigint":"4"},"output":{"#bigint":"0"},"effect":{"#bigint":"110"},"next":{"#bigint":"313"}}}`
+	row, err := decode_row(transmute([]u8)wire, 9)
+	testing.expect_value(t, err, dd.Error.None)
+	testing.expect_value(t, row, Row{{9, 0, 0, 0, 1}, {313, 0, 0, 0, 0}, {108, 108, 4, 0, 110, 313}})
+}
+
+@(test)
+approval_row_site_operand_alphabet :: proc(t: ^testing.T) {
+	// Q's explicit siteOperand arms choose a primitive instead of the
+	// operation. Use their complement as the oracle for the equal pairs.
+	explicit_operand_sites := [46]u32{
+		101, 102, 103, 104, 105, 106, 107, 110, 111, 112, 115, 116, 117, 120, 121, 122,
+		123, 124, 125, 127, 128, 137, 138, 139, 140, 141, 142, 144, 145, 146, 147, 148,
+		149, 155, 156, 158, 161, 163, 165, 166, 167, 168, 169, 171, 174, 175,
+	}
+	for offer in u32(100)..=176 {
+		self_sample := 101 <= offer && offer <= 175
+		for explicit_site in explicit_operand_sites {
+			if offer == explicit_site {
+				self_sample = false
+				break
+			}
+		}
+		probe := TEST_REPEAT_ROW
+		probe.edge.offer = offer
+		for sample in u32(100)..=176 {
+			probe.edge.sample = sample
+			expect_test_row(t, probe, 1, .None if self_sample && offer == sample else .Invalid)
+		}
+		// Even a matching low byte is invalid under every supported packed
+		// outcome, the adjacent high classes and the u16 sample boundary.
+		for outcome in ([?]u32{1, 2, 3, 4, 5, 14, 15, 16, 17, 18, 255, 256}) {
+			probe.edge.sample = offer + 256 * outcome
+			expect_test_row(t, probe, 1, .Invalid)
+		}
+	}
+
+	// A matching symbolic effect does not admit a site operand on a
+	// symbolic offer, or turn a site pair into a symbolic offer.
+	for offer in ([?]u32{6, 108, 256}) {
+		probe := TEST_REPEAT_ROW
+		probe.edge = {offer, 108, 8, 0, 4096 + 8 * (256 * offer + 108) + 6, 1}
+		expect_test_row(t, probe, 1, .Invalid)
+	}
+}
+
+@(test)
 approval_row_copy_and_delta_alphabets :: proc(t: ^testing.T) {
 	for output in 0..=216 {
 		probe := TEST_REPEAT_ROW

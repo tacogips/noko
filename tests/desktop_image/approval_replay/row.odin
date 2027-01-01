@@ -57,7 +57,7 @@ decode_row :: proc(source: []u8, expected_index: u64) -> (decoded: Row, err: dd.
 	if index == 0 {
 		if row != INITIAL_ROW do return {}, .Invalid
 	} else {
-		if !row_offer(edge.offer) || !row_sample(edge.sample) ||
+		if !row_offer(edge.offer) || !row_sample(edge.offer, edge.sample) ||
 		   edge.disposition < 1 || edge.disposition > 8 ||
 		   edge.next != cursor.pc + 318 * cursor.lane || !row_instructions(edge) {
 			return {}, .Invalid
@@ -177,15 +177,24 @@ row_offer :: proc(offer: u32) -> bool {
 	       (256 <= offer && offer <= 347)
 }
 
-// Q declares primitives clean..cancelledAndRevoked. The only nonzero high
-// outcomes combine ranked fresh proposals with scope, or cleanupUnknown
-// with a physical image. These are code pairs, independent of cursor state.
+// Q declares primitives clean..cancelledAndRevoked, plus site operands.
+// The only nonzero high outcomes combine ranked fresh proposals with scope,
+// or cleanupUnknown with a physical image. This check is independent of cursor state.
 @(private = "file")
-row_sample :: proc(sample: u32) -> bool {
+row_sample :: proc(offer, sample: u32) -> bool {
 	if sample < 1 || sample > 65535 do return false
 	primitive, outcome := sample % 256, sample / 256
 	switch outcome {
-	case 0: return 1 <= primitive && primitive <= 63
+	case 0:
+		if 1 <= primitive && primitive <= 63 do return true
+		if sample != offer do return false
+		// siteKey pairs a site with siteOperand. These are the sites in
+		// competingIssueCommit..repeatDecisionCompare that use "else operation".
+		switch offer {
+		case 108, 109, 113, 114, 118, 119, 126, 129, 130, 131, 132, 133, 134, 135, 136,
+		     143, 150, 151, 152, 153, 154, 157, 159, 160, 162, 164, 170, 172, 173:
+			return true
+		}
 	case 2..=4: return 25 <= primitive && primitive <= 27
 	case 15..=17: return primitive == 22
 	}
