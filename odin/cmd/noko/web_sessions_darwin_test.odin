@@ -569,8 +569,8 @@ DESCENDANT_QUERY :: `{"query":"{ sessionProgress(sessionId: \"10\", includeChild
 
 @(private = "file")
 descendant_input_depth :: proc(t: ^testing.T, w: ^Web_Public, cfg: ^webhost.Graphql_Config, f: ^Descendant_Fixture) {
-	lists :: "[[[[[[[[[[[["
-	ends :: "]]]]]]]]]]]]"
+	lists := "[[[[[[[[[[[["
+	ends := "]]]]]]]]]]]]"
 	// Named spreads keep each source selection set shallow. The planner
 	// still counts all expanded levels through the selected progress field.
 	chain :: " fragment A on Query { ...B } fragment B on Query { ...C } fragment C on Query { ...D } fragment D on Query { ...E } fragment E on Query { ...F } fragment F on Query { ...G } fragment G on Query { ...H } fragment H on Query { ...I } fragment I on Query { ...J } fragment J on Query { ...K }"
