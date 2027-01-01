@@ -1980,3 +1980,27 @@ six auth tests, cancellation watcher and 40 HTTP turn tests passed separately
 regeneration after the remaining pins, formal verification, mutation
 controls, replays, release checks and the complete integration test remain
 open.
+
+## Three independent library pins on 2027-01-02
+
+| Noko commit | Library | Library commit | Change from the prior pin |
+| --- | --- | --- | --- |
+| `5f8890567` | Miko | `0dfe6960` | Quint version and nested Raven |
+| `bc25823ad` | Hako | `33d04b00` | Quint version and nested Raven |
+| `663555aff` | Neko | `ca639a71` | Twelve upstream commits including a comment in the Odin renderer |
+
+The published sources were fetched recursively in `remote236.log`.
+At `663555aff`, `ffcl238.log` accounts for all 26 nested and direct
+pins. The top-level Raven remains `9fb5bc05a`. The new checkout passed
+Raven bootstrap, SQLite source and archive checks and a byte comparison
+of nine prepared TLS files (`ffprep238.log`, `ffboot238.log`,
+`ffbuild238.log`).
+
+The adapter passed type checking. The offline Miko process test and 44
+stream partitions had no mismatch. The consumer passed 14 cases
+(`ffmt238.log`). All 22 TUI unit tests and the native terminal session
+passed, including resize, scroll, refresh, both exits and unchanged status
+(`fftu238.log`). The linker warned about duplicate libraries.
+
+These focused runs leave the full adapter suite, package boundary checks,
+formal obligations, platform tests and final integration open.
