@@ -2,17 +2,26 @@
 import argparse
 from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
+import signal
 import socket
 from socketserver import TCPServer
 import ssl
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from threading import Condition, Thread
+from threading import Condition
+import time
 
-# Reuse the per-child port isolation used by the existing Threads OAuth peer.
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "x"))
-from probe import isolated_run
+# Isolated Python omits the script directory. Only trust these fixed siblings.
+FIXTURE = Path(__file__).resolve(strict=True).parent
+sys.path.insert(0, str(FIXTURE))
+from confinement import (
+    LIMIT, SEATBELT, Pipes, capture, clean_env, close_output, identity, isolated_python,
+    port_number, private_directory, read_exact, require, spawn, stop, within, write_exact,
+)
+sys.path.pop(0)
 
 
 HOST = "graph.threads.com"
@@ -66,11 +75,6 @@ CASES = (
     Case("malformed", REFRESH, b'{"access_token":'),
     Case("dropped", REFRESH),
 )
-
-
-def require(ok, message):
-    if not ok:
-        raise RuntimeError(message)
 
 
 class Peer(TCPServer):
@@ -184,62 +188,214 @@ class Peer(TCPServer):
             self.failed = True
 
 
-def certificate(openssl, root, label, name):
-    cert, key = root / (label + ".pem"), root / (label + ".key")
-    result = isolated_run(
-        openssl, ("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-subj", f"/CN={name}",
-                  "-addext", f"subjectAltName=DNS:{name}", "-days", "1", "-out", cert, "-keyout", key),
-        root, None,
-    )
-    require(result.returncode == 0 and cert.is_file() and key.is_file(), "fixture certificate generation failed")
-    config = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    config.load_cert_chain(cert, key)
-    return cert, config
+CERTIFICATES = (("peer", HOST), ("wrong-name", "wrong-name.test"), ("wrong-ca", HOST))
+DONE_LIMIT = 25
 
 
-def exercise(driver, root, openssl):
-    cert, tls = certificate(openssl, root, "peer", HOST)
-    wrong_name, wrong_tls = certificate(openssl, root, "wrong-name", "wrong-name.test")
-    wrong_ca, _ = certificate(openssl, root, "wrong-ca", HOST)
-    with Peer({"default": tls, "bad-name": wrong_tls}) as peer:
-        port = peer.server_address[1]
-        worker = Thread(target=peer.serve_forever, kwargs={"poll_interval": 0.05})
-        worker.start()
+class Run:
+    """Own the two possible live roles and all launcher-held pipe ends."""
+
+    def __init__(self, root, driver, openssl):
+        self.python = Path(sys.executable).resolve(strict=True)
+        self.inputs = {}
+        for path, executable in (
+            (driver, True), (openssl, True), (self.python, True), (SEATBELT, True),
+            (FIXTURE / "peer.py", False), (FIXTURE / "listener.py", False),
+            (FIXTURE / "confinement.py", False),
+        ):
+            require(not within(path, root), "fixture input inside the run tree")
+            self.inputs[path] = executable, identity(path, executable=executable)
+        tools = (driver, openssl, self.python, SEATBELT)
+        require(len({self.inputs[path][1][:2] for path in tools}) == len(tools),
+                "fixture executable roles overlap")
+        self.pipes = Pipes()
+        self.listener = self.active = None
+        self.cancelled = False
+        self.role = "launch"
+
+    def cancel(self, _signum, _frame):
+        self.cancelled = True
+
+    def watch(self):
+        require(not self.cancelled, "fixture cancelled")
+        if self.listener is not None:
+            require(self.listener.poll() is None,
+                    f"listener exited before cleanup (exit {self.listener.returncode})")
+            for stream in (self.listener.stdout, self.listener.stderr):
+                try:
+                    data = os.read(stream.fileno(), 1)
+                except (BlockingIOError, InterruptedError):
+                    continue
+                raise RuntimeError("unexpected listener output" if data else
+                                   "listener closed output before cleanup")
+
+    def launch(self, binary, args, cwd, **options):
+        self.watch()
+        require(binary in self.inputs and self.inputs[binary][0], "unapproved fixture executable")
+        for path, (executable, expected) in self.inputs.items():
+            require(identity(path, executable=executable) == expected, "fixture input changed")
+        self.watch()
+        return spawn(binary, args, cwd, **options)
+
+    def child(self, binary, args, cwd, deadline, *, port=None):
+        require(time.monotonic() < deadline, "fixture child deadline expired")
+        self.active = self.launch(binary, args, cwd, port=port)
+        stdout, stderr = capture(self.active, deadline, self.watch)
+        status = self.active.wait()
+        close_output(self.active)
+        self.active = None
+        require(all(value not in stdout + stderr for value in SECRETS), "fixture secret escaped diagnostics")
+        return status, stdout, stderr
+
+    def cleanup(self):
         try:
-            for case in CASES:
-                peer.begin(case)
-                home = root / case.name
-                home.mkdir(mode=0o700)
-                trust = {"bad-name": wrong_name, "bad-ca": wrong_ca}.get(case.name, cert)
-                child = isolated_run(driver, (trust, port, case.name), home, port if case.dial else None)
-                peer.drain()
-                output = child.stdout + child.stderr
-                require(all(value not in output for value in SECRETS), "fixture secret escaped diagnostics")
-                require(child.returncode == 0 and child.stdout == b"provider case passed\n" and not child.stderr,
-                        f"Threads provider consumer failed for {case.name} (exit {child.returncode})")
-                peer.finish(case)
-            peer.drain()
-            require(not peer.failed, "unexpected request after last provider case")
+            self.pipes.close_all()
         finally:
-            peer.shutdown()
-            worker.join()
+            try:
+                if self.active is not None:
+                    stop(self.active, 0)
+                    self.active = None
+            finally:
+                if self.listener is not None:
+                    stop(self.listener, LIMIT)
+                    self.listener = None
+
+
+def certificates(openssl: Path, root: Path, run: Run) -> None:
+    storage = root / "certificates"
+    storage.mkdir(mode=0o700)
+    for label, name in CERTIFICATES:
+        run.role = "OpenSSL " + label
+        cert, key = storage / (label + ".pem"), storage / (label + ".key")
+        status, _, _ = run.child(
+            openssl, ("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-subj", f"/CN={name}",
+                      "-addext", f"subjectAltName=DNS:{name}", "-days", "1", "-out", cert, "-keyout", key),
+            storage, time.monotonic() + LIMIT,
+        )
+        require(status == 0, f"certificate generation failed (exit {status})")
+        identity(cert)
+        identity(key)
+
+
+def start_listener(root: Path, ends: tuple[tuple[int, int], ...], run: Run) -> subprocess.Popen[bytes]:
+    scratch = root / "listener"
+    scratch.mkdir(mode=0o700)
+    fds = tuple(fd for pair in ends for fd in pair)
+    require(len(fds) == len(set(fds)) == 2 * len(CASES) and set(fds) <= run.pipes.open,
+            "invalid listener pipe ownership")
+    run.listener = run.launch(run.python, ("-IB", FIXTURE / "listener.py", *fds), scratch,
+                              listener=True, fds=fds)
+    for fd in fds:
+        run.pipes.close(fd)
+    for stream in (run.listener.stdout, run.listener.stderr):
+        os.set_blocking(stream.fileno(), False)
+    return run.listener
+
+
+def run_case(driver: Path, root: Path, port: int, case: Case, run: Run, deadline: float) -> None:
+    port_number(port)
+    home = root / case.name
+    home.mkdir(mode=0o700)
+    label = {"bad-ca": "wrong-ca", "bad-name": "wrong-name"}.get(case.name, "peer")
+    trust = root / "certificates" / (label + ".pem")
+    status, stdout, stderr = run.child(driver, (trust, str(port), case.name), home,
+                                       min(deadline, time.monotonic() + LIMIT),
+                                       port=port if case.dial else None)
+    require(status == 0 and stdout == b"provider case passed\n" and not stderr,
+            f"provider consumer failed (exit {status})")
+
+
+def readiness(fd, *, first, watch):
+    message = read_exact(fd, 3 if first else 1, time.monotonic() + LIMIT, watch)
+    require(message[:1] == b"R", "wrong fixture readiness tag")
+    if first:
+        return port_number(int.from_bytes(message[1:], "big"))
+    return None
+
+
+def exchange(driver, root, run):
+    ready_reads, done_writes, listener_fds = [], [], []
+    for _ in CASES:
+        ready_read, ready_write = run.pipes.pair()
+        done_read, done_write = run.pipes.pair()
+        ready_reads.append(ready_read)
+        done_writes.append(done_write)
+        listener_fds.append((ready_write, done_read))
+    listener = start_listener(root, tuple(listener_fds), run)
+    for index, (case, ready, done) in enumerate(zip(CASES, ready_reads, done_writes)):
+        run.role = f"row {index + 1} {case.name}"
+        observed_port = readiness(ready, first=index == 0, watch=run.watch)
+        run.pipes.close(ready)
+        if index == 0:
+            port = observed_port
+        deadline = time.monotonic() + DONE_LIMIT
+        run_case(driver, root, port, case, run, deadline)
+        # The final writer may close only after its byte has been sent.
+        write_exact(done, b"D", deadline, run.watch)
+        run.pipes.close(done)
+
+    run.role = "listener exit"
+    stdout, stderr = capture(listener, time.monotonic() + LIMIT,
+                             lambda: require(not run.cancelled, "fixture cancelled"), limit=0)
+    status = listener.wait()
+    close_output(listener)
+    run.listener = None
+    require(status == 0 and not stdout and not stderr, f"listener failed (exit {status})")
+
+
+def exercise(driver: Path, root: Path, openssl: Path) -> None:
+    run = Run(root, driver, openssl)
+    signals = (signal.SIGINT, signal.SIGTERM)
+    previous = {sig: signal.signal(sig, run.cancel) for sig in signals}
+    try:
+        try:
+            certificates(openssl, root, run)
+            run.role = "listener startup"
+            exchange(driver, root, run)
+        except (RuntimeError, OSError) as error:
+            outstanding = (("child", run.active), ("listener", run.listener))
+            run.cleanup()
+            receipts = "".join(f" ({role} exit {child.returncode})"
+                               for role, child in outstanding if child is not None)
+            detail = (f"fixture I/O failure ({type(error).__name__})"
+                      if isinstance(error, OSError) else str(error))
+            raise RuntimeError(f"{run.role}: {detail}{receipts}") from None
+        finally:
+            run.cleanup()
+        require(not run.cancelled, "fixture cancelled")
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+class Arguments(argparse.ArgumentParser):
+    def error(self, _message):
+        self.exit(2, "invalid Threads provider fixture arguments\n")
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("driver", type=lambda path: Path(path).resolve(strict=True))
+    parser = Arguments(description=__doc__)
+    parser.add_argument("driver", type=Path)
     parser.add_argument("--work-root", required=True, type=Path)
     parser.add_argument("--openssl", default="/usr/bin/openssl", type=Path)
     args = parser.parse_args()
-    with TemporaryDirectory(prefix="threads-provider-", dir=args.work_root) as work:
-        exercise(args.driver, Path(work).resolve(), args.openssl)
+    isolated_python()
+    require(sys.platform == "darwin", "Threads provider fixture requires Darwin Seatbelt")
+    os.umask(0o077)
+    private_directory(Path.cwd())
+    home = private_directory(Path(os.environ["HOME"]))
+    tmp = private_directory(Path(os.environ["TMPDIR"]))
+    require(os.environ == clean_env(home, tmp),
+            "Threads provider launcher requires a clean private environment")
+    with TemporaryDirectory(prefix="threads-provider-", dir=private_directory(args.work_root)) as work:
+        exercise(args.driver, Path(work), args.openssl)
     print(f"Threads provider peer observed {len(CASES)} cases")
 
 
 if __name__ == "__main__":
     try:
         main()
-    except OSError as error:
-        sys.exit("Threads provider fixture I/O failure (" + type(error).__name__ + ")")
+    except (OSError, KeyError) as error:
+        sys.exit("Threads provider fixture setup or cleanup failed (" + type(error).__name__ + ")")
     except RuntimeError as error:
         sys.exit(str(error))
