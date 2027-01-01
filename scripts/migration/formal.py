@@ -44,7 +44,7 @@ def sources(path, seen):
     else:
         # Resolve every possible local source when multiple proofs share a module
         # name. External modules are covered by the toolchain and LEAN_PATH.
-        for module in re.findall(r'(?m)^\s*(?:public\s+)?import\s+([\w.]+)', data):
+        for module in re.findall(r'(?m)^\s*(?:public\s+)?import\s+(?:all\s+)?([\w.]+)', data):
             name = module.replace(".", "/") + ".lean"
             candidates = {path.parent / name, ROOT / name, Path(os.getenv("RAVEN_LEAN_SRC", ROOT)) / name}
             for parent in (path.parent, *path.parents):
@@ -61,7 +61,7 @@ def sources(path, seen):
             for source in candidates:
                 if source.is_file():
                     sources(source, seen)
-            if not any(s.is_file() for s in candidates) and module.split(".")[0] not in {"Std", "Init", "Lean"}:
+            if not any(s.is_file() for s in candidates) and module.split(".")[0] not in {"Std", "Init", "Lean", "Lake"}:
                 raise ValueError(f"unresolved Lean import {module} in {path}")
 
 
@@ -69,12 +69,46 @@ def git(directory, *args):
     return subprocess.check_output(["git", "-C", directory, *args], text=True).strip()
 
 
+PLACE_SENSITIVE = re.compile(
+    r"\b(?:IO|EIO|BaseIO|System|FS|include_str|initialize|builtin_initialize|"
+    r"load_dynlib|extern|run_cmd|run_elab|run_meta|run_tac|by_elab|elab|elab_rules|"
+    r"macro|macro_rules|syntax|declare_syntax_cat|simproc|dsimproc|native_decide|"
+    r"implemented_by|unsafe|unsafeIO|unsafeEIO|unsafeBaseIO)\b"
+    r"|#(?!(?:print|check)\b)\w+|\bimport\s+(?:all\s+)?(?:Lean|Lake)\b"
+)
+
+
+def sees_place(text):
+    return bool(PLACE_SENSITIVE.search(text))
+
+
+def raven_identity(binary):
+    """Use a matching build receipt to ignore the embedded checkout path."""
+    found = digest(binary)
+    try:
+        receipt = json.loads((ROOT / "bin/.raven-bootstrap.json").read_text())
+        if receipt["executable"] != found:
+            return found
+        built = {name: receipt[name] for name in ("pin", "sources", "mode", "recipe")}
+        odin = receipt["odin"]
+        if (not isinstance(odin, list) or len(odin) != 3
+                or not all(isinstance(entry, str) and entry for entry in odin)
+                or not all(isinstance(built[name], str) and built[name] for name in ("pin", "mode", "recipe"))
+                or not isinstance(built["sources"], dict) or not built["sources"]
+                or not all(isinstance(value, str) and value for value in built["sources"].values())):
+            return found
+        built["odin"] = odin[1:]
+    except (OSError, ValueError, KeyError, TypeError):
+        return found
+    return "sources:" + hashlib.sha256(json.dumps(built, sort_keys=True).encode()).hexdigest()
+
+
 def fingerprint(argv, spec, timeout, raven, revision, extra=()):
     files = {}
     sources(spec, files)
     for item in extra:
         files[label(item.resolve())] = digest(item)
-    tools = {"raven": digest(raven)}
+    tools = {"raven": raven_identity(raven)}
     for name in ("lean", "quint"):
         tool = shutil.which(name)
         if tool:
@@ -85,6 +119,8 @@ def fingerprint(argv, spec, timeout, raven, revision, extra=()):
         if (ROOT / name).is_file():
             files[name] = digest(ROOT / name)
     record = dict(version=1, files=files, argv=argv, seconds=timeout, raven=revision, tools=tools, env=options)
+    if any(Path(name).suffix == ".lean" and sees_place((ROOT / name).read_text()) for name in files):
+        record["place"] = str(ROOT)
     # The approval gate verifies an immutable copy of the current proof.
     # Do not key the same capture on a new random run directory each time.
     run_dir = os.environ.get("RAVEN_RUN_DIR")
@@ -252,7 +288,11 @@ def selected_raven():
     output = os.environ.get("RAVEN_OUTPUT_DIR")
     if output and (Path(output) / "raven").is_file():
         return Path(output).resolve() / "raven", vendor
-    return ROOT / ".raven/raven", vendor
+    installed = ROOT / "bin/raven"
+    if not installed.is_file():
+        raise ValueError("bin/raven is missing, run: mise run noko:raven-bootstrap")
+    output = subprocess.check_output([installed, "home", "--project", ROOT], cwd=ROOT, text=True)
+    return Path(output.removesuffix("\n")) / "raven", vendor
 
 
 def main():

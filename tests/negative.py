@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shutil
 from pathlib import Path
+import subprocess
 
 from _port_base_common import Harness, TestFailure, eprint, load_states, main, raven, sed_first
 import sys
@@ -49,7 +50,11 @@ def run() -> None:
 
         bad_lean = h.path("Bad.lean")
         Path(bad_lean).write_text("theorem unfinished : False := by sorry\n", encoding="utf-8")
-        h.expect_failure("sorry", [raven("raven-lean"), "prove", bad_lean])
+        lean = subprocess.check_output(["mise", "where", "github:leanprover/lean4"],
+                                       cwd=Path(__file__).resolve().parents[1],
+                                       text=True, timeout=1800).strip()
+        h.expect_failure("sorry", [raven("raven-lean"), "prove", bad_lean],
+                         env={"RAVEN_TOOL_LEAN": str(Path(lean) / "bin/lean")})
 
         counter = h.path("counter.qnt")
         Path(counter).write_text(

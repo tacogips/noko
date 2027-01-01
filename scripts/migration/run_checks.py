@@ -203,6 +203,16 @@ def private_environment(scratch, base):
                XDG_CACHE_HOME=str(home / ".cache"), QUINT_HOME=str(home / ".quint"),
                TMPDIR=scratch, TMP=scratch, TEMP=scratch)
     user_home = Path.home()
+    cache = base.get("NOKO_RAVEN_CACHE", str(user_home / ".cache/raven"))
+    env.setdefault("NOKO_RAVEN_CACHE", cache)
+    source = Path(cache) / "apple"
+    if not source.is_symlink() and source.is_dir():
+        target = home / ".cache/raven/apple"
+        try:
+            shutil.copytree(source, target, ignore=shutil.ignore_patterns(".new.*"))
+        except OSError:
+            # An SDK memo can disappear while Raven replaces it.
+            shutil.rmtree(target, ignore_errors=True)
     config = Path(base.get("XDG_CONFIG_HOME") or user_home / ".config") / "raven/config.toml"
     config_text = ""
     if config.is_file():

@@ -4,6 +4,7 @@ from contextlib import contextmanager
 import hashlib
 import json
 import os
+import platform
 from pathlib import Path
 import re
 import shlex
@@ -16,8 +17,8 @@ import tomllib
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
-PIN = "34e8ab5e986db8e4a9298800ff6e6e4bdcc8a4a8"
-PREVIOUS_PIN = "2d5278b971d9545c1e4438f0f0d148f55b69f032"
+PIN = "e0851f18809aa5d31da3bed1ff44919a016f90e5"
+PREVIOUS_PIN = "34e8ab5e986db8e4a9298800ff6e6e4bdcc8a4a8"
 OLD = "15dfed5a8bc4a1f932357a1de2b3c5ca445a7133"
 ALIASES = ("raven-ir", "raven-lean", "raven-quint")
 IR_PACKAGE = "examples/gate_controller"
@@ -60,14 +61,16 @@ class NativeBootstrap(unittest.TestCase):
         self.env = dict(os.environ, HOME=str(self.home), XDG_CONFIG_HOME=str(self.home / "config"),
                         RAVEN_BUILD_ROOT=str(self.base / "output root"), TMPDIR=str(self.base),
                         TMP=str(self.base), TEMP=str(self.base), GIT_CONFIG_NOSYSTEM="1",
-                        GIT_CONFIG_GLOBAL=os.devnull, GIT_ALLOW_PROTOCOL="file")
+                        GIT_CONFIG_GLOBAL=os.devnull, GIT_ALLOW_PROTOCOL="file",
+                        MISE_TRUSTED_CONFIG_PATHS=os.pathsep.join((str(self.base), str(ROOT))))
         self.bin = self.project / "bin"
         self.receipt = self.bin / ".raven-bootstrap.json"
 
     def command(self, *args, code=0, env=None, cwd=None, log=False):
         cwd = cwd or self.project
+        # An upgrade compiles two Raven CLIs on a loaded machine.
         result = subprocess.run(args, cwd=cwd, env=self.env if env is None else env,
-                                text=True, capture_output=True, timeout=180)
+                                text=True, capture_output=True, timeout=600)
         if log:
             print(f"{cwd}: {shlex.join(map(str, args))}\nexit {result.returncode}\n"
                   f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}", flush=True)
@@ -96,15 +99,18 @@ class NativeBootstrap(unittest.TestCase):
         tools = manifest["tools"]
         sources = manifest["tasks"]["build:raven"]["sources"]
         tasks = (f'[tools]\npython = {json.dumps(tools["python"])}\nodin = {json.dumps(tools["odin"])}\n'
-                 f'[tasks."build:raven"]\nsources = {json.dumps(sources)}\n')
+                 f'[tasks."build:raven"]\nsources = {json.dumps(sources)}\n'
+                 'run = "python -B scripts/raven-setup.py build"\n')
+        for name in ("builds:prepare", "noko:raven-bootstrap"):
+            task = manifest["tasks"][name]
+            tasks += f'[tasks."{name}"]\ndepends = {json.dumps(task["depends"])}\nrun = {json.dumps(task["run"])}\n'
         if runner:
             for name in ("scripts/migration/run_checks.py", "scripts/migration/run_workflow.py",
                          "scripts/migration/completion.py", "tests/parallel/pool.py"):
                 dest = self.project / name
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(ROOT / name, dest)
-            tasks += """run = "python -B scripts/raven-setup.py build"
-[tasks."verify:fixture"]
+            tasks += """[tasks."verify:fixture"]
 depends = ["build:raven"]
 run = 'test -f bin/.raven-bootstrap.json && test -n "$TMPDIR"'
 [tasks."verify:failed-child"]
@@ -137,11 +143,12 @@ run = "echo should-not-run"
         self.assertEqual(self.command("git", "rev-parse", "HEAD", cwd=self.project / "vendor/raven").stdout.strip(), PIN)
         self.assertEqual(self.command("git", "status", "--porcelain", cwd=self.project / "vendor/raven").stdout, "")
         vendor = self.project / "vendor/raven"
-        formal = self.command("git", "ls-files", "-z", "--", "formal/*.odin", cwd=vendor).stdout
+        formal = self.command("git", "ls-files", "-z", "--", "formal/veil_fixture.json",
+                              "formal/veil_testdata/*.json", "formal/*.odin", "reuse/*.odin", cwd=vendor).stdout
         tracked_formal = {name: digest(vendor / name) for name in formal.split("\0") if name}
         self.assertTrue(tracked_formal)
         receipt_formal = {name: sha for name, sha in receipt["sources"].items()
-                          if name.startswith("formal/")}
+                          if name.startswith(("formal/", "reuse/"))}
         self.assertEqual(receipt_formal, tracked_formal)
         for alias in ALIASES:
             self.assertEqual(os.readlink(self.bin / alias), "raven")
@@ -534,6 +541,183 @@ os.execv({str(real)!r}, [{str(real)!r}, *args])
         self.assertIn("local changes", self.setup("build", code=1).stderr)
         self.assertEqual(manifest(foreign), before)
 
+    def test_previous_pin_upgrade_preserves_output(self):
+        self.fixture()
+        self.seed(PREVIOUS_PIN)
+        script = self.project / "scripts/raven-setup.py"
+        config = self.project / "mise.toml"
+        updated_script = script.read_bytes()
+        updated_config = config.read_text()
+        previous_script = self.command("git", "show", "307c2128:scripts/raven-setup.py", cwd=ROOT).stdout
+        previous_config = tomllib.loads(self.command("git", "show", "307c2128:mise.toml", cwd=ROOT).stdout)
+        new_sources = tomllib.loads(updated_config)["tasks"]["build:raven"]["sources"]
+        old_sources = previous_config["tasks"]["build:raven"]["sources"]
+        script.write_text(previous_script)
+        config.write_text(updated_config.replace(json.dumps(new_sources), json.dumps(old_sources)))
+        self.command("mise", "run", "noko:raven-bootstrap", log=True)
+        active = self.project / ".raven"
+        original = active.stat()
+        sentinel = active / "user-output"
+        sentinel.write_bytes(b"user output")
+        old_binary = digest(active / "raven")
+        script.write_bytes(updated_script)
+        config.write_text(updated_config)
+        self.command("git", "update-index", "--cacheinfo", f"160000,{PIN},vendor/raven")
+        self.command("mise", "run", "noko:raven-bootstrap", log=True)
+        self.assert_pinned()
+        self.assertTrue(os.path.samestat(original, active.stat()))
+        self.assertEqual(sentinel.read_bytes(), b"user output")
+        self.assertNotEqual(old_binary, digest(active / "raven"))
+        self.assertEqual(digest(active / "raven"), json.loads(self.receipt.read_text())["executable"])
+
+    def test_adopts_direct_output_and_selects_verifier_without_links(self):
+        self.fixture()
+        self.seed(PIN)
+        self.setup("build")
+        executable = self.bin / "raven"
+        home = Path(self.command(executable, "home", "--create").stdout.strip())
+        original = home.stat()
+        sentinel = home / "sentinel"
+        sentinel.write_bytes(b"direct output")
+        self.setup("prepare", log=True)
+        self.assertTrue(os.path.samestat(original, home.stat()))
+        self.assertEqual(sentinel.read_bytes(), b"direct output")
+        for name, target in ((".raven", home), ("_apalache-out", home / "_apalache-out")):
+            link = self.project / name
+            self.assertTrue(link.is_symlink())
+            self.assertTrue(link.samefile(target))
+
+        self.command(executable, "builds", "unlink")
+        self.setup("verifier", log=True)
+        self.assertEqual(digest(home / "raven"), digest(executable))
+        for name in (".raven", "_apalache-out"):
+            self.assertFalse(os.path.lexists(self.project / name))
+
+        env = dict(self.env)
+        for name in ("RAVEN_OUTPUT_DIR", "NOKO_FORMAL_RAVEN"):
+            env.pop(name, None)
+        selected = self.command(sys.executable, "-B", "-c", """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import formal
+formal.ROOT = Path.cwd()
+print(formal.selected_raven()[0])
+""", str(ROOT / "scripts/migration"), env=env)
+        self.assertEqual(Path(selected.stdout.strip()), home / "raven")
+
+        # M1 brings back the refusal in a disposable copy.
+        original_script = (self.project / "scripts/raven-setup.py").read_text()
+        anchor = "        elif os.path.lexists(dest):\n            # Raven can write to this checkout’s output before its links exist.\n            before[dest] = dest.stat()"
+        self.assertEqual(original_script.count(anchor), 1)
+        mutant = self.base / "refuse-direct-output.py"
+        refusal = 'occupied Raven destination without a matching checkout link'
+        mutant.write_text(original_script.replace(anchor, f'        elif os.path.lexists(dest):\n            raise ValueError(f"{refusal}: {{dest}}")'))
+        rejected = self.command(sys.executable, "-B", "-c", """
+import runpy
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path.cwd() / "scripts"))
+setup = runpy.run_path(sys.argv[1])
+try:
+    setup["placement"](Path(sys.argv[2]), Path.cwd(), prepare=True, local=True)
+except ValueError as error:
+    sys.exit(str(error))
+""", mutant, executable, code=1, log=True)
+        self.assertIn(refusal, rejected.stderr)
+        self.assertTrue(os.path.samestat(original, home.stat()))
+        self.assertEqual(sentinel.read_bytes(), b"direct output")
+
+    def test_direct_output_refuses_symlink_and_file(self):
+        self.fixture()
+        self.seed(PIN)
+        self.setup("build")
+        destination = Path(self.command(self.bin / "raven", "builds", "path").stdout.strip())
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        other = self.base / "outside"
+        other.mkdir()
+        (other / "sentinel").write_bytes(b"foreign")
+        snapshot = manifest(other)
+        destination.symlink_to(other, target_is_directory=True)
+        link = entry_snapshot(destination)
+        self.setup("prepare", code=1, log=True)
+        self.assertEqual(entry_snapshot(destination), link)
+        self.assertEqual(manifest(other), snapshot)
+        destination.unlink()
+        destination.write_bytes(b"file at the configured destination")
+        file = entry_snapshot(destination)
+        self.setup("prepare", code=1, log=True)
+        self.assertEqual(entry_snapshot(destination), file)
+
+    def test_mise_preserves_shared_cache_in_private_home(self):
+        cache = self.base / "user cache"
+        variables = {"RAVEN_LEAN_AUDIT_DIR": "lean-audit", "RAVEN_VERIFY_SLOT_DIR": "verify-slots",
+                     "RAVEN_COMPILE_SLOT_DIR": "compile-slots"}
+        env = {name: val for name, val in self.env.items() if name not in variables}
+        env["NOKO_RAVEN_CACHE"] = str(cache)
+        paths = lambda values: {name: values[name] for name in variables}
+        expected = {name: str(cache / rel) for name, rel in variables.items()}
+        first = self.command("mise", "env", "--json", cwd=ROOT, env=env)
+        self.assertEqual(paths(json.loads(first.stdout)), expected)
+        name = "RAVEN_LEAN_AUDIT_DIR"
+        env[name] = expected[name] = str(self.base / "custom audit")
+        second = self.command("mise", "env", "--json", cwd=ROOT, env=env)
+        self.assertEqual(paths(json.loads(second.stdout)), expected)
+
+    def test_parallel_program_store_and_sdk_memo(self):
+        raven = ROOT / "bin/raven"
+        env = dict(self.env, RAVEN_PROGRAM_STORE_MB="1", RAVEN_COMPILE_SLOTS="2")
+        for name in ("RAVEN_COMPILE_SLOT_DIR", "RAVEN_OUTPUT_DIR"):
+            env.pop(name, None)
+        programs = []
+        for i in range(4):
+            package = self.project / f"hello{i}"
+            package.mkdir()
+            (package / "main.odin").write_text(
+                f'package main\nimport "core:fmt"\nmain :: proc() {{ fmt.println({i}) }}\n')
+            self.command("odin", "check", package, "-vet", env=env, log=True)
+            programs.append(package)
+        for round_number in range(2):
+            def check_program(index):
+                output = self.base / f"program-{round_number}-{index}"
+                built = self.command(raven, "builds", "odin", "build", programs[index],
+                                     check_modes.tool(), f"-out:{output}", env=env)
+                self.assertNotIn("program store", built.stdout + built.stderr)
+                result = self.command(output, env=env)
+                self.assertEqual(result.stdout.strip(), str(index))
+                return shlex.join(map(str, built.args)), built.returncode, result.stdout.strip()
+
+            with ThreadPoolExecutor(max_workers=4) as group:
+                for command, code, output in group.map(check_program, range(len(programs))):
+                    print(f"{command}\nexit {code}; ran program with output {output}", flush=True)
+        if platform.system() == "Darwin":
+            apple = self.home / ".cache/raven/apple"
+            memos = [entry for entry in apple.glob("*") if re.fullmatch("[a-f0-9]{64}", entry.name)]
+            self.assertLessEqual(len(memos), 1)
+
+    def pinned_lean(self):
+        install = self.command("mise", "where", "github:leanprover/lean4", cwd=ROOT).stdout.strip()
+        lean = Path(install) / "bin/lean"
+        self.assertTrue(lean.is_absolute() and os.access(lean, os.X_OK), lean)
+        return lean
+
+    def test_proof_pass_is_shared_with_linked_worktree(self):
+        raven = ROOT / "bin/raven"
+        env = dict(self.env, RAVEN_TOOL_LEAN=str(self.pinned_lean()))
+        self.command("git", "init", "-q")
+        (self.project / "Good.lean").write_text("theorem t : True := trivial\n")
+        self.command("git", "add", "Good.lean")
+        self.command("git", "-c", "user.name=Fixture", "-c", "user.email=raven@example.invalid",
+                     "-c", f"core.hooksPath={os.devnull}", "commit", "-qm", "proof fixture")
+        second = self.base / "second worktree"
+        self.command("git", "worktree", "add", "-q", "--detach", second)
+        first = self.command(raven, "verify", "--jobs", "1", "Good.lean", env=env, log=True)
+        self.assertIn("raven verify: 1 ran, 0 reused", first.stdout.splitlines())
+        replayed = self.command(raven, "verify", "--jobs", "1", "Good.lean", cwd=second, env=env, log=True)
+        self.assertIn("raven verify: 0 ran, 1 reused", replayed.stdout.splitlines())
+        listed = self.command(raven, "verify", "--list", cwd=second, env=env, log=True)
+        self.assertIn(f"would reuse  proof Good.lean (passed in {self.project})", listed.stdout.splitlines())
+
     def test_real_runner_and_snapshot(self):
         self.fixture(runner=True)
         self.setup("checkout")
@@ -715,11 +899,16 @@ assert not (blocked / '.raven').is_symlink()
                 self.assertIn("physical executable", self.command(*command, cwd=project, env=env, code=1).stderr)
                 executable.unlink()
                 shutil.copy2(ROOT / "bin/raven", executable)
+                home = Path(self.command(executable, "home", "--create", cwd=project, env=env).stdout.strip())
+                original = home.stat()
+                (home / "sentinel").write_text("keep")
                 self.assertIn("testpkg", self.command(*command, cwd=project, env=env).stdout)
                 self.assertIn("testpkg", self.command(*command, cwd=project, env=env).stdout)
                 output = project / ".raven"
                 paired = project / "_apalache-out"
                 self.assertTrue(output.is_symlink())
+                self.assertTrue(os.path.samestat(original, output.stat()))
+                self.assertEqual((output / "sentinel").read_text(), "keep")
                 self.assertTrue(paired.samefile(output / "_apalache-out"))
                 paired.unlink()
                 paired.symlink_to(decoy)
@@ -734,7 +923,9 @@ assert not (blocked / '.raven').is_symlink()
         trap = self.project / "unexpected-python"
         trap.write_text("#!/bin/sh\ntouch called-python\nexit 99\n")
         trap.chmod(0o700)
-        env = dict(self.env, RAVEN_TOOL_PYTHON3=str(trap), RAVEN_TOOL_PYTHON3_13=str(trap),
+        compiler = self.pinned_lean()
+        env = dict(self.env, RAVEN_TOOL_LEAN=str(compiler),
+                   RAVEN_TOOL_PYTHON3=str(trap), RAVEN_TOOL_PYTHON3_13=str(trap),
                    RAVEN_TOOL_PYTHON=str(trap), RAVEN_LEAN_OLEAN=str(self.base / "olean"))
         source = self.project / "Identity.lean"
         source.write_text("@[export raven_identity]\ndef identity (n : UInt32) : UInt32 := n\n"
@@ -751,7 +942,7 @@ assert not (blocked / '.raven').is_symlink()
         self.command(lean, "audit-file", "exports", source, exports, env=env)
         self.assertEqual([row["export"] for row in json.loads(exports.read_text())], ["raven_identity"])
         compiled = self.project / "Identity.c"
-        self.command("lean", "-c", compiled, source, env=env)
+        self.command(compiler, "-c", compiled, source, env=env)
         rendered = self.command(lean, "bindings-file", compiled, exports, "main", "fixture", env=env)
         self.assertIn("package main", rendered.stdout)
         self.assertIn("raven_identity", rendered.stdout)
@@ -783,15 +974,15 @@ assert not (blocked / '.raven').is_symlink()
             for option in ("[--list]", "[--jobs N]", "[PATH...]", "verify --starter"):
                 self.assertIn(option, help_text)
 
-        lean = self.command("mise", "where", "github:leanprover/lean4", cwd=ROOT, env=env).stdout.strip()
-        lean = Path(lean) / "bin/lean"
-        self.assertTrue(lean.is_absolute() and os.access(lean, os.X_OK), lean)
-        env["RAVEN_TOOL_LEAN"] = str(lean)
+        env["RAVEN_TOOL_LEAN"] = str(self.pinned_lean())
         self.command("git", "init", "-q", env=env)
         (self.project / "Good.lean").write_text("theorem t : True := trivial\n")
         expected = ["proof        Good.lean", "raven verify: 1 part, 0 skipped, 0 unresolved"]
         listed = self.command(installed, "verify", "--list", env=env, log=True)
-        self.assertEqual(listed.stdout.splitlines(), expected)
+        self.assertEqual(listed.stdout.splitlines(), expected + [
+            "would run    proof Good.lean: no stored pass for these inputs",
+            "raven verify: 1 would run, 0 would be reused",
+        ])
         for name in (".raven", "_apalache-out"):
             self.assertFalse(os.path.lexists(self.project / name))
         self.assertFalse(Path(env["RAVEN_BUILD_ROOT"]).exists())
@@ -801,17 +992,21 @@ assert not (blocked / '.raven').is_symlink()
         self.assertIn("raven verify: 1 passed, 0 failed, 0 blocked, 0 unresolved, 0 skipped",
                       checked.stdout.splitlines())
 
+        self.assertIn("raven verify: 1 ran, 0 reused", checked.stdout.splitlines())
+        reuse = ["would reuse  proof Good.lean", "raven verify: 0 would run, 1 would be reused"]
+
         (self.project / "Lost.lean").write_text("import Nowhere\ntheorem t : True := trivial\n")
         unresolved = "unresolved   Lost.lean: no directory resolves all its imports"
         listed = self.command(installed, "verify", "--list", env=env, code=1, log=True)
         self.assertEqual(listed.stdout.splitlines(), [
             expected[0], unresolved, "raven verify: 1 part, 0 skipped, 1 unresolved",
-        ])
+        ] + reuse)
         selected = self.command(installed, "verify", "--list", "Good.lean", env=env, log=True)
-        self.assertEqual(selected.stdout.splitlines(), expected)
+        self.assertEqual(selected.stdout.splitlines(), expected + reuse)
         refused = self.command(active, "verify", "--jobs", "1", "Lost.lean", env=env, code=1, log=True)
         self.assertEqual(refused.stdout.splitlines(), [
             unresolved, "raven verify: 0 parts, 0 skipped, 1 unresolved",
+            "raven verify: 0 ran, 0 reused",
         ])
         self.assertIn("nothing to verify under Lost.lean", refused.stderr)
 
@@ -854,14 +1049,24 @@ assert not (blocked / '.raven').is_symlink()
         config_path.write_text(json.dumps(config))
         simulation_note = 'note: 1 model was simulated only; "verify" in raven.json adds a model checker'
         listed = self.command(installed, "verify", "--list", trace, replay, env=env, log=True)
-        self.assertEqual(listed.stdout.splitlines(), [
+        lines = listed.stdout.splitlines()
+        self.assertEqual(lines[:7], [
             f"build        {replay}",
             f"model        {model} (simulate 1000x40, 10 runs)",
             f"replay       {replay} ({model})",
             f"replay       {replay} (1 checked-in trace)",
             "raven verify: 4 parts, 0 skipped, 0 unresolved",
-            simulation_note,
+            f"would run    build {replay}: no stored pass for these inputs",
+            f"would run    model {model}: no stored pass for these inputs",
         ])
+        for index, kind in ((7, model), (10, "1 checked-in trace")):
+            self.assertTrue(lines[index].startswith(f"would run    replay {replay} ({kind}):"))
+            self.assertIn("cannot be reused: tests/web_editor/receipt_replay/main.odin uses core:os", lines[index])
+        # Raven prints the manifest advice once per replay program.
+        self.assertIn("if it reads only its traces, add", lines[8])
+        self.assertEqual(json.loads(lines[9]),
+                         {"version": 1, "replays": {replay: {"models": [model], "inputs": []}}})
+        self.assertEqual(lines[11:], ["raven verify: 4 would run, 0 would be reused", simulation_note])
         for path in (self.project / ".raven", self.project / "_apalache-out",
                      Path(env["RAVEN_BUILD_ROOT"])):
             self.assertFalse(os.path.lexists(path), path)
@@ -870,10 +1075,9 @@ assert not (blocked / '.raven').is_symlink()
         for part in (f"build {replay}", f"model {model}", f"replay {replay} ({model})",
                      f"replay {replay} (1 checked-in trace)"):
             self.assertRegex(checked.stdout, rf"(?m)^ok +{re.escape(part)} \(\d+(?:\.\d+)? s\)$")
-        self.assertEqual(checked.stdout.splitlines()[-2:], [
-            "raven verify: 4 passed, 0 failed, 0 blocked, 0 unresolved, 0 skipped",
-            simulation_note,
-        ])
+        for line in ("raven verify: 4 passed, 0 failed, 0 blocked, 0 unresolved, 0 skipped",
+                     "raven verify: 4 ran, 0 reused", simulation_note):
+            self.assertIn(line, checked.stdout.splitlines())
 
     def test_noko_project_inventory_refuses_unresolved_sources(self):
         self.assertFalse(os.path.lexists(ROOT / "raven.json"))

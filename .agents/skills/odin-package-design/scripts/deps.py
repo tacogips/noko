@@ -38,7 +38,7 @@ def standalone_raven_home(root):
                 raise ValueError(f"{slot} conflicts with expected output {destination}")
             before[destination] = destination.stat()
         elif os.path.lexists(destination):
-            raise ValueError(f"occupied Raven destination without a matching checkout link: {destination}")
+            before[destination] = destination.stat()
 
     subprocess.run([exe, "builds", "prepare", "--project", root], cwd=root, check=True)
     home = query("home")

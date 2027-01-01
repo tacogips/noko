@@ -1,6 +1,8 @@
 """Offline evidence tests. No prover or simulator is launched."""
 import contextlib
+import importlib.util
 import json
+import sys
 from pathlib import Path
 import tempfile
 import unittest
@@ -14,7 +16,7 @@ class EvidenceTests(unittest.TestCase):
     def setUp(self):
         work = tempfile.TemporaryDirectory()
         self.addCleanup(work.cleanup)
-        self.root = Path(work.name)
+        self.root = Path(work.name).resolve()
         self.calls = []
         self.key = lambda: ("abc", {"seconds": 180})
         self.statuses = [0]
@@ -104,10 +106,84 @@ class EvidenceTests(unittest.TestCase):
                 return str(self.root)
             return "new" if directory == owner else link
         link = "old"
-        with patch.object(formal, "git", git), patch.dict(formal.os.environ, NOKO_FORMAL_RAVEN=""):
+        installed = self.root / "bin/raven"
+        installed.parent.mkdir()
+        installed.touch()
+        output = self.root / "output with spaces"
+        with (patch.object(formal, "ROOT", self.root), patch.object(formal, "git", git),
+              patch.dict(formal.os.environ, {"NOKO_FORMAL_RAVEN": "", "RAVEN_OUTPUT_DIR": ""}),
+              patch.object(formal.subprocess, "check_output", return_value=f"{output}\n") as query):
             self.assertEqual(formal.selected_raven(), (binary, owner))
             binary.write_bytes(b"other")
             with self.assertRaises(ValueError):
                 formal.selected_raven()
             link = "merged"
-            self.assertEqual(formal.selected_raven()[1], formal.ROOT / "vendor/raven")
+            self.assertEqual(formal.selected_raven(), (output / "raven", self.root / "vendor/raven"))
+            query.assert_called_once_with([installed, "home", "--project", self.root], cwd=self.root, text=True)
+            installed.unlink()
+            with self.assertRaisesRegex(ValueError, "mise run noko:raven-bootstrap"):
+                formal.selected_raven()
+
+    def compare_receipts(self, module):
+        first, second = (self.root / name for name in ("checkout A", "checkout B"))
+        proof = "theorem t : True := trivial\n"
+        receipt = dict(pin="pin", sources={"cli/main.odin": "source"}, mode="-o:none",
+                       recipe="recipe", odin=["/compiler/odin", "compiler digest", "compiler version"])
+
+        def key(root, binary_bytes, fields, *, recorded=None, proof_text=proof, imported=None):
+            binary = root / "bin/raven"
+            binary.parent.mkdir(parents=True, exist_ok=True)
+            binary.write_bytes(binary_bytes)
+            reference = dict(fields, executable=formal.digest(binary) if recorded is None else recorded)
+            binary.with_name(".raven-bootstrap.json").write_text(json.dumps(reference))
+            spec = root / "Proof.lean"
+            spec.write_text(proof_text)
+            if imported is not None:
+                (root / "Local.lean").write_text(imported)
+            with patch.object(module, "ROOT", root):
+                return module.fingerprint(["lean", "prove", "Proof.lean"], spec, 180, binary, "pin")[0]
+
+        original = key(first, b"binary from A", receipt)
+        self.assertEqual(original, key(second, b"binary from B", receipt), "equal sources must share keys")
+        self.assertEqual(original, key(second, b"binary from B", dict(
+            receipt, odin=["/other/path", *receipt["odin"][1:]])))
+        for name, value in {
+            "pin": "another pin", "sources": {"cli/main.odin": "changed"}, "mode": "another mode",
+            "recipe": "another recipe", "odin": [*receipt["odin"][:2], "new version"],
+        }.items():
+            self.assertNotEqual(original, key(second, b"binary from B", dict(receipt, **{name: value})), name)
+        self.assertNotEqual(original, key(second, b"binary from B", receipt, recorded="stale"),
+                            "foreign binary must change the key")
+        self.assertNotEqual(original, key(second, b"binary from B", dict(receipt, odin="broken")))
+        sensitive = '#eval IO.FS.readFile "local.txt"\n' + proof
+        self.assertNotEqual(key(first, b"binary from A", receipt, proof_text=sensitive),
+                            key(second, b"binary from B", receipt, proof_text=sensitive),
+                            "location-sensitive proofs must keep separate keys")
+        for statement in ("import all Local", "public import Local"):
+            entry = statement + "\n" + proof
+            self.assertNotEqual(key(first, b"binary from A", receipt, proof_text=entry, imported=sensitive),
+                                key(second, b"binary from B", receipt, proof_text=entry, imported=sensitive))
+
+    def test_matching_receipts_and_location_sensitive_imports(self):
+        self.compare_receipts(formal)
+
+    def test_receipt_and_place_mutations(self):
+        source = Path(formal.__file__).read_text()
+        for index, (before, after, failure) in enumerate([
+            ('    return "sources:" + hashlib.sha256(json.dumps(built, sort_keys=True).encode()).hexdigest()',
+             '    return found', 'equal sources must share keys'),
+            ('        if receipt["executable"] != found:\n            return found', '',
+             'foreign binary must change the key'),
+            ('    return bool(PLACE_SENSITIVE.search(text))', '    return False',
+             'location-sensitive proofs must keep separate keys'),
+        ], start=2):
+            with self.subTest(control=f"M{index}"):
+                self.assertEqual(source.count(before), 1)
+                path = self.root / f"formal_mutant_{index}.py"
+                path.write_text(source.replace(before, after))
+                spec = importlib.util.spec_from_file_location(path.stem, path)
+                mutant = importlib.util.module_from_spec(spec)
+                with patch.object(sys, "path", sys.path[:]):
+                    spec.loader.exec_module(mutant)
+                with self.assertRaisesRegex(AssertionError, failure):
+                    self.compare_receipts(mutant)

@@ -40,8 +40,9 @@ without contacting a provider.
 
 ## Build output
 
-For a fresh checkout, `mise run build:cli` and tasks that depend on it prepare
-two local links. `.raven` points to `~/.builds/raven/<directory>-<hash>/` and
+Raven writes directly to the directory printed by `bin/raven home`.
+`mise run build:cli` and tasks that depend on it prepare two local links for
+Noko checks that still use them. `.raven` points to `~/.builds/raven/<directory>-<hash>/` and
 `_apalache-out` points to its `_apalache-out` subdirectory. The hash is
 the first 16 hex digits of SHA-256 of the canonical checkout path. Same-name
 clones and worktrees have distinct paths. Switching branches in place
@@ -51,7 +52,10 @@ Without an explicit storage policy, an existing local `.raven` directory is
 preserved and preparation does not create the paired `_apalache-out` link.
 
 The CLI sources follow the pinned Raven submodule. Initialize submodules
-before building. With explicit storage settings, a local output directory
+before building. After pulling a Raven pin update into an existing checkout,
+run `mise run noko:raven-bootstrap` to update the submodule, rebuild the CLI
+and refresh the verifier in the existing output directory. With explicit
+storage settings, a local output directory
 or a mismatched link stops the build. Compare `raven home` with
 `raven builds path` and stop writers before `mise run builds:migrate`.
 Migration refuses to combine two nonempty output trees.

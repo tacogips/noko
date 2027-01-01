@@ -18,7 +18,7 @@ import check_modes
 
 ROOT = Path(__file__).resolve().parents[1]
 RAVEN = Path("vendor/raven")
-INITIAL_REVISION = "34e8ab5e986db8e4a9298800ff6e6e4bdcc8a4a8"
+INITIAL_REVISION = "e0851f18809aa5d31da3bed1ff44919a016f90e5"
 LINKS = (Path("ir"), Path("quint-odin"), Path("lean-odin/Audit.lean"), Path("lean-odin/runtime.c"))
 OBSOLETE = (Path("lean-odin/audit_axioms.py"), Path("lean-odin/bindings.py"))
 VERIFIER_ALIASES = ("raven-lean", "raven-quint")
@@ -394,7 +394,8 @@ def placement(exe, root, *, prepare=False, local=False):
                 raise ValueError(f"{slot} conflicts with expected output {dest}")
             before[dest] = dest.stat()
         elif os.path.lexists(dest):
-            raise ValueError(f"occupied Raven destination without a matching checkout link: {dest}")
+            # Raven can write to this checkout’s output before its links exist.
+            before[dest] = dest.stat()
     if prepare:
         subprocess.run([exe, "builds", "prepare", "--project", root], cwd=root, check=True)
     for path, info in before.items():
