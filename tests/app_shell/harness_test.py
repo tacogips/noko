@@ -387,7 +387,7 @@ class Recorder:
 
 class Kept(unittest.TestCase):
     def setUp(self):
-        self.base = Path(tempfile.mkdtemp())
+        self.base = Path(tempfile.mkdtemp()).resolve(strict=True)
 
     def binaries(self, mode):
         folder = self.base / mode
@@ -597,6 +597,35 @@ class CatalogFixture(unittest.TestCase):
     def first(self, directory, command, run):
         with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             harness.first_run(self.PACKAGE, self.TOTAL, directory, command, run)
+
+    def test_only_flows_resolves_temp_under_a_symlinked_parent(self):
+        with tempfile.TemporaryDirectory() as owned:
+            base = Path(owned).resolve(strict=True)
+            parent = base / "physical"
+            work = parent / "work"
+            work.mkdir(parents=True)
+            alias = base / "alias"
+            alias.symlink_to(parent, target_is_directory=True)
+            directory = alias / work.name
+            self.assertEqual(directory.resolve(strict=True), work)
+            self.assertNotEqual(directory, work)
+
+            for package in COUNTS:
+                run = mock.Mock(return_value=subprocess.CompletedProcess(["suite"], 0, b"", b""))
+                with (self.subTest(package=package),
+                      mock.patch.object(harness, "_unsafe_catalog_ancestor", return_value=None) as ancestry,
+                      mock.patch.dict(os.environ, {"TMP": "original-tmp", "TEMP": "original-temp"})):
+                    harness.captured(run, ["suite"], directory, package=package)
+                    run.assert_called_once()
+                    options = run.call_args.kwargs
+                    self.assertEqual(options["cwd"], directory)
+                    if package == self.PACKAGE:
+                        ancestry.assert_called_once_with(work)
+                        expected = (str(work), str(work), str(work))
+                    else:
+                        ancestry.assert_not_called()
+                        expected = (str(directory), "original-tmp", "original-temp")
+                    self.assertEqual(tuple(options["env"][key] for key in ("TMPDIR", "TMP", "TEMP")), expected)
 
     def test_first_kept_and_seeded_use_private_temp_with_original_paths(self):
         with tempfile.TemporaryDirectory() as owned:
