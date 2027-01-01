@@ -6183,6 +6183,910 @@ private theorem parseFinishFromWalks (b : Bytes) (limit : Nat) (first : Look)
     simp [parseCore, stepMonad, Step.bind, start, begin, parsed, coreAtEnd, tokenLook, suffix]
   exact ⟨pf, pc, by simp [wireObject, stepMonad, Step.bind, pf, pc]⟩
 
+-- The budgets are relative to the incoming counters. A wire value leaves
+-- the cursor before the separator and a core value returns that lookahead.
+private structure WalkShape where
+  need : Nat
+  nodes : Nat
+  peak : Nat
+  events : Nat → List EntryEvent
+
+private def atomShape : WalkShape := ⟨1, 1, 0, fun _ => []⟩
+
+private def singleShape (name : String) (child : WalkShape) : WalkShape :=
+  ⟨child.need + 2, child.nodes + 1, child.peak + 1,
+    fun depth => namedEvent (depth + 1) name 1 :: child.events (depth + 1)⟩
+
+private def pairShape (name₁ name₂ : String) (one two : WalkShape) : WalkShape :=
+  ⟨max (one.need + 2) (two.need + 3), 1 + one.nodes + two.nodes,
+    max one.peak two.peak + 1, fun depth =>
+      namedEvent (depth + 1) name₁ 1 ::
+        (one.events (depth + 1) ++ namedEvent (depth + 1) name₂ 2 :: two.events (depth + 1))⟩
+
+-- Each edge consumes a nonempty token with no skipped bytes. Its endpoint
+-- supplies the untouched suffix used for the next edge.
+private inductive TokenChain : C → C → List Tok → Prop where
+  | done (cursor : C) : TokenChain cursor cursor []
+  | step (a : Nat) (raw z : Bytes) (kind : K) (last : C) (tokens : List Tok)
+      (width : 0 < raw.length)
+      (lexed : next ⟨a, raw ++ z⟩ = .success (tokenLook ⟨kind, raw, a⟩ z))
+      (tail : TokenChain ⟨a + raw.length, z⟩ last tokens) :
+      TokenChain ⟨a, raw ++ z⟩ last (⟨kind, raw, a⟩ :: tokens)
+
+private theorem appendTokenChains {first mid last : C} {head tail : List Tok}
+    (left : TokenChain first mid head) (right : TokenChain mid last tail) :
+    TokenChain first last (head ++ tail) := by
+  induction left with
+  | done => exact right
+  | step a raw z kind _ tokens width lexed _ ih =>
+    exact .step a raw z kind last (tokens ++ tail) width lexed (ih right)
+
+private def TokenSlice (b : Bytes) (tok : Tok) : Prop :=
+  ∃ z, next ⟨tok.start, b.drop tok.start⟩ = .success (tokenLook tok z) ∧
+    (b.drop tok.start).take tok.raw.length = tok.raw ∧ b.drop tok.stop = z ∧
+    tok.start < tok.stop ∧ tok.stop ≤ b.length
+
+private theorem tokenChainSource {first last : C} {tokens : List Tok}
+    (chain : TokenChain first last tokens) (b : Bytes) :
+    ∀ p : Bytes, first.offset = p.length → b = p ++ first.rest →
+      b = (p ++ (tokens.map Tok.raw).flatten) ++ last.rest ∧
+      last.offset = p.length + (tokens.map Tok.raw).flatten.length ∧
+      ∀ tok ∈ tokens, TokenSlice b tok := by
+  induction chain with
+  | done cursor =>
+    intro p offset bytes
+    simpa using (show b = p ++ cursor.rest ∧ cursor.offset = p.length ∧
+      ∀ tok ∈ ([] : List Tok), TokenSlice b tok from ⟨bytes, offset, by simp⟩)
+  | step a raw z kind last tokens width lexed tail ih =>
+    intro p offset bytes
+    change a = p.length at offset
+    subst a
+    have state : (⟨p.length + raw.length, z⟩ : C).offset = (p ++ raw).length := by
+      simp
+    have atTail : b = (p ++ raw) ++ z := by
+      simpa only [List.append_assoc] using bytes
+    obtain ⟨joined, endAt, slices⟩ := ih (p ++ raw) state atTail
+    change b = (p ++ (raw ++ (tokens.map Tok.raw).flatten)) ++ last.rest ∧
+      last.offset = p.length + (raw ++ (tokens.map Tok.raw).flatten).length ∧
+      ∀ tok ∈ (⟨kind, raw, p.length⟩ : Tok) :: tokens, TokenSlice b tok
+    refine ⟨by simpa only [List.append_assoc] using joined, ?_, ?_⟩
+    · simpa only [List.length_append, Nat.add_assoc] using endAt
+    · intro tok mem
+      rcases List.mem_cons.mp mem with first | later
+      · subst tok
+        have atToken : b.drop p.length = raw ++ z := by rw [bytes, dropWrittenPrefix]
+        have stopped : b.drop (p.length + raw.length) = z := by
+          rw [atTail, ← List.length_append, dropWrittenPrefix]
+        have total := congrArg List.length atTail
+        simp only [List.length_append] at total
+        refine ⟨z, ?_, ?_, stopped, ?_, ?_⟩
+        · change next ⟨p.length, b.drop p.length⟩ = _
+          rw [atToken]
+          exact lexed
+        · change (b.drop p.length).take raw.length = raw
+          rw [atToken, takeWrittenPrefix]
+        · change p.length < p.length + raw.length
+          omega
+        · change p.length + raw.length ≤ b.length
+          omega
+      · exact slices tok later
+
+private theorem appendNoLF {x y : Bytes} (left : 10 ∉ x) (right : 10 ∉ y) :
+    10 ∉ x ++ y := by
+  intro mem
+  exact (List.mem_append.mp mem).elim left right
+
+private theorem hexUnitNoLF (n : Nat) : (10 : UInt8) ∉ hexUnit n := by
+  have noDigit (d : Nat) (small : d < 16) : hexDigit d ≠ 10 := by
+    intro eq
+    have value := congrArg UInt8.toNat eq
+    change (hexDigit d).toNat = 10 at value
+    by_cases low : d < 10
+    · have repr : (hexDigit d).toNat = (48 + d) % 256 := by simp [hexDigit, low]
+      rw [repr, Nat.mod_eq_of_lt (by omega)] at value
+      omega
+    · have repr : (hexDigit d).toNat = (87 + d) % 256 := by simp [hexDigit, low]
+      rw [repr, Nat.mod_eq_of_lt (by omega)] at value
+      omega
+  intro mem
+  simp only [hexUnit, List.mem_cons, List.not_mem_nil, or_false] at mem
+  rcases mem with h | h | h | h | h | h
+  · exact (by decide : (10 : UInt8) ≠ 92) h
+  · exact (by decide : (10 : UInt8) ≠ 117) h
+  all_goals exact noDigit _ (by omega) h.symm
+
+private theorem quotedInteriorNoLF {body out : Bytes} (form : QuotedInterior body out) :
+    10 ∉ body := by
+  induction form with
+  | empty => simp
+  | raw _ safe _ ih =>
+    apply appendNoLF _ ih
+    intro mem
+    exact (by decide : ¬ 32 ≤ (10 : UInt8).toNat) (safe 10 mem).1
+  | @short e b body out code _ _ _ _ _ ih =>
+    have notLF : (10 : UInt8) ≠ e := by
+      intro eq
+      subst e
+      cases code
+    simp [notLF, ih]
+  | unit _ _ _ ih => exact appendNoLF (hexUnitNoLF _) ih
+  | pair _ _ _ ih => exact appendNoLF (hexUnitNoLF _) (appendNoLF (hexUnitNoLF _) ih)
+
+private theorem quotedNoLF (t : Ranges) (x : Bytes) : (10 : UInt8) ∉ quoted t x := by
+  apply appendNoLF (by decide : (10 : UInt8) ∉ [34])
+  exact appendNoLF (quotedInteriorNoLF (quoteBodyInterior t x.length x)) (by decide)
+
+private theorem decimalNoLF (n : Nat) (positive : 0 < n) : (10 : UInt8) ∉ decimal n := by
+  intro mem
+  have digits := (decimalLoopValue (n + 1) n (by omega) positive).1
+  exact (by decide : ¬ decimalByte 10) (digits 10 mem)
+
+private theorem savedFrameNoLF (t : Ranges) (op : ReadOp) (r : R) (facts : Facts op r) :
+    (10 : UInt8) ∉ frameBytes t (savedFrame op r) := by
+  have keyNoLF (name : String) (known : name ∈ literalKeyNames) :
+      (10 : UInt8) ∉ keyToken name := by
+    simp only [literalKeyNames, List.mem_cons, List.not_mem_nil, or_false] at known
+    rcases known with h | h | h | h | h | h | h | h | h | h | h <;> subst name <;> decide
+  have assemble (pieces : List FramePiece)
+      (raw : ∀ bytes, FramePiece.raw bytes ∈ pieces → (10 : UInt8) ∉ bytes)
+      (keys : ∀ name ∈ pieces.filterMap FramePiece.name, name ∈ literalKeyNames) :
+      (10 : UInt8) ∉ frameBytes t pieces := by
+    induction pieces with
+    | nil => simp [frameBytes]
+    | cons p tail ih =>
+      have first : (10 : UInt8) ∉ FramePiece.bytes t p := by
+        cases p with
+        | raw b => exact raw b (List.mem_cons.mpr (Or.inl rfl))
+        | key name =>
+          exact appendNoLF (keyNoLF name (keys name (List.mem_cons.mpr (Or.inl rfl)))) (by decide)
+        | value x ending =>
+          exact appendNoLF (quotedNoLF t x) (by cases ending <;> decide)
+      refine appendNoLF first (ih ?_ ?_)
+      · intro bytes mem
+        exact raw bytes (List.mem_cons.mpr (Or.inr mem))
+      · intro name mem
+        apply keys name
+        cases p
+        case key => exact List.mem_cons.mpr (Or.inr mem)
+        all_goals exact mem
+  apply assemble
+  · intro bytes
+    have opening : (10 : UInt8) ∉ [123] := by decide
+    have closing : (10 : UInt8) ∉ [125] := by decide
+    have comma : (10 : UInt8) ∉ [44] := by decide
+    -- The raw pieces are either punctuation or the page decimal and its comma.
+    let rawNoLF (p : FramePiece) : Prop :=
+      match p with
+      | .raw b => (10 : UInt8) ∉ b
+      | _ => True
+    suffices pieces : ∀ p ∈ savedFrame op r, rawNoLF p by
+      exact pieces (.raw bytes)
+    cases op
+    case tasksList =>
+      by_cases positive : 0 < r.size
+      · have digits : (10 : UInt8) ∉ decimal r.size.toNat := decimalNoLF _ (by omega)
+        have followed := appendNoLF digits comma
+        by_cases cursor : r.cursor = [] <;>
+          simp [savedFrame, pageFrame, listing, positive, cursor, List.forall_mem_cons,
+            rawNoLF, opening, closing, comma, digits, followed]
+      · by_cases cursor : r.cursor = [] <;>
+          simp [savedFrame, pageFrame, listing, positive, cursor, List.forall_mem_cons,
+            rawNoLF, opening, closing, comma]
+    all_goals simp [savedFrame, listing, List.forall_mem_cons, rawNoLF, opening, closing]
+  · intro name mem
+    rw [savedFrameKeys] at mem
+    exact savedKeyAllowed op r facts name mem
+
+private theorem savedTokenArithmetic (b : Bytes) (bound : b.length ≤ 65536)
+    (tok : Tok) (slice : TokenSlice b tok) :
+    tok.start + 1 ≤ 65537 ∧ tok.stop + 1 ≤ 65537 ∧
+    tok.start + 8 ≤ 65544 ∧ tok.stop + 8 ≤ 65544 ∧
+    (∀ malformed : Nat, malformed ≤ tok.raw.length - 2 →
+      (tok.raw.length - 2) + 8 + 2 * malformed ≤ 196616) := by
+  obtain ⟨_, _, _, _, progress, stop⟩ := slice
+  have length : tok.raw.length ≤ b.length := by
+    unfold Tok.stop at stop
+    omega
+  refine ⟨by omega, by omega, by omega, by omega, ?_⟩
+  intro malformed count
+  omega
+
+private theorem wholeTokenPartition (b : Bytes) (bound : b.length ≤ 65536)
+    (tokens : List Tok) (chain : TokenChain ⟨0, b⟩ ⟨b.length, []⟩ tokens) :
+    (tokens.map Tok.raw).flatten = b ∧
+    ∀ tok ∈ tokens, TokenSlice b tok ∧
+      tok.start + 1 ≤ 65537 ∧ tok.stop + 1 ≤ 65537 ∧
+      tok.start + 8 ≤ 65544 ∧ tok.stop + 8 ≤ 65544 ∧
+      (∀ malformed : Nat, malformed ≤ tok.raw.length - 2 →
+        (tok.raw.length - 2) + 8 + 2 * malformed ≤ 196616) := by
+  obtain ⟨joined, _, slices⟩ := tokenChainSource chain b [] rfl rfl
+  refine ⟨?_, ?_⟩
+  · simpa using joined.symm
+  · intro tok mem
+    exact ⟨slices tok mem, savedTokenArithmetic b bound tok (slices tok mem)⟩
+
+private theorem keyTokenPositive (name : String) (known : name ∈ literalKeyNames) :
+    0 < (keyToken name).length := by
+  have head := (literalKeyBounds name known).1
+  cases eq : keyToken name with
+  | nil => simp [eq] at head
+  | cons => simp
+
+private structure WalkSpan (raw : Bytes) (value : J) (shape : WalkShape) : Prop where
+  positive : 0 < shape.nodes
+  fuelBound : shape.need ≤ raw.length
+  partition : ∀ (a : Nat) (z : Bytes), PageNumberEnd z →
+    ∃ tokens, TokenChain ⟨a, raw ++ z⟩ ⟨a + raw.length, z⟩ tokens
+  runs : ∀ (fuel depth nodes a : Nat) (z : Bytes),
+    shape.need ≤ fuel → depth + shape.peak ≤ 32 → nodes + shape.nodes ≤ 200000 →
+    PageNumberEnd z →
+    ∃ first, next ⟨a, raw ++ z⟩ = .success first ∧
+      wireValue fuel depth nodes first =
+        .success (⟨nodes + shape.nodes, depth + shape.peak, shape.events depth⟩,
+          ⟨a + raw.length, z⟩) ∧
+      ∀ following, next ⟨a + raw.length, z⟩ = .success following →
+        coreValue fuel depth first =
+          .success (value, ⟨depth, depth + shape.peak, shape.events depth⟩, following)
+
+private theorem savedStringWalk {u : Inputs V} {v : View V}
+    {s : Selection Options} {r : Request R} (t : Ranges)
+    (saved : D (upstream u) v s r) (sound : SoundText u)
+    (x : Bytes) (used : x ∈ usedStrings r) : WalkSpan (quoted t x) (.str x) atomShape := by
+  refine ⟨by decide, ?_, ?_, ?_⟩
+  · simp only [atomShape, quoted, List.length_append, List.length_cons, List.length_nil]
+    omega
+  · intro a z _
+    have width : 0 < (quoted t x).length := by
+      simp only [quoted, List.length_append, List.length_cons, List.length_nil]
+      omega
+    exact ⟨_, .step a _ z .str _ [] width (nextSavedQuote t saved sound x used z a).1
+      (.done _)⟩
+  · intro fuel depth nodes a z enough _ budget _
+    cases fuel with
+    | zero => simp [atomShape] at enough
+    | succ k =>
+      obtain ⟨read, wire, core⟩ := nextSavedQuote t saved sound x used z a
+      have room : nodes ≠ 200000 := by
+        change nodes + 1 ≤ 200000 at budget
+        omega
+      refine ⟨_, read, ?_, ?_⟩
+      · simp [atomShape, wireValue, wireToken, tokenLook, Tok.stop, stepMonad, Step.bind, room, wire]
+      · intro following advance
+        exact (stringPasses k depth nodes a _ x z following room wire core advance).2
+
+private theorem savedIntegerWalk (n : Int) (lo : 1 ≤ n) (hi : n ≤ 1000) :
+    WalkSpan (decimal n.toNat) (.integer n) atomShape := by
+  refine ⟨by decide, (pageNumberAtEnd n lo hi 0).2.1, ?_, ?_⟩
+  · intro a z ending
+    have width := (pageNumberAtEnd n lo hi 0).2.1
+    exact ⟨_, .step a _ z .integer _ [] width (nextPageDecimal n lo hi a z ending).1 (.done _)⟩
+  · intro fuel depth nodes a z enough _ budget ending
+    cases fuel with
+    | zero => simp [atomShape] at enough
+    | succ k =>
+      obtain ⟨read, wire, core⟩ := nextPageDecimal n lo hi a z ending
+      have room : nodes ≠ 200000 := by
+        change nodes + 1 ≤ 200000 at budget
+        omega
+      refine ⟨_, read, ?_, ?_⟩
+      · simp [atomShape, wireValue, wireToken, tokenLook, Tok.stop, stepMonad, Step.bind, room, wire]
+      · intro following advance
+        exact (integerPasses k depth nodes a _ z n following room wire core advance).2
+
+private def memberBytes (name : String) (raw : Bytes) : Bytes :=
+  keyToken name ++ 58 :: raw
+
+private def memberValueStart (a : Nat) (name : String) : Nat :=
+  a + (keyToken name).length + 1
+
+private theorem prependMemberTokens (a : Nat) (name : String) (known : name ∈ literalKeyNames)
+    {raw : Bytes} {last : C} {tokens : List Tok}
+    (tail : TokenChain ⟨memberValueStart a name, raw⟩ last tokens) :
+    ∃ keys, TokenChain ⟨a, memberBytes name raw⟩ last keys := by
+  have key := (nextLiteralKey name known a raw).1
+  have colon := (nextBracesAndSeparators (a + (keyToken name).length) raw).2.2.1
+  exact ⟨_, .step a _ _ .str last _ (keyTokenPositive name known) key
+    (.step _ [58] raw .colon last _ (by decide) colon tail)⟩
+
+private theorem memberPrefix (a : Nat) (name : String) (known : name ∈ literalKeyNames)
+    (z : Bytes) (keys : List Bytes) (room : keys.length ≠ 128) (fresh : literal name ∉ keys) :
+    let colon := tokenLook ⟨.colon, [58], a + (keyToken name).length⟩ z
+    let key := tokenLook ⟨.str, keyToken name, a⟩ (58 :: z)
+    next ⟨a, memberBytes name z⟩ = .success key ∧
+    wireKey key keys = .success (literal name) ∧
+    coreRead key.token.raw = some (literal name) ∧
+    next key.after = .success colon ∧
+    colon.after = ⟨memberValueStart a name, z⟩ := by
+  obtain ⟨read, wire, core⟩ := nextLiteralKey name known a z
+  have bounds := literalKeyBounds name known
+  have width : (keyToken name).length ≤ 512 := by have small := bounds.2.1; omega
+  exact ⟨read, wireKeyAccepted a _ _ _ keys wire width room core bounds.2.2.2 fresh, core, (nextBracesAndSeparators _ z).2.2.1, rfl⟩
+
+private def singletonBytes (name : String) (raw : Bytes) : Bytes :=
+  123 :: (memberBytes name raw ++ [125])
+
+private def pairBytes (name₁ name₂ : String) (raw₁ raw₂ : Bytes) : Bytes :=
+  123 :: (memberBytes name₁ raw₁ ++ 44 :: (memberBytes name₂ raw₂ ++ [125]))
+
+private theorem singleWalk (name : String) (known : name ∈ literalKeyNames)
+    {raw : Bytes} {value : J} {child : WalkShape} (read : WalkSpan raw value child) :
+    WalkSpan (singletonBytes name raw) (.obj [(literal name, value)]) (singleShape name child) := by
+  have positive := read.positive
+  have fuelBound := read.fuelBound
+  refine ⟨by simp [singleShape], ?_, ?_, ?_⟩
+  · simp only [singleShape, singletonBytes, memberBytes, List.length_append,
+      List.length_cons, List.length_nil]
+    omega
+  · intro a z _
+    let start := memberValueStart (a + 1) name
+    let stop := start + raw.length
+    obtain ⟨valueTokens, valueChain⟩ :=
+      read.partition start (125 :: z) (Or.inr ⟨125, z, Or.inr rfl, rfl⟩)
+    have closed : TokenChain ⟨stop, 125 :: z⟩ ⟨stop + 1, z⟩
+        [⟨.closeBrace, [125], stop⟩] :=
+      .step stop [125] z .closeBrace _ [] (by decide)
+        (nextBracesAndSeparators stop z).2.1 (.done _)
+    obtain ⟨tokens, members⟩ :=
+      prependMemberTokens (a + 1) name known (appendTokenChains valueChain closed)
+    have opened : TokenChain ⟨a, 123 :: memberBytes name (raw ++ 125 :: z)⟩
+        ⟨stop + 1, z⟩ (⟨.openBrace, [123], a⟩ :: tokens) :=
+      .step a [123] _ .openBrace _ tokens (by decide) (nextBracesAndSeparators a _).1 members
+    have endAt : a + (singletonBytes name raw).length = stop + 1 := by
+      simp only [singletonBytes, memberBytes, stop, start, memberValueStart,
+        List.length_append, List.length_cons, List.length_nil]
+      omega
+    exact ⟨_, by simpa only [endAt, singletonBytes, memberBytes, List.cons_append,
+      List.append_assoc, List.nil_append] using opened⟩
+  · intro fuel depth nodes a z enough depths budget _
+    change child.need + 2 ≤ fuel at enough
+    change depth + (child.peak + 1) ≤ 32 at depths
+    change nodes + (child.nodes + 1) ≤ 200000 at budget
+    cases fuel with
+    | zero => omega
+    | succ fuel =>
+      cases fuel with
+      | zero => omega
+      | succ k =>
+        let endBytes : Bytes := 125 :: z
+        let rest := raw ++ endBytes
+        let start := memberValueStart (a + 1) name
+        let stop := start + raw.length
+        let close := tokenLook ⟨.closeBrace, [125], stop⟩ z
+        let first := tokenLook ⟨.openBrace, [123], a⟩ (memberBytes name rest)
+        obtain ⟨readKey, keyWire, keyCore, readColon, colonAfter⟩ :=
+          memberPrefix (a + 1) name known rest [] (by decide) (by simp)
+        obtain ⟨valueLook, readValue, wireValueRun, coreValueRun⟩ :=
+          read.runs k (depth + 1) (nodes + 1) start endBytes
+            (by omega) (by omega) (by omega) (Or.inr ⟨125, z, Or.inr rfl, rfl⟩)
+        have readClose : next ⟨stop, endBytes⟩ = .success close :=
+          (nextBracesAndSeparators stop z).2.1
+        have readFirst : next ⟨a, singletonBytes name raw ++ z⟩ = .success first := by
+          simpa only [singletonBytes, memberBytes, List.cons_append, List.append_assoc,
+            List.nil_append, first, rest, endBytes] using
+              (nextBracesAndSeparators a (memberBytes name rest)).1
+        have endAt : a + (singletonBytes name raw).length = stop + 1 := by
+          simp only [singletonBytes, memberBytes, stop, start, memberValueStart,
+            List.length_append, List.length_cons, List.length_nil]
+          omega
+        refine ⟨first, readFirst, ?_, ?_⟩
+        · have body := wireLastMember k (depth + 1) (nodes + 1) [] _ _ valueLook close _
+            _ _ keyWire readColon rfl (by rw [colonAfter]; exact readValue) wireValueRun readClose rfl
+          have result := wireNonemptyObject (k + 1) depth nodes a (memberBytes name rest)
+            _ _ _ (by omega) (by omega) readKey (show K.str ≠ K.closeBrace by decide) body
+          rw [endAt]
+          simpa [first, singleShape, namedEvent, tokenLook, Tok.stop, close,
+            Nat.add_assoc, Nat.add_comm, Nat.add_left_comm] using result
+        · intro following advance
+          have afterClose : next close.after = .success following := by
+            rw [endAt] at advance
+            exact advance
+          have body := coreLastMember k (depth + 1) [] false _ _ valueLook close _ _ _
+            rfl keyCore readColon rfl (by rw [colonAfter]; exact readValue) (coreValueRun close readClose)
+            rfl (by simp)
+          have result := coreObject (k + 1) depth a (memberBytes name rest) _ close following
+            _ _ _ (by omega) readKey body rfl afterClose
+          simpa [first, singleShape, namedEvent, Nat.add_assoc, Nat.add_comm, Nat.add_left_comm]
+            using result
+
+private theorem pairWalk (name₁ name₂ : String)
+    (known₁ : name₁ ∈ literalKeyNames) (known₂ : name₂ ∈ literalKeyNames)
+    (distinct : literal name₂ ≠ literal name₁)
+    {raw₁ raw₂ : Bytes} {j₁ j₂ : J} {one two : WalkShape}
+    (left : WalkSpan raw₁ j₁ one) (right : WalkSpan raw₂ j₂ two) :
+    WalkSpan (pairBytes name₁ name₂ raw₁ raw₂)
+      (.obj [(literal name₁, j₁), (literal name₂, j₂)]) (pairShape name₁ name₂ one two) := by
+  have leftPositive := left.positive
+  have rightPositive := right.positive
+  have leftFuel := left.fuelBound
+  have rightFuel := right.fuelBound
+  refine ⟨by simp only [pairShape]; omega, ?_, ?_, ?_⟩
+  · change max (one.need + 2) (two.need + 3) ≤ _
+    simp only [pairBytes, memberBytes, List.length_append, List.length_cons, List.length_nil,
+      Nat.max_def]
+    split <;> omega
+  · intro a z _
+    let tail := memberBytes name₂ (raw₂ ++ 125 :: z)
+    let head := memberBytes name₁ (raw₁ ++ 44 :: tail)
+    let start₁ := memberValueStart (a + 1) name₁
+    let stop₁ := start₁ + raw₁.length
+    let start₂ := memberValueStart (stop₁ + 1) name₂
+    let stop₂ := start₂ + raw₂.length
+    obtain ⟨_, value₁⟩ := left.partition start₁ (44 :: tail) (Or.inr ⟨44, tail, Or.inl rfl, rfl⟩)
+    obtain ⟨_, value₂⟩ := right.partition start₂ (125 :: z) (Or.inr ⟨125, z, Or.inr rfl, rfl⟩)
+    have closed : TokenChain ⟨stop₂, 125 :: z⟩ ⟨stop₂ + 1, z⟩
+        [⟨.closeBrace, [125], stop₂⟩] :=
+      .step stop₂ [125] z .closeBrace _ [] (by decide)
+        (nextBracesAndSeparators stop₂ z).2.1 (.done _)
+    obtain ⟨lastTokens, lastMember⟩ :=
+      prependMemberTokens (stop₁ + 1) name₂ known₂ (appendTokenChains value₂ closed)
+    have comma : TokenChain ⟨stop₁, 44 :: tail⟩ ⟨stop₂ + 1, z⟩
+        (⟨.comma, [44], stop₁⟩ :: lastTokens) :=
+      .step stop₁ [44] tail .comma _ lastTokens (by decide)
+        (nextBracesAndSeparators stop₁ tail).2.2.2 lastMember
+    obtain ⟨tokens, members⟩ :=
+      prependMemberTokens (a + 1) name₁ known₁ (appendTokenChains value₁ comma)
+    have opened : TokenChain ⟨a, 123 :: head⟩ ⟨stop₂ + 1, z⟩
+        (⟨.openBrace, [123], a⟩ :: tokens) :=
+      .step a [123] head .openBrace _ tokens (by decide) (nextBracesAndSeparators a head).1 members
+    have endAt : a + (pairBytes name₁ name₂ raw₁ raw₂).length = stop₂ + 1 := by
+      simp only [pairBytes, memberBytes, stop₂, stop₁, start₂, start₁, memberValueStart,
+        List.length_append, List.length_cons, List.length_nil]
+      omega
+    exact ⟨_, by simpa only [endAt, head, tail, pairBytes, memberBytes, List.cons_append,
+      List.append_assoc, List.nil_append] using opened⟩
+  · intro fuel depth nodes a z enough depths budget _
+    change max (one.need + 2) (two.need + 3) ≤ fuel at enough
+    change depth + (max one.peak two.peak + 1) ≤ 32 at depths
+    change nodes + (1 + one.nodes + two.nodes) ≤ 200000 at budget
+    have f₁ : one.need + 2 ≤ fuel := Nat.le_trans (Nat.le_max_left _ _) enough
+    have f₂ : two.need + 3 ≤ fuel := Nat.le_trans (Nat.le_max_right _ _) enough
+    have d₁ : one.peak ≤ max one.peak two.peak := Nat.le_max_left _ _
+    have d₂ : two.peak ≤ max one.peak two.peak := Nat.le_max_right _ _
+    cases fuel with
+    | zero => omega
+    | succ fuel =>
+      cases fuel with
+      | zero => omega
+      | succ fuel =>
+        cases fuel with
+        | zero => omega
+        | succ k =>
+          let endBytes : Bytes := 125 :: z
+          let rest₂ := raw₂ ++ endBytes
+          let tail := memberBytes name₂ rest₂
+          let midBytes : Bytes := 44 :: tail
+          let rest₁ := raw₁ ++ midBytes
+          let head := memberBytes name₁ rest₁
+          let start₁ := memberValueStart (a + 1) name₁
+          let stop₁ := start₁ + raw₁.length
+          let start₂ := memberValueStart (stop₁ + 1) name₂
+          let stop₂ := start₂ + raw₂.length
+          let comma := tokenLook ⟨.comma, [44], stop₁⟩ tail
+          let close := tokenLook ⟨.closeBrace, [125], stop₂⟩ z
+          let first := tokenLook ⟨.openBrace, [123], a⟩ head
+          obtain ⟨headKey, headWire, headCore, headColon, headAfter⟩ :=
+            memberPrefix (a + 1) name₁ known₁ rest₁ [] (by decide) (by simp)
+          obtain ⟨tailKey, tailWire, tailCore, tailColon, tailAfter⟩ :=
+            memberPrefix (stop₁ + 1) name₂ known₂ rest₂ [literal name₁]
+              (by decide) (by simpa using distinct)
+          obtain ⟨firstValue, readFirstValue, leftWire, leftCore⟩ :=
+            left.runs (k + 1) (depth + 1) (nodes + 1) start₁ midBytes
+              (by omega) (by omega) (by omega) (Or.inr ⟨44, tail, Or.inl rfl, rfl⟩)
+          obtain ⟨secondValue, readSecondValue, rightWire, rightCore⟩ :=
+            right.runs k (depth + 1) (nodes + 1 + one.nodes) start₂ endBytes
+              (by omega) (by omega) (by omega) (Or.inr ⟨125, z, Or.inr rfl, rfl⟩)
+          have readComma : next ⟨stop₁, midBytes⟩ = .success comma :=
+            (nextBracesAndSeparators stop₁ tail).2.2.2
+          have readClose : next ⟨stop₂, endBytes⟩ = .success close :=
+            (nextBracesAndSeparators stop₂ z).2.1
+          have readFirst : next ⟨a, pairBytes name₁ name₂ raw₁ raw₂ ++ z⟩ = .success first := by
+            simpa only [pairBytes, memberBytes, List.cons_append, List.append_assoc,
+              List.nil_append, first, head, rest₁, midBytes, tail, rest₂, endBytes] using
+                (nextBracesAndSeparators a head).1
+          have endAt : a + (pairBytes name₁ name₂ raw₁ raw₂).length = stop₂ + 1 := by
+            simp only [pairBytes, memberBytes, stop₂, stop₁, start₂, start₁, memberValueStart,
+              List.length_append, List.length_cons, List.length_nil]
+            omega
+          have peakEq : max (depth + 1 + one.peak) (depth + 1 + two.peak) =
+              depth + (max one.peak two.peak + 1) := by
+            by_cases order : one.peak ≤ two.peak
+            · rw [Nat.max_eq_right (show depth + 1 + one.peak ≤ depth + 1 + two.peak by omega),
+                Nat.max_eq_right order]
+              omega
+            · rw [Nat.max_eq_left (show depth + 1 + two.peak ≤ depth + 1 + one.peak by omega),
+                Nat.max_eq_left (show two.peak ≤ one.peak by omega)]
+              omega
+          refine ⟨first, readFirst, ?_, ?_⟩
+          · have last := wireLastMember k (depth + 1) (nodes + 1 + one.nodes)
+              [literal name₁] _ _ secondValue close _ _ _ tailWire tailColon rfl
+              (by rw [tailAfter]; exact readSecondValue) rightWire readClose rfl
+            have body := wireMoreMembers (k + 1) (depth + 1) (nodes + 1) [] _ _
+              firstValue comma _ _ _ _ _ _ headWire headColon rfl
+              (by rw [headAfter]; exact readFirstValue) leftWire readComma rfl tailKey last
+            have result := wireNonemptyObject (k + 2) depth nodes a head _ _ _
+              (by omega) (by omega) headKey (show K.str ≠ K.closeBrace by decide) body
+            rw [endAt]
+            rw [peakEq] at result
+            simpa [first, pairShape, namedEvent, tokenLook, Tok.stop, close,
+              Nat.add_assoc, Nat.add_comm, Nat.add_left_comm] using result
+          · intro following advance
+            have afterClose : next close.after = .success following := by
+              rw [endAt] at advance
+              exact advance
+            have fresh : literal name₂ ∉ ([(literal name₁, j₁)] : List (Bytes × J)).map Prod.fst :=
+              by simpa using distinct
+            have last := coreLastMember k (depth + 1) [(literal name₁, j₁)] true
+              _ _ secondValue close _ _ _ rfl tailCore tailColon rfl
+              (by rw [tailAfter]; exact readSecondValue) (rightCore close readClose) rfl fresh
+            have body := coreMoreMembers (k + 1) (depth + 1) [] _ false false _ _
+              firstValue comma _ close _ _ _ _ _ rfl headCore headColon rfl
+              (by rw [headAfter]; exact readFirstValue) (leftCore comma readComma) rfl
+              (by simp) tailKey last
+            have result := coreObject (k + 2) depth a head _ close following _ _ _
+              (by omega) headKey body rfl afterClose
+            rw [peakEq] at result
+            simpa [first, pairShape, namedEvent] using result
+
+private def savedTotals (op : ReadOp) (r : R) : Nat × Nat :=
+  if listing op then
+    if op = .tasksList then
+      if 0 < r.size then
+        if r.cursor = [] then (5, 2) else (6, 2)
+      else if r.cursor = [] then (3, 2) else (5, 2)
+    else (3, 2)
+  else if op = .attachmentsDownload then (3, 1) else (2, 1)
+
+private structure SavedLayout (t : Ranges) (op : ReadOp) (r : Request R)
+    (entries : List (Bytes × J)) (shape : WalkShape) : Prop where
+  span : WalkSpan (frameBytes t (savedFrame op r.tail)) (.obj entries) shape
+  tree : J.obj entries = expected op r.tail
+  totals : (shape.nodes, shape.peak) = savedTotals op r.tail
+  headroom : shape.nodes ≤ 6 ∧ shape.peak ≤ 2
+  measure : measureTree 3 0 (.obj entries) =
+    some (⟨shape.nodes, shape.peak, shape.events 0⟩, usedStrings r)
+  keys : (shape.events 0).map EntryEvent.key = (savedKeyOrder op r.tail).map literal
+
+private theorem savedLayouts {u : Inputs V} {v : View V}
+    {s : Selection Options} {r : Request R} (t : Ranges) (op : ReadOp)
+    (saved : D (upstream u) v s r) (sound : SoundText u) (facts : Facts op r.tail) :
+    ∃ entries shape, SavedLayout t op r entries shape := by
+  have idUsed : r.tail.id ∈ usedStrings r := by simp [usedStrings]
+  have id := savedStringWalk t saved sound r.tail.id idUsed
+  have getWalk := singleWalk "id" (by decide) id
+  by_cases listOp : listing op = true
+  · obtain ⟨name, scope, scopeExpected⟩ := expectedScopeReachable op r.tail facts listOp
+    have nameKnown : name ∈ literalKeyNames := by
+      apply savedKeyAllowed op r.tail facts
+      simp [savedKeyOrder, listOp, scope]
+    have scopeWalk := singleWalk name nameKnown id
+    have noDest := noDestination facts (show op ≠ .attachmentsDownload by
+      intro h
+      subst op
+      cases listOp)
+    have plain := singleWalk "scope" (by decide) scopeWalk
+    by_cases task : op = .tasksList
+    · subst op
+      have range : 0 ≤ r.tail.size ∧ r.tail.size ≤ 1000 := by
+        simpa [paging] using facts.page
+      by_cases size : 0 < r.tail.size
+      · have sizeWalk := savedIntegerWalk r.tail.size (by omega) range.2
+        by_cases cursor : r.tail.cursor = []
+        · have page := singleWalk "pageSize" (by decide) sizeWalk
+          have full := pairWalk "scope" "page" (by decide) (by decide) (by decide) scopeWalk page
+          refine ⟨_, _, ⟨?_, ?_, ?_, ?_, ?_, ?_⟩⟩
+          · simpa [savedFrame, listing, scope, pageFrame, size, cursor, if_pos, frameBytes,
+              FramePiece.bytes, ValueEnd.byte, pairBytes, singletonBytes, memberBytes,
+              List.cons_append, List.nil_append, List.append_assoc] using full
+          · simp [expected, scopeExpected, size, cursor]
+          · simp [savedTotals, listing, size, cursor, pairShape, singleShape, atomShape]
+          · simp [pairShape, singleShape, atomShape]
+          · simp [usedStrings, cursor, noDest, if_true, List.append_nil] <;> rfl
+          · simp [savedKeyOrder, listing, scope, Option.getD, size, cursor, if_true] <;> rfl
+        · have cursorUsed : r.tail.cursor ∈ usedStrings r := by simp [usedStrings, cursor]
+          have cursorWalk := savedStringWalk t saved sound r.tail.cursor cursorUsed
+          have page := pairWalk "pageSize" "nextPageToken" (by decide) (by decide) (by decide)
+            sizeWalk cursorWalk
+          have full := pairWalk "scope" "page" (by decide) (by decide) (by decide) scopeWalk page
+          refine ⟨_, _, ⟨?_, ?_, ?_, ?_, ?_, ?_⟩⟩
+          · simpa [savedFrame, listing, scope, pageFrame, size, if_neg cursor, if_pos,
+              frameBytes, FramePiece.bytes, ValueEnd.byte, pairBytes, singletonBytes, memberBytes,
+              List.cons_append, List.nil_append, List.append_assoc] using full
+          · simp [expected, scopeExpected, size, cursor]
+          · simp [savedTotals, listing, size, cursor, pairShape, singleShape, atomShape]
+          · simp [pairShape, singleShape, atomShape]
+          · simp [usedStrings, if_neg cursor, noDest, if_true, List.append_nil] <;> rfl
+          · simp [savedKeyOrder, listing, scope, Option.getD, size, if_neg cursor, if_true] <;> rfl
+      · by_cases cursor : r.tail.cursor = []
+        · refine ⟨_, _, ⟨?_, ?_, ?_, ?_, ?_, ?_⟩⟩
+          · simpa [savedFrame, listing, scope, pageFrame, if_neg size, cursor, if_pos,
+              frameBytes, FramePiece.bytes, ValueEnd.byte, singletonBytes, memberBytes,
+              List.cons_append, List.nil_append, List.append_assoc] using plain
+          · simp [expected, scopeExpected, size, cursor]
+          · simp [savedTotals, listing, size, cursor, singleShape, atomShape]
+          · simp [pairShape, singleShape, atomShape]
+          · simp [usedStrings, cursor, noDest, if_true, List.append_nil] <;> rfl
+          · simp [savedKeyOrder, listing, scope, Option.getD, if_neg size, cursor, if_true] <;> rfl
+        · have cursorUsed : r.tail.cursor ∈ usedStrings r := by simp [usedStrings, cursor]
+          have cursorWalk := savedStringWalk t saved sound r.tail.cursor cursorUsed
+          have page := singleWalk "nextPageToken" (by decide) cursorWalk
+          have full := pairWalk "scope" "page" (by decide) (by decide) (by decide) scopeWalk page
+          refine ⟨_, _, ⟨?_, ?_, ?_, ?_, ?_, ?_⟩⟩
+          · simpa [savedFrame, listing, scope, pageFrame, if_neg size, if_neg cursor, if_pos,
+              frameBytes, FramePiece.bytes, ValueEnd.byte, pairBytes, singletonBytes, memberBytes,
+              List.cons_append, List.nil_append, List.append_assoc] using full
+          · simp [expected, scopeExpected, size, cursor]
+          · simp [savedTotals, listing, size, cursor, pairShape, singleShape, atomShape]
+          · simp [pairShape, singleShape, atomShape]
+          · simp [usedStrings, if_neg cursor, noDest, if_true, List.append_nil] <;> rfl
+          · simp [savedKeyOrder, listing, scope, Option.getD, if_neg size, if_neg cursor,
+              if_true] <;> rfl
+    · have cursor := (noPage facts task).2
+      cases op <;> simp [listing] at listOp
+      all_goals try exact False.elim (task rfl)
+      all_goals
+        refine ⟨_, _, ⟨?_, ?_, ?_, ?_, ?_, ?_⟩⟩
+        · simpa [savedFrame, listing, scope, frameBytes, FramePiece.bytes, ValueEnd.byte,
+            singletonBytes, memberBytes, List.append_assoc] using plain
+        · simp [expected, scopeExpected]
+        · rfl
+        · simp [pairShape, singleShape, atomShape]
+        · simp [usedStrings, cursor, noDest, if_true, List.append_nil] <;> rfl
+        · simp [savedKeyOrder, listing, scope, singleShape, atomShape, namedEvent]
+  · by_cases download : op = .attachmentsDownload
+    · subst op
+      have present := facts.destinationPresent.mpr rfl
+      have cursor := (noPage facts (by decide)).2
+      have used : r.tail.destination ∈ usedStrings r := by simp [usedStrings, present]
+      have destination := savedStringWalk t saved sound r.tail.destination used
+      have full := pairWalk "id" "destination" (by decide) (by decide) (by decide) id destination
+      refine ⟨_, _, ⟨?_, ?_, ?_, ?_, ?_, ?_⟩⟩
+      · simpa [savedFrame, listing, frameBytes, FramePiece.bytes, ValueEnd.byte, pairBytes,
+          memberBytes, List.append_assoc] using full
+      · rfl
+      · rfl
+      · simp [pairShape, singleShape, atomShape]
+      · simp [usedStrings, cursor, if_true, if_neg present, List.append_nil] <;> rfl
+      · rfl
+    · have noDest := noDestination facts download
+      have cursor := (noPage facts (by intro eq; subst op; exact listOp rfl)).2
+      cases op <;> simp [listing] at listOp <;> try contradiction
+      all_goals
+        refine ⟨_, _, ⟨?_, ?_, ?_, ?_, ?_, ?_⟩⟩
+        · simpa [savedFrame, listing, frameBytes, FramePiece.bytes, ValueEnd.byte,
+            singletonBytes, memberBytes, List.append_assoc] using getWalk
+        · rfl
+        · rfl
+        · simp [pairShape, singleShape, atomShape]
+        · simp [usedStrings, cursor, noDest, if_true, List.append_nil] <;> rfl
+        · rfl
+
+private theorem finishSavedSpan (b : Bytes) (entries : List (Bytes × J)) (shape : WalkShape)
+    (run : WalkSpan b (.obj entries) shape) (nodes : shape.nodes ≤ 6) (peak : shape.peak ≤ 2)
+    (starts : b.head? = some 123) (canonical : CanonicalUtf8 b) (bound : b.length ≤ 65536) :
+    let finish : Tok := ⟨.eof, [], b.length⟩
+    preflight 65536 b = .success (⟨shape.nodes, shape.peak, shape.events 0⟩, finish) ∧
+    parseCore b = .success (.obj entries, ⟨0, shape.peak, shape.events 0⟩, finish) ∧
+    wireObject 65536 b = .success (.obj entries) := by
+  have fuel := run.fuelBound
+  obtain ⟨first, begin, wire, core⟩ := run.runs (b.length + 1) 0 0 0 []
+    (by omega) (by omega) (by omega) (Or.inl rfl)
+  have parsed := core (tokenLook ⟨.eof, [], b.length⟩ [] (some .eof))
+    (by simpa using (nextEnd b.length []).1)
+  exact parseFinishFromWalks b 65536 first _ _ entries starts canonical bound
+    (by simpa using begin) (by simpa using wire) (by simpa using parsed)
+
+-- Lookup is characterized at every object, including omitted names.
+private theorem lookupEntryPresent (entries : List (Bytes × J))
+    (unique : (entries.map Prod.fst).Nodup) (key : Bytes) (value : J) :
+    lookupEntry key entries = some value ↔ (key, value) ∈ entries := by
+  induction entries with
+  | nil => simp [lookupEntry]
+  | cons pair tail ih =>
+    rcases pair with ⟨name, child⟩
+    have localKeys : name ∉ tail.map Prod.fst ∧ (tail.map Prod.fst).Nodup :=
+      List.nodup_cons.mp unique
+    by_cases same : key = name
+    · subst key
+      have absent : (name, value) ∉ tail := by
+        intro mem
+        exact localKeys.1 (List.mem_map.mpr ⟨(name, value), mem, rfl⟩)
+      simp [lookupEntry, absent, eq_comm]
+    · simp [lookupEntry, same, ih localKeys.2]
+
+private theorem lookupEntryMissing (entries : List (Bytes × J))
+    (key : Bytes) : lookupEntry key entries = none ↔ key ∉ entries.map Prod.fst := by
+  refine ⟨?_, lookupEntryAbsent key entries⟩
+  induction entries with
+  | nil => simp
+  | cons pair tail ih =>
+    rcases pair with ⟨name, child⟩
+    by_cases same : key = name
+    · simp [lookupEntry, same]
+    · simp only [lookupEntry, if_neg same, List.map_cons, List.mem_cons, not_or]
+      intro read
+      exact ⟨same, ih read⟩
+
+private inductive ExactTree : J → Prop where
+  | text (x : Bytes) : ExactTree (.str x)
+  | number (n : Int) (lo : (-9223372036854775808 : Int) ≤ n) (hi : n < 9223372036854775808) :
+      ExactTree (.integer n)
+  | object (entries : List (Bytes × J))
+      (limit : entries.length ≤ 2) (unique : (entries.map Prod.fst).Nodup)
+      (present : ∀ key value, lookupEntry key entries = some value ↔ (key, value) ∈ entries)
+      (absent : ∀ key, lookupEntry key entries = none ↔ key ∉ entries.map Prod.fst)
+      (children : ∀ entry ∈ entries, ExactTree entry.2) : ExactTree (.obj entries)
+
+private theorem exactLocalObject (entries : List (Bytes × J)) (limit : entries.length ≤ 2)
+    (unique : (entries.map Prod.fst).Nodup) (children : ∀ entry ∈ entries, ExactTree entry.2) :
+    ExactTree (.obj entries) :=
+  .object entries limit unique (lookupEntryPresent entries unique) (lookupEntryMissing entries)
+    children
+
+private theorem exactSingle (key : Bytes) (j : J) (child : ExactTree j) :
+    ExactTree (.obj [(key, j)]) := by
+  apply exactLocalObject
+  · change (1 : Nat) ≤ 2
+    decide
+  · simp
+  · intro entry mem
+    have eq : entry = (key, j) := by simpa using mem
+    subst entry
+    exact child
+
+private theorem exactPair (key₁ key₂ : Bytes) (j₁ j₂ : J) (distinct : key₁ ≠ key₂)
+    (one : ExactTree j₁) (two : ExactTree j₂) : ExactTree (.obj [(key₁, j₁), (key₂, j₂)]) := by
+  apply exactLocalObject
+  · change (2 : Nat) ≤ 2
+    decide
+  · simp [distinct]
+  · intro entry mem
+    have casesMem : entry = (key₁, j₁) ∨ entry = (key₂, j₂) := by simpa using mem
+    rcases casesMem with first | second
+    · subst entry
+      exact one
+    · subst entry
+      exact two
+
+-- The reference tree fixes the cardinality of each local object separately.
+-- ExactTree gives lookup equivalences for arbitrary names at each such object.
+private def ExactObject (op : ReadOp) (r : R) (j : J) : Prop :=
+  ∃ entries, j = .obj entries ∧ J.obj entries = expected op r ∧ ExactTree (.obj entries)
+
+private def lookupPath : List Bytes → J → Option J
+  | [], j => some j
+  | key :: path, .obj entries => (lookupEntry key entries).bind (lookupPath path)
+  | _ :: _, _ => none
+
+private theorem exactTreeAt (path : List Bytes) {j found : J}
+    (tree : ExactTree j) (read : lookupPath path j = some found) : ExactTree found := by
+  induction path generalizing j with
+  | nil =>
+    have eq : j = found := Option.some.inj read
+    exact eq ▸ tree
+  | cons key path ih =>
+    cases tree with
+    | text => cases read
+    | number => cases read
+    | object entries limit unique present absent children =>
+      cases entry : lookupEntry key entries with
+      | none => simp [lookupPath, entry] at read
+      | some child =>
+        have member := (present key child).mp entry
+        exact ih (children (key, child) member) (by simpa [lookupPath, entry] using read)
+
+private theorem exactObjectAt {op : ReadOp} {r : R} {j : J}
+    (agreement : ExactObject op r j) (path : List Bytes) (entries : List (Bytes × J))
+    (read : lookupPath path j = some (.obj entries)) :
+    (∃ reference, lookupPath path (expected op r) = some (.obj reference) ∧
+      entries.length = reference.length) ∧
+    entries.length ≤ 2 ∧ (entries.map Prod.fst).Nodup ∧
+    (∀ key value, lookupEntry key entries = some value ↔ (key, value) ∈ entries) ∧
+    (∀ key, lookupEntry key entries = none ↔ key ∉ entries.map Prod.fst) := by
+  obtain ⟨root, actual, reference, tree⟩ := agreement
+  have model : j = expected op r := actual.trans reference
+  have expectedRead : lookupPath path (expected op r) = some (.obj entries) := by
+    rw [← model]
+    exact read
+  rw [actual] at read
+  have nested := exactTreeAt path tree read
+  cases nested
+  rename_i limit unique present absent children
+  exact ⟨⟨entries, expectedRead, rfl⟩, limit, unique, present, absent⟩
+
+private theorem expectedExact (op : ReadOp) (r : R) (facts : Facts op r) :
+    ExactObject op r (expected op r) := by
+  by_cases listOp : listing op = true
+  · obtain ⟨name, _, key⟩ := expectedScopeReachable op r facts listOp
+    let j := J.obj [(literal name, .str r.id)]
+    have scope : ExactTree j := exactSingle _ _ (.text _)
+    by_cases task : op = .tasksList
+    · subst op
+      have range : 0 ≤ r.size ∧ r.size ≤ 1000 := by simpa [paging] using facts.page
+      by_cases size : 0 < r.size
+      · have integer : ExactTree (.integer r.size) := .number _ (by omega) (by omega)
+        by_cases cursor : r.cursor = []
+        · have page := exactSingle (literal "pageSize") _ integer
+          refine ⟨_, ?_, ?_, exactPair (literal "scope") (literal "page") _ _ (by decide)
+            scope page⟩ <;> simp [expected, key, size, cursor, j]
+        · have page := exactPair (literal "pageSize") (literal "nextPageToken") _ _
+            (by decide) integer (.text r.cursor)
+          refine ⟨_, ?_, ?_, exactPair (literal "scope") (literal "page") _ _ (by decide)
+            scope page⟩ <;> simp [expected, key, size, cursor, j]
+      · by_cases cursor : r.cursor = []
+        · refine ⟨_, ?_, ?_, exactSingle (literal "scope") _ scope⟩ <;>
+            simp [expected, key, size, cursor, j]
+        · have page := exactSingle (literal "nextPageToken") _ (.text r.cursor)
+          refine ⟨_, ?_, ?_, exactPair (literal "scope") (literal "page") _ _ (by decide)
+            scope page⟩ <;> simp [expected, key, size, cursor, j]
+    · cases op <;> simp [listing] at listOp
+      all_goals try exact False.elim (task rfl)
+      all_goals
+        refine ⟨_, ?_, ?_, exactSingle (literal "scope") _ scope⟩ <;> simp [expected, key, j]
+  · cases op <;> simp [listing] at listOp
+    case attachmentsDownload =>
+      exact ⟨_, rfl, rfl, exactPair (literal "id") (literal "destination") _ _
+        (by decide) (.text r.id) (.text r.destination)⟩
+    all_goals exact ⟨_, rfl, rfl, exactSingle (literal "id") _ (.text r.id)⟩
+
+private theorem savedObjectWalks {u : Inputs V} {v : View V}
+    {s : Selection Options} {r : Request R} (t : Ranges)
+    (saved : D (upstream u) v s r) (sound : SoundText u) :
+    ∃ op i b shape, r.readerOp = some op ∧ ByteWitness (upstream u) r s.fields op i ∧
+      buildVars u (scalar t) r = some b ∧ varImage (scalar t) r = some b ∧
+      buildVars u (specifiedScalar t) r = some b ∧ varImage (specifiedScalar t) r = some b ∧
+      0 < b.length ∧ b.length ≤ 65536 ∧
+      let pieces := locateFrame t [] (savedFrame op r.tail)
+      ((pieces.filterMap LocatedPiece.stringPlacement).map StringPlacement.original =
+        usedStrings r) ∧
+      pieces.filterMap (fun p => p.piece.name) = savedKeyOrder op r.tail ∧
+      FrameOffsets t 0 pieces ∧ (∀ p ∈ pieces, LocatedRead t b p) ∧
+      SavedPageNumber t op r.tail b ∧ CanonicalUtf8 b ∧ b.head? = some 123 ∧
+      (10 : UInt8) ∉ b ∧
+      (∃ tokens, TokenChain ⟨0, b⟩ ⟨b.length, []⟩ tokens ∧
+        (tokens.map Tok.raw).flatten = b ∧ ∀ tok ∈ tokens, TokenSlice b tok ∧
+          tok.start + 1 ≤ 65537 ∧ tok.stop + 1 ≤ 65537 ∧
+          tok.start + 8 ≤ 65544 ∧ tok.stop + 8 ≤ 65544 ∧
+          (∀ malformed : Nat, malformed ≤ tok.raw.length - 2 →
+            (tok.raw.length - 2) + 8 + 2 * malformed ≤ 196616)) ∧
+      let j := expected op r.tail
+      WalkSpan b j shape ∧
+      let finish : Tok := ⟨.eof, [], b.length⟩
+      preflight 65536 b = .success (⟨shape.nodes, shape.peak, shape.events 0⟩, finish) ∧
+      parseCore b = .success (j, ⟨0, shape.peak, shape.events 0⟩, finish) ∧
+      wireObject 65536 b = .success j ∧
+      (shape.nodes, shape.peak) = savedTotals op r.tail ∧
+      measureTree 3 0 j = some (⟨shape.nodes, shape.peak, shape.events 0⟩, usedStrings r) ∧
+      (shape.events 0).map EntryEvent.key = (savedKeyOrder op r.tail).map literal ∧
+      ExactObject op r.tail j := by
+  obtain ⟨op, i, b, operation, doc, built, scalarImage, builtSpec, image, positive, bound,
+    strings, names, offsets, reads, number, bytes, canonical, starts, _⟩ :=
+    savedObjectPrefix t saved sound
+  obtain ⟨_, _, _, valid, sink⟩ := savedGuard saved
+  have facts := savedFacts operation valid sink
+  obtain ⟨entries, shape, layout⟩ := savedLayouts t op saved sound facts
+  have noLF : (10 : UInt8) ∉ b := by
+    rw [bytes]
+    exact savedFrameNoLF t op r.tail facts
+  have run : WalkSpan b (.obj entries) shape := by
+    rw [bytes]
+    exact layout.span
+  obtain ⟨tokens, chain⟩ := run.partition 0 [] (Or.inl rfl)
+  have gapless : TokenChain ⟨0, b⟩ ⟨b.length, []⟩ tokens := by simpa using chain
+  obtain ⟨joined, slices⟩ := wholeTokenPartition b bound tokens gapless
+  obtain ⟨wire, core, result⟩ := finishSavedSpan b entries shape run
+    layout.headroom.1 layout.headroom.2 starts canonical bound
+  refine ⟨op, i, b, shape, operation, doc, built, scalarImage, builtSpec, image, positive, bound,
+    strings, names, offsets, reads, number, canonical, starts, noLF, ⟨tokens, gapless, joined, slices⟩,
+    ?_, wire, ?_, ?_, layout.totals, ?_, layout.keys, expectedExact op r.tail facts⟩
+  · rw [← layout.tree]
+    exact run
+  · rw [← layout.tree]
+    exact core
+  · rw [← layout.tree]
+    exact result
+  · rw [← layout.tree]
+    exact layout.measure
+
 private theorem reversedDistinctKeyControl :
     let b := literal "{\"destination\":\"/tmp/a\\\"b\\\\c\",\"id\":\"A\"}"
     let j := J.obj [(literal "destination", .str (literal "/tmp/a\"b\\c")),
