@@ -1937,3 +1937,46 @@ record in `vendor/hako/lib`. Hako is at `6ba83548a` with SQLite
 This checkpoint covers the path transition. Package runtime coverage,
 installed binaries, the HTTP transition, browser identity regeneration,
 replay, formal checks and final integration are still separate obligations.
+
+### HTTP client and prepared TLS inputs
+
+The integration branch at `0232d4cf7` uses published HTTP commit
+`8942a15b607851ffa95b7d723026b21e57a843a8`. Its nested Raven is
+`40265ee9`. The Noko Raven pin is unchanged. Independent review covered
+the atomic path and manifest update (`review-http-activation.json`).
+
+For an existing checkout, stop users of the old HTTP build directory
+before updating the submodule. In `vendor/odin-http-client`, compare the
+old `.raven` and `_apalache-out` links with `raven home`. If they are
+Raven's managed links, run `raven builds unlink` there. Keep the output
+directory. Leave an unfamiliar file or directory alone and resolve its
+ownership first. From Noko, run `mise run build:http-tls` to populate
+`vendor/odin-http-client/odin/tls`. Inspect the exact file set as well as
+the hashes. The producer does not remove extra files.
+
+* Clean recursive HTTP retrieval from GitHub confirmed both pins
+  (`remote235.log`). The local checkout had 26 clean submodule paths
+  (`htcl234.log`). Missing SQLite and TLS inputs both caused compilation
+  failures. The first wrapper expected an absolute path for TLS. The
+  saved diagnostic names the relative import `../tls` in `tls_gate.odin`
+  (`htneg234.log`, `htn234.log`).
+* The nine TLS outputs matched the old hashes. With both placements
+  present, the compiler used the new inputs and the wire tests passed.
+  With only poisoned retired files, the build failed (`htbuild234.log`,
+  `htbad235.log`). The dependency's TLS close, cache, loopback,
+  allocation and consumer checks passed (`httl236.log`).
+* The linked CLI and ordinary artifact controls, 107 desktop delivery
+  tests, 116 Python checks, safety, mode and dynamic fanout boundary
+  checks passed (`htcli234.log`, `htod234.log`, `htpy234.log`,
+  `htsafe234.log`, `htfan234.log`).
+
+Two existing gates remain open. The review persistence closure still
+reaches GraphQL through Wrike from runstate (`htbounds234.log`). All
+eight transport units passed, then the current seven-test completion
+check refused the result (`htunit236.log`). Keep that failure until the
+sized release changes and their count controls land together. The remaining
+six auth tests, cancellation watcher and 40 HTTP turn tests passed separately
+(`htunit236b.log`). Final package and behavior tests, browser identity
+regeneration after the remaining pins, formal verification, mutation
+controls, replays, release checks and the complete integration test remain
+open.
