@@ -172,7 +172,7 @@ inventory_digest_token :: proc(storage: ^[66]u8, digest: dd.Digest) -> string {
 	return string(storage[:])
 }
 
-@(private = "file")
+@(private)
 inventory_commit_hex :: proc(revision: string) -> bool {
 	if len(revision) != 40 || revision == "0000000000000000000000000000000000000000" {
 		return false
