@@ -27,11 +27,12 @@ GRACE_MS :: u64(2000)
 @(private)
 INVENTORY_BUDGET_MS :: u64(10_000)
 
-// A point on the monotonic clock. The zero value never expires. `now` is nil
-// outside tests, which script the clock.
+// A point on the monotonic clock. The zero value never expires. Tests can
+// supply a clock and a local stop request.
 @(private)
 Deadline :: struct {
 	now:     proc(data: rawptr) -> u64,
+	stop:    proc(data: rawptr) -> bool,
 	data:    rawptr, // lifetime: the frame that made the deadline, which outlives it
 	at:      u64,
 	limited: bool,
@@ -117,32 +118,55 @@ stat_ok :: proc(st: ^posix.stat_t) -> bool {
 @(private)
 UNSAFE_HELPER :: "voice helper or digest has unsafe ownership or permissions"
 
+@(private)
+Close_Site :: enum u8 { Digest, Binary, Out_Write, Err_Write, Out_Read, Err_Read }
+
+// A close attempt consumes ownership even if the kernel reports an error.
+@(private)
+close_fd :: proc(fd: ^c.int, site: Close_Site, ops: Child_Ops) -> bool {
+	saved := fd^
+	fd^ = -1
+	closed := c_close(saved) == 0
+	injected := ops.after_close != nil && ops.after_close(ops.data, site, saved)
+	return closed && !injected
+}
+
 // Opens a file that already passed the link and ownership rule, and checks the
 // opened file again.
 @(private)
-open_checked :: proc(path: ^Path, st: ^posix.stat_t) -> (fd: i32, reason: string) {
+open_checked :: proc(path: ^Path, st: ^posix.stat_t, site: Close_Site, ops: Child_Ops) -> (fd: i32, reason: string) {
 	if posix.lstat(path_c(path), st) != .OK {return -1, "voice helper digest is unavailable"}
 	if !stat_ok(st) {return -1, UNSAFE_HELPER}
 	fd = i32(posix.open(path_c(path), {.NOFOLLOW, .CLOEXEC, .NONBLOCK}, {}))
 	if fd < 0 {return -1, "voice helper is not readable"}
 	if posix.fstat(posix.FD(fd), st) != .OK || !stat_ok(st) {
-		_ = c_close(fd)
+		_ = close_fd(&fd, site, ops)
 		return -1, UNSAFE_HELPER
 	}
 	return fd, ""
 }
 
 @(private)
-verify_helper :: proc(h: ^Helper) -> string {
+verify_helper :: proc(h: ^Helper, ops := Child_Ops{}) -> string {
 	side: Path
 	if !path_set(&side, path_string(&h.path), ".sha256") {return "voice helper path is too long"}
 	st, side_st: posix.stat_t
-	side_fd, side_reason := open_checked(&side, &side_st)
+	side_fd, side_reason := open_checked(&side, &side_st, .Digest, ops)
 	if side_reason != "" {return side_reason}
-	defer c_close(side_fd)
-	fd, reason := open_checked(&h.path, &st)
-	if reason != "" {return reason}
-	defer c_close(fd)
+	fd, reason := open_checked(&h.path, &st, .Binary, ops)
+	candidate: Identity
+	if reason == "" {
+		candidate = identity_of(&st)
+		reason = check_digest(h, side_fd, fd)
+		if !close_fd(&fd, .Binary, ops) && reason == "" {reason = "voice helper close failed"}
+	}
+	if !close_fd(&side_fd, .Digest, ops) && reason == "" {reason = "voice helper close failed"}
+	if reason == "" {h.id = candidate}
+	return reason
+}
+
+@(private)
+check_digest :: proc(h: ^Helper, side_fd, fd: c.int) -> string {
 	if posix.access(path_c(&h.path), {.X_OK}) != .OK {return "voice helper is not executable"}
 
 	expected: [MAX_SIDECAR_BYTES + 1]u8
@@ -180,7 +204,6 @@ verify_helper :: proc(h: ^Helper) -> string {
 	end := strings.index_any(text, " \t\r\n\v\f")
 	token := end < 0 ? text : text[:end]
 	if token != string(actual[:]) {return "voice helper digest mismatch"}
-	h.id = identity_of(&st)
 	return ""
 }
 
@@ -213,20 +236,21 @@ discover_helper :: proc(h: ^Helper) -> string {
 
 @(private)
 Process :: struct {
-	pid:        c.int,
-	out, errs:  c.int,
-	own:        Ownership,
-	status:     c.int, // the wait status, valid once own.reaped
+	pid:          c.int,
+	out, errs:    c.int,
+	own:          Ownership,
+	status:       c.int, // the wait status, valid once own.reaped
 	// Latched when the leader turns out not to be our child any more. Its pid
 	// and group id may then belong to someone else: nothing is signalled again.
-	lost:       bool,
-	ops:        Child_Ops,
-	stderr:     [MAX_STDERR_BYTES]u8,
-	stderr_len: int,
+	lost:         bool,
+	close_failed: bool,
+	ops:          Child_Ops,
+	stderr:       [MAX_STDERR_BYTES]u8,
+	stderr_len:   int,
 }
 
-// Stands between the process and the system calls on its child. Every member is
-// nil outside tests, which script observations and record signals.
+// Synchronous test probes for child operations, close results and output.
+// Every member is nil in production.
 @(private)
 Child_Ops :: struct {
 	data:    rawptr, // lifetime: the test's frame, which outlives the process
@@ -235,6 +259,9 @@ Child_Ops :: struct {
 	collect: proc(data: rawptr, pid: c.int, status: ^c.int) -> Collected,
 	// After each read of stdout. A test may replace what the read observed.
 	read:    proc(data: rawptr, n: ^int, failure: ^posix.Errno),
+	// Runs after the real close. Returning true injects a close failure.
+	after_close: proc(data: rawptr, site: Close_Site, fd: c.int) -> bool,
+	emit:        proc(data: rawptr, text: string) -> bool,
 }
 
 // The most arguments after the helper path: capture --device <uid>
@@ -280,9 +307,9 @@ helper_argv :: proc(out: ^Argv, path: cstring, req: Request) -> bool {
 }
 
 @(private)
-spawn_helper :: proc(h: ^Helper, argv: ^Argv, p: ^Process) -> string {
+spawn_helper :: proc(h: ^Helper, argv: ^Argv, p: ^Process, ops := Child_Ops{}) -> string {
 	FAILED :: "cannot start the voice helper"
-	p^ = {out = -1, errs = -1}
+	p^ = {out = -1, errs = -1, ops = ops}
 
 	// The verified file must still be the one at the path.
 	st: posix.stat_t
@@ -293,8 +320,8 @@ spawn_helper :: proc(h: ^Helper, argv: ^Argv, p: ^Process) -> string {
 	out, errs: [2]c.int
 	if c_pipe(&out) != 0 {return FAILED}
 	if c_pipe(&errs) != 0 {
-		_ = c_close(out[0])
-		_ = c_close(out[1])
+		_ = close_fd(&out[0], .Out_Read, ops)
+		_ = close_fd(&out[1], .Out_Write, ops)
 		return FAILED
 	}
 	actions, attr: rawptr
@@ -314,27 +341,34 @@ spawn_helper :: proc(h: ^Helper, argv: ^Argv, p: ^Process) -> string {
 			if ok {
 				envp := [1]cstring{nil}
 				ok = c_spawn(&pid, path_c(&h.path), &actions, &attr, raw_data(argv.slots[:]), raw_data(envp[:])) == 0
+				if ok {
+					p.pid, p.out, p.errs = pid, out[0], errs[0]
+					p.own = Ownership{spawned = true, stdout_open = true, stderr_open = true}
+					out[0], errs[0] = -1, -1
+				}
 			}
 		}
 	}
-	_ = c_close(out[1])
-	_ = c_close(errs[1])
+	out_closed := close_fd(&out[1], .Out_Write, ops)
+	errs_closed := close_fd(&errs[1], .Err_Write, ops)
 	if !ok {
-		_ = c_close(out[0])
-		_ = c_close(errs[0])
+		_ = close_fd(&out[0], .Out_Read, ops)
+		_ = close_fd(&errs[0], .Err_Read, ops)
 		return FAILED
 	}
-	p.pid, p.out, p.errs = pid, out[0], errs[0]
-	p.own = Ownership{spawned = true, stdout_open = true, stderr_open = true}
+	if !out_closed || !errs_closed {
+		p.close_failed = true
+		_ = close_helper(p)
+		return "voice helper shutdown failed"
+	}
 	return ""
 }
 
 @(private)
 close_stderr :: proc(p: ^Process) {
 	if p.own.stderr_open {
-		_ = c_close(p.errs)
 		p.own.stderr_open = false
-		p.errs = -1
+		if !close_fd(&p.errs, .Err_Read, p.ops) {p.close_failed = true}
 	}
 }
 
@@ -384,7 +418,7 @@ Read_Result :: enum u8 {
 // Why a bounded wait must stop now, or Data when it may continue.
 @(private)
 interrupted :: proc(deadline: Deadline) -> Read_Result {
-	if cancelled() {return .Cancelled}
+	if cancelled() || (deadline.stop != nil && deadline.stop(deadline.data)) {return .Cancelled}
 	if deadline_expired(deadline) {return .Expired}
 	return .Data
 }
@@ -579,20 +613,19 @@ end_helper :: proc(p: ^Process) -> bool {
 	}
 }
 
-// Releases everything the release plan names. Returns false when the child
-// could not be reaped.
+// Releases everything the plan names and reports the reap and close verdicts.
 @(private)
 close_helper :: proc(p: ^Process) -> bool {
 	plan := release_plan(p.own)
 	if .Close_Stdout in plan {
-		_ = c_close(p.out)
 		p.own.stdout_open = false
+		if !close_fd(&p.out, .Out_Read, p.ops) {p.close_failed = true}
 	}
 	ok := true
 	if .Reap in plan {ok = end_helper(p)}
 	drain_ready_stderr(p)
 	if .Close_Stderr in plan {close_stderr(p)}
-	return ok
+	return ok && !p.close_failed
 }
 
 // Helper diagnostics with control bytes replaced.
@@ -658,6 +691,24 @@ run_devices :: proc(p: ^Process, deadline: Deadline) -> (output: string, reason:
 		return "", why == .Cancelled ? "cancelled" : "voice device list timed out"
 	}
 	return text, ""
+}
+
+@(private)
+finish_devices :: proc(p: ^Process, deadline: Deadline) -> string {
+	output, reason := run_devices(p, deadline)
+	// A successful rendering is nonempty and owned through the final write.
+	defer if len(output) > 0 {delete(output)}
+	clean := close_helper(p)
+	if reason != "" {return reason}
+	if !clean {return "voice helper shutdown failed"}
+	#partial switch interrupted(deadline) {
+	case .Cancelled: return "cancelled"
+	case .Expired: return "voice device list timed out"
+	}
+	if !(p.ops.emit != nil ? p.ops.emit(p.ops.data, output) : emit_output(output)) {
+		return "writing the result failed"
+	}
+	return ""
 }
 
 @(private)
@@ -790,7 +841,7 @@ run_platform :: proc(req: Request) -> int {
 // Runs one operation with a verified helper. Every buffer and the argument
 // vector exist before the helper starts.
 @(private)
-run_helper :: proc(helper: ^Helper, req: Request) -> int {
+run_helper :: proc(helper: ^Helper, req: Request, ops := Child_Ops{}) -> int {
 	argv: Argv
 	if !helper_argv(&argv, path_c(&helper.path), req) {
 		report_failure(req.op, "cannot start the voice helper")
@@ -799,21 +850,13 @@ run_helper :: proc(helper: ^Helper, req: Request) -> int {
 	process: Process
 
 	if req.op == .Devices {
-		if reason := spawn_helper(helper, &argv, &process); reason != "" {
+		if reason := spawn_helper(helper, &argv, &process, ops); reason != "" {
 			report_failure(req.op, reason)
 			return 1
 		}
-		output, reason := run_devices(&process, deadline_after(INVENTORY_BUDGET_MS))
-		// Only a successful inventory is allocated, and it is never empty.
-		defer if len(output) > 0 {delete(output)}
-		if !close_helper(&process) && reason == "" {reason = "voice helper shutdown failed"}
-		if reason == "" && !emit_output(output) {reason = "writing the result failed"}
-		if reason != "" {
-			report_failure(req.op, reason)
-			report_stderr(&process)
-			return 1
-		}
-		return 0
+		deadline := deadline_after(INVENTORY_BUDGET_MS)
+		reason := finish_devices(&process, deadline)
+		return helper_status(&process, req.op, reason)
 	}
 
 	stream: Stream
@@ -829,17 +872,24 @@ run_helper :: proc(helper: ^Helper, req: Request) -> int {
 	}
 	defer detector_destroy(&detector)
 
-	if reason := spawn_helper(helper, &argv, &process); reason != "" {
+	if reason := spawn_helper(helper, &argv, &process, ops); reason != "" {
 		report_failure(req.op, reason)
 		return 1
 	}
-	pub := Publisher{box = Inbox{path = req.inbox, retention = retention_of(req.retain_seconds)}}
+	pub := Publisher{
+		box = Inbox{path = req.inbox, retention = retention_of(req.retain_seconds)},
+		emit = ops.emit,
+		data = ops.data,
+	}
 	reason := run_capture(&process, &stream, &detector, &pub)
 	if !close_helper(&process) && reason == "" {reason = "voice helper shutdown failed"}
-	if reason != "" {
-		report_failure(req.op, reason)
-		report_stderr(&process)
-		return 1
-	}
-	return 0
+	return helper_status(&process, req.op, reason)
+}
+
+@(private)
+helper_status :: proc(p: ^Process, op: Operation, reason: string) -> int {
+	if reason == "" {return 0}
+	report_failure(op, reason)
+	report_stderr(p)
+	return 1
 }
