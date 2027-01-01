@@ -1738,3 +1738,19 @@ negative assertions are unchanged. The safety and check-mode checks passed.
 The mounted Settings journey passed. The separate Gmail workflow stopped
 because stored run help lacked Gmail selectors. These are results from
 individual stages. The combined task and final integration suite remain open.
+
+## Stored Gmail selector help, 2027-01-01
+
+At 7d3b2cdf5 the stored run help prints the four lines required by the
+existing CLI check, including the Gmail read and draft grants. Only the
+help text changed in production. Resume keeps its existing wording.
+The offline Gmail workflow passed with 97 subprocess logs. The first
+unit test compile exposed an incomplete array initializer. At d109143d1
+the corrected test and all 647 runhost tests passed. The runhost CLI
+reported 415 checks and the standalone CLI reported 1,179, both with
+zero failures. The safety, compile mode and dependency checks for
+runhost and cmd/noko passed. Independent review found no P0 or P1
+in this change.
+
+These results cover the stored run fix. The remaining importer tests,
+formal gates, combined desktop journey and final suite remain open.
