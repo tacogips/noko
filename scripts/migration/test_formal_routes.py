@@ -190,15 +190,17 @@ class InboxRouteTests(unittest.TestCase):
         self.assertEqual(edge, [INBOX_GATE])
         # Project the real task and its edge into a private mise project.
         # Stand-ins for prepared dependencies and builds run need no Raven.
+        project = self.root / "project"
+        project.mkdir()
         fields = "\n".join(f"{key} = {json.dumps(value)}" for key, value in task.items())
         prerequisites = "".join(f'[tasks."{name}"]\nrun = "true"\n' for name in task["depends"])
-        (self.root / "mise.toml").write_text(
+        (project / "mise.toml").write_text(
             f'[tasks.test]\ndepends = {json.dumps(edge)}\n'
             'run = "touch aggregate-$FIXTURE_INBOX_STATUS"\n'
             f'[tasks."{INBOX_GATE}"]\n{fields}\n{prerequisites}')
-        shell = self.root / ".raven/raven"
+        shell = project / ".raven/raven"
         shell.parent.mkdir()
-        driver = self.root / "tests/inboxproof/check.py"
+        driver = project / "tests/inboxproof/check.py"
         driver.parent.mkdir(parents=True)
         driver.write_text(
             "import os, sys\n"
@@ -218,17 +220,38 @@ class InboxRouteTests(unittest.TestCase):
         (bin_dir / "python").symlink_to(sys.executable)
         home = self.root / "home"
         home.mkdir()
+        config = self.root / "config"
+        config.mkdir()
+        global_config = config / "config.toml"
+        global_config.write_text("")
+        system_config = config / "system.toml"
+        system_config.write_text("")
         env = {
             "HOME": str(home), "PATH": os.pathsep.join([str(bin_dir), os.defpath]),
+            # mise can resolve the account's config directory independently of HOME.
+            "MISE_CONFIG_DIR": str(config),
+            "MISE_GLOBAL_CONFIG_FILE": str(global_config),
+            "MISE_SYSTEM_CONFIG_DIR": str(config),
+            "MISE_SYSTEM_CONFIG_FILE": str(system_config),
+            "MISE_DATA_DIR": str(self.root / "data"),
+            "MISE_CACHE_DIR": str(self.root / "cache"),
+            "MISE_STATE_DIR": str(self.root / "state"),
+            "MISE_CEILING_PATHS": str(self.root),
             "MISE_OFFLINE": "1", "MISE_TRUSTED_CONFIG_PATHS": str(self.root),
             "TMPDIR": str(self.root), "TMP": str(self.root), "TEMP": str(self.root),
         }
         for status in (0, 37):
             with self.subTest(status=status):
                 result = subprocess.run(
-                    [mise, "run", "test"], cwd=self.root, env=dict(env, FIXTURE_INBOX_STATUS=str(status)),
+                    [mise, "run", "test"], cwd=project, env=dict(env, FIXTURE_INBOX_STATUS=str(status)),
                     capture_output=True, text=True, timeout=30,
                 )
-                self.assertEqual(result.returncode == 0, status == 0, result.stdout + result.stderr)
-                self.assertEqual((self.root / f"child-{status}").read_text(), f"{status}\n")
-                self.assertEqual((self.root / f"aggregate-{status}").is_file(), status == 0)
+                diagnostic = (
+                    f"mise run test exited {result.returncode} for child status {status}\n"
+                    f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+                )
+                self.assertEqual(result.returncode == 0, status == 0, diagnostic)
+                receipt = project / f"child-{status}"
+                self.assertTrue(receipt.is_file(), f"Missing child receipt {receipt}\n{diagnostic}")
+                self.assertEqual(receipt.read_text(), f"{status}\n", diagnostic)
+                self.assertEqual((project / f"aggregate-{status}").is_file(), status == 0, diagnostic)
