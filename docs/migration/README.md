@@ -10,7 +10,7 @@ Never silently accept an unsupported operation.
 Read the [recovery cases](recovery-cases.md) for history corruption,
 suspended questions, oversized handovers, timer ownership transfer,
 ambiguous writes, rerun provenance and review convergence.
-Use them when designing, testing and reviewing each contributing package.
+For current operation mappings and acceptance scope, see the [operation crosswalk](current-operation-crosswalk.md).
 
 ## Integration checkpoints
 
@@ -51,7 +51,7 @@ plan identity and route decision before dispatch. A changed catalog entry
 or a different default provider cannot silently redirect a resumed run.
 Recheck the combined paths with Neon after resolving overlapping changes.
 
-## What an operator can use today
+## Operator surface at the historical checkpoint
 
 This section describes the checkpoint at `14d2441`. The executable starts in
 [main.odin](../../odin/cmd/noko/main.odin). Build it on macOS with
@@ -154,9 +154,9 @@ Help, validation, store reads, tests with fake providers and offline quota
 inspection do not show that a provider login or account works. Live access
 needs a separately authorized launch against a real provider. A historical
 interface in the inventory is not a command in this binary. A pending
-interface below is not usable today.
+interface below was pending at this checkpoint.
 
-### Open gaps
+### Open gaps at that checkpoint
 
 | Decision | What is still missing | Delivery and gate |
 |---|---|---|
