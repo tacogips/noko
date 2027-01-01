@@ -2090,3 +2090,25 @@ upstream formal evidence comparisons, the separate PDF lifecycle change
 and final integrated test open. The exhaustive upstream demand search
 has no verdict. Regenerate the browser launch manifest after the final
 dependency changes.
+
+## HTTP cancellation and typed adapter inputs
+
+The integration branch uses HTTP client `c0579354d3db0e3a3a90b1030d4e0f2673722606`.
+The pin and its four vendor digests landed together in `248a56d31`.
+The separate repair `eb8c95938` updates the three transport inputs
+and host template changed in `d7d13b7bb` and `e7a4fbc92`. Regeneration
+matched the reviewed bytes with the original cases and resolver span.
+
+Checks and tests passed for httpturns (40), connectors/transport (8)
+and providertransport (173). The 24 selected boundary, dependency,
+launch and consumer steps passed. The local TLS fixture passed its
+self-check. The adapter first refused the stale dialer digest, then
+passed the original 24 cases at `-o:none` after the repair. Private
+copies rejected 18 source and digest changes. The comparison against
+the reviewed manifest also rejected six malformed outputs. Independent
+review found no P0 or P1 in these two changes.
+
+The nine additional typed TLS cases still need registration and execution.
+The full transport gate, remaining HTTP consumers, formal checks and
+replays, release mode, browser launch refresh and final integrated suite
+remain open.
