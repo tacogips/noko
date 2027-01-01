@@ -1201,3 +1201,35 @@ and full physical route qualification remain open. See `ival92z.log`,
 `ival93p.log` and `ivdv96.log` for comparisons to reviewed files.
 Safety and mode checks passed (`safetydv96.log`, `modesdv96.log`).
 The integration suite remains pending.
+
+## CLI source selection and guide text on 2027-01-01
+
+The Darwin CLI now excludes 37 test files and the mixed reply fixture
+from ordinary compilation. The live reply transport stays in the worker.
+The compiler inventories changed from 3,054 to 3,016 production sources
+on arm64 and amd64. The latter is compile-only. The test inventories
+retained 4,244 sources with and without the reply cuts
+(`tgraph96p.log`, `tgraph97c.log`, `tc971.log`, `tc972.log`).
+The old launch lock rejected the intended change. The replacement
+matched the reviewed 14 graph entries (`texact97.log`, `graph97t.log`).
+
+The implementation review covers `e4fba7971`. The scoped package
+comparison identified 878 distinct successes outside main, with the TLS
+checks recorded separately. This includes the eight previously passing
+guide tests. The ninth originally failed on the embedded text. After
+repairing the AI and connector bodies all nine passed at `d60447baa`
+(`tcver97.log`, `txnet96c.log`, `tguide96.log`). The event-reply process
+and recovery controls passed (`treply97.log`).
+
+All 57 changed files at `9103503f4` matched the reviewed source and mode
+of their respective changes (`itv98.log`). The safety and mode gates
+passed (`safeint98.log`). The check-mode CLI and storage worker built
+at that revision passed the saved productivity harness through Gmail
+actions, including its offline Docs, Sheets, Drive, Calendar, discovery
+and consumer journeys. The separate delegated-send harness recorded
+50 successes (`ibld98.log`, `iprod98.log`, `isend98.log`).
+
+The package gate still rejects the Wrike dependency on vendor sources.
+Connector source restrictions, selection-count routing, wider importer
+checks, formal evidence and final integration remain open. These local
+fixtures establish no live account, release or installation result.
