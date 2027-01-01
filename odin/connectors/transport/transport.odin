@@ -52,6 +52,71 @@ Test_Setup :: struct {
 	first_write_admitted: proc(ctx: rawptr), // observes a successful foreground send gate
 }
 
+when ODIN_OS == .Darwin && #config(NOKO_DOCS_FIXTURE, false) {
+	@(private)
+	Dedicated_Kind :: enum u8 {Invalid, Pair}
+
+	// Keep this storage stationary and its roots and names live through
+	// all requests (including cancellation and join) and both client closes.
+	Dedicated_Peer :: struct($N: int) {
+		kind: Dedicated_Kind,
+		grants: [N]Test_Grant,
+		setup: Test_Setup,
+	}
+
+	@(private)
+	dedicated_pair_resolve :: proc(_: rawptr, _: string, out: []Address) -> int {
+		// The dialer handles matching grants first. Ungranted names never
+		// reach native DNS and the address policy refuses this answer.
+		if len(out) == 0 {return 0}
+		out[0] = ipv4(127, 0, 0, 1)
+		return 1
+	}
+
+	@(private)
+	dedicated_init :: proc(p: ^Dedicated_Peer(2), kind: Dedicated_Kind, names: [2]string,
+	                       ports: [2]u16, roots: ^cert_store.Store) -> bool {
+		if p == nil || kind != .Pair || roots == nil || !mem.check_zero_ptr(p, size_of(p^)) {
+			return false
+		}
+		if names[0] == names[1] {return false}
+		for name, i in names {
+			if name == "" || ports[i] == 0 {return false}
+		}
+		for name, i in names {
+			p.grants[i] = {host = name, address = {127, 0, 0, 1}, port = ports[i]}
+		}
+		p.setup = {grants = p.grants[:], roots = roots, resolve = dedicated_pair_resolve}
+		p.kind = kind
+		return true
+	}
+
+	dedicated_pair :: proc(p: ^Dedicated_Peer(2), names: [2]string, ports: [2]u16,
+	                       roots: ^cert_store.Store) -> bool {
+		return dedicated_init(p, .Pair, names, ports, roots)
+	}
+
+	dedicated_open :: proc(p: ^Dedicated_Peer(2), client: ^Client, hosts: []string,
+	                       allocator: mem.Allocator) -> Code {
+		if p == nil || p.kind != .Pair || client == nil || len(hosts) != 1 ||
+		   !mem.check_zero_ptr(client, size_of(client^)) {return .Invalid_Request}
+		if len(p.setup.grants) != len(p.grants) || raw_data(p.setup.grants) != &p.grants[0] {
+			return .Invalid_Request
+		}
+		if p.setup.roots == nil || p.setup.resolve != dedicated_pair_resolve || p.setup.ctx != nil ||
+		   p.setup.sleep != nil || p.setup.wall != nil || p.setup.dialed != nil ||
+		   p.setup.first_write_admitted != nil {return .Invalid_Request}
+		for &g in p.grants {
+			if g.host == "" || g.port == 0 || g.plain || g.address != ([4]u8{127, 0, 0, 1}) {
+				return .Invalid_Request
+			}
+		}
+		if p.grants[0].host == p.grants[1].host ||
+		   (hosts[0] != p.grants[0].host && hosts[0] != p.grants[1].host) {return .Invalid_Request}
+		return client_open(client, {hosts = hosts, test = &p.setup}, allocator)
+	}
+}
+
 Options :: struct {
 	hosts:    []string, // lower-case names the client may contact, borrowed
 	any_host: bool, // public web reader; credentials are then refused
