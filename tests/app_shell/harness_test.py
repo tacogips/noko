@@ -438,7 +438,7 @@ class Kept(unittest.TestCase):
 
         def run(command, **_):
             seen.append(command)
-            return subprocess.CompletedProcess(command, 1, b"", output(11, ["room"], name="appmodel").encode())
+            return subprocess.CompletedProcess(command, 1, b"", output(13, ["room"], name="appmodel").encode())
 
         with mock.patch.dict(os.environ, {"ODIN_CHECK_RELEASE": ""}):
             self.assertEqual(harness.failed_tests(self.base, "seeded", "appmodel", "-define:X=y", run), ["room"])
