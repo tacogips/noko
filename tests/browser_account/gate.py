@@ -20,7 +20,7 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = ROOT / "tests/browser_account"
-MANIFEST_SHA256 = "f0dc2184dffe3aac68b7a4f7fc1d6242e01b4a20afda19ee4df3a864e7ccf489"
+MANIFEST_SHA256 = "fbe3073538d10512e442ac72a313685870537e308637ce6a1a11741fb05b4235"
 PYTHON = (sys.executable, "-IB")
 MODEL = "odin/localweb/account.qnt"
 PROOF = "odin/localweb/proofs/AccountPort.lean"
