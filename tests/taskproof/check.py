@@ -1,19 +1,25 @@
-"""Offline Taskproof command adapter. The coordinator owns execution and receipts.
+"""Taskproof command adapter and owner-local foreground runner.
 
 Pass pins from independently checked build and formal receipts. This adapter
 checks custody and protocol framing against those pins. It neither establishes
 formal provenance nor replaces the native schema, observation or cleanup gates.
 """
 
-from contextlib import contextmanager
+import argparse
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
+from difflib import unified_diff
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import selectors
+import signal
 import stat
+import subprocess
 import sys
+import time
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
@@ -30,6 +36,11 @@ TIMEOUT = controls.CHILD_TIMEOUT
 HEX = re.compile(r"[0-9a-f]{64}")
 OPEN_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 SOURCE = "tests/taskproof/{}.qnt"
+OBLIGATIONS = (
+    "History-corpus", "Authority-corpus", "History-scalar", "vectors", "Interrupt-corpus",
+    *(f"Interrupt-one:{name}" for name, _ in inventory.DIRECTED["Interrupt"]),
+    "control-inventory",
+)
 
 
 def require(condition, message):
@@ -137,17 +148,18 @@ class Result:
     """Terminal receipt with pins taken after closing the complete raw logs."""
 
     command: dispatch.Command
-    exit: int
+    exit: int | None
     state: str
     logs_closed: bool
     stdout: dispatch.Input
     stderr: dispatch.Input | None = None
+    outcome: dispatch.Input | None = None
 
 
-def _pins(items):
+def _pins(items, *, empty=False):
     require(type(items) is tuple and items, "missing independent input closure")
     for item in items:
-        _pin(item)
+        _pin(item, empty=empty)
     require(len({item.path for item in items}) == len(items), "duplicate input pin")
 
 
@@ -363,6 +375,149 @@ def scalar(route, scratch):
                     _environment(scratch), (*inputs, pin), _lines("History", argv, (product,)))
 
 
+@contextmanager
+def _cancellation():
+    signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+    previous = {}
+    interrupted = []
+
+    def cancel(number, _frame):
+        interrupted.append(number)
+
+    try:
+        for number in signals:
+            previous[number] = signal.signal(number, cancel)
+        yield interrupted
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+
+
+def _drain(pipes, deadline, interrupted):
+    while pipes.get_map() and not interrupted:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        for key, _ in pipes.select(min(remaining, 0.1)):
+            block = os.read(key.fd, 65536)
+            if block:
+                key.data.write(block)
+            else:
+                pipes.unregister(key.fileobj)
+    return not pipes.get_map()
+
+
+def _capture(command, stdout, stderr):
+    # Drain before waiting so an exited leader stays unreaped while a
+    # descendant still holds a pipe. Its process-group ID remains reserved.
+    with _cancellation() as interrupted, selectors.DefaultSelector() as pipes:
+        if interrupted:
+            return "interrupted", None, False
+        try:
+            child = subprocess.Popen(
+                command.argv, cwd=command.cwd, env=dict(command.env), umask=0o077,
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT if stderr is None else subprocess.PIPE,
+                process_group=0,
+            )
+        except OSError:
+            return "launch-error", None, False
+        with child:
+            complete = False
+            finished = False
+            capture_error = False
+            deadline = time.monotonic() + command.timeout
+            try:
+                for source, log in ((child.stdout, stdout), (child.stderr, stderr)):
+                    if source is not None:
+                        pipes.register(source, selectors.EVENT_READ, log)
+                complete = _drain(pipes, deadline, interrupted)
+                while complete and not interrupted:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    try:
+                        child.wait(timeout=min(remaining, 0.1))
+                    except subprocess.TimeoutExpired:
+                        continue
+                    finished = True
+                    break
+            except OSError:
+                capture_error = True
+                complete = False
+            finally:
+                if child.returncode is None:
+                    with suppress(ProcessLookupError):
+                        os.killpg(child.pid, signal.SIGKILL)
+                    child.wait()
+                    # Preserve bytes buffered at termination. A writer outside
+                    # the group can prevent EOF, so cleanup has its own bound.
+                    if not capture_error:
+                        try:
+                            complete = _drain(pipes, time.monotonic() + 1, ())
+                        except OSError:
+                            capture_error = True
+                            complete = False
+        if interrupted:
+            return "interrupted", child.returncode, complete
+        if capture_error:
+            return "capture-error", child.returncode, False
+        if not finished:
+            return "timeout", child.returncode, complete
+        return ("signaled" if child.returncode < 0 else "exited"), child.returncode, complete
+
+
+def _outcome(result):
+    def log(pin):
+        return {"path": str(pin.path), "sha256": pin.sha256}
+
+    return dispatch._json({
+        "label": result.command.label, "mode": result.command.mode,
+        "argv": result.command.argv, "cwd": str(result.command.cwd),
+        "env": result.command.env, "expectedExit": result.command.exit, "timeout": result.command.timeout,
+        "state": result.state, "exit": result.exit, "logsClosed": result.logs_closed,
+        "stdout": log(result.stdout), "stderr": None if result.stderr is None else log(result.stderr),
+    })
+
+
+def _foreground(command, evidence, *, merged=False):
+    dispatch._command(command, {"modes": check_modes.select(("none", "speed"))})
+    dispatch._directory(evidence)
+    dispatch._canonical(command.cwd)
+    env = dict(command.env)
+    scratch = _environment(Path(env["TMPDIR"]))
+    join = ((JOIN_ENV, env[JOIN_ENV]),) if JOIN_ENV in env else ()
+    require(command.env == (*scratch, *join), "unexpected Taskproof child environment")
+    require(not evidence.is_relative_to(Path(env["TMPDIR"]))
+            and all(use.root is None or not evidence.is_relative_to(use.root) for use in command.products),
+            "child evidence overlaps scratch or selected products")
+    require(Path(command.argv[0]) in {item.path for item in command.inputs if isinstance(item, dispatch.Input)},
+            "missing pinned Taskproof executable")
+    _pins(command.inputs, empty=True)
+    require(all(not path.exists() and not path.is_symlink() for path in command.outputs),
+            f"stale child outputs: {command.label}")
+    directory = evidence / command.label
+    dispatch._mkdir(directory)
+    paths = (directory / "stdout.log",) if merged else (directory / "stdout.log", directory / "stderr.log")
+    with ExitStack() as stack:
+        logs = [stack.enter_context(dispatch._open_new(path)) for path in paths]
+        state, status, complete = _capture(command, logs[0], None if merged else logs[1])
+        for log in logs:
+            dispatch._sync(log)
+        identities = [_stat_key(os.fstat(log.fileno())) for log in logs]
+    pins = []
+    for path, identity in zip(paths, identities, strict=True):
+        mark = dispatch._describe(path, private=True, empty=True)
+        require(_stat_key(path.lstat()) == identity, f"child log replaced: {path}")
+        pins.append(dispatch.Input(path, mark["sha256"]))
+    result = Result(command, status, state, complete, pins[0], None if merged else pins[1])
+    path = directory / "outcome.json"
+    mark = dispatch._write(path, _outcome(result))
+    _pins(command.inputs, empty=True)
+    return Result(command, status, state, complete, result.stdout, result.stderr,
+                  dispatch.Input(path, mark["sha256"]))
+
+
 # These are wire shapes, not expected host values. Native replay owns their
 # semantic comparison. In particular a measured false or zero is preserved.
 HOST = (
@@ -563,15 +718,52 @@ def _joined(held, request, identity, products, *, consumed=False):
 
 def _result(result, expected, output, *, merged=False):
     require(result.command == expected, f"wrong child receipt: {expected.label}")
-    require(result.state == "exited" and result.logs_closed is True, f"incomplete child receipt: {expected.label}")
+    require(result.state == "exited" and result.logs_closed is True,
+            f"incomplete child receipt: {expected.label} ({result.state}, {result.exit}): {result.stdout.path}")
     require(type(result.exit) is int and result.exit == expected.exit,
             f"{expected.label}: expected exit {expected.exit}, got {result.exit}")
     require((result.stderr is None) == merged, f"wrong stream capture: {expected.label}")
     paths = (result.stdout,) if merged else (result.stdout, result.stderr)
-    require(all(pin.path.is_relative_to(output) and not pin.path.is_relative_to(Path(dict(expected.env)[JOIN_ENV]))
-                for pin in paths) and len(set(pin.path for pin in paths)) == len(paths),
+    if result.outcome is not None:
+        paths = (*paths, result.outcome)
+    join = dict(expected.env).get(JOIN_ENV)
+    require(all(pin.path.is_relative_to(output) and (join is None or not pin.path.is_relative_to(Path(join)))
+                for pin in paths) and len({pin.path for pin in paths}) == len(paths),
             f"child logs must be separate from join records: {expected.label}")
+    if result.outcome is not None:
+        require(_pin(result.outcome, data=True, private=True) == _outcome(result),
+                f"wrong terminal record: {expected.label}")
+        paths = paths[:-1]
     return tuple(_pin(pin, data=True, private=True, empty=not merged) for pin in paths)
+
+
+def _clean_streams(result, command, output):
+    stdout, stderr = _result(result, command, output)
+    require(stdout == ("\n".join(command.lines) + "\n").encode("utf-8") and stderr == b"",
+            "wrong clean replay streams")
+
+
+def _evidence_root(route, path, *, join=None):
+    dispatch._directory(path)
+    require(path.is_relative_to(route.output) and (join is None or not path.is_relative_to(join)),
+            "child evidence outside its owner output or inside join directory")
+
+
+def run_corpus(route, model, directed, random, scratch, evidence):
+    command = corpus(route, model, directed, random, scratch)
+    _evidence_root(route, evidence)
+    result = _foreground(command, evidence)
+    _selection(route, model, Selection((directed, random)))
+    _clean_streams(result, command, route.output)
+    return result
+
+
+def run_scalar(route, scratch, evidence):
+    command = scalar(route, scratch)
+    _evidence_root(route, evidence)
+    result = _foreground(command, evidence)
+    _clean_streams(result, command, route.output)
+    return result
 
 
 def _file_inputs(route, emitter, selection):
@@ -682,18 +874,124 @@ class InterruptPair:
         """Validate the complete pair once and return its pinned protocol files."""
         require(self._phase == "replay", "Interrupt pair has no outstanding replay")
         self._phase = "refused"
+        records = self._finished_records(receipt)
+        self._phase = "finished"
+        return records
+
+    def _finished_records(self, receipt):
         self._current()
         _result(self._emit_receipt, self._emit_command, self._route.output, merged=True)
-        stdout, stderr = _result(receipt, self._replay_command, self._route.output)
         if self._diagnostic is None:
-            require(stdout == ("\n".join(self._replay_command.lines) + "\n").encode("utf-8") and stderr == b"",
-                    "wrong clean replay streams")
+            _clean_streams(receipt, self._replay_command, self._route.output)
         else:
+            stdout, stderr = _result(receipt, self._replay_command, self._route.output)
             require(stdout == b"" and stderr == self._diagnostic.encode("utf-8"),
                     "wrong mutant replay streams or first difference")
         _, _, _, _, products, _ = self._inputs
         joined = _joined(self._held, self._request, self._request_identity, products, consumed=True)
         require(joined == (self._records, self._record_identities),
                 "host records changed after emission")
-        self._phase = "finished"
         return (*self._records, dispatch.Input(self._held.path / "consumed", digest(self._request)))
+
+
+@dataclass(frozen=True)
+class PairRun:
+    """Protocol receipts. Stage 3 credits mutation effects independently."""
+
+    emit: Result
+    replay: Result
+    records: tuple[dispatch.Input, ...]
+
+
+def _mutation_inputs(pair, clean):
+    route = pair._route
+    if route.mutation_diff is None:
+        require(clean is None, "unexpected clean prerequisite for a clean pair")
+        return ()
+    require(isinstance(clean, InterruptPair) and clean._phase == "finished"
+            and clean._route.mutation_diff is None and hasattr(clean, "_foreground_run"),
+            "mutant requires a finished clean foreground pair")
+    require((clean._route.checkout, clean._route.revision, clean._route.mode, clean._selection.name)
+            == (route.checkout, route.revision, route.mode, pair._selection.name)
+            and clean._inputs[4][0].file.sha256 == pair._inputs[4][0].file.sha256,
+            "clean pair does not bind the same Interrupt witness")
+    require(clean._finished_records(clean._foreground_run.replay) == clean._foreground_run.records,
+            "clean pair records changed")
+    reviewed = route.mutation_diff
+    mutation = next(item for item in controls.MUTATIONS if item.name == reviewed.name
+                    and item.witness.model == "Interrupt")
+    source, target = route.checkout / mutation.source, route.replay.tree / mutation.source
+    original = dispatch._read(source, data=True)[1]
+    before, after = mutation.before.encode(), mutation.after.encode()
+    require(before != after and original.count(before) == 1, "mutation source lacks the unique reviewed replacement")
+    changed = original.replace(before, after)
+    diff = "".join(unified_diff(original.decode().splitlines(keepends=True),
+                                changed.decode().splitlines(keepends=True),
+                                fromfile=mutation.source, tofile=mutation.source)).encode()
+    require(_pin(reviewed.file, data=True, private=True) == diff, "diff differs from the named reviewed replacement")
+    pins = (dispatch.Input(source, digest(original)), dispatch.Input(target, digest(changed)))
+    _pins(pins)
+    return pins
+
+
+def run_pair(pair, evidence, *, clean=None):
+    """Run one fresh pair in the foreground and retain each terminal receipt."""
+    require(pair._phase == "fresh", "Interrupt runner requires a fresh pair")
+    try:
+        _evidence_root(pair._route, evidence, join=pair._held.path)
+        extra = _mutation_inputs(pair, clean)
+        emit = _foreground(pair.interrupt_emit(), evidence, merged=True)
+        if extra:
+            _pins(extra)
+        replay = _foreground(pair.interrupt_replay(emit), evidence)
+        require(_mutation_inputs(pair, clean) == extra, "mutation inputs changed during the pair")
+        run = PairRun(emit, replay, pair.finish(replay))
+        pair._foreground_run = run
+        return run
+    except BaseException:
+        pair._phase = "refused"
+        raise
+
+
+@dataclass(frozen=True)
+class Evidence:
+    """Coordinator-accepted evidence for one obligation at one revision and mode."""
+
+    mode: str
+    obligation: str
+    revision: str
+    accepted: bool
+    files: tuple[dispatch.Input, ...]
+
+
+def require_evidence(revision, entries):
+    """Check coverage and freshness of independently accepted receipt pins."""
+    require(re.fullmatch(r"[0-9a-f]{40}", revision), "missing full checked revision")
+    required = {(mode, name) for mode in check_modes.select(("none", "speed")) for name in OBLIGATIONS}
+    seen = set()
+    for entry in entries:
+        key = entry.mode, entry.obligation
+        require(key in required, f"unexpected Taskproof evidence: {key}")
+        require(key not in seen, f"repeated Taskproof evidence: {key}")
+        require(entry.revision == revision and entry.accepted is True, f"stale or uncredited Taskproof evidence: {key}")
+        _pins(entry.files)
+        seen.add(key)
+    require(seen == required, f"missing accepted Taskproof evidence: {sorted(required - seen)}")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Check Taskproof evidence coverage")
+    parser.add_argument("--revision", required=True)
+    args = parser.parse_args(argv)
+    try:
+        # The source-only CLI has no accepted receipt loader. Only the
+        # coordinator-facing Python API can supply reviewed evidence.
+        require_evidence(args.revision, ())
+    except dispatch.Rejected as error:
+        print(f"taskproof: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

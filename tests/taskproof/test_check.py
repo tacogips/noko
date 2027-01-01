@@ -1,11 +1,18 @@
-"""Synthetic Taskproof route controls. No child is launched."""
+"""Offline Taskproof route controls with private synthetic child processes."""
 
+from contextlib import redirect_stderr
 from dataclasses import replace
+from difflib import unified_diff
 import hashlib
+from io import StringIO
 import json
+import os
 from pathlib import Path
+import shlex
+import signal
 import sys
 import tempfile
+from textwrap import dedent
 import unittest
 from unittest.mock import patch
 
@@ -84,8 +91,8 @@ class TaskRouteTests(unittest.TestCase):
                         "input": {"op": "init" if i == 0 else "late"}} for i in range(count)],
         }
 
-    def lane(self, model, stream):
-        root = self.out / model
+    def lane(self, model, stream, *, parent=None):
+        root = (self.out if parent is None else parent) / model
         if not root.exists():
             self.directory(root)
         directory = self.directory(root / stream)
@@ -332,8 +339,13 @@ class TaskRouteTests(unittest.TestCase):
         receipt = self.fake_replay(replay, status=3, stdout=b"", stderr=b"open observation\n")
         with self.assertRaisesRegex(dispatch.Rejected, "expected exit 0, got 3"):
             pair.finish(receipt)
-        with self.assertRaises(dispatch.Rejected):
+        with self.assertRaisesRegex(dispatch.Rejected, "no outstanding replay"):
             pair.finish(replace(receipt, exit=0))
+        fresh = self.pair(lane, label="forged-zero")
+        replay = fresh.interrupt_replay(self.fake_emitter(fresh.interrupt_emit()))
+        receipt = self.fake_replay(replay, stdout=b"", stderr=b"open observation\n")
+        with self.assertRaisesRegex(dispatch.Rejected, "wrong clean replay streams"):
+            fresh.finish(receipt)
 
     def test_refuses_incomplete_or_wrong_emitter(self):
         lane = self.lane("Interrupt", "directed")
@@ -430,3 +442,317 @@ class TaskRouteTests(unittest.TestCase):
         self.write(path, wire(complete))
         with self.assertRaisesRegex(dispatch.Rejected, "changed after emission"):
             pair.finish(result)
+
+    def test_full_interrupt_join_and_product_order_refusals(self):
+        directed = self.lane("Interrupt", "directed")
+        random = self.lane("Interrupt", "random")
+        products = tuple(
+            (stream, index, pin)
+            for stream, lane in (("directed", directed), ("random", random))
+            for index, pin in enumerate(sorted(lane.products, key=lambda item: item.path.name))
+        )
+        for defect in ("swapped", "missing", "duplicate", "stream", "index", "none"):
+            with self.subTest(defect=defect):
+                directory = self.out / defect
+                pair = check.InterruptPair(self.route, self.emitter, directory,
+                                           check.Selection((directed, random)),
+                                           self.emit_scratch, self.replay_scratch)
+                emit = pair.interrupt_emit()
+                request_sha = check.digest((directory / "request.json").read_bytes())
+                sha = hashlib.sha256()
+                counts = []
+
+                def header(stream, index, pin):
+                    rows = [dict(zeros(check.HOST_ROW), index=i, op=state["input"]["op"])
+                            for i, state in enumerate(json.loads(pin.path.read_bytes())["states"])]
+                    return {"requestSha256": request_sha, "stream": stream, "index": index,
+                            "path": str(pin.path), "itfSha256": pin.sha256, "rows": rows}
+
+                first, second = products[:2]
+                if defect == "none":
+                    selected = products
+                else:
+                    selected = {
+                        "swapped": (second, first), "missing": (second,),
+                        "duplicate": (first, first), "stream": (("random", *first[1:]),),
+                        "index": ((first[0], 1, first[2]),),
+                    }[defect]
+                with dispatch._open_new(directory / "host.jsonl") as log:
+                    for product in selected:
+                        record = header(*product)
+                        raw = wire(record)
+                        sha.update(raw)
+                        log.write(raw)
+                        counts.append(len(record["rows"]))
+                self.write(directory / "complete.json", wire({
+                    "requestSha256": request_sha, "hostSha256": sha.hexdigest(),
+                    "traces": len(counts), "rows": sum(counts),
+                }))
+                receipt = check.Result(emit, 0, "exited", True,
+                                       self.write(self.out / f"{defect}.log", EMITTER_LOG))
+                if defect == "none":
+                    self.assertEqual((len(counts), sum(counts)), (1055, 61403))
+                    replay = pair.interrupt_replay(receipt)
+                    self.assertEqual(pair.finish(self.fake_replay(replay))[-1].path.name, "consumed")
+                else:
+                    with self.assertRaisesRegex(dispatch.Rejected, "wrong host product identity"):
+                        pair.interrupt_replay(receipt)
+
+    def test_extra_host_product_refused(self):
+        lane = self.lane("Interrupt", "directed")
+        pair = self.pair(lane)
+        emit = self.fake_emitter(pair.interrupt_emit())
+        path = self.out / "join" / "host.jsonl"
+        self.write(path, path.read_bytes() * 2)
+        with self.assertRaisesRegex(dispatch.Rejected, "extra host product"):
+            pair.interrupt_replay(emit)
+
+    def program(self, build, body):
+        # The shell only execs the interpreter that is already running this
+        # test, even when its path contains spaces or PATH is absent.
+        launcher = f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -I -B -c {shlex.quote(dedent(body))} "$@"\n'
+        return replace(build, binary=self.write(build.binary.path, launcher.encode(), 0o700))
+
+    def foreground_pair(self, lane, *, emitter_tail="", label="join",
+                        route=None, emitter=None, diagnostic=None):
+        route = self.route if route is None else route
+        replay_output = (
+            'print(f"taskproof Interrupt one path={json.dumps(path, ensure_ascii=False)} rows={count}")'
+            if diagnostic is None else f"sys.stderr.write({diagnostic!r}); sys.exit(1)"
+        )
+        emitter = self.program(self.emitter if emitter is None else emitter, f"""
+            import hashlib, json, os, sys
+            from pathlib import Path
+            assert sys.argv[1:] == ["-tests:{check.EMITTER}"]
+            assert sys.stdin.buffer.read() == b""
+            assert Path.cwd() == Path({str(route.replay.tree)!r})
+            assert os.umask(0o077) == 0o077
+            assert os.environ["HOME"] == {str(self.emit_scratch / "home")!r}
+            assert "TASKPROOF_AMBIENT_TEST" not in os.environ
+            directory = Path(os.environ[{check.JOIN_ENV!r}])
+            raw = (directory / "request.json").read_bytes()
+            request_sha = hashlib.sha256(raw).hexdigest()
+            path = Path(json.loads(raw)["argv"][2])
+            data = path.read_bytes()
+            rows = [dict({zeros(check.HOST_ROW)!r}, index=i, op=state["input"]["op"])
+                    for i, state in enumerate(json.loads(data)["states"])]
+            def wire(record):
+                return (json.dumps(record, separators=(",", ":")) + "\\n").encode()
+            host = wire(dict(requestSha256=request_sha, stream="one", index=0,
+                             path=str(path), itfSha256=hashlib.sha256(data).hexdigest(), rows=rows))
+            (directory / "host.jsonl").write_bytes(host)
+            (directory / "complete.json").write_bytes(wire(dict(
+                requestSha256=request_sha, hostSha256=hashlib.sha256(host).hexdigest(),
+                traces=1, rows=len(rows))))
+            os.write(1, {EMITTER_LOG.splitlines(keepends=True)[0]!r})
+            os.write(2, {EMITTER_LOG.splitlines(keepends=True)[1]!r})
+        """ + "\n".join(f"            {line}" for line in emitter_tail.splitlines()))
+        replay = self.program(route.replay, f"""
+            import hashlib, json, os, sys
+            from pathlib import Path
+            assert os.environ["HOME"] == {str(self.replay_scratch / "home")!r}
+            directory = Path(os.environ[{check.JOIN_ENV!r}])
+            raw = (directory / "request.json").read_bytes()
+            assert sys.argv[1:] == json.loads(raw)["argv"]
+            (directory / "consumed").write_text(hashlib.sha256(raw).hexdigest())
+            path = sys.argv[3]
+            count = len(json.loads(Path(path).read_bytes())["states"])
+            {replay_output}
+        """)
+        return self.pair(lane, label=label, emitter=emitter, route=replace(route, replay=replay))
+
+    def test_foreground_pair_records_exact_environment_and_streams(self):
+        lane = self.lane("Interrupt", "directed")
+        with patch.dict(os.environ, {"TASKPROOF_AMBIENT_TEST": "must not leak"}):
+            pair = self.foreground_pair(lane)
+            result = check.run_pair(pair, self.out)
+        self.assertEqual(result.emit.stdout.path.read_bytes(), EMITTER_LOG)
+        self.assertIsNone(result.emit.stderr)
+        self.assertEqual(result.replay.stderr.path.read_bytes(), b"")
+        self.assertEqual(result.records[-1].path.name, "consumed")
+        for child in (result.emit, result.replay):
+            outcome = json.loads(child.outcome.path.read_bytes())
+            self.assertEqual((outcome["exit"], outcome["state"], outcome["logsClosed"]), (0, "exited", True))
+            self.assertEqual(outcome["stdout"]["sha256"], child.stdout.sha256)
+        with self.assertRaisesRegex(dispatch.Rejected, "requires a fresh pair"):
+            check.run_pair(pair, self.out)
+
+    def test_foreground_failed_emitter_never_launches_replay(self):
+        lane = self.lane("Interrupt", "directed")
+        for status in (1, 2, 3):
+            label = f"failed-{status}"
+            with self.subTest(status=status):
+                pair = self.foreground_pair(lane, emitter_tail=f"sys.exit({status})", label=label)
+                with self.assertRaisesRegex(dispatch.Rejected, f"expected exit 0, got {status}"):
+                    check.run_pair(pair, self.out)
+                receipt = json.loads((self.out / f"none-{label}-emit/outcome.json").read_bytes())
+                self.assertEqual((receipt["state"], receipt["exit"], receipt["logsClosed"]), ("exited", status, True))
+                self.assertFalse((self.out / f"none-{label}-replay").exists())
+                self.assertFalse((self.out / label / "consumed").exists())
+
+    def test_foreground_rejects_stale_input_and_log_directory(self):
+        lane = self.lane("Interrupt", "directed")
+        pair = self.foreground_pair(lane)
+        stale = self.directory(self.out / "none-join-emit")
+        log = self.write(stale / "stdout.log", b"previous invocation")
+        with self.assertRaises(FileExistsError):
+            check.run_pair(pair, self.out)
+        self.assertEqual(log.path.read_bytes(), b"previous invocation")
+        pair = self.foreground_pair(lane, label="changed")
+        self.write(lane.products[8].path, b"changed input")
+        with self.assertRaisesRegex(dispatch.Rejected, "observed input changed"):
+            check.run_pair(pair, self.out)
+        self.assertFalse((self.out / "none-changed-emit").exists())
+
+    def test_emission_for_changed_witness_leaves_replay_unlaunched(self):
+        lane = self.lane("Interrupt", "directed")
+        pair = self.foreground_pair(lane, emitter_tail='path.write_bytes(b"changed during emission")')
+        with self.assertRaisesRegex(dispatch.Rejected, "observed input changed"):
+            check.run_pair(pair, self.out)
+        receipt = json.loads((self.out / "none-join-emit/outcome.json").read_bytes())
+        self.assertEqual((receipt["state"], receipt["exit"], receipt["logsClosed"]), ("exited", 0, True))
+        self.assertFalse((self.out / "none-join-replay").exists())
+
+    def test_foreground_kills_hung_group_and_descendant_pipe(self):
+        lane = self.lane("Interrupt", "directed")
+        for label, code, state, status in (
+            ("hang", 'import time; os.write(2, b"partial"); time.sleep(8)', "timeout", -signal.SIGKILL),
+            ("kill", 'import signal; os.kill(os.getpid(), signal.SIGKILL)', "signaled", -signal.SIGKILL),
+            ("descendant", """
+                import time
+                if os.fork() == 0:
+                    os.write(2, b"descendant")
+                    time.sleep(8)
+                    os._exit(0)
+                os._exit(0)
+            """, "timeout", 0),
+            ("interrupted", """
+                import signal, time
+                os.kill(os.getppid(), signal.SIGTERM)
+                time.sleep(8)
+            """, "interrupted", -signal.SIGKILL),
+        ):
+            with self.subTest(label=label), patch.object(check, "TIMEOUT", 2):
+                pair = self.foreground_pair(lane, label=label, emitter_tail=dedent(code).strip())
+                with self.assertRaisesRegex(dispatch.Rejected, f"incomplete child receipt: .*{state}"):
+                    check.run_pair(pair, self.out)
+                evidence = self.out / f"none-{label}-emit"
+                receipt = json.loads((evidence / "outcome.json").read_bytes())
+                self.assertEqual((receipt["state"], receipt["exit"], receipt["logsClosed"]), (state, status, True))
+                suffix = {"hang": b"partial", "descendant": b"descendant"}.get(label, b"")
+                self.assertEqual((evidence / "stdout.log").read_bytes(), EMITTER_LOG + suffix)
+                self.assertFalse((self.out / f"none-{label}-replay").exists())
+
+    def test_split_corpus_and_scalar_require_exact_stdout_and_empty_stderr(self):
+        directed = self.lane("Authority", "directed")
+        random = self.lane("Authority", "random")
+        name, _, _ = inventory.SCALAR
+        target = self.checkout / "tests/taskproof/replay/history" / name
+        target.parent.mkdir(parents=True)
+        self.write(target, (Path(__file__).resolve().parent / "replay/history" / name).read_bytes())
+        for name, plan, run in (
+            ("corpus", lambda route: check.corpus(route, "Authority", directed, random, self.replay_scratch),
+             lambda route, out: check.run_corpus(route, "Authority", directed, random, self.replay_scratch, out)),
+            ("scalar", lambda route: check.scalar(route, self.replay_scratch),
+             lambda route, out: check.run_scalar(route, self.replay_scratch, out)),
+        ):
+            self.write(self.replay.binary.path, b"replay", 0o700)
+            expected = ("\n".join(plan(self.route).lines) + "\n").encode()
+            for defect, stdout, stderr in (
+                ("extra-stderr", expected, b"extra\n"), ("partial", expected.rstrip(b"\n"), b""),
+                ("clean", expected, b""),
+            ):
+                with self.subTest(name=name, defect=defect):
+                    evidence = self.directory(self.out / f"{name}-{defect}")
+                    replay = self.program(self.replay, f"""
+                        import os
+                        assert {check.JOIN_ENV!r} not in os.environ
+                        os.write(1, {stdout!r})
+                        os.write(2, {stderr!r})
+                    """)
+                    route = replace(self.route, replay=replay)
+                    if defect == "clean":
+                        self.assertEqual(run(route, evidence).stdout.path.read_bytes(), expected)
+                    else:
+                        with self.assertRaisesRegex(dispatch.Rejected, "wrong clean replay streams"):
+                            run(route, evidence)
+
+    def test_mutant_runner_requires_fresh_clean_receipts_and_exact_reviewed_edit(self):
+        lane = self.lane("Interrupt", "directed")
+        mutation = next(item for item in controls.MUTATIONS if item.name == "accept-late-output")
+        source = self.checkout / mutation.source
+        source.parent.mkdir(parents=True)
+        self.write(source, mutation.before.encode())
+        tree = self.directory(self.out / "private-mutant")
+        target = tree / mutation.source
+        target.parent.mkdir(parents=True)
+        self.write(target, mutation.after.encode())
+        diff = "".join(unified_diff(mutation.before.splitlines(keepends=True),
+                                    mutation.after.splitlines(keepends=True),
+                                    fromfile=mutation.source, tofile=mutation.source)).encode()
+        diagnostic = mutation.witness.diagnostic(lane.products[8].path)
+
+        def mutant(label, raw, selected=lane):
+            pin = self.write(self.out / f"{label}.diff", raw)
+            builds = self.out / f"none-emitter-{pin.sha256}"
+            if builds.exists():
+                emitter, replay = saved[pin.sha256]
+            else:
+                emitter = self.build("emitter", tree=tree, variant=pin.sha256)
+                replay = self.build("replay", tree=tree, variant=pin.sha256)
+                saved[pin.sha256] = emitter, replay
+            route = replace(self.route, replay=replay, mutation_diff=check.ReviewedDiff(mutation.name, pin))
+            return self.foreground_pair(selected, label=label, route=route, emitter=emitter, diagnostic=diagnostic)
+
+        saved = {}
+        with self.assertRaisesRegex(dispatch.Rejected, "requires a finished clean foreground pair"):
+            check.run_pair(mutant("no-clean", diff), self.out)
+        clean = self.foreground_pair(lane)
+        result = check.run_pair(clean, self.out)
+        alternate = self.lane("Interrupt", "directed", parent=self.directory(self.out / "alternate"))
+        witness = alternate.products[8]
+        document = json.loads(witness.path.read_bytes())
+        document["#meta"]["timestamp"] = 2
+        different = self.write(witness.path, wire(document))
+        alternate = replace(alternate, products=(*alternate.products[:8], different, *alternate.products[9:]))
+        with self.assertRaisesRegex(dispatch.Rejected, "does not bind the same Interrupt witness"):
+            check.run_pair(mutant("wrong-witness", diff, alternate), self.out, clean=clean)
+        with self.assertRaisesRegex(dispatch.Rejected, "diff differs"):
+            check.run_pair(mutant("wrong-diff", b"reviewed name alone"), self.out, clean=clean)
+        self.write(target, b"changed mutant source")
+        with self.assertRaisesRegex(dispatch.Rejected, "observed input changed"):
+            check.run_pair(mutant("wrong-tree", diff), self.out, clean=clean)
+        self.write(target, mutation.after.encode())
+        mutant_run = check.run_pair(mutant("exact-edit", diff), self.out, clean=clean)
+        self.assertEqual(mutant_run.replay.exit, 1)
+        self.assertEqual(mutant_run.replay.stderr.path.read_text(), diagnostic)
+        self.write(result.replay.outcome.path, b"stale terminal receipt")
+        with self.assertRaisesRegex(dispatch.Rejected, "observed input changed"):
+            check.run_pair(mutant("stale-clean", diff), self.out, clean=clean)
+        for label in ("no-clean", "wrong-witness", "wrong-diff", "wrong-tree", "stale-clean"):
+            self.assertFalse((self.out / f"none-{label}-emit").exists())
+
+    def test_required_evidence_is_closed_per_selected_mode(self):
+        receipt = self.write(self.out / "accepted.log", b"synthetic receipt")
+        entries = tuple(check.Evidence("none", name, REVISION, True, (receipt,)) for name in check.OBLIGATIONS)
+        self.assertEqual(len(entries), 61)
+        check.require_evidence(REVISION, entries)
+        for invalid, message in (
+            (entries[:-1], "missing accepted"),
+            ((*entries, entries[0]), "repeated"),
+            ((replace(entries[0], accepted=False), *entries[1:]), "uncredited"),
+            ((replace(entries[0], revision="b" * 40), *entries[1:]), "stale"),
+            ((replace(entries[0], obligation="extra"), *entries[1:]), "unexpected"),
+        ):
+            with self.subTest(message=message), self.assertRaisesRegex(dispatch.Rejected, message):
+                check.require_evidence(REVISION, invalid)
+        with patch.dict(os.environ, {"ODIN_CHECK_RELEASE": "1"}):
+            with self.assertRaisesRegex(dispatch.Rejected, "missing accepted"):
+                check.require_evidence(REVISION, entries)
+            check.require_evidence(REVISION, (*entries, *(replace(entry, mode="speed") for entry in entries)))
+        self.write(receipt.path, b"stale receipt bytes")
+        with self.assertRaisesRegex(dispatch.Rejected, "observed input changed"):
+            check.require_evidence(REVISION, entries)
+        with redirect_stderr(StringIO()) as error:
+            self.assertEqual(check.main(["--revision", REVISION]), 1)
+        self.assertIn("missing accepted Taskproof evidence", error.getvalue())
