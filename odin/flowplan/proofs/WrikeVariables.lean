@@ -1060,11 +1060,62 @@ private def canonicalFour (a b c d : Nat) : Option Nat :=
   if 240 ≤ a ∧ a < 248 ∧ continuation b ∧ continuation c ∧ continuation d ∧
       65536 ≤ v ∧ v < 1114112 then some v else none
 
+-- A continuation contributes less than one radix unit. Peel those units
+-- before reasoning about the restricted lead and second-byte ranges.
+private theorem radixAtLeast (x y n : Nat) (tail : y < 64) :
+    n * 64 ≤ x * 64 + y ↔ n ≤ x := by omega
+
+private theorem radixBelow (x y n : Nat) (tail : y < 64) :
+    x * 64 + y < n * 64 ↔ x < n := by omega
+
+private theorem twoMinimum (a b : Nat) (lead : 192 ≤ a) (cb : continuation b) :
+    128 ≤ valueTwo a b ↔ 194 ≤ a := by
+  have digit : b - 128 < 64 := by
+    unfold continuation at cb
+    omega
+  change (2 * 64 ≤ (a - 192) * 64 + (b - 128)) ↔ 194 ≤ a
+  rw [radixAtLeast (a - 192) (b - 128) 2 digit]
+  omega
+
 private theorem twoGuard (a b : Nat) :
     (194 ≤ a ∧ a < 224 ∧ continuation b) ↔
       (192 ≤ a ∧ a < 224 ∧ continuation b ∧ 128 ≤ valueTwo a b) := by
-  simp only [continuation, valueTwo]
-  omega
+  constructor
+  · rintro ⟨lo, hi, cb⟩
+    have lead : 192 ≤ a := by omega
+    exact ⟨lead, hi, cb, (twoMinimum a b lead cb).mpr lo⟩
+  · rintro ⟨lo, hi, cb, min⟩
+    exact ⟨(twoMinimum a b lo cb).mp min, hi, cb⟩
+
+private theorem threeLead (a b : Nat) (lo : 224 ≤ a) (cb : continuation b) :
+    (32 ≤ (a - 224) * 64 + (b - 128)) ↔ (a = 224 → 160 ≤ b) := by
+  unfold continuation at cb
+  by_cases first : a = 224
+  · subst a
+    simp <;> omega
+  · constructor
+    · intro _ eq
+      exact (first eq).elim
+    · intro _
+      omega
+
+private theorem threeSurrogate (a b : Nat) (lo : 224 ≤ a) (cb : continuation b) :
+    ((a - 224) * 64 + (b - 128) < 864 ∨ 896 ≤ (a - 224) * 64 + (b - 128)) ↔
+      (a = 237 → b < 160) := by
+  unfold continuation at cb
+  by_cases before : a < 237
+  · have below : (a - 224) * 64 + (b - 128) < 864 := by omega
+    exact ⟨fun _ eq => by omega, fun _ => Or.inl below⟩
+  by_cases boundary : a = 237
+  · subst a
+    constructor
+    · intro outside _
+      rcases outside with below | above <;> omega
+    · intro narrow
+      have below := narrow rfl
+      exact Or.inl (by omega)
+  · have above : 896 ≤ (a - 224) * 64 + (b - 128) := by omega
+    exact ⟨fun _ eq => (boundary eq).elim, fun _ => Or.inr above⟩
 
 private theorem threeGuard (a b c : Nat) :
     (224 ≤ a ∧ a < 240 ∧ continuation b ∧ continuation c ∧
@@ -1072,16 +1123,88 @@ private theorem threeGuard (a b c : Nat) :
     (224 ≤ a ∧ a < 240 ∧ continuation b ∧ continuation c ∧
       2048 ≤ valueThree a b c ∧
       (valueThree a b c < 55296 ∨ 57344 ≤ valueThree a b c)) := by
-  simp only [continuation, valueThree]
-  by_cases h0 : a = 224 <;> by_cases hd : a = 237 <;> omega
+  let high := (a - 224) * 64 + (b - 128)
+  have shape : valueThree a b c = high * 64 + (c - 128) := by
+    change (a - 224) * 4096 + (b - 128) * 64 + (c - 128) =
+      ((a - 224) * 64 + (b - 128)) * 64 + (c - 128)
+    simp only [Nat.add_mul, Nat.mul_assoc] <;> rfl
+  have ranges (cc : continuation c) :
+      (2048 ≤ valueThree a b c ∧ (valueThree a b c < 55296 ∨ 57344 ≤ valueThree a b c)) ↔
+        (32 ≤ high ∧ (high < 864 ∨ 896 ≤ high)) := by
+    unfold continuation at cc
+    have digit : c - 128 < 64 := by omega
+    rw [shape]
+    change (32 * 64 ≤ high * 64 + (c - 128) ∧
+      (high * 64 + (c - 128) < 864 * 64 ∨ 896 * 64 ≤ high * 64 + (c - 128))) ↔ _
+    rw [radixAtLeast high _ 32 digit, radixBelow high _ 864 digit,
+      radixAtLeast high _ 896 digit]
+  constructor
+  · rintro ⟨lo, hi, cb, cc, first, surrogate⟩
+    exact ⟨lo, hi, cb, cc, (ranges cc).mpr
+      ⟨(threeLead a b lo cb).mpr first, (threeSurrogate a b lo cb).mpr surrogate⟩⟩
+  · rintro ⟨lo, hi, cb, cc, min, outside⟩
+    obtain ⟨first, surrogate⟩ := (ranges cc).mp ⟨min, outside⟩
+    exact ⟨lo, hi, cb, cc, (threeLead a b lo cb).mp first, (threeSurrogate a b lo cb).mp surrogate⟩
+
+private theorem fourLead (a b : Nat) (lo : 240 ≤ a) (cb : continuation b) :
+    (16 ≤ (a - 240) * 64 + (b - 128)) ↔ (a = 240 → 144 ≤ b) := by
+  unfold continuation at cb
+  by_cases first : a = 240
+  · subst a
+    simp <;> omega
+  · constructor
+    · intro _ eq
+      exact (first eq).elim
+    · intro _
+      omega
+
+private theorem fourMaximum (a b : Nat) (lo : 240 ≤ a) (cb : continuation b) :
+    ((a - 240) * 64 + (b - 128) < 272) ↔ (a < 245 ∧ (a = 244 → b < 144)) := by
+  unfold continuation at cb
+  by_cases before : a < 244
+  · have below : (a - 240) * 64 + (b - 128) < 272 := by omega
+    exact ⟨fun _ => ⟨by omega, fun eq => by omega⟩, fun _ => below⟩
+  by_cases boundary : a = 244
+  · subst a
+    exact ⟨fun below => ⟨by decide, fun _ => by omega⟩, fun h => by
+      have narrow := h.2 rfl
+      omega⟩
+  · constructor
+    · intro below
+      omega
+    · rintro ⟨hi, _⟩
+      omega
 
 private theorem fourGuard (a b c d : Nat) :
     (240 ≤ a ∧ a < 245 ∧ continuation b ∧ continuation c ∧ continuation d ∧
       (a = 240 → 144 ≤ b) ∧ (a = 244 → b < 144)) ↔
     (240 ≤ a ∧ a < 248 ∧ continuation b ∧ continuation c ∧ continuation d ∧
       65536 ≤ valueFour a b c d ∧ valueFour a b c d < 1114112) := by
-  simp only [continuation, valueFour]
-  by_cases h0 : a = 240 <;> by_cases h4 : a = 244 <;> omega
+  let high := (a - 240) * 64 + (b - 128)
+  let middle := high * 64 + (c - 128)
+  have shape : valueFour a b c d = middle * 64 + (d - 128) := by
+    change (a - 240) * 262144 + (b - 128) * 4096 + (c - 128) * 64 + (d - 128) =
+      (((a - 240) * 64 + (b - 128)) * 64 + (c - 128)) * 64 + (d - 128)
+    simp only [Nat.add_mul, Nat.mul_assoc] <;> rfl
+  have ranges (cc : continuation c) (cd : continuation d) :
+      (65536 ≤ valueFour a b c d ∧ valueFour a b c d < 1114112) ↔
+        (16 ≤ high ∧ high < 272) := by
+    unfold continuation at cc cd
+    have third : c - 128 < 64 := by omega
+    have fourth : d - 128 < 64 := by omega
+    rw [shape]
+    change (1024 * 64 ≤ middle * 64 + (d - 128) ∧ middle * 64 + (d - 128) < 17408 * 64) ↔ _
+    rw [radixAtLeast middle _ 1024 fourth, radixBelow middle _ 17408 fourth]
+    change (16 * 64 ≤ high * 64 + (c - 128) ∧ high * 64 + (c - 128) < 272 * 64) ↔ _
+    rw [radixAtLeast high _ 16 third, radixBelow high _ 272 third]
+  constructor
+  · rintro ⟨lo, hi, cb, cc, cd, first, last⟩
+    exact ⟨lo, by omega, cb, cc, cd, (ranges cc cd).mpr
+      ⟨(fourLead a b lo cb).mpr first, (fourMaximum a b lo cb).mpr ⟨hi, last⟩⟩⟩
+  · rintro ⟨lo, _, cb, cc, cd, min, max⟩
+    obtain ⟨first, last⟩ := (ranges cc cd).mp ⟨min, max⟩
+    obtain ⟨hi, narrow⟩ := (fourMaximum a b lo cb).mp last
+    exact ⟨lo, hi, cb, cc, cd, (fourLead a b lo cb).mp first, narrow⟩
 
 private theorem decodeTwoExact (a b : Nat) : decodeTwo a b = canonicalTwo a b := by
   simp only [decodeTwo, canonicalTwo, ← twoGuard]
@@ -1172,8 +1295,7 @@ private def utf8Bytes (v : Nat) : Bytes :=
 
 private theorem byteRoundTrip (a : UInt8) : UInt8.ofNat a.toNat = a := by
   apply UInt8.toNat_inj.mp
-  have h : a.toNat < UInt8.size := a.toBitVec.toFin.isLt
-  simp [UInt8.toNat_ofNat, Nat.mod_eq_of_lt h]
+  simp
 
 private theorem twoInverse {a b v : Nat} (h : canonicalTwo a b = some v) :
     v < 2048 ∧ utf8Digits v = [a, b] := by
@@ -1188,7 +1310,7 @@ private theorem twoInverse {a b v : Nat} (h : canonicalTwo a b = some v) :
     have high : v < 2048 := by omega
     have lead : 192 + v / 64 = a := by omega
     have next : 128 + v % 64 = b := by omega
-    exact ⟨high, by simp only [utf8Digits, if_neg low, if_pos high, lead, next]⟩
+    exact ⟨high, by simp only [utf8Digits, ite_eq_right low, ite_eq_left high, lead, next]⟩
   · cases h
 
 private theorem threeInverse {a b c v : Nat} (h : canonicalThree a b c = some v) :
@@ -1207,7 +1329,7 @@ private theorem threeInverse {a b c v : Nat} (h : canonicalThree a b c = some v)
     have second : 128 + (v / 64) % 64 = b := by omega
     have third : 128 + v % 64 = c := by omega
     exact ⟨high, by rwa [← eq], by
-      simp only [utf8Digits, if_neg low, if_neg medium, if_pos high, lead, second, third]⟩
+      simp only [utf8Digits, ite_eq_right low, ite_eq_right medium, ite_eq_left high, lead, second, third]⟩
   · cases h
 
 private theorem fourInverse {a b c d v : Nat} (h : canonicalFour a b c d = some v) :
@@ -1227,7 +1349,7 @@ private theorem fourInverse {a b c d v : Nat} (h : canonicalFour a b c d = some 
     have third : 128 + (v / 64) % 64 = c := by omega
     have fourth : 128 + v % 64 = d := by omega
     exact ⟨by omega, by omega, by
-      simp only [utf8Digits, if_neg small, if_neg medium, if_neg bmp, lead, second, third, fourth]⟩
+      simp only [utf8Digits, ite_eq_right small, ite_eq_right medium, ite_eq_right bmp, lead, second, third, fourth]⟩
   · cases h
 
 private theorem headInverse {a : UInt8} {rest : Bytes} {v k : Nat}
@@ -1239,7 +1361,7 @@ private theorem headInverse {a : UInt8} {rest : Bytes} {v k : Nat}
   · rename_i ascii
     cases h
     refine ⟨by omega, by omega, by omega, Or.inl (by omega), ?_⟩
-    simp [utf8Bytes, utf8Digits, ascii, byteRoundTrip]
+    simp [utf8Bytes, utf8Digits, ascii]
   · split at h
     · cases rest with
       | nil => cases h
@@ -1254,7 +1376,7 @@ private theorem headInverse {a : UInt8} {rest : Bytes} {v k : Nat}
           subst k
           obtain ⟨small, bytes⟩ := twoInverse candidate
           exact ⟨by simp only [List.length_cons]; omega, by omega, by omega, Or.inl (by omega), by
-            simp [utf8Bytes, bytes, byteRoundTrip, List.take]⟩
+            simp [utf8Bytes, bytes, List.take]⟩
     · split at h
       · cases rest with
         | nil => cases h
@@ -1272,7 +1394,7 @@ private theorem headInverse {a : UInt8} {rest : Bytes} {v k : Nat}
               subst k
               obtain ⟨small, nonsurrogate, bytes⟩ := threeInverse candidate
               exact ⟨by simp only [List.length_cons]; omega, fun _ => small, by omega,
-                nonsurrogate, by simp [utf8Bytes, bytes, byteRoundTrip, List.take]⟩
+                nonsurrogate, by simp [utf8Bytes, bytes, List.take]⟩
       · cases rest with
         | nil => cases h
         | cons b rest =>
@@ -1292,7 +1414,7 @@ private theorem headInverse {a : UInt8} {rest : Bytes} {v k : Nat}
                 subst k
                 obtain ⟨min, max, bytes⟩ := fourInverse candidate
                 exact ⟨by simp only [List.length_cons]; omega, by omega, max, Or.inr (by omega), by
-                  simp [utf8Bytes, bytes, byteRoundTrip, List.take]⟩
+                  simp [utf8Bytes, bytes, List.take]⟩
 
 private def writeHexDigit (d : Nat) : UInt8 :=
   (literal "0123456789abcdef").getD d 0
@@ -1378,7 +1500,7 @@ private theorem spanExact (t : Ranges) (v : Nat) (span : Bytes) (fits : v < 1114
   by_cases slash : v = 92
   · subst v
     rfl
-  simp only [runeWrites, quoteSpan, quote, slash, false_or, if_false]
+  simp only [runeWrites, quoteSpan, quote, slash, false_or, ite_false]
   split
   · change utf8Bytes v ++ [] = span
     simpa only [List.append_nil] using encoded
@@ -1395,28 +1517,32 @@ private theorem controlBound (v : Nat) : (controlBytes v).length ≤ 6 := by
   split <;> try decide
   split <;> try decide
   split <;> try decide
-  split <;> decide
+  split
+  · decide
+  · exact (Nat.le_refl 6 : 6 ≤ 6)
 
 private theorem spanBound (t : Ranges) (v : Nat) (span : Bytes) (width : span.length ≤ 4) :
     (quoteSpan t v span).length ≤ (if v < 65536 then 6 else 12) := by
   by_cases quote : v = 34
   · subst v
+    change 2 ≤ 6
     decide
   by_cases slash : v = 92
   · subst v
+    change 2 ≤ 6
     decide
   by_cases bmp : v < 65536
-  · simp only [quoteSpan, quote, slash, if_false, if_pos bmp]
+  · simp only [quoteSpan, quote, slash, ite_false, ite_eq_left bmp]
     split
     · omega
     · split
       · exact controlBound v
       · simp [hexUnit]
-  · simp only [quoteSpan, quote, slash, if_false, if_neg bmp]
+  · simp only [quoteSpan, quote, slash, ite_false, ite_eq_right bmp]
     split
     · omega
     · have large : ¬ v < 32 := by omega
-      simp [large, hexUnit, List.length_append]
+      simp [large, hexUnit]
 
 private def replacement : Bytes := [239, 191, 189]
 
@@ -1448,11 +1574,11 @@ private theorem bodyExact (t : Ranges) (fuel : Nat) (x : Bytes) (enough : x.leng
   induction fuel generalizing x with
   | zero =>
     cases x with
-    | nil => exact ⟨rfl, by decide⟩
+    | nil => exact ⟨rfl, Nat.le_refl 0⟩
     | cons a rest => simp at enough
   | succ fuel ih =>
     cases x with
-    | nil => exact ⟨rfl, by decide⟩
+    | nil => exact ⟨rfl, Nat.le_refl 0⟩
     | cons a rest =>
       simp only [List.length_cons] at enough
       have restFuel : rest.length ≤ fuel := by omega
@@ -1463,7 +1589,7 @@ private theorem bodyExact (t : Ranges) (fuel : Nat) (x : Bytes) (enough : x.leng
         refine ⟨?_, ?_⟩
         · change replacement ++ (qBody t fuel rest).flatten =
             [239, 191, 189] ++ quoteBody t fuel rest
-          rw [equal]
+          rw [equal, replacement]
         · simp only [List.length_append, List.length_cons, List.length_nil]
           omega
       | some p =>
@@ -1474,14 +1600,18 @@ private theorem bodyExact (t : Ranges) (fuel : Nat) (x : Bytes) (enough : x.leng
         obtain ⟨equal, bound⟩ := ih (rest.drop k) suffixFuel
         have spanWidth : (a :: rest.take k).length ≤ 4 := by
           rw [← inverse]
-          unfold utf8Bytes utf8Digits
-          split <;> try decide
-          split <;> try decide
-          split <;> decide
+          simp only [utf8Bytes, List.length_map, utf8Digits]
+          split
+          · exact (by decide : 1 ≤ 4)
+          split
+          · exact (by decide : 2 ≤ 4)
+          split
+          · exact (by decide : 3 ≤ 4)
+          · exact Nat.le_refl 4
         have cost := spanBound t v (a :: rest.take k) spanWidth
         have charge : (quoteSpan t v (a :: rest.take k)).length ≤ 6 * (k + 1) := by
           by_cases short : k < 3
-          · rw [if_pos (small short)] at cost
+          · rw [ite_eq_left (small short)] at cost
             omega
           · split at cost <;> omega
         refine ⟨?_, ?_⟩
@@ -1516,7 +1646,7 @@ private theorem identifierBody (t : Ranges) (fuel : Nat) (x : Bytes)
       have quote : a.toNat ≠ 34 := by omega
       have slash : a.toNat ≠ 92 := by omega
       have print : printable t a.toNat = true := by
-        simp only [printable, if_pos latin, decide_eq_true_eq]
+        simp only [printable, ite_eq_left latin, decide_eq_true_eq]
         exact Or.inl ⟨by omega, by omega⟩
       have restFuel : rest.length ≤ fuel := by
         simp only [List.length_cons] at enough
@@ -1592,11 +1722,11 @@ private theorem leadingExact (fuel n : Nat) (h : n < 100) :
     leadingDigits n = decimalLoop (fuel + 2) n := by
   by_cases small : n < 10
   · have first : ¬ 10 ≤ n := by omega
-    simp only [leadingDigits, if_neg first, decimalLoop, if_pos small, decimalDigitExact n small]
+    simp only [leadingDigits, ite_eq_right first, decimalLoop, ite_eq_left small, decimalDigitExact n small]
   · have first : 10 ≤ n := by omega
     have tens : n / 10 < 10 := by omega
     have ones : n % 10 < 10 := by omega
-    simp only [leadingDigits, if_pos first, pairDigits, decimalLoop, if_neg small, if_pos tens,
+    simp only [leadingDigits, ite_eq_left first, pairDigits, decimalLoop, ite_eq_right small, ite_eq_left tens,
       decimalDigitExact _ tens, decimalDigitExact _ ones] <;> rfl
 
 private theorem lastPair (fuel n : Nat) (h : 100 ≤ n) :
@@ -1608,7 +1738,7 @@ private theorem lastPair (fuel n : Nat) (h : 100 ≤ n) :
   have q : (n / 10) / 10 = n / 100 := by omega
   have tens : (n / 10) % 10 = (n % 100) / 10 := by omega
   have ones : n % 10 = (n % 100) % 10 := by omega
-  simp only [decimalLoop, if_neg first, if_neg second, q, tens, ones, List.append_assoc] <;> rfl
+  simp only [decimalLoop, ite_eq_right first, ite_eq_right second, q, tens, ones, List.append_assoc] <;> rfl
 
 private theorem suffixExact (n : Nat) (lo : 1 ≤ n) (hi : n ≤ 1000) :
     integerSuffix n = decimal n := by
@@ -1617,18 +1747,20 @@ private theorem suffixExact (n : Nat) (lo : 1 ≤ n) (hi : n ≤ 1000) :
     have lead : n / 100 < 100 := by omega
     have tens : (n % 100) / 10 < 10 := by omega
     have ones : (n % 100) % 10 < 10 := by omega
-    rw [integerSuffix, if_pos paired, decimal, fuel, lastPair _ _ paired,
+    rw [integerSuffix, ite_eq_left paired, decimal, fuel, lastPair _ _ paired,
       ← leadingExact (n - 3) _ lead]
     simp only [pairDigits, decimalDigitExact _ tens, decimalDigitExact _ ones]
   · have fuel : n + 1 = (n - 1) + 2 := by omega
     have lead : n < 100 := by omega
-    rw [integerSuffix, if_neg paired, decimal, fuel]
+    rw [integerSuffix, ite_eq_right paired, decimal, fuel]
     exact leadingExact _ _ lead
 
 private theorem leadingLength (n : Nat) :
     1 ≤ (leadingDigits n).length ∧ (leadingDigits n).length ≤ 2 := by
   unfold leadingDigits
-  split <;> decide
+  split
+  · exact (by decide : 1 ≤ 2 ∧ 2 ≤ 2)
+  · exact (by decide : 1 ≤ 1 ∧ 1 ≤ 2)
 
 private theorem suffixLength (n : Nat) :
     1 ≤ (integerSuffix n).length ∧ (integerSuffix n).length ≤ 4 := by
@@ -1672,7 +1804,7 @@ private theorem nExact (n : Int) (lo : 1 ≤ n) (hi : n ≤ 1000) :
   have copyFits : (integerSuffix n.toNat).length ≤ 40 := by omega
   have copy := copyWhole (integerSuffix n.toNat) 40 copyFits
   have exactSuffix := suffixExact n.toNat natLo natHi
-  refine ⟨by rw [nWrites, if_pos ⟨lo, hi⟩, copy, exactSuffix], ?_⟩
+  refine ⟨by rw [nWrites, ite_eq_left ⟨lo, hi⟩, copy, exactSuffix], ?_⟩
   rw [← exactSuffix]
   exact ⟨lenLo, lenHi⟩
 
@@ -1691,7 +1823,7 @@ private theorem scalarAgrees (t : Ranges) : scalar t = specifiedScalar t := by
       fun n => if 1 ≤ n ∧ n ≤ 1000 then some (decimal n.toNat) else none := by
     funext n
     by_cases guard : 1 ≤ n ∧ n ≤ 1000
-    · rw [if_pos guard]
+    · rw [ite_eq_left guard]
       exact (nExact n guard.1 guard.2).1
     · simp [nWrites, guard]
   unfold scalar specifiedScalar
@@ -1711,7 +1843,7 @@ private theorem savedAtoms {V : Type} {u : Inputs V} {v : View V}
   have limit : r.tail.size ≤ 1000 := by
     by_cases tasks : op = .tasksList
     · have page : 0 ≤ r.tail.size ∧ r.tail.size ≤ 1000 := by
-        simpa only [paging, if_pos tasks] using facts.page
+        simpa only [paging, ite_eq_left tasks] using facts.page
       exact page.2
     · have noSize := (noPage facts tasks).1
       omega
@@ -1735,11 +1867,21 @@ private theorem savedScalarImage {V : Type} {u : Inputs V} {v : View V}
 
 -- Same reviewed saved domain and hand-authored image literals. No fixture
 -- scalar substitutions are used. These ASCII cases are uniform in t.
+private theorem scalarFixtureImage (t : Ranges) (f : Fixture) :
+    varImage (scalar t) (fixtureRequest f) = some (fixtureBytes f) := by
+  rw [scalarAgrees]
+  cases f <;> rfl
+
 private theorem scalarLiteralFixtures (t : Ranges) (f : Fixture) :
     D (upstream fixtureInputs) (fixtureView f) (fixtureSelection f) (fixtureRequest f) ∧
       buildVars fixtureInputs (scalar t) (fixtureRequest f) = some (fixtureBytes f) ∧
       varImage (scalar t) (fixtureRequest f) = some (fixtureBytes f) := by
-  refine ⟨concreteSaved f, ?_, ?_⟩ <;> cases f <;> rfl
+  have saved := concreteSaved f
+  have image := scalarFixtureImage t f
+  -- Reuse builder correspondence instead of reducing every buffer append.
+  obtain ⟨b, built, observed, _, _⟩ := generatedVariableImage saved (savedAtoms t saved)
+  have bytes : b = fixtureBytes f := Option.some.inj (observed.symm.trans image)
+  exact ⟨saved, built.trans (congrArg some bytes), image⟩
 
 -- The abstract validity predicate in D can admit a malformed cursor.
 -- A production text check rejects it, but the Q lemma still models its bytes.
@@ -1752,7 +1894,8 @@ private def malformedSelection : Selection Options :=
     parsed := { fixtureParsed .tasksCursor with tail := malformedOptions } }
 
 private def malformedInputs : Inputs Fixture :=
-  { fixtureInputs with selectRest := fun _ => some malformedSelection.parsed,
+  { fixtureInputs with
+    selectRest := fun _ => some malformedSelection.parsed
     utf8Valid := fun _ => true }
 
 private def malformedRequest : Request R :=
@@ -1760,8 +1903,12 @@ private def malformedRequest : Request R :=
 
 private theorem malformedSaved (t : Ranges) :
     D (upstream malformedInputs) (fixtureView .tasksCursor) malformedSelection malformedRequest ∧
-    (scalar t).str malformedRequest.tail.cursor = some [34, 239, 191, 189, 34] :=
-  ⟨⟨rfl, rfl, rfl⟩, rfl⟩
+    (scalar t).str malformedRequest.tail.cursor = some [34, 239, 191, 189, 34] := by
+  have selected : wrikeSelection (upstream malformedInputs) (fixtureView .tasksCursor) =
+      some malformedSelection := rfl
+  have requested : directRequest (upstream malformedInputs) malformedSelection =
+      some malformedRequest := rfl
+  exact ⟨⟨selected, rfl, requested⟩, rfl⟩
 
 -- Literal controls for both encodings. This small table is a mathematical
 -- witness only. It does not stand in for the complete audited print table.
