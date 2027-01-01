@@ -52,67 +52,103 @@ Test_Setup :: struct {
 	first_write_admitted: proc(ctx: rawptr), // observes a successful foreground send gate
 }
 
-when ODIN_OS == .Darwin && #config(NOKO_DOCS_FIXTURE, false) {
+when ODIN_OS == .Darwin && (#config(NOKO_DOCS_FIXTURE, false) || #config(DOCUMENT_OCR_OFFLINE_FIXTURE, false)) {
 	@(private)
-	Dedicated_Kind :: enum u8 {Invalid, Pair}
+	Dedicated_Kind :: enum u8 {Invalid, Pair, Single}
 
 	// Keep this storage stationary and its roots and names live through
-	// all requests (including cancellation and join) and both client closes.
+	// all requests (including cancellation and join) and every client close.
 	Dedicated_Peer :: struct($N: int) {
 		kind: Dedicated_Kind,
 		grants: [N]Test_Grant,
 		setup: Test_Setup,
 	}
 
-	@(private)
-	dedicated_pair_resolve :: proc(_: rawptr, _: string, out: []Address) -> int {
-		// The dialer handles matching grants first. Ungranted names never
-		// reach native DNS and the address policy refuses this answer.
-		if len(out) == 0 {return 0}
-		out[0] = ipv4(127, 0, 0, 1)
-		return 1
+	when #config(NOKO_DOCS_FIXTURE, false) {
+		@(private)
+		dedicated_pair_resolve :: proc(_: rawptr, _: string, out: []Address) -> int {
+			// The dialer handles matching grants first. Ungranted names never
+			// reach native DNS and the address policy refuses this answer.
+			if len(out) == 0 {return 0}
+			out[0] = ipv4(127, 0, 0, 1)
+			return 1
+		}
+
+		dedicated_pair :: proc(p: ^Dedicated_Peer(2), names: [2]string, ports: [2]u16,
+		                       roots: ^cert_store.Store) -> bool {
+			return dedicated_init(p, .Pair, names, ports, roots)
+		}
+	}
+
+	when #config(DOCUMENT_OCR_OFFLINE_FIXTURE, false) {
+		@(private)
+		dedicated_single_resolve :: proc(_: rawptr, _: string, _: []Address) -> int {
+			return 0
+		}
+
+		dedicated_single :: proc(p: ^Dedicated_Peer(1), name: string, port: u16,
+		                         roots: ^cert_store.Store) -> bool {
+			return dedicated_init(p, .Single, [1]string{name}, [1]u16{port}, roots)
+		}
 	}
 
 	@(private)
-	dedicated_init :: proc(p: ^Dedicated_Peer(2), kind: Dedicated_Kind, names: [2]string,
-	                       ports: [2]u16, roots: ^cert_store.Store) -> bool {
-		if p == nil || kind != .Pair || roots == nil || !mem.check_zero_ptr(p, size_of(p^)) {
+	dedicated_init :: proc(p: ^Dedicated_Peer($N), kind: Dedicated_Kind, names: [N]string,
+	                       ports: [N]u16, roots: ^cert_store.Store) -> bool {
+		if p == nil || roots == nil || !mem.check_zero_ptr(p, size_of(p^)) {
 			return false
 		}
-		if names[0] == names[1] {return false}
+		resolve: proc(rawptr, string, []Address) -> int
+		when #config(NOKO_DOCS_FIXTURE, false) && N == 2 {
+			if kind == .Pair {resolve = dedicated_pair_resolve}
+		}
+		when #config(DOCUMENT_OCR_OFFLINE_FIXTURE, false) && N == 1 {
+			if kind == .Single {resolve = dedicated_single_resolve}
+		}
+		if resolve == nil {return false}
+		when N == 2 {
+			if names[0] == names[1] {return false}
+		}
 		for name, i in names {
 			if name == "" || ports[i] == 0 {return false}
 		}
 		for name, i in names {
 			p.grants[i] = {host = name, address = {127, 0, 0, 1}, port = ports[i]}
 		}
-		p.setup = {grants = p.grants[:], roots = roots, resolve = dedicated_pair_resolve}
+		p.setup = {grants = p.grants[:], roots = roots, resolve = resolve}
 		p.kind = kind
 		return true
 	}
 
-	dedicated_pair :: proc(p: ^Dedicated_Peer(2), names: [2]string, ports: [2]u16,
-	                       roots: ^cert_store.Store) -> bool {
-		return dedicated_init(p, .Pair, names, ports, roots)
-	}
-
-	dedicated_open :: proc(p: ^Dedicated_Peer(2), client: ^Client, hosts: []string,
+	dedicated_open :: proc(p: ^Dedicated_Peer($N), client: ^Client, hosts: []string,
 	                       allocator: mem.Allocator) -> Code {
-		if p == nil || p.kind != .Pair || client == nil || len(hosts) != 1 ||
+		if p == nil || client == nil || len(hosts) != 1 ||
 		   !mem.check_zero_ptr(client, size_of(client^)) {return .Invalid_Request}
-		if len(p.setup.grants) != len(p.grants) || raw_data(p.setup.grants) != &p.grants[0] {
+		resolve: proc(rawptr, string, []Address) -> int
+		when #config(NOKO_DOCS_FIXTURE, false) && N == 2 {
+			if p.kind == .Pair {resolve = dedicated_pair_resolve}
+		}
+		when #config(DOCUMENT_OCR_OFFLINE_FIXTURE, false) && N == 1 {
+			if p.kind == .Single {resolve = dedicated_single_resolve}
+		}
+		if resolve == nil {return .Invalid_Request}
+		if len(p.setup.grants) != N || raw_data(p.setup.grants) != raw_data(p.grants[:]) {
 			return .Invalid_Request
 		}
-		if p.setup.roots == nil || p.setup.resolve != dedicated_pair_resolve || p.setup.ctx != nil ||
+		if p.setup.roots == nil || p.setup.resolve != resolve || p.setup.ctx != nil ||
 		   p.setup.sleep != nil || p.setup.wall != nil || p.setup.dialed != nil ||
 		   p.setup.first_write_admitted != nil {return .Invalid_Request}
+		when N == 2 {
+			if p.grants[0].host == p.grants[1].host {return .Invalid_Request}
+		}
+		allowed := false
 		for &g in p.grants {
 			if g.host == "" || g.port == 0 || g.plain || g.address != ([4]u8{127, 0, 0, 1}) {
 				return .Invalid_Request
 			}
+			if g.host == hosts[0] {allowed = true}
 		}
-		if p.grants[0].host == p.grants[1].host ||
-		   (hosts[0] != p.grants[0].host && hosts[0] != p.grants[1].host) {return .Invalid_Request}
+		if !allowed {return .Invalid_Request}
 		return client_open(client, {hosts = hosts, test = &p.setup}, allocator)
 	}
 }

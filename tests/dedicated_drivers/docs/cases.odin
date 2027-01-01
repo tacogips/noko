@@ -56,7 +56,8 @@ opener_refusals :: proc(peer: ^tr.Dedicated_Peer(2)) -> bool {
 	// in this shallow copy is foreign to its own grant storage.
 	copied := peer^
 	a := context.allocator
-	if tr.dedicated_open(nil, &client, hosts[:], a) != .Invalid_Request ||
+	nil_peer: ^tr.Dedicated_Peer(2)
+	if tr.dedicated_open(nil_peer, &client, hosts[:], a) != .Invalid_Request ||
 	   tr.dedicated_open(&zero, &client, hosts[:], a) != .Invalid_Request ||
 	   tr.dedicated_open(&copied, &client, hosts[:], a) != .Invalid_Request ||
 	   tr.dedicated_open(peer, nil, hosts[:], a) != .Invalid_Request ||
