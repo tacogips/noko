@@ -255,9 +255,9 @@ named_route_takes_a_plain_workflow_id :: proc(t: ^testing.T) {
 		{{"daily", "--output=json", "--max-steps=257"}, {.Out_Of_Range, "--max-steps"}},
 	}
 	for row in bad {
-		options, r, took := parse_named_alias(row.argv)
+		options, refusal, took := parse_named_alias(row.argv)
 		testing.expect(t, took && options.reply == .Default)
-		testing.expect_value(t, r, row.refusal)
+		testing.expect_value(t, refusal, row.refusal)
 	}
 
 	for option in Option {
@@ -265,9 +265,9 @@ named_route_takes_a_plain_workflow_id :: proc(t: ^testing.T) {
 		label := OPTION_NAMES[option]
 		argv := [?]string{"daily", "--output=json", label, "value"}
 		n := len(argv) - 1 if option in FLAG_OPTIONS else len(argv)
-		options, r, took := parse_named_alias(argv[:n])
+		options, refusal, took := parse_named_alias(argv[:n])
 		testing.expect(t, took && options.reply == .Default)
-		testing.expect_value(t, r, Refusal{.Unsupported, label})
+		testing.expect_value(t, refusal, Refusal{.Unsupported, label})
 	}
 }
 
