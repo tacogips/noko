@@ -3,13 +3,13 @@
     "cases.json": "1663ae678e48addecd78d4e3c5a806da87b7935ae9dccc2dfcd6b79995646be8"
   },
   "inputs": {
-    "odin/providertransport/dialer.odin": "a1c274df7cff4c0f6172a65b61c2c6eb40857d7278f8d3db312681326eef506b",
+    "odin/providertransport/dialer.odin": "75e764473e7093371ea017a0658847171af5837182dbd46b65fdb9a9d612187a",
     "odin/providertransport/fd_darwin.odin": "8b3aba889e62032eafc378033be796b4468a0d1aa82dda5584ab520527cb5a73",
     "odin/providertransport/launch_darwin.odin": "245e2b294eb462bd8039a8d93fef46d50794632b3c15be5543a2b292f37f25e8",
     "odin/providertransport/launch_helper_darwin.odin": "0f15ca27ccf6c166a4a3bb559e9e43b1d5753817c217b215b616351338123880",
     "odin/providertransport/launch_image_darwin.odin": "c8d78874fd3c377e3ffd83229c4e306a817553bde93f1d0b78336ea80482ecd3",
     "odin/providertransport/native_other.odin": "176d757a22022fcba1546391a4865bfc92673f132f520e07222458816d3f4bf0",
-    "odin/providertransport/policy.odin": "02fd716e197855d423cf067314aee463eed8e2a81e2b993626fa6fe2a2c89ff2",
+    "odin/providertransport/policy.odin": "5fb567229718ad388b2ed8c4909688e15070516af2f76c602d8390e9694442ad",
     "odin/providertransport/reserve.odin": "2ecfec133272a04ad311eb15b2564953de635e09bc60f208aecf88961bb1e878",
     "odin/providertransport/resolve_darwin.odin": "359286a2ae082e18816c10fb47d87a4de3cfd0cf42f50ff7dd65eee97ee490ca",
     "odin/providertransport/session.odin": "263529c05ff8987d99d2906f43283941b63d2d81fa078b54c14d728f49853409",
@@ -17,7 +17,7 @@
     "odin/providertransport/tls_darwin.odin": "2d9f0bbb20c8a31bc852fad6863025b7c2b9c889ec2f533b889f1683dd40848c",
     "odin/providertransport/trace_adapter.odin": "e1f132fa5177e113a6eb88952840859aa3123796cc8df84590565add9602f905",
     "odin/providertransport/trust_child_darwin.odin": "5ab8033ecee2737f224a57d29b321d2323ab7b746cd62f5d77fa35be2ab0b188",
-    "odin/providertransport/trust_frame.odin": "52899143b3bc98c590aad438ea85c52c99ef6936bba58987b9bf6d1cab3739f3",
+    "odin/providertransport/trust_frame.odin": "e5cd2fdfb4e7e5478c9699789ca29b86b0899e9107bb5fd459d352c970e18a02",
     "odin/providertransport/trust_super_darwin.odin": "f4777304765a30194fa175506983ea837330bc40c675d8697163f01dd67c57ce"
   },
   "substitution_old": {
@@ -27,7 +27,7 @@
     "templates/harness_anchor.odin": "dd2a4423eaa96e334c71995ed668b61f38744a11a2fa04a614916dc20136074d",
     "templates/harness_net.odin": "1eaccd82225d4148f1ae2f66c0a9a55a91fe482f339890dc3ea35ef91d5efbfa",
     "templates/harness_resolve.odin": "c6e00af208444f6891cb4ca6e3d92ec003fef7eca502cd5d2cbce434d66021f0",
-    "templates/host_main.odin": "ff98587cfa015963f4af4a8161ca6a35842ff4a7313eb944c9adaccf620f519f"
+    "templates/host_main.odin": "808c946c5ca7b2edd5ae4d32749dff1bbc07d2d75bccfbd439665db60312baf6"
   },
   "vendor_http": {
     "vendor/odin-http-client/odin/http/cancel.odin": "93aed338fceeb788b0190256b0f23e285e814a1f878c12da7a7d06cd5c9ca8cd",
