@@ -1,6 +1,7 @@
 #+test
 package runhost
 
+import fpl "../flowplan"
 import rs "../runstate"
 import "core:testing"
 
@@ -67,4 +68,125 @@ plan_material_needs_source_pin_and_session_to_agree :: proc(t: ^testing.T) {
 	legacy.has_pin = false
 	legacy.file_pin = {}
 	testing.expect(t, plan_material_ok(legacy))
+}
+
+@(test)
+named_sink_checks_provenance_and_plan_lifetime :: proc(t: ^testing.T) {
+	prefix :: `{"format":"noko-plan-1","id":"r","entryStepId":"s",
+	"parameters":[{"name":"p","type":"text","default":"{}"}],
+	"steps":[{"id":"s","nodeId":"n"}],"transitions":[],"nodes":[`
+	cases := [?]struct{source: string, want: Named_Value}{
+		{prefix + `{"id":"n","kind":"literal","text":"{}"}]}`, .Text},
+		{prefix + `{"id":"n","kind":"literal","text":{"param":"p"}}]}`, .Invalid},
+		{prefix + `{"id":"n","kind":"fail"}]}`, .Absent},
+	}
+	for c in cases {
+		plan, d := fpl.compile(transmute([]u8)c.source, nil, context.allocator)
+		if !testing.expect_value(t, d.code, fpl.Code.None) {continue}
+		kind, allowed := named_sink(&plan, 0)
+		testing.expect(t, kind == c.want && allowed == (c.want != .Invalid))
+		seed, ready := named_preflight(&plan)
+		testing.expect(t, seed == "" && ready == (c.want != .Invalid))
+		kind, allowed = named_sink(&plan, fpl.Step_Index(max(u32)))
+		testing.expect(t, kind == .Invalid && !allowed)
+		fpl.release(&plan)
+		kind, allowed = named_sink(&plan, 0)
+		testing.expect(t, kind == .Invalid && !allowed)
+		seed, ready = named_preflight(&plan)
+		testing.expect(t, seed == "" && !ready)
+	}
+	kind, allowed := named_sink(nil, 0)
+	testing.expect(t, kind == .Invalid && !allowed)
+	seed, ready := named_preflight(nil)
+	testing.expect(t, seed == "" && !ready)
+}
+
+@(test)
+named_preflight_borrows_only_the_exact_pass_seed :: proc(t: ^testing.T) {
+	// Declare the sink first so its index is zero and entry is not zero.
+	prefix :: `{"format":"noko-plan-1","id":"r","entryStepId":"a",
+	"parameters":[{"name":"p","type":"text","default":"{}"}],
+	"steps":[{"id":"b","nodeId":"pass"},{"id":"a","nodeId":"seed"}],
+	"transitions":[{"fromStepId":"a","target":{"kind":"local","toStepId":"b"}}],
+	"nodes":[{"id":"pass","kind":"pass"},{"id":"seed","kind":"literal","text":`
+	cases := [?]struct{source, seed: string, want: Named_Value}{
+		{prefix + `"{}"}]}`, "{}", .Object},
+		{prefix + `"[]"}]}`, "[]", .Object}, // Only the caller's codec validates object syntax.
+		{prefix + `{"param":"p"}}]}`, "", .Invalid},
+	}
+	for c in cases {
+		plan, d := fpl.compile(transmute([]u8)c.source, nil, context.allocator)
+		defer fpl.release(&plan)
+		if !testing.expect_value(t, d.code, fpl.Code.None) {continue}
+		kind, ok := named_sink(&plan, 0)
+		testing.expect(t, kind == c.want && ok == (c.want == .Object))
+		kind, ok = named_sink(&plan, 1)
+		testing.expect(t, kind == .Invalid && !ok)
+		seed, ready := named_preflight(&plan)
+		testing.expect(t, seed == c.seed && ready == (c.want == .Object))
+		if ready {
+			entry, found := fpl.step(&plan, 1)
+			if !testing.expect(t, found) {continue}
+			original, read := fpl.literal(&plan, entry.node)
+			testing.expect(t, read.code == .None && raw_data(seed) == raw_data(original))
+		}
+	}
+}
+
+@(test)
+named_preflight_requires_every_finish_to_have_an_approved_shape :: proc(t: ^testing.T) {
+	prefix :: `{"format":"noko-plan-1","id":"r","entryStepId":"a",
+	"nodes":[{"id":"seed","kind":"literal","text":"yes"},{"id":"text","kind":"literal","text":"{}"},`
+	suffix :: `],"steps":[{"id":"a","nodeId":"seed"},{"id":"b","nodeId":"text"},{"id":"c","nodeId":"other"}],
+	"transitions":[{"fromStepId":"a","target":{"kind":"local","toStepId":"b","equals":"yes"}},
+	{"fromStepId":"a","target":{"kind":"local","toStepId":"c","otherwise":true}}]}`
+	cases := [?]struct{source: string, want: Named_Value}{
+		{prefix + `{"id":"other","kind":"literal","text":"no"}` + suffix, .Text},
+		{prefix + `{"id":"other","kind":"fail"}` + suffix, .Absent},
+		{prefix + `{"id":"other","kind":"pass"}` + suffix, .Invalid},
+		{prefix + `{"id":"other","kind":"agent"}` + suffix, .Invalid},
+	}
+	for c in cases {
+		plan, d := fpl.compile(transmute([]u8)c.source, nil, context.allocator)
+		defer fpl.release(&plan)
+		if !testing.expect_value(t, d.code, fpl.Code.None) {continue}
+		kind, ok := named_sink(&plan, 1)
+		testing.expect(t, kind == .Text && ok)
+		kind, ok = named_sink(&plan, 2)
+		testing.expect(t, kind == c.want && ok == (c.want != .Invalid))
+		seed, ready := named_preflight(&plan)
+		testing.expect(t, seed == "" && ready == (c.want != .Invalid))
+	}
+}
+
+@(test)
+named_sink_refuses_workers_joins_and_forwarded_results :: proc(t: ^testing.T) {
+	header :: `{"format":"noko-plan-1","id":"r","entryStepId":"a",`
+	linear :: header + `"nodes":[{"id":"seed","kind":"literal","text":"{}"},{"id":"work","kind":"agent"}`
+	linear_steps :: `],"steps":[{"id":"a","nodeId":"seed"},{"id":"b","nodeId":"work"}`
+	first :: `"transitions":[{"fromStepId":"a","target":{"kind":"local","toStepId":"b"}},`
+	wave :: header + `"nodes":[{"id":"seed","kind":"literal","text":"{}"},{"id":"pass","kind":"pass"}],
+	"steps":[{"id":"a","nodeId":"seed"},{"id":"b","nodeId":"seed"},{"id":"c","nodeId":"pass"}`
+	fanout :: `"transitions":[{"fromStepId":"a","target":{"kind":"fanout","targetStepId":"b","joinStepId":"c",
+	"fanoutDecl":{"items":["{}"],"concurrency":1}}}`
+	cases := [?]struct{source: string, third: Named_Value, ready: bool}{
+		{linear + `,{"id":"pass","kind":"pass"}` + linear_steps + `,{"id":"c","nodeId":"pass"}],` + first +
+			`{"fromStepId":"b","target":{"kind":"local","toStepId":"c"}}]}`, .Invalid, false},
+		{linear + linear_steps + `,{"id":"c","nodeId":"seed"}],` + first +
+			`{"fromStepId":"b","target":{"kind":"local","toStepId":"c"}}]}`, .Text, true},
+		{wave + `],` + fanout + `]}`, .Invalid, false},
+		{wave + `,{"id":"d","nodeId":"seed"}],` + fanout +
+			`,{"fromStepId":"c","target":{"kind":"local","toStepId":"d"}}]}`, .Invalid, true},
+	}
+	for c in cases {
+		plan, d := fpl.compile(transmute([]u8)c.source, nil, context.allocator)
+		defer fpl.release(&plan)
+		if !testing.expect_value(t, d.code, fpl.Code.None) {continue}
+		kind, ok := named_sink(&plan, 1)
+		testing.expect(t, kind == .Invalid && !ok)
+		kind, ok = named_sink(&plan, 2)
+		testing.expect(t, kind == c.third && ok == (c.third != .Invalid))
+		seed, ready := named_preflight(&plan)
+		testing.expect(t, seed == "" && ready == c.ready)
+	}
 }
