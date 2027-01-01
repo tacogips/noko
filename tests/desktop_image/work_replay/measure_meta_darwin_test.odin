@@ -442,11 +442,11 @@ measure_meta_refuses_malformed_observations :: proc(t: ^testing.T) {
 	testing.expect_value(t, measure_meta_value_size(false, 0, .NONE).error, dd.Error.Stale)
 	testing.expect_value(t, measure_meta_value_size(true, -1, MEASURE_META_ENOATTR).errno, MEASURE_META_ENOATTR)
 	for n in ([?]int{0, 4097}) {
-		testing.expect_value(t, measure_meta_value_size(true, n, .NONE).error, dd.Error.Bounds)
+		testing.expect_value(t, measure_meta_value_size(true, n, .NONE), FIssue{.Metadata, -1, .Bounds, .NONE})
 		got: FMeta
 		raw := Measure_Meta_Raw{present = true, length = n}
 		testing.expect_value(t, measure_meta_stamp(&raw, &got), dd.Error.Bounds)
-		testing.expect_value(t, got.tag, u8(0))
+		testing.expect(t, got == {})
 	}
 	testing.expect_value(t, measure_meta_exact_count(1, 2, .NONE).error, dd.Error.Stale)
 	testing.expect_value(t, measure_meta_exact_count(2, 1, .NONE).error, dd.Error.Stale)
