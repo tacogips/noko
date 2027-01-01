@@ -31,3 +31,36 @@ This checkpoint does not activate an implementation or a new Raven pin.
 The other fixture closures, full entries, generated declaration comparison,
 negative controls, runtime correspondence, package checks, replays and
 final integration suite are outstanding.
+
+## Structural reader laws on 2027-01-02
+
+The full Readers audit at `7f330fd96` passed with raw and final exit 0.
+Raven stayed at `9fb5bc05a`. The 180-second limit was unchanged.
+The coordinator retained `wrd203.log`, evidence key
+`84de9775c35af937f196ef780b17a3d9de1c7d1ddb5761feddd0266dcee68137`
+and raw log SHA-256
+`d96b23ff55433856c7c052b48e44ad6e8054f0bfc62f48852068ec2ce76f4fcc`.
+
+We expected 431 declarations and 188 theorems. The audit counted 432 and
+189. The earlier module had 426 and 183. All 426 names, types, values,
+flags and dependencies match, including private names. The relative
+order stayed the same and 285 indices moved. The five public theorems
+cover the two colon errors, the wire separator error and the two core
+member and closing rules. One generated theorem,
+`WrikeVariables.coreObjectCloseRefuses._proof_1_1`, proves that
+`d < 128` rules out `d + 1 > 128` for a natural number. Its only use is
+the local `within` proof in `coreObjectCloseRefuses`.
+
+The first metadata reader rejected Lean 4.36's second implicit Init
+descriptor in `wo206.log`. The corrected reader requires the ordinary
+and meta Init imports in order followed by WrikeVariables. It read both
+retained modules without replaying the proof. The capture contains 54,324 nodes. An independent review confirmed the
+row comparison recorded in `wo207.log` and `wrec207.log`. The metadata observation key is
+`6187ae44677d795283d51326a01a0a6611fc2282e33bd98cf603fee79b4d7aae`
+with raw stream SHA-256
+`f2fb74f3b4266ddac5493372fbbf91ff2e284a5771e08e82fbc2f4a73ddbc881`.
+
+These records resolve the declaration count for this entry. The next
+fixture is the wire reader's missing colon at byte 5. The paired core
+case, remaining structural fixtures, full proofs, negative controls and
+native integration remain open.
