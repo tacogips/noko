@@ -3,7 +3,10 @@
 ## Decision and evidence boundary
 
 Prepare one inactive A → E update on Noko
-`d1594988c91a7c478aa3c5e27ece069b821334ae` plus reviewed current work.
+`83d6f3d3540984900708daaa79498c9c5ca7d5ac`. That commit contains the
+approved Inbox routing and the ordinary image replay preparation. Its
+vendor tree equals the one at `d1594988c`, and it changes no Raven pin,
+Quint version, `tests/inboxproof` or `tests/browser_account` file.
 Keep A active until independent review of the exact integrated commit.
 Use U as a source of selected changes and historical evidence. Replacing
 current with U would reverse current dependency updates, SQLite paths,
@@ -26,7 +29,17 @@ rvmeta268.log show the **prepublication** main and successful E run
 `mise run --jobs 3 test` on macOS. review-raven-publication.json covers
 the last 15 files from 40265ee. L → E changes 51 files. Use the exact
 SHA success once for upstream standard CI. No second CI run just for
-a ref move. Step metadata supplies neither complete per-command logs
+a ref move. An additional main job, 53200442302, ran for the same E
+revision and **failed** before any test. Its `raven veil install` step
+built all 1293 Lean jobs and printed the inner workspace as ready. Then
+fetching Rust evaluator v0.8.0 failed with `[QNT516] Release v0.8.0 not
+found: Error: Failed to fetch from GitHub: Forbidden`, so warming the
+evaluator failed and the step ended with exit 1. rvfail271-tail.log holds
+only the tail of that step. The run number and revision come from the
+coordinator. The job gives no test verdict for or against E and does not
+replace the branch success. Record both. The cause of the refusal is not
+established, and this design requests no rerun or CI change.
+Step metadata supplies neither complete per-command logs
 nor Noko results. Preserve failed 53169195096, unexplained E4 and
 the limitation that a zero-exit engine error among answers can affect
 sensitivity. E requires exit zero, terminal prompt, exact nonblank answer
@@ -82,11 +95,20 @@ source target only.
 
 ## Change units in order
 
-1. Freeze current A and reconcile current Inbox owner edits first. Reserve
-   the three Inbox files below with that owner. Rebase only the revision
-   split onto the resulting stage and tests. Keep current relay cuts,
+1. Freeze current A at 83d6f3d35. Reserve the three files under
+   tests/inboxproof named below with their owner and add only the revision
+   split to them. Where inboxproof-integration.md names B for
+   CURRENT_RAVEN_PIN, this design uses E. Keep current relay cuts,
    production replay and `vendor/hako/lib/libhako_sqlite.a`. Do not copy
    U's .raven archive path. Keep the current pin for the control.
+   The pin also edits two files that the landed Inbox patch changed.
+   * In mise.toml keep the `verify:inboxproof` task and its one test edge
+     after `verify:flowproof`.
+   * In tests/native_raven/bootstrap.py keep LIBRARY_OWNERS, the literal
+     route test and the notice and part assertions in the configured
+     inventory, next to the new pin, pattern and failure tests.
+
+   Leave formal_gates.py and test_formal_routes.py as landed.
 2. Establish the independent browser baseline described below on those
    inputs. Prepare the pin as one reviewed change in a separate inactive
    worktree. A blocked baseline permits source preparation only. Separate
@@ -128,7 +150,11 @@ reject B/D/L/E by changing only the revision in each valid archived case
 including archived current (U3). Preserve v1 bytes and audit. Leave
 browser_prior.py, its nine pairs and 179-second refusal, desktop Approval
 and Work inventories, measurement seeds, Desk receipts and Task archives
-at their original identities.
+at their original identities. The same applies to HISTORICAL_PIN and
+HISTORICAL_RAVEN_SHA in the landed
+tests/desktop_image/replay/derive_inventory.py. They identify the archived
+image producer and stay at A. That driver binds mise.toml, so a diagnostic
+recorded before the pin does not describe the pinned tree.
 
 Change mise.toml github:quint-co/quint version to 0.35.1, keeping assets,
 Python 3.13.18, Odin dev-2026-12 and Lean 4.36.0. Move the live literal
@@ -176,13 +202,39 @@ setup comparison on warm and cold paths.
 
 Distinguish the 210 receipt entries from the compiler closure.
 cli/reuse_identity.odin has 94 explicit Odin loads plus the markdown
-and 12 repository directory loads. Include the five additional tracked
-formal/veil_testdata files README.md and {coverage,definedness,reviewed,
-simulated}.qnt.txt in the independent directory inventory and authenticate
-against E before build and reuse. Keep these outside the 17-pattern
-receipt map. Require physical, complete pinned directories without stray
-inputs, including ignored files. Compare real source_files and load_files
-exports to embedded coverage and resolve toolchain inputs separately.
+and 12 unfiltered repository directory loads. Together they embed **216**
+repository files at E.
+
+| Source of the load | Files |
+| --- | ---: |
+| cli/*.odin and cli/raven-builds.md | 94 + 1 |
+| formal, formal/veil_testdata | 36 + 18 |
+| ir, ir/args, ir/cmd, ir/kernel | 24 + 1 + 1 + 1 |
+| lean-odin, quint-odin | 3 + 7 |
+| reuse, reuse/rule | 21 + 2 |
+| support, tests/parity_native/spec | 6 + 1 |
+
+All 210 receipt entries are among them. Exactly six files are embedded
+but match none of the 17 patterns
+
+```text
+43ae13022336e4f7248bd944846f9d16679e3369 formal/veil_testdata/README.md
+7d8f7abc6bf0e29205f6a6075cb3659e79be4d66 formal/veil_testdata/coverage.qnt.txt
+73c0f1367df356b1231764fe572cf3862fa3d40b formal/veil_testdata/definedness.qnt.txt
+904efa4e02b33a628a28688a4157c4c3928eb32f formal/veil_testdata/reviewed.qnt.txt
+bb4d11d389cc166daee7f2755feaee70491b68e6 formal/veil_testdata/simulated.qnt.txt
+3643a0259ad11a77cb003124900491fe154ccdac lean-odin/lean.odin
+```
+
+Name all six literally in the independent directory inventory and
+authenticate their blobs against E before build and reuse. Keep them
+outside the 17-pattern receipt map, which stays at 210. For each of the
+six test removal, replacement and an added sibling that matches no pattern.
+Each must refuse before compile while the receipt map stays the same. An
+unmodified E must pass with 216. Require physical, complete pinned
+directories without stray inputs, including ignored files. The 12 loads do
+not descend, so ir/adv_tests stays outside. Compare real source_files and
+load_files exports to embedded coverage and resolve toolchain inputs separately.
 Include base/core, all seven regex directories, compiler revision/version,
 options including MAX_CAPTURE_GROUPS, ODIN_DEBUG_REGEX and TIME_LIMIT_SECONDS,
 SDK and target. Do not infer export equality from glob totals. Keep
@@ -223,17 +275,26 @@ tests/browser_account/launch.json still hashes to gate.py MANIFEST_SHA256
 `d491e19b07efacada8ddb81dd84eb707aaf19e5d1f92af891c7c78c95994152a`.
 That authenticates stale data. Since ea40b0564 eight other gitlinks
 changed (emaki, hako, miko, neko, odin-epub, odin-graphql,
-odin-http-client and soko). Take their exact values from d1594988c's
-vendor tree subject to intervening reviewed changes. Replace prepared
+odin-http-client and soko). Take their exact values from the vendor tree
+of 83d6f3d35 (`b4e6ce5b70bb269ee6873879432e400766e4e5cf`, unchanged since
+d1594988c) subject to intervening reviewed changes. Replace prepared
 roots vendor/hako/.raven and vendor/odin-http-client/.raven/tls with
 vendor/hako/lib and vendor/odin-http-client/odin/tls. Review all changed
 links, imports, loads, source bytes and edges, SQLite archive and nine
 TLS files. Account for both mise descriptions and Soko's assertion.
 Neither current miseBaseline 1a12c1b0… nor U's 9f0aee46… is authority.
+The landed Inbox patch makes two more entries stale. The manifest row for
+scripts/migration/formal_gates.py has length 9346, and the landed blob
+`e4420dd6790fde0ffc78eebd56ef0abe2f2b63f6` has 9384. Take its SHA-256
+from those bytes. The Inbox task and edge in mise.toml blob
+`e764ec4b118ce7e3b184bc1dd81e113db25d96c8` change miseBaseline.
 
-Record a reversible current A baseline and isolate the E delta in these
-same two files. Change gitlinks["vendor/raven"], ravenRevision,
-toolVersions.quint and setup row. Pin-only setup length 20582, SHA-256
+Record a reversible current A baseline from the 83d6f3d35 bytes, including
+Inbox, and isolate the E delta in these same two files. Derive each value
+twice, first at A and then at E. In mise.toml the pin delta is only the
+Quint version and the build:raven.sources list (16 → 17 entries).
+Change gitlinks["vendor/raven"], ravenRevision, toolVersions.quint and
+the setup row. Pin-only setup length 20582, SHA-256
 `7246c757ef3d53e874f45334724f44daacee533fbae4d47cbc2e141df13d3657`.
 Recompute from actual bytes if the recipe changes. For miseBaseline
 parse TOML, remove only verify:browser-launch after exact task comparison
@@ -324,6 +385,123 @@ reproduction. Preserve original failure and required reproduction with
 a distinct sink if permitted, otherwise leave it open. Never skip a
 task, trace children, use --only/--record or rerun for telemetry.
 
+## Machine readiness for Quint 0.35.1
+
+**Not ready on the current Mac.** E's `raven veil install --check` ended
+with exit 1 (rvveil270). The versioned installation
+`~/.builds/veil/quint-0.35.1-darwin-arm64` is missing, with 0.00 GB. The
+coordinator reports the exit number, and the log itself does not print it.
+The log also does not say whether a lock file, Quint 0.35.1 or its
+evaluator exists. formal.py's ensure_ready refuses every E search in that
+environment, and Raven itself gives exit 3 where it needs Veil. Do not
+dispatch an E search, group or gate that needs Veil until the environment
+it uses has the readiness record below. rvstatic270.log records a
+static-only result of 0 for E and shows no readiness. Source preparation
+of the pin may continue.
+
+**What stays unchanged.** The Noko work in this plan is already authorized
+and needs no further written approval. Project tasks do not include a Veil
+installation. Migration agents, jobs, coordinator runs and the setup
+described below must not
+
+* install into, reinstall, clean, move or otherwise change the shared
+  `~/.builds/veil`, its 0.35.0 installation or its lock files
+* change `~/.config/raven/config.toml`, `~/.quint`, shared caches or shared
+  tool directories
+* set RAVEN_VEIL_HOME in mise.toml, mise.local.toml, raven.json, workflow
+  variables or a launch command
+
+run_checks.py may still derive the user's default path when no setting
+exists. That existing behavior stays. An inherited RAVEN_VEIL_HOME
+overrides the user setting, so the coordinator requires it to be unset for
+both sides and stops otherwise. The hosted contract in ci-clean-checkout.md
+concerns disposable runners. It stays with its owner and proves nothing
+about this Mac.
+
+**Why the shared root stays untouched.** An installation creates
+`quint-0.35.1-darwin-arm64.lock` directly in the Veil root. formal.py's
+veil_search_view records every regular file there, so each A search key
+that uses this root would change and intact passes would no longer match.
+The same view records any rust-evaluator-* entry in the root, and
+evaluator_inputs records all of them in QUINT_HOME. A new evaluator in
+`~/.quint` can thus change A keys as well.
+
+**Accepted environments.** An authorized machine operator can provide the
+first 0.35.1 setup independently of project tasks and outside every
+checkout. No project or global setting changes. Either form is sufficient.
+
+1. A separate machine that is ready for E under its own user setting.
+   Compare its E results with A's intact records from this Mac, or with A
+   on that machine if 0.35.0 is ready there too. Record the machine
+   difference on each pair.
+2. An isolated user-local setup on this Mac. It has its own XDG_CONFIG_HOME
+   outside every checkout. Its raven/config.toml copies the user's settings
+   and changes only `[veil] home` to a separate absolute root. It also has
+   its own QUINT_HOME with the evaluator for 0.35.1 (v0.8.0). formal.py,
+   Raven and run_checks.py already read these settings, so no tool edit is
+   needed. Only E sessions receive them. A keeps its settings and root.
+   HOME and the slot directory stay the same, so both sides share the two
+   heavy slots.
+
+A separate account on this Mac would have its own slot directory. Use one
+only if the coordinator counts its work against the same two slots.
+Provisioning the shared root is not part of this plan.
+
+The setup downloads about 5 GB, and its checker cache can grow to the
+configured limit (5 GB by default). It also needs the evaluator download
+that was refused in job 53200442302. As that job shows, built Lean jobs
+and a ready line for the inner workspace are not enough. Raven writes its
+stamp only after the evaluator warms and the self-checks pass.
+
+**Readiness record.** The coordinator needs one complete record for each
+environment. Existing logs and receipts count wherever they show an item
+for the same unchanged installation. Do not repeat a completed step or
+check only to produce a new record. Collect only what is missing of
+
+* the environment used and the revision and digest of the Raven executable
+  that installed it
+* the resolved standalone Quint 0.35.1 executable with its digest. A
+  missing version must refuse. mise must not install it as a side effect of
+  a project command. A checkouts still resolve 0.35.0
+* the Rust evaluator version and digest, the resolved Veil root and home,
+  and the complete installation log with its numeric exit
+* the ready stamp, which is `0.35.1`, LF, then
+  `  moreLeanArgs := #["-DmaxRecDepth=4096"] -- Raven Veil`, LF
+* `raven veil install --check` from the selected E executable in the exact
+  run environment with exit 0 and `ready HOME`, its complete log and the
+  setting that selected HOME
+
+Use A's existing records for the same home, stamp, readiness and available
+installation log under 0.35.0, and add only missing items. Search keys do not cover the versioned workspace, because
+veil_search_view looks for it directly under the root. A and E share this
+limit. These records supplement the keys. A reader change belongs to its
+owner and stays outside the pin.
+
+**Preserve both evidence stores.** Before the first E run, exclude writers
+and take a retained, read-only copy and digest inventory of A's evidence
+store and of `formal-search` in the slot directory. An intact existing copy
+of the same state is sufficient. Record A's fingerprints, namely the root
+listing with types and lock files, the home, stamp, config and evaluator
+identities, the resolved Quint and the veil and evaluator manifest digests
+in existing results. The isolated setup must leave them as those results
+recorded them. Compare once more after the last E run. Any difference in A's installation, settings, fingerprints or store stops
+dispatch and is reported. The only expected difference is in `formal-search`,
+where each changed row must belong to a recorded E attempt. Nobody rewrites
+a key, index or result. Give E its own NOKO_FORMAL_CACHE and keep A's
+store. Retain both stores after activation.
+
+The search history stays shared. Its identity has the model, action,
+arguments and limit but neither pin nor tools. A recorded A exit 3 or 124
+therefore closes the same E search without a launch, and that row stays
+open. Do not move, delete or redirect the history to obtain another
+attempt. A completed E search replaces the A record, hence the copy above.
+
+**Activation.** Each environment that will run Noko gates on E needs its
+readiness record first. Later sessions in the same unchanged environment
+use that record. Checkouts on A keep 0.35.0. A missing
+or outdated installation stays an open gate. A release, a deadline, a
+return to 0.35.0, Java in place of readiness or upstream CI does not waive it.
+
 ## Coordinator comparison and remaining status
 
 1. Under writer exclusion census all placements, pending work, attempts,
@@ -349,8 +527,10 @@ task, trace children, use --only/--record or rerun for telemetry.
    sibling-path credit or cached model credit for current Odin replay.
    Keep separate stores, project and part locks, origin pins, drift
    recapture, fresh and reuse-only rules, lost-product repair and relist.
-3. Require ready `raven veil install --check` for each pair, no shared
-   install changes. Coordinator alone uses existing formal.py and group
+3. Require the readiness record above, including a ready
+   `raven veil install --check`, for the environment of each side. One
+   record serves all pairs in the same unchanged environment. No workflow
+   installs anything. Coordinator alone uses existing formal.py and group
    routes, private offline roots, foreground custody, two heavy slots
    including builds, group jobs 1, -o:none except release. Short first.
    Rust verify holds and refute required violations. Preserve shorter
@@ -362,10 +542,16 @@ task, trace children, use --only/--record or rerun for telemetry.
    scoped route and dot. Count non-Tool labels with multiplicity, one
    prediction each, direct skips separately from outside libraries,
    unresolved and unowned separately. Keep exact origins, reasons, Java
-   suffix, simulation notes and stderr. U's 1155 includes SizedRelease
-   absent here. Before owner changes predict 1154 only if discovery
-   otherwise matches C, 19 direct, 8 library notices, four unresolved,
-   six unowned, dot exit 1. Current LIBRARY_ROUTES names only two.
+   suffix, simulation notes and stderr. The successor table's 1155
+   includes SizedRelease, which is absent here. At 83d6f3d35 predict 1154
+   parts only if discovery otherwise matches C, 19 direct skips, 8 library
+   notices, four unresolved, dot exit 1. LIBRARY_ROUTES names three owners
+   (odin/cmd/noko, odin/httpgrant and tests/usage_route/replay), so
+   8 − 3 = **five** notices are unowned, not six. The landed image files
+   are Python and TSV only. They add no Lean, Quint or Odin input and no
+   route, so the image package stays among the four unresolved. Derive
+   later rows from the actual predecessor. Parts change only with discovered
+   sources, and unowned equals library notices minus names in LIBRARY_ROUTES.
    Reconcile actual labels before relying on counts. Preserve configured
    bootstrap and group validation failures until owner closure, separate
    unconfigured four negatives and nonempty final success in both gates.
@@ -399,4 +585,5 @@ Raven owns arenas, borrowed plan names, locks and programs through close.
 Noko owns launch, reaping and evidence. Pin data and literal comparisons
 need ordinary controls. A new protocol or exact computation would require
 separate invariant or theorem review. All Noko execution, seals, reader
-clearance, reference counts, acceptance and activation remain open.
+clearance, reference counts, the readiness record for 0.35.1, acceptance
+and activation remain open.
