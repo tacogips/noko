@@ -7,6 +7,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import re
 import select
 import signal
 import stat
@@ -36,6 +37,28 @@ _CAPS = {1: 4808, 2: 5869}
 _TOKENS = {"R": 1, "W": 2, "T": 3, "C": 4, "A": 5, "B": 6, "control": 0,
            "sentinel": 7, "stray": 8}
 _NONE = "none"
+_HEX = re.compile("[0-9a-f]{64}")
+_FD_CLAIMS = {
+    "life": ("owned", "released", "close-uncertain"),
+    "number": ("original", "free"),
+    "nonblocking": (_NONE, "yes"), "cloexec": (_NONE, "yes"),
+    "attempted": ("yes",), "closePhase": ("settled", "uncertain"),
+}
+_CHILD_CLAIMS = {
+    "adopted": ("yes",), "writerOrigin": ("A",), "sendCount": ("1",),
+    "fullWrite": ("yes",), "stream": ("one", "maximum"), "streamSource": ("A",),
+}
+_EDGE_CLAIMS = {
+    "setup": ("free", "occupied", "error"), "spawnCount": ("1",), "spawnPass": ("sole",),
+    "transferDebt": (_NONE,), "childState": ("exited", "reaped"),
+    "kernelStatus": ("zero", "signal", "nonzero"), "reapCount": ("1",), "waited": ("A",),
+    "status": ("zero", "signal", "nonzero"), "receiveCount": ("0", "1"),
+    "receiveObject": (_NONE, "A"), "ioObserved": (_NONE, "yes"), "eof": ("yes",),
+    "readShape": ("one", "maximum"), "readProgress": ("partial", "complete"),
+    "receiveSource": ("A",), "frameGate": ("real",), "streamAccepted": ("yes",),
+    "decoded": ("yes",), "decodedSource": ("A",), "readerReleased": ("yes",),
+    "pending": ("A",), **_CHILD_CLAIMS,
+}
 
 
 class FixtureError(RuntimeError):
@@ -44,6 +67,151 @@ class FixtureError(RuntimeError):
 
 class _Stop(Exception):
     pass
+
+
+def _atom(value):
+    return (type(value) is str and bool(value)
+            and not any(0xD800 <= ord(c) <= 0xDFFF for c in value))
+
+
+def _digest(value):
+    return type(value) is str and _HEX.fullmatch(value) is not None
+
+
+def validate_events(rows, *, emitter=None):
+    if type(rows) is not list or len(rows) > 256:
+        raise FixtureError("Invalid fixture event batch.")
+    for row in rows:
+        if type(row) is not list or len(row) != 9:
+            raise FixtureError("Invalid fixture event record.")
+        owner, token, op, handle, fd, requested, returned, error, digest = row
+        child_emission = (handle == "C" or (handle == "A" and op == "fixture.child.exitAck")
+                          or (handle == "control" and op in ("endpoint.deadlineNs", "endpoint.cancelled")))
+        if (type(owner) is not str or owner not in ("parent", "child")
+                or (emitter is not None and owner != emitter)
+                or not _atom(op) or type(handle) is not str or handle not in _TOKENS
+                or type(token) is not int or token != _TOKENS[handle]
+                or (owner == "parent" and (handle == "C" or op == "fixture.child.exitAck"))
+                or (owner == "child" and not child_emission)
+                or (fd is not None and (type(fd) is not int or fd < 0))
+                or any(n is not None and type(n) is not int for n in (requested, returned))
+                or (error is not None and not _atom(error))
+                or (digest is not None and not _digest(digest))):
+            raise FixtureError("Invalid fixture event fields or emitter.")
+
+
+def validate_claims(rows, *, emitter=None):
+    if type(rows) is not list or len(rows) > 197:
+        raise FixtureError("Invalid fixture claim batch.")
+    previous = ()
+    for row in rows:
+        if type(row) is not list or len(row) != 3 or any(type(v) is not str for v in row):
+            raise FixtureError("Invalid fixture claim record.")
+        handle, field, value = row
+        tag = handle, field
+        if handle == _NONE:
+            domain = (_CHILD_CLAIMS if emitter == "child" else _EDGE_CLAIMS).get(field, ())
+        elif handle in (("C",) if emitter == "child" else ("R", "W", "T", "C")):
+            domain = _FD_CLAIMS.get(field, ())
+        else:
+            domain = ()
+        if tag <= previous or value not in domain:
+            raise FixtureError("Unsorted, duplicate or out-of-domain fixture claim.")
+        previous = tag
+
+
+def _cut(reply, expected, *, emitter=None, proof=None):
+    if type(reply) is not list or len(reply) != 6 or reply[0] != "cut":
+        raise FixtureError("Invalid fixture cut reply.")
+    _, step, result, claims, events, observed_proof = reply
+    if ((step is not None and type(step) is not str)
+            or (result is not None and type(result) is not str)
+            or (step, result) not in expected or observed_proof != proof
+            or (observed_proof is not None and not _digest(observed_proof))):
+        raise FixtureError("Unexpected fixture barrier, result or inheritance proof.")
+    validate_claims(claims, emitter=emitter)
+    validate_events(events, emitter=emitter)
+    return step, result, claims, events
+
+
+def _cleanup_claims(claims, events):
+    closed = {}
+    for index, row in enumerate(events):
+        owner, token, op, handle, fd, _, _, _, _ = row
+        if op != "teardown.close.attempt":
+            continue
+        roles = ("sample.identity", "sample.F_GETFL", "sample.F_GETFD", op,
+                 "teardown.close", "sample.afterClose")
+        samples = events[index - 3:index + 3] if index >= 3 else []
+        if (handle not in ("R", "W", "T", "C") or handle in closed or fd is None
+                or tuple(sample[2] for sample in samples) != roles
+                or any((sample[0], sample[1], sample[3], sample[4]) != (owner, token, handle, fd)
+                       for sample in samples)
+                or samples[0][8] is None or samples[1][6] is None or samples[2][6] is None
+                or samples[4][6:] != [0, None, None]
+                or samples[5][6:] != [None, "EBADF", None]):
+            raise FixtureError("Final close claims lack checked cleanup samples.")
+        closed[handle] = dict(life="released", number="free", nonblocking=_NONE, cloexec=_NONE,
+                              attempted="yes", closePhase="settled")
+    if (sum(row[2] in ("teardown.close", "sample.afterClose") for row in events) != 2 * len(closed)
+            or {(h, field): value for h, field, value in claims}
+            != {(h, field): value for h, fields in closed.items() for field, value in fields.items()}):
+        raise FixtureError("Final fixture claims disagree with checked cleanup.")
+
+
+def _after(command):
+    op, cause, _, progress = command
+    if op == "setupProbe":
+        return (("allocate", "absent"),) if cause == _NONE else ((None, "refused"),)
+    if op == "adopt":
+        return (("exit", "refused"),) if cause == "missingCloexec" else (("send", "ok"),)
+    if op == "send":
+        if cause in ("shortWrite", "zeroWrite", "cancel", "expired"):
+            return (("exit", "refused"),)
+        return (("dropC", "ok"),) if cause == _NONE else (("exit", "ok"),)
+    if op == "read":
+        if cause in ("wrongObject", "live"):
+            return ((None, "refused"),)
+        if cause != _NONE:
+            return (("duplicate", "refused"),)
+        return (("read" if progress == "partial" else "eof", "ok"),)
+    if op == "exit":
+        return (("wait", "ok"), ("wait", None))
+    return ({
+        "allocate": ("configure", "ok"), "configure": ("lift", "ok"),
+        "lift": ("dropW", "ok"), "dropW": ("spawn", "ok"),
+        "spawn": ("dropT", None), "dropT": ("adopt", "ok"), "dropC": ("exit", "ok"),
+        "wait": ("read", "ok"), "eof": ("decode", "ok"), "decode": ("dropR", "ok"),
+        "dropR": ("duplicate", "ok"), "duplicate": (None, "refused"),
+    }[op],)
+
+
+def _collect(errors, action, *args, **kwargs):
+    try:
+        action(*args, **kwargs)
+    except BaseException as error:
+        errors.append(error)
+
+
+def _failures(error):
+    if error is None:
+        return []
+    if isinstance(error, BaseExceptionGroup):
+        return [detail for item in error.exceptions for detail in _failures(item)]
+    context = error.__context__
+    return [*_failures(context), _error(error)] if not isinstance(context, _Stop) else [_error(error)]
+
+
+def _failed_reply(reply, *, child=False):
+    if type(reply) is not list or len(reply) != 6 or reply[0] != "failed":
+        raise FixtureError("Invalid fixture failure reply.")
+    _, primary, cleanup, _, _, rejected_count = reply
+    if (any(type(items) is not list or not all(_atom(item) for item in items)
+            for items in (primary, cleanup)) or not (primary or cleanup)
+            or type(rejected_count) is not int or not 0 <= rejected_count <= 2
+            or (child and rejected_count != 0)):
+        raise FixtureError("Invalid fixture failure details.")
+    return FixtureError(f"Endpoint fault ({primary}); cleanup fault ({cleanup}).")
 
 
 def _io_deadline(deadline, fd, *, write=False):
@@ -62,6 +230,7 @@ class Channel:
         self.read = read
         self.write = write
         self.deadline = deadline
+        self.received = bytearray()
         os.set_blocking(read, False)
         os.set_blocking(write, False)
 
@@ -69,29 +238,43 @@ class Channel:
         data = bytearray()
         while len(data) < count:
             _io_deadline(self.deadline, self.read)
-            chunk = _READ(self.read, count - len(data))
+            try:
+                chunk = _READ(self.read, count - len(data))
+            except (BlockingIOError, InterruptedError):
+                continue
             if not chunk:
                 raise FixtureError("Fixture closed its control stream.")
             data.extend(chunk)
+            self.received.extend(chunk)
         return bytes(data)
 
-    def receive(self):
+    def receive_bytes(self):
+        self.received.clear()
         size = int.from_bytes(self._take(4), "big")
         if not 0 < size <= _CONTROL_CAP:
             raise FixtureError("Invalid control record length.")
-        return json.loads(self._take(size))
+        self.received.clear()
+        return self._take(size)
 
-    def send(self, value):
-        data = json.dumps(value, separators=(",", ":"), allow_nan=False).encode("ascii")
+    def receive(self):
+        return json.loads(self.receive_bytes())
+
+    def send_bytes(self, data):
         if not 0 < len(data) <= _CONTROL_CAP:
             raise FixtureError("Control record exceeded its bound.")
         wire = memoryview(len(data).to_bytes(4, "big") + data)
         while wire:
             _io_deadline(self.deadline, self.write, write=True)
-            written = _WRITE(self.write, wire[:512])
+            try:
+                written = _WRITE(self.write, wire[:512])
+            except (BlockingIOError, InterruptedError):
+                continue
             if written <= 0:
                 raise FixtureError("Control write made no progress.")
             wire = wire[written:]
+
+    def send(self, value):
+        self.send_bytes(json.dumps(value, separators=(",", ":"), allow_nan=False).encode("ascii"))
 
 
 def _checked_io():
@@ -206,10 +389,12 @@ class Rig:
             self.cells[(handle, name)] = value
 
     def stat_handle(self, handle, fd, *, acquire=False):
-        identity = _identity(fd)
         if acquire:
             if handle in self.handles:
                 raise FixtureError("Fixture handle was already acquired.")
+            self.handles[handle] = fd, None
+        identity = _identity(fd)
+        if acquire:
             self.handles[handle] = fd, identity
         elif self.handles.get(handle) != (fd, identity):
             raise FixtureError("Fixture handle identity drifted.")
@@ -224,11 +409,12 @@ class Rig:
         return identity, file_flags, fd_flags
 
     def reply(self, next_op, result, *, proof=None):
-        self.channel.send(["cut", next_op, result,
-                           [[*tag, value] for tag, value in sorted(self.cells.items())],
-                           self.events, proof])
+        self.channel.send(["cut", next_op, result, self.claims(), self.events, proof])
         self.cells.clear()
         self.events.clear()
+
+    def claims(self):
+        return [[*tag, value] for tag, value in sorted(self.cells.items())]
 
     def request(self, expected=None):
         command = self.channel.receive()
@@ -256,6 +442,7 @@ class Rig:
             _CLOSE(fd)
             if self.close_fault == handle:
                 self.replacement = _FCNTL(self.sentinel[0], fcntl.F_DUPFD_CLOEXEC, fd)
+                self.replaced_fd = fd
                 self.log("fixture.reuse", "sentinel", self.replacement,
                          requested=fd, digest=_identity(self.replacement))
                 raise OSError(errno.EINTR, "Injected checked-close failure.")
@@ -264,8 +451,8 @@ class Rig:
             self.fd_cells(handle, life="close-uncertain", number="original", nonblocking=_NONE,
                           cloexec=_NONE, attempted="yes", closePhase="uncertain")
             raise
-        flags = _slot_flags(fd)
         self.log(phase + ".close", handle, fd, returned=0)
+        flags = _slot_flags(fd)
         self.log("sample.afterClose", handle, fd, returned=flags,
                  error="EBADF" if flags is None else None)
         if flags is not None:
@@ -309,6 +496,24 @@ class Rig:
         if self.handles:
             raise FixtureError("Fixture retained an owned descriptor after teardown.")
 
+    def close_remaining(self, errors, roles):
+        for role in roles:
+            if role not in self.handles:
+                continue
+            fd, identity = self.handles[role]
+            if identity is not None:
+                _collect(errors, self.close_fd, role, fd)
+            if role in self.handles:
+                # The checked close could not begin. Never touch a number
+                # whose sampled identity has changed.
+                try:
+                    if identity is not None and _identity(fd) != identity:
+                        raise FixtureError("Unwound descriptor identity drifted.")
+                    del self.handles[role]
+                    _CLOSE(fd)
+                except BaseException as error:
+                    errors.append(error)
+
 
 class Child(Rig):
     def __init__(self, edge, channel):
@@ -351,7 +556,7 @@ class Child(Rig):
             self.log("endpoint.adopt.exit", "C", self.slot, error=_error(error))
             if cause == "missingCloexec" and "C" not in self.handles:
                 self.reply("exit", "refused")
-                self.request("exit")
+                self.exit_barrier()
                 return
             raise
         if self.writer is None or self.writer._fd != self.slot:
@@ -363,6 +568,9 @@ class Child(Rig):
         self.edge_cells(adopted="yes", writerOrigin="A")
         _, cause, shape, _ = self.pause("send", "ok")
         self.send(cause, shape)
+        self.exit_barrier()
+
+    def exit_barrier(self):
         self.request("exit")
         self.log("fixture.child.exitAck", "A", returned=0)
         self.reply("exiting", None)
@@ -402,7 +610,11 @@ class Child(Rig):
             if sampled != data:
                 self.log("fixture.writeLimit", "C", fd, requested=len(sampled),
                          digest=sha256(sampled).hexdigest())
-            written = _WRITE(fd, sampled)
+            try:
+                written = _WRITE(fd, sampled)
+            except OSError as error:
+                self.log("endpoint.write.exit", "C", fd, error=_error(error))
+                raise
             self.log("endpoint.write.exit", "C", fd, returned=written,
                      digest=sha256(sampled[:written]).hexdigest())
             if cause == "overflow" and written == len(frame):
@@ -448,12 +660,14 @@ class Child(Rig):
 
     def cleanup(self):
         self.closing = True
+        errors = []
         if self.writer is not None:
             with self.intercept(file_ops={"close": lambda fd: self.close_fd("C", fd)}):
-                self.writer.close()
-        elif "C" in self.handles:
-            self.close_fd("C", self.slot)
-        self.audit_handles()
+                _collect(errors, self.writer.close)
+        self.close_remaining(errors, ("C",))
+        _collect(errors, self.audit_handles)
+        if errors:
+            raise BaseExceptionGroup("Child teardown failed.", errors)
 
 
 class Parent(Rig):
@@ -467,7 +681,11 @@ class Parent(Rig):
         self.refused = False
         self.sentinel = None
         self.stray = None
-        self.exit_ack = False
+        self.child_released = False
+        self.child_eof = False
+        self.child_eof_attempted = False
+        self.rejected_child_replies = []
+        self.unregistered = []
 
     def _role(self, fd):
         for role, (number, _) in self.handles.items():
@@ -482,6 +700,7 @@ class Parent(Rig):
         sentinel_identity = None
         if cause == "occupied":
             self.sentinel = _PIPE()
+            os.set_blocking(self.sentinel[0], False)
             if _slot_flags(self.slot) is not None:
                 raise FixtureError("Fixture slot occupied before collision stimulus.")
             collision = _FCNTL(self.sentinel[0], fcntl.F_DUPFD_CLOEXEC, self.slot)
@@ -489,7 +708,8 @@ class Parent(Rig):
                 _CLOSE(collision)
                 raise FixtureError("Fixture could not acquire its collision sentinel.")
             self.sentinel += (collision,)
-            _WRITE(self.sentinel[1], b"s")
+            if _WRITE(self.sentinel[1], b"s") != 1:
+                raise FixtureError("Collision sentinel write did not complete.")
             sentinel_identity = _identity(collision)
             self.log("fixture.collision", "sentinel", collision, digest=sentinel_identity)
 
@@ -516,7 +736,9 @@ class Parent(Rig):
                     raise FixtureError("Configure did not verify R then W.")
                 self.pause("lift", "ok")
                 lifted = _FCNTL(fd, command, *args)
+                self.unregistered.append(lifted)
                 self.log("endpoint.lift", "W", fd, requested=args[0], returned=lifted)
+                self.unregistered.remove(lifted)
                 self.stat_handle("T", lifted, acquire=True)
                 return lifted
             role = self._role(fd)
@@ -538,9 +760,11 @@ class Parent(Rig):
                 raise FixtureError("Allocation started without an observed free setup probe.")
             self.pause("allocate", "absent")
             r, w = _PIPE()
+            self.unregistered.extend((r, w))
             allocated = True
             for role, fd in (("R", r), ("W", w)):
                 self.log("endpoint.allocate", role, fd, returned=fd)
+                self.unregistered.remove(fd)
                 self.stat_handle(role, fd, acquire=True)
             return r, w
 
@@ -606,30 +830,52 @@ class Parent(Rig):
         self.child = _spawn("child", self.edge, self.channel.deadline, passed)
         self.log("fixture.spawn", "A", returned=self.child.pid)
         self.child_channel = _channel(self.child, self.channel.deadline)
-        step, result, proof = self.relay()
-        if step != "adopt" or result is not None or proof != identity:
-            raise FixtureError("Child did not inherit the actual transfer handle.")
+        self.relay((("adopt", None),), proof=identity)
         self.edge_cells(spawnCount="1", spawnPass="sole")
         self.reply("dropT", None)
 
-    def relay(self):
-        reply = self.child_channel.receive()
-        if type(reply) is not list or not reply:
-            raise FixtureError("Invalid child barrier reply.")
-        if reply[0] == "failed" and len(reply) == 4:
-            _, primary, cleanup, events = reply
+    def relay(self, expected, *, proof=None, final=False):
+        try:
+            reply = self.child_channel.receive()
+        except BaseException:
+            self._retain_child_reply()
+            raise
+        try:
+            if type(reply) is list and reply[:1] == ["failed"]:
+                self.child_released = True
+                errors = [_failed_reply(reply, child=True)]
+                _collect(errors, validate_events, reply[3], emitter="child")
+                if len(errors) == 1:
+                    _collect(errors, self._relay_events, reply[3])
+                _collect(errors, validate_claims, reply[4], emitter="child")
+                if len(errors) == 1:
+                    raise errors[0]
+                raise BaseExceptionGroup("Child failure and invalid evidence.", errors)
+            next_op, result, cells, events = _cut(reply, expected, emitter="child", proof=proof)
+            if final:
+                _cleanup_claims(cells, events)
+            if next_op == "exiting" and (cells or events != [
+                    ["child", _TOKENS["A"], "fixture.child.exitAck", "A", None, None, 0, None, None]]):
+                raise FixtureError("Invalid child exit acknowledgement effects.")
+            if (any((handle, name) in self.cells for handle, name, _ in cells)
+                    or len(cells) + len(self.cells) > 197):
+                raise FixtureError("Parent and child fixture claims overlap or exceed their bound.")
             self._relay_events(events)
-            raise FixtureError(f"Child endpoint fault ({primary}); child cleanup fault ({cleanup}).")
-        if len(reply) != 6 or reply[0] != "cut":
-            raise FixtureError("Invalid child barrier reply.")
-        _, next_op, result, cells, events, proof = reply
+        except BaseException:
+            # The supervisor's failure reply keeps the rejected child record
+            # even if none of its fields can become ledger events.
+            self._retain_child_reply()
+            raise
         for handle, name, value in cells:
             self.cells[(handle, name)] = value
-        self._relay_events(events)
-        return next_op, result, proof
+        return next_op, result
+
+    def _retain_child_reply(self):
+        if self.child_channel.received:
+            self.rejected_child_replies.append(bytes(self.child_channel.received))
 
     def _relay_events(self, events):
-        if type(events) is not list or len(events) + len(self.events) > 256:
+        if len(events) + len(self.events) > 256:
             raise FixtureError("Parent and child exceeded the event bound.")
         self.events.extend(events)
 
@@ -665,25 +911,26 @@ class Parent(Rig):
             self.exit_child(command)
             return
         self.child_channel.send(command)
-        step, result, _ = self.relay()
+        step, result = self.relay(_after(command))
         self.reply(step, result)
 
     def _release_child(self, command):
+        self.child_released = True
         self.child_channel.send(command)
-        step, result, _ = self.relay()
-        if step != "exiting" or result is not None:
-            raise FixtureError("Missing child exit barrier acknowledgement.")
-        self.exit_ack = True
+        self.relay((("exiting", None),))
         self._child_finished()
 
     def _child_finished(self):
-        step, result, proof = self.relay()
-        if step is not None or result is not None or proof is not None:
-            raise FixtureError("Missing child cleanup acknowledgement.")
+        self.relay(((None, None),), final=True)
+        self._child_stream_end()
+
+    def _child_stream_end(self):
+        self.child_eof_attempted = True
         fd = self.child_channel.read
         _io_deadline(self.child_channel.deadline, fd)
         if _READ(fd, 1):
             raise FixtureError("Surplus child control data.")
+        self.child_eof = True
         self.log("fixture.child.controlEOF", "A")
 
     def exit_child(self, command):
@@ -731,6 +978,8 @@ class Parent(Rig):
                     if sample.si_code == os.CLD_EXITED:
                         status = "zero" if sample.si_status == 0 else "nonzero"
                     self.edge_cells(kernelStatus=status)
+                else:
+                    raise FixtureError("Missing waitid sample after observed exit.")
         self.reply("wait", "ok" if exited else None)
 
     def wait(self):
@@ -763,7 +1012,8 @@ class Parent(Rig):
         self.log("fixture.wait.enter", "B", requested=int(left * 1000000000))
         code = self.other.wait(timeout=left)
         self.log("fixture.wait.exit", "B", returned=code)
-        if code != 0 or self.other is self.child:
+        if (type(code) is not int or code != self.other.returncode or code != 0
+                or self.other is self.child or self.other.pid == self.child.pid):
             raise FixtureError("Invalid wrong-object stimulus.")
         return self.other
 
@@ -827,12 +1077,15 @@ class Parent(Rig):
         fault = cause != _NONE
 
         def read(fd, count):
-            nonlocal reads, eof_seen, gate, progress
-            if fd != reader or not 0 < count <= self.cap + 1 - len(data) or eof_seen:
+            nonlocal reads, eof_seen, gate
+            if fd != reader or count != self.cap + 1 - len(data) or count <= 0 or eof_seen:
                 raise FixtureError("Endpoint read outside its bounded positive request.")
             if reads and not fault:
                 command = self.pause(gate, "ok")
-                progress = command[3]
+                expected = (["read", _NONE, shape, "complete"] if gate == "read"
+                            else ["eof", _NONE, _NONE, _NONE])
+                if command != expected:
+                    raise FixtureError("Unexpected command for the paused read.")
             effective = min(count, 17) if reads == 0 and progress == "partial" else count
             self.log("endpoint.read.enter", "R", fd, requested=count)
             if effective != count:
@@ -861,6 +1114,9 @@ class Parent(Rig):
                         raise FixtureError("Read prefix did not identify a unique fixture vector.")
                     actual_shape, = candidates
                     actual_progress = "complete" if data == self.frame else "partial"
+                    wanted = progress if reads == 1 else "complete"
+                    if actual_shape != shape or actual_progress != wanted:
+                        raise FixtureError("Measured read did not reach the requested barrier.")
                     self.edge_cells(readShape=actual_shape, readProgress=actual_progress, receiveSource="A")
                     gate = "eof" if actual_progress == "complete" else "read"
             return chunk
@@ -896,7 +1152,9 @@ class Parent(Rig):
         self.log("endpoint.receive.enter", "A", fd=reader, returned=child.pid)
         if cause == "closeFault":
             self.sentinel = _PIPE()
-            _WRITE(self.sentinel[1], b"s")
+            os.set_blocking(self.sentinel[0], False)
+            if _WRITE(self.sentinel[1], b"s") != 1:
+                raise FixtureError("Close fault sentinel write did not complete.")
             self.close_fault = "R"
         try:
             with self._no_wait(child):
@@ -904,7 +1162,13 @@ class Parent(Rig):
                     wire = self.pipe.receive(child, **self.options(cause))
         except (OSError, RuntimeError, ValueError) as error:
             self.log("endpoint.receive.exit", "A", fd=reader, error=_error(error))
-            if not fault or isinstance(error, FixtureError) or "R" in self.handles:
+            expected = {
+                "overflow": "ValueError", "malformed": "ReturnRefused", "otherKind": "ReturnRefused",
+                "wouldBlock": f"BlockingIOError:{errno.EAGAIN}", "cancel": "RuntimeError",
+                "expired": "TimeoutError:None", "closeFault": f"InterruptedError:{errno.EINTR}",
+            }.get(cause)
+            if (not fault or isinstance(error, FixtureError) or _error(error) != expected
+                    or "R" in self.handles):
                 raise
             self.reply("duplicate", "refused")
         else:
@@ -961,73 +1225,112 @@ class Parent(Rig):
     def _reap(self, child, token):
         if child is None:
             return
-        try:
-            if child.returncode is None:
-                if child is self.child and not self.exit_ack:
-                    self.child_channel.deadline = time.monotonic() + _TEARDOWN / 2
+        errors = []
+        if child is self.child and self.child_channel is not None and not self.child_eof:
+            self.child_channel.deadline = time.monotonic() + _TEARDOWN / 2
+            if not self.child_released:
+                self.child_released = True
+                try:
                     self.child_channel.send(["close"])
                     self._child_finished()
+                except BaseException as error:
+                    errors.append(error)
+            if not self.child_eof_attempted:
+                _collect(errors, self._child_stream_end)
+        elif child is self.child and self.child_channel is None:
+            _collect(errors, child.stdin.close)
+        if child.returncode is None:
+            def wait():
                 code = child.wait(timeout=_TEARDOWN)
                 self.log("teardown.wait", token, returned=code)
-                if code != 0:
+                if type(code) is not int or code != child.returncode or code != 0:
                     raise FixtureError("Child failed cleanup.")
-        finally:
-            try:
-                if child.returncode is None:
-                    child.kill()
+
+            _collect(errors, wait)
+            if child.returncode is None:
+                def kill():
+                    os.kill(child.pid, signal.SIGKILL)
                     self.log("teardown.kill", token)
-                    self.log("teardown.wait", token, returned=child.wait(timeout=_TEARDOWN))
-            finally:
-                try:
-                    child.stdin.close()
-                finally:
-                    child.stdout.close()
+
+                _collect(errors, kill)
+                _collect(errors, wait)
+        if child is self.other:
+            def other_eof():
+                fd = child.stdout.fileno()
+                _io_deadline(time.monotonic() + _TEARDOWN / 2, fd)
+                if _READ(fd, 1):
+                    raise FixtureError("Surplus wrong-object control data.")
+
+            _collect(errors, other_eof)
+        elif not self.child_eof:
+            errors.append(FixtureError("Child control EOF was not checked."))
+        if not child.stdin.closed:
+            _collect(errors, child.stdin.close)
+        _collect(errors, child.stdout.close)
+        if errors:
+            raise BaseExceptionGroup("Fixture child teardown failed.", errors)
 
     def _payload_after_refusal(self):
         if not self.refused:
             return
         reader = self.handles["R"][0]
         samples = bytearray()
+        eof = False
         while len(samples) <= self.cap:
             count = self.cap + 1 - len(samples)
-            data = _READ(reader, count)
+            try:
+                data = _READ(reader, count)
+            except OSError as error:
+                self.log("teardown.payloadRead", "R", reader, requested=count, error=_error(error))
+                raise
             self.log("teardown.payloadRead", "R", reader, requested=count, returned=len(data),
                      digest=sha256(data).hexdigest())
             if not data:
+                eof = True
                 break
             samples.extend(data)
-        if self.frame is None or samples != self.frame:
+        if not eof or self.frame is None or samples != self.frame:
             raise FixtureError("Refused call consumed or corrupted the fixture payload.")
 
     def _close_sentinel(self):
         if self.sentinel is None:
             return
-        with ExitStack() as stack:
-            for fd in self.sentinel:
-                if fd is not None:
-                    stack.callback(_CLOSE, fd)
-            if self.replacement is not None:
-                stack.callback(_CLOSE, self.replacement)
-                if (_identity(self.replacement) != _identity(self.sentinel[0])
+        errors = []
+        if self.replacement is not None:
+            def check():
+                identity = _identity(self.replacement)
+                if (self.replacement != self.replaced_fd
+                        or identity != _identity(self.sentinel[0])
                         or _READ(self.replacement, 1) != b"s"):
                     raise FixtureError("Reused descriptor sentinel was damaged.")
                 self.log("teardown.sentinelIntact", "sentinel", self.replacement,
-                         digest=_identity(self.replacement))
+                         digest=identity)
+
+            _collect(errors, check)
+            _collect(errors, _CLOSE, self.replacement)
+        for fd in reversed(self.sentinel):
+            _collect(errors, _CLOSE, fd)
+        if errors:
+            raise BaseExceptionGroup("Fixture sentinel teardown failed.", errors)
 
     def cleanup(self):
         self.closing = True
-        with ExitStack() as stack:
-            stack.callback(self.audit_handles)
-            stack.callback(self._close_sentinel)
-            if self.stray is not None:
-                stack.callback(_CLOSE, self.stray)
-            if self.pipe is not None:
-                with self.intercept(file_ops={"close": self._close}):
-                    stack.callback(self.pipe.close)
-                    stack.callback(self._payload_after_refusal)
-                    stack.callback(self._reap, self.other, "B")
-                    stack.callback(self._reap, self.child, "A")
-                    stack.close()
+        errors = []
+        _collect(errors, self._reap, self.child, "A")
+        _collect(errors, self._reap, self.other, "B")
+        _collect(errors, self._payload_after_refusal)
+        if self.pipe is not None:
+            with self.intercept(file_ops={"close": self._close}):
+                _collect(errors, self.pipe.close)
+        self.close_remaining(errors, ("W", "T", "R"))
+        for fd in reversed(self.unregistered):
+            _collect(errors, _CLOSE, fd)
+        if self.stray is not None:
+            _collect(errors, _CLOSE, self.stray)
+        _collect(errors, self._close_sentinel)
+        _collect(errors, self.audit_handles)
+        if errors:
+            raise BaseExceptionGroup("Parent teardown failed.", errors)
 
 
 def _main():
@@ -1042,21 +1345,26 @@ def _main():
         return 0
     channel = Channel(0, 1, deadline)
     rig = Parent(edge, channel) if mode == "parent" else Child(edge, channel)
-    primary = None
-    cleanup_error = None
+    primary = []
+    cleanup_errors = []
     try:
         rig.run()
     except _Stop:
         pass
     except BaseException as error:
-        primary = _error(error)
+        primary = _failures(error)
     try:
         rig.cleanup()
     except BaseException as error:
-        cleanup_error = _error(error)
+        cleanup_errors = _failures(error)
     channel.deadline = time.monotonic() + _TEARDOWN
-    if primary or cleanup_error:
-        channel.send(["failed", primary, cleanup_error, rig.events])
+    if primary or cleanup_errors:
+        rejected = rig.rejected_child_replies if mode == "parent" else []
+        channel.send(["failed", primary, cleanup_errors, rig.events, rig.claims(), len(rejected)])
+        # A rejected child payload may already occupy an entire frame.
+        # Keep it opaque and bounded independently of the failure record.
+        for payload in rejected:
+            channel.send_bytes(payload)
         return 1
     rig.reply(None, None)
     return 0
@@ -1074,75 +1382,165 @@ class Worker:
         self.child = _spawn("parent", edge, self.deadline)
         self.closed = False
         self.failed = None
+        self.remote_failed = False
+        self.rejected = []
+        self.close_events = []
+        self.termination_events = []
+        self.killed = False
         self.final_status = None
+        self.next_op = "setupProbe"
+        self.read_paused = False
+        self.shape = _NONE
+        self.faulted = False
+        self.write_failed = False
         try:
             self.channel = _channel(self.child, self.deadline)
-        except BaseException:
-            self._terminate()
+        except BaseException as primary:
+            errors = []
+            _collect(errors, self._terminate)
+            self._close_streams(errors)
+            if errors:
+                raise BaseExceptionGroup("Supervisor startup and cleanup failed.", [primary, *errors]) from None
             raise
 
-    def _receive(self):
-        reply = self.channel.receive()
-        if type(reply) is not list or not reply:
-            raise FixtureError("Missing supervisor reply.")
-        if reply[0] == "failed":
-            _, primary, cleanup, events = reply
-            self.failed = events
-            raise FixtureError(f"Endpoint fault ({primary}); cleanup fault ({cleanup}).")
-        if reply[0] != "cut" or len(reply) != 6 or reply[5] is not None:
-            raise FixtureError("Invalid supervisor cut.")
-        return reply[1:5]
+    def _receive(self, expected, *, final=False):
+        try:
+            reply = self.channel.receive()
+        except BaseException:
+            self.rejected.append(bytes(self.channel.received))
+            raise
+        record_index = len(self.rejected)
+        self.rejected.append(reply)
+        try:
+            if type(reply) is list and reply[:1] == ["failed"]:
+                errors = [_failed_reply(reply)]
+                self.remote_failed = True
+                self.failed = reply[3]
+                if final:
+                    self.close_events = self.failed
+                _collect(errors, validate_events, reply[3])
+                _collect(errors, validate_claims, reply[4])
+                for _ in range(reply[5]):
+                    try:
+                        self.rejected.append(self.channel.receive_bytes())
+                    except BaseException as error:
+                        self.rejected.append(bytes(self.channel.received))
+                        errors.append(error)
+                        break
+                if len(errors) == 1:
+                    raise errors[0]
+                raise BaseExceptionGroup("Supervisor failure and invalid evidence.", errors)
+            step, result, claims, events = _cut(reply, expected)
+            if final:
+                self.close_events = events
+                _cleanup_claims(claims, events)
+            del self.rejected[record_index]
+            return step, result, claims, events
+        except BaseException:
+            if final and type(reply) is list and len(reply) == 6 and reply[0] in ("cut", "failed"):
+                self.close_events = reply[4 if reply[0] == "cut" else 3]
+            raise
 
     def exchange(self, command):
-        if self.closed or self.failed is not None:
+        if self.closed or self.faulted:
             raise FixtureError("Fixture supervisor is spent.")
-        self.channel.send(command)
-        return self._receive()
+        try:
+            if (type(command) is not list or len(command) != 4
+                    or any(type(atom) is not str for atom in command)):
+                raise FixtureError("Invalid fixture command.")
+            op, cause, shape, progress = command
+            live_challenge = (self.next_op == "exit"
+                              and command == ["read", "live", self.shape, "complete"])
+            if ((op != self.next_op and not live_challenge)
+                    or (self.read_paused and command != ["read", _NONE, self.shape, "complete"])):
+                raise FixtureError("Unexpected command for supervisor barrier.")
+            expected = _after(command)
+            try:
+                self.channel.send(command)
+            except BaseException:
+                self.write_failed = True
+                raise
+            cut = self._receive(expected)
+            step, result, claims, _ = cut
+            if op == "read" and cause == _NONE:
+                if result != "ok" or [_NONE, "readProgress", progress] not in claims:
+                    self.rejected.append(cut)
+                    raise FixtureError("Supervisor read did not report its measured progress.")
+            self.read_paused = op == "read" and [_NONE, "readProgress", "partial"] in claims
+            self.next_op = step
+            if op == "send":
+                self.shape = shape
+            return cut
+        except BaseException:
+            self.faulted = True
+            raise
 
     def _terminate(self):
+        errors = []
         try:
-            if self.child.returncode is None:
-                try:
-                    os.killpg(self.child.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                self.final_status = self.child.wait(timeout=_TEARDOWN)
-        finally:
-            try:
-                self.child.stdin.close()
-            finally:
-                self.child.stdout.close()
+            os.killpg(self.child.pid, signal.SIGKILL)
+            self.killed = True
+            self.termination_events.append(["parent", 0, "teardown.kill", "control",
+                                            None, None, None, None, None])
+        except ProcessLookupError:
+            pass
+        except BaseException as error:
+            errors.append(error)
+        if self.child.returncode is None:
+            _collect(errors, self._wait, _TEARDOWN)
+        if errors:
+            raise BaseExceptionGroup("Emergency supervisor teardown failed.", errors)
+
+    def _wait(self, timeout):
+        code = self.child.wait(timeout=timeout)
+        if type(code) is int:
+            self.final_status = code
+            self.termination_events.append(["parent", 0, "teardown.supervisor.wait", "control",
+                                            None, None, code, None, None])
+        if type(code) is not int or code != self.child.returncode:
+            raise FixtureError("Invalid actual supervisor wait result.")
+
+    def _eof(self):
+        _io_deadline(self.channel.deadline, self.channel.read)
+        if _READ(self.channel.read, 1):
+            raise FixtureError("Surplus supervisor control data.")
+
+    def _close_streams(self, errors):
+        _collect(errors, self.child.stdin.close)
+        _collect(errors, self.child.stdout.close)
 
     def close(self):
         if self.closed:
             return []
         self.closed = True
-        remote_error = None
-        try:
-            self.channel.deadline = time.monotonic() + 2 * _TEARDOWN
-            if self.failed is None:
-                self.channel.send(["close"])
+        errors = []
+        self.channel.deadline = time.monotonic() + 2 * _TEARDOWN
+        if not self.remote_failed:
+            if not self.write_failed:
                 try:
-                    next_op, result, _, events = self._receive()
-                    if next_op is not None or result is not None:
-                        raise FixtureError("Supervisor closed with an outstanding operation.")
-                except FixtureError as error:
-                    if self.failed is None:
-                        raise
-                    events = self.failed
-                    remote_error = error
-            else:
-                events = self.failed
-            remaining = self.channel.deadline - time.monotonic()
-            code = self.child.wait(timeout=max(0, remaining))
-            self.final_status = code
-            if code != (0 if self.failed is None else 1):
-                raise FixtureError("Supervisor exited with an unexpected status.")
-            _io_deadline(self.channel.deadline, self.channel.read)
-            if _READ(self.channel.read, 1):
-                raise FixtureError("Surplus supervisor control data.")
-            if remote_error is not None:
-                raise remote_error
-            return events
-        finally:
-            self._terminate()
+                    self.channel.send(["close"])
+                except BaseException as error:
+                    self.write_failed = True
+                    errors.append(error)
+            if self.write_failed:
+                _collect(errors, self.child.stdin.close)
+            try:
+                self._receive(((None, None),), final=True)
+            except BaseException as error:
+                errors.append(error)
+        else:
+            self.close_events = self.failed
+        # Closing stdin wakes a supervisor that did not receive the close.
+        if not self.child.stdin.closed:
+            _collect(errors, self.child.stdin.close)
+        remaining = self.channel.deadline - time.monotonic()
+        _collect(errors, self._wait, max(0, remaining))
+        expected_status = 1 if self.remote_failed else 0
+        if self.final_status != expected_status:
+            errors.append(FixtureError("Supervisor exited with an unexpected status."))
+            _collect(errors, self._terminate)
+        _collect(errors, self._eof)
+        _collect(errors, self.child.stdout.close)
+        if errors:
+            raise BaseExceptionGroup("Fixture supervisor teardown failed.", errors)
+        return self.close_events

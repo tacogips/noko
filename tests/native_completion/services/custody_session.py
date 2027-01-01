@@ -1,8 +1,9 @@
 """Expose only captured partial observations from isolated return endpoints."""
 
+from dataclasses import dataclass
 from itertools import count
 
-from custody_fixture import FixtureError, Worker
+from custody_fixture import Worker, validate_claims, validate_events
 from custody_types import Event, Observation, Partial, Snapshot, Stimulus
 
 
@@ -18,30 +19,42 @@ class IncompleteObservation(RuntimeError):
     """This cut has no complete observation."""
 
 
+@dataclass(frozen=True, slots=True)
+class Audit:
+    identity: int
+    delivery: tuple[Event, ...]
+    export: tuple[Event, ...]
+    cleanup: tuple[Event, ...]
+
+
 class _Edge:
-    __slots__ = ("worker", "next_op", "shape", "blocked")
+    __slots__ = ("worker", "next_op", "shape", "read_paused", "blocked")
 
     def __init__(self):
         self.worker = None
         self.next_op = "setupProbe"
         self.shape = _N
+        self.read_paused = False
         self.blocked = False
 
 
 class Session:
     """Unique owner of this trace's private workers and ordered event ledger."""
 
-    __slots__ = ("_edges", "_closed", "_faulted", "_identity", "_serial", "_ledger", "_cleanup_events",
-                 "_snapshot")
+    __slots__ = ("_edges", "_closing", "_closed", "_faulted", "_identity", "_serial", "_ledger",
+                 "_cleanup_events", "_snapshot", "_failures", "_rejected")
 
     def __init__(self):
         self._edges = {edge: _Edge() for edge in _LANES}
+        self._closing = False
         self._closed = False
         self._faulted = False
         self._identity = next(_SESSION_IDS)
         self._serial = 0
         self._ledger = {edge: [] for edge in _LANES}
         self._cleanup_events = ()
+        self._failures = []
+        self._rejected = []
         self._snapshot = Snapshot(Partial((), None, "Initialization is unobserved."), ())
 
     def __reduce_ex__(self, protocol):
@@ -64,7 +77,7 @@ class Session:
 def _require_open(session):
     if type(session) is not Session:
         raise TypeError("A custody session is required.")
-    if session._closed:
+    if session._closing or session._closed:
         raise RuntimeError("Custody session is closed.")
 
 
@@ -89,9 +102,9 @@ def _request(lane, stimulus):
         if (lane.next_op == "exit" and _matches(stimulus, parent, site="exit", handle="R",
                                                source="A", shape=lane.shape, progress="complete")):
             return ["read", "live", lane.shape, "complete"]
-        if (lane.next_op == "read" and _matches(stimulus, parent, cause="wrongObject",
-                                               handle="R", source="B", shape=lane.shape,
-                                               progress="complete")):
+        if (lane.next_op == "read" and not lane.read_paused
+                and _matches(stimulus, parent, cause="wrongObject", handle="R", source="B",
+                             shape=lane.shape, progress="complete")):
             return ["read", "wrongObject", lane.shape, "complete"]
     if op != lane.next_op:
         return None
@@ -130,6 +143,7 @@ def _request(lane, stimulus):
         case "read":
             shape, progress = stimulus.shape, stimulus.progress
             if (shape != lane.shape or shape not in _SHAPES
+                    or (lane.read_paused and progress != "complete")
                     or (progress != "complete" and (shape, progress) != ("maximum", "partial"))
                     or not _matches(stimulus, parent, handle="R", source="A",
                                     shape=shape, progress=progress)):
@@ -171,16 +185,10 @@ def _outer_is_parked(stimulus):
 
 
 def _events(session, edge, rows):
-    if type(rows) is not list or len(rows) > 256:
-        raise FixtureError("Invalid fixture event batch.")
+    validate_events(rows)
     batch = []
     for row in rows:
-        if type(row) is not list or len(row) != 9:
-            raise FixtureError("Invalid fixture event record.")
         owner, generation, op, handle, fd, requested, returned, error, digest = row
-        if (owner not in ("parent", "child") or type(generation) is not int or not 0 <= generation <= 8 or
-                (digest is not None and (type(digest) is not str or len(digest) != 64))):
-            raise FixtureError("Invalid fixture event origin or digest.")
         serial = session._serial + len(batch) + 1
         # Local acquisition slots remain comparable within an edge without
         # allowing another session's events to attest to these handles.
@@ -225,17 +233,22 @@ def advance(session: Session, stimulus: Stimulus) -> None:
         if lane.worker is None:
             lane.worker = Worker(edge)
         next_op, result, claims, events = lane.worker.exchange(command)
-        if type(claims) is not list or len(claims) > 197:
-            raise FixtureError("Invalid fixture claim batch.")
-        prefix = _LANES[edge][0]
-        store = tuple(sorted(((prefix, handle, field), (value, _N, _N))
-                             for handle, field, value in claims))
-        session._snapshot = Snapshot(Partial(store, result, _LOCAL), _events(session, edge, events))
+        try:
+            validate_claims(claims)
+            prefix = _LANES[edge][0]
+            store = tuple(((prefix, handle, field), (value, _N, _N))
+                          for handle, field, value in claims)
+            session._snapshot = Snapshot(Partial(store, result, _LOCAL), _events(session, edge, events))
+        except BaseException:
+            session._rejected.append((edge, (next_op, result, claims, events)))
+            raise
         lane.next_op = next_op
+        lane.read_paused = stimulus.op == "read" and [_N, "readProgress", "partial"] in claims
         if stimulus.op == "send":
             lane.shape = stimulus.shape
-    except BaseException:
+    except BaseException as error:
         session._faulted = True
+        session._failures.append(error)
         raise
 
 
@@ -256,27 +269,43 @@ def observe(session: Session) -> Observation:
 def close(session: Session) -> None:
     if type(session) is not Session:
         raise TypeError("A custody session is required.")
-    if session._closed:
+    if session._closing or session._closed:
         return
-    session._closed = True
+    session._closing = True
     errors = []
     cleanup = []
+
+    def add_events(edge, rows):
+        try:
+            cleanup.extend(_events(session, edge, rows))
+        except BaseException as error:
+            session._rejected.append((edge, rows))
+            errors.append(error)
+
     for edge, lane in session._edges.items():
-        if lane.worker is not None:
-            try:
-                cleanup.extend(_events(session, edge, lane.worker.close()))
-            except BaseException as error:
-                errors.append(error)
-                if lane.worker.failed is not None:
-                    try:
-                        cleanup.extend(_events(session, edge, lane.worker.failed))
-                    except BaseException as evidence_error:
-                        errors.append(evidence_error)
-            if lane.worker.final_status is not None:
-                cleanup.extend(_events(session, edge, [
-                    ["parent", 0, "teardown.supervisor.wait", "control", None, None,
-                     lane.worker.final_status, None, None],
-                ]))
+        worker = lane.worker
+        if worker is None:
+            continue
+        try:
+            rows = worker.close()
+        except BaseException as error:
+            errors.append(error)
+            rows = worker.close_events
+        add_events(edge, rows)
+        add_events(edge, worker.termination_events)
     session._cleanup_events = tuple(cleanup)
+    session._closed = True
+    session._closing = False
     if errors:
+        session._faulted = True
+        session._failures.extend(errors)
         raise BaseExceptionGroup("Custody fixture cleanup failed.", errors)
+
+
+def audit(session: Session) -> Audit:
+    if type(session) is not Session:
+        raise TypeError("A custody session is required.")
+    if not session._closed:
+        raise RuntimeError("Custody session is still open.")
+    return Audit(session._identity, tuple(session._ledger[1]), tuple(session._ledger[2]),
+                 session._cleanup_events)
