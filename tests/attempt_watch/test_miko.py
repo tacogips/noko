@@ -84,14 +84,16 @@ class MikoSelectionTests(unittest.TestCase):
             expected += [
                 ('lean', [raven, 'lean', 'prove', codex / 'proofs' / 'Codex.lean']),
                 ('quint-types', [raven, 'quint', 'check', codex / 'driver.qnt']),
-                ('fixture', ['odin', 'build', codex / 'tests' / 'fixture', mode, '-vet',
-                             f'-out:{fixture}']),
-                ('native', ['odin', 'test', codex, mode, '-vet', '-define:ODIN_TEST_THREADS=1',
-                            '-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true', f'-out:{work / "test-codex"}']),
-                ('consumer-build', ['odin', 'build', codex / 'tests' / 'consumer', mode, '-vet',
-                                    f'-out:{consumer}']),
-                ('consumer', [consumer, fixture, peer]),
             ]
+            expected.append(('fixture', ['odin', 'build', codex / 'tests' / 'fixture', mode,
+                                         '-vet', f'-out:{fixture}']))
+            expected.append(('native', ['odin', 'test', codex, mode, '-vet',
+                                        '-define:ODIN_TEST_THREADS=1',
+                                        '-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true',
+                                        f'-out:{work / "test-codex"}']))
+            expected.append(('consumer-build', ['odin', 'build', codex / 'tests' / 'consumer',
+                                                mode, '-vet', f'-out:{consumer}']))
+            expected.append(('consumer', [consumer, fixture, peer]))
             expected += lane('driver', codex / 'driver.qnt', codex / 'replay',
                              [f'driver_{i:02d}_run' for i in range(driver_count)], stop_driver)
             expected += lane('steer', codex / 'steer.qnt', codex / 'replay' / 'steer',
