@@ -178,7 +178,8 @@ parse_durable_prefix :: proc(t: ^testing.T) {
 	confirm :: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 	for verb in ([2]string{"run", "resume"}) {
 		catalog_run := verb == "run"
-		argv := [13]string{"--store", "/private/r", "--run-id", "1"}
+		argv: [13]string
+		argv[0], argv[1], argv[2], argv[3] = "--store", "/private/r", "--run-id", "1"
 		prefix_len := 4
 		if catalog_run {
 			argv[4], argv[5] = "--catalog-snapshot", "00000000000000000000000000000001/mail/1"
