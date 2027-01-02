@@ -575,6 +575,23 @@ def bootstrap_identity(bootstrap):
                 odin=odin[1:])
 
 
+def durable_index(snapshot, path):
+    require(isinstance(snapshot, dict) and set(snapshot) == {"file", "identity", "manifest"},
+            "invalid portable origin journal")
+    file = snapshot["file"]
+    identity = snapshot["identity"]
+    require(isinstance(file, dict) and set(file) == {"path", "length", "sha256"}
+            and file["path"] == str(path) and type(file["length"]) is int and file["length"] > 0
+            and isinstance(file["sha256"], str) and re.fullmatch("[0-9a-f]{64}", file["sha256"])
+            and isinstance(identity, list) and len(identity) == 6
+            and all(type(value) is int for value in identity)
+            and identity[3] == file["length"] and (identity[5] & ~0o7777) == stat.S_IFREG,
+            "invalid portable origin journal")
+    # Device, inode and ctime identify the index within an invocation. The
+    # witness keeps comparing the bytes, manifest, size, mtime and mode across runs.
+    return file, snapshot["manifest"], identity[3:]
+
+
 def indexed_witness(path, manifest, row, folder, consumer, index=None):
     desc = private_record(path)
     witness = read_record(desc)
@@ -614,10 +631,11 @@ def indexed_witness(path, manifest, row, folder, consumer, index=None):
     before = read_record(file_record(journal / "before.json"))
     after = read_record(file_record(journal / "after.json"))
     snapshot = after["index"]
+    index_path = folder / (row["key"] + ".json")
+    durable = durable_index(snapshot, index_path)
     require(same(before, dict(inputs=row["inputs"], key=row["key"], prior=None, index=None, history=None))
-            and set(snapshot) == {"file", "identity", "manifest"}
-            and snapshot["file"]["path"] == str(folder / (row["key"] + ".json"))
-            and same(snapshot["manifest"], manifest) and (index is None or same(snapshot, index))
+            and same(snapshot["manifest"], manifest)
+            and (index is None or same(durable, durable_index(index, index_path)))
             and same(after, dict(index=snapshot, history=None, prior=None, attempts=[manifest])),
             "invalid portable origin journal")
     check_forwarded(invocation, row, b"")

@@ -1402,6 +1402,128 @@ class PortableDirectOriginTests(unittest.TestCase):
             self.assertIsNone(formal_origin.revalidate(indexed))
         self.assertEqual(len(self.solves), 1)
 
+    def test_witness_reuses_index_after_mode_is_restored(self):
+        self.statuses = [0]
+        origin = self.invoke(self.a)
+        index = self.evidence_paths(origin)[0]
+        original = index.read_bytes()
+        before = index.stat()
+        index.chmod(0o400)
+        with self.assertRaisesRegex(ValueError, "invalid portable origin journal"):
+            self.invoke(self.b, ["--reuse-only", *self.check])
+        index.chmod(before.st_mode & 0o7777)
+        after = index.stat()
+        self.assertNotEqual(after.st_ctime_ns, before.st_ctime_ns)
+        self.assertEqual((after.st_dev, after.st_ino, after.st_mtime_ns, after.st_mode),
+                         (before.st_dev, before.st_ino, before.st_mtime_ns, before.st_mode))
+        for root in (self.a, self.b):
+            with self.subTest(checkout=root):
+                found = self.invoke(root, ["--reuse-only", *self.check])
+                self.assertEqual(found["mode"], "indexed")
+                self.assertEqual(found["manifest"], origin["manifest"])
+                self.assertIn("portable", found)
+                self.revalidate(root, found)
+        self.assertEqual(index.read_bytes(), original)
+        self.assertEqual(len(self.solves), 1)
+
+    def test_witness_reuses_index_after_simulated_remount(self):
+        self.statuses = [0]
+        origin = self.invoke(self.a)
+        index = self.evidence_paths(origin)[0]
+        original = index.read_bytes()
+        identity = formal.toolhash.identity
+        device, inode, *_ = identity(index.stat())
+
+        def remounted(info):
+            physical = identity(info)
+            if physical[:2] == (device, inode):
+                return (device + 1, inode + 1, *physical[2:])
+            return physical
+
+        with patch.object(formal.toolhash, "identity", side_effect=remounted):
+            for root in (self.a, self.b):
+                with self.subTest(checkout=root):
+                    found = self.invoke(root, ["--reuse-only", *self.check])
+                    self.assertEqual(found["mode"], "indexed")
+                    self.assertEqual(found["manifest"], origin["manifest"])
+                    self.assertIn("portable", found)
+                    self.revalidate(root, found)
+        self.assertEqual(index.read_bytes(), original)
+        self.assertEqual(len(self.solves), 1)
+
+    def test_witness_refuses_changed_index_bytes_mtime_or_manifest(self):
+        self.statuses = [0]
+        origin = self.invoke(self.a)
+        index = self.evidence_paths(origin)[0]
+        original = index.read_bytes()
+        info = index.stat()
+        changed = original.replace(b"\n", b" ", 1)
+        self.assertNotEqual(changed, original)
+        self.assertEqual(len(changed), len(original))
+        index.write_bytes(changed)
+        os.utime(index, ns=(info.st_atime_ns, info.st_mtime_ns))
+        with self.assertRaisesRegex(ValueError, "invalid portable origin journal"):
+            self.invoke(self.b, ["--reuse-only", *self.check])
+        index.write_bytes(original)
+        os.utime(index, ns=(info.st_atime_ns, info.st_mtime_ns - 2_000_000_000))
+        with self.assertRaisesRegex(ValueError, "invalid portable origin journal"):
+            self.invoke(self.b, ["--reuse-only", *self.check])
+        formal_evidence.write(index, {"manifest": dict(origin["manifest"], sha256="0" * 64)}, replace=True)
+        with self.assertRaisesRegex(ValueError, "invalid formal index"):
+            self.invoke(self.b, ["--reuse-only", *self.check])
+        self.assertEqual(len(self.solves), 1)
+
+    def test_witness_refuses_wrong_manifest_or_malformed_origin_index_journal(self):
+        self.statuses = [0]
+        origin = self.invoke(self.a)
+        indexed = self.invoke(self.b, ["--reuse-only", *self.check])
+        journal = Path(origin["invocation"]["stdout"]["path"]).with_name("after.json")
+        original = formal_evidence.read(journal)
+        snapshot = original["index"]
+        descriptor = snapshot["file"]
+        identity = snapshot["identity"]
+        changes = (
+            {"manifest": dict(origin["manifest"], sha256="0" * 64)},
+            {"extra": None},
+            {"file": dict(descriptor, extra=None)},
+            {"file": dict(descriptor, path=str(self.store / "other"))},
+            {"file": dict(descriptor, length=descriptor["length"] + 1)},
+            {"file": dict(descriptor, sha256="0" * 63)},
+            {"identity": identity[1:]},
+            {"identity": [True, *identity[1:]]},
+        )
+        cases = [dict(original, index=dict(snapshot, **change)) for change in changes]
+        cases.append(dict(original, attempts=[origin["manifest"], origin["manifest"]]))
+        for case, altered in enumerate(cases):
+            with self.subTest(case=case):
+                formal_evidence.write(journal, altered, replace=True)
+                with self.assertRaisesRegex(ValueError, "invalid portable origin journal"):
+                    self.invoke(self.b, ["--reuse-only", *self.check])
+                with self.assertRaisesRegex(ValueError, "invalid portable origin journal"):
+                    self.revalidate(self.b, indexed)
+        formal_evidence.write(journal, original, replace=True)
+        self.revalidate(self.b, indexed)
+        self.assertEqual(len(self.solves), 1)
+
+    def test_witness_refuses_same_bytes_index_replacement_within_run(self):
+        self.statuses = [0]
+        origin = self.invoke(self.a)
+        index = self.evidence_paths(origin)[0]
+        original = index.read_bytes()
+        info = index.stat()
+
+        def replace_index():
+            formal_evidence.write(index, formal_evidence.read(index), replace=True)
+            index.chmod(info.st_mode & 0o7777)
+            os.utime(index, ns=(info.st_atime_ns, info.st_mtime_ns))
+            self.assertEqual(index.read_bytes(), original)
+            self.assertNotEqual(index.stat().st_ino, info.st_ino)
+
+        self.after_child = replace_index
+        with self.assertRaisesRegex(ValueError, "current formal index was replaced"):
+            self.invoke(self.b, ["--reuse-only", *self.check])
+        self.assertEqual(len(self.solves), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
