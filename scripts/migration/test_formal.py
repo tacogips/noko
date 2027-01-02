@@ -1061,5 +1061,68 @@ class CallSiteTests(unittest.TestCase):
         self.assertTrue(model.endswith("quint verify specs/counter.qnt --invariant safe"))
 
 
+class OriginDriverTests(unittest.TestCase):
+    pins = {
+        "formal.py": "d079d6929af0cb878fb16436017d59003aa992e69f6d3949cfa83e980bc975cd",
+        "formal_evidence.py": "4c0cb948242ae2e3409add6e5ea904b633ffa84252f92bd0fc50fee8d3aaaed2",
+        "formal_toolhash.py": "34806574147625e533bb623e858cf7f5ab4579271ff21869547b6d08c7fba074",
+        "formal_transcripts.py": "d32a799f3342c0b6299eddc459df8eac2c6d20337c09530ef2c046a81b01c40d",
+    }
+
+    def test_literal_origin_driver_tuple_and_each_changed_driver_refuse_before_wrapper(self):
+        import formal_origin
+
+        self.assertEqual(formal.drivers(), self.pins)
+        self.assertEqual(formal_origin.PINS, self.pins)
+        self.assertEqual(formal.transcripts.CURRENT_DRIVER, self.pins["formal.py"])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            raven = root / "raven"
+            raven.write_text("Raven fixture")
+            (root / "Model.qnt").write_text("module Model {}\n")
+            with contextlib.chdir(root), patch.object(formal, "ROOT", root), \
+                    patch.object(formal, "selected_raven", return_value=(raven, root)), \
+                    patch.dict(os.environ, {"HOME": str(root), "NOKO_FORMAL_CACHE": str(root / "store")},
+                               clear=True), patch.object(formal_origin, "wrapper_call") as wrapper:
+                for name in self.pins:
+                    with self.subTest(driver=name), patch.object(formal, "drivers",
+                                                                  return_value=dict(self.pins, **{name: "0" * 64})):
+                        with self.assertRaisesRegex(ValueError, "unreviewed formal store implementation"):
+                            formal_origin.run(["raven", "quint", "check", "Model.qnt"])
+                wrapper.assert_not_called()
+
+    def test_portable_and_place_sensitive_shapes_cannot_read_single_name_pass(self):
+        bridge = formal.transcripts
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            for shape in (
+                {"argv": ["quint", "check", "Model.qnt"], "cwd": ".", "tools": {"raven": "sources:fixture"}},
+                {"argv": ["lean", "prove", "Proof.lean"], "place": str(root)},
+                {"argv": ["lean", "prove", "Proof.lean"]},
+                {"cwd": "."}, {"tools": {"raven": "sources:fixture"}},
+                {"place": None}, {"home": None}, {"environmentSha256": None}, {"generated": None},
+            ):
+                with self.subTest(shape=shape):
+                    current = dict(version=3, drivers=self.pins, **shape)
+                    old_drivers = {name: value for name, value in self.pins.items() if name != "formal_transcripts.py"}
+                    old_drivers["formal.py"] = bridge.OLD_DRIVER
+                    old = dict(current, drivers=old_drivers)
+                    index = root / (evidence.key(old) + ".json")
+                    evidence.write(index, {"manifest": "fabricated"})
+                    with patch.object(formal, "direct_origin") as lookup:
+                        self.assertIsNone(bridge.previous_pass(root, current, None, False, lookup, None))
+                        lookup.assert_not_called()
+                    index.unlink()
+            local = dict(version=3, drivers=self.pins, argv=["quint", "check", "Model.qnt"])
+            self.assertEqual(bridge.prior_inputs(local), dict(local, drivers=old_drivers))
+            for old_formal, old_bridge in (
+                ("cec84cad4e71b1d42fae3dc265cf670af9e7bb36131783c7455d8d610a3745d0",
+                 "7a727d4e5c63b141c5e14a78eb396b8cb3b7060afd490179d6c8d4d53a7e9f49"),
+                (self.pins["formal.py"], "7a727d4e5c63b141c5e14a78eb396b8cb3b7060afd490179d6c8d4d53a7e9f49"),
+            ):
+                drivers = dict(self.pins, **{"formal.py": old_formal, "formal_transcripts.py": old_bridge})
+                self.assertIsNone(bridge.prior_inputs(dict(local, drivers=drivers)))
+
+
 if __name__ == "__main__":
     unittest.main()

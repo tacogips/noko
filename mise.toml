@@ -310,6 +310,7 @@ run = [
   "python .agents/skills/odin-package-design/scripts/deps.py odin/runstate --require odin/flowcore --forbid odin/flowrun --forbid odin/adapter --forbid odin/httpturns --forbid vendor",
   "python .agents/skills/odin-package-design/scripts/deps.py odin/runstore --require odin/flowcore --forbid odin/flowrun --forbid odin/adapter --forbid odin/httpturns --forbid vendor",
   "python -B scripts/check_vendor_adoption.py",
+  "python -B -m unittest discover -s scripts -p test_check_vendor_adoption.py",
 ]
 
 [tasks."build:noko"]

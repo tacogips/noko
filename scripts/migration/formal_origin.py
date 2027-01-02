@@ -31,13 +31,29 @@ import formal_transcripts as transcripts
 
 
 PINS = {
-    "formal.py": "cec84cad4e71b1d42fae3dc265cf670af9e7bb36131783c7455d8d610a3745d0",
+    "formal.py": "d079d6929af0cb878fb16436017d59003aa992e69f6d3949cfa83e980bc975cd",
     "formal_evidence.py": "4c0cb948242ae2e3409add6e5ea904b633ffa84252f92bd0fc50fee8d3aaaed2",
     "formal_toolhash.py": "34806574147625e533bb623e858cf7f5ab4579271ff21869547b6d08c7fba074",
-    "formal_transcripts.py": "7a727d4e5c63b141c5e14a78eb396b8cb3b7060afd490179d6c8d4d53a7e9f49",
+    "formal_transcripts.py": "d32a799f3342c0b6299eddc459df8eac2c6d20337c09530ef2c046a81b01c40d",
 }
+KILL_DRIVERS = (
+    PINS,
+    dict(PINS, **{
+        "formal_transcripts.py": "7a727d4e5c63b141c5e14a78eb396b8cb3b7060afd490179d6c8d4d53a7e9f49",
+    }),
+    dict(PINS, **{
+        "formal.py": "cec84cad4e71b1d42fae3dc265cf670af9e7bb36131783c7455d8d610a3745d0",
+        "formal_transcripts.py": "7a727d4e5c63b141c5e14a78eb396b8cb3b7060afd490179d6c8d4d53a7e9f49",
+    }),
+    {
+        "formal.py": "2e1d00eb5ab76a5a92fa828e01d04b06a5beb582700bbc664d7e36f19d7ccda7",
+        "formal_evidence.py": PINS["formal_evidence.py"],
+        "formal_toolhash.py": PINS["formal_toolhash.py"],
+    },
+)
 KILLS = (-9, 137)
 TOKEN = re.compile(r"(?:^|\n)formal-origin:[0-9a-f]{32}\Z")
+RECORD_ERRORS = (OSError, TypeError, KeyError, ValueError, IndexError, AttributeError, RecursionError)
 
 
 def require(condition, message):
@@ -217,6 +233,41 @@ def read_record(desc):
     return row
 
 
+def placement(req, inputs):
+    argv = inputs["argv"]
+    tool = inputs["tools"]["raven"]
+    root = formal.ROOT
+    if (inputs["cwd"] != "." or len(argv) != 3 or argv[:2] not in (["lean", "prove"], ["quint", "check"])
+            or req.search is not None or req.options.input or req.target is not None or req.generated
+            or not isinstance(tool, str) or not tool.startswith("sources:") or tool != inputs["executable"]
+            or req.owner != root / "vendor/raven"
+            or "NOKO_FORMAL_RAVEN" in os.environ or "RAVEN_OUTPUT_DIR" in os.environ
+            or req.argv[1:3] != argv[:2] or req.argv[3:] not in ([argv[2]], [f"{root}/{argv[2]}"])):
+        return None
+    try:
+        raven = req.raven
+        if raven.resolve(strict=True) != raven or not raven.is_file():
+            return None
+        sha256 = evidence.digest(raven)
+        bootstrap = evidence.read(root / "bin/.raven-bootstrap.json")
+        if (bootstrap["checkout"] != str(root) or bootstrap["pin"] != inputs["raven"]
+                or bootstrap["executable"] != sha256 or evidence.digest(root / "bin/raven") != sha256
+                or formal.raven_identity(raven, inputs["raven"]) != tool):
+            return None
+        common = Path(formal.git(root, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+        if not common.is_absolute() or not common.is_dir():
+            return None
+        worktrees = formal.git(root, "worktree", "list", "--porcelain", "-z")
+        for entry in worktrees.split("\0\0"):
+            name, *flags = entry.split("\0")
+            if name == f"worktree {root}" and not any(flag.partition(" ")[0] == "prunable" for flag in flags):
+                return dict(root=str(root), common=str(common.resolve(strict=True)), worktree=str(root),
+                            raven=dict(path=str(raven), sha256=sha256), operand=req.argv[3], bootstrap=bootstrap)
+    except (*RECORD_ERRORS, subprocess.SubprocessError):
+        return None
+    return None
+
+
 def manifest_at(path, folder):
     require(path.name == "result.json" and path.parent.parent == folder,
             f"attempt outside formal store: {path}")
@@ -322,9 +373,11 @@ def outputs_at(req, row, attempt):
     return restored
 
 
-def passed(req, desc, folder, inputs, *, reviewed=False):
+def passed(req, desc, folder, inputs, *, reviewed=False, expected_argv=None):
     row, attempt = attempt_row(desc, folder)
-    require(same(row["inputs"], inputs) and row["argv"] == req.attempt_argv(attempt)
+    if expected_argv is None:
+        expected_argv = req.attempt_argv(attempt)
+    require(same(row["inputs"], inputs) and row["argv"] == expected_argv
             and row["cleanup"] == "complete" and type(row["retry"]) is bool
             and type(row["processExit"]) is int and row["processExit"] == 0
             and type(row["exit"]) is int
@@ -362,12 +415,10 @@ def killed(req, desc, folder):
             and row["products"] == [], "missing initial system-kill attempt")
     recorded = row["inputs"]
     argv = row["argv"]
-    previous = transcripts.prior_inputs(dict(recorded, drivers=PINS))
     require(argv[1:3] == ["quint", req.action] and recorded["argv"] == argv[1:]
             and recorded["seconds"] == req.options.seconds and recorded["cwd"] == str(formal.ROOT)
             and recorded["stream"] in ("merged", "separate")
-            and (recorded["drivers"] == PINS or previous is not None
-                 and recorded["drivers"] == previous["drivers"]),
+            and recorded["drivers"] in KILL_DRIVERS,
             "killed attempt belongs to another search")
     spec = Path(argv[3])
     sources = {}
@@ -498,7 +549,116 @@ def recover_retry(req, row, desc, folder, directory):
     return {"first": next(item for item in found if item != desc), "prior": None}
 
 
-def choose(req, key, inputs, folder, directory, before, after, invocation, previous, prior_index):
+def private_record(path):
+    private_directory(path.parent)
+    require(path.lstat().st_uid == os.getuid(), f"expected owner-private evidence: {path}")
+    return file_record(path)
+
+
+def receipt_record(desc, directory):
+    path = Path(desc["path"])
+    require(path.name == "receipt.json" and path.parent.parent == directory
+            and path.parent.name.startswith("invocation.") and same(private_record(path), desc),
+            "invalid original receipt descriptor")
+    return read_record(desc), path.parent
+
+
+def witness_path(directory, manifest):
+    return directory / ("portable-" + manifest["sha256"] + ".json")
+
+
+def bootstrap_identity(bootstrap):
+    odin = bootstrap["odin"]
+    require(isinstance(odin, list) and len(odin) == 3
+            and all(isinstance(part, str) and part for part in odin), "invalid bootstrap compiler")
+    return dict({name: value for name, value in bootstrap.items() if name not in ("checkout", "executable")},
+                odin=odin[1:])
+
+
+def indexed_witness(path, manifest, row, folder, consumer, index=None):
+    desc = private_record(path)
+    witness = read_record(desc)
+    require(set(witness) == {"version", "manifest", "receipt", "placement"}
+            and same(witness["version"], 1) and same(witness["manifest"], manifest), "wrong portable witness")
+    origin = witness["placement"]
+    root = origin["root"]
+    raven = origin["raven"]
+    bootstrap = origin["bootstrap"]
+    require(set(origin) == set(consumer) and origin["common"] == consumer["common"]
+            and origin["worktree"] == root and bootstrap["checkout"] == root
+            and set(raven) == {"path", "sha256"} and bootstrap["executable"] == raven["sha256"]
+            and re.fullmatch("[0-9a-f]{64}", raven["sha256"])
+            and same(bootstrap_identity(bootstrap), bootstrap_identity(consumer["bootstrap"])),
+            "portable witness placement differs")
+    for name in (root, raven["path"]):
+        location = Path(name)
+        require(location.is_absolute() and str(location) == name and ".." not in location.parts,
+                "invalid portable witness path")
+    action, verb, logical = row["inputs"]["argv"]
+    operand = origin["operand"]
+    require(operand in (logical, f"{root}/{logical}") and row["argv"] == [raven["path"], action, verb, operand],
+            "portable witness argv differs")
+    original, journal = receipt_record(witness["receipt"], path.parent)
+    require(same(original["version"], 1) and original["mode"] == "executed"
+            and same(original["manifest"], manifest)
+            and original["requestedKey"] == original["originKey"] == row["key"]
+            and same(original["inputs"], row["inputs"]) and same(original["originInputs"], row["inputs"])
+            and same(original["streams"], row["streams"]) and original["products"] == []
+            and original["retry"] is original["review"] is original["search"] is original["history"] is None
+            and same(original["attempts"], [attempt_summary(manifest, row)]) and "portable" not in original
+            and original["store"] == str(folder), "invalid portable origin receipt")
+    invocation = original["invocation"]
+    require(invocation["argv"][2] == f"{root}/scripts/migration/formal.py"
+            and TOKEN.search(invocation["reason"]) and invocation["reason"] == row["reason"]
+            and wrapper_directory(invocation, folder) == journal, "invalid portable origin invocation")
+    before = read_record(file_record(journal / "before.json"))
+    after = read_record(file_record(journal / "after.json"))
+    snapshot = after["index"]
+    require(same(before, dict(inputs=row["inputs"], key=row["key"], prior=None, index=None, history=None))
+            and set(snapshot) == {"file", "identity", "manifest"}
+            and snapshot["file"]["path"] == str(folder / (row["key"] + ".json"))
+            and same(snapshot["manifest"], manifest) and (index is None or same(snapshot, index))
+            and same(after, dict(index=snapshot, history=None, prior=None, attempts=[manifest])),
+            "invalid portable origin journal")
+    check_forwarded(invocation, row, b"")
+    return {"witness": desc, "consumer": consumer}
+
+
+def own_request(key, argv, req, reason, place):
+    boundary = len(argv) - len(req.argv)
+    tail = [arg for arg in argv[:boundary] if arg != "--reuse-only"] + list(argv[boundary:])
+    return dict(version=1, key=key, argv=tail, reason=reason, placement=place)
+
+
+def find_own_receipt(directory, expected):
+    prefix = "own-" + evidence.key(expected) + "-"
+    for path in sorted(directory.glob(prefix + "*.json")):
+        try:
+            desc = private_record(path)
+            pointer = read_record(desc)
+            manifest = pointer["manifest"]
+            require(set(pointer) == {"version", "request", "manifest", "receipt"}
+                    and same(pointer["version"], 1) and same(pointer["request"], expected)
+                    and path.name == prefix + manifest["sha256"] + ".json", "invalid fresh receipt pointer")
+            receipt, journal = receipt_record(pointer["receipt"], directory)
+            require(receipt["mode"] == "executed" and same(receipt["manifest"], manifest)
+                    and same(receipt["argv"], expected["argv"]) and receipt["reason"] == expected["reason"]
+                    and receipt["requestedKey"] == expected["key"]
+                    and receipt["search"] is receipt["retry"] is receipt["review"] is None
+                    and receipt["invocation"]["argv"][2] == f"{expected['placement']['root']}/scripts/migration/formal.py",
+                    "invalid explicit fresh receipt")
+            before = read_record(file_record(journal / "before.json"))
+            after = read_record(file_record(journal / "after.json"))
+            require(same(before["explicitFresh"], expected) and same(before["index"], after["index"])
+                    and same(after["attempts"], [manifest]), "missing explicit fresh execution journal")
+            revalidate(receipt)
+            return receipt, desc
+        except RECORD_ERRORS:
+            continue
+    return None
+
+
+def choose(req, key, inputs, folder, directory, before, after, invocation, previous, prior_index, own):
     reason = invocation["reason"]
     matches = after["attempts"]
     current_index = after["index"]
@@ -507,6 +667,7 @@ def choose(req, key, inputs, folder, directory, before, after, invocation, previ
     archived = None
     proof = None
     review = None
+    portable = None
     prefix = b""
     if matches:
         require(not req.options.reuse_only and len(matches) <= 2, "ambiguous formal invocation attempts")
@@ -552,7 +713,28 @@ def choose(req, key, inputs, folder, directory, before, after, invocation, previ
         if current_index is not None:
             require(old_index is None or current_index == old_index, "current formal index was replaced")
             manifest = current_index["manifest"]
-            row, products = passed(req, manifest, folder, inputs)
+            if own is not None:
+                indexed, _ = attempt_row(manifest, folder)
+                row, products = passed(req, manifest, folder, inputs, expected_argv=indexed["argv"])
+                check_retry(req, row, manifest, folder, None)
+                check_forwarded(invocation, row, b"")
+                path = witness_path(directory, manifest)
+                refusal = None
+                if os.path.lexists(path):
+                    try:
+                        portable = indexed_witness(path, manifest, row, folder, own["placement"], current_index)
+                    except RECORD_ERRORS as error:
+                        refusal = f"invalid portable witness: {error}"
+                elif row["argv"] != req.argv:
+                    refusal = "missing portable witness (the origin adapter may still be publishing; repeat normally first)"
+                if refusal is not None:
+                    recovered = find_own_receipt(directory, own)
+                    require(recovered is not None, f"{refusal}; missing or invalid explicit fresh receipt pointer")
+                    return recovered
+            else:
+                row, products = passed(req, manifest, folder, inputs)
+                require(inputs["cwd"] != "." or not os.path.lexists(witness_path(directory, manifest)),
+                        "invalid portable witness placement; missing or invalid explicit fresh receipt pointer")
             mode = "indexed"
         elif prior_index is not None:
             require(old_index is None, "current formal index disappeared")
@@ -571,16 +753,20 @@ def choose(req, key, inputs, folder, directory, before, after, invocation, previ
             prefix = diagnostic("rechecked Raven transcript: ", row["streams"]["stdout"]["path"])
         proof = recover_retry(req, row, manifest, folder, directory)
     first = check_retry(req, row, manifest, folder, proof)
-    check_forwarded(invocation, row, prefix)
+    if mode != "indexed" or own is None:
+        check_forwarded(invocation, row, prefix)
     if archived is not None:
         try:
             evidence.write(archived, proof)
         except FileExistsError:
             require(same(read_record(file_record(archived)), proof), "conflicting original retry proof")
-    return dict(mode=mode, requestedKey=key, originKey=row["key"], inputs=inputs, manifest=manifest,
-                originInputs=row["inputs"], streams=row["streams"], products=products, review=review,
-                attempts=([attempt_summary(proof["first"], first)] if first is not None else [])
-                + [attempt_summary(manifest, row)], retry=proof, search=req.search)
+    receipt = dict(mode=mode, requestedKey=key, originKey=row["key"], inputs=inputs, manifest=manifest,
+                   originInputs=row["inputs"], streams=row["streams"], products=products, review=review,
+                   attempts=([attempt_summary(proof["first"], first)] if first is not None else [])
+                   + [attempt_summary(manifest, row)], retry=proof, search=req.search)
+    if portable is not None:
+        receipt["portable"] = portable
+    return receipt, None
 
 
 def attempt_summary(manifest, row):
@@ -607,6 +793,9 @@ def run(argv, *, outputs=None, reason=None):
     invocation_reason = "\n".join([*explanations, "formal-origin:" + uuid.uuid4().hex])
     try:
         key, inputs = fingerprint(req)
+        place = placement(req, inputs)
+        own = own_request(key, argv, req, reason, place) if place is not None else None
+        explicit_fresh = own is not None and env.get("RAVEN_VERIFY_FRESH") == "1"
         previous = transcripts.prior_inputs(inputs)
         old_key = evidence.key(previous) if previous is not None else None
         prior_before = None
@@ -615,7 +804,11 @@ def run(argv, *, outputs=None, reason=None):
                 prior_before = index_snapshot(folder, old_key)
         with locked(folder, key, history):
             before = dict(index=index_snapshot(folder, key), history=history_snapshot(history, folder))
-        evidence.write(journal / "before.json", dict(inputs=inputs, key=key, prior=prior_before, **before))
+        before_record = dict(inputs=inputs, key=key, prior=prior_before, **before)
+        if explicit_fresh:
+            # Bind the exit to explicit policy, independently of the later pointer.
+            before_record["explicitFresh"] = own
+        evidence.write(journal / "before.json", before_record)
 
         require(env == os.environ, "formal environment changed before invocation")
         invocation = wrapper_call(list(argv), len(req.argv), invocation_reason, env, journal)
@@ -633,11 +826,26 @@ def run(argv, *, outputs=None, reason=None):
             current = request(argv, outputs, reason)
             require(env == os.environ and formal.store_path() == folder and req == current
                     and same(fingerprint(current), (key, inputs)), "formal inputs changed during invocation")
+            require(same(placement(current, inputs), place), "formal placement changed during invocation")
             require(prior_before is None or prior_before == prior_after, "prior formal index was replaced")
-            receipt = choose(req, key, inputs, folder, directory, before, after, invocation, previous, prior_after)
+            receipt, pointer = choose(req, key, inputs, folder, directory, before, after, invocation,
+                                      previous, prior_after, own)
+            if pointer is not None:
+                evidence.write(journal / "accepted.json", {"pointer": pointer})
+                return receipt
             receipt.update(version=1, argv=list(argv), reason=reason, store=str(folder), invocation=invocation,
                            history=after["history"] if receipt["mode"] in ("executed", "review_combined") else None)
-            evidence.write(journal / "receipt.json", receipt)
+            published = journal / "receipt.json"
+            evidence.write(published, receipt)
+            if own is not None and receipt["mode"] == "executed" and receipt["retry"] is receipt["review"] is None:
+                manifest = receipt["manifest"]
+                if explicit_fresh and after["index"] == before["index"]:
+                    path = directory / f"own-{evidence.key(own)}-{manifest['sha256']}.json"
+                    evidence.write(path, dict(version=1, request=own, manifest=manifest,
+                                              receipt=file_record(published)))
+                elif not req.fresh and before["index"] is None and after["index"]["manifest"] == manifest:
+                    evidence.write(witness_path(directory, manifest), dict(version=1, manifest=manifest,
+                                   receipt=file_record(published), placement=place))
             return receipt
     except (OSError, TypeError, KeyError, ValueError, subprocess.SubprocessError, UnicodeError) as error:
         evidence.write(journal / "failure.json", {"error": str(error)})
@@ -663,7 +871,19 @@ def revalidate(receipt):
         require(origin_inputs is not None and same(origin_inputs, receipt["originInputs"]),
                 "unreviewed formal receipt origin inputs")
         manifest = receipt["manifest"]
-        row, products = passed(req, manifest, folder, origin_inputs, reviewed=mode == "review_combined")
+        expected_argv = None
+        if "portable" in receipt:
+            portable = receipt["portable"]
+            place = placement(req, inputs)
+            require(mode == "indexed" and place is not None and same(portable["consumer"], place),
+                    "invalid portable receipt placement")
+            indexed, _ = attempt_row(manifest, folder)
+            expected_argv = indexed["argv"]
+        row, products = passed(req, manifest, folder, origin_inputs, reviewed=mode == "review_combined",
+                               expected_argv=expected_argv)
+        if "portable" in receipt:
+            checked = indexed_witness(witness_path(folder / "direct-receipts", manifest), manifest, row, folder, place)
+            require(same(checked, portable), "portable receipt witness differs")
         require(row["key"] == receipt["originKey"] and row["streams"] == receipt["streams"]
                 and products == receipt["products"], "formal receipt origin or products differ")
         proof = receipt["retry"]
@@ -690,5 +910,5 @@ def revalidate(receipt):
         check_forwarded(invocation, row, prefix)
         require(same(read_record(file_record(invocation_dir / "receipt.json")), receipt),
                 "receipt differs from the published invocation receipt")
-    except (OSError, TypeError, KeyError, subprocess.SubprocessError) as error:
+    except (OSError, TypeError, KeyError, IndexError, AttributeError, RecursionError, subprocess.SubprocessError) as error:
         raise ValueError(f"could not revalidate formal receipt: {error}") from error

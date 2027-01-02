@@ -1,9 +1,8 @@
 """Read-only compatibility for the previous single-name verdict parser.
 
-The solver, source inventory and execution contracts of this exact pair of
-drivers agree. Changing either driver disables this bridge. Always validate
-the current verdict against the original bytes. Never edit an attempt, promote
-a failed index or translate a timeout, adverse verdict or interrupted run.
+This edge covers local records with equal inputs. Always validate the current
+verdict against the original bytes. Never edit an attempt, promote a failed
+index or translate a timeout, adverse verdict or interrupted run.
 """
 from pathlib import Path
 import sys
@@ -11,7 +10,7 @@ import sys
 import formal_evidence as evidence
 
 OLD_DRIVER = "2e1d00eb5ab76a5a92fa828e01d04b06a5beb582700bbc664d7e36f19d7ccda7"
-CURRENT_DRIVER = "cec84cad4e71b1d42fae3dc265cf670af9e7bb36131783c7455d8d610a3745d0"
+CURRENT_DRIVER = "d079d6929af0cb878fb16436017d59003aa992e69f6d3949cfa83e980bc975cd"
 
 
 def prior_inputs(inputs):
@@ -25,6 +24,11 @@ def prior_inputs(inputs):
             and isinstance(argv[2], str)
             and argv[2].endswith("/odin/connectors/googledocs/proofs/Upload.lean")):
         # Neither historic driver admitted this producer.
+        return None
+    tools = inputs.get("tools")
+    if (inputs.get("cwd") == "." or isinstance(tools, dict) and isinstance(tools.get("raven"), str)
+            or any(name in inputs for name in ("place", "home", "environmentSha256", "generated"))
+            or isinstance(argv, list) and any(isinstance(arg, str) and arg.endswith(".lean") for arg in argv)):
         return None
     drivers["formal.py"] = OLD_DRIVER
     return dict(inputs, drivers=drivers)

@@ -817,6 +817,591 @@ class DirectOriginTests(unittest.TestCase):
         self.assertIn(b"interrupted with unknown outcome", Path(invocation["stderr"]["path"]).read_bytes())
         self.assertEqual(self.solves, [])
 
+    def test_resumed_kill_driver_maps_and_refusals(self):
+        common = {name: formal_origin.PINS[name] for name in ("formal_evidence.py", "formal_toolhash.py")}
+        old_bridge = "7a727d4e5c63b141c5e14a78eb396b8cb3b7060afd490179d6c8d4d53a7e9f49"
+        allowed = [
+            formal_origin.PINS,
+            {**formal_origin.PINS, "formal_transcripts.py": old_bridge},
+            {**common, "formal_transcripts.py": old_bridge,
+             "formal.py": "cec84cad4e71b1d42fae3dc265cf670af9e7bb36131783c7455d8d610a3745d0"},
+            {**common, "formal.py": "2e1d00eb5ab76a5a92fa828e01d04b06a5beb582700bbc664d7e36f19d7ccda7"},
+        ]
+        self.stdout = b"holds safe: Veil complete\n"
+        for number, (drivers, change_source, consumed, error) in enumerate([
+            *((drivers, False, False, None) for drivers in allowed),
+            ({**allowed[2], "formal_transcripts.py": "0" * 64}, False, False, "another search"),
+            (allowed[0], True, False, "different search inputs"),
+            (allowed[0], False, True, "wrapper exited 137"),
+        ]):
+            with self.subTest(number=number):
+                self.store = self.root / f"store-{number}"
+                self.slots = self.root / f"slots-{number}"
+                argv = ["--seconds", str(120 + number), *self.verify]
+                with patch.dict(os.environ, NOKO_FORMAL_CACHE=str(self.store), NOKO_CHECK_SLOTS=str(self.slots)):
+                    req, _, _ = self.cached(argv)
+                    original = self.seeded(argv, killed=True)
+                    row = formal_evidence.read(original)
+                    row["inputs"]["drivers"] = drivers
+                    if change_source:
+                        row["inputs"]["files"]["models/D.qnt"]["sha256"] = "0" * 64
+                    row["key"] = formal_evidence.key(row["inputs"])
+                    attempt = self.store / (row["key"][:12] + ".fixture")
+                    original.parent.rename(attempt)
+                    log = attempt / "output.log"
+                    row["streams"]["stdout"] = formal_evidence.describe(log)
+                    manifest = attempt / "result.json"
+                    formal_evidence.write(manifest, row, replace=True)
+                    history = self.slots / "formal-search" / f"search-{req.search}.json"
+                    formal_evidence.write(history, dict(formal_evidence.read(history), log=str(log),
+                                          streams=row["streams"], retryUsed=consumed, exit=137 if consumed else -9),
+                                          replace=True)
+                    self.statuses = [] if consumed else [0]
+                    if error:
+                        with self.assertRaisesRegex(ValueError, error):
+                            formal_origin.run(argv)
+                    else:
+                        receipt = formal_origin.run(argv)
+                        self.assertEqual(receipt["retry"]["first"], formal_evidence.describe(manifest))
+                        self.assertIsNone(formal_origin.revalidate(receipt))
+                    self.assertEqual(self.statuses, [])
+
+    def test_ineligible_commands_keep_exact_indexed_argv(self):
+        lean = self.root / "Example.lean"
+        lean.write_text("theorem example : True := trivial\n")
+        cases = [
+            (self.check, b"checked\n"),
+            (self.verify, b"holds safe: Veil complete\n"),
+            (["raven", "quint", "refute", "models/M.qnt", "safe"], b"violated safe: Rust complete\n"),
+            (["quint", "test", "models/M.qnt", "--backend", "rust"], b"tested\n"),
+            (["lean", "--run", str(lean)], b"evaluated\n"),
+        ]
+        with patch.object(formal, "eval_command", return_value=(lean, str(self.root / "lean"), False)):
+            for argv, output in cases:
+                with self.subTest(argv=argv):
+                    self.stdout = output
+                    manifest = self.seeded(argv)
+                    row = formal_evidence.read(manifest)
+                    formal_evidence.write(manifest, dict(row, argv=[*row["argv"], "--foreign"]), replace=True)
+                    index = self.store / (row["key"] + ".json")
+                    formal_evidence.write(index, {"manifest": formal_evidence.describe(manifest)}, replace=True)
+                    original = index.read_bytes()
+                    with self.assertRaisesRegex(ValueError, "required verdict for these inputs"):
+                        formal_origin.run(["--reuse-only", *argv])
+                    self.assertEqual(index.read_bytes(), original)
+        self.assertEqual(self.solves, [])
+        self.assertFalse(list((self.store / "direct-receipts").glob("portable-*.json")))
+
+
+class PortableDirectOriginTests(unittest.TestCase):
+    check = DirectOriginTests.check
+    verify = DirectOriginTests.verify
+    proof = ["raven", "lean", "prove", "Proof.lean"]
+    budget = DirectOriginTests.budget
+    solver = DirectOriginTests.solver
+    wrapper = DirectOriginTests.wrapper
+
+    def setUp(self):
+        temporary = self.enterContext(TemporaryDirectory())
+        self.base = Path(temporary).resolve()
+        self.a, self.b = self.base / "origin", self.base / "consumer"
+        self.repo = self.base / "repository"
+        self.store = self.base / "store"
+        self.directory = self.store / "direct-receipts"
+        tools = self.base / "tools"
+        tools.mkdir()
+        quint = tools / "quint"
+        quint.write_bytes(b"\x7fELF quint fixture")
+        quint.chmod(0o700)
+        lean = tools / "lean/bin/lean"
+        lean.parent.mkdir(parents=True)
+        lean.write_text("Lean fixture")
+        lean.chmod(0o700)
+        library = lean.parents[1] / "lib/lean"
+        library.mkdir(parents=True)
+        (library / "Init.olean").write_text("Lean library fixture")
+        driver = Path(formal.__file__).resolve()
+        git = shutil.which("git")
+        self.assertIsNotNone(git)
+        self.enterContext(patch.dict(os.environ, {
+            "HOME": str(self.base), "PATH": os.pathsep.join((str(tools), str(Path(git).parent))),
+            "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+            "NOKO_FORMAL_CACHE": str(self.store), "NOKO_CHECK_SLOTS": str(self.base / "slots"),
+            "RAVEN_TOOL_LEAN": str(lean), "RAVEN_TOOL_QUINT": str(quint),
+        }, clear=True))
+        self.repo.mkdir()
+        self.git(self.repo, "init", "-q")
+        relative = Path("scripts/migration/formal.py")
+        (self.repo / relative).parent.mkdir(parents=True)
+        shutil.copyfile(driver, self.repo / relative)
+        (self.repo / "Proof.lean").write_text("theorem example_true : True := trivial\n")
+        (self.repo / "models").mkdir()
+        (self.repo / "models/M.qnt").write_text("module M {}\n")
+        self.git(self.repo, "add", ".")
+        self.git(self.repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                 "commit", "-qm", "fixture")
+        for root in (self.a, self.b):
+            self.git(self.repo, "worktree", "add", "-qd", str(root), "HEAD")
+            self.install(root)
+        self.solves, self.statuses, self.budgets, self.children = [], [], [], []
+        self.stdout = b"holds safe: Veil complete\n"
+        self.stderr = b"separate fixture stderr\x00\xff\n"
+        self.extra_stderr = b""
+        self.before_child = self.after_child = lambda: None
+        self.enterContext(patch.object(formal, "selected_revision", return_value="fixture-pin"))
+        self.enterContext(patch.object(formal, "run", side_effect=self.solver))
+        self.enterContext(patch.object(formal, "budget", side_effect=self.budget))
+        self.enterContext(patch.object(formal, "ensure_ready"))
+        self.enterContext(patch.object(formal_origin, "subprocess",
+                                      SimpleNamespace(run=self.wrapper, DEVNULL=subprocess.DEVNULL,
+                                                      SubprocessError=subprocess.SubprocessError)))
+
+    def git(self, root, *args):
+        subprocess.run(["git", "-C", root, *args], check=True, capture_output=True)
+
+    def install(self, root):
+        raven = root / "bin/raven"
+        raven.parent.mkdir(exist_ok=True)
+        raven.write_text(f"Raven fixture at {root}")
+        raven.chmod(0o700)
+        formal_evidence.write(self.bootstrap(root), dict(
+            checkout=str(root), executable=formal_evidence.digest(raven),
+            pin="fixture-pin", sources={"main.odin": "source"}, mode="-o:none", recipe="recipe",
+            odin=[str(root / "odin"), "compiler digest", "compiler version"]))
+
+    def bootstrap(self, root):
+        return root / "bin/.raven-bootstrap.json"
+
+    def in_checkout(self, root):
+        from contextlib import ExitStack
+
+        stack = ExitStack()
+        with stack:
+            self.root = root
+            stack.enter_context(chdir(root))
+            stack.enter_context(patch.object(formal, "ROOT", root))
+            stack.enter_context(patch.object(formal, "__file__", str(root / "scripts/migration/formal.py")))
+            stack.enter_context(patch.object(formal, "selected_raven",
+                                            return_value=(root / "bin/raven", root / "vendor/raven")))
+            return stack.pop_all()
+
+    def invoke(self, root, argv=None, *, reason=None, plain=False):
+        argv = self.check if argv is None else argv
+        with self.in_checkout(root):
+            if not plain:
+                return formal_origin.run(argv, reason=reason)
+            stream = io.TextIOWrapper(io.BytesIO(), write_through=True)
+            with stream, redirect_stdout(stream):
+                self.assertEqual(formal.main(argv), 0)
+
+    def revalidate(self, root, receipt):
+        with self.in_checkout(root):
+            self.assertIsNone(formal_origin.revalidate(receipt))
+
+    def evidence_paths(self, receipt):
+        manifest = receipt["manifest"]
+        return [self.store / (receipt["requestedKey"] + ".json"), Path(manifest["path"]),
+                *(Path(desc["path"]) for desc in receipt["streams"].values())]
+
+    def fresh_exit(self, argv=None, reason=None):
+        self.statuses = [0]
+        with patch.dict(os.environ, RAVEN_VERIFY_FRESH="1"):
+            fresh = self.invoke(self.b, argv, reason=reason)
+        self.assertEqual(fresh["mode"], "executed")
+        self.assertEqual(self.statuses, [])
+        return fresh
+
+    def test_witness_survives_origin_removal_before_and_after_consumption(self):
+        self.statuses = [0, 0]
+        original = [
+            self.invoke(self.a, [*self.check[:-1], str(self.a / self.check[-1])]),
+            self.invoke(self.a, ["--stdout", *self.proof]),
+        ]
+        snapshots = {path: path.read_bytes() for receipt in original for path in self.evidence_paths(receipt)}
+        check = self.invoke(self.b, ["--reuse-only", *self.check])
+        self.assertEqual(check["manifest"], original[0]["manifest"])
+        self.assertEqual(check["mode"], "indexed")
+        self.revalidate(self.b, check)
+        self.git(self.repo, "worktree", "remove", "--force", str(self.a))
+        self.revalidate(self.b, check)
+        proof = self.invoke(self.b, ["--reuse-only", "--stdout", *self.proof[:-1], str(self.b / self.proof[-1])])
+        self.assertEqual(proof["manifest"], original[1]["manifest"])
+        self.assertEqual(proof["mode"], "indexed")
+        self.revalidate(self.b, proof)
+        self.assertEqual(len(self.solves), 2)
+        self.assertEqual({path: path.read_bytes() for path in snapshots}, snapshots)
+
+    def test_plain_foreign_pass_uses_one_explicit_exit_for_normal_and_reuse_only(self):
+        self.statuses = [0]
+        self.invoke(self.a, plain=True)
+        index, = self.store.glob("*.json")
+        row, attempt = formal_evidence.origin(index, self.store)
+        paths = (index, attempt / "result.json", Path(row["streams"]["stdout"]["path"]))
+        snapshots = [path.read_bytes() for path in paths]
+        with self.assertRaisesRegex(ValueError, "origin adapter may still be publishing"):
+            self.invoke(self.b, reason="blocked consumer")
+        fresh = self.fresh_exit(reason="blocked consumer")
+        self.assertEqual(self.invoke(self.b, reason="blocked consumer"), fresh)
+        self.assertEqual(self.invoke(self.b, ["--reuse-only", *self.check], reason="blocked consumer"), fresh)
+        self.revalidate(self.b, fresh)
+        third = self.base / "third"
+        self.git(self.repo, "worktree", "add", "-qd", str(third), "HEAD")
+        self.install(third)
+        with self.assertRaisesRegex(ValueError, "missing or invalid explicit fresh receipt pointer"):
+            self.invoke(third, ["--reuse-only", *self.check], reason="blocked consumer")
+        self.assertEqual(len(self.solves), 2)
+        self.assertEqual([path.read_bytes() for path in paths], snapshots)
+        self.assertFalse(list(self.directory.glob("portable-*.json")))
+        for accepted in self.directory.glob("invocation.*/accepted.json"):
+            self.assertFalse(accepted.with_name("receipt.json").exists())
+
+    def test_invalid_witness_exit_and_valid_witness_precedence(self):
+        self.statuses = [0]
+        origin = self.invoke(self.a)
+        witness, = self.directory.glob("portable-*.json")
+        content = witness.read_bytes()
+        witness.write_text("null")
+        with self.assertRaisesRegex(ValueError, "invalid portable witness"):
+            self.invoke(self.b)
+        fresh = self.fresh_exit()
+        self.assertEqual(self.invoke(self.b), fresh)
+        witness.write_bytes(content)
+        indexed = self.invoke(self.b)
+        self.assertEqual(indexed["mode"], "indexed")
+        self.assertEqual(indexed["manifest"], origin["manifest"])
+        self.revalidate(self.b, indexed)
+        self.assertEqual(len(self.solves), 2)
+
+    def test_damaged_pointer_is_skipped_without_rewriting_it(self):
+        self.statuses = [0]
+        self.invoke(self.a, plain=True)
+        self.fresh_exit()
+        pointer, = self.directory.glob("own-*.json")
+        prefix = pointer.name.rsplit("-", 1)[0]
+        malformed = pointer.with_name(prefix + "-" + "0" * 64 + ".json")
+        malformed.write_text('{"manifest": null}')
+        pointer.write_text("[]")
+        with self.assertRaisesRegex(ValueError, "missing or invalid explicit fresh receipt pointer"):
+            self.invoke(self.b)
+        fresh = self.fresh_exit()
+        self.assertEqual(self.invoke(self.b), fresh)
+        self.assertEqual(pointer.read_text(), "[]")
+        self.assertEqual(malformed.read_text(), '{"manifest": null}')
+        self.assertEqual(len(self.solves), 3)
+
+    def test_stopped_publications_stay_unused(self):
+        write = formal_evidence.write
+
+        def interrupt(path, row, **kwargs):
+            if path.parent == self.directory and path.name.startswith(("own-", "portable-")):
+                raise OSError("publication stopped")
+            return write(path, row, **kwargs)
+
+        self.statuses = [0, 0]
+        with patch.object(formal_evidence, "write", side_effect=interrupt):
+            with self.assertRaisesRegex(ValueError, "publication stopped"):
+                self.invoke(self.a)
+            with patch.dict(os.environ, RAVEN_VERIFY_FRESH="1"):
+                with self.assertRaisesRegex(ValueError, "publication stopped"):
+                    self.invoke(self.b)
+        with self.assertRaisesRegex(ValueError, "missing portable witness"):
+            self.invoke(self.b)
+        self.assertEqual(len(list(self.directory.glob("invocation.*/receipt.json"))), 2)
+        self.assertEqual(list(self.directory.glob("portable-*.json")), [])
+        self.assertEqual(list(self.directory.glob("own-*.json")), [])
+        self.assertEqual(len(self.solves), 2)
+
+    def test_witness_mutations_refuse_before_and_after_consumption(self):
+        self.statuses = [0]
+        origin = self.invoke(self.a)
+        witness, = self.directory.glob("portable-*.json")
+        indexed = self.invoke(self.b)
+        original_receipt = Path(formal_evidence.read(witness)["receipt"]["path"])
+        journal = original_receipt.parent
+        index = self.store / (origin["requestedKey"] + ".json")
+        index_bytes = index.read_bytes()
+        for path in (witness, original_receipt, journal / "before.json", journal / "after.json",
+                     journal / "invocation.json", journal / "stdout.log", journal / "stderr.log"):
+            with self.subTest(record=path.name):
+                original = path.read_bytes()
+                try:
+                    path.write_bytes(b"null\n")
+                    with self.assertRaisesRegex(ValueError, "invalid portable witness"):
+                        self.invoke(self.b, ["--reuse-only", *self.check])
+                    with self.assertRaises(ValueError):
+                        self.revalidate(self.b, indexed)
+                finally:
+                    path.write_bytes(original)
+        original = formal_evidence.read(witness)
+        for delta in (
+            {"manifest": dict(origin["manifest"], sha256="0" * 64)},
+            {"placement": dict(original["placement"], common=str(self.base))},
+            {"placement": dict(original["placement"], worktree=str(self.b))},
+            {"placement": {key: value for key, value in original["placement"].items() if key != "worktree"}},
+            {"placement": dict(original["placement"], operand=str(self.b / self.check[-1]))},
+            {"placement": dict(original["placement"], raven=dict(original["placement"]["raven"],
+                                                                  path=str(self.b / "bin/raven")))},
+        ):
+            with self.subTest(delta=delta):
+                formal_evidence.write(witness, dict(original, **delta), replace=True)
+                with self.assertRaisesRegex(ValueError, "invalid portable witness"):
+                    self.invoke(self.b)
+                with self.assertRaises(ValueError):
+                    self.revalidate(self.b, indexed)
+        formal_evidence.write(witness, original, replace=True)
+        with self.assertRaises(ValueError):
+            self.revalidate(self.b, {key: value for key, value in indexed.items() if key != "portable"})
+        self.assertEqual(index.read_bytes(), index_bytes)
+        self.assertEqual(len(self.solves), 1)
+
+    def test_origin_membership_and_placement_are_measured_on_both_sides_of_wrapper(self):
+        git = formal.git
+        count = 0
+
+        def worktrees(root, *args):
+            nonlocal count
+            if args == ("worktree", "list", "--porcelain", "-z"):
+                count += 1
+                if count == 2:
+                    return f"worktree {root}\0prunable missing\0\0"
+            return git(root, *args)
+
+        self.statuses = [0]
+        with patch.object(formal, "git", side_effect=worktrees):
+            with self.assertRaisesRegex(ValueError, "placement changed"):
+                self.invoke(self.a)
+        self.assertEqual(count, 2)
+        self.assertFalse(list(self.directory.glob("portable-*.json")))
+        self.statuses = [0]
+        with patch.object(formal, "git", side_effect=lambda root, *args:
+                          "" if args[0] == "worktree" else git(root, *args)):
+            self.invoke(self.a, ["--seconds", "179", *self.check])
+        self.assertFalse(list(self.directory.glob("portable-*.json")))
+        self.statuses = [0]
+        # Replacing just the checkout copy leaves the selected executable's key alone.
+        moved = self.base / "selected/raven"
+        moved.parent.mkdir()
+        shutil.copyfile(self.b / "bin/raven", moved)
+        self.after_child = lambda: (self.b / "bin/raven").write_bytes(b"replaced")
+        with self.in_checkout(self.b), patch.object(formal, "selected_raven",
+                                                   return_value=(moved, self.b / "vendor/raven")):
+            with self.assertRaisesRegex(ValueError, "placement changed"):
+                formal_origin.run(["--seconds", "178", *self.check])
+        self.assertFalse(list(self.directory.glob("portable-*.json")))
+
+    def test_separate_clone_cannot_use_witness_or_exit(self):
+        self.statuses = [0]
+        self.invoke(self.a)
+        self.fresh_exit()
+        clone = self.base / "clone"
+        self.git(self.repo, "clone", "--local", "-q", str(self.repo), str(clone))
+        self.install(clone)
+        with self.assertRaisesRegex(ValueError, "invalid portable witness.*missing or invalid"):
+            self.invoke(clone, ["--reuse-only", *self.check])
+        self.assertEqual(len(self.solves), 2)
+
+    def test_bootstrap_and_excluded_settings_do_not_widen_witness(self):
+        self.statuses = [0]
+        self.invoke(self.a)
+        bootstrap = self.bootstrap(self.b)
+        original = formal_evidence.read(bootstrap)
+        for delta in (dict(pin="other"), dict(sources={"main.odin": "other"}),
+                      dict(mode="-o:speed"), dict(recipe="other"),
+                      dict(odin=["odin", "other compiler", "version"]),
+                      dict(odin=["odin", "compiler digest", "other version"])):
+            with self.subTest(delta=delta):
+                formal_evidence.write(bootstrap, dict(original, **delta), replace=True)
+                with self.assertRaisesRegex(ValueError, "wrapper exited"):
+                    self.invoke(self.b, ["--reuse-only", *self.check])
+        formal_evidence.write(bootstrap, original, replace=True)
+        self.assertEqual(self.invoke(self.b)["mode"], "indexed")
+        for flag in ("RAVEN_OUTPUT_DIR", "NOKO_FORMAL_RAVEN"):
+            with self.subTest(flag=flag), patch.dict(os.environ, {flag: str(self.base)}):
+                with self.assertRaisesRegex(ValueError, "required verdict for these inputs"):
+                    self.invoke(self.b, ["--reuse-only", *self.check])
+                with self.assertRaisesRegex(ValueError, "invalid portable witness placement"):
+                    self.invoke(self.a, ["--reuse-only", *self.check])
+        with self.in_checkout(self.b), patch.object(formal, "selected_raven",
+                                                   return_value=(self.b / "bin/raven", self.base / "preview")):
+            with self.assertRaisesRegex(ValueError, "required verdict for these inputs"):
+                formal_origin.run(["--reuse-only", *self.check])
+        bootstrap.unlink()
+        with self.assertRaisesRegex(ValueError, "wrapper exited"):
+            self.invoke(self.b, ["--reuse-only", *self.check])
+        self.assertEqual(len(self.solves), 1)
+
+    def test_exit_is_bound_to_exact_request_and_current_inputs(self):
+        self.statuses = [0]
+        self.invoke(self.a, plain=True)
+        receipt = self.fresh_exit(reason="blocked")
+        index = self.store / (receipt["requestedKey"] + ".json")
+        original = index.read_bytes()
+        for argv, reason in ((self.check, "different reason"),
+                             (["bin/raven", *self.check[1:]], "blocked"),
+                             ([*self.check[:-1], str(self.b / self.check[-1])], "blocked"),
+                             (["--seconds", "180", *self.check], "blocked")):
+            with self.subTest(argv=argv, reason=reason):
+                with self.assertRaisesRegex(ValueError, "missing or invalid explicit fresh receipt pointer"):
+                    self.invoke(self.b, ["--reuse-only", *argv], reason=reason)
+        moved = self.base / "relocated/raven"
+        moved.parent.mkdir()
+        shutil.copyfile(self.b / "bin/raven", moved)
+        with self.in_checkout(self.b), patch.object(formal, "selected_raven",
+                                                   return_value=(moved, self.b / "vendor/raven")):
+            with self.assertRaisesRegex(ValueError, "missing or invalid explicit fresh receipt pointer"):
+                formal_origin.run(["--reuse-only", *self.check], reason="blocked")
+        with (self.b / self.check[-1]).open("a") as stream:
+            stream.write("// changed source\n")
+        with self.assertRaisesRegex(ValueError, "wrapper exited"):
+            self.invoke(self.b, ["--reuse-only", *self.check], reason="blocked")
+        self.assertEqual(index.read_bytes(), original)
+        self.assertEqual(len(self.solves), 2)
+
+    def test_exit_rechecks_its_original_evidence_and_the_indexed_pass(self):
+        self.statuses = [0]
+        self.invoke(self.a, plain=True)
+        fresh = self.fresh_exit()
+        pointer, = self.directory.glob("own-*.json")
+        publication = formal_evidence.read(pointer)
+        receipt_path = Path(publication["receipt"]["path"])
+        journal = receipt_path.parent
+        index = self.store / (fresh["requestedKey"] + ".json")
+        index_bytes = index.read_bytes()
+        indexed, _ = formal_evidence.origin(index, self.store)
+        for path in (receipt_path, Path(fresh["manifest"]["path"]), journal / "invocation.json",
+                     journal / "stdout.log", journal / "stderr.log", Path(fresh["streams"]["stdout"]["path"])):
+            with self.subTest(path=path):
+                original = path.read_bytes()
+                try:
+                    path.write_bytes(b"null\n")
+                    with self.assertRaises(ValueError):
+                        self.invoke(self.b, ["--reuse-only", *self.check])
+                    with self.assertRaises(ValueError):
+                        self.revalidate(self.b, fresh)
+                finally:
+                    path.write_bytes(original)
+        log = Path(indexed["streams"]["stdout"]["path"])
+        log.write_bytes(b"damaged indexed stream")
+        with patch.object(formal_origin, "find_own_receipt") as lookup:
+            with self.assertRaises(ValueError):
+                self.invoke(self.b, ["--reuse-only", *self.check])
+            lookup.assert_not_called()
+        self.assertEqual(index.read_bytes(), index_bytes)
+        self.assertEqual(len(self.solves), 2)
+
+    def test_implicit_freshness_and_ineligible_search_have_no_exit_pointer(self):
+        self.statuses = [0]
+        self.invoke(self.a, plain=True)
+        for policy in ("CI", "ODIN_CHECK_RELEASE"):
+            with self.subTest(policy=policy):
+                self.statuses = [0]
+                with patch.dict(os.environ, {policy: "1"}):
+                    receipt = self.invoke(self.b)
+                self.assertEqual(receipt["mode"], "executed")
+                self.assertFalse(list(self.directory.glob("own-*.json")))
+                with self.in_checkout(self.b):
+                    req = formal_origin.request(self.check, None, None)
+                    key, inputs = formal_origin.fingerprint(req)
+                    place = formal_origin.placement(req, inputs)
+                own = dict(version=1, key=key, argv=self.check, reason=None, placement=place)
+                manifest = receipt["manifest"]
+                journal = Path(receipt["invocation"]["stdout"]["path"]).parent
+                pointer = self.directory / f"own-{formal_evidence.key(own)}-{manifest['sha256']}.json"
+                formal_evidence.write(pointer, dict(version=1, request=own, manifest=manifest,
+                                      receipt=formal_evidence.describe(journal / "receipt.json")))
+                with self.assertRaisesRegex(ValueError, "missing or invalid explicit fresh receipt pointer"):
+                    self.invoke(self.b)
+                pointer.unlink()
+        self.fresh_exit(self.verify)
+        self.assertFalse(list(self.directory.glob("own-*.json")))
+        self.assertFalse(list(self.directory.glob("portable-*.json")))
+        self.assertEqual(len(self.solves), 4)
+
+    def test_dispatch_consumes_local_exit_without_repeating_the_search(self):
+        import sys
+
+        helper = Path(__file__).resolve().parents[2] / "tests"
+        with patch.object(sys, "path", [str(helper), *sys.path]):
+            import proof_dispatch as dispatch
+
+        self.statuses = [0, 0]
+        self.invoke(self.a, plain=True)
+        search = self.invoke(self.b, self.verify)
+        check = dispatch.Producer("check", tuple(self.check), reason="dispatch exit")
+        verify = dispatch.Producer("verify", tuple(self.verify))
+        source = self.check[-1]
+        named = dispatch.Producer(
+            "named", ("quint", "test", source, "--backend", "rust", "--seed=123",
+                      "--match", "case_run$", "--out-itf", "{output}/{test}.itf.json"),
+            dispatch.TraceSet(("state",), (("case_run", 1),), 123, 1024))
+        seeded = dispatch.Producer(
+            "seeded", ("quint", "run", source, "--backend", "rust", "--seed=123", "--n-traces", "1",
+                       "--max-steps", "1", "--max-samples", "1", "--out-itf", "{output}/{seq}.itf.json"),
+            dispatch.TraceSet(("state",), ((None, 1),), 123, 1024))
+
+        def plan(name):
+            output = self.base / name
+            products = output / "products"
+            argv = (str(self.b / "bin/raven"), *(str(products / label) for label in ("named", "seeded")))
+            command = dispatch.Command("native", argv, self.b, (), (self.b / source,), 1,
+                                       products=tuple(dispatch.Use(label, root=products / label)
+                                                      for label in ("named", "seeded")),
+                                       tests=("fixture.witness",))
+            return dispatch.Dispatch(output, checkout=self.b, owner="fixture", revision="fixture",
+                                     inputs=(self.b / source,), producers=(check, verify, named, seeded),
+                                     commands=(command,))
+
+        with self.in_checkout(self.b), patch.object(dispatch, "_origin", return_value=formal_origin):
+            blocked = plan("blocked")
+            blocked.produce("verify")
+            with self.assertRaisesRegex(ValueError, "missing portable witness"):
+                blocked.produce("check")
+        fresh = self.fresh_exit(reason=check.reason)
+        with self.in_checkout(self.b), patch.object(dispatch, "_origin", return_value=formal_origin):
+            session = plan("accepted")
+            session.produce("check")
+            session.produce("verify")
+            self.assertEqual(session._done["producers"]["check"]["origin"], fresh)
+            self.assertEqual(session._done["producers"]["verify"]["origin"]["manifest"], search["manifest"])
+        self.assertEqual([argv[1:3] for argv, _, _ in self.solves],
+                         [["quint", "check"], ["quint", "verify"], ["quint", "check"]])
+
+    def test_foreign_row_argv_cannot_borrow_witness_after_manifest_change(self):
+        self.statuses = [0]
+        origin = self.invoke(self.a)
+        witness, = self.directory.glob("portable-*.json")
+        original = formal_evidence.read(witness)
+        manifest = Path(origin["manifest"]["path"])
+        row = formal_evidence.read(manifest)
+        index = self.store / (origin["requestedKey"] + ".json")
+        for argv in ([str(self.b / "bin/raven"), *row["argv"][1:]],
+                     [*row["argv"][:-1], "models/Other.qnt"], [*row["argv"], "--extra"]):
+            with self.subTest(argv=argv):
+                formal_evidence.write(manifest, dict(row, argv=argv), replace=True)
+                desc = formal_evidence.describe(manifest)
+                formal_evidence.write(index, {"manifest": desc}, replace=True)
+                copy = witness.with_name(f"portable-{desc['sha256']}.json")
+                formal_evidence.write(copy, dict(original, manifest=desc))
+                index_bytes = index.read_bytes()
+                with self.assertRaisesRegex(ValueError, "portable witness argv differs"):
+                    self.invoke(self.b, ["--reuse-only", *self.check])
+                self.assertEqual(index.read_bytes(), index_bytes)
+        self.assertEqual(len(self.solves), 1)
+
+    def test_same_checkout_witness_accepts_changed_operand_and_selected_path(self):
+        self.statuses = [0]
+        self.invoke(self.a)
+        moved = self.base / "raven-home/raven"
+        moved.parent.mkdir()
+        shutil.copyfile(self.a / "bin/raven", moved)
+        with self.in_checkout(self.a), patch.object(formal, "selected_raven",
+                                                   return_value=(moved, self.a / "vendor/raven")):
+            argv = ["--reuse-only", *self.check[:-1], str(self.a / self.check[-1])]
+            indexed = formal_origin.run(argv)
+            self.assertEqual(indexed["mode"], "indexed")
+            self.assertIsNone(formal_origin.revalidate(indexed))
+        self.assertEqual(len(self.solves), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
