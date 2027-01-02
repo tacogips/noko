@@ -144,7 +144,9 @@ It takes well under a second and needs no built archive.
 ## Left open
 
 - Stores written before 2026-12-26 hold PDF pins `3f5bd433…` and `65cb9252…`. They were already unreadable at the base. Two more `old` lines would open them: owner's decision.
-- App shortcuts use key positions (`odin/appshell/input.odin:99-105`). Gekko now advises `ime.command_key` for letters. This changes behaviour on other layouts.
+- Resolved. App shortcut letters follow Command characters through
+  `shortcut_letter` in `odin/appshell/input.odin`. Digits retain their
+  physical positions. See [Input in the app shell](noko-app-shell.md).
 - Cancelling a kept Miko conversation, `connect`, a minimum window size and full screen are features for later slices.
 - `verify:native-raven-paths` cannot pass in a fresh clone, because its bundles are untracked. This was so at the base. Track fixtures or generate them: owner's decision.
 - The whole test runs later with the next Raven.

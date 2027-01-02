@@ -522,13 +522,24 @@ has freed room; the next `Shown` then lets the screen ask again.
 A `Click` is a release over the target that got the press. Hover does nothing.
 Losing focus calls `ui.deactivate`, getting it `ui.activate`.
 
-| Key | Effect |
+Only `.Down` events can dispatch. Other key event kinds return false.
+Shortcuts require Command with neither Control nor Option. Shift and repeat
+are allowed.
+
+| Shortcut | Effect |
 | --- | --- |
-| Command-1 to 9 | screen |
-| Command-R | refresh |
-| Command-W | `window.perform_close` |
-| Command-Q | intent quit |
-| other | `Key` event to the active screen |
+| Physical Command-1 to 9 | Select the corresponding section if it exists |
+| Command character `r` | Refresh |
+| Command character `w` | Consume the event and call `window.perform_close` if a window exists |
+| Command character `q` | Set quit intent |
+
+Physical digits take precedence. An unavailable digit goes to ordinary
+handling without character lookup. For other positions with a borrowed event,
+`ime.command_key` resolves it synchronously. Missing, multiple or unrelated
+characters go to ordinary handling. Positional R/W/Q are used only when the
+event is nil and there is no window. If `shell_current` holds, an unhandled
+down reaches the active screen as a `Key` event with its original key code,
+modifiers and repeat flag.
 
 **Turn.** `shell_turn` is the callback of `run_resident`:
 

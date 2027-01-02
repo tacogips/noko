@@ -65,45 +65,26 @@ timeout and 130 for cancellation. There is no remote dispatch or automatic
 retry. The offline tests exercise a local script in place of Claude Code.
 Compatibility with a live version of Claude Code remains unverified.
 
-## Local PDF reader
+## Local PDF commands on macOS
 
 The Rust binaries at `3c7ee38` shared `crates/plugins/pdf/cli`. The
 `noko-pdf-reader` process used its reader role. The `noko-pdf` process
 also exposed write operations from `cli-full`.
 
-| Rust operations | Current Odin scope |
+| Family | Native commands and effects |
 | --- | --- |
-| `info`, `pages`, `text` | Read a single local document and write JSON to stdout. |
-| `outline` | `noko pdf outline FILE` reads the bookmarks of a single local document. The syntax of the Rust command is not kept. See below. |
-| `attachments`, `images`, `validate` | Deferred. A successful read does not certify PDF conformance. |
-| `extract-attachments`, `extract-images` | Excluded because they create files. |
-| `workflow-read`, `workflow-write` | The old plugin envelopes are outside this command. |
-| Merge, split, page edits, metadata changes, optimization, encryption and decryption | Outside the read-only command. |
+| Reader | `info`, `pages`, `text`, `outline` read one local PDF and report JSON. |
+| Inspection | `validate`, `attachments`, `images` check a simple unencrypted classic-xref subset and report the page count or an inventory. A successful check certifies neither general conformance nor safety. |
+| Extraction | `extract-attachments`, `extract-images` check the same subset and can publish decoded attachments or raw image samples under an existing private directory. |
+| PDF writes | `merge`, `split`, `extract-pages`, `delete-pages`, `reorder`, `rotate`, `set-metadata`, `clear-metadata`, `optimize`, `encrypt`, `decrypt` create new PDFs. |
+| Historical plugin commands | `workflow-read` and `workflow-write` used the Rust plugin envelopes and are outside the native PDF command. |
 
-`pdf outline` takes only the file name. It prints `{"schema":"noko.pdf.outline/1",
-"pageCount":N,"items":[{"title":"...","level":0,"page":1}]}` on one line. Items follow
-document order, a first child before the next sibling, and duplicate titles are kept.
-`title` is UTF-8, including Japanese. `level` is the nesting depth of the bookmark in
-the tree, from 0 at the top to 15; deeper bookmarks are skipped and levels are never
-renumbered, so a child of an untitled (omitted) bookmark keeps its depth. `page` is
-one-based, or `null` when the destination is missing, dangling, remote, not a page of
-this file or of an unsupported form. A valid file without bookmarks gives
-`"items":[]`. Actions are never run and nothing is synthesized from page content.
-The reader borrows the one document opened for the command and stops at 20,000
-bookmarks, 16 MiB of titles or a fixed work budget (exit 5). Encrypted files,
-including ones that open without a password, are refused (exit 6) before any
-outline access. The syntax of the Rust `outline` command is not kept: there are
-no `--pages`, password or output options. Source review of the Rust
-`outline.rs` and its help was not possible in this checkout; no parity with the
-Rust output is claimed.
+Root `noko --help` lists `info`, `pages`, `text` and `outline`.
+See `noko pdf --help` for all forms.
+The [inspection design](docs/migration/noko-pdf-inspection.md) and
+[write design](docs/migration/noko-pdf-write.md) describe the supported PDF
+subsets and output contracts.
 
-The original code supported password inputs, repair policies and a worker
-supervisor. The native reader processes a bounded snapshot of a local file.
-There is no worker deadline or memory sandbox around macOS framework code.
-Use trusted documents. Text extraction reads the text layer only. Image-only
-pages require separate OCR.
-
-The PDF command uses Core Graphics and PDFKit. It never launches Miko.
 For a local example with at least three pages, run these commands.
 
 ```sh
@@ -113,20 +94,74 @@ For a local example with at least three pages, run these commands.
 .raven/bin/noko pdf outline book.pdf
 ```
 
-Page numbers start at one. Ranges are inclusive. Selection order is
-preserved and overlapping ranges are rejected. Omit `--pages` to read
-all pages. Each successful command produces one JSON document. The
-schemas are `noko.pdf.info/1`, `noko.pdf.pages/1`, `noko.pdf.text/1` and
-`noko.pdf.outline/1`.
-Text output reports `truncated` if the budget cuts extraction short.
-The budget counts UTF-8 bytes before JSON escaping and defaults to 1 MiB.
-The reader stops at a Unicode scalar boundary. The maximum is 16 MiB.
+Reader schemas are `noko.pdf.info/1`, `noko.pdf.pages/1`, `noko.pdf.text/1`
+and `noko.pdf.outline/1`. Page numbers start at one. Ranges are inclusive.
+Selection preserves the given order and rejects overlaps. Pages and text
+read all pages by default, subject to the 10000 selected-page cap.
+Reader documents have at most 100000 pages. Explicit SPEC allows 32 items
+and 512 bytes. Text output reports `truncated` when the budget cuts
+extraction short. The budget counts UTF-8 bytes before JSON escaping,
+defaults to 1 MiB and has a maximum of 16 MiB. The reader stops at a Unicode
+scalar boundary. Text extraction reads the text layer. Image-only pages
+require separate OCR.
 
-Use a regular, unencrypted file of up to 64 MiB and 100,000 pages.
-A request can select at most 10,000 pages in 32 ranges. Exit code 2
-indicates invalid arguments or a page outside the document, 3 a refused
-file type, 4 invalid content, 5 a limit violation, 6 encryption and
-7 an input failure. Execution and output errors return 1.
+`pdf outline` takes only the file name. It prints `{"schema":"noko.pdf.outline/1",
+"pageCount":N,"items":[{"title":"...","level":0,"page":1}]}` on one line. Items
+follow document order, a first child before the next sibling, and duplicate
+titles are kept. Titles are nonempty UTF-8. `level` is the nesting depth from
+0 to 15. Deeper bookmarks are skipped, untitled nodes are omitted, and
+children keep their original levels. `page` is one-based or `null` for an
+unresolved, remote or unsupported target. A valid file without bookmarks gives
+`"items":[]`. Outline reads bookmarks without running actions or synthesizing
+bookmarks from page content. Its bounds include 20000 emitted bookmarks, 16 MiB
+of titles and a work budget. Even encrypted files that open without a password
+are refused. Outline accepts no page filter, password or output option.
+
+For the following examples, use a supported simple unencrypted two-page
+`simple.pdf`, a working directory under your control and unused `parts` and
+`turned.pdf` names. Set `ROOT` to an existing absolute directory you own with
+mode 0700, no symlinks in its path and no `images` child.
+
+```sh
+.raven/bin/noko pdf validate simple.pdf
+.raven/bin/noko pdf extract-images --output-dir "$ROOT" simple.pdf
+.raven/bin/noko pdf split simple.pdf --ranges '1;2-' --output-dir parts
+.raven/bin/noko pdf rotate simple.pdf --pages 1 --degrees 90 --output turned.pdf
+```
+
+Inspection results use `noko.pdf.<verb>/1`. Validate reports `valid: true`,
+`findings: []` and `pageCount`. Attachments and images report inventories.
+Extraction requires `--output-dir DIR` before FILE. Its `files` entries
+describe numbered `.bin` files in the new `attachments` or `images` child.
+An empty inventory still requires an absent child and creates nothing.
+Inspection limits include 1024 pages, 256 inventory occurrences including
+repeats, 8 MiB per encoded or decoded stream and 16 MiB of extracted payloads.
+
+Split creates a new directory and writes `part-1.pdf` onward. All other
+writers, including `extract-pages`, require a new `--output FILE`. Writers
+accept relative destinations with existing parents and never replace an
+existing path or change an input. Merge accepts 2-64 inputs. Writer limits
+include 256 MiB total input, 10000 pages per source or output, 1000 parts,
+65536 bytes per page list, 512 MiB per output and 4 GiB total output.
+Write results use `noko.pdf.write/1` with `operation`, `result.warnings`
+and `outputs`. Only `decrypt` accepts supported encrypted inputs.
+Page subsets can lose the structure tree and page labels. Page removal is
+not a redaction tool because shared resources can survive.
+
+Use regular local files up to 64 MiB each. The PDF command uses Core Graphics
+and PDFKit. It never launches Miko. There is no worker deadline or memory
+sandbox around the framework code. Use trusted documents and treat PDF text
+and extracted content as untrusted data.
+
+Success prints one JSON line. Exit 0 means success or help, and 1 covers
+internal, memory or stdout failure. Exit 2 covers usage and page selection
+errors, 3 a refused file type or an extraction or write destination collision,
+4 empty input or damaged or unsupported PDF, 5 a limit and 6 encryption
+refusal or a missing or wrong password for decrypt. Exit 7 covers input
+failures and extraction or PDF write I/O. Extraction and writes can leave
+private staging files. Confirmation or reporting can fail after publication,
+so inspect the destination before retrying. Failed stdout can leave partial
+JSON.
 
 ## Inspecting a local workflow
 

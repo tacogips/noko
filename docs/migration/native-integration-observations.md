@@ -2427,3 +2427,46 @@ running. The tests themselves took 3.74 seconds (uchc483 and ucht509).
 This evidence covers the preflights and package tests. It leaves the
 Desk counterexample, replay ownership, dependency boundaries, native
 observations, formal comparisons and the final integrated run open.
+
+## Native repair staging at `155646bd6` on 2027-01-02
+
+For a Topics reader part, Busy, Busy, Failed, Busy now gives counts
+1, 2, 0, 1. In the registered shortcut hook, physical Q resolving to
+`x` reaches the screen without setting quit intent.
+
+On the instance read paths, `read_image` closes each acquired image
+descriptor once before returning bytes or retrying an unlinked image.
+Only a successful close permits that retry, with 16 attempts and `.Busy`
+on exhaustion. A close failure alone returns `.IO`, frees unpublished
+bytes and stops reopening. `view_fill` closes its acquired root once and
+checks the result before returning success, even when the image is absent.
+`read_view` releases a failed view. Earlier errors take precedence at
+both close boundaries.
+
+- Before joining, `tbold548.log` ran `a459fee29`'s `parts_read_on_change`
+  against `170f252e7` and exited 1 as expected by the control. After Failed,
+  the counter was 2 where the test expected 0. `tbunit546.log` passed 32
+  Topics tests at `a459fee29`. `icunit548.log` passed 27 instances package
+  tests at `136c654e6`, including the close cases in
+  `a_view_is_one_coherent_image`. Both suites exited 0.
+- `keyunit549.log` at `92918b91d` passed 20 appshell tests with exit 0.
+  The driver check exited 1 on the modifier bit-set cast. After the
+  driver-only byte transmute at `2b5bec22f`, `keydrv550.log` records check
+  and build exits of 0 and PASS for 18 main-thread windowless hook cases.
+  Live layout and full shell acceptance remain open.
+- At `155646bd6`, `consumer552.log` records a successful `noko-app` check
+  and 163 screen tests across Instances (27), Operations (17), Runs (23),
+  Flows (35), Timeline (29) and Topics (32). The Topics suite repeats the
+  earlier 32, leaving 131 additional screen tests. `host554.log` records
+  61 tests across `noko-app` (6), Settings (23), desktopjobs (26) and
+  selected `noko` CLI instance tests (6). `web554.log` records 61 across
+  webgraphql (1), webhost (30) and webcli (30). All groups exited 0.
+  The joined logs cover 285 package tests. Adding the separate instances
+  package (27) and appshell (20) results gives 332 distinct package tests
+  across revisions, with the 18 driver cases counted separately.
+- At `155646bd6`, `safety552.log` records PASS with zero findings and
+  seven Odin example tests. `modes552.log` records PASS for check modes.
+
+Package boundaries, the complete Topics, shell and instance gates,
+downstream acceptance, formal verdicts, production replays, fault controls
+and the final integrated run remain open.
