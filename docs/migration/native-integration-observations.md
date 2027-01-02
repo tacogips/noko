@@ -2603,3 +2603,28 @@ The private harnesses provide observational evidence only. These observations
 decide or waive no full native, historical-equivalence, Raven-dependent
 formal, release or integration gate, and no individual D48–D59 migration
 or ledger disposition.
+
+## D51, D53, D56 — copied family 8
+
+The private harness in `d51run794` expected a completed read immediately
+after copying family 8. That expectation was wrong. A family records its
+store directory’s device and inode. A copy with a different inode must
+be refused (`docs/migration/noko-child-reservation.md:60-64`,
+`odin/runhost/family_darwin.odin:898-908`). The original read succeeded.
+The copy returned `SESSION_STORE_ERROR` before damage or the final privacy
+scan. The harness still failed. That error alone cannot identify which
+check fired then. The six fresh `d51run795` cases remain separate.
+
+`fam855.log` records 240 fresh CLI reads across six spellings and four
+output modes. Family 8 completed in the original directory, after a rename
+and after restoration. Its same-device copy had matching contents and
+modes but a different inode. It returned `SESSION_STORE_ERROR` both beside
+the original and at the original path (exit 1, empty stderr). Singleton 7
+completed in all five positions. The sampled trees were unchanged across
+each batch. This CLI observation leaves all gates and dispositions unchanged.
+
+`bpair850.log` records the CLI build at
+`629fb0f175b018dcd7bfc909835dc6d10e234034` with the existing storage worker.
+The observation used that pair at
+`1b704f941a75413f9a0e3e7edcdc67bc2c78fa08`, which changed only one
+unrelated report cell (`docs/migration/noko-p3-ledger-discrepancies.md:99`).
