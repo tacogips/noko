@@ -218,6 +218,25 @@ input_bounds_are_enforced :: proc(t: ^testing.T) {
 	for bad in ([]string{"", "  ", "default", "a\nb", "a\x7fb"}) {
 		testing.expect(t, !models_add(&m, bad), bad)
 	}
+	for bad in ([]string{
+		"\t", "\n", "\v", "\f", "\r", " ", "\u0085", "\u00a0", "\u1680",
+		"\u2000", "\u2001", "\u2002", "\u2003", "\u2004", "\u2005", "\u2006",
+		"\u2007", "\u2008", "\u2009", "\u200a", "\u2028", "\u2029", "\u202f",
+		"\u205f", "\u3000", " \u1680\u3000", "a\xff", "a\u0085",
+	}) {
+		testing.expect(t, !valid_custom_model_input(bad), bad)
+		testing.expect(t, !models_add(&m, bad) && m == Models{}, "invalid input leaves declarations untouched")
+	}
+	legacy_blank :: "\u3000"
+	testing.expect(t, valid_model(legacy_blank) && valid_label(legacy_blank), "stored model and label validation stay separate")
+	legacy := Models{count = 1}
+	legacy.items[0], _ = text_make(legacy_blank)
+	before := legacy
+	testing.expect(t, !models_add(&legacy, legacy_blank) && legacy == before, "explicit legacy duplicate is refused")
+	for id in ([]string{"\u200b", "\ufeff", "\u3000試験 モデル\u00a0"}) {
+		testing.expect(t, models_add(&legacy, id), "valid declaration")
+		testing.expect_value(t, text_of(&legacy.items[legacy.count - 1]), id)
+	}
 	for i in 0 ..< MAX_CUSTOM {
 		b := [2]u8{'m', u8('A' + i)}
 		testing.expect(t, models_add(&m, string(b[:])))
@@ -245,4 +264,23 @@ input_bounds_are_enforced :: proc(t: ^testing.T) {
 	testing.expect(t, !fits, "257 bytes refused")
 	testing.expect(t, valid_model(string(long[:256])) && !valid_model(string(long[:257])))
 	testing.expect(t, valid_label(string(long[:128])) && !valid_label(string(long[:129])))
+	testing.expect(t, valid_custom_model_input(string(long[:256])) && !valid_custom_model_input(string(long[:257])))
+
+	cur := configured()
+	defer free(cur)
+	apply(t, cur, command(.Add, 0, "fixture", .OpenAI, {"old"}))
+	next := new(Snapshot)
+	defer free(next)
+	request := Replacement{
+		grant = {namespace = "local", id = "fixture", rights = {.Add, .Remove}},
+		expected = 1,
+		id = "fixture",
+		driver = .OpenAI,
+		custom = []string{"valid", legacy_blank},
+	}
+	testing.expect_value(t, decide_replacement(cur, "local", &request, next), Reason.Bad_Value)
+	testing.expect(t, next^ == cur^, "a blank after a valid declaration leaves replacement state untouched")
+	request.expected = 0
+	testing.expect_value(t, decide_replacement(cur, "local", &request, next), Reason.Stale)
+	testing.expect(t, next^ == cur^, "the direct replacement revision guard still precedes input validation")
 }

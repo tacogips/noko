@@ -393,7 +393,7 @@ provider_decode :: proc(op: pv.Op, field: string, args: gql.Value) -> (cmd: pv.C
 			if len(list.items) > pv.MAX_CUSTOM {return}
 			has_models = true
 			for item in list.items {
-				if item.kind != .String || !pv.valid_model(item.s) {return}
+				if item.kind != .String || !pv.valid_custom_model_input(item.s) {return}
 				known := false
 				for m in models[:count] {
 					if m == item.s {known = true}

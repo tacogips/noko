@@ -102,6 +102,20 @@ valid_model :: proc(s: string) -> bool {
 	return s != "default" && text_ok(s, MAX_MODEL)
 }
 
+// Newly declared custom IDs must contain a rune outside Unicode White_Space.
+valid_custom_model_input :: proc(s: string) -> bool {
+	if !valid_model(s) {return false}
+	for r in s {
+		switch r {
+		case 0x09 ..= 0x0D, 0x20, 0x85, 0xA0, 0x1680, 0x2000 ..= 0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000:
+			continue
+		case:
+			return true
+		}
+	}
+	return false
+}
+
 // Nonblank bounded UTF-8 without controls.
 valid_label :: proc(s: string) -> bool {
 	return text_ok(s, MAX_LABEL)
@@ -136,7 +150,7 @@ accepts_env :: proc "contextless" (d: Driver) -> bool {
 // Append one declaration in first-occurrence order. False for an invalid ID or
 // when the unique bound is exceeded.
 models_add :: proc(m: ^Models, id: string) -> bool {
-	if !valid_model(id) {return false}
+	if !valid_custom_model_input(id) {return false}
 	for i in 0 ..< m.count {
 		if text_of(&m.items[i]) == id {return true}
 	}

@@ -465,7 +465,7 @@ provider_replace :: proc(loc: ^lc.Locator, args: ^Provider_Args, expected: u64, 
 	if !ok || !pv.valid_id(args.id) {return provider_fail(.Bad_Value)}
 	if .Env in args.seen && !pv.valid_env(args.env) {return provider_fail(.Bad_Value)}
 	for model in args.models[:args.model_count] {
-		if !pv.valid_model(model) {return provider_fail(.Bad_Value)}
+		if !pv.valid_custom_model_input(model) {return provider_fail(.Bad_Value)}
 	}
 	request := pv.Replacement{
 		grant = {namespace = args.actor, id = args.id, rights = {.Add, .Remove}},

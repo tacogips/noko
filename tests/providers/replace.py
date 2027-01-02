@@ -231,6 +231,12 @@ def round_trip(f):
     reopen(f, 8, "anthropic", models, others, env=KEY)
     f.refresh("typed", 8)
     previous, _ = reopen(f, 9, "anthropic", models, others, env=KEY, observed=True)
+    before = f.db.read_bytes()
+    f.outcome(f.call(*replace_args(9), *declarations("valid", "\u3000")),
+              2, "noko: error: provider: bad_value\n")
+    require(f.db.read_bytes() == before, "mixed replacement changed private DB bytes")
+    after, _ = reopen(f, 9, "anthropic", models, others, env=KEY, observed=True)
+    require(after == previous, "mixed replacement changed the observed row")
     f.ok(*replace_args(9), *supplied)
     equal, _ = reopen(f, 10, "anthropic", models, others, env=KEY, observed=True)
     require(equal["observations"] == previous["observations"], "equal replacement changed observation")
@@ -259,6 +265,15 @@ def refusals(f):
     base = replace_args(11)
     before = f.db.read_bytes()
     require(f.read("list")["revision"] == "11", "wrong refusal baseline")
+    state = f.state()
+    listed = f.read("list")
+    shown = f.read("show", "typed")
+    foreign = f.read("list", actor="other")
+    for blank in ("\u3000", "\u00a0", " \u1680\u3000"):
+        f.outcome(f.call(*base, *declarations(blank)), 2, "noko: error: provider: bad_value\n")
+        require(f.db.read_bytes() == before and f.state() == state, "blank replacement changed the store")
+        require(f.read("list") == listed and f.read("show", "typed") == shown
+                and f.read("list", actor="other") == foreign, "blank replacement changed the reopened views")
     for flag in ("--id", "--model", "--label", "--kind", "--base-url", "--executable",
                  "--proxy", "--account", "--clear", "--api-key", "--password", "--output",
                  "--operation", "--unknown"):

@@ -718,6 +718,18 @@ def typed(env):
     revision = head()
     before = env.database()
     base = {"instanceId": "typed"}
+    cli_add = ("add", "--id", "blank-input", "--driver", "openai")
+    cli_update = ("update", "typed")
+    for blank in ("\u3000", "\u00a0", " \u1680\u3000"):
+        for args in (cli_add, cli_update):
+            env.refused(2, "bad_value", *args, "--custom-model", blank, "--expected-revision", str(revision))
+            check(head() == revision and env.database() == before, "blank CLI input leaves head and bytes untouched")
+        for operation, values in (
+            ("add", {"instanceId": "blank-input", "driver": "openai", "customModels": [blank]}),
+            ("update", {**base, "label": "Refused", "customModels": ["valid", blank]}),
+        ):
+            check(save(env, operation, values, revision) == FAILED, f"blank typed {operation} is refused")
+            check(head() == revision and env.database() == before, "blank typed input leaves head and bytes untouched")
     for extra in ({"account": ""}, {"providerName": "x"}, {"providerProxy": "http://127.0.0.1:9"},
                   {"driver": "codex"}, {"driver": ""}, {"label": "  "}, {"label": "a\nb"}, {"label": "x" * 129},
                   {"apiKeyEnvironment": ""}, {"apiKeyEnvironment": "sk-literal"}, {"customModels": ["ok", ""]},
@@ -772,6 +784,84 @@ def typed(env):
           "an exhausted head refuses an update")
     path.write_bytes(recreated)
     env.ok("remove", "typed", "--expected-revision", str(present))
+
+    for schema, snapshot in ((1, legacy), (2, current)):
+        fixture = Env(env.base, env.bin, f"blank-schema-{schema}")
+        legacy_blank_models(fixture, schema, snapshot, revision)
+
+
+def legacy_blank_models(env, schema, snapshot, revision):
+    path = env.root / "dev" / "providers.db"
+    path.write_bytes(snapshot)
+    path.chmod(0o600)
+    env.ok("refresh", "typed", "--expected-revision", str(revision))
+    revision += 1
+    blank = "\u3000"
+    db = sqlite3.connect(path)
+    try:
+        seeded = db.execute("UPDATE models SET model=? WHERE namespace=? AND id=? AND position=?",
+                            (blank, "local", "typed", 0))
+        check(seeded.rowcount == 1, "seed exactly one historically admissible declaration")
+        db.commit()
+    finally:
+        db.close()
+
+    columns = "driver, env" if schema == 1 else "driver, env, label"
+    registration = private_row(env, columns)
+    others = untouched(env)
+    foreign = env.view(actor="other")
+    label = None if schema == 1 else "Second"
+
+    def reopen(expected, models):
+        listing = env.view()
+        shown = json.loads(env.ok("show", "typed", "--output", "json"))
+        row = shown["provider"]
+        check(shown["revision"] == listing["revision"] == str(expected), f"schema {schema} reopens at expected head")
+        check([p for p in listing["providers"] if p["id"] == "typed"] == [row]
+              and row["custom_models"] == [{"id": model} for model in models],
+              f"schema {schema} CLI reads exact declarations")
+        catalog = env.graphql("list", '{ modelCatalog(providerInstanceId:"typed") { providers { label models { id } } } }')
+        check(catalog == {"data": {"modelCatalog": {"providers": [
+            {"label": label, "models": [{"id": model} for model in models]}]}}},
+              f"schema {schema} typed view reads exact declarations", catalog)
+        check(private_row(env, columns) == registration and untouched(env) == others
+              and env.view(actor="other") == foreign, f"schema {schema} keeps the registration and unrelated rows")
+
+        db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
+        try:
+            check(db.execute("PRAGMA user_version").fetchone() == (schema,), "schema version stays fixed")
+            declarations = db.execute("SELECT position, model FROM models "
+                                      "WHERE namespace='local' AND id='typed' ORDER BY position").fetchall()
+            check(declarations == list(enumerate(models)), "private declarations keep their exact bytes and order")
+            observation = db.execute("SELECT driver, state, observed_at FROM observations "
+                                     "WHERE namespace='local' AND id='typed'").fetchone()
+        finally:
+            db.close()
+        return row, observation
+
+    old_row, observation = reopen(revision, [blank])
+    check(observation is not None and old_row["availability"] == "unknown", "legacy row starts with a report")
+    before = env.database()
+    base = {"instanceId": "typed"}
+    env.refused(2, "bad_value", "update", "typed", "--custom-model", blank, "--expected-revision", str(revision))
+    check(env.database() == before, "CLI resupply leaves the legacy database byte-identical")
+    check(save(env, "update", {**base, "customModels": [blank, blank]}, revision) == FAILED,
+          "typed resupply fails even for an exact legacy duplicate")
+    check(env.database() == before and reopen(revision, [blank]) == (old_row, observation),
+          "refused resupply preserves the legacy row and report")
+
+    patch = base if schema == 1 else {**base, "customModels": None}
+    reply = save(env, "update", patch, revision)
+    check((reply.get("data") or {}).get("saveProviderInstance", {}).get("revision") == str(revision + 1),
+          "omission or null accepts the historical declaration", reply)
+    check(reopen(revision + 1, [blank]) == (old_row, observation), "patch keeps the exact legacy row and report")
+
+    padded, unpadded = "\u3000試験 モデル\u00a0", "試験 モデル"
+    reply = save(env, "update", {**base, "customModels": [padded, padded, unpadded]}, revision + 1)
+    check((reply.get("data") or {}).get("saveProviderInstance", {}).get("revision") == str(revision + 2),
+          "valid explicit correction advances once", reply)
+    row, observation = reopen(revision + 2, [padded, unpadded])
+    check(observation is None and row["availability"] is None, "correction drops only the target's obsolete report")
 
 
 def contention(env):
