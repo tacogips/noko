@@ -666,6 +666,31 @@ class AuditControls(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "stale witness"):
             audit.special_cli(source, routes, {})
 
+    def test_provider_help_requires_exact_add_update_row(self):
+        spec = audit.WITNESSES["provider-help"]
+        self.assertEqual((spec.path, spec.first, spec.last, spec.sha),
+                         ("tests/help_guides/check.py", 73, 73, "11174efc7f099330"))
+        citation = "guide check expects add and update spellings at tests/help_guides/check.py:73–73 #11174efc7f099330"
+        self.assertEqual(audit.witness(self.sources, spec), citation)
+        [provider] = [
+            row for row in self.report["ledgers"]["cli-differences"]
+            if row["key"] == ["uncatalogued_live_leaves", "noko provider save"]
+        ]
+        self.assertEqual(provider["current"]["alternative_evidence"][1], citation)
+
+        with self.assertRaisesRegex(
+            ValueError,
+            r"^stale witness: tests/help_guides/check[.]py:70–70 \(guide check expects add and update spellings\)$",
+        ):
+            audit.witness(self.sources, replace(spec, first=70, last=70))
+        row = '    "provider": "list show add update refresh remove serve",\n'
+        changed = self.edit(spec.path, row, row.replace("update", "save"))
+        with self.assertRaisesRegex(
+            ValueError,
+            r"^stale witness: tests/help_guides/check[.]py:73–73 \(guide check expects add and update spellings\)$",
+        ):
+            audit.witness(changed, spec)
+
     def test_refusal_cannot_substitute_for_success(self):
         path = "tests/session_activity/check.py"
         source = self.edit(path, 'check(code == 0 and err == "" and out.endswith',

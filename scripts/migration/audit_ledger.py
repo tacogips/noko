@@ -1304,7 +1304,7 @@ WITNESSES = {
         'parser accepts add and update and rejects unrecognized save'),
     'provider-main': LineWitness('odin/cmd/noko/providers_cli_darwin.odin', 397, 403, 'f83884f2988114d1',
         'parse failure returns usage'),
-    'provider-help': LineWitness('tests/help_guides/check.py', 70, 70, '11174efc7f099330',
+    'provider-help': LineWitness('tests/help_guides/check.py', 73, 73, '11174efc7f099330',
         'guide check expects add and update spellings'),
     'provider-state': LineWitness('tests/providers/check.py', 183, 200, 'f7b434961d78d9a3',
         'alternative create/update, stale admission, and reread'),
