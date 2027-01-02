@@ -19,6 +19,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import check_modes
+import fault_controls
 
 SANDBOX = ["/usr/bin/sandbox-exec", "-p", "(version 1) (allow default) (deny network*)"]
 VET = ["-vet", "-vet-nil-deref", "-vet-uninitialized", "-vet-atomic-access"]
@@ -48,10 +49,13 @@ def stage(work):
     for source in (ROOT / "odin/publicturns").glob("*.odin"):
         if source.name.endswith("_test.odin"):
             continue
-        content, replaced = OPS.subn("typed_fixture_ops()", source.read_text())
-        if replaced:
-            splices[source.name] = replaced
-        (compose / source.name).write_text(content)
+        dest = compose / source.name
+        shutil.copyfile(source, dest)
+        matches = OPS.findall(source.read_text())
+        if matches:
+            for match in matches:
+                fault_controls.adapt(dest, match, "typed_fixture_ops()")
+            splices[source.name] = len(matches)
     if splices != {"decision.odin": 1, "publicturns.odin": 1}:
         raise RuntimeError(f"publicturns Ops initializers changed; reconcile the offline splices: {splices}")
     shutil.copyfile(HERE / "templates/peer.odin", compose / "typed_fixture_peer.odin")

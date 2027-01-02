@@ -10,8 +10,10 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "tests"))
 
+import check_modes
 import native_tests
 import proof_dispatch as dispatch
 from odin_paths import build_dir
@@ -142,6 +144,8 @@ def negative_log(selector, status, output):
     )
     started = rf"{RUNNER_INFO}Test #(?P<test>[0-9]+) {re.escape(name)} changed state to Running\.\n"
     failed = rf"{RUNNER_INFO}Test #(?P=test) {re.escape(name)} changed state to Failed\.\n"
+    if not check_modes.controls():
+        raise ValueError("Inbox negative transcript requires controls")
     diagnostics = error_line(MUTANT_SITES[selector], difference)
     if target:
         diagnostics += error_line(REPLAY_SITE, f"inboxproof replay failed at {target}")
@@ -163,6 +167,8 @@ def negative_log(selector, status, output):
 
 def mutant_child(selector, argv):
     """Retain the raw testing transcript and an exact diagnostic verdict."""
+    if not check_modes.controls():
+        raise ValueError("Inbox mutant child requires controls")
     require(selector in {item[0] for item in ledger.MUTANTS} and os.environ.get(MUTANT_ENV) == selector,
             "unplanned Inbox mutant")
     result = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
@@ -223,7 +229,7 @@ def native_plan(directory, scratch, modes, odin, build_env):
                 env[ITF_ENV] = str(products)
             select = f"{FIXTURE_FAILURE}|{CORPUS_LINE}|{VERDICT_LINE}"
             lines = corpus_lines(kind) if kind else ()
-            if mutant:
+            if mutant and check_modes.controls():
                 env[MUTANT_ENV] = mutant
                 child = (sys.executable, "-B", str(HERE / "check.py"), "--mutant-child", mutant, *child)
                 lines = (f"inboxproof checked mutant {mutant}",)
@@ -250,13 +256,16 @@ def native_plan(directory, scratch, modes, odin, build_env):
         commands.append(command("inventory", (ledger.INVENTORY,), kind="inventory"))
         commands.append(command("history", (ledger.HISTORY,), archive=True))
         baseline = command("baseline", (ledger.REPLAY,), "replay", kind="replay")
-        negative = tuple(command(selector, (ledger.REPLAY,), "replay", kind="replay", mutant=selector)
-                         for selector, _, _ in ledger.MUTANTS)
-        restored = command("restored", (ledger.REPLAY,), "replay", kind="replay")
-        commands.extend((baseline, *negative, restored))
-        mutations.append(dispatch.Mutation(f"{mode}-comparators", (baseline.label,),
-                                          tuple(entry.label for entry in negative),
-                                          (restored.label,), env_key=MUTANT_ENV))
+        if check_modes.controls():
+            negative = tuple(command(selector, (ledger.REPLAY,), "replay", kind="replay", mutant=selector)
+                             for selector, _, _ in ledger.MUTANTS)
+            restored = command("restored", (ledger.REPLAY,), "replay", kind="replay")
+            commands.extend((baseline, *negative, restored))
+            mutations.append(dispatch.Mutation(f"{mode}-comparators", (baseline.label,),
+                                              tuple(entry.label for entry in negative),
+                                              (restored.label,), env_key=MUTANT_ENV))
+        else:
+            commands.append(baseline)
     return tuple(commands), tuple(mutations)
 
 

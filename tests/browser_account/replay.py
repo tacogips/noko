@@ -36,7 +36,7 @@ MAX_SIM_STEPS = 40
 
 # (row, op, arg, host, changed field, model value, native value).
 # The first three mutants diverge before the later readiness violation.
-MUTANTS = {
+COUNTEREXAMPLE_CUTS = {
     "numericOrigin": (1, "parse", "numeric_origin", "none", "result", "parsed", "exit_2"),
     "wrongPort": (4, "bind", "wrong_port", "none", "result", "bound", "exit_1"),
     "mixedGrant": (2, "mount", "grant", "none", "result", "mounted_mixed", "exit_2"),
@@ -159,7 +159,7 @@ def reviewed_inventory(model):
         require(len(matched) == count and len(set(matched)) == count, f"wrong {group} run inventory")
         groups[group] = set(matched)
     require(set.union(*groups.values()) == set(runs), "unclassified account model run")
-    require(groups["mutant"] == {name + "_counterexample_run" for name in MUTANTS},
+    require(groups["mutant"] == {name + "_counterexample_run" for name in COUNTEREXAMPLE_CUTS},
             "mutant witnesses differ from the reviewed divergence cuts")
     return groups
 
@@ -233,7 +233,7 @@ def compare(traces, output, suite):
             rows_checked += 1
         if suite == "mutant":
             stem = name.removesuffix("_counterexample_run.itf.json")
-            index, op, arg, host, field, expected, actual = MUTANTS[stem]
+            index, op, arg, host, field, expected, actual = COUNTEREXAMPLE_CUTS[stem]
             cut = {"op": op, "arg": arg, "host": host}
             require(first is not None and first[:2] == (index, cut)
                     and first[2].get(field) == (expected, actual),

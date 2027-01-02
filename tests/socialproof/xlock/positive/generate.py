@@ -5,8 +5,11 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import sys
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parents[3] / "scripts"))
+import check_modes  # noqa: E402
 SOURCE = HERE.parent / "x_submission.qnt"
 PIN = "579ff9fb13d56b0bb446d62220c496de4549a25e278c88bf6cc5904d52165bb4"
 # Keep an independent, reviewable inventory for this fragment. Other declarations
@@ -577,6 +580,25 @@ def generate(raw, control):
     }
 
 
+def emit_control(options, raw, parser):
+    if not check_modes.controls():
+        raise SystemExit("--control requires controls")
+    line, before, after = CONTROLS[options.control]
+    lines = raw.splitlines(keepends=True)
+    if lines[line - 1].count(before.encode()) != 1:
+        parser.error("control anchor did not match exactly once")
+    lines[line - 1] = lines[line - 1].replace(before.encode(), after.encode())
+    mutated = b"".join(lines)
+    if options.control_source:
+        options.control_source.write_bytes(mutated)
+    certificate, coverage = generate(mutated, options.control)
+    options.output.write_text(certificate)
+    if options.coverage:
+        coverage["sourceSha256"] = hashlib.sha256(mutated).hexdigest()
+        coverage["control"] = options.control
+        options.coverage.write_text(json.dumps(coverage, indent=2) + "\n")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=HERE / "Acquisition.lean")
@@ -594,19 +616,13 @@ def main():
     if hashlib.sha256(raw).hexdigest() != PIN:
         parser.error("reviewed source digest differs")
     if options.control:
-        line, before, after = CONTROLS[options.control]
-        lines = raw.splitlines(keepends=True)
-        if lines[line - 1].count(before.encode()) != 1:
-            parser.error("control anchor did not match exactly once")
-        lines[line - 1] = lines[line - 1].replace(before.encode(), after.encode())
-        raw = b"".join(lines)
-        if options.control_source:
-            options.control_source.write_bytes(raw)
-    certificate, coverage = generate(raw, options.control)
+        emit_control(options, raw, parser)
+        return
+    certificate, coverage = generate(raw, None)
     options.output.write_text(certificate)
     if options.coverage:
         coverage["sourceSha256"] = hashlib.sha256(raw).hexdigest()
-        coverage["control"] = options.control
+        coverage["control"] = None
         options.coverage.write_text(json.dumps(coverage, indent=2) + "\n")
 
 

@@ -4,6 +4,10 @@
 import argparse
 import json
 from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 # PATH, single original anchor, replacement, consumer, first expected mismatch.
 CONTROLS = {
@@ -68,6 +72,8 @@ CONTROLS = {
 
 
 def apply(name: str, root: Path):
+    if not check_modes.controls():
+        raise ValueError("watchproof mutations require controls")
     path, before, after, consumer, mismatch = CONTROLS[name]
     root = root.resolve(strict=True)
     checkout = Path(__file__).resolve().parents[2]

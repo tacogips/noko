@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "odin/catalog"))
 import check_modes
+import fault_controls
 from fixture_fds import fd_env, fixture_fds
 from stored import (
     ENABLE_BASE,
@@ -115,6 +116,8 @@ def odin_test(path, out, *extra):
 
 
 def mutant(output, scratch):
+    if not fault_controls.wanted("verify:google-service", [("final live recheck", SOURCE, CONTROL)]):
+        return
     with tempfile.TemporaryDirectory(prefix="mutant.", dir=scratch) as tmp:
         stage = Path(tmp)
         for path in (SERVICE, GUIDES, Path("odin/connectors/registry")):

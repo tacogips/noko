@@ -411,6 +411,7 @@ def scan_shell(where, text, names):
 
 START = re.compile(r"(?<![\w./-])(odin (build|test|check|run)|(\S*/)?raven(-\w+)?|python3?|sh|mise|\"?\$\w+/[^\s\"]+\"?)(?=\s|$)")
 FAULT_SCRIPT = re.compile(r"[\w/]*(mutant|mutation|control)\w*\.(py|sh)\b")
+NON_FAULT_CONTROL_SCRIPTS = ("tests/native_completion/controls.py",)
 
 
 def real_commands(text):
@@ -424,7 +425,8 @@ def real_commands(text):
             guards.pop()
         elif guards and re.match(r"(elif|else)\b", words):
             guards[-1] = False
-        if not words.startswith("#") and not any(guards) and START.search(words) and not FAULT_SCRIPT.search(words):
+        is_fault = FAULT_SCRIPT.search(words) and not any(s in words for s in NON_FAULT_CONTROL_SCRIPTS)
+        if not words.startswith("#") and not any(guards) and START.search(words) and not is_fault:
             count += 1
     return count
 

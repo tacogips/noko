@@ -679,7 +679,7 @@ GMAIL_THEOREMS = ("unsure_latched lost_is_unsure refused_is_certain offset_grows
 HOLES = "sorry|admit|native_decide|unsafe|partial|^axiom"
 ADAPTER_IMPORT = r'^[[:space:]]*import[[:space:]].*"(\.\./)+adapter"'
 CANARY = "canary-(7f3a91|2b9d40)"
-MUTANT_ERROR = "error: offline mutant fixture\n"
+OFFLINE_ERROR_LINE = "error: offline mutant fixture\n"
 VECTOR_ROWS = {"gmail-write": 352, "prompt-receipt": 280, "prompt-turns": 3466}
 
 
@@ -1656,7 +1656,7 @@ class ShellTaskBodies(unittest.TestCase):
             self.assertEqual(products[f"lean-control/{name}"], original)
             self.assertEqual(products[f"lean-mutant/{name}"],
                              replace_once(original, proof.original.encode(), proof.mutation.encode()))
-            self.assertEqual(products["lean-mutant.log"], MUTANT_ERROR.encode())
+            self.assertEqual(products["lean-mutant.log"], OFFLINE_ERROR_LINE.encode())
             self.assertEqual(products["vectors/Vectors.lean"], original + template)
             grid = self.grid(task)
             for product in ("lean.log", "lean.txt", "odin.txt"):
@@ -2101,10 +2101,10 @@ class ShellTaskBodies(unittest.TestCase):
                     self.assertEqual((done.stdout, done.stderr), output)
                     self.assertIn(relative, logs.products)
             reply_line = '    status, diagnostic = (1, "error: offline mutant fixture\\n") if reply == "mutant" else (0, "")'
-            for status, diagnostic in ((0, MUTANT_ERROR), (1, ""), (2, MUTANT_ERROR), (1, MUTANT_ERROR)):
+            for status, diagnostic in ((0, OFFLINE_ERROR_LINE), (1, ""), (2, OFFLINE_ERROR_LINE), (1, OFFLINE_ERROR_LINE)):
                 with self.subTest(task=task, status=status, diagnostic=diagnostic):
                     double_edit = None
-                    good = (status, diagnostic) == (1, MUTANT_ERROR)
+                    good = (status, diagnostic) == (1, OFFLINE_ERROR_LINE)
                     if not good:
                         double_edit = (reply_line, f'    status, diagnostic = ({status}, {diagnostic!r}) '
                                                    'if reply == "mutant" else (0, "")')
