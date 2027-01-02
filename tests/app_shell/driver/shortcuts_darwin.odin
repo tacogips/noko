@@ -64,7 +64,7 @@ shortcut_run :: proc(
 	NS.scoped_autoreleasepool()
 	key := state.case_data.key
 	// Gekko's modifier bits follow the AppKit bits starting at Caps Lock (16).
-	key.flags = u64(u8(key.modifiers)) << 16
+	key.flags = u64(transmute(u8)key.modifiers) << 16
 	event_type: u64
 	switch key.kind {
 	case .Down: event_type = ev.DOWN
