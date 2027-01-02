@@ -2265,3 +2265,12 @@ builds cannot establish which objects the linker actually consumed. Keep
 launch disabled until the per-build link evidence, complete inputs,
 receipt review and owner checks are in place. None of the synthetic
 results counts as an image replay, live launch or release result.
+
+## Desktop image link observations
+
+The capture scaffolding at 71237d253 passed 145 tests in each mode.
+The filesystem lookup changes at 3f846d797 passed 156 in each mode.
+These were synthetic observations. The real collector still refuses to
+launch. Before capture, check files below home and tmp, bound alias
+expansion and finish the reviewed trace reader and object correspondence.
+Image admission, delivery and final integration remain open.
