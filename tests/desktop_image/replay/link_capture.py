@@ -8,9 +8,13 @@ from pathlib import Path
 import re
 import stat
 
-from held import Mark, READ_FLAGS, directory, identity, read
+from held import DIR_FLAGS, Mark, READ_FLAGS, directory, identity, read
 from inventory import Input, Rejected, _require, canonical_operand
 import proof_dispatch as dispatch
+
+
+# Darwin's MAXSYMLINKS in <sys/param.h>, counted across the entire lookup.
+MAX_LOOKUP_HOPS = 32
 
 
 @dataclass(frozen=True)
@@ -102,6 +106,7 @@ def _lookup(operand):
             remember(child, named)
             if stat.S_ISLNK(named[2]):
                 _require(child not in active, f"lookup link cycle: {child}")
+                _require(len(hops) < MAX_LOOKUP_HOPS, f"lookup link limit exceeded: {child}")
                 raw = os.readlink(os.fsencode(name), dir_fd=fd)
                 _require(raw and _named_id(child, fd) == named, f"lookup link changed: {child}")
                 hops.append(Hop(child, named, raw))
@@ -208,32 +213,58 @@ def observed_tools(paths, entries):
 
 
 def mode_inventory(slot, issues, *, products):
-    path = slot.binary.parent
-    directories = {"home", "tmp", "logs", "slots"}
-    result = {"path": str(path), "entries": []}
-    try:
-        dispatch._directory(path)
-        with directory(path) as fd:
-            before = identity(os.fstat(fd))
-            names = sorted(os.listdir(fd))
-            for name in names:
-                child = path / name
+    mode = slot.binary.parent
+    private_roots = {mode / "home", mode / "tmp"}
+    directories = private_roots | {mode / "logs", mode / "slots"}
+    prepared = directories | {mode / "home" / name for name in ("config", "data", "cache", "state")}
+    entries = []
+    result = {"path": str(mode), "entries": entries}
+
+    def walk(path, fd, before, ancestors):
+        names = sorted(os.listdir(fd))
+        for name in names:
+            child = path / name
+            try:
+                mark = _named_id(child, fd)
+            except OSError as error:
+                issues.append(f"invalid capture mode entry {child}: {error}")
+                entries.append({"path": str(child), "identity": None, "expected": False})
+                continue
+
+            is_directory = stat.S_ISDIR(mark[2])
+            expected = (is_directory and child in prepared
+                        or products and stat.S_ISREG(mark[2]) and child in (slot.binary, slot.graph))
+            entries.append({"path": str(child), "identity": mark, "expected": expected})
+            if not expected:
+                issues.append(f"unreviewed capture mode entry: {child}")
+            if is_directory and (path != mode or child in private_roots):
+                # Descend from the held parent so replacement cannot redirect the walk.
                 try:
-                    mark = _named_id(child, fd)
-                except OSError as error:
-                    issues.append(f"invalid capture mode entry {child}: {error}")
-                    result["entries"].append({"path": str(child), "identity": None, "expected": False})
-                    continue
-                expected = (stat.S_ISDIR(mark[2]) and name in directories
-                            or products and stat.S_ISREG(mark[2]) and child in (slot.binary, slot.graph))
-                result["entries"].append({"path": str(child), "identity": mark, "expected": expected})
-                if not expected:
-                    issues.append(f"unreviewed capture mode entry: {child}")
-            for name in sorted(directories.difference(names)):
-                issues.append(f"missing capture mode directory: {path / name}")
-            _require(identity(os.fstat(fd)) == before and sorted(os.listdir(fd)) == names,
-                     f"capture mode directory changed during inventory: {path}")
-            result["identity"] = before
+                    _require(mark[0] == before[0] and mark[:2] not in ancestors,
+                             f"unsafe capture mode directory: {child}")
+                    nested = os.open(name, DIR_FLAGS, dir_fd=fd)
+                    try:
+                        _require(identity(os.fstat(nested)) == mark,
+                                 f"capture mode directory changed at open: {child}")
+                        walk(child, nested, mark, ancestors | {mark[:2]})
+                        _require(_named_id(child, fd) == mark,
+                                 f"capture mode directory replaced during inventory: {child}")
+                    finally:
+                        os.close(nested)
+                except (OSError, ValueError, RuntimeError) as error:
+                    issues.append(f"invalid capture mode directory {child}: {error}")
+        if path == mode:
+            for missing in sorted(directories.difference(path / name for name in names)):
+                issues.append(f"missing capture mode directory: {missing}")
+        _require(identity(os.fstat(fd)) == before and sorted(os.listdir(fd)) == names,
+                 f"capture mode directory changed during inventory: {path}")
+
+    try:
+        dispatch._directory(mode)
+        with directory(mode) as fd:
+            before = identity(os.fstat(fd))
+            walk(mode, fd, before, {before[:2]})
+        result["identity"] = before
     except (OSError, ValueError, RuntimeError) as error:
         issues.append(str(error))
     return result

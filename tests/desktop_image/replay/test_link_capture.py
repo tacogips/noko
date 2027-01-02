@@ -172,6 +172,28 @@ class ObservationTests(unittest.TestCase):
             with self.subTest(path=path), self.assertRaisesRegex(Rejected, reason):
                 link_capture.observe((self.pin,), (path,))
 
+    def test_darwin_link_limit_and_first_over(self):
+        links = [self.root / f"link-{index}" for index in range(33)]
+        for source, target in zip(links, (*links[1:], self.file), strict=True):
+            source.symlink_to(target)
+        observation = link_capture.observe((self.pin,), (links[1],)).lookups[0]
+        self.assertEqual([hop.path for hop in observation.hops], links[1:])
+        self.assertEqual(observation.physical, self.file)
+        with self.assertRaisesRegex(Rejected, f"lookup link limit exceeded: {links[-1]}"):
+            link_capture.observe((self.pin,), (links[0],))
+
+    def test_darwin_link_limit_counts_each_repeated_expansion(self):
+        alias = self.root / "again"
+        alias.symlink_to(".")
+        suffix = self.file.relative_to(self.root)
+        at_limit = self.root.joinpath(*([alias.name] * 32), suffix)
+        over_limit = alias / at_limit.relative_to(self.root)
+        observation = link_capture.observe((self.pin,), (at_limit,)).lookups[0]
+        self.assertEqual([hop.path for hop in observation.hops], [alias] * 32)
+        self.assertEqual(observation.physical, self.file)
+        with self.assertRaisesRegex(Rejected, "lookup link limit exceeded"):
+            link_capture.observe((self.pin,), (over_limit,))
+
     def test_denied_and_enotdir_stat_are_not_missing(self):
         path = self.lib / "unreadable"
         named_id = link_capture._named_id
@@ -330,8 +352,12 @@ class CaptureTests(unittest.TestCase):
             {"path": str(path), "identity": list(check.identity(path.stat()))}
             for path in (self.compiler, self.linker)
         ])
-        self.assertEqual({Path(entry["path"]).name for entry in request["modeBefore"]["entries"]},
-                         {"home", "tmp", "logs", "slots"})
+        mode_path = self.run / self.mode
+        self.assertEqual(request["modeBefore"]["entries"], [
+            {"path": str(mode_path / name), "identity": list(check.identity((mode_path / name).lstat())),
+             "expected": True}
+            for name in ("home", "home/cache", "home/config", "home/data", "home/state", "logs", "slots", "tmp")
+        ])
         self.assertEqual((self.mutations / self.mode / "fixture.itf.json").read_bytes(), b"synthetic fixture\n")
         self.assertFalse(self.manifest.exists())
         if self.fault == "spawn-error":
@@ -367,6 +393,22 @@ class CaptureTests(unittest.TestCase):
             (self.slot / "unexpected").write_bytes(b"unreviewed leftover")
         if self.fault == "unreviewed-mode":
             (binary.parent / "leftover.o").write_bytes(b"unreviewed mode leftover")
+        if self.fault == "unreviewed-private":
+            for name in ("home/cache/store/leftover", "tmp/work/nested/leftover"):
+                leftover = binary.parent / name
+                leftover.parent.mkdir(parents=True)
+                leftover.write_bytes(b"unreviewed private leftover")
+        if self.fault == "unsafe-private":
+            cache = binary.parent / "home/cache"
+            outside = self.work / "outside"
+            outside.mkdir()
+            (outside / "sentinel").write_bytes(b"outside the capture")
+            cache.rmdir()
+            cache.symlink_to(outside, target_is_directory=True)
+            tmp = binary.parent / "tmp"
+            (tmp / "loop").symlink_to(tmp, target_is_directory=True)
+            (tmp / "dangling").symlink_to("absent")
+            os.mkfifo(tmp / "pipe")
         if self.fault == "symlink":
             (self.slot / "unexpected").symlink_to(self.compiler)
         if self.fault == "hardlink":
@@ -583,6 +625,66 @@ class CaptureTests(unittest.TestCase):
                 if fault == "linked-tool":
                     (self.work / "linked-tool").unlink()
                 self.dirty = False
+
+    def test_private_leftovers_are_recorded_and_refused_before_child(self):
+        prepare = check.prepare_mode
+
+        def with_leftovers(*args):
+            result = prepare(*args)
+            leftover = self.run / self.mode / "home/cache/preexisting"
+            leftover.write_bytes(b"unexpected before launch")
+            return result
+
+        with patch.object(check, "prepare_mode", side_effect=with_leftovers), \
+             self.assertRaisesRegex(Rejected, "unexpected capture mode inventory"):
+            self.capture()
+        self.popen.assert_not_called()
+        report = json.loads(self.manifest.read_bytes())
+        entries = self.assert_unreviewed_private_entries(report, "modeBefore", ("home/cache/preexisting",))
+        self.assertIn("home/cache", entries)
+        self.assertEqual((report["accepted"], report["result"], report["exit"]), (False, "failed", None))
+        self.assertNotIn("modeAfter", report)
+
+    def assert_unreviewed_private_entries(self, report, snapshot, names):
+        mode = self.run / self.mode
+        entries = {Path(entry["path"]).relative_to(mode).as_posix(): entry
+                   for entry in report[snapshot]["entries"]}
+        self.assertEqual([name for name, entry in entries.items() if not entry["expected"]], list(names))
+        for name in names:
+            path = mode / name
+            self.assertEqual(entries[name]["identity"], list(check.identity(path.lstat())))
+            self.assertIn(f"unreviewed capture mode entry: {path}", report["issues"])
+        return entries
+
+    def test_nested_home_and_tmp_leftovers_are_all_recorded_and_refused(self):
+        self.new_capture(fault="unreviewed-private")
+        with self.assertRaisesRegex(Rejected, "unreviewed capture mode entry"):
+            self.capture()
+        report = self.evidence("exited", 0, success=False)
+        before = self.assert_unreviewed_private_entries(report, "modeBefore", ())
+        after = self.assert_unreviewed_private_entries(report, "modeAfter", (
+            "home/cache/store", "home/cache/store/leftover", "tmp/work", "tmp/work/nested",
+            "tmp/work/nested/leftover",
+        ))
+        request = json.loads((self.folder / "request.json").read_bytes())
+        self.assertEqual(report["modeBefore"], request["modeBefore"])
+        for parent in ("home/cache", "tmp"):
+            self.assertEqual(before[parent]["identity"][:3], after[parent]["identity"][:3])
+        for name in ("home/cache/store/leftover", "tmp/work/nested/leftover"):
+            self.assertEqual((self.run / self.mode / name).read_bytes(), b"unreviewed private leftover")
+
+    def test_private_inventory_does_not_follow_links_or_open_special_files(self):
+        self.new_capture(fault="unsafe-private")
+        with self.assertRaisesRegex(Rejected, "unreviewed capture mode entry"):
+            self.capture()
+        report = self.evidence("exited", 0, success=False)
+        before = self.assert_unreviewed_private_entries(report, "modeBefore", ())
+        after = self.assert_unreviewed_private_entries(
+            report, "modeAfter", ("home/cache", "tmp/dangling", "tmp/loop", "tmp/pipe"),
+        )
+        self.assertNotEqual(before["home/cache"]["identity"], after["home/cache"]["identity"])
+        self.assertIn("capture mode directory identity changed", report["issues"])
+        self.assertFalse(any(name.startswith(("home/cache/", "tmp/loop/")) for name in after))
 
     def test_spawn_error_has_log_and_outcome_without_an_invented_exit(self):
         self.new_capture(fault="spawn-error")
