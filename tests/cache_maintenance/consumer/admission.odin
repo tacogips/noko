@@ -417,7 +417,8 @@ when cache.CACHE_FAULTS {
 		if fd < 0 {
 			return false
 		}
-		written := int(posix.write(fd, raw_data(RIVAL), uint(len(RIVAL)))) == len(RIVAL)
+		rival: string = RIVAL
+		written := int(posix.write(fd, raw_data(rival), uint(len(rival)))) == len(rival)
 		closed := posix.close(fd) == .OK
 		state := observed(path, true)
 		tamper.rivals[leaf] = state
