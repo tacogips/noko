@@ -175,10 +175,20 @@ a_rival_archive_is_adopted_and_publishes_one_note :: proc(t: ^testing.T) {
 	f: Fixture
 	if !fixture(t, &f) {return}
 	defer discard(&f)
-	rival_test, rival_fixture, rival_runs = t, &f, 0
-	rival = rival_archives
-	note, problem := ensure_archive(&f.binding, f.ref)
-	rival = nil
+	note: u64
+	problem: string
+	{
+		rival_test, rival_fixture, rival_runs = t, &f, 0
+		defer rival_test = nil
+		defer rival_fixture = nil
+		defer rival = nil
+		rival = rival_archives
+		note, problem = ensure_archive(&f.binding, f.ref)
+		rival = nil
+	}
+	testing.expect(t, rival == nil)
+	testing.expect(t, rival_fixture == nil)
+	testing.expect(t, rival_test == nil)
 	testing.expect_value(t, rival_runs, 1)
 	testing.expect_value(t, problem, "")
 	testing.expect_value(t, note, u64(1))
@@ -247,11 +257,21 @@ an_archive_claimed_after_the_load_publishes_the_new_transcript :: proc(t: ^testi
 	defer discard(&f)
 	root := f.binding.dirs[.Store].path
 	testing.expect_value(t, store.request_begin(root, close_request(CLOSE_B)), store.Error.None)
-	rival_test, rival_fixture, rival_runs, rival_version = t, &f, 0, 0
-	rival = rival_claims_new_answer
-	store.full_loads = 0
-	note, problem := ensure_archive(&f.binding, f.ref)
-	rival = nil
+	note: u64
+	problem: string
+	{
+		rival_test, rival_fixture, rival_runs, rival_version = t, &f, 0, 0
+		defer rival_test = nil
+		defer rival_fixture = nil
+		defer rival = nil
+		rival = rival_claims_new_answer
+		store.full_loads = 0
+		note, problem = ensure_archive(&f.binding, f.ref)
+		rival = nil
+	}
+	testing.expect(t, rival == nil)
+	testing.expect(t, rival_fixture == nil)
+	testing.expect(t, rival_test == nil)
 	// The stale attempt, the rival's own read and one fresh read.
 	testing.expect_value(t, store.full_loads, 3)
 	testing.expect_value(t, rival_runs, 1)
@@ -369,10 +389,19 @@ a_rival_promotion_publishes_one_card :: proc(t: ^testing.T) {
 	made := board.apply(storage, version, wb.Create{topic = topic, kind = .Task, title = "anchor"})
 	testing.expect_value(t, made.reason, wb.Reason.None)
 
-	rival_test, rival_fixture, rival_runs, rival_task = t, &f, 0, 0
-	rival = rival_promotes
-	mine := promote_steps(t, &f, "0190a1b2-c3d4-4e5f-8a9b-0c1d2e3f4a52")
-	rival = nil
+	mine: u64
+	{
+		rival_test, rival_fixture, rival_runs, rival_task = t, &f, 0, 0
+		defer rival_test = nil
+		defer rival_fixture = nil
+		defer rival = nil
+		rival = rival_promotes
+		mine = promote_steps(t, &f, "0190a1b2-c3d4-4e5f-8a9b-0c1d2e3f4a52")
+		rival = nil
+	}
+	testing.expect(t, rival == nil)
+	testing.expect(t, rival_fixture == nil)
+	testing.expect(t, rival_test == nil)
 	testing.expect_value(t, rival_runs, 1)
 	testing.expect(t, mine != 0 && mine == rival_task)
 
