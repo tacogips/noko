@@ -768,7 +768,12 @@ def proofs_and_replay(run, work):
     source = package / "jobs.qnt"
     proof = package / "proofs/Jobs.lean"
     theorems = ("start_requires_current", "decision_is_terminal", "accept_advances_schedule_once",
-                "dismissal_keeps_schedule", "decision_keeps_memory")
+                "dismissal_keeps_schedule", "decision_keeps_memory",
+                "admit_queued_preserves_covered", "admit_skip_preserves_covered",
+                "claim_current_preserves_covered", "dispatch_preserves_covered",
+                "finish_preserves_covered", "bulk_fence_queued_reduces_total",
+                "fence_unoffered_or_refuse_reduces_total", "checked_remaining_equiv",
+                "covered_implies_completion_room")
     run("topic-jobs-package", [sys.executable, "-B", ".agents/skills/odin-package-design/scripts/deps.py",
                               "odin/topicjobs", "--require", "odin/routine", "--forbid", "odin/topicjobs/store",
                               "--forbid", "odin/cmd", "--forbid", "odin/runhost", "--forbid", "vendor"])
