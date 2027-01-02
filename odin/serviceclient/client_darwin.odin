@@ -149,7 +149,7 @@ human_status :: proc(w: ^Wire, g: ^Read_Guard) -> Error {
 }
 
 @(private)
-read_status :: proc(r: Request, result: ^Result, origin := "", user := "", live := Live{}, activate := false, expected: ^Result = nil) -> Error {
+read_status :: proc(r: Request, result: ^Result, origin := "", user := "", live := Live{}, activate := false, expected: ^Result = nil, publish: proc(^Result) -> Error = nil) -> Error {
 	credentials: Credentials
 	wire: Wire
 	defer {
@@ -205,6 +205,7 @@ read_status :: proc(r: Request, result: ^Result, origin := "", user := "", live 
 		if err == .None {take_view(result, &p)}
 		live_leave(live)
 	}
+	if err == .None && publish != nil {err = publish(result)}
 	return close_profile(&p, err)
 }
 
@@ -396,9 +397,7 @@ execute :: proc(request: Request) -> Error {
 	switch request.verb {
 	case .Enroll: return enroll(request)
 	case .Status:
-		err := read_status(request, &result)
-		if err != .None {return err}
-		return publish_status(&result)
+		return read_status(request, &result, publish = publish_status)
 	case .Save, .List, .Show, .Use, .Remove:
 		p: Profile
 		err := load_profile(&p, request.profile, false)

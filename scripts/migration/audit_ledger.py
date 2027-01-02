@@ -969,10 +969,10 @@ def check_appended_dispatch(sources, routes):
         ("odin/webcli/client_darwin.odin", (("client_main", 41, 78, "5cb813a78f84a608"),)),
         ("odin/serviceclient/selection.odin", (("parse", 150, 189, "e4d9d489fac0214e"),)),
         ("odin/serviceclient/client_darwin.odin", (
-            ("read_status", 153, 208, "73785b6db7a8fa2a"),
-            ("manage", 332, 391, "8953616a68a6fb81"),
-            ("execute", 395, 412, "6c5cf75ad9d9fbc6"),
-            ("publish_status", 511, 536, "c5de77d6d4f8e838"),
+            ("read_status", 153, 209, "fc5636fd3195bda7"),
+            ("manage", 333, 392, "8953616a68a6fb81"),
+            ("execute", 396, 411, "1887266362be3de6"),
+            ("publish_status", 510, 535, "c5de77d6d4f8e838"),
         )),
         ("odin/workerhost/lease_cli_darwin.odin", (
             ("lease_selected", 53, 58, "24f1b367e912b4e5"),

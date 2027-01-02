@@ -170,6 +170,106 @@ native_script_profile :: proc(t: ^testing.T) -> (string, bool) {
 }
 
 @(private)
+Status_Publication_Probe :: struct {
+	fd: posix.FD,
+	expected: ^Result,
+	reply: Error,
+	calls: int,
+	complete, same_lock, contended, released: bool,
+}
+
+@(private)
+probe_status_publication :: proc(result: ^Result) -> Error {
+	probe := (^Status_Publication_Probe)(context.user_ptr)
+	probe.calls += 1
+	probe.complete = result^ == probe.expected^
+	id, valid := identity(probe.fd, 0o100600)
+	probe.same_lock = valid && id == result.lock
+	locked := lock_file(probe.fd, 2 | 4) // LOCK_EX | LOCK_NB
+	issue := posix.errno()
+	probe.contended = locked != 0 && issue == .EWOULDBLOCK
+	probe.released = locked != 0 || lock_file(probe.fd, 8) == 0 // LOCK_UN
+	return probe.reply
+}
+
+@(private)
+open_status_probe_lock :: proc(t: ^testing.T, dir: posix.FD, expected: File_ID) -> posix.FD {
+	fd := open_at(dir, LOCK_FILE, {.RDWR})
+	if !testing.expect(t, fd >= 0, "open independent status probe lock") {return -1}
+	id, valid := identity(fd, 0o100600)
+	if !testing.expect(t, valid && id == expected && named_identity(dir, LOCK_FILE, id), "status probe lock identity") {
+		testing.expect(t, posix.close(fd) == .OK)
+		return -1
+	}
+	return fd
+}
+
+@(private)
+native_script_status_publication :: proc(t: ^testing.T, selection: Request, selected: ^Result, account, managed: ^Native_Peer) {
+	dir := open_profile_dir(selection.profile)
+	if !testing.expect(t, dir >= 0, "open status probe profile") {return}
+	defer testing.expect(t, posix.close(dir) == .OK)
+	profile, valid := identity(dir, 0o40700)
+	if !testing.expect(t, valid && profile == selected.profile, "status probe profile identity") {return}
+	entry := selected.entries[0]
+	testing.expect(t, selected.observed && selected.incarnation != {} && selected.revision == 3 && selected.count == 1)
+	testing.expect(t, name_text(&entry.name) == "cut-case" && entry.selected && entry.run == 7 && entry.generation == 2)
+	want_status := selected^
+	want_status.facts = {run = 7, revision = 1, cause = .Succeeded}
+	want_list := selected^
+	want_list.facts = {}
+	for expected in ([?]Error{.None, .Output, .Missing_Name}) {
+		request := Request{profile = selection.profile, verb = selection.verb, selector = selection.selector}
+		if expected == .Missing_Name {
+			request.selector = .Named
+			request.name, _ = name_from_text("missing")
+		}
+
+		control := open_status_probe_lock(t, dir, selected.lock)
+		if control < 0 {return}
+		acquired := testing.expect(t, lock_file(control, 2 | 4) == 0, "uncontended status probe control")
+		closed := testing.expect(t, posix.close(control) == .OK, "close status probe control")
+		if !acquired || !closed {return}
+		fd := open_status_probe_lock(t, dir, selected.lock)
+		if fd < 0 {return}
+
+		probe := Status_Publication_Probe{fd = fd, expected = &want_status, reply = .Output}
+		if expected == .None {probe.reply = .None}
+		result: Result
+		issue: Error
+		{
+			// The synchronous publisher borrows the stack probe only during read_status.
+			previous := context.user_ptr
+			context.user_ptr = &probe
+			defer context.user_ptr = previous
+			issue = read_status(request, &result, publish = probe_status_publication)
+		}
+		acquired = lock_file(fd, 2 | 4) == 0
+		id, safe := identity(fd, 0o100600)
+		same_lock := safe && id == selected.lock && named_identity(dir, LOCK_FILE, id)
+		closed = posix.close(fd) == .OK
+		testing.expect(t, issue == expected, "status returns the expected error")
+		testing.expect(t, acquired && same_lock, "status released the same lock before returning")
+		testing.expect(t, closed, "close status probe after reacquisition")
+		if expected == .Missing_Name {
+			testing.expect(t, probe.calls == 0 && result == {}, "missing name does not publish a result")
+		} else {
+			testing.expect(t, probe.calls == 1, "status publishes once")
+			testing.expect(t, probe.complete && result == want_status, "publisher sees and preserves the complete status result")
+			testing.expect(t, probe.same_lock, "publisher sees the independently opened lock identity")
+			testing.expect(t, probe.contended, "independent lock attempt fails with EWOULDBLOCK during publication")
+			testing.expect(t, probe.released, "release any unexpected acquisition")
+		}
+
+		listed: Result
+		listed_error := native_remote({profile = selection.profile, verb = .List}, SCRIPT_ORIGIN, {}, &listed)
+		testing.expect(t, listed_error == .None && listed == want_list, "status preserves the selected view")
+		testing.expect_value(t, intrinsics.atomic_load(&account.violations), 0)
+		testing.expect_value(t, intrinsics.atomic_load(&managed.violations), 0)
+	}
+}
+
+@(private)
 native_script_requests :: proc(t: ^testing.T, mode: Native_Fault) {
 	profile, ready := native_script_profile(t)
 	if !testing.expect(t, ready, "use a private coordinator TMPDIR") {return}
@@ -222,6 +322,7 @@ native_script_requests :: proc(t: ^testing.T, mode: Native_Fault) {
 	use := save
 	use.verb = .Use
 	if !testing.expect_value(t, native_remote(use, SCRIPT_ORIGIN, {}, &list, &current), Error.None) {return}
+	native_script_status_publication(t, selection, &list, &account, &managed)
 	remove := use
 	remove.verb = .Remove
 	when ODIN_TEST {
