@@ -1,6 +1,7 @@
 """Check the offline dependency reader and closed link diagnostic."""
 from contextlib import redirect_stderr
-from dataclasses import asdict
+from dataclasses import FrozenInstanceError, asdict
+from enum import Enum
 from errno import EACCES, ENOTDIR
 from io import StringIO
 import json
@@ -415,6 +416,291 @@ class LoadReaderTests(unittest.TestCase):
                 link_capture._read_loads(b"x" * size)
         with self.assertRaisesRegex(Rejected, "^unexpected load payload at byte 0$"):
             link_capture._read_loads(b"x" * len(self.raw))
+
+
+def command_fixture(closure):
+    """Render the appendix as text independently of the byte reader."""
+    root = "/Users/taco/noko-recovery-20261227-0838.1rUWluyB/finish-20261231/irimi183"
+    witness = f"{root}/.raven/imex189.AOQNG70T/witness"
+    xcode = "/Applications/Xcode.app/Contents/Developer"
+    sdk = f"{xcode}/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.3.sdk"
+    toolchain = f"{xcode}/Toolchains/XcodeDefault.xctoolchain/usr"
+    output, graph, slot, suffixes = (
+        ("link-closure", "link-deps.json", "odin-6l4d2Q", link_capture._D_OBJECT_SUFFIXES)
+        if closure else ("preflight", "dependencies.json", "odin-3iOn6n", link_capture._P_OBJECT_SUFFIXES)
+    )
+    objects = tuple(f"{witness}/tmp/{slot}/{output}-{suffix.decode('ascii')}" for suffix in suffixes)
+    binary, dep = f"{witness}/{output}", f"{witness}/link.d"
+    request = (
+        "/Volumes/NVME 4TB/builds/mise/installs/odin/dev-2026-12/odin",
+        "build", f"{root}/tests/desktop_image/replay", "-o:none", "-vet", "-vet-nil-deref",
+        "-vet-uninitialized", "-vet-atomic-access", f"-out:{binary}",
+        "-export-dependencies:json", f"-export-dependencies-file:{witness}/{graph}", "-show-system-calls",
+    )
+    extra = f"-Wl,-t,-dependency_info,{dep}"
+    if closure:
+        request += (f"-extra-linker-flags:-v {extra}",)
+    home, tmp = f"{witness}/home", f"{witness}/tmp"
+    env = {
+        "HOME": home, "TMPDIR": tmp, "TMP": tmp, "TEMP": tmp, "PATH": "/bin:/usr/bin",
+        "LC_ALL": "C", "NO_COLOR": "1", "XDG_CONFIG_HOME": f"{home}/config",
+        "XDG_DATA_HOME": f"{home}/data", "XDG_CACHE_HOME": f"{home}/cache",
+        "XDG_STATE_HOME": f"{home}/state",
+    }
+    context = json.dumps(dict(argv=request, env=env, revision="b71aef2486a1f58b642deea21eb588c166e1f4c0",
+                              cwd=root), indent=2).encode("ascii")
+
+    driver = (
+        "clang", "-Wno-unused-command-line-argument", *objects, "-o", binary, "--sysroot", sdk,
+        "-L/usr/local/lib", "-L/opt/homebrew/lib", "-framework", "Foundation", "-lm", "-target",
+        "arm64-apple-macosx", *(("-v", extra) if closure else ()), "-e", "_main", "-Wl,-rpath,@loader_path",
+    )
+    quoted = " ".join(f'"{path}"' for path in objects)
+    verbose = f"-v {extra}" if closure else ""
+    lines = [
+        f"[SYSTEM CALL OUTPUT] xcrun --sdk macosx --show-sdk-path -> {sdk}\n",
+        "\n", "[SYSTEM CALL] ld-link\n",
+        f'clang -Wno-unused-command-line-argument {quoted}  -o "{binary}"  --sysroot "{sdk}"'
+        ' -L/usr/local/lib -L/opt/homebrew/lib    -framework "Foundation" -lm'
+        f"   -target arm64-apple-macosx   {verbose}  -e _main -Wl,-rpath,@loader_path  \n",
+        "\n",
+    ]
+    ld = ()
+    if closure:
+        program = f"{toolchain}/bin/ld"
+        lto = f"{toolchain}/lib/libLTO.dylib"
+        archive = f"{toolchain}/lib/clang/21/lib/darwin/libclang_rt.osx.a"
+        ld = (
+            program, "-demangle", "-lto_library", lto, "-dynamic", "-arch", "arm64",
+            "-platform_version", "macos", "27.0.0", "27.3", "-syslibroot", sdk,
+            "-mllvm", "-enable-linkonceodr-outlining", "-o", binary, "-L/usr/local/lib",
+            "-L/opt/homebrew/lib", *objects, "-framework", "Foundation", "-lm", "-t",
+            "-dependency_info", dep, "-e", "_main", "-rpath", "@loader_path", "-lSystem", archive,
+        )
+        escaped = (path.replace("$", "\\$") for path in objects)
+        rendered = " ".join('"' + path + '"' if "$" in path else path for path in escaped)
+        lines.extend((
+            "Apple clang version 21.0.0 (clang-2100.5.3.3)\n",
+            "Target: arm64-apple-macosx\n", "Thread model: posix\n", f"InstalledDir: {toolchain}/bin\n",
+            f' "{program}" -demangle -lto_library {lto} -dynamic -arch arm64'
+            f" -platform_version macos 27.0.0 27.3 -syslibroot {sdk} -mllvm -enable-linkonceodr-outlining"
+            f" -o {binary} -L/usr/local/lib -L/opt/homebrew/lib {rendered}"
+            f" -framework Foundation -lm -t -dependency_info {dep} -e _main -rpath @loader_path -lSystem {archive}\n",
+        ))
+    raw = bytearray()
+    expected_lines = []
+    for line in lines:
+        encoded = line.encode("ascii")
+        expected_lines.append(link_capture.Line(len(raw), encoded))
+        raw.extend(encoded)
+    argv = tuple(word.encode("ascii") for word in request)
+    commands = link_capture.Commands(tuple(expected_lines), tuple(word.encode("ascii") for word in driver),
+                                     tuple(word.encode("ascii") for word in ld))
+    return argv, bytes(raw), commands, context
+
+
+class Hostile:
+    def __eq__(self, other):
+        raise AssertionError("compared hostile value")
+
+    def __len__(self):
+        raise AssertionError("measured hostile value")
+
+
+class HostileBytes(Hostile, bytes):
+    pass
+
+
+class HostileTuple(Hostile, tuple):
+    pass
+
+
+def replace_at(items, index, value):
+    return items[:index] + (value,) + items[index + 1:]
+
+
+class CommandReaderTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.p = command_fixture(False)
+        cls.l = command_fixture(True)
+
+    def fixtures(self):
+        return ((link_capture.Case.P, self.p), (link_capture.Case.L, self.l))
+
+    def test_independent_context_and_stderr_pins_and_exact_records(self):
+        pins = (
+            (1950, "5aeb3f37d407e0c8f3884914c229366426d85426173ed885a0949e00a59efe28",
+             13920, "eb9645a11885a152db71015e68a73240279adee1ec431ac7163daac2375494e1",
+             (0, 158, 159, 181, 13919, 13920), (12, 98, 0)),
+            (2117, "1660ea9d67c974062cb1c0cd39e34d0e50892c673f98bcc5481ec5247a45e913",
+             28847, "de38b13b321a2db8fdf389c2bac0f49bf5c047c74f1e3acab6d48cad0cedfa27",
+             (0, 158, 159, 181, 14307, 14308, 14354, 14381, 14401, 14502, 28847), (13, 100, 113)),
+        )
+        stdout = b""
+        self.assertEqual((len(stdout), digest(stdout)),
+                         (0, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"))
+        for (case, (argv, raw, expected, context)), pin_values in zip(self.fixtures(), pins, strict=True):
+            context_size, context_hash, size, raw_hash, offsets, arities = pin_values
+            with self.subTest(case=case):
+                self.assertEqual((len(context), digest(context)), (context_size, context_hash))
+                self.assertEqual((len(raw), digest(raw)), (size, raw_hash))
+                actual = link_capture._read_commands(case, argv, raw)
+                self.assertIs(type(actual), link_capture.Commands)
+                self.assertEqual(actual, expected)
+                self.assertEqual((len(argv), len(actual.driver), len(actual.ld)), arities)
+                self.assertEqual((*[line.offset for line in actual.lines], len(raw)), offsets)
+                for vector in (actual.lines, actual.driver, actual.ld):
+                    self.assertIs(type(vector), tuple)
+                for word in actual.driver + actual.ld:
+                    self.assertIs(type(word), bytes)
+                for line in actual.lines:
+                    self.assertIs(type(line), link_capture.Line)
+                    self.assertIs(type(line.offset), int)
+                    self.assertIs(type(line.raw), bytes)
+                self.assertEqual(b"".join(line.raw for line in actual.lines), raw)
+                with self.assertRaises(FrozenInstanceError):
+                    actual.ld = ()
+                with self.assertRaises(FrozenInstanceError):
+                    actual.lines[0].offset = 1
+
+    def test_case_is_selected_independently_of_request_and_stderr(self):
+        for (case, (argv, raw, _, _)), (_, (other_argv, other_raw, _, _)) in (
+            self.fixtures(), self.fixtures()[::-1],
+        ):
+            for args, err in ((argv, other_raw), (other_argv, raw), (other_argv, other_raw)):
+                with self.subTest(case=case, arity=len(args), size=len(err)), self.assertRaises(Rejected):
+                    link_capture._read_commands(case, args, err)
+
+    def test_exact_types_before_hostile_hooks(self):
+        class Foreign(Enum):
+            P = "P"
+
+        case = link_capture.Case.P
+        argv, raw, _, _ = self.p
+        for bad in ("P", 0, True, None, Foreign.P, Hostile()):
+            with self.assertRaisesRegex(Rejected, "^command case must be exact Case$"):
+                link_capture._read_commands(bad, argv, raw)
+        for bad in (list(argv), iter(argv), HostileTuple(argv), Hostile(), None):
+            with self.assertRaisesRegex(Rejected, "^command argv must be an exact tuple$"):
+                link_capture._read_commands(case, bad, raw)
+        for bad in (HostileBytes(argv[-1]), bytearray(argv[-1]), memoryview(argv[-1]), "", None, Hostile()):
+            with self.assertRaisesRegex(Rejected, "^command argv words must be exact bytes$"):
+                link_capture._read_commands(case, (*argv[:-1], bad), raw)
+        for bad in (HostileBytes(raw), bytearray(raw), memoryview(raw), "", None, Hostile()):
+            with self.assertRaisesRegex(Rejected, "^command stderr must be exact bytes$"):
+                link_capture._read_commands(case, argv, bad)
+
+    def test_argv_rejections_precede_stderr_cursor(self):
+        with patch.object(link_capture, "_read_command_lines", side_effect=AssertionError("entered cursor")):
+            for case, (argv, raw, _, _) in self.fixtures():
+                garbage = b"?" * len(raw)
+                arity_errors = (
+                    *(argv[:count] for count in range(len(argv))), argv + (b"",),
+                    tuple(word for word in argv if word != b"-vet"),
+                    (*argv[0].split(b" ", 1), *argv[1:]), (argv[0] + b" " + argv[1], *argv[2:]),
+                    (*argv[:8], b"-build-mode:test", *argv[8:]),
+                )
+                if case is link_capture.Case.L:
+                    arity_errors += ((*argv[:-1], *argv[-1].split(b" ")),)
+                for candidate in arity_errors:
+                    with self.assertRaisesRegex(Rejected, "^unexpected command argv arity$"):
+                        link_capture._read_commands(case, candidate, garbage)
+                for candidate in (
+                    *(replace_at(argv, index, b"?" + word[1:]) for index, word in enumerate(argv)),
+                    (argv[1], argv[0], *argv[2:]), replace_at(argv, 3, b"-o:speed"),
+                    replace_at(argv, 3, b"-build-mode:test"), replace_at(argv, 0, b"odin"),
+                    replace_at(argv, 2, b"odin/desktopimage"),
+                ):
+                    with self.assertRaisesRegex(Rejected, "^unexpected command argv$"):
+                        link_capture._read_commands(case, candidate, garbage)
+
+    def test_cap_extent_and_exact_length_garbage(self):
+        limit = 16 * 1024 * 1024
+        self.assertEqual((check.LOG_LIMIT, link_capture._D_LIMIT), (limit, limit))
+        for case, (argv, raw, _, _) in self.fixtures():
+            with patch.object(link_capture, "_read_command_lines", side_effect=AssertionError("entered cursor")):
+                for size in (0, limit - 1, limit, limit + 1):
+                    error = ("command stderr exceeds the log limit" if size > limit
+                             else "unexpected command stderr witness length")
+                    with self.subTest(case=case, size=size), self.assertRaisesRegex(Rejected, f"^{error}$"):
+                        link_capture._read_commands(case, argv, b"?" * size)
+            with self.assertRaisesRegex(Rejected, "^unexpected command payload at byte 0$"):
+                link_capture._read_commands(case, argv, b"?" * len(raw))
+
+    def test_every_prefix_at_guard_and_cursor(self):
+        for case, (argv, raw, commands, _) in self.fixtures():
+            for line in commands.lines:
+                for end in range(line.offset, line.offset + len(line.raw)):
+                    prefix = raw[:end]
+                    with self.subTest(case=case, end=end):
+                        with self.assertRaisesRegex(Rejected, "^unexpected command stderr witness length$"):
+                            link_capture._read_commands(case, argv, prefix)
+                        with self.assertRaisesRegex(Rejected, f"^truncated command line at byte {line.offset}$"):
+                            link_capture._read_command_lines(case, prefix)
+
+    def test_every_stderr_byte_rejects_same_size_substitution(self):
+        for case, (argv, raw, commands, _) in self.fixtures():
+            for line in commands.lines:
+                for index, byte in enumerate(line.raw):
+                    offset = line.offset + index
+                    error = (f"missing command LF at byte {offset}" if index == len(line.raw) - 1
+                             else f"unexpected command payload at byte {line.offset}")
+                    candidate = raw[:offset] + bytes((byte ^ 1,)) + raw[offset + 1:]
+                    with self.subTest(case=case, offset=offset), self.assertRaisesRegex(Rejected, f"^{error}$"):
+                        link_capture._read_commands(case, argv, candidate)
+
+    def test_nonliteral_spellings_and_extra_events(self):
+        for case, (argv, raw, commands, _) in self.fixtures():
+            driver = commands.lines[3]
+            ld = commands.lines[-1]
+            changes = [
+                (driver, b'"/Users/', b'"/users/'), (driver, b'"/Users/', b'"//Users/'),
+                (driver, b"/tmp/", b"/./tmp/"), (driver, b"/tmp/", b"/a/../tmp/"),
+                (driver, b'.o"', b'.o/"'), (driver, b'"/Users/', b"/Users/"),
+                (driver, b"$", b"\\$"), (driver, b" -Wno", b"\t-Wno"),
+                (driver, b" -Wno", b"\0-Wno"), (driver, b" -Wno", b"\xff-Wno"),
+                (driver, b"clang ", b"clang @response "), (driver, b"clang ", b"clang -filelist list "),
+                (driver, b"clang ", b"clang ; echo "),
+            ]
+            if case is link_capture.Case.L:
+                changes.extend(((ld, b"\\$", b"$"), (ld, b"\\$", b"\\\\$"), (ld, b".o ", b'.o" '),
+                                (ld, b"-lto_library", b'"-lto_library"')))
+            for line, vector, index in ((driver, commands.driver, 2), (ld, commands.ld, 19)):
+                if not vector:
+                    continue
+                first, second = vector[index:index + 2]
+                if line is driver:
+                    first, second = b'"' + first + b'"', b'"' + second + b'"'
+                changes.extend(((line, first + b" " + second, second + b" " + first),
+                                (line, first + b" " + second, first + b" " + first)))
+            builtin = commands.driver[74]
+            changes.append((driver, b'"' + builtin + b'" ', b''))
+            for line, old, new in changes:
+                changed = line.raw.replace(old, new, 1)
+                self.assertNotEqual(changed, line.raw)
+                end = line.offset + len(line.raw)
+                candidate = raw[:line.offset] + changed + raw[end:]
+                with self.subTest(case=case, old=old, new=new):
+                    with self.assertRaisesRegex(Rejected, f"^unexpected command payload at byte {line.offset}$"):
+                        link_capture._read_command_lines(case, candidate)
+                    with self.assertRaises(Rejected):
+                        link_capture._read_commands(case, argv, candidate)
+            for line in commands.lines:
+                start, end = line.offset, line.offset + len(line.raw)
+                for replacement in (b"warning: extra diagnostic\n" + line.raw, line.raw[:-1] + b"\r\n",
+                                    line.raw[:-1] + b"?", b"?" * len(line.raw), line.raw[:-1]):
+                    with self.subTest(case=case, start=start, replacement_length=len(replacement)):
+                        candidate = raw[:start] + replacement + raw[end:]
+                        with self.assertRaises(Rejected):
+                            link_capture._read_command_lines(case, candidate)
+                        with self.assertRaises(Rejected):
+                            link_capture._read_commands(case, argv, candidate)
+            for trailer in (b"\0", b"\n", driver.raw, raw):
+                with self.assertRaisesRegex(Rejected, "^trailing command bytes$"):
+                    link_capture._read_command_lines(case, raw + trailer)
+                with self.assertRaisesRegex(Rejected, "^unexpected command stderr witness length$"):
+                    link_capture._read_commands(case, argv, raw + trailer)
 
 
 class OwnerCommandTests(unittest.TestCase):

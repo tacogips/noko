@@ -1,6 +1,7 @@
 """Private filesystem evidence for the closed image link diagnostic."""
 from collections import deque
 from dataclasses import dataclass
+from enum import Enum
 from errno import ENOENT
 import hashlib
 import os
@@ -636,3 +637,176 @@ def _read_loads(stdout: bytes) -> tuple[Load, ...]:
     _require(len(stdout) <= _D_LIMIT, "load data exceeds the log limit")
     _require(len(stdout) == _LOAD_LENGTH, "unexpected stdout witness length")
     return _read_load_lines(stdout)
+
+
+class Case(Enum):
+    P = "P"
+    L = "L"
+
+
+@dataclass(frozen=True)
+class Line:
+    offset: int
+    raw: bytes
+
+
+@dataclass(frozen=True)
+class Commands:
+    lines: tuple[Line, ...]
+    driver: tuple[bytes, ...]
+    ld: tuple[bytes, ...]
+
+
+_P_OBJECT_SUFFIXES = tuple(b"""
+hash-crc32-16e51b8b0.o compress_filters-swap-16e525840.o
+compress_lzma-common-16e5235c0.o compress_lzma-common$1-16e530070.o fmt-doc-16e513ff0.o
+xxhash-16e527f10.o runtime-internal-16e50ee00.o strconv-deprecated-16e512eb0.o
+archive-16e51fdb0.o os-16e5180a0.o compress_deflate-deflate$6-16e52f7d0.o
+runtime-internal$1-16e52fc20.o utf16-16e517800.o archive_tar-common-16e520650.o
+encoding_endian-16e521340.o mem-16e515130.o hash-adler32_arm64-16e51b460.o
+runtime-error_checks-16e50e110.o compress_bzip2-common-16e521be0.o
+compress_deflate-deflate$3-16e52eae0.o strconv-generic_float-16e513300.o
+compress_filters-bcj2-16e524fa0.o runtime-default_temp_allocator_arena-16e50c730.o
+runtime-internal_i128-16e50f250.o posix-16e51ce40.o
+runtime-heap_allocator_unix-16e50e9b0.o slice-16e51db30.o
+compress_deflate-deflate$1-16e52e240.o compress_deflate-deflate$5-16e52f380.o
+compress_deflate-common-16e519a80.o fmt-fmt_os-16e514440.o unicode-inrange-16e515e20.o
+runtime-core_builtin-16e50b5f0.o compress_xz-16e523e60.o crypto-16e520ef0.o
+unix-16e51f510.o unicode-doc-16e5159d0.o compress_deflate-deflate$2-16e52e690.o
+runtime-udivmod128-16e5121c0.o bufio-16e5166c0.o
+runtime-dynamic_map_internal-16e50d870.o runtime-thread_management-16e511d70.o
+runtime-os_specific_darwin-16e50faf0.o runtime-core-16e50b1a0.o
+desktopimage-16e51c150.o compress_bzip2-compress-16e522030.o quint_odin-16e5191e0.o
+io-16e516f60.o simd_arm-16e522d20.o runtime-heap_allocator-16e50e560.o
+runtime-random_generator_chacha8_simd128-16e511920.o compress_lz4-16e5228d0.o
+strconv_decimal-16e514890.o math-16e517c50.o compress_lzma-common$2-16e5304c0.o
+main-16e512610.o sysinfo-16e524700.o compress-16e518d90.o
+runtime-entry_unix-16e50dcc0.o runtime-os_specific-16e50f6a0.o
+strconv-zmij$2-16e52ddf0.o runtime-random_generator_chacha8-16e511080.o
+math_bits-16e514ce0.o strconv-zmij-16e513750.o hash-crc32_arm64-16e51bd00.o
+strings-16e5173b0.o time-16e51abc0.o compress_deflate-deflate$4-16e52ef30.o
+runtime-default_allocators_nil-16e50c2e0.o sha2-16e51a770.o strconv-zmij$1-16e52d9a0.o
+libc-16e51df80.o builtin-16e5086b0.o reflect-16e5184f0.o
+runtime-default_temporary_allocator-16e50cb80.o compress_filters-common-16e5253f0.o
+runtime-print-16e50ff40.o utf8-16e516b10.o compress_lzma-lzip-16e523a10.o
+bytes-16e518940.o compress_deflate-deflate-16e519ed0.o runtime-procs-16e510390.o
+""".split())
+_P_OBJECTS = tuple(_D_WITNESS + b"/tmp/odin-3iOn6n/preflight-" + suffix
+                   for suffix in _P_OBJECT_SUFFIXES)
+_L_OBJECTS = tuple(_D_OBJECT_PREFIX + suffix for suffix in _D_OBJECT_SUFFIXES)
+_P_OUTPUT = _D_WITNESS + b"/preflight"
+_L_OUTPUT = _D_WITNESS + b"/link-closure"
+_L_DEP = _D_WITNESS + b"/link.d"
+_LD_FLAGS = b"-Wl,-t,-dependency_info," + _L_DEP
+_TOOLCHAIN = _D_DEVELOPER + b"/Toolchains/XcodeDefault.xctoolchain/usr"
+_TARGET = b"arm64-apple-macosx"
+_SEARCH = (b"-L/usr/local/lib", b"-L/opt/homebrew/lib")
+_P_STDERR_LENGTH = 13920
+_L_STDERR_LENGTH = 28847
+
+
+def _command_request(output: bytes, graph: bytes) -> tuple[bytes, ...]:
+    root = _D_WITNESS.removesuffix(b"/.raven/imex189.AOQNG70T/witness")
+    return (
+        b"/Volumes/NVME 4TB/builds/mise/installs/odin/dev-2026-12/odin",
+        b"build", root + b"/tests/desktop_image/replay", b"-o:none", b"-vet",
+        b"-vet-nil-deref", b"-vet-uninitialized", b"-vet-atomic-access",
+        b"-out:" + output, b"-export-dependencies:json",
+        b"-export-dependencies-file:" + _D_WITNESS + b"/" + graph, b"-show-system-calls",
+    )
+
+
+_P_ARGV = _command_request(_P_OUTPUT, b"dependencies.json")
+_L_ARGV = (*_command_request(_L_OUTPUT, b"link-deps.json"), b"-extra-linker-flags:-v " + _LD_FLAGS)
+
+
+def _driver_words(objects: tuple[bytes, ...], output: bytes,
+                  extra: tuple[bytes, ...]) -> tuple[bytes, ...]:
+    return (
+        b"clang", b"-Wno-unused-command-line-argument", *objects,
+        b"-o", output, b"--sysroot", _D_SDK, *_SEARCH, b"-framework", b"Foundation",
+        b"-lm", b"-target", _TARGET, *extra, b"-e", b"_main", b"-Wl,-rpath,@loader_path",
+    )
+
+
+_P_DRIVER = _driver_words(_P_OBJECTS, _P_OUTPUT, ())
+_L_DRIVER = _driver_words(_L_OBJECTS, _L_OUTPUT, (b"-v", _LD_FLAGS))
+_L_LD = (
+    _TOOLCHAIN + b"/bin/ld", b"-demangle", b"-lto_library", _TOOLCHAIN + b"/lib/libLTO.dylib",
+    b"-dynamic", b"-arch", b"arm64", b"-platform_version", b"macos", b"27.0.0", b"27.3",
+    b"-syslibroot", _D_SDK, b"-mllvm", b"-enable-linkonceodr-outlining",
+    b"-o", _L_OUTPUT, *_SEARCH, *_L_OBJECTS, b"-framework", b"Foundation", b"-lm",
+    b"-t", b"-dependency_info", _L_DEP, b"-e", b"_main", b"-rpath", b"@loader_path",
+    b"-lSystem", _D_ARCHIVE,
+)
+
+
+def _driver_payload(words: tuple[bytes, ...], case: Case) -> bytes:
+    spacing = {84: 2, 86: 2, 90: 4, 93: 3, 95: 5 if case is Case.P else 3, 97: 2}
+    # Index 97 is the P rpath word, but the L entry introducer.
+    if case is Case.P:
+        del spacing[97]
+    return b"".join(
+        b" " * (spacing.get(index, 1) if index else 0)
+        + (b'"' + word + b'"' if 2 <= index < 84 or index in (85, 87, 91) else word)
+        for index, word in enumerate(words)
+    ) + b"  "
+
+
+_COMMAND_HEADER = (
+    b"[SYSTEM CALL OUTPUT] xcrun --sdk macosx --show-sdk-path -> " + _D_SDK,
+    b"", b"[SYSTEM CALL] ld-link",
+)
+_P_COMMAND_PAYLOADS = (*_COMMAND_HEADER, _driver_payload(_P_DRIVER, Case.P), b"")
+_L_COMMAND_PAYLOADS = (
+    *_COMMAND_HEADER, _driver_payload(_L_DRIVER, Case.L), b"",
+    b"Apple clang version 21.0.0 (clang-2100.5.3.3)",
+    b"Target: " + _TARGET, b"Thread model: posix", b"InstalledDir: " + _TOOLCHAIN + b"/bin",
+    b" " + b" ".join(
+        b'"' + word.replace(b"$", b"\\$") + b'"'
+        if index == 0 or (19 <= index < 101 and b"$" in word) else word
+        for index, word in enumerate(_L_LD)
+    ),
+)
+
+
+def _read_command_lines(case: Case, stderr: bytes) -> tuple[Line, ...]:
+    """Walk the fixed stderr schedule after the caller checks type and extent."""
+    payloads = _P_COMMAND_PAYLOADS if case is Case.P else _L_COMMAND_PAYLOADS
+    offset = 0
+    size = len(stderr)
+    lines = []
+    for payload in payloads:
+        end = offset + len(payload)
+        if end >= size:
+            raise Rejected(f"truncated command line at byte {offset}")
+        if not stderr.startswith(payload, offset):
+            raise Rejected(f"unexpected command payload at byte {offset}")
+        if stderr[end] != 0x0A:
+            raise Rejected(f"missing command LF at byte {end}")
+        lines.append(Line(offset, stderr[offset:end + 1]))
+        offset = end + 1
+    _require(offset == size, "trailing command bytes")
+    return tuple(lines)
+
+
+def _require_command_words(words: tuple[bytes, ...], count: int, label: str) -> None:
+    _require(type(words) is tuple, f"{label} must be an exact tuple")
+    _require(len(words) == count, f"unexpected {label} arity")
+    _require(all(type(word) is bytes for word in words), f"{label} words must be exact bytes")
+
+
+def _read_commands(case: Case, argv: tuple[bytes, ...], stderr: bytes) -> Commands:
+    """Read only the selected historical request and stderr."""
+    _require(type(case) is Case, "command case must be exact Case")
+    if case is Case.P:
+        expected, length, driver, ld = _P_ARGV, _P_STDERR_LENGTH, _P_DRIVER, ()
+    else:
+        expected, length, driver, ld = _L_ARGV, _L_STDERR_LENGTH, _L_DRIVER, _L_LD
+    _require_command_words(argv, len(expected), "command argv")
+    _require(type(stderr) is bytes, "command stderr must be exact bytes")
+    _require(len(stderr) <= _D_LIMIT, "command stderr exceeds the log limit")
+    _require(len(stderr) == length, "unexpected command stderr witness length")
+    _require(all(len(word) == len(literal) for word, literal in zip(argv, expected, strict=True))
+             and argv == expected, "unexpected command argv")
+    return Commands(_read_command_lines(case, stderr), driver, ld)
