@@ -134,12 +134,52 @@ def topic_memory_roundtrip(root, noko, consumer):
     assert diff["before"].encode() == one and diff["after"].encode() == redacted
     assert diff["changed"] == {"Instructions": ["rule"], "Preferences": [], "Notes": ["1", "[REDACTED]"], "History": []}
     assert w.change("edit", 2, 2, 3, origin="review", mode="review", data=raw) == receipt
-    w.change("undo", 3, 3, 4)
+    undo_receipt = w.change("undo", 3, 3, 4)
+    undo = json.loads(undo_receipt)
+    receipt_fields = ("principal", "policy", "request", "action", "origin", "revision", "head")
+    assert undo["subject"] == "topic:a"
+    assert tuple(undo[key] for key in receipt_fields) == (BOT, 1, 4, "undo", "user", 4, 2)
     assert w.memory("export") == two and w.memory("export", "b") == doc()
-    assert json.loads(w.memory("history"))["changes"][:3] == history
+    rows4 = json.loads(w.memory("history"))["changes"]
+    assert len(rows4) == 4 and rows4[:3] == history
+    undo_row = rows4[-1]
+    assert all(undo_row[key] == undo[key] for key in receipt_fields)
+    assert undo_row["oldHead"] == 3
+    assert undo_row["before"].encode() == redacted == rows4[2]["after"].encode()
+    assert undo_row["after"].encode() == two == rows4[1]["after"].encode()
+    show = json.loads(w.memory("show"))
+    assert (show["revision"], show["head"], show["document"].encode()) == (4, 2, two)
+
+    def check_diff(rows, start, end, before, after, notes):
+        result = json.loads(w.memory("diff", "a", 1, "--from", start, "--to", end))
+        fields = ("subject", "principal", "policy", "from", "to")
+        assert tuple(result[key] for key in fields) == ("topic:a", BOT, 1, start, end)
+        assert result["before"].encode() == before == rows[start - 1]["after"].encode()
+        assert result["after"].encode() == after == rows[end - 1]["after"].encode()
+        assert result["changed"] == {"Instructions": [], "Preferences": [], "Notes": notes, "History": []}
+        return result
+
+    undo_diff = check_diff(rows4, 3, 4, redacted, two, ["[REDACTED]", "1"])
+    check_diff(rows4, 2, 4, two, two, [])
     assert w.change("edit", 2, 2, 3, origin="review", mode="review", data=raw) == receipt
     branch = doc(instructions=[("rule", "corrected")], notes=[("1", "branch")])
     assert json.loads(w.change("edit", 4, 2, 5, data=branch))["head"] == 4
+    rows5 = json.loads(w.memory("history"))["changes"]
+    assert len(rows5) == 5 and rows5[:4] == rows4
+    branch_row = rows5[-1]
+    branch_fields = ("revision", "request", "action", "origin", "principal", "policy", "oldHead", "head")
+    assert tuple(branch_row[key] for key in branch_fields) == (5, 5, "edit", "user", BOT, 1, 2, 4)
+    assert branch_row["before"].encode() == two == undo_row["after"].encode()
+    assert branch_row["after"].encode() == branch
+    assert check_diff(rows5, 3, 4, redacted, two, ["[REDACTED]", "1"]) == undo_diff
+    check_diff(rows5, 4, 5, two, branch, ["1"])
+
+    before_retry = tree(w.topics)
+    assert w.change("undo", 3, 3, 4) == undo_receipt
+    assert tree(w.topics) == before_retry
+    show = json.loads(w.memory("show"))
+    assert (show["revision"], show["head"], show["document"].encode()) == (5, 4, branch)
+    assert w.memory("export") == branch == branch_row["after"].encode()
     w.change("undo", 5, 4, 6)
     assert json.loads(w.change("redo", 6, 2, 7))["head"] == 4
     assert w.memory("export") == branch
