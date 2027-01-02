@@ -87,7 +87,7 @@ ranged :: proc(r: q.Record, field: string, top: int) -> (v: int, err: q.Decode_E
 }
 
 decode_action :: proc(row: q.Record, a: mem.Allocator) -> (v: Input, err: q.Decode_Error) {
-	q.require_exact_fields(row, {"cur", "inp"}) or_return
+	q.require_exact_fields(row, {"cur", "inp", "aux"}) or_return
 	r := q.expect_record(q.field_value(row, "inp")) or_return
 	q.require_exact_fields(r, input_fields[:]) or_return
 	op := q.expect_string(q.field_value(r, "op")) or_return

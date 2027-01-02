@@ -612,10 +612,14 @@ def model_settings(config, plan):
         for part in matching:
             simulation = re.search(r"\bsimulate (\d+)x(\d+)\b", part.detail)
             seed = re.search(r"\bseed[ =:]+(\d+)\b", part.detail)
+            init_m = re.search(r"\binit ([A-Za-z0-9_]+)\b", part.detail)
+            step_m = re.search(r"\bstep ([A-Za-z0-9_]+)\b", part.detail)
             candidates = [variant for variant in remaining if (
                 (simulation is None or (variant.get("samples", 1000), variant.get("steps", 60))
                  == tuple(map(int, simulation.groups()))) and
-                (seed is None or variant.get("seed", 12345) == int(seed[1])))]
+                (seed is None or variant.get("seed", 12345) == int(seed[1])) and
+                (init_m is None or variant.get("init", "init") == init_m[1]) and
+                (step_m is None or variant.get("step", "step") == step_m[1]))]
             named = [variant for variant in candidates if variant.get("runs") and variant["runs"] in part.detail]
             if named:
                 candidates = named
@@ -633,7 +637,7 @@ def selected_config(config, part):
     settings = {"version": 1}
     if kind in LEAN:
         settings["root"] = config.get("lean", {}).get(path, {}).get("root")
-    section = {"model": "models", "replay": "replays", "build": "replays",
+    section = {"model": "models", "check": "models", "refute": "models", "replay": "replays", "build": "replays",
                "bindings": "bindings", "extraction": "extractions", "extract": "extractions"}.get(kind)
     if section:
         settings[section] = config.get(section, {}).get(path)

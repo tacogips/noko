@@ -200,19 +200,21 @@ module treemodel {
   action step = {
     nondet k = 0.to(26).oneOf()
     nondet i = 1.to(5).oneOf()
-    nondet j = 1.to(6).oneOf()
-    nondet tg = 0.to(10).oneOf()
-    nondet dp = 0.to(4).oneOf()
-    nondet noise = 0.to(29).oneOf()
-    val ver = if (noise == 0 and cur.ver > 0) cur.ver - 1 else cur.ver
-    val rev = if (noise == 1) cur.rev[i - 1] + 1 else cur.rev[i - 1]
     val op = if (k < 5) "status" else if (k < 10) "depend" else if (k < 13) "undepend"
       else if (k < 15) "link" else if (k < 16) "unlink" else if (k < 18) "unblock"
       else if (k < 20) "assign" else if (k == 20) "deliver" else if (k == 21) "accept"
       else if (k == 22) "reopen" else if (k < 25) "deps" else "tree"
     all {
       op == "tree" implies (i == 1 or i >= 5),
-      act(mk(op, i, j, tg, rev, ver, dp))
+      {
+        nondet j = 1.to(6).oneOf()
+        nondet tg = 0.to(10).oneOf()
+        nondet dp = 0.to(4).oneOf()
+        nondet noise = 0.to(29).oneOf()
+        val ver = if (noise == 0 and cur.ver > 0) cur.ver - 1 else cur.ver
+        val rev = if (noise == 1) cur.rev[i - 1] + 1 else cur.rev[i - 1]
+        act(mk(op, i, j, tg, rev, ver, dp))
+      }
     }
   }
 
