@@ -23,6 +23,7 @@ Lv_Fault :: enum u8 {None, Lost_Lock, Failed_Close, Refused_Settlement, Failed_O
 @(private = "file")
 Lv_Probe :: struct {
 	inner:          Loop_Source,
+	t:              ^testing.T,
 	server:         ^Loop_Server,
 	root:           string,
 	fault:          Lv_Fault,
@@ -59,14 +60,9 @@ lv_confirm :: proc(ctx, handle: rawptr) -> runhost.Loop_Reason {
 	p.confirms += 1
 	#partial switch p.fault {
 	case .Lost_Lock:
-		// Replace the permanent lock inode after projection.
-		path := strings.concatenate({p.root, "/owner.lock"}, context.temp_allocator)
-		cpath := strings.clone_to_cstring(path, context.temp_allocator)
-		_ = posix.unlink(cpath)
-		fd := posix.open(cpath, {.CREAT, .EXCL, .RDWR}, {.IRUSR, .IWUSR})
-		if fd >= 0 { posix.close(fd) }
+		lv_replace_lock(p.t, p.root)
 	case .Corrupt_Before_Confirm:
-		lv_damage(p.root, "h-0000000000000002/source")
+		_ = lv_damage(p.t, p.root, "/h-0000000000000002/source")
 	}
 	return p.inner.confirm(p.inner.ctx, handle)
 }
@@ -81,49 +77,76 @@ lv_close :: proc(ctx, handle: rawptr) -> bool {
 	return closed && p.fault != .Failed_Close
 }
 
+// The path borrows the caller's buffer, which also holds a C terminator.
 @(private = "file")
-lv_damage :: proc(root, leaf: string) {
-	path := strings.concatenate({root, "/", leaf}, context.temp_allocator)
-	cpath := strings.clone_to_cstring(path, context.temp_allocator)
-	_ = posix.chmod(cpath, {.IRUSR, .IWUSR})
+lv_path :: proc(t: ^testing.T, buf: []u8, root, suffix: string) -> (string, bool) {
+	if !testing.expect(t, len(root) + len(suffix) < len(buf), "loop fixture path is too long") {
+		return "", false
+	}
+	n := copy(buf, root)
+	n += copy(buf[n:], suffix)
+	buf[n] = 0
+	return string(buf[:n]), true
+}
+
+@(private = "file")
+lv_replace_lock :: proc(t: ^testing.T, root: string) {
+	// Replace the permanent lock inode after projection.
+	buf: [posix.PATH_MAX]u8
+	_, ok := lv_path(t, buf[:], root, "/owner.lock")
+	if !ok { return }
+	path := cstring(&buf[0])
+	if !testing.expect(t, posix.unlink(path) == .OK, "cannot unlink fixture owner lock") { return }
+	fd := posix.open(path, {.CREAT, .EXCL, .RDWR}, {.IRUSR, .IWUSR})
+	if !testing.expect(t, fd >= 0, "cannot recreate fixture owner lock") { return }
+	testing.expect(t, posix.close(fd) == .OK, "cannot close recreated fixture owner lock")
+}
+
+@(private = "file")
+lv_damage :: proc(t: ^testing.T, root, suffix: string) -> bool {
+	buf: [posix.PATH_MAX]u8
+	path, ok := lv_path(t, buf[:], root, suffix)
+	if !ok { return false }
+	if !testing.expect(t, posix.chmod(cstring(&buf[0]), {.IRUSR, .IWUSR}) == .OK,
+		"cannot make loop fixture file writable") { return false }
 	data, err := os.read_entire_file(path, context.temp_allocator)
-	if err != nil || len(data) == 0 { return }
+	if !testing.expect(t, err == nil && len(data) > 0, "cannot read nonempty loop fixture file") { return false }
 	data[len(data) / 2] ~= 1
-	_ = os.write_entire_file(path, data)
+	return testing.expect(t, os.write_entire_file(path, data) == nil, "cannot write loop fixture corruption")
+}
+
+// The definition text lives in the test's temporary allocator.
+@(private = "file")
+lv_hex :: proc(t: ^testing.T, digest: [32]u8) -> (string, bool) {
+	digits :: "0123456789abcdef"
+	out, err := make([]u8, 2 * len(digest), context.temp_allocator)
+	if !testing.expect(t, err == nil, "cannot allocate fixture definition") { return "", false }
+	for b, i in digest {
+		out[2 * i] = digits[b >> 4]
+		out[2 * i + 1] = digits[b & 15]
+	}
+	return string(out), true
 }
 
 @(private = "file")
-lv_hex :: proc(d: [32]u8) -> string {
-	b := strings.builder_make(context.temp_allocator)
-	for v in d { fmt.sbprintf(&b, "%02x", v) }
-	return strings.to_string(b)
-}
-
-@(private = "file")
-lv_store :: proc(t: ^testing.T, buf: ^[posix.PATH_MAX + 1]u8) -> string {
-	parent := posix.realpath(".raven", raw_data(buf[:]))
-	if parent == nil { testing.fail_now(t, "cannot resolve the Raven fixture directory") }
-	n := len(string(parent))
-	suffix := "/loop-views-XXXXXX"
-	if n + len(suffix) >= len(buf^) { testing.fail_now(t, "fixture path too long") }
-	copy(buf[n:], suffix)
-	buf[n + len(suffix)] = 0
-	if posix.mkdtemp(raw_data(buf[:])) == nil { testing.fail_now(t, "cannot create the fixture store") }
-	return string(buf[:n + len(suffix)])
+lv_store :: proc(t: ^testing.T, buf: ^[posix.PATH_MAX + 1]u8, identity: ^Web_Identity) -> (string, bool) {
+	return web_fixture_create(t, buf[:], "/loop-views-XXXXXX", identity)
 }
 
 // Runs 2 (repaired), 10 (clean), 3 (other verifier contract) and 4 (other source).
 @(private = "file")
-lv_world :: proc(t: ^testing.T, buf: ^[posix.PATH_MAX + 1]u8) -> Lv_World {
-	w := Lv_World{root = lv_store(t, buf)}
-	two, two_ok := fixture.produce(w.root, 2, .Repaired)
-	ten, ten_ok := fixture.produce(w.root, 10, .Clean)
-	three, three_ok := fixture.produce(w.root, 3, .Other_Contract)
-	four, four_ok := fixture.produce(w.root, 4, .Other_Source)
-	if !two_ok || !ten_ok || !three_ok || !four_ok { testing.fail_now(t, "fixture runs failed") }
-	w.definition = lv_hex(two.identity.definition)
-	w.rev2, w.rev10, w.rev3, w.rev4 = two.revision, ten.revision, three.revision, four.revision
-	return w
+lv_world :: proc(t: ^testing.T, root: string) -> (Lv_World, bool) {
+	two, two_ok := fixture.produce(root, 2, .Repaired)
+	ten, ten_ok := fixture.produce(root, 10, .Clean)
+	three, three_ok := fixture.produce(root, 3, .Other_Contract)
+	four, four_ok := fixture.produce(root, 4, .Other_Source)
+	if !testing.expect(t, two_ok && ten_ok && three_ok && four_ok, "fixture runs failed") { return {}, false }
+	definition, ok := lv_hex(t, two.identity.definition)
+	if !ok { return {}, false }
+	return Lv_World{
+		root = root, definition = definition,
+		rev2 = two.revision, rev10 = ten.revision, rev3 = three.revision, rev4 = four.revision,
+	}, true
 }
 
 @(private = "file")
@@ -139,14 +162,15 @@ lv_ask :: proc(
 	t: ^testing.T, w: Lv_World, ids, revisions: []u64, query: string, extra := "", fault := Lv_Fault.None,
 	uid_skew: u32 = 0, again := false,
 ) -> Lv_Answer {
-	server := new(Loop_Server, context.allocator)
+	server, alloc_err := new(Loop_Server, context.allocator)
+	if !testing.expect(t, alloc_err == nil, "cannot allocate loop server") { return {} }
 	defer free(server)
-	probe := new(Lv_Probe, context.temp_allocator)
-	probe^ = {inner = loop_store_source(), server = server, root = w.root, fault = fault}
-	source := Loop_Source{ctx = probe, open = lv_open, load = lv_load, confirm = lv_confirm, close = lv_close}
-	if !loop_server_init(server, w.root, w.definition, ids, revisions, source, context.allocator) {
-		testing.fail_now(t, "server init")
-	}
+	probe := Lv_Probe{inner = loop_store_source(), t = t, server = server, root = w.root, fault = fault}
+	source := Loop_Source{ctx = &probe, open = lv_open, load = lv_load, confirm = lv_confirm, close = lv_close}
+	if !testing.expect(t, loop_server_init(server, w.root, w.definition, ids, revisions, source, context.allocator),
+		"server init") { return {} }
+	// Unwind a reader only if the request failed to settle it.
+	defer if server.handle != nil { loop_settle(server, false) }
 	server.uid += uid_skew
 	testing.expect(t, loop_server_mount_ok(server))
 	testing.expect(t, rs.rs_prepare(&server.session, true) && rs.rs_bind(&server.session, true))
@@ -157,12 +181,16 @@ lv_ask :: proc(
 	for _ in 0 ..< rounds {
 		response, err := loop_server_execute_proc(server, loop_principal(server), transmute([]u8)body, flowapi.service_limits(), context.allocator)
 		testing.expect(t, err == .None)
-		answer.body = strings.clone(string(response.body), context.temp_allocator)
+		cloned, clone_err := strings.clone(string(response.body), context.temp_allocator)
 		delete(response.body)
 		testing.expect(t, rs.rs_invariant(&server.session))
 		testing.expect(t, server.handle == nil && server.session.read != .Granted)
+		if !testing.expect(t, clone_err == nil, "cannot copy loop response") { return {} }
+		answer.body = cloned
 	}
-	answer.probe, answer.cause = probe^, server.cause
+	answer.probe = {opens = probe.opens, loads = probe.loads, confirms = probe.confirms,
+		closes = probe.closes, reads = probe.reads}
+	answer.cause = server.cause
 	return answer
 }
 
@@ -196,7 +224,12 @@ loop_serve_parse_accepts_only_the_exact_form :: proc(t: ^testing.T) {
 @(test)
 loop_reads_return_independent_expected_values :: proc(t: ^testing.T) {
 	buf: [posix.PATH_MAX + 1]u8
-	w := lv_world(t, &buf)
+	identity: Web_Identity
+	root, created := lv_store(t, &buf, &identity)
+	if !created { return }
+	defer web_fixture_remove(t, cstring(&buf[0]), identity, populated = true)
+	w, produced := lv_world(t, root)
+	if !produced { return }
 	ids := []u64{10, 2}
 	revs := []u64{w.rev10, w.rev2}
 	evidence := lv_ask(t, w, ids, revs,
@@ -240,7 +273,12 @@ loop_reads_return_independent_expected_values :: proc(t: ^testing.T) {
 @(test)
 loop_denied_documents_open_no_store :: proc(t: ^testing.T) {
 	buf: [posix.PATH_MAX + 1]u8
-	w := lv_world(t, &buf)
+	identity: Web_Identity
+	root, created := lv_store(t, &buf, &identity)
+	if !created { return }
+	defer web_fixture_remove(t, cstring(&buf[0]), identity, populated = true)
+	w, produced := lv_world(t, root)
+	if !produced { return }
 	ids := []u64{2, 10}
 	revs := []u64{w.rev2, w.rev10}
 	denied := []string{
@@ -300,7 +338,12 @@ loop_denied_documents_open_no_store :: proc(t: ^testing.T) {
 @(test)
 loop_unavailable_reads_publish_nothing_and_never_retry :: proc(t: ^testing.T) {
 	buf: [posix.PATH_MAX + 1]u8
-	w := lv_world(t, &buf)
+	identity: Web_Identity
+	root, created := lv_store(t, &buf, &identity)
+	if !created { return }
+	defer web_fixture_remove(t, cstring(&buf[0]), identity, populated = true)
+	w, produced := lv_world(t, root)
+	if !produced { return }
 	two := `{ a: loopEvidence(sessionId: "2") { sessionId } b: loopEvidence(sessionId: "2") { sessionId } }`
 	// Stale revision, another definition and another verifier contract.
 	stale := lv_ask(t, w, {2}, {w.rev2 - 1}, two)
@@ -336,18 +379,27 @@ loop_unavailable_reads_publish_nothing_and_never_retry :: proc(t: ^testing.T) {
 @(test)
 loop_invalid_receipt_is_typed_and_stops_the_read :: proc(t: ^testing.T) {
 	buf: [posix.PATH_MAX + 1]u8
-	w := lv_world(t, &buf)
-	lv_damage(w.root, "h-0000000000000002/receipt")
+	identity: Web_Identity
+	root, created := lv_store(t, &buf, &identity)
+	if !created { return }
+	defer web_fixture_remove(t, cstring(&buf[0]), identity, populated = true)
+	w, produced := lv_world(t, root)
+	if !produced { return }
+	if !lv_damage(t, w.root, "/h-0000000000000002/receipt") { return }
 	answer := lv_ask(t, w, {2, 10}, {w.rev2, w.rev10}, `{ loopSessions { sessionId } loopWorkflowStats { gates } }`)
 	testing.expect_value(t, answer.body, LV_RESOLVER)
 	testing.expect_value(t, answer.cause, runhost.Loop_Reason.Invalid_Receipt)
 	testing.expect_value(t, answer.probe.loads, 1)
 	testing.expect_value(t, answer.probe.reads, 1)
 	// A valid receipt of another run is a mismatch, not an invalid receipt.
-	other, err := os.read_entire_file(strings.concatenate({w.root, "/h-000000000000000a/receipt"}, context.temp_allocator), context.temp_allocator)
-	testing.expect(t, err == nil)
-	path := strings.concatenate({w.root, "/h-0000000000000002/receipt"}, context.temp_allocator)
-	testing.expect(t, os.write_entire_file(path, other) == nil)
+	path_buf: [posix.PATH_MAX]u8
+	other_path, other_ok := lv_path(t, path_buf[:], w.root, "/h-000000000000000a/receipt")
+	if !other_ok { return }
+	other, err := os.read_entire_file(other_path, context.temp_allocator)
+	if !testing.expect(t, err == nil && len(other) > 0, "cannot read replacement loop receipt") { return }
+	path, path_ok := lv_path(t, path_buf[:], w.root, "/h-0000000000000002/receipt")
+	if !path_ok { return }
+	if !testing.expect(t, os.write_entire_file(path, other) == nil) { return }
 	swapped := lv_ask(t, w, {2}, {w.rev2}, `{ loopEvidence(sessionId: "2") { sessionId } }`)
 	testing.expect_value(t, swapped.cause, runhost.Loop_Reason.Mismatch)
 }
@@ -382,7 +434,12 @@ lv_budget_proc :: proc(
 @(test)
 loop_both_diff_directions_refuse_and_allocation_failure_publishes_nothing :: proc(t: ^testing.T) {
 	buf: [posix.PATH_MAX + 1]u8
-	w := lv_world(t, &buf)
+	identity: Web_Identity
+	root, created := lv_store(t, &buf, &identity)
+	if !created { return }
+	defer web_fixture_remove(t, cstring(&buf[0]), identity, populated = true)
+	w, produced := lv_world(t, root)
+	if !produced { return }
 	forward := `{ loopEvidenceDiff(sessionId: "2", baselineSessionId: "10") { path } }`
 	reverse := `{ loopEvidenceDiff(sessionId: "10", baselineSessionId: "2") { path } }`
 	for query in ([]string{forward, reverse}) {
@@ -418,12 +475,12 @@ loop_both_diff_directions_refuse_and_allocation_failure_publishes_nothing :: pro
 	succeeded := false
 	for allowance in 0 ..< 4096 {
 		budget := Lv_Budget{backing = context.allocator, left = allowance}
-		server := new(Loop_Server, context.allocator)
+		server, alloc_err := new(Loop_Server, context.allocator)
+		if !testing.expect(t, alloc_err == nil, "cannot allocate loop server") { return }
 		defer free(server)
-		if !loop_server_init(server, w.root, w.definition, {2}, {w.rev2}, loop_store_source(),
-			mem.Allocator{lv_budget_proc, &budget}) {
-			testing.fail_now(t, "server init")
-		}
+		if !testing.expect(t, loop_server_init(server, w.root, w.definition, {2}, {w.rev2}, loop_store_source(),
+			mem.Allocator{lv_budget_proc, &budget}), "server init") { return }
+		defer if server.handle != nil { loop_settle(server, false) }
 		testing.expect(t, loop_server_mount_ok(server))
 		testing.expect(t, rs.rs_prepare(&server.session, true) && rs.rs_bind(&server.session, true))
 		testing.expect(t, rs.rs_begin(&server.session) && rs.rs_identify(&server.session, true))
@@ -449,11 +506,16 @@ loop_both_diff_directions_refuse_and_allocation_failure_publishes_nothing :: pro
 @(test)
 loop_stopped_runs_keep_rejections_and_never_accept :: proc(t: ^testing.T) {
 	buf: [posix.PATH_MAX + 1]u8
-	w := Lv_World{root = lv_store(t, &buf)}
-	repeat, repeat_ok := fixture.produce(w.root, 5, .Repeat)
-	drift, drift_ok := fixture.produce(w.root, 6, .Drift)
-	testing.expect(t, repeat_ok && drift_ok)
-	w.definition = lv_hex(repeat.identity.definition)
+	identity: Web_Identity
+	root, created := lv_store(t, &buf, &identity)
+	if !created { return }
+	defer web_fixture_remove(t, cstring(&buf[0]), identity, populated = true)
+	repeat, repeat_ok := fixture.produce(root, 5, .Repeat)
+	drift, drift_ok := fixture.produce(root, 6, .Drift)
+	if !testing.expect(t, repeat_ok && drift_ok) { return }
+	definition, definition_ok := lv_hex(t, repeat.identity.definition)
+	if !definition_ok { return }
+	w := Lv_World{root = root, definition = definition}
 	answer := lv_ask(t, w, {5, 6}, {repeat.revision, drift.revision},
 		`{ loopSessions { sessionId status gates { decision executionId } } passed: loopSessions(gateDecision: "passed") { sessionId } ` +
 		`accepted: loopWorkflowStats(gateDecision: "accepted") { sessions gates } }`)

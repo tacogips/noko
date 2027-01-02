@@ -15,23 +15,27 @@ import gql "../../../vendor/odin-graphql/graphql"
 
 @(private = "file")
 Provider_Fixture :: struct {
-	root: [posix.PATH_MAX + 1]u8,
-	loc:  lc.Locator,
+	root:     [posix.PATH_MAX + 1]u8,
+	identity: Web_Identity,
+	loc:      lc.Locator,
 }
 
 @(private = "file")
 provider_fixture :: proc(t: ^testing.T, f: ^Provider_Fixture) -> bool {
-	base: [posix.PATH_MAX + 1]u8
-	_ = posix.mkdir(".raven", transmute(posix.mode_t)u16(0o700))
-	if posix.realpath(".raven", raw_data(base[:])) == nil {return testing.expect(t, false, "realpath")}
-	n := copy(f.root[:], string(cstring(&base[0])))
-	n += copy(f.root[n:], "/provider-gql-XXXXXX")
-	if posix.mkdtemp(raw_data(f.root[:])) == nil {return testing.expect(t, false, "mkdtemp")}
-	loc, r := lc.resolve(string(f.root[:n]), "p")
-	testing.expect_value(t, r, lc.Reason.None)
+	root, created := web_fixture_create(t, f.root[:], "/provider-gql-XXXXXX", &f.identity)
+	if !created { return false }
+	transferred := false
+	defer if !transferred {
+		web_fixture_remove(t, cstring(&f.root[0]), f.identity, populated = true)
+	}
+
+	loc, r := lc.resolve(root, "p")
+	if !testing.expect_value(t, r, lc.Reason.None) { return false }
+	_, ir := lc.init(&loc)
+	if !testing.expect_value(t, ir, lc.Reason.None) { return false }
 	f.loc = loc
-	_, ir := lc.init(&f.loc)
-	return testing.expect_value(t, ir, lc.Reason.None)
+	transferred = true
+	return true
 }
 
 // One fresh admitted session and one request, as one served attempt.
@@ -63,7 +67,8 @@ SAVE :: `{"query":"mutation { saveProviderInstance(input:{instanceId:\"fixture\"
 @(test)
 provider_graphql_commits_once_and_reads_back :: proc(t: ^testing.T) {
 	f: Provider_Fixture
-	if !provider_fixture(t, &f) {return}
+	if !provider_fixture(t, &f) { return }
+	defer web_fixture_remove(t, cstring(&f.root[0]), f.identity, populated = true)
 	// A partial typed update through variables. It never creates a missing entry.
 	update := `{"query":"mutation($input: SaveProviderInstanceInput!) { saveProviderInstance(input:$input) { revision provider { driver label models { id } } } }","variables":{"input":{"instanceId":"fixture","label":"Shown","driver":null}}}`
 	testing.expect_value(t, provider_request(t, &f, .Update, 0, update, 1), PROVIDER_ERROR_BODY)
@@ -89,7 +94,8 @@ provider_graphql_commits_once_and_reads_back :: proc(t: ^testing.T) {
 @(test)
 provider_graphql_denials_have_no_effect :: proc(t: ^testing.T) {
 	f: Provider_Fixture
-	if !provider_fixture(t, &f) {return}
+	if !provider_fixture(t, &f) { return }
+	defer web_fixture_remove(t, cstring(&f.root[0]), f.identity, populated = true)
 	denied := provider_request(t, &f, .List, 0, SAVE, 0)
 	testing.expect_value(t, denied, PROVIDER_FORBIDDEN_BODY)
 	bad := []string{
@@ -141,7 +147,8 @@ provider_graphql_denials_have_no_effect :: proc(t: ^testing.T) {
 @(test)
 provider_graphql_foreign_principal_is_unauthenticated :: proc(t: ^testing.T) {
 	f: Provider_Fixture
-	if !provider_fixture(t, &f) {return}
+	if !provider_fixture(t, &f) { return }
+	defer web_fixture_remove(t, cstring(&f.root[0]), f.identity, populated = true)
 	server := new(Provider_Server, context.temp_allocator)
 	testing.expect(t, provider_server_init(server, f.loc, "local", .Add, 0))
 	foreign_principal: u8

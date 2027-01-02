@@ -231,39 +231,35 @@ manager_world_ask :: proc(
 	testing.expect(t, rs.rs_prepare(&server.session, true) && rs.rs_bind(&server.session, true))
 	testing.expect(t, rs.rs_begin(&server.session) && rs.rs_identify(&server.session, true))
 	server.faults.refuse = refuse
-	body := strings.concatenate({
+	body, alloc_err := strings.concatenate({
 		`{"query":"`, document, `","variables":{"i":{"workflowId":"`, MANAGER_ZEROS,
 		`","workflowExecutionId":"7","managerSessionId":"m","ifRevision":"3",`, fields, `}}}`,
 	}, context.temp_allocator)
+	if !testing.expect(t, alloc_err == nil, "cannot allocate manager request body") { return "" }
 	return manager_post(&server, body)
 }
 
 @(test)
 manager_in_process_terminal_repeats_keep_the_real_ledger :: proc(t: ^testing.T) {
 	buf: [posix.PATH_MAX + 1]u8
-	parent := posix.realpath(".raven", raw_data(buf[:]))
-	if parent == nil { testing.fail_now(t, "cannot resolve the Raven fixture directory") }
-	n := len(string(parent))
-	suffix := "/manager-world-XXXXXX"
-	if n + len(suffix) >= len(buf) { testing.fail_now(t, "fixture path too long") }
-	copy(buf[n:], suffix)
-	buf[n + len(suffix)] = 0
-	if posix.mkdtemp(raw_data(buf[:])) == nil { testing.fail_now(t, "cannot create the fixture store") }
-	root := string(buf[:n + len(suffix)])
-	ledger_dir := strings.concatenate({root, "/noko-manager"}, context.temp_allocator)
-	ledger := strings.concatenate({ledger_dir, "/ledger.db"}, context.temp_allocator)
-	// Only what this fixture and its journal created.
-	defer {
-		_ = posix.unlink(strings.clone_to_cstring(ledger, context.temp_allocator))
-		_ = posix.rmdir(strings.clone_to_cstring(ledger_dir, context.temp_allocator))
-		_ = posix.rmdir(strings.clone_to_cstring(root, context.temp_allocator))
-	}
-	fd := posix.open(strings.clone_to_cstring(root, context.temp_allocator), {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
-	if fd < 0 { testing.fail_now(t, "cannot open the fixture store") }
-	defer posix.close(fd)
+	identity: Web_Identity
+	root, created := web_fixture_create(t, buf[:], "/manager-world-XXXXXX", &identity)
+	if !created { return }
+	defer web_fixture_remove(t, cstring(&buf[0]), identity, populated = true)
+
+	if !testing.expect(t, len(root) + len("/noko-manager/ledger.db-journal") < posix.PATH_MAX,
+		"manager ledger journal path is too long") { return }
+	ledger, alloc_err := strings.concatenate({root, "/noko-manager/ledger.db"}, context.allocator)
+	if !testing.expect(t, alloc_err == nil, "cannot allocate fixture ledger path") { return }
+	defer delete(ledger)
+	fd := posix.open(cstring(&buf[0]), {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
+	if !testing.expect(t, fd >= 0, "cannot open the fixture store") { return }
+	defer testing.expect(t, posix.close(fd) == .OK, "cannot close the fixture store")
 	meta: posix.stat_t
-	if posix.fstat(fd, &meta) != .OK { testing.fail_now(t, "cannot inspect the fixture store") }
+	if !testing.expect(t, posix.fstat(fd, &meta) == .OK, "cannot inspect the fixture store") { return }
 	world := Manager_World{root_fd = i32(fd), device = u64(u32(meta.st_dev)), inode = u64(meta.st_ino)}
+	if !testing.expect(t, world.device == identity.device && world.inode == identity.inode,
+		"manager fixture directory identity changed") { return }
 	copy(world.binding[:], "binding")
 	world.digests[3] = 3
 
@@ -285,7 +281,7 @@ manager_in_process_terminal_repeats_keep_the_real_ledger :: proc(t: ^testing.T) 
 
 	world.terminal = true
 	before, before_err := os.read_entire_file(ledger, context.temp_allocator)
-	testing.expect(t, before_err == nil && len(before) > 0)
+	if !testing.expect(t, before_err == nil && len(before) > 0) { return }
 	repeats := [?]struct {
 		allow:            Manager_Allow,
 		document, fields: string,
@@ -300,7 +296,9 @@ manager_in_process_terminal_repeats_keep_the_real_ledger :: proc(t: ^testing.T) 
 		testing.expect(t, strings.contains(text, `"code":"SESSION_TERMINAL"`) && !strings.contains(text, "comm-7-"), text)
 	}
 	after, after_err := os.read_entire_file(ledger, context.temp_allocator)
-	testing.expect(t, after_err == nil && string(after) == string(before), "a terminal repeat changed the ledger")
+	if !testing.expect(t, after_err == nil && string(after) == string(before), "a terminal repeat changed the ledger") {
+		return
+	}
 
 	// The command channel keeps the historical send receipt over the same rows.
 	evidence := manager_world_evidence(&world, root)
