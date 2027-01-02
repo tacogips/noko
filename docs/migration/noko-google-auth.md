@@ -2,13 +2,19 @@
 
 Design for slice `noko-google-auth` (audit item N33), base commit `0b53aa4`. Rust reference: `3c7ee38`, read with `git show`.
 
-Status: implemented against fake Google servers on 127.0.0.1; nothing is verified with a real account (section 13). The gate is `mise run verify:google-auth`. N33 is not closed until a real sign-in was done. Section 16 lists where the code differs from this design.
+Status: N33 implemented Google sign-in against loopback test servers. On
+2027-01-02 one real-account sign-in, reader access and an explicit refresh
+were observed manually (section 13). This addresses the real sign-in
+prerequisite only. The gate remains `mise run verify:google-auth`. Section 16
+lists implementation differences.
 
 ## 1. Outcome
 
 The user signs in to Google once in the browser. Gmail, Docs and Calendar connectors then get tokens for that account through one call, `google.lease`. The user can list accounts, check one, refresh it, forget it locally or revoke it at Google.
 
-This slice does not switch on real Gmail reads. `noko gmail` keeps refusing in the shipped command, and `verify:connector-base` checks that. N34 replaces that refusal with a `google.lease` call. N36 and N38 do the same for Docs and Calendar.
+At the N33 boundary, the shipped Gmail command still refused reads and
+`verify:connector-base` checked that refusal. The later reader slices
+connected Gmail (N34), Docs (N36) and Calendar (N38) to `google.lease`.
 
 ### User journeys
 
@@ -546,6 +552,17 @@ Rules while testing: isolated `HOME`, loopback only, no real browser, no `~/.nok
 - **Root help.** `noko --help` does not list `google`, as with `gmail` and `connector`.
 
 ## 13. What only a real account can show
+
+On 2027-01-02 one interactive consent completed within the 600-second loopback
+window. A separate profile reported ready with exactly `calendar:reader`,
+`drive:reader`, `gmail:reader` and `sheets:reader`. There was no Cloud
+scope. Five read-only operations succeeded across those four services. One
+explicit `google auth refresh` advanced expiry. Status was ready before and
+after with unchanged grants. A subsequent Gmail profile read succeeded without
+another login. See the dated appendix in
+[Native integration observations](native-integration-observations.md).
+
+This single run leaves the following questions open.
 
 - That Google accepts the URL, the free-port redirect and `prompt=consent select_account` for a Desktop client.
 - That a second sign-in returns a refresh token, and the exact form of partly granted scopes.

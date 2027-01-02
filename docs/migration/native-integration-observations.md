@@ -2528,3 +2528,24 @@ observation.
 Remaining CLI fixtures, browser inventory and launch, package boundaries,
 offline acceptance and final integration remain open. Raven work is on hold,
 including proof and model comparisons and production replays.
+
+## 2027-01-02 — Google reader access on Darwin
+
+One manual run used a CLI built from combined staging sources matching
+`27a3e9a9d` plus the display-only sign-in wording change in `3c71dfd6c`. One
+consent and five reads exited 0 (`live730.log`). Gmail profile, Calendar list,
+Drive about and files list, and Sheets spreadsheet metadata returned JSON
+objects with the expected fields. The Sheets result matched the spreadsheet
+selected from a one-item Drive page. No remote data changed. No mail bodies or
+cell contents were read.
+
+With the same binary, one explicit refresh exited 0 and advanced expiry while
+the profile stayed ready with the same four reader grants (`live731.log`). The
+first post-refresh assertion incorrectly expected a flat Gmail profile. The
+repeated profile read exited 0. The corrected assertion found integer totals
+and a history field under `data` in the successful response, consistent with
+the existing envelope contract. The initial mismatch was in the assertion.
+
+This manual observation establishes no write, Cloud service, saved workflow,
+recovery, revoke, failure-path, browser-wide or long-term refresh coverage.
+Operator parity, full integration and release acceptance remain open.
