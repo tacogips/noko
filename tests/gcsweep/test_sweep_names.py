@@ -4,7 +4,9 @@ from pathlib import Path
 import re
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, call
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "odin/gcsweep"))
@@ -211,6 +213,57 @@ when HELPER_DISABLED {
 
 
 class Verdict(unittest.TestCase):
+    def test_reserved_gate_separates_build_and_runner_output(self):
+        path = ROOT / "odin/gcsweep/check.py"
+        body = ast.parse(path.read_text(encoding="utf-8"), filename=str(path)).body
+        assignments = {node.targets[0].id: index for index, node in enumerate(body)
+                       if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)}
+        functions = [node for node in body if isinstance(node, ast.FunctionDef) and node.name in {"run", "suite"}]
+        # Execute the gate's reserved block with its real supervision and verdict callers.
+        reserved = body[assignments["reserved"]:assignments["traces"]]
+        flags = [body[assignments[name]] for name in ("RESERVED_DEFINES", "test_flags")]
+        code = compile(ast.Module(body=[*flags, *functions, *reserved], type_ignores=[]), str(path), "exec")
+
+        names = discover(ROOT, "reserved", ())
+        run_dir = ROOT / "offline-reserved-fixture"
+        binary = run_dir / "reserved"
+        build_log = run_dir / "01-unit-reserved-word-build.log"
+        runner_log = run_dir / "02-unit-reserved-word.log"
+        limit = 123
+        build = ["odin", "build", ROOT / "odin/cmd/noko", "-build-mode:test", "-o:none", "-vet",
+                 "-vet-packages:main", "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
+                 "-define:ODIN_TEST_LOG_STATE_CHANGES=true", f"-define:ODIN_TEST_NAMES={','.join(names)}",
+                 f"-out:{binary}"]
+        expected_calls = [call(build, build_log, cwd=ROOT, env=None, limit=limit),
+                          call([binary], runner_log, cwd=ROOT, env=None, limit=limit)]
+        diagnostic = "fixture.odin(1:1) Warning: compiler diagnostic\nld: warning: linker diagnostic\n"
+        clean = successful(names)
+        malformed = diagnostic + clean
+        built = (0, diagnostic, None)
+        for scenario, results, refusal, verdict_calls in (
+            ("noisy build", [built, (0, clean, None)], None, [call(0, clean, names)]),
+            ("build exit", [(1, diagnostic, None)], "unit-reserved-word-build failed", []),
+            ("runner exit", [built, (1, clean, None)], "unit-reserved-word failed", []),
+            ("build supervision", [(0, diagnostic, "timed out")], "unit-reserved-word-build failed", []),
+            ("runner supervision", [built, (0, clean, "timed out")], "unit-reserved-word failed", []),
+            ("malformed runner", [built, (0, malformed, None)], "unit-reserved-word: unexpected runner output",
+             [call(0, malformed, names)]),
+        ):
+            with self.subTest(scenario=scenario):
+                supervise = Mock(side_effect=results)
+                check_verdict = Mock(wraps=verdict)
+                namespace = {"ROOT": ROOT, "RUN": run_dir, "COUNTER": [0], "names_reserved": names,
+                             "check_modes": SimpleNamespace(plain=lambda: ["-o:none"]),
+                             "noko_children": SimpleNamespace(supervise=supervise, CHILD_LIMIT=limit),
+                             "verdict": check_verdict, "Rejected": Rejected, "sys": sys, "print": Mock()}
+                if refusal is None:
+                    exec(code, namespace)
+                else:
+                    with self.assertRaisesRegex(SystemExit, refusal):
+                        exec(code, namespace)
+                self.assertEqual(supervise.call_args_list, expected_calls[:len(results)])
+                self.assertEqual(check_verdict.call_args_list, verdict_calls)
+
     def test_clean_reordered_and_singleton(self):
         verdict(0, successful(FIXTURE_NAMES[::-1]), FIXTURE_NAMES)
         verdict(0, successful(FIXTURE_NAMES[:1]), FIXTURE_NAMES[:1])

@@ -114,10 +114,12 @@ for mode in check_modes.select(("none", "speed")):
     run(f"consumer-run-{mode}", [RUN / f"consumer-{mode}"], contains=["gcsweep consumer ok"])
 
 # Service discovery keeps `gc` reserved, so no plugin can shadow the command.
+# Keep compiler and linker diagnostics in a separate build log.
 reserved = ",".join(names_reserved)
-suite("unit-reserved-word", ["odin", "test", ROOT / "odin/cmd/noko", *check_modes.plain(), "-vet",
-                            "-vet-packages:main", *test_flags, *RESERVED_DEFINES,
-                            f"-define:ODIN_TEST_NAMES={reserved}", f"-out:{RUN}/reserved"], names_reserved)
+run("unit-reserved-word-build", ["odin", "build", ROOT / "odin/cmd/noko", "-build-mode:test",
+                                *check_modes.plain(), "-vet", "-vet-packages:main", *test_flags,
+                                *RESERVED_DEFINES, f"-define:ODIN_TEST_NAMES={reserved}", f"-out:{RUN}/reserved"])
+suite("unit-reserved-word", [RUN / "reserved"], names_reserved)
 
 # Model, witnesses, production replay and the identity mutant.
 traces = RUN / "traces"
