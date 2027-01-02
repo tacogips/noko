@@ -19,11 +19,13 @@ import window "../../vendor/emaki/odin/gekko/window"
 
 @(private = "file")
 Seen :: struct {
-	section: int,
-	kind:    Event_Kind,
-	target:  Target,
-	key:     u16,
-	open:    u64,
+	section:   int,
+	kind:      Event_Kind,
+	target:    Target,
+	key:       u16,
+	modifiers: window.Modifiers,
+	repeat:    bool,
+	open:      u64,
 }
 
 @(private = "file")
@@ -69,7 +71,10 @@ probe_build :: proc(state: rawptr, v: ^View, f: ^Frame) {
 @(private = "file")
 probe_event :: proc(state: rawptr, v: ^View, e: Event) -> bool {
 	p := (^Probe)(state)
-	n, err := append(&p.seen, Seen{section = v.section, kind = e.kind, target = e.target, key = e.key, open = e.open})
+	n, err := append(&p.seen, Seen{
+		section = v.section, kind = e.kind, target = e.target, key = e.key,
+		modifiers = e.modifiers, repeat = e.repeat, open = e.open,
+	})
 	if err != nil || n != 1 {p.lost = true}
 	return p.redraw
 }
@@ -811,6 +816,52 @@ target_gone_while_pressed :: proc(t: ^testing.T) {
 keys :: proc(t: ^testing.T) {
 	list_reveal_reports_movement(t)
 	a := context.allocator
+	for code in ([3]u16{window.KEY_R, window.KEY_W, window.KEY_Q}) {
+		letter, ok := shortcut_letter({key_code = code, modifiers = {.Command}}, true)
+		testing.expect_value(t, letter, rune(0))
+		testing.expect(t, !ok)
+	}
+	for e in ([]window.Key{
+		{key_code = window.KEY_RETURN},
+		{key_code = window.KEY_ESCAPE},
+		{key_code = window.KEY_LEFT},
+		{key_code = window.KEY_RIGHT},
+		{key_code = window.KEY_DOWN},
+		{key_code = window.KEY_3, modifiers = {.Command}},
+		{key_code = window.KEY_A, modifiers = {.Command, .Shift}, is_repeat = true},
+		{key_code = window.KEY_Q, modifiers = {.Command}, kind = .Up},
+		{key_code = window.KEY_Q, modifiers = {.Command}, kind = .Flags_Changed},
+	}) {
+		for redraw in ([2]bool{false, true}) {
+			r := rig_alloc(t, a)
+			if r == nil {return}
+			defer free(r, a)
+			if !rig_open(t, r, 2) {return}
+			defer rig_close(r)
+			r.probe.redraw = redraw
+			testing.expect_value(t, r.sh.active, 0)
+			testing.expect_value(t, r.hub.refresh, appmodel.Sections{})
+			testing.expect(t, !r.sh.intents.quit)
+			delivered := e.kind == .Down
+			testing.expect_value(t, shell_key(r.sh, e), delivered && redraw)
+			testing.expect_value(t, r.sh.active, 0)
+			testing.expect_value(t, r.hub.refresh, appmodel.Sections{})
+			testing.expect(t, !r.sh.intents.quit)
+			count := 1 if delivered else 0
+			if !expect_count(t, &r.probe, .Key, count) {return}
+			seen, counted := seen_count(&r.probe)
+			if !testing.expect(t, counted, HISTORY_LOST) {return}
+			testing.expect_value(t, seen, count)
+			if delivered {
+				got, present := expect_last(t, &r.probe)
+				if !present {return}
+				testing.expect_value(t, got.section, 0)
+				testing.expect_value(t, got.key, e.key_code)
+				testing.expect_value(t, got.modifiers, e.modifiers)
+				testing.expect_value(t, got.repeat, e.is_repeat)
+			}
+		}
+	}
 	r := rig_alloc(t, a)
 	if r == nil {return}
 	defer free(r, a)

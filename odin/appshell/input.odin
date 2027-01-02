@@ -4,6 +4,7 @@
 package appshell
 
 import appmodel "../appmodel"
+import ime "../../vendor/emaki/odin/gekko/ime"
 import paint "../../vendor/emaki/odin/gekko/scene_paint"
 import ui "../../vendor/emaki/odin/gekko/ui"
 import window "../../vendor/emaki/odin/gekko/window"
@@ -87,27 +88,43 @@ digit_of :: proc "contextless" (code: u16) -> int {
 	return -1
 }
 
+@(private)
+shortcut_letter :: proc(e: window.Key, has_window: bool) -> (rune, bool) {
+	if e.event != nil {return ime.command_key(e.event)}
+	// Windowless callers supply positions without a native event.
+	if has_window {return 0, false}
+	switch e.key_code {
+	case window.KEY_R: return 'r', true
+	case window.KEY_W: return 'w', true
+	case window.KEY_Q: return 'q', true
+	}
+	return 0, false
+}
+
 // True when the key was used.
 shell_key :: proc(sh: ^Shell, e: window.Key) -> bool {
 	_ = shell_selection(sh)
 	if e.kind != .Down {return false}
 	command := .Command in e.modifiers && .Control not_in e.modifiers && .Option not_in e.modifiers
 	if command {
-		if i := digit_of(e.key_code); i >= 0 && i < sh.count {
-			set_active(sh, i)
-			request_redraw(sh)
-			return true
-		}
-		switch e.key_code {
-		case window.KEY_R:
-			refresh_sources(sh)
-			return true
-		case window.KEY_W:
-			if sh.win != nil {_ = window.perform_close(sh.win)}
-			return true
-		case window.KEY_Q:
-			sh.intents.quit = true
-			return true
+		if i := digit_of(e.key_code); i >= 0 {
+			if i < sh.count {
+				set_active(sh, i)
+				request_redraw(sh)
+				return true
+			}
+		} else if letter, ok := shortcut_letter(e, sh.win != nil); ok {
+			switch letter {
+			case 'r':
+				refresh_sources(sh)
+				return true
+			case 'w':
+				if sh.win != nil {_ = window.perform_close(sh.win)}
+				return true
+			case 'q':
+				sh.intents.quit = true
+				return true
+			}
 		}
 	}
 	if !shell_current(sh) {return false}
