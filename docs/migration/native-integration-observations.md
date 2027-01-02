@@ -2302,3 +2302,15 @@ The coordinator retained edut302, eds303, etpt305, etpt306, ewut301,
 ehtest290, ehct292 and ej307. All four unresolved routes remain open.
 These results do not certify overlap replay, private transport, live
 helpers, release behavior, formal equivalence or final integration.
+
+## Desk overlap preflight on the Raven integration branch
+
+The witness runner at 59a893784 passed 36 local tests. Its seven process
+observations retain the expected Reserve versus Stale differences at steps 3
+and 12 and the successful predecessors. The extended runner at 4a6c070c0
+passed 43 tests. Both recovered 61-row generations stop at step 12 with the
+same difference on this branch. The current evidence does not reconstruct
+a lost historical native log. See the overlap counterexample and the results
+ledger at e54242c12 for the distinction between 58,013 complete comparisons,
+56 failures and 2,931 unexecuted rows. The discrepancy remains open.
+The integration test and acceptance are pending.
