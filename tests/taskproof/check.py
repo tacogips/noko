@@ -6,9 +6,11 @@ formal provenance nor replaces the native schema, observation or cleanup gates.
 """
 
 import argparse
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, contextmanager
+import ctypes
 from dataclasses import dataclass
 from difflib import unified_diff
+import errno
 import hashlib
 import json
 import os
@@ -407,10 +409,36 @@ def _drain(pipes, deadline, interrupted):
     return not pipes.get_map()
 
 
+def _group_has_descendants(leader):
+    if sys.platform == "darwin":
+        # PROC_PGRP_ONLY takes a group ID and returns bytes of pid_t entries.
+        libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+        members = (ctypes.c_int * 64)()
+        ctypes.set_errno(0)
+        size = libproc.proc_listpids(2, leader, members, ctypes.sizeof(members))
+        if (not 0 <= size < ctypes.sizeof(members) or size % ctypes.sizeof(ctypes.c_int)
+                or (size == 0 and ctypes.get_errno())):
+            raise OSError("cannot enumerate Taskproof child group")
+        return any(member not in (0, leader) for member in members[:size // ctypes.sizeof(ctypes.c_int)])
+    if sys.platform == "linux":
+        if os.readlink("/proc/self") != str(os.getpid()):
+            raise OSError("Taskproof procfs is outside the runner PID namespace")
+        with os.scandir("/proc") as entries:
+            for entry in entries:
+                if not entry.name.isdecimal() or int(entry.name) == leader:
+                    continue
+                try:
+                    if os.getpgid(int(entry.name)) == leader:
+                        return True
+                except ProcessLookupError:
+                    continue
+        return False
+    raise OSError(errno.ENOTSUP, "cannot enumerate Taskproof child group on this platform")
+
+
 def _capture(command, stdout, stderr):
-    # Drain before waiting so an exited leader stays unreaped while a
-    # descendant still holds a pipe. Its process-group ID remains reserved.
-    with _cancellation() as interrupted, selectors.DefaultSelector() as pipes:
+    # Keep the leader waitable until after the group check and last signal.
+    with _cancellation() as interrupted, selectors.DefaultSelector() as pipes, ExitStack() as streams:
         if interrupted:
             return "interrupted", None, False
         try:
@@ -422,46 +450,67 @@ def _capture(command, stdout, stderr):
             )
         except OSError:
             return "launch-error", None, False
-        with child:
-            complete = False
-            finished = False
-            capture_error = False
-            deadline = time.monotonic() + command.timeout
-            try:
-                for source, log in ((child.stdout, stdout), (child.stderr, stderr)):
-                    if source is not None:
-                        pipes.register(source, selectors.EVENT_READ, log)
-                complete = _drain(pipes, deadline, interrupted)
-                while complete and not interrupted:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        break
-                    try:
-                        child.wait(timeout=min(remaining, 0.1))
-                    except subprocess.TimeoutExpired:
-                        continue
-                    finished = True
+        complete = False
+        finished = False
+        capture_error = False
+        descendants = False
+        cleanup_error = None
+        deadline = time.monotonic() + command.timeout
+        streams.enter_context(child.stdout)
+        if child.stderr is not None:
+            streams.enter_context(child.stderr)
+        try:
+            for source, log in ((child.stdout, stdout), (child.stderr, stderr)):
+                if source is not None:
+                    pipes.register(source, selectors.EVENT_READ, log)
+            complete = _drain(pipes, deadline, interrupted)
+            while complete and not interrupted:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     break
-            except OSError:
-                capture_error = True
-                complete = False
-            finally:
-                if child.returncode is None:
-                    with suppress(ProcessLookupError):
-                        os.killpg(child.pid, signal.SIGKILL)
-                    child.wait()
-                    # Preserve bytes buffered at termination. A writer outside
-                    # the group can prevent EOF, so cleanup has its own bound.
-                    if not capture_error:
+                if not hasattr(os, "waitid"):
+                    raise OSError(errno.ENOTSUP, "Taskproof requires non-reaping waitid")
+                status = os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                if status is not None and status.si_pid == child.pid:
+                    finished = True
+                    descendants = _group_has_descendants(child.pid)
+                    break
+                time.sleep(min(remaining, 0.01))
+        except OSError:
+            capture_error = True
+        finally:
+            if not finished or descendants or capture_error:
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except OSError as error:
+                    if not isinstance(error, ProcessLookupError):
+                        cleanup_error = "group-kill-error"
+                    if not finished:
+                        # Signal the unreaped direct child without Popen.poll().
                         try:
-                            complete = _drain(pipes, time.monotonic() + 1, ())
+                            os.kill(child.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
                         except OSError:
-                            capture_error = True
-                            complete = False
+                            cleanup_error = cleanup_error or "child-kill-error"
+                # A writer outside the group can prevent EOF even after cleanup.
+                if not capture_error:
+                    try:
+                        complete = _drain(pipes, time.monotonic() + 1, ())
+                    except OSError:
+                        capture_error = True
+            try:
+                child.wait(timeout=1)
+            except (OSError, subprocess.TimeoutExpired):
+                cleanup_error = cleanup_error or "reap-error"
+        if cleanup_error:
+            return cleanup_error, child.returncode, complete and not capture_error
         if interrupted:
-            return "interrupted", child.returncode, complete
+            return "interrupted", child.returncode, complete and not capture_error
         if capture_error:
             return "capture-error", child.returncode, False
+        if descendants:
+            return "descendants", child.returncode, complete
         if not finished:
             return "timeout", child.returncode, complete
         return ("signaled" if child.returncode < 0 else "exited"), child.returncode, complete
@@ -903,6 +952,13 @@ class PairRun:
     records: tuple[dispatch.Input, ...]
 
 
+def _source_closure(build, sqlite):
+    return {
+        pin.path.relative_to(build.tree) if pin.path.is_relative_to(build.tree) else pin.path: pin.sha256
+        for pin in build.closure if pin != sqlite
+    }
+
+
 def _mutation_inputs(pair, clean):
     route = pair._route
     if route.mutation_diff is None:
@@ -931,6 +987,14 @@ def _mutation_inputs(pair, clean):
     require(_pin(reviewed.file, data=True, private=True) == diff, "diff differs from the named reviewed replacement")
     pins = (dispatch.Input(source, digest(original)), dispatch.Input(target, digest(changed)))
     _pins(pins)
+    original_pin, target_pin = pins
+    for baseline, mutant in ((clean._emitter, pair._emitter), (clean._route.replay, route.replay)):
+        require(target_pin in mutant.closure, f"{mutant.role} mutant closure lacks the reviewed target pin")
+        require(original_pin in baseline.closure, f"{baseline.role} clean closure lacks the reviewed source pin")
+        expected = _source_closure(baseline, route.sqlite)
+        expected[Path(mutation.source)] = target_pin.sha256
+        require(_source_closure(mutant, route.sqlite) == expected,
+                f"{mutant.role} mutant closure differs outside the reviewed edit")
     return pins
 
 

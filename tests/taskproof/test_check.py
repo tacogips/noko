@@ -412,16 +412,19 @@ class TaskRouteTests(unittest.TestCase):
             self.pair(lane, route=replace(self.route, replay=replace(self.replay, closure=())))
 
     def test_release_mode_and_binary_replacement(self):
+        import check_modes
+
+        speed, = check_modes.given(("speed",))
         lane = self.lane("Interrupt", "directed")
-        emitter = self.build("emitter", mode="speed")
-        replay_build = self.build("replay", mode="speed")
-        route = replace(self.route, mode="speed", replay=replay_build)
+        emitter = self.build("emitter", mode=speed)
+        replay_build = self.build("replay", mode=speed)
+        route = replace(self.route, mode=speed, replay=replay_build)
         with self.assertRaisesRegex(dispatch.Rejected, "unselected"):
             self.pair(lane, route=route, emitter=emitter)
         with patch.dict(check.os.environ, {"ODIN_CHECK_RELEASE": "1"}):
             pair = self.pair(lane, route=route, emitter=emitter)
             command = pair.interrupt_emit()
-            self.assertEqual(command.mode, "speed")
+            self.assertEqual(command.mode, speed)
             result = self.fake_emitter(command)
             self.write(replay_build.binary.path, b"substituted replay", 0o700)
             with self.assertRaisesRegex(dispatch.Rejected, "observed input changed"):
@@ -647,6 +650,80 @@ class TaskRouteTests(unittest.TestCase):
                 self.assertEqual((evidence / "stdout.log").read_bytes(), EMITTER_LOG + suffix)
                 self.assertFalse((self.out / f"none-{label}-replay").exists())
 
+    def test_foreground_refuses_closed_pipe_descendant_and_records_failed_group_kill(self):
+        import errno
+        import fcntl
+        import time
+
+        lane = self.lane("Interrupt", "directed")
+        for escaped in (False, True):
+            label = "escaped" if escaped else "closed-pipes"
+            lock_path = self.out / f"{label}.lock"
+            release = self.out / f"{label}.release"
+            state = "group-kill-error" if escaped else "descendants"
+            kill_error = PermissionError(errno.EPERM, "synthetic group kill refusal") if escaped else None
+
+            def wait_for_unlock():
+                deadline = time.monotonic() + 2
+                with lock_path.open("rb") as lock:
+                    while True:
+                        try:
+                            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            return
+                        except BlockingIOError:
+                            self.assertLess(time.monotonic(), deadline, "synthetic descendant still owns its lock")
+                            time.sleep(0.01)
+
+            with self.subTest(label=label), patch.object(check, "TIMEOUT", 2):
+                tail = dedent(f"""
+                    import fcntl, time
+                    lock_path = Path({str(lock_path)!r})
+                    release = Path({str(release)!r})
+                    lock_path.write_text(str(os.getpid()))
+                    ready, notify = os.pipe()
+                    if os.fork() == 0:
+                        os.close(ready)
+                        with lock_path.open("rb") as lock:
+                            fcntl.flock(lock, fcntl.LOCK_EX)
+                            if {escaped!r}:
+                                os.setsid()
+                                os.write(2, b"escaped")
+                            else:
+                                for fd in (0, 1, 2):
+                                    os.close(fd)
+                            os.write(notify, b"1")
+                            os.close(notify)
+                            deadline = time.monotonic() + 15
+                            while not release.exists() and time.monotonic() < deadline:
+                                time.sleep(0.01)
+                        os._exit(0)
+                    os.close(notify)
+                    assert os.read(ready, 1) == b"1"
+                    os.close(ready)
+                    os._exit(0)
+                """).strip()
+                pair = self.foreground_pair(lane, label=label, emitter_tail=tail)
+                try:
+                    with patch.object(check.os, "killpg", wraps=os.killpg, side_effect=kill_error) as kill:
+                        with self.assertRaisesRegex(dispatch.Rejected, rf"\({state}, 0\)"):
+                            check.run_pair(pair, self.out)
+                    kill.assert_called_once_with(int(lock_path.read_text()), signal.SIGKILL)
+                    evidence = self.out / f"none-{label}-emit"
+                    receipt = json.loads((evidence / "outcome.json").read_bytes())
+                    self.assertEqual((receipt["state"], receipt["exit"], receipt["logsClosed"]),
+                                     (state, 0, not escaped))
+                    expected_log = EMITTER_LOG + (b"escaped" if escaped else b"")
+                    self.assertEqual((evidence / "stdout.log").read_bytes(), expected_log)
+                    self.assertEqual(receipt["stdout"]["sha256"], check.digest(expected_log))
+                    self.assertFalse((self.out / f"none-{label}-replay").exists())
+                    self.assertFalse((self.out / label / "consumed").exists())
+                    if not escaped:
+                        wait_for_unlock()
+                finally:
+                    release.touch()
+                    if lock_path.exists():
+                        wait_for_unlock()
+
     def test_split_corpus_and_scalar_require_exact_stdout_and_empty_stderr(self):
         directed = self.lane("Authority", "directed")
         random = self.lane("Authority", "random")
@@ -686,17 +763,21 @@ class TaskRouteTests(unittest.TestCase):
         mutation = next(item for item in controls.MUTATIONS if item.name == "accept-late-output")
         source = self.checkout / mutation.source
         source.parent.mkdir(parents=True)
-        self.write(source, mutation.before.encode())
+        source_pin = self.write(source, mutation.before.encode())
         tree = self.directory(self.out / "private-mutant")
         target = tree / mutation.source
         target.parent.mkdir(parents=True)
-        self.write(target, mutation.after.encode())
+        target_pin = self.write(target, mutation.after.encode())
+        other_source = self.write(self.checkout / "unmodified.odin", b"clean second source")
+        other_target = self.write(tree / other_source.path.name, b"clean second source")
+        clean_emitter = replace(self.emitter, closure=(self.sqlite, source_pin, other_source))
+        clean_replay = replace(self.replay, closure=(other_source, self.sqlite, source_pin))
         diff = "".join(unified_diff(mutation.before.splitlines(keepends=True),
                                     mutation.after.splitlines(keepends=True),
                                     fromfile=mutation.source, tofile=mutation.source)).encode()
         diagnostic = mutation.witness.diagnostic(lane.products[8].path)
 
-        def mutant(label, raw, selected=lane):
+        def mutant(label, raw, selected=lane, *, missing_target=None, other=other_target):
             pin = self.write(self.out / f"{label}.diff", raw)
             builds = self.out / f"none-emitter-{pin.sha256}"
             if builds.exists():
@@ -705,13 +786,18 @@ class TaskRouteTests(unittest.TestCase):
                 emitter = self.build("emitter", tree=tree, variant=pin.sha256)
                 replay = self.build("replay", tree=tree, variant=pin.sha256)
                 saved[pin.sha256] = emitter, replay
+            emitter, replay = (
+                replace(build, closure=(self.sqlite, other) if build.role == missing_target
+                        else (other, target_pin, self.sqlite))
+                for build in (emitter, replay)
+            )
             route = replace(self.route, replay=replay, mutation_diff=check.ReviewedDiff(mutation.name, pin))
             return self.foreground_pair(selected, label=label, route=route, emitter=emitter, diagnostic=diagnostic)
 
         saved = {}
         with self.assertRaisesRegex(dispatch.Rejected, "requires a finished clean foreground pair"):
             check.run_pair(mutant("no-clean", diff), self.out)
-        clean = self.foreground_pair(lane)
+        clean = self.foreground_pair(lane, emitter=clean_emitter, route=replace(self.route, replay=clean_replay))
         result = check.run_pair(clean, self.out)
         alternate = self.lane("Interrupt", "directed", parent=self.directory(self.out / "alternate"))
         witness = alternate.products[8]
@@ -727,16 +813,29 @@ class TaskRouteTests(unittest.TestCase):
         with self.assertRaisesRegex(dispatch.Rejected, "observed input changed"):
             check.run_pair(mutant("wrong-tree", diff), self.out, clean=clean)
         self.write(target, mutation.after.encode())
+        for role in ("emitter", "replay"):
+            with self.subTest(missing_target=role):
+                with self.assertRaisesRegex(dispatch.Rejected, f"{role} mutant closure lacks the reviewed target pin"):
+                    check.run_pair(mutant(f"missing-{role}-target", diff, missing_target=role), self.out, clean=clean)
+        second_edit = self.write(other_target.path, b"unreviewed second edit")
+        with self.assertRaisesRegex(dispatch.Rejected, "emitter mutant closure differs outside the reviewed edit"):
+            check.run_pair(mutant("second-edit", diff, other=second_edit), self.out, clean=clean)
+        self.write(other_target.path, b"clean second source")
         mutant_run = check.run_pair(mutant("exact-edit", diff), self.out, clean=clean)
         self.assertEqual(mutant_run.replay.exit, 1)
         self.assertEqual(mutant_run.replay.stderr.path.read_text(), diagnostic)
         self.write(result.replay.outcome.path, b"stale terminal receipt")
         with self.assertRaisesRegex(dispatch.Rejected, "observed input changed"):
             check.run_pair(mutant("stale-clean", diff), self.out, clean=clean)
-        for label in ("no-clean", "wrong-witness", "wrong-diff", "wrong-tree", "stale-clean"):
+        for label in ("no-clean", "wrong-witness", "wrong-diff", "wrong-tree", "stale-clean",
+                      "missing-emitter-target", "missing-replay-target", "second-edit"):
             self.assertFalse((self.out / f"none-{label}-emit").exists())
+            self.assertFalse((self.out / f"none-{label}-replay").exists())
 
     def test_required_evidence_is_closed_per_selected_mode(self):
+        import check_modes
+
+        speed, = check_modes.given(("speed",))
         receipt = self.write(self.out / "accepted.log", b"synthetic receipt")
         entries = tuple(check.Evidence("none", name, REVISION, True, (receipt,)) for name in check.OBLIGATIONS)
         self.assertEqual(len(entries), 61)
@@ -753,7 +852,7 @@ class TaskRouteTests(unittest.TestCase):
         with patch.dict(os.environ, {"ODIN_CHECK_RELEASE": "1"}):
             with self.assertRaisesRegex(dispatch.Rejected, "missing accepted"):
                 check.require_evidence(REVISION, entries)
-            check.require_evidence(REVISION, (*entries, *(replace(entry, mode="speed") for entry in entries)))
+            check.require_evidence(REVISION, (*entries, *(replace(entry, mode=speed) for entry in entries)))
         self.write(receipt.path, b"stale receipt bytes")
         with self.assertRaisesRegex(dispatch.Rejected, "observed input changed"):
             check.require_evidence(REVISION, entries)
