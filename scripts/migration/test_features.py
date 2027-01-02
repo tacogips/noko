@@ -46,8 +46,8 @@ def make_root(tmp, contract=True):
 
 
 def reviewer_record(row, approved):
-    """SYNTHETIC: what a recorded Claude Code Opus adapter result looks like."""
-    row["adapterOutput"] = {"model": "claude-opus-5-6", "provider": "claude-code",
+    """SYNTHETIC: what a recorded Antigravity Neon adapter result looks like."""
+    row["adapterOutput"] = {"model": "gemini-4-neon", "provider": "antigravity",
                             "when": {"approved": approved}, "synthetic": True}
     row["acceptedOutput"]["when"] = {"approved": approved}
 
@@ -213,8 +213,8 @@ class MaterializeTests(Base):
                              "design-review")
 
     def test_wrong_role_or_provider_arguments_are_rejected(self):
-        for change in ({"model": "gpt-6.3-astra"}, {"effort": "high"}, {"claudeAdditionalArgs": ["x"]},
-                       {"codexAdditionalArgs": []}, {"fast": True}):
+        for change in ({"model": "gpt-6.3-astra"}, {"effort": "high"}, {"codexAdditionalArgs": ["x"]},
+                       {"claudeAdditionalArgs": []}, {"fast": True}):
             with self.subTest(change=change), tempfile.TemporaryDirectory() as out:
                 base = features.materialize("quota-operator", Path(out), Path(out), self.root)
                 path = base / "nodes/node-implement.json"
@@ -224,12 +224,12 @@ class MaterializeTests(Base):
                 with self.assertRaises(SystemExit):
                     features.validate_bundle("quota-operator", base)
 
-    def test_reviewer_must_be_opus_and_read_only_policy_kept(self):
+    def test_reviewer_must_be_neon_and_read_only_policy_kept(self):
         changes = (
-            ({"executionBackend": "antigravity-agent"}, "review must use"),
-            ({"model": "gemini-4-neon"}, "review must use"),
-            ({"antigravityAdditionalArgs": []}, "foreign argument key"),
-            ({"claudeAdditionalArgs": ["--fast"]}, "requires an empty claudeAdditionalArgs"),
+            ({"executionBackend": "claude-code-agent"}, "review must use"),
+            ({"model": "claude-opus-5-6"}, "review must use"),
+            ({"claudeAdditionalArgs": []}, "foreign argument key"),
+            ({"antigravityAdditionalArgs": ["--fast"]}, "requires an empty antigravityAdditionalArgs"),
             ({"agentSandbox": "workspace-write"}, "requires the read-only sandbox"),
         )
         for change, message in changes:
@@ -328,21 +328,22 @@ class CheckRunTests(Base):
     def test_rejects_stale_spoofed_or_missing_reviewer_metadata(self):
         for step in features.REVIEWERS:
             for changes, message in (
-                ({"model": "gemini-4-neon", "provider": "antigravity"}, "adapter result"),
-                ({"model": "gemini-4-neon"}, "adapter result"),
+                ({"model": "claude-opus-5-6", "provider": "claude-code"}, "adapter result"),
+                ({"model": "claude-opus-5-6"}, "adapter result"),
                 ({"model": "claude-sonnet-5-6"}, "adapter result"),
-                ({"provider": "antigravity"}, "claude-code provider"),
-                ({"provider": "claude-code-agent"}, "claude-code provider"),
+                ({"provider": "claude-code"}, "antigravity provider"),
+                ({"provider": "claude-code-agent"}, "antigravity provider"),
+                ({"provider": "antigravity-agent"}, "antigravity provider"),
             ):
                 with self.subTest(step=step, changes=changes):
                     events = self.session()
                     row = last_row(events, step)
                     row["adapterOutput"].update(changes)
-                    row["acceptedOutput"]["payload"].update(model="claude-opus-5-6",
-                                                            provider="claude-code")
+                    row["acceptedOutput"]["payload"].update(model="gemini-4-neon",
+                                                            provider="antigravity")
                     with self.assertRaisesRegex(ValueError, message):
                         self.check(events)
-            for missing, message in (("model", "adapter result"), ("provider", "claude-code provider")):
+            for missing, message in (("model", "adapter result"), ("provider", "antigravity provider")):
                 with self.subTest(step=step, missing=missing):
                     events = self.session()
                     del last_row(events, step)["adapterOutput"][missing]

@@ -10,16 +10,16 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 CODEX = ("codex-agent", "gpt-6.3-astra", "codexAdditionalArgs")
-OPUS = ("claude-code-agent", "claude-opus-5-6", "claudeAdditionalArgs")
-SONNET = ("claude-code-agent", "claude-sonnet-5-6", "claudeAdditionalArgs")
+NEON = ("antigravity-agent", "gemini-4-neon", "antigravityAdditionalArgs")
+SOL = ("codex-agent", "gpt-6.2-sol", "codexAdditionalArgs")
 PROFILES = {
     "design": CODEX,
-    "design-review": OPUS,
-    "review": OPUS,
+    "design-review": NEON,
+    "review": NEON,
     # An editor, not an approval step: a separate review still judges its work.
-    "design-revision": OPUS,
-    "implement": SONNET,
-    "test": SONNET,
+    "design-revision": NEON,
+    "implement": SOL,
+    "test": SOL,
 }
 # Include inactive providers so their argument keys are still rejected.
 ARG_KEYS = {"codexAdditionalArgs", "claudeAdditionalArgs", "antigravityAdditionalArgs"}
@@ -28,9 +28,9 @@ FOREIGN_KEYS = {"speed", "speedMode", "serviceTier", "fast", "fastMode",
                 "reasoningEffort", "modelReasoningEffort", "fallbackModel",
                 "fallbackBackend", "fallback"}
 REVIEWERS = ("design-review", "review")
-STALE_REVIEW = re.compile(r"\bneon\b|\bantigravity-agent\b", re.I)
+STALE_REVIEW = re.compile(r"\b(?:Opus|Sonnet|claude-code-agent)\b", re.I)
 STALE_TEXT = re.compile(
-    STALE_REVIEW.pattern + r"|\b(?:Sol|Terra)\b|gpt-6\.[12]-|Sonnet 5\.5 for|sol-6|terra-6", re.I)
+    STALE_REVIEW.pattern + r"|\bTerra\b|gpt-6\.1-|terra-6", re.I)
 CHECKED_IN = ("adapter", "aicli", "cliargs", "flowapi", "flowgraph", "flowrun", "pdfcli")
 LINEAR = ("adapter", "cliargs", "aicli", "pdfcli", "flowgraph")
 BRANCHING = ("flowapi", "flowrun")
@@ -244,8 +244,8 @@ def check(pkg, workflows=Path(".riela/workflows")):
 COMPLETION_CODEX_ARGS = ["--disable", "fast_mode", "--disable", "ultrafast_mode"]
 COMPLETION = {
     "noko-completion-plan": {"plan": "gpt-6.3-astra"},
-    "noko-completion-slice": {"design": "gpt-6.3-astra", "design-review": OPUS[1],
-                              "implement": "gpt-6.2-sol", "implementation-review": OPUS[1]},
+    "noko-completion-slice": {"design": "gpt-6.3-astra", "design-review": NEON[1],
+                              "implement": "gpt-6.2-sol", "implementation-review": NEON[1]},
 }
 COMPLETION_ROUTES = {
     "noko-completion-plan": {"plan": [("plan-check", None)], "plan-check": [("plan", "!(passed)")]},
@@ -266,11 +266,13 @@ def check_completion(label, workflows):
     routes = {name: [(e["toStepId"], e.get("label")) for e in step.get("transitions", [])]
               for name, step in steps.items()}
     require(routes == COMPLETION_ROUTES[label], f"{label} invalid routing")
+    require(all(step["nodeId"] == name and nodes[name]["id"] == name for name, step in steps.items()),
+            f"{label} invalid step bindings")
     agents = {n: node for n, node in nodes.items() if node.get("nodeType") != "command"}
     require({n: node["model"] for n, node in agents.items()} == COMPLETION[label], f"{label} invalid models")
     for name, node in agents.items():
         codex = node["model"].startswith("gpt-")
-        backend, _, key = CODEX if codex else OPUS
+        backend, _, key = CODEX if codex else NEON
         require(node["executionBackend"] == backend, f"{label} {name} backend")
         variables = node.get("variables", {})
         expected = COMPLETION_CODEX_ARGS if codex else []

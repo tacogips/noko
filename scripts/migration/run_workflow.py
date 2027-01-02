@@ -354,6 +354,15 @@ def validate_handoff(workflow, sid, output, existing_logs):
     return path
 
 
+def check_agent_profiles(base):
+    """Validate local agent bindings before each launch, including a proof handoff."""
+    workflow = json.loads((base / 'workflow.json').read_text())
+    nodes = [json.loads((base / row['nodeFile']).read_text()) for row in workflow['nodes']]
+    if any(node.get('nodeType') != 'command' for node in nodes):
+        policy = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'check-workflow-roles.py'))
+        policy['check_profiles'](base.name, base)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('workflow', choices=['noko-flowapi', 'noko-flowrun', *sorted(LINEAR)])
@@ -387,6 +396,7 @@ def main():
         except (ValueError, KeyError, TypeError, StopIteration, OSError) as exc:
             parser.error(f'invalid previous workflow log: {exc}')
     for _ in range(10):
+        check_agent_profiles(Path('.riela/workflows') / args.workflow)
         log = base / (args.workflow + '-' + uuid.uuid4().hex + '.jsonl')
         # Same limits and absolute definition directory as the durable queue
         # runner, so long proof-recovery sessions are not cut by Riela defaults.

@@ -15,7 +15,9 @@ import tempfile
 import unittest
 from unittest import mock
 
+import completion
 import durable
+import run_workflow
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / '.riela/workflows'
@@ -75,30 +77,72 @@ class MutationControls(unittest.TestCase):
     def node(self, base, role, change):
         edit_json(base / f'nodes/node-{role}.json', change)
 
+    def test_stale_template_cannot_start_or_generate_an_agent_job(self):
+        fixture = scratch(self)
+        base = fixture / '.riela/workflows/noko-flowrun'
+        shutil.copytree(WORKFLOWS / base.name, base)
+        run_workflow.check_agent_profiles(base)
+        self.node(base, 'review', lambda n: n.update(executionBackend='claude-code-agent'))
+        with self.assertRaisesRegex(SystemExit, 'review must use antigravity-agent'):
+            run_workflow.check_agent_profiles(base)
+        with mock.patch.object(durable, 'ROOT', fixture):
+            with self.assertRaisesRegex(SystemExit, 'review must use antigravity-agent'):
+                durable.materialize(next(iter(durable.JOBS)), fixture / 'definitions', 'evidence')
+
+    def test_completion_rejects_old_sessions_and_copied_workflows_before_launch(self):
+        cwd = scratch(self)
+        name = 'noko-completion-slice'
+        base = cwd / '.riela/workflows' / name
+        shutil.copytree(WORKFLOWS / name, base)
+        log = cwd / 'slice.jsonl'
+        marker = log.with_suffix('.session.json')
+        marker.write_text(json.dumps({'id': 'old', 'cwd': str(cwd)}))
+        with mock.patch.object(subprocess, 'run') as run, mock.patch.object(subprocess, 'Popen') as spawn:
+            with self.assertRaisesRegex(RuntimeError, 'role policy'):
+                completion.riela(name, cwd, log)
+            self.assertEqual(json.loads(marker.read_text())['id'], 'old')
+            self.node(base, 'implementation-review', lambda n: n.update(model='claude-opus-5-6'))
+            with self.assertRaisesRegex(SystemExit, 'invalid models'):
+                completion.riela(name, cwd, log)
+            run.assert_not_called()
+            spawn.assert_not_called()
+
+    def test_completion_retry_uses_only_a_current_session(self):
+        name = 'noko-completion-slice'
+        log = scratch(self) / 'slice.jsonl'
+        started = mock.Mock(stdout=['{"sessionId":"current"}\n'])
+        started.wait.return_value = 0
+        with mock.patch.object(subprocess, 'run', return_value=mock.Mock(stdout='[]')), \
+                mock.patch.object(subprocess, 'Popen', return_value=started) as spawn:
+            self.assertTrue(completion.riela(name, ROOT, log))
+            self.assertEqual(spawn.call_args.args[0][:4], ['riela', 'workflow', 'run', name])
+            self.assertTrue(completion.riela(name, ROOT, log))
+            self.assertEqual(spawn.call_args.args[0][:4], ['riela', 'session', 'resume', 'current'])
+
     def test_stale_and_wrong_profiles(self):
         for pkg in ('adapter', 'flowrun'):
             with self.subTest(pkg=pkg, case='stale reviewer'):
-                self.reject(pkg, 'design-review must use claude-code-agent/claude-opus-5-6',
+                self.reject(pkg, 'design-review must use antigravity-agent/gemini-4-neon',
                             lambda b: self.node(b, 'design-review', lambda n: n.update(
                                 executionBackend='codex-agent', model='gpt-6.2-sol')))
             with self.subTest(pkg=pkg, case='stale implementer'):
-                self.reject(pkg, 'implement must use claude-code-agent/claude-sonnet-5-6',
+                self.reject(pkg, 'implement must use codex-agent/gpt-6.2-sol',
                             lambda b: self.node(b, 'implement', lambda n: n.update(
                                 executionBackend='codex-agent', model='gpt-6.1-terra')))
             with self.subTest(pkg=pkg, case='wrong repair model'):
-                self.reject(pkg, 'design-revision must use claude-code-agent/claude-opus-5-6',
+                self.reject(pkg, 'design-revision must use antigravity-agent/gemini-4-neon',
                             lambda b: self.node(b, 'design-revision', lambda n: n.update(
                                 executionBackend='codex-agent', model='gpt-6.3-astra')))
             with self.subTest(pkg=pkg, case='wrong repair backend'):
-                self.reject(pkg, 'design-revision must use claude-code-agent',
+                self.reject(pkg, 'design-revision must use antigravity-agent',
                             lambda b: self.node(b, 'design-revision', lambda n: n.update(
-                                executionBackend='antigravity-agent')))
+                                executionBackend='claude-code-agent')))
             with self.subTest(pkg=pkg, case='first design not astra'):
                 self.reject(pkg, 'design must use codex-agent/gpt-6.3-astra',
                             lambda b: self.node(b, 'design', lambda n: n.update(
                                 executionBackend='claude-code-agent', model='claude-sonnet-5-6')))
             with self.subTest(pkg=pkg, case='final review uses sonnet'):
-                self.reject(pkg, 'review must use claude-code-agent/claude-opus-5-6',
+                self.reject(pkg, 'review must use antigravity-agent/gemini-4-neon',
                             lambda b: self.node(b, 'review', lambda n: n.update(model='claude-sonnet-5-6')))
 
     def test_former_revision_profile_is_rejected(self):
@@ -106,32 +150,32 @@ class MutationControls(unittest.TestCase):
             node.update(model='claude-sonnet-5-6')
         for pkg in checker.CHECKED_IN:
             with self.subTest(pkg=pkg):
-                self.reject(pkg, 'design-revision must use claude-code-agent/claude-opus-5-6, '
-                            'found claude-code-agent/claude-sonnet-5-6',
+                self.reject(pkg, 'design-revision must use antigravity-agent/gemini-4-neon, '
+                            'found antigravity-agent/claude-sonnet-5-6',
                             lambda b: self.node(b, 'design-revision', former))
 
-    def test_retired_neon_profiles_are_rejected(self):
-        def neon(node):
-            node.pop('claudeAdditionalArgs')
-            node.update(executionBackend='antigravity-agent', model='gemini-4-neon',
-                        antigravityAdditionalArgs=[])
-
+    def test_retired_claude_profiles_are_rejected(self):
         for pkg in ('adapter', 'flowrun'):
-            for role in ('design-revision', 'design-review', 'review'):
+            for role, (backend, model, key) in checker.PROFILES.items():
+                def retired(node):
+                    node.pop(key)
+                    old = 'claude-sonnet-5-6' if role in ('implement', 'test') else 'claude-opus-5-6'
+                    node.update(executionBackend='claude-code-agent', model=old, claudeAdditionalArgs=[])
+
                 with self.subTest(pkg=pkg, role=role):
-                    self.reject(pkg, f'{role} must use claude-code-agent/claude-opus-5-6',
-                                lambda b: self.node(b, role, neon))
+                    self.reject(pkg, f'{role} must use {backend}/{model}',
+                                lambda b: self.node(b, role, retired))
 
     def test_completion_review_mutations(self):
         bundle = 'noko-completion-slice'
         cases = (
-            ('invalid models', {'model': 'gemini-4-neon'}),
-            ('backend', {'executionBackend': 'antigravity-agent'}),
-            ('misplaced arguments', {'antigravityAdditionalArgs': []}),
-            ('carries an override', {'variables': {'claudeAdditionalArgs': [],
-                                                  'antigravityAdditionalArgs': []}}),
-            ('effort or arguments', {'variables': {'claudeAdditionalArgs': ['--fast']}}),
-            ('carries an override', {'variables': {'claudeAdditionalArgs': [],
+            ('invalid models', {'model': 'claude-opus-5-6'}),
+            ('backend', {'executionBackend': 'claude-code-agent'}),
+            ('misplaced arguments', {'claudeAdditionalArgs': []}),
+            ('carries an override', {'variables': {'antigravityAdditionalArgs': [],
+                                                  'claudeAdditionalArgs': []}}),
+            ('effort or arguments', {'variables': {'antigravityAdditionalArgs': ['--fast']}}),
+            ('carries an override', {'variables': {'antigravityAdditionalArgs': [],
                                                   'fallbackModel': 'claude-sonnet-5-6'}}),
         )
         for role in ('design-review', 'implementation-review'):
@@ -154,17 +198,17 @@ class MutationControls(unittest.TestCase):
 
     def test_argument_vectors_and_overrides(self):
         cases = {
-            'missing key': ('requires an empty claudeAdditionalArgs',
-                            'test', lambda n: n.pop('claudeAdditionalArgs')),
+            'missing key': ('requires an empty codexAdditionalArgs',
+                            'test', lambda n: n.pop('codexAdditionalArgs')),
             'foreign key': ('foreign argument key',
-                            'test', lambda n: n.update(codexAdditionalArgs=[])),
+                            'test', lambda n: n.update(antigravityAdditionalArgs=[])),
             'retired provider key': ('foreign argument key',
-                                     'design-review', lambda n: n.update(antigravityAdditionalArgs=[])),
+                                     'design-review', lambda n: n.update(claudeAdditionalArgs=[])),
             'retired provider key in variables': ('arguments or overrides in variables',
                                                   'review', lambda n: n.update(
-                                                      variables={'antigravityAdditionalArgs': []})),
-            'foreign flag': ('requires an empty claudeAdditionalArgs',
-                             'implement', lambda n: n.update(claudeAdditionalArgs=['--fast'])),
+                                                      variables={'claudeAdditionalArgs': []})),
+            'foreign flag': ('requires an empty codexAdditionalArgs',
+                             'implement', lambda n: n.update(codexAdditionalArgs=['--fast'])),
             'speed mode': ('carries override', 'implement', lambda n: n.update(speed='fast')),
             'service tier': ('carries override', 'design', lambda n: n.update(serviceTier='fast')),
             'high effort': ('expected medium effort', 'design-review', lambda n: n.update(effort='high')),
@@ -195,15 +239,15 @@ class MutationControls(unittest.TestCase):
             path = base / 'prompts/implement.md'
             path.write_text(path.read_text() + '\nTerra 6.1 owns this.\n')
 
-        def neon(base):
+        def opus(base):
             path = base / 'prompts/review.md'
-            path.write_text(path.read_text() + '\nNeon performs final review.\n')
+            path.write_text(path.read_text() + '\nOpus performs final review.\n')
 
         for pkg in ('aicli', 'flowrun'):
             with self.subTest(pkg=pkg):
                 self.reject(pkg, 'lacks the P0/P1 review-only policy', drop_policy)
                 self.reject(pkg, 'stale role or model', stale)
-                self.reject(pkg, 'stale role or model', neon)
+                self.reject(pkg, 'stale role or model', opus)
 
     def test_approval_bypass_and_missing_approval_routes(self):
         def skip_review(base):
@@ -335,9 +379,9 @@ class OfflineSimulation(unittest.TestCase):
                 self.assertEqual(visited.count('design'), 1)
                 self.assertEqual(sim.roles['design'], ('codex-agent', 'gpt-6.3-astra'))
                 for step in ('implement', 'test'):
-                    self.assertEqual(sim.roles[step], ('claude-code-agent', 'claude-sonnet-5-6'))
+                    self.assertEqual(sim.roles[step], ('codex-agent', 'gpt-6.2-sol'))
                 for step in ('design-revision', 'design-review', 'review'):
-                    self.assertEqual(sim.roles[step], ('claude-code-agent', 'claude-opus-5-6'))
+                    self.assertEqual(sim.roles[step], ('antigravity-agent', 'gemini-4-neon'))
                 # rejection, proof repair, package retry and final rejection all happened
                 self.assertGreaterEqual(visited.count('design-revision'), 2)
                 self.assertGreaterEqual(visited.count('implement'), 3)

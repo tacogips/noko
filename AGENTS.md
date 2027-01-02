@@ -142,17 +142,21 @@ attempt. Keep the reviewed design, proofs and independent gates intact.
 
 ## Workflow roles
 
+Use only Codex and Antigravity for migration work. Never launch Claude Code,
+including when retrying or resuming a job. Start a fresh step if its saved
+session used a retired backend.
+
 All migration agents use medium effort and exactly one provider argument
-vector for their own backend (`codexAdditionalArgs` or `claudeAdditionalArgs`),
+vector for their own backend (`codexAdditionalArgs` or `antigravityAdditionalArgs`),
 empty unless a reviewed policy says otherwise.
 Never carry another provider's flags, speed modes or high/fast overrides.
 
 | Role | Backend | Model |
 | --- | --- | --- |
 | First design only | codex-agent | gpt-6.3-astra |
-| design-review and independent final review (P0/P1 only) | claude-code-agent | claude-opus-5-6 |
-| design-revision and its design proof repairs (editor, never approver) | claude-code-agent | claude-opus-5-6 |
-| implement, test and any other edit | claude-code-agent | claude-sonnet-5-6 |
+| design-review and independent final review (P0/P1 only) | antigravity-agent | gemini-4-neon |
+| design-revision and its design proof repairs (editor, never approver) | antigravity-agent | gemini-4-neon |
+| implement, test and any other edit | codex-agent | gpt-6.2-sol |
 
 design-revision edits with workspace-write and never approves its own work;
 a separate review-only step judges it. Reviewers that write a report use
@@ -173,7 +177,7 @@ and Ultrafast for every Codex step, including resumed work.
 | Completion role | Agent | Model name |
 | --- | --- | --- |
 | plan and gap judgement, design | codex-agent | gpt-6.3-astra |
-| design-review, implementation-review | claude-code-agent | claude-opus-5-6 |
+| design-review, implementation-review | antigravity-agent | gemini-4-neon |
 | implement | codex-agent | gpt-6.2-sol |
 
 Run `mise exec -- python -B scripts/migration/completion.py` from a clean checkout.

@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import shutil
 import stat
 import subprocess
@@ -60,7 +61,15 @@ def save(path, value):
 
 def riela(workflow, cwd, log, attempts=3):
     """Run a workflow, and resume its session after a failure of the infrastructure."""
-    session = load(log.with_suffix(".session.json"), {}).get("id")
+    # A slice may contain an older copy of the ignored project workflows.
+    # Check it against the coordinator's current policy before any Riela call.
+    policy = runpy.run_path(str(Path(__file__).resolve().parents[1] / "check-workflow-roles.py"))
+    policy["check_completion"](workflow, cwd / ".riela/workflows")
+    binding = {"cwd": str(cwd), "workflow": workflow, "models": policy["COMPLETION"][workflow]}
+    saved = load(log.with_suffix(".session.json"), {})
+    session = saved.get("id")
+    if session and any(saved.get(k) != v for k, v in binding.items()):
+        raise RuntimeError(f"{log}: session predates the current role policy, preserve it and start a fresh session")
     env = os.environ.copy()
     if cwd != ROOT and rw.raven_setup(ROOT) is not None:
         # copy_checkout already validated the reservation, branch and marker.
@@ -93,7 +102,7 @@ def riela(workflow, cwd, log, attempts=3):
                 found = re.search(r'"(?:sessionId|workflowExecutionId)"\s*:\s*"([^"]+)"', line)
                 if found and not session:
                     session = found.group(1)
-                    save(log.with_suffix(".session.json"), {"id": session, "cwd": str(cwd)})
+                    save(log.with_suffix(".session.json"), {"id": session, **binding})
             status = process.wait()
         if status == 0:
             return True

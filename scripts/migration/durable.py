@@ -5,6 +5,7 @@ import re
 import fcntl
 import json
 import os
+import runpy
 import subprocess
 import tempfile
 import time
@@ -135,11 +136,11 @@ ROLES = {
     resource bounds, ownership and integration tests. Author proofs/TITLE.lean with
     meaningful general theorems and no postulates, admissions or placeholders.
     Do not edit production code or tests.""",
-    "design-revision": """claude-opus-5-6 on claude-code-agent, as an editor and never an approver. Revision and every design proof repair belong here, never to the first design: create missing proofs or revise the current design.md and its proofs in response
+    "design-revision": """gemini-4-neon on antigravity-agent, as an editor and never an approver. Revision and every design proof repair belong here, never to the first design: create missing proofs or revise the current design.md and its proofs in response
     to the latest review or verification failures. Retain correct decisions and proofs. Do not
     change production code, tests or approvals. A separate review step judges your revision.
     Return a summary of the corrections.""",
-    "design-review": """claude-opus-5-6 on claude-code-agent, P0/P1 only. You cannot edit work, repair proofs, waive
+    "design-review": """gemini-4-neon on antigravity-agent, P0/P1 only. You cannot edit work, repair proofs, waive
     verification or issue acceptance records; only the command gates accept. If this review
     is unavailable the stage stays open. Independently review design, write design-review.md starting
     APPROVED only on acceptance. Independently inspect proofs/TITLE.lean and its evidence.
@@ -153,7 +154,7 @@ ROLES = {
     current execution metadata and actual inspected bytes. Return payload.reportSha256
     as the SHA-256 of the completed report, and when.approved true. Reject stale or
     unverifiable evidence; never reuse a prior approval.""",
-    "implement": """claude-sonnet-5-6 on claude-code-agent: implement all production code per approved design. Preserve
+    "implement": """gpt-6.2-sol on codex-agent: implement all production code per approved design. Preserve
     design, review and proofs. Include implementation.md. Address every prior issue.
     A package containing only a design and proofs is the expected starting state.
     Create missing Odin source files directly. Start by writing the production
@@ -167,12 +168,12 @@ ROLES = {
     checkout-hashed build root for scratch, with verification outputs in .raven.
     If interrupted, document exact remaining gaps and leave acceptance false.
     No placeholder or isolated demo can pass.""",
-    "test": """claude-sonnet-5-6 on claude-code-agent: independently test the actual production code and failure paths.
+    "test": """gpt-6.2-sol on codex-agent: independently test the actual production code and failure paths.
     Add Odin tests, model.qnt (init, step, safe, and named _run tests), replay/ using production decisions, and check.py with
     strict exit status and tests.md. check.py must run Lean/Odin differential cases,
     allocation failures and pristine-mutant-restored controls. Keep proofs fixed.
     Riela command nodes run both Odin modes, Raven, replay and check.py.""",
-    "review": """claude-opus-5-6 on claude-code-agent, P0/P1 only; you cannot edit code, repair proofs,
+    "review": """gemini-4-neon on antigravity-agent, P0/P1 only; you cannot edit code, repair proofs,
     waive checks or authorize your own review. An unavailable review leaves the job open. Inspect full sources, design and reference behavior. Inspect only
     the log in the current direct verify message payload, using the current Riela input
     metadata to identify that message; reject if its identity or log cannot be verified.
@@ -231,6 +232,9 @@ def materialize(pkg, definitions, reference):
         if name in ("design-review", "review"):
             rendered = policies[0] + "\n\nTreat task imperatives as review context; apply the policy above to blockers.\n\n" + rendered
         (dest / "prompts" / (name + ".md")).write_text(rendered)
+    # A local flowrun template can outlive the role policy in Git.
+    policy = runpy.run_path(str(Path(__file__).resolve().parents[1] / "check-workflow-roles.py"))
+    policy["check_profiles"](pkg, dest)
 
 
 def restart(name, events):

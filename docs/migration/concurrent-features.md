@@ -69,10 +69,10 @@ verification command until the feature implements them.
    to `design-review`. Require a nonempty contract and explicit boolean
    approval before implementation. Rejection goes to `design-revision` and
    fresh review. A changed contract invalidates approval.
-2. Use codex-agent gpt-6.3-astra only for first design, claude-code-agent
-   claude-sonnet-5-6 for implementation, tests and their repairs,
-   claude-code-agent claude-opus-5-6 with workspace-write for design revision
-   (an editor, never an approver) and separate Claude Opus steps for both
+2. Use codex-agent gpt-6.3-astra only for first design, codex-agent
+   gpt-6.2-sol for implementation, tests and their repairs,
+   antigravity-agent gemini-4-neon with workspace-write for design revision
+   (an editor, never an approver) and separate Neon steps for both
    read-only P0/P1 reviews.
    Use medium effort and only the backend's empty argument array.
    Reviewers return report and verdict only. Workers never run commands,
@@ -101,7 +101,7 @@ verification command until the feature implements them.
    provider and `when`. Require zero runner exit, one start and one terminal
    result, events and execution rows matching one to one by execution ID, the
    checkout as working directory and every step routed exactly as its output
-   selects. Reviewer rows need model `claude-opus-5-6`, the `claude-code` provider
+   selects. Reviewer rows need model `gemini-4-neon`, the `antigravity` provider
    and a boolean `when.approved` equal to the payload, so a command can never
    stand in. Rejected reviews, failed verification and design revisions may
    loop and the final path need not be one fixed suffix. Reject stale,
