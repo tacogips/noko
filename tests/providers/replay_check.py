@@ -28,7 +28,7 @@ MUTANTS = [
      "if cmd.has_custom {reg.custom = cmd.custom}\n\t\tnext.reg_count += 1", "next.reg_count += 1", "ordered_run"),
     ("sibling_leak", "catalog.odin", "v.id = text_of(&v.reg.id)\n", "v.id = text_of(&v.reg.id)\n\t\tv.reg = &s.regs[0]\n", "ordered_run"),
     ("ignored_scope", "transition.odin", "if cmd.op not_in cmd.grant {return .Forbidden}", "", "denial_run"),
-    ("ignored_revision", "transition.odin", "if cmd.expected != cur.revision {return .Stale}", "", "denial_run"),
+    ("ignored_revision", "transition.odin", "check_write_revision(cur, cmd.expected)", "check_write_revision(cur, cur.revision)", "denial_run"),
     ("overwritten_duplicate", "transition.odin", "if find_registration(cur, id) >= 0 {return .Exists}", "", "denial_run"),
     ("removable_builtin", "transition.odin",
      "if reserved_id(id) {return .Reserved}\n\t\tif find_registration(cur, id) < 0 {return .Missing}\n\t}",

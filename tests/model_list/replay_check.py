@@ -33,7 +33,7 @@ MUTANTS = [
      "v.id = text_of(&v.reg.id)\n\t\tv.reg = &s.regs[0]\n", "show_run"),
     ("empty_as_absent", "modelcatalog/select.odin", "if !f.present {return .None}\n",
      "if !f.present || len(f.value) == 0 {return .None}\n", "filter_run"),
-    ("stale_acceptance", "providers/transition.odin", "if cmd.expected != cur.revision {return .Stale}", "",
+    ("stale_acceptance", "providers/transition.odin", "check_write_revision(cur, cmd.expected)", "check_write_revision(cur, cur.revision)",
      "stale_run"),
     ("capability_promotion", "modelcatalog/select.odin",
      "return d == .Codex || d == .OpenAI || d == .Antigravity",
