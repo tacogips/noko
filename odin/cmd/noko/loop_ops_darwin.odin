@@ -58,15 +58,37 @@ loop_ops_unparsed :: proc(outcome: lo.Outcome, help: string) -> int {
 	return lo.EXIT_REFUSED
 }
 
-// The exact bytes of an open regular file within the input bound.
+@(private)
+Loop_Ops_File :: struct {
+	storage:   []u8,
+	n:         int,
+	allocator: mem.Allocator,
+}
+
+// Borrow the validated bytes until file is destroyed.
+@(private)
+loop_ops_file_bytes :: proc(file: ^Loop_Ops_File) -> []u8 {
+	return file.storage[:file.n]
+}
+
+@(private)
+loop_ops_file_destroy :: proc(file: ^Loop_Ops_File) {
+	if file == nil { return }
+	loop_ops_wipe(file.storage, file.allocator)
+	file^ = {}
+}
+
+// Fill the local owner with the allocation from an open regular file.
 @(private = "file")
-loop_ops_read_open :: proc(fd: posix.FD, allocator: mem.Allocator) -> (data: []u8, ok: bool) {
+loop_ops_read_open :: proc(fd: posix.FD, allocator: mem.Allocator, file: ^Loop_Ops_File) -> bool {
 	info: posix.stat_t
-	if posix.fstat(fd, &info) != .OK || !posix.S_ISREG(info.st_mode) { return nil, false }
-	if info.st_size < 0 || i64(info.st_size) > i64(fr.MAX_INPUT_BYTES) { return nil, false }
+	if posix.fstat(fd, &info) != .OK || !posix.S_ISREG(info.st_mode) { return false }
+	if info.st_size < 0 || i64(info.st_size) > i64(fr.MAX_INPUT_BYTES) { return false }
 	// One spare byte detects a file that grew after fstat.
 	buf, alloc_error := make([]u8, int(info.st_size) + 1, allocator)
-	if alloc_error != nil { return nil, false }
+	if alloc_error != nil { return false }
+	file.storage = buf
+	file.allocator = allocator
 	n := 0
 	for n < len(buf) {
 		// Positive by the loop condition. Typed here because a `uint` cast
@@ -74,35 +96,35 @@ loop_ops_read_open :: proc(fd: posix.FD, allocator: mem.Allocator) -> (data: []u
 		remaining := len(buf) - n
 		got := posix.read(fd, raw_data(buf[n:]), uint(remaining))
 		if got < 0 && posix.errno() == .EINTR { continue }
-		if got < 0 {
-			delete(buf, allocator)
-			return nil, false
-		}
+		if got < 0 { return false }
 		// End of file. A short read before it continues the loop.
 		if got == 0 { break }
 		n += int(got)
 	}
-	if n != int(info.st_size) {
-		delete(buf, allocator)
-		return nil, false
-	}
-	return buf[:n], true
+	if n != int(info.st_size) { return false }
+	file.n = n
+	return true
 }
 
 // One regular file of at most MAX_INPUT_BYTES. Symlinks, directories and
-// special files are refused. The caller owns the bytes.
-loop_ops_read_file :: proc(path: string, allocator: mem.Allocator) -> ([]u8, bool) {
-	cpath, path_error := strings.clone_to_cstring(path, allocator)
-	if path_error != nil { return nil, false }
-	defer delete(cpath, allocator)
-	fd := posix.open(cpath, {.NOFOLLOW, .CLOEXEC, .NONBLOCK}, {})
-	if fd < 0 { return nil, false }
-	data, ok := loop_ops_read_open(fd, allocator)
-	if posix.close(fd) != .OK {
-		delete(data, allocator)
-		return nil, false
-	}
-	return data, ok
+// special files are refused. The caller supplies an empty owner slot.
+@(private)
+loop_ops_read_file :: proc(path: string, allocator: mem.Allocator, out: ^Loop_Ops_File) -> bool {
+	if out == nil { return false }
+	out^ = {}
+	terminated, path_error := strings.concatenate({path, "\x00"}, allocator)
+	if path_error != nil { return false }
+	defer delete(terminated, allocator)
+	fd := posix.open(cstring(raw_data(terminated)), {.NOFOLLOW, .CLOEXEC, .NONBLOCK}, {})
+	if fd < 0 { return false }
+	file: Loop_Ops_File
+	defer loop_ops_file_destroy(&file)
+	read := loop_ops_read_open(fd, allocator, &file)
+	closed := posix.close(fd) == .OK
+	if !read || !closed { return false }
+	out^ = file
+	file = {}
+	return true
 }
 
 @(private = "file")
@@ -121,13 +143,13 @@ loop_ops_promote :: proc(tail: []string) -> int {
 	backing, backing_error := make([]u8, LOOP_OPS_ARENA_BYTES)
 	if backing_error != nil { return loop_ops_refused("out of memory") }
 	defer loop_ops_wipe(backing, context.allocator)
-	data, read := loop_ops_read_file(command.file, context.allocator)
-	if !read { return loop_ops_refused("workflow file is unavailable") }
-	defer loop_ops_wipe(data, context.allocator)
+	file: Loop_Ops_File
+	if !loop_ops_read_file(command.file, context.allocator, &file) { return loop_ops_refused("workflow file is unavailable") }
+	defer loop_ops_file_destroy(&file)
 	arena: mem.Arena
 	mem.arena_init(&arena, backing)
 	a := mem.arena_allocator(&arena)
-	meta, err := lo.decode_loop(data, a)
+	meta, err := lo.decode_loop(loop_ops_file_bytes(&file), a)
 	if err != .None { return loop_ops_refused(lo.decode_message(err)) }
 	report := lo.evaluate_readiness(meta)
 	if report.outcome == .No_Loop_Metadata { return loop_ops_refused(lo.decode_message(.No_Loop_Metadata)) }
@@ -178,24 +200,22 @@ loop_ops_recover :: proc(tail: []string) -> int {
 	defer delete(probe)
 	if _, kind := runhost.parse_rerun(probe); kind != .Ok { return loop_ops_usage(lo.RECOVER_HELP) }
 
-	data: []u8
+	policy_file: Loop_Ops_File
 	backing: []u8
 	defer {
-		loop_ops_wipe(data, context.allocator)
+		loop_ops_file_destroy(&policy_file)
 		loop_ops_wipe(backing, context.allocator)
 	}
 	table: []lo.Gate
 	arena: mem.Arena
 	if command.has_gate {
-		read: bool
-		data, read = loop_ops_read_file(command.policy, context.allocator)
-		if !read { return loop_ops_refused("policy file is unavailable") }
+		if !loop_ops_read_file(command.policy, context.allocator, &policy_file) { return loop_ops_refused("policy file is unavailable") }
 		backing_error: mem.Allocator_Error
 		backing, backing_error = make([]u8, LOOP_OPS_ARENA_BYTES)
 		if backing_error != nil { return loop_ops_refused("out of memory") }
 		mem.arena_init(&arena, backing)
 		err: lo.Decode_Error
-		table, err = lo.decode_gate_policy(data, mem.arena_allocator(&arena))
+		table, err = lo.decode_gate_policy(loop_ops_file_bytes(&policy_file), mem.arena_allocator(&arena))
 		if err != .None { return loop_ops_refused(lo.decode_message(err)) }
 	}
 	step, reason := lo.select_recovery(command.has_step, command.step, command.has_gate, command.gate, table)
