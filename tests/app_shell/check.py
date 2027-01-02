@@ -412,6 +412,42 @@ def native(driver, directory):
     require_native(harness.read_objects(result.stdout), result.stderr)
 
 
+def shortcuts(driver, directory):
+    command, shift = 1 << 20, 1 << 17
+
+    def record(name, *, used=False, asked=0, delivered=False, active=0, refresh=False, quit=False):
+        return dict(
+            name=name, used=used, quit=quit, close=False, active=active, asks=int(asked != 0),
+            changed_key=0, asked=asked, keys=[int(delivered), 0], hidden=[active, 0],
+            refreshed=[int(refresh), 0], refresh=[refresh, refresh],
+        )
+
+    expected = [
+        record("Q/x", asked=command, delivered=True),
+        record("Q/r", used=True, asked=command, refresh=True),
+        record("R/w", used=True, asked=command),
+        record("A/shift-Q", used=True, asked=command | shift, quit=True),
+        record("Q/repeat-r", used=True, asked=command, refresh=True),
+        record("2/q", used=True, active=1),
+        record("3/q", used=True, delivered=True),
+        record("Q/up"),
+        record("Q/flags"),
+        record("Q/plain", used=True, delivered=True),
+        record("Q/control", delivered=True),
+        record("Q/option", used=True, delivered=True),
+        record("R/missing", asked=command, delivered=True),
+        record("W/missing", asked=command, delivered=True),
+        record("Q/missing", asked=command, delivered=True),
+        record("R/multiple", asked=command, delivered=True),
+        record("W/multiple", asked=command, delivered=True),
+        record("Q/multiple", asked=command, delivered=True),
+    ]
+    got = Box(directory, "shortcuts").driver(driver, "shortcuts")
+    equal(len(got), len(expected), "registered shortcut record count")
+    for observed, wanted in zip(got, expected):
+        equal(observed, wanted, f"registered shortcut {wanted['name']}")
+
+
 def status(driver, directory):
     [got] = Box(directory, "status").driver(driver, "status")
     equal(got, {"failure": "None", "begin": "Ok", "attach": "Ok", "updates": 2, "first": "Ok", "second": "Ok",
@@ -544,6 +580,7 @@ def run(driver, app, noko, directory):
     parts = {
         "pixels": lambda: pixels(driver, directory),
         "native": lambda: native(driver, directory),
+        "shortcuts": lambda: shortcuts(driver, directory),
         "status": lambda: status(driver, directory),
         "runs": lambda: runs(driver, noko, directory),
         "entry": lambda: entry(app, directory),

@@ -18,6 +18,7 @@ import "core:sys/posix"
 import "core:testing"
 
 import appmodel "../../appmodel"
+import appservice "../../appservice"
 import delegate "../../delegate"
 import delegatestore "../../delegate/store"
 import tp "../../topics"
@@ -368,6 +369,24 @@ seed_fake :: proc(f: ^Fake) -> bool {
 	)
 }
 
+@(private = "file")
+expect_kept_rows :: proc(t: ^testing.T, data: ^Data, agent_id, problem: string) {
+	if !testing.expect(t, data != nil) {return}
+	testing.expect_value(t, data.known, bit_set[Part]{.Topics, .Board, .Agents})
+	message := ""
+	if problem != "" {message = fmt.tprintf("Agent tasks: %s", problem)}
+	testing.expect_value(t, data.problems[.Agents], message)
+	if testing.expect_value(t, len(data.topics), 1) {
+		testing.expect_value(t, data.topics[0].title, "Side")
+	}
+	if testing.expect_value(t, len(data.tasks), 1) {
+		testing.expect_value(t, data.tasks[0].title, "Write")
+	}
+	if testing.expect_value(t, len(data.agents), 1) {
+		testing.expect_value(t, data.agents[0].id, agent_id)
+	}
+}
+
 @(test)
 parts_read_on_change :: proc(t: ^testing.T) {
 	f: Fake
@@ -386,8 +405,91 @@ parts_read_on_change :: proc(t: ^testing.T) {
 	testing.expect_value(t, read(r).status, appmodel.Read_Status.Published)
 	testing.expect_value(t, read(r).status, appmodel.Read_Status.Unchanged)
 	testing.expect_value(t, f.calls, [Part]int{.Topics = 1, .Board = 2, .Agents = 1})
-	testing.expect_value(t, read(r, full = true).status, appmodel.Read_Status.Published)
+	full := read(r, full = true)
+	if !testing.expect_value(t, full.status, appmodel.Read_Status.Published) {return}
 	testing.expect_value(t, f.calls, [Part]int{.Topics = 2, .Board = 3, .Agents = 2})
+	agent_id := "agent-1"
+	expect_kept_rows(t, full.data, agent_id, "")
+
+	Attempt :: struct {
+		result: Part_Result,
+		status: appmodel.Read_Status,
+		busy: int,
+		message: string,
+		stop_before: bool,
+	}
+	damaged :: "the data is damaged."
+	unreadable :: "the data cannot be read."
+	busy :: "in use by another program."
+	threshold := []Attempt {
+		{.Busy, .Unchanged, 1, "", false},
+		{.Busy, .Unchanged, 2, "", false},
+		{.Failed, .Published, 0, damaged, false},
+		{.Busy, .Unchanged, 1, damaged, false},
+		{.Busy, .Unchanged, 2, damaged, true},
+		{.Busy, .Published, 3, busy, false},
+		{.Busy, .Unchanged, 3, busy, false},
+		{.Read, .Published, 0, "", false},
+	}
+	failures := []Attempt {
+		{.Busy, .Unchanged, 1, "", false},
+		{.Failed, .Published, 0, damaged, false},
+		{.Busy, .Unchanged, 1, damaged, false},
+		{.Failed, .Unchanged, 0, damaged, false},
+		{.Busy, .Unchanged, 1, damaged, false},
+		{.Busy, .Unchanged, 2, damaged, false},
+		{.Failed, .Published, 0, unreadable, false},
+		{.Busy, .Unchanged, 1, unreadable, false},
+		{.Read, .Published, 0, "", false},
+	}
+	k := &r.parts[.Agents]
+	calls := f.calls
+	sequences := [2][]Attempt{threshold, failures}
+	for attempts, phase in sequences {
+		live, stamp := k.live, k.stamp
+		touch(&f, .Agents)
+		for attempt, i in attempts {
+			if attempt.stop_before {
+				stop: appservice.Signal
+				appservice.signal_stop(&stop)
+				draft := appmodel.Draft{allocator = context.temp_allocator}
+				problem: appmodel.Problem
+				testing.expect_value(t, reader_read(r, false, &stop, &draft, &problem), appmodel.Read_Status.Unchanged)
+				testing.expect_value(t, f.calls, calls)
+				testing.expect_value(t, k.busy, 1)
+				testing.expect(t, k.again)
+				testing.expect_value(t, appmodel.problem_text(&k.problem), damaged)
+			}
+			f.results[.Agents] = attempt.result
+			if attempt.result == .Failed {f.why = attempt.message}
+			if attempt.result == .Read {
+				touch(&f, .Agents)
+				agent_id = "agent-2" if phase == 0 else "agent-3"
+				f.agents[0].id = agent_id
+			}
+			got := read(r)
+			// Restore the last good stamp so the unsuccessful retries rely on again.
+			if i == 0 {f.stamps[.Agents] = stamp}
+			calls[.Agents] += 1
+			testing.expect_value(t, f.calls, calls)
+			testing.expect_value(t, got.status, attempt.status)
+			testing.expect_value(t, k.busy, attempt.busy)
+			testing.expect_value(t, k.again, attempt.result != .Read)
+			testing.expect_value(t, appmodel.problem_text(&k.problem), attempt.message)
+			if attempt.result == .Read {
+				testing.expect_value(t, k.live, 1 - live)
+				testing.expect_value(t, k.stamp, f.stamps[.Agents])
+			} else {
+				testing.expect_value(t, k.live, live)
+				testing.expect_value(t, k.stamp, stamp)
+			}
+			if got.status == .Published && attempt.status == .Published {
+				expect_kept_rows(t, got.data, agent_id, attempt.message)
+			}
+		}
+		testing.expect_value(t, read(r).status, appmodel.Read_Status.Unchanged)
+		testing.expect_value(t, f.calls, calls)
+	}
 }
 
 @(test)

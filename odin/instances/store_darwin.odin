@@ -178,6 +178,19 @@ read_definition :: proc(path: string, allocator: mem.Allocator) -> (data: []u8, 
 	return buffer, .None
 }
 
+when ODIN_TEST {
+	@(private)
+	Read_Close_Test :: struct {
+		force_failure:       bool,
+		attempts, successes: int,
+	}
+
+	@(private, thread_local)
+	image_close_test: ^Read_Close_Test
+	@(private, thread_local)
+	image_after_open: proc()
+}
+
 // The committed image, or nil for a valid root without one.
 @(private)
 read_image :: proc(dir: i32, device: u64, allocator: mem.Allocator) -> (image: []u8, why: Error) {
@@ -188,26 +201,48 @@ read_image :: proc(dir: i32, device: u64, allocator: mem.Allocator) -> (image: [
 			if sys_errno()^ == ENOENT { return nil, .None }
 			return nil, .Unsafe
 		}
-		m, ok := fd_meta(fd)
-		if !ok || !acl_private(fd) || m.mode != 0o100600 || m.uid != u32(posix.geteuid()) || m.device != device || m.links > 1 {
-			posix.close(posix.FD(fd))
-			return nil, .Unsafe
+		when ODIN_TEST {
+			if after_open := image_after_open; after_open != nil {
+				image_after_open = nil
+				after_open()
+			}
 		}
-		if m.links == 0 {
-			posix.close(posix.FD(fd))
-			continue
+		buffer, retry, earlier := read_image_attempt(fd, device, allocator)
+		closed := close_fd(fd)
+		when ODIN_TEST {
+			if observed := image_close_test; observed != nil {
+				observed.attempts += 1
+				if closed { observed.successes += 1 }
+				if observed.force_failure { closed = false }
+			}
 		}
-		defer posix.close(posix.FD(fd))
-		if m.size == 0 || m.size > MAX_IMAGE { return nil, .Corrupt }
-		buffer, err := make([]u8, int(m.size), allocator)
-		if err != nil { return nil, .Resource }
-		if !read_all(fd, buffer) {
-			delete(buffer, allocator)
+		if earlier != .None { return nil, earlier }
+		if !closed {
+			if buffer != nil { delete(buffer, allocator) }
 			return nil, .IO
 		}
+		if retry { continue }
 		return buffer, .None
 	}
 	return nil, .Busy
+}
+
+// Inspect and read a borrowed descriptor. Only a complete buffer is returned.
+@(private = "file")
+read_image_attempt :: proc(fd: i32, device: u64, allocator: mem.Allocator) -> ([]u8, bool, Error) {
+	m, ok := fd_meta(fd)
+	if !ok || !acl_private(fd) || m.mode != 0o100600 || m.uid != u32(posix.geteuid()) || m.device != device || m.links > 1 {
+		return nil, false, .Unsafe
+	}
+	if m.links == 0 { return nil, true, .None }
+	if m.size == 0 || m.size > MAX_IMAGE { return nil, false, .Corrupt }
+	buffer, err := make([]u8, int(m.size), allocator)
+	if err != nil { return nil, false, .Resource }
+	if !read_all(fd, buffer) {
+		delete(buffer, allocator)
+		return nil, false, .IO
+	}
+	return buffer, false, .None
 }
 
 // Take the writer lock on the directory, waiting a bounded time.
