@@ -639,6 +639,68 @@ def check_concurrent(work, binary):
     assert not any(log.exists() for log in logs) and not artifact.parent.exists()
 
 
+def check_retention_report(work, binary):
+    f = Fixture(work / "retention-report", binary)
+    put(f.home / ".noko/config.json",
+        data=b'{"retention":{"results":{"maxAgeDays":1},"messages":{"maxAgeDays":1}}}')
+    put(f.project / ".noko/config.json",
+        data=b'{"retention":{"results":{"keepForever":true},"messages":{}}}')
+
+    database = f.home / DATABASE
+    states = {"results": "keepForever", "messages": "followsResults"}
+    zero = {"beforeBytes": 0, "deletedFamilies": 0, "protectedFamilies": 0,
+            "remainingBytes": 0, "selectedFamilies": 0, "capAchieved": True}
+    examined = {"changedDuringAdmission": 0, "executionLocked": 0,
+                "pendingCleanup": 0, "workLimitReached": False}
+    counts = " selectedFamilies=0 deletedFamilies=0 protectedFamilies=0 beforeBytes=0 remainingBytes=0"
+    expected_lines = [f"  {name}: state={state}{counts} capAchieved=true" for name, state in states.items()]
+
+    for admitted in (False, True):
+        if admitted:
+            directory(database.parent)
+            db = sqlite3.connect(database)
+            try:
+                db.executescript(SCHEMA)
+                db.commit()
+            finally:
+                db.close()
+            database.chmod(0o600)
+
+        value = f.report("--scope", "all")
+        assert kinds(value) == ["user", "project"]
+        assert value["skipped"] == [] and value["logs"]["selected"] == 0
+        user, project = value["targets"]
+        assert "orphanLocks" not in project
+        assert project["results"]["state"] == "keepForever"
+        assert project["messages"]["state"] == "notConfigured"
+        for target in (user, project):
+            assert target["status"] == "completed" and target["warnings"] == []
+            for name in ("results", "messages", "logs"):
+                assert target[name]["selectedCount"] == 0 and target[name]["selectedBytes"] == 0
+        for name, state in states.items():
+            expected = dict(zero, state=state)
+            if admitted:
+                expected.update(examined)
+            assert value[name] == expected, (admitted, name, value[name])
+            assert user[name]["state"] == "active"
+            assert "policy" not in project[name] and "capAchieved" not in project[name]
+            assert "capAchieved" not in user[name]
+            if admitted or name == "results":
+                assert user[name]["policy"] == {"maxAgeDays": 1}
+            else:
+                assert "policy" not in user[name]
+
+        p = f.run("--scope", "all", "--output", "text", "--dry-run")
+        assert p.returncode == 0 and p.stderr == b"", p
+        lines = p.stdout.decode().splitlines()
+        assert lines[0] == "gc (dry run)" and lines[4:6] == expected_lines, p.stdout
+
+    value = f.report("--scope", "user")
+    assert kinds(value) == ["user"] and value["targets"][0]["status"] == "completed"
+    for name in states:
+        assert value[name] == dict(zero, state="active", **examined), (name, value[name])
+
+
 def main(argv):
     work = Path(argv[0]).resolve()
     directory(work)
@@ -648,7 +710,8 @@ def main(argv):
         directory(base)
         # The deletion scenario is first: its report is control C1.
         for scenario in (check_delete, check, check_logs, check_generated, check_roots, check_flags,
-                         check_refusals, check_kept_messages, check_binding, check_concurrent):
+                         check_refusals, check_kept_messages, check_binding, check_concurrent,
+                         check_retention_report):
             scenario(base, Path(binary).resolve())
     print(f"gcsweep cli ok: {len(argv) - 1} executables")
 
