@@ -16,6 +16,7 @@ import sqlite3
 import sys
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 from workflow_process import ScriptedTests, test_build, test_launches, test_run  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[1] / "web_editor"))
@@ -98,6 +99,7 @@ SUITES = (("odin/catalog", tuple("catalog." + n for n in CATALOG_TESTS), ()),
           ("odin/cmd/noko", tuple("main." + n for n in COMMAND_TESTS), ("-vet-packages:main",)))
 
 
+@fault_controls.rehearsal
 def check_units():
     """The unit stage launches the pinned tests and refuses what it must, before
     anything is compiled."""
@@ -142,6 +144,8 @@ def check_units():
 
 
 def model():
+    faults = fault_controls.wanted("verify:definition-history", fault_controls.defines(
+        "DEFINITION_MUTANT", ("cursor_membership",), "odin/definitionedit"))
     spec = str(HERE / "DefinitionHistory.qnt")
     main = "--main=definitionHistory"
     witnesses = ["retained_redo", "two_keys", "cleanup", "reset_and_remove", "refusal", "publications"]
@@ -159,11 +163,12 @@ def model():
     run("replay-build", ["odin", "build", HERE / "replay", *check_modes.plain(), "-vet", f"-out:{replay}"])
     run("replay", [replay, *named])
     # Failure control. Cursor only membership loses the redo row after an undo.
-    mutant = RUN / "history-replay-mutant"
-    run("mutant-build", ["odin", "build", HERE / "replay", *check_modes.plain(), "-define:DEFINITION_MUTANT=cursor_membership",
-                         f"-out:{mutant}"])
-    out = run("mutant", [mutant, traces / "retained_redo_run.itf.json"], expect=(1,))
-    require("step=3 field=retained" in out, "the membership mutant did not diverge on the retained redo row")
+    if faults:
+        mutant = RUN / "history-replay-mutant"
+        run("mutant-build", ["odin", "build", HERE / "replay", *check_modes.plain(), "-define:DEFINITION_MUTANT=cursor_membership",
+                             f"-out:{mutant}"])
+        out = run("mutant", [mutant, traces / "retained_redo_run.itf.json"], expect=(1,))
+        require("step=3 field=retained" in out, "the membership mutant did not diverge on the retained redo row")
 
 
 # -- processes --------------------------------------------------------------

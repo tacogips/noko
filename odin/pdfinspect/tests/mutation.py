@@ -16,6 +16,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
+import fault_controls  # noqa: E402
+
 WITNESSES = [
     "success_run", "equality_run", "budget_over_run", "overflow_run", "denied_grant_run",
     "missing_file_run", "byte_mismatch_run", "collision_run", "late_report_failure_run",
@@ -30,6 +33,10 @@ MUTANTS = {
 if len(sys.argv) != 2:
     sys.exit("usage: mutation.py WORK_DIR")
 work = Path(sys.argv[1])
+faults = fault_controls.wanted("verify:pdf-inspection", [
+    (f"PDF_INSPECT_MUTANT={number}", "odin/pdfinspect/decision.odin", "#config(PDF_INSPECT_MUTANT,")
+    for number in MUTANTS
+])
 
 
 def replay(binary, *files):
@@ -68,7 +75,7 @@ for name, path in traces.items():
         sys.exit(f"the clean replay must accept {name} (exit {code})\n{out}")
 print("clean replay accepted", len(traces), "witnesses")
 
-for number, (target, action) in MUTANTS.items():
+for number, (target, action) in MUTANTS.items() if faults else ():
     binary = f"replay-mutant-{number}"
     for name, path in traces.items():
         code, out = replay(binary, path)

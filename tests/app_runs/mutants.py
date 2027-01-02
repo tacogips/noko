@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "tests/app_shell"))
 import harness  # noqa: E402
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 
 def load(name, path):
@@ -76,6 +77,11 @@ def replay_fails(directory, value, witness, step, field, cut):
 
 def main():
     directory, binaries = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
+    if not fault_controls.wanted("verify:app-runs", [
+            row for switch, value in dict.fromkeys([*((switch, value) for switch, value, _, _ in MUTANTS), *(("RUNDECIDE_MUTANT", row[0]) for row in REPLAYS)])
+            for row in fault_controls.defines(switch, (value,), "odin")
+        ]):
+        return
     directory.mkdir(parents=True, mode=0o700)
     packages = [m[2] for m in MUTANTS]
     harness.clean(binaries, directory, "before", packages)

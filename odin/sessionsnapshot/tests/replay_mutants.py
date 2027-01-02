@@ -12,9 +12,16 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
+import fault_controls  # noqa: E402
+
 work = Path(sys.argv[1])
 
 MUTANTS = [("id", "foreignIdTest", "admitted"), ("cancel", "cancelledTest", "status")]
+
+faults = fault_controls.wanted("verify:graphql-session-snapshot", fault_controls.defines(
+    "SNAPSHOT_MUTANT", (row[0] for row in MUTANTS), "odin/sessionsnapshot"))
+
 CLEAN = [
     "successTest", "pendingTest", "cancelledTest", "failureCauseTest", "missingTest", "storeErrorTest",
     "wrongReturnedIdTest", "projectionFailureTest", "lateSettlementTest", "interruptedTest", "skippedTest",
@@ -40,12 +47,13 @@ def accept_all(stage):
 
 
 accept_all("before")
-for mutant, name, field in MUTANTS:
+for mutant, name, field in MUTANTS if faults else ():
     code, output = replay(f"snapshot-replay-{mutant}", work / f"{name}.itf.json")
     if code != 1 or "STATE_MISMATCH" not in output or field not in output:
         sys.exit(f"The {mutant} mutant must be rejected on {field} (exit {code})\n{output}")
     print(f"Mutant {mutant} rejected")
-accept_all("after")
+if faults:
+    accept_all("after")
 
 # An edited expected value must be rejected, so it is never used as the answer.
 trace = json.loads((work / "successTest.itf.json").read_text())

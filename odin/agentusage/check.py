@@ -30,6 +30,7 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 from odin_paths import build_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 APPROVED = {
     'odin/agentusage/design.md': 'c75a3a70cce9c46b7f6bb362f54f0b062d1af35c293ef1f01ef1739fc87d5084',
@@ -76,7 +77,23 @@ def wrong_result_control(baseline_ok, built_ok, expected, mutated, restored, com
             diagnostic == 'mixed_routes step 8 summary.claude.sealed: expected 0, actual 1' and
             comparator(expected, restored) is None)
 
+
+VECTOR_GUARD = "if !filter_matches(filter, slot.key.provider) {"
+RENDER_LABELS = ('label = "claude"', 'label = "codex"')
+PRODUCTION_ANCHORS = {
+    'prod-duplicate-observe': ('ledger.odin', 'if ok && last_matches_obs(slot, ev, s) {\n\t\t\treturn .Duplicate\n\t\t}'),
+    'prod-presence-loss': ('ledger.odin', 'if .Input in delta.present { out.present += {.Input}; out.input_tokens = delta.input_tokens }'),
+    'prod-reset-loss': ('ledger.odin', 'cand.banked_sum[i] = sum'),
+    'prod-cost-rounding': ('convert.odin', 'scaled := u128(sig) * u128(NANO_SCALE)'),
+    'prod-duplicate-finish': ('ledger.odin', 'if ok && last_matches_fin(slot, rc, s) {\n\t\t\t\treturn .Duplicate\n\t\t\t}'),
+}
+
 def main():
+    faults = fault_controls.wanted("test:agentusage", [
+        ("vector filter", PKG / "ledger.odin", VECTOR_GUARD),
+        ("render labels", PKG / "provider.odin", RENDER_LABELS),
+        *((name, PKG / file, old) for name, (file, old) in PRODUCTION_ANCHORS.items()),
+    ])
     os.chdir(ROOT)
     if not os.environ.get('RAVEN_RUN_DIR'):
         os.execv('.raven/raven', ['.raven/raven', 'builds', 'run', '--',
@@ -212,32 +229,33 @@ def main():
                                                'vendor/miko/agent'}, 'vector dependency boundary')
         # Change an actual returned status in a disposable copy, then rebuild
         # the restored source. Require the precise record to change.
-        tree = scratch / 'vector-control'
-        (tree / 'odin').mkdir(parents=True)
-        (tree / 'vendor').mkdir()
-        shutil.copytree(PKG, tree / 'odin/agentusage', symlinks=True)
-        shutil.copytree(ROOT / 'vendor/miko', tree / 'vendor/miko', symlinks=True)
-        source = tree / 'odin/agentusage/ledger.odin'
-        original = source.read_text()
-        anchor = 'if !filter_matches(filter, slot.key.provider) {'
-        replacement = 'if false {'
-        control_ok = original.count(anchor) == 1
-        if control_ok:
-            source.write_text(original.replace(anchor, replacement))
-            mutant = work / 'vectors-mutant'
-            built = run('vectors-mutant-build', ['mise', 'exec', '--', 'odin', 'build',
-                        str(tree / 'odin/agentusage/vectors'), *check_modes.plain(), '-vet', '-out:' + str(mutant)])
-            bad = run('vectors-mutant-run', [str(mutant), str(inputs)]) if built.returncode == 0 else None
-            mutated = records(bad)
-            source.write_text(original)
-            restored = work / 'vectors-restored'
-            rebuilt = run('vectors-restored-build', ['mise', 'exec', '--', 'odin', 'build',
-                          str(tree / 'odin/agentusage/vectors'), *check_modes.plain(), '-vet', '-out:' + str(restored)])
-            clean = run('vectors-restored-run', [str(restored), str(inputs)]) if rebuilt.returncode == 0 else None
-            control_ok = wrong_result_control(
-                baseline_ok, built.returncode == 0 and rebuilt.returncode == 0,
-                expected, mutated, records(clean))
-        note(control_ok, 'vector wrong-result control')
+        if faults:
+            tree = scratch / 'vector-control'
+            (tree / 'odin').mkdir(parents=True)
+            (tree / 'vendor').mkdir()
+            shutil.copytree(PKG, tree / 'odin/agentusage', symlinks=True)
+            shutil.copytree(ROOT / 'vendor/miko', tree / 'vendor/miko', symlinks=True)
+            source = tree / 'odin/agentusage/ledger.odin'
+            original = source.read_text()
+            anchor = VECTOR_GUARD
+            replacement = 'if false {'
+            control_ok = original.count(anchor) == 1
+            if control_ok:
+                source.write_text(original.replace(anchor, replacement))
+                mutant = work / 'vectors-mutant'
+                built = run('vectors-mutant-build', ['mise', 'exec', '--', 'odin', 'build',
+                            str(tree / 'odin/agentusage/vectors'), *check_modes.plain(), '-vet', '-out:' + str(mutant)])
+                bad = run('vectors-mutant-run', [str(mutant), str(inputs)]) if built.returncode == 0 else None
+                mutated = records(bad)
+                source.write_text(original)
+                restored = work / 'vectors-restored'
+                rebuilt = run('vectors-restored-build', ['mise', 'exec', '--', 'odin', 'build',
+                              str(tree / 'odin/agentusage/vectors'), *check_modes.plain(), '-vet', '-out:' + str(restored)])
+                clean = run('vectors-restored-run', [str(restored), str(inputs)]) if rebuilt.returncode == 0 else None
+                control_ok = wrong_result_control(
+                    baseline_ok, built.returncode == 0 and rebuilt.returncode == 0,
+                    expected, mutated, records(clean))
+            note(control_ok, 'vector wrong-result control')
 
         # Quint check + directed runs with ITF output.
         note(run('quint-check', ['mise', 'exec', '--', '.raven/raven', 'quint', 'check',
@@ -424,7 +442,7 @@ def main():
                 note(bad.returncode == 1 and f'kind {kind}' in bad.stdout, 'malformed trace ' + name)
 
         # Production-code mutants from a scratch copy (checkout untouched).
-        if traces.get('worked_run') and traces.get('reset_replay_run'):
+        if faults and traces.get('worked_run') and traces.get('reset_replay_run'):
             copy_root = scratch / 'tree'
             (copy_root / 'odin').mkdir(parents=True)
             (copy_root / 'vendor' / 'raven').mkdir(parents=True)
@@ -470,28 +488,28 @@ def main():
                      'production mutant ' + label)
 
             prod_mutant('prod-duplicate-observe', ledger_src,
-                        'if ok && last_matches_obs(slot, ev, s) {\n\t\t\treturn .Duplicate\n\t\t}',
+                        PRODUCTION_ANCHORS['prod-duplicate-observe'][1],
                         'if ok && last_matches_obs(slot, ev, s) {\n\t\t\treturn .Applied\n\t\t}',
                         'reset_replay_run', 4, 'observe', 'status', 'Duplicate', 'Applied')
             prod_mutant('prod-presence-loss', ledger_src,
-                        'if .Input in delta.present { out.present += {.Input}; out.input_tokens = delta.input_tokens }',
+                        PRODUCTION_ANCHORS['prod-presence-loss'][1],
                         'if false { out.present += {.Input}; out.input_tokens = delta.input_tokens }',
                         'worked_run', 2, 'observe', 'curAdd', '10', '-1')
             prod_mutant('prod-reset-loss', ledger_src,
-                        'cand.banked_sum[i] = sum',
+                        PRODUCTION_ANCHORS['prod-reset-loss'][1],
                         'cand.banked_sum[i] = cand.banked_sum[i] + (sum - sum)',
                         'worked_run', 4, 'observe', 'bankSum', '7', '0')
             prod_mutant('prod-cost-rounding', convert_src,
-                        'scaled := u128(sig) * u128(NANO_SCALE)',
+                        PRODUCTION_ANCHORS['prod-cost-rounding'][1],
                         'scaled := u128(sig) * (u128(NANO_SCALE) / 2)',
                         'worked_run', 2, 'observe', 'curAdd', '250000000', '125000000')
             prod_mutant('prod-duplicate-finish', ledger_src,
-                        'if ok && last_matches_fin(slot, rc, s) {\n\t\t\t\treturn .Duplicate\n\t\t\t}',
+                        PRODUCTION_ANCHORS['prod-duplicate-finish'][1],
                         'if ok && last_matches_fin(slot, rc, s) {\n\t\t\t\tslot.sequence = rc.sequence + 100\n\t\t\t\treturn .Applied\n\t\t\t}',
                         'worked_run', 6, 'finish', 'status', 'Duplicate', 'Applied')
 
             # Reversed render output: native test must name the failure.
-            claude, codex = 'label = "claude"', 'label = "codex"'
+            claude, codex = RENDER_LABELS
             labels = originals[provider_src]
             if labels.count(claude) == 1 and labels.count(codex) == 1:
                 test_args = ['odin', 'test', str(copy_root / 'odin/agentusage'), '-vet', check_modes.tool(),

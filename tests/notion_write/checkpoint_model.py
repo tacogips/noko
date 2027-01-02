@@ -8,6 +8,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 SPEC = ROOT / "odin/connectors/notion/checkpoint.qnt"
 REPLAY = ROOT / "tests/notion_write/replay"
@@ -68,6 +69,8 @@ def witness_checks(paths):
 
 
 def checks(directory):
+    faults = fault_controls.wanted("verify:notion-write", fault_controls.defines(
+        "NOTION_MUTANT", MUTANTS, "odin/connectors/notion"))
     directory.mkdir(mode=0o700)
     command(directory, "quint-check", [RAVEN, "quint", "check", SPEC])
     command(directory, "quint-witnesses",
@@ -87,7 +90,7 @@ def checks(directory):
     clean = build(directory)
     regression = ROOT / "tests/notion_write/regression/reopened-issue.itf.json"
     command(directory, "replay", [clean, *directed.values(), *samples, regression])
-    for mutant, (example, reason) in MUTANTS.items():
+    for mutant, (example, reason) in MUTANTS.items() if faults else ():
         tool = build(directory, mutant)
         log = command(directory, mutant, [tool, directed[example]], expected=1)
         if reason not in log or "kind STATE_MISMATCH" not in log:

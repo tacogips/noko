@@ -124,7 +124,10 @@ MUTATIONS = [
 ]
 
 
-def controls(work, tool):
+CLEAN_WITNESSES = ('entry and typed payload', 'node-scoped sandbox', 'static', 'dynamic', 'loop', 'precedence', 'guard', 'authored', 'pin', 'recovery', 'timeout')
+
+
+def controls(work, tool, run_mutants):
     """Use a disposable source tree; the gate never edits checkout sources."""
     stage = work / "launch-values-product"
     stage.mkdir()
@@ -144,8 +147,14 @@ def controls(work, tool):
     for action in (stale_fences, recover_cases, expiry_before_issue, pins_for_controls):
         tool(f"launch-values-{action.__name__}",
              [sys.executable, "-B", __file__, action.__name__, baseline, work])
-    for witness in dict.fromkeys(row[4] for row in MUTATIONS):
+    for witness in CLEAN_WITNESSES:
         tool(f"launch-values-original-{witness}", [sys.executable, "-B", __file__, witness, baseline, work])
+    if run_mutants is not None:
+        run_mutants(stage, work, tool, compile_driver)
+
+
+def product_mutants(stage, work, tool, compile_driver):
+    assert tuple(dict.fromkeys(row[4] for row in MUTATIONS)) == CLEAN_WITNESSES
     for label, relative, old, new, witness, observation in MUTATIONS:
         source = stage / "odin" / relative
         original = source.read_text()

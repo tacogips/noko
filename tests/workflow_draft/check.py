@@ -27,6 +27,7 @@ sys.path.append(str(ROOT / "tests"))
 sys.path.append(str(ROOT / "tests/launch_profiles"))
 sys.path.append(str(ROOT / "tests/web_editor"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 from judgments import failed_row, launch_controls, one_summary  # noqa: E402
 from sources import scratch_tree  # noqa: E402
 from workflow_process import (  # noqa: E402
@@ -228,7 +229,7 @@ MUTANT_TARGET = {
 COMBINED = "webhost.editor_publication_failures_keep_source_and_recover"
 
 
-def test_mutant(gate, name, tree_of=host_tree):
+def test_mutant(gate, name, tree_of):
     tree = tree_of(gate.work, name)
     # A build failure is fatal here, never a rejection of the mutant.
     binary = gate.build_tests(name, tree / "odin/webhost", check_modes.plain())
@@ -393,19 +394,20 @@ def replay_mutant(gate, label, binary, trace, row, field):
         raise Failed(f"{label} did not first diverge at row {row} field {field}")
 
 
-def model(gate):
+def model(gate, faults):
     traces = gate.folder("traces")
     gate.run("quint-check", [".raven/raven", "quint", "check", MODEL])
     gate.run("quint-runs", ["quint", "test", MODEL, "--main=workflow_drafts", "--match=_run$", "--backend", "rust",
                             f"--seed={SEED}", "--out-itf", f"{traces}/{{test}}.itf.json"])
     gate.run("quint-invariant", ["quint", "run", MODEL, *EXPLORE])
-    text = (ROOT / MODEL).read_text()
-    old, new = MODEL_CONTROL
-    if text.count(old) != 1:
-        raise Failed("the model control no longer names one decision")
-    folder = gate.folder("model-control")
-    (folder / "drafts.qnt").write_text(text.replace(old, new))
-    model_control(gate, folder / "drafts.qnt", EXPLORE, folder / "violation.itf.json")
+    if faults:
+        text = (ROOT / MODEL).read_text()
+        old, new = MODEL_CONTROL
+        if text.count(old) != 1:
+            raise Failed("the model control no longer names one decision")
+        folder = gate.folder("model-control")
+        (folder / "drafts.qnt").write_text(text.replace(old, new))
+        model_control(gate, folder / "drafts.qnt", EXPLORE, folder / "violation.itf.json")
     witnesses = [traces / f"{name}_run.itf.json" for name in RUNS]
     if sorted(traces.glob("*.itf.json")) != sorted(witnesses):
         raise Failed("witness traces differ from the required set")
@@ -426,12 +428,13 @@ def model(gate):
     for label, row, slot, was, field in CHANGED_SERIALS:
         copy = changed_serial(ready, gate.folder(label) / ready.name, row, slot, was)
         replay_mutant(gate, f"replay-{label}", replay, copy, row, field)
-    for name, (rel, old, new, witness, row, field) in REPLAY_MUTANTS.items():
-        binary = build_replay(gate, name, (rel, old, new))
-        replay_mutant(gate, f"mutant-{name}", binary, traces / f"{witness}_run.itf.json", row, field)
-    binary = build_replay(gate, "refused_slot", REFUSED_SLOT)
-    for witness, row in REFUSED_ROWS:
-        replay_mutant(gate, f"mutant-refused-slot-{witness}", binary, traces / f"{witness}_run.itf.json", row, "slot")
+    if faults:
+        for name, (rel, old, new, witness, row, field) in REPLAY_MUTANTS.items():
+            binary = build_replay(gate, name, (rel, old, new))
+            replay_mutant(gate, f"mutant-{name}", binary, traces / f"{witness}_run.itf.json", row, field)
+        binary = build_replay(gate, "refused_slot", REFUSED_SLOT)
+        for witness, row in REFUSED_ROWS:
+            replay_mutant(gate, f"mutant-refused-slot-{witness}", binary, traces / f"{witness}_run.itf.json", row, "slot")
 
 
 CUSTODY_CONTROLS = "fixture custody controls rejected missing closure, a held lock and a replaced lock"
@@ -469,10 +472,10 @@ def journey(gate, modes):
                 len(binaries))
 
 
-def test_jobs(gate, modes, tree_of=host_tree):
+def test_jobs(gate, modes, faults, tree_of):
     return [*[lambda mode=mode: suite(gate, mode) for mode in modes],
             *[lambda path=path, mode=mode: listed(gate, path, mode) for path in LISTED for mode in modes],
-            *[lambda name=name: test_mutant(gate, name, tree_of) for name in TEST_MUTANTS]]
+            *([lambda name=name: test_mutant(gate, name, tree_of) for name in TEST_MUTANTS] if faults else [])]
 
 
 def pooled(jobs):
@@ -655,6 +658,7 @@ def control_trace(good=True, between=False, late=True, change=None, **answer):
     return json.dumps({"states": states}).encode()
 
 
+@fault_controls.rehearsal
 def check_model_control(gate, work):
     """The control verdict on scripted runs of the edited model: first the trace
     under one good report, then the report over one good trace."""
@@ -766,6 +770,7 @@ def check_diagnostics():
             check(not diagnosed(name, text), f"{name}: {what} was accepted")
 
 
+@fault_controls.rehearsal
 def check_mutant_rows(work, logs):
     """A seeded test gets credit for its own failure row, not for its name in a
     diagnostic or for the same test name of another package."""
@@ -781,7 +786,7 @@ def check_mutant_rows(work, logs):
                 if selected not in (test, MUTANT_TARGET[name]):
                     return 0, b"Finished 1 test in 1ms. The test was successful.\n"
                 if selected != test:
-                    return scripted_tests(command)
+                    return scripted_tests(command, targets=MUTANT_TARGET)
                 note = f"[INFO ] --- selected {test}\n" + (f" - {row}\n" if quoted else "")
                 listed = "" if quoted else f" - {row}\n"
                 return 1, (f"{note}{record(name)}"
@@ -799,7 +804,7 @@ def check_mutant_rows(work, logs):
             check(credited is accepted, f"{name}: the row {row}, quoted {quoted}, gave credit {credited}")
 
 
-def scripted_tests(command, fault=None):
+def scripted_tests(command, fault=None, targets=None):
     """What a correct build or test binary would answer, without compiling."""
     command = [str(part) for part in command]
     if command[0] == "odin":
@@ -814,8 +819,8 @@ def scripted_tests(command, fault=None):
         if fault == "selection":
             count = 0
     plural = "" if count == 1 else "s"
-    for name in TEST_MUTANTS:
-        if command[0].endswith(f"/tests-{name}") and names[0][0] in (COMBINED, MUTANT_TARGET[name]):
+    for name, target in (targets or {}).items():
+        if command[0].endswith(f"/tests-{name}") and names[0][0] in (COMBINED, target):
             return 1, f"{record(name)}Finished {count} test{plural} in 1ms. The test failed.\n - {names[0][0]}\n".encode()
     verdict = "The test was successful." if count == 1 else "All tests were successful."
     return 0, f"Finished {count} test{plural} in 1ms. {verdict}\n".encode()
@@ -877,14 +882,15 @@ def check_inventory(work, logs):
     expect_failed(lambda: suite(gate, "none"), "a suite with a second count")
 
 
+@fault_controls.rehearsal
 def check_launches(work, logs):
     """The test jobs build each binary once, select tests at run time, keep two
     workers and join every child, also when one of them fails."""
     modes = check_modes.select(("none", "speed"))
     trees = lambda base, name: base / f"tree-{name}"
-    recorder = Recorder(scripted_tests, delay=0.05)
+    recorder = Recorder(lambda command: scripted_tests(command, targets=MUTANT_TARGET), delay=0.05)
     gate = Gate(work / "planned", logs / "planned", popen=recorder)
-    jobs = test_jobs(gate, modes, trees)
+    jobs = test_jobs(gate, modes, True, trees)
     failures = pooled(jobs)
     check(not failures, f"scripted test jobs failed: {failures}")
     check(joined_within(recorder, WORKERS), f"peak {recorder.peak}, {recorder.active} open, {recorder.joined} of {len(recorder.commands)} joined")
@@ -901,6 +907,12 @@ def check_launches(work, logs):
         expected[(str(gate.work / f"tree-{name}" / "odin/webhost"), "".join(check_modes.plain()))] = host
     found = test_launches(recorder.commands)
     check(found == expected, f"test launches {found}")
+    clean_recorder = Recorder(scripted_tests)
+    clean_gate = Gate(work / "ordinary", logs / "ordinary", popen=clean_recorder)
+    (logs / "ordinary").mkdir(mode=0o700)
+    check(not pooled(test_jobs(clean_gate, modes, False, trees)), "ordinary scripted jobs failed")
+    clean = {key: launches for key, launches in expected.items() if key[0] in (SUITE, *LISTED)}
+    check(test_launches(clean_recorder.commands) == clean, "ordinary plan included a fault or missed a clean launch")
     clean_host = ("odin/webhost", f"-o:{next(iter(modes))}")
     recovery_launch = ("webhost.editor_draft_launch_recovery",)
     recovery_save = ("webhost.editor_draft_save_recovery",)
@@ -917,7 +929,7 @@ def check_launches(work, logs):
         def cross_failure(command):
             return scripted_tests([part.replace("-tests:" + target, "-tests:" + wrong)
                                     if part == "-tests:" + target else part
-                                    for part in map(str, command)])
+                                    for part in map(str, command)], targets=MUTANT_TARGET)
 
         (logs / f"cross-{name}").mkdir(mode=0o700)
         gate = Gate(work / f"cross-{name}", logs / f"cross-{name}", popen=Recorder(cross_failure))
@@ -928,14 +940,15 @@ def check_launches(work, logs):
         else:
             check(False, f"{name}: a swapped mutant target passed")
     for fault in ("build", "selection"):
-        recorder = Recorder(lambda command: scripted_tests(command, fault), delay=0.01)
+        recorder = Recorder(lambda command: scripted_tests(command, fault, MUTANT_TARGET), delay=0.01)
         gate = Gate(work / fault, logs / fault, popen=recorder)
-        check(pooled(test_jobs(gate, modes, trees)), f"a {fault} fault was accepted")
+        check(pooled(test_jobs(gate, modes, True, trees)), f"a {fault} fault was accepted")
         check(joined_within(recorder, WORKERS), f"{fault}: peak {recorder.peak}, {recorder.active} open, "
               f"{recorder.joined} of {len(recorder.commands)} joined")
     launch_controls(check, test_launches, ["odin", "build", "x", "-build-mode:test", "-o:none", "-out:b"])
 
 
+@fault_controls.rehearsal
 def check_stage(work):
     """A replay copy holds the compiled sources and nothing else, and editing it
     changes neither the checkout nor a neighbouring copy."""
@@ -981,6 +994,12 @@ def check_controls(work, logs):
 
 
 def main():
+    faults = fault_controls.wanted("verify:workflow-draft", [
+        ("model invariant", MODEL, MODEL_CONTROL[0]),
+        ("refused slot", REFUSED_SLOT[0], REFUSED_SLOT[1]),
+        *((name, file, old) for name, (file, old, *_) in REPLAY_MUTANTS.items()),
+        *((name, file, old) for name, (file, old, *_) in TEST_MUTANTS.items()),
+    ])
     os.chdir(ROOT)
     work = Path(tempfile.mkdtemp(prefix="workflow-draft.")).resolve(strict=True)
     (ROOT / ".raven").mkdir(exist_ok=True)
@@ -994,8 +1013,8 @@ def main():
     except Failed as error:
         sys.exit(f"workflow-draft gate failed: {error}")
     gate = Gate(work, logs)
-    failures = pooled([lambda: boundaries(gate), lambda: model(gate), lambda: journey(gate, modes),
-                       *test_jobs(gate, modes)])
+    failures = pooled([lambda: boundaries(gate), lambda: model(gate, faults), lambda: journey(gate, modes),
+                       *test_jobs(gate, modes, faults, host_tree if faults else None)])
     if failures:
         sys.exit("workflow-draft gate failed: " + "; ".join(failures))
     print(f"workflow-draft gate ok, {check_modes.describe(modes)}; logs {logs}", flush=True)

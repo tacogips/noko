@@ -5,6 +5,7 @@ import shutil
 import sys
 
 import check_modes
+import fault_controls
 import verdicts
 from policy_cases import MARKER
 
@@ -90,9 +91,11 @@ def native_checks(root, work, run, env):
         verdicts.succeeded(package, *run_logged(run, work / f"check-{package}.log", argv, root, env))
     tree = work / "sanitizers"
     mirror(root, tree)
-    link = (root / ".agents/odin-safety/examples/asan_darwin.odin").read_text()
-    link = re.sub(r"(?m)^package \w+$", "package researchcli", link)
-    (tree / "odin/researchcli/asan_darwin.odin").write_text(link)
+    link = root / ".agents/odin-safety/examples/asan_darwin.odin"
+    target = tree / "odin/researchcli/asan_darwin.odin"
+    shutil.copyfile(link, target)
+    source = link.read_text()
+    fault_controls.adapt(target, source, re.sub(r"(?m)^package \w+$", "package researchcli", source))
     for mode in ("address", "thread"):
         binary = work / f"researchcli-{mode}"
         argv = ["odin", "build", "odin/researchcli", "-build-mode:test", *check_modes.plain(), "-debug",
@@ -106,12 +109,14 @@ def native_checks(root, work, run, env):
             verdicts.single_test(full, code, output)
 
 
+POLICY_MUTANTS = (
+    ("X7", POLICY, "if c.kept_general {", "if c.kept_general && c.general.revision == 0 {", "P1", "refusal"),
+    ("X8", AGENT, ANSWER_GUARD, ANSWER_GUARD.replace("if !", "if round == 0 && !"), "P3", "launch prefix"),
+)
+
+
 def policy_mutations(root, work, run, seed, check, witness, env):
-    controls = (
-        ("X7", POLICY, "if c.kept_general {", "if c.kept_general && c.general.revision == 0 {", "P1", "refusal"),
-        ("X8", AGENT, ANSWER_GUARD, ANSWER_GUARD.replace("if !", "if round == 0 && !"), "P3", "launch prefix"),
-    )
-    for name, file, anchor, replacement, case, assertion in controls:
+    for name, file, anchor, replacement, case, assertion in POLICY_MUTANTS:
         base = work / name
         tree = base / "tree"
         mirror(root, tree)

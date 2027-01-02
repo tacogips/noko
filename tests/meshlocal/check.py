@@ -17,6 +17,7 @@ import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 TESTS = ROOT / "tests/meshlocal"
@@ -56,6 +57,9 @@ def require(ok, detail):
 
 
 def main():
+    faults = fault_controls.wanted("verify:mesh-local", [
+        (name, ROOT / source, old) for name, (source, old, *_) in MUTANTS.items()
+    ])
     os.chdir(ROOT)
     require(os.environ.get("RAVEN_RUN_DIR"), "run through .raven/raven builds run")
     scratch = Path(os.environ["RAVEN_RUN_DIR"]).resolve()
@@ -157,7 +161,7 @@ def main():
     shutil.copyfile(archive, stage / "vendor/hako/lib/libhako_sqlite.a")
     baseline = replay("stage-baseline", stage / "tests/meshlocal/replay", check_modes.plain())
     run("stage-baseline", [baseline, *traces])
-    for name, (source, old, new, witness) in MUTANTS.items():
+    for name, (source, old, new, witness) in MUTANTS.items() if faults else ():
         path = stage / source
         original = path.read_text()
         require(original.count(old) == 1, f"mutant {name} does not apply exactly once")

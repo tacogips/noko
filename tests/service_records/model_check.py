@@ -33,6 +33,7 @@ import tempfile
 from pathlib import Path
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = ROOT / "odin" / "records"
@@ -230,6 +231,8 @@ def main():
 
 
 def check(work):
+    faults = fault_controls.wanted("verify:service-records", fault_controls.defines(
+        "MEMORY_MUTANT", (name for name, *_ in MUTANTS), "odin/memory"))
     for tool in ("quint", "odin"):
         if shutil.which(tool) is None:
             fail(f"missing pinned tool {tool}")
@@ -270,7 +273,7 @@ def check(work):
     # Production builds: one clean and one per targeted fault.
     build = ["odin", "build", str(REPLAY), *check_modes.plain(), "-vet", "-vet-packages:main,records"]
     must_pass(work, "replay-build", build + [f"-out:{work / 'records-replay'}"])
-    for mutant, _, _ in MUTANTS:
+    for mutant, _, _ in MUTANTS if faults else ():
         must_pass(work, f"replay-build-{mutant}", build + [
             f"-define:MEMORY_MUTANT={mutant}", f"-out:{work / ('records-replay-' + mutant)}",
         ])
@@ -283,7 +286,7 @@ def check(work):
     print(f"ok: clean replay accepted {len(WITNESSES) + len(seeded)} traces")
 
     # Each seeded fault must be rejected at its intended divergence.
-    for mutant, name, field in MUTANTS:
+    for mutant, name, field in MUTANTS if faults else ():
         code, output = replay(work, f"records-replay-{mutant}", trace_path(work, name))
         if code != 1 or "STATE_MISMATCH" not in output or field not in output:
             fail(f"the {mutant} mutant must be rejected on {field} by {name} (exit {code})\n{output}")

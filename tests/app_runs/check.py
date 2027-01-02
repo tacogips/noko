@@ -22,6 +22,9 @@ sys.path.append(str(ROOT / "tests/app_shell"))
 from held import REAP_LIMIT, finished_launch, held_run  # noqa: E402
 import harness  # noqa: E402
 
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import fault_controls  # noqa: E402
+
 
 def load(name, path):
     spec = importlib.util.spec_from_file_location(name, path)
@@ -176,6 +179,9 @@ FOLDERS = ["odin/appscreens/timeline", "odin/appscreens/operations"]
 
 
 def model(replay, directory):
+    faults = fault_controls.wanted("verify:app-runs", [
+        (f"model rule {index}", ROOT / FOLLOW, rule) for index, (rule, *_) in enumerate(MODEL_MUTANTS)
+    ])
     directory = Path(directory).resolve()
     directory.mkdir(parents=True, mode=0o700)
     shell.MODELS["follow"] = (FOLLOW, WITNESSES)
@@ -183,13 +189,14 @@ def model(replay, directory):
     shell.replay(replay, traces)
 
     text = (ROOT / FOLLOW).read_text()
-    for index, (rule, broken_rule, what, shows) in enumerate(MODEL_MUTANTS):
+    for index, (rule, broken_rule, what, shows) in enumerate(MODEL_MUTANTS) if faults else ():
         equal(text.count(rule), 1, "the rule to replace: " + rule)
         folder = private(directory / f"mutant-{index}")
         mutant = folder / "follow.qnt"
         mutant.write_text(text.replace(rule, broken_rule))
         shell.seeded(folder, mutant, shows)
-    print("model: traces replayed and both broken rules violate safe", flush=True)
+    if faults:
+        print("model: traces replayed and both broken rules violate safe", flush=True)
 
 
 def source():

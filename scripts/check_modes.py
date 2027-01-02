@@ -10,15 +10,26 @@ import sys
 from pathlib import Path
 
 VARIABLE = "ODIN_CHECK_RELEASE"
+CONTROLS = "ODIN_CHECK_CONTROLS"
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def release():
-    value = os.environ.get(VARIABLE, "")
+def _flag(name):
+    value = os.environ.get(name, "")
     if value not in ("", "1"):
-        print(f"{VARIABLE} must be 1, or unset or empty, got '{value}'", file=sys.stderr)
+        print(f"{name} must be 1, or unset or empty, got '{value}'", file=sys.stderr)
         raise SystemExit(2)
     return value == "1"
+
+
+def release():
+    return _flag(VARIABLE)
+
+
+def controls():
+    """Whether deliberate faults run: on request and in the release check."""
+    releasing, requested = release(), _flag(CONTROLS)  # both are always checked
+    return requested or releasing
 
 
 def _optimized(entry):

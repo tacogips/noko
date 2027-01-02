@@ -35,6 +35,9 @@ from evidence import (Mismatch, arguments, collect, credit, equal, form_pairs, h
 from pki import Pki  # noqa: E402
 from server import Server, reply  # noqa: E402
 
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import fault_controls  # noqa: E402
+
 GOOGLE, GMAIL = "oauth2.googleapis.com", "gmail.googleapis.com"
 PROCESS_LIMIT = 1800
 SECRET_LIMIT = 16 * 1024  # odin/connectors/secret, MAX_BYTES
@@ -1213,6 +1216,8 @@ def model(replay, directory):
     directory = Path(directory).resolve()
     directory.mkdir(parents=True, mode=0o700)
     source = ROOT / "odin/connectors/google/signin.qnt"
+    rule = "val write = mayReplace(s.seen, record)"
+    faults = fault_controls.wanted("verify:google-auth", [("model rule", source, rule)])
     witnesses = ["add_service_run", "cancel_run", "timeout_run", "crash_unsaved_run", "two_sign_ins_run",
                  "reverse_order_run", "recreated_run", "refresh_between_run", "rejected_then_stored_run", "revoke_wins_run", "one_refresh_run",
                  "network_run", "partial_run"]
@@ -1243,16 +1248,16 @@ def model(replay, directory):
     subprocess.run([str(Path(replay).resolve()), str(scratch), *traces], check=True, timeout=PROCESS_LIMIT)
 
     # A store that always writes must be caught by the checker.
-    text = source.read_text()
-    rule = "val write = mayReplace(s.seen, record)"
-    equal(text.count(rule), 1, "the rule to replace")
-    mutant = directory / "signin.qnt"
-    mutant.write_text(text.replace(rule, "val write = true"))
-    broken = quint("run", str(mutant), "--invariant=safe", "--max-samples=20000", "--max-steps=30", "--seed=12345",
-                   "--backend", "rust", "--verbosity=1", check=False)
-    require(broken.returncode != 0 and b"violation" in (broken.stdout + broken.stderr).lower(),
-            "a store that always writes was not found")
-    print("model: traces replayed and the blind store violates safe", flush=True)
+    if faults:
+        text = source.read_text()
+        equal(text.count(rule), 1, "the rule to replace")
+        mutant = directory / "signin.qnt"
+        mutant.write_text(text.replace(rule, "val write = true"))
+        broken = quint("run", str(mutant), "--invariant=safe", "--max-samples=20000", "--max-steps=30", "--seed=12345",
+                       "--backend", "rust", "--verbosity=1", check=False)
+        require(broken.returncode != 0 and b"violation" in (broken.stdout + broken.stderr).lower(),
+                "a store that always writes was not found")
+        print("model: traces replayed and the blind store violates safe", flush=True)
 
 
 def main():

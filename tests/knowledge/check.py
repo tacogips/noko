@@ -15,6 +15,7 @@ import tempfile
 from unittest import mock
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin/knowledge"
@@ -97,6 +98,8 @@ def controls():
 
 
 def main():
+    faults = fault_controls.wanted("verify:knowledge", fault_controls.defines(
+        "KNOWLEDGE_MUTANT", CONTROLS, "odin/knowledge"))
     os.chdir(ROOT)
     scratch_root = os.environ.get("RAVEN_RUN_DIR")
     if not scratch_root:
@@ -161,13 +164,14 @@ def main():
                              "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                              "-define:ODIN_TEST_THREADS=1", f"-out:{work}/pure-{mode}"])
     # Seeded defects make exactly the intended unit test fail.
-    for mutant, (test, _, _) in CONTROLS.items():
-        if test is None:
-            continue
-        text = run("pure-control-" + mutant,
-                   ["odin", "test", PKG, "-vet", "-o:none", f"-define:KNOWLEDGE_MUTANT={mutant}",
-                    "-define:ODIN_TEST_THREADS=1", f"-out:{work}/pure-{mutant}"], expect_fail=True)
-        require(test in text, f"control {mutant} did not fail {test}")
+    if faults:
+        for mutant, (test, _, _) in CONTROLS.items():
+            if test is None:
+                continue
+            text = run("pure-control-" + mutant,
+                       ["odin", "test", PKG, "-vet", "-o:none", f"-define:KNOWLEDGE_MUTANT={mutant}",
+                        "-define:ODIN_TEST_THREADS=1", f"-out:{work}/pure-{mutant}"], expect_fail=True)
+            require(test in text, f"control {mutant} did not fail {test}")
 
     # Typed consumer on real private directories, debug and speed builds.
     def consumer(mode, extra, name, defines=()):
@@ -185,12 +189,13 @@ def main():
         out = run("consumer-run-" + mode, [binary, private])
         require("knowledge consumer ok" in out, "consumer did not finish")
     # Store-level seeded defects must be caught by the consumer as well.
-    for mutant, (_, by_consumer, _) in CONTROLS.items():
-        if not by_consumer:
-            continue
-        binary, private = consumer("none", ["-debug"], "consumer-" + mutant,
-                                   (f"-define:KNOWLEDGE_MUTANT={mutant}",))
-        run("consumer-control-" + mutant, [binary, private], expect_fail=True)
+    if faults:
+        for mutant, (_, by_consumer, _) in CONTROLS.items():
+            if not by_consumer:
+                continue
+            binary, private = consumer("none", ["-debug"], "consumer-" + mutant,
+                                       (f"-define:KNOWLEDGE_MUTANT={mutant}",))
+            run("consumer-control-" + mutant, [binary, private], expect_fail=True)
 
     # Wrong identifiers do not compile; the typed companion does.
     cases = {"revision_as_note": ("Revision", "Note_ID"), "cursor_as_version": ("Cursor", "Version"),
@@ -220,20 +225,21 @@ def main():
     clean = work / "replay-clean"
     run("replay-build-clean", ["odin", "build", PKG / "replay", "-vet", check_modes.tool(), f"-out:{clean}"])
     run("replay-clean", [clean, *traces], env={"RAVEN_RUN_DIR": str(work)})
-    for mutant, (_, _, field) in CONTROLS.items():
-        binary = work / ("replay-" + mutant)
-        run("replay-build-" + mutant, ["odin", "build", PKG / "replay", "-vet", check_modes.tool(),
-                                         f"-define:KNOWLEDGE_MUTANT={mutant}", f"-out:{binary}"])
-        failing = witness(binary, traces, field, evidence, mutant, {"RAVEN_RUN_DIR": str(work)})
-        require(failing is not None, f"control {mutant} never failed the {field} comparison")
-        minimized = evidence / f"minimized-{mutant}.itf.json"
-        run("shrink-" + mutant, [ROOT / ".raven" / "raven", "quint", "shrink", failing, minimized, "--runner", binary],
-            env={"RAVEN_RUNNER_BIN": str(binary), "RAVEN_RUN_DIR": str(work)})
-        # The minimized trace still fails the mutant and passes the clean build.
-        run("minimized-" + mutant + "-fails", [binary, minimized], expect_fail=True, env={"RAVEN_RUN_DIR": str(work)})
-        run("minimized-" + mutant + "-clean", [clean, minimized], env={"RAVEN_RUN_DIR": str(work)})
-        summary.setdefault("controls", {})[mutant] = {"trace": failing.name, "seed_or_witness": failing.stem,
-                                                       "minimized": str(minimized.relative_to(ROOT))}
+    if faults:
+        for mutant, (_, _, field) in CONTROLS.items():
+            binary = work / ("replay-" + mutant)
+            run("replay-build-" + mutant, ["odin", "build", PKG / "replay", "-vet", check_modes.tool(),
+                                             f"-define:KNOWLEDGE_MUTANT={mutant}", f"-out:{binary}"])
+            failing = witness(binary, traces, field, evidence, mutant, {"RAVEN_RUN_DIR": str(work)})
+            require(failing is not None, f"control {mutant} never failed the {field} comparison")
+            minimized = evidence / f"minimized-{mutant}.itf.json"
+            run("shrink-" + mutant, [ROOT / ".raven" / "raven", "quint", "shrink", failing, minimized, "--runner", binary],
+                env={"RAVEN_RUNNER_BIN": str(binary), "RAVEN_RUN_DIR": str(work)})
+            # The minimized trace still fails the mutant and passes the clean build.
+            run("minimized-" + mutant + "-fails", [binary, minimized], expect_fail=True, env={"RAVEN_RUN_DIR": str(work)})
+            run("minimized-" + mutant + "-clean", [clean, minimized], env={"RAVEN_RUN_DIR": str(work)})
+            summary.setdefault("controls", {})[mutant] = {"trace": failing.name, "seed_or_witness": failing.stem,
+                                                           "minimized": str(minimized.relative_to(ROOT))}
     # Restored production passes again after all controls.
     run("replay-clean-final", [clean, *traces], env={"RAVEN_RUN_DIR": str(work)})
     summary["coverage"] = {"witnesses": len(traces) - SEEDS, "seeds": SEEDS, "steps_per_seed": STEPS}

@@ -16,6 +16,7 @@ import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 TESTS = "tests/web_auth_device"
@@ -42,6 +43,9 @@ HAKO = "../../../vendor/hako/lib/libhako_sqlite.a"
 
 
 def main():
+    faults = fault_controls.wanted("verify:web-auth-device", [
+        (name, ROOT / PACKAGE / "webdevice.odin", old) for name, (old, *_) in MUTANTS.items()
+    ])
     if not os.environ.get("RAVEN_RUN_DIR"):
         sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
     os.chdir(ROOT)
@@ -139,7 +143,7 @@ def main():
     run("replay-build", ["odin", "build", f"{TESTS}/replay", *check_modes.plain(), "-vet", f"-out:{replay}"])
     run("replay", [replay, *witnesses])
 
-    for name, (old, new, witness, row) in MUTANTS.items():
+    for name, (old, new, witness, row) in MUTANTS.items() if faults else ():
         tree = work / f"mutant-{name}"
         (tree / PACKAGE).mkdir(parents=True)
         (tree / TESTS / "replay").mkdir(parents=True)

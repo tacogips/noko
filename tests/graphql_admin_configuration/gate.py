@@ -17,6 +17,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 import native_tests  # noqa: E402
 import native_tests_check  # noqa: E402
@@ -181,23 +182,8 @@ def build_replay(label, *defines):
     return exe if built else None
 
 
-exe = build_replay("replay")
-if exe:
-    named = [traces / f"{n}_run.itf.json" for n in NAMED]
-    require(all(p.is_file() for p in named), "a named trace is missing")
-    run("replay-named", [exe, *named])
-    if simulated:
-        run("replay-simulated", [exe, *sorted(simulated.glob("*.itf.json"))])
-for mutant, trace in (("revision", "revision_fence"), ("profile", "profile_fence"), ("binding", "binding"),
-                      ("presence", "presence"), ("preserve", "preservation"), ("increment", "six_effects")):
-    broken = build_replay(f"replay-{mutant}", f"-define:CA_MUTANT={mutant}")
-    if broken:
-        run(f"replay-{mutant}-diverges", [broken, traces / f"{trace}_run.itf.json"], expect=(1,),
-            needles=("STATE_MISMATCH",))
-if exe:
-    run("replay-restored", [exe, *[traces / f"{n}_run.itf.json" for n in NAMED]])
-
-model = SPEC.read_text()
+REPLAY_MUTANTS = (("revision", "revision_fence"), ("profile", "profile_fence"), ("binding", "binding"),
+                      ("presence", "presence"), ("preserve", "preservation"), ("increment", "six_effects"))
 MUTANTS = {
     "revision": ("expected <= 0 or expected != stored", "false"),
     "profile": ('val fenced = kind == "http" or profile', 'val fenced = true or kind == "http" or profile'),
@@ -209,7 +195,29 @@ MUTANTS = {
     "increment": ("revision' = if (published) revision + 1 else revision",
                   "revision' = if (published) revision + 2 else revision"),
 }
-for name, (old, new) in MUTANTS.items():
+
+faults = fault_controls.wanted("verify:configuration-admin", [
+    *fault_controls.defines("CA_MUTANT", (name for name, _ in REPLAY_MUTANTS), "odin/configadmin/replay"),
+    *((f"model {name}", SPEC, old) for name, (old, _) in MUTANTS.items()),
+])
+
+exe = build_replay("replay")
+if exe:
+    named = [traces / f"{n}_run.itf.json" for n in NAMED]
+    require(all(p.is_file() for p in named), "a named trace is missing")
+    run("replay-named", [exe, *named])
+    if simulated:
+        run("replay-simulated", [exe, *sorted(simulated.glob("*.itf.json"))])
+for mutant, trace in REPLAY_MUTANTS if faults else ():
+    broken = build_replay(f"replay-{mutant}", f"-define:CA_MUTANT={mutant}")
+    if broken:
+        run(f"replay-{mutant}-diverges", [broken, traces / f"{trace}_run.itf.json"], expect=(1,),
+            needles=("STATE_MISMATCH",))
+if faults and exe:
+    run("replay-restored", [exe, *[traces / f"{n}_run.itf.json" for n in NAMED]])
+
+model = SPEC.read_text()
+for name, (old, new) in MUTANTS.items() if faults else ():
     if not require(model.count(old) == 1, f"the {name} guard is not unique in the model"):
         continue
     where = RUN / f"model-{name}"
@@ -217,7 +225,8 @@ for name, (old, new) in MUTANTS.items():
     (where / "configadmin.qnt").write_text(model.replace(old, new))
     run(f"model-{name}-fails", ["quint", "test", where / "configadmin.qnt", "--match", "_run$", "--backend", "rust",
                                 "--seed=12345"], expect=(1,))
-run("model-restored", ["quint", "test", SPEC, "--match", "_run$", "--backend", "rust", "--seed=12345"])
+if faults:
+    run("model-restored", ["quint", "test", SPEC, "--match", "_run$", "--backend", "rust", "--seed=12345"])
 
 # 5. The real CLI in both modes.
 binaries = []

@@ -9,8 +9,12 @@ from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import traceback
+
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import fault_controls  # noqa: E402
 
 # Builds at once.
 WORKERS = 2
@@ -36,16 +40,21 @@ def build_driver(directory, name, source, root, limit):
     return out
 
 
-def controls(argv, mutants, build, run_cases):
-    """argv is `<dir> [<clean driver>]`; build(directory, name) makes one driver,
-    name "" being the clean one, and run_cases(driver, directory) returns the
-    failed cases by name."""
+def validate_arguments(argv):
     require(len(argv) in (1, 2), "usage: mutants.py <dir> [<clean driver>]")
     directory = Path(argv[0]).resolve()
     supplied = None
     if len(argv) == 2:
         supplied = Path(argv[1]).resolve()
         require(supplied.is_file() and os.access(supplied, os.X_OK), f"no driver at {supplied}")
+    return directory, supplied
+
+
+def controls(argv, mutants, build, run_cases):
+    """argv is `<dir> [<clean driver>]`; build(directory, name) makes one driver,
+    name "" being the clean one, and run_cases(driver, directory) returns the
+    failed cases by name."""
+    directory, supplied = validate_arguments(argv)
     directory.mkdir(parents=True, mode=0o700)
     names = list(mutants) if supplied else ["", *mutants]
     with ThreadPoolExecutor(WORKERS) as pool:
@@ -68,6 +77,7 @@ def controls(argv, mutants, build, run_cases):
     require(not failed, f"clean run failed: {failed}")
 
 
+@fault_controls.rehearsal
 def self_test():
     """Records the builds and the case runs of controls, with no compiler and no
     driver. The directory is left for the operator to clean up."""

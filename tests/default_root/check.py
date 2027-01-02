@@ -16,6 +16,7 @@ import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin/approot"
@@ -64,6 +65,8 @@ def source_rules():
 
 
 def main():
+    faults = fault_controls.wanted("verify:default-root", fault_controls.defines(
+        "APPROOT_MUTANT", MUTANTS, "odin/approot"))
     os.chdir(ROOT)
     scratch = os.environ.get("RAVEN_RUN_DIR")
     if not scratch:
@@ -129,13 +132,14 @@ def main():
     for name, binary in check_modes.select((("debug", debug), ("speed", speed))):
         require("default root CLI checks ok (17 cases)" in cli(name, binary), "CLI checks did not finish")
 
-    for mutant, case in MUTANTS.items():
-        binary = work / ("noko-" + mutant)
-        # A build failure raises here and never counts as a rejection.
-        run("build-" + mutant, ["odin", "build", "odin/cmd/noko", "-debug", f"-define:APPROOT_MUTANT={mutant}",
-                                f"-out:{binary}"])
-        out = cli(mutant, binary, expect_fail=True)
-        require(f"FAIL case {case}:" in out, f"mutant {mutant} was not rejected by case {case}\n{out[-2000:]}")
+    if faults:
+        for mutant, case in MUTANTS.items():
+            binary = work / ("noko-" + mutant)
+            # A build failure raises here and never counts as a rejection.
+            run("build-" + mutant, ["odin", "build", "odin/cmd/noko", "-debug", f"-define:APPROOT_MUTANT={mutant}",
+                                    f"-out:{binary}"])
+            out = cli(mutant, binary, expect_fail=True)
+            require(f"FAIL case {case}:" in out, f"mutant {mutant} was not rejected by case {case}\n{out[-2000:]}")
 
     print("default root check passed", evidence.relative_to(ROOT))
 

@@ -13,6 +13,7 @@ from check import (ACTION, DENIED, EXECUTABLE, PLUGIN, PROGRAM, TIER, Fixture, j
                    plugin_steps)  # noqa: E402
 sys.path.insert(0, str(ROOT / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ID = 4242
 
@@ -168,8 +169,36 @@ def run_control(binary, driver, scratch, name, mutant):
             assert not f.runs() and not f.pids() and f.no_scratch()
 
 
+DRIVER_MUTANTS = (
+    ("deny", "odin/noderun/plugin.odin", "if bin == executable {return .Plugin_Denied}",
+     "if false && bin == executable {return .Plugin_Denied}"),
+    ("allow", "odin/noderun/plugin.odin", "if !allowed {return .Plugin_Denied}",
+     "if false && !allowed {return .Plugin_Denied}"),
+    ("tier", "odin/noderun/plugin.odin", "if .Max_Tier in req.present &&",
+     "if false && .Max_Tier in req.present &&"),
+    ("milliseconds", "odin/noderun/plugin.odin", "limit = min(base, in_.timeout_ms)",
+     "limit = min(base, ((in_.timeout_ms - 1) / 1000 + 1) * 1000)"),
+    ("trust", "odin/runhost/standalone_plugin_darwin.odin", " && fresh.trust == target.target.trust", ""),
+)
+
+BINDING_MUTANTS = (
+    ("worker-grant", "ok && seal == binding && seal == expected", "ok && seal == expected",
+     b"different standalone worker binding accepted"),
+    ("receipt-seal", "decoded && seen == expected && !ambiguous", "decoded && !ambiguous",
+     b"stale standalone plugin seal accepted"),
+)
+
+
+CLEAN_CASES = ("deny", "allow", "tier", "milliseconds", "trust")
+BINDING_SOURCE = "odin/runhost/standalone_plugin_darwin.odin"
+
+
 def verify_controls(binary, scratch):
-    """Each build changes one unique expression and must exhibit its specific effect."""
+    """Run the driver and binding tests against the staged checkout."""
+    faults = fault_controls.wanted("verify:single-node-execution", [
+        *((name, file, old) for name, file, old, _ in DRIVER_MUTANTS),
+        *((name, BINDING_SOURCE, old) for name, old, _, _ in BINDING_MUTANTS),
+    ])
     from importlib.util import module_from_spec, spec_from_file_location
 
     spec = spec_from_file_location("command_mutations", ROOT / "tests/command_steps/mutations.py")
@@ -177,21 +206,11 @@ def verify_controls(binary, scratch):
     spec.loader.exec_module(commands)
     tree = commands.stage(scratch, "source")
     shutil.copytree(HERE / "driver", tree / "tests/node_policy/driver")
-    controls = (
-        ("deny", "odin/noderun/plugin.odin", "if bin == executable {return .Plugin_Denied}",
-         "if false && bin == executable {return .Plugin_Denied}"),
-        ("allow", "odin/noderun/plugin.odin", "if !allowed {return .Plugin_Denied}",
-         "if false && !allowed {return .Plugin_Denied}"),
-        ("tier", "odin/noderun/plugin.odin", "if .Max_Tier in req.present &&",
-         "if false && .Max_Tier in req.present &&"),
-        ("milliseconds", "odin/noderun/plugin.odin", "limit = min(base, in_.timeout_ms)",
-         "limit = min(base, ((in_.timeout_ms - 1) / 1000 + 1) * 1000)"),
-        ("trust", "odin/runhost/standalone_plugin_darwin.odin", " && fresh.trust == target.target.trust", ""),
-    )
     clean = scratch / "control"
     build_driver(tree, clean, scratch / "control.log")
-    for name, path, original, changed in controls:
+    for name in CLEAN_CASES:
         run_control(binary, clean, scratch / "clean", name, False)
+    for name, path, original, changed in DRIVER_MUTANTS if faults else ():
         source = tree / path
         text = source.read_text()
         assert text.count(original) == 1, (name, path)
@@ -206,17 +225,13 @@ def verify_controls(binary, scratch):
 
     binding_path = tree / "odin/runhost/standalone_plugin_darwin.odin"
     run_policy_unit(tree, scratch, "clean-binding")
-    binding_controls(binding_path, tree, scratch)
+    if faults:
+        binding_controls(binding_path, tree, scratch)
 
 
 def binding_controls(path, tree, scratch):
     source = path.read_text()
-    for name, needle, replacement, diagnostic in (
-        ("worker-grant", "ok && seal == binding && seal == expected", "ok && seal == expected",
-         b"different standalone worker binding accepted"),
-        ("receipt-seal", "decoded && seen == expected && !ambiguous", "decoded && !ambiguous",
-         b"stale standalone plugin seal accepted"),
-    ):
+    for name, needle, replacement, diagnostic in BINDING_MUTANTS:
         assert source.count(needle) == 1, (name, path)
         path.write_text(source.replace(needle, replacement))
         try:

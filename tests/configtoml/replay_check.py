@@ -16,7 +16,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 MODEL = ROOT / "odin" / "configtoml" / "configtoml.qnt"
 PASSING = {"create_run", "absent_set_run", "absent_clear_run", "absent_force_run",
            "corrupt_run", "loose_run", "link_run"}
-MUTANTS = {"link_mutant_counterexample_run": "target", "loose_mutant_counterexample_run": "code"}
+REFUSAL_WITNESSES = {"link_mutant_counterexample_run": "target", "loose_mutant_counterexample_run": "code"}
 OPERATIONS = {"start", "path", "validate", "show", "init_no_force", "init_force", "set_valid",
               "set_clear_optional", "set_clear_required", "set_invalid", "ext_corrupt",
               "ext_chmod_loose", "ext_symlink", "ext_remove"}
@@ -39,7 +39,7 @@ def main():
         print(proc.stdout + proc.stderr)
         sys.exit("quint test failed")
     traces = {p.name[: -len(".itf.json")]: p for p in sorted(out.glob("*_run.itf.json"))}
-    expected = PASSING | set(MUTANTS)
+    expected = PASSING | set(REFUSAL_WITNESSES)
     if set(traces) != expected:
         sys.exit(f"directed traces differ {sorted(set(traces) ^ expected)}")
 
@@ -65,7 +65,7 @@ def main():
         res = run([replay, traces[name]], cwd=work)
         report(res.returncode == 0 and "leaks=0 bad_frees=0" in res.stdout, f"replay {name}", res)
 
-    controls = [(name, load(name), field) for name, field in sorted(MUTANTS.items())]
+    controls = [(name, load(name), field) for name, field in sorted(REFUSAL_WITNESSES.items())]
     doc = load("create_run")
     doc["states"][-1]["s"]["git"] = {"#bigint": "1"}
     controls.append(("tampered-git", doc, "git"))

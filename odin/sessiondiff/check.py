@@ -21,6 +21,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -30,6 +31,9 @@ RUN.mkdir()
 ATTR = "-custom-attribute:raven_checked,raven_wrap"
 DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
 FAILURES = []
+MUTANTS = ["drop_pins", "mixed_heads", "chains_only", "ignore_result", "reverse_sides"]
+faults = fault_controls.wanted("verify:session-diff", fault_controls.defines(
+    "SD_MUTANT", MUTANTS, 'odin/sessiondiff/replay'))
 COUNTER = [0]
 
 
@@ -102,7 +106,6 @@ NAMED = ["clean", "contention", "writer_blocked", "changed_result", "incompatibl
          "mixed_generations", "late_edit", "replacement", "corrupt_side", "self",
          "post_fence_corrupt", "post_fence_replace", "pre_fence_damage"]
 REGRESSIONS = sorted((PKG / "tests").glob("*.itf.json"))
-MUTANTS = ["drop_pins", "mixed_heads", "chains_only", "ignore_result", "reverse_sides"]
 VET = ["-vet", "-vet-packages:main,sessiondiff", ATTR]
 exe = RUN / "replay"
 built, _ = run("replay-build", ["odin", "build", "odin/sessiondiff/replay", *check_modes.plain(), *VET, f"-out:{exe}"])
@@ -112,7 +115,7 @@ if built:
         run("replay-named", [exe, *named])
         if require(len(REGRESSIONS) >= 1, "the checked-in regression trace is missing"):
             run("replay-regressions", [exe, *REGRESSIONS])
-        for m in MUTANTS:
+        for m in MUTANTS if faults else ():
             mexe = RUN / f"replay-{m}"
             mb, _ = run(f"mutant-build-{m}", ["odin", "build", "odin/sessiondiff/replay", *check_modes.plain(), *VET,
                                               f"-define:SD_MUTANT={m}", f"-out:{mexe}"])

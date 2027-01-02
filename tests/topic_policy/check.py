@@ -15,6 +15,7 @@ import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 TESTS = ROOT / "tests/topic_policy"
@@ -35,6 +36,8 @@ HOST_TESTS = ["main.topic_paths_resolve_against_the_invocation_directory",
 
 
 def main():
+    faults = fault_controls.wanted("verify:topic-repository-policy", fault_controls.defines(
+        "TOPICS_MUTANT", (MUTANT,), "odin/topics"))
     os.chdir(ROOT)
     scratch_root = os.environ.get("RAVEN_RUN_DIR")
     if not scratch_root:
@@ -91,9 +94,10 @@ def main():
         text = run(f"host-{mode}", ["odin", "test", "odin/cmd/noko", "-vet", "-vet-packages:main", f"-o:{mode}", *strict,
                                     "-define:ODIN_TEST_NAMES=" + ",".join(HOST_TESTS), f"-out:{work}/host-{mode}"])
         require(f"{len(HOST_TESTS)} test" in text, "a host test did not run")
-    text = run("unit-control", ["odin", "test", "odin/topics", "-vet", "-o:none", f"-define:TOPICS_MUTANT={MUTANT}",
-                                "-define:ODIN_TEST_THREADS=1", f"-out:{work}/unit-control"], expect_fail=True)
-    require(MUTANT_TEST in text, f"control did not fail {MUTANT_TEST}")
+    if faults:
+        text = run("unit-control", ["odin", "test", "odin/topics", "-vet", "-o:none", f"-define:TOPICS_MUTANT={MUTANT}",
+                                    "-define:ODIN_TEST_THREADS=1", f"-out:{work}/unit-control"], expect_fail=True)
+        require(MUTANT_TEST in text, f"control did not fail {MUTANT_TEST}")
 
     model = TESTS / "model.qnt"
     run("quint-check", [raven, "quint", "check", model])
@@ -114,18 +118,19 @@ def main():
     clean, mutated = work / "replay-clean", work / "replay-mutant"
     run("replay-build-clean", ["odin", "build", TESTS / "replay", "-vet", check_modes.tool(), f"-out:{clean}"])
     run("replay-clean", [clean, *traces], env=env)
-    run("replay-build-mutant", ["odin", "build", TESTS / "replay", "-vet", check_modes.tool(),
-                                f"-define:TOPICS_MUTANT={MUTANT}", f"-out:{mutated}"])
-    failing = next((t for t in traces if t.name.startswith("retention_run")), None)
-    require(failing is not None, "no retention trace")
-    log = run("replay-mutant", [mutated, failing], env=env, expect_fail=True)
-    require(MUTANT_FIELD in log, "the mutant failed for another reason")
-    minimized = evidence / "minimized.itf.json"
-    run("shrink", [ROOT / ".raven" / "raven", "quint", "shrink", failing, minimized, "--runner", mutated],
-        env={"RAVEN_RUNNER_BIN": str(mutated), **env})
-    run("minimized-fails", [mutated, minimized], env=env, expect_fail=True)
-    run("minimized-clean", [clean, minimized], env=env)
-    run("replay-clean-final", [clean, *traces], env=env)
+    if faults:
+        run("replay-build-mutant", ["odin", "build", TESTS / "replay", "-vet", check_modes.tool(),
+                                    f"-define:TOPICS_MUTANT={MUTANT}", f"-out:{mutated}"])
+        failing = next((t for t in traces if t.name.startswith("retention_run")), None)
+        require(failing is not None, "no retention trace")
+        log = run("replay-mutant", [mutated, failing], env=env, expect_fail=True)
+        require(MUTANT_FIELD in log, "the mutant failed for another reason")
+        minimized = evidence / "minimized.itf.json"
+        run("shrink", [ROOT / ".raven" / "raven", "quint", "shrink", failing, minimized, "--runner", mutated],
+            env={"RAVEN_RUNNER_BIN": str(mutated), **env})
+        run("minimized-fails", [mutated, minimized], env=env, expect_fail=True)
+        run("minimized-clean", [clean, minimized], env=env)
+        run("replay-clean-final", [clean, *traces], env=env)
 
     for mode, extra in check_modes.select((("none", ["-debug"]), ("speed", []))):
         binary, driver = work / f"noko-{mode}", work / f"driver-{mode}"

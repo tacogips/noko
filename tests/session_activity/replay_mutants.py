@@ -13,6 +13,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import fault_controls  # noqa: E402
+
 work = Path(sys.argv[1])
 
 # mutant, trace, field the mismatch must name
@@ -25,6 +28,9 @@ MUTANTS = [
     ("stale", "staleHealthTest", "result"),
     ("grant", "foreignGrantTest", "admitted"),
 ]
+faults = fault_controls.wanted("verify:session-activity", fault_controls.defines(
+    "ACTIVITY_MUTANT", (row[0] for row in MUTANTS), "odin/sessionview/activityreplay"))
+
 CLEAN = [
     "arrivalOrderTest", "activeBoundaryTest", "quietBoundaryTest", "stalledTest", "futureEventTest", "zeroEventTest",
     "rejectedEventTest", "missingClockTest", "uncommittedTest", "reopenDropsPendingTest", "staleProgressTest",
@@ -46,7 +52,7 @@ for name in CLEAN:
         sys.exit(f"The clean replay must accept {trace.name} (exit {code})\n{output}")
 print(f"Clean replay accepted {len(CLEAN)} traces")
 
-for mutant, name, field in MUTANTS:
+for mutant, name, field in MUTANTS if faults else ():
     code, output = replay(f"activity-replay-{mutant}", work / f"{name}.itf.json")
     if code != 1 or "STATE_MISMATCH" not in output or field not in output:
         sys.exit(f"The {mutant} mutant must be rejected on {field} (exit {code})\n{output}")

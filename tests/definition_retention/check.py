@@ -15,6 +15,7 @@ from contextlib import ExitStack
 import sys
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location(
     "definition_edit_gate", Path(__file__).resolve().parents[1] / "definition_edits" / "check.py")
@@ -83,6 +84,8 @@ def check_units():
 
 
 def model():
+    faults = fault_controls.wanted("verify:definition-edits", fault_controls.defines(
+        "DEFINITION_RETENTION_MUTANT", ("unprotected_cursor",), "odin/definitionretention"))
     spec = "tests/definition_retention/Retention.qnt"
     witnesses = ["pinned_history", "redo_removal", "exact_retry", "failure", "late_batch"]
     traces = RUN / "retention-traces"
@@ -98,11 +101,12 @@ def model():
     replay = RUN / "retention-replay"
     run("retention-replay-build", ["odin", "build", "tests/definition_retention/replay", *check_modes.plain(), "-vet", f"-out:{replay}"])
     run("retention-replay", [replay, *named])
-    mutant = RUN / "retention-mutant"
-    run("retention-mutant-build", ["odin", "build", "tests/definition_retention/replay", *check_modes.plain(),
-                                   "-define:DEFINITION_RETENTION_MUTANT=unprotected_cursor", f"-out:{mutant}"])
-    out = run("retention-mutant", [mutant, traces / "redo_removal_run.itf.json"], expect=(1,))
-    require("step=4 field=removed" in out, "the cursor mutant did not diverge at step 4 on the removal")
+    if faults:
+        mutant = RUN / "retention-mutant"
+        run("retention-mutant-build", ["odin", "build", "tests/definition_retention/replay", *check_modes.plain(),
+                                       "-define:DEFINITION_RETENTION_MUTANT=unprotected_cursor", f"-out:{mutant}"])
+        out = run("retention-mutant", [mutant, traces / "redo_removal_run.itf.json"], expect=(1,))
+        require("step=4 field=removed" in out, "the cursor mutant did not diverge at step 4 on the removal")
 
 
 # -- processes --------------------------------------------------------------

@@ -17,6 +17,7 @@ import sys
 import time
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin" / "rerunevidence"
@@ -28,13 +29,6 @@ NAMED = ["join", "worker", "stale", "shadow", "missing", "bad_id", "denied", "gr
          "stale_parent", "uncertain_dispatch", "cancel", "duplicate_issue", "crash_between", "reopen_stable",
          "prefix_stale_and_cut", "prefix_preserved_reopened", "prefix_fresh_limited"]
 # Mutant name, the named trace that must expose it and the field it must diverge at.
-MUTANTS = [
-    ("stale_fallback", "stale", "admit"),
-    ("reversed_slots", "join", "org0"),
-    ("reused_delivery", "join", "key1"),
-    ("charged_import", "join", "executed"),
-    ("duplicate_issue", "duplicate_issue", "accepted"),
-]
 TAMPER_FIELD = "org1"
 
 
@@ -77,7 +71,17 @@ def make_gate(root, name):
     return scratch, run, require, failures
 
 
+MUTANTS = [
+    ("stale_fallback", "stale", "admit"),
+    ("reversed_slots", "join", "org0"),
+    ("reused_delivery", "join", "key1"),
+    ("charged_import", "join", "executed"),
+    ("duplicate_issue", "duplicate_issue", "accepted"),
+]
+
 def stages(root, scratch, run, require):
+    faults = fault_controls.wanted("verify:rerun-evidence", fault_controls.defines(
+        "RE_MUTANT", (name for name, *_ in MUTANTS), 'odin/rerunevidence/replay'))
     """Run every model stage. Failures are recorded through run and require."""
     sys.path.insert(0, str(root / "scripts"))
     from noko_simulation import simulation_dir
@@ -118,7 +122,7 @@ def stages(root, scratch, run, require):
         run("replay-simulated", [exe, *files])
 
     # 3. Targeted mutants. Each must be rejected at its intended field only for its own trace.
-    for name, trace, field in MUTANTS:
+    for name, trace, field in MUTANTS if faults else ():
         mexe = scratch / f"replay-{name}"
         built_m, _ = run(f"mutant-build-{name}", ["odin", "build", "odin/rerunevidence/replay", *check_modes.plain(), *VET,
                                                  f"-define:RE_MUTANT={name}", f"-out:{mexe}"])
@@ -142,7 +146,8 @@ def stages(root, scratch, run, require):
                     f"tampered trace was rejected but not at field {TAMPER_FIELD}")
 
     # 5. Restored baseline. The unmutated runner still passes after every control.
-    run("replay-restored", [exe, *named.values()])
+    if faults:
+        run("replay-restored", [exe, *named.values()])
 
 
 def main():

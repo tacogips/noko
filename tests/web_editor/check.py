@@ -19,6 +19,7 @@ sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 sys.path.append(str(Path(__file__).resolve().parent))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 from judgments import Verdicts, declared_tests, launch_controls, one_summary  # noqa: E402
 from workflow_process import ScriptedTests, test_build, test_launches, test_run  # noqa: E402
 
@@ -173,7 +174,7 @@ def fits_rows(proof):
     return [",".join(row) for row in re.findall(r"^#guard fits (\d+) (\d+) (\d+) == (true|false)$", proof, re.M)]
 
 
-def receipt_evidence(run, work, proof):
+def receipt_evidence(run, work, proof, faults):
     traces = work / "receipt-traces"
     traces.mkdir()
     run("receipt-quint-check", [".raven/raven", "quint", "check", RECEIPT_MODEL])
@@ -204,6 +205,8 @@ def receipt_evidence(run, work, proof):
     run("receipt-replay-build", ["odin", "build", RECEIPT_REPLAY, *check_modes.plain(), "-vet", f"-out:{replay}"])
     run("receipt-replay", [replay, *sizes], record=f"receipt replay {len(sizes)} traces {sum(sizes.values())} rows")
     run("receipt-vectors", [replay, "vectors", *vectors], record=f"receipt vectors {len(vectors)}")
+    if not faults:
+        return
     tree = work / "mutant-receipt-inode"
     package = tree / "odin/webeditor"
     package.mkdir(parents=True)
@@ -501,6 +504,10 @@ def check_judgments():
 
 
 def main():
+    faults = fault_controls.wanted("verify:web-editor", [
+        ("receipt inode", "odin/webeditor/receipts.odin", "r.device != device || r.inode != inode"),
+        *((name, ROOT / "odin/webeditor" / source, old) for name, (source, old, *_) in MUTANTS.items()),
+    ])
     check_judgments()
     if not os.environ.get("RAVEN_RUN_DIR"):
         sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -623,7 +630,7 @@ def main():
         if completed(0, text, f"{noun} {count}"):
             sys.exit(f"the full verdict accepts an omitted comparison: {label}")
 
-    for name, (source, old, new, witness, divergence) in MUTANTS.items():
+    for name, (source, old, new, witness, divergence) in MUTANTS.items() if faults else ():
         tree = work / f"mutant-{name}"
         package = tree / "odin/webeditor"
         package.mkdir(parents=True)
@@ -642,7 +649,7 @@ def main():
         trace = traces / f"{witness}_run.itf.json"
         run(f"mutant-{name}", [exe, trace], divergence=mismatch_line(trace, *divergence))
 
-    receipt_evidence(run, work, proof)
+    receipt_evidence(run, work, proof, faults)
 
     binaries = []
     for mode, option in MODES.items():

@@ -19,6 +19,10 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
+
+faults = fault_controls.wanted("verify:graphql-session-manager-cli", fault_controls.defines(
+        "GRAPHMANAGERCLI_MUTANT", ("stale_fence",), "odin/graphmanagercli/replay"))
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -127,11 +131,12 @@ if built:
         files = sorted(simulated.glob("*.itf.json"))
         require(len(files) == 100, f"expected 100 simulated traces, found {len(files)}")
         run("replay-simulated", [exe, *files])
-    mutant = RUN / "replay-mutant"
-    mutant_built, _ = run("mutant-build", [*build, "-define:GRAPHMANAGERCLI_MUTANT=stale_fence", f"-out:{mutant}"])
-    if mutant_built:
-        _, out = run("mutant-diverges", [mutant, traces / "staleFence_run.itf.json"], expect=(1,))
-        require("STATE_MISMATCH" in out and "field outcome" in out, "the stale-fence mutant did not diverge")
+    if faults:
+        mutant = RUN / "replay-mutant"
+        mutant_built, _ = run("mutant-build", [*build, "-define:GRAPHMANAGERCLI_MUTANT=stale_fence", f"-out:{mutant}"])
+        if mutant_built:
+            _, out = run("mutant-diverges", [mutant, traces / "staleFence_run.itf.json"], expect=(1,))
+            require("STATE_MISMATCH" in out and "field outcome" in out, "the stale-fence mutant did not diverge")
 
 seed = RUN / "research-seed"
 seed_built, _ = run("research-seed", ["odin", "build", "tests/research/seed", *check_modes.plain(), "-vet",

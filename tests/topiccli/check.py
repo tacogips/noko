@@ -19,6 +19,7 @@ import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin/topiccli"
@@ -48,7 +49,16 @@ SHARED_FORBID = ["odin/adapter", "vendor/miko", "odin/cmd", "odin/aicli", "odin/
                  "odin/knowledgecli", "vendor/raven"]
 
 
+PERMISSION_MUTANTS = (("permission_scope", "scope_regression_run", "code"),
+                      ("permission_repeat", "projection_regression_run", "latest"))
+
+
 def main():
+    faults = fault_controls.wanted("verify:topic-control", [
+        *fault_controls.defines("TOPICCLI_MUTANT", (name for name in CONTROLS if name not in CONTROL_DEFINES), PKG),
+        *fault_controls.defines("TOPICS_MUTANT", [*CONTROL_DEFINES, *(row[0] for row in PERMISSION_MUTANTS)],
+                                "odin/topics"),
+    ])
     os.chdir(ROOT)
     scratch_root = os.environ.get("RAVEN_RUN_DIR")
     if not scratch_root:
@@ -144,7 +154,7 @@ def main():
                              "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1",
                              f"-out:{work}/unit-{mode}"])
     # Seeded defects make exactly the intended unit tests fail.
-    for mutant, (tests, _) in CONTROLS.items():
+    for mutant, (tests, _) in CONTROLS.items() if faults else ():
         if not tests:
             continue
         text = run("unit-control-" + mutant, ["odin", "test", PKG, "-vet", "-o:none", f"-define:TOPICCLI_MUTANT={mutant}",
@@ -182,7 +192,7 @@ def main():
     clean = work / "replay-clean"
     run("replay-build-clean", ["odin", "build", PKG / "replay", "-vet", check_modes.tool(), f"-out:{clean}"])
     run("replay-clean", [clean, *traces], env=env)
-    for mutant, (_, field) in CONTROLS.items():
+    for mutant, (_, field) in CONTROLS.items() if faults else ():
         binary = work / ("replay-" + mutant)
         run("replay-build-" + mutant, ["odin", "build", PKG / "replay", "-vet", check_modes.tool(),
                                          f"-define:{CONTROL_DEFINES.get(mutant, 'TOPICCLI_MUTANT')}={mutant}", f"-out:{binary}"])
@@ -226,8 +236,7 @@ def main():
     run("permission-build-clean", ["odin", "build", permission_replay, "-vet",
                                      check_modes.tool(), f"-out:{permission_clean}"])
     run("permission-clean", [permission_clean, *permission_traces])
-    for mutant, witness, field in (("permission_scope", "scope_regression_run", "code"),
-                                   ("permission_repeat", "projection_regression_run", "latest")):
+    for mutant, witness, field in PERMISSION_MUTANTS if faults else ():
         mutant_binary = work / mutant
         run(f"build-{mutant}", ["odin", "build", permission_replay, "-vet", check_modes.tool(),
                                 f"-define:TOPICS_MUTANT={mutant}", f"-out:{mutant_binary}"])
@@ -243,7 +252,11 @@ def main():
         text = run(f"regression-{mutant}-fails", [mutant_binary, regression], expect_fail=True)
         require(field in text, f"checked-in trace for {mutant} failed for the wrong reason")
         permission_traces.append(regression)
-    run("permission-clean-final", [permission_clean, *permission_traces])
+    if faults:
+        run("permission-clean-final", [permission_clean, *permission_traces])
+    else:
+        run("permission-regressions", [permission_clean, permission_replay / "permission_scope.itf.json",
+                                       permission_replay / "permission_repeat.itf.json"])
 
     # Real CLI children against debug and speed builds of the composed executable.
     packages = "main,aicli,pdfcli,flowgraph,flowapi,flowrun,operator,knowledgecli,memorycli,topiccli"

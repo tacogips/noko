@@ -27,6 +27,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -38,6 +39,7 @@ SEED = "12345"
 DECIDE_TESTS = 3
 CALLSTEP_TESTS = 12
 RUNS = ["success", "refusal", "stale", "reuse", "cancel", "expiry"]
+FAILURES = []
 MUTANTS = {
     "entry_substitution": "refusal",
     "ignored_instance": "stale",
@@ -47,7 +49,9 @@ MUTANTS = {
     "late_success": "cancel",
     "route_reuse": "reuse",
 }
-FAILURES = []
+
+faults = fault_controls.wanted("verify:single-step", fault_controls.defines(
+    "CALLSTEP_MUTANT", MUTANTS, "odin/callstep/replay"))
 COUNTER = [0]
 
 
@@ -240,7 +244,7 @@ if require(all(p.is_file() for p in named), "a named trace is missing"):
             run(f"replay-simulated-{mode}", [exe, *files])
     kept = RUN / "divergences"
     kept.mkdir()
-    for mutant, witness in MUTANTS.items():
+    for mutant, witness in MUTANTS.items() if faults else ():
         exe = build_replay(mutant, "none", mutant)
         if not exe:
             continue

@@ -23,6 +23,7 @@ import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin/memory"
@@ -52,6 +53,8 @@ FORBIDDEN_SHARED = ["odin/adapter", "vendor/miko", "odin/cmd", "odin/aicli", "od
 
 
 def main():
+    faults = fault_controls.wanted("verify:memory-history", fault_controls.defines(
+        "MEMORY_MUTANT", CONTROLS, "odin/memory"))
     os.chdir(ROOT)
     scratch_root = os.environ.get("RAVEN_RUN_DIR")
     if not scratch_root:
@@ -146,12 +149,13 @@ def main():
                                          "-define:ODIN_TEST_THREADS=1", f"-out:{work}/unit-{label}-{mode}"],
                 env={"TMPDIR": str(unit_tmp)})
     # Seeded decision defects make exactly the named unit test fail.
-    for mutant, (test, _) in CONTROLS.items():
-        text = run("unit-control-" + mutant,
-                   ["odin", "test", PKG, "-o:none", f"-define:MEMORY_MUTANT={mutant}",
-                    "-define:ODIN_TEST_THREADS=1", f"-out:{work}/unit-{mutant}"],
-                   env={"TMPDIR": str(unit_tmp)}, expect_fail=True)
-        require(test in text, f"control {mutant} did not fail {test}")
+    if faults:
+        for mutant, (test, _) in CONTROLS.items():
+            text = run("unit-control-" + mutant,
+                       ["odin", "test", PKG, "-o:none", f"-define:MEMORY_MUTANT={mutant}",
+                        "-define:ODIN_TEST_THREADS=1", f"-out:{work}/unit-{mutant}"],
+                       env={"TMPDIR": str(unit_tmp)}, expect_fail=True)
+            require(test in text, f"control {mutant} did not fail {test}")
     # The store on real private files: bad memory is fatal, with and without fault barriers.
     for mode in check_modes.select(("none", "speed")):
         for faults in ("false", "true"):
@@ -198,28 +202,29 @@ def main():
     env = {"RAVEN_RUN_DIR": str(private("replay-scratch"))}
     run("replay-build-clean", ["odin", "build", PKG / "replay", "-vet", check_modes.tool(), f"-out:{clean}"])
     run("replay-clean", [clean, *traces], env=env)
-    for mutant, (_, field) in CONTROLS.items():
-        binary = work / ("replay-" + mutant)
-        # No vet here, a seeded defect may leave a helper unused. Clean builds keep vet.
-        run("replay-build-" + mutant, ["odin", "build", PKG / "replay", check_modes.tool(),
-                                         f"-define:MEMORY_MUTANT={mutant}", f"-out:{binary}"])
-        failing = None
-        for trace in traces:
-            log = evidence / f"control-{mutant}-{trace.stem}.log"
-            with log.open("x") as output:
-                result = subprocess.run([str(binary), str(trace)], stdout=output, stderr=subprocess.STDOUT,
-                                        env=dict(os.environ, **env), timeout=900)
-            if result.returncode != 0 and ("field " + field) in log.read_text(errors="replace"):
-                failing = trace
-                break
-        require(failing is not None, f"control {mutant} never failed the {field} comparison")
-        minimized = evidence / f"minimized-{mutant}.itf.json"
-        run("shrink-" + mutant, [ROOT / ".raven" / "raven", "quint", "shrink", failing, minimized, "--runner", binary],
-            env={"RAVEN_RUNNER_BIN": str(binary), **env})
-        run("minimized-" + mutant + "-fails", [binary, minimized], expect_fail=True, env=env)
-        run("minimized-" + mutant + "-clean", [clean, minimized], env=env)
-        summary.setdefault("controls", {})[mutant] = {"trace": failing.name, "field": field,
-                                                       "minimized": str(minimized.relative_to(ROOT))}
+    if faults:
+        for mutant, (_, field) in CONTROLS.items():
+            binary = work / ("replay-" + mutant)
+            # No vet here, a seeded defect may leave a helper unused. Clean builds keep vet.
+            run("replay-build-" + mutant, ["odin", "build", PKG / "replay", check_modes.tool(),
+                                             f"-define:MEMORY_MUTANT={mutant}", f"-out:{binary}"])
+            failing = None
+            for trace in traces:
+                log = evidence / f"control-{mutant}-{trace.stem}.log"
+                with log.open("x") as output:
+                    result = subprocess.run([str(binary), str(trace)], stdout=output, stderr=subprocess.STDOUT,
+                                            env=dict(os.environ, **env), timeout=900)
+                if result.returncode != 0 and ("field " + field) in log.read_text(errors="replace"):
+                    failing = trace
+                    break
+            require(failing is not None, f"control {mutant} never failed the {field} comparison")
+            minimized = evidence / f"minimized-{mutant}.itf.json"
+            run("shrink-" + mutant, [ROOT / ".raven" / "raven", "quint", "shrink", failing, minimized, "--runner", binary],
+                env={"RAVEN_RUNNER_BIN": str(binary), **env})
+            run("minimized-" + mutant + "-fails", [binary, minimized], expect_fail=True, env=env)
+            run("minimized-" + mutant + "-clean", [clean, minimized], env=env)
+            summary.setdefault("controls", {})[mutant] = {"trace": failing.name, "field": field,
+                                                           "minimized": str(minimized.relative_to(ROOT))}
     run("replay-clean-final", [clean, *traces], env=env)
     summary["coverage"] = {"witnesses": len(WITNESSES), "seeds": SEEDS, "steps_per_seed": STEPS}
 

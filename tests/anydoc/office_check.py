@@ -13,6 +13,7 @@ import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parent))
 import seeded  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[1] / "web_editor"))
@@ -248,7 +249,17 @@ def check_judgments(directory):
             "Markdown from detect")
 
 
+@fault_controls.rehearsal
+def check_seeded_judgments(work):
+    require(len(CONTROLS) == 7, "seven Office mutants")
+    seeded.check_controls(work, OFFICE, "OFFICE_MUTANT", "anydoc_office", CONTROLS, AUTHENTIC, NEAR)
+
+
 def main():
+    faults = fault_controls.wanted("verify:office-read", [
+        *fault_controls.defines("OFFICE_MUTANT", CONTROLS, OFFICE),
+        ("Lean false example", OFFICE / "proofs/Office.lean", "end Office"),
+    ])
     os.chdir(ROOT)
     scratch_root = os.environ.get("RAVEN_RUN_DIR")
     if not scratch_root:
@@ -306,8 +317,9 @@ def main():
         for banned in ("sorry", "admit", "axiom", "native_decide", "partial"):
             require(re.search(r"\b" + banned + r"\b", code) is None, "proof uses " + banned)
         run("lean", [ROOT / ".raven/raven", "lean", "prove", proof])
-        seeded.false_example(run, [ROOT / ".raven/raven", "lean", "prove"], work, proof.read_text(),
-                             "lean-false", "OfficeFalse.lean", FALSE_PROPOSITION)
+        if faults:
+            seeded.false_example(run, [ROOT / ".raven/raven", "lean", "prove"], work, proof.read_text(),
+                                 "lean-false", "OfficeFalse.lean", FALSE_PROPOSITION)
 
     # ---- package tests, then one build per seeded defect (seeded.py) ---------------------
     pure_tests = seeded.test_count(PKG)
@@ -318,9 +330,9 @@ def main():
         jobs.append(partial(unit, run, work, "pure", PKG, mode, pure_tests))
     parallel(jobs)
     # The mutants run after the clean jobs, under the same bound of two.
-    require(len(CONTROLS) == 7, "seven Office mutants")
-    seeded.check_controls(work, OFFICE, "OFFICE_MUTANT", "anydoc_office", CONTROLS, AUTHENTIC, NEAR)
-    seeded.controls(seeded.launcher(evidence, ROOT), work, OFFICE, "OFFICE_MUTANT", "anydoc_office", CONTROLS)
+    check_seeded_judgments(work)
+    if faults:
+        seeded.controls(seeded.launcher(evidence, ROOT), work, OFFICE, "OFFICE_MUTANT", "anydoc_office", CONTROLS)
 
     # ---- connector pins cover the changed pure files -------------------------------------
     import cli_oracle

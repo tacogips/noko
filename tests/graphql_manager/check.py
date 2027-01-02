@@ -20,6 +20,11 @@ import noko_artifact  # noqa: E402
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
+
+faults = fault_controls.wanted("verify:graphql-manager", fault_controls.defines(
+    "MANAGER_LEGACY_MUTANT", (row[0] for row in (('spend', 'failure'), ('pending', 'recovery'), ('adopt', 'identity'))), "odin/managerpolicy/legacy_replay"))
+
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -132,12 +137,13 @@ if built:
         files = sorted(simulated.glob("*.itf.json"))
         require(len(files) == 100, f"expected 100 simulated traces, found {len(files)}")
         run("replay-simulated", [exe, *files])
-    for name, trace in (("spend", "failure"), ("pending", "recovery"), ("adopt", "identity")):
-        mutant = RUN / f"replay-mutant-{name}"
-        mb, _ = run(f"replay-mutant-build-{name}", [*build, f"-define:MANAGER_LEGACY_MUTANT={name}", f"-out:{mutant}"])
-        if mb:
-            ok, out = run(f"replay-mutant-diverges-{name}", [mutant, traces / f"{trace}_run.itf.json"], expect=(1,))
-            require("STATE_MISMATCH" in out, f"the {name} mutant did not report a state mismatch")
+    if faults:
+        for name, trace in (("spend", "failure"), ("pending", "recovery"), ("adopt", "identity")):
+            mutant = RUN / f"replay-mutant-{name}"
+            mb, _ = run(f"replay-mutant-build-{name}", [*build, f"-define:MANAGER_LEGACY_MUTANT={name}", f"-out:{mutant}"])
+            if mb:
+                ok, out = run(f"replay-mutant-diverges-{name}", [mutant, traces / f"{trace}_run.itf.json"], expect=(1,))
+                require("STATE_MISMATCH" in out, f"the {name} mutant did not report a state mismatch")
 
 if all(path.is_file() for path in BINARIES.values()):
     run("acceptance", ["python", "-B", "tests/graphql_manager/e2e.py", BINARIES[("noko", "none")],

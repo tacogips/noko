@@ -21,6 +21,7 @@ sys.path.append(str(ROOT / "tests/command_steps"))
 from names import completed
 sys.path.append(str(ROOT / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 RECOVERY = "recovery_fence"
 CASES = [
@@ -31,6 +32,7 @@ CASES = [
     ("rebuild_darwin.odin", "owner.recovery_required = candidate.terminal.cause == .None",
      "owner.recovery_required = false", RECOVERY),
 ]
+CLEAN_CASES = ("head_comparison_precedence", "selected_barrier_requires_live_descriptors", RECOVERY)
 PHASES = ("clean", "mutant", "restored")
 # What core:testing prints for a memory fault or a selection that found nothing.
 # Neither verdict may hold any of them.
@@ -112,6 +114,9 @@ def sources(package):
 
 
 def verify(folder, trace):
+    faults = fault_controls.wanted("test:runstore", [
+        (test, PACKAGE / filename, before) for filename, before, _, test in CASES
+    ])
     pkg = replay_stage.copy_tree(folder)
     pristine_sources = sources(pkg)
     scratch = active_run()
@@ -133,14 +138,29 @@ def verify(folder, trace):
             raise ValueError(f"build failed {name}: {proc.stdout[-900:]}")
         return exe
 
-    for filename, before, after, test in CASES:
-        src = pkg / filename
+    def edit_case(src, before, after):
         pristine = src.read_text()
         if pristine.count(before) != 1:
-            raise ValueError(f"ambiguous mutation {test}")
+            raise ValueError(f"ambiguous mutation in {src}")
+        src.write_text(pristine.replace(before, after))
+
+    def cases():
+        if faults:
+            if tuple(case[3] for case in CASES) != CLEAN_CASES:
+                raise ValueError("fault cases differ from clean cases")
+            return CASES
+        return [(None, None, None, name) for name in CLEAN_CASES]
+
+    for filename, before, after, test in cases():
+        if faults:
+            src = pkg / filename
+            pristine = src.read_text()
         target = "replay" if test == RECOVERY else "test"
-        for phase in PHASES:
-            src.write_text(pristine.replace(before, after) if phase == "mutant" else pristine)
+        for phase in PHASES if faults else ("clean",):
+            if faults and phase == "mutant":
+                edit_case(src, before, after)
+            elif faults:
+                src.write_text(pristine)
             name = f"{test}-{phase}"
             if phase == "mutant":
                 exe = build(target, name)

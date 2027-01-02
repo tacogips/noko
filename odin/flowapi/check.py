@@ -40,6 +40,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 from quint_version import pinned_quint_version  # noqa: E402
 
 APPROVED_DESIGN = "a7f670458b0725a13c562cfc508e0b9c5536d43bcdd64d131196a23d5b327fb7"
@@ -310,6 +311,10 @@ def stage_replay():
 
 def stage_lean():
     """Lean scalar exports against production: bindings freshness, comparison, controls."""
+    controls = (("page_end", "MISMATCH page_accepted"), ("double_release", "MISMATCH double_release"),
+                ("post_state", "MISMATCH page_start"))
+    faults = fault_controls.wanted("test:flowapi", fault_controls.defines(
+        "FLOWAPI_LEAN_MUTANT", (name for name, _ in controls), "odin/flowapi/lean_native"))
     gen = "odin/flowapi/lean_native/flowapi_raven.gen.odin"
     out = RUN / "lean"
     out.mkdir()
@@ -327,10 +332,9 @@ def stage_lean():
                     env=dict(base, RAVEN_LEAN_BINDINGS=str(ROOT / gen)))
     expect("comparison ok" in text, "the native comparison did not report success", failures)
     good = ok1 and ok2
-    if good:
+    if good and faults:
         linker = f'-extra-linker-flags:-L"{out}" -Wl,-rpath,"{out}"'
-        for mutant, needle in (("page_end", "MISMATCH page_accepted"), ("double_release", "MISMATCH double_release"),
-                               ("post_state", "MISMATCH page_start")):
+        for mutant, needle in controls:
             exe = out / f"mutant-{mutant}"
             okb, _ = run(f"lean-mutant-build-{mutant}", ["odin", "build", "odin/flowapi/lean_native", *check_modes.plain(),
                                                          f"-define:FLOWAPI_LEAN_MUTANT={mutant}", f"-out:{exe}", linker])

@@ -14,17 +14,22 @@ python -B scripts/migration/formal.py quint run odin/pkgregistry/removal.qnt --m
 mkdir "$work/removal"
 python -B scripts/migration/formal.py quint test odin/pkgregistry/removal.qnt --main=removal --match='Test$' --backend rust --seed=12345 --out-itf "$work/removal/{test}.itf.json"
 odin build tests/pkg_registry/replay $check_plain -vet -vet-packages:main,pkgregistry -out:"$work/removal/replay"
-odin build tests/pkg_registry/replay $check_plain -vet -vet-packages:pkgregistry -define:REMOVAL_MUTANT=url -out:"$work/removal/replay-url"
+python -B scripts/fault_controls.py verify:package-lifecycle define REMOVAL_MUTANT tests/pkg_registry/replay url
+if [ -n "$check_controls" ]; then
+  odin build tests/pkg_registry/replay $check_plain -vet -vet-packages:pkgregistry -define:REMOVAL_MUTANT=url -out:"$work/removal/replay-url"
+fi
 for name in middle check missing last; do
   test -s "$work/removal/${name}Test.itf.json"
   "$work/removal/replay" "$work/removal/${name}Test.itf.json"
 done
-code=0
-"$work/removal/replay-url" "$work/removal/missingTest.itf.json" > "$work/removal/url.log" 2>&1 || code=$?
-cat "$work/removal/url.log"
-test "$code" -eq 1
-grep -q STATE_MISMATCH "$work/removal/url.log"
-grep -q outcome "$work/removal/url.log"
+if [ -n "$check_controls" ]; then
+  code=0
+  "$work/removal/replay-url" "$work/removal/missingTest.itf.json" > "$work/removal/url.log" 2>&1 || code=$?
+  cat "$work/removal/url.log"
+  test "$code" -eq 1
+  grep -q STATE_MISMATCH "$work/removal/url.log"
+  grep -q outcome "$work/removal/url.log"
+fi
 
 vetted=pkgview,pkgcli,pkgarchive,pkgindex,pkgregistry
 for mode in $check_modes; do

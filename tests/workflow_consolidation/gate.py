@@ -18,6 +18,7 @@ import tempfile
 from pathlib import Path
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 MODEL = ROOT / "odin" / "catalog" / "consolidate.qnt"
@@ -98,6 +99,8 @@ def boundaries(work):
 
 
 def main():
+    faults = fault_controls.wanted("verify:workflow-consolidation", fault_controls.defines(
+        "CONSOLIDATE_MUTANT", MUTANTS, "tests/workflow_consolidation/replay"))
     base = os.environ.get("RAVEN_RUN_DIR")
     if not base or not pathlib.Path(base).is_dir():
         sys.exit("RAVEN_RUN_DIR is required: run inside `raven builds run`")
@@ -144,13 +147,14 @@ def main():
     status, out = run([binaries["none"], tampered], work, "tampered")
     need(status == 1 and "field status" in out, "tampered trace rejected", out)
 
-    for mutant, target in MUTANTS.items():
-        binary = work / f"replay-mutant-{mutant}"
-        status, out = run(["odin", "build", REPLAY, "-vet", "-vet-packages:main", "-o:none",
-                           f"-define:CONSOLIDATE_MUTANT={mutant}", f"-out:{binary}"], work, f"build-{mutant}")
-        need(status == 0 and binary.exists(), f"mutant {mutant} builds", out)
-        status, out = run([binary, traces[target]], work, f"mutant-{mutant}")
-        need(status == 1 and "STATE_MISMATCH" in out, f"mutant {mutant} diverges on {target}", out)
+    if faults:
+        for mutant, target in MUTANTS.items():
+            binary = work / f"replay-mutant-{mutant}"
+            status, out = run(["odin", "build", REPLAY, "-vet", "-vet-packages:main", "-o:none",
+                               f"-define:CONSOLIDATE_MUTANT={mutant}", f"-out:{binary}"], work, f"build-{mutant}")
+            need(status == 0 and binary.exists(), f"mutant {mutant} builds", out)
+            status, out = run([binary, traces[target]], work, f"mutant-{mutant}")
+            need(status == 1 and "STATE_MISMATCH" in out, f"mutant {mutant} diverges on {target}", out)
     shutil.rmtree(work)
 
 

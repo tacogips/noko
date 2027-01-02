@@ -14,6 +14,7 @@ import sys
 from pathlib import Path
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 if len(sys.argv) != 3 or not all(os.path.isabs(a) for a in sys.argv[1:]):
     sys.exit("usage: mutants.py ABSOLUTE_SCRATCH_DIR ITF_DIR")
@@ -51,6 +52,10 @@ def replay(tree, tag, traces):
     return subprocess.run([str(binary), *map(str, traces)], capture_output=True, text=True, timeout=120)
 
 
+if not fault_controls.wanted("verify:single-node-execution", [
+    (name, SRC, old) for name, old, _, _, _ in MUTANTS
+    ]):
+    sys.exit(0)
 SCRATCH.mkdir(parents=True, exist_ok=True)
 traces = sorted(ITF_DIR.glob("*.itf.json"))
 if len(traces) != 10:

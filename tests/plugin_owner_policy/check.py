@@ -19,6 +19,7 @@ import tempfile
 import tomllib
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 # The focused check loads this module by path, so its own directory is not on the path.
 sys.path.append(str(Path(__file__).resolve().parent))
 from dispatch import dispatch_fault  # noqa: E402
@@ -668,6 +669,10 @@ def evidence_suite(work, binary, label):
 
 
 def main():
+    faults = fault_controls.wanted("verify:plugin-owner-policy", [
+        ("Lean false theorem", PURE / "proofs/PluginPolicy.lean", "end PluginPolicy"),
+        *fault_controls.defines("PLUGINPOLICY_MUTANT", dict.fromkeys([*MUTANTS, *CONSENT_MUTANTS]), PURE),
+    ])
     os.chdir(ROOT)
     scratch_root = os.environ.get("RAVEN_RUN_DIR")
     if not scratch_root:
@@ -733,10 +738,11 @@ def main():
     for word in ("sorry", "admit", "axiom", "native_decide", "partial", "unsafe"):
         require(re.search(r"\b" + word + r"\b", source) is None, "proof uses " + word)
     run("lean", [raven, "lean", "prove", lean])
-    false_copy = work / "PluginPolicyFalse.lean"
-    false_copy.write_text(lean.read_text().replace(
-        "end PluginPolicy", "example : authorized .project (.auto true) = true := by decide\n\nend PluginPolicy"))
-    run("lean-false", [raven, "lean", "prove", false_copy], expect_fail=True)
+    if faults:
+        false_copy = work / "PluginPolicyFalse.lean"
+        false_copy.write_text(lean.read_text().replace(
+            "end PluginPolicy", "example : authorized .project (.auto true) = true := by decide\n\nend PluginPolicy"))
+        run("lean-false", [raven, "lean", "prove", false_copy], expect_fail=True)
 
     # Native tests with exact counts.
     for mode in check_modes.select(("none", "speed")):
@@ -788,13 +794,14 @@ def main():
     clean = work / "replay-clean"
     run("replay-build", ["odin", "build", TESTS / "replay", "-vet", check_modes.tool(), f"-out:{clean}"])
     require("leaks=0 bad_frees=0" in replay_at("replay", clean, traces), "replay did not report clean memory")
-    for mutant, (witness, field) in MUTANTS.items():
+    for mutant, (witness, field) in MUTANTS.items() if faults else ():
         binary = work / f"replay-{mutant}"
         run(f"replay-build-{mutant}", ["odin", "build", TESTS / "replay", "-vet", check_modes.tool(),
                                        f"-define:PLUGINPOLICY_MUTANT={mutant}", f"-out:{binary}"])
         text = replay_at(f"replay-control-{mutant}", binary, [witnesses[witness]], expect_fail=True)
         require(f"field {field}" in text, f"mutant {mutant} did not fail on {field}")
-    replay_at("replay-final", clean, traces)
+    if faults:
+        replay_at("replay-final", clean, traces)
 
     # Release consent, with the same clean, control and clean order.
     run("consent-check", [raven, "quint", "check", CONSENT_MODEL])
@@ -817,13 +824,14 @@ def main():
     run("consent-build", ["odin", "build", TESTS / "replay_consent", "-vet", check_modes.tool(), f"-out:{consent_clean}"])
     require("leaks=0 bad_frees=0" in replay_at("consent-replay", consent_clean, consent_traces),
             "consent replay did not report clean memory")
-    for mutant, (witness, field) in CONSENT_MUTANTS.items():
+    for mutant, (witness, field) in CONSENT_MUTANTS.items() if faults else ():
         binary = work / f"consent-{mutant}"
         run(f"consent-build-{mutant}", ["odin", "build", TESTS / "replay_consent", "-vet", check_modes.tool(),
                                         f"-define:PLUGINPOLICY_MUTANT={mutant}", f"-out:{binary}"])
         text = replay_at(f"consent-control-{mutant}", binary, [consent[witness]], expect_fail=True)
         require(f"field {field}" in text, f"mutant {mutant} did not fail on {field}")
-    replay_at("consent-final", consent_clean, consent_traces)
+    if faults:
+        replay_at("consent-final", consent_clean, consent_traces)
 
     # The linked command in both modes.
     for mode in check_modes.select(("none", "speed")):

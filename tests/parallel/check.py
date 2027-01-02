@@ -45,6 +45,8 @@ MODULE_PATH = ([AGAINST] if AGAINST else []) + [
 ]
 sys.path[:0] = MODULE_PATH
 
+import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 import matrix  # noqa: E402
 import plan as planner  # noqa: E402
 import pool  # noqa: E402
@@ -797,9 +799,14 @@ class Wiring(unittest.TestCase):
             return ["python", "-IB", helper, "build", "--", *plain(*flags)]
 
         work = Path("/w")
-        # Both forms are written out: the release run has both modes, the default run -o:none only.
-        for release, modes, tool in (("", ("none",), "-o:none"), ("1", ("none", "speed"), "-o:speed")):
-            with self.subTest(release=release), mock.patch.dict(os.environ, {"ODIN_CHECK_RELEASE": release}):
+        for controls, release, faults, modes, tool in (
+            ("", "", False, ("none",), "-o:none"),
+            ("1", "", True, ("none",), "-o:none"),
+            ("", "1", True, ("none", "speed"), "-o:speed"),
+        ):
+            with self.subTest(controls=controls, release=release), mock.patch.dict(
+                    os.environ, {"ODIN_CHECK_CONTROLS": controls, "ODIN_CHECK_RELEASE": release}):
+                self.assertIs(check_modes.controls(), faults)
                 self.assertEqual(tuple(runhost_native.modes()), modes)
                 # Only the default run's -o:none build does without the device flush.
                 common = ["-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1",
@@ -820,13 +827,14 @@ class Wiring(unittest.TestCase):
                 builds = [("noko-build-none", wrapped("-o:none", "-debug", "-out:/w/noko-none"))]
                 if release:
                     builds.append(("noko-build-speed", wrapped("-o:speed", "-out:/w/noko-speed")))
-                builds += [
-                    ("noko-build-grant_bypass",
-                     plain(tool, "-define:CATALOG_MUTANT=grant_bypass", "-out:/w/noko-grant_bypass")),
-                    ("noko-build-failure_exit_zero",
-                     plain(tool, "-define:DOCUMENTCLI_MUTANT=failure_exit_zero",
-                           "-out:/w/noko-failure_exit_zero")),
-                ]
+                if check_modes.controls():
+                    builds += [
+                        ("noko-build-grant_bypass",
+                         plain(tool, "-define:CATALOG_MUTANT=grant_bypass", "-out:/w/noko-grant_bypass")),
+                        ("noko-build-failure_exit_zero",
+                         plain(tool, "-define:DOCUMENTCLI_MUTANT=failure_exit_zero",
+                               "-out:/w/noko-failure_exit_zero")),
+                    ]
                 self.assertEqual(document_check().noko_builds(work), builds)
 
 
@@ -1031,6 +1039,10 @@ class Mutations(unittest.TestCase):
         return done.returncode, done.stderr
 
     def test_mutants_are_rejected(self):
+        if not fault_controls.wanted("verify:parallel-checks", [
+                (f"{label} {n}", str(self.SOURCES[file].relative_to(ROOT)), old)
+                for label, (file, edits, _) in MUTANTS.items() for n, (old, _) in enumerate(edits)]):
+            return
         for label, (file, edits, test) in MUTANTS.items():
             with self.subTest(label), tempfile.TemporaryDirectory(prefix="pm ") as folder:
                 folder = Path(folder)

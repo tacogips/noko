@@ -15,6 +15,7 @@ from pathlib import Path
 import sys
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 MODEL = ROOT / 'tests' / 'graphql_catalog_roots' / 'model.qnt'
@@ -44,6 +45,8 @@ def require(ok, label, text=''):
 
 
 def main():
+    faults = fault_controls.wanted("verify:graphql-catalog-roots", fault_controls.defines(
+        "REGISTRY_MUTANT", MUTANTS, "tests/graphql_catalog_roots/replay"))
     work = Path(tempfile.mkdtemp(prefix='graphql-catalog-roots.', dir=os.environ['RAVEN_RUN_DIR']))
     traces = work / 'itf'
     traces.mkdir()
@@ -79,10 +82,11 @@ def main():
     status, text = run([RAVEN, 'quint', 'test', MODEL, 'safe', '1000', '40', SEED], {'RAVEN_RUNNER': REPLAY})
     require(status == 0, f'seeded random replay of safe, seed {SEED}', text)
 
-    for mutant, target in MUTANTS.items():
-        binary = build(f'mutant-{mutant}', '-o:none', f'-define:REGISTRY_MUTANT={mutant}')
-        status, text = run([binary, found[target]])
-        require(status == 1 and 'STATE_MISMATCH' in text, f'mutant {mutant} diverges on {target}', text)
+    if faults:
+        for mutant, target in MUTANTS.items():
+            binary = build(f'mutant-{mutant}', '-o:none', f'-define:REGISTRY_MUTANT={mutant}')
+            status, text = run([binary, found[target]])
+            require(status == 1 and 'STATE_MISMATCH' in text, f'mutant {mutant} diverges on {target}', text)
     shutil.rmtree(work)
 
 

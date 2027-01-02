@@ -29,6 +29,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import fault_controls  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = ROOT / "odin" / "runhost" / "catalog_durable.qnt"
 REPLAY = ROOT / "tests" / "catalog_durable" / "replay"
@@ -286,6 +289,8 @@ def check_mutant(name, binary, itf, spec):
 
 
 def main():
+    faults = fault_controls.wanted("verify:catalog-durable", fault_controls.defines(
+        "CATALOG_MUTANT", MUTANTS, "tests/catalog_durable/replay"))
     if len(sys.argv) != 3:
         print(__doc__)
         return 2
@@ -334,16 +339,20 @@ def main():
     if plain is None:
         return 1
     failures = replay_plain(plain, first, "production")
-    for name, spec in MUTANTS.items():
+    for name, spec in MUTANTS.items() if faults else ():
         binary = build(name, name, work)
         if binary is None:
             return 1
         failures += check_mutant(name, binary, first, spec)
-    restored = build("restored", "", work)
-    if restored is None:
-        return 1
-    failures += replay_plain(restored, first, "restored")
-    print(f"checked={2 * len(WITNESSES) + len(MUTANTS)} failures={failures}")
+    if faults:
+        restored = build("restored", "", work)
+        if restored is None:
+            return 1
+        failures += replay_plain(restored, first, "restored")
+    if faults:
+        print(f"checked={2 * len(WITNESSES) + len(MUTANTS)} failures={failures}")
+    else:
+        print(f"checked={len(WITNESSES)} failures={failures}")
     return 1 if failures else 0
 
 

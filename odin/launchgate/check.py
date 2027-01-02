@@ -23,6 +23,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -34,6 +35,26 @@ DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
 FAILURES = []
 COUNTER = [0]
 MARKER = "SYNTHETIC-LAUNCH-MARKER"
+
+
+MUTANTS = [(1, "stale_grant"), (2, "owner_lost"), (3, "stale_grant"), (4, "success"), (5, "catalog_inactive")]
+FACT_GUARD = "fa % 2 == 1 and (fa / 2) % 2 == 1 and (fa / 4) % 2 == 1 and (fa / 8) % 2 == 1"
+STATE_GUARD = 'if (phase == "Published" and rights == 1 and borrow and authenticated and admitted)\n      if (not(stop)'
+CREATE_KEEP = "commit(\"commit\", false, fa, true, \"Committed\", 0,"
+MODEL_MUTANTS = [
+    ("ignored-drift", FACT_GUARD, "(fa / 2) % 2 == 1 and (fa / 4) % 2 == 1 and (fa / 8) % 2 == 1", "mutantInit"),
+    ("bypassed-owner", FACT_GUARD, "fa % 2 == 1 and (fa / 4) % 2 == 1 and (fa / 8) % 2 == 1", "mutantInit"),
+    ("commit-after-invalidation", STATE_GUARD,
+     'if ((phase == "Published" or phase == "Invalidated") and borrow and authenticated and admitted)\n      if (not(stop)',  # drops the live right
+     "mutantInvalidated"),
+    ("reused-right", CREATE_KEEP, "commit(\"commit\", false, fa, true, \"Committed\", 1,", "mutantInit"),
+]
+faults = fault_controls.wanted("verify:graphql-launch", [
+    *((f"replay {kind}", (PKG / "replay/main.odin", PKG / "replay/mutant.odin"),
+       ("#config(LG_MUTANT,", f"case {kind}:" if kind != 5 else "when MUTANT == 5"))
+      for kind, _ in MUTANTS),
+    *((f"model {name}", PKG / "launchgate.qnt", old) for name, old, *_ in MODEL_MUTANTS),
+])
 
 
 def run(label, cmd, expect=(0,), timeout=1800):
@@ -160,8 +181,7 @@ if built:
     run("replay-restored", [exe, traces / "success_run.itf.json"])
 
     # 6a. Replay mutants: each seeded defect of the production decision must diverge on its own trace.
-    MUTANTS = [(1, "stale_grant"), (2, "owner_lost"), (3, "stale_grant"), (4, "success"), (5, "catalog_inactive")]
-    for kind, trace in MUTANTS:
+    for kind, trace in MUTANTS if faults else ():
         mutant_exe = RUN / f"replay-mutant-{kind}"
         mb, _ = run(f"replay-mutant-{kind}-build", ["odin", "build", "odin/launchgate/replay", *check_modes.plain(), *VET,
                                                    f"-define:LG_MUTANT={kind}", f"-out:{mutant_exe}"])
@@ -176,18 +196,8 @@ if built:
 
 # 6b. Model mutants: each exact guard text is replaced and must break `safe`.
 text = (PKG / "launchgate.qnt").read_text()
-FACT_GUARD = "fa % 2 == 1 and (fa / 2) % 2 == 1 and (fa / 4) % 2 == 1 and (fa / 8) % 2 == 1"
-STATE_GUARD = 'if (phase == "Published" and rights == 1 and borrow and authenticated and admitted)\n      if (not(stop)'
-CREATE_KEEP = "commit(\"commit\", false, fa, true, \"Committed\", 0,"
-MODEL_MUTANTS = [
-    ("ignored-drift", FACT_GUARD, "(fa / 2) % 2 == 1 and (fa / 4) % 2 == 1 and (fa / 8) % 2 == 1", "mutantInit"),
-    ("bypassed-owner", FACT_GUARD, "fa % 2 == 1 and (fa / 4) % 2 == 1 and (fa / 8) % 2 == 1", "mutantInit"),
-    ("commit-after-invalidation", STATE_GUARD,
-     'if ((phase == "Published" or phase == "Invalidated") and borrow and authenticated and admitted)\n      if (not(stop)',  # drops the live right
-     "mutantInvalidated"),
-    ("reused-right", CREATE_KEEP, "commit(\"commit\", false, fa, true, \"Committed\", 1,", "mutantInit"),
-]
-for name, old, new, seed in MODEL_MUTANTS:
+
+for name, old, new, seed in MODEL_MUTANTS if faults else ():
     if not require(text.count(old) == 1, f"model mutant {name}: guard text is not unique"):
         continue
     mutant_dir = RUN / f"mutant-{name}"

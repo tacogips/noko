@@ -28,6 +28,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "scripts"))
 sys.path.append(str(ROOT / "tests"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 import job_record  # noqa: E402
 
 LIMIT = 1800
@@ -212,6 +213,7 @@ def probe_controls(directory):
                 and saved["peak"] == 1, ("probe record", label, saved))
 
 
+@fault_controls.rehearsal
 def verdict_controls(directory):
     """The verdict rules on saved runner output and a recording build."""
     test = "unknown_sends_expire"
@@ -269,7 +271,10 @@ def main():
     with job_record.recording("matrix-mutations", root / "jobs.json") as record:
         optimized_control(record)
         verdict_controls(root)
-        controls(record, root)
+        if fault_controls.wanted("verify:matrix", [
+                (name, ROOT / "odin" / package / leaf, old)
+                for name, package, leaf, old, _, _ in MUTANTS]):
+            controls(record, root)
 
 
 def controls(record, root):

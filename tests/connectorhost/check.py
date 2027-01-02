@@ -16,6 +16,7 @@ import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 CATALOG = ROOT / "odin/connectors/catalog"
@@ -57,6 +58,12 @@ BAD_WORDS = ("sorry", "admit", "axiom", "native_decide", "partial", "unsafe")
 
 
 def main():
+    names = dict.fromkeys([*UNIT_CONTROLS, *REPLAY_CONTROLS])
+    faults = fault_controls.wanted("verify:connector-host", [
+        ("relaxed expiry", HOST / "proofs/Admission.lean", "decide (r.now < s.grant.expiry)"),
+        ("broken proof", HOST / "proofs/Admission.lean", "theorem permits_sound"),
+        *fault_controls.defines("HOST_MUTANT", names, HOST),
+    ])
     os.chdir(ROOT)
     scratch_root = os.environ.get("RAVEN_RUN_DIR")
     if not scratch_root:
@@ -157,27 +164,28 @@ def main():
     for word in BAD_WORDS:
         require(re.search(r"\b" + word + r"\b", stripped) is None, "proof uses " + word)
     run("lean", [ROOT / ".raven/raven", "lean", "prove", lean])
-    false_dir = fresh_dir("lean-false")
-    relaxed = "decide (r.now < s.grant.expiry)"
-    require(relaxed in lean_text, "proof no longer states the strict expiry the control relaxes")
-    loose = false_dir / "AdmissionRelaxed.lean"
-    loose.write_text(lean_text.replace(relaxed, "decide (r.now ≤ s.grant.expiry)", 1))
-    text = run("lean-relaxed-expiry", [ROOT / ".raven/raven", "lean", "prove", loose], expect_fail=True)
-    # Lean reports a line, not a theorem name. Map each error to the declaration that holds it.
-    source_lines = loose.read_text().splitlines()
-    failed = set()
-    for number in re.findall(r"AdmissionRelaxed\.lean:(\d+):\d+: error", text):
-        for line in reversed(source_lines[:int(number)]):
-            found = re.match(r"(theorem|def|example)\b\s*(\w*)", line)
-            if found:
-                failed.add(found.group(2) or found.group(1))
-                break
-    require(failed & {"expiry_strict", "equal_expiry_refused"},
-            f"relaxed expiry was not rejected at the expiry theorems: {sorted(failed)}")
-    broken = false_dir / "AdmissionBroken.lean"
-    broken.write_text(lean_text.replace("theorem permits_sound", "theorem permits_gone", 1))
-    text = run("lean-broken-proof", [ROOT / ".raven/raven", "lean", "prove", broken], expect_fail=True)
-    require("error" in text.lower(), "a broken proof was accepted")
+    if faults:
+        false_dir = fresh_dir("lean-false")
+        relaxed = "decide (r.now < s.grant.expiry)"
+        require(relaxed in lean_text, "proof no longer states the strict expiry the control relaxes")
+        loose = false_dir / "AdmissionRelaxed.lean"
+        loose.write_text(lean_text.replace(relaxed, "decide (r.now ≤ s.grant.expiry)", 1))
+        text = run("lean-relaxed-expiry", [ROOT / ".raven/raven", "lean", "prove", loose], expect_fail=True)
+        # Lean reports a line, not a theorem name. Map each error to the declaration that holds it.
+        source_lines = loose.read_text().splitlines()
+        failed = set()
+        for number in re.findall(r"AdmissionRelaxed\.lean:(\d+):\d+: error", text):
+            for line in reversed(source_lines[:int(number)]):
+                found = re.match(r"(theorem|def|example)\b\s*(\w*)", line)
+                if found:
+                    failed.add(found.group(2) or found.group(1))
+                    break
+        require(failed & {"expiry_strict", "equal_expiry_refused"},
+                f"relaxed expiry was not rejected at the expiry theorems: {sorted(failed)}")
+        broken = false_dir / "AdmissionBroken.lean"
+        broken.write_text(lean_text.replace("theorem permits_sound", "theorem permits_gone", 1))
+        text = run("lean-broken-proof", [ROOT / ".raven/raven", "lean", "prove", broken], expect_fail=True)
+        require("error" in text.lower(), "a broken proof was accepted")
 
     # ---- unit tests, both modes, bad memory fatal ------------------------------------------------------------------
     unit = ["-vet", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1"]
@@ -185,10 +193,11 @@ def main():
         for label, package in (("catalog", CATALOG), ("host", HOST)):
             run(f"unit-{label}-{mode}", ["odin", "test", package, *unit, f"-o:{mode}", f"-out:{work}/unit-{label}-{mode}"])
     run("unit-host-faults", ["odin", "test", HOST, *unit, "-o:none", "-define:HOST_FAULTS=true", f"-out:{work}/unit-host-faults"])
-    for mutant, tests in UNIT_CONTROLS.items():
-        text = run(f"unit-control-{mutant}", ["odin", "test", HOST, "-vet", "-o:none", f"-define:HOST_MUTANT={mutant}",
-                                              "-define:ODIN_TEST_THREADS=1", f"-out:{work}/unit-control-{mutant}"], expect_fail=True)
-        require(any(test in text for test in tests), f"control {mutant} did not fail any of {tests}")
+    if faults:
+        for mutant, tests in UNIT_CONTROLS.items():
+            text = run(f"unit-control-{mutant}", ["odin", "test", HOST, "-vet", "-o:none", f"-define:HOST_MUTANT={mutant}",
+                                                  "-define:ODIN_TEST_THREADS=1", f"-out:{work}/unit-control-{mutant}"], expect_fail=True)
+            require(any(test in text for test in tests), f"control {mutant} did not fail any of {tests}")
 
     # ---- independent consumer and private-symbol compile controls ---------------------------------------------------
     for label, extra, mode in check_modes.select((("none", ["-debug"], "none"), ("speed", [], "speed"))):
@@ -233,27 +242,29 @@ def main():
     clean = work / "replay-clean"
     run("replay-build-clean", ["odin", "build", HOST / "replay", "-vet", check_modes.tool(), f"-out:{clean}"])
     run("replay-clean", [clean, *traces], env={"RAVEN_RUN_DIR": str(work)})
-    for mutant, field in REPLAY_CONTROLS.items():
-        binary = work / ("replay-" + mutant)
-        run("replay-build-" + mutant, ["odin", "build", HOST / "replay", "-vet", check_modes.tool(), f"-define:HOST_MUTANT={mutant}", f"-out:{binary}"])
-        failing = None
-        for trace in traces[:witness_count]:
-            log = evidence / f"control-{mutant}-{trace.stem}.log"
-            with log.open("x") as output:
-                result = subprocess.run([str(binary), str(trace)], stdout=output, stderr=subprocess.STDOUT,
-                                        env=dict(os.environ, RAVEN_RUN_DIR=str(work)), timeout=900)
-            if result.returncode != 0 and field in log.read_text(errors="replace"):
-                failing = trace
-                break
-        require(failing is not None, f"replay control {mutant} never failed the {field} comparison")
-        run("replay-control-" + mutant + "-clean", [clean, failing], env={"RAVEN_RUN_DIR": str(work)})
+    if faults:
+        for mutant, field in REPLAY_CONTROLS.items():
+            binary = work / ("replay-" + mutant)
+            run("replay-build-" + mutant, ["odin", "build", HOST / "replay", "-vet", check_modes.tool(), f"-define:HOST_MUTANT={mutant}", f"-out:{binary}"])
+            failing = None
+            for trace in traces[:witness_count]:
+                log = evidence / f"control-{mutant}-{trace.stem}.log"
+                with log.open("x") as output:
+                    result = subprocess.run([str(binary), str(trace)], stdout=output, stderr=subprocess.STDOUT,
+                                            env=dict(os.environ, RAVEN_RUN_DIR=str(work)), timeout=900)
+                if result.returncode != 0 and field in log.read_text(errors="replace"):
+                    failing = trace
+                    break
+            require(failing is not None, f"replay control {mutant} never failed the {field} comparison")
+            run("replay-control-" + mutant + "-clean", [clean, failing], env={"RAVEN_RUN_DIR": str(work)})
     changed = work / "changed.itf.json"
     doc = json.loads(traces[0].read_text())
     doc["states"][-1]["st"]["reason"] = "bad_value"
     changed.write_text(json.dumps(doc))
     text = run("replay-changed-expectation", [clean, changed], expect_fail=True, env={"RAVEN_RUN_DIR": str(work)})
     require("st.reason" in text, "changed expectation failed for the wrong reason")
-    run("replay-clean-final", [clean, *traces], env={"RAVEN_RUN_DIR": str(work)})
+    if faults:
+        run("replay-clean-final", [clean, *traces], env={"RAVEN_RUN_DIR": str(work)})
 
     # ---- the shipped command, from an isolated cwd and HOME: three binaries ---------------------------------------------------
     binaries = {}
@@ -271,32 +282,33 @@ def main():
         print("cli", label, "failures", len(fails), flush=True)
         require(not fails, f"{label} CLI suite failed:\n" + "\n".join(fails[:12]))
 
-    # Exercise the outer CLI guards as well as defects that reach the command.
-    for mutant, first_failure in (
-        ("drop_owner", None),
-        ("drop_generation", None),
-        ("equal_expiry", None),
-        ("drop_target", "changed bytes: exit 0 want 1"),
-        ("allow_downgrade", "reinstall below the floor: exit 0 want 1"),
-        ("retain_grant", "revoke noko.document.detect: exit 1 stderr b'noko: connector: revoke: corrupt"),
-    ):
-        binary = work / ("noko-" + mutant)
-        run("noko-build-" + mutant, ["odin", "build", ROOT / "odin/cmd/noko", "-vet", VET, check_modes.tool(), f"-define:HOST_MUTANT={mutant}", f"-out:{binary}"])
-        with (evidence / f"cli-control-{mutant}.log").open("x") as log:
-            fails = cli_oracle.suite(binary, work, "ctl-" + mutant, log=log)
-        if first_failure is None:
-            require(not fails, f"outer CLI guards failed with {mutant}:\n" + "\n".join(fails[:12]))
-        else:
-            require(fails and fails[0].startswith(first_failure),
-                    f"control {mutant}: expected first failure {first_failure!r}, got {fails[:1]!r}")
+    if faults:
+        # Exercise the outer CLI guards as well as defects that reach the command.
+        for mutant, first_failure in (
+            ("drop_owner", None),
+            ("drop_generation", None),
+            ("equal_expiry", None),
+            ("drop_target", "changed bytes: exit 0 want 1"),
+            ("allow_downgrade", "reinstall below the floor: exit 0 want 1"),
+            ("retain_grant", "revoke noko.document.detect: exit 1 stderr b'noko: connector: revoke: corrupt"),
+        ):
+            binary = work / ("noko-" + mutant)
+            run("noko-build-" + mutant, ["odin", "build", ROOT / "odin/cmd/noko", "-vet", VET, check_modes.tool(), f"-define:HOST_MUTANT={mutant}", f"-out:{binary}"])
+            with (evidence / f"cli-control-{mutant}.log").open("x") as log:
+                fails = cli_oracle.suite(binary, work, "ctl-" + mutant, log=log)
+            if first_failure is None:
+                require(not fails, f"outer CLI guards failed with {mutant}:\n" + "\n".join(fails[:12]))
+            else:
+                require(fails and fails[0].startswith(first_failure),
+                        f"control {mutant}: expected first failure {first_failure!r}, got {fails[:1]!r}")
 
-    # ---- pristine reruns after every control ---------------------------------------------------------------------------------------
-    run("lean-final", [ROOT / ".raven/raven", "lean", "prove", lean])
-    for label, package in (("catalog", CATALOG), ("host", HOST)):
-        run(f"unit-{label}-final", ["odin", "test", package, *unit, check_modes.tool(), f"-out:{work}/unit-{label}-final"])
-    with (evidence / "cli-final.log").open("x") as log:
-        fails = cli_oracle.suite(binaries[check_modes.last()], work, "final", log=log)
-    require(not fails, "pristine CLI rerun failed:\n" + "\n".join(fails[:12]))
+        # ---- pristine reruns after every control ---------------------------------------------------------------------------------------
+        run("lean-final", [ROOT / ".raven/raven", "lean", "prove", lean])
+        for label, package in (("catalog", CATALOG), ("host", HOST)):
+            run(f"unit-{label}-final", ["odin", "test", package, *unit, check_modes.tool(), f"-out:{work}/unit-{label}-final"])
+        with (evidence / "cli-final.log").open("x") as log:
+            fails = cli_oracle.suite(binaries[check_modes.last()], work, "final", log=log)
+        require(not fails, "pristine CLI rerun failed:\n" + "\n".join(fails[:12]))
     summary["coverage"] = {"witnesses": witness_count, "seeds": SEEDS, "steps_per_seed": STEPS}
     (evidence / "summary.json").write_text(json.dumps(summary, indent=2))
     print("connector host check passed", (evidence / "summary.json").relative_to(ROOT))

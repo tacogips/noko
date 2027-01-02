@@ -19,6 +19,7 @@ import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 import transcripts  # noqa: E402
 
@@ -51,6 +52,8 @@ FORBIDDEN_SHARED = ["odin/memory", "odin/memorycli", "odin/knowledge", "odin/kno
 
 
 def main():
+    faults = fault_controls.wanted("verify:cache-maintenance", fault_controls.defines(
+        "CACHE_MUTANT", CONTROLS, "odin/cachepolicy"))
     os.chdir(ROOT)
     scratch_root = os.environ.get("RAVEN_RUN_DIR")
     if not scratch_root:
@@ -144,12 +147,13 @@ def main():
                                                 "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                                                 "-define:ODIN_TEST_THREADS=1", f"-out:{work}/unit-{label}-{mode}"])
             require(transcripts.unit_verdict(exit_of_last(), text, count), f"{label} did not pass exactly {count} tests")
-    for mutant, (tests, _, _, _, _) in CONTROLS.items():
-        text = run("unit-control-" + mutant, ["odin", "test", PURE, *check_modes.plain(), f"-define:CACHE_MUTANT={mutant}",
-                                              "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
-                                              "-define:ODIN_TEST_THREADS=1", f"-out:{work}/unit-{mutant}"],
-                   expect_fail=True)
-        require(transcripts.unit_verdict(exit_of_last(), text, UNIT_TESTS["policy"][1], tests), f"control {mutant} did not fail exactly {tests}")
+    if faults:
+        for mutant, (tests, _, _, _, _) in CONTROLS.items():
+            text = run("unit-control-" + mutant, ["odin", "test", PURE, *check_modes.plain(), f"-define:CACHE_MUTANT={mutant}",
+                                                  "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
+                                                  "-define:ODIN_TEST_THREADS=1", f"-out:{work}/unit-{mutant}"],
+                       expect_fail=True)
+            require(transcripts.unit_verdict(exit_of_last(), text, UNIT_TESTS["policy"][1], tests), f"control {mutant} did not fail exactly {tests}")
 
     for mode, extra in check_modes.select((("none", ["-debug"]), ("speed", []))):
         binary = work / f"consumer-executable-{mode}"
@@ -186,25 +190,26 @@ def main():
     env = {"RAVEN_RUN_DIR": str(private("replay-scratch"))}
     run("replay-build-clean", ["odin", "build", PURE / "replay", "-vet", check_modes.tool(), f"-out:{clean}"])
     run("replay-clean", [clean, *traces], env=env)
-    for mutant, (_, field, witness, action, step) in CONTROLS.items():
-        binary = work / ("replay-" + mutant)
-        run("replay-build-" + mutant, ["odin", "build", PURE / "replay", check_modes.tool(),
-                                       f"-define:CACHE_MUTANT={mutant}", f"-out:{binary}"])
-        def differs(name, trace):
-            text = run(name, [binary, trace], expect_fail=True, env=env)
-            require(transcripts.mismatch(exit_of_last(), text, trace, field, (step, action)),
-                    f"control {mutant}: {name} is not a {field} difference at {action}")
+    if faults:
+        for mutant, (_, field, witness, action, step) in CONTROLS.items():
+            binary = work / ("replay-" + mutant)
+            run("replay-build-" + mutant, ["odin", "build", PURE / "replay", check_modes.tool(),
+                                           f"-define:CACHE_MUTANT={mutant}", f"-out:{binary}"])
+            def differs(name, trace):
+                text = run(name, [binary, trace], expect_fail=True, env=env)
+                require(transcripts.mismatch(exit_of_last(), text, trace, field, (step, action)),
+                        f"control {mutant}: {name} is not a {field} difference at {action}")
 
-        found = sorted(evidence.glob(f"*{witness}*.itf.json"))
-        require(len(found) == 1, f"one trace for {witness}: {found}")
-        failing = found[0]
-        differs("control-" + mutant, failing)
-        minimized = evidence / f"minimized-{mutant}.itf.json"
-        run("shrink-" + mutant, [ROOT / ".raven" / "raven", "quint", "shrink", failing, minimized, "--runner", binary],
-            env={"RAVEN_RUNNER_BIN": str(binary), **env})
-        # The shrunk trace must still fail for the same cause.
-        differs("minimized-" + mutant + "-fails", minimized)
-        run("minimized-" + mutant + "-clean", [clean, minimized], env=env)
+            found = sorted(evidence.glob(f"*{witness}*.itf.json"))
+            require(len(found) == 1, f"one trace for {witness}: {found}")
+            failing = found[0]
+            differs("control-" + mutant, failing)
+            minimized = evidence / f"minimized-{mutant}.itf.json"
+            run("shrink-" + mutant, [ROOT / ".raven" / "raven", "quint", "shrink", failing, minimized, "--runner", binary],
+                env={"RAVEN_RUNNER_BIN": str(binary), **env})
+            # The shrunk trace must still fail for the same cause.
+            differs("minimized-" + mutant + "-fails", minimized)
+            run("minimized-" + mutant + "-clean", [clean, minimized], env=env)
     # A revision left in an absent row differs, durable or candidate. The altered
     # copies stay out of the clean set.
     for name, status, holder, action in (("durable", "Stored", (), "store"),

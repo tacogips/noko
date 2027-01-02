@@ -22,6 +22,12 @@ Use `odin check` alone whenever a build is unnecessary. Use it for type checking
 Checks compile with `-o:none`. Only `ODIN_CHECK_RELEASE=1` (`mise run test:release`) adds `-o:speed`.
 Take modes from `scripts/check_modes.py` or `scripts/check-modes.sh`. `mise run verify:check-modes` enforces this.
 
+Injected faults prove that a check can fail. An ordinary run leaves them out and says so. Run the
+task with `ODIN_CHECK_CONTROLS=1` when you changed that check, its model or a line that its
+controls replace. Run `mise run test:controls` (or `test:release`, which includes it) before a
+release. Never delete a control. Gate them with `scripts/fault_controls.py`. Tests that refuse bad
+input always run. `mise run verify:check-modes` enforces this.
+
 ## When to verify
 
 Check the idea early and the whole project once. Do not run the complete
@@ -87,25 +93,11 @@ Noko does not meet this yet. `docs/migration/raven-owner-plan.md` has the order 
   in a list of commands. The owner plan lists the direct calls that remain.
 - Compile a package once for each set of compile-time flags and select its tests
   at run time.
-- Injected faults prove that a check can fail. Run them when that check changed,
-  on request, and before a release. Before the whole test, look for fault
-  controls whose text the change removed: this takes seconds.
 - Run one whole test of the repository at a time on a machine. An agent never
   starts one to prove its own change, and it leaves no process behind.
 - Run the complete test of a joined branch before the next branch is joined. A
   running test is not clean because its log shows no failure yet.
 - Take the number and names of tests from the source, never from a fixed count.
-- The commit message of a repair has lines `Problem:`, `Cause:`, `Fix:` and
-  `Checked:`, with numbers before and after and with what was not checked.
-- One whole test of a repository at a time on a machine. An agent never starts one
-  to prove its own change, and it leaves no process behind.
-- Before the whole test look for fault controls whose text the change removed. This
-  takes seconds, and the whole test would find them an hour later.
-- Take the number and names of tests from the source. Never write a fixed count
-  that every new test has to change.
-- Run the complete test of a joined branch before the next branch is joined.
-- A whole test reports failures while it runs. Do not call a running test clean
-  because its log shows none yet.
 - The commit message of a repair has lines `Problem:`, `Cause:`, `Fix:` and
   `Checked:`, with numbers before and after and with what was not checked.
 

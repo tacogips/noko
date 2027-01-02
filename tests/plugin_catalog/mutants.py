@@ -10,6 +10,9 @@ import subprocess
 import sys
 import threading
 
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import fault_controls  # noqa: E402
+
 import check
 
 # name: (define, binary it changes, the one case that must fail)
@@ -114,11 +117,16 @@ def admission_controls():
 
 
 def run_mutants(executor):
+    faults = fault_controls.wanted("verify:plugin-catalog", [
+        row for define, _, _ in MUTANTS.values() for switch, name in (define.split("="),)
+        for row in fault_controls.defines(switch, (name,), "odin")
+    ])
     signer, noko = sys.argv[1], sys.argv[2]
     directory = Path(sys.argv[3]).resolve()
     directory.mkdir(parents=True, mode=0o700)
     plans = [(binary, "clean", None) for binary in SOURCES]
-    plans += [(binary, name, define) for name, (define, binary, _) in MUTANTS.items()]
+    if faults:
+        plans += [(binary, name, define) for name, (define, binary, _) in MUTANTS.items()]
     binaries, build_errors = check.drain(submit_builds(executor, directory, plans))
     check.require(not build_errors, f"catalog mutation builds failed: {build_errors}")
 
@@ -136,11 +144,12 @@ def run_mutants(executor):
             check.require(not failed, f"clean run failed: {failed}")
 
     clean("clean-before")
-    for name, (_, binary, case) in MUTANTS.items():
+    for name, (_, binary, case) in MUTANTS.items() if faults else ():
         failed = run(binary, name, name)
         check.require(list(failed) == [case], f"mutant {name} failed {sorted(failed)}, expected only {case}: {failed}")
         print(f"mutant {name} failed {case} only", flush=True)
-    clean("clean-after")
+    if faults:
+        clean("clean-after")
 
 
 if __name__ == "__main__":

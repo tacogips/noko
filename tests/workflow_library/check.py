@@ -19,6 +19,7 @@ import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 HOST = ROOT / "odin" / "runhost"
@@ -105,7 +106,10 @@ def boundaries():
         require(f"'{name}' is not exported" in out, f"probe {name} failed for another reason")
 
 
-def proof():
+LEAN_FENCE = "| some e, some o => decide (e = o)"
+
+
+def proof(faults):
     run("lean", [".raven/raven", "lean", "prove", LEAN])
     text = LEAN.read_text()
     for banned in ("sorry", "native_decide"):
@@ -114,7 +118,9 @@ def proof():
     log = next(RUN.glob("*-lean.log")).read_text()
     require("sorryAx" not in log, "the proof depends on sorryAx")
     # A weakened fence must not prove, and the restored copy must.
-    anchor = "| some e, some o => decide (e = o)"
+    if not faults:
+        return
+    anchor = LEAN_FENCE
     require(text.count(anchor) == 1, "Lean mutation anchor")
     for label, body, expect in (("lean-mutant", text.replace(anchor, "| some _, some _ => true"), 1),
                                 ("lean-restored", text, 0)):
@@ -167,12 +173,12 @@ def build_replay(label, tree, out, mode):
     return ok
 
 
-def replay(directed, random):
+def replay(directed, random, faults):
     for mode in check_modes.select(("none", "speed")):
         exe = RUN / f"replay-{mode}"
         if build_replay(f"replay-build-{mode}", ROOT, exe, mode):
             replay_ok(f"replay-{mode}", exe, [*directed.values(), *random])
-    for name, witness, old, new in MUTANTS:
+    for name, witness, old, new in MUTANTS if faults else ():
         tree = PRIVATE / f"mutant-{name}"
         shutil.copytree(ROOT / "odin", tree / "odin")
         (tree / "vendor").symlink_to(ROOT / "vendor")
@@ -223,9 +229,13 @@ def native_and_processes():
             run(f"process-{mode}", ["python", "-B", "tests/workflow_library/process.py", *built])
 
 
+faults = fault_controls.wanted("verify:workflow-library", [
+    ("Lean fence", LEAN, LEAN_FENCE),
+    *((name, "odin/runhost/library_decide.odin", old) for name, _, old, _ in MUTANTS),
+])
 boundaries()
-proof()
-replay(*model())
+proof(faults)
+replay(*model(), faults)
 native_and_processes()
 if FAILURES:
     print("\nFAILED:", *FAILURES, sep="\n  ")

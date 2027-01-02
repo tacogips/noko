@@ -31,6 +31,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 sys.path.append(str(ROOT / "tests"))
 import owned  # noqa: E402
 
@@ -1236,6 +1237,35 @@ run("deps-pure", ["python", "-B", DEPS, "odin/eventsserve",
 run("deps-command", ["python", "-B", DEPS, "odin/cmd/noko", "--require", "odin/eventsserve", "--require",
                      "odin/eventstore", "--require", "odin/hookintake"])
 
+MUTANTS = ["skipped_duplicate_check", "uncounted_suppressed", "late_stop", "admitted_mismatch"]
+REDISPATCH_MUTANTS = (
+    ("skip_authorization", 0, "starts[0]"),
+    ("reissue", 1, "starts[0]"),
+)
+SOURCE_MUTANTS = (
+    ("early_commit", "prefix", "cursor[0]"),
+    ("shared_cursor", "isolation", "cursor[1]"),
+    ("skip_grant", "revoke", "launches[0]"),
+    ("after_stop", "prefix", "launches[0]"),
+)
+HOST_MUTANTS = (
+    ("skip_scope", "scope", "denied-start at execution boundary"),
+    ("double_start", "count", "duplicate-count at execution boundary"),
+)
+
+LEAN_EMIT = "then ⟨log, true⟩"
+LEAN_REDISPATCH = "starts := s.starts + 1"
+LEAN_SOURCES = "if mayCommit head then"
+faults = fault_controls.wanted("verify:events-emit-serve", [
+    ("Lean duplicate emit", PKG / "proofs/EventsServe.lean", LEAN_EMIT),
+    ("Lean redispatch start", PKG / "proofs/EventsServe.lean", LEAN_REDISPATCH),
+    ("Lean source commit", PKG / "proofs/EventSources.lean", LEAN_SOURCES),
+    *fault_controls.defines("EVENTSSERVE_MUTANT", MUTANTS, PKG / "replay"),
+    *fault_controls.defines("EVENTSSERVE_REDISPATCH_MUTANT", (row[0] for row in REDISPATCH_MUTANTS), PKG),
+    *fault_controls.defines("EVENTSSERVE_SOURCE_MUTANT", (row[0] for row in SOURCE_MUTANTS), PKG),
+    *fault_controls.defines("NOKO_REDISPATCH_HOST_MUTANT", (row[0] for row in HOST_MUTANTS), "odin/cmd/noko"),
+])
+
 # 2. Lean with an axiom audit and a failure control.
 proof = PKG / "proofs" / "EventsServe.lean"
 ok, out = run("lean", [".raven/raven", "lean", "prove", proof.relative_to(ROOT)])
@@ -1250,20 +1280,21 @@ for theorem in ("duplicate_emit_idempotent", "emit_repeat_preserves_log", "limit
                 "limit_exact_termination", "invalid_event_no_effect"):
     require(re.search(rf"^theorem {theorem}\b", text, re.M) is not None, f"the {theorem} theorem is missing")
     require(f"#print axioms {theorem}" in text, f"the {theorem} theorem has no axiom audit")
-kept = "then ⟨log, true⟩"
-require(text.count(kept) == 1, "the proof failure control lost its target")
-broken = RUN / "Broken.lean"
-broken.write_text(text.replace(kept, "then ⟨log ++ [k], true⟩"))
-ok, out = run("lean-failure-control", [".raven/raven", "lean", "prove", broken], expect=(1,))
-require(not ok or "error" in out, "the failure control failed for another reason")
+if faults:
+    kept = LEAN_EMIT
+    require(text.count(kept) == 1, "the proof failure control lost its target")
+    broken = RUN / "Broken.lean"
+    broken.write_text(text.replace(kept, "then ⟨log ++ [k], true⟩"))
+    ok, out = run("lean-failure-control", [".raven/raven", "lean", "prove", broken], expect=(1,))
+    require(not ok or "error" in out, "the failure control failed for another reason")
 
-target = "starts := s.starts + 1"
-require(text.count(target) == 1, "redispatch proof failure control lost its target")
-rd_broken = RUN / "RedispatchBroken.lean"
-rd_broken.write_text(text.replace(target, "starts := s.starts + 2"))
-broken_ok, broken_out = run("redispatch-lean-failure-control", [".raven/raven", "lean", "prove", rd_broken],
-                            expect=(1,))
-require(broken_ok and "case start" in broken_out, "redispatch proof failure control missed its start invariant")
+    target = LEAN_REDISPATCH
+    require(text.count(target) == 1, "redispatch proof failure control lost its target")
+    rd_broken = RUN / "RedispatchBroken.lean"
+    rd_broken.write_text(text.replace(target, "starts := s.starts + 2"))
+    broken_ok, broken_out = run("redispatch-lean-failure-control", [".raven/raven", "lean", "prove", rd_broken],
+                                expect=(1,))
+    require(broken_ok and "case start" in broken_out, "redispatch proof failure control missed its start invariant")
 
 # 3. Native tests in both builds with exact counts.
 TESTS = re.compile(r"^@\(test\)\n(\w+) :: proc", re.M)
@@ -1309,20 +1340,20 @@ if ok:
 
 # 5. Production replay and targeted mutants.
 NAMED = ["emit", "duplicate", "mismatch", "malformed", "limit", "readonly", "emit_readonly", "cancel"]
-MUTANTS = ["skipped_duplicate_check", "uncounted_suppressed", "late_stop", "admitted_mismatch"]
 exe = RUN / "replay"
 built, _ = run("replay-build", ["odin", "build", "odin/eventsserve/replay", *check_modes.plain(), "-vet", ATTR, f"-out:{exe}"])
 if built:
     named = [traces / f"{n}_run.itf.json" for n in NAMED]
     if require(all(p.is_file() for p in named), "a named trace is missing"):
         run("replay-named", [exe, *named])
-        for mutant in MUTANTS:
+        for mutant in MUTANTS if faults else ():
             bad = RUN / f"replay-{mutant}"
             ok, _ = run(f"mutant-build-{mutant}", ["odin", "build", "odin/eventsserve/replay", *check_modes.plain(), "-vet", ATTR,
                                                    f"-define:EVENTSSERVE_MUTANT={mutant}", f"-out:{bad}"])
             if ok:
                 run(f"mutant-rejected-{mutant}", [bad, *named], expect=(1,))
-        run("replay-restored", [exe, *named])
+        if faults:
+            run("replay-restored", [exe, *named])
     if simulated:
         files = sorted(simulated.glob("*.itf.json"))
         require(len(files) == 100, f"expected 100 simulated traces, found {len(files)}")
@@ -1348,14 +1379,16 @@ rd_build = ["odin", "build", "odin/eventsserve/redispatch_replay", *check_modes.
 rd_built, _ = run("redispatch-replay-build", [*rd_build, f"-out:{rd_replay}"])
 if rd_built and require(all(path.is_file() for path in rd_named), "redispatch named witness missing"):
     run("redispatch-replay-named", [rd_replay, *rd_named])
-    for mutant, path, field in (("skip_authorization", rd_named[0], "starts[0]"), ("reissue", rd_named[1], "starts[0]")):
+    for mutant, index, field in REDISPATCH_MUTANTS if faults else ():
+        path = rd_named[index]
         bad = RUN / f"redispatch-replay-{mutant}"
         built, _ = run(f"redispatch-mutant-build-{mutant}", [*rd_build,
                        f"-define:EVENTSSERVE_REDISPATCH_MUTANT={mutant}", f"-out:{bad}"])
         if built:
             killed, log = run(f"redispatch-mutant-rejected-{mutant}", [bad, path], expect=(1,))
             require(killed and field in log, f"redispatch mutant {mutant} missed its count failure")
-    run("redispatch-replay-restored", [rd_replay, *rd_named])
+    if faults:
+        run("redispatch-replay-restored", [rd_replay, *rd_named])
     if rd_sim_ok:
         try:
             rd_simulated = simulation_dir(ROOT, rd_sim_log)
@@ -1380,12 +1413,13 @@ require(ok and "warning:" not in source_proof_log.lower() and "sorryAx" not in s
 for used in re.findall(r"depends on axioms: \[([^\]]*)\]", source_proof_log):
     require(not (set(used.split(", ")) - {"propext", "Classical.choice", "Quot.sound"}), "source proof axioms")
 source_proof_text = source_proof.read_text()
-source_target = "if mayCommit head then"
-require(source_proof_text.count(source_target) == 1, "source proof control target")
-broken_source_proof = RUN / "EventSourcesBroken.lean"
-broken_source_proof.write_text(source_proof_text.replace(source_target, "if true then"))
-killed, source_failure = run("sources-lean-control", [".raven/raven", "lean", "prove", broken_source_proof], expect=(1,))
-require(killed and "unsolved goals" in source_failure, "source proof control missed the cursor assertion")
+if faults:
+    source_target = LEAN_SOURCES
+    require(source_proof_text.count(source_target) == 1, "source proof control target")
+    broken_source_proof = RUN / "EventSourcesBroken.lean"
+    broken_source_proof.write_text(source_proof_text.replace(source_target, "if true then"))
+    killed, source_failure = run("sources-lean-control", [".raven/raven", "lean", "prove", broken_source_proof], expect=(1,))
+    require(killed and "unsolved goals" in source_failure, "source proof control missed the cursor assertion")
 
 source_spec = "odin/eventsserve/sources.qnt"
 source_traces = mkdir(RUN / "source-traces")
@@ -1400,18 +1434,15 @@ sources_replay = RUN / "sources-replay"
 built, _ = run("sources-replay-build", [*sources_build, f"-out:{sources_replay}"])
 if built and require(all(path.is_file() for path in named_sources.values()), "source witness missing"):
     run("sources-replay-named", [sources_replay, *named_sources.values()])
-    for mutant, case, field in (
-            ("early_commit", "prefix", "cursor[0]"),
-            ("shared_cursor", "isolation", "cursor[1]"),
-            ("skip_grant", "revoke", "launches[0]"),
-            ("after_stop", "prefix", "launches[0]")):
+    for mutant, case, field in SOURCE_MUTANTS if faults else ():
         bad = RUN / f"sources-replay-{mutant}"
         built_mutant, _ = run(f"sources-mutant-build-{mutant}",
                               [*sources_build, f"-define:EVENTSSERVE_SOURCE_MUTANT={mutant}", f"-out:{bad}"])
         if built_mutant:
             killed, log = run(f"sources-mutant-rejected-{mutant}", [bad, named_sources[case]], expect=(1,))
             require(killed and field in log, f"source mutant {mutant} missed {field}")
-    run("sources-replay-restored", [sources_replay, *named_sources.values()])
+    if faults:
+        run("sources-replay-restored", [sources_replay, *named_sources.values()])
     if source_sim_ok:
         try:
             source_sim_dir = simulation_dir(ROOT, source_sim_log)
@@ -1443,13 +1474,10 @@ for mode in check_modes.select(("none", "speed")):
             require(False, f"{name}-{mode}: {type(exc).__name__}: {exc}")
 
 # 7. Owned redispatch interruption fixtures and host failure controls.
-for variant, case, failure in (
-        ("probe", "", ""),
-        ("skip_scope", "scope", "denied-start at execution boundary"),
-        ("double_start", "count", "duplicate-count at execution boundary")):
+for variant, case, failure in (("probe", "", ""), *(HOST_MUTANTS if faults else ())):
     binary = RUN / f"redispatch-{variant}"
     flags = ["-define:NOKO_REDISPATCH_PROBE=true"]
-    if variant != "probe":
+    if faults and variant != "probe":
         flags.append(f"-define:NOKO_REDISPATCH_HOST_MUTANT={variant}")
     ok, _ = run(f"redispatch-build-{variant}", ["odin", "build", "odin/cmd/noko", *check_modes.plain(),
                                                "-vet", ATTR, *flags, f"-out:{binary}"])

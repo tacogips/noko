@@ -26,6 +26,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -102,7 +103,7 @@ require("runstore" not in command, "the command reaches the store codecs")
 proof = (PKG / "proofs/LoopViews.lean").read_text()
 require(re.search(r"\b(sorry|axiom|admit)\b", proof) is None, "the proof uses sorry, axiom or admit")
 run("lean", [".raven/raven", "lean", "prove", "odin/loopviews/proofs/LoopViews.lean"])
-base = proof.replace("end LoopViews\n", "")
+proof_end = "end LoopViews\n"
 
 
 def lean_rows(text):
@@ -120,7 +121,9 @@ examples = "".join(
 axioms = "".join(f"#print axioms {name}\n" for name in
                  ("rows_sound", "publish_sound", "comparison_covered", "poisoned_never_publishes", "poison_absorbing",
                   "page_total_bounded"))
-(lean_dir / "Vectors.lean").write_text(base + examples + axioms + "end LoopViews\n")
+vectors_file = lean_dir / "Vectors.lean"
+shutil.copyfile(PKG / "proofs/LoopViews.lean", vectors_file)
+fault_controls.adapt(vectors_file, proof_end, examples + axioms + proof_end)
 ok, out = run("lean-vectors", [".raven/raven", "lean", "prove", lean_dir / "Vectors.lean"])
 require("sorryAx" not in out, "an audited theorem depends on sorryAx")
 controls = {
@@ -130,7 +133,12 @@ controls = {
     # A lost fence does not publish.
     "Fence": "theorem control_fence : publish [(1, 1)] [(1, 1)] false false true = true := by decide\n",
 }
-for name, body in controls.items():
+faults = fault_controls.wanted("verify:graphql-loop-views", [
+    *((name, PKG / "proofs/LoopViews.lean", proof_end) for name in controls),
+    *((name, ROOT / "odin" / leaf, old) for name, (leaf, old, _, _) in MUTANTS.items()),
+])
+base = proof.removesuffix(proof_end)
+for name, body in controls.items() if faults else ():
     path = lean_dir / f"{name}.lean"
     path.write_text(base + body + "end LoopViews\n")
     theorem = f"control_{name.lower()}"
@@ -216,7 +224,7 @@ if built:
     diverges(exe, altered("m-id.json", lambda s: s[1].__setitem__("inId", {"#bigint": "1000000"})),
              "DECODE", "control-id")
 
-    for mutant, (leaf, old, new, witness) in MUTANTS.items():
+    for mutant, (leaf, old, new, witness) in MUTANTS.items() if faults else ():
         # A private tree: the edited package is a copy, every other one a link.
         # Package tests #load repository fixtures, so those directories are linked too.
         copy = RUN / f"mutant-{mutant}"

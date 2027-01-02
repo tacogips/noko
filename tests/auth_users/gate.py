@@ -25,6 +25,7 @@ from noko_simulation import run_dir, simulation_dir  # noqa: E402
 from sources import scratch_tree  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -158,6 +159,18 @@ if ok:
 
 
 # 6. Replay through production.
+MUTANTS = {
+    "inclusive_expiry": ("expiry", 4),
+    "capacity_off_by_one": ("saturation", 4),
+    "wrong_target": ("peer", 5),
+    "repeat_write": ("repeat", 3),
+    "ignored_rollback": ("rollback", 1),
+}
+
+faults = fault_controls.wanted("verify:auth-users", fault_controls.defines(
+    "AUTHUSERS_MUTANT", MUTANTS, PKG / "replay"))
+
+
 def build_replay(label, mutant=None):
     exe = RUN / f"replay-{label}"
     cmd = ["odin", "build", "odin/authusers/replay", *check_modes.plain(), "-vet", "-vet-packages:main,authusers", f"-out:{exe}"]
@@ -195,25 +208,19 @@ if exe and require(all(p.is_file() for p in named), "a named trace is missing"):
     reject("range", exe, altered("m-range.json", "inName", {"#bigint": "99"}), "DECODE")
 
     # Built mutants. Each must build, then diverge at its step of its witness.
-    MUTANTS = {
-        "inclusive_expiry": ("expiry", 4),
-        "capacity_off_by_one": ("saturation", 4),
-        "wrong_target": ("peer", 5),
-        "repeat_write": ("repeat", 3),
-        "ignored_rollback": ("rollback", 1),
-    }
-    kept = RUN / "divergences"
-    kept.mkdir()
-    for mutant, (witness, step) in MUTANTS.items():
-        mutant_exe = build_replay(mutant, mutant)
-        if not mutant_exe:
-            continue
-        trace = traces / f"{witness}_run.itf.json"
-        out = reject(mutant, mutant_exe, trace, "STATE_MISMATCH", f" step {step} action ")
-        shutil.copy(trace, kept / f"{mutant}.{witness}.seed{SEED}.itf.json")
-        (kept / f"{mutant}.diff.txt").write_text(out)
-    # The unmutated build replays cleanly again.
-    run("replay-restored", [exe, *named])
+    if faults:
+        kept = RUN / "divergences"
+        kept.mkdir()
+        for mutant, (witness, step) in MUTANTS.items():
+            mutant_exe = build_replay(mutant, mutant)
+            if not mutant_exe:
+                continue
+            trace = traces / f"{witness}_run.itf.json"
+            out = reject(mutant, mutant_exe, trace, "STATE_MISMATCH", f" step {step} action ")
+            shutil.copy(trace, kept / f"{mutant}.{witness}.seed{SEED}.itf.json")
+            (kept / f"{mutant}.diff.txt").write_text(out)
+        # The unmutated build replays cleanly again.
+        run("replay-restored", [exe, *named])
 
 # 7. An independent public consumer and the real CLI, checked and optimized.
 binaries = []

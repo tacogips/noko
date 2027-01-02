@@ -23,6 +23,7 @@ import tempfile
 import types
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[1] / "connector_base"))
 from source import altered, calls, procedure_lines  # noqa: E402
 
@@ -324,6 +325,7 @@ def traces_self_test():
         rejected(what, lambda: require_clean(code, text, 30, 99) is None)
 
 
+@fault_controls.rehearsal
 def divergence_self_test():
     """Stub probe outputs for each seeded defect."""
     trace = "/evidence/seed-1.itf.json"
@@ -343,6 +345,7 @@ def divergence_self_test():
         rejected("the first state", lambda: divergence(1, head.replace("step 2", "step 0") + line, trace, field))
 
 
+@fault_controls.rehearsal
 def assertion_self_test():
     """Stub test runner outputs for each seeded defect."""
     def header(message):
@@ -517,7 +520,7 @@ def private_access_checks(probe, evidence):
                         probe_path, f"gm.{name}", f"'{name}' is not {refusal} by 'gm'")
 
 
-def replay_controls(run, probe, traces, work, evidence, base_env, summary, launch=subprocess.run):
+def replay_controls(run, probe, traces, work, evidence, base_env, summary, faults, launch=subprocess.run):
     """Replay through the production decisions: clean first, then each seeded
     defect, clean last."""
     env = {"RAVEN_RUN_DIR": str(work)}
@@ -526,7 +529,7 @@ def replay_controls(run, probe, traces, work, evidence, base_env, summary, launc
     # The runner accepts a trace with no step, so the gate requires the steps and their exact number.
     steps = require_traces([(t.name, json.loads(t.read_text())) for t in traces])
     require_clean(*probe("replay-clean", [clean, *traces], False, env), len(traces), steps)
-    for mutant, (_, field) in MUTANTS.items():
+    for mutant, (_, field) in MUTANTS.items() if faults else ():
         binary = work / ("replay-" + mutant)
         run("replay-build-" + mutant, ["odin", "build", PKG / "replay", "-vet", check_modes.tool(),
                                          f"-define:GMAIL_MUTANT={mutant}", f"-out:{binary}"])
@@ -551,9 +554,11 @@ def replay_controls(run, probe, traces, work, evidence, base_env, summary, launc
         kept = len(json.loads(minimized.read_text())["states"]) - 1
         require_clean(*probe(f"minimized-{mutant}-clean", [clean, minimized], False, env), 1, kept)
         summary.setdefault("controls", {})[mutant] = {"trace": failing.name, "minimized": str(minimized.relative_to(ROOT))}
-    require_clean(*probe("replay-clean-final", [clean, *traces], False, env), len(traces), steps)
+    if faults:
+        require_clean(*probe("replay-clean-final", [clean, *traces], False, env), len(traces), steps)
 
 
+@fault_controls.rehearsal
 def sequence_self_test(folder):
     """The private access checks and then the whole replay sequence, as main runs
     them, with stubs for every process. folder is below ROOT and new."""
@@ -576,6 +581,8 @@ def sequence_self_test(folder):
             minimized.write_text(traces[0].read_text())
         return ""
 
+    fields = {name: field for name, (_, field) in MUTANTS.items()}
+
     def launch(argv, stdout, **options):
         binary, given = Path(argv[0]).name, argv[1:]
         if binary == "odin":
@@ -590,13 +597,13 @@ def sequence_self_test(folder):
             taken = sum(len(json.loads(Path(t).read_text())["states"]) - 1 for t in given)
             stdout.write(f"{OWNERSHIP}\ngmail replay runs={len(given)} steps={taken}\n")
             return types.SimpleNamespace(returncode=0)
-        field = MUTANTS[binary.removeprefix("replay-")][1]
+        field = fields[binary.removeprefix("replay-")]
         stdout.write(f"{OWNERSHIP}\n{given[0]} step 1 action page kind STATE_MISMATCH\n  field {field}: expected 1 actual 2\n")
         return types.SimpleNamespace(returncode=1)
 
     probe = caller_probe(folder, summary, {}, launch)
     private_access_checks(probe, folder)
-    replay_controls(run, probe, traces, folder, folder, {}, summary, launch)
+    replay_controls(run, probe, traces, folder, folder, {}, summary, True, launch)
     steps = {step["name"]: step for step in summary["steps"]}
     final = steps.get("replay-clean-final")
     log = (folder / "replay-clean-final.log").read_text()
@@ -611,6 +618,14 @@ def sequence_self_test(folder):
         raise RuntimeError(f"sequence: recorded steps {steps}")
     if prepared != list(PRIVATE_NAMES) or set(summary.get("controls", {})) != set(MUTANTS):
         raise RuntimeError(f"sequence: {prepared} {summary.get('controls')}")
+
+    ordinary = folder / "ordinary"
+    ordinary.mkdir()
+    clean_summary = {"steps": []}
+    clean_probe = caller_probe(ordinary, clean_summary, {}, launch)
+    replay_controls(run, clean_probe, traces, ordinary, ordinary, {}, clean_summary, False, launch)
+    if [step["name"] for step in clean_summary["steps"]] != ["replay-clean"] or "controls" in clean_summary:
+        raise RuntimeError(f"sequence: ordinary replay recorded {clean_summary}")
 
 
 def limits_self_test():
@@ -630,7 +645,14 @@ def limits_self_test():
     access_self_test()
 
 
+LEAN_STALE_GUARD = "  else if p.gen ≠ s.gen ∨ p.cur ≠ s.head then none\n"
+
+
 def main():
+    faults = fault_controls.wanted("verify:mail-collection", [
+        ("Lean stale guard", PKG / "proofs/Gmail.lean", LEAN_STALE_GUARD),
+        *fault_controls.defines("GMAIL_MUTANT", MUTANTS, PKG),
+    ])
     limits_self_test()
     os.chdir(ROOT)
     scratch_root = os.environ.get("RAVEN_RUN_DIR")
@@ -744,17 +766,18 @@ def main():
     for theorem in THEOREMS:
         require("theorem " + theorem in code, "missing theorem " + theorem)
     run("lean", [raven, "lean", "prove", lean])
-    guard = "  else if p.gen ≠ s.gen ∨ p.cur ≠ s.head then none\n"
-    require(source_bytes.decode().count(guard) == 1, "stale guard line not found exactly once")
-    mutated = evidence / "GmailNoStaleGuard.lean"
-    mutated.write_text(source_bytes.decode().replace(guard, ""))
-    code, text = probe("lean-mutant", [raven, "lean", "prove", mutated], True)
-    require(proof_failure(code, text, mutated, mutated.read_text()),
-            "the stale guard mutation did not leave the goal of stale_refused unsolved")
-    require("sorry" not in text, "mutant run reported a placeholder")
-    require(lean.read_bytes() == source_bytes and hashlib.sha256(lean.read_bytes()).hexdigest() ==
-            hashlib.sha256(source_bytes).hexdigest(), "the proof source changed")
-    run("lean-restored", [raven, "lean", "prove", lean])
+    if faults:
+        guard = LEAN_STALE_GUARD
+        require(source_bytes.decode().count(guard) == 1, "stale guard line not found exactly once")
+        mutated = evidence / "GmailNoStaleGuard.lean"
+        mutated.write_text(source_bytes.decode().replace(guard, ""))
+        code, text = probe("lean-mutant", [raven, "lean", "prove", mutated], True)
+        require(proof_failure(code, text, mutated, mutated.read_text()),
+                "the stale guard mutation did not leave the goal of stale_refused unsolved")
+        require("sorry" not in text, "mutant run reported a placeholder")
+        require(lean.read_bytes() == source_bytes and hashlib.sha256(lean.read_bytes()).hexdigest() ==
+                hashlib.sha256(source_bytes).hexdigest(), "the proof source changed")
+        run("lean-restored", [raven, "lean", "prove", lean])
 
     # Unit tests, both configurations and modes, bad memory fatal, exact counts.
     flags = ["-vet", "-debug", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1"]
@@ -765,7 +788,7 @@ def main():
             match = re.search(r"Finished (\d+) tests?", text)
             require(match is not None and int(match.group(1)) == UNIT_COUNT[config],
                     f"unit-{config}-{mode} ran {match.group(1) if match else 'no'} tests, wanted {UNIT_COUNT[config]}")
-    for mutant, (test, _) in MUTANTS.items():
+    for mutant, (test, _) in MUTANTS.items() if faults else ():
         # A build failure is fatal here, never a rejection of the defect.
         binary = work / f"unit-{mutant}"
         run("unit-build-" + mutant, ["odin", "build", PKG, "-build-mode:test", "-vet", "-o:none", f"-define:GMAIL_MUTANT={mutant}",
@@ -802,7 +825,7 @@ def main():
                                     "--out-itf", str(target)])
         traces.append(target)
 
-    replay_controls(run, probe, traces, work, evidence, base_env, summary)
+    replay_controls(run, probe, traces, work, evidence, base_env, summary, faults)
     summary["coverage"] = {"witnesses": len(WITNESSES), "seeds": SEEDS + 1, "steps_per_seed": STEPS}
 
     # Real processes. The shipping noko and the fixture driver in checked and speed builds.

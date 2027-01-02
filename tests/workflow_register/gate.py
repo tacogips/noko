@@ -13,6 +13,7 @@ import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 from workflow_process import ScriptedTests, test_build, test_launches, test_run  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[1] / "web_editor"))
@@ -33,6 +34,10 @@ WITNESSES = ["overwrite", "duplicate", "ownership", "deleted", "proposal", "miss
              "digest_mismatch", "apply_replay", "conflict"]
 MUTANTS = (("allow_duplicate_without_overwrite", "duplicate"), ("mutate_on_dry_run", "proposal"),
            ("skip_digest_pin_check", "digest_mismatch"), ("skip_session_evidence_check", "missing_session"))
+
+faults = fault_controls.wanted("verify:workflow-register", fault_controls.defines(
+    "REGISTER_MUTANT", (row[0] for row in MUTANTS), "tests/workflow_register/replay"))
+
 HOST_TESTS = ["main." + name for name in (
     "lifecycle_dispatch_takes_register_and_self_improve_exactly",
     "workflow_register_limits_match_production",
@@ -149,11 +154,12 @@ require(all(p.is_file() for p in named) and len(list(traces.glob("*.itf.json")))
 replay = RUN / "replay"
 run("replay-build", ["odin", "build", REPLAY, *check_modes.plain(), "-vet", "-vet-packages:main,workflowregister", f"-out:{replay}"])
 run("replay", [replay, *named])
-for mutant, witness in MUTANTS:
-    exe = RUN / f"replay-{mutant}"
-    run(f"build-{mutant}", ["odin", "build", REPLAY, *check_modes.plain(), f"-define:REGISTER_MUTANT={mutant}", f"-out:{exe}"])
-    out = run(f"mutant-{mutant}", [exe, traces / f"{witness}_run.itf.json"], expect=(1,))
-    require("step 2 action" in out and "STATE_MISMATCH" in out, f"mutant {mutant} did not diverge at step 2")
+if faults:
+    for mutant, witness in MUTANTS:
+        exe = RUN / f"replay-{mutant}"
+        run(f"build-{mutant}", ["odin", "build", REPLAY, *check_modes.plain(), f"-define:REGISTER_MUTANT={mutant}", f"-out:{exe}"])
+        out = run(f"mutant-{mutant}", [exe, traces / f"{witness}_run.itf.json"], expect=(1,))
+        require("step 2 action" in out and "STATE_MISMATCH" in out, f"mutant {mutant} did not diverge at step 2")
 
 # Checked native tests with exact counts, then the real executables.
 binaries = unit_stage()

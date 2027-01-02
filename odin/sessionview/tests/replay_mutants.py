@@ -14,6 +14,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
+import fault_controls  # noqa: E402
+
 work = Path(sys.argv[1])
 
 # mutant, trace, field the mismatch must name
@@ -26,6 +29,10 @@ MUTANTS = [
     ("secondread", "familySuccessTest", "readEnabled"),
     ("failsettle", "failedSettlementTest", "viewed"),
 ]
+
+faults = fault_controls.wanted("verify:graphql-session-views", fault_controls.defines(
+    "VIEWS_MUTANT", (row[0] for row in MUTANTS), "odin/sessionview"))
+
 CLEAN = [
     "familySuccessTest", "resultSuccessTest", "progressSuccessTest", "foreignFieldTest", "foreignSubjectTest",
     "changedTupleTest", "mutationDeniedTest", "foreignIdentityTest", "skippedRootTest", "missingRefusalTest",
@@ -48,17 +55,18 @@ for name in CLEAN:
         sys.exit(f"The clean replay must accept {trace.name} (exit {code})\n{output}")
 print(f"Clean replay accepted {len(CLEAN)} traces")
 
-for mutant, name, field in MUTANTS:
+for mutant, name, field in MUTANTS if faults else ():
     code, output = replay(f"views-replay-{mutant}", work / f"{name}.itf.json")
     if code != 1 or "STATE_MISMATCH" not in output or field not in output:
         sys.exit(f"The {mutant} mutant must be rejected on {field} (exit {code})\n{output}")
     print(f"Mutant {mutant} rejected")
 
 # The clean replay accepts every trace again after the mutant runs.
-for name in ("familySuccessTest", "staleRefusalTest", "failedSettlementTest"):
-    code, output = replay("views-replay", work / f"{name}.itf.json")
-    if code != 0:
-        sys.exit(f"The clean replay must accept {name} again (exit {code})\n{output}")
+if faults:
+    for name in ("familySuccessTest", "staleRefusalTest", "failedSettlementTest"):
+        code, output = replay("views-replay", work / f"{name}.itf.json")
+        if code != 0:
+            sys.exit(f"The clean replay must accept {name} again (exit {code})\n{output}")
 
 # An edited expected value must be rejected by the clean replay.
 path = work / "familySuccessTest.itf.json"

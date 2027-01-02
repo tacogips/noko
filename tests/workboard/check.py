@@ -13,6 +13,7 @@ import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 import native_tests  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -34,6 +35,8 @@ CONTROLS = {
 
 
 def main():
+    faults = fault_controls.wanted("verify:workboard", fault_controls.defines(
+        "WORKBOARD_MUTANT", CONTROLS, PKG))
     os.chdir(ROOT)
     scratch_root = os.environ.get("RAVEN_RUN_DIR")
     if not scratch_root:
@@ -100,11 +103,12 @@ def main():
                         ["-vet", f"-o:{mode}", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                          "-define:ODIN_TEST_THREADS=1", "-define:WORKBOARD_READ_BARRIER=true"], STORE_CASES)
     # Seeded defects make exactly the intended unit test fail.
-    for mutant, (test, _) in CONTROLS.items():
-        text = run("pure-control-" + mutant,
-                   ["odin", "test", PKG, "-vet", "-o:none", f"-define:WORKBOARD_MUTANT={mutant}",
-                    "-define:ODIN_TEST_THREADS=1", f"-out:{work}/pure-{mutant}"], expect_fail=True)
-        require(test in text, f"control {mutant} did not fail {test}")
+    if faults:
+        for mutant, (test, _) in CONTROLS.items():
+            text = run("pure-control-" + mutant,
+                       ["odin", "test", PKG, "-vet", "-o:none", f"-define:WORKBOARD_MUTANT={mutant}",
+                        "-define:ODIN_TEST_THREADS=1", f"-out:{work}/pure-{mutant}"], expect_fail=True)
+            require(test in text, f"control {mutant} did not fail {test}")
 
     # Typed consumer on real private directories, both modes.
     for mode, extra in check_modes.select((("none", ["-debug"]), ("speed", []))):
@@ -146,30 +150,31 @@ def main():
     clean = work / "replay-clean"
     run("replay-build-clean", ["odin", "build", PKG / "replay", "-vet", check_modes.tool(), f"-out:{clean}"])
     run("replay-clean", [clean, *traces], env={"RAVEN_RUN_DIR": str(work)})
-    for mutant, (_, field) in CONTROLS.items():
-        binary = work / ("replay-" + mutant)
-        run("replay-build-" + mutant, ["odin", "build", PKG / "replay", "-vet", check_modes.tool(),
-                                         f"-define:WORKBOARD_MUTANT={mutant}", f"-out:{binary}"])
-        failing = None
-        for trace in traces:
-            log = evidence / f"control-{mutant}-{trace.stem}.log"
-            with log.open("x") as output:
-                result = subprocess.run([str(binary), str(trace)], stdout=output, stderr=subprocess.STDOUT,
-                                        env=dict(os.environ, RAVEN_RUN_DIR=str(work)), timeout=900)
-            if result.returncode != 0 and field in log.read_text(errors="replace"):
-                failing = trace
-                break
-        require(failing is not None, f"control {mutant} never failed the {field} comparison")
-        minimized = evidence / f"minimized-{mutant}.itf.json"
-        run("shrink-" + mutant, [ROOT / ".raven" / "raven", "quint", "shrink", failing, minimized, "--runner", binary],
-            env={"RAVEN_RUNNER_BIN": str(binary), "RAVEN_RUN_DIR": str(work)})
-        # The minimized trace still fails the mutant and passes the clean build.
-        run("minimized-" + mutant + "-fails", [binary, minimized], expect_fail=True, env={"RAVEN_RUN_DIR": str(work)})
-        run("minimized-" + mutant + "-clean", [clean, minimized], env={"RAVEN_RUN_DIR": str(work)})
-        summary.setdefault("controls", {})[mutant] = {"trace": failing.name, "seed_or_witness": failing.stem,
-                                                       "minimized": str(minimized.relative_to(ROOT))}
-    # Clean replay again after all controls.
-    run("replay-clean-final", [clean, *traces], env={"RAVEN_RUN_DIR": str(work)})
+    if faults:
+        for mutant, (_, field) in CONTROLS.items():
+            binary = work / ("replay-" + mutant)
+            run("replay-build-" + mutant, ["odin", "build", PKG / "replay", "-vet", check_modes.tool(),
+                                             f"-define:WORKBOARD_MUTANT={mutant}", f"-out:{binary}"])
+            failing = None
+            for trace in traces:
+                log = evidence / f"control-{mutant}-{trace.stem}.log"
+                with log.open("x") as output:
+                    result = subprocess.run([str(binary), str(trace)], stdout=output, stderr=subprocess.STDOUT,
+                                            env=dict(os.environ, RAVEN_RUN_DIR=str(work)), timeout=900)
+                if result.returncode != 0 and field in log.read_text(errors="replace"):
+                    failing = trace
+                    break
+            require(failing is not None, f"control {mutant} never failed the {field} comparison")
+            minimized = evidence / f"minimized-{mutant}.itf.json"
+            run("shrink-" + mutant, [ROOT / ".raven" / "raven", "quint", "shrink", failing, minimized, "--runner", binary],
+                env={"RAVEN_RUNNER_BIN": str(binary), "RAVEN_RUN_DIR": str(work)})
+            # The minimized trace still fails the mutant and passes the clean build.
+            run("minimized-" + mutant + "-fails", [binary, minimized], expect_fail=True, env={"RAVEN_RUN_DIR": str(work)})
+            run("minimized-" + mutant + "-clean", [clean, minimized], env={"RAVEN_RUN_DIR": str(work)})
+            summary.setdefault("controls", {})[mutant] = {"trace": failing.name, "seed_or_witness": failing.stem,
+                                                           "minimized": str(minimized.relative_to(ROOT))}
+        # Clean replay again after all controls.
+        run("replay-clean-final", [clean, *traces], env={"RAVEN_RUN_DIR": str(work)})
     summary["coverage"] = {"witnesses": len(traces) - SEEDS, "seeds": SEEDS, "steps_per_seed": STEPS}
     (evidence / "summary.json").write_text(json.dumps(summary, indent=2))
     print("workboard check passed", (evidence / "summary.json").relative_to(ROOT))

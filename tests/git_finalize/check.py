@@ -23,6 +23,7 @@ import tempfile
 import time
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin/gitfinalize"
@@ -54,6 +55,10 @@ REPLAY_CONTROLS = {
 
 
 def main():
+    faults = fault_controls.wanted("verify:git-finalize", [
+        ("Lean false theorem", PKG / "proofs/Verified.lean", "end Verified"),
+        *fault_controls.defines("GITFINALIZE_MUTANT", dict.fromkeys([*UNIT_CONTROLS, *REPLAY_CONTROLS]), PKG),
+    ])
     os.chdir(ROOT)
     scratch = os.environ.get("RAVEN_RUN_DIR")
     if not scratch:
@@ -114,16 +119,17 @@ def main():
         require(re.search(r"\b" + word + r"\b", body) is None, "proof uses " + word)
     text = run("lean", [ROOT / ".raven/raven", "lean", "prove", lean])
     require("sorryAx" not in text, "proof depends on sorryAx")
-    broken = work / "VerifiedFalse.lean"
-    broken.write_text(lean.read_text().replace("end Verified", "example : observe true Phase.pending Tip.isC = Act.sendCas := by decide\n\nend Verified"))
-    text = run("lean-false-theorem", [ROOT / ".raven/raven", "lean", "prove", broken], expect_fail=True)
-    require("error" in text.lower(), "a false statement was accepted by the prover")
+    if faults:
+        broken = work / "VerifiedFalse.lean"
+        broken.write_text(lean.read_text().replace("end Verified", "example : observe true Phase.pending Tip.isC = Act.sendCas := by decide\n\nend Verified"))
+        text = run("lean-false-theorem", [ROOT / ".raven/raven", "lean", "prove", broken], expect_fail=True)
+        require("error" in text.lower(), "a false statement was accepted by the prover")
 
     # ---- unit tests (checked memory, both modes) and seeded defects -------------------------------------------------
     for mode in check_modes.select(("none", "speed")):
         run(f"unit-{mode}", ["odin", "test", PKG, "-vet", f"-o:{mode}", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                              "-define:ODIN_TEST_THREADS=1", f"-out:{work}/unit-{mode}"])
-    for mutant, test in UNIT_CONTROLS.items():
+    for mutant, test in UNIT_CONTROLS.items() if faults else ():
         text = run("unit-control-" + mutant, ["odin", "test", PKG, "-vet", "-o:none", f"-define:GITFINALIZE_MUTANT={mutant}",
                                                 "-define:ODIN_TEST_THREADS=1", f"-out:{work}/unit-control-{mutant}"], expect_fail=True)
         require(test in text, f"control {mutant} did not fail {test}")
@@ -170,7 +176,7 @@ def main():
     clean = work / "replay-clean"
     run("replay-build-clean", ["odin", "build", PKG / "replay", "-vet", check_modes.tool(), f"-out:{clean}"])
     run("replay-clean", [clean, *traces])
-    for mutant, field in REPLAY_CONTROLS.items():
+    for mutant, field in REPLAY_CONTROLS.items() if faults else ():
         binary = work / ("replay-" + mutant)
         run("replay-build-" + mutant, ["odin", "build", PKG / "replay", "-vet", check_modes.tool(), f"-define:GITFINALIZE_MUTANT={mutant}", f"-out:{binary}"])
         failing = None
@@ -183,7 +189,8 @@ def main():
                 break
         require(failing is not None, f"replay control {mutant} never failed the {field} comparison")
         run(f"replay-control-{mutant}-restored", [clean, failing])
-    run("replay-clean-final", [clean, *traces])
+    if faults:
+        run("replay-clean-final", [clean, *traces])
 
     # ---- real CLI binaries over private local repositories ---------------------------------------------------------
     built = {}

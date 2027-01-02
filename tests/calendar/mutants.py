@@ -12,6 +12,9 @@ import types
 import check
 import evidence
 
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import fault_controls  # noqa: E402
+
 # What each defect must be seen to do: {case: the observation that fails}.
 MUTANTS = {
     "replay_unknown": {"lost_answer": "lost_answer/create/repeated"},
@@ -82,6 +85,9 @@ def main():
     evidence.self_test()
     bearer_stub()
     lifecycle_stub()
+    if not fault_controls.wanted("verify:calendar", fault_controls.defines(
+        "CALENDAR_MUTANT", MUTANTS, "odin/connectors/calendar")):
+        return
     directory = Path(sys.argv[1]).resolve()
     directory.mkdir(parents=True, mode=0o700)
     names = ["", *MUTANTS]

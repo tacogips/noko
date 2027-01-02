@@ -14,6 +14,7 @@ import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 MODEL = "tests/task_command/TaskCommand.qnt"
@@ -137,7 +138,7 @@ def custody_replay(binary, path, log):
     return None
 
 
-def check_custody_replay(run, traces, mutant_tree, replay, evidence):
+def check_custody_replay(run, traces, mutant_tree, replay, evidence, faults):
     run("quint-custody-check", [".raven/raven", "quint", "check", CUSTODY_MODEL])
     directed = traces("custody-directed", ["test", CUSTODY_MODEL, "--backend", "rust", "--match", "_run$",
                                            "--seed", str(SEEDS[0])])
@@ -153,6 +154,12 @@ def check_custody_replay(run, traces, mutant_tree, replay, evidence):
     minimal = ROOT / "tests/task_command/custody_regressions/early-send.itf.json"
     need(custody_replay(replay, minimal, evidence / "custody-minimized-early-send.log") is None,
          "minimal early-send regression failed")
+    if not faults:
+        for regression in sorted(minimal.parent.glob("successor-*.itf.json")):
+            log = evidence / f"{regression.stem}-minimized-clean.log"
+            need(custody_replay(replay, regression, log) is None, f"minimal trace failed, log {log}")
+        print(f"Work custody passed: {len(directed)} directed and {len(seeded)} seeded traces")
+        return
     variants = [(CUSTODY_SOURCE, name, mutant) for name, mutant in CUSTODY_MUTANTS.items()]
     variants += [(SUCCESSOR_SOURCE, name, mutant) for name, mutant in SUCCESSOR_MUTANTS.items()]
     variants.append((RUN_DECIDE, "successor-expired-publication", SUCCESSOR_STALE_MUTANT))
@@ -189,7 +196,21 @@ def need(cond, message):
         raise SystemExit(f"task command check failed: {message}")
 
 
+VERSION_STEP = "version := s.version + 1 }"
+RUN_FENCE_STEP = "fence := s.fence + 1, leaseHeld := true }"
+
+
 def main():
+    faults = fault_controls.wanted("verify:task-command-parity", [
+        ("Lean command version", PROOF, VERSION_STEP),
+        ("Lean run fence", RUN_PROOF, RUN_FENCE_STEP),
+        ("command fence", DECIDE, GUARD),
+        ("run lease", RUN_DECIDE, RUN_GUARD),
+        ("selector admission", SELECT_SOURCE, SELECT_GUARD),
+        ("successor expired publication", RUN_DECIDE, SUCCESSOR_STALE_MUTANT[0]),
+        *((f"custody {name}", CUSTODY_SOURCE, row[0]) for name, row in CUSTODY_MUTANTS.items()),
+        *((f"successor {name}", SUCCESSOR_SOURCE, row[0]) for name, row in SUCCESSOR_MUTANTS.items()),
+    ])
     os.chdir(ROOT)
     need(bool(os.environ.get("RAVEN_RUN_DIR")), "run through .raven/raven builds run")
     work = Path(os.environ["RAVEN_RUN_DIR"]).resolve() / "task-command"
@@ -223,11 +244,12 @@ def main():
     for banned in ("sorry", "admit", "axiom", "native_decide"):
         need(re.search(r"\b" + banned + r"\b", text) is None, "proof uses " + banned)
     run("lean", [".raven/raven", "lean", "prove", PROOF])
-    step = "version := s.version + 1 }"
-    need(text.count(step) == 1, "the version step of the proof moved")
-    weak = work / "Weak.lean"
-    weak.write_text(text.replace(step, "version := s.version + 2 }"))
-    run("lean-weakened", [".raven/raven", "lean", "prove", weak], expect_fail=True)
+    if faults:
+        step = VERSION_STEP
+        need(text.count(step) == 1, "the version step of the proof moved")
+        weak = work / "Weak.lean"
+        weak.write_text(text.replace(step, "version := s.version + 2 }"))
+        run("lean-weakened", [".raven/raven", "lean", "prove", weak], expect_fail=True)
 
     for mode in check_modes.select(("none", "speed")):
         label = f"unit-taskcommand-{mode}"
@@ -300,17 +322,18 @@ def main():
         shutil.copytree(ROOT / relative, tree / relative)
         return tree
 
-    tree = mutant_tree("mutant", "replay")
-    source = tree / DECIDE
-    body = source.read_text()
-    need(body.count(GUARD) == 1, "the fence mutant no longer matches the source")
-    source.write_text(body.replace(GUARD, ""))
-    binary = tree / "replay-bin"
-    run("mutant-build", ["odin", "build", tree / "tests/task_command/replay", *check_modes.plain(), f"-out:{binary}"])
-    witness = [p for p in directed if p.name.startswith(PREDICTED[0])]
-    need(bool(witness), "the predicted witness is missing")
-    bad = diverges(binary, witness[0], log=evidence / "mutant-replay.log")
-    need(bad is not None and bad[0] == PREDICTED[1], f"the fence mutant did not fail as predicted: {bad}")
+    if faults:
+        tree = mutant_tree("mutant", "replay")
+        source = tree / DECIDE
+        body = source.read_text()
+        need(body.count(GUARD) == 1, "the fence mutant no longer matches the source")
+        source.write_text(body.replace(GUARD, ""))
+        binary = tree / "replay-bin"
+        run("mutant-build", ["odin", "build", tree / "tests/task_command/replay", *check_modes.plain(), f"-out:{binary}"])
+        witness = [p for p in directed if p.name.startswith(PREDICTED[0])]
+        need(bool(witness), "the predicted witness is missing")
+        bad = diverges(binary, witness[0], log=evidence / "mutant-replay.log")
+        need(bad is not None and bad[0] == PREDICTED[1], f"the fence mutant did not fail as predicted: {bad}")
 
     run("deps-run-replay", [*deps, "tests/task_command/run_replay", "--require", "odin/taskcommand",
                             "--forbid", "odin/taskreconcile", "--forbid", "odin/cmd"])
@@ -318,11 +341,12 @@ def main():
     for banned in ("sorry", "admit", "axiom", "native_decide"):
         need(re.search(r"\b" + banned + r"\b", proof) is None, "run proof uses " + banned)
     run("lean-run", [".raven/raven", "lean", "prove", RUN_PROOF])
-    advance = "fence := s.fence + 1, leaseHeld := true }"
-    need(proof.count(advance) == 1, "the start step of the run proof moved")
-    weak = work / "WeakRun.lean"
-    weak.write_text(proof.replace(advance, "fence := s.fence + 2, leaseHeld := true }"))
-    run("lean-run-weakened", [".raven/raven", "lean", "prove", weak], expect_fail=True)
+    if faults:
+        advance = RUN_FENCE_STEP
+        need(proof.count(advance) == 1, "the start step of the run proof moved")
+        weak = work / "WeakRun.lean"
+        weak.write_text(proof.replace(advance, "fence := s.fence + 2, leaseHeld := true }"))
+        run("lean-run-weakened", [".raven/raven", "lean", "prove", weak], expect_fail=True)
 
     run("quint-run-check", [".raven/raven", "quint", "check", RUN_MODEL])
     run_directed = traces("run-directed", ["test", RUN_MODEL, "--backend", "rust", "--match", "_run$",
@@ -342,40 +366,41 @@ def main():
             bad = diverges(replay, path, RUN_OBSERVED)
             need(bad is None, bad and bad[1])
 
-    tree = mutant_tree("run-mutant", "run_replay")
-    source = tree / RUN_DECIDE
-    body = source.read_text()
-    need(body.count(RUN_GUARD) == 1, "the lease mutant no longer matches the source")
-    source.write_text(body.replace(RUN_GUARD, ""))
-    binary = tree / "replay-bin"
-    run("run-mutant-build", ["odin", "build", tree / "tests/task_command/run_replay", *check_modes.plain(), f"-out:{binary}"])
-    witness = [p for p in run_directed if p.name.startswith(RUN_PREDICTED[0])]
-    need(bool(witness), "the predicted run witness is missing")
-    bad = diverges(binary, witness[0], RUN_OBSERVED, evidence / "run-mutant-replay.log")
-    need(bad is not None and bad[0] == RUN_PREDICTED[1], f"the lease mutant did not fail as predicted: {bad}")
+    if faults:
+        tree = mutant_tree("run-mutant", "run_replay")
+        source = tree / RUN_DECIDE
+        body = source.read_text()
+        need(body.count(RUN_GUARD) == 1, "the lease mutant no longer matches the source")
+        source.write_text(body.replace(RUN_GUARD, ""))
+        binary = tree / "replay-bin"
+        run("run-mutant-build", ["odin", "build", tree / "tests/task_command/run_replay", *check_modes.plain(), f"-out:{binary}"])
+        witness = [p for p in run_directed if p.name.startswith(RUN_PREDICTED[0])]
+        need(bool(witness), "the predicted run witness is missing")
+        bad = diverges(binary, witness[0], RUN_OBSERVED, evidence / "run-mutant-replay.log")
+        need(bad is not None and bad[0] == RUN_PREDICTED[1], f"the lease mutant did not fail as predicted: {bad}")
 
-    tree = mutant_tree("selector-mutant", "run_replay")
-    source = tree / SELECT_SOURCE
-    healthy = (ROOT / SELECT_SOURCE).read_bytes()
-    body = source.read_text()
-    need(body.count(SELECT_GUARD) == 1, "the selector mutant no longer matches the source")
-    source.write_text(body.replace(SELECT_GUARD, SELECT_BYPASS))
-    binary = tree / "replay-bin"
-    run("selector-mutant-build",
-        ["odin", "build", tree / "tests/task_command/run_replay", *check_modes.plain(), f"-out:{binary}"])
-    witness = [p for p in run_directed if p.name.startswith(SELECT_PREDICTED[0])]
-    need(bool(witness), "the predicted selector witness is missing")
-    clean_log = evidence / "selector-replay.log"
-    bad = diverges(replay, witness[0], RUN_OBSERVED, clean_log)
-    need(bad is None, bad and bad[1])
-    mutant_log = evidence / "selector-mutant-replay.log"
-    bad = diverges(binary, witness[0], RUN_OBSERVED, mutant_log)
-    need(bad is not None and bad[0] == SELECT_PREDICTED[1], f"selector mutant diverged at the wrong state: {bad}")
-    with mutant_log.open("a") as log:
-        print(bad[1], file=log)
-    need((ROOT / SELECT_SOURCE).read_bytes() == healthy, "the selector mutant changed production")
+        tree = mutant_tree("selector-mutant", "run_replay")
+        source = tree / SELECT_SOURCE
+        healthy = (ROOT / SELECT_SOURCE).read_bytes()
+        body = source.read_text()
+        need(body.count(SELECT_GUARD) == 1, "the selector mutant no longer matches the source")
+        source.write_text(body.replace(SELECT_GUARD, SELECT_BYPASS))
+        binary = tree / "replay-bin"
+        run("selector-mutant-build",
+            ["odin", "build", tree / "tests/task_command/run_replay", *check_modes.plain(), f"-out:{binary}"])
+        witness = [p for p in run_directed if p.name.startswith(SELECT_PREDICTED[0])]
+        need(bool(witness), "the predicted selector witness is missing")
+        clean_log = evidence / "selector-replay.log"
+        bad = diverges(replay, witness[0], RUN_OBSERVED, clean_log)
+        need(bad is None, bad and bad[1])
+        mutant_log = evidence / "selector-mutant-replay.log"
+        bad = diverges(binary, witness[0], RUN_OBSERVED, mutant_log)
+        need(bad is not None and bad[0] == SELECT_PREDICTED[1], f"selector mutant diverged at the wrong state: {bad}")
+        with mutant_log.open("a") as log:
+            print(bad[1], file=log)
+        need((ROOT / SELECT_SOURCE).read_bytes() == healthy, "the selector mutant changed production")
 
-    check_custody_replay(run, traces, mutant_tree, replay, evidence)
+    check_custody_replay(run, traces, mutant_tree, replay, evidence, faults)
 
     binaries = []
     for mode in check_modes.select(("none", "speed")):
@@ -391,8 +416,12 @@ def main():
                                 check_modes.tool(), "-define:NOKO_CATALOG_DURABILITY_PROBE=true", f"-out:{probe}"])
     print(run("data-pin-drift", [sys.executable, "-B", "tests/task_command/data_process.py",
                                  work / "data-pin-drift", "--pin-probe", probe]))
-    print(f"task command passed: {len(directed) + len(run_directed)} directed and "
-          f"{len(seeded) + len(run_seeded)} seeded traces, 3 mutants")
+    if faults:
+        print(f"task command passed: {len(directed) + len(run_directed)} directed and "
+              f"{len(seeded) + len(run_seeded)} seeded traces, 3 mutants")
+    else:
+        print(f"task command passed: {len(directed) + len(run_directed)} directed and "
+              f"{len(seeded) + len(run_seeded)} seeded traces")
 
 
 if __name__ == "__main__":
