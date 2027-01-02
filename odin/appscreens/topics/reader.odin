@@ -153,10 +153,11 @@ read_part :: proc(r: ^Reader, part: Part, now: Stamp) {
 		r.dirty = true
 	case .Busy:
 		k.again = true
-		k.busy += 1
+		if k.busy < BUSY_LIMIT {k.busy += 1}
 		if k.busy >= BUSY_LIMIT && complain(k, "in use by another program.") {r.dirty = true}
 	case .Failed:
 		k.again = true
+		k.busy = 0
 		if complain(k, appmodel.problem_text(&why)) {r.dirty = true}
 	}
 }
