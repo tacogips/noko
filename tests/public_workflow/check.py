@@ -540,8 +540,8 @@ def main():
     for name, scenario in (("cancel", stop_stalled), ("revoke", revoke), ("between", revoke_between_effects), ("uncertain", uncertain)):
         with ExitStack() as stack:
             scenario(Case(work / name, stock, binary, stack), stack)
-    patch(staged / "odin/runhost/native_host_darwin.odin", "allowed := valid && id == slot.identity",
-          "_ = valid\n\t_ = id\n\tallowed := true")
+    patch(staged / "odin/runhost/native_host_darwin.odin", "id, valid := slot.adapter.identity(slot.adapter.ctx, slot.op, slot.view)\n\t\tallowed = valid && id == slot.identity",
+          "id, valid := slot.adapter.identity(slot.adapter.ctx, slot.op, slot.view)\n\t\tallowed = valid && id == slot.identity || slot.op == .Public_Search")
     mutant = compile_fixture(staged, "revocation-mutant")
     mutation = work / "mutant"
     env = dict(os.environ)
