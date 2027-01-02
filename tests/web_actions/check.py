@@ -25,6 +25,7 @@ import tempfile
 import time
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
@@ -1226,6 +1227,9 @@ def terminated(number, _):
 
 
 def main():
+    faults = fault_controls.wanted("verify:web-instance-actions", [
+        (name, "odin/webactions/transition.odin", old) for name, (old, *_) in MUTANTS.items()
+    ])
     for number in (signal.SIGTERM, signal.SIGHUP):
         if signal.getsignal(number) != signal.SIG_IGN:
             signal.signal(number, terminated)
@@ -1432,7 +1436,7 @@ def main():
                 lambda states, at=at, find=find, gen=gen: find(states[at]).update(gen={"#bigint": gen}),
                 "DECODE generation bounds\n")
 
-    for name, (old, new, witness, field, state) in MUTANTS.items():
+    for name, (old, new, witness, field, state) in MUTANTS.items() if faults else ():
         tree = work / f"mutant-{name}"
         package = tree / "odin/webactions"
         package.mkdir(parents=True)

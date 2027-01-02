@@ -13,6 +13,7 @@ import traceback
 
 import check
 import mutation
+import fault_controls  # noqa: E402
 
 MUTANTS = {
     "denied_as_empty": "calendar_denied",
@@ -85,13 +86,16 @@ def deadline_controls():
 
 
 def main():
+    mutation.validate_arguments(sys.argv[1:])
     mutation.self_test()
     deadline_controls()
-    mutation.controls(
-        sys.argv[1:], MUTANTS,
-        lambda directory, name: mutation.build_driver(directory, name, check.HERE / "driver", check.ROOT,
-                                                      check.PROCESS_LIMIT),
-        lambda driver, directory: check.run_cases(driver, driver, directory, CASES))
+    if fault_controls.wanted("verify:apple-read", fault_controls.defines(
+            "APPLE_MUTANT", MUTANTS, "odin/connectors/apple")):
+        mutation.controls(
+            sys.argv[1:], MUTANTS,
+            lambda directory, name: mutation.build_driver(directory, name, check.HERE / "driver", check.ROOT,
+                                                          check.PROCESS_LIMIT),
+            lambda driver, directory: check.run_cases(driver, driver, directory, CASES))
 
 
 if __name__ == "__main__":

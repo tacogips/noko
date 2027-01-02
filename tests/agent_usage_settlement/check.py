@@ -15,6 +15,7 @@ import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = 'tests/agent_usage_settlement'
@@ -63,6 +64,9 @@ def main():
 
 
 def run_gate(scratch, logs):
+    faults = fault_controls.wanted("test:agentusage", [
+        (name, ROOT / rel, old) for name, rel, old, *_ in MUTANTS
+    ])
     env = dict(os.environ, TMPDIR=str(scratch), TMP=str(scratch), TEMP=str(scratch))
 
     def run(name, args, extra=None, expect_ok=True):
@@ -124,7 +128,7 @@ def run_gate(scratch, logs):
     shutil.copytree(ROOT / 'vendor/miko', tree / 'vendor/miko', symlinks=True)
     shutil.copytree(ROOT / REPLAY, tree / REPLAY)
 
-    for name, rel, old, new, witness, mismatch in MUTANTS:
+    for name, rel, old, new, witness, mismatch in MUTANTS if faults else ():
         listing = logs / f'{name}.txt'
         listing.write_text(f'{traces[witness]}\n')
         path = tree / rel

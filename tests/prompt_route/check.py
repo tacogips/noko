@@ -23,6 +23,7 @@ sys.path.insert(0, str(HERE))
 import corpus  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 MODEL = HERE / "route.qnt"
 SEED, SAMPLES, MAX_STEPS = 12345, 100, 24
@@ -216,6 +217,9 @@ def harness_controls(out, exe, paths):
 
 
 def mutants(out, manifest, paths):
+    if not fault_controls.wanted("verify:prompt-route", [
+            (row["mutant"], ROOT / "odin" / row["source"], row["old"]) for row in manifest]):
+        return
     mirror = out / "mirror"
     shutil.copytree(ROOT / "odin", mirror / "odin", ignore=shutil.ignore_patterns("*_test.odin", ".raven", "*.log"))
     shutil.copytree(HERE / "replay", mirror / "tests" / "prompt_route" / "replay")

@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir  # noqa: E402
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 import noko_children  # noqa: E402
 
 os.chdir(ROOT)
@@ -27,6 +28,14 @@ PROOF = f"{PACKAGE}/proofs/GcDelete.lean"
 NAMED = ["report", "delete", "late_claim", "busy", "crash_before_commit", "crash_after_commit",
          "resume", "resurrect"]
 CONTROLS = [("RECHECK", "liveKept"), ("FENCE", "retiredStays"), ("RECORD", "recoverable")]
+
+faults = fault_controls.wanted("verify:gc-delete", [
+    *((f"model {switch}", SPEC, f"pure val {switch} = true") for switch, _ in CONTROLS),
+    ("native recheck", "odin/gcsweep/family.odin", "#config(GCSWEEP_MUTANT_RECHECK, false)"),
+    ("pure member", "odin/gcsweep/family.odin", "#config(GCSWEEP_MUTANT_MEMBER, false)"),
+    ("native member", "odin/gcsweep/family.odin", "#config(GCSWEEP_MUTANT_MEMBER, false)"),
+    ("CLI default apply", "odin/cmd/noko/gc_darwin.odin", "#config(GC_MUTANT_DEFAULT_APPLY, false)"),
+])
 PURE_TESTS, NATIVE_TESTS = 13, 14
 # The tables a statement of this package may change.
 TABLES = {
@@ -475,7 +484,7 @@ except (OSError, UnicodeError, ValueError) as error:
 simulate = ["--max-samples=5000", "--max-steps=20", f"--seed={SEED}", "--backend", "rust", "--verbosity=1"]
 run("quint-invariant", ["quint", "run", SPEC, "--invariant=safe", *simulate])
 text = (ROOT / SPEC).read_text()
-for switch, invariant in CONTROLS:
+for switch, invariant in CONTROLS if faults else ():
     line = f"pure val {switch} = true"
     if text.count(line) != 1:
         sys.exit(f"the model has no single switch {switch}")
@@ -673,19 +682,20 @@ for mode in check_modes.select(("none", "speed")):
     suite(f"unit-pure-{mode}", pure, names_pure)
     suite(f"unit-native-{mode}", native, names_native, replay=True)
 
-once = check_modes.tool().removeprefix("-o:")
-for label, package, clean, defines, name, file, detail in (
-    ("recheck", PACKAGE, native, [*FAULTS, "-define:GCSWEEP_MUTANT_RECHECK=true"],
-     "gcsweep_remove.a_change_after_planning_is_refused", "store_darwin_test.odin", "case 0: changed 0"),
-    ("member-pure", PURE, pure, ["-define:GCSWEEP_MUTANT_MEMBER=true"],
-     "gcsweep.families_protect_as_a_whole", "family_test.odin",
-     "expected f.protection to be Unresolved_Lineage, got None"),
-    ("member-native", PACKAGE, native, [*FAULTS, "-define:GCSWEEP_MUTANT_MEMBER=true"],
-     "gcsweep_remove.every_protection_keeps_all_rows", "store_darwin_test.odin", "running child: removed"),
-):
-    suite("clean-" + label, clean, (name,), selected=True)
-    mutant = build_suite("mutant-" + label, package, once, defines)
-    suite("mutant-" + label, mutant, (name,), selected=True, intended=(file, name.split(".")[1], detail))
+if faults:
+    once = check_modes.tool().removeprefix("-o:")
+    for label, package, clean, defines, name, file, detail in (
+        ("recheck", PACKAGE, native, [*FAULTS, "-define:GCSWEEP_MUTANT_RECHECK=true"],
+         "gcsweep_remove.a_change_after_planning_is_refused", "store_darwin_test.odin", "case 0: changed 0"),
+        ("member-pure", PURE, pure, ["-define:GCSWEEP_MUTANT_MEMBER=true"],
+         "gcsweep.families_protect_as_a_whole", "family_test.odin",
+         "expected f.protection to be Unresolved_Lineage, got None"),
+        ("member-native", PACKAGE, native, [*FAULTS, "-define:GCSWEEP_MUTANT_MEMBER=true"],
+         "gcsweep_remove.every_protection_keeps_all_rows", "store_darwin_test.odin", "running child: removed"),
+    ):
+        suite("clean-" + label, clean, (name,), selected=True)
+        mutant = build_suite("mutant-" + label, package, once, defines)
+        suite("mutant-" + label, mutant, (name,), selected=True, intended=(file, name.split(".")[1], detail))
 
 # 7. Real executables.
 binaries = []
@@ -697,10 +707,11 @@ for mode, extra in check_modes.select((("debug", ["-debug"]), ("speed", ["-o:spe
     binaries.append(binary)
 run("cli", ["python", "-B", "tests/gcsweep/check.py", RUN / "cli", *binaries],
     limit=noko_children.CLI_PARENT_LIMIT, env=CLI_ENVIRONMENT)
-mutant = RUN / "noko-default-apply"
-run("cli-build-default-apply", ["odin", "build", "odin/cmd/noko", "-vet", "-vet-packages:main",
-                                *check_modes.plain(), "-define:GC_MUTANT_DEFAULT_APPLY=true",
-                                f"-out:{mutant}"])
-run("mutant-default-apply", ["python", "-B", "tests/gcsweep/check.py", RUN / "cli-mutant", mutant],
-    expect=1, contains=["C1 report changed the tree"], limit=noko_children.CLI_PARENT_LIMIT, env=CLI_ENVIRONMENT)
+if faults:
+    mutant = RUN / "noko-default-apply"
+    run("cli-build-default-apply", ["odin", "build", "odin/cmd/noko", "-vet", "-vet-packages:main",
+                                    *check_modes.plain(), "-define:GC_MUTANT_DEFAULT_APPLY=true",
+                                    f"-out:{mutant}"])
+    run("mutant-default-apply", ["python", "-B", "tests/gcsweep/check.py", RUN / "cli-mutant", mutant],
+        expect=1, contains=["C1 report changed the tree"], limit=noko_children.CLI_PARENT_LIMIT, env=CLI_ENVIRONMENT)
 print(f"\ngcsweep delete gate ok: {COUNTER[0]} commands, logs in {RUN}", flush=True)

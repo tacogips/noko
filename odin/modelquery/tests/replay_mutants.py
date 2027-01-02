@@ -16,6 +16,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
+import fault_controls  # noqa: E402
+
 work = Path(sys.argv[1])
 
 # mutant, trace, field the mismatch must name
@@ -25,6 +28,10 @@ MUTANTS = [
     ("publishfail", "failedReadTest", "published"),
     ("revive", "interruptedGrantTest", "granted"),
 ]
+
+faults = fault_controls.wanted("verify:graphql-models", fault_controls.defines(
+    "MODELS_MUTANT", (row[0] for row in MUTANTS), "odin/modelquery"))
+
 CLEAN = [
     "successTest",
     "skippedRootTest",
@@ -52,7 +59,7 @@ for name in CLEAN:
     if code != 0:
         sys.exit(f"The clean replay must accept {trace.name} (exit {code})\n{output}")
 
-for mutant, name, field in MUTANTS:
+for mutant, name, field in MUTANTS if faults else ():
     code, output = replay(f"models-replay-{mutant}", work / f"{name}.itf.json")
     if code != 1 or "STATE_MISMATCH" not in output or field not in output:
         sys.exit(f"The {mutant} mutant must be rejected on {field} (exit {code})\n{output}")
@@ -73,11 +80,12 @@ if code != 1 or "STATE_MISMATCH" not in output or "published" not in output:
 print("Changed expected value rejected")
 
 # The clean replay accepts every trace again after the mutants.
-for name in CLEAN:
-    code, output = replay("models-replay", work / f"{name}.itf.json")
-    if code != 0:
-        sys.exit(f"The clean replay must accept {name} again (exit {code})\n{output}")
-print("Clean replay accepted again")
+if faults:
+    for name in CLEAN:
+        code, output = replay("models-replay", work / f"{name}.itf.json")
+        if code != 0:
+            sys.exit(f"The clean replay must accept {name} again (exit {code})\n{output}")
+    print("Clean replay accepted again")
 
 
 # The old directed traces remain in the gate. Generate a disjoint set here so
@@ -140,8 +148,9 @@ for name, actions in paths.items():
                 or row["granted"] or row["published"] or not row["failed"]
                 or row["reads"] != {"#bigint": "1"}):
             sys.exit(f"Unexpected failed-read settlement in {path}")
-        rejection("models-replay-publishfail", path, len(states) - 1, "settle", "STATE_MISMATCH",
-                  "  field published: expected false actual true")
+        if faults:
+            rejection("models-replay-publishfail", path, len(states) - 1, "settle", "STATE_MISMATCH",
+                      "  field published: expected false actual true")
         continue
 
     first = len(states) - 3
@@ -177,4 +186,5 @@ for name, actions in paths.items():
     if code != 0:
         sys.exit(f"Restored clean trace {path} was refused (exit {code})\n{output}")
     print(f"{name} accepted unchanged repeats and refused changed fields and illegal actions")
-print("Reachable failed-read publication mutant rejected at settle")
+if faults:
+    print("Reachable failed-read publication mutant rejected at settle")

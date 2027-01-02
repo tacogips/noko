@@ -5,6 +5,6 @@ set -eu
 export PATH="${NOKO_SIMULATION_PATH:?}"
 unset NOKO_SIMULATION_PATH
 case "$1" in
-  run|test) exec python3 -B scripts/migration/formal.py quint "$@" ;;
+  run|test) exec "${NOKO_SIMULATION_PYTHON:?}" -B scripts/migration/formal.py quint "$@" ;;
   *) exec quint "$@" ;;
 esac

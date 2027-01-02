@@ -23,6 +23,7 @@ import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 TESTS = ROOT / "tests/board_operations"
@@ -89,33 +90,35 @@ def boundaries(g):
     g.run("deps-workcli", [sys.executable, "-B", deps, "odin/workcli", "--require", local, *hosts])
 
 
-def proofs(g):
+def proofs(g, faults):
     lean = BOARD / "proofs/BoardOps.lean"
     text = lean.read_text()
     code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("--"))
     for banned in ("sorry", "admit", "axiom", "native_decide", "unsafe", "implemented_by"):
         require(re.search(r"\b" + banned + r"\b", code) is None, "proof uses " + banned)
     g.run("lean", [ROOT / ".raven/raven", "lean", "prove", lean])
-    wrong = "a.2 > b.2 ∨"
-    require(text.count("a.2 < b.2 ∨") == 1, "election order spelled once")
-    control = g.work / "BoardOps.lean"
-    control.write_text(text.replace("a.2 < b.2 ∨", wrong))
-    g.run("lean-wrong-election", [ROOT / ".raven/raven", "lean", "prove", control], expect_fail=True)
+    if faults:
+        wrong = "a.2 > b.2 ∨"
+        require(text.count("a.2 < b.2 ∨") == 1, "election order spelled once")
+        control = g.work / "BoardOps.lean"
+        control.write_text(text.replace("a.2 < b.2 ∨", wrong))
+        g.run("lean-wrong-election", [ROOT / ".raven/raven", "lean", "prove", control], expect_fail=True)
 
 
-def native(g):
+def native(g, faults):
     flags = ["-vet", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1"]
     for package in ("workboard", "workplan", "workview", "workcli"):
         for mode in check_modes.select(("none", "speed")):
             g.run(f"native-{package}-{mode}", ["odin", "test", ROOT / "odin" / package, *flags, f"-o:{mode}",
                                                f"-out:{g.work}/native-{package}-{mode}"])
-    text = g.run("native-control", ["odin", "test", BOARD, "-vet", "-o:none", f"-define:WORKBOARD_MUTANT={MUTANT}",
-                                    "-define:ODIN_TEST_THREADS=1", f"-out:{g.work}/native-control"],
-                 expect_fail=True)
-    require(MUTANT_TEST in text, "the election mutant did not fail its test")
+    if faults:
+        text = g.run("native-control", ["odin", "test", BOARD, "-vet", "-o:none", f"-define:WORKBOARD_MUTANT={MUTANT}",
+                                        "-define:ODIN_TEST_THREADS=1", f"-out:{g.work}/native-control"],
+                     expect_fail=True)
+        require(MUTANT_TEST in text, "the election mutant did not fail its test")
 
 
-def model(g):
+def model(g, faults):
     source = BOARD / "board_ops.qnt"
     g.run("quint-check", [ROOT / ".raven/raven", "quint", "check", source])
     witnesses = g.run("quint-witnesses", ["quint", "test", source, "--backend", "rust", "--match", "_run$",
@@ -133,14 +136,18 @@ def model(g):
 
     scratch = {"RAVEN_RUN_DIR": str(g.work)}
     binaries = {}
-    for label, flags in check_modes.select((("clean-none", ["-o:none"]), ("clean-speed", ["-o:speed"]),
-                         ("mutant", [check_modes.tool(), f"-define:WORKBOARD_MUTANT={MUTANT}"]))):
+    builds = list(check_modes.select((("clean-none", ["-o:none"]), ("clean-speed", ["-o:speed"]))))
+    if faults:
+        builds.append(("mutant", [check_modes.tool(), f"-define:WORKBOARD_MUTANT={MUTANT}"]))
+    for label, flags in builds:
         binaries[label] = g.work / ("replay-" + label)
         g.run("replay-build-" + label, ["odin", "build", TESTS / "replay", "-vet", *flags,
                                         f"-out:{binaries[label]}"])
     for label in check_modes.select(("clean-none", "clean-speed")):
         g.run("replay-" + label, [binaries[label], *traces, regression], env=scratch)
 
+    if not faults:
+        return
     mutant = binaries["mutant"]
     text = g.run("regression-mutant", [mutant, regression], expect_fail=True, env=scratch)
     require("field places:" in text, "the regression failed for the wrong reason")
@@ -472,15 +479,19 @@ def unsafe_stores(g, exe, label):
 
 
 def main():
+    faults = fault_controls.wanted("verify:board-operations", [
+        ("Lean election order", BOARD / "proofs/BoardOps.lean", "a.2 < b.2 ∨"),
+        *fault_controls.defines("WORKBOARD_MUTANT", (MUTANT,), BOARD),
+    ])
     require(len(sys.argv) == 2, "usage: check.py OPTIMIZED_NOKO")
     os.chdir(ROOT)
     optimized = Path(sys.argv[1]).resolve()
     g = Gate()
     try:
         boundaries(g)
-        proofs(g)
-        native(g)
-        model(g)
+        proofs(g, faults)
+        native(g, faults)
+        model(g, faults)
         checked = g.work / "noko-checked"
         g.run("build-checked", ["odin", "build", "odin/cmd/noko", "-vet", "-vet-packages:main,workcli,workplan,workview",
                                 "-debug", "-o:none", f"-out:{checked}"])

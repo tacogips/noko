@@ -19,6 +19,7 @@ import sys
 from pathlib import Path
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 MODEL = ROOT / "odin/runhost/session_events.qnt"
@@ -60,6 +61,9 @@ def build(source, out, cwd):
 
 
 def main():
+    faults = fault_controls.wanted("verify:session-events", [
+        (name, PRODUCTION, old) for name, old, _, _ in MUTANTS
+    ])
     if len(sys.argv) != 2:
         fail("usage: replay_check.py WORK_DIR")
     work = Path(sys.argv[1]).resolve()
@@ -136,7 +140,7 @@ def main():
     print("Trace edits rejected")
 
     # Targeted mutants of the production decisions.
-    for name, old, new, field in MUTANTS:
+    for name, old, new, field in MUTANTS if faults else ():
         tree = work / f"mutant-{name}"
         tree.mkdir()
         shutil.copytree(ROOT / "odin", tree / "odin", symlinks=True, ignore=shutil.ignore_patterns(".raven", "*.bin"))

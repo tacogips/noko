@@ -36,6 +36,7 @@ HERE = Path(__file__).resolve().parent
 PACKAGE = HERE.parent
 sys.path.insert(0, str(HERE.parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 sys.path.append(str(HERE.parents[2] / "tests"))
 from workflow_process import (  # noqa: E402
     ANY, ScriptedChild, failures_of, memory_fault, run_logged, source_line)
@@ -81,7 +82,8 @@ ASSERTIONS = {
          re.escape("expected string(plain[13:]) to be \x03\x03\x03, got") + ".*"))),
 }
 # Each test that a seeded binary runs passes without a seed, checked once.
-CLEAN = sorted({name for pair in TESTS.values() for name in pair})
+CLEAN = ("test_aes128_string_opens_with_new_number", "test_list_grammar", "test_merge_order",
+         "test_removed_page_is_not_reachable", "test_xref_offsets_name_their_objects")
 
 
 def execute(command, popen=subprocess.Popen):
@@ -204,6 +206,8 @@ def test_control(run, work, number):
 
 def controls(run, work, traces):
     """Every control, at most two at a time. Returns messages and failures."""
+    require(tuple(sorted({name for pair in TESTS.values() for name in pair})) == CLEAN,
+            "the seeded tests differ from the clean selection")
     messages, failures = [], []
     with ThreadPoolExecutor(max_workers=WORKERS) as pool:
         jobs = [pool.submit(clean_control, run, work)]
@@ -225,7 +229,8 @@ class Recorder:
     of REPORT_FAULTS changes the report of a targeted replay, one of
     SUCCESS_FAULTS every success record of a replay."""
 
-    def __init__(self, traces, fault=None, where=None, pick=0):
+    def __init__(self, traces, seeded_tests, fault=None, where=None, pick=0):
+        self.seeded_tests = seeded_tests
         self.traces, self.fault, self.where, self.pick, self.commands = traces, fault, where, pick, []
 
     def __call__(self, command):
@@ -238,7 +243,7 @@ class Recorder:
             return self.replay(command, name)
         number = int(name.rsplit("-", 1)[1])
         tests = [part.removeprefix("pdfwrite.") for part in command[1].removeprefix("-tests:").split(",")]
-        fails = number in TESTS and tests == [TESTS[number][0]]
+        fails = number in self.seeded_tests and tests == [self.seeded_tests[number][0]]
         if self.fault == "timeout" and fails:
             raise subprocess.TimeoutExpired(command, TIMEOUT)
         if self.fault == "incomplete" and fails:
@@ -513,11 +518,12 @@ def check_builds(commands, work, traces):
         require(not built_and_launched(changed, work, traces), f"builds with {what} were accepted")
 
 
+@fault_controls.rehearsal
 def check_controls(work):
     check_execute(work)
     check_errors(work)
     traces = {name: work / f"{name}.itf.json" for name in WITNESSES}
-    good = Recorder(traces)
+    good = Recorder(traces, TESTS)
     messages, failures = controls(good, work, traces)
     require(not failures and len(messages) == 6, f"correct binaries were refused: {failures}")
     check_builds(good.commands, work, traces)
@@ -530,33 +536,33 @@ def check_controls(work):
     clean_replay(good, work, traces)
     # Another report, or a success that is not one whole record, earns nothing.
     for fault in REPORT_FAULTS + SUCCESS_FAULTS:
-        messages, refused = controls(Recorder(traces, fault), work, traces)
+        messages, refused = controls(Recorder(traces, TESTS, fault), work, traces)
         require(len(refused) == len(REPLAY) and len(messages) == 6 - len(REPLAY),
                 f"a {fault} replay was accepted: {refused}")
     for fault in SUCCESS_FAULTS:
         try:
-            clean_replay(Recorder(traces, fault), work, traces)
+            clean_replay(Recorder(traces, TESTS, fault), work, traces)
         except RuntimeError:
             continue
         require(False, f"a clean replay with {fault} was accepted")
     # Each mapped assertion alone, and all of them together, earn the credit.
     for fault, pick in (("all", 0), (None, 1)):
-        messages, refused = controls(Recorder(traces, fault, pick=pick), work, traces)
+        messages, refused = controls(Recorder(traces, TESTS, fault, pick=pick), work, traces)
         require(not refused and len(messages) == 6, f"mapped assertions were refused: {refused}")
     for fault in ("zero", "wrong", "incomplete", "timeout", "summary", "setup", "cascade", "memory", "trap"):
-        _, refused = controls(Recorder(traces, fault), work, traces)
+        _, refused = controls(Recorder(traces, TESTS, fault), work, traces)
         require(len(refused) >= len(TESTS), f"a {fault} result was accepted: {refused}")
     # The expected name in a diagnostic, beside the right and the wrong row.
-    messages, refused = controls(Recorder(traces, "named"), work, traces)
+    messages, refused = controls(Recorder(traces, TESTS, "named"), work, traces)
     require(not refused and len(messages) == 6, f"a named diagnostic was refused: {refused}")
-    messages, refused = controls(Recorder(traces, "named-wrong"), work, traces)
+    messages, refused = controls(Recorder(traces, TESTS, "named-wrong"), work, traces)
     require([r.split(":")[0] for r in refused] == [f"test-{n}" for n in TESTS] and len(messages) == 3,
             f"a wrong failure row was accepted for the name in a diagnostic: {refused}")
     # A second count before or after the summary and the opposite verdict, on
     # one path at a time.
     for where, runs in (("clean", 1), ("fails", len(TESTS)), ("passes", len(TESTS))):
         for fault in ("second", "trailing", "opposite"):
-            _, refused = controls(Recorder(traces, fault, where), work, traces)
+            _, refused = controls(Recorder(traces, TESTS, fault, where), work, traces)
             require(len(refused) == runs, f"a {fault} on the {where} run was accepted: {refused}")
 
 
@@ -564,6 +570,10 @@ def main(argv):
     if len(argv) != 2:
         sys.exit("usage: mutants.py WORK_DIR")
     work = Path(argv[1]).resolve()
+    faults = fault_controls.wanted("verify:pdf-write", [
+        (f"PDF_WRITE_MUTANT={number}", "odin/pdfwrite/limits.odin", "#config(PDF_WRITE_MUTANT,")
+        for number in TESTS
+    ])
     check_controls(work)
     traces = {}
     for name in WITNESSES:
@@ -577,6 +587,8 @@ def main(argv):
         clean_replay(execute, work, traces)
     except (RuntimeError, OSError) as error:
         sys.exit(str(error))
+    if not faults:
+        return
     messages, failures = controls(execute, work, traces)
     for message in messages:
         print(message, flush=True)

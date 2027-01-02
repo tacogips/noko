@@ -15,6 +15,7 @@ import tempfile
 import time
 
 import check_modes
+import fault_controls
 
 ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location("catalog_run_oracles", ROOT / "tests/catalog_durable/process_check.py")
@@ -559,7 +560,13 @@ def driver_case(h, driver, label, options, *, selected, committed, claim, journa
             h.check(len(job.launches()) == 1, "uncertain response cannot dispatch a second worker")
 
 
+ACTIVE_CHECK = "if !detail.head.active { return .Denied }"
+
+
 def controls(h, clean_binary):
+    faults = fault_controls.wanted("verify:graphql-launch", [
+        ("catalog active head", "odin/cmd/noko/catalog_run_darwin.odin", ACTIVE_CHECK),
+    ])
     driver = h.RUN / "catalog-driver"
     flags = [*check_modes.plain(), "-define:RUNHOST_DRIVER=true"]
     built, _ = tool(h, "driver-build", ["odin", "build", "odin/cmd/noko", *flags, f"-out:{driver}"])
@@ -577,12 +584,14 @@ def controls(h, clean_binary):
                     committed=0, claim=0, journal=False, agent_starts=0,
                     mutate=lambda job, server: job.config.rename(job.dir / "former-config"))
         inactive_after_announcement(h, h.RUN, driver, driver=True)
+    if not faults:
+        return
     path = source_copy(h.RUN / "catalog-host-mutant")
     mutated = path / "odin/cmd/noko/catalog_run_darwin.odin"
     production = ROOT / mutated.relative_to(path)
     before = hashlib.sha256(production.read_bytes()).digest()
     original = mutated.read_text()
-    old = "if !detail.head.active { return .Denied }"
+    old = ACTIVE_CHECK
     if not h.check(original.count(old) == 1, "host mutant targets the unique active-head predicate"):
         return
     exe = path / "noko"

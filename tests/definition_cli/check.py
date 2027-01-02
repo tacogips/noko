@@ -15,6 +15,7 @@ from contextlib import ExitStack
 import sys
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location(
     "definition_edit_gate", Path(__file__).resolve().parents[1] / "definition_edits" / "check.py")
@@ -82,6 +83,8 @@ def check_units():
 
 
 def model():
+    faults = fault_controls.wanted("verify:workflow-definition-cli", fault_controls.defines(
+        "DEFINITION_CLI_MUTANT", ("foreign_owner",), "odin/definitioncli"))
     spec = "tests/definition_cli/DefinitionCli.qnt"
     witnesses = ["isolation", "paging", "replacement", "stale", "retention"]
     traces = RUN / "cli-traces"
@@ -97,11 +100,12 @@ def model():
     replay = RUN / "cli-replay"
     run("cli-replay-build", ["odin", "build", REPLAY, *check_modes.plain(), "-vet", f"-out:{replay}"])
     run("cli-replay", [replay, *named])
-    mutant = RUN / "cli-replay-foreign"
-    run("cli-mutant-build", ["odin", "build", REPLAY, *check_modes.plain(), "-define:DEFINITION_CLI_MUTANT=foreign_owner",
-                             f"-out:{mutant}"])
-    out = run("cli-mutant", [mutant, traces / "isolation_run.itf.json"], expect=(1,))
-    require("step=3 field=status" in out, "the ownership mutant did not diverge on the foreign target")
+    if faults:
+        mutant = RUN / "cli-replay-foreign"
+        run("cli-mutant-build", ["odin", "build", REPLAY, *check_modes.plain(), "-define:DEFINITION_CLI_MUTANT=foreign_owner",
+                                 f"-out:{mutant}"])
+        out = run("cli-mutant", [mutant, traces / "isolation_run.itf.json"], expect=(1,))
+        require("step=3 field=status" in out, "the ownership mutant did not diverge on the foreign target")
 
 
 # -- processes --------------------------------------------------------------

@@ -12,6 +12,7 @@ import check
 
 sys.path.append(str(check.ROOT / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 MUTANTS = {
     "any_revision": ("PKGSTORE_MUTANT=any_revision", ["revision_pinned"]),
@@ -32,6 +33,12 @@ def build(directory, name):
 
 def main():
     noko, directory = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
+    if not fault_controls.wanted("verify:package-github", [
+        row for define, _ in MUTANTS.values()
+        for switch, name in (define.split("="),)
+        for row in fault_controls.defines(switch, (name,), "odin")
+        ]):
+        return
     directory.mkdir(parents=True, mode=0o700)
     names = ["", *MUTANTS]
     with ThreadPoolExecutor(2) as pool:

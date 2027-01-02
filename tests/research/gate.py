@@ -17,6 +17,7 @@ from private_scratch import private_scratch  # noqa: E402
 import native_tests  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 PKG = ROOT / "odin/research"
 TESTS = ROOT / "tests/research"
 SEEDS = 20
@@ -73,7 +74,7 @@ def require(ok, detail):
         raise ValueError(detail)
 
 
-def page_model(run, evidence, work):
+def page_model(run, evidence, work, faults):
     model = TESTS / "page.qnt"
     run("page-quint-check", [ROOT / ".raven/raven", "quint", "check", model])
     run("page-quint-witnesses", ["quint", "test", model, "--backend", "rust", "--match", "Run$",
@@ -93,17 +94,18 @@ def page_model(run, evidence, work):
     build = ["odin", "build", TESTS / "page_replay", "-vet", check_modes.tool()]
     run("page-replay-build-clean", [*build, f"-out:{clean}"])
     run("page-replay-clean", [clean, *traces])
-    for mutant, witness in PAGE_REPLAY_CONTROLS.items():
+    for mutant, witness in PAGE_REPLAY_CONTROLS.items() if faults else ():
         binary = work / f"page-replay-{mutant}"
         run("page-replay-build-" + mutant, [*build, f"-define:RESEARCH_MUTANT={mutant}", f"-out:{binary}"])
         text = run("page-replay-control-" + mutant, [binary, witnesses[witness]], expect_fail=True)
         step, op = (1, "first") if mutant == "page_owner_omitted" else (3, "next")
         require(f"step {step} op {op}" in text and "divergence" in text,
                 f"page mutant {mutant} failed for another reason")
-    run("page-replay-restored", [clean, *(witnesses[name] for name in PAGE_REPLAY_CONTROLS.values())])
+    if faults:
+        run("page-replay-restored", [clean, *(witnesses[name] for name in PAGE_REPLAY_CONTROLS.values())])
 
 
-def control_model(run, evidence, work):
+def control_model(run, evidence, work, faults):
     model = TESTS / "control.qnt"
     run("control-quint-check", [ROOT / ".raven/raven", "quint", "check", model])
     run("control-quint-witnesses", ["quint", "test", model, "--backend", "rust", "--seed", "12345",
@@ -131,15 +133,21 @@ def control_model(run, evidence, work):
     bad.write_text(json.dumps(corrupted))
     rejected = run("control-corrupt-rejected", [clean, bad], expect_fail=True)
     require("step 2 op cancel field outcome" in rejected, "control replay diverged before corrupted state")
-    for mutant, (witness, step, op, field) in CONTROL_MUTANTS.items():
+    for mutant, (witness, step, op, field) in CONTROL_MUTANTS.items() if faults else ():
         binary = work / f"control-replay-{mutant}"
         run(f"control-build-{mutant}", [*build, f"-define:RESEARCH_CONTROL_MUTANT={mutant}", f"-out:{binary}"])
         rejected = run(f"control-diverges-{mutant}", [binary, witnesses[witness]], expect_fail=True)
         require(f"step {step} op {op} field {field}" in rejected, f"control mutant {mutant} diverged at the wrong state")
-    run("control-replay-restored", [clean, *(witnesses[case[0]] for case in CONTROL_MUTANTS.values())])
+    if faults:
+        run("control-replay-restored", [clean, *(witnesses[case[0]] for case in CONTROL_MUTANTS.values())])
 
 
 def main():
+    faults = fault_controls.wanted("verify:research-threads", [
+        *fault_controls.defines("RESEARCH_MUTANT", [*CONTROLS, *PAGE_REPLAY_CONTROLS], "odin/research", "tests/research/replay"),
+        *fault_controls.defines("RESEARCH_CONTROL_MUTANT", CONTROL_MUTANTS, "odin/research"),
+        *fault_controls.defines("RESEARCH_PAGE_SQL_MUTANT", PAGE_SQL_CONTROLS, "odin/research/store"),
+    ])
     os.chdir(ROOT)
     scratch_root = os.environ.get("RAVEN_RUN_DIR")
     if not scratch_root:
@@ -264,8 +272,8 @@ def main():
                         [f"researchcli.{name}" for name in CONTROL_CLI_TESTS],
                         env={"ASAN_OPTIONS": "detect_stack_use_after_return=1"})
 
-    control_model(run, evidence, work)
-    page_model(run, evidence, work)
+    control_model(run, evidence, work, faults)
+    page_model(run, evidence, work, faults)
     model = PKG / "research.qnt"
     run("quint-check", [ROOT / ".raven/raven", "quint", "check", model])
     run("quint-witnesses", ["quint", "test", model, "--backend", "rust", "--match", "Run$",
@@ -285,7 +293,7 @@ def main():
     clean = work / "replay-clean"
     run("replay-build-clean", ["odin", "build", TESTS / "replay", "-vet", check_modes.tool(), f"-out:{clean}"])
     run("replay-clean", [clean, *traces])
-    for mutant, witness in CONTROLS.items():
+    for mutant, witness in CONTROLS.items() if faults else ():
         binary = work / ("replay-" + mutant)
         run("replay-build-" + mutant, ["odin", "build", TESTS / "replay", "-vet", check_modes.tool(),
                                        f"-define:RESEARCH_MUTANT={mutant}", f"-out:{binary}"])
@@ -304,7 +312,7 @@ def main():
         private = Path(tempfile.mkdtemp(prefix=f"fixtures-{mode}.", dir=fixtures))
         output = run("cli-" + mode, [sys.executable, "-B", TESTS / "check.py", noko, cut_noko, seed_tool, private])
         require("case scoped_handover_sink passed" in output, "selected handover consumer case did not run")
-        for mutant, witness in PAGE_SQL_CONTROLS.items():
+        for mutant, witness in PAGE_SQL_CONTROLS.items() if faults else ():
             binary = work / f"page-sql-{mode}-{mutant}"
             run(f"page-sql-build-{mode}-{mutant}", ["odin", "build", "odin/cmd/noko", "-vet",
                 f"-o:{mode}", *extra, f"-define:RESEARCH_PAGE_SQL_MUTANT={mutant}", f"-out:{binary}"])
@@ -318,10 +326,11 @@ def main():
             run(f"page-sql-restored-{mode}-{mutant}", [sys.executable, "-B", TESTS / "check.py",
                 noko, cut_noko, seed_tool, restored, witness])
 
-    summary = {"witnesses": WITNESSES, "seeds": SEEDS, "steps_per_seed": STEPS, "mutants": CONTROLS,
-               "page_witnesses": PAGE_WITNESSES, "page_mutants": PAGE_REPLAY_CONTROLS,
-               "page_sql_mutants": PAGE_SQL_CONTROLS, "control_witnesses": CONTROL_WITNESSES,
-               "control_mutants": CONTROL_MUTANTS}
+    summary = {"witnesses": WITNESSES, "seeds": SEEDS, "steps_per_seed": STEPS,
+               "page_witnesses": PAGE_WITNESSES, "control_witnesses": CONTROL_WITNESSES}
+    if faults:
+        summary.update(mutants=CONTROLS, page_mutants=PAGE_REPLAY_CONTROLS,
+                       page_sql_mutants=PAGE_SQL_CONTROLS, control_mutants=CONTROL_MUTANTS)
     (evidence / "summary.json").write_text(json.dumps(summary, indent=2))
     print("research thread check passed", (evidence / "summary.json").relative_to(ROOT))
 

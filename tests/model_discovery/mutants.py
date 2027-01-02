@@ -17,6 +17,7 @@ import sys
 from pathlib import Path
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 PACKAGES = ("approot", "modelconfig", "modelfetch", "profilemodels")
@@ -52,6 +53,10 @@ def main(argv: list[str]) -> int:
     if len(argv) != 1:
         print(__doc__, file=sys.stderr)
         return 2
+    if not fault_controls.wanted("verify:model-discovery", [
+        (label, target, old) for label, _, target, old, _, _ in MUTANTS
+        ]):
+        return 0
     work = pathlib.Path(argv[0]).resolve()
     work.mkdir(parents=True, exist_ok=False)
     for label, package, target, old, new, test in MUTANTS:

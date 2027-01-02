@@ -11,6 +11,9 @@ import sys
 import check
 import mutation_reasons
 
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import fault_controls  # noqa: E402
+
 # Each seeded defect with the case it fails and the label of that case's check.
 MUTANTS = {
     "block_unchecked": {"download_refused": "other_block_downloaded"},
@@ -34,6 +37,9 @@ def build(directory, name):
 def main():
     mutation_reasons.self_test()
     check.probe_controls()
+    if not fault_controls.wanted("verify:notion-read", fault_controls.defines(
+        "NOTION_MUTANT", MUTANTS, "odin/connectors/notion")):
+        return
     directory = Path(sys.argv[1]).resolve()
     directory.mkdir(parents=True, mode=0o700)
     names = ["", *MUTANTS]

@@ -47,6 +47,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(LOOPBACK))
 sys.path.append(str(ROOT / "tests"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 import job_record  # noqa: E402
 from pki import Pki  # noqa: E402
 
@@ -156,9 +157,9 @@ def patch_loopback(tree):
     resolve = pkg / "resolve_darwin.odin"
     text = resolve.read_text()
     start, end = loop.span_of_s1(text)
-    resolve.write_text(text[:start] + loop.S1_NEW + text[end:])
+    fault_controls.adapt(resolve, text, text[:start] + loop.S1_NEW + text[end:])
     for _ident, file_name, old, new in loop.LINE_SUBS:
-        edit(pkg / file_name, old, new)
+        fault_controls.adapt(pkg / file_name, old, new)
     for path in pkg.glob("*_test.odin"):
         path.unlink()
     shutil.copyfile(SUITE / "harness_models.odin.in", pkg / "harness_models.odin")
@@ -174,12 +175,14 @@ def build_noko(tree, out, *, staged=False):
     return out
 
 
-def staged_noko(work, mutate=None):
-    """The patched noko. It must carry the harness marker, or nothing may run it."""
+def stage_loopback(work):
     tree = private_tree(work / "tree")
     patch_loopback(tree)
-    if mutate:
-        mutate(tree)
+    return tree
+
+
+def staged_noko(work, tree):
+    """The patched noko must carry the harness marker before it may run."""
     binary = build_noko(tree, work / "noko-loopback", staged=True)
     if MARKER not in binary.read_bytes():
         raise SystemExit("the staged binary lacks the loopback marker, so it could reach the network")
@@ -484,7 +487,7 @@ def trace_controls(work):
         expect(judged(label, traces) != [], f"trace control: {label} was accepted")
 
 
-def model(work):
+def model(work, faults):
     fresh(work)
     verdict_controls()
     trace_controls(work)
@@ -492,7 +495,7 @@ def model(work):
     must([RAVEN, "quint", "simulate", spec, "safe", "2000", "12", str(SEED)])
     traces = witness_traces(spec, work / "traces")
     text = spec.read_text()
-    for defect in DEFECTS:
+    for defect in DEFECTS if faults else ():
         line = f"pure val {defect} = false"
         expect(text.count(line) == 1, f"switch {defect} is not declared exactly once")
         copy = fresh(work / defect) / spec.name
@@ -564,6 +567,7 @@ def baselines(work, tree, traces, pool, build=test_binary, execute=run_tests, la
     return {p for p, wrong in results if wrong is None}, [wrong for _, wrong in results if wrong is not None]
 
 
+@fault_controls.rehearsal
 def baselines_are_shared(work, traces, pool):
     """Stand-in builds and runs: one build per package, every name selected, and
     a missing test, a failed run and a failed build are each refused."""
@@ -631,28 +635,33 @@ def no_enter(work):
         no_enter_case(work)
 
 
+ENTER_GUARD = "if handled, code := publicturns.enter(); handled { os.exit(code) }\n"
+
+
 def no_enter_case(work):
     base = fresh(work / "no-enter")
 
-    def mutate(tree):
-        edit(tree / "odin" / "cmd" / "noko" / "main.odin",
-             "if handled, code := publicturns.enter(); handled { os.exit(code) }\n", "_ = publicturns.enter\n")
-
-    binary = staged_noko(base, mutate)
+    tree = stage_loopback(base)
+    edit(tree / "odin/cmd/noko/main.odin", ENTER_GUARD, "_ = publicturns.enter\n")
+    binary = staged_noko(base, tree)
     env = Env(base / "env")
     with env.server("openai", answering("openai", "ANSWER")) as server:
         done = env.ai_run(binary, "openai", server)
     expect(done.returncode == 3 and server.connections == 0, f"no-enter: exit {done.returncode}, {server.connections} connections")
 
 
-def mutants(work):
+def mutants(work, faults):
     fresh(work)
     job_record.self_test(work)
     verdict_controls()
     trace_controls(work)
-    traces = witness_traces(SUITE / "Gate.qnt", work / "traces")
+    trace_dir = work / "traces"
     with concurrent.futures.ThreadPoolExecutor(WORKERS) as pool:
-        baselines_are_shared(work, traces, pool)
+        baselines_are_shared(work, trace_dir, pool)
+    if not faults:
+        return
+    traces = witness_traces(SUITE / "Gate.qnt", trace_dir)
+    with concurrent.futures.ThreadPoolExecutor(WORKERS) as pool:
         tree = private_tree(fresh(work / "clean") / "tree")
         passed, wrong = baselines(work / "clean", tree, traces, pool)
         for message in wrong:
@@ -1827,7 +1836,7 @@ def e2e(work):
     fresh(work)
     ordinary = build_noko(ROOT, work / "noko-ordinary")
     expect(MARKER not in ordinary.read_bytes(), "an ordinary build carries the loopback marker")
-    binary = staged_noko(work)
+    binary = staged_noko(work, stage_loopback(work))
     with RECORD.job("server-controls"):
         server_controls(Env(work / "server-controls"))
     with RECORD.job("process-controls"):
@@ -1871,7 +1880,20 @@ def main():
     mode, work = sys.argv[1], Path(sys.argv[2]).resolve()
     # Written beside the work directory's contents, which each mode empties first.
     with job_record.recording(mode, work / "jobs.json") as RECORD:
-        {"model": model, "mutants": mutants, "e2e": e2e}[mode](work)
+        if mode == "model":
+            faults = fault_controls.wanted("verify:http-models", [
+                (name, SUITE / "Gate.qnt", f"pure val {name} = false") for name in DEFECTS
+            ])
+            model(work, faults)
+        elif mode == "mutants":
+            faults = fault_controls.wanted("verify:http-models", [
+                *((name, ROOT / "odin" / package / file, old)
+                  for name, (package, file, old, *_) in MUTANTS.items()),
+                ("no enter", "odin/cmd/noko/main.odin", ENTER_GUARD),
+            ])
+            mutants(work, faults)
+        else:
+            e2e(work)
     if FAILURES:
         raise SystemExit(f"{len(FAILURES)} HTTP model checks failed")
     print(f"HTTP model checks passed: {sys.argv[1]}")

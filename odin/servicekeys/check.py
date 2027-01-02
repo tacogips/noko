@@ -28,6 +28,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -39,6 +40,17 @@ SEED = "12345"
 PURE_TESTS = 6
 LOCAL_TESTS = 9
 FAILURES = []
+MUTANTS = {
+    "inclusive_expiry": "expiry_rollback",
+    "lost_floor": "expiry_rollback",
+    "cleared_revoke": "revoke_reopen",
+    "ignored_identity": "identity",
+    "ignored_generation": "generation_replacement",
+    "scope_union": "narrowed_denial",
+}
+
+faults = fault_controls.wanted("verify:service-keys", fault_controls.defines(
+    "SERVICEKEYS_MUTANT", MUTANTS, "odin/servicekeys/replay"))
 COUNTER = [0]
 
 
@@ -225,17 +237,9 @@ if exe and require(all(p.is_file() for p in named), "a named trace is missing"):
     reject(exe, mutate("m-range.json", lambda s: s[1].__setitem__("inScopes", {"#bigint": "99"})), "DECODE")
 
     # 7. Built mutants. Each must build, then diverge on the trace that exercises it.
-    MUTANTS = {
-        "inclusive_expiry": "expiry_rollback",
-        "lost_floor": "expiry_rollback",
-        "cleared_revoke": "revoke_reopen",
-        "ignored_identity": "identity",
-        "ignored_generation": "generation_replacement",
-        "scope_union": "narrowed_denial",
-    }
     kept = RUN / "divergences"
     kept.mkdir()
-    for mutant, witness in MUTANTS.items():
+    for mutant, witness in MUTANTS.items() if faults else ():
         mutant_exe = build_replay(mutant, mutant)
         if not mutant_exe:
             continue

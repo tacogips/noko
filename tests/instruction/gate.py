@@ -12,6 +12,7 @@ import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin/instruction"
@@ -34,6 +35,8 @@ PRIVATE = ["select_grant", "verify", "consume", "run_literal", "exec", "schema"]
 
 
 def main():
+    faults = fault_controls.wanted("verify:instruction-inbox", fault_controls.defines(
+        "INSTRUCTION_MUTANT", CONTROLS, "odin/instruction"))
     os.chdir(ROOT)
     scratch_root = os.environ.get("RAVEN_RUN_DIR")
     if not scratch_root:
@@ -151,19 +154,20 @@ def main():
     run("replay-build-clean", ["odin", "build", PKG / "replay", "-vet", check_modes.tool(), f"-out:{clean}"])
     run("replay-clean", [clean, *traces], env=replay_env)
     controls = {}
-    for mutant, witness in CONTROLS.items():
-        binary = work / ("replay-" + mutant)
-        run("replay-build-" + mutant, ["odin", "build", PKG / "replay", "-vet", check_modes.tool(),
-                                       f"-define:INSTRUCTION_MUTANT={mutant}", f"-out:{binary}"])
-        failing = witnesses[witness]
-        text = run("control-" + mutant, [binary, failing], env=replay_env, expect_fail=True)
-        require("status" in text, f"mutant {mutant} did not diverge in status")
-        minimized = evidence / f"minimized-{mutant}.itf.json"
-        run("shrink-" + mutant, [ROOT / ".raven" / "raven", "quint", "shrink", failing, minimized, "--runner", binary],
-            env={"RAVEN_RUNNER_BIN": str(binary), **replay_env})
-        run("minimized-" + mutant + "-fails", [binary, minimized], env=replay_env, expect_fail=True)
-        run("minimized-" + mutant + "-clean", [clean, minimized], env=replay_env)
-        controls[mutant] = {"witness": witness, "minimized": str(minimized.relative_to(ROOT))}
+    if faults:
+        for mutant, witness in CONTROLS.items():
+            binary = work / ("replay-" + mutant)
+            run("replay-build-" + mutant, ["odin", "build", PKG / "replay", "-vet", check_modes.tool(),
+                                           f"-define:INSTRUCTION_MUTANT={mutant}", f"-out:{binary}"])
+            failing = witnesses[witness]
+            text = run("control-" + mutant, [binary, failing], env=replay_env, expect_fail=True)
+            require("status" in text, f"mutant {mutant} did not diverge in status")
+            minimized = evidence / f"minimized-{mutant}.itf.json"
+            run("shrink-" + mutant, [ROOT / ".raven" / "raven", "quint", "shrink", failing, minimized, "--runner", binary],
+                env={"RAVEN_RUNNER_BIN": str(binary), **replay_env})
+            run("minimized-" + mutant + "-fails", [binary, minimized], env=replay_env, expect_fail=True)
+            run("minimized-" + mutant + "-clean", [clean, minimized], env=replay_env)
+            controls[mutant] = {"witness": witness, "minimized": str(minimized.relative_to(ROOT))}
 
     # Real executables over private stores, debug and optimized.
     for mode, extra in check_modes.select((("none", ["-debug"]), ("speed", []))):

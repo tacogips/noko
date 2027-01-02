@@ -27,6 +27,7 @@ from pathlib import Path
 import sys
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -128,6 +129,9 @@ CASES = [
 
 
 def verify():
+    faults = fault_controls.wanted("verify:run-family", [
+        (name, ROOT / "odin/runstate" / path, old) for name, path, old, *_ in CASES
+    ])
     scratch = ROOT / ".raven"
     scratch.mkdir(exist_ok=True)
     out = Path(tempfile.mkdtemp(prefix="runfamily-proof.", dir=scratch))
@@ -237,7 +241,7 @@ def verify():
             raise ValueError("wrong rejection " + label)
 
     # 5. Mutants. One build each, reusing the pristine executable for the clean pass.
-    for name, path, old, new, witness, pick, field in CASES:
+    for name, path, old, new, witness, pick, field in CASES if faults else ():
         trace = traces[witness]
         st = states_of(trace)
         step = first(st, pick)
@@ -265,7 +269,10 @@ def verify():
             target.write_text(original)
         if target.read_bytes() != (HERE / path).read_bytes():
             raise ValueError("source drift " + path)
-    print("run family proof, witnesses and", len(CASES), "mutants passed", flush=True)
+    if faults:
+        print("run family proof, witnesses and", len(CASES), "mutants passed", flush=True)
+    else:
+        print("run family proof and witnesses passed", flush=True)
 
 
 if __name__ == "__main__":

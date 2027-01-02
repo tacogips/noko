@@ -18,6 +18,7 @@ import tempfile
 from pathlib import Path
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 from test_completion import problem  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -140,6 +141,10 @@ def run_units(run, work):
 
 
 def main():
+    faults = fault_controls.wanted("verify:terminal-control", [
+        ("false theorem", PROOF, "end Bound"),
+        *((name, MUTATION_TARGET, old) for name, old, *_ in MUTANTS),
+    ])
     os.chdir(ROOT)
     scratch = os.environ.get("RAVEN_RUN_DIR")
     require(scratch, "run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -182,10 +187,11 @@ def main():
         require(re.search(r"\b" + word + r"\b", code) is None, f"proof uses {word}")
     text = run("lean", [ROOT / ".raven/raven", "lean", "prove", PROOF])
     require("warning" not in text.lower() and "sorryAx" not in text, "the proof is not clean")
-    broken = work / "BoundFalse.lean"
-    broken.write_text(proof.replace("end Bound", "example : (run 3).spent ≤ 3699 := by decide\n\nend Bound"))
-    text = run("lean-false", [ROOT / ".raven/raven", "lean", "prove", broken], expect_fail=True)
-    require("decide" in text, f"the false bound failed for another reason\n{text}")
+    if faults:
+        broken = work / "BoundFalse.lean"
+        broken.write_text(proof.replace("end Bound", "example : (run 3).spent ≤ 3699 := by decide\n\nend Bound"))
+        text = run("lean-false", [ROOT / ".raven/raven", "lean", "prove", broken], expect_fail=True)
+        require("decide" in text, f"the false bound failed for another reason\n{text}")
 
     run_units(run, work)
 
@@ -213,7 +219,7 @@ def main():
     text = run("replay-clean", [clean, *witnesses, *seeded])
     require(f"Replayed {len(witnesses) + len(seeded)} traces" in text, "replay count changed")
 
-    for name, old, new, witness, field, step, action in MUTANTS:
+    for name, old, new, witness, field, step, action in MUTANTS if faults else ():
         tree = work / ("mutant-" + name)
         stage_replay(tree, paths)
         source = mutation_source(tree, paths, MUTATION_TARGET)
@@ -239,9 +245,14 @@ def main():
         private.mkdir(mode=0o700)
         text = run("cli-control" + label, [sys.executable, "-B", HERE / "pty_check.py", binary, faulty, private])
         require(f"terminal control PTY cases passed: {PTY_CASES}\n" in text, "PTY case count changed")
-    print(f"terminal control: {CONSUMER_TESTS} consumer and {ADAPTER_TESTS} adapter tests per mode, "
-          f"{len(witnesses)} witnesses, {len(seeded)} seeded traces, {len(MUTANTS)} mutants rejected, "
-          f"{PTY_CASES} PTY cases per mode")
+    if faults:
+        print(f"terminal control: {CONSUMER_TESTS} consumer and {ADAPTER_TESTS} adapter tests per mode, "
+              f"{len(witnesses)} witnesses, {len(seeded)} seeded traces, {len(MUTANTS)} mutants rejected, "
+              f"{PTY_CASES} PTY cases per mode")
+    else:
+        print(f"terminal control: {CONSUMER_TESTS} consumer and {ADAPTER_TESTS} adapter tests per mode, "
+              f"{len(witnesses)} witnesses, {len(seeded)} seeded traces, "
+              f"{PTY_CASES} PTY cases per mode")
 
 
 if __name__ == "__main__":

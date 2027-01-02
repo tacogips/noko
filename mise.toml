@@ -357,11 +357,19 @@ python -B scripts/migration/audit_ledger.py
 '''
 
 [tasks."verify:check-modes"]
-description = "Check that only the release run compiles optimized code: the mode helper in both forms, every check command, and controls"
-run = "python -B scripts/verify_check_modes.py"
+description = "Check optimization modes and deliberate fault guards in check commands and tasks"
+run = [
+  "python -B tests/check_modes/test_control_rule.py",
+  "python -B scripts/verify_check_modes.py",
+]
+
+[tasks."test:controls"]
+description = "Run the whole suite and every deliberate fault, without optimized builds"
+env = { ODIN_CHECK_CONTROLS = "1" }
+run = "mise run test"
 
 [tasks."test:release"]
-description = "Run the whole suite in both compile modes, -o:none and -o:speed"
+description = "Run the whole suite in both compile modes, with every deliberate fault"
 env = { ODIN_CHECK_RELEASE = "1" }
 run = "mise run test"
 
@@ -492,9 +500,11 @@ for mode in $check_modes; do
 done
 python -B "$deps" odin/eventquery/replay --require odin/eventquery --require vendor/raven/quint-odin --forbid odin/runhost --forbid odin/cmd --forbid vendor/odin-graphql
 odin build odin/eventquery/replay $check_plain -vet -vet-packages:main,eventquery -out:"$work/events-replay"
-for mutant in principal zerolimit secondgrant confirm; do
-  odin build odin/eventquery/replay $check_plain -vet -vet-packages:main,eventquery -define:EVENTS_MUTANT="$mutant" -out:"$work/events-replay-$mutant"
-done
+if [ -n "$check_controls" ]; then
+  for mutant in principal zerolimit secondgrant confirm; do
+    odin build odin/eventquery/replay $check_plain -vet -vet-packages:main,eventquery -define:EVENTS_MUTANT="$mutant" -out:"$work/events-replay-$mutant"
+  done
+fi
 python -B scripts/migration/formal.py quint test odin/eventquery/graphql_events.qnt --main=graphql_events --match='^(success|failedConfirmation|failedProjection|interruptedGrant|deniedPrincipal|zeroLimitDenied)Test$' --backend rust --seed=12345 --out-itf "$work/{test}.itf.json"
 python -B odin/eventquery/tests/replay_mutants.py "$work"
 odin build tests/graphql_events/consumer -vet -o:$check_tool -out:"$work/graphql-events-consumer"
@@ -615,7 +625,9 @@ work="$RAVEN_RUN_DIR"
 RAVEN_LEAN_SRC="${RAVEN_LEAN_SRC:-$PWD}" python -B scripts/migration/formal.py .raven/raven lean prove odin/pdfcli/proofs/Outline.lean
 python -B scripts/migration/formal.py .raven/raven quint check odin/pdfcli/outline.qnt
 odin build odin/pdfcli/outline_replay $check_plain -vet -vet-packages:main,pdfcli -out:"$work/outline-replay"
-odin build odin/pdfcli/outline_replay $check_plain -vet -vet-packages:main,pdfcli -define:OUTLINE_SEED_DEFECT=true -out:"$work/outline-replay-seeded"
+if [ -n "$check_controls" ]; then
+  odin build odin/pdfcli/outline_replay $check_plain -vet -vet-packages:main,pdfcli -define:OUTLINE_SEED_DEFECT=true -out:"$work/outline-replay-seeded"
+fi
 python -B scripts/migration/formal.py quint test odin/pdfcli/outline.qnt --match '_run$' --backend rust --seed=12345 --out-itf "$work/{test}.itf.json"
 test -s "$work/first_page_run.itf.json"
 "$work/outline-replay" "$work"/*_run.itf.json
@@ -1533,9 +1545,11 @@ for mode in $check_modes; do
 done
 python -B "$deps" odin/modelquery/replay --require odin/modelquery --require odin/runtimesession --require vendor/raven/quint-odin --forbid odin/runhost --forbid odin/runstore --forbid odin/cmd --forbid odin/operator --forbid odin/eventquery
 odin build odin/modelquery/replay $check_plain -vet -vet-packages:main,modelquery -out:"$work/models-replay"
-for mutant in identity secondgrant publishfail revive; do
-  odin build odin/modelquery/replay $check_plain -vet -vet-packages:main,modelquery -define:MODELS_MUTANT="$mutant" -out:"$work/models-replay-$mutant"
-done
+if [ -n "$check_controls" ]; then
+  for mutant in identity secondgrant publishfail revive; do
+    odin build odin/modelquery/replay $check_plain -vet -vet-packages:main,modelquery -define:MODELS_MUTANT="$mutant" -out:"$work/models-replay-$mutant"
+  done
+fi
 python -B scripts/migration/formal.py quint test odin/modelquery/graphql_models.qnt --main=graphql_models --match='^(success|skippedRoot|foreignIdentity|failedRead|projectionFailure|interruptedGrant|deniedField)Test$' --backend rust --seed=12345 --out-itf "$work/{test}.itf.json"
 python -B odin/modelquery/tests/replay_mutants.py "$work"
 odin build tests/graphql_models/consumer -vet -o:$check_tool -out:"$work/graphql-models-consumer"
@@ -1821,9 +1835,11 @@ done
 python -B "$deps" odin/sessionview/replay --require odin/sessionview --require odin/runtimesession --require vendor/raven/quint-odin --forbid odin/runhost --forbid odin/runstore --forbid odin/cmd
 # runtimesession reaches odin-graphql through flowapi, so the replay closure carries it transitively.
 odin build odin/sessionview/replay $check_plain -vet -vet-packages:main,sessionview -out:"$work/views-replay"
-for mutant in subject identity run operation stale secondread failsettle; do
-  odin build odin/sessionview/replay $check_plain -vet -vet-packages:main,sessionview -define:VIEWS_MUTANT="$mutant" -out:"$work/views-replay-$mutant"
-done
+if [ -n "$check_controls" ]; then
+  for mutant in subject identity run operation stale secondread failsettle; do
+    odin build odin/sessionview/replay $check_plain -vet -vet-packages:main,sessionview -define:VIEWS_MUTANT="$mutant" -out:"$work/views-replay-$mutant"
+  done
+fi
 python -B scripts/migration/formal.py quint test odin/sessionview/graphql_session_views.qnt --main=graphql_session_views --match='^(familySuccess|resultSuccess|progressSuccess|foreignField|foreignSubject|changedTuple|mutationDenied|foreignIdentity|skippedRoot|missingRefusal|corruptRefusal|mixedRefusal|staleRefusal|unmonitoredRefusal|policyRefusal|unsupportedRefusal|limitRefusal|ioRefusal|failedSettlement|interruptedGrant)Test$' --backend rust --seed=12345 --out-itf "$work/{test}.itf.json"
 python -B odin/sessionview/tests/replay_mutants.py "$work"
 odin build tests/graphql_session_views/consumer -vet -o:$check_tool -out:"$work/graphql-session-views-consumer"
@@ -3056,9 +3072,11 @@ export TMPDIR="$work/tmp" TMP="$work/tmp" TEMP="$work/tmp"
 RAVEN_LEAN_SRC="${RAVEN_LEAN_SRC:-$PWD}" python -B scripts/migration/formal.py .raven/raven lean prove odin/pdfinspect/proofs/Inspection.lean
 python -B scripts/migration/formal.py .raven/raven quint check odin/pdfinspect/publish.qnt
 odin build odin/pdfinspect/replay $check_plain -vet -vet-packages:main,pdfinspect -out:"$work/replay"
-for mutant in 1 2 3; do
-  odin build odin/pdfinspect/replay $check_plain -vet -vet-packages:main,pdfinspect -define:PDF_INSPECT_MUTANT=$mutant -out:"$work/replay-mutant-$mutant"
-done
+if [ -n "$check_controls" ]; then
+  for mutant in 1 2 3; do
+    odin build odin/pdfinspect/replay $check_plain -vet -vet-packages:main,pdfinspect -define:PDF_INSPECT_MUTANT=$mutant -out:"$work/replay-mutant-$mutant"
+  done
+fi
 python -B scripts/migration/formal.py quint test odin/pdfinspect/publish.qnt --match '_run$' --backend rust --seed=12345 --out-itf "$work/{test}.itf.json"
 set -- "$work"/*_run.itf.json
 test "$#" -eq 9
@@ -3321,17 +3339,21 @@ python -B scripts/migration/formal.py .raven/raven quint check odin/pluginregist
 python -B scripts/migration/formal.py .raven/raven quint check odin/pluginregistry/lifecycle.qnt
 odin build odin/pluginregistry/lifecycle_replay $check_plain -vet -out:"$work/lifecycle-replay"
 set --
-for mutant in carry_tier ignore_drift; do
-  odin build odin/pluginregistry/lifecycle_replay $check_plain -define:PLUGINREGISTRY_MUTANT="$mutant" -out:"$work/lifecycle-replay-$mutant"
-  set -- "$@" "$mutant=$work/lifecycle-replay-$mutant"
-done
+if [ -n "$check_controls" ]; then
+  for mutant in carry_tier ignore_drift; do
+    odin build odin/pluginregistry/lifecycle_replay $check_plain -define:PLUGINREGISTRY_MUTANT="$mutant" -out:"$work/lifecycle-replay-$mutant"
+    set -- "$@" "$mutant=$work/lifecycle-replay-$mutant"
+  done
+fi
 python -B tests/plugin_local_lifecycle/replay_check.py "$work/lifecycle-replay-run" "$work/lifecycle-replay" "$@"
 odin build odin/pluginregistry/replay $check_plain -vet -out:"$work/plugin-replay"
 set --
-for mutant in cross_scope drop_peers leak_hidden ignore_mismatch rewrite_repeat; do
-  odin build odin/pluginregistry/replay $check_plain -define:PLUGINREGISTRY_MUTANT="$mutant" -out:"$work/replay-$mutant"
-  set -- "$@" "$mutant=$work/replay-$mutant"
-done
+if [ -n "$check_controls" ]; then
+  for mutant in cross_scope drop_peers leak_hidden ignore_mismatch rewrite_repeat; do
+    odin build odin/pluginregistry/replay $check_plain -define:PLUGINREGISTRY_MUTANT="$mutant" -out:"$work/replay-$mutant"
+    set -- "$@" "$mutant=$work/replay-$mutant"
+  done
+fi
 python -B tests/pluginregistry/replay_check.py "$work/plugin-replay-run" "$work/plugin-replay" "$@"
 python -B tests/pluginregistry/check.py "$scratch" "$work/noko-none" ${check_release:+"$work/noko-speed"}
 python -B tests/plugin_local_lifecycle/check.py "$scratch" "$work/noko-none" ${check_release:+"$work/noko-speed"}
@@ -3602,9 +3624,11 @@ python -B scripts/migration/formal.py quint run "$model" --main=routine_model --
 python -B scripts/migration/formal.py quint test "$model" --main=routine_model --match='Test$' --backend rust --seed=12345 --out-itf "$work/{test}.itf.json"
 python -B scripts/migration/formal.py quint run "$model" --main=routine_model --invariant=inv --max-samples=200 --n-traces=20 --max-steps=12 --seed=54321 --backend rust --verbosity=1 --out-itf "$work/seeded_{seq}.itf.json"
 odin build odin/routine/replay $check_plain -vet -vet-packages:main,routine -out:"$work/routine-replay"
-for mutant in reactivate stale double rollback early inclusive; do
-  odin build odin/routine/replay $check_plain -vet -vet-packages:main,routine -define:ROUTINE_MUTANT="$mutant" -out:"$work/routine-replay-$mutant"
-done
+if [ -n "$check_controls" ]; then
+  for mutant in reactivate stale double rollback early inclusive; do
+    odin build odin/routine/replay $check_plain -vet -vet-packages:main,routine -define:ROUTINE_MUTANT="$mutant" -out:"$work/routine-replay-$mutant"
+  done
+fi
 python -B tests/routine/replay_mutants.py "$work"
 for mode in $check_modes; do
   out=$(odin test odin/routine -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/routine-$mode" 2>&1) || { echo "$out"; exit 1; }
@@ -3717,19 +3741,23 @@ if grep -En "$adapter_import" odin/runstore/*.odin; then echo "runstore imports 
 python -B "$deps" odin/runhost/prompt_replay --require odin/runhost --require vendor/raven/quint-odin --forbid odin/cmd
 python -B "$deps" tests/prompt_receipt --require odin/runhost --require odin/runstore --forbid odin/cmd --forbid vendor/raven
 proof=odin/runstore/proofs/PromptReceipt.lean
+python -B scripts/fault_controls.py verify:prompt-receipt edit PromptReceipt "$proof" 'decide (renewal ≤ ceiling)'
 RAVEN_LEAN_SRC="$PWD" python -B scripts/migration/formal.py .raven/raven lean prove "$proof"
-mkdir "$work/lean-control" "$work/lean-mutant"
+mkdir "$work/lean-control"
 cp "$proof" "$work/lean-control/PromptReceipt.lean"
-sed 's/decide (renewal ≤ ceiling)/decide (renewal ≤ ceiling + 1)/' "$proof" > "$work/lean-mutant/PromptReceipt.lean"
-if cmp -s "$proof" "$work/lean-mutant/PromptReceipt.lean"; then echo "proof mutation site is missing" >&2; exit 1; fi
 RAVEN_LEAN_SRC="$work/lean-control" python -B scripts/migration/formal.py .raven/raven lean prove "$work/lean-control/PromptReceipt.lean"
-if RAVEN_LEAN_SRC="$work/lean-mutant" python -B scripts/migration/formal.py .raven/raven lean prove "$work/lean-mutant/PromptReceipt.lean" > "$work/lean-mutant.log" 2>&1; then
-  cat "$work/lean-mutant.log"; echo "mutated charge rule was accepted" >&2; exit 1
-else
-  status=$?
-  if test "$status" -ne 1 || ! grep -Eq 'error:|error\(' "$work/lean-mutant.log"; then
-    cat "$work/lean-mutant.log" >&2
-    exit 1
+if [ -n "$check_controls" ]; then
+  mkdir "$work/lean-mutant"
+  sed 's/decide (renewal ≤ ceiling)/decide (renewal ≤ ceiling + 1)/' "$proof" > "$work/lean-mutant/PromptReceipt.lean"
+  if cmp -s "$proof" "$work/lean-mutant/PromptReceipt.lean"; then echo "proof mutation site is missing" >&2; exit 1; fi
+  if RAVEN_LEAN_SRC="$work/lean-mutant" python -B scripts/migration/formal.py .raven/raven lean prove "$work/lean-mutant/PromptReceipt.lean" > "$work/lean-mutant.log" 2>&1; then
+    cat "$work/lean-mutant.log"; echo "mutated charge rule was accepted" >&2; exit 1
+  else
+    status=$?
+    if test "$status" -ne 1 || ! grep -Eq 'error:|error\(' "$work/lean-mutant.log"; then
+      cat "$work/lean-mutant.log" >&2
+      exit 1
+    fi
   fi
 fi
 # The Lean definition and the production charge rule print the same grid.
@@ -3804,19 +3832,23 @@ test "$(sed -n 's/^import [a-z0-9_ ]*"\(\.\.[^"]*\)"$/\1/p' $(ls odin/runprogres
 python -B "$deps" odin/runprogress --require odin/flowrun --forbid odin/runhost --forbid odin/runstore --forbid odin/cmd
 python -B "$deps" odin/runhost/prompt_turns_replay --require odin/runhost --require vendor/raven/quint-odin --forbid odin/cmd
 proof=odin/runhost/proofs/PromptTurns.lean
+python -B scripts/fault_controls.py verify:prompt-turns edit PromptTurns "$proof" 'o.evidence == cleanEvidence'
 RAVEN_LEAN_SRC="$PWD" python -B scripts/migration/formal.py .raven/raven lean prove "$proof"
-mkdir "$work/lean-control" "$work/lean-mutant"
+mkdir "$work/lean-control"
 cp "$proof" "$work/lean-control/PromptTurns.lean"
-sed 's#o.evidence == cleanEvidence#(o.evidence == cleanEvidence || o.evidence == 511)#' "$proof" > "$work/lean-mutant/PromptTurns.lean"
-if cmp -s "$proof" "$work/lean-mutant/PromptTurns.lean"; then echo "proof mutation site is missing" >&2; exit 1; fi
 RAVEN_LEAN_SRC="$work/lean-control" python -B scripts/migration/formal.py .raven/raven lean prove "$work/lean-control/PromptTurns.lean"
-if RAVEN_LEAN_SRC="$work/lean-mutant" python -B scripts/migration/formal.py .raven/raven lean prove "$work/lean-mutant/PromptTurns.lean" > "$work/lean-mutant.log" 2>&1; then
-  cat "$work/lean-mutant.log"; echo "mutated refusal rule was accepted" >&2; exit 1
-else
-  status=$?
-  if test "$status" -ne 1 || ! grep -Eq 'error:|error\(' "$work/lean-mutant.log"; then
-    cat "$work/lean-mutant.log" >&2
-    exit 1
+if [ -n "$check_controls" ]; then
+  mkdir "$work/lean-mutant"
+  sed 's#o.evidence == cleanEvidence#(o.evidence == cleanEvidence || o.evidence == 511)#' "$proof" > "$work/lean-mutant/PromptTurns.lean"
+  if cmp -s "$proof" "$work/lean-mutant/PromptTurns.lean"; then echo "proof mutation site is missing" >&2; exit 1; fi
+  if RAVEN_LEAN_SRC="$work/lean-mutant" python -B scripts/migration/formal.py .raven/raven lean prove "$work/lean-mutant/PromptTurns.lean" > "$work/lean-mutant.log" 2>&1; then
+    cat "$work/lean-mutant.log"; echo "mutated refusal rule was accepted" >&2; exit 1
+  else
+    status=$?
+    if test "$status" -ne 1 || ! grep -Eq 'error:|error\(' "$work/lean-mutant.log"; then
+      cat "$work/lean-mutant.log" >&2
+      exit 1
+    fi
   fi
 fi
 # The Lean definitions and the production decisions print the same grid.
@@ -4339,9 +4371,11 @@ for name in parse_generation catalog_load; do
 done
 odin build odin/localconfig/profiles_replay $check_plain -vet -out:"$work/profiles-replay"
 mkdir -p "$work/profiles-mutants"
-for mutant in drop_revision_fence drop_profile_fence skip_same_name_increment accept_active_removal exceed_capacity drop_generation_fence; do
-  odin build odin/localconfig/profiles_replay $check_plain -define:LOCALCONFIG_CATALOG_MUTANT="$mutant" -out:"$work/profiles-mutants/$mutant"
-done
+if [ -n "$check_controls" ]; then
+  for mutant in drop_revision_fence drop_profile_fence skip_same_name_increment accept_active_removal exceed_capacity drop_generation_fence; do
+    odin build odin/localconfig/profiles_replay $check_plain -define:LOCALCONFIG_CATALOG_MUTANT="$mutant" -out:"$work/profiles-mutants/$mutant"
+  done
+fi
 python -B tests/configuration_profiles/replay_check.py "$work/profiles-replay" "$work/profiles-mutants" "$work/profiles-replay-run"
 python -B tests/configuration_profiles/check.py "$work/noko-profiles-none" ${check_release:+"$work/noko-profiles-speed"}
 '''
@@ -4400,15 +4434,19 @@ odin build odin/localconfig/owner_replay $check_plain -vet -vet-packages:main,lo
 for name in sharedCounter staleIdentity competingWrite removal interrupted exhaustion; do
   "$work/owner-replay" "$work/owner-traces/${name}Test.itf.json"
 done
-for pair in fence_order:exhaustion drop_profile:staleIdentity double_step:sharedCounter; do
-  mutant="${pair%%:*}"
-  trace="$work/owner-traces/${pair#*:}Test.itf.json"
-  odin build odin/localconfig/owner_replay $check_plain -vet -vet-packages:main,localconfig -custom-attribute:raven_checked,raven_wrap -define:LOCALCONFIG_OWNER_MUTANT="$mutant" -out:"$work/owner-replay-$mutant"
-  if "$work/owner-replay-$mutant" "$trace" > "$work/owner-$mutant.log" 2>&1; then
-    echo "mutant $mutant survived"; exit 1
-  fi
-  grep -q STATE_MISMATCH "$work/owner-$mutant.log"
-done
+fault_cases='fence_order:exhaustion drop_profile:staleIdentity double_step:sharedCounter'
+python -B scripts/fault_controls.py verify:configuration-owner define LOCALCONFIG_OWNER_MUTANT odin/localconfig $fault_cases
+if [ -n "$check_controls" ]; then
+  for pair in $fault_cases; do
+    mutant="${pair%%:*}"
+    trace="$work/owner-traces/${pair#*:}Test.itf.json"
+    odin build odin/localconfig/owner_replay $check_plain -vet -vet-packages:main,localconfig -custom-attribute:raven_checked,raven_wrap -define:LOCALCONFIG_OWNER_MUTANT="$mutant" -out:"$work/owner-replay-$mutant"
+    if "$work/owner-replay-$mutant" "$trace" > "$work/owner-$mutant.log" 2>&1; then
+      echo "mutant $mutant survived"; exit 1
+    fi
+    grep -q STATE_MISMATCH "$work/owner-$mutant.log"
+  done
+fi
 '''
 
 [tasks."verify:providers"]
@@ -4548,9 +4586,11 @@ for mode in $check_modes; do
 done
 python -B "$deps" odin/sessionsnapshot/replay --require odin/sessionsnapshot --require odin/runtimesession --require vendor/raven/quint-odin --forbid odin/runhost --forbid odin/runstore --forbid odin/cmd
 odin build odin/sessionsnapshot/replay $check_plain -vet -vet-packages:main,sessionsnapshot -out:"$work/snapshot-replay"
-for mutant in id cancel; do
-  odin build odin/sessionsnapshot/replay $check_plain -vet -vet-packages:main,sessionsnapshot -define:SNAPSHOT_MUTANT="$mutant" -out:"$work/snapshot-replay-$mutant"
-done
+if [ -n "$check_controls" ]; then
+  for mutant in id cancel; do
+    odin build odin/sessionsnapshot/replay $check_plain -vet -vet-packages:main,sessionsnapshot -define:SNAPSHOT_MUTANT="$mutant" -out:"$work/snapshot-replay-$mutant"
+  done
+fi
 python -B scripts/migration/formal.py quint test odin/sessionsnapshot/graphql_session_snapshot.qnt --main=graphql_session_snapshot --match='^(success|pending|cancelled|failureCause|missing|storeError|wrongReturnedId|projectionFailure|lateSettlement|interrupted|skipped|foreignId|foreignSubject|wrongOwner|wrongRoot|wrongGrant|mutation|foreignField|extraArgument|untypedArgument|foreignIdentity)Test$' --backend rust --seed=12345 --out-itf "$work/{test}.itf.json"
 python -B odin/sessionsnapshot/tests/replay_mutants.py "$work"
 python -B tests/graphql_session_snapshot/check.py "$work/snapshot-none/noko" ${check_release:+"$work/snapshot-speed/noko"}
@@ -4579,9 +4619,11 @@ python -B scripts/migration/formal.py quint run "$pkg/session_directory.qnt" --m
 python -B scripts/migration/formal.py quint test "$pkg/session_directory.qnt" --main=session_directory --match='Test$' --backend rust --seed=12345
 
 odin build "$pkg/replay" $check_plain -vet -vet-packages:main,sessiondirectory -out:"$work/directory-replay"
-for mutant in confirmation limitfirst tie inclusive latestworkflow; do
-  odin build "$pkg/replay" $check_plain -vet -vet-packages:main,sessiondirectory -define:DIRECTORY_MUTANT="$mutant" -out:"$work/directory-replay-$mutant"
-done
+if [ -n "$check_controls" ]; then
+  for mutant in confirmation limitfirst tie inclusive latestworkflow; do
+    odin build "$pkg/replay" $check_plain -vet -vet-packages:main,sessiondirectory -define:DIRECTORY_MUTANT="$mutant" -out:"$work/directory-replay-$mutant"
+  done
+fi
 python -B scripts/migration/formal.py quint test "$pkg/session_directory.qnt" --main=session_directory --match='^(denial|staleTail|tiedStart|continuation|emptySelection|limitAfterFilter|latestWorkflow|crossBootLatest|missingCursor)Test$' --backend rust --seed=12345 --out-itf "$work/{test}.itf.json"
 python -B "$pkg/tests/replay_mutants.py" "$work"
 # Seeded random traces replay through the same production decisions.
@@ -4675,9 +4717,11 @@ for mode in $check_modes; do
 done
 python -B "$deps" odin/sessionview/activityreplay --require odin/sessionview --require odin/runtimesession --require vendor/raven/quint-odin --forbid odin/runhost --forbid odin/runstore --forbid odin/cmd
 odin build odin/sessionview/activityreplay $check_plain -vet -vet-packages:main,sessionview -out:"$work/activity-replay"
-for mutant in lastarrival strict future zero premature stale grant; do
-  odin build odin/sessionview/activityreplay $check_plain -vet -vet-packages:main,sessionview -define:ACTIVITY_MUTANT="$mutant" -out:"$work/activity-replay-$mutant"
-done
+if [ -n "$check_controls" ]; then
+  for mutant in lastarrival strict future zero premature stale grant; do
+    odin build odin/sessionview/activityreplay $check_plain -vet -vet-packages:main,sessionview -define:ACTIVITY_MUTANT="$mutant" -out:"$work/activity-replay-$mutant"
+  done
+fi
 python -B scripts/migration/formal.py quint test odin/sessionview/session_activity.qnt --main=session_activity --match='^(arrivalOrder|activeBoundary|quietBoundary|stalled|futureEvent|zeroEvent|rejectedEvent|missingClock|uncommitted|reopenDropsPending|staleProgress|staleHealth|foreignGrant|foreignArgument|revoked|failedProjection)Test$' --backend rust --seed=12345 --out-itf "$work/{test}.itf.json"
 python -B tests/session_activity/replay_mutants.py "$work"
 python -B tests/session_activity/check.py "$work/activity-none/noko" ${check_release:+"$work/activity-speed/noko"}
@@ -4733,14 +4777,18 @@ for name in deniedGrant exclusiveCursor filteredLimit missingCursor ageBoundary 
 done
 python -B scripts/migration/formal.py quint run "$suite/model.qnt" --main=delivery --max-samples=50 --n-traces=50 --max-steps=14 --seed=12345 --backend rust --verbosity=1 --out-itf "$work/random-{seq}.itf.json"
 for trace in "$work"/random-*.itf.json; do "$work/delivery-replay" "$trace" >/dev/null; done
-for pair in inclusive:exclusiveCursor early:filteredLimit grant:deniedGrant fence:terminalRepeat retry:doubleRetry; do
-  mutant=${pair%%:*}
-  odin build "$suite/replay" $check_plain -vet -vet-packages:main -define:DELIVERY_MUTANT="$mutant" -out:"$work/delivery-replay-$mutant"
-  if "$work/delivery-replay-$mutant" "$work/${pair#*:}Test.itf.json" > "$work/mutant-$mutant.log" 2>&1; then
-    echo "the $mutant mutant was accepted"; exit 1
-  fi
-  grep -q STATE_MISMATCH "$work/mutant-$mutant.log"
-done
+fault_cases='inclusive:exclusiveCursor early:filteredLimit grant:deniedGrant fence:terminalRepeat retry:doubleRetry'
+python -B scripts/fault_controls.py verify:session-activity-delivery define DELIVERY_MUTANT tests/session_activity_delivery/replay $fault_cases
+if [ -n "$check_controls" ]; then
+  for pair in $fault_cases; do
+    mutant=${pair%%:*}
+    odin build "$suite/replay" $check_plain -vet -vet-packages:main -define:DELIVERY_MUTANT="$mutant" -out:"$work/delivery-replay-$mutant"
+    if "$work/delivery-replay-$mutant" "$work/${pair#*:}Test.itf.json" > "$work/mutant-$mutant.log" 2>&1; then
+      echo "the $mutant mutant was accepted"; exit 1
+    fi
+    grep -q STATE_MISMATCH "$work/mutant-$mutant.log"
+  done
+fi
 
 # The reconciliation tests the incoming tasks do not name. Exact count.
 names=main.activity_absent_run_is_not_found_only_after_a_live_settlement,main.activity_typed_health_selects_only_durable_keys,main.session_directory_wider_caller_limits_keep_one_root,main.manager_read_without_a_session_id_is_null_and_opens_nothing,main.manager_send_accepts_null_optionals_and_returns_legacy_fields,main.manager_admission_refuses_terminal_replays_on_graphql_only,main.manager_in_process_terminal_repeats_keep_the_real_ledger,main.loop_denied_documents_open_no_store
@@ -4821,16 +4869,20 @@ python -B scripts/migration/formal.py quint run odin/sessionreport/session_repor
 python -B scripts/migration/formal.py quint test odin/sessionreport/session_reports.qnt --main=session_reports --match='^(orderedSuccess|sessionTable|executionTable|parked|uncertain|logs|boundary|missingAge|saturation|early|refusal|usage|damaged)Test$' --backend rust --seed=12345 --out-itf "$work/{test}.itf.json"
 python -B "$deps" odin/sessionreport/replay --require odin/sessionreport --require vendor/raven/quint-odin --forbid odin/runhost --forbid odin/runstore --forbid odin/runstate --forbid odin/cmd
 odin build odin/sessionreport/replay $check_plain -vet -vet-packages:main,sessionreport -out:"$work/reports-replay"
-for mutant in inclusive wrap missingfresh dropnull reversefilter reorder premature parkedrunning uncertaincompleted; do
-  odin build odin/sessionreport/replay $check_plain -vet -vet-packages:main,sessionreport -define:REPORT_MUTANT="$mutant" -out:"$work/reports-replay-$mutant"
-done
+if [ -n "$check_controls" ]; then
+  for mutant in inclusive wrap missingfresh dropnull reversefilter reorder premature parkedrunning uncertaincompleted; do
+    odin build odin/sessionreport/replay $check_plain -vet -vet-packages:main,sessionreport -define:REPORT_MUTANT="$mutant" -out:"$work/reports-replay-$mutant"
+  done
+fi
 python -B scripts/migration/formal.py .raven/raven quint check odin/sessionreport/log_events.qnt
 python -B scripts/migration/formal.py quint run odin/sessionreport/log_events.qnt --main=log_events --invariant=inv --max-samples=2000 --max-steps=16 --seed=12345 --backend rust --verbosity=1
 mkdir "$work/events"
 python -B scripts/migration/formal.py quint test odin/sessionreport/log_events.qnt --main=log_events --match='^(absence|duplicate|overflow|changedAttempt|replacement|mismatch|drift|release)Test$' --backend rust --seed=12345 --out-itf "$work/events/{test}.itf.json"
 python -B "$deps" odin/sessionreport/events_replay --require odin/sessionreport --require vendor/raven/quint-odin --forbid odin/runhost --forbid odin/runstore --forbid odin/runstate --forbid odin/cmd
 odin build odin/sessionreport/events_replay $check_plain -vet -vet-packages:main,sessionreport -out:"$work/events-replay"
-odin build odin/sessionreport/events_replay $check_plain -vet -vet-packages:main,sessionreport -define:EVENTS_MUTANT=anyattempt -out:"$work/events-replay-anyattempt"
+if [ -n "$check_controls" ]; then
+  odin build odin/sessionreport/events_replay $check_plain -vet -vet-packages:main,sessionreport -define:EVENTS_MUTANT=anyattempt -out:"$work/events-replay-anyattempt"
+fi
 python -B odin/sessionreport/tests/replay_mutants.py "$work"
 # Public import boundary: the consumers compile, every internal name is refused.
 if odin check tests/session_reports/probe_private -vet -max-error-count:20 > "$work/reports-probe-private.log" 2>&1; then
@@ -5201,16 +5253,20 @@ for mode in $check_modes; do
   python -B tests/records/check.py "$work/records-$mode.log"
 done
 # Seeded defects must be caught by the intended regression.
-for mutant in stale_accept:revisions_are_monotone_and_the_fence_survives_delete tombstone_reset:revisions_are_monotone_and_the_fence_survives_delete; do
-  name=${mutant%%:*}
-  test=${mutant#*:}
-  if odin test odin/records -vet -o:none -define:ODIN_TEST_THREADS=1 -define:RECORDS_MUTANT="$name" -out:"$work/records-mutant-$name" > "$work/records-mutant-$name.log" 2>&1; then
-    cat "$work/records-mutant-$name.log"
-    echo "mutant $name passed, complete log $work/records-mutant-$name.log"
-    exit 1
-  fi
-  grep -q "$test" "$work/records-mutant-$name.log"
-done
+fault_cases='stale_accept:revisions_are_monotone_and_the_fence_survives_delete tombstone_reset:revisions_are_monotone_and_the_fence_survives_delete'
+python -B scripts/fault_controls.py verify:service-records define RECORDS_MUTANT odin/records $fault_cases
+if [ -n "$check_controls" ]; then
+  for mutant in $fault_cases; do
+    name=${mutant%%:*}
+    test=${mutant#*:}
+    if odin test odin/records -vet -o:none -define:ODIN_TEST_THREADS=1 -define:RECORDS_MUTANT="$name" -out:"$work/records-mutant-$name" > "$work/records-mutant-$name.log" 2>&1; then
+      cat "$work/records-mutant-$name.log"
+      echo "mutant $name passed, complete log $work/records-mutant-$name.log"
+      exit 1
+    fi
+    grep -q "$test" "$work/records-mutant-$name.log"
+  done
+fi
 # Counted native tests of every other records package in both modes. The count must equal the declared tests.
 for mode in $check_modes; do
   flags="-vet -o:$mode -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -custom-attribute:raven_checked,raven_wrap"
@@ -5402,14 +5458,18 @@ done
 python -B scripts/migration/formal.py quint run "$model" --main=session_maintenance --max-samples=50 --n-traces=50 --max-steps=14 --seed=12345 --backend rust --verbosity=1 --out-itf "$work/itf/random-{seq}.itf.json"
 for trace in "$work"/itf/random-*.itf.json; do "$work/maintenance-replay" "$trace" >/dev/null; done
 # Each mutant must fail as a state mismatch. A broken runner does not count.
-for pair in stale:staleRevisionTest marker:foreignMarkerTest; do
-  mutant=${pair%:*}
-  odin build "$suite/replay" $check_plain -vet -define:MAINT_MUTANT="$mutant" -out:"$work/maintenance-replay-$mutant"
-  code=0
-  "$work/maintenance-replay-$mutant" "$work/itf/${pair#*:}.itf.json" > "$work/mutant-$mutant.log" 2>&1 || code=$?
-  test "$code" -eq 1
-  grep -q STATE_MISMATCH "$work/mutant-$mutant.log"
-done
+fault_cases='stale:staleRevisionTest marker:foreignMarkerTest'
+python -B scripts/fault_controls.py verify:session-maintenance define MAINT_MUTANT tests/session_maintenance/replay $fault_cases
+if [ -n "$check_controls" ]; then
+  for pair in $fault_cases; do
+    mutant=${pair%:*}
+    odin build "$suite/replay" $check_plain -vet -define:MAINT_MUTANT="$mutant" -out:"$work/maintenance-replay-$mutant"
+    code=0
+    "$work/maintenance-replay-$mutant" "$work/itf/${pair#*:}.itf.json" > "$work/mutant-$mutant.log" 2>&1 || code=$?
+    test "$code" -eq 1
+    grep -q STATE_MISMATCH "$work/mutant-$mutant.log"
+  done
+fi
 
 package="$(pwd -P)/odin/runhost"
 names=runhost.session_maintenance_reconcile_settles_one_expired_run_once,runhost.session_maintenance_reconcile_refuses_contention_and_changed_heads,runhost.session_maintenance_refuses_bad_arguments_before_reading,runhost.session_maintenance_prune_removes_only_owned_artifacts_and_keeps_history,runhost.session_maintenance_prune_marker_and_layout_refusals,runhost.session_maintenance_prune_rolls_back_and_resumes_without_following_links,runhost.session_maintenance_prune_honors_workflow_selectors_age_and_boot,runhost.session_maintenance_prune_keeps_pending_cleanup_across_a_root_change,runhost.session_maintenance_prune_mutates_only_under_the_store_owner
@@ -5558,12 +5618,15 @@ test "$(find "$d/itf" -name 'seeded-*.itf.json' | wc -l | tr -d ' ')" = 40
 odin build "$suite/replay" $check_plain -vet -out:"$d/replay"
 for trace in "$d"/itf/*.itf.json; do "$d/replay" "$trace"; done
 # Negative control. A custom vendor key that matches a sibling must diverge.
-odin build "$suite/replay" $check_plain -vet -define:CONFIGADMIN_CHOICE_MUTANT=sibling -out:"$d/replay-sibling"
-code=0
-"$d/replay-sibling" "$d/itf/sibling_run.itf.json" > "$d/replay-sibling.log" 2>&1 || code=$?
-cat "$d/replay-sibling.log"
-test "$code" -eq 1
-grep -q STATE_MISMATCH "$d/replay-sibling.log"
+python -B scripts/fault_controls.py verify:graphql-runtime-catalog define CONFIGADMIN_CHOICE_MUTANT odin/configadmin sibling
+if [ -n "$check_controls" ]; then
+  odin build "$suite/replay" $check_plain -vet -define:CONFIGADMIN_CHOICE_MUTANT=sibling -out:"$d/replay-sibling"
+  code=0
+  "$d/replay-sibling" "$d/itf/sibling_run.itf.json" > "$d/replay-sibling.log" 2>&1 || code=$?
+  cat "$d/replay-sibling.log"
+  test "$code" -eq 1
+  grep -q STATE_MISMATCH "$d/replay-sibling.log"
+fi
 for trace in "$d"/itf/*.itf.json; do "$d/replay" "$trace"; done
 for mode in $check_modes; do
   mkdir "$d/noko-$mode"
@@ -5814,7 +5877,9 @@ if grep -rn 'Test_Setup' odin/cmd odin/specialistmatrix | grep -v '^odin/special
 if grep -rnE 'test[[:space:]]*=' odin/cmd/noko/specialist_matrix_darwin.odin; then echo "a command fills the test setup"; exit 1; fi
 python -B scripts/migration/formal.py .raven/raven quint check odin/specialist/matrix.qnt
 odin build odin/specialist/matrix_replay -vet $check_plain -out:"$d/replay"
-odin build odin/specialist/matrix_replay -vet $check_plain -define:SPECIALIST_MUTANT=blind_position -out:"$d/replay-mutant"
+if [ -n "$check_controls" ]; then
+  odin build odin/specialist/matrix_replay -vet $check_plain -define:SPECIALIST_MUTANT=blind_position -out:"$d/replay-mutant"
+fi
 python -B tests/matrix/check.py model "$d/replay" "$d/replay-mutant" "$d/model"
 for mode in $check_modes; do
   mkdir "$d/$mode"
@@ -5863,11 +5928,14 @@ done
 python -B scripts/migration/formal.py quint run "$model" --main=session_commands --max-samples=50 --n-traces=50 --max-steps=8 --seed=12345 --backend rust --verbosity=1 --out-itf "$work/session-command-traces/random-{seq}.itf.json"
 for trace in "$work"/session-command-traces/random-*.itf.json; do "$work/session-commands-replay" "$trace" >/dev/null; done
 # The mutant must fail as a state mismatch. A broken runner does not count.
-odin build "$suite/replay" $check_plain -vet -define:SESSION_COMMANDS_MUTANT=retirement -out:"$work/session-commands-mutant"
-code=0
-"$work/session-commands-mutant" "$work/session-command-traces/retiredTest.itf.json" > "$work/session-commands-mutant.log" 2>&1 || code=$?
-test "$code" -eq 1
-grep -q STATE_MISMATCH "$work/session-commands-mutant.log"
+python -B scripts/fault_controls.py verify:session-command-parity define SESSION_COMMANDS_MUTANT tests/session_commands/replay retirement
+if [ -n "$check_controls" ]; then
+  odin build "$suite/replay" $check_plain -vet -define:SESSION_COMMANDS_MUTANT=retirement -out:"$work/session-commands-mutant"
+  code=0
+  "$work/session-commands-mutant" "$work/session-command-traces/retiredTest.itf.json" > "$work/session-commands-mutant.log" 2>&1 || code=$?
+  test "$code" -eq 1
+  grep -q STATE_MISMATCH "$work/session-commands-mutant.log"
+fi
 
 for mode in $check_modes; do
   out=$(odin test "$pkg" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/sessioncli-$mode" 2>&1) || { echo "$out"; exit 1; }
@@ -5985,18 +6053,22 @@ done
 python -B scripts/migration/formal.py quint run odin/pluginexec/model.qnt --backend rust --invariant safe --max-steps 30 --max-samples 500 --seed 5162887
 odin build odin/pluginexec/replay $check_plain -vet -out:"$work/replay"
 "$work/replay" "$work"/itf/*.itf.json
-for pair in allow_denied:denied_run skip_drift:drift_run skip_trust:trust_run allow_serial_rollback:rollback_run allow_build_hook:hook_run advance_from_stage:stage_only_run repeat_advance:second_recovery_run ignore_release:user_registry_covered_run; do
-  mutant=${pair%:*}
-  witness=${pair#*:}
-  odin build odin/pluginexec/replay $check_plain -define:PLUGINEXEC_MUTANT="$mutant" -out:"$work/replay-$mutant"
-  status=0
-  "$work/replay-$mutant" "$work/itf/$witness.itf.json" >"$work/$mutant.log" 2>&1 || status=$?
-  if [ "$status" -ne 1 ] || ! grep -q "STATE_MISMATCH" "$work/$mutant.log"; then
-    echo "mutant $mutant was not rejected by $witness"
-    cat "$work/$mutant.log"
-    exit 1
-  fi
-done
+fault_cases='allow_denied:denied_run skip_drift:drift_run skip_trust:trust_run allow_serial_rollback:rollback_run allow_build_hook:hook_run advance_from_stage:stage_only_run repeat_advance:second_recovery_run ignore_release:user_registry_covered_run'
+python -B scripts/fault_controls.py verify:plugin-exec-acquire define PLUGINEXEC_MUTANT odin/pluginexec $fault_cases
+if [ -n "$check_controls" ]; then
+  for pair in $fault_cases; do
+    mutant=${pair%:*}
+    witness=${pair#*:}
+    odin build odin/pluginexec/replay $check_plain -define:PLUGINEXEC_MUTANT="$mutant" -out:"$work/replay-$mutant"
+    status=0
+    "$work/replay-$mutant" "$work/itf/$witness.itf.json" >"$work/$mutant.log" 2>&1 || status=$?
+    if [ "$status" -ne 1 ] || ! grep -q "STATE_MISMATCH" "$work/$mutant.log"; then
+      echo "mutant $mutant was not rejected by $witness"
+      cat "$work/$mutant.log"
+      exit 1
+    fi
+  done
+fi
 odin build tests/plugin_exec/signer $check_plain -vet -vet-packages:main -out:"$work/signer"
 for mode in $check_modes; do
   debug=""
@@ -6197,11 +6269,15 @@ mismatch() {
   test "$code" -eq 1
   grep -q STATE_MISMATCH "$work/mutant.log"
 }
-mismatch "$commands/replay" SESSION_COMMANDS_MUTANT=retirement "$work/command-itf/retiredTest.itf.json"
-mismatch "$commands/replay" SESSION_COMMANDS_MUTANT=stale_revision "$work/command-itf/staleRevisionTest.itf.json"
-mismatch "$maintenance/replay" MAINT_MUTANT=stale "$work/maintenance-itf/staleRevisionTest.itf.json"
-mismatch "$maintenance/replay" MAINT_MUTANT=marker "$work/maintenance-itf/foreignMarkerTest.itf.json"
-mismatch "$maintenance/replay" MAINT_MUTANT=sqlite_fence "$work/maintenance-itf/sqliteStaleTest.itf.json"
+python -B scripts/fault_controls.py verify:legacy-sessioncli define SESSION_COMMANDS_MUTANT tests/session_commands/replay retirement stale_revision
+python -B scripts/fault_controls.py verify:legacy-sessioncli define MAINT_MUTANT tests/session_maintenance/replay stale marker sqlite_fence
+if [ -n "$check_controls" ]; then
+  mismatch "$commands/replay" SESSION_COMMANDS_MUTANT=retirement "$work/command-itf/retiredTest.itf.json"
+  mismatch "$commands/replay" SESSION_COMMANDS_MUTANT=stale_revision "$work/command-itf/staleRevisionTest.itf.json"
+  mismatch "$maintenance/replay" MAINT_MUTANT=stale "$work/maintenance-itf/staleRevisionTest.itf.json"
+  mismatch "$maintenance/replay" MAINT_MUTANT=marker "$work/maintenance-itf/foreignMarkerTest.itf.json"
+  mismatch "$maintenance/replay" MAINT_MUTANT=sqlite_fence "$work/maintenance-itf/sqliteStaleTest.itf.json"
+fi
 
 package="$(pwd -P)/odin/runhost"
 names=runhost.session_recovery_resumes_once_and_fences_stale_requests,runhost.session_recovery_cancels_an_orphan_and_refuses_owned_work,runhost.session_maintenance_sqlite_reconcile_fences_changed_rows,runhost.session_maintenance_reconcile_settles_one_expired_run_once,runhost.session_maintenance_reconcile_refuses_contention_and_changed_heads,runhost.session_maintenance_refuses_bad_arguments_before_reading,runhost.session_maintenance_prune_removes_only_owned_artifacts_and_keeps_history,runhost.session_maintenance_prune_marker_and_layout_refusals,runhost.session_maintenance_prune_rolls_back_and_resumes_without_following_links,runhost.session_maintenance_prune_honors_workflow_selectors_age_and_boot,runhost.session_maintenance_prune_keeps_pending_cleanup_across_a_root_change,runhost.session_maintenance_prune_mutates_only_under_the_store_owner
@@ -7205,9 +7281,12 @@ test -s "$d/traces/patched_selection_run.itf.json"
 attr="-custom-attribute:raven_checked,raven_wrap"
 odin build odin/instanceexecution/replay -vet -vet-packages:main,instanceexecution "$attr" $check_plain -out:"$d/replay"
 "$d/replay" "$d/traces/patched_selection_run.itf.json" "$suite/traces/patched_selection.itf.json"
-odin build odin/instanceexecution/replay -vet -vet-packages:main,instanceexecution "$attr" $check_plain -define:IE_MUTANT=authored -out:"$d/replay-authored"
-if out=$("$d/replay-authored" "$suite/traces/patched_selection.itf.json" 2>&1); then echo "the authored mutant passed"; exit 1; fi
-echo "$out" | grep -q STATE_MISMATCH
+python -B scripts/fault_controls.py verify:instance-agents define IE_MUTANT odin/instanceexecution/replay authored
+if [ -n "$check_controls" ]; then
+  odin build odin/instanceexecution/replay -vet -vet-packages:main,instanceexecution "$attr" $check_plain -define:IE_MUTANT=authored -out:"$d/replay-authored"
+  if out=$("$d/replay-authored" "$suite/traces/patched_selection.itf.json" 2>&1); then echo "the authored mutant passed"; exit 1; fi
+  echo "$out" | grep -q STATE_MISMATCH
+fi
 # The clean mutation controls run these binaries again, so they are kept.
 opts="-vet -keep-executable -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_LOG_STATE_CHANGES=true"
 service=instances.agent_definitions_are_admitted_without_dependencies,instances.key_view_carries_the_configuration

@@ -30,6 +30,7 @@ removal_keeps_unselected_rows_in_order :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(last), 0)
 	_, starved := plan_removal(rows, "a", "", false, false, runtime.Allocator{refuse_memory, nil})
 	testing.expect_value(t, starved, Removal.Exhausted)
+	removal_cases(t)
 }
 
 @(test)
@@ -70,6 +71,7 @@ rows_are_admitted_selected_and_filtered :: proc(t: ^testing.T) {
 	testing.expect_value(t, generated[0], Row{id = "github-nobody-else", url = url, branch = "main"})
 	configured, _ := select_rows(rows, "two")
 	testing.expect(t, len(configured) == 1 && raw_data(configured) == raw_data(rows[1:]), "a configured row is borrowed")
+	generation_cases(t)
 }
 
 @(private = "file")
@@ -87,4 +89,73 @@ refuse_nth :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int,
 		if s.calls == s.refuse_at {return nil, .Out_Of_Memory}
 	}
 	return s.backing.procedure(s.backing.data, mode, size, alignment, old, old_size, loc)
+}
+
+@(private = "file")
+generation_cases :: proc(t: ^testing.T) {
+	generations := [?]u64{0, 1, 2, max(u64)}
+	flags := [?]bool{false, true}
+	visited, accepted := 0, 0
+	for ticket in generations {
+		for active in generations {
+			for unchanged in flags {
+				for cancelled in flags {
+					got := current_generation(ticket, active, unchanged, cancelled)
+					want := unchanged && !cancelled && (
+						(ticket == 1 && active == 1) || (ticket == 2 && active == 2) ||
+						(ticket == max(u64) && active == max(u64)))
+					testing.expectf(t, got == want, "ticket %v, active %v, unchanged %v, cancelled %v: wanted %v, got %v",
+						ticket, active, unchanged, cancelled, want, got)
+					visited += 1
+					if got {accepted += 1}
+				}
+			}
+		}
+	}
+	testing.expect_value(t, visited, 64)
+	testing.expect_value(t, accepted, 3)
+
+	pins := [?]struct{expected, observed: string, matches: bool}{
+		{"pin", "pin", true}, {"pin", "pit", false}, {"pin", "pi", false}, {"", "pin", false},
+	}
+	for c in pins {
+		testing.expectf(t, raw_pin_matches(c.expected, c.observed) == c.matches,
+			"%q and %q: wanted match %v", c.expected, c.observed, c.matches)
+	}
+	testing.expect_value(t, len(pins), 4)
+}
+
+@(private = "file")
+removal_cases :: proc(t: ^testing.T) {
+	rows := [4]Row{{id = "a", url = "u1"}, {id = "b", url = "u2"}, {id = "a", url = "u3"}, {id = "c", url = "u4"}}
+	cases := [?]struct{url: string, check: bool, outcome: Removal, want: []Row}{
+		{"", false, .Commit, {{id = "b", url = "u2"}, {id = "c", url = "u4"}}},
+		{"u3", false, .Commit, {{id = "a", url = "u1"}, {id = "b", url = "u2"}, {id = "c", url = "u4"}}},
+		{"u1", true, .Checked, {{id = "b", url = "u2"}, {id = "a", url = "u3"}, {id = "c", url = "u4"}}},
+	}
+	visited := 0
+	for c in cases {
+		got, outcome := plan_removal(rows[:], "a", c.url, c.url != "", c.check)
+		testing.expect_value(t, outcome, c.outcome)
+		if testing.expect_value(t, len(got), len(c.want)) {
+			for want, i in c.want {testing.expect_value(t, got[i], want)}
+		}
+		visited += 1
+	}
+	testing.expect_value(t, visited, 3)
+	testing.expect_value(t, rows, [4]Row{
+		{id = "a", url = "u1"}, {id = "b", url = "u2"}, {id = "a", url = "u3"}, {id = "c", url = "u4"},
+	})
+	kept := rows[:]
+	expected_sizes := [3]int{2, 1, 0}
+	outcome: Removal
+	for id, i in ([?]string{"a", "b", "c"}) {
+		kept, outcome = plan_removal(kept, id, "", false, false)
+		testing.expect_value(t, outcome, Removal.Commit)
+		testing.expect_value(t, len(kept), expected_sizes[i])
+		visited += 1
+	}
+	testing.expect_value(t, visited, 6)
+	_, outcome = plan_removal(kept, "c", "", false, false)
+	testing.expect_value(t, outcome, Removal.Missing)
 }

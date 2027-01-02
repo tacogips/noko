@@ -20,6 +20,7 @@ import sys
 import time
 sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[3]
 PKG = ROOT / "odin" / "runstate"
@@ -181,23 +182,71 @@ def span(text, name, following):
     return first, last
 
 
+MUTANTS = {
+    "stale-proof": ("runstate/review.odin",
+                    lambda t: re.subn(r"review_clear_proofs\(s\)\s+(s\.findings = e\.findings_ref)", r"\1", t),
+                    "stale_proof"),
+    "reset-budget": ("runstate/review.odin",
+                     lambda t: re.subn(r"(if _, ok := rp\.claim_reopen\(&s\.conv, false\); !ok \{return \{\}\})",
+                                       lambda m: m.group(1) + "\n\t\t\t\ts.scheduler.used = 0", t),
+                     "budget"),
+    "ordered-findings": ("reviewpersist/findings.odin",
+                         lambda t: (t.replace("slice.sort_by(records[:], proc(a, b: []u8) -> bool {return bytes.compare(a, b) < 0})",
+                                              "slice.reverse(records[:])"),
+                                    t.count("slice.sort_by(records[:], proc(a, b: []u8) -> bool {return bytes.compare(a, b) < 0})")),
+                         "findings"),
+    "cap-priority": ("reviewpersist/converge.odin",
+                     lambda t: (t.replace("if c.visits >= c.max_visits {", "if c.visits >= c.max_visits && c.streak < c.max_equal {"),
+                                t.count("if c.visits >= c.max_visits {")),
+                     "cap"),
+    "double-consume": ("runstate/review.odin",
+                       lambda t: re.subn(r"(r\.closed_claim = s\.active_claim)\s+s\.active = \{\}\s+s\.active_n = 0\s+s\.active_claim = 0",
+                                         r"\1", t),
+                       "double"),
+    "ignore-owner": ("runstate/review.odin",
+                     lambda t: (t.replace("if !ok || c.claim != s.conv.claim || s.active_claim != s.conv.claim {return 0, .Stale}",
+                                          "if !ok {return 0, .Stale}"),
+                                t.count("if !ok || c.claim != s.conv.claim || s.active_claim != s.conv.claim {return 0, .Stale}")),
+                     "owner"),
+    "retry-uncertain": ("runstate/admission.odin",
+                        lambda t: (t.replace("if recovering && result.priority == .Proceed {result.priority = .Ambiguous}",
+                                             "if false && recovering && result.priority == .Proceed {result.priority = .Ambiguous}"),
+                                   t.count("if recovering && result.priority == .Proceed {result.priority = .Ambiguous}")),
+                        "uncertain"),
+}
+faults = fault_controls.wanted("verify:review-persist", [
+    ("Lean revision", PROOF, "(hv : s.verified = s.content + 1) (ha : s.approved = s.content + 1) :"),
+    ("stale-proof", "odin/runstate/review.odin", "review_clear_proofs(s)\n\t\t\ts.findings = e.findings_ref"),
+    ("reset-budget", "odin/runstate/review.odin", "if _, ok := rp.claim_reopen(&s.conv, false); !ok {return {}}"),
+    ("ordered-findings", "odin/reviewpersist/findings.odin",
+     "slice.sort_by(records[:], proc(a, b: []u8) -> bool {return bytes.compare(a, b) < 0})"),
+    ("cap-priority", "odin/reviewpersist/converge.odin", "if c.visits >= c.max_visits {"),
+    ("double-consume", "odin/runstate/review.odin",
+     "r.closed_claim = s.active_claim\n\ts.active = {}\n\ts.active_n = 0\n\ts.active_claim = 0"),
+    ("ignore-owner", "odin/runstate/review.odin",
+     "if !ok || c.claim != s.conv.claim || s.active_claim != s.conv.claim {return 0, .Stale}"),
+    ("retry-uncertain", "odin/runstate/admission.odin",
+     "if recovering && result.priority == .Proceed {result.priority = .Ambiguous}"),
+])
+
 prove_pristine("lean")
-guard = r"\(hv : s\.verified = s\.content \+ 1\) \(ha : s\.approved = s\.content \+ 1\) :"
-mutated, hits = re.subn(guard, "(hv : True) (ha : True) :", proof_text)
-if require(hits == 1, "the revision guard has no unique mutation site"):
-    controls = RUN / "lean-control"
-    controls.mkdir()
-    (controls / "NoRevisionGuard.lean").write_text(mutated)
-    ok, out = run("lean-no-revision-guard", [RAVEN, "lean", "prove", controls / "NoRevisionGuard.lean"], expect=(1, 2))
-    step_lo, step_hi = span(mutated, "inv_step", "reach_inv")
-    inputs_lo = next(i for i, line in enumerate(mutated.splitlines(), 1) if line.startswith("theorem publish_inputs"))
-    errors = [int(n) for n in re.findall(r"NoRevisionGuard\.lean:(\d+):\d+: error", out)]
-    inside = [n for n in errors if step_lo <= n <= step_hi]
-    require(ok and inside, "the revision guard mutation was not rejected inside inv_step")
-    require(all(n >= step_lo for n in errors), "the mutation caused an error before inv_step")
-    require(all(step_lo <= n <= step_hi or n >= inputs_lo for n in errors),
-            "the mutation caused an error outside inv_step and publish_inputs")
-prove_pristine("lean-restored")
+if faults:
+    guard = r"\(hv : s\.verified = s\.content \+ 1\) \(ha : s\.approved = s\.content \+ 1\) :"
+    mutated, hits = re.subn(guard, "(hv : True) (ha : True) :", proof_text)
+    if require(hits == 1, "the revision guard has no unique mutation site"):
+        controls = RUN / "lean-control"
+        controls.mkdir()
+        (controls / "NoRevisionGuard.lean").write_text(mutated)
+        ok, out = run("lean-no-revision-guard", [RAVEN, "lean", "prove", controls / "NoRevisionGuard.lean"], expect=(1, 2))
+        step_lo, step_hi = span(mutated, "inv_step", "reach_inv")
+        inputs_lo = next(i for i, line in enumerate(mutated.splitlines(), 1) if line.startswith("theorem publish_inputs"))
+        errors = [int(n) for n in re.findall(r"NoRevisionGuard\.lean:(\d+):\d+: error", out)]
+        inside = [n for n in errors if step_lo <= n <= step_hi]
+        require(ok and inside, "the revision guard mutation was not rejected inside inv_step")
+        require(all(n >= step_lo for n in errors), "the mutation caused an error before inv_step")
+        require(all(step_lo <= n <= step_hi or n >= inputs_lo for n in errors),
+                "the mutation caused an error outside inv_step and publish_inputs")
+    prove_pristine("lean-restored")
 
 # 3. Quint. Typecheck, named witnesses, then seeded random traces under the invariant.
 traces = RUN / "traces"
@@ -298,74 +347,44 @@ if exe:
     replay("replay-restored", exe, [route])
 
 # 6. Compiling production mutants in a staged copy. Each must diverge on its witness.
-stage = RUN / "stage"
-(stage / "odin").mkdir(parents=True)
-for entry in sorted((ROOT / "odin").iterdir()):
-    if entry.name in ("runstate", "reviewpersist"):
-        shutil.copytree(entry, stage / "odin" / entry.name, ignore=shutil.ignore_patterns("*.md", "__pycache__"))
-    elif entry.is_dir():
-        (stage / "odin" / entry.name).symlink_to(entry, target_is_directory=True)
-(stage / "vendor").symlink_to(ROOT / "vendor", target_is_directory=True)
-# Odin loads flowplan fixtures from the staged package path even for a linked package.
-fixture = Path("examples/workflows/fanout.json")
-(stage / fixture).parent.mkdir(parents=True, exist_ok=True)
-shutil.copyfile(ROOT / fixture, stage / fixture)
-staged = "odin/runstate/review_replay"
-MUTANTS = {
-    "stale-proof": ("runstate/review.odin",
-                    lambda t: re.subn(r"review_clear_proofs\(s\)\s+(s\.findings = e\.findings_ref)", r"\1", t),
-                    "stale_proof"),
-    "reset-budget": ("runstate/review.odin",
-                     lambda t: re.subn(r"(if _, ok := rp\.claim_reopen\(&s\.conv, false\); !ok \{return \{\}\})",
-                                       lambda m: m.group(1) + "\n\t\t\t\ts.scheduler.used = 0", t),
-                     "budget"),
-    "ordered-findings": ("reviewpersist/findings.odin",
-                         lambda t: (t.replace("slice.sort_by(records[:], proc(a, b: []u8) -> bool {return bytes.compare(a, b) < 0})",
-                                              "slice.reverse(records[:])"),
-                                    t.count("slice.sort_by(records[:], proc(a, b: []u8) -> bool {return bytes.compare(a, b) < 0})")),
-                         "findings"),
-    "cap-priority": ("reviewpersist/converge.odin",
-                     lambda t: (t.replace("if c.visits >= c.max_visits {", "if c.visits >= c.max_visits && c.streak < c.max_equal {"),
-                                t.count("if c.visits >= c.max_visits {")),
-                     "cap"),
-    "double-consume": ("runstate/review.odin",
-                       lambda t: re.subn(r"(r\.closed_claim = s\.active_claim)\s+s\.active = \{\}\s+s\.active_n = 0\s+s\.active_claim = 0",
-                                         r"\1", t),
-                       "double"),
-    "ignore-owner": ("runstate/review.odin",
-                     lambda t: (t.replace("if !ok || c.claim != s.conv.claim || s.active_claim != s.conv.claim {return 0, .Stale}",
-                                          "if !ok {return 0, .Stale}"),
-                                t.count("if !ok || c.claim != s.conv.claim || s.active_claim != s.conv.claim {return 0, .Stale}")),
-                     "owner"),
-    "retry-uncertain": ("runstate/admission.odin",
-                        lambda t: (t.replace("if recovering && result.priority == .Proceed {result.priority = .Ambiguous}",
-                                             "if false && recovering && result.priority == .Proceed {result.priority = .Ambiguous}"),
-                                   t.count("if recovering && result.priority == .Proceed {result.priority = .Ambiguous}")),
-                        "uncertain"),
-}
-pristine = build("stage-pristine", str(stage / staged), "-o:none")
-if pristine:
-    for name, (path, edit_source, witness) in MUTANTS.items():
-        trace = directed / f"{witness}_run.itf.json"
-        ok, out = run(f"stage-pristine-{name}", [pristine, trace])
-        source = stage / "odin" / path
-        original = source.read_text()
-        changed, hits = edit_source(original)
-        if not require(hits == 1 and changed != original, f"mutant {name} has no unique mutation site"):
-            continue
-        source.write_text(changed)
-        try:
-            mutant = build(f"mutant-{name}", str(stage / staged), "-o:none")
-            if mutant:
-                ok, out = run(f"mutant-{name}-{witness}", [mutant, trace], expect=(1,))
-                match = KIND.search(out)
-                require(ok and match is not None, f"mutant {name} did not diverge on {witness}")
-                if match:
-                    print(f"     mutant {name} diverges at step {match.group(1)} action {match.group(2)}", flush=True)
-        finally:
-            source.write_text(original)
-        require(source.read_text() == (ROOT / "odin" / path).read_text(), f"staged source drift {path}")
-        run(f"stage-restored-{name}", [pristine, trace])
+if faults:
+    stage = RUN / "stage"
+    (stage / "odin").mkdir(parents=True)
+    for entry in sorted((ROOT / "odin").iterdir()):
+        if entry.name in ("runstate", "reviewpersist"):
+            shutil.copytree(entry, stage / "odin" / entry.name, ignore=shutil.ignore_patterns("*.md", "__pycache__"))
+        elif entry.is_dir():
+            (stage / "odin" / entry.name).symlink_to(entry, target_is_directory=True)
+    (stage / "vendor").symlink_to(ROOT / "vendor", target_is_directory=True)
+    # Odin loads flowplan fixtures from the staged package path even for a linked package.
+    fixture = Path("examples/workflows/fanout.json")
+    (stage / fixture).parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(ROOT / fixture, stage / fixture)
+    staged = "odin/runstate/review_replay"
+
+    pristine = build("stage-pristine", str(stage / staged), "-o:none")
+    if pristine:
+        for name, (path, edit_source, witness) in MUTANTS.items():
+            trace = directed / f"{witness}_run.itf.json"
+            ok, out = run(f"stage-pristine-{name}", [pristine, trace])
+            source = stage / "odin" / path
+            original = source.read_text()
+            changed, hits = edit_source(original)
+            if not require(hits == 1 and changed != original, f"mutant {name} has no unique mutation site"):
+                continue
+            source.write_text(changed)
+            try:
+                mutant = build(f"mutant-{name}", str(stage / staged), "-o:none")
+                if mutant:
+                    ok, out = run(f"mutant-{name}-{witness}", [mutant, trace], expect=(1,))
+                    match = KIND.search(out)
+                    require(ok and match is not None, f"mutant {name} did not diverge on {witness}")
+                    if match:
+                        print(f"     mutant {name} diverges at step {match.group(1)} action {match.group(2)}", flush=True)
+            finally:
+                source.write_text(original)
+            require(source.read_text() == (ROOT / "odin" / path).read_text(), f"staged source drift {path}")
+            run(f"stage-restored-{name}", [pristine, trace])
 
 if FAILURES:
     print("\nFAILED:\n" + "\n".join(f"  {f}" for f in FAILURES), flush=True)

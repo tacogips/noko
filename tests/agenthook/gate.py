@@ -12,6 +12,7 @@ import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin/agenthook"
@@ -42,6 +43,8 @@ def require(ok, detail):
 
 
 def main():
+    faults = fault_controls.wanted("verify:agent-hook-events", fault_controls.defines(
+        "AGENTHOOK_MUTANT", CONTROLS, PKG / "replay"))
     os.chdir(ROOT)
     scratch_root = os.environ.get("RAVEN_RUN_DIR")
     if not scratch_root:
@@ -178,7 +181,7 @@ def main():
     tampered.write_text(json.dumps(altered))
     text = run("control-tampered", [clean, tampered], env=replay_env, expect_fail=True)
     require("STATE_MISMATCH" in text, "a tampered trace was not rejected")
-    for mutant, witness in CONTROLS.items():
+    for mutant, witness in CONTROLS.items() if faults else ():
         binary = build_replay(mutant, mutant)
         text = run("control-" + mutant, [binary, witnesses[witness]], env=replay_env, expect_fail=True)
         require("STATE_MISMATCH" in text, f"mutant {mutant} did not diverge")
@@ -193,7 +196,9 @@ def main():
         binaries.append(noko)
     run("cli", [sys.executable, "-B", TESTS / "check.py", *binaries], env=replay_env)
 
-    summary = {"witnesses": WITNESSES, "seeds": SEEDS, "steps_per_seed": STEPS, "controls": CONTROLS}
+    summary = {"witnesses": WITNESSES, "seeds": SEEDS, "steps_per_seed": STEPS}
+    if faults:
+        summary["controls"] = CONTROLS
     (evidence / "summary.json").write_text(json.dumps(summary, indent=2))
     print("agent hook events check passed", (evidence / "summary.json").relative_to(ROOT))
 

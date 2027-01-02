@@ -9,6 +9,9 @@ import shutil
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+import fault_controls  # noqa: E402
+
 PACKAGE = ROOT / "odin/runstore"
 SWITCH = ("RELEASE_FAULTS :: ODIN_TEST", "RELEASE_FAULTS :: true")
 ARM = ("s.late = {fail_at = releases}", "s.late = {}")
@@ -41,14 +44,18 @@ def replace_once(path, before, after):
     path.write_text(text.replace(before, after))
 
 
-def stage(folder, armed=True):
-    """The replay package of an instrumented copy. `armed=False` keeps the probe
-    but never fails a release, for the control that must be refused."""
+def stage(folder):
+    """The replay package of an instrumented copy."""
     package = copy_tree(folder)
-    replace_once(package / "release_probe.odin", *SWITCH)
-    if not armed:
-        replace_once(package / "replay/main.odin", *ARM)
+    fault_controls.adapt(package / "release_probe.odin", *SWITCH)
     return package / "replay"
+
+
+def unarmed(folder):
+    """Keep the probe but suppress the failed release."""
+    replay = stage(folder)
+    replace_once(replay / "main.odin", *ARM)
+    return replay
 
 
 if __name__ == "__main__":

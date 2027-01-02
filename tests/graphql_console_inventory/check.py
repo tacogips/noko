@@ -26,6 +26,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 # Hold the low descriptors so that 3 in a child is only ever the inventory pipe.
 HELD = [os.open(os.devnull, os.O_RDONLY)]
@@ -42,6 +43,9 @@ SEED = "12345"
 NAMED = ["hidden", "duplicate", "empty", "refresh", "retire", "alias", "stale"]
 MUTANTS = {"drop_scope": "hidden", "take_one": "hidden", "page_before_filter": "hidden",
            "accept_duplicate": "duplicate", "stale_completion": "retire", "erase_alias": "alias"}
+
+faults = fault_controls.wanted("verify:graphql-console-inventory", fault_controls.defines(
+        "CI_MUTANT", MUTANTS, "tests/graphql_console_inventory/replay"))
 HOST_TESTS = ["console_inventory_lists_only_granted_rows_from_the_durable_store",
               "console_inventory_overview_joins_real_runs_across_instances",
               "console_inventory_refuses_without_effect",
@@ -144,7 +148,7 @@ if exe and require(all(p.is_file() for p in named), "a named trace is missing"):
         files = sorted(simulated.glob("*.itf.json"))
         require(len(files) == 100, f"expected 100 simulated traces, found {len(files)}")
         run("replay-simulated", [exe, *files])
-    for mutant, witness in MUTANTS.items():
+    for mutant, witness in MUTANTS.items() if faults else ():
         mutated = build_replay(mutant, mutant)
         if mutated:
             trace = traces / f"{witness}_run.itf.json"

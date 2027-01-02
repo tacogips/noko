@@ -21,6 +21,7 @@ from noko_simulation import run_dir, simulation_dir  # noqa: E402
 from odin_paths import build_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -44,6 +45,9 @@ MUTANTS = {
     "endpoint": ("if false { return .Standalone, .Remote_Unsupported }", "endpoint"),
     "ready": ("report.ready = report.n == 0 && len(report.warnings) == 0", "advisory_warning"),
 }
+faults = fault_controls.wanted("verify:loop-ops", [
+    (name, tuple(sorted(PKG.glob("*.odin"))), f"// {name}\n") for name in MUTANTS
+])
 FAILURES = []
 COUNTER = [0]
 
@@ -144,7 +148,7 @@ if replay:
 # 5. Mutants of private copies of the decisions. A compile error is a failure,
 # never a detection.
 sources = sorted(p for p in PKG.glob("*.odin") if not p.name.endswith("_test.odin"))
-for name, (replacement, witness) in MUTANTS.items():
+for name, (replacement, witness) in MUTANTS.items() if faults else ():
     base = RUN / f"mutant-{name}"
     (base / "odin/loopops").mkdir(parents=True)
     (base / "tests/loop_ops/replay").mkdir(parents=True)

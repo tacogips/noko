@@ -17,6 +17,7 @@ import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests"))
@@ -71,6 +72,9 @@ def stale_copy(scratch):
 
 
 def main():
+    faults = fault_controls.wanted("verify:instance-graphql-legacy", [
+        ("stale decision", ROOT / DECISION / "decision.odin", STALE_CHECK),
+    ])
     if not os.environ.get("RAVEN_RUN_DIR"):
         sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
     os.chdir(ROOT)
@@ -129,11 +133,12 @@ def main():
     replay = work / "replay"
     run("replay-build", ["odin", "build", REPLAY, *check_modes.plain(), "-vet", f"-out:{replay}"])
     run("replay", [replay, *witnesses])
-    mutant = work / "replay-mutant"
-    run("mutant-build", ["odin", "build", stale_copy(work / "stale-decision"), *check_modes.plain(), f"-out:{mutant}"])
-    output = run("mutant", [mutant, traces / "stale_run.itf.json"], fails=True)
-    if any(text not in output for text in STALE_FAILURE):
-        sys.exit("the stale bypass mutant did not fail at the expected state comparison")
+    if faults:
+        mutant = work / "replay-mutant"
+        run("mutant-build", ["odin", "build", stale_copy(work / "stale-decision"), *check_modes.plain(), f"-out:{mutant}"])
+        output = run("mutant", [mutant, traces / "stale_run.itf.json"], fails=True)
+        if any(text not in output for text in STALE_FAILURE):
+            sys.exit("the stale bypass mutant did not fail at the expected state comparison")
 
     binaries = []
     for mode, option in MODES.items():

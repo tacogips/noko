@@ -26,6 +26,7 @@ import tempfile
 import time
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 from transcripts import matcher_controls, mismatch  # noqa: E402
 
@@ -866,6 +867,8 @@ class Suite:
 
 
 def main():
+    faults = fault_controls.wanted("verify:voice-input-lifecycle", fault_controls.defines(
+        "VOICE_MUTANT", MUTANTS, "odin/voice"))
     os.chdir(ROOT)
     require(sys.platform == "darwin", "the voice gate needs native macOS; other platforms are a documented gap")
     scratch_root = os.environ.get("RAVEN_RUN_DIR")
@@ -960,16 +963,17 @@ def main():
     target.write_text(json.dumps(states))
     diverges("replay-flipped-errOpen", clean, target, "errOpen", (len(states["states"]) - 1, "release"),
              ("true", "false"))
-    for mutant, (witness, field) in MUTANTS.items():
-        binary = work / ("replay-" + mutant)
-        run("replay-build-" + mutant, ["odin", "build", PKG / "replay", *check_modes.plain(), f"-define:VOICE_MUTANT={mutant}", f"-out:{binary}"])
-        trace = evidence / (witness + ".itf.json")
-        if mutant == "missing_stderr_close":
-            # The first release is where the stream should have been closed.
-            actions = [row["inp"]["op"] for row in json.loads(trace.read_text())["states"]]
-            diverges("replay-" + mutant, binary, trace, field, (actions.index("release"), "release"), ("false", "true"))
-        else:
-            diverges("replay-" + mutant, binary, trace, field)
+    if faults:
+        for mutant, (witness, field) in MUTANTS.items():
+            binary = work / ("replay-" + mutant)
+            run("replay-build-" + mutant, ["odin", "build", PKG / "replay", *check_modes.plain(), f"-define:VOICE_MUTANT={mutant}", f"-out:{binary}"])
+            trace = evidence / (witness + ".itf.json")
+            if mutant == "missing_stderr_close":
+                # The first release is where the stream should have been closed.
+                actions = [row["inp"]["op"] for row in json.loads(trace.read_text())["states"]]
+                diverges("replay-" + mutant, binary, trace, field, (actions.index("release"), "release"), ("false", "true"))
+            else:
+                diverges("replay-" + mutant, binary, trace, field)
 
     fixture = work / "fixture"
     run("fixture-build", ["odin", "build", TESTS / "fixture", "-vet", "-vet-packages:main", check_modes.tool(), f"-out:{fixture}"])

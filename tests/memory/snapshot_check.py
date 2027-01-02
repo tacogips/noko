@@ -25,6 +25,7 @@ import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin/memory"
@@ -47,6 +48,8 @@ ALLOWED_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
 
 
 def main():
+    faults = fault_controls.wanted("verify:memory-snapshots", fault_controls.defines(
+        "MEMORY_MUTANT", CONTROLS, "odin/memory"))
     os.chdir(ROOT)
     scratch_root = os.environ.get("RAVEN_RUN_DIR")
     if not scratch_root:
@@ -145,11 +148,12 @@ def main():
         for label, package in (("memory", PKG), ("cli", CLI)):
             run(f"unit-{label}-{mode}", ["odin", "test", package, "-vet", f"-o:{mode}", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                                          "-define:ODIN_TEST_THREADS=1", f"-out:{work}/unit-{label}-{mode}"], env={"TMPDIR": str(unit_tmp)})
-    for mutant, test in CONTROLS.items():
-        text = run("unit-control-" + mutant, ["odin", "test", PKG, "-o:none", f"-define:MEMORY_MUTANT={mutant}",
-                                              "-define:ODIN_TEST_THREADS=1", f"-out:{work}/unit-{mutant}"],
-                   env={"TMPDIR": str(unit_tmp)}, expect_fail=True)
-        require(test in text, f"control {mutant} did not fail {test}")
+    if faults:
+        for mutant, test in CONTROLS.items():
+            text = run("unit-control-" + mutant, ["odin", "test", PKG, "-o:none", f"-define:MEMORY_MUTANT={mutant}",
+                                                  "-define:ODIN_TEST_THREADS=1", f"-out:{work}/unit-{mutant}"],
+                       env={"TMPDIR": str(unit_tmp)}, expect_fail=True)
+            require(test in text, f"control {mutant} did not fail {test}")
     # The store on real private files, with and without the fault barriers and test clock.
     for mode in check_modes.select(("none", "speed")):
         for faults in ("false", "true"):

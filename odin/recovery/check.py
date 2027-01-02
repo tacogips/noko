@@ -24,6 +24,7 @@ import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / 'odin' / 'recovery'
@@ -167,6 +168,9 @@ def stage_controls(g):
          '\ta.last_heartbeat_ms = now\n\ta.last_progress_ms = now\n\ta.last_seq = req.seq\n\tr.status, r.reason, r.committed',
          'heartbeat_run'),
     ]
+    if not fault_controls.wanted("verify:recovery", [
+            (name, PKG / filename, old) for name, filename, old, *_ in controls]):
+        return
     tree = g.scratch / 'mutant'
     (tree / 'odin').mkdir(parents=True)
     for entry in sorted((ROOT / 'odin').iterdir()):

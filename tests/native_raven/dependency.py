@@ -10,6 +10,7 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 import check_modes
+import fault_controls
 
 PIN = "40265ee922404ec183cc7a00f14429223c9e3fe4"
 REFERENCE = "32b596f656173dc72175adc26c713a25de70b11a"
@@ -104,8 +105,9 @@ def main():
         # The pinned fault helpers are file-private. Keep their original file
         # scope in a disposable combined test file after the untouched suite.
         fault_tests = project / "cli/build_paths_test.odin"
-        body = fault_tests.read_text().replace('import "core:os"', 'import "core:os"\nimport "core:sys/posix"', 1)
-        fault_tests.write_text(body + "\n" + (ROOT / "tests/native_raven/fifo_test.odin").read_text())
+        fault_controls.adapt(fault_tests, 'import "core:os"', 'import "core:os"\nimport "core:sys/posix"')
+        with fault_tests.open("a") as output:
+            output.write("\n" + (ROOT / "tests/native_raven/fifo_test.odin").read_text())
         run(project, env, "odin", "build", "cli", "-build-mode:test", check_modes.tool(),
             "-define:ODIN_TEST_TRACK_MEMORY=false", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
             "-out:.raven/noko-fifo")

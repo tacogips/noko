@@ -41,6 +41,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -98,6 +99,10 @@ MUTANTS = {
     "issue_twice": ("armed_loss", "res", "mark_uncertain", "issue"),
     "advance_past_quarantine": ("armed_loss", "res", "quarantined", "blocked"),
 }
+
+faults = fault_controls.wanted("verify:event-reconcile", fault_controls.defines(
+    "RECONCILE_MUTANT", MUTANTS, "odin/eventstore/policy/reconcile_replay"))
+
 
 
 def run(label, cmd, expect=(0,), timeout=1800):
@@ -291,20 +296,21 @@ if built and all(p.is_file() for p in named.values()):
 
     # Targeted mutants. Each must build, run to a clean exit 1 on its witness and
     # name the expected diverging field. Every other trace may only pass or diverge.
-    for mutant, (witness, field, want, got) in MUTANTS.items():
-        mexe = RUN / f"replay-{mutant}"
-        mb, _, _ = run(f"mutant-build-{mutant}", ["odin", "build", REPLAY, *check_modes.plain(), *VET, f"-define:RECONCILE_MUTANT={mutant}",
-                                                   f"-out:{mexe}"])
-        if not (mb and require(mexe.is_file(), f"mutant {mutant} produced no executable")):
-            continue
-        for n in NAMED:
-            if n == witness:
-                ok, text, _ = run(f"mutant-{mutant}-rejected-by-{n}", [mexe, named[n]], expect=(1,))
-                require(ok and re.search(r"step \d+ action \w+ kind STATE_MISMATCH", text)
-                        and f"field {field}: expected {want} actual {got}" in text,
-                        f"mutant {mutant} did not diverge on {witness} at field {field} ({want} vs {got})")
-            else:
-                run(f"mutant-{mutant}-on-{n}", [mexe, named[n]], expect=(0, 1))
+    if faults:
+        for mutant, (witness, field, want, got) in MUTANTS.items():
+            mexe = RUN / f"replay-{mutant}"
+            mb, _, _ = run(f"mutant-build-{mutant}", ["odin", "build", REPLAY, *check_modes.plain(), *VET, f"-define:RECONCILE_MUTANT={mutant}",
+                                                       f"-out:{mexe}"])
+            if not (mb and require(mexe.is_file(), f"mutant {mutant} produced no executable")):
+                continue
+            for n in NAMED:
+                if n == witness:
+                    ok, text, _ = run(f"mutant-{mutant}-rejected-by-{n}", [mexe, named[n]], expect=(1,))
+                    require(ok and re.search(r"step \d+ action \w+ kind STATE_MISMATCH", text)
+                            and f"field {field}: expected {want} actual {got}" in text,
+                            f"mutant {mutant} did not diverge on {witness} at field {field} ({want} vs {got})")
+                else:
+                    run(f"mutant-{mutant}-on-{n}", [mexe, named[n]], expect=(0, 1))
 
     # Restored success: a rebuilt pristine replay passes everything again.
     rexe = RUN / "replay-restored"

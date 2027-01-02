@@ -18,6 +18,7 @@ import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
@@ -56,6 +57,9 @@ MUTANTS = {
 
 
 def main():
+    faults = fault_controls.wanted("verify:worker-settings", [
+        (name, "odin/webworkers/transition.odin", old) for name, (old, *_) in MUTANTS.items()
+    ])
     if not os.environ.get("RAVEN_RUN_DIR"):
         sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
     os.chdir(ROOT)
@@ -164,7 +168,7 @@ def main():
         if f"row {row} field {reported}\n" not in output:
             sys.exit(f"{label} diverged somewhere else")
 
-    for name, (old, new, witness) in MUTANTS.items():
+    for name, (old, new, witness) in MUTANTS.items() if faults else ():
         base = work / f"mutant-{name}"
         package = base / PACKAGE
         package.mkdir(parents=True)

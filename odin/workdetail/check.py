@@ -29,6 +29,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -45,6 +46,12 @@ MUTANTS = {"profile": ("other_profile_root", "granted"), "scope": ("invalid_scop
            "guard": ("stale_guard", "served"), "reread": ("repeated_dispatch", "reads"),
            "end": ("exact_end", "truncated")}
 
+
+faults = fault_controls.wanted("verify:graphql-work-detail", [
+    *((f"Lean {name}", PKG / "proofs/Detail.lean", "end WorkDetail\n")
+      for name in ('Guard', 'End')),
+    *fault_controls.defines("WD_MUTANT", MUTANTS, PKG / "replay"),
+])
 
 def run(label, cmd, expect=(0,), timeout=1800):
     COUNTER[0] += 1
@@ -90,21 +97,22 @@ require(re.search(r"\b(sorry|axiom|admit)\b", proof) is None, "the proof uses so
 
 # 2. Lean, with two negative controls that must fail for the intended theorem.
 run("lean", [".raven/raven", "lean", "prove", "odin/workdetail/proofs/Detail.lean"])
-controls = RUN / "lean-controls"
-controls.mkdir()
-base = proof.replace("end WorkDetail\n", "")
-(controls / "Guard.lean").write_text(
-    base + "theorem control_guard (v cur o k : Nat) (r : List Nat) (h : v ≠ cur) :\n"
-    "    serveNoGuard true cur o k r = none := by\n  simp [serveNoGuard]\nend WorkDetail\n")
-(controls / "End.lean").write_text(
-    base + "theorem control_end : truncBad 0 6 6 = false := by decide\nend WorkDetail\n")
-for name, theorem in (("Guard", "control_guard"), ("End", "control_end")):
-    ok, out = run(f"lean-control-{name.lower()}", [".raven/raven", "lean", "prove", controls / f"{name}.lean"],
-                  expect=(1, 2))
-    text = (controls / f"{name}.lean").read_text()
-    line = text[:text.index(f"theorem {theorem}")].count("\n") + 1
-    hit = theorem in out or any(int(n) >= line for n in re.findall(rf"{name}\.lean:(\d+)", out))
-    require(ok and hit, f"the {name} control did not fail on {theorem}")
+if faults:
+    controls = RUN / "lean-controls"
+    controls.mkdir()
+    base = proof.replace("end WorkDetail\n", "")
+    (controls / "Guard.lean").write_text(
+        base + "theorem control_guard (v cur o k : Nat) (r : List Nat) (h : v ≠ cur) :\n"
+        "    serveNoGuard true cur o k r = none := by\n  simp [serveNoGuard]\nend WorkDetail\n")
+    (controls / "End.lean").write_text(
+        base + "theorem control_end : truncBad 0 6 6 = false := by decide\nend WorkDetail\n")
+    for name, theorem in (("Guard", "control_guard"), ("End", "control_end")):
+        ok, out = run(f"lean-control-{name.lower()}", [".raven/raven", "lean", "prove", controls / f"{name}.lean"],
+                      expect=(1, 2))
+        text = (controls / f"{name}.lean").read_text()
+        line = text[:text.index(f"theorem {theorem}")].count("\n") + 1
+        hit = theorem in out or any(int(n) >= line for n in re.findall(rf"{name}\.lean:(\d+)", out))
+        require(ok and hit, f"the {name} control did not fail on {theorem}")
 
 # 3. Native tests in both optimization modes with an exact count.
 for mode in check_modes.select(("none", "speed")):
@@ -232,7 +240,7 @@ if built:
 
     # Isolated production mutants. Each is its own build and must diverge at the
     # named field of its named witness.
-    for mutant, (witness, field) in MUTANTS.items():
+    for mutant, (witness, field) in MUTANTS.items() if faults else ():
         mexe = RUN / f"mutant-{mutant}"
         built, _ = run(f"build-mutant-{mutant}", ["odin", "build", "odin/workdetail/replay", *check_modes.plain(), "-vet",
                                                   "-vet-packages:main,workdetail,runtimesession", ATTR,
@@ -250,7 +258,8 @@ if built:
         if not good:
             FAILURES.append(f"mutant {mutant} was not rejected at {witness} on {field}")
     # The pristine runner replays every witness again after all mutations.
-    run("replay-pristine", [exe, *named])
+    if faults:
+        run("replay-pristine", [exe, *named])
 
 if FAILURES:
     print("\nFAILED:\n" + "\n".join(f"  {f}" for f in FAILURES), flush=True)

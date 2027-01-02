@@ -24,6 +24,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -61,14 +62,19 @@ def run(name, argv, fail=False, env=None):
     return ok, log.read_text()
 
 
-def stage_lean():
+LEAN_ANSWER = "{ s with answer := some v, consumes := 1 }"
+
+
+def stage_lean(faults):
     text = LEAN.read_text()
     # Line comments are dropped first so that prose never matches.
     code = re.sub(r"--.*$", "", text, flags=re.M)
     note("lean-no-admits", not re.search(r"\b(sorry|admit|axiom|unsafe|native_decide)\b", code),
          "no admits, axioms or native decisions")
     run("lean-prove", [RAVEN, "lean", "prove", LEAN], env={"RAVEN_LEAN_SRC": str(ROOT)})
-    anchor = "{ s with answer := some v, consumes := 1 }"
+    if not faults:
+        return
+    anchor = LEAN_ANSWER
     if not note("lean-anchor", text.count(anchor) == 1, "mutation anchor"):
         return
     for name, body, fail in (("lean-mutant", text.replace(anchor, "{ s with answer := some v }"), True),
@@ -222,15 +228,21 @@ def stage_boundary():
 
 
 def main():
+    faults = fault_controls.wanted("verify:answer-cross", [
+        ("Lean answer", LEAN, LEAN_ANSWER),
+        *((f"{name} edit {index}", ROOT / "odin/runstate" / file, old)
+          for name, file, edits, *_ in MUTANTS for index, (old, _) in enumerate(edits, 1)),
+    ])
     if not RAVEN.exists():
         print("missing pinned .raven/raven; run the noko:raven task first")
         return 1
     stage_boundary()
-    stage_lean()
+    stage_lean(faults)
     directed, random = stage_quint()
     if note("traces", bool(directed) and bool(random), "traces available"):
         stage_replay([*directed.values(), *random])
-        stage_mutants(directed)
+        if faults:
+            stage_mutants(directed)
     failed = [name for name, ok in RESULTS if not ok]
     print(f"answer-cross model: stages={len(RESULTS)} failed={failed} seed={SEED} logs={WORK}")
     return 1 if failed else 0

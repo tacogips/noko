@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "scripts"))
 sys.path.append(str(ROOT / "tests"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 import mutant_tests  # noqa: E402
 import verdicts  # noqa: E402
 
@@ -79,6 +80,11 @@ def main():
     broken = mutant_tests.controls()
     if broken:
         sys.exit(f"mutant verdict controls: {broken}")
+    if not fault_controls.wanted("verify:specialist-serve", [
+        (label, ROOT / "odin" / package / leaf, original)
+        for label, package, leaf, original, _, _ in MUTANTS
+        ]):
+        return
     tree = Path(sys.argv[1]).resolve()
     (tree / "odin").mkdir(parents=True)
     for package in ("specialist", "specialisthost"):

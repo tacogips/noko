@@ -23,7 +23,7 @@ CORPUS = WITNESSES + len(SEEDS) * TRACES
 MIN_STEPS = CORPUS + WITNESSES
 PARTS = ("baseline", "adapter_control", "restored")
 REQUIRED_WITNESSES = ("early_seal_family_failedTest", "stalled_dial_write_reentryTest", "successTest")
-MUTANTS = (
+REPLAY_CONTROL_NAMES = (
     "mixed-set-accepted", "peer-ignored", "trust-result-ignored", "expiry-after-equality",
     "metadata-refreshes-deadline", "write-guard-skips-fault", "second-close-closes-again",
     "release-keeps-owner-handle", "repeated-dial-admitted", "revocation-before-expiry",
@@ -48,13 +48,13 @@ def replay_defaults(source):
         bad.append("replay.py default step count changed")
     if re.search(r'default="both"', source) is None:
         bad.append("replay.py default mode is not both")
-    for name in MUTANTS:
+    for name in REPLAY_CONTROL_NAMES:
         if f'"{name}"' not in source:
             bad.append(f"replay.py lost mutant {name}")
     return bad
 
 
-def replay_report(report):
+def replay_report(report, *, faults=True):
     bad = []
     if report.get("survivors"):
         bad.append(f"survivors {report['survivors']}")
@@ -69,10 +69,15 @@ def replay_report(report):
     modes = report.get("modes") or {}
     if tuple(sorted(modes)) != tuple(sorted(MODES)):
         bad.append(f"modes {sorted(modes)}")
+    parts = PARTS if faults else ("baseline",)
     totals = set()  # every part replays the one corpus
     for mode in MODES:
         entry = modes.get(mode) or {}
-        for part in PARTS:
+        if not faults:
+            unexpected = set(entry) - {"baseline"}
+            if unexpected:
+                bad.append(f"{mode} unexpected replay parts {sorted(unexpected)}")
+        for part in parts:
             s = entry.get(part)
             if not s:
                 bad.append(f"{mode} {part} missing")
@@ -88,7 +93,7 @@ def replay_report(report):
             if s.get("failing") != []:
                 bad.append(f"{mode} {part} failing {s.get('failing')}")
         mutants = entry.get("mutants") or {}
-        for name in MUTANTS:
+        for name in REPLAY_CONTROL_NAMES if faults else ():
             status = (mutants.get(name) or {}).get("status")
             if status != "DETECTED":
                 bad.append(f"{mode} mutant {name} is {status}")
@@ -97,7 +102,7 @@ def replay_report(report):
     return bad
 
 
-def damaged_reports(report):
+def damaged_reports(report, *, faults=True):
     """Copies that replay_report must reject, with the text it must name.
 
     Only a complete passing report can be damaged. Anything else raises
@@ -105,34 +110,30 @@ def damaged_reports(report):
     """
     if not isinstance(report, dict):
         raise ValueError("replay report is not a mapping")
-    problems = replay_report(report)
+    problems = replay_report(report, faults=faults)
     if problems:
         raise ValueError("incomplete or failing replay report: " + "; ".join(problems))
-    for path in (("modes", "none", "mutants", MUTANTS[0], "status"), ("modes", check_modes.last(), "baseline", "traces")):
-        node = report
-        for key in path:
-            if not isinstance(node, dict) or key not in node:
-                raise ValueError(f"replay report lacks {'.'.join(path)}")
-            node = node[key]
     out = []
-    survived = copy.deepcopy(report)
-    survived["modes"]["none"]["mutants"][MUTANTS[0]]["status"] = "SURVIVED"
-    out.append((survived, f"mutant {MUTANTS[0]}"))
+    if faults:
+        survived = copy.deepcopy(report)
+        survived["modes"]["none"]["mutants"][REPLAY_CONTROL_NAMES[0]]["status"] = "SURVIVED"
+        out.append((survived, f"mutant {REPLAY_CONTROL_NAMES[0]}"))
     short = copy.deepcopy(report)
     del short["modes"][check_modes.last()]
     out.append((short, "modes"))
     cut = copy.deepcopy(report)
     cut["modes"][check_modes.last()]["baseline"]["traces"] -= 1
     out.append((cut, "baseline traces"))
-    uncontrolled = copy.deepcopy(report)
-    del uncontrolled["modes"][check_modes.last()]["adapter_control"]
-    out.append((uncontrolled, "adapter_control missing"))
+    if faults:
+        uncontrolled = copy.deepcopy(report)
+        del uncontrolled["modes"][check_modes.last()]["adapter_control"]
+        out.append((uncontrolled, "adapter_control missing"))
     unanswered = copy.deepcopy(report)
     unanswered["modes"][check_modes.last()]["baseline"]["rows"] -= 1
     out.append((unanswered, "baseline rows"))
     stub = copy.deepcopy(report)
     for entry in stub["modes"].values():
-        for part in PARTS:
+        for part in PARTS if faults else ("baseline",):
             entry[part].update(steps=1, rows=1)
     out.append((stub, "steps below"))
     twice = copy.deepcopy(report)
@@ -141,7 +142,7 @@ def damaged_reports(report):
     out.append((twice, "duplicate witness"))
     agreed = copy.deepcopy(report)
     for entry in agreed["modes"].values():
-        for part in PARTS:
+        for part in PARTS if faults else ("baseline",):
             entry[part]["failing"] = ["successTest"]
     out.append((agreed, "failing"))
     return out

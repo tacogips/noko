@@ -21,6 +21,11 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
+
+faults = fault_controls.wanted("verify:manager-control", fault_controls.defines(
+    "MANAGER_MUTANT", (row[0] for row in (('owner', 'first_race'), ('content', 'duplicate'), ('link', 'broken_link'), ('terminal', 'terminal'), ('reissue', 'duplicate'), ('order', 'duplicate'), ('history', 'duplicate'), ('spend', 'failure_chain'))), "odin/managerpolicy/replay"))
+
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -133,14 +138,15 @@ if built:
     ok, out = run("replay-rejects-unknown-op", [exe, bad], expect=(1,))
     require("DECODE" in out and "SYNTHETIC-MANAGER-MARKER" not in out, "unknown op was not a redacted decode error")
 
-    for name, trace in (("owner", "first_race"), ("content", "duplicate"), ("link", "broken_link"),
-                        ("terminal", "terminal"), ("reissue", "duplicate"), ("order", "duplicate"),
-                        ("history", "duplicate"), ("spend", "failure_chain")):
-        mutant = RUN / f"replay-mutant-{name}"
-        mb, _ = run(f"replay-mutant-build-{name}", [*build, f"-define:MANAGER_MUTANT={name}", f"-out:{mutant}"])
-        if mb:
-            ok, out = run(f"replay-mutant-diverges-{name}", [mutant, traces / f"{trace}_run.itf.json"], expect=(1,))
-            require("STATE_MISMATCH" in out, f"the {name} mutant did not report a state mismatch")
+    if faults:
+        for name, trace in (("owner", "first_race"), ("content", "duplicate"), ("link", "broken_link"),
+                            ("terminal", "terminal"), ("reissue", "duplicate"), ("order", "duplicate"),
+                            ("history", "duplicate"), ("spend", "failure_chain")):
+            mutant = RUN / f"replay-mutant-{name}"
+            mb, _ = run(f"replay-mutant-build-{name}", [*build, f"-define:MANAGER_MUTANT={name}", f"-out:{mutant}"])
+            if mb:
+                ok, out = run(f"replay-mutant-diverges-{name}", [mutant, traces / f"{trace}_run.itf.json"], expect=(1,))
+                require("STATE_MISMATCH" in out, f"the {name} mutant did not report a state mismatch")
     run("replay-restored", [exe, *named])
 
 if FAILURES:

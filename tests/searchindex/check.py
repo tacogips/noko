@@ -34,6 +34,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from local_quint import build_argv, stop_on_signal, verify as verify_quint  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 import transcripts  # noqa: E402
 
@@ -151,25 +152,25 @@ def from_anywhere(model, invariant, depth, port):
     return [*build_argv(model, invariant, depth, port), "--init", "anywhere"]
 
 
-def prove_model(model, work, evidence, sink, require):
+def prove_model(model, work, evidence, sink, require, faults):
     """`safe` through depth eight with nine available generation IDs, by one-step induction.
 
     The solver establishes the initial state separately,
     and one step from any state that satisfies it keeps it. The control forgets
     that an open build is not the head, so its step must break."""
-    text = model.read_text()
-    fact = " and (s.head.exists implies s.head.gen != s.sh.gen)"
-    require(text.count(fact) == 1, "the induction control must match one place")
-    weak = work / "weak.qnt"
-    weak.write_text(text.replace(fact, ""))
-    counterexample = (evidence / "induction-control.itf.json").resolve()
-
-    def control_argv(source, invariant, depth, port):
-        return [*from_anywhere(source, invariant, depth, port), "--out-itf", str(counterexample)]
-
     jobs = [("quint-induction-step", model, "inductive", 1, "safe", from_anywhere),
-            ("quint-induction-base", model, "inductive", 0, "safe", build_argv),
-            ("quint-induction-control", weak.resolve(), "inductive", 1, "reachable", control_argv)]
+            ("quint-induction-base", model, "inductive", 0, "safe", build_argv)]
+    if faults:
+        text = model.read_text()
+        require(text.count(INDUCTION_GUARD) == 1, "the induction control must match one place")
+        weak = work / "weak.qnt"
+        weak.write_text(text.replace(INDUCTION_GUARD, ""))
+        counterexample = (evidence / "induction-control.itf.json").resolve()
+
+        def control_argv(source, invariant, depth, port):
+            return [*from_anywhere(source, invariant, depth, port), "--out-itf", str(counterexample)]
+
+        jobs.append(("quint-induction-control", weak.resolve(), "inductive", 1, "reachable", control_argv))
 
     def one(job):
         name, source, invariant, depth, expect, argv = job
@@ -181,13 +182,14 @@ def prove_model(model, work, evidence, sink, require):
     with ThreadPoolExecutor(max_workers=2) as pool:
         for future in [pool.submit(one, job) for job in jobs]:
             future.result()
-    states = json.loads(counterexample.read_text())["states"]
-    require(len(states) == 2, "the induction control did not exhibit a one-step counterexample")
-    first = states[0]
-    cur = first["cur"]
-    require(first["inp"]["op"] == "init" and first["status"] == "Ok" and first["prev"] == cur
-            and cur["head"]["exists"] and cur["sh"]["on"] and cur["head"]["gen"] == cur["sh"]["gen"],
-            "the induction control did not start in the weakened frame")
+    if faults:
+        states = json.loads(counterexample.read_text())["states"]
+        require(len(states) == 2, "the induction control did not exhibit a one-step counterexample")
+        first = states[0]
+        cur = first["cur"]
+        require(first["inp"]["op"] == "init" and first["status"] == "Ok" and first["prev"] == cur
+                and cur["head"]["exists"] and cur["sh"]["on"] and cur["head"]["gen"] == cur["sh"]["gen"],
+                "the induction control did not start in the weakened frame")
     accepted = {r["step"] for r in sink if r["accepted"]}
     require(accepted == {job[0] for job in jobs}, "not all Quint checks accepted")
 
@@ -202,7 +204,29 @@ def main():
         gate(pool)
 
 
+INDUCTION_GUARD = " and (s.head.exists implies s.head.gen != s.sh.gen)"
+PUBLISH_GUARD = "c.literalDone && c.wordDone && c.verified && c.pinsSame"
+PIN_GUARD = "retire owned false false = true ∧ ¬isHead s id ∧ ¬referenced s id"
+INSTALL_HEAD = "return Head{exists = true, generation = generation, vector = target}"
+NATIVE_TOMBSTONE = "if !policy.live_after(true, false) {"
+OLD_REPLAY_PROJECTION = "if after == sh.target.binding {"
+
+
 def gate(pool):
+    faults = fault_controls.wanted("verify:search-index", [
+        *fault_controls.defines("SEARCHINDEX_MUTANT", MUTANTS, POLICY),
+        ("Quint induction", PKG / "model.qnt", INDUCTION_GUARD),
+        ("Lean publication", TESTS / "negative/Baseline.lean", PUBLISH_GUARD),
+        ("Lean retention", PKG / "proofs/Searchindex.lean", PIN_GUARD),
+        ("native tombstone", PKG / "engine/writer_darwin.odin", NATIVE_TOMBSTONE),
+        ("old projection", PKG / "replay/main.odin", OLD_REPLAY_PROJECTION),
+        *((f"head {field}", POLICY / "policy.odin", INSTALL_HEAD, 2)
+          for field in ("generation", "image", "principal", "presence", "epoch", "version", "existence")),
+        ("flush acknowledgement", POLICY / "policy.odin", "return flushed"),
+        ("current principal", POLICY / "policy.odin", "head.vector.principal != now.principal || "),
+        ("scope coverage", POLICY / "policy.odin", "if want[i] && !head.vector.present[i] {return .Widening}"),
+        ("current presence", POLICY / "policy.odin", "!now.present[i] || "),
+    ])
     os.chdir(ROOT)
     noko = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else check_modes.noko()
     scratch_root = os.environ.get("RAVEN_RUN_DIR")
@@ -294,7 +318,7 @@ def gate(pool):
     run("lean", [ROOT / ".raven/raven", "lean", "prove", lean])
     baseline = TESTS / "negative/Baseline.lean"
     control = TESTS / "negative/Control.lean"
-    good_definition = "c.literalDone && c.wordDone && c.verified && c.pinsSame"
+    good_definition = PUBLISH_GUARD
     bad_definition = "(c.literalDone || c.wordDone) && c.pinsSame"
     baseline_body = baseline.read_text().split("namespace Control\n", 1)[1]
     control_body = control.read_text().split("namespace Control\n", 1)[1]
@@ -303,37 +327,39 @@ def gate(pool):
             "publication control differs outside the intended definition")
     lean_argv = [ROOT / ".raven/raven", "lean", "prove"]
     run("lean-negative-baseline", [*lean_argv, baseline])
-    diagnostic = run("lean-negative-control", [*lean_argv, control], expect_fail=True)
-    require(publication_control(exit_of_last(), diagnostic, control), "wrong publication-control diagnostic")
-    for label, altered in (("location", diagnostic.replace(":17:69:", ":17:68:", 1)),
-                           ("omitted", diagnostic[diagnostic.index(f"{control}:18:"):]),
-                           ("duplicate", diagnostic + diagnostic)):
-        require(not publication_control(1, altered, control), f"accepted {label} diagnostic")
-    require(not publication_control(0, diagnostic, control), "accepted control with exit zero")
-    for label, source in (("unrelated", control.read_text().replace(bad_definition, good_definition)),
-                          ("mixed", control.read_text())):
-        scratch = evidence / label
-        scratch.mkdir()
-        unrelated = scratch / "Control.lean"
-        unrelated.write_text(source + "\n#check unknown_publication_control_identifier\n")
-        output = run(f"lean-negative-{label}", [*lean_argv, unrelated], expect_fail=True)
-        require(exit_of_last() == 1 and "Unknown identifier `unknown_publication_control_identifier`" in output,
-                f"{label} did not run its intended Lean error")
-        require(not publication_control(exit_of_last(), output, unrelated),
-                f"accepted {label} Lean failure")
+    if faults:
+        diagnostic = run("lean-negative-control", [*lean_argv, control], expect_fail=True)
+        require(publication_control(exit_of_last(), diagnostic, control), "wrong publication-control diagnostic")
+        for label, altered in (("location", diagnostic.replace(":17:69:", ":17:68:", 1)),
+                               ("omitted", diagnostic[diagnostic.index(f"{control}:18:"):]),
+                               ("duplicate", diagnostic + diagnostic)):
+            require(not publication_control(1, altered, control), f"accepted {label} diagnostic")
+        require(not publication_control(0, diagnostic, control), "accepted control with exit zero")
+        for label, source in (("unrelated", control.read_text().replace(bad_definition, good_definition)),
+                              ("mixed", control.read_text())):
+            scratch = evidence / label
+            scratch.mkdir()
+            unrelated = scratch / "Control.lean"
+            unrelated.write_text(source + "\n#check unknown_publication_control_identifier\n")
+            output = run(f"lean-negative-{label}", [*lean_argv, unrelated], expect_fail=True)
+            require(exit_of_last() == 1 and "Unknown identifier `unknown_publication_control_identifier`" in output,
+                    f"{label} did not run its intended Lean error")
+            require(not publication_control(exit_of_last(), output, unrelated),
+                    f"accepted {label} Lean failure")
     retention = evidence / "LiveDeletion.lean"
     proof_prefix = lean.read_text().split("\ninductive LiveStep ", 1)[0]
-    pin_guard = "retire owned false false = true ∧ ¬isHead s id ∧ ¬referenced s id"
+    pin_guard = PIN_GUARD
     require(proof_prefix.count(pin_guard) == 1, "live pin control anchor")
     retention.write_text(proof_prefix + "\nend Searchindex\n")
     run("lean-live-deletion-clean", [*lean_argv, retention])
-    retention.write_text(proof_prefix.replace(pin_guard, pin_guard.replace("¬referenced s id", "True"))
-                         + "\nend Searchindex\n")
-    output = run("lean-live-deletion-control", [*lean_argv, retention], expect_fail=True)
-    obligation_line = next(i for i, line in enumerate(proof_prefix.splitlines(), 1) if "exact fun same => allow.2.2" in line)
-    require(exit_of_last() == 1 and output.count(": error") == 1
-            and f"{retention}:{obligation_line}:" in output and "Function expected" in output,
-            f"unrelated live-deletion proof failure: {output}")
+    if faults:
+        retention.write_text(proof_prefix.replace(pin_guard, pin_guard.replace("¬referenced s id", "True"))
+                             + "\nend Searchindex\n")
+        output = run("lean-live-deletion-control", [*lean_argv, retention], expect_fail=True)
+        obligation_line = next(i for i, line in enumerate(proof_prefix.splitlines(), 1) if "exact fun same => allow.2.2" in line)
+        require(exit_of_last() == 1 and output.count(": error") == 1
+                and f"{retention}:{obligation_line}:" in output and "Function expected" in output,
+                f"unrelated live-deletion proof failure: {output}")
 
     # --- unit tests: checked and speed builds, bad memory fatal --------------------------
     env = {"TMPDIR": str(work)}
@@ -343,13 +369,14 @@ def gate(pool):
             text = run(f"unit-{label}-{mode}", ["odin", "test", pkg, *flags, f"-o:{mode}", f"-out:{work}/unit-{label}-{mode}"],
                        env=env)
             require(transcripts.unit_verdict(exit_of_last(), text, UNIT_TESTS[label]), f"{label} did not pass exactly {UNIT_TESTS[label]} tests")
-    for mutant in MUTANTS:
+    for mutant in MUTANTS if faults else ():
         text = run("unit-control-" + mutant,
                    ["odin", "test", POLICY, *flags, "-o:none", f"-define:SEARCHINDEX_MUTANT={mutant}",
                     f"-out:{work}/unit-{mutant}"], expect_fail=True, env=env)
         require(transcripts.unit_verdict(exit_of_last(), text, UNIT_TESTS["policy"], FAILED_TESTS[mutant]),
                 f"control {mutant} did not fail exactly {FAILED_TESTS[mutant]}")
-    native_publication_controls(run, exit_of_last, require, evidence, flags, env)
+    if faults:
+        native_publication_controls(run, exit_of_last, require, evidence, flags, env)
     for pkg in ("odin/retrieval", "odin/operator"):
         label = pkg.split("/")[-1]
         text = run("unit-" + label, ["odin", "test", pkg, *flags, "-o:none", f"-out:{work}/{label}"], env=env)
@@ -375,7 +402,7 @@ def gate(pool):
                  list(map(itf_number, terminal["cur"]["visible"]))) == (verdict, generation, visible),
                 f"unexpected terminal state for {name}")
     legacy_projection_controls(evidence, require)
-    proof = pool.submit(prove_model, model.resolve(), work, evidence, summary["quint_verify"], require)
+    proof = pool.submit(prove_model, model.resolve(), work, evidence, summary["quint_verify"], require, faults)
     # One process writes every seeded trace: {seq} counts from zero.
     run("quint-seeds", ["quint", "run", model, "--backend", "rust", "--invariant", "inductive", "--max-steps", str(STEPS),
                         "--max-samples", str(SEEDS), "--n-traces", str(SEEDS), "--seed", "1", "--verbosity", "1",
@@ -400,7 +427,7 @@ def gate(pool):
     clean = work / "replay-clean"
     run("replay-build-clean", ["odin", "build", PKG / "replay", "-vet", check_modes.tool(), f"-out:{clean}"])
     run("replay-clean", [clean, *traces], env={"RAVEN_RUN_DIR": str(work)})
-    for mutant in MUTANTS:
+    for mutant in MUTANTS if faults else ():
         binary = work / ("replay-" + mutant)
         run("replay-build-" + mutant, ["odin", "build", PKG / "replay", "-vet", check_modes.tool(),
                                          f"-define:SEARCHINDEX_MUTANT={mutant}", f"-out:{binary}"])
@@ -432,8 +459,9 @@ def gate(pool):
                         f"tombstone lacks exact {field} comparison: {mismatch}")
         run("minimized-" + mutant + "-clean", [clean, minimized], env={"RAVEN_RUN_DIR": str(work)})
         summary.setdefault("controls", {})[mutant] = {"trace": failing.name, "minimized": str(minimized.relative_to(ROOT))}
-    replay_tuple_controls(run, exit_of_last, require, evidence, work)
-    run("replay-clean-final", [clean, *traces], env={"RAVEN_RUN_DIR": str(work)})
+    if faults:
+        replay_tuple_controls(run, exit_of_last, require, evidence, work)
+        run("replay-clean-final", [clean, *traces], env={"RAVEN_RUN_DIR": str(work)})
 
     # --- built binaries: debug and speed -----------------------------------------------------
     debug = work / "noko-debug"
@@ -448,10 +476,12 @@ def gate(pool):
     run("build-noko-final-flush-fault", ["odin", "build", ROOT / "odin/cmd/noko", "-vet",
                                        check_modes.tool(), "-define:SEARCHINDEX_TEST_PARENT_FLUSH=true",
                                        f"-out:{flush_cli}"])
-    deleted_cli = work / "noko-ignored-tombstone"
-    run("build-noko-ignored-tombstone", ["odin", "build", ROOT / "odin/cmd/noko", "-vet",
-                                       check_modes.tool(), "-define:SEARCHINDEX_MUTANT=ignored_tombstone",
-                                       f"-out:{deleted_cli}"])
+    deleted_cli = None
+    if faults:
+        deleted_cli = work / "noko-ignored-tombstone"
+        run("build-noko-ignored-tombstone", ["odin", "build", ROOT / "odin/cmd/noko", "-vet",
+                                           check_modes.tool(), "-define:SEARCHINDEX_MUTANT=ignored_tombstone",
+                                           f"-out:{deleted_cli}"])
     base = load_cases()
     host_cases(base, debug, fixture, host, flush_cli, deleted_cli, work, evidence)
     metrics = {"binaries": {}}
@@ -493,7 +523,7 @@ def native_publication_controls(run, exit_of_last, require, evidence, flags, env
         if not connected:
             writer = pkg / "engine/writer_darwin.odin"
             text = writer.read_text()
-            guard = "if !policy.live_after(true, false) {"
+            guard = NATIVE_TOMBSTONE
             require(text.count(guard) == 1, "native tombstone anchor")
             writer.write_text(text.replace(guard, "{"))
         if mutant is None:
@@ -518,7 +548,7 @@ def native_publication_controls(run, exit_of_last, require, evidence, flags, env
 
 def replay_tuple_controls(run, exit_of_last, require, evidence, work):
     source = (POLICY / "policy.odin").read_text()
-    install = "return Head{exists = true, generation = generation, vector = target}"
+    install = INSTALL_HEAD
 
     def prepare(label, policy_source):
         scratch = evidence / ("source-" + label)
@@ -532,7 +562,7 @@ def replay_tuple_controls(run, exit_of_last, require, evidence, work):
     def old_replay(label, path, trace):
         replay = path / "main.odin"
         text = replay.read_text()
-        anchor = "if after == sh.target.binding {"
+        anchor = OLD_REPLAY_PROJECTION
         require(text.count(anchor) == 1, "old projection anchor")
         replay.write_text(text.replace(anchor, "if after != before.binding {"))
         binary = work / f"old-replay-{label}"
@@ -729,10 +759,11 @@ def host_cases(base, noko, fixture, host, flush_cli, deleted_cli, work, evidence
     case(result_keys(cases.query(crash_idx, "quartzneedle")) == expected, "reopen after rename crash")
     prior = (idx / "head").read_bytes()
     cases.edit(["delete\t1\t1\tops"])
-    kept = invoke(deleted_cli, "search-index", "sync", *build)
-    case(kept.returncode == 1 and kept.stdout == b"" and kept.stderr == corrupt_index
-         and (idx / "head").read_bytes() == prior,
-         "surviving tombstone refuses sync and preserves the old head")
+    if deleted_cli is not None:
+        kept = invoke(deleted_cli, "search-index", "sync", *build)
+        case(kept.returncode == 1 and kept.stdout == b"" and kept.stderr == corrupt_index
+             and (idx / "head").read_bytes() == prior,
+             "surviving tombstone refuses sync and preserves the old head")
     stale = invoke(noko, "search-index", *query)
     case(stale.returncode == 1 and stale.stdout == b"" and stale.stderr == mismatch,
          "the current CLI refuses the stale prior head")

@@ -315,7 +315,8 @@ def main():
         # and replay. Intercept only the Rust simulation, never the Odin result.
         original = os.environ["PATH"]
         shim = Path(__file__).resolve().parent / "simulation"
-        env = dict(os.environ, NOKO_SIMULATION_PATH=original, PATH=str(shim) + os.pathsep + original)
+        env = dict(os.environ, NOKO_SIMULATION_PATH=original, NOKO_SIMULATION_PYTHON=sys.executable,
+                   PATH=str(shim) + os.pathsep + original)
         if os.environ.get("NOKO_CHECK_IN_SLOT") == "1":
             return subprocess.call([str(raven), *cmd[1:]], cwd=ROOT, env=env)
         with checks.pool.Control() as control, checks.take_slot(control):

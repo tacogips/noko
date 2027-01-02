@@ -37,6 +37,7 @@ import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 from quint_version import pinned_quint_version  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -261,6 +262,9 @@ def replay(gate, label, binary_dir, mode, listing, out, package=PKG, extra=()):
 
 
 def main():
+    faults = fault_controls.wanted("verify:workflow-http", [
+        (row["name"], ROOT / "odin" / row["package"] / row["file"], row["old"]) for row in MUTANTS
+    ])
     os.chdir(ROOT)
     if not os.environ.get("RAVEN_RUN_DIR"):
         os.execv(".raven/raven", [".raven/raven", "builds", "run", "--", sys.executable, "-B", str(Path(__file__).resolve())])
@@ -271,7 +275,7 @@ def main():
         gate = Gate(scratch, evidence)
         summary = {"seeds": list(SEEDS), "directed_seed": DIRECTED_SEED}
         try:
-            stages(gate, Path(scratch), evidence, summary)
+            stages(gate, Path(scratch), evidence, summary, faults)
         finally:
             summary["steps"] = gate.steps
             summary["failures"] = gate.failures
@@ -284,7 +288,7 @@ def main():
     return 0
 
 
-def stages(gate, scratch, evidence, summary):
+def stages(gate, scratch, evidence, summary, faults):
     work = scratch / "work"
     work.mkdir()
     bins = scratch / "bin"
@@ -375,7 +379,7 @@ def stages(gate, scratch, evidence, summary):
         minimize(gate, base, traces, seeded, evidence, bins, summary)
 
     # 8. Mutants.
-    if base is not None:
+    if faults and base is not None:
         mutate(gate, base, listing, scratch, evidence, summary)
 
     # 9. Public consumer.

@@ -14,6 +14,9 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.append(str(ROOT / "scripts"))
+import fault_controls  # noqa: E402
+
 SOURCE = "odin/runhost/task_evidence_darwin.odin"
 HEADER = "runhost.task_observe_skips_the_header_revision"
 BUDGET = "runhost.task_time_is_a_budget_from_the_start"
@@ -56,31 +59,36 @@ def judge(name, code, text, failed):
 
 
 def main():
+    faults = fault_controls.wanted("verify:task-handover-packets", [
+        (name, SOURCE, old) for name, old, _, _ in CONTROLS
+    ])
     work, mode = Path(sys.argv[1]).resolve(), sys.argv[2]
     base = Path(tempfile.mkdtemp(prefix=f"task-evidence-{mode}.", dir=work))
     evidence = Path(tempfile.mkdtemp(prefix=f"task-evidence-{mode}.", dir=ROOT / ".raven"))
 
+    def mutant_tree(scratch, name, old, new):
+        tree = scratch / "tree"
+        tree.mkdir()
+        shutil.copytree(ROOT / "odin", tree / "odin", ignore=shutil.ignore_patterns(".raven", "*.bin"), symlinks=True)
+        for linked in ("vendor", "examples"):
+            (tree / linked).symlink_to(ROOT / linked)
+        source = tree / SOURCE
+        text = source.read_text()
+        if text.count(old) != 1:
+            raise SystemExit(f"task evidence {name}: the control must match one place")
+        source.write_text(text.replace(old, new))
+        return tree
+
     def part(name, old, new, failed):
         scratch = base / name
         scratch.mkdir()
-        tree = ROOT
-        if failed is not None:
-            tree = scratch / "tree"
-            tree.mkdir()
-            shutil.copytree(ROOT / "odin", tree / "odin", ignore=shutil.ignore_patterns(".raven", "*.bin"), symlinks=True)
-            for linked in ("vendor", "examples"):
-                (tree / linked).symlink_to(ROOT / linked)
-            source = tree / SOURCE
-            text = source.read_text()
-            if text.count(old) != 1:
-                raise SystemExit(f"task evidence {name}: the control must match one place")
-            source.write_text(text.replace(old, new))
+        tree = mutant_tree(scratch, name, old, new) if faults and failed is not None else ROOT
         log = evidence / f"{name}.log"
         code, output = run(tree, scratch, mode, log)
         print(f"task evidence {name} exit {code} log {log.resolve()}", flush=True)
         judge(name, code, output, failed)
 
-    parts = (("production", "", "", None), *CONTROLS)
+    parts = (("production", "", "", None), *(CONTROLS if faults else ()))
     with ThreadPoolExecutor(max_workers=3) as pool:
         for future in [pool.submit(part, *p) for p in parts]:
             future.result()

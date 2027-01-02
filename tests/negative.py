@@ -10,6 +10,7 @@ from _port_base_common import Harness, TestFailure, eprint, load_states, main, r
 import sys
 sys.path.append(str(Path(__file__).resolve().parents[1] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 TRACE = (
     '{"states":[{"op":"init","value":0,"amount":0},{"op":"add","amount":{"#bigint":"5"},"value":5},'
@@ -19,6 +20,9 @@ TRACE = (
 
 
 def run() -> None:
+    faults = fault_controls.wanted("test", [
+        ("impossible invariant", "specs/counter.qnt", "value <= 10"),
+    ])
     with Harness("test") as h:
         # The original relies on a Stage 1 .raven/replay; build an isolated copy instead.
         replay = h.path("replay")
@@ -56,15 +60,16 @@ def run() -> None:
         h.expect_failure("sorry", [raven("raven-lean"), "prove", bad_lean],
                          env={"RAVEN_TOOL_LEAN": str(Path(lean) / "bin/lean")})
 
-        counter = h.path("counter.qnt")
-        Path(counter).write_text(
-            sed_first(Path("specs/counter.qnt").read_text(encoding="utf-8"), "value <= 10", "value < 0"),
-            encoding="utf-8",
-        )
-        h.expect_failure(
-            "violation|invariant",
-            [raven("raven-quint"), "simulate", counter, "safe", "1", "2", "42"],
-        )
+        if faults:
+            counter = h.path("counter.qnt")
+            Path(counter).write_text(
+                sed_first(Path("specs/counter.qnt").read_text(encoding="utf-8"), "value <= 10", "value < 0"),
+                encoding="utf-8",
+            )
+            h.expect_failure(
+                "violation|invariant",
+                [raven("raven-quint"), "simulate", counter, "safe", "1", "2", "42"],
+            )
 
 
 if __name__ == "__main__":

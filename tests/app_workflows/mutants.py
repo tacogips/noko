@@ -3,8 +3,11 @@ its named tests fail; a clean run comes before and after.
 
 usage: mutants.py <dir> <binaries of the mode the mutants are built in>
 """
-from pathlib import Path
 import sys
+from pathlib import Path
+
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import fault_controls  # noqa: E402
 
 sys.path.append(str(Path(__file__).resolve().parents[1] / "app_shell"))
 import harness  # noqa: E402
@@ -31,6 +34,11 @@ MUTANTS = [
 
 def main():
     directory, binaries = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
+    if not fault_controls.wanted("verify:app-workflows", [
+            row for switch, value in dict.fromkeys([*((switch, value) for switch, value, _, _ in MUTANTS)])
+            for row in fault_controls.defines(switch, (value,), "odin")
+        ]):
+        return
     directory.mkdir(parents=True, mode=0o700)
     packages = [m[2] for m in MUTANTS]
     harness.clean(binaries, directory, "before", packages)

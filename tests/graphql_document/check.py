@@ -28,6 +28,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 sys.path.append(str(ROOT / "tests"))
 import one_shot  # noqa: E402
 
@@ -238,6 +239,8 @@ WORKFLOW = {
 
 
 def model():
+    faults = fault_controls.wanted("verify:graphql-document", fault_controls.defines(
+        "GRAPHDOC_MUTANT", MUTANTS, "odin/graphdoc/replay"))
     run("quint-check", [".raven/raven", "quint", "check", SPEC])
     run("quint-witnesses", ["quint", "test", SPEC, "--match", "_run$", "--backend", "rust", "--seed=12345",
                             "--out-itf", f"{TRACES}/{{test}}.itf.json"])
@@ -259,7 +262,7 @@ def model():
     run("replay-named", [replay, *named], env=env)
     run("replay-simulated", [replay, *simulated], env=env)
 
-    for mutant, (name, field) in MUTANTS.items():
+    for mutant, (name, field) in MUTANTS.items() if faults else ():
         exe = BUILD / f"replay-{mutant}"
         built, _ = run(f"mutant-build-{mutant}", [*build, f"-define:GRAPHDOC_MUTANT={mutant}", f"-out:{exe}"])
         if built:

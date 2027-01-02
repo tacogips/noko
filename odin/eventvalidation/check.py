@@ -27,6 +27,7 @@ from noko_simulation import run_dir, simulation_dir  # noqa: E402
 import check_link  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -52,6 +53,10 @@ CHILD_ENV = dict(os.environ, TMPDIR=str(PRIVATE), TMP=str(PRIVATE), TEMP=str(PRI
 ATTR = "-custom-attribute:raven_checked,raven_wrap"
 DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
 FAILURES = []
+MUTANTS = ["inverted_authority", "early_lookup", "skipped_last_rule", "miss_as_live", "failure_as_miss", "ignored_close",
+           "stale_diagnostics"]
+faults = fault_controls.wanted("verify:event-validation", fault_controls.defines(
+    "EVENTVALIDATION_MUTANT", MUTANTS, 'odin/eventvalidation/replay'))
 COUNTER = [0]
 
 
@@ -177,21 +182,20 @@ if ok:
 # 6. Production replay and targeted mutants.
 NAMED = ["success", "empty", "mixed_misses", "denied_scope", "bad_config", "failed_config", "late_failure", "restored",
          "usage", "short_write"]
-MUTANTS = ["inverted_authority", "early_lookup", "skipped_last_rule", "miss_as_live", "failure_as_miss", "ignored_close",
-           "stale_diagnostics"]
 exe = RUN / "replay"
 built, _ = run("replay-build", ["odin", "build", "odin/eventvalidation/replay", *check_modes.plain(), "-vet", ATTR, f"-out:{exe}"])
 if built:
     named = [traces / f"{n}_run.itf.json" for n in NAMED]
     if require(all(p.is_file() for p in named), "a named trace is missing"):
         run("replay-named", [exe, *named])
-        for mutant in MUTANTS:
+        for mutant in MUTANTS if faults else ():
             bad = RUN / f"replay-{mutant}"
             ok, _ = run(f"mutant-build-{mutant}", ["odin", "build", "odin/eventvalidation/replay", *check_modes.plain(), "-vet", ATTR,
                                                    f"-define:EVENTVALIDATION_MUTANT={mutant}", f"-out:{bad}"])
             if ok:
                 run(f"mutant-rejected-{mutant}", [bad, *named], expect=(1,))
-        run("replay-restored", [exe, *named])
+        if faults:
+            run("replay-restored", [exe, *named])
     if simulated:
         files = sorted(simulated.glob("*.itf.json"))
         require(len(files) == 100, f"expected 100 simulated traces, found {len(files)}")

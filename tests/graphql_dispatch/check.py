@@ -17,6 +17,7 @@ import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
@@ -52,6 +53,9 @@ MUTANT_WITNESS, MUTANT_ROW = "noGrant", 2
 
 
 def main():
+    faults = fault_controls.wanted("verify:graphql-public-dispatch", [
+        ("production replay", MUTANT_SOURCE, MUTANT_OLD),
+    ])
     if not os.environ.get("RAVEN_RUN_DIR"):
         sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
     os.chdir(ROOT)
@@ -128,21 +132,22 @@ def main():
     run("replay-build", ["odin", "build", REPLAY, *check_modes.plain(), "-vet", f"-out:{replay}"])
     run("replay", [replay, *witnesses])
 
-    tree = work / "mutant"
-    shutil.copytree(ROOT / "odin", tree / "odin", ignore=shutil.ignore_patterns("*_test.odin", "__pycache__"))
-    shutil.copytree(ROOT / REPLAY, tree / REPLAY)
-    (tree / "vendor").symlink_to(ROOT / "vendor")
-    source = tree / MUTANT_SOURCE
-    text = source.read_text()
-    if text.count(MUTANT_OLD) != 1:
-        sys.exit("the mutant no longer names one production decision")
-    source.write_text(text.replace(MUTANT_OLD, MUTANT_NEW))
-    exe = work / "replay-mutant"
-    run("mutant-build", ["odin", "build", tree / REPLAY, *check_modes.plain(), f"-out:{exe}"])
-    trace = traces / f"{MUTANT_WITNESS}_run.itf.json"
-    output = run("mutant", [exe, trace], fails=True)
-    if f"MISMATCH {trace} row {MUTANT_ROW}:" not in output:
-        sys.exit("the missing grant mutant did not diverge at its write row")
+    if faults:
+        tree = work / "mutant"
+        shutil.copytree(ROOT / "odin", tree / "odin", ignore=shutil.ignore_patterns("*_test.odin", "__pycache__"))
+        shutil.copytree(ROOT / REPLAY, tree / REPLAY)
+        (tree / "vendor").symlink_to(ROOT / "vendor")
+        source = tree / MUTANT_SOURCE
+        text = source.read_text()
+        if text.count(MUTANT_OLD) != 1:
+            sys.exit("the mutant no longer names one production decision")
+        source.write_text(text.replace(MUTANT_OLD, MUTANT_NEW))
+        exe = work / "replay-mutant"
+        run("mutant-build", ["odin", "build", tree / REPLAY, *check_modes.plain(), f"-out:{exe}"])
+        trace = traces / f"{MUTANT_WITNESS}_run.itf.json"
+        output = run("mutant", [exe, trace], fails=True)
+        if f"MISMATCH {trace} row {MUTANT_ROW}:" not in output:
+            sys.exit("the missing grant mutant did not diverge at its write row")
 
     binaries = []
     for mode, option in MODES.items():

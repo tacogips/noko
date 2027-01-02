@@ -22,6 +22,7 @@ import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 TESTS = ROOT / "tests/workoperator"
@@ -77,7 +78,7 @@ def require(ok, detail):
 # --------------------------------------------------------------------------
 # Stage 1: package boundaries, proofs, native tests, Quint replay and controls.
 
-def static_stages(g):
+def static_stages(g, faults):
     deps = ROOT / ".agents/skills/odin-package-design/scripts/deps.py"
     common = ["--forbid", "odin/adapter", "--forbid", "vendor/miko", "--forbid", "odin/cmd",
               "--forbid", "odin/aicli", "--forbid", "odin/flowapi", "--forbid", "odin/runhost",
@@ -122,7 +123,7 @@ def static_stages(g):
             g.run(f"native-{name}-{mode}", ["odin", "test", path, "-vet", f"-o:{mode}",
                   "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1",
                   f"-out:{g.work}/native-{name}-{mode}"])
-    for mutant, (test, _) in CONTROLS.items():
+    for mutant, (test, _) in CONTROLS.items() if faults else ():
         text = g.run("native-control-" + mutant, ["odin", "test", PKGS["workplan"], "-vet", "-o:none",
                      f"-define:WORKPLAN_MUTANT={mutant}", "-define:ODIN_TEST_THREADS=1",
                      f"-out:{g.work}/native-control-{mutant}"], expect_fail=True)
@@ -151,7 +152,7 @@ def static_stages(g):
     clean = g.work / "replay-clean"
     g.run("replay-build-clean", ["odin", "build", PKGS["workplan"] / "replay", "-vet", check_modes.tool(), f"-out:{clean}"])
     g.run("replay-clean", [clean, *traces], env={"RAVEN_RUN_DIR": str(g.work)})
-    for mutant, (_, field) in CONTROLS.items():
+    for mutant, (_, field) in CONTROLS.items() if faults else ():
         binary = g.work / ("replay-" + mutant)
         g.run("replay-build-" + mutant, ["odin", "build", PKGS["workplan"] / "replay", "-vet", check_modes.tool(),
                                            f"-define:WORKPLAN_MUTANT={mutant}", f"-out:{binary}"])
@@ -171,7 +172,8 @@ def static_stages(g):
         g.run("minimized-" + mutant + "-fails", [binary, minimized], expect_fail=True, env={"RAVEN_RUN_DIR": str(g.work)})
         g.run("minimized-" + mutant + "-clean", [clean, minimized], env={"RAVEN_RUN_DIR": str(g.work)})
         g.summary.setdefault("controls", {})[mutant] = {"trace": failing.name, "minimized": str(minimized.relative_to(ROOT))}
-    g.run("replay-clean-final", [clean, *traces], env={"RAVEN_RUN_DIR": str(g.work)})
+    if faults:
+        g.run("replay-clean-final", [clean, *traces], env={"RAVEN_RUN_DIR": str(g.work)})
 
 
 # --------------------------------------------------------------------------
@@ -351,7 +353,7 @@ class Journey:
         return j
 
 
-def build_binaries(g):
+def build_binaries(g, faults):
     exes = {}
     for label, flags in check_modes.select((("debug", ["-debug", "-o:none"]), ("speed", ["-o:speed"]))):
         out = g.work / f"noko-{label}"
@@ -360,7 +362,7 @@ def build_binaries(g):
         exes[label] = out
     forge = g.work / "forge"
     g.run("build-forge", ["odin", "build", TESTS / "forge", "-vet", check_modes.tool(), f"-out:{forge}"])
-    for mutant in ("wrong_command",):
+    for mutant in ("wrong_command",) if faults else ():
         out = g.work / f"noko-mutant-{mutant}"
         g.run(f"build-noko-mutant-{mutant}", ["odin", "build", ROOT / "odin/cmd/noko", "-o:none",
               f"-define:WORKPLAN_MUTANT={mutant}", f"-out:{out}"])
@@ -749,11 +751,14 @@ def main():
         os.execv(str(raven), [str(raven), "builds", "run", "--", sys.executable, "-B", str(Path(__file__).resolve())])
     os.chdir(ROOT)
     g = Gate()
-    static_stages(g)
-    exes, forge = build_binaries(g)
+    faults = fault_controls.wanted("verify:work-operator", fault_controls.defines(
+        "WORKPLAN_MUTANT", dict.fromkeys([*CONTROLS, "wrong_command"]), PKGS["workplan"]))
+    static_stages(g, faults)
+    exes, forge = build_binaries(g, faults)
     for label in check_modes.select(("debug", "speed")):
         journey(g, label, exes[label], forge)
-    mutant_control(g, exes["mutant-wrong_command"], "mutant-wrong_command")
+    if faults:
+        mutant_control(g, exes["mutant-wrong_command"], "mutant-wrong_command")
     (g.evidence / "summary.json").write_text(json.dumps(g.summary, indent=2))
     print("work operator check passed", (g.evidence / "summary.json").relative_to(ROOT))
 

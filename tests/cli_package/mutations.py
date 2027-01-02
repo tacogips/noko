@@ -16,6 +16,7 @@ from pathlib import Path
 
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests"))
@@ -103,16 +104,21 @@ def control(tree, work, fixtures, item):
                       str(fixtures), "-", f"{work}/case-{number}"])
 
 
+CLEAN_CASES = (
+    unit("packaging", "formula_text"),
+    installed("companion_fixture"),
+    unit("packaging", "image_refuses"),
+    unit("cmd/noko-release", "publish_never_replaces"),
+    installed("archive_repeat"),
+    installed("version_run"),
+    unit("cmd/noko-release", "swap_after_capture_probes_the_captured_bytes"),
+)
+
+
 def clean(tree, work, fixtures):
-    seen = set()
-    for name, _, _, _, controls in MUTANTS:
-        for item in controls:
-            key = item[:3]
-            if key in seen:
-                continue
-            seen.add(key)
-            code, output = control(tree, work, fixtures, item)
-            assert code == 0, f"unmutated copy fails for {name} {key}:\n{output[-3000:]}"
+    for item in CLEAN_CASES:
+        code, output = control(tree, work, fixtures, item)
+        assert code == 0, f"unmutated copy fails for {item[:3]}:\n{output[-3000:]}"
 
 
 def mutant(index, fixtures, scratch):
@@ -132,6 +138,9 @@ def mutant(index, fixtures, scratch):
 
 
 def main():
+    faults = fault_controls.wanted("verify:cli-package", [
+        (name, file, old) for name, file, old, _, _ in MUTANTS
+    ])
     scratch = Path(sys.argv[1]).resolve()
     scratch.mkdir(parents=True, exist_ok=True)
     assert not any(scratch.iterdir()), f"scratch is not empty: {scratch}"
@@ -143,11 +152,14 @@ def main():
     code, output = run(tree, [sys.executable, "-B", "tests/cli_package/fixtures.py", str(fixtures)])
     assert code == 0, f"fixtures:\n{output[-3000:]}"
     clean(tree, clean_work, fixtures)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-        for line in pool.map(lambda i: mutant(i, fixtures, scratch), range(len(MUTANTS))):
-            print(line, flush=True)
-    clean(tree, clean_work, fixtures)
-    print(f"cli_package mutations: {len(MUTANTS)} killed")
+    if faults:
+        expected = {item[:3] for item in CLEAN_CASES}
+        assert {item[:3] for _, _, _, _, cases in MUTANTS for item in cases} == expected
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+            for line in pool.map(lambda i: mutant(i, fixtures, scratch), range(len(MUTANTS))):
+                print(line, flush=True)
+        clean(tree, clean_work, fixtures)
+        print(f"cli_package mutations: {len(MUTANTS)} killed")
 
 
 main()

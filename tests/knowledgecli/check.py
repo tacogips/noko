@@ -23,6 +23,7 @@ import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin/knowledgecli"
@@ -61,6 +62,8 @@ SOURCE_CONTROLS = {
 
 
 def main():
+    faults = fault_controls.wanted("verify:knowledge-operator", fault_controls.defines(
+        "KNOWLEDGECLI_MUTANT", [*CONTROLS, *SOURCE_CONTROLS], PKG))
     os.chdir(ROOT)
     scratch_root = os.environ.get("RAVEN_RUN_DIR")
     if not scratch_root:
@@ -136,7 +139,7 @@ def main():
                              "-define:ODIN_TEST_THREADS=1", f"-out:{work}/unit-{mode}"],
             env={"TMPDIR": str(unit_tmp)})
     # Seeded defects make exactly the named unit test fail.
-    for mutant, (test, _) in CONTROLS.items():
+    for mutant, (test, _) in CONTROLS.items() if faults else ():
         text = run("unit-control-" + mutant,
                    ["odin", "test", PKG, "-vet", "-o:none", f"-define:KNOWLEDGECLI_MUTANT={mutant}",
                     "-define:ODIN_TEST_THREADS=1", f"-out:{work}/unit-{mutant}"],
@@ -177,7 +180,7 @@ def main():
     env = {"RAVEN_RUN_DIR": str(private("replay-scratch"))}
     run("replay-build-clean", ["odin", "build", PKG / "replay", "-vet", check_modes.tool(), f"-out:{clean}"])
     run("replay-clean", [clean, *traces], env=env)
-    for mutant, (_, field) in CONTROLS.items():
+    for mutant, (_, field) in CONTROLS.items() if faults else ():
         binary = work / ("replay-" + mutant)
         run("replay-build-" + mutant, ["odin", "build", PKG / "replay", "-vet", check_modes.tool(),
                                          f"-define:KNOWLEDGECLI_MUTANT={mutant}", f"-out:{binary}"])
@@ -198,10 +201,11 @@ def main():
         run("minimized-" + mutant + "-clean", [clean, minimized], env=env)
         summary.setdefault("controls", {})[mutant] = {"trace": failing.name, "field": field,
                                                        "minimized": str(minimized.relative_to(ROOT))}
-    run("replay-clean-final", [clean, *traces], env=env)
+    if faults:
+        run("replay-clean-final", [clean, *traces], env=env)
     summary["coverage"] = {"witnesses": len(traces) - SEEDS, "seeds": SEEDS, "steps_per_seed": STEPS}
 
-    source_clean = source_checks(run, require, private, evidence, deps, shared)
+    source_clean = source_checks(run, require, private, evidence, deps, shared, faults)
     summary["source_coverage"] = {"witnesses": list(SOURCE_WITNESSES), "seeds": SEEDS, "steps_per_seed": STEPS}
 
     # Real CLI children against debug and speed builds of the composed executable.
@@ -218,7 +222,7 @@ def main():
     print("knowledge operator check passed", (evidence / "summary.json").relative_to(ROOT))
 
 
-def source_checks(run, require, private, evidence, deps, shared):
+def source_checks(run, require, private, evidence, deps, shared, faults):
     replay = TESTS / "source_replay"
     define = "-define:KNOWLEDGECLI_SOURCE_REPLAY=true"
     replay_exclusions = shared[:-2]  # The replay alone imports the existing Raven ITF reader.
@@ -266,7 +270,7 @@ def source_checks(run, require, private, evidence, deps, shared):
     clean = evidence / "source-replay-clean"
     run("source-replay-build", [*build, f"-out:{clean}"])
     run("source-replay-clean", [clean, *traces], env=env)
-    for mutant, (test, assertion, witness, difference) in SOURCE_CONTROLS.items():
+    for mutant, (test, assertion, witness, difference) in SOURCE_CONTROLS.items() if faults else ():
         switch = f"-define:KNOWLEDGECLI_MUTANT={mutant}"
         unit_text = run(f"unit-control-{mutant}", [*unit, switch, f"-define:ODIN_TEST_NAMES=knowledgecli.{test}",
                         f"-out:{evidence}/unit-{mutant}"], env=env, expect_fail=True)
@@ -286,8 +290,12 @@ def source_checks(run, require, private, evidence, deps, shared):
             observed = run(f"{case}-{mutant}-fails", [binary, trace], env=env, expect_fail=True)
             require(difference in observed and "kind STATE_MISMATCH" in observed, f"{case} {mutant} changed the divergence")
             run(f"{case}-{mutant}-clean", [clean, trace], env=env)
-        traces.append(regression)
-    run("source-replay-clean-final", [clean, *traces], env=env)
+    regressions = [TESTS / "regressions" / f"{name}.itf.json"
+                   for name in ("source_generation_skip", "source_topic_skip")]
+    if faults:
+        run("source-replay-clean-final", [clean, *traces, *regressions], env=env)
+    else:
+        run("source-replay-regressions", [clean, *regressions], env=env)
     return clean
 
 

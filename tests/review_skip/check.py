@@ -89,6 +89,7 @@ sys.path.insert(0, str(ROOT / "odin" / "planhost" / "tests"))
 from review_persist_deps import probe, refused  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 run("deps-consumer", ["python", "-B", DEPS, f"{HERE}/consumer", "--require", "odin/runhost", "--require",
                       "odin/runstate", "--forbid", "odin/planhost/cli", "--forbid", "odin/cmd",
@@ -272,10 +273,13 @@ MUTANTS = {
     "lose-on-reopen": ("runstate/review.odin", CLAIM,
                        CLAIM + "\n\t\t\t\tif s.conv.visits > s.conv.streak {s.conv.visits -= 1}", "crash"),
 }
+faults = fault_controls.wanted("verify:review-skip", [
+    (name, ROOT / "odin" / path, old) for name, (path, old, _, _) in MUTANTS.items()
+])
 staged = str(stage / HERE / "replay")
 pristine = build("stage-pristine", staged, "-o:none")
 if pristine:
-    for name, (path, old, new, witness) in MUTANTS.items():
+    for name, (path, old, new, witness) in MUTANTS.items() if faults else ():
         trace = directed / f"{witness}_run.itf.json"
         replay(f"stage-pristine-{name}", pristine, [trace])
         source = stage / "odin" / path

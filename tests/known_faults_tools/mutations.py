@@ -14,6 +14,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 TIMEOUT = 1800
 # Controls that may run at once.
@@ -153,6 +154,10 @@ def run_controls(control, controls, executor=ThreadPoolExecutor):
 def main():
     if len(sys.argv) != 2:
         sys.exit(__doc__)
+    if not fault_controls.wanted("verify:known-faults-tools", [
+        (name, path, old) for name, path, old, _, _, _ in CONTROLS
+        ]):
+        return
     work = Path(sys.argv[1]).resolve()
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True)

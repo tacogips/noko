@@ -18,6 +18,7 @@ import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin" / "runhost"
@@ -68,6 +69,9 @@ def replay(out, name, exe, traces):
 
 
 def main():
+    faults = fault_controls.wanted("verify:prompt-turns", [
+        (label, ROOT / "odin" / name, old) for label, name, old, *_ in MUTANTS
+    ])
     if len(sys.argv) != 2:
         raise SystemExit("usage: prompt_turns_check.py SCRATCH_DIRECTORY")
     out = Path(tempfile.mkdtemp(prefix="pt.", dir=Path(sys.argv[1]).resolve(strict=True)))
@@ -87,7 +91,7 @@ def main():
     shutil.copytree(ROOT / "odin", mirror / "odin", ignore=shutil.ignore_patterns("*_test.odin", ".raven", "*.log"))
     os.symlink(ROOT / "vendor", mirror / "vendor")
     staged = mirror / "odin"
-    for label, name, old, new, witness in MUTANTS:
+    for label, name, old, new, witness in MUTANTS if faults else ():
         source = staged / name
         original = source.read_text()
         if original.count(old) != 1:
@@ -100,7 +104,7 @@ def main():
         source.write_text(original)
     exe = build(out, "restored", staged / "runhost" / "prompt_turns_replay", "none")
     replay(out, "restored-replay", exe, traces)
-    print(f"prompt turns replay and {len(MUTANTS)} mutants passed, scratch {out}")
+    print(f"prompt turns replay and {len(MUTANTS) if faults else 0} mutants passed, scratch {out}")
 
 
 if __name__ == "__main__":

@@ -16,6 +16,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -28,6 +29,10 @@ TRACES.mkdir()
 NAMED = ["merge", "label", "rebind", "stale"]
 # Each mutant and the witness that must expose it.
 MUTANTS = {"replace": "merge", "label": "label", "rebind": "rebind", "stale": "stale"}
+
+faults = fault_controls.wanted("verify:instance-console", fault_controls.defines(
+    "PATCH_MUTANT", MUTANTS, "odin/instances/patchreplay"))
+
 
 
 def run(label, cmd, expect=0):
@@ -76,11 +81,12 @@ files = sorted(simulated.glob("*.itf.json"))
 if len(files) != 100:
     sys.exit(f"expected 100 simulated traces, found {len(files)}")
 run("replay-simulated", [exe, *files])
-for mutant, witness in MUTANTS.items():
-    mutated = build(f"mutant-{mutant}", f"-define:PATCH_MUTANT={mutant}")
-    out = run(f"mutant-{mutant}-run", [mutated, TRACES / f"{witness}_run.itf.json"], expect=1)
-    if "STATE_MISMATCH" not in out:
-        sys.exit(f"mutant {mutant} was not rejected at {witness}")
+if faults:
+    for mutant, witness in MUTANTS.items():
+        mutated = build(f"mutant-{mutant}", f"-define:PATCH_MUTANT={mutant}")
+        out = run(f"mutant-{mutant}-run", [mutated, TRACES / f"{witness}_run.itf.json"], expect=1)
+        if "STATE_MISMATCH" not in out:
+            sys.exit(f"mutant {mutant} was not rejected at {witness}")
 
 binaries = []
 for mode in check_modes.select(("none", "speed")):

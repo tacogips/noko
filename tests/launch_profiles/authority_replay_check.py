@@ -21,6 +21,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import sources  # noqa: E402
 
 ROOT = sources.ROOT
+sys.path.append(str(ROOT / "scripts"))
+import fault_controls  # noqa: E402
 OLD, CUR = sources.EARLIER, sources.CURRENT
 MODEL = ROOT / "odin/runhost/profile_authority.qnt"
 CONSUMER = "tests/launch_profiles/replay"
@@ -132,6 +134,9 @@ def probes(work):
 
 def main():
     need(len(sys.argv) == 2, "usage: authority_replay_check.py WORK_DIR")
+    faults = fault_controls.wanted("verify:cli-matrix", [
+        (name, rel, old) for name, (rel, old, *_) in MUTANTS.items()
+    ])
     work = Path(os.path.realpath(tempfile.mkdtemp(prefix="authority-", dir=sys.argv[1])))
     writers = {}
     fixtures = private(work / "fixtures")
@@ -173,7 +178,7 @@ def main():
     res = run([binary, traces["current_run"]], env=dict(env, PROFILE_FIXTURES=str(empty)))
     need(res.returncode == 1 and "kind ACTION_REJECTED" in res.stderr, f"missing fixture: {res.stderr}")
 
-    for name, (rel, old, new, witness, step, field) in MUTANTS.items():
+    for name, (rel, old, new, witness, step, field) in MUTANTS.items() if faults else ():
         tree = sources.reader_tree(work / name, [(rel, old, new)], extra=(CONSUMER,))
         mutant = sources.build(tree / CONSUMER, work / f"mutant-{name}")
         res = run([mutant, traces[witness]], env=env)
@@ -184,7 +189,7 @@ def main():
         print(f"ok: mutant {name} rejected", flush=True)
 
     probes(work)
-    print(f"checked={len(WITNESSES) + len(MUTANTS) + 4} failures=0")
+    print(f"checked={len(WITNESSES) + (len(MUTANTS) if faults else 0) + 4} failures=0")
 
 
 main()

@@ -12,6 +12,7 @@ import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 import native_tests  # noqa: E402
 from turn_proposals import model as turn_model, mutations as turn_mutations  # noqa: E402
@@ -52,6 +53,8 @@ PRIVATE = ["new_lease", "name_busy", "scope_check", "scope_commit", "graph_check
 
 
 def main():
+    faults = fault_controls.wanted("verify:topic-delegation", fault_controls.defines(
+        "WORKBOARD_MUTANT", CONTROLS, "odin/workboard"))
     os.chdir(ROOT)
     scratch_root = os.environ.get("RAVEN_RUN_DIR")
     if not scratch_root:
@@ -153,19 +156,20 @@ def main():
     run("replay-build-clean", ["odin", "build", TESTS / "replay", "-vet", check_modes.tool(), f"-out:{clean}"])
     run("replay-clean", [clean, *traces], env=replay_env)
     controls = {}
-    for mutant, witness in CONTROLS.items():
-        binary = work / ("replay-" + mutant)
-        run("replay-build-" + mutant, ["odin", "build", TESTS / "replay", "-vet", check_modes.tool(),
-                                       f"-define:WORKBOARD_MUTANT={mutant}", f"-out:{binary}"])
-        failing = witnesses[witness]
-        text = run("control-" + mutant, [binary, failing], env=replay_env, expect_fail=True)
-        require("status" in text, f"mutant {mutant} did not diverge in status")
-        minimized = evidence / f"minimized-{mutant}.itf.json"
-        run("shrink-" + mutant, [ROOT / ".raven" / "raven", "quint", "shrink", failing, minimized, "--runner", binary],
-            env={"RAVEN_RUNNER_BIN": str(binary), **replay_env})
-        run("minimized-" + mutant + "-fails", [binary, minimized], env=replay_env, expect_fail=True)
-        run("minimized-" + mutant + "-clean", [clean, minimized], env=replay_env)
-        controls[mutant] = {"witness": witness, "minimized": str(minimized.relative_to(ROOT))}
+    if faults:
+        for mutant, witness in CONTROLS.items():
+            binary = work / ("replay-" + mutant)
+            run("replay-build-" + mutant, ["odin", "build", TESTS / "replay", "-vet", check_modes.tool(),
+                                           f"-define:WORKBOARD_MUTANT={mutant}", f"-out:{binary}"])
+            failing = witnesses[witness]
+            text = run("control-" + mutant, [binary, failing], env=replay_env, expect_fail=True)
+            require("status" in text, f"mutant {mutant} did not diverge in status")
+            minimized = evidence / f"minimized-{mutant}.itf.json"
+            run("shrink-" + mutant, [ROOT / ".raven" / "raven", "quint", "shrink", failing, minimized, "--runner", binary],
+                env={"RAVEN_RUNNER_BIN": str(binary), **replay_env})
+            run("minimized-" + mutant + "-fails", [binary, minimized], env=replay_env, expect_fail=True)
+            run("minimized-" + mutant + "-clean", [clean, minimized], env=replay_env)
+            controls[mutant] = {"witness": witness, "minimized": str(minimized.relative_to(ROOT))}
 
     turn_model.check(run, evidence, work)
 

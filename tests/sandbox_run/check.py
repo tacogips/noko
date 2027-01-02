@@ -20,6 +20,9 @@ import sys
 import time
 import traceback
 
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import fault_controls  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
 PROCESS_LIMIT = 1800
 WORKERS = 3
@@ -652,6 +655,9 @@ def quint(directory, *args, check=True):
 
 
 def model(replay, directory):
+    faults = fault_controls.wanted("verify:sandbox-run", [
+        (f"model rule {index}", MODEL, rule) for index, (rule, *_) in enumerate(MODEL_MUTANTS)
+    ])
     directory = Path(directory).resolve()
     directory.mkdir(parents=True, mode=0o700)
     quint(directory, "test", str(MODEL), "--match", "_run$", "--backend", "rust", "--seed=12345",
@@ -668,7 +674,7 @@ def model(replay, directory):
     subprocess.run([str(Path(replay).resolve()), *traces], check=True, timeout=PROCESS_LIMIT)
 
     text = MODEL.read_text()
-    for index, (rule, defect, invariant) in enumerate(MODEL_MUTANTS):
+    for index, (rule, defect, invariant) in enumerate(MODEL_MUTANTS) if faults else ():
         equal(text.count(rule), 1, "the rule to replace")
         folder = private(directory / f"mutant-{index}")
         mutant = folder / "machine.qnt"
@@ -677,7 +683,8 @@ def model(replay, directory):
                        "--max-steps=30", "--seed=12345", "--backend", "rust", "--verbosity=1", check=False)
         require(broken.returncode != 0 and b"violation" in (broken.stdout + broken.stderr).lower(),
                 f"the model did not see the defect through {invariant}")
-    print("model: traces replayed and both seeded defects violate their invariant", flush=True)
+    if faults:
+        print("model: traces replayed and both seeded defects violate their invariant", flush=True)
 
 
 def main():

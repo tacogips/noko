@@ -19,6 +19,7 @@ import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 TESTS = ROOT / "tests/boardlinks"
@@ -123,13 +124,13 @@ def proofs(g):
     g.run("lean", [ROOT / ".raven/raven", "lean", "prove", lean])
 
 
-def native(g):
+def native(g, faults):
     flags = ["-vet", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1"]
     for name, path in NATIVE.items():
         for mode in check_modes.select(("none", "speed")):
             g.run(f"native-{name}-{mode}", ["odin", "test", path, *flags, f"-o:{mode}",
                                             f"-out:{g.work}/native-{name}-{mode}"])
-    for mutant, (package, test, _) in CONTROLS.items():
+    for mutant, (package, test, _) in CONTROLS.items() if faults else ():
         if package is None:
             continue
         text = g.run("native-control-" + mutant,
@@ -138,7 +139,7 @@ def native(g):
         require(test in text, f"control {mutant} did not fail {test}")
 
 
-def consumer(g):
+def consumer(g, faults):
     def build_and_run(label, flags, expect_fail=False):
         binary = g.work / ("consumer-" + label)
         g.run("consumer-build-" + label, ["odin", "build", TESTS / "consumer", "-vet",
@@ -150,9 +151,10 @@ def consumer(g):
 
     for label, flags in check_modes.select((("debug", ["-debug", "-o:none"]), ("speed", ["-o:speed"]))):
         require("board link consumer ok" in build_and_run(label, flags), "consumer did not finish")
-    text = build_and_run("premature-publish", ["-o:none", "-define:WORKBOARD_MUTANT=premature_publish"],
-                         expect_fail=True)
-    require(CONTROLS["premature_publish"][1] in text, "premature publication failed for the wrong reason")
+    if faults:
+        text = build_and_run("premature-publish", ["-o:none", "-define:WORKBOARD_MUTANT=premature_publish"],
+                             expect_fail=True)
+        require(CONTROLS["premature_publish"][1] in text, "premature publication failed for the wrong reason")
 
 
 def negatives(g):
@@ -169,7 +171,7 @@ def negatives(g):
     g.run("negative-typed-ok", ["odin", "check", TESTS / "negative/typed_ok.odin", "-file", "-vet"])
 
 
-def model(g):
+def model(g, faults):
     source = BOARD / "external.qnt"
     g.run("quint-check", [ROOT / ".raven/raven", "quint", "check", source])
     witnesses = g.run("quint-witnesses", ["quint", "test", source, "--backend", "rust", "--match", "_run$",
@@ -205,7 +207,7 @@ def model(g):
         mismatch = g.run("corrupt-initial-" + mode, [clean, corrupt], env=replay_options, expect_fail=True)
         require("field cur.ver:" in mismatch, "corrupted initial state did not fail its comparison")
 
-    for mutant, (_, _, field) in CONTROLS.items():
+    for mutant, (_, _, field) in CONTROLS.items() if faults else ():
         binary = g.work / ("replay-" + mutant)
         g.run("replay-build-" + mutant, ["odin", "build", TESTS / "replay", "-vet", check_modes.tool(),
                                          f"-define:WORKBOARD_MUTANT={mutant}", f"-out:{binary}"])
@@ -230,7 +232,8 @@ def model(g):
         g.run("minimized-" + mutant + "-clean", [clean, minimized], env=scratch)
         g.summary.setdefault("controls", {})[mutant] = {"trace": failing.name,
                                                        "minimized": str(minimized.relative_to(ROOT))}
-    g.run("replay-clean-final", [clean, *traces], env=scratch)
+    if faults:
+        g.run("replay-clean-final", [clean, *traces], env=scratch)
 
 
 # --------------------------------------------------------------------------
@@ -536,8 +539,15 @@ def main():
         os.execv(str(raven), [str(raven), "builds", "run", "--", sys.executable, "-B", str(Path(__file__).resolve())])
     os.chdir(ROOT)
     g = Gate()
-    for stage in (boundaries, proofs, native, consumer, negatives, model, executables):
-        stage(g)
+    faults = fault_controls.wanted("verify:board-links", fault_controls.defines(
+        "WORKBOARD_MUTANT", CONTROLS, "odin/workboard", "odin/workview"))
+    boundaries(g)
+    proofs(g)
+    native(g, faults)
+    consumer(g, faults)
+    negatives(g)
+    model(g, faults)
+    executables(g)
     (g.evidence / "summary.json").write_text(json.dumps(g.summary, indent=2))
     print("board links check passed", (g.evidence / "summary.json").relative_to(ROOT))
 

@@ -15,6 +15,7 @@ import tempfile
 from pathlib import Path
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 PACKAGE = ROOT / "odin" / "containerops"
@@ -103,6 +104,9 @@ def build_replay(tree, out):
 
 
 def model():
+    faults = fault_controls.wanted("verify:container-ops", [
+        (label, ROOT / "odin/containerops" / file, old) for label, (file, old, *_) in MUTANTS.items()
+    ])
     run(".raven/raven", "quint", "check", MODEL.relative_to(ROOT))
     run("quint", "run", MODEL, "--invariant=safe", "--max-samples=2000", "--max-steps=8", "--seed=12345",
         "--backend", "rust", "--verbosity=1")
@@ -134,23 +138,24 @@ def model():
         code, log = run(pristine, path, expect=None)
         check(code == 1 and want in log, f"negative control {label}:\n{log}")
 
-    for label, (file, before, after, witness) in MUTANTS.items():
-        tree = WORK / f"mutant-{label}"
-        for part in ["odin/containerops", "odin/containerregistry", "vendor/raven/quint-odin"]:
-            shutil.copytree(ROOT / part, tree / part, ignore=lambda d, names: [
-                n for n in names if not (pathlib.Path(d, n).is_dir() or n.endswith(".odin"))
-                or n.endswith("_test.odin")])
-        target = tree / "odin" / "containerops" / file
-        text = target.read_text()
-        check(text.count(before) == 1, f"mutant {label} does not apply exactly once")
-        target.write_text(text.replace(before, after))
-        binary = WORK / f"replay-{label}"
-        build_replay(tree, binary)
-        code, log = run(binary, traces[witness], expect=None)
-        check(code == 1 and "STATE_MISMATCH" in log, f"mutant {label} survived:\n{log}")
-        shutil.rmtree(tree)
-        print(f"ok: mutant {label} rejected")
-    all_clean()
+    if faults:
+        for label, (file, before, after, witness) in MUTANTS.items():
+            tree = WORK / f"mutant-{label}"
+            for part in ["odin/containerops", "odin/containerregistry", "vendor/raven/quint-odin"]:
+                shutil.copytree(ROOT / part, tree / part, ignore=lambda d, names: [
+                    n for n in names if not (pathlib.Path(d, n).is_dir() or n.endswith(".odin"))
+                    or n.endswith("_test.odin")])
+            target = tree / "odin" / "containerops" / file
+            text = target.read_text()
+            check(text.count(before) == 1, f"mutant {label} does not apply exactly once")
+            target.write_text(text.replace(before, after))
+            binary = WORK / f"replay-{label}"
+            build_replay(tree, binary)
+            code, log = run(binary, traces[witness], expect=None)
+            check(code == 1 and "STATE_MISMATCH" in log, f"mutant {label} survived:\n{log}")
+            shutil.rmtree(tree)
+            print(f"ok: mutant {label} rejected")
+        all_clean()
 
 
 def cli():

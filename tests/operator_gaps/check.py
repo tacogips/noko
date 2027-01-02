@@ -23,6 +23,7 @@ import sys
 from contextlib import ExitStack
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location(
     "definition_edit_gate", Path(__file__).resolve().parents[1] / "definition_edits" / "check.py")
@@ -89,7 +90,10 @@ def mutants(named):
         ("first", "for f, i in facts {\n\t\to := import_outcome", "for f, i in facts[:1] {\n\t\to := import_outcome",
          "refusal_atomic"),
     )
-    for name, clean, broken, witness in cases:
+    faults = fault_controls.wanted("verify:operator-gaps", [
+        (name, "odin/workflowcli/transfer.odin", old) for name, old, *_ in cases
+    ])
+    for name, clean, broken, witness in cases if faults else ():
         copy = RUN / f"mutant-{name}"
         for part in ("odin/workflowcli", REPLAY):
             shutil.copytree(ROOT / part, copy / part, ignore=shutil.ignore_patterns("proofs", "*_test.odin"))

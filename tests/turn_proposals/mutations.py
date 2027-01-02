@@ -6,6 +6,7 @@ import tempfile
 
 from .model import ROOT, FIXTURES
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 CONTROLS = {
     "live": (
@@ -36,9 +37,15 @@ CONTROLS = {
 
 
 def check(run, evidence, work, probe, forge, consumer):
-    for name, (source, before, after, marker) in CONTROLS.items():
+    faults = fault_controls.wanted("verify:topic-delegation", [
+        (name, source, before) for name, (source, before, _, _) in CONTROLS.items()
+    ])
+    for name in ('live', 'token', 'delivery', 'receipt'):
         args = ["-B", FIXTURES / "check.py", name, evidence]
         run(f"turn-control-{name}-clean", [sys.executable, *args, probe, forge, consumer])
+        if not faults:
+            continue
+        source, before, after, marker = CONTROLS[name]
         with tempfile.TemporaryDirectory(prefix=f"turn-{name}-", dir=work) as path:
             checkout = Path(path)
             shutil.copytree(ROOT / "odin", checkout / "odin")

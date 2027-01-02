@@ -54,6 +54,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from odin_paths import build_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 from quint_version import pinned_quint_version  # noqa: E402
 
 SEEDS = (12345, 20260)
@@ -468,9 +469,8 @@ class Gate:
         shutil.copytree(PKG, odin / "placement")
         return stage
 
-    def stage_mutants(self):
+    def stage_mutants(self, stage):
         self.stage("mutants")
-        stage = self.make_stage()
         kernel = stage / "odin" / "placement" / "placement.odin"
         original = KERNEL.read_text()
         self.need(kernel.read_text() == original, "staged placement.odin differs from the source")
@@ -505,7 +505,6 @@ class Gate:
             self.ok(f"{name}: diverges at step {step} of {witness} with {primary}")
         restored = self.build("mutant-restored", entry, "debug", self.work)
         self.cmd("mutant-restored-replay", [restored, *self.directed.values()])
-        self.stage_consumer(stage)
 
     def stage_consumer(self, stage):
         self.stage("consumer")
@@ -541,6 +540,10 @@ main :: proc() {
     # -- driver ---------------------------------------------------------------
 
     def go(self):
+        faults = fault_controls.wanted("verify:worker-placement", [
+            (f"{name} edit {index}", KERNEL, old)
+            for name, edits, *_ in MUTANTS for index, (old, _) in enumerate(edits, 1)
+        ])
         self.stage_tools()
         self.hashes = self.baseline()
         self.stage_deps("before")
@@ -549,7 +552,10 @@ main :: proc() {
         self.stage_model()
         self.stage_replay()
         self.stage_negative()
-        self.stage_mutants()
+        stage = self.make_stage()
+        if faults:
+            self.stage_mutants(stage)
+        self.stage_consumer(stage)
         from lease import run as verify_lease
         verify_lease(self, PKG, AUDIT, IMPORT, states)
         self.stage("after")

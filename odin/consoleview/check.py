@@ -23,6 +23,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -33,6 +34,18 @@ DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
 SEED = "12345"
 TESTS = {"consoleview": 11, "consolehost": 5}
 FAILURES = []
+MUTANTS = {
+    "equal_revision": "publish",
+    "aliased_binding": "aliased",
+    "bypassed_grant": "denied_grant",
+    "invented_counts": "observe",
+    "stale_completion": "stale_completion",
+    "old_retire": "old_retire",
+    "empty_inventory": "missing_inventory",
+}
+
+faults = fault_controls.wanted("verify:console-observation", fault_controls.defines(
+    "CV_MUTANT", MUTANTS, "odin/consoleview/replay"))
 COUNTER = [0]
 
 
@@ -196,18 +209,9 @@ if exe and require(all(p.is_file() for p in named), "a named trace is missing"):
     (RUN / "m-reads.json").write_text(json.dumps(data))
     reject(exe, RUN / "m-reads.json", "STATE_MISMATCH", "reads")
 
-    MUTANTS = {
-        "equal_revision": "publish",
-        "aliased_binding": "aliased",
-        "bypassed_grant": "denied_grant",
-        "invented_counts": "observe",
-        "stale_completion": "stale_completion",
-        "old_retire": "old_retire",
-        "empty_inventory": "missing_inventory",
-    }
     kept = RUN / "divergences"
     kept.mkdir()
-    for mutant, witness in MUTANTS.items():
+    for mutant, witness in MUTANTS.items() if faults else ():
         mutant_exe = build_replay(mutant, mutant)
         if not mutant_exe:
             continue

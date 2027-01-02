@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 sys.path.append(str(ROOT / "tests"))
 from workflow_process import PROCESS_LIMIT, ScriptedChild, judge, run_logged  # noqa: E402
 sys.path.append(str(ROOT / "tests" / "web_editor"))
@@ -85,6 +86,11 @@ ALTERED_LEAF = (6, "commit", "STATE_MISMATCH", "  field leaf: expected absent ac
 UNKNOWN_OP = (1, "?", "DECODE", "  detail: action: Type_Mismatch: unknown op (offset 0)")
 
 
+faults = fault_controls.wanted("verify:workflow-copy", fault_controls.defines(
+    "WFC_MUTANT", MUTANT_WITNESSES, PKG / "replay"))
+
+
+@fault_controls.rehearsal
 def check_witnesses():
     """Before any build: each verdict accepts its failure and nothing that resembles it."""
     rows = [(f"/t/{trace}.itf.json", step, action, "STATE_MISMATCH", line)
@@ -323,7 +329,7 @@ if built and require(all(p.is_file() for p in named), "a named trace is missing"
     ok, out = run("reject-op", [replay, bad], expect=(1,))
     require(ok and diverged(out, bad, *UNKNOWN_OP), "an unknown operation was not a decode fault")
 
-    for mutant, (trace, step, action, line) in MUTANT_WITNESSES.items():
+    for mutant, (trace, step, action, line) in MUTANT_WITNESSES.items() if faults else ():
         exe = RUN / f"replay-mutant-{mutant}"
         mb, _ = run(f"mutant-build-{mutant}", ["odin", "build", "odin/workflowcopy/replay", *check_modes.plain(),
                                                f"-define:WFC_MUTANT={mutant}", f"-out:{exe}"])
@@ -332,7 +338,8 @@ if built and require(all(p.is_file() for p in named), "a named trace is missing"
             ok, out = run(f"mutant-diverges-{mutant}", [exe, witness], expect=(1,))
             require(ok and diverged(out, witness, step, action, "STATE_MISMATCH", line),
                     f"the {mutant} mutant did not diverge at step {step} {action}")
-    run("replay-restored", [replay, *named])
+    if faults:
+        run("replay-restored", [replay, *named])
 
 # 6. Publisher faults, races and interruption through an independent consumer,
 #    then the real CLI, both without any probe in the shipped sources.

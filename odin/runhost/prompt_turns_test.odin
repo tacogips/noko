@@ -418,4 +418,27 @@ prompt_turns_issue_is_consumed_once :: proc(t: ^testing.T) {
 	prompt_issue_finish(&issue, {})
 	testing.expect(t, !prompt_issue_begin(&issue, route, 1))
 	testing.expect(t, !prompt_issue_begin(&issue, route, 2))
+	gate_cases(t)
 }
+
+@(private = "file")
+gate_cases :: proc(t: ^testing.T) {
+	visited, admitted := 0, 0
+	for denied in 0..<128 {
+		facts := Prompt_Gate{
+			acknowledged = denied & 1 == 0, owner_ok = denied & 2 == 0,
+			granted = denied & 4 == 0, clock_ok = denied & 8 == 0, input_ok = denied & 16 == 0,
+			cancelled = denied & 32 != 0, stopped = denied & 64 != 0,
+			start_ms = 1000, now_ms = 1000, deadline_ms = 300000,
+		}
+		ms, ok := prompt_gate(facts)
+		want := u64(300000) if denied == 0 else 0
+		testing.expectf(t, ms == want && ok == (denied == 0),
+			"flags %07b: wanted %v ms, got %v ms (admitted %v)", denied, want, ms, ok)
+		visited += 1
+		if ok {admitted += 1}
+	}
+	testing.expect_value(t, visited, 128)
+	testing.expect_value(t, admitted, 1)
+}
+

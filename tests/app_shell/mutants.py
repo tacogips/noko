@@ -12,6 +12,7 @@ import check  # noqa: E402
 import harness  # noqa: E402
 from harness import ROOT  # noqa: E402
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 # define, value, package, the tests that must fail
 MUTANTS = [
@@ -63,6 +64,11 @@ def replay_control(traces, program, define, witness, step, field, ignored=None):
 
 def main():
     directory, binaries = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
+    if not fault_controls.wanted("verify:app-shell", [
+            row for switch, value in dict.fromkeys([*((switch, value) for switch, value, _, _ in MUTANTS), ("APPMODEL_MUTANT", "revision_skew")])
+            for row in fault_controls.defines(switch, (value,), "odin")
+        ]):
+        return
     directory.mkdir(parents=True, mode=0o700)
     packages = [m[2] for m in MUTANTS]
     harness.clean(binaries, directory, "before", packages)

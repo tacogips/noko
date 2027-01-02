@@ -26,6 +26,7 @@ import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin/memory"
@@ -62,6 +63,12 @@ FORBIDDEN_SHARED = ["odin/adapter", "vendor/miko", "odin/cmd", "odin/aicli", "od
 
 
 def main():
+    controls_wanted = fault_controls.wanted("verify:memory-retention", [
+        *fault_controls.defines("RETENTION_MUTANT",
+                                (name for switch, name, _, _ in CONTROLS if switch == "RETENTION_MUTANT"), PKG),
+        *fault_controls.defines("MEMORY_MUTANT",
+                                (name for switch, name, _, _ in CONTROLS if switch == "MEMORY_MUTANT"), PKG),
+    ])
     os.chdir(ROOT)
     scratch_root = os.environ.get("RAVEN_RUN_DIR")
     if not scratch_root:
@@ -168,7 +175,7 @@ def main():
                                          "-define:ODIN_TEST_THREADS=1", f"-out:{work}/unit-{label}-{mode}"],
                 env={"TMPDIR": str(unit_tmp)})
     # Seeded decision defects make exactly the named unit test fail.
-    for define, mutant, test, _ in CONTROLS:
+    for define, mutant, test, _ in CONTROLS if controls_wanted else ():
         if test is None:
             continue
         text = run("unit-control-" + mutant,
@@ -221,7 +228,7 @@ def main():
     env = {"RAVEN_RUN_DIR": str(private("replay-scratch"))}
     run("replay-build-clean", ["odin", "build", REPLAY, "-vet", check_modes.tool(), f"-out:{clean}"])
     run("replay-clean", [clean, *traces], env=env)
-    for define, mutant, _, field in CONTROLS:
+    for define, mutant, _, field in CONTROLS if controls_wanted else ():
         if field is None:
             continue
         binary = work / ("replay-" + mutant)
@@ -244,7 +251,8 @@ def main():
         run("minimized-" + mutant + "-clean", [clean, minimized], env=env)
         summary.setdefault("controls", {})[mutant] = {"trace": failing.name, "field": field,
                                                        "minimized": str(minimized.relative_to(ROOT))}
-    run("replay-clean-final", [clean, *traces], env=env)
+    if controls_wanted:
+        run("replay-clean-final", [clean, *traces], env=env)
     summary["coverage"] = {"witnesses": len(WITNESSES), "seeds": SEEDS, "steps_per_seed": STEPS}
 
     # Real CLI children against debug and speed builds of the composed executable.
