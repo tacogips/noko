@@ -181,6 +181,7 @@ released_generation_is_retired_however_far_the_head_moved :: proc(t: ^testing.T)
 	moved_generations_are_neither_published_nor_removed(t)
 	failed_closes_stop_the_publication(t)
 	incomplete_head_observations_stop_the_publication(t)
+	changed_head_stages_stop_the_publication(t)
 }
 
 @(private)

@@ -7,6 +7,7 @@ package searchindex
 
 import "core:fmt"
 import "core:strings"
+import "core:sys/posix"
 import "core:testing"
 import hako "../../vendor/hako/search"
 import engine "engine"
@@ -242,6 +243,158 @@ rebuild_recovers_from_a_failed_base_close :: proc(t: ^testing.T) {
 	testing.expect_value(t, built.generation, u64(2))
 	expect_complete(t, x.dir, 2)
 	testing.expect_value(t, engine.reader_verify(old), engine.Failure.None)
+}
+
+@(private = "file")
+Staged_Head_Change :: enum {
+	Early_Edit,
+	Late_Edit,
+	Late_Copy,
+}
+
+@(private = "file")
+Staged_Head_Probe :: struct {
+	change: Staged_Head_Change,
+	stage, shadow, saved: string,
+	generation: u64,
+	before_rename, before_install, after_rename: int,
+	original, substitute: [2]u64,
+	bytes: string, // borrowed from the test's temporary allocator
+	intact, injected: bool,
+}
+
+// Change one manifest hex digit in the private fixture without resizing it.
+@(private = "file")
+edit_staged_head :: proc(probe: ^Staged_Head_Probe) -> bool {
+	if len(probe.bytes) < 2 || probe.bytes[len(probe.bytes) - 1] != '\n' {return false}
+	at := len(probe.bytes) - 2
+	digit: u8 = '1' if probe.bytes[at] == '0' else '0'
+	path := strings.clone_to_cstring(probe.stage, context.temp_allocator)
+	if path == nil {return false}
+	fd := posix.open(path, {.WRONLY, .NOFOLLOW, .CLOEXEC})
+	if fd < 0 {return false}
+	wrote := posix.pwrite(fd, &digit, 1, posix.off_t(at)) == 1
+	closed := posix.close(fd) == .OK
+	if !wrote || !closed || identity(probe.stage) != probe.original {return false}
+	after := content(probe.stage)
+	return len(after) == len(probe.bytes) && after[at] == digit &&
+		after[:at] == probe.bytes[:at] && after[at + 1:] == probe.bytes[at + 1:]
+}
+
+@(private = "file")
+observe_staged_head :: proc(data: rawptr, phase: engine.Phase) -> bool {
+	probe := (^Staged_Head_Probe)(data)
+	if phase == .After_Rename {probe.after_rename += 1}
+	if phase != .Before_Rename {return false}
+	probe.before_rename += 1
+	probe.original = identity(probe.stage)
+	probe.bytes = content(probe.stage)
+	decoded, valid := engine.head_decode(transmute([]u8)probe.bytes)
+	manifest := content(fmt.tprintf("%s/%s", probe.shadow, engine.MANIFEST_NAME))
+	probe.intact = probe.original[0] != 0 && probe.original[1] != 0 && valid &&
+		decoded.generation == probe.generation && len(manifest) > 0 &&
+		decoded.manifest == engine.digest(transmute([]u8)manifest)
+	if probe.intact && probe.change == .Early_Edit {probe.injected = edit_staged_head(probe)}
+	return false
+}
+
+@(private = "file")
+change_staged_head_before_install :: proc(data: rawptr) -> bool {
+	probe := (^Staged_Head_Probe)(data)
+	probe.before_install += 1
+	if !probe.intact || identity(probe.stage) != probe.original || content(probe.stage) != probe.bytes {return true}
+	if probe.change == .Late_Edit {
+		probe.injected = edit_staged_head(probe)
+	} else {
+		from := strings.clone_to_cstring(probe.stage, context.temp_allocator)
+		to := strings.clone_to_cstring(probe.saved, context.temp_allocator)
+		if from == nil || to == nil || posix.rename(from, to) != 0 {return true}
+		if !write_owned(probe.stage, probe.bytes) {return true}
+		probe.substitute = identity(probe.stage)
+		probe.injected = probe.substitute[0] != 0 && probe.substitute[1] != 0 && probe.substitute != probe.original &&
+			content(probe.stage) == probe.bytes && identity(probe.saved) == probe.original && content(probe.saved) == probe.bytes
+	}
+	return true
+}
+
+@(private)
+changed_head_stages_stop_the_publication :: proc(t: ^testing.T) {
+	for change in Staged_Head_Change {expect_changed_head_stage_refused(t, change)}
+}
+
+@(private = "file")
+expect_changed_head_stage_refused :: proc(t: ^testing.T, change: Staged_Head_Change) {
+	first := change == .Early_Edit
+	x: Published
+	defer published_close(&x)
+	if !published_open(t, &x, !first) {return}
+	head := fmt.tprintf("%s/%s", x.root, engine.HEAD_NAME)
+	before, old := content(head), identity(head)
+	gen := u64(1) if first else u64(2)
+	stage_name := engine.HEAD_TMP
+	occupied := fmt.tprintf("%s/%s", x.root, engine.HEAD_TMP)
+	sentinel: [2]u64
+	if change == .Late_Edit {
+		if !testing.expect(t, write_owned(occupied, "keep me")) {return}
+		sentinel = identity(occupied)
+		if !testing.expect(t, sentinel[0] != 0 && sentinel[1] != 0) {return}
+		stage_name = "head.tmp.2.1"
+	}
+	if !first {
+		x.docs[0].body = "changed content"
+		x.target.vector.version[0] += 1
+	}
+	shadow_name := fmt.tprintf("gen-%d", gen)
+	probe := Staged_Head_Probe {
+		change = change,
+		stage = fmt.tprintf("%s/%s", x.root, stage_name),
+		shadow = fmt.tprintf("%s/%s", x.root, shadow_name),
+		saved = fmt.tprintf("%s/head.saved", x.root),
+		generation = gen,
+	}
+	// lifetime: the hooks borrow probe only during the synchronous call below.
+	hooks := engine.Hooks{data = &probe, fail = observe_staged_head}
+	report: engine.Report
+	f: engine.Failure
+	if first {
+		report, f = engine.rebuild(x.dir, &x.target, &hooks)
+	} else {
+		hooks.before_install = change_staged_head_before_install
+		report, f = engine.sync(x.dir, &x.target, &hooks)
+	}
+	testing.expect_value(t, probe.before_rename, 1)
+	testing.expect_value(t, probe.before_install, 0 if first else 1)
+	testing.expectf(t, probe.intact, "%v: before-rename hook must see the intact stage", change)
+	testing.expectf(t, probe.injected, "%v: staged head change must succeed", change)
+	testing.expectf(t, f == .Inaccessible, "%v: staged head change returned %v", change, f)
+	testing.expect_value(t, report, engine.Report{})
+	testing.expect_value(t, probe.after_rename, 0)
+	testing.expect(t, !exists(x.root, shadow_name), "failed shadow stayed")
+	if first {
+		testing.expect(t, !exists(x.root, engine.HEAD_NAME), "first head became visible")
+	} else {
+		testing.expect(t, identity(head) == old && content(head) == before, "old head changed")
+		expect_complete(t, x.dir, 1)
+	}
+	if change == .Late_Copy {
+		testing.expect(t, identity(probe.stage) == probe.substitute && content(probe.stage) == probe.bytes, "stage substitute changed")
+		testing.expect(t, identity(probe.saved) == probe.original && content(probe.saved) == probe.bytes, "moved stage changed")
+	} else {
+		testing.expect(t, !exists(x.root, stage_name), "owned stage stayed")
+	}
+	if change == .Late_Edit {
+		testing.expect(t, identity(occupied) == sentinel && content(occupied) == "keep me", "stage occupant changed")
+	}
+	if f != .Inaccessible || !probe.injected || change == .Late_Copy {return}
+	if first {
+		report, f = engine.rebuild(x.dir, &x.target)
+	} else {
+		report, f = engine.sync(x.dir, &x.target)
+		testing.expect(t, identity(occupied) == sentinel && content(occupied) == "keep me", "retry changed the stage occupant")
+	}
+	testing.expect_value(t, f, engine.Failure.None)
+	testing.expect_value(t, report.generation, gen)
+	expect_complete(t, x.dir, gen)
 }
 
 // A rebuild observes the head three times: the base, the check under the

@@ -281,6 +281,32 @@ head_unchanged :: proc(dir: Dir, seen: Head_Read, hooks: ^Hooks) -> Failure {
 	return .None
 }
 
+// After the last hook, the selected name must still hold the file we wrote
+// with exactly the encoded bytes. `name` and `expected` are borrowed for this call.
+@(private)
+check_staged_head :: proc(dir: i32, name: cstring, staged: Meta, expected: []u8) -> Failure {
+	if len(expected) == 0 || len(expected) > MAX_HEAD_BYTES {return .Engine}
+	if staged.size != u64(len(expected)) {return .Inaccessible}
+	fd, before, f := open_private(dir, name)
+	if f != .None {return .Inaccessible}
+	verdict := Failure.Inaccessible
+	if before == staged {
+		buf: [MAX_HEAD_BYTES]u8
+		data := buf[:len(expected)]
+		complete := read_exact(fd, data)
+		after, described := fd_meta(fd)
+		if !complete {
+			verdict = .Engine
+		} else if described && after == staged && string(data) == string(expected) {
+			verdict = .None
+		}
+	}
+	if posix.close(posix.FD(fd)) != .OK {return .Engine}
+	if verdict != .None {return verdict}
+	if !stage_unchanged(dir, name, staged) {return .Inaccessible}
+	return .None
+}
+
 // Install the staged head. A first head never replaces a file that arrived
 // meanwhile. The check and the rename are not one step: the writer and
 // publication locks keep cooperating writers out between them.
@@ -563,6 +589,7 @@ write_generation :: proc(dir: Dir, t: ^Target, hooks: ^Hooks, do_sync: bool, all
 	if !gen_bound(dir, gen, gen_fd) {refused = .Inaccessible}
 	if refused == .None {refused = head_unchanged(dir, now, hooks)}
 	if refused == .None && hooks != nil && hooks.before_install != nil && !hooks.before_install(hooks.data) {refused = .Stale}
+	if refused == .None {refused = check_staged_head(dir.fd, stage, staged, hbytes)}
 	if refused == .None {refused = install_head(dir, stage, now)}
 	if refused != .None {
 		discard_stage(dir.fd, stage, staged)
