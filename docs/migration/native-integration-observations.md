@@ -2389,3 +2389,41 @@ repairs, replay admission and a complete scan are pending. Package
 boundaries including the Wrike reader, native observations, old and new
 formal verdict comparisons, offline acceptance and the final integrated
 test also remain open. Release approval remains pending.
+
+## Build policy and replay preflights at afdf4c682
+
+The integrated mode check went from 72 findings to zero. The updated
+tree had all 1,195 files in the scanner inventory on disk. The scanner
+covered 1,598 compile commands, with the same 34 exemptions. All 16 helper
+contract cases and 32 negative controls passed. The policy and scanner
+sources stayed unchanged. Supplied labels describe existing records and
+synthetic fixtures. Preflights that can launch a build check the current
+policy. The coordinator exercised the five Desk preflights and two image
+entry points with the policy unset, empty, invalid and set to release,
+stopping at the first input and observing no child. An invalid policy
+also stopped the image plan check with exit 2.
+
+Desk passed 63 tests and Task passed 27. Watch first passed 16 tests with
+one error due to a missing runhost fixture in the sparse checkout. After
+restoring the sources the remaining test passed. The four runhost inputs
+matched their committed blobs. All four retired-path occurrences across
+the three suites retained their surrounding source text. The Watch
+occurrence moved two lines. The three updated file digests and locations
+passed all 13 adoption tests and the four rejection controls.
+
+Desktop image passed 178 tests in 283 seconds, including separate
+default and release owner cases. Six modules also passed 153 tests under
+the release setting in separate Python processes. The owner module
+explicitly sets its own policy for each case, so its already observed
+results apply. Cold imports resolved the local helper. The schema accepted
+both valid mode lists and refused seven malformed lists in each of three
+environments. Check logs are ucmode512, ucfiles518, ucp2a513, ucwin501,
+ucvend512, ucdm489, uctm491, ucwm494, ucwm495, ucim491, ucim503 and ucic504.
+
+The unchanged connector Host package passed type checking and all 50
+native tests in ordinary mode with memory tracking and faults enabled.
+The type check waited 698 seconds for capacity while other projects were
+running. The tests themselves took 3.74 seconds (uchc483 and ucht509).
+This evidence covers the preflights and package tests. It leaves the
+Desk counterexample, replay ownership, dependency boundaries, native
+observations, formal comparisons and the final integrated run open.
