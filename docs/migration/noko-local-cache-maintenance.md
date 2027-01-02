@@ -77,6 +77,10 @@ and row access. Preserve pinned-owner, exact-scope insert-if-absent authority.
 Probe nonempty WAL or journal state on a private bounded copy within the
 historical 256 MiB copy limit. Require pinned main and sidecar identities
 through recovery. Preserve committed WAL rows and return to DELETE mode.
+A nonempty WAL beside a main database whose original SQLite format bytes
+are other than 2/2 is an unsupported transition. After successful private
+inspection, refuse the pair as foreign and preserve both files for independent
+recovery.
 If Hako cannot guarantee a transition, refuse before live writes and list
 the unsupported state as an open gap. Never silently discard a journal.
 

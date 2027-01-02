@@ -647,8 +647,13 @@ admit_existing :: proc(dir: posix.FD, full, leaf: string, main: File_Info, probe
 		return {}, .Foreign_Database
 	}
 	path_bound(dir, full, leaf, main.identity) or_return
-	if (header[18] == 2 && header[19] == 2) || (wal.exists && wal.size > 0) {
+	wal_header := header[18] == 2 && header[19] == 2
+	nonempty := wal.exists && wal.size > 0
+	if wal_header || nonempty {
 		probe_copy(dir, full, leaf, wal.exists, probe) or_return
+		if nonempty && !wal_header {
+			return {}, .Foreign_Database
+		}
 	} else {
 		db := open_db(strings.concatenate({full, "/", leaf}), OPEN_READONLY | OPEN_NOFOLLOW) or_return
 		defer close_db(db)
