@@ -617,10 +617,10 @@ class AuditControls(unittest.TestCase):
             self.assertEqual(worker["status"], "open")
         cursor = differences[audit.CURSOR]["current"]
         self.assertEqual(cursor["positive"], [
-            "next page and empty oldest page at tests/definition_cli/check.py:180–181 #3da5673cd74a1707",
+            "next page and empty oldest page at tests/definition_cli/check.py:184–185 #3da5673cd74a1707",
         ])
         self.assertEqual(cursor["refusal"], [
-            "unknown and malformed cursors at tests/definition_cli/check.py:182–184 #d8ca21b388b918b2",
+            "unknown and malformed cursors at tests/definition_cli/check.py:186–188 #d8ca21b388b918b2",
         ])
         self.assertEqual(cursor["handlers"][-2:], [
             "serve refuses the cursor option at odin/webcli/webcli_darwin.odin:173–187 #6bae7dff183bda88",
@@ -669,8 +669,8 @@ class AuditControls(unittest.TestCase):
     def test_provider_help_requires_exact_add_update_row(self):
         spec = audit.WITNESSES["provider-help"]
         self.assertEqual((spec.path, spec.first, spec.last, spec.sha),
-                         ("tests/help_guides/check.py", 73, 73, "11174efc7f099330"))
-        citation = "guide check expects add and update spellings at tests/help_guides/check.py:73–73 #11174efc7f099330"
+                         ("tests/help_guides/check.py", 74, 74, "11174efc7f099330"))
+        citation = "guide check expects add and update spellings at tests/help_guides/check.py:74–74 #11174efc7f099330"
         self.assertEqual(audit.witness(self.sources, spec), citation)
         [provider] = [
             row for row in self.report["ledgers"]["cli-differences"]
@@ -687,7 +687,7 @@ class AuditControls(unittest.TestCase):
         changed = self.edit(spec.path, row, row.replace("update", "save"))
         with self.assertRaisesRegex(
             ValueError,
-            r"^stale witness: tests/help_guides/check[.]py:73–73 \(guide check expects add and update spellings\)$",
+            r"^stale witness: tests/help_guides/check[.]py:74–74 \(guide check expects add and update spellings\)$",
         ):
             audit.witness(changed, spec)
 
