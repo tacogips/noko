@@ -924,6 +924,711 @@ class SavedOverlapOriginalsTests(unittest.TestCase):
             self.assertEqual(len(self.calls), 2)
 
 
+class OverlapCorpusTests(unittest.TestCase):
+    ORDER = ("2.itf.json", "1.itf.json", "0.itf.json")
+    FAILURE = 12
+
+    @staticmethod
+    def row(index, op, target, arg=0):
+        return {
+            "#meta": {"index": index}, "lockedWriter": False,
+            "c": "independent prediction ignores the projection", "frozen": None,
+            "frozenAdmission": None, "fullSeen": False, "raceSeen": False,
+            "last": {"op": op, "target": {"#bigint": str(target)}, "arg": {"#bigint": str(arg)},
+                     "policy": "Unused", "writer": "Unused"},
+        }
+
+    @classmethod
+    def history(cls, actions):
+        return [cls.row(i, *action) for i, action in enumerate([("init", 0), *actions])]
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name).resolve()
+        self.root, self.store, self.scratch, self.products = (
+            root / part for part in ("checkout", "output", "scratch", "products")
+        )
+        for path in (self.root, self.store, self.scratch, self.products):
+            path.mkdir(mode=0o700)
+        self.replay = self.root / "tests/deskproof/replay"
+        self.required = (self.replay / "main_darwin.odin", self.replay / "overlap/replay_darwin.odin",
+                         self.replay / "overlap/wire_darwin.odin")
+        self.odin = root / "fake-odin"
+        self.manifest, self.plan = root / "manifest.json", root / "plan.json"
+        self.model = self.root / check.OVERLAP_MODEL
+        self.receipt = self.root / check.OVERLAP_109 / "receipt.baseline"
+        for path in (self.odin, self.model, self.root / check.SQLITE, *self.required,
+                     *(self.root / name for name in check.PYTHON_INPUTS),
+                     *(self.receipt.parent / name for name in check.OVERLAP_BASELINES)):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"synthetic input")
+        self.odin.chmod(0o700)
+        self.calls = []
+        self.alter = lambda label, env, result: result
+        self.timeout_label = None
+        self.interrupt_label = None
+        self.enterContext(patch.dict(os.environ, {"RAVEN_OUTPUT_DIR": str(self.store)}, clear=True))
+        self.enterContext(patch.multiple(check, ROOT=self.root, REPLAY=self.replay))
+        self.enterContext(patch.object(check.sys, "platform", "darwin"))
+        self.enterContext(patch.object(check.subprocess, "Popen", side_effect=self.fake_child))
+        self.kill = self.enterContext(patch.object(check.os, "killpg"))
+        self.query = self.enterContext(patch.object(check.subprocess, "run",
+                                                    side_effect=AssertionError("unexpected Raven query")))
+        self.write_inputs()
+
+    @staticmethod
+    def pin(data):
+        return {"length": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+
+    def write_inputs(self, trace_edit=None, manifest_edit=None, ledger_edit=None, plan_edit=None, sim_edit=None,
+                     *, order=None, failures=("1.itf.json",), producer_plan=False, plan_encoding=None):
+        order = self.ORDER if order is None else order
+        names = tuple(f"{index}.itf.json" for index in range(len(order)))
+        self.failures = set(failures)
+        traces = {}
+        words = {}
+        for name in order:
+            actions = [("Run", 1, 0)] + [("Cancel", 4)] * 59
+            if name in self.failures:
+                actions = ([("freezeTwo", 1), ("Reload", 2)] + [("Cancel", 4)] * 9
+                           + [("Run", 1, 1)] + [("Cancel", 4)] * 48)
+            words[name] = [["init", 0, 0], *[list(action) if len(action) == 3 else [*action, 0]
+                                            for action in actions]]
+            trace = {"#meta": {"format": "ITF", "source": check.OVERLAP_MODEL, "status": "ok"},
+                     "vars": list(check._DIRECTED_VARS["overlap"]), "states": self.history(actions)}
+            if trace_edit and name == "2.itf.json":
+                trace_edit(trace)
+            traces[name] = json.dumps(trace).encode()
+        # Swapping products should reach the digest comparison after the size check.
+        size = max(map(len, traces.values()))
+        pins = {}
+        for name, trace in traces.items():
+            data = trace.ljust(size)
+            (self.products / name).write_bytes(data)
+            pins[name] = self.pin(data)
+        model_sha = self.pin(self.model.read_bytes())["sha256"]
+        # Current-only accounting uses the sim producer and needs no original key.
+        original = {"argv": ["quint", "run", check.OVERLAP_MODEL, "--out-itf", "{output}/{seq}.itf.json"],
+                    "input": {check.OVERLAP_MODEL: {"sha256": model_sha}}, "raven": "a" * 40}
+        inputs = {"argv": original["argv"], "files": original["input"], "raven": original["raven"]}
+        key = self.pin(json.dumps(inputs, sort_keys=True, separators=(",", ":")).encode())["sha256"]
+        manifest = {"key": key, "inputs": json.loads(json.dumps(inputs)), "result": "passed",
+                    "exit": 0, "processExit": 0, "cleanup": "complete",
+                    "argv": original["argv"][:-1] + ["/retained/products/{seq}.itf.json"],
+                    "products": [{"path": f"/retained/products/{name}", **pins[name]} for name in order]}
+        if manifest_edit:
+            manifest_edit(manifest)
+        manifest_data = json.dumps(manifest).encode()
+        self.manifest.write_bytes(manifest_data)
+        strict_exe = self.pin(b"archived synthetic runner")
+        if producer_plan:
+            files = []
+            for name in names:
+                first = self.FAILURE if name in self.failures else None
+                runs = [[1, "Reserve", "Reserve", "Reserve"]] if first is None else [[first, "Reserve", "Reserve", "Stale"]]
+                files.append({"input": {"path": f"{check.OVERLAP_SIM_PARENT}/{name}", **pins[name]},
+                              "prior": {"path": f"{check.OVERLAP_PRIOR_PARENT}/{name}", **pins[name]},
+                              "first": first, "runs": runs, "word": words[name]})
+            plan = {"model": {"path": check.OVERLAP_MODEL, **self.pin(self.model.read_bytes())},
+                    "commit": "b" * 40, "exe": {"path": "/retained/deskproof", **strict_exe},
+                    "producer": [[key, {"path": check.OVERLAP_RESULT_PATH, **self.pin(manifest_data)}]],
+                    "mode": "sim", "files": files}
+        else:
+            plan = {"argv": ["/retained/deskproof", "overlap", *(f"/retained/sim/{name}" for name in order)]}
+        if plan_edit:
+            plan_edit(plan)
+        plan_data = json.dumps(plan).encode() if plan_encoding is None else plan_encoding(plan)
+        self.plan.write_bytes(plan_data)
+        negatives = [[index, self.FAILURE, pins[name]["sha256"]]
+                     for index, name in enumerate(names) if name in self.failures]
+        failed = len(negatives)
+        passed = len(names) - failed
+        counts = {"passed": passed, "completeRows": 61 * passed + self.FAILURE * failed,
+                  "failures": failed, "suffix": (60 - self.FAILURE) * failed}
+        if ledger_edit:
+            ledger_edit(negatives)
+        sim = {"producer": key, "firstUnfilteredExit": 1, "plan": self.pin(plan_data),
+               "counts": counts, "negative": negatives}
+        if sim_edit:
+            sim_edit(sim)
+        receipt = {
+            "source": check.OVERLAP_MODEL, "sha256": model_sha, "origin109": original,
+            "strict": {"executable": strict_exe,
+                       "attempts": {case: {"sha256": pins["1.itf.json"]["sha256"]}
+                                    for case in ("current", "original")}},
+            "summaries": {"sim": sim},
+        }
+        receipt_data = json.dumps(receipt).encode()
+        self.receipt.write_bytes(receipt_data)
+        manifest_pin, plan_pin = self.pin(manifest_data), self.pin(plan_data)
+        self.patches = dict(OVERLAP_CORPUS_SIZE=len(names), OVERLAP_CORPUS_KEY=key, OVERLAP_BATCH_TRACE="1.itf.json",
+                            OVERLAP_BATCH_ORDINAL=1, OVERLAP_BATCH_MODEL_BYTES=self.model.stat().st_size,
+                            OVERLAP_CORPUS_COUNTS=counts, OVERLAP_ORIGINAL_BYTES=pins["1.itf.json"]["length"],
+                            OVERLAP_GENERATION_PINS={**check.OVERLAP_GENERATION_PINS,
+                                                     "current": (manifest_pin["length"], manifest_pin["sha256"])},
+                            OVERLAP_BATCH_PIN=(plan_pin["length"], plan_pin["sha256"]),
+                            OVERLAP_RECEIPT_SHA=self.pin(receipt_data)["sha256"])
+
+    def fake_child(self, argv, *, cwd, env, stdin, stdout, stderr, process_group):
+        self.assertEqual((cwd, stdin, process_group), (self.root, subprocess.DEVNULL, 0))
+        self.assertTrue(Path(env["HOME"]).is_relative_to(self.scratch))
+        if argv[1] == "build":
+            label = "deskproof-build"
+            binary = next(Path(arg.removeprefix("-out:")) for arg in argv if arg.startswith("-out:"))
+            graph = next(Path(arg.split(":", 1)[1]) for arg in argv if arg.startswith("-export-dependencies-file:"))
+            graph.write_text(json.dumps({"source_files": list(map(str, self.required)), "load_files": []}))
+            binary.write_bytes(b"synthetic runner")
+            binary.chmod(0o700)
+            result = (0, b"", b"")
+        else:
+            self.assertEqual(argv[1], "overlap")
+            paths = tuple(map(Path, argv[2:]))
+            for path in paths:
+                self.assertEqual(path.parent.name, "sim")
+                self.assertEqual(path.read_bytes(), (self.products / path.name).read_bytes())
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            label = "init-batch" if len(paths) > 1 else f"init-{paths[0].name.split('.')[0]}"
+            expected_failures = [path for path in paths if path.name in self.failures]
+            if expected_failures:
+                path = expected_failures[0]
+                result = (1, b"", (f"overlap trace={path} step=12 {SavedOverlap109Tests.DIFFERENCE}\n"
+                                    f"deskproof overlap: failed trace {paths.index(path)} at {path}\n").encode())
+            else:
+                result = (0, b"deskproof overlap: 1 traces passed\n", b"")
+        self.calls.append((label, argv, env["HOME"]))
+        status, out, err = self.alter(label, env, result)
+        stdout.write(out)
+        stderr.write(err)
+        timed_out = label == self.timeout_label
+        case = self
+
+        class Child:
+            pid = 123
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def wait(self, timeout=None):
+                if timeout is not None:
+                    case.assertEqual(timeout, 300 if label == "deskproof-build" else 60)
+                    if timed_out:
+                        raise subprocess.TimeoutExpired(argv, timeout)
+                    if label == case.interrupt_label:
+                        raise KeyboardInterrupt
+                return -9 if timed_out or label == case.interrupt_label else status
+
+        return Child()
+
+    def run_accounting(self, expected=0, message="", scope=check.OVERLAP_ACCOUNTING, args=None):
+        self.calls.clear()
+        output = self.store / f"case-{len(list(self.store.iterdir()))}"
+        if args is None:
+            args = ["--current-manifest", str(self.manifest), "--products", str(self.products)]
+            if scope == check.OVERLAP_ACCOUNTING:
+                args += ["--batch-plan", str(self.plan)]
+        with (patch.multiple(check, **self.patches), redirect_stdout(StringIO()) as stdout,
+              redirect_stderr(StringIO()) as stderr):
+            status = check.main([scope, "--odin", str(self.odin), "--scratch-parent", str(self.scratch),
+                                 "--output", str(output), *args])
+        self.assertEqual(status, expected, stderr.getvalue())
+        self.assertIn(message, stderr.getvalue())
+        self.assertEqual((output / "preflight.json").exists(), expected == 0)
+        self.assertEqual(list(self.scratch.iterdir()), [])
+        self.assertNotIn("preflight passed", stdout.getvalue())
+        if scope == check.OVERLAP_ISOLATED:
+            message_stream = stderr.getvalue() if expected else stdout.getvalue()
+            for text in ("diagnostic", "Batch was not run", "Original evidence is unverified",
+                         "Durable claim failed", "Strict gate remains open"):
+                self.assertIn(text, message_stream)
+        self.query.assert_not_called()
+        return output
+
+    def test_predicts_from_choices_and_the_initial_selection(self):
+        freeze, a, b, frozen, fresh = ("freezeTwo", 1), ("Reload", 1), ("Reload", 2), ("Run", 1, 1), ("Run", 1)
+        for actions, expected in (
+            ([freeze, b, frozen], 3), ([freeze, a, frozen], None), ([b, freeze, frozen], None),
+            ([freeze, b, a, frozen], None), ([freeze, b, fresh], None), ([fresh], None),
+        ):
+            with self.subTest(actions=actions):
+                self.assertEqual(check.predict_overlap_failure(self.history(actions)), expected)
+        for actions, reason in (
+            ([frozen], "illegal first overlap Run"), ([freeze, freeze, frozen], "second overlap freeze"),
+            ([("invented", 1), fresh], "illegal overlap action"), ([("Reload", 3), fresh], "illegal overlap action"),
+            ([b, ("probe", 1), fresh], "illegal overlap probe"), ([freeze, b], "missing overlap Run"),
+            ([fresh, ("Settle", 1, 3)], "illegal overlap action"),
+        ):
+            with self.subTest(actions=actions), self.assertRaisesRegex(check.evidence.Rejected, reason):
+                check.predict_overlap_failure(self.history(actions))
+
+    def test_records_batch_order_and_each_isolated_result_in_separate_scratch(self):
+        output = self.run_accounting()
+        labels, argv, homes = zip(*self.calls, strict=True)
+        self.assertEqual(labels, ("deskproof-build", "init-batch", "init-0", "init-1", "init-2"))
+        self.assertEqual(len(set(homes)), 5)
+        self.assertEqual(argv[1], (str(output / "deskproof"), "overlap",
+                                  *(str(output / "sim" / name) for name in self.ORDER)))
+        summary = json.loads((output / "preflight.json").read_text())
+        self.assertEqual((summary["strictGate"], summary["durableClaim"]), ("open", "failed"))
+        self.assertEqual(summary["batch"]["position"], 1)
+        self.assertEqual(summary["counts"], {"passed": 2, "completeRows": 134, "failures": 1, "suffix": 48})
+        files = summary["replays"]
+        for index, (row, expected) in enumerate(zip(files, ((61, 0, 0), (12, 1, 48), (61, 0, 0)), strict=True)):
+            path = output / f"init-{index}"
+            self.assertEqual(row, json.loads((path / "accounting.json").read_text()))
+            self.assertEqual(row["index"], index)
+            self.assertEqual(row["sha256"], self.pin((self.products / row["trace"]).read_bytes())["sha256"])
+            self.assertEqual(tuple(row[k] for k in ("fullyComparedRows", "failedRows", "unexecutedRows")), expected)
+            self.assertEqual(row["observed"], row["predicted"])
+            process = json.loads(Path(row["process"]).read_text())
+            self.assertEqual((process["state"], process["exit"]), ("exited", row["observed"]["exit"]))
+            self.assertTrue(Path(process["stdout"]).is_file())
+            self.assertTrue(Path(process["stderr"]).is_file())
+        self.assertEqual(files[0]["sha256"], files[2]["sha256"])
+
+    def test_requires_original_plan_and_limits_corpus_options_to_new_scope(self):
+        self.plan.unlink()
+        self.run_accounting(1, "original overlap batch plan unavailable")
+        self.run_accounting(1, "original batch plan are required", args=[])
+        self.run_accounting(1, "products and batch plan paths require", scope="saved-handoff",
+                            args=["--products", str(self.products), "--batch-plan", str(self.plan)])
+        self.assertEqual(self.calls, [])
+        for edit, reason in (
+            (lambda p: p.pop("argv"), "no supported batch argv"),
+            (lambda p: p["argv"].__setitem__(2, p["argv"][3]), "wrong original overlap batch operands"),
+        ):
+            self.write_inputs(plan_edit=edit)
+            self.run_accounting(1, reason)
+            self.assertEqual(self.calls, [])
+        self.plan.write_text("substitute data")
+        self.run_accounting(1, "batch plan bytes changed")
+        self.assertEqual(self.calls, [])
+
+    def test_rejects_inventory_alias_swapped_products_and_changed_bytes(self):
+        a, b = self.products / "0.itf.json", self.products / "1.itf.json"
+        first, second = a.read_bytes(), b.read_bytes()
+        a.write_bytes(second)
+        b.write_bytes(first)
+        self.run_accounting(1, "product bytes")
+        a.write_bytes(first)
+        b.write_bytes(second)
+        a.unlink()
+        self.run_accounting(1, "wrong Desk inventory")
+        a.symlink_to(self.products / "2.itf.json")
+        self.run_accounting(1, "expected canonical absolute path")
+        a.unlink()
+        os.link(self.products / "2.itf.json", a)
+        self.run_accounting(1, "invalid evidence file")
+        a.unlink()
+        a.write_bytes(first)
+        extra = self.products / "extra.itf.json"
+        extra.write_bytes(first)
+        self.run_accounting(1, "wrong Desk inventory")
+        extra.unlink()
+        a.write_bytes(first.replace(b"Unused", b"unused", 1))
+        self.run_accounting(1, "product bytes changed")
+        self.assertEqual(self.calls, [])
+
+    def test_refuses_resealed_wrong_generation_start_and_rows(self):
+        for edit, reason in (
+            (lambda m: m.update(key="0" * 64), "generation key"),
+            (lambda m: m["inputs"]["files"][check.OVERLAP_MODEL].update(sha256="0" * 64), "generation key"),
+            (lambda m: m.update(cleanup="missing"), "unsuccessful overlap generation"),
+            (lambda m: m["products"][2].update(length=1), "invalid evidence file"),
+            (lambda m: m["products"].__setitem__(2, m["products"][0]), "duplicate overlap product"),
+        ):
+            with self.subTest(reason=reason):
+                self.write_inputs(manifest_edit=edit)
+                self.run_accounting(1, reason)
+                self.assertEqual(self.calls, [])
+        for edit, reason in (
+            (lambda t: t["#meta"].update(source="wrong.qnt"), "ITF source"),
+            (lambda t: t["states"][60].update(lockedWriter=True), "wrong overlap corpus start"),
+            (lambda t: t["states"].pop(), "ITF row count"),
+            (lambda t: t["states"][60]["#meta"].update(index=59), "ITF row index"),
+            (lambda t: t["vars"].pop(), "ITF variables"),
+        ):
+            with self.subTest(reason=reason):
+                self.write_inputs(trace_edit=edit)
+                self.run_accounting(1, reason)
+                self.assertEqual(self.calls, [])
+
+    def test_refuses_missing_malformed_or_mismatched_generation_keys(self):
+        for option, field in (("manifest_edit", "key"), ("sim_edit", "producer")):
+            for value in (None, 123, "not-a-digest", "0" * 64):
+                with self.subTest(field=field, value=value):
+                    def edit(document):
+                        if value is None:
+                            document.pop(field)
+                        else:
+                            document[field] = value
+
+                    self.write_inputs(**{option: edit})
+                    self.run_accounting(1, "generation key")
+                    self.assertEqual(self.calls, [])
+
+    def test_refuses_missing_added_or_shifted_receipt_failure(self):
+        for edit in (lambda rows: rows.clear(), lambda rows: rows.append([0, 12, "0" * 64]),
+                     lambda rows: rows[0].__setitem__(1, 13)):
+            self.write_inputs(ledger_edit=edit)
+            self.run_accounting(1, "predictions disagree with the receipt")
+            self.assertEqual(self.calls, [])
+
+    def test_rejects_wrong_batch_and_individual_streams_or_exits(self):
+        for label, alter in (
+            ("init-batch", lambda s, o, e: (s, o, e.replace(b"failed trace 1", b"failed trace 0"))),
+            ("init-1", lambda s, o, e: (0, b"deskproof overlap: 1 traces passed\n", b"")),
+            ("init-1", lambda s, o, e: (2, o, e)),
+            ("init-1", lambda s, o, e: (s, o, e.replace(b"step=12", b"step=13"))),
+            ("init-1", lambda s, o, e: (s, o, e.replace(b"run.abstract_native_correspondence", b"run.frozen"))),
+            ("init-1", lambda s, o, e: (s, e, o)),
+            ("init-1", lambda s, o, e: (s, o, e + b"extra\n")),
+            ("init-0", lambda s, o, e: (s, o, b"extra\n")),
+        ):
+            with self.subTest(label=label, alter=alter):
+                self.alter = lambda current, env, result: alter(*result) if current == label else result
+                output = self.run_accounting(1, f"unexpected Desk replay exit or streams: {label}")
+                self.assertEqual(self.calls[-1][0], label)
+                self.assertTrue((output / label / "process.json").is_file())
+
+    def test_rejects_timeout_scratch_leak_and_input_drift(self):
+        self.timeout_label = "init-1"
+        output = self.run_accounting(1, "no terminal verdict")
+        self.assertEqual(self.calls[-1][0], "init-1")
+        process = json.loads((output / "init-1/process.json").read_text())
+        self.assertEqual((process["state"], process["exit"]), ("timeout", -9))
+        self.kill.assert_called_once_with(123, check.signal.SIGKILL)
+        self.timeout_label = None
+
+        def leak(label, env, result):
+            if label == "init-batch":
+                (Path(env["TMPDIR"]) / "leak").mkdir()
+            return result
+
+        self.alter = leak
+        self.run_accounting(1, "native scratch was not closed")
+        self.assertEqual(self.calls[-1][0], "init-batch")
+
+        def drift(label, env, result):
+            if label == "init-1":
+                path = Path(self.calls[-1][1][2])
+                path.write_bytes(b"changed during replay")
+            return result
+
+        self.alter = drift
+        self.run_accounting(1, "evidence changed")
+        self.assertEqual(self.calls[-1][0], "init-1")
+
+    def test_files_only_plan_sorts_recorded_paths_before_numeric_singles(self):
+        import check_modes
+
+        order = tuple(f"{index}.itf.json" for index in range(10, -1, -1))
+        self.write_inputs(order=order, producer_plan=True)
+        with patch.dict(os.environ, ODIN_CHECK_RELEASE="1"):
+            output = self.run_accounting()
+        labels = [label for label, _, _ in self.calls]
+        self.assertEqual(labels, ["deskproof-build", "init-batch", *(f"init-{i}" for i in range(11))])
+        expected_flag, = check_modes.given(("-o:speed",))
+        self.assertEqual(tuple(arg for arg in self.calls[0][1] if arg.startswith("-o:")), (expected_flag,))
+        self.assertEqual(tuple(Path(path).name for path in self.calls[1][1][2:]),
+                         tuple(f"{index}.itf.json" for index in (0, 1, 10, *range(2, 10))))
+        summary = json.loads((output / "preflight.json").read_text())
+        self.assertEqual(summary["batch"]["position"], 1)
+        self.assertIn(b"failed trace 1 at ", (output / "init-batch/stderr.log").read_bytes())
+        self.assertIn(b"failed trace 0 at ", (output / "init-1/stderr.log").read_bytes())
+        self.assertFalse((output / "derived-order.json").exists())
+
+    def test_derived_order_matches_decimal_prefix_tree_for_every_name(self):
+        def walk(index):
+            yield index
+            if 0 < index < 100:
+                for digit in range(10):
+                    yield from walk(index * 10 + digit)
+
+        expected = tuple(index for digit in range(10) for index in walk(digit))
+        products = {f"{index}.itf.json": {"length": index + 1, "sha256": f"{index:064x}"}
+                    for index in reversed(range(1000))}
+        self.assertEqual(expected[:13], (0, 1, 10, *range(100, 110)))
+        self.assertEqual((len(expected), len(set(expected))), (1000, 1000))
+        for parent in (check.OVERLAP_SIM_PARENT, "/unverified/sim"):
+            derived = check.derive_sim_order(products, parent)
+            self.assertIsInstance(derived, check.DerivedOrder)
+            self.assertNotIsInstance(derived, check.PinnedBatch)
+            self.assertEqual(tuple((entry.index, entry.recorded_path, entry.length, entry.sha256)
+                                   for entry in derived.entries),
+                             tuple((index, f"{parent}/{index}.itf.json", index + 1, f"{index:064x}")
+                                   for index in expected))
+
+    def test_refuses_resealed_malformed_or_unbound_files_only_plan(self):
+        for edit, reason in (
+            (lambda p: p.update(argv=[]), "no supported batch argv or producer shape"),
+            (lambda p: p.pop("files"), "no supported batch argv or producer shape"),
+            (lambda p: p.update(mode="physicalInit"), "plan mode or commit"),
+            (lambda p: p.update(commit="short"), "plan mode or commit"),
+            (lambda p: p["model"].update(path="/retired/overlap.qnt"), "wrong overlap plan model"),
+            (lambda p: p["model"].update(length=True), "model descriptor"),
+            (lambda p: p["exe"].update(path="/retained/../deskproof"), "recorded overlap executable"),
+            (lambda p: p["exe"].update(sha256="0" * 64), "wrong overlap plan executable"),
+            (lambda p: p["producer"].extend(p["producer"]), "wrong overlap plan producer"),
+            (lambda p: p["producer"][0].__setitem__(0, "0" * 64), "wrong overlap plan producer"),
+            (lambda p: p["producer"][0][1].update(path="/other/result.json"), "wrong overlap plan producer result"),
+            (lambda p: p["producer"][0][1].update(length=2), "wrong overlap plan producer result"),
+            (lambda p: p["files"].pop(), "plan file inventory"),
+            (lambda p: p["files"][0].update(extra=True), "plan file entry"),
+            (lambda p: p["files"].__setitem__(0, p["files"][1]), "input or prior path"),
+            (lambda p: p["files"].reverse(), "input or prior path"),
+            (lambda p: p["files"][0]["input"].update(path="/another/sim/0.itf.json"), "input or prior path"),
+            (lambda p: p["files"][0]["prior"].update(path="/another/sim/0.itf.json"), "input or prior path"),
+            (lambda p: p["files"][0]["input"].update(sha256="0" * 64), "plan product binding"),
+            (lambda p: p["files"][1]["prior"].update(sha256="0" * 64), "plan prior witness binding"),
+            (lambda p: p["files"][1].update(first=True), "invalid overlap plan first"),
+            (lambda p: p["files"][1].update(first=13), "plan first disagrees with Run entries"),
+            (lambda p: p["files"][0]["runs"][0].__setitem__(0, True), "invalid overlap plan Run"),
+            (lambda p: p["files"][0]["runs"][0].__setitem__(0, 2), "invalid overlap plan Run"),
+            (lambda p: p["files"][0]["runs"][0].__setitem__(1, "None"), "invalid overlap plan Run"),
+            (lambda p: p["files"][0]["word"][-1].__setitem__(2, False), "invalid overlap plan word"),
+            (lambda p: p["files"][0]["word"][-1].__setitem__(1, 5), "illegal overlap action"),
+        ):
+            with self.subTest(reason=reason, edit=edit):
+                self.write_inputs(producer_plan=True, plan_edit=edit)
+                self.run_accounting(1, reason)
+                self.assertEqual(self.calls, [])
+        for encoding, reason in (
+            (lambda p: b'{"mode":"sim",' + json.dumps(p).encode()[1:], "duplicate JSON key"),
+            (lambda p: b'{"files":', "Expecting value"),
+        ):
+            self.write_inputs(producer_plan=True, plan_encoding=encoding)
+            self.run_accounting(1, reason)
+            self.assertEqual(self.calls, [])
+        self.write_inputs(producer_plan=True)
+        original = self.plan.read_bytes()
+        self.plan.write_bytes(original.replace(b'"commit": "b', b'"commit":"b'))
+        self.run_accounting(1, "batch plan bytes changed")
+        self.assertEqual(self.calls, [])
+        self.plan.write_bytes(original.replace(b'"commit": "b', b'"commit": "c'))
+        self.run_accounting(1, "batch plan bytes changed")
+        self.assertEqual(self.calls, [])
+
+    def test_rejects_plan_predictions_word_and_batch_position_before_build(self):
+        def change_first(plan):
+            entry = plan["files"][1]
+            entry["first"] = None
+            entry["runs"][0][-1] = "Reserve"
+
+        self.write_inputs(producer_plan=True, plan_edit=change_first)
+        self.run_accounting(1, "plan first disagrees with staged prediction")
+        self.assertEqual(self.calls, [])
+        self.write_inputs(producer_plan=True, plan_edit=lambda p: p["files"][0]["word"][-1].__setitem__(1, 3))
+        self.run_accounting(1, "plan word disagrees with staged actions")
+        self.assertEqual(self.calls, [])
+        self.write_inputs(producer_plan=True, failures=("0.itf.json", "1.itf.json"))
+        self.run_accounting(1, "wrong first failure in original overlap batch order")
+        self.assertEqual(self.calls, [])
+        self.write_inputs(producer_plan=True, sim_edit=lambda sim: sim.update(firstUnfilteredExit=True))
+        self.run_accounting(1, "wrong first failure in original overlap batch order")
+        self.assertEqual(self.calls, [])
+        self.write_inputs(producer_plan=True)
+        self.patches["OVERLAP_BATCH_ORDINAL"] = 0
+        self.run_accounting(1, "wrong first failure ordinal")
+        self.assertEqual(self.calls, [])
+
+    def test_isolated_scope_runs_all_1000_numeric_singles_and_seals_derived_evidence(self):
+        def remove_batch_fields(sim):
+            del sim["plan"], sim["firstUnfilteredExit"]
+
+        self.write_inputs(order=tuple(f"{index}.itf.json" for index in reversed(range(1000))),
+                          failures=("33.itf.json", "109.itf.json"), sim_edit=remove_batch_fields)
+        self.plan.unlink()
+        output = self.run_accounting(scope=check.OVERLAP_ISOLATED)
+        labels, argv, homes = zip(*self.calls, strict=True)
+        self.assertEqual(labels, ("deskproof-build", *(f"init-{index}" for index in range(1000))))
+        self.assertEqual(len(set(homes)), 1001)
+        self.assertEqual(argv[1:], tuple((str(output / "deskproof"), "overlap", str(output / "sim" / f"{i}.itf.json"))
+                                        for i in range(1000)))
+        self.assertFalse((output / "init-batch").exists())
+        summary = json.loads((output / "preflight.json").read_text())
+        self.assertEqual(summary["scope"], "saved-overlap-init-isolated")
+        self.assertEqual({key: summary[key] for key in check.ISOLATED_STATUS},
+                         {"diagnosticOnly": True, "batchExecuted": False, "originalEvidence": "unverified",
+                          "strictGate": "open", "durableClaim": "failed"})
+        self.assertNotIn("batch", summary)
+        self.assertEqual(summary["counts"], {"passed": 998, "completeRows": 60902, "failures": 2, "suffix": 96})
+        self.assertEqual(len(summary["replays"]), 1000)
+        for index, row in enumerate(summary["replays"]):
+            log = output / f"init-{index}"
+            self.assertEqual(row, json.loads((log / "accounting.json").read_text()))
+            self.assertEqual(row["source"]["path"], str(self.products / row["trace"]))
+            self.assertEqual(row["staged"]["path"], str(output / "sim" / row["trace"]))
+            self.assertEqual(row["observed"], row["predicted"])
+            self.assertEqual(json.loads((log / "process.json").read_text())["state"], "exited")
+        for index in (33, 109):
+            self.assertIn(b"failed trace 0 at ", (output / f"init-{index}/stderr.log").read_bytes())
+        order = json.loads((output / "derived-order.json").read_text())
+        self.assertEqual((order["kind"], order["observed"]), ("derived", False))
+        self.assertEqual(order["provenance"]["historicalPaths"], "transcribed, unverified")
+        self.assertEqual(order["predictedStop"], {"ordinal": 12, "index": 109, "trace": "109.itf.json",
+                                                  "firstFailure": 12})
+        self.assertEqual([entry["index"] for entry in order["entries"][:13]], [0, 1, 10, *range(100, 110)])
+        self.assertEqual([entry["ordinal"] for entry in order["entries"]], list(range(1000)))
+        inputs = json.loads((output / "inputs.json").read_text())
+        fixed_paths = set()
+        for entry in inputs["fixed"]:
+            if isinstance(entry, dict):
+                fixed_paths.add(entry["path"])
+            else:
+                path, mark = entry
+                fixed_paths.update((path, mark["path"]))
+        self.assertNotIn(str(self.plan), fixed_paths)
+
+    def test_isolated_scope_has_independent_option_and_input_guards(self):
+        scope = check.OVERLAP_ISOLATED
+        corpus = ["--current-manifest", str(self.manifest), "--products", str(self.products)]
+        for args, reason in (
+            ([], "current manifest and products are required"),
+            (corpus + ["--batch-plan", str(self.plan)], "refuses --batch-plan"),
+            (corpus + ["--current-trace", str(self.plan)], "single-trace inputs require"),
+            (corpus + ["--original-trace", str(self.plan)], "single-trace inputs require"),
+            (corpus + ["--original-manifest", str(self.plan)], "single-trace inputs require"),
+        ):
+            self.run_accounting(1, reason, scope=scope, args=args)
+            self.assertEqual(self.calls, [])
+        with patch.dict(os.environ, {}, clear=True):
+            self.run_accounting(1, "explicit RAVEN_OUTPUT_DIR", scope=scope)
+        self.run_accounting(1, "products and batch plan paths require", scope="saved-overlap-109",
+                            args=["--products", str(self.products)])
+        with patch.object(check.sys, "platform", "linux"):
+            self.run_accounting(1, "requires Darwin", scope=scope)
+        self.write_inputs(trace_edit=lambda trace: trace["states"][-1]["last"].update(arg={"#bigint": "3"}))
+        self.run_accounting(1, "illegal overlap action at row 60", scope=scope)
+        self.write_inputs(ledger_edit=lambda rows: rows.clear())
+        self.run_accounting(1, "predictions disagree with the receipt", scope=scope)
+        self.assertEqual(self.calls, [])
+        self.write_inputs()
+        self.plan.unlink()
+        self.run_accounting(1, "original overlap batch plan unavailable")
+        self.assertEqual(self.calls, [])
+
+    def test_isolated_scope_refuses_exact_stream_and_terminal_state_mismatches(self):
+        scope = check.OVERLAP_ISOLATED
+        for alter in (
+            lambda s, o, e: (-15, o, e),
+            lambda s, o, e: (0, b"deskproof overlap: 1 traces passed\n", b""),
+            lambda s, o, e: (s, o, e[:-1]),
+            lambda s, o, e: (s, o, e.replace(b"run.abstract_native_correspondence", b"run.frozen")),
+            lambda s, o, e: (s, o, e.replace(b"failed trace 0", b"failed trace 1")),
+            lambda s, o, e: (s, o, e.replace(b"/sim/1.itf.json", b"/sim/2.itf.json")),
+            lambda s, o, e: (s, e, o),
+        ):
+            self.alter = lambda label, env, result: alter(*result) if label == "init-1" else result
+            self.run_accounting(1, "unexpected Desk replay exit or streams", scope=scope)
+            self.assertEqual([label for label, _, _ in self.calls], ["deskproof-build", "init-0", "init-1"])
+        self.alter = lambda label, env, result: result
+        self.timeout_label = "init-1"
+        output = self.run_accounting(1, "no terminal verdict", scope=scope)
+        self.assertEqual(json.loads((output / "init-1/process.json").read_text())["state"], "timeout")
+        self.timeout_label = None
+        self.interrupt_label = "init-1"
+        output = self.run_accounting(1, "interrupted", scope=scope)
+        process = json.loads((output / "init-1/process.json").read_text())
+        self.assertEqual((process["state"], process["exit"]), ("interrupted", -9))
+        self.assertEqual(self.kill.call_count, 2)
+
+    def test_full_scope_refuses_incomplete_or_interrupted_batch(self):
+        self.write_inputs(producer_plan=True)
+        for alter in (
+            lambda s, o, e: (-15, o, e),
+            lambda s, o, e: (0, b"deskproof overlap: 3 traces passed\n", b""),
+            lambda s, o, e: (s, o, e[:-1]),
+            lambda s, o, e: (s, o, e.replace(b"step=12", b"step=13")),
+            lambda s, o, e: (s, o, e.replace(b"run.abstract_native_correspondence", b"run.frozen")),
+            lambda s, o, e: (s, o, e.replace(b"/sim/1.itf.json", b"/sim/0.itf.json")),
+            lambda s, o, e: (s, e, o),
+        ):
+            self.alter = lambda label, env, result: alter(*result) if label == "init-batch" else result
+            self.run_accounting(1, "unexpected Desk replay exit or streams: init-batch")
+            self.assertEqual([label for label, _, _ in self.calls], ["deskproof-build", "init-batch"])
+        self.alter = lambda label, env, result: result
+        self.timeout_label = "init-batch"
+        output = self.run_accounting(1, "no terminal verdict")
+        self.assertEqual(json.loads((output / "init-batch/process.json").read_text())["state"], "timeout")
+        self.timeout_label = None
+        self.interrupt_label = "init-batch"
+        outputs = set(self.store.iterdir())
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_accounting()
+        output, = set(self.store.iterdir()) - outputs
+        self.assertFalse((output / "preflight.json").exists())
+        self.assertEqual(list(self.scratch.iterdir()), [])
+        self.assertEqual([label for label, _, _ in self.calls], ["deskproof-build", "init-batch"])
+        process = json.loads((output / "init-batch/process.json").read_text())
+        self.assertEqual((process["state"], process["exit"]), ("interrupted", -9))
+
+    def test_observed_totals_are_checked_separately_from_staged_totals(self):
+        stage = check.stage_overlap_corpus
+
+        def altered_totals(*args):
+            sources, staged, predictions, counts = stage(*args)
+            return sources, staged, predictions, {**counts, "completeRows": counts["completeRows"] + 1}
+
+        for scope in (check.OVERLAP_ACCOUNTING, check.OVERLAP_ISOLATED):
+            with patch.object(check, "stage_overlap_corpus", side_effect=altered_totals):
+                self.run_accounting(1, "wrong observed overlap corpus row totals", scope=scope)
+            self.assertEqual(self.calls[-1][0], "init-2")
+
+    def test_isolated_scope_refuses_drift_cleanup_and_incomplete_logs(self):
+        def output_path():
+            return Path(self.calls[-1][1][0]).parent
+
+        for label, change, reason in (
+            ("deskproof-build", lambda env: (self.products / "extra.itf.json").touch(), "wrong Desk inventory"),
+            ("init-1", lambda env: (Path(env["TMPDIR"]) / "leak").mkdir(), "native scratch was not closed"),
+            ("init-1", lambda env: (self.products / "1.itf.json").write_bytes(b"tampered"), "evidence changed"),
+            ("init-1", lambda env: (output_path() / "sim/1.itf.json").write_bytes(b"tampered"), "evidence changed"),
+            ("init-1", lambda env: (output_path() / "predictions.json").write_bytes(b"tampered"), "evidence changed"),
+            ("init-1", lambda env: (output_path() / "derived-order.json").write_bytes(b"tampered"), "evidence changed"),
+            ("init-2", lambda env: (output_path() / "deskproof.dependencies.json").unlink(), "missing preflight input"),
+            ("init-2", lambda env: (output_path() / "init-0/stdout.log").unlink(), "evidence changed"),
+        ):
+            with self.subTest(label=label, reason=reason, change=change):
+                self.write_inputs()
+
+                def alter(current, env, result):
+                    if current == label:
+                        change(env)
+                    return result
+
+                self.alter = alter
+                self.run_accounting(1, reason, scope=check.OVERLAP_ISOLATED)
+                self.assertEqual(self.calls[-1][0], label)
+                (self.products / "extra.itf.json").unlink(missing_ok=True)
+
+
+class PreflightModeTests(unittest.TestCase):
+    def test_direct_preflights_refuse_optimized_mode_before_build_by_default(self):
+        import check_modes
+
+        optimized, = check_modes.given(("speed",))
+        # The mode guard must decide before inspecting any of the other inputs.
+        preflights = (
+            (check.preflight, ()),
+            (check.overlap_preflight, ()),
+            (check.overlap_originals_preflight, (None,)),
+            (check.overlap_corpus_preflight, (None, None, None)),
+            (check.overlap_isolated_preflight, (None, None)),
+        )
+        for env in ({}, {"ODIN_CHECK_RELEASE": ""}):
+            for preflight, inputs in preflights:
+                with (self.subTest(preflight=preflight.__name__, release=env.get("ODIN_CHECK_RELEASE")),
+                      patch.dict(os.environ, env, clear=True),
+                      patch.object(check, "build", side_effect=AssertionError("unexpected build")) as build):
+                    with self.assertRaisesRegex(check.evidence.Rejected, "^invalid Odin mode$"):
+                        preflight(None, None, None, optimized, *inputs)
+                    build.assert_not_called()
+
+
 class DirectedTests(unittest.TestCase):
     # Written separately from the adapter's plan to catch schema and total drift.
     LANES = {
@@ -980,9 +1685,12 @@ class DirectedTests(unittest.TestCase):
         ))
 
     def test_directed_command_binds_exact_lane_inputs_and_verdict_in_both_modes(self):
+        import check_modes
+
+        checked, optimized = check_modes.given(("none", "speed"))
         for model, (count, _, _) in self.LANES.items():
             lane, pins = self.lane(model)
-            for mode in ("none", "speed"):
+            for mode in (checked, optimized):
                 with self.subTest(model=model, mode=mode):
                     command = check.directed_command(self.binary, lane, model, pins, mode)
                     self.assertEqual(command, check.evidence.Command(
