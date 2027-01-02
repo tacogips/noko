@@ -1,4 +1,4 @@
-"""Check the closed link diagnostic with inert files and a synthetic Popen."""
+"""Check the offline dependency reader and closed link diagnostic."""
 from contextlib import redirect_stderr
 from dataclasses import asdict
 from errno import EACCES, ENOTDIR
@@ -53,6 +53,144 @@ def original_build(root, compiler, directory, mode, target, inputs):
 
 def pin(path):
     return {"path": str(path), "sha256": digest(path.read_bytes())}
+
+
+class DependencyReaderTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # Serialize the reviewed literals without the reader. The independent
+        # witness pin fixes every byte even if the reader's tables drift.
+        raw = bytearray()
+        rows = []
+        for tag, payload in link_capture._D_RECORDS:
+            rows.append((len(raw), tag, payload))
+            raw.extend(bytes((tag,)) + payload + b"\0")
+        cls.raw = bytes(raw)
+        cls.rows = tuple(rows)
+
+    def test_pinned_witness_decodes_every_row_and_round_trips(self):
+        self.assertEqual(len(self.raw), 55997)
+        self.assertEqual(digest(self.raw), "13351337ceb98e772d9504b35535b9774f1cd0c4ae9d3582d36e213b7c06ad49")
+        rows = link_capture._read_d(self.raw)
+        self.assertIs(type(rows), tuple)
+        self.assertEqual(len(rows), 460)
+        self.assertTrue(all(type(row) is tuple for row in rows))
+        self.assertEqual(rows, self.rows)
+        self.assertEqual(tuple(tag for _, tag, _ in rows),
+                         (0x00,) + (0x10,) * 168 + (0x11,) * 290 + (0x40,))
+        self.assertEqual(rows[0], (0, 0x00, b"@(#)PROGRAM:ld PROJECT:ld-27200\n"))
+        checkpoints = {2: 34, 86: 11483, 87: 11609, 88: 11735, 91: 12212, 169: 25072,
+                       170: 25227, 372: 52409, 459: 55847, 460: 55877}
+        for ordinal, offset in checkpoints.items():
+            self.assertEqual(rows[ordinal - 1][0], offset, ordinal)
+        self.assertTrue(rows[90][2].endswith(b"/odin-6l4d2Q/link-closure-builtin-12638f910.o"))
+        self.assertEqual(rows[1][2], rows[2][2])
+        self.assertEqual(rows[6][2], rows[7][2])
+        for first in range(8, 86, 2):
+            self.assertEqual(rows[first][2], rows[first + 1][2])
+        self.assertEqual(len({payload for _, _, payload in rows[169:459]}), 290)
+        self.assertEqual(b"".join(bytes((tag,)) + payload + b"\0" for _, tag, payload in rows), self.raw)
+
+    def test_every_proper_prefix_fails_at_both_length_and_cursor_guards(self):
+        records = iter(self.rows)
+        offset, _, payload = next(records)
+        end = offset + len(payload) + 2
+        for length in range(len(self.raw)):
+            if length == end:
+                offset, _, payload = next(records)
+                end = offset + len(payload) + 2
+            prefix = self.raw[:length]
+            with self.subTest(length=length):
+                with self.assertRaisesRegex(Rejected, "^unexpected dependency witness length$"):
+                    link_capture._read_d(prefix)
+                with self.assertRaisesRegex(Rejected, f"^truncated dependency record at byte {offset}$"):
+                    link_capture._read_d_rows(prefix)
+
+    def test_every_byte_position_rejects_an_equal_length_mutation(self):
+        for offset, byte in enumerate(self.raw):
+            with self.subTest(offset=offset), self.assertRaises(Rejected):
+                link_capture._read_d(self.raw[:offset] + bytes((byte ^ 1,)) + self.raw[offset + 1:])
+
+    def test_extended_input_fails_at_both_length_and_eof_guards(self):
+        for trailer in (b"x", b"\0", self.raw[:34], b"\x11/opt/homebrew/lib/unreviewed.tbd\0", self.raw[55877:]):
+            with self.subTest(trailer=trailer):
+                with self.assertRaisesRegex(Rejected, "^unexpected dependency witness length$"):
+                    link_capture._read_d(self.raw + trailer)
+                with self.assertRaisesRegex(Rejected, "^trailing dependency bytes$"):
+                    link_capture._read_d_rows(self.raw + trailer)
+
+    def test_malformed_records_reach_cursor_at_the_approved_length(self):
+        first_stub = self.rows[1][2]
+        builtin = self.rows[90][2]
+        first_homebrew_miss = self.rows[371][2]
+        output = self.rows[-1][2]
+        for label, offset, replacement, error in (
+            ("unknown tag", 34, b"\xff", "unexpected dependency tag at byte 34"),
+            ("moved tag", 34, b"/\x10", "unexpected dependency tag at byte 34"),
+            ("CRLF replacing version LF and NUL", 32, b"\r\n", "unexpected dependency payload at byte 0"),
+            ("missing version NUL", 33, b"\n", "missing dependency terminator at byte 33"),
+            ("empty payload", 35, b"\0", "unexpected dependency payload at byte 34"),
+            ("injected NUL", 36, b"\0", "unexpected dependency payload at byte 34"),
+            ("truncated stub with filler", 35, first_stub[:-4] + b"\0xxx",
+             "unexpected dependency payload at byte 34"),
+            ("raw stub alias", 35, first_stub.replace(b"/Versions/A/", b"/Versions/./"),
+             "unexpected dependency payload at byte 34"),
+            ("changed object parent", 12213, builtin.replace(b"odin-6l4d2Q", b"odin-6l4d2R"),
+             "unexpected dependency payload at byte 12212"),
+            ("changed object suffix", 12213, builtin[:-2] + b".a",
+             "unexpected dependency payload at byte 12212"),
+            ("new miss replacing an approved spelling", 52410, first_homebrew_miss[:-1] + b"x",
+             "unexpected dependency payload at byte 52409"),
+            ("wrong output", 55878, output[:-1] + b"x", "unexpected dependency payload at byte 55877"),
+            ("unterminated output", 55996, b"x", "missing dependency terminator at byte 55996"),
+        ):
+            data = self.raw[:offset] + replacement + self.raw[offset + len(replacement):]
+            self.assertEqual(len(data), len(self.raw))
+            with self.subTest(label=label), self.assertRaisesRegex(Rejected, f"^{error}$"):
+                link_capture._read_d(data)
+
+    def test_reordered_and_duplicate_replacement_records_fail(self):
+        for first, second in ((87, 90), (169, 170), (371, 372)):
+            left, _, left_payload = self.rows[first]
+            right, _, right_payload = self.rows[second]
+            left_end = left + len(left_payload) + 2
+            right_end = right + len(right_payload) + 2
+            reordered = (self.raw[:left] + self.raw[right:right_end] + self.raw[left_end:right]
+                         + self.raw[left:left_end] + self.raw[right_end:])
+            with self.subTest(first=first, second=second), self.assertRaises(Rejected):
+                link_capture._read_d(reordered)
+
+        # Copy one complete equal-length object over a different one.
+        left, _, left_payload = self.rows[90]  # builtin
+        right, _, right_payload = self.rows[87]  # archive object
+        self.assertEqual(len(left_payload), len(right_payload))
+        length = len(left_payload) + 2
+        with self.assertRaisesRegex(Rejected, "^unexpected dependency payload at byte 12212$"):
+            link_capture._read_d(self.raw[:left] + self.raw[right:right + length] + self.raw[left + length:])
+
+    def test_deleted_records_fail_including_all_misses_and_repeated_reads(self):
+        for offset, _, payload in self.rows:
+            end = offset + len(payload) + 2
+            with self.subTest(offset=offset), self.assertRaisesRegex(Rejected, "^unexpected dependency witness length$"):
+                link_capture._read_d(self.raw[:offset] + self.raw[end:])
+
+    def test_exact_type_and_size_guard_refuse_before_grammar(self):
+        class BytesSubclass(bytes):
+            pass
+
+        for data in (bytearray(self.raw), memoryview(self.raw), BytesSubclass(self.raw), "", None):
+            with self.subTest(kind=type(data)), self.assertRaisesRegex(Rejected, "^dependency data must be exact bytes$"):
+                link_capture._read_d(data)
+        limit = 16 * 1024 * 1024
+        self.assertEqual(check.LOG_LIMIT, limit)
+        for size, error in ((0, "unexpected dependency witness length"),
+                            (limit - 1, "unexpected dependency witness length"),
+                            (limit, "unexpected dependency witness length"),
+                            (limit + 1, "dependency data exceeds the log limit")):
+            with self.subTest(size=size), self.assertRaisesRegex(Rejected, f"^{error}$"):
+                link_capture._read_d(b"x" * size)
+        with self.assertRaisesRegex(Rejected, "^unexpected dependency tag at byte 0$"):
+            link_capture._read_d(b"x" * len(self.raw))
 
 
 class OwnerCommandTests(unittest.TestCase):
