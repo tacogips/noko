@@ -25,15 +25,11 @@ foreign system {
 @(private)
 APPLICATION_ID :: 1_380_533_064
 @(private)
-COPY_LIMIT :: 256 * 1024 * 1024
-@(private)
 LOCK_NAME :: ".cache-open.lock"
 @(private)
 LOCK_EXCLUSIVE_NONBLOCK :: i32(2 | 4)
 @(private)
 RENAME_EXCL :: u32(4)
-@(private)
-AT_REMOVEDIR :: i32(0x80)
 
 @(private)
 Identity :: struct {
@@ -96,8 +92,13 @@ info_of :: proc(st: posix.stat_t) -> File_Info {
 
 @(private)
 inspect_name :: proc(dir: posix.FD, name: string) -> (File_Info, Error) {
+	return inspect_cname(dir, strings.clone_to_cstring(name))
+}
+
+@(private)
+inspect_cname :: proc(dir: posix.FD, name: cstring) -> (File_Info, Error) {
 	st: posix.stat_t
-	if posix.fstatat(dir, strings.clone_to_cstring(name), &st, {.SYMLINK_NOFOLLOW}) != .OK {
+	if posix.fstatat(dir, name, &st, {.SYMLINK_NOFOLLOW}) != .OK {
 		if posix.errno() == .ENOENT {
 			return {}, .None
 		}
@@ -586,88 +587,13 @@ read_header :: proc(dir: posix.FD, name: string, buffer: []u8, probe: ^Probe) ->
 	return int(got), .None
 }
 
-// Both descriptors are released once, and the first failure is the result.
 @(private)
-copy_file :: proc(source_dir: posix.FD, source: string, target_dir: posix.FD, target: string, budget: ^i64, probe: ^Probe) -> Error {
-	buffer := make([]u8, 65536)
-	if len(buffer) != 65536 {
-		return .Io
-	}
-	input := posix.openat(source_dir, strings.clone_to_cstring(source), {.NOFOLLOW, .CLOEXEC, .NONBLOCK})
-	if input < 0 {
-		return .Foreign_Database
-	}
-	output := posix.openat(target_dir, strings.clone_to_cstring(target), {.WRONLY, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC}, permissions(0o600))
-	if output < 0 {
-		_ = release(input, probe, .Copy_Source)
-		return .Io
-	}
-	result := copy_bytes(input, output, buffer, budget)
-	if !release(output, probe, .Copy_Target) && result == .None {
-		result = .Io
-	}
-	if !release(input, probe, .Copy_Source) && result == .None {
-		result = .Io
-	}
-	return result
-}
-
-@(private)
-copy_bytes :: proc(input, output: posix.FD, buffer: []u8, budget: ^i64) -> Error {
-	for {
-		n := int(posix.read(input, raw_data(buffer), c.size_t(len(buffer))))
-		if n < 0 {
-			return .Io
-		}
-		if n == 0 {
-			return .None
-		}
-		budget^ -= i64(n)
-		if budget^ < 0 {
-			return .Foreign_Database
-		}
-		done := 0
-		for done < n {
-			remaining: int = n - done
-			written := int(posix.write(output, raw_data(buffer[done:]), c.size_t(remaining)))
-			if written <= 0 {
-				return .Io
-			}
-			done += written
+probe_step :: proc(probe: ^Probe, at: Probe_Step, stage: string) {
+	when CACHE_FAULTS {
+		if probe != nil && probe.on_probe_step != nil {
+			probe.on_probe_step(probe.probe_step_data, at, stage)
 		}
 	}
-}
-
-// Inspect a WAL database on an owned copy so the live files stay untouched.
-@(private)
-probe_copy :: proc(dir: posix.FD, full, leaf: string, has_wal: bool, probe: ^Probe) -> (err: Error) {
-	stage := random_name(".probe-")
-	if posix.mkdirat(dir, strings.clone_to_cstring(stage), permissions(0o700)) != .OK {
-		return .Io
-	}
-	defer remove_name(dir, stage, AT_REMOVEDIR)
-	target := posix.openat(dir, strings.clone_to_cstring(stage), {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
-	if target < 0 {
-		return .Io
-	}
-	defer posix.close(target)
-	defer for suffix in ([]string{"", "-wal", "-shm", "-journal"}) {
-		remove_name(target, strings.concatenate({leaf, suffix}))
-	}
-	budget := i64(COPY_LIMIT)
-	copy_file(dir, leaf, target, leaf, &budget, probe) or_return
-	if has_wal {
-		wal := strings.concatenate({leaf, "-wal"})
-		copy_file(dir, wal, target, wal, &budget, probe) or_return
-	}
-	copied := inspect_name(target, leaf) or_return
-	probe_root := strings.concatenate({full, "/", stage})
-	path_bound(target, probe_root, leaf, copied.identity) or_return
-	db := open_db(strings.concatenate({probe_root, "/", leaf}), OPEN_READWRITE | OPEN_NOFOLLOW) or_return
-	defer close_db(db)
-	path_bound(target, probe_root, leaf, copied.identity) or_return
-	_ = inspect_layout(db) or_return
-	return .None
 }
 
 @(private)
@@ -721,8 +647,13 @@ admit_existing :: proc(dir: posix.FD, full, leaf: string, main: File_Info, probe
 		return {}, .Foreign_Database
 	}
 	path_bound(dir, full, leaf, main.identity) or_return
-	if (header[18] == 2 && header[19] == 2) || (wal.exists && wal.size > 0) {
+	wal_header := header[18] == 2 && header[19] == 2
+	nonempty := wal.exists && wal.size > 0
+	if wal_header || nonempty {
 		probe_copy(dir, full, leaf, wal.exists, probe) or_return
+		if nonempty && !wal_header {
+			return {}, .Foreign_Database
+		}
 	} else {
 		db := open_db(strings.concatenate({full, "/", leaf}), OPEN_READONLY | OPEN_NOFOLLOW) or_return
 		defer close_db(db)

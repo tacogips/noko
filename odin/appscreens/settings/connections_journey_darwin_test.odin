@@ -25,9 +25,12 @@ import sc "../../serviceclient"
 import wa "../../webauth"
 import wd "../../webdevice"
 import devices "../../webdevice/local"
+import screenfence "../fence"
 import screenprofiles "../profiles"
 import "../../../tests/native_completion/testbirth"
 import auth "../../../tests/web_auth_accounts/authenticator"
+import ui "../../../vendor/emaki/odin/gekko/ui"
+import window "../../../vendor/emaki/odin/gekko/window"
 
 @(private)
 TEST_REF_A :: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -361,9 +364,439 @@ connection_test_retire_passkey :: proc(t: ^testing.T, rig: ^Connection_Test_Rig,
 		connection_test_unchanged_index(t, profile, prior)
 }
 
+@(private = "file")
+pending_view :: proc(r: ^Connection_Test_Rig) -> appshell.View {
+	return {shell = r.sh, area = {200, 0, 1180, 840}, theme = &r.sh.theme,
+		selection = r.sh.selection, generation = r.sh.generation}
+}
+
+@(private = "file")
+pending_event :: proc(r: ^Connection_Test_Rig, e: appshell.Event) -> bool {
+	v := pending_view(r)
+	changed := SCREEN.event(r.sh.states[0], &v, e)
+	if changed {r.sh.dirty = true}
+	return changed
+}
+
+@(private = "file")
+pending_target :: proc(r: ^Connection_Test_Rig, kind: u8, key: u64 = 0) -> (target: appshell.Target, rect: ui.Rect, count: int) {
+	for command in ui.window_commands(&r.sh.scene) {
+		id := u64(command.id)
+		if command.kind != .Target || u8(id >> 56) != kind {continue}
+		found := id & appshell.MAX_TARGET_KEY
+		if key != 0 && found != key {continue}
+		target, rect = {kind, found}, command.rect
+		count += 1
+	}
+	return
+}
+
+@(private = "file")
+pending_press :: proc(t: ^testing.T, r: ^Connection_Test_Rig, kind: u8, key: u64 = 0) -> bool {
+	_, rect, count := pending_target(r, kind, key)
+	if !testing.expect_value(t, count, 1) {return false}
+	connection_test_press(r, f64(rect.left + rect.width/2), f64(rect.top + rect.height/2))
+	return true
+}
+
+@(private = "file")
+pending_round_trip :: proc(t: ^testing.T, r: ^Connection_Test_Rig) -> bool {
+	queued, issued := r.hub.queued, r.hub.next_ticket
+	if !pending_press(t, r, CONNECTIONS_OPEN) ||
+	   !testing.expect(t, connection_test_state(r).connections.opened, "Connections opens on the eligible frame") {return false}
+	connection_test_capture(t, r)
+	if !pending_press(t, r, CONNECTIONS_BACK) {return false}
+	connection_test_capture(t, r)
+	return testing.expect(t, !connection_test_state(r).connections.opened && r.hub.queued == queued &&
+		r.hub.next_ticket == issued, "opening and going Back posts nothing")
+}
+
+@(private = "file")
+pending_refused :: proc(t: ^testing.T, r: ^Connection_Test_Rig, target: appshell.Target, blocker: string) -> bool {
+	s := connection_test_state(r)
+	c := (^Connections)(appmodel.hub_env(r.hub).connections)
+	profile, action, issued := s.connections.profile, s.connections.action_ticket, r.hub.next_ticket
+	counter, queued := c.counter, r.hub.queued
+	desk := (^Connection_Test_Desk)(r.sh.desk.user)
+	starts := desk.starts
+	_, _, count := pending_target(r, CONNECTIONS_OPEN)
+	absent := testing.expect(t, count == 0, blocker)
+	v := pending_view(r)
+	presented := testing.expect(t, appshell.view_presented(&v), "test the retained click on a presented frame")
+	connection_test_press(r, 1280, 29)
+	rejected := testing.expect(t, !pending_event(r, {kind = .Click, target = target}), blocker)
+	quiet := testing.expect(t, !s.connections.opened && s.connections.profile == profile &&
+		s.connections.action_ticket == action && !s.connections.editing &&
+		r.hub.next_ticket == issued && r.hub.queued == queued && c.counter == counter && desk.starts == starts,
+		"refusal changes no connection state and starts no action or passkey")
+	return absent && presented && rejected && quiet
+}
+
+@(private = "file")
+pending_color_shown :: proc(t: ^testing.T, r: ^Connection_Test_Rig, loc: ^lc.Locator, color: lc.Color, revision: u64) -> bool {
+	v := pending_view(r)
+	data, ready := data_of(&v)
+	stored, reason := lc.inspect(loc)
+	note := false
+	for label in r.sh.frame.labels[:r.sh.frame.label_count] {
+		if label.text == "Colors changed." {note = true}
+	}
+	return testing.expect(t, ready && data.profiles.color == color && data.profiles.settings_revision == revision &&
+		reason == .None && stored.color == color && stored.revision == revision && note,
+		"the frame and the same profile show exactly one persisted color change")
+}
+
+@(private = "file")
+pending_colors :: proc(t: ^testing.T, r: ^Connection_Test_Rig, loc: ^lc.Locator, revision: u64) -> bool {
+	s := connection_test_state(r)
+	old, _, count := pending_target(r, CONNECTIONS_OPEN)
+	if !testing.expect(t, count == 1 && old.key != 0) {return false}
+	connection_test_press(r, 1280, 29)
+	if !testing.expect(t, s.connections.opened) {return false}
+	connection_test_capture(t, r)
+	if !pending_press(t, r, CONNECTIONS_BACK) {return false}
+	connection_test_capture(t, r)
+	if !testing.expect(t, !s.connections.opened && r.hub.next_ticket == 0) {return false}
+
+	connection_test_press(r, 680, 86)
+	dark := s.write_ticket
+	if !testing.expect(t, dark != 0 && r.hub.queued == 1 && s.write_verb == VERB_COLOR) {return false}
+	connection_test_press(r, 1280, 29)
+	if !testing.expect(t, !s.connections.opened, "the dirty frame cannot open Connections") {return false}
+	connection_test_frame(t, r)
+	v := pending_view(r)
+	data, ready := data_of(&v)
+	if !testing.expect(t, ready && screenfence.key_make(data.stamp, 0) == old.key) {return false}
+	if !pending_refused(t, r, old, "the current frame must exclude Connections while Dark is queued") ||
+	   !testing.expect(t, s.write_ticket == dark && r.hub.queued == 1) {return false}
+	if !testing.expect_value(t, connection_test_dispatch(t, r), Code.Done) {return false}
+	_ = appshell.shell_turn({phase = .Live}, r.sh)
+	connection_test_capture(t, r)
+	connection_test_press(r, 576, 86)
+	if !testing.expect(t, s.write_ticket == dark && s.write_answered && appshell.view_acted(&v) < dark &&
+		string(s.note[:s.note_n]) == "Colors changed." && r.hub.queued == 0) ||
+	   !pending_refused(t, r, old, "the outcome alone cannot release entry before readback") {return false}
+	connection_test_frame(t, r)
+	if !testing.expect(t, s.write_ticket == 0 && !s.write_answered) ||
+	   !pending_color_shown(t, r, loc, .Dark, revision + 1) {return false}
+	fresh, _, open_count := pending_target(r, CONNECTIONS_OPEN)
+	if !testing.expect(t, open_count == 1 && fresh.key != old.key &&
+		!pending_event(r, {kind = .Click, target = old}), "the old profile key is stale on an eligible frame") ||
+	   !pending_round_trip(t, r) {return false}
+
+	connection_test_press(r, 576, 86)
+	light := s.write_ticket
+	connection_test_press(r, 576, 86)
+	if !testing.expect(t, light > dark && s.write_ticket == light && r.hub.queued == 1) ||
+	   !testing.expect_value(t, connection_test_dispatch(t, r), Code.Done) {return false}
+	// This turn delivers the covering Data before the Outcome.
+	connection_test_frame(t, r)
+	if !testing.expect(t, s.write_ticket == 0 && !s.write_answered && r.hub.queued == 0 && r.hub.outcome_count == 0) ||
+	   !pending_color_shown(t, r, loc, .Light, revision + 2) || !pending_round_trip(t, r) {return false}
+	connection_test_frame(t, r)
+	_, _, new_count := pending_target(r, KIND_NEW)
+	return testing.expect(t, new_count == 1 && r.hub.next_ticket == light) &&
+		pending_color_shown(t, r, loc, .Light, revision + 2)
+}
+
+// Controlled completions for commands whose services are absent in this rig.
+// The real Dark, Light and Create dispatches use connection_test_dispatch.
+@(private = "file")
+pending_finish :: proc(t: ^testing.T, r: ^Connection_Test_Rig, ticket: u64, code: Code) -> bool {
+	action, ok := appmodel.hub_begin_action(r.hub)
+	if !testing.expect(t, ok) {return false}
+	appmodel.hub_finish_action(r.hub, action, u8(code))
+	return testing.expect(t, action.ticket == ticket && ticket != 0)
+}
+
+@(private = "file")
+pending_publish_health :: proc(t: ^testing.T, r: ^Connection_Test_Rig, status: appmodel.Read_Status) -> bool {
+	snapshot, draft, ok := appmodel.snapshot_begin(r.hub)
+	if !testing.expect(t, ok) {return false}
+	problem: appmodel.Problem
+	if status == .Failed {appmodel.problem_set(&problem, "Settings read failed.")}
+	appmodel.read_complete(r.hub, 0, snapshot, draft, status, problem)
+	_ = appshell.shell_turn({phase = .Live}, r.sh)
+	connection_test_capture(t, r)
+	return true
+}
+
+@(private = "file")
+pending_full :: proc(t: ^testing.T, r: ^Connection_Test_Rig) -> bool {
+	for _ in 0 ..< appmodel.MAX_ACTIONS {
+		_, posted := appmodel.hub_post(r.hub, 0, 0, 0)
+		if !testing.expect(t, posted) {return false}
+	}
+	return true
+}
+
+@(private = "file")
+pending_drain :: proc(t: ^testing.T, r: ^Connection_Test_Rig) -> bool {
+	for _ in 0 ..< appmodel.MAX_ACTIONS {
+		action, ok := appmodel.hub_begin_action(r.hub)
+		if !testing.expect(t, ok) {return false}
+		appmodel.hub_finish_action(r.hub, action, u8(Code.Refused))
+	}
+	_ = appshell.shell_turn({phase = .Live}, r.sh)
+	connection_test_capture(t, r)
+	return testing.expect(t, r.hub.queued == 0 && r.hub.outcome_count == 0)
+}
+
+@(private = "file")
+pending_write_refusals :: proc(t: ^testing.T, r: ^Connection_Test_Rig) -> bool {
+	s := connection_test_state(r)
+	entry, _, _ := pending_target(r, CONNECTIONS_OPEN)
+	for code in ([?]Code{.Stale, .Failed, .Busy}) {
+		connection_test_press(r, 680, 86)
+		ticket := s.write_ticket
+		connection_test_frame(t, r) // Read while the action is still queued.
+		if !pending_finish(t, r, ticket, code) {return false}
+		_ = appshell.shell_turn({phase = .Live}, r.sh)
+		connection_test_capture(t, r)
+		v := pending_view(r)
+		if !testing.expect(t, s.write_ticket == ticket && s.write_answered && appshell.view_acted(&v) < ticket) ||
+		   !pending_refused(t, r, entry, "a refused write still needs its covering read") {return false}
+		if code == .Stale &&
+		   !testing.expect(t, string(s.note[:s.note_n]) == "The settings changed. Look again and repeat.") {return false}
+		if !pending_publish_health(t, r, .Failed if code == .Failed else .Unchanged) ||
+		   !testing.expect(t, s.write_ticket == 0 && !s.write_answered) || !pending_round_trip(t, r) {return false}
+		connection_test_frame(t, r)
+	}
+	if !pending_full(t, r) {return false}
+	connection_test_press(r, 680, 86)
+	connection_test_capture(t, r)
+	return testing.expect(t, s.write_ticket == 0 && r.hub.queued == appmodel.MAX_ACTIONS &&
+		string(s.note[:s.note_n]) == "Too many requests are waiting. Try again.") &&
+		pending_round_trip(t, r) && pending_drain(t, r)
+}
+
+@(private = "file")
+pending_worker_and_local :: proc(t: ^testing.T, r: ^Connection_Test_Rig) -> bool {
+	s := connection_test_state(r)
+	entry, _, _ := pending_target(r, CONNECTIONS_OPEN)
+	for code in ([?]Code{.Done, .Uncertain, .Failed}) {
+		worker, posted := appmodel.hub_post(r.hub, 0, VERB_WORKERS, 0)
+		if !testing.expect(t, posted) {return false}
+		s.workers_ticket = worker
+		r.sh.dirty = true
+		connection_test_capture(t, r)
+		if !pending_refused(t, r, entry, "an outstanding worker command blocks entry by itself") {return false}
+		if code == .Done {
+			connection_test_press(r, 680, 86)
+			if !testing.expect(t, s.write_ticket > worker && r.hub.queued == 2) {return false}
+		}
+		if !pending_finish(t, r, worker, code) {return false}
+		_ = appshell.shell_turn({phase = .Live}, r.sh)
+		connection_test_capture(t, r)
+		if code != .Failed {
+			if !pending_publish_health(t, r, .Failed) ||
+			   !testing.expect(t, s.workers_ticket == worker && s.workers_answered) ||
+			   !pending_refused(t, r, entry, "worker readback requires a healthy publication") {return false}
+			connection_test_frame(t, r)
+		}
+		if !testing.expect(t, s.workers_ticket == 0 && !s.workers_answered) {return false}
+		if code == .Done {
+			if !pending_refused(t, r, entry, "worker settlement leaves the independent write pending") ||
+			   !pending_finish(t, r, s.write_ticket, .Failed) {return false}
+			connection_test_frame(t, r)
+		}
+		if !pending_round_trip(t, r) {return false}
+	}
+
+	if !pending_snapshot(t, r, proc(data: ^Data) {
+		data.workers.fault, data.workers.profile[0], data.workers.profile_n = .None, 'x', 1
+		data.workers.view = {phase = .Running, enabled = true, count = 1, live = 1}
+		data.local.enabled, data.local.available = true, true
+		data.local.observed[0].outcome.state, data.local.observed[0].busy = .Committed, true
+		data.local.observed[1].outcome.state = .Failed
+	}) || !pending_round_trip(t, r) {return false}
+	for verb in ([?]u8{LOCAL_START, LOCAL_STOP, LOCAL_OPEN}) {
+		ticket, posted := appmodel.hub_post(r.hub, 0, verb, 0)
+		if !testing.expect(t, posted) {return false}
+		s.local_ticket, s.local_verb = ticket, verb
+		r.sh.dirty = true
+		connection_test_capture(t, r)
+		_ = pending_event(r, {kind = .Outcome, outcome = {ticket = ticket, section = 1, code = u8(Code.Failed)}})
+		_ = pending_event(r, {kind = .Outcome, outcome = {ticket = ticket + 1, code = u8(Code.Failed)}})
+		connection_test_capture(t, r)
+		if !testing.expect(t, s.local_ticket == ticket) ||
+		   !pending_refused(t, r, entry, "foreign outcomes cannot release Local Work") ||
+		   !pending_finish(t, r, ticket, .Failed) {return false}
+		_ = appshell.shell_turn({phase = .Live}, r.sh)
+		connection_test_capture(t, r)
+		if !testing.expect(t, s.local_ticket == 0) || !pending_round_trip(t, r) {return false}
+	}
+	return true
+}
+
+@(private = "file")
+pending_create_and_remove :: proc(t: ^testing.T, r: ^Connection_Test_Rig) -> bool {
+	s := connection_test_state(r)
+	entry, _, _ := pending_target(r, CONNECTIONS_OPEN)
+	if !pending_press(t, r, KIND_NEW) {return false}
+	connection_test_capture(t, r)
+	if !testing.expect(t, s.creation.editor != 0 && s.confirm.phase == .Idle) ||
+	   !pending_refused(t, r, entry, "the New editor owns entry even with idle confirmation") ||
+	   !pending_press(t, r, KIND_CANCEL_DRAFT) {return false}
+	connection_test_capture(t, r)
+	if !pending_round_trip(t, r) || !pending_press(t, r, KIND_NEW) {return false}
+	connection_test_capture(t, r)
+	if !pending_press(t, r, KIND_BYTE, screenfence.key_make(s.creation.editor, 22)) {return false} // "w"
+	connection_test_capture(t, r)
+	if !pending_press(t, r, KIND_REVIEW) ||
+	   !testing.expect(t, s.confirm.phase == .Armed && !pending_event(r, {kind = .Click, target = entry})) {return false}
+	connection_test_capture(t, r)
+	if !testing.expect(t, s.confirm.phase == .Ready) ||
+	   !pending_refused(t, r, entry, "a presented creation confirmation blocks entry") ||
+	   !pending_press(t, r, KIND_YES_CREATE) {return false}
+	connection_test_capture(t, r)
+	create := s.creation.ticket
+	if !testing.expect(t, s.confirm.phase == .Sent && create != 0 && r.hub.queued == 1) ||
+	   !pending_refused(t, r, entry, "a sent creation blocks entry") ||
+	   !testing.expect_value(t, connection_test_dispatch(t, r), Code.Done) {return false}
+	_ = appshell.shell_turn({phase = .Live}, r.sh)
+	connection_test_capture(t, r)
+	if !testing.expect(t, s.confirm.phase == .Idle && s.creation.ticket == create && s.creation.answered) ||
+	   !pending_refused(t, r, entry, "answered creation still needs matching readback") {return false}
+	if !pending_publish_health(t, r, .Unchanged) ||
+	   !testing.expect(t, s.creation.ticket == create && s.creation.answered) ||
+	   !pending_refused(t, r, entry, "a covering publication without the creation marker cannot release entry") {return false}
+	connection_test_frame(t, r)
+	v := pending_view(r)
+	data, ready := data_of(&v)
+	if !testing.expect(t, ready && data.creation.ticket == create && data.creation.match &&
+		s.creation.ticket == 0 && data.profiles.count == 2 && s.confirm.phase == .Idle) {return false}
+	other := 1 - data.profiles.active
+	if !pending_round_trip(t, r) {return false}
+	entry, _, _ = pending_target(r, CONNECTIONS_OPEN)
+	if !pending_press(t, r, KIND_ROW, screenfence.key_make(entry.key >> screenfence.INDEX_BITS, other)) {return false}
+	connection_test_capture(t, r)
+	if !pending_press(t, r, KIND_USE) {return false}
+	connection_test_capture(t, r)
+	use := s.write_ticket
+	if !testing.expect(t, use != 0 && s.write_verb == VERB_USE) ||
+	   !pending_refused(t, r, entry, "Use owns the write ticket") ||
+	   !pending_finish(t, r, use, .Failed) {return false}
+	connection_test_frame(t, r)
+	_, _, use_count := pending_target(r, KIND_USE)
+	if !testing.expect(t, use_count == 1 && s.write_ticket == 0) || !pending_round_trip(t, r) {return false}
+
+	for cancel in ([?]appshell.Event{{kind = .Key, key = window.KEY_ESCAPE}, {kind = .Hidden}}) {
+		if !pending_press(t, r, KIND_REMOVE) ||
+		   !testing.expect(t, s.confirm.phase == .Armed && !pending_event(r, {kind = .Click, target = entry})) {return false}
+		connection_test_capture(t, r)
+		if !testing.expect(t, s.confirm.phase == .Ready) ||
+		   !pending_refused(t, r, entry, "Remove blocks entry without a write ticket") ||
+		   !testing.expect(t, pending_event(r, cancel)) {return false}
+		connection_test_capture(t, r)
+		if !pending_round_trip(t, r) {return false}
+	}
+	if !pending_press(t, r, KIND_REMOVE) {return false}
+	connection_test_capture(t, r)
+	if !pending_press(t, r, KIND_YES) {return false}
+	remove := s.confirm.ticket
+	_ = pending_event(r, {kind = .Hidden})
+	connection_test_capture(t, r)
+	if !testing.expect(t, s.confirm.phase == .Sent && remove != 0) ||
+	   !pending_refused(t, r, entry, "hiding cannot release a sent Remove") ||
+	   !pending_finish(t, r, remove, .Failed) {return false}
+	_ = appshell.shell_turn({phase = .Live}, r.sh)
+	connection_test_capture(t, r)
+	if !testing.expect(t, s.confirm.phase == .Idle) || !pending_round_trip(t, r) {return false}
+
+	if !pending_press(t, r, KIND_REMOVE) {return false}
+	connection_test_capture(t, r)
+	if !pending_full(t, r) || !pending_press(t, r, KIND_YES) {return false}
+	connection_test_capture(t, r)
+	return testing.expect(t, s.confirm.phase == .Idle && r.hub.queued == appmodel.MAX_ACTIONS) &&
+		pending_round_trip(t, r) && pending_drain(t, r)
+}
+
+@(private = "file")
+pending_snapshot :: proc(t: ^testing.T, r: ^Connection_Test_Rig, edit: proc(data: ^Data)) -> bool {
+	v := pending_view(r)
+	current, ready := data_of(&v)
+	if !testing.expect(t, ready) {return false}
+	snapshot, draft, opened := appmodel.snapshot_begin(r.hub)
+	if !testing.expect(t, opened) {return false}
+	data, made := appmodel.draft_new(&draft, Data)
+	if !testing.expect(t, made) {
+		appmodel.read_complete(r.hub, 0, snapshot, draft, .Failed, {})
+		return false
+	}
+	data^ = current^
+	edit(data)
+	appmodel.read_complete(r.hub, 0, snapshot, draft, .Published, {})
+	_ = appshell.shell_turn({phase = .Live}, r.sh)
+	connection_test_capture(t, r)
+	return true
+}
+
+@(private = "file")
+pending_entry_guards :: proc(t: ^testing.T, r: ^Connection_Test_Rig) -> bool {
+	entry, _, _ := pending_target(r, CONNECTIONS_OPEN)
+	r.sh.shown_pending = true
+	unshown := !pending_event(r, {kind = .Click, target = entry})
+	r.sh.shown_pending = false
+	v := pending_view(r)
+	v.selection.selection_generation += 1
+	old_selection := SCREEN.event(r.sh.states[0], &v, {kind = .Click, target = entry})
+	if !testing.expect(t, unshown && !old_selection && !pending_event(r, {kind = .Click, target = {CONNECTIONS_OPEN, 0}}),
+		"an unshown frame, old selection and invalid key cannot enter") {return false}
+	connections := r.reader.connections
+	r.reader.connections = nil
+	connection_test_frame(t, r)
+	refused := pending_refused(t, r, entry, "a snapshot without Connections service cannot enter")
+	r.reader.connections = connections
+	connection_test_frame(t, r)
+	if !refused || !pending_round_trip(t, r) {return false}
+	if !pending_snapshot(t, r, proc(data: ^Data) {data.connections.available = false}) ||
+	   !pending_refused(t, r, entry, "an unavailable active profile cannot enter") {return false}
+	return pending_snapshot(t, r, proc(data: ^Data) {data.stamp, data.connections.available = 0, true}) &&
+		pending_refused(t, r, {CONNECTIONS_OPEN, 0}, "a zero profile stamp cannot expose or accept a zero-key target")
+}
+
+@(private = "file")
+connection_test_pending_actions :: proc(t: ^testing.T) -> bool {
+	home, made := connection_test_home(t)
+	if !testing.expect(t, made, "use a private coordinator TMPDIR") {return false}
+	observed: screenprofiles.Observed
+	if !testing.expect_value(t, screenprofiles.bootstrap(home, &observed), lc.Reason.None) {return false}
+	screenprofiles.observe(home, &observed)
+	if !testing.expect(t, observed.state == .Ready) {return false}
+	root_buf: [approot.MAX_PATH]u8
+	root, rooted := screenprofiles.root(home, root_buf[:])
+	if !testing.expect(t, rooted) {return false}
+	loc, located := lc.catalog_locator(root, screenprofiles.active_name(&observed))
+	if !testing.expect(t, located == .None && loc.valid, "the observed active profile has a valid locator") {return false}
+	before, inspected := lc.inspect(&loc)
+	if !testing.expect(t, inspected == .None && (before.color == .System || before.color == .Unset)) {return false}
+	c := connections_open(home, context.allocator)
+	if !testing.expect(t, c != nil) {return false}
+	rig: Connection_Test_Rig
+	fake: Connection_Test_Desk
+	if !testing.expect(t, connection_test_rig(&rig, c, &fake)) {connections_close(c); return false}
+	defer {
+		connections_close(c)
+		connection_test_close_rig(&rig)
+	}
+
+	connection_test_capture(t, &rig)
+	if !pending_refused(t, &rig, {CONNECTIONS_OPEN, screenfence.key_make(1, 0)}, "missing Settings data cannot enter") {return false}
+	connection_test_frame(t, &rig)
+	v := pending_view(&rig)
+	data, ready := data_of(&v)
+	if !testing.expect(t, ready && data.profiles.state == .Ready && data.profiles.has_settings &&
+		(data.profiles.color == .System || data.profiles.color == .Unset) && data.connections.available &&
+		data.connections.profile.name == observed.catalog.active, "the mounted profile starts in logical System") {return false}
+	return pending_colors(t, &rig, &loc, before.revision) && pending_write_refusals(t, &rig) &&
+		pending_create_and_remove(t, &rig) && pending_worker_and_local(t, &rig) && pending_entry_guards(t, &rig)
+}
+
 when CONNECTION_TEST_NOKO != "" {
 	@(test)
 	native_connections_mounted_journey :: proc(t: ^testing.T) {
+		if !connection_test_pending_actions(t) {return}
 		home, made := connection_test_home(t)
 		if !testing.expect(t, made, "use a private coordinator TMPDIR") {return}
 		profile, configured := connection_test_profile(t, home)

@@ -306,13 +306,19 @@ no_probe_left :: proc(root: string) -> bool {
 }
 
 // A database whose committed row is only in its log, with no connection open.
-wal_fixture :: proc(root, name: string) -> (store: cache.Store, ok: bool) {
-	store = subdir(root, name)
+wal_fixture :: proc(root, name: string, clean := false, valid_log: ^string = nil) -> (store: cache.Store, ok: bool) {
+	store = {root = join(root, name)}
+	if posix.mkdir(cpath(store.root), transmute(posix.mode_t)u16(0o700)) != .OK {
+		return
+	}
 	_, seeded := store_rows(store, "c", "s", {entry("a")})
+	if seeded != .None {
+		return
+	}
 	leaf := join(store.root, "c.cache.sqlite")
 	wal := strings.concatenate({leaf, "-wal"}, context.temp_allocator)
 	db := raw_open(store, "c")
-	if seeded != .None || db == nil {
+	if db == nil {
 		return
 	}
 	check(raw(db, "PRAGMA journal_mode=WAL") == "wal", "WAL mode")
@@ -320,7 +326,19 @@ wal_fixture :: proc(root, name: string) -> (store: cache.Store, ok: bool) {
 	main := bytes_of(leaf)
 	_ = raw(db, `UPDATE cache_entries SET payload_json='{"value":7}' WHERE key='a'`)
 	frames := bytes_of(wal)
+	when cache.CACHE_FAULTS {
+		if valid_log != nil {
+			valid_log^ = frames
+			_ = raw(db, "CREATE TABLE foreign_layout (value INTEGER)")
+			check(raw(db, "SELECT name FROM sqlite_master WHERE name='foreign_layout'") == "foreign_layout", "invalid WAL layout")
+			frames = bytes_of(wal)
+		}
+	}
 	raw_close(db)
+	if clean {
+		ok = observed(wal, false).presence == .Absent
+		return
+	}
 	// Closing moved the frames into the database, so both are put back.
 	ok = len(main) > 0 && len(frames) > 0 && plant(leaf, main, 0o600) && plant(wal, frames, 0o600)
 	return
@@ -355,6 +373,453 @@ inspection_closes :: proc(root: string) {
 	check(err == .None && len(result.results) == 1 && result.results[0].entry.payload == `{"value":7}`, "the committed log row")
 	check(probe.releases[.Header] == 1 && probe.releases[.Copy_Source] == 2 && probe.releases[.Copy_Target] == 2, "database and log were copied")
 	check(no_probe_left(store.root), "probe copy left behind")
+	when cache.CACHE_FAULTS {
+		probe_ownership_refusals(root)
+		probe_wal_variants(root)
+	}
+}
+
+when cache.CACHE_FAULTS {
+	Probe_Test_Leaf :: enum { Main, Wal, Shm, Journal, Extra }
+	PROBE_TEST_NAMES := [Probe_Test_Leaf]string {
+		.Main = "c.cache.sqlite",
+		.Wal = "c.cache.sqlite-wal",
+		.Shm = "c.cache.sqlite-shm",
+		.Journal = "c.cache.sqlite-journal",
+		.Extra = "extra",
+	}
+
+	Probe_Tamper :: enum { Plant, Plant_Wal_And_Sides, Replace_File, Replace_Stage, Late_Sidecar }
+
+	Probe_Trial :: struct {
+		name: string,
+		at: cache.Probe_Step,
+		action: Probe_Tamper,
+		leaf: Probe_Test_Leaf,
+		source_closes, target_closes: int,
+		clean, maintenance, invalid_layout: bool,
+		fail_close: cache.Close_Site,
+	}
+
+	Probe_Stage_Files :: [Probe_Test_Leaf]File_State
+
+	Probe_Tampering :: struct {
+		trial: Probe_Trial,
+		root: string,
+		stage, held, moved_file: string, // lifetime: temporary memory of the case
+		replacement, displaced: File_State,
+		rivals: [Probe_Test_Leaf]File_State,
+		live: [4]File_State,
+		empty_stage, populated_stage, handoff_main: File_State,
+		populated_files: Probe_Stage_Files,
+		pins, handoffs: int,
+		ran: int,
+		done: bool,
+	}
+
+	stage_children :: proc(path: string, count: int) -> (files: Probe_Stage_Files, ok: bool) {
+		listing, err := os.read_all_directory_by_path(path, context.temp_allocator)
+		present := 0
+		for name, leaf in PROBE_TEST_NAMES {
+			files[leaf] = observed(join(path, name), true)
+			if files[leaf].presence == .Present {
+				present += 1
+			}
+		}
+		// Every listed entry must be accounted for by a present named child.
+		return files, err == nil && len(listing) == count && present == count
+	}
+
+	empty_probe_stage :: proc(path: string, dir: File_State) -> bool {
+		_, empty := stage_children(path, 0)
+		return empty && dir.presence == .Present && dir.shape[2] == 0o040700 && dir.shape[3] == 2
+	}
+
+	private_test_file :: proc(file: File_State) -> bool {
+		return file.presence == .Present && file.shape[2] == 0o100600 && file.shape[3] == 1
+	}
+
+	same_stage :: proc(dir, baseline: File_State, links: u64) -> bool {
+		return dir.presence == .Present && baseline.presence == .Present &&
+		       dir.shape[0] == baseline.shape[0] && dir.shape[1] == baseline.shape[1] &&
+		       dir.shape[2] == baseline.shape[2] && dir.shape[3] == links
+	}
+
+	observe_stage_handoff :: proc(tamper: ^Probe_Tampering, path: string) -> bool {
+		tamper.handoffs += 1
+		if tamper.handoffs != 1 || tamper.pins != 1 || path != tamper.stage {
+			return false
+		}
+		dir := observed(path, false)
+		files, listed := stage_children(path, 3)
+		// The Darwin fixture has two directory links plus one per child.
+		if !listed || !same_stage(dir, tamper.empty_stage, 5) ||
+		   !private_test_file(files[.Main]) || !private_test_file(files[.Wal]) ||
+		   !private_test_file(files[.Shm]) || files[.Main].data != tamper.live[0].data ||
+		   files[.Wal].data != tamper.live[1].data || files[.Shm].data != "" {
+			return false
+		}
+		tamper.handoff_main = files[.Main]
+		tamper.populated_stage, tamper.populated_files = dir, files
+		return true
+	}
+
+	replace_probe_stage :: proc(tamper: ^Probe_Tampering) -> bool {
+		if tamper.trial.at == .Before_Cleanup {
+			dir := observed(tamper.stage, false)
+			files, listed := stage_children(tamper.stage, 1)
+			if !listed || !same_stage(dir, tamper.empty_stage, 3) ||
+			   tamper.handoffs != 1 || tamper.handoff_main.presence != .Present ||
+			   !private_test_file(files[.Main]) || files[.Main].shape != tamper.handoff_main.shape {
+				return false
+			}
+			tamper.populated_stage, tamper.populated_files = dir, files
+		}
+		tamper.held = join(tamper.root, "displaced-stage")
+		if observed(tamper.held, false).presence != .Absent || !moved(tamper.stage, tamper.held) {
+			return false
+		}
+		count := 3 if tamper.trial.at == .Before_Handoff else 1
+		moved_files, listed := stage_children(tamper.held, count)
+		if !listed || moved_files != tamper.populated_files ||
+		   observed(tamper.held, false) != tamper.populated_stage ||
+		   observed(tamper.stage, false).presence != .Absent ||
+		   posix.mkdir(cpath(tamper.stage), transmute(posix.mode_t)u16(0o700)) != .OK {
+			return false
+		}
+		replacement := observed(tamper.stage, false)
+		tamper.replacement = replacement
+		return empty_probe_stage(tamper.stage, replacement) &&
+		       replacement.shape[0] == tamper.empty_stage.shape[0] &&
+		       replacement.shape[1] != tamper.empty_stage.shape[1]
+	}
+
+	plant_probe_rival :: proc(tamper: ^Probe_Tampering, leaf: Probe_Test_Leaf) -> bool {
+		path := join(tamper.stage, PROBE_TEST_NAMES[leaf])
+		fd := posix.open(cpath(path), {.WRONLY, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC}, transmute(posix.mode_t)u16(0o600))
+		if fd < 0 {
+			return false
+		}
+		rival: string = RIVAL
+		written := int(posix.write(fd, raw_data(rival), uint(len(rival)))) == len(rival)
+		closed := posix.close(fd) == .OK
+		state := observed(path, true)
+		tamper.rivals[leaf] = state
+		return written && closed && state.presence == .Present && state.data == RIVAL &&
+		       state.shape[2] == 0o100600 && state.shape[3] == 1
+	}
+
+	tamper_probe :: proc(data: rawptr, at: cache.Probe_Step, stage: string) {
+		tamper := (^Probe_Tampering)(data)
+		handoff_ok := true
+		if tamper.trial.action == .Replace_Stage {
+			#partial switch at {
+			case .After_Pin:
+				tamper.pins += 1
+				if tamper.pins == 1 {
+					path := join(tamper.root, stage)
+					dir := observed(path, false)
+					if empty_probe_stage(path, dir) {
+						tamper.stage, tamper.empty_stage = path, dir
+					}
+				}
+			case .Before_Handoff:
+				handoff_ok = observe_stage_handoff(tamper, join(tamper.root, stage))
+			}
+		}
+		if at != tamper.trial.at {
+			return
+		}
+		tamper.ran += 1
+		if tamper.ran != 1 || !handoff_ok {
+			return
+		}
+		stage_path := join(tamper.root, stage)
+		if tamper.trial.action == .Replace_Stage && tamper.stage != stage_path {
+			return
+		}
+		tamper.stage = stage_path
+		tamper.held = tamper.stage
+		leaf := tamper.trial.leaf
+		switch tamper.trial.action {
+		case .Plant:
+			tamper.done = plant_probe_rival(tamper, leaf)
+		case .Plant_Wal_And_Sides:
+			tamper.done = plant_probe_rival(tamper, .Wal) &&
+			              plant_probe_rival(tamper, .Shm) &&
+			              plant_probe_rival(tamper, .Journal)
+		case .Replace_File:
+			path := join(tamper.stage, PROBE_TEST_NAMES[leaf])
+			tamper.moved_file = join(tamper.stage, "displaced")
+			tamper.displaced = observed(path, true)
+			tamper.done = tamper.displaced.presence == .Present && moved(path, tamper.moved_file) &&
+			              plant_probe_rival(tamper, leaf) &&
+			              tamper.rivals[leaf].shape[1] != tamper.displaced.shape[1] &&
+			              tamper.rivals[leaf].shape[2] == tamper.displaced.shape[2]
+		case .Replace_Stage:
+			tamper.done = replace_probe_stage(tamper)
+		case .Late_Sidecar:
+			for side in ([]Probe_Test_Leaf{.Wal, .Shm}) {
+				if observed(join(tamper.stage, PROBE_TEST_NAMES[side]), false).presence == .Absent {
+					tamper.done = plant_probe_rival(tamper, side)
+					break
+				}
+			}
+		}
+	}
+
+	check_probe_releases :: proc(probe: ^cache.Probe, sources, targets: int, label: string) -> bool {
+		ok := probe.releases[.Header] == 1 && probe.releases[.Copy_Source] == sources && probe.releases[.Copy_Target] == targets
+		check(ok, fmt.tprintf("%s releases %v", label, probe.releases))
+		return ok
+	}
+
+	check_wal_readback :: proc(store: cache.Store, copies: int, label: string, payload := `{"value":7}`) {
+		probe: cache.Probe
+		observed_store := store
+		observed_store.probe = &probe
+		result, err := cache.get(observed_store, "c", "s", {"a"}, NOW, touch = false)
+		defer cache.destroy_result(&result)
+		check(err == .None && len(result.results) == 1 && result.results[0].entry.payload == payload,
+		      fmt.tprintf("%s readback: %v", label, err))
+		check_probe_releases(&probe, copies, copies, label)
+		check(no_probe_left(store.root), fmt.tprintf("%s left a probe", label))
+	}
+
+	restore_probe_trial :: proc(tamper: ^Probe_Tampering) -> bool {
+		if tamper.trial.action == .Replace_Stage {
+			held := observed(tamper.held, false)
+			replacement := observed(tamper.stage, false)
+			held_ok := empty_probe_stage(tamper.held, held) && held == tamper.empty_stage
+			replacement_ok := empty_probe_stage(tamper.stage, replacement) && replacement == tamper.replacement
+			check(held_ok, "empty held directory was preserved")
+			check(replacement_ok, "empty replacement directory was preserved")
+			if !held_ok || !replacement_ok {
+				return false
+			}
+			removed_replacement := posix.rmdir(cpath(tamper.stage)) == .OK
+			removed_held := posix.rmdir(cpath(tamper.held)) == .OK
+			check(removed_replacement, "remove empty replacement directory")
+			check(removed_held, "remove empty held directory")
+			replacement_absent := observed(tamper.stage, false).presence == .Absent
+			held_absent := observed(tamper.held, false).presence == .Absent
+			check(replacement_absent, "replacement directory was removed")
+			check(held_absent, "held directory was removed")
+			clean := no_probe_left(tamper.root)
+			check(clean, "probe fixture was restored")
+			return removed_replacement && removed_held && replacement_absent && held_absent && clean
+		}
+		for rival, leaf in tamper.rivals {
+			path := join(tamper.held, PROBE_TEST_NAMES[leaf])
+			now := observed(path, true)
+			if rival.presence == .Present {
+				check(now == rival, fmt.tprintf("%s changed at %s", PROBE_TEST_NAMES[leaf], tamper.trial.name))
+			} else {
+				check(now.presence == .Absent, fmt.tprintf("unexpected residue at %s", path))
+			}
+		}
+		if tamper.moved_file != "" {
+			check(observed(tamper.moved_file, true) == tamper.displaced, "displaced file was preserved")
+			check(posix.unlink(cpath(tamper.moved_file)) == .OK, "restore displaced file fixture")
+		}
+		for rival, leaf in tamper.rivals {
+			if rival.presence == .Present {
+				check(posix.unlink(cpath(join(tamper.held, PROBE_TEST_NAMES[leaf]))) == .OK, "restore rival file fixture")
+			}
+		}
+		check(posix.rmdir(cpath(tamper.held)) == .OK, "restore empty probe directory fixture")
+		check(observed(tamper.held, false).presence == .Absent, "probe fixture directory was removed")
+		check(no_probe_left(tamper.root), "probe fixture was restored")
+		return true
+	}
+
+	probe_ownership_refusals :: proc(root: string) {
+		for trial in ([]Probe_Trial{
+			{name = "probe-main-collision", at = .After_Pin, leaf = .Main, source_closes = 1},
+			{name = "probe-wal-collision", at = .After_Pin, action = .Plant_Wal_And_Sides, source_closes = 2, target_closes = 1},
+			{name = "probe-shm-collision", at = .After_Pin, leaf = .Shm, source_closes = 2, target_closes = 2},
+			{name = "probe-clean-shm-collision", at = .After_Pin, leaf = .Shm, source_closes = 1, target_closes = 1, clean = true},
+			{name = "probe-journal-handoff", at = .Before_Handoff, leaf = .Journal, source_closes = 2, target_closes = 2},
+			{name = "probe-shm-handoff", at = .Before_Handoff, action = .Replace_File, leaf = .Shm, source_closes = 2, target_closes = 2},
+			{name = "probe-main-handoff", at = .Before_Handoff, action = .Replace_File, leaf = .Main, source_closes = 2, target_closes = 2},
+			{name = "probe-wal-handoff", at = .Before_Handoff, action = .Replace_File, leaf = .Wal, source_closes = 2, target_closes = 2},
+			{name = "probe-stage-handoff", at = .Before_Handoff, action = .Replace_Stage, source_closes = 2, target_closes = 2},
+			{name = "probe-maintain-collision", at = .After_Pin, leaf = .Main, source_closes = 1, maintenance = true},
+			{name = "probe-main-cleanup", at = .Before_Cleanup, action = .Replace_File, leaf = .Main, source_closes = 2, target_closes = 2},
+			{name = "probe-late-sidecar", at = .Before_Cleanup, action = .Late_Sidecar, source_closes = 2, target_closes = 2},
+			{name = "probe-stage-cleanup", at = .Before_Cleanup, action = .Replace_Stage, source_closes = 2, target_closes = 2},
+			{name = "probe-close-precedence", at = .After_Pin, leaf = .Extra, source_closes = 1, target_closes = 1, fail_close = .Copy_Target},
+			{name = "probe-layout-precedence", at = .Before_Handoff, leaf = .Extra, source_closes = 2, target_closes = 2, invalid_layout = true},
+		}) {
+			valid_log: string
+			store, ready := wal_fixture(root, trial.name, clean = trial.clean, valid_log = &valid_log if trial.invalid_layout else nil)
+			check(ready, trial.name)
+			if !ready {
+				continue
+			}
+			before := cache_files(store.root)
+			if trial.invalid_layout {
+				// The ordinary post-open refusal also has to release everything.
+				probe: cache.Probe
+				observed_store := store
+				observed_store.probe = &probe
+				result, err := cache.get(observed_store, "c", "s", {"a"}, NOW, touch = false)
+				check(err == .Foreign_Database && result.arena == nil && result.results == nil, "invalid WAL layout refused")
+				cache.destroy_result(&result)
+				check_probe_releases(&probe, 2, 2, "invalid WAL layout")
+				check(cache_files(store.root) == before && no_probe_left(store.root), "ordinary invalid WAL cleanup")
+			}
+			tamper := Probe_Tampering{root = store.root, trial = trial, live = before}
+			// lifetime: the synchronous inspection borrows tamper until the public call returns.
+			probe := cache.Probe{on_probe_step = tamper_probe, probe_step_data = &tamper, fail_close = trial.fail_close}
+			faulty := store
+			faulty.probe = &probe
+			if trial.maintenance {
+				report, err := cache.maintain(faulty, {"c"}, NOW, 60_000_000_000)
+				check(err == .None && report.failed_cache_count == 1 && report.skipped_cache_count == 0 &&
+				      len(report.failed_cache_ids) == 1 && report.failed_cache_ids[0] == "c", "maintenance classifies private collision as failed")
+				cache.destroy_maintenance(&report)
+			} else {
+				result, err := cache.get(faulty, "c", "s", {"a"}, NOW, touch = false)
+				want := cache.Error.Foreign_Database if trial.invalid_layout else .Io
+				check(err == want && result.arena == nil && result.results == nil, fmt.tprintf("%s refused: %v", trial.name, err))
+				cache.destroy_result(&result)
+			}
+			check_probe_releases(&probe, trial.source_closes, trial.target_closes, trial.name)
+			check(cache_files(store.root) == before, fmt.tprintf("%s changed the live files", trial.name))
+			setup := tamper.ran == 1 && tamper.done
+			if trial.action == .Replace_Stage {
+				setup = setup && tamper.pins == 1 && tamper.handoffs == 1
+			}
+			check(setup, fmt.tprintf("%s hook setup", trial.name))
+			if !setup || !restore_probe_trial(&tamper) {
+				continue
+			}
+			if trial.invalid_layout {
+				check(plant(join(store.root, PROBE_TEST_NAMES[.Wal]), valid_log, 0o600), "restore valid WAL frames")
+			}
+			check_wal_readback(store, 1 if trial.clean else 2, trial.name)
+		}
+	}
+
+	Admission_Counts :: [cache.Admission_Step]int
+
+	count_admission_step :: proc(data: rawptr, at: cache.Admission_Step, _: string) {
+		counts := (^Admission_Counts)(data)
+		counts^[at] += 1
+	}
+
+	probe_wal_variants :: proc(root: string) {
+		for zero_log in ([]bool{false, true}) {
+			label := "probe-zero-wal" if zero_log else "probe-clean-wal"
+			store, ready := wal_fixture(root, label, clean = true)
+			check(ready, label)
+			if !ready {
+				continue
+			}
+			if zero_log {
+				check(plant(join(store.root, PROBE_TEST_NAMES[.Wal]), "", 0o600), "zero-length WAL fixture")
+			}
+			check_wal_readback(store, 2 if zero_log else 1, label)
+		}
+
+		wal_store, ready := wal_fixture(root, "probe-stale-wal-source")
+		check(ready, "stale WAL source")
+		if !ready {
+			return
+		}
+		store := cache.Store{root = join(root, "probe-delete-stale-wal")}
+		created := posix.mkdir(cpath(store.root), transmute(posix.mode_t)u16(0o700)) == .OK
+		check(created, "create DELETE fixture directory")
+		if !created {
+			return
+		}
+		_, seeded := store_rows(store, "c", "s", {entry("a", 9)})
+		check(seeded == .None, "seed DELETE database")
+		if seeded != .None {
+			return
+		}
+		before, donor := cache_files(store.root), cache_files(wal_store.root)
+		header := before[0].data
+		delete_ready := before[0].presence == .Present && len(header) >= 100 && header[18] == 1 && header[19] == 1 &&
+		                before[1].presence == .Absent && before[2].presence == .Absent && before[3].presence == .Absent
+		donor_ready := donor[1].presence == .Present && len(donor[1].data) > 0
+		check(delete_ready, "DELETE main has format bytes 1/1 and no sidecars")
+		check(donor_ready, "donor has a nonempty WAL")
+		if !delete_ready || !donor_ready {
+			return
+		}
+		wal_path := join(store.root, PROBE_TEST_NAMES[.Wal])
+		planted := plant(wal_path, donor[1].data, 0o600)
+		check(planted, "plant donor WAL beside DELETE database")
+		if !planted {
+			return
+		}
+		paired := cache_files(store.root)
+		wal := paired[1]
+		expected := before
+		expected[1] = wal
+		different_file := wal.shape[0] != donor[1].shape[0] || wal.shape[1] != donor[1].shape[1]
+		donor_unchanged := cache_files(wal_store.root) == donor
+		pair_ready := private_test_file(wal) && different_file && wal.data == donor[1].data && paired == expected && donor_unchanged
+		check(pair_ready, "only a distinct copy of the donor WAL was planted")
+		if !pair_ready {
+			return
+		}
+
+		for maintenance in ([]bool{false, true}) {
+			label := "ambiguous WAL maintain" if maintenance else "ambiguous WAL get"
+			probe: cache.Probe
+			steps: Admission_Counts
+			input := store
+			// lifetime: the public call synchronously borrows probe and steps.
+			input.probe, input.on_step, input.step_data = &probe, count_admission_step, &steps
+			refused: bool
+			if maintenance {
+				report, err := cache.maintain(input, {"c"}, NOW, 60_000_000_000)
+				refused = err == .None && report.status == "ok" && report.skipped_cache_count == 1 &&
+				          report.cache_count == 0 && report.failed_cache_count == 0 && len(report.failed_cache_ids) == 0 &&
+				          report.deferred_cache_count == 0 && report.entry_count == 0 && report.byte_count == 0 &&
+				          report.protected_byte_count == 0 && report.expired_entry_count == 0 && report.evicted_entry_count == 0
+				check(refused, "maintenance skips the ambiguous WAL without totals or failures")
+				cache.destroy_maintenance(&report)
+			} else {
+				result, err := cache.get(input, "c", "s", {"a"}, NOW, touch = false)
+				refused = err == .Foreign_Database && result.arena == nil && result.results == nil
+				check(refused, fmt.tprintf("ambiguous WAL get refused: %v", err))
+				cache.destroy_result(&result)
+			}
+			no_live_access := steps[.Inspected] == 0 && steps[.Writable_Open] == 0
+			check(no_live_access, fmt.tprintf("%s reached live admission", label))
+			released := check_probe_releases(&probe, 2, 2, label)
+			pair_unchanged := cache_files(store.root) == paired
+			donor_unchanged = cache_files(wal_store.root) == donor
+			clean := no_probe_left(store.root) && no_probe_left(wal_store.root)
+			check(pair_unchanged && donor_unchanged && clean, fmt.tprintf("%s changed files or left a probe", label))
+			if !refused || !no_live_access || !released || !pair_unchanged || !donor_unchanged || !clean {
+				return
+			}
+		}
+
+		pair_unchanged := cache_files(store.root) == paired
+		check(pair_unchanged, "the planted WAL still belongs to the fixture")
+		if !pair_unchanged {
+			return
+		}
+		removed := posix.unlink(cpath(wal_path)) == .OK
+		check(removed, "remove the fixture's unchanged WAL")
+		if !removed {
+			return
+		}
+		restored := observed(wal_path, false).presence == .Absent && cache_files(store.root) == before
+		donor_unchanged = cache_files(wal_store.root) == donor
+		check(restored && donor_unchanged, "both fixtures match their original snapshots")
+		if !restored || !donor_unchanged {
+			return
+		}
+		check_wal_readback(store, 0, "restored DELETE", payload = `{"value":9}`)
+		check_wal_readback(wal_store, 2, "independent committed donor")
+	}
 }
 
 // Unchanged rows cost no scratch, and a late failure releases nothing.

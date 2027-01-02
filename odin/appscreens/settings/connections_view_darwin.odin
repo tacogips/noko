@@ -88,8 +88,15 @@ connection_list_area :: proc(v: ^appshell.View) -> ui.Rect {
 }
 
 @(private)
+connection_open_allowed :: proc(s: ^Screen_State, data: ^Data) -> bool {
+	return data.connections.available && screenfence.key_make(data.stamp, 0) != 0 &&
+	       !create_blocks_profiles(s) && s.confirm.phase == .Idle &&
+	       s.write_ticket == 0 && s.workers_ticket == 0 && s.local_ticket == 0
+}
+
+@(private)
 connection_open_draw :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, data: ^Data) {
-	if data.connections.available && !create_blocks_profiles(s) {
+	if connection_open_allowed(s, data) {
 		connection_button(v, f, v.area.left + v.area.width - 154, v.area.top + 15, 130,
 			CONNECTIONS_OPEN, screenfence.key_make(data.stamp, 0), "Connections")
 	}
@@ -265,11 +272,12 @@ connections_post :: proc(s: ^Connections_Scene, v: ^appshell.View, data: ^Data, 
 }
 
 @(private)
-connections_event :: proc(s: ^Connections_Scene, v: ^appshell.View, event: appshell.Event) -> bool {
+connections_event :: proc(parent: ^Screen_State, v: ^appshell.View, event: appshell.Event) -> bool {
+	s := &parent.connections
 	data, ready := data_of(v)
 	if !s.opened {
 		if event.kind == .Click && event.target.kind == CONNECTIONS_OPEN &&
-		   ready && data.connections.available && appshell.view_presented(v) &&
+		   ready && connection_open_allowed(parent, data) && appshell.view_presented(v) &&
 		   event.target.key == screenfence.key_make(data.stamp, 0) {
 			s.opened = true
 			s.profile = data.connections.profile
