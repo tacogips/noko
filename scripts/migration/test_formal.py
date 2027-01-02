@@ -176,9 +176,15 @@ class EvidenceTests(unittest.TestCase):
 
     def test_recheck_preserves_parser_failure_and_binds_both_records(self):
         command = ["raven", "quint", "verify", "sample.qnt", "--invariants", "defined", "safe"]
-        inputs = dict(version=3, drivers=formal.drivers(), argv=command[1:], raven="pinned")
-        old = formal.transcripts.prior_inputs(inputs)
-        self.assertIsNotNone(old)
+        bridge = formal.transcripts
+        # This fixture exercises the bridge's reviewed pair. Live driver adoption
+        # is checked separately by the independent origin reader.
+        drivers = {**formal.drivers(), "formal.py": bridge.CURRENT_DRIVER}
+        inputs = dict(version=3, drivers=drivers, argv=command[1:], raven="pinned")
+        old_drivers = {name: value for name, value in drivers.items() if name != "formal_transcripts.py"}
+        old_drivers["formal.py"] = bridge.OLD_DRIVER
+        old = dict(inputs, drivers=old_drivers)
+        self.assertEqual(bridge.prior_inputs(inputs), old)
         key = evidence.key(old)
         attempt = self.root / (key[:12] + ".example")
         attempt.mkdir()
@@ -192,17 +198,24 @@ class EvidenceTests(unittest.TestCase):
         evidence.write(source, original)
 
         def review(record=history, current=inputs):
-            return formal.transcripts.review_combined(
+            return bridge.review_combined(
                 self.root, record, current, command,
                 lambda path: formal.verdict(path, "verify", ["defined", "safe"]))
 
-        self.assertEqual(review()["exit"], 0)
+        receipt = dict(verdict="verified from combined transcript", source=evidence.describe(source),
+                       inputs=inputs, key=evidence.key(inputs), streams=streams)
+        self.assertEqual(review(), dict(receipt, exit=0))
         self.assertEqual(evidence.read(source), original)
-        self.assertEqual(len(list(self.root.glob("review-*.json"))), 1)
+        receipt_path = self.root / ("review-" + evidence.key(receipt) + ".json")
+        self.assertEqual(list(self.root.glob("review-*.json")), [receipt_path])
+        self.assertEqual(evidence.read(receipt_path), receipt)
         self.assertIsNone(review(dict(history, exit=124)))
         self.assertIsNone(review(dict(history, state="running")))
         self.assertIsNone(review(dict(history, streams={})))
         self.assertIsNone(review(current=dict(inputs, raven="different")))
+        for driver in ("formal.py", "formal_transcripts.py"):
+            with self.subTest(unreviewed_driver=driver):
+                self.assertIsNone(review(current=dict(inputs, drivers={**drivers, driver: "0" * 64})))
         evidence.write(source, dict(original, processExit=1), replace=True)
         self.assertIsNone(review())
         evidence.write(source, original, replace=True)
@@ -324,7 +337,8 @@ class EvidenceTests(unittest.TestCase):
                 (root / "Local.lean").write_text(imported)
             with contextlib.chdir(root), patch.object(module, "ROOT", root), \
                     patch.dict(os.environ, RAVEN_TOOL_LEAN=str(lean)):
-                return module.fingerprint(["lean", "prove", "Proof.lean"], spec, 180, binary, "pin")[0]
+                operand = spec.relative_to(root)
+                return module.fingerprint(["lean", "prove", str(operand)], operand, 180, binary, "pin")[0]
 
         original = key(first, b"binary from A", receipt)
         self.assertEqual(original, key(second, b"binary from B", receipt), "equal sources must share keys")
@@ -387,13 +401,17 @@ class EvidenceTests(unittest.TestCase):
             log.write_text("proof passed\n")
             return 0
 
-        def invoke(root, *, home=None, cwd=None):
+        def invoke(root, *, home=None, cwd=None, relative=False, reuse_only=False):
+            spec = Path("proofs/Proof.lean")
+            if not relative:
+                spec = root / spec
+            options = ["--reuse-only"] if reuse_only else []
             with contextlib.chdir(cwd or root), patch.object(formal, "ROOT", root), \
                     patch.object(formal, "selected_raven", return_value=(root / "bin/raven", root)), \
                     patch.object(formal, "selected_revision", return_value="pin"), \
                     patch.object(formal, "run", run), \
                     patch.dict(os.environ, HOME=str(home or self.root), RAVEN_TOOL_LEAN=str(lean)):
-                self.assertEqual(formal.main(["raven", "lean", "prove", str(root / "proofs/Proof.lean")]), 0)
+                self.assertEqual(formal.main([*options, "raven", "lean", "prove", str(spec)]), 0)
 
         first, second = roots
         invoke(first)
@@ -401,10 +419,19 @@ class EvidenceTests(unittest.TestCase):
         index, = store.glob("*.json")
         row, attempt = evidence.origin(index, store)
         original = (attempt / "result.json").read_bytes()
-        invoke(second, home=self.root / "second-home")
+        invoke(second, home=self.root / "second-home", relative=True, reuse_only=True)
         self.assertEqual([cwd for _, cwd in calls], [first])
         self.assertEqual((attempt / "result.json").read_bytes(), original)
         self.assertEqual(row["argv"][-1], str(first / "proofs/Proof.lean"))
+
+        bootstrap = second / "bin/.raven-bootstrap.json"
+        matching_receipt = bootstrap.read_text()
+        bootstrap.write_text(json.dumps(dict(json.loads(matching_receipt), recipe="different recipe")))
+        with self.assertRaisesRegex(ValueError, "reuse only"):
+            invoke(second, relative=True, reuse_only=True)
+        bootstrap.write_text(matching_receipt)
+        self.assertEqual([cwd for _, cwd in calls], [first])
+
         (attempt / "output.log").write_text("damaged\n")
         invoke(second)
         self.assertEqual([cwd for _, cwd in calls], [first, second])
