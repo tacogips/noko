@@ -303,6 +303,9 @@ invoke :: proc(t: ^testing.T, scratch, app_root: string, args: []string, refusal
 	arena: mem.Dynamic_Arena
 	mem.dynamic_arena_init(&arena, context.allocator, context.allocator)
 	defer mem.dynamic_arena_destroy(&arena)
+	defer if refusal != nil {
+		refusal.inner = {}
+	}
 	allocator := mem.dynamic_arena_allocator(&arena)
 	if refusal != nil {
 		refusal.inner = allocator
@@ -401,6 +404,7 @@ a_lost_option_reaches_no_store :: proc(t: ^testing.T) {
 		for ordinal in 1 ..< 100 {
 			refusal := Refusal{procedure = item.procedure, ordinal = ordinal}
 			got := invoke(t, scratch, home, args, &refusal)
+			testing.expect(t, refusal.inner.data == nil && refusal.inner.procedure == nil)
 			if !refusal.fired {
 				testing.expect_value(t, got.status, 0)
 				testing.expect_value(t, got.output, expected.output)
@@ -514,6 +518,7 @@ an_incomplete_document_is_never_stored :: proc(t: ^testing.T) {
 			refusal := Refusal{ordinal = ordinal}
 			reconciles := 0
 			got := invoke(t, scratch, "", args, &refusal, reconciles = &reconciles)
+			testing.expect(t, refusal.inner.data == nil && refusal.inner.procedure == nil)
 			if !refusal.fired {
 				testing.expect_value(t, got.status, 0)
 				testing.expect_value(t, got.output, expected.output)
@@ -674,6 +679,7 @@ single_entry_verbs_allocate_no_argument_list :: proc(t: ^testing.T) {
 	verb :: proc(t: ^testing.T, scratch: string, args: []string) -> string {
 		refusal := Refusal{procedure = "dispatch", ordinal = EVERY}
 		got := invoke(t, scratch, "", args, &refusal)
+		testing.expect(t, refusal.inner.data == nil && refusal.inner.procedure == nil)
 		testing.expectf(t, got.status == 0 && refusal.seen == 0, "%v: status %d, %d allocations", args, got.status, refusal.seen)
 		return got.output
 	}
