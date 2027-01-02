@@ -63,6 +63,13 @@ Close_Site :: enum u8 {
 	Copy_Target,
 }
 
+// Synchronous inspection cut points, honored only with CACHE_FAULTS.
+Probe_Step :: enum u8 {
+	After_Pin,
+	Before_Handoff,
+	Before_Cleanup,
+}
+
 // Counts the allocations and SQL text conversions of one operation and refuses
 // the chosen one, counted from 1; 0 refuses none. refuse_in additionally refuses
 // the refuse_nth-th allocation made by that procedure and records its sizes, so
@@ -99,6 +106,10 @@ Probe :: struct {
 	// Admission releases by site, and the site whose releases report failure.
 	releases:          [Close_Site]int,
 	fail_close:        Close_Site,
+	// Borrowed until the operation returns. Stage is borrowed during the callback.
+	// Honored only in CACHE_FAULTS builds.
+	on_probe_step:    proc(data: rawptr, at: Probe_Step, stage: string),
+	probe_step_data:  rawptr,
 	// Maintenance lookups of ids with this prefix fail with an IO error, "" for
 	// none. Borrowed. lookups_failed counts them.
 	fail_lookup:       string,
