@@ -544,20 +544,41 @@ def ingest(suite):
         assert j.status("import_message", approval)["status"] == "rejected"
 
 
-    mail_peer, oauth_peer = suite.peers([opening, *ranges, fixture.reply(close=True), fixture.json_reply(MESSAGE)])
-    with mail_peer as mail, oauth_peer as oauth:
-        j = suite.journey("ingest-final-probe", mail, oauth)
-        j.sign_in("box")
-        token = j.register("insert_message", {"rawSha256": hashlib.sha256(raw).hexdigest()})
-        approval = j.review("insert_message", token, ["--allow-insert", "--raw", "-"], image(raw).encode())
-        j.run("insert_message", token, ["--allow-insert"], approval)
-        start, *pieces, probe = mail.requests
-        assert start["method"] == "POST" and len(pieces) == len(ranges) + 1
-        assert b"".join(p["body"] for p in pieces) == raw
-        assert probe["method"] == "PUT" and probe["body"] == b""
-        assert dict((k.lower(), v) for k, v in probe["headers"])["content-range"] == f"bytes */{size}"
-        assert not oauth.requests
-        assert j.status("insert_message", approval)["status"] == "applied"
+    probe_rows = [
+        ("ingest-final-probe", fixture.json_reply(MESSAGE), 0, "applied"),
+        (Path("ingest-final-probe") / "1", fixture.reply(503), None, "outcome_unknown"),
+    ]
+    session_path = "/upload/synthetic?upload_id=fixture-only"
+    expected_history = [("POST", "/upload" + API + "messages/insert?uploadType=resumable", b"{}")]
+    expected_ranges = [[]]
+    for start in range(0, size, piece):
+        end = min(start + piece, size)
+        expected_history.append(("PUT", session_path, raw[start:end]))
+        expected_ranges.append([f"bytes {start}-{end - 1}/{size}"])
+    expected_history.append(("PUT", session_path, b""))
+    expected_ranges.append([f"bytes */{size}"])
+    for case, probe_reply, exit_code, state in probe_rows:
+        mail_peer, oauth_peer = suite.peers([opening, *ranges, fixture.reply(close=True), probe_reply])
+        with mail_peer as mail, oauth_peer as oauth:
+            j = suite.journey(case, mail, oauth)
+            j.sign_in("box")
+            token = j.register("insert_message", {"rawSha256": hashlib.sha256(raw).hexdigest()})
+            approval = j.review("insert_message", token, ["--allow-insert", "--raw", "-"], image(raw).encode())
+            assert frozen(j, approval, ".upload").read_bytes() == raw
+            assert not mail.requests and not oauth.requests
+            j.run("insert_message", token, ["--allow-insert"], approval, exit_code=exit_code)
+            assert j.status("insert_message", approval)["status"] == state
+            assert requests(mail) == expected_history and not oauth.requests
+            start, *pieces, probe = mail.requests
+            assert start["method"] == "POST" and len(pieces) == len(ranges) + 1
+            assert b"".join(p["body"] for p in pieces) == raw
+            assert probe["method"] == "PUT" and probe["body"] == b""
+            assert mail.header_values("Content-Range") == expected_ranges
+            assert mail.header_values("Content-Type") == (
+                [["application/json; charset=UTF-8"]] + [["message/rfc822"]] * (len(pieces) + 1)
+            )
+            assert mail.header_values("X-Upload-Content-Type")[0] == ["message/rfc822"]
+            assert mail.header_values("X-Upload-Content-Length")[0] == [str(size)]
 
     ahead = fixture.reply(308, headers=(("Range", f"bytes=0-{piece}"),))
     mail_peer, oauth_peer = suite.peers([opening, ahead])
@@ -577,21 +598,38 @@ def mime_upload(suite):
     source = json.dumps(mail_object, separators=(",", ":"), ensure_ascii=False).encode()
     location = f"https://{fixture.GMAIL}/upload/mime?upload_id=fixture-only"
     opening = fixture.reply(200, headers=(("Location", location),))
-    mail_peer, oauth_peer = suite.peers([opening, fixture.json_reply(MESSAGE)])
-    with mail_peer as mail, oauth_peer as oauth:
-        j = suite.journey("mime-upload", mail, oauth)
-        j.sign_in("sender")
-        token = j.register("send_message", {"mailSha256": hashlib.sha256(source).hexdigest()})
-        approval = j.review("send_message", token, ["--allow-send", "--mail", "-"], source)
-        frozen_mime = frozen(j, approval, ".upload").read_bytes()
-        assert len(frozen_mime) > 5 * 1024 * 1024
-        assert approval["change"]["mimeSha256"] == hashlib.sha256(frozen_mime).hexdigest()
-        j.run("send_message", token, ["--allow-send"], approval)
-        assert requests(mail) == [
-            ("POST", "/upload" + API + "messages/send?uploadType=resumable", b"{}"),
-            ("PUT", "/upload/mime?upload_id=fixture-only", frozen_mime),
-        ] and not oauth.requests
-        assert j.status("send_message", approval)["status"] == "applied"
+    upload_rows = [
+        ("mime-upload", [fixture.json_reply(MESSAGE)], 0, "applied", 0),
+        (Path("mime-upload") / "1", [fixture.reply(503), fixture.reply(503), fixture.reply(404)],
+         None, "outcome_unknown", 2),
+    ]
+    session_path = "/upload/mime?upload_id=fixture-only"
+    for case, replies, exit_code, state, questions in upload_rows:
+        mail_peer, oauth_peer = suite.peers([opening, *replies])
+        with mail_peer as mail, oauth_peer as oauth:
+            j = suite.journey(case, mail, oauth)
+            j.sign_in("sender")
+            token = j.register("send_message", {"mailSha256": hashlib.sha256(source).hexdigest()})
+            approval = j.review("send_message", token, ["--allow-send", "--mail", "-"], source)
+            frozen_mime = frozen(j, approval, ".upload").read_bytes()
+            size = len(frozen_mime)
+            assert size > 5 * 1024 * 1024
+            assert approval["change"]["mimeSha256"] == hashlib.sha256(frozen_mime).hexdigest()
+            assert not mail.requests and not oauth.requests
+            j.run("send_message", token, ["--allow-send"], approval, exit_code=exit_code)
+            assert j.status("send_message", approval)["status"] == state
+            assert requests(mail) == [
+                ("POST", "/upload" + API + "messages/send?uploadType=resumable", b"{}"),
+                ("PUT", session_path, frozen_mime),
+            ] + [("PUT", session_path, b"")] * questions and not oauth.requests
+            assert mail.header_values("Content-Range") == (
+                [[], [f"bytes 0-{size - 1}/{size}"]] + [[f"bytes */{size}"]] * questions
+            )
+            assert mail.header_values("Content-Type") == (
+                [["application/json; charset=UTF-8"]] + [["message/rfc822"]] * (1 + questions)
+            )
+            assert mail.header_values("X-Upload-Content-Type")[0] == ["message/rfc822"]
+            assert mail.header_values("X-Upload-Content-Length")[0] == [str(size)]
 
 
 def recovery(suite):

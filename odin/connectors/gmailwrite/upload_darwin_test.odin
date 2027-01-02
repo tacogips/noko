@@ -112,27 +112,39 @@ the_session_address_is_wiped_when_released :: proc(t: ^testing.T) {
 Scripted :: struct {
 	http, status: int, // the status Gmail stated, and that of the response: 0 when it was not read to its end
 	outcome:      Outcome,
+	pst:          gmail.Status,
 }
 
 @(private = "file")
 Script :: struct {
-	answers: []Scripted,
-	sends:   int,
-	lengths: [4]int,
-	ranges:  [4]string, // temporary memory
+	answers:    []Scripted,
+	address:    string, // the expected address literal
+	want_body:  []string,
+	want_range: []string,
+	sends:      int,
+	lengths:    [4]int,
+	ranges:     [4]string, // temporary memory
+	matches:    [4]bool,
 }
 
 @(private = "file")
 script_send :: proc(env: ^gmail.Env, permit: Permit, c: Call) -> (resp: transport.Response, o: Outcome, st: gmail.Status, unsent: bool) {
 	s := (^Script)(env.user)
-	if s.sends >= len(s.answers) {return {}, .Refused, .Http, false}
-	a := s.answers[s.sends]
-	s.lengths[s.sends] = len(c.body)
-	s.ranges[s.sends] = strings.clone(c.headers[1].value, context.temp_allocator) or_else ""
+	i := s.sends
 	s.sends += 1
+	if i >= len(s.answers) || i >= len(s.lengths) {return {}, .Refused, .Http, false}
+	a := s.answers[i]
+	s.lengths[i] = len(c.body)
+	if len(c.headers) == 2 && i < len(s.want_body) && i < len(s.want_range) {
+		s.ranges[i] = strings.clone(c.headers[1].value, context.temp_allocator) or_else ""
+		s.matches[i] = string(c.body) == s.want_body[i] && c.url == s.address &&
+		               c.verb == .Put && c.upload && c.sending && c.mime == len(s.want_body[i]) &&
+		               c.headers[0] == Field{"Content-Type", "message/rfc822"} &&
+		               c.headers[1] == Field{"Content-Range", s.want_range[i]}
+	}
 	env.http = a.http
 	resp.status = a.status
-	return resp, a.outcome, .Http, false
+	return resp, a.outcome, a.pst, false
 }
 
 // A 308 that was not read to its end does not say that Gmail holds nothing: the
@@ -141,25 +153,54 @@ script_send :: proc(env: ^gmail.Env, permit: Permit, c: Call) -> (resp: transpor
 @(test)
 an_unread_308_is_a_lost_answer :: proc(t: ^testing.T) {
 	ADDRESS :: LOCATION_PREFIX + "messages/send?uploadType=resumable&upload_id=canary-session"
-	message := "abcde"
-	refusal := Scripted{http = 400, status = 400, outcome = .Refused}
-	for row in ([]struct {
-		status, second: int, // of the first response, and the bytes the second request carries
-		range:          string,
-		unknown:        bool,
-	}{{0, 0, "bytes */5", true}, {308, 5, "bytes 0-4/5", false}}) {
-		answers := []Scripted{{http = 308, status = row.status, outcome = .Refused}, refusal}
-		script := Script{answers = answers}
+	MESSAGE :: string("abcde")
+	DATA :: "bytes 0-4/5"
+	QUESTION :: "bytes */5"
+	bad_request := Scripted{http = 400, status = 400, outcome = .Refused, pst = .Http}
+	timeout := Scripted{outcome = outcome_of(.Timeout, 0, .Unknown), pst = .Timeout}
+	io_loss := Scripted{outcome = outcome_of(.Io, 0, .Unknown), pst = .Transport}
+	unavailable := Scripted{http = 503, status = 503, outcome = outcome_of(.None, 503, .Answered), pst = .Http}
+	missing := Scripted{http = 404, status = 404, outcome = outcome_of(.None, 404, .Answered), pst = .Http}
+	accepted := Scripted{http = 200, status = 200, outcome = outcome_of(.None, 200, .Answered), pst = .Ok}
+	rows := [?]struct {
+		name:         string,
+		answers:      []Scripted,
+		body, range:  []string,
+		st:           gmail.Status,
+		unknown:      bool,
+		http, status: int,
+	}{
+		{"unread 308", {{http = 308, status = 0, outcome = .Refused, pst = .Http}, bad_request},
+		 {MESSAGE, ""}, {DATA, QUESTION}, .Http, true, 400, 0},
+		{"complete 308 without Range", {{http = 308, status = 308, outcome = .Refused, pst = .Http}, bad_request},
+		 {MESSAGE, MESSAGE}, {DATA, DATA}, .Http, false, 400, 0},
+		{"timeout then HTTP question loss", {timeout, unavailable, missing},
+		 {MESSAGE, "", ""}, {DATA, QUESTION, QUESTION}, .Http, true, 404, 0},
+		{"timeout then I/O question loss", {timeout, io_loss, missing},
+		 {MESSAGE, "", ""}, {DATA, QUESTION, QUESTION}, .Http, true, 404, 0},
+		{"HTTP data loss then accepted question", {unavailable, accepted},
+		 {MESSAGE, ""}, {DATA, QUESTION}, .Ok, false, 200, 200},
+	}
+	for row in rows {
+		script := Script{answers = row.answers, address = ADDRESS, want_body = row.body, want_range = row.range}
+		n := len(row.body)
+		if !testing.expectf(t, n == len(row.answers) && n == len(row.range) && n <= len(script.lengths),
+		                   "%s: invalid script length", row.name) {continue}
+		// lifetime: upload_session calls script_send synchronously while script and its rows are live.
 		env := gmail.Env{user = &script}
-		budget := Upload_Budget{total = len(message)}
+		budget := Upload_Budget{total = len(MESSAGE)}
 		opened: transport.Response
-		resp, st, unknown := upload_session(&env, {asked = true, granted = true}, &opened, ADDRESS, transmute([]u8)message, true, &budget, script_send, context.allocator)
+		resp, st, unknown := upload_session(&env, {asked = true, granted = true}, &opened, ADDRESS, transmute([]u8)MESSAGE, true, &budget, script_send, context.allocator)
+		testing.expectf(t, resp.status == row.status && len(resp.body) == 0 && resp.count == 0,
+		                "%s: response status %d", row.name, resp.status)
 		transport.response_destroy(&resp)
-		testing.expect_value(t, st, gmail.Status.Http)
-		testing.expect_value(t, unknown, row.unknown)
-		testing.expect_value(t, script.sends, 2)
-		testing.expect_value(t, script.lengths[1], row.second)
-		testing.expect_value(t, script.ranges[1], row.range)
+		testing.expectf(t, st == row.st && unknown == row.unknown, "%s: %v %v", row.name, st, unknown)
+		testing.expectf(t, env.http == row.http, "%s: HTTP %d", row.name, env.http)
+		testing.expectf(t, script.sends == n, "%s: %d sends", row.name, script.sends)
+		for i in 0 ..< n {
+			testing.expectf(t, script.matches[i] && script.lengths[i] == len(row.body[i]) &&
+			                 script.ranges[i] == row.range[i], "%s: request %d differs", row.name, i + 1)
+		}
 	}
 }
 
