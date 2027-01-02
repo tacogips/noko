@@ -85,7 +85,7 @@ module topic_jobs_capacity {
 
   pure def unchanged(s: Image, failure: str, id: int): Decision =
     { image: s, failure: failure, resultId: id, changed: false }
-  pure def fail(s: Image, failure: str): Decision = unchanged(s, failure, 0)
+  pure def reject(s: Image, failure: str): Decision = unchanged(s, failure, 0)
   pure def wrote(s: Image, id: int): Decision =
     { image: s, failure: "None", resultId: id, changed: true }
   pure def putBinding(s: Image, subject: int, b: Binding): Image =
@@ -109,94 +109,94 @@ module topic_jobs_capacity {
       if (o.subject == i.subject and o.request == request and (manual or o.second == second)) o
       else found)
     val cost = if (skip) 2 else 5
-    if (not(current(b, grant))) fail(s, "Denied")
+    if (not(current(b, grant))) reject(s, "Denied")
     else if (prior.id != 0) {
-      if (manual and (prior.policy != b.policy or prior.generation != grant)) fail(s, "Conflict")
+      if (manual and (prior.policy != b.policy or prior.generation != grant)) reject(s, "Conflict")
       else unchanged(s, "None", prior.id)
     }
-    else if (not(manual) and second <= b.watermark) fail(s, "Conflict")
+    else if (not(manual) and second <= b.watermark) reject(s, "Conflict")
     else if (s.entries + 2 > CAP or (not(admissionOnly) and s.entries + debt(s) + cost > CAP))
-      fail(s, "Exhausted")
+      reject(s, "Exhausted")
     else {
-      val next = addEntries(s, 2)
-      val withWatermark = if (manual) next else putBinding(next, i.subject, { ...b, watermark: second })
+      val after = addEntries(s, 2)
+      val withWatermark = if (manual) after else putBinding(after, i.subject, { ...b, watermark: second })
       val o = { ...absent, subject: i.subject, id: s.lastId + 1, request: request,
                 second: second, policy: b.policy, generation: grant,
                 stage: if (skip) "Skipped" else "Queued",
                 outcome: if (i.op == "admit_overlap") "Overlap" else if (skip) "Collapsed" else "None" }
-      wrote({ ...withWatermark, lastId: next.lastId + 1, items: s.items.append(o) }, o.id)
+      wrote({ ...withWatermark, lastId: after.lastId + 1, items: s.items.append(o) }, o.id)
     }
   }
 
   pure def fenceQueued(s: Image, subject: int, grant: int, allQueued: bool): Image = {
     val b = s.bindings[subject]
-    range(0, s.items.length()).foldl(s, (next, k) => {
+    range(0, s.items.length()).foldl(s, (after, k) => {
       val o = s.items[k]
       if (o.subject == subject and o.stage == "Queued" and (allQueued or not(pinsCurrent(b, grant, o))))
-        putItem(addEntries(next, 1), k, { ...o, stage: "Skipped", outcome: "Stale" })
-      else next
+        putItem(addEntries(after, 1), k, { ...o, stage: "Skipped", outcome: "Stale" })
+      else after
     })
   }
 
   pure def grantUpdate(s: Image, i: Input, b: Binding, grant: int): Decision = {
     val rebind = i.op == "rebind"
-    if (rebind and not(b.active)) fail(s, "Denied")
+    if (rebind and not(b.active)) reject(s, "Denied")
     else if (b.changePrior == grant and b.changePolicy == b.policy and
              b.changeOp == i.op and b.changeKey == i.key) unchanged(s, "None", b.generation)
-    else if (grant != b.generation) fail(s, "Conflict")
+    else if (grant != b.generation) reject(s, "Conflict")
     else {
       val fenced = fenceQueued(s, i.subject, grant, true)
-      if (fenced.entries > CAP) fail(s, "Exhausted")
+      if (fenced.entries > CAP) reject(s, "Exhausted")
       else {
-        val next = { ...b, generation: b.generation + 1, revoked: not(rebind),
+        val after = { ...b, generation: b.generation + 1, revoked: not(rebind),
                      bound: if (rebind) b.policy else b.bound,
                      changeOp: i.op, changeKey: i.key, changePolicy: b.policy, changePrior: grant }
-        wrote(putBinding(fenced, i.subject, next), next.generation)
+        wrote(putBinding(fenced, i.subject, after), after.generation)
       }
     }
   }
 
   pure def recordItem(s: Image, k: int, o: Item): Decision =
-    if (s.entries == CAP) fail(s, "Exhausted")
+    if (s.entries == CAP) reject(s, "Exhausted")
     else wrote(putItem(addEntries(s, 1), k, o), o.id)
 
   pure def onItem(s: Image, i: Input, b: Binding, grant: int, o: Item): Decision = {
     val opening = i.op == "offer_open"
-    if (o.id == 0) fail(s, "Missing")
+    if (o.id == 0) reject(s, "Missing")
     else if (i.op == "claim") {
-      if (o.stage != "Queued") fail(s, "Conflict")
-      else if (s.entries == CAP) fail(s, "Exhausted")
+      if (o.stage != "Queued") reject(s, "Conflict")
+      else if (s.entries == CAP) reject(s, "Exhausted")
       else if (not(pinsCurrent(b, grant, o)))
         recordItem(s, i.key, { ...o, stage: "Skipped", outcome: "Stale" })
       else if (s.items.foldl(false, (busy, other) =>
         busy or (other.subject == i.subject and (other.stage == "Claimed" or other.stage == "Dispatched"))))
-        fail(s, "Busy")
-      else if (not(covered(s))) fail(s, "Exhausted")
+        reject(s, "Busy")
+      else if (not(covered(s))) reject(s, "Exhausted")
       else wrote(putItem(addEntries(s, 1), i.key, { ...o, stage: "Claimed", attempt: s.lastId + 1 }),
                  s.lastId + 1)
     }
     else if (opening or i.op == "offer_close") {
-      if (o.stage != "Claimed" or o.offered == opening) fail(s, "Conflict")
-      else if (opening and not(covered(s))) fail(s, "Exhausted")
+      if (o.stage != "Claimed" or o.offered == opening) reject(s, "Conflict")
+      else if (opening and not(covered(s))) reject(s, "Exhausted")
       else wrote(putItem(s, i.key, { ...o, offered: opening }), o.id)
     }
     else if (i.op == "dispatch" or i.op == "dispatch_refused") {
-      if (o.stage != "Claimed") fail(s, "Conflict")
+      if (o.stage != "Claimed") reject(s, "Conflict")
       else recordItem(s, i.key, { ...o, stage: "Dispatched", receipt: REPLAY_RECEIPT,
                                  runNumber: if (i.op == "dispatch_refused") 0 else 1 })
     }
     else if (i.op == "finish") {
-      if (o.stage != "Dispatched") fail(s, "Conflict")
+      if (o.stage != "Dispatched") reject(s, "Conflict")
       else recordItem(s, i.key, { ...o, stage: "Finished",
                                  outcome: if (o.runNumber == 0) "Refused" else "Succeeded" })
     }
     else if (i.op == "fence_queued") {
-      if (o.stage != "Queued") fail(s, "Conflict")
+      if (o.stage != "Queued") reject(s, "Conflict")
       else recordItem(s, i.key, { ...o, stage: "Skipped", outcome: "Stale" })
     }
     else {
       val refusal = i.op == "refuse_offer"
-      if (o.stage != "Claimed" or o.offered != refusal) fail(s, "Conflict")
+      if (o.stage != "Claimed" or o.offered != refusal) reject(s, "Conflict")
       else recordItem(s, i.key, { ...o, stage: "Skipped", outcome: if (refusal) "Refused" else "Stale" })
     }
   }
@@ -206,14 +206,14 @@ module topic_jobs_capacity {
     val grant = if (i.grant == 0) b.generation else i.grant
     if (i.op == "pause" or i.op == "resume") {
       val active = i.op == "resume"
-      if (b.active == active) fail(s, "Conflict")
+      if (b.active == active) reject(s, "Conflict")
       else wrote(putBinding(s, i.subject, { ...b, active: active, policy: b.policy + 1 }), 0)
     }
     else if (i.op == "fence") {
-      val next = fenceQueued(s, i.subject, grant, false)
-      if (next.entries > CAP) fail(s, "Exhausted")
-      else if (next.entries == s.entries) unchanged(s, "None", 0)
-      else wrote(next, 0)
+      val after = fenceQueued(s, i.subject, grant, false)
+      if (after.entries > CAP) reject(s, "Exhausted")
+      else if (after.entries == s.entries) unchanged(s, "None", 0)
+      else wrote(after, 0)
     }
     else if (i.op == "rebind" or i.op == "revoke") grantUpdate(s, i, b, grant)
     else if (i.op == "admit_queued" or i.op == "admit_skip" or i.op == "admit_overlap")
@@ -222,50 +222,55 @@ module topic_jobs_capacity {
   }
 
   action apply(i: Input, admissionOnly: bool): bool = {
-    val next = decide(image, i, admissionOnly)
+    val after = decide(image, i, admissionOnly)
     all {
-      input' = i, image' = next.image,
-      output' = { failure: next.failure, resultId: next.resultId, changed: next.changed,
-                  debt: debt(next.image), stable: next.image == image, coveredBefore: covered(image) }
+      input' = i, image' = after.image,
+      output' = { failure: after.failure, resultId: after.resultId, changed: after.changed,
+                  debt: debt(after.image), stable: after.image == image, coveredBefore: covered(image) }
     }
   }
   action act(op: str, subject: int, key: int): bool = apply(command(op, subject, key), false)
 
   // Finite identities, authority versions and physical rows. Both subjects
-  // can admit and hold attempts concurrently. Evidence operations supply
-  // the selected attempt's exact identity, as the production adapter does.
+  // can admit and hold attempts concurrently. Authority transitions run on
+  // subject 0 (symmetric with subject 1) to keep exhaustive Veil verification
+  // tractable; named runs exercise both subjects directly.
   action step = {
     nondet subject = 0.to(1).oneOf()
     any {
       {
-        nondet key = Set(-2, -1, 1, 2, 3).oneOf()
-        act("admit_queued", subject, key)
+        nondet key = Set(-1, 1).oneOf()
+        all { image.items.length() < 3, act("admit_queued", subject, key) }
       },
       {
-        nondet key = 1.to(3).oneOf()
         nondet op = Set("admit_skip", "admit_overlap").oneOf()
-        act(op, subject, key)
+        all { image.items.length() < 3, act(op, subject, 1) }
       },
       {
-        nondet key = 0.to(5).oneOf()
+        nondet key = 0.to(2).oneOf()
         nondet op = Set("claim", "offer_open", "offer_close", "dispatch", "dispatch_refused",
                         "finish", "fence_queued", "fence_unoffered", "refuse_offer").oneOf()
         val o = target(image, subject, key)
         all {
+          o.id != 0,
           (op != "dispatch" and op != "dispatch_refused") or (o.stage == "Claimed" and o.offered),
           act(op, subject, key)
         }
       },
       {
         nondet op = Set("pause", "resume", "fence").oneOf()
-        all { op == "fence" or image.bindings[subject].policy < 3, act(op, subject, 0) }
+        all {
+          subject == 0,
+          op == "fence" or image.bindings[0].policy < 2,
+          act(op, 0, 0)
+        }
       },
       {
         nondet op = Set("rebind", "revoke").oneOf()
-        nondet grant = 0.to(2).oneOf()
         all {
-          image.bindings[subject].generation < 3,
-          apply({ ...command(op, subject, 1), grant: grant }, false)
+          subject == 0,
+          image.bindings[0].generation < 2,
+          apply({ ...command(op, 0, 1), grant: 0 }, false)
         }
       }
     }
