@@ -29,7 +29,7 @@ unidentified_message :: proc(b: ^strings.Builder, account: string, needs: []Need
 }
 
 // The text for a failure, naming the command that helps.
-message :: proc(b: ^strings.Builder, st: Status, account: string, needs: []Need) {
+message :: proc(b: ^strings.Builder, st: Status, account: string, needs: []Need, service_seconds := 0) {
 	login :: proc(b: ^strings.Builder, account: string, needs: []Need) {
 		strings.write_string(b, "Run: noko google auth login --account ")
 		strings.write_string(b, account)
@@ -117,6 +117,11 @@ message :: proc(b: ^strings.Builder, st: Status, account: string, needs: []Need)
 		w(b, "No answer arrived from the browser in time.")
 		for need in needs {
 			if need.service == .Google_Service {
+				if service_seconds > 0 {
+					w(b, " The sign-in limit was ")
+					write_number(b, i64(service_seconds))
+					w(b, " second." if service_seconds == 1 else " seconds.")
+				}
 				w(b, " Rerun login with --no-browser and use the fresh link. Never paste a callback URL.")
 				break
 			}

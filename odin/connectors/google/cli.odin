@@ -42,6 +42,8 @@ SERVICE: gmail, docs, sheets, drive, calendar.
 ACCESS: reader (default), writer, draft, sender, threads, message-box.
 Google Service setup: pass an explicit --account and --no-browser with one
 --service google-service:reader, :writer, :deleter, or :admin.
+  noko google auth login --account cloud-read --service google-service:reader --no-browser --timeout 300
+  noko google auth login --account cloud-write --service google-service:writer --no-browser --timeout 300
 Document OCR and Google Storage require an explicit role and --policy FILE at login.
 Use the same --service and --account for bound status, refresh, logout and revoke.
 Complete sign-in in the running command. The default is 300 seconds
@@ -224,13 +226,13 @@ write_error :: proc(err: ^strings.Builder, code, text: string) {
 }
 
 @(private)
-report :: proc(err: ^strings.Builder, st: Status, account: string, needs: []Need, unidentified := false) -> int {
+report :: proc(err: ^strings.Builder, st: Status, account: string, needs: []Need, unidentified := false, service_seconds := 0) -> int {
 	code, name := exit_of(st)
 	text := strings.builder_make(context.temp_allocator)
 	if unidentified && (st == .Changed || st == .Replaced) {
 		unidentified_message(&text, account, needs)
 	} else {
-		message(&text, st, account, needs)
+		message(&text, st, account, needs, service_seconds)
 	}
 	write_error(err, name, strings.to_string(text))
 	return code
@@ -385,7 +387,13 @@ cli_run :: proc(env: ^Env, r: ^Request, config: ^Client_Config, out, err: ^strin
 		result: Result
 		defer result_destroy(&result)
 		st := sign_in(env, {account = r.account, needs = needs, config = config, no_browser = r.no_browser, timeout = time.Duration(r.timeout) * time.Second}, &result)
-		if st != .Ok && st != .Partial {return report(err, st, r.account, needs, env.unidentified)}
+		if st != .Ok && st != .Partial {
+			service_seconds := 0
+			if st == .Timed_Out && len(needs) == 1 && needs[0].service == .Google_Service {
+				service_seconds = r.timeout
+			}
+			return report(err, st, r.account, needs, env.unidentified, service_seconds)
+		}
 		written := write_account(out, st == .Ok ? "ok" : "partial", r.account, result.granted, result.missing, result.expires_at, profile_subject(r.needs[0].access) if r.need_count == 1 && r.needs[0].service == .Google_Service else policy_subject(r.needs[0]) if bound else "")
 		if st == .Partial {
 			text := strings.builder_make(context.temp_allocator)

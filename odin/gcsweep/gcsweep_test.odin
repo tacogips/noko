@@ -351,6 +351,183 @@ report_maps_store_and_target_states :: proc(t: ^testing.T) {
 	testing.expect_value(t, partial.targets[0].warnings, bit_set[Warning]{.Logs_Unavailable})
 	testing.expect_value(t, partial.log_removed, u64(1))
 	testing.expect_value(t, partial.log_remaining, u64(4))
+
+	report_keeps_display_policy(t)
+	report_failed_store_caps(t)
+}
+
+@(private = "file")
+expect_store_category :: proc(t: ^testing.T, category: Category_Report, run: Category_Run) {
+	testing.expect_value(t, category.selected_count, u64(run.totals.selected_count))
+	testing.expect_value(t, category.selected_bytes, run.totals.selected_bytes)
+	testing.expect_value(t, category.removed_count, run.removed_count)
+	testing.expect_value(t, category.removed_bytes, run.removed_bytes)
+	testing.expect_value(t, category.before, run.totals.before)
+	testing.expect_value(t, category.remaining, run.remaining)
+	testing.expect_value(t, category.pending, run.pending)
+	testing.expect_value(t, category.orphans, run.orphans)
+	testing.expect_value(t, category.protected[.Execution_Locked], run.locked)
+	testing.expect_value(t, category.protected[.Changed_During_Admission], run.changed)
+	testing.expect_value(t, category.work_limit_reached, run.totals.work_limit_reached || run.work_limit_reached)
+}
+
+@(private = "file")
+expect_store_outcomes :: proc(t: ^testing.T, category: Category_Report, summary: Summary, run: Category_Run) {
+	expect_store_category(t, category, run)
+	testing.expect_value(t, summary.examined, run.examined)
+	testing.expect_value(t, summary.selected, u64(run.totals.selected_count))
+	testing.expect_value(t, summary.deleted, run.removed_count)
+	testing.expect_value(t, summary.before, run.totals.before)
+	testing.expect_value(t, summary.remaining, run.remaining)
+	testing.expect_value(t, summary.pending, run.pending)
+	testing.expect_value(t, summary.locked, run.locked)
+	testing.expect_value(t, summary.changed, run.changed)
+	testing.expect_value(t, summary.protected, run.protected_families + run.locked + run.changed)
+	testing.expect_value(t, summary.work_limit_reached, run.totals.work_limit_reached || run.work_limit_reached)
+}
+
+@(private = "file")
+expect_non_owner :: proc(t: ^testing.T, target: Target_Report, results, messages: State) {
+	testing.expect_value(t, target.warnings, bit_set[Warning]{})
+	testing.expect(t, !target.has_orphans)
+	testing.expect_value(t, target.results.state, results)
+	testing.expect_value(t, target.messages.state, messages)
+	for category in ([2]Category_Report{target.results, target.messages}) {
+		testing.expect(t, !category.has_policy && !category.has_cap && !category.cap_achieved)
+		expect_store_category(t, category, {})
+	}
+}
+
+@(private = "file")
+report_keeps_display_policy :: proc(t: ^testing.T) {
+	home: Config
+	home.category[.Results] = {supplied = true, limits = aged(1)}
+	home.category[.Messages] = {supplied = true, limits = aged(1)}
+	project: Config
+	project.category[.Results] = {supplied = true, limits = {keep_forever = true}}
+	project.category[.Messages] = {supplied = true}
+	user_policy, user_ok := resolve(home)
+	merged := home
+	merge(&merged, project)
+	project_policy, project_ok := resolve(merged)
+	testing.expect(t, user_ok && project_ok)
+	inputs := [?]Target_Input {
+		{kind = .User, root = "u", policy = user_policy, logs = .Missing},
+		{kind = .Project, root = "p", policy = project_policy, logs = .Missing},
+	}
+	results := Category_Run{examined = true, totals = {before = 9, selected_count = 1, selected_bytes = 7}, remaining = 2}
+	messages := Category_Run{examined = true, totals = {before = 6, selected_count = 1, selected_bytes = 4}, remaining = 2}
+	for run in ([?]Store_Run {
+		{state = .Absent},
+		{state = .Done, results = {examined = true}, messages = {examined = true}},
+		{state = .Done, results = results, messages = messages},
+		{state = .Failed, results = results, messages = messages},
+	}) {
+		report, ok := build(.Preview, inputs[:], {bound = true, run = run}, project_policy, NOW)
+		defer report_destroy(&report)
+		testing.expect(t, ok)
+		testing.expect_value(t, report.results.state, State.Keep_Forever)
+		testing.expect_value(t, report.messages.state, State.Not_Configured)
+		testing.expect(t, report.messages.follows)
+		testing.expect_value(t, report.results.cap_achieved, run.state != .Failed)
+		testing.expect_value(t, report.messages.cap_achieved, run.state != .Failed)
+		owner := report.targets[0]
+		testing.expect_value(t, owner.results.state, State.Active)
+		testing.expect_value(t, owner.messages.state, State.Active)
+		testing.expect_value(t, owner.results.limits, aged(1))
+		testing.expect_value(t, owner.messages.limits, aged(1))
+		testing.expect(t, owner.results.has_policy)
+		testing.expect_value(t, owner.messages.has_policy, run.messages.examined)
+		testing.expect(t, !owner.results.has_cap && !owner.messages.has_cap)
+		expect_store_outcomes(t, owner.results, report.results, run.results)
+		expect_store_outcomes(t, owner.messages, report.messages, run.messages)
+		expect_non_owner(t, report.targets[1], .Keep_Forever, .Not_Configured)
+	}
+	user_only, ok := build(.Preview, inputs[:1], {bound = true, run = {state = .Done, results = results, messages = messages}}, user_policy, NOW)
+	defer report_destroy(&user_only)
+	testing.expect(t, ok)
+	testing.expect_value(t, user_only.results.state, State.Active)
+	testing.expect_value(t, user_only.messages.state, State.Active)
+	testing.expect(t, !user_only.messages.follows)
+}
+
+@(private = "file")
+report_failed_store_caps :: proc(t: ^testing.T) {
+	Case :: struct {
+		state:                           Store_State,
+		independent:                     bool,
+		results_limit:                   Limits,
+		pending:                         u64,
+		result_has_cap, result_cap:      bool,
+		result_summary_cap, message_cap: bool,
+	}
+	for c in ([?]Case {
+		{state = .Failed, results_limit = capped(2), result_has_cap = true},
+		{state = .Failed, independent = true, results_limit = capped(2), result_has_cap = true},
+		{state = .Done, independent = true, results_limit = capped(2), result_has_cap = true, result_cap = true, result_summary_cap = true, message_cap = true},
+		{state = .Done, independent = true, results_limit = capped(2), pending = 1, result_has_cap = true, message_cap = true},
+		{state = .Done, independent = true, results_limit = capped(1), result_has_cap = true, message_cap = true},
+		{state = .Done, independent = true, results_limit = aged(1), result_summary_cap = true, message_cap = true},
+	}) {
+		config: Config
+		config.category[.Results] = {supplied = true, limits = c.results_limit}
+		if c.independent {config.category[.Messages] = {supplied = true, limits = capped(2)}}
+		policy, policy_ok := resolve(config)
+		testing.expect(t, policy_ok)
+		inputs := [?]Target_Input {
+			{kind = .User, root = "u", policy = policy, logs = .Missing},
+			{kind = .Project, root = "p", policy = policy, logs = .Missing},
+		}
+		store := Store{
+			bound = true,
+			run = {
+				state = c.state,
+				results = {
+					examined = true,
+					totals = {before = 9, selected_count = 1, selected_bytes = 7, work_limit_reached = true},
+					removed_count = 1, removed_bytes = 7, remaining = 2, pending = c.pending,
+					protected_families = 2, locked = 1,
+				},
+			},
+		}
+		if c.independent {
+			store.run.messages = {
+				examined = true,
+				totals = {before = 6, selected_count = 1, selected_bytes = 4},
+				removed_count = 1, removed_bytes = 4, remaining = 2,
+				changed = 1, work_limit_reached = true,
+			}
+		} else {
+			store.run.followed_bytes = 4
+		}
+		report, ok := build(.Apply, inputs[:], store, policy, NOW)
+		defer report_destroy(&report)
+		testing.expect(t, ok)
+		owner := report.targets[0]
+		failed := c.state == .Failed
+		warning := bit_set[Warning]{.Session_Store_Failed} if failed else bit_set[Warning]{}
+		testing.expect_value(t, owner.warnings, warning)
+		testing.expect_value(t, report_failed(&report), failed)
+		testing.expect(t, owner.results.has_policy)
+		testing.expect_value(t, owner.results.has_cap, c.result_has_cap)
+		testing.expect_value(t, owner.results.cap_achieved, c.result_cap)
+		testing.expect_value(t, report.results.cap_achieved, c.result_summary_cap)
+		testing.expect_value(t, owner.messages.has_policy, c.independent)
+		testing.expect_value(t, owner.messages.has_cap, c.independent)
+		testing.expect_value(t, owner.messages.cap_achieved, c.message_cap)
+		testing.expect_value(t, report.messages.cap_achieved, c.message_cap)
+		testing.expect_value(t, report.messages.follows, !c.independent)
+		expect_store_outcomes(t, owner.results, report.results, store.run.results)
+		if c.independent {
+			expect_store_outcomes(t, owner.messages, report.messages, store.run.messages)
+		} else {
+			testing.expect_value(t, owner.messages.removed_count, u64(1))
+			testing.expect_value(t, owner.messages.removed_bytes, u64(4))
+			testing.expect(t, !report.messages.examined)
+			testing.expect_value(t, report.messages.deleted, u64(0))
+		}
+		expect_non_owner(t, report.targets[1], .Active, .Active if c.independent else .Not_Configured)
+	}
 }
 
 @(test)

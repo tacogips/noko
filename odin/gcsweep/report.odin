@@ -235,6 +235,10 @@ evaluate_store :: proc(t: ^Target_Report, store: Store, pruning: bool, mode: Mod
 		t.has_orphans = pruning
 		fill_category(&t.results, run.results)
 		fill_category(&t.messages, run.messages)
+		if run.state == .Failed {
+			t.results.cap_achieved = false
+			t.messages.cap_achieved = false
+		}
 		// Messages that follow results report what left with them.
 		// Messages with a policy of their own stay when results are removed.
 		if mode == .Apply && !independent && !run.messages.examined && run.results.examined {
@@ -286,13 +290,11 @@ evaluate_logs :: proc(t: ^Target_Report, input: Target_Input, mode: Mode, now_ns
 	}
 }
 
-// The top level fields of one category of the shared store.
+// Add examined outcomes to the display labels initialized by build.
 @(private)
 summarize :: proc(out: ^Summary, run: Category_Run, limits: Limits) {
 	if !run.examined {return}
 	out.examined = true
-	out.state = .Active
-	out.follows = false
 	out.selected = u64(run.totals.selected_count)
 	out.deleted = run.removed_count
 	out.protected = run.protected_families + run.locked + run.changed

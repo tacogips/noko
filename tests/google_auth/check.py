@@ -344,9 +344,9 @@ def timeout_wording(err):
     require("in time" in error_of(err)["message"], "timeout wording")
 
 
-def shipped_run(c, env, args, code):
+def shipped_run(c, env, args, code, *, command="google"):
     """One run of the shipped noko that ends by itself."""
-    result = subprocess.run([str(c.run.noko), "google", *args], cwd=c.dir, env=env, stdin=subprocess.DEVNULL,
+    result = subprocess.run([str(c.run.noko), command, *args], cwd=c.dir, env=env, stdin=subprocess.DEVNULL,
                             capture_output=True, timeout=PROCESS_LIMIT)
     c.output += result.stdout + result.stderr
     exit_is(result.returncode, code)
@@ -1181,6 +1181,39 @@ def url_line(stream, limit):
             overlong = True
 
 
+def shipped_timeout(c, out, err, expected_before_link, expected_message):
+    same(out, "", "timeout stdout")
+    prefix = "https://accounts.google.com/"
+    same((out + err).count(prefix), 1, "one authorization URL")
+    lines = err.splitlines()
+    same(len(lines), len(expected_before_link) + 2, "timeout stderr line count")
+    same(lines[:-2], expected_before_link, "instructions before the link")
+    line = lines[-2]
+    require(line.startswith(prefix), "authorization URL before the error")
+    require(len(line.encode()) <= URL_LIMIT, "URL too long")
+    error = error_of(lines[-1])
+    require(isinstance(error, dict), "timeout error object")
+    same(error.get("code"), "TEMPORARY", "timeout code")
+    same(error.get("message"), expected_message, "timeout error message")
+
+    try:
+        url = Url(line)
+        redirect = urlsplit(url.params["redirect_uri"])
+    except (KeyError, ValueError):
+        raise Mismatch("malformed authorization URL") from None
+    require(redirect.scheme == "http" and url.port and redirect.netloc == f"127.0.0.1:{url.port}",
+            "loopback redirect")
+    require(refused(url.port), "listener after a timeout")
+    require(url.state and line.count(url.state) == 1, "state once on the authorization line")
+    require("canary-" not in url.state, "a secret reached output or a file")
+
+    # Exempt only the permitted state occurrence. The rest of the link and
+    # every other byte are still scanned for secrets and repeated state.
+    before, link, after = c.output.rpartition(line.encode())
+    c.output = before + link.replace(url.state.encode(), b"", 1) + after
+    c.states.add(url.state)
+
+
 def noko_cli(c):
     home = c.dir / "home"
     home.mkdir(mode=0o700)
@@ -1189,8 +1222,31 @@ def noko_cli(c):
     def noko(*args, code=0, env=None):
         return shipped_run(c, env or c.environment(home), args, code)
 
-    for args in (["--help"], ["auth"], ["auth", "--help"]):
-        require("noko google auth login" in noko(*args)[0], "help")
+    google_help, err = noko("--help")
+    same(err, "", "google help stderr")
+    for args in (["auth"], ["auth", "--help"]):
+        same(noko(*args), (google_help, ""), "google auth help")
+    connector_help, err = shipped_run(c, c.environment(home), ("google-service", "--help"), 0, command="connector")
+    same(err, "", "connector help stderr")
+    examples = (
+        "noko google auth login --account cloud-read --service google-service:reader --no-browser --timeout 300",
+        "noko google auth login --account cloud-write --service google-service:writer --no-browser --timeout 300",
+    )
+
+    def example_argv(help_text):
+        lines = (line.strip() for line in help_text.splitlines())
+        return [line.split() for line in lines if line in examples]
+
+    expected_argv = [example.split() for example in examples]
+    advertised = example_argv(google_help)
+    same(advertised, expected_argv, "ordered Google help example argv")
+    same(example_argv(connector_help), expected_argv, "ordered connector help example argv")
+    for help_text, fresh_link in ((google_help, "fresh link"), (connector_help, "fresh sign-in link")):
+        for phrase in ("running command", "rerun login", fresh_link, "Never paste a callback URL"):
+            require(phrase in help_text, "help recovery guidance")
+    for phrase in ("explicit --account", "--no-browser with one\n--service google-service:reader",
+                   "default is 300 seconds", "--timeout accepts 1-600"):
+        require(phrase in google_help, "Google Service help requirements")
     for args in (["auth", "login", "--timeout", "0"], ["auth", "nothing"], ["auth", "revoke", "--account", "a"]):
         same(error_of(noko(*args, code=2)[1])["code"], "USAGE", "usage")
     require(not (home / ".noko").exists(), "help and usage touched HOME")
@@ -1200,6 +1256,10 @@ def noko_cli(c):
     error = error_of(noko("auth", "login", "--no-browser", code=3)[1])
     require(error["code"] == "CONFIG" and str(app / "google-client.json") in error["message"]
             and "Desktop app" in error["message"], "missing client")
+    for words in advertised:
+        out, err = noko(*words[2:], code=3)
+        same(out, "", "example missing client stdout")
+        same(error_of(err), error, "example missing Desktop app client")
     default = app / "google-client.json"
     c.write_client(default, mode=0o644)
     c.exempt.add(default)
@@ -1210,11 +1270,23 @@ def noko_cli(c):
     default.unlink()
 
     env = {**c.environment(home), "NOKO_GOOGLE_SERVICE_OAUTH_CLIENT_PATH": str(c.client)}
-    _, err = noko("auth", "login", "--no-browser", "--timeout", "1", code=5, env=env)
+    out, err = noko("auth", "login", "--no-browser", "--timeout", "1", code=5, env=env)
     timeout_wording(err)
-    printed = [x for x in err.splitlines() if x.startswith("https://accounts.google.com/")]
-    equal(len(printed), 1, "one URL")
-    require(refused(Url(printed[0]).port), "listener after a timeout")
+    instruction = "Open this address in a browser to sign in:"
+    timeout_message = "No answer arrived from the browser in time."
+    shipped_timeout(c, out, err, [instruction], timeout_message)
+
+    reader = advertised[0]
+    out, err = noko(*reader[2:-1], "1", code=5, env=env)
+    prompt = ("Finish sign-in in this command within 1 seconds. If it expires, rerun login and use the fresh link. "
+              "Never paste a callback URL.")
+    shipped_timeout(c, out, err, [prompt, instruction],
+                    timeout_message + " The sign-in limit was 1 second. Rerun login with --no-browser and use the "
+                    "fresh link. Never paste a callback URL.")
+    for account in ("google-personal", "cloud-read", "cloud-write"):
+        for suffix in (".cred", ".role-v1"):
+            require(not os.path.lexists(app / "credentials/google" / (account + suffix)), "timeout left a record")
+    same(c.google.requests, [], "no fixture requests on expiry")
 
     def start():
         process = subprocess.Popen([str(c.run.noko), "google", "auth", "login", "--no-browser", "--client-file",

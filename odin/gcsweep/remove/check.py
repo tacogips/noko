@@ -27,7 +27,7 @@ PROOF = f"{PACKAGE}/proofs/GcDelete.lean"
 NAMED = ["report", "delete", "late_claim", "busy", "crash_before_commit", "crash_after_commit",
          "resume", "resurrect"]
 CONTROLS = [("RECHECK", "liveKept"), ("FENCE", "retiredStays"), ("RECORD", "recoverable")]
-PURE_TESTS, NATIVE_TESTS = 13, 14
+PURE_TESTS, NATIVE_TESTS = 15, 19
 # The tables a statement of this package may change.
 TABLES = {
     "workflow_nested_invocation_refs", "workflow_nested_invocations", "workflow_runtime_executions",
@@ -601,6 +601,8 @@ def verdict_controls():
 
 names_pure = """
 gcsweep.admission_refuses_every_difference
+gcsweep.automatic_attempt_boundary
+gcsweep.automatic_override_only_protects
 gcsweep.bad_accounting_fails
 gcsweep.commit_is_refused_after_the_identity_was_admitted
 gcsweep.commit_requires_mode_authority_exclusion_and_fresh_evidence
@@ -625,6 +627,11 @@ gcsweep_remove.an_expired_family_is_deleted_and_nothing_else
 gcsweep_remove.an_interrupted_removal_outside_the_default_layout_is_finished
 gcsweep_remove.artifact_ownership_decides
 gcsweep_remove.artifact_removal_never_leaves_its_tree
+gcsweep_remove.automatic_record_refuses_substituted_lock_or_stamp
+gcsweep_remove.automatic_record_requires_its_lock_and_examined_predecessor
+gcsweep_remove.automatic_stamp_faults_leave_only_a_valid_previous_or_new_record
+gcsweep_remove.automatic_stop_rolls_back_or_leaves_committed_cleanup_pending
+gcsweep_remove.automatic_user_binding_finds_the_same_lock_without_runtime_configuration
 gcsweep_remove.every_protection_keeps_all_rows
 gcsweep_remove.independent_messages_are_retired_alone
 gcsweep_remove.internal_invocations_count_once_against_the_bound
