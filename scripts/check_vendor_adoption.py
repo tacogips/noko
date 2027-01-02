@@ -1,5 +1,6 @@
 """Check that repository consumers follow their recorded vendor revisions."""
 from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
 import importlib.util
 from pathlib import Path
 import re
@@ -25,6 +26,71 @@ FOREIGN_IMPORT = re.compile(
 )
 LIBRARY_HEAD = re.compile(r"\bgit\s+-C\s+['\x22]?vendor/[^\s'\x22]+['\x22]?\s+rev-parse\s+HEAD\b")
 REVISION_LITERAL = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{40}(?![0-9a-fA-F])")
+
+# Exact fixture bytes from d5d9b11e9ece5194c26104c3a6a0b1c85aba59b7.
+# Each pin binds the one-based (line, column) of every match and the SHA-256
+# of the whole file. The surrounding code is part of the pin because it
+# confines use of the retired path to an offline witness or a refusal case.
+HISTORICAL_WITNESSES = {
+    # Inert inputs to the historical desktop measurement and its offline reader.
+    "tests/desktop_image/work_replay/measure_fixture_plan_darwin_test.odin": (
+        ((28, 70), (29, 34), (30, 89), (31, 32), (32, 38)),
+        "e9fe8c0937e9ceaa7de3a24c0413f8696f830e34051766120a9d543b98b292d3",
+    ),
+    "tests/desktop_image/work_replay/measure_fixture_plan_fixture_darwin_test.odin": (
+        ((190, 86), (191, 19), (192, 26), (192, 75), (193, 26)),
+        "118211f83e21e753df12e482de4dd9b602e1cccb58b4d94c070690180f1c5c90",
+    ),
+    "tests/desktop_image/work_replay/measure_plan_darwin_test.odin": (
+        ((194, 4), (195, 11)),
+        "89153e6ebc97aa3f218dda14c4b4e679d199b7c3e682355051c7e01ed0cff4a3",
+    ),
+    "tests/desktop_image_seed_v1/check.py": (
+        ((35, 24), (36, 28)),
+        "f9d1033e2eab03badcac3b73a058d510374204766f69d57e2ce1ad5d7a9d7927",
+    ),
+    "tests/desktop_image_seed_v1/test_offline_source_readers.py": (
+        ((44, 6), (45, 13), (99, 29), (103, 71)),
+        "8f994ab0ec8d67ad66875585ecb492995da24ef3753d1b8ad025e9b723d879be",
+    ),
+    # Rejection and stale-path controls confined to test fixtures.
+    "odin/desktopdelivery/local/build_darwin_test.odin": (
+        ((95, 28), (96, 34)),
+        "2c1216dcb330e77b6c5542c427f787548ed66998f77b235e8a5c2728ec793f86",
+    ),
+    "tests/deskproof/test_check.py": (
+        ((245, 32),),
+        "dfb0a63a82468a665d79e3054d578cea7472effcf50824fd577291470c2df119",
+    ),
+    "tests/desktop_image/test_offline_source_readers.py": (
+        ((598, 20), (609, 27)),
+        "08c23091938aa684801342c24c507d278b14e0d55119c32f9764795905eed56d",
+    ),
+    "tests/desktop_image/test_work_measure_seed.py": (
+        ((187, 20),),
+        "9145edcd741a0880e123cc7c8ee523b5f4ad0ee0b2b2bda6371185631c9ca95d",
+    ),
+    "tests/native_completion/social/test_social.py": (
+        ((830, 32), (841, 39)),
+        "16b6b5c2e350be45c8591e095806efe147cc0c788feb7b10ba2909c46ef496dd",
+    ),
+    "tests/native_completion/test_launch.py": (
+        ((1115, 32), (1127, 39)),
+        "b8b9103cce89a0c93be449de4b3207211b22f3ff6798a3c138e9bd68c5de8099",
+    ),
+    "tests/noko_artifact/check.py": (
+        ((317, 31), (331, 38)),
+        "f211da91fc990e44829276787068309d52640f4935bb6f28f17e904bdec75726",
+    ),
+    "tests/taskproof/test_check.py": (
+        ((161, 36), (173, 36)),
+        "0db9819242deb9af2f48c6edf7ee6d7f71cd3fad8ed09064ccb8237ecbebcf16",
+    ),
+    "tests/watchproof/test_check.py": (
+        ((176, 27),),
+        "38926db90b3d7cf095ab56a806260b4a817753b09ce0e4869598b91a03f32563",
+    ),
+}
 
 
 def git(*args):
@@ -52,10 +118,19 @@ def check_imports(path, source, archive):
     return count
 
 
-def check_retired(path, source):
+def check_retired(path, source, raw):
+    expected, digest = HISTORICAL_WITNESSES.get(path.as_posix(), ((), None))
+    found = []
     for number, line in enumerate(source.splitlines(), 1):
-        if RETIRED.search(line):
-            raise ValueError(f"{path}:{number}: retired vendor build path")
+        for match in RETIRED.finditer(line):
+            column = match.start() + 1
+            if (number, column) not in expected:
+                raise ValueError(f"{path}:{number}:{column}: retired vendor build path")
+            found.append((number, column))
+    if tuple(found) != expected:
+        raise ValueError(f"{path}: missing historical vendor path occurrence")
+    if digest is not None and sha256(raw).hexdigest() != digest:
+        raise ValueError(f"{path}: historical vendor witness bytes changed")
 
 
 def check_lock(source, expected):
@@ -82,16 +157,24 @@ def require_refusal(label, check, *args):
 def check_consumers():
     archive = archive_path()
     imports = 0
+    missing = set(HISTORICAL_WITNESSES)
     for name in git("ls-files", "-z").split("\0"):
         if not name:
             continue
         path = Path(name)
         if path.parts[0] in {"vendor", "docs"} or path.suffix not in {".py", ".sh", ".toml", ".odin"}:
             continue
-        source = (ROOT / path).read_text(encoding="utf-8")
+        file = ROOT / path
+        if name in HISTORICAL_WITNESSES and file.resolve() != file:
+            raise ValueError(f"{path}: historical vendor witness must remain at its pinned path")
+        raw = file.read_bytes()
+        source = raw.decode("utf-8")
         if path.suffix == ".odin":
             imports += check_imports(path, source, archive)
-        check_retired(path, source)
+        check_retired(path, source, raw)
+        missing.discard(name)
+    if missing:
+        raise ValueError("missing tracked historical vendor witnesses: " + ", ".join(sorted(missing)))
     if imports == 0:
         raise ValueError("no foreign imports of Hako's SQLite archive found")
     old_import = f'foreign import sqlite "vendor/hako/{OLD_DIR}/{archive.name}"'
