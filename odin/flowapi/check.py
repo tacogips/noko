@@ -40,6 +40,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+from quint_version import pinned_quint_version  # noqa: E402
 
 APPROVED_DESIGN = "a7f670458b0725a13c562cfc508e0b9c5536d43bcdd64d131196a23d5b327fb7"
 APPROVED_PROOF = "05ea50521a63faa84f8c199020c6bc0e9d16a6ea1739846cd1782485165dad03"
@@ -212,7 +213,7 @@ def stage_consumer():
 
 
 def stage_model():
-    """Quint 0.35.1 (Rust backend): typecheck, named traces, invariant, simulation."""
+    """Pinned Quint (Rust backend): typecheck, named traces, invariant, simulation."""
     spec = "odin/flowapi/flowapi.qnt"
     traces = RUN / "traces"
     traces.mkdir()
@@ -229,9 +230,9 @@ def stage_model():
     for name, cmd in steps:
         ok, out = run(name, cmd)
         good = good and ok
-        if name == "quint-version" and "0.35.1" not in out:
+        if name == "quint-version" and out.strip() != pinned_quint_version(ROOT):
             good = False
-            say("  FAIL quint is not 0.35.1")
+            say("  FAIL quint version does not match mise.toml")
         if name == "raven-simulate":
             if not ok:
                 say(out)

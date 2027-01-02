@@ -14,8 +14,8 @@ stages (--stage) exits 3, and only a complete green run exits 0.
 Policy
   * Never invokes `mise run test` and never changes mise.toml, workflows or
     dependencies. The coordinator owns full-suite integration.
-  * Uses the pinned .raven/raven and a standalone Mach-O Quint 0.35.1 selected
-    ahead of any Node shim (--backend rust). No npm, no Node.
+  * Uses the pinned .raven/raven and selects the standalone Mach-O Quint from
+    mise.toml ahead of any Node shim (--backend rust). No npm, no Node.
   * Offline: only the scripted fixture claude, no provider, token or user data.
   * Scratch: logs, traces and binaries under .raven/noko-flowrun/check.XXXX.
     Temporary files live in a private run directory below the Odin build root
@@ -47,6 +47,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from odin_paths import build_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+from quint_version import pinned_quint_version  # noqa: E402
 
 APPROVED = {
     "odin/flowrun/design.md": "418962ce1e4c14a8a97d121732683cc55a2f84d4cbd0a520457b7f070f621ee6",
@@ -140,7 +141,8 @@ class Check:
             self.fail("approved", "design-review.md must start with APPROVED")
 
     def find_quint(self):
-        """A standalone Mach-O quint 0.35.1 ahead of any Node shim."""
+        """A standalone Mach-O quint matching mise.toml ahead of any Node shim."""
+        version = pinned_quint_version(ROOT)
         magics = {b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"}
         for entry in self.env.get("PATH", "").split(os.pathsep):
             path = Path(entry) / "quint"
@@ -155,17 +157,17 @@ class Check:
             if head not in magics:
                 continue  # a script or shim, possibly Node
             try:
-                out = subprocess.run([str(real), "--version"], capture_output=True, text=True, timeout=60).stdout
+                result = subprocess.run([str(real), "--version"], capture_output=True, text=True, timeout=60)
             except (OSError, subprocess.TimeoutExpired):
                 continue
-            if "0.35.1" in out:
+            if result.returncode == 0 and result.stdout.strip() == version:
                 return real
         return None
 
     def stage_tools(self):
         self.quint = self.find_quint()
         if self.quint is None:
-            self.fail("tools", "no standalone Mach-O quint 0.35.1 on PATH (tools missing is a failure)")
+            self.fail("tools", "no standalone Mach-O quint on PATH matching mise.toml (tools missing is a failure)")
             return
         self.env["PATH"] = str(self.quint.parent) + os.pathsep + self.env.get("PATH", "")
         self.ok("tools", f"quint {self.quint}")

@@ -31,6 +31,9 @@ windows-x64 = { asset_pattern = "lean-*-windows.tar.zst" }
 
 [env]
 _.path = ["./bin"]
+RAVEN_LEAN_AUDIT_DIR = "{{ get_env(name='RAVEN_LEAN_AUDIT_DIR', default=get_env(name='NOKO_RAVEN_CACHE', default=env.HOME ~ '/.cache/raven') ~ '/lean-audit') }}"
+RAVEN_VERIFY_SLOT_DIR = "{{ get_env(name='RAVEN_VERIFY_SLOT_DIR', default=get_env(name='NOKO_RAVEN_CACHE', default=env.HOME ~ '/.cache/raven') ~ '/verify-slots') }}"
+RAVEN_COMPILE_SLOT_DIR = "{{ get_env(name='RAVEN_COMPILE_SLOT_DIR', default=get_env(name='NOKO_RAVEN_CACHE', default=env.HOME ~ '/.cache/raven') ~ '/compile-slots') }}"
 
 [tasks.odin]
 description = "Build, run, or test an Odin package with output outside the checkout"
@@ -176,11 +179,14 @@ set -eu
 . scripts/check-modes.sh
 mkdir -p .raven
 work="$RAVEN_RUN_DIR"
-mkdir "$work/ok" "$work/ignore_term" "$work/effort_medium" "$work/conversation_create" "$work/conversation_resume" "$work/conversation_missing" "$work/conversation_conflict" "$work/conversation_wrong"
+set -- "$work/ok" "$work/ignore_term" "$work/effort_medium" \
+  "$work/conversation_create" "$work/conversation_resume" "$work/conversation_missing" \
+  "$work/conversation_conflict" "$work/conversation_wrong"
+mkdir "$@"
 odin build vendor/miko/claude/tests/fixture $check_plain -vet -out:"$work/fake claude"
 for mode in $check_modes; do
   odin build vendor/miko/tests/process -vet -o:"$mode" -out:"$work/process"
-  python -c 'import subprocess,sys;subprocess.run(sys.argv[1:],timeout=15,check=True)' "$work/process" "$work/fake claude" "$work/ok" "$work/ignore_term" "$work/effort_medium" "$work/conversation_create" "$work/conversation_resume" "$work/conversation_missing" "$work/conversation_conflict" "$work/conversation_wrong"
+  python -c 'import subprocess,sys;subprocess.run(sys.argv[1:],timeout=15,check=True)' "$work/process" "$work/fake claude" "$@"
   odin build vendor/miko/tests/stream -vet -o:"$mode" -out:"$work/stream"
   "$work/stream"
 done
@@ -303,6 +309,7 @@ run = [
   "python .agents/skills/odin-package-design/scripts/deps.py odin/flowcore --require odin/flowgraph --forbid odin/flowrun --forbid odin/adapter --forbid odin/httpgrant --forbid odin/httpturns --forbid odin/agentpolicy --forbid odin/runstate --forbid vendor",
   "python .agents/skills/odin-package-design/scripts/deps.py odin/runstate --require odin/flowcore --forbid odin/flowrun --forbid odin/adapter --forbid odin/httpturns --forbid vendor",
   "python .agents/skills/odin-package-design/scripts/deps.py odin/runstore --require odin/flowcore --forbid odin/flowrun --forbid odin/adapter --forbid odin/httpturns --forbid vendor",
+  "python -B scripts/check_vendor_adoption.py",
 ]
 
 [tasks."build:noko"]
@@ -864,7 +871,7 @@ python -B -m unittest discover -v -s scripts/migration -p 'test_formal*.py'
 '''
 
 [tasks."verify:native-raven-bootstrap"]
-description = "Check pinned native Raven bootstrap, output placement and tool dispatch"
+description = "Check pinned native Raven bootstrap, output placement, shared evidence and tool dispatch"
 depends = ["verify:native-raven-paths", "build:cli", "noko:raven-bootstrap", "verify:safety"]
 run = [
   "python -B tests/native_raven/bootstrap.py",
@@ -3517,7 +3524,9 @@ depends = ["builds:prepare"]
 description = "Build the Noko storage worker against the pinned Soko objectfs adapter. Imports are in-tree relative paths, so no collection is needed. The S3 client and its HTTP build stay out"
 run = '''
 set -eu
-test "$(git -C vendor/soko rev-parse HEAD)" = bdf5564c83d254c8b08849526b59288dcd7d8454
+soko_pin=$(git rev-parse HEAD:vendor/soko)
+test "$(git ls-files --stage -- vendor/soko | awk '$1 == 160000 {print $2}')" = "$soko_pin"
+test "$(git -C vendor/soko rev-parse HEAD)" = "$soko_pin"
 mkdir -p .raven/bin
 work=$(mktemp -d .raven/noko-storage-build.XXXXXXXX)
 odin build odin/cmd/noko-storage -vet -vet-packages:main,storage -o:speed -out:"$work/noko-storage"

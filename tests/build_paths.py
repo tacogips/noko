@@ -80,10 +80,14 @@ class BuildPaths(unittest.TestCase):
     def test_cli_build_tracks_upstream_sources(self):
         self.maxDiff = None
         checkout = Path(__file__).resolve().parents[1]
+        vendor = checkout / "vendor/raven"
+        pinned = subprocess.check_output(["git", "show", f"{PIN}:mise.toml"],
+                                         cwd=vendor, text=True)
+        upstream = tomllib.loads(pinned)["tasks"]["build:raven"]["sources"]
         with (checkout / "mise.toml").open("rb") as manifest:
             local = tomllib.load(manifest)["tasks"]["build:raven"]["sources"]
-        with (checkout / "vendor/raven/mise.toml").open("rb") as manifest:
-            upstream = tomllib.load(manifest)["tasks"]["build:raven"]["sources"]
+        with (vendor / "mise.toml").open("rb") as manifest:
+            self.assertEqual(tomllib.load(manifest)["tasks"]["build:raven"]["sources"], upstream)
         self.assertTrue(upstream)
         self.assertIn("vendor/raven/formal/*.odin", local)
         self.assertEqual(local, [f"vendor/raven/{source}" for source in upstream])

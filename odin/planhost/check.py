@@ -44,6 +44,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from odin_paths import build_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+from quint_version import pinned_quint_version  # noqa: E402
 from trace_refusals import REFUSALS, capture, verdict as refusal_verdict  # noqa: E402
 
 APPROVED = {
@@ -118,6 +119,7 @@ class Check:
                   bool(first) and first[0] == "APPROVED")
 
     def find_quint(self):
+        version = pinned_quint_version(ROOT)
         magics = {b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"}
         for entry in self.env.get("PATH", "").split(os.pathsep):
             path = Path(entry) / "quint"
@@ -131,18 +133,18 @@ class Check:
             if head not in magics:
                 continue
             try:
-                out = subprocess.run([str(path.resolve()), "--version"], capture_output=True,
-                                     text=True, timeout=60, env=self.env).stdout
+                result = subprocess.run([str(path.resolve()), "--version"], capture_output=True,
+                                        text=True, timeout=60, env=self.env)
             except (OSError, subprocess.TimeoutExpired):
                 continue
-            if "0.35.1" in out:
+            if result.returncode == 0 and result.stdout.strip() == version:
                 return path.resolve()
         return None
 
     def stage_tools(self):
         self.quint = self.find_quint()
         if self.quint is None:
-            self.note("tools", "no standalone Mach-O quint 0.35.1 on PATH (missing tool is a failure)", False)
+            self.note("tools", "no standalone Mach-O quint on PATH matching mise.toml (missing tool is a failure)", False)
             return
         self.env["PATH"] = str(self.quint.parent) + os.pathsep + self.env.get("PATH", "")
         self.note("tools", f"quint {self.quint}")

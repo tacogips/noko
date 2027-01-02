@@ -14,8 +14,8 @@ python -B tests/provider_transport/replay.py [--work DIR] [--mode none|speed|bot
     [--baseline-only] [--seeds N,N] [--traces N] [--steps N]
 ```
 
-Run it under `raven builds run` so the pinned `quint` (0.35.0 in `mise.toml`,
-checked at start) and `odin` are on `PATH`.
+Run it under `raven builds run` with `odin` and the `quint` pinned in
+`mise.toml` on `PATH`. The replay checks the Quint version at startup.
 
 * `--work` is a new or existing subdirectory of the checkout's `.raven`. Each
   run makes its own `run.XXXXXXXX` inside it, with a private `tmp` used for

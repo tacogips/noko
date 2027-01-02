@@ -208,15 +208,19 @@ decode :: proc(data: []u8) -> (img: Image, why: Reason) {
 }
 
 // A slot is consistent when its state, release, pin, floor and grant agree and every
-// release is a linked one with the pin of the linked sources.
+// release is linked and its pin is current or listed as superseded for that release.
 slot_consistent :: proc(s: Slot, owner: u32, store: Digest) -> bool {
 	switch s.state {
 	case .Absent:
 		return s.release == 0 && s.pin == Digest{} && s.grant == Grant{}
 	case .Inactive, .Revoked, .Active:
 		if s.release == 0 || s.floor < s.release || s.generation == 0 {return false}
-		c, cok := computed_pin(route_id(int(s.route)), s.release)
-		if !cok || c != s.pin {return false}
+		id := route_id(int(s.route))
+		c, cok := computed_pin(id, s.release)
+		if !cok {return false}
+		if c != s.pin && MUTANT != "any_stored_pin" {
+			if MUTANT == "old_pin_unread" || !superseded_pin(id, s.release, s.pin) {return false}
+		}
 		if s.state != .Active {return s.grant == Grant{}}
 		g := s.grant
 		ce, ok := ceilings_of(int(s.route), s.release)

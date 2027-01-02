@@ -3,8 +3,9 @@
 Use the odin-coding skill for package changes, raven-quint for state machines
 and raven-lean for verified algorithms. Work from a reviewed invariant or theorem,
 implement the smallest change that satisfies it, then follow the stages below.
-Keep generated traces and binaries under .raven. Check in a minimized failing
-trace under tests when it becomes a regression test.
+Keep generated traces and binaries in the directory that `bin/raven home`
+prints. Check in a minimized failing trace under tests when it becomes a
+regression test.
 
 Use the homebrew-release skill for Odin CLI archives, GitHub Releases for
 Homebrew, tap formula updates and installation checks.
@@ -52,14 +53,17 @@ and configuration need ordinary tests only.
 Use `python3 -B scripts/migration/formal.py` for individual Lean and Quint
 commands. Keep a model, its transitive imports, the options, tool versions and
 Raven commit together in the evidence key. Cite the result and log. Reuse a
-pass with identical inputs and an intact log. Recheck missing or failed evidence,
+pass with identical inputs and an intact log. Raven shares eligible passes
+between linked worktrees. An individual Lean proof that can read its
+surroundings keeps its evidence key local. Recheck missing or failed evidence,
 or evidence made stale by a change to covered files. Keep the replay against
 the current Odin consumer separate from model checks.
 
 Use `raven quint verify` for invariants and `raven quint refute` for required
 violations (Rust first). Check `raven veil install --check` for ready. Do not
-clean or reinstall the shared installation. Prepare Raven updates in a
-separate worktree. Keep the gitlink, exact bootstrap pin, compiler input
+clean or reinstall the shared installation. Change `vendor/raven` only in a
+slice that names it. Prepare Raven updates in a separate worktree.
+Keep the gitlink, exact bootstrap pin, compiler input
 list and pin tests in one reviewed change. Only use a revision on Raven's
 main branch. Compare old and new verdicts with the same obligations. Report
 any difference and retain the original evidence. A missing engine leaves
@@ -74,6 +78,42 @@ checks in parallel with at most two heavy jobs across checkouts, long jobs
 last. Reviews read implementation logs first. Do not run a complete test in
 review. Defer the full suite to final integration and cite the deferred gates.
 
+## Time budget
+
+A slow check is a defect of the check. On an otherwise idle machine the complete
+test takes at most 30 minutes, at most 10 when nothing changed, and one task at
+most 5. When a check exceeds this, measure what its time is spent on and remove
+work before running more of it in parallel. State the cause in the report.
+Noko does not meet this yet. `docs/migration/raven-owner-plan.md` has the order of repair.
+
+- After a failure repeat only the checks that failed or whose inputs changed. A
+  script or agent workflow that retries follows the same rule.
+- Run new models and proofs through one `raven verify`, never one after another
+  in a list of commands. The owner plan lists the direct calls that remain.
+- Compile a package once for each set of compile-time flags and select its tests
+  at run time.
+- Injected faults prove that a check can fail. Run them when that check changed,
+  on request, and before a release. Before the whole test, look for fault
+  controls whose text the change removed: this takes seconds.
+- Run one whole test of the repository at a time on a machine. An agent never
+  starts one to prove its own change, and it leaves no process behind.
+- Run the complete test of a joined branch before the next branch is joined. A
+  running test is not clean because its log shows no failure yet.
+- Take the number and names of tests from the source, never from a fixed count.
+- The commit message of a repair has lines `Problem:`, `Cause:`, `Fix:` and
+  `Checked:`, with numbers before and after and with what was not checked.
+- One whole test of a repository at a time on a machine. An agent never starts one
+  to prove its own change, and it leaves no process behind.
+- Before the whole test look for fault controls whose text the change removed. This
+  takes seconds, and the whole test would find them an hour later.
+- Take the number and names of tests from the source. Never write a fixed count
+  that every new test has to change.
+- Run the complete test of a joined branch before the next branch is joined.
+- A whole test reports failures while it runs. Do not call a running test clean
+  because its log shows none yet.
+- The commit message of a repair has lines `Problem:`, `Cause:`, `Fix:` and
+  `Checked:`, with numbers before and after and with what was not checked.
+
 ## Temporary files
 
 Resolve `root=$(python3 -B scripts/odin_paths.py)` before changing HOME.
@@ -82,7 +122,8 @@ defaults to `$HOME/.builds/odin`. The hash is the first 12 hexadecimal digits
 of SHA-256 of the canonical absolute checkout path. Never hardcode a checkout
 name in the build root. For isolated runs use `mktemp -d "$root/run.XXXXXXXX"`.
 Point TMPDIR, TMP and TEMP at that private run directory and clean up only
-that run on exit. Keep Raven traces and verification binaries under `.raven`.
+that run on exit. Raven traces and verification binaries go in the directory
+that `bin/raven home` prints.
 
 Use `python3 -B scripts/odin_paths.py --logical` to display paths through
 the configured root, including `~/.builds` symlinks. The default form returns

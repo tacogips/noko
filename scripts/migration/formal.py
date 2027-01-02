@@ -95,9 +95,69 @@ def sources(path, seen):
             previous = token
 
 
-def source_inputs(spec, roots=()):
+LEAN_IMPORT = re.compile(
+    r"(?m)^[ \t]*(?:public[ \t]+)?(?:meta[ \t]+)?import[ \t]+"
+    r"(?:all[ \t]+)?([A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*)(?=[ \t\r\n]|$)"
+)
+LEAN_COMMENT_OR_STRING = re.compile(r'--[^\n]*|/-|"(?:[^"\\]|\\.)*"')
+LEAN_COMMENT_ENDS = re.compile(r"/-|-/")
+LEAN_TOOLCHAIN_MODULES = {"Init", "Std", "Lean", "Lake"}
+
+
+def lean_import_text(text):
+    """Mask comments and strings, retaining newlines for header matching."""
+    pieces, start = [], 0
+    while match := LEAN_COMMENT_OR_STRING.search(text, start):
+        pieces.append(text[start:match.start()])
+        end = match.end()
+        if match[0] == "/-":
+            depth = 1
+            for token in LEAN_COMMENT_ENDS.finditer(text, end):
+                depth += 1 if token[0] == "/-" else -1
+                if depth == 0:
+                    end = token.end()
+                    break
+            else:
+                end = len(text)
+        pieces.append(re.sub(r"[^\n]", " ", text[match.start():end]))
+        start = end
+    pieces.append(text[start:])
+    return "".join(pieces)
+
+
+def lean_sources(path, seen, roots, active):
+    path = Path(os.path.abspath(path))
+    logical = label(path)
+    if logical in seen:
+        return
+    seen[logical] = file_input(path)
+    resolved = path.resolve()
+    if resolved in active:
+        raise ValueError(f"cyclic Lean input: {path}")
+    for module in LEAN_IMPORT.findall(lean_import_text(path.read_text())):
+        name = Path(module.replace(".", "/") + ".lean")
+        candidates = [path.parent, ROOT, *roots]
+        for parent in path.parents:
+            candidates.extend((parent, parent / "proofs"))
+            if parent == ROOT:
+                break
+        found = False
+        for directory in dict.fromkeys(candidates):
+            source = directory / name
+            if source.is_file():
+                lean_sources(source, seen, roots, active | {resolved})
+                found = True
+            for suffix in (".olean", ".olean.private", ".olean.server", ".ilean"):
+                obj = source.with_suffix(suffix)
+                if obj.is_file():
+                    seen[label(obj.absolute())] = file_input(obj)
+                    found = True
+        if not found and module.split(".")[0] not in LEAN_TOOLCHAIN_MODULES:
+            raise ValueError(f"unresolved Lean import {module} in {path}")
+
+
+def source_inputs(spec, roots=(), *, closure=None):
     files = {}
-    sources(spec, files)
     if spec.suffix == ".lean":
         paths = [spec.parent, *roots]
         for name in ("LEAN_PATH", "RAVEN_LEAN_SRC", "RAVEN_LEAN_OLEAN"):
@@ -108,9 +168,14 @@ def source_inputs(spec, roots=()):
                 break
             if (parent / "proofs").is_dir():
                 paths.append(parent / "proofs")
+        source_root = Path(os.environ.get("RAVEN_LEAN_SRC") or os.environ.get("RAVEN_RUN_DIR") or ".")
+        lean_sources(spec, files, [*paths, source_root], set())
+        if closure is not None:
+            closure.update(files)
         for directory in dict.fromkeys(paths):
             files.update(tree_inputs(directory, LEAN_INPUTS))
     else:
+        sources(spec, files)
         files.update(tree_inputs(spec.parent, (".qnt",)))
     return files
 
@@ -124,6 +189,31 @@ def tool_input(name, override=None):
         return None
     path = Path(executable).absolute()
     return {"invocation": str(path), **file_input(path)}
+
+
+def proof_lean_tool():
+    """Resolve the same installed compiler as Raven's individual proof command."""
+    if os.environ.get("RAVEN_TOOL_LEAN") or not (mise := shutil.which("mise")):
+        return tool_input("lean"), True
+    try:
+        query = subprocess.run([mise, "where", "github:leanprover/lean4"],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, text=True, timeout=5, check=True)
+        if query.stdout.strip():
+            binary = Path(query.stdout.strip()) / "bin/lean"
+            if binary.is_absolute() and binary.is_file() and os.access(binary, os.X_OK):
+                return tool_input("lean", override=str(binary)), True
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return tool_input("lean"), False
+
+
+def native_quint(tool):
+    # The pinned raw release embeds its runtime. Script installations need
+    # the package inventory and Node identity instead.
+    with (ROOT / tool["resolved"]).open("rb") as binary:
+        return binary.read(4) in (b"\x7fELF", b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf",
+                                  b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca")
 
 
 def environment(prefixes):
@@ -210,8 +300,87 @@ def drivers(*paths):
     return {path.name: digest(path) for path in
             (Path(__file__), Path(evidence.__file__), Path(toolhash.__file__), Path(transcripts.__file__), *paths)}
 
+
 def git(directory, *args):
     return subprocess.check_output(["git", "-C", directory, *args], text=True).strip()
+
+
+PLACE_SENSITIVE = re.compile(
+    r"\b(?:IO|EIO|BaseIO|System|FS|include_str|initialize|builtin_initialize|"
+    r"load_dynlib|extern|run_cmd|run_elab|run_meta|run_tac|by_elab|elab|elab_rules|"
+    r"macro|macro_rules|syntax|declare_syntax_cat|simproc|dsimproc|native_decide|"
+    r"implemented_by|unsafe|unsafeIO|unsafeEIO|unsafeBaseIO|__dir__|__file__|set_option)\b"
+    r"|\bmeta\s+import\b|\bnative\s*:|\+native\b|\[\s*(?:init|builtin_init)\b"
+    r"|#(?!(?:print|check)\b)\w+|\bimport\s+(?:all\s+)?(?:Lean|Lake)\b"
+)
+
+
+def sees_place(text):
+    return bool(PLACE_SENSITIVE.search(text))
+
+
+def raven_identity(binary, revision=None, *, found=None):
+    """Use a matching build receipt to ignore the embedded checkout path."""
+    found = found or digest(binary)
+    try:
+        receipt = evidence.read(ROOT / "bin/.raven-bootstrap.json")
+        if receipt["executable"] != found:
+            return found
+        built = {name: receipt[name] for name in ("pin", "sources", "mode", "recipe")}
+        if revision is not None and built["pin"] != revision:
+            return found
+        odin = receipt["odin"]
+        if (not isinstance(odin, list) or len(odin) != 3
+                or not all(isinstance(entry, str) and entry for entry in odin)
+                or not all(isinstance(built[name], str) and built[name] for name in ("pin", "mode", "recipe"))
+                or not isinstance(built["sources"], dict) or not built["sources"]
+                or not all(isinstance(value, str) and value for value in built["sources"].values())):
+            return found
+        built["odin"] = odin[1:]
+    except (OSError, ValueError, KeyError, TypeError):
+        return found
+    return "sources:" + hashlib.sha256(json.dumps(built, sort_keys=True).encode()).hexdigest()
+
+
+def portable_check(record, spec, *, lean_library, closure):
+    """Only normalize the checkout path for direct checks with captured inputs."""
+    argv, opts = record["argv"], record["env"]
+    logical = label(spec.absolute())
+    if (len(argv) != 3 or argv[2] != str(spec) or record["cwd"] != str(ROOT)
+            or Path(logical).is_absolute() or logical not in record["files"]
+            or any(Path(name).is_absolute() or name != entry["resolved"]
+                   for name, entry in record["files"].items())
+            or any(opts.get(name) for name in ("NODE_PATH", "NODE_OPTIONS", "LD_PRELOAD",
+                                               "DYLD_INSERT_LIBRARIES"))):
+        return False
+    if argv[:2] == ["quint", "check"] and spec.suffix == ".qnt":
+        tools = record["tools"]
+        return bool(tools["quint"] and (native_quint(tools["quint"])
+                    or ("quint" in record["distributions"] and tools["node"])))
+    if argv[:2] != ["lean", "prove"] or not lean_library:
+        return False
+    source_root = opts.get("RAVEN_LEAN_SRC")
+    if (any(opts.get(name) for name in ("LEAN_PATH", "LEAN_SYSROOT", "RAVEN_LEAN_VERIFIED",
+                                       "RAVEN_LEAN_OLEAN", "RAVEN_AUDIT_RESULTS"))
+            or (source_root and Path(source_root).resolve() != ROOT)
+            or (os.environ.get("RAVEN_RUN_DIR") and not source_root)):
+        return False
+    for name in closure:
+        path = ROOT / name
+        if path.name.endswith((".olean", ".olean.private", ".olean.server")):
+            return False
+        if path.suffix == ".lean":
+            source = path.read_text()
+            if sees_place(source):
+                return False
+            # Unrecognized imports and external metaprogramming modules stay
+            # local even when comments separate the import and its operand.
+            header = lean_import_text(source)
+            imports = LEAN_IMPORT.findall(header)
+            if ("«" in source or len(imports) != len(re.findall(r"\bimport\b", header))
+                    or any(name.split(".")[0] in {"Lean", "Lake"} for name in imports)):
+                return False
+    return True
 
 
 def fingerprint(argv, spec, timeout, raven, revision, extra=(), *, stream="merged", roots=(),
@@ -219,13 +388,15 @@ def fingerprint(argv, spec, timeout, raven, revision, extra=(), *, stream="merge
     lean = spec.suffix == ".lean"
     docs = docs_eval(argv)
     search = argv[:2] in (["quint", "verify"], ["quint", "refute"])
-    files = source_inputs(spec, roots)
+    closure = set()
+    files = source_inputs(spec, roots, closure=closure)
     for item in extra:
         files.update(tree_inputs(item))
         if not item.exists():
             raise ValueError(f"missing formal input: {item}")
-    opts = environment(("LEAN_", "ELAN_", "RAVEN_LEAN_") if lean else ("QUINT_",))
+    opts = environment(("LEAN_", "ELAN_", "RAVEN_LEAN_", "RAVEN_AUDIT_") if lean else ("QUINT_",))
     tools = {"raven": file_input(raven)}
+    known_lean = False
     if docs:
         path_tool = tool_input("lean", override="lean")
         configured_tool = tool_input("lean")
@@ -234,9 +405,12 @@ def fingerprint(argv, spec, timeout, raven, revision, extra=(), *, stream="merge
                 or any(configured_tool[name] != path_tool[name] for name in ("resolved", "sha256"))):
             raise ValueError("configured Lean differs from the PATH executable")
         tools["lean"] = path_tool
+    elif lean and argv[:2] == ["lean", "prove"]:
+        tools["lean"], known_lean = proof_lean_tool()
     else:
         tools["lean" if lean else "quint"] = tool_input("lean" if lean else "quint")
     distributions = {}
+    lean_library = False
     settings = raven_settings("veil") if search or bounded_veil else raven_settings("lean") if lean else {}
     if lean:
         for name in ("lean-toolchain", "lake-manifest.json"):
@@ -256,6 +430,7 @@ def fingerprint(argv, spec, timeout, raven, revision, extra=(), *, stream="merge
                 if (sysroot / "lib/lean").resolve() != library.resolve():
                     raise ValueError("LEAN_SYSROOT differs from the PATH Lean distribution")
             distributions["lean"] = installed_tree_input("lean", library, LEAN_INPUTS)
+            lean_library = known_lean and library.is_dir()
     else:
         opts.pop("QUINT_HOME", None)
         tools.update(node=tool_input("node"), evaluator=evaluator_inputs())
@@ -276,10 +451,28 @@ def fingerprint(argv, spec, timeout, raven, revision, extra=(), *, stream="merge
                   raven=revision, tools=tools, env=opts, stream=stream, stdin="devnull",
                   cwd=str(Path.cwd().resolve()), settings=settings, distributions=distributions,
                   drivers=drivers())
+    tool = tools["raven"]
+    if (not extra and not roots and not bounded_veil and not generated
+            and (actual is None or actual == tool)
+            and portable_check(record, spec, lean_library=lean_library, closure=closure)):
+        identity = raven_identity(raven, revision, found=tool["sha256"])
+        tools["raven"] = identity
+        if opts.get("RAVEN_LEAN_SRC"):
+            opts["RAVEN_LEAN_SRC"] = "."
+        record.update(cwd=".", argv=[*argv[:2], label(spec.absolute())],
+                      executable=identity if actual is not None else None)
+    elif lean and not docs:
+        record["place"] = str(ROOT)
+        record["home"] = str(Path.home().resolve())
+        if argv[:2] == ["lean", "prove"] and any(
+                sees_place((ROOT / name).read_text()) for name in closure if name.endswith(".lean")):
+            record["environmentSha256"] = evidence.key(dict(os.environ))
     if docs:
         # Bind inherited settings outside the usual formal allowlist without
         # copying arbitrary environment values into the evidence store.
         record["environmentSha256"] = evidence.key(dict(os.environ))
+    # The approval gate verifies an immutable copy of the current proof.
+    # Do not key the same capture on a new random run directory each time.
     run_dir = os.environ.get("RAVEN_RUN_DIR")
     if run_dir and lean and not docs:
         capture = (Path(run_dir) / "capture").resolve()
@@ -295,10 +488,11 @@ def fingerprint(argv, spec, timeout, raven, revision, extra=(), *, stream="merge
                     counterpart = ROOT / path.relative_to(capture)
                     if not counterpart.is_file() or digest(counterpart) != files[name]["sha256"]:
                         raise ValueError("captured Lean root no longer matches checkout")
-            files = {name: value for name, value in files.items()
-                     if not (Path(name).is_absolute() and Path(name).is_relative_to(capture))}
-            files.update(compare)
-            record.update(files=files, argv=[str(logical) if arg == str(spec) else arg for arg in argv])
+            if "environmentSha256" not in record:
+                files = {name: value for name, value in files.items()
+                         if not (Path(name).is_absolute() and Path(name).is_relative_to(capture))}
+                files.update(compare)
+                record.update(files=files, argv=[str(logical) if arg == str(spec) else arg for arg in argv])
     if generated:
         if len(extra) != 2 or spec.read_bytes() != b"".join(path.read_bytes() for path in extra):
             raise ValueError("generated Lean program differs from its reviewed source and template")
@@ -647,7 +841,11 @@ def selected_raven():
     output = os.environ.get("RAVEN_OUTPUT_DIR")
     if output and (Path(output) / "raven").is_file():
         return Path(output).resolve() / "raven", vendor
-    return ROOT / ".raven/raven", vendor
+    installed = ROOT / "bin/raven"
+    if not installed.is_file():
+        raise ValueError("bin/raven is missing, run: mise run noko:raven-bootstrap")
+    output = subprocess.check_output([installed, "home", "--project", ROOT], cwd=ROOT, text=True)
+    return Path(output.removesuffix("\n")) / "raven", vendor
 
 
 def selected_revision(owner):

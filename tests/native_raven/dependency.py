@@ -13,6 +13,7 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 import check_modes
+from quint_version import pinned_quint_version
 import test_completion
 
 PIN = "9c689bf12b316b184138447ec91661d797d20ef4"
@@ -55,7 +56,7 @@ def run(root, env, *command, timeout=3600, check=True, capture=False):
     return result
 
 
-def stage(base):
+def stage(base, lean_bin, quint):
     project = base / "raven dependency"
     project.mkdir()
     home = base / "home"
@@ -63,7 +64,10 @@ def stage(base):
     temp = base / "tmp"
     temp.mkdir(mode=0o700)
     env = dict(os.environ, HOME=str(home), XDG_CONFIG_HOME=str(home / "config"),
-               RAVEN_BUILD_ROOT=str(base / "outputs"), TMPDIR=str(temp), TMP=str(temp), TEMP=str(temp))
+               PATH=os.pathsep.join((str(lean_bin), str(quint.parent), os.environ["PATH"])),
+               RAVEN_TOOL_LEAN=str(lean_bin / "lean"), RAVEN_TOOL_QUINT=str(quint),
+               RAVEN_BUILD_ROOT=str(base / "outputs"), ODIN_CHECK_CONTROLS="1",
+               TMPDIR=str(temp), TMP=str(temp), TEMP=str(temp))
     run(project, env, "git", "init", "-q")
     run(project, env, "git", "fetch", "--no-tags", ROOT / "vendor/raven", PIN, REFERENCE)
     run(project, env, "git", "checkout", "--detach", PIN)
@@ -71,6 +75,7 @@ def stage(base):
     run(project, env, "git", "cat-file", "-e", REFERENCE + "^{commit}")
     _authenticated_fifo(project / "cli")
     boot = base / "raven-boot"
+    run(project, env, "odin", "check", "cli", "-vet")
     run(project, env, "odin", "build", "cli", check_modes.tool(), f"-out:{boot}")
     run(project, env, boot, "install", project / "bin")
     run(project, env, project / "bin/raven", "builds", "prepare")
@@ -79,20 +84,31 @@ def stage(base):
 
 def native_commands(project):
     manifest = tomllib.loads((project / "mise.toml").read_text())
-    for line in manifest["tasks"]["test:native-helpers"]["run"]:
-        command = shlex.split(line)
-        if command[:2] == ["odin", "test"]:
-            command = [arg for arg in command if not arg.startswith("-o:")]
-            command.extend((check_modes.tool(), "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"))
-        elif command[0] == "python":
-            command[0] = sys.executable
-        elif command[:2] != ["odin", "check"]:
-            raise ValueError(f"unexpected pinned test command: {line}")
-        yield command
+    tasks = manifest["tasks"]
+    suite = tasks["test:native-helpers"]
+    for name in [*suite["depends"], "test:native-helpers"]:
+        commands = tasks[name]["run"]
+        for line in [commands] if isinstance(commands, str) else commands:
+            yield native_command(line)
     for script in ("tests/build_paths.py", "tests/builds_run_edges.py"):
         yield [sys.executable, "-B", script]
     yield ["odin", "test", "formal", "-vet", check_modes.tool(), "-out:.raven/formal-unit",
            "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"]
+
+
+def native_command(line):
+    command = shlex.split(line)
+    if command[:2] == ["odin", "test"]:
+        command = [arg for arg in command if not arg.startswith("-o:")]
+        command.append(check_modes.tool())
+        memory_flag = "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"
+        if memory_flag not in command:
+            command.append(memory_flag)
+    elif command[0] == "python":
+        command[0] = sys.executable
+    elif command[:2] != ["odin", "check"]:
+        raise ValueError(f"unexpected pinned test command: {line}")
+    return command
 
 
 def _require(condition, message):
@@ -219,10 +235,11 @@ def _run_fifo(project: Path, env: dict[str, str]) -> None:
     (cli / PATHS_FILE).write_bytes(staged)
     _verify_fifo(cli, original, identity, roster, fixture)
 
-    result = run(project, env, "odin", "test", "cli", check_modes.tool(),
-                 "-define:ODIN_TEST_TRACK_MEMORY=false", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
-                 f"-define:ODIN_TEST_NAMES={FIFO_NAME}",
-                 "-out:.raven/noko-fifo", timeout=90, capture=True)
+    binary = ".raven/noko-fifo"
+    run(project, env, "odin", "build", "cli", "-build-mode:test", check_modes.tool(),
+        "-define:ODIN_TEST_TRACK_MEMORY=false", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
+        f"-out:{binary}", timeout=90)
+    result = run(project, env, binary, f"-tests:main.{FIFO_NAME}", timeout=90, capture=True)
     output = (result.stdout or b"").decode("utf-8", "replace")
     problem = test_completion.problem(output, 1, result.returncode)
     _require(problem is None, f"FIFO test completion: {problem}")
@@ -232,15 +249,27 @@ def _run_fifo(project: Path, env: dict[str, str]) -> None:
 
 
 def main():
+    lean_install = subprocess.check_output(["mise", "where", "github:leanprover/lean4"],
+                                           cwd=ROOT, text=True, timeout=1800).strip()
+    lean_bin = Path(lean_install) / "bin"
+    if not lean_bin.is_absolute() or not os.access(lean_bin / "lean", os.X_OK):
+        raise ValueError(f"pinned Lean executable is missing from {lean_bin}")
+    quint = Path(subprocess.check_output(["mise", "which", "quint"], cwd=ROOT,
+                                         text=True, timeout=60).strip())
+    if not quint.is_absolute() or not os.access(quint, os.X_OK):
+        raise ValueError(f"pinned Quint executable is missing from {quint}")
+    version = run(ROOT, os.environ, quint, "--version", timeout=60, capture=True)
+    if version.stdout.decode().strip() != pinned_quint_version(ROOT):
+        raise ValueError("Quint version does not match mise.toml")
     with tempfile.TemporaryDirectory(prefix="native-raven-", dir=os.environ["TMPDIR"]) as scratch:
         base = Path(scratch).resolve()
-        project, env = stage(base)
+        project, env = stage(base, lean_bin, quint)
         for command in native_commands(project):
             result = run(project, env, *command, check=False)
             if result.returncode:
                 retry = base / "clean-reproduction"
                 retry.mkdir()
-                copy, retry_env = stage(retry)
+                copy, retry_env = stage(retry, lean_bin, quint)
                 run(copy, retry_env, *command, check=False)
                 result.check_returncode()
         _run_fifo(project, env)

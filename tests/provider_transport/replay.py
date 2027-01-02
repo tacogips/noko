@@ -32,6 +32,7 @@ import tempfile
 from pathlib import Path
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+from quint_version import pinned_quint_version  # noqa: E402
 
 sys.dont_write_bytecode = True
 
@@ -41,7 +42,6 @@ MODEL_MAIN = "session"
 CONSUMER_REL = "tests/provider_transport/consumer"
 PACKAGE_REL = "odin/providertransport"
 TRACE_DEFINE = "-define:PROVIDER_TRANSPORT_TRACE=true"
-MISE = ROOT / "mise.toml"
 
 BASELINE_WITNESSES = 42  # the original design list, a retained minimum and not a cap
 ADDED_WITNESSES = ("early_seal_family_failedTest", "stalled_dial_write_reentryTest")
@@ -508,17 +508,11 @@ class Env:
         return run(args, self.run_dir / log, cwd, self.env, timeout=timeout)
 
 
-def pinned_quint_version():
-    m = re.search(r'\[tools\."github:quint-co/quint"\]\s*\nversion\s*=\s*"([^"]+)"', MISE.read_text())
-    need(m, "mise.toml pins no quint version")
-    return m.group(1)
-
-
 def check_quint(tools):
     code, out = tools.tool(["quint", "--version"], "quint-version.log", timeout=120)
     need(code == 0, "quint is not available (run under raven builds run)")
-    want = pinned_quint_version()
-    need(want in out, f"quint version {out.strip()!r} is not the pinned {want}")
+    want = pinned_quint_version(ROOT)
+    need(out.strip() == want, "quint version does not match mise.toml (see quint-version.log)")
     code, _ = tools.tool(["quint", "typecheck", MODEL], "quint-typecheck.log", timeout=600)
     need(code == 0, "Session.qnt does not typecheck, see quint-typecheck.log")
     return want

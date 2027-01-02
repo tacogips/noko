@@ -3,6 +3,7 @@ from collections import Counter
 import concurrent.futures
 from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 import io
+import importlib.util
 import json
 import multiprocessing
 import os
@@ -66,6 +67,62 @@ class PrivateEnvironmentTests(unittest.TestCase):
                 scratch.mkdir()
                 env = runner.private_environment(str(scratch), dict(base, RAVEN_VEIL_HOME="~/override-veil"))
                 self.assertEqual(env["RAVEN_VEIL_HOME"], str(real_home / "override-veil"))
+
+
+    def check_sdk_copy(self, module, root):
+        real_home = root / "user"
+        memo = real_home / ".cache/raven/apple"
+        memo.mkdir(parents=True)
+        (memo / "finished").write_bytes(b"SDK")
+        (memo / ".new.x").write_bytes(b"unfinished")
+        scratch = root / "default"
+        scratch.mkdir()
+        with patch.object(Path, "home", return_value=real_home):
+            env = module.private_environment(str(scratch), {})
+        self.assertIn("NOKO_RAVEN_CACHE", env, "real Raven cache must survive private HOME")
+        self.assertEqual(Path(env["NOKO_RAVEN_CACHE"]), memo.parent)
+        copied = scratch / "home/.cache/raven/apple"
+        self.assertFalse(copied.is_symlink())
+        self.assertEqual({p.name for p in copied.iterdir()}, {"finished"})
+        self.assertFalse((copied / "finished").is_symlink())
+        self.assertFalse((copied / "finished").samefile(memo / "finished"))
+        self.assertEqual((copied / "finished").read_bytes(), b"SDK")
+
+        nested = root / "nested"
+        nested.mkdir()
+        with patch.object(Path, "home", return_value=scratch / "home"):
+            env = module.private_environment(str(nested), env)
+        self.assertEqual(Path(env["NOKO_RAVEN_CACHE"]), memo.parent)
+        self.assertEqual((nested / "home/.cache/raven/apple/finished").read_bytes(), b"SDK")
+
+        incomplete = root / "incomplete"
+        incomplete.mkdir()
+        def vanish(source, target, **kwargs):
+            target.mkdir(parents=True)
+            (target / "partial").touch()
+            raise FileNotFoundError(source / "finished")
+        with patch.object(module.shutil, "copytree", side_effect=vanish):
+            module.private_environment(str(incomplete), env)
+        self.assertFalse((incomplete / "home/.cache/raven/apple").exists())
+
+    def test_private_home_copies_only_finished_sdk_memo(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            self.check_sdk_copy(runner, Path(scratch).resolve())
+
+    def test_missing_cache_variable_mutation(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch).resolve()
+            source = Path(runner.__file__).read_text()
+            before = '    env.setdefault("NOKO_RAVEN_CACHE", cache)'
+            self.assertEqual(source.count(before), 1)
+            path = root / "run_checks_mutant.py"
+            path.write_text(source.replace(before, ""))
+            spec = importlib.util.spec_from_file_location(path.stem, path)
+            mutant = importlib.util.module_from_spec(spec)
+            with patch.object(sys, "path", sys.path[:]):
+                spec.loader.exec_module(mutant)
+            with self.assertRaisesRegex(AssertionError, "real Raven cache must survive private HOME"):
+                self.check_sdk_copy(mutant, root)
 
 
 class FakeRunner:

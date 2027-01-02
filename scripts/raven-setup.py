@@ -180,10 +180,6 @@ def inputs(root, odin, mode):
     exact_index(root)
     check_source(root)
     vendor = root / RAVEN
-    upstream = tomllib.loads((vendor / "mise.toml").read_text())["tasks"]["build:raven"]["sources"]
-    declared = tomllib.loads((root / "mise.toml").read_text())["tasks"]["build:raven"]["sources"]
-    if declared != [str(RAVEN / pattern) for pattern in upstream]:
-        raise ValueError("Noko build:raven sources differ from pinned Raven")
     tracked = {}
     directories = {name: {} for name in ("cli", *EMBEDDED_DIRECTORIES)}
     for row in git(vendor, "ls-tree", "-rt", INITIAL_REVISION).splitlines():
@@ -194,6 +190,11 @@ def inputs(root, odin, mode):
         parent, _, leaf = name.rpartition("/")
         if parent in directories:
             directories[parent][leaf] = kind
+    manifest = pinned_blob(vendor / "mise.toml", tracked.get("mise.toml"))
+    upstream = tomllib.loads(manifest.decode("utf-8"))["tasks"]["build:raven"]["sources"]
+    declared = tomllib.loads((root / "mise.toml").read_text())["tasks"]["build:raven"]["sources"]
+    if declared != [str(RAVEN / pattern) for pattern in upstream]:
+        raise ValueError("Noko build:raven sources differ from pinned Raven")
     for name, entries in directories.items():
         directory_path = vendor / name
         physical(directory_path)
@@ -430,7 +431,8 @@ def placement(exe, root, *, prepare=False, local=False):
                 raise ValueError(f"{slot} conflicts with expected output {dest}")
             before[dest] = dest.stat()
         elif os.path.lexists(dest):
-            raise ValueError(f"occupied Raven destination without a matching checkout link: {dest}")
+            # Raven can write to this checkout’s output before its links exist.
+            before[dest] = dest.stat()
     if prepare:
         subprocess.run([exe, "builds", "prepare", "--project", root], cwd=root, check=True)
     for path, info in before.items():

@@ -314,7 +314,7 @@ def tampering(scratch):
 def retired_hako_fingerprint(scratch):
     fixture = Fixture(scratch, "retired-hako")
     current = fixture.root / "vendor/hako/lib/libhako_sqlite.a"
-    retired = fixture.root / "vendor/hako/.raven/libhako_sqlite.a"
+    retired = current.parent.parent / ".raven" / current.name
     for archive in (current, retired):
         archive.parent.mkdir(parents=True)
         archive.write_bytes(b"initial archive")
@@ -328,7 +328,7 @@ def retired_hako_fingerprint(scratch):
 def retired_tls_fingerprint(scratch):
     fixture = Fixture(scratch, "retired-tls")
     current = fixture.root / "vendor/odin-http-client/odin/tls/fixture.odin"
-    retired = fixture.root / "vendor/odin-http-client/.raven/tls/fixture.odin"
+    retired = current.parents[2] / ".raven" / "tls" / current.name
     for source in (current, retired):
         source.parent.mkdir(parents=True)
         source.write_bytes(b"package tls\n// initial\n")

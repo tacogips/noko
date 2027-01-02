@@ -93,6 +93,10 @@ def expected_lock(vendor):
     for op in ROUTES:
         for release in (1, 2):
             lines.append(f"pin {op} {release} {expected_pin(op, release, vendor)}")
+    lines.extend([
+        "old noko.pdf.info 1 c3b2be1e2e4474cfac536f61907de80286fad04cfe5912784075760cbf3b7eca",
+        "old noko.pdf.info 2 cf9b3845f145524ac499524c6cbd8f4f6931745219165d35410f4801c956b448",
+    ])
     return lines
 
 
