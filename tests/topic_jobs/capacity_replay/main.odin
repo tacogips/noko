@@ -35,10 +35,18 @@ OP_NAMES := [Op]string{
 	.Resume = "resume", .Fence = "fence", .Rebind = "rebind", .Revoke = "revoke",
 	.Fence_Queued = "fence_queued", .Fence_Unoffered = "fence_unoffered", .Refuse_Offer = "refuse_offer",
 }
-STAGES := [jobs.Stage]string{"Invalid", "Due", "Queued", "Skipped", "Claimed", "Dispatched", "Finished"}
-OUTCOMES := [jobs.Outcome]string{"None", "Succeeded", "Failed", "Cancelled", "Collapsed", "Overlap", "Stale", "Refused"}
+STAGES := [jobs.Stage]string{
+	.Invalid = "Invalid", .Due = "Due", .Queued = "Queued", .Skipped = "Skipped",
+	.Claimed = "Claimed", .Dispatched = "Dispatched", .Finished = "Finished",
+}
+OUTCOMES := [jobs.Outcome]string{
+	.None = "None", .Succeeded = "Succeeded", .Failed = "Failed", .Cancelled = "Cancelled",
+	.Collapsed = "Collapsed", .Overlap = "Overlap", .Stale = "Stale", .Refused = "Refused",
+}
 FAILURES := [jobs.Failure]string{
-	"Internal", "None", "Usage", "Denied", "Missing", "Conflict", "Busy", "Unsafe", "Corrupt", "Exhausted", "IO", "Unknown",
+	.Internal = "Internal", .None = "None", .Usage = "Usage", .Denied = "Denied",
+	.Missing = "Missing", .Conflict = "Conflict", .Busy = "Busy", .Unsafe = "Unsafe",
+	.Corrupt = "Corrupt", .Exhausted = "Exhausted", .IO = "IO", .Unknown = "Unknown",
 }
 
 Input :: struct {
@@ -451,7 +459,8 @@ topic_control :: proc(r: ^Run, live: jobs.Authority, op: Op) -> (jobs.Result, bo
 
 apply_command :: proc(r: ^Run, a: Input) -> (jobs.Result, bool) {
 	image := r.image
-	live := authority(r, image, a.subject) or_return
+	live, ok := authority(r, image, a.subject)
+	if !ok {return {}, false}
 	if a.grant != 0 {live.generation = a.grant}
 	b := jobs.binding(image, live.subject)
 	if b == nil {return {}, false}
@@ -469,7 +478,8 @@ apply_command :: proc(r: ^Run, a: Input) -> (jobs.Result, bool) {
 	case .Admit_Skip, .Admit_Overlap:
 		outcome := jobs.Outcome.Collapsed if a.op == .Admit_Skip else jobs.Outcome.Overlap
 		return jobs.admit(image, live, material(live, b, 0, i64(a.key)), outcome), true
-	case:
+	case .Claim, .Offer_Open, .Offer_Close, .Dispatch, .Dispatch_Refused, .Finish,
+	     .Fence_Queued, .Fence_Unoffered, .Refuse_Offer:
 		// Select the actual occurrence ID at the trace index. The public call
 		// receives that ID even for a mismatched subject, and owns Missing.
 		id, attempt, run_number: u64
@@ -492,9 +502,10 @@ apply_command :: proc(r: ^Run, a: Input) -> (jobs.Result, bool) {
 		case .Fence_Queued: return jobs.fence_queued(image, live.subject, id), true
 		case .Fence_Unoffered: return jobs.fence_unoffered(image, live.subject, id, attempt), true
 		case .Refuse_Offer: return jobs.refuse_offer(image, live.subject, id, attempt), true
+		case: return {}, false
 		}
+	case: return {}, false
 	}
-	return {}, false
 }
 
 apply_step :: proc(r: ^Run, a: Input) -> bool {
