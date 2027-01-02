@@ -786,6 +786,7 @@ write_during_projection :: proc(user: rawptr, _: ^Projection) {
 Scrubbed :: struct {
 	backing:            mem.Allocator,
 	live, frees, dirty: int,
+	last_free_size:     int,
 }
 
 @(private = "file")
@@ -801,6 +802,7 @@ scrubbed :: proc(
 	if mode == .Free && old_memory != nil {
 		state.frees += 1
 		state.live -= 1
+		state.last_free_size = old_size
 		for b in ([^]u8)(old_memory)[:old_size] {
 			if b != 0 {
 				state.dirty += 1
@@ -1362,7 +1364,7 @@ add_run :: proc(t: ^testing.T, to: Target, identity: string, phase: x.Phase) {
 	testing.expect_value(t, execution_transact(to, identity, true, nil, &seen, keyed_visit), Error.None)
 }
 
-// The image the next view_after_read call publishes.
+// The replacement published by the view's after-read or image-open callback.
 @(private = "file", thread_local)
 swap_path: string
 @(private = "file", thread_local)
@@ -1373,6 +1375,89 @@ swap_test: ^testing.T
 @(private = "file")
 swap_image :: proc() {
 	put_file(swap_test, swap_path, swap_bytes)
+}
+
+@(private = "file")
+expect_close_attempts :: proc(t: ^testing.T, observed: Read_Close_Test, count: int, loc := #caller_location) {
+	testing.expect_value(t, observed.attempts, count, loc = loc)
+	testing.expect_value(t, observed.successes, count, loc = loc)
+}
+
+@(private = "file")
+mark_view_after_read :: proc() {
+	view_after_read = nil
+}
+
+@(private = "file")
+Close_Fault :: enum {Image, Root}
+
+@(private = "file")
+observe_view_close :: proc(
+	t: ^testing.T, f: Fixture, want: View_Want, pin: ^Root_Pin,
+	faults: bit_set[Close_Fault], images, roots: int, why: Error,
+	reached_after_read := false, after_open: proc() = nil, profile := "local",
+	allocator := context.allocator, loc := #caller_location,
+) -> View {
+	image := Read_Close_Test{force_failure = .Image in faults}
+	root := Read_Close_Test{force_failure = .Root in faults}
+	// lifetime: both observations are borrowed during this call and cleared before return.
+	image_close_test, view_root_close_test = &image, &root
+	image_after_open, view_after_read = after_open, mark_view_after_read
+	defer {
+		image_close_test, view_root_close_test = nil, nil
+		image_after_open, view_after_read = nil, nil
+	}
+	v := read_view(f.root, profile, want, pin, allocator)
+	expect_close_attempts(t, image, images, loc)
+	expect_close_attempts(t, root, roots, loc)
+	testing.expect(t, image_after_open == nil, loc = loc)
+	testing.expect_value(t, view_after_read == nil, reached_after_read, loc = loc)
+	testing.expect_value(t, v.error, why, loc = loc)
+	if why != .None {
+		testing.expect(t, v.items == nil && v.history == nil && !v.found && v.selected == 0, loc = loc)
+		testing.expect(t, v.environment == (Env{}) && v.keys == (Item_Keys{}), loc = loc)
+		testing.expect(t, v.allocator.procedure == allocator.procedure && v.allocator.data == allocator.data, loc = loc)
+	}
+	return v
+}
+
+// The fixture store starts empty and only a committed image may appear.
+@(private = "file")
+expect_store_contents :: proc(t: ^testing.T, f: Fixture, has_image: bool, loc := #caller_location) {
+	dir := posix.opendir(cpath(f.root))
+	if !testing.expect(t, dir != nil, loc = loc) { return }
+	images := 0
+	for {
+		posix.set_errno(.NONE)
+		entry := posix.readdir(dir)
+		if entry == nil {
+			testing.expect(t, posix.errno() == .NONE, loc = loc)
+			break
+		}
+		name := string(cstring(&entry.d_name[0]))
+		if name == "." || name == ".." { continue }
+		testing.expect_value(t, name, IMAGE_NAME, loc = loc)
+		images += 1
+	}
+	testing.expect(t, posix.closedir(dir) == .OK, loc = loc)
+	testing.expect_value(t, images, 1 if has_image else 0, loc = loc)
+}
+
+@(private = "file")
+view_close_on_empty_store :: proc(t: ^testing.T, f: Fixture, want: View_Want) {
+	pin: Root_Pin
+	invalid := observe_view_close(t, f, want, &pin, {.Image, .Root}, 0, 0, .Invalid_Input, profile = "")
+	testing.expect(t, pin == (Root_Pin{}))
+	view_release(&invalid)
+
+	failed := observe_view_close(t, f, want, &pin, {.Root}, 0, 1, .IO, reached_after_read = true)
+	view_release(&failed)
+	captured, why := root_identity(f.root)
+	testing.expect(t, why == .None && pin == captured && pin.inode != 0)
+	expect_store_contents(t, f, false)
+	empty := read_view(f.root, "local", want, &pin)
+	testing.expect(t, empty.error == .None && empty.items == nil && !empty.found)
+	view_release(&empty)
 }
 
 // One generation: both names and the run count belong to the same image.
@@ -1397,6 +1482,148 @@ expect_generation :: proc(t: ^testing.T, v: View, name: string, runs: int, loc :
 	}
 }
 
+@(private = "file")
+expect_view_detail :: proc(t: ^testing.T, v: ^View) {
+	at := 0
+	name, more := d.env_next(&v.environment, &at)
+	testing.expect(t, more && name.name == "TOKEN" && name.value == "")
+	_, extra := d.env_next(&v.environment, &at)
+	testing.expect(t, !extra)
+	testing.expect(t, v.keys.defaults.count == 1 && key_name(&v.keys.defaults, 0) == "a")
+	testing.expect(t, v.keys.patches.count == 1 && key_name(&v.keys.patches, 0) == "n")
+}
+
+@(private = "file")
+view_close_on_populated_store :: proc(t: ^testing.T, f: Fixture, want: View_Want, first: string) {
+	for faults in ([?]bit_set[Close_Fault]{{.Image}, {.Root}, {.Image, .Root}}) {
+		pin: Root_Pin
+		state := Scrubbed{backing = context.allocator}
+		allocator := context.allocator
+		check_wipe := .Image in faults && .Root not_in faults
+		if check_wipe { allocator = {scrubbed, &state} }
+		failed := observe_view_close(t, f, want, &pin, faults, 1, 1, .IO,
+			reached_after_read = .Image not_in faults, allocator = allocator)
+		view_release(&failed)
+		if check_wipe {
+			testing.expect(t, state.frees == 1 && state.dirty == 0 && state.live == 0)
+			testing.expect_value(t, state.last_free_size, len(first))
+		}
+		testing.expect(t, pin.inode != 0)
+		testing.expect_value(t, image_of(f), first)
+		expect_store_contents(t, f, true)
+		reopened := read_view(f.root, "local", want, &pin)
+		expect_generation(t, reopened, "first", 1)
+		expect_view_detail(t, &reopened)
+		view_release(&reopened)
+	}
+}
+
+@(private = "file")
+view_close_on_unlinked_image :: proc(t: ^testing.T, f: Fixture, want: View_Want, first, second: string) {
+	swap_bytes = second
+	defer swap_bytes = ""
+	for fail_close in ([2]bool{true, false}) {
+		put_file(t, swap_path, first)
+		view_reads = 0
+		pin: Root_Pin
+		if fail_close {
+			failed := observe_view_close(t, f, want, &pin, {.Image}, 1, 1, .IO, after_open = swap_image)
+			view_release(&failed)
+		} else {
+			retried := observe_view_close(t, f, want, &pin, {}, 2, 1, .None,
+				reached_after_read = true, after_open = swap_image)
+			expect_generation(t, retried, "second", 2)
+			expect_view_detail(t, &retried)
+			view_release(&retried)
+		}
+		testing.expect_value(t, view_reads, 1)
+		testing.expect_value(t, image_of(f), second)
+		expect_store_contents(t, f, true)
+	}
+}
+
+@(private = "file")
+view_close_preserves_earlier_errors :: proc(t: ^testing.T, f: Fixture, want: View_Want, first: string) {
+	put_file(t, swap_path, first, 0o644)
+	unsafe := observe_view_close(t, f, want, nil, {.Image, .Root}, 1, 1, .Unsafe)
+	view_release(&unsafe)
+	put_file(t, swap_path, "")
+	empty := observe_view_close(t, f, want, nil, {.Image, .Root}, 1, 1, .Corrupt)
+	view_release(&empty)
+	put_file(t, swap_path, "malformed")
+	bad_db := observe_view_close(t, f, want, nil, {.Root}, 1, 1, .Corrupt, reached_after_read = true)
+	view_release(&bad_db)
+
+	put_file(t, swap_path, first)
+	state := Failing{backing = context.allocator, remaining = 0}
+	exhausted := observe_view_close(t, f, want, nil, {.Image, .Root}, 1, 1, .Resource,
+		allocator = mem.Allocator{failing_proc, &state})
+	view_release(&exhausted)
+	testing.expect_value(t, state.outstanding, 0)
+	testing.expect_value(t, image_of(f), first)
+	expect_store_contents(t, f, true)
+}
+
+@(private = "file")
+count_close_admission :: proc(ctx: rawptr, workflow: string, scope: Workflow_Scope) -> (Binding, Error) {
+	calls := (^int)(ctx)
+	calls^ += 1
+	allowed := "report"
+	return admit_named(&allowed, workflow, scope)
+}
+
+@(private = "file")
+image_close_stops_locked_callers :: proc(t: ^testing.T, f: Fixture, pin: Root_Pin) {
+	user := target(f)
+	before := strings.clone(image_of(f), context.temp_allocator)
+	image := Read_Close_Test{force_failure = true}
+	defer image_close_test = nil
+
+	seen: Seen
+	// lifetime: image belongs to this frame and is borrowed during each operation.
+	image_close_test = &image
+	why := project_pinned(user, "alpha", pin, record_projection, &seen)
+	image_close_test = nil
+	expect_close_attempts(t, image, 1)
+	testing.expect_value(t, why, Error.IO)
+	testing.expect_value(t, seen.calls, 0)
+	testing.expect_value(t, image_of(f), before)
+	testing.expect_value(t, project_pinned(user, "alpha", pin, record_projection, &seen), Error.None)
+	testing.expect_value(t, seen.calls, 1)
+
+	k := Keyed{change = select_change(2)}
+	image = {force_failure = true}
+	image_close_test = &image
+	why = execution_transact(user, "alpha", true, nil, &k, keyed_visit)
+	image_close_test = nil
+	expect_close_attempts(t, image, 1)
+	testing.expect_value(t, why, Error.IO)
+	// A visit to this fixture reports the next session.
+	testing.expect(t, k.next == 0 && k.source == "" && k.history == 0 && !k.selection.present)
+	testing.expect_value(t, image_of(f), before)
+
+	admissions := 0
+	op := create_op(f, "close-recovery")
+	op.admit, op.admit_ctx = count_close_admission, &admissions
+	image = {force_failure = true}
+	image_close_test = &image
+	r := execute(user, op)
+	image_close_test = nil
+	expect_close_attempts(t, image, 1)
+	testing.expect_value(t, r.error, Error.IO)
+	testing.expect(t, r.items == nil && r.keys == nil && !r.has_more && !r.removed &&
+		r.identity == (Text{}) && r.revision == 0)
+	result_release(&r)
+	testing.expect_value(t, admissions, 0)
+	testing.expect_value(t, image_of(f), before)
+	expect_store_contents(t, f, true)
+
+	testing.expect_value(t, execution_transact(user, "alpha", true, nil, &k, keyed_visit), Error.None)
+	testing.expect(t, k.next != 0)
+	expect(t, user, op, .None, 1)
+	testing.expect_value(t, admissions, 1)
+}
+
 @(test)
 a_view_is_one_coherent_image :: proc(t: ^testing.T) {
 	f := fixture(t)
@@ -1406,6 +1633,7 @@ a_view_is_one_coherent_image :: proc(t: ^testing.T) {
 	empty := read_view(f.root, "local", want, nil)
 	testing.expect(t, empty.error == .None && empty.items == nil && !empty.found)
 	view_release(&empty)
+	view_close_on_empty_store(t, f, want)
 
 	create := create_op(f, "alpha")
 	create.display_name = "first"
@@ -1427,6 +1655,13 @@ a_view_is_one_coherent_image :: proc(t: ^testing.T) {
 
 	swap_test = t
 	swap_path = fmt.tprintf("%s/%s", f.root, IMAGE_NAME)
+	defer {
+		swap_test = nil
+		swap_path, swap_bytes = "", ""
+	}
+	view_close_on_unlinked_image(t, f, want, first, second)
+	view_close_preserves_earlier_errors(t, f, want, first)
+	view_close_on_populated_store(t, f, want, first)
 	put_file(t, swap_path, first)
 	view_after_read = swap_image
 	defer view_after_read = nil
@@ -1439,13 +1674,7 @@ a_view_is_one_coherent_image :: proc(t: ^testing.T) {
 		testing.expect_value(t, view_reads, 1)
 		expect_generation(t, v, "first" if generation == 1 else "second", generation)
 		if i == 0 {
-			at := 0
-			name, more := d.env_next(&v.environment, &at)
-			testing.expect(t, more && name.name == "TOKEN" && name.value == "")
-			_, extra := d.env_next(&v.environment, &at)
-			testing.expect(t, !extra)
-			testing.expect(t, v.keys.defaults.count == 1 && key_name(&v.keys.defaults, 0) == "a")
-			testing.expect(t, v.keys.patches.count == 1 && key_name(&v.keys.patches, 0) == "n")
+			expect_view_detail(t, &v)
 		}
 		view_release(&v)
 	}
@@ -1458,9 +1687,11 @@ a_view_is_one_coherent_image :: proc(t: ^testing.T) {
 	testing.expect(t, posix.mkdir(cpath(f.root), transmute(posix.mode_t)u16(0o700)) == .OK)
 	put_file(t, swap_path, second)
 	view_reads = 0
-	refused := read_view(f.root, "local", want, &pin)
+	expected_pin := pin
+	refused := observe_view_close(t, f, want, &pin, {.Root}, 0, 1, .Unsafe)
 	testing.expect(t, refused.error == .Unsafe && refused.items == nil && refused.history == nil)
 	testing.expect_value(t, view_reads, 0)
+	testing.expect(t, pin == expected_pin)
 	view_release(&refused)
 	testing.expect(t, posix.unlink(cpath(swap_path)) == .OK)
 	testing.expect(t, posix.rmdir(cpath(f.root)) == .OK)
@@ -1509,4 +1740,6 @@ a_view_is_one_coherent_image :: proc(t: ^testing.T) {
 		}
 	}
 	testing.expect(t, succeeded)
+
+	image_close_stops_locked_callers(t, f, pin)
 }

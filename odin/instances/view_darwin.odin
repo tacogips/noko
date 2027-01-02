@@ -43,6 +43,8 @@ when ODIN_TEST {
 	// Runs once a view of this thread holds its image.
 	@(private, thread_local)
 	view_after_read: proc()
+	@(private, thread_local)
+	view_root_close_test: ^Read_Close_Test
 }
 
 // pin is the store the caller first saw: an empty one is filled, and a root
@@ -60,12 +62,27 @@ read_view :: proc(root, profile: string, want: View_Want, pin: ^Root_Pin, alloca
 @(private = "file")
 view_fill :: proc(root, profile: string, want: View_Want, pin: ^Root_Pin, v: ^View) -> Error {
 	if !path_ok(root) || !public_id(profile) || (want.set && !public_id(want.identity)) {return .Invalid_Input}
+	dir, device, why := open_root(root)
+	if why != .None {return why}
+	earlier := view_fill_image(dir, device, profile, want, pin, v)
+	closed := close_fd(dir)
+	when ODIN_TEST {
+		if observed := view_root_close_test; observed != nil {
+			observed.attempts += 1
+			if closed {observed.successes += 1}
+			if observed.force_failure {closed = false}
+		}
+	}
+	if earlier != .None {return earlier}
+	if !closed {return .IO}
+	return .None
+}
+
+@(private = "file")
+view_fill_image :: proc(dir: i32, device: u64, profile: string, want: View_Want, pin: ^Root_Pin, v: ^View) -> Error {
 	// lifetime: backing outlives every use of scrub, all inside this call.
 	backing := v.allocator
 	scrub := mem.Allocator{procedure = wiping, data = &backing}
-	dir, device, why := open_root(root)
-	if why != .None {return why}
-	defer _ = close_fd(dir)
 	if pin != nil {
 		meta, ok := fd_meta(dir)
 		if !ok {return .IO}
