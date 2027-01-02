@@ -127,6 +127,14 @@ fixture_service_perform :: proc(_: ^transport.Client, request: transport.Request
 		return fixture_reply(`{"name":"projects/123/operations/op","done":false}`)
 	case "https://serviceusage.googleapis.com/v1/projects/123/operations/op":
 		if request.method != .GET || !os.exists(token) || !fixture_log(home, "poll-enable\n") {return {}, failed}
+		if fixture_switch(home, "pending-first") {
+			seen, seen_err := strings.concatenate({home, "/pending-first-seen"}, context.temp_allocator)
+			if seen_err != nil {return {}, failed}
+			if !os.exists(seen) {
+				if os.write_entire_file(seen, "") != nil {return {}, failed}
+				return fixture_reply(`{"name":"projects/123/operations/op","done":false}`)
+			}
+		}
 		if fixture_switch(home, "swap-poll") {
 			return fixture_reply(`{"name":"projects/999/operations/other","done":true,"response":{}}`)
 		}

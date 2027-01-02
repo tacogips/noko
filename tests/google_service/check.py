@@ -15,7 +15,17 @@ sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "odin/catalog"))
 import check_modes
 from fixture_fds import fd_env, fixture_fds
-from stored import stored_mutations
+from stored import (
+    ENABLE_BASE,
+    ENABLE_RECOVERY_EVENTS,
+    ENABLE_STALE_EVENTS,
+    ENABLE_SUCCEEDED,
+    ENABLE_SUCCESS_EVENTS,
+    ENABLE_TARGET,
+    assert_enable_checkpoint,
+    assert_enable_preview,
+    stored_mutations,
+)
 
 SUITE = Path("tests/google_service")
 SERVICE = Path("odin/connectors/googleservice")
@@ -158,6 +168,45 @@ def marker_race(output, scratch):
     return []
 
 
+def direct_enable_pending(operation, scratch, *, stale=False):
+    label = "direct-enable-pending-stale" if stale else "direct-enable-pending-success"
+    home = scratch / label
+    operation(home, f"{label}-seed", ["fixture-seed"], 0)
+    base = [*ENABLE_BASE, *ENABLE_TARGET]
+    approval = operation(home, f"{label}-plan", [*base, "--plan"], 0)
+    assert_enable_preview(home, f"{label}-plan", approval)
+    (home / "pending-first").touch()
+    if stale:
+        (home / "swap-poll").touch()
+
+    events = ENABLE_STALE_EVENTS if stale else ENABLE_SUCCESS_EVENTS
+    approval_id = approval["id"]
+    approved = [*base, "--apply", approval_id, "--confirm", approval["confirmation"]]
+    applied = operation(home, f"{label}-apply", approved, 4 if stale else 0, raw=True)
+    assert_enable_checkpoint(home, f"{label}-apply", approval_id, events,
+                             saved=False, terminal=not stale)
+    assert applied == (b'{"status":"outcome_unknown"}\n' if stale else ENABLE_SUCCEEDED)
+
+    refused = operation(home, f"{label}-replay", approved, 3, raw=True)
+    assert_enable_checkpoint(home, f"{label}-replay", approval_id, events,
+                             saved=False, terminal=not stale)
+    assert refused == b"noko: google-service: intent already consumed or unavailable\n"
+
+    if stale:
+        (home / "swap-poll").unlink()
+        events = ENABLE_RECOVERY_EVENTS
+    status_args = [*ENABLE_BASE, "--status", approval_id]
+    reply = operation(home, f"{label}-intent-status", status_args, 0, raw=True)
+    assert_enable_checkpoint(home, f"{label}-intent-status", approval_id, events,
+                             saved=False, terminal=True)
+    assert reply == ENABLE_SUCCEEDED
+    if stale:
+        reply = operation(home, f"{label}-intent-status-cached", status_args, 0, raw=True)
+        assert_enable_checkpoint(home, f"{label}-intent-status-cached", approval_id, events,
+                                 saved=False, terminal=True)
+        assert reply == ENABLE_SUCCEEDED
+
+
 def shipped_mutations(output, scratch, *, workflow_only=False):
     stage = scratch / "staged"
     cmd = stage / "odin/cmd/noko"
@@ -246,6 +295,9 @@ def shipped_mutations(output, scratch, *, workflow_only=False):
     stored_mutations(operation, scratch, mutation_cases())
     if workflow_only:
         return []
+
+    direct_enable_pending(operation, scratch)
+    direct_enable_pending(operation, scratch, stale=True)
 
     discovery = scratch / "project-discovery"
     operation(discovery, "projects-seed", ["fixture-seed"], 0)

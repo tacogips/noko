@@ -62,8 +62,7 @@ class Journey:
         (self.home / name).write_text(text)
 
     def events(self):
-        transcript = self.home / "transcript"
-        return transcript.read_text().splitlines() if transcript.exists() else []
+        return read_events(self.home)
 
     def results(self, rid):
         folder = self.home / "runs" / f"h-{rid:016x}"
@@ -71,10 +70,19 @@ class Journey:
                 if (data := path.read_bytes()).startswith(b"{")]
 
     def records(self, pattern):
-        files = list(self.home.rglob(pattern))
-        for file in files:
-            assert b"fixture-token" not in file.read_bytes(), file
-        return files
+        return private_records(self.home, pattern)
+
+
+def read_events(home):
+    transcript = home / "transcript"
+    return transcript.read_text().splitlines() if transcript.exists() else []
+
+
+def private_records(home, pattern):
+    files = list(home.rglob(pattern))
+    for file in files:
+        assert b"fixture-token" not in file.read_bytes(), file
+    return files
 
 
 def native_route(name, account, args):
@@ -117,8 +125,103 @@ def descriptor_journeys(operation, scratch, cases):
         assert len(j.records("*.consumed")) == len(j.records("*.terminal-v1")) == 1
 
 
-ENABLE = native_route("services.enable", "writer", ["--project", "123", "--service", "api.example"])
+ENABLE_TARGET = ["--project", "123", "--service", "api.example"]
+ENABLE = native_route("services.enable", "writer", ENABLE_TARGET)
 ENABLE_BASE = command("services.enable", "writer")
+ENABLE_STALE_EVENTS = ["state", "state", "enable", "poll-enable", "poll-enable"]
+ENABLE_SUCCESS_EVENTS = [*ENABLE_STALE_EVENTS, "state"]
+ENABLE_RECOVERY_EVENTS = [*ENABLE_STALE_EVENTS, "poll-enable", "state"]
+ENABLE_SUCCEEDED = b'{"status":"succeeded"}\n'
+
+
+def assert_enable_events(home, label, expected):
+    actual = read_events(home)
+    assert actual == expected, f"{label}: expected events {expected!r}, actual events {actual!r}"
+
+
+def assert_enable_preview(home, label, approval):
+    assert (approval["status"], approval["operation"], approval["account"],
+            approval["project"], approval["service"]) == (
+                "planned", "services.enable", "writer", "123", "api.example"), label
+    assert_enable_events(home, label, ["state"])
+    assert not (home / "pending-first-seen").exists(), label
+
+
+def assert_enable_checkpoint(home, label, approval_id, events, *, saved, terminal):
+    assert_enable_events(home, label, events)
+    assert (home / "enabled").is_file(), label
+    assert (home / "pending-first-seen").is_file(), label
+    for suffix, present in (("consumed", True), ("pending-v1", True),
+                            ("dispatch-v1", saved), ("terminal-v1", terminal)):
+        actual = [path.name for path in private_records(home, f"*.{suffix}")]
+        expected = [f"{approval_id}.{suffix}"] if present else []
+        assert actual == expected, f"{label}: unexpected {suffix} records"
+
+
+def stored_enable_pending(operation, scratch, *, stale=False):
+    label = "enable-pending-stale" if stale else "enable-pending-success"
+    j = Journey(operation, scratch, label)
+    snapshot = j.register("target", ENABLE)
+    approval = j.preview(ENABLE_BASE, snapshot)
+    assert_enable_preview(j.home, f"stored-{label}-plan", approval)
+    assert (approval["snapshot"], approval["step"]) == (snapshot, "effect")
+    right = grant(ENABLE, approval)
+    j.mark("pending-first")
+    if stale:
+        j.mark("swap-poll")
+
+    events = ENABLE_STALE_EVENTS if stale else ENABLE_SUCCESS_EVENTS
+    expected_exit = 1 if stale else 0
+    cause = "ambiguous" if stale else "succeeded"
+    results = [] if stale else [{"status": "succeeded"}]
+
+    def checkpoint(phase, events, *, terminal):
+        assert_enable_checkpoint(j.home, f"stored-{label}-{phase}", approval["id"],
+                                 events, saved=True, terminal=terminal)
+        assert j.results(1) == results, phase
+        assert j.results(2) == [], phase
+
+    def terminal_view(view):
+        assert view["snapshot"] == snapshot
+        assert view["terminal"]["cause"] == cause
+        return view["terminal"]
+
+    applied = j.workflow("apply", "run", 1, *right, snapshot=snapshot, expected=expected_exit)
+    checkpoint("apply", events, terminal=not stale)
+    terminal = terminal_view(applied)
+    if stale:
+        assert len(terminal["uncertain"]) == 1
+
+    resumed = j.workflow("resume", "resume", 1, *right, expected=expected_exit)
+    checkpoint("resume", events, terminal=not stale)
+    assert terminal_view(resumed) == terminal
+    before_recovery = j.workflow("workflow-status", "status", 1)
+    checkpoint("workflow-status", events, terminal=not stale)
+    assert terminal_view(before_recovery) == terminal
+
+    with fixture_fds(j.home) as fds:
+        denied = j.call("replay", ["workflow", "run", "--store", j.home / "runs",
+                                  "--run-id", "2", "--catalog-snapshot", snapshot, *right],
+                        1, fds=fds, raw=True)
+    checkpoint("replay", events, terminal=not stale)
+    assert denied == b"noko: workflow run: denied\n"
+
+    if stale:
+        (j.home / "swap-poll").unlink()
+        events = ENABLE_RECOVERY_EVENTS
+    status_args = [*ENABLE_BASE, "--status", approval["id"]]
+    reply = j.call("intent-status", status_args, raw=True)
+    checkpoint("intent-status", events, terminal=True)
+    assert reply == ENABLE_SUCCEEDED
+    if stale:
+        reply = j.call("intent-status-cached", status_args, raw=True)
+        checkpoint("intent-status-cached", events, terminal=True)
+        assert reply == ENABLE_SUCCEEDED
+        view = j.workflow("workflow-status-after-recovery", "status", 1)
+        checkpoint("workflow-status-after-recovery", events, terminal=True)
+        assert terminal_view(view) == terminal
+        assert view["revision"] == before_recovery["revision"]
+        assert view["digest"] == before_recovery["digest"]
 
 
 def frozen_and_refused(operation, scratch):
@@ -260,3 +363,5 @@ def stored_mutations(operation, scratch, cases):
     interruptions(operation, scratch)
     replaced_login(operation, scratch)
     race(operation, scratch)
+    stored_enable_pending(operation, scratch)
+    stored_enable_pending(operation, scratch, stale=True)
