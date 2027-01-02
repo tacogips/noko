@@ -810,3 +810,136 @@ def _read_commands(case: Case, argv: tuple[bytes, ...], stderr: bytes) -> Comman
     _require(all(len(word) == len(literal) for word, literal in zip(argv, expected, strict=True))
              and argv == expected, "unexpected command argv")
     return Commands(_read_command_lines(case, stderr), driver, ld)
+
+
+@dataclass(frozen=True)
+class Split:
+    commands: Commands
+    rows: tuple[Row, ...]
+    loaded: tuple[Load, ...]
+    stdout: bytes
+    dep: bytes
+
+
+_LOAD_PATH_TYPE = type(Path("/"))
+_LOAD_PATH_TEXT = tuple(path.decode("ascii") for path, _ in _LOAD_ENTRIES)
+_SINGLE_STUB_ORDINALS = (212, 341, 370)
+
+
+def _join_read_buckets(rows: tuple[Row, ...]) -> tuple[dict[bytes, list[int]], int]:
+    """Validate decoded record framing and retain each read occurrence."""
+    reads: dict[bytes, list[int]] = {}
+    offset = 0
+    for row in rows:
+        _require(type(row) is tuple and len(row) == 3, "split join row must be an exact triple")
+        start, tag, payload = row
+        _require(type(start) is int and type(tag) is int and type(payload) is bytes,
+                 "split join row fields must have exact types")
+        _require(start == offset, "split join dependency offset mismatch")
+        _require(0 <= tag <= 0xFF and bool(payload), "split join invalid dependency record")
+        offset += len(payload) + 2
+        _require(offset <= _D_LIMIT, "split join dependency exceeds the log limit")
+        if tag == 0x10:
+            reads.setdefault(payload, []).append(start)
+    return reads, offset
+
+
+def _join_load_paths(loaded: tuple[Load, ...]) -> tuple[tuple[str, ...], int]:
+    paths = []
+    offset = 0
+    for load in loaded:
+        _require(type(load) is Load, "split join load must be exact Load")
+        _require(type(load.offset) is int and type(load.path) is _LOAD_PATH_TYPE
+                 and (load.member is None or type(load.member) is bytes),
+                 "split join load fields must have exact types")
+        _require(load.offset == offset, "split join load offset mismatch")
+        path = str(load.path)
+        _require(path.isascii(), "split join load path must be ASCII")
+        offset += len(path) + 1
+        if load.member is not None:
+            offset += len(load.member) + 2
+        _require(offset <= _D_LIMIT, "split join stdout exceeds the log limit")
+        paths.append(path)
+    return tuple(paths), offset
+
+
+def _join_split(argv: tuple[bytes, ...], commands: Commands, rows: tuple[Row, ...],
+                loaded: tuple[Load, ...]) -> None:
+    """Join decoded L occurrences before checking the complete literal schedules."""
+    _require_command_words(argv, len(_L_ARGV), "split join argv")
+    _require(type(commands) is Commands, "split join commands must be exact Commands")
+    driver, ld = commands.driver, commands.ld
+    _require_command_words(driver, len(_L_DRIVER), "split join driver")
+    _require_command_words(ld, len(_L_LD), "split join ld")
+    _require(type(rows) is tuple and len(rows) == len(_D_RECORDS), "unexpected split join rows shape")
+    _require(type(loaded) is tuple and len(loaded) == len(_LOAD_ENTRIES),
+             "unexpected split join loads shape")
+    _require(sum(map(len, argv + driver + ld)) <= _D_LIMIT, "split join words exceed the log limit")
+    reads, dep_length = _join_read_buckets(rows)
+    paths, stdout_length = _join_load_paths(loaded)
+
+    binary = ld[16]
+    _require(ld[15] == b"-o" and driver[84:86] == (b"-o", binary)
+             and argv[8] == b"-out:" + binary and rows[459][1:] == (0x40, binary),
+             "split join output mismatch")
+    _require(sum(tag == 0x40 for _, tag, _ in rows) == 1, "split join output count mismatch")
+    dependency = ld[106]
+    flag = b"-Wl,-t,-dependency_info," + dependency
+    _require(ld[104:106] == (b"-t", b"-dependency_info") and driver[95:97] == (b"-v", flag)
+             and argv[12] == b"-extra-linker-flags:-v " + flag, "split join dependency flag mismatch")
+    archive = ld[112]
+    _require(rows[86][1:] == (0x10, archive) and len(reads.pop(archive, ())) == 1,
+             "split join archive read mismatch")
+
+    objects = {}
+    for driver_index in range(2, 84):
+        ld_index = driver_index + 17
+        path = driver[driver_index]
+        _require(path == ld[ld_index], "split join object operand mismatch")
+        _require(path not in objects, "split join duplicate object operand")
+        objects[path] = (driver_index, ld_index)
+    members = set()
+    for ordinal, (path_text, load) in enumerate(zip(paths, loaded, strict=True), 1):
+        path = path_text.encode("ascii")
+        if ordinal <= 82:
+            _require(load.member is None and objects.pop(path, None) is not None,
+                     "split join object trace mismatch")
+            _require(len(reads.pop(path, ())) == 1, "split join object read mismatch")
+        elif 83 <= ordinal <= 369 and ordinal not in _SINGLE_STUB_ORDINALS:
+            _require(path == archive and bool(load.member), "split join archive member mismatch")
+            _require(load.member not in members, "split join duplicate archive member")
+            members.add(load.member)
+        else:
+            _require(load.member is None, "split join expected plain stub")
+            count = 1 if ordinal in _SINGLE_STUB_ORDINALS else 2
+            _require(len(reads.pop(path, ())) == count, "split join stub read multiplicity mismatch")
+    _require(not objects, "split join unused object operands")
+    _require(not reads, "split join unused dependency reads")
+
+    # The buckets prove occurrence correspondence. Only the literal schedules
+    # can reject a coordinated edit that satisfies all of those relationships.
+    _require(argv == _L_ARGV and driver == _L_DRIVER and ld == _L_LD,
+             "split join literal command mismatch")
+    _require(dep_length == _D_LENGTH
+             and all(row[1:] == expected for row, expected in zip(rows, _D_RECORDS, strict=True)),
+             "split join literal dependency mismatch")
+    _require(stdout_length == _LOAD_LENGTH and paths == _LOAD_PATH_TEXT
+             and all(load.member == member for load, (_, member) in zip(loaded, _LOAD_ENTRIES, strict=True)),
+             "split join literal load mismatch")
+
+
+def _read_split(argv: tuple[bytes, ...], stderr: bytes, stdout: bytes, dep: bytes) -> Split:
+    """Read L's three separate historical channels in memory."""
+    streams = (("stderr", stderr, _L_STDERR_LENGTH), ("stdout", stdout, _LOAD_LENGTH),
+               ("dependency", dep, _D_LENGTH))
+    for name, stream, _ in streams:
+        _require(type(stream) is bytes, f"split {name} must be exact bytes")
+    for name, stream, _ in streams:
+        _require(len(stream) <= _D_LIMIT, f"split {name} exceeds the log limit")
+    for name, stream, size in streams:
+        _require(len(stream) == size, f"unexpected split {name} witness length")
+    commands = _read_commands(Case.L, argv, stderr)
+    loaded = _read_loads(stdout)
+    rows = _read_d(dep)
+    _join_split(argv, commands, rows, loaded)
+    return Split(commands, rows, loaded, stdout, dep)

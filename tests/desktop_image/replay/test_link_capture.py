@@ -1,6 +1,7 @@
 """Check the offline dependency reader and closed link diagnostic."""
-from contextlib import redirect_stderr
-from dataclasses import FrozenInstanceError, asdict
+from collections import Counter
+from contextlib import ExitStack, redirect_stderr
+from dataclasses import FrozenInstanceError, asdict, replace
 from enum import Enum
 from errno import EACCES, ENOTDIR
 from io import StringIO
@@ -65,13 +66,7 @@ class DependencyReaderTests(unittest.TestCase):
     def setUpClass(cls):
         # Serialize the reviewed literals without the reader. The independent
         # witness pin fixes every byte even if the reader's tables drift.
-        raw = bytearray()
-        rows = []
-        for tag, payload in link_capture._D_RECORDS:
-            rows.append((len(raw), tag, payload))
-            raw.extend(bytes((tag,)) + payload + b"\0")
-        cls.raw = bytes(raw)
-        cls.rows = tuple(rows)
+        cls.raw, cls.rows = dependency_fixture()
 
     def test_pinned_witness_decodes_every_row_and_round_trips(self):
         self.assertEqual(len(self.raw), 55997)
@@ -198,37 +193,40 @@ class DependencyReaderTests(unittest.TestCase):
             link_capture._read_d(b"x" * len(self.raw))
 
 
+def load_fixture():
+    # The appendix tables supply names. The test owns ordering and framing.
+    sdk = (b"/Applications/Xcode.app/Contents/Developer/Platforms/"
+           b"MacOSX.platform/Developer/SDKs/MacOSX27.3.sdk")
+    lib = sdk + b"/usr/lib/"
+    frameworks = sdk + b"/System/Library/Frameworks/"
+    archive = (b"/Applications/Xcode.app/Contents/Developer/Toolchains/"
+               b"XcodeDefault.xctoolchain/usr/lib/clang/21/lib/darwin/libclang_rt.osx.a")
+    objects = (b"/Users/taco/noko-recovery-20261227-0838.1rUWluyB/finish-20261231/irimi183/"
+               b".raven/imex189.AOQNG70T/witness/tmp/odin-6l4d2Q/link-closure-")
+    stubs = {
+        212: lib + b"libSystem.tbd",
+        341: lib + b"libm.tbd",
+        370: frameworks + b"Foundation.framework/Foundation.tbd",
+        378: lib + b"libobjc.A.tbd",
+        410: frameworks + b"CoreFoundation.framework/Versions/A/CoreFoundation.tbd",
+    }
+    system_ordinals = (*range(371, 378), *range(379, 410), 411)
+    stubs.update((ordinal, lib + b"system/" + stem + b".tbd")
+                 for ordinal, stem in zip(system_ordinals, link_capture._D_SYSTEM_STEMS, strict=True))
+    non_stubs = iter((
+        *(objects + suffix for suffix in link_capture._LOAD_OBJECT_SUFFIXES),
+        *(archive + b"(" + name + b")" for name in link_capture._LOAD_MEMBERS),
+    ))
+    lines = tuple((stubs[ordinal] if ordinal in stubs else next(non_stubs)) + b"\n"
+                  for ordinal in range(1, 412))
+    return lines, archive
+
+
 class LoadReaderTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        # Serialize the appendix tables independently of the reader's line
-        # schedule. The reviewed digest pins the complete synthetic fixture.
-        sdk = (b"/Applications/Xcode.app/Contents/Developer/Platforms/"
-               b"MacOSX.platform/Developer/SDKs/MacOSX27.3.sdk")
-        lib = sdk + b"/usr/lib/"
-        frameworks = sdk + b"/System/Library/Frameworks/"
-        archive = (b"/Applications/Xcode.app/Contents/Developer/Toolchains/"
-                   b"XcodeDefault.xctoolchain/usr/lib/clang/21/lib/darwin/libclang_rt.osx.a")
-        objects = (b"/Users/taco/noko-recovery-20261227-0838.1rUWluyB/finish-20261231/irimi183/"
-                   b".raven/imex189.AOQNG70T/witness/tmp/odin-6l4d2Q/link-closure-")
-        stubs = {
-            212: lib + b"libSystem.tbd",
-            341: lib + b"libm.tbd",
-            370: frameworks + b"Foundation.framework/Foundation.tbd",
-            378: lib + b"libobjc.A.tbd",
-            410: frameworks + b"CoreFoundation.framework/Versions/A/CoreFoundation.tbd",
-        }
-        system_ordinals = (*range(371, 378), *range(379, 410), 411)
-        stubs.update((ordinal, lib + b"system/" + stem + b".tbd")
-                     for ordinal, stem in zip(system_ordinals, link_capture._D_SYSTEM_STEMS, strict=True))
-        non_stubs = iter((
-            *(objects + suffix for suffix in link_capture._LOAD_OBJECT_SUFFIXES),
-            *(archive + b"(" + name + b")" for name in link_capture._LOAD_MEMBERS),
-        ))
-        cls.lines = tuple((stubs[ordinal] if ordinal in stubs else next(non_stubs)) + b"\n"
-                          for ordinal in range(1, 412))
+        cls.lines, cls.archive = load_fixture()
         cls.raw = b"".join(cls.lines)
-        cls.archive = archive
         offsets = []
         offset = 0
         for line in cls.lines:
@@ -519,6 +517,46 @@ def replace_at(items, index, value):
     return items[:index] + (value,) + items[index + 1:]
 
 
+def dependency_fixture():
+    """Serialize the binary appendix without using the production row schedule."""
+    _, _, commands, _ = command_fixture(True)
+    loads, archive = load_fixture()
+    sdk = commands.ld[12]
+    lib = sdk + b"/usr/lib/"
+    cf, fn, sy, math, objc = (loads[index - 1][:-1] for index in (410, 370, 212, 341, 378))
+    stems = link_capture._D_SYSTEM_STEMS
+    reads = [cf, cf, fn, sy, math, objc, objc]
+    for stem in sorted(stems):
+        path = lib + b"system/" + stem + b".tbd"
+        reads.extend((path, path))
+    reads.append(archive)
+    reads.extend(sorted(commands.driver[2:84]))
+
+    misses = [sdk + archive, sdk + archive[:-2] + b".tbd", cf[:-4], fn[:-4]]
+    for stem in stems:
+        misses.extend((lib + stem + b".dylib", lib + stem + b".tbd",
+                       lib + b"swift/" + stem + b".dylib", lib + b"swift/" + stem + b".tbd",
+                       lib + b"system/" + stem + b".dylib"))
+    for stem in (b"libSystem", b"libm", b"libobjc.A"):
+        misses.append(lib + stem + b".dylib")
+    for stem in (*stems, b"libobjc.A"):
+        misses.extend(b"/opt/homebrew/lib/" + stem + ext for ext in (b".dylib", b".tbd"))
+    for stem in (b"libSystem", b"libm"):
+        misses.extend(b"/opt/homebrew/lib/" + stem + ext for ext in (b".a", b".dylib", b".so", b".tbd"))
+    entries = (
+        (0, b"@(#)PROGRAM:ld PROJECT:ld-27200\n"),
+        *((0x10, path) for path in reads),
+        *((0x11, path) for path in sorted(misses)),
+        (0x40, commands.driver[85]),
+    )
+    raw = bytearray()
+    rows = []
+    for tag, payload in entries:
+        rows.append((len(raw), tag, payload))
+        raw.extend(bytes((tag,)) + payload + b"\0")
+    return bytes(raw), tuple(rows)
+
+
 class CommandReaderTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -701,6 +739,335 @@ class CommandReaderTests(unittest.TestCase):
                     link_capture._read_command_lines(case, raw + trailer)
                 with self.assertRaisesRegex(Rejected, "^unexpected command stderr witness length$"):
                     link_capture._read_commands(case, argv, raw + trailer)
+
+
+class SplitReaderTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.argv, cls.stderr, cls.commands, _ = command_fixture(True)
+        cls.dep, cls.rows = dependency_fixture()
+        lines, cls.archive = load_fixture()
+        cls.stdout = b"".join(lines)
+        cls.streams = (cls.stderr, cls.stdout, cls.dep)
+        cls.names = ("stderr", "stdout", "dependency")
+        loads = []
+        offset = 0
+        for line in lines:
+            path, delimiter, member = line[:-1].partition(b"(")
+            loads.append(link_capture.Load(offset, Path(path.decode("ascii")),
+                                           member[:-1] if delimiter else None))
+            offset += len(line)
+        cls.loaded = tuple(loads)
+
+    def assert_join_fails(self, reason, *, argv=None, commands=None, rows=None, loaded=None):
+        with self.assertRaisesRegex(Rejected, f"^{reason}$"):
+            link_capture._join_split(self.argv if argv is None else argv,
+                                     self.commands if commands is None else commands,
+                                     self.rows if rows is None else rows,
+                                     self.loaded if loaded is None else loaded)
+
+    def change_row(self, index, *, tag=None, payload=None):
+        """Preserve decoded framing while changing one D occurrence."""
+        offset, old_tag, old = self.rows[index]
+        payload = old if payload is None else payload
+        delta = len(payload) - len(old)
+        return (*self.rows[:index], (offset, old_tag if tag is None else tag, payload),
+                *((start + delta, kind, data) for start, kind, data in self.rows[index + 1:]))
+
+    def change_load(self, index, **fields):
+        """Preserve decoded framing while changing one stdout occurrence."""
+        old = self.loaded[index]
+        new = replace(old, **fields)
+        delta = len(str(new.path)) - len(str(old.path))
+        delta += 0 if new.member is None else len(new.member) + 2
+        delta -= 0 if old.member is None else len(old.member) + 2
+        return (*self.loaded[:index], new,
+                *(replace(load, offset=load.offset + delta) for load in self.loaded[index + 1:]))
+
+    def test_split_preserves_full_records_and_independent_occurrence_orders(self):
+        self.assertEqual((len(self.dep), digest(self.dep)),
+                         (55997, "13351337ceb98e772d9504b35535b9774f1cd0c4ae9d3582d36e213b7c06ad49"))
+        self.assertEqual((len(self.stdout), digest(self.stdout)),
+                         (60902, "8a0aa4ffea5def43092be73202adae03e81bfed292b398395e23318695f998cf"))
+        actual = link_capture._read_split(self.argv, *self.streams)
+        self.assertIs(type(actual), link_capture.Split)
+        self.assertEqual((actual.commands, actual.rows, actual.loaded), (self.commands, self.rows, self.loaded))
+        self.assertIs(actual.stdout, self.stdout)
+        self.assertIs(actual.dep, self.dep)
+        for vector in (actual.rows, actual.loaded):
+            self.assertIs(type(vector), tuple)
+        for row in actual.rows:
+            self.assertIs(type(row), tuple)
+            self.assertEqual(tuple(map(type, row)), (int, int, bytes))
+        for load in actual.loaded:
+            self.assertIs(type(load), link_capture.Load)
+            self.assertIs(type(load.offset), int)
+            self.assertIs(type(load.path), type(Path("/")))
+            self.assertIs(type(load.member), type(None) if load.member is None else bytes)
+        with self.assertRaises(FrozenInstanceError):
+            actual.stdout = b""
+        link_capture._join_split(self.argv, self.commands, self.rows, self.loaded)
+
+        operands = self.commands.driver[2:84]
+        trace_objects = tuple(str(load.path).encode("ascii") for load in actual.loaded[:82])
+        d_objects = tuple(row[2] for row in actual.rows[87:169])
+        self.assertEqual(operands, self.commands.ld[19:101])
+        self.assertEqual(d_objects, tuple(sorted(operands)))
+        self.assertEqual(Counter(trace_objects), Counter(operands))
+        self.assertEqual(len(set(operands)), 82)
+        self.assertNotEqual(trace_objects, operands)
+        self.assertNotEqual(trace_objects, d_objects)
+        self.assertNotEqual(operands, d_objects)
+        self.assertEqual((operands[72], self.commands.ld[91], trace_objects[81], d_objects[3]),
+                         (operands[72],) * 4)
+        self.assertEqual((actual.loaded[81].offset, actual.rows[90][0]), (13255, 12212))
+        self.assertEqual(actual.rows[86], (11609, 0x10, self.archive))
+        self.assertEqual(actual.rows[-1], (55877, 0x40, self.commands.ld[16]))
+        stub_counts = Counter(row[2] for row in actual.rows[1:86])
+        stubs = [str(load.path).encode("ascii") for load in actual.loaded[82:] if load.member is None]
+        self.assertEqual(len(stubs), 44)
+        self.assertEqual(stub_counts, Counter({
+            stub: 1 if stub.rsplit(b"/", 1)[-1] in (b"Foundation.tbd", b"libSystem.tbd", b"libm.tbd") else 2
+            for stub in stubs
+        }))
+        members = [(ordinal, load) for ordinal, load in enumerate(actual.loaded, 1) if load.member is not None]
+        self.assertEqual([ordinal for ordinal, _ in members],
+                         [*range(83, 212), *range(213, 341), *range(342, 370)])
+        self.assertEqual(tuple(load.member for _, load in members), link_capture._LOAD_MEMBERS)
+        self.assertTrue(all(str(load.path).encode("ascii") == self.archive for _, load in members))
+
+    def test_split_forwards_actual_decoded_inputs_and_propagates_join_failure(self):
+        error = Rejected("sentinel split join refusal")
+        with patch.object(link_capture, "_read_commands", return_value=self.commands) as command_reader, \
+                patch.object(link_capture, "_read_loads", return_value=self.loaded) as load_reader, \
+                patch.object(link_capture, "_read_d", return_value=self.rows) as dep_reader, \
+                patch.object(link_capture, "_join_split", side_effect=error) as joiner:
+            with self.assertRaises(Rejected) as failure:
+                link_capture._read_split(self.argv, *self.streams)
+            self.assertIs(failure.exception, error)
+        command_reader.assert_called_once_with(link_capture.Case.L, self.argv, self.stderr)
+        load_reader.assert_called_once_with(self.stdout)
+        dep_reader.assert_called_once_with(self.dep)
+        joiner.assert_called_once()
+        for actual, expected in zip(joiner.call_args.args,
+                                    (self.argv, self.commands, self.rows, self.loaded), strict=True):
+            self.assertIs(actual, expected)
+
+    def test_split_preflights_every_stream_before_any_cursor(self):
+        limit = check.LOG_LIMIT
+        with ExitStack() as stack:
+            for cursor in ("_read_command_lines", "_read_load_lines", "_read_d_rows"):
+                stack.enter_context(patch.object(link_capture, cursor, side_effect=AssertionError(cursor)))
+            for index, name in enumerate(self.names):
+                raw = self.streams[index]
+                for bad in (HostileBytes(raw), bytearray(raw), memoryview(raw), "", None, Hostile()):
+                    with self.assertRaisesRegex(Rejected, f"^split {name} must be exact bytes$"):
+                        link_capture._read_split(self.argv, *replace_at(self.streams, index, bad))
+                for size in (0, limit - 1, limit, limit + 1):
+                    error = (f"split {name} exceeds the log limit" if size > limit
+                             else f"unexpected split {name} witness length")
+                    with self.subTest(stream=name, size=size), self.assertRaisesRegex(Rejected, f"^{error}$"):
+                        link_capture._read_split(self.argv, *replace_at(self.streams, index, b"?" * size))
+            with self.assertRaisesRegex(Rejected, "^split dependency exceeds the log limit$"):
+                link_capture._read_split(self.argv, b"", self.stdout, b"?" * (limit + 1))
+            with self.assertRaisesRegex(Rejected, "^split dependency must be exact bytes$"):
+                link_capture._read_split(self.argv, b"?" * (limit + 1), self.stdout, Hostile())
+
+            for index, (name, raw) in enumerate(zip(self.names, self.streams, strict=True)):
+                for end in range(len(raw)):
+                    with self.subTest(stream=name, end=end), self.assertRaisesRegex(
+                            Rejected, f"^unexpected split {name} witness length$"):
+                        link_capture._read_split(self.argv, *replace_at(self.streams, index, raw[:end]))
+
+    def test_split_refuses_other_channels_and_independent_in_bound_corruptions(self):
+        p_argv, p_stderr, _, _ = command_fixture(False)
+        for args in ((p_argv, p_stderr, b"", self.dep), (self.argv, self.stdout, self.stderr, self.dep),
+                     (self.argv, self.stderr, self.dep, self.stdout),
+                     (self.argv, self.stderr + self.stdout, self.stdout, self.dep)):
+            with self.assertRaises(Rejected):
+                link_capture._read_split(*args)
+        errors = ("unexpected command payload", "unexpected load payload", "unexpected dependency tag")
+        for index, error in enumerate(errors):
+            with self.assertRaisesRegex(Rejected, f"^{error} at byte 0$"):
+                link_capture._read_split(self.argv, *replace_at(self.streams, index, b"?" * len(self.streams[index])))
+        for index, tag, payload in ((169, 0x11, b"?" + self.rows[169][2][1:]),
+                                    (86, 0x11, self.archive), (169, 0x40, self.rows[169][2])):
+            start = self.rows[index][0]
+            candidate = self.dep[:start] + bytes((tag,)) + payload + self.dep[start + 1 + len(payload):]
+            with self.assertRaisesRegex(Rejected, f"^unexpected dependency (payload|tag) at byte {start}$"):
+                link_capture._read_split(self.argv, self.stderr, self.stdout, candidate)
+
+    def test_join_checks_exact_shapes_types_and_offsets_before_consuming(self):
+        offset, tag, path = self.rows[90]
+        builtin = self.loaded[81]
+        for bad in (HostileTuple(self.argv), list(self.argv)):
+            self.assert_join_fails("split join argv must be an exact tuple", argv=bad)
+        self.assert_join_fails("unexpected split join argv arity", argv=self.argv[:-1])
+        self.assert_join_fails("split join argv words must be exact bytes",
+                               argv=replace_at(self.argv, 8, HostileBytes(self.argv[8])))
+        self.assert_join_fails("split join commands must be exact Commands", commands=Hostile())
+        self.assert_join_fails("split join driver must be an exact tuple",
+                               commands=replace(self.commands, driver=HostileTuple(self.commands.driver)))
+        self.assert_join_fails("unexpected split join ld arity", commands=replace(self.commands, ld=()))
+        self.assert_join_fails("split join ld words must be exact bytes",
+                               commands=replace(self.commands, ld=replace_at(self.commands.ld, 91, Hostile())))
+        self.assert_join_fails("unexpected split join rows shape", rows=self.rows[:-1])
+        self.assert_join_fails("unexpected split join loads shape", loaded=HostileTuple(self.loaded))
+        for bad in (HostileTuple(self.rows[90]), list(self.rows[90]), (offset, tag)):
+            self.assert_join_fails("split join row must be an exact triple", rows=replace_at(self.rows, 90, bad))
+        for bad in ((True, tag, path), (offset, True, path), (offset, tag, HostileBytes(path))):
+            self.assert_join_fails("split join row fields must have exact types",
+                                   rows=replace_at(self.rows, 90, bad))
+        self.assert_join_fails("split join dependency offset mismatch",
+                               rows=replace_at(self.rows, 90, (offset + 1, tag, path)))
+        self.assert_join_fails("split join load must be exact Load", loaded=replace_at(self.loaded, 81, Hostile()))
+        for bad in (replace(builtin, offset=True), replace(builtin, path=str(builtin.path)),
+                    replace(builtin, member=HostileBytes(b"x"))):
+            self.assert_join_fails("split join load fields must have exact types",
+                                   loaded=replace_at(self.loaded, 81, bad))
+        self.assert_join_fails("split join load offset mismatch",
+                               loaded=replace_at(self.loaded, 81, replace(builtin, offset=builtin.offset + 1)))
+
+    def test_direct_object_join_rejects_each_missing_builtin_and_duplicate(self):
+        driver, ld = self.commands.driver, self.commands.ld
+        builtin = self.rows[90][2]
+        changed = builtin.replace(b"builtin", b"Builtin")
+        for field, vector, index in (("driver", driver, 74), ("ld", ld, 91)):
+            self.assert_join_fails("split join object operand mismatch",
+                                   commands=replace(self.commands, **{field: replace_at(vector, index, changed)}))
+        self.assert_join_fails("split join object operand mismatch",
+                               commands=replace(self.commands, ld=(*ld[:19], ld[20], ld[19], *ld[21:])))
+        self.assert_join_fails("split join object trace mismatch", loaded=self.change_load(81, path=Path(changed.decode())))
+        self.assertEqual(len(self.rows[87][2]), len(builtin))
+        self.assert_join_fails("split join object read mismatch", rows=self.change_row(90, payload=self.rows[87][2]))
+        self.assert_join_fails("split join object trace mismatch", loaded=self.change_load(81, path=self.loaded[0].path))
+        self.assert_join_fails("split join duplicate object operand", commands=replace(
+            self.commands, driver=replace_at(driver, 74, driver[2]), ld=replace_at(ld, 91, ld[19])))
+
+    def test_direct_join_consumes_stub_and_archive_reads_with_multiplicity(self):
+        objc = self.rows[6][2]
+        self.assert_join_fails("split join stub read multiplicity mismatch", rows=self.change_row(2, tag=0x11))
+        self.assert_join_fails("split join stub read multiplicity mismatch",
+                               rows=self.change_row(2, payload=objc))
+        self.assert_join_fails("split join stub read multiplicity mismatch",
+                               loaded=self.change_load(211, path=self.loaded[340].path))
+        alias = str(self.loaded[211].path).replace("MacOSX27.3.sdk", "MacOSX.sdk")
+        self.assert_join_fails("split join stub read multiplicity mismatch",
+                               loaded=self.change_load(211, path=Path(alias)))
+        for substituted in (self.rows[169][2], self.rows[-1][2], self.commands.ld[3]):
+            self.assert_join_fails("split join stub read multiplicity mismatch",
+                                   loaded=self.change_load(211, path=Path(substituted.decode("ascii"))))
+        self.assert_join_fails("split join stub read multiplicity mismatch",
+                               loaded=self.change_load(211, path=Path("/@(#)PROGRAM:ld PROJECT:ld-27200")))
+        self.assert_join_fails("split join stub read multiplicity mismatch", loaded=self.change_load(
+            369, path=self.loaded[377].path))
+        self.assert_join_fails("split join archive read mismatch", rows=self.change_row(86, tag=0x11))
+        self.assert_join_fails("split join archive read mismatch",
+                               rows=self.change_row(169, tag=0x10, payload=self.archive))
+        self.assert_join_fails("split join archive read mismatch", commands=replace(
+            self.commands, ld=replace_at(self.commands.ld, 112, self.archive[:-1] + b"x")))
+        self.assert_join_fails("split join unused dependency reads", rows=self.change_row(169, tag=0x10))
+        self.assert_join_fails("split join output count mismatch", rows=self.change_row(169, tag=0x40))
+
+    def test_direct_join_checks_members_and_both_embedded_stubs(self):
+        self.assert_join_fails("split join archive member mismatch", loaded=self.change_load(82, member=None))
+        self.assert_join_fails("split join archive member mismatch", loaded=self.change_load(82, member=b""))
+        self.assert_join_fails("split join archive member mismatch",
+                               loaded=self.change_load(82, path=self.loaded[0].path))
+        self.assert_join_fails("split join duplicate archive member",
+                               loaded=self.change_load(82, member=self.loaded[83].member))
+        self.assert_join_fails("split join literal load mismatch",
+                               loaded=self.change_load(82, member=b"trunctfbf2.c.x"))
+        first, second = self.loaded[82:84]
+        self.assertEqual(len(first.member), len(second.member))
+        exchanged = (*self.loaded[:82], replace(first, member=second.member),
+                     replace(second, member=first.member), *self.loaded[84:])
+        self.assert_join_fails("split join literal load mismatch", loaded=exchanged)
+        for index in (211, 340):
+            left, right = self.loaded[index - 1:index + 1]
+            moved = (*self.loaded[:index - 1], replace(right, offset=left.offset),
+                     replace(left, offset=left.offset + len(str(right.path)) + 1), *self.loaded[index + 1:])
+            self.assert_join_fails("split join archive member mismatch", loaded=moved)
+            self.assert_join_fails("split join expected plain stub", loaded=self.change_load(index, member=b"x"))
+
+    def test_direct_join_binds_output_and_dependency_at_each_position(self):
+        for vector, indices, reason in (
+            ("argv", (8,), "output mismatch"), ("argv", (12,), "dependency flag mismatch"),
+            ("driver", (84, 85), "output mismatch"), ("driver", (95, 96), "dependency flag mismatch"),
+            ("ld", (15, 16), "output mismatch"), ("ld", (104, 105, 106), "dependency flag mismatch"),
+        ):
+            words = self.argv if vector == "argv" else getattr(self.commands, vector)
+            for index in indices:
+                changed = replace_at(words, index, b"?" + words[index][1:])
+                kwargs = ({"argv": changed} if vector == "argv"
+                          else {"commands": replace(self.commands, **{vector: changed})})
+                with self.subTest(vector=vector, index=index):
+                    self.assert_join_fails(f"split join {reason}", **kwargs)
+        self.assert_join_fails("split join output mismatch",
+                               rows=self.change_row(459, payload=self.rows[459][2][:-1] + b"x"))
+        self.assert_join_fails("split join output mismatch", rows=self.change_row(459, tag=0x11))
+
+    def test_coordinated_mutations_reach_literal_checks_in_direct_join(self):
+        builtin = self.rows[90][2]
+        wrong = builtin.replace(b"builtin", b"Builtin")
+        self.assert_join_fails(
+            "split join literal command mismatch",
+            commands=replace(self.commands, driver=replace_at(self.commands.driver, 74, wrong),
+                             ld=replace_at(self.commands.ld, 91, wrong)),
+            rows=self.change_row(90, payload=wrong),
+            loaded=self.change_load(81, path=Path(wrong.decode("ascii"))),
+        )
+        binary = self.commands.ld[16]
+        wrong_binary = binary[:-1] + b"x"
+        self.assert_join_fails(
+            "split join literal command mismatch",
+            argv=replace_at(self.argv, 8, b"-out:" + wrong_binary),
+            commands=replace(self.commands, driver=replace_at(self.commands.driver, 85, wrong_binary),
+                             ld=replace_at(self.commands.ld, 16, wrong_binary)),
+            rows=self.change_row(459, payload=wrong_binary),
+        )
+        dep = self.commands.ld[106]
+        wrong_dep = dep[:-1] + b"x"
+        self.assert_join_fails(
+            "split join literal command mismatch",
+            argv=replace_at(self.argv, 12, self.argv[12].replace(dep, wrong_dep)),
+            commands=replace(self.commands, driver=replace_at(
+                self.commands.driver, 96, self.commands.driver[96].replace(dep, wrong_dep)),
+                ld=replace_at(self.commands.ld, 106, wrong_dep)),
+        )
+        self.assert_join_fails("split join literal dependency mismatch",
+                               rows=self.change_row(169, payload=b"?" + self.rows[169][2][1:]))
+        # Exchanging two two-read stub loads keeps all buckets exhausted.
+        left, right = self.loaded[370:372]
+        rhs_start = left.offset + len(str(right.path)) + 1
+        reordered = (*self.loaded[:370], replace(right, offset=left.offset),
+                     replace(left, offset=rhs_start), *self.loaded[372:])
+        self.assert_join_fails("split join literal load mismatch", loaded=reordered)
+
+    def test_coordinated_raw_output_dependency_and_object_changes_are_refused(self):
+        for old, new, changes in (
+            (self.commands.ld[16], self.commands.ld[16][:-1] + b"x", (1, 2, 0, 1)),
+            (self.commands.ld[106], self.commands.ld[106][:-1] + b"x", (1, 2, 0, 0)),
+            (self.rows[90][2], self.rows[90][2].replace(b"builtin", b"Builtin"), (0, 2, 1, 1)),
+        ):
+            with self.subTest(path=old):
+                self.assertEqual(len(old), len(new))
+                self.assertEqual((sum(word.count(old) for word in self.argv),
+                                  *(stream.count(old) for stream in self.streams)), changes)
+                argv = tuple(word.replace(old, new) for word in self.argv)
+                streams = tuple(stream.replace(old, new) for stream in self.streams)
+                error = "^unexpected command argv$" if changes[0] else "^unexpected command payload at byte 181$"
+                with self.assertRaisesRegex(Rejected, error):
+                    link_capture._read_split(argv, *streams)
+                with self.assertRaisesRegex(Rejected, "^unexpected command payload at byte 181$"):
+                    link_capture._read_commands(link_capture.Case.L, self.argv, streams[0])
+                if changes[2]:
+                    with self.assertRaisesRegex(Rejected, "^unexpected load payload at byte 13255$"):
+                        link_capture._read_loads(streams[1])
+                if changes[3]:
+                    offset = 12212 if changes[2] else 55877
+                    with self.assertRaisesRegex(Rejected, f"^unexpected dependency payload at byte {offset}$"):
+                        link_capture._read_d(streams[2])
 
 
 class OwnerCommandTests(unittest.TestCase):
