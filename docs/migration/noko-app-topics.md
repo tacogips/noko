@@ -332,8 +332,9 @@ which must accept a half-started Reader.
 
 1. An empty home sets the problem "HOME is not set." and returns `.Failed`.
 2. For each part, in the order Topics, Board, Agents:
-   1. Return `.Unchanged` if `stop` is set. Set `r.dirty` when a part changes and
-      clear it only after publishing, so that a stopped read loses nothing.
+   1. Return `.Unchanged` if `stop` is set before the attempt, consuming no
+      part result. Set `r.dirty` when a part changes and clear it only after
+      publishing, so that a stopped read loses nothing.
    2. Take `now := stamp(part)` **before** reading, so that a write during the
       read is seen next time.
    3. Read when `!loaded`, `full` or `again`. Otherwise read when `now` differs
@@ -343,10 +344,15 @@ which must accept a half-started Reader.
    4. Reset the spare arena (`free_all`) and read into it.
       * `.Read`: flip `live`, take over the slices, set `stamp = now` and
         `loaded`, clear `again`, `busy` and `problem`, set `dirty`.
-      * `.Busy`: set `again` and add one to `busy`. At 3 set the problem
-        "in use by another program" and set `dirty` if that text is new.
-      * `.Failed`: set `again`, keep the old content, set the problem, and set
-        `dirty` if the text is new.
+      * `.Busy` keeps the live rows and stamp and sets `again`. Count
+        consecutive Busy results for this part up to `BUSY_LIMIT` (3). The
+        first two leave any prior problem visible. At the limit set the
+        problem to "in use by another program."
+      * A part's `.Failed` keeps the live rows and stamp, sets `again`, resets
+        `busy` to zero, and supplies its own problem text on every failure.
+        On either retry path only a change in problem text sets `dirty`.
+        A part failure can still publish a snapshot with the saved rows and
+        problem text. Whole-reader `.Failed` cases are listed separately.
    5. Mutant `board_always` reads the board on every pass.
 3. For each kept agent with state Starting or Running and `lost` false, ask
    `owner`. `.Lost` sets `lost` and `dirty`. An owner takes its lock before the
@@ -655,8 +661,10 @@ not contain the words that `tests/app_shell/check.py source` forbids, so use
 8. `partial_failure`: a failing board leaves topics and agents, keeps the last
    tasks, sets "Task board: the data is damaged." and is tried again on the next
    pass. Success clears the text.
-9. `busy_is_quiet`: two busy answers set no problem, the third does, a success
-   clears it.
+9. `busy_is_quiet`: with no prior problem, the first two consecutive Busy
+   results leave the problem empty. The third sets it and a successful read
+   clears it. `parts_read_on_change` covers interrupted Busy sequences,
+   stopped retries, repeated failures, and recovery.
 10. `limits`: 300 topics give 256 rows, `total_topics` 300, and tasks of a dropped
     topic have topic -1 but still count in `open`. A title of 239 bytes followed by
     a two-byte character is cut to 239.

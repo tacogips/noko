@@ -89,30 +89,32 @@ Noko does not meet this yet. `docs/migration/raven-owner-plan.md` has the order 
 - After a failure repeat only the checks that failed or whose inputs changed. A
   script or agent workflow that retries follows the same rule.
 - Run new models and proofs through one `raven verify`, never one after another
-  in a list of commands. The owner plan lists the direct calls that remain.
+  in a list of commands, and never again in a second task. The owner plan lists
+  the direct calls that remain.
 - Compile a package once for each set of compile-time flags and select its tests
   at run time.
 - Injected faults prove that a check can fail. Run them when that check changed,
-  on request, and before a release. Before the whole test, look for fault
-  controls whose text the change removed: this takes seconds.
+  on request, and before a release. Keep the full suite's required fault
+  controls, including `verify:known-faults-runtime` and
+  `verify:known-faults-tools`. Before the whole test, look for fault controls
+  whose text the change removed.
+- Count whole test runs, builds and agents across all checkouts when choosing
+  concurrency. A large Odin build can use every core and several gigabytes.
+  Include shared builds in the machine-wide limit of two heavy jobs and run
+  long jobs last.
 - Run one whole test of the repository at a time on a machine. An agent never
   starts one to prove its own change, and it leaves no process behind.
-- Run the complete test of a joined branch before the next branch is joined. A
-  running test is not clean because its log shows no failure yet.
-- Take the number and names of tests from the source, never from a fixed count.
-- The commit message of a repair has lines `Problem:`, `Cause:`, `Fix:` and
-  `Checked:`, with numbers before and after and with what was not checked.
-- One whole test of a repository at a time on a machine. An agent never starts one
-  to prove its own change, and it leaves no process behind.
-- Before the whole test look for fault controls whose text the change removed. This
-  takes seconds, and the whole test would find them an hour later.
-- Take the number and names of tests from the source. Never write a fixed count
-  that every new test has to change.
+- Derive test names and counts from source. Avoid fixed counts that need
+  updating whenever a test is added.
 - Run the complete test of a joined branch before the next branch is joined.
-- A whole test reports failures while it runs. Do not call a running test clean
-  because its log shows none yet.
+- Report whole-test failures as they happen. A clean verdict requires a
+  successful exit and a complete log. Keep the actual exit status and complete
+  log with the evidence. Count `exited with status` lines in the final mise
+  summary after the run ends.
 - The commit message of a repair has lines `Problem:`, `Cause:`, `Fix:` and
   `Checked:`, with numbers before and after and with what was not checked.
+- Read configured tool versions from `mise.toml` in checks. Keep exact pin
+  tests and record tool versions in verification evidence.
 
 ## Temporary files
 
