@@ -233,18 +233,17 @@ ees_log_size :: proc(t: ^testing.T, f: ^Ees_Folder) -> int {
 
 // One event of the source against rules r and fresh, recorded without any
 // workflow: a manual emit in read only mode appends a skipped receipt.
+// lifetime: the caller supplies stable guard storage and keeps the parent
+// allocator chain, arena and borrowed text live through the last use of items.
 @(private = "file")
-ees_offer_recorded :: proc(f: ^Ees_Folder, mode: evs.Mode, allocator: mem.Allocator) -> (items: [dynamic]Ees_Item, done: Ees_Done) {
+ees_offer_recorded :: proc(f: ^Ees_Folder, mode: evs.Mode, allocator: mem.Allocator, guard: ^Ees_Guard) -> (items: [dynamic]Ees_Item, done: Ees_Done) {
 	config := Ees_Config{root_fd = f.fd}
 	run := Ees_Run{config = &config, opts = {read_only = mode == .Emit}, mode = mode}
 	rules := []Ees_Rule{{id = "r", source = "s"}, {id = "fresh", source = "s"}}
 	envelope := evs.Envelope{source_id = "s", event_id = "a", occurred_at = 1}
 	events := ees_empty_document()
-	// lifetime: only the arena of the caller outlives this call. Nobody grows or
-	// frees items, so its allocator is not used again.
-	guard: Ees_Guard
-	_ = ees_guard_init(&guard, allocator)
-	items, _, done = ees_process(&run, rules, &events, envelope, EES_TEST_ENVELOPE, &guard)
+	_ = ees_guard_init(guard, allocator)
+	items, _, done = ees_process(&run, rules, &events, envelope, EES_TEST_ENVELOPE, guard)
 	return
 }
 
@@ -262,7 +261,8 @@ events_log_refuses_every_lost_copy_before_it_writes :: proc(t: ^testing.T) {
 			if !testing.expect(t, virtual.arena_init_growing(&arena) == nil) {return}
 			defer virtual.arena_destroy(&arena)
 			r := Ees_Refusing{backing = virtual.arena_allocator(&arena), fail_at = fail_at}
-			items, done := ees_offer_recorded(&f, .Emit, mem.Allocator{ees_refusing_proc, &r})
+			offer_guard: Ees_Guard
+			items, done := ees_offer_recorded(&f, .Emit, mem.Allocator{ees_refusing_proc, &r}, &offer_guard)
 			if !r.refused {
 				testing.expect_value(t, done, Ees_Done.Ok)
 				if testing.expect_value(t, len(items), 2) {
@@ -310,7 +310,9 @@ events_log_never_grows_past_what_is_read_again :: proc(t: ^testing.T) {
 	ees_log_close(&reopened)
 	// The duplicate is still answered when the log is full; the other rule has
 	// no room and writes nothing.
-	items, done := ees_offer_recorded(&f, .Emit, allocator)
+	offer_guard: Ees_Guard
+	items, done := ees_offer_recorded(&f, .Emit, allocator, &offer_guard)
+	testing.expect(t, items.allocator.data == &offer_guard)
 	testing.expect_value(t, done, Ees_Done.Full)
 	if testing.expect_value(t, len(items), 1) {
 		testing.expect(t, items[0].duplicate)
@@ -419,15 +421,15 @@ ees_agent_run :: proc(run: ^Ees_Run, config: ^Ees_Config, f: ^Ees_Folder) {
 	run.agents.home = ees_path(f)
 }
 
+// lifetime: the caller supplies stable guard storage and keeps the parent
+// allocator chain, arena and borrowed text live through the last use of items.
 @(private = "file")
-ees_offer_agent :: proc(run: ^Ees_Run, event: string, rule: string, envelope: string, allocator: mem.Allocator) -> (items: [dynamic]Ees_Item, done: Ees_Done) {
+ees_offer_agent :: proc(run: ^Ees_Run, event: string, rule: string, envelope: string, allocator: mem.Allocator, guard: ^Ees_Guard) -> (items: [dynamic]Ees_Item, done: Ees_Done) {
 	rules := []Ees_Rule{{id = rule, source = "s"}}
 	offered := evs.Envelope{source_id = "s", event_id = event, occurred_at = 1}
 	events := ees_empty_document()
-	// lifetime: as in ees_offer_recorded.
-	guard: Ees_Guard
-	_ = ees_guard_init(&guard, allocator)
-	items, _, done = ees_process(run, rules, &events, offered, envelope, &guard)
+	_ = ees_guard_init(guard, allocator)
+	items, _, done = ees_process(run, rules, &events, offered, envelope, guard)
 	return
 }
 
@@ -473,7 +475,9 @@ events_stop_before_the_first_write_publishes_nothing :: proc(t: ^testing.T) {
 			}
 			stop := Ees_Stop_At{point = point}
 			run.agents.launch_hook, run.agents.hook_user = ees_stop_at, &stop
-			items, done := ees_offer_agent(&run, "a", "r", EES_TEST_ENVELOPE, allocator)
+			stopped_guard: Ees_Guard
+			items, done := ees_offer_agent(&run, "a", "r", EES_TEST_ENVELOPE, allocator, &stopped_guard)
+			testing.expect(t, items.allocator.data == &stopped_guard)
 			testing.expect_value(t, stop.hits, 1)
 			testing.expect_value(t, done, Ees_Done.Stopped)
 			testing.expect_value(t, len(items), 0)
@@ -485,13 +489,16 @@ events_stop_before_the_first_write_publishes_nothing :: proc(t: ^testing.T) {
 			hookintake.stop_clear()
 			run.agents.launch_hook = nil
 			run.agents.home = ees_path(&f)
-			items, done = ees_offer_agent(&run, "a", "r", EES_TEST_ENVELOPE, allocator)
+			retry_guard: Ees_Guard
+			items, done = ees_offer_agent(&run, "a", "r", EES_TEST_ENVELOPE, allocator, &retry_guard)
+			testing.expect(t, items.allocator.data == &retry_guard)
 			testing.expect_value(t, done, Ees_Done.Ok)
 			testing.expect(t, len(items) == 1 && !items[0].duplicate)
 			ees_agents_finish(&run.agents, false)
 			testing.expect_value(t, ees_starts(t, &f), 1)
 			recorded := ees_read(t, &f, "receipts.jsonl")
-			items, done = ees_offer_agent(&run, "a", "r", EES_TEST_ENVELOPE, allocator)
+			duplicate_guard: Ees_Guard
+			items, done = ees_offer_agent(&run, "a", "r", EES_TEST_ENVELOPE, allocator, &duplicate_guard)
 			testing.expect_value(t, done, Ees_Done.Ok)
 			testing.expect(t, len(items) == 1 && items[0].duplicate)
 			testing.expect_value(t, ees_read(t, &f, "receipts.jsonl"), recorded)
@@ -512,7 +519,8 @@ events_stop_before_the_first_write_publishes_nothing :: proc(t: ^testing.T) {
 	if !ees_child_script(t, &f, &run.agents) {return}
 	stop := Ees_Stop_At{point = .Published}
 	run.agents.launch_hook, run.agents.hook_user = ees_stop_at, &stop
-	items, done := ees_offer_agent(&run, "a", "r", EES_TEST_ENVELOPE, allocator)
+	published_guard: Ees_Guard
+	items, done := ees_offer_agent(&run, "a", "r", EES_TEST_ENVELOPE, allocator, &published_guard)
 	ees_agents_finish(&run.agents, false)
 	testing.expect_value(t, stop.hits, 1)
 	testing.expect_value(t, done, Ees_Done.Ok)
@@ -602,7 +610,8 @@ events_dispatch_is_recorded_whole_before_its_one_start :: proc(t: ^testing.T) {
 			ees_agent_run(&run, &config, &f)
 			if !ees_child_script(t, &f, &run.agents) {return}
 			r := Ees_Refusing{backing = healthy, fail_at = fail_at, sticky = each.sticky}
-			items, done := ees_offer_agent(&run, EES_ESCAPED_ID, each.rule, each.envelope, mem.Allocator{ees_refusing_proc, &r})
+			first_guard: Ees_Guard
+			items, done := ees_offer_agent(&run, EES_ESCAPED_ID, each.rule, each.envelope, mem.Allocator{ees_refusing_proc, &r}, &first_guard)
 			ees_agents_finish(&run.agents, false)
 			log := ees_read(t, &f, "receipts.jsonl")
 			starts := ees_starts(t, &f)
@@ -625,7 +634,8 @@ events_dispatch_is_recorded_whole_before_its_one_start :: proc(t: ^testing.T) {
 				// Nothing was published, so a retry dispatches once.
 				unwritten = true
 				testing.expectf(t, done == .Memory && starts == 0, "allocation %d: %v, %d starts", fail_at, done, starts)
-				again, settled := ees_offer_agent(&run, EES_ESCAPED_ID, each.rule, each.envelope, healthy)
+				retry_guard: Ees_Guard
+				again, settled := ees_offer_agent(&run, EES_ESCAPED_ID, each.rule, each.envelope, healthy, &retry_guard)
 				ees_agents_finish(&run.agents, false)
 				testing.expect_value(t, settled, Ees_Done.Ok)
 				testing.expect(t, len(again) == 1 && !again[0].duplicate)
@@ -645,7 +655,8 @@ events_dispatch_is_recorded_whole_before_its_one_start :: proc(t: ^testing.T) {
 				testing.expect(t, done == .Ok && len(items) == 1 && items[0].receipt.outcome == .Failed)
 			}
 			// A redelivery answers from the last recorded line and does nothing.
-			last, last_done := ees_offer_agent(&run, EES_ESCAPED_ID, each.rule, each.envelope, healthy)
+			redelivery_guard: Ees_Guard
+			last, last_done := ees_offer_agent(&run, EES_ESCAPED_ID, each.rule, each.envelope, healthy, &redelivery_guard)
 			testing.expect_value(t, last_done, Ees_Done.Ok)
 			testing.expect(t, len(last) == 1 && last[0].duplicate)
 			if len(last) == 1 {
@@ -1109,18 +1120,21 @@ events_server_answers_busy_and_records_once_after_release :: proc(t: ^testing.T)
 	_ = ees_guard_init(&guard, allocator)
 	holder: Ees_Log
 	testing.expect_value(t, ees_log_open(&holder, f.fd, true, .Emit, nil, &guard), Ees_Done.Ok)
-	items, done := ees_offer_recorded(&f, .Serve, allocator)
+	contended_guard: Ees_Guard
+	items, done := ees_offer_recorded(&f, .Serve, allocator, &contended_guard)
 	testing.expect_value(t, done, Ees_Done.Contended)
 	testing.expect_value(t, len(items), 0)
 	testing.expect_value(t, ees_log_size(t, &f), len(EES_TEST_LOG) + 1)
 	ees_log_close(&holder)
 
-	duplicate, settled := ees_offer_recorded(&f, .Emit, allocator)
+	released_guard: Ees_Guard
+	duplicate, settled := ees_offer_recorded(&f, .Emit, allocator, &released_guard)
 	testing.expect_value(t, settled, Ees_Done.Ok)
 	testing.expect_value(t, len(duplicate), 2)
 	after := ees_log_size(t, &f)
 	testing.expect(t, after > len(EES_TEST_LOG) + 1)
-	_, settled = ees_offer_recorded(&f, .Emit, allocator)
+	duplicate_guard: Ees_Guard
+	_, settled = ees_offer_recorded(&f, .Emit, allocator, &duplicate_guard)
 	testing.expect_value(t, settled, Ees_Done.Ok)
 	testing.expect_value(t, ees_log_size(t, &f), after)
 }

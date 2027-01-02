@@ -4539,9 +4539,9 @@ for name in key_order serialized_after serialized_bound write_json_string; do
   grep -q "'$name' is not exported" "$d/probe-private.log" || { cat "$d/probe-private.log"; exit 1; }
 done
 for mode in $check_modes; do
-  out=$(odin test odin/modelcatalog -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/modelcatalog-$mode" 2>&1) || { echo "$out"; exit 1; }
+  out=$(odin test odin/modelcatalog -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_LOG_STATE_CHANGES=true -out:"$d/modelcatalog-$mode" 2>&1) || { echo "$out"; exit 1; }
   echo "$out"
-  echo "$out" | grep -Eq "Finished 10 tests"
+  printf '%s\n' "$out" | python -B tests/catalog_counts.py modelcatalog
 done
 python -B scripts/migration/formal.py group verify:model-list
 python -B scripts/migration/formal.py .raven/raven quint check odin/modelcatalog/model.qnt
@@ -6302,9 +6302,9 @@ package="$(pwd -P)/odin/configtoml"
 names=main.config_file_mode_is_chosen_only_without_profile_flags,main.config_file_grammar_rejects_extras_and_duplicates,main.config_file_execution_fails_closed_on_the_locator
 for mode in $check_modes; do
   fixture=$(mktemp -d "$work/configtoml-fixture.XXXXXXXX")
-  out=$(cd "$fixture" && odin test "$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/configtoml-$mode" 2>&1) || { echo "$out"; exit 1; }
+  out=$(cd "$fixture" && odin test "$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_LOG_STATE_CHANGES=true -out:"$work/configtoml-$mode" 2>&1) || { echo "$out"; exit 1; }
   echo "$out"
-  echo "$out" | grep -Eq "Finished 7 tests"
+  printf '%s\n' "$out" | python -B tests/catalog_counts.py configtoml
   out=$(odin test odin/cmd/noko -vet -vet-packages:main -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_NAMES="$names" -out:"$work/config-cmd-$mode" 2>&1) || { echo "$out"; exit 1; }
   echo "$out"
   echo "$out" | grep -Eq "Finished 3 tests"

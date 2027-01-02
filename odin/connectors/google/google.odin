@@ -400,8 +400,10 @@ signin_start :: proc(s: ^Sign_In, env: ^Env, o: Sign_In_Options, social_subject,
 	if o.no_browser {
 		if env.say == nil {return .Browser_Failed}
 		if s.profile != "" {
-			tell(env, "Finish sign-in in this command within ", port_text(u16(timeout / time.Second), digits[:]),
-			     " seconds. If it expires, rerun login and use the fresh link. Never paste a callback URL.")
+			displayed := port_text(u16(timeout / time.Second), digits[:])
+			tell(env, "Finish sign-in in this command within ", displayed,
+			     (" second" if displayed == "1" else " seconds"),
+			     ". If it expires, rerun login and use the fresh link. Never paste a callback URL.")
 		}
 		env.say(env.ctx, "Open this address in a browser to sign in:")
 		env.say(env.ctx, url)

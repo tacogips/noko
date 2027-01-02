@@ -16,6 +16,8 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir  # noqa: E402
 import check_modes  # noqa: E402
 import noko_children  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from sweep_tests import Rejected, discover, verdict  # noqa: E402
 
 os.chdir(ROOT)
 RUN = run_dir(ROOT) / "gcdelete-check"
@@ -27,7 +29,6 @@ PROOF = f"{PACKAGE}/proofs/GcDelete.lean"
 NAMED = ["report", "delete", "late_claim", "busy", "crash_before_commit", "crash_after_commit",
          "resume", "resurrect"]
 CONTROLS = [("RECHECK", "liveKept"), ("FENCE", "retiredStays"), ("RECORD", "recoverable")]
-PURE_TESTS, NATIVE_TESTS = 15, 19
 # The tables a statement of this package may change.
 TABLES = {
     "workflow_nested_invocation_refs", "workflow_nested_invocations", "workflow_runtime_executions",
@@ -42,6 +43,15 @@ SEED = "12345"
 # The budget the real CLI harness shares among its children.
 CLI_ENVIRONMENT = {**os.environ, noko_children.BUDGET_VARIABLE: str(noko_children.CLI_BUDGET)}
 COUNTER = [0]
+PURE = "odin/gcsweep"
+PURE_DEFINES = ()
+FAULTS = ("-define:GCDELETE_FAULTS=true",)
+
+try:
+    names_pure = discover(ROOT, "pure", PURE_DEFINES)
+    names_native = discover(ROOT, "native", FAULTS)
+except Rejected as error:
+    sys.exit(f"deletion test inventories: {error}")
 
 
 def run(label, cmd, expect=0, cwd=ROOT, contains=(), limit=noko_children.CHILD_LIMIT, env=None):
@@ -89,10 +99,6 @@ FENCE_LINES = (
 )
 # Schema setup: the only tables this package may create.
 CREATED = {"session_retention_tombstones", "session_message_retention_tombstones"}
-
-
-class Rejected(Exception):
-    pass
 
 
 # The escapes of an interpreted Odin string that the rule reads. Any other form,
@@ -494,77 +500,6 @@ def fixture(label):
     return path
 
 
-STAMP = r" --- \[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\] "
-STATE = re.compile(r"\[INFO \]" + STAMP +
-                   r"Test #(\d+) (\w+\.\w+) changed state to (Running|Successful|Failed)\.")
-PREAMBLE = (
-    r"Starting test runner with 1 thread\.",
-    r"The random seed sent to every test is: \d+\. Set with -define:ODIN_TEST_RANDOM_SEED=n\.",
-    r"Memory tracking is enabled\. Tests will log their memory usage if there's an issue\.",
-    r"< Final Mem/ Total Mem> <  Peak Mem> \(#Free/Alloc\) :: \[package.test_name\]",
-)
-INFO = re.compile(r"\[INFO \]" + STAMP + "(" + "|".join(PREAMBLE) + ")")
-ASSERTION = re.compile(r"\[ERROR\]" + STAMP + r"\[([\w.]+):(\d+):(\w+)\(\)\] (.+)")
-FINISHED = re.compile(r"Finished (\d+) (test|tests) in (?:\d+(?:\.\d+)?(?:ns|µs|ms|s|m|h))+\. (.+)")
-
-
-def verdict(status, output, names, intended=None):
-    want_failed = intended is not None
-    if status != int(want_failed):
-        raise Rejected("wrong test process exit")
-    if not output.endswith("\n"):
-        raise Rejected("incomplete capture")
-    lines = output.splitlines()
-    summaries = [(i, FINISHED.fullmatch(line)) for i, line in enumerate(lines) if line.startswith("Finished")]
-    if len(summaries) != 1 or summaries[0][1] is None:
-        raise Rejected("expected one canonical Finished record")
-    end, summary = summaries[0]
-    size = len(names)
-    suffix = ("The test failed." if want_failed else
-              "The test was successful." if size == 1 else "All tests were successful.")
-    if (int(summary[1]), summary[2], summary[3]) != (size, "test" if size == 1 else "tests", suffix):
-        raise Rejected("incorrect test summary")
-    seen = set()
-    ids = set()
-    running = None
-    diagnostics = []
-    header = set()
-    for line in lines[:end]:
-        event = STATE.fullmatch(line)
-        if event:
-            ident, name, state = event.groups()
-            if state == "Running":
-                if running or name not in names or name in seen or ident in ids:
-                    raise Rejected("unexpected running test")
-                running = (ident, name)
-                ids.add(ident)
-            else:
-                if running != (ident, name) or state != ("Failed" if want_failed else "Successful"):
-                    raise Rejected("unexpected terminal test state")
-                running = None
-                seen.add(name)
-            continue
-        diagnostic = ASSERTION.fullmatch(line)
-        if diagnostic and want_failed and running and diagnostic[3] == running[1].split(".")[1]:
-            diagnostics.append((diagnostic[1], diagnostic[3], diagnostic[4]))
-        elif line:
-            info = INFO.fullmatch(line)
-            if info is None or running or seen or info[1] in header:
-                raise Rejected(f"unexpected runner output: {line}")
-            header.add(info[1])
-    if running or seen != set(names):
-        raise Rejected("selected tests did not complete")
-    tail = [line for line in lines[end+1:] if line]
-    if want_failed:
-        match = re.fullmatch(r" - (\w+\.\w+) +\t(.+)", tail[0]) if len(tail) == 1 else None
-        if not match or match[1] != names[0] or match[2] not in [d[2] for d in diagnostics]:
-            raise Rejected("incorrect failure list")
-        if intended not in diagnostics:
-            raise Rejected("missing intended assertion")
-    elif tail:
-        raise Rejected("extra output after successful verdict")
-
-
 def verdict_controls():
     name = "gcsweep.families_protect_as_a_whole"
     date = " --- [2026-01-01 00:00:00] "
@@ -599,47 +534,6 @@ def verdict_controls():
             raise SystemExit(f"test verdict control accepted: {reason}")
 
 
-names_pure = """
-gcsweep.admission_refuses_every_difference
-gcsweep.automatic_attempt_boundary
-gcsweep.automatic_override_only_protects
-gcsweep.bad_accounting_fails
-gcsweep.commit_is_refused_after_the_identity_was_admitted
-gcsweep.commit_requires_mode_authority_exclusion_and_fresh_evidence
-gcsweep.families_protect_as_a_whole
-gcsweep.links_out_of_a_family_protect_both_sides
-gcsweep.log_selection_applies_age_or_cap_after_grace
-gcsweep.overflow_and_unsafe_inputs_never_claim_success
-gcsweep.policy_decoding_is_strict_and_replaces_whole_categories
-gcsweep.report_maps_store_and_target_states
-gcsweep.selection_is_oldest_first_and_bounded
-gcsweep.unverified_logs_are_protected_not_selected
-gcsweep.work_limits_and_ties_are_deterministic
-""".split()
-
-names_native = """
-gcsweep_remove.a_change_after_planning_is_refused
-gcsweep_remove.a_crash_after_commit_is_finished_by_the_next_run
-gcsweep_remove.a_crash_before_commit_deletes_nothing
-gcsweep_remove.a_held_session_lock_keeps_the_family
-gcsweep_remove.a_retired_session_cannot_be_written_again
-gcsweep_remove.an_expired_family_is_deleted_and_nothing_else
-gcsweep_remove.an_interrupted_removal_outside_the_default_layout_is_finished
-gcsweep_remove.artifact_ownership_decides
-gcsweep_remove.artifact_removal_never_leaves_its_tree
-gcsweep_remove.automatic_record_refuses_substituted_lock_or_stamp
-gcsweep_remove.automatic_record_requires_its_lock_and_examined_predecessor
-gcsweep_remove.automatic_stamp_faults_leave_only_a_valid_previous_or_new_record
-gcsweep_remove.automatic_stop_rolls_back_or_leaves_committed_cleanup_pending
-gcsweep_remove.automatic_user_binding_finds_the_same_lock_without_runtime_configuration
-gcsweep_remove.every_protection_keeps_all_rows
-gcsweep_remove.independent_messages_are_retired_alone
-gcsweep_remove.internal_invocations_count_once_against_the_bound
-gcsweep_remove.logs_are_removed_only_when_unchanged
-gcsweep_remove.unknown_stores_are_refused
-""".split()
-
-
 def build_suite(label, package, mode, defines):
     binary = RUN / label
     run(label + "-build", ["odin", "build", ROOT / package, "-build-mode:test", "-vet", f"-o:{mode}",
@@ -668,14 +562,10 @@ def suite(label, binary, names, *, selected=False, intended=None, replay=False):
 
 
 verdict_controls()
-FAULTS = ["-define:GCDELETE_FAULTS=true"]
-PURE = "odin/gcsweep"
-if len(names_pure) != PURE_TESTS or len(names_native) != NATIVE_TESTS:
-    sys.exit("deletion test inventories changed")
 for mode in check_modes.select(("none", "speed")):
     if mode == "none":
         build_suite("unit-native-default", PACKAGE, mode, [])
-    pure = build_suite(f"unit-pure-{mode}", PURE, mode, [])
+    pure = build_suite(f"unit-pure-{mode}", PURE, mode, PURE_DEFINES)
     native = build_suite(f"unit-native-{mode}", PACKAGE, mode, FAULTS)
     suite(f"unit-pure-{mode}", pure, names_pure)
     suite(f"unit-native-{mode}", native, names_native, replay=True)
