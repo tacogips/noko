@@ -17,7 +17,7 @@
     "vendor/odin-epub": "ebb1c48d429057a24e01fb305e3c107126a36e9c",
     "vendor/odin-graphql": "cea88b7a442379c74cb020ecc410b7bbb278e81e",
     "vendor/odin-http-client": "c0579354d3db0e3a3a90b1030d4e0f2673722606",
-    "vendor/odin-pdf": "8bc88789f522f8085695634c4a291cc46400d2a8",
+    "vendor/odin-pdf": "23e50903416eb4a8b8ac2c85f95e26b5d1266c2e",
     "vendor/raven": "9c689bf12b316b184138447ec91661d797d20ef4",
     "vendor/soko": "bdf5564c83d254c8b08849526b59288dcd7d8454"
   },
@@ -254,8 +254,8 @@
     },
     {
       "path": "scripts/migration/formal.py",
-      "length": 40172,
-      "sha256": "cec84cad4e71b1d42fae3dc265cf670af9e7bb36131783c7455d8d610a3745d0"
+      "length": 49626,
+      "sha256": "d079d6929af0cb878fb16436017d59003aa992e69f6d3949cfa83e980bc975cd"
     },
     {
       "path": "scripts/migration/formal_cases.py",
@@ -284,13 +284,13 @@
     },
     {
       "path": "scripts/migration/formal_transcripts.py",
-      "length": 3895,
-      "sha256": "7a727d4e5c63b141c5e14a78eb396b8cb3b7060afd490179d6c8d4d53a7e9f49"
+      "length": 4173,
+      "sha256": "d32a799f3342c0b6299eddc459df8eac2c6d20337c09530ef2c046a81b01c40d"
     },
     {
       "path": "scripts/migration/run_checks.py",
-      "length": 25429,
-      "sha256": "fb82fbfa434488a6afeb9b2b007acc74c7313c0c1a31b7037d3682f6b32c5239"
+      "length": 25922,
+      "sha256": "27c1d3f90b83dae7cd75e502f0b824e5aa09a219b35fcf849bf653c3d21682f6"
     },
     {
       "path": "scripts/migration/run_workflow.py",
@@ -304,8 +304,8 @@
     },
     {
       "path": "scripts/raven-setup.py",
-      "length": 22205,
-      "sha256": "9e0bed9d319609797128b2c5b18e995f4b3de76b10dd5535bbb51718733bda74"
+      "length": 22290,
+      "sha256": "c03f7d8e26c1c4635d03b7881f90a070e2b08455ba075d287182918ab38e5df4"
     },
     {
       "path": "tests/browser_account/launch.py",
@@ -556,7 +556,7 @@
     "vendor/hako/lib",
     "vendor/odin-http-client/odin/tls"
   ],
-  "miseBaseline": "1b10996afe6c66d5c65864079dd78bc82a385489b391df3f2efd88c4e8d74a3f",
+  "miseBaseline": "460afbfd98191b7613dd6a4aeaf87928cd720df30698cc9ee8057cf93155cae2",
   "miseTask": {
     "depends": [
       "noko:raven"
